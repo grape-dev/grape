@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 444,
-  "min_endpoint_count": 399,
+  "endpoint_count": 445,
+  "min_endpoint_count": 400,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "re-anchor footers after commit-body translation rewrote the PR history",
-  "source_commit": "eee92b0a8a"
+  "change_reason": "merge PR 3553 into arch-weekly-11-yaw",
+  "source_commit": "9923ea187e"
 }

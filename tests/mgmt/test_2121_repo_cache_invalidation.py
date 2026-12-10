@@ -63,7 +63,7 @@ def _patch_member_deps(monkeypatch, cached_repos, fresh_repos, synced_at):
     monkeypatch.setattr(repos_route.user_db, "get_user_repos_synced_at",
                         lambda uid: synced_at)
 
-    def _save(uid, repos, providers=None):
+    def _save(uid, repos, providers=None, **kwargs):
         calls["saved"] = list(repos)
         calls["saved_providers"] = list(providers) if providers is not None else None
         state["rows"] = list(repos)

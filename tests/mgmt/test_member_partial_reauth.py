@@ -61,7 +61,7 @@ def client():
     def _fake_get_synced_at(uid):
         return None  # 缓存无时间 → 视为过期 → stale-while-revalidate 后台刷新
 
-    def _fake_save(uid, repos, providers=None):
+    def _fake_save(uid, repos, providers=None, **kwargs):
         _saved_repos["repos"] = list(repos)
         _saved_repos["providers"] = list(providers) if providers is not None else None
         return True

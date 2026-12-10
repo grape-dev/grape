@@ -4829,7 +4829,8 @@ def init_user_repo_favorites_table():
         _mg_db.commit()
     _ensure_favorites_user_id_text()
 
-def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None = None):
+def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None = None,
+                    declared_providers: set[str] | None = None):
     """批量写入用户仓库缓存（repos 元素含 full_name/owner/name/...，full_name 无前缀）
 
     is_join 从用户自己的主动托管记录（mark_user_repo_join 写入的 is_join=1 AND is_admin=1）继承，
@@ -4838,8 +4839,12 @@ def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None
     providers：本次**真正刷新成功**的平台集合。给定时只替换这些平台的行，其余平台的旧缓存
     原样保留——否则某平台拉取失败（401/网络）时，先删后写会把它的整段缓存抹掉
     （2026-11-14 实锤：gitee 7 行刷新后 gitcode 58 + github 16 行一起消失）。None = 全量覆盖。
+
+    declared_providers（Issue #6560）：用户有身份或有 PAT 的平台集合。给定时先删掉
+    「前缀不在该集合」的全部缓存行——从未绑定平台的残留行（历史 K4 兜底错位数据）
+    在本次同步落库时自愈清除。None = 不做该清理（直接调用方保持旧语义）。
     """
-    from src.kernel.repo_key import to_repo_key
+    from src.kernel.repo_key import to_repo_key, parse_repo_key
     with db_lock:
         c = _mg_db.cursor()
         c.execute("SELECT repo_key FROM user_repos WHERE user_id=? AND is_join=1 AND is_admin=1", (user_id,))
@@ -4855,6 +4860,13 @@ def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None
                 c.execute(
                     "DELETE FROM user_repos WHERE user_id=? AND substr(repo_key, 1, ?) = ?",
                     (user_id, len(_prefix), _prefix))
+        if declared_providers is not None:
+            _declared = {str(p) for p in declared_providers}
+            c.execute("SELECT DISTINCT repo_key FROM user_repos WHERE user_id=?", (user_id,))
+            for (rk,) in c.fetchall():
+                if parse_repo_key(rk or "")[0] not in _declared:
+                    c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?",
+                              (user_id, rk))
         for r in repos:
             full_name = r.get("full_name", "") or r.get("repo_key", "")
             # 优先使用 repos 中已有的 repo_key（含 provider 前缀），否则用 full_name 生成
@@ -4884,6 +4896,31 @@ def get_user_repos(user_id: int, org_id: str = "") -> list[dict]:
              "created_at": r[7] or ""}
             for r in c.fetchall()
         ]
+
+def list_user_repo_rows() -> list[tuple[str, str]]:
+    """全量读取 ``(user_id, repo_key)``，供存量前缀错位清理脚本使用（Issue #6560）。"""
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT user_id, repo_key FROM user_repos")
+        return [(str(r[0]), str(r[1] or "")) for r in c.fetchall()]
+
+
+def delete_user_repo_keys(keys: list[tuple[str, str]]) -> int:
+    """按 ``(user_id, repo_key)`` 精确删除缓存行，返回实际删除数（Issue #6560）。
+
+    只认精确主键，不做 owner 判断——避免误删「仓 owner 不是本人」的协作者仓。
+    """
+    if not keys:
+        return 0
+    removed = 0
+    with db_lock:
+        c = _mg_db.cursor()
+        for uid, rk in keys:
+            c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?", (uid, rk))
+            removed += c.rowcount if c.rowcount and c.rowcount > 0 else 0
+        _mg_db.commit()
+    return removed
+
 
 def has_user_repo_row(user_id: "int | str", repo_key: str) -> bool:
     """该用户的仓库列表里是否有这条仓库（Issue #4962：关注写入的存在性判据）。
