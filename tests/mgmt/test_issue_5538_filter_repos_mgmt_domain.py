@@ -9,19 +9,22 @@ fail-closed 把全部托管仓标 _UNKNOWN_ORG → 主循环 continue 隐藏 →
 （repo not found）。``_member_org_ids`` 的 org_member 主库直查同病（降级为空集）。
 
 用例形态（仿 tests/insight/test_track_reject_ledger.py 的 seam 替身）：
-替身 ``db_registry.route_of``/``cursor``/``new_connection``/``domain_db``，按 domain
-分流到两个独立 sqlite 连接——
+替身 ``db_registry.route_of``/``cursor``/``new_connection``，按 domain 分流——
 - ``mgmt`` 域连接：managed_repos / organization / org_member / user_repos 全套 + 数据；
-- 进程主库替身（session_manager.db）：insight 形态，**不建** organization /
-  org_member（managed_repos 建 0 行空壳，对应真实 .164 的形态）。
+- 进程主库（session_manager.db）：整条替身成 insight 形态的 sqlite 连接，**不建**
+  organization / org_member（managed_repos 建 0 行空壳，对应真实 .164 的形态）。
 
-断言的核心是**连接分流**：修复前两个函数根本不问 domain（session_manager 直查，
-会被进程主库锁哨兵拦红）；修复后走 mgmt 域连接，从 mgmt 侧读到数据即绿。
+两道防线（QA #3557 I-1 整改）：
+1. ``session_manager.db`` 本身替身成 insight 形态库——谁绕过域连接直查主库，
+   读到的是空壳/缺表，断言立刻红（不再依赖「必须持锁才红」）；
+2. 进程主库锁换成哨兵——持锁直查同样立刻红。
+
+核心断言是**连接分流**：修复前两个函数根本不问 domain（session_manager 直查，
+两道防线都红）；修复后走 mgmt 域连接，从 mgmt 侧读到数据即绿。
 """
 import sqlite3
 import sys
 import os
-import threading
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -45,7 +48,7 @@ _MGMT_DDL = [
     "INSERT INTO organization VALUES ('org-1','team-a')",
     "INSERT INTO org_member VALUES ('org-1','42')",
     "INSERT INTO managed_repos VALUES ('gitcode:o/r','o','r','o/r',7,'','','',"
-    "'2026-12-10','','org-1',0,'','', '','', '')",
+    "'2026-12-10','','org-1',0,'','','','','')",
     "INSERT INTO user_repos VALUES ('42','gitcode:o/r','o','r','','Admin',1,1,'','')",
 ]
 
@@ -54,12 +57,15 @@ _LOCAL_DDL = [
     "CREATE TABLE managed_repos (repo_key TEXT PRIMARY KEY, repo_owner TEXT,"
     " repo_name TEXT, full_name TEXT, webhook_id INTEGER, bot_gitcode_token TEXT,"
     " gitcode_webhook_token TEXT, bot_username TEXT, created_at TEXT,"
-    " host_status TEXT DEFAULT '', org_id TEXT DEFAULT '', is_org_repo INTEGER DEFAULT 0)",
+    " host_status TEXT DEFAULT '', org_id TEXT DEFAULT '', is_org_repo INTEGER DEFAULT 0,"
+    " webhook_url TEXT DEFAULT '', vcs_status TEXT DEFAULT '',"
+    " vcs_missing_since TEXT DEFAULT '', vcs_last_error_code TEXT DEFAULT '',"
+    " vcs_next_probe_at TEXT DEFAULT '')",
 ]
 
 
 class _ForbiddenLock:
-    """进程级 db_lock 替身：被进入即说明走了主库直查（缺陷路径）。"""
+    """进程主库锁哨兵（防线二）：持锁直查主库立刻红。"""
 
     def __enter__(self):
         raise AssertionError(
@@ -70,33 +76,27 @@ class _ForbiddenLock:
         return False
 
 
-class _SharedConn:
-    """sqlite3 连接壳：cursor() 返回**支持 with 协议**的游标
-    （cursor_for 的调用方写法是 ``with cursor_for(...) as c:``）。"""
+class _LazyLocal:
+    """session_manager.db 替身（防线一）：cursor() 时才落到 insight 形态 sqlite。"""
 
     def __init__(self, raw: sqlite3.Connection):
         self._raw = raw
-        self._lock = threading.Lock()
 
     def cursor(self, *a, **kw):
         return self._raw.cursor(*a, **kw)
 
     def commit(self):
-        with self._lock:
-            self._raw.commit()
+        self._raw.commit()
 
     def rollback(self):
-        with self._lock:
-            self._raw.rollback()
+        self._raw.rollback()
 
 
 class _CtxCursor:
-    """sqlite3 游标 + with 协议（sqlite3.Cursor 本身支持 __enter__/__exit__，
-    这里只是显式包一层并记录调用次数）。"""
+    """sqlite3 游标 + with 协议（cursor_for 调用方写法是 ``with ... as c:``）。"""
 
-    def __init__(self, cur, opened_counter):
+    def __init__(self, cur):
         self._cur = cur
-        self._counter = opened_counter
 
     def __enter__(self):
         return self
@@ -132,24 +132,42 @@ def split_topology(monkeypatch):
     def _cursor(domain):
         assert domain == "mgmt", f"应只向 mgmt 域取连接，实际: {domain}"
         opened["mgmt"] += 1
-        return _CtxCursor(mgmt_raw.cursor(), opened)
+        return _CtxCursor(mgmt_raw.cursor())
 
     def _new_connection(domain, autocommit=True, pooled=True):
-        # get_user_repos/_mg_db 代理走 new_connection（同域语义，等价合法）：
-        # 这里不设断言，mgmt 侧统一回同一 sqlite 连接。
+        # _mg_db 代理（get_user_repos / favorites 等）走 new_connection：
+        # 同域语义，回 mgmt 库。
         opened["mgmt"] += 1
         return mgmt_raw
 
     monkeypatch.setattr(db_registry, "route_of", lambda d: "domain")
     monkeypatch.setattr(db_registry, "cursor", _cursor)
     monkeypatch.setattr(db_registry, "new_connection", _new_connection)
-    monkeypatch.setattr(db_registry, "domain_db", lambda d: None)
-    # 进程主库锁换成哨兵：只要有人绕过域连接直查主库，测试立刻红。
+    # 防线一：进程主库整条替身成 insight 形态库——绕过域连接直查主库时，
+    # 读到的是空壳/缺表，断言红（不依赖是否持锁）。
+    monkeypatch.setattr(session_manager, "db", _LazyLocal(local))
+    # 防线二：持锁直查也立刻红。
     monkeypatch.setattr(session_manager, "db_lock", _ForbiddenLock(), raising=False)
 
-    yield {"opened": opened, "raw": mgmt_raw, "local": local}
+    yield {"opened": opened, "mgmt": mgmt_raw, "local": local}
     mgmt_raw.close()
     local.close()
+
+
+def test_topology_is_insight_shaped(split_topology):
+    """形态自检：进程主库是 insight 形态（managed_repos 空壳、无 org 表）。
+
+    这里需要直接访问替身主库（绕开 db_lock 哨兵是本用例的本意），
+    走 fixture 暴露的 local 连接。
+    """
+    local = split_topology["local"]
+    c = local.cursor()
+    c.execute("select name from sqlite_master where type='table'")
+    names = {r[0] for r in c.fetchall()}
+    assert "managed_repos" in names
+    assert "organization" not in names and "org_member" not in names
+    c.execute("select count(*) from managed_repos")
+    assert c.fetchone()[0] == 0, "主库 managed_repos 必须是空壳（对应真实 .164）"
 
 
 def test_filter_repos_reads_managed_via_mgmt_domain(split_topology):
