@@ -1,25 +1,3 @@
-"""Takeover 租约过期回收 sweeper（Issue #4361）。
-
-背景：takeover token 只有 12h TTL，过期只在读路径懒清理会话；本地 agent 断网/挂掉
-后事件停在 ``takeover``（「接管中」），节点一直悬挂无人重派；而重派后旧 LocalRun 的
-迟到 finish 还可能覆盖新 run。
-
-本模块按 ``cleanup.py`` / ``sweep_no_session.py`` 的范式做周期回收：
-  1. 扫描 ``takeover_sessions``：``status='active'`` 且 ``lease_expires_at>0`` 已过期；
-  2. 条件 UPDATE 抢占：``status='expired' AND active_key=NULL AND generation=generation+1``
-     —— ``AND status='active'`` 保证多副本单飞；代际 +1 让该会话的迟到写入立即
-     ``409 stale_run``（围栏在状态判定之前，见 ``takeover.assert_run_generation``）；
-  3. 吊销 tko_ token；
-  4. 事件回落 ``queued``（审计语义上的「待重派」）；
-  5. 写一条 ``admin_action`` 审计（action=``takeover_lease_expired``，含租约/心跳/代际/原因）；
-  6. 复用 ``routes/events.py::redispatch_event_internal`` 重新派发当前节点（该通道自带
-     ``redispatch`` / ``redispatch_failed`` 审计）；重派失败把事件收敛 ``failed`` 并写原因，
-     不留 ``queued`` 悬挂。
-
-调度：``takeover_lease_sweep_loop`` 独立 60s 循环（租约 15min + 60s grace → 断网约
-16min 内回收，满足「20min 自动回落」验收），``_ReplicaLock`` 跨副本单飞；由
-``src/api/server_tasks.py::start_event_tasks`` 启动（单进程 main 与四进程 Event 同函数）。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -30,18 +8,12 @@ import time
 from src.kernel.config import log
 from src.domains.runtime.engine.cleanup import _ReplicaLock, _commit, _sweep_cursor
 
-# 租约过期后的宽限：避免边界处「心跳已在途」被误判失联（15min 租约 + 60s ≪ 20min 验收）。
 LEASE_GRACE_SECONDS = int(os.environ.get("GRAPE_TAKEOVER_LEASE_GRACE", "60"))
-# 独立扫描间隔（默认 60s，与 15min cleanup sweeper 解耦，保证回收时延）。
 LEASE_SWEEP_INTERVAL = int(os.environ.get("GRAPE_TAKEOVER_LEASE_SWEEP_INTERVAL", "60"))
-# 单轮处理上限：积压时避免一次性扫全表占住 Event 进程。
 LEASE_SWEEP_BATCH = int(os.environ.get("GRAPE_TAKEOVER_LEASE_SWEEP_BATCH", "50"))
-# request-finish 等待用户确认的提醒窗口；与 takeover.TAKEOVER_FINISH_WAIT 同源环境变量。
 FINISH_WAIT_SECONDS = int(os.environ.get("GRAPE_TAKEOVER_FINISH_WAIT", "1800"))
 
 
-# A13 观测接入（Issue #4361 架构守护）：sweeper 回收结果计数。注册失败降级 None，
-# 不阻断扫描路径；模式对齐 stale_uid.py（同层唯一注册点，tests 直接 import 本模块）。
 _takeover_lease_sweep_total = None
 try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
     from prometheus_client import Counter as _PC
@@ -56,7 +28,6 @@ except Exception as _e:  # noqa: BLE001
 
 
 def _metrics_inc(outcome: str) -> None:
-    """结果计数（labels: claimed / empty / scan_failed）；计数器不可用时静默。"""
     try:
         if _takeover_lease_sweep_total is not None:
             _takeover_lease_sweep_total.labels(outcome=outcome).inc()
@@ -65,8 +36,6 @@ def _metrics_inc(outcome: str) -> None:
 
 _REASON = "takeover lease expired (no heartbeat within lease window)"
 
-# 系统身份：内部通道用它绕过「用户级」归属校验（api_key 作用域已限定；审计 actor 可读）。
-# 不能传真实用户 —— sweeper 没有请求上下文，也不应以某人为归因。
 _SYSTEM_USER = {"id": 0, "username": "system:sweeper", "auth_type": "api_key",
                 "token": "-", "token_type": "api_key"}
 
@@ -82,7 +51,6 @@ def _now_iso() -> str:
 
 
 def _claim_expired(now: int) -> list[dict]:
-    """扫描并抢占过期 active 会话；返回本轮成功抢占的会话快照。"""
     cutoff = int(now) - max(0, LEASE_GRACE_SECONDS)
     claimed: list[dict] = []
     try:
@@ -100,10 +68,6 @@ def _claim_expired(now: int) -> list[dict]:
             for row in rows:
                 (sid, task_id, event_seq, repo_key, issue_id, agent_type,
                  generation, lease_exp, heartbeat) = row
-                # 条件 UPDATE：只有仍 active 的行会被抢占（并发安全 / 幂等）。
-                # generation+1：被回收会话的旧代写入立即 stale_run。
-                # 条件 UPDATE（CAS）：status 仍 active 且 lease 仍是扫描时读到的那一值才抢占。
-                # 期间有心跳续租（lease 变了）→ rowcount=0，本轮跳过（防误杀正常续租）。
                 cur = c.execute(
                     "UPDATE takeover_sessions SET status='expired', active_key=NULL, "
                     "generation=COALESCE(generation,0)+1, updated_at=? "
@@ -123,10 +87,6 @@ def _claim_expired(now: int) -> list[dict]:
                     "lease_expires_at": int(lease_exp or 0),
                     "last_heartbeat_at": int(heartbeat or 0),
                 })
-            # Issue #4361 复审 Standards#1：提交必须走 cleanup._commit() 惯用法，
-            # 禁用游标直连 commit（connection 属性）——legacy 单库 MySQL 下
-            # MySQLCompatCursor 无该属性，AttributeError 被吞 = 条件 UPDATE
-            # 从未显式提交（#4303 同类缺陷）。own 模式 autocommit 由 _commit 短路。
             _commit()
     except Exception as e:  # noqa: BLE001 - 扫描失败下轮重试
         log.warning(f"takeover-lease sweeper: scan failed: {e}")
@@ -151,20 +111,11 @@ _NON_TERMINAL = ("queued", "running", "pending", "dispatched", "takeover")
 
 
 def _prepare_event_queued(seq: int) -> bool:
-    """事件回落 queued（回收后等待重派），返回是否可以继续重派。
-
-    **不得降级终态**：若事件已被并行路径写成 completed/failed/cancelled（例如旧 run 的
-    finish 在回收崩溃前刚好落库），保持终态并放弃重派——回收只处理「还在跑的接管」。
-    条件 UPDATE 与 ``update_event_status`` 共用 ``db_lock → event_lock`` 锁序。
-    """
     if not seq:
         return False
     try:
         from src.kernel.lock_instrument import event_lock
 
-        # events / takeover_sessions 均归 runtime：统一走 runtime owner 游标（QA 复审硬违规 #2）。
-        # 锁序与 update_event_status 一致（db_lock → event_lock）；own 模式由 _sweep_cursor 的
-        # 独立连接 + autocommit 承担，避免与管理进程库混用导致「读不到刚抢占的会话」。
         with _sweep_cursor() as c, event_lock(seq):
             cur = c.execute(
                 "UPDATE events SET status='queued' "
@@ -172,16 +123,13 @@ def _prepare_event_queued(seq: int) -> bool:
                 (seq,),
             )
             if getattr(cur, "rowcount", 0) or 0:
-                # 同 Standards#1：禁止游标直连 commit（legacy 单库 MySQLCompatCursor
-                # 无 connection 属性），统一 _commit() 惯用法；db_lock 为 RLock，
-                # _sweep_cursor 临界区内重入安全（#4303）。
                 _commit()
                 return True
             c.execute("SELECT status FROM events WHERE seq=?", (seq,))
             row = c.fetchone()
         _status = str(row[0] or "") if row else ""
         if _status in _NON_TERMINAL:
-            return True  # 已是可重派状态（上一轮部分成功），继续重派
+            return True
         log.info(f"takeover-lease sweeper: event {seq} is {_status or 'missing'}, "
                  f"skip redispatch (terminal preserved)")
         return False
@@ -191,7 +139,6 @@ def _prepare_event_queued(seq: int) -> bool:
 
 
 def _audit_reclaim(info: dict) -> None:
-    """回收审计：admin_action，action=takeover_lease_expired（原因/租约/代际可查）。"""
     try:
         from src.domains.runtime.event_store import append_event
 
@@ -227,7 +174,6 @@ def _audit_reclaim(info: dict) -> None:
 
 
 def _session_still_expired(session_id: str) -> bool:
-    """抢占后复核：只有会话仍是 expired 才继续副作用（防与旧 run finish 竞态）。"""
     if not session_id:
         return False
     try:
@@ -241,7 +187,6 @@ def _session_still_expired(session_id: str) -> bool:
 
 
 def _redispatch_takeover_node(info: dict) -> bool:
-    """复用内部重派通道把当前节点重新派发；失败把事件收敛 failed（不留 queued 悬挂）。"""
     seq = int(info.get("event_seq") or 0)
     if not seq:
         log.warning(f"takeover-lease sweeper: session {info.get('id')} has no event_seq, skip redispatch")
@@ -269,12 +214,6 @@ def _redispatch_takeover_node(info: dict) -> bool:
 
 
 def sweep_finish_wait_once(now: int | None = None) -> int:
-    """单轮检查 request-finish 等待窗口；超过窗口写 overdue 提醒，不吊销、不重派。
-
-    为什么不能交给 15min 租约 sweeper：request-finish 之后 agent 已停止工作，
-    但用户还没点 finish；如果按租约过期回收并重派，会重复执行同一节点、并丢掉
-    已提交的完成内容。这里只标记 overdue + 写一条 task_message，保留会话给用户确认。
-    """
     _now_i = int(now if now is not None else _now())
     cutoff = _now_i - max(0, FINISH_WAIT_SECONDS)
     touched: list[tuple[str, str]] = []
@@ -324,21 +263,16 @@ def sweep_finish_wait_once(now: int | None = None) -> int:
             log.warning(f"takeover finish-wait sweeper: notify task={task_id} failed: {e}")
     if touched:
         log.info(f"takeover finish-wait sweeper: marked {len(touched)} overdue session(s)")
-    # QA round-9 F2（A13）：finish-wait 子路径与租约回收子路径（claimed/empty/scan_failed）
-    # 同口径计数——每个 sweeper 结果都必须可观测，缺一个 label 就是盲区。
     _metrics_inc("finish_wait_overdue" if touched else "finish_wait_clear")
     return len(touched)
 
 
 def sweep_expired_takeover_leases_once(now: int | None = None) -> int:
-    """单轮回收：返回成功回收（session expired）的会话数。幂等，可重复调用。"""
     _now_i = int(now if now is not None else _now())
     claimed = _claim_expired(_now_i)
     reclaimed = 0
     for info in claimed:
         reclaimed += 1
-        # 抢占后复核：旧 run 可能在抢占后立刻 finish（finish 入口围栏已过），
-        # 此时会话已不是 expired → 放弃副作用，避免把终态事件降级重派。
         if not _session_still_expired(info.get("id") or ""):
             log.info(f"takeover-lease sweeper: session {info.get('id')} changed after claim, "
                      f"skip side effects")
@@ -354,11 +288,6 @@ def sweep_expired_takeover_leases_once(now: int | None = None) -> int:
 
 
 async def takeover_lease_sweep_loop() -> None:
-    """Event/单进程共用：周期回收过期 takeover 租约（默认 60s）。
-
-    先睡一轮再扫：启动瞬间不急着判活（刚启动时租约数据可能正在被迁移/回填），
-    也避免测试用 TestClient 触发 lifespan 时与用例造出的「人为过期」行抢处理。
-    """
     await asyncio.sleep(LEASE_SWEEP_INTERVAL)
     while True:
         _lock = _ReplicaLock("grape:sweeper:takeover_lease")

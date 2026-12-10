@@ -7837,6 +7837,19 @@ def _operator_scene_name(raw_carried) -> str:
     return ""
 
 
+def _nicknames_by_usernames(usernames) -> dict:
+    """{username_lower: nickname}；账号表读取失败返回 {} 并告警。
+
+    昵称是展示增强，读不到时由展示层回退账号名，不阻断列表/详情。
+    """
+    try:
+        from src.domains.mgmt.public import nicknames_by_usernames
+        return nicknames_by_usernames(usernames)
+    except Exception as e:
+        log.warning(f"_nicknames_by_usernames failed: {e}")
+        return {}
+
+
 def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool = False,
                  limit: int = None, offset: int = 0) -> list[dict]:
     """查询 tasks 并富化（scene / stage / is_running / is_pr）为对外 dict（my_tasks / repo_all_tasks 共享）。
@@ -7871,6 +7884,9 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
     _keys = [(r[2] or "", f"#{r[3]}") for r in rows]
     _stage_map = _batch_fetch_issue_state(_keys)
     _running = _batch_running_agent_tasks(_keys)
+    # 创建人/负责人昵称一次批量查（按账号集合），列表/我的需求共用，杜绝逐行 N+1。
+    _nick_map = _nicknames_by_usernames(
+        [name for r in rows for name in (r[1], r[14])])
 
     # Issue #415: 仓库默认场景缓存（无 Issue 级场景时展示回退用，managed_repos.dev_scene）
     _repo_default_scene: dict[str, str] = {}
@@ -7960,6 +7976,9 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
             "parent_issue_id": r[13] or "",
             # Issue #805: 创建人（issue.created_by，建档固化，不随 assignee 流转变化）
             "creator": r[14] or "",
+            # Issue #6441：人员昵称（优先展示）；无账号/无昵称为空串，前端回退账号名。
+            "creator_nickname": _nick_map.get((r[14] or "").strip().lower(), ""),
+            "assignee_nickname": _nick_map.get((r[1] or "").strip().lower(), ""),
             # 组织需求/子单所属组织：需求中心据此加载组织下派详情。
             "org_id": r[15] or "",
             "scene_id": _scene_id,

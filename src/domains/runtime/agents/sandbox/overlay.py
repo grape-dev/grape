@@ -1,8 +1,3 @@
-"""Per-task HOME overlay 构建——引擎无关的中性模块。
-
-从 hermes_acp.py 迁移，避免 runtime.hermes → agent.hermes_acp → agent.sandbox.backends.bwrap 依赖链。
-hermes.py prepare_task_env 和 hermes_acp.py stream_execute 都从这里 import。
-"""
 import os
 import shutil
 import logging
@@ -11,13 +6,6 @@ log = logging.getLogger("devops-bot")
 
 
 def build_overlay_home(iso_home: str, src_home: str):
-    """构建 per-task HOME overlay——symlink 共享内容 + 可写目录 + 覆写配置。
-
-    - symlink 镜像共享 home 的所有内容（skills/plugins/auth 等）
-    - 覆写 config.yaml（tool_progress=new）
-    - 覆写 .env（pin HERMES_HOME + 保留凭据）
-    - state.db 保持 task-local（不 symlink，每个 task 独立）
-    """
     try:
         if os.path.isdir(src_home):
             for entry in os.listdir(src_home):
@@ -88,11 +76,6 @@ def build_overlay_home(iso_home: str, src_home: str):
 
 
 def cleanup_overlay(iso_home: str):
-    """清理 per-task HOME overlay（保留 state.db 供可能的续接，只删目录）。
-
-    从 hermes_acp.py 迁移。当前实际清理由 TaskResourceStack 统一管理（keep_overlays=True），
-    此函数保留供旧调用路径兼容。
-    """
     try:
         shutil.rmtree(iso_home, ignore_errors=True)
     except Exception:

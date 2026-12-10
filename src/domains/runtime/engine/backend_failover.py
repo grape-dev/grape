@@ -1,8 +1,3 @@
-"""Issue #3928：spawn 期后端不可用 → 自动重派 + runtime 熔断。
-
-与业务失败严格区分：只有「后端命令不存在 / 引擎启动器起不来」这类环境失败才走
-本模块；业务失败仍走原有瞬时重试 / 判死链路。
-"""
 from __future__ import annotations
 
 import os
@@ -16,8 +11,6 @@ from src.domains.runtime.engine.backend_capability import (
     canonical_engine_type,
 )
 
-#: 默认重派上限（实际值在调用期读 env，QA 复审 Optional：import 期求值会让
-#: ``GRAPE_BACKEND_FAILOVER_MAX`` 运行期不可调、用例也验证不到上限）。
 DEFAULT_FAILOVER_MAX = 2
 
 _STARTUP_RE = re.compile(
@@ -25,19 +18,15 @@ _STARTUP_RE = re.compile(
     r"failed\s+to\s+start\s+(?:the\s+)?engine|backend\s+(?:not\s+available|unavailable))",
     re.I)
 
-#: spawn 之前就失败的上报（agent.py `_execute_task_impl` 的 ``_error`` + ``_started=False``）：
-#: 这些路径根本没启动引擎，不能作为「后端可执行」的证据（QA 复审 R3）。
 _PRE_EXECUTION_RE = re.compile(
     r"^\s*(?:\[skill_mismatch\]|dependency\s+check\s+failed|"
     r"workspace\s+baseline|credential_\w+|platform_not_registered|empty_repo|"
     r"task\s+terminated\s+by\s+server)",
     re.I)
-#: 引擎进程内报错（spawn 成功后的失败文案）：可作为「引擎确实跑过」的证据。
 _ENGINE_EXECUTED_RE = re.compile(r"(engine\s+exit_code=|engine\s+errors:|no\s+done\s+event)", re.I)
 
 
 def _failover_max() -> int:
-    """重派上限（每次调用读 env，运行期可调）。"""
     try:
         return max(1, int(os.environ.get("GRAPE_BACKEND_FAILOVER_MAX", DEFAULT_FAILOVER_MAX)))
     except (TypeError, ValueError):
@@ -45,12 +34,6 @@ def _failover_max() -> int:
 
 
 def has_execution_evidence(text: str, exit_code=None) -> bool:
-    """失败上报是否带有「引擎真实执行过」的证据（QA 复审 R3）。
-
-    只有这种证据才允许释放熔断/复活实例；spawn 前的业务/配置类失败
-    （skill_mismatch、prompt 为空、skill 未配置、workspace baseline、credential_*、
-    dependency check 等）一律不算——它们没有验证后端 CLI 是否可执行。
-    """
     s = str(text or "")
     if _PRE_EXECUTION_RE.search(s):
         return False
@@ -63,14 +46,11 @@ def has_execution_evidence(text: str, exit_code=None) -> bool:
 
 
 def is_backend_unavailable_error(text: str) -> bool:
-    """错误文本是否属于「后端可执行文件/启动器不可用」的 spawn 期失败。"""
     s = str(text or "")
     if not s:
         return False
     if is_missing_cli_error(s):
         return True
-    # 引擎启动器/pre_exec 明确失败（spawn failed / engine startup failed）：换健康
-    # 同类型实例通常可恢复（缺二进制、本机资源/配置坏）；业务失败不走本通道。
     return bool(_STARTUP_RE.search(s))
 
 
@@ -79,7 +59,6 @@ def _db():
 
 
 def _lock():
-    """与 runtime 域既有约定同锁（同 backend_health._lock，QA 复审 Optional）。"""
     from src.kernel import db_registry
     if db_registry.uses_own_dsn("runtime"):
         return db_registry.domain_lock("runtime")
@@ -98,14 +77,6 @@ def _runtime_name(runtime_id: int) -> str:
 
 
 def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1) -> str:
-    """在 fail_task 终态写入前处理后端不可用失败。
-
-    返回：
-    - ``requeued``：已 requeue（调用方跳过本次判死）；
-    - ``already_requeued``：重复上报，任务已在 queued（调用方跳过）；
-    - ``exhausted``：重派超上限，已记录诊断（调用方按 failed 判死并告警）；
-    - ``not_backend``：非后端失败（调用方继续原链路）。
-    """
     if not task:
         return "not_backend"
     rid = int(task.get("runtime_id") or 0)
@@ -114,9 +85,6 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1) ->
 
     text = str(error or "")
     if not is_backend_unavailable_error(text):
-        # 非后端失败：只有「引擎真实执行过」的证据才释放熔断。spawn 前的
-        # skill_mismatch / prompt 为空 / skill 未配置 / workspace baseline /
-        # credential_* 等失败没有验证后端可执行性，释放会误复活缺 CLI 引擎（R3）。
         executed = has_execution_evidence(text, exit_code)
         try:
             with _lock():
@@ -150,7 +118,6 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1) ->
     attempts = int(attempts or 0)
     max_attempts = _failover_max()
 
-    # 先熔断故障 runtime（无论是否还能重派，故障实例都不应继续吞任务）
     circuit = backend_health.note_backend_failure(rid, reason)
     if attempts >= max_attempts:
         _append_error(task_id, {
@@ -167,7 +134,6 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1) ->
             f"attempts={attempts}/{max_attempts} reason={reason[:240]}")
         return "exhausted"
 
-    # 未超上限：requeue 回池，由健康同类型实例认领；故障实例已熔断。
     from src.domains.runtime.engine.transient_retry import _do_requeue
     _do_requeue(task_id)
     try:

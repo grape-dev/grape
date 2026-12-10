@@ -1,30 +1,17 @@
-"""A2A 派发解析交付 sha 并透传 context（Issue #5108 / #6389）。
-
-``payload.context`` 是调用方的不透明文本，正文里任意 40-hex 串都可能是评论 id，
-不能被 sha 归一改写。交付 PR head sha 只以独立结构化字段 ``delivery_sha`` 承载，
-派发时（run_a2a_dispatch，覆盖正常与排队 drain 两条路径）解析并落库，供事件详情
-回显与下游判定。``context_sha`` 仅记录 context 里显式声明的基准 sha，作为参考。
-"""
 from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
 
-# Issue #5981（Standards）：与 review_anchor.same_commit 去重，统一唯一实现。
-from src.kernel.sha_snapshot import same_commit as _same_commit  # Issue #5514/#5981: kernel.sha_snapshot is the canonical impl
+from src.kernel.sha_snapshot import same_commit as _same_commit
 
 CONTEXT_SHA_SOURCE = "a2a.context"
 DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
 DELIVERY_SHA_SOURCE_UNRESOLVED = "unresolved"
 
-# 权威口径（用户反馈原文）：本派发 context 若与 GRAPE_DELIVERY_SHA 不一致，
-# context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准。
 AUTHORITY_NOTE = "context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准"
 ALIGNED_NOTE = "context 基准 sha 与 GRAPE_DELIVERY_SHA 指向同一提交"
 
-# A13 观测接入（架构守护 S0a 整改 2026-11-30）：sha 权威对齐结果计数。
-# 注册失败降级 None 不阻断派发路径；重导入经 registry 锚点复用同一实例
-# （模式对齐 stale_uid.py _obs_counter，避免 DuplicateTimeseries 置 None）。
 _A2A_SHA_AUTHORITY_ANCHOR = "_grape_runtime_a2a_sha_authority_total"
 
 
@@ -57,7 +44,6 @@ except Exception as _e:  # noqa: BLE001
 
 
 def _metrics_sha_inc(operation: str, outcome: str) -> None:
-    """埋点失败不改变对齐判定（Metrics 不可用 = 降级观测）。"""
     if _a2a_sha_authority_total is not None:
         try:
             _a2a_sha_authority_total.labels(operation=operation, outcome=outcome).inc()
@@ -65,20 +51,12 @@ def _metrics_sha_inc(operation: str, outcome: str) -> None:
             pass
 
 
-# 至少含一个 a-f 的 7~64 位十六进制串（Issue #5440：SHA-1=40 / SHA-256=64）；
-# 排除纯数字（issue/日期等）避免误判，边界断言防止命中更长 alnum 串的片段。
 _SHA_RE = re.compile(r"(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}(?![0-9A-Za-z])")
 
-# 「基准」语义提示词：优先取紧邻这些词的 sha，避免把正文里的其它提交号当基准。
 _BASIS_HINTS = ("为基准", "基准", "base", "head", "sha", "commit", "提交")
 
 
 def extract_reference_sha(context: str) -> str:
-    """从 context 文本提取显式声明为基准的 sha（无则空串）。
-
-    只接受紧邻「为基准/基准/base/head/sha/commit/提交」语义线索的 token；裸 40-hex
-    串（评论 id 等）不当作基准，避免结构化字段误标。返回原文形态，不擅自补齐短 sha。
-    """
     text = str(context or "")
     if not text:
         return ""
@@ -96,14 +74,6 @@ def extract_reference_sha(context: str) -> str:
 
 
 def reconcile_context_sha(context: str, delivery_sha: str) -> dict:
-    """记录 context 的显式基准 sha，正文始终原样返回。
-
-    context 为不透明文本，改写会把评论 id 等 40-hex 串误换成交付 sha；交付 sha 由
-    调用方以独立字段承载。``context_sha_original`` 在基准 sha 与交付 sha 不一致
-    （含交付 sha 缺失）时填入，供审计对比。
-
-    返回 ``{context, context_sha, context_sha_original}``。
-    """
     text = str(context or "")
     original = extract_reference_sha(text)
     target = (delivery_sha or "").strip()
@@ -125,18 +95,6 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
                                 resolved_at: str = "",
                                 resolver=None,
                                 capture_base: bool = False) -> dict:
-    """构造 context/delivery 双 sha 的 payload 字段（context 原样透传）。
-
-    仅在「带 PR 号」且「目标是 inspector（qa）或 context 已带基准 sha」时解析交付 sha，
-    避免给所有 A2A 交办增加一次 PR 查询。context 文本不被改写；交付 sha 走
-    ``delivery_sha`` 字段。解析失败不抛异常：保留 context 并写权威标注，派发继续。
-
-    Issue #5514：``capture_base=True`` 时即使目标不是 inspector、context 也无 sha，
-    也解析同一 ``pulls get`` 响应里的目标分支 base sha 并写入 ``target_base_sha``
-    快照（派发卡片必须携带目标 base）。默认 False 保持存量调用行为不变。
-
-    返回：``{context, ...payload fields...}``；不适用时返回 ``{}``。
-    """
     text = str(context or "")
     pr = str(pr_number or "").strip()
     if not pr:
@@ -157,10 +115,6 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
     try:
         if resolver is None:
             from src.domains.runtime.engine.repogit import resolve_pr_head_from_api
-            # B2（平台第2轮复审）：与门禁侧同一解析器同一重试口径
-            # （qa_verdict_dispatch_guard._LIVE_HEAD_ATTEMPTS，#4842 有界重试）
-            # ——避免「门禁3次放行而交付sha侧2次即降级」的分叉归因。
-            # <undecided: 需要 PR head 解析抖动失败率实测定值>。
             try:
                 from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
                     _LIVE_HEAD_ATTEMPTS as _ATTEMPTS)
@@ -196,8 +150,6 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
         "sha_authority": ("delivery_sha" if delivery_sha
                           else ("context_sha" if final_context_sha else "")),
     }
-    # Issue #5514：仅派发路径（capture_base=True）写目标 base 快照；默认 False
-    # 严格保持存量返回结构不变（不额外产出 target_base_sha="" / source=unresolved）。
     if capture_base:
         from src.kernel.sha_snapshot import snapshot_fields
         fields.update(snapshot_fields(base_sha, base_ref, resolved_at=resolved))
@@ -218,10 +170,6 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
 
 
 def build_event_sha_echo(payload: dict) -> dict | None:
-    """事件详情回显结构：context sha 与 delivery sha（含来源/生成时点）。
-
-    历史事件没有这些字段时返回 None（展示端兼容降级，不伪造）。
-    """
     if not isinstance(payload, dict):
         return None
     keys = ("context_sha", "delivery_sha", "sha_authority_note",
@@ -244,7 +192,6 @@ def build_event_sha_echo(payload: dict) -> dict | None:
         "authoritative_sha": ("delivery_sha" if delivery_sha
                               else ("context_sha" if context_sha else "")),
         "authority_note": str(payload.get("sha_authority_note") or ""),
-        # Issue #5514：目标 base sha 快照与失配标记。
         "target_base_sha": str(payload.get("target_base_sha") or ""),
         "target_base_ref": str(payload.get("target_base_ref") or ""),
         "target_base_sha_source": str(payload.get("target_base_sha_source") or ""),

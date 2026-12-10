@@ -1,22 +1,13 @@
-"""跨平台统一事件类型规范（Canonical Event Types）。
-
-所有 VCS backend 归一化时必须映射到这些类型。
-不同平台的 webhook payload 结构不同，但归一化后 event_type 统一。
-
-参见 docs/weekly-02/issue-49-multi-vcs-extension-design.md §3.1
-"""
 from src.kernel.config import log
 
-# === Issue 事件 ===
 ISSUE_OPENED    = "issue_opened"
-ISSUE_UPDATED   = "issue_updated"      # 内容更新（title/description 变更）
+ISSUE_UPDATED   = "issue_updated"
 ISSUE_CLOSED    = "issue_closed"
 ISSUE_REOPENED  = "issue_reopened"
 ISSUE_ASSIGNED  = "issue_assigned"
 ISSUE_LABELED   = "issue_labeled"
 ISSUE_COMMENT   = "issue_comment"
 
-# === PR 事件 ===
 PR_OPENED       = "pull_request_opened"
 PR_UPDATED      = "pull_request_updated"
 PR_CLOSED       = "pull_request_closed"
@@ -24,64 +15,52 @@ PR_MERGED       = "pull_request_merged"
 PR_REVIEW       = "pull_request_review"
 PR_COMMENT      = "note_hook_pr"
 
-# === 其他 ===
 PUSH            = "push"
 TAG_CREATED     = "tag_created"
 RELEASE_CREATED = "release_created"
-# Issue #657/#1758：派发前技能解析失败（fail-fast 事件类型，weekly-11 引入）
 SKILL_RESOLVE_FAILED = "skill_resolve_failed"
 BUILD_START     = "build_start"
 BUILD_FAILURE   = "build_failure"
 DEPLOY_START    = "deploy_start"
 DEPLOY_FINISH   = "deploy_finish"
 
-# 所有需要阶段矩阵路由的事件
 ROUTABLE_EVENTS = {
     ISSUE_OPENED, ISSUE_UPDATED, ISSUE_COMMENT, ISSUE_LABELED,
     PR_OPENED, PR_UPDATED, PR_MERGED, PR_COMMENT, PR_REVIEW,
 }
 
-# 不需要 Agent 处理的事件（直接过滤，不创建 event）
 SKIP_EVENTS = {
     ISSUE_CLOSED, ISSUE_REOPENED, ISSUE_ASSIGNED,
     PR_CLOSED, PUSH,
 }
 
-# 副作用事件（执行副作用后短路，不进入 Agent）
 SIDE_EFFECT_EVENTS = {
-    ISSUE_CLOSED,  # → close_issue_tasks
+    ISSUE_CLOSED,
 }
 
-# 所有 Issue 事件
 ALL_ISSUE_EVENTS = {
     ISSUE_OPENED, ISSUE_UPDATED, ISSUE_CLOSED, ISSUE_REOPENED,
     ISSUE_ASSIGNED, ISSUE_LABELED, ISSUE_COMMENT,
 }
 
-# 所有 PR 事件
 ALL_PR_EVENTS = {
     PR_OPENED, PR_UPDATED, PR_CLOSED, PR_MERGED, PR_REVIEW, PR_COMMENT,
 }
 
-# 统一 changes 键名映射（各平台 → canonical）
 CHANGES_KEY_MAP = {
-    # GitCode
     "description": "description",
     "title": "title",
     "assignees": "assignees",
     "labels": "labels",
-    # GitHub
     "body": "description",
     "assignee": "assignees",
     "label": "labels",
-    # GitLab
     "assignee_id": "assignees",
     "assignee_ids": "assignees",
 }
 
 
 def normalize_changes(raw_changes: dict) -> dict:
-    """将平台专有 changes 键名统一为 canonical 键名。"""
     if not isinstance(raw_changes, dict):
         return {}
     result = {}
@@ -96,7 +75,6 @@ _PR_CHANGE_NEW_KEYS = ("current", "new", "to", "after")
 
 
 def _pr_change_pair(value):
-    """提取 changes 条目的 (旧值, 新值)，兼容 previous/current、old/new、from/to。"""
     if not isinstance(value, dict):
         return "", ""
     old = ""
@@ -113,13 +91,6 @@ def _pr_change_pair(value):
 
 
 def pr_target_branch_changed(payload: dict) -> bool:
-    """判断 PR 更新事件是否伴随目标分支变化（Issue #4185）。
-
-    仅当 changes 中确实出现 target_branch 变更条目时判定；兼容
-    previous/current、old/new、from/to 前后值形态。字段缺失或前后相等时
-    返回 False，保持旧行为（缺失/相等按未变化处理）；字段出现但取不到前后
-    值时视为已变更（宁可放行重新匹配，也不静默丢失订阅触发）。
-    """
     if not isinstance(payload, dict):
         return False
     changes = payload.get("_changes")
@@ -137,11 +108,6 @@ def pr_target_branch_changed(payload: dict) -> bool:
 
 
 def pr_update_triggers_subscription(payload: dict) -> bool:
-    """PR update 是否触发 PR 订阅匹配（Issue #4185 单点判定，四处复用）。
-
-    触发条件：有新 commit（payload.commits 或 object_attributes.oldrev 非空）
-    或目标分支变化（pr_target_branch_changed）。两者皆无 → False（跳过）。
-    """
     if not isinstance(payload, dict):
         return False
     _oa = payload.get("object_attributes", {}) or {}
@@ -149,11 +115,6 @@ def pr_update_triggers_subscription(payload: dict) -> bool:
             or bool(_oa.get("oldrev"))
             or pr_target_branch_changed(payload)):
         return True
-    # GitHub pull_request 载荷既无 commits 数组也无 object_attributes.oldrev（只有
-    # pull_request.commits **计数**）：canonical 出口把 synchronize 归一成 update 后，
-    # 上面三条恒假 → 真推新提交也被判「无新提交」而 skip（PR 复审不再触发）。
-    # GitHub 在顶层给 before/after 两个 head SHA：synchronize 时两者不同；labeled /
-    # edited 等纯元数据动作两者相同 → 仍按「无新提交」过滤。
     _before = str(payload.get("before") or "").strip()
     _after = str(payload.get("after") or "").strip()
     return bool(_before and _after and _before != _after)
@@ -162,10 +123,6 @@ def pr_update_triggers_subscription(payload: dict) -> bool:
 SKILL_RESOLVE_FAILED = "skill_resolve_failed"
 
 
-# === Issue #5204：push 驱动的 MR head 重解析单点实现在 pr_resync ===
-# （旧 push_target_branch / push_head_tip / push_requires_pr_resync 薄封装已删除：
-#  生产决策路径统一走 event_pipeline.note_push_event + git_repo_api 读侧重解析，
-#  这三个函数无任何生产调用，仅测试引用，属死代码，按 QA 意见清理。）
 
 FILE_EVENT_TYPES = {PUSH, PR_MERGED, PR_UPDATED}
 
@@ -192,7 +149,6 @@ def _file_path(item) -> str:
 
 
 def _file_entry(item) -> dict:
-    """文件条目统一为 {"path": str, "sha": optional}。"""
     path = _file_path(item)
     if not path:
         return {}
@@ -241,7 +197,6 @@ def _collect_from_file_item(item: dict, added, modified, deleted,
     elif status in _STATUS_ADDED or item.get("new_file") is True:
         _append_unique(added, entry, seen_added)
     elif status in _STATUS_MODIFIED or item.get("renamed_file") is True:
-        # rename：旧路径进 deleted，新路径进 added，保证删除清单可用于守卫预检
         old = item.get("old_path") or item.get("previous_filename") or ""
         if old:
             _append_unique(deleted, {"path": old}, seen_deleted)
@@ -254,8 +209,6 @@ def _collect_from_file_item(item: dict, added, modified, deleted,
 
 def _collect_normalized(source, added, modified, deleted,
                         seen_added, seen_modified, seen_deleted) -> None:
-    # 三个桶各用独立 seen：同一路径在 add/modify→delete 的多次 commit 中
-    # 必须分别保留，deleted 不得因前序 added/modified 去重被吞掉（Issue #996 AC）。
     for key, bucket, seen in (("added", added, seen_added),
                               ("modified", modified, seen_modified),
                               ("deleted", deleted, seen_deleted)):
@@ -266,16 +219,6 @@ def _collect_normalized(source, added, modified, deleted,
 
 
 def normalize_files(source, limit: int = FILES_BUCKET_LIMIT) -> dict:
-    """把各平台 payload / commits / files 归一为 files{added,modified,deleted}。
-
-    支持输入：
-    - dict 已含 added/modified/deleted（幂等复用）；
-    - webhook payload（含 commits / files / changes）；
-    - list（commit 列表或 file 列表）。
-
-    返回 {"added": [{"path",...}], "modified": [...], "deleted": [...],
-          "truncated": bool}。deleted 全量保留；仅 added/modified 受 limit 截断。
-    """
     added: list = []
     modified: list = []
     deleted: list = []
@@ -296,8 +239,6 @@ def normalize_files(source, limit: int = FILES_BUCKET_LIMIT) -> dict:
         elif isinstance(source, dict):
             _collect_normalized(source, added, modified, deleted,
                                 seen_added, seen_modified, seen_deleted)
-            # 顶层 *files 别名（Issue #996 复审）：deleted_files / changed_files
-            # 不依赖 normalize_changes 折叠，normalize_files 直接识别。
             _collect_normalized(
                 {"added": source.get("added_files"),
                  "modified": source.get("changed_files") or source.get("modified_files"),
@@ -317,7 +258,6 @@ def normalize_files(source, limit: int = FILES_BUCKET_LIMIT) -> dict:
                                                     seen_added, seen_modified, seen_deleted)
             files = source.get("files")
             if isinstance(files, dict):
-                # 幂等复用已归一化形态 payload.files
                 _collect_normalized(files, added, modified, deleted,
                                     seen_added, seen_modified, seen_deleted)
             elif isinstance(files, list):
@@ -334,14 +274,12 @@ def normalize_files(source, limit: int = FILES_BUCKET_LIMIT) -> dict:
                         _collect_from_file_item(item, added, modified, deleted,
                                                 seen_added, seen_modified, seen_deleted)
             elif isinstance(changes, dict):
-                # 文件维度键可能位于 changes 内部（不折叠为同一键）
                 _collect_normalized(
                     {"added": changes.get("added_files") or changes.get("added"),
                      "modified": changes.get("changed_files") or changes.get("modified"),
                      "deleted": changes.get("deleted_files") or changes.get("deleted")},
                     added, modified, deleted,
                     seen_added, seen_modified, seen_deleted)
-            # GitLab MR / GitCode diff：object_attributes.changes（dict 形态）
             oa = source.get("object_attributes")
             if isinstance(oa, dict) and isinstance(oa.get("changes"), list):
                 for item in oa["changes"]:

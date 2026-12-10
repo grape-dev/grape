@@ -1,0 +1,167 @@
+"""A2A 出站派发准入（Issue #6407）。
+
+批量交办在单轮内突发大量 handoff 时，下游调度会取消部分任务。本模块按
+``(repo_key, issue_id, target_agent)`` 维度维护进程内滑动窗口，把同一单的
+目标派发限制在配置上限内；超限的请求由调用方复用持久 queued 通道延后投放，
+不新建事件、不落终态失败。
+
+多主控部署时计数按进程隔离，作为保护性阈值而非精确配额（Spec 已声明可近似）。
+"""
+from __future__ import annotations
+
+import math
+import os
+import threading
+import time
+from collections import deque
+
+#: 单个 (repo,issue,agent) 窗口内的派发上限。默认值取保守值以约束突发，
+#: 可用 ``A2A_DISPATCH_MAX_PER_WINDOW`` 覆盖。
+DEFAULT_MAX_PER_WINDOW = 50
+#: 滑动窗口长度（秒）。
+DEFAULT_WINDOW_SEC = 60.0
+#: 相邻批次的最小间隔（毫秒），超限事件按此间隔延后重投。
+DEFAULT_BATCH_INTERVAL_MS = 500
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def admission_config() -> dict:
+    """读取准入配置（非法/未设置回退默认值）。"""
+    max_per_window = _env_int("A2A_DISPATCH_MAX_PER_WINDOW", DEFAULT_MAX_PER_WINDOW)
+    window_sec = _env_float("A2A_DISPATCH_WINDOW_SEC", DEFAULT_WINDOW_SEC)
+    batch_interval_ms = _env_int("A2A_DISPATCH_BATCH_INTERVAL_MS",
+                                 DEFAULT_BATCH_INTERVAL_MS)
+    return {
+        "max_per_window": max(1, max_per_window),
+        "window_sec": window_sec,
+        "batch_interval_ms": max(0, batch_interval_ms),
+    }
+
+
+_LOCK = threading.Lock()
+#: key=(repo_key, issue_id, agent) → 窗口内已准入派发的单调时间戳。
+_WINDOWS: dict[tuple[str, str, str], deque] = {}
+
+
+def _admission_key(repo_key: str, issue_id, agent: str) -> tuple[str, str, str]:
+    return (str(repo_key or ""), str(issue_id or ""), str(agent or ""))
+
+
+def _prune(window: deque, cutoff: float) -> None:
+    while window and window[0] <= cutoff:
+        window.popleft()
+
+
+def admit(repo_key: str, issue_id, agent: str, *, now: float | None = None) -> dict:
+    """尝试为一次派发准入；返回决策明细（不修改事件状态）。
+
+    ``allowed=True`` 时已把本次派发计入窗口；``allowed=False`` 时给出至少
+    ``batch_interval_ms`` 的延后建议（窗口未腾出则按窗口剩余时间）。
+    """
+    cfg = admission_config()
+    limit = cfg["max_per_window"]
+    window_sec = cfg["window_sec"]
+    batch_interval_ms = cfg["batch_interval_ms"]
+    ts = time.monotonic() if now is None else float(now)
+    key = _admission_key(repo_key, issue_id, agent)
+    cutoff = ts - window_sec
+    with _LOCK:
+        window = _WINDOWS.get(key)
+        if window is None:
+            window = deque()
+            _WINDOWS[key] = window
+        _prune(window, cutoff)
+        count = len(window)
+        if count < limit:
+            window.append(ts)
+            result = {
+                "allowed": True,
+                "limit": limit,
+                "window_sec": window_sec,
+                "batch_interval_ms": batch_interval_ms,
+                "count": count + 1,
+                "remaining": max(0, limit - count - 1),
+                "retry_after_ms": 0,
+            }
+        else:
+            remaining_sec = max(0.0, window_sec - (ts - window[0])) if window else 0.0
+            result = {
+                "allowed": False,
+                "limit": limit,
+                "window_sec": window_sec,
+                "batch_interval_ms": batch_interval_ms,
+                "count": count,
+                "remaining": 0,
+                "retry_after_ms": max(batch_interval_ms,
+                                      int(math.ceil(remaining_sec * 1000))),
+            }
+        if not window:
+            _WINDOWS.pop(key, None)
+        return result
+
+
+def snapshot(repo_key: str, issue_id, agent: str, *, now: float | None = None) -> dict:
+    """当前窗口计数快照（供观测/诊断，不改变窗口）。"""
+    cfg = admission_config()
+    ts = time.monotonic() if now is None else float(now)
+    key = _admission_key(repo_key, issue_id, agent)
+    with _LOCK:
+        window = _WINDOWS.get(key)
+        if window is None:
+            count = 0
+        else:
+            _prune(window, ts - cfg["window_sec"])
+            count = len(window)
+            if not window:
+                _WINDOWS.pop(key, None)
+    return {"count": count, "limit": cfg["max_per_window"],
+            "window_sec": cfg["window_sec"],
+            "batch_interval_ms": cfg["batch_interval_ms"]}
+
+
+def reset() -> None:
+    """清空窗口状态（测试用）。"""
+    with _LOCK:
+        _WINDOWS.clear()
+
+
+_STATUS_ALIASES = {
+    "dispatched": "dispatched",
+    "ok": "dispatched",
+    "queued": "queued",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "task_cancelled": "cancelled",
+    "failed": "failed",
+}
+
+
+def build_summary(items: list[dict], *, window_sec: float = 0,
+                  limit: int = 0) -> dict:
+    """把逐条派发结果汇总为 dispatched/queued/cancelled/failed 计数（Issue #6407）。"""
+    summary = {"dispatched": 0, "queued": 0, "cancelled": 0, "failed": 0}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        bucket = _STATUS_ALIASES.get(str(item.get("status") or "").strip().lower())
+        if bucket:
+            summary[bucket] += 1
+    if limit:
+        summary["limit"] = int(limit)
+    if window_sec:
+        summary["window_sec"] = window_sec
+    return summary

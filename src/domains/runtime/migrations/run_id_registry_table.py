@@ -1,15 +1,3 @@
-"""run_id 全局唯一注册表（迁移 202611280004，Issue #4913）。
-
-uuid4 碰撞概率极低但非零；claim/takeover 并发生成 run_id 时需要一个跨进程
-原子占位点，冲突必须显式报错而不是静默复用。注册表以 ``run_id`` 为主键
-（UNIQUE），由 runtime 域进程在 ``db_pair("runtime")`` 上创建。
-
-- 新表必须走 ``register_migration``（架构闸判例 #4088/#785/#995）：只加进冻结
-  老轨 ``_NEW_TABLES`` 对存量库无效；
-- 缺表时 ``run_identity.allocate_run_id`` 退化为跨表存在性检查（滚动升级窗口），
-  不阻断 claim 主链路；
-- ``post_check`` 断言表在场才盖章。
-"""
 from __future__ import annotations
 
 _TABLE = "grape_t_run_id_registry"

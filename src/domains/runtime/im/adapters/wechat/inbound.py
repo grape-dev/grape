@@ -1,24 +1,3 @@
-"""微信入站翻译 —— `WeixinMessage` → `InboundMessage` 信封（Issue #1728 M1）。
-
-真实帧形态（`docs/protocol_zh_CN.md` §3.3）：
-
-    {"msgs": [{"seq": 1, "message_id": 7001, "from_user_id": "u@im.wechat",
-               "to_user_id": "bot@im.wechat", "client_id": "...",
-               "message_type": 1, "message_state": 2,
-               "context_token": "ctx-1", "item_list": [
-                    {"type": 1, "text_item": {"text": "hello"}},
-                    {"type": 2, "image_item": {"media": {...}, "aeskey": "..."}}],
-               "ref_msg": {"message_id": 6988, "item_list": [...]}}],
-     "get_updates_buf": "cursor-2"}
-
-防坑：
-  1. `message_type=2`（Bot 自己）直接丢弃，避免自回环；
-  2. `message_id` 作去重键（`wechat:<bot_id>:<message_id>`）；
-  3. `chat_id = from_user_id`（微信单聊），`sender` 同值；
-  4. 语音用 `voice_item.text`（微信侧转写）当正文；无转写 → 友好提示文本；
-  5. 空内容（无可见项）→ 返回 None，channel 侧计 `inbound_empty`；
-  6. 解析异常返回 None（绝不穿透轮询循环）。
-"""
 from __future__ import annotations
 
 import logging
@@ -67,7 +46,6 @@ def _ref_text(ref_msg: Any) -> str:
 
 
 def message_to_inbound(msg: Any, *, bot_id: str = "") -> InboundMessage | None:
-    """单条 `WeixinMessage` → `InboundMessage`；Bot 自消息/空内容返回 None。"""
     data = as_dict(msg)
     if not data:
         return None
@@ -94,7 +72,6 @@ def message_to_inbound(msg: Any, *, bot_id: str = "") -> InboundMessage | None:
             if voice_text:
                 continue
             has_voice_without_text = True
-            # 语音即使无转写也保留媒体引用（后续可尝试下载）
         ref_type = _MEDIA_TYPE.get(kind)
         if ref_type is None:
             continue

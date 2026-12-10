@@ -1,17 +1,3 @@
-"""微信扫码绑定（Issue #1728 M1/§5.1）——取码 + 状态短轮询代理 + 凭证产出。
-
-协议（`docs/protocol_zh_CN.md` §3.1）：
-  - `POST /ilink/bot/get_bot_qrcode?bot_type=3` body `{"local_token_list": []}`
-    → `qrcode`、`qrcode_img_content`；
-  - `GET /ilink/bot/get_qrcode_status?qrcode=…` **长轮询 35s**，可能返回
-    `need_verifycode`（需手机上看 PIN 再提交）；
-  - `confirmed` 产出 `bot_token` / `ilink_bot_id` / `baseurl` / `ilink_user_id`；
-  - `expired` / `verify_code_blocked` 需重新取码，刷新计数 > 3 停止；
-  - `scaned_but_redirect` 后轮询改到 `redirect_host`。
-
-本模块只负责**登录状态机**（进程内 TTL 10min，单进程足够；重启丢二维码属可接受，
-前端重新点一次）。凭证落 `grape_t_channel_installation` 在 API 路由层完成。
-"""
 from __future__ import annotations
 
 import logging
@@ -25,8 +11,7 @@ from .protocol import WechatApiError, WechatClient, as_str
 log = logging.getLogger(__name__)
 
 LOGIN_TTL = 600.0
-STATUS_CACHE_TTL = 2.0  # qrcode 状态短轮询缓存：ilink 状态机最小推进粒度约 1-2s，
-                        # 2s 内复用上一结果可挡住多标签页轮询放大，又不影响扫码实时性。
+STATUS_CACHE_TTL = 2.0
 MAX_REFRESH = 3
 
 STATUS_WAIT = "wait"
@@ -38,7 +23,6 @@ STATUS_BLOCKED = "verify_code_blocked"
 
 
 def _redirect_base_url(host: str) -> str:
-    """`redirect_host` → 可用基址：无 scheme 时补 https://。"""
     host = as_str(host).strip().rstrip("/")
     if not host:
         return ""
@@ -83,7 +67,6 @@ class WechatLoginSession:
 
 
 class WechatLoginManager:
-    """进程内扫码登录状态机（注入 `client_factory` / `clock` 便于测试）。"""
 
     def __init__(self, *,
                  client_factory: Callable[[], WechatClient] | None = None,
@@ -162,7 +145,6 @@ class WechatLoginManager:
             body.get("status") or body.get("state") or body.get("qrcode_status"))
         if as_str(body.get("redirect_host")):
             session.redirect_host = as_str(body.get("redirect_host"))
-            # `scaned_but_redirect` 后轮询必须改到 redirect_host，否则仍打旧 host
             client.with_base_url(_redirect_base_url(session.redirect_host))
         if upstream == STATUS_CONFIRMED or as_str(body.get("bot_token")):
             return self._on_confirmed(session, body)
@@ -210,8 +192,6 @@ class WechatLoginManager:
 
     def _on_confirmed(self, session: WechatLoginSession, body: dict) -> dict:
         baseurl = as_str(body.get("baseurl")) or as_str(body.get("base_url"))
-        # 诊断：只记字段名与形态（类型/长度/是否含冒号），绝不计值 —— 用于核对
-        # bot_token 到底取自回包哪个字段（线上曾出现绑进来的是 "<id>@im.bot" 截断串）。
         try:
             shapes = {}
             for _k, _v in (body or {}).items():
@@ -256,7 +236,7 @@ class WechatLoginManager:
         self._sessions.pop(as_str(login_id), None)
         self._clients.pop(as_str(login_id), None)
 
-    def _clear(self) -> None:  # 测试用
+    def _clear(self) -> None:
         self._sessions.clear()
         self._clients.clear()
 

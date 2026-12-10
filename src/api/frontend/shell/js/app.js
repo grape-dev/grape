@@ -866,7 +866,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       var icon = isAdd ? '' : _repoIconOfValue(v);
       var cls = 'sb-repoopt' + (isAdd ? ' sb-repoopt-add' : '') + (o.selected ? ' is-selected' : '');
       return '<button type="button" class="' + cls + '" data-val="' + _escOpt(v)
-        + '" onclick="app.pickSidebarRepo(this.dataset.val)">'
+        + '" title="' + _escOpt(text) + '" onclick="app.pickSidebarRepo(this.dataset.val)">'
         + (icon ? '<span class="sb-repoopt-icon">' + icon + '</span>' : '')
         + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>';
     }
@@ -925,9 +925,11 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     if (text) {
       label.textContent = text;
+      label.setAttribute('title', text);
       label.classList.remove('is-placeholder');
     } else {
       label.textContent = I18N.t('app.repo.select') || '选择仓库...';
+      label.removeAttribute('title');
       label.classList.add('is-placeholder');
     }
   }

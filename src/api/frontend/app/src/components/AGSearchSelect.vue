@@ -14,6 +14,7 @@
       class="agss-trigger"
       :class="{ 'is-error': !!errorText }"
       :disabled="disabled"
+      :title="selectedLabel || placeholder"
       :aria-expanded="open ? 'true' : 'false'"
       :aria-controls="pid"
       @click.stop="toggle"
@@ -60,6 +61,7 @@
               :class="{ 'is-active': it.idx === activeIndex, 'is-selected': it.option.value === modelValue }"
               role="option"
               :aria-selected="it.option.value === modelValue"
+              :title="it.option.label || it.option.name"
               @mouseenter="activeIndex = it.idx"
               @click.stop="choose(it.option.value)"
             >
@@ -137,15 +139,16 @@ function place() {
   const r = el.getBoundingClientRect()
   const vw = window.innerWidth || 1024
   const vh = window.innerHeight || 768
-  const width = Math.max(r.width, 200)
+  const width = Math.min(Math.max(r.width, 260), MENU_W, vw - 16)
   const left = Math.max(8, Math.min(r.left, vw - width - 8))
   let top = r.bottom + 4
   if (top + MENU_H_GUESS > vh - 8) top = Math.max(8, r.top - MENU_H_GUESS - 4)
   menuStyle.value = {
     top: `${Math.round(top)}px`,
     left: `${Math.round(left)}px`,
+    width: `${Math.round(width)}px`,
     minWidth: `${Math.round(width)}px`,
-    maxWidth: `${MENU_W}px`,
+    maxWidth: `${Math.round(width)}px`,
   }
 }
 
@@ -232,9 +235,10 @@ onBeforeUnmount(() => close())
   border-color: var(--r);
 }
 .agss-value {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+  min-width: 0;
 }
 .agss-value.is-placeholder {
   color: var(--t3);
@@ -304,9 +308,9 @@ onBeforeUnmount(() => close())
   font-family: inherit;
   text-align: left;
   cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
 }
 .agss-option.is-active {
   background: var(--c-accent-soft, rgba(0, 0, 0, 0.06));

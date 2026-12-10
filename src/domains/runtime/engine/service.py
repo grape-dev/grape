@@ -6227,7 +6227,9 @@ def converge_event_to_task(task_id: str) -> dict:
             "cascade_prev_event_status": (_after_row[5] if _after_row else "") or ""}
 
 
-_TASK_STATUS_SMALL_COLS = ("exit_code",)
+# failure_category（Issue #4888 补列）参与健康分聚合；Issue #6405 收尾改判时写入
+# （empty_delivery / result_invalid / result_blocked），未传则不写、保留既有值。
+_TASK_STATUS_SMALL_COLS = ("exit_code", "failure_category")
 # 大字段列：可达数十 MB（complete 全量 result_text / usage_json / errors / stderr）。
 # Issue #3927 审查 R5：移出 db_lock 短临界区，但必须**先于终态提交**写入
 # （order：大字段 → 终态小字段），消除「终态已提交、大字段写崩溃/失败即永久丢失」窗口。
@@ -7962,6 +7964,13 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
             log.warning(f"auto-advance fail_event failed seq={_seq}: {_fe}")
         return 0
     # 派发失败必须识别（不能只看异常）：failed/无引擎等路径返回 status!=ok 或 seq=0
+    # Issue #6407：限流命中时事件已原地转持久 queued（非失败），保留排队、不写
+    # failed、不推进 stage；到期由 reconcile 续投，与 webhook 跨流水线派发同口径。
+    if (isinstance(_res, dict) and _res.get("status") == "queued"
+            and int(_res.get("seq") or 0) == int(_seq)):
+        log.info(f"auto-advance: dispatch queued issue={issue_id} "
+                 f"next={next_role} seq={_seq} (rate limited; defer stage advance)")
+        return _seq
     _ok = (isinstance(_res, dict) and _res.get("status") == "ok"
            and int(_res.get("seq") or 0) == int(_seq))
     if not _ok:
@@ -8227,11 +8236,15 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         log.debug(f"complete_task: account security detect skipped task={task_id}: {_asbe}")
     if (task and (task.get("agent_type") or "") == "coding"
             and (exit_code == 0 or (_revive_to_success and not _asb_reason))):
-        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery_safe
+        from src.domains.runtime.engine.delivery_verify import (
+            is_a2a_entered, verify_coding_delivery_safe)
         # safe 入口：未命中清单直接放行；命中清单异常才 fail-closed（不误杀其他工作流）
+        # Issue #6390：A2A 进入的 coding 任务同样走核实（不受 skill 清单限制），
+        # 无关联 PR 即零交付。
         _dv_result = verify_coding_delivery_safe(
             task.get("repo_key") or "", task.get("issue_id") or "",
-            "coding", task.get("skill") or "")
+            "coding", task.get("skill") or "",
+            is_a2a_entered(task.get("event_type")))
     from src.domains.runtime.engine.delivery_verify import is_delivery_unverified
     _dv_failed = is_delivery_unverified(_dv_result)
     if _dv_failed:
@@ -8256,6 +8269,32 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         exit_code = 1
         log.warning(f"Task {task_id}: codearts writes denied with zero output "
                     f"(code={CODEARTS_WRITE_DENIED_CODE}), overriding exit_code to 1")
+    # Issue #6405：收尾结果有效性校验——exit 0 但 result 与本单编号/分支无关或为
+    # 零有效交付时不得静默 completed。只对已通过交付核实/未被账号安全拦截的成功
+    # 上报生效，按缺陷形态分层落 failed / blocked / empty-delivery。
+    _rv_result = None
+    _rv_outcome = ""
+    _rv_failed = False
+    if (task and exit_code == 0 and not _dv_failed and not _wd_failed
+            and not _asb_reason):
+        from src.domains.runtime.engine.result_validity import (
+            assess_result_validity, is_result_invalid)
+        # 分支/PR 号从任务 env 快照取（event_pipeline 派发时写入 GRAPE_WORK_BRANCH /
+        # PR_NUMBER）；缺省时 assess 内部从 issue_id 伪 id 反解，保证相关性判据生效。
+        _rv_env = task.get("env_extra") if isinstance(task.get("env_extra"), dict) else {}
+        _rv_result = assess_result_validity(
+            result_text or "", issue_id=task.get("issue_id") or "",
+            pr_number=_rv_env.get("PR_NUMBER") or None,
+            branch=_rv_env.get("GRAPE_WORK_BRANCH") or "",
+            structured_output=_pre_output,
+            agent_type=task.get("agent_type") or "")
+        if is_result_invalid(_rv_result):
+            _rv_outcome = _rv_result.get("outcome") or ""
+            _rv_failed = True
+            exit_code = 1
+            log.warning(f"Task {task_id}: result validity rejected "
+                        f"(outcome={_rv_outcome} code={_rv_result.get('code')}), "
+                        f"overriding exit_code to 1")
     # Issue #3928：任务成功 = 后端实际可执行 → 释放熔断/半开；须在交付核实通过后
     # 执行（#4440 Spec：成功副作用不得先于核实）。
     if task and exit_code == 0:
@@ -8274,7 +8313,7 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # 调用方据此统一落 exit_code=1 + 「Coding 未交付」前缀（否则沿用原 exit_code=-1
     # 且事件 result 无前缀，与 AC 的双路径同口径不符——#4440 复审 Spec 3）。
     _dv_transient = {}
-    if exit_code != 0 and not _dv_failed and not _wd_failed:
+    if exit_code != 0 and not _dv_failed and not _wd_failed and not _rv_failed:
         try:
             from src.domains.runtime.engine.transient_retry import retry_transient_task
             if retry_transient_task(task_id, exit_code, "",
@@ -8302,7 +8341,7 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             # Issue #4440：交付核实未通过的覆盖不适用——结构化自述不是 PR 交付证据。
             if (exit_code != 0 and output and output.get("actions")
                     and output.get("conclusion") and not _dv_failed and not _wd_failed
-                    and not _asb_reason):
+                    and not _asb_reason and not _rv_failed):
                 log.info(f"Task {task_id}: exit_code {exit_code} but has structured output, "
                          f"overriding to 0 (reason=cleanup_after_structured_output)")
                 exit_code = 0
@@ -8351,6 +8390,12 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                 from src.domains.runtime.engine.delivery_verify import (
                     codearts_write_denied_message)
                 _result_show = f"{codearts_write_denied_message(_wd_result)}｜{_result_show}"
+            # Issue #6405：结果无效（结构损坏/疑似退化/零有效交付）→ 事件 result
+            # 前缀带原因码，用户在事件列表/详情直接看到无效交付结论。
+            if _rv_failed:
+                from src.domains.runtime.engine.result_validity import (
+                    result_validity_message)
+                _result_show = f"{result_validity_message(_rv_result)}｜{_result_show}"
             # Issue #4448：exit<0（信号终止）强制留因——_sig_cause 为函数级计算值
             # （worker 前缀标签优先，无标签兜底 unknown_termination，有平台驱逐事件才升级
             # sandbox_evict）；无结构化收尾
@@ -8404,7 +8449,9 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                                   failure_info=_failure_info,
                                   revive_from_timeout_failed=(
                                       revive_from_timeout_failed and status == "completed"),
-                                  task_id=task_id)
+                                  task_id=task_id,
+                                  repo_key=task.get("repo_key") or "",
+                                  issue_id=task.get("issue_id") or "")
             # Issue #656: 末节点完成后 → issue 级自动结单（全部节点 completed + 无阻断
             # → stage=done / status=completed / completed_at 落库 + 联动关闭 VCS Issue；
             # failed 阻断回退 pending_review 保留人工 confirm done 路径）
@@ -8446,15 +8493,31 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             codearts_write_denied_error_entry)
         _err_items.append(codearts_write_denied_error_entry(
             _wd_result, (task or {}).get("skill") or ""))
+    # Issue #6405：结果无效 → 结构化错误码落 agent_tasks.errors（机器可判、可聚合）。
+    if _rv_failed:
+        from src.domains.runtime.engine.result_validity import (
+            result_validity_error_entry)
+        _err_items.append(result_validity_error_entry(
+            _rv_result, (task or {}).get("skill") or ""))
     _err_kw = ({"errors": json.dumps(_err_items, ensure_ascii=False)}
                if _err_items else {})
     # Issue #6026：账号安全策略拦截 → 终态「需人工处理」(blocked)，不得为 completed；
     # 事件侧仍按 failed 归档（失败归因通道不变）。
+    # Issue #6405：疑似退化输出同样转 blocked 人工复核；结构损坏/零交付按 failed。
+    from src.domains.runtime.engine.result_validity import OUTCOME_BLOCKED
+    _rv_blocked = _rv_failed and _rv_outcome == OUTCOME_BLOCKED
     _task_terminal_status = (
-        TASK_BLOCKED if _asb_reason else ("completed" if exit_code == 0 else "failed"))
+        TASK_BLOCKED if (_asb_reason or _rv_blocked)
+        else ("completed" if exit_code == 0 else "failed"))
+    _category_kw = {}
+    if _rv_failed:
+        from src.domains.runtime.engine.result_validity import (
+            result_validity_demotion)
+        _category_kw["failure_category"] = (
+            result_validity_demotion(_rv_result).get("failure_category") or "")
     update_task_status(task_id, _task_terminal_status,
                        exit_code=exit_code, result_text=result_text or "",
-                       usage_json=json.dumps(usage or {}), **_err_kw)
+                       usage_json=json.dumps(usage or {}), **_err_kw, **_category_kw)
     # Issue #4023：任务成功完成即打断「同 issue 连续失败」链（下一轮失败重新计数）。
     if exit_code == 0 and task:
         try:
@@ -9080,11 +9143,12 @@ def enrich_task_on_late_report(task_id: str, result_text: str = "") -> str:
         return "already"
     # Issue #4440：提升为 completed 前必须核实交付（无 PR / 查询失败不得记成功）。
     from src.domains.runtime.engine.delivery_verify import (
-        delivery_unverified_error_entry, is_delivery_unverified,
+        delivery_unverified_error_entry, is_a2a_entered, is_delivery_unverified,
         verify_coding_delivery_safe)
     _dv = verify_coding_delivery_safe(
         task.get("repo_key") or "", task.get("issue_id") or "",
-        task.get("agent_type") or "", task.get("skill") or "")
+        task.get("agent_type") or "", task.get("skill") or "",
+        is_a2a_entered(task.get("event_type")))
     if is_delivery_unverified(_dv):
         try:
             from src.domains.runtime.engine.transient_retry import _append_task_error
@@ -9104,11 +9168,27 @@ def _set_task_late_result(task_id: str, task: dict, result_text: str, status: st
     """补挂/提升：更新 agent_tasks 与关联 event 的结果存储（无副作用重放）。"""
     _now_iso = datetime.now(timezone.utc).isoformat()
     _event_seq = task.get("event_seq") or 0
+    _task_repo = task.get("repo_key") or ""
+    _task_issue = task.get("issue_id") or ""
     # Issue #3927 审查 R1 复审：late-result 终态写与 complete 共用 event_lock(seq)，
     # 锁序固定 db_lock → event_lock（无事件时锁 event:0，仅同进程无事件任务附加串行）。
+    # Issue #6409：事件终态写入归属守卫。调用方声明期望 (repo_key, issue_id) 时，
+    # 与 event 行实际归属不符即拒绝并告警，避免 late-report 结果串入其他任务。
     from src.kernel.lock_instrument import event_lock
+    from src.api.event_store import _event_owner_mismatch
     with db_lock, event_lock(_event_seq):
         c = _rt_db.cursor()
+        if _event_seq and _task_repo and _task_issue:
+            c.execute("SELECT repo_key, issue_id FROM events WHERE seq=?", (_event_seq,))
+            _ev_row = c.fetchone()
+            if _ev_row and _event_owner_mismatch(
+                    _ev_row[0], _ev_row[1], _task_repo, _task_issue):
+                log.warning(
+                    f"task {task_id} late self-report ownership mismatch — "
+                    f"event seq={_event_seq} actual repo={_ev_row[0] or ''} "
+                    f"issue={_ev_row[1] or ''}, expected repo={_task_repo} "
+                    f"issue={_task_issue}; reject {status} write (Issue #6409)")
+                return
         c.execute(
             "UPDATE agent_tasks SET status=?, result_text=?, exit_code=CASE WHEN ?='completed' THEN 0 ELSE exit_code END, "
             "completed_at=? WHERE id=? AND status IN ('completed','failed')",
@@ -10483,7 +10563,9 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
                 task["event_seq"], "failed", exit_code=exit_code,
                 completed_at=datetime.now(timezone.utc).isoformat(),
                 result=_fail_msg, task_id=task_id,
-                failure_info=_fail_info)
+                failure_info=_fail_info,
+                repo_key=task.get("repo_key") or "",
+                issue_id=task.get("issue_id") or "")
         except Exception as e:
             log.warning(f"fail_task finalize failed: {e}")
     # Issue #5206：skill_mismatch 失败收敛（worker 路径）——守卫在 `_execute_task_impl`

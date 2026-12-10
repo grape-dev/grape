@@ -152,9 +152,6 @@ async def get_chat_messages(conv_id: str, limit: int = 100, before: int = 0) -> 
     return _get_local("runtime").get_chat_messages(conv_id, limit, before)
 
 
-# ---------- P2 服务接口补齐（N1–N5 / N11–N13） ----------
-# include_in_schema=False：内部契约不进对外 /openapi.json（对外契约只含 /api/* 安全路由），
-# 内部契约由 scripts/gen_internal_contract.py 单独快照。
 
 
 @router.get("/skills", operation_id="runtime_skills_list", include_in_schema=False)

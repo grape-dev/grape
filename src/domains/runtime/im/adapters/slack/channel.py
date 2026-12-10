@@ -1,24 +1,3 @@
-"""Slack Channel 实现（Issue #1309 批 1：Socket Mode 长连接 + 3s ack + 重连）。
-
-生命周期纪律（与 feishu / dingtalk / wecom 适配器同构）：
-
-  - **Socket Mode 双令牌**：`apps.connections.open`（App Token `xapp-`）换 WSS URL，
-    连上后先收 `hello`，之后每个事件是一个 envelope（`envelope_id` + `payload`）；
-  - **ACK 先行 3s**：读循环里 **先回 `{"envelope_id": ...}`**，再解析/分发——
-    超时会被 Slack 重投（最多 3 次，同 `event_id`），ack 先行是幂等的第一道闸；
-  - **去重**：内存 FIFO + 持久化钩子，键用 `event_id`（fallback `envelope_id`）；
-    `ts` 因消息编辑会产生同 ts 新事件，不作去重键；
-  - **heartbeat**：websockets 协议层 ping（默认 20s）保活；服务端 `disconnect`
-    envelope 是显式断链信号 → `ChannelError` 交 Supervisor 退避重连；
-  - **异常不穿透接收循环**（钉钉 #1008 教训）：单帧解析/分发异常兜住并计数，
-    只有链路级失败才抛 ChannelError；
-  - **凭证永久失败**（invalid_auth / not_authed / account_inactive / missing_scope）
-    → `PermanentChannelError`（Supervisor 置 revoked，不再重试）；
-  - lease 复查失配 → 优雅让渡。
-
-依赖注入：connection_opener / ws_connect / lease_checker / seen 钩子全部可替身，
-测试用假 WS，不触网。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -44,17 +23,13 @@ from .resolvers import SlackRouteRegistry
 
 log = logging.getLogger(__name__)
 
-# Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
-# ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
-# 导入即装，覆盖本通道全部 ws_connect 入口（12.x 无该类时静默跳过）。
 _install_ws_lost_guard()
 
-ACK_DEADLINE_SECS = 3.0        # Slack 官方：envelope 必须 3s 内 ack
-SEEN_MAX = 2000                # A3：内存去重集上限（与飞书/钉钉同款）
+ACK_DEADLINE_SECS = 3.0
+SEEN_MAX = 2000
 OPEN_TIMEOUT = 10.0
 PING_INTERVAL = 20.0
 
-# 凭证类永久失败（Supervisor 置 revoked 不再重试）
 _PERMANENT_ERRORS = frozenset({
     "invalid_auth",
     "not_authed",
@@ -72,7 +47,6 @@ LeaseChecker = Callable[[], bool]
 
 
 def _trim_seen(seen: dict, max_size: int) -> None:
-    """FIFO 裁剪（按插入序淘汰最旧键，保留最近 max_size//2 条）。"""
     keep = max_size // 2
     overflow = len(seen) - keep
     if overflow > 0:
@@ -81,13 +55,11 @@ def _trim_seen(seen: dict, max_size: int) -> None:
 
 
 def is_permanent_credentials_error(message: str) -> bool:
-    """凭证类永久失败判定（A5 短路）：错误串里出现已知 error code 即永久。"""
     text = str(message or "").lower()
     return any(code in text for code in _PERMANENT_ERRORS)
 
 
 async def default_connection_opener(app_token: str) -> str:
-    """POST /api/apps.connections.open（App Token）→ WSS URL。"""
     client = SlackClient(app_token, timeout=OPEN_TIMEOUT)
     body = await client.call("apps.connections.open")
     url = str(body.get("url") or "")
@@ -97,7 +69,6 @@ async def default_connection_opener(app_token: str) -> str:
 
 
 class SlackChannel(Channel):
-    """Slack Socket Mode 长连接渠道。"""
 
     def __init__(
         self,
@@ -126,8 +97,8 @@ class SlackChannel(Channel):
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._handler_tasks: set = set()
         self._read_timeout = float(read_timeout or 0.0)
-        self._ws: Any = None            # 当前连接（disconnect 主动关闭，防让渡后留僵尸连接）
-        self.acked_frames: list[str] = []   # 测试观察哨：ack 先行证据
+        self._ws: Any = None
+        self.acked_frames: list[str] = []
         self.handled_envelopes: list[str] = []
         self.messages_handled: list = []
         self.parse_fail = 0
@@ -143,17 +114,14 @@ class SlackChannel(Channel):
         return self._sender.capabilities()
 
     def _install_tag(self) -> str:
-        """日志用安装标识：只用 installation_id，绝不打印 token 片段（安全硬约束）。"""
         return str(getattr(self._cfg, "installation_id", "") or "")[-12:] or "install"
 
     @property
     def cfg(self) -> ChannelConfig:
         return self._cfg
 
-    # ---------------------------------------------------------- 连接
 
     async def connect(self, ctx: CancelContext) -> None:
-        """阻塞运行接收循环直到 ctx 取消 / 链路断开（契约同 Channel.connect）。"""
         if not self.bot_token or not self.app_token:
             raise PermanentChannelError(
                 "slack config missing bot_token/app_token "
@@ -212,7 +180,6 @@ class SlackChannel(Channel):
                     except (ChannelError, PermanentChannelError):
                         raise
                     except Exception as e:
-                        # 单帧异常绝不穿透（否则接收循环静默死亡）
                         self.parse_fail += 1
                         log.warning("[slack] frame handling failed: %r", e)
         except (ChannelError, PermanentChannelError):
@@ -241,14 +208,12 @@ class SlackChannel(Channel):
             log.info("[slack] hello (connections=%s)", payload.get("num_connections"))
             return
         if frame_type == "disconnect":
-            # 服务端显式断链（刷新/新连接顶替）→ 交 Supervisor 退避重连
             raise ChannelError(f"slack disconnect: {payload.get('reason') or 'server'}")
 
         envelope_id = str(payload.get("envelope_id") or "")
         if not envelope_id:
             self.parse_fail += 1
             return
-        # ⚠️ ACK 先行 3s：解析/分发异常也已 ack（防重投死循环）
         await self._ack(ws, envelope_id)
         self.acked_frames.append(envelope_id)
 
@@ -258,7 +223,6 @@ class SlackChannel(Channel):
         elif payload_type == "interactive":
             msg = block_actions_to_inbound(inner, envelope_id=envelope_id)
         else:
-            # slash_commands 等（v1 不做）——已 ack，直接忽略
             return
         if msg is None:
             return
@@ -285,7 +249,6 @@ class SlackChannel(Channel):
             log.warning("[slack] ack send failed: %s", e)
 
     def _remember_route(self, msg) -> None:
-        """登记 ts → channel（出站 chat.update / reactions.add 只有 ts）。"""
         channel = msg.source.chat_id
         try:
             if msg.message_id:
@@ -296,7 +259,6 @@ class SlackChannel(Channel):
             log.warning("[slack] route register failed: %r", e)
 
     async def _safe_handle(self, ctx: CancelContext, msg) -> None:
-        """A4：semaphore 限流 + 异常隔离；handler 异常仅代表基础设施失败。"""
         handler = self._cfg.inbound_handler
         if handler is None:
             return
@@ -320,8 +282,6 @@ class SlackChannel(Channel):
         ws = self._ws
         self._ws = None
         if ws is not None:
-            # 优雅让渡时 Supervisor 只 cancel ctx（不 cancel 运行任务）→ 必须主动关连接，
-            # 否则读循环会阻塞在 recv 上留下僵尸 socket（Slack 侧连接数被占满）。
             try:
                 await ws.close()
             except Exception as e:
@@ -332,7 +292,6 @@ class SlackChannel(Channel):
 
 
 def _parse_frame(raw: Any) -> dict:
-    """WS 帧 → dict（Slack 是 JSON 文本帧；bytes 也接受）。"""
     if isinstance(raw, dict):
         return raw
     try:

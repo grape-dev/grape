@@ -570,6 +570,7 @@ CREATE TABLE IF NOT EXISTS runtime_health_scores (
     failed_tasks        INTEGER NOT NULL DEFAULT 0,    -- 近 N 天失败数
     completed_tasks     INTEGER NOT NULL DEFAULT 0,    -- 近 N 天完成数
     consecutive_failures INTEGER NOT NULL DEFAULT 0,   -- 连续失败次数
+    zero_delivery_tasks INTEGER NOT NULL DEFAULT 0,    -- Issue #6405：零有效交付计数（独立维度，不参与健康分）
     failure_rate        REAL NOT NULL DEFAULT 0.0,     -- 失败率 (0-1)
     last_status         TEXT DEFAULT '',               -- 最近一条任务状态
     window_days         INTEGER NOT NULL DEFAULT 7,    -- 滑动窗口天数

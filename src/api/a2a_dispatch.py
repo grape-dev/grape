@@ -277,6 +277,23 @@ def _looks_engine_unreachable(message: str) -> bool:
     return any(marker in text for marker in _ENGINE_UNREACHABLE_MARKERS)
 
 
+def _queued_dispatch_response(seq: int, agent_name: str, info: dict, reason: str,
+                              message: str, **extra) -> dict:
+    """Issue #5418/#6407：把持久 queued 结果包成统一排队响应（两条路径共用）。"""
+    resp = {
+        "status": "queued", "seq": int(seq or 0), "agent": agent_name,
+        "skipped": "queued", "queued": True,
+        "queue_seq": int(info.get("queue_seq") or seq or 0),
+        "queued_count": 1,
+        "handoff_result": "ok",
+        "reason": reason,
+        "queue_expires_at": info.get("expires_at") or "",
+        "message": message,
+    }
+    resp.update(extra)
+    return resp
+
+
 def requeue_a2a_on_engine_unreachable(
         repo_key: str, seq: int, agent_name: str, evt: dict, issue_number="",
         reason: str = "engine_unreachable", runtime_id: int = 0, backend: str = "",
@@ -293,17 +310,46 @@ def requeue_a2a_on_engine_unreachable(
         skill_id=skill_id, skill_path=skill_path)
     if not info:
         return None
-    return {
-        "status": "queued", "seq": int(seq or 0), "agent": agent_name,
-        "skipped": "queued", "queued": True,
-        "queue_seq": int(info.get("queue_seq") or seq or 0),
-        "queued_count": 1,
-        "handoff_result": "ok",
-        "reason": reason or "engine_unreachable",
-        "queue_expires_at": info.get("expires_at") or "",
-        "message": ("目标引擎当前不可达；事件已进入持久排队，引擎恢复后自动续投，"
-                    "无需人工 redispatch"),
-    }
+    return _queued_dispatch_response(
+        seq, agent_name, info, reason or "engine_unreachable",
+        "目标引擎当前不可达；事件已进入持久排队，引擎恢复后自动续投，无需人工 redispatch")
+
+
+def requeue_a2a_on_rate_limited(
+        repo_key: str, seq: int, agent_name: str, evt: dict,
+        admission: dict | None = None, runtime_id: int = 0, backend: str = "",
+        skill_name: str = "", skill_id: int = 0, skill_path: str = "") -> dict | None:
+    """Issue #6407：出站限流命中 → 事件原地转持久 queued，按批间隔延后重投。
+
+    返回 None 表示事件已不可排队（终态/不存在），调用方继续原派发语义。
+    """
+    from src.domains.runtime.event_store import (
+        requeue_a2a_event_engine_unreachable)
+    admission = admission or {}
+    batch_interval_ms = int(admission.get("batch_interval_ms") or 0)
+    retry_after_ms = int(admission.get("retry_after_ms") or batch_interval_ms)
+    # retry_after 已取「批间隔」与「窗口剩余」的较大值，首次延后与巡检续投同一口径。
+    defer_seconds = max(0.0, retry_after_ms / 1000.0)
+    reason = ("rate_limited: "
+              f"limit={admission.get('limit') or '-'}/"
+              f"{admission.get('window_sec') or '-'}s")
+    info = requeue_a2a_event_engine_unreachable(
+        int(seq or 0), reason=reason,
+        dispatch_evt=evt if isinstance(evt, dict) else None,
+        runtime_id=runtime_id, backend=backend, skill_name=skill_name,
+        skill_id=skill_id, skill_path=skill_path,
+        queue_kind="rate_limited", defer_seconds=defer_seconds)
+    if not info:
+        return None
+    from src.kernel.handoff_metrics import observe_rate_limit
+    observe_rate_limit("queued")
+    return _queued_dispatch_response(
+        seq, agent_name, info, reason,
+        "出站派发已达窗口上限，事件已进入持久排队，按批间隔自动续投，无需人工 redispatch",
+        retryable=True,
+        retry_after_ms=retry_after_ms,
+        summary={"dispatched": 0, "queued": 1, "cancelled": 0, "failed": 0},
+        items=[{"seq": int(seq or 0), "status": "queued", "reason": reason}])
 
 
 def _engine_unreachable_reason(repo_key: str, agent_name: str, evt: dict,
@@ -361,6 +407,8 @@ async def _on_handoff_dispatch(event):
     Uses pipeline_executor.dispatch_node to route through the configured event mode.
     """
     from src.api.pipeline_executor import dispatch_node
+    from src.domains.runtime.engine.a2a_dispatch_compensate import (
+        is_dispatch_cancelled, record_dispatch_cancelled)
 
     payload = event.payload or {}
     target_agent = payload.get("target_agent", event.agent_type)
@@ -427,6 +475,14 @@ async def _on_handoff_dispatch(event):
             _err = result.get("error") or result.get("errors") or "dispatch_node 返回 failed"
             if isinstance(_err, list):
                 _err = "; ".join(str(x) for x in _err)
+            # Issue #6407：下游取消不是执行失败 → 收敛 cancelled + retryable，
+            # 不再走自动补偿/终态 failed，避免「派发侧成功、下游无任务」的伪成功。
+            if is_dispatch_cancelled(status, _err, result.get("reason")):
+                record_dispatch_cancelled(
+                    event.seq,
+                    f"A2A 交办派发被下游取消（target={target_agent}, node={node_id}）：{str(_err)[:200]}",
+                    target_agent=target_agent)
+                return
             # Issue #5418：queue=true 且目标引擎不可达 → 原地转持久 queued，不落终态失败。
             if queue_requested and _looks_engine_unreachable(str(_err)):
                 _q_resp = requeue_a2a_on_engine_unreachable(
@@ -458,6 +514,15 @@ async def _on_handoff_dispatch(event):
             # 可见。因此 stage 推进必须落在这里（确认下游已接受派发），而非调用方提前写。
             _advance_auto_advance_stage(event, evt)
         else:
+            # Issue #6407：blocked/未知 状态若实为下游取消，同样收敛 cancelled+retryable。
+            if is_dispatch_cancelled(status, result.get("reason"),
+                                     result.get("error")):
+                record_dispatch_cancelled(
+                    event.seq,
+                    f"A2A 交办派发被下游取消（target={target_agent}, node={node_id}, "
+                    f"status={status or 'unknown'}）：{str(result)[:200]}",
+                    target_agent=target_agent)
+                return
             # blocked/未知：节点未实际派发，绝不能推进 stage（否则 stage 指向从未
             # 运行的下游）；统一留痕，聚合重排事件仍按退避重排/降级。
             log.warning(f"agent/handoff listener: dispatch not confirmed "
@@ -471,6 +536,13 @@ async def _on_handoff_dispatch(event):
             )
     except Exception as e:
         log.warning(f"agent/handoff listener failed: {e}")
+        # Issue #6407：异常文案属下游取消 → cancelled + retryable，不误判 failed。
+        if is_dispatch_cancelled(str(e)):
+            record_dispatch_cancelled(
+                event.seq,
+                f"A2A 交办派发被下游取消（target={target_agent}, node={node_id}）：{str(e)[:200]}",
+                target_agent=target_agent)
+            return
         # Issue #5418：queue=true 且异常属可达性（连接/超时）→ 持久排队等待恢复。
         if queue_requested and _looks_engine_unreachable(str(e)):
             _q_resp = requeue_a2a_on_engine_unreachable(
@@ -827,7 +899,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                      repository: str = "", ref_seq: int = 0,
                      reissue: bool = False, force: bool = False,
                      guard_state: dict | None = None,
-                     allow_queue=None, queue_requested: bool = False) -> dict:
+                     allow_queue=None, queue_requested: bool = False,
+                     admit: bool = True) -> dict:
     """派发已创建的 A2A 事件（plugin 事件总线优先，legacy 派发兜底）。
 
     Issue #1667：从 webhook.a2a_endpoint 抽出，供正常 A2A 与排队 drain 复用。
@@ -1106,6 +1179,23 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         return _hold
     # Issue #5108：派发瞬间按最新 PR head 对齐 context 基准 sha，并把双 sha 落库回显。
     apply_a2a_sha_authority(repo_key, seq, agent_name, evt, _evt_payload)
+    # Issue #6407：出站派发准入。人工处置（force/reissue）不占窗口；排队补派
+    # （admit=True）重新过准入，未获准入者原地回 queued 延后，不整批绕过窗口上限。
+    if admit and not force and not _manual_replay:
+        from src.api.a2a_dispatch_rate_limit import admit as _admit_dispatch
+        _admission = _admit_dispatch(repo_key, _issue_ref, agent_name)
+        if not _admission.get("allowed"):
+            _rate_q = requeue_a2a_on_rate_limited(
+                repo_key, seq, agent_name, evt, _admission,
+                runtime_id=runtime_id, backend=backend, skill_name=skill_name,
+                skill_id=skill_id, skill_path=skill_path)
+            if _rate_q:
+                log.info(f"A2A #6407: rate limited -> queued seq={seq} "
+                         f"agent={agent_name} "
+                         f"count={_admission.get('count')}/{_admission.get('limit')}")
+                return _rate_q
+        from src.kernel.handoff_metrics import observe_rate_limit
+        observe_rate_limit("admitted")
     # Issue #5418：queue=true 且目标引擎已确定不可达 → 原地转持久 queued，不再同步失败。
     if queue_requested:
         _pre_reason = _engine_unreachable_reason(
@@ -1952,11 +2042,13 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
     - ``status="busy"``：同 Issue 同阶段已有活跃执行持有阶段守卫，本次未建事件、
       未入队，需在持有者终态后重试（不伪报 dispatched，避免答复丢失）；
     - ``status="skipped"``：Issue 非可续跑态（终态/active 等），未派发；
+    - ``status="queued"``：出站限流命中，事件已原地转持久 queued（非失败），
+      保留排队、到期由巡检续投，不改 failed；
     - ``status="failed"``：建事件或派发失败，``error`` 显式给出原因，事件已收口 failed。
 
-    本路径固定 ``allow_queue=False``，不存在排队分支：``run_a2a_dispatch`` 的
-    ``{"status":"ok","seq":0}`` 是「已 _fail_event、无任务」的失败约定，必须按
-    failed 返回，不能当作已派发。
+    本路径固定 ``allow_queue=False``，但 ``run_a2a_dispatch`` 的准入限流仍会把事件
+    原地转 queued（不占用队列开关）；``{"status":"ok","seq":0}`` 是「已 _fail_event、
+    无任务」的失败约定，必须按 failed 返回，不能当作已派发。
 
     clarify 的时间窗去重传 ``window_seconds=0``：上一轮 completed 落在默认 120s
     窗口内时不再把秒回判为重复（#846 快答场景），但同阶段在跑的阶段守卫仍生效。
@@ -2106,6 +2198,14 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
         # （cancelled/skipped/skipped_takeover）并释放守卫，这里不再二次改 failed。
         return _continuation_result(
             "skipped", event_seq=seq,
+            task_id=_clarify_task_id_for_event(seq),
+            target_agent=agent, scene_id=scene_id,
+            reason=_reason, dispatch=result)
+    if _status == "queued":
+        # Issue #6407：限流命中时事件已原地转持久 queued（非失败），保留排队、
+        # 不改 failed；到期由 reconcile 续投。
+        return _continuation_result(
+            "queued", event_seq=seq,
             task_id=_clarify_task_id_for_event(seq),
             target_agent=agent, scene_id=scene_id,
             reason=_reason, dispatch=result)

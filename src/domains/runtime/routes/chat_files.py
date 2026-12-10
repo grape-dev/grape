@@ -25,15 +25,11 @@ from src.kernel.config import log
 
 router = APIRouter(tags=["chat"])
 
-# ── B2 数值占位（MR !3138 第 1 轮，同前几轮配方；docs/issue-5214/pending-values.md）──
-# <undecided: 需要真实附件体积/数量分布实测定界；5MB/5 为临时工作值>
 CHAT_FILE_MAX_BYTES = int(os.environ.get("GRAPE_CHAT_FILE_MAX_BYTES") or 5 * 1024 * 1024)
 CHAT_FILE_MAX_COUNT = int(os.environ.get("GRAPE_CHAT_FILE_MAX_COUNT") or 5)
-# <undecided: 需要 xlsx 解析耗时/输出 token 占用实测定界；200/30/8000 为临时工作值>
 CHAT_XLSX_MAX_ROWS = int(os.environ.get("GRAPE_CHAT_XLSX_MAX_ROWS") or 200)
 CHAT_XLSX_MAX_COLS = int(os.environ.get("GRAPE_CHAT_XLSX_MAX_COLS") or 30)
 CHAT_TEXT_MAX_CHARS = int(os.environ.get("GRAPE_CHAT_TEXT_MAX_CHARS") or 8000)
-# <undecided: 需要附件变更频率实测定界；86400 为临时工作值>
 CHAT_FILE_CACHE_MAX_AGE = int(os.environ.get("GRAPE_CHAT_FILE_CACHE_MAX_AGE") or 86400)
 
 CHAT_FILE_ALLOWED_EXTS = (".xlsx", ".xlsm", ".csv", ".txt", ".md", ".json")
@@ -50,10 +46,8 @@ _RE_CONV_ID = re.compile(r"^[a-zA-Z0-9_\-]+$")
 _RE_FILE_NAME = re.compile(r"^[a-zA-Z0-9_\-]+\.(xlsx|xlsm|csv|txt|md|json)$")
 
 
-# ── A5：统一存储入口（chat 附件域）─────────────────────────────────────────
 
 def _grape_root() -> str:
-    # chat_files.py → routes → runtime → domains → src → root
     return os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
@@ -84,7 +78,6 @@ def chat_file_key(conv_id: str, filename: str) -> str:
     return f"chat_files/{conv_id}/{filename}"
 
 
-# ── C1：应用层 AES-GCM-256 静态加密 ─────────────────────────────────────────
 
 _ENC_MAGIC = b"ENC1"
 _ENC_LOCK = threading.Lock()
@@ -108,9 +101,9 @@ def _load_enc_key() -> bytes | None:
         raw = (os.environ.get("GRAPE_CHAT_FILE_ENC_KEY") or "").strip()
         if raw:
             try:
-                if len(raw) == 64:  # hex 32 bytes
+                if len(raw) == 64:
                     key = bytes.fromhex(raw)
-                else:  # base64
+                else:
                     key = base64.b64decode(raw)
                 if len(key) != 32:
                     log.warning("chat file enc key must be 32 bytes, got %d; encryption disabled" % len(key))
@@ -121,14 +114,10 @@ def _load_enc_key() -> bytes | None:
         else:
             from src.domains.runtime.storage import get_storage as _get_obs
             if _get_obs() is not None:
-                # CS5-03：OBS 后端必须显式配置 env key（多实例共享）；禁止静默明文写对象，
-                # 也不得在 OBS 语义下读写本地 .enc_key 文件——提前返回，不落任何文件。
                 log.error("chat file encryption: GRAPE_CHAT_FILE_ENC_KEY required with "
                           "OBS-backed storage; refusing unencrypted writes")
                 _enc_key = None
                 return _enc_key
-            # C1 第 4 轮：本地降级先**回读**已有 .enc_key（重启后进程内缓存丢失，
-            # 仍能用同一把 key 解密旧附件）；不存在才生成新 key 并落盘（0600）。
             key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
             key = None
             try:
@@ -139,9 +128,6 @@ def _load_enc_key() -> bytes | None:
                 except FileNotFoundError:
                     key = None
                 if key is not None and len(key) != 32:
-                    # 已存在的 key 文件损坏/长度不对：不是"没有 key"，统一抛
-                    # EncryptionUnavailable（消 TypeError/静默禁用错型），避免拿错误
-                    # 长度的 key 走 AESGCM 后炸出底层异常。
                     raise EncryptionUnavailable(
                         f"chat file local .enc_key corrupt (length={len(key)}, expect 32); "
                         "fix or remove the file, or set GRAPE_CHAT_FILE_ENC_KEY")
@@ -156,7 +142,6 @@ def _load_enc_key() -> bytes | None:
             except EncryptionUnavailable:
                 raise
             except OSError as e:
-                # 落盘失败与其它失败路径统一为 EncryptionUnavailable 错型
                 raise EncryptionUnavailable(
                     f"chat file enc key persist failed: {e}") from e
         _enc_key = key
@@ -172,7 +157,6 @@ def reset_chat_file_enc_key() -> None:
 def _encrypt_bytes(data: bytes) -> bytes:
     key = _load_enc_key()
     if key is None:
-        # CS5-03：密钥不可用（OBS 未配 env key / 本地 key 落盘失败）→ 显式失败，不静默明文
         raise EncryptionUnavailable("chat file encryption key unavailable; set GRAPE_CHAT_FILE_ENC_KEY")
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     nonce = os.urandom(12)
@@ -182,7 +166,7 @@ def _encrypt_bytes(data: bytes) -> bytes:
 
 def _decrypt_bytes(blob: bytes) -> bytes:
     if not blob.startswith(_ENC_MAGIC) or len(blob) <= len(_ENC_MAGIC) + 12:
-        return blob  # 兼容历史未加密对象
+        return blob
     key = _load_enc_key()
     if key is None:
         raise StorageReadError("encrypted object present but encryption key unavailable")
@@ -283,8 +267,6 @@ def _save_chat_files(file_data: str, conv_id: str) -> list:
         try:
             storage.save_bytes(key, _encrypt_bytes(rec["raw"]))
         except Exception as e:
-            # CS3-01：保存失败不再静默丢弃——回传结构化 error，由调用方拼进消息，
-            # 用户/会话记录可见（「模型看到了文件、会话记录里没有」的分叉消除）
             log.warning(f"Chat: save file to storage failed (key={key}): {e}")
             saved.append({"name": rec["name"], "ext": rec["ext"],
                           "error": {"code": "file_save_failed",

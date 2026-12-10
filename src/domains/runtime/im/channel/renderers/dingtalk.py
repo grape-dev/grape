@@ -1,10 +1,3 @@
-"""钉钉 CardRenderer：Card IR → actionCard（Issue #1095 批4）。
-
-钉钉机器人 actionCard 交互边界（design §8）：按钮只支持 URL 跳转；
-带 params 的语义动作按钮无回调通道（批5 才谈回调）→ 降级为
-markdown 命令提示行并计 degraded("card_action_unsupported")，
-不出空按钮、不静默丢动作。
-"""
 from __future__ import annotations
 
 from ..card import Action, Card, action_payload, hard_breaks, numbered_option_label
@@ -12,7 +5,6 @@ from . import CardRenderer, RenderedCard
 
 
 class DingtalkCardRenderer(CardRenderer):
-    """Card IR → 钉钉 actionCard 载荷（webhook msgtype=actionCard）。"""
 
     def render(self, card: Card) -> RenderedCard:
         degraded: list[str] = []
@@ -46,7 +38,6 @@ class DingtalkCardRenderer(CardRenderer):
             if action.url:
                 btns.append({"title": action.label or action.id, "actionURL": action.url})
             else:
-                # 无回调通道：动作降级为命令提示（内容不丢，计 degraded）
                 cmd = action_payload(action).get("cmd", "")
                 text_lines.append(f"**{action.label or action.id}**：回复 `{cmd}`")
                 degraded.append("card_action_unsupported")

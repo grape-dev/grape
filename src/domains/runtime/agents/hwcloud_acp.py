@@ -1,38 +1,3 @@
-"""Hwcloud ACP 后端：通过 JSON-RPC over stdin/stdout 与 hwcloud CLI 通信。
-
-hwcloud CLI = openagent-go（https://github.com/yusheng-g/openagent-go）构建产物
-（OPENAGENT_BINARY_NAME=hwcloud ./build.sh）。接入设计见
-docs/hwcloud-runtime-acp-design.md（阶段 0 实测行为已回填）。
-
-复刻 hermes_acp.py 的 ACP JSON-RPC 模式（结构化通信、事件队列、分级超时），
-差异点均来自阶段 0 实测（docs/hwcloud-runtime-acp-design.md「实测行为」小节）：
-
-1. 启动命令：`hwcloud serve --acp`（hermes 是 `hwcloud acp` 子命令）。
-2. mcpServers 必须传 `[]`（空数组）；传 `{}` 报 -32602 unmarshal 错误。
-3. session/resume 对不存在的 sessionId 不报错、静默重建空会话——不能靠 resume
-   报错触发降级。一期策略：**每次 task 直接 session/new**，多轮上下文靠
-   prompt_builder 注入前序结论（对齐 codearts 现状）；resume 能力保留给
-   chat 场景二期启用。
-4. 噪音事件忽略：available_commands_update / available_skills_update /
-   mcp_servers_update / session_info_update / usage_update。
-5. 免审：per-task settings.json 的 default_mode:"auto"（等效 hermes 的
-   HERMES_YOLO_MODE=1）；request_permission 自动应答保留兜底。
-6. 配置隔离：OPENAGENT_CLI_CONFIG 指向 per-task settings.json，
-   整个工作集（profile/plugins/会话）随之隔离（对齐 codearts 方案 G 思路）。
-   会话目录不纳入 6h 清理（保留 sqlite 供 resume 长期续接，已确认决策）。
-
-ACP 协议流程（与 hermes 同构）：
-  1. 启动 `hwcloud serve --acp` 子进程
-  2. 发 initialize → 握手
-  3. 发 session/new → 获取 sessionId
-  4. 发 session/prompt → 等 PromptResponse（stopReason）
-  5. 期间收 session/update 通知（agent_message_chunk / tool_call / tool_call_update /
-     agent_thought_chunk）
-  6. 处理 session/request_permission（自动批准 allow_once）
-  7. stdin EOF → hwcloud 退出
-
-通信格式：每行一个 JSON-RPC 消息（NDJSON over stdin/stdout）
-"""
 
 import os
 
@@ -55,20 +20,12 @@ import re
 from typing import Generator
 
 from src.kernel.config import log
-# Issue #4346：session/new 失败文案统一带稳定分类标记（服务端据此分流
-# ENGINE_UNREACHABLE / SESSION_CREATE_BLOCKED / ENGINE_MISCONFIGURED）。
 from src.domains.runtime.engine.session_guard import format_session_error as _format_session_error
-# Issue #5054：尾部行数默认值单一来源（resource_stack），避免两处定义漂移。
 from src.domains.runtime.engine.resource_stack import DEFAULT_OUTPUT_TAIL_LINES
 
 _bwrap_fail_notified = False
 
 def _note_bwrap_fail_once(message: str) -> None:
-    """issue #500：bwrap 包装失败告警只发一次（后续降 DEBUG），防逐命令刷屏。
-
-    放在调用方模块（而非 src.domains.runtime.agents.sandbox）是因为本函数需覆盖 sandbox
-    自身导入失败的场景，此时不能依赖 sandbox 内的助手。
-    """
     global _bwrap_fail_notified
     if _bwrap_fail_notified:
         log.debug(message)
@@ -76,26 +33,14 @@ def _note_bwrap_fail_once(message: str) -> None:
     _bwrap_fail_notified = True
     log.warning(message)
 
-# ═══════════════ Issue #5054：长命令输出尾部回显 ═══════════════════════════
-# hwcloud CLI = openagent-go，其 shell 工具命令超过等待阈值（默认 30s）会被后台化，
-# 返回 `[process: <id>] PID ...` 快照 + `── output files ──` 三条落盘路径
-# （stdout.log/stderr.log/exit.code，见 openagent-go tool/shell.go formatProcessRunning）。
-# 旧行为：调用方只拿到快照，需自行翻 /tmp 日志确认结果。本层在工具结果上追加
-# stdout/stderr 尾部 N 行、退出码与日志路径，并回写结构化字段，不改落盘格式。
 _PROCESS_BANNER_RE = re.compile(
     r"^\[process:\s*(?P<id>[^\]]+)\]\s*PID:\s*(?P<pid>\d+)\s*[—\-]\s*(?P<status>.*)$")
 _OUTPUT_FILES_MARK = "── output files ──"
 
-# Issue #5300：后台化进程结束前输出文件为空，读取前等待 exit.code 落盘。
-# 默认上限 120s，可经 HWCLOUD_PROCESS_WAIT_SECONDS 覆盖（任务 env 优先）。
 DEFAULT_PROCESS_WAIT_SECONDS = 120.0
 _PROCESS_POLL_INTERVAL = 0.1
-# Issue #5300（H1）：等待计数器惰性初始化锁；主循环据此把「等待后台化结果」
-# 视为活跃期，豁免 text 静默超时，避免等待期间被 assuming done 截断。
 _WAIT_STATE_INIT_LOCK = threading.Lock()
 
-# Issue #5300：幂等敏感、重试有副作用的命令（push 非幂等，盲目重试会产生
-# cannot lock ref 误导——首次可能已成功）。命中且结果未确认时显式提示勿重试。
 _RETRY_UNSAFE_RE = re.compile(
     r"(?:^|[\s;&|()])git\s+(?:push|tag\s+-d|branch\s+-D|reset\s+--hard|clean\s+-[a-z]*f)",
     re.IGNORECASE,
@@ -103,7 +48,6 @@ _RETRY_UNSAFE_RE = re.compile(
 
 
 def _process_wait_seconds(env: dict | None = None) -> float:
-    """后台化结果等待上限（秒）。`HWCLOUD_PROCESS_WAIT_SECONDS` 可覆盖，0 关闭等待。"""
     _src = (env or {}).get("HWCLOUD_PROCESS_WAIT_SECONDS") or \
         os.environ.get("HWCLOUD_PROCESS_WAIT_SECONDS")
     if _src in (None, ""):
@@ -115,7 +59,6 @@ def _process_wait_seconds(env: dict | None = None) -> float:
 
 
 def _is_retry_unsafe_command(command: str) -> bool:
-    """命令是否属于幂等敏感/重试有副作用（如 git push）。"""
     return bool(_RETRY_UNSAFE_RE.search(command or ""))
 
 
@@ -123,13 +66,6 @@ _WAIT_KWARGS = ("wait", "wait_timeout", "poll_interval")
 
 
 def _reader_accepted_wait_kwargs(reader) -> set:
-    """回读器接受哪些完成等待参数（逐参检测）。
-
-    Issue #5300（J2）：用 `inspect.signature` 判定能力，不用 `try/except TypeError`
-    ——后者会把回读器内部真实的 TypeError 误判为「签名不兼容」并二次调用吞错。
-    `**kwargs` 视为全部支持；否则只返回签名中显式声明的参数名，避免对
-    「只接受 wait」的旧回读器附加 `wait_timeout`/`poll_interval` 触发 TypeError。
-    """
     try:
         params = inspect.signature(reader).parameters
     except (TypeError, ValueError):
@@ -141,7 +77,6 @@ def _reader_accepted_wait_kwargs(reader) -> set:
 
 def _call_process_reader(reader, snapshot: dict, lines: int,
                          wait: bool, wait_timeout: float) -> dict:
-    """调用 process_output_reader，按签名能力逐参决定是否传等待参数。"""
     kwargs = {
         "stdout_path": snapshot.get("stdout_path", ""),
         "stderr_path": snapshot.get("stderr_path", ""),
@@ -160,7 +95,6 @@ def _call_process_reader(reader, snapshot: dict, lines: int,
 
 
 def _output_tail_lines(env: dict | None = None) -> int:
-    """尾部回显行数（任务 env 优先，回退 os.environ，默认 20，下限 1）。"""
     _src = (env or {}).get("HWCLOUD_OUTPUT_TAIL_LINES") or \
         os.environ.get("HWCLOUD_OUTPUT_TAIL_LINES")
     try:
@@ -175,14 +109,12 @@ def _env_truthy(value) -> bool:
 
 
 def _no_wrap_enabled(env: dict | None = None) -> bool:
-    """全局原样透传开关（HWCLOUD_SESSION_NO_WRAP=1 → 不做尾部回显，输出原样透传）。"""
     if env and "HWCLOUD_SESSION_NO_WRAP" in env:
         return _env_truthy(env.get("HWCLOUD_SESSION_NO_WRAP"))
     return _env_truthy(os.environ.get("HWCLOUD_SESSION_NO_WRAP"))
 
 
 def _tool_command_of(update: dict) -> str:
-    """从 tool_call_update 里取原始命令（rawInput/input/parameters 的 command）。"""
     if not isinstance(update, dict):
         return ""
     raw = (update.get("rawInput") or update.get("input")
@@ -195,16 +127,10 @@ def _tool_command_of(update: dict) -> str:
 
 
 def _has_no_wrap_flag(command: str) -> bool:
-    """命令中显式带 `--no-wrap` 时视为原样透传（不做尾部回显装饰）。"""
     return bool(re.search(r"(^|\s)--no-wrap(\s|$)", command or ""))
 
 
 def _parse_process_snapshot(output_text: str) -> dict:
-    """解析 openagent-go shell 的长命令快照，提取 pid/状态与三条落盘路径。
-
-    仅当同时命中 `[process: ...]` 横幅与 `── output files ──` 段才认定为快照；
-    非快照（普通命令完整输出）返回 {}，不影响既有行为。
-    """
     if not output_text or "[process:" not in output_text or \
             _OUTPUT_FILES_MARK not in output_text:
         return {}
@@ -233,7 +159,6 @@ def _parse_process_snapshot(output_text: str) -> dict:
 
 def _format_tail_section(snapshot: dict, result: dict, lines: int,
                          warning: str = "") -> str:
-    """把尾部回显段落拼到快照文本末尾（无尾部内容时至少回显日志路径）。"""
     chunks = []
     stdout_tail = (result.get("stdout_tail") or "").rstrip("\n")
     stderr_tail = (result.get("stderr_tail") or "").rstrip("\n")
@@ -255,14 +180,6 @@ def _format_tail_section(snapshot: dict, result: dict, lines: int,
 
 
 def _global_timeout_for(max_exec_seconds: float, env: dict | None = None) -> float:
-    """hwcloud ACP 内循环全局墙钟上限（#282 对齐，与 hermes_acp 同一配置源）。
-
-    取 RUNTIME_TASK_TIMEOUT（与 src/domains/runtime/engine/agent.py 任务级看门狗同源、同默认值），
-    下限保护 max_exec_seconds。
-
-    Issue #470：任务级 env 优先（服务端经 env_extra 注入的统一配置值），
-    os.environ 次之，默认 3600——与 hermes_acp 同模式。
-    """
     _src = (env or {}).get("RUNTIME_TASK_TIMEOUT") or os.environ.get("RUNTIME_TASK_TIMEOUT")
     try:
         _v = float(_src) if _src not in (None, "") else 3600.0
@@ -273,19 +190,6 @@ def _global_timeout_for(max_exec_seconds: float, env: dict | None = None) -> flo
 _PROVIDER_NAME = "opengw"
 
 def _build_task_settings(iso_home: str) -> str:
-    """在 per-task 目录写 settings.json（opengw provider + default_mode=auto）。
-
-    模型配置优先读环境变量（env_extra 可按 task 覆盖）；缺省回退全局
-    ~/.hwcloud/settings.json 已有内容（若存在则整文件复制，仅覆写 default_mode）。
-
-    返回 ""（空串）表示两层配置都无 provider（env 未注入且全局 settings.json
-    不存在/无 provider 段）——此时调用方不应设置 OPENAGENT_CLI_CONFIG，让
-    hwcloud 用自己的默认配置链（~/.hwcloud 或 devspace 预置，如华为云 MaaS）。
-    seq#561 教训：强制重定位到空配置会报 "no model configured"，把设备本地
-    能用的配置（直接对话正常、探活正常——探活本就不设 OPENAGENT_CLI_CONFIG）
-    屏蔽掉。codearts/hermes/opencode 均为"设备本地自给配置"模式，hwcloud
-    对齐此语义。
-    """
     settings_path = os.path.join(iso_home, "settings.json")
 
     base_url = os.environ.get("HWCLOUD_PROVIDER_BASE_URL", "")
@@ -294,7 +198,6 @@ def _build_task_settings(iso_home: str) -> str:
     models = [m.strip() for m in models_raw.split(",") if m.strip()] if models_raw else []
 
     cfg: dict = {}
-    # 回退：复制全局 settings.json 的 provider 段（worker 机器预配置）
     global_cfg_path = os.path.join(os.path.expanduser("~"), ".hwcloud", "settings.json")
     if os.path.isfile(global_cfg_path):
         try:
@@ -313,12 +216,10 @@ def _build_task_settings(iso_home: str) -> str:
         if models:
             p["models"] = models
         provider[_PROVIDER_NAME] = p
-    # 无任何 provider 配置 → 返回空串，调用方不重定位配置（见 docstring）
     if not provider:
         return ""
 
     cfg["provider"] = provider
-    # 免审（阶段 0 实测确认：default_mode=auto 全程无 request_permission）
     cfg["default_mode"] = "auto"
 
     os.makedirs(iso_home, exist_ok=True)
@@ -332,21 +233,14 @@ def _build_task_settings(iso_home: str) -> str:
     return settings_path
 
 def _task_home_root() -> str:
-    """per-task hwcloud 数据目录根（~/.cache/hwcloud-acp-homes/，按 cwd-hash 分片）。
-
-    cwd-hash 稳定路径（非随机临时目录）：会话 sqlite 持久化，同仓库下次执行
-    session/resume 可续接（对齐 hermes_acp HERMES_HOME overlay 同一决策）。
-    不纳入 6h 清理（已确认决策 2026-10-12）。
-    """
     root = os.path.join(os.path.expanduser("~"), ".cache", "hwcloud-acp-homes")
     os.makedirs(root, exist_ok=True)
     return root
 
 class HwcloudACPBackend:
-    """hwcloud ACP 后端 — 不走 build_args/parse_output，直接 stream_execute yield 事件。"""
     name = "hwcloud"
     binary = "hwcloud"
-    prompt_via_stdin = False  # ACP 模式不用 stdin 传 prompt，用 JSON-RPC
+    prompt_via_stdin = False
 
     def get_env(self, account: str = "", user_id: str = "") -> dict:
         env = os.environ.copy()
@@ -354,8 +248,6 @@ class HwcloudACPBackend:
         env["DEVOPS_SKILLS_DIR"] = SKILLS_DIR
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
-        # provider 凭据经 env_extra 按 task 注入（_build_task_settings 读取），
-        # get_env 不预置——避免多任务共享进程级 env 串扰。
         return env
 
     def stream_execute(
@@ -367,21 +259,6 @@ class HwcloudACPBackend:
         max_exec_seconds: int = 600,
         agent_label: str = "",
     ) -> Generator:
-        """ACP 协议执行，yield (event_type, data) 事件。
-
-        事件类型与 stream_agent / hermes_acp 兼容：
-        - ("step_start", str)
-        - ("text", str)
-        - ("reasoning", str)
-        - ("tool_use", {"tool": str, "input": dict})
-        - ("tool_finish", {"text": str, "tool": str, "tool_call_id": str})
-        - ("tool_result", str)
-        - ("step_finish", str)
-        - ("done", {"exit_code": int, "text": str, "oc_session_id": str, "errors": list, "stderr": str})
-
-        session_id 一期不使用（resume 不校验存在性，静默空会话有丢上下文风险，
-        见设计文档实测行为 §5）：每次 task 直接 session/new。
-        """
         label = f"{agent_label} " if agent_label else ""
         agent_cmd = shutil.which(self.binary) or shutil.which(self.binary + ".cmd")
         if not agent_cmd:
@@ -392,11 +269,8 @@ class HwcloudACPBackend:
             })
             return
 
-        # ── per-task 数据目录（OPENAGENT_CLI_CONFIG 重定位整个工作集）──
         _cwd_hash = hashlib.md5((cwd or ".").encode()).hexdigest()[:12]
         iso_home = os.path.join(_task_home_root(), _cwd_hash)
-        # 合并调用方注入的 provider env（_build_task_settings 读的是 os.environ，
-        # 这里把 env(dict) 中的值临时注入——避免永久污染 worker 进程环境）
         _provider_env_keys = ("HWCLOUD_PROVIDER_BASE_URL", "HWCLOUD_PROVIDER_API_KEY",
                               "HWCLOUD_PROVIDER_MODELS")
         _saved_env = {}
@@ -415,21 +289,14 @@ class HwcloudACPBackend:
 
         proc_env = dict(env) if env else os.environ.copy()
         if settings_path:
-            # 有 grape 侧配置（env 注入或全局回退）→ per-task 重定位整个工作集
             proc_env["OPENAGENT_CLI_CONFIG"] = settings_path
-        # else: 无任何 provider 配置 → 不重定位，hwcloud 用自己的默认配置链
-        # （devspace 等设备自带配置场景；会话落设备默认位置，放弃 per-task
-        # 会话隔离——功能优先于隔离，见 _build_task_settings docstring）
 
         log.info(f"{label}hwcloud ACP starting: settings={settings_path or '(device default)'} cwd={cwd}")
 
-        # ── 启动 hwcloud serve --acp 子进程 ──
         _popen_kwargs = {}
         if hasattr(os, "getpgid"):
             _popen_kwargs["start_new_session"] = True
 
-        # 文件系统隔离（issue #500：GRAPE_AGENT_SANDBOX 关闭时先短路，
-        # 不进入 sandbox 导入/包装/告警路径，杜绝 wrap failed 刷屏噪音）
         _acp_cmd = [agent_cmd, "serve", "--acp"]
         try:
             from src.kernel.config import GRAPE_AGENT_SANDBOX as _sbx_on
@@ -453,14 +320,12 @@ class HwcloudACPBackend:
         )
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
-        # 注册到全局进程表（供 shutdown 时终止）—— 延迟导入避免循环引用
         try:
             from src.domains.runtime.engine.executor import _track_proc, _untrack_proc, _safe_terminate
         except ImportError:
             _track_proc = _untrack_proc = lambda p: None
             _safe_terminate = lambda p, l: None
 
-        # TaskResourceStack: unified resource lifecycle (effect/dispose pattern)
         from src.domains.runtime.engine.resource_stack import TaskResourceStack
         _res = TaskResourceStack(task_id="", cwd=cwd)
         _res.track_proc(proc)
@@ -469,7 +334,6 @@ class HwcloudACPBackend:
         new_session_id = session_id
         error_events = []
 
-        # chat 任务完成检测参数（与 hermes_acp 同参）：text 稳定 3s + 空闲 5s
         _CHAT_STABLE_SECONDS = 3
         _CHAT_IDLE_SECONDS = 5
         _chat_first_text_time = 0.0
@@ -480,14 +344,12 @@ class HwcloudACPBackend:
             _ag = env.get("AGENT_NAME", "") or ""
             _is_chat_task = (_evt == "chat") or ("chat" in _ag.lower())
 
-        # ── ACP JSON-RPC 客户端 ──
         client = _HwcloudACPSimpleClient(
             stdin=proc.stdin,
             stdout=proc.stdout,
             label=label,
-            on_message=lambda msg_type, content: None,  # 占位，下面重新设
+            on_message=lambda msg_type, content: None,
         )
-        # Issue #5054：长命令尾部回显配置（N 可配，默认 20）+ TaskResourceStack 回读器。
         client.output_tail_lines = _output_tail_lines(env)
         client.no_wrap_all = _no_wrap_enabled(env)
         client.process_wait_seconds = _process_wait_seconds(env)
@@ -495,7 +357,6 @@ class HwcloudACPBackend:
         client.track_process_output = _res.track_process_output
         client.process_results = []
 
-        # 事件队列：reader 线程 → 主循环
         event_queue: list[tuple[str, object]] = []
         queue_lock = threading.Lock()
         reader_done = threading.Event()
@@ -503,10 +364,9 @@ class HwcloudACPBackend:
         prompt_result: dict = {}
         prompt_error: str = ""
 
-        # 文本缓冲区：ACP 每次只发几个 token 的 chunk，缓冲到换行或一定长度再 flush
         _text_buf = []
         _think_buf = []
-        _BUF_MAX = 200  # 字符上限，避免过长不 flush
+        _BUF_MAX = 200
 
         def _flush_text():
             if _text_buf:
@@ -524,7 +384,6 @@ class HwcloudACPBackend:
                     _enqueue("reasoning", line)
 
         def _on_message(msg_type: str, content):
-            """ACP 通知回调 → 缓冲 chunk，换行或积累到 _BUF_MAX 再 flush"""
             if msg_type == "text":
                 _text_buf.append(content)
                 if "\n" in content or sum(len(s) for s in _text_buf) >= _BUF_MAX:
@@ -545,7 +404,7 @@ class HwcloudACPBackend:
                 if "\n" in content or sum(len(s) for s in _think_buf) >= _BUF_MAX:
                     _flush_thinking()
             elif msg_type == "tool_use":
-                _flush_text()   # 工具调用前 flush 残留文本
+                _flush_text()
                 _flush_thinking()
                 _enqueue("tool_use", content)
             elif msg_type == "tool_finish":
@@ -569,8 +428,6 @@ class HwcloudACPBackend:
             prompt_done.set(),
         )
 
-        # ── reader 线程：非阻塞读 stdout（hermes acp 实测一次性 flush 多行，
-        #    readline 只读第一行就阻塞；hwcloud 同样按行 NDJSON，沿用 select 方案）──
         import select as _select
         _fd = proc.stdout.fileno()
         import sys as _sys
@@ -629,7 +486,6 @@ class HwcloudACPBackend:
         reader_thread.start()
         _track_proc(proc)
 
-        # stderr 收集线程（截断保留 500 字符）
         _stderr_chunks = []
 
         def _stderr_reader():
@@ -646,15 +502,9 @@ class HwcloudACPBackend:
         threading.Thread(target=_stderr_reader, daemon=True).start()
 
         try:
-            # ── 1. initialize 握手 ──
             init_result, init_err = client.request("initialize", {
                 "protocolVersion": 1,
                 "clientInfo": {"name": "grape-agent", "version": "0.1.0"},
-                # 声明 fs 能力：openagent OnInitialize 按 clientCapabilities gate
-                # Agent→Client RPC 工具注册（fs/read_text_file 等，server.go:1274——
-                # 不声明则这些工具被裁掉，LLM 拿不到；terminal 不声明，grape 无法
-                # 承载交互终端，agent 用自带 shell 工具）。
-                # _handle_agent_request 已实现这两个方法的真实读写。
                 "clientCapabilities": {
                     "fs": {"readTextFile": True, "writeTextFile": True},
                 },
@@ -666,13 +516,10 @@ class HwcloudACPBackend:
 
             log.info(f"{label}hwcloud ACP initialized")
 
-            # ── 2. session/new（一期：不 resume——resume 不校验存在性，
-            #    静默空会话有丢上下文风险，见设计文档实测行为 §5）──
             yield ("step_start", "Step 1 started (session: ACP)")
             cwd_arg = cwd if cwd else "."
             result, err = client.request("session/new", {
                 "cwd": cwd_arg,
-                # 阶段 0 实测：mcpServers 必须空数组 []，传 {} 报 -32602
                 "mcpServers": [],
             }, timeout=100)
             if err:
@@ -681,12 +528,10 @@ class HwcloudACPBackend:
                 return
             new_session_id = _extract_session_id(result) or ""
             log.info(f"{label}hwcloud ACP session: {new_session_id[:24]}...")
-            # 清理残留的 _pending entry
             with client._lock:
                 for _pid in list(client._pending.keys()):
                     client._pending.pop(_pid, None)
 
-            # ── 3. session/prompt（fire-and-forget）──
             with client._lock:
                 _prompt_id = client._next_id
                 client._next_id += 1
@@ -708,25 +553,18 @@ class HwcloudACPBackend:
             prompt_thread = threading.Thread(target=_send_prompt, daemon=True)
             prompt_thread.start()
 
-            # ── 4. 内循环：从队列消费事件 + 等 prompt 完成 ──
             _last_activity = time.time()
             _global_start = time.time()
-            # 工具静默超时（RUNTIME_TOOL_SILENT_TIMEOUT env 可调，默认 900s）：
-            # hwcloud 的 shell 工具是长阻塞单工具（apt/pip 装 playwright+chromium
-            # 数百 MB 全程无 ACP 事件），300s 会在正常安装中途硬杀（seq#554 实测：
-            # 12:00:33 发起安装 → 12:05:33 恰 300s 判 timeout，任务 failed）。
-            # 静默超时只防 agent 挂死——全局上限已由 _GLOBAL_TIMEOUT
-            # （RUNTIME_TASK_TIMEOUT，默认 3600s）兜底，单工具静默放宽不放大总时长。
             _silent_src = (env or {}).get("RUNTIME_TOOL_SILENT_TIMEOUT") or \
                 os.environ.get("RUNTIME_TOOL_SILENT_TIMEOUT", "900")
             try:
                 _SILENT_TIMEOUT = float(_silent_src)
             except Exception:
                 _SILENT_TIMEOUT = 900.0
-            _TEXT_SILENT_TIMEOUT = 60  # text 输出后 60s 无后续 → 视为完成（响应丢失兜底）
+            _TEXT_SILENT_TIMEOUT = 60
             _GLOBAL_TIMEOUT = _global_timeout_for(max_exec_seconds, env)
-            _last_event_type = ""   # 记录最后一次事件类型
-            _timeout_secs = None    # Issue #494：触发超时的实际上限秒数（归因文案用）
+            _last_event_type = ""
+            _timeout_secs = None
 
             while True:
                 with queue_lock:
@@ -742,16 +580,12 @@ class HwcloudACPBackend:
                         _last_event_type = et
                         yield (et, data)
 
-                # Issue #5300（H1）：reader 线程正在等待后台化命令 exit.code/输出
-                # settle 时视为活跃期——更新活动时间，豁免下方 text 静默超时，
-                # 否则等待期间末事件为 text 会在 60s 被 assuming done 截断任务。
                 if getattr(client, "process_wait_active", False):
                     _last_activity = time.time()
 
                 if prompt_done.is_set():
                     break
 
-                # hwcloud 进程退出但没发 PromptResponse → 兼容性兜底
                 if reader_done.is_set() and not prompt_done.is_set():
                     if collected_text:
                         log.info(f"{label}hwcloud ACP reader EOF with {len(collected_text)} text chunks, assuming done")
@@ -760,8 +594,6 @@ class HwcloudACPBackend:
                     error_events.append("hwcloud process exited before prompt completed")
                     break
 
-                # 分级超时：text 后 60s → 视为完成（PromptResponse 丢失）；
-                #   tool 后 300s → 超时终止
                 elapsed_silent = time.time() - _last_activity
                 if _last_event_type == "text" and elapsed_silent > _TEXT_SILENT_TIMEOUT:
                     log.info(f"{label}hwcloud ACP silent {elapsed_silent:.0f}s after text, assuming done (response lost)")
@@ -773,7 +605,6 @@ class HwcloudACPBackend:
                     _timeout_secs = _SILENT_TIMEOUT
                     break
 
-                # 全局超时（#282：对齐外层 RUNTIME_TASK_TIMEOUT，默认 3600s）
                 if time.time() - _global_start > _GLOBAL_TIMEOUT:
                     _gt_src = (env or {}).get("RUNTIME_TASK_TIMEOUT") or os.environ.get("RUNTIME_TASK_TIMEOUT")
                     _gt_src_txt = f"env RUNTIME_TASK_TIMEOUT={_gt_src}" if _gt_src else "default 3600s"
@@ -784,27 +615,18 @@ class HwcloudACPBackend:
 
                 time.sleep(0.05)
 
-            # ── 5. 收尾 ──
             _flush_text()
             _flush_thinking()
 
             stop_reason = prompt_result.get("stopReason", "")
             log.info(f"{label}hwcloud ACP done: stopReason={stop_reason}")
 
-            # Issue #494：超时失败显式归因——stopReason=timeout 时 stderr/errors 常
-            # 为空（timeout 杀进程无遗言），补「执行超时（Ns）」文案进 errors，
-            # 经 done → worker/直接收口写入 agent_tasks.errors 并透出事件流/前端。
             if stop_reason == "timeout" and not error_events:
                 from src.domains.runtime.agents.failure_attribution import timeout_error_text
                 error_events.append(timeout_error_text(
                     _timeout_secs if _timeout_secs is not None else _GLOBAL_TIMEOUT,
                     "hwcloud ACP stopReason=timeout"))
 
-            # 信息透传修复（seq#559 排障盲点）：stopReason=error 时把 PromptResponse
-            # 里的 error 详情补进 error_events——旧实现只置 stopReason 不带消息，
-            # error_events 为空 → done.errors 空 → worker fail 上报只剩
-            # "engine exit_code=-1, errors: "（空壳），真实原因（如旧版二进制
-            # 协议不兼容的 JSON-RPC error message）无法到达服务端，排障只能登机器。
             if stop_reason == "error" and not error_events:
                 _pr = prompt_result.get("result") or {}
                 if isinstance(_pr, dict) and isinstance(_pr.get("error"), dict):
@@ -813,20 +635,17 @@ class HwcloudACPBackend:
 
             yield ("step_finish", f"Step 1 done (stopReason={stop_reason})")
 
-            # 消费残留事件
             with queue_lock:
                 if event_queue:
                     for et, data in event_queue[:]:
                         yield (et, data)
                     event_queue.clear()
 
-            # 关闭 stdin 让 hwcloud 退出
             try:
                 proc.stdin.close()
             except Exception:
                 pass
 
-            # 等待进程退出（grace 5s）
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -834,7 +653,6 @@ class HwcloudACPBackend:
 
             reader_thread.join(timeout=3)
 
-            # 消费残留事件
             with queue_lock:
                 if event_queue:
                     for et, data in event_queue[:]:
@@ -847,7 +665,6 @@ class HwcloudACPBackend:
             except Exception:
                 pass
 
-            # exit_code 判定
             if stop_reason == "end_turn" and not error_events:
                 exit_code = 0
             elif stop_reason == "timeout":
@@ -869,7 +686,6 @@ class HwcloudACPBackend:
                 "stderr": stderr_output[:500],
                 "backend": "hwcloud",
             }
-            # Issue #5054：长命令进程结果结构化归档（{exit_code, stdout_tail, log_path}）。
             _proc = getattr(client, "process_results", None)
             if _proc:
                 _done["process_results"] = list(_proc)
@@ -888,21 +704,14 @@ class HwcloudACPBackend:
                 _exc_done["process_results"] = list(_proc)
             yield ("done", _exc_done)
         finally:
-            # Unified cleanup via TaskResourceStack
             try:
                 proc.stdin.close()
             except Exception:
                 pass
             if proc.poll() is None:
                 _safe_terminate(proc, f"{label}hwcloud ACP")
-            # iso_home 不清理：会话 sqlite 供 session/resume 长期续接（已确认决策），
-            # settings.json 含明文 api_key 但目录已 0700。
             _res.dispose(kill_procs=False)
 
-# ═══════════════ [P0-1/A5] ACP 客户端单源化（2026-11-13 spec）═══════════════
-# 机制（transport/pending/生命周期/收线分派）迁至 acp_client.py；本文件只保留
-# hwcloud 引擎 quirk（fs RPC 实盘服务 / 噪音过滤清单 / plan_update 透传），
-# 在薄子类覆写。aishell_acp 的客户端自此直接 import acp_client 单源。
 from src.domains.runtime.agents.acp_client import (  # noqa: F401
     _ACPSimpleClient as _ACPSimpleClientBase,
     _UPDATE_TYPE_MAP,
@@ -910,8 +719,6 @@ from src.domains.runtime.agents.acp_client import (  # noqa: F401
     _tool_name_from_title,
 )
 
-# hwcloud 噪音事件（阶段 0 实测）：新会话首轮必发 available_*/mcp_servers/
-# session_info/usage_update——不进 grape 事件流。
 _IGNORED_UPDATE_TYPES = {
     "available_commands_update",
     "available_skills_update",
@@ -922,10 +729,8 @@ _IGNORED_UPDATE_TYPES = {
 
 
 class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
-    """hwcloud 版 ACP 客户端 = 单源机制 + hwcloud quirk 覆写（不复制基类代码）。"""
 
     def _ensure_wait_state(self):
-        """惰性初始化后台化结果等待计数器（reader 线程写 / 主循环读）。"""
         if getattr(self, "_process_wait_lock", None) is None:
             with _WAIT_STATE_INIT_LOCK:
                 if getattr(self, "_process_wait_lock", None) is None:
@@ -955,8 +760,6 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
         return update_type_norm in _IGNORED_UPDATE_TYPES
 
     def _fs_read_text_file(self, raw: dict, req_id):
-        # Agent→Client RPC：agent 读客户端侧文件（Agent→Client tools 的底层调用，
-        # initialize 已声明 fs.readTextFile 能力）。grape 环境本就有全盘文件访问。
         params = raw.get("params") or {}
         path = params.get("path") or ""
         try:
@@ -969,7 +772,6 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
         self._write_response(resp)
 
     def _fs_write_text_file(self, raw: dict, req_id):
-        # Agent→Client RPC：agent 写客户端侧文件（initialize 已声明 fs.writeTextFile）。
         import os as _os
         params = raw.get("params") or {}
         path = params.get("path") or ""
@@ -987,18 +789,8 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
         self._write_response(resp)
 
     def _decorate_tool_output(self, output_text: str, update: dict) -> tuple[str, dict]:
-        """Issue #5054：长命令进程快照 → 追加 stdout/stderr 尾部 + 结构化字段。
-
-        - `--no-wrap`（命令参数）或 `HWCLOUD_SESSION_NO_WRAP=1`（全局）→ 原样透传；
-        - 非进程快照（普通命令完整输出）→ 不改动；
-        - 快照 → 经 TaskResourceStack 回读 stdout/stderr 尾部 N 行、exit.code，
-          返回 `{exit_code, stdout_tail, stderr_tail, log_path, completed}`
-          供 tool_finish/done 归档；`completed` 以回读器判定为准。
-        """
         if getattr(self, "no_wrap_all", False):
             return output_text, {}
-        # openagent-go 仅在 pending tool_call 带 rawInput，completed update 不带；
-        # 单命令 `--no-wrap` 需按 toolCallId 回查 tool_call 阶段缓存的命令。
         _command = _tool_command_of(update) or getattr(self, "_tool_command_cache", {}).get(
             str(update.get("toolCallId", "")), "")
         if _has_no_wrap_flag(_command):
@@ -1008,19 +800,11 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
             return output_text, {}
 
         lines = int(getattr(self, "output_tail_lines", DEFAULT_OUTPUT_TAIL_LINES))
-        # Issue #5300：后台化快照返回时子进程可能仍在运行（output 文件为空）。
-        # 先以 exit.code 为完成哨兵阻塞等待（受 HWCLOUD_PROCESS_WAIT_SECONDS 限），
-        # 落盘可读后再回读，避免空 exit_code/stdout/stderr。
         wait_seconds = float(getattr(self, "process_wait_seconds", 0.0) or 0.0)
-        # Issue #5300：只要拿到快照就带 wait 回读——即使 exit.code 已就绪，也等
-        # stdout/stderr 大小 settle（openagent-go 可能先写 exit.code 再 flush）。
         should_wait = bool(snapshot.get("exit_code_path")) and wait_seconds > 0
         reader = getattr(self, "process_output_reader", None)
         if callable(reader):
             if should_wait:
-                # H1：等待期间登记忙碌，主循环据此豁免 text 静默超时；快照命令的
-                # stdout/stderr 已重定向到文件，ACP pipe 不会被该命令写满，等待
-                # 不会阻塞 reader 排空（无背压死锁）。
                 self.process_wait_begin()
             try:
                 result = _call_process_reader(
@@ -1043,8 +827,6 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
             except Exception as _track_e:
                 log.warning(f"{self.label}track_process_output failed: {_track_e}")
 
-        # Issue #5300（J1）：统一以回读器返回的 completed 为准，不再用 exit_code
-        # 重算（避免与 resource_stack 内部判定不一致的竞态）。
         completed = result.get("completed")
         if completed is None:
             completed = result.get("exit_code") is not None
@@ -1072,7 +854,6 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
         }
         if not completed:
             structured["retry_unsafe"] = retry_unsafe
-        # Issue #5054：按 toolCallId 去重，重复 completed update 不产生重复归档。
         _seen = getattr(self, "_process_result_ids", None)
         if _seen is None:
             _seen = set()
@@ -1089,7 +870,6 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
                                                    warning=warning), structured
 
     def _process_extra_update(self, update_type_norm: str, update: dict):
-        # hwcloud 新增：计划条目更新，映射 text 透传（一期不单独建事件类型）
         if update_type_norm == "plan_update":
             entries = update.get("entries", [])
             if isinstance(entries, list):
@@ -1106,7 +886,6 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
 def _extract_session_id(result) -> str:
     if not result or not isinstance(result, dict):
         return ""
-    # hwcloud session/new 响应：顶层 sessionId（实测 acp_<ns>_N）
     sid = result.get("sessionId") or result.get("session_id")
     if sid:
         return sid

@@ -121,8 +121,6 @@ def write_task_commit_binding(
         raise HTTPException(status_code=404, detail={
             "code": 404, "message": "任务不存在"})
     require_repo_access(user, repo_key)
-    # 落库 repo_key 以任务归属为权威（鉴权也按任务 repo）；body 显式传了不一致的
-    # repo_key 时拒绝，避免写入与归属不匹配的跨仓记录。
     body_repo_key = (body.repo_key or "").strip()
     if body_repo_key and body_repo_key != repo_key:
         raise HTTPException(status_code=400, detail={
@@ -145,8 +143,6 @@ def write_task_commit_binding(
             expected_old_sha=(body.expected_old_sha or "").strip(),
         )
     except CommitBindingConflict as e:
-        # 冲突被拒的写同样要留痕（谁在什么基准上试图覆盖哪个 sha），否则并发
-        # 丢失更新拦截无法追责。审计失败仅告警，不改变 409 语义。
         try:
             from src.domains.mgmt.public import log_audit
             log_audit("task_commit_binding_conflict",
@@ -165,8 +161,6 @@ def write_task_commit_binding(
             "expected_old_sha": e.expected_old_sha,
             "current_task_sha": e.current_task_sha,
         })
-    # 写入成功即落审计（系统态写操作可追溯：何时、哪个任务、绑定了哪个仓的哪个 sha）。
-    # 审计失败仅告警，不阻断写入本体。
     try:
         from src.domains.mgmt.public import log_audit
         log_audit("task_commit_binding_set",

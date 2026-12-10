@@ -1,26 +1,3 @@
-"""按令牌动态解析平台账号名 —— basic_password 平台 clone 用户名的真实来源。
-
-为什么需要这一层
-----------------
-`clone_auth=basic_password`（gitee 等）把「用户名 + 令牌」一起作为 HTTP Basic 发出，
-用户名必须是**令牌所属账号的 login**：写 `x-access-token` / `bot` / 组织名 / grape 账号名
-都会被上游判 `The token username invalid` / 403。实测（2026-11-21，gitee 私有仓）：
-同一枚有效令牌，卡上填 `<account>` → 403，填令牌真实 login → `git ls-remote` rc=0。
-
-平台卡上那个 `bot_username` 字段因此是个「必须与令牌一致」的约束，靠人保证必然出错
-（令牌换了、账号换了、复制粘贴错一位）。这里把约束变成派生：**拿着令牌问平台“我是谁”**，
-结果按令牌指纹本地缓存，同一枚令牌不会重复出网。
-
-设计边界
---------
-- **不进 clone_endpoint**：那一层是纯函数（无 IO/无缓存/无网络），被 6 个入口在热路径调用；
-  把网络放进去会把「能不能 clone」绑在平台 API 的可用性上，且沙箱/远端 worker 未必有出网权限。
-- **缓存键 = 令牌指纹**（sha256 前 32 位），不存明文令牌；令牌轮换 → 键变 → 自动重解析。
-- **失败显式**：拿不到 login 就抛 `CloneIdentityError`，绝不回退 `x-access-token` 之类的占位
-  用户名（那正是「403 却看不出原因」的旧形态）。Issue #6100 起克隆调用方不再回落卡值／
-  owner——`clone_endpoint.clone_username_source` 会把失败翻译成 `clone_username_unresolved`。
-- 同一枚令牌并发首次解析用 per-key 锁收敛（single-flight），避免 N 个入口同时打 /user。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -30,21 +7,15 @@ import time
 
 from src.kernel.config import log
 
-#: 缓存有效期（秒）。令牌轮换/换人后即使未过期，也会因指纹变化自动重解析。
 _TTL_DEFAULT = 3600
 
-_cache: dict = {}          # key -> (login, expires_at)
-_locks: dict = {}          # key -> Lock（single-flight）
+_cache: dict = {}
+_locks: dict = {}
 _guard = threading.Lock()
-_calls = 0                 # 实际出网次数（诊断/测试用）
+_calls = 0
 
 
 class CloneIdentityError(RuntimeError):
-    """令牌身份不可解析（无令牌 / 平台拒绝 / 返回无 login）。
-
-    `reason` 让调用方分档：`empty_token`（配置缺失）/ `token_rejected`（401/403）/
-    `no_login`（上游回了但没有 login 字段）/ `lookup_failed`（网络或未知异常）。
-    """
 
     def __init__(self, provider: str, reason: str, detail: str = ""):
         self.provider = provider
@@ -61,7 +32,6 @@ def _ttl() -> int:
 
 
 def token_fingerprint(token: str) -> str:
-    """缓存键：令牌指纹（不落明文）。"""
     return hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:32]
 
 
@@ -78,7 +48,6 @@ def _lock_for(key: str) -> threading.Lock:
 
 
 def _fetch_login(provider: str, token: str) -> str:
-    """真出网一次：卡驱动的 `create_provider(provider).verify_token(token)` → login。"""
     global _calls
     from src.domains.mgmt.public import create_provider
 
@@ -93,8 +62,6 @@ def _fetch_login(provider: str, token: str) -> str:
         raise CloneIdentityError(provider, reason, text[:200]) from exc
     if not isinstance(info, dict):
         raise CloneIdentityError(provider, "no_login", f"verify_token 返回 {type(info).__name__}")
-    # 字段名按平台方言不同：github/gitcode/gitee 是 login，gitlab 的 /user 是 username，
-    # 个别平台用 name。只认 login 会让 gitlab 方言 + basic_password 的卡恒 no_login。
     login = str(info.get("login") or info.get("username") or info.get("name") or "").strip()
     if not login:
         raise CloneIdentityError(provider, "no_login", "上游 /user 未返回 login/username")
@@ -102,7 +69,6 @@ def _fetch_login(provider: str, token: str) -> str:
 
 
 def resolve_login(provider: str, token: str, *, use_cache: bool = True) -> str:
-    """令牌 → 账号 login。命中缓存零出网；未命中时同 key 并发只解析一次。"""
     token = (token or "").strip()
     if not token:
         raise CloneIdentityError(provider, "empty_token")
@@ -113,7 +79,6 @@ def resolve_login(provider: str, token: str, *, use_cache: bool = True) -> str:
         if hit and hit[1] > time.time():
             return hit[0]
     with _lock_for(key):
-        # 双重检查：等锁期间别的线程可能已经解析完
         if use_cache and ttl > 0:
             hit = _cache.get(key)
             if hit and hit[1] > time.time():
@@ -126,7 +91,6 @@ def resolve_login(provider: str, token: str, *, use_cache: bool = True) -> str:
 
 
 def invalidate(provider: str, token: str = "") -> None:
-    """清缓存：给了令牌只清该枚；不给则清该平台全部。"""
     if token:
         _cache.pop(_key(provider, token), None)
         return
@@ -136,20 +100,12 @@ def invalidate(provider: str, token: str = "") -> None:
 
 
 def cache_stats() -> dict:
-    """诊断：缓存在册条目数 + 累计出网次数（测试与运维排障用）。"""
     now = time.time()
     alive = sum(1 for _login, exp in list(_cache.values()) if exp > now)
     return {"entries": len(_cache), "alive": alive, "calls": _calls, "ttl": _ttl()}
 
 
 def username_for_token(provider: str, token: str, repo_key: str = "") -> "tuple[str, str]":
-    """clone 用户名 + 来源档：`token_derived` / `scheme_const`（Issue #6100）。
-
-    只在 `clone_auth=basic_password` 时出网（其余形态是常量用户名，问了也没有意义）。
-    `basic_password` 解析失败**显式抛出** `clone_endpoint.CloneUsernameUnresolved`
-    （`code=clone_username_unresolved`），不回退平台卡 `bot_username` / 仓库 owner；
-    调用方必须据此阻断或报错。
-    """
     from src.domains.runtime.vcs import clone_endpoint as ce
 
     scheme = ce.clone_auth(provider)

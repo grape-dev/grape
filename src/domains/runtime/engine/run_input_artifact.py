@@ -1,29 +1,3 @@
-"""Issue #6082：run 落盘时将 ``input.json`` 登记为 artifact 并回填 ``meta.input_hash``。
-
-背景（用户反馈 24929）：clean_persist 收据的「上游零篡改」一项缺少可独立重算的锚点——
-引擎 run 的 ``runs/<id>/input.json`` 未被登记为 run artifact（artifact 接口按 stage+path
-取回返回 404），``meta.input_hash`` 也为空，qa/sre 只能显式声明「不可验」。
-
-**接入边界（与 Issue #5217 / #5928 同型）**：``runs/<id>/`` 的落盘与 artifact 接口都在
-**任务编排运行时（vod 服务）**内；本仓 ``grape`` 只提供共享组件。本模块是 vod 侧落盘、
-artifact 取回、收据核验三处唯一复用的实现，接入契约见
-``docs/issue-6082/integration.md``。
-
-本模块只依赖标准库，不改变 engine 既有清洗/统计逻辑，只做三件事：
-
-1. **登记**：``register_input_artifact(run_dir)`` 读取 ``<run_dir>/input.json``，把
-   ``sha256`` / ``size`` 写入 run 级 ``meta.json`` 的 ``input_hash`` 等字段，并在
-   ``artifacts.json`` 清单登记 ``{stage, path, source, sha256, size}``，使 artifact 接口
-   可按 stage+path 取回（不再 404）；
-2. **取回**：``resolve_artifact`` / ``read_artifact`` 按 stage+path 解析清单并读取源文件，
-   路径安全按不可信输入处理（拒绝 ``..``、绝对路径、符号链接逃逸）；
-3. **独立核验**：``verify_input_integrity`` / ``build_input_integrity_receipt`` 用
-   ``meta.input_hash`` 对 artifact 内容（或已登记 ``meta.input_source``）重算 sha256；缺登记/缺文件
-   时返回 ``verifiable=False`` 并带 ``warning``，**绝不静默判通过**。
-
-所有落盘走同目录 tmp + ``os.replace``（原子替换），并发登记在进程内 path 级锁 +
-best-effort ``fcntl`` 文件锁内做「读-改-写」，避免并发 run 写坏 meta/清单。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -69,14 +43,12 @@ __all__ = [
     "build_input_integrity_receipt",
 ]
 
-# run 目录内的固定文件名（引擎落盘约定，artifact 接口复用）。
 INPUT_STAGE = "input"
 INPUT_PATH = "input.json"
 RUN_META_FILE = "meta.json"
 ARTIFACT_MANIFEST_FILE = "artifacts.json"
 MANIFEST_VERSION = 1
 
-# meta.json 字段（只增不改，向后兼容已有 run meta）。
 FIELD_INPUT_HASH = "input_hash"
 FIELD_INPUT_STAGE = "input_stage"
 FIELD_INPUT_PATH = "input_path"
@@ -87,12 +59,10 @@ FIELD_UPDATED_AT = "updated_at"
 
 CONTENT_TYPE_JSON = "application/json"
 
-# stage 名：单段、不以点开头、不含路径分隔符（input / 01_clean / A_classify 均通过）。
 _STAGE_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9._\u4e00-\u9fff-]*")
 
 
 class RunInputArtifactError(Exception):
-    """input artifact 登记/取回/核验基类；``code`` 供路由映射 404/400/409 语义。"""
 
     code = "run_input_artifact_error"
 
@@ -102,30 +72,25 @@ class RunInputArtifactError(Exception):
 
 
 class RunArtifactPathNotAllowed(RunInputArtifactError):
-    """stage/path 越界（目录穿越、绝对路径、符号链接逃逸）→ 路由侧 400 拒读。"""
 
     code = "artifact_path_not_allowed"
 
 
 class RunInputMissing(RunInputArtifactError):
-    """run 目录或 input.json 不存在 → 无法登记。"""
 
     code = "input_missing"
 
 
 class RunArtifactNotFound(RunInputArtifactError):
-    """artifact 清单无该 stage+path（或源文件已缺失）→ 路由侧 404。"""
 
     code = "artifact_not_found"
 
 
 class RunArtifactManifestInvalid(RunInputArtifactError):
-    """artifacts.json 结构非法（非对象/artifacts 非列表）→ 显式失败，不静默丢登记。"""
 
     code = "artifact_manifest_invalid"
 
 
-# ── 路径与安全 ────────────────────────────────────────────────
 
 def _norm_run_dir(run_dir) -> str:
     raw = str(run_dir or "").strip()
@@ -152,7 +117,6 @@ def _norm_relpath(rel) -> str:
 
 
 def _resolve_within(base_dir: str, rel: str) -> str:
-    """把 ``rel`` 解析到 ``base_dir`` 下的真实路径；越界（含符号链接逃逸）即拒。"""
     clean = _norm_relpath(rel)
     base_real = os.path.realpath(base_dir)
     cand = os.path.join(base_dir, *clean.split("/"))
@@ -162,10 +126,8 @@ def _resolve_within(base_dir: str, rel: str) -> str:
     return cand
 
 
-# ── 原子读写与并发 ────────────────────────────────────────────
 
 def read_json(path: str, default=None):
-    """读取 JSON 文件；不存在返回 ``default``，损坏抛 ``ValueError``（不静默吞）。"""
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -174,7 +136,6 @@ def read_json(path: str, default=None):
 
 
 def atomic_write_json(path: str, payload) -> None:
-    """同目录 tmp + ``os.replace`` 原子替换，``os.replace`` 后 fsync 父目录（best-effort）。"""
     directory = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp",
@@ -217,7 +178,6 @@ _LOCK_REGISTRY: dict[str, _PathLock] = {}
 
 @contextmanager
 def _path_lock(path: str):
-    """进程内 path 级锁（引用计数回收）+ best-effort 跨进程 flock。"""
     key = os.path.abspath(path)
     with _LOCK_REGISTRY_GUARD:
         entry = _LOCK_REGISTRY.get(key)
@@ -250,12 +210,7 @@ def _path_lock(path: str):
                 _LOCK_REGISTRY.pop(key, None)
 
 
-# ── hash ─────────────────────────────────────────────────────
 
-# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
-#   _HASH_CHUNK_BYTES=65536 <undecided: 需要典型 run_dir/input.json 大小分布与
-#     64KiB vs 其他块大小的哈希耗时实测来收敛>
-# 保留 env override，测量数据到位后收敛最终值（见 docs/issue-*/pending-values.md）。
 def _env_int(name: str, default: int) -> int:
     try:
         v = int(os.environ.get(name, ""))
@@ -280,7 +235,6 @@ def sha256_file(path: str) -> str:
 
 
 def compute_input_hash(run_dir: str) -> str:
-    """重算 ``<run_dir>/input.json`` 的 sha256；文件缺失抛 ``RunInputMissing``。"""
     p = os.path.join(run_dir, INPUT_PATH)
     if not os.path.isfile(p):
         raise RunInputMissing(f"runs/<id>/input.json 缺失: {run_dir}")
@@ -297,7 +251,6 @@ def _now_iso(now=None) -> str:
     return str(now)
 
 
-# ── 清单读写 ─────────────────────────────────────────────────
 
 def _manifest_path(run_dir: str) -> str:
     return os.path.join(run_dir, ARTIFACT_MANIFEST_FILE)
@@ -334,21 +287,10 @@ def _upsert_artifact(manifest: dict, record: dict) -> None:
     arts.append(record)
 
 
-# ── 登记 ─────────────────────────────────────────────────────
 
 def register_input_artifact(run_dir: str, *, stage: str = INPUT_STAGE,
                             path: str = INPUT_PATH, source: str = INPUT_PATH,
                             now=None, extra_meta: dict | None = None) -> dict:
-    """把 ``input.json`` 登记为 run artifact，并回填 ``meta.input_hash``。
-
-    - 源文件默认 ``<run_dir>/input.json``；``source`` 必须是 run 目录内的相对路径（安全校验）；
-    - ``meta.json`` 写入 ``input_hash`` / ``input_stage`` / ``input_path`` / ``input_source``
-      / ``input_size`` / ``input_registered_at`` / ``updated_at``（其余旧字段保留）；
-    - ``artifacts.json`` 按 ``(stage, path)`` 幂等 upsert 一条记录；
-    - 返回登记记录（可直接作为 artifact 接口 200 主体的一部分）。
-
-    源文件缺失 → ``RunInputMissing``（fail-closed，不写空 hash）。
-    """
     run_dir = _norm_run_dir(run_dir)
     if not run_dir or not os.path.isdir(run_dir):
         raise RunInputMissing(f"run 目录不存在: {run_dir}")
@@ -402,16 +344,13 @@ def register_input_artifact(run_dir: str, *, stage: str = INPUT_STAGE,
     return dict(record)
 
 
-# ── 取回 ─────────────────────────────────────────────────────
 
 def list_artifacts(run_dir: str) -> list[dict]:
-    """列出清单中的 artifact 记录（不校验源文件是否仍存在）。"""
     run_dir = _norm_run_dir(run_dir)
     return [dict(a) for a in _read_manifest(run_dir).get("artifacts") or []]
 
 
 def resolve_artifact(run_dir: str, stage: str, path: str) -> dict:
-    """按 stage+path 解析 artifact 登记记录；未登记 → ``RunArtifactNotFound``（404）。"""
     run_dir = _norm_run_dir(run_dir)
     stage = _norm_stage(stage)
     path = _norm_relpath(path)
@@ -430,7 +369,6 @@ def resolve_artifact(run_dir: str, stage: str, path: str) -> dict:
 
 
 def read_artifact(run_dir: str, stage: str, path: str) -> dict:
-    """按 stage+path 读取 artifact 内容（文本 + 元数据 + 现场 hash 比对）。"""
     rec = resolve_artifact(run_dir, stage, path)
     src = _resolve_within(run_dir, str(rec.get("source") or ""))
     with open(src, "rb") as f:
@@ -454,7 +392,6 @@ def read_artifact(run_dir: str, stage: str, path: str) -> dict:
     }
 
 
-# ── 独立核验 / 收据 ──────────────────────────────────────────
 
 def _load_run_meta(run_dir: str) -> dict:
     try:
@@ -466,20 +403,6 @@ def _load_run_meta(run_dir: str) -> dict:
 
 def verify_input_integrity(run_dir: str, *, artifact_bytes: bytes | None = None,
                            meta: dict | None = None) -> dict:
-    """用 ``meta.input_hash`` 重算核验「上游零篡改」。
-
-    核验对象优先级：显式 ``artifact_bytes``（下游取回的 artifact 内容）> 已登记的
-    ``meta.input_source``（经 ``_resolve_within`` 安全解析）> 缺省 ``<run_dir>/input.json``
-    （存量 run 无 ``input_source`` 字段时）。缺 ``input_hash`` / 缺文件一律
-    ``verifiable=False``，带 ``code`` 与 ``warning``，不当作通过。
-
-    失败戳记按真实原因区分（``warning`` 不谎报 ``input.json`` 缺失）：
-
-    - ``input_hash_missing``：``meta.input_hash`` 未登记；
-    - ``input_source_missing``：已登记 ``meta.input_source`` 文件缺失；
-    - ``input_source_invalid``：已登记 ``meta.input_source`` 越界/非法，无法安全解析；
-    - ``input_missing``：未登记 source 且缺省 ``<run_dir>/input.json`` 缺失。
-    """
     run_dir = _norm_run_dir(run_dir)
     meta = dict(meta) if isinstance(meta, dict) else _load_run_meta(run_dir)
     expected = str(meta.get(FIELD_INPUT_HASH) or "")
@@ -492,9 +415,6 @@ def verify_input_integrity(run_dir: str, *, artifact_bytes: bytes | None = None,
         actual = sha256_bytes(artifact_bytes)
         source = "artifact"
     else:
-        # 登记口径 = 核验口径：以 meta.input_source 为核验对象（经 _resolve_within 安全解析），
-        # 缺省回退 <run_dir>/input.json（存量 run 无 input_source 字段）。若已登记的 source
-        # 越界/非法，按不可验处理，不退回 input.json 造成口径漂移。
         registered_source = str(meta.get(FIELD_INPUT_SOURCE) or "").strip()
         rel_source = registered_source or INPUT_PATH
         source = rel_source
@@ -538,10 +458,6 @@ def verify_input_integrity(run_dir: str, *, artifact_bytes: bytes | None = None,
 
 def build_input_integrity_receipt(run_dir: str, *, artifact_bytes: bytes | None = None,
                                   meta: dict | None = None) -> dict:
-    """构造 clean_persist 收据「上游零篡改」项；不可验/不一致时告警并显式标记。
-
-    返回（字段只增不改）：``{item, verifiable, match, expected, actual, code, warning}``。
-    """
     res = verify_input_integrity(run_dir, artifact_bytes=artifact_bytes, meta=meta)
     receipt = {
         "item": res["item"],

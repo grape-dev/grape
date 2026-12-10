@@ -1,23 +1,3 @@
-"""Issue #5208：派发判定明细（逐引擎候选决策 + 原因码拆分 + 阈值单一来源）。
-
-目标：把「为什么这台引擎没被派发选中」结构化暴露给三处消费方——
-1. A2A 派发 / 建单被拒时的错误体（candidates[] + reason_code + thresholds）；
-2. 场景编辑页引擎绑定处的门槛差距展示（同一读取入口）；
-3. 排障日志。
-
-约束（Spec Out of Scope）：**不改变派发选择算法本身**。本模块只做只读观测：
-- 阈值全部来自 `health_scorer` 现有常量/环境变量，绝不在此另起一套；
-- 判定规则与派发链路一致（可达性复用 `health.engine_health_ok`；健康分/连败复用
-  `health_scorer.is_healthy` 的同一组阈值与 `_MIN_SAMPLES` 小样本豁免口径）。
-
-原因码：
-- `engine_offline`：心跳/可达性超时（status 非 online 或 last_seen 超阈值）；
-- `engine_unhealthy`：health_score 低于派发阈值；
-- `engine_failure_rate_exceeded`：连续失败数达到上限（failure_rate 具体值一并透出，
-  当前派发门槛以 consecutive_failures 表达失败率风险）；
-- `engine_missing`：绑定的引擎行已不存在；
-- `eligible`：通过全部门槛。
-"""
 
 from src.kernel.config import log
 
@@ -26,23 +6,15 @@ REASON_UNHEALTHY = "engine_unhealthy"
 REASON_FAILURE_RATE = "engine_failure_rate_exceeded"
 REASON_MISSING = "engine_missing"
 REASON_ELIGIBLE = "eligible"
-# Issue #6209：任务书仓内基线版本分叉（派发单/日志结构化原因码）。
 REASON_SKILL_VERSION_FORK = "skill_version_fork"
 REASON_SKILL_VERSION_ALIGNED = "skill_version_aligned"
 REASON_SKILL_VERSION_BASELINE_UNAVAILABLE = "skill_version_baseline_unavailable"
 
 
 def build_skill_version_fork_detail(check: dict | None) -> dict:
-    """把任务书仓内基线比对结论压成派发单结构化明细（Issue #6209）。
-
-    对齐既有 dispatch detail 口径：``reason_code`` + 两处版本 + 两处来源，
-    供错误体/场景页/日志共用，不在调用点手写拼接。
-    """
     check = check if isinstance(check, dict) else {}
     fork = bool(check.get("fork"))
     _available = bool(check.get("available"))
-    # Issue #6209 review：分叉 → fork 原因码；不可用（无基线可比）不得标成
-    # 「已对齐」——若派发单消费 reason_code 会误报为一致，需独立原因码。
     if fork:
         _reason_code = REASON_SKILL_VERSION_FORK
     elif not _available:
@@ -80,7 +52,6 @@ def build_skill_version_fork_detail(check: dict | None) -> dict:
 
 
 def format_skill_version_fork_detail(check: dict | None) -> str:
-    """任务书仓内基线比对单行文本（运行日志/来源行共用，Issue #6209）。"""
     d = build_skill_version_fork_detail(check)
     return (f"skill_version fork={int(d['fork'])} kind={d['kind']} "
             f"package={d['package']} baseline={d['baseline']} "
@@ -93,19 +64,12 @@ _REASON_PRIORITY = (REASON_MISSING, REASON_OFFLINE, REASON_FAILURE_RATE, REASON_
 
 
 def dispatch_thresholds() -> dict:
-    """派发判定阈值的唯一读取入口（错误体与场景页共用，可追溯）。
-
-    数值全部来自 `health_scorer`（env 可调），错误体携带 `threshold_source`
-    回显来源，保证「页面看到的阈值」与「派发实际使用阈值」同源。
-    """
     from src.domains.runtime.engine import health_scorer as _hs
     return {
         "health_score": int(_hs._HEALTH_THRESHOLD),
         "max_consecutive_failures": int(_hs._MAX_CONSECUTIVE_FAILURES),
         "min_samples": int(_hs._MIN_SAMPLES),
         "heartbeat_stale_seconds": int(_hs._heartbeat_stale_threshold()),
-        # 失败率当前不单独设硬阈值：风险经 consecutive_failures / 健康分折算，
-        # 具体 failure_rate 值仍在 candidates[] 中透出（Spec 可追溯要求）。
         "failure_rate": None,
         "source": ("health_scorer._HEALTH_THRESHOLD/HEALTH_SCORE_THRESHOLD, "
                    "_MAX_CONSECUTIVE_FAILURES/HEALTH_MAX_CONSECUTIVE_FAILURES, "
@@ -115,7 +79,6 @@ def dispatch_thresholds() -> dict:
 
 
 def _load_engine_row(runtime_id: int) -> dict | None:
-    """读取单个引擎行（存在性 + 可达性原始字段）。缺失返回 None。"""
     try:
         from src.kernel.domain_db import cursor
         with cursor("runtime") as c:
@@ -142,7 +105,6 @@ def _load_engine_row(runtime_id: int) -> dict | None:
 
 
 def _heartbeat_snapshot(row: dict, thresholds: dict) -> dict:
-    """心跳快照：last_seen_at、距今秒数、阈值、是否超时。"""
     import time as _time
     from src.domains.runtime.engine.health import parse_dt
     timeout = int(thresholds.get("heartbeat_stale_seconds") or 0)
@@ -160,7 +122,6 @@ def _heartbeat_snapshot(row: dict, thresholds: dict) -> dict:
 
 
 def _health_snapshot(runtime_id: int, allow_compute: bool) -> dict:
-    """只读健康快照（表即缓存；allow_compute=False 不触发现算落表副作用）。"""
     try:
         from src.domains.runtime.engine.health_scorer import get_health_score
         data = get_health_score(runtime_id, allow_compute=allow_compute) or {}
@@ -180,15 +141,6 @@ def _health_snapshot(runtime_id: int, allow_compute: bool) -> dict:
 
 def evaluate_engine_dispatch(runtime_id: int, thresholds: dict | None = None,
                              allow_compute: bool = False) -> dict:
-    """单引擎派发判定明细（只读，不改变派发结果）。
-
-    返回 dict：
-    - engine_id / name / eligible；
-    - heartbeat {last_seen_at, age_seconds, timeout_seconds, overdue}；
-    - reachable；health_score / failure_rate / consecutive_failures / total_tasks；
-    - thresholds 快照；matched_rules[]（rule, actual, threshold, gap, unit）；
-    - reason_codes[] 与 primary reason_code（空/eligible 表示通过）。
-    """
     th = thresholds or dispatch_thresholds()
     rid = int(runtime_id or 0)
     row = _load_engine_row(rid) if rid else None
@@ -255,8 +207,6 @@ def evaluate_engine_dispatch(runtime_id: int, thresholds: dict | None = None,
         min_samples = int(th.get("min_samples") or 0)
         max_cf = int(th.get("max_consecutive_failures") or 0)
         cf_applicable = total is None or int(total) >= min_samples
-        # 口径与 health_scorer.is_healthy 一致：全量样本下连败超限直接拒派；
-        # 小样本豁免连败（#439），不在此误报。
         if cf is not None and cf_applicable and int(cf) >= max_cf:
             reasons.append(REASON_FAILURE_RATE)
             rules.append({
@@ -284,7 +234,6 @@ def evaluate_engine_dispatch(runtime_id: int, thresholds: dict | None = None,
 
 def evaluate_dispatch_candidates(runtime_ids: list[int], thresholds: dict | None = None,
                                  allow_compute: bool = False) -> list[dict]:
-    """批量逐引擎判定明细（保序、去重）。"""
     th = thresholds or dispatch_thresholds()
     out, seen = [], set()
     for rid in runtime_ids or []:
@@ -302,7 +251,6 @@ def evaluate_dispatch_candidates(runtime_ids: list[int], thresholds: dict | None
 
 
 def candidate_line(candidate: dict) -> str:
-    """把单个候选判定压成一行可读文本（错误体/页面共用措辞）。"""
     name = candidate.get("name") or f"引擎#{candidate.get('engine_id')}"
     hb = candidate.get("heartbeat") or {}
     parts = [f"{name}(id={candidate.get('engine_id')})"]
@@ -334,12 +282,6 @@ def candidate_line(candidate: dict) -> str:
 def build_dispatch_failure_detail(runtime_ids: list[int], scene_id: str = "",
                                   agent_type: str = "", thresholds: dict | None = None,
                                   allow_compute: bool = False) -> dict:
-    """构造派发失败明细（错误体主体）。
-
-    - candidates：逐引擎判定；
-    - reason_codes：去重原因码集合；all_offline：是否**全部**候选都仅因心跳离线；
-    - summary：人话摘要——只有全部候选都离线时才出现「全部离线」。
-    """
     th = thresholds or dispatch_thresholds()
     candidates = evaluate_dispatch_candidates(runtime_ids, thresholds=th,
                                               allow_compute=allow_compute)
@@ -370,8 +312,6 @@ def build_dispatch_failure_detail(runtime_ids: list[int], scene_id: str = "",
         summary = (f"场景绑定的 {len(candidates)} 台引擎均未满足派发门槛（原因：{_text}），"
                    f"任务无法派发（scene={scene_id}, agent={agent_type}）")
     else:
-        # 全部候选心跳/健康分均达标却仍被拒：真实拦截来自下游派发门槛
-        # （角色能力匹配 / 后端健康态熔断等），据实说明，绝不误报「全部离线/门槛不足」。
         reason_code = REASON_ELIGIBLE
         all_offline = False
         summary = (f"场景绑定的 {len(candidates)} 台引擎心跳/健康分均达标，未被心跳/健康分/"
@@ -394,7 +334,6 @@ def build_dispatch_failure_detail(runtime_ids: list[int], scene_id: str = "",
 
 
 def format_dispatch_failure_reason(detail: dict, fallback: str = "") -> str:
-    """把失败明细压成错误体单行文本：摘要 + 逐引擎明细。"""
     summary = (detail or {}).get("summary") or fallback
     lines = (detail or {}).get("detail") or ""
     if lines:
@@ -404,10 +343,6 @@ def format_dispatch_failure_reason(detail: dict, fallback: str = "") -> str:
 
 def scene_binding_runtime_ids(scene_id: str, agent_type: str, repo_key: str = "",
                               user_id: int = 0) -> tuple[list[int], str]:
-    """解析场景节点绑定的运行时 id（uid 优先，与派发读侧同口径）。
-
-    返回 (runtime_ids, binding_status)。
-    """
     try:
         from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo_key,
@@ -437,7 +372,6 @@ def scene_binding_runtime_ids(scene_id: str, agent_type: str, repo_key: str = ""
 
 def scene_dispatch_failure_detail(scene_id: str, agent_type: str, repo_key: str = "",
                                   user_id: int = 0) -> dict:
-    """场景派发失败明细（调用方在池解析返回 None 后使用）。"""
     ids, status = scene_binding_runtime_ids(scene_id, agent_type, repo_key=repo_key,
                                             user_id=user_id)
     if status in ("no_scene", "no_node", "unbound"):

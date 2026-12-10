@@ -1,17 +1,6 @@
-"""企微 markdown 分块（Issue #1254）。
-
-官方文档口径：`markdown.content` 最长 **20480 字节**（utf-8），流式 `stream.content`
-同一上限。超长内容必须分块发送，且每块代码围栏闭合——块内 "```" 出现次数为奇数时
-在块尾补闭合围栏、下一块以开栏续接，否则客户端会把后续块吞进代码块
-（钉钉 #936 同款教训，企微渲染器同样按围栏状态机处理）。
-
-企微 markdown 子集：标题 1~3 级（#~###，更深降级为粗体行）、粗体/斜体、有序/无序
-列表、引用、链接、图片、分割线、行内代码、代码块、表格。`render_markdown` 只做
-「无损归一」，不改写正文（表格与链接相邻在子集内，无需降级）。
-"""
 from __future__ import annotations
 
-WECOM_MARKDOWN_LIMIT = 20480  # bytes（官方 markdown.content 上限）
+WECOM_MARKDOWN_LIMIT = 20480
 _FENCE = "```"
 
 
@@ -36,11 +25,6 @@ def _reopen_fence(chunk: str, reopen: bool) -> str:
 
 
 def split_markdown(text: str, limit: int = WECOM_MARKDOWN_LIMIT) -> list[str]:
-    """markdown → 每块 ≤limit 字节（围栏逐块闭合；空文本返回空列表）。
-
-    按行切优先（不截断多字节字符）；单行超限再按 utf-8 边界硬切。
-    围栏续接可能让块超限：二次切分后再平衡，有限轮次收敛。
-    """
     if not text:
         return []
 
@@ -93,10 +77,6 @@ def split_markdown(text: str, limit: int = WECOM_MARKDOWN_LIMIT) -> list[str]:
 
 
 def render_markdown(text: str) -> str:
-    """企微 markdown 归一：4 级以上标题降为粗体行（子集只到 ###），其余原样。
-
-    只做「不给客户端喂未知语法」的最小归一，不重写正文语义。
-    """
     if not text:
         return ""
     out: list[str] = []

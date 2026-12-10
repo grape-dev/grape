@@ -1,11 +1,3 @@
-"""复盘素材聚合与报告标注（Issue #5416）。
-
-为 intake / 复盘链路提供统一的四类素材聚合：Issue / PR / 事件 / 技能。
-含 PR 号的链路追加 PR 评论与事件 detail 两路拉取；缺失类别生成显式提示；
-每条结论必须声明素材来源，报告统一渲染来源标注。
-
-本模块只依赖标准库，取数由调用方注入 fetcher，便于各 intake 复用同一实现。
-"""
 from __future__ import annotations
 
 import os
@@ -13,20 +5,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
-# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
-#   _CLIP_BODY_LIMIT=20000 <undecided: 需要评论/事件 detail 正文字节数分布（p95）实测
-#     来收敛（超限静默截断，影响素材召回面）>
-#   _CLIP_TITLE_LIMIT=500 <undecided: 需要标题长度分布（p95）实测>
-#   _CLIP_SUMMARY_LIMIT=2000 <undecided: 需要摘要字段长度分布（p95）实测>
-#   _CLIP_DETAIL_SUMMARY_LIMIT=4000 <undecided: 需要事件 detail 摘要长度分布实测>
-#   _CLIP_DETAIL_TITLE_LIMIT=1000 <undecided: 需要事件 detail 标题长度分布实测>
-# 已有 env override（GRAPE_REVIEW_CLIP_*），测量到位后收敛最终值
-# （见 docs/issue-5416/pending-values.md）。
 
 
-# 注：与 failure_phrasing._env_int / event_store._env_int 为同口径三副本；
-# 仓库既有约定是每文件本地小 helper（全库 ~20 处同形），跨文件抽公共件收益小
-# 且会新增横切 import，故不复用、保持本地。
 def _clip_env_int(name: str, default: int) -> int:
     try:
         return max(1, int(os.environ.get(name, str(default))))
@@ -71,7 +51,6 @@ CONCLUSION_SOURCE_UNKNOWN = "CONCLUSION_SOURCE_UNKNOWN"
 
 
 class ReviewMaterialError(ValueError):
-    """素材/结论校验失败（带稳定错误码，供 API 层转 400）。"""
 
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -304,11 +283,6 @@ def collect_review_materials(
     fetch_event_detail: Callable[[], Any] | None = None,
     skill_docs: Sequence[Mapping[str, Any]] | None = None,
 ) -> ReviewMaterialBundle:
-    """按链路是否含 PR 聚合四类素材，缺失类别输出显式提示。
-
-    - 无 PR：只取 Issue 详情/评论 + 技能文档，不调用 PR/事件拉取器（行为不变）。
-    - 含 PR：追加 PR 详情/评论 + 事件 detail 两路。
-    """
     pr_chain = pr_number is not None
     items: list[MaterialItem] = []
     missing: list[MissingMaterial] = []
@@ -396,7 +370,6 @@ def _conclusion_sources(raw: Mapping[str, Any]) -> list[str]:
 def build_conclusions(
     conclusions: Sequence[Mapping[str, Any]] | None,
 ) -> list[Conclusion]:
-    """校验并标注结论来源；无来源或未知来源显式拒绝。"""
     out: list[Conclusion] = []
     for raw in conclusions or []:
         if not isinstance(raw, Mapping):
@@ -426,7 +399,6 @@ def build_conclusions(
 def render_review_report(bundle: ReviewMaterialBundle,
                          conclusions: Sequence[Conclusion] | None = None,
                          title: str = "复盘素材报告") -> str:
-    """渲染带来源标注与缺失提示的复盘报告。"""
     lines: list[str] = [f"# {title}", ""]
     lines.append(f"- 仓库：{bundle.repository}")
     lines.append(f"- Issue：#{bundle.issue_number}")

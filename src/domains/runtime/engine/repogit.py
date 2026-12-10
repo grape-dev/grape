@@ -3770,15 +3770,17 @@ def ensure_linked_repo_worktrees(linked_repos: list, agent_type: str, issue_num,
             log.warning(f"repogit: linked repo worktree failed for {rk} issue={issue_num}")
     return worktrees
 
-def _read_scene_work_branch(repo_key: str, issue_id: str = "") -> str:
+def _read_scene_work_branch(repo_key: str, issue_id: str = "", *,
+                            scene_id: str = "") -> str:
     """读场景高级选项的 work_branch。
 
-    优先读 issue_state.scene_id（Issue 级快照），空则回退 managed_repos.dev_scene →
+    scene_id 显式给出时直接读该场景（PR 订阅任务的 override 订阅场景等），否则按
+    issue_id 解析 Issue 绑定场景；空则回退 managed_repos.dev_scene →
     devops_pipeline_scene.advanced_options。这样流水线跑到一半时仓库场景切换不影响已在跑的 Issue。
-    公共读取逻辑见 session_store.get_scene_work_branch（统一三处查询口径）。
+    公共读取逻辑见 session_store.get_scene_work_branch（统一三处查询口径 + 哨兵过滤）。
     """
     from src.api.session_store import get_scene_work_branch
-    return get_scene_work_branch(repo_key, issue_id=issue_id)
+    return get_scene_work_branch(repo_key, scene_id=scene_id, issue_id=issue_id)
 
 
 # ---------------------------------------------------------------------------
@@ -10902,22 +10904,18 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 marker = _read_workspace_marker(agent_dir)
                 has_git = os.path.exists(os.path.join(agent_dir, ".git"))
                 if marker:
-                    # 带归属标记 → 超期且无活跃任务 → 回收（脏树先存档再删，证据不丢）
-                    # 存档标签优先 marker.task_id，缺省用 issue+agent：同一轮巡检多份
-                    # 超期脏目录不得都落到 workspace-unknown-patrol.patch 互相覆盖
-                    label = _archive_workspace_label(num, agent, marker.get("task_id"))
-                    dirty, _b, _h = _worktree_state(agent_dir)
-                    if dirty < 0:
-                        # 状态不可读 → 无法确认可安全删除，保留（宁可残留）
+                    # Issue #6447：超期但工作区有未提交/未跟踪改动 → 跳过回收并告警，
+                    # 交由任务正常收尾或人工显式释放，避免在途改动随目录删除丢失。
+                    from src.domains.runtime.engine.worktree_guard import (
+                        workspace_reclaim_guard)
+                    _decision = workspace_reclaim_guard(agent_dir, now=now)
+                    if not _decision["allow"]:
                         stats["kept"] += 1
                         continue
-                    if dirty > 0:
-                        if not _archive_workspace_patch(
-                                agent_dir, repo_key, task_id=label, token="",
-                                suffix="-patrol"):
-                            # 证据存档失败 → 不删（保留 worktree 待人工处理）
-                            stats["kept"] += 1
-                            continue
+                    # 带归属标记、超期、无活跃任务且工作区干净 → 回收。
+                    # 存档标签优先 marker.task_id，缺省用 issue+agent：同一轮巡检多份
+                    # 超期目录不得都落到 workspace-unknown-patrol.patch 互相覆盖
+                    label = _archive_workspace_label(num, agent, marker.get("task_id"))
                     # Issue #5044：.skills 等物化目录被 .gitignore 忽略，git diff 证据链
                     # 看不到；删除前做文件系统级快照，归档不完整即拒绝删除。
                     _snap = archive_workspace_platform_assets(

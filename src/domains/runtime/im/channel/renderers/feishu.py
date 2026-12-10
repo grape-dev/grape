@@ -1,10 +1,3 @@
-"""飞书 CardRenderer：Card IR → lark 卡片 JSON（Issue #1095）。
-
-外观零漂移契约（tests/im/test_card_ir.py 快照断言）：
-  - v1：header(template) + elements（div/lark_md、action 行 button+value、hr、select_static）；
-  - v2：schema 2.0 + body.elements（内联 button+behaviors、select_static）；
-  - 回调载荷 = action_payload(Action)（与迁移前 value 字典完全一致）。
-"""
 from __future__ import annotations
 
 import json
@@ -36,14 +29,12 @@ def _select_value(action: Action) -> str:
 
 
 class FeishuCardRenderer(CardRenderer):
-    """Card IR → 飞书 lark 卡片 JSON（v1 elements / v2 schema 2.0）。"""
 
     def render(self, card: Card) -> RenderedCard:
         if card.form == "v2":
             return RenderedCard(payload=self._render_v2(card))
         return RenderedCard(payload=self._render_v1(card))
 
-    # ---------------- v1
 
     def _render_v1(self, card: Card) -> dict:
         elements: list[dict] = []
@@ -83,8 +74,6 @@ class FeishuCardRenderer(CardRenderer):
             "text": _plain(action.label or action.id),
         }
         if action.url:
-            # 跳转按钮：v1 的链接必须放在顶层 url。带 value 但没 url 会被飞书当成回调按钮，
-            # 点下去只回一个没人处理的 cmd（「查看 Issue 不跳转」就是这个形态）。
             btn["url"] = action.url
         else:
             btn["value"] = _value_dict(action)
@@ -102,7 +91,6 @@ class FeishuCardRenderer(CardRenderer):
                         for o in options],
         }
 
-    # ---------------- v2（schema 2.0：内联按钮 + behaviors）
 
     def _render_v2(self, card: Card) -> dict:
         body: list[dict] = []
@@ -139,7 +127,6 @@ class FeishuCardRenderer(CardRenderer):
             "text": _plain(action.label or action.id),
         }
         if action.url:
-            # schema 2.0 的跳转是 open_url 行为，不是 callback（callback 点了只能回载荷给服务端）
             btn["behaviors"] = [{"type": "open_url", "default_url": action.url}]
         else:
             btn["behaviors"] = [{"type": "callback", "value": _value_dict(action)}]

@@ -143,6 +143,34 @@
     "dedup_reason": {
       "type": "string",
       "description": "Issue #4913: why a duplicate handoff was merged: fingerprint (stable payload semantic digest, cross-window) | window (120s idempotency window) | active (same-context active event) | empty when not a dedup hit."
+    },
+    "compared_head_sha": {
+      "type": "string",
+      "description": "Issue #6406: head anchor actually used for the alignment decision (explicit anchor when supplied, otherwise the QA verdict head)."
+    },
+    "compared_live_head_sha": {
+      "type": "string",
+      "description": "Issue #6406: remote PR head (pulls.get head.sha) the anchor was compared against."
+    },
+    "head_anchor": {
+      "type": "string",
+      "description": "Issue #6406: explicit caller-supplied worktree/delivery head anchor; empty when none was supplied."
+    },
+    "head_anchor_source": {
+      "type": "string",
+      "description": "Issue #6406: payload field name the anchor came from (head_sha / worktree_head_sha / delivery_sha)."
+    },
+    "adopted_tip_sha": {
+      "type": "string",
+      "description": "Issue #6406: transfer adopted-tip sha, diagnostic only, never used for the alignment decision."
+    },
+    "pushed_commit_sha": {
+      "type": "string",
+      "description": "Issue #6406: transfer pushed-commit sha, diagnostic only, never used for the alignment decision."
+    },
+    "reanchor": {
+      "type": "object",
+      "description": "Issue #6406: self-heal path - switch/placement/usage/boundary for supplying payload.head_sha to re-anchor the alignment decision."
     }
   },
   "required": [

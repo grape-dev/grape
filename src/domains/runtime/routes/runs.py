@@ -135,10 +135,6 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
     run_id = str(run_id or "").strip()
     if not run_id:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 run_id"})
-    # 形态防护（架构闸 M-2）：LIKE 通配符（%/_) 会放宽 payload 匹配并触发宽扫描；
-    # 生成侧恒为 32 位 hex，存量历史行可能是其它无通配符形态（#4362 t12 AC：
-    # 任意无通配符 run_id 均可反查 events）。含通配符的输入只跳过 events LIKE
-    # 增强项（主体 task/session 精确匹配照常），不断言 404。
     import re as _re
     _form_ok = not _re.search(r"[%_]", run_id)
     db, lock = _rt_pair()
@@ -168,7 +164,7 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
         runs_inc("run_not_found")
         raise _run_not_found(run_id)
 
-    task = tasks[-1] if tasks else {}  # takeover 重派同 run 复用 → 取最新执行实例
+    task = tasks[-1] if tasks else {}
     repo_key = task.get("repo_key") or (sessions[0].get("repo_key") if sessions else "")
     if not repo_key:
         raise _run_not_found(run_id)
@@ -181,7 +177,6 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
     issue_id = task.get("issue_id") or (sessions[0].get("issue_id") if sessions else "")
     events: list[dict] = []
     if not _form_ok:
-        # 非规范形态不做 LIKE 反查（events 为增强项，缺省不影响主体）
         log.info(f"runs status: non-canonical run_id form, skipping events LIKE "
                  f"lookup run={run_id[:4]}***")
     else:

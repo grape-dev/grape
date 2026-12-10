@@ -1,19 +1,3 @@
-"""Telegram 出站 —— OutboundMessage → Bot HTTP API（Issue #1613 §3.3 / §4）。
-
-三条硬约束：
-1. **出站全走 `https://api.telegram.org/bot<token>/<method>`**；单条 text 硬上限 4096
-   字符 → markdown.py 按 3900 分块；HTML 解析失败回退纯文本（计 card_text_fallback）。
-2. **限流**：全局约 30 msg/s、单聊/单群约 1 msg/s；超限回 `429` + `parameters.retry_after`
-   → 客户端按 retry_after 退避（≤3 次），发送器按 chat 节流。
-3. **媒体**：出站 `sendPhoto` / `sendDocument`（50MB 上限）；URL 直传公开链接，
-   本地/内存文件走 multipart。
-
-卡片：`metadata.raw_card = {"text": ..., "reply_markup": {...}}` 直接发；
-`editMessageText` / `editMessageReplyMarkup` 原地更新；`setMessageReaction` 回执。
-
-失败语义（继承 #1008）：任何传输/`ok=false` 失败都返回 SendResult(ok=False, error=...)，
-不静默计成功；空内容硬护栏与 `card_empty_guard` 同口径。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -55,7 +39,6 @@ _REACTION_EMOJI = {
 
 
 class TelegramApiError(RuntimeError):
-    """Telegram Bot API 失败（传输 / ok=false / 限流重试耗尽）。"""
 
     def __init__(self, message: str, *, code: int = 0,
                  description: str = "") -> None:
@@ -64,7 +47,6 @@ class TelegramApiError(RuntimeError):
         self.description = description or str(message)
 
 
-# ---------------------------------------------------------------- HTTP 传输
 
 async def _default_http_post(url: str, payload: dict, timeout: float
                              ) -> tuple[int, dict, dict]:
@@ -116,10 +98,6 @@ def _retry_after_seconds(headers: dict, body: dict) -> float:
 
 
 class TelegramClient:
-    """Bot API 客户端：token 鉴权 + 429 退避 + 文件下载/上传。
-
-    注入点：http_post / http_get / http_multipart / sleep —— 单测全程不触网。
-    """
 
     def __init__(self, token: str, *,
                  base_url: str = TELEGRAM_API_BASE,
@@ -149,7 +127,6 @@ class TelegramClient:
 
     async def call(self, method: str, payload: dict | None = None, *,
                    timeout: float | None = None) -> Any:
-        """POST /bot<token>/<method>：ok=false 抛 TelegramApiError；429 按 retry_after 退避。"""
         body_in = payload or {}
         attempt = 0
         while True:
@@ -211,8 +188,6 @@ class TelegramClient:
                          url: str = "", caption: str = "",
                          reply_to_message_id: str = "") -> dict:
         if url:
-            # Bot API sendPhoto/sendDocument 只接受 photo/document 键（URL 或 file_id），
-            # 旧实现写成 file_id 会被 400 拒绝。
             field_name = "photo" if method == "sendPhoto" else "document"
             payload: dict[str, Any] = {"chat_id": str(chat_id), field_name: url}
             if caption:
@@ -237,8 +212,6 @@ class TelegramClient:
             self.calls.append({"method": method, "payload": {"chat_id": str(chat_id)},
                                "status": status})
             if status == 429 or (isinstance(body, dict) and body.get("error_code") == 429):
-                # 上传遇 429 必须按 retry_after 用同一份 multipart 重试；旧实现退回
-                # self.call(method, fields) 会退化成不含文件的 JSON 请求，重试必然失败。
                 self.rate_limited += 1
                 if attempt >= self._max_retries:
                     raise TelegramApiError(
@@ -276,10 +249,8 @@ def _redacted_payload(payload: dict) -> dict:
     return redacted
 
 
-# ---------------------------------------------------------------- Sender
 
 class TelegramSender:
-    """出站发送器：文本（3900 分块 / HTML 回退）+ 卡片 + 更新/表情/媒体。"""
 
     def __init__(self, client: TelegramClient, *,
                  min_interval: float = DEFAULT_MIN_INTERVAL,
@@ -329,7 +300,6 @@ class TelegramSender:
     async def send_text(self, chat_id: str, text: str, *,
                         reply_to_message_id: str = "",
                         reply_markup: dict | None = None) -> dict:
-        """发送标准 Markdown 文本：分块 + HTML，解析失败回退纯文本。"""
         last: dict = {}
         for chunk in split_text(text or ""):
             html = format_html(chunk)
@@ -396,7 +366,6 @@ class TelegramSender:
             "chat_id": str(chat_id), "action": "typing"})
         return True
 
-    # ---------------- 主入口
 
     async def send(self, out: OutboundMessage) -> SendResult:
         try:
@@ -487,10 +456,8 @@ def _reaction_emoji(emoji: str) -> str:
     return _REACTION_EMOJI.get(raw) or _REACTION_EMOJI.get(raw.upper()) or raw
 
 
-# ---------------------------------------------------------------- handler 侧 api
 
 class TelegramAdapterApi:
-    """装配层 `_api_overrides` 的 Telegram api（媒体两跳 + 身份 + 原地更新 + 主动推送）。"""
 
     native_interactive_card = True
 
@@ -511,7 +478,6 @@ class TelegramAdapterApi:
             self._media = None
         self._users = users if users is not None else TelegramUserResolver()
 
-    # ---------------- 媒体 / 身份
 
     async def download_image(self, ctx: Any, image_key: str, message_id: str = "") -> bytes:
         return await self._download(image_key)
@@ -533,7 +499,6 @@ class TelegramAdapterApi:
                             user_id_type: str = "user_id") -> str:
         return self._users.name(str(user_id or ""))
 
-    # ---------------- 回执 / 原地更新
 
     async def add_reaction(self, ctx: Any, message_id: str,
                            emoji_type: str = "OK") -> bool:
@@ -548,7 +513,6 @@ class TelegramAdapterApi:
 
     async def update_card_by_token(self, ctx: Any, action_token: str,
                                    card: Any) -> bool:
-        """卡片原地更新：token = `<chat_id>|<message_id>`。"""
         if self._sender is None:
             return False
         chat_id, _, message_id = str(action_token or "").partition("|")
@@ -587,7 +551,6 @@ class TelegramAdapterApi:
             log.warning("[telegram] sendChatAction failed: %s", e)
             return False
 
-    # ---------------- 主动推送
 
     async def send_card_to_chat(self, ctx: Any, chat_id: str, text: str,
                                 fallback_open_id: str = "", title: str = "DevOps Bot",

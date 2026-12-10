@@ -1,4 +1,3 @@
-"""GitHub VCS 后端实现 — 支持 GitHub Webhook 事件归一化"""
 import json
 from src.kernel.config import log
 from .base import VcsBackend
@@ -17,13 +16,10 @@ class GitHubBackend(VcsBackend):
     event_header_key = "X-GitHub-Event"
 
     def normalize(self, raw, event_header) -> dict:
-        """GitHub Webhook → 统一事件格式"""
         payload = self.decode_payload(raw)
 
-        # 提取 action（GitHub events 通常有 top-level action）
         action = (payload.get("action") or "").lower()
 
-        # 提取 changes 并归一化
         raw_changes = payload.get("changes", {})
         changes = normalize_changes(raw_changes) if isinstance(raw_changes, dict) else {}
 
@@ -34,7 +30,6 @@ class GitHubBackend(VcsBackend):
         branch = self._extract_branch(payload)
         title = self._extract_title(payload, event_header)
 
-        # 保留原始 action 和 normalized changes
         payload["_changes"] = changes
 
         from .canonical import build_canonical
@@ -49,7 +44,6 @@ class GitHubBackend(VcsBackend):
         }, action)
 
     def _map_event_type(self, header: str, action: str, payload: dict, changes: dict) -> str:
-        # Issue events
         if header == "issues":
             if action == "opened": return ISSUE_OPENED
             if action == "closed": return ISSUE_CLOSED
@@ -61,16 +55,12 @@ class GitHubBackend(VcsBackend):
             if action == "unlabeled": return ISSUE_LABELED
             return ISSUE_UPDATED
 
-        # Issue comment
         if header == "issue_comment":
-            # PR 讨论也走 issue_comment，实体在 payload.issue.pull_request ——
-            # 归一为 note_hook_pr，避免按 issue 号派单（Issue #5302 A4）。
             issue = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
             if issue.get("pull_request"):
                 return PR_COMMENT
             return ISSUE_COMMENT
 
-        # Pull request events
         if header == "pull_request":
             pr = payload.get("pull_request", {})
             merged = pr.get("merged", False) if isinstance(pr, dict) else False
@@ -82,15 +72,12 @@ class GitHubBackend(VcsBackend):
             if action == "synchronize": return PR_UPDATED
             return PR_OPENED
 
-        # Pull request review
         if header == "pull_request_review":
             return PR_REVIEW
 
-        # Pull request review comment
         if header == "pull_request_review_comment":
             return PR_COMMENT
 
-        # Other events
         m = {
             "push": PUSH,
             "create": TAG_CREATED,

@@ -1,28 +1,3 @@
-"""Issue #5217：run stage meta 的「同轮一致」状态机（重判期间不暴露上一轮终态）。
-
-背景：fill-empty 重判（rerun）启动后，``POST step/classify/run`` 已返回 running，
-但 ``GET /api/vod/runs/{id}`` 中 ``A_classify.meta`` 在整个执行期间仍保持上一轮
-``status=success`` + 旧 ``output_hash``（``updated_at`` 不变），直到产物落盘才一次性
-翻新。按 ``meta.status ∈ {success, failed}`` 轮询的调用方会在第一拍误判终态并读取旧
-产物哈希。
-
-本模块把「触发 / 落盘 / 读取」三条路径收敛为**唯一实现**（禁止各节点自行改写 meta
-导致口径漂移），只依赖标准库，供任务编排运行时（vod 服务）按接入契约直接调用：
-
-1. **触发**：``begin_stage_round`` 立即把本轮置 ``running``（同时写 ``state``），
-   ``fill_round`` 单调 +1，旧 ``output_hash`` 隔离到内部字段 ``prev_output_hash``，
-   本轮对外可见的 ``output_hash`` 清空 —— 首拍即见 running，绝不把上一轮 hash 当本轮。
-2. **落盘**：``finish_stage_round`` 一次性组装终态 + 新 ``output_hash`` + ``updated_at``，
-   再由 ``atomic_write_json`` 原子替换，读侧永远不会看到「终态 + 旧 hash」的中间态。
-3. **读取**：``expose_stage_meta`` 只暴露同一轮的组合：非终态轮强制 ``output_hash`` 为空，
-   内部轮次字段（``prev_output_hash`` / ``prev_updated_at``）不下发；``fill_round`` 作为
-   纯增量字段始终可读（缺省 0），既有只读 ``status`` / ``output_hash`` 的调用方向后兼容。
-
-接入契约（写侧 / 读侧改动点在 vod 运行时仓库）：重判入口在开始执行前调用
-``StageMetaFile.begin``（或 ``begin_stage_round`` + ``atomic_write_json``）；产物落盘时调用
-``finish``；``GET /api/vod/runs/{id}`` 组装 meta 时用 ``view`` / ``expose_stage_meta``。
-完整消费方改动清单与回归见 ``docs/issue-5217/integration.md``。
-"""
 from __future__ import annotations
 
 import json
@@ -34,7 +9,6 @@ from datetime import datetime, timezone
 
 log = logging.getLogger("devops-bot")
 
-# 对外接入契约：消费方只依赖 __all__ 列出的符号。
 __all__ = [
     "STATUS_RUNNING",
     "STATUS_SUCCESS",
@@ -66,7 +40,6 @@ FIELD_UPDATED_AT = "updated_at"
 FIELD_STATUS = "status"
 FIELD_STATE = "state"
 
-# 内部字段：只用于审计/回溯上一轮，``expose_stage_meta`` 不下发，避免被当作本轮结果。
 PREV_FIELD_OUTPUT_HASH = "prev_output_hash"
 PREV_FIELD_UPDATED_AT = "prev_updated_at"
 
@@ -83,7 +56,6 @@ def _norm_status(value) -> str:
 
 
 def _now_iso(now=None) -> str:
-    """统一时间戳口径：None → 当前 UTC；datetime → ISO；字符串原样保留（测试注入）。"""
     if now is None:
         return datetime.now(timezone.utc).isoformat()
     if isinstance(now, datetime):
@@ -94,12 +66,10 @@ def _now_iso(now=None) -> str:
 
 
 def is_terminal_status(status) -> bool:
-    """``success`` / ``failed`` 才判终态（大小写与首尾空白归一）。"""
     return _norm_status(status) in TERMINAL_STATUSES
 
 
 def current_fill_round(meta) -> int:
-    """当前轮次；缺失/非法一律按 0（向后兼容旧 meta）。"""
     raw = _as_meta_dict(meta).get(FIELD_FILL_ROUND)
     try:
         value = int(raw)
@@ -109,14 +79,6 @@ def current_fill_round(meta) -> int:
 
 
 def begin_stage_round(meta, *, now=None) -> dict:
-    """重判启动：置 running、轮次 +1、隔离上一轮终态产物。
-
-    - ``status`` / ``state`` = ``running``（首拍即见运行中）；
-    - ``fill_round`` = 上一轮 + 1（同一 run 多次重判单调递增）；
-    - 上一轮 ``output_hash`` / ``updated_at`` 存入内部 ``prev_*``，本轮
-      ``output_hash`` 清空，避免轮询方第一拍读到旧 hash；
-    - ``updated_at`` / ``started_at`` 刷新为本轮开始时间。
-    """
     out = _as_meta_dict(meta)
     old_hash = str(out.get(FIELD_OUTPUT_HASH) or "")
     old_updated = str(out.get(FIELD_UPDATED_AT) or "")
@@ -142,12 +104,6 @@ def begin_stage_round(meta, *, now=None) -> dict:
 
 
 def finish_stage_round(meta, *, status, output_hash, now=None, extra=None) -> dict:
-    """产物落盘：一次性组装终态 + 新 ``output_hash`` + ``updated_at``。
-
-    只接受 ``success`` / ``failed``；非终态显式 ``ValueError``（防止把 running 误写终态）。
-    返回值须整体交给 ``atomic_write_json`` 原子替换，保证读侧不会看到
-    「终态 + 旧 hash」的组合。``fill_round`` 保持 begin 写入的当前轮次不变。
-    """
     st = _norm_status(status)
     if st not in TERMINAL_STATUSES:
         raise ValueError(
@@ -166,13 +122,6 @@ def finish_stage_round(meta, *, status, output_hash, now=None, extra=None) -> di
 
 
 def expose_stage_meta(meta) -> dict:
-    """读取侧：只暴露同一轮的组合（同轮一致快照）。
-
-    - 非终态轮（含 running）强制 ``output_hash`` 为空 —— 轮询方不会拿到上一轮产物；
-    - 终态轮返回落盘时的 ``output_hash``；
-    - 内部 ``prev_output_hash`` / ``prev_updated_at`` 不下发；
-    - ``fill_round`` 作为纯增量字段始终输出（旧 meta 缺省 0），不破坏旧调用方。
-    """
     src = _as_meta_dict(meta)
     out = dict(src)
     out.pop(PREV_FIELD_OUTPUT_HASH, None)
@@ -182,7 +131,6 @@ def expose_stage_meta(meta) -> dict:
     if st:
         out[FIELD_STATUS] = st
     if st and not is_terminal_status(st):
-        # running / dispatched / pending 等非终态：不复用上一轮产物哈希。
         out[FIELD_OUTPUT_HASH] = ""
     elif FIELD_OUTPUT_HASH in out:
         out[FIELD_OUTPUT_HASH] = str(out.get(FIELD_OUTPUT_HASH) or "")
@@ -194,7 +142,6 @@ def expose_stage_meta(meta) -> dict:
 
 
 def read_json(path, default=None) -> dict:
-    """读 meta JSON；文件缺失/损坏/非对象一律返回 ``default``（缺省空 dict），不抛主链路。"""
     fallback = {} if default is None else default
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -208,7 +155,6 @@ def read_json(path, default=None) -> dict:
 
 
 def atomic_write_json(path, data) -> str:
-    """同目录临时文件 + ``os.replace`` 原子替换（读侧只会看到完整旧/新快照）。"""
     if not isinstance(data, dict):
         raise TypeError(f"stage meta must be a dict, got: {type(data).__name__}")
     directory = os.path.dirname(os.path.abspath(path))
@@ -240,7 +186,6 @@ def _thread_lock_for(path: str) -> threading.Lock:
 
 @contextmanager
 def _file_lock(path: str):
-    """同路径串行化「读-改-原子写」：先进程内线程锁，再 best-effort 跨进程 flock。"""
     lock = _thread_lock_for(path)
     with lock:
         lock_path = path + ".lock"
@@ -267,11 +212,6 @@ def _file_lock(path: str):
 
 
 class StageMetaFile:
-    """单 stage meta 文件的同轮一致读写器（触发 / 落盘 / 读取三路径复用）。
-
-    ``path`` 由调用方按运行时目录约定给出（例如 ``<run>/<stage>/meta.json``）。
-    ``begin`` / ``finish`` 在锁内执行「读-改-原子写」，并发轮询只会看到完整快照。
-    """
 
     def __init__(self, path: str):
         p = str(path or "").strip()

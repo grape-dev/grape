@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""沙箱内 TCP→Unix socket bridge。
-
-bwrap --unshare-net 后沙箱内 127.0.0.1 无监听。
-HTTP_PROXY 指向 127.0.0.1:{port}，agent 的 HTTP 客户端连接此端口。
-本脚本在沙箱内监听 127.0.0.1:{port}，转发到 /proxy.sock（host 侧 NetworkProxy）。
-
-用法：python3 bridge.py PORT &  exec agent_cmd
-"""
 import os
 import select
 import signal
@@ -16,13 +8,12 @@ import sys
 
 
 UNIX_PATH = os.environ.get("PROXY_SOCK", "/proxy.sock")
-MAX_CONNECTIONS = 50  # 连接上限——防止 agent 打爆
+MAX_CONNECTIONS = 50
 
 _active_connections = 0
 
 
 class TCPToUnixHandler(socketserver.BaseRequestHandler):
-    """TCP 连接 → Unix socket 转发。"""
 
     def handle(self):
         global _active_connections

@@ -1,17 +1,3 @@
-"""webhook 方言策略（D2/D12）——GitHub 系与 GitLab 系两个策略族。
-
-策略模式落位：方言模板承载 normalize（事件归一）与 verify（验签）两族算法；
-GenericBackend（适配器）持有一个 PlatformCard + 一个方言策略，为配置驱动的
-新平台（gitee 起零代码接入）提供 webhook 后端能力。
-
-存量三平台（gitcode/github/gitlab）继续使用各自的既有 Backend 类（行为不变，
-S9 回归锁）；本模块只服务"新平台=纯配置"路径（S6/S16 验收）。
-
-验签语义（D12）：
-- hmac：GitHub 系（X-Hub-Signature-256 / X-Gitee-Token?），sha256(body, secret)
-- token_compare：Gitee 实测语义——X-Gitee-Signature 头即 secret 明文直比；
-  GitLab 系——X-Gitlab-Token 头与 secret 直比
-"""
 from __future__ import annotations
 
 import hashlib
@@ -35,7 +21,6 @@ def _first(payload: dict, *keys, default=""):
 
 
 class WebhookDialect:
-    """方言策略基类：normalize + verify。"""
 
     def normalize(self, payload: dict, event_header: str, source: str,
                   event_map_overrides: dict | None = None) -> dict:
@@ -46,12 +31,7 @@ class WebhookDialect:
 
 
 class GitHubDialect(WebhookDialect):
-    """GitHub 系方言（github / gitee / gitcode-v5 风格：平铺 payload + action 字段）。
 
-    事件头值 → 统一事件类型；issue/PR 细分按 payload.action（open/close/reopen/...）。
-    """
-
-    # 事件头值 → 统一类型（gitee/github 兼容集）
     _EVENT_MAP = {
         "push": PUSH,
         "ping": "ping",
@@ -61,9 +41,6 @@ class GitHubDialect(WebhookDialect):
         "pull_request": PR_OPENED,
         "pull_request_review": PR_REVIEW,
         "note": ISSUE_COMMENT,
-        # S70：gitee 原生头值形态（官方文档：'Push Hook'/'Note Hook'/
-        # 'Issue Hook'/'Merge Request Hook'/'Tag Push Hook'/'Release Hook'）
-        # ——规范化（去 ' Hook' 后缀 + 空格转下划线）后落既有键 + 补齐映射。
         "merge_request": PR_OPENED,
         "tag_push": "tag_push",
         "release": "release",
@@ -71,8 +48,6 @@ class GitHubDialect(WebhookDialect):
 
     @staticmethod
     def _canonical_event_header(event_header: str) -> str:
-        """S70：gitee 原生事件头规范化——'Note Hook'→'note'、
-        'Merge Request Hook'→'merge_request'；github 裸名不受影响。"""
         h = str(event_header or "").strip().lower()
         if h.endswith(" hook"):
             h = h[:-len(" hook")].strip()
@@ -101,10 +76,6 @@ class GitHubDialect(WebhookDialect):
     def _pr_type(self, action: str, payload: dict) -> str:
         obj = payload.get("pull_request") or payload.get("pr") or {}
         merged = obj.get("merged") if isinstance(obj, dict) else None
-        # Issue #5302：merged 只在「合并」这一个动作上是语义。已合并 PR 上后续
-        # 的 labeled / edited / reopened 等动作 payload 里 merged 仍为 true，
-        # 若按 `or merged` 归类会全部变成 pull_request_merged，命中默认规则
-        # (pull_request_merged, merge, allow) 而重跑合并流程。
         if action in ("merge", "merged"):
             return PR_MERGED
         if action in ("closed", "close"):
@@ -120,7 +91,6 @@ class GitHubDialect(WebhookDialect):
         evt_map = dict(self._EVENT_MAP)
         if event_map_overrides:
             evt_map.update(event_map_overrides)
-        # S70：gitee 原生头值（'Note Hook' 等）规范化后再查表
         _canon = self._canonical_event_header(event_header)
         evt = evt_map.get(_canon, event_header)
         action = str(_first(payload, "action", default=""))
@@ -130,8 +100,6 @@ class GitHubDialect(WebhookDialect):
         elif evt in (PR_OPENED,) or _canon in ("pull_request", "merge_request"):
             evt = self._pr_type(action, payload)
         elif evt == ISSUE_COMMENT:
-            # gitee/github：PR 上的评论也有 issue_comment 头（pull_request_url 存在）；
-            # GitHub 的 issue_comment 还会把 PR 实体放在 payload.issue.pull_request。
             _issue_obj = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
             if (_first(payload, "pull_request_url", "pull_request")
                     or (_issue_obj and _issue_obj.get("pull_request"))):
@@ -151,14 +119,11 @@ class GitHubDialect(WebhookDialect):
 
     def verify(self, headers: dict, raw_body: bytes, secret: str) -> "tuple[bool, str]":
         _h = {str(k).lower(): v for k, v in (headers or {}).items()}
-        # S70（官方文档实锤）：gitee 密码模式投递头 = X-Gitee-Token（值=password
-        # 明文，常量时间比较）。原只认 X-Gitee-Signature → 真实投递必 403。
         tok = _h.get("x-gitee-token") or ""
         if tok:
             if _hmac.compare_digest(tok, secret or "\x00"):
                 return True, ""
             return False, "signature mismatch"
-        # Gitee 实测：X-Gitee-Signature 头 = secret 明文（token_compare 语义）
         sig = _h.get("x-gitee-signature") or ""
         if sig:
             if _hmac.compare_digest(sig, secret or "\x00"):
@@ -174,7 +139,6 @@ class GitHubDialect(WebhookDialect):
 
 
 class GitLabDialect(WebhookDialect):
-    """GitLab 系方言（object_kind + object_attributes 嵌套 + action 细分）。"""
 
     def _map(self, object_kind: str, action: str, payload: dict) -> str:
         changes = payload.get("changes") or {}
@@ -200,9 +164,6 @@ class GitLabDialect(WebhookDialect):
             obj = payload.get("object_attributes") or {}
             return PR_COMMENT if str(obj.get("noteable_type", "")) == "MergeRequest" else ISSUE_COMMENT
         if object_kind == "merge_request":
-            # Issue #5302：state == "merged" 是**状态**而非动作，已合并 MR 上的
-            # update/approved/labeled 等动作都会带上它；只在动作缺失（部分平台不发
-            # action）时用状态兜底，避免后续动作被误归为 PR_MERGED。
             if action == "merge" or (not action and
                                      (payload.get("object_attributes") or {}).get("state") == "merged"):
                 return PR_MERGED
@@ -220,9 +181,6 @@ class GitLabDialect(WebhookDialect):
         kind = str(payload.get("object_kind", ""))
         obj = payload.get("object_attributes") or {}
         action = str(obj.get("action", "")).lower()
-        # D32/S52：event_map_overrides 生效（原死参数）——卡可把平台私有
-        # kind 映射到 canonical 类型（与 GitHub 系方言的 overrides 语义一致，
-        # 命中即优先于内置映射；未命中走内置）
         evt = ""
         if event_map_overrides and kind in event_map_overrides:
             evt = str(event_map_overrides[kind])
@@ -255,11 +213,6 @@ def get_dialect(name: str) -> "WebhookDialect | None":
 
 
 class GenericBackend(VcsBackend):
-    """配置驱动的通用 webhook 后端（适配器）：PlatformCard + 方言策略。
-
-    用于存量三平台之外的新平台（gitee 等）——平台卡 + 方言模板即完整后端，
-    零平台代码（S6/S17 验收）。
-    """
 
     def __init__(self, card, dialect: WebhookDialect):
         self.card = card

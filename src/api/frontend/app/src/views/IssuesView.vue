@@ -186,8 +186,14 @@
                   <span v-html="issueStateBadge(tk)"></span>
                 </div>
                 <div class="tsk-r-meta">
-                  ⏱ {{ fmtLocal(tk.created_at).substring(0, 16) }} · {{ bareRepo(tk.repo_key)
-                  }}{{ cardOwner(tk) ? ' · 👤 ' + cardOwner(tk) : '' }}
+                  <span
+                    >⏱ {{ fmtLocal(tk.created_at).substring(0, 16) }} ·
+                    {{ bareRepo(tk.repo_key) }}</span
+                  >
+                  <span v-if="cardOwner(tk)" :title="cardOwner(tk)"
+                    >· 👤
+                    {{ displayPerson(cardOwner(tk), cardOwnerNickname(tk)) }}</span
+                  >
                 </div>
               </div>
               <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
@@ -477,8 +483,10 @@
                 </div>
                 <p class="isk-bcard-title">{{ tk.title || '' }}</p>
                 <div class="isk-bcard-meta">
-                  <span class="isk-ellipsis">{{
-                    cardOwner(tk) ? '👤 ' + cardOwner(tk) : bareRepo(tk.repo_key)
+                  <span class="isk-ellipsis" :title="cardOwner(tk) || ''">{{
+                    cardOwner(tk)
+                      ? '👤 ' + displayPerson(cardOwner(tk), cardOwnerNickname(tk))
+                      : bareRepo(tk.repo_key)
                   }}</span>
                   <span>{{ (tk.created_at || '').substring(5, 10) }}</span>
                 </div>
@@ -543,7 +551,7 @@
             <span>仓库</span><b>{{ bareRepo(detailView.repo_key) }}</b>
           </div>
           <div class="isk-row">
-            <span>创建人</span><b>{{ detailView.creator || '—' }}</b>
+            <span>创建人</span><b :title="detailView.creator || ''">{{ displayPerson(detailView.creator, detailView.creator_nickname) }}</b>
           </div>
           <div class="isk-row">
             <span>触发时间</span><b>{{ fmtLocal(detailView.created_at).substring(0, 16) }}</b>
@@ -1136,6 +1144,16 @@ function cardOwner(tk) {
   if (!tk) return ''
   if (tk.is_pr_event) return tk.assignee || tk.creator || ''
   return tk.creator || tk.assignee || ''
+}
+// Issue #6441：人员展示「昵称优先、账号兜底」——卡片展示的账号由 cardOwner 决定，
+// 其昵称必须取同一来源（PR 卡优先 assignee，需求卡优先 creator），账号缺失时回退 '—' 不留空。
+function cardOwnerNickname(tk) {
+  if (!tk) return ''
+  if (tk.is_pr_event) return tk.assignee ? tk.assignee_nickname || '' : tk.creator_nickname || ''
+  return tk.creator ? tk.creator_nickname || '' : tk.assignee_nickname || ''
+}
+function displayPerson(name, nickname) {
+  return String(nickname || '').trim() || String(name || '').trim() || '—'
 }
 function esc(s) {
   return String(s == null ? '' : s)
@@ -1982,7 +2000,7 @@ const detailCardHtml = computed(() => {
       <div class="isk-card-tt">${esc(td('detail_title'))}</div>
       <div class="isk-row"><span>${esc(td('detail.status'))}</span><b style="color:${statusColor}">${esc(tagText)}</b></div>
       <div class="isk-row"><span>${esc(td('detail.issue_id'))}</span><b>#${tk.id}</b></div>
-      <div class="isk-row"><span>${esc(td('detail.assignee'))}</span><b>${esc(tk.creator || tk.assignee || '—')}</b></div>
+      <div class="isk-row"><span>${esc(td('detail.assignee'))}</span><b title="${esc(cardOwner(tk))}">${esc(displayPerson(cardOwner(tk), cardOwnerNickname(tk)))}</b></div>
       <div class="isk-row"><span>${tk.is_pr ? 'PR' : 'Issue'}</span><b><a href="${esc(issueLink)}" target="_blank" rel="noopener" class="isk-link">#${tk.issue_number} ↗</a>${issueStateBadge(tk)}</b></div>
       <div class="isk-row"><span>${esc(td('detail.repo'))}</span><b>${esc(bareRepo(tk.repo_key))}</b></div>
       <div class="isk-row"><span>Stage</span><b>${esc(stageLabel(tk))}</b></div>
@@ -3752,6 +3770,8 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
         scene_id: d.scene_id || '',
         assignee: d.assignee || '',
         creator: d.creator || '',
+        creator_nickname: d.creator_nickname || '',
+        assignee_nickname: d.assignee_nickname || '',
         is_subtask_mode: d.is_subtask_mode || 0,
         parent_issue_id: d.parent_issue_id || '',
         repo_key: d.repo_key || repo.repoKey || repo.fullName || '',

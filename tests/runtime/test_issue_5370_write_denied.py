@@ -273,7 +273,9 @@ WSEQ = 95370
 WTASK = "t_i5370_worker"
 
 
-def _seed_worker_task(skill=PLAIN_SKILL, agent_type="coding"):
+def _seed_worker_task(skill=PLAIN_SKILL, agent_type="coding",
+                      event_type="issue_comment"):
+    # 本文件只验证 codearts 拒绝写判定；用非 A2A 事件类型隔离 #6390 的 A2A 交付核实。
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE id=?", (WTASK,))
@@ -281,12 +283,12 @@ def _seed_worker_task(skill=PLAIN_SKILL, agent_type="coding"):
         c.execute(
             "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, issue_id, "
             "agent_type, event_type, status, prompt, cwd, skill, event_seq, started_at) "
-            "VALUES (?, 'sess-5370', 0, ?, '#5370', ?, 'a2a_event', 'running', 'p', '/tmp', ?, ?, ?)",
-            (WTASK, REPO, agent_type, skill, WSEQ, "2026-12-03T02:00:00+00:00"))
+            "VALUES (?, 'sess-5370', 0, ?, '#5370', ?, ?, 'running', 'p', '/tmp', ?, ?, ?)",
+            (WTASK, REPO, agent_type, event_type, skill, WSEQ, "2026-12-03T02:00:00+00:00"))
         c.execute(
             "INSERT INTO events (seq, repo_key, issue_id, event_type, agent_type, status, "
-            "summary, result) VALUES (?,?,?,?,?, 'running', 'A2A: → coding', '')",
-            (WSEQ, REPO, "#5370", "a2a_event", "coding"))
+            "summary, result) VALUES (?,?,?,?,?, 'running', 'event', '')",
+            (WSEQ, REPO, "#5370", event_type, "coding"))
         db.commit()
 
 

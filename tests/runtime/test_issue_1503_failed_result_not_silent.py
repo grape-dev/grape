@@ -233,8 +233,8 @@ class TestFailTaskEmptyResultFallback:
         from datetime import datetime, timezone
         from src.domains.runtime.engine import service
         c = svc_db
-        c.execute("INSERT INTO events (seq, repo_key, event_type, status, result) "
-                  "VALUES (15061, 'gitcode:test/repo', 'issue_opened', 'running', '')")
+        c.execute("INSERT INTO events (seq, repo_key, issue_id, event_type, status, result) "
+                  "VALUES (15061, 'gitcode:test/repo', '#3', 'issue_opened', 'running', '')")
         c.execute("INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, "
                   "issue_id, repo_key, agent_type, prompt, status, created_at) "
                   "VALUES ('t_15061', 's', 7, 15061, '#3', 'gitcode:test/repo', 'vod', 'p', "

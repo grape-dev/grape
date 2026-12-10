@@ -638,14 +638,14 @@ class TestHealthAggregateOffLock:
         proceed = threading.Event()
         orig = hs._aggregate_task_rows
 
-        def _slow_agg(rows, decay, last_status=""):
+        def _slow_agg(rows, decay, last_status="", zero_delivery=0):
             started.set()
             proceed.wait(2.0)
-            return orig(rows, decay, last_status=last_status)
+            return orig(rows, decay, last_status=last_status, zero_delivery=zero_delivery)
 
         monkeypatch.setattr(hs, "_aggregate_task_rows", _slow_agg)
         monkeypatch.setattr(hs, "_snapshot_task_rows",
-                            lambda rid, window: ([("completed", "2026-11-23T00:00:00")], "completed"))
+                            lambda rid, window: ([("completed", "2026-11-23T00:00:00")], "completed", 0))
         monkeypatch.setattr(hs, "_effective_window_start", lambda rid: "2026-11-23T00:00:00")
 
         t = threading.Thread(target=lambda: hs._fetch_task_stats(1), daemon=True)

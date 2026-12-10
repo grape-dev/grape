@@ -1,23 +1,3 @@
-"""微信 Channel 实现（Issue #1728 M1：getupdates 长轮询 + 游标持久化）。
-
-生命周期纪律（与 feishu / dingtalk / wecom / slack / telegram 同构）：
-
-  - **长轮询**：`POST /ilink/bot/getupdates`（默认 35s），游标 `get_updates_buf`
-    变化即持久化到 `grape_t_channel_installation.config["cursor"]`（回调注入），重启续接不重投；
-  - **`ret = -14`（风控）**：账号会话暂停 1h —— 记 `session_paused_risk`、落
-    `grape_t_channel_health`（paused / last_pause_at / next_retry_at / 连续次数 / 告警态），
-    按阈值升级为「微信渠道不可用」告警；暂停期间不轮询，但等待可被人工 `retry_now` 唤醒
-    （Issue #3799）；退出前 `notifystop`；
-  - **自消息丢弃**：`message_type=2`（Bot 自己）由 inbound 直接过滤，避免自回环；
-  - **异常不穿透接收循环**：单条消息解析/分发异常兜住并计数，只有链路级失败
-    （网络/5xx）才抛 `ChannelError`；`ret=-14` 后暂停重连；
-  - `notifystart` / `notifystop` 失败按 (instance, reason, 小时窗口) 聚合，窗口内 ≤1 条汇总
-    （Issue #3799：原先逐条 WARNING，暂停期间每小时 30 条刷屏）；
-  - lease 复查失配 → 优雅让渡。
-
-依赖注入：`update_fetcher` / `cursor_loader` / `cursor_persist` / `lease_checker` /
-`sleep` / `health`（健康状态机）/ `log_agg`（失败日志聚合）全部可替身，测试不触网。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -62,7 +42,6 @@ def _trim_seen(seen: dict, max_size: int) -> None:
 
 
 class WechatChannel(Channel):
-    """微信 getupdates 长轮询渠道。"""
 
     def __init__(
         self,
@@ -111,17 +90,12 @@ class WechatChannel(Channel):
         self.session_paused = 0
         self.cursor_updates = 0
         self.paused_for = 0.0
-        # Issue #3799：健康状态机（注入自引擎级 tracker，缺省不启用 → 行为与旧版一致）
         self._health = health
         self._log_agg = log_agg if log_agg is not None else HourlyLogAggregator()
-        # 人工 retry_now 的唤醒闸：暂停等待 ctx.wait() 与它二选一先到
         self._retry_wake = asyncio.Event()
         self.retry_requests = 0
-        # 连接循环是否在跑（跨线程 request_retry 用；也让管理台能区分"没连上"）
         self._loop_running = False
         self._loop: asyncio.AbstractEventLoop | None = None
-        # 是否正处于暂停等待（Issue #3799 审查 Optional）：健康渠道上的 retry_now
-        # 不置唤醒闸，避免闸滞留到下一次 ret=-14 跳过 1h 等待立即重试。
         self._pause_wait_active = False
 
     def type(self) -> Type:
@@ -148,14 +122,12 @@ class WechatChannel(Channel):
             except Exception as e:
                 log.debug("[wechat] metrics record skipped: %s", e)
 
-    # ---------------------------------------------------------- 渠道健康（#3799）
 
     @property
     def health_key(self) -> str:
-        """健康状态行主键（安装 id；缺省安装视图用 `_install_tag`，与日志标签一致）。"""
         raw = str(getattr(self._cfg, "installation_id", "") or "")
         if not raw or raw.strip("0-") == "":
-            return self._install_tag()          # 全零 UUID（未落库的兜底视图）
+            return self._install_tag()
         return raw
 
     def _record_pause(self, reason: str) -> None:
@@ -165,7 +137,7 @@ class WechatChannel(Channel):
         try:
             tracker.record_pause(self.health_key, "wechat", reason=reason,
                                  next_retry_at=time.time() + self._pause_seconds)
-        except Exception as e:      # 健康态记录失败不得影响接收循环
+        except Exception as e:
             log.warning("[wechat:%s] health record pause failed: %s",
                         self._install_tag(), e)
 
@@ -180,17 +152,9 @@ class WechatChannel(Channel):
                         self._install_tag(), e)
 
     def request_retry(self) -> bool:
-        """人工 `retry_now`：唤醒暂停等待，立即重新 getupdates（Issue #3799）。
-
-        返回 False = 本进程没有这条安装的连接循环在跑（由管理台报 channel_not_running，
-        不假装成功）。
-        """
         if not self._loop_running:
             return False
         if not self._pause_wait_active:
-            # 渠道健康时无事可唤醒（PR #1983 审查 Optional）：不置闸——置了会滞留，
-            # 下一次 ret=-14 将跳过 1h 等待立即重试（账号级风控下有加重风险）。
-            # 返回 True：连接循环在跑，不向管理台报 channel_not_running。
             return True
         self.retry_requests += 1
         loop = self._loop
@@ -200,7 +164,6 @@ class WechatChannel(Channel):
         except RuntimeError:
             running = None
         if loop is not None and not loop.is_closed() and running is not loop:
-            # 管理台线程调用：Event.set 必须在持有 loop 的线程上执行
             try:
                 loop.call_soon_threadsafe(wake.set)
                 return True
@@ -211,7 +174,6 @@ class WechatChannel(Channel):
         wake.set()
         return True
 
-    # ---------------------------------------------------------- 连接
 
     async def connect(self, ctx: CancelContext) -> None:
         if not self.bot_token and self._client is None:
@@ -235,7 +197,7 @@ class WechatChannel(Channel):
         await self._notify_start()
         self.connected = True
         self._loop_running = True
-        self._retry_wake.clear()        # 每次建连重置唤醒闸，避免上一次遗留的 retry 立即触发
+        self._retry_wake.clear()
         try:
             self._loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -247,7 +209,6 @@ class WechatChannel(Channel):
                 except WechatApiError as e:
                     if e.session_paused:
                         if await self._on_session_paused(ctx, e):
-                            # 人工 retry_now 唤醒：重放 notifystart 后立即重新 getupdates
                             await self._notify_start()
                             continue
                         return
@@ -257,7 +218,6 @@ class WechatChannel(Channel):
                 except Exception as e:
                     raise ChannelError(f"wechat getupdates error: {e!r}") from e
 
-                # 轮询成功 = getupdates 已恢复：清 paused / 告警 resolved（未暂停时零开销）
                 self._record_resume()
                 await self._consume(response, ctx)
                 self._advance_cursor(as_str(response.get("get_updates_buf")))
@@ -275,11 +235,6 @@ class WechatChannel(Channel):
         return await self._client.get_updates(self._cursor, timeout=self._poll_timeout)
 
     async def _on_session_paused(self, ctx: CancelContext, error: WechatApiError) -> bool:
-        """`ret=-14` 暂停分支（Issue #3799）：状态机 + 指标/告警，等待可被人工唤醒。
-
-        返回 True = 被 `request_retry()` 唤醒（调用方重放 notifystart 后立即重新 poll）；
-        False = 自然等到暂停时长结束 / ctx 取消（调用方按旧语义结束连接，交给 Supervisor 重连）。
-        """
         self.session_paused += 1
         self.paused_for = self._pause_seconds
         self._record_degraded("session_paused_risk")
@@ -300,7 +255,6 @@ class WechatChannel(Channel):
             for fut in (ctx_wait, retry_wait):
                 if not fut.done():
                     fut.cancel()
-            # 唤醒闸只在本次等待结束后复位：等待期间到达的 retry（含 race）不丢。
             self._retry_wake.clear()
             self._pause_wait_active = False
         if retry_hit and not ctx.cancelled:
@@ -328,8 +282,6 @@ class WechatChannel(Channel):
             self.inbound_empty += 1
             self._record_degraded("inbound_empty")
             return
-        # 排障（2026-11-10「稳定 6 分钟延迟」）：把平台侧消息时间与拉到时刻的差打出来，
-        # 一眼区分「微信服务端压消息」还是「引擎/agent 慢」。
         try:
             created_ms = int((item or {}).get("create_time_ms") or 0)
         except Exception:
@@ -344,7 +296,6 @@ class WechatChannel(Channel):
         if not self._mark_seen(msg.event_id):
             return
 
-        # typing 指示：失败不影响入站（微信 typing 是可选体验）
         try:
             await self._sender.send_typing(msg.source.chat_id, status=1)
         except Exception:
@@ -409,11 +360,6 @@ class WechatChannel(Channel):
                 log.warning("[wechat] inbound handler infra error: %r", exc)
 
     def _notify_failure(self, reason: str, exc: Exception) -> None:
-        """notifystart/notifystop 失败 → 按 (instance, reason, 小时窗口) 聚合（Issue #3799）。
-
-        窗口内只累加，滚动时输出 1 条汇总；单次失败在窗口内不打印（原先逐条 WARNING，
-        暂停期间每小时 30 条刷屏，与真实异常混叠）。
-        """
         try:
             summary = self._log_agg.note(self._install_tag(), reason, detail=repr(exc))
         except Exception as agg_error:
@@ -432,8 +378,6 @@ class WechatChannel(Channel):
             log_summary("[wechat] notifystart/notifystop", summary)
 
     async def _notify_start(self) -> None:
-        # notify 属于协议客户端能力，sender 在引擎里被 CountingSender 包了一层，
-        # 不带 notify_*；优先走 client，兜底再试 sender（缺失即跳过，不算故障）。
         notifier = getattr(self._client, "notify_start", None) or getattr(self._sender, "notify_start", None)
         if notifier is None:
             return
@@ -459,8 +403,6 @@ class WechatChannel(Channel):
         self._handler_tasks.clear()
         await self._notify_stop()
         self._flush_log_agg()
-        # sender（可能被 CountingSender 透明包装）自己的聚合窗口也要收尾
-        # （PR #1983 审查 Required：sender 侧无 flush 调用点会丢最后一个窗口）。
         inner = getattr(self._sender, "_inner", self._sender)
         sender_flush = getattr(inner, "flush_log_agg", None)
         if callable(sender_flush):

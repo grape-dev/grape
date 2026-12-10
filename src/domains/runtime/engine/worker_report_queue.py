@@ -1,19 +1,3 @@
-"""worker 侧补报队列（graceful-shutdown-requeue-design.md Step 4）。
-
-背景：worker 完成/失败任务后经 HTTP 上报 master（RuntimeClient _request 仅 4 次退避≈60s），
-master 停机窗口内上报失败即丢；worker 重连后也不补报 → 「已完成未上报」任务滞留 running，
-只能被 recover_orphans/zombie 回炉或 force_fail（间接误标/重跑）。
-
-本模块提供**本地持久化补报队列**：任务完成/失败先入队（内存 + jsonl 落盘，重启不丢），
-master 恢复后由 worker 重放（带 run_token，master 幂等+守卫）。上报 ack 后出队。
-
-用法（agent 侧）：
-    q = WorkerReportQueue()
-    q.add(entry)                      # 先入队
-    ok = await client.complete(..., run_token=entry["run_token"])
-    if ok is not None: q.remove(task_id)      # ack 后出队
-    await replay_pending_reports(client, q)   # 启动/重连/周期调
-"""
 import json
 import os
 import threading
@@ -30,10 +14,6 @@ def _default_path() -> str:
 
 
 class WorkerReportQueue:
-    """本地持久化补报队列（线程安全）。条目:
-    {task_id, status: completed|failed, result_text, exit_code, session_id, work_dir,
-     engine, runtime_id, run_token(=认领 started_at), error_code(失败枚举归因), created_at}
-    """
 
     def __init__(self, path: str = "", ttl: int = _TTL_SECONDS, cap: int = _CAP):
         self.path = path or _default_path()
@@ -41,7 +21,6 @@ class WorkerReportQueue:
         self.cap = cap
         self._lock = threading.Lock()
         self._pending: dict[str, dict] = {}
-        # 主上报在途的任务：重放循环跳过，避免同一任务双报并发收尾。
         self._inflight: set[str] = set()
         self._load()
 
@@ -64,12 +43,6 @@ class WorkerReportQueue:
             log.warning(f"worker_report_queue: load failed: {e}")
 
     def _flush(self) -> bool:
-        """把内存队列整体重写到 jsonl（tmp + os.replace 原子替换）。
-
-        返回 True 表示已落盘；False 表示落盘失败（条目仍在内存，但进程被
-        SIGKILL 时必丢）。Issue #4203 复审：调用方必须能看见这个失败，
-        否则「已落盘」与「只在内存」在上层无法区分。
-        """
         try:
             tmp = self.path + ".tmp"
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -86,7 +59,6 @@ class WorkerReportQueue:
         entry = dict(entry)
         entry.setdefault("created_at", time.time())
         self._pending[entry.get("task_id") or entry["task_id"]] = entry
-        # 容量上限：超限删除最旧（优先 TTL 之外的，其次最早入队）
         if len(self._pending) > self.cap:
             _now = time.time()
             keys = list(self._pending.keys())
@@ -98,19 +70,11 @@ class WorkerReportQueue:
                     self._pending.pop(k, None)
 
     def add(self, entry: dict) -> bool:
-        """入队单条并落盘，返回是否已持久化（True = 磁盘可恢复）。"""
         with self._lock:
             self._add_locked(entry)
             return self._flush()
 
     def add_many(self, entries: list) -> int:
-        """批量入队（一次 flush，不在逐条重写整份 jsonl），返回已持久化条数。
-
-        Issue #4203 复审：messages 批次最多 50 条，逐条 add 等于 50 次全量写，
-        网络故障时每个窗口都在事件循环里做同步 IO。批量入队后 1 次写即可；
-        写失败则回滚本批新增条目并返回 0——调用方据此保留内存 batch
-        （返回条数 < len(entries) 视为未完全落盘）。
-        """
         entries = [dict(e) for e in entries]
         if not entries:
             return 0
@@ -120,7 +84,6 @@ class WorkerReportQueue:
                 self._add_locked(e)
             if self._flush():
                 return len(entries)
-            # 落盘失败：回滚到写入前的状态，避免内存里出现「未持久化」的幽灵条目
             self._pending = before
             return 0
 
@@ -144,7 +107,6 @@ class WorkerReportQueue:
             return [dict(v) for v in self._pending.values()]
 
     def mark_inflight(self, task_id: str) -> None:
-        """主上报发出前置位；在途期间重放循环不得重发同一任务。"""
         with self._lock:
             self._inflight.add(task_id)
 
@@ -162,8 +124,6 @@ class WorkerReportQueue:
 
 
 async def replay_pending_reports(client, queue: WorkerReportQueue):
-    """重放补报队列：task 条目调 master complete/fail（带 run_token）；messages 条目
-    （Issue #975 批次级失败降级入队）重发消息，ack 后出队。"""
     pruned = queue.prune_expired()
     if pruned:
         log.info(f"worker_report_queue: pruned {pruned} expired report(s)")
@@ -173,19 +133,12 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
             await _replay_messages(client, queue, entry)
             continue
         if queue.inflight(task_id):
-            # 主上报还没拿到 ack：此时重放会让同一任务两份收尾并发跑交接判定。
             continue
         run_token = entry.get("run_token") or ""
-        # Issue #1011：重放同样走 v2-first（entry 带 engine_uid 时按 uid 校验归属）
         _euid = str(entry.get("engine_uid") or "").strip().lower()
-        # [发现5 2026-11-27] 私有 sink 区分 None 语义：404/410=任务终态（丢弃条目），
-        # 0=网络重试耗尽（保留下轮重放）。此前 None 一律保留——任务行被级联删后
-        # fail 永远 404，条目每 10s 无限重放（live 实证 4 分钟+不自愈，TTL 24h）。
         _sink: dict = {}
         try:
             if entry.get("status") == "failed":
-                # Issue #4802（PR #2744 复审 Optional-3）：error_code 必须随重放一起透传，
-                # 否则「首次上报网络失败 → 入队重放」的失败在服务端只剩文本归因。
                 resp = await client.fail(task_id, entry.get("result_text") or "", entry.get("exit_code") or -1,
                                          run_token=run_token, engine_uid=_euid, error_sink=_sink,
                                          error_code=str(entry.get("error_code") or ""))
@@ -202,8 +155,6 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
                 queue.remove(task_id)
                 log.info(f"worker_report_queue: replayed {task_id} ({entry.get('status')})")
             elif _sink.get("status") in (404, 410):
-                # 404=任务行已删（runtime gone）/ 410=服务端已标终态：报告无处可落，
-                # 与 _replay_messages 的终态出队同口径，丢弃防无限重放
                 queue.remove(task_id)
                 log.info(f"worker_report_queue: dropped {task_id} "
                          f"(task gone server-side, status={_sink.get('status')})")
@@ -212,31 +163,23 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
 
 
 async def _replay_messages(client, queue: WorkerReportQueue, entry: dict):
-    """重放单条 messages 补报条目（Issue #975 降级入队的消息）。"""
     from src.domains.runtime.engine.client import ReportBatchError
     from src.domains.runtime.engine.message_report import degrade_failed_batch, real_task_id
     task_id = entry.get("task_id") or ""
-    # QA 复审：#msg- 键格式与入队侧共享常量/解析函数（message_report.real_task_id），
-    # 消除跨模块字符串隐式耦合；优先取 task 字段，缺失时从 task_id 剥离后缀
     real_tid = real_task_id(task_id, entry.get("task") or "")
     message = entry.get("message") or []
     try:
-        # message 恒为单条 dict（入队侧 truncate_message 保证）；原
-        # `[message] if isinstance(...) else [message]` 两分支相同（死条件）已清除
         resp = await client.report_messages(real_tid, [message])
         if isinstance(resp, dict) and resp.get("status") == "ok":
             queue.remove(task_id)
             log.info(f"worker_report_queue: replayed messages {task_id}")
             return
         if resp is None:
-            # 任务已终态：消息无处可落，出队避免无限重放（终态任务的日志窗口已关闭）
             queue.remove(task_id)
             log.info(f"worker_report_queue: messages {task_id} dropped (task terminal)")
             return
-        # 网络错误：保留下轮重放
         return
     except ReportBatchError as e:
-        # 单条仍 4xx（超限/坏请求）：再走一次拆批（单条）→仍失败发占位后出队
         try:
             await degrade_failed_batch(
                 lambda msgs: client.report_messages(real_tid, msgs),

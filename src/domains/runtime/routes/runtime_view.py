@@ -39,11 +39,7 @@ from fastapi import APIRouter
 
 from src.domains.runtime.routes.runtime_id_validation import RuntimeIdGuardRoute
 
-# 视图 router：A 进程加载（main.py 单进程模式同样加载本 router，
-# runtime.py 的 router 在拆分后仅由 worker 入口与单进程模式加载）。
 view_router = APIRouter(prefix="/api/runtime", tags=["runtime"],
-                        # Issue #4082：与 runtime.py 同一路由类——A 进程视图端点
-                        # （role-tags/scene-tags/tasks…）对非法 runtime_id 同样 400
                         route_class=RuntimeIdGuardRoute)
 
 
@@ -57,7 +53,6 @@ def _register_runtime_views() -> None:
     """
     from src.domains.runtime.routes import runtime as _rt
 
-    # (method, path, function_name, kwargs) —— 与 runtime.py 原定义一一对应
     _view_endpoints = [
         ("get", "/admin/event-bus", "event_bus_debug", dict(
             operation_id="runtime_event_bus", summary="Event bus debug")),
@@ -155,14 +150,11 @@ def _register_runtime_views() -> None:
     for method, path, func_name, kwargs in _view_endpoints:
         fn = getattr(_rt, func_name, None)
         if fn is None:
-            # 原函数被重命名/删除时跳过（防御，正常不应发生）
             continue
-        # APIRouter.get/put 装饰器：把原函数注册到 view_router（不改原函数）
         decorator = getattr(view_router, method)
         decorator(path, **kwargs)(fn)
 
 
 _register_runtime_views()
 
-# 向后兼容：旧导入 `from src.domains.runtime.routes.runtime_view import router`
 router = view_router

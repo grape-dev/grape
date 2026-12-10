@@ -1,16 +1,3 @@
-"""微信出站 —— `OutboundMessage` → ilink `/sendmessage`（Issue #1728 M1/M2）。
-
-三条硬约束：
-1. **文本 4000 字符分块**（与插件 `textChunkLimit: 4000` 一致），每块独立
-   `client_id`（uuid4）保证幂等，全部带 `context_token` 正确回传；
-2. **能力位**：`TEXT | RICH_CARD | ATTACHMENT`。微信没有按钮/回调/编辑，
-   卡片由 renderer 降级为纯文本（`RICH_CARD` 语义 = 能渲染 Card IR），
-   不申报 `CARD_ACTION / MESSAGE_EDIT / REACTION / THREAD_REPLY`；
-3. **媒体**：`getuploadurl` → AES-128-ECB 加密 → 密文 POST → `media` 引用发送；
-   失败降级为「文本说明 + 链接」并计 `media_upload_failed`（内容不静默丢失）。
-
-失败语义：任何传输/`ret != 0` 失败都返回 `SendResult(ok=False, error=...)`。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -51,11 +38,6 @@ _MEDIA_ITEM = {
 
 
 def split_text(text: str, limit: int = TEXT_LIMIT) -> list[str]:
-    """按字符上限分块；优先在换行/空格处断开，绝不在代码围栏中间硬切。
-
-    边界契约（测试断言 3999/4000/4001）：长度 ≤ limit 原样返回单块；
-    超过时每块 ≤ limit，且拼回去与原文语义一致（仅可能丢失分隔空白）。
-    """
     raw = str(text or "")
     if not raw:
         return [""]
@@ -99,7 +81,6 @@ def _item_field(kind: int) -> str:
 
 
 class WechatSender:
-    """出站发送器：文本分块 + 卡片文本 + 媒体上传（失败降级文本）。"""
 
     def __init__(self, client: WechatClient, *,
                  routes: WechatRouteRegistry | None = None,
@@ -116,7 +97,6 @@ class WechatSender:
         self._uploader = uploader or WechatMediaUploader(client)
         self._metrics = metrics
         self._sleep = sleep
-        # Issue #3799：notifystart/notifystop 失败按 (instance, reason, 小时窗口) 聚合
         self._log_agg = log_agg if log_agg is not None else HourlyLogAggregator()
         self.calls: list[dict] = []
         self.media_upload_failed = 0
@@ -124,7 +104,6 @@ class WechatSender:
     def capabilities(self) -> Capability:
         return WECHAT_CAPABILITIES
 
-    # ---------------- typing / 生命周期
 
     async def send_typing(self, chat_id: str, status: int = 1) -> bool:
         if not as_str(chat_id):
@@ -145,7 +124,6 @@ class WechatSender:
             return False
 
     async def _cancel_typing(self, chat_id: str) -> None:
-        """回复发出后取消 typing（status=2）；无缓存 ticket 时跳过，失败不影响发送。"""
         ticket = self._typing.get(chat_id)
         if not ticket:
             return
@@ -168,7 +146,6 @@ class WechatSender:
             self._notify_failure("notifystop", e)
 
     def _notify_failure(self, reason: str, exc: Exception) -> None:
-        """失败日志按 (sender, reason, 小时窗口) 聚合：窗口内只 1 条汇总（Issue #3799）。"""
         try:
             summary = self._log_agg.note("wechat-sender", reason, detail=repr(exc))
         except Exception as agg_error:
@@ -178,11 +155,6 @@ class WechatSender:
             log_summary("[wechat] notifystart/notifystop", summary)
 
     def flush_log_agg(self) -> None:
-        """断开/停机收尾（PR #1983 审查 Required）：把未滚动窗口的失败汇总落日志。
-
-        sender 侧聚合器与 channel 侧是两个实例（channel.flush 只清自己的），
-        没有 flush 调用点时最后一个窗口的汇总永远不输出。
-        """
         try:
             summaries = self._log_agg.flush()
         except Exception as e:
@@ -191,7 +163,6 @@ class WechatSender:
         for summary in summaries:
             log_summary("[wechat] notifystart/notifystop", summary)
 
-    # ---------------- 发送
 
     async def send(self, out: OutboundMessage) -> SendResult:
         try:
@@ -285,11 +256,6 @@ class WechatSender:
 
 
 class WechatAdapterApi:
-    """装配层 `_api_overrides` 的微信 api（媒体两跳 + 身份 + typing + 主动推送）。
-
-    微信无按钮/回调/编辑：`native_interactive_card = False`，卡片一律走
-    renderer 文本降级；数字选择由既有 `_handle_selection` 承担。
-    """
 
     native_interactive_card = False
 

@@ -810,6 +810,17 @@ DIRTY_PATCH_NAME = "dirty.patch"
 _RESET_IGNORE_NAMES = (".git-askpass.sh", ".git-askpass-wrapper.sh", ".grape-workspace.json")
 _RESET_IGNORE_PREFIXES = (".skills/", ".project-info/", ".knowledge/", ".tmp/")
 
+# Issue #6447：自动回收前的 dirty 守卫忽略集。回收判定只看「用户改动」，平台物化目录
+# （含 .org-context）与租约文件不是待保全改动，不阻塞干净工作区回收。
+_RECLAIM_IGNORE_NAMES = _RESET_IGNORE_NAMES + (".grape-workspace-lease.json",)
+_RECLAIM_IGNORE_PREFIXES = _RESET_IGNORE_PREFIXES + (".org-context/",
+                                                     ".m2/",
+                                                     ".grape-workspace-lease.json.")
+# Issue #6447：跳过回收必须可追溯且提供人工显式释放路径。
+RECLAIM_RELEASE_HINT = (
+    "release manually: POST /api/issues/<issue_id>/workspace/reset "
+    "(archives then removes) once the in-flight work is no longer needed")
+
 _MAX_LOST_COMMITS = 200          # manifest 记录的未推送提交上限
 _MAX_DIRTY_LIST = 200            # manifest 记录的脏文件清单上限
 _MAX_UNTRACKED_FILES = 2000      # untracked 快照文件数上限（超出 → 归档不完整 → 拒绝删除）
@@ -1689,11 +1700,92 @@ def validate_workdir_issue_consistency(cwd: str, issue_id: str,
     return True, ""
 
 
+def _is_reclaim_ignored_path(rel_path: str) -> bool:
+    """回收判定白名单：平台物化目录/租约文件不是「用户待保全改动」。"""
+    p = (rel_path or "").strip().strip('"')
+    if not p:
+        return True
+    if p in _RECLAIM_IGNORE_NAMES:
+        return True
+    return any(p.startswith(prefix) for prefix in _RECLAIM_IGNORE_PREFIXES)
+
+
+def workspace_reclaim_guard(path: str, token: str = "",
+                            now: float | None = None) -> dict:
+    """Issue #6447：自动回收（巡检/僵尸兜底）前的最后一道 git status 守卫。
+
+    返回 ``{"allow", "reason", "dirty", "untracked", "alert"}``：
+    - 非 git 工作树（无 .git）→ allow=True（无版本库内容可丢，保持垃圾残留回收）；
+    - 任务租约有效 → allow=False/reason=live_lease（执行态绝不回收）；
+    - ``git status`` 不可读（索引损坏/权限/超时）→ allow=False/reason=scan_failed
+      （无法证明可安全删除 → 保守保留）；
+    - 白名单外 dirty/untracked 非空 → allow=False/reason=dirty + alert；
+      平台物化目录与可重建大目录（node_modules 等）不算用户改动；
+    - 干净 → allow=True。
+
+    调用方对 allow=False 跳过回收并保留现场，由任务正常收尾或人工显式释放
+    （``RECLAIM_RELEASE_HINT``）。异常一律 fail-closed（保留）。
+    """
+    out = {"allow": True, "reason": "", "dirty": 0, "untracked": 0, "alert": ""}
+    try:
+        if not path or not os.path.isdir(path):
+            return out
+        if not (os.path.isfile(os.path.join(path, ".git"))
+                or os.path.isdir(os.path.join(path, ".git"))):
+            return out
+        try:
+            from src.domains.runtime.engine import repogit as _rg
+            if _rg.workspace_lease_live(path, now=now):
+                out.update(allow=False, reason="live_lease",
+                           alert=f"workspace reclaim skipped: live task lease "
+                                 f"path={path}")
+                log.info(out["alert"])
+                return out
+        except Exception:
+            out.update(allow=False, reason="lease_unreadable",
+                       alert=f"workspace reclaim skipped: lease unreadable "
+                             f"path={path}")
+            log.warning(out["alert"])
+            return out
+        entries = _porcelain_entries_all(path, token=token)
+        if entries is None:
+            out.update(allow=False, reason="scan_failed",
+                       alert=f"workspace reclaim skipped: git status unreadable "
+                             f"path={path}; {RECLAIM_RELEASE_HINT}")
+            log.warning(out["alert"])
+            return out
+        dirty = untracked = 0
+        for xy, rel in entries:
+            if _is_reclaim_ignored_path(rel):
+                continue
+            if xy == "??":
+                if _is_snapshot_excluded(rel):
+                    continue
+                untracked += 1
+            else:
+                dirty += 1
+        out["dirty"], out["untracked"] = dirty, untracked
+        if dirty or untracked:
+            out.update(allow=False, reason="dirty",
+                       alert=f"workspace reclaim skipped: dirty={dirty} "
+                             f"untracked={untracked} path={path}; "
+                             f"{RECLAIM_RELEASE_HINT}")
+            log.warning(out["alert"])
+        return out
+    except Exception as e:
+        out.update(allow=False, reason="guard_error",
+                   alert=f"workspace reclaim skipped: guard error {path}: {e}")
+        log.warning(out["alert"])
+        return out
+
+
 def guard_issue_workdir_removal(path: str, reason: str = "zombie_ttl",
-                                token: str = "") -> bool:
+                                token: str = "", skip_if_dirty: bool = False) -> bool:
     """僵尸/兜底目录删除前的保全闸（cleanup._zombie_issue_dirs 调用）。
 
     - 非 git 工作树（无 .git）→ 直接放行（保持既有清理行为，不误伤垃圾残留）；
+    - ``skip_if_dirty``（Issue #6447）：删除前先过 ``workspace_reclaim_guard``，
+      租约有效 / dirty / untracked / status 不可读 → 跳过回收并保留现场；
     - 含 .git 但无法解析归属（布局未知）→ 无法证明其无未推送内容，保守保留
       + log.warning（宁可残留，不可静默 rmtree 掉带 .git 的现场）；
     - 解析成功 → archive_worktree_before_reset（归档失败/不完整拒绝删除）；
@@ -1704,6 +1796,12 @@ def guard_issue_workdir_removal(path: str, reason: str = "zombie_ttl",
         if not (os.path.isfile(os.path.join(path, ".git"))
                 or os.path.isdir(os.path.join(path, ".git"))):
             return True
+        if skip_if_dirty:
+            decision = workspace_reclaim_guard(path, token=token)
+            if not decision["allow"]:
+                log.warning(f"worktree reclaim guard: keep {path} "
+                            f"reason={decision['reason']}")
+                return False
         repo_key, issue_num, agent = parse_issue_workdir(path)
         if not repo_key or not issue_num or not agent:
             log.warning(f"worktree reset guard: unparsable workdir with .git, "

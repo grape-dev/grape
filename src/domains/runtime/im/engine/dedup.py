@@ -1,12 +1,3 @@
-"""入站去重（Issue #742 §4.1 步骤③）——两阶段化（继承 A3 跨重启持久化）。
-
-阶段 1 claim：`try_claim` 处理前抢占（幂等键 = installation + message_id）；
-阶段 2 mark：`mark` 与消息持久化**同事务**提交（崩溃重投不丢不重）。
-基础设施异常时 `release` 归还 claim（重投递是仅剩机会）。
-
-兼容旧表：P0 双写期读 bot_seen_messages（单阶段语义：见到即处理过），
-新表 grape_t_channel_inbound_dedup 接管后两阶段生效。
-"""
 from __future__ import annotations
 
 import enum
@@ -18,9 +9,9 @@ from ..channel.message import InboundMessage
 
 
 class Verdict(str, enum.Enum):
-    CLAIM = "claim"      # 首次见到，继续处理
-    DROP = "drop"        # 已处理/已 claim，丢弃
-    LEGACY_SEEN = "legacy_seen"  # 旧表已见（双写期对账用）
+    CLAIM = "claim"
+    DROP = "drop"
+    LEGACY_SEEN = "legacy_seen"
 
 
 class DedupStore(Protocol):
@@ -31,10 +22,9 @@ class DedupStore(Protocol):
 
 
 class InMemoryDedupStore:
-    """测试/单副本替身。"""
 
     def __init__(self) -> None:
-        self._rows: dict[tuple, tuple] = {}  # (inst, mid) -> (state, token)
+        self._rows: dict[tuple, tuple] = {}
 
     def try_claim(self, installation_id: str, message_id: str, token: str) -> bool:
         key = (installation_id, message_id)
@@ -59,7 +49,6 @@ class InMemoryDedupStore:
 
 
 class InboundDedup:
-    """两阶段去重器。installation_id 为空时退化为 message_id 全局键（P0 双写期）。"""
 
     def __init__(self, store: DedupStore) -> None:
         self._store = store

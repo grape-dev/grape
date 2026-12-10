@@ -1,14 +1,3 @@
-"""Skill egress 策略——数据结构 + 最小策略引擎 + L7 校验逻辑。
-
-三层授权架构（design-skill-egress-domains.md）：
-  Layer 1: skill frontmatter 声明 egress 策略对象
-  Layer 2: PolicyEngine.apply() 审批 → per-task 策略（本文件）
-  Layer 3: NetworkProxy 逐请求校验（network.py）
-
-Phase 1+2 信任假设：skill 来源可信（内部 skill，管理员已审核）。
-Phase 3 补签名/哈希校验 + 管理员审批流程。
-⚠️ Phase 1+2 不是安全边界——需 SANDBOX_EGRESS_ENABLED=1 显式开启。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -22,42 +11,37 @@ from urllib.parse import unquote, urlparse
 log = logging.getLogger("devops-bot")
 
 
-# ===== 数据结构 =====
 
 @dataclass
 class EgressRule:
-    """单条 egress 策略——skill frontmatter 声明的出站规则。"""
-    host: str                                    # 域名或 IP
-    type: str                                    # "domain" | "ip"
-    ports: list[int]                             # 必填
+    host: str
+    type: str
+    ports: list[int]
     methods: list[str] = field(default_factory=lambda: ["GET"])
     path_prefix: str = "/"
-    max_body: int = 1048576                      # 1MB
+    max_body: int = 1048576
     redirect: str = "none"
 
 
 @dataclass
 class EgressPolicy:
-    """per-task egress 策略——Layer 2 审批后输出，bwrap 只读这个。"""
     rules: list[EgressRule]
-    skill_id: str                # 审计归因
-    skill_digest: str            # 整包 digest（Phase 3）或 SKILL.md digest（Phase 1+2 旧任务）
-    admin_policy: str = "auto_approve"  # auto_approve / manual_approve / deny
-    rate_limits: dict | None = None     # 可选速率限制覆盖
-    admin_exceptions: list = field(default_factory=list)  # 管理员例外列表
+    skill_id: str
+    skill_digest: str
+    admin_policy: str = "auto_approve"
+    rate_limits: dict | None = None
+    admin_exceptions: list = field(default_factory=list)
 
 
-# ===== 常量 =====
 
 _VALID_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 _VALID_TYPES = frozenset({"domain", "ip"})
 
 _DEFAULT_METHODS = ["GET"]
 _DEFAULT_PATH_PREFIX = "/"
-_DEFAULT_MAX_BODY = 1048576  # 1MB
+_DEFAULT_MAX_BODY = 1048576
 _DEFAULT_REDIRECT = "none"
 
-# 绝对拒绝——永不可覆盖（与 network.py 保持一致）
 _ABSOLUTE_DENIED_NETWORKS = [
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("::1/128"),
@@ -68,64 +52,40 @@ _ABSOLUTE_DENIED_NETWORKS = [
     ipaddress.ip_network("255.255.255.255/32"),
 ]
 
-# 整包 digest 约束
-_MAX_SINGLE_FILE = 10 * 1024 * 1024   # 10MB
-_MAX_PACKAGE_SIZE = 100 * 1024 * 1024  # 100MB
+_MAX_SINGLE_FILE = 10 * 1024 * 1024
+_MAX_PACKAGE_SIZE = 100 * 1024 * 1024
 _DIGEST_EXCLUDE_DIRS = frozenset({".git", ".svn", "__pycache__", ".mypy_cache"})
 _DIGEST_EXCLUDE_SUFFIXES = frozenset({".pyc", ".pyo", ".DS_Store"})
 
-# digest 缓存——进程内，dict[skill_dir, digest]
-# 加载时算一次，不每次任务都算
 _digest_cache: dict[str, str] = {}
 _digest_cache_lock = threading.Lock()
 
 
-# ===== 整包 digest =====
 
 def compute_skill_package_digest(skill_dir: str) -> str:
-    """计算 skill 整包 digest。
-
-    遍历目录下所有文件，按相对路径排序，拼接 path + content 做 sha256。
-    覆盖 SKILL.md + references/ + scripts/ + assets/ 全部文件。
-
-    约束：
-    - 符号链接：拒绝（防止链接到外部文件或 /etc/passwd）
-    - 大小上限：单文件 10MB、整包 100MB，超限拒绝
-    - 排除：.git、.svn、__pycache__、.mypy_cache、*.pyc、*.pyo、.DS_Store
-    - 缓存：进程内 dict[skill_dir, digest]，加载时算一次
-
-    返回 "sha256:<hex16>" 或抛 ValueError（符号链接/超限）。
-    """
-    # 缓存检查
     with _digest_cache_lock:
         cached = _digest_cache.get(skill_dir)
         if cached:
             return cached
 
-    # 先收集所有文件路径，全局排序后再计算（局部排序 ≠ 全局排序）
     all_files = []
     for root, dirs, files in os.walk(skill_dir):
-        # 排除目录
         dirs[:] = [d for d in dirs if d not in _DIGEST_EXCLUDE_DIRS]
         for f in files:
-            # 排除后缀
             if any(f.endswith(suf) for suf in _DIGEST_EXCLUDE_SUFFIXES):
                 continue
             full_path = os.path.join(root, f)
             rel_path = os.path.relpath(full_path, skill_dir).replace(os.sep, "/")
-            # 符号链接拒绝
             if os.path.islink(full_path):
                 raise ValueError(f"symlink not allowed in skill package: {rel_path}")
             all_files.append((rel_path, full_path))
 
-    # 全局排序
     all_files.sort(key=lambda x: x[0])
 
     h = hashlib.sha256()
     total_size = 0
 
     for rel_path, full_path in all_files:
-        # 单文件大小限制
         file_size = os.path.getsize(full_path)
         if file_size > _MAX_SINGLE_FILE:
             raise ValueError(
@@ -142,21 +102,15 @@ def compute_skill_package_digest(skill_dir: str) -> str:
             h.update(fh.read())
         h.update(b"\0")
 
-    digest = "sha256:" + h.hexdigest()  # 完整 64 hex chars，不截断
+    digest = "sha256:" + h.hexdigest()
     with _digest_cache_lock:
         _digest_cache[skill_dir] = digest
 
     return digest
 
 
-# ===== frontmatter 解析 + schema 校验 =====
 
 def parse_egress_rules(raw: list) -> list[EgressRule]:
-    """解析 egress 规则列表。
-
-    非法值抛 ValueError——拒绝整个 skill，不忽略。
-    调用方应 catch ValueError 并 fail-closed（不放行任何 egress 域名）。
-    """
     if not isinstance(raw, list):
         raise ValueError("egress must be a list")
     rules = []
@@ -204,22 +158,15 @@ def parse_egress_rules(raw: list) -> list[EgressRule]:
     return rules
 
 
-# ===== IP 归一化 + 拒绝列表校验 =====
 
 def normalize_ip(ip_str: str) -> ipaddress._BaseAddress:
-    """归一化 IP——IPv4-mapped IPv6 转 IPv4 统一匹配。
-
-    用 ipaddress.ip_address(x).ipv4_mapped or ip，不自写位运算。
-    归一化后再查拒绝列表，顺序不能反。
-    """
     ip = ipaddress.ip_address(ip_str)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        return ip.ipv4_mapped  # ::ffff:127.0.0.1 → 127.0.0.1
+        return ip.ipv4_mapped
     return ip
 
 
 def is_absolutely_denied(ip: ipaddress._BaseAddress) -> bool:
-    """查绝对拒绝列表——永不可覆盖。"""
     for network in _ABSOLUTE_DENIED_NETWORKS:
         if ip in network:
             return True
@@ -227,7 +174,6 @@ def is_absolutely_denied(ip: ipaddress._BaseAddress) -> bool:
 
 
 def is_default_denied(ip: ipaddress._BaseAddress) -> bool:
-    """查默认拒绝列表——Phase 1+2 无管理员例外，直接拒绝。Phase 3 补例外。"""
     for network in _DEFAULT_DENIED_NETWORKS:
         if ip in network:
             return True
@@ -243,11 +189,6 @@ _DEFAULT_DENIED_NETWORKS = [
 
 
 def check_ip_against_deny_lists(ip_str: str) -> tuple[bool, str]:
-    """IP 过拒绝列表。返回 (ok, reason)。
-
-    ok=False 表示命中拒绝列表。
-    先归一化再查，防止 IPv4-mapped 绕过。
-    """
     try:
         ip = normalize_ip(ip_str)
     except ValueError as e:
@@ -259,16 +200,8 @@ def check_ip_against_deny_lists(ip_str: str) -> tuple[bool, str]:
     return True, "ok"
 
 
-# ===== 路径规范化 =====
 
 def normalize_path(path: str) -> str:
-    """路径规范化——防穿越。
-
-    1. URL 解码（只做一次，不递归解码——避免 %252e 二次解码漏洞）
-    2. 提取 path（去 query）
-    3. 去除 .. 和 .
-    4. 确保以 / 开头
-    """
     decoded = unquote(path)
     parsed = urlparse(decoded)
     p = parsed.path
@@ -286,7 +219,6 @@ def normalize_path(path: str) -> str:
 
 
 def check_path_prefix(rule_path_prefix: str, path: str) -> bool:
-    """段边界匹配：/v1/ 匹配 /v1/foo，不匹配 /v1foo。"""
     normalized = normalize_path(path)
     prefix = rule_path_prefix
     if prefix == "/" or prefix == "":
@@ -298,51 +230,24 @@ def check_path_prefix(rule_path_prefix: str, path: str) -> bool:
     return normalized.startswith(prefix)
 
 
-# ===== L7 校验函数 =====
 
 def check_method(rule: EgressRule, method: str) -> bool:
-    """方法校验——HTTP 标准转发模式做，CONNECT 隧道不做。"""
     return method.upper() in rule.methods
 
 
 def check_port(rule: EgressRule, port: int) -> bool:
-    """端口校验——HTTP 和 HTTPS 都做。"""
     return port in rule.ports
 
 
-# ===== 最小策略引擎（Layer 2） =====
 
 class PolicyEngine:
-    """Layer 2 策略引擎——进程内实现。
-
-    Phase 3：整包 digest + 管理员策略 + DB 查询 fail-closed。
-
-    bwrap 只读 PolicyEngine.apply() 的输出，不直接解析 SKILL.md frontmatter。
-    这保证升级时只改 PolicyEngine 内部逻辑，不动 bwrap/NetworkProxy。
-    """
 
     def apply(self, skill_name: str, skill_id: int,
               raw_egress: list, skill_md_content: str = "",
               skill_dir: str = "") -> EgressPolicy | None:
-        """Layer 1 声明 → Layer 2 审批 → per-task 策略。
-
-        Phase 3 逻辑：
-        1. 解析 raw_egress → EgressRule 列表（schema 校验，非法值拒绝整个 skill）
-        2. 计算整包 digest（compute_skill_package_digest）
-        3. 对比 DB content_hash → 不一致拒绝（fail-closed）
-        4. 查 grape_t_egress_admin_policy → auto_approve / manual_approve / deny
-           - manual_approve/deny → 返回 None（无出站模式启动）
-           - DB 查询失败 → 返回 None（fail-closed，任务启动失败）
-        5. 拒绝规则校验：绝对拒绝的 host 从规则中剔除
-        6. 返回 EgressPolicy
-
-        返回 None 表示审批失败（fail-closed → 不放行任何 egress 域名）。
-        **None = 任务启动失败（fail-closed），不是"无策略放行"。**
-        """
         if not raw_egress:
             return None
 
-        # 1. 解析 + schema 校验
         try:
             rules = parse_egress_rules(raw_egress)
         except ValueError as e:
@@ -352,37 +257,31 @@ class PolicyEngine:
         if not rules:
             return None
 
-        # 2. 计算整包 digest
         skill_digest = ""
         if skill_dir:
             try:
                 skill_digest = compute_skill_package_digest(skill_dir)
             except ValueError as e:
                 log.warning(f"PolicyEngine: skill '{skill_name}' digest failed: {e}")
-                return None  # fail-closed
+                return None
         else:
-            # 无 skill_dir（旧路径）→ fallback SKILL.md digest
             skill_digest = "sha256:" + hashlib.sha256(
                 skill_md_content.encode("utf-8")).hexdigest()
 
-        # 3. 对比 DB content_hash
         db_hash = self._get_db_content_hash(skill_id)
         if db_hash and skill_digest and db_hash != skill_digest:
             log.warning(
                 f"PolicyEngine: skill '{skill_name}' digest mismatch: "
                 f"db={db_hash} actual={skill_digest}")
-            # digest 不一致 → 拒绝（检测篡改）
             return None
 
-        # 4. 查管理员策略
         admin_policy = self._match_admin_policy(skill_name, skill_id)
         if admin_policy in ("manual_approve", "deny"):
             log.info(
                 f"PolicyEngine: skill '{skill_name}' admin_policy={admin_policy}, "
                 f"egress denied (task runs without egress)")
-            return None  # 无出站模式启动
+            return None
 
-        # 5. 拒绝规则校验——剔除绝对拒绝的 host
         filtered_rules = []
         for rule in rules:
             if rule.type == "ip":
@@ -409,7 +308,6 @@ class PolicyEngine:
             log.warning(f"PolicyEngine: skill '{skill_name}' all egress rules rejected by deny lists")
             return None
 
-        # 6. 查管理员例外
         admin_exceptions = self._query_admin_exceptions(skill_name, skill_digest)
 
         log.info(
@@ -426,21 +324,18 @@ class PolicyEngine:
         )
 
     def _get_db_content_hash(self, skill_id: int) -> str:
-        """从 API/DB 读 skill 的整包 digest。"""
         if not skill_id:
             return ""
         data = self._fetch_skill_egress(skill_id=skill_id)
         return data.get("content_hash", "")
 
     def _match_admin_policy(self, skill_name: str, skill_id: int) -> str:
-        """查管理员策略。API/DB 失败 → 'manual_approve'（fail-closed）。"""
         data = self._fetch_skill_egress(skill_name=skill_name, skill_id=skill_id)
         policy = data.get("admin_policy", "")
         return policy if policy else "manual_approve"
 
     def _query_admin_exceptions(self, skill_name: str,
                                 skill_digest: str) -> list:
-        """查管理员例外。"""
         data = self._fetch_skill_egress(skill_name=skill_name)
         raw = data.get("admin_exceptions", [])
         exceptions = []
@@ -471,11 +366,6 @@ class PolicyEngine:
         return exceptions
 
     def _fetch_skill_egress(self, skill_name: str = "", skill_id: int = 0) -> dict:
-        """从服务端 API 获取 skill egress 策略（远程 worker 无 DB 连接）。
-
-        优先调 /api/runtime/skill-egress API，API 不可用时 fallback 到本地 DB。
-        缓存 60s。
-        """
         import time as _time
         _key = f"{skill_name}:{skill_id}"
         _now = _time.time()
@@ -502,7 +392,6 @@ class PolicyEngine:
             raise Exception("no server_url/token, fallback to DB")
         except Exception:
             pass
-        # DB fallback（仅本机 worker）
         result = {"content_hash": "", "admin_policy": "", "admin_exceptions": []}
         try:
             from src.kernel.bulk_read import reader
@@ -515,7 +404,6 @@ class PolicyEngine:
                     if row and row[0]:
                         result["content_hash"] = row[0]
                 if skill_name:
-                    # 表归 mgmt：SQL 在 mgmt public 一份
                     from src.domains.mgmt import public as _mg_eg2
                     _pol2 = _mg_eg2.egress_policy_for_skill(skill_name) or _mg_eg2.egress_policy_global()
                     if _pol2:
@@ -534,30 +422,15 @@ class PolicyEngine:
         return result
 
 
-# ===== skill egress 加载入口 =====
 
 def load_skill_egress(skill_name: str, skill_id: int = 0,
                       cwd: str = "") -> EgressPolicy | None:
-    """从 skill SKILL.md 加载 egress 策略，经 PolicyEngine 审批。
-
-    Feature flag 关闭时直接返回 None。
-    bwrap 调这个函数，不直接解析 frontmatter——保证 Layer 2 分层。
-
-    路径解析顺序：
-    1. resolve_official_skill_path（本机 SKILLS_DIR）
-    2. get_skill_path（DB skill_id → SKILLS_DIR）
-    3. cwd/.skills/{skill_name}/SKILL.md（远端 worker 物化路径）
-
-    返回 None 表示无 egress 策略（fail-closed → 不放行任何 egress 域名）。
-    """
-    # Feature flag——默认关闭
     if not os.environ.get("SANDBOX_EGRESS_ENABLED"):
         return None
 
     if not skill_name:
         return None
 
-    # 解析 SKILL.md 路径
     skill_md_path = ""
     try:
         from src.kernel.config import resolve_official_skill_path
@@ -567,12 +440,11 @@ def load_skill_egress(skill_name: str, skill_id: int = 0,
 
     if not skill_md_path and skill_id:
         try:
-            from src.domains.mgmt.public import get_skill_path  # 跨域走 owner public
+            from src.domains.mgmt.public import get_skill_path
             skill_md_path = get_skill_path(skill_id) or ""
         except Exception:
             pass
 
-    # 3. 远端 worker 物化路径：cwd/.skills/{skill_name}/SKILL.md
     if not skill_md_path and cwd:
         _candidate = os.path.join(cwd, ".skills", skill_name, "SKILL.md")
         if os.path.isfile(_candidate):
@@ -582,7 +454,6 @@ def load_skill_egress(skill_name: str, skill_id: int = 0,
         log.warning(f"load_skill_egress: SKILL.md not found for '{skill_name}' (id={skill_id})")
         return None
 
-    # 读 SKILL.md
     try:
         with open(skill_md_path, encoding="utf-8") as f:
             content = f.read()
@@ -590,13 +461,11 @@ def load_skill_egress(skill_name: str, skill_id: int = 0,
         log.warning(f"load_skill_egress: read failed for {skill_md_path}: {e}")
         return None
 
-    # skill 目录（整包 digest 用）
     skill_dir = os.path.dirname(skill_md_path)
 
-    # 解析 frontmatter
     parts = content.split("---", 2)
     if len(parts) < 3:
-        return None  # 无 frontmatter
+        return None
 
     import yaml
     try:
@@ -610,14 +479,12 @@ def load_skill_egress(skill_name: str, skill_id: int = 0,
 
     raw_egress = fm.get("egress")
     if not isinstance(raw_egress, list):
-        return None  # 无 egress 声明
+        return None
 
-    # skill frontmatter 不允许声明 rate_limits（只能管理员/主控设置）
     if "rate_limits" in fm:
         log.warning(f"load_skill_egress: skill '{skill_name}' frontmatter contains rate_limits, rejecting")
         return None
 
-    # 调 PolicyEngine 审批
     engine = PolicyEngine()
     return engine.apply(
         skill_name=skill_name,

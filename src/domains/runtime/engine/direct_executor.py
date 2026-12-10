@@ -627,13 +627,6 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # 注入场景环境变量（scene_id / work_branch / custom_fields；direct 模式同样注入，保持与 worker 模式一致）
     # Issue #427：PR 订阅 direct 派发（evt 带 _pr_sub_scene_id）同样按订阅场景注入
     # Issue #5984：目标场景（TARGET_SCENE_ID/TARGET_SCENE）随 evt 字段注入，与入队路径同口径。
-    try:
-        from src.domains.runtime.engine.repogit import _read_scene_work_branch
-        _wb = _read_scene_work_branch(repo_key, issue_id)
-        if _wb:
-            env_extra["GRAPE_WORK_BRANCH"] = _wb
-    except Exception:
-        pass
     _inject_scene_env(env_extra, repo_key, issue_id, agent_type,
                       scene_id_override=evt.get("_pr_sub_scene_id", ""),
                       target_scene_id=str(evt.get("_pr_target_scene_id", "") or ""),
@@ -1477,10 +1470,13 @@ if (_delivery_ctx or _pr_num) else "",
     if (new_status == "completed" and agent_type == "coding"
             and not evt.get("_pr_sub_pr_number")):
         from src.domains.runtime.engine.delivery_verify import (
-            delivery_unverified_error_entry, is_delivery_unverified,
+            delivery_unverified_error_entry, is_a2a_entered, is_delivery_unverified,
             not_delivered_message, verify_coding_delivery_safe)
         # safe 入口：未命中清单直接放行；命中清单异常才 fail-closed（不误杀其他工作流）
-        _dv = verify_coding_delivery_safe(repo_key, issue_id, "coding", skill_name)
+        # Issue #6390：A2A 进入的 coding 任务同样走核实，无关联 PR 即零交付。
+        _dv = verify_coding_delivery_safe(
+            repo_key, issue_id, "coding", skill_name,
+            is_a2a_entered(evt.get("type")))
         if is_delivery_unverified(_dv):
             _dv_failed = True
             new_status = "failed"

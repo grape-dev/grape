@@ -19,15 +19,45 @@ log = logging.getLogger("devops-bot")
 
 # Threshold: trigger compaction when message count exceeds this
 COMPACTION_THRESHOLD = int(os.environ.get("GRAPE_COMPACTION_THRESHOLD", "200"))
+# Issue #6405：超长输入（>=64k tokens）即使消息条数不多也要截断/分片——条数阈值
+# 对「少数超长消息」失效，会让长上下文退化（seq=198232 的 JSON 退化样本
+# input≈71755 tokens）。CJK 1 字符 ≈ 1 token、ASCII 4 字符 ≈ 1 token 保守估算。
+INPUT_TOKEN_BUDGET = int(os.environ.get("GRAPE_COMPACTION_TOKEN_BUDGET", "65536"))
+_TOKEN_CHARS_PER_TOKEN = 4
 # Keep this many recent messages after compaction
 COMPACTION_KEEP_RECENT = int(os.environ.get("GRAPE_COMPACTION_KEEP_RECENT", "50"))
+# 超预算时保留的最近消息下限（低于此值不再裁剪，避免把最近上下文清空）。
+COMPACTION_MIN_RECENT = int(os.environ.get("GRAPE_COMPACTION_MIN_RECENT", "4"))
 # Summary placeholder inserted before recent messages
 _SUMMARY_MARKER = "[compacted-history]"
 
 
+def _estimate_text_tokens(text: str) -> int:
+    """保守估算单段文本的 token 数。
+
+    ASCII 按 4 字符 ≈ 1 token；非 ASCII（中文等 CJK）按 1 字符 ≈ 1 token。
+    只按字符数/4 会把以中文为主的长上下文低估数倍，导致 >=64k 的会话不触发截断。
+    """
+    if not text:
+        return 0
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    ascii_chars = len(text) - non_ascii
+    return non_ascii + ascii_chars // _TOKEN_CHARS_PER_TOKEN
+
+
+def estimate_tokens(messages: list[dict]) -> int:
+    """近似估算消息 token 数（CJK 1 字符/token，ASCII 4 字符/token）。"""
+    total = 0
+    for msg in messages or []:
+        data = msg.get("data", "") if isinstance(msg, dict) else msg
+        text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+        total += _estimate_text_tokens(text)
+    return total
+
+
 def should_compact(messages: list[dict]) -> bool:
-    """Check if message count exceeds compaction threshold."""
-    return len(messages) > COMPACTION_THRESHOLD
+    """触发压缩：消息条数超阈值 或 估算输入 token 超预算（>=64k）。"""
+    return len(messages) > COMPACTION_THRESHOLD or estimate_tokens(messages) >= INPUT_TOKEN_BUDGET
 
 
 def compact_messages(messages: list[dict]) -> list[dict]:
@@ -44,11 +74,18 @@ def compact_messages(messages: list[dict]) -> list[dict]:
     Returns:
         Compacted list: [summary_message, ...recent_messages]
     """
-    if len(messages) <= COMPACTION_THRESHOLD:
+    if not should_compact(messages):
         return messages
 
-    old_messages = messages[:-COMPACTION_KEEP_RECENT]
-    recent_messages = messages[-COMPACTION_KEEP_RECENT:]
+    keep = COMPACTION_KEEP_RECENT
+    # Issue #6405：条数未超阈值但 token 超预算时，进一步收缩保留窗口直到预算内
+    # （截断/分片），不低于最近消息下限，避免把执行尾部上下文清空。
+    while keep > COMPACTION_MIN_RECENT and estimate_tokens(messages[-keep:]) >= INPUT_TOKEN_BUDGET:
+        keep -= 1
+    keep = max(keep, min(COMPACTION_MIN_RECENT, len(messages)))
+
+    old_messages = messages[:-keep]
+    recent_messages = messages[-keep:]
 
     # Build structured summary
     type_counts: dict[str, int] = {}

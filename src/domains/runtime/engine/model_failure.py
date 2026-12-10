@@ -1,20 +1,3 @@
-"""公共池模型失败三分类与统一提示（Issue #6009）。
-
-背景：公共池 opencode 免费模型在 Chat 长任务中途失败时，前端统一收敛为
-「模型不响应」，用户与运维都无法区分是额度耗尽、上游模型超时还是流式连接
-中断。本模块把上游失败文本收敛为三个稳定类别，供：
-
-- ``transient_retry`` 复用同一分类参与重试决策（类别作为附加字段，不改变既有
-  ``error_class`` 语义）；
-- Chat 失败展示层生成可区分、可行动的专属提示；
-- 失败落一条固定签名 ``[MODEL_FAILURE]`` 的结构化日志，含会话 id、模型、
-  错误类别、上游响应码与耗时，可按反馈时段直接检索。
-
-设计约束：
-- 纯判定、无副作用（日志写入仅由 ``log_failure`` 显式触发）；
-- 未知形态回落 ``unknown`` 并保留原始摘要，不误报三类之一；
-- 额度类不自动重试；超时/网络属瞬时失败，可有限重试。
-"""
 from __future__ import annotations
 
 import re
@@ -24,10 +7,8 @@ CATEGORY_TIMEOUT = "upstream_timeout"
 CATEGORY_NETWORK = "stream_network"
 CATEGORY_UNKNOWN = "unknown"
 
-#: 可自动重试的瞬时类别（额度类不在内）。
 RETRYABLE_CATEGORIES = (CATEGORY_TIMEOUT, CATEGORY_NETWORK)
 
-#: 可被前端/日志稳定消费的错误码标签（避免只靠自然语言匹配）。
 CATEGORY_LABELS = {
     CATEGORY_QUOTA: "额度耗尽",
     CATEGORY_TIMEOUT: "上游模型超时",
@@ -35,10 +16,8 @@ CATEGORY_LABELS = {
     CATEGORY_UNKNOWN: "未知失败",
 }
 
-#: 结构化日志固定签名（Loki/值班可按该 tag + 时间段检索）。
 LOG_TAG = "[MODEL_FAILURE]"
 
-# 42901 / insufficient_quota / 额度用完 —— 与 transient_retry 原配额口径一致。
 _QUOTA_RE = re.compile(
     r"\b42901\b"
     r"|insufficient[\s_-]*quota"
@@ -47,7 +26,6 @@ _QUOTA_RE = re.compile(
     r"|(?:用完|耗尽|不足|已用尽)[\s\S]{0,12}(?:额度|配额)",
     re.I)
 
-# 上游模型超时：只认明确超时语义，避免把普通长任务描述误判为超时。
 _TIMEOUT_RE = re.compile(
     r"\btimed?\s*out\b"
     r"|\btimeout\b"
@@ -62,7 +40,6 @@ _TIMEOUT_RE = re.compile(
     r"|\b504\b",
     re.I)
 
-# 流式连接中断/网络异常：连接级或流级关键词。
 _NETWORK_RE = re.compile(
     r"connection\s*(?:reset|refused|closed|aborted|dropped|error|failure)"
     r"|econn(?:reset|refused|aborted|dropped)"
@@ -84,12 +61,10 @@ _NAMED_STATUS_RE = re.compile(r"\b(408|409|425|429|500|501|502|503|504|507|508|5
 
 
 def is_quota_error(text) -> bool:
-    """额度/配额耗尽判定（42901 / 额度用完 / insufficient_quota）。"""
     return bool(_QUOTA_RE.search(str(text or "")))
 
 
 def _extract_status(text: str) -> int | None:
-    """从上游错误文本提取响应码；42901 归一到 429。"""
     if is_quota_error(text) and re.search(r"\b42901\b", text or ""):
         return 429
     m = _HTTP_STATUS_RE.search(text or "")
@@ -108,11 +83,6 @@ def _extract_status(text: str) -> int | None:
 
 
 def classify_model_failure(error_text, exit_code=None, has_output: bool = True) -> dict:
-    """上游失败文本 → 三分类结果。
-
-    返回 ``{category, retryable, upstream_status, reason}``。
-    优先级：额度 > 超时 > 网络 > 未知。额度类文案即便同时含 retry/超时词也判额度。
-    """
     text = str(error_text or "").strip()
     status = _extract_status(text)
     if text and is_quota_error(text):
@@ -124,7 +94,6 @@ def classify_model_failure(error_text, exit_code=None, has_output: bool = True) 
     if text and _NETWORK_RE.search(text):
         return {"category": CATEGORY_NETWORK, "retryable": True,
                 "upstream_status": status, "reason": text[:300]}
-    # exit 0 但无可信产出 = 模型流静默中断，与网络断流同属可重试瞬时类。
     if exit_code == 0 and not has_output:
         return {"category": CATEGORY_NETWORK, "retryable": True,
                 "upstream_status": status,
@@ -155,10 +124,6 @@ def _status_text(status) -> str:
 def format_user_message(result: dict, *, attempts: int = 0, max_retries: int = 0,
                         elapsed_ms=None, model: str = "",
                         can_resume: bool = True) -> str:
-    """按三分类生成用户可读的专属提示（替换统一「模型不响应」）。
-
-    ``attempts > 0`` 表示服务端已自动重试过，提示中体现次数；额度类明确不重试。
-    """
     category = (result or {}).get("category") or CATEGORY_UNKNOWN
     status = (result or {}).get("upstream_status")
     reason = (result or {}).get("reason") or ""
@@ -190,7 +155,6 @@ def format_user_message(result: dict, *, attempts: int = 0, max_retries: int = 0
 def log_failure(result: dict, *, session_id: str = "", model: str = "",
                 elapsed_ms=None, attempts: int = 0, source: str = "",
                 log=None) -> None:
-    """写固定签名结构化失败日志（会话 id/模型/类别/上游响应码/耗时）。"""
     if log is None:
         try:
             from src.kernel.config import log as log  # noqa: F811 - 延迟导入避免循环

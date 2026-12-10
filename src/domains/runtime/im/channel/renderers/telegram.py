@@ -1,22 +1,3 @@
-"""Telegram CardRenderer：Card IR → 文本(HTML) + InlineKeyboardMarkup（Issue #1613 §3.4）。
-
-渲染契约（`channel/renderers/__init__.py` RenderedCard）：
-  payload = `{"text": ..., "reply_markup": {"inline_keyboard": [...]}, "parse_mode": "HTML"}`，
-  degraded 收集降级原因（由 egress 计 metrics）。
-
-映射（业务层零改动）：
-  - `title`   → 文本首行加粗 `<b>…</b>`；
-  - `text`    → 正文段落（HTML parse_mode）；
-  - `fields`  → `键：值` 行；
-  - `divider` → `──────────` 分隔行；
-  - `select` / `row_block` / `button` / `card.actions` → inline_keyboard 行；
-  - `page`    → 末行 `第 x/y 页`；`hint` → 末行提示。
-
-上限（Telegram 硬约束）：
-  - `callback_data` 1–64 字节 → 短码；超长走 `TelegramCardLedger` 的 `c:<cid>`；
-    仍放不下则按钮降级为「回复 `/cmd`」文本（计 `card_action_unsupported`）；
-  - 按钮总数 ≤25、每行 ≤8（与 Slack 对齐）；超出转文本。
-"""
 from __future__ import annotations
 
 from ..card import Action, Card, render_text
@@ -34,7 +15,6 @@ _DIVIDER = "──────────"
 
 
 class TelegramCardRenderer(CardRenderer):
-    """Card IR → Telegram 文本 + InlineKeyboardMarkup 载荷。"""
 
     def __init__(self, ledger: TelegramCardLedger | None = None) -> None:
         self._ledger = ledger if ledger is not None else default_ledger()
@@ -85,7 +65,6 @@ class TelegramCardRenderer(CardRenderer):
 
         text = "\n".join(line for line in lines if line).strip()
         if not text:
-            # 空卡片：降级为纯文本（egress 会按空载荷护栏计 failed，不静默发空消息）
             fallback = render_text(card)
             if fallback.strip():
                 text = format_html(fallback)
