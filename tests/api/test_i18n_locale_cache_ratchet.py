@@ -30,9 +30,9 @@ LOCALE_FINGERPRINT = '4587dc9d8d083302'
 # 2026-12-08：#5486 followup 同款抬档（162→163 / 20261208-6→-7 / 124→125×2）。
 CACHE_VER = {
     'index.html': ('176', '53'),
-    'admin.html': ('20261208-18', '20261114-23'),
-    'register.html': ('136', '45'),
-    'forgot.html': ('136', '45'),
+    'admin.html': ('20261208-19', '20261114-23'),
+    'register.html': ('137', '45'),
+    'forgot.html': ('137', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
