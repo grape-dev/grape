@@ -58,7 +58,7 @@ FROZEN = {
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'repos-view.js': '85',
+        'repos-view.js': '86',
         'runtimes-view.js': '120',
         'sandbox-view.js': '20',
         'scene-market.js': '71',
