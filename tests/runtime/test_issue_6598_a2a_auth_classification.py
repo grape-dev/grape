@@ -7,6 +7,7 @@
   `action=stop_task_no_recovery` / `retryable=false` / `reason_code=token_revoked_task_finished`，
   `error_code` 与 HTTP 状态保持 `invalid_token` / 403；
 - 跨仓 `tk_`（即便它自己的任务已终态）→ 仍是不可区分的 `invalid_token`；
+- 同仓 `tk_` 过期但任务未终态 → 仍是 `invalid_token`（无停机语义）；
 - 有效 bot token → 两端点行为零变化。
 
 bot token 取自凭据存储（加密形态），此处替换取值为测试常量——被测分支是分类与信封，
@@ -141,6 +142,26 @@ def test_terminal_task_token_stops_polling_on_status(client):
     assert data["retryable"] is False
     assert data["reason_code"] == "token_revoked_task_finished"
     assert data["error_code"] == "invalid_token"
+
+
+def test_expired_token_of_live_task_stays_invalid_token(client):
+    """同仓 token 过期但任务未终态 → 仍是无停机语义的 invalid_token。
+
+    停机信号只由「任务终态」给定；把过期本身也升级成 stop_task_no_recovery 会让
+    任务进行中的调用方误停，比空转更难恢复。
+    """
+    _seed_task("t_6598live", "running")
+    token = _expired_session_token("t_6598live")
+    handoff = client.post("/api/a2a", json=_handoff_body(), headers=_auth(token))
+    status = client.get("/api/a2a/status",
+                        params={"repository": REPO, "issue": ISSUE}, headers=_auth(token))
+    for r in (handoff, status):
+        assert r.status_code == 403, r.text
+        data = r.json()
+        assert data["reason_code"] == "invalid_token", data
+        assert "auth_code" not in data, data
+        assert "action" not in data, data
+        assert "TOKEN_REVOKED_OR_TASK_FINISHED" not in r.text, r.text
 
 
 def test_foreign_repo_token_stays_indistinguishable(client):
