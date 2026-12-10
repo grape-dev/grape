@@ -56,6 +56,9 @@ grape --version      # 确认版本（≥0.3.2）
 | `grape git-repo pulls files --owner {owner} --repo {repo} --number {pn} --json-out` | PR 变更文件列表与 diff（审查定位） |
 | `grape git-repo pulls comments list --owner {owner} --repo {repo} --number {pn} --json-out` | PR 已有行内评论（上次问题修复核对） |
 | `grape git-repo commits --owner {owner} --repo {repo} --per_page 20 --json-out` | 提交记录（变更范围核对） |
+| `grape git-repo commits --owner {owner} --repo {repo} --sha "feat/issue-{n}" --per_page 20 --json-out` | 提交记录（变更范围核对；--sha 按 PR 分支/head、tag 或 commit sha 过滤；缺省=默认分支） |
+
+> ⚠️ commits 的 ref 过滤用 `--sha <ref>`；`--ref` 仅适用于 contents/tree，误用于 commits 会报 No such option '--ref'。
 
 ### 3.4 PR 评论写操作
 

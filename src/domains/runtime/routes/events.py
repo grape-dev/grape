@@ -2023,22 +2023,44 @@ def _redispatch_prompt_from_event(evt: dict, old: dict) -> tuple[str, str]:
         _repository = _frk(_repo_key) or _repo_key
     except Exception:
         _repository = _repo_key
+    _agent_type = old.get("agent_type") or evt.get("agent_type") or ""
+    _skill = old.get("skill") or ""
+    _issue_id = evt.get("issue_id") or old.get("issue_id") or ""
+    # Issue #5999：soul-only 任务原任务无 skill，不得回退 agent_type 当技能；Soul 正文
+    # 从事件或场景节点补齐，重建 prompt 时透传。
+    _soul = str(evt.get("_soul") or "").strip()
+    _soul_name = str(evt.get("_soul_name") or "").strip()
+    if not _soul:
+        _scene_id, _scene_uid = "", 0
+        try:
+            from src.api.session_store import get_issue_scene
+            _scene_id, _scene_uid = get_issue_scene(_repo_key, _issue_id)
+        except Exception:
+            pass
+        _soul, _scene_soul_name = _resolve_scene_soul_binding(
+            _repo_key, _agent_type, _issue_id,
+            scene_id=_scene_id, user_id=_scene_uid)
+        if not _soul_name:
+            _soul_name = _scene_soul_name
     _rebuilt_evt = {
         "type": evt.get("event_type") or "a2a_event",
         "repository": _repository,
         "source": evt.get("source") or "a2a",
-        "issue_id": evt.get("issue_id") or old.get("issue_id") or "",
+        "issue_id": _issue_id,
         "repo_key": _repo_key,
         "_a2a_context": _ctx,
         "payload": payload,
     }
-    _agent_type = old.get("agent_type") or evt.get("agent_type") or ""
-    _skill = old.get("skill") or _agent_type
+    if _soul:
+        _rebuilt_evt["_soul"] = _soul
+        _rebuilt_evt["_soul_name"] = _soul_name
+    _skill_arg = _skill or ("" if _soul else _agent_type)
     try:
         from src.kernel.prompt_builder import build_devops_agent_prompt
         _prompt = build_devops_agent_prompt(
-            _rebuilt_evt, [], "", [_skill] if _skill else [],
-            runtime_id=old.get("runtime_id") or 0, agent_type=_agent_type)
+            _rebuilt_evt, [], "", [_skill_arg] if _skill_arg else [],
+            runtime_id=old.get("runtime_id") or 0, agent_type=_agent_type,
+            soul=_soul, soul_name=_soul_name)
     except Exception as _be:
         return "", f"prompt_build_error:{type(_be).__name__}"
     _prompt = (_prompt or "").strip()
@@ -2130,12 +2152,47 @@ def _resolve_scene_skill_binding(repo_key: str, agent_type: str, issue_id: str,
         return "", 0, scene_id, scene_uid
 
 
-def _rebuild_refreshed_prompt(evt: dict, old: dict, skill: str, skill_id: int) -> str:
+def _resolve_scene_soul_binding(repo_key: str, agent_type: str, issue_id: str,
+                                scene_id: str = "", user_id: int = 0):
+    """读取场景节点当前的 Soul 正文与展示名（Issue #5999 终态重建/重派透传）。
+
+    与首次派发同源 ``resolve_soul_from_pipeline_pair``；无场景 / 节点无 Soul →
+    ``("", "")``，此时调用方不得把 agent_type 当技能名物化。
+
+    personal（scope='user'）场景的节点必须带归属 user_id 才能被 ``get_node_by_tag``
+    命中；缺省会落到 repo/default 节点而取不到个人场景的 Soul。
+    """
+    if not scene_id:
+        try:
+            from src.api.session_store import get_issue_scene
+            scene_id, user_id = get_issue_scene(repo_key, issue_id)
+        except Exception as e:
+            log.warning(f"[redispatch] soul binding: scene lookup failed "
+                        f"for {repo_key}#{issue_id}: {e}")
+            return "", ""
+    if not scene_id:
+        return "", ""
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import (
+            resolve_soul_from_pipeline_pair)
+        return resolve_soul_from_pipeline_pair(
+            repo_key, agent_type, scene_id=scene_id, user_id=user_id)
+    except Exception as e:
+        log.warning(f"[redispatch] soul binding: scene={scene_id} soul read "
+                    f"failed: {e}")
+        return "", ""
+
+
+def _rebuild_refreshed_prompt(evt: dict, old: dict, skill: str, skill_id: int,
+                              soul: str = "", soul_name: str = "") -> str:
     """按刷新后的 skill 重建任务 prompt（Issue #5207）。
 
     prompt 内嵌 skill 名与路径占位，只改任务 skill 列会导致「绑定新技能但 prompt
     仍写旧技能」的双源漂移，因此 refresh_binding=true 时一并重建。构建失败时返回
     空串，由调用方保留原 prompt（不阻断重派）。
+
+    soul/soul_name 透传场景节点的 Soul 绑定（Issue #5999）：同节点同时配置 skill 与
+    soul 时，Soul 作为追加段一并写入 prompt，避免刷新重建时丢 Soul。
     """
     import json as _json_rp
     try:
@@ -2152,10 +2209,17 @@ def _rebuild_refreshed_prompt(evt: dict, old: dict, skill: str, skill_id: int) -
         _evt["issue_id"] = old.get("issue_id") or _evt.get("issue_id") or ""
         _evt["_skill_path"] = skill
         _evt["_skill_id"] = skill_id
+        soul = str(soul or "").strip()
+        soul_name = str(soul_name or "").strip()
+        if soul:
+            _evt["_soul"] = soul
+            _evt["_soul_name"] = soul_name
+        _skills_arg = ([skill] if skill
+                       else ([] if soul else [old.get("agent_type") or ""]))
         return build_devops_agent_prompt(
-            _evt, [], "", [skill] if skill else [old.get("agent_type") or ""],
+            _evt, [], "", _skills_arg,
             skill_path=skill, runtime_id=int(old.get("runtime_id") or 0),
-            agent_type=old.get("agent_type") or "") or ""
+            agent_type=old.get("agent_type") or "", soul=soul, soul_name=soul_name) or ""
     except Exception as e:
         log.warning(f"[redispatch] refresh binding: prompt rebuild failed "
                     f"(keep original prompt): {e}")
@@ -2214,7 +2278,11 @@ def _refresh_task_binding(old: dict, evt: dict, refresh_binding: bool):
     updated["skill"] = skill
     updated["skill_id"] = skill_id
     updated["skill_allow_user"] = 0
-    _prompt = _rebuild_refreshed_prompt(evt, old, skill, skill_id)
+    _soul, _soul_name = _resolve_scene_soul_binding(repo_key, agent_type, issue_id,
+                                                    scene_id=scene_id,
+                                                    user_id=_scene_uid)
+    _prompt = _rebuild_refreshed_prompt(evt, old, skill, skill_id,
+                                        soul=_soul, soul_name=_soul_name)
     if _prompt:
         updated["prompt"] = _prompt
     info.update({

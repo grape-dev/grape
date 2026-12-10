@@ -1,5 +1,5 @@
 """事件处理管道：归一化 → 路由 → 存储 → Agent 执行"""
-import json, os, re, time, uuid, threading
+import hashlib, json, os, re, time, uuid, threading
 from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR
@@ -671,7 +671,10 @@ def _fail_scene_all_offline(seq: int, scene_id: str, agent_type: str, context: s
     _fail_event(seq, _reason)
 
 def _scene_qa_skill(repo_key: str, scene_id: str, matches: list) -> str:
-    """取指定场景 QA 节点的 skill：优先从订阅匹配列表取，查不到再读场景节点表。"""
+    """取指定场景 QA 节点的 skill（或 Soul 伪键）：优先从订阅匹配列表取，查不到再读场景节点表。
+
+    Issue #5999：soul-only QA 节点用 `soul:<sha1前8位>` 伪键参与同 skill 去重/排除。
+    """
     for m in matches:
         if m[0] == scene_id and m[1]:
             return m[1]
@@ -685,7 +688,7 @@ def _scene_qa_skill(repo_key: str, scene_id: str, matches: list) -> str:
             nodes = _json.loads(_nodes_json or "[]")
             qa_node = next((n for n in nodes if n.get("tag") == "qa" and n.get("enabled", True)), None)
             if qa_node:
-                return qa_node.get("skill", "") or ""
+                return qa_node.get("skill", "") or _node_soul_key(qa_node)
     except Exception as e:  # noqa: BLE001 - qa 节点查询失败按无节点处理
         log.debug(f"pipeline: scene qa node lookup failed repo={repo_key} scene={scene_id}: {e}")
     return ""
@@ -977,13 +980,19 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
                 continue
             nodes = json.loads(nodes_json or "[]")
             qa_node = next((n for n in nodes if n.get("tag") == "qa" and n.get("enabled", True)), None)
-            if not qa_node or not qa_node.get("skill"):
+            # Issue #5999：QA 节点 skill 或 soul 至少其一即可参与 PR 订阅匹配；
+            # soul-only 用稳定伪键（不同 Soul 不合并、同一 Soul 去重），禁止静默跳过。
+            _qa_skill = (str(qa_node.get("skill") or "").strip()
+                         if qa_node else "")
+            if not _qa_skill:
+                _qa_skill = _node_soul_key(qa_node) if qa_node else ""
+            if not qa_node or not _qa_skill:
                 continue
             sre_node = next((n for n in nodes if n.get("tag") == "sre" and n.get("enabled", True)), None)
             sre_skill = sre_node.get("skill", "") if sre_node else ""
             sre_engine_ids = sre_node.get("engine_runtime_ids", []) if sre_node else []
             matches.append((
-                scene_id, qa_node["skill"], qa_node.get("engine_runtime_ids", []),
+                scene_id, _qa_skill, qa_node.get("engine_runtime_ids", []),
                 sre_skill, sre_engine_ids
             ))
         return matches
@@ -1346,6 +1355,68 @@ def resolve_skill_from_pipeline(repo_key: str, agent_type: str, scene_id: str = 
     return ""
 
 
+def resolve_soul_name_from_pipeline(repo_key: str, agent_type: str, scene_id: str = "",
+                                    user_id: int = 0) -> str:
+    """Issue #5999：读取场景节点 Soul 展示名（缺省回落节点 tag/agent_type）。"""
+    try:
+        from src.api.pipeline_config import get_node_by_tag
+        if not scene_id:
+            return ""
+        node = get_node_by_tag(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
+        if isinstance(node, dict):
+            raw = node.get("soul_name")
+            name = str(raw).strip() if isinstance(raw, str) else ""
+            return name or str(node.get("tag") or node.get("id") or "").strip()
+    except Exception as e:
+        log.warning(f"resolve_soul_name_from_pipeline failed: {e}")
+    return ""
+
+
+def resolve_soul_from_pipeline_pair(repo_key: str, agent_type: str, scene_id: str = "",
+                                    user_id: int = 0) -> tuple:
+    """Issue #5999：一次节点读取同时返回 Soul 正文与展示名，避免成对查询重复 DB 往返。
+
+    返回 ``(soul, soul_name)``；scene 为空 / 节点无 Soul → ``("", "")``。
+    与 ``resolve_soul_name_from_pipeline`` 同口径：soul 为 trim 后正文，name 缺省回落 tag/id。
+    """
+    try:
+        from src.api.pipeline_config import get_node_by_tag
+        if not scene_id:
+            return "", ""
+        node = get_node_by_tag(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
+        if not isinstance(node, dict):
+            return "", ""
+        raw = node.get("soul")
+        soul = str(raw).strip() if isinstance(raw, str) else ""
+        if not soul:
+            return "", ""
+        raw_name = node.get("soul_name")
+        name = str(raw_name).strip() if isinstance(raw_name, str) else ""
+        return soul, name or str(node.get("tag") or node.get("id") or "").strip()
+    except Exception as e:
+        log.warning(f"resolve_soul_from_pipeline_pair failed: {e}")
+        return "", ""
+
+
+def soul_pseudo_key(soul: str) -> str:
+    """Issue #5999：Soul 去重稳定伪键 `soul:<sha1(正文) 前 8 位>`。
+
+    不同 Soul 不同键（不得误合并），同一 Soul 重复订阅仍可去重。
+    """
+    body = str(soul or "").strip()
+    if not body:
+        return ""
+    return "soul:" + hashlib.sha1(body.encode("utf-8")).hexdigest()[:8]
+
+
+def _node_soul_key(node) -> str:
+    """节点 Soul 伪键（非 soul 节点返回空串）。"""
+    if not isinstance(node, dict):
+        return ""
+    raw = node.get("soul")
+    return soul_pseudo_key(raw if isinstance(raw, str) else "")
+
+
 
 def resolve_scene_node_skill_id(repo_key: str, agent_type: str,
                                 scene_id: str = "", user_id: int = 0) -> int:
@@ -1565,6 +1636,11 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
+# Issue #5999：direct 快照同样带 soul-only 标记（接管/重派按快照恢复 env 时，
+        # worker 物化侧据此跳过技能物化与 agent_type 回退）。
+        if str(evt.get("_soul") or "").strip() and not str(skill_name or "").strip():
+            _snapshot_env["GRAPE_SOUL_NODE"] = "1"
+            _snapshot_env["GRAPE_SOUL_HASH"] = soul_pseudo_key(evt.get("_soul") or "")
         # Issue #6299：快照带任务 id，worker/executor 契约告警可按 task_id 回溯。
         _snapshot_env["GRAPE_TASK_ID"] = task_id
     except Exception as _env_e:  # noqa: BLE001 - 组装失败仍建任务（快照降级为空，不阻断派发）
@@ -1726,12 +1802,28 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
     prompt = ""
     try:
         from src.kernel.prompt_builder import build_devops_agent_prompt
+        # Issue #5999：重派/失败快照同样需要 Soul（快照可能由 soul-only 任务产出）。
+        if skill_name and str(skill_name).startswith("soul:"):
+            skill_name = ""
+        _soul_text = str(evt.get("_soul") or "").strip()
+        _soul_name = str(evt.get("_soul_name") or "").strip()
+        _soul_scene = (evt.get("_pr_sub_scene_id") or evt.get("scene_id")
+                       or evt.get("_scene_id") or "")
+        if _soul_scene and not _soul_text:
+            _soul_text, _pair_name = resolve_soul_from_pipeline_pair(
+                repo_key, agent_type, scene_id=_soul_scene)
+            if _soul_text:
+                _soul_name = _pair_name
         evt["repo_key"] = repo_key
         evt["issue_id"] = issue_id
         evt["_skill_path"] = skill_path
         evt["_skill_id"] = skill_id
-        prompt = build_devops_agent_prompt(evt, [], "", [skill_name] if skill_name else [agent_type],
-                              skill_path=skill_path, runtime_id=runtime_id, agent_type=agent_type)
+        _skills_arg = ([skill_name] if skill_name
+                       else ([] if _soul_text else [agent_type]))
+        prompt = build_devops_agent_prompt(
+            evt, [], "", _skills_arg,
+            skill_path=skill_path, runtime_id=runtime_id, agent_type=agent_type,
+            soul=_soul_text, soul_name=_soul_name)
     except Exception as e:
         log.warning(f"create_failed_task: prompt build failed: {e}")
 
@@ -3565,11 +3657,14 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
 
         nodes = json.loads(row[1] or "[]")
         qa_node = next((n for n in nodes if n.get("tag") == "qa" and n.get("enabled", True)), None)
-        if not qa_node or not qa_node.get("skill"):
-            log.warning(f"Pipeline: PR subscription redispatch: no QA node in scene={scene_id}")
+        # Issue #5999：soul-only QA 节点同样可重派（skill 为空时用 Soul 伪键）。
+        qa_skill = (str(qa_node.get("skill") or "").strip() if qa_node else "")
+        if not qa_skill:
+            qa_skill = _node_soul_key(qa_node) if qa_node else ""
+        if not qa_node or not qa_skill:
+            log.warning(f"Pipeline: PR subscription redispatch: no configured QA node in scene={scene_id}")
             return False
 
-        qa_skill = qa_node["skill"]
         qa_engine_ids = qa_node.get("engine_runtime_ids", [])
 
         # 提取 PR 号
@@ -5347,35 +5442,55 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         _issue_scene_uid = _scene_user_id(repo_key, _early_issue_id, actor,
                                           scene_id=_issue_scene)
     log.info(f"Pipeline: scene resolved -> scene_id={_issue_scene} uid={_issue_scene_uid} issue={_early_issue_id or '(none)'}")
+    _soul_text = ""
+    _soul_name = ""
     # PR 订阅场景：直接从场景 nodes 取 skill，不走 agent_session / issue_scene
     _is_pr_sub = bool(evt.get("_pr_sub_scene_id"))
     if _is_pr_sub:
-        skill_name = evt["_pr_sub_skill"]
-        skill_id = 0
-        skill_path = skill_name
+        _sub_skill = str(evt.get("_pr_sub_skill") or "")
         _issue_scene = evt["_pr_sub_scene_id"]
-        # Issue #979: 节点 skill_id 权威优先；同时补传 user_id（此前 PR 订阅
-        # 只传 repo_key，个人同名技能被静默跳过落到 official）
-        _sub_sid = resolve_scene_node_skill_id(repo_key, "qa", scene_id=_issue_scene,
-                                               user_id=_issue_scene_uid)
-        try:
-            from src.domains.mgmt.public import resolve_skill_dispatch
-            _res = resolve_skill_dispatch(skill_name, _sub_sid, repo_key=repo_key,
-                                          user_id=_issue_scene_uid,
-                                          scene_id=_issue_scene, node_tag="qa",
-                                          agent_type="qa", allow_user=False)
-            skill_id = _res["skill_id"]
-            if _res.get("skill_name"):
-                skill_name = _res["skill_name"]
-            if _res.get("skill_path"):
-                skill_path = _res["skill_path"]
-            if isinstance(evt.get("payload"), dict):
-                # Issue #3789：降级来源可观测（skill_id 权威 / name_degraded）
-                evt["payload"]["skill_source"] = _res.get("skill_source") or ""
-        except Exception as _se979:
-            log.warning(f"Pipeline (PR-sub): skill dispatch resolve failed: {_se979}")
+        skill_id = 0
+        if _sub_skill.startswith("soul:"):
+            # Issue #5999：soul-only QA 节点（匹配时用伪键参与去重），入队前还原正文，
+            # skill 保持空串——不得把伪键/agent_type 当技能名物化。
+            skill_name = ""
+            skill_path = ""
+            _soul_text, _soul_name = resolve_soul_from_pipeline_pair(
+                repo_key, "qa", scene_id=_issue_scene, user_id=_issue_scene_uid)
+        else:
+            skill_name = _sub_skill
+            skill_path = skill_name
+            # Issue #979: 节点 skill_id 权威优先；同时补传 user_id（此前 PR 订阅
+            # 只传 repo_key，个人同名技能被静默跳过落到 official）
+            _sub_sid = resolve_scene_node_skill_id(repo_key, "qa", scene_id=_issue_scene,
+                                                   user_id=_issue_scene_uid)
+            try:
+                from src.domains.mgmt.public import resolve_skill_dispatch
+                _res = resolve_skill_dispatch(skill_name, _sub_sid, repo_key=repo_key,
+                                              user_id=_issue_scene_uid,
+                                              scene_id=_issue_scene, node_tag="qa",
+                                              agent_type="qa", allow_user=False)
+                skill_id = _res["skill_id"]
+                if _res.get("skill_name"):
+                    skill_name = _res["skill_name"]
+                if _res.get("skill_path"):
+                    skill_path = _res["skill_path"]
+                if isinstance(evt.get("payload"), dict):
+                    # Issue #3789：降级来源可观测（skill_id 权威 / name_degraded）
+                    evt["payload"]["skill_source"] = _res.get("skill_source") or ""
+            except Exception as _se979:
+                log.warning(f"Pipeline (PR-sub): skill dispatch resolve failed: {_se979}")
+            # 历史脏数据/手工 API：节点同时有 skill 与 soul → skill 为主、soul 追加。
+            if skill_name:
+                _soul_text, _pair_name = resolve_soul_from_pipeline_pair(
+                    repo_key, "qa", scene_id=_issue_scene, user_id=_issue_scene_uid)
+                if _soul_text:
+                    _soul_name = _pair_name
+                    log.warning(f"scene_node_dual_binding agent=qa scene={_issue_scene} "
+                                f"skill={skill_name}: skill is primary, soul appended")
         backend = ""  # PR 订阅不走 agent_session，backend 置空让 pick_engine 自动选
-        log.info(f"Pipeline (PR-sub): skill from scene nodes: {skill_name} sid={skill_id} (scene={_issue_scene})")
+        log.info(f"Pipeline (PR-sub): skill from scene nodes: {skill_name} sid={skill_id} "
+                 f"soul={'yes' if _soul_text else 'no'} (scene={_issue_scene})")
     # Issue 级场景优先：scene 非 default 时，用 issue scene 的 skill 覆盖 session 的 skill
     # 智能推荐模式：跳过 skill 解析（场景未知，prompt 不用 skill）
     if _is_scene_recommend:
@@ -5389,6 +5504,20 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         _pipe_skill = resolve_skill_from_pipeline(repo_key, agent_type, scene_id=_issue_scene, user_id=_issue_scene_uid)
         if _pipe_skill:
             skill_name = _pipe_skill
+        else:
+            # Issue #5999 修复（2026-12-10，用户口径「有 soul 即无 skill」）：
+            # soul-only 节点（节点 skill 空、soul 非空）必须清空会话默认技能——
+            # 会话表 skill 是旧的 agent 配置，不清掉会让 Skill 段照注入，
+            # 与场景节点的单选语义冲突（scene_node_dual_binding 误报）。
+            # QA BLOCKED-1 修复：模块内只有 pair 版本（返回 (text, name)），单值调用会 F821/NameError
+            _node_soul_raw = resolve_soul_from_pipeline_pair(
+                repo_key, agent_type, scene_id=_issue_scene, user_id=_issue_scene_uid)[0]
+            if _node_soul_raw:
+                skill_name = ""
+                skill_id = 0
+                skill_path = ""
+                log.info(f"Pipeline (plugin): soul-only node, clear session skill "
+                         f"(agent={agent_type} scene={_issue_scene})")
             # 同步更新 skill_id 和 skill_path，否则执行时仍用旧 skill_id 查到旧 skill
             # Issue #979: 节点 skill_id 权威优先（三档同名锁定用户选择的档位），
             # 无 id/失效 → 名字降级（repo→official，Issue #3789）+ warning
@@ -5409,9 +5538,26 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 skill_path = _pipe_skill
                 skill_id = 0
             log.info(f"Pipeline (plugin): issue scene skill override: {agent_type}={_pipe_skill} sid={skill_id} (scene={_issue_scene})")
+    # Issue #5999：非 PR 订阅路径解析节点 Soul（soul-only 或 skill+soul 追加）。
+    if _issue_scene and not _is_scene_recommend and not _soul_text:
+        _soul_text, _pair_name = resolve_soul_from_pipeline_pair(
+            repo_key, agent_type, scene_id=_issue_scene, user_id=_issue_scene_uid)
+        if _soul_text:
+            _soul_name = _pair_name
+            if skill_name:
+                log.warning(f"scene_node_dual_binding agent={agent_type} scene={_issue_scene} "
+                            f"skill={skill_name}: skill is primary, soul appended")
+    if _soul_text:
+        evt["_soul"] = _soul_text
+        evt["_soul_name"] = _soul_name
     if not backend or not skill_name:
         if _is_pr_sub:
-            pass  # PR 订阅已设好 skill，跳过 fallback
+            pass  # PR 订阅已设好 skill / soul，跳过 fallback
+        elif _soul_text:
+            # Issue #5999：soul-only 节点——无技能也要正常派发，禁止走 no_skill_config 跳过。
+            backend = ""
+            log.info(f"Pipeline (plugin): soul-only node, skip skill fallback "
+                     f"(agent={agent_type} scene={_issue_scene})")
         elif _is_scene_recommend:
             skill_name = ""
             backend = ""
@@ -7841,6 +7987,32 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     payload，供事件中心按字段筛选。`scene_id` 为可选显式场景（A2A/事件驱动 evt
     可能不带 scene_id 键），用于 payload 回填时补齐事件中心筛选维度。
     """
+    # Issue #5999：Soul 解析与归一（集中入口，PR 订阅 soul-only 的伪键也在此还原为正文）。
+    # - PR 订阅匹配用 `soul:<sha1前8位>` 伪键参与同 skill 去重/排除；
+    # - 到入队侧必须还原成正文并清空 skill_name（skill 为空即 soul-only，不把 agent_type 当技能）。
+    _soul_text = str(evt.get("_soul") or "").strip()
+    _soul_name = str(evt.get("_soul_name") or "").strip()
+    if skill_name and str(skill_name).startswith("soul:"):
+        skill_name = ""
+    _soul_scene = (evt.get("_pr_sub_scene_id") or scene_id
+                   or evt.get("scene_id") or evt.get("_scene_id") or "")
+    if _soul_scene and not _soul_text:
+        _soul_text, _pair_name = resolve_soul_from_pipeline_pair(
+            repo_key, agent_type, scene_id=_soul_scene, user_id=user_id)
+        if not _soul_name:
+            _soul_name = _pair_name
+    elif _soul_scene and _soul_text and not _soul_name:
+        _soul_name = resolve_soul_name_from_pipeline(
+            repo_key, agent_type, scene_id=_soul_scene, user_id=user_id)
+    if _soul_text:
+        evt["_soul"] = _soul_text
+        evt["_soul_name"] = _soul_name
+        if skill_name:
+            # Issue #5999：历史脏数据/手工 API 同时给了 skill 与 soul → skill 为主路径，
+            # soul 作为追加段；记一条警告，不阻断派发。
+            log.warning(f"scene_node_dual_binding agent={agent_type} scene={_soul_scene} "
+                        f"skill={skill_name}: skill is primary, soul appended")
+
     # 智能推荐任务：交棒由平台在任务结束后补建 a2a_event（_redispatch_vod_after_recommend），
     # agent 本身没有交接动作。把标记回填到派发事件 payload，handoff guard 据此跳过交接义务，
     # 避免「流结束瞬间事件还没落库」造成的必然误报（课题：智能推荐任务误报未交接）。
@@ -8102,8 +8274,13 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             prompt = build_scene_recommender_prompt(evt, repo_key)
         else:
             from src.kernel.prompt_builder import build_devops_agent_prompt
-            prompt = build_devops_agent_prompt(evt, [], "", [skill_name] if skill_name else [agent_type],
-                                  skill_path=skill_path, runtime_id=runtime_id, agent_type=agent_type)
+            # Issue #5999：soul-only 不把 agent_type 当技能名传入，也不产出 Skill 段。
+            _skills_arg = ([skill_name] if skill_name
+                           else ([] if _soul_text else [agent_type]))
+            prompt = build_devops_agent_prompt(
+                evt, [], "", _skills_arg,
+                skill_path=skill_path, runtime_id=runtime_id, agent_type=agent_type,
+                soul=_soul_text, soul_name=_soul_name)
     except Exception as e:
         # Issue #6204：入队失败日志必须可定位——补 repo_key / issue_id / seq /
         # event_type / agent_type 与 KeyError 的缺失键名。此前只有裸异常文本
@@ -8209,6 +8386,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     _inject_bot_agent_env(env_extra, repo_key, agent_type)
     _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
     _inject_task_python_env(env_extra, agent_type)
+    # Issue #5999：soul-only 任务标记（worker/direct 物化侧据此显式跳过技能物化与
+    # #617 agent_type 回退）；task.skill 保持空串。短哈希仅作任务侧留痕（不建表）。
+    if _soul_text and not skill_name:
+        env_extra["GRAPE_SOUL_NODE"] = "1"
+        env_extra["GRAPE_SOUL_HASH"] = soul_pseudo_key(_soul_text)
 
     # 方案 D 防御：有关联 Issue 时，Issue 级会话指针不得指向其他 Issue 的 workdir（防 cwd/session 错位回归）
     try:
@@ -8841,6 +9023,31 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
     #    Issue #564：原子物化（tmp+rename）+ 完整性校验（SKILL.md+references 按定义清单）
     #    + 官方技能包回退 + 降级标注（evt._skill_materialize / prompt 降级说明），不静默空注入。
     skill_dir = os.path.join(ws, ".skills")
+    # Issue #6523：soul-only 任务物化职责 CLI 命令卡并追加一行指针；skill 节点
+    # 自带 references、老场景无 Soul，均不进入本分支，保持既有行为逐字节不变。
+    from src.domains.runtime.engine.skill_materialize import (
+        SKILL_CONSISTENCY_KEY,
+        cli_reference_pointer_line,
+        is_soul_only_task,
+        materialize_cli_reference_card,
+        verify_skill_execution_consistency,
+    )
+    if is_soul_only_task(skill_name, evt=evt):
+        try:
+            _card = materialize_cli_reference_card(skill_dir, agent_type)
+            if _card.get("status") == "ok":
+                prompt += cli_reference_pointer_line(_card["path"])
+            else:
+                log.warning(
+                    f"cli_reference_card_missing agent_type={agent_type or '-'} "
+                    f"status={_card.get('status')} detail={_card.get('detail')}")
+            prompt = prompt.replace("{{SKILL_DIR}}", skill_dir)
+            # 绑定技能为空：无技能可跑偏，仅落 unbound 结论供执行前门禁消费。
+            evt[SKILL_CONSISTENCY_KEY] = verify_skill_execution_consistency(
+                "", skill_dir)
+        except Exception as e:
+            log.warning(f"soul-only cli reference materialize failed: {e}")
+        return prompt
     try:
         # Issue #1635：记录主渠道技能来源（skill_id/scope），供漂移校验惰性取值。
         # 基线物化链路不带来源 meta（#1635 能力缺口），此处为「基线行为保留 + 我方
@@ -9011,6 +9218,12 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                                          _mat.get("detail", ""), stage="direct")
             else:
                 log.info(f"direct skill materialize {skill_name}: ok")
+        elif str(evt.get("_soul") or "").strip():
+            # Issue #5999：soul-only 节点显式跳过技能物化，且不触发 #617 agent_type 回退
+            # （agent_type_fallback 仅在 `if skill_name:` 分支内安装）。
+            log.info(f"soul_node_skip_materialize agent={agent_type} "
+                     f"scene={evt.get('_pr_sub_scene_id') or evt.get('scene_id') or '-'} "
+                     f"reason=node has soul but no skill")
         prompt = prompt.replace("{{SKILL_DIR}}", skill_dir)
         # Issue #887：direct 端执行前一致性校验（fail-fast 判定落 evt，_execute_agent
         # 拒绝派发引擎）+ 来源标注（agent_logs）。绑定未物化且本地缓存存在其它技能 →

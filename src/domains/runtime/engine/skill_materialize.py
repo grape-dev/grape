@@ -276,6 +276,94 @@ def write_skill_fallback(skills_root: str, skill_name: str,
             f"stage={stage}: {e}")
         return False
 
+# Issue #6523：职责 CLI 命令卡。仅 soul-only 任务物化——skill 节点自带
+# references/grape-cli-reference.md，重复注入只会无端扩大上下文。
+CLI_REFERENCE_DIRNAME = "_cli-reference"
+CLI_REFERENCE_ROLES = frozenset(("vod", "issue", "coding", "qa", "sre", "chat"))
+
+def is_soul_only_task(skill_name: str, env: dict | None = None,
+                      evt: dict | None = None) -> bool:
+    """判定任务是否 soul-only：skill 为空且带 Soul 标记。
+
+    标记来源二选一：worker 侧 env ``GRAPE_SOUL_NODE=1``（#5999 快照下发），
+    direct 侧 evt ``_soul`` 正文（#5999 派发写入）。两者皆无 → 老场景/技能节点。
+    """
+    if str(skill_name or "").strip():
+        return False
+    if str((env or {}).get("GRAPE_SOUL_NODE") or "") == "1":
+        return True
+    if str((evt or {}).get("GRAPE_SOUL_NODE") or "") == "1":
+        return True
+    return bool(str((evt or {}).get("_soul") or "").strip())
+
+def _cli_reference_assets_dir() -> str:
+    """命令卡入库目录（``assets/cli-reference``）；允许环境变量覆盖便于部署/测试。"""
+    override = str(os.environ.get("GRAPE_CLI_REFERENCE_ASSETS_DIR") or "").strip()
+    if override:
+        return override
+    return os.path.abspath(os.path.join(
+        os.path.dirname(__file__), "..", "..", "..", "..", "assets", "cli-reference"))
+
+def read_cli_reference_asset(agent_type: str) -> tuple:
+    """读取职责命令卡资产；返回 ``(content, source)``。缺失/非法职责返回 ``("", 原因)``。"""
+    role = str(agent_type or "").strip()
+    if role not in CLI_REFERENCE_ROLES:
+        return "", f"cli reference card role unsupported: {role or '(empty)'}"
+    path = os.path.join(_cli_reference_assets_dir(), f"cli-reference-{role}.md")
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read(), path
+    except OSError:
+        return "", f"cli reference card missing: {path}"
+
+def _atomic_write_text(dest: str, content: str) -> None:
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{dest}.tmp-{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+def materialize_cli_reference_card(skills_root: str, agent_type: str) -> dict:
+    """把职责命令卡原子写入 ``skills_root/_cli-reference/``（幂等）。
+
+    返回 ``{"status": ok|missing|degraded, "detail", "path", "rel", "sha"}``；
+    调用方必须在 ``status != ok`` 时降级（不出 prompt 指针、留痕），不得阻断任务。
+    """
+    role = str(agent_type or "").strip()
+    result = {"status": "missing", "detail": "", "path": "", "rel": "", "sha": ""}
+    content, source = read_cli_reference_asset(role)
+    if not content:
+        result["detail"] = source
+        return result
+    rel = f"{CLI_REFERENCE_DIRNAME}/cli-reference-{role}.md"
+    dest = os.path.join(skills_root, CLI_REFERENCE_DIRNAME, f"cli-reference-{role}.md")
+    result["sha"] = hashlib.sha1(content.encode("utf-8")).hexdigest()[:8]
+    try:
+        if os.path.isfile(dest):
+            with open(dest, "r", encoding="utf-8", errors="ignore") as f:
+                if f.read() == content:
+                    result.update(status="ok", path=dest, rel=rel)
+                    return result
+        _atomic_write_text(dest, content)
+        result.update(status="ok", path=dest, rel=rel)
+    except Exception as e:
+        result.update(status="degraded",
+                      detail=f"cli reference card write failed: {e}")
+    return result
+
+def cli_reference_pointer_line(path: str) -> str:
+    """soul-only prompt 的唯一 CLI 卡指针（一行指向可读文件，不内联命令）。"""
+    return (f"\n\ngrape CLI 命令全集（本职责）: {path}\n"
+            "——动手前用 read 工具按需查阅；认证与安装说明在文件头部。")
+
 def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
                                      agent_type: str = "",
                                      agent_type_fallback=None,
