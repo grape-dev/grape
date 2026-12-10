@@ -342,3 +342,38 @@ class TestRoutingUsesResolvedIssue:
         # 没有已解析结果时行为不变：本地解析不出关联 → 默认路由
         assert ep._resolve_issue_stage_agent(
             "gitcode:o/r", "pull_request_updated", payload, "") == ""
+
+# ===== 10. 关联端点客户端分支：负缓存与 GitLab 方言（CS8-02）=====
+
+class TestLinkedIssuesClientBranches:
+    """404/405 负缓存与 GitLab ``closes_issues`` 方言此前没有用例覆盖。
+
+    负缓存一旦回归，关联端点会在无红灯的情况下被静默关闭，症状与本 PR 要修的
+    完全一样；方言分支走错路径则 GitLab 仓恒判「未关联」。
+    """
+
+    def test_gitlab_dialect_uses_closes_issues_path(self, monkeypatch):
+        import src.domains.runtime.vcs.api_client as ac
+        monkeypatch.setattr(ac, "_PR_LINKED_ISSUES_UNSUPPORTED", {})
+        client = ac.VcsApiClient("gitlab", "t", "o", "r")
+        monkeypatch.setattr(client, "_platform_card",
+                            lambda: type("_Card", (), {"dialect": "gitlab"})())
+        seen = []
+        monkeypatch.setattr(client, "_request",
+                            lambda method, path, **kw: seen.append(path) or [{"iid": 447}])
+        assert client.pr_linked_issues(7) == [{"iid": 447}]
+        assert seen == ["/projects/o%2Fr/merge_requests/7/closes_issues"]
+
+    def test_not_found_is_remembered_per_provider(self, monkeypatch):
+        import src.domains.runtime.vcs.api_client as ac
+        monkeypatch.setattr(ac, "_PR_LINKED_ISSUES_UNSUPPORTED", {})
+        client = ac.VcsApiClient("gitee", "t", "o", "r")
+        monkeypatch.setattr(client, "_platform_card",
+                            lambda: type("_Card", (), {"dialect": "github"})())
+        calls = []
+        monkeypatch.setattr(client, "_request",
+                            lambda method, path, **kw: calls.append(path) or {"status_code": 404})
+        assert client.pr_linked_issues(7) == []
+        assert client.pr_linked_issues(8) == []
+        assert len(calls) == 1, "404 之后同一 provider 不应再发请求"
+        assert ac._PR_LINKED_ISSUES_UNSUPPORTED.get("gitee") is True

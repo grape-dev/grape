@@ -45,6 +45,7 @@ def _error_log_deduper():
 
 
 _HTTP_NOT_FOUND = 404
+_HTTP_METHOD_NOT_ALLOWED = 405
 _GITLAB_USERS_ENDPOINT = "/users?username={name}"
 
 # PR 关联 issue 端点可用性（provider → 上游有没有这条路由）。
@@ -961,7 +962,7 @@ class VcsApiClient:
         resp = self._request("GET", path, timeout=timeout)
         if isinstance(resp, list):
             return resp
-        if isinstance(resp, dict) and resp.get("status_code") in (_HTTP_NOT_FOUND, 405):
+        if isinstance(resp, dict) and resp.get("status_code") in (_HTTP_NOT_FOUND, _HTTP_METHOD_NOT_ALLOWED):
             _PR_LINKED_ISSUES_UNSUPPORTED[self.provider] = True
         return []
 
