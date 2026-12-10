@@ -2,7 +2,7 @@
 
 ## 数据模型
 
-新增表 `grape_t_user_attribution_pending`（归 mgmt 域，迁移 `202612070001`）：
+新增表 `grape_t_user_attribution_pending`（归 mgmt 域，迁移 `202612100002`）：
 
 | 列 | 类型 | 说明 |
 |----|------|------|
