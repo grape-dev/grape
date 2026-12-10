@@ -19,19 +19,22 @@ sys.path.insert(0, ROOT)
 import pytest  # noqa: E402
 
 from src.domains.runtime.engine import plugin_state as ps  # noqa: E402
-from src.kernel import session_manager  # noqa: E402
 
 
-class _ExplodingCursor:
-    """任何 SQL 都直接断言失败——用于证明缺列守卫没有发 SQL。"""
 
-    def execute(self, *a, **kw):  # pragma: no cover - 命中即失败
-        raise AssertionError("SQL must not be issued when scope columns are missing")
+def _force_missing(monkeypatch):
+    """真实探测路径打桩：column_exists 一律报缺列（探测本身照常执行、照常打 ERROR）。"""
+    from src.domains.runtime import schema_probe
+
+    monkeypatch.setattr(schema_probe, "column_exists", lambda c, t, col: False)
 
 
-class _ExplodingDB:
-    def cursor(self):
-        return _ExplodingCursor()
+def _no_sql(monkeypatch):
+    """守卫生效时不得再构造可见性谓词（三个读函数发 SQL 前必经 _visibility_sql）。"""
+    def _boom(*a, **kw):  # pragma: no cover - 命中即失败
+        raise AssertionError("visibility_sql must not be built when scope columns are missing")
+
+    monkeypatch.setattr(ps, "_visibility_sql", _boom)
 
 
 @pytest.fixture(autouse=True)
@@ -42,13 +45,6 @@ def _reset_probe():
     ps.reset_registry_scope_probe()
     ps._REGISTRY_ONLY_WARNED.clear()
 
-
-def _force_missing(monkeypatch):
-    monkeypatch.setattr(ps, "_registry_scope_columns_present", lambda: False)
-
-
-def _no_sql(monkeypatch):
-    monkeypatch.setattr(session_manager, "db", _ExplodingDB())
 
 
 def test_missing_columns_disable_reads_without_sql(monkeypatch):
