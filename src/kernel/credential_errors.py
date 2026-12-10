@@ -171,6 +171,9 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
 
 # Issue #6174：workflow 能力位键名（平台卡字段名即契约键，CLI/前端按此对齐）。
 WORKFLOW_CAPABILITY_KEY = "workflows_write"
+#: 回执里 workflow 文件列表的展示上限与文案预览条数（切片与文案共用，避免两处漂移）。
+_WORKFLOW_FILES_DISPLAY_LIMIT = 10
+_WORKFLOW_FILES_MESSAGE_PREVIEW = 3
 # Issue #6174：仓库级「本仓任务需要推送 workflow 文件」开关的 rc 表 cred_type（默认 false）。
 WORKFLOW_REQUIREMENT_CRED_TYPE = "requires_workflow_write"
 
@@ -195,13 +198,15 @@ def workflow_scope_required_detail(provider_name: str = "", *,
         "capability": WORKFLOW_CAPABILITY_KEY,
         "capability_source": capability_source or "unknown",
         "requirement": requirement or "unspecified",
-        "workflow_files": files[:10],  # 展示上限 10（避免回执体随文件数线性膨胀）
+        "workflow_files": files[:_WORKFLOW_FILES_DISPLAY_LIMIT],  # 避免回执体随文件数线性膨胀
         "workflow_files_count": total_files,
     })
     if files:
+        _preview = files[:_WORKFLOW_FILES_MESSAGE_PREVIEW]
         detail["message"] = (f"{detail['message']} 本次改动涉及 {total_files} 个 workflow 文件"
-                             f"（{', '.join(files[:3])}{'…' if total_files > 3 else ''}；"
-                             f"回执列表最多展示 10 个）。")
+                             f"（{', '.join(_preview)}"
+                             f"{'…' if total_files > _WORKFLOW_FILES_MESSAGE_PREVIEW else ''}；"
+                             f"回执列表最多展示 {_WORKFLOW_FILES_DISPLAY_LIMIT} 个）。")
     detail["guide"] = [
         "补齐推送凭据的 workflow 写权限后重新绑定（经典 PAT 勾选 workflow；"
         "细粒度 PAT 勾选 Workflows: Read and write）",

@@ -76,6 +76,24 @@ def _resolve_repo_key(owner_repo: str, provider: str = "") -> str:
     return rk
 
 
+def _norm_repo_key_list(raw_items) -> list[str]:
+    """绑定集合归一：换行/逗号切分 → strip → 平台前缀解析 → 去重（保序）。
+
+    Issue #5237 三个入口（创建 / 切换 scope / 全量替换绑定）共用同一实现：
+    同一份输入在任一入口都必须得到同一集合，否则授权边界会随入口漂移。
+    """
+    out: list[str] = []
+    for item in raw_items or []:
+        for part in str(item or "").replace("\n", ",").split(","):
+            raw = part.strip()
+            if not raw:
+                continue
+            key = _resolve_repo_key(raw)
+            if key and key not in out:
+                out.append(key)
+    return out
+
+
 def _repo_credential_snapshot(repo_key: str) -> "tuple[str, bool]":
     """仓库级 bot 凭据快照 `(bot_token_status, has_credential)`（Issue #4411 单一读口）。
 
@@ -2640,15 +2658,8 @@ def create_runtime_credential(body: RuntimeCredBody,
     # repo_keys 与 repo_key 并存时取并集，兼容旧客户端只传单值。
     _repo_keys: list[str] = []
     if scope in ("repo", "user"):
-        _raw_inputs = [*(body.repo_keys or []), (body.repo_key or "")]
-        for _raw_item in _raw_inputs:
-            for _part in str(_raw_item or "").replace("\n", ",").split(","):
-                _rk_raw = _part.strip()
-                if not _rk_raw:
-                    continue
-                _rk = _resolve_repo_key(_rk_raw)
-                if _rk and _rk not in _repo_keys:
-                    _repo_keys.append(_rk)
+        _repo_keys = _norm_repo_key_list(
+            [*(body.repo_keys or []), (body.repo_key or "")])
         if scope == "repo" and not _repo_keys:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库范围凭据必须指定 repo_key"})
         repo_key = _repo_keys[0] if _repo_keys else ""
@@ -2718,8 +2729,18 @@ def create_runtime_credential(body: RuntimeCredBody,
         except Exception as _e_rk:
             log.error(f"create_runtime_credential: 写入多仓绑定失败 cid={cred_id} "
                       f"repo_keys={_repo_keys}: {_e_rk}")
+            # CS3-08：凭据行已落库但绑定集合失败 → 补偿删除半成品实体，
+            # 否则用户按提示重试会命中同名唯一约束，只能先删再建。
+            try:
+                _rt.delete_runtime_credential(str(cred_id))
+            except Exception as _e_rb:  # noqa: BLE001 - 补偿失败不能让原始错误丢失
+                log.error(f"create_runtime_credential: 补偿删除失败 cid={cred_id}: {_e_rb}")
+                raise HTTPException(status_code=500, detail={
+                    "code": 500,
+                    "message": f"凭据已创建但仓库绑定写入失败，且补偿删除失败，"
+                               f"请手动删除后重试: {_e_rk}"})
             raise HTTPException(status_code=500, detail={
-                "code": 500, "message": f"凭据已创建但仓库绑定写入失败: {_e_rk}"})
+                "code": 500, "message": f"仓库绑定写入失败，已回滚新建凭据，请重试: {_e_rk}"})
     # [endpoint 直接入库] 沙箱凭据：同时在云沙箱 Provider 侧登记一条（幂等，按
     # runtime_credential_id 一凭据一 Provider）——生成时即写入平台连接信息（i7 移植）
     _sb_warnings: list[str] = []
@@ -2878,15 +2899,8 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
             "code": 400, "error_code": "repo_key_not_allowed",
             "message": "非仓库作用域不允许指定 repo_key/repo_keys"})
     # Issue #5237：全量替换绑定集合（repo_keys 与 repo_key 并存时取并集，集合首个为主仓库）
-    _scope_keys: list[str] = []
-    for _raw_item in [*(body.repo_keys or []), raw_key]:
-        for _part in str(_raw_item or "").replace("\n", ",").split(","):
-            _rk_raw = _part.strip()
-            if not _rk_raw:
-                continue
-            _rk = _resolve_repo_key(_rk_raw)
-            if _rk and _rk not in _scope_keys:
-                _scope_keys.append(_rk)
+    _scope_keys: list[str] = _norm_repo_key_list(
+        [*(body.repo_keys or []), raw_key])
     if scope == "repo" and not _scope_keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库 scope 需填写 repo_key"})
     # Issue #5237 授权边界：切换 scope 时绑定集合同样必须都在调用方可见仓库内
@@ -2989,15 +3003,7 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
         raise HTTPException(status_code=400, detail={"code": 400, "message": "凭据 id 无效"})
     # 全量替换语义——去空/去重后至少保留一个仓库，避免把凭据改成「无主仓库」导致
     # 派发断链（不再需要仓库凭据请改用 scope 切换为个人）。
-    _keys: list[str] = []
-    for _raw_item in (body.repo_keys or []):
-        for _part in str(_raw_item or "").replace("\n", ",").split(","):
-            _rk_raw = _part.strip()
-            if not _rk_raw:
-                continue
-            _rk = _resolve_repo_key(_rk_raw)
-            if _rk and _rk not in _keys:
-                _keys.append(_rk)
+    _keys: list[str] = _norm_repo_key_list(body.repo_keys or [])
     if not _keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "至少需要绑定一个仓库"})
     # Issue #5237 授权边界：全量替换后的绑定集合同样必须都在调用方可见仓库内

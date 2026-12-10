@@ -36,6 +36,7 @@ from src.domains.mgmt.git_credential_grant import (
 )
 from src.domains.runtime.public import clone_auth_header, clone_url
 from src.kernel.auth_sdk.auth_token import (
+    GIT_CREDENTIAL_SESSION_PREFIX,
     SESSION_TOKEN_PREFIX,
     TAKEOVER_TOKEN_PREFIX,
     verify_session_token,
@@ -128,9 +129,12 @@ def _grant_user(info: dict) -> dict:
     出现在客户端侧，也不需要在库里保存第二份明文。
     """
     # 签发时 session_key 形如 ``gitcredential:<原会话键>:<随机串>``（见 grant 模块），
-    # 取回原会话键供 scene 关联仓作用域判定；worker 任务 id 不含冒号。
+    # 取回原会话键供 scene 关联仓作用域判定；原会话键本身可能含冒号（如 ``conv:<id>``、
+    # ``takeover:<task_id>``），因此按最后一个冒号从右截，不能 split(":", 2)[1]。
     ns = str(info.get("session_key") or "")
-    orig_key = ns.split(":", 2)[1] if ns.startswith("gitcredential:") else ns
+    orig_key = ns
+    if ns.startswith(GIT_CREDENTIAL_SESSION_PREFIX):
+        orig_key = ns[len(GIT_CREDENTIAL_SESSION_PREFIX):].rsplit(":", 1)[0] or ns
     # A9：券只记录签发目标仓（可能是场景关联仓），关联仓判定必须以原会话仓为准。
     # 原会话行不在时退回券绑定仓（历史 standalone 券；签发路径总已先校验会话身份）。
     session_repo = session_repo_for_grant(orig_key)

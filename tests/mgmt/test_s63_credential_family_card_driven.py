@@ -155,12 +155,16 @@ def test_s63_query_path_b_repos_gitee(gitee_card):
     create_provider("gitee").token_storage_field()  # 预热卡缓存（防 db mock 干扰目录读）
     _cursor = MagicMock()
     _cursor.fetchall.return_value = []
-    with patch.object(udb, "db") as _mdb, patch.object(udb, "db_lock"):
+    with patch.object(udb, "_mg_db") as _mdb, patch.object(udb, "db_lock"), \
+            patch.object(udb._insight_public, "repo_keys_with_nonempty_credential",
+                         return_value=[]) as has_bot:
         _mdb.cursor.return_value = _cursor
         udb._query_path_b_repos("gitee")
     sql = str(_cursor.execute.call_args.args[0])
     assert "LIKE 'gitee:%'" in sql
-    assert "cred_type='bot'" in sql, "gitee 应走 rc 单表 bot 凭据判定（D106 终态）"
+    # 凭据表归 insight：rc 非空仓库集合先由 public 读口取回，再在本域行集上过滤；
+    # 判据从「SQL 里带 cred_type」改为「读过 rc 集合」。
+    assert has_bot.call_args.args[0] == "bot"
     assert "bot_gitee_token" not in sql, "gitee 无物理列（旧列口径已退役）"
 
 
@@ -169,7 +173,7 @@ def test_s63_query_path_b_repos_gitcode_parity():
     from src.domains.mgmt.user import db as udb
     _cursor = MagicMock()
     _cursor.fetchall.return_value = []
-    with patch.object(udb, "db") as _mdb, patch.object(udb, "db_lock"):
+    with patch.object(udb, "_mg_db") as _mdb, patch.object(udb, "db_lock"):
         _mdb.cursor.return_value = _cursor
         udb._query_path_b_repos("gitcode")
     sql = str(_cursor.execute.call_args.args[0])
@@ -178,35 +182,41 @@ def test_s63_query_path_b_repos_gitcode_parity():
 
 
 def test_s63_bot_token_health_columns(gitee_card):
-    """_verify_single_repo_token：gitee → rc 优先（F4/D106），legacy 列回落仅 rc 空。"""
+    """_verify_single_repo_token：gitee → rc 优先（F4/D106），legacy 列回落仅 rc 空。
+
+    读口已收口到 mgmt public（rc 读 + legacy 列兜底各一个函数），断言随之改成
+    行为级：rc 命中不再调 legacy 兜底；rc 空才回落并解出 token 去验证。
+    """
     from src.domains.runtime.engine import bot_token_health as bth
 
     _prov = MagicMock()
     _prov.token_storage_field.return_value = "bot_gitee_token"
 
     # 分支 A：rc 命中 → 不再触碰 legacy 列
-    _cursor = MagicMock()
-    _cursor.fetchone.return_value = ["tok-rc"]
-    _cursor.rowcount = 0
+    _legacy_a = MagicMock(return_value="tok-legacy")
     with patch("src.domains.mgmt.vcs.create_provider", return_value=_prov), \
-            patch("src.domains.mgmt.user.db.get_repo_credential_value", return_value="tok-rc"), \
-            patch("src.kernel.session_manager.db") as _mdb, patch("src.kernel.session_manager.db_lock"):
-        _mdb.cursor.return_value = _cursor
+            patch("src.domains.mgmt.public.get_repo_credential_value",
+                  return_value="tok-rc"), \
+            patch("src.domains.mgmt.public.repo_bot_token_from_legacy_column_any",
+                  _legacy_a), \
+            patch.object(bth, "_set_repo_bot_token_status", MagicMock()):
         bth._verify_single_repo_token("gitee:acme/web", "gitee")
-    sql = " ".join(str(c.args[0]) for c in _cursor.execute.call_args_list)
-    assert "bot_gitee_token" not in sql, "rc 命中后不应回落 legacy 列（F4 rc 优先）"
+    _legacy_a.assert_not_called()
+    assert _prov.verify_token.call_args.args[0] == "tok-rc"
 
     # 分支 B：rc 空 → legacy 列回落（gitcode/github 存量行形态）
-    _cursor2 = MagicMock()
-    _cursor2.fetchone.return_value = ["tok"]
-    _cursor2.rowcount = 0
+    _legacy_b = MagicMock(return_value="tok-legacy")
     with patch("src.domains.mgmt.vcs.create_provider", return_value=_prov), \
-            patch("src.domains.mgmt.user.db.get_repo_credential_value", return_value=""), \
-            patch("src.kernel.session_manager.db") as _mdb, patch("src.kernel.session_manager.db_lock"):
-        _mdb.cursor.return_value = _cursor2
+            patch("src.domains.mgmt.public.get_repo_credential_value",
+                  return_value=""), \
+            patch("src.domains.mgmt.public.repo_bot_token_from_legacy_column_any",
+                  _legacy_b), \
+            patch("src.domains.mgmt.public._decrypt_repo_secret",
+                  lambda raw: raw), \
+            patch.object(bth, "_set_repo_bot_token_status", MagicMock()):
         bth._verify_single_repo_token("gitee:acme/web", "gitee")
-    sql2 = " ".join(str(c.args[0]) for c in _cursor2.execute.call_args_list)
-    assert "bot_gitee_token" in sql2, "rc 空时应回落 legacy 列（历史回落保留）"
+    _legacy_b.assert_called_once_with("gitee:acme/web", "bot_gitee_token")
+    assert _prov.verify_token.call_args.args[0] == "tok-legacy"
 
 
 def test_s63_settings_repo_config_columns(gitee_card):

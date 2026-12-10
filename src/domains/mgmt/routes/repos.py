@@ -4189,9 +4189,6 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
             _wf_req_ok = False
             log.warning(f"set_repo_bot_token: persist requires_workflow_write failed: {_wfqe}")
 
-    # Issue #6174 复审 Required 3：只提交开关（bot_token 字段未提供）时提前返回，
-    # 不得落入 R15.5 清除分支——否则维护者仅切换开关就会销毁仓库 bot 凭据。
-    # 显式传空串 "" 仍按 R15.5 清除（既有语义保持不变）。
     # Issue #6174 复审：开关写入失败必须在两条路径同口径显式失败——绑定路径此前只
     # log.warning 后继续，响应 200 且不回显开关状态，维护者以为「双保险」已落库而实际没有。
     if _wf_req is not None and not _wf_req_ok:
