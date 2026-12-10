@@ -8,12 +8,15 @@ _GRAPH_FILE = "project-graph.md"
 _CAP_FILE = "project-capabilities.md"
 _META_FILE = ".metadata.json"
 
+# 各节内容上限（env 可调，便于按库/部署调节 token 预算）
 _SECTION_CAP = int(os.environ.get("PROJECT_INFO_SECTION_CAP", "3000"))
 _KEY_FILES_CAP = int(os.environ.get("PROJECT_INFO_KEY_FILES_CAP", "8000"))
 _KEY_FILES_MAX_DEPTH = int(os.environ.get("PROJECT_INFO_FILES_MAX_DEPTH", "5"))
 _GRAPH_VERSION = 2
 _CODEGRAPH_UNINDEXED_MARKERS = ("no files indexed", "run codegraph index", "no relevant code found")
 
+# Issue #6078：Markdown 轻量索引（文档型仓库基线）。
+# 仅抽取标题层级 / 章节锚点 / 文件间链接，不做全文语义检索，成本可控。
 _DOC_FILE_EXTS = frozenset({".md", ".markdown", ".mdx"})
 _ASSET_FILE_EXTS = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp", ".tif",
@@ -35,6 +38,15 @@ _MD_SCAN_SKIP_DIRS = frozenset({
     ".venv", "venv", "env", "dist", "build", "target", ".next", ".cache",
     ".pytest_cache", ".mypy_cache", ".ruff_cache", "vendor",
 })
+# 各节上限：惰性读取 env，避免导入期 int() 非数字崩溃。
+# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
+#   _DOCS_MAX_FILES_DEFAULT=200 <undecided: 需要仓库 docs 文件数分布（p95）实测
+#     来收敛（超限文档静默截断，影响 project-info 召回面）>
+#   _DOCS_MAX_FILE_BYTES_DEFAULT=262144 <undecided: 需要单文档字节数分布与读取
+#     耗时实测来收敛（256KiB 仅为工作值）>
+#   _DOCS_MAX_HEADINGS_DEFAULT=80 <undecided: 需要单文档标题数分布实测来收敛>
+# 已有 env override（PROJECT_INFO_DOCS_*），测量到位后收敛最终值
+# （见 docs/issue-*/pending-values.md）。
 _DOCS_MAX_FILES_DEFAULT = 200
 _DOCS_MAX_FILE_BYTES_DEFAULT = 262144
 _DOCS_MAX_HEADINGS_DEFAULT = 80
@@ -135,6 +147,8 @@ def _warn_codegraph_missing(repo_key: str):
     )
 
 
+# Issue #666（M2）：降级路径模块级候选——git tree 拉取参数（env 可调）
+# QA 修复 #666：惰性读取 + 兜底默认（模块导入期 int(env) 非数字会致 import 崩溃）
 _DEGRADED_TREE_MAX_ENTRIES_DEFAULT = 200
 _DEGRADED_TREE_KEY_DIRS = ("src", "app", "lib", "packages", "server", "worker", "scripts", "tests")
 
@@ -198,6 +212,8 @@ def _classify_file(path: str) -> str:
         return "asset"
     if not ext and name.lower() in _NON_CODE_BASENAMES:
         return "asset"
+    # 未知扩展名（.tf/.hcl/.jl/.f90/.cu/.ipynb 等）一律按代码处理：
+    # 不做代码白名单，避免纯代码仓被误判降级为 docs。
     return "code"
 
 
@@ -307,14 +323,22 @@ def _write_to_obs(repo_key: str, name: str, content: str):
         if storage:
             storage_key = f"{knowledge_obs_prefix(repo_key)}/project-info/{name}"
             storage.save_bytes(storage_key, content.encode("utf-8"))
+        # 无论 OBS 是否启用，都写 DB
+        # P3-5b：知识表是 mgmt 基表；runtime 进程写入走 mgmt lib + 幂等意图
         if _write_baseline_db_via_lib(repo_key, display_name, name, file_path,
                                       storage_key, content_hash):
             return
+        # P4：lib 不可用（单库 / 测试拓扑，或 outbox 提交失败）时的直写路径同样走 owner 域
+        # 具名原语 —— 自有 DSN → mgmt 连接，单库 → 进程主库，一份 SQL 两条拓扑都能跑。
+        # 这里不再保留本进程库的兜底 SQL：三库拓扑下进程库没有这两张表（视图 0 已退役），
+        # 兜底语句必 1146，被外层 except 吞成「知识行静默写丢」，正是跨域引用要清的理由。
         from src.domains.mgmt import public as _mgmt_public_kb
         _desc = BASELINE_DESC_MAP.get(name, BASELINE_DESC_FALLBACK)
         _ups = _mgmt_public_kb.upsert_baseline_knowledge_any(
             repo_key, display_name, _desc, file_path, storage_key, content_hash)
         kid = int(_ups.get("id") or 0)
+        # Issue #95：自动创建 ref（baseline → 全局关联，幂等）。
+        # 口径保留：ref 失败不回滚已落库的知识行（原实现两次 commit + 内层吞异常）。
         if kid:
             try:
                 _mgmt_public_kb.ensure_baseline_knowledge_ref_any(kid)
@@ -351,6 +375,7 @@ def _write_baseline_db_via_lib(repo_key: str, display_name: str, name: str, file
             return False
         kid = int(_out.get("id") or 0)
         if kid:
+            # ref 用独立意图（key 按 id 幂等）；主表写入失败时不会留下无主 ref
             _xw.submit("mgmt", "knowledge_ref_ensure", _xw.unique_key(f"knowledge-ref:{kid}"),
                        {"knowledge_id": kid},
                        lambda: _mg.ensure_scene_knowledge_ref(kid))
@@ -372,6 +397,11 @@ def _run(cmd: list, cwd: str = None, timeout: int = 300) -> tuple[int, str, str]
 
 def _ensure_analysis_worktree(repo_key: str, token: str = "", default_branch: str = "") -> str | None:
     base = _repo_base_dir(repo_key)
+    # Issue #200: 每次都刷新 bare mirror refs（ensure_repo_base 内部幂等：已存在只 fetch）
+    # Issue #5056 复审：project-info 只需要可用的 bare mirror，不依赖可建树的默认基线。
+    # ensure_repo_base 在「仓库有分支但 origin/main、origin/master 均缺失」（如 develop-only
+    # 仓库）时按新建树语义返回 None；此处回落到既有 bare mirror，分析副本仍可按
+    # default_branch（如 origin/develop）建成，不得静默失效。
     try:
         from src.domains.runtime.engine.repogit import ensure_repo_base
         base = ensure_repo_base(repo_key, token or "") or base
@@ -429,6 +459,7 @@ def _ensure_analysis_worktree(repo_key: str, token: str = "", default_branch: st
                 code, out, err = _run(["git", "-C", work, "reset", "--hard", target], timeout=120)
                 if code == 0:
                     log.info(f"project-info worktree updated for {repo_key} {prev[:12]}..{cur[:12]}")
+        # codegraph 索引：缺失 init；文件 tip 变化后增量 sync（失败仅告警）
         if not os.path.isdir(os.path.join(work, ".codegraph")):
             code, out, err = _run(["codegraph", "init"], cwd=work, timeout=600)
             if code != 0:
@@ -564,6 +595,7 @@ def _scan_markdown(work: str, parse: bool = True) -> dict:
         return result
     max_files, max_bytes, max_headings = _docs_scan_limits()
     for root, dirs, files in os.walk(work):
+        # 仅跳过精确命中的内部目录（.git 等）；.github 等需参与扫描（QA 复审）。
         dirs[:] = sorted(d for d in dirs if d not in _MD_SCAN_SKIP_DIRS)
         for fn in sorted(files):
             kind = _classify_file(fn)
@@ -806,7 +838,9 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         pass
 
     if not _codegraph_available():
+        # Issue #666（M1）：显式告警（首次 generate 完整告警，含影响与恢复指引）
         _warn_codegraph_missing(repo_key)
+        # Issue #666（M2）：降级路径模块级候选（git tree 优先，API 兜底，无来源回落 N/A）
         arch_md, modules_md, key_files_md, cand_source = _degraded_candidates_md(repo_key, token)
         if not cand_source:
             arch_md = "codegraph 不可用，降级生成"
@@ -824,6 +858,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         _write_file(repo_key, _CAP_FILE, _build_capabilities_md(repo_key, meta, "N/A", "N/A", "N/A"))
         return {"ok": True, "degraded": True, "reason": "codegraph unavailable"}
 
+    # 真实分支提前拉取：default_branch 驱动分析副本 checkout/fetch（候选分支优先用它）
     branches, default_branch = _fetch_branches(repo_key, owner, rname, token)
 
     work = _ensure_analysis_worktree(repo_key, token, default_branch=default_branch)
@@ -833,6 +868,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         _write_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "analysis worktree failed"}
 
+    # codegraph 探索（Issue #103：每几步续期锁，防止大仓库 build 超时）
     arch = _codegraph_explore(work, "main entry point application startup", 10)
     modules = _codegraph_explore(work, "module import dependency", 15)
     if renew_fn and not renew_fn():
@@ -893,6 +929,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     docs_only = _is_docs_only(doc_index)
     unindexed = _codegraph_unindexed([files, arch, modules, chains])
     if docs_only:
+        # 文档索引映射到 graph / capabilities 对应段（文件清单 + 章节层级 + 文件间链接）。
         arch, modules, chains, files = _docs_graph_sections(doc_index)
         tech, features, api, skagents = _docs_capability_sections(doc_index)
         bg = "文档型仓库，无后台任务调度信息"
@@ -947,6 +984,7 @@ def should_refresh(repo_key: str) -> bool:
         return True
     if meta.get("degraded") and _codegraph_available():
         return True
+    # 检查远程 commit 是否变化（比 7 天过期更及时）
     last_sha = meta.get("last_commit_sha", "")
     if last_sha:
         try:

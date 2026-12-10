@@ -11,6 +11,8 @@ from src.domains.runtime.engine.backend_capability import (
     canonical_engine_type,
 )
 
+#: 默认重派上限（实际值在调用期读 env，QA 复审 Optional：import 期求值会让
+#: ``GRAPE_BACKEND_FAILOVER_MAX`` 运行期不可调、用例也验证不到上限）。
 DEFAULT_FAILOVER_MAX = 2
 
 _STARTUP_RE = re.compile(
@@ -85,6 +87,9 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1) ->
 
     text = str(error or "")
     if not is_backend_unavailable_error(text):
+        # 非后端失败：只有「引擎真实执行过」的证据才释放熔断。spawn 前的
+        # skill_mismatch / prompt 为空 / skill 未配置 / workspace baseline /
+        # credential_* 等失败没有验证后端可执行性，释放会误复活缺 CLI 引擎（R3）。
         executed = has_execution_evidence(text, exit_code)
         try:
             with _lock():
@@ -118,6 +123,7 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1) ->
     attempts = int(attempts or 0)
     max_attempts = _failover_max()
 
+    # 先熔断故障 runtime（无论是否还能重派，故障实例都不应继续吞任务）
     circuit = backend_health.note_backend_failure(rid, reason)
     if attempts >= max_attempts:
         _append_error(task_id, {
@@ -134,6 +140,7 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1) ->
             f"attempts={attempts}/{max_attempts} reason={reason[:240]}")
         return "exhausted"
 
+    # 未超上限：requeue 回池，由健康同类型实例认领；故障实例已熔断。
     from src.domains.runtime.engine.transient_retry import _do_requeue
     _do_requeue(task_id)
     try:

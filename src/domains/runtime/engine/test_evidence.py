@@ -241,6 +241,7 @@ def _classify(added_methods: list[str], rules: list[tuple[str, str]]) -> list[Ca
             span = _match_key(pattern, method_id)
             if span is None:
                 continue
+            # 长度越大越具体；同长取更靠前命中；再同则更早声明的规则优先。
             key = (span[0], -span[1], -index)
             if best_key is None or key > best_key:
                 best_key = key

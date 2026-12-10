@@ -6,6 +6,8 @@ from .base import apply_rules
 
 _MODULES = {"gitcode": gitcode, "github": github, "gitee": gitee, "gitlab": gitlab}
 
+# D105-14：模块回退审计——每 provider 进程内去重一次（usage_log 为 10000 有界
+# 队列，存量四平台每次 API 调用都命中 _MODULES，不去重会挤掉凭据审计）。
 _fallback_reported: set = set()
 
 
@@ -39,6 +41,8 @@ def _card(provider: str):
 
 def module_for(provider: str):
     if provider in _MODULES:
+        # D105-14 改动点 B：回退审计（零行为变更；_caller_context 用 frame 取
+        # 调用方，避免逐调用点硬编码漂移）
         _report_module_fallback(provider, _caller_context())
         return _MODULES[provider]
     card = _card(provider)
@@ -77,6 +81,7 @@ def translate_inbound(provider: str, resource: str, op: str, neutral: dict,
                 f"Git provider 未支持: {provider} "
                 f"(resource/op {resource}.{op} 未在卡 resources 声明，且非 github 内置资源类型)")
         return apply_rules({**(default or {}), **(card_rule or {})}, neutral or {}, ctx or {})
+    # TODO(弃用条件)：四平台卡迁移完成后删除 _PROVIDER_MODULES 回退（台阶3 双轨期）
     mod = _MODULES.get(provider)
     if mod is None:
         raise ValueError(f"Git provider 未支持: {provider}")
@@ -90,6 +95,7 @@ def translate_query_state(provider: str, state: str) -> str:
         from . import github as _gh
         qs = {**_gh._QUERY_STATE, **(cres.get("query_state") or {})}
         return qs.get(state, state)
+    # TODO(弃用条件)：四平台卡迁移完成后删除 _PROVIDER_MODULES 回退（台阶3 双轨期）
     mod = _MODULES.get(provider)
     if mod is None:
         raise ValueError(f"Git provider 未支持: {provider}")

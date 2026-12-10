@@ -119,6 +119,7 @@ def build_template_card(card: Card, *, task_id: str = "",
             if block.placeholder:
                 lines.append(block.placeholder)
             if len(buttons) + len(overflow) > MAX_BUTTONS:
+                # 按钮不够用时把选项编号写进正文（文字兜底路径始终可用）
                 for i, opt in enumerate(block.options, 1):
                     lines.append(numbered_option_label(
                         i, opt.label or action_payload(opt).get("cmd", "")))
@@ -153,6 +154,7 @@ def build_template_card(card: Card, *, task_id: str = "",
         ]
         template["task_id"] = task_id or uuid.uuid4().hex[:32]
 
+    # 企微硬性要求：card_action 必填（否则 42045）。有链接动作就用它，没有用平台主页兜底。
     _action_url = str(url_actions[0].url or "") if url_actions else _card_action_url()
     if not _action_url:
         raise ValueError("wecom template_card requires card_action url")

@@ -8,8 +8,12 @@ from src.domains.runtime.engine.cleanup import _sweep_cursor
 
 log = logging.getLogger(__name__)
 
+# 与 routes/runtime.py 的 CLAIM_NO_SESSION_FAIL_SECONDS 保持同一口径
 NO_SESSION_FAIL_SECONDS = int(os.environ.get("CLAIM_NO_SESSION_FAIL_SECONDS", "90"))
 RECENT_MESSAGE_ACTIVE_SECONDS = int(os.environ.get("RUNTIME_RECENT_MESSAGE_ACTIVE_SECONDS", "180"))
+# Issue #3353：认领后从未建会话，通常是「认领方被重启/杀掉」而非任务本身失败。
+# 直接判死会让流水线永久停在当前节点（只能外部逐跳重派）；这里先原地回队重派，
+# 超过次数才落 timeout_failed 终态。
 MAX_NO_SESSION_RETRIES = int(os.environ.get("CLAIM_NO_SESSION_MAX_RETRIES", "3"))
 
 FAIL_TXT = ("claimed but the engine session never started "
@@ -23,6 +27,7 @@ def sweep_claim_without_session_once() -> int:
     fixed = 0
     retried = 0
     try:
+        # 用 sweeper 专用游标（三库拓扑走独立连接），避免与请求路径抢进程级 db_lock
         with _sweep_cursor() as c:
             c.execute(
                 "SELECT t.id, t.runtime_id, t.event_seq, COALESCE(t.attempts,0), "
@@ -35,14 +40,23 @@ def sweep_claim_without_session_once() -> int:
                 (cutoff, msg_cutoff))
             rows = c.fetchall()
             for tid, rid, ev_seq, attempts, started_snap in rows:
+                # Issue #5273：回队写前显式终止可能残留的旧实例（吊销 tko_/tk_、广播
+                # takeover 事件、登记 scratch 交接）。sweeper 是跨实例回收方，吊销 worker
+                # tk_ 安全；异常不阻断回队。
+                # QA 复审：传递快照代次作为终止闸门——若 sweeper 快照后该 task 被新 worker
+                # 重新 claim（started_at 已变），不得误终止新执行；UPDATE 同步加代次条件。
                 from src.domains.runtime.engine.takeover import (
                     EXPECT_NO_GENERATION, terminate_for_requeue_safe)
                 _exp_gen = started_snap or EXPECT_NO_GENERATION
                 terminate_for_requeue_safe(str(tid), reason="no_session_requeue",
                                            actor="sweeper/no_session",
                                            expected_started_at=_exp_gen)
+                # Issue #3353：先原地回队重派（次数受限），把「认领方没起来」当可恢复故障。
+                # 保留 runtime_id：worker 重启后引擎 id 稳定，可被原引擎重新认领；
+                # 超过重试次数仍无会话 → 落 timeout_failed 终态，交给人工/上层处置。
                 if int(attempts or 0) < MAX_NO_SESSION_RETRIES:
                     _att = int(attempts or 0) + 1
+                    # Issue #3635：回队重派同步刷新 900s 硬窗口计时基线。
                     from src.domains.runtime.engine.service import _queued_baseline_set_fragment
                     _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
                     cur = c.execute(

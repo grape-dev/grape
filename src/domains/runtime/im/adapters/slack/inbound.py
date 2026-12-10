@@ -65,6 +65,7 @@ def strip_mentions(text: str) -> tuple[str, bool]:
     raw = text or ""
     mentioned = bool(_MENTION_RE.search(raw))
     cleaned = _MENTION_RE.sub("", raw)
+    # 去掉剥离后残留的多余空白（含不间断空格）
     cleaned = re.sub(r"[ \t\u00a0]{2,}", " ", cleaned).strip()
     return cleaned, mentioned
 
@@ -90,6 +91,7 @@ def files_to_media(files: Any) -> tuple[list[MediaRef], MsgType]:
         if msg_type == MsgType.TEXT:
             msg_type = ref_type
         elif msg_type != ref_type:
+            # 混合附件：以第一个为信封主类型（其余仍走 media_refs，不丢）
             pass
     return refs, msg_type
 

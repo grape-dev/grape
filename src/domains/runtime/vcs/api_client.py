@@ -8,8 +8,15 @@ import urllib.error
 from src.kernel.config import log
 from src.domains.runtime.vcs.redact import redact_text, redact_url
 
+# Issue #3737：日志是凭据唯一泄露通道，URL 与上游 error body 写日志前一律先过
+# redact_url / redact_text（单一出口收口在 vcs.redact，Issue #4064），随后再按
+# _LOG_BODY_MAX 截断：既保留可排障的上游摘要，又避免整段 body 把日志撑爆。
+# 先脱敏后截断：截断只会切到已掩码的 ***，不会把凭据切成半截片段。
 _LOG_BODY_MAX = 500
 
+# ── Issue #3759：上游 4xx 失败日志窗口聚合 ────────────────────────────────────
+# key = 仓库 + 归一资源 + 错误码（数字段归一为 {n}，issues/62 与 issues/63 同 key）。
+# 目的：孤儿仓库卡的 404 不再因 issue 数线性放大 WARNING；窗口滚动时补一条折叠计数。
 _ERROR_LOG_DEDUPER = None
 _ERROR_LOG_LOCK = threading.Lock()
 
@@ -41,16 +48,34 @@ _HTTP_NOT_FOUND = 404
 _GITLAB_USERS_ENDPOINT = "/users?username={name}"
 
 
+# ── 建单幂等：open 标题索引缓存（Issue #3250）────────────────────────────────
+# 非 github 平台没有标题过滤参数，只能 `state=open&per_page=50&page=N` 全量翻页：
+# 积压越慢越贵（实测 grape-dev/grape 330 open = 7 页 4.5s；2000 open ≈ 30s+）。
+# 按仓库缓存「完整 open 标题 → number」索引，TTL 内：
+#   · 标题命中 → 直接返回；
+#   · 索引完整且标题不在 → 直接判「不存在」，不再翻页；
+# 新建成单成功后把标题写回缓存（remember_open_issue_title），批量造单不必每次翻页。
+# 语义边界：TTL 内平台外新建的同名 issue 可能漏判（原实现同样不防并发建单，可接受）。
 _OPEN_TITLE_TTL_SECONDS = float(os.environ.get("ISSUE_DEDUP_TITLE_CACHE_TTL", "60"))
 _OPEN_TITLE_MAX_REPOS = int(os.environ.get("ISSUE_DEDUP_TITLE_CACHE_REPOS_MAX", "200"))
 _open_title_cache: dict[tuple, dict] = {}
 _open_title_lock = threading.Lock()
 
 
+# Issue #4343：ref 级 404 负缓存（repo_key + ident → 明确 Issue Not Found）。
+# 复用 src/api/issue_vcs_index.py 的进程内 TTL 缓存模式（#3759 口径：共用既有
+# 模式，不另建设施）。只缓存上游明确 404——401/403/5xx/网络异常是鉴权/运行
+# 故障，语义不得回退为「不存在」（Spec 关键验收项）。
+# TTL env 可调（GRAPE_VCS_REF_404_TTL_SECONDS），默认 60s，夹取 [60, 300]：
+# 上游同号 issue 恢复最多一个 TTL 后自动重探。
 _REF_404_TTL_ENV = "GRAPE_VCS_REF_404_TTL_SECONDS"
 _REF_404_TTL_DEFAULT = 60
 _REF_404_TTL_MIN = 60
 _REF_404_TTL_MAX = 300
+# 容量上限（B2 五源）：每条缓存值 ~ (repo_key+ident) 键 + 已截断的 detail dict，
+# 按 300B/条估算，10000 条 ≈ 3MB 常驻，与 token_resolver / open-title 两个同类缓存
+# 同量级；env 可调（GRAPE_VCS_REF_404_MAX_ENTRIES）以应对 OOM 时降档。
+# 单进程负缓存常驻内存与命中率未实测 → <undecided: 10000 条常驻内存与 404 命中率实测>。
 _REF_404_MAX_ENTRIES_ENV = "GRAPE_VCS_REF_404_MAX_ENTRIES"
 _REF_404_MAX_ENTRIES_DEFAULT = 10000
 
@@ -101,9 +126,13 @@ def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = Tru
                "detail": str(detail or "")[:_LOG_BODY_MAX], "neg_cached": True}
     now = time.monotonic()
     with _ref_404_lock:
+        # 有界防御：超阈值时先惰性清除过期项（物理占用随读取清除，长轮询
+        # 场景仍可能堆积已过期键，此处显式兜底防无界增长）。
         if len(_ref_404_cache) >= _ref_404_max_entries():
             for k in [k for k, v in _ref_404_cache.items() if v[0] <= now]:
                 _ref_404_cache.pop(k, None)
+            # QA Optional 收口：清理后仍超阈值（全为未过期键）时驱逐最早到期项，
+            # 保证物理条目不越过上限，而不是只靠 TTL 自愈短暂超限。
             if len(_ref_404_cache) >= _ref_404_max_entries():
                 _overflow = len(_ref_404_cache) - _ref_404_max_entries() + 1
                 for k, _entry in sorted(_ref_404_cache.items(),
@@ -156,6 +185,7 @@ def _open_title_put(provider: str, owner: str, repo: str,
     key = _open_title_key(provider, owner, repo)
     with _open_title_lock:
         if key not in _open_title_cache and len(_open_title_cache) >= _OPEN_TITLE_MAX_REPOS:
+            # 简单容量上限：淘汰最旧的一条
             _oldest = min(_open_title_cache, key=lambda k: _open_title_cache[k].get("ts", 0))
             _open_title_cache.pop(_oldest, None)
         _open_title_cache[key] = {"titles": dict(titles), "complete": bool(complete),
@@ -187,9 +217,15 @@ USER_IMAGE_MAX_COUNT = 8
 
 _USER_ATTACHMENT_URL_RE = re.compile(r"https://gitcode\.com/user-attachments/[^\s\)\"'<>]+")
 _USER_ATTACHMENT_URL_PREFIX = "https://gitcode.com/user-attachments/"
+# Issue #3349（架构守护条件 3 整改）：建单 POST 默认 socket 超时。issues_center
+# 此默认值 30s 仅为其它直接调用方保持既有行为（继承自统一请求入口的既有默认）。
 USER_ATTACHMENT_MAX_SIZE = 50 * 1024 * 1024
 USER_ATTACHMENT_TIMEOUT = 60
 CREATE_ISSUE_HTTP_TIMEOUT = 30
+# 单次评论最多采集的媒体附件数。取值依据（Issue #1748 复审，MR !1145 Critical-3）：
+# 与同族 USER_IMAGE_MAX_COUNT（编辑器上传图片）对齐为 8，避免「同一评论里图片比编辑器
+# 图片少采 2 个」的口径分裂；8 也是单条评论里人工可一次性上传/贴链的实际上限，
+# 超出部分按「exceeds count limit」降级说明（不静默丢弃）。
 USER_ATTACHMENT_MAX_COUNT = USER_IMAGE_MAX_COUNT
 _USER_ATTACHMENT_ALLOWED_CTYPES = ("image/", "video/", "application/octet-stream")
 USER_ATTACHMENT_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"}
@@ -387,12 +423,20 @@ def _download_user_attachment_file(url: str, token: str, max_size: int = USER_AT
         label="attachment", ctype_error="unsupported content-type")
 
 
+# Issue #5316：转存失败兜底代理的短 TTL 签名。平台侧（issues_center）签名生成，
+# 路由侧（routes/issues.py）校验——两者共用本模块，避免签名格式双写漂移。
+# 密钥优先级：专用环境变量 > 域间服务密钥 > 进程内随机密钥（单机部署，跨进程失效即降级 403）。
 _COMMENT_ATTACHMENT_PROXY_SECRET = (
     (os.environ.get("GRAPE_COMMENT_ATTACHMENT_PROXY_SECRET") or "").strip()
     or (os.environ.get("GRAPE_SERVICE_SECRET") or "").strip()
     or __import__("secrets").token_hex(32)
 )
 _COMMENT_ATTACHMENT_PROXY_PURPOSE = "comment_attachment_proxy:v1"
+# 数值五源（架构闸 §9）：来源=本项目实测（evidence-v2/numeric_measurements.md
+# 实验 2）。600s（10 分钟）为一次性失败回执内临时只读地址的有效期——短窗口限制
+# 签名地址外泄面。实测：签名/校验成本 0.003ms/次（HMAC-SHA256，n=10000），TTL
+# 时长对性能零负担，600s 纯粹是安全窗口选择；「回执消费典型跨度 << 600s」子项
+# 无法本地实测（本地无引擎任务不出队），需生产 agent 拉取回执时间日志，待决策
 COMMENT_ATTACHMENT_PROXY_TTL = 600
 
 
@@ -486,6 +530,11 @@ class VcsApiClient:
     def __init__(self, provider: str, token: str, owner: str, repo: str):
         self.provider = provider
         self.token = token
+        # S85/#466 收口：owner 路径段可带 provider 前缀（git-repo 代理面
+        # github:owner/repo 形态），上游 URL 一律裸 owner——r5 livefire 实锤
+        # gitee 建单拼出 /repos/gitee:example-user/issues 404。
+        # 剥前缀统一走 repo_key.strip_provider_prefix（模块头铁律：业务代码
+        # 禁止自行拼/剥前缀；S85 全仓派生清零——前缀集数据驱动，禁止字面量枚举）。
         from src.kernel.repo_key import strip_provider_prefix
         self.owner = strip_provider_prefix(owner)
         self.repo = repo
@@ -581,6 +630,7 @@ class VcsApiClient:
             data = {"title": title, "body": body}
             if assignee:
                 data["assignee"] = assignee
+        # D41/S61：issue 写端点形态按卡能力位派生（gitee 实弹观测：
         _form = card.api_auth == "query_token"
         if card.issue_write_form == "owner_param":
             data = dict(data)
@@ -603,6 +653,7 @@ class VcsApiClient:
         if isinstance(d, dict) and "error" not in d:
             return d
         if isinstance(d, dict) and str(d.get("status_code", "")) == "404":
+            # 上游明确 404 = ref_not_found：写入负缓存（落 1 条可归因告警）
             return remember_ref_404(_rk, issue_number,
                                     str(d.get("detail", "") or ""))
         return d
@@ -661,6 +712,7 @@ class VcsApiClient:
                 {"labels": merged if self._ability("labels_array_form") else ",".join(merged)},
                 timeout=timeout)
         if isinstance(_resp, dict) and "error" not in _resp:
+            # Issue #453 台账（S19 口径）：非 body 元数据修改记 issue_meta
             self._ledger("issue_meta", issue_number, issue_number)
         return _resp
 
@@ -677,6 +729,8 @@ class VcsApiClient:
             _resp = self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
                                   data, timeout=timeout)
         elif getattr(card, "issue_write_form", "repo_path") == "owner_param":
+            # Gitee v5 form 早退（D41/S61）：owner 级端点必带 repo+title，
+            # title 不可用宁可不改正文也不能清空标题。
             if not _title:
                 _info = self.get_issue(issue_number, timeout=timeout)
                 _title = str(_info.get("title") or "").strip() if isinstance(_info, dict) else ""
@@ -708,6 +762,8 @@ class VcsApiClient:
                     f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
                     f"/issues/{issue_number}"), {"body": body}, timeout=timeout)
         if isinstance(_resp, dict) and "error" not in _resp:
+            # Issue #453：正文修改台账记 issue_edit（与 _patch_issue_body 同口径），
+            # 编辑回声按正文指纹对账；记 issue_meta 会漏对账。
             self._ledger("issue_edit", issue_number, issue_number, body)
         return _resp
 
@@ -761,6 +817,7 @@ class VcsApiClient:
                               exclude_number=None) -> "int | None":
         import urllib.parse as _up
         _card = self._platform_card()
+        # Issue #4450：补查重模式跳过标题缓存（缓存已被新建单写入遮蔽）
         _use_cache = exclude_number is None
         if _card is not None and _card.issue_search:
             _q = _up.quote(f'{title} in:title repo:{self.owner}/{self.repo} is:issue is:open')
@@ -781,6 +838,8 @@ class VcsApiClient:
                         continue
                     return _native_issue_number(n)
             return None
+        # 非 github：分页遍历（形态兼容 {data:[]}/items/records 与 list）
+        # Issue #3250：先查短 TTL 的仓库标题索引；命中/完整索引判无 → 不再翻页。
         _title = title.strip()
         _cached = _open_title_get(self.provider, self.owner, self.repo) if _use_cache else None
         if _cached is not None:
@@ -793,6 +852,9 @@ class VcsApiClient:
         page = 1
         _complete = False
         while page <= max_pages:
+            # 2026-11-22：路径按卡方言派生（此前硬编码 /repos/… 对 gitlab 是
+            # 不存在的路由，恒 404 → 查重被误报成「token 可能失效」）。
+            # GitLab 侧 state 取值是 opened（不是 open），列表返回裸数组。
             data = self._request(
                 "GET",
                 self._generic_path(
@@ -833,6 +895,8 @@ class VcsApiClient:
                 _complete = True
                 break
             page += 1
+        # Issue #4450：补查重模式不回写缓存（_seen 已被 exclude 过滤，回写会
+        # 让正常查重路径漏记被过滤的那一单）
         if _use_cache:
             _open_title_put(self.provider, self.owner, self.repo, _seen, _complete)
         return _found  # type: ignore[return-value]
@@ -857,6 +921,7 @@ class VcsApiClient:
     def merge_pr(self, pr_number: int, merge_method: str = "", title: str = "") -> dict:
         _body = {k: v for k, v in {"merge_method": (merge_method or "").strip(),
                                    "title": (title or "").strip()}.items() if v}
+        # D22：gitlab 方言 squash 语义保留，其余透传 merge_method
         if self._dialect_is_gitlab():
             _gl_body = {"squash": True} if _body.get("merge_method") == "squash" else {}
             _resp = self._request("PUT", self._generic_path(
@@ -922,6 +987,9 @@ class VcsApiClient:
                         f"?state={state}&per_page=100&page={page}")
                 return self._request("GET", path)
         else:
+            # head 过滤形态按卡 pr_head_filter（owner_ref=GitHub "owner:branch" 缺省；
+            # bare_ref=v5 家族裸 ref——gitcode 实弹实测 owner:ref 返回空列表，发错
+            # 形态会把列表过滤成空导致 branch_guard fail-open）
             _head_val = (f"{self.owner}:{head}"
                          if getattr(_card, "pr_head_filter", "owner_ref") == "owner_ref"
                          else head)
@@ -958,6 +1026,7 @@ class VcsApiClient:
             log.warning(f"gitlab assignee resolve failed ({_raw}): {e}")
             return []
         if not isinstance(users, list):
+            # 网络/HTTP 错误 dict：指派是可选语义，解析不到只告警放弃。
             log.warning(f"gitlab assignee resolve failed ({_raw}): {users}")
             return []
         for u in users:
@@ -1102,6 +1171,7 @@ class VcsApiClient:
                                  timeout: int = USER_ATTACHMENT_TIMEOUT) -> dict:
         return _download_user_attachment(url, self.token, max_size=max_size, timeout=timeout)
 
+    # === Issue #5316：user-attachments 评论非媒体附件（文档/代码/压缩包）鉴权下载 ===
 
     def download_user_attachment_file(self, url: str, max_size: int = USER_ATTACHMENT_MAX_SIZE,
                                       timeout: int = USER_ATTACHMENT_TIMEOUT) -> dict:
@@ -1132,6 +1202,7 @@ class VcsApiClient:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}access_token={self.token}"
         elif auth == "token_header":
+            # 存量 github 形态：Authorization: token <t> + v3 Accept（逐字节保留）
             headers["Authorization"] = f"token {self.token}"
             headers["Accept"] = "application/vnd.github.v3+json"
         elif auth == "private_token":
@@ -1154,6 +1225,8 @@ class VcsApiClient:
             path = f"/projects/{self._project_path}{gitlab_style}"
             return self._assert_gitlab_path(path)
         if card and card.dialect == "gitlab":
+            # 漏传 gitlab_style 就是在拼一条 GitLab 不存在的 `/repos/...`：
+            # 静默 404 会被上层解读成「不存在」，比报错危险得多（查重/探活全失效）。
             raise VcsPathContractError(
                 f"{self.provider}: gitlab 方言端点必须给出 gitlab_style"
                 f"（收到 github 形态 {github_style!r}）")
@@ -1189,8 +1262,10 @@ class VcsApiClient:
             from src.domains.mgmt.public import bot_token_status as _bts_proxy
             _rbs = _bts_proxy()
             _rk = to_repo_key(f"{self.owner}/{self.repo}", provider=self.provider)
+            # 「哪个凭据失败」：只有真正的仓库 bot token 才进入失效记忆。
             if not _rbs.is_repo_bot_token(_rk, self.token):
                 return
+            # 「凭据失效 vs 权限不足」：在线验证也 401 才标记（同 detect_and_mark_expired）。
             if not _verify_bot_token_401(self.provider, self.token):
                 return
             _rbs.record_invalid(_rk)
@@ -1216,6 +1291,9 @@ class VcsApiClient:
                 else:
                     body = json.dumps(data).encode("utf-8") if data else None
                 req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+                # Issue #2084（#2084 移植）：上游超时可配（默认 25s < CLI 30s）。
+                # 调用链未显式传非默认超时（_request 默认 30 哨兵）时按 env 可配
+                # 上游超时错开（GRAPE_UPSTREAM_TIMEOUT_SECONDS），显式值按调用方。
                 from src.domains.mgmt.user.repo_manager import upstream_timeout_seconds
                 if timeout == 30:
                     timeout = upstream_timeout_seconds()
@@ -1226,6 +1304,9 @@ class VcsApiClient:
                     if _span is not None:
                         _span.set_attribute("http.status_code", _status)
                         _span.set_attribute("vcs.result", "ok" if "error" not in payload else "api_error")
+                # C-3（架构闸）：外部 VCS **成功**调用也要留一行接口日志（方法 + 脱敏 URL
+                # + 耗时 + 状态码）——此前成功路径只有 OTel span，限流/慢调用没有时间线。
+                # 写操作 info（每次写都需可归因），读操作 debug（避免轮询刷屏）。
                 _elapsed_ms = (time.monotonic() - _t0) * 1000
                 _ok_line = (f"VcsApiClient: {method} {redact_url(url)} → {_status} "
                             f"({_elapsed_ms:.0f}ms)")
@@ -1235,12 +1316,17 @@ class VcsApiClient:
                     log.info(_ok_line)
                 return payload
             except urllib.error.HTTPError as e:
+                # Issue #4343：错误 dict 增补 error_code 分类（404→not_found /
+                # 401,403→auth_failed / >=500→upstream_error / 其余 http_error），
+                # 供调用方编程区分「不存在」与「鉴权/网络故障」（负缓存只认 404）。
                 err_body = ""
                 try:
                     err_body = e.read().decode()
                 except Exception:
                     pass
                 _err_code = _status_to_error_code(e.code)
+                # Issue #6026：上游 400 账号安全策略拦截 → 结构化错误码，不重试。
+                # 命中特征时覆盖通用 http_error/auth_failed，供调用方/任务收尾编程判别。
                 _security_detail = None
                 try:
                     from src.kernel.account_security import (
@@ -1252,10 +1338,18 @@ class VcsApiClient:
                     _security_detail = None
                     log.debug(f"VcsApiClient: account security classify skipped: "
                               f"{type(_ase).__name__}: {_ase}")
+                # Issue #4343 / PR #2245 C2：读路径 404 是「资源不存在」的语义结果而非
+                # 运行故障，但**不能整体降 DEBUG**——负缓存只覆盖 get_issue 一条读路径，
+                # 其余（repo info / branches / tree / contents / labels / milestones）
+                # 若零留痕，孤儿仓库/删库/owner 拼错在运维侧无法归因。
+                # 折中：所有 404 一律走下面的「仓库+资源+错误码」窗口聚合，窗口内只留
+                # 首条 WARNING，后续折叠为 debug 计数；这样既降噪又不丢可归因记录。
                 if method == "GET" and e.code == 404 and _ref_404_log_quiet(url):
                     log.debug(f"VcsApiClient: {method} {redact_url(url)} → HTTP 404 "
                               f"(covered by ref-404 negative cache)")
                 else:
+                    # Issue #3759：上游 4xx 在此同样逐次刷 WARNING（孤儿仓库卡 404 轮询的
+                    # 另一半噪声源）。按「仓库 + 资源 + 错误码」窗口聚合，窗口内只留首条。
                     try:
                         _dec = _error_log_deduper().note(
                             _error_log_key(url, e.code))

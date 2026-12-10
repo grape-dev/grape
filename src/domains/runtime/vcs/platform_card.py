@@ -8,6 +8,8 @@ import threading
 from dataclasses import dataclass, field
 
 from src.kernel.config import log
+# F-C（Issue #5302）：webhook 归一化声明位的默认值只有一份（card_defaults），
+# canonical 出口与平台卡 Builder 共用，避免两处各自维护而相互漂移。
 from src.kernel.repo_key import parse_repo_key
 
 from src.domains.runtime.vcs.card_defaults import (  # noqa: E402
@@ -28,6 +30,7 @@ _VALID_WEBHOOK_DIALECTS = ("github_web", "gitee_v5", "gitlab_v4")
 _VALID_CLONE_AUTH = ("x_access_token", "oauth2", "basic_password")
 
 _PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# host 为裸主机名（可带合法端口），不含 scheme/路径/内嵌凭据。
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
 
 
@@ -41,22 +44,33 @@ class PlatformCard:
     webhook_path: str
     event_header: str
     api_base: str
+    # 必须显式声明（不按 dialect 派生——同为 github API 方言的 gitcode/gitee webhook
+    # 形态实为 v5，派生会静默换家族）；未声明时托管消费侧 fail-closed（D105-17 冻结
     api_auth: str
     webhook_verify: str = "hmac"
     webhook_dialect: str = ""
+    # D105-19：平台默认 workflows 写权限（三态回退位，替代 provider=="github" 硬分派）。
+    # github=False（App token 无 workflow scope，push 前删 .github/workflows）；其余平台 True。
     workflows_write: bool = True
     create_repo_options: bool = False
+    # 空=使用系统 CA；改卡即生效，不引入环境变量。
     clone_auth: str = "x_access_token"
     token_env: str = ""
     bot_username: str = ""
     user_images_base: str = ""
     download_base: str = ""
     ca_bundle: str = ""
+    # =存量 github 语义；bare_ref=裸分支名——gitcode 实弹实测：owner:ref 形态返回空
+    # 列表、裸 ref 命中，gitee v5 同家族口径）。发错形态=服务端过滤成空→branch_guard
+    # fail-open 守卫失效，故形态进卡不按 dialect 猜。
     issue_search: bool = False
     issue_write_form: str = "repo_path"
     branch_create_form: str = "form"
     pr_head_filter: str = "owner_ref"
+    # 2026-11-13 if/else 收口：仓库 token 统一读链补充回落能力位（见 build 卡注释）
     owner_identity_token_fallback: bool = False
+    # （小写下划线）。默认 None=键缺席 → _pflag 回退模块开关（存量行为零变化）；
+    # 卡显式声明（含 False）优先。Builder 只接受 bool；管理面"能力"tab 经卡驱动
     milestone_verify_readback: "bool | None" = None
     milestone_id_resolve_to_number: "bool | None" = None
     milestone_due_on_required: "bool | None" = None
@@ -72,6 +86,9 @@ class PlatformCard:
     pr_comment_endpoint: str = "pulls"
     pr_labels_via_issues: bool = False
     git_tree_family: str = "v5"
+    # F4/D106 终态口径：空串=无物理列，仓库凭据唯一落点=grape_t_repo_credentials
+    # （repo_key × cred_type 至多一行；契约见 configs/platforms/SCHEMA.md）
+    # 代码侧不写平台名——deps.py 的兼容别名由本字段派生（模块级 __getattr__）。
     token_storage_field: str = ""
     webhook_token_field: str = ""
     session_token_field: str = ""
@@ -80,7 +97,11 @@ class PlatformCard:
     pat_create_url: str = ""
     brand_color: str = ""
     legacy_token_symbol: str = ""
+    # 台阶3：资源 API 声明化映射段（空=未声明，走 providers 模块回退）。
+    # 形态见 _build_resources；github 系 REST 形态为缺省（新卡最少配置）。
     resources: dict = field(default_factory=dict)
+    # D105-14 评审差距一：能力显式声明（可选）。空=未声明（存量四平台，
+    # 走既有推断不限制）；非空=白名单，消费侧对未声明能力 fail-closed 显式拒绝。
     capabilities: tuple = ()
     event_map_overrides: dict = field(default_factory=dict)
     fields_overrides: dict = field(default_factory=dict)
@@ -106,6 +127,8 @@ class PlatformCardMissingError(ValueError):
     code = "platform_not_registered"
 
     def __init__(self, provider: str, detail: str = "", code: str | None = None):
+        # code 可覆盖类属性：取卡通道不可用时传 platform_card_contract_unavailable，
+        # 让上游按「修链路」而不是「配卡」分流（2026-11-21）。
         if code:
             self.code = code
         self.provider = provider
@@ -176,6 +199,8 @@ def _build_ca_bundle(provider: str, raw: dict) -> str:
 _VALID_QUERY_STATES = {"open", "closed", "all"}
 
 
+# D105-14 评审差距一：能力枚举（随卡驱动覆盖演进而扩充；新增须同步消费侧检查点）。
+# 形态 "<resource>.<op>" 与 resources.rules 键同构 + 基础设施能力。
 _VALID_CAPABILITIES = {
     "issues.query", "issues.create", "issues.update",
     "pulls.create", "pulls.comment",
@@ -194,6 +219,7 @@ def _build_capabilities(provider: str, raw: dict, rules: dict) -> tuple:
         raise PlatformCardError(
             f"{provider}: capabilities 含未登记能力 {sorted(unknown)}，"
             f"允许枚举: {sorted(_VALID_CAPABILITIES)}（新增须同步消费侧检查点）")
+    # 覆盖一致性（仅对 "<resource>.<op>" 形态；基础设施能力不查 rules）
     from src.domains.runtime.vcs.providers import _MODULES
     for cap in caps:
         if "." not in cap:
@@ -336,6 +362,8 @@ def _canonical_event_names() -> frozenset:
             PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
             DEPLOY_START, DEPLOY_FINISH,
         )
+        # NON_EVENT_TYPE_VALUES（card_defaults.py）= event_types.py 未登记但归一化结果里
+        # 合法出现的占位值（ping/tag_push/unknown），卡文件声明这些值不得被判非法。
         _CANONICAL_EVENT_NAMES = frozenset(
             set(ALL_ISSUE_EVENTS) | set(ALL_PR_EVENTS) | {
                 PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
@@ -462,6 +490,8 @@ def _opt_bool(raw: dict, key: str) -> "bool | None":
     return None
 
 
+# 覆盖层领域对象在 card_overrides.py（值对象 + 纯函数），表行投影在 card_projection.py。
+# 这里保留同名薄壳：卡域的历史公开面（被 admin/测试直接引用），实现只此一份。
 from src.domains.runtime.vcs.card_overrides import (  # noqa: E402
     CardOverrides as _CardOverrides,
     diff_card_fields as _diff_card_fields,
@@ -503,6 +533,9 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     webhook_verify = raw.get("webhook_verify", "hmac" if dialect == "github" else "token_compare")
     if webhook_verify not in _VALID_WEBHOOK_VERIFY:
         raise PlatformCardError(f"{provider}: webhook_verify 必须是 {'/'.join(_VALID_WEBHOOK_VERIFY)}")
+    # D105-19：webhook 形态（github_web/gitee_v5）。必须卡显式声明——同为 github
+    # API 方言的 gitcode/gitee webhook 形态实为 v5，从 dialect 派生会静默换家族，
+    # 故不做缺省推导；未声明时托管消费侧 fail-closed（显式报错，不猜）。
     webhook_dialect = str(raw.get("webhook_dialect")
                           or _dialect_default(dialect, "webhook_dialect", host) or "")
     if webhook_dialect and webhook_dialect not in _VALID_WEBHOOK_DIALECTS:
@@ -523,6 +556,11 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     pr_head_filter = str(raw.get("pr_head_filter") or "owner_ref")
     if pr_head_filter not in ("owner_ref", "bare_ref"):
         raise PlatformCardError(f"{provider}: pr_head_filter 必须是 owner_ref/bare_ref: {pr_head_filter!r}")
+    # 2026-11-13 if/else 收口配套：仓库 token 统一读链的补充回落能力位。
+    # true = 标准策略链（session→repo_bot→global→user(host_user_id)）全空后，
+    # 再按仓库 owner 用户名查其该平台 identity token（D32-补丁语义下沉，
+    # 原为 db.get_github_token 尾段专属回落）。新平台需要该语义时卡内声明即可，
+    # 零代理/DB 层平台分支。
     owner_identity_token_fallback = bool(raw.get("owner_identity_token_fallback", False))
     pr_comment_endpoint = str(raw.get("pr_comment_endpoint") or "pulls")
     if pr_comment_endpoint not in ("pulls", "issues"):
@@ -558,6 +596,8 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         branch_create_form=str(raw.get("branch_create_form", "form")),
         pr_head_filter=pr_head_filter,
         owner_identity_token_fallback=owner_identity_token_fallback,
+        # S40-S42：代理能力键上翻——键缺席 None（_pflag 回退模块开关，存量零变化），
+        # 显式声明（含 False）优先。raw.get(...) or None 归一空串/缺省→None。
         milestone_verify_readback=_opt_bool(raw, "milestone_verify_readback"),
         milestone_id_resolve_to_number=_opt_bool(raw, "milestone_id_resolve_to_number"),
         milestone_due_on_required=_opt_bool(raw, "milestone_due_on_required"),
@@ -573,12 +613,18 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         pr_comment_endpoint=str(raw.get("pr_comment_endpoint", "pulls")),
         pr_labels_via_issues=bool(raw.get("pr_labels_via_issues", False)),
         git_tree_family=str(raw.get("git_tree_family", "v5")),
+        # F4/D106（凭据存储终态化第一批）：token_storage_field / webhook_token_field
+        # 显式 "" 被尊重（=无物理列，凭据只落 grape_t_repo_credentials 单表）；仅键缺席时
+        # 才回退派生列名（gitcode/github 存量列语义）。契约见 configs/platforms/SCHEMA.md。
         token_storage_field=_explicit_or_default(raw, "token_storage_field", f"bot_{provider}_token"),
         webhook_token_field=_explicit_or_default(raw, "webhook_token_field", f"{provider}_webhook_token"),
         session_token_field=str(raw.get("session_token_field") or f"repo_{provider}_token"),
         global_bot_meta_key=str(raw.get("global_bot_meta_key") or f"global_bot_{provider}_token"),
         global_bot_status_meta_key=str(raw.get("global_bot_status_meta_key")
                                        or f"global_{provider}_bot_token_status"),
+        # 方言默认优先：GitLab 17.0 起 PAT 页从 /profile/personal_access_tokens 迁到
+        # /-/user_settings/personal_access_tokens（旧路由移除后是 404），gitcode/gitee 仍是
+        # /profile/...，所以不能一个模板套所有方言。
         pat_create_url=str(raw.get("pat_create_url")
                            or _dialect_default(dialect, "pat_create_url", host)
                            or f"https://{host}/profile/personal_access_tokens"),
@@ -596,6 +642,10 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     )
 
 
+# Issue #3580 复审：方言族默认值——自建实例只给 dialect + host 即可接入。
+# 为什么只有 gitlab：该方言当前只有 gitlab_v4 一族 webhook（1:1 映射），按方言推导
+# 不会换族；github 方言下 gitcode/gitee 实为 gitee_v5（D105-19 因此禁止推导）。
+# 只补「键缺席」的字段，卡里显式给值一律优先（少数自建实例 API 前缀不同可覆盖）。
 _DIALECT_DEFAULTS: dict[str, dict] = {
     "gitlab": {
         "api_base": "https://{host}/api/v4",
@@ -646,10 +696,15 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
         "api_base": "https://gitlab.com/api/v4", "api_auth": "private_token",
         "webhook_verify": "token_compare", "clone_auth": "oauth2",
         "download_base": "https://gitlab.com",
+        # F4/D106：凭据存储终态化——gitlab 仓凭据只落 grape_t_repo_credentials，
+        # 不再派生 managed_repos 物理列（gitee 同口径走 configs/platforms/gitee.json）。
         "token_storage_field": "", "webhook_token_field": "",
     },
 }
 
+# F-C（Issue #5302）：configs/platforms/*.json 只是「内置默认 + 首次种子」，
+# 目录缺失时仍要能起卡（断言 22）。这里补齐代码内置默认的 webhook 声明位与
+# gitee 卡——卡文件被移走后，已有平台行仍是事实源，但新库/无行时需要默认兜底。
 _DEFAULT_WEBHOOK_DECLARATIONS: dict[str, dict] = {
     "gitcode": {
         "webhook_action_map": {
@@ -698,6 +753,8 @@ _DEFAULT_WEBHOOK_DECLARATIONS: dict[str, dict] = {
         },
     },
 }
+# 建卡默认值不得写字面量：统一引用 card_defaults（唯一默认源），否则改一处
+# 另一处会静默分叉（架构守护 PR #2854 A8）。
 _DEFAULT_WEBHOOK_PATHS = {
     "webhook_body_paths": DEFAULT_BODY_PATHS,
     "webhook_content_key_paths": DEFAULT_CONTENT_KEY_PATHS,
@@ -734,6 +791,9 @@ _CACHE: dict[str, PlatformCard] = {}
 _cache_lock = threading.Lock()
 _cache_ts: float = 0.0
 _CACHE_TTL = 300.0
+#: 最近一次装配是否降级（"" = 正常）。取值见 card_sources 的 degraded：
+#: "contract_unavailable" / "contract_error" / "contract_empty"。
+#: 与卡缓存同生命周期（_load_cards 每次重建都会覆盖），读它的人就是读卡的人。
 _degraded_reason: str = ""
 _loaded = False
 
@@ -778,6 +838,11 @@ def _builtin_raws_from_dir(dir_path: str) -> "dict[str, dict]":
 
 
 _TABLE_SKIP = {"id", "provider", "source", "config_hash", "created_at", "updated_at", "enabled"}
+# 契约列**镜像**（与 mgmt.public._PLATFORM_CARD_COLUMNS 同序，凭据列不出域）。
+# F-C（Issue #5302）：webhook_* 五个声明位归平台行（卡文件只作默认/首次种子）。
+# Issue #3632 起运行时不再用本清单做投影——列白名单只由 mgmt 契约/owner 原语
+# 提供（避免第二份投影漂移）；此常量只作为静态锚点，供
+# tests/runtime/test_platform_config_keys_accepted.py 校验两侧清单不漂移。
 _PLATFORM_CARD_COLUMNS = (
     "provider", "name", "dialect", "host", "api_base", "api_auth", "webhook_path",
     "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
@@ -790,6 +855,7 @@ _PLATFORM_CARD_COLUMNS = (
     "webhook_action_map", "webhook_body_paths", "webhook_content_key_paths",
     "webhook_redact_keys", "webhook_object_family_paths",
 )
+# 2026-11-14：凭据能力表已删除；这些字段只在平台卡文件里声明（见 configs/platforms/*.json）
 
 
 def _table_source() -> "object":
@@ -828,6 +894,7 @@ def _build_cards(include_overrides: bool = True) -> "dict[str, PlatformCard]":
 
     _ov_source = None
     if include_overrides:
+        # A2：管理面覆盖层（meta `vcs_platform_overrides`）作为装配链最后一层
         from src.domains.mgmt import public as _mgmt_public
         from src.domains.runtime.vcs.card_overrides import META_KEY as _OV_KEY
 
@@ -881,6 +948,9 @@ def _load_cards() -> None:
     global _loaded, _cache_ts
     if _loaded and (time.time() - _cache_ts < _CACHE_TTL):
         return
+    # 构建阶段刻意不持锁：并发重建最多多读一次库（幂等结果），换来
+    # 「_cache_lock 只在换缓存那一瞬持有，且期间绝不碰 DB」——这是消除
+    # 与 session_manager.db_lock 反序死锁的结构性前提（见 _build_cards 注释）。
     cards = _build_cards()
     with _cache_lock:
         _CACHE.clear()

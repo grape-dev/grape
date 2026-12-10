@@ -11,14 +11,20 @@ BOUND = "bound"
 PARTIAL = "partial"
 UNBOUND = "unbound"
 
+# 派发前绑定全失效 → 快速失败窗口（Spec：60–120s，默认 120s）。仅对「声明了绑定
+# 但全部解析不到实例」生效；不影响 #5360 的 unclaimed 宽限与 900s 安全网。
 _FAST_FAIL_DEFAULT = 120
 _FAST_FAIL_MIN = 60
 _FAST_FAIL_MAX = 900
 _FAST_FAIL_ENV = "BINDING_FAST_FAIL_SECONDS"
 
+# 连续 N 次 unclaimed 后自动降级的阈值（Spec 默认 3）。
 _DEGRADE_DEFAULT = 3
 _DEGRADE_ENV = "BINDING_UNCLAIMED_DEGRADE_THRESHOLD"
 
+# 周期巡检收敛窗口（同 scene+agent 的 unbound 告警窗口内只完整输出一次）。
+# 三个数值均为临时工程占位（非 measured），env 可覆盖；定案证据缺口见
+# docs/issue-5469/pending-values.md。
 _SWEEP_ALERT_WINDOW_ENV = "BINDING_SWEEP_ALERT_WINDOW"
 _SWEEP_ALERT_TTL_ENV = "BINDING_SWEEP_ALERT_TTL"
 _SWEEP_MAX_KEYS_ENV = "BINDING_SWEEP_MAX_KEYS"
@@ -26,6 +32,9 @@ _sweep_state: dict = {}
 _sweep_lock = threading.Lock()
 _sweep_last_at = 0.0
 
+# A13 观测接入（架构守护终审 2026-12-08）：绑定健康 unbound/degraded/fast-fail 三计数。
+# 注册失败降级 None 不阻断判定路径；重导入经 registry 锚点复用同一实例（模式对齐
+# a2a_sha_authority.py / stale_uid.py 的 _obs_counter，避免 DuplicateTimeseries）。
 _BINDING_HEALTH_ANCHOR = "_grape_runtime_binding_health_total"
 
 
@@ -88,6 +97,9 @@ def degrade_threshold() -> int:
     return _int_env(_DEGRADE_ENV, _DEGRADE_DEFAULT, 1, 100)
 
 
+# <undecided: 需要巡检告警频次、(repo, scene, agent) 组合规模分布与告警
+# 重复率测量定案；当前默认值均为临时工程占位，见
+# docs/issue-5469/pending-values.md>
 def sweep_alert_window() -> int:
     return _int_env(_SWEEP_ALERT_WINDOW_ENV, 300, 60, 3600)
 
@@ -142,6 +154,7 @@ def scene_binding_state(scene_id: str, agent_type: str, repo_key: str = "",
             continue
         if xi > 0:
             ids.append(xi)
+    # uid 优先（读侧权威），存量 id 节点回落 id
     try:
         from src.domains.runtime.engine.engine_select import (
             _engines_by_ids, _engines_by_uids, _norm_repo, load_engine_selection,

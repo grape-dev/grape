@@ -12,26 +12,50 @@ from src.kernel.repo_key import to_repo_key
 VCS_STATUS_OK = "ok"
 VCS_STATUS_MISSING = "vcs_missing"
 
+#: 退避档位（秒）：5min → 15min → 60min 封顶。封顶 1h 即验收项「≤1 次/小时」。
 PERMANENT_BACKOFF_SECONDS = (300, 900, 3600)
 
+#: 只有「资源在给定 URL 上不存在」的 404/410 才可能构成**仓库级**事实。400/401/403/422
+#: 是「这一次请求/这一方凭据」的问题（非法编号、token 过期、无权限、参数不合法），
+#: 既不能证明仓库已删，也不能代表其它调用方——QA 复审 Required 1 的口径。
 REPO_ABSENCE_STATUSES = frozenset({404, 410})
 
+#: 台账写入的凭据主体：
+#: - ``CREDENTIAL_REPO``：平台仓储读 token（巡检/订阅读路径），探测与读用同一凭据，
+#:   「读不到 issue」与「看不到仓库」同源，结论对这条链路可信；
+#: - ``CREDENTIAL_CALLER``：调用方自带凭据（用户态 API）。它对仓库的可见性与平台凭据
+#:   无关（私有仓/机器人失可见性时上游 /repos 同样返 404），**不得写仓库级台账**。
 CREDENTIAL_REPO = "repo"
 CREDENTIAL_CALLER = "caller"
 
+#: 探测上游仓库的单请求超时（探测失败按 unknown fail-open，不误熔断）。
+#: 五源 = 项目实测：批量复核 8 并发下上游 /repos 正常响应 < 1s，5s 覆盖 3 倍抖动余量；
+#: 与同文件 STATE_CACHE_TTL(30s)、NOTE_MIN_INTERVAL(30s) 一起构成「30s 一轮最多 1 次探测」
+#: 的预算。网关侧超时若长于 5s，探测本身仍按 fail-open 处理，不会误熔断。
 PROBE_TIMEOUT_SECONDS = 5
 
+#: 进程内台账缓存 TTL：多副本一致性以 DB 为准，缓存只防「同一轮每个 issue 各查一次库」。
 STATE_CACHE_TTL_SECONDS = 30.0
 
+#: 同一仓库「永久失败记账」的最小间隔（秒）。批量复核是 8 并发 × N 条 issue，
+#: 若每条 404 都读一次库再写一次台账，孤儿仓库卡会把 DB 打成热点。间隔内的重复
+#: 失败只返回当前状态（不写），首次失败/到点探测不受影响。
+#: 用注入的 now（逻辑时间）判定，测试可精确构造。
 NOTE_MIN_INTERVAL_SECONDS = 30.0
 
+#: 放行一次探测后的**租约**：占位期间同一仓库的其它并发读一律继续短路（0 上游）。
+#: 8 并发批量复核在同一个 due 时点只允许 1 个线程走出熔断；租约短于最小退避档位
+#: （300s），到期仍未落新状态时允许下一个线程再放行一次。
 PROBE_LEASE_SECONDS = 60.0
 
 _STATE_CACHE: dict[str, tuple[float, dict]] = {}
 _LAST_NOTE_AT: dict[str, datetime] = {}
+#: repo_key -> 探测租约到期时刻（time.monotonic）
 _PROBE_LEASES: dict[str, float] = {}
 _CACHE_LOCK = threading.Lock()
 
+#: 调用方错误日志的窗口去重器（惰性单例）。窗口与上游日志同源：
+#: ``GRAPE_UPSTREAM_LOG_WINDOW_SECONDS``（默认 60s，与巡检/回填周期同量级）。
 _CALLER_LOG_DEDUPER = None
 _CALLER_LOG_LOCK = threading.Lock()
 
@@ -218,6 +242,7 @@ def probe_repo(repo_key: str, *, client=None) -> str:
     if str(status) == "404":
         return "missing"
     if err:
+        # 401/403 可能是 token 局部失效或权限错配——探测不确定就不熔断（fail-open）。
         return "unknown"
     return "exists"
 
@@ -258,10 +283,12 @@ def allow_read(repo_key: str, *, now: Optional[datetime] = None) -> tuple[bool, 
     rk = to_repo_key(repo_key)
     lease_until = _now_dt + timedelta(seconds=PROBE_LEASE_SECONDS)
     with _CACHE_LOCK:
+        # 单次持锁完成「判断 + 置位」：并发线程里只有一个能看到未占位状态。
         existing = _PROBE_LEASES.get(rk)
         if existing is not None and time.monotonic() < existing:
             return False, st
         _PROBE_LEASES[rk] = time.monotonic() + PROBE_LEASE_SECONDS
+    # 占位同时前移台账时间：其它进程/其它副本从 DB 也看到「已放行一次」。
     try:
         _update_state(rk, {"vcs_next_probe_at": _iso(lease_until)})
     except Exception as exc:  # noqa: BLE001 - 占位写失败只退回进程内单飞
@@ -287,6 +314,9 @@ def note_caller_error(repo_key: str, status_code: Any, *,
     rk = to_repo_key(repo_key)
     if not rk or not is_permanent_status(status_code):
         return state(rk)
+    # QA 复审 Optional：调用方轮询不存在的 issue 时本函数逐请求打一条 info，会抵掉
+    # 本 Issue 的降噪收益 → 复用 kernel 的窗口去重（同 key 窗口内首条 info，其余
+    # 降 debug 并计入折叠数），窗口长度与上游日志同源（GRAPE_UPSTREAM_LOG_WINDOW_SECONDS）。
     _msg = (f"issue_poll_breaker: caller-scoped permanent failure {rk} "
             f"(status={status_code} on {operation or 'read'}); "
             f"repo ledger untouched (credential/request error, not repo absence)")
@@ -308,6 +338,7 @@ def note_permanent_failure(repo_key: str, status_code: Any, *,
         return note_caller_error(rk, status_code, operation=operation, now=now)
     _now_dt = _now(now)
     if _throttle_note(rk, _now_dt):
+        # 同仓库短时间内的重复失败：不重复读库/写台账（告警量也不放大）。
         return state(rk)
     st = state(rk, fresh=True)
     fail_count = int(st.get("vcs_fail_count") or 0) + 1
@@ -332,10 +363,14 @@ def note_permanent_failure(repo_key: str, status_code: Any, *,
                 f"next_probe={fields['vcs_next_probe_at']}); per-issue VCS reads "
                 f"are short-circuited until then")
         elif result == "exists":
+            # 仓库确实存在 → 只是这条 issue 不在上游：不熔断仓库，并清除既有熔断。
             fields["vcs_status"] = VCS_STATUS_OK
             fields["vcs_missing_since"] = ""
             fields["vcs_next_probe_at"] = ""
         else:
+            # 探测不确定（无 token/超时/401/403）：**不得**据此解除已确认的熔断
+            # （QA 复审 Required 2-②：一次 5s 超时就把已确认的 vcs_missing 洗白）。
+            # 未熔断时保持 ok；已熔断时保持 vcs_missing 并把探测时间再推迟一档。
             if st.get("vcs_status") == VCS_STATUS_MISSING:
                 fields["vcs_status"] = VCS_STATUS_MISSING
                 fields["vcs_missing_since"] = st.get("vcs_missing_since") or _iso(_now_dt)

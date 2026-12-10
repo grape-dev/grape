@@ -9,6 +9,14 @@ __all__ = ["new_run_id", "allocate_run_id", "run_id_exists", "RunIdConflictError
            "inject_run_env", "bind_takeover_session", "merge_event_run_payload",
            "event_run_id_like_patterns", "dumps_event_payload"]
 
+# Issue #4913：run_id 全局唯一分配。uuid4 碰撞概率极低但非零；并发/异常场景
+# 需要显式冲突错误而非静默复用。注册表（UNIQUE run_id）提供跨进程原子占位，
+# 缺表时退化为跨表存在性检查（滚动升级窗口）。
+# _RUN_ID_MAX_ATTEMPTS=8 数值来源（策略上界）：uuid4 单次碰撞概率 ~2^-122，
+# 连续多次 UNIQUE 冲突只可能来自注册表/生成器异常（时钟/熵源故障），继续盲试
+# 只会放大故障窗口；8 = 「3 轮 × 常见并发重试 2~3 次」的操作上界，超过即判定
+# 注册表异常并显式报 RUN_ID_CONFLICT 转人工，不做无界重试（fail-closed 口径
+# 同 docs/issue-4913/spec.md AC3）。
 RUN_ID_REGISTRY_TABLE = "grape_t_run_id_registry"
 _RUN_ID_MAX_ATTEMPTS = 8
 
@@ -83,6 +91,7 @@ def run_id_exists(run_id: str) -> bool:
             return bool(c.fetchone())
     except Exception as e:
         _log_degrade("run_id_exists failed", e, run_id=_rid)
+        # 读口失败时不把候选当作「已占用」误报；调用方仍会走注册表占位。
         return False
 
 
@@ -128,6 +137,8 @@ def allocate_run_id(prefix: str = "", task_id: str = "",
             registered = False
         if registered:
             return candidate
+        # 注册表缺失（迁移未跑）→ 跨表存在性检查兜底；并发极端下由后续
+        # UPDATE ... WHERE run_id='' 条件写 + 冲突错误兜底。
         try:
             if not run_id_exists(candidate):
                 return candidate
@@ -144,6 +155,8 @@ def _rt_pair():
     return db_pair("runtime")
 
 
+# B2 数值五源（MR !2638 平台复审）：<undecided: 需要并发建任务碰撞率实测；
+# 5 次为 policy bound（uuid4 前 12 位撞号概率极低，5 次重试已覆盖天文数字场景）>。
 _TASK_ID_ATTEMPTS = 5
 
 
@@ -191,6 +204,7 @@ def ensure_task_run(task_id: str, strict: bool = False) -> tuple[str, int]:
         db, lock = _rt_pair()
         with lock:
             c = db.cursor()
+            # 先探列再写：迁移未跑（旧库滚动窗口）不炸主链路
             c.execute("SELECT run_id, generation FROM agent_tasks WHERE id=?", (str(task_id),))
             row = c.fetchone()
             if not row:
@@ -200,6 +214,11 @@ def ensure_task_run(task_id: str, strict: bool = False) -> tuple[str, int]:
             if not run_id:
                 run_id = allocate_run_id(prefix="t", task_id=str(task_id))
                 generation = generation or 1
+                # Issue #4909：条件 UPDATE 原子分配 run_id——并发多路只允许一路
+                # 写入（另一路的 WHERE 不命中），随后回读胜出值，保证同一 task
+                # 的 run_id 唯一可追溯（不再被后写覆盖成两个 run_id）。
+                # Issue #4913：候选值来自 allocate_run_id 的注册表原子占位，
+                # 冲突重试耗尽显式抛 RunIdConflictError，禁止静默复用。
                 c.execute(
                     "UPDATE agent_tasks SET run_id=?, generation=? "
                     "WHERE id=? AND (run_id IS NULL OR run_id='')",

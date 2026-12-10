@@ -7,6 +7,7 @@ from src.kernel.config import log
 _subscribers: dict[str, set[tuple[asyncio.Queue, asyncio.AbstractEventLoop]]] = defaultdict(set)
 _lock = asyncio.Lock()
 
+# 单队列容量：消息量极大时丢弃最旧（实时性优先，补数据靠 since 回源）
 _QUEUE_MAX = 500
 
 
@@ -104,6 +105,7 @@ def _to_payload(m: dict) -> dict | None:
         content = str(d.get("text") or d.get("content") or "")
         payload.update({"tool": tool, "content": content, "input": {}, "output": "",
                         "tool_call_id": tool_call_id, "created_at": _now})
+        # Issue #887：技能来源标注字段透传（绑定值 vs 实际值）
         _ss = d.get("skill_source")
         if isinstance(_ss, dict):
             payload["skill_source"] = _ss

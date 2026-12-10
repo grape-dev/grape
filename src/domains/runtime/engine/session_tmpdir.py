@@ -17,12 +17,18 @@ ENV_WORKSPACE = "GRAPE_SESSION_TMPDIR_WORKSPACE"
 STAGING_DIR_NAME = "opencode"
 WORKSPACE_TMP_DIR_NAME = ".tmp"
 _MARKER_NAME = ".grape-session-tmpdir"
+# Issue #6285：跨 bash 块持久性探针。`/tmp` 可能「存在且可写」却在两次准备之间被清空，
+# 仅在声明路径写标记、下次准备前校验标记，才能识别「可写但不持久」。
 _PERSIST_PROBE_NAME = ".grape-session-persist-probe"
 _PERSIST_EXPECT_NAME = ".grape-session-persist-expect"
 _NONPERSIST_FLAG_NAME = ".grape-session-nonpersist"
 _PROBE_SEEN: dict[str, str] = {}
 _EXPECT_DIRS: dict[str, str] = {}
+# 本进程内已创建的会话目录（task key → 实际路径）。worker 结束清理通常直接读 env；
+# direct 执行路径的 finally 可能拿不到 env，用该登记表兜底清理，避免回退 mktemp 目录泄漏。
 _CREATED: dict[str, str] = {}
+# Issue #6017：工作区 `<workspace>/.tmp` 回退路径。它不属于系统临时暂存根，
+# 清理白名单需单独登记（真源），且交付判定已把 `.tmp/` 当平台物化产物排除。
 _WORKSPACE_CREATED: set[str] = set()
 
 
@@ -242,6 +248,8 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
         if _sandbox_tmpfs_nonpersistent(declared):
             fallback_reason = "sandbox-tmpfs"
         elif _try_prepare(declared):
+            # Issue #6285：写入可写探针后再做「执行前校验」——比对工作区持久化的期望
+            # 令牌与声明目录探针；不清空则保持既有优先级，清空（跨块/跨进程）则回退。
             if _declared_persistent(declared, _ensure_expect_dir(ws_tmp, key)):
                 return _apply_fallback(env, key, declared, "declared")
             fallback_reason = "cleared-between-prepares"
@@ -273,6 +281,9 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
             "workspace .tmp / worker-local session dir (task=%s, issue #6017)",
             declared, task_id)
 
+    # 第二档（Issue #6017）：平台变量已注入但不可写（典型：只读卷）→ 回退到任务
+    # 工作区 `.tmp`。它随 worktree 持久，保证同任务多次 bash 调用共享同一路径。
+    # Issue #6285：可写但跨块被清空 / 沙箱 tmpfs 同样回退到此，并留持久标记。
     if declared and workspace:
         if _try_prepare(ws_tmp, private=True):
             _WORKSPACE_CREATED.add(os.path.realpath(ws_tmp))
@@ -283,6 +294,8 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
                         ws_tmp, task_id)
             return _apply_fallback(env, key, ws_tmp, "workspace")
 
+    # 第三档：worker 本地确定性会话目录 `{临时目录}/opencode/{task_id}`——会话唯一
+    # （不与固定名平铺文件共享），可被 sweeper 覆盖、也可按 task key 清理。
     local = platform_tmpdir(key, root=_worker_temp_root(root))
     if _try_prepare(local):
         if declared:
@@ -291,6 +304,7 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
                     local, task_id)
         return _apply_fallback(env, key, local, "worker-local")
 
+    # 第四档：worker 临时目录不可写时用 mkdtemp（唯一路径仍然满足并发隔离）。
     try:
         fallback = tempfile.mkdtemp(prefix=f"opencode-{key}-")
     except Exception as e:
@@ -344,6 +358,10 @@ def is_staging_path(path: str, *, root: str | None = None) -> bool:
     if not path:
         return False
     real = os.path.realpath(path)
+    # Issue #6017：工作区 `.tmp` 回退目录由本模块创建并登记，允许清理（仅限登记过的
+    # 确切路径，避免把工作区里其它 `.tmp` 内容误删）。`_WORKSPACE_CREATED` 是进程内
+    # 登记，跨进程/重启后为空；此时仅允许清理 `<workspace>/.tmp/<task-key>` 这种带
+    # 本模块 marker 的会话子目录（父目录名为 `.tmp`），不碰 `.tmp` 根与其它内容。
     if real in _WORKSPACE_CREATED:
         return True
     if (os.path.basename(os.path.dirname(real)) == WORKSPACE_TMP_DIR_NAME

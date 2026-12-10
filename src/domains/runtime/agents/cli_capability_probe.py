@@ -51,6 +51,8 @@ def run_capability_probe(
                            text=True, stdin=subprocess.DEVNULL,
                            encoding="utf-8", errors="replace", timeout=timeout)
         out = ((r.stdout or "") + (r.stderr or "")).lower()
+        # 失败原因必须带上 CLI 自己的输出尾部：「exit=1」对使用者毫无信息量，
+        # 真正的病因（ERR_PNPM_EPERM / preinstall guard failed）就在最后几行。
         tail = " | ".join(
             ln.strip() for ln in ((r.stderr or r.stdout or "").strip().splitlines()[-6:])
             if ln.strip())[:400]

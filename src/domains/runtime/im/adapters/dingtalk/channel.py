@@ -23,6 +23,9 @@ from .outbound import DingtalkSender
 
 log = logging.getLogger(__name__)
 
+# Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
+# ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
+# 导入即装，覆盖本通道全部 ws_connect 入口（12.x 无该类时静默跳过）。
 _install_ws_lost_guard()
 
 ACK_DEADLINE_SECS = 3.0
@@ -71,6 +74,9 @@ async def _default_endpoint(app_id: str, app_secret: str) -> tuple:
         "clientId": app_id,
         "clientSecret": app_secret,
         "subscriptions": _subscriptions(),
+        # ⚠️ ua 结尾必须是 "-union"：钉钉按该后缀分配联合接入点
+        #   wss-open-connection-union.dingtalk.com；不带后缀会返回普通接入点，
+        #   握手成功但服务端不下发任何数据（2026-11-04 实测踩坑）
         "ua": "grape-im-engine/1.0-union",
         "localIp": _local_ip(),
     }
@@ -183,6 +189,8 @@ class DingtalkChannel(Channel):
                     f"permanent dingtalk failure: code={err_code}, app disabled")
             raise ChannelError(f"no ws endpoint: code={err_code}")
 
+        # ping 保活必须开：钉钉服务端空闲会主动断流（ping_interval=None 实测每
+        # 20-30s 断一次，表现为 channels 恒为 1 但 reconnects 持续增长）
         async with self._ws_connect(ws_url, ping_interval=20, ping_timeout=20, close_timeout=5) as ws:
             async for raw in ws:
                 if ctx.cancelled:
@@ -205,6 +213,7 @@ class DingtalkChannel(Channel):
                              frame_type, event_type, topic,
                              type(payload.get("data")).__name__)
                 if event_type == "SYSTEM" or frame_type == "SYSTEM" or topic in ("ping", "disconnect"):
+                    # 系统推送（ping/disconnect）：立即回 code=200（不消耗 ACK 时限）
                     await self._safe_send(ws, build_ack_frame(payload))
                     continue
 
@@ -226,6 +235,9 @@ class DingtalkChannel(Channel):
                     msg = event_to_inbound(payload)
                     if msg is None:
                         continue
+                    # Issue #1008 回复目标复用：登记 sessionWebhook（按 conversationId），
+                    # 出站按 BindingKey 复用——不依赖 msgId 形态，空路由回复不再静默丢弃。
+                    # 同时登记 staffId/conversationType：webhook 过期后回落机器人 API 需要它们。
                     _data = payload.get("data") or {}
                     if isinstance(_data, str):
                         try:

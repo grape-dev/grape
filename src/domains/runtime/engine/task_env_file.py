@@ -13,18 +13,28 @@ SENSITIVE_NAME_RE = re.compile(r"KEY|PASSWORD|SECRET|TOKEN", re.IGNORECASE)
 
 ENV_FILE_VAR = "GRAPE_TASK_ENV_FILE"
 
+# 工位 cwd 下的文件名/通配：0600、任务结束清理、git 忽略三处共用同一口径
 ENV_FILE_PREFIX = ".grape-task-"
 ENV_FILE_SUFFIX = ".env"
 ENV_FILE_GLOB = ENV_FILE_PREFIX + "*" + ENV_FILE_SUFFIX
 
+# 文件权限：仅属主可读写（与既有 `.grape-sess-*.tok` 凭据文件同口径，不由本单新定）
 _ENV_FILE_MODE = 0o600
 
+# 随机后缀字节数（32bit 熵）：与既有 `*.tok` 的 `token_hex(4)` 同口径——同 cwd 下
+# 并发任务撞名概率可忽略，另有 `O_EXCL` 兜底（撞名即重来，不会覆盖他人文件）。
 _ENV_FILE_SUFFIX_BYTES = 4
 
+# `git rev-parse --git-path info/exclude` 子进程超时（秒）：与 aishell_acp.prepare_env
+# 既有的同一条调用口径一致；本地命令正常毫秒级返回，5s 只为卡死时不放大任务启动阻塞。
 _GIT_PATH_TIMEOUT_SECONDS = 5
 
+# 会命中 SENSITIVE_NAME_RE 但保有专属通道、必须留在 env 的变量名：
+# GRAPE_SESSION_TOKEN → GRAPE_AUTH_FILE（aishell_acp.prepare_env 写 *.tok，CLI 优先读文件）
 _KEEP_IN_ENV = frozenset({"GRAPE_SESSION_TOKEN"})
 
+# POSIX 环境变量名（shell 里 `export` 不 SyntaxError 的前提）；
+# 非法的键写进文件会让整行失效 → 连合法键一起读不出来，故直接不入文件。
 _POSIX_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
@@ -93,6 +103,7 @@ def parse_env_lines(text: str) -> dict:
             continue
         result[key] = " ".join(parts)
     if pending_key is not None:
+        # 文件被截断在引号内：该键无法确定，丢弃并留痕（不抛）。
         log.warning("task_env_file: unparsable trailing block for key %s (unclosed quote), dropped",
                     pending_key)
     return result
@@ -155,10 +166,15 @@ def write_task_env_file(cwd: str, items: dict) -> "str | None":
             register_git_exclude(cwd, [ENV_FILE_GLOB])
             return path
         import tempfile
+        # 回退目录与主路径同前缀（ENV_FILE_PREFIX）：清理侧只认 basename 前缀
+        # （executor 按 ENV_FILE_PREFIX 判定、清扫按 ENV_FILE_GLOB glob），前缀分叉
+        # 会让 /tmp 凭据文件永久残留（CS4-21）。tempfile 前缀须含目录安全字符，
+        # ENV_FILE_PREFIX 以 "." 开头在 POSIX/Windows tempfile 下均合法。
         fd, path = tempfile.mkstemp(prefix=ENV_FILE_PREFIX, suffix=ENV_FILE_SUFFIX)
         try:
             os.write(fd, content.encode("utf-8"))
         finally:
+            # CS4-21：write 抛错也必须关 fd（否则回退路径每次写失败泄漏一个 fd）
             os.close(fd)
         os.chmod(path, _ENV_FILE_MODE)
         return path

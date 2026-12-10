@@ -9,10 +9,17 @@ __all__ = ["PYTHON_ENV_VARS", "MISMATCH_MARKERS", "mismatch_reasons", "repair_hi
            "GIT_IDENTITY_ENV_VARS", "git_identity_reasons", "git_identity_repair_hint",
            "check_git_identity", "GIT_IDENTITY_FALLBACK_NAME", "GIT_IDENTITY_FALLBACK_EMAIL"]
 
+# Issue #5939：git 提交身份自检（任务 env 为注入侧权威来源；workdir 传入时读 git config）。
+# 兜底身份单点定义于此，pipeline 的注入侧与自检侧共同引用，避免双源漂移。
+# 注意：兜底仅用于 git 提交身份（GIT_COMMIT_* / GIT_AUTHOR_* / GIT_COMMITTER_*），
+# 不写回 BOT_USERNAME——后者还被 issue assignee / PR reviewer 消费，占位账号会 404。
 GIT_IDENTITY_ENV_VARS = ("GIT_COMMIT_USERNAME", "GIT_COMMIT_EMAIL")
 GIT_IDENTITY_FALLBACK_NAME = "coding-agent"
 GIT_IDENTITY_FALLBACK_EMAIL = "coding-agent@users.noreply.gitcode.com"
 
+# MR !3073 R2（B2 五源·占位法）：git config 读取超时（`git config --get` 本地读，秒级应有界）。
+# 该值 UNDECIDED：<undecided: 需要 git config 本地读最坏耗时测量或仓内统一超时常量登记>，
+# 当前 10 为临时工作值（与仓内既有 timeout=10 约定一致），env 可覆盖。
 GIT_CONFIG_READ_TIMEOUT = float(os.environ.get("GIT_CONFIG_READ_TIMEOUT", "10"))
 
 PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
@@ -84,6 +91,7 @@ def sanitize_engine_env(env: dict) -> dict:
     return env
 
 
+# 任务 env 快照（env_extra）同口径净化：防止污染变量随任务下发到子进程。
 sanitize_task_env = sanitize_engine_env
 
 

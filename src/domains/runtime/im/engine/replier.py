@@ -25,6 +25,7 @@ class Replier:
     async def reply(self, out: OutboundMessage) -> SendResult:
         caps = self.caps()
         if out.text and not (caps & Capability.RICH_CARD):
+            # 渠道无富卡能力 → 降级纯文本（markdown 符号由适配器剥离）
             out = OutboundMessage(
                 chat_id=out.chat_id, text=_strip_markdown(out.text),
                 message_type=out.message_type, thread_root=out.thread_root,

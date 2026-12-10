@@ -5,16 +5,22 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 
+#: 任务 ``errors`` 中的审计码（可被 :func:`task_has_resume_marker` 识别）
 CASCADE_RESUME_AVAILABLE = "CASCADE_RESUME_AVAILABLE"
 CASCADE_RESUMED = "CASCADE_RESUMED"
 
+#: 对外/审计可见的标记名（a2a detail、errors.note、result 文案共用）
 RESUME_FROM_CASCADE = "resume-from-cascade"
 
+#: ``agent_tasks.errors`` 只保留最近 N 条（与 transient_retry.TASK_ERROR_SLOTS 对齐）
 _ERROR_SLOTS = 5
 
 _MARKER_CODES = (CASCADE_RESUME_AVAILABLE, CASCADE_RESUMED)
 
 
+# B2 数值五源（MR !2672 平台复审）：50 为有界扫描 policy bound，防 db_lock 内长扫，
+# 与 event_store._QA_VERDICT_SCAN_LIMIT 同款口径；env 可覆盖以便测量后调参。
+# UPSTREAM_DELIVERED_SCAN_LIMIT=<undecided: 需要单 Issue 历史事件量分布测量>
 import os as _scan_env_mod
 _UPSTREAM_DELIVERED_SCAN_LIMIT = int(
     (_scan_env_mod.environ.get("GRAPE_UPSTREAM_DELIVERED_SCAN_LIMIT") or "50").strip() or 50)
@@ -187,6 +193,7 @@ def revive_and_reissue(task_id: str, *, reason: str = "", trigger: str = "cascad
             if not _changed:
                 return {"ok": False, "task_id": task_id, "status": "cancelled",
                         "token_reissued": False, "reason": "race_lost"}
+            # 事件若仍停在级联 cancelled，同步回 pending，供重派/自报继续。
             if _evt_seq:
                 try:
                     c.execute(

@@ -3,10 +3,15 @@ from __future__ import annotations
 _TABLE = "grape_t_plugin_install_requests"
 _RUNTIME_TABLE = "agent_runtimes"
 _COLUMN = ("desired_plugins", "TEXT DEFAULT '[]'")
+# 入队/读取依赖的必需列：存量库若已有残缺同表（列缺失），post_check 必须拦下，
+# 否则放行盖章后 INSERT/SELECT 失败被 `_enqueue_unified_queue` 吞成 comment 降级。
 _QUEUE_REQUIRED_COLUMNS = (
     "plugin_name", "version", "source", "runtime_id", "repo_key",
     "agent_type", "status", "created_at", "updated_at",
 )
+# 存量库若已有残缺同表，除 post_check 拦截外必须能自愈补列，否则「永不盖章 +
+# 每次启动 ERROR 重试」。补列 DDL 用常量默认值（SQLite ALTER ADD COLUMN 不接受
+# 非常量默认），与 post_check/INSERT 依赖的列一一对应。
 _QUEUE_COLUMN_DDL = {
     "plugin_name": "TEXT DEFAULT ''",
     "version": "TEXT DEFAULT ''",

@@ -22,6 +22,7 @@ def main():
 
     _exit, _stderr, _sid = run_once(cmd, timeout, cwd, "opencode")
 
+    # session not found 降级重试——opencode 专属逻辑，不进入公共模块
     if _exit != 0 and session_id and "session not found" in (_stderr or "").lower():
         emit({"type": "text", "content": "[opencode_wrapper] Session not found, retrying..."})
         cmd_retry = ["opencode", "run", "--format", "json", "--dangerously-skip-permissions", prompt]

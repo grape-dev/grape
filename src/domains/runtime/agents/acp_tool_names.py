@@ -4,6 +4,7 @@ UNKNOWN_TOOL = "unknown"
 EDIT_APPROVAL_TOOL = "edit-approval"
 _EDIT_APPROVAL_CALL_ID_PREFIX = "edit-approval"
 
+# 缓存容量上限：单任务内工具调用数远小于此值，超限按插入序淘汰最旧一条防无界增长
 _CACHE_MAX = 4096
 
 

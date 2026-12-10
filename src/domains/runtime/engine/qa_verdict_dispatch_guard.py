@@ -11,8 +11,13 @@ from src.kernel.sha_snapshot import MIN_SHA_LEN as _MIN_SHA_LEN
 
 REASON_VERDICT_ALIGNED = "qa_verdict_head_aligned"
 REASON_VERDICT_DUPLICATE = "qa_verdict_duplicate"
+# Issue #5270：QA pass + head 一致，但本次派发是 rebase/squash 等不改代码的工序类
+# 交办 → 放行（不进入代码修复去重阻断），并落可查询 reason 供审计。
 REASON_PROCEDURE_DISPATCH = "qa_verdict_procedure_dispatch"
 
+# Issue #5270：工序类意图判据。显式字段优先，其次 context/description 文本
+# （必须同时出现「无代码改动」语义与 rebase/squash 等工序语义，避免把
+# 「rebase 后修复冲突」这类真实代码修复误判为纯工序）。
 _PROCEDURE_INTENT_FIELDS = (
     "task_kind", "task_type", "intent", "dispatch_intent", "change_kind",
     "_dispatch_intent",
@@ -40,8 +45,14 @@ _PROCEDURE_OP_RE = re.compile(
     r"|变基|压合|压栈|合并基线|基线同步|纯工序|工序类|流程类|门禁维护",
     re.IGNORECASE,
 )
+# Issue #6133：QA 会话被 infra 中断（SIGHUP/sandbox_evict/exit_code=-1）时归一为
+# infra_error（可重试），不得按 verdict=fail 触发 coding 整改式重派。
+# 两个常量单源定义于 src.api.pipeline_constants，本模块保留别名供既有调用方使用。
 REASON_INFRA_ERROR_RETRY = QA_INFRA_ERROR_RETRY_REASON
 
+# A13 观测接入（架构守护 S0a 整改 2026-11-30）：门禁判定结果计数。
+# 注册失败降级 None 不阻断门禁路径；重导入经 registry 锚点复用同一实例
+# （模式对齐 stale_uid.py _obs_counter，避免 DuplicateTimeseries 置 None）。
 _QA_VERDICT_GUARD_ANCHOR = "_grape_runtime_qa_verdict_guard_total"
 
 
@@ -87,6 +98,7 @@ _SHA_TEXT_RE = re.compile(
 _HEAD_FIELDS = ("delivery_sha", "_review_head_sha", "review_head_sha",
                 "head_sha", "_pr_sub_head_sha", "reviewed_head_sha",
                 "_reviewed_head_sha")
+# Issue #5034 R2：复用 #4842 的有界重试，避免一次抖动即 fail-open 放行重复派发。
 _LIVE_HEAD_ATTEMPTS = 3
 
 # Issue #6406：派发侧显式 head 锚点（worktree HEAD / 已确认交付 head）。它与远端
@@ -150,6 +162,7 @@ def _event_head_sha(payload: dict, result: str = "", summary: str = "") -> str:
     return _extract_sha_from_text(result, summary)
 
 
+# Issue #5202：轮次维度与幂等键解析（QA 派发门禁 / 结论读路径共用）。
 _QA_ROUND_KEY_RE = re.compile(r"qa[-_]?r(\d+)", re.IGNORECASE)
 _ROUND_FIELDS = ("_qa_review_round", "round", "qa_round", "_qa_round",
                  "review_round", "_review_round", "round_number")
@@ -243,6 +256,8 @@ def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
     obj_attrs = payload.get("object_attributes") or {}
     if not isinstance(obj_attrs, dict):
         obj_attrs = {}
+    # Issue #5468 复审：Note Hook 的 object_attributes.iid 是评论自身 id，PR 号在
+    # noteable_iid；noteable_type=MergeRequest 时只能取 noteable_iid，不能回落 iid。
     noteable = str(obj_attrs.get("noteable_type") or "").strip().lower()
     is_note_on_mr = noteable in ("mergerequest", "merge_request",
                                  "pullrequest", "pull_request")
@@ -290,6 +305,7 @@ def latest_qa_verdict(repo_key: str, pr_number) -> dict:
         result = evt.get("result") or ""
         summary = evt.get("summary") or ""
         structured = evt.get("structured")
+        # 一次检测同时拿到 verdict 与 infra 明细，避免 classify 后二次探测漂移。
         _eval = evaluate_qa_conclusion(
             evt.get("status") or "", result, structured,
             failure_info=evt.get("failure_info"),
@@ -412,6 +428,8 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                    infra_reason_code=info.get("infra_reason_code") or "")
         verdict = out["verdict"]
         if verdict == QA_VERDICT_INFRA_ERROR:
+            # Issue #6133：infra 中断不是审查结论，不触发 coding 整改式重派；
+            # 明确区分后交回重试 QA（可重试，非 fail）。
             log.info(f"qa verdict guard: infra_error seq={out['verdict_seq']} "
                      f"reason_code={out['infra_reason_code'] or '-'} "
                      f"(repo={repo_key} pr=#{_pr}); block coding remediation, retry qa")
@@ -478,6 +496,8 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
             out["reason"] = "head_mismatch"
             return out
         if verdict == "pass":
+            # Issue #5270：pass + head 一致时先识别工序类意图；rebase/squash 等
+            # 不改代码的交办放行（保留 head 一致前提），其余仍按「已审完」阻断。
             procedure = detect_procedure_intent(dispatch_payload or {})
             if procedure:
                 out["procedure_intent"] = procedure

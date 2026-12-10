@@ -9,9 +9,14 @@ CONTEXT_SHA_SOURCE = "a2a.context"
 DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
 DELIVERY_SHA_SOURCE_UNRESOLVED = "unresolved"
 
+# 权威口径（用户反馈原文）：本派发 context 若与 GRAPE_DELIVERY_SHA 不一致，
+# context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准。
 AUTHORITY_NOTE = "context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准"
 ALIGNED_NOTE = "context 基准 sha 与 GRAPE_DELIVERY_SHA 指向同一提交"
 
+# A13 观测接入（架构守护 S0a 整改 2026-11-30）：sha 权威对齐结果计数。
+# 注册失败降级 None 不阻断派发路径；重导入经 registry 锚点复用同一实例
+# （模式对齐 stale_uid.py _obs_counter，避免 DuplicateTimeseries 置 None）。
 _A2A_SHA_AUTHORITY_ANCHOR = "_grape_runtime_a2a_sha_authority_total"
 
 
@@ -51,8 +56,11 @@ def _metrics_sha_inc(operation: str, outcome: str) -> None:
             pass
 
 
+# 至少含一个 a-f 的 7~64 位十六进制串（Issue #5440：SHA-1=40 / SHA-256=64）；
+# 排除纯数字（issue/日期等）避免误判，边界断言防止命中更长 alnum 串的片段。
 _SHA_RE = re.compile(r"(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}(?![0-9A-Za-z])")
 
+# 「基准」语义提示词：优先取紧邻这些词的 sha，避免把正文里的其它提交号当基准。
 _BASIS_HINTS = ("为基准", "基准", "base", "head", "sha", "commit", "提交")
 
 
@@ -115,6 +123,10 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
     try:
         if resolver is None:
             from src.domains.runtime.engine.repogit import resolve_pr_head_from_api
+            # B2（平台第2轮复审）：与门禁侧同一解析器同一重试口径
+            # （qa_verdict_dispatch_guard._LIVE_HEAD_ATTEMPTS，#4842 有界重试）
+            # ——避免「门禁3次放行而交付sha侧2次即降级」的分叉归因。
+            # <undecided: 需要 PR head 解析抖动失败率实测定值>。
             try:
                 from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
                     _LIVE_HEAD_ATTEMPTS as _ATTEMPTS)
@@ -150,6 +162,8 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
         "sha_authority": ("delivery_sha" if delivery_sha
                           else ("context_sha" if final_context_sha else "")),
     }
+    # Issue #5514：仅派发路径（capture_base=True）写目标 base 快照；默认 False
+    # 严格保持存量返回结构不变（不额外产出 target_base_sha="" / source=unresolved）。
     if capture_base:
         from src.kernel.sha_snapshot import snapshot_fields
         fields.update(snapshot_fields(base_sha, base_ref, resolved_at=resolved))
@@ -192,6 +206,7 @@ def build_event_sha_echo(payload: dict) -> dict | None:
         "authoritative_sha": ("delivery_sha" if delivery_sha
                               else ("context_sha" if context_sha else "")),
         "authority_note": str(payload.get("sha_authority_note") or ""),
+        # Issue #5514：目标 base sha 快照与失配标记。
         "target_base_sha": str(payload.get("target_base_sha") or ""),
         "target_base_ref": str(payload.get("target_base_ref") or ""),
         "target_base_sha_source": str(payload.get("target_base_sha_source") or ""),

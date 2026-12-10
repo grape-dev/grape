@@ -15,6 +15,7 @@ META_KEY = "vcs_platform_overrides"
 
 _FIELD_ALIAS = {"event_map": "event_map_overrides", "fields": "fields_overrides"}
 
+#: 非「定义字段」：代码派生或凭据域所有，不参与覆盖比较
 _SKIP_FIELDS = {"provider", "resources", "capabilities", "token_env"}
 
 

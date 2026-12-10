@@ -8,6 +8,8 @@ import threading
 
 from src.kernel.config import log
 
+                               # import）实测易吃满 → 超时统一归 ACP_FAIL → healthy
+                               # 震荡。对齐 --version 探测的 20s，并支持 env 覆盖。
 ACP_CHECK_TIMEOUT_DEFAULT = 20
 
 
@@ -168,6 +170,7 @@ def _pyvenv_scripts_dir(python_exe: str) -> str:
         d = os.path.dirname(python_exe)
         if os.path.isfile(os.path.join(d, "pyvenv.cfg")):
             return d
+        # 上溯两级（Windows: venv\Scripts\python.exe → venv\pyvenv.cfg）
         for _ in range(2):
             d = os.path.dirname(d)
             if not d or d == os.path.dirname(d):
@@ -245,6 +248,8 @@ def _hermes_venv_bin_windows(cli: str) -> str:
                 scripts = _pyvenv_scripts_dir(cand)
                 if scripts:
                     return scripts
+        # ② 内容解析失败兜底：launcher 同目录 python.exe（pip/distlib .cmd
+        #    包装器与 python.exe 同处 venv\Scripts，与 .exe 分支同规则）
         if os.path.isfile(os.path.join(launcher_dir, "python.exe")):
             return launcher_dir
         if re.search(r'^\s*@?\s*"?py"?\s', content, re.IGNORECASE):

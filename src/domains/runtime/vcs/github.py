@@ -30,6 +30,7 @@ class GitHubBackend(VcsBackend):
         branch = self._extract_branch(payload)
         title = self._extract_title(payload, event_header)
 
+        # 保留原始 action 和 normalized changes
         payload["_changes"] = changes
 
         from .canonical import build_canonical

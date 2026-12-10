@@ -212,6 +212,8 @@ class TelegramClient:
             self.calls.append({"method": method, "payload": {"chat_id": str(chat_id)},
                                "status": status})
             if status == 429 or (isinstance(body, dict) and body.get("error_code") == 429):
+                # 上传遇 429 必须按 retry_after 用同一份 multipart 重试；旧实现退回
+                # self.call(method, fields) 会退化成不含文件的 JSON 请求，重试必然失败。
                 self.rate_limited += 1
                 if attempt >= self._max_retries:
                     raise TelegramApiError(

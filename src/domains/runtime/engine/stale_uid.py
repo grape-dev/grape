@@ -9,6 +9,7 @@ from src.kernel.config import log
 
 _LOCK = threading.Lock()
 _REPORTS: dict[tuple[str, int], dict[str, Any]] = {}
+# credential_id -> 心跳丢失分支最近一次 ERROR 时间戳（限频用）
 _LOST_LOG_AT: dict[int, float] = {}
 _LOST_TOTAL = 0
 _MAX_REPORTS = 10000
@@ -30,6 +31,15 @@ def retention_s() -> float:
         return 86400.0
 
 
+# prometheus 计数器（注册失败降级 None，不阻断请求路径；同名 Counter 重复
+# 注册抛 ValueError 的历史教训见 runtime.py `_relay_total` 注释——本模块是唯一
+# 定义点，tests 直接 import 本模块，不经第二处注册）。
+#
+# Issue #4000（合入 arch-weekly-11-ljt 后重新收敛）：本模块会在同一进程内被重新导入
+# （tests/conftest.py 的 sys.modules 逐用例隔离），而 insight registry 由会话级夹具
+# 提前载入、跨用例存活——第二次构造同名 collector 抛 DuplicateTimeseries，两个计数器
+# 都被置 None 且逐条 WARNING 溢到相邻用例的 caplog 断言里。构造成功后把对象挂在
+# registry 上做锚点，重导入直接复用同一个 collector：指标连续、告警不再复现。
 _STALE_UID_ANCHOR = "_grape_runtime_v2_stale_uid_total"
 _HEARTBEAT_LOST_ANCHOR = "_grape_runtime_v2_heartbeat_uid_lost_total"
 

@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS skill (
 )
 """
 
+# 技能版本历史（Issue #3168 D6）：每次上传覆盖写一行，版本号强制递增。
 _SKILL_VERSION_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_skill_version (
     id TEXT PRIMARY KEY,
@@ -289,6 +290,11 @@ CREATE TABLE IF NOT EXISTS vod_conversations (
 )
 """
 
+# Issue #3055 B 项口径（勿改本声明）：SQLite 侧 issue_number 的 INTEGER 亲和是**有意
+# 契约**（#995/#2072：数字编号落盘即 int、读侧恒 int；字符串 ident 由 SQLite 动态类型
+# 原样存 text，不存在截断）。MySQL 侧翻译层会把它变成 INT 并在非严格 sql_mode 下静默
+# 截断 ident → 由注册迁移 202611172020（db_setup._fn_issue3055_ident_schema）
+# 在启动时 MODIFY 成 VARCHAR(191)，因此这里保持 INTEGER 声明不动。
 _ISSUE_DDL = """
 CREATE TABLE IF NOT EXISTS issue (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -678,6 +684,15 @@ CREATE TABLE IF NOT EXISTS takeover_sessions (
 )
 """
 
+# Issue #3580/P3：webhook 事件持久收件箱（入队与消费同在 Event 进程）。
+# 幂等键 = (repo_key, delivery_id)；delivery_id 取平台投递 ID 头，缺失则用 body sha256。
+# claim_owner + lease_expires_at 提供租约（进程崩溃后过期可被重放消费）。
+# Issue #3580 复审：last_error 曾写成 `TEXT NOT NULL DEFAULT ''` —— MySQL 下 TEXT 列
+# 带不了字面默认值（兼容层会剥掉），严格模式里任何不写该列的 INSERT 直接 1364。
+# 改可空 MEDIUMTEXT，入队显式写 ''；存量库由迁移 202611243003 收敛。
+# A12（Gate 7）：`id` 是投递句柄（claim/renew/finish 全按 id 定位，也对外返回），
+# **不得**用自增整数——主备重建/跨库搬迁/回绕后 inbox_id 不再全局唯一，日志与重试
+# 台账会指向另一条投递。改为客户端生成的 UUID（32 位 hex），入队即写入。
 _WEBHOOK_INBOX_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_webhook_inbox (
     id VARCHAR(64) PRIMARY KEY,
@@ -733,6 +748,9 @@ _WEBHOOK_INBOX_INDEXES = (
      "(archived_at)", "(archived_at)"),
 )
 
+# Issue #3818：autopilot 同一载荷重复投递熔断 + 死信台账（归属 runtime）。
+# 调度器在「建 execution 之前」按归一化 payload hash 计数，超阈值停派并告警；
+# fake completion 降级 failed 也写同一行（failure_count），避免拒绝被无限重试放大。
 _AUTOPILOT_PAYLOAD_GUARD_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_autopilot_payload_guard (
     id VARCHAR(32) NOT NULL PRIMARY KEY,
@@ -750,6 +768,16 @@ CREATE TABLE IF NOT EXISTS grape_t_autopilot_payload_guard (
 )
 """
 
+# Issue #4366：events.agent_logs 的 append-only 落库表。
+#
+# 背景：report_messages 曾在进程级全局 db_lock 内对 events.agent_logs 做
+# 「SELECT 全量 → 拼接 → UPDATE 整列」。生产单行最大 852,523 字符（≈833KB），
+# 四主控并发回报时整列重写 + InnoDB 行锁排队，把 db_lock 拖成 78–121s。
+#
+# 形态：每条日志一行（PK(event_seq, idx) 天然幂等），写入只 INSERT、上限靠
+# 窗口 DELETE；读侧倒序取再正序拼装（event_store.get_agent_logs）。
+# idx = 事件内单调序号（1 起）；truncated=1 表示该条 data 序列化超 8KB 被截断。
+# 旧列 events.agent_logs 保留一段灰度期作双读回退（存量迁移置 NULL）。
 _EVENT_AGENT_LOGS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs (
     event_seq  BIGINT      NOT NULL,
@@ -762,6 +790,7 @@ CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs (
 )
 """
 
+# Issue #4366：存量清理快照（供迁移回滚恢复 events.agent_logs）。
 _EVENT_AGENT_LOGS_BACKUP_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs_backup (
     event_seq  BIGINT NOT NULL,
@@ -771,6 +800,10 @@ CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs_backup (
 )
 """
 
+# Issue #5490：缺件插件请求的统一确认队列（B3 契约 / #1089 挂点）。
+# `plugin_negotiation._enqueue_unified_queue` 已 INSERT，此前 schema 无该表 →
+# 每次入队异常被吞成 comment 通道降级。列形态与既有测试/INSERT 逐字对齐；
+# 归属 runtime 域（queue 由 runtime 侧 owner_db("runtime") 读写）。
 _GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_plugin_install_requests (
     id          TEXT PRIMARY KEY,
@@ -786,6 +819,10 @@ CREATE TABLE IF NOT EXISTS grape_t_plugin_install_requests (
 )
 """
 
+# A7（PR #2871）：队列读侧按 runtime_id / repo_key 过滤、ORDER BY id DESC——补查询
+# 索引。双后端列定义同 _WEBHOOK_INBOX_INDEXES 范式（MySQL：无 IF NOT EXISTS、TEXT
+# 列必须给前缀长度；SQLite：支持 IF NOT EXISTS、不支持前缀长度），由迁移 ensure 侧
+# 按后端择一执行，任一后端静默跳过都会让索引治理单边生效。
 _PLUGIN_INSTALL_REQUESTS_INDEXES = (
     ("grape_t_plugin_install_requests", "idx_plugin_install_requests_runtime",
      "(runtime_id)", "(runtime_id)"),
@@ -793,6 +830,10 @@ _PLUGIN_INSTALL_REQUESTS_INDEXES = (
      "(repo_key(255))", "(repo_key)"),
 )
 
+# Issue #6102：pulls create 携带 auto_close_issues=true 时「合入后自动关闭」登记表。
+# 创建阶段只登记待关闭（status=pending），由 pull_request_merged 事件原子认领并关闭；
+# 防止上游平台（GitCode close_related_issue）在创建阶段即关单而阻断 A2A 交办。
+# status: pending / closing / closed / failed；issue_number 保留平台原生 ident（gitee IK*）。
 _PR_ISSUE_AUTO_CLOSE_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_pr_issue_auto_close (
     repo_key     VARCHAR(255) NOT NULL DEFAULT '',
@@ -806,6 +847,12 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_issue_auto_close (
 )
 """
 
+# Issue #6158：任务提交绑定（commit binding）权威读回表。
+#
+# 认领/建树成功后由 Worker 或控制端写入本任务对应的隔离工作区与提交三元组
+# （workspace_id + task_sha + head_ref/base_ref），供 tasks current 自省与
+# GET /api/tasks/commit-binding 独立核验；task_sha 同时作为 CAS 写入
+# （expected_old_sha）的比较基准，冲突返回结构化错误码，避免并发丢失更新。
 _AGENT_TASK_COMMIT_BINDINGS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_task_commit_bindings (
     task_id      VARCHAR(191) PRIMARY KEY,

@@ -7,8 +7,10 @@ CATEGORY_TIMEOUT = "upstream_timeout"
 CATEGORY_NETWORK = "stream_network"
 CATEGORY_UNKNOWN = "unknown"
 
+#: 可自动重试的瞬时类别（额度类不在内）。
 RETRYABLE_CATEGORIES = (CATEGORY_TIMEOUT, CATEGORY_NETWORK)
 
+#: 可被前端/日志稳定消费的错误码标签（避免只靠自然语言匹配）。
 CATEGORY_LABELS = {
     CATEGORY_QUOTA: "额度耗尽",
     CATEGORY_TIMEOUT: "上游模型超时",
@@ -18,6 +20,7 @@ CATEGORY_LABELS = {
 
 LOG_TAG = "[MODEL_FAILURE]"
 
+# 42901 / insufficient_quota / 额度用完 —— 与 transient_retry 原配额口径一致。
 _QUOTA_RE = re.compile(
     r"\b42901\b"
     r"|insufficient[\s_-]*quota"
@@ -26,6 +29,7 @@ _QUOTA_RE = re.compile(
     r"|(?:用完|耗尽|不足|已用尽)[\s\S]{0,12}(?:额度|配额)",
     re.I)
 
+# 上游模型超时：只认明确超时语义，避免把普通长任务描述误判为超时。
 _TIMEOUT_RE = re.compile(
     r"\btimed?\s*out\b"
     r"|\btimeout\b"
@@ -40,6 +44,7 @@ _TIMEOUT_RE = re.compile(
     r"|\b504\b",
     re.I)
 
+# 流式连接中断/网络异常：连接级或流级关键词。
 _NETWORK_RE = re.compile(
     r"connection\s*(?:reset|refused|closed|aborted|dropped|error|failure)"
     r"|econn(?:reset|refused|aborted|dropped)"
@@ -94,6 +99,7 @@ def classify_model_failure(error_text, exit_code=None, has_output: bool = True) 
     if text and _NETWORK_RE.search(text):
         return {"category": CATEGORY_NETWORK, "retryable": True,
                 "upstream_status": status, "reason": text[:300]}
+    # exit 0 但无可信产出 = 模型流静默中断，与网络断流同属可重试瞬时类。
     if exit_code == 0 and not has_output:
         return {"category": CATEGORY_NETWORK, "retryable": True,
                 "upstream_status": status,

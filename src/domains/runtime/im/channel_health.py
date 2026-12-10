@@ -10,11 +10,19 @@ log = logging.getLogger(__name__)
 TABLE = "grape_t_channel_health"
 ALERT_RULE = "wechat_channel_unavailable"
 
+# 单实例「连续 ≥2 次」的判定窗口：小时级风控循环（暂停 1h → 恢复 → 再暂停）落在窗口内。
 PAUSE_ALERT_CONSECUTIVE = 2
 PAUSE_REPEAT_WINDOW_SECONDS = 7200.0
+# 全实例判定窗口（Spec：全实例 1h 内均暂停 → 立即告警）。
 PAUSE_ALERT_WINDOW_SECONDS = 3600.0
+# 暂停态有效期：超过该时长没有任何恢复记录（进程崩溃遗留）不再当作暂停，
+# 否则通知会被永久降级。
 PAUSE_STATE_TTL_SECONDS = 7200.0
+# 失败日志聚合窗口（Spec：每实例每小时 ≤1 条汇总）。
 LOG_WINDOW_SECONDS = 3600.0
+# 多主控下 peer 暂停态的刷新周期（PR #1983 审查 Required）：「全实例 1h 内均暂停」
+# 判定按该 TTL 重读 store——长跑进程的内存快照只到启动那一刻，跨主控 peer 之后
+# 写入的暂停行看不到会漏告警。单实例阈值仍走内存（本进程写侧，真源）。
 PEER_STATE_REFRESH_SECONDS = 30.0
 
 RECOVER_ACTIONS = ("relogin", "clear_pause", "retry_now")
@@ -172,6 +180,7 @@ class ChannelHealthStore:
                     log.debug("[im-channel-health] close skipped: %s", e)
             return True
         except Exception as e:
+            # 写失败不阻断渠道主链路（暂停/恢复语义在内存里已生效），但必须可见。
             log.warning("[im-channel-health] persist failed inst=%s: %s",
                         state.installation_id, e)
             return False
@@ -298,6 +307,7 @@ class ChannelHealthTracker:
         self._installations_provider = installations_provider
         self._states: dict[str, ChannelHealthState] = {}
         self._loaded = False
+        # 本进程写过的安装（写侧真源，peer 刷新不覆盖）；上次 peer 重读 store 的时刻
         self._local_ids: set[str] = set()
         self._peer_refreshed_at = float("-inf")
 
@@ -358,6 +368,9 @@ class ChannelHealthTracker:
                      reason: str = "", next_retry_at: Optional[float] = None) -> dict:
         now = self._clock()
         state = self._state(installation_id, channel_type)
+        # 登记在 `_should_alert`（内部可能 `_refresh_peers`）之前：否则首次暂停时本安装
+        # 还没进 `_local_ids`，peer 重读会用 store 旧行新建的对象替换掉本次正在修改的
+        # 状态对象 → 库 paused=1 而内存 paused=0（PR #1983 R2 复审 Critical）。
         self._mark_local(state.installation_id)
         repeat = bool(state.last_pause_at
                       and now - state.last_pause_at <= PAUSE_REPEAT_WINDOW_SECONDS)
@@ -490,6 +503,7 @@ class ChannelHealthTracker:
         if state.consecutive_pauses >= PAUSE_ALERT_CONSECUTIVE:
             return True, (f"consecutive_pauses={state.consecutive_pauses} "
                           f"within={int(PAUSE_REPEAT_WINDOW_SECONDS)}s")
+        # peer 状态短 TTL 重读（多主控漏告警修复）；跳过本次正在写入的安装
         self._refresh_peers(now, keep=state.installation_id)
         population = self._population(channel_type)
         if len(population) >= 2:
@@ -549,6 +563,7 @@ class ChannelHealthTracker:
     def _persist(self, state: ChannelHealthState) -> None:
         if self._store is None:
             return
+        # 写过的安装登记为「本进程写侧」：peer 刷新（_refresh_peers）不覆盖其内存态
         self._local_ids.add(state.installation_id)
         try:
             self._store.upsert(state)
@@ -637,6 +652,8 @@ def recover_channel(installation_id: str, action: str,
             except Exception as e:
                 log.warning("[im-channel-health] request_retry failed inst=%s: %s", inst, e)
     if not woken:
+        # 本进程没有这条安装的连接循环在跑（典型：该安装租约在别的主控）→
+        # 不改状态，明确报 channel_not_running（管理台可重试/换机执行）。
         return {"ok": False, "action": act, "installation_id": inst,
                 "reason": "channel_not_running"}
     state = tracker.mark_recover(inst, act)

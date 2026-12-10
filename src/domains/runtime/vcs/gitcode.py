@@ -71,6 +71,7 @@ class GitCodeBackend(VcsBackend):
         branch = self._extract_branch(payload)
         title = self._extract_title(payload)
 
+        # 保留 normalized changes 供 event_rule 使用（_raw_action 由 canonical 出口统一写）
         payload["_changes"] = changes
 
         from .canonical import build_canonical
@@ -81,6 +82,8 @@ class GitCodeBackend(VcsBackend):
         }, action)
 
     def _extract_repo(self, payload: dict) -> str:
+        # Issue #3397：VCS 实际路径（repository.full_name）是大小写权威口径，
+        # 优先于 project.path_with_namespace（webhook 该字段可能被归一为全小写）。
         repo_obj = payload.get("repository")
         full_name = repo_obj.get("full_name", "") if isinstance(repo_obj, dict) else ""
         project = payload.get("project") if isinstance(payload.get("project"), dict) else {}
@@ -100,6 +103,9 @@ class GitCodeBackend(VcsBackend):
         return ""
 
     def _extract_actor(self, payload: dict) -> str:
+        # 顺序修正（2026-11-11）：GitCode 的 sender 可能是"配置 webhook 的账号/仓库 bot"，
+        # 不是操作者。先前的顺序 sender > user 会把人类评论误判成 bot → self_loop 跳过。
+        # 正确优先级：user_name > payload.user（操作者/评论作者）> comment.user > issue.author > sender
         actor = payload.get("user_name", "")
         if not actor:
             user = payload.get("user", {})

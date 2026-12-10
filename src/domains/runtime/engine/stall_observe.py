@@ -41,6 +41,10 @@ _BLOCK_KIND_FIX_HINT = {
         "第三方账号后重试（受影响账号见任务错误详情）。"),
 }
 
+# Issue 号（如 #401）不得被误判为 HTTP 401：`(?<!#)` 排除紧邻井号的数字。
+# QA 复审（#4412 第二轮）：裸数字 401/403 过宽——"401 tests failed" 这类瞬时
+# 构建/测试失败会被误判为 blocked 终态，阻断本可自动重试的失败。数字必须带
+# 上下文（HTTP/status/error/code/exit code 前缀，或 401 Unauthorized 连写）。
 _HTTP_401_RE = re.compile(
     r"(?<!#)(?:\b(?:http|status|error|code|response|request|api|exit)[\s_:-]*401\b"
     r"|\b401\s+unauthorized\b)",
@@ -68,6 +72,9 @@ _WORKSPACE_RE = re.compile(
     r"|worktree_credential|git dir not found)\b",
     re.IGNORECASE)
 
+# 错误文本压缩上限（结构化原因只保留可读要点，完整原文仍在 result_text/errors）
+# B2 数值来源：对齐既有错误展示通道的单条预算（页面/IM 通知单条约 300 字符，
+# 加 20 字符余量）；仓库既有同族上限 400/200 同口径（见 _BLOCK_STREAM_HINT_LIMIT）。
 _BLOCK_MESSAGE_LIMIT = 320
 
 
@@ -83,6 +90,7 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
         return None
     kind = ""
     http_status = 0
+    # Issue #6026：账号安全策略拦截优先于 4xx/凭据/权限分类（文案特征而非状态码）。
     try:
         from src.kernel.account_security import is_account_security_blocked
         if is_account_security_blocked(None, text):
@@ -152,14 +160,21 @@ PHASE_DONE = "done"
 
 PHASE_ORDER = (PHASE_QUEUED, PHASE_PICKED, PHASE_WORKSPACE, PHASE_CLI, PHASE_MODEL, PHASE_TOOL)
 
+#: 视为「有效进展」的消息类型（模型输出 / 思考 / 工具调用与结果 / 步骤完成 / 终态）。
+#: 心跳与日志连接不在此集合——它们是连接信号，不能证明任务真的在推进。
 EFFECTIVE_PROGRESS_TYPES = frozenset(
     {"text", "reasoning", "tool_use", "tool_result", "step_finish", "done", "error"})
 
+#: 长耗时工具特征：命中时用放大阈值，避免静默长计算被误判 stalled。
 _LONG_RUNNING_TOOL_TOKENS = (
     "terraform", "apply", "build", "compile", "make ", "npm install", "npm ci",
     "pip install", "pytest", "cargo build", "docker build", "gradle", "mvn ",
     "deploy", "test", "integrate",
 )
+# B2 数值来源（架构守护整改 2026-11-28）：4x 放大系数为策略上界——长耗时构建
+# 类命令（terraform/build/cargo 等）按经验可到常规步骤的数倍，4x 取保守上界
+# 避免把慢编译误判为 stalled。<undecided: 需要长耗时工具命令占比的生产采样
+# 来校准；列入本 PR Pending decisions 待复核人签署>
 LONG_RUNNING_THRESHOLD_FACTOR = 4.0
 
 _TS_PARSE_FALLBACK = object()
@@ -220,6 +235,8 @@ def _message_ts(m: Dict[str, Any]) -> Optional[float]:
     return _parse_ts(m.get("created_at"))
 
 
+#: 写文件型工具名（内容字段是数据，不参与长驻进程关键字扫描）。精确名匹配，
+#: 不用子串：`dispatch` 含 `patch`、`migration` 含 `edit` 之类不得被误判为写工具。
 _WRITE_TOOL_NAMES = frozenset({
     "write", "write_file", "writefile", "write_to_file",
     "edit", "edit_file", "editfile", "replace_in_file",
@@ -323,6 +340,10 @@ def compute_progress_snapshot(task: Dict[str, Any],
     }
 
 
+# ── 配置（阈值/开关） ────────────────────────────────────────────────────
+# B2 数值来源（架构守护整改 2026-11-28）：600s 策略上界，与 liveness 的
+# _DEFAULT_*_STALL_SECONDS 同值同源（任一判据超窗即 stalled，见该文件注释）。
+# <undecided: 同 liveness 待生产 stalled 分布采样后校准，待复核人签署>
 
 DEFAULT_STALL_THRESHOLD_SEC = 600.0
 DEFAULT_STALL_OBSERVE_ENABLED = True
@@ -440,12 +461,14 @@ STALL_REASON_NO_EFFECTIVE_PROGRESS = "no_effective_progress"
 STALL_REASON_HEARTBEAT_ONLY = "heartbeat_without_progress"
 STALL_REASON_LOG_ONLY = "log_without_progress"
 
+#: 停滞原因 → 卡片可读文案（Issue #5453：卡片「原因」字段单一来源）。
 STALL_REASON_LABELS = {
     STALL_REASON_HEARTBEAT_ONLY: "心跳正常但无有效进展",
     STALL_REASON_LOG_ONLY: "仅日志连接、无有效进展",
     STALL_REASON_NO_EFFECTIVE_PROGRESS: "无有效进展（疑似停摆）",
 }
 
+#: 形态②「结果含提问但未进 awaiting_input」文本启发式（保守、可解释；宁可少报）。
 _QUESTION_MARKERS = (
     "请确认", "请选择", "请提供", "请告诉我", "请问", "需要你", "需要确认",
     "是否", "你希望", "你想要", "确认一下", "需要补充",
@@ -482,6 +505,8 @@ def evaluate_stall(snapshot: Dict[str, Any], *, threshold_sec: float,
     out["stalled"] = True
     out["signal"] = "heartbeat+log connected, no effective progress" if connected \
         else "no effective progress"
+    # QA 复审：reason 不能恒为 heartbeat_without_progress——按真实信号分档：
+    # 设备心跳在 → heartbeat；仅日志连接 → log；两者皆无 → no effective。
     if bool(dh.get("healthy")):
         out["reason"] = STALL_REASON_HEARTBEAT_ONLY
     elif log_connected:
@@ -523,10 +548,14 @@ def build_retry_url(task: Dict[str, Any]) -> str:
         return ""
 
 
+# ── 时间线留痕（events 表，幂等） ────────────────────────────────────────
 
 EVENT_TYPE_BLOCKED = "runtime_blocked"
 EVENT_TYPE_STALLED = "runtime_stalled"
 EVENT_TYPE_RETRY = "runtime_retry"
+# Issue #5474：派发失败段处置动作留痕（自愈/人工处置）。与上面三类同属系统
+# 留痕族：不携带任务，执行归属在 payload.task_id / payload.event_seq 指向的原
+# 事件/任务上，读侧按 trace 折叠口径与失败-成功链路关联。
 EVENT_TYPE_DISPOSAL = "runtime_disposal"
 
 DISPOSAL_ACTION_BASELINE_REALIGN = "baseline_realign"
@@ -653,6 +682,7 @@ def dispatch_observability_notification(*, repo_key: str, issue_number: Any, kin
     return out
 
 
+# ── 重试预览与幂等 ───────────────────────────────────────────────────────
 
 def build_retry_preview(task: Dict[str, Any], *,
                         redo_from: str = "", new_task_id: str = "") -> Dict[str, Any]:
@@ -689,6 +719,7 @@ def retry_idempotency_key(task: Dict[str, Any]) -> str:
         int(task.get("attempts") or 0))
 
 
+#: blocked 类错误码单源（QA：pipeline_status 读侧不得再各留一份字面量）。
 
 _BLOCKED_ERROR_CODES = frozenset(_BLOCK_KIND_ERROR_CODE.values())
 BLOCKED_ERROR_CODES = _BLOCKED_ERROR_CODES
@@ -712,6 +743,8 @@ def _append_task_error_entry(task_id: str, entry: Dict[str, Any], *,
                    and e.get("episode") == episode for e in errs):
                 return False
             errs.append(entry)
+            # 与既有 errors 槽位口径一致：最多保留 5 条
+            # （B2 数值来源：agent_tasks.errors 槽位历史保留条数，仓内既有口径）
             c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
                       (json.dumps(errs[-5:]), task_id))
             db.commit()
@@ -753,6 +786,8 @@ def maybe_handle_blocked_failure(task_id: str, task: Optional[Dict[str, Any]],
         tid = task_id or str(t.get("id") or "")
         episode = f"{t.get('started_at') or ''}:{int(t.get('attempts') or 0)}"
         if tid:
+            # 幂等自洽（QA #4412）：同轮次已收口过 → 不再重复留痕/通知，
+            # 否则迟到的重复失败上报会重复推送。
             if not _append_blocked_diagnostic(tid, reason, episode):
                 log.info(f"stall_observe: blocked diagnostic already present "
                          f"task={tid}, skip duplicate timeline/notify")
@@ -822,6 +857,9 @@ def _runtime_for(runtime_id: Any) -> Dict[str, Any]:
         return {}
 
 
+#: running 任务错误流里出现阻塞类错误时的兜底观测（见 sweep 注释）。
+# B2 数值来源：IM/通知单条字符预算上界（同族上限：_BLOCK_MESSAGE_LIMIT=320
+# 页面错误行；两处同为「单条可读文本」预算口径，取整便于复核）。
 _BLOCK_STREAM_HINT_LIMIT = 400
 
 
@@ -845,6 +883,8 @@ def _latest_blocking_error(messages: List[Dict[str, Any]],
         if reason:
             reason["detected_at"] = str(m.get("created_at") or reason.get("detected_at"))
             return reason
+        # Issue #4412（QA 第三轮）：最新一条 error 非阻塞类时继续向前扫描，
+        # 避免更早的 401/403 被最新无关错误遮蔽而漏判。
         continue
     return None
 
@@ -865,6 +905,8 @@ def _append_stall_diagnostic(task_id: str, snapshot: Dict[str, Any], stall: Dict
                                     codes=_STALL_ERROR_CODES)
 
 
+# A13 观测接入（架构守护 BLOCKED#2 整改 2026-11-28）：stall / blocked 计数。
+# 注册失败降级 None 不阻断主路径；模式对齐 takeover_window.py / stale_uid.py。
 _stall_total = None
 _blocked_total = None
 try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
@@ -975,6 +1017,8 @@ def _observe_blocked_error_stream(task: Dict[str, Any], tid: str,
         reason, repo_key=repo_key, issue_number=issue_number)
     text = ("⚠️ 任务仍在运行但错误流已出现疑似阻塞原因（等待失败上报确认终态）：\n"
             + text)
+    # QA 复评判断项：幂等键锚定 task+code+episode（本轮运行）而非错误消息时间戳，
+    # 401/403 循环刷日志时同一轮只告警一次，避免通知风暴与旧错误反复回放。
     episode = f"{tid}:{reason.get('error_code')}:{task.get('started_at') or ''}"
     wrote = record_observability_timeline(
         repo_key=repo_key, issue_id=issue_id,

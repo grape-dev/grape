@@ -58,6 +58,7 @@ class CardProviderModule:
                          ).replace("{repo}", _up.quote(str(repo), safe=""))
 
     def bot_token(self, repo_key):
+        # 通用 bot 链：rc 单表（bot 列→全局→用户降级；S82，平台通用）
         from src.domains.mgmt.public import get_repo_bot_token
         return get_repo_bot_token(repo_key=repo_key) or ""
 

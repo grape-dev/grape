@@ -126,6 +126,7 @@ def _resolve_within(base_dir: str, rel: str) -> str:
     return cand
 
 
+# ── 原子读写与并发 ────────────────────────────────────────────
 
 def read_json(path: str, default=None):
     try:
@@ -210,6 +211,10 @@ def _path_lock(path: str):
                 _LOCK_REGISTRY.pop(key, None)
 
 
+# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
+#   _HASH_CHUNK_BYTES=65536 <undecided: 需要典型 run_dir/input.json 大小分布与
+#     64KiB vs 其他块大小的哈希耗时实测来收敛>
+# 保留 env override，测量数据到位后收敛最终值（见 docs/issue-*/pending-values.md）。
 
 def _env_int(name: str, default: int) -> int:
     try:
@@ -415,6 +420,9 @@ def verify_input_integrity(run_dir: str, *, artifact_bytes: bytes | None = None,
         actual = sha256_bytes(artifact_bytes)
         source = "artifact"
     else:
+        # 登记口径 = 核验口径：以 meta.input_source 为核验对象（经 _resolve_within 安全解析），
+        # 缺省回退 <run_dir>/input.json（存量 run 无 input_source 字段）。若已登记的 source
+        # 越界/非法，按不可验处理，不退回 input.json 造成口径漂移。
         registered_source = str(meta.get(FIELD_INPUT_SOURCE) or "").strip()
         rel_source = registered_source or INPUT_PATH
         source = rel_source

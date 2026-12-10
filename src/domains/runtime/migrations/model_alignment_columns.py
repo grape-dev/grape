@@ -32,6 +32,8 @@ def add_model_alignment_columns(conn=None) -> None:
         c = conn.cursor()
         _assert_owner_base_table(c)
         for col, ddl in COLUMNS:
+            # raise_on_guard=True：域归属守卫命中即抛，避免「守卫跳过 → fn 正常返回
+            # → 迁移盖章 → 列永不创建也不再重试」的静默失效。
             ds._ensure_column(c, TABLE, col, ddl, strict=True, raise_on_guard=True)
         conn.commit()
 

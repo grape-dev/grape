@@ -24,6 +24,12 @@ __all__ = [
 ]
 
 
+# ===== [沙箱迁移] 兼容层：src/agent/sandbox.py 模块被本包遮蔽 =====
+# main 谱系代码（executor.py / hermes_acp.py / hwcloud_acp.py）使用旧模块级 API：
+#   from src.domains.runtime.agents.sandbox import build_bwrap_cmd / sandbox_enabled
+# 包引入后同名模块不可再被 import（包优先），此处 re-export 保持兼容。
+# 旧分支最终态已全部迁移到 sandbox_manager.prepare(...) Sandbox 对象接口；
+# 本地 Popen 路径仍走 build_bwrap_cmd（bwrap 白名单锁，行为与 main 基线一致）。
 def sandbox_enabled() -> bool:  # noqa: F811
     from src.domains.runtime.agents.sandbox._compat_module import sandbox_enabled as _f
     return _f()

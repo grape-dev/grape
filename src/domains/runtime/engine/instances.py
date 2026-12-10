@@ -12,10 +12,20 @@ def sanitize_device(device_name: str, max_len: int = 24) -> str:
     return f"{head}-{tail}".strip("-")[:max_len].strip("-")
 
 
+# 引擎显示名映射（内部标识 → 用户可见名）。
+# hwcloud → aishell（2026-10-13）：DB name/路由键/binary 全部保持 hwcloud 不动，
+# 仅展示层（instance_name 派生前缀/display_name/前端卡片）用 AIShell。
+# 显示名要求 sanitize_device 合法（小写字母数字）；注册时 display_name 用大写 AIShell。
 ENGINE_DISPLAY_NAMES = {
     "hwcloud": "aishell",
 }
 
+# 引擎名规范化表（aishell-dsh 接入，2026-11-06）：实例名前缀 → 规范引擎键。
+# 解决散落各处的 startswith/in 判定顺序问题（aishell-dsh 必须先于 aishell 命中）：
+# 匹配用最长前缀（与书写顺序无关），所有引擎判定点统一改走 canonical_engine()。
+# 注意：hwcloud 与 aishell 前缀都映射回 hwcloud 后端（D1：旧名不动，backend 键不变）。
+# [P0b B3] 表数据源=engine/descriptors/*.json（prefix_map 派生：canonical+aliases，
+# 排除 is_default 与 ghost 引擎）；drift 守卫对账（本处已派生则恒一致）。
 def _descriptor_prefix_map() -> dict[str, str]:
     from src.domains.runtime.engine.descriptor import get_registry
     return get_registry().prefix_map()
@@ -44,10 +54,17 @@ def page_type_of_instance(engine_name: str | None) -> str:
         return "aishell-dsh"
     if c == "hwcloud":
         return "aishell"
+    # [云四段名] engine:template:platform:provider——canonical 已按首段解析出权威类型。
+    # 不得落入下方旧轨 includes 兜底：模板名段可含任意引擎词（hermes-git-a-ode），
+    # 旧序 hermes 先于 opencode → opencode:hermes-* 被误判为 hermes，引擎页
+    # hermes 筛选出现 opencode 云引擎（aw11 E-02 实测 2026-11-16；前端
+    # DashboardView.engEngineTypeOf 2026-11-12 已同族修复，此处对齐）。
     if ":" in n:
         return c
     if c != "opencode":
         return _pt(c)
+    # 旧轨兜底：名字中段包含引擎词的历史形态（顺序冻结：aishell-dsh 先于
+    # aishell/hwcloud，codearts/codex 先于 atomcode）
     if "aishell-dsh" in n:
         return _pt("aishell-dsh")
     if "aishell" in n or "hwcloud" in n:
@@ -65,6 +82,9 @@ def page_type_of_instance(engine_name: str | None) -> str:
     return ""
 
 
+# usage 为空时值得短重试的引擎（日志/账本异步落盘型）；aishell-dsh 的账本
+# 在会话文件（二期解析），一期虽无 usage 也保留重试口径一致。
+# [P0b B3] 清单数据源=descriptor usage_retry 位。
 def _descriptor_usage_retry() -> set[str]:
     from src.domains.runtime.engine.descriptor import get_registry
     return {c for c, d in get_registry().all().items() if d.get("usage_retry")}
@@ -91,6 +111,9 @@ def to_display(name: str) -> str:
 
 def local_engine_device_name(host_name: str | None, local_hostname: str | None = None) -> str:
     if not local_hostname:
+        # Issue #2094：设备身份统一走 engine_host()（GRAPE_HOSTNAME 优先，容器
+        # 重建不漂移）；本函数本身就是「本机直连引擎挂载设备名」的单一来源，
+        # 设备视图与凭据任务聚合共用，不得绕开 host_identity 直取系统主机名。
         try:
             from src.kernel.host_identity import engine_host
             local_hostname = engine_host()
@@ -128,9 +151,14 @@ def resolve_instance_id(engine_name: str, scope: str | None = None) -> int | Non
     else:
         _rows = _rt_inst.read_all_any("runtimes_for_instance_scan")
     for rid, et, cid, dev, cst in _rows:
+        # 双名匹配（ENGINE_DISPLAY_NAMES 引入后的兼容）：先试新派生名
+        # （aishell-worker-xxx），再试原名派生（hwcloud-worker-xxx）——历史
+        # 保存的 Agent 绑定/Chat 配置仍是旧名，改名不断链。
         _new = instance_name(et, dev or "", cid)
         _old = f"{(et or 'engine').strip().lower()}-{sanitize_device(dev or '') or f'cred{cid or 0}'}"
         if _new == target or (_new != _old and _old == target):
+            # 可用：本机直连（cred 0）、凭据行不存在（LEFT JOIN 无行，测试/新环境）、凭据 active；
+            # 仅凭据存在且 revoked 的旧行排除（2026-08-17 修复）
             if (cid or 0) == 0 or cst is None or cst == "active":
                 return rid
     return None

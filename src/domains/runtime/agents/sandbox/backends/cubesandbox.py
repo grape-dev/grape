@@ -73,6 +73,8 @@ class CubeSandboxInstance(CloudSandboxBase):
         self._sandbox: Any = None
         self._sandbox_id: str = ""
         self._template_id = template_id
+        # [Issue #4453 W2] 建箱归属：落在平台 metadata 上的 grape_purpose/grape_task
+        # 与账本行——探针箱与任务箱的生命周期阈值不同（TTL 300 vs 900）。
         self._purpose = (purpose or "task").lower()
         self._task_id = task_id or ""
         self._init_envs: dict = {}
@@ -119,6 +121,12 @@ class CubeSandboxInstance(CloudSandboxBase):
         try:
             import os as _os
             from urllib.parse import urlparse as _up
+            # 来源优先级：任务下发的 GRAPE_SERVER_URL（_init_envs，最权威——服务端
+            # 已解析好的 server_base_url）> cloud_worker 进程 env（CLOUD_WORKER_SERVER_URL）
+            # > 本机兜底 get_server_base_url（本机引擎路径）。
+            # 事故教训（event30）：worker 机器上跑 get_server_base_url 读不到主库配置，
+            # 兜底 'http://localhost:3000' → allow_out=['localhost/32'] → 平台
+            # EnsureNetwork 拒绝（invalid CIDR target），建箱直接失败。
             _base = (self._init_envs or {}).get("GRAPE_SERVER_URL", "") or ""
             if not _base:
                 _base = _os.environ.get("CLOUD_WORKER_SERVER_URL", "") or ""
@@ -128,6 +136,8 @@ class CubeSandboxInstance(CloudSandboxBase):
                 from src.domains.mgmt.public import get_server_base_url
                 _base = get_server_base_url()
             _host = (_up(_base).hostname or "") if _base else ""
+            # 域名形式（非 IP）不放进 allow_out——平台域名流量走 SNI 代理本就放行；
+            # 'localhost' 等非 IP 主机名会导致平台 CIDR 解析失败
             import ipaddress as _ipa
             if _host:
                 try:
@@ -171,9 +181,15 @@ class CubeSandboxInstance(CloudSandboxBase):
             timeout=int(self._config.get("timeout") or (_ttl + 60)),
             request_timeout=self._config.get("request_timeout", 30),
         )
+        # [Issue #4453 QA-Info] provider extra_config 显式 timeout 会覆盖 TTL+60——
+        # 日志必须打实际生效值，不能恒打 TTL+60 造成口径误读。
         _effective_timeout = int(cfg.timeout) if hasattr(cfg, "timeout") else int(
             self._config.get("timeout") or (_ttl + 60))
         envs = self._init_envs or None
+        # [沙箱迁移] egress 白名单：CubeSandbox 平台默认只放行域名流量（SNI 代理），
+        # 裸 IP 直连全断——agent 在沙箱内访问 grape 平台 API（GRAPE_SERVER_URL 是内网
+        # IP:3000）需要 allow_out 显式放行。server_host 从 Provider extra_config
+        # （egress_allow_out）取，缺省 grape 服务端地址推断。
         _network = self._build_egress_network()
         try:
             sb = Sandbox.create(
@@ -184,6 +200,7 @@ class CubeSandboxInstance(CloudSandboxBase):
                 metadata=_metadata,
             )
         except Exception as _ce:
+            # 建箱失败：账本行立即结案（不留给收割线程反复回查一个从未存在的箱）
             if _lg is not None and _row:
                 try:
                     _lg.drop_row(_row, "lost", last_error=f"create failed: {_ce}")
@@ -267,6 +284,7 @@ class CubeSandboxInstance(CloudSandboxBase):
             raise RuntimeError("sandbox not connected")
         import time as _t
         _start = _t.monotonic()
+        # arch-guard F6/C2：接口日志记命令摘要（截断）+ 耗时，不落 envs 明文
         _cmd_summary = (cmd[:200] + "...") if cmd and len(cmd) > 200 else (cmd or "")
         try:
             _result = self._sandbox.commands.run(cmd, envs=envs, timeout=timeout)
@@ -325,6 +343,7 @@ touch {marker_done}
                 lr = sb.commands.run(f"tail -1 {log_file} 2>/dev/null", timeout=10)
                 log.info(f"[cubesandbox] long command progress [{(i+1)*poll_interval}s]: {lr.stdout.strip() if lr.stdout else '...'}")
 
+        # 遗漏-5 修复：超时也清理临时文件
         for _f in (script_path, marker_done, marker_exit, log_file):
             try:
                 sb.commands.run(f"rm -f {_f}", timeout=3)
@@ -377,6 +396,8 @@ touch {marker_done}
         result = self._do_run_command(cmd, envs=_merged_envs, timeout=timeout)
         return CubeSandboxExecHandle(result)
 
+    # bind_credential 统一用基类（存到 _credentials），不再 override
+    # _init_envs 仅保留构造时初始 envs 用途（_do_create 传入）
 
     def is_active(self) -> bool:
         return self._sandbox is not None and self._do_is_running()
@@ -395,6 +416,8 @@ touch {marker_done}
             repo_url=repo_url, bot_token=bot_token,
             work_branch=work_branch, username=username,
         )
+        # 工作目录就绪：repo/.skills 无条件保证——skill/知识物化与 {{SKILL_DIR}}
+        # 占位替换只依赖 _REPO_DIR/_SKILL_DIR 路径状态，与是否克隆仓库无关。
         if self._sandbox:
             self._ensure_workspace_dirs()
 
@@ -490,6 +513,8 @@ class CubeSandboxProvider(CloudProviderBase):
                  config: dict | None = None):
         super().__init__(audit=audit, credential=credential, alert_engine=alert_engine)
         self._config = config or self._load_config()
+        # SSL 证书：per-provider 路径（不再设 os.environ["REQUESTS_CA_BUNDLE"]）
+        # 优先 ssl_cert_content 对应的 per-provider 路径，其次 ssl_cert_file（本地路径 fallback）
         from src.domains.runtime.agents.sandbox.backends.api import cert_artifact_key
         _artifact_key = cert_artifact_key(self._config.get("provider_id", 0), self._config)
         _ca_bundle = ""
@@ -564,6 +589,7 @@ class CubeSandboxProvider(CloudProviderBase):
             template_id=template_id or self._config.get("template_id", ""),
             state_reporter=kwargs.get("state_reporter"),
             engine_type=kwargs.get("engine_type", ""),
+            # [Issue #4453 W2] 探针箱与任务箱的 TTL/归属标签不同，由调用方声明
             purpose=kwargs.get("purpose", "task"),
             task_id=kwargs.get("task_id", "") or task_id,
         )
@@ -705,6 +731,9 @@ class CubeSandboxAdapter(E2BAdapterBase):
                 _extra = {}
         if not isinstance(_extra, dict):
             _extra = {}
+        # [provider_id 断链修复 2026-10-30] provider-configs API 下发的字段是 "id"——
+        # 映射为 provider_id 并入白名单(否则 state_reporter 上报 provider_id=0,
+        # 可观测性按平台筛选失效的根因)
         cfg = {
             "platform": db_row.get("platform", "cubesandbox"),
             "name": db_row.get("name", "cubesandbox"),
@@ -814,6 +843,10 @@ class CubeSandboxAdapter(E2BAdapterBase):
                 api_url=config.get("api_url", ""),
                 api_key=config.get("api_key") or None,
                 sandbox_domain=config.get("sandbox_domain", "cube.app"),
+                # [B2 数值五源] 默认 20s：对齐同文件元数据清点类调用的超时量级
+                # （既有 :240/:293 取 30、:1080/:1143 取 10，清点介于两者）。
+                # <undecided: 需平台 Sandbox.list P95 耗时分布测量后回填最终值>。
+                # env 可覆盖：CUBESANDBOX_LIST_TIMEOUT_S（部署侧可按平台实测调）。
                 request_timeout=int(
                     os.environ.get("CUBESANDBOX_LIST_TIMEOUT_S")
                     or config.get("request_timeout") or 20),
@@ -901,6 +934,10 @@ PROVIDER = CubeSandboxProvider
 ADAPTER = CubeSandboxAdapter()
 
 
+# ===== USP ExecSession 平台实现 =====
+# PtyHandle 异常语义（SDK 实测）：wrapper 退出码非 0 时 wait() 抛
+# "PTY exited with error: exit status N"——退出码提取在本类内消化，
+# 契约只承诺 wait() 返回 int（永不抛 SDK 异常）。
 
 import re as _re
 
@@ -914,6 +951,7 @@ class _CubePtySession(ExecSession):
         self._h.send_stdin(data)
 
     def close_stdin(self):
+        # cube SDK PtyHandle 无 close_stdin（实测 SDK 源码 _pty.py）——no-op
         closer = getattr(self._h, "close_stdin", None)
         if closer is None:
             return
@@ -929,6 +967,8 @@ class _CubePtySession(ExecSession):
         try:
             return int(self._h.wait() or 0)
         except Exception as e:
+            # SDK 在 wrapper exit_code != 0 时抛 "PTY exited with error: exit status N"
+            # 提取退出码，不中断流程——上层根据 exit_code 判断成功/失败
             m = _re.search(r'exit (?:status|code) (\d+)', str(e))
             return int(m.group(1)) if m else -1
 
@@ -966,6 +1006,9 @@ class CubeSandboxTransport:
         if self._started:
             raise RuntimeError("already started; call close() first")
 
+        # 注入 bridge.py 到沙箱
+        # [USP搬迁修正] bridge.py 在 src/agent/sandbox/wrappers/——本文件已迁至
+        # backends/，__file__ 相对层级变了（原 hermes_acp.py 的 parent=src/agent）
         from pathlib import Path as _Path
         _bridge_src = (_Path(__file__).resolve().parent.parent / "wrappers" / "bridge.py")
         try:
@@ -1000,6 +1043,11 @@ class CubeSandboxTransport:
         self.sandbox.write_file("/tmp/start_hermes.sh", _start_script)
 
         try:
+            # [沙箱迁移] envs 传给 PTY 进程（启动脚本内 export 是兜底；PTY 本体 env
+            # 确保所有子进程可见 GRAPE_SCENE_ID 等变量——agent 用 $GRAPE_SCENE_ID 查
+            # 场景节点判定 QA A2A，env 缺失会误判"场景未配置"）
+            # [USP] PTY 收编：SDK 私有穿透 → ExecSession 契约（PTYSize 封装在
+            # backends/cubesandbox.pty_create 内）
             _pty_envs = {k: str(v) for k, v in (self._envs or {}).items()}
             self.pty_handle = self.sandbox.pty_create(
                 rows=50, cols=200,

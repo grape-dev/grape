@@ -25,11 +25,15 @@ from src.kernel.config import log
 
 router = APIRouter(tags=["chat"])
 
+# ── B2 数值占位（MR !3138 第 1 轮，同前几轮配方；docs/issue-5214/pending-values.md）──
+# <undecided: 需要真实附件体积/数量分布实测定界；5MB/5 为临时工作值>
 CHAT_FILE_MAX_BYTES = int(os.environ.get("GRAPE_CHAT_FILE_MAX_BYTES") or 5 * 1024 * 1024)
 CHAT_FILE_MAX_COUNT = int(os.environ.get("GRAPE_CHAT_FILE_MAX_COUNT") or 5)
+# <undecided: 需要 xlsx 解析耗时/输出 token 占用实测定界；200/30/8000 为临时工作值>
 CHAT_XLSX_MAX_ROWS = int(os.environ.get("GRAPE_CHAT_XLSX_MAX_ROWS") or 200)
 CHAT_XLSX_MAX_COLS = int(os.environ.get("GRAPE_CHAT_XLSX_MAX_COLS") or 30)
 CHAT_TEXT_MAX_CHARS = int(os.environ.get("GRAPE_CHAT_TEXT_MAX_CHARS") or 8000)
+# <undecided: 需要附件变更频率实测定界；86400 为临时工作值>
 CHAT_FILE_CACHE_MAX_AGE = int(os.environ.get("GRAPE_CHAT_FILE_CACHE_MAX_AGE") or 86400)
 
 CHAT_FILE_ALLOWED_EXTS = (".xlsx", ".xlsm", ".csv", ".txt", ".md", ".json")
@@ -118,6 +122,8 @@ def _load_enc_key() -> bytes | None:
                           "OBS-backed storage; refusing unencrypted writes")
                 _enc_key = None
                 return _enc_key
+            # C1 第 4 轮：本地降级先**回读**已有 .enc_key（重启后进程内缓存丢失，
+            # 仍能用同一把 key 解密旧附件）；不存在才生成新 key 并落盘（0600）。
             key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
             key = None
             try:

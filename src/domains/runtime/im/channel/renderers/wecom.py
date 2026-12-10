@@ -40,6 +40,7 @@ class WecomCardRenderer(CardRenderer):
 
         payload["template_card"] = template
         if card.actions and not template.get("button_list"):
+            # 有卡片级动作但渲染不出按钮（如只有 url 动作走 jump_list）：交互降级为回复命令
             degraded.append("card_action_unsupported")
         return RenderedCard(payload=payload, degraded=degraded)
 

@@ -100,6 +100,7 @@ def _cleanup_stale_attachments():
                 if not cursor:
                     break
         else:
+            # 本地模式：扫描目录按文件修改时间判断
             _ATTACH_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "data", "issue_attachments")
             _ATTACH_DIR = os.path.abspath(_ATTACH_DIR)
             if not os.path.isdir(_ATTACH_DIR):

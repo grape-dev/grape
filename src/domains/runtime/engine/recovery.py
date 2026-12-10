@@ -8,10 +8,15 @@ from src.kernel import db_registry
 from src.kernel.config import log
 
 
+# 强告警：连续 spawn_failed 次数或持续时长任一达到即告警（默认 10 次 / 10 分钟）
 SPAWN_FAIL_WARN_STREAK = max(1, int(os.environ.get("RUNTIME_SPAWN_FAIL_WARN_STREAK", "10")))
 SPAWN_FAIL_WARN_SECONDS = max(1, int(os.environ.get("RUNTIME_SPAWN_FAIL_WARN_SECONDS", "600")))
 SPAWN_FAIL_DEGRADE_SECONDS = max(1, int(os.environ.get("RUNTIME_SPAWN_FAIL_DEGRADE_SECONDS", "1800")))
+# 恢复判定：连续探活 ok 次数
 RECOVER_OK_STREAK = max(1, int(os.environ.get("RUNTIME_RECOVER_OK_STREAK", "3")))
+# 悬挂释放宽限窗（QA 审查意见）：dispatch→running 上报的正常间隙内不释放悬挂绑定，
+# 与 service.py 离线回收路径（#1071 P3 活性守卫）的 600s 窗口口径对齐（兼容长命令
+# 慢启动）；0 = 关闭时效下限（仅保留 task_messages 活性守卫）。
 RECOVERY_RELEASE_GRACE_SECONDS = max(0, int(os.environ.get("RUNTIME_RECOVERY_RELEASE_GRACE_SECONDS", "600")))
 
 _WARN_HINT = (
@@ -121,6 +126,7 @@ def note_probe_ok(c, runtime_id: int, now_iso: str = "") -> dict:
         return {}
     name, streak, warned_at, degraded_at, detached = row
     streak = int(streak or 0) + 1
+    # 存量库可能未写回 detached_from_scenes_at，但解绑审计仍在 → 也算待恢复事实
     try:
         has_detach = c.execute(
             "SELECT 1 FROM scene_engine_detach_log WHERE runtime_id=? "
@@ -135,6 +141,7 @@ def note_probe_ok(c, runtime_id: int, now_iso: str = "") -> dict:
         (streak, runtime_id))
     out = {"runtime_id": runtime_id, "ok_streak": streak, "recovered": False}
     if was_active and streak >= RECOVER_OK_STREAK:
+        # force=True：告警/降级/解绑事实已确认，确保恢复动作必留审计（幂等）
         out.update(_recover_in_tx(c, runtime_id, "auto", force=True, now_iso=now_iso))
     return out
 
@@ -151,8 +158,22 @@ def _readd_scene_bindings(c, runtime_id: int, now_iso: str) -> list:
                     f"{db_registry.conn_facts('runtime')} (runtime={runtime_id}): {e}")
         return added
 
+    # SQL 在 mgmt public（本表归 mgmt）：两条拓扑同一句，调用方不再留兜底 SQL，
+    # 也不再需要「lib 优先 / 本地兜底」两支。延迟 import 保持模块级不绑死两个大包。
     from src.domains.mgmt import public as _mgmt_scene
 
+    # Issue #3909：本函数的游标 `c` 现在是 **runtime 域**游标（recover_engine 走
+    # transaction_for("runtime")）。三库拓扑下它指向 runtime 库，拿来读写 mgmt 基表
+    # devops_pipeline_scene 就是跨库误写（mgmt public 的 `_same_domain_*` 只按进程域
+    # 判定，会把它当同库游标复用）→ 显式交 mgmt 自取连接；单库/测试拓扑同库，
+    # 仍复用调用方游标以保住事务快照与提交责任（与原语义逐字一致）。
+    #
+    # 判据只取**配置口径**（route_of），绝不看连接探活：`uses_own_dsn` 内含
+    # `domain_db() is not None`，mgmt 连接进 5s 退避或永久停用时返回 False，会把
+    # runtime 域游标误交给 mgmt public（mgmt 进程内 `_same_domain_*` 恒判同域复用）
+    # → 用 runtime 库连接读写 mgmt 基表。只有 runtime/mgmt 都走 local（单库/测试
+    # 拓扑，同库）才复用调用方游标；任一走 domain / 配置缺失（DomainUnavailable）
+    # 一律 fail-closed 到 mgmt 自取连接。
     try:
         _both_local = (db_registry.route_of("runtime") == "local"
                        and db_registry.route_of("mgmt") == "local")
@@ -180,12 +201,14 @@ def _readd_scene_bindings(c, runtime_id: int, now_iso: str) -> list:
                 if runtime_id not in eids:
                     eids.append(runtime_id)
                     node["engine_runtime_ids"] = eids
+                    # P3-4b：场景节点写走 mgmt lib（幂等意图 + expected_hash 防并发覆盖）
                     from src.domains.runtime.engine.scene_nodes_write import (
                         write_scene_nodes as _wsn_rb, content_hash as _ch_rb)
                     _rc_rb = _wsn_rb(
                         json.dumps(nodes, ensure_ascii=False), scene_row_id,
                         _ch_rb(srow[0] or "") if srow[0] else "", _scn_c, now_iso, log)
                     if _rc_rb in ("mismatch", "failed"):
+                        # 判失败不标 rebound，保留审计行等下一轮重建（与原异常路径同语义）
                         raise RuntimeError(f"scene nodes write {_rc_rb} (scene={scene_row_id})")
                     added.append({"scene_row_id": scene_row_id, "node_tag": node_tag,
                                   "rebound": True})
@@ -221,6 +244,12 @@ def _reconcile_task_bindings(c, runtime_id: int, now_iso: str) -> dict:
         log.warning(f"_reconcile_task_bindings: terminalize failed (runtime={runtime_id}): {e}")
 
     try:
+        # 悬挂释放守卫（QA 审查意见，与 service.py #1071 P3 活性守卫口径对齐）：
+        # - worker 已产出消息的任务不释放（task_messages 有记录 = worker 确已收到
+        #   并开工，仅 task_start/running 上报在途，释放会引发重复执行）；
+        # - 时效下限：悬挂未满宽限窗不释放（手动一键加回在引擎健康、任务处于
+        #   「派发→running 上报」间隙时的误释放窗口由 run_token 兜底降为重复执行，
+        #   这里从源头收窄）。
         rows = c.execute(
             "SELECT id, created_at FROM agent_tasks WHERE runtime_id=? AND status='dispatched' "
             "AND (started_at IS NULL OR started_at='') "
@@ -233,6 +262,7 @@ def _reconcile_task_bindings(c, runtime_id: int, now_iso: str) -> dict:
                 if created_ts is None or now_ts is None \
                         or now_ts - created_ts < RECOVERY_RELEASE_GRACE_SECONDS:
                     continue
+            # Issue #3635：回收回 queued 同步刷新 900s 硬窗口计时基线。
             from src.domains.runtime.engine.service import _queued_baseline_set_fragment
             _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
             c.execute(

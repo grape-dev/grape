@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+#: skill 技能分类列（Issue #2761/#3648）：列迁移（本模块）、分类收敛后置校验
+#: （skill_category_collapse）、启动期总校验（db_setup.verify_migration_targets）
+#: 共用同一份清单，避免三处漂移。
 SKILL_CLASSIFICATION_COLUMNS = ("cat_l1_id", "cat_l2_id")
 
 

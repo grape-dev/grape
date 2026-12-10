@@ -65,6 +65,7 @@ class TelegramCardRenderer(CardRenderer):
 
         text = "\n".join(line for line in lines if line).strip()
         if not text:
+            # 空卡片：降级为纯文本（egress 会按空载荷护栏计 failed，不静默发空消息）
             fallback = render_text(card)
             if fallback.strip():
                 text = format_html(fallback)

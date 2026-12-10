@@ -72,6 +72,7 @@ def message_to_inbound(msg: Any, *, bot_id: str = "") -> InboundMessage | None:
             if voice_text:
                 continue
             has_voice_without_text = True
+            # 语音即使无转写也保留媒体引用（后续可尝试下载）
         ref_type = _MEDIA_TYPE.get(kind)
         if ref_type is None:
             continue

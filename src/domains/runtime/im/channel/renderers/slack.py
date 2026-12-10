@@ -113,6 +113,7 @@ class SlackCardRenderer(CardRenderer):
             add(context_block(card.hint))
 
         if len(blocks) > MAX_BLOCKS:
+            # 超出 50 blocks：保留 MAX_BLOCKS-1 个块，最后一块汇总溢出内容（不静默丢）。
             overflow, blocks[:] = blocks[MAX_BLOCKS - 1:], blocks[:MAX_BLOCKS - 1]
             summary = "\n".join(t for t in (_block_text(b) for b in overflow) if t)
             budget = MAX_SECTION_CHARS - len(_OVERFLOW_TRUNCATED_HINT)
@@ -124,6 +125,7 @@ class SlackCardRenderer(CardRenderer):
                 degraded.append("card_text_fallback")
 
         if not blocks:
+            # 空卡片：返回一段降级文本（egress 空载荷护栏会据此计 failed，不静默）
             text = render_text(card)
             if text.strip():
                 blocks.append(section_block(format_mrkdwn(text)))

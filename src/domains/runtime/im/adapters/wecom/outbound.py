@@ -46,6 +46,12 @@ def _env_float(name: str, default: float) -> float:
     return value if value > 0 else default
 
 
+# 发送时若长连接还没建好（凭证刚保存/正在重连），先等这么久再判定失败：
+# 否则首条通知直接撞 "long connection is not established"，脚本/监控口径显示 failed。
+# 取值来源（2026-11-18 本机实测，13 次握手样本）：established → subscribed 的 ack 时延
+# p50=0.177s / p95=0.189s / max=0.323s；8s ≈ 25× 实测上界，同时明显小于下面的
+# REQUEST_TIMEOUT(10s)，保证"等不到就显式失败"而不是把发送方挂死。
+# 需要按环境调整时用 GRAPE_WECOM_CONNECT_WAIT_SECS 覆盖（秒）。
 CONNECT_WAIT_SECS = _env_float("GRAPE_WECOM_CONNECT_WAIT_SECS", 8.0)
 CHUNK_BYTES = 512 * 1024
 MAX_CHUNKS = 100
@@ -127,6 +133,7 @@ class WecomTransport:
             try:
                 await asyncio.wait_for(self._attached.wait(), timeout=wait)
             except asyncio.TimeoutError:
+                # 超时不在这里抛：统一落到下面「仍无 ws → 显式失败」，只留一条调试线索
                 log.debug("[wecom:%s] connect wait timed out after %.1fs",
                           self.bot_id[:12], wait)
         ws = self._ws
@@ -402,6 +409,7 @@ class WecomSender:
             attachments = md.get("attachments") or md.get("files") or []
             text = out.text or ""
             if not (text or "").strip() and not raw_card and not attachments:
+                # 空内容硬护栏（与 card_empty_guard 同口径）：发空即 failed，不静默 ok
                 return SendResult(ok=False, error="empty content guard")
 
             req_id = self._reply_req_id(out)
@@ -409,6 +417,7 @@ class WecomSender:
 
             if isinstance(raw_card, dict):
                 if raw_card.get("header") or raw_card.get("elements"):
+                    # 平台格式泄漏护栏：lark JSON 不允许透传给企微
                     return SendResult(ok=False, error="lark raw_card refused on wecom")
                 template = raw_card.get("template_card")
                 if template_card_enabled() and template:

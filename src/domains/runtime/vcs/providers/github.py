@@ -4,17 +4,31 @@ from . import base
 
 API_BASE = "https://api.github.com"
 
+# D31/S63 凭据域口径（settings.py 读，LABEL_COLOR 同款模块契约开关）：本平台
+# settings 表单 PAT 落 <p>_token 专用字段（与专用分支/前端存量口径一致）；
+# 未声明该开关的平台走 <p>_pat 泛型凭据键。
 SETTINGS_TOKEN_FIELD_SUFFIX = "token"
 
+# PATCH /issues 的 labels 必须是数组（逗号串 422 实测）；v5 系平台接收逗号串。
 LABELS_ARRAY_FORM = True
 
 MILESTONE_DUE_TIME_ONLY = True
 
+# 同 gitcode MILESTONE_VERIFY_READBACK：github 上游亦有 milestone 静默忽略
+# 实证（B1，2026-11-13 P1-full 实弹：milestone_id 未映射上游 `milestone` 时
+# 200 假成功）。写后 GET 回读校验按此开关派生。
 MILESTONE_VERIFY_READBACK = True
 
+# ── S89/D65 同族口径的 provider 模块契约开关（git_repo_api.py 消费）──
 
+# GitHub closing keywords（fixes/closes/resolves #N）由上游自动关联关闭；
+# auto_close_issues 缺省语义=true（v5 系上游无此行为，缺省 false）。
+# b439764fd 原版经 native_field_for 派生，但 gitee 规则 auto_close_issues
+# 为 native:None + _drop（无原生承载）——native_field_for 口径会给 gitee/gitlab
+# 也注入 Closes，与已发布行为（仅 github 注入）不符；改模块开关收窄为零回归。
 CLOSING_REFS_AUTO_CLOSE_DEFAULT = True
 
+# 调用方 body 自带的自动关闭引用（auto_close=false 时必须清除，避免绕过门禁）
 _CLOSING_REF_RE = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*[:：]?\s*#(\d+)",
     re.IGNORECASE,
@@ -47,6 +61,10 @@ def _assignee_list(v, neutral, native, ctx):
 
 def _gh_close_body(nums, neutral, native, ctx):
     body = neutral.get("body") or ""
+    # Issue #1739：qa 失败时调用方会置 auto_close_issues=false，但 GitHub 无原生
+    # 关闭开关、Closes #N 即自动关闭。此时必须降级为 Related 语义（仅关联不关闭），
+    # 并清除调用方 body 自带的 Closes/Fixes/Resolves #N，否则经 VCS UI 合入仍会
+    # 自动关闭 Issue，绕过合入门禁。
     if neutral.get("auto_close_issues") is False:
         body = _strip_closing_refs(body)
         line = " ".join(f"Related to #{n}" for n in nums)
@@ -79,6 +97,9 @@ _RULES = {
         "labels": "labels",
         "assignee": {"native": "assignees", "transform": _assignee_list},
         "assignees": {"native": "assignees", "transform": _assignee_list},
+        # Issue #640 家族（2026-11-13 P1-full 实弹）：GitHub PATCH /issues 契约字段名
+        # 为 `milestone`（int，里程碑 number）——同名直传 milestone_id 会被上游
+        # 静默忽略（200 假成功、milestone 恒为 null）。与 gitcode/gitee 通道同口径。
         "milestone_id": "milestone",
         "state": {"native": "state", "values": _UPDATE_STATE},
         "body": "body",
@@ -90,6 +111,8 @@ _RULES = {
         "body": "body",
         "related_issue_nums": {"native": None, "transform": _gh_close_body},
         "auto_close_issues": {"native": None, "transform": _gh_auto_close},
+        # GitHub 建 PR 无 prune_source_branch；不加此规则会原样透传成脏字段。
+        # 等价能力是仓库级 delete_branch_on_merge，不在建 PR 时给。
         "prune_source_branch": {"native": None},
     },
 }
@@ -108,6 +131,7 @@ def query_state(state: str) -> str:
 
 HOSTING_FULL_FLOW = True
 
+# PR/MR 网页路径段（前端 PR 详情链接与 QA 门禁链接共用；能力位驱动，业务侧零平台判断）。
 PR_WEB_PATH = "pull"
 
 
@@ -119,4 +143,5 @@ def repo_segment(owner: str, repo: str) -> str:
 
 CHECK_RUNS_NATIVE = True
 STATUS_NATIVE = True
+# PR↔Issue 原生关联存储（GitHub 无：关联只是 body 文本，解除为幂等 no-op）。
 PR_ISSUE_LINK_NATIVE = False

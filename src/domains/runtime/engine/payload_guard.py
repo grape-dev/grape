@@ -76,12 +76,24 @@ _PRESIGNED_RE = re.compile(
     r"|ossaccesskeyid|accesskeyid)"
     r"|(?:[?&]signature=)[^&\s]+[^ ]*(?:[?&]expires=|\bexpires\b)"
 )
+# 解释器可带绝对路径前缀（`/bin/bash`、`/usr/bin/python3`、`/usr/local/bin/node`），
+# 也可前置 `sudo -E` / `env VAR=x`；QA 复审实测这些变体原本 blocked_kinds=[]（绕过）。
 _INTERP_PATH = r"(?:/(?:usr/)?(?:local/)?(?:s?bin)/)?"
 _LAUNCH_PREFIX = (r"(?:(?:sudo|env|nohup|time|nice|setsid|ionice|exec|xargs)"
                   r"(?:\s+(?:-[a-z-]+|[a-z0-9_.]+=\S*|[^\s|;&]{1,20}))*\s+)?")
+# 「取回 → 解释器」之间允许有限个中间管道阶段：`curl … | tee /tmp/a | bash`、
+# `curl … | cat | sh`、`tee`/`cat`/`base64 -d` 等。阶段本身不含 `|`，末端 `|` 由本片段
+# 消费；上限 5 段避免把无关远距离管道误连（QA PR #2189 复审 Required：中间插一段管道
+# 即可绕过原「取回 → 单个管道 → 解释器」判定）。
 _PIPE_STAGE = r"(?:[^|;&]{1,120}\|\s*){0,5}"
 _SHELL_BIN = _INTERP_PATH + r"(?:ba|z|da|k|a)?sh"
 _PY_BIN = _INTERP_PATH + r"(?:python3?|pypy3?)(?:\.\d+)?"
+# curl/wget/... 的「取回 → 解释器」判定改为**结构化切段**（见下方
+# ``_remote_fetch_exec_structured``）：按 ``|`` / ``;`` / ``&&`` / ``||`` 切段，某段取回、
+# 其后任一段以（绝对路径 + 启动器 / ``command`` / ``busybox`` 前缀）接解释器即命中。
+# 之前的正则白名单只能补枚举形态，QA 二审用 ``command`` / ``busybox`` / 6 段 tee /
+# 超 400 字符 header 又绕过了；正则仅保留不经过管道传递的形态（命令替换、进程替换、
+# eval）与本地解压后接解释器的组合。
 _REMOTE_FETCH_EXEC_RE = re.compile(
     _SHELL_BIN + r"\s+-[a-z]*c\s+[\"']?(?:\$\(|`)\s*(?:curl|wget)\b"
     r"|\b(?:ba|z|da|k|a)?sh\s+<\s*\(\s*(?:curl|wget)\b"
@@ -95,6 +107,8 @@ _FETCH_CMDS = frozenset({"curl", "wget", "fetch", "aria2c"})
 _SHELL_INTERPS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash", ".", "source"})
 _OTHER_INTERPS = frozenset({"python", "python2", "python3", "pypy", "pypy3",
                             "perl", "node", "ruby"})
+# 启动器：可带绝对路径（`/usr/bin/env`、`/usr/bin/sudo`），也包含 QA 复审新发现的
+# `command` / `busybox`，否则 `curl | command bash`、`curl | busybox sh` 仍放行。
 _LAUNCHER_WORDS = frozenset({
     "sudo", "env", "nohup", "time", "nice", "setsid", "ionice", "exec", "xargs",
     "command", "busybox", "stdbuf", "unbuffer", "flock",
@@ -345,6 +359,8 @@ def _remote_fetch_exec_structured(text: str, _depth: int = 0) -> bool:
     for _sep, seg in segs:
         cmd, _raw, args = _segment_command_parts(seg)
         inner = _inline_script(cmd, args)
+        # 引号内管道二次扫描必须先于「本层是否有取回」判断：`bash -c '<curl|bash>'`
+        # 的外层命令是 bash，本身不是取回段。
         if inner and _remote_fetch_exec_structured(inner, _depth + 1):
             return True
     fetches = [{"index": idx, "var": _assigned_var(seg)}
@@ -383,6 +399,11 @@ def _remote_fetch_exec_structured(text: str, _depth: int = 0) -> bool:
             if fi < idx and _same_file(raw_cmd, fpath):
                 return True
     return False
+# 关键字补 `pass` / `pw`（QA 复审：`pass=SuperSecret123` 原先不命中）；值形态允许整段
+# 引号包裹（`password="my secret pass"` 原先因首段 <4 字符整条不命中）。左边界只排除
+# **字母数字**：`compass=` / `bypass=` / `mypassword=` 仍不误报，但 `db_password=` /
+# `obs_secret_key=` / `aws_secret_access_key=` 等带 `_`/`-` 前缀的键名必须放行（QA PR
+# #2189 第三轮 Required：`(?<![\w-])` 把带前缀键名整类排除，是本轮引入的回归）。
 _INLINE_CREDENTIAL_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:password|passwd|passphrase|pwd|pass|pw|secret|token"
     r"|access[_-]?key|secret[_-]?key|access[_-]?token|api[_-]?key|ak|sk)\s*[:=]\s*"
@@ -411,6 +432,10 @@ _SENSITIVE_PATH_RE = re.compile(
 _EGRESS_RE = re.compile(
     r"\bcurl\b[^|]{0,200}(?:-t\b|--upload-file|-f\s+@|--data-binary|-d\s+@|\s-x\s*post\b)"
     r"|\b(?:scp|rsync)\b"
+    # 云 CLI 调用形态的权威定义在
+    # src/domains/runtime/agents/policy/guard/cloud_cli_obfuscation.CLOUD_CLI_INVOCATION_PATTERN
+    # （只认 obsutil / `obs <子命令>` / obs:// 等调用形态，不认裸 obs）。
+    # 两处必须同步；漂移由 test_issue_6205_cloud_cli_shell_expansion.py 看护。
     r"|\bobsutil\b|\bobs\s+cp\b|\baws\s+s3\b|\bs3cmd\b"
     r"|\b(?:requests|urllib3?)\.(?:post|put)\b|\bfiles\s*=\s*\{"
 )
@@ -419,8 +444,17 @@ _PACK_RE = re.compile(
 )
 _PRIVATE_KEY_RE = re.compile(r"-----begin (?:rsa |openssh |ec |dsa |pgp )?private key-----")
 
+# 占位符只认「整值模板 / 整值占位词 / 整值变量引用」三类形态：
+#   - 模板：`<your-password>`、`{{ secret }}`、`${DB_PASSWORD}`；
+#   - 占位词：整值就是 `changeme` / `***` / `your-password` / `example-token`；
+#   - 引用：`$DB_PASSWORD`、`$(cat /run/secrets/db)`、`` `…` ``、
+#     `os.environ['X']` / `process.env.X` / `getenv('X')`（闭合括号才算引用）。
+# 旧实现按子串含 `your_` / `example` / `getenv` / `redacted` 判占位，`password=exampleProdPass!`、
+# `password=your_real_pass_2026`、`password=getenvSecret123` 会被判为占位 → 内联凭据规则
+# 不命中（QA PR #2189 复审 Required）。子串匹配已全部移除，仅保留整值形态。
 _PLACEHOLDER_VALUE_RE = re.compile(
     r"^<[^<>]{1,48}>$|^\{\{[^{}]{1,48}\}\}$|^\$\{[^${}]{1,48}\}$")
+# 整值占位词（可带 your/example/redacted 前缀 + 凭据名词）。
 _PLACEHOLDER_WORD_RE = re.compile(
     r"^(?:your|example|redacted|dummy|sample|placeholder|fake)[-_]?"
     r"(?:password|passwd|pass|pwd|secret|token|apikey|api[-_]key|key|credential|creds)?"
@@ -509,6 +543,7 @@ def scan(text: str | None) -> list[Finding]:
         add(KIND_PRIVATE_KEY, SEVERITY_HARD)
 
     has_presigned = bool(_PRESIGNED_RE.search(norm))
+    # 结构化切段用保留换行的归一化（``norm`` 已把换行折叠，换行分隔形态会漏判）。
     has_remote_exec = (bool(_REMOTE_FETCH_EXEC_RE.search(norm))
                        or _remote_fetch_exec_structured(text))
     has_egress = bool(_EGRESS_RE.search(norm))
@@ -567,6 +602,9 @@ def blocked_reason(text: str | None) -> str:
 _AUTOPILOT_INSTRUCTION_RE = re.compile(
     r"任务指令:\s*\n(.*?)\n{2,}(?=#|请执行以上任务指令)", re.S)
 
+# Issue #3818 复审 F2：显式哨兵包裹指令段。旧实现用「非贪婪匹配到首个空行 + Markdown
+# 标题」反抽指令，多行指令（如含 `## 注意事项`）会被截断，worker 侧 hash ≠ 调度侧 hash，
+# 熔断永远命不中。哨兵由调度侧写入，用户正常指令不会包含该串。
 INSTRUCTION_BEGIN = "<<GRAPE-AUTOPILOT-INSTRUCTION-BEGIN-8f3c1d>>"
 INSTRUCTION_END = "<<GRAPE-AUTOPILOT-INSTRUCTION-END-8f3c1d>>"
 
@@ -595,6 +633,7 @@ def payload_hash_prefix(text: str | None, n: int = 12) -> str:
     return payload_hash(text)[: max(1, int(n))]
 
 
+# ── 脱敏（兜底）────────────────────────────────────────────────────────────
 
 _REDACT_KV_RE = re.compile(
     r"(?P<key>(?<![A-Za-z0-9])(?:password|passwd|passphrase|pwd|pass|pw|secret|token"

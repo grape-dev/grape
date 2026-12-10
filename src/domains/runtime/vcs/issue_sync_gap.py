@@ -86,6 +86,8 @@ def resolve_issue_sync(repo_keys, issue_number, *, probe: bool = True,
         }
 
     if known_exists and not str(row.get("vcs_checked_at") or "").strip():
+        # 调用方已在本次请求内确认 VCS 存在（如 detail 的 VCS 兜底补建），
+        # 直接盖章，避免同一请求链重复打上游。
         if persist:
             _persist_state(row, STATUS_EXISTS)
         return {

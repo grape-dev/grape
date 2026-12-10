@@ -42,6 +42,7 @@ _DEFAULT_PATH_PREFIX = "/"
 _DEFAULT_MAX_BODY = 1048576
 _DEFAULT_REDIRECT = "none"
 
+# 绝对拒绝——永不可覆盖（与 network.py 保持一致）
 _ABSOLUTE_DENIED_NETWORKS = [
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("::1/128"),
@@ -57,6 +58,8 @@ _MAX_PACKAGE_SIZE = 100 * 1024 * 1024
 _DIGEST_EXCLUDE_DIRS = frozenset({".git", ".svn", "__pycache__", ".mypy_cache"})
 _DIGEST_EXCLUDE_SUFFIXES = frozenset({".pyc", ".pyo", ".DS_Store"})
 
+# digest 缓存——进程内，dict[skill_dir, digest]
+# 加载时算一次，不每次任务都算
 _digest_cache: dict[str, str] = {}
 _digest_cache_lock = threading.Lock()
 

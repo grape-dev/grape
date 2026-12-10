@@ -9,6 +9,8 @@ from .base import AgentRuntime
 class HermesRuntime(AgentRuntime):
     name = "hermes"
     binary = "hermes"
+    # issue #351: hermes 为真 exe（不经 cmd 壳），显式保持 argv 传 prompt，
+    # 不随基类 prompt_via_stdin=True 默认值变化（chat -q/-z 的 prompt 为位置参数）。
     prompt_via_stdin = False
 
     def __init__(self):
@@ -18,10 +20,18 @@ class HermesRuntime(AgentRuntime):
         self._verbose_ok: bool | None = None
         self._verbose_probe_lock = threading.Lock()
 
+    # [沙箱迁移 i7 漏移植恢复 2026-11-11] 云沙箱路径返回 ACP backend（JSON-RPC 协议，
+    # 流式事件回传）。基类默认返回 self（NDJSON CLI 路径，hermes chat -q 无流式——
+    # 云任务执行期间前端实时日志全静默）。HermesACPBackend.protocol='acp'，
+    # _run_cloud_sandbox 走 CubeSandboxTransport + _run_acp_session，text/reasoning
+    # 事件边执行边 report_messages。此前 override 丢失 → isinstance(CloudBackendProvider)
+    # 恒 False → 云沙箱 hermes 走 CLI fallback（chat -q exit 127，VOD 沙箱任务实测）。
     def cloud_backend(self):
         from src.domains.runtime.agents.hermes_acp import HermesACPBackend
         return HermesACPBackend()
 
+    # [P0a A3] 本机路径 ACP 能力钩子：executor.stream_agent 按 callable(acp_backend)
+    # 分派统一 _stream_acp（不再按引擎名）。hermes 本机执行恒走 ACP。
     def acp_backend(self):
         from src.domains.runtime.agents.hermes_acp import HermesACPBackend
         return HermesACPBackend()
@@ -57,8 +67,12 @@ class HermesRuntime(AgentRuntime):
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:
         verbose = self._probe_verbose_mode()
         if verbose:
+            # v2: chat -q -v 模式，实时输出思考/工具/API 过程
+            # verbose 级别由 HERMES_TOOL_PROGRESS_MODE env 控制（off→new→all→verbose）
+            # 默认 new：只展示新消息和工具结果，不展示内部思考/API 细节，减少日志量
             args = ["chat", "-q", prompt, "--yolo", "-v"]
         else:
+            # 旧版回退：-z oneshot 模式（只在完成时输出最终文本）
             args = ["-z", prompt, "--yolo"]
             if self._probe_cli_flag():
                 args.append("--cli")
@@ -110,6 +124,7 @@ class HermesRuntime(AgentRuntime):
             return {"type": "session", "text": "", "sessionID": m.group(1)}
 
         if re.match(r'\d{2}:\d{2}:\d{2}\s+-\s+\S+\s+-\s+(DEBUG|INFO|WARNING|ERROR)', line):
+            # 提取 INFO 级别中的有用信息作为 step_start / text
             m = re.search(r'- INFO\s+-\s+(.+)', line)
             if m:
                 msg = m.group(1).strip()
@@ -172,6 +187,9 @@ class HermesRuntime(AgentRuntime):
         if "fallback_google" in line:
             return None
 
+        # ── 剩余非日志纯文本行 → text 事件（最终回复片段）──
+        # 旧版 -z 模式：每行都是最终回复文本
+        # verbose 模式：最终回复在 Conversation completed 之后，以缩进纯文本行出现
         stripped = line.strip()
         if stripped:
             return {"type": "text", "text": stripped, "sessionID": ""}
@@ -184,5 +202,8 @@ class HermesRuntime(AgentRuntime):
         env["DEVOPS_SKILLS_DIR"] = SKILLS_DIR
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
+        # 工具进度级别：new = 只展示新消息/工具结果，不展示内部思考/API 细节
+        # 减少子进程输出量 → 减少 state.db 写入 → 降低并发争锁概率
+        # 级别：off(无) → new(新消息) → all(含思考) → verbose(全部含API)
         env["HERMES_TOOL_PROGRESS_MODE"] = os.environ.get("HERMES_TOOL_PROGRESS_MODE", "new")
         return env

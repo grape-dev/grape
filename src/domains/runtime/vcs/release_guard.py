@@ -20,6 +20,10 @@ _COLOR_EN = (
     r"(?<![A-Za-z])(?:colou?r|background|foreground|border|fill|stroke|shadow)"
     r"(?![A-Za-z])"
 )
+# Issue #5134 QA 复审需修：灰色/白色/黑色/红色…是普通颜色名词，不是色值声明——
+# 标题是主语位置，3 位真实单号 + 普通颜色词（`feat #333 白色主题适配`、
+# `#333 是灰色背景任务`）必须保留跨单拦截；只认「色值声明词」
+# （背景色/配色/主色…）为色值语境，不再收录普通颜色名词。
 _COLOR_ZH = (
     r"(?:色值|颜色|配色|背景色|前景色|底色|主色|文字色|字体色|"
     r"边框色|填充色|描边色|阴影色)"
@@ -31,6 +35,8 @@ _COLOR_SUFFIX_RE = re.compile(
     r"(?i)^\s*(?:是|为|系)?\s*[:：=]?\s*(?:" + _COLOR_ZH + r")"
 )
 
+# fail-open 计数：守卫因查询失败而静默放行时累加，便于从业务侧/日志观测失效。
+# 写路径运行在多线程（请求工作线程）下，`+=` 非原子，必须加锁避免并发少记。
 _FAIL_OPEN_STATS = {"count": 0}
 _FAIL_OPEN_LOCK = threading.Lock()
 
@@ -47,12 +53,15 @@ def _record_fail_open(session_key: str, exc: Exception, mysql_backend: bool) -> 
     )
 
 
+# 校验因由（Issue #4446）：与 `src/kernel/release_guard_metrics.py` 的 branch 标签一一对应，
+# 409 detail 里回给调用方，agent 据此自行决定是否显式放行。
 REASON_TARGET = "target"
 REASON_ANCHOR = "anchor"
 REASON_TITLE = "title"
 REASON_RELATED = "related"
 REASON_CROSS_REPO = "cross_repo"
 
+# 409/403 detail 的 hint：按因由给出「下一步怎么做」，避免 agent 把正常跨单协同当成并发串稿。
 REASON_HINTS = {
     REASON_TARGET: "目标 Issue 与当前任务不一致。如确需给父子/姊妹/关联单做协同写入，"
                    "请在同一请求体显式传 allow_cross_issue=true（要求目标单在本仓存在，"
@@ -99,6 +108,7 @@ def _issue_number_from_ref_token(token: str, prefix: str = "",
     if length in (6, 8):
         return None
     if rest is not None:
+        # 含连字符：3 位前缀是 CSS 选择器/色值形态，其余位长视为真实单号 + 后缀。
         if length == 3:
             return None
         number = int(digits)
@@ -181,6 +191,11 @@ def _read_task_issue_id(session_key: str) -> str | None:
         from src.kernel.db import t_runtime
 
         own_dsn = db_registry.uses_own_dsn("runtime")
+        # 二次探测与 own 联合判定：`uses_own_dsn()` 内部已探过一次 `domain_db()`，
+        # 此处再取连接可能命中瞬时不可用窗口（探活失败/退避重试）返回 None。
+        # 若此时仍按 own=True 走裸表名，会拿进程库 `sm.db` 读 runtime 表（1146），
+        # 且回落告警与跨域告警都不触发。二次探测失败即视为回落，显式告警并改用
+        # 进程库限定表名。
         domain_conn = db_registry.domain_db("runtime")
         own = own_dsn and domain_conn is not None
         if own:
@@ -223,6 +238,8 @@ def resolve_session_task_issue(user: dict) -> int | None:
     if not m:
         return None
     issue_id = int(m.group(1))
+    # QA 复审 R2：`#0`/`0` 是「无 Issue 上下文」的缺省占位，必须按 None（不校验）处理；
+    # 若当作 0 参与断言，该会话所有正文写入/PR 标题引用都会被 409 拦死。
     return issue_id if issue_id > 0 else None
 
 
@@ -321,6 +338,7 @@ def authorize_cross_issue(*, task_issue, target_issue, scope_ok=None, issue_exis
             f"已拒绝跨单写入（allow_cross_issue 只对本仓会话生效；跨仓归并/转交请走"
             f"受控入口 cross_link=true 或 source_repo+source_issue）"), REASON_CROSS_REPO
     if _cross and not (source_repo_key or (cross_repo or {}).get("source_repo_key")):
+        # 服务端没能拿到来源仓身份（会话 token 的 repo_key 缺失）：无法核验即不放行。
         return False, (
             f"发布前一致性断言失败：{operation} 跨仓写入目标 Issue #{target} 缺少可核验的"
             f"来源仓身份（会话 token 的仓库作用域不可用），已按 fail-closed 中止"
@@ -399,9 +417,11 @@ def check_issue_consistency(*, task_issue, target_issue=None, title: str = "", b
         return (ok, message, reason) if with_reason else (ok, message)
 
     expected = _as_int(task_issue)
+    # QA 复审 R2：缺省占位 0（`#0`/`0`）与无法解析同义——无 Issue 上下文，直接放行。
     if expected is None or expected <= 0:
         return _out(True)
     if allow_cross_issue:
+        # 显式覆盖：放行（跨界授权由 authorize_cross_issue 负责，见 docstring）。
         return _out(True)
 
     target = _as_int(target_issue)

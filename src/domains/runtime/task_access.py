@@ -163,6 +163,12 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
             (task_id,),
         )
         trow = c.fetchone()
+        # [架构守护 3.0 · M6 整改] trow[4]（r.id IS NULL）区分「任务无 runtime 绑定」
+        # （无主池任务 runtime_id=0 / stale 回收 / runtime 行被删的悬空引用）与「真
+        # legacy 行（runtime 行在但 credential_id 空/0）」。owner 退化放行两态同口径
+        # （同账号均放行，跨账号均拒绝），但 legacy 指标只对后者计数——前者是状态
+        # 变迁噪声（任务多半是 queued 待领，正常上报不会走到这），计入会污染
+        # 「credential_id 空行回填清点」信号。
         _no_runtime_row = bool(trow[4]) if trow else False
         crow = None
         if trow:
@@ -172,8 +178,16 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
     if not trow:
         _deny(task_id, credential_id, "task_not_found")
     if crow is None:
+        # _require_credential 已保证 active 凭据；此分支为竞态/异常兜底，fail-closed
         _deny(task_id, credential_id, "credential_not_found")
     scope = (crow[0] or "").strip().lower() or "global"
+    # owner 对齐判定（与 scope 解耦计算，两条规则按需取用）：
+    # - 规则 4（legacy runtime owner 退化）：所有 scope 都可作归属锚；
+    # - 规则 3（同账号多设备）：Spec 明确仅 scope=user 才走 owner 锚。
+    # [PR #2326 审查修复 · Spec-3] 此前 same_owner 被收窄为 scope==user 才计算，
+    # 导致 global/repo scope 的 legacy 行无法走 owner 退化（按 cross_runtime 整体拒绝，
+    # 且 register upsert 键为 (credential_id,name)、legacy 行不会回填自愈）。
+    # 凭据 owner_name 由服务端派生自创建者登录名（create 不可选），不可伪造。
     owner_match = _owner_matches(trow[0] or "", trow[1] or "", crow[2] or "", crow[1] or "")
     same_owner = (scope == "user" and owner_match)
     runtime_cred_id = 0
@@ -182,15 +196,22 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
             runtime_cred_id = int(trow[3])
         except (ValueError, TypeError):
             runtime_cred_id = 0
+    # 2) runtime 锚：任务引擎绑定凭据 == 调用凭据
     if runtime_cred_id and runtime_cred_id == int(credential_id):
         return
+    # 4) 历史 runtime 无 credential_id（本机直连引擎 credential_id=0 / 历史空值行）
+    #    → owner 退化（同账号放行并计数，供回填；跨账号拒绝）。Spec 规则 4 不限定 scope。
     if not runtime_cred_id:
         if owner_match:
             _ensure_install()
+            # M6：真 legacy 行（credential_id 空且 runtime 行存在）才计数；
+            # 无 runtime 绑定行（r.id IS NULL）不计——那是状态变迁噪声不是回填信号。
             if not _no_runtime_row:
                 _inc_legacy()
             return
         _deny(task_id, credential_id, "cross_account")
+    # 3) 同账号多设备（scope=user）：本账号任一凭据可读本账号任务
     if same_owner:
         return
+    # 5) 其余拒绝：user scope 跨账号 / 非 user scope 跨 runtime
     _deny(task_id, credential_id, "cross_account" if scope == "user" else "cross_runtime")

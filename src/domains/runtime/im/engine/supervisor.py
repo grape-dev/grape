@@ -21,13 +21,23 @@ from .metrics import EngineMetrics, ws_close_cause
 BACKOFF_MIN = 2.0
 BACKOFF_MAX = 15.0
 
+# Issue #3698：并发注册冲突（飞书 WS 关闭码 3001 too many connections）不是普通链路
+# 抖动——服务端对同一 app 的并发长连接注册数已满，15s 短退避只会持续撞上限并刷屏。
+# 单独一档更长退避（5s→300s），并在连续多次失败后升级为可告警的 ERROR。
 REGISTER_CONFLICT_BACKOFF_MIN = 5.0
 REGISTER_CONFLICT_BACKOFF_MAX = 300.0
 REGISTER_CONFLICT_ALERT_AFTER = 5
+# 一次连接健康存活 ≥ 该时长 → 视为已恢复，重置并发注册冲突的连续计数。
 REGISTER_CONFLICT_STABLE_SECS = 60.0
 
+#: WS 关闭码 duck-typing 的 cause/context 回溯层数上限（PR #2157 复审 C3 数值证据门）：
+#: 实测关闭帧最多挂在 3~4 层因果链上，8 层足够覆盖包装异常且不会在环状链上打转。
 WS_CLOSE_CHAIN_MAX_DEPTH = 8
 
+# Issue #3897：传输层断连异常族——「链路抖动」，不是适配器 bug。
+# 生产现场 `channel crashed (unexpected)` 的异常栈即 asyncio selector_events 写 socket 时
+# 抛的 BrokenPipeError（1h 11 条）。这类异常必须按传输抖动 WARNING 归因 + 既有指数退避，
+# 不能落通用 except 打成全栈 ERROR（既污染 error 计数，也让 `channel crashed` 验收无法归零）。
 _TRANSPORT_ERRORS = (
     BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionRefusedError,
     asyncio.IncompleteReadError, TimeoutError,
@@ -70,6 +80,8 @@ def app_identity(raw: dict) -> str:
     return ""
 
 
+# 只有「已知的公开 app 标识形态」可明文入日志（飞书 cli_xxx / 钉钉 dingxxx），
+# 其余（企微 bot_id、微信 ilink_bot_id、任意凭据形态）一律摘要。
 _PUBLIC_APP_REF_RE = re.compile(r"^(?:cli_[0-9A-Za-z]{6,64}|ding[0-9A-Za-z]{6,64})$")
 
 
@@ -96,6 +108,9 @@ async def _backoff_sleep(delay: float) -> None:
     await asyncio.sleep(delay)
 
 
+# config 里的运行期状态键（不是凭证）：改了也不该拆连接重建。
+# 例：微信 ilink 把 get_updates_buf 游标持久化在 config["cursor"]，每次轮询推进都会
+# 变指纹 → Supervisor 每轮扫描都热重建渠道 → connect/disconnect 抖动、channels 归零。
 _VOLATILE_CONFIG_KEYS = ("cursor",)
 
 
@@ -132,9 +147,13 @@ class Supervisor:
         self._task: Optional[asyncio.Task] = None
         self._run_tasks: dict[str, asyncio.Task] = {}
         self._running = False
+        # 配置保存后打断「等 30s 扫描」的唤醒闸（kick）：Event 在 loop 内等，
+        # 保存接口在任何线程都能唤醒（call_soon_threadsafe 兜底）。
         self._wake = asyncio.Event()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._takeover_seen: dict[str, int] = {}
+        # Issue #3698：同 app_id 单连接/单租约。同一 app 的多个安装行（或旧连接残留）
+        # 并发注册会撞服务端上限（飞书 3001）；这里按 app 身份去重，只允许一条连接，
         self._app_refs: dict[str, str] = {}
         self._app_ref_by_inst: dict[str, str] = {}
         self._duplicate_installs: dict[str, str] = {}
@@ -180,6 +199,7 @@ class Supervisor:
             await channel.disconnect()
             run_task = self._run_tasks.get(inst_id)
             if run_task is not None:
+                # 收敛连接循环：让 shutdown 抖动归因即时落账（Issue #870）
                 run_task.cancel()
                 try:
                     await run_task
@@ -195,9 +215,17 @@ class Supervisor:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                # 单轮扫描异常不能让整轮静默消失（2026-11-06 实障：企微安装行
+                # 一直没被建连，日志里连一行都没有——异常在这里被 pass 吞掉了，
+                # 排查只能靠猜）。记栈 + 退避后下一轮继续。
                 log.warning("[supervisor] scan round failed: %s", exc, exc_info=True)
+            # 等下一轮，但配置保存（kick）可以立刻打断：否则新保存的凭证最多要等
+            # 一整个扫描窗口才建连（企微首条通知就撞上 "long connection is not
+            # established"）。Event 语义：被 kick → 立即下一轮；否则睡满窗口。
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=self._scan_interval)
+                # 只在真被唤醒时清位：避免清了之后 kick 恰好落在 wait 之前被吃掉
+                # （多扫一轮无副作用，漏掉一次 kick 就是 30s 窗口）。
                 self._wake.clear()
             except asyncio.TimeoutError:
                 log.debug("[supervisor] scan window elapsed (%.0fs)", self._scan_interval)
@@ -249,6 +277,9 @@ class Supervisor:
     async def _renew_held_leases(self) -> None:
         if self._leases is None or not self._lease_tokens:
             return
+        # A2 M3：租约键就是 "<channel_type>:<installation_id>"（store 侧不再做键翻译），
+        # 所以续约必须按 lease_key 提交、按 lease_key 读结果；用裸 inst_id 会永远查不到
+        # → 每轮判 False → 优雅让渡 → 连接反复重建（M3 首轮踩过）。
         held = {
             lease_key(inst_id, self._channel_types.get(inst_id, "feishu")): token
             for inst_id, token in self._lease_tokens.items()
@@ -280,6 +311,9 @@ class Supervisor:
         if app_key:
             holder = self._app_refs.get(app_key)
             if holder and holder != inst_id and holder in self._channels:
+                # Issue #3698：同一 app 并发注册会撞服务端上限（飞书 3001）——同一时刻
+                # 只保留一条连接。被跳过的安装显式记录（不静默删安装行）；owner 让渡/
+                # 断连释放归属后，下一轮扫描自然接上。
                 if self._duplicate_installs.get(inst_id) != holder:
                     log.warning(
                         "[im-engine] duplicate app installation skipped: app=%s "
@@ -292,6 +326,9 @@ class Supervisor:
             if (self._fingerprints.get(inst_id) == fp
                     and self._channel_types.get(inst_id) == channel_type):
                 return
+            # 凭证轮转热重建：拆旧连接按新配置重建
+            # （channel_type 也要参与比较：安装行被纠正/回填成正确渠道时，
+            #  config 未变但必须换适配器重建，否则旧类型渠道会一直带着错适配器跑）
             old_channel, old_ctx = self._channels.pop(inst_id)
             old_ctx.cancel()
             await old_channel.disconnect()
@@ -323,6 +360,13 @@ class Supervisor:
             backoff = BACKOFF_MIN
             conflict_backoff = REGISTER_CONFLICT_BACKOFF_MIN
             consecutive_conflicts = 0
+            # Issue #3698（PR #1947 审查返修）：上一轮 connect() 的真实存活时长。
+            # connect() 只在会话结束时才返回/抛出（正常断开或链路断开），故该值 =
+            # "上一次连接健康运行了多久"。并发注册冲突分支自身的 connect() 是握手期
+            # 快速失败（毫秒级），用本轮 elapsed 判断"是否已恢复"恒为否 —— 健康长连接
+            # 断开（ChannelError）后再注册撞 3001 时，计数/退避会跨健康期残留：非连续
+            # 冲突误升级 ERROR 告警、恢复后首次冲突仍沿用最长 300s 退避。
+            # 因此记录上一会话存活时长，由冲突分支据此重置。
             last_session_secs = 0.0
             try:
                 while self._running and not ctx.cancelled:
@@ -339,9 +383,14 @@ class Supervisor:
                         self._release_lease(inst_id)
                         return
                     except ChannelRegistrationConflict:
+                        # Issue #3698：服务端并发注册上限（飞书 3001）。可重试但同一时刻
+                        # 重连只会继续撞上限——单独归因、长退避，连续多次后升级告警。
                         if last_session_secs >= REGISTER_CONFLICT_STABLE_SECS:
+                            # 上一轮连接已健康存活 → 这是一轮新冲突，重新计数/退回最短退避
                             conflict_backoff = REGISTER_CONFLICT_BACKOFF_MIN
                             consecutive_conflicts = 0
+                        # 冲突是快速失败：把"上一会话存活时长"换成本次尝试的时长，避免陈旧
+                        # 健康标记让后续每次冲突都重复触发重置（计数恒为 1、告警失灵）。
                         last_session_secs = time.monotonic() - started
                         consecutive_conflicts += 1
                         self._record_reconnect("ws_register_conflict")
@@ -370,6 +419,9 @@ class Supervisor:
                         await _backoff_sleep(backoff)
                         backoff = next_backoff(backoff)
                     except ChannelError:
+                        # 链路断开 → 退避重连（Issue #870：reconnects +1，抖动归因 ws_transport）
+                        # Issue #1728：微信 ilink 长轮询断线单独归因 ilink_longpoll，便于看板区分。
+                        # 记录本会话存活时长：下一轮若撞并发注册冲突，据此判断是否已恢复。
                         last_session_secs = time.monotonic() - started
                         self._record_reconnect(
                             "ilink_longpoll" if channel_type == Type.WECHAT.value
@@ -377,6 +429,10 @@ class Supervisor:
                         await _backoff_sleep(backoff)
                         backoff = next_backoff(backoff)
                     except _TRANSPORT_ERRORS as e:
+                        # Issue #3897：传输层断连（BrokenPipe/ConnectionReset/超时…）就是
+                        # 「链路抖动」——WARNING 单行归因（inst/type/cause/errno），走既有
+                        # 指数退避重连；不进通用 except，避免 `channel crashed (unexpected)`
+                        # 全栈 ERROR 刷屏（生产 1h 11 条）与 error 计数污染。
                         last_session_secs = time.monotonic() - started
                         _cause = ("ilink_longpoll" if channel_type == Type.WECHAT.value
                                   else "ws_transport")
@@ -392,6 +448,10 @@ class Supervisor:
                         await _backoff_sleep(backoff)
                         backoff = next_backoff(backoff)
                     except Exception as e:
+                        # 非契约异常（适配器 bug / 意外 payload 形态）：绝不能让任务
+                        # 就此静默死亡（2026-11-05 钉钉 data 为字符串 → AttributeError
+                        # 打死 connect 任务，channels 恒为 1 但永不收消息）。按瞬时故障
+                        # 计 ws_transport 抖动并退避重连，异常栈留在日志。
                         last_session_secs = time.monotonic() - started
                         _leaked_close_code = ws_close_code_of(e)
                         if _leaked_close_code is not None:
@@ -415,6 +475,7 @@ class Supervisor:
                         await _backoff_sleep(backoff)
                         backoff = next_backoff(backoff)
             except asyncio.CancelledError:
+                # stop() 收敛 / 外部取消：停机归因（退避睡眠中被取消也落账，Issue #870）
                 self._record_disconnect("shutdown")
                 return
 

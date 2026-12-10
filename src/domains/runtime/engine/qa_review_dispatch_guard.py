@@ -10,13 +10,16 @@ REASON_FORCE_BYPASS = "force_bypass"
 REASON_SAME_HEAD_DEDUPE = "qa_review_same_head_duplicate"
 REASON_DOWNSTREAM_ACTIVE = "qa_review_downstream_coding_active"
 REASON_HEAD_CHANGED = "qa_review_head_changed"
+# Issue #5202：同 head 但上游幂等键轮次不同（r5→r6）→ 合法新轮回放行。
 REASON_ROUND_CHANGED = "qa_review_round_changed"
+# Issue #5202：同轮 QA 事件尚未终态，本次重入放行而不按已完成结论判重复。
 REASON_PRIOR_NOT_TERMINAL = "qa_review_prior_not_terminal"
 REASON_NO_PRIOR_REVIEW = "qa_review_no_prior_review"
 REASON_NO_PR = "qa_review_no_pr"
 REASON_LIVE_HEAD_UNRESOLVED = "live_head_unresolved_fail_open"
 REASON_READ_FAIL_OPEN = "state_read_fail_open"
 
+# 只有已完成的 QA 事件才算「该 head 已处理」；failed/cancelled 允许重试。
 _QA_COMPLETED_STATUS = ("completed",)
 
 
@@ -47,9 +50,12 @@ def _candidate_dedupe(candidate: dict, cur_key: str, live_sha: str,
         payload, cand_key, candidate.get("result") or "",
         candidate.get("summary") or "")
     if head and live_sha:
+        # 双方 head 均可解析：以 head 对齐为准；head 已变更时即便幂等键相同也
+        # 不判重复（四元组 head_sha 不同 = 需要复审新 head）。
         if _sha_aligned(head, live_sha):
             return True, seq, head, cand_round, cand_key
         return False, seq, head, cand_round, cand_key
+    # head 文本提取失败（事件侧或实时侧缺 sha）：退回幂等键同值命中。
     if cur_key and cand_key and cur_key == cand_key:
         return True, seq, head, cand_round, cand_key
     return False, seq, head, cand_round, cand_key
@@ -108,6 +114,11 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
                 str(latest.get("idempotency_key") or ""))
             out["last_qa_status"] = str(latest.get("status") or "")
 
+        # 四元组判定：仅当最新事件的轮次已知（非 0）且与当前轮不同时，才取「同轮」
+        # 最近事件，避免把更早的 r5→r6 合法新轮误判成已完成。最新事件无轮次
+        # （last_qa_round==0，兼容旧历史事件）时退回最新事件，按 head 对齐去重——
+        # 否则 find_latest_qa_event_by_pr(round=N) 会把无轮次的旧事件过滤成 {}，
+        # 绕过同 head 已完成结论的去重（Issue #5202 QA 复审 Required）。
         _last_round = int(out["last_qa_round"] or 0)
         candidate = latest
         if _cur_round and _last_round and _last_round != _cur_round:
@@ -118,6 +129,8 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
             candidate, _cur_key, live_sha, _exclude)
         if (not _hit and _cur_key and latest
                 and _hit_seq != int(latest.get("seq") or 0)):
+            # 同轮查询未命中但最新事件幂等键相同（历史事件缺 round 字段）→
+            # 仅按幂等键判重，不能按 head 判重（轮次已不同，head 可能仍相同）。
             _latest_key = event_idempotency_key(
                 latest.get("payload") or {},
                 str(latest.get("idempotency_key") or ""))
@@ -141,6 +154,8 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
                 and out["last_qa_head_sha"] and live_sha
                 and _sha_aligned(out["last_qa_head_sha"], live_sha)
                 and not (_exclude and int(latest.get("seq") or 0) == _exclude)):
+            # 陈旧低轮次键：同 head 已存在更高轮次完成结论 → 收敛为重复，禁止
+            # 低轮新任务以更大 seq 覆盖下游「最新轮」结论（Issue #5202 QA 复审）。
             _hit = True
             _hit_seq = int(latest.get("seq") or 0)
             _hit_round = _last_round

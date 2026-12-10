@@ -219,8 +219,10 @@ async def _claim_loop(client: RuntimeClient) -> int:
     revoked_streak = poll_fail_streak = 0
     while True:
         try:
+            # 自报 origin 落 last_server_url（白名单校验后派单优先用）。
             task = await client.install_pending(
                 {"server_url": os.environ.get("PULL_WORKER_SERVER_URL", "").strip()})
+            # (e2e 2026-12-05: straight-through made idle look like record_id=0).
             revoked_streak = poll_fail_streak = 0
             if isinstance(task, dict) and "record_id" not in task and "task" in task:
                 task = task.get("task") or None

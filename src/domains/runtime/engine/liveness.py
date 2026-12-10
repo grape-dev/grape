@@ -24,11 +24,24 @@ def _env_int(name: str, default: int) -> int:
 PENDING_STREAM_ACTIVE_WINDOW_SECONDS = _env_int(
     "PENDING_STREAM_ACTIVE_WINDOW_SECONDS", _DEFAULT_PENDING_STREAM_ACTIVE_WINDOW_SECONDS)
 
+# 兼容既有引用（模块内旧名 / 用例断言）——值同源，不再各自定义。
 _PENDING_STREAM_ACTIVE_WINDOW_SECONDS = PENDING_STREAM_ACTIVE_WINDOW_SECONDS
 
 
+# ===================== Issue #4902：心跳 + 无进展双判据 =====================
+# 背景：只看心跳（或只看静默时长）都会漏判——进程仍心跳但业务步骤原地打转、
+# 任一判据超窗即 ``stalled``，事件不得再以 completed/exit_code=0 静默收口。
+# Issue #5222 收敛：本段只保留「心跳」判据与两个窗口来源；「无进展」判据不再在这里
+# 组合关系与优先级见模块 docstring 与 ``stall_verdict`` 的说明。
+# B2 数值来源（架构守护整改 2026-11-28）：600s 是策略上界而非实测值——须同时
+# 大于心跳周期与最慢合法静默窗口（健康探针默认 60s 级），并小于任务级超时预算。
+# <undecided: 需要 stalled 事件时长的生产分布（p95/p99）来替换为实测档位；
+# 待决策清单见本 PR Pending decisions，复核人签署前保持策略上界>
 
 _DEFAULT_HEARTBEAT_STALL_SECONDS = 600
+# 同上：与心跳窗口同值以保持「任一信号超窗即 stalled」的对称判定（见上注释）。
+# 这是「进展窗」的默认值——任务侧可被 per-skill/per-repo/任务 env 的
+# `no_progress_timeout_sec` 覆盖，但仍只有这一个判据入口（classify_progress）。
 _DEFAULT_PROGRESS_STALL_SECONDS = 600
 
 
@@ -70,6 +83,7 @@ def stall_verdict(*, now_epoch, last_heartbeat_epoch=None, last_progress_epoch=N
         out["stall_reason"] = "unknown"
         return out
 
+    # 无进展判据：唯一实现在 classify_progress（时间戳/窗口同一份，不另写比较）。
     prog = classify_progress(
         now_epoch=now, since_epoch=since_epoch, threshold=pg_win,
         last_activity_at=last_activity_epoch,
@@ -98,12 +112,26 @@ def stall_verdict(*, now_epoch, last_heartbeat_epoch=None, last_progress_epoch=N
 
 REASONING_EVENT_TYPES = frozenset({"reasoning"})
 
+#: 工具调用/工具回执：工具心跳，计入有效进展（跑命令、写文件、commit 都落在这里）。
 TOOL_CALL_EVENT_TYPES = frozenset({"tool_use", "tool_result", "tool_finish"})
 
 MESSAGE_EVENT_TYPES = frozenset({"text"})
 
+#: 有效进展 = 工具心跳 + 消息产出。**不含** reasoning / step_start / step_finish：
+#: step_start|step_finish 是「引擎转了一圈」的心跳，reasoning-only 的空转步骤同样会发，
+#: 计入就等于把 reasoning 空转重新洗成「有进展」，判据失效。
 EFFECTIVE_PROGRESS_EVENT_TYPES = TOOL_CALL_EVENT_TYPES | MESSAGE_EVENT_TYPES
 
+#: 所有已知执行流事件（「最后活动时间」口径）。未知类型**不算**活动：`ProgressProbe.feed`
+#: 只把 `events` 计数 +1 就返回，不更新 `last_activity_at`（防上游新增噪声事件把空转洗成
+#: 「有活动」）；已知但不在下面三类的落到 `activity`，照常更新活动时间。
+#: `heartbeat` 归 activity 而非 unknown（#5222 架构守护复审 Medium）：事件侧 sweeper 的
+#: `_pending_self_report_live_seqs` 只按本函数豁免（`classify_event != unknown` 才进
+#: `stamps`），worker 周期心跳（task_activity.py `last_heartbeat_epoch` 同一数据源）若被归
+#: unknown，heartbeat-only 任务的事件会被判 stalled 回收、任务侧却因心跳存活不回炉——
+#: 两侧口径分叉（#1071/#5165 要防的误判）。心跳只证明「执行流活着」，不算有效进展：
+#: `EFFECTIVE_PROGRESS_EVENT_TYPES` 不含 heartbeat（与 task_activity.py 的进展判据
+#: 「显式排除心跳」同口径）。
 KNOWN_EVENT_TYPES = EFFECTIVE_PROGRESS_EVENT_TYPES | REASONING_EVENT_TYPES | frozenset({
     "step_start", "step_finish", "usage", "session", "raw", "error", "task:retry",
     "api_call", "api_response", "done", "other", "heartbeat",
@@ -130,6 +158,11 @@ DIAGNOSTIC_FIELD_NAMES = (
     "reasoning_active",
 )
 
+#: reasoning 豁免上限相对窗口的倍数（默认 3×阈值 = 1800s @600s 阈值）。
+#: B2 数值登记（见 docs/issue-5222/plan.md §2.2.1）：3× 是从 seq=151404 轨迹（健康
+#: reasoning 段实测 215s）推导的策略上界（8 倍余量），并 < 2× 重派叠加窗；confidence
+#: provisional——待 reasoning-only 任务 p95 实测后由 env
+#: NO_PROGRESS_REASONING_EXEMPTION_MAX_SECONDS 或本值收紧，勿再凭空改。
 _REASONING_EXEMPTION_MAX_FACTOR = 3
 
 

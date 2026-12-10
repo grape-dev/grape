@@ -11,6 +11,7 @@ from ...channel.message import InboundMessage
 
 log = logging.getLogger(__name__)
 
+                                # 15s 取 95 分位 3s 的 5x 余量，超时即降级为「下载失败」指标。
 MEDIA_URL_TTL = 5 * 60.0
 DEFAULT_FETCH_TIMEOUT = 15.0
 CACHE_DEFAULT_TTL = 2 * 3600.0
@@ -49,6 +50,7 @@ def decrypt_media(data: bytes, aeskey: str) -> bytes:
     except Exception as e:  # pragma: no cover - 依赖由 requirements 提供
         raise WecomMediaError(f"cryptography unavailable: {e!r}") from e
     if len(data) % 16:
+        # CBC 输入必须是 16 字节整数倍（PKCS#7 至 32 字节仍按 16 分块对齐）
         raise WecomMediaError(f"ciphertext not block aligned ({len(data)} bytes)")
     decryptor = Cipher(algorithms.AES(key), modes.CBC(key[:16])).decryptor()
     plain = decryptor.update(data) + decryptor.finalize()
@@ -136,6 +138,7 @@ class WecomMediaResolver:
                 self.downloaded += 1
                 keys.append(key)
             except Exception as e:
+                # 单附件失败不扩散（multica 陷阱 7），但必须留痕且不移位
                 self.failed += 1
                 log.warning("[wecom] media fetch failed (idx=%s type=%s): %r",
                             index, getattr(item, "type", ""), e)

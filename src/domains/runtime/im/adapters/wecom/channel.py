@@ -45,6 +45,9 @@ from .resolvers import WecomMediaCache, WecomMediaResolver
 
 log = logging.getLogger(__name__)
 
+# Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
+# ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
+# 导入即装，覆盖本通道全部 ws_connect 入口（12.x 无该类时静默跳过）。
 _install_ws_lost_guard()
 
 SUBSCRIBE_ACK_TIMEOUT = 10.0
@@ -94,6 +97,8 @@ class WecomChannel(Channel):
         self._cfg = cfg
         self._sender = sender
         bot_id = str(cfg.raw.get("bot_id") or cfg.raw.get("app_id") or "")
+        # 机器人显示名用于群聊 @ 裁决（官方无独立 mention 字段，正文是 "@显示名 内容"）。
+        # 安装配置未提供时留空 → strip_mention 保持「首 token 是 @」的兼容口径。
         self.bot_name = str(cfg.raw.get("bot_name") or cfg.raw.get("robot_name")
                             or cfg.raw.get("aibot_name") or "")
         self._transport = transport if transport is not None else WecomTransport(bot_id)
@@ -107,6 +112,8 @@ class WecomChannel(Channel):
         self._seen_persist = seen_persist or (lambda app, mid: None)
         self._seen_cleanup = seen_cleanup or (lambda app: None)
         self._semaphore = asyncio.Semaphore(max_concurrent)
+        # 帧级任务（下载/解析）与 handler 任务分离：读循环只负责收帧与兑现 ack，
+        # 媒体下载不再阻塞后续帧（否则 10s 请求 ack 可能被下载拖到超时）。
         self._download_semaphore = asyncio.Semaphore(max(1, min(4, max_concurrent)))
         self._frame_tasks: set = set()
         self._handler_tasks: set = set()
@@ -221,6 +228,7 @@ class WecomChannel(Channel):
         self._start_ping(ws)
         log.info("[wecom:%s] subscribed", bot_id[:12])
 
+    # ---------------------------------------------------------- 心跳
 
     def _start_ping(self, ws: Any) -> None:
         self._stop_ping = False
@@ -288,6 +296,7 @@ class WecomChannel(Channel):
 
         cmd = frame_cmd(payload)
         if cmd == CMD_PING or cmd == "pong":
+            # 服务端心跳/回执：立即回一帧保活，不分发 handler
             try:
                 await self._transport.notify(CMD_PING)
             except Exception:
@@ -295,6 +304,13 @@ class WecomChannel(Channel):
             return
 
         if is_disconnect_event(payload):
+            # 平台通知「同一机器人有新连接订阅成功」。实测（2026-11-18，10 分钟日志观测）：
+            #   · 同一条连接从不重复收到（14 条连接，每条恰好 1 次）；
+            #   · 该事件到达后 socket **仍可用**（单连接探针保持 266s 正常）；
+            #   · 我们每重连一次就新开一条会话 → 顶掉上一条 → 又收到一次事件 → 再重连，
+            #     实测 10 分钟 14 次订阅/13 次被踢，自己把自己踢成死循环（企微点击回调全丢）。
+            # 口径：第一次只告警、继续用这条连接（真断线由 90s 读超时 / ping 失败兜底）；
+            # 同一条连接收到第二次 = 确实被别的新会话连续顶掉，才交给 Supervisor 重连。
             self._kicks_this_conn += 1
             self.takeover_count += 1
             alive = time.monotonic() - (self._conn_started_at or time.monotonic())
@@ -333,6 +349,8 @@ class WecomChannel(Channel):
                               seen: dict) -> None:
         body = frame_body(payload)
         msg_id = str(body.get("msgid") or "")
+        # 去重先于下载（并发帧任务下仍只处理一次）；下载失败/解析失败也保持已声称语义，
+        # 避免同一 msgid 因重投重复触发下载。
         if msg_id:
             if msg_id in seen:
                 return
@@ -344,6 +362,7 @@ class WecomChannel(Channel):
         items = media_items(payload)
         media_keys: list[str] = []
         if items:
+            # 收帧即下载（COS URL 5 分钟有效）；受下载并发上限约束，失败项留空串且不移位
             async with self._download_semaphore:
                 media_keys = await self._resolver.fetch(items, msg_id)
 
@@ -361,6 +380,8 @@ class WecomChannel(Channel):
         if msg is None:
             log.debug("[wecom] event ignored: %s", frame_req_id(payload))
             return
+        # 卡片事件没有回复窗口：只能主动推送（事件 req_id 不能当回复令牌，
+        # 见 WecomReplyRegistry.push_only —— 11-06 实障：拿它发 respond_msg 会被静默丢弃）
         self._remember_push_route(msg)
         if msg.message_id and msg.message_id in seen:
             return

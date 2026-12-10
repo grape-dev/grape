@@ -165,6 +165,7 @@ def _available_engines(rows: list[dict]) -> list[dict]:
         return [r for r in healthy
                 if scores.get(r["runtime_id"], 100) >= _score_threshold]
     except Exception as e:
+        # 健康分查询异常 → 只按在线/心跳判定（fail-open，宁可放行不误拦）
         log.warning(f"scene_precheck: health score lookup failed, degrade to online check: {e}")
         return healthy
 
@@ -256,6 +257,7 @@ def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
     if not skill_name:
         return False
     try:
+        # Issue #4040：场景节点按名解析只认 repo→official，与派发/门禁同口径。
         from src.domains.mgmt.public import resolve_skill_id
         if resolve_skill_id(skill_name, repo_key=repo_key, user_id=user_id or "",
                             allow_user=False):
@@ -263,6 +265,9 @@ def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
     except Exception as e:
         log.warning(f"scene_precheck: resolve_skill_id failed (fail-open): {e}")
         return True
+    # Issue #2118：skill 表无行（如 org-* 组织技能 sid=0）时复用派发链路同一
+    # 物化门禁 verify_skill_materializable——官方内置包可解析即放行，避免真实
+    # 建单前误报 skill_unresolvable；确实不可物化则保持拦截。
     try:
         from src.domains.runtime.engine.service import verify_skill_materializable
         ok, _reason, _sid = verify_skill_materializable(
@@ -309,6 +314,8 @@ def _append_problem(problems: list, cfg: dict, reason_code: str, node_tag: str,
         "message": message,
         "suggestion": suggestion,
     }
+    # Issue #5208：建单拒绝错误体按候选引擎逐条透出判定明细与阈值（可选附加字段，
+    # 不改变既有消费方对 reason_code/message 的读取）。
     if detail:
         item["candidates"] = detail.get("candidates") or []
         item["thresholds"] = detail.get("thresholds") or {}
@@ -369,6 +376,8 @@ def _check_structure(nodes: list, cfg: dict, problems: list) -> None:
 def _check_engine_binding(tag: str, eids: list[int], scene_id: str,
                           repo_key: str, names: set[str], uids: set[str],
                           cfg: dict, problems: list) -> None:
+    # Issue #3396：删除 SRE「未绑定机器」预检特例——SRE 空绑定 = 广播模式
+    # （与其他角色同口径，池内勾了 sre/all 的引擎可认领），不再是建单阻断项。
     if not eids:
         return
 
@@ -376,6 +385,7 @@ def _check_engine_binding(tag: str, eids: list[int], scene_id: str,
     existing = [rows_map[eid] for eid in eids if eid in rows_map]
     missing = [eid for eid in eids if eid not in rows_map]
     if missing:
+        # 逐台校验：部分缺失也不能静默放行
         _append_problem(
             problems, cfg, "engine_missing", tag, missing,
             message=f"节点 {tag} 绑定的引擎不存在（已删除/注销）：{missing}",
@@ -406,6 +416,8 @@ def _check_engine_binding(tag: str, eids: list[int], scene_id: str,
                         f"（disable_recognize_local_engine）：{_ids}",
                 suggestion="为该场景绑定 worker 引擎，或关闭 disable_recognize_local_engine 后重试")
         else:
+            # Issue #5208：拒绝体逐引擎给 heartbeat/health_score/阈值/失败率/命中规则，
+            # 心跳正常而被健康分/失败率拒绝时不再笼统报「全部离线」。
             detail = None
             try:
                 from src.domains.runtime.engine.dispatch_decision import (
@@ -431,6 +443,9 @@ def _check_skill(node: dict, tag: str, repo_key: str,
         return
     result = evaluate(node, repo_key, "repo", operator_id=user_id or "")
     if result["ok"]:
+        # Issue #2118 复审：scope 门禁对「不在 skill 表」的形态 fail-open（官方内置包
+        # 存量兼容），但建单前仍复用派发链路的物化门禁——确实不可物化的 ghost skill
+        # 必须在这里拦住，否则会建出永远跑不起来的死单。
         if result.get("source") == "unresolved" and not _skill_resolvable(
                 node, repo_key, user_id):
             if _skill_failure_layer(skill_name) == "platform":
@@ -478,6 +493,7 @@ def _check_nodes(nodes: list, scene_id: str, repo_key: str, user,
         if n.get("enabled") is False:
             continue
         tag = _node_key(n)
+        # [uid 优先回落 2026-11-13] 引擎引用 uid 轨优先（#646/#868 口径），空再回落 id 轨
         eids = _resolve_engine_refs(n)
         _check_engine_binding(tag, eids, scene_id, repo_key, names, uids,
                               cfg, problems)
@@ -519,6 +535,8 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
         return out
     try:
         from src.api.pipeline_config import get_pipeline_config
+        # 预校验判断的是「此刻能不能执行」：必须读真实配置，不能命中 60s 进程缓存
+        # （双主各自持有缓存，另一台删/改场景后本机仍会用幽灵节点判定并发拦单）。
         scene = get_pipeline_config(scene_id, repo_key=repo_key, use_cache=False)
         if _scene_unresolved(scene, scene_id):
             _names, uids = _user_identities(user)
@@ -526,6 +544,9 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
             if personal_nodes is not None:
                 scene = {"scene_id": scene_id, "nodes": personal_nodes}
         if _scene_unresolved(scene, scene_id):
+            # Issue #2118 复审：显式场景指向组织专用模板、而当前仓库非组织仓库时，
+            # 不能按「场景未解析」warning fail-open（随后仍会建单 → 死单）。这里
+            # fail-closed 明确阻断，避免普通仓库产出不可执行的组织场景任务。
             problems = out["problems"]
             try:
                 from src.api.pipeline_config import scene_is_org_scoped, _repo_is_org_repo
@@ -566,6 +587,7 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
                 except Exception:
                     pass
         if problems and not explicit:
+            # 非用户显式选择的场景：问题降级为告警放行（用户没有可操作的修复入口）
             out["warnings"].extend(
                 str(p.get("message") or p.get("reason_code") or "") for p in problems)
             log.warning(

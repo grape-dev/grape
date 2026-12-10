@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+#: 官方技能 → 二级分类 slug 映射（76 条）。
+#: 口径：76 = 映射表基数；74 = 生产注册表内 official 基数。差值 2 条
+#: （cce-terrapilot / egress-test）为 QA B2 dev-only 补录、生产注册表未发布，
+#: 启动时仅聚合告警不阻断盖章（去留需产品决策，另单跟踪，不在此删条目）。
+#: 归属口径 = 用户逐条拍板的《官方技能分类清单》（2026-11-22）：组织仓库 AI 分析
+#: → 测试与质量；分布：工程29 / AI应用14 / 基础设施10 / 内容商品7 / grape平台6 /
+#: 运维观测4 / 个人生活3 / 安全1 / 测试质量2。
+#: 单一真源在本模块（tests/api/test_skill_category_cutover.py 直接 import 断言，
+#: 不再从 db_setup.py 正则提取）。
 OFFICIAL_SKILL_L2_MAP = [
     ("_template", "it-rd-ai-app"),
     ("ai-blog-generation", "ops-content-goods"),
@@ -79,6 +88,7 @@ OFFICIAL_SKILL_L2_MAP = [
     ("wan-video-generation", "ops-content-goods"),
 ]
 
+#: 挂靠分布钉子（用户拍板口径；tests 断言用，勿随手改）。
 EXPECTED_DISTRIBUTION = {
     "it-rd-engineering": 29,
     "it-rd-ai-app": 14,
@@ -130,6 +140,7 @@ def cutover_official_skills(conn=None) -> None:
             "202611230002 官方技能尚未入库（skill sync 未跑或远程为空）："
             "不做任何写操作、不盖章，等 sync 拉到技能后下次启动重试")
 
+    # 库内有、映射表无 = 真漏配：任何写之前 raise，拒绝部分挂靠盖章（拦截力不降级）。
     unmapped = sorted(db_official - map_names)
     if unmapped:
         raise RuntimeError(
@@ -137,6 +148,7 @@ def cutover_official_skills(conn=None) -> None:
             f"{unmapped}）——skill 名单与映射表已漂移，不做任何写操作、不盖章，"
             "请把缺失技能补进 OFFICIAL_SKILL_L2_MAP 后重试（幂等）")
 
+    # 映射表有、库内无 = 死条目残留：聚合为 1 条 WARNING 后跳过，不阻断盖章。
     residual = sorted(map_names - db_official)
     if residual:
         log.warning(
@@ -150,6 +162,10 @@ def cutover_official_skills(conn=None) -> None:
         for skill_name, l2_slug in OFFICIAL_SKILL_L2_MAP:
             if skill_name not in db_official:
                 continue
+            # QA B1（PR #1955 原子回归）：MySQL 下值未变的 UPDATE rowcount=0（sqlite
+            # 为 1），用 rowcount 判「命中」会在二次运行时把全部挂靠行误判成未命中
+            # → 永久 raise 不盖章。改为「先读终值、不等才写、命中=行存在且终值正确」，
+            # 两种方言幂等语义一致。
             row = c.execute(
                 "SELECT cat_l1_id, cat_l2_id FROM skill WHERE skill_name=? AND scope='official'",
                 (skill_name,)).fetchone()
@@ -162,6 +178,7 @@ def cutover_official_skills(conn=None) -> None:
                     "WHERE skill_name=? AND scope='official'",
                     (want[0], want[1], skill_name))
             mapped += 1
+        # 老 category_id 清零与上游 202611210003 幂等重申（存量库可能已清）。
         c.execute("UPDATE skill SET category_id=0 WHERE category_id<>0")
         conn.commit()
     log.info(

@@ -3,14 +3,19 @@ from __future__ import annotations
 TABLE = "issue"
 STAGE_COLUMN = "stage"
 
+#: 与 ``db_setup._ensure_column(c, "issue", "stage", "TEXT DEFAULT 'vod'")`` 同口径。
+#: 该 DEFAULT 只在**补列时**生效，存量行仍可为 NULL —— 这正是本迁移存在的原因。
 STAGE_COLUMN_DDL = "TEXT DEFAULT 'vod'"
 
+#: 归一兜底值（与 ``issues_center._query_tasks`` 出口的 ``_stage = "vod"`` 一致）。
 STAGE_FALLBACK = "vod"
 
 STAGE_WHITELIST = ("vod", "issue", "coding", "qa", "sre", "done")
 
+#: 单批上限（spec：≤500/批；全表 1.8 万行，脏行仅十几行）。
 BATCH_SIZE = 500
 
+#: 批次数上限（防「一行都写不进去却永远命中 WHERE」导致的死循环）。
 MAX_BATCHES = 1000
 
 DIRTY_WHERE = "stage IS NULL OR TRIM(stage) = ''"
@@ -49,6 +54,8 @@ def backfill_empty_issue_stage(conn=None, batch_size: int = BATCH_SIZE) -> dict:
     with db_lock:
         c = conn.cursor()
         _assert_owner_base_table(c)
+        # 防御：极老库可能连 stage 列都没有（legacy 补列曾失败）。补列后存量行仍是
+        # NULL（DEFAULT 只作用于新行），随后照常回填；列已在则零写入。
         ds._ensure_column(c, TABLE, STAGE_COLUMN, STAGE_COLUMN_DDL,
                           allow_copy=True, strict=True, raise_on_guard=True)
         conn.commit()
@@ -74,6 +81,7 @@ def backfill_empty_issue_stage(conn=None, batch_size: int = BATCH_SIZE) -> dict:
                 else:
                     _stage = STAGE_FALLBACK
                     stats["by_default"] += 1
+                # 双保险：仍只更新空值行，并发写入的真实阶段不被覆盖
                 _cur = c.execute(
                     f"UPDATE {TABLE} SET {STAGE_COLUMN}=? WHERE id=? AND ({DIRTY_WHERE})",
                     (_stage, _id))
@@ -81,6 +89,7 @@ def backfill_empty_issue_stage(conn=None, batch_size: int = BATCH_SIZE) -> dict:
             conn.commit()
             stats["backfilled"] += _fixed
             if _fixed == 0:
+                # 本批一行都没写进去（只读/并发写回）：退出，交给 post_check 判不等并重试
                 log.warning(f"issue.stage 回填：本批 {len(rows)} 行零写入，提前退出等重试")
                 break
 

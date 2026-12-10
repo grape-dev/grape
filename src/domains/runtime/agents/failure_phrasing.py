@@ -79,6 +79,9 @@ _ISSUE_WORKSPACE_RE = re.compile(r"[/\\]issues[/\\][^/\\]+[/\\][^/\\]+[/\\]")
 _WORKSPACES_RE = re.compile(r"[/\\]workspaces[/\\]")
 
 
+# 注：与 review_materials._clip_env_int / event_store._env_int 为同口径三副本；
+# 仓库既有约定是每文件本地小 helper（全库 ~20 处同形），跨文件抽公共件收益小
+# 且会新增横切 import，故不复用、保持本地。
 def _env_int(name: str, default: int) -> int:
     try:
         return max(1, int(os.environ.get(name, str(default))))
@@ -86,6 +89,11 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
+#   _SUMMARY_MAX=120 <undecided: 需要失败事件摘要长度分布（p95）实测>
+#   _LOG_TEXT_MAX=8000 <undecided: 需要失败日志尾部长度与卡片渲染成本分布实测>
+# 均有 env override（GRAPE_FAILURE_*），测量到位后收敛最终值
+# （见 docs/issue-5416/pending-values.md 代登记节）。
 _SUMMARY_MAX = _env_int("GRAPE_FAILURE_SUMMARY_MAX", 120)
 _LOG_TEXT_MAX = _env_int("GRAPE_FAILURE_LOG_TEXT_MAX", 8000)
 
@@ -139,6 +147,8 @@ def _norm_payload(payload) -> dict:
         "path": str(data.get("path") or ""),
         "line": data.get("line") or "",
         "summary": str(data.get("summary") or data.get("content_summary") or ""),
+        # 「摘要」若只是从原始报错派生（非技能显式声明的拟改内容摘要），用户侧省略，
+        # 日志侧照常保留（Issue #5454 复审 Standards 2/4）。
         "summary_from_error": bool(data.get("_summary_from_error")),
         "message": str(data.get("message") or ""),
         "stderr": str(data.get("stderr") or ""),
@@ -164,6 +174,8 @@ def _public_path(path: str) -> str:
 
 def _public_summary(summary: str) -> str:
     s = " ".join(str(summary or "").split())
+    # 用户侧脱敏：剥掉内部工位前缀（/data/workspaces/.../issues/.../），
+    # 仅保留可能出现的仓库内相对路径（Issue #5454 复审 Standards 4）。
     s = _ISSUE_WORKSPACE_RE.sub("", s)
     s = _WORKSPACES_RE.sub("", s)
     if len(s) > _SUMMARY_MAX:

@@ -166,6 +166,7 @@ def strip_mention(text: str, bot_name: str = "") -> tuple[str, bool]:
     rest = (match.group("rest") or "").strip()
     expected = str(bot_name or "").strip().lstrip("@")
     if expected and name.casefold() != expected.casefold():
+        # 不是 @ 本机器人：保留原文交由上层忽略（addressed=False），不当成正文吞掉
         return text, False
     if not rest:
         return "", True
@@ -229,6 +230,7 @@ def event_to_inbound(payload: dict, *, media_keys: list[str] | None = None,
 
         msg_type = _MSG_TYPE_MAP.get(str(body.get("msgtype") or ""), MsgType.UNKNOWN)
         if msg_type is MsgType.UNKNOWN:
+            # 未知 msgtype 不静默：保留日志 + 回落到 TEXT（下游按 text 处理并回执）
             log.info("[wecom] unknown msgtype %r (msgid=%s) → TEXT fallback",
                      body.get("msgtype"), msg_id)
             msg_type = MsgType.TEXT

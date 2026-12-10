@@ -13,8 +13,15 @@ from .markdown import DINGTALK_MARKDOWN_LIMIT, split_markdown
 
 log = logging.getLogger(__name__)
 
+# Issue #1095 批4：RICH_CARD 语义收紧为「能渲染 Card IR」——
+# DingtalkCardRenderer 就绪后本声明不再谎报（此前无 raw_card 分支会静默发空消息）。
+# TODO(#936 P3): 出站附件透传未实现（OutboundMessage 亦无附件字段）——
+# 在 send() 真正转发附件之前不得声明 Capability.ATTACHMENT，防止上层误判。
+# 无 MESSAGE_EDIT / REACTION（webhook 通道不支持原地更新与表情）→ 出站编辑降级追加。
+# CARD_ACTION：钉钉机器人 actionCard 按钮只支持 URL 跳转，动作回调需卡片实例 API（批5）→ 不申报。
 DINGTALK_CAPABILITIES = Capability.TEXT | Capability.RICH_CARD
 
+# 注册表容量上限（审查建议）：按登记时间淘汰最旧条目，防长运行多会话缓慢增长。
 _WEBHOOK_TTL = 90 * 60.0
 
 _WEBHOOK_REGISTRY_MAX_ENTRIES = 4096
@@ -37,6 +44,7 @@ class WebhookRegistry:
         if not conversation_id:
             return
         now = time.monotonic()
+        # 过期清扫：借登记时机剔除已失效条目，控制缓慢增长
         expired = [k for k, v in self._map.items() if now - v["at"] > self._ttl]
         for k in expired:
             self._map.pop(k, None)
@@ -167,6 +175,7 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
+# ---------------------------------------------------------------- 机器人 API 兜底
 
 _DINGTALK_API_BASE = "https://api.dingtalk.com"
 _TOKEN_SAFETY = 300.0
@@ -373,6 +382,7 @@ class DingtalkSender:
         conv_type = str(meta.get("chat_type") or "1")
         staff_id = str(meta.get("staff_id") or "")
         if conv_type != "2" and not staff_id:
+            # 单聊场域必须是 IM_ROBOT.<staffId>；没有就交给回落路径（还能作为 actionCard 发出去）
             log.info("[dingtalk] interactive skip: no staff_id for %s", out.chat_id[:12])
             return None
 
@@ -403,6 +413,7 @@ class DingtalkSender:
         try:
             md = out.metadata or {}
             raw_card = md.get("raw_card")
+            # 批 5：互动卡片模式优先（按钮可回调）；失败返回 None → 走下面的回落链路
             if self._card_mode == "interactive" and self._card_client and self._card_template_id:
                 res = await self._send_interactive(out)
                 if res is not None:
@@ -416,10 +427,16 @@ class DingtalkSender:
                     btns=list(ac.get("btns") or [])))
                 return SendResult(ok=True, message_id=str(result or ""))
             if isinstance(raw_card, dict) and ("header" in raw_card or "elements" in raw_card):
+                # 平台格式泄漏护栏（Issue #1095）：lark JSON 不允许透传钉钉，显式失败
                 return SendResult(ok=False, error="lark raw_card refused on dingtalk")
             if not (out.text or "").strip() and not raw_card:
+                # 空内容硬护栏（Issue #1095）：发空即 failed，不再静默 ok=True
                 return SendResult(ok=False, error="empty content guard")
             if str(md.get("kind") or "") == "card":
+                # 字符串卡片（egress.reply_card → kind="card" + title，无 raw_card）：
+                # 仍按卡片形态发 actionCard。修 2026-11-05 钉钉 /where 等 legacy 文本卡片
+                # 被当成普通文本发出（标题丢失、无卡片外框、也不计 degraded）。
+                # text 走 markdown 渲染，单换行不生效 → 补硬换行，保持原有分行。
                 from ...channel.card import hard_breaks
                 if self._send_action_card is None:
                     return SendResult(ok=False, error="actionCard transport unavailable")
@@ -436,6 +453,9 @@ class DingtalkSender:
                         out.chat_id, chunk, chunk_marker=marker)) or "")
                 return SendResult(ok=True, message_id=last_id)
             if not (out.text or "").strip():
+                # 空内容护栏（Issue #1095 前）：钉钉 webhook/机器人 API 对空 text 返回
+                # errcode!=0 / HTTP 400，但旧实现仍可能被上层当成功。显式失败，
+                # 让调用方看到"没发出去"而不是"发出去了一条空消息"。
                 return SendResult(ok=False, error="empty outbound text")
             result = await _maybe_await(self._send_text(out.chat_id, out.text or ""))
             return SendResult(ok=True, message_id=str(result or ""))

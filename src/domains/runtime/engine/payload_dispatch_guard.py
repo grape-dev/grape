@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 from src.kernel.db_registry import cursor_for as _rt_cursor_for
+# Issue #3818 复审 Optional：惰性建表复用 canonical DDL（schema_ddl 单一事实源），
+# 不在本模块另存一份，避免后续改列两处漂移。
 from src.domains.runtime.schema_ddl import _AUTOPILOT_PAYLOAD_GUARD_DDL as DDL
 
 TABLE = "grape_t_autopilot_payload_guard"
@@ -15,14 +17,22 @@ STATUS_DEAD_LETTER = "dead_letter"
 
 REASON_REPEAT_REJECTION = "payload_repeat_rejection"
 
+# autopilot 的合成 event_seq 命名空间（与 scheduler._AUTOPILOT_EVENT_SEQ_BASE 一致）。
+# 只有 autopilot 执行才参与熔断：issue/coding 的正常事件任务不按载荷计数。
 AUTOPILOT_EVENT_SEQ_BASE = 900_000_000
 
 _ENV_ENABLED = "GRAPE_AUTOPILOT_PAYLOAD_GUARD_ENABLED"
 _ENV_LIMIT = "GRAPE_AUTOPILOT_PAYLOAD_DISPATCH_LIMIT"
+#: 同载荷连续失败阈值：1 次可能是瞬时（探测/网络抖动），2 次仍可能同源抖动，
+#: 3 次即视为同一载荷的稳定复现（设计默认，env 可覆盖）。失败间隔分布尚未实测 →
+#: <undecided: 同载荷重复投递的失败间隔 P50/P95 实测>。
 DEFAULT_LIMIT = 3
 
 _TABLE_READY = False
 
+# 台账 fail-open 的可观测面：每个失败阶段进程内只打一条 ERROR（表名 + 阶段 + 异常类型），
+# 避免每 tick 刷日志；Spec 要求「fail-open + 告警」，无告警时熔断长期静默失效无从发现
+# （QA PR #2189 第三轮 Optional）。
 _LEDGER_ALERT_SEEN: set[str] = set()
 
 
@@ -100,6 +110,8 @@ def _upsert(payload_hash: str, task_id: int, repo_key: str,
     now = _now()
     for _attempt in range(2):
         with _rt_cursor_for("runtime", write=True) as c:
+            # task_id / repo_key 只在本次调用有值时才覆盖：worker 侧的失败登记拿不到
+            # autopilot task id，不能用 0 把派发侧写入的归属擦掉。
             _sets = ["dispatch_count=dispatch_count+?", "failure_count=failure_count+?",
                      "last_seen_at=?", "updated_at=?"]
             _args = [dispatch_inc, failure_inc, now, now]
@@ -133,6 +145,9 @@ def _upsert(payload_hash: str, task_id: int, repo_key: str,
         "payload_hash": payload_hash, "task_id": int(task_id or 0),
         "dispatch_count": dispatch_inc, "failure_count": failure_inc,
         "status": STATUS_ACTIVE, "reason": ""}
+    # 熔断只由「同载荷失败/拒绝终态」驱动：正常周期任务即使天天同指令也不该被停
+    # （Spec Risks：熔断误停正常重试）。dispatch_count 只作台账遥测，用于区分
+    # 「投了很多次但都没失败」和「投几次就被拒几次」。
     over = state["failure_count"] >= limit
     reason = REASON_REPEAT_REJECTION if over else ""
     if over and state["status"] != STATUS_DEAD_LETTER:

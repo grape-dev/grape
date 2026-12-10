@@ -18,12 +18,17 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+# P1-4 修复：fire-and-forget task 引用集，防 GC 回收
 _pending_state_reports: set = set()
 
+# [Issue #4802] 空载荷 error 帧观测：结构化日志 + 指标
+# worker_error_frame_empty_total{engine,error_code}。注册失败降级 None，不阻断 dispatch；
+# 重导入复用 registry 锚点，避免 DuplicateTimeseries 把计数置 None。
 _WORKER_ERROR_FRAME_EMPTY_ANCHOR = "_grape_runtime_worker_error_frame_empty_total"
 _worker_error_frame_empty_total = None
 _ERROR_CODE_ALLOWLIST = frozenset({
     "empty_payload", "engine_error", "timeout", "killed", "oom", "crash", "other",
+    # Issue #6100：凭据类失败进观测维度（此前一律归 other，认证问题在指标上不可见）
     "credential_username_mismatch",
 })
 
@@ -79,6 +84,10 @@ def _build_error_frame_result(data) -> dict:
     if isinstance(data, dict):
         _raw_text = str(data.get("message") or data.get("error") or "").strip()
         _error_code = str(data.get("error_code") or "").strip()
+        # [PR #2744 复审 Optional-1 脱敏顺序] 必须「先全文打码再取尾部」：先截断后打码时，
+        # 截断点若落在凭据值内部，键名被截掉，而 ``_REDACT_KV_RE`` 依赖键名匹配 →
+        # 值片段原样外泄（实跑 stderr="token=<18 位值>"+1990×"z" 复现）。
+        # 打码后的尾部天然 ≤2000B（占位符不含凭据），长度上限不变。
         _stderr_hint = _redact(str(data.get("stderr") or "").strip())[-2000:]
     else:
         _blank = data is None or (
@@ -110,6 +119,8 @@ def _result_is_error(result) -> bool:
     return result_is_error(result)
 
 
+# Issue #5666：沙箱轮向上转发白名单——与直连执行同口径落 tool_finish
+#（tool/tool_call_id/text 原样透传），供 agent_logs 按 id 与 tool_use join。
 _FORWARD_EVENT_TYPES = ("step_start", "tool_use", "tool_result", "tool_finish", "error")
 
 
@@ -142,6 +153,7 @@ def _load_config() -> dict:
     config["heartbeat_interval"] = float(os.environ.get("CLOUD_WORKER_HEARTBEAT_INTERVAL", "15"))
     config["max_concurrent"] = int(os.environ.get("CLOUD_WORKER_MAX_CONCURRENT", "20"))
     config["tags"] = ["all"]
+    # 心跳退避参数（可配置——避免硬编码，运维可按网络环境调优）
 
     config["refresh_base_interval"] = float(os.environ.get(
         "CLOUD_WORKER_REFRESH_BASE_INTERVAL",
@@ -153,6 +165,7 @@ def _load_config() -> dict:
         "CLOUD_WORKER_REFRESH_MAX_INTERVAL",
         str(config.get("refresh_max_interval", 600))))
 
+    # enabled 配置——环境变量优先，其次配置文件，默认 true
     config["enabled"] = os.environ.get(
         "CLOUD_WORKER_ENABLED",
         str(config.get("enabled", True)).lower(),
@@ -188,6 +201,7 @@ def _expand_templates(templates: list[dict]) -> list[dict]:
         t.get("template_id", ""),
     )):
         _provider_id = t.get("provider_id", 0)
+        # [范围由凭据承担] scope=凭据级(global/user/repo)；历史 'system' 值归一为 global
         _platform = t.get("platform", "")
         _scope = (t.get("scope", "global") or "global").lower()
         if _scope == "system":
@@ -199,11 +213,17 @@ def _expand_templates(templates: list[dict]) -> list[dict]:
             _engines = json.loads(engines_raw) if isinstance(engines_raw, str) else (engines_raw or [])
         except Exception:
             _engines = []
+        # [范围由凭据承担] agent_tags——全局凭据(global)参与池广播，用户/仓库级不参与
         _agent_tags = ["all"] if _scope == "global" else []
         _provider_name = t.get("provider_name", "") or _platform
+        # [引擎名第三段=Provider 名] 用户裁决：平台名同质（都是 cubesandbox），
+        # Provider 名（cube / cubesandbox-sbx-e2e）才是用户可辨的接入标识。
+        # 规整化同 tpl_slug；空则回落平台名。Provider 改名 → 引擎名随 refresh 变
+        # （同模板改名机制，diff 下线/新行注册，场景绑定时页面有预警提示）。
         _prov_s = _re_slug(_provider_name) or _platform
         _tpl_db_id = t.get("id", 0) or 0
         _tpl_s = _tpl_slug(t)
+        # 批内 slug 撞名（两模板 name 规整后相同）→ t{db_id} 兜底
         if _tpl_s in _used_slugs and _used_slugs[_tpl_s] != _tpl_db_id:
             _tpl_s = f"t{_tpl_db_id}"
         _used_slugs[_tpl_s] = _tpl_db_id
@@ -233,6 +253,10 @@ def _expand_templates(templates: list[dict]) -> list[dict]:
                 "runtime_info": _ri,
                 "agent_tags": _agent_tags,
             }
+            # Issue #4461：模型归因的「配置回落」路——注册 API 只读顶层 `rt["model"]`
+            # （→ agent_runtimes.model_name，读 runtime_info.model_name 无效）。来源必须是
+            # 真实模型：本 worker 从任务 env（服务端按引擎 LLM 凭据解析的 _LLM_MODEL）
+            # 学到的快照；解析不出就**不写**（空=未上报，注册侧不覆盖既有值）。
             _model = _template_model(_engine_type)
             if _model:
                 _rt_entry["model"] = _model
@@ -240,8 +264,12 @@ def _expand_templates(templates: list[dict]) -> list[dict]:
     return runtimes
 
 
+# ===== Provider 配置拉取 + 缓存 + 降级 =====
 
 _provider_configs: dict = {}
+# [同机多实例 spec §6.1 + 锚简化 2026-11-04] 实例状态目录参数化——单锚 credential_uid 前 8 位。
+# env 三值由安装脚本从 whoami 写入（worker 侧零重算，单一实现源头）。
+# 无标识（裸跑/调试）→ 回退原全局路径，行为与现状一致（spec §十-4 裁定）。
 
 
 def _cred_state_dir() -> str:
@@ -382,6 +410,7 @@ async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str
     except Exception:  # noqa: BLE001 - 脏值回落默认
         _pt = 60
     import shlex as _shlex_probe
+    # 候选来自 env/provider 配置，未引用直接拼 curl 会因空格/元字符断探针（CS3-08）
     _probe_url_q = _shlex_probe.quote(probe_url)
     try:
         probe = await asyncio.to_thread(
@@ -403,6 +432,9 @@ async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str
         return False, str(_pe), probe_url
 
 
+# 探测缓存 TTL（依据 issue-4453 spec §5 关键设计值表：PROBE_CACHE_TTL 默认 86400s）。
+# negative-cache 命中即跳过本轮建箱探测，86400 覆盖一天内模板未变化的常态，避免每轮
+# 20-40s×N 模板的探测开销；模板变化时由 refresh 主动失效，TTL 仅作兜底。
 PROBE_CACHE_TTL_DEFAULT = 86400
 
 
@@ -556,12 +588,16 @@ async def _whoami_follow_and_guard(client) -> None:
     try:
         fresh = await client.whoami()
     except RuntimeError as _we:
+        # 网络类失败（非 401）——whoami 内部已重试, 跳过本轮（调用方不计数）
         if "401" in str(_we) or "403" in str(_we) or "revoked" in str(_we).lower():
             raise
         return
     if not fresh.get("credential_id"):
         return
     cached = _read_whoami_cache()
+    # [锚简化 2026-11-04 用户裁定] server_instance 防串台自校验退役——实例键已换
+    # credential_uid 单锚（全局唯一），不同主控的凭据 uid 必不同 → 目录必不同，
+    # 「误写别人实例目录」不可达；mismatch 场景随之消失。
     if cached.get("credential_id") and cached.get("name") and cached.get("name") != fresh.get("name"):
         log.info(f"credential renamed: {cached['name']} -> {fresh.get('name')} (auto-follow, dir/service unchanged)")
     _write_whoami_cache(fresh)
@@ -624,6 +660,11 @@ async def _refresh_provider_configs(client):
             _provider_configs = new_configs
             _prepare_artifacts(new_configs)
             _write_provider_configs_cache(new_configs)
+            # 配置变更 → 更新 sandbox_manager 的 provider_configs + 清空 Provider 实例缓存
+            # set_provider_configs 更新配置字典（下次 prepare 用新配置创建 Provider）
+            # invalidate_provider_cache 清空已缓存的 Provider 实例（用旧配置创建的）
+            # 两者缺一不可：只 set 不 invalidate → 旧 Provider 实例还在用旧配置
+            #               只 invalidate 不 set → 新 Provider 从旧 _provider_configs 创建
             try:
                 from src.domains.runtime.agents.sandbox import sandbox_manager as _sm
                 _sm.set_provider_configs(new_configs)
@@ -636,6 +677,10 @@ async def _refresh_provider_configs(client):
 
 
 
+# ===== 引擎模型快照（Issue #4461 归因用）=====
+# 引擎类型 → 本 worker 从任务 env 看到过的真实模型名（服务端按引擎 LLM 凭据解析的
+# `_LLM_MODEL`）。模板注册把它作为顶层 `model` 上报 → agent_runtimes.model_name →
+# 事件详情 engine_model 的「配置回落」（source=config）。没有真实来源就不写。
 _engine_model_snapshot: dict = {}
 
 
@@ -674,6 +719,7 @@ class _CloudUsageReporter:
         self._collector = None
         try:
             from src.domains.runtime.engine.usage_collect import UsageCollector
+            # cloud=True：账本只认沙箱内路径，绝不回落到 worker 主机 `~`（那是别的运行的账本）
             self._collector = UsageCollector(self.engine, cwd=cwd, session_id=session_id,
                                             cloud=True)
             self._collector.start()
@@ -693,6 +739,9 @@ class _CloudUsageReporter:
     def payload(self, rec: dict) -> dict:
         from src.domains.runtime.engine.agent import _usage_payload
         payload = _usage_payload(rec, self.engine)
+        # 引擎（如 hermes 的部分版本）没在 usage 记录里带 model 时，用服务端为本次任务
+        # 解析下发的真实模型快照（_LLM_MODEL）补齐 —— 该值就是沙箱内引擎实际配置的模型，
+        # 属于真实来源，不是编造；usage 记录自带 model 时以记录为准（用量优先）。
         if not payload.get("model") and self.task_model:
             payload["model"] = self.task_model
         return payload
@@ -780,6 +829,12 @@ class _CloudUsageReporter:
         return sent
 
 
+# [Issue #4783] LLM 凭据注入瞬时失败（env_error）有限重试参数：
+# 现网观测窗口内绝大多数失败为瞬时（重试一次即恢复），无上限重试会放大量真实凭据
+# 故障。最终值待登记：<undecided: 需 env_error 发生率与恢复时延分布测量>。
+# 退避表供测试 monkeypatch 置 0，避免用例真实 sleep。
+# 临时默认（env 可覆盖）：测量完成前以默认值生效，登记于 docs/issue-4783 计划文档
+# <undecided: 需 env_error 发生率与恢复时延分布测量>
 LLM_CRED_ENV_ERROR_RETRIES = max(0, int(os.environ.get("CLOUD_WORKER_LLM_CRED_RETRIES", "2")))
 _LLM_CRED_RETRY_BACKOFF_SECONDS = tuple(
     float(x) for x in os.environ.get(
@@ -808,6 +863,7 @@ async def _get_task_env_with_retry(client, tid: str, _log):
         attempts += 1
         task_env = await client.get_task_env_full(tid)
     if task_env.get("llm_cred_missing"):
+        # 末轮失败也留痕（重试耗尽时每轮诊断都在 diag_lines/task_messages 里）
         diag_lines.append(_diag_line(task_env, attempts))
     return task_env, attempts, diag_lines
 
@@ -919,6 +975,12 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     tid = task.get("id", "")
     _engine_tag = f"|engine:{engine_name}" if engine_name else ""
 
+    # [内部缺陷编号脱敏·410中止] 410 中止契约（云路径）。client.report_messages 三态：None=任务
+    # 已终态（410 Gone / 服务端确认 failed/cancelled/completed），调用方应中断执行——
+    # 本机路径 agent.py _abort_task_terminal 有完整实现，云路径此前在 _log 与主循环
+    # 全部 `except Exception: pass` 吞掉 None：判死/终止的云任务在箱内继续烧槽位+token
+    # （provider max_sandboxes=1 时堵死后续任务）。此处统一包装：None → 置 _task_gone，
+    # 主循环检测后中止执行并走既有 kill 箱收尾（finally _sandbox.kill()）。
     _task_gone = asyncio.Event()
     _GONE_RESULT = {"_error": "task terminated by server (410)", "terminated_by_server": True}
 
@@ -948,11 +1010,21 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
 
     await _log("claim", f"task={tid} repo={task.get('repo_key') or ''} issue={task.get('issue_id') or ''} pool_agent_type={task.get('pool_agent_type', '<MISSING>')}")
 
+    # 1. 获取任务环境变量（含 LLM key + AK/SK）
+    # [Issue #4783] env_error（注入环节瞬时异常）有限重试：重试成功则任务继续执行，
+    # 不产生 failed；重试耗尽才落到失败路径并保留每轮诊断。
     task_env, _cred_attempts, _cred_diag = await _get_task_env_with_retry(client, tid, _log)
 
+    # [repo-llm-credential spec A 用户裁定] 缺 LLM 凭据 → 不建箱直接 fail（claim 后建箱前
+    # 拦截，不浪费 ~43s 沙箱冷启动）——消灭旧"静默跳过→引擎死在半路报晦涩 401"盲区。
+    # Issue #4767：真缺凭据（LLM_CRED_MISSING）与 env 组装异常（ENV_ASSEMBLY_*）分流
+    # 上报——error_code 随 fail 透传，服务端回填 task_errors / failure_info；用户文案
+    # 不变（真缺凭据仍是指引 hint，组装异常仍是平台日志指引）。
     if task_env.get("llm_cred_missing"):
         _hint = task_env.get("llm_cred_hint") or "缺少 LLM 凭据，请在对应设置的 LLM 凭据区配置后重试"
         _err_code = task_env.get("error_code") or ""
+        # [Issue #4783] 日志补 task_id 级诊断：注入阶段 + 异常类型 + 尝试次数
+        # （保留 llm_cred_missing 前缀与 source/task 字段，仅追加后缀字段）
         _diag = (f"source={task_env.get('llm_cred_source', '')} task={tid} "
                  f"stage={task_env.get('llm_cred_stage', '')} "
                  f"cause={task_env.get('llm_cred_cause', '')} attempts={_cred_attempts}")
@@ -977,6 +1049,8 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         if task_env.get("USER_GITCODE_TOKEN"):
             env["USER_GITCODE_TOKEN"] = task_env["USER_GITCODE_TOKEN"]
     else:
+        # devops 事件任务：按平台派生 bot token 键（BOT_GITCODE_TOKEN / BOT_GITEE_TOKEN …），
+        # 不注入 USER_*_TOKEN。过去写死 gitcode 键 → gitee 仓库在沙箱侧 token 恒空 → 不 clone。
         _bot_tok = task.get("repo_gitcode_token") or ""
         _bot_key = "BOT_GITCODE_TOKEN"
         try:
@@ -986,12 +1060,15 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         except Exception as _be:
             log.warning(f"bot token env name derive failed: {_be}")
         if not _bot_tok:
+            # P2：无凭据运行必须可见（此前静默空值 → 沙箱 askpass 回声为空 →
+            # 推送 401 被误判成"token 失效/权限不足"，实测排查两轮）
             log.warning(
                 f"cloud_worker: 任务 {task.get('id') or task.get('tid') or '-'} 无可用的"
                 f"仓库 bot 凭据（repo_key={task.get('repo_key') or '-'}，键={_bot_key}）"
                 f"——沙箱内 git push/PR 将不可用，请检查派发侧凭据注入")
         env[_bot_key] = _bot_tok
         if _bot_key != "BOT_GITCODE_TOKEN":
+            # 升级期兜底：旧引擎 / bwrap 白名单仍按 gitcode 键名读
             env.setdefault("BOT_GITCODE_TOKEN", _bot_tok)
 
     _env_extra = task.get("env_extra") or ""
@@ -1022,6 +1099,19 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     if task.get("skill_obs_url"):
         env["SKILL_OBS_URL"] = task["skill_obs_url"]
 
+    # GRAPE_SERVER_URL
+    # [E-02 沙箱回环修复 2026-11-13] 任务行的 server_url 是建单进程视角的本机地址
+    # （127.0.0.1:8081/8083）——对云沙箱无意义（沙箱内的 127.0.0.1 是沙箱自身，
+    # 引擎调平台 API 全部 Connection refused，实测 round8 vod 结果）。云沙箱场景
+    # 用 worker 自身的主控地址（CLOUD_WORKER_SERVER_URL，nginx 单入口）覆盖。
+    # 2026-11-22：worker 自身配置优先——它才是"我确实能连到主控"的实证。
+    # 任务行的 server_url 是建单进程视角算出来的（可能是公网/回环），远端 worker
+    # 未必可达（实测 .213 到公网 IP 000 不可达 → grape CLI 全 301）。
+    # [双地址拆分 12-03] worker 与云沙箱对主控的可达地址可能不同：worker 在主控
+    # 同机（走内网/EIP 无 hairpin 实测 000）而沙箱在华为云（只能走公网 EIP）——
+    # 单一 CLOUD_WORKER_SERVER_URL 顾一头断另一头（devbox-real efa7f235 全链
+    # 超时假在线的根因）。CLOUD_WORKER_SANDBOX_SERVER_URL 专管"注入沙箱的回连
+    # 地址"，优先级最高；缺省回落原行为零影响。
     _cw_server = (os.environ.get("CLOUD_WORKER_SERVER_URL", "")
                   or os.environ.get("RUNTIME_SERVER_URL", ""))
     _cw_sandbox_server = os.environ.get("CLOUD_WORKER_SANDBOX_SERVER_URL", "")
@@ -1029,6 +1119,10 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     _effective = _cw_sandbox_server or _cw_server or _task_server
     if _effective and _task_server and _effective != _task_server:
         log.info(f"cloud_worker: 回连基址以 worker 配置为准 {_task_server} -> {_effective}")
+    # Issue #4507：云沙箱 worker 业务基址缺失 fail-closed——此前仅 `if _effective`
+    # 才注入，`_effective` 为空时静默跳过，沙箱内 `grape` CLI 回落 localhost:8000
+    # （沙箱自身 → Connection refused）被误判为服务故障。统一走守卫：worker 自身
+    # 主控地址 / 任务 server_url 均不可用时显式失败并回报可诊断文案。
     from src.kernel.prompt_builder import ensure_task_business_base_env as _ensure_biz_env
     _svc_ok, _svc_msg = _ensure_biz_env(env, fallback=_effective, where="cloud_worker")
     if not _svc_ok:
@@ -1047,22 +1141,43 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         try:
             _throttle = await client.get_provider_active_sandboxes(_provider_id, task_id=tid)
             _active = _throttle.get("active_count", 0)
+            # Issue #4449 v3（PR #2313 审查 Optional-1）：预检判定抽成纯函数，便于行为级用例
+            # （预检超限 = 排队，不是任务失败；max 脏值/缺失按 10 兜底，不把缺失当恒满）。
             from src.domains.runtime.engine.sandbox_setup_retry import (
                 build_metric_line, precheck_effective_max, precheck_should_queue)
             _max = precheck_effective_max(_throttle.get("max_sandboxes", _max_sandboxes))
             if precheck_should_queue(_active, _max):
                 await _log("throttle", f"provider_id={_provider_id} active={_active} max={_max}")
+                # Issue #4449 竞态修复（PR !2367 E2E 发现）：metric 日志必须在
+                # requeue **之前**发。旧序（requeue→_log）下，消息批到达 /messages
+                # 路由时任务已是 queued，auto-fix 会把它翻回 running（不写
+                # started_at）→ claim 永不重认领 → 永久僵尸（<task_id redacted> 现场）。
+                # 先发日志：auto-fix 翻转时任务本就 running（语义无害），requeue
+                # 之后 worker 不再对本任务发任何消息。
+                # Issue #5400：带 attempt 维度（第几次排队尝试）——「1 个任务被拒 46 次」
+                # 与「46 个任务各被拒 1 次」可区分；attempt 由服务端连续 throttle 计数下发。
                 from src.domains.runtime.engine.sandbox_queue import (
                     QUEUE_REASON as _QUEUE_REASON, queue_attempt_of as _queue_attempt_of)
                 await _log("sandbox_setup_metric", build_metric_line(
                     "sandbox_setup_precheck_queued", "provider_capacity",
                     _ctx.sandbox_provider or "", task_id=tid,
                     attempt=_queue_attempt_of(task)))
+                # Issue #4449：容量预检超限 = 排队，不是任务失败。requeue_task 的
+                # #1071 活跃度守卫会拒收「刚写过 task_messages」的 running 任务（建箱前
+                # claim/sandbox_prepare 日志刚写过），必须 force 才真正回队；不 force
+                # 时 recycled=False，任务会悬在 running 直到僵尸回收。
+                # Issue #5400：queue_wait 标明「排队」语义 → 服务端保留 created_at
+                # （FIFO/唤醒序，杜绝后建任务插队）、不写 RECENT_FORCE_REQUEUE、
+                # 记连续 throttle 并在 ≥3 次后停放退避。
                 _rq = await client.requeue(tid, force=True,
                                           run_token=str(task.get("started_at") or ""),
                                           queue_wait=_QUEUE_REASON)
                 _requeued = isinstance(_rq, dict) and bool(_rq.get("recycled"))
                 if _requeued:
+                    # 已回队：本协程不得再上报 failed（否则守卫拒收后任务同时被标 failed）
+                    # Issue #4888：结构化 requeued/infra 标记——worker 已回队，本协程
+                    # 不得上报 failed；agent 侧依 _requeued/_infra 短路（_skip_terminal
+                    # 保留兼容旧调用方）。
                     return {"_error": "throttled: provider capacity full "
                                       f"(provider_id={_provider_id} active={_active}/{_max})",
                             "_skip_terminal": True, "_requeued": True, "_infra": True,
@@ -1086,6 +1201,10 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
 
 
     _llm_env = {k: v for k, v in env.items() if k.startswith("_LLM_")}
+    # [egress 首通修复 2026-11-16] 有效 server URL 透传建箱链——_build_egress_network
+    # 第 1 优先级读 _init_envs.GRAPE_SERVER_URL 推断 allow_out，但 prepare() 此前不接收
+    # 任务 env → 落到 CLOUD_WORKER_SERVER_URL（127.0.0.1 形态）→ allow_out 指向沙箱自身，
+    # 内网 grape API 全拒（event 4 实测：Connection refused 多轮）。与 llm_env 同款通道传入。
     _server_env = {"GRAPE_SERVER_URL": env["GRAPE_SERVER_URL"]} if env.get("GRAPE_SERVER_URL") else None
 
     _main_loop = asyncio.get_running_loop()
@@ -1130,6 +1249,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                     agent_installed=agent_installed or 0,
                 )
             )
+            # P1-4 修复：存储 task 引用防 GC
             _pending_state_reports.add(task_obj)
             task_obj.add_done_callback(_pending_state_reports.discard)
             def _on_done(t):
@@ -1139,6 +1259,9 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         except Exception as e:
             log.warning(f"http_state_reporter: {e}")
 
+    # 4b. Issue #6100：clone 用户名派生失败 = 不可克隆 → 建箱前显式失败（fail-closed）。
+    # 必须带凭据类稳定码：此前这里在 prepare 线程里抛裸 RuntimeError，上层只能记成
+    # 通用 runtime 文本，正是本 issue 要消灭的「认证失败被归因成别的东西」。
     if getattr(_ctx, "clone_identity_error", "") and getattr(_ctx, "repo_url", ""):
         _cu_msg = f"credential_clone_username: {_ctx.clone_identity_error}"
         log.error(f"{_engine_tag}clone username unresolved, refusing to create sandbox: "
@@ -1158,10 +1281,16 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 state_reporter=_http_state_reporter, llm_env=_llm_env,
                 server_env=(_env_override or _server_env),
             )
+            # 内聚：从 ctx 设置 repo 信息（__enter__ → _init_sandbox 第 7 步用）
+            # 不能在 __enter__ 前调 configure_repo（self._sandbox 还没创建）
+            # Issue #6100：派生失败已在 4b 处建箱前 fail-closed（带稳定码），此处不再重复判定。
+            # 直接设私有属性，_init_sandbox 第 7 步从这些属性读
             if hasattr(_sb, '_repo_url') and _ctx.repo_url:
                 _sb._repo_url = _ctx.repo_url
                 _sb._bot_token = _ctx.bot_token
                 _sb._work_branch = _ctx.work_branch
+                # clone 用户名（basic_password 平台必须是令牌所属账号 login）：
+                # 过去只注入 url/token/branch，云沙箱 askpass 回退 "bot" → gitee 必被拒。
                 if hasattr(_sb, "_clone_username"):
                     setattr(_sb, "_clone_username", getattr(_ctx, "clone_username", "") or "")
                 log.info(f"{_engine_tag}repo info set from ctx: repo_url={_ctx.repo_url[:50]} "
@@ -1171,6 +1300,11 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 log.warning(f"{_engine_tag}repo info NOT set: hasattr_repo_url={hasattr(_sb, '_repo_url')} ctx_repo_url={_ctx.repo_url[:50] if _ctx.repo_url else '(empty)'}")
             _sb.__enter__()
             return _sb
+        # [候选与探针 A+B 2026-12-07] 沙箱回连地址因部署形态而异：SaaS DevBox 只能到
+        # 公网、自部署 DevBox/cubesandbox 在内网、worker 自己往往到不了自己的 EIP。
+        # 候选按序建箱+试连，第一个 2xx 的胜出并缓存；失败换下一个（默认最多 2 次）。
+        #: 五源⑤ <undecided: 需要「建箱成本 × 候选命中率」实测（候选数/命中分布）>，
+        #: 现回落 2 = 常见双候选（内网/公网）各试一次，env 可覆盖，实测定值后回填。
         _srv_cands = _sandbox_server_candidates(_ctx.provider_id, task)
         _try_limit = max(1, min(len(_srv_cands) or 1,
                                 _env_int("CLOUD_WORKER_SANDBOX_SERVER_TRY", 2)))
@@ -1200,6 +1334,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 log.warning(f"{_engine_tag}egress_blocked kill failed: {_ke}")
             if _egress_sid:
                 try:
+                    # shield：任务超时/进程收尾也要把上报送达（Issue #4453 W7/C1）
                     await asyncio.shield(client.report_sandbox_status(
                         tid,
                         issue_id=task.get("issue_id", ""),
@@ -1218,6 +1353,11 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             _sandbox = None
         if _winner:
             _write_sandbox_server_cache(_ctx.provider_id, _winner)
+            # [沙箱回连地址归一 2026-12-07/12-09] 胜者回流：任务 env 中回环/RFC1918 值的
+            # 五把回连基址（三面基址 + GRAPE_SERVER_URL/RUNTIME_SERVER_URL）归一为
+            # _winner（公网域名/显式合法值不动）——proc_env 后续进
+            # dispatch_execution（含 ACP 路径 proc_env 后到后赢的覆盖），在此归一即
+            # 同步堵住执行层合并把 worker 内网改写值带回沙箱的口子。
             _normalize_service_base_env_to_winner(env, _winner)
         _sandbox_id = getattr(_sandbox, '_sandbox_id', '') or ''
         if _sandbox_id:
@@ -1239,6 +1379,11 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 log.warning(f"{_engine_tag}state report running failed: {_se}")
 
     except Exception as e:
+        # Issue #4449：建箱异常按 reason 分流（no_more_resource / quota_exceeded 可重试；
+        # user_config / other 不可重试）。分类只在本层做一次，失败文案带机器可读
+        # `[reason=...]` 后交给服务端终态钩子（service.fail_task →
+        # sandbox_setup_retry.handle_task_failure）决定退避回队或判死——worker 不自持
+        # 重试循环，也不占 worker 并发。
         from src.domains.runtime.engine.sandbox_setup_retry import (
             METRIC_LOG_TAG, build_metric_line, classify_setup_error,
             format_setup_error, max_retries, retries_used,
@@ -1275,6 +1420,9 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 ))
             except (Exception, asyncio.CancelledError):
                 pass
+        # [沙箱迁移] setup_failed 行：沙箱列表页可见失败原因——有真实 sandbox_id 用之
+        # （kill 后行已存在，此处覆盖 state+error）；无（建箱即失败）用虚拟 id
+        # setup-{task_id} 让列表留痕。模板/引擎取任务上下文快照。
         try:
             await asyncio.shield(client.report_sandbox_status(
                 tid,
@@ -1300,6 +1448,9 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
 
     _result = None
     await _log("exec_start", f"engine={engine_name}")
+    # 心跳线程：agent 执行期间定期上报 progress 到 task_messages，防止 reap 误判卡死
+    # 通用能力——所有云沙箱引擎（hermes/opencode/codearts）在 LLM 调用或工具执行期间
+    # 可能长时间无事件产出，但任务仍在正常执行。心跳让 reap 活跃度检查能看到任务活着。
     _heartbeat_stop = asyncio.Event()
     _task_cancelled = asyncio.Event()
 
@@ -1318,6 +1469,9 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 pass
             try:
                 _state = await client.get_task_state(tid)
+                # cancelled = 用户终止；not_found = 任务已不存在/已被别的 runtime 接管
+                # （get_task_state 已把任务级 404 映射成 TASK_NOT_FOUND）。两者都必须
+                # 中断执行 → finally 杀沙箱，否则沙箱空转烧钱且回报全被 404 拒绝。
                 if _state in ("cancelled", TASK_NOT_FOUND):
                     log.warning(f"{_engine_tag}task {_state} on server, breaking execution loop (state={_state})")
                     _task_cancelled.set()
@@ -1328,6 +1482,10 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
 
     _heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
+    # ── 用量采集上报（Issue #4461）──
+    # 云沙箱执行链此前完全不消费 usage 事件：引擎产出被静默丢弃 → obs_llm_usage 0 行、
+    # 事件详情 engine_model 恒空。这里与 worker/direct 同口径采集：**实时逐轮上报为主**
+    # （远端短命——取消/超时/SIGKILL/沙箱 kill 之后收尾批量必丢），终态 drain 兜底。
     _usage_reporter: "_CloudUsageReporter | None" = None
     _usage_session_id = task.get("runtime_session_id") or ""
 
@@ -1364,9 +1522,18 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             await _log("skill_fail", f"err={e}")
             return {"_error": f"skill materialize failed: {e}"}
 
+        # [看门狗 2026-11-12] #378 差异化静默超时注入——cloud_worker 走独立执行路径
+        # (_cloud_execute_task)，agent.py _execute_task_impl 的注入块不经过这里，
+        # 云沙箱任务此前恒为默认 300s（实测 vod <task_id redacted>：executor 已接线
+        # tool_idle_timeout=_silent_timeout_for(proc_env)，但 env 无值 → 301s 被杀）。
+        # 口径与 agent.py #378 完全一致：按 agent_type setdefault，手动调参不覆盖。
+        # Issue #5165：超时/心跳策略单一来源注入（与 agent.py 同口径，scheduler 同源）。
+        # 先解析再注入，档位倍率真实驱动云沙箱静默窗口与任务超时；env_extra 显式值优先。
         _policy = None
         try:
             from src.domains.runtime.engine import timeout_policy as _tp
+            # Issue #5165（QA 复审 S1/S2）：注入逻辑由 timeout_policy 单一实现，
+            # 以 os.environ 为底叠加任务 env 解析，与看门狗 / executor 同源。
             _policy = _tp.apply_policy_env(env, task=task)
         except Exception:
             _policy = None
@@ -1391,17 +1558,30 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             await _log("fail", f"get_backend failed: backend_name={backend_name} err={e}")
             return {"_error": f"unknown backend: {backend_name}"}
 
+        # M-3 修复：max_exec_seconds 不再用 _dispatch_execution 的 600。
+        # Issue #5165：优先用档位策略解析值（与 watchdog/scheduler 同源），未解析时回退 env。
+        # Issue #5471（QA 复审 Required）：内层硬上限改用 total_budget——外层看门狗
+        # 已按进度感知续跑到总预算，内层若仍以基础 task_timeout 作 max_exec_seconds
+        # 会在基础预算处提前杀掉长 QA，导致云路径续跑失效；total_budget 与看门狗同源。
         _task_timeout = int(round(_policy["task_timeout"])) if _policy else int(
             os.environ.get("RUNTIME_TASK_TIMEOUT", "3600"))
         _max_exec_seconds = _resolve_max_exec_seconds(_policy, _task_timeout)
 
+        # 用量采集器（与 worker/direct 同口径）：backend 已确定才建——记录的 source
+        # 就是引擎名（辅助调用带 :suffix），turn 用采集器单调轮次，服务端据此算稳定
+        # dedup_key，重放同键只 UPSERT 不新增。
         _usage_reporter = _CloudUsageReporter(
             client, tid, backend_name, cwd=cwd, session_id=session_id,
             task_model=task_env.get("_LLM_MODEL") or "", warn=_log,
         )
+        # 任务级真实模型快照（服务端按引擎 LLM 凭据解析的 _LLM_MODEL）→ 模板注册补
+        # 顶层 model → agent_runtimes.model_name，供事件详情「配置回落」归因。
         _remember_engine_model(backend_name, task_env.get("_LLM_MODEL") or "")
 
         from src.domains.runtime.agents.executor import dispatch_execution_async
+        # Issue #5471：云沙箱流式事件同步登记外层看门狗进度（同 agent._execute_task 口径），
+        # 否则外层只有 checkpoint 文件兜底、读不到云路径实时进度，会在 silent_window
+        # 处把仍在产出的长 QA 误判静默超时。
         from src.domains.runtime.engine.checkpoint import record_activity as _record_activity
         _text_buf = []
         _buf_type = None
@@ -1421,6 +1601,9 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             if _task_gone.is_set():
                 _result = dict(_GONE_RESULT)
                 break
+            # 用量事件消费（Issue #4461）：只认含 token 字段的 dict——aishell 的
+            # usage_update 是 "context usage ..." 上下文占用字符串，不是计费 token，
+            # 由 `UsageCollector.feed` 的 dict 守卫直接丢弃，不产生台账行。
             if _usage_reporter is not None and evt_type in ("usage", "step_finish"):
                 await _usage_reporter.feed_and_report(evt_type, data)
             if evt_type == "done":
@@ -1448,6 +1631,10 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 else:
                     await _log("exec_error", f"err={_result.get('_error')}")
                 break
+            # report progress messages
+            # text/reasoning 事件合并：ACP 流式输出会将一条消息拆成多个 chunk，合并后上报避免前端展示错位
+            # step_finish 不触发 flush——ACP 在 stopReason=end_turn 时先发 step_finish 再发剩余 text，
+            # 如果 flush 会把同一条 text 拆成两段
             if evt_type in ("text", "reasoning"):
                 if _buf_type and _buf_type != evt_type:
                     if not await _report_messages([{"type": _buf_type, "data": "".join(_text_buf)}]):
@@ -1482,6 +1669,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         _result = {"_error": str(e)}
     finally:
         import asyncio as _aio
+        # 停止心跳线程
         _heartbeat_stop.set()
         _heartbeat_task.cancel()
         try:
@@ -1489,6 +1677,13 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         except (Exception, _aio.CancelledError, _aio.TimeoutError):
             pass
         _exc_info = sys.exc_info()
+        # 用量终态 drain（Issue #4461）：必须排在 _sandbox.kill() **之前**——账本型
+        # 引擎（aishell-dsh/hwcloud）的账本只在沙箱内，杀箱后 read_file_bytes 不可达。
+        # 完成/取消/超时/异常四条路径都会走到这里；实时上报已覆盖绝大多数轮次，本步
+        # 只补未发出的记录（服务端 dedup_key 同键 UPSERT 幂等，重放不翻倍）。
+        # 观测数据不影响任务终态：任何失败只记日志；shield 使 drain 在外部取消下
+        # 仍有一次执行机会，超时兜底防止远端 API 卡死拖住清理。
+        # 超时 60s <undecided: 需大账本 usage 导出耗时分布测量定上限>
         try:
             await _aio.wait_for(_aio.shield(_drain_usage()), timeout=60)
         except (Exception, _aio.CancelledError, _aio.TimeoutError):
@@ -1499,6 +1694,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 _kill_ok = False
                 for _kill_attempt in range(3):
                     try:
+                        # P1-8 修复：kill() 是 sync SDK HTTP，包入 to_thread 避免阻塞事件循环
                         await _aio.to_thread(_sandbox.kill)
                         _kill_ok = True
                         log.info(f"{_engine_tag}sandbox killed: {_sandbox_id_to_kill} attempt={_kill_attempt+1}")
@@ -1516,6 +1712,10 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                         except (Exception, _aio.CancelledError):
                             break
                 if not _kill_ok:
+                    # [Issue #4453 W4] 此前这里只打一行 "leaving to idle reaper"——而那个
+                    # reaper 根本不存在，箱子就此变成无主残留（现网残留主因之一）。现改为
+                    # **交给收割线程**：账本行置 kill_failed（留在 OPEN_STATES 待办里，下轮
+                    # 60s 继续重试），并向服务端留痕，不再静默放手。
                     log.error(f"{_engine_tag}sandbox kill failed 3x, handing over to sweep loop: "
                               f"{_sandbox_id_to_kill}")
                     try:
@@ -1541,6 +1741,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                     except (Exception, _aio.CancelledError):
                         pass
                 else:
+                    # [Issue #4453 W4] 账本行同步结案（killed 离开待办，收割线程不再管它）
                     try:
                         from src.domains.runtime.agents.sandbox.ledger import get_ledger
                         _lg_ok = get_ledger()
@@ -1561,10 +1762,13 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                         pass
             else:
                 try:
+                    # P1-8 修复：统一用 to_thread（bwrap kill 虽是空操作，保持一致性）
                     await _aio.to_thread(_sandbox.kill)
                 except Exception as e:
                     log.warning(f"{_engine_tag}sandbox kill failed: {e}")
+            # 2. __exit__（关 SDK 连接 / cleanup NetworkProxy，幂等）
             try:
+                # P2-13 修复：__exit__ -> cleanup() -> SDK close() 是 sync HTTP，包入 to_thread
                 await _aio.to_thread(_sandbox.__exit__, *_exc_info)
             except Exception as e:
                 log.warning(f"{_engine_tag}sandbox __exit__ failed: {e}")
@@ -1573,6 +1777,9 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         except (Exception, _aio.CancelledError):
             pass
 
+    # 上报最终状态（complete/fail）
+    # Issue #4802：判定收敛为「收到 error 帧即失败」，不再仅凭 _error 真值，
+    # 防止空载荷 error 帧被误判为正常完成（complete）。
     if _result_is_error(_result):
         await _log("fail", f"error={_result.get('_error') or _result.get('_raw_frame')}")
     else:
@@ -1591,6 +1798,11 @@ async def _refresh_templates(client, config, runtime_ids=None):
     try:
         templates = await client.get_templates()
         if not templates:
+            # [云 worker 领取修复] 空结果必须区分两种语义，调用方据此决定要不要覆盖
+            # 已注册清单（此前一律返回 []，一次 499/超时就把 _installed_live 清空 →
+            # 下一轮 register([]) → runtime_ids 归零 → 永不 claim）：
+            #   []        = 平台确实没有模板（真空）→ 返回空清单，允许同步清空
+            #   None/其他 = 拉取失败/未知        → 返回 None 哨兵，沿用上一份快照
             if templates is None:
                 return None, set(), None
             return {}, set(), []
@@ -1616,12 +1828,22 @@ async def _refresh_templates(client, config, runtime_ids=None):
         _old_names = {r["name"] for r in _old_runtimes}
 
         _old_by_name = {r["name"]: r for r in _old_runtimes}
+        # Issue #4461：模型快照（顶层 model）变化也要触发重注册——runtime_info 未变
+        # 但 worker 新学到了真实模型时，注册 API 才会把 model_name 写进引擎行
+        # （夜间/重启后首个任务的「配置回落」归因依赖它）。
         _changed = [r for r in new_runtimes
                     if r["name"] not in _old_by_name
                     or r["runtime_info"] != _old_by_name[r["name"]]["runtime_info"]
                     or r.get("model", "") != _old_by_name[r["name"]].get("model", "")]
         _deleted = _old_names - _new_names
 
+        # [重启空列表回填] worker 重装/重启后 runtime_ids 为空（启动注册可能落在模板表为空
+        # 的窗口），此后模板重建且展开内容与存量行 hash 级一致 → diff 永判「无变化」→
+        # rid 永不回填心跳列表 → 服务端 100s reap 判 offline、5min re-register 反复标
+        # offline-capable（某真机现场实证：40 分钟 0 注册、engines_detected=2 却
+        # runtime_ids=[]）。register 是幂等 upsert 且返回权威 ids——runtime_ids 空且本次
+        # 有展开条目时强制全量注册一次拿回 rid；loop 侧 `not in runtime_ids` 去重保证幂等，
+        # 已有 rid 的正常路径不受影响。
         _forced_backfill = (runtime_ids is not None and not runtime_ids and bool(new_runtimes))
         if _forced_backfill:
             _changed = list(new_runtimes)
@@ -1636,6 +1858,10 @@ async def _refresh_templates(client, config, runtime_ids=None):
             _ids, _ = await client.register(_changed, device_name=device,
                                   cli_version="cloud-worker-1.0", provider="")
             log.info(f"template refresh: {len(_changed)} runtimes updated")
+            # register 返回 ids 与 _changed 顺序一致；只回填「新增」条目
+            # （老条目 rid 已在心跳列表，重复 append 会致心跳重复）
+            # 强制回填路径：rid 对 worker 全是缺失的——全部按「新增」回传，不得被
+            # `- _old_names`（DB 存量行同名）滤掉（滤掉 = 拿回 rid 却不进心跳列表）
             _added_names = {r["name"] for r in _changed} - (_old_names if not _forced_backfill else set())
             from src.domains.runtime.engine.agent import _register_partial_ids
             from src.domains.runtime.engine.runtime_id_guard import parse_runtime_id
@@ -1674,6 +1900,9 @@ async def _refresh_templates(client, config, runtime_ids=None):
 
         _refresh_templates._last_runtimes = new_runtimes
         _refresh_templates._last_hash = _new_hash
+        # 返回 (new_rid_by_name, deleted)——新增 rid 映射交调用方加入心跳列表
+        # （否则注册后无心跳，服务端 100s reap 判 offline——「生而不养」缺陷，
+        #  2026-10-28 主仓 :38 与 8081 opencode:devbox:3 双实证）
         return _new_rid_by_name, _deleted, new_runtimes
     except _CRE:
         raise
@@ -1682,8 +1911,14 @@ async def _refresh_templates(client, config, runtime_ids=None):
         return None, set(), None
 
 
+# ===== 盘上账本：收割（W4）与启动对账（W5） =====
+# 本进程活跃任务集：收割线程据此**排除正在执行**的箱（任务结束时移除，不会误杀）。
 _ACTIVE_TASK_IDS: set = set()
+# 130597（平台资源不足）退避表：sandbox_id → 下次可尝试时间（进程内，重启即清）
 _SWEEP_RETRY_AFTER: dict = {}
+# 退避表条目上限：长跑进程内 dict 防无界增长（超限先清到期条目，再按下次尝试时间淘汰最旧，
+# 活跃退避条目在不超限时一条不动）
+# <undecided: 需退避表条目峰值测量（长跑 worker 下 130597 风暴规模）再定上限>
 _SWEEP_RETRY_AFTER_MAX = max(1, int(os.environ.get("CLOUD_WORKER_SWEEP_BACKOFF_MAX_ENTRIES", "1000")))
 
 
@@ -1841,8 +2076,11 @@ async def _sandbox_sweep_once(provider_configs, device: str = "") -> dict:
             log.info(f"sweep: reaped idle sandbox {sid} "
                      f"(task={_tid or '-'} purpose={rec.get('purpose') or 'task'})")
             continue
+        # 130597 = 平台资源不足：退避留痕，不硬顶（红线 N3）
         if "130597" in str(_err):
             _attempts = int(rec.get("kill_attempts") or 0) + 1
+            # 130597 sweep 退避：步长 60s / 上限 300s —— 临时默认（env 可覆盖），
+            # <undecided: 需平台资源不足事件持续时长分布测量定步长与上限>
             _step = max(1, int(os.environ.get("CLOUD_WORKER_SWEEP_BACKOFF_STEP_S", "60")))
             _cap = max(_step, int(os.environ.get("CLOUD_WORKER_SWEEP_BACKOFF_CAP_S", "300")))
             _backoff = min(_cap, _step * max(1, _attempts))
@@ -1885,6 +2123,12 @@ async def _reconcile_sandboxes_on_startup(provider_configs, device: str = "") ->
     _platform: dict = {}
     _plat_err: list = []
     _unsupported: list = []
+    # [Issue #4453 QA-R2/QA-R3] 只有「本轮 list 成功」的 provider 才允许判 lost——
+    # 平台抖动/凭据暂不可用时若无条件按差集置 lost，会把本实例全部未终结行
+    # 一次性打成终态（lost ∈ TERMINAL_STATES），残留箱从此失去唯一收割依据。
+    # 「成功」包含两层：抛错（平台不可达）与返回 None（契约=不支持，见
+    # backends/api.py list_sandboxes「不支持时返回 None」——CubeSandboxAdapter
+    # SDK ImportError 时同样返回 None）都不能算「清点为 0 个箱」。
     _listed_pids: set = set()
     for _pid_key, cfg in list((provider_configs or {}).items()):
         ad = _platform_adapter_for(cfg)
@@ -1896,6 +2140,8 @@ async def _reconcile_sandboxes_on_startup(provider_configs, device: str = "") ->
             _plat_err.append(str(_e)[:120])
             continue
         if items is None:
+            # [Issue #4453 QA-R3] None = 「不支持/SDK 不可用」，不是「空平台」——
+            # 当作空列表会把该 provider 下所有未终结行误判 lost。只留痕、不计数。
             _unsupported.append(str(cfg.get("provider_id") or _pid_key))
             continue
         _listed_pids.add(str(cfg.get("provider_id") or _pid_key))
@@ -1916,6 +2162,8 @@ async def _reconcile_sandboxes_on_startup(provider_configs, device: str = "") ->
         if _sid not in _platform:
             lg.set_state(_sid, "lost", last_error="platform has no such sandbox (startup reconcile)")
             _lost += 1
+    # 平台有账本无：只报告，按 purpose 分列（不自动杀——D3）
+    # metadata 回查上限 <undecided: 需对账规模与可领取时延预算测量定默认值>
     try:
         _cap = max(1, int(os.environ.get("CLOUD_WORKER_RECONCILE_MAX_METADATA", "200")))
     except Exception:  # noqa: BLE001
@@ -1923,6 +2171,9 @@ async def _reconcile_sandboxes_on_startup(provider_configs, device: str = "") ->
     _unknown = [sid for sid in _platform if sid not in _ledger_ids]
     _by_purpose: dict = {}
     _mine = 0
+    # [Issue #4453 QA-O2] 启动对账不得拖住可领取任务：metadata 回查设总预算
+    # （CLOUD_WORKER_RECONCILE_BUDGET_S，默认 10s），超预算只报告已查到的部分。
+    # <undecided: 需对账规模与可领取时延预算测量定默认预算>
     try:
         _budget_s = max(0.0, float(os.environ.get(
             "CLOUD_WORKER_RECONCILE_BUDGET_S", "10")))
@@ -1988,9 +2239,17 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
 
     _name_by_rid = {rid: (nm or "").split("-")[0] for rid, nm in (engine_by_rid or {}).items()}
 
+    # 后台模板刷新任务
+    # [spec §6.2/§6.3] 每 5 个刷新周期(~5min)顺路调 whoami: 改名跟随 + 身份守护 +
+    # 401/403 自杀计数(低频探测, 连续 3 次 401/403 ≈ 3min 新鲜证据即判吊销——比
+    # 心跳路径的 N=10 更快, 因为 whoami 每次都是直接证据而非间接超时)
     _whoami_401_streak = 0
     _whoami_tick = 0
+    # [探测重试 2026-11-04] 模板探测失败计数（run_loop 里注册后首轮赋值；refresh loop
+    # 依据它决定是否重跑 provider 上报+探测）
     _probe_fail_count = 0
+    # [新模板看护 2026-11-20 用户裁定] 平台侧模板 id 快照（provider 键 → id 集合）：
+    # refresh 循环每 60s 轻量 list_templates 对比，发现新增 → set 探测唤醒事件。
     _last_platform_tids: dict = {}
 
     async def _template_refresh_loop():
@@ -2007,6 +2266,12 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                 _new_rid_by_name, _deleted, _all_runtimes = await _refresh_templates(client, config, runtime_ids)
                 await _refresh_provider_configs(client)
                 _fail_streak = 0
+                # [探测重试] 由 _amain 内 _probe_retry_loop 负责（跨函数作用域不可达）
+                # [新模板看护 2026-11-20] 平台侧模板 id 集合变更检测（轻量元数据扫描，
+                # 不建箱）：与 _report_providers_once 同款 list_templates 调用。发现新增
+                # id → set config["probe_watch_trigger"] 唤醒探测循环（负缓存挡已探模板，
+                # 只建箱探测新增 id）。扫描失败不更新该 provider 的快照（瞬时故障不
+                # 掩盖下轮变更）；首轮只建快照不触发（启动探测批已覆盖）。
                 _evt = config.get("probe_watch_trigger")
                 if _evt is not None:
                     _seen: dict = {}
@@ -2026,6 +2291,9 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                                 _seen[_pk] = _old_ids or set()
                                 continue
                             _extra_cfg = _pc.get("extra_config") or {}
+                            # to_thread：list_templates 是同步网络调用——本循环 60s 一轮
+                            # （_report_providers_once 的同款调用频次低得多），阻塞事件循环
+                            # 会拖心跳/claim 调度。
                             _scan = await asyncio.to_thread(_ad.list_templates, {
                                 "api_url": _ep,
                                 "api_key": _pc.get("api_key", ""),
@@ -2035,18 +2303,21 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                                    if _extra_cfg.get("gateway_url") else {}),
                             })
                             if _scan is None:
+                                # SDK 未装：不可扫描——保留旧快照
                                 _seen[_pk] = _old_ids or set()
                                 continue
                             _seen[_pk] = {(t.get("template_id") or "").strip()
                                           for t in (_scan or [])
                                           if (t.get("template_id") or "").strip()}
                         except Exception as _se:
+                            # 扫描失败：沿用旧快照——平台恢复后新增 id 仍能被 diff 出
                             _seen[_pk] = _old_ids or set()
                             log.debug(f"[engine-probe] watch scan failed for {_pk}: {_se}")
                     _new_tids = set()
                     for _pk, _ids in _seen.items():
                         if _pk in _last_platform_tids:
                             _new_tids |= (_ids - _last_platform_tids[_pk])
+                    # provider 消失 → 清其快照（回来时重新基线，不误触发）
                     for _pk in list(_last_platform_tids.keys()):
                         if _pk not in _seen:
                             del _last_platform_tids[_pk]
@@ -2057,6 +2328,7 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                                  f"template id(s) detected, waking probe loop: "
                                  f"{sorted(t[:16] for t in _new_tids)}")
                         _evt.set()
+                # ---- whoami: 改名跟随/身份守护/401 自杀（spec §6.2/§6.3）----
                 _whoami_tick += 1
                 if _whoami_tick % 5 == 0:
                     from src.domains.runtime.engine.client import CredentialRevokedError as _CRE
@@ -2068,13 +2340,24 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                     except _CRE as _we:
                         _whoami_401_streak += 1
                         log.warning(f"[whoami] auth failure streak={_whoami_401_streak}: {_we}")
+                        # [N=5 用户裁定 2026-10-30] 401 是确定性证据(网络抖动产生超时/连接错误而非 401),
+                        # 5 次(~75s)足够容错真 TLS hiccup 又不拖吊销判定
                         if _whoami_401_streak >= 5:
                             log.error("credential revoked (whoami 401/403 x5), exiting")
                             import sys as _sys
                             _sys.exit(1)
                     except Exception as _we:
                         log.warning(f"[whoami] follow failed: {_we}")
+                # 新引擎加进心跳列表（原地 append，run_loop 共享此 list）——
+                # 「生而不养」缺陷修复：增量注册的新 rid 若不进心跳列表，
+                # 服务端 100s 内 reap 判 offline（主仓 :38 与 8081 opencode:devbox:3 双实证）
                 from src.domains.runtime.engine.instances import instance_name as _insn
+                # [身份锚定] 无条件同步 re-register 动态视图——改名时 rid 不变（锚命中 UPDATE），
+                # added 循环不触发（rid 已在心跳列表），旧版仅在 added 时同步会让 5min re-register
+                # 用旧名快照把引擎名写回（s14 被 re-register 覆盖回 s13 实测根因）
+                # [云 worker 领取修复] 只有本次刷新拿到了真实的模板结果才覆盖已注册清单；
+                # None = 拉取失败/未知（含 499、超时、平台不可达），沿用上一份快照，
+                # 否则一次失败就会把清单清空 → register([]) → runtime_ids 归零 → 永不 claim。
                 if _all_runtimes is not None:
                     _installed_live[:] = _all_runtimes
                 for _n, _rid in (_new_rid_by_name or {}).items():
@@ -2083,14 +2366,18 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                         engine_by_rid[_rid] = _insn(_n, device_name, 0)
                         _name_by_rid[_rid] = _n
                         log.info(f"runtime {_n} (rid={_rid}) added to heartbeat list")
+                # 下线引擎从心跳列表剔除（原地 remove，run_loop 共享此 list）
                 for _dn in (_deleted or set()):
                     for _rid in [r for r in runtime_ids if _name_by_rid.get(r) == _dn]:
                         runtime_ids.remove(_rid)
                         _installed_live[:] = [r for r in _installed_live if r.get("name") != _dn]
                         log.info(f"runtime {_dn} (rid={_rid}) removed from heartbeat list")
             except _CRE:
+                # [401 自杀修复] 凭据吊销: 每轮 refresh 直接计数(不占 5 周期 whoami 位),
+                # N=10 与 spec §6.3 心跳口径一致(~150s 判定)
                 _whoami_401_streak += 1
                 log.warning(f"[refresh] credential revoked streak={_whoami_401_streak}")
+                # [N=5 用户裁定 2026-10-30] 同 whoami 路径统一(原 10 偏保守——401 确定性证据无需长窗口)
                 if _whoami_401_streak >= 5:
                     log.error("credential revoked (refresh 401 x5), exiting")
                     import sys as _sys
@@ -2099,6 +2386,9 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                 _fail_streak += 1
                 log.warning(f"template refresh failed (streak={_fail_streak}): {e}")
 
+    # [换名收敛] installed 动态视图——agent._run_loop 的定期 re-register（5min）用闭包参数
+    # installed 全量重注册；传启动快照会把 refresh 已下线的旧名行反复复活（s1→s2 换名实测：
+    # refresh 删 19/20 → re-register 用快照重注 19/20）。refresh 的 added/deleted 原地同步本列表。
     _installed_live = list(installed or [])
     _orig_installed = installed
 
@@ -2113,6 +2403,7 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
             engine_by_rid=engine_by_rid,
             installed=_installed_live,
             device_name=device_name,
+            # 注入云沙箱执行函数（tracked 版：登记活跃任务集，收割线程据此排除在跑任务）
             _execute_fn=_cloud_execute_task_tracked,
         )
     finally:
@@ -2147,12 +2438,25 @@ def main():
         sys.exit(0)
 
     os.environ.setdefault("GRAPE_WORKER_PROVIDER", config.get("provider", "devbox"))
+    # [变量统一] 把 cloud_worker 自有配置映射到 agent.py 的 RUNTIME_* 命名空间——
+    # _run_loop（agent.py，两类 worker 共用）深处的自动升级读 RUNTIME_SERVER_URL/
+    # RUNTIME_TOKEN，此前变量名不匹配导致沙箱 worker 升级链路断（"missing server
+    # or token" 无限重试）。沙箱分支未上线、无存量机器，直接收敛不保留别名。
     os.environ.setdefault("RUNTIME_SERVER_URL", config["server_url"])
+    # [key 机制废弃 2026-10-29 用户裁定] 鉴权唯一来源：CLOUD_WORKER_TOKEN env
+    # （rta_ 凭据，页面「生成凭据」→ 一键安装注入）。原 cloud-local.key 文件机制删除——
+    # 普通普通 worker 从来只认 RUNTIME_TOKEN env，cloud worker 双轨收敛为同一心智模型。
     worker_key = os.environ.get("CLOUD_WORKER_TOKEN", "").strip()
     if not worker_key:
         print("CLOUD_WORKER_TOKEN not set — generate a sandbox credential on the grape WebUI, "
               "then use install-worker.sh --token <rta_...> --server <url> to install.", file=sys.stderr)
         sys.exit(1)
+    # token 同步映射（升级脚本要带它重新安装自己）
+    # [隐性依赖声明 2026-10-29] 此映射不只是升级链路需要——isolation 三处
+    # （policy._fetch_skill_egress / network._WhitelistCache / bwrap 白名单刷新）
+    # 读 RUNTIME_TOKEN 拉 /api/runtime/whitelist 与 skill-egress；d1e242cba 删除
+    # key 文件兜底后，cloud_worker 走 bwrap 路径时此映射是 isolation 取 token
+    # 的唯一通道。**不可单独回滚本映射**，否则 cloud_worker 的 bwrap 白名单静默断。
     os.environ.setdefault("RUNTIME_TOKEN", worker_key)
 
     try:
@@ -2166,6 +2470,15 @@ def main():
         import time as _time_mod
         import datetime as _datetime
         _max = int(os.environ.get("PROBE_TEMPLATES_MAX", "8"))
+        # [负缓存 2026-11-04 用户设计] probe-state.json：已探测模板的结果与时间——
+        # "确认无引擎"的模板不再重探（消掉对账缺口里'真无引擎模板永远差 1'的重试成本）。
+        # 结构: {template_id: {engines: [...], probed_at: iso, ok: bool}}
+        # 语义: ok=true 的模板本轮直接跳过（缓存命中）；ok=false（建箱失败等）不缓存
+        # ——失败必须靠重试循环重探。缓存只增不改错；模板引擎变化时由"重装/重启"清缓存
+        # （重装=全新探测语义，安装脚本保留 data/ 不清 etc/ 状态——用户可手删该文件强制全量重探）。
+        # [Issue #4453 W8/W10] 版本键 + TTL 两级失效都在 _load_probe_cache 里做：
+        # 升级后旧模板引擎结果不可信（缺版本键/版本不一致整文件作废），热修不换戳
+        # 由 PROBE_CACHE_TTL 单条超期兜底。作废只本次不用，不删文件。
         _cur_ver = _current_worker_version()
         _neg_cache, _cache_invalid_reason, _cache_pruned = _load_probe_cache(_cur_ver)
         if _cache_invalid_reason:
@@ -2242,9 +2555,14 @@ def main():
                      f"{_tid[:24]} ...")
 
             def _probe_one(tid=_tid):
+                # 借用 adapter 造 Provider（与 check-template/kill 同款构造）
                 prov = adapter.build_provider(
                     audit=None, credential=None, seccomp=None, alert_engine=None,
                     config=dict(pcfg, template_id=tid))
+                # [Issue #4453 W6 探针箱纳账] purpose=probe：平台 metadata 打
+                # grape_purpose=probe + TTL 300s / hard_deadline 900s，并在盘上账本
+                # 落行——此前探针箱只进内存 _leak_watch set，worker 被杀就成无主残留
+                # （生产观测窗口内建箱大头正是探测批，量级见 ledger.py 模块头）。kill 失败的探针箱随后由收割线程接住。
                 inst = prov.create_sandbox(task_id=f"probe-{device[:12]}-{tid[:8]}",
                                            template_id=tid, purpose="probe")
                 engines = []
@@ -2260,6 +2578,12 @@ def main():
                     pass
                 return engines
 
+            # [批内 130597 退避 2026-11-10] kill 语义成功 ≠ 平台资源已回收（CubeMaster
+            # destroy 是 lifecycle-manager 异步事件，秒级延迟）——串行探测批里
+            # 「上一箱刚杀、配额未还、下一箱立即建」必撞平台容量错误码（某真机实证：4 模板批
+            # 仅第 1 个过、其余 0s 瞬败）。对 130597 建箱异常做批内退避重试
+            # （3s/8s/15s，PROBE_RESOURCE_RETRIES 可调），等资源回收窗口；
+            # 仍败才计失败交给大循环（600s 退避）。
             _res_max = int(os.environ.get("PROBE_RESOURCE_RETRIES", "3"))
             _res_backoffs = [3, 8, 15]
             _engines = None
@@ -2286,9 +2610,15 @@ def main():
                     log.info(f"[engine-probe] [{_done}/{_total}] {pcfg.get('name', '?')} template "
                              f"{_tid[:24]}: {[e['engine'] for e in _engines]} ({_dt:.0f}s)")
                 else:
+                    # [2026-11-20] 探测成功但无引擎——进结果列表（engines=[]）：
+                    # 上报给服务端（空 engines 不落 binding、模板照常登记）+
+                    # 写负缓存 ok=true（下轮看护模式不再建箱重探）。
                     out.append({"template_id": _tid, "engines": []})
                     log.info(f"[engine-probe] [{_done}/{_total}] {pcfg.get('name', '?')} template "
                              f"{_tid[:24]}: no engines ({_dt:.0f}s)")
+        # [批末清扫 2026-11-06] 本批触碰过的箱逐个验证：仍存活→connect+kill（最多 3 轮）。
+        # 原因：SDK DELETE 返回成功但平台未终止（E2E 实证 07f12ca5 "killed" 日志后仍 running），
+        # 泄漏箱累积吃满平台配额后全部建箱 130597。
         if _leak_watch:
             try:
                 from cubesandbox.sandbox import Sandbox as _Sb, Config as _Cfg
@@ -2307,6 +2637,7 @@ def main():
                                 _Sb.connect(_sid, config=_cfg).kill()
                                 _alive.append(_sid)
                             except Exception as _sk_e:
+                                # connect 404=已销毁；其余（网络抖动）留痕后继续扫
                                 log.debug(f"[engine-probe] sweep kill {_sid} failed: {_sk_e}")
                     if not _alive:
                         break
@@ -2320,11 +2651,16 @@ def main():
             except Exception as _se:
                 log.warning(f"[engine-probe] batch sweep failed: {_se}")
 
+        # [负缓存] 探测完成的模板（无论有引擎/无引擎）写缓存 ok=true——下轮直接跳过
+        # （结果并入返回列表，服务端 binding 不缺）。失败模板不写（ok=false 等价不写，
+        # 重试循环下轮重探）。
         try:
             os.makedirs(_cred_state_dir(), exist_ok=True)
             _new = dict(_neg_cache)
             _probed_at = _datetime.datetime.now(_datetime.timezone.utc).isoformat()
             for entry in out:
+                # 只缓存本轮**真实建箱探测**出的结果；缓存命中并入的 entries
+                # （source=cache）不覆盖原 probed_at——否则 TTL 永远被刷新、永不过期。
                 if any(e.get("source") == "cache" for e in entry.get("engines", []) or []):
                     continue
                 _new[entry["template_id"]] = {
@@ -2333,6 +2669,9 @@ def main():
                     "ok": True,
                 }
             with open(_probe_state_json_path(), "w") as f:
+                # [Issue #4453 W8] 版本键：升级/换包后旧模板引擎结果不可信，
+                # 读段据此整文件作废（只作废不删文件）。
+                # [QA-O1] 本机版本读空时沿用旧版本键，避免写空导致下次启动整文件作废。
                 _write_ver = _probe_cache_write_version(_cur_ver)
                 json.dump({"worker_version": _write_ver, "templates": _new}, f,
                           ensure_ascii=False, indent=1)
@@ -2340,6 +2679,7 @@ def main():
                      f"entries={len(_new)} ttl={_probe_cache_ttl()}s")
         except Exception as _ce:
             log.warning(f"[engine-probe] negative cache write failed: {_ce}")
+        # 缓存命中的模板：把已知结果并入返回（探测跳过但上报不缺）
         for t in _cached_hits:
             _tid = (t.get("template_id") or "").strip()
             _hit = _neg_cache.get(_tid, {})
@@ -2361,6 +2701,9 @@ def main():
             templates = await client.get_templates()
         except Exception as e:
             log.error(f"Failed to fetch sandbox-templates on startup: {e}")
+        # [对接优先 2026-10-30 用户裁定] 空模板/空引擎不再拒启——安装成功的语义
+        # list' 链路已多次验证)。原 exit_code=2/3 把配置步骤顺序错当安装失败,
+        # 把用户堵死在重装循环(某真机连续三凭据 9/10 实证)。
             return 4
 
         runtimes = _expand_templates(templates or [])
@@ -2375,6 +2718,8 @@ def main():
             provider="",
         )
         if not ids:
+            # [对接优先] 空引擎列表的 register 返回空 ids 也放行(引擎列表本来就空,
+            # 服务端没有 rid 可分配)——服务连通即对接成功
             if not runtimes:
                 log.info("Registered with empty engine list (no engines bound yet)")
                 ids = []
@@ -2382,12 +2727,16 @@ def main():
                 log.error("Register failed (check key file / server URL) (exit_code=4)")
                 return 4
 
+        # _expand_templates 已按 cubesandbox 优先排序，ids 顺序与 runtimes 一致
+        # 初始化 _refresh_templates 的缓存——避免首次心跳刷新全量重复注册
 
         _refresh_templates._last_runtimes = runtimes
         _refresh_templates._last_hash = hashlib.md5(
             json.dumps(sorted(runtimes, key=lambda r: r.get("name", "")), sort_keys=True).encode()
         ).hexdigest()
 
+        # rid → 引擎实例名（PR #2066 复审 Required：按回包 name 配对，避免部分非法 id 时
+        # ids 比 runtimes 短导致 zip 错位；与 _refresh_templates / agent 启动路径同口径）
         engine_by_rid = _startup_engine_by_rid(client, ids, runtimes, device)
         log.info(f"cloud_worker registered: {ids} -> {config['server_url']}, "
                  f"engines={list(engine_by_rid.values())}, "
@@ -2396,8 +2745,19 @@ def main():
 
         for rid in ids:
             await client.recover_orphans(rid)
+        # [探测重试 2026-11-04] 上报+探测提为可重入函数：启动注册后跑一次；
+        # 有模板探测失败（130597 资源不足等）→ _template_refresh_loop 每轮 60s 重跑，
+        # 直到全成功——修复"启动探测失败后 10min 健康线程不覆盖模板探测、binding
+        # 永缺"缺口（某真机实例 22 实证：全天仅启动一次探测批）。返回失败计数。
+        # [Issue #4453 W9 串行化] 探测批互斥：retry 循环与（将来的）其它唤醒源
+        # 可能同时触发，无锁会让同一批模板被建箱两次——平台配额双耗 + 泄漏箱翻倍。
         _probe_once_lock = asyncio.Lock()
 
+        # [Issue #4888 证据刷新] probe 证据年龄锚点：服务端只在**上报里携带了引擎**时才
+        # 写 probe_last（见 sandbox-provider-report），因此这里只在「本轮上报成功且至少
+        # 一个模板探出引擎」时刷新。全轮零证据 = 沙箱平台建不了箱（130597 资源耗尽等）
+        # → 证据年龄持续增长，重试节拍被压到 PROBE_EVIDENCE_REFRESH_SECONDS 内，平台恢复
+        # 后 ≤300s 就能产生新证据（10 分钟自愈验收）。锚点必须在函数定义前就位。
         _evidence_anchor = {"ts": time.monotonic()}
 
         async def _report_providers_once() -> int:
@@ -2413,6 +2773,8 @@ def main():
                 log.warning(f"provider configs fetch for report failed: {_pe}")
                 return 1
             for _pcfg in (_prov_cfgs or {}).values():
+                # normalize_db_config 后字段名为 api_url（不是 endpoint）——某真机 worker 实测
+                # 因读错字段静默跳过扫描（无日志无上报），此处两个键名都兜住
                 _p_endpoint = (_pcfg.get("api_url") or _pcfg.get("endpoint") or "").strip()
                 if not _p_endpoint:
                     _failed += 1
@@ -2430,12 +2792,25 @@ def main():
                             **({"gateway_url": (_pcfg.get("extra_config") or {}).get("gateway_url")} if (_pcfg.get("extra_config") or {}).get("gateway_url") else {}),
                         })
                         if _tpl_scan is None:
+                            # [510622678 语义] SDK 未装 → 平台不支持扫描 → 跳过该 Provider
+                            # （而非上报空模板——空列表会被当"平台无模板"登记）
                             log.info(f"platform '{_pcfg.get('platform')}' SDK not installed, skip template scan")
                             continue
                         _tpl_list = _tpl_scan
                 except Exception as _te:
                     log.warning(f"platform template scan for report failed: {_te}")
+                    # [平台不可达 2026-11-10 用户裁定] 扫描失败必须计入 pending——
+                    # 否则重试循环退出后平台恢复也永不再扫（binding 永缺到 worker 重启）。
+                    # 模板列表为空时探测批自然不跑（无箱可建）——「连不上就不探测」
+                    # 语义由此达成，只保留轻量 list_templates 重试。
                     _failed += 1
+                # [引擎探测 spec] 建箱层全量探测：每模板建箱 → 白名单 --version → kill（即建即杀）
+                # 前提: adapter 声明 probe_engines 能力（声明与实现同步由
+                # test_manifest_capability_impl 契约测试保证）
+                # [对账改精确计数 2026-11-20 用户裁定] 探测函数返回 (结果, 失败计数)：
+                # 失败=建箱异常+截断未探；无引擎模板探完即成功（engines=[] 进结果并
+                # 写负缓存 ok=true）——不再用"扫描数-有引擎数"差值对账（真无引擎模板
+                # 永远差 1 → 重试循环永不停 → 每 1800s 白探一轮建箱）。
                 _tpl_engines: list = []
                 if _adapter and "probe_engines" in getattr(_adapter, "MANIFEST", {}).get("capabilities", []):
                     _tpl_engines, _probe_failed_cnt = await _probe_templates_engines(
@@ -2459,6 +2834,11 @@ def main():
                                if isinstance(_te, dict)):
                             _evidence_anchor["ts"] = time.monotonic()
                     else:
+                        # The client swallows 5xx/timeout into an empty dict, so this used
+                        # to log "reported: templates=0" as if it had worked while the
+                        # platform stored nothing and no retry was scheduled. Count an
+                        # empty response as pending so _probe_retry_loop re-reports with
+                        # backoff until the data really lands.
                         log.warning("sandbox provider report did not succeed (empty or "
                                     "non-ok response), counted as pending: "
                                     f"templates={len(_tpl_list)} engines={len(_tpl_engines)}")
@@ -2468,18 +2848,50 @@ def main():
                     _failed += 1
             return _failed
 
+        # [Issue #4453 W9 启动去同步探测] 此前这里 await 一轮完整探测批（单模板建箱
+        # 20-40s × 单批最多 8 → 每次重启 3-5 分钟不可领取任务，dispatched 任务回炉、
+        # 心跳判死）。现改为**不阻塞**：探测批整体交给下面的 _probe_retry_loop，
+        # 其首轮立即执行（不再先 sleep 120s），注册完成即可领取任务。
         _probe_fail_count = 0
 
+        # [探测重试 2026-11-04] 失败重试任务：上轮有模板探测失败（130597 资源不足等）
+        # → 每 120s 重跑（指数退避），全成功转入看护模式。幂等性：detected
+        # binding 三元组 UPSERT + 模板登记幂等——重跑无副作用。修复"启动探测失败后
+        # binding 永缺"缺口（某真机实例 22 实证）。
+        # [退避加大 2026-11-10 用户裁定] 封顶 600s → 1800s（PROBE_RETRY_MAX_BACKOFF 可调），
+        # 且连续 3 轮无进展（pending 不降——平台资源持续不足/不可达）直接跳到封顶，
+        # 消掉对平台每 10 分钟一轮的无效冲击；有进展（部分模板探成）时保持指数节奏，
+        # 短间隔快速收敛。
+        # [新模板看护 2026-11-20 用户裁定] 全成功后循环不再退出——转入看护模式，由
+        # 60s _template_refresh_loop 顺路做轻量 list_templates 扫描，发现平台侧模板
+        # id 集合变化 → set config["probe_watch_trigger"] 事件唤醒本循环重跑
+        # _report_providers_once（负缓存挡住已探模板，只建箱探测新增 id）。事件等待
+        # 带 PROBE_WATCH_INTERVAL（默认 600s）超时兜底——refresh 循环扫描自身失败
+        # （平台不可达等）不丢发现机会。修复「重试循环退出后新模板永不被自动发现、
+        # 只能重启 worker」缺口（此前唯一的自动发现机制是'真无引擎模板永远差 1'的
+        # 病态重试，本批已消）。
+        # [Issue #4888 证据刷新 SLA] 上面 2026-11-10 的 1800s 封顶解决的是「非证据阻塞
+        # 的重试别高频建箱」。但 probe 证据（probe_last）一旦过期，引擎就被判死排除派发，
+        # 平台恢复后的下一次成功探测若还要等 1800s，Issue #4888 验收「恢复后 10 分钟内
+        # 自愈」直接不成立（旧节拍最坏 ≈30 分钟）。故：**证据过期时**本轮退避压到
+        # probe_evidence_refresh_seconds()（默认且硬上限 300s），证据仍在 TTL 内时保留
+        # 指数退避与 1800s 封顶（截断模板/单次上报失败这类非证据阻塞的重试照旧）。
+        # TTL / 刷新上限统一由 sandbox_resource 单一入口读取，health_scorer 同源。
         from src.domains.runtime.engine.sandbox_resource import (
             PROBE_EVIDENCE_TTL_SECONDS as _probe_evidence_ttl,
             probe_evidence_refresh_seconds as _probe_refresh_seconds,
         )
         _probe_max_backoff = int(os.environ.get("PROBE_RETRY_MAX_BACKOFF", "1800"))
         _probe_evidence_refresh = _probe_refresh_seconds()
+        # 默认 600s <undecided: 需模板变更到达间隔分布测量定兜底周期>
+        # 看护态同样不允许超过证据刷新上限：稳态下（负缓存挡住已探模板）一轮只做
+        # list_templates，600s 兜底会让新证据的年龄顶到 TTL 边缘。
         _probe_watch_interval = min(
             int(os.environ.get("PROBE_WATCH_INTERVAL", "600")), _probe_evidence_refresh)
         _watch_evt: asyncio.Event = config.setdefault("probe_watch_trigger", asyncio.Event())
         async def _probe_retry_loop():
+            # 探测失败重试起始退避（临时默认，env 可覆盖，登记于 issue-4453 spec §5）
+            # <undecided: 需探测失败率×平台负载测量>
             try:
                 _backoff = max(1, int(os.environ.get("PROBE_RETRY_BASE_BACKOFF_S", "120")))
             except Exception:  # noqa: BLE001 - 脏值按默认
@@ -2489,14 +2901,19 @@ def main():
             _stall_rounds = 0
             _first_round = True
             while True:
+                # [Issue #4453 W9] 首轮立即跑（此前 before 任何判断先 sleep 120s /
+                # 或等看护超时 600s——启动探测被推迟近 10 分钟，binding 长时间缺失）。
                 if not _first_round:
                     if _pending:
                         await asyncio.sleep(_backoff)
                     else:
+                        # 看护模式：等 refresh 循环的模板变更事件（60s 扫描发现新模板即刻
+                        # 触发）；超时兜底重跑一轮，防 refresh 扫描链路自身故障漏检。
                         try:
                             await asyncio.wait_for(_watch_evt.wait(),
                                                    timeout=_probe_watch_interval)
                         except asyncio.TimeoutError as _to_e:
+                            # 看护超时属正常节拍（refresh 未发现新模板）：留痕而非静默
                             log.debug(f"[engine-probe] watch wait timed out: {_to_e}")
                         _watch_evt.clear()
                 _first_round = False
@@ -2511,6 +2928,7 @@ def main():
                         _backoff = _probe_max_backoff
                     else:
                         _backoff = min(_backoff * 2, _probe_max_backoff)
+                    # [Issue #4888] 证据过期 → 压到 ≤300s（10 分钟自愈 SLA）
                     _evidence_age = time.monotonic() - _evidence_anchor["ts"]
                     _capped = probe_retry_wait(
                         pending=_pending, backoff=_backoff,
@@ -2552,17 +2970,25 @@ def main():
         except Exception as _we:
             log.warning(f"startup whoami follow failed: {_we}")
 
+        # [Issue #4453 W5 启动对账] 账本 × 平台差集，**只报告不自动杀**：账本有平台无 →
+        # 置 lost 结案；平台有账本无且 grape_owner=本实例 → 按 grape_purpose 分列计数留痕。
+        # 必须在领取任务之前跑（否则对账会把本进程刚建的箱算成「平台有账本无」）。
         try:
             await _reconcile_sandboxes_on_startup(provider_configs, device)
         except Exception as _rce:
             log.warning(f"startup reconcile failed (non-fatal): {_rce}")
 
+        # [Issue #4453 W4 收割循环] 60s 一轮：平台还活着、本实例建的、已不续租的箱杀掉。
+        # 取代此前「kill 失败 3 次 → leaving to idle reaper」把箱永久丢给一个**不存在**
+        # 的收割者的行为（那是现网残留箱的主因之一）。
         asyncio.create_task(_sandbox_sweep_loop(provider_configs, device))
 
+        # 心跳不报 probe_results（本机无引擎）
         await _cloud_run_loop(client, ids, config, engine_by_rid, runtimes, device)
         return 0
 
     _exit_code = asyncio.run(_amain())
+    # BUG-10 修复：退出时清理 DNS override（进程级 monkey-patch 恢复）
     try:
         from src.kernel.devbox_dns import cleanup_dns_override
         cleanup_dns_override()

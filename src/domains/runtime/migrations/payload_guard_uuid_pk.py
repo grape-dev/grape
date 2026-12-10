@@ -8,6 +8,7 @@ log = logging.getLogger(__name__)
 
 OLD_TABLE = "autopilot_payload_guard"
 
+#: 搬运主键的固定命名空间（uuid5）：与旧行 id 一起决定新主键，使迁移可重试而幂等。
 _ID_NAMESPACE = uuid.UUID("6f9619ff-8b86-d011-b42d-00c04fc964ff")
 NEW_TABLE = "grape_t_autopilot_payload_guard"
 COLUMNS = ("payload_hash", "task_id", "repo_key", "dispatch_count", "failure_count",
@@ -37,12 +38,16 @@ def migrate(conn: Any = None) -> int:
     with _ds.db_lock:
         cursor = target.cursor()
         try:
+            # 存量库不跑老轨 _create_tables()，新表由本迁移建（见 insight 侧同款说明）。
             from src.domains.runtime.schema_ddl import _AUTOPILOT_PAYLOAD_GUARD_DDL
             cursor.execute(_AUTOPILOT_PAYLOAD_GUARD_DDL)
             if not _table_exists(cursor, OLD_TABLE):
                 target.commit()
                 return 0
             cols = ", ".join(COLUMNS)
+            # 与 insight 侧同口径（PR #2245 复审 SUP-1）：主键由旧行确定性派生，使
+            # 「DROP 被清理门槛拦截 → 下次启动重试」不会重复搬行。本表另有
+            # UNIQUE(payload_hash) 兜底，两条幂等来源同时成立。
             is_mysql = _is_mysql_backend()
             ignore = "INSERT IGNORE" if is_mysql else "INSERT OR IGNORE"
             ph = "%s" if is_mysql else "?"

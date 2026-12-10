@@ -10,6 +10,8 @@ from src.kernel.owner_db import db_pair
 db, db_lock = db_pair("runtime")
 
 PLACEHOLDER_EVENT_TYPE = "__takeover_placeholder__"
+# 独立来源标记：不复用 engine_select.POOL_SOURCE_AUTO，避免 placeholder 混入
+# _check_stale_queued_tasks 的 auto→degraded 放行分支（清空白名单后被任意引擎认领）。
 TAKEOVER_PLACEHOLDER_POOL_SOURCE = "takeover"
 
 ALLOW_QUEUE_ENV = "GRAPE_ALLOW_QUEUE_TAKEOVER"
@@ -17,6 +19,9 @@ HOLD_WINDOW_ENV = "GRAPE_TAKEOVER_HOLD_WINDOW_SECONDS"
 HOLD_WINDOW_DEFAULT_SECONDS = 60
 HOLD_WINDOW_MIN_SECONDS = 10
 
+# A13 观测接入（Issue #4360 架构守护 Informational#3 补齐）：窗口判定结果计数。
+# 注册失败降级 None，不阻断判定路径；模式对齐 stale_uid.py / sweep_takeover_lease.py
+# （同层唯一注册点，tests 直接 import 本模块）。
 _takeover_window_outcome_total = None
 try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
     from prometheus_client import Counter as _PC
@@ -40,10 +45,16 @@ def _metrics_inc(outcome: str) -> None:
 WINDOW_PASSED_REASON = "window_passed"
 HOLD_RUNNING_REASON = "hold_running"
 
+# 事件终态（不再允许任何接管/重复派发）。
+# 口径对齐 src/api/pipeline_constants.REPLAY_BLOCKING_EVENT_STATUSES：
+# 仅 completed/cancelled 不可重放；failed/timeout 保持既有失败重试语义。
 TERMINAL_EVENT_STATUSES = ("completed", "cancelled")
 PLACEHOLDER_ACTIVE_STATUSES = ("running", "dispatched", "pending_self_report")
+# 创建端去重口径 = queued + 活跃态：service.enqueue_task 直接复用，避免 SQL 与常量漂移。
 PLACEHOLDER_OCCUPYING_STATUSES = ("queued",) + PLACEHOLDER_ACTIVE_STATUSES
 
+# 占位行 SELECT 列清单（find_placeholders 与 service._takeover_placeholder_row 共用，
+# 避免两处各写一份 11 列清单产生漂移）。
 PLACEHOLDER_COLUMN_NAMES = (
     "id", "status", "event_type", "created_at", "repo_key", "issue_id",
     "agent_type", "event_seq", "runtime_id", "pool_engine_ids", "result_text",
@@ -262,6 +273,8 @@ def placeholder_claimable(row: dict, *, allow_queue: bool,
         return False, "allow_queue_off"
     agent_type = str(row.get("agent_type") or "").strip()
     stage = str(current_stage or "").strip()
+    # current stage 不可判定（无 issue 卡片 / 读取失败返回空串）→ fail-closed，
+    # 拒绝接管，避免跨 stage 或过期占位被认领。
     if not stage or not agent_type:
         return False, "stage_unknown"
     if stage != agent_type:
@@ -332,9 +345,13 @@ def pre_dispatch_plan(repo_key: str, event_seq: int, issue_id, agent_type: str,
     window = hold_window_seconds(window_seconds)
     rows = find_placeholders(repo_key, int(event_seq or 0), agent_type)
     if rows:
+        # 活跃 placeholder 优先（running/dispatched/... 即已接管）。
         for row in rows:
             if _row_status(row) in PLACEHOLDER_ACTIVE_STATUSES:
                 return _hold_running_payload(active_key_value, row.get("id"), window)
+        # 单通道边界：先清理「全部」过期 queued，再对剩余窗口内 queued 决策。
+        # 若只处理最早一条并清理后立即放行，其后仍在窗口内的占位不再被
+        # _has_competing_placeholder 阻断 → 可被 claimer 执行，形成双通道。
         surviving: list[dict] = []
         for row in rows:
             if _row_status(row) != "queued":
@@ -345,6 +362,9 @@ def pre_dispatch_plan(repo_key: str, event_seq: int, issue_id, agent_type: str,
             _tid = str(row.get("id") or "")
             if mark_placeholder_cancelled(_tid, WINDOW_PASSED_REASON):
                 continue
+            # CAS 落败：并发清理已完成（cancelled/已消失）→ 视作已清理；
+            # claimer 抢先 queued→running（或其它仍占用节点）→ 必须 hold_running，
+            # 否则占位执行 + 云端派发会形成双通道。
             _latest = _reload_placeholder(
                 str(row.get("repo_key") or ""), int(row.get("event_seq") or 0),
                 str(row.get("agent_type") or ""), _tid)
@@ -359,6 +379,7 @@ def pre_dispatch_plan(repo_key: str, event_seq: int, issue_id, agent_type: str,
                 str(row.get("id") or ""), int(row.get("runtime_id") or 0),
                 window_seconds=window, created_at=row.get("created_at"),
                 action="already_held")
+        # 存在已终态占位（cancelled/failed）→ 窗口已过，不再新建，按原路径派发。
         return {"action": "proceed", "reason": WINDOW_PASSED_REASON,
                 "window_seconds": window}
     return {

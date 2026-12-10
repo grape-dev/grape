@@ -6,13 +6,17 @@ from src.kernel.config import log
 
 _DEFAULT_CLONE_AUTH = "x_access_token"
 
+#: 鉴权形态 → 缺省用户名（卡未声明 `bot_username` 时使用）。
+#: basic_password 不在此表：它要求真实账号名，必须由卡/仓库归属派生（见 clone_username）。
 _USERNAME_BY_SCHEME = {
     "x_access_token": "x-access-token",
     "oauth2": "oauth2",
 }
 
+#: 用户名派生告警去重（每个 provider 一次，避免每任务刷屏）。
 _warned_providers: set = set()
 
+#: 平台 token 键缺失、回落 gitcode 键的告警去重（每 repo_key 一次）。
 _warned_legacy_env: set = set()
 
 
@@ -145,6 +149,9 @@ def bot_token_env_name(repo_key: str) -> str:
     card = _card(provider)
     name = ""
     if card is not None:
+        # 卡字段 token_env 优先；PlatformCard.token_env_name 是**方法**（不是属性），
+        # 直接 getattr 会拿到 bound method（写死 .strip() 会 AttributeError）——
+        # 这里两种形态都吃，且方法异常不让 token 键派生整体失败。
         name = str(getattr(card, "token_env", "") or "").strip()
         if not name:
             _ten = getattr(card, "token_env_name", "")
@@ -164,6 +171,10 @@ def bot_token_from_env(env: dict, repo_key: str) -> str:
     if value:
         return value
     if name != "BOT_GITCODE_TOKEN":
+        # 旧 worker / 旧派发载荷只写 gitcode 键：仍取一次，避免升级期断链。
+        # 但这条回落有跨平台错用风险（多平台混跑进程里，gitee 仓会拿到 gitcode 的
+        # bot token → 上游 403 且看着像凭据配错），所以要留一条可检索的告警
+        # （QA 第 6 轮 Informational 3b）。
         legacy = str(env.get("BOT_GITCODE_TOKEN") or "")
         if legacy:
             _rk = str(repo_key or "")
@@ -177,6 +188,12 @@ def bot_token_from_env(env: dict, repo_key: str) -> str:
     return ""
 
 
+# ── VCS token 环境变量：通用判定（2026-11-22）────────────────────────────────
+# 背景：执行器（hermes ACP）的 env 转发白名单与日志脱敏列表曾把平台写死成
+# gitcode/github 两个键。后加 gitee/gitlab 后，密钥能派生、能注入，却在转发时被
+# 裁掉（沙箱里取不到 token → push 401），脱敏时也被漏掉（token 会落进日志）。
+# 这里提供单一判定源：任何 BOT_<PROVIDER>_TOKEN / USER_<PROVIDER>_TOKEN 都算
+# VCS 凭据，新增平台无需再改任何名单。
 _VCS_TOKEN_ENV_RE = re.compile(r"^(?:BOT|USER)_(?:[A-Z0-9]+_)*TOKEN$")
 
 

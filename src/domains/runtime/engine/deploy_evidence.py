@@ -86,6 +86,7 @@ def _is_blocked_target(url: str) -> bool:
             return (_addr.is_loopback or _addr.is_private or _addr.is_link_local
                     or _addr.is_reserved or _addr.is_multicast or _addr.is_unspecified)
         except ValueError:
+            # 非 IP 主机名：拦截已知本机别名，其余域名放行（不做 DNS 解析）
             return _host.lower() in ("localhost", "localhost.localdomain") or _host.lower().endswith(".local")
     except Exception:
         return True
@@ -102,6 +103,7 @@ def _check_health(url: str) -> Optional[bool]:
     except urllib.error.HTTPError as e:
         return 200 <= e.code < 300
     except Exception:
+        # 不可达/超时/解析失败：外部依赖问题 → skip（不阻断）
         return None
 
 

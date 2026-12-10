@@ -11,6 +11,12 @@ log = logging.getLogger("devops-bot")
 
 LEDGER_FILENAME = "sandboxes.jsonl"
 
+# 压缩阈值：行数超过它就把「每行最新状态」写成快照。
+# 依据（issue-4453 spec §5 关键设计值表）：账本 JSONL >1000 行压缩为快照——单 worker 并发
+# 账本压缩阈值（临时默认，env 可覆盖，登记于 issue-4453 spec §5）：
+# 箱数受平台 quota 与单凭据 active 上限约束，稳态远小于 1000；该值只是「远大于稳态」的
+# 安全压缩点，避免 JSONL 无限 append。
+# <undecided: 需单凭据稳态箱数分布测量定压缩点>
 def _env_int(name: str, default: int, lo: int = 1) -> int:
     try:
         return max(lo, int(os.environ.get(name, str(default))))
@@ -20,10 +26,15 @@ def _env_int(name: str, default: int, lo: int = 1) -> int:
 
 MAX_ROWS = _env_int("CLOUD_WORKER_LEDGER_MAX_ROWS", 1000, lo=10)
 
+# 终态：不再是收割候选
 TERMINAL_STATES = ("killed", "lost")
 
+# 未终结（收割候选）：creating 无 id 超时、running 租约过期、kill_failed 待重试
 OPEN_STATES = ("creating", "running", "kill_failed")
 
+# 时间窗常量（依据 issue-4453 spec §5 关键设计值表逐项登记；无来源的标 <undecided>）
+# 临时默认（env 可覆盖）：测量完成前以默认 120s 生效，登记于 docs/issue-4453/spec.md §5
+# <undecided: 需建箱耗时测量>
 TASK_TTL = 900
 PROBE_TTL = 300
 LEASE_GRACE = 120
@@ -196,6 +207,8 @@ class SandboxLedger:
             "repo_key": repo_key or "",
             "purpose": purpose or "task",
             "owner": owner if owner is not None else owner_tag(),
+            # 收割/对账要按行定位平台与 provider 配置（否则 worker 重启后不知道把
+            # 这行交给哪个平台 SDK 去 kill）
             "provider_id": str(provider_id or ""),
             "platform": platform or "",
             "state": "creating",
@@ -268,6 +281,7 @@ class SandboxLedger:
                 fields["last_error"] = str(last_error)[:200]
             return self._update(rec, **fields)
 
+    # ---- 压缩 ----
 
     def _line_count(self) -> int:
         try:
@@ -311,6 +325,7 @@ class SandboxLedger:
             return True
 
 
+# ---- 进程级单例 ----
 
 _LEDGER: SandboxLedger | None = None
 _LEDGER_LOCK = threading.Lock()

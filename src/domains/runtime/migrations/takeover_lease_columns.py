@@ -34,6 +34,8 @@ def add_takeover_lease_columns(conn=None) -> None:
         c = conn.cursor()
         for col, ddl in COLUMNS:
             ds._ensure_column(c, TABLE, col, ddl, strict=True, force=True)
+        # 存量 active 会话：租约回填为 token 到期时间（>0 才回填，0 表示无 token 上限，
+        # 由 sweeper 的 lease_expires_at>0 过滤跳过，保持懒清理口径）。
         try:
             c.execute(
                 f"UPDATE {TABLE} SET lease_expires_at=token_expires_at "

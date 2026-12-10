@@ -74,6 +74,8 @@ class ObsStorage(StorageBackend):
         if not endpoint or not bucket:
             raise StorageError("OBS endpoint/bucket 配置缺失", op="init", kind="error",
                                error_message="endpoint or bucket missing")
+        # 前缀一律来自配置（环境变量 OBS_PREFIX），不写死默认值——不同环境（prod/test/dev）
+        # 用不同前缀隔离，任何实例化路径都不得绕过配置
         if not prefix:
             from src.kernel.config import OBS_PREFIX as _cfg_prefix
             prefix = _cfg_prefix
@@ -87,6 +89,7 @@ class ObsStorage(StorageBackend):
     def backend_name(self) -> str:
         return "obs"
 
+    # ---- 内部：对象键拼环境前缀（业务 key 不含前缀；skill_key 产物/DB 完整 key 已含前缀则幂等）----
     def _full(self, key: str) -> str:
         if self.prefix and key.startswith(self.prefix + "/"):
             return key
@@ -134,6 +137,7 @@ class ObsStorage(StorageBackend):
                 f"errorCode={error_code or '-'} errorMessage={safe_message or '-'} "
                 f"requestId={request_id or '-'}")
         try:
+            # 404/NoSuchKey 是「存在性探针」的高频正常返回，降为 DEBUG；其余为非预期失败
             if kind == STORAGE_KIND_MISSING:
                 log.debug(line)
             else:

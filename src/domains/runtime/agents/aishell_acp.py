@@ -11,6 +11,9 @@ from typing import Generator
 
 log = logging.getLogger(__name__)
 
+# 复用件分两层（P0-1/A5 单源化后）：
+# - 客户端基类直连单源 acp_client（机制层）；
+# - quirk 辅助函数（超时/_done_result/sessionId）仍复用 hwcloud_acp（语义同构）。
 from src.domains.runtime.agents.acp_client import _ACPSimpleClient  # noqa: E402
 from src.domains.runtime.agents.hwcloud_acp import (  # noqa: E402
     _done_result,
@@ -26,6 +29,7 @@ from src.domains.runtime.agents.acp_tool_names import (  # noqa: E402
     tool_name_from_call_id,
 )
 
+# aishell 默认 trial 路由（无凭据必失败，见模块 docstring ①）
 _TRIAL_MODEL_VALUE = '["aishell","trial"]'
 
 
@@ -33,14 +37,21 @@ class AishellDshACPBackend:
 
     name = "aishell-dsh"
     binary = "aishell"
+    # Issue #3424：[P0a A3] 统一 _stream_acp 之后，executor 靠本钩子判定是否把 env_extra 里
+    # 命中 dsh 清洗正则的键分离出去走任务级 env 文件通道——只有 dsh 框架（其 bash 工具
+    # spawn 时 scrubbedParentEnv()）需要；其它 ACP 引擎保留「原样进 env」的既有语义。
     prompt_via_stdin = False
 
     task_env_file_channel = True
 
+    # [P0a A3] 本机路径 ACP 能力钩子：executor.stream_agent 按 callable(acp_backend)
+    # 分派统一 _stream_acp（不再按引擎名）。本 backend 自身就是 ACP 后端 → 返回 self。
     def acp_backend(self):
         return self
 
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:
+        # ACP 模式不用 CLI 参数传 prompt；保留接口以兼容 AgentRuntime 契约
+        # （chat 生产路径会取 backend.build_args 组命令，同 src/runtime/hwcloud.py 先例）。
         return ["acp"]
 
     def prepare_env(self, env: dict, cwd: str = "",
@@ -54,6 +65,7 @@ class AishellDshACPBackend:
                             "(fallback to env)", cwd, _texc)
                 env.update(task_env)
 
+        # ② 会话凭据通道（既有逻辑，行为不变）
         sess_tok = env.get("GRAPE_SESSION_TOKEN", "")
         if not sess_tok:
             return None
@@ -66,6 +78,13 @@ class AishellDshACPBackend:
                 fd = os.open(auth_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w") as _f:
                     _f.write(sess_tok)
+                # 仓库级忽略（.git/info/exclude），不动工作区跟踪文件。用 git-path
+                # （兼容 linked worktree：返回 per-worktree 的 exclude 路径，
+                # rev-parse --git-dir 会返回主 .git/worktrees/<wt>，主仓 info/exclude
+                # 不作用于该 worktree 的 status——QA 架构守护 C-2 实证）；通配模式
+                # 一行覆盖所有任务（旧实现写唯一文件名，每任务一行长期累积）。
+                # 失败必须留痕（register_git_exclude 内 log.warning）：「exclude 没写成功」
+                # 在 token 残留泄漏链路上不可静默。
                 from src.domains.runtime.engine.task_env_file import register_git_exclude
                 register_git_exclude(cwd, [".grape-sess-*.tok"])
             else:
@@ -99,11 +118,14 @@ class AishellDshACPBackend:
         agent_label: str = "",
     ) -> Generator:
         label = f"{agent_label} " if agent_label else ""
+        # CLI 定位统一走 find_cli（PATH 优先 + ~/.local/bin 兜底）——pip --user
+        # 安装的 aishell 在 systemd 服务的精简 PATH 里不可见，纯 which 会漏（远端 Worker E2E 实证）
         from src.domains.runtime.engine.os_adapter import find_cli as _find_cli
 
         agent_cmd = _find_cli(self.binary) or shutil.which(self.binary + ".cmd")
         if not agent_cmd:
             log.error(f"{label}aishell-dsh ACP CLI not found in PATH")
+            # 失败信息指名引擎（反向冒烟断言：绝不静默回退到旧 hwcloud）
             yield ("done", {
                 "exit_code": -1, "text": "", "oc_session_id": session_id,
                 "errors": ["aishell-dsh engine not available: aishell CLI not found in PATH"],
@@ -208,6 +230,11 @@ class AishellDshACPBackend:
             prompt_done.set(),
         )
 
+        # reader 线程。POSIX：select 非阻塞方案（同 hwcloud_acp，readline 会阻塞
+        # 半行数据——单线程轮询场景的问题）；**Windows：select 只支持 socket，对
+        # 管道 fd 直接抛 WinError 10038「非套接字」（2026-11-07 真任务实证，reader
+        # 一起跑即死、事件全丢）——改用专用阻塞 readline 线程（行及时投递，EOF
+        # 返回 b""，agent.py 探活同方案已真机验证）。
         import sys as _sys
         _is_win = _sys.platform == "win32"
         import select as _select
@@ -297,11 +324,21 @@ class AishellDshACPBackend:
             yield ("step_start", "Step 1 started (session: ACP)")
             new_session_id = ""
             if session_id:
+                # 二期 resume chat：跨进程 session/resume 续接上下文（configOptions
+                # 随会话持久，设计实测保留）。判据（QA #1230 I-5 统一口径）：无 err 即
+                # 命中——resume 响应形态 {configOptions:[...]} 不含 sessionId 字段，
+                # 不能比对返回 id；引擎对不可续接状态（如会话仍 active）会返回
+                # -32602 错误而非静默空回，err 时回退 session/new 自愈（丢一轮上下文
+                # 但任务不断）。
                 result, err = client.request("session/resume", {
                     "sessionId": session_id,
                     "cwd": cwd if cwd else ".",
                 }, timeout=100)
                 if not err:
+                    # resume 响应形态（实测 + 设计记录「resume 形状」）：{'configOptions': [...]}
+                    # ——不带 sessionId 字段；无 err 即命中（引擎对不存在的会话会报
+                    # -32602「session is already active」/错误码，静默空 id ≠ miss）。
+                    # sessionId 即请求值；configOptions 随会话持久（模型路由跳过重设）。
                     new_session_id = session_id
                     log.info(f"{label}aishell-dsh ACP session resumed: {new_session_id[:24]}...")
                 else:
@@ -318,6 +355,9 @@ class AishellDshACPBackend:
                 new_session_id = _extract_session_id(result) or ""
                 log.info(f"{label}aishell-dsh ACP session: {new_session_id[:24]}...")
 
+            # ── 3. 模型路由（踩坑①/②：默认 trial 无凭据必失败；value 从 options
+            #    原样取，自拼报 -32602）。resume 命中时跳过——模型选择随会话持久
+            #    （二期实测 configOptions 保留），每轮续聊重置反而抹掉用户改的配置 ──
             _resumed = bool(session_id) and new_session_id == session_id
             model_value = "" if _resumed else (
                 (env or {}).get("AISHELL_DSH_MODEL") or _select_model_option(result))
@@ -352,6 +392,7 @@ class AishellDshACPBackend:
 
             threading.Thread(target=_send_prompt, daemon=True).start()
 
+            # ── 5. 内循环（分级超时同 hwcloud_acp）──
             _last_activity = time.time()
             _global_start = time.time()
             _silent_src = (env or {}).get("RUNTIME_TOOL_SILENT_TIMEOUT") or \
@@ -429,7 +470,16 @@ class AishellDshACPBackend:
                         yield (et, data)
                     event_queue.clear()
 
+            # 二期 resume chat：优雅 session/close —— 必须在 proc.stdin.close()/wait/
+            # terminate 之前发出（QA #1230 C2：后置位 = 请求写不进已关闭的 stdin，死
+            # 代码；且 _ACPSimpleClient.request 以返回 err 而非异常报告失败——
+            # try/except 永不触发，失败零观测）。best-effort：close 失败不影响任务
+            # 结果（会话文件自持久，resume miss 自愈回退 session/new）。
             if new_session_id:
+                # timeout=15：收尾路径同步阻塞上限——session/new 预算 100s 的约 1/7，
+                # 取 ACP 握手类请求（非对话轮）量级：实测 close 正常 <1s，15s 仅兜底
+                # 引擎 flush 慢/冷盘；超时只损失优雅关闭（best-effort 已声明，会话
+                # 文件自持久，resume miss 自愈回退 session/new），不阻塞任务收尾更久
                 _cres, _cerr = client.request("session/close", {"sessionId": new_session_id}, timeout=15)
                 if _cerr:
                     log.warning(f"{label}aishell-dsh ACP session/close best-effort failed: {_cerr}")
@@ -490,6 +540,7 @@ class AishellDshACPBackend:
                 pass
             if proc.poll() is None:
                 _safe_terminate(proc, f"{label}aishell-dsh ACP")
+            # 会话文件不清理：~/.aishell/sessions 自持久（二期 token 解析数据源）
             _res.dispose(kill_procs=False)
 
 
@@ -562,6 +613,9 @@ class _AishellACPClient(_ACPSimpleClient):
                 return
 
         if update_type_norm == "usage_update":
+            # 二期消费：{used,size} 为上下文占用（非计费）——发 usage 事件进任务
+            # 实时流（前端 events.js 对未知 type 有默认渲染 + 📊 icon），账本类
+            # token 计量仍走 session.v4.jsonl.zstd 解析轨（usage_collect），两不混淆。
             _u = update.get("used")
             _z = update.get("size")
             if _u is None or _z is None:
@@ -591,6 +645,9 @@ class _AishellACPClient(_ACPSimpleClient):
             raw_input = update.get("rawInput") or update.get("input") or {}
             tool_name = _tool_name_from_title(title) or name
             if tool_name:
+                # issue #3819：记住 toolCallId → 工具名，供后续 tool_call_update
+                #（失败/超时场景常只带 toolCallId + status）按 id 取名归因；
+                # 补齐此前缺失的 toolCallId 采集，tool_use 事件带 tool_call_id。
                 self._tool_name_cache.remember(tool_call_id, tool_name)
                 self.on_message("tool_use", {"tool": tool_name, "input": raw_input,
                                              "tool_call_id": tool_call_id})
@@ -600,9 +657,13 @@ class _AishellACPClient(_ACPSimpleClient):
             tool_call_id = update.get("toolCallId", "")
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
+            # issue #3819：取名优先级 缓存 → title 解析 → toolCallId 前缀 → title 原文
+            # → unknown，空名恒回落 unknown，杜绝 "Tool  failed" 双空格。
             tool_name = resolve_tool_name(
                 self._tool_name_cache.lookup(tool_call_id), title, tool_call_id)
             if status in ("completed", "failed"):
+                # Issue #5377：edit-approval 仅发 tool_call_update、无前置 tool_call，
+                # 按 toolCallId 幂等补齐 tool_use，形成完整 use/finish 事件对。
                 if (tool_call_id and tool_call_id not in self._tool_use_ids
                         and tool_name_from_call_id(tool_call_id)):
                     self.on_message("tool_use", {
@@ -612,6 +673,7 @@ class _AishellACPClient(_ACPSimpleClient):
                         "tool_call_id": tool_call_id,
                     })
                     self._tool_use_ids.add(tool_call_id)
+                # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
                 if tool_name != UNKNOWN_TOOL:
                     self._tool_name_cache.remember(tool_call_id, tool_name)
                 self.on_message("tool_finish", {

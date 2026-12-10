@@ -93,6 +93,7 @@ def _candidate_tiers(context: str) -> dict[str, list[str]]:
         tail = lowered[m.end():m.end() + 12]
         if any(tail.lstrip().startswith(w) for w in _DIRECTIVE_WORDS):
             _add("directive", token)
+        # 弱候选只在首句句首出现时兜底，避免正文顺带提及（如「沿用 xxx」）被误当点名。
         if ("-" in token or "_" in token) and head_lstripped.startswith(token):
             _add("weak", token)
     return tiers
@@ -153,6 +154,8 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
                 named, 0, repo_key=repo_key, allow_user=False)
         except Exception:
             res = {}
+        # 本仓解析不到（如跨仓同名 repo 技能在活跃名集合里被误判）→ 不下发，
+        # 回落调用方既有绑定，避免 context_named 指向本仓不存在的技能物化失败。
         if not int((res or {}).get("skill_id") or 0):
             return empty
         return {

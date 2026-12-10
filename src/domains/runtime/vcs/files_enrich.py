@@ -35,12 +35,18 @@ def fetch_files_via_api(source: str, payload: dict, repo_key: str, token: str,
     if not owner or not repo:
         return []
 
+    # Issue #3375：调用方已知 PR 号时优先使用，避免 payload 形态差异导致解析失败。
     from src.kernel.pr_scope import normalize_pr_number
     pr_num = normalize_pr_number(pr_number) or _pr_number(payload)
     if pr_num:
+        # Issue #6031：委派 #6022 唯一实现——三形态（GitHub 顶层数组 / GitCode
+        # ``{files}`` / GitLab ``{changes}``）识别与翻页同源，本模块不另起一套。
         from src.api.git_repo_api import _pull_files_fetch_all
         files, _hint, complete = _pull_files_fetch_all(owner, repo, pr_num, p, token)
         if not complete:
+            # Issue #6031 复审（坏味道 CS3-01）：不完整（页数封顶 / 上游截断 / 形态未知）
+            # 时 payload.files 会少算且以前完全无信号——与 merge_gate 留下同口径告警，
+            # 不再只有闸门一侧可见。
             log.warning(f"files_enrich: pull files incomplete {repo_key}#{pr_num} "
                         f"files={len(files)}（页数封顶/上游截断/形态未知）；事件变更文件可能少算")
         return files

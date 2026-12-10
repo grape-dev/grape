@@ -5,6 +5,8 @@ from src.kernel.config import log
 
 STATE_ROOT = "/var/lib/grape/pull-worker"
 WORKERS_SUBDIR = "workers"
+# 身份键统一 credential_uid（uuid）；whoami 响应里的 credential_id（runtime_credentials
+# 库内整型主键）无任何消费方，不落盘——落盘即 id 持久化形态（D18），删字段不加豁免。
 _CACHE_FIELDS = ("name", "cred_type", "platform", "scope", "credential_uid")
 
 

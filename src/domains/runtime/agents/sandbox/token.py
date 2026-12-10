@@ -54,6 +54,8 @@ class TokenManager:
             if not row:
                 raise TokenError("Invalid proxy token")
             task_id, backend_name, expires_at = row[0], row[1], row[2]
+            # 过期校验
+            # P0-9 修复：NULL expires_at 视为过期（不再跳过）
             if not expires_at:
                 raise TokenExpiredError("Proxy token has no expiry (invalid)")
             try:
@@ -80,6 +82,8 @@ class TokenManager:
             raise
 
 
+# 全局实例——main.py 构造后注入 app.state。
+# 向后兼容：模块级函数保留，内部委托全局 _token_manager。
 _token_manager = TokenManager()
 
 

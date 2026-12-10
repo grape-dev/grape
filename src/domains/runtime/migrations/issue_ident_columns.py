@@ -16,6 +16,8 @@ ISSUE_COLS: Tuple[str, ...] = ("issue_number", "parent_issue_number")
 CHAT_COLS: Tuple[str, ...] = ("issue_number",)
 UNIQUE_INDEX = "idx_tasks_repo_issue"
 UNIQUE_COLS: Tuple[str, ...] = ("repo_key", "issue_number")
+#: 选 VARCHAR(191) 而非 TEXT：两列都在索引内，TEXT 无前缀长度不能直接做索引键
+#: （MODIFY 报 1170），191 也是 utf8mb4 下不带前缀长度的安全上限。
 VARCHAR_LEN = 191
 MYSQL_INT_TYPES = ("int", "bigint", "smallint", "tinyint", "mediumint")
 MYSQL_TEXT_TYPES = ("text", "tinytext", "mediumtext", "longtext")
@@ -134,6 +136,10 @@ class IssueIdentColumnsMigration:
         cursor.execute(
             f"SELECT id, issue_number FROM {ISSUE_TABLE} WHERE issue_number = '0'")
         rows = cursor.fetchall()
+        # 审计：0 号行在迁移前可能是「INT 列把真实 ident 截断成 0」的根因数据。
+        # 唯一索引 (repo_key, issue_number) 要求同仓 0 号行互不相同，**不改名建不起
+        # 索引**（1062 被历史 log.warning 吞掉 → 索引静默缺失），所以保留改写，
+        # 但把受影响的 id 全量留痕 + 给出回溯 SQL，供人工确认根因后还原。
         if rows:
             ids = [str(r[0]) for r in rows]
             log.warning(json.dumps({
@@ -168,6 +174,8 @@ class IssueIdentColumnsMigration:
                     if self._widen_column(cursor, schema, table, qual, col):
                         widened.append(f"{table}.{col}")
                 except Exception as e:  # noqa: BLE001
+                    # 1071 = 单索引字节上限：只有当该列所在唯一索引真的装不下时才腾字节。
+                    # 单库拓扑里 SHA 参与的是 (191) 前缀键、合计仍在 3072B 内，不必重建表。
                     if "1071" not in str(e) or table != ISSUE_TABLE:
                         raise
                     if not self._narrow_sha_member_to_make_room(cursor, schema, table, qual):
@@ -239,6 +247,8 @@ class IssueIdentColumnsMigration:
             return False
         suffix = " NOT NULL" if (row[0] or "").upper() == "NO" else ""
         suffix += self._default_clause(row[1] if len(row) > 1 else None)
+        # 为什么不能写 ALGORITHM=INPLACE, LOCK=NONE（评审建议过一次，实测不可行）：
+        # 期间允许并发读、写要等」这件事摆在字面上，避免运维误以为是瞬时 DDL。
         cursor.execute(
             f"ALTER TABLE {qual} MODIFY `{col}` VARCHAR({VARCHAR_LEN}){suffix}, "
             f"ALGORITHM=COPY, LOCK=SHARED")

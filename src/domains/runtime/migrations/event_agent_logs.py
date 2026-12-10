@@ -11,15 +11,24 @@ TABLE = "grape_t_event_agent_logs"
 BACKUP_TABLE = "grape_t_event_agent_logs_backup"
 SOURCE_TABLE = "events"
 
+#: append-only 表的硬上限（与 event_store.append_event_agent_logs 同口径）
 MAX_ROWS = 500
 MAX_BYTES = 262_144
 MAX_ENTRY_BYTES = 8 * 1024
 
+#: 备份表保留窗口（A7 五源）：主表按事件窗口裁剪（500 行 / 256KB），备份表若不裁
+#: 会随 events 行数单调增长。这里按「最近 N 个事件」保留原文快照——N=2000 与
+#: events 日均写入同量级，够覆盖「事故当天回查原文」；env 可调
+#: `GRAPE_EVENT_AGENT_LOGS_BACKUP_KEEP_EVENTS`。单条备份 ≈8KB 上限 → 2000 条 ≈16MB。
+#: 实际单日事件量与回查窗口未实测 → <undecided: events 日增量与备份表实际占用实测>。
 BACKUP_KEEP_EVENTS = int(os.environ.get("GRAPE_EVENT_AGENT_LOGS_BACKUP_KEEP_EVENTS", "2000"))
 
 MIGRATION_VERSION = "202611250016"
 MIGRATION_NAME = "issue4366-event-agent-logs-append-only"
 
+#: 本次迁移开始时的 events.seq 水位（QA Critical-1）。
+#: post_check 只校验 seq <= 水位的存量行；水位之后新写入旧列的终态/直连路径
+#: 属「迁移后写」，不影响盖章，避免 post_check 永不收敛并反复把新标注清空。
 _MIGRATION_CUTOFF: int | None = None
 
 
@@ -51,6 +60,7 @@ def _serialize_entry(entry: Any) -> tuple[str, int]:
     truncated = 0
     if len(raw.encode("utf-8")) > MAX_ENTRY_BYTES:
         cut = raw.encode("utf-8")[:MAX_ENTRY_BYTES]
+        # 避免截断在多字节字符中间：逐字节回退到可解码位置
         while True:
             try:
                 raw = cut.decode("utf-8")
@@ -77,6 +87,7 @@ def _split_logs(prev_index: int, agent_logs_raw: str) -> list[tuple]:
         idx += 1
         ts = entry.get("ts") or ""
         rows.append((idx, str(entry.get("type") or "log")[:64], str(ts)[:64], raw, truncated))
+    # 先到为准：仅保留最近 MAX_ROWS 条；字节上限从最新往回累计
     rows = rows[-MAX_ROWS:]
     kept: list[tuple] = []
     total = 0
@@ -121,6 +132,7 @@ def _trim_window(c, event_seq: int) -> None:
         c.execute(
             f"DELETE FROM {TABLE} WHERE event_seq=? AND idx <= ?",
             (event_seq, max_idx - MAX_ROWS))
+    # 字节窗口：从旧到新累计，超出则删最旧
     rows = c.execute(
         f"SELECT idx, LENGTH(data) FROM {TABLE} WHERE event_seq=? ORDER BY idx ASC",
         (event_seq,)).fetchall()
@@ -185,6 +197,7 @@ def migrate_event_agent_logs(conn: Any = None) -> dict:
         stats["skipped"] = True
         return stats
 
+    # Critical-1：进入清理前抓取 seq 水位并留档，post_check 只按它判定存量收敛。
     _MIGRATION_CUTOFF = _current_cutoff(active)
     stats["cutoff"] = _MIGRATION_CUTOFF
 
@@ -210,6 +223,7 @@ def migrate_event_agent_logs(conn: Any = None) -> dict:
                 last_seq = seq
                 processed += 1
                 entries = _split_logs(0, raw)
+                # 快照原文（幂等：已备份的行不覆盖）
                 c.execute(
                     f"INSERT OR IGNORE INTO {BACKUP_TABLE} (event_seq, agent_logs, created_at) "
                     "VALUES (?,?,?)",

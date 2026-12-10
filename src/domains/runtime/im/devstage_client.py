@@ -22,16 +22,23 @@ def _resolve_base_url():
 class DevStageError(Exception):
     def __init__(self, code: str, msg: str, not_found: bool = False):
         self.code = code
+        # Issue #513/#413: 「资源不存在」分类标志——路由层据此映射 404 统一包络，
+        # 其余（网络/解析/白名单外错误码）视为上游真实故障，维持 502。
+        # 带默认值，存量两参构造不受影响。
         self.not_found = not_found
         super().__init__(f"[{code}] {msg}")
 
 
+# 「资源不存在」上游错误码白名单（最小集，仅收录实测明确的特征码）：
+# HD.97420111 —— 删除/操作不存在的 DevStage 环境时上游返回（parameter invalid）。
+# 宁可保守 502 也不误报 404：白名单未命中一律 not_found=False。
 _NOT_FOUND_ERROR_CODES = frozenset({"HD.97420111"})
 
 
 def _is_not_found_error(error_code: str, error_msg: str) -> bool:
     if error_code in _NOT_FOUND_ERROR_CODES:
         return True
+    # 兜底特征：华为云 param 校验类错误码 + 明确的 not exist 文案
     msg = (error_msg or "").lower()
     if error_code.startswith("HD.9742") and ("not exist" in msg or "not found" in msg):
         return True
@@ -115,6 +122,8 @@ def _request(method, path, ak, sk, body=None):
     return raw.get("result") or {}
 
 
+# 注意：v1 status=9 是"已停止"，新规范无"已停止"状态，映射到 cde.0000（等待中）以便显示开机按钮
+# v1 status=10 是"异常"，映射到 cde.1001
 
 _V1_STATUS_MAP = {
     0: "cde.0000",
@@ -139,15 +148,19 @@ _DEVENV_TO_CDE = {
 
 def _normalize_status(env):
     st = env.get("status", "")
+    # devenv.* 异常码优先查映射表
     if st in _DEVENV_TO_CDE:
         st = _DEVENV_TO_CDE[st]
         env["status"] = st
     elif st.startswith("devenv."):
         st = "cde." + st[len("devenv."):]
         env["status"] = st
+    # v1 数字状态交叉校验：仅当 v2 返回异常码(devenv.*)时才用 v1 修正
+    # v1 status=9 是"已停止"，映射到 cde.0000（等待中）以显示开机按钮
     v1_st = env.get("_v1_status")
     if v1_st is not None and v1_st in _V1_STATUS_MAP:
         v1_mapped = _V1_STATUS_MAP[v1_st]
+        # v1 status=9(已停止) 时强制覆盖——v2 返回 devenv.0001 是错误码
         if v1_st == 9:
             env["status"] = v1_mapped
         elif st.startswith("cde.1"):

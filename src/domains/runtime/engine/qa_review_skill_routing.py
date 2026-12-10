@@ -27,6 +27,9 @@ REASON_ROUTED = "routed_to_generic"
 _TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
 _FALSE_VALUES = frozenset({"false", "0", "no", "off"})
 
+#: A2A ``context`` 文本里的 ``platform_skill=true/false`` 声明（Issue #6104 复审）：
+#: A2A 落库 payload 只透传白名单键，显式声明常只出现在自然语言 context，
+#: 故在纯函数信号提取层兜底解析，避免 A2A 触发路径恒判 unknown。
 _CONTEXT_PLATFORM_SKILL_RE = re.compile(
     r"platform_skill\s*[=:]\s*[\"']?(true|false|1|0|yes|no|on|off)\b",
     re.IGNORECASE)

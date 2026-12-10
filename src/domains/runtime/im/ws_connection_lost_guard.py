@@ -7,6 +7,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+# 包装函数标记：install() 幂等判定依据（重复 install 不会叠包装）
 _GUARD_MARKER = "__grape_ws_connection_lost_guard__"
 
 _installed = False
@@ -18,6 +19,7 @@ def _safe_connection_lost(self, exc: Exception | None) -> None:
         assert _original is not None
         return _original(self, exc)
 
+    # ---- 未 connection_made 的降级清理（逐项 best-effort，单点失败不扩散） ----
     try:
         self.protocol.receive_eof()
     except Exception:  # pragma: no cover - 协议对象残缺时仅记录

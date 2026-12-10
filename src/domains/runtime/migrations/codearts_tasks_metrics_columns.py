@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 TABLE = "runtime_credentials"
+#: (列名, 列定义) —— 与写侧 UPDATE（routes/runtime.py 心跳）/
+#: 读侧 SELECT（runtime public ``runtime_credentials_codearts_tasks_rows``）一一对应。
 COLUMNS = (
     ("codearts_tasks_residual_dirs", "INT DEFAULT 0"),
     ("codearts_tasks_residual_bytes", "DOUBLE DEFAULT 0"),
@@ -21,6 +23,7 @@ def add_codearts_tasks_metrics_columns(conn=None) -> None:
         conn = db
     with db_lock:
         c = conn.cursor()
+        # 三库边界：表不在本库 / 在本库是只读视图 → 跳过不盖章，由 runtime 库收敛。
         if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
             raise ds._NonOwnerObject(
                 f"{TABLE} 不在本库或是视图（非 owner 域），"

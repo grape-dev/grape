@@ -41,6 +41,9 @@ class GitHubDialect(WebhookDialect):
         "pull_request": PR_OPENED,
         "pull_request_review": PR_REVIEW,
         "note": ISSUE_COMMENT,
+        # S70：gitee 原生头值形态（官方文档：'Push Hook'/'Note Hook'/
+        # 'Issue Hook'/'Merge Request Hook'/'Tag Push Hook'/'Release Hook'）
+        # ——规范化（去 ' Hook' 后缀 + 空格转下划线）后落既有键 + 补齐映射。
         "merge_request": PR_OPENED,
         "tag_push": "tag_push",
         "release": "release",
@@ -124,6 +127,7 @@ class GitHubDialect(WebhookDialect):
             if _hmac.compare_digest(tok, secret or "\x00"):
                 return True, ""
             return False, "signature mismatch"
+        # Gitee 实测：X-Gitee-Signature 头 = secret 明文（token_compare 语义）
         sig = _h.get("x-gitee-signature") or ""
         if sig:
             if _hmac.compare_digest(sig, secret or "\x00"):
@@ -164,6 +168,9 @@ class GitLabDialect(WebhookDialect):
             obj = payload.get("object_attributes") or {}
             return PR_COMMENT if str(obj.get("noteable_type", "")) == "MergeRequest" else ISSUE_COMMENT
         if object_kind == "merge_request":
+            # Issue #5302：state == "merged" 是**状态**而非动作，已合并 MR 上的
+            # update/approved/labeled 等动作都会带上它；只在动作缺失（部分平台不发
+            # action）时用状态兜底，避免后续动作被误归为 PR_MERGED。
             if action == "merge" or (not action and
                                      (payload.get("object_attributes") or {}).get("state") == "merged"):
                 return PR_MERGED
@@ -181,6 +188,9 @@ class GitLabDialect(WebhookDialect):
         kind = str(payload.get("object_kind", ""))
         obj = payload.get("object_attributes") or {}
         action = str(obj.get("action", "")).lower()
+        # D32/S52：event_map_overrides 生效（原死参数）——卡可把平台私有
+        # kind 映射到 canonical 类型（与 GitHub 系方言的 overrides 语义一致，
+        # 命中即优先于内置映射；未命中走内置）
         evt = ""
         if event_map_overrides and kind in event_map_overrides:
             evt = str(event_map_overrides[kind])

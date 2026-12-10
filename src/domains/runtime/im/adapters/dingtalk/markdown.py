@@ -63,6 +63,7 @@ def split_markdown(text: str, limit: int = DINGTALK_MARKDOWN_LIMIT) -> list[str]
         return result
 
     chunks = _balance(_chunk_by_bytes(text, limit))
+    # 围栏续接开销可能让块超限：超限块二次切分再平衡（有限轮次收敛）
     for _ in range(8):
         oversized = [c for c in chunks if _byte_len(c) > limit]
         if not oversized:

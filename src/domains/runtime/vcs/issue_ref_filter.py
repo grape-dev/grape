@@ -1,5 +1,6 @@
 import re
 
+# fenced code block：``` 开闭围栏（含 ~~~ 围栏），跨行
 _FENCED_RE = re.compile(r"(?:```|~~~).*?(?:```|~~~)", re.DOTALL)
 _INLINE_RE = re.compile(r"`+[^`\n]*`+")
 _QUOTE_RE = re.compile(r"^\s*>.*$", re.MULTILINE)

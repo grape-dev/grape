@@ -9,6 +9,7 @@ UpstreamAPIError = _mgmt_pub.UpstreamAPIError
 
 API_BASE = "https://gitlab.com/api/v4"
 
+# 网关子路径 → GitLab 原生路径（_vcs_url 消费）
 PATH_MAP = {"/pulls": "/merge_requests"}
 
 
@@ -74,6 +75,8 @@ _RULES = {
         "body": "description",
         "related_issue_nums": {"native": None, "transform": _drop},
         "auto_close_issues": {"native": None, "transform": _drop},
+        # GitLab 建 MR 无 prune_source_branch；其等价能力是 MR 级 remove_source_branch
+        # （本改动暂不映射，先丢弃避免脏字段）。
         "prune_source_branch": {"native": None, "transform": _drop},
     },
 }
@@ -86,6 +89,7 @@ def translate(resource: str, op: str, neutral: dict, ctx: dict) -> dict:
 def query_state(state: str) -> str:
     return _QUERY_STATE.get(state, state)
 
+# PR/MR 网页路径段（前端 PR 详情链接与 QA 门禁链接共用；能力位驱动，业务侧零平台判断）。
 PR_WEB_PATH = "merge_requests"
 
 
@@ -96,6 +100,9 @@ PR_COMMENT_FLAT_PATH = False
 ISSUE_COMMENT_FLAT_PATH = False
 
 
+# ── 子路径重写（PATH_MAP 只映首段：/pulls→/merge_requests；尾段方言差异在此收口）──
+# GitLab 的评论是 notes、MR 变更是 changes；不映会 404（A 链 VcsApiClient 已按 dialect
+# 派生，透传面此前没有，导致"同一平台一处通一处不通"）。
 import re as _re2
 
 _PATH_REWRITES = (
@@ -113,6 +120,7 @@ def rewrite_path(subpath: str) -> str:
             return rx.sub(repl, subpath)
     return subpath
 
+# Issue #3580/P4：GitLab 实例（含自建）托管全流程已接入（webhook_dialect=gitlab_v4）。
 HOSTING_FULL_FLOW = True
 
 
@@ -127,6 +135,7 @@ def _project_base(api_base: str, owner: str, repo: str) -> str:
 
 
 def tree_url(api_base, owner, repo, ref, recursive=False, page=1, per_page=_PER_PAGE) -> str:
+    # Issue #3580 实测：GitLab 不接受 ref=HEAD（404）——空 ref 由网关先解析默认分支
     params = {"ref": ref or "HEAD", "per_page": str(per_page), "page": str(page)}
     if recursive:
         params["recursive"] = "true"
@@ -183,6 +192,7 @@ def normalize_file(data, path: str = "") -> dict:
     }
 
 
+#: 变更类型布尔位 → 网关 status（顺序即优先级，与 git 语义对齐：新增/删除/重命名）
 
 _PULL_FILE_STATUS_FLAGS = (
     ("new_file", "added"),

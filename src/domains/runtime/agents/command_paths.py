@@ -100,6 +100,9 @@ def _heredoc_blocks(text: str):
         if nl == -1:
             idx += 1
             continue
+        # 同一命令行的多个 heredoc（`cat <<A <<B`）：正文按 opener 出现顺序
+        # 依次排布，须顺序消费，不能用同一 body_start 各自找结束行（否则正文
+        # 内恰好等于后续定界符的行会提前收尾，漏掩真正的正文）。
         line_openers: list[re.Match] = []
         j = idx
         while j < len(matches) and matches[j].start() < nl:
@@ -173,6 +176,8 @@ def mask_python_c_literals(command: str) -> str:
             continue
         j = _quoted_span_end(result, i)
         if j == -1:
+            # 未闭合：保守不剥离
+        # 内容 [i+1, j) 替换为空白，保留引号对
             continue
         result = _mask_range(result, i + 1, j, keep_newlines=False)
     return result
@@ -253,14 +258,22 @@ def extract_write_targets(command: str) -> list[str]:
     return targets
 
 
+# 下游若对整条命令做路径/长驻进程关键字扫描，会把正文误判为命令/进程。
+# 这里提供唯一实现区分两者：写文件型调用只保留命令主体、目标路径与重定向。
+#: sed 默认是读操作（仅 `sed -i` 写文件，但已有重定向/写词覆盖），不在此列。
 
 _FILE_WRITE_WORDS = frozenset({"tee", "dd", "cp", "mv", "install"})
+#: 会把「引号数据」写入目标（或打印）的命令：其引号段不参与进程/路径扫描。
 _DATA_ARG_WORDS = frozenset({"echo", "printf", "cat", "tee", "sed"})
 _HEREDOC_DATA_WORDS = frozenset({"cat", "tee", "dd"})
+#: 解释器命令：`bash <<EOF` / `cat <<EOF | bash` 的正文是被执行的脚本，
+#: 属于真实命令，必须保留参与长驻进程扫描，不得当作写入数据掩码。
 _INTERPRETER_WORDS = frozenset({
     "sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh",
     "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua", "rscript",
 })
+#: 数据型 CLI 参数（`--json '...'` 等）：其引号值是数据（反馈/评论正文），
+#: 不是被执行命令，不参与长驻进程关键字扫描。
 _CLI_DATA_FLAGS = (
     "--json", "--body", "--message", "--description", "--title",
     "--content", "--comment", "--notes", "--text",
@@ -343,6 +356,7 @@ def _heredoc_should_mask(text: str, opener_pos: int) -> bool:
     consumer = _first_command_word(line[spans[idx][0]:spans[idx][1]])
     if _is_interpreter_word(consumer):
         return False
+    # 管道下游任一环节是解释器 → 正文经管道被执行，保留。
     k = idx
     while k + 1 < len(spans) and spans[k][2] == "|":
         k += 1
@@ -429,9 +443,11 @@ def _mask_data_literals_in_segment(segment: str) -> str:
         if ch in "'\"":
             end = _quoted_span_end(segment, i)
             if end == -1:
+                # 未闭合引号：保守保留（不误删命令语义）。
                 out.append(segment[i:])
                 break
             if _is_heredoc_delimiter_quote(segment, i):
+                # heredoc 定界符是命令语法，不属于被写入正文，保留原样。
                 out.append(segment[i:end + 1])
                 i = end + 1
                 continue

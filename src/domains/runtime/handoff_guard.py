@@ -10,6 +10,7 @@ from src.kernel.issue_ident import (
     normalize_issue_ident,
 )
 
+# 交接三出口（顺序即引导语里的推荐顺序）
 HANDOFF_EXIT_A2A = "a2a"
 HANDOFF_EXIT_PENDING_REVIEW = "pending_review"
 HANDOFF_EXIT_AWAITING_INPUT = "awaiting_input"
@@ -19,18 +20,23 @@ HANDOFF_EXITS = (
     HANDOFF_EXIT_AWAITING_INPUT,
 )
 
+# 交棒类事件（a2a_event 含排队态；cross_scene_handoff 是跨场景交办审计事件）
 _HANDOFF_EVENT_TYPES = ("a2a_event", "cross_scene_handoff")
 
+# issue.status 里代表「等用户」的两个暂停态（不是停滞，直接算交接完成）
 _WAITING_STATUSES = (HANDOFF_EXIT_PENDING_REVIEW, HANDOFF_EXIT_AWAITING_INPUT)
 
 STATUS_NOT_REQUIRED = "not_required"
 STATUS_OK = "ok"
 STATUS_MISSING = "missing"
 
+# 缺交接自报的「第二次」升级（写 agent_tasks.errors 结构化条目，不新增列/状态）
 HANDOFF_MISSING_CODE = "HANDOFF_MISSING"
 HANDOFF_ALERTED_CODE = "HANDOFF_ALERTED"
 HANDOFF_RESUME_CODE = "HANDOFF_RESUME"
 HANDOFF_RESUME_SKIPPED_CODE = "HANDOFF_RESUME_SKIPPED"
+# transient_retry 裁剪窗口必须保活的交接条目码（errors 只留 5 槽，计数/标记
+# 被挤出 = 续跑闸门失效；_pin_codes 经此单一事实源取值）。
 HANDOFF_CARRY_CODES = frozenset({
     HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE,
     HANDOFF_RESUME_CODE, HANDOFF_RESUME_SKIPPED_CODE,
@@ -45,6 +51,8 @@ RESUME_SKIP_REASONS = (
     "requeue_failed",
 )
 
+# transient_retry 裁剪窗口必须保活的交接条目码（errors 只留 5 槽，计数/标记
+# 被挤出 = 续跑闸门失效；_pin_codes 经此单一事实源取值）。
 HANDOFF_CARRY_CODES = frozenset({
     HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE,
     HANDOFF_RESUME_CODE, HANDOFF_RESUME_SKIPPED_CODE,
@@ -64,6 +72,7 @@ def _issue_ident(issue_id: Any) -> str:
     return ident
 
 
+# issue.status 里的内部终态（已关闭 Issue 的权威平台侧 state 另见 `_platform_issue_state`）
 _TERMINAL_STATUSES = ("completed", "cancelled", "failed", "closed")
 
 
@@ -117,6 +126,7 @@ def _obligation_of(node: dict) -> tuple[str, str]:
     handoff = (node.get("handoff") or "").strip().lower()
     nxt = (node.get("next") or "").strip()
     if handoff != "a2a":
+        # 末节点（complete）/ 历史场景未配 handoff：不要求交接
         return "", f"node_handoff_{handoff or 'none'}"
     if nxt in ("", "done"):
         return "", "node_terminal"
@@ -180,6 +190,8 @@ def _parse_dt_safe(value):
     except (TypeError, ValueError):
         return None
     if dt.tzinfo is None:
+        # naive 按存储层口径补时区（MySQL=CST / SQLite=UTC）；口径工具异常回退旧
+        # 口径（naive=UTC），保持兜底路径 fail-open。
         try:
             from src.kernel.time_utils import normalize_event_time as _norm
             _aware = datetime.fromisoformat(str(_norm(raw)))
@@ -191,6 +203,10 @@ def _parse_dt_safe(value):
     return dt
 
 
+# 兜底扫描的工作集上限：events 只有流水线段事件（a2a / cross_scene），
+# 单 issue 全生命周期的段事件数 = 场景节点数 × 轮次。对活跃场景的实测统计：
+# 节点数最大 5、均值 4.6，因此 50 相当于「单 issue 走满 10 轮流水线」仍未截断，
+# 不会把真实交棒漏在窗口外；调大只增加 Python 侧过滤的行数，不影响正确性。
 _HANDOFF_EVENT_SCAN_LIMIT = 50
 
 
@@ -284,6 +300,8 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
             return report
         status = (row[1] or "").strip()
         scene_id = (row[2] or "").strip()
+        # 平台侧 state（closed/duplicate 归并关闭）与内部终态等价短路：已终结的
+        # Issue 不存在应交接的后续，不再进入缺失/告警流程（终态短路优先于场景解析）。
         platform_state = str(row[4] if len(row) > 4 else "").strip().lower()
         if status in _TERMINAL_STATUSES:
             report["reason"] = f"issue_terminal:{status}"
@@ -312,6 +330,8 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
             return report
         report["target_agent"] = target_agent
 
+        # 组织下派 / 声明 wait_for_dispatch 的节点：下一棒由批次终态驱动，
+        # 不是 agent 该交的棒。判为无义务，避免流收尾被误判缺交接后告警。
         if _waits_for_dispatch(node):
             report["reason"] = "wait_for_dispatch"
             return report
@@ -320,6 +340,8 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
             report["status"] = STATUS_OK
             report["reason"] = "a2a_event"
             return report
+        # 双口径兜底：seq 单调是主判据；任务源 seq 缺失/异常（外部上报、历史数据）时
+        # 再用「事件创建时间晚于任务开始」判一次，避免把真交接误报成缺失。
         if _handoff_event_since(
                 repo_key, ident,
                 _parse_dt_safe(task.get("started_at") or task.get("created_at"))):
@@ -517,6 +539,12 @@ def _now_iso() -> str:
 
     return datetime.now(timezone.utc).isoformat()
 
+# ══════════════════════════════════════════════════════════════════════════
+# 缺交接续跑（R1，Issue #5425）——00948cd41 重构误删块，按 dc1179c6d 契约恢复。
+# service.py 三处调用（complete_task 守卫 / finalize_by_stream_end 守卫 + 首次
+# 续跑）从未删除；函数缺失期间 import 异常被收尾路径的宽 except 静默吞掉，
+# 「迟到收尾保护」与「首跑续跑」双双断链（PR #2871 双轨第 23 轮 Critical）。
+# ══════════════════════════════════════════════════════════════════════════
 
 def _task_row(task_id: str) -> dict:
     db, _lock = _rt()
@@ -615,6 +643,7 @@ def resume_missing_handoff(task: dict, report: dict, *, source: str = "complete"
         if not row:
             return {"started": False, "reason": "status_not_active"}
         if _has_resume_marker(task, row.get("errors")):
+            # 已发起过续跑（跨进程幂等）：不重复、不再写 SKIPPED（不是环境失败）。
             return {"started": False, "reason": "status_not_active"}
         if attempt != 1:
             return {"started": False, "reason": "status_not_active"}
@@ -632,6 +661,8 @@ def resume_missing_handoff(task: dict, report: dict, *, source: str = "complete"
 
         pointer = _issue_session_pointer(task, row)
         started_at = row.get("started_at") or ""
+        # 锁口径与 claim/requeue 一致：进程级 db_lock（RLock，requeue_task 内可重入）。
+        # 不用域 owner 锁——它与 db_lock 不是同一把，交错获取会与写路径死锁。
         from src.kernel.session_manager import db_lock as _db_lock
 
         db, _domain_lock = _rt()
@@ -671,6 +702,7 @@ def _store_resume_entry(task_id: str, entry: dict):
                    if isinstance(e, dict)]
         entries = [e for e in entries if e.get("error_code") != code]
         entries.append(entry)
+        # 保留最近 N-2 条 + 交接计数两条（计数条目丢失 = 续跑闸门失效）
         keep_codes = {HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE}
         pinned = [e for e in entries if e.get("error_code") in keep_codes]
         rest = [e for e in entries if e.get("error_code") not in keep_codes]

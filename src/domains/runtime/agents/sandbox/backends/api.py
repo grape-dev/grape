@@ -101,9 +101,11 @@ class PlatformAdapter(Protocol):
     def health_check(self, config: dict) -> tuple[bool, str]:
         ...
 
+    # --- 模板扫描（可选能力） ---
     def list_templates(self, config: dict) -> list[dict] | None:
         return None
 
+    # --- 沙箱清点（可选能力，Issue #4453 W4/W5 收割与对账用） ---
     def list_sandboxes(self, config: dict) -> list[dict] | None:
         return None
 

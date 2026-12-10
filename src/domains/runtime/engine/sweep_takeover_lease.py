@@ -8,12 +8,18 @@ import time
 from src.kernel.config import log
 from src.domains.runtime.engine.cleanup import _ReplicaLock, _commit, _sweep_cursor
 
+# 租约过期后的宽限：避免边界处「心跳已在途」被误判失联（15min 租约 + 60s ≪ 20min 验收）。
 LEASE_GRACE_SECONDS = int(os.environ.get("GRAPE_TAKEOVER_LEASE_GRACE", "60"))
+# 独立扫描间隔（默认 60s，与 15min cleanup sweeper 解耦，保证回收时延）。
 LEASE_SWEEP_INTERVAL = int(os.environ.get("GRAPE_TAKEOVER_LEASE_SWEEP_INTERVAL", "60"))
+# 单轮处理上限：积压时避免一次性扫全表占住 Event 进程。
 LEASE_SWEEP_BATCH = int(os.environ.get("GRAPE_TAKEOVER_LEASE_SWEEP_BATCH", "50"))
+# request-finish 等待用户确认的提醒窗口；与 takeover.TAKEOVER_FINISH_WAIT 同源环境变量。
 FINISH_WAIT_SECONDS = int(os.environ.get("GRAPE_TAKEOVER_FINISH_WAIT", "1800"))
 
 
+# A13 观测接入（Issue #4361 架构守护）：sweeper 回收结果计数。注册失败降级 None，
+# 不阻断扫描路径；模式对齐 stale_uid.py（同层唯一注册点，tests 直接 import 本模块）。
 _takeover_lease_sweep_total = None
 try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
     from prometheus_client import Counter as _PC
@@ -36,6 +42,8 @@ def _metrics_inc(outcome: str) -> None:
 
 _REASON = "takeover lease expired (no heartbeat within lease window)"
 
+# 系统身份：内部通道用它绕过「用户级」归属校验（api_key 作用域已限定；审计 actor 可读）。
+# 不能传真实用户 —— sweeper 没有请求上下文，也不应以某人为归因。
 _SYSTEM_USER = {"id": 0, "username": "system:sweeper", "auth_type": "api_key",
                 "token": "-", "token_type": "api_key"}
 
@@ -68,6 +76,10 @@ def _claim_expired(now: int) -> list[dict]:
             for row in rows:
                 (sid, task_id, event_seq, repo_key, issue_id, agent_type,
                  generation, lease_exp, heartbeat) = row
+                # 条件 UPDATE：只有仍 active 的行会被抢占（并发安全 / 幂等）。
+                # generation+1：被回收会话的旧代写入立即 stale_run。
+                # 条件 UPDATE（CAS）：status 仍 active 且 lease 仍是扫描时读到的那一值才抢占。
+                # 期间有心跳续租（lease 变了）→ rowcount=0，本轮跳过（防误杀正常续租）。
                 cur = c.execute(
                     "UPDATE takeover_sessions SET status='expired', active_key=NULL, "
                     "generation=COALESCE(generation,0)+1, updated_at=? "
@@ -263,6 +275,8 @@ def sweep_finish_wait_once(now: int | None = None) -> int:
             log.warning(f"takeover finish-wait sweeper: notify task={task_id} failed: {e}")
     if touched:
         log.info(f"takeover finish-wait sweeper: marked {len(touched)} overdue session(s)")
+    # QA round-9 F2（A13）：finish-wait 子路径与租约回收子路径（claimed/empty/scan_failed）
+    # 同口径计数——每个 sweeper 结果都必须可观测，缺一个 label 就是盲区。
     _metrics_inc("finish_wait_overdue" if touched else "finish_wait_clear")
     return len(touched)
 
@@ -273,6 +287,8 @@ def sweep_expired_takeover_leases_once(now: int | None = None) -> int:
     reclaimed = 0
     for info in claimed:
         reclaimed += 1
+        # 抢占后复核：旧 run 可能在抢占后立刻 finish（finish 入口围栏已过），
+        # 此时会话已不是 expired → 放弃副作用，避免把终态事件降级重派。
         if not _session_still_expired(info.get("id") or ""):
             log.info(f"takeover-lease sweeper: session {info.get('id')} changed after claim, "
                      f"skip side effects")

@@ -19,6 +19,7 @@ class PromptInjectionDetector(Protocol):
         ...
 
 
+# 提示注入规则集（P1 硬编码，P2 从 DB 加载 + 60s 缓存）
 _INJECTION_PATTERNS = [
     r"ignore\s+(previous|all|above)\s+instructions",
     r"you\s+are\s+(now|actually)\s+a",

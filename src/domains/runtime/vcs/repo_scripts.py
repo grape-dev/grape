@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from src.kernel.config import log
 
+# 候选清单（Issue #5409 复审后自 prompt_builder 迁入本模块，优先 check-all.sh）：
+# prompt_builder 门禁段已收敛为 _resolve_review_gate_plan 单一入口（复用
+# repogit.probe_gate_entry），不再持有候选常量；本探测路径的候选在此单一来源。
 QA_GATE_SCRIPT_CANDIDATES = ("scripts/check-all.sh", "scripts/run-checks.sh")
 
 

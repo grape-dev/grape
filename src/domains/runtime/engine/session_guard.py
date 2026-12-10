@@ -13,6 +13,16 @@ ENGINE_MISCONFIGURED = "ENGINE_MISCONFIGURED"
 
 SESSION_STAGE = "session/new"
 
+# ===== 默认阈值（调用期读 env，运行期可调）=====
+# 五源说明（B2）：本组阈值是 2026-11 会话熔断事故复盘的取值，域内可 env 覆盖；
+# 实测已覆盖「连续超时 → 熔断」链路（tests/runtime 的 session_guard 用例逐阈值构造），
+# 生产分布（各引擎超时率 / 恢复时长）尚未取到 → 标注为待决策，不做静默定值：
+# · STREAK=3：单次超时多为引擎冷启动抖动，两次仍可能同源；三次即稳定不可用。
+# · CIRCUIT=600s：覆盖一次引擎重启 + 探活的最坏耗时（心跳周期 15s × 多轮探测）。
+# · COOLDOWN=60s：保证重试能换到另一个引擎（本地引擎池轮转周期 < 60s）。
+# · MAX_RETRY=1：只换一次引擎；再失败按熔断处理，避免整轮任务串行拖长。
+# · MISCONFIG=3600s：配置类错误需人工重新注册，1h 内不反复撞击。
+# <undecided: 各引擎超时率与熔断后恢复时长 P50/P95 实测>
 _DEFAULT_STREAK = 3
 _DEFAULT_CIRCUIT_SECONDS = 600
 _DEFAULT_RETRY_COOLDOWN = 60
@@ -53,6 +63,7 @@ _SESSION_SIGNAL_RE = re.compile(
     r"(session/new|session/resume|session\s+failed|initialize\s+failed|"
     r"acp\s+initialize|acp\s+probe|llm\s+provider)",
     re.I)
+# 握手期（initialize）失败：引擎根本没能建立 ACP 会话 → 不可达（#416/#1487 口径）。
 _INIT_RE = re.compile(r"initialize", re.I)
 _TIMEOUT_RE = re.compile(
     r"(session/new|session/resume)[\s\S]{0,40}timeout"
@@ -144,6 +155,7 @@ def failure_payload(runtime_id, engine_name: str = "", cls: dict | None = None) 
     }
 
 
+# ===== 熔断状态（agent_runtimes.session_* / llm_provider_*）=====
 
 _SESSION_COLUMNS = (
     "session_fail_streak", "session_fail_total", "session_circuit_until",
@@ -519,6 +531,7 @@ def mark_provider_state(c, runtime_id: int, ok: bool, reason: str = "",
         log.debug(f"session_guard: mark_provider_state failed (runtime={rid}): {e}")
 
 
+# ===== 换引擎重试（fail_task 收口）=====
 
 def _append_error(task_id: str, entry: dict) -> None:
     try:
@@ -653,6 +666,7 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1) ->
         return "observed"
 
     max_retry = session_max_retry()
+    # 专用计数优先（与 #403 的 attempts 解耦）；缺列才退回历史 attempts 口径。
     used = retry_count if retry_column else attempts
     counter = "session_retry_count" if retry_column else "attempts(legacy)"
     if used >= max_retry:

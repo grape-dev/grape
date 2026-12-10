@@ -11,6 +11,7 @@ from .protocol import WechatApiError, WechatClient, as_str
 log = logging.getLogger(__name__)
 
 LOGIN_TTL = 600.0
+                        # 2s 内复用上一结果可挡住多标签页轮询放大，又不影响扫码实时性。
 STATUS_CACHE_TTL = 2.0
 MAX_REFRESH = 3
 
@@ -145,6 +146,7 @@ class WechatLoginManager:
             body.get("status") or body.get("state") or body.get("qrcode_status"))
         if as_str(body.get("redirect_host")):
             session.redirect_host = as_str(body.get("redirect_host"))
+            # `scaned_but_redirect` 后轮询必须改到 redirect_host，否则仍打旧 host
             client.with_base_url(_redirect_base_url(session.redirect_host))
         if upstream == STATUS_CONFIRMED or as_str(body.get("bot_token")):
             return self._on_confirmed(session, body)
@@ -192,6 +194,8 @@ class WechatLoginManager:
 
     def _on_confirmed(self, session: WechatLoginSession, body: dict) -> dict:
         baseurl = as_str(body.get("baseurl")) or as_str(body.get("base_url"))
+        # 诊断：只记字段名与形态（类型/长度/是否含冒号），绝不计值 —— 用于核对
+        # bot_token 到底取自回包哪个字段（线上曾出现绑进来的是 "<id>@im.bot" 截断串）。
         try:
             shapes = {}
             for _k, _v in (body or {}).items():

@@ -38,6 +38,7 @@ from .engine_strategies import SandboxContext, get_engine_plugin
 
 log = logging.getLogger(__name__)
 
+# health 缓存 TTL（秒）——健康时缓存 30s，不健康时缓存 5s（快速重试）
 _HEALTH_TTL_HEALTHY = 30
 _HEALTH_TTL_UNHEALTHY = 5
 
@@ -50,6 +51,9 @@ _NETWORK_ERRNOS = frozenset({
     errno.ENETUNREACH, errno.EHOSTDOWN, errno.ENETDOWN,
 })
 
+# 文案兜底只认带 HTTP 前缀的状态码（复审 F4）：裸三位数会把
+# 「request timed out after 500ms」误读成 500 → 归 platform_error 抬错排障方向。
+# 属性路径（status_code/http_status/code）仍按数值判定，不受此限。
 _HTTP_STATUS_RE = re.compile(r"\bHTTP[ _-]?([45]\d{2})\b", re.IGNORECASE)
 
 
@@ -74,6 +78,8 @@ def _is_network_failure(exc: BaseException) -> bool:
         if isinstance(exc, socket.gaierror):
             return True
     except ImportError as _ie:  # pragma: no cover - socket 恒可用
+        # 可选依赖兜底：只吞 ImportError 并出声（静默 except 会越过
+        # tests/silent_except_baseline.json 的 ratchet；cloud_base 为本 PR 新增文件）
         log.debug(f"network probe skipped socket import: {type(_ie).__name__}: {_ie}")
     if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
         return True
@@ -89,6 +95,8 @@ def _is_network_failure(exc: BaseException) -> bool:
         log.debug(f"network probe skipped requests import: {type(_ie).__name__}: {_ie}")
     try:
         import httpx
+        # TransportError 覆盖 ConnectError/ConnectTimeout/ReadTimeout/WriteTimeout/
+        # PoolTimeout/NetworkError 等网络层失败；HTTPStatusError 不在此族（走状态码分支）。
         if isinstance(exc, httpx.TransportError):
             return True
     except ImportError as _ie:  # pragma: no cover - httpx 可选依赖
@@ -129,6 +137,7 @@ def health_failure_reason(exc: BaseException, *, target_url: str = "") -> str:
     _module = type(exc).__module__ or ""
     if _module.split(".")[0] == "cubesandbox":
         return (f"{HEALTH_FAILURE_PLATFORM}: {_exc_name}{_at}: {_detail}")
+    # 未知异常来源——按检查侧异常落类，保证 reason 非空且不伪装成平台不可达
     return (f"{HEALTH_FAILURE_CHECKER}: {_exc_name}{_at}: {_detail}")
 
 
@@ -192,6 +201,8 @@ class CloudSandboxBase:
         self.issue_id = issue_id
         self.repo_key = repo_key
         self.provider_name = provider_name
+        # [沙箱平台列显示] provider_id 随上报传给服务端——grape_t_cloud_sandboxes.provider_id
+        # 落库后列表 JOIN 凭据名显示（跟随改名），不再依赖建箱时快照
         self.provider_id = provider_id
         self.platform = platform or provider_name
         self.user_id = user_id
@@ -236,6 +247,8 @@ class CloudSandboxBase:
         self._sandbox_id = self._do_create()
         self._report_state(state="creating")
         self._post_create_hook()
+        # 初始化沙箱（DNS 修复、安装 agent、配置凭据）——子类实现
+        # 失败时 kill 沙箱 + 标记 killed，防止泄漏
         try:
             self._init_sandbox()
         except Exception as e:
@@ -414,6 +427,8 @@ class CloudSandboxBase:
         if result:
             self._killed = True
             self._report_state(state="killed")
+            # [Issue #4453 QA-O3] kill 成功即结案账本行（探针批/任务收尾），
+            # 避免收割线程 60s 后再 connect+get_info 白查一次 404。
             _sid = self._sandbox_id or ""
             if _sid:
                 try:
@@ -424,6 +439,7 @@ class CloudSandboxBase:
                 except Exception as _le:  # noqa: BLE001 - 记账失败不影响 kill 结果
                     log.debug(f"[{self.provider_name}] ledger kill write failed: {_le}")
         else:
+            # P2-6 修复：kill 失败时显式报告 state=running，确保 idle reaper 能扫到
             self._report_state(state="running")
         return result
 
@@ -507,6 +523,7 @@ class CloudProviderBase:
             if (now - self._health_cache_time) < ttl:
                 return self._health_cache
 
+        # 缓存过期或首次——同步 ping
         try:
             healthy, reason = split_health_result(self._do_health_check())
             if healthy:
@@ -547,6 +564,7 @@ class CloudProviderBase:
 
     def kill_sandbox(self, sandbox_id: str) -> bool:
         if not hasattr(self, '_do_kill_sandbox'):
+            # 子类没实现 _do_kill_sandbox，回退到旧逻辑
             return self._legacy_kill_sandbox(sandbox_id)
         try:
             result = self._do_kill_sandbox(sandbox_id)
@@ -577,6 +595,8 @@ class ProbeEngineTimeout(RuntimeError):
 
 
 class E2BAdapterBase:
+    # 类级派生：descriptor 单源。用 __import__ 而非顶层 import 是刻意的——
+    # 是模块级求值（类体中），顶层 import 会放大时序问题；registry 为纯 JSON
 
     _PROBE_WHITELIST = tuple(
         __import__("src.domains.runtime.engine.descriptor", fromlist=["get_registry"])
@@ -599,7 +619,23 @@ class E2BAdapterBase:
                 _v = (ver or "").strip().splitlines()[0][:64] if (ver or "").strip() else ""
                 _vl = _v.lower()
                 if ec == 0 and _v and not any(m in _vl for m in _MISS_MARKS):
+                    # [ACP 深检 2026-11-06] hermes 的 ACP 依赖是可选 extra（pip install
+                    # hermes[acp]），--version 不触碰 ACP 模块——"有 hermes 无 ACP"的模板
+                    # 会带病注册，任务期才以 ImportError 炸（acp_bootstrap.py 背景注记的
+                    # 同型缺陷，本机引擎路径已修、沙箱模板探测路径此前未同步）。修复：
+                    # --version 通过后对 `hermes acp` 发真实 initialize+session/new
+                    # 握手（base64 免引号嵌套），响应含 jsonrpc 即 ACP 可用；失败/超时
+                    # 不上报（宁缺勿假，与 spec §5.6 一致）。
                     if self._box_acp_deep_check(engine):
+                        # [握手公式复刻 weekly-10 2026-11-11] 旧 echo 短管道在 v0.19.0
+                        # 原理性失效（<sandbox-host> 箱内实测三组对照）：
+                        #   ① echo(立即 EOF) → adapter 处理完 initialize 但不写 stdout(0字节)
+                        #   ② 首次 initialize 懒装 boto3 ~16s > timeout 15 → 必超时
+                        #   ③ (echo...; sleep 40) stdin 握住 → 497B 完整 jsonrpc 响应
+                        # weekly-10 三处本机探测(acp_bootstrap/local_probe/engine_probe)
+                        # 全部是 Popen+stdin 握住+逐行读——移植到 run_cmd 单发命令环境，
+                        # 用「写后握住 N 秒」管道复刻该语义：base64 解出两条请求(带换行)，
+                        # sleep 握住 stdin 越过懒装窗口，grep -c 计数含 jsonrpc 的响应行。
                         _acp_ok = False
                         try:
                             _b64 = "eyJqc29ucnBjIjogIjIuMCIsICJpZCI6IDEsICJtZXRob2QiOiAiaW5pdGlhbGl6ZSIsICJwYXJhbXMiOiB7InByb3RvY29sVmVyc2lvbiI6IDEsICJjbGllbnRJbmZvIjogeyJuYW1lIjogImdyYXBlLXByb2JlIiwgInZlcnNpb24iOiAiMS4wIn0sICJjYXBhYmlsaXRpZXMiOiB7fX19CnsianNvbnJwYyI6ICIyLjAiLCAiaWQiOiAyLCAibWV0aG9kIjogInNlc3Npb24vbmV3IiwgInBhcmFtcyI6IHt9fQo="

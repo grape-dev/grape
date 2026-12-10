@@ -42,6 +42,7 @@ class FileContentResolver:
                     stats["url_fail"] += 1
                     got_content = None
 
+            # ② content 降级
             if got_content is None and content:
                 got_content = content
 
@@ -61,6 +62,7 @@ class FileContentResolver:
                 await FileContentResolver._read_storage_async(need_storage, stats, tag)
             )
 
+        # 降级统计上报
         FileContentResolver._report_degradation(stats, client, tid, tag)
 
         return result

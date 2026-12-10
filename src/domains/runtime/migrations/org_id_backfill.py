@@ -94,6 +94,7 @@ class RuntimeOrgIdBackfillMigration:
 
         target.commit()
 
+        # 4) 跟随 repo_key 的表：各自域的契约回填（映射由 mgmt 取）
         try:
             from src.domains.mgmt import public as mgmt
             from src.domains.runtime import public as runtime

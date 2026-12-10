@@ -8,6 +8,8 @@ from src.kernel.issue_ident import native_issue_number
 
 AUTOCLOSE_COMPLETED_REASON = "issue_closed_autoclose"
 AUTOCLOSE_SOURCE = "issue_closed"
+# 留痕动作对齐「已取消」语义：terminal-disposition 的 ``close`` 专指
+# confirm_issue_done 收敛关闭，此处卡片被置 cancelled，不能复用 ``close`` 口径。
 DISPOSITION_ACTION = "auto_cancel"
 CANCELLABLE_ISSUE_STATUSES = ("active", "processing")
 
@@ -153,6 +155,8 @@ def _has_local_artifact(repo_key: str, issue_number) -> bool:
                 (repo_key, *_variants))
             if c.fetchone() is not None:
                 return True
+            # SQL LIKE 只做候选粗筛，编号边界在 Python 侧按与分支探针一致的
+            # ``issue-{N}(?!\\d)`` 判定，避免 ``issue-6`` 命中 ``issue-6020``。
             c.execute(
                 "SELECT payload, title FROM events WHERE repo_key=? "
                 "AND event_type='push' AND (payload LIKE ? OR title LIKE ?)",
@@ -321,5 +325,6 @@ def handle_issue_closed_event(repo_key: str, issue_number, evt=None) -> dict:
         mark_handled(repo_key, _num, event_key)
         return {"enabled": True, "applied": True,
                 "skip_existing_close": True, "reason": "cancelled"}
+    # 并发下已被别的路径收口 → 同样短路既有 close_issue_tasks。
     return {"enabled": True, "applied": False,
             "skip_existing_close": True, "reason": "no_change"}

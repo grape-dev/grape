@@ -86,6 +86,9 @@ class AtomCodeRuntime(AgentRuntime):
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:
         args = ["--prompt-file", prompt]
         _help = cli_help_text(self.binary)
+        # 能力探测：help 里没有的开关绝不传（AtomCode 5.0.4 收到
+        # --output-format 直接 `error: unexpected argument` → exit=2，任务全灭）。
+        # _help 为空 = 探测不到，保持历史参数不变（既不放宽也不收紧）。
         if not _help or "--output-format" in _help:
             args.extend(["--output-format", "jsonl"])
         if not _help or "--dangerously-skip-permissions" in _help:
@@ -136,6 +139,8 @@ class AtomCodeRuntime(AgentRuntime):
                 return {"type": "error", "terminal": True, "message": str(event.get("snapshot_error") or
                         f"AtomCode turn failed: {event.get('stop_reason')} (exit={event.get('exit_code')})"),
                         "usage_total": self._split_usage(event)}
+            # Totals repeat usage events; do not count them twice.
+            # usage_total 仅作兜底：每轮 usage 事件缺失时才计入（如进程被提前终止）。
             return {"type": "other", "raw": kind, "terminal": True,
                     "usage_total": self._split_usage(event)}
         return {"type": "other", "raw": kind}

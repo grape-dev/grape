@@ -10904,6 +10904,9 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 marker = _read_workspace_marker(agent_dir)
                 has_git = os.path.exists(os.path.join(agent_dir, ".git"))
                 if marker:
+                    # 存档标签优先 marker.task_id，缺省用 issue+agent：同一轮巡检多份
+                    # 超期脏目录不得都落到 workspace-unknown-patrol.patch 互相覆盖
+                        # 状态不可读 → 无法确认可安全删除，保留（宁可残留）
                     # Issue #6447：超期但工作区有未提交/未跟踪改动 → 跳过回收并告警，
                     # 交由任务正常收尾或人工显式释放，避免在途改动随目录删除丢失。
                     from src.domains.runtime.engine.worktree_guard import (
@@ -10912,6 +10915,7 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                     if not _decision["allow"]:
                         stats["kept"] += 1
                         continue
+                            # 证据存档失败 → 不删（保留 worktree 待人工处理）
                     # 带归属标记、超期、无活跃任务且工作区干净 → 回收。
                     # 存档标签优先 marker.task_id，缺省用 issue+agent：同一轮巡检多份
                     # 超期目录不得都落到 workspace-unknown-patrol.patch 互相覆盖

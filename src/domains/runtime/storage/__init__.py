@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 
 from src.kernel.config import log, OBS_LOCAL_CACHE
 
+# 磁盘缓存根（OBS 模式下 zip 包缓存；默认 data/cache/storage）
 CACHE_ROOT = OBS_LOCAL_CACHE or os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))),
@@ -19,11 +20,14 @@ CACHE_ROOT = OBS_LOCAL_CACHE or os.path.join(
 )
 ZIP_CACHE_DIR = os.path.join(CACHE_ROOT, "zips")
 ZIP_CACHE_INDEX = os.path.join(ZIP_CACHE_DIR, "index.json")
+# 内存提取缓存上限（SKILL.md 文本，约 50MB）
 ZIP_CACHE_MAX_BYTES = int(os.environ.get("OBS_ZIP_CACHE_MAX_BYTES", str(2 * 1024 * 1024 * 1024)))
 ZIP_CACHE_MAX_VERSIONS = int(os.environ.get("OBS_ZIP_CACHE_MAX_VERSIONS", "1"))
 
 MEM_CACHE_MAX_BYTES = int(os.environ.get("OBS_MEM_CACHE_MAX_BYTES", str(50 * 1024 * 1024)))
 
+# 动态片段白名单（拼 key 前必过）
+# D105：user_id 主键 UUIDv7 化——白名单在存量纯数字外放行 36 位标准 UUID
 _RE_USER_ID = re.compile(r"^(\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
 _RE_NAME = re.compile(r"^[\w.\-]+$")
 _RE_RAND8 = re.compile(r"^[0-9a-f]{8}$")
@@ -55,6 +59,7 @@ class StorageError(RuntimeError):
         }
 
 
+# ===== OBS 失败分档（Issue #4413 S2：实现与门禁判定的唯一口径）=====
 
 STORAGE_KIND_OK = "ok"
 STORAGE_KIND_MISSING = "missing"
@@ -82,12 +87,14 @@ def classify_storage_status(status, error_code: str = "") -> str:
     return STORAGE_KIND_ERROR
 
 
+# 凭据类字段名（k=v / k: v 形态）——502 body 与日志出口一律剔除
 _SECRET_KV_RE = re.compile(
     r"(?i)\b(access[_-]?key(?:[_-]?id)?|secret[_-]?key|secret[_-]?access[_-]?key|"
     r"signature|security[_-]?token|session[_-]?token|credential|x-amz-[a-z-]+)\b"
     r"(\s*[=:]\s*)(?!\*\*\*)([^\s,;&\"'<>\]\)}]+)"
 )
 
+#: 502 body / 日志里错误文本的长度上限（防止 SDK 原文回显）
 STORAGE_ERROR_TEXT_LIMIT = 300
 
 
@@ -234,6 +241,7 @@ def reset_storage() -> None:
     _storage = None
 
 
+# ===== 技能域存储（OBS 未启用时单机本地兜底，docs/weekly-06/skill-local-storage-fallback-design.md）=====
 
 def get_skill_storage() -> StorageBackend | None:
     return _build_skill_storage(get_storage())
@@ -267,6 +275,10 @@ def skill_key(scope: str, owner: str, skill_name: str, version: int | None = Non
             raise ValueError(f"invalid user_id: {owner}")
         owner_seg = owner
     elif scope == "repo":
+        # provider 段（#444 根治）：repo_key 前缀即 provider；无前缀默认 gitcode
+        # S87/D63：派生统一走 parse_repo_key（裸键回落 gitcode 存量语义）
+        # S106：修复 S87 引入的变量名笔误（解构目标 _owner 未定义 → UnboundLocalError
+        # 被 convert 路径 502 兜底吞掉，仓库↔个人技能转换全链路不可用）
         from src.kernel.repo_key import parse_repo_key as _prk_st
         _provider, _owner, _repo_seg = _prk_st(owner or "")
         if not _RE_NAME.match(_provider):
@@ -309,6 +321,7 @@ def skill_prefix_of_key(object_key: str) -> str:
     return skill_tag_from_key(object_key) + "/"
 
 
+# ===== 磁盘 LRU zip 缓存（可丢） =====
 
 _zip_lock = threading.Lock()
 
@@ -381,6 +394,7 @@ def zip_cache_put(object_key: str, data: bytes, content_hash: str = "",
 
 
 def _zip_evict(index: dict) -> None:
+        # 同技能版本数控制（按版本号升序删旧，保留最新）
     try:
         by_tag: dict[str, list[str]] = {}
         for k, e in index.items():
@@ -426,6 +440,7 @@ def zip_cache_invalidate(object_key: str) -> None:
         log.warning(f"zip cache invalidate failed: {e}")
 
 
+# ===== 内存 LRU 提取缓存（SKILL.md 文本） =====
 
 _mem_cache: dict[str, tuple[str, int, str, int]] = {}
 _mem_lock = threading.Lock()
@@ -467,6 +482,7 @@ def mem_cache_invalidate(key: str) -> None:
 
 def invalidate_skill_caches(object_key: str) -> None:
     zip_cache_invalidate(object_key)
+    # Issue #444：内存缓存 key 即 object_key（防同名跨 scope 串键），直接失效
     mem_cache_invalidate(object_key)
 
 
@@ -477,6 +493,7 @@ def get_skill_zip_bytes(object_key: str, skill_name: str = "") -> bytes | None:
         zip_bytes, cached_hash, cached_sid = cached
         if _verify_skill_cache_hash(object_key, cached_hash, cached_sid):
             return zip_bytes
+        # hash 不一致 → 失效磁盘缓存，回源
         zip_cache_invalidate(object_key)
     storage = get_skill_storage()
     if storage is None:
@@ -502,10 +519,14 @@ def _db_hash_for_object_key(object_key: str, skill_name: str) -> tuple[str, int]
         if db_scope == "repo":
             provider = info.get("provider") or ""
             if provider:
+                # 新格式键（#444 根治）：provider 段显式 → DB owner_id 精确三元组查询，
+                # UNIQUE 唯一行，sid 直接锚定（repo 冷读不再 sid=0）
                 sid, db_hash, _, _ = get_skill_hash_by_key(name, db_scope, f"{provider}:{owner}")
                 if sid:
                     return (db_hash or "", sid)
                 return ("", 0)
+            # 旧格式键（存量行 file_path）：无 provider 段——取全部 (name, scope='repo')
+            # 行，去前缀后比对 owner（兼容口径；行集不含 id，sid 留待锚点查询补齐）
             for db_owner, db_hash in get_skill_hashes_by_name_scope(name, db_scope):
                 _db_owner = db_owner.split(":", 1)[1] if ":" in db_owner else db_owner
                 if _db_owner == owner:
@@ -556,9 +577,11 @@ def skill_md_content(object_key: str, skill_name: str) -> str | None:
     if mem_hit is not None:
         content, cached_hash, cached_sid = mem_hit
         if _verify_skill_cache_hash(object_key, cached_hash, cached_sid):
+        # hash 不一致 → 失效内存缓存，回源
             return content
         mem_cache_invalidate(object_key)
 
+    # 磁盘缓存 → OBS 回源
     zip_hit = zip_cache_get_with_hash(object_key)
     if zip_hit is not None:
         zip_bytes, cached_hash, cached_sid = zip_hit
@@ -567,6 +590,7 @@ def skill_md_content(object_key: str, skill_name: str) -> str | None:
             if content:
                 mem_cache_put(object_key, content, cached_hash, cached_sid)
             return content
+        # hash 不一致 → 失效磁盘缓存，回源 OBS
         zip_cache_invalidate(object_key)
 
     storage = get_skill_storage()
@@ -575,6 +599,7 @@ def skill_md_content(object_key: str, skill_name: str) -> str | None:
     data = storage.read_bytes(object_key)
     if data is None:
         return None
+    # 回源后定位行：取最新 hash + skill_id（锚点），写入两级缓存
     content = extract_skill_md(data, skill_name)
     db_hash, db_sid = _db_hash_for_object_key(object_key, skill_name)
     zip_cache_put(object_key, data, db_hash, db_sid)
@@ -583,6 +608,9 @@ def skill_md_content(object_key: str, skill_name: str) -> str | None:
     return content
 
 
+# 内置特殊技能：zip 包内目录名与 skill_name 不一致（_template 打包结构为 skills/_template/my-skill/，
+# 见 scripts/sync_skills.sh SKILL_AGENT_DIRS + src/domains/runtime/storage/skill_sync.py _pack_skill_zip）。
+# extract_skill_md 对这类技能启用兜底匹配；常规技能（上传/官方同步均规范化为 {skill_name}/）不启用。
 _BUILTIN_SPECIAL_SKILLS = {"_template"}
 
 
@@ -598,12 +626,16 @@ def extract_skill_md(zip_bytes: bytes, skill_name: str) -> str | None:
                 if len(base) == 2 and base[0] == skill_name and base[1].lower() == "skill.md":
                     candidates.append(n)
             if not candidates:
+                # 兜底 1：内置特殊技能（如 _template，zip 内目录名与 skill_name 不一致，
+                # 见 scripts/sync_skills.sh 打包结构）。常规技能保持精确匹配语义，
+                # 目录名不一致即视为包内容错乱 → 返回 None（Issue #355 QA 反馈）。
                 if skill_name in _BUILTIN_SPECIAL_SKILLS:
                     skill_md_entries = [n for n in names
                                         if n.lower().endswith("skill.md") and n.count("/") == 1]
                     if len(skill_md_entries) == 1:
                         candidates.append(skill_md_entries[0])
             if not candidates:
+                # 兜底 2：根目录下的 skill.md（任意大小写）
                 for n in names:
                     if n.lower().endswith("skill.md") and n.count("/") == 1 and n.split("/")[0] == skill_name:
                         candidates.append(n)

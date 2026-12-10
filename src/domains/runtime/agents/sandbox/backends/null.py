@@ -72,6 +72,9 @@ class NullProvider:
     name = "null"
 
     def is_available(self) -> bool:
+        # P0-18 修复：NullProvider 不是真正的沙箱，is_available 返回 False
+        # 让 prepare() 的 fail-closed 逻辑对 REQUIRED 模式生效
+        # PREFERRED 模式下 prepare() 会降级到 NullProvider（不经过 is_available 检查）
         return False
 
     def isolation_level(self) -> IsolationLevel:

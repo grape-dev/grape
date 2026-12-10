@@ -23,8 +23,12 @@ from src.domains.runtime.engine.service import list_task_messages, list_wrote_fi
 
 router = APIRouter(prefix="/api/task-logs", tags=["task-logs"])
 
+# 无消息时的心跳间隔：防代理/浏览器超时断连
 _HEARTBEAT_S = 15
 
+# DB 增量尾随周期：跨 master 场景下，worker 上报落在另一台 master（fanout 不互通），
+# 本进程 SSE 每 _TAIL_POLL_S 秒查一次 task_messages（共享 DB）补发增量。
+# 延迟 = 尾随周期 + ingestion 批处理（~0.2s），1.5s 可接受；环境变量可调。
 _TAIL_POLL_S = float(os.getenv("TASK_LOG_TAIL_POLL_S", "1.5"))
 
 
@@ -80,6 +84,11 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     """
     from src.kernel.session_manager import db_lock
     from src.api.time_utils import normalize_event_time
+    # 三库模式：agent_tasks / agent_runtimes / runtime_credentials 三张表都属 runtime 域，
+    # 而 `/api/task-logs/*` 路由挂在 mgmt 进程（nginx 把其余路径都发给 38081）——用进程主库
+    # 会撞 `Table 'grape_stage_mgmt.agent_tasks' doesn't exist`（1146），事件详情页的
+    # 「查看实时日志」整块 500。改走 runtime 域游标：本进程即 runtime 时用主库，
+    # 三库跨进程时新建 runtime 连接，单库/测试拓扑回落进程库。
     from src.domains.runtime.engine.service import _rt_db as _task_db
     _require_task_access(task_id, user)
     with db_lock:
@@ -102,8 +111,13 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     created_at, started_at, completed_at, status, issue_id, event_seq, repo_key = row[6:13]
     cpu_pct, mem_pct, disk_pct, load_avg, spec = row[13:18] if len(row) > 17 else (0, 0, 0, "", "")
     runtime_id = row[18] if len(row) > 18 else 0
+    # [spec 2026-11-14 cred_uid8] 凭据稳定键前 8 位——沙箱 worker 的 systemd 服务名/安装目录单锚
+    # （install-worker.sh:112-113 sandbox-worker-<cred_uid8>）。credential_id 不下发（跨主控撞号，
+    # 且服务名不按 id 命名——spec 2026-11-14-eventview-cred-uid8-fix 拍板①）。
     _cred_uid8 = ((row[19] or "") if len(row) > 19 else "")[:8]
+    # 云引擎四段名派生 provider（与 dashboard.py:1789 同口径，[沙箱迁移 i7]）；普通引擎为空
     _sandbox_provider = (agent_name or "").split(":")[2] if (agent_name or "").count(":") >= 3 else ""
+    # Issue #1255：执行模型（用量优先、配置模型回落，与事件详情同一取值函数，口径一致）
     try:
         from src.domains.insight.public import task_model_summary
         model_summary = task_model_summary(task_id, int(runtime_id or 0))
@@ -112,6 +126,8 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     import re as _re
     _m = _re.search(r"(\d+\.\d+\.\d+)", str(agent_version or ""))
     ver = _m.group(1) if _m else str(agent_version or "")
+    # Issue #3818：任务详情回显同源脱敏——autopilot prompt 里的预签名 query / 口令
+    # 不应通过执行详情接口再泄露一次；全文长度保留原始值，便于排查截断。
     from src.domains.runtime.engine.payload_guard import redact as _payload_redact
     _prompt_len = len(prompt or "")
     _prompt = _payload_redact(prompt or "")
@@ -136,6 +152,9 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
         "memory_percent": mem_pct or 0,
         "disk_percent": disk_pct or 0,
         "load_avg": load_avg or "",
+        # [spec 2026-11-14 cred_uid8] 沙箱 worker 服务名单锚（sandbox-worker-<cred_uid8>）+
+        # 云引擎四段名 provider（[沙箱迁移 i7]，与 dashboard agent_engines 同口径）。
+        # credential_id 不下发（spec 拍板①）；sandbox_id 本期不做（拍板②，🌐 位空置）。
         "credential_uid8": _cred_uid8,
         "sandbox_provider": _sandbox_provider,
         "wrote_files": list_wrote_files(task_id),
@@ -239,6 +258,9 @@ def _require_task_access(task_id: str, user: dict):
         return task
     repo_key = task.get("repo_key") or ""
     if repo_key:
+        # 收紧：能“看见”仓库（check_repo_access 口径，含外部 issue 提报者的
+        # user_repos 可见行）不等于能读任务的日志与 diff。日志/代码泄漏面更大，
+        # 因此非本人时只放行仓库管理方（托管人 / is_admin）；判定不出按无权（fail-closed）。
         from src.domains.mgmt import public as _mgmt
 
         try:

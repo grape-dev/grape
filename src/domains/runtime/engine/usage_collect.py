@@ -85,6 +85,8 @@ def _open_sqlite_readonly(path: str, workdir: str, copy_max_mb: int = 64) -> Opt
                 shutil.copy2(path + suffix, base + suffix)
         return sqlite3.connect(f"file:{base}?mode=ro", uri=True)
     except FileNotFoundError as e:
+        # Issue #3904：回退共享 home 时 overlay 目录被删，探测与复制之间的竞态必然
+        # 触发 ENOENT —— 这是既知降级形态，不该逐任务刷 WARNING。
         log.info(f"usage_collect: state.db vanished before copy {path}: {e}")
         return None
     except Exception as e:
@@ -119,14 +121,23 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
         return []
     import os as _os
     home = sessions_root or _os.path.expanduser("~/.aishell/sessions")
+    # 目录键规则（实测 ~/.aishell/sessions 样本 + QA #1230 R1 纯字符串推导实锤）：
+    # '--' + 去首尾分隔符、'/' ':' '\\' 全部折叠为 '-' + '--'
+    # 例：/tmp → --tmp--；/home/dev/project → --home-dev-project--；
+    #     C:\Users\dev\AppData\Local\Temp\task-1 → --C-Users-dev-AppData-Local-Temp-task-1--
+    #     （引擎侧 ':\' 折叠为单个 '-'——旧两候选分别残留 ':' 或 '\' 均不命中，
+    #      Windows worker 账本恒空且静默，R1 已由 QA 字符串复现实证）
     dir_key = _aishell_sessions_dir_key(cwd)
     path = session_file or _os.path.join(home, dir_key, session_id, "session.v4.jsonl.zstd")
     if not _os.path.isfile(path):
         return []
     data = None
+    # 三级依赖：zstandard 包
     try:
         import zstandard
         with open(path, "rb") as fh:
+            # stream_reader 借用 fh（closefd 行为不保证）——显式 with 兜底释放，
+            # 防每任务一泄漏累积成 EMFILE（#1982 同族风险面）
             data = zstandard.ZstdDecompressor().stream_reader(fh).read()
     except ImportError:
         pass
@@ -134,10 +145,16 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
         log.warning(f"usage_collect: zstandard read failed ({path}): {e}")
         return []
     if data is None:
+        # 二级：zstd CLI
         import subprocess as _sp
         try:
+            # timeout=30：CLI 解压预算对齐仓内既有 subprocess 读取先例（repogit.py:79
+            # / agent.py:2097 / event_pipeline.py:4173 均为 timeout=30）——会话文件
+            # <1MB，正常 <1s，30s 仅兜底 NFS/冷盘极端场景
             zcli = _sp.run(["zstd", "-dc", path], capture_output=True, timeout=30)
         except (FileNotFoundError, _sp.SubprocessError) as _cli_e:
+            # I-1：zstandard 包缺失且系统无 zstd CLI——依赖缺失是关键诊断信息，
+            # 专用告警（避免被 finish() 通用 except 折叠成一条 "finish failed"）
             log.warning("usage_collect: no zstd backend available (zstandard pkg "
                         "missing, 'zstd' CLI unavailable: %s) — aishell-dsh usage "
                         "gap is explicit, install one of them to enable the parse "
@@ -187,6 +204,8 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
 
 _TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write", "reasoning")
 
+#: 云沙箱但沙箱 home 尚未解析出来时的占位 home —— **绝不回落到主机 `~`**：
+#: 主机上的引擎账本（`~/.hermes/state.db` 等）属于别的运行，读进来会冒充本次用量。
 _CLOUD_HOME_UNKNOWN = "/__unknown_sandbox_home__"
 
 
@@ -240,6 +259,9 @@ class UsageCollector:
     def start(self) -> None:
         self._started = True
         try:
+            # [B5] 账本分派模式来自 descriptor（alias 归一：aishell→hwcloud）；
+            # 键语义随基线 #3904/M1 对齐：hermes 落 hermes_by_path（路径快照，回退后
+            # finish 仍对同一本账），aishell-dsh 落水位键 aishell_dsh_records。
             mode = self._usage_mode()
             if mode == "hermes_cumulative":
                 self._baseline = {"hermes_by_path": self._hermes_snapshot()}
@@ -309,10 +331,15 @@ class UsageCollector:
             if mode == "opencode_watermark":
                 return self._prefer_fed(self._opencode_usage())
             if mode == "hermes_cumulative":
+                # PR !2367 E2E 裁定：账本优先、直报兜底（_prefer_ledger），三级取数
+                # ①state.db diff → ②snake 直报 → ③camel 直报（别名经 _TOKEN_FIELDS 补齐）
                 return self._prefer_ledger(self._hermes_usage())
             if mode == "hwcloud_offset":
                 return self._prefer_fed(self._hwcloud_usage())
             if mode == "aishell_dsh_watermark":
+                # 二期解析轨：session.v4.jsonl.zstd 解析（zstd 三级依赖 + fail-open）。
+                # 云沙箱：账本已导出到本机镜像 → 直接按镜像文件解析；resume 场景按
+                # start() 水位截取增量（M1）
                 recs = parse_aishell_session_usage(
                     self.cwd, self.session_id,
                     session_file=self._exported.get(self.EXPORT_AISHELL_SESSION, ""))
@@ -497,6 +524,7 @@ class UsageCollector:
                 "input": delta["input"], "output": delta["output"],
                 "cache_read": delta["cache_read"], "cache_write": delta["cache_write"],
                 "reasoning": delta["reasoning"],
+                # 辅助调用(title_generation 等)按模型归并,但在 source 上留痕可区分
                 "_source_suffix": task,
             })
         return recs

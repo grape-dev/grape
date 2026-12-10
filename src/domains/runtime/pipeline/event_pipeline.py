@@ -7399,6 +7399,7 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
         dispatched = []
         for qseq, _repo, agent_type, issue_id, payload, qinfo, _linked_seqs in parsed_rows:
             if not _linked_seqs:
+                # Issue #5418：引擎不可达入队的行没有阻塞前序，TTL 内按退避时点持续续投。
                 # 无阻塞前序的续投队列：限流（#6407，按窗口逐批放行）与引擎不可达
                 # （#5418，按退避重投）均为「TTL 内到点续投」，共用一个分支。
                 if _is_rate_limited_queue(payload, qinfo) or \

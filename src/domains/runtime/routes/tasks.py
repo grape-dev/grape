@@ -104,6 +104,8 @@ def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
         owner = split_owner_repo(repo_key)[0] or ""
     except Exception:
         owner = ""
+    # Issue #49: assignee 为空时，优先从 issue_state 读取 assignee。
+    # Issue #4354：同一次查询结果供建档 stage 复用（锁外取好），避免 db_lock 内再查一次。
     _stage_info = None
     try:
         from src.api.session_store import get_issue_stage
@@ -112,6 +114,7 @@ def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
         _stage_info = None
     if not assignee and _stage_info and _stage_info.get("assignee"):
         assignee = _stage_info["assignee"]
+    # Issue #178: assignee 仍为空 → 使用 webhook 操作用户（sender），最后降级 owner
     if not assignee:
         if sender:
             assignee = sender
@@ -120,9 +123,15 @@ def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
             if owner:
                 log.warning(f"ensure_issue_task: no assignee/sender for #{issue_number} repo={repo_key}, fallback to owner '{owner}'")
     target = assignee or owner or ""
+    # 显式创建身份优先 > assignee/sender/owner 反查（issue-card-owner-attribution-fix-design.md）
     user_id = owner_user_id if has_user_id(owner_user_id) else (_get_user_id_by_gitcode(target, repo_key) if target else 0)
     if user_id is None:
+        # 未注册平台用户 → user_id=0（保留原始 assignee 名字，不 fallback 到 owner）
         user_id = 0
+    # org_id 未显式传入时，从 managed_repos 表推断仓库关联的组织
+    # （managed_repos 归 mgmt：经 owner 域 `repo_org_id_any` 取同一句——自有 DSN 走 mgmt
+    #   连接、单库拓扑回落进程主库。原实现在 runtime 进程里先试 mgmt lib、失败再落本地
+    #   兜底 SQL；三库拓扑下兜底句必 1146（视图 0），org_id 被静默丢成 0）
     if not org_id:
         try:
             from src.domains.mgmt import public as _mgmt_public_org
@@ -133,6 +142,8 @@ def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
             log.debug(f"ensure_issue_task: repo org lookup failed for {repo_key}: {_e}")
     with db_lock:
         c = db.cursor()
+        # 幂等：同一 issue 任何 assignee 的 active/processing 任务都复用
+        # （#15 修复：防止 webhook 回声导致不同 assignee 创建多个任务）
         c.execute(
             "SELECT id, conversation_id FROM issue WHERE repo_key=? AND issue_number=? AND status IN ('active','processing') LIMIT 1",
             (repo_key, issue_number)
@@ -141,6 +152,7 @@ def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
         if row:
             task_id = row[0]
             linked = row[1]
+            # 复用路径：如果已有行 org_id=0 但推断出 org_id>0，则回补
             if org_id:
                 c.execute("UPDATE issue SET org_id=? WHERE id=? AND (org_id=0 OR org_id IS NULL)", (org_id, task_id))
             if title:
@@ -267,6 +279,8 @@ def _notify_sync(body: TaskNotifyBody, request: Request, user: dict) -> dict:
         return {"ok": False, "code": 500, "message": "任务创建失败"}
     log.info(f"Task notify: assignee={body.assignee} repo={body.repo_key} issue=#{body.issue_number} task_id={task_id}")
 
+    # 创建/复用 Web conversation（不带 im_channel_id，Chat Agent 页可见）——
+    # 复用 _ensure_task_conversation（与 ensure_issue_task 同源，notify 语义：每次分配重刷上下文）
     conv_id = _ensure_task_conversation(user_id, body.repo_key, body.issue_number,
                                         title, body.task_description, write_context_on_reuse=True)
     if conv_id:
@@ -279,6 +293,8 @@ def _notify_sync(body: TaskNotifyBody, request: Request, user: dict) -> dict:
     if not open_id:
         log.warning(f"Task notify: assignee={body.assignee} 无飞书 open_id（unified_user_mapping.feishu_open_id 为空），跳过飞书通知 task_id={task_id} issue=#{body.issue_number}")
     cfg = get_chat_config(user_id) if user_id else {"backend": "opencode"}
+    # open_id 为 app 级（feishu-app-scoped-openid-fix.md）：必须用**用户本人 chat bot** 发送，
+    # 否则命名空间不匹配 → send_card_to_user 静默失败。用户未配置本人 bot → 不通知（不回落其它 bot）。
     ctx = _resolve_user_chat_bot(None, user_id)
     if not ctx:
         log.warning(f"Task notify: assignee={body.assignee} 未配置本人 chat bot，跳过飞书通知 task_id={task_id} issue=#{body.issue_number}")
@@ -324,11 +340,16 @@ class TaskSelfCompleteBody(BaseModel):
     node: str = ""
     repository: str = ""
     session_id: str = ""
+    # Issue #4362：客户端版本（灰度判据）——低于闸门门槛的旧客户端缺项只降级为
+    # artifacts_warnings，不 409（老客户端零回归）。缺省视为旧客户端。
     client_version: str = ""
+    # Issue #3604：self-report 冲正——overwrite=true 时以 expected_result_text 为 CAS
+    # 旧值覆盖终态任务 result_text（不匹配 409）；只改存储，不重放副作用。
     overwrite: bool = False
     expected_result_text: str = ""
 
 
+# ===== Issue #4362：finish artifacts 闸门（POST /tasks/complete 权威校验） =====
 
 def _issue_scene_cfg_for_task(repo_key: str, issue_id: str) -> dict | None:
     """解析任务关联场景配置（异常 → None = fail-open，不拿幽灵场景拦单）。"""
@@ -388,6 +409,8 @@ def _vcs_readback_texts(repo_key: str, artifacts) -> dict:
                 if rows and isinstance(rows[0], dict):
                     commit = rows[0].get("commit") or {}
                     out["commit_message"] = str(commit.get("message") or "")
+                # 接口日志（架构闸 C-3）：外部 VCS 成功调用此前零记录，限流时只剩
+                # 失败 WARNING；成功路径记 debug（repo、资源、结果规模），不影响热路径。
                 log.debug(f"finish gate: commit readback ok repo={repo_key} "
                           f"sha={refs[0][:9] if refs[0] else ''} rows={len(rows)}")
             except Exception as e:
@@ -431,6 +454,9 @@ def _evaluate_finish_artifacts(task: dict, body: TaskSelfCompleteBody) -> dict:
     from src.domains.runtime.engine.node_artifacts import evaluate_finish_gate
     scene_cfg = _issue_scene_cfg_for_task(task.get("repo_key") or "",
                                            task.get("issue_id") or "")
+    # 回读惰性化（架构闸 Critical-1）：仅当节点声明 required 含 commit/pr 时，
+    # validate 才会通过本可调用发起外部 VCS 回读——未声明 artifacts 的存量
+    # 节点在 /tasks/complete 上不再付 1-2 次同步上游 HTTP（最坏 ~50s）的代价。
     def _lazy_readback():
         return _run_gate_readback(str(task.get("id") or ""),
                                   task.get("repo_key") or "", body.artifacts)
@@ -505,6 +531,8 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     if not node:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 node（节点标识）"})
 
+    # 会话维度：显式 session_id 优先；缺省按调用者身份归并（同一用户对同一节点的
+    # 重复上报视为同一份结论，不刷出多条事件）。
     session = str(body.session_id or "").strip() or f"u{user.get('id') or 0}"
     result_text = _compose_structured_result(
         body, f"外部执行结论上报：{node}")
@@ -514,6 +542,8 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
         body.issue_number, node, result_text,
         task_id=task_id, session=session,
         actor=str(user.get("username") or ""))
+    # Issue #4362：外部结论上报不 409（用户态上报不得误伤）——缺项只记
+    # events.payload.artifacts_missing 告警，供 Issue 页/巡检侧提示。
     try:
         _scene_cfg = _issue_scene_cfg_for_task(repo_key, f"#{int(body.issue_number)}")
         from src.domains.runtime.engine.node_artifacts import evaluate_finish_gate
@@ -532,6 +562,7 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     seq = append_event(repo_key=repo_key, **fields)
     created = seq > 0
     if seq < 0:
+        # 幂等命中：既有事件（不覆盖终态）
         seq = -seq
         log.info(f"external complete #2792: idempotent hit repo={repo_key} "
                  f"issue=#{body.issue_number} node={node} session={session} seq={seq}")
@@ -583,6 +614,7 @@ def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_comple
         log.warning(f"next_hop: resolve transition failed issue={issue_id}: {e}")
     if not isinstance(transition, dict):
         transition = {}
+    # 显式 next_hop 优先：场景 next 不是它时，用最小 transition 保证下游可达。
     if str(transition.get("next_role") or "") != hop:
         transition = {
             "node": transition.get("node") or {"id": task.get("agent_type") or ""},
@@ -610,6 +642,8 @@ def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_comple
     if seq is None:
         seq = 0
     if seq < 0:
+        # append_event 撞幂等键 → 已有同一 task+hop 的 a2a_event，轻量交棒幂等命中，
+        # 不重复落事件/产物（这才是「产物不重复」的保证）。
         log.info(f"next_hop: idempotent hit issue={issue_id} hop={hop} "
                  f"existing_seq={abs(int(seq))}")
         return {"ok": True, "seq": abs(int(seq)), "next_hop": hop, "reason": "",
@@ -702,6 +736,8 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
     """
     from src.domains.mgmt import public as _user_db
 
+    # Issue #3604：body.task_id 显式寻址优先——会话 token 快照错配时不再按
+    # session_key 派生目标任务；缺失时才回退 session_key（兼容既有调用方）。
     _body_tid = str(body.task_id or "").strip()
     if _body_tid:
         task_id = _body_tid
@@ -731,6 +767,7 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
                   "runtime_id": row[10] or 0,
                   "event_seq": row[11] or 0,
                   "started_at": row[12] or "", "created_at": row[13] or "",
+                  # 交接告警深链要用的公网基址（agent 回连地址）
                   "server_url": row[14] or ""}
 
     if is_worker_session(user):
@@ -742,6 +779,10 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权完成该任务（非本人托管仓库）"})
 
     if _status == "cancelled" and not body.overwrite:
+        # Issue #4933：系统补偿级联取消的任务带 resume-from-cascade 标记时，允许
+        # retry 进程自报——先纠正为可执行态并换发新 session token 再走正常收尾，
+        # 避免「cancelled 一律不提升」把已交付的链条钉死等用户手工 resume。
+        # Issue #3604：overwrite=true 时不在此处静默 already——交下方 CAS 判定（409 冲突）。
         _resumed = {}
         try:
             from src.domains.runtime.engine import cascade_resume as _cr
@@ -753,11 +794,16 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
                     task_id, reason="tasks complete self-report after cascade cancel",
                     trigger="tasks_complete")
         except Exception as _cre:  # noqa: BLE001 - 恢复探测失败保持原幂等语义
+            # Issue #5439 S3：锁重试预算耗尽必须按 503 抛给 API 层，不能吞成
+            # already:true 假成功（与 set_task_signal 同口径）。
             from src.kernel.db_lock_metrics import LockAcquireTimeout as _LockAcquireTimeout
             if isinstance(_cre, _LockAcquireTimeout):
                 raise
             log.warning(f"tasks complete: cascade resume failed task={task_id}: {_cre}")
         if not _resumed.get("ok"):
+            # Issue #5248：任务被级联取消，但本节点工作其实已完成且显式携带
+            # next_hop → 走「轻量交棒」：只派发下游 a2a_event，不复活/不重跑本节点、
+            # 不重复落产物；否则维持既有幂等（用户主动取消不得被自动复活）。
             _work_done = bool(
                 _self_reported or body.result_text or body.actions
                 or body.artifacts or body.conclusion or body.issue_summary
@@ -772,6 +818,9 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
                     "recoverable_from_cascade": False}
         _status = _resumed.get("status") or "queued"
 
+    # Issue #4362：finish artifacts 闸门（服务端权威校验）——在 _compose_structured_result
+    # 之前评估；active（enforce != false 且客户端版本 ≥ 门槛）且缺 required 项 →
+    # 409 artifact_required；否则缺项只降级为 artifacts_warnings（老客户端零回归）。
     _gate = _evaluate_finish_artifacts(_gate_task, body)
     if _gate.get("active") and _gate.get("missing"):
         log.warning(f"finish gate: artifact_required task={task_id} "
@@ -789,17 +838,28 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
         _gate_warnings.append(
             f"artifacts_missing(未拦截): {', '.join(_gate.get('missing'))}")
 
+    # 交接校验（handoff guard）：自报完成时判定「交接三出口」（a2a / pending_review /
+    # awaiting_input）。判定本身只读；缺交接时的引导/告警处理在下方闸门块（写
+    # agent_tasks.errors 计数 + 第二条命中发通知，不改终态、不改 issue、不派发）。
     _handoff = _handoff_alert(_gate_task)
     _handoff_kv = {"handoff": _handoff} if _handoff else {}
 
+    # 结构化产出：始终组装为结构化 JSON——结构化字段缺失时用叙述 result_text 回填 conclusion/issue_summary，
+    # 保证 event.json archive.seg.output 有结论/动作/产出（issue-219：仅传叙述文本会丢结构化归档，
+    # 详情页「处理记录与答复结论」为空）。组装口径与外部结论上报共用 `_compose_structured_result`。
     result_text = _compose_structured_result(
         body, f"任务自报完成{(' / ' + body.next_step) if body.next_step else ''}")
     from src.domains.runtime.engine import service as _svc
+    # Issue #3604：显式冲正——CAS 覆盖终态 result_text（expected_result_text 必须
+    # 与当前存储值一致，冲突 409）；只改 agent_tasks/events 结果存储，不重放副作用。
     if body.overwrite:
         _ow = _svc.overwrite_task_result(task_id, result_text, (body.expected_result_text or ""))
         if _ow != "overwritten":
             raise HTTPException(status_code=409, detail={"code": 409,
                 "message": "覆盖冲突：任务非 completed/failed 终态，或 result_text 与 expected_result_text 不匹配"})
+        # PR !2663 QA C3（架构守护）：CAS 冲正覆盖终态 result_text 是系统态写操作，
+        # 必须落审计链路可追溯（何时、哪个任务、旧值是什么）；detail 只放 task_id/
+        # 旧值摘要（≤200 字符），不带新结果全文。审计失败仅告警，不阻断冲正本体。
         try:
             from src.domains.mgmt.public import log_audit
             log_audit("task_result_overwritten",
@@ -810,6 +870,13 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
         return {"ok": True, "task_id": task_id, "status": _status, "overwritten": True,
                 "artifacts_warnings": _gate_warnings}
 
+    # 交接闸门（A14 兼容口径）：既有字段 `ok`/`self_reported` 语义一律不翻转。
+    # - 版本门内的客户端（≥ finish 闸门门槛）：第一次缺交接**不接受自报**
+    #   （不写 self_reported、任务保持 running），用新增字段 `handoff_required=true`
+    #   表达，让 agent 在同一会话里补动作；
+    # - 老客户端：维持原行为（自报照常落库，handoff 块仅作提示），由流结束那一关兜底；
+    # - 第二次命中（再自报一次或流结束）：给 Issue 归属人发固定告警，然后放行收尾。
+    # 告警标记在**通知成功之后**才落库（通知失败 → 下一次仍可告警）。
     if _handoff and _handoff.get("status") == "missing" \
             and _status not in _svc.TASK_TERMINAL_STATUSES:
         _miss = {"attempt": 0, "should_alert": False, "alerted": False, "notified": False}
@@ -839,13 +906,19 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
                     "handoff_required": True,
                     "attempt": _miss.get("attempt") or 0,
                     "artifacts_warnings": _gate_warnings, "handoff": _handoff}
+        # 已升级（或老客户端放行）：继续走正常完成路径，响应带 handoff 块与 escalated 标记
         if _miss.get("alerted") or _miss.get("notified"):
             _handoff = dict(_handoff or {},
                             escalated=True, notified=bool(_miss.get("notified")))
         _handoff_kv = {"handoff": _handoff}
 
+    # 单信号（C，stream-end-finalize-single-signal-design.md）：
+    # 自报 = 记录权威结构化结论（产物而非闸门）；终态由引擎流结束(finalize_by_stream_end)定案。
+    # 若流结束已先定案（completed/failed）→ 宽限窗内幂等补挂/受控提升。
     _first = _svc.set_task_signal(task_id, "self_reported", result_text)
     _enriched = _svc.enrich_task_on_late_report(task_id, result_text)
+    # Issue #5248：自报成功即按 next_hop 轻量交棒（只建 a2a_event，不重跑本节点）；
+    # 仅在首次自报/迟报补挂成功时派发，重复自报由 a2a 幂等键兜底不重复落产物。
     _hop_kv = {}
     if str(body.next_hop or "").strip() and (_first or _enriched in ("attached", "promoted")):
         _hop_kv = {"next_hop": _dispatch_next_hop(
@@ -855,9 +928,12 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
                 "artifacts_warnings": _gate_warnings, **_handoff_kv, **_hop_kv}
     _cur = _svc.get_task(task_id) or {}
     _cur_status = _cur.get("status") or "queued"
+    # Issue #4412（QA 第二轮）：自报终态清单收敛到 TASK_TERMINAL_STATUSES 单源
+    # （含 blocked）——不再各留一份字面量副本导致迟报漏认。
     if _cur_status in _svc.TASK_TERMINAL_STATUSES:
         return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
                 "self_reported": True, "artifacts_warnings": _gate_warnings, **_handoff_kv}
+    # Issue #3604：未定案前的重复自报 → already 幂等，旧 result_text 不被静默改动
     if not _first:
         return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
                 "self_reported": True, "pending_finalize": _cur.get("stream_ended") != 1,
@@ -916,6 +992,8 @@ def renew_task_token(task_id: str, request: Request):
     else:
         user = get_current_user_or_api_key(request)
         if not is_worker_session(user):
+            # MR !3138 A9：自建归属校验改走统一守卫（casefold 归一 + 托管前缀候选集，
+            # 与 check_repo_access / runs 路由同一口径，消除鉴权旁路）。
             from src.domains.runtime.routes.repo_access import require_repo_access
             require_repo_access(user, task_repo)
 
@@ -926,6 +1004,8 @@ def renew_task_token(task_id: str, request: Request):
             "code": 503, "message": "会话 token 续签失败，请稍后重试",
             "reason": result.get("reason") or ""})
     log.info(f"tasks token renew: task={task_id} exp={result.get('expires_at')}")
+    # MR !3138 R7 C3：token 轮换是凭据生命周期写操作，成功后 best-effort 落审计
+    # （detail 只放 task_id/agent_type/expires_at，不落 token 值；审计失败不阻断轮换本体）。
     try:
         from src.domains.mgmt.public import log_audit
         log_audit("task_token_renewed",
@@ -987,6 +1067,9 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
     from src.domains.insight.public import resolve_error_messages
     task["errors"] = resolve_error_messages(task["errors"])
 
+    # Issue #6158：提交绑定权威自省（workspace_id + task_sha 三元组 + 可区分状态）。
+    # 绑定行缺失时按任务上下文反推已存在的工作区，并输出 unverified 根因/恢复路径，
+    # 不静默返回 null。
     try:
         from src.domains.runtime.engine.commit_binding import (
             _RECOVERY, REASON_READ_ERROR, commit_binding_view,
@@ -1024,6 +1107,13 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
             from src.domains.runtime.routes.issues import (_group_events_by_issue,
                                                           _group_read_failed,
                                                           _issue_group_events)
+            # Issue #4341：桶键 = `<provider>:<ident>`，取值走单一助手
+            # （此前传裸字符串 repo_key，`repo_keys + params` 直接 TypeError 被吞，
+            # events_count/latest_event 恒空）；Issue #4162（QA P2-2）语义由助手统一承接
+            # （读失败→events_read_error 标识，不把 DB 抖动说成「没有事件」）。
+            # 2026-12-01 db_lock 长持锁事故：此前只传 repo_keys → 在锁内扫全仓事件
+            # （grape 实测 14384 行 / 3686 个 issue，单次持锁 873ms）。这里只要本 issue
+            # 的事件，按 Issue #542 的 numbers 入参收窄（实测 1ms），归组键与取值口径不变。
             group = _group_events_by_issue([_repo], [_num])
             if _group_read_failed(group):
                 task["events_read_error"] = True
@@ -1032,6 +1122,7 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
             task["latest_event"] = evs[-1] if evs else None
             from src.api.session_store import get_issue_stage
             st = get_issue_stage(_repo, f"#{_num}")
+            # 平台 host/路径段按卡方言派生（issue_web_url 单源），不再 host 二分
             from src.kernel.repo_key import issue_web_url
             with db_lock:
                 c2 = db.cursor()
@@ -1057,6 +1148,8 @@ class TaskClarifyBody(BaseModel):
     message: str = ""
 
 
+# 仓库作用域校验实现已抽到 runtime.routes.repo_access（runs 反查端点共用，
+# 避免跨模块私有导入）；此处保留旧符号名，兼容既有调用与测试 monkeypatch。
 from src.domains.runtime.routes.repo_access import (  # noqa: E402
     require_repo_access as _require_repo_access,
 )

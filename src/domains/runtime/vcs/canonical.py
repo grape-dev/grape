@@ -39,6 +39,24 @@ _ACTION_BY_EVENT = {
     ISSUE_COMMENT: "comment",
 }
 
+# 同一 event_type 下仍需保留原动词的动作。
+# 规则表按 (event_type, action) 匹配，而 PR_OPENED 同时承载 open 与 reopen：
+# GitCode/GitLab 把 ``action=reopen`` 归一成 pull_request_opened，若再把动作折叠成
+# ``open``，reopen 就会命中 ``(pull_request_opened, open)=allow`` 而绕过
+# ``(pull_request_opened, reopen)=0`` 的拒绝项 —— 批次 1 承诺「不改判定语义」，
+# 因此这里对 reopen 保留原动词（GitHub 发的是 ``reopened``，不在保留集内，
+# 仍走 open，保持基线允许行为）。
+#
+# PR_UPDATED / PR_REVIEW 同理（架构守护 PR #2854 B-1 复核）：
+# - GitHub ``edited`` 折叠成 ``update`` 后会落进 ``no_commit_on_pr_update`` 门
+#   （``pr_update_triggers_subscription``）→ 基线（no_rule 放行）变 skip；
+# - GitHub ``pull_request_review`` 发 ``submitted/edited/dismissed``，折叠成
+#   ``review`` 后命中默认规则 ``(pull_request_review, review)=0`` → 基线放行变 skip；
+#   GitCode 的 ``review``/``approve`` 不走保留集，仍按规则表拒绝。
+# 两者都是基线「无规则命中 → 放行」的行为，保留原动词即保持基线判定不变
+# （判定语义是否收紧应作为独立改动，经 shadow compare 后交维护者拍板）。
+# 真推新提交（``synchronize``）不在此列——它折叠成 ``update`` 是想要的 canonical
+# 语义，由 ``pr_update_triggers_subscription`` 读 before/after 放回主路由。
 _PRESERVE_RAW_ACTIONS = {
     PR_OPENED: ("reopen",),
     PR_UPDATED: ("edited",),
@@ -49,6 +67,7 @@ _ISSUE_FAMILY_KEYS = ("issue", "issues", "issue_comment", "note")
 _PR_FAMILY_KEYS = ("pull_request", "pull_request_comment", "merge_request",
                    "note", "pull_request_review", "pull_request_review_comment")
 
+# 默认值只有一份（card_defaults）：平台卡 Builder 与 canonical 出口共用，避免漂移。
 _DEFAULT_BODY_PATHS = DEFAULT_BODY_PATHS
 _DEFAULT_CONTENT_KEY_PATHS = DEFAULT_CONTENT_KEY_PATHS
 _DEFAULT_OBJECT_FAMILY_PATHS = DEFAULT_OBJECT_FAMILY_PATHS
@@ -91,6 +110,8 @@ def _event_family(event_type: str) -> str:
     return ""
 
 
+# canonical_object_family 的单一枚举：PR 族对外只写 "pr"（消费方 `resolve_issue_id`
+# 等只按 "pr" 判定）。动作词表族键仍用 _event_family 的 "pull_request"，两者不混用。
 _OBJECT_FAMILY_NAMES = {"pull_request": "pr", "issue": "issue"}
 
 
@@ -143,6 +164,7 @@ def _apply_action_map(event_type: str, raw_action: str, action_map: dict) -> str
             mapped = None
     if not mapped or mapped == event_type:
         return event_type
+    # 只在方言落到通用兜底时翻译；精确分类（如 closed+merged→merged）不被覆盖。
     if event_type in (ISSUE_UPDATED, PR_UPDATED):
         return mapped
     return event_type

@@ -39,6 +39,7 @@ def _convert_segment(segment: str) -> str:
         lambda m: _stash(f'<a href="{_escape(m.group(2))}">'
                          f'{_escape(m.group(1))}</a>'), segment)
     segment = _escape(segment)
+    # 3) 语法改写（结果占位，避免被后续规则二次命中）
     segment = _HEADING_RE.sub(lambda m: _stash("<b>" + m.group(1) + "</b>"), segment)
     segment = _BOLD_RE.sub(lambda m: _stash("<b>" + m.group(1) + "</b>"), segment)
     segment = _BOLD_UNDER_RE.sub(lambda m: _stash("<b>" + m.group(1) + "</b>"), segment)

@@ -52,15 +52,21 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+# 截断上限：按「异常类型/阶段名短、归因摘要长」的可读量级估算，无 spec 数值来源，
+# 按 L2 登记为待测量项；部署侧可用下列 env 覆盖，未配置时保持量级默认。
 MAX_ERROR_TYPE = _env_int("GRAPE_FAILURE_INFO_MAX_ERROR_TYPE", 120)
 MAX_PHASE = _env_int("GRAPE_FAILURE_INFO_MAX_PHASE", 40)
 MAX_MESSAGE = _env_int("GRAPE_FAILURE_INFO_MAX_MESSAGE", 800)
 MAX_ACTOR = _env_int("GRAPE_FAILURE_INFO_MAX_ACTOR", 200)
 MAX_FIRST_FRAME = _env_int("GRAPE_FAILURE_INFO_MAX_FIRST_FRAME", 300)
+# 模块名（dotted path）独立上限，不回用 MAX_FIRST_FRAME 的语义。
 MAX_MODULE = _env_int("GRAPE_FAILURE_INFO_MAX_MODULE", 300)
 
 _ATTRIBUTION_KEYS = ("module", "port", "first_frame")
 
+# Issue #5068：结构化重试建议（retryable / suggested_action / action_label）。
+# 与 worker/引擎 transient_retry 的失败分类同口径（#4949 复用），前端按 retryable
+# 对可重试类展示「重新派发」引导；旧事件缺字段时降级原文案。
 _RETRY_TEXT_KEYS = ("error_class", "suggested_action", "action_label")
 
 PHASE_LABELS = {
@@ -94,6 +100,8 @@ TERM_CAUSES = {
     "unknown_termination": "未归因终止",
     "engine_crash": "引擎崩溃",
     "daemon_shutdown": "守护进程退出",
+    # Issue #6128：ACP 引擎通过 stopReason=error 自报的失败不是信号终止，
+    # 保留独立 cause 以免落库被兜底成 SandboxEvicted/SIGHUP。
     "self_reported_error": "引擎自报错误",
 }
 _CAUSE_PHASE_ERROR_TYPE = {
@@ -189,6 +197,8 @@ _WORKSPACE_ERROR_CODES = frozenset((
     _WORKSPACE_BASELINE_UNAVAILABLE_CODE, _WORKSPACE_BASELINE_MISMATCH_CODE,
     _WorkspaceErrorCode.GIT_DISK_FULL.value,
     _WorkspaceErrorCode.WORKSPACE_NO_SPACE.value))
+# Issue #5380：只有真实终止信号码才附 cause/信号名。-1 是 service.fail_task 的默认
+# 哨兵退出码（并非 POSIX 信号），不能据此伪造 SIGHUP(cause=sandbox_evict)。
 _TERMINATION_SIGNAL_EXITS = frozenset((-15, -9))
 
 
@@ -297,6 +307,8 @@ def _resolve_attribution(message: str, exit_code=None, *, cause_label: str = "",
         stage = _stage_override(stage_text or message, exit_code, upstream=upstream)
         return (stage["phase"], stage["error_type"],
                 stage.get("upstream_error_type", upstream), stage.get("cause", ""))
+    # Issue #6045：仓库归档是外部状态故障，优先于退出码推断（fail_task 的 -1
+    # 哨兵不得把它误判成 ProcessKilled/terminated）。
     if is_repo_archived_error(stage_text or message):
         _cause = (_term_cause_text(message, exit_code)
                   if _is_real_termination(exit_code) else "")
@@ -727,6 +739,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         info["suggested_command"] = _cmd
     if exit_code is not None:
         info["exit_code"] = exit_code
+    # Issue #6045：归档失败优先于通用分类，统一补齐结构化证据字段。
     if is_repo_archived_error(_message) or _ec == REPO_ARCHIVED:
         info.update(_repo_archived_enrichment(
             _message, error_code=_ec, request_id=request_id,
@@ -751,6 +764,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         _rec = _clip(recovery, MAX_MESSAGE)
         if _rec:
             info["recovery"] = _rec
+    # Issue #5068：自动补齐可重试提示字段。
     info.update(_retry_fields(
         error_class=error_class, message=message, exit_code=exit_code,
         retryable=retryable, suggested_action=suggested_action,
@@ -793,6 +807,7 @@ def parse_failure_info(raw) -> dict:
         val = data.get(key)
         if val is not None and str(val).strip():
             out[key] = _clip(val, _attr_caps.get(key, MAX_FIRST_FRAME))
+    # Issue #5068：可重试提示字段原样保留，旧事件缺字段不补（前端降级原文案）。
     for key in _RETRY_TEXT_KEYS:
         val = data.get(key)
         if val is not None and str(val).strip():
@@ -1021,6 +1036,8 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             _structured = _ev
             break
     if fake_completion:
+        # Issue #5068：假完成 = exit 0 但无可信产出（empty_output），未显式给出
+        # 分类时按该口径落可重试建议，避免默认 task_failure/需人工介入与 Spec 相反。
         _ec = str(error_class or "").strip()
         if not _ec and (exit_code is None or exit_code == 0):
             try:
@@ -1034,6 +1051,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             exit_code=exit_code, error_class=_ec)
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
     stage_text = _workspace_stage_text([result] + list(errors or []))
+    # Issue #6045：展示文本可能被截断掉 request-id，从完整 errors 兜底提取。
     _req_id = str(_structured.get("request_id") or "") or extract_request_id(message)
     if not _req_id:
         for _ev in (errors or []):

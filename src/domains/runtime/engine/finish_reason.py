@@ -10,6 +10,7 @@ FINISH_BLOCKED_PERMISSION = "blocked_permission"
 FINISH_CANCELLED = "cancelled"
 FINISH_FAILED = "failed"
 
+#: Spec 要求的终态分类（``failed`` 为普通失败兜底值，不改变五项业务语义）。
 FINISH_REASONS = (
     FINISH_COMPLETED,
     FINISH_TIMEOUT,

@@ -15,6 +15,8 @@ def build_skill_version_fork_detail(check: dict | None) -> dict:
     check = check if isinstance(check, dict) else {}
     fork = bool(check.get("fork"))
     _available = bool(check.get("available"))
+    # Issue #6209 review：分叉 → fork 原因码；不可用（无基线可比）不得标成
+    # 「已对齐」——若派发单消费 reason_code 会误报为一致，需独立原因码。
     if fork:
         _reason_code = REASON_SKILL_VERSION_FORK
     elif not _available:
@@ -70,6 +72,8 @@ def dispatch_thresholds() -> dict:
         "max_consecutive_failures": int(_hs._MAX_CONSECUTIVE_FAILURES),
         "min_samples": int(_hs._MIN_SAMPLES),
         "heartbeat_stale_seconds": int(_hs._heartbeat_stale_threshold()),
+        # 失败率当前不单独设硬阈值：风险经 consecutive_failures / 健康分折算，
+        # 具体 failure_rate 值仍在 candidates[] 中透出（Spec 可追溯要求）。
         "failure_rate": None,
         "source": ("health_scorer._HEALTH_THRESHOLD/HEALTH_SCORE_THRESHOLD, "
                    "_MAX_CONSECUTIVE_FAILURES/HEALTH_MAX_CONSECUTIVE_FAILURES, "
@@ -207,6 +211,8 @@ def evaluate_engine_dispatch(runtime_id: int, thresholds: dict | None = None,
         min_samples = int(th.get("min_samples") or 0)
         max_cf = int(th.get("max_consecutive_failures") or 0)
         cf_applicable = total is None or int(total) >= min_samples
+        # 口径与 health_scorer.is_healthy 一致：全量样本下连败超限直接拒派；
+        # 小样本豁免连败（#439），不在此误报。
         if cf is not None and cf_applicable and int(cf) >= max_cf:
             reasons.append(REASON_FAILURE_RATE)
             rules.append({
@@ -312,6 +318,8 @@ def build_dispatch_failure_detail(runtime_ids: list[int], scene_id: str = "",
         summary = (f"场景绑定的 {len(candidates)} 台引擎均未满足派发门槛（原因：{_text}），"
                    f"任务无法派发（scene={scene_id}, agent={agent_type}）")
     else:
+        # 全部候选心跳/健康分均达标却仍被拒：真实拦截来自下游派发门槛
+        # （角色能力匹配 / 后端健康态熔断等），据实说明，绝不误报「全部离线/门槛不足」。
         reason_code = REASON_ELIGIBLE
         all_offline = False
         summary = (f"场景绑定的 {len(candidates)} 台引擎心跳/健康分均达标，未被心跳/健康分/"

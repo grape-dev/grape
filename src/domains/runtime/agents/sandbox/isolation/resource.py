@@ -70,6 +70,7 @@ def _detect_cgroup_version() -> int:
             return 1
     except Exception:
         pass
+    # 降级：检查路径
     if os.path.exists("/sys/fs/cgroup/cgroup.controllers"):
         return 2
     if os.path.isdir("/sys/fs/cgroup/memory"):
@@ -114,11 +115,17 @@ class CgroupLimiter:
                     f'echo $$ > {cgroup_procs} 2>/dev/null; {ulimit_str}; exec "$@"',
                     "--"] + cmd
         elif self._created and self._cgroup_version == 1:
+            # v1 仅兼容保留：只写 memory 子系统 tasks。
+            # 未写 cpu/pids 子系统的 tasks + cgroup.procs——多线程进程子线程可能不在限制内。
+            # 如需完整 v1 支持：补写 /sys/fs/cgroup/cpu/{name}/tasks + /sys/fs/cgroup/pids/{name}/tasks
+            # + cgroup.procs（进程级）确保整个进程组迁入。
+            # 当前环境为 cgroup v2，v1 路径实际不触发。
             mem_procs = f"/sys/fs/cgroup/memory/{self._name}/tasks"
             return ["sh", "-c",
                     f'echo $$ > {mem_procs} 2>/dev/null; {ulimit_str}; exec "$@"',
                     "--"] + cmd
         else:
+            # cgroup 不可用——纯 ulimit 兜底
             return ["sh", "-c",
                     f'{ulimit_str}; exec "$@"',
                     "--"] + cmd

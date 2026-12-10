@@ -4,6 +4,12 @@ import sys
 import time
 import urllib.request
 
+# 同口径说明（QA 复审④）：REQUIRED_PATH_PREFIXES/DEFAULT_MIN_ENDPOINTS 为六组前缀与
+# 基线的权威定义，测试侧一律 import 不重复定义；<version>:<source> 缓存 key、
+# 缓存读取（_cache_version_key/load_cached_contract）与拉取优先级（CONTRACT_FETCH_PATHS，
+# 镜像 grape-cli contracts._CONTRACT_PATHS）与 CLI 侧为自包含双实现——CLI 改缓存
+# 命名/路径会静默漂移，口径由 tests/test_issue_1616_contract_guard.py::
+# 六组必备业务 path 前缀（Issue #1616 Spec 验收口径）
 
 REQUIRED_PATH_PREFIXES = (
     "/api/git-repo/",
@@ -14,8 +20,11 @@ REQUIRED_PATH_PREFIXES = (
     "/api/repos",
 )
 
+# 全量契约端点基线（2026-11 实测 261；runtime-only 退化形态约 54）
 DEFAULT_MIN_ENDPOINTS = 261
 
+# CLI 拉取契约的优先路径（与 grape-cli contracts._CONTRACT_PATHS 一致：
+# /static/openapi.json 公开无鉴权优先，/openapi.json 兼容兜底）
 CONTRACT_FETCH_PATHS = ("/static/openapi.json", "/openapi.json")
 
 GUARD_DISABLE_ENV = "GRAPE_CONTRACT_GUARD_DISABLED"
@@ -23,12 +32,20 @@ MIN_ENDPOINTS_ENV = "GRAPE_CONTRACT_MIN_ENDPOINTS"
 CONFIG_DIR_ENV = "GRAPE_CONFIG_DIR"
 FETCH_TIMEOUT_ENV = "GRAPE_CONTRACT_FETCH_TIMEOUT"
 
+# Issue #2085：guard 失败信号外发口径（权威定义，测试 import 不重复）。
+# - degraded：检出 CLI 缓存退化/缺失（即便随后重建成功也计——退化本身是事件）；
+# - rebuild_failed：从主控重建缓存失败（warn-only，worker 继续带退化契约跑）。
+# 与 src/observability.CONTRACT_GUARD_OUTCOMES 为自包含双实现（本模块不 import
+# src.observability——worker 包闭包内没有它），口径由漂移看护测试锁定。
 ALERT_OUTCOMES = ("degraded", "rebuild_failed")
 
 ALERT_SIGNAL_PATH = "/api/runtime/contract-guard/signal"
 
+# 上报失败（死地址/无 token）的本地兜底落点：cache_dir 内追加写 JSONL，
+# 值守可从此文件发现「上报链路自身不可用」的 worker（恰逢死地址的场景）。
 ALERT_FALLBACK_FILE = "contract-guard-alerts.jsonl"
 
+# 重建拉取超时（秒）：启动链路调用，双路径最坏 2×timeout，取小值避免拖慢 worker 启动
 FETCH_TIMEOUT_S = 8.0
 
 
@@ -275,6 +292,8 @@ def main(argv: list[str] | None = None) -> int:
     def _log(msg: str):
         print(f"[start-worker] {msg}", file=sys.stderr)
 
+    # Issue #2085：preflight 链路同样外发失败信号（运行时 env 已由启动脚本 source，
+    # RUNTIME_TOKEN/RUNTIME_SERVER_URL 可用；上报失败由 http_alert_sink 落本地兜底）。
     result = run_startup_check(log=_log, alert_sink=http_alert_sink())
     if result.get("status") in ("ok", "rebuilt"):
         return 0

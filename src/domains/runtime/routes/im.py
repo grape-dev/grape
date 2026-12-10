@@ -265,6 +265,7 @@ def im_set_installation_status(installation_id: str, body: InstallationStatusBod
     return {"installation_id": installation_id, "status": new_status}
 
 
+# 引擎总开关仍可用文件/env（data/im_engine_mode / GRAPE_IM_ENGINE）→ 5s watcher 生效。
 
 
 class DingtalkCardSetupBody(BaseModel):
@@ -360,6 +361,7 @@ async def im_dingtalk_card_setup_save(
     from src.domains.runtime.im.adapters.dingtalk.cards import set_card_mode_file
     mgmt.installation_set_config_and_fingerprint_any(
         json.dumps(cfg, ensure_ascii=False), fingerprint(cfg), body.installation_id)
+    # 全局开关：还有别的安装启用着就不能关（订阅 topic 是进程级/渠道级）
     enabled_other = False
     if not body.template_id.strip():
         for (raw_cfg,) in mgmt.installation_active_configs_by_type_any("dingtalk"):

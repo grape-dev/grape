@@ -14,6 +14,7 @@ def bind(user_id: str, open_id: str, feishu_name: str = "", *, app_id: str) -> b
 def write_back(user_id: str, open_id: str, feishu_name: str, *, app_id: str) -> None:
     if not (user_id and str(user_id or "") not in ("", "0")):
         return
+    # P3-5c：unified_user_mapping 是 mgmt 基表；runtime/IM 进程写入走 mgmt lib + 幂等意图
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_wb
     _mg_wb = _mgmt_lib_wb(foreign_only=True)
     if _mg_wb is not None:
@@ -54,6 +55,7 @@ def resolve_open_id_by_user(user_id: str) -> str:
 def resolve_open_id_for_login(gitcode_user: str, repo_key: str = "") -> str:
     if not gitcode_user:
         return ""
+    # S54 身份优先
     try:
         from src.kernel.repo_key import parse_repo_key
         from src.domains.mgmt.public import resolve_user_id_by_platform_login
@@ -66,6 +68,7 @@ def resolve_open_id_for_login(gitcode_user: str, repo_key: str = "") -> str:
     except Exception as _e:
         log.warning(f"channel_directory.resolve_open_id_for_login: identity-first failed "
                     f"(user={gitcode_user!r}, repo={repo_key!r}): {_e}")
+    # FR-CQ-1: um 名字域兜底（列名由 owner 域白名单挑，本模块不拼 SQL）
     from src.kernel.repo_key import um_column_for_repo
     _col = um_column_for_repo(repo_key)
     if not _col:
@@ -91,6 +94,7 @@ def reverse_lookup_by_open_id(open_id: str) -> dict:
 def clear_for_app(old_app_id: str) -> None:
     if not old_app_id:
         return
+    # P3-5c：跨域写走 mgmt lib；app 作用域必须保留（WHERE app_id=?）
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_ca
     _mg_ca = _mgmt_lib_ca(foreign_only=True)
     if _mg_ca is not None:
@@ -113,6 +117,7 @@ def clear_for_app(old_app_id: str) -> None:
 def clear_for_user(user_id: str) -> None:
     if not user_id:
         return
+    # P3-5c：跨域写走 mgmt lib；user 作用域必须保留（WHERE user_id=?）
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_cu
     _mg_cu = _mgmt_lib_cu(foreign_only=True)
     if _mg_cu is not None:
@@ -136,6 +141,7 @@ def clear_for_user(user_id: str) -> None:
 def set_gitcode_nickname(user_id: str, nickname: str) -> None:
     if not user_id:
         return
+    # P3-5c：跨域写走 mgmt lib
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_nk
     _mg_nk = _mgmt_lib_nk(foreign_only=True)
     if _mg_nk is not None:

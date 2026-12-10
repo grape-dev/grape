@@ -10,15 +10,45 @@ from datetime import datetime, timedelta, timezone
 from src.kernel.config import log
 from src.kernel.session_manager import db, db_lock
 
+# 300s 来源见本文件顶部 CONSUMED_RETENTION_HOURS 处的实测（最大消费 5s，60 倍余量）
 DEFAULT_LEASE_SECONDS = 300
 DEFAULT_MAX_ATTEMPTS = 5
+# Issue #4458 复审（Required-3）：5xx 落库的**占位行**状态。它不参与 claim
+# （claim 只看 pending/failed/processing），只为在「enqueue 失败 / 仓删失败」这两条
+# 没有真实投递行的路径上留下 last_error/attempts；上游重投同一 delivery 时由
+# enqueue_webhook 升级成 pending（不会把真实重投吞成 duplicate）。
 FAILURE_PLACEHOLDER_STATUS = "orphan_5xx"
+# 消费期租约续期间隔：取租约的 1/6（PR #1854 的 60s/10s 同比例）。流水线时长可能
+# 远超租约，不续期就会被第二个 worker 重复认领 → 同一投递双跑。
 LEASE_RENEW_INTERVAL = DEFAULT_LEASE_SECONDS / 6
+# 清理：只清 consumed（已完成）且超过 24h 的行；pending/failed 永不清（长故障期
+# 间投递必须保活）。dead 保留 7 天供排查后再清。
+# 数值来源（2026-11-23 本机生产库实测，复审 B2）：
+#   SELECT COUNT(*), SUM(status='consumed'), MAX(attempts) FROM grape_t_webhook_inbox;
+#   → 330 条投递 / 330 条 consumed / 最大 attempts = 0（即零重试）
+#   SELECT TIMESTAMPDIFF(SECOND, claimed_at, finished_at) ... → 最短 0s、均值 0.31s、最长 5s
+# 据此取：租约 300s = 实测最大消费时长 5s 的 60 倍；保留期 24h / dead 7d / 轮询 1.0s
+# 由该分布推导（1s 轮询给单条投递增加 <1s 端到端延迟，远小于 5s 上界）。
 CONSUMED_RETENTION_HOURS = 24
 DEAD_RETENTION_DAYS = 7
+# attempts/backoff 依据：实测 330 条投递零重试（MAX(attempts)=0），说明单次消费成功率极高；
+# 5 次上限用于吸收上游瞬时故障（平台在故障期会持续重投，见各平台 webhook 重投策略），
+# 5s→900s 指数退避把 5 次尝试压在 ~15 分钟内，避免长时间占住 worker 又给上游恢复留窗口。
+# 超期仍未消费成功的 pending/failed 搬归档（A7 有界增长）；保留期取 30 天，大于
+# 平台重投窗口一个量级，排障时仍可回看。
 PENDING_ARCHIVE_DAYS = 30
+# 归档本身也要有保留期，否则「只写不删」把无界增长从主表搬到归档表（复审 A7 残留）。
+# 180 天口径（审查 B2）：归档行只来自 dead 投递与超 30 天未消费的 pending，实测 330 条
+# 投递中这些行为 0，写入速率远低于主表；保留 180 天 = 最长活跃保留期 30 天的 6 倍，
+# 覆盖一个季度内的故障复盘窗口，同时让归档表保持有界。
+# 复核脚本与原始结果见 docs/issue-3580/measurements.md。
 ARCHIVE_RETENTION_DAYS = 180
+# 清扫节奏 1h（审查 B2）：单次 purge 实测 3 ms（400 行）/ 158 ms（50k 行，约现有投递量
+# 的 150 倍），成本远低于收益；1h = 消费保留期 24h 的 1/24 → 过期行最长滞留 1 小时，
+# 相对 24h 桶的溢出 ≤4%。复跑口径见 measurements.md §7.1。
 PURGE_INTERVAL_SECONDS = 3600
+# 60s 口径（审查 B2）：obs_metric_rollup 的 resolution='minute' 桶粒度就是 1 分钟，
+# 导出快于此间隔只会反复覆盖同一桶（白写），慢于它则面板出现空桶；取 60s 与之对齐。
 METRICS_INTERVAL_SECONDS = 60
 
 _DELIVERY_HEADERS = (
@@ -83,12 +113,18 @@ def enqueue_webhook(*, repo_key: str, provider: str, event_header: str,
         row = c.fetchone()
         if row:
             if row[1] == FAILURE_PLACEHOLDER_STATUS:
+                # 5xx 落库留下的占位行不是有效投递：上游重投必须**入队**，
+                # 否则 duplicate=True 会静默吞掉这次真实重投（见 record_webhook_failure）。
                 return _promote_placeholder(
                     c, row[0], provider=provider, event_header=event_header,
                     payload=payload, headers_json=headers_json, now=now,
                     max_attempts=int(max_attempts))
             return {"id": row[0], "status": row[1], "duplicate": True}
         try:
+            # Issue #3580 复审：显式写 last_error —— MySQL 下 TEXT 列带不了 DEFAULT ''，
+            # 省略该列会在严格模式报 1364（SQLite 测不出来）。
+            # 主键由客户端生成（A12）：自增 id 在搬迁/回绕后不再全局唯一，
+            # 而 id 是对外投递句柄；这里入队即写入 UUID。
             inbox_id = new_inbox_id()
             c.execute(
                 "INSERT INTO grape_t_webhook_inbox "
@@ -101,6 +137,7 @@ def enqueue_webhook(*, repo_key: str, provider: str, event_header: str,
             db.commit()
             return {"id": inbox_id, "status": "pending", "duplicate": False}
         except Exception as e:
+            # 并发同投递：唯一键冲突后读已有行（不静默吞掉其它错误）
             db.rollback()
             c.execute(
                 "SELECT id, status FROM grape_t_webhook_inbox "
@@ -168,6 +205,12 @@ def record_webhook_failure(*, repo_key: str, provider: str, headers: dict,
         conn, owned = _open_failure_conn()
         with _FAILURE_LOCK:
             c = conn.cursor()
+            # Issue #4458 复审（Required-3）：**upsert**。enqueue 失败的投递已经
+            # rollback、仓删事件根本不入队，两条 500 路径按 UPDATE 打不中任何行
+            # （updated=False），last_error/attempts 全丢。改为先 INSERT 占位行再
+            # 冲突更新：占位行 status=FAILURE_PLACEHOLDER_STATUS 不参与 claim，
+            # 上游重投时由 enqueue_webhook 升级成 pending（不吞事件）。
+            # payload 留空：失败消息本身已进 last_error，占位行只为留痕、避免大字段膨胀。
             c.execute(
                 "INSERT INTO grape_t_webhook_inbox "
                 "(id, repo_key, provider, delivery_id, event_header, payload, headers, "
@@ -208,6 +251,9 @@ def claim_next(owner: str, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> "dict 
             "WHERE ((status IN ('pending','failed') AND next_attempt_at<=?) "
             "       OR (status='processing' AND lease_expires_at<? AND lease_expires_at!='')) "
             "AND (claim_owner='' OR lease_expires_at<?) "
+            # 主键改 UUID 后不能再按 id 排序：随机序会打乱同仓事件顺序（closed 先于
+            # opened 被消费）。按 created_at（ISO 字面量，字典序=时间序）再按 id 兜底，
+            # 配合 idx_webhook_inbox_status_created(status, created_at) 走索引。
             "ORDER BY created_at, id LIMIT 1", (now, now, now))
         row = c.fetchone()
         if not row:
@@ -265,6 +311,8 @@ def finish_claim(item_id: str, owner: str, *, ok: bool, error: str = "",
             return {"id": str(item_id), "status": "lost"}
         attempts, max_attempts = int(row[0]), int(row[1])
         if ok:
+            # 成功也保留 note（如「unhosted: skipped」）：这条投递为什么被消费掉，
+            # 事后只能从库里看，不能只活在一次日志里。
             c.execute(
                 "UPDATE grape_t_webhook_inbox SET status='consumed', finished_at=?, "
                 "last_error=?, claim_owner='', lease_expires_at='', updated_at=? "
@@ -356,6 +404,7 @@ def emit_inbox_metrics() -> dict:
         from src.domains.insight import public as _insight
         if not _insight.available():
             return stats
+        # 状态口径与 inbox_metrics 一致（processing 是租约占用的真实状态）
         for metric in ("pending", "processing", "failed", "dead", "consumed",
                        "open_rows", "retries_total", "lease_expired"):
             if metric in stats:
@@ -455,11 +504,16 @@ def ensure_webhook_inbox_table() -> bool:
             c.execute(_WEBHOOK_INBOX_DDL)
             db.commit()
         migrate_inbox_ids_to_uuid()
+        # 归档表必须先建：索引遍历同时覆盖两张表，归档表缺失会让
+        # idx_webhook_inbox_archived 报 "no such table" 被跳过（B1 同类静默缺口）。
         ensure_webhook_inbox_archive_table()
         from src.domains.runtime.schema_ddl import _WEBHOOK_INBOX_INDEXES
 
         with db_lock:
             c = db.cursor()
+            # 索引 SQL 必须在两个后端都能执行：MySQL 无 IF NOT EXISTS + TEXT 需前缀长度，
+            # SQLite 恰好相反（支持 IF NOT EXISTS、不支持前缀长度）。按后端择一，
+            # 任一后端静默跳过都会让 A7 的索引治理只在一边生效（评审 B1）。
             from src.kernel.mysql_compat import get_db_backend
 
             _mysql = get_db_backend() == "mysql"
@@ -532,6 +586,8 @@ async def _run_with_lease(item: dict, owner: str, *, pipeline=None,
             log.warning(f"webhook inbox lease renew failed id={item['id']}: {e}")
             continue
         if not renewed:
+            # 租约已被别人拿走：这条投递可能已在别处重跑，交给 finish 的
+            # claim_owner 条件判 lost（不会覆盖别人的结果）。
             log.warning(f"webhook inbox lease lost id={item['id']} owner={owner}")
             break
     return await task
@@ -542,6 +598,8 @@ _ARCHIVE_COLUMNS = ("repo_key, provider, delivery_id, event_header, payload, hea
                     "next_attempt_at, last_error, created_at, updated_at, finished_at")
 
 
+# Issue #4458 B 组：purge 分段大小。实测事故形态是「一次 DELETE 扫全表」在
+# db_lock 里跑 100s 级；按批 select→delete 把单次持锁上界压到一批的代价。
 PURGE_BATCH_SIZE = 500
 
 
@@ -600,10 +658,14 @@ def purge_finished(retention_hours: int = CONSUMED_RETENTION_HOURS,
     stale = _purge_segment(
         "grape_t_webhook_inbox",
         "status IN ('pending','failed') AND created_at<?", (stale_before,), archive=True)
+    # Issue #4458 复审（Required-3）：5xx 占位行也必须**有界**——它不参与 claim，
+    # 不会自己转成 consumed/dead，只靠本段按 dead 同口径（7 天）先归档再删。
     orphan = _purge_segment(
         "grape_t_webhook_inbox",
         "status=? AND updated_at<?", (FAILURE_PLACEHOLDER_STATUS, dead_before), archive=True)
     archive_deleted = 0
+    # 归档表无主键 id（唯一键是 repo_key/delivery_id/archived_at），保留单批删除；
+    # 它只承接 dead/超期 pending，量级远小于主表，不是事故中的 100s 持有路径。
     try:
         with db_lock:
             c = db.cursor()

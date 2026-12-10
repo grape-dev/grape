@@ -108,6 +108,8 @@ def is_shell_wrapper(cli_path: str) -> bool:
 
 
 _ENGINE_WINDOWS_PATHS: dict[str, list[str]] = {
+    # issue #351: exe 候选排在 cmd 之前（cmd 壳会截断多行提示词），
+    # cmd 保留作旧环境兼容兜底（调用方 WARN 告警）。
     "opencode": [
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "npm", "opencode.exe"),
         os.path.join(os.environ.get("APPDATA", ""), "npm", "opencode.exe"),
@@ -141,6 +143,13 @@ _ENGINE_WINDOWS_PATHS: dict[str, list[str]] = {
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "cursor", "cursor.exe"),
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "cursor", "cursor.cmd"),
     ],
+    # aishell-dsh（2026-11-06 二期 Windows 对接）：AI Shell 桌面安装的 CLI 启动器。
+    # exe 形态不存在——AI Shell.exe 是 Electron 外壳，aishell CLI 唯一入口是
+    # resources/runtime/cli/bin/aishell.cmd（ELECTRON_RUN_AS_NODE=1 + DSH_HOME=
+    # %USERPROFILE%\.aishell 钉死，对齐 Linux 启动器）。.cmd 不命中 issue #351 的
+    # 多行截断雷：ACP 模式 argv 只有 ["acp"]，prompt 走 stdin 不经 cmd 壳。
+    # 桌面端 command-path.ps1 有把该目录发布进用户 PATH 的机制，但 grape 发现链
+    # 不依赖它（未启动过桌面的机器 PATH 无此项），故落兜底路径。
     "aishell": [
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "AI Shell",
                      "resources", "runtime", "cli", "bin", "aishell.cmd"),
@@ -193,6 +202,12 @@ def engine_search_paths(engine_name: str) -> list[str]:
     if not cli:
         return []
     candidates = [os.path.join(os.path.expanduser("~"), ".local", "bin", cli)]
+    # Issue #471-C2(ACP)：codearts 双版本安装位兜底——外部版 26.x 与内部版 2.x
+    # 都不走系统包管理器，PATH 未必含其安装目录（普通 worker systemd 环境实证）。
+    # 内部版 runtime 包标准解包位 ~/runtime/codearts/installers/bin/（8090 形态）
+    # 与华为包通用安装位 ~/.codeartsdoer/installers/（沙箱同路径）。两版本
+    # 的防伪由 discover 层 codearts_acp_capable 行为探测负责（acp --help 是否
+    # not supported），本函数只管"找到可执行文件"，不做版本判定。
     if cli == "codearts":
         home = os.path.expanduser("~")
         candidates.append(os.path.join(home, "runtime", "codearts",
@@ -225,8 +240,18 @@ def engine_skill_dirs(engine_name: str) -> list[str]:
         "hermes": [os.path.join(home, ".hermes", "skills")],
         "opencode": [os.path.join(home, ".config", "opencode", "skills")],
         "codearts": [os.path.join(home, ".codeartsdoer", "cli-data", "system", "skills")],
+        # hwcloud(AIShell) 双路径：~/.agents/skills 是 openagent 原生全局 skill 根
+        # （acp/server.go:1846 约定，agent 任务执行时实际读取），~/.hwcloud/skills 为
+        # grape 侧自定义。多路径列表天然支持——另可用 RUNTIME_EXTRA_SKILL_DIRS
+        # env（冒号分隔）追加任意目录，扫描时合并进所有引擎。
         "hwcloud": [os.path.join(home, ".agents", "skills"),
                     os.path.join(home, ".hwcloud", "skills")],
+        # dsh(DeepSeek Harness)：用户级 skill 根为 <dshHome>/skills（默认 ~/.dsh/skills）。
+        # 依据 dsh-skill-filesystem/lib/index.js:roots() —— 它扫三处：
+        #   project-dsh  <projectRoot>/.dsh/skills      （项目级，随任务工作区走）
+        #   project-agents <projectRoot>/.agents/skills
+        #   user-dsh     <dshHome>/skills               （← 平台投送落点，本行即此）
+        # 另有 customSkillDirs 可配置，但平台按现有约定只投 user 级。
         "dsh": [os.path.join(home, ".dsh", "skills")],
         "atomcode": [os.path.join(os.path.expanduser(os.environ.get("ATOMCODE_HOME") or "~/.atomcode"), "skills")],
     }

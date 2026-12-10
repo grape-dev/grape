@@ -5,6 +5,7 @@ from src.kernel.config import log, CONFIG_DIR
 from src.kernel.session_manager import db, db_lock
 
 
+# 引导任务类型（模板配置可扩展，此处仅作默认标题派生/兜底说明，不写全量枚举）
 _DEFAULT_TITLES = {
     "experience": "引导·快速部署体验",
     "dev": "引导·二次开发",
@@ -155,10 +156,13 @@ def cleanup_stale_repo_data(repo_key: str):
                 total += c.rowcount
             except Exception:
                 pass
+            # 5. onboarding 幂等标记
             try:
                 _ob_keys = []
                 for k in keys:
                     _ob_keys.append(f"onboarded:{k}")
+                    # task 级完成标记：onboarded_task:{repo}:{type}
+                    # 前缀相等而非 LIKE：k 里可能带下划线，`_` 是 LIKE 单字符通配符
                     _pfx = f"onboarded_task:{k}:"
                     c.execute("SELECT `key` FROM meta WHERE substr(`key`, 1, ?) = ?",
                               (len(_pfx), _pfx))
@@ -289,6 +293,9 @@ def _create_onboarding_tasks(repo_key: str, owner: str, template_id: str = "") -
         _repo_scene = get_repo_scene(repo_key) or ""
     except Exception:
         pass
+    # 解析 scene_user_id（owner → user_id）
+    # Issue #4486：解析不出时不要写 0 —— 先回退目标场景归属人，仍无则传 None
+    # 保留旧值（新建为空），避免后续任务 user_id=0 在个人引擎池里永久认领不到。
     _scene_uid = ""
     try:
         from src.domains.runtime.routes.tasks import _get_user_id_by_gitcode

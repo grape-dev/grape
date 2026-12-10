@@ -115,6 +115,7 @@ def _parse_scalar_or_flow(s: str, warnings: list | None = None):
             result[_unquote(k)] = _parse_scalar_or_flow(v, warnings)
         return result
     if s.startswith("[") and s.endswith("]"):
+        # Issue #3874：流式列表同样降级为非阻断 warning（返回空串占位）。
         msg = ("fallback parser cannot parse YAML flow sequences (value: %r); "
                "that value is skipped and model validation may be incomplete" % s)
         if warnings is not None:
@@ -180,6 +181,7 @@ def _fallback_parse(text: str, warnings: list | None = None) -> dict:
             else:
                 item[_unquote(k)] = {}
                 i += 1
+            # 同一项的其余键（`- provider: p1` 之后的 `  model: m1` 等）
             if i < len(lines) and lines[i][0] > indent and not _is_item(lines[i][1]):
                 more, i = parse_block(i, lines[i][0])
                 if isinstance(more, dict):
@@ -278,6 +280,7 @@ def _fallback_entries(cfg: dict, warnings: list) -> list[dict]:
     for key in ("fallback_providers", "fallback_model"):
         raw = cfg.get(key)
         if isinstance(raw, str) and raw.strip():
+            # 旧键 `fallback_model` 的历史写法是裸模型名标量；同样纳入校验（网关回落主网关）
             candidates = [{"model": raw.strip()}]
         elif isinstance(raw, dict):
             candidates = [raw]
@@ -388,6 +391,13 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
                 "warnings": [f"cannot parse config.yaml ({e}); validation skipped"],
                 "key_env_names": []}
 
+    # 对齐 hermes `_normalize_root_model_keys`：兼容 configure-model.sh 实际产出的
+    # 「顶层 provider/base_url/api_base + 标量 model」写法。hermes 加载时自动归位为
+    # model:{default, provider, base_url}；grape 侧此前没归位 → 标量 model 使
+    # isinstance(cfg["model"], dict) 为假 → default_model 空、网关解析为空
+    # → 误判 "provider not usable: no (base_url, api_key) target
+    # (model.default is not configured)" → 引擎注册被拒（healthy=0）。
+    # 归位只在 model.* 为空时兜底，不覆盖显式配置（与 hermes 语义一致）。
     model_cfg = cfg.get("model")
     if isinstance(model_cfg, str):
         model_cfg = {"default": model_cfg}
@@ -568,6 +578,7 @@ def check_models_against_gateway(config: dict, fetch=None, timeout: float = GATE
             "warnings": list(config.get("warnings", []))}
 
 
+# ===== 探活期最小模型调用（Seam B 后端，Issue #2545）=====
 
 def minimal_model_call(config: dict, timeout: float = GATEWAY_TIMEOUT, post=None) -> tuple[bool, dict]:
     targets = config.get("targets") or []
@@ -592,6 +603,7 @@ def minimal_model_call(config: dict, timeout: float = GATEWAY_TIMEOUT, post=None
     return True, {"model_call": "http_%s (not model-not-found, ignored)" % status}
 
 
+# ===== Issue #3820：opencode 模型名对齐校验（启动/注册 + 探活共用）=====
 
 MODEL_CHECK_DISABLED_ENV = "GRAPE_MODEL_CHECK_DISABLED"
 MODEL_CHECK_SKIPPED_MARKER = "模型检查已跳过（人工指定）"
@@ -754,6 +766,10 @@ def read_opencode_model_config(config_path: str | None = None,
     raw_model = str(cfg.get("model") or "").strip()
     provider_id, default_model = split_model_prefix(raw_model, provider_ids)
     if not provider_id:
+        # Issue #3822 审查 Required：顶层 `model` 恒为 opencode 的 `provider/model-id` 写法，
+        # provider 段未在 `provider` 块声明（内置 provider 形态，如 `deepseek/<id>`）时
+        # split 会原样保留整串 → 探活/比对把带前缀名发给网关 → 404 Model not found 误判
+        # unhealthy。此处仍剥前缀取裸 id，provider_id 留空（跳过「provider not found」误告警）。
         head, sep, rest = raw_model.partition("/")
         if sep and head and rest:
             default_model = rest
@@ -796,6 +812,8 @@ def read_opencode_model_config(config_path: str | None = None,
         raw_models = _opencode_models(provider)
         models: list[str] = []
         for raw_id in raw_models:
+            # Issue #3822 前缀归一：`opengw/<id>` 与 `<id>` 是同一模型（比对口径取裸 id）；
+            # 但键本身带重复 provider 前缀时 opencode 本地查表会失败 → 记录可执行诊断。
             prefix, bare = split_model_prefix(raw_id, {pid})
             if prefix and bare:
                 local_issues.append({"code": "prefixed_key", "provider": pid,
@@ -822,6 +840,7 @@ def read_opencode_model_config(config_path: str | None = None,
         warnings.append("opencode provider '%s' not found; default model is not validated"
                         % provider_id)
     else:
+        # 探活最小调用固定打 targets[0]——default 模型所在网关必须排首位
         for idx, t in enumerate(targets):
             if default_model in t["models"]:
                 if idx:
@@ -1023,6 +1042,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("usage: python -m src.runtime.engine_model --check [--hermes-home <dir>]")
         return 2
+    # Issue #4526（A 档）：安装期逃生门必须在 CLI 入口生效。
+    # 此前 GRAPE_MODEL_CHECK_DISABLED 只在 validate_engine_model / probe_engine_model_call
+    # 生效，`--check`（安装脚本唯一入口）不读该变量 → 逃生门对安装期实际无效。
+    # 命中时显式打印固定文案（不得静默通过），退出码 0 让安装继续。
     if _model_check_disabled():
         print("[model-check] SKIPPED: %s - %s=1 was set manually; install continues and the "
               "misalignment (if any) is reported per engine at registration/dispatch."
@@ -1045,6 +1068,8 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
+# ===== Issue #865 服务端兜底段（!1657 移植漏带，自平台线整段补齐）=====
+# 平台线单机解析器 + _PARSERS + 指纹缓存 + detect_engine_model（settings.py #865 引用）
 _MAX_MODEL_LEN = 120
 
 
@@ -1071,6 +1096,8 @@ def _hermes_model() -> str:
         return ""
     with open(path, encoding="utf-8") as f:
         raw = f.read()
+    # worker 环境可能无 pyyaml（requirements-worker.txt 未含）——正则兜底：
+    # 只在 model: 段内取 default: 值，不碰 api_key/base_url。
     try:
         import yaml  # type: ignore
         cfg = yaml.safe_load(raw) or {}
@@ -1098,6 +1125,7 @@ def _opencode_model() -> str:
 
 
 def _codearts_model() -> str:
+    # CODEARTS_MODEL 显式覆盖优先（与 runtime/codearts.py build_args 口径一致）
     env_model = _sanitize(os.environ.get("CODEARTS_MODEL"))
     if env_model:
         return env_model
@@ -1131,6 +1159,9 @@ def _aishell_dsh_model() -> str:
                     return _sanitize(cfg.get("model"))
         except Exception:
             pass
+        # 正则兜底（无 pyyaml）：agent-default-model 段内的 model。
+        # [^\S\n]* 只吃行内空白——贪婪 \s* 会吞掉换行+缩进使 (?:\n...) 起点落空，
+        # 块匹配恒空（真机实证 2026-11-10：worker 无 pyyaml 走此分支必得空串）
         m = re.search(r"- id:\s*agent-default-model[^\S\n]*(?:\n(?!\s*-\s+id:)[^\n]*)*",
                       raw)
         if m:
@@ -1149,6 +1180,9 @@ _PARSERS = {
 }
 
 
+# 性能（2026-11-03）：本机配置解析实测 5.9ms/次（yaml.safe_load 占 5.83ms），而引擎页
+# 每次请求都会为"未上报的本机引擎"现算一次。按**文件指纹**（路径+mtime+大小+相关环境变量）
+# 缓存：配置一改立刻失效重算，指纹不变时 60s 内直接命中（体积防护，不必每分钟重解析）。
 _MODEL_CACHE_TTL = 60.0
 _model_cache: dict[str, tuple[tuple, float, str]] = {}
 

@@ -5,8 +5,11 @@ import logging
 
 log = logging.getLogger(__name__)
 
+# 结构化告警事件名（日志检索/告警规则按此聚合）
 WARN_EVENT = "engine_refs_reconcile_step_failed"
 
+# 表是否已具备指定列（未迁移旧库降级判定）的进程内缓存：按连接身份隔离，
+# 避免不同库（单库/域库、测试临时库）之间互相污染。
 _COLS_CACHE: dict = {}
 _COLS_CACHE_CONN = None
 
@@ -22,6 +25,8 @@ def columns_exist(cursor, table: str, cols: tuple) -> bool:
     if key in _COLS_CACHE:
         return _COLS_CACHE[key]
     try:
+        # 探列单一入口（kernel.ddl_safety）：PRAGMA（compat 翻译）+ 裸 MySQL
+        # information_schema 回退；PR #2009 I2 收敛。
         from src.kernel.ddl_safety import table_columns
 
         present = set(table_columns(cursor, table))
@@ -67,6 +72,7 @@ class RuntimeRefReconciler:
         self._emit_warn = emit_warn or self._default_warn
         self.report: dict = {}
 
+    # ── 告警 ──────────────────────────────────────────────────────────────
     @staticmethod
     def _default_warn(payload: dict) -> None:
         log.warning(json.dumps(payload, ensure_ascii=False, sort_keys=True))
@@ -120,6 +126,7 @@ class RuntimeRefReconciler:
                 drop_uids = []
                 self._warn("agent_runtimes", _e, action="uid-track-skipped")
         else:
+            # 旧库未迁移（缺 engine_uid 列）→ runtime_id 单轨；记录以便分辨「降级」与「失败」
             self._warn("agent_runtimes", "engine_uid column unavailable", action="uid-track-skipped")
 
         self._reconcile_tasks(ids, keep_id, ph, keep_uid, keep_name)
@@ -140,6 +147,9 @@ class RuntimeRefReconciler:
             if keep_id:
                 c.execute(f"UPDATE agent_tasks SET runtime_id=? WHERE runtime_id IN ({ph})", (keep_id, *ids))
                 self.report["tasks_rebound"] = _n
+                # QA 复审 R2：改绑后 uid 轨道补齐（「先回填去重（重复行 uid 置 NULL）
+                # 再改绑」顺序下引用行 engine_uid 为 NULL，镜像 UPDATE IN(drop_uids)
+                # 匹配不到；按保留行 uid/名称补齐，不留 NULL 尾巴）。
                 if keep_uid:
                     c.execute(
                         "UPDATE agent_tasks SET engine_uid=?, "
@@ -169,6 +179,7 @@ class RuntimeRefReconciler:
                             self.report[cnt_key] += 1
                         else:
                             c.execute(f"UPDATE {tbl} SET runtime_id=? WHERE id=?", (keep_id, pid))
+                    # uid 镜像统一指向保留行（旧行/双轨残留行补齐，防 RESTRICT 兜底误伤）
                     if drop_uids:
                         _phu = ",".join("?" for _ in drop_uids)
                         if keep_uid:
@@ -177,6 +188,7 @@ class RuntimeRefReconciler:
                         else:
                             c.execute(f"UPDATE {tbl} SET engine_uid=NULL WHERE engine_uid IN ({_phu})",
                                       drop_uids)
+                    # QA 复审 R2：改绑到保留行的行 uid 为 NULL 时按保留行 uid 补齐
                     if keep_uid:
                         c.execute(
                             f"UPDATE {tbl} SET engine_uid=? WHERE runtime_id=? "
@@ -212,6 +224,9 @@ class RuntimeRefReconciler:
                 if columns_exist(c, _tbl, ("engine_uid",)):
                     _mirror = c.execute(session_uid_mirror_sql(_tbl)).rowcount
                     self.report[_prefix + "sessions_uid_rebound"] = _mirror
+                    # Issue #4045：只清扫仍有 runtime_id 的孤儿 uid；`runtime_id=0` 表示
+                    # 已摘绑，其 engine_uid 是删除侧刻意保留的可审计/可重绑定线索，
+                    # 不能被任何一次引用对账抹成 NULL（否则迁移 009 的保留决策失效）。
                     _nulled = c.execute(
                         f"SELECT COUNT(*) FROM {_tbl} WHERE engine_uid IS NOT NULL "
                         f"AND runtime_id>0 "
@@ -228,6 +243,8 @@ class RuntimeRefReconciler:
                 self._warn(_tbl, _e, action="step-failed")
 
     def _reconcile_binding_table(self, ids, keep_id, ph) -> None:
+        # 该表归 mgmt：SQL 只在 mgmt public 一份，这里只调原语（跨域写收口）。
+        # ph 参数保留在签名里是为了兼容既有调用方，原语内部自己按列表长度拼占位符。
         try:
             from src.domains.mgmt.public import purge_runtime_binding, reassign_runtime_binding
             if keep_id:

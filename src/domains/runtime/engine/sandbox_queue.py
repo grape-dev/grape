@@ -12,6 +12,7 @@ from src.domains.runtime.engine.sandbox_setup_retry import (
     parse_task_errors,
 )
 
+#: ``agent_tasks.errors`` 里的连续 throttle 状态条目（单条就地更新，不增槽位）
 QUEUE_STATE_CODE = "SANDBOX_QUEUE_STATE"
 
 QUEUE_REASON = "sandbox_capacity_queue"
@@ -20,18 +21,27 @@ QUEUED_LONG_METRIC = "sandbox_setup_queued_long"
 
 WAKEUP_METRIC = "sandbox_queue_wakeup"
 
+#: 同一 task 连续 throttle 达到该次数即回池停放（Spec 验收：claim ≤3 次）
 THROTTLE_STREAK_LIMIT = 3
 
+#: 告警日志固定签名（值班可 grep）
 ALERT_LOG_TAG = "[SANDBOX_QUEUE_ALERT]"
 
+#: 停放退避梯度（秒），第 3 次 throttle 起按梯度停放；最后一档为上限
 _DEFAULT_PARK_BACKOFFS = (60, 300, 900)
 
+#: 容量闸侧长排队扫描的最小间隔（秒）：容量满时 worker ≈3.7s/轮询，逐轮 20 行扫描会把
+#: 认领临界区拖长；按 provider 限频，60s 一次足够覆盖 900s 阈值口径。
 _LONG_SCAN_INTERVAL_S = 60.0
 
+#: 容量闸拒绝时单次扫描的排队任务上限：与认领候选窗口同量级
+#: （service._CLAIM_CANDIDATE_LIMIT 默认 20），保持闸侧扫描与认领侧窗口口径一致
 _BLOCKED_SCAN_LIMIT = 20
 
+#: 长排队限频缓存的条目上限（provider 维度计数）；超限即清理过期条目，防无界增长
 _LONG_SCAN_CACHE_MAX = 200
 
+#: 限频缓存条目的过期时长（= 10×扫描间隔，仅超该时长的条目可被清理）
 _LONG_SCAN_STALE_S = 10 * _LONG_SCAN_INTERVAL_S
 _long_scan_cache: dict = {}
 _long_scan_lock = threading.Lock()
@@ -52,6 +62,7 @@ def _env_float(name: str, default: float, lo: float = 1.0) -> float:
     try:
         return max(lo, float(raw))
     except (TypeError, ValueError):
+        # 坏 env 值不得炸模块 import（本模块被认领/回队路径 import）
         return default
 
 
@@ -172,6 +183,7 @@ def _write_queue_state(c, task_id: str, *, entries: list, streak: int,
         sets.append("queue_parked_until=?")
         params.append(parked_until)
     if "queue_long_alerted_at" in cols and int(streak) <= 1:
+        # 新一轮排队：允许长排队告警再次触发
         sets.append("queue_long_alerted_at=NULL")
     params.append(task_id)
     where = "id=? AND status='queued'" if only_if_queued else "id=?"
@@ -312,6 +324,7 @@ def note_blocked_queue_long(cursor, runtime_id: int, limit: int = _BLOCKED_SCAN_
         provider_id = ""
     if not provider_id:
         return out
+    # 限频：容量满窗口内 worker 每 ≈3.7s 认领一轮，逐轮扫描会把临界区拖长/刷日志。
     _now = _now_dt().timestamp()
     with _long_scan_lock:
         _last = float(_long_scan_cache.get(provider_id) or 0.0)
@@ -353,6 +366,10 @@ def wake_earliest_queued(cursor, runtime_id: int) -> str:
         provider_id = provider_id_of(row[1])
     except Exception:
         provider_id = ""
+    # QA CS3-08/I-5 整改（2026-12-05）：停放过滤下沉到 SQL、直取最早的停放任务，
+    # 去掉「只扫队首 5 条再挑停放者」的窗口截断——深队列里第 6 位以后的停放
+    # 任务此前不被唤醒，只能等退避档位自然到期（最长 900s），「释放即唤醒」
+    # 退化为概率性。
     try:
         row_t = cursor.execute(
             "SELECT id FROM agent_tasks WHERE status='queued' "
@@ -368,6 +385,9 @@ def wake_earliest_queued(cursor, runtime_id: int) -> str:
             "SELECT COALESCE(errors,'') FROM agent_tasks WHERE id=? AND status='queued'",
             (target,)).fetchone()
         if row_q is not None:
+            # QA Required（PR #2885 F1）：唤醒必须**同源**复位 errors 内的队列状态条目。
+            # 只清列时 record_capacity_throttle 取 max(列, 条目)+1 → 3 → 唤醒 → 1 次
+            # throttle 即按 4 次停放 300s，唤醒收益被吞掉、attempt 维度虚高。
             _write_queue_state(cursor, target, entries=parse_task_errors(row_q[0]),
                                streak=0, parked_until=None, only_if_queued=True)
     except Exception as e:  # noqa: BLE001

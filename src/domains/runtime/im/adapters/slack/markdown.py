@@ -5,8 +5,10 @@ import re
 SLACK_TEXT_LIMIT = 38000
 _FENCE = "```"
 
+# 链接/图片：先摘出来（占位），避免转义与后续正则破坏 URL
 _IMAGE_RE = re.compile(r"!\[([^\]\n]*)\]\((\S+?)\)")
 _LINK_RE = re.compile(r"\[([^\]\n]+)\]\((\S+?)\)")
+# 已是 mrkdwn 的链接/图片（<url|文字>）：二次转换时原样保留，保证幂等
 _MRKDWN_LINK_RE = re.compile(r"<([^|>\s]+)\|([^>\n]+)>")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _HEADING_RE = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*$")
@@ -29,6 +31,7 @@ def _convert_segment(segment: str) -> str:
         tokens.append(value)
         return f"\x00{len(tokens) - 1}\x00"
 
+    # 1) 原样保留：行内代码 / 图片 / 链接（链接内部 label 需要转义，URL 不转义）
     segment = _INLINE_CODE_RE.sub(lambda m: _stash("`" + m.group(1) + "`"), segment)
     segment = _IMAGE_RE.sub(
         lambda m: _stash(f"<{m.group(2)}|{_escape(m.group(1)) or m.group(2)}>"), segment)
@@ -36,6 +39,7 @@ def _convert_segment(segment: str) -> str:
         lambda m: _stash(f"<{m.group(2)}|{_escape(m.group(1))}>"), segment)
     segment = _MRKDWN_LINK_RE.sub(lambda m: _stash(m.group(0)), segment)
     segment = _escape(segment)
+    # 3) 语法改写（结果同样占位，避免被后续斜体正则二次命中）
     segment = _HEADING_RE.sub(lambda m: _stash("*" + m.group(1) + "*"), segment)
     segment = _BOLD_RE.sub(lambda m: _stash("*" + m.group(1) + "*"), segment)
     segment = _BOLD_UNDER_RE.sub(lambda m: _stash("*" + m.group(1) + "*"), segment)
@@ -87,6 +91,8 @@ def split_text(text: str, limit: int = SLACK_TEXT_LIMIT) -> list[str]:
     if len(text) <= limit:
         return [text]
 
+    # 围栏续接需要额外 "```\n" 前缀 / "\n```" 后缀（各 4 字符）：先预留预算，
+    # 保证补围栏后每块仍 ≤limit（否则只能截断，会丢内容）。
     budget = limit - 8 if (_FENCE in text and limit > 16) else limit
     chunks = _char_chunks(text, budget)
     result: list[str] = []

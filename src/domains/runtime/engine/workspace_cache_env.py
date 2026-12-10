@@ -17,9 +17,15 @@ ENV_MAVEN_READONLY_REASON = "GRAPE_MAVEN_REPO_READONLY_REASON"
 MAVEN_DIRNAME = ".m2"
 MAVEN_REPO_DIRNAME = "repository"
 
+# 预热依赖锚点：``repository`` = ``<MAVEN_USER_HOME>/repository``（本地仓库），
+# ``home`` = ``<MAVEN_USER_HOME>``（wrapper 发行版缓存所在）。
 SEED_SCOPE_REPOSITORY = "repository"
 SEED_SCOPE_HOME = "home"
 
+# 默认预热依赖，以 ``(scope, rel)`` 描述各自真实布局。h2 是用户反馈里 `mvn -o test`
+# 缺失的常用件，位于本地仓库 ``repository/com/h2database/h2``；wrapper 是 `./mvnw`
+# 首次运行所需的 Maven 发行版缓存，实际落在 ``<MAVEN_USER_HOME>/wrapper``（不在
+# ``repository/`` 下），故按 home 锚点预热。
 DEFAULT_SEED_DEPS = (
     (SEED_SCOPE_REPOSITORY, "com/h2database/h2"),
     (SEED_SCOPE_HOME, "wrapper"),
@@ -82,6 +88,9 @@ def inject_maven_workspace_env(env: dict, workdir: str, *,
     opt = f"-Dmaven.repo.local={repo}"
     if opt not in existing:
         env[ENV_MAVEN_OPTS] = f"{existing} {opt}".strip()
+    # 进程级 MAVEN_USER_HOME 必须与解析出的 home 一致：任务 env 预置的 MAVEN_USER_HOME
+    # 若不可写（如只读 /root/.m2），``./mvnw`` 仍会写 ``<declared>/wrapper`` 而报只读，
+    # 故此处把不可写的已声明值改写到 workspace home（可写/显式指定时保持原值）。
     declared_home = (env.get(ENV_MAVEN_USER_HOME) or "").strip()
     if not declared_home or declared_home != home:
         env[ENV_MAVEN_USER_HOME] = home

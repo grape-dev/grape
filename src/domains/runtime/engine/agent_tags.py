@@ -40,6 +40,8 @@ def sync_derived_agent_tags(c, rid: int, engine_name: str, cred_scope: str,
                             engine_type: str = "") -> list:
     derived = derive_agent_tags(engine_name, cred_scope, scene_tags, engine_type=engine_type)
     try:
+        # 心跳高频路径写放大防护：派生集与现有冒号行一致且快照已同步 → 跳过写
+        # （注册/心跳幂等语义不变；变更时才落 DELETE+INSERT；快照列缺失降级继续写）
         try:
             existing = [r[0] for r in c.execute(
                 "SELECT tag FROM engine_capabilities WHERE runtime_id=? AND enabled=1 "
@@ -71,6 +73,7 @@ def sync_derived_agent_tags(c, rid: int, engine_name: str, cred_scope: str,
         c.execute("UPDATE agent_runtimes SET agent_tags=? WHERE id=?",
                   (json.dumps(snapshot, ensure_ascii=False), rid))
     except Exception as e:
+        # 未迁移旧库（缺列/缺表）降级：派生失败不阻断注册/心跳主流程
         log.warning(f"sync_derived_agent_tags failed for runtime {rid}: {e}")
         return derived
     return derived

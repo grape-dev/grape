@@ -41,6 +41,9 @@ class SkillMaterializer:
         _skill_obs_url = self._env.get("SKILL_OBS_URL", "")
         _skill_files = task.get("skill_files", "")
 
+        # ③ 都没有或空 → 不物化，直接替换占位符
+        # 注意: skill_files 可能是 "{}"（空 JSON 字符串），not "{}" = False（非空字符串）
+        # 需要解析判断是否真的有技能文件
         _has_skill_files = False
         if _skill_files:
             try:
@@ -64,6 +67,7 @@ class SkillMaterializer:
                 log.warning(f"{self._log_tag}skill OBS upload failed, fallback to skill_files: {e}")
                 await self._progress(MaterializeStage.SKILL_UPLOAD_FAIL, f"err={e}")
 
+        # ② skill_files 文本降级（OBS 失败或无 OBS URL 时）
         if not _materialized and _has_skill_files:
             try:
                 _sf = json.loads(_skill_files)
@@ -91,6 +95,7 @@ class SkillMaterializer:
                 log.warning(f"{self._log_tag}skill_files materialize failed: {e}")
                 await self._progress(MaterializeStage.SKILL_MATERIALIZE_FAIL, f"err={e}")
 
+        # 降级全部失败 → 中断
         if not _materialized:
             await self._progress(MaterializeStage.SKILL_FAIL, "OBS + skill_files both failed")
             raise SkillMaterializeError(

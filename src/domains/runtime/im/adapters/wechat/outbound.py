@@ -97,6 +97,7 @@ class WechatSender:
         self._uploader = uploader or WechatMediaUploader(client)
         self._metrics = metrics
         self._sleep = sleep
+        # Issue #3799：notifystart/notifystop 失败按 (instance, reason, 小时窗口) 聚合
         self._log_agg = log_agg if log_agg is not None else HourlyLogAggregator()
         self.calls: list[dict] = []
         self.media_upload_failed = 0

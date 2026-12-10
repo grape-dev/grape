@@ -4,6 +4,7 @@ import json
 
 from src.kernel.config import log
 
+# 事件 payload 观测键（幂等覆盖，供事件详情/排查读取）。
 OBS_KEY_ANCHOR_ENQUEUE = "_anchor_enqueue"
 OBS_KEY_ANCHOR_DRIFT = "_anchor_drift"
 OBS_KEY_ANCHOR_REDISPATCH = "_anchor_redispatch"

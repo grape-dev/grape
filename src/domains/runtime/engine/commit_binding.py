@@ -15,10 +15,12 @@ READ_ERROR_CODE = "COMMIT_BINDING_READ_ERROR"
 STATUS_VERIFIED = "verified"
 STATUS_UNVERIFIED = "unverified"
 
+#: unverified 根因（可区分、稳定，供客户端/告警分流）。
 REASON_BINDING_MISSING = "commit_binding_missing"
 REASON_WORKSPACE_MISSING = "workspace_id_missing"
 REASON_WORKSPACE_ABSENT = "workspace_path_absent"
 REASON_TASK_SHA_MISSING = "task_sha_missing"
+#: 绑定读取失败（内部自省口径，与 API 503 的 READ_ERROR_CODE 同义）。
 REASON_READ_ERROR = "commit_binding_read_error"
 
 _RECOVERY = {
@@ -181,6 +183,7 @@ def _write_commit_binding_inner(
 
         if row is None:
             if expected_old_sha is not None and expected_old_sha:
+                # 期望更新一条不存在的绑定 → fail-closed（不静默首写覆盖）。
                 raise _ConflictSignal("binding_not_found", expected_old_sha)
             try:
                 c.execute(
@@ -190,10 +193,15 @@ def _write_commit_binding_inner(
                     (task_id, repo_key, workspace_id, task_sha, head_ref, base_ref,
                      now, now))
             except Exception as e:
+                # 只有唯一键冲突才是「并发首写」，其余 DB 故障原样上抛。
                 if not _is_unique_violation(e):
                     raise
+                # 首写哨兵是空串 ""（非 None）：并发首写败者必须报冲突，绝不能因
+                # `if expected_old_sha:` 把空串当假而退化成无条件 UPDATE 覆盖胜者
+                # （丢失更新）。
                 if expected_old_sha is not None:
                     raise _ConflictSignal("concurrent_insert", expected_old_sha) from e
+                # 无 CAS（认领侧刷新，expected_old_sha=None）：他进程刚插入 → 刷新其行。
                 c.execute(
                     "UPDATE grape_t_task_commit_bindings SET repo_key=?, workspace_id=?, "
                     "task_sha=?, head_ref=?, base_ref=?, updated_at=? WHERE task_id=?",
@@ -211,6 +219,8 @@ def _write_commit_binding_inner(
             return
 
         if expected_old_sha == "":
+            # 首写哨兵=""：仅当行不存在时允许。行已存在（即便当前 task_sha 也是空串，
+            # 如认领解析失败写入空 sha）一律冲突，禁止 WHERE task_sha="" 命中覆盖。
             raise _ConflictSignal("binding_already_exists", expected_old_sha)
 
         c.execute(
@@ -247,6 +257,8 @@ def write_commit_binding(
             expected_old_sha=expected_old_sha, now=now)
     except _ConflictSignal as sig:
         metrics_commit_binding_inc("conflict")
+        # 已在事务内回滚，此处重新读取最新已提交值，保证冲突回报的
+        # current_task_sha 不是事务快照里的陈旧值。
         try:
             latest = read_commit_binding(task_id) or {}
         except CommitBindingReadError:

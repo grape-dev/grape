@@ -63,12 +63,15 @@ def build_context(task: dict) -> SandboxContext:
         bot_token = (_bot_from_env(_env_extra, repo_full_name)
                      or task.get("repo_gitcode_token") or "")
     except Exception:
+        # 兜底同样按平台卡派生（此前写死 BOT_GITCODE_TOKEN：gitee/gitlab 恒空）
         try:
             from src.domains.runtime.vcs.clone_endpoint import bot_token_from_env as _bfe
             bot_token = _bfe(_env_extra, repo_full_name) or task.get("repo_gitcode_token") or ""
         except Exception:
             bot_token = task.get("repo_gitcode_token") or ""
     work_branch = _env_extra.get("GRAPE_WORK_BRANCH", "")
+    # clone 地址单点派生（平台卡 host）。过去这里写死 gitcode.com，gitee/github/gitlab
+    # 仓会被当成 gitcode 仓去 clone；派生失败留空，由调用方按"无仓库"处理。
     repo_url = ""
     clone_username = ""
     clone_identity_error = ""
@@ -79,6 +82,9 @@ def build_context(task: dict) -> SandboxContext:
             repo_url = _clone_url(repo_full_name)
         except Exception as e:
             log.warning(f"build_context: clone endpoint resolve failed ({repo_full_name}): {e}")
+        # 用户名：basic_password 平台（gitee）必须是令牌所属账号 login（Issue #6100）。
+        # 派生失败显式标记不可克隆，由调用方（cloud_worker）在建箱前失败，
+        # 不再回退卡 bot_username / owner。
         try:
             from src.domains.runtime.vcs.clone_endpoint import (
                 CloneEndpointError as _CloneEndpointError,
@@ -103,6 +109,9 @@ def build_context(task: dict) -> SandboxContext:
         repo_key=task.get("repo_key") or "",
         user_id=task.get("user_id") or 0,
         runtime_id=task.get("runtime_id") or 0,
+        # engine_type：引擎类型(hermes/opencode)，从 runtime_info 读取。
+        # 不 fallback 到业务角色(vod/issue/coding)——那是 agent_tasks.agent_type，不是引擎类型。
+        # 为空时: LLM 凭据查询落通用兜底('common')；引擎安装走 backend_for_engine() 推断。
         engine_type=_ri.get("engine_type") or "",
         sandbox_provider=task.get("sandbox_provider") or "",
         template_id=_ri.get("template_id") or "",

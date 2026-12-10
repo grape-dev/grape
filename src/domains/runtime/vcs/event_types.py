@@ -209,6 +209,8 @@ def _collect_from_file_item(item: dict, added, modified, deleted,
 
 def _collect_normalized(source, added, modified, deleted,
                         seen_added, seen_modified, seen_deleted) -> None:
+    # 三个桶各用独立 seen：同一路径在 add/modify→delete 的多次 commit 中
+    # 必须分别保留，deleted 不得因前序 added/modified 去重被吞掉（Issue #996 AC）。
     for key, bucket, seen in (("added", added, seen_added),
                               ("modified", modified, seen_modified),
                               ("deleted", deleted, seen_deleted)):
@@ -258,6 +260,7 @@ def normalize_files(source, limit: int = FILES_BUCKET_LIMIT) -> dict:
                                                     seen_added, seen_modified, seen_deleted)
             files = source.get("files")
             if isinstance(files, dict):
+                # 幂等复用已归一化形态 payload.files
                 _collect_normalized(files, added, modified, deleted,
                                     seen_added, seen_modified, seen_deleted)
             elif isinstance(files, list):

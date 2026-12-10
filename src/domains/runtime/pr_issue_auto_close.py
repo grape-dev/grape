@@ -12,6 +12,11 @@ _PENDING = "pending"
 _CLOSING = "closing"
 _CLOSED = "closed"
 _FAILED = "failed"
+# 认领后进程中断会留下 closing 行；超过该窗口视为陈旧、允许后续合入事件重试。
+# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
+#   _STALE_CLOSING_SECONDS=600 <undecided: 需要合入后 issue close 的真实在途时长
+#     分布（p50/p99）实测来收敛（窗口过长会拖慢重试，过短会误判在途行陈旧）>
+# 保留 env override，测量数据到位后收敛最终值（见 docs/issue-*/pending-values.md）。
 import os  # noqa: E402 -- 数值口径注释就近放置
 
 
@@ -58,6 +63,7 @@ def register_pending_close(repo_key: str, pr_number, issue_numbers) -> int:
         with db_lock:
             c = db.cursor()
             for ident in idents:
+                # 覆盖式登记（幂等）：同 (repo, pr, issue) 重新登记回 pending。
                 c.execute(
                     "DELETE FROM grape_t_pr_issue_auto_close "
                     "WHERE repo_key=? AND pr_number=? AND issue_number=?",
@@ -163,6 +169,8 @@ def _pending_rows(repo_key: str, pr_num: int) -> list[str]:
                 "status IN (?, ?) OR (status=? AND updated_at<?))",
                 (repo_key, pr_num, _PENDING, _FAILED, _CLOSING,
                  _stale_closing_before()))
+            # 逐行 fetchone 收集；收集过程在 db_lock 内以便与认领/回写串行，
+            # 行数受单个 PR 关联 Issue 数约束，扫描量有界。
             out: list[str] = []
             while True:
                 row = c.fetchone()

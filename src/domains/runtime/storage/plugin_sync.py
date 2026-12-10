@@ -9,6 +9,7 @@ from src.kernel.config import CONFIG_DIR, SKILLS_DIR, log
 logger = logging.getLogger(__name__)
 _bg_tasks: set[asyncio.Task] = set()
 
+# 描述清单（权威）与本地插件包源目录；env 可覆盖（测试/部署定制）
 _DEFAULT_JSON = os.path.join(CONFIG_DIR, "plugin-description.json")
 _DEFAULT_SOURCE_DIR = os.path.join(os.path.dirname(SKILLS_DIR), "plugins")
 
@@ -132,6 +133,7 @@ async def sync_official_plugins_to_obs() -> dict:
                 "SELECT id, content_hash, object_key FROM grape_t_plugin "
                 "WHERE plugin_name=? AND scope='official'", (plugin_name,)).fetchone()
         if not row:
+            # DB 行未就绪（db 同步未跑/清单缺条目）→ 本轮跳过，等下一轮 DB 同步补齐
             logger.warning(f"plugin sync: DB row missing for '{plugin_name}', skip obs upload")
             continue
         plugin_id, db_hash, _db_object_key = row
@@ -148,6 +150,7 @@ async def sync_official_plugins_to_obs() -> dict:
             logger.error(f"pack plugin {plugin_name} failed: {e}")
             continue
 
+        # skip 条件：指纹相同且对象键已回填（增量幂等）
         object_key = plugin_key("official", "", plugin_name)
         if db_hash == zip_hash and _db_object_key:
             result["skipped"] += 1

@@ -20,6 +20,7 @@ class CommandGuard(Protocol):
         ...
 
 
+# 危险命令规则集（P1 硬编码，P2 从 DB 加载 + 60s 缓存）
 _DANGEROUS_PATTERNS = [
     (r"rm\s+-rf\s+/", "rm -rf root"),
     (r"rm\s+-rf\s+~", "rm -rf home"),

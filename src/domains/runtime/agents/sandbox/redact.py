@@ -15,6 +15,7 @@ _MAX_INPUT_LEN = 1_000_000
 class _SensitivePatterns:
 
     OPENAI_KEY: re.Pattern = re.compile(r'sk-[a-zA-Z0-9]{20,}')
+    # 2. GitCode PAT（已知前缀格式兜底，精确值 redact 为主）
     GITCODE_PAT: re.Pattern = re.compile(r'\b[A-Z]{4}_\d_[A-Za-z0-9_]{18,}_[A-Za-z0-9_]{16,}\b')
     AWS_AK: re.Pattern = re.compile(r'\bAKIA[0-9A-Z]{16}\b')
     AWS_SK: re.Pattern = re.compile(
@@ -57,6 +58,7 @@ class RedactResult:
 class RedactEngine:
 
     def __init__(self, secret_values: Sequence[str] | None = None):
+        # 构造后完全不可变——tuple 快照
         self._secret_values: tuple[str, ...] = tuple(
             v for v in (secret_values or []) if v and len(v) >= 4)
         self._error_count = 0
@@ -80,6 +82,7 @@ class RedactEngine:
         if not text:
             return RedactResult(text="")
 
+        # 输入长度截断防 ReDoS
         if len(text) > _MAX_INPUT_LEN:
             log.warning(f"redact input truncated: {len(text)} > {_MAX_INPUT_LEN}")
             text = text[:_MAX_INPUT_LEN]
@@ -87,6 +90,8 @@ class RedactEngine:
         result_text = text
         matches: list[dict] = []
 
+        # 第一层：精确值替换（先跑——高置信度已知 secret 优先消耗）
+        # clear() 后 _secret_values 为空 tuple，跳过
         secrets = self._secret_values if not self._closed else ()
         for secret in secrets:
             if secret and secret in result_text:
@@ -98,6 +103,7 @@ class RedactEngine:
                     "count": count,
                 })
 
+        # 第二层：正则模式令牌化（后跑——在精确值替换后的文本上兜底）
         for pattern, type_name, confidence in _PATTERN_MAP:
             try:
                 found = pattern.findall(result_text)

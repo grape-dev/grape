@@ -8,18 +8,27 @@ import urllib.request
 
 log = logging.getLogger("devops-bot")
 
+# 结构化错误码（日志/信号/告警共用同一口径，禁止散落字符串）
 RUNTIME_ID_MISSING = "RUNTIME_ID_MISSING"
 
+# 契约外失败（`http_403`/`http_422` 等）的归并桶：不再静默丢弃——计入连败、照样上报，
+# 真实 reason 随信号（`raw_reason`）与日志带出，服务端按 other 计数与告警。
 OTHER_REASON = "other"
 
+# 探活失败归因口径：未注册(id_missing) / 无权限(unauthorized) / 行已删(not_found) /
+# 已注册但无标签(no_tags) / 契约外失败(other)。与服务端 RUNTIME_TAGS_PROBE_REASONS
+# 同口径（漂移看护）。
 PROBE_REASONS = ("id_missing", "unauthorized", "not_found", "no_tags", OTHER_REASON)
 
+# 网络类失败不进标签探活指标（连通性由心跳指标负责），仅日志可诊断
 NETWORK_REASON = "network"
 
 SIGNAL_PATH = "/api/runtime/runtime-tags-probe/signal"
 
+# 上报失败（死地址/无 token）的本地兜底落点：值守可据此发现「上报链路自身不可用」
 FALLBACK_FILE = "runtime-tags-probe-alerts.jsonl"
 
+# 连续失败达该次数才首次告警（env 可调；非法值回退默认）
 ALERT_AFTER_ENV = "RUNTIME_TAGS_PROBE_ALERT_AFTER"
 DEFAULT_ALERT_AFTER = 3
 
@@ -162,6 +171,7 @@ class ProbeFailureReporter:
             self.last_raw_reason = ""
             return False
         if reason == NETWORK_REASON:
+            # 连通性由心跳指标负责，这里不计连败——但「完全无痕」同样是问题，留一条线索
             self._log_reason_once(reason, "network failure not counted (connectivity is "
                                           "tracked by the heartbeat metric)")
             return False

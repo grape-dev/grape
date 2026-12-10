@@ -12,16 +12,27 @@ from src.kernel.user_ids import has_user_id, norm_uid
 
 REASON_NO_TAG_CAPABILITY = "no_tag_capability"
 REASON_NO_SCOPE_COVERAGE = "no_scope_coverage"
+# Issue #5935：有 tag、有 scope 覆盖，但候选引擎全部关闭广播（**非结构性**，可运维恢复）
 REASON_NO_BROADCAST_CANDIDATE = "no_broadcast_candidate"
+# 软阈值告警 / 硬阈值取消的原因码
 REASON_WAIT_WARN = "queue_wait_warn"
 REASON_WAIT_TIMEOUT = "queue_wait_timeout"
 
+# 软阈值：超龄只告警（一条 WARN + 指标 +1），不改变任务状态。
 DEFAULT_WARN_SECONDS = 900
+# Issue #6146 阈值分层：排队硬阈值必须**先于** autopilot 轮询超时（5400s）收口，
+# 否则「排队饿死」会被轮询抢跑并误报为 worker 执行超时。默认软 900s / 硬 1800s；
+# env 可各自覆盖（硬不得小于软）。
 DEFAULT_CANCEL_SECONDS = 1800
+# 扫描下限：刚入队的任务不参与龄期扫描（引擎注册/心跳有秒级延迟，立即判死会误杀
+# 正常派发；结构性空在入队闸门已经处理过，这里只兜底「入队时还是瞬态」的任务）。
 DEFAULT_MIN_AGE_SECONDS = 120
 
+# 「已告警」持久化标记（写在 agent_tasks.errors 文本尾部；不新增列、不做 DDL）。
 _WARN_MARKER = "queue_starved_warn_at="
 
+# 结构性空集只含「数学上无候选」两类；Issue #5935 的 no_broadcast_candidate 属可运维恢复项
+# （打开广播开关或改绑即可），**不得**纳入——入队闸门立即判死会把「刚关开关等运维打开」误杀。
 _STRUCTURAL_REASONS = (REASON_NO_TAG_CAPABILITY, REASON_NO_SCOPE_COVERAGE)
 
 
@@ -117,9 +128,11 @@ def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
             return False
         _uid_value, _uid_raw = _safe_uid(uid_resolver(owner_name))
         _task_value, _task_raw = _safe_uid(user_id)
+        # 字符串路径优先（UUID 字符串只在这一路可比），数值路径兜底 int/数字串混用。
         if _task_raw and _uid_raw and _task_raw == _uid_raw:
             return True
         return bool(_task_value) and bool(_uid_value) and _task_value == _uid_value
+    # global（含未知 scope）→ 可认领所有仓库
     return True
 
 
@@ -136,6 +149,8 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
         return CandidateProbe(pool_tag=tag, repo_key=repo_key or "")
     if total <= 0:
         return CandidateProbe(pool_tag=tag, repo_key=repo_key or "", total_runtimes=0)
+    # 能力数据面未就绪（engine_capabilities 全表无 enabled 行）：历史引擎可能只登记了
+    # role_tags 而能力表尚未回填 —— 缺行不代表「结构性无能力」，按瞬态处理（不判死）。
     try:
         _cap_cnt = cursor.execute(
             "SELECT COUNT(*) FROM engine_capabilities WHERE enabled=1").fetchone()
@@ -153,6 +168,11 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
         "JOIN agent_runtimes ar ON ar.id = ec.runtime_id "
         "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
         "WHERE ec.enabled=1 AND (ec.tag=? OR ec.tag='all')")
+    # Issue #5935：候选与「广播关闭」分两条 SQL 取，口径与认领侧
+    # `service._runtime_broadcast_enabled` / `service._broadcast_enabled_value` 同尺：
+    # 缺列 NULL **与**空串都按 1（参与广播）——`NULLIF` 对齐 Python 侧的空串 fail-open，
+    # 防止 probe 候选数与认领/归因侧背离（#1487 单尺教训）。tag_engines 仍是全集
+    # （两条并集），scope_engines 只数广播开启的。
     _sql_on = (f"SELECT DISTINCT {_sel_cols} {_from_sql} "
                "AND COALESCE(NULLIF(ar.broadcast_enabled, ''), 1) = 1")
     _sql_off = (f"SELECT DISTINCT {_sel_cols} {_from_sql} "
@@ -161,6 +181,8 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
         _rows_on = cursor.execute(_sql_on, (tag,)).fetchall()
         _rows_off = cursor.execute(_sql_off, (tag,)).fetchall()
     except Exception as e:  # noqa: BLE001
+        # 旧 schema 缺 broadcast_enabled 列 → fail-open：回退到不含广播维度的 SQL，
+        # 不清空候选、不判死（WARNING 一次即可）。
         log.warning(f"queue_starve: broadcast probe unavailable, fail-open "
                     f"(schema missing broadcast_enabled?) tag={tag}: {e}")
         try:
@@ -201,6 +223,7 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
     if covering:
         _reason = ""
     elif broadcast_off:
+        # 可运维恢复项：不入 _STRUCTURAL_REASONS（入队闸门不得立即判死）。
         _reason = REASON_NO_BROADCAST_CANDIDATE
     else:
         _reason = REASON_NO_SCOPE_COVERAGE
@@ -309,6 +332,8 @@ def _append_diag(errors_text: str, diag: str) -> str:
         return json.dumps([{"diagnostic": True, "note": str(diag)[:_MAX_DIAG_NOTE]}],
                           ensure_ascii=False)
     _diag = str(diag)[:_MAX_DIAG_NOTE]
+    # 非 JSON 历史纯文本：保留最新尾段（含本次 diag/marker）。旧实现的头截断在头部
+    # 占满 8000 时会丢弃刚追加的 marker，导致宽限反复授予、永不判死（Issue #5360）。
     return f"{_raw}\n{_diag}"[-_MAX_ERRORS_TEXT:]
 
 
@@ -337,6 +362,7 @@ def converge_queued_task(cursor, *, task_id: str, final_status: str, text: str,
                     "task_id": str(task_id),
                     "reason": str(text or "")[:500],
                 })
+                # Issue #6146 QA P3：超限按条目丢弃最早项，不从 JSON 中间截断。
                 _new_errors = _bounded_json_list(_parsed_err)
         except Exception as e:  # noqa: BLE001 - 解析失败保持原 errors 原文
             log.debug(f"queue_starve: errors json parse failed task={task_id}: {e}")
@@ -470,7 +496,11 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
                 log.warning(f"queue_starve: queued task scan failed: {e}")
                 return 0
             for tid, pool_tag, pool_agent_type, repo_key, uid, created_at, errors in (rows or []):
+                # 与入队闸门同一路由标签来源（pool_tag 优先，退 pool_agent_type），
+                # 否则仅 pool_agent_type 的任务入队通过后永远不会被龄期扫描。
                 _tag = (pool_tag or pool_agent_type or "").strip()
+                # Issue #6147：逐任务独立 try/except——单行脏数据（如 UUID user_id 的
+                # 历史裸 int()）只跳过该行并记结构化诊断，不得中断整轮龄期扫描。
                 try:
                     age = _age_seconds(created_at, _now)
                     if age is None or age < _min_age:

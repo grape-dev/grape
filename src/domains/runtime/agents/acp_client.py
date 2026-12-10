@@ -42,6 +42,7 @@ class PipeTransport:
                 raise TransportTimeout(f"readline timeout after {timeout}s silent")
             r, _, _ = _select_mod.select([self.stdout], [], [], remaining)
             if not r:
+                # select 超时 = 静默超时，可恢复
                 raise TransportTimeout(f"readline timeout after {timeout}s silent")
             chunk = _os.read(self.stdout.fileno(), 65536)
             if not chunk:
@@ -100,6 +101,8 @@ def _command_from_raw_input(raw) -> str:
     return ""
 
 
+# issue #3819：tool title → 工具名解析收敛到 acp_tool_names（唯一实现，模块顶部 import），
+# 本模块 re-export 该名字，供 hermes/hwcloud 薄子类的旧 import 路径继续可用。
 
 
 class _ACPSimpleClient:
@@ -113,6 +116,11 @@ class _ACPSimpleClient:
         self.on_message = on_message or (lambda t, c: None)
         self.on_prompt_done = on_prompt_done or (lambda r: None)
         self.on_prompt_error = on_prompt_error or (lambda e: None)
+        # 注意：不做 self._on_prompt_done = self.on_prompt_done 别名快照——
+        # 本文件的调用方（HermesACPBackend.stream_execute）是构造后用
+        # `client.on_prompt_done = ...` 赋值的，快照会永久停留在构造时的 no-op，
+        # 导致 ACP PromptResponse / session/update 的 stopReason 完全被丢弃
+        #（生产长期只能靠 60s text 静默兜底收尾；此 bug 已修，调用点直接读公开属性）。
 
         self._write_lock = threading.Lock()
         self._next_id = 1
@@ -121,9 +129,19 @@ class _ACPSimpleClient:
         self._pending_errors: dict[int, str] = {}
         self._prompt_req_id: int = 0
         self._lock = threading.Lock()
+        # stdin/stdout 模式的 EOF 快速失败（探活侧可观测性）：子进程秒退时
+        # reader 线程调 notify_eof，pending request 立刻带真实原因返回，
+        # 不再死等满超时把「秒退」掩盖成 timeout（hellob_11271431 事故）。
         self._eof_error: str | None = None
+        # issue #3819：任务实例作用域 toolCallId → 工具名缓存（tool_call 记忆、
+        # tool_call_update 缺 title 时按 id 取名）；client 每次执行新建，实例
+        # 销毁即清理，不跨任务串名。
         self._tool_name_cache = ACPToolNameCache()
+        # Issue #5377：已发过 tool_use 的 toolCallId 集合，供 edit-approval 等
+        # 「仅发 tool_call_update、无前置 tool_call」的调用幂等补齐 use 事件。
         self._tool_use_ids: set[str] = set()
+        # Issue #5054：toolCallId → 原始命令缓存。openagent-go 仅 pending tool_call
+        # 带 rawInput，completed tool_call_update 不带；单命令 `--no-wrap` 需按 id 回查。
         self._tool_command_cache: dict[str, str] = {}
         self._reader_thread: threading.Thread | None = None
         self._running = False
@@ -266,6 +284,8 @@ class _ACPSimpleClient:
                 del self._pending[req_id]
             return None, f"write {method}: {e}"
 
+        # EOF 快速失败：子进程已死（reader 线程已 notify_eof）→ 不死等超时，
+        # 立刻带真实原因返回（write 到死管道可能不抛错，靠这里兜住）。
         if self._eof_error is not None:
             with self._lock:
                 self._pending.pop(req_id, None)
@@ -394,6 +414,8 @@ class _ACPSimpleClient:
 
         self._write_response(resp)
 
+    # hook：Agent→Client fs RPC。基类按 hermes 现网行为答 -32601（hermes 引擎
+    # 不发 fs RPC；hwcloud 实测会发，其薄子类覆写为实盘服务）。
     def _fs_read_text_file(self, raw: dict, req_id):
         self._write_response({"jsonrpc": "2.0", "id": req_id,
                               "error": {"code": -32601, "message": "method not found: fs/read_text_file"}})
@@ -424,6 +446,7 @@ class _ACPSimpleClient:
             if not update_type_norm:
                 return
 
+        # hook：引擎私有噪音过滤（hwcloud 实测清单在其子类）
         if self._ignore_update(update_type_norm):
             return
 
@@ -436,6 +459,8 @@ class _ACPSimpleClient:
             if text:
                 self.on_message("thinking", text)
         elif update_type_norm == "tool_call":
+            # issue #3819：记住 toolCallId → 工具名，供后续 tool_call_update
+            #（失败/超时场景常只带 toolCallId + status）按 id 取名归因。
             _tid = update.get("toolCallId", "")
             _name = _tool_name_from_title(update.get("title", "")) or update.get("name", "")
             if _name:
@@ -445,15 +470,20 @@ class _ACPSimpleClient:
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
             tool_call_id = update.get("toolCallId", "")
+            # issue #3819：取名优先级 缓存 → title 解析 → toolCallId 前缀 → title 原文 → unknown，
+            # 空名恒回落 unknown（与 #976 口径一致），杜绝 "Tool  failed" 双空格。
             tool_name = resolve_tool_name(
                 self._tool_name_cache.lookup(tool_call_id), title, tool_call_id)
             if status in ("completed", "failed"):
+                # Issue #5377：edit-approval 仅发 tool_call_update、无前置 tool_call，
+                # 按 toolCallId 幂等补齐 tool_use，形成完整 use/finish 事件对。
                 if (tool_call_id and tool_call_id not in self._tool_use_ids
                         and tool_name_from_call_id(tool_call_id)):
                     self.on_message("tool_use", {"tool": tool_name,
                                                  "input": self._tool_input_from_update(update),
                                                  "tool_call_id": tool_call_id})
                     self._tool_use_ids.add(tool_call_id)
+                # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
                 if tool_name != UNKNOWN_TOOL:
                     self._tool_name_cache.remember(tool_call_id, tool_name)
                 output = update.get("rawOutput") or update.get("output")

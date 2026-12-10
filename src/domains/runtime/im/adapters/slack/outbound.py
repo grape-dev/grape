@@ -25,6 +25,7 @@ SLACK_CAPABILITIES = (Capability.TEXT | Capability.RICH_CARD | Capability.CARD_A
                       | Capability.THREAD_REPLY | Capability.MESSAGE_EDIT
                       | Capability.ATTACHMENT | Capability.REACTION)
 
+# 引擎口径 emoji → Slack reactions.add 的 name（Slack 用小写短名，不带冒号）
 _REACTION_NAMES = {
     "OK": "white_check_mark",
     "ok": "white_check_mark",
@@ -194,6 +195,7 @@ class SlackSender:
     def capabilities(self) -> Capability:
         return SLACK_CAPABILITIES
 
+    # ---------------- 节流 / 路由
 
     async def _throttle(self, channel: str) -> None:
         if self._min_interval <= 0:
@@ -266,6 +268,7 @@ class SlackSender:
             text = out.text or ""
             kind = str(md.get("kind") or "")
             if isinstance(raw_card, dict) and (raw_card.get("header") or raw_card.get("elements")):
+                # 平台格式泄漏护栏（同钉钉/企微）：lark JSON 不允许透传给 Slack
                 return SendResult(ok=False, error="lark raw_card refused on slack")
             if not text.strip() and not raw_card and not attachments:
                 return SendResult(ok=False, error="empty content guard")

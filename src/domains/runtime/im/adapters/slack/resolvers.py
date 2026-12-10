@@ -7,6 +7,8 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+                                   # 1h 内复用可把该接口调用压到「每会话每小时一次」量级。
+                                   # 留大余量仍低于引擎 30s 扫描窗口，超时即降级不阻塞入站。
 CACHE_DEFAULT_TTL = 2 * 3600.0
 USER_CACHE_TTL = 3600.0
 DEFAULT_FETCH_TIMEOUT = 15.0

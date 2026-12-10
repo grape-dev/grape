@@ -110,6 +110,7 @@ class SandboxRepository:
                 _cloud_list = _get_cp()
                 if not _cloud_list:
                     return "", ""
+                # 表归 mgmt：两个分支都有现成 public 原语（单点 + 任意行兜底）
                 from src.domains.mgmt import public as _mg_esc
                 if runtime_id is not None and engine_name:
                     _sp = _mg_esc.engine_sandbox_provider_of(runtime_id, engine_name, _cloud_list)

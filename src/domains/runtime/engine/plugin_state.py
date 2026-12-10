@@ -8,11 +8,18 @@ from src.kernel.plugin_scope import visibility_sql as _visibility_sql
 
 log = logging.getLogger(__name__)
 
+#: 能力清单条目上限（B2 数值证据门，见 docs/issue-5490/pending-values.md）：
+#: <undecided: 需插件清单规模分布实测>——默认 20 为工程临时上限（Spec Risks
+#: 「防 Prompt 膨胀」定性约束的量化占位），已登记 PR 待决策清单；定值前可经
+#: PLUGIN_LIST_MAX env 调整。不得表述为实测/厂商值。
 PLUGIN_LIST_MAX = env_int(
     "PLUGIN_LIST_MAX", 20, maximum=200,
     why="能力清单条目上限（B2 待定值：Spec Risks 定性约束的临时工程占位，见 PR #3058 待决策清单；上界 200 防 Prompt 膨胀防护失效）")
 
 _CAP_CACHE: dict = {}
+#: 能力缓存 TTL，秒（B2 数值证据门，见 docs/issue-5490/pending-values.md）：
+#: <undecided: 需缓存命中/陈旧窗口测量>——默认 60 为临时工程值（在「停用立即生效
+#: 需跨进程现查 disabled 名单」与「任务下发 DB 查询频度」之间的折中），登记待决策。
 _CAP_CACHE_TTL = env_int(
     "PLUGIN_CAP_CACHE_TTL", 60, maximum=600,
     why="能力缓存 TTL（B2 待定值：临时工程折中，见 PR #3058 待决策清单；上界 600s 防「停用立即生效」语义退化）")
@@ -132,6 +139,8 @@ def _hidden_plugin_names(repo_key: str = "", user_id: str = "") -> set | None:
     try:
         from src.kernel.session_manager import db
         visible, params = _visibility_sql(repo_key, user_id)
+        # 合并单查（QA Standards-major 的另一选项）：任一 NOT EXISTS 同名可见行即隐藏。
+        # 单条只读 SQL 自带一致快照，无需 db_lock，也不破坏「请求路径不排队」约定。
         rows = db.cursor().execute(
             "SELECT DISTINCT r.name FROM grape_t_plugin_registry r "
             f"WHERE r.scope IN ('user','repo') AND NOT ({visible}) "
@@ -165,6 +174,9 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
     user_id = _resolve_user_id(user_id)
     disabled = _read_disabled_plugin_names(repo_key, user_id)
     hidden = _hidden_plugin_names(repo_key, user_id)
+    # CS3-01（Issue #5490 复审）：过滤名单读取失败（None）→ B5/自报来源
+    # 不做可见性过滤，直接弃用；只保留注册表兜底（SQL 自带 visibility 过滤）。
+    # 旧形态 fail-open（空集放行全部）会让 disabled 复活 + 跨用户串味。
     filters_ok = disabled is not None and hidden is not None
     if not filters_ok:
         log.warning("plugin_state: visibility filters unavailable -> registry-only "
@@ -174,6 +186,8 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
         return [x for x in items
                 if x and x.get("name") not in disabled and x.get("name") not in hidden]
 
+    # ① B5 物化表（契约形态一）：表存在且有匹配行即采用；表存在但无行 → 继续源链
+    #    过滤不可用（filters_ok=False）时跳过本来源（B5 行未做可见性过滤）
     if filters_ok:
         try:
             from src.kernel.session_manager import db, db_lock
@@ -201,6 +215,9 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
             pass
     if filters_ok and runtime_id and runtime_id > 0:
         self_report = _read_self_report_plugins(runtime_id)
+        # 本机直连行（credential_id=0，无 worker 心跳上报）自报恒空 → 设备级清单在
+        # 同引擎类型的 worker 行上（设备目录共享，装到 worker 行对直连行同样生效）——
+        # 空自报回退同名引擎的 worker 行读取，避免直连会话误判"未安装"。
         if self_report is not None and not self_report:
             try:
                 from src.kernel.session_manager import db, db_lock
@@ -221,6 +238,7 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
                 pass
         if self_report is not None:
             return _drop_disabled(self_report)[:PLUGIN_LIST_MAX]
+    # ③ 注册表兜底（#1089 挂点⑤）/ ④ 全部不可用 → []
     return _read_registry_plugins(repo_key, user_id)
 
 
@@ -270,7 +288,13 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
     cache_key = (repo_key, str(user_id or ""), scene_id, runtime_id)
     now = time.time()
     cached = _CAP_CACHE.get(cache_key)
+    # Issue #5490（QA S2）：disabled 名单每次读取时现查，缓存命中也要按最新名单过滤。
+    # set_plugin_status 只能清本进程缓存，worker 另有 60s TTL；停用必须在其它进程
+    # 的下一次任务下发即生效，不能等 TTL 到期后还在注入已停用插件。
+    # 反向的「启用恢复」仍受进程内 TTL 约束（最长 _CAP_CACHE_TTL 秒），属可接受窗口。
     disabled = _read_disabled_plugin_names(repo_key, user_id)
+    # CS3-01（Issue #5490 复审）：disabled 名单读取失败（None）→ 缓存/合并链整体跳过，
+    # 只走注册表单源（get_installed_plugins 内部已按 filters_ok 降级）。
     if disabled is None:
         log.warning("plugin_state: disabled-names unavailable -> registry-only "
                     f"(repo={repo_key or '-'})")

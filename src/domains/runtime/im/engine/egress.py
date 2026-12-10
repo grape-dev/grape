@@ -67,7 +67,10 @@ class HandlerEgress:
         self._metrics = metrics
         self._mode = mode or egress_mode()
         self._msg_id_valid = msg_id_validator or _is_feishu_id_valid
+        # 本次分发消息的 BindingKey（飞书 chat_id / 钉钉 conversation_id）：
+        # 装配层按消息注入，handler 无需逐调用点传 chat_id（钉钉空路由事故的兜底路由）。
         self._default_route = default_route
+        # Issue #1095：渠道 CardRenderer（wiring 按渠道注入；None → 文本降级）
         self._card_renderer = card_renderer
 
     @property
@@ -85,6 +88,7 @@ class HandlerEgress:
 
     def caps(self) -> Capability:
         if self.mode != "replier" or self._replier is None:
+            # legacy：飞书全量（旧路径无降级分支）
             return Capability.TEXT | Capability.RICH_CARD | Capability.QUOTE_REPLY \
                 | Capability.ATTACHMENT | Capability.MESSAGE_EDIT | Capability.REACTION
         return self._replier.caps()
@@ -127,6 +131,7 @@ class HandlerEgress:
                 and not (out.metadata or {}).get("msg_id"):
             self._record_failed("empty chat_id", text=(out.text or "")[:60])
             return SendResult(ok=False, error="empty chat_id")
+        # Issue #1095 空内容硬护栏：三路径任一发出空内容 → failed + 告警（不再 ok=True 静默）
         md = out.metadata or {}
         if md.get("kind") == "text" and not (out.text or "").strip() \
                 and not md.get("raw_card"):
@@ -134,6 +139,7 @@ class HandlerEgress:
             self._record_degraded("card_empty_guard")
             return SendResult(ok=False, error="empty content guard")
         if md.get("kind") == "raw_card" and _card_payload_empty(md.get("raw_card")):
+            # Issue #1095 复审：raw_card 渲染后空载荷同样失败，护栏覆盖全部出站路径
             self._record_failed("card_empty_guard", route=out.chat_id[:30])
             self._record_degraded("card_empty_guard")
             return SendResult(ok=False, error="empty content guard")
@@ -236,6 +242,7 @@ class HandlerEgress:
         payload, degraded = self._render_card(card, self._card_renderer)
         degraded = list(degraded) + list(card_degraded or [])
         if not isinstance(payload, dict):
+            # 文本降级（Card IR + 无 renderer / 开关 off / dict 存量不该到这里）
             for reason in (degraded or ["card_text_fallback"]):
                 self._record_degraded(reason)
             res = await self._send(self._out(chat_id, str(payload), msg_id, kind="text"))
@@ -273,6 +280,7 @@ class HandlerEgress:
                                     chat_id: str = "") -> bool:
         payload, degraded = self._render_card(card, self._card_renderer)
         if not isinstance(payload, dict):
+            # 无 renderer 渠道：降级为文本追加（内容不丢）
             for reason in (degraded or ["card_text_fallback"]):
                 self._record_degraded(reason)
             res = await self._send(self._out(chat_id, str(payload), "", kind="text"))
@@ -342,6 +350,10 @@ def _card_payload_empty(payload: Any) -> bool:
     if payload.get("msgtype") == "text":
         return not str((payload.get("text") or {}).get("content") or "").strip()
     if "text" in payload and ("reply_markup" in payload or "parse_mode" in payload):
+        # Telegram（Issue #1613）：卡片载荷 = {"text", "parse_mode"[, "reply_markup"]}。
+        # 旧实现只认 lark/msgtype 形态，不认识该形态 → 落到 _flatten_card 恒为空，
+        # 有内容的卡片会被空载荷护栏误拦；无按钮的纯文本卡片不含 reply_markup，
+        # 因此同时认 parse_mode，避免文本卡片被误判为空。正文为空且无内联键盘按钮才算空。
         keyboard = payload.get("reply_markup") or {}
         rows = keyboard.get("inline_keyboard") if isinstance(keyboard, dict) else None
         has_buttons = any(isinstance(row, list) and row for row in (rows or []))
@@ -350,6 +362,10 @@ def _card_payload_empty(payload: Any) -> bool:
             key in payload for key in ("msgtype", "blocks", "header", "elements")):
         return not str(payload.get("text") or "").strip()
     if isinstance(payload.get("blocks"), list):
+        # Slack Block Kit（Issue #1309）：旧实现只认 lark/msgtype 形态，不认识 Slack
+        # 载荷，落到 _flatten_card 抽 blocks 文本 → 恒为空串，有内容的卡片被误判为空
+        # 而被护栏拦下（线上 /repo 等全部卡片报「当前渠道不支持卡片消息」）。
+        # 这里按块类型判可见内容：空 blocks 仍算空，有任何标准块即非空。
         _visible = {"header", "section", "actions", "context", "divider", "input"}
         return not any(
             isinstance(b, dict) and str(b.get("type") or "") in _visible

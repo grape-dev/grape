@@ -7,6 +7,7 @@ import time
 
 from src.kernel.config import log
 
+#: 缓存有效期（秒）。令牌轮换/换人后即使未过期，也会因指纹变化自动重解析。
 _TTL_DEFAULT = 3600
 
 _cache: dict = {}

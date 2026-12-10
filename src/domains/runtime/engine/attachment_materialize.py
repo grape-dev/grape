@@ -178,7 +178,11 @@ def rewrite_unresolved_attachments_placeholder(prompt: str, dest_dir: str,
             prompt = prompt.replace(marker + fname, ref)
         else:
             prompt = prompt.replace(marker + fname, _url_fallback_text(att))
+    # 裸目录占位符（其后无文件名）→ 真实物化目录；带文件名的残留不在这一步误替。
     prompt = re.sub(r"\{\{ATTACHMENTS_DIR\}\}(?!/)", dest_dir, prompt)
+    # 已知附件已逐文件替换；此步仍残留的 ``{{ATTACHMENTS_DIR}}/<name>`` 属清单外/过期
+    # 引用（构建与执行间清单变化）。不得落成不存在的绝对路径（死路径），保留可识别
+    # 占位并告警，由调用方/模型按降级说明处理，不虚构 URL。
     leftover = []
 
     def _downgrade(m):

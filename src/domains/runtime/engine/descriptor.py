@@ -33,6 +33,8 @@ class EngineDescriptorRegistry:
         self._dir = directory
         self._by_canonical: dict[str, dict] = {}
         self._by_alias: dict[str, str] = {}
+        # 逐文件校验失败的记录（canonical/文件名 → 错误消息），供运维侧
+        # 可见性消费；加载不再因单份坏 descriptor 整体中断。
         self.invalid: dict[str, str] = {}
         self._load()
 
@@ -44,6 +46,12 @@ class EngineDescriptorRegistry:
             if not fname.endswith(".json"):
                 continue
             path = os.path.join(self._dir, fname)
+            # Issue #5126 复审 Required：单份 descriptor 校验失败只隔离该
+            # 引擎（log.error + invalid 记录 + 跳过），不得中断整个
+            # _load()——get_registry() 单例构造失败会让 discover_backends/
+            # 探活/mgmt engines meta 全灭，把「单引擎探活失败」放大成
+            # 「全机引擎不可用」，比修复前的症状更糟（现场形态恰好是
+            # 部署树里有坏 descriptor）。
             try:
                 with open(path, encoding="utf-8") as f:
                     d = json.load(f)
@@ -64,6 +72,10 @@ class EngineDescriptorRegistry:
             for alias in d.get("aliases", []):
                 self._by_alias[alias] = canonical
         if self.invalid:
+            # 启动汇总告警（#5126 QA Required）：坏 descriptor 只有一行
+            # error 易被淹没，汇总成一条 WARN 让「哪些引擎因配置坏被隔离」
+            # 在日志里一次可读。worker 侧上报不在本 PR（避免一次性改动面
+            # 过大），见 docs/issue-5126/plan.md 缺口记录。
             log.warning("descriptor registry: %d engine(s) skipped as invalid: %s"
                         % (len(self.invalid), self.invalid))
 

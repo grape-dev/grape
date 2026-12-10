@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 
+# 窗口常量（固定滑动窗口宽度，不随 env 改变）
 MINUTE_WINDOW_S = 60
 HOUR_WINDOW_S = 3600
 
@@ -86,6 +87,8 @@ class _IpFailState:
         self.minute: deque = deque()
         self.hour: deque = deque()
         self.banned_until = 0.0
+        # 日志聚合：窗口 id（epoch//60）、本窗口是否已发过摘要、
+        # 自上一条摘要以来被抑制的累计（count/首末/prefix/endpoint 集合）
         self.win = int(now // MINUTE_WINDOW_S)
         self.logged_in_win = False
         self.agg_count = 0
@@ -122,6 +125,7 @@ class AuthFailureBudget:
     def __init__(self):
         self._lock = threading.Lock()
         self._states: dict = {}
+        # 无来源 IP 的聚合账本（固定键 ip=unknown；只留痕，不计数不封禁）
         self._unknown_state = None
 
     def check_banned(self, ip: str, now: float = None) -> int:
@@ -135,6 +139,7 @@ class AuthFailureBudget:
                 return 0
             return int(st.banned_until - now) + 1
 
+    # ---- 写侧：失败计数 + 阈值判定 + 聚合摘要 ----
     def record_failure(self, ip: str, prefix: str, endpoint: str,
                        now: float = None) -> FailureOutcome:
         """记录一次鉴权失败并判定动作。
@@ -146,6 +151,8 @@ class AuthFailureBudget:
         """
         now = time.time() if now is None else now
         if not ip:
+            # 拿不到来源 IP（极端代理场景）不计数：宁可放行 401 也不误伤共享出口，
+            # 但仍以固定键 ip=unknown 留痕（否则该形态下鉴权拒绝完全无记录）。
             return self._record_unknown_failure(prefix, endpoint, now)
         with self._lock:
             st = self._states.get(ip)
@@ -161,11 +168,15 @@ class AuthFailureBudget:
             minute_n = len(st.minute)
             hour_n = len(st.hour)
 
+            # 阈值判定（严格大于：>10/min、>60/h）
             if hour_n > _hour_limit():
                 ban_s = _ban_seconds()
                 st.banned_until = now + ban_s
                 action, retry_after = "ban", ban_s
             elif minute_n > _minute_limit():
+                # Retry-After 必须指向“最早一条失败滑出 60s 窗口”的真实时刻，
+                # 不能用墙钟分钟边界（与滑动窗口不对应，客户端按它重试仍会被 429）。
+                # k = 需要滑出的条数；第 k-1 条（0-based）滑出后即释放一个配额。
                 k = minute_n - _minute_limit()
                 drop_at = st.minute[k - 1] + MINUTE_WINDOW_S
                 action, retry_after = "throttle", max(1, int(drop_at - now) + 1)
@@ -193,12 +204,17 @@ class AuthFailureBudget:
         if st.win != win:
             st.win = win
             st.logged_in_win = False
+        # 聚合账本累加当前失败（覆盖自上一条摘要以来的全部被抑制条目）
         st.agg_count += 1
         st.agg_first = st.agg_first or now
         st.agg_last = now
+        # 凭据维度按不可逆指纹留存（`sha256:<12>` 共 19 字符）：明文 token 前缀
+        # （即使只有 10 字符）同样是凭据材料（#860 / Issue #3751 验收）。截断留到 24
+        # 只为防御异常长的占位值，正常指纹不丢字符。
         st.agg_prefixes.add(str(prefix)[:24])
         st.agg_endpoints.add(str(endpoint)[:80])
 
+        # 每窗口最多 1 条摘要；ban 是一次性状态迁移，强制可见（不被窗口节流吞掉）
         if not (action == "ban" or not st.logged_in_win):
             return ""
         st.logged_in_win = True
@@ -233,6 +249,7 @@ class AuthFailureBudget:
             return st.banned_until
 
         need = len(self._states) - cap + 1
+        # 先淘汰未处于封禁期的条目（最久未见优先），活跃封禁不因计数清理失效。
         evictable = sorted(
             (ip for ip, st in self._states.items()
              if not (st.banned_until and now < st.banned_until)),
@@ -246,6 +263,7 @@ class AuthFailureBudget:
                     f"auth failure budget: tracked ips reached cap, evicted {dropped} least-recent entries")
             return
 
+        # 全是活跃封禁：仅在无可淘汰的非封禁条目时，淘汰最早到期的封禁以控内存。
         need = len(self._states) - cap + 1
         by_expiry = sorted(self._states, key=lambda ip: self._states[ip].banned_until)
         for _ip in by_expiry[:need]:
@@ -260,4 +278,5 @@ class AuthFailureBudget:
             self._unknown_state = None
 
 
+# 进程级单例：4 进程各自独立计数（阈值按进程量级评估，见模块头说明）
 auth_failure_gate = AuthFailureBudget()

@@ -10,7 +10,15 @@ UpstreamAPIError = _mgmt_pub.UpstreamAPIError
 
 API_BASE = "https://gitee.com/api/v5"
 
+# 上游契约适配开关（代理层 git_repo_api 读取；2026-11-11 部署实弹实测）：
+# - issues update 官方契约是 PATCH /repos/{owner}/issues/{number}（路径无 repo 段，
+#   body 必带 repo；v5 SDK 文档明载）。repo 路径形态上游对 IK* ident 恒 404
+#   "project or enterprise"（form/JSON 双体、qt=ident 与否均 404）——此前误判为
+#   "平台限制"，实为集成路径错误（参见 imjoey/ge PR !45 同案）。
 ISSUE_UPDATE_OWNER_PATH = True
+# ⑥ body.repo 纯仓库名：owner/repo 全称 404 "Not Found Project"（2026-11-11
+# 实测对照）；gitcode 上游两种形态均收（历史行为保持全称）。代理层 getattr
+# 派生（无平台枚举分支，test_guard_no_new_platform_branches 抽象不变量）。
 ISSUE_BODY_REPO_BARE = True
 MILESTONE_DUE_ON_REQUIRED = True
 PR_COMMENT_ID_HEX = True
@@ -39,6 +47,7 @@ def request(method, url, token, body=None):
 
 
 def bot_token(repo_key):
+    # S82：rc 单表唯一权威（bot 列→全局→用户降级，跳 session 级，平台通用）
     from src.domains.mgmt.public import get_repo_bot_token
     return get_repo_bot_token(repo_key=repo_key) or ""
 
@@ -90,8 +99,12 @@ def translate(resource: str, op: str, neutral: dict, ctx: dict) -> dict:
 def query_state(state: str) -> str:
     return _QUERY_STATE.get(state, state)
 
+# 托管全流程（bot 合作者 + webhook 建/删/探 + 库回写）已实装：
+# B 批（2026-11-13）接入：gitee 与 gitcode 同属 gitee_v5 方言，webhook/协作者/
+# bot 维护者判定全部走卡派生 api_base（https://gitee.com/api/v5），routes 零平台分支。
 HOSTING_FULL_FLOW = True
 
+# PR/MR 网页路径段（前端 PR 详情链接与 QA 门禁链接共用；能力位驱动，业务侧零平台判断）。
 PR_WEB_PATH = "pulls"
 
 
@@ -101,6 +114,10 @@ def repo_segment(owner: str, repo: str) -> str:
             f"{urllib.parse.quote(repo, safe='')}")
 
 
+# ── 通道能力位（Issue #3632 后继：checks/status 通道不再按平台名分派）──
+# Gitee v5 有原生 check-runs（GET /repos/{owner}/{repo}/commits/{ref}/check-runs，
+# 见平台 swagger 实测）——过去被 else 分支错打到 gitcode Actions，读不到本仓数据。
 CHECK_RUNS_NATIVE = True
 STATUS_NATIVE = False
+# PR↔Issue 关联在 Gitee 属 body 文本 + close_related_issue，无原生写端点 → 幂等 no-op。
 PR_ISSUE_LINK_NATIVE = False

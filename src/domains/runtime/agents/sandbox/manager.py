@@ -127,6 +127,7 @@ class SandboxManager:
             log.warning(
                 f"sandbox disabled by config (engine_sandbox={_engine_sandbox} "
                 f"backend={exec_backend}, mode={mode.value})")
+            # 关闭写审计——事后可追溯"哪段时间跑在无沙箱模式"
             self._audit.log(AuditEvent(
                 ts=self._now(), task_id=ctx.task_id,
                 kind=AuditKind.POLICY_DECISION, outcome="degrade",
@@ -144,6 +145,7 @@ class SandboxManager:
                     detail={"reason": "provider unavailable, mode=required"}))
                 raise SandboxUnavailableError(
                     f"沙箱不可用，sandbox_mode=required 拒绝执行")
+            # PREFERRED 降级——写审计，事后可追溯
             self._audit.log(AuditEvent(
                 ts=self._now(), task_id=ctx.task_id,
                 kind=AuditKind.POLICY_DECISION, outcome="degrade",
@@ -176,6 +178,10 @@ class SandboxManager:
         )
         if llm_env:
             sandbox.set_llm_env(llm_env)
+        # [egress 首通修复 2026-11-16] 有效 server URL 写入建箱 env——_build_egress_network
+        # 第 1 优先级从 _init_envs.GRAPE_SERVER_URL 推断 allow_out（内网 IP 形态必须显式
+        # 放行；公网域名走平台 SNI 代理不需要）。_init_envs 是 CubeSandbox 专属属性
+        # （Sandbox Protocol 不声明）——getattr 鸭子判定，bwrap/NullSandbox 安全跳过。
         if server_env:
             _init_envs = getattr(sandbox, "_init_envs", None)
             if isinstance(_init_envs, dict):
@@ -185,6 +191,7 @@ class SandboxManager:
     def _select_provider_from_context(self, ctx: SandboxContext, exec_backend: str) -> tuple[SandboxProvider | None, str]:
         _provider_id = ctx.provider_id
         if _provider_id or ctx.sandbox_provider:
+            # provider_id=0 时 fallback 到旧逻辑
             if _provider_id:
                 _cfg = self._provider_configs.get(_provider_id, {})
                 _platform = _cfg.get("platform", "") or ctx.platform or self._get_default_cloud_platform() or ""
@@ -194,6 +201,8 @@ class SandboxManager:
                 _platform = ctx.sandbox_provider
                 _cache_key = ctx.sandbox_provider
 
+            # 遗漏-2 修复：60s 缓存 Provider 实例 + health 结果，避免高并发 health check 风暴
+            # 加锁防止并发 miss 创建多余 Provider 实例（DevBox health check 连接泄漏）
             with self._provider_cache_lock:
                 _cached = self._provider_cache.get(_cache_key)
                 _now = time.time()
@@ -236,6 +245,8 @@ class SandboxManager:
             factory = self._registry["bwrap"]
             return (factory(audit=self._audit, credential=self._credential, seccomp=self._seccomp, alert_engine=self._alert_engine), "")
 
+        # 3. 显式允许裸跑 → NullProvider（安全兜底：detect_capabilities 从不设
+        #    allow_unsaved=True，此分支当前不触发。保留给未来紧急逃生开关用）
         if caps.get("allow_unsandboxed"):
             factory = self._registry.get("null")
             if factory:

@@ -58,6 +58,12 @@ class AgentRuntime:
     def pre_exec(self, cwd: str, env: dict) -> dict:
         return {"port": 0, "proc": None, "env": env}
 
+    # ===== [沙箱迁移 i7 漏移植恢复 2026-11-11] Protocol 默认实现 =====
+    # （backend_protocol.py，子类按需 override）。此前只移植了 executor 消费端
+    # （isinstance(backend, CloudBackendProvider) → backend.cloud_backend() 分叉），
+    # 引擎侧供给端整段丢失——HermesRuntime 不满足 CloudBackendProvider，云沙箱
+    # hermes 永远走 CLI fallback（chat -q → exit 127，VOD 沙箱任务实测）。
+    # 与 i7 src/runtime/base.py 同款；hermes 的 override 见 engine/hermes.py。
 
     @property
     def protocol(self) -> str:

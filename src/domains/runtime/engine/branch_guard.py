@@ -23,8 +23,15 @@ class _LazyLog:
 
 log = _LazyLog()
 
+# Issue #2890：pre-push 钩子内守卫自身异常聚合。
+# 各环节独立失败时不再各自 log.warning（缺 branch_guard_state 表时一次 push 会刷出
+# 「state read ×3 / PR query / state write」共 5 条 WARNING JSON，上层 Agent 易误判为
+# 推送失败而重试）。改由 hook_main 建立收集器，结束时统一输出唯一一条结构化告警
+# （含 attempts/reason/fail_open=true）；单点异常降 debug 保留排障明细。
+# 无收集器（服务端 preflight_push 等）时维持原有 warning 语义。
 _guard_issue_sink: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_issue_sink", default=None)
+# Issue #6075：钩子解析出的本次推送 refs，供顶层 PortNotBound 兜底做降级只读校验。
 _hook_refs_ctx: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_hook_refs", default=None)
 
@@ -52,15 +59,67 @@ LEASE_PREFIX = "branch_guard:"
 DEFAULT_TTL = 1800
 HOOK_MARKER = "# grape-branch-guard (Issue #993)"
 
+# Issue #2706（第 8 次同类复发终修）：租约 lock 导入的单一收敛点与降级语义。
+# 此前三处租约函数各自裸 ``from src.kernel import lock``（#2292 迁移后），
+# 缺模块时 ImportError 直接向上抛：arch-weekly-11 布局靠 ``hook_main`` 最外层
+# fail-open 才放行（WARNING 定位不到租约环节），``guarded_push``/``branch_lease``
+# 等服务端路径直接炸；旧布局（线上 #7415 实测）则确定性阻断全部 push。
 LEASE_LOCK_MODULE = "src.kernel.lock"
+# 降级放行体 reason=guard_lock_unavailable（可观测；真实阻断 reason 不会取该值）。
+# Issue #2028：钩子模板版本指纹。install_pre_push_hook 依据它识别存量旧模板并重装；
+# 模板内容（fail-open/加载路径/自检）变化时必须递增，否则现网存量 worktree 永不升级。
+# 2028-03：固化元数据改为单行 marker 注释（hook-interpreter/hook-module-path/
+# hook-repo-key），修复 _existing_hook_usable 解析多行内联代码恒 False 的缺陷。
+# 2028-04：spec 构建并入钩子 try/except（I-3），_spec is None 时不再 fail-closed。
+# 2028-05：shell 包装层 stdin 暂存失败改 fail-open（TMPDIR 不可写不再 exit 1），
+# 告警单行含 --no-verify 指引（Issue #2933）。
+# 2028-06：并入 #2292 修复指引（HOOK_REPAIR_HINT：重装/升级 worker 包），
+# 模板文案变化必须递增版本号，否则存量 worktree 永不升级。
+# 2028-07：Issue #2923 顶层兜底不再向 stderr 打印原始异常 repr（去噪），
+# 依赖自检返回值仅含模块名；模板文案变化必须递增版本号。
+# 2028-08（Issue #3579 QA 复审 Required/Optional）：加载优先级反转为
+# 「部署态守卫模块优先，worktree 兜底」——安装时记录守卫模块稳定来源根
+# （# hook-module-root:，issue 工作树内安装不记录），运行时按
+# <module_root>/<rel> → <push_root>/<rel> → 部署态包导入（导入前移除
+# sys.path 的 ''/cwd，避免 -c 模式下又解析回 worktree 同一棵树）；
+# 解释器解析与 worker 同源（GRAPE_PYTHON → VIRTUAL_ENV → push 树 .venv → PATH）。
+# 2028-09（Issue #2923 rebase）：#3579 运行时解析模板（_hook_runtime_entry_code）
+# 并入 #2923 去噪语义——兜底输出不再 %r 打印原始异常；模板文案变化必须递增版本号。
+# 2028-10（Issue #4218）：cannot-verify（kernel port 未绑定）默认 fail-closed，
+# 阻断文案含缺失 port 名/恢复指引；模板语义变化必须递增版本号。
+# 2028-11（Issue #5986）：cannot-verify 由默认 fail-closed 收敛为「自动装配重试」路径。
+# 2028-11（Issue #6075）：cannot-verify 归入「依赖未装配」，降级只读校验
+# （本地 tip 为远端 tip 快进后代 + 任务租约有效）通过后放行，不通过仍 fail-closed；
+# 错误码拆分 dependency-not-assembled / verification-failed；恢复指引指向真实入口。
 HOOK_TEMPLATE_VERSION = "2028-11"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
+# Issue #3579：钩子只记录仓库相对模块路径，运行时由当前 worktree 顶层解析。
+# 安装发生在 in-flight issue worktree 时，任何绝对路径都会随 worktree 回收而失效
+# （解释器 → exit 127；模块 → 导入失败），且 shell 层 127 早于内联 Python 的
+# try/except，fail-open 无法执行。
 HOOK_MODULE_REL_PATH = "src/domains/runtime/engine/branch_guard.py"
+# Issue #3579 QA 复审：安装进程自身可能跑在会随任务回收的 issue 工作树内
+# （{WORKSPACE}/{provider}/{owner}/{repo}/issues/{n}/{agent_type}，即
+# repogit.issue_dir_for 的布局）。该树不得作为守卫模块稳定来源根写入 marker——
+# 回收后失效正是本 Issue 要根治的形态；仅匹配路径尾部三段，不误伤同名子目录。
 _ISSUE_WORKTREE_PATH_RE = re.compile(r"(?:^|/)issues/\d+/[^/]+$")
+# 钩子运行时自检依赖：缺失时 fail-open 并输出可定位告警（避免 Agent 反复盲重试）。
+# Issue #2292（同 #2147）：lock 随 #2010 布局收敛到 ``src.kernel.lock``，部署树不再保证
+# 顶层 ``src/lock.py``（现存别名仅由 ``src/__init__.py`` 一跳解析）。自检必须直接校验
+# canonical 路径，否则真缺模块时自检恒通过、租约处才抛 ImportError。
+# Issue #3414：自检依赖保持 canonical 路径（旧 ``src.lock`` 别名依赖部署树
+# src/__init__.py 垫片保持最新，过期部署树会在 pre-push 钩子抛 ImportError）。
 HOOK_DEP_MODULES = ("src.kernel.lock", "src.kernel.session_manager")
+# Issue #2292：fail-open 告警必须带可执行修复动作。此前只打印异常 repr，Agent 只能
+# 手工 ``--no-verify`` 绕行并丢失租约/漂移校验，且每回合重复踩同一个包缺陷。
+# 指引须声明 ``--no-verify`` 仅限故障期临时使用，避免被当成日常推送方式。
+# Issue #6075：守卫错误码拆分——「依赖未装配」与「真实校验不通过」两类失败。
+# 依赖未装配（kernel port 未绑定 / branch_guard_state 无有效状态）走降级只读校验，
+# 校验通过则放行；真实校验失败（PR merged/closed、远端漂移、分支被占用）仍 fail-closed。
 ERR_CODE_DEPENDENCY_NOT_ASSEMBLED = "dependency-not-assembled"
 ERR_CODE_VERIFICATION_FAILED = "verification-failed"
+# Issue #6189：交付侧基线补推失败（远端缺基线且补推/解析失败）→ 显式阻断本次 push。
 ERR_CODE_BASELINE_PUSH_FAILED = "baseline-push-failed"
 
 WORKER_INSTALL_SCRIPT_SOURCE_REL = "scripts/install-worker.sh"
@@ -74,13 +133,27 @@ HOOK_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/kernel/lock.py 
                     "临时用 grape git push --no-verify 推送（分支租约/漂移校验会失效），"
                     "不可日常化使用，推送后必须尽快重装/升级 worker 包。")
 
+# Issue #4218/#5986/#6075：cannot-verify（守卫自身依赖不可用，如 kernel port 未绑定）
+# 默认自动装配重试；Issue #6075 起装配失败先走只读降级校验，显式设置该环境变量
+# （1/true/yes/on）才无条件放行（reason=guard_unverified_allowed，仅限故障期）。
 UNVERIFIED_ALLOW_ENV = "BRANCH_GUARD_ALLOW_UNVERIFIED"
+# 真实拒绝的 reason 常量（Issue #5986 QA 复审：避免魔法字符串；Issue #6075 保留用于
+# 真实拦截日志，与依赖未装配（dependency-not-assembled）可区分检索）。
 REASON_BRANCH_LEASE_REJECTED = "branch_lease_rejected"
 UNVERIFIED_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/api/contracts_wiring.py "
                           "与 kernel port 依赖后重试：" + WORKER_REINSTALL_HINT + "；确认允许"
                           f"本次未校验推送可设置 {UNVERIFIED_ALLOW_ENV}=1（分支租约/漂移校验"
                           "会失效，仅限故障期临时使用并尽快恢复）。")
 
+# ===================== Issue #4963：依赖故障原因码 / 受控降级 =====================
+#
+# #4218 已把 cannot-verify 从静默 fail-open 改为默认阻断，但仍有两个缺口：
+#   1. 错误只给文本，没有可机器判定的原因码，Agent 无法区分「基础设施依赖故障」
+#      与「真实 lease 校验失败」；
+#   2. `BRANCH_GUARD_ALLOW_UNVERIFIED=1` 无条件放行，未校验分支可被放过，且放行
+#      只有一条 WARNING，缺少可追溯审计。
+# #4963 收敛为：原因码 + 可执行恢复指引 + 仅安全前提（分支名与守卫锚点一致）下
+# 受控降级，并写审计。真实校验失败（branch_locked）语义不变，仍 fail-closed。
 REASON_CODE_INFRA_PORT_UNBOUND = "guard_port_unbound"
 REASON_CODE_INFRA_DEPENDENCY = "guard_dependency_unavailable"
 REASON_CODE_LEASE_REJECTED = "guard_lease_rejected"
@@ -173,6 +246,12 @@ def lease_key(repo_key: str, head_branch: str) -> str:
     return f"{LEASE_PREFIX}sha1:{digest}"
 
 
+# ===================== 租约状态（expected_remote_sha） =====================
+#
+# 期望 sha 必须与租约同源存储（同一 DB，跨 worker 可见）。早前落在本机 workspace
+# 文件里，同一分支调度到另一 worker 时读不到期望值，漂移检测直接 fail-open。
+# 使用独立表 branch_guard_state：租约释放会删除 distributed_locks 行，状态需比
+# 单次租约生命周期更长（供下一次任务比对远端漂移）。
 
 
 def _warn_lease_fallback(exc: Exception) -> None:
@@ -184,6 +263,8 @@ def _warn_lease_fallback(exc: Exception) -> None:
         log.warning(f"branch guard lease fallback (fail-open): {reason}；"
                     f"修复指引: {HOOK_REPAIR_HINT}")
     except Exception as e:
+        # 日志通道不可用不吞掉已写出的 stderr 告警；此处无动作可做，
+        # 以显式注释说明意图（静默 except ratchet 禁止 bare pass）。
         sys.stderr.write(f"[branch-guard] WARNING lease fallback log write failed: {e}\n")
 
 
@@ -227,6 +308,7 @@ def _ensure_guard_ports_bound() -> bool:
         return False
 
 
+# Issue #6075：任务（workspace）租约文件位于工作树顶层，由 repogit 在任务执行期写入。
 WORKSPACE_LEASE_FILE = ".grape-workspace-lease.json"
 
 
@@ -492,6 +574,9 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
     _lock = _lock_module()
     key = lease_key(repo_key, head_branch)
     if _lock is None:
+        # Issue #2706：lock 模块不可用属守卫自身异常——fail-open 按无租约放行
+        # （ok=True + degraded），不得让 ImportError 阻断 push 交付通道；
+        # 状态表读取自身已 fail-open，能读则尽量保留漂移校验。
         state = load_lease_state(repo_key, head_branch)
         if expected_remote_sha is not None:
             state = record_remote_sha(repo_key, head_branch, expected_remote_sha)
@@ -501,6 +586,12 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                             "分支互斥/漂移校验降级失效，请尽快重装/升级 worker 包"),
                 "expected_remote_sha": state.get("expected_remote_sha", "")}
     holder = _lease_holder(task_id)
+    # 新获取或同 holder 重入（renew）均视为成功；仅在两者都失败时判定他人持有。
+    # Issue #4218/#5986：PortNotBound（kernel port 未绑定 = cannot-verify）先尝试在钩子
+    # 进程内补齐装配并重试一次。
+    # Issue #6075：仍不可用则归入「依赖未装配」，返回 ``guard_unverified`` 交由调用方
+    # 做只读降级校验（任务租约有效 + 快进后代），通过才放行，不通过仍 fail-closed。
+    # 真实租约冲突仍返回 branch_locked。
     try:
         acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
                     or _lock.renew_lock(key, ttl=ttl, holder=holder))
@@ -517,6 +608,10 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
                         or _lock.renew_lock(key, ttl=ttl, holder=holder))
         except Exception as e2:
+            # Issue #5986 QA 复审：装配成功后重试仍失败的，只有 PortNotBound 才是
+            # cannot-verify（守卫自身依赖不可用）；DB/lock 等真实故障必须上抛，
+            # 不得回退旧 port 名误报「port 未绑定」。Issue #6075：识别出的 PortNotBound
+            # 归入依赖未装配，由调用方按只读降级校验决定放行或阻断。
             retry_port = _unverified_port_name(e2)
             if not retry_port:
                 raise
@@ -552,6 +647,8 @@ def release_branch_lease(repo_key: str, head_branch: str, task_id: str = "") -> 
     try:
         _lock.release_lock(lease_key(repo_key, head_branch), holder=_lease_holder(task_id))
     except Exception as e:
+        # Issue #4218：cannot-verify 在释放路径无可恢复动作（TTL 自然过期兜底），
+        # 不得上抛——否则 finally 会把已判定的阻断/放行结果翻掉（#2028 教训）。
         if _unverified_port_name(e):
             _safe_debug(f"branch guard release skipped (port unbound) {repo_key}:{head_branch}: "
                         f"{e.__class__.__name__}: {e}")
@@ -687,6 +784,15 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
             "pending_prev_sha": state_row.get("pending_prev_sha", "")}
 
 
+# ===================== Issue #3386：GitHub workflow scope 推送预检 =====================
+#
+# 背景：GitHub 对「改动 .github/workflows/**」的 push 强制要求 token 具备 workflow
+# scope，否则远端直接 403/rejected。等推送失败再暴露成本高，因此在 pre-push 阶段
+# （真正传输之前）做一次本地能力判定：
+#   - 只拦 github 且本次 diff 命中 .github/workflows/**；
+#   - 显式能力位 True → 放行；显式 False → 阻断并给修复指引；
+#   - scope 未知（无 X-OAuth-Scopes 头 / 探测失败）→ fail-open + 提示，不误判阻断；
+#   - 仅当 scope 明确缺少 workflow 时阻断。
 
 WORKFLOW_PREFIX = ".github/workflows/"
 
@@ -703,8 +809,14 @@ def _env_seconds(name: str, default: float) -> float:
         return default
 
 
+# workflow 预检的 git 子进程超时：rev-list/diff 在万级文件仓库仍需秒级，
+# 15s（短查询）与 30s（rev-list --not --remotes）为量级估算，无 spec 数值来源，
+# 按 L2 登记为待测量项；可用下面两个 env 覆盖。
 _WORKFLOW_GIT_TIMEOUT = _env_seconds("GRAPE_WORKFLOW_GIT_TIMEOUT", 15)
 _WORKFLOW_GIT_LONG_TIMEOUT = _env_seconds("GRAPE_WORKFLOW_GIT_LONG_TIMEOUT", 30)
+# Issue #4972 lease 对齐（B2 五源，2026-11-30 平台复审）：本地 git 探测复用
+# _WORKFLOW_GIT_TIMEOUT（同族常量，env 可覆盖）；fetch 触网走独立 env 上限，
+# <undecided: 需要 lease fetch p95 实测定值，暂以保守 60s 为 policy bound>。
 _LEASE_FETCH_TIMEOUT = _env_seconds("GRAPE_LEASE_FETCH_TIMEOUT", 60)
 
 
@@ -879,6 +991,7 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
         repo_dir=worktree_dir,
     )
     if verdict.get("allowed") and verdict.get("refresh_expected"):
+        # 放行即前移租约期望，避免下一次 push 继续走同一兜底分支。
         record_remote_sha(repo_key, head_branch, verdict["refresh_expected"])
     verdict["remote_sha"] = remote_sha
     verdict["pr"] = pr
@@ -933,6 +1046,8 @@ def explicit_lease_hint(head_branch: str, remote_sha: str = "") -> str:
     if sha:
         return (f"Retry with an explicit lease baseline: "
                 f"git push --force-with-lease=refs/heads/{branch}:{sha} origin HEAD")
+    # Issue #4972 复审：拿不到真实远端 sha 时不能只留 `<remote-sha>` 占位符，
+    # 必须同时给出可执行的取 sha 命令，否则注入的提示无法直接照做。
     return (f"Retry with an explicit lease baseline: "
             f"git push --force-with-lease=refs/heads/{branch}:<remote-sha> origin HEAD "
             f"(resolve <remote-sha> with: grape git ls-remote origin refs/heads/{branch})")
@@ -974,6 +1089,8 @@ def reconcile_remote_tracking_ref(repo_key: str, head_branch: str, wt_dir: str,
             out.update(applicable=True, aligned=True, reason="already_aligned")
             return out
         out["applicable"] = True
+        # ls-remote 只拿到 sha，本地可能还没有该对象；用 fetch 强制把真实远端 head
+        # 写入 remote-tracking ref（同时补齐对象，便于后续 rebase）。
         fr = _run_git(["-C", wt_dir, "fetch", "--no-tags", "origin",
                        f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
                       token=token, timeout=_LEASE_FETCH_TIMEOUT, repo_key=repo_key)
@@ -1266,6 +1383,8 @@ def _hook_not_upgraded(repo_key: str, wt_dir: str, reason: str) -> None:
 
 def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
     if not wt_dir or not repo_key:
+        # 调用方漏传安装上下文同样是失败路径，必须留下可定位告警（Issue #2933 复审）：
+        # 由安装函数统一负责告警，调用方不必再重复上报。
         _hook_not_upgraded(
             repo_key, wt_dir, "missing wt_dir/repo_key for hook install")
         return False
@@ -1286,22 +1405,35 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
                         os.remove(preserved)
                     os.replace(hook_path, preserved)
                 elif HOOK_VERSION_LINE in existing:
+                    # 存量钩子已是当前模板版本：再校验钩子内固化的解释器/模块路径/
+                    # repo_key 是否仍可用（Issue #2028：解释器升级、目录搬迁后旧路径
+                    # 失效会让钩子 127 退出 → 所有 push 被 git 拒绝，fail-closed），
+                    # 任一失效即落到下方重写逻辑自愈；全部可用才幂等跳过。
                     if _existing_hook_usable(existing, repo_key):
                         return True
             except Exception as e:  # noqa: BLE001 - 探针失败按「不可用」继续重写
                 log.debug(f"existing hook probe failed {repo_key}: {e}")
+        # Issue #3579：模板不再固化解释器/模块绝对路径（worktree 回收后 127/导入失败）。
+        # Issue #3579 QA 复审：运行时加载优先级反转为「部署态守卫优先，worktree 兜底」。
+        # 解释器按 worker 同源顺序运行时解析；模块来源只记录稳定安装根（部署态优先），
+        # issue 工作树内安装不记录（_stable_module_root），避免回收后路径失效复发。
+        # Issue #993 R8：钩子按文件路径直接加载本模块，绕过运行时包 __init__ 的重型依赖链。
         code = _hook_runtime_entry_code()
         module_root = _stable_module_root(wt_dir)
         lines = [
             "#!/bin/sh",
             HOOK_MARKER,
             HOOK_VERSION_LINE,
+            # Issue #2028/#3579：固化元数据单行 marker，供 _existing_hook_usable 解析
+            # （2028-02 解析多行内联代码恒 False 的教训，勿再回退）。
             f"# hook-module-rel: {_hook_module_relpath()}",
             f"# hook-module-root: {module_root}",
             f"# hook-repo-key: {repo_key}",
             'STDIN_TMP="$(mktemp "${TMPDIR:-/tmp}/grape-pre-push.XXXXXX" 2>/dev/null)" || STDIN_TMP=""',
             'if [ -z "$STDIN_TMP" ]; then STDIN_TMP="${TMPDIR:-/tmp}/grape-pre-push.$$"; fi',
             "trap 'rm -f \"$STDIN_TMP\"' EXIT INT TERM HUP",
+            # Issue #2933：stdin 暂存失败（TMPDIR 只读/不可写）属环境问题，不得 exit 1
+            # 拒推；告警单行且含 --no-verify 指引，之后 fail-open 退出。
             'if ! cat > "$STDIN_TMP" 2>/dev/null; then',
             ('    echo "[branch-guard] WARNING 无法暂存 pre-push stdin（临时目录不可写）；'
              '守卫已放行本次 push（fail-open）。如需跳过本钩子可加 --no-verify" >&2'),
@@ -1310,7 +1442,13 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             "fi",
             'LOCAL="$(dirname "$0")/pre-push.grape-local"',
             'if [ -x "$LOCAL" ]; then "$LOCAL" "$@" < "$STDIN_TMP" || exit $?; fi',
+            # Issue #3579：模块来源运行时按「部署态稳定根 → 当前 worktree 顶层」
+            # 解析，不引用安装时 in-flight issue worktree 的绝对路径。
             'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"',
+            # Issue #3579 QA 复审 Optional：解释器与 worker 实际解释器同源
+            # （scripts/start-worker.sh 的 GRAPE_PYTHON / .venv 前置）——
+            # GRAPE_PYTHON → 激活 venv → push worktree .venv → PATH python3；
+            # 全部运行时解析，缺失自动降级，不再因固化失效路径 exit 127。
             'PY=""',
             'if [ -n "$GRAPE_PYTHON" ] && [ -x "$GRAPE_PYTHON" ]; then PY="$GRAPE_PYTHON"; fi',
             'if [ -z "$PY" ] && [ -n "$VIRTUAL_ENV" ] && [ -x "$VIRTUAL_ENV/bin/python3" ]; then '
@@ -1324,6 +1462,8 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
              '如需跳过本钩子可加 --no-verify" >&2'),
             "    exit 0",
             "fi",
+            # Issue #3579 QA 复审 Required：部署态守卫模块优先（module_root 稳定时），
+            # push worktree 顶层降为兜底；module_root 为空串即未记录稳定根。
             f'"$PY" -c {shlex.quote(code)} {shlex.quote(repo_key)} "$ROOT" '
             f'{shlex.quote(module_root)} < "$STDIN_TMP"',
             "",
@@ -1358,6 +1498,8 @@ def _emit_fail_open_alert(repo_key: str, issues: list) -> None:
         return
 
 
+# Issue #4963：顶层兜底兜住「分支循环之外的 PortNotBound」时，需要知道当前被推分支
+# 才能判断受控降级安全前提。钩子是单次进程、单线程顺序执行，模块级记录即可。
 _current_guard_branch = ""
 
 
@@ -1378,9 +1520,11 @@ def hook_main(argv: list | None = None) -> int:
         try:
             rc = _hook_main(argv)
         except Exception as e:
+            # 顶层兜底告警本身已是唯一结论行，避免与聚合行重复输出。
             issues.clear()
             port_name = _unverified_port_name(e)
             if port_name:
+                # Issue #4963：显式开关 + 安全前提（分支名与守卫锚点一致）→ 受控降级并审计。
                 branch = _current_guard_branch
                 decision = _degraded_allow_decision(repo_key, branch, port_name,
                                                     stage="hook_fallback")
@@ -1393,6 +1537,7 @@ def hook_main(argv: list | None = None) -> int:
                         f"放行已写审计（stage=hook_fallback）。{UNVERIFIED_REPAIR_HINT}")
                     rc = 0
                 else:
+                    # Issue #5986/#6075：进程内装配重试 + 只读降级校验兜底。
                     _ensure_guard_ports_bound()
                     refs = _hook_refs_ctx.get() or []
                     degraded_ok, why = (_degraded_verify_allowed(_hook_repo_dir(), refs)
@@ -1424,6 +1569,9 @@ def hook_main(argv: list | None = None) -> int:
     finally:
         _guard_issue_sink.reset(token)
         _hook_refs_ctx.reset(refs_token)
+    # 真实拦截（rc=1）已有独立阻断提示，不再向 stderr 附加 fail-open 聚合告警；
+    # 但守卫异常明细不能因此丢失（同一 push 里可能既有阻断分支又有守卫异常分支），
+    # 此时降为一条 WARNING 日志留痕，不进 stderr 结论行。
     if issues:
         if rc == 0:
             _emit_fail_open_alert(repo_key, list(issues))
@@ -1433,6 +1581,8 @@ def hook_main(argv: list | None = None) -> int:
                 log.warning(f"branch guard errors aggregated (push blocked separately) "
                             f"{repo_key}: {_stages}")
             except Exception as e:
+                # logger 自身失败兜底写 stderr（#2933 同口径）：守卫异常明细不能因
+                # 日志通道故障而整体丢失。
                 sys.stderr.write(f"\n[branch-guard] WARNING guard errors aggregated "
                                  f"{repo_key}: {_stages} ({e.__class__.__name__}: {e})\n")
     return rc
@@ -1449,6 +1599,8 @@ def _hook_ensure_delivery_baseline(repo_key: str, repo_dir: str,
                                    head_branch: str = "") -> dict:
     try:
         from src.domains.runtime.engine import repogit
+        # 仅托管交付（存在可用 bare mirror）才尝试补推；单元测试/只读降级以
+        # 假 repo_key 调用时快速 fail-open，不产生远端探针。
         _base = repogit.repo_base_dir(repo_key)
         if not _base or not repogit._is_git_dir(_base):
             return {"ok": True, "needed": False, "reason": "hook_no_base"}
@@ -1501,11 +1653,15 @@ def _hook_main(argv: list | None = None) -> int:
     _hook_refs_ctx.set(refs)
     try:
         for pushed, local_sha, remote_sha in refs:
+            # Issue #4963：顶层兜底需要知道当前被推分支，才能判定受控降级安全前提。
             _set_current_guard_branch(pushed)
             lease = acquire_branch_lease(
                 repo_key, pushed,
                 expected_remote_sha=_initial_expected(repo_key, pushed, remote_sha))
             if not lease.get("ok"):
+                # Issue #6075：依赖未装配（cannot-verify）≠ 真实校验失败。先做只读
+                # 降级校验（任务租约有效 + 本 ref 为远端 tip 快进后代），通过则放行；
+                # 不通过才 fail-closed 并给出会话内自检清单。
                 if lease.get("reason") == "guard_unverified":
                     degraded_ok, why = _degraded_verify_allowed(
                         repo_dir, [(pushed, local_sha, remote_sha)])
@@ -1520,6 +1676,8 @@ def _hook_main(argv: list | None = None) -> int:
                         _unverified_message(lease.get("port", ""), why),
                         code=ERR_CODE_DEPENDENCY_NOT_ASSEMBLED)
                     return 1
+                # Issue #5986：真实租约冲突统一带 reason=branch_lease_rejected，
+                # 与依赖未装配降级路径可区分检索。
                 _block(f"branch lease rejected {repo_key}:{pushed}: "
                        f"reason={REASON_BRANCH_LEASE_REJECTED} "
                        f"cause={lease.get('reason', 'branch_locked')} "
@@ -1539,13 +1697,16 @@ def _hook_main(argv: list | None = None) -> int:
                            _wf.get("message") or "workflow scope missing",
                            code=ERR_CODE_VERIFICATION_FAILED)
                     return 1
+                # Spec：未知 scope 仅 fail-open 放行不够——必须可见提示（不阻断）
                 _advise_workflow_scope_unknown(_wf, repo_key, pushed)
             except Exception as _wf_e:
                 _guard_stage_failed(
                     "workflow_scope",
                     f"branch guard workflow scope check failed {repo_key}:{pushed}: {_wf_e}")
+            # Issue #2314 缺口 ②：陈旧 expected 在这里按远端实际值先验收敛。
             expected = reconcile_pending(repo_key, pushed, remote_sha, repo_dir=repo_dir)
             pr = _fetch_pr_state_via_grape(repo_key, pushed)
+            # Issue #2314 缺口 ①：把 local_sha 带进判定，远端只是祖先时按 fast-forward 放行。
             verdict = check_push_allowed(
                 repo_key, pushed, remote_sha=remote_sha,
                 expected_remote_sha=expected,
@@ -1553,16 +1714,22 @@ def _hook_main(argv: list | None = None) -> int:
                 base_branch=pr.get("base", ""),
                 local_sha=local_sha, repo_dir=repo_dir)
             if not verdict.get("allowed"):
+                # Issue #5986：真实拦截（租约冲突/远端漂移/PR 已合并等）统一带
+                # reason=branch_lease_rejected 标识，与降级放行路径可区分检索。
                 log_msg = (f"branch guard blocked push {repo_key}:{pushed}: "
                            f"reason={REASON_BRANCH_LEASE_REJECTED} "
                            f"cause={verdict.get('reason')}")
                 if verdict.get("reason") == "remote_drift":
+                    # Issue #2314 缺口 ④：日志补齐定位字段，区分「旧租约」与「真漂移」。
                     log_msg += " " + _drift_log_fields(verdict)
                 _block(log_msg, verdict.get("message") or "push blocked",
                        code=verdict.get("code") or ERR_CODE_VERIFICATION_FAILED)
                 return 1
             if verdict.get("refresh_expected"):
                 record_remote_sha(repo_key, pushed, verdict["refresh_expected"])
+        # Issue #6189：真实交付入口在放行前补推缺失基线（空仓播种后只剩 feat/*），
+        # 保证首笔交付后远端仍有可建树基线。确需补推但失败 → 显式阻断本次 push，
+        # 不静默留下「有 feat/* 无基线」的不可建树仓库（Spec §5）。
         _delivery_refs = [p for p, _ls, _rs in refs if p.startswith("feat/")]
         if _delivery_refs:
             _bp = _hook_ensure_delivery_baseline(repo_key, repo_dir, _delivery_refs[0])
@@ -1575,6 +1742,9 @@ def _hook_main(argv: list | None = None) -> int:
                        f"本次 push 已阻断，避免远端只剩 feat/* 而后续任务无法建树",
                        code=ERR_CODE_BASELINE_PUSH_FAILED)
                 return 1
+        # pre-push 钩子退出后 git 才真正传输，无法在钩子内确认成功：这里只记录候选
+        # sha + 推送前远端，下一次守卫用 reconcile_pending 按远端实际值收敛，避免
+        # push 失败（网络/non-fast-forward）后留下未落地的 expected 导致误报漂移。
         for pushed, local_sha, remote_sha in refs:
             _set_current_guard_branch(pushed)
             if local_sha:
@@ -1585,6 +1755,9 @@ def _hook_main(argv: list | None = None) -> int:
             try:
                 release_branch_lease(repo_key, pushed)
             except Exception as e:
+                # Issue #2028：释放租约的 DB 异常不得覆盖待返回的退出码——真实拦截
+                # （return 1）若被 finally 异常顶掉，会被 hook_main 的 fail-open 兜底
+                # 翻转成放行。这里只告警，不改变既有判定结果。
                 with contextlib.suppress(Exception):
                     log.warning(f"branch guard release lease failed {repo_key}:{pushed}: {e}")
                 sys.stderr.write(f"\n[branch-guard] WARNING release lease failed "

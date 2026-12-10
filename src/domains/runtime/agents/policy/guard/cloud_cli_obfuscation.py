@@ -32,6 +32,9 @@ OBS_SUBCOMMANDS = (
     "delete-bucket",
 )
 
+#: 云 CLI 调用形态**唯一权威**正则片段（非锚定）。
+#: 与 ``payload_guard._EGRESS_RE`` 中的云 CLI 片段同源：改动必须同步两处，
+#: 一致性由回归用例看护（见模块 docstring）。裸 `obs` 不在其中。
 CLOUD_CLI_INVOCATION_PATTERN = (
     r"(?<![\w.-])(?:" + "|".join(CLOUD_CLI_BINARIES) + r")(?![\w.-])"
     r"|(?<![\w.-])obs\s+(?:" + "|".join(OBS_SUBCOMMANDS) + r")(?![\w.-])"

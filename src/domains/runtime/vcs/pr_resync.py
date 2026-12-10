@@ -9,6 +9,13 @@ from src.kernel.config import log
 
 _ZERO_SHA = "0" * 40
 
+# push tip / 读侧缓存短窗：覆写 provider 滞后快照只需覆盖「push 投递 → 下一次
+# reads」这段窗口；默认 300s（与 webhook 租约同量级为设计推演口径），可用环境变量
+# ``GRAPE_PR_PUSH_TIP_TTL`` 调整。
+# Issue #5204 数值五源④ measured 定案（MR !3108 架构复审 F2/B2）：本地 push→tip 可见性
+# 滞后 P95 实测 3ms（下界）+ VCS API 缓存秒级经验上界，300s 覆盖余量 >10×，维持 300。
+# （evidence-v2/push_tip_ttl_measurement.md）
+# 登记见 docs/issue-5204/pending-values.md。
 _DEFAULT_TTL_SECONDS = 300.0
 
 
@@ -23,6 +30,14 @@ def push_tip_ttl_seconds() -> float:
     return value if value > 0 else _DEFAULT_TTL_SECONDS
 
 
+# CS4-22（MR !3108 架构复审 Required）：三个 TTL 缓存原为「只增不减」的普通
+# dict——长驻进程下逐键累积无上界。统一收敛到下面的有界 TTL 缓存：插入时顺带
+# 清扫过期键，超过容量上限（默认 4096，``GRAPE_PR_CACHE_MAX_ENTRIES`` 可调）按
+# LRU 淘汰最久未读的键。读路径未命中/过期返回空（fail-open 语义不变，功能正确
+# 性不依赖缓存）。
+# 值待定案：<undecided: 需要单进程常驻内存预算与缓存键基数峰值测量>（登记于
+# docs/issue-5204/pending-values.md；与仓内既有 4096 档位一致（6045/6048
+# pending-values 同值条目），暂作临时工作值）。
 _DEFAULT_CACHE_MAX_ENTRIES = 4096
 
 
@@ -47,6 +62,7 @@ class _BoundedTTLCache:
     def put(self, key: str, expires_at: float, value) -> None:
         data = self._data
         now = time.monotonic()
+        # 插入时顺带清扫过期键（增量场景 O(n)，n≤上限 4096，写入频率低）
         for k in [k for k, (e, _v) in data.items() if e <= now]:
             data.pop(k, None)
         data[key] = (expires_at, value)
@@ -207,6 +223,7 @@ def note_push_event(repo_key: str, payload: dict) -> dict:
     now = time.monotonic()
     with _TIP_LOCK:
         _TIPS.put(_tip_key(repo_key, branch), now + push_tip_ttl_seconds(), sha)
+    # push 改变 tip → 丢弃该仓库的 PR 上下文读侧缓存，避免 files 复用旧上下文。
     _invalidate_pull_contexts(repo_key)
     out["recorded"] = True
     log.info(f"PR resync: push tip recorded repo={repo_key} branch={branch} "
@@ -228,6 +245,7 @@ def clear_push_tips() -> None:
         _TIPS.clear()
 
 
+# === 读侧短窗缓存：减少 pulls get/files 重复 provider 调用（Issue #5204 QA） ===
 
 def remember_branch_tip(repo_key: str, branch: str, sha: str) -> None:
     if not branch or not sha:

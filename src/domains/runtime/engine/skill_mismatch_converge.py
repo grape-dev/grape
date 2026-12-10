@@ -8,9 +8,12 @@ from src.kernel.owner_db import db_pair
 
 db, db_lock = db_pair("runtime")
 
+#: 显式降级开关（默认关闭 = 保持 fail-closed 语义）。
 DEGRADE_ENV = "GRAPE_SKILL_MISMATCH_DEGRADE"
+#: 事件 payload 收敛留痕键（按 event seq 可反查评论/状态）。
 CONVERGENCE_PAYLOAD_KEY = "_skill_mismatch_convergence"
 SKILL_MISMATCH_MARK = "[skill_mismatch]"
+#: 物料校验门禁拒绝标记。
 SKILL_GATE_MARK = "技能物化校验未通过"
 
 _TRUTHY = ("1", "true", "yes", "on", "y")
@@ -229,6 +232,7 @@ def converge_skill_mismatch_failure(repo_key: str, issue_id, seq: int, reason: s
     if not repo_key or not num:
         out["reason"] = "missing_repo_or_issue"
         return out
+    # 幂等：同 seq 只收敛一次（重复失败上报/多路径收口）
     try:
         import json
         with db_lock:

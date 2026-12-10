@@ -23,6 +23,7 @@ def add_acp_state_db_metrics_columns(conn=None) -> None:
         conn = db
     with db_lock:
         c = conn.cursor()
+        # 三库边界：表不在本库 / 在本库是只读视图 → 跳过不盖章，由 runtime 库收敛。
         if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
             raise ds._NonOwnerObject(
                 f"{TABLE} 不在本库或是视图（非 owner 域），"

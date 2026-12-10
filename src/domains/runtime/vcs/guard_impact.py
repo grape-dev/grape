@@ -15,6 +15,7 @@ GUARD_DIRS = ("scripts", "tests")
 
 GUARD_PATTERNS = ("check-*.sh", "check-*.py")
 
+# 一次读取守卫文件的大小上限（防止超大脚本拖垮内存）
 _MAX_SCRIPT_BYTES = 1024 * 1024
 
 _MAX_PAGES = 10
@@ -39,6 +40,7 @@ def _reference_needles(target_paths) -> list[str]:
             continue
         if path not in needles:
             needles.append(path)
+        # 目录引用（docs/issue-996/ 或 docs/issue-996）覆盖整目录删除
         if "/" in path:
             parent = path.rsplit("/", 1)[0]
             for cand in (parent + "/", parent, parent + "/*"):

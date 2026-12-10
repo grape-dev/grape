@@ -6,6 +6,10 @@ TABLE_COLUMNS = (
     ("takeover_sessions", "run_id", "VARCHAR(64) DEFAULT ''"),
 )
 
+# run_id 反查索引（幂等）：GET /api/runs/{run_id} 读侧按 run_id 反查两表。
+# Issue #5182：不能用 `CREATE INDEX IF NOT EXISTS`（MariaDB 方言，MySQL 8 报 1064，
+# 导致迁移永不盖章、反查恒全表扫描）。改为先查 information_schema.statistics 判存，
+# 不存在再建；并发 1061 视为已建成（口径同 db_setup._fn_..._index）。
 RUN_ID_INDEXES = (
     ("idx_agent_tasks_run_id", "agent_tasks", "run_id"),
     ("idx_takeover_sessions_run_id", "takeover_sessions", "run_id"),
@@ -31,6 +35,8 @@ def add_agent_run_columns(conn=None) -> None:
                 raise RuntimeError(
                     f"202611260012: 表 {table} 不在本库（agent run 列由 runtime 域补齐）")
             ds._ensure_column(c, table, col, ddl, strict=True)
+        # run_id 反查索引：runs 端点读侧反查链路（EXPLAIN 无索引时全表 SCAN）。
+        # 判存再建（不用 MySQL 不支持的 IF NOT EXISTS），并发 1061 视为幂等建成。
         for idx_name, table, col in RUN_ID_INDEXES:
             if ds._index_present(c, table, idx_name):
                 continue

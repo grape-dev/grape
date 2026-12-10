@@ -26,6 +26,8 @@ def ensure_runtime_columns() -> None:
     from src.kernel.config import log
     from src.kernel.session_manager import db as _proc_db
 
+    # 优先用 runtime 自己库的连接（列在 runtime 库的表上）。
+    # 走进程库会被 scan_pgconn 计为跨域进程库连接；三库未启用时回落进程库。
     conn = _proc_db
     try:
         if db_registry.lib_enabled() and db_registry.uses_own_dsn("runtime"):
@@ -48,6 +50,7 @@ def ensure_runtime_columns() -> None:
     try:
         conn.commit()
     except Exception as exc:  # noqa: BLE001
+        # 不静默：commit 失败意味着补列没落库，下次启动会重试，但必须留痕
         log.warning(f"202611180002 commit 失败（列已 ALTER，可能未提交）: {exc}")
 
     if added:

@@ -18,8 +18,10 @@ ENV_EXTRA_DECRYPT_FAILED = "ENV_EXTRA_DECRYPT_FAILED"
 ENV_EXTRA_CRYPTO_UNAVAILABLE = "ENV_EXTRA_CRYPTO_UNAVAILABLE"
 ENV_EXTRA_PLAINTEXT_INVALID = "ENV_EXTRA_PLAINTEXT_INVALID"
 
+# 机器级静态 OV conf 路径（C2：共享引擎全任务共用一个 OV 账号）
 _STATIC_OV_CONF_SUBPATH = os.path.join(".openviking", "ovcli.conf")
 
+# 裸凭据名（不带约定后缀的常见凭据字段，如 password/token）——上行 env 时同样拦截
 OAUTH_IDENTITY_PROVIDERS = ("gitcode", "github")
 
 _BARE_SECRET_NAMES = {
@@ -34,6 +36,9 @@ def is_env_secret_key(name: str) -> bool:
     return (name or "").strip().lower() in _BARE_SECRET_NAMES
 
 
+# 读侧脱敏：键名命中 token/key/secret/password 等即占位（Issue #6083）。
+# 不能只复用 is_secret_name——它按 `_KEY`/`_TOKEN` 后缀判定，覆盖不到
+# `GRAPEKEY`、`GRAFANAKEY` 这类无下划线连写凭据名。
 REDACTED_PLACEHOLDER = "[REDACTED]"
 _SENSITIVE_ENV_SUBSTRINGS = (
     "token", "key", "secret", "password", "passwd", "credential",
@@ -116,6 +121,7 @@ def encrypt_env_extra(env: dict) -> str:
     return ENVELOPE_PREFIX + sealed
 
 
+# ---------- M1-c（#3770）：明文行自愈 / 节流告警 / 计数 ----------
 
 def _env_positive_int(name: str, default: int) -> int:
     try:
@@ -125,9 +131,14 @@ def _env_positive_int(name: str, default: int) -> int:
     return v if v > 0 else default
 
 
+# 告警节流窗口（秒）：同一 (host, 行类型) 每进程每小时最多 1 条 WARNING（#3770）
 PLAINTEXT_ALERT_INTERVAL_SEC = _env_positive_int(
     "GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_INTERVAL_S", 3600)
 
+# 明文行处理策略：
+# - "heal"：就地自愈（需要行 id + runtime 库）；失败退化为报告；
+# - "report"：不自愈，只计数 + 节流告警——调用方在同一操作里马上会以加密态回写该行
+#   （如 sync_task_session_token）时用，避免 open 事务内嵌套写。
 PLAINTEXT_POLICIES = ("heal", "report")
 
 PLAINTEXT_ROW_KINDS = ("agent_tasks",)
@@ -135,8 +146,12 @@ PLAINTEXT_ROW_KINDS = ("agent_tasks",)
 _plaintext_alert_at: dict = {}
 _plaintext_alert_lock = threading.Lock()
 
+# 节流表上界（进程级）：长跑进程按明文行数会无界增长，故插入时先淘汰窗口外 key，
+# 仍超上界再按最旧时间戳淘汰（LRU 上界）。
 PLAINTEXT_ALERT_MAX_KEYS = _env_positive_int(
     "GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_MAX_KEYS", 4096)
+# 每 (host, 行类型) 每窗口的告警总量上限——行级粒度把「1 条/小时」放大为 N 条/小时，
+# 保留一条聚合总量上限，避免整表明文时刷屏。
 PLAINTEXT_ALERT_MAX_PER_HOST_KIND = _env_positive_int(
     "GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_MAX_PER_HOST_KIND", 20)
 
@@ -206,6 +221,10 @@ def record_env_extra_plaintext(outcome: str) -> None:
     _record_plaintext(outcome)
 
 
+# 解密失败 code 口径（#4367 C 计数器 / agent_tasks.errors.error_code 取值，**小写 snake**）：
+# - env_extra_decrypt_failed：其余解密失败（密文损坏/cryptography 缺失/密钥拒发）。
+# ⚠️ 与上方 #4368 读侧 status（大写 ENV_EXTRA_* 取值）是两套口径：常量名不得复用
+# （同名重新赋值会让 status 被诊断 code 覆盖），映射见 ENV_EXTRA_DIAG_CODE_BY_STATUS。
 
 ENV_EXTRA_UNKNOWN_KID = "env_extra_unknown_kid"
 ENV_EXTRA_DIAG_DECRYPT_FAILED = "env_extra_decrypt_failed"
@@ -381,11 +400,14 @@ def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
     except Exception:
         parsed = None
     if not isinstance(parsed, dict):
+        # 坏值（非 JSON 对象）：无法加密 → 保留原值，计数 + 节流告警
         _plaintext_report("unparseable", task_id=task_id, kind=kind,
                           agent_type=agent_type)
         return {}, ENV_EXTRA_PLAINTEXT_INVALID
     env = parsed
     if policy == "heal" and task_id:
+        # QA #3770 Required：嵌套在 claim 的 db_lock 段内（单库/同域拓扑）时不自愈
+        # ——heal 的 commit 会把外层未提交事务一并提交；降级为 report_only（只计数）。
         if _nested_under_process_db_lock():
             _plaintext_report("report_only", task_id=task_id, kind=kind, env=env,
                               agent_type=agent_type)
@@ -403,6 +425,8 @@ def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
                 if changed:
                     _record_plaintext("healed")
                 else:
+                    # rowcount=0：行已被并发路径加密/删除/覆盖——按 heal_skipped 计数
+                    # （不告警）；若被覆盖为新明文，下一次读会再次自愈
                     _record_plaintext("heal_skipped")
                 return env, ""
             except Exception as e:
@@ -410,6 +434,8 @@ def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
         _plaintext_report("heal_failed", task_id=task_id, kind=kind, env=env, err=err,
                           agent_type=agent_type)
         return env, ""
+    # report 策略 / 无行 id（无 DB 写通道）：按设计不自愈——计数 + 节流告警
+    # （QA #3770：与 heal_failed 分开计，heal_failed 不虚高）
     _plaintext_report("report_only", task_id=task_id, kind=kind, env=env,
                       agent_type=agent_type)
     return env, ""
@@ -436,6 +462,9 @@ def decrypt_env_extra_with_status(raw, *, task_id: str = "", row_kind: str = "ag
                                      agent_type=agent_type)
     text = raw[len(ENVELOPE_PREFIX):]
     if text.lstrip().startswith("{"):
+        # 开发模式（无 cryptography 库）信封内为明文 JSON（credential_crypto 降级）。
+        # 坏明文/非 dict 不能静默回 {} + 空 status：读侧审计会误判成「环境为空」而
+        # 不触发 degraded，故与存量明文坏值同口径返回 PLAINTEXT_INVALID。
         try:
             _dev_env = json.loads(text)
         except Exception:
@@ -465,6 +494,10 @@ def decrypt_env_extra_with_status(raw, *, task_id: str = "", row_kind: str = "ag
                                 credential_id=credential_id)
         return {}, ENV_EXTRA_CRYPTO_UNAVAILABLE
     except Exception as e:
+        # Issue #4367 C：计数器让「env 被清空」可告警（deploy/alerts.yml
+        # GrapeEnvExtraDecryptFailing），agent_tasks.errors 诊断槽记录 kid
+        # （code=env_extra_decrypt_failed），供任务详情/追溯按行定位。
+        # Issue #4368：同一处 WARNING 补齐 status/task_id/credential_id/host/kid。
         _kid = getattr(e, "kid", "") or kid
         _report_decrypt_failure(ENV_EXTRA_DIAG_DECRYPT_FAILED, _kid, task_id=task_id, error=e,
                                 status=ENV_EXTRA_DECRYPT_FAILED, row_kind=row_kind,

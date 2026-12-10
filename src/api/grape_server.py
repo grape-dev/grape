@@ -653,6 +653,8 @@ app.include_router(chat.router)          # 聊天对话、SSE 流式发送
 
 app.include_router(pipeline.router)      # 仓库流水线展示
 
+# Issue #4922：pipeline handoff 的权威实现是 event 进程的 webhook.router；本进程只有
+# 误判为「a2a endpoint is not routed」）。显式兜底返回可执行替代提示，网关漏配 exact
 # Issue #4922 / #6438：pipeline handoff 的权威实现是 event 进程的 webhook.router；本进程
 # 只有 /api/pipeline 的 GET 展示路由，POST 会落到 Starlette 的裸 405（无 detail，调用方
 # 误判为「a2a endpoint is not routed」）。显式兜底返回结构化、可直接改道的 a2a 指引

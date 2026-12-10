@@ -15,6 +15,7 @@ MAX_BUTTONS_PER_ROW = 8
 MAX_BUTTON_TEXT = 64
 LEDGER_MAX_ENTRIES = 2000
 
+# 语义动作 id → 短码 verb（未知 id 优先走台账）
 _VERBS = {
     "help": "h",
     "repo": "r",

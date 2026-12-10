@@ -33,6 +33,7 @@ class _AsyncWriter:
         try:
             self._q.put_nowait((path, line))
         except queue.Full:
+            # 队列满时加锁同步写入（不丢审计）
             with _write_lock:
                 with open(path, "a") as f:
                     f.write(line)
@@ -54,6 +55,7 @@ class _AsyncWriter:
                 self._q.task_done()
                 continue
 
+            # 攒 batch：最多 100 条或 10ms 超时
             batch: list[tuple[str, str]] = []
             if isinstance(item, tuple):
                 batch.append(item)

@@ -5,6 +5,16 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
+# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
+#   _CLIP_BODY_LIMIT=20000 <undecided: 需要评论/事件 detail 正文字节数分布（p95）实测
+#     来收敛（超限静默截断，影响素材召回面）>
+#   _CLIP_TITLE_LIMIT=500 <undecided: 需要标题长度分布（p95）实测>
+#   _CLIP_SUMMARY_LIMIT=2000 <undecided: 需要摘要字段长度分布（p95）实测>
+#   _CLIP_DETAIL_SUMMARY_LIMIT=4000 <undecided: 需要事件 detail 摘要长度分布实测>
+#   _CLIP_DETAIL_TITLE_LIMIT=1000 <undecided: 需要事件 detail 标题长度分布实测>
+# 已有 env override（GRAPE_REVIEW_CLIP_*），测量到位后收敛最终值
+# 注：与 failure_phrasing._env_int / event_store._env_int 为同口径三副本；
+# 仓库既有约定是每文件本地小 helper（全库 ~20 处同形），跨文件抽公共件收益小
 
 
 def _clip_env_int(name: str, default: int) -> int:

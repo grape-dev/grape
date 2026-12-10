@@ -62,6 +62,10 @@ class DefaultInstaller:
         if self._verify_preinstalled(ctx):
             log.info(f"{self.binary} pre-installed")
         else:
+            # 2. fallback 安装——仅本地沙箱（bwrap）允许。
+            # 云沙箱（cubesandbox/devbox 等模板固化镜像）不支持现场安装：
+            # 慢网沙箱内下载引擎会卡死建箱链（event29 同款教训：lazy pip 挂起 100s 超时）；
+            # 引擎缺失=模板问题，应明确报错让用户换模板/修模板，而非现场下载掩盖。
             if (ctx.platform or "").lower() not in ("", "bwrap", "local"):
                 raise RuntimeError(
                     f"{self.binary} 未在模板中预装（platform={ctx.platform} 云沙箱不支持自动安装引擎）——"
@@ -103,6 +107,9 @@ class DefaultInstaller:
 class HermesInstaller(DefaultInstaller):
 
     binary = "hermes"
+    # hermes-agent 核心依赖要求 Python >=3.14（pyproject.toml 中 ; python_version >= '3.14'）
+    # 一键脚本默认装 Python 3.11（过渡版本），PYTHON_VERSION=3.14 让脚本装 3.14 + 全部依赖
+    # HERMES_INSTALL_DIR=/tmp/hermes：DevBox 根分区太小，装到 /tmp（tmpfs）
     install_cmd = (
         "export HERMES_INSTALL_DIR=/tmp/hermes PYTHON_VERSION=3.14 && "
         "curl -fsSL https://res1.hermesagent.org.cn/install.sh | bash"
@@ -117,6 +124,9 @@ class HermesInstaller(DefaultInstaller):
             log.warning("hermes binary not found after install")
             return
 
+        # 方案 A：写 ~/.bashrc + ~/.bash_profile + ~/.profile（幂等追加）
+        # ~/.bashrc 的 interactivity guard 阻止 export 执行。
+        # bash -l 优先读 ~/.bash_profile（存在则不读 ~/.profile），所以两个都写。
         bin_dir = hermes_path.rsplit('/', 1)[0]
 
         _path_export = f"export PATH=$PATH:{bin_dir}"
@@ -126,9 +136,15 @@ class HermesInstaller(DefaultInstaller):
             )
         log.info(f"hermes PATH written to ~/.bashrc + ~/.bash_profile + ~/.profile: {bin_dir}")
 
+        # 探测 Python 解释器——优先 venv，fallback 系统 python3
         venv_python = f"{bin_dir}/../venv/bin/python3"
         ec, py_check = ctx.run_cmd(f"test -f {venv_python} && echo ok || echo missing")
         if "ok" not in py_check:
+            # fallback 0: bin_dir 本身就是 venv 的 bin/（预装模板场景——hermes 装在
+            # /opt/hermes-venv/bin/hermes，同目录的 python3 就是它的解释器。
+            # 之前漏了这级：直接落到系统 python3 → ACP 依赖装错环境 →
+            # hermes acp 启动报 "ACP dependencies not installed" 立即退出 →
+            # initialize 100s 超时）
             _venv_self = f"{bin_dir}/python3"
             ec, _py_check0 = ctx.run_cmd(f"test -f {_venv_self} && echo ok || echo missing")
             if "ok" in _py_check0:
@@ -145,6 +161,10 @@ class HermesInstaller(DefaultInstaller):
                     venv_python = "python3"
                     log.info("hermes has no venv, using system python3 for deps")
 
+        # 缓存 Python 解释器路径 + hermes 绝对路径（[沙箱迁移] PTY 启动脚本非 login
+        # shell 不读 ~/.bashrc 的 PATH export——_find_hermes_bin 需要绝对路径，
+        # 否则 hermes_bin 退化为裸命令名 → PTY 里 'hermes acp' not found →
+        # initialize 100s 超时）
         ctx.inject_env_var("_HERMES_VENV_PYTHON", venv_python)
         ctx.inject_env_var("_HERMES_BIN", hermes_path)
 
@@ -157,6 +177,9 @@ class HermesInstaller(DefaultInstaller):
         "psutil==6.1.0"
     )
 
+    # ACP 协议依赖：agent-client-protocol==0.9.0（pyproject.toml [acp] extra）
+    # 不用 hermes pm install——该子命令在 hermes v0.20.0 不存在。
+    # 直接 pip install，和核心依赖同一策略。
     _acp_dep = "agent-client-protocol==0.9.0"
 
     def _ensure_runtime_deps(self, ctx: SandboxContext) -> None:
@@ -165,12 +188,21 @@ class HermesInstaller(DefaultInstaller):
             venv_py = "python3"
         log.info(f"hermes _ensure_runtime_deps: venv_py={venv_py}")
 
+        # 0. 幂等探测——全部依赖已就位则直接返回（hwtunnel 断流重连后避免重跑）
         ec, _ = ctx.run_cmd(
             f"{venv_py} -c 'import ruamel.yaml, acp; from acp.schema import ModelInfo' 2>&1"
         )
         log.info(f"hermes deps idempotent check: ec={ec}")
+        # [沙箱迁移] boto3 预装（event#29 根因）：hermes ACP initialize →
+        # resolve_runtime_provider → resolve_provider 顺序 import provider 适配器
+        # （含 bedrock_adapter）→ lazy_deps 触发 uv pip install boto3——在沙箱内
+        # 国际网慢（resolve 43s + botocore 15MB 下载），initialize 100s 超时。
+        # 放在幂等 return 之前：模板 venv 已含 acp/ruamel 但不含 boto3，
+        # 幂等跳过后 lazy install 仍会在运行时卡住 initialize。
         ec_boto, _ = ctx.run_cmd(f"{venv_py} -c 'import boto3' 2>&1")
         if ec_boto != 0:
+            # 版本钉 lazy_deps 的 provider.bedrock spec（boto3==1.42.89）——装最新版
+            # _is_satisfied 版本不匹配仍会触发运行时重装卡 initialize
             ec_uv, tail_uv = ctx.run_long_cmd(
                 "uv pip install --python " + venv_py + " 'boto3==1.42.89'"
                 " --index-url https://pypi.tuna.tsinghua.edu.cn/simple 2>&1 | tail -3",
@@ -185,6 +217,7 @@ class HermesInstaller(DefaultInstaller):
         if ec != 0:
             ctx.run_long_cmd(f"{venv_py} -m ensurepip --upgrade 2>&1 | tail -3", 60)
 
+        # 2. 核心依赖——检测 ruamel 哨兵，缺失则装全部核心依赖
         ec, _ = ctx.run_cmd(f"{venv_py} -c 'import ruamel' 2>&1")
         log.info(f"hermes ruamel check: ec={ec}")
         if ec != 0:
@@ -373,6 +406,17 @@ class CodeartsConfigurator(DefaultConfigurator):
         if ec == 0 and existing.strip():
             try:
                 cfg = json.loads(existing)
+                # 读改写：删 apiKey + 加 env 字段 + 改 baseURL（cred 有就改）
+                # 保留镜像的 provider/models/api/lsp/$schema 等配置
+                #
+                # codearts DB migration 会把 config 中的 apiKey 加密成 enc:v3（绑定
+                # hostname:username）。CubeSandbox 每次创建 hostname 不同 → enc:v3 解密
+                # 失败 → apiKey 丢失 → 401。
+                #
+                # 方案：用 codearts 官方 env 字段（provider.<id>.env）绕过 config 文件
+                # 的 apiKey 字段。codearts 在读取 API key 时直接从环境变量取值，不经过
+                # 加密/解密流程，migration 不会干扰。
+                # 参考：华为云帮助中心 — provider.<提供商ID>.env 环境变量回退机制
                 for provider in cfg.get("provider", {}).values():
                     if isinstance(provider, dict):
                         provider.setdefault("options", {}).pop("apiKey", None)
@@ -400,6 +444,7 @@ class CodeartsConfigurator(DefaultConfigurator):
         model = cred.get("model", "")
         provider = cred.get("provider", "")
 
+        # cred 必须有 model 和 base_url——不猜测默认值
         if not model:
             raise ValueError(
                 "codearts fallback config: cred has no model. "
@@ -478,6 +523,7 @@ class CodexConfigurator(DefaultConfigurator):
     def _build_config(self, cred: dict) -> tuple[str, str]:
         model = cred.get("model") or "gpt-4o"
         base_url = cred.get("base_url") or ""
+        # OpenAI 官方端点不需要 base_url 覆盖；自定义兼容端点（opengw 等）写 base_url
         provider_block = f"""
 [model_providers.grape]
 name = "grape"
@@ -511,6 +557,7 @@ class HwcloudConfigurator(DefaultConfigurator):
     env_var = "HUAWEICLOUD_SDK_AK"
 
     def _build_config(self, cred: dict) -> tuple[str, str]:
+        # aishell 不需要 LLM 模型配置——返回占位（configure 在无 api_key 时整体跳过）
         return ("", self.env_var)
 
     def _inject_extra_env(self, ctx: SandboxContext) -> None:

@@ -4,7 +4,9 @@ import shutil as _shutil
 from src.kernel.config import log
 
 _HEARTBEAT_INTERVAL_SECONDS = float(os.environ.get("RUNTIME_HEARTBEAT_INTERVAL", "15"))
+# 单次 CIM 调用的时间预算：半个心跳周期（见模块 docstring 的推导）
 _CIM_TIMEOUT_SECONDS = max(1.0, min(8.0, _HEARTBEAT_INTERVAL_SECONDS / 2))
+# CIM 失败退避：20 个心跳周期（默认 5min），避免策略禁用时每轮重试
 _CIM_RETRY_COOLDOWN_SECONDS = max(60.0, _HEARTBEAT_INTERVAL_SECONDS * 20)
 _cim_cooldown_until = 0.0
 
@@ -105,6 +107,7 @@ def _windows_ctypes_fallback(metrics: dict) -> None:
         except Exception:
             pass
 
+    # CPU：GetSystemTimes 两次采样差分（首次无基准 → 跳过，下次心跳就有值）
     if not metrics.get("cpu_percent"):
         try:
             class _FILETIME(_ct.Structure):
@@ -201,6 +204,8 @@ def _windows_metrics_fallback(metrics: dict) -> None:
             if not metrics.get(k)] and metrics.get("spec"):
         return
 
+    # ③ PowerShell + CIM（psutil 与 Win32 都拿不到时才走）：**一次**调用取全部值，
+    # 失败后按 _CIM_RETRY_COOLDOWN_SECONDS 退避，避免每轮心跳都串几次子进程超时。
     global _cim_cooldown_until
     import time as _time
     if _time.time() < _cim_cooldown_until:

@@ -13,12 +13,26 @@ import time
 import uuid
 from typing import Awaitable, Callable, Optional
 
+# 渠道安装表（grape_t_channel_installation）归 mgmt：语句在该域 public，
+# 由调用方传入自己的连接（3921a54c6 归位时漏了这行 import，运行期 NameError 被
+# except 吞成 "读不到安装 → None"，IM 推送静默失效）。
 from src.domains.mgmt import public as _mgmt_public
+# 渠道族 DDL 归 mgmt 域（2026-11-15）。2026-11-18 修正：原先这里 import mgmt 的
+# _CHANNEL_INBOUND_MESSAGE_DDL 并在本进程 conn.execute() 建表 —— 该表归 mgmt
+# （configs/table_ownership.json），runtime 进程在三库拓扑下会把它建到 **自己的库**，
+# 既是越权建表、又会造出一张空的同名表。那张单表已删。
+#
+# 注意：渠道族其余 7 张表（grape_t_channel_*）同样归 mgmt，仍由本文件的
+# ensure_channel_tables 调用建/补，但**按归属逐次判断**（table_ownership.should_skip）：
+# 只有 owner 域进程（mgmt）才真正执行 DDL，runtime/insight 进程跳过。这样注释与行为一致，
+# 也不再往别域库里造空壳表。
 
 
 def _im_now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
 
+# 数据库异常口径：SQLite 后端 sqlite3.Error；MySQL 后端 pymysql 异常。
+# 仓储层是"失败降级"语义（去重读不到就放行、绑定读不到就当未绑定），统一捕获即可。
 _DB_ERRORS: tuple = (sqlite3.Error,)
 try:  # pragma: no cover - pymysql 缺失时（纯 sqlite 环境）不影响
     from pymysql import err as _pymysql_err
@@ -64,6 +78,7 @@ log = logging.getLogger(__name__)
 
 ENGINE_ENV = "GRAPE_IM_ENGINE"
 MODE_FILE_ENV = "GRAPE_IM_ENGINE_MODE_FILE"
+# Issue #1008：出站收敛开关（replier=OutboundMessage→Replier→Channel.send；legacy=直连平台 API）
 EGRESS_MODE_FILE_ENV = "GRAPE_IM_EGRESS_MODE_FILE"
 MODE_WATCH_INTERVAL = 5.0
 
@@ -175,6 +190,9 @@ def run_startup_migration(db_path: str) -> dict:
     migrations = _load_migration_module()
     conn = _connect(db_path)
     try:
+        # bot_seen_messages 归 runtime：mgmt 进程走 MySQL 时 _connect 返回的就是进程主库，
+        # 这行会在 mgmt 库里建出空壳（2026-11-15 实测：每次 mgmt 重启 3 分钟内长回来）。
+        # 渠道 4 表归 mgmt，照常建；只跳过这一张别家的表。
         from src.kernel import table_ownership as _own_tbl
         if _own_tbl.should_skip("bot_seen_messages"):
             log.info("[DDL_SKIP] `bot_seen_messages`: owner=runtime，非本域进程跳过")
@@ -197,6 +215,8 @@ def run_startup_migration(db_path: str) -> dict:
                 mig005.ensure_purge_index(conn)
         except Exception as e:
             log.warning("[startup-migration] 005 purge index failed: %s", e)
+        # （已移除）conn.execute(_MESSAGE_TABLE) —— 见文件头说明：渠道入站消息表归 mgmt，
+        # 本进程不再建表；此处 commit 保留，用于上面 004/005 两个本域迁移的落库。
         conn.commit()
         return {"user": 0, "repo": 0, "installations": [],
                 "backfill": "moved-to-002_drop_legacy_im"}
@@ -215,6 +235,9 @@ def default_db_path() -> str:
     return _sm._db_path
 
 
+# Issue #3251：DB 打开失败按解析路径只报一次 ERROR——裸启动路径错位时 outbox
+# 每轮重试（实测 2.5h 刷 5005 条 unable to open database file），既淹没日志
+# 又拖慢事件循环（最终 event loop stalled 7211s）。路径恢复或变化后会重新告警。
 _DB_OPEN_ERROR_LOGGED: set = set()
 
 
@@ -251,6 +274,10 @@ def _connect(db_path: str):
                 _IM_DB_CONN = MySQLCompatDB(**_cfg)
             return _SharedConn(_IM_DB_CONN)
         return _SharedConn(_shared_db())
+    # Issue #3588：SQLite 短连接包 stale-aware 代理——overlayfs 下 WAL/SHM 被删旧
+    # 建新替换时，execute 捕获 disk I/O error 等失效异常后自动换新连接重放语句，
+    # outbox 仓储函数（enqueue/claim_batch/mark_* 等）零改动获得失效重连。
+    # 连接打开失败仍按 base 行为留痕后抛出（保留 #3251 的可观测语义）。
     try:
         from src.kernel.db_health import SelfHealingSQLiteDB
 
@@ -323,6 +350,7 @@ def ensure_channel_schema(conn) -> None:
 def ensure_notify_outbox_schema(conn) -> list:
     mig004 = _load_migration_004()
     added = mig004.ensure_notify_outbox_columns(conn) if mig004 is not None else []
+    # 005：保留期清理/未送达查询所需的 (status, updated_at) 索引（幂等，失败只告警）
     try:
         mig005 = _load_migration_005()
         if mig005 is not None:
@@ -339,8 +367,12 @@ def _legacy_installation_key(scope: str, owner_user_id: str, repo_key: str) -> s
 
 _feishu_api_cache: dict = {}
 
+# Issue #3735：无运行 loop 时不能当场调度关闭的 api 暂存于此，由 `ImEngine.stop()`
+# 统一收尾——调用点已经把它从缓存 pop 掉了，直接丢弃 = session 永久泄漏（契约 1）。
 _pending_api_closes: list = []
 
+# 调度出去的关闭 task 必须保留引用：否则可能在跑完前被 GC（关闭静默丢失、只剩
+# Unclosed warning），同时给测试提供确定性等待点（不必 sleep 猜时序）。
 _api_close_tasks: set = set()
 
 
@@ -429,6 +461,10 @@ def sync_installation(scope: str, *, owner_user_id: str = "", repo_key: str = ""
             secret = app_secret or str(existing.get("app_secret", ""))
             if not secret:
                 return False
+            # 合并而不是重建：渠道专属键（微信 baseurl / ilink_user_id / bound_at /
+            # cursor、telegram_offset、slack app_token…）只在本轮显式传入时覆盖，
+            # 其余保留库里现值。原实现整体重建 {app_id, app_secret}，UI 每保存一次
+            # 就把扫码拿到的真令牌/接入地址抹成占位符 → 首次 getupdates 必 ret=-14。
             installation_config: dict = dict(existing) if isinstance(existing, dict) else {}
             installation_config["app_id"] = app_id
             installation_config["app_secret"] = secret
@@ -442,6 +478,8 @@ def sync_installation(scope: str, *, owner_user_id: str = "", repo_key: str = ""
             conn.commit()
         finally:
             conn.close()
+        # 写成功后立刻唤醒扫描：否则新渠道要等满一个 30s 窗口才建连
+        # （企微首条通知就撞 "long connection is not established"）。
         kick_engine_scan()
         return True
     except Exception as e:
@@ -463,6 +501,7 @@ def revoke_installation(scope: str, *, owner_user_id: str = "", repo_key: str = 
             conn.commit()
         finally:
             conn.close()
+        # 解绑也要立刻收敛：让渡/停连接不必等扫描窗口
         if _n > 0:
             kick_engine_scan()
         return _n > 0
@@ -635,6 +674,9 @@ def _lookup_user_sync(db_path: str, installation_id: str, open_id: str,
 
 _BIND_WORDS = ("/绑定", "/bind me", "/bindme", "绑定我", "绑定账号")
 
+# 未绑定身份时的帮助词：卡片底部「❓ 帮助」按钮回传的 value 就是 {"cmd": "/help"}。
+# 不认这一条时，未绑定用户点帮助会落进 unbound 分支被吞掉、换回一张一模一样的绑定卡，
+# 观感就是"帮助按钮没生效"。帮助词必须先于绑定词判断。
 _HELP_WORDS = ("/help", "/帮助", "/?", "help", "帮助")
 
 _CHANNEL_LABELS = {
@@ -666,6 +708,7 @@ def _unbound_help_text(channel_type: str = "feishu") -> str:
     return "\n".join(lines) + "\n"
 
 
+# 旧名保留给飞书默认文案（兼容外部引用）；新代码一律走 _unbound_help_text(channel)。
 _UNBOUND_HELP_TEXT = _unbound_help_text("feishu")
 
 _BIND_CONFIRM_WORDS = ("/确认绑定", "确认绑定", "/confirm bind")
@@ -978,6 +1021,9 @@ class ImEngine:
         scan_interval: float = 30.0,
     ) -> None:
         self.db_path = db_path
+        # instance_id 必须逐实例唯一：固定名会让哈希环只剩一个节点，多实例互斥退化成
+        # 抢锁抖动（2026-11-10 四主滚动升级实证：四台同名 im-engine-local，35 个安装
+        # 只有 18 个拿到租约，其余 17 个无人建连）。留空则按 hostname-随机后缀生成。
         if not instance_id:
             from src.domains.runtime.im.bot_lease import generate_instance_id
             self.instance_id = generate_instance_id()
@@ -996,13 +1042,22 @@ class ImEngine:
         self._scan_interval = scan_interval
         self.supervisor: Optional[Supervisor] = None
         self._running = False
+        # app_id → installation_id：repo 轨同一 app 只建一条 WS 连接的去重表。
+        # 只记"当前真是活渠道"的（见 _prune_built_apps）；抢租约失败/渠道让渡后自动释放，
+        # 不再像旧实现那样永久黑名单（移除后同 app 再加回来必须重启才能连）。
         self._built_apps: dict[str, str] = {}
         self._ctx_cache: dict[str, tuple] = {}
+        # app_id → 平台侧 api 覆盖（钉钉：下载/身份走 DingtalkAdapterApi，不用 FeishuAsync）
         self._api_overrides: dict[str, object] = {}
+        # Issue #1008 出站收敛：app_id → (Replier, channel_type)。
+        # 渠道工厂建连时登记，_dispatch_agent 按消息构造 HandlerEgress 复用。
         self._repliers: dict[str, tuple] = {}
         self._dedup = InboundDedup(SqliteDedupStore(db_path))
         self._bindings = SqliteBindingStore(db_path)
         self._metrics = EngineMetrics()
+        # Issue #3799：渠道健康状态机（ret=-14 风控暂停 → 状态/告警/降级共用同一真源）。
+        # store 懒取 IM 域库连接（与 outbox/租约同源），渠道侧暂停/恢复时写入，
+        # 管理台经 runtime public 读取。
         from src.domains.runtime.im.channel_health import ChannelHealthStore, ChannelHealthTracker
         self.health_tracker = ChannelHealthTracker(
             store=ChannelHealthStore(),
@@ -1045,11 +1100,17 @@ class ImEngine:
             metrics=self._metrics,
         )
         registry.register(Type.FEISHU, self._feishu_factory)
+        # Issue #936 P2：钉钉接入 = 注册工厂（引擎核心零改动）
         registry.register(Type.DINGTALK, self._dingtalk_factory)
+        # Issue #1254：企微智能机器人（长连接）接入 = 同款注册，引擎核心零改动
         registry.register(Type.WECOM, self._wecom_factory)
+        # Issue #1309：Slack（Socket Mode + Web API）接入 = 同款注册，引擎核心零改动
         registry.register(Type.SLACK, self._slack_factory)
+        # Issue #1613：Telegram（getUpdates 长轮询 + Bot HTTP API）接入 = 同款注册
         registry.register(Type.TELEGRAM, self._telegram_factory)
+        # Issue #1728：微信 ilink Bot（getupdates 长轮询 + 扫码绑定）接入 = 同款注册
         registry.register(Type.WECHAT, self._wechat_factory)
+        # Issue #1095：启动自检——声明 RICH_CARD 必有 CardRenderer（告警不阻断）
         try:
             from src.domains.runtime.im.adapters.dingtalk.outbound import DINGTALK_CAPABILITIES
             from src.domains.runtime.im.adapters.feishu.outbound import FEISHU_CAPABILITIES
@@ -1075,6 +1136,8 @@ class ImEngine:
             await self.supervisor.stop()
             self.supervisor = None
         self._built_apps.clear()
+        # Issue #3735：渠道全停后关闭装配层缓存的 FeishuAsync session（不能只 clear，
+        # 否则 aiohttp 在 GC 时才打 Unclosed client session）。
         await self._close_cached_apis()
         self._repliers.clear()
         if get_current_engine() is self:
@@ -1100,7 +1163,9 @@ class ImEngine:
             "instance_id": self.instance_id,
             "running": self._running,
             "channels": len(sup._channels) if sup else 0,
+            # Issue #1008：出站模式（replier/legacy）+ 降级计数（/health/realtime im 段）
             "egress_mode": egress_mode(),
+            # Issue #870：legacy 对齐指标（缺失语义 = 0，不省略键）
             **snap,
         }
 
@@ -1185,6 +1250,7 @@ class ImEngine:
         for app_id, api in list(_feishu_api_cache.items()):
             _feishu_api_cache.pop(app_id, None)
             await _close_api_quietly(api, app_id)
+        # 无运行 loop 的装配点（UI 线程直改缓存）无法当场调度，挂起到这里收尾。
         await _drain_pending_api_closes()
 
     def _drop_cached_ctx(self, app_id: str) -> None:
@@ -1202,6 +1268,8 @@ class ImEngine:
         for app_id, inst_id in list(self._built_apps.items()):
             if inst_id not in live:
                 del self._built_apps[app_id]
+                # Issue #3735：渠道已让渡/重建 → 该 app 缓存的 FeishuAsync session
+                # 不再有人用，必须收尾关闭（否则每次重建漏一个 ClientSession）。
                 self._drop_cached_ctx(app_id)
 
     def _feishu_factory(self, cfg: ChannelConfig):
@@ -1246,11 +1314,13 @@ class ImEngine:
         transport = WecomTransport(bot_id)
         reply_registry = WecomReplyRegistry()
         media_resolver = WecomMediaResolver()
+        # 卡片台账按安装独立：多 bot 的 task_id 不互相淘汰（默认单例会跨安装共享）
         card_ledger = CardLedger()
 
         engine = self
 
         def _make_sender(app_id: str, raw: dict):
+            # handler 的下载能力（媒体两跳第一跳已在收帧完成）→ 读进程内缓存
             sender = WecomSender(transport, reply_registry, ledger=card_ledger)
             engine._api_overrides[app_id] = WecomAdapterApi(media_resolver.cache, sender=sender)
             engine._drop_cached_ctx(app_id)
@@ -1415,6 +1485,7 @@ class ImEngine:
             return None
         inst = _lookup_installation_by_app_sync(self.db_path, app_id)
         if inst is None:
+            # 兜底：用 cfg 原料构造最小安装视图（不落库）
             inst = {
                 "installation_id": app_id, "scope": cfg.scope.value,
                 "owner_user_id": "", "repo_key": "",
@@ -1437,9 +1508,11 @@ class ImEngine:
             repo_key=str(inst.get("repo_key", "")),
         )
 
+        # ---- ② installations：grape_t_channel_installation 枚举来源的固定视图
         async def installations(msg: InboundMessage) -> Installation:
             return installation_view
 
+        # ---- ⑤ identity：grape_t_channel_sender_identity + legacy 回退
         async def identity(inst_view: Installation, msg: InboundMessage) -> Identity:
             user_id = await asyncio.to_thread(
                 _lookup_user_sync, engine.db_path, inst_view.installation_id,
@@ -1502,6 +1575,9 @@ class ImEngine:
                              title: str = "DevOps Bot", template: str = "blue",
                              raw_card: dict | None = None, target_user: str = "",
                              kind: str = "", update_multi: bool = False, **_kw) -> str:
+            # update_multi：飞书适配器显式传的"多段更新"开关，legacy 传输闭包内部构建
+            # card config 不需要；接受并忽略，避免 TypeError 打断卡片下发。
+            # **_kw：兜底各渠道新增参数，防适配器/传输签名漂移直接 500。
             ctx, api = engine._ctx_for(inst)
             if api is None:
                 return ""
@@ -1512,6 +1588,9 @@ class ImEngine:
                         if _raw_sender is not None:
                             return await _raw_sender(ctx, chat_id, raw_card,
                                                      fallback_open_id=target_user)
+                        # 通用兜底（钉钉/企微/Slack/Telegram 的 AdapterApi 没有单发卡片方法）：
+                        # 直接交给本渠道 Sender —— 各渠道 Sender.send 都自己处理 metadata.raw_card
+                        # （2026-11-18 实障：钉钉报 DingtalkAdapterApi has no attribute send_card_to_chat）。
                         _inst_id = str((inst or {}).get("installation_id") or (inst or {}).get("id") or "")
                         _lookup = getattr(getattr(engine, "supervisor", None), "channel_for", None)
                         _channel = _lookup(_inst_id) if _lookup is not None else None
@@ -1579,6 +1658,7 @@ class ImEngine:
         if sender_factory is not None:
             sender = sender_factory(app_id, cfg.raw)
         elif channel_type == "dingtalk":
+            # 钉钉传输：sessionWebhook（入站登记，出站复用）；缺失/过期回落机器人 API
             from src.domains.runtime.im.adapters.dingtalk.outbound import (
                 DingtalkAdapterApi, DingtalkRobotApi,
                 send_action_card_with_fallback, send_markdown_with_fallback,
@@ -1599,6 +1679,7 @@ class ImEngine:
 
             async def _dt_action(chat_id: str, title: str, text: str,
                                  btns: list | None = None, **kw):
+                # webhook 缺失/过期 → 回落机器人 API（markdown 承载卡片内容）
                 return await send_action_card_with_fallback(
                     chat_id, title, text, btns=btns or [], robot=_robot)
 
@@ -1615,6 +1696,8 @@ class ImEngine:
         replier = Replier(sender)
         engine._repliers[app_id] = (replier, channel_type)
 
+        # ---- ⑥ bindings：SqliteBindingStore（闭包捕获 engine 共享实例）
+        # 多平台（Issue #936 P2）：绑定行 channel_type 与安装渠道一致
         if channel_type == "feishu":
             bindings = engine._bindings
         else:
@@ -1649,6 +1732,7 @@ class ImEngine:
                     handler = engine._handle_selection or engine._legacy_handle_selection()
                     await handler(ctx, eg, chat_id, msg_id, cmd.get("num", ""), pending)
                     return None
+                # 无 pending：回落 agent（legacy 语义：纯数字无 pending 走对话）
                 await engine._dispatch_agent(inst, msg)
                 return None
             text = str(cmd.get("text", ""))
@@ -1664,8 +1748,13 @@ class ImEngine:
                     await _reply_text(chat_id, "你当前还没有绑定 grape 账号，请点「绑定我」。")
                 return None
             fn = engine._process_command or engine._legacy_process_command()
+            # Issue #3475 复审修复：真实命令路径必须透传渠道，否则微信等新引擎渠道的
+            # 命令提示会退回飞书文案（BotContext 无 channel_type 属性可兜底）
             _ctype = msg.source.channel_type
             try:
+                # 本文件属 runtime 域、由 mgmt 进程执行：命令处理用到的
+                # repo_im_group_binding / issue / chat_agent_session 都是 runtime 基表，
+                # 必须传 runtime owner 连接（单库拓扑自动回落 session_manager.db）。
                 from src.kernel.owner_db import db_pair
                 legacy_db, _ = db_pair("runtime")
             except Exception:
@@ -1698,6 +1787,7 @@ class ImEngine:
                 except Exception as e:
                     log.warning("im engine agent_run failed: %r", e)
 
+        # ---- OK reaction（agent 执行前受理回执；能力位缺失渠道显式降级计 degraded）
         async def add_reaction(msg: InboundMessage) -> None:
             ctx, api = engine._ctx_for(inst)
             if api is None:

@@ -4,8 +4,10 @@ import os
 
 from src.kernel.config import log
 
+# 与 engine_model 的解析口径对齐：这些引擎的 provider 由本地配置文件决定。
 _CONFIG_ENGINES = ("hermes", "opencode")
 
+# 明确等价「无 provider」的 env key（本地配置缺失但环境已注入 key 时放行）。
 _ENV_KEY_NAMES = (
     "HERMES_API_KEY", "OPENCODE_API_KEY", "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
@@ -77,6 +79,9 @@ def validate_engine_llm_provider(engine_name: str, config_path: str | None = Non
 
     env_key = _env_key_present(env, (cfg or {}).get("key_env_names") or ())
     if cfg is None:
+        # 配置文件缺失 ≠ provider 缺失：仓库既有口径是「返回 None = 调用方跳过校验」，
+        # 且平台可能在派发期向任务环境注入网关凭据（llm_cred_selector），故只记录
+        # `no_config` 不拒绝——否则会把「无本地配置文件」的合法 worker 误摘出池。
         out.update(ok=True, provider="", source="no_config",
                    reason=f"{family} config file missing; provider validation skipped "
                           f"(provider may be injected at dispatch"

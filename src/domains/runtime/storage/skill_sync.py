@@ -12,8 +12,11 @@ from src.kernel.startup_metrics import record_startup_degraded
 logger = logging.getLogger(__name__)
 _bg_tasks: set[asyncio.Task] = set()
 
+#: Issue #3798：轮级未命中聚合告警的样例技能上限（与 #3796 scene_sync 同口径）。
 _UNRESOLVED_SAMPLE_LIMIT = 3
 
+# Issue #3742：外层 `skill_sync` 锁 TTL 单点来源——worker 的 CM、续期默认值与
+# 周期超时阈值（ttl/2）全部由此派生，避免 1800/900 硬编码各自漂移。
 SKILL_SYNC_LOCK_TTL = int(os.environ.get("SKILL_SYNC_LOCK_TTL", "600"))
 
 _UTF8_BOM = b"\xef\xbb\xbf"
@@ -137,12 +140,19 @@ def _load_skill_category_map() -> dict[str, int]:
 def _sync_skills_to_db(data: dict) -> int:
     from src.kernel.owner_db import db_pair as _db_pair
 
+    # skill 表归 runtime 域：本函数既可能在 worker（runtime）进程执行，也可能被
+    # mgmt 进程的定时器调用（三库拓扑下进程主库里没有 skill 表 → 1146）。
+    # db_pair 按域解析连接，单库拓扑回落进程库，行为不变。
     _db, _db_lock = _db_pair("runtime")
 
     count = 0
+    # Issue #3798：未命中 slug 的轮级聚合 sink（循环内只进 sink + DEBUG，轮末 ≤1 条 WARNING）
     miss_sink: dict = {}
     with _db_lock:
         c = _db.cursor()
+        # 构建 slug → category_id 缓存（skill_category 归 mgmt：取映射走 owner 域 public，
+        # 本域只留 skill 表的 SQL。原语句 `WHERE is_active=1` 的口径由原语保留）。
+        # 字典不可用/为空 → 每轮 1 条 ERROR + 启动降级打点（Issue #3798，不再静默）
         cat_map = _load_skill_category_map()
         dict_map = {}
         try:
@@ -153,6 +163,7 @@ def _sync_skills_to_db(data: dict) -> int:
         from src.kernel.tags import MAX_TAGS, encode_tags, merge_tags  # noqa: PLC0415
         for skill_name, info in data.items():
             try:
+                # Issue #3855：源名称 = SKILL.md/清单 name，仅作展示兜底。
                 source_display = str(info.get("name") or skill_name).strip() or skill_name
                 description = info.get("description", "")
                 agent_type = info.get("agent_type", "")
@@ -160,6 +171,7 @@ def _sync_skills_to_db(data: dict) -> int:
                 sub_scene = info.get("sub_scene", "")
                 category_id = cat_map.get(sub_scene, 0)
                 if sub_scene and category_id == 0:
+                    # Issue #3798：逐技能明细降 DEBUG 并进轮级 sink（轮末 1 条聚合 WARNING）
                     _record_unresolved(miss_sink, sub_scene, skill_name)
                     logger.debug(f"skill sync: skill '{skill_name}' sub_scene='{sub_scene}' "
                                  "unresolved in skill_category (aggregated per round)")
@@ -179,11 +191,18 @@ def _sync_skills_to_db(data: dict) -> int:
                 if row:
                     (old_display, old_desc, old_agent, old_path, old_fp, old_sub,
                      old_cat, old_l1, old_l2, old_tags) = row
+                    # Issue #3855：已录入且非空的显示名称不被源名称覆盖；仅空值回填源名称。
+                    # 官方技能改名人编辑后，30 分钟同步不得回退为 SKILL.md name。
+                    # 存量非空名称原样保留（不清洗）：历史 " Name " 不能在这里被 strip 改写，
+                    # 仅 None/""/纯空白视为空值回填源名称。
                     _raw_old_display = "" if old_display is None else str(old_display)
                     target_display = (source_display if not _raw_old_display.strip()
                                       else _raw_old_display)
+                    # 一级变更时才重置二级（一级未变且来源未给二级时保留旧二级，
+                    # 避免「未命中不覆盖旧值」与跨父级脏数据两种问题）
                     from src.kernel.category import sync_category_target  # noqa: PLC0415
                     l1_id, l2_id = sync_category_target(new_l1, new_l2, old_l1, old_l2)
+                    # Issue #2761：只补 auto 标签，保留既有 manual 标签
                     new_tags = (encode_tags(merge_tags(old_tags, tag_items))
                                 if "tags" in info else (old_tags or ""))
                     fp_nonempty = old_fp and old_fp != ""
@@ -217,6 +236,7 @@ def _sync_skills_to_db(data: dict) -> int:
             except Exception:
                 logger.exception(f"sync skill '{skill_name}' to DB failed, skipping")
         _db.commit()
+    # Issue #3798：轮末一次性输出未命中聚合告警（≤1 条；全部命中则不输出）
     _log_unresolved_misses(miss_sink)
     return count
 
@@ -249,6 +269,8 @@ async def sync_official_skills_to_obs() -> dict:
                 continue
 
         loop = asyncio.get_running_loop()
+        # Issue #3229：先做 BOM 归一化，确保 OBS zip 打包的是无 BOM 的字节流；
+        # 归一化有实际改写时即使 hash 相同也重传一次，避免旧 zip 残留 BOM。
         bom_normalized = await loop.run_in_executor(None, _normalize_skill_dir_bom, skill_dir)
         current_hash = await loop.run_in_executor(None, _compute_skill_hash, skill_dir)
         if not current_hash:
@@ -267,6 +289,7 @@ async def sync_official_skills_to_obs() -> dict:
             try:
                 zip_data = await loop.run_in_executor(None, _pack_skill_zip, skill_dir)
                 await loop.run_in_executor(None, storage.save_bytes, object_key, zip_data)
+                # 失效两级缓存：磁盘 zip 缓存用新数据覆盖（带 content_hash 供跨节点校验），内存 SKILL.md 缓存直接清除
                 zip_cache_put(object_key, zip_data, current_hash, skill_id)
                 mem_cache_invalidate(object_key)
                 logger.info(f"uploaded skill to OBS: {skill_name} -> {object_key}")
@@ -338,6 +361,8 @@ def seed_official_skill_if_missing(skill_name: str, display_name: str, descripti
         return False
 
 
+#: 官方精选技能清单（单一真源，runtime 域自持）：db_setup._init_skill_featured
+#: （legacy 迁移段）与本模块的时序兜底重放共用同一份，防两处清单漂移。
 FEATURED_OFFICIAL_SKILLS = ["vod", "issue-advance", "implementation", "pr"]
 
 _seed_meta_reapplied = False
@@ -402,6 +427,9 @@ def _sync_official_skill_versions(data: dict, synced_names: set | None = None) -
                             md_version = line.split(":", 1)[1].strip().strip('"').strip("'")
                             break
                     md_version = md_version.strip()
+                    # 列宽截断提前到解析处（VARCHAR(64)）：比较与写入用同一截断值，
+                    # 否则超 64 字符的版本号每轮都判「历史无此版本」重复尝试 append
+                    # 并撞 UNIQUE(skill_id, version)。
                     md_version = md_version[:_VERSION_ROW_MAX]
                     if not md_version:
                         continue
@@ -455,9 +483,14 @@ def _sync_official_skill_versions(data: dict, synced_names: set | None = None) -
     return writes
 
 
+#: 版本对账读 SKILL.md 头部的字节数：frontmatter（name/description/version 等
+#: 少量字段）实测均 <1KB，4096B 覆盖含注释/扩展字段的头部且远小于正文起点；
+#: 只为解析 version，截断不影响正确性。
 _SKILL_MD_HEAD_BYTES = 4096
 
 
+#: 版本历史行 version 列宽（grape_t_skill_version.version VARCHAR(64) 的
+#: runtime 域具名引用；写入侧截断口径与此常量绑定）。
 _VERSION_ROW_MAX = 64
 
 
@@ -471,10 +504,13 @@ async def sync_official_skills() -> dict:
               "version_refreshed": 0}
     _cycle_start = _time.monotonic()
 
+    # §3.5 whole-body try/finally：唯一清理点，覆盖所有退出路径
+    # （包括步骤 1-3 的 except handler 自身抛异常的情况——P45 同类 bug 的预防）。
     repo_root = None
     synced_names: set = set()
 
     try:
+        # 1. 远程同步：下载 zip（§8.7 网络重试）→ 合并 json → 拷贝 skill 目录
         try:
             token = _get_sync_token()
             async with httpx.AsyncClient(timeout=60.0) as client:
@@ -490,6 +526,7 @@ async def sync_official_skills() -> dict:
                     with open(remote_json_path, "r", encoding="utf-8") as f:
                         remote_data = json.load(f)
 
+                    # 合并到本地 json（远程覆盖本地，本地自定义保留）
                     local_json_path = os.path.join(CONFIG_DIR, "skill-description.json")
                     local_data = {}
                     if os.path.exists(local_json_path):
@@ -553,6 +590,7 @@ async def sync_official_skills() -> dict:
                     finally:
                         release_lock(_LOCK_KEY)
 
+                # 清理过期锁
                 from src.kernel.lock import cleanup_expired_locks
                 cleanup_expired_locks()
 
@@ -563,6 +601,9 @@ async def sync_official_skills() -> dict:
         except Exception as e:
             logger.exception(f"skill sync: remote sync failed: {e}")
 
+        # 2. DB 同步：读本地 json → _sync_skills_to_db → P46.4 stale 检测（只读）
+        #    Issue #3742：写 DB 前先续期外层锁；续不上 → 中止本轮剩余步骤
+        #    （锁被其它实例接管后仍写 DB 就是双实例并发写）。
         outer_lock_held = await _renew_stage_lock("DB sync step")
         db_sync_complete = False
         if outer_lock_held:
@@ -573,12 +614,22 @@ async def sync_official_skills() -> dict:
                         data = json.load(f)
                     result["db_synced"] = _sync_skills_to_db(data)
                     db_sync_complete = True
+                    # 新库时序兜底：官方技能刚入库，重放被迁移时序空转掉的
+                    # 精选/分类种子（幂等、每进程一次、失败不阻断）。
                     reapply_official_seed_meta()
+                    # 版本对账：SKILL.md version 与版本历史最新不一致 → 按
+                    # SKILL.md 补录；版本未变但内容本轮有更新 → 原地刷新最新行
+                    # 时间戳（append/refresh 均不覆盖历史旧行）。
                     result["version_refreshed"] = _sync_official_skill_versions(data, synced_names)
+                    # P46.4：以合并后 json 键集为准只读检测（铁律 1.0：零 DB 写）
                     result["stale_skill"] = _detect_stale_official_skills(set(data.keys()), db_sync_complete)
             except Exception as e:
                 logger.exception(f"skill sync: DB sync failed: {e}")
 
+        # 3. OBS 同步：算 hash → 打包 → 上传
+        #    Issue #3742（QA Required）：上传前续期外层锁，避免长阶段（打包/上传）中途
+        #    自然过期被接管；续期失败（含异常分支）→ INFO + 中止本轮 OBS 与场景步骤，
+        #    否则锁已被其它实例接管仍会上传 OBS，与「单实例独占同步」目标冲突。
         if outer_lock_held:
             outer_lock_held = await _renew_stage_lock("OBS step")
         if outer_lock_held:
@@ -590,6 +641,9 @@ async def sync_official_skills() -> dict:
             except Exception as e:
                 logger.exception(f"skill sync: OBS sync failed: {e}")
 
+        # 4. R31 串行场景同步：skill 表已就绪，复用已下载的 repo_root。
+        #    §6.3 外层锁续期（to_thread 卸载）：锁被抢 → 中止本轮剩余步骤。
+        #    §8.8 滚动升级避让：非阻塞试探旧 scene_sync 锁，抢不到=旧实例在跑 → 跳过本轮场景步骤。
         try:
             from src.kernel.lock import acquire_lock as _al, release_lock as _rl
             from src.domains.runtime.storage.scene_sync import sync_official_scenes
@@ -608,8 +662,12 @@ async def sync_official_skills() -> dict:
             logger.exception(f"skill sync: scene sync failed: {e}")
 
     finally:
+        # §3.5 唯一清理点（含父目录，P45/§4.5 统一形式）——任何退出路径都执行
         if repo_root:
             shutil.rmtree(os.path.dirname(repo_root), ignore_errors=True)
+        # §6.3 超时观测：周期 > TTL/2（由 SKILL_SYNC_LOCK_TTL 派生）提前 ERROR 告警。
+        #   监控关键字稳定为 `skill sync: cycle exceeded`，具体秒数随 TTL 派生
+        #   （默认 TTL=600 → 阈值 300s），告警规则请按关键字匹配而非秒数。
         _elapsed = _time.monotonic() - _cycle_start
         _threshold = SKILL_SYNC_LOCK_TTL / 2
         if _elapsed > _threshold:

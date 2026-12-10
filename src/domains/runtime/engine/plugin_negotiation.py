@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 REPORT_TYPE = "missing_plugin_report"
 REQUEST_TYPE = "plugin_install_request"
 
+#: 缺件队列保留期，天（A7/B2 数值证据门 · PR #2871 待决策清单）：
+#: `<undecided: 需要实测入队速率与运营查询窗口>`——默认 30 为工程临时值
+#: （队列低频、行小，此前只增不删的形态下防表无限增长），可用
+#: PLUGIN_INSTALL_REQUEST_TTL_DAYS 收紧/放宽（env_int 受控解析，非法值回退
+# 并告警）。归档需求出现前不建第二张表，超期行直接清理（保留期内语义不变）。
 _QUEUE_TTL_DAYS = env_int(
     "PLUGIN_INSTALL_REQUEST_TTL_DAYS", 30,
     why="缺件安装队列保留天数（A7 待定值：临时工程默认，见 PR #2871 待决策清单）")
@@ -107,6 +112,7 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
         db, db_lock = db_pair("runtime")
         with db_lock:
             c = db.cursor()
+            # A7：入队是低频写路径，顺带清理超保留期行（尽力而为，不影响入队结果）
             purged = _purge_stale_queue_rows(c)
             if purged:
                 logger.debug("plugin_install_requests purged %d stale row(s)", purged)
@@ -187,6 +193,7 @@ def submit_install_request(request: dict, repo_key: str = "", agent_type: str = 
     except ImportError:
         pass
     except Exception as exc:
+        # 市场契约存在但异常 → 继续源链降级，不阻塞；debug 留痕便于诊断
         logger.debug("plugin_market create_plugin_install_request failed, "
                      "degrading to next source: %s", exc, exc_info=True)
     enq = _enqueue_unified_queue(request, repo_key=repo_key, agent_type=agent_type,

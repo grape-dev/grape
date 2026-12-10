@@ -7,6 +7,8 @@ from .base import AgentRuntime
 class CodexRuntime(AgentRuntime):
     name = "codex"
     binary = "codex"
+    # issue #351: prompt 经 stdin 传入（codex exec 以 "-" 为位置参数时从 stdin 读取），
+    # 规避 Windows .cmd 壳把 argv 中的换行符当作命令分隔符截断多行提示词。
     prompt_via_stdin = True
 
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:

@@ -144,6 +144,7 @@ class Router:
             self._dedup.mark(inst.installation_id, msg)
             return None
 
+            # P1：MediaWorkQueue.enqueue 非阻塞入队，VLM 理解在 worker 侧异步执行
         binding = self._bindings.get(inst.installation_id, binding_key(msg.source))
         route = resolve_route(inst, binding, self._explicit_agent(msg))
 

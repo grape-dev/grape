@@ -69,6 +69,8 @@ def event_to_inbound(payload: dict) -> InboundMessage | None:
     event_type = str(headers.get("eventType", "") or "")
     topic = str(headers.get("topic", "") or "")
     if event_type and event_type not in ("chat.message",):
+        # 钉钉真实帧的 eventType 口径不统一（部分企业应用下发空值或 EVENT），
+        # 机器人回调 topic 命中即放行；SYSTEM 心跳/其他事件仍丢弃
         if topic != "/v1.0/im/bot/messages/get":
             return None
 
@@ -86,6 +88,7 @@ def event_to_inbound(payload: dict) -> InboundMessage | None:
 
     msg_type = _msg_type_of(data.get("msgtype"))
     if msg_type is MsgType.UNKNOWN:
+        # 未知 msgtype 不静默：记 debug 日志（仍回落 TEXT 保持下游兼容）
         log.debug("[dingtalk] unknown msgtype %r (msgId=%s), falling back to TEXT",
                   data.get("msgtype"), msg_id)
     media_refs: list[MediaRef] = []

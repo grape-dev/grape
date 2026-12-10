@@ -8,6 +8,9 @@ from src.kernel.config import log
 COMPENSATION_KEY = "_a2a_dispatch_compensation"
 MAX_COMPENSATION_ATTEMPTS = 1
 
+# A13 观测接入（架构守护终审 2026-12-08）：dispatch 补偿 claimed/applied 两计数。
+# 注册失败降级 None 不阻断补偿路径；重导入经 registry 锚点复用同一实例（模式对齐
+# a2a_sha_authority.py / stale_uid.py 的 _obs_counter，避免 DuplicateTimeseries）。
 _A2A_COMPENSATION_ANCHOR = "_grape_runtime_a2a_dispatch_compensation_total"
 
 

@@ -169,6 +169,7 @@ def _action_hint(action: Action) -> str:
     return f"{label}: 回复 `{action_payload(action).get('cmd', '')}`"
 
 
+# Issue #1728：wechat 加入（纯文本 + 编号选项，RICH_CARD 降级契约）
 
 BUILTIN_CARD_RENDERERS = ("feishu", "dingtalk", "wecom", "slack", "telegram", "wechat")
 

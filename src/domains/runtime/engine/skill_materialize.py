@@ -12,6 +12,9 @@ import uuid
 
 import zipfile
 
+# 模块级 logger：下面的降级/兜底日志必须独立于 src.kernel.config，
+# 否则 kernel.config 导入失败（worker 裁剪场景）时 _logging 未定义 → NameError
+# 会把整个任务执行协程炸掉（任务停在 running，被 orphan 回收直到 attempts cap）。
 _log_fallback = logging.getLogger(__name__)
 
 try:
@@ -23,6 +26,7 @@ TMP_PREFIX = ".tmp"
 
 FALLBACK_FILENAME = "FALLBACK.md"
 
+# Issue #6209：任务书引用目标仓内基线来源标记（与平台注册版来源并存）。
 TASKBOOK_BASELINE_SOURCE = "taskbook_repo"
 
 _CROSS_SKILL_LOGGED: set = set()
@@ -84,6 +88,7 @@ def validate_skill_dir(skill_dir: str, expected_files=None, baseline_dir=None,
         try:
             rel = _normalize_rel_path(rel)
         except ValueError:
+            # 非法路径 fail closed：计入 missing，不放行
             missing.append(str(rel))
             continue
         if rel and rel != "SKILL.md" and not os.path.isfile(os.path.join(skill_dir, rel)):
@@ -282,6 +287,9 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
     except Exception as e:
         kind, payload = "none", f"primary source error: {e}"
 
+    # Issue #1635 review：scope/skill_id 支持惰性取值（callable）。服务端主渠道的来源
+    # meta 由 primary() 执行时才写入，若调用点在参数求值阶段直接读取 dict 会恒为空
+    # （scope="" skill_id=0），导致 direct/服务端主链路漂移校验被完全跳过。
     if callable(scope):
         try:
             scope = scope() or ""
@@ -293,6 +301,7 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
         except Exception:
             skill_id = 0
 
+    # baseline_dir=None 且未指定 scope → 不做漂移校验（向后兼容旧调用）
     _baseline = baseline_dir if baseline_dir is not None else ("" if scope else None)
     _meta: dict = {}
 
@@ -301,6 +310,8 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
         _zip_ok, _skills, reason = materialize_skill_zip_atomic(
             skills_root, payload or b"", baseline_dir=_baseline, scope=scope, meta=_meta)
         ok = _zip_ok
+        # Issue #564 review：zip 部分成功（或全成功）都必须确认目标 skill_name
+        # 属于实际 installed 列表，否则视为未物化 → 进入官方包回退链。
         if ok and skill_name and skill_name not in (_skills or []):
             ok = False
             reason = (f"target skill '{skill_name}' not in materialized list "
@@ -322,6 +333,7 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
             result, skills_root, skill_name, skill_id, scope, skill_type,
             _baseline, _meta, kind)
 
+    # 主渠道失败/缺失 → 回退官方技能包（resolve_official_skill_path → 本地目录 copytree）
     _fb_reason = reason if kind != "none" else (payload or "skill source unavailable")
     try:
         from src.kernel.config import resolve_official_skill_path
@@ -338,7 +350,11 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
             result["detail"] = f"primary skill source failed ({_fb_reason}); " \
                                f"materialized official skill package instead"
             result["skill_dir"] = os.path.join(skills_root, _fb_official_name)
+            # Issue #3914 D：回退结果带替身技能名（declared_fallback 判定的单点来源，
+            # 调用点无需用 basename(skill_dir) 反推）
             result["skill_name"] = _fb_official_name
+            # 官方回退内容与来源口径一致：scope=official，skill_id 未知记 0（不使用主
+            # 渠道 skill_id，避免「主来源 id + 官方 digest」溯源错配，review）。
             result.update(build_skill_drift_and_source(
                 skills_root, _fb_official_name, 0, "official", skill_type,
                 _baseline if _baseline is not None else ""))
@@ -347,6 +363,7 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
     else:
         _fb_reason = f"{_fb_reason}; official skill package not found"
 
+    # Issue #617：按名未命中 → 按 agent_type 回退官方检查器（resolver 由服务端注入）
     if agent_type and callable(agent_type_fallback):
         _fb_skill = {}
         try:
@@ -362,11 +379,13 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
                 result["status"] = "fallback"
                 result["skill_dir"] = os.path.join(skills_root, _fb_name)
                 result["skill_id"] = _fb_id
+                # Issue #3914 D：同上，替身技能名随结果返回（门禁按它判 declared_fallback）
                 result["skill_name"] = _fb_name
                 result["detail"] = (
                     f"skill '{skill_name}' not found ({_fb_reason}); materialized official "
                     f"checker '{_fb_name}' for agent_type '{agent_type}' instead "
                     f"(fetch via `grape skills detail --skill_id {_fb_id}`)")
+                # review：agent_type 回退同样构造 source/drift（官方检查器 scope=official）
                 result.update(build_skill_drift_and_source(
                     skills_root, _fb_name, _fb_id, "official", skill_type,
                     _baseline if _baseline is not None else ""))
@@ -392,6 +411,8 @@ def _scan_materialized_skills(skill_dir: str) -> list:
         pass
     return skills
 
+# Issue #887：evt 携带一致性判定结果的契约键（event_pipeline / scheduler 共用，
+# 消除跨 ~500 行的魔法字符串隐式耦合；缺失时调用方显式降级放行 + 告警）。
 SKILL_CONSISTENCY_KEY = "_skill_consistency"
 
 def skill_mismatch_error(sv: dict) -> str:
@@ -422,10 +443,13 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
         result.update({"actual": _fb_name, "source": "declared_fallback",
                        "ok": _chk["ok"], "reason": _chk["detail"]})
         return result
+    # 引擎原生缓存（extra_scan_dirs）：绑定同名技能存在 → 引擎按绑定名加载，内容一致
     _extra = [d for d in (extra_scan_dirs or []) if d and os.path.isdir(d)]
     _extra_others: list[str] = []
     for _d in _extra:
         _extra_others.extend(s for s in _scan_materialized_skills(_d) if s != bound)
+    # 绑定未物化：任务技能目录本地缓存若存在其它技能，执行将由缓存决定 → 拒绝（fail-fast）
+    # （seq=46108 原始场景：残留优先于 FALLBACK.md，杜绝静默跑错流程）
     _others = [s for s in _scan_materialized_skills(skill_dir) if s != bound]
     if _others:
         result.update({"ok": False, "actual": _others[0], "source": "local_cache",
@@ -449,6 +473,8 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                   "the bound skill by name (Issue #887)"),
                        "local_cache": _extra_others[:10]})
         return result
+    # 引擎原生缓存残留（seq=46108 原生缓存版）：绑定无处可加载 + 原生缓存持有其它
+    # 技能 + 无 FALLBACK.md 权威取回指引 → 引擎将随原生缓存跑错技能 → 拒绝。
     if _extra_others:
         result.update({"ok": False, "actual": _extra_others[0], "source": "engine_native",
                        "reason": (f"bound skill '{bound}' not materialized anywhere while "
@@ -835,6 +861,7 @@ except Exception:  # pragma: no cover
 
     _log = _logging.getLogger(__name__)
 
+# Issue #1635：物化包与仓库基线的双向漂移校验。
 MANIFEST_EXCLUDE_NAMES = {FALLBACK_FILENAME}
 
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")

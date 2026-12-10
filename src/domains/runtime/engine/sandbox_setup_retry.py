@@ -9,12 +9,14 @@ from typing import Any, Dict, List, Optional
 
 from src.kernel.config import log
 
+# ── reason 口径 ──────────────────────────────────────────────
 
 REASON_NO_MORE_RESOURCE = "no_more_resource"
 REASON_QUOTA_EXCEEDED = "quota_exceeded"
 REASON_USER_CONFIG = "user_config"
 REASON_OTHER = "other"
 
+#: 可重试 reason（平台容量/配额类：瞬时，等待资源回收即可）
 RETRYABLE_REASONS = (REASON_NO_MORE_RESOURCE, REASON_QUOTA_EXCEEDED)
 
 
@@ -24,11 +26,15 @@ EXHAUSTED_CODE = "SANDBOX_SETUP_RETRY_EXHAUSTED"
 METRIC_LOG_TAG = "[SANDBOX_SETUP_METRIC]"
 ALERT_LOG_TAG = "[SANDBOX_SETUP_ALERT]"
 
+#: worker 侧失败文案里的机器可读 reason 标记（server 侧 parse_setup_reason 消费）
 _REASON_TAG_RE = re.compile(r"\[reason=([a-z_]+)\]")
 _RETRY_EXHAUSTED_TAG = "[retry_exhausted]"
 
+#: 默认退避梯度（秒）。engine-probe 批内 3/8/15 是另一条链路，不共用、不叠加。
 DEFAULT_BACKOFFS = (5, 15, 45)
 
+#: user_config（不可重试）：模板不存在 / 凭据缺失或失效 / 鉴权失败。
+#: 但绝不能因为文本里带 "resource" 就被误判成可重试。
 
 _USER_CONFIG_RE = re.compile(
     r"template[\s\S]{0,40}(not\s*found|does\s*not\s*exist|不存在|missing)"
@@ -46,6 +52,7 @@ _NO_MORE_RESOURCE_RE = re.compile(
     re.I,
 )
 
+#: quota_exceeded：平台配额类（与 provider 级 max_sandboxes 流控解耦）。
 _QUOTA_RE = re.compile(
     r"quota[\s\S]{0,30}(exceeded|exhausted|insufficient|limit|full)"
     r"|(exceeded|exhausted|insufficient)[\s\S]{0,20}quota",
@@ -114,6 +121,9 @@ def backoff_for(attempt: int) -> int:
     return ladder[idx]
 
 
+#: 预检 max_sandboxes 脏值/缺失兜底（不能当「恒满」，否则每次预检都回队 → 无限排队）。
+#: 临时默认（env 可覆盖，登记于 docs/issue-4449/spec.md §5）
+#: <undecided: 需 provider 配额分布测量定兜底值>
 
 def _env_int(name: str, default: int, lo: int = 1) -> int:
     try:
@@ -292,6 +302,7 @@ def exhausted_summary(task_id: str) -> str:
     return ""
 
 
+# ── 退避回队（server 侧，Timer 线程）──────────────────────────
 
 def _reserve_retry(task_id: str, *, reason: str, provider: str, error: str = "") -> Dict[str, Any]:
     from src.kernel.session_manager import db, db_lock
@@ -315,6 +326,7 @@ def _reserve_retry(task_id: str, *, reason: str, provider: str, error: str = "")
             retry_count = int(prior.get("retry_count") or 0)
             failed_count = int(prior.get("failed_count") or 0) + 1
             exhausted_count = int(prior.get("exhausted_count") or 0)
+            # 在途幂等：占位存在 ∧ 同一代次 ∧ 窗口未过期 → 视为同一轮失败的重复上报。
             pending_until = str(prior.get("retry_pending_until") or "")
             inflight = (bool(prior.get("retry_pending"))
                         and prior.get("retry_gen") == gen
@@ -337,6 +349,8 @@ def _reserve_retry(task_id: str, *, reason: str, provider: str, error: str = "")
                 entry["retry_pending_until"] = ""
                 action, attempt, delay = "exhausted", retry_count, 0
             elif inflight:
+                # 占位原样保留：同一轮重试已在途，窗口不因重复上报而延长（否则连续重放
+                # 会把回队时刻一路推后，任务永远不执行）。
                 entry["retry_pending"] = True
                 entry["retry_gen"] = prior.get("retry_gen")
                 entry["retry_pending_until"] = pending_until
@@ -359,6 +373,8 @@ def _reserve_retry(task_id: str, *, reason: str, provider: str, error: str = "")
             db.commit()
             return {"action": action, "attempt": attempt, "delay": delay, "gen": gen}
     except Exception as e:
+        # DB 故障不得把容量类失败推回判死路径：退化为「排一次重试」（无代次校验），
+        # 与旧行为上限一致（旧实现 get_setup_stats 失败 → attempts_done=0 → 排第一次）。
         log.warning(f"sandbox_setup_retry: reserve retry failed for {task_id}: {e}")
         return {"action": "scheduled", "attempt": 1, "delay": backoff_for(1), "gen": None}
 
@@ -404,6 +420,7 @@ def _requeue_for_retry(task_id: str, reason: str, attempt: int,
             _where = "id=? AND status IN ('running','dispatched')"
             _params: List[Any] = [_tag, _pool_agent_type, _now_iso(), task_id]
             if gen is not None:
+                # 代次乐观条件：与 update_task_status(expect_started_at=...) 同款。
                 _where += " AND started_at=?"
                 _params.append(gen)
             c.execute(
@@ -457,6 +474,8 @@ def handle_task_failure(task_id: str, task: Optional[dict], error: Any,
     reason = parse_setup_reason(error)
     if not reason:
         return None
+    # 只处理仍在跑的任务（终态幂等由 fail_task 前置判定保证；此处再兜一层，
+    # 避免对已 cancelled/failed 的任务写指标/排 Timer）。
     if (task or {}).get("status") not in (None, "running", "dispatched"):
         return None
     _provider = ""
@@ -480,6 +499,8 @@ def handle_task_failure(task_id: str, task: Optional[dict], error: Any,
                  f"(not retryable, failed={stats.get('failed_count')}), continue fail path")
         return "classified"
 
+    # 预算判断、占位与计数必须一次原子写（见 `_reserve_retry`）：两次分离的
+    # 「读 retry_count → 计数 → 排 Timer」在重复失败上报下会排多个 Timer。
     decision = _reserve_retry(task_id, reason=reason, provider=_provider, error=str(error))
     action = decision.get("action")
     if action == "skip":
@@ -497,6 +518,7 @@ def handle_task_failure(task_id: str, task: Optional[dict], error: Any,
     attempt = int(decision.get("attempt") or 1)
     delay = int(decision.get("delay") or backoff_for(attempt))
     if action == "duplicate":
+        # 同一轮尝试的重复失败上报：重试已在途，不得再排 Timer、不得回退到判死。
         log.info(f"sandbox_setup_retry: task {task_id} duplicate setup failure within retry "
                  f"window (attempt {attempt}/{max_retries()}, reason={reason}) — retry already "
                  f"scheduled, skip re-scheduling")

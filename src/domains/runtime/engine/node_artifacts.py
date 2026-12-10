@@ -23,12 +23,18 @@ ARTIFACTS_FIELD = "artifacts"
 KNOWN_SOURCES = ("git", "vcs", "deploy_evidence")
 
 _PR_RE = re.compile(r"(?:PR|pull request|merge request|合并请求)\s*#?\s*(\d{1,8})", re.IGNORECASE)
+# commit 只认「显式 commit/sha/提交 语义 + hex」或「完整 sha（SHA-1=40 / SHA-256=64）」——
+# 避免把 branch 名里的数字/短 hex（如 release/20261125）误判成 commit（QA S5）。
 _COMMIT_KW_RE = re.compile(r"(?:commit|sha|提交)\s*[:：#=]?\s*([0-9a-f]{7,64})\b", re.IGNORECASE)
 _SHA_FULL_RE = re.compile(r"\b([0-9a-f]{40}(?:[0-9a-f]{24})?)\b", re.IGNORECASE)
 _BRANCH_KW_RE = re.compile(r"(?:branch|分支)\s*[:：=]?\s*([A-Za-z0-9._\-/]+)", re.IGNORECASE)
 _BRANCH_BARE_RE = re.compile(
     r"(?<![\w/:.-])([A-Za-z0-9._-]+/[A-Za-z0-9._\-/]+)(?![\w/])")
 
+# run 标记解析（双路兼容）：
+# ① grape 前缀写法（commit trailer）：`Grape-Run-Id: <id>` / `Grape-Generation: <n>`；
+# ② PR body 标记块（`<!-- grape:run ... -->`）内的裸 `run_id:` / `generation:` 行——
+#    GitCode 剥离 HTML 注释后残余的纯文本行同样命中（行锚定防误配正文其它键）。
 _RUN_ID_RE = re.compile(r"grape[-_]run[-_]id\s*[:=]\s*(\S+)", re.IGNORECASE)
 _GEN_RE = re.compile(r"grape[-_]generation\s*[:=]\s*([0-9]+)", re.IGNORECASE)
 _RUN_ID_BARE_RE = re.compile(r"(?m)^\s*run[-_]id\s*[:=]\s*(\S+)\s*$", re.IGNORECASE)
@@ -164,6 +170,7 @@ def _guess_from_text(text: str, detail: dict) -> tuple[str, dict]:
         if not m:
             continue
         detail = dict(detail)
+        # 部分归类规则（decision/deploy_evidence）没有捕获组，用整段命中兜底。
         _val = m.group(1) if m.groups() else m.group(0)
         detail.setdefault("value", _val)
         return key, detail
@@ -212,6 +219,8 @@ def extract_commit_refs(artifacts) -> list[str]:
             continue
         if isinstance(entry, str):
             refs.extend(_refs_from_text(entry))
+    # sha（7-64 位 hex，兼容 SHA-1/SHA-256）优先于分支名，但不丢分支名
+    #（/commits?sha=<branch> 同样可回读）
     shas = [r for r in refs if re.fullmatch(r"[0-9a-f]{7,64}", r, re.IGNORECASE)]
     ordered = shas + [r for r in refs if r not in shas]
     seen: set[str] = set()

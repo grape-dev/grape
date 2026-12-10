@@ -28,6 +28,7 @@ def _load_config():
     repo_url = os.environ.get("GRAPESKILLS_REPO_URL", "")
     repo_branch = os.environ.get("GRAPESKILLS_REPO_BRANCH", "")
 
+    # 读 configs/scene-sync.json（环境变量优先覆盖）
     try:
         cfg_path = os.path.join(_repo_root(__file__), "configs", "scene-sync.json")
         if os.path.exists(cfg_path):
@@ -37,12 +38,14 @@ def _load_config():
                 repo_url = cfg.get("repo_url", "")
             if not repo_branch:
                 repo_branch = cfg.get("repo_branch", "")
+            # 兼容提示：旧配置的 interval 键已失效（R31 合并后由 SKILL_SYNC_INTERVAL 控制）
             if cfg.get("sync_interval") or os.environ.get("SCENE_SYNC_INTERVAL"):
                 log.warning("Scene sync: sync_interval/SCENE_SYNC_INTERVAL is obsolete "
                             "(R31 merged scheduler); use SKILL_SYNC_INTERVAL instead")
     except Exception:
         pass
 
+    # 兜底默认值
     if not repo_url:
         repo_url = "https://gitcode.com/grape-dev/grape-skills"
     if not repo_branch:
@@ -57,6 +60,7 @@ def _parse_repo_host_path(repo_url: str) -> tuple:
     p = urlparse(repo_url)
     host = (p.netloc or "").lower()
     path = p.path.strip("/")
+    # D16：下载基址优先按平台卡（host 匹配卡 → 卡 download_base；新平台自动正确）
     try:
         from src.domains.runtime.vcs.platform_card import get_platform_card, list_vcs_platforms
         for _prov in list_vcs_platforms():
@@ -71,6 +75,7 @@ def _parse_repo_host_path(repo_url: str) -> tuple:
         return "https://codeload.github.com", path
     if host.endswith("gitcode.com"):
         return "https://raw.gitcode.com", path
+    # 回退：未知 host 走旧 gitcode raw 行为，但显式告警（不再静默回退错误平台）
     from src.kernel.config import log as _log
     _log.warning(f"scene_sync: unknown repo host {host!r}, falling back to gitcode raw semantics")
     return "https://raw.gitcode.com", repo_url.replace("https://gitcode.com/", "").rstrip("/")
@@ -81,7 +86,9 @@ _DL_BASE, _OWNER_REPO = _parse_repo_host_path(_REPO_URL)
 _VALID_TAGS = {"vod", "issue", "coding", "qa", "sre", "chat"}
 _VALID_MODES = {"emit"}
 
+# category slug → id 缓存（每次同步刷新）
 _cat_cache: dict[str, int] = {}
+# Issue #2761：统一分类字典 slug → {id, level, parent_id}（一级/二级）
 _category_dict_cache: dict[str, dict] = {}
 
 
@@ -160,6 +167,8 @@ def _compute_scene_hash(scene_dir: str) -> str:
 
 def _refresh_cat_cache():
     _cat_cache.clear()
+    # scene_category / skill 都归 runtime 域：本模块被 mgmt 进程的定时器调用时，
+    # 直连进程库会 1146（三库拓扑），按 owner 域解析连接（单库拓扑回落进程库）。
     db, db_lock = _db_pair("runtime")
     with db_lock:
         c = db.cursor()
@@ -293,6 +302,8 @@ def _get_sync_token() -> str:
 async def _download_repo_zip(client: httpx.AsyncClient, token: str) -> str:
     if _DL_BASE.endswith("codeload.github.com"):
         url = f"{_DL_BASE}/{_OWNER_REPO}/zip/refs/heads/{_REPO_BRANCH}"
+        # GitHub codeload 对任何 Authorization Bearer header 一律返回 404（实测），
+        # 公开仓库必须匿名下载；GitCode PAT 对 GitHub 无效且致命。S16/UC16 修复。
         headers = {}
     else:
         url = f"{_DL_BASE}/{_OWNER_REPO}/archive/refs/heads/{_REPO_BRANCH}.zip"
@@ -313,6 +324,7 @@ async def _download_repo_zip(client: httpx.AsyncClient, token: str) -> str:
     top_dir = f"{repo_name}-{_REPO_BRANCH}"
     repo_root = os.path.join(tmp_dir, top_dir)
     if not os.path.isdir(repo_root):
+        # 兜底：找解压目录下第一个子目录
         entries = os.listdir(tmp_dir)
         if entries and len(entries) == 1:
             repo_root = os.path.join(tmp_dir, entries[0])
@@ -377,11 +389,16 @@ def _rebuild_scene_skill_ref(market_id: int, nodes: list, scene_name: str = "",
                         "AND scope='user' LIMIT 1", (skill_name,)).fetchone()
                     resolved = row[0] if row else 0
             if resolved == 0:
+                # 不写 0：读取侧会把 skill_id=0 当成「技能已删除」，且这条绑定永远不会回填。
+                # 宁可本轮少一条引用（下一轮同步会补齐），也不要落一条无效绑定。
                 logger.warning(
                     f"Scene sync: {scene_name} skill '{skill_name}' not found in active skills, ref skipped")
                 continue
             refs.append({"skill_id": int(resolved), "skill_name": skill_name})
     if not refs:
+        # 两种「空集」必须分开：
+        #   ① 模板本来就没有技能节点 → 清空引用是正确语义（继续往下走 replace）；
+        #   ② 声明了技能但一个都没解析出来 → 清空会让场景彻底失去引用，保留原状等下一轮自愈。
         if _declares_skill_nodes(nodes):
             logger.warning(
                 f"Scene sync: {scene_name} none of the declared skill(s) resolved, "
@@ -389,8 +406,11 @@ def _rebuild_scene_skill_ref(market_id: int, nodes: list, scene_name: str = "",
             return
         logger.info(f"Scene sync: {scene_name} declares no skill nodes, clearing scene_skill_ref")
     if _mg_ssr is not None:
+        # 三库拓扑：一条幂等意图进 outbox（远端失败可重放），本进程不直写外域表
         _write_scene_skill_ref_via_lib(_mg_ssr, market_id, refs, scene_name)
     else:
+        # 单库/测试拓扑：DELETE + INSERT 由 mgmt public 在同一事务里完成
+        # （解析完成后再重建，避免先删后远端失败留下空引用——与原 lib 路径同口径）
         _mgmt_public_ssr.replace_scene_skill_ref_any(market_id, refs)
 
 
@@ -426,6 +446,9 @@ def _repair_scene_skill_ref_if_unresolved(scene_name: str, market_id: int, nodes
                                           repo_key: str = "") -> None:
     if not market_id:
         return
+    # scene_skill_ref 归属 mgmt 域（configs/table_ownership.json），runtime **不得直读**：
+    # 三库拓扑走 mgmt lib，单库/测试拓扑经 mgmt public 原语（此时本进程即 mgmt 持有者，
+    # 不是跨域读）。直读会触发跨域读棘轮门禁，且三库实例无跨域视图时 SELECT 会 1146 被吞。
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_rep
     from src.domains.mgmt import public as _mgmt_public_rep
     _mg_rep = _mgmt_lib_rep(foreign_only=True)
@@ -447,6 +470,7 @@ def _init_featured_scenes_if_empty():
     from src.kernel.domain_read import mgmt_lib as _mg_lib_feat
     from src.domains.mgmt import public as _mgmt_public_feat
     _mg_feat = _mg_lib_feat()
+    # 计数走任意拓扑具名查询：不再为"单库拓扑"另留一份 COUNT/UPDATE 兜底 SQL
     featured_count = _mgmt_public_feat.count_featured_official_scenes_any()
     if featured_count:
         log.info(f"Scene sync: {featured_count} featured scenes already exist, skip init")
@@ -505,8 +529,12 @@ async def sync_official_scenes(repo_root: str | None = None):
     tmp_dir = None
     try:
         if repo_root is None:
+            # ---- standalone 模式：自行下载（R31 §8.7 网络重试包裹）----
             bot_token = _get_sync_token()
+            # R25.6: 公开仓库匿名即可下载，token 非硬前提。空 token 仍发起下载（headers 为空），
+            # 下载返回 401/403 时才降级到 _init_featured_scenes_if_empty() 兜底。
             async with httpx.AsyncClient(timeout=60.0) as client:
+                # 1. 下载 ZIP 归档并解压（3 次指数退避，网络类异常重试）
                 try:
                     repo_root = await _download_repo_zip_with_retry(client, bot_token)
                     tmp_dir = repo_root
@@ -515,6 +543,7 @@ async def sync_official_scenes(repo_root: str | None = None):
                     _init_featured_scenes_if_empty()
                     return
 
+        # 2. 定位 scenes/ 目录（P46.3：早退也走兜底，与下载失败路径行为一致）
 
         scenes_dir = os.path.join(repo_root, "scenes")
         if not os.path.isdir(scenes_dir):
@@ -522,6 +551,7 @@ async def sync_official_scenes(repo_root: str | None = None):
             _init_featured_scenes_if_empty()
             return
 
+        # 3. 刷新 category 缓存
         _refresh_cat_cache()
         _refresh_category_dict_cache()
         if not _cat_cache:
@@ -532,6 +562,7 @@ async def sync_official_scenes(repo_root: str | None = None):
 
         unresolved: dict[str, dict] = {}
 
+        # P46.1 完成守卫 + 仓库场景集收集（与遍历同一份 listing）
         traversal_complete = True
         repo_scene_names = set()
 
@@ -593,6 +624,9 @@ async def sync_official_scenes(repo_root: str | None = None):
 
                 content_hash = _compute_scene_hash(scene_path)
 
+                # e. category slug → id（category_id 走 scene_category 表口径）。
+                # Issue #3796：先直查后 legacy 别名 + path 形态逐段解析（与 category_dict
+                # 路径同口径），未命中只进轮级 sink（循环内 debug），轮末聚合 1 条 WARNING。
                 category_id = _resolve_scene_category_id(scene_data, unresolved, name)
 
                 version = scene_data.get("version", "1.0.0")
@@ -600,6 +634,7 @@ async def sync_official_scenes(repo_root: str | None = None):
                 description = scene_data.get("description", "")
                 recommended_template = scene_data.get("recommended_template", "")
                 onboarding = scene_data.get("onboarding", "repo-onboarding")
+                # Issue #2761：标签统一 JSON（来源 auto）；分类 slug 命中才写新字段
                 from src.kernel.tags import MAX_TAGS, encode_tags  # noqa: PLC0415
                 _raw_tags = scene_data.get("tags", []) or []
                 if isinstance(_raw_tags, str):
@@ -612,6 +647,8 @@ async def sync_official_scenes(repo_root: str | None = None):
                 nodes_json = json.dumps(nodes, ensure_ascii=False)
                 preset_custom_fields = json.dumps(scene_data.get("custom_fields", []), ensure_ascii=False)
 
+                # 返回口径是 (scene_id, action)（与 docstring 一致）；这里曾按 (action, market_id)
+                # 解包 → action 恒为整数，skipped 判断失效、icon 以 "<action>" 当 id 回写 0 行。
                 _content_fields = {
                     "display_name": display_name, "version": version, "description": description,
                     "market_desc": market_desc, "category_id": category_id,
@@ -621,9 +658,12 @@ async def sync_official_scenes(repo_root: str | None = None):
                 }
                 if cat_l1_id:
                     _content_fields["cat_l1_id"] = cat_l1_id
+                    # 一级命中：二级一并写入（0 表示重置旧二级，避免跨父级脏数据）
                     _content_fields["cat_l2_id"] = cat_l2_id
                 market_id, action = _persist_scene_row(name, _content_fields, stats)
                 if action in ("skipped", "backfilled"):
+                    # 内容没变不重建（backfilled 只动了分类列），但绑定可能是坏的
+                    # （历史 skill_id=0）→ 检查并自愈
                     _repair_scene_skill_ref_if_unresolved(name, market_id, nodes)
                     continue
                 _apply_scene_icon(name, market_id, icon_file_data, icon_file_ext)
@@ -633,6 +673,7 @@ async def sync_official_scenes(repo_root: str | None = None):
             except Exception as e:
                 logger.warning(f"Scene sync: {entry} failed: {e}", exc_info=True)
                 stats["failed"] += 1
+                # P46.1 完成守卫：中途异常 → 仓库场景集不完整，跳过本轮 stale 检测
                 traversal_complete = False
 
         if unresolved:
@@ -642,6 +683,7 @@ async def sync_official_scenes(repo_root: str | None = None):
             logger.warning(f"Scene sync: unresolved category slugs this round "
                            f"(kept existing categories): {_summary}")
 
+        # P46.1 stale 检测（只读，铁律 1.0：零 DB 写；守卫失败最坏=本轮没有报告）
         stats["stale_official"] = _detect_stale_official_scenes(repo_scene_names, traversal_complete)
 
         log.info(
@@ -654,6 +696,9 @@ async def sync_official_scenes(repo_root: str | None = None):
 
     finally:
         if tmp_dir:
+            # P45/§4.5 统一清理形式：_download_repo_zip 返回 mkdtemp/<top_dir>，
+            # rmtree(repo_root) 只删子目录会残留空父目录 scene_sync_zip_XXXX
+            # （与 skill_sync 原有泄漏同款）。删除父目录。
             shutil.rmtree(os.path.dirname(tmp_dir), ignore_errors=True)
 
 
@@ -667,6 +712,7 @@ def _scene_upsert_key(name: str, fields: dict) -> str:
 def _persist_scene_row(name: str, fields: dict, stats: dict) -> tuple[int, str]:
     content_hash = fields["content_hash"]
 
+    # lib 模式（三库三机）：跨域写走 mgmt lib + 幂等键；hash 未变时 upsert 内部直接 skipped
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_scene
     _mg_scene = _mgmt_lib_scene(foreign_only=True)
     if _mg_scene is not None:
@@ -676,6 +722,9 @@ def _persist_scene_row(name: str, fields: dict, stats: dict) -> tuple[int, str]:
         def _apply_scene() -> None:
             _out.update(_mg_scene.upsert_scene_content(name, fields))
 
+        # payload 必须带完整 fields：失败意图要能被 drain 按幂等内容重放
+        # （只带 name/hash 时补偿端无内容可写，等于登记了一条永远补不了的意图）。
+        # Issue #3796：键含分类目标，否则存量场景跨域写被永久去重、分类回填不执行。
         _res = _xw_scene.submit(
             "mgmt", "scene_upsert", _scene_upsert_key(name, fields),
             {"name": name, "content_hash": content_hash, "fields": fields}, _apply_scene)
@@ -695,6 +744,8 @@ def _persist_scene_row(name: str, fields: dict, stats: dict) -> tuple[int, str]:
         log.info(f"Scene sync: {_action} '{name}' v{fields['version']} (lib)")
         return _sid, _action
 
+    # 单库/测试拓扑：写入交给 mgmt public 的任意拓扑原语（自有 DSN → mgmt 连接，
+    # 否则进程主库），幂等口径不变：hash 相同直接 skipped，UPDATE 保留 is_active。
     from src.domains.mgmt import public as _mgmt_public_scene
     _res_write = _mgmt_public_scene.upsert_scene_content_any(name, fields)
     action = str(_res_write.get("action") or "updated")
@@ -703,10 +754,12 @@ def _persist_scene_row(name: str, fields: dict, stats: dict) -> tuple[int, str]:
         stats["skipped"] += 1
         return scene_id, "skipped"
     if action == "backfilled":
+        # Issue #3796：内容未变、只有分类列被回填——不写 version 告警、不上 icon、不重建 ref
         stats["backfilled"] = int(stats.get("backfilled") or 0) + 1
         log.info(f"Scene sync: backfilled category '{name}' "
                  f"({', '.join(_res_write.get('backfilled') or [])})")
         return scene_id, "backfilled"
+    # owner 侧动作名（inserted/updated）→ 本模块对外口径（added/updated），与 lib 路径一致
     action = {"inserted": "added", "updated": "updated"}.get(action, "updated")
     if action == "updated":
         old_version = _res_write.get("old_version")

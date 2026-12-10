@@ -57,6 +57,7 @@ def forward(src, dst):
     finally:
         try: dst.shutdown(socket.SHUT_WR)
         except OSError: pass
+        # close 两边——幂等，对端可能已经 close 了
         try: src.close()
         except OSError: pass
         try: dst.close()
@@ -76,6 +77,7 @@ while True:
         _log("ERROR", f"accept failed: errno={e.errno} {e!r}")
         if e.errno == errno.EINTR:
             continue
+        # 其他 accept 错误——退避重试，防忙等
         time.sleep(0.1)
         continue
 

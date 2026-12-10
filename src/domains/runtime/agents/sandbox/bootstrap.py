@@ -44,6 +44,7 @@ class SchemaState:
             from src.domains.runtime.agents.sandbox.schema import SchemaError
             if isinstance(e, SchemaError):
                 log.error(f"schema conflict at runtime (needs restart): {e}")
+            # TransientError 或其他——保持降级态等下次重试
             return False
 
         with self._lock:
@@ -57,6 +58,7 @@ class SchemaState:
             self._last_retry_ts = 0.0
 
 
+# 模块级单例——Worker 和 main 共用（app.state 覆盖不到 Worker）
 _default_state = SchemaState()
 
 
@@ -92,6 +94,7 @@ def _resolve_audit_path(path: str, default_path: str) -> str:
         except (PermissionError, OSError):
             continue
 
+    # 所有路径都不可写——最后兜底
     log.error(f"CRITICAL: no writable audit path, using /tmp fallback")
     return "/tmp/grape-audit/" + os.path.basename(default_path)
 
@@ -101,12 +104,14 @@ def init_sandbox_components() -> tuple:
     from src.domains.runtime.agents.sandbox.schema import ensure_sandbox_tables
     _state = get_schema_state()
     if _initialized:
+        # 降级态懒重试——已初始化但之前降级了，检查是否可恢复
         if _state.try_recover(lambda: ensure_sandbox_tables()):
             _initialized = False
         else:
             return _sandbox_audit, _external_api_audit
 
     try:
+        # P0: 先确保 DB 表存在（schema 独立模块，bootstrap 只调用）
         from src.domains.runtime.agents.sandbox.schema import SchemaError, TransientError
         import time as _time
         _ensure_ok = False
@@ -116,13 +121,16 @@ def init_sandbox_components() -> tuple:
                 _ensure_ok = True
                 break
             except SchemaError as e:
+                # schema 冲突——不可重试，fail-fast
                 log.error(f"SCHEMA ERROR (fail-fast): {e}")
                 raise
             except TransientError as e:
+                # DB 临时不可用——重试
                 log.warning(f"DB transient error (attempt {_attempt+1}/3): {e}")
                 if _attempt < 2:
                     _time.sleep(1)
         if not _ensure_ok:
+            # 重试 3 次仍失败——安全降级（deny-all）
             _state.mark_degraded("DB unavailable after 3 retries")
 
         import src.domains.runtime.agents.sandbox as _sb
@@ -132,6 +140,7 @@ def init_sandbox_components() -> tuple:
         from src.domains.runtime.agents.sandbox.alert import AlertEngine
         from src.domains.runtime.agents.sandbox.config_sync import get_config_sync
 
+        # P0: 审计日志路径——从 ConfigSync 读（审计路径强约束）
         _cs = get_config_sync()
         _audit_path = _resolve_audit_path(
             _cs.get("audit_path"), "/var/log/grape/sandbox-audit.jsonl")
@@ -164,6 +173,7 @@ def init_sandbox_components() -> tuple:
             log.warning(
                 "policy running in Null mode — no injection detection, no command guard")
 
+        # executor 持有同一审计实例
         import src.domains.runtime.agents.executor as _exec
         _exec._audit = _sandbox_audit
 
@@ -172,5 +182,7 @@ def init_sandbox_components() -> tuple:
 
     except Exception as e:
         log.error(f"sandbox/policy init failed (fail-closed): {e}")
+        # P0-11 修复：初始化失败时不标记 _initialized=True（was True → fail-open）
+        # 系统在无审计/无沙箱/无策略下不应继续运行
         _initialized = False
         raise

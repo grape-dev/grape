@@ -72,6 +72,9 @@ class LibseccompProgram:
                 if num >= 0:
                     lib.seccomp_rule_add(ctx, SCMP_ACT_ERRNO_EPERM, num, 0)
 
+            # TIOCSTI P1 跳过——需要 arg 条件过滤，P2 补
+            # P2: lib.seccomp_rule_add(ctx, SCMP_ACT_ERRNO_EPERM, ioctl_num, 1,
+            #   SCMP_A0(SCMP_CMP_EQ, 0x5412))
 
             memfd = os.memfd_create("seccomp-bpf", os.MFD_CLOEXEC)
             if memfd < 0:
@@ -154,6 +157,9 @@ class BPFSocketFilter:
         import struct
 
         filters = [
+            # 1: jeq #198 (socket), jt=1, jf=0
+            # 4: jeq #2 (AF_INET), jt=2, jf=0
+            # 5: jeq #10 (AF_INET6), jt=1, jf=0
             struct.pack('<HBBI', 0x20, 0, 0, 0),
             struct.pack('<HBBI', 0x15, 1, 0, self._NR_SOCKET),
             struct.pack('<HBBI', 0x06, 0, 0, self._SECCOMP_RET_ALLOW),
@@ -166,6 +172,7 @@ class BPFSocketFilter:
 
         prog = b''.join(filters)
 
+        # bwrap --seccomp 期望：raw BPF filter 数组（8 的倍数）
         try:
             memfd = os.memfd_create("seccomp-bpf-socket", os.MFD_CLOEXEC)
             os.write(memfd, prog)

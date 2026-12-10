@@ -7,6 +7,9 @@ from src.kernel.config import log
 
 QA_DISPATCH_FAILURE_CODE = "QA_DISPATCH_FAILED"
 
+# B2 五源登记（本项目记录）：3 次退避覆盖一次引擎短离线/入队抖动窗口又避免持续
+# 故障时长时间 failed↔resume 抖动；60s/300s 与 #496 pr_merged_sre_retry.py:31-35 同口径。
+# 出处 + rationale 见 docs/issue-5304/plan.md §数值登记。
 _DEFAULT_ATTEMPTS = 3
 _DEFAULT_BASE_DELAY = 60
 _MAX_DELAY = 300
@@ -53,6 +56,9 @@ def _notify(repo_key: str, issue_id: str, body: str) -> bool:
         if not token or not repo:
             log.info(f"qa dispatch recovery: no token/repo for {repo_key}, skip notify")
             return False
+        # 告警文案自带 "[Coding Agent] " 前缀，不能走 _post_result_to_issue：
+        # 后者把以 "[" 开头的文本当 JSON 丢弃，且命中既有 agent 评论时按方案 B 跳过。
+        # 直投卡驱动评论并以其真实返回值回填 alerted。
         return bool(post_issue_comment_ledgered(
             repo, num, body, token, repo_key=repo_key))
     except Exception as e:
@@ -72,6 +78,10 @@ def _mark_failed(task: dict) -> bool:
         )
         if mark_issue_failed_if_no_active_nodes(repo_key, issue_id, 0):
             return True
+        # Issue #5304 复审：派发失败主路径中 _fail_event 会先把 issue.status 置
+        # failed，此时条件 UPDATE（仅 active/processing）返回 False；若需求正是
+        # failed 且无在跑节点，应视为「已因本次失败置 failed 且可恢复」，继续挂
+        # 重试链+可见告警，而不是早退绕过 AC1。
         return bool(issue_is_failed_without_active_nodes(repo_key, issue_id))
     except Exception as e:
         log.warning(f"qa dispatch recovery: mark failed error {repo_key}/{issue_id}: {e}")
@@ -109,6 +119,8 @@ def _is_still_failed(task: dict) -> bool:
                 (repo_key, num)).fetchone()
         return bool(row and str(row[0] or "") == "failed")
     except Exception as e:
+        # DB 不可读时不能当作「已恢复」而静默停止重试；保留重试链（返回 True），
+        # 由后续尝试继续判定，避免误导出的 failed=False 结束整条链。
         log.warning(f"qa dispatch recovery: _is_still_failed db error "
                     f"{repo_key}/{issue_id}: {e}")
         return True
@@ -129,6 +141,7 @@ def _run_attempt(task: dict, result_text: str, attempt: int, attempts: int,
                  delay: int | None = None) -> None:
     repo_key = task.get("repo_key") or ""
     issue_id = task.get("issue_id") or ""
+    # 用户已 resume / 其它路径已收口 → 不再自动重试
     if not _is_still_failed(task):
         log.info(f"qa dispatch recovery: issue={issue_id} no longer failed, stop retry")
         _release(repo_key, issue_id)
@@ -148,6 +161,7 @@ def _run_attempt(task: dict, result_text: str, attempt: int, attempts: int,
                  f"seq={adv.get('seq')}")
         _release(repo_key, issue_id)
         return
+    # 仍未派发成功 → 保持/重新落 failed，并按尝试次数续排或耗尽告警
     _mark_failed(task)
     if attempt >= attempts:
         _release(repo_key, issue_id)
@@ -169,10 +183,16 @@ def handle_qa_dispatch_failure(task: dict, reason: str, next_role: str = "qa",
         return out
     out["failed"] = _mark_failed(task)
     if not out["failed"]:
+        # 落 failed 失败（无 issue 行 / 仍有在跑节点 / 已是终态 / DB 异常）：
+        # 挂链后的首次 timer 会因 _is_still_failed=False 静默停止，且在途/终态单
+        # 本就不该告警+重试。此处不再告警/挂链，避免「假装已安排重试」的静默。
         log.info(f"qa dispatch recovery: issue={issue_id} not marked failed, "
                  f"skip alert+retry (reason={reason})")
         return out
     attempts = _cfg_attempts()
+    # 幂等：同一 (repo, issue) 已有在途重试链时不得再挂第二条（否则重复调用会
+    # 叠加多轮 timer，并因 idem 命中负 seq 伪报「重试耗尽」）。查重与加入在同一
+    # 锁内完成，避免并发首次失败各挂一条链。
     with _sched_lock:
         _key = (repo_key, issue_id)
         if _key in _scheduled:

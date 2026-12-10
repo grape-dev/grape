@@ -6,7 +6,12 @@ from src.kernel.config import log
 
 TABLE = "events"
 COLUMN = "payload"
+#: 目标/更宽类型：已是二者之一即视为收敛（longtext 比 mediumtext 更宽，无需收窄）。
 TARGET_TYPES = ("mediumtext", "longtext")
+#: 注册迁移版本号（与 src/api/db_setup.py 的 register_migration 字面量一致）。
+#: 原为 202611250001，与同批三条迁移撞号（PR #2157 门禁复审 Critical：台账按
+#: version 判「已执行」，同号后登记者永久跳过）→ renumber 到 202611250003；
+#: 001 保留给 events-cascade-compensation-columns。
 MIGRATION_VERSION = "202611250003"
 MIGRATION_NAME = "issue4339-events-payload-mediumtext"
 
@@ -36,6 +41,7 @@ def migrate_events_payload_mediumtext(conn=None) -> dict:
     stats = {"backend": "sqlite" if not ds._mysql_backend() else "mysql",
              "before": "", "after": "", "altered": False}
     if stats["backend"] == "sqlite":
+        # SQLite 无列长语义：口径由 schema_ddl 保证，存量库无需 DDL。
         log.info(f"[Issue #4339] SQLite: {TABLE}.{COLUMN} 无长度上限，跳过列类型收敛")
         return stats
 
@@ -68,6 +74,7 @@ def migrate_events_payload_mediumtext(conn=None) -> dict:
                 f"[Issue #4339] {ALTER_EVENTS__EVENTS_PAYLOAD_MEDIUMTEXT} "
                 "被 cleanup 门槛拦截（meta.min_code_version 落后）→ 迁移不盖章，下版本重试")
 
+        # 复检：DDL 没报错不等于生效（_destructive_ddl 对非 MDL 异常 fail-open）。
         after = _current_type(cursor)
         stats["after"] = after
         if after not in TARGET_TYPES:

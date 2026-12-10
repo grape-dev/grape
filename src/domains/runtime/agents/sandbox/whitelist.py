@@ -40,6 +40,7 @@ def match_path_prefix(path: str, prefix: str) -> bool:
     return norm_path.startswith(norm_prefix + '/')
 
 
+# ===== domain 匹配（复用 P1 match_domain 语义） =====
 
 def match_domain(host: str, pattern: str) -> bool:
     host = host.lower()
@@ -84,6 +85,7 @@ def match_whitelist(
     return False, "no_match"
 
 
+# ===== 规则编译 + 缓存 =====
 
 def compile_rules(raw_rules: list[WhitelistRule]) -> list[CompiledRule]:
     compiled: list[CompiledRule] = []
@@ -138,6 +140,8 @@ class RuleCache:
         return compiled
 
 
+# 全局实例——main.py 构造后注入 app.state。
+# 向后兼容：模块级函数保留，内部委托全局 _rule_cache。
 _rule_cache = RuleCache()
 
 

@@ -1,6 +1,7 @@
 
 import logging
 
+# 单条归因文案截断上限（与 agent_tasks.errors 既有 500 字符截断口径对齐）
 ATTRIB_TEXT_MAX = 500
 
 _log = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ def build_failure_payload(errors, exit_code=None, stderr=None, limit: int = 3,
         payload["_structured"] = True
     if parts and not payload.get("summary"):
         payload["summary"] = parts[0]
+        # 从原始报错派生的摘要不是「拟改内容」，用户侧省略，仅日志侧保留。
         payload["_summary_from_error"] = True
     message = "；".join(parts[:limit])
     if exit_code is not None:
@@ -92,6 +94,8 @@ def failure_summary(errors, exit_code=None, limit: int = 3,
         from src.domains.runtime.agents import failure_phrasing as _fp
         if _fp.is_new_phrasing_scope(scope):
             if _is_structured_payload(payload):
+                # 真正显式结构化失败（含 tool/path/code/reason）：未归类也走通用兜底
+                # （对象/原因/重试或仅输出建议）。
                 _pair = _fp.render_pair(dict(payload), scope=scope)
                 _log.debug("failure phrasing log=%s", _pair["log"])
                 return _pair["user"]

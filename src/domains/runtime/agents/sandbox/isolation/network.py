@@ -55,6 +55,8 @@ _NO_PROXY_VALUES = "127.0.0.1,localhost,::1"
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
+# ===== 拒绝列表分级（skill egress Phase 1+2）=====
+# 绝对拒绝——永不可覆盖
 
 _ABSOLUTE_DENIED = [
     ipaddress.ip_network("127.0.0.0/8"),
@@ -66,6 +68,8 @@ _ABSOLUTE_DENIED = [
     ipaddress.ip_network("255.255.255.255/32"),
 ]
 
+# 默认拒绝——Phase 1+2 无管理员例外，命中即拒绝
+# Phase 3: 查询 admin_exceptions (scope/ttl/审批记录)
 _DEFAULT_DENIED = [
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -84,6 +88,7 @@ _SENSITIVE_QUERY = re.compile(
     re.IGNORECASE,
 )
 
+# SNI 窥探上限
 _MAX_CLIENTHELLO_SIZE = 16384
 
 _MAX_STATUS_LINE = 1024
@@ -193,6 +198,7 @@ def sanitize_path(path: str) -> str:
 def _extract_sni(client_socket: socket.socket) -> tuple[str | None, bytes]:
     try:
         buf = b""
+        # 1. 读 TLS record header（5 bytes: type=0x16, version 2B, length 2B）
         while len(buf) < 5:
             chunk = client_socket.recv(5 - len(buf))
             if not chunk:
@@ -264,6 +270,7 @@ def _extract_sni(client_socket: socket.socket) -> tuple[str | None, bytes]:
         ext_total = struct.unpack("!H", hello[offset:offset + 2])[0]
         offset += 2
 
+        # 遍历 extensions 找 SNI (type=0x0000)
         ext_end = offset + ext_total
         while offset + 4 <= ext_end and offset + 4 <= len(hello):
             ext_type = struct.unpack("!H", hello[offset:offset + 2])[0]
@@ -299,6 +306,7 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
     _whitelist: list[str] = []
     _audit_log = None
     _leaked_tokens: list[tuple[str, str]] = []
+    # local_gateway 端口级白名单——仅声明的端口允许访问 127.0.0.1
     _local_gateway_ports: set[int] = set()
     _egress_policy: Any = None
     _rate_limiter: Any = None
@@ -324,6 +332,7 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
             return
 
         try:
+            # P0-8 修复：用 DNS 校验时解析的 IP 连接，避免 TOCTOU 重绑定
             _connect_host = decision.get("resolved_ip", host)
             upstream = socket.create_connection((_connect_host, port), timeout=_CONNECT_TIMEOUT)
             upstream.settimeout(None)
@@ -335,6 +344,8 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
 
         self.connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
 
+        # SNI 校验——读 ClientHello，提取 SNI，校验与 CONNECT host 一致
+        # 只对 skill egress 来源的请求做（admin 白名单来源已信任，跳过 SNI 校验）
         sni_buffered = b""
         if decision.get("source", "").startswith("skill"):
             sni, sni_buffered = _extract_sni(self.connection)
@@ -349,6 +360,7 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
                     self.close_connection = True
                     return
             else:
+                # SNI 不可见（ECH / 非 TLS / 分片超限）→ fail-closed
                 upstream.close()
                 sni_decision = {"allowed": False,
                                 "reason": "SNI not visible (ECH or non-TLS or fragmented)",
@@ -387,6 +399,7 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
             return
 
         try:
+            # P0-8 修复：用 DNS 校验时解析的 IP 连接，避免 TOCTOU 重绑定
             _connect_host = decision.get("resolved_ip", host)
             upstream = socket.create_connection((_connect_host, port or 80), timeout=_CONNECT_TIMEOUT)
         except Exception as e:
@@ -411,8 +424,10 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
         header_lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
         upstream.sendall((req_line + header_lines + "\r\n").encode())
 
+        # 转发 body（max_body 流式计数——仅 skill egress 来源做）
         rule = decision.get("rule")
         if rule:
+            # skill egress 来源——做 max_body 校验
             cl = int(self.headers.get("Content-Length", 0))
             if cl > 0:
                 max_body = rule.max_body
@@ -434,6 +449,7 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
                     upstream.sendall(chunk)
                     remaining -= len(chunk)
         else:
+            # admin 白名单来源——BUG-16 修复：加 max_body 校验（10MB 上限）
             _ADMIN_MAX_BODY = 10 * 1024 * 1024
             cl = int(self.headers.get("Content-Length", 0))
             if cl > _ADMIN_MAX_BODY:
@@ -445,6 +461,8 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
             if cl > 0:
                 upstream.sendall(self.rfile.read(cl))
 
+        # 转发响应
+        # redirect 校验——仅 skill egress 来源且 redirect=none 时做
         if rule and rule.redirect == "none":
             status_code, buffered = self._read_status_line(upstream)
             if status_code == -1:
@@ -467,6 +485,7 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
                 self.connection.sendall(buffered)
             self._tunnel(upstream, self.connection)
         else:
+            # redirect 允许或 admin 来源——直接 _tunnel 字节流（现有行为不变）
             self._tunnel(upstream, self.connection)
 
         self._audit(method, host, path,
@@ -594,12 +613,16 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
         if not matched:
             return {"allowed": False, "reason": "not in admin whitelist"}
 
+        # 判断来源——用于审计细分
+        # grape host
         server_url = os.environ.get("GRAPE_SERVER_URL", "") or os.environ.get("RUNTIME_SERVER_URL", "")
         if server_url:
             _grape_host = urlparse(server_url).hostname or ""
             if _grape_host and match_domain(host, _grape_host):
                 source = "admin:grape"
 
+        # 引擎 LLM API 域名——在 NetworkProxy.start() 合并到 whitelist 时不标记来源
+        # 这里简化：非 grape 的管理员白名单域名标 admin:engine
         if source == "admin:db" and not _is_loopback_host(host):
             source = "admin:engine"
 
@@ -710,6 +733,7 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
                         "latency_ms": int((time.monotonic() - start) * 1000),
                         "destination_port": self._parse_target(self.path)[1] if method == "CONNECT"
                             else (self._parse_target_from_headers()[1] or 80),
+                        # skill egress Phase 1+2 审计增强
                         "source": decision.get("source", ""),
                         "skill_id": decision.get("skill_id", "unknown"),
                         "skill_digest": decision.get("skill_digest", ""),
@@ -717,6 +741,7 @@ class _WhitelistProxyHandler(http.server.BaseHTTPRequestHandler):
                     },
                 ))
             except Exception:
+                # Phase 3 fail-closed：审计写入失败 → 断连
                 log.error(
                     f"audit write failed for task={self._task_id_inst}, "
                     f"closing connection (fail-closed)")
@@ -853,6 +878,9 @@ class _WhitelistCache:
         except Exception as e:
             log.warning(f"WhitelistCache load failed: {e}")
             if not self._loaded:
+                # BUG-14 修复：加载失败时标记 _load_error，但仍设 _loaded=True 防止重试风暴
+                # 调用方（NetworkProxy.start）检查 _load_error 并 fail-closed 报错
+                # 原代码设 _loaded=True 空白名单但无 _load_error 标记，调用方无法区分"空白名单"和"加载失败"
                 self._domains = set()
                 self._load_error = True
                 self._loaded = True
@@ -880,6 +908,7 @@ class NetworkProxy:
 
         self._task_id = task_id
         import hashlib
+        # task_id 为空时用 uuid 兜底——不用 "default"（会污染审计/告警聚合）
         if not task_id:
             import uuid as _uuid
             task_id = f"__untracked__:{_uuid.uuid4().hex[:8]}"
@@ -906,6 +935,8 @@ class NetworkProxy:
                 domain = domain.strip()
                 if domain and domain not in wl:
                     wl.append(domain)
+        # DB grape_t_engine_sandbox_whitelist 表的官方域名从内存缓存读（异步加载 + 线程锁）
+        # 避免每次 start() 都同步查 DB
         _wl_cache = _WhitelistCache.get()
         for domain in _wl_cache.load():
             if domain not in wl:
@@ -919,6 +950,7 @@ class NetworkProxy:
                 f"skill_id={self._egress_policy.skill_id} "
                 f"rules={len(self._egress_policy.rules)} "
                 f"digest={self._egress_policy.skill_digest}")
+        # feature flag 状态写审计
         egress_enabled = bool(os.environ.get("SANDBOX_EGRESS_ENABLED"))
         if self._audit_log:
             try:
@@ -937,6 +969,8 @@ class NetworkProxy:
             except Exception:
                 pass
 
+        # 创建 per-instance handler 子类
+        # local_gateway 端口级白名单——只允许声明的端口访问回环地址
         _gw_ports: set[int] = set()
         if self._local_gateway:
             try:

@@ -24,6 +24,7 @@ class _AlertConstants:
     EXTERNAL_METHODS = {"POST", "PUT"}
     INTERNAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
     R1_WINDOW_SECONDS = 60
+    # R1 只认"先读后发"——反序不告警
 
     HIGH_FREQ_THRESHOLD = 20
     HIGH_FREQ_WINDOW_SECONDS = 60
@@ -32,6 +33,7 @@ class _AlertConstants:
     PORT_WHITELIST = {80, 443, 8080, 8443, 3000, 5000}
     PORT_CHECK_EXCLUDE_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
+    # ===== R5 配置漂移——P1 默认关闭 =====
     CONFIG_DRIFT_ENABLED = False
 
     CMD_PREFIX_STRIP = {"sudo", "env", "timeout", "nohup", "exec"}
@@ -58,6 +60,7 @@ class _AlertConstants:
     MEDIUM_PATTERNS = [r'rollback', r'git\s+revert']
     LOW_PATTERNS = [r'close.*issue', r'git\s+merge.*--no-ff']
 
+    # ===== get_events_by_task 上限 =====
     MAX_EVENTS_SCAN = 100_000
 
 
@@ -170,6 +173,7 @@ def _is_command_guard_event(evt: dict) -> bool:
     check = detail.get("check", "")
     if check:
         return check == "command_guard"
+    # 无 check 字段：如果是 command_guard kind 或无明确来源，宽松接受
     return evt.get("kind") == "command_guard" or not detail.get("score")
 
 
@@ -213,6 +217,7 @@ def _rule_r1_data_exfiltration(task_id: str, events: list[dict]) -> list[Alert]:
     if not external_requests:
         return alerts
 
+    # 关联：先读后发，60s 窗口
     seen_fingerprints: set[str] = set()
     for read_evt in sensitive_reads:
         read_ts = _parse_ts(read_evt.get("ts", ""))
@@ -256,6 +261,7 @@ def _rule_r2_high_frequency(task_id: str, events: list[dict]) -> list[Alert]:
         if len(evts) < _AlertConstants.HIGH_FREQ_THRESHOLD:
             continue
         evts.sort(key=lambda e: e.get("ts", ""))
+        # 滑动窗口
         window = _AlertConstants.HIGH_FREQ_WINDOW_SECONDS
         threshold = _AlertConstants.HIGH_FREQ_THRESHOLD
         max_count = 0
@@ -350,6 +356,8 @@ def _rule_r5_config_drift(task_id: str, events: list[dict]) -> list[Alert]:
     if not _AlertConstants.CONFIG_DRIFT_ENABLED:
         return []
     alerts: list[Alert] = []
+    # P2 实现：检查白名单允许 + 预检未拦截 curl 的组合
+    # P1 空实现
     return alerts
 
 
@@ -369,6 +377,7 @@ def _rule_r6_critical_operation(task_id: str, events: list[dict]) -> list[Alert]
         normalized = _normalize_command(reason)
 
         matched_pattern = None
+        # 先检查 rm -rf / 变体（词元级判断）
         if _check_rm_rf_root(normalized):
             matched_pattern = "rm_rf_root"
         if not matched_pattern:
@@ -505,6 +514,7 @@ class AlertEngine:
 
         all_alerts: list[Alert] = []
 
+        # 先执行 R6/R7/R8（高风险分级）
         r6_alerts = _rule_r6_critical_operation(task_id, events)
         r7_alerts = _rule_r7_high_risk_operation(task_id, events)
         r8_alerts = _rule_r8_medium_risk_operation(task_id, events)
@@ -522,6 +532,7 @@ class AlertEngine:
                 continue
             all_alerts.extend(rule_fn(task_id, events))
 
+        # 按 fingerprint 去重，保留最高 severity
         return _deduplicate_alerts(all_alerts)
 
 

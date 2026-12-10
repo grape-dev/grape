@@ -11,6 +11,7 @@ def agent_task_columns() -> set:
                 db.cursor().execute("PRAGMA table_info('agent_tasks')").fetchall()}
     except Exception:
         try:
+            # MySQL 等无 PRAGMA：借 service 的 _table_columns（进程内缓存）。
             from src.domains.runtime.engine.service import _table_columns
             return _table_columns("agent_tasks")
         except Exception:

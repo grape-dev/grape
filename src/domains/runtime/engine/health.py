@@ -3,12 +3,20 @@ from datetime import datetime, timedelta, timezone
 
 _STALE_SECONDS = int(os.environ.get("RUNTIME_STALE_SECONDS", "100"))
 
+# probe_status 判定为「探活硬失败」的唯一口径（Issue #5126）。
+# 与认领侧 service._has_verified_executor / _claim_reject_reason 对齐：
+# worker 实际上报 ``fail``（不是 ``failed``）；``spawn_failed``/``model_unreachable``
+# 同为探活硬失败。``degraded`` 是「可认领但降权」的软失败，不在此列。
 PROBE_FAILURE_STATUSES = frozenset(
     {"fail", "failed", "spawn_failed", "model_unreachable"})
 
 
 def apply_runtime_state(c, runtime_id: int, status: str, last_seen_at: str) -> None:
     _now = datetime.now(timezone.utc).timestamp()
+    # Issue #1496 返工（2026-11-08）：本机直连（credential_id=0）的派生 health 必须走
+    # Issue #592 口径 derive_local_runtime_health(installed, healthy)，不能用远端心跳
+    # 口径 derive_runtime_health(status, last_seen)——本机引擎只由 10min 探活刷新
+    # last_seen_at，套远端 100s 新鲜度会把健康的本机引擎刷成 recently_lost。
     _derived = None
     try:
         c.execute("SELECT credential_id, installed, healthy FROM agent_runtimes WHERE id=?",
@@ -26,6 +34,9 @@ def apply_runtime_state(c, runtime_id: int, status: str, last_seen_at: str) -> N
             "UPDATE agent_runtimes SET status=?, last_seen_at=?, health=? WHERE id=?",
             (status, last_seen_at, _derived, runtime_id))
     except Exception:
+        # 库无遗留 health 列（当前 DDL 口径）→ 只写 status+last_seen_at 主语义。
+        # 注意：异常可能发生在列缺失之外的场景（表锁等），此时第二条 UPDATE 同样
+        # 会失败并由调用方的事务回滚兜底，不会出现半写状态。
         c.execute(
             "UPDATE agent_runtimes SET status=?, last_seen_at=? WHERE id=?",
             (status, last_seen_at, runtime_id))
@@ -37,6 +48,9 @@ def parse_dt(s: str) -> float | None:
     try:
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
+            # 无时区值语义与存储层归一口径一致（Issue #512）：
+            # mysql=naive 视为 CST(+08:00) 本地墙钟 → 转 UTC（防 MySQL 直连链路历史
+            # CST 值按 UTC 解析被误判为"未来时间"）；sqlite=naive 视为 UTC（行为不变）
             from src.api.time_utils import _db_backend
             if _db_backend() == "mysql":
                 dt = dt.replace(tzinfo=timezone(timedelta(hours=8), "CST"))

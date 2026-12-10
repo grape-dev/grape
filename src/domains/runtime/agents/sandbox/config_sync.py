@@ -6,6 +6,7 @@ import time
 
 from src.kernel.config import log
 
+# 安全默认值——fail-closed
 _SECURITY_DEFAULTS = {
     "agent_sandbox": "on",
     "sandbox_mode": "required",
@@ -15,10 +16,15 @@ _SECURITY_DEFAULTS = {
 
 _MODE_RANK = {"required": 3, "preferred": 2, "disabled": 1}
 
+# 审计路径允许的根目录——当前只做反向禁止（_FORBIDDEN_PATHS），正向校验留给 bootstrap.py 可写性检查
 _AUDIT_ROOTS = ["/var/log/grape/", os.path.expanduser("~/.grape/logs/"), "/tmp/grape-audit/"]
 
+# 审计路径禁止的子路径
+# /root/ 不整体禁止——root 用户的 ~/.grape/logs/ 审计路径需要放行。
+# 改为禁止 /root/ 下的敏感子目录（.ssh / .gnupg）。
 _FORBIDDEN_PATHS = ["/etc/", "/proc/", "/sys/", "/dev/", "/root/.ssh/", "/root/.gnupg/", "/boot/"]
 
+# TTL——远程不可达后保持上次已知良好的时间（秒）
 _TTL = 60.0
 
 
@@ -31,6 +37,7 @@ class ConfigSync:
         self._last_good_ts = time.time()
         self._remote_fail = False
         self._snapshot: dict = dict(_SECURITY_DEFAULTS)
+        # 本地 env 显式设 off → 紧急关闭（主服务不调 apply_remote 时生效）
         _local_sb = os.environ.get("GRAPE_AGENT_SANDBOX", "").lower()
         if _local_sb in ("0", "false", "off", "no"):
             self._snapshot["agent_sandbox"] = "off"
@@ -54,6 +61,7 @@ class ConfigSync:
             new_snapshot["extra_whitelist"] = self._merge_whitelist(config)
             new_snapshot["engine_overrides"] = self._merge_engine_overrides(config)
 
+            # 2. 审计路径——根目录锁定 + 路径校验
             audit_path = self._resolve_audit_path(
                 config.get("audit_path", ""), "GRAPE_SANDBOX_AUDIT_PATH",
                 "/var/log/grape/sandbox-audit.jsonl")
@@ -82,6 +90,7 @@ class ConfigSync:
     def _merge_agent_sandbox(self, remote: dict) -> str:
         remote_val = str(remote.get("agent_sandbox", "on")).lower()
         local_val = os.environ.get("GRAPE_AGENT_SANDBOX", "").lower()
+        # 本地显式设 off → 紧急关闭（最高优先级，覆盖远程）
         if local_val in ("0", "false", "off", "no"):
             return "off"
         remote_on = remote_val in ("1", "true", "on", "yes")
@@ -132,6 +141,7 @@ class ConfigSync:
 
     def get_engine_sandbox(self, engine_type: str) -> str:
         with self._lock:
+            # TTL 过期 → 返回 _SECURITY_DEFAULTS（engine_overrides={}）
             if self._remote_fail and (time.time() - self._last_good_ts > _TTL):
                 _defaults = _SECURITY_DEFAULTS
                 overrides = _defaults.get("engine_overrides", {})
@@ -146,7 +156,9 @@ class ConfigSync:
 
     def get(self, key: str) -> str:
         with self._lock:
+            # 检查 TTL——远程不可达超时
             if self._remote_fail and (time.time() - self._last_good_ts > _TTL):
+                # 过期——返回安全默认
                 return _SECURITY_DEFAULTS.get(key, "")
             return self._snapshot.get(key, _SECURITY_DEFAULTS.get(key, ""))
 
@@ -171,6 +183,7 @@ class ConfigSync:
             self._remote_fail = False
 
 
+# 模块级单例
 _default = ConfigSync()
 
 

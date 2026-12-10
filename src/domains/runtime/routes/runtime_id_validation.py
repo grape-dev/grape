@@ -24,6 +24,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
+# 规范正整数形态（与服务端/worker 同口径：`0`、前导零、负数、小数、非数字一律非法）
 _VALID_RUNTIME_ID_RE = re.compile(r"^[1-9][0-9]*$")
 
 INVALID_RUNTIME_ID = "invalid runtime_id"

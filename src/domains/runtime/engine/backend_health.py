@@ -20,16 +20,24 @@ from src.domains.runtime.engine.backend_capability import (
 CIRCUIT_COOLDOWN_SECONDS = max(1, int(os.environ.get("RUNTIME_BACKEND_CIRCUIT_SECONDS", "300")))
 CIRCUIT_COOLDOWN_MAX_SECONDS = max(
     CIRCUIT_COOLDOWN_SECONDS, int(os.environ.get("RUNTIME_BACKEND_CIRCUIT_MAX_SECONDS", "3600")))
+# QA 复审 R1（Issue #3928）：degraded（命令在但探活/spawn 失败）同样必须开一次短冷却，
+# 冷却结束走半开试探——否则单次瞬时探活失败就会让引擎拒领到下一次 ok 探活（600s），
+# 相对 #1982「连续 2 次 fail 才 healthy=0」是可用性回归。
 DEGRADED_COOLDOWN_SECONDS = max(
     1, int(os.environ.get("RUNTIME_BACKEND_DEGRADED_SECONDS", "120")))
 DEGRADED_COOLDOWN_MAX_SECONDS = max(
     DEGRADED_COOLDOWN_SECONDS,
     int(os.environ.get("RUNTIME_BACKEND_DEGRADED_MAX_SECONDS", "600")))
+# Issue #6132：磁盘/容量类失败（ENOSPC/EDQUOT/EIO）的独立冷却时长。一次容量失败
+# 即熔断失败 runtime（认领排除），避免同机继续吞任务；容量恢复通常靠运维清理，
+# 因此默认窗口比普通后端熔断（300s）略长，仍可被后续探活/成功上报提前恢复。
 CAPACITY_COOLDOWN_SECONDS = max(
     1, int(os.environ.get("RUNTIME_BACKEND_CAPACITY_SECONDS", "600")))
 CAPACITY_COOLDOWN_MAX_SECONDS = max(
     CAPACITY_COOLDOWN_SECONDS,
     int(os.environ.get("RUNTIME_BACKEND_CAPACITY_MAX_SECONDS", "3600")))
+#: 容量类失败原因前缀：调用方（service.fail_task）经既有 note_backend_failure 入口
+#: 打标记，不改签名；此处据此选独立冷却时长。
 CAPACITY_REASON_PREFIX = "capacity:"
 
 
@@ -61,6 +69,7 @@ def _runtime_row(c, runtime_id: int):
             "circuit_open_until, circuit_fail_count, circuit_half_open, healthy "
             "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
     except Exception:
+        # 存量库尚未迁移（缺列）→ 不阻断主链路（fail-open，旧行为）
         return None
 
 
@@ -107,6 +116,8 @@ def observe_capability(c, runtime_id: int, status: str, reason: str = "",
                 _audit(c, runtime_id, name, "backend_recovered",
                        {"prev_status": prev_status})
         elif status == STATUS_UNAVAILABLE:
+            # 缺 CLI：立即摘除认领资格并熔断。首次进入或冷却已过期才开新冷却，
+            # 后续同状态心跳只刷新原因，不重复计数/告警。
             _now = datetime.now(timezone.utc)
             _until_ts = _ts(until) if until else None
             need_open = (prev_status not in BLOCKING_STATUSES) or (not until) \
@@ -131,6 +142,12 @@ def observe_capability(c, runtime_id: int, status: str, reason: str = "",
                     "backend_checked_at=?, healthy=0 WHERE id=?",
                     (status, reason, checked_at, runtime_id))
         elif status == STATUS_DEGRADED:
+            # 命令在但探活/spawn 失败：摘除认领资格（backend_status 闸门），但**不改写
+            # healthy** —— 保留 #1982 的 spawn_failed 独立计数/阈值语义（偶发资源紧张
+            # 不立即摘除，持续失败由既有阈值降级）。
+            # QA 复审 R1：同时开一次短冷却（120s 起、封顶 600s），冷却结束放行一次半开
+            # 试探；探活 ok / 任务真实执行成功即恢复。这样偶发失败最多让引擎停领一个
+            # 短窗口，不会一直等到 600s 后的下一次 ok 探活（可用性回归）。
             _now = datetime.now(timezone.utc)
             _until_ts = _ts(until) if until else None
             _active = _until_ts is not None and _until_ts > _now.timestamp()
@@ -151,6 +168,8 @@ def observe_capability(c, runtime_id: int, status: str, reason: str = "",
                        {"reason": str(reason)[:500], "strikes": _strikes,
                         "cooldown_seconds": _cooldown, "circuit_open_until": _until})
             else:
+                # 已有冷却窗口在飞：只刷新原因，不重复计数/告警，也不缩短窗口
+                #（spawn 失败开的 unavailable 熔断不得被一次 degraded 观测降级为更短窗口）
                 _write_status = prev_status if prev_status in BLOCKING_STATUSES else status
                 c.execute(
                     "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, "
@@ -174,6 +193,7 @@ def _open_circuit_in_tx(c, runtime_id: int, reason: str = "") -> dict:
         return {}
     name, _prev_status, _prev_reason, _prev_checked, _until, fail_count, _half, _healthy = row
     fail_count = int(fail_count or 0) + 1
+    # Issue #6132：容量类失败用独立冷却时长（仍是同一熔断/认领排除入口）。
     cooldown = (_capacity_cooldown_seconds(fail_count) if is_capacity_reason(reason)
                 else _cooldown_seconds(fail_count))
     until = (datetime.now(timezone.utc) + timedelta(seconds=cooldown)).isoformat()
@@ -250,6 +270,8 @@ def claim_allowed(runtime_id: int, now: float | None = None, cursor=None) -> boo
     _name, status, _reason, _checked, until, _fail_count, half, _healthy = row
     if not claim_eligible(status, until, half, _now):
         return False
+    # Issue #4346：session 通道闸门（session/new 熔断 / provider 缺失）与 backend
+    # 熔断同尺——派发选中与认领必须一致，否则会「选中即被拒」空转到 stale 判死。
     try:
         from src.domains.runtime.engine import session_guard as _sg
         return _sg.session_claim_allowed(runtime_id, now=_now, cursor=cursor)
@@ -271,6 +293,7 @@ def note_claim_started(c, runtime_id: int) -> None:
         c.execute("UPDATE agent_runtimes SET circuit_half_open=1 WHERE id=?", (runtime_id,))
         log.info(f"ENGINE_BACKEND_HALF_OPEN: runtime_id={runtime_id} engine={name} "
                  f"reason={str(reason or '')[:200]}")
+    # Issue #4346：session 通道半开占位（与 backend 半开相互独立）
     try:
         from src.domains.runtime.engine import session_guard as _sg
         _sg.note_session_probe_started(c, runtime_id)
@@ -289,6 +312,7 @@ def note_claim_outcome(c, runtime_id: int, backend_failed: bool = False,
     name, status, _reason, _checked, until, fail_count, _half, _healthy = row
     status = (status or "").strip().lower()
     if not executed:
+        # 未取得真实执行证据：不释放，复位半开并沿用短冷却，避免「探活前无限卡半开」
         if status in BLOCKING_STATUSES or until:
             _cooldown = _degraded_cooldown_seconds(int(fail_count or 1))
             _until = (datetime.now(timezone.utc)

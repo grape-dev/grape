@@ -15,6 +15,7 @@ def task_messages_cleanup_enabled() -> bool:
     return str(os.environ.get("GRAPE_TASK_MESSAGES_CLEANUP_ENABLED", "0")).strip().lower() in (
         "1", "true", "yes", "on")
 
+# Issue #463 P0：completed 任务需置空的大字段全集（prompt NOT NULL → 置空串，其余置 NULL）
 _AGENT_TASKS_CLEANUP_FIELDS = (
     "prompt", "result_text", "skill_files",
     "project_info_files", "project_info_meta", "knowledge_files",
@@ -33,6 +34,9 @@ def _time_expr(days: int) -> str:
 
 def cleanup_old_agent_tasks_fields() -> int:
     try:
+        # agent_tasks / task_messages 都是 runtime 域的表：mgmt 进程的定时器也会
+        # 调本模块（§6.2 A 部分清 task_messages），三库拓扑下必须走 owner 域连接，
+        # 否则进程主库没有这些表 → 1146。（db_pair 单库拓扑回落进程库，行为不变）
         db, db_lock = _db_pair("runtime")
         time_expr = _time_expr(_AGENT_TASKS_RETENTION_DAYS)
         dirty_cond = " OR ".join(
@@ -130,6 +134,10 @@ def cleanup_old_task_messages() -> int:
                         f"DELETE FROM task_messages WHERE created_at < {time_expr} LIMIT {_BATCH_SIZE}"
                     )
                 else:
+                    # SQLite: use subquery with LIMIT
+                    # ⚠️ 子查询用派生表包裹（Issue #376 同类排查）：虽然此分支仅 SQLite
+                    #    后端执行，但保持写法统一可避免后续维护误复制到双后端路径；
+                    #    派生表包裹 SQLite 3.x 同样支持，语义不变。
                     c.execute(
                         f"DELETE FROM task_messages WHERE id IN ("
                         f"SELECT id FROM (SELECT id FROM task_messages WHERE created_at < {time_expr} "

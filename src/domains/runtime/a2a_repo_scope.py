@@ -19,6 +19,10 @@ __all__ = [
     "IssueRepoScope",
 ]
 
+#: 解析来源（``resolution_source``，与 Issue #4091 Spec 的枚举对齐）。
+#: ``explicit`` = 调用方显式给出带 provider 前缀的 repository（Spec 的 caller_param 同义）；
+#: ``managed_repos`` = 裸 owner/repo 候选键命中已注册仓库；
+#: ``""`` = 解析失败（未注册 / 读口异常），禁止出站。
 RESOLUTION_SOURCE_EXPLICIT = "explicit"
 RESOLUTION_SOURCE_MANAGED = "managed_repos"
 RESOLUTION_SOURCE_NONE = ""
@@ -185,6 +189,8 @@ class IssueRepoScope:
             with db_lock:
                 c = db.cursor()
                 c.execute(
+                    # 前缀相等用 substr，不用 LIKE：provider 允许下划线，而 `_` 是 LIKE
+                    # 的单字符通配 → `LIKE 'a_b:%'` 会误命中 `aXb:...`（P2-6 全仓纪律）。
                     "SELECT repo_key FROM issue WHERE issue_number=? AND repo_key<>? "
                     "AND substr(repo_key, 1, ?) = ? LIMIT 1",
                     (num, self.repo_key, len(self.provider) + 1,

@@ -4,6 +4,9 @@ def apply_rules(rules: dict, neutral: dict, ctx: dict) -> dict:
     import re as _re
 
     native = {}
+    # D105-14 改动点 C：模板插值第四形态（构建期已校验占位符/触发锚合法）。
+    # 语义：trigger 非空才产出；template 占位符按中性字段替换，缺失 strict 抛错
+    #（不静默保留字面量）；mode=append/prepend 且模板未引用 key 字段时与原值拼接。
     for key, rule in rules.items():
         if not (isinstance(rule, dict) and rule.get("template") is not None):
             continue

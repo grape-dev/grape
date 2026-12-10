@@ -8,6 +8,7 @@ import time
 
 log = logging.getLogger("devops-bot")
 
+# Issue #5054：长命令尾部回显默认行数（可经 HWCLOUD_OUTPUT_TAIL_LINES 覆盖）。
 DEFAULT_OUTPUT_TAIL_LINES = 20
 _TAIL_CHUNK = 8192
 _TAIL_MAX_BYTES = 1024 * 1024
@@ -38,6 +39,7 @@ def tail_lines(path: str, lines: int = DEFAULT_OUTPUT_TAIL_LINES) -> str:
         return ""
     rows = text.splitlines()
     if pos > 0 and rows:
+        # 首行可能被块边界截断，丢弃
         rows = rows[1:]
     if len(rows) > n:
         rows = rows[-n:]
@@ -83,6 +85,11 @@ def wait_for_exit_code(exit_code_path: str, timeout: float = 0.0,
     return _read_exit_code(exit_code_path) is not None
 
 
+# Issue #5300：exit.code 落盘后输出文件仍可能被后续 flush 追加（openagent-go
+# 不保证 exit.code 一定最后写）。回读前要求 stdout/stderr 大小连续稳定
+# `_OUTPUT_SETTLE_SECONDS` 才认定写入完成，规避「exit.code 先写、输出后写」
+# 导致的原缺陷复现。注意：exit.code 已就绪但输出仍为空时，空文件的大小稳定
+# 不能作为完成证据（可能是 flush 延迟），须继续等到出现内容或预算耗尽。
 _OUTPUT_SETTLE_SECONDS = 0.3
 _OUTPUT_SETTLE_TIMEOUT = 2.0
 
@@ -146,6 +153,8 @@ def read_process_output(stdout_path: str = "", stderr_path: str = "",
             wait_for_exit_code(exit_code_path, budget, poll_interval)
             exit_code = _read_exit_code(exit_code_path)
         if exit_code is not None:
+            # exit.code 先于 flush 落盘时，等输出文件稳定后再回读；settle 复用
+            # 同一份等待预算的剩余部分。
             remaining = max(0.0, budget - (time.monotonic() - budget_start))
             settle_timeout = min(_OUTPUT_SETTLE_TIMEOUT, remaining)
             wait_for_output_settle(stdout_path, stderr_path,
@@ -172,6 +181,8 @@ class TaskResourceStack:
         self._overlays: list[str] = []
         self._procs: list = []
         self._tmp_patterns: list[str] = []
+        # Issue #516 M2：进度快照（checkpoint）——终态 dispose 时清理快照文件；
+        # 超时取消路径不走 dispose（CancelledError 非法路径），快照保留供自动重试续跑。
         self._checkpoints: list = []
         self._process_outputs: list[dict] = []
         self._disposed = False

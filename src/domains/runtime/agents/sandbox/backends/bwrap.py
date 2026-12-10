@@ -20,6 +20,8 @@ from src.domains.runtime.agents.common.audit import AuditListener, NullAuditLogg
 log = logging.getLogger("devops-bot")
 
 
+# 引擎路径解析缓存——进程内 dict，key=binary 名
+# 存 tuple（防调用方污染），返回 list 拷贝
 _ENGINE_PATH_CACHE: dict[str, tuple[str, ...]] = {}
 
 _SANDBOX_HOME_BASE = os.path.join(os.path.expanduser("~"), ".cache", "grape-sandbox")
@@ -48,8 +50,10 @@ def resolve_engine_runtime_paths(binary: str) -> list[str]:
     entry = shutil.which(binary)
     if not entry:
         log.warning(f"resolve_engine_runtime_paths: binary '{binary}' not found in PATH")
+        # 不缓存负结果——允许后续重试（长驻 worker 进程中引擎可能动态安装）
         return []
 
+    # 2. 解析软链（多级软链 realpath 一次解析到最终 target）
     real = os.path.realpath(entry)
 
     paths.append(entry)
@@ -88,6 +92,7 @@ def resolve_engine_runtime_paths(binary: str) -> list[str]:
     log.info(f"resolve_engine_runtime_paths: binary={binary!r} entry={entry} real={real} "
              f"found_prefix={found_prefix} paths={result}")
 
+    # 缓存存 tuple（防调用方污染）
     _ENGINE_PATH_CACHE[binary] = tuple(result)
     return result
 
@@ -122,17 +127,25 @@ def build_bwrap_argv(
     if not cwd or not os.path.isdir(cwd):
         return None
 
+    # bwrap 隔离：参考 koda-sandbox 方案
+    # --unshare-net：内核级网络隔离，Agent 无法直连网络
+    # UDS 桥接：bind-mount UDS 文件 + stage2 TCP→UDS 本地 bridge
+    # seccomp 去掉——--unshare-net 已提供内核级网络隔离底线，stage2 需要 AF_INET
     opts = [bwrap_bin, "--die-with-parent",
             "--unshare-user", "--unshare-uts",
             "--unshare-net",
             "--dev", "/dev", "--proc", "/proc"]
 
+    # safe_env 中的 key 也要先 unset 再 set（bwrap 0.4.1 --setenv 不覆盖已有值）
 
     _all_env_keys = set(os.environ.keys())
     if proc_env:
         _all_env_keys |= set(proc_env.keys())
     for k in _all_env_keys:
         opts += ["--unsetenv", k]
+    # 白名单变量
+    # 注意：bwrap 0.4.1 --setenv 不覆盖 Popen env 已有的值
+    # 从 proc_env 删掉 safe_env 的 key，让 bwrap --setenv 成为唯一来源
     if proc_env is not None:
         for k in safe_env:
             proc_env.pop(k, None)
@@ -142,6 +155,9 @@ def build_bwrap_argv(
     if seccomp_fd >= 0:
         opts += ["--seccomp", str(seccomp_fd)]
 
+    # UDS 桥接：见下方 --tmpfs /tmp 之后的 bind-mount
+    # bwrap 0.4.1 不支持 --bind 直接挂载 socket 文件（报 No such device or address）
+    # 改为 bind-mount socket 所在目录——但必须在 --tmpfs /tmp 之后，否则会被覆盖
     uds_path = getattr(network, '_socket_path', None)
 
 
@@ -160,6 +176,8 @@ def build_bwrap_argv(
         _auto_ro = resolve_engine_runtime_paths(_engine_binary)
         ro_paths.extend(_auto_ro)
 
+    # codearts enc:v3 config 覆盖：用解密版本 --ro-bind 覆盖原 config 路径
+    # 必须在引擎 RO 挂载之后——否则被 --ro-bind ~/.codeartsdoer 覆盖
 
     try:
         server_url = os.environ.get("GRAPE_SERVER_URL", "") or os.environ.get("RUNTIME_SERVER_URL", "")
@@ -195,6 +213,9 @@ def build_bwrap_argv(
             pass
 
     _ro = [os.path.expanduser(x) for x in BWRAP_RO_ENGINE_COMMON] + ro_paths
+    # 沙箱内 HOME：从 safe_env 读实际值（per-task 持久路径）
+    # 引擎通过 HOME 找 config（如 ~/.config/opencode），HOME 前缀路径映射到沙箱 HOME
+    # 但 --tmpfs /tmp 会覆盖 /tmp 下的所有 bind，所以 HOME 前缀路径必须在 --tmpfs /tmp 之后 bind
     _sandbox_home_path = safe_env.get("HOME", "") or _SANDBOX_HOME
     _real_home = os.path.expanduser("~")
     _post_tmpfs_binds: list[tuple[str, str, str]] = []
@@ -221,6 +242,10 @@ def build_bwrap_argv(
                 continue
             _seen.add(p)
             _post_tmpfs_binds.append((p, p, "ro"))
+    # 引擎缓存 RW
+    # RW 路径中的 ~ 展开为宿主机路径，但沙箱内 HOME 是 _SANDBOX_HOME（非真实 HOME）
+    # 并发隔离：HOME 前缀的 RW 路径不 bind 宿主机源目录（多个任务共享同一个源目录会冲突）
+    # 非 HOME 前缀的 RW 路径（如 /var/cache/bun-compile）仍 bind 宿主机目录（全局共享缓存，无冲突风险）
 
 
     _task_rw_dirs = {}
@@ -237,10 +262,18 @@ def build_bwrap_argv(
     for p in rw_paths:
         if p and os.path.isdir(p):
             if p.startswith(_real_home + "/"):
+                # RW 路径也不做 HOME 前缀映射——直接 bind 到宿主机路径
+                # 原因：hermes 内部硬编码安装时的 HOME 路径，不走 $HOME
+                # 并发隔离由 per-task 沙箱 HOME 处理，共享 RW 路径接受并发风险
+                # 父目录可能不存在，放到 _post_tmpfs_binds 里逐层 --dir 后再 bind
                 _post_tmpfs_binds.append((p, p, "rw"))
                 continue
             opts += ["--bind", p, p]
 
+    # GRAPE_TASK_RW_DIRS 中未被 rw_paths 覆盖的 target——子路径级别的 per-task bind
+    # 例如 codearts 声明 ~/.codeartsdoer 为 RW（rw_paths 处理时走 --dir 或 shared bind），
+    # 但 GRAPE_TASK_RW_DIRS 额外映射 ~/.codeartsdoer/cli-data 到 per-task 目录，
+    # 需要额外 bind 这个子路径，否则 codearts 在空目录里找不到数据
     _handled_targets = set()
     for p in rw_paths:
         if p and p.startswith(_real_home + "/"):
@@ -250,11 +283,16 @@ def build_bwrap_argv(
             _post_tmpfs_binds.append((source, target, mode))
             log.info(f"Task bind (sub-path): {source} -> {target} ({mode})")
 
+    # 沙箱内 HOME 目录——per-task 持久路径，RW bind
+    # 统一所有引擎：~/.cache/grape-sandbox/<engine_type>/<task_id>/
+    # 必须在 _post_tmpfs_binds 之前 bind——GRAPE_TASK_RW_DIRS 的 target 在 HOME 下，
+    # 需要先 --bind HOME 使其可写，否则 --dir 创建子目录时 HOME 父路径是 RO（/root/.cache 被 --ro-bind）
     _home = sandbox_home_for(engine_type, task_id)
     os.makedirs(_home, exist_ok=True)
     opts += ["--bind", _home, _home]
 
     opts += ["--tmpfs", "/tmp"]
+    # HOME 前缀的 RO/RW 路径在 --tmpfs /tmp 之后 bind——否则会被 tmpfs 覆盖
     for src, target, mode in _post_tmpfs_binds:
         if mode == "ro":
             _parent = os.path.dirname(target)
@@ -278,6 +316,9 @@ def build_bwrap_argv(
             for _d in reversed(_dirs_to_create):
                 opts += ["--dir", _d]
             opts += ["--bind", src, target]
+    # UDS 目录 bind-mount——必须在 --tmpfs /tmp 之后
+    # bwrap 0.4.1 不支持 --bind socket 文件，改为 bind 目录
+    # 放在 --tmpfs /tmp 之后避免被 tmpfs 覆盖（UDS 目录在 HOME 下，不在 /tmp 下）
     if uds_path and os.path.exists(uds_path):
         _uds_dir = os.path.dirname(uds_path)
         if _uds_dir and os.path.isdir(_uds_dir):
@@ -413,14 +454,19 @@ class BwrapSandbox:
         if self._state == SandboxState.CLEANED:
             raise RuntimeError("Sandbox already cleaned")
 
+        # seccomp fd 幂等 open
         seccomp_fd = self._seccomp.open()
 
+        # 缓存不依赖 cmd 的中间产物（proc_env 第一次传入后缓存）
         if self._opts_cache is None:
             self._opts_cache = build_bwrap_argv(
                 self._cwd, self._exec_backend, self._network,
                 self._build_env(proc_env), seccomp_fd, proc_env,
                 engine_type=self._engine_type, task_id=self._task_id)
 
+        # BUG-1 修复：build_bwrap_argv 返回 None 说明 bwrap 不可用（二进制缺失或 cwd 非法）。
+        # 不能静默裸执行——审计会记 "allow" 但实际无沙箱包装，安全控制失效且审计误导。
+        # fail-closed：raise SandboxUnavailableError，让 manager 的 PREFERRED 降级或 REQUIRED 拒绝。
         if self._opts_cache is None:
             self._audit.log(AuditEvent(
                 ts=self._now(), task_id=self._task_id,
@@ -475,8 +521,11 @@ class BwrapSandbox:
             kind=AuditKind.SANDBOX_ACCESS, outcome="stopped",
             detail={"action": "cleanup"}))
 
+        # P1-5/P1-9: 任务结束后扫描审计序列
+        # 异常隔离——告警扫描失败不影响资源清理和 state 转换
         if self._alert_engine is not None:
             try:
+                # flush 异步写入队列，确保所有审计记录落盘后再读取
                 if hasattr(self._audit, "flush"):
                     try:
                         self._audit.flush()  # type: ignore[attr-defined]
@@ -538,20 +587,27 @@ class BwrapSandbox:
             for k, v in proc_env.items():
                 if k not in _BLOCKED_VARS:
                     env[k] = v
+        # 凭据保护
         env = self._credential.protect(env, self._get_credentials())
         for k in list(env.keys()):
             if k.endswith(("_TOKEN", "_SECRET", "_KEY", "_PASSWORD", "_CREDENTIALS")):
+                # 引擎白名单中的 token 保留（P0-3 凭据保护策略已处理）
                 if k not in env:
                     continue
+                # 外部 API key 不进沙箱 env——通过引擎配置文件传入（--ro-bind 只读）
+                # 只保留 grape 内部 token（不是外部 API key）
                 _SAFE_TOKENS = {"GRAPE_API_KEY", "GRAPE_SESSION_TOKEN",
                                 "GRAPE_PROXY_TOKEN",
                                 "BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
+                                # hermes LLM Key——config.yaml 用 ${ENV_VAR} 引用，必须保留
                                 "HERMES_API_KEY",
                                 "HERMES_CUSTOM_OPENGW_CLOUDDEVELOPER_CLUB_API_KEY",
                                 "OPENCODE_API_KEY",
                                 "CODEARTS_API_KEY",
                                 "CODEARTS_CLI_AK", "CODEARTS_CLI_SK",
                                 "HUAWEICLOUD_SDK_AK", "HUAWEICLOUD_SDK_SK"}
+                # 平台派生 token 键（BOT_GITEE_TOKEN / BOT_GITLAB_TOKEN …）同样放行：
+                # 白名单无法枚举未来平台，命名约定 BOT_/USER_ + _TOKEN 才是判据。
                 _is_platform_token = (
                     (k.startswith("BOT_") or k.startswith("USER_")) and k.endswith("_TOKEN"))
                 if k not in _SAFE_TOKENS and not _is_platform_token:
@@ -596,6 +652,7 @@ class BwrapProvider:
         self, cwd: str, exec_backend: str, task_id: str = "",
         runtime_id: int | None = None, **kwargs,
     ) -> BwrapSandbox:
+        # P0-1: 激活 NetworkProxy（白名单代理 + Unix socket 桥接）
         from ..isolation.network import NetworkProxy
         from src.domains.runtime.agents.executor import get_backend_or_none
         engine_type = kwargs.get("engine_type", "")

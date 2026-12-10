@@ -4,12 +4,17 @@ import os
 from datetime import datetime, timezone
 
 DEFAULT_BLOCK_HOURS = 4.0
+#: 维度存在期（天）。必须显著长于阻塞阈值：超期后维度消失会让已 firing 告警误 resolved。
+#: Issue #6274 复审：原 7 天会让「打开超 7 天的最顽固 PR」掉出窗口，收敛为 30 天。
 DEFAULT_PRESENCE_DAYS = 30.0
+#: 单轮 events 扫描上界（有界扫描，防 db_lock 长扫）。
 DEFAULT_SCAN_LIMIT = 20000
 
+#: 生命周期末态里视为「仍在途」的事件类型（其余 = 已合入/已关闭）。
 _OPEN_STATE = "opened"
 _TRUTHY = {"1", "true", "yes", "on"}
 
+#: 阻塞原因（告警明细用，禁止散落硬编码字符串）。
 REASON_PR_PENDING_REVIEW = "pr_pending_review"
 REASON_ISSUE_NO_PR = "issue_no_pr"
 
@@ -103,6 +108,7 @@ def _empty_repo_metric() -> dict:
         "pr_numbers": [],
         "oldest_pr": 0,
         "max_age_hours": 0.0,
+        # 告警明细：每条阻塞含 issue 号 / PR 号 / 原因 / 阻塞时长（Spec 要求）。
         "blocked_items": [],
     }
 

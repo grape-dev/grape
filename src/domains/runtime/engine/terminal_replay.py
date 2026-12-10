@@ -52,6 +52,7 @@ def list_pending_terminal_comments(repo_key: str, issue_ref) -> list:
                 f"AND issue_id IN ({_ph}) AND event_type='issue_comment' "
                 "AND status='skipped' AND payload LIKE ? ORDER BY seq ASC",
                 (repo_key, *variants, f"%{PENDING_REASON}%"))
+            # 游标读回也在锁内完成，避免锁外并发修改游标结果（Minor 游标并发风险）。
             rows = c.fetchall()
         for seq, raw in rows:
             try:
@@ -172,12 +173,16 @@ def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
         if seq == 0:
             out["reason"] = "append_event_failed"
             return out
+        # 幂等命中（<0）不能再直接放弃：既有补投事件可能是上次派发失败的残留
+        # （running/failed），必须读回它并按其状态重派，否则同 seqs 永远走
+        # append_event_skipped、遗留 running 事件且源消息永不补投。
         replay_seq = abs(seq)
         if seq < 0:
             from src.api.event_store import find_event_by_idempotency_key
             _existing = find_event_by_idempotency_key(repo_key, idem) or {}
             _st = str(_existing.get("status") or "")
             if _st == "completed":
+                # 已成功补投，仅补做源消息标记（成功后崩溃的窗口）
                 marked = _mark_replayed(repo_key, seqs, replay_seq)
                 out["replayed"] = marked
                 out["replay_seq"] = replay_seq
@@ -185,6 +190,9 @@ def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
                 out["ok"] = True
                 return out
             if _st in ("failed", "cancelled"):
+                # 终态保护会挡 failed→running 之外的覆盖，这里用 redispatch 语义
+                # 复位为 running（清旧 result/exit_code 并重抢守卫）让本次重派成为
+                # 明确的新一轮。
                 from src.api.event_store import reset_event_terminal
                 reset_event_terminal(replay_seq)
         skill = ""
@@ -258,6 +266,7 @@ def replay_terminal_comments(repo_key: str, issue_ref, target_agent: str,
         if int(r.get("replay_seq") or 0) > 0:
             last_replay_seq = int(r.get("replay_seq") or 0)
         if not r.get("ok"):
+            # 该批失败：已成功的批次已标记；本批及后续批次保持待补投，下次 resume 重试。
             out["replayed"] = total
             out["replay_seq"] = last_replay_seq
             out["reason"] = r.get("reason") or "dispatch_failed"

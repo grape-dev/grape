@@ -332,12 +332,15 @@ def understand_image(image_path: str) -> str:
         log.warning(f"ImageUnderstanding: file not found: {image_path}")
         return ""
 
+    # Step 1: OCR text extraction（始终执行，作为辅助信息和降级保障）
     ocr_text = _run_ocr(image_path)
 
+    # Step 2: 优先尝试 VLM 真视觉理解（模型直接看图片像素）
     vlm_desc = _call_vlm_with_image(image_path, ocr_text)
     if vlm_desc:
         return f"## 用户上传的图片分析\n{vlm_desc}\n\n## 请基于以上图片信息回答用户问题"
 
+    # Step 3: 降级到老方案（OCR + PIL 特征 → opengw LLM 文本解读）
     features = _analyze_image_features(image_path)
     if not ocr_text and not features:
         return ""
@@ -346,6 +349,7 @@ def understand_image(image_path: str) -> str:
     if vlm_desc:
         return f"## 用户上传的图片分析\n{vlm_desc}\n\n## 请基于以上图片信息回答用户问题"
 
+    # Step 4: 最终降级：纯 OCR + 特征直接注入
     parts = []
     if ocr_text:
         parts.append(f"## 图片中的文字内容\n{ocr_text}")
@@ -411,6 +415,8 @@ def _extract_keyframes(video_path: str, max_frames: int = _VIDEO_MAX_FRAMES) -> 
 
     duration = min(duration, _VIDEO_MAX_DURATION)
 
+    # Calculate frame interval: evenly distributed, skip first/last 5%
+    # e.g. 6 frames over 60s → interval=10s, timestamps at 3s,13s,23s,33s,43s,53s
     if max_frames <= 1:
         timestamps = [duration * 0.5]
     else:

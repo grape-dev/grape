@@ -4,8 +4,10 @@ import time
 from src.kernel.config import log
 from src.domains.runtime.engine.client import ReportBatchError
 
+# 拆批深度上限：50 → 25 → 12 → … → 1 约 6 层；超限直接逐条，防止病态递归
 MAX_SPLIT_DEPTH = 6
 
+# 占位消息 data 截断长度：占位必须小到能通过触发 413 的 body 限制
 _PLACEHOLDER_DATA_HEAD = 200
 
 MSG_ENTRY_ID_SEP = "#msg-"
@@ -46,6 +48,7 @@ async def split_resend(report, messages, depth: int = 0, outcome: SplitOutcome =
         if isinstance(resp, dict) and resp.get("status") == "ok":
             outcome.delivered += 1
             return outcome
+        # 网络错误：单条保留，交由调用方落补报队列
         outcome.failed.append(messages[0])
         return outcome
     if depth >= MAX_SPLIT_DEPTH:
@@ -69,6 +72,7 @@ async def split_resend(report, messages, depth: int = 0, outcome: SplitOutcome =
         if isinstance(resp, dict) and resp.get("status") == "ok":
             outcome.delivered += len(part)
             continue
+        # 网络错误：整段保留，交由调用方落补报队列
         outcome.failed.extend(part)
     return outcome
 

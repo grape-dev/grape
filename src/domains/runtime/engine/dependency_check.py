@@ -14,6 +14,9 @@ class DependencyError(Exception):
         super().__init__(f"dependency check failed: {details}")
 
 
+# Issue #5176：工作区运行时前置检查（git 写权限 + Maven 缓存可写）的常量。
+# 交付型 git agent（需要提交/推送）在 git 元数据不可写时必须 fail-closed；
+# qa 等只读校验型会话允许只读降级（#2245），因此不在强制集合内。
 _WORKSPACE_GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
 _WORKSPACE_DELIVERY_AGENTS = ("coding", "sre")
 
@@ -85,6 +88,10 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
 
     prompt = task.get("prompt") or ""
     if not prompt or not prompt.strip():
+        # Issue #5934：历史 a2a 事件重派时 prompt 快照可能为空；重派路径会把
+        # 来源/兜底失败原因写入 env_extra._GRAPE_PROMPT_DIAG。带上诊断字段后，
+        # classify_blocking_error 可产出 prompt_source / fallback_missed_reason，
+        # 区分「真缺配置」与「重派未取到 prompt」。
         _ps, _fm = _prompt_diagnostics(task)
         missing.append(
             f"prompt is empty (task={tid}, prompt_source={_ps}, "
@@ -101,12 +108,23 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
     if cwd and not os.path.isdir(cwd):
         pass
 
+    # 4. Repo token for git agents (coding/qa/sre need git access)
+    # D101 方案二（W12，评审 v2 第 4 点）：检查语义钉死——
+    # `repo_key 在册 且 resolve_config_level().level ∉ {"", "user"}`，
+    # 只读配置级别**不实际解密 token 值**。resolve 异常/空 level → 跳过
+    # 检查项（检查器自身故障不阻断任务，空值由 claim 现取自然暴露）；
+    # user level → warning 不拦截（路径 B 任务本就靠 claim 现取注入）。
+    # 误报面收敛到"repo 在册但完全无 bot 配置"单一形态。
     _GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
     if agent_type in _GIT_AGENTS:
         _rk = task.get("repo_key") or ""
         if not _rk:
             missing.append(f"repo_key is empty for git agent {agent_type} (task={tid})")
         else:
+            # worker 进程没有 assembly 层：tokens 端口未绑定 = 本进程不做
+            # repo 配置级别判定（token 由 claim 现取注入），跳过整段。
+            # 不跳过会在 worker 上对每个 git 类任务刷一条「no repo token
+            # config ... likely yield empty token」。
             _skip_level_probe = False
             try:
                 from src.kernel.ports import tokens as _tokens_port
@@ -130,6 +148,8 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
                             f"(task={tid}, repo={_rk}) — claim-time injection "
                             f"will likely yield empty token")
                 except Exception as _dce:
+                    # 检查器自身故障不阻断任务（跳过，由 claim 现取自然暴露）。
+                    # 端口未绑定不是缺陷（worker 无装配层），按 debug 记一条。
                     if "is not bound" in str(_dce):
                         log.debug(f"dependency_check token level probe unavailable "
                                   f"(kernel port unbound, task={tid}): {_dce}")
@@ -142,6 +162,9 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
     if agent_type in ("coding", "qa", "sre") and not issue_session_id:
         log.warning(f"issue_session_id is empty for worktree agent {agent_type} (task={tid})")
 
+    # 6. Issue #3441：workdir-Issue 编号一致性校验（fail-fast 硬拦截，不静默继续）。
+    #    并发任务曾因错配 workdir 共享同一目录导致提交互相污染；启动入口
+    #    比对 workdir 路径中的 issues/<N> 编号与任务 issue_id，不一致即中止。
     if agent_type in _GIT_AGENTS:
         _cwd = task.get("cwd") or ""
         try:
@@ -152,6 +175,7 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
             if not _ok:
                 missing.append(_msg)
         except Exception as _wce:
+            # 检查器自身故障不阻断任务（与第 4 项 token 探测同口径）
             log.warning(f"workdir issue consistency check failed (skipped, task={tid}): {_wce}")
 
     if missing:

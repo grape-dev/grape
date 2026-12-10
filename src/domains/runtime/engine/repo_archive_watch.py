@@ -8,13 +8,21 @@ from datetime import datetime, timezone
 from src.kernel.config import log
 from src.kernel.env_values import env_float, env_int
 
+#: 观测去重窗口（秒）：窗口内同一仓库/来源/request-id 只完整告警一次。
+# <undecided: 需告警去重窗口的告警量/时效测量>（docs/issue-6045/pending-values.md）
+# 当前 60.0 为临时工作值，env GRAPE_REPO_ARCHIVE_ALERT_WINDOW_SECONDS 可覆盖。
 _ALERT_WINDOW_ENV = "GRAPE_REPO_ARCHIVE_ALERT_WINDOW_SECONDS"
 _ALERT_WINDOW_S = 60.0
+#: 去重状态表容量上限（超限淘汰过期键）。
+# <undecided: 需告警状态表容量与内存测量>（同上登记处）
+# 当前 4096 为临时工作值，env GRAPE_REPO_ARCHIVE_ALERT_STATE_CAP 可覆盖。
 _ALERT_STATE_CAP_ENV = "GRAPE_REPO_ARCHIVE_ALERT_STATE_CAP"
 _ALERT_STATE_CAP = 4096
 _ALERT_STATE: dict = {}
 _ALERT_LOCK = threading.Lock()
 
+#: 活跃态兜底：与 service.TASK_CLAIMABLE_STATUSES 对齐并补 dispatched（在途）。
+#: 实际取值优先从 service 单一来源派生，避免 pending 漏出告警清单。
 _ACTIVE_STATUSES_FALLBACK = ("queued", "pending", "dispatched", "running")
 
 
@@ -64,6 +72,8 @@ def _should_emit(repo_key: str, source: str, request_id: str) -> bool:
         _ALERT_STATE[key] = now
         cap = _alert_state_cap()
         if len(_ALERT_STATE) > cap:
+            # 先淘汰窗口外过期键；仍超限则按最旧时间戳强制淘汰至 cap
+            # （CS-02：窗口内全新鲜也要淘汰最旧，防去重键无界增长）。
             for stale in [k for k, ts in _ALERT_STATE.items()
                           if now - ts > window]:
                 _ALERT_STATE.pop(stale, None)

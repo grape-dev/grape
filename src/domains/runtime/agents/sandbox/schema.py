@@ -12,6 +12,7 @@ class TransientError(Exception):
     pass
 
 
+# 归 runtime 的沙箱表（唯一一张）。其余 6 张在 mgmt。
 _CLOUD_SANDBOXES_DDL = """CREATE TABLE IF NOT EXISTS grape_t_cloud_sandboxes (
     id TEXT PRIMARY KEY,
     issue_id VARCHAR(255) NOT NULL,
