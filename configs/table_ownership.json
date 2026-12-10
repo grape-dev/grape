@@ -464,8 +464,8 @@
       "runtime"
     ],
     "grape_t_repo_credentials": [
-      "insight",
-      "mgmt"
+      "mgmt",
+      "runtime"
     ],
     "grape_t_repo_platforms": [
       "runtime"
@@ -707,6 +707,10 @@
       "runtime"
     ],
     "grape_t_repo_llm_credentials": [
+      "insight",
+      "runtime"
+    ],
+    "grape_t_plugin_registry": [
       "insight",
       "runtime"
     ]

@@ -95,6 +95,13 @@ systemctl restart grape-systemd@mgmt.service grape-systemd@event.service \
    —— 缺列 / 视图多余列 / 缺视图（仅清单内表）/ 类型漂移；孤儿视图只报告
 3. 复核（仍有漂移则非 0）
 
+Issue #6605 契约表点名：`grape_t_plugin_registry`（scope/owner_id，迁移
+202612040006，owner=mgmt）与 `grape_t_repo_credentials`（owner=insight）已登记
+`scripts/view_create_missing_allowlist.txt`；迁移 → `--repair` → 重启的顺序不可颠倒
+（进程 import 期跑迁移，先重启只能修到上一版 schema）。rc 回填（SRE 受控：
+dry-run → 备份 → apply → verify → stamp）用 `scripts/backfill_repo_bot_credentials.py`，
+不在本部署顺序内自动执行。
+
 失败语义：
 
 | 退出码 | 含义 | 处置 |
