@@ -2058,8 +2058,15 @@ def _redispatch_prompt_from_event(evt: dict, old: dict) -> tuple[str, str]:
     _soul = str(evt.get("_soul") or "").strip()
     _soul_name = str(evt.get("_soul_name") or "").strip()
     if not _soul:
+        _scene_id, _scene_uid = "", 0
+        try:
+            from src.api.session_store import get_issue_scene
+            _scene_id, _scene_uid = get_issue_scene(_repo_key, _issue_id)
+        except Exception:
+            pass
         _soul, _scene_soul_name = _resolve_scene_soul_binding(
-            _repo_key, _agent_type, _issue_id)
+            _repo_key, _agent_type, _issue_id,
+            scene_id=_scene_id, user_id=_scene_uid)
         if not _soul_name:
             _soul_name = _scene_soul_name
     _rebuilt_evt = {
@@ -2173,16 +2180,19 @@ def _resolve_scene_skill_binding(repo_key: str, agent_type: str, issue_id: str,
 
 
 def _resolve_scene_soul_binding(repo_key: str, agent_type: str, issue_id: str,
-                                scene_id: str = ""):
+                                scene_id: str = "", user_id: int = 0):
     """读取场景节点当前的 Soul 正文与展示名（Issue #5999 终态重建/重派透传）。
 
     与首次派发同源 ``resolve_soul_from_pipeline_pair``；无场景 / 节点无 Soul →
     ``("", "")``，此时调用方不得把 agent_type 当技能名物化。
+
+    personal（scope='user'）场景的节点必须带归属 user_id 才能被 ``get_node_by_tag``
+    命中；缺省会落到 repo/default 节点而取不到个人场景的 Soul。
     """
     if not scene_id:
         try:
             from src.api.session_store import get_issue_scene
-            scene_id, _scene_uid = get_issue_scene(repo_key, issue_id)
+            scene_id, user_id = get_issue_scene(repo_key, issue_id)
         except Exception as e:
             log.warning(f"[redispatch] soul binding: scene lookup failed "
                         f"for {repo_key}#{issue_id}: {e}")
@@ -2193,7 +2203,7 @@ def _resolve_scene_soul_binding(repo_key: str, agent_type: str, issue_id: str,
         from src.domains.runtime.pipeline.event_pipeline import (
             resolve_soul_from_pipeline_pair)
         return resolve_soul_from_pipeline_pair(
-            repo_key, agent_type, scene_id=scene_id)
+            repo_key, agent_type, scene_id=scene_id, user_id=user_id)
     except Exception as e:
         log.warning(f"[redispatch] soul binding: scene={scene_id} soul read "
                     f"failed: {e}")
@@ -2296,7 +2306,8 @@ def _refresh_task_binding(old: dict, evt: dict, refresh_binding: bool):
     updated["skill_id"] = skill_id
     updated["skill_allow_user"] = 0
     _soul, _soul_name = _resolve_scene_soul_binding(repo_key, agent_type, issue_id,
-                                                    scene_id=scene_id)
+                                                    scene_id=scene_id,
+                                                    user_id=_scene_uid)
     _prompt = _rebuild_refreshed_prompt(evt, old, skill, skill_id,
                                         soul=_soul, soul_name=_soul_name)
     if _prompt:

@@ -1355,25 +1355,6 @@ def resolve_skill_from_pipeline(repo_key: str, agent_type: str, scene_id: str = 
     return ""
 
 
-def resolve_soul_from_pipeline(repo_key: str, agent_type: str, scene_id: str = "",
-                               user_id: int = 0) -> str:
-    """Issue #5999：读取场景节点 Soul 正文（trim 后），与 skill 同口径同回退链。
-
-    节点无 soul / 空白 / 场景不存在 → 空串（老场景行为保持不变）。
-    """
-    try:
-        from src.api.pipeline_config import get_node_by_tag
-        if not scene_id:
-            return ""
-        node = get_node_by_tag(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
-        if isinstance(node, dict):
-            raw = node.get("soul")
-            return str(raw).strip() if isinstance(raw, str) else ""
-    except Exception as e:
-        log.warning(f"resolve_soul_from_pipeline failed: {e}")
-    return ""
-
-
 def resolve_soul_name_from_pipeline(repo_key: str, agent_type: str, scene_id: str = "",
                                     user_id: int = 0) -> str:
     """Issue #5999：读取场景节点 Soul 展示名（缺省回落节点 tag/agent_type）。"""
@@ -1396,7 +1377,7 @@ def resolve_soul_from_pipeline_pair(repo_key: str, agent_type: str, scene_id: st
     """Issue #5999：一次节点读取同时返回 Soul 正文与展示名，避免成对查询重复 DB 往返。
 
     返回 ``(soul, soul_name)``；scene 为空 / 节点无 Soul → ``("", "")``。
-    与 ``resolve_soul_from_pipeline`` 同口径：soul 为 trim 后正文，name 缺省回落 tag/id。
+    与 ``resolve_soul_name_from_pipeline`` 同口径：soul 为 trim 后正文，name 缺省回落 tag/id。
     """
     try:
         from src.api.pipeline_config import get_node_by_tag

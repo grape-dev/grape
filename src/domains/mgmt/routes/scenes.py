@@ -573,8 +573,7 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
         for n in (cfg.get("nodes") or []):
             _sk = n.get("skill", "")
             if not _sk:
-                # Issue #5999：soul-only 节点展示 soul_name；缺省留空，由前端
-                # 按 locale 渲染「自定义 Soul」，避免后端写死中文。
+                # Issue #5999：soul-only 节点展示 soul_name；未配置时回落节点 tag/id。
                 if _node_soul(n):
                     n["skill_display_name"] = _node_soul_name(n)
                 else:
