@@ -8,6 +8,7 @@ cloudflare/
 tunnel-*.log
 __pycache__/
 *.pyc
+*.egg-info/
 .arts/
 .codeartsdoer/
 .codegraph/

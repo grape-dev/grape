@@ -3,8 +3,13 @@
 """改动规模门禁（Issue #5993 C 档）。
 
 规则（Spec）：
-- 单个**新增文件** > 400 行 → 拒绝（避免把整块实现塞进一个文件）；
-- 本次 diff 总改动（新增 + 删除）> 800 行 → 拒绝（大改必须拆批，便于审查）。
+- 单个**新增文件**超过新增文件阈值 → 拒绝（避免把整块实现塞进一个文件）；
+- 本次 diff 总改动（新增 + 删除）超过总改动阈值 → 拒绝（大改必须拆批，便于审查）。
+
+阈值是**未决数值**（见 ``docs/issue-5993/pending-values.md``）：默认未配置
+（``None``）时对应检查不启用、不硬拦；需要阻断时用 ``--new-file-limit`` /
+``--total-limit`` 或 env ``GRAPE_CHANGE_SIZE_NEW_FILE_LIMIT`` /
+``GRAPE_CHANGE_SIZE_TOTAL_LIMIT`` 显式给出。
 
 默认按 ``base...HEAD`` 取数；``--warn`` 为告警模式（先跑一周再阻断），
 真实退出码始终在 stderr/ stdout 里显式打印。
@@ -20,8 +25,25 @@ import os
 import subprocess
 import sys
 
-NEW_FILE_LIMIT = 400
-TOTAL_LIMIT = 800
+
+def _env_limit(name: str) -> int | None:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+#: <undecided: 需要新增文件/总改动规模的生产实测（审查负担与拆批成本）>。
+#: 未配置 env 时为 None，对应检查不启用；见 docs/issue-5993/pending-values.md。
+NEW_FILE_LIMIT = _env_limit("GRAPE_CHANGE_SIZE_NEW_FILE_LIMIT")
+TOTAL_LIMIT = _env_limit("GRAPE_CHANGE_SIZE_TOTAL_LIMIT")
+
+
+def _fmt_limit(limit: int | None) -> str:
+    return "未启用" if limit is None else str(limit)
 
 
 def parse_numstat(text: str) -> list[dict]:
@@ -49,15 +71,16 @@ def parse_name_status(text: str) -> set[str]:
 
 
 def evaluate(numstat_text: str, name_status_text: str = "",
-             new_file_limit: int = NEW_FILE_LIMIT,
-             total_limit: int = TOTAL_LIMIT) -> dict:
+             new_file_limit: int | None = NEW_FILE_LIMIT,
+             total_limit: int | None = TOTAL_LIMIT) -> dict:
     rows = parse_numstat(numstat_text)
     new_files = parse_name_status(name_status_text)
     violations: list[dict] = []
     total = 0
     for row in rows:
         total += row["added"] + row["deleted"]
-        if row["path"] in new_files and row["added"] > new_file_limit:
+        if (new_file_limit is not None and row["path"] in new_files
+                and row["added"] > new_file_limit):
             violations.append({
                 "kind": "new-file-too-large",
                 "path": row["path"],
@@ -66,7 +89,7 @@ def evaluate(numstat_text: str, name_status_text: str = "",
                 "message": (f"新增文件 {row['path']} 有 {row['added']} 行，"
                             f"超过 {new_file_limit} 行上限"),
             })
-    if total > total_limit:
+    if total_limit is not None and total > total_limit:
         violations.append({
             "kind": "total-change-too-large",
             "lines": total,
@@ -136,12 +159,19 @@ def main(argv: list[str] | None = None) -> int:
     base = args.base or _default_base()
     try:
         result = collect(base, args.head)
+        if (args.new_file_limit != NEW_FILE_LIMIT
+                or args.total_limit != TOTAL_LIMIT):
+            rng = f"{base}...{args.head}"
+            result = evaluate(_git("diff", "--numstat", rng),
+                              _git("diff", "--name-status", rng),
+                              args.new_file_limit, args.total_limit)
     except Exception as e:  # noqa: BLE001
         print(f"check-change-size: 无法计算 diff：{e}", file=sys.stderr)
         return 0 if args.warn else 1
 
     violations = result["violations"]
-    limits = (f"新增文件≤{args.new_file_limit} 行，总改动≤{args.total_limit} 行")
+    limits = (f"新增文件≤{_fmt_limit(args.new_file_limit)} 行，"
+              f"总改动≤{_fmt_limit(args.total_limit)} 行")
     if not violations:
         print(f"check-change-size: OK（总改动 {result['total']} 行；{limits}）")
         return 0
