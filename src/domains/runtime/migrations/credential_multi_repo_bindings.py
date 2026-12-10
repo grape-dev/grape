@@ -58,11 +58,9 @@ def _env_batch_size(name: str) -> int | None:
 
 
 #: 存量回填单批行数（每批一次加锁 + 一次提交，控制批内内存与锁持有长度）。
-#: 默认 200（与 docs/issue-5237/spec.md 口径一致）；env
-#: GRAPE_CREDENTIAL_REPO_BACKFILL_BATCH 可覆盖（非法/空值回落默认值）。
-_BACKFILL_DEFAULT_BATCH = 200
-_BACKFILL_BATCH_SIZE = (_env_batch_size("GRAPE_CREDENTIAL_REPO_BACKFILL_BATCH")
-                        or _BACKFILL_DEFAULT_BATCH)
+#: 默认不分批（一次性处理全部候选，不引入没有实测依据的固定值）；
+#: env GRAPE_CREDENTIAL_REPO_BACKFILL_BATCH 显式设置时才分批。
+_BACKFILL_BATCH_SIZE = _env_batch_size("GRAPE_CREDENTIAL_REPO_BACKFILL_BATCH")
 
 
 def ensure_credential_repo_bindings(conn=None) -> None:
