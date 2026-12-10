@@ -195,6 +195,74 @@ def exec_any(name: str, params: tuple = ()) -> int:
 
 # ---------- 仓库凭据（grape_t_repo_credentials 归 insight：唯一权威读写口）----------
 
+# ── Issue #6605：rc 读路径 schema 守卫（每进程一次探测）─────────────────────────
+# 非 owner 库只有跨域视图（列快照）或没有视图：缺列/缺关系时 RepoBotToken 的 rc
+# 查询必然 miss/报错并逐请求回落 legacy 列。kernel 的 token_resolver 经 tokens
+# 端口调本原语做读前守卫；探测走 kernel 的双方言 table_columns（探列单一入口），
+# 列缺失即「视图快照过期或关系缺失」（关系缺失表现为契约列全缺）。
+_RC_CONTRACT_COLUMNS = ("id", "repo_key", "cred_type", "value")
+_rc_schema_state: "dict | None" = None
+
+
+def reset_rc_schema_probe() -> None:
+    """清空 rc 契约探测缓存（测试/运维复检用；无外部副作用）。"""
+    global _rc_schema_state
+    _rc_schema_state = None
+
+
+def repo_credential_schema_ready() -> dict:
+    """rc 表契约列是否在位：``{ready, missing, probe_ok}``（每进程缓存）。
+
+    - ``ready=False, probe_ok=True`` → 关系缺失（列全缺）或视图快照缺列，调用方
+      应跳过 rc 查询并一次性告警；
+    - ``probe_ok=False`` → 探测自身失败（连接/方言异常），调用方不得据此拦截读路径
+      （保持原行为），与 #3897「探测异常只 WARN 不伪装缺列」同口径。
+    """
+    global _rc_schema_state
+    if _rc_schema_state is not None:
+        return _rc_schema_state
+    state: dict = {"ready": False, "missing": list(_RC_CONTRACT_COLUMNS), "probe_ok": False}
+    try:
+        with _any_cursor() as c:
+            present, probe_error = _rc_columns_probe(c)
+        if probe_error:
+            state = {"ready": False, "missing": [], "probe_ok": False, "error": probe_error}
+        else:
+            missing = [col for col in _RC_CONTRACT_COLUMNS if col not in present]
+            state = {"ready": not missing, "missing": missing, "probe_ok": True}
+    except Exception as _e:  # noqa: BLE001 - 探测失败不拦截读路径
+        state = {"ready": False, "missing": [], "probe_ok": False, "error": str(_e)}
+        log.warning(f"insight: rc schema probe failed: {_e}")
+    _rc_schema_state = state
+    return state
+
+
+def _rc_columns_probe(c) -> "tuple[set[str], str]":
+    """grape_t_repo_credentials 列集合探测（双方言；异常显式上报不吞）。
+
+    返回 ``(columns, error)``：``error != ""`` = 探测自身失败（驱动/权限/方言异常），
+    必须与「真无列」区分——把探测失败当缺列会伪装成「rc 关系缺失」（#6605 口径，
+    镜像 db_setup._managed_repos_columns_probe 的探列先例）。
+    """
+    try:
+        from src.kernel.session_manager import _is_mysql_backend
+
+        is_mysql = bool(_is_mysql_backend())
+    except Exception:  # noqa: BLE001 - 探不到后端按 sqlite 口径试 PRAGMA
+        is_mysql = False
+    try:
+        if is_mysql:
+            rows = c.execute(
+                "SELECT COLUMN_NAME FROM information_schema.columns "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='grape_t_repo_credentials'"
+            ).fetchall()
+            return {r[0] for r in rows}, ""
+        return {r[1] for r in c.execute(
+            "PRAGMA table_info(grape_t_repo_credentials)").fetchall()}, ""
+    except Exception as e:  # noqa: BLE001 - 探列失败显式上报，由调用方拒绝拦截读路径
+        return set(), str(e)
+
+
 def _invalidate_token_resolve_cache(repo_key: str) -> None:
     """Issue #3740：rc 写路径失效 kernel 的 RepoBotToken 解析缓存。
 
@@ -441,7 +509,8 @@ def rollup_dim_keys(exclude: str = "global") -> list[str]:
     return [r[0] for r in read_all_any("rollup_dim_keys", (exclude,))]
 
 
-__all__ += ["list_repo_credential_rows", "aggregate_llm_usage", "read_one_any", "read_all_any", "exec_any",
+__all__ += ["repo_credential_schema_ready", "reset_rc_schema_probe",
+            "list_repo_credential_rows", "aggregate_llm_usage", "read_one_any", "read_all_any", "exec_any",
             "rollup_dim_keys", "record_api_latency_any",
             "repo_credential_value", "repo_credential_meta", "upsert_repo_credential_value",
             "upsert_repo_credentials",
