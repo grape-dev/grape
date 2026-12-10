@@ -152,12 +152,15 @@ def table_columns_probe(c, table: str) -> "tuple[set[str], str]":
     if not _TABLE_IDENT_RE.match(str(table or "")):
         return set(), f"illegal table identifier: {table!r}"
     try:
+        rows = None
         try:
-            rows = c.execute(f"PRAGMA table_info({table})").fetchall() or []
-            if rows:
-                return {str(r[1]) for r in rows}, ""
-        except Exception:  # noqa: BLE001 - 裸 MySQL 无 PRAGMA，走 information_schema
-            pass
+            # PRAGMA 成功（含空行集）即权威结果：空 = 表不存在（sqlite/兼容层均如此），
+            # 不得因空而回退 information_schema——sqlite 上会把「缺表」误报成探测失败。
+            rows = c.execute(f"PRAGMA table_info({table})").fetchall()
+        except Exception:  # noqa: BLE001 - 裸 MySQL 游标无 PRAGMA（1064），走回退
+            rows = None
+        if rows is not None:
+            return {str(r[1]) for r in (rows or [])}, ""
         rows = c.execute(
             "SELECT COLUMN_NAME FROM information_schema.columns "
             f"WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{table}'").fetchall() or []

@@ -613,10 +613,12 @@ class RepoBotToken(TokenStrategy):
     def _resolve_bot_token(self, repo_key: str, field: str) -> "tuple[str, str, str]":
         """真正解析 bot token，返回 ``(token, source, cred_id)``。
 
-        source ∈ {``rc``, ``legacy``, ``legacy_rc_error``, ``none``, ``error``}：
-        ``error`` = 存储读失败、``legacy_rc_error`` = rc 读失败后回落的 legacy 值——
-        二者均不写缓存（瞬时故障不该被冻结一个 TTL）；``none`` = rc miss 且 legacy
-        列空（含 rc miss 标记，正是要缓存的那类重复解析）。
+        source ∈ {``rc``, ``legacy``, ``legacy_rc_error``, ``none``, ``error``,
+        ``rc_schema_missing`` / ``legacy_rc_schema_missing``（Issue #6605）}：
+        ``error`` = 存储读失败、``legacy_rc_error`` = rc 读失败后回落的 legacy 值；
+        ``*_rc_schema_missing`` = rc 契约列缺失（视图快照漂移）下跳过 rc 查询的
+        miss/回落——三者均不写缓存（瞬时/漂移态不该被冻结一个 TTL）；``none`` =
+        rc miss 且 legacy 列空（含 rc miss 标记，正是要缓存的那类重复解析）。
         审计口径 =「一次实际存储读一行」：缓存命中不经过本函数，故写入随缓存降频
         （Issue #3740 明列的写放大待消除项）。
         """
