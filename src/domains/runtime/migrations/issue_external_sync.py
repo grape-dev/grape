@@ -65,6 +65,7 @@ _COLUMNS = (
 
 
 def ensure_issue_external_sync_table() -> None:
+    """在 owner 域（runtime）库建表 + 索引；幂等。"""
     from src.kernel.config import log
     from src.kernel.owner_db import db_pair
 
@@ -82,6 +83,7 @@ def ensure_issue_external_sync_table() -> None:
 
 
 def _postcheck_issue_external_sync(conn=None) -> list:
+    """后置校验：表与两个索引都在位才盖章（缺任一不盖章，下次启动重试）。"""
     from src.kernel.config import log
     from src.kernel.owner_db import db_pair
 

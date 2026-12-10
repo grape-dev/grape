@@ -1,3 +1,28 @@
+"""技能分类切换（runtime 侧）：官方技能挂靠统一字典 l1/l2（迁移 202611230002）。
+
+背景（grapedev.cn 2026-11-22 线上实测）：全量技能 cat_l1_id=0——官方技能到
+统一字典（grape_t_category_dict）的挂靠从未落库，技能市场点任何新分类必然
+空列表。上游 202611210003 只做了「被删一级重挂 1010 + 老 category_id 清零」，
+没有把官方技能挂到保留一级的各二级上——本迁移补齐这一步。
+
+先例（QA A8/A11，2026-11-22 两轴审查）：迁移 SQL 必须住属主域 migrations 下
+（skill 归 runtime，configs/table_ownership.json）；src/api/db_setup.py 直写
+runtime/mgmt 表 = 新增跨域引用，tests/arch/test_foreign_table_refs.py 必红。
+注册仍由 src/api/db_setup.py 引导器做（register_migration(**MIGRATION)）。
+
+失败语义（两轴审查 Spec#2/#3；#4421 改双向差集）：
+  1. 探测前置到任何写之前：官方技能数为 0（全新库首启、skill sync 未跑）
+     时一字节不写、raise 不盖章，等 sync 拉到技能后下次启动整体收敛；
+  2. 双向差集判定（技能名单与映射表漂移分两类，告警/失败彻底分离）：
+     - 库内 official - 映射表 → raise 不盖章（真漏配：库里有技能没被覆盖，
+       不允许「部分挂靠却盖章」让漏网技能永久 cat_l1_id=0）；
+     - 映射表 - 库内 official → 聚合 1 条 WARNING 后跳过、不阻断盖章
+       （映射表残留死条目，需产品决策是否补注册/下线，另单跟踪）；
+  3. post_check 断言收敛结果（官方技能全挂靠 + category_id 清零）才盖章。
+
+domains=("runtime",)：三库模式由 runtime 进程执行（进程库即 runtime 库）；
+单库 / 测试不筛域、全量执行。幂等：纯 UPDATE，可重复执行。
+"""
 from __future__ import annotations
 
 #: 官方技能 → 二级分类 slug 映射（76 条）。
@@ -18,7 +43,7 @@ OFFICIAL_SKILL_L2_MAP = [
     ("blog-publish", "ops-content-goods"),
     ("blog-vod", "ops-content-goods"),
     ("build-debug", "it-rd-engineering"),
-    ("cce-terrapilot", "it-rd-infra"),
+    ("cce-terrapilot", "it-rd-infra"),  # CCE 容器部署/Terraform 规划（QA B2：dev official 在库）
     ("changelog-gen", "it-rd-ops-observability"),
     ("chat", "it-rd-grape-platform"),
     ("chat-cli", "it-rd-engineering"),
@@ -35,7 +60,7 @@ OFFICIAL_SKILL_L2_MAP = [
     ("domain-issue", "it-rd-ai-app"),
     ("domain-qa", "it-rd-ai-app"),
     ("domain-vod", "it-rd-ai-app"),
-    ("egress-test", "it-rd-test-quality"),
+    ("egress-test", "it-rd-test-quality"),  # QA B2：dev official 在库（出站域名声明验证）
     ("event-dialogue", "it-rd-engineering"),
     ("grape-skill-generator", "it-rd-grape-platform"),
     ("grape-skill-issue", "it-rd-grape-platform"),
@@ -92,6 +117,8 @@ OFFICIAL_SKILL_L2_MAP = [
 EXPECTED_DISTRIBUTION = {
     "it-rd-engineering": 29,
     "it-rd-ai-app": 14,
+    # QA B2（PR #1955）：dev official 在库的 cce-terrapilot（CCE/Terraform 部署）
+    # 与 egress-test（出站域名声明验证）补进名单后 infra 9→10、test-quality 1→2。
     "it-rd-infra": 10,
     "ops-content-goods": 7,
     "it-rd-grape-platform": 6,
@@ -103,6 +130,14 @@ EXPECTED_DISTRIBUTION = {
 
 
 def _resolve_ids() -> tuple[dict, dict]:
+    """l2 slug → (显式 id, 一级 id)：与种子同一套规则离线复算（不查库）。
+
+    种子数据/复算函数的单一真源在 kernel（src/kernel/category.py 的
+    CATEGORY_DICT_SEED / category_dict_seed_id）——import 的是**纯数据与
+    纯函数**，不触碰 mgmt 的表（跨域 SQL 才违反 P0-2 棘轮）；跨域共享走
+    kernel，不直接 import mgmt 模块（Issue #3168 QA Standards#2，先例
+    KEEP_L1_IDS）。mgmt / runtime 进程各自独立复算出同一结果。
+    """
     from src.kernel.category import (
         CATEGORY_DICT_SEED,
         category_dict_seed_id,
@@ -123,12 +158,19 @@ def _resolve_ids() -> tuple[dict, dict]:
 
 
 def cutover_official_skills(conn=None) -> None:
+    """官方技能挂 l1/l2 + 老 category_id 清零（幂等；失败 raise 不盖章）。
+
+    #4421：判定由「映射表与注册表单向全等 + all-or-nothing」改为双向差集——
+    库内多于映射表才是真漂移（raise），映射表多于库内仅聚合告警后跳过。
+    """
     from src.kernel.config import log
     from src.kernel.session_manager import db, db_lock
 
     if conn is None:
         conn = db
     map_names = {name for name, _ in OFFICIAL_SKILL_L2_MAP}
+    # ── 前置探测 + 一次性取库内 official 名单（先于一切写操作） ──
+    # 全新库首启时本迁移先于首轮 skill sync 执行；此刻一字节不写（Spec#3 半完成态）。
     with db_lock:
         c = conn.cursor()
         db_official = {
@@ -187,6 +229,7 @@ def cutover_official_skills(conn=None) -> None:
 
 
 def verify_official_skill_cutover(conn=None) -> None:
+    """后置校验（Issue #3648 / 两轴审查 Standards#3）：收敛可判定才盖章。"""
     from src.kernel.config import log
     from src.kernel.session_manager import db
 

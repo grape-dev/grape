@@ -1,3 +1,21 @@
+"""期望插件列 + 缺件安装队列表（迁移 202612040007，Issue #5490；dev 合并改号：001 已被 dev 盖章给 issue5462）。
+
+背景：
+- `agent_runtimes.desired_plugins` 此前只由 202611200006 补列、未进 schema_ddl
+  （新装库依赖迁移时序）；本迁移把该列纳入 runtime 域结构定义，并复用
+  `schema_ddl._AGENT_RUNTIMES_DDL` 作为单一 DDL 事实源。
+- 缺件协商 `plugin_negotiation._enqueue_unified_queue` 已 INSERT
+  `grape_t_plugin_install_requests`，但 schema 从未建表 → 入队异常被吞，队列恒不可用
+  （fallback comment 通道）。本迁移按 `CREATE TABLE IF NOT EXISTS` 幂等建表。
+
+归属：agent_runtimes 归 runtime（configs/table_ownership.json），缺件队列由
+`plugin_negotiation` 经 `db_pair("runtime")` 读写，同属 runtime 库。迁移登记
+`domains=("runtime",)`；连接走 `db_pair("runtime")`（三库模式落 runtime 库，
+单库模式回落进程默认库）。
+
+失败语义：建表/补列失败直接抛出（不盖章，下次启动重试）；post_check 断言表与
+列均在场才盖章。
+"""
 from __future__ import annotations
 
 _TABLE = "grape_t_plugin_install_requests"
@@ -28,6 +46,11 @@ VERSION = "202612040007"
 
 
 def _ensure_queue_indexes(c) -> None:
+    """A7（PR #2871）：队列查询索引（runtime_id / repo_key 过滤面）。
+
+    双后端择一执行（MySQL 无 IF NOT EXISTS 且 TEXT 列需前缀长度；SQLite 相反），
+    建索引失败仅告警不阻断盖章（同 webhook_inbox 索引范式）。
+    """
     from src.kernel.config import log
     from src.kernel.mysql_compat import get_db_backend
     from src.domains.runtime.schema_ddl import _PLUGIN_INSTALL_REQUESTS_INDEXES

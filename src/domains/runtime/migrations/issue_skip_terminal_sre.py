@@ -1,3 +1,8 @@
+"""组织下派子单标记：默认跳过末尾 SRE/部署节点。
+
+不复制场景；只在 ``issue`` 表记录 ``skip_terminal_sre``，由建单预检查忽略末尾
+SRE 的引擎/技能问题，并由派发入口在 SRE 真正被交办时短路完成。
+"""
 from __future__ import annotations
 
 TABLE = "issue"

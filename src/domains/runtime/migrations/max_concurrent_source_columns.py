@@ -1,4 +1,22 @@
+"""agent_runtimes 的 max_concurrent 派生来源列（迁移 202612040005）。
+
+Issue #4814 B：云引擎 ``max_concurrent`` 由 provider ``max_sandboxes`` 派生
+（``min(派生基线, max_sandboxes)``，只向下收敛）。原实现只做 ``min(现值, provider_max)``
+且**不记录来源**：一旦被收敛到 1，provider ``max_sandboxes`` 调回 5 后引擎仍永久锁在 1
+（现值已被改写，无从区分「用户手工配的 1」与「闸我们改的 1」），只能人工 SQL 修。
+
+本迁移补两列，让「是谁写的」可判定、且能恢复：
+
+- ``max_concurrent_source``：``manual``（人工设置）/ ``derived``（系统按 provider 派生）/
+  ``''``（历史行，未标记 → 视为 manual，绝不自动改写）；
+- ``max_concurrent_base``：派生前的原始值（用户基线）。provider 容量调高时按
+  ``min(base, provider_max)`` 回弹，而不是锁死在最低水位。
+
+幂等：``_ensure_column`` 先探列，可重复执行。存量行两列默认
+（``source=''`` / ``base=0``）即为「不动」语义，无回填脚本。
+"""
 TABLE = "agent_runtimes"
+#:: (列名, 列定义)
 COLUMNS = (
     ("max_concurrent_source", "TEXT DEFAULT ''"),
     ("max_concurrent_base", "INTEGER DEFAULT 0"),
@@ -12,6 +30,7 @@ def _cols(c, table: str) -> list:
 
 
 def add_max_concurrent_source_columns(conn=None) -> None:
+    """幂等补 2 列（存量库首跑/重跑都安全）。"""
     from src.api import db_setup as ds
     from src.kernel.session_manager import db, db_lock
 
@@ -30,6 +49,7 @@ def add_max_concurrent_source_columns(conn=None) -> None:
 
 
 def verify_max_concurrent_source_columns(conn=None) -> None:
+    """后置校验：两列齐全才盖章；缺任意一列即抛错（下次启动重试）。"""
     from src.kernel.config import log
     from src.kernel.session_manager import db
 

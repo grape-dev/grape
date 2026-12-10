@@ -1,3 +1,17 @@
+"""建 `grape_t_release_guard_cross_issue_audit` 到 runtime 域库（迁移 202611260005）。
+
+背景（Issue #4446）：发布前一致性断言的 `allow_cross_issue` 开关此前是死代码——请求体
+没有字段、7 个调用点全部不传，父子/关联单的协同写入只能恒 409。开关打通后，跨单写入
+必须可追溯（「谁在何时把哪条写进了哪张单」），故落一张审计表；DB 行 + INFO 日志双写，
+表不可写时降级为 WARNING 而不阻断已获准的写入。
+
+归属：审计表归 runtime（写路径 `src/domains/runtime/vcs/release_guard.py` 同域读写），
+`domains=("runtime",)` 只有 runtime 角色的进程会跑这条。
+
+版本号：202611260005 —— base(weekly-13) 已占 202611260001（org 场景 vod 节点补建）与
+202611260002（官方 org 场景模板刷新），arch 线另占 003（#4445 tmp-janitor 改号）与
+004（#3819 tool_call_id 补列），本号顺延未占用。
+"""
 from __future__ import annotations
 
 _TABLE = "grape_t_release_guard_cross_issue_audit"
@@ -22,6 +36,7 @@ _INDEXES = (
     f"CREATE INDEX IF NOT EXISTS idx_release_guard_audit_target ON {_TABLE}(target_issue)",
 )
 
+#: post_check 用：表 + 三索引都在位才算迁移到位（与 _INDEXES 一一对应）。
 INDEX_NAMES = (
     "idx_release_guard_audit_created",
     "idx_release_guard_audit_repo",
@@ -33,6 +48,7 @@ _COLUMNS = ("id", "session_key", "task_issue", "target_issue", "operation",
 
 
 def ensure_release_guard_audit_table() -> None:
+    """在 owner 域（runtime）库建表 + 索引；幂等。"""
     from src.kernel.config import log
     from src.kernel.session_manager import db, db_lock
 
@@ -57,6 +73,7 @@ def ensure_release_guard_audit_table() -> None:
 
 
 def _postcheck_release_guard_audit(conn=None) -> list:
+    """后置校验：表与三个索引都在位才盖章（缺任一则不盖章，下次启动重试）。"""
     from src.kernel.config import log
     from src.kernel.session_manager import db
 

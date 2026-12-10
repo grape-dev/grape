@@ -1,3 +1,30 @@
+"""Issue #4366：`events.agent_logs` 拆条进 append-only 子表 + 存量清理（可回滚）。
+
+背景
+----
+生产 2026-11-25 13:52–13:54 四台主控同时持有进程级 db_lock 78–121s：`report_messages`
+在全局锁内对 `events.agent_logs` 做「SELECT 全量 → 拼接 → UPDATE 整列」。单行最大
+852,523 字符（≈833KB），>100KB 66 行、>500KB 8 行；整列重写叠加 InnoDB 行锁排队，
+把毫秒级 UPDATE 拖成分钟级，claim/heartbeat/tags 全部排队（819 次 499、212 次 502）。
+
+本迁移做三件事（在线、幂等、可回滚，不长时间持有全局锁）：
+
+1. 补建 `grape_t_event_agent_logs`（append-only 明细）与 `grape_t_event_agent_logs_backup`
+   （存量快照）。新装库由 `runtime.schema_ddl` 直接建表，本迁移只为存量库补。
+2. 存量 `events.agent_logs` 按 JSON 拆条写入子表（单条 >8KB 截断、按 500 条/256KB 窗口裁剪），
+   原文先写备份表，再把旧列置 NULL —— 清理后 `MAX(LENGTH(agent_logs))` 对已迁移行为 0。
+3. 提供 `rollback_cleanup()`：从备份表恢复旧列并删除对应子表行（运维回滚入口 + 单测）。
+
+为什么必须拆条后置 NULL（而不是保留旧列双写）
+--------------------------------------------
+旧列只要还在被写，就仍然是「整列重写」的来源；灰度期由读侧 `get_agent_logs`
+「子表 + 旧列合并」兜住 direct 路径（direct executor 只在终态写旧列，不进 report_messages）。
+
+为什么不一次性持全局锁扫全表
+----------------------------
+`events` 是热表（41,991 行）。迁移按 `seq` keyset 分批（默认 100 事件/批），每批只在
+`db_lock` 内做短 insert/update，批间释放；批大小可用 `GRAPE_EVENT_AGENT_LOGS_BATCH` 调。
+"""
 from __future__ import annotations
 
 import json
@@ -33,6 +60,7 @@ _MIGRATION_CUTOFF: int | None = None
 
 
 def _db_setup():
+    """延迟取 db_setup（启动期循环导入：db_setup 在文件末尾才 import 本模块）。"""
     from src.api import db_setup
 
     return db_setup
@@ -51,6 +79,7 @@ def _batch_size() -> int:
 
 
 def _serialize_entry(entry: Any) -> tuple[str, int]:
+    """单条日志 → (JSON 文本, truncated)。超 MAX_ENTRY_BYTES 截断并标注。"""
     if not isinstance(entry, dict):
         entry = {"type": "log", "data": entry}
     try:
@@ -72,6 +101,7 @@ def _serialize_entry(entry: Any) -> tuple[str, int]:
 
 
 def _split_logs(prev_index: int, agent_logs_raw: str) -> list[tuple]:
+    """旧列 JSON → 子表行（保持顺序、按上限裁剪，仅保留最新窗口）。"""
     try:
         logs = json.loads(agent_logs_raw) if agent_logs_raw else []
     except Exception:
@@ -102,6 +132,7 @@ def _split_logs(prev_index: int, agent_logs_raw: str) -> list[tuple]:
 
 
 def ensure_tables(conn: Any = None) -> None:
+    """建主表 + 备份表（幂等；新装库由 schema_ddl 已建，这里只补存量库）。"""
     ds = _db_setup()
     conn = _migration_conn(conn)
     from src.domains.runtime.schema_ddl import (
@@ -125,6 +156,8 @@ def _null():
 
 
 def _trim_window(c, event_seq: int) -> None:
+    """按 500 条 / 256KB 窗口裁剪（从最旧删）。"""
+    # 行数窗口
     row = c.execute(
         f"SELECT MAX(idx) FROM {TABLE} WHERE event_seq=?", (event_seq,)).fetchone()
     max_idx = int((row[0] if row else 0) or 0)
@@ -145,6 +178,14 @@ def _trim_window(c, event_seq: int) -> None:
 
 
 def _trim_backup(c, watermark: "int | None" = None) -> int:
+    """备份表按 event_seq 窗口裁剪：保留最近 BACKUP_KEEP_EVENTS 个事件的快照。
+
+    ``watermark`` 是本次搬行推进到的事件水位（迁移批内传入当前 seq）；只裁
+    ``<= watermark - keep`` 的行，水位之后的备份（尚未搬行）一律不动。
+    不传水位时退化为按全表 MAX(event_seq) 计算（供 ``trim_backup_window`` 维护调用）。
+
+    返回删除行数。幂等：无可删行时返回 0。
+    """
     if watermark is None:
         row = c.execute(f"SELECT MAX(event_seq) FROM {BACKUP_TABLE}").fetchone()
         hi = int((row[0] if row else 0) or 0)
@@ -158,6 +199,7 @@ def _trim_backup(c, watermark: "int | None" = None) -> int:
 
 
 def trim_backup_window(conn: Any = None) -> int:
+    """维护入口：单独裁一次备份表（供 sweeper/运维脚本调用，与迁移内裁剪同口径）。"""
     ds = _db_setup()
     target = ds.db if conn is None else conn
     with ds.db_lock:
@@ -176,6 +218,7 @@ def trim_backup_window(conn: Any = None) -> int:
 
 
 def _current_cutoff(active) -> int:
+    """迁移起始水位 = ``MAX(events.seq)``；表缺失/空表按 0 处理。"""
     ds = _db_setup()
     c = active.cursor()
     if not ds._table_present(c, SOURCE_TABLE):
@@ -188,6 +231,7 @@ def _current_cutoff(active) -> int:
 
 
 def migrate_event_agent_logs(conn: Any = None) -> dict:
+    """建表 + 存量拆条清理；返回统计（日志/用例断言用）。"""
     global _MIGRATION_CUTOFF
     ds = _db_setup()
     ensure_tables(conn)
@@ -250,6 +294,14 @@ def migrate_event_agent_logs(conn: Any = None) -> dict:
 
 
 def rollback_cleanup(conn: Any = None) -> dict:
+    """回滚存量清理：备份表 → events.agent_logs，并删除对应子表行。
+
+    只恢复备份表里存在的事件（迁移过的事件）；其它事件不受影响。
+
+    Required-2：与 migrate 一样按 ``event_seq`` keyset 分批，批间提交释放
+    runtime 域锁——备份表里是 833KB 级存量原文，全表拉取+逐行写在锁内会把
+    进程级全局锁（单库拓扑）拖到分钟级，正是本 Issue 要消除的故障形态。
+    """
     ds = _db_setup()
     active = _migration_conn(conn)
     stats = {"restored": 0, "deleted_rows": 0, "batches": 0}
@@ -284,6 +336,15 @@ def rollback_cleanup(conn: Any = None) -> dict:
 
 
 def verify_event_agent_logs(conn: Any = None) -> None:
+    """post_check：主表在位且**迁移水位内的**旧列已无残留（NULL）。
+
+    Critical-1：判据必须以 fn 起始 ``MAX(events.seq)`` 为界。旧列仍在被终态写路径
+    （``_write_event_payload_fields``）与 direct 路径写入，若校验全表非 NULL，
+    滚动重启时其它实例完成任一任务就会把迁移判为「未收敛」→ 永不盖章 → 每次启动
+    重跑 fn 并把新写入的物化/一致性标注再次置 NULL。水位之后的写入属「迁移后写」，
+    不影响盖章。水位在无法确定时（既非本进程 fn 留档、备份表也无从推断）拒绝盖章，
+    让迁移在下次启动重跑，避免假绿。
+    """
     ds = _db_setup()
     if ds._owned_skip(TABLE, "post_check"):
         return
@@ -296,6 +357,7 @@ def verify_event_agent_logs(conn: Any = None) -> None:
         return
     cutoff = _MIGRATION_CUTOFF
     if cutoff is None:
+        # 跨进程/撞号 reconcile：从备份表最高 event_seq 还原水位（-1=无存量）
         if ds._table_present(c, BACKUP_TABLE):
             row = c.execute(f"SELECT MAX(event_seq) FROM {BACKUP_TABLE}").fetchone()
             if row and row[0] is not None:

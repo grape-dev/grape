@@ -1,3 +1,12 @@
+"""A2A 派发 fingerprint 幂等台账表（迁移 202611280003，Issue #4909）。
+
+背景：A2A 派发幂等台账（``UNIQUE(repo_key, fingerprint)``）必须对存量库生效。
+只把 DDL 加进冻结老轨 ``_NEW_TABLES`` 对已盖 legacy-stamp 的库无效（#4088/#785/
+#995 同型判例），表永不创建 → 并发去重静默失效。故注册 safe 迁移，幂等
+``CREATE TABLE IF NOT EXISTS``；失败抛出（不盖章、下次启动重试）。
+
+表归 runtime 域（三库拓扑落 ``<db_runtime>``），连接走 ``db_pair("runtime")``。
+"""
 from __future__ import annotations
 
 TABLE = "grape_t_a2a_dispatch_fingerprint"
@@ -20,6 +29,7 @@ DDL = (
 
 
 def ensure_a2a_dispatch_fingerprint_table() -> None:
+    """建表（幂等）；失败抛出由迁移执行器不盖章重试。"""
     from src.kernel.config import log
     from src.kernel.owner_db import db_pair
 
@@ -32,6 +42,7 @@ def ensure_a2a_dispatch_fingerprint_table() -> None:
 
 
 def verify_a2a_dispatch_fingerprint_table() -> None:
+    """post_check：表在场且关键列存在才盖章。"""
     from src.kernel.config import log
     from src.kernel.ddl_safety import table_columns
     from src.kernel.owner_db import db_pair
