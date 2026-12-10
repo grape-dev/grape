@@ -14867,3 +14867,19 @@ register_migration(
     domains=("runtime",),
     fn=_fn_attachments_json_column,
     post_check=_post_attachments_json_column,)
+# ===== Issue #6336：建单平台先落库 + GitHub/GitCode Issue 异步补挂表（202612070007，原 004 与安装机池冲突顺延）=====
+# reland #3561：建单请求周期只做本地可完成的工作并预分配 issue_number，权威外部建单
+# 与卡键迁移由后台 worker 按 issue_external_sync 状态机（pending→syncing→synced/failed）
+# 推进；补挂失败不阻断建单。新表只加进 _NEW_TABLES 对存量库无效，故登记本迁移建表。
+# 版本号 202612070007：原 202612070004 与本基线安装机池迁移同号异名（#3759 口径会判已执行跳过），顺延取 007（004=install-pool、005=agent-tasks-sandbox-server-url、006=add-install-host-server-url 已占）。
+from src.domains.runtime.migrations.issue_external_sync import (  # noqa: E402
+    ensure_issue_external_sync_table as _fn_issue_external_sync_table,
+    _postcheck_issue_external_sync as _post_issue_external_sync_table,
+)
+register_migration(
+    version="202612070007",
+    name="ensure-issue-external-sync-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_issue_external_sync_table,
+    post_check=_post_issue_external_sync_table,)

@@ -325,6 +325,28 @@ def count_sends(key: str, scene: str, window_seconds: int = WINDOW_SECONDS) -> i
 # 发送 / 校验编排
 # ---------------------------------------------------------------------------
 
+#: 限流类错误码：客户端该退避重试 → 429。
+SEND_RATE_LIMIT_CODES = frozenset({"RATE_LIMITED", "IP_LIMITED"})
+
+#: 发码失败的统一归类（Issue #6292）：其它错误码是服务端/上游故障 → 503。
+#: 两种 503 必须可区分：provider 未配置 = ``EMAIL_NOT_CONFIGURED``（路由在发码前判），
+#: 上游邮件服务不可用 = ``CODE_SEND_FAILED``；落库失败 = ``CODE_STORE_FAILED``。
+def send_failure_status(verdict: dict) -> int:
+    """发码失败 verdict → HTTP 状态：限流 429，其余服务端故障 503。"""
+    code = (verdict or {}).get("error_code") or "CODE_SEND_FAILED"
+    return 429 if code in SEND_RATE_LIMIT_CODES else 503
+
+
+def send_failure_reason(verdict: dict) -> str:
+    """发码失败 verdict → 结构化日志 reason（便于 Loki 检索区分故障面）。"""
+    code = (verdict or {}).get("error_code") or "CODE_SEND_FAILED"
+    if code in SEND_RATE_LIMIT_CODES:
+        return "rate_limited"
+    if code == "CODE_STORE_FAILED":
+        return "store_unavailable"
+    return "upstream_unavailable"
+
+
 def send_code(email: str, scene: str, ip: str = "", rate_limit_key: str = "",
               target: str = "") -> dict:
     """发送验证码。

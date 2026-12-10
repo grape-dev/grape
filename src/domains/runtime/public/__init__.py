@@ -8225,6 +8225,205 @@ def scene_skill_search(user_id: str, repo_key: str, q: str = "", scope: str = ""
         return total, [tuple(r) for r in (c.fetchall() or [])]
 
 
+def autopilot_skill_candidates(user_id: str, repo_key: str, q: str = "",
+                               scope: str = "") -> list[dict]:
+    """Autopilot 定时任务技能候选（问题 4，Issue #6274）。
+
+    候选口径（与场景/节点下拉不同：自动化是仓库级共享配置，允许复用仓库自建技能）：
+    - 当前仓库 repo 级技能：``scope='repo' AND owner_id=当前 repo_key``，**不限 agent_type**
+      （原先只按 ``agent_type=auto`` 严格等值过滤 → 全平台 auto 技能为 0 → 下拉恒空）；
+    - 通用技能：official 以及本人 user 档中 ``agent_type ∈ {'', 'auto'}``（历史内建包
+      agent_type 为空，仍视为通用/纯指令可复用）。
+
+    返回行字段：id / skill_name / display_name / scope / owner_id / description / agent_type。
+    """
+    _rk = str(repo_key or "").strip()
+    _uid = str(user_id or "")
+    if not _rk:
+        return []
+    conds = [
+        "is_active=1",
+        "("
+        "(scope='repo' AND owner_id=?) OR "
+        "(scope='official' AND (agent_type='' OR agent_type IS NULL OR agent_type='auto')) OR "
+        "(scope='user' AND owner_id=? AND (agent_type='' OR agent_type IS NULL OR agent_type='auto'))"
+        ")",
+    ]
+    params: list = [_rk, _uid]
+    _q = (q or "").strip()
+    if _q:
+        conds.append("(skill_name LIKE ? OR display_name LIKE ? OR description LIKE ?)")
+        _like = f"%{_q}%"
+        params.extend([_like, _like, _like])
+    _scope = (scope or "").strip()
+    if _scope:
+        conds.append("scope=?")
+        params.append(_scope)
+    order_by = ("ORDER BY CASE scope WHEN 'repo' THEN 0 WHEN 'official' THEN 1 "
+                "WHEN 'user' THEN 2 ELSE 9 END, skill_name")
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, skill_name, display_name, scope, owner_id, description, agent_type "
+            f"FROM skill WHERE {' AND '.join(conds)} {order_by}", params)
+        rows = [tuple(r) for r in (c.fetchall() or [])]
+    return [{"id": r[0], "skill_name": r[1], "display_name": r[2] or r[1],
+             "scope": r[3] or "", "owner_id": r[4] or "",
+             "description": r[5] or "", "agent_type": r[6] or ""} for r in rows]
+
+
+def serial_pr_release_allowed() -> bool:
+    """超时解除串行开关（Issue #6274 问题 3，默认关闭）。"""
+    from src.domains.runtime.engine.serial_pr_guard import serial_pr_release_on_timeout
+    return serial_pr_release_on_timeout()
+
+
+def _serial_pr_waiting_coding_issues(cutoff_str: str, limit: int) -> list:
+    """读取超过阈值仍未建 PR 的后序 coding issue（Issue #6274 问题 3）。
+
+    数据源：``events`` 表 coding 派发的 ``a2a_event`` 行。仍在非终态且创建时间早于阻塞
+    阈值 → 视为「后序 issue 超过阈值仍未建 PR」。有界（LIMIT）+ 独立 try/except：
+    查询失败只丢这一项，不连带其它告警指标。
+    """
+    try:
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT repo_key, issue_id, MIN(created_at) FROM events "
+                "WHERE event_type='a2a_event' AND agent_type='coding' "
+                "AND issue_id LIKE '#%' AND issue_id != '#0' "
+                "AND issue_id NOT LIKE '#pr_%' "
+                "AND status IN ('dispatched','running','blocked','pending_self_report') "
+                "AND created_at >= ? "
+                "GROUP BY repo_key, issue_id ORDER BY MIN(created_at) ASC LIMIT ?",
+                (cutoff_str, max(1, int(limit))))
+            return [tuple(r) for r in (c.fetchall() or [])]
+    except Exception as e:  # noqa: BLE001 - 单项指标失败不得连带其它指标
+        try:
+            from src.kernel.config import log as _log
+            _log.warning(f"serial_pr_block_metrics: waiting issue scan failed: {e}")
+        except Exception:
+            pass
+        return []
+
+
+def serial_pr_block_metrics(scan_limit: int | None = None) -> dict | None:
+    """按仓库统计「超过阈值的在途 PR」与「超时仍未建 PR 的后序 issue」（Issue #6274 问题 3）。
+
+    数据源：``events`` 表 PR 生命周期事件（opened/merged/closed）与 coding 派发事件
+    （``a2a_event``）。按 ``(repo_key, pr_number)`` 取最新一条 PR 事件为末态；末态为
+    opened 且持续超过 ``GRAPE_SERIAL_PR_BLOCK_HOURS``（默认 4h）→ 计为一条阻塞。后序
+    coding issue 派发后超过阈值仍无 PR → 也计为阻塞（原因 ``issue_no_pr``）。开启
+    ``GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT`` 时超时不再计阻塞（指标归 0 → 告警 resolved）。
+
+    返回 ``{repo_key: {serial_pr_blocked, pr_numbers, oldest_pr, max_age_hours,
+    blocked_items}}``；``blocked_items`` 每条含 issue 号 / PR 号 / 阻塞原因 / 时长，
+    供告警明细使用。窗口内出现过生命周期事件或等待 issue 的仓库都会出现（即使阻塞为 0），
+    供告警 resolved 收口。有界扫描 + 存在期过滤，查询失败返回 None（不影响其它指标，
+    也避免瞬时故障误 resolved）。
+    """
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from src.domains.runtime.engine.serial_pr_guard import (
+        evaluate_serial_pr_blocks, parse_event_ts,
+        serial_pr_block_threshold_seconds, serial_pr_release_on_timeout,
+        serial_pr_presence_seconds, serial_pr_scan_limit,
+    )
+    try:
+        from src.domains.runtime.event_store import _payload_pr_number
+    except Exception:
+        return None
+    now_ts = float(time.time())
+    cutoff = _dt.now(_tz.utc) - _td(seconds=serial_pr_presence_seconds())
+    cutoff_str = cutoff.strftime("%Y-%m-%d %H:%M:%S")
+    _limit = int(scan_limit) if scan_limit else serial_pr_scan_limit()
+    rows = []
+    try:
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT repo_key, event_type, created_at, payload, issue_id FROM events "
+                "WHERE event_type IN ('pull_request_opened','pull_request_merged',"
+                "'pull_request_closed') AND created_at >= ? "
+                "ORDER BY seq DESC LIMIT ?",
+                (cutoff_str, max(1, _limit)))
+            rows = [tuple(r) for r in (c.fetchall() or [])]
+    except Exception as e:  # noqa: BLE001 - 指标失败只丢本项，不连带其它告警指标
+        try:
+            from src.kernel.config import log as _log
+            _log.warning(f"serial_pr_block_metrics: events scan failed: {e}")
+        except Exception:
+            pass
+        return None
+    latest: dict = {}
+    for repo_key, event_type, created_at, payload, issue_id in rows:
+        repo = str(repo_key or "").strip()
+        if not repo:
+            continue
+        try:
+            _payload = payload
+            if isinstance(_payload, str):
+                import json as _json
+                _payload = _json.loads(_payload or "{}")
+            pr_num = _payload_pr_number(_payload if isinstance(_payload, dict) else {})
+        except Exception:
+            pr_num = ""
+        if not pr_num:
+            continue
+        key = (repo, pr_num)
+        if key in latest:
+            continue  # 已按 seq DESC 取到该 PR 的最新事件
+        _ts = parse_event_ts(created_at)
+        _state = str(event_type or "").rsplit("_", 1)[-1]  # opened / merged / closed
+        latest[key] = (repo, pr_num, _state, _ts, str(issue_id or "").strip())
+
+    # 等待 issue：先按存在期扫描，再在纯逻辑层按阻塞阈值（更短）判定。
+    _wait_cutoff_ts = now_ts - serial_pr_block_threshold_seconds()
+    waiting = []
+    for repo_key, issue_id, first_at in _serial_pr_waiting_coding_issues(
+            cutoff_str, _limit):
+        _since = parse_event_ts(first_at)
+        if _since is None or _since > _wait_cutoff_ts:
+            continue
+        waiting.append((str(repo_key or "").strip(), str(issue_id or "").strip(), _since))
+
+    return evaluate_serial_pr_blocks(
+        list(latest.values()), now_ts, serial_pr_block_threshold_seconds(),
+        serial_pr_release_on_timeout(), waiting_issues=waiting)
+
+
+def serial_pr_creation_allowed(repo_key: str, issue_number: str = "") -> dict:
+    """coding 侧建 PR 放行闸门（Issue #6274 问题 3）。
+
+    默认（超时解除串行关闭）：同仓库存在超过阈值的在途 PR，且不是当前 issue 自己的 PR
+    → 阻塞后序 issue 建 PR（返回 ``allowed=False`` + 阻塞明细，含 issue 号/原因/时长）。
+    开启 ``GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT`` → 恒放行（超时解除串行，后序 issue 可先建 PR）。
+    查询失败 fail-open（``allowed=True`` / ``reason=query_failed``），不误伤建 PR。
+    """
+    from src.domains.runtime.engine.serial_pr_guard import (
+        REASON_PR_PENDING_REVIEW, _normalize_issue)
+    rk = str(repo_key or "").strip()
+    if serial_pr_release_allowed():
+        return {"allowed": True, "reason": "release_on_timeout", "blocked": []}
+    metrics = serial_pr_block_metrics()
+    if metrics is None:
+        return {"allowed": True, "reason": "query_failed", "blocked": []}
+    m = metrics.get(rk) or {}
+    items = m.get("blocked_items") or []
+    cur = _normalize_issue(issue_number)
+    # 只按「前序 PR 待 review 超过阈值」放行判定；`issue_no_pr` 等待态只用于告警，
+    # 不参与建 PR 闸门（否则多个后序 issue 会互相以等待态阻塞成死锁）。
+    blockers = [it for it in items
+                if it.get("reason") == REASON_PR_PENDING_REVIEW
+                and (not cur or _normalize_issue(it.get("issue_id")) != cur)]
+    if blockers:
+        return {
+            "allowed": False,
+            "reason": "serial_pr_blocked",
+            "blocked": blockers,
+            "blocked_count": int(m.get("serial_pr_blocked") or 0),
+            "oldest_pr": m.get("oldest_pr") or 0,
+            "max_age_hours": m.get("max_age_hours") or 0.0,
+        }
+    return {"allowed": True, "reason": "no_block", "blocked": []}
+
+
 def runtime_with_credential(runtime_id) -> tuple | None:
     """引擎行 + 其凭据的 (credential_id, credential_scope, credential_owner_id)。"""
     with _any_cursor() as c:

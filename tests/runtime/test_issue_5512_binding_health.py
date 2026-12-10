@@ -60,13 +60,14 @@ def _mk_task(tid: str, status: str, *, seq=None, ago=0, pool=None, tag="qa",
             "pool_engine_ids, pool_engine_source, agent_session_id, issue_session_id, "
             "created_at, agent_type, pool_agent_type, repo_key, event_seq, pending_since, "
             "started_at, errors, attempts, runtime_session_id, prompt, skill_files, "
-            "serial_wait_since, no_session_redispatch_count) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "serial_wait_since, no_session_redispatch_count, completed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tid, status, runtime_id, tag, json.dumps(pool) if pool else "",
              source, tid + "-sess", isid, _iso(ago), tag, tag,
              "gitcode:x/5512", seq, None,
              _iso(0) if status in ("running", "dispatched") else None,
-             errors, 0, "", "test prompt", "{}", None, 0))
+             errors, 0, "", "test prompt", "{}", None, 0,
+             _iso(ago) if status in ("failed", "completed") else None))
         if seq:
             c.execute(
                 "INSERT OR REPLACE INTO events (seq, repo_key, event_type, status, scene_id) "
@@ -230,21 +231,30 @@ def test_stale_queued_task_unbound_fast_fails(monkeypatch):
 
 
 def test_binding_usable_but_never_claimed_degrades(monkeypatch):
-    """第二态：绑定可用但永不 claim（任务级绑定、非场景节点 uid）→ 达阈值降级留痕。"""
+    """第二态：绑定可用但永不 claim（任务级绑定、非场景节点 uid）→ 达阈值降级留痕。
+
+    历史失败行按未排序的引擎顺序写入（[55125, 55124] / [55124, 55125] 混排），
+    走真实 SQL 聚合同一绑定集合，证明顺序无关（SP2/SP3）。不 monkeypatch streak。
+    """
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import binding_health as bh
 
+    monkeypatch.setenv("BINDING_UNCLAIMED_DEGRADE_THRESHOLD", "3")
+    _mk_task("t_i5512_h1", "failed", ago=50, pool=[55125, 55124],
+             errors="在 900s 内未被认领，原因=池内引擎空闲但无 claimer 认领（unclaimed）")
+    _mk_task("t_i5512_h2", "failed", ago=40, pool=[55124, 55125],
+             errors="在 900s 内未被认领，原因=池内引擎空闲但无 claimer 认领（unclaimed）")
+    _mk_task("t_i5512_h3", "failed", ago=30, pool=[55125, 55124],
+             errors="在 900s 内未被认领，原因=池内引擎空闲但无 claimer 认领（unclaimed）")
     _mk_task("t_i5512_never", "queued",
-             ago=svc._STALE_QUEUED_THRESHOLD + 10, pool=[55124],
+             ago=svc._STALE_QUEUED_THRESHOLD + 10, pool=[55124, 55125],
              seq=EVT_BASE + 13, tag="qa")
     monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
         "scene_id": SCENE, "agent_type": "qa", "status": bh.BOUND,
-        "declared_count": 1, "resolved_count": 1,
+        "declared_count": 2, "resolved_count": 2,
         "declared_uids": [], "unresolved_uids": []}, raising=True)
     monkeypatch.setattr(svc, "_classify_unclaimed_reason",
                         lambda *a, **kw: "unclaimed", raising=True)
-    monkeypatch.setattr(svc, "_consecutive_unclaimed_streak_by_binding",
-                        lambda *a, **kw: 3, raising=True)
 
     svc._check_stale_queued_tasks()
 
@@ -351,6 +361,22 @@ def test_engine_status_partial_not_unbound(monkeypatch):
     assert st["unbound_nodes"] == [], "仍有在线实例的 partial 不应记 unbound"
     assert 7 in [e["id"] for e in st["engines"]]
     assert st["all_offline"] is False
+
+
+def test_engine_status_dangling_uids_do_not_fall_back_to_ids(monkeypatch):
+    """uids 非空但解析为空 → unbound，不得回落 ids（与派发 uid 路径同口径，S5）。"""
+    import src.domains.runtime.public as rp
+    from src.domains.mgmt.routes.scenes import _scene_engine_status
+
+    monkeypatch.setattr(rp, "runtime_ids_by_engine_uids",
+                        lambda uids: [0 for _ in uids], raising=True)
+    nodes = [{"id": "qa", "tag": "qa", "enabled": True,
+              "engine_runtime_uids": ["u1", "u2"],
+              "engine_runtime_ids": [55124, 55125]}]
+    st = _scene_engine_status(SCENE, nodes)
+    assert st["unbound_nodes"] == ["qa"], "uids 悬空须判 unbound，不回落 ids"
+    assert st["engines"] == []
+    assert st["all_offline"] is True
 
 
 # ===== 7. 周期巡检：active 场景 unbound 即产出可观测告警 =====

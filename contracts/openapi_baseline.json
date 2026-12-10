@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge dev into batch2 integration branch: resync OpenAPI baseline",
-  "source_commit": "0bcb4d804"
+  "change_reason": "sync dev before push",
+  "source_commit": "589562f5f9"
 }

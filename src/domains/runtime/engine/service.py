@@ -3099,6 +3099,8 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
     if not isinstance(attachments, list):
         attachments = []
     env = dict(env_extra or {})
+    # Issue #6299：任务 id 进运行时 env，worker 侧契约缺失告警可按 task_id 回溯。
+    env["GRAPE_TASK_ID"] = task_id
     for k, v in _collect_server_env(user_id, account, agent_type=agent_type).items():
         env.setdefault(k, v)
     # Issue #2225：会话级唯一暂存目录——平台只下发路径，worker 侧负责创建与回退。
@@ -11991,6 +11993,30 @@ def _binding_key(engine_ids) -> str:
     return json.dumps(_ids) if _ids else ""
 
 
+def _binding_set(engine_ids) -> frozenset:
+    """Issue #5512：任务级绑定集合（int 集合，顺序无关）。"""
+    try:
+        return frozenset(int(x) for x in (engine_ids or []) if int(x) > 0)
+    except (TypeError, ValueError):
+        return frozenset()
+
+
+def _stored_binding_set(stored) -> frozenset:
+    """解析 ``agent_tasks.pool_engine_ids`` 列存值 → int 集合。
+
+    写侧有多个入口（scheduler / event_pipeline / engine_select）各自对引擎
+    list 做 ``json.dumps``，顺序取决于查询返回序，未排序也无 ORDER BY；因此
+    不能按字符串精确匹配，只能解析后按集合比较。异常存值视为空集合。
+    """
+    if not stored:
+        return frozenset()
+    try:
+        _vals = json.loads(stored) if isinstance(stored, str) else stored
+    except (TypeError, ValueError):
+        return frozenset()
+    return _binding_set(_vals)
+
+
 def _consecutive_unclaimed_streak_by_binding(c, engine_ids, agent_type: str,
                                              limit: int = 20) -> int:
     """Issue #5512：同一任务级绑定集合最近连续 unclaimed 失败次数。
@@ -11998,27 +12024,37 @@ def _consecutive_unclaimed_streak_by_binding(c, engine_ids, agent_type: str,
     与按 scene 计数不同：issue_comment 触发的 QA 各自属于不同 scene，却绑定同一组
     engine（如 opencode/hwcloud）。以 pool_engine_ids 集合为键聚合，才能识别「绑定
     可用但永不 claim」的跨任务持续态。查询异常回落 0，不误触发降级。
-    Lock contract：调用方已持有锁。
+
+    列存值为未排序 JSON，故按集合等价逐行比较；不同绑定的行跳过而非中断，避免
+    其它绑定的任务打断本绑定的连续计数。扫描窗口按待匹配行数放大上限，命中
+    ``limit`` 条同绑定行即停。Lock contract：调用方已持有锁。
     """
-    key = _binding_key(engine_ids)
-    if not key:
+    target = _binding_set(engine_ids)
+    if not target:
         return 0
+    _scan = max(int(limit) * 50, 200)
     try:
         c.execute(
-            "SELECT status, errors FROM agent_tasks "
-            "WHERE pool_engine_ids=? AND agent_type=? "
+            "SELECT status, errors, pool_engine_ids FROM agent_tasks "
+            "WHERE agent_type=? "
             "AND status IN ('failed','completed') AND completed_at IS NOT NULL "
             "ORDER BY completed_at DESC LIMIT ?",
-            (key, agent_type or "", int(limit)))
+            (agent_type or "", _scan))
         rows = c.fetchall()
     except Exception as e:
         log.warning(f"_consecutive_unclaimed_streak_by_binding: query failed: {e}")
         return 0
     streak = 0
-    for status, errors in rows:
+    matched = 0
+    for status, errors, stored in rows:
+        if _stored_binding_set(stored) != target:
+            continue
         txt = (errors or "")
         if status == "failed" and "unclaimed" in txt.lower():
             streak += 1
+            matched += 1
+            if matched >= int(limit):
+                break
         else:
             break
     return streak
@@ -12366,7 +12402,7 @@ def _check_stale_queued_tasks():
                         _bind_bucket = _classify_unclaimed_reason(
                             c, _engine_ids, task_tag or "", repo_key=task_repo or "",
                             task_user_id=task_uid or 0, require_broadcast=_require_broadcast)
-                        if _bind_bucket in ("unclaimed", "all_busy"):
+                        if _bind_bucket == "unclaimed":
                             _bind_thr = _dt5512()
                             _bind_streak = _consecutive_unclaimed_streak_by_binding(
                                 c, _engine_ids, task_tag or "",

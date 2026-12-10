@@ -37,11 +37,17 @@ from ...channel.channel import (
 )
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import Type
+from ...ws_connection_lost_guard import install as _install_ws_lost_guard
 from .inbound import block_actions_to_inbound, envelope_payload, event_to_inbound
 from .outbound import SlackApiError, SlackClient, SlackSender
 from .resolvers import SlackRouteRegistry
 
 log = logging.getLogger(__name__)
+
+# Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
+# ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
+# 导入即装，覆盖本通道全部 ws_connect 入口（12.x 无该类时静默跳过）。
+_install_ws_lost_guard()
 
 ACK_DEADLINE_SECS = 3.0        # Slack 官方：envelope 必须 3s 内 ack
 SEEN_MAX = 2000                # A3：内存去重集上限（与飞书/钉钉同款）

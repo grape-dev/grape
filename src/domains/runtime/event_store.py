@@ -844,6 +844,12 @@ def mark_a2a_queue_expired(seq: int, reason: str = "") -> bool:
             return False
 
 
+# ====== Issue #5418：A2A 目标引擎不可达时的持久排队 ======
+A2A_QUEUE_REASON_ENGINE_UNREACHABLE = "engine_unreachable"
+A2A_QUEUE_TTL_DEFAULT_SECONDS = 86400
+A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS = 30
+
+
 def find_event_by_idempotency_key(repo_key: str, idempotency_key: str) -> dict | None:
     """Issue #544 L2：按 (repo_key, idempotency_key) 查已有 A2A 事件（核对/去重共用）。"""
     if not repo_key or not idempotency_key:

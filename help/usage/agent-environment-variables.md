@@ -28,14 +28,16 @@ GitCode 事件（Issue/PR/评论）
 | `RUNTIME_SERVER_URL` | **worker runtime / A2A 回连基址**（任务 server_url 同语义；`grape` 的 runtime 绑定命令用）。来源：`worker_connect_url`（未配置回退 `server_base_url`） | 全部 | `event_pipeline.py`（`_enqueue_pipeline_task` / `build_task_env`）/ 对话入队（`routes/chat.py`、`im/handler_async.py`、`im/vod_handler_async.py`、`runtime/scheduler.py`，均经 `resolve_task_server_env`）/ `agent.py` 本机或内网 worker 覆盖 |
 | `GRAPE_SESSION_TOKEN` | 会话级临时 token（`tk_`，task 生命周期内有效，终态失效） | 全部 | `service.py` `issue_session_token` |
 | `GRAPE_CLI_MODE` | CLI 命令过滤模式：`WORKER` = 只显示会话 token（`tk_`）可用的命令（dual + session_only），隐藏 user_only（agent 持 `tk_` 打了也 403） | 全部（注入 session token 的任务） | 随 `GRAPE_SESSION_TOKEN` 注入（`service.py` / `event_pipeline.py`） |
-| `TASK_TMPDIR` / `SESSION_DIR` | **会话级唯一暂存目录**（两者同值，形如 `/tmp/opencode/{task_id}`）。技能写临时 body/req/spec 文件必须用该目录，禁止固定名 `/tmp/opencode/body.md`；worker 侧缺失或不可写时回退工作区 `<workspace>/.tmp/<task-key>`（0o700，跨命令持久，交付 diff 统一排除 `.tmp/`），再回退 `mktemp -d` 并告警（Issue #2225 / #6017）。**atomcode 例外**：其 headless fs world 只认工位（cwd）为可写根，适配层在 env_extra 合并后把这两键改写为 `<workspace>/.tmp`（原值留 `GRAPE_ATOMCODE_TMPDIR_ORIGINAL`），该目录被 `.gitignore` 排除、不进入提交（Issue #6034） | 全部 | `service.py` `enqueue_task` 下发；`agent.py` / `direct_executor.py` / `scheduler.py` 创建校验；`engine/atomcode.py::prepare_env` 收敛 atomcode 临时目录 |
-| `GRAPE_SESSION_TMPDIR_FALLBACK` | `0` = 使用平台下发路径；`1` = 平台变量缺失/不可写，已回退 mktemp（日志有告警） | 全部 | worker / direct 执行前 `ensure_session_tmpdir` |
+| `TASK_TMPDIR` / `SESSION_DIR` | **会话级唯一暂存目录**（两者同值，形如 `/tmp/opencode/{task_id}`）。技能写临时 body/req/spec 文件必须用该目录，禁止固定名 `/tmp/opencode/body.md`；`/tmp` **不保证跨 bash 块持久**（沙箱为 tmpfs、容器重启即丢）。worker 侧按「存在 ≠ 可写 ≠ 持久」探测：缺失/不可写，或跨两次准备被清空、沙箱 tmpfs 时，回退工作区 `<workspace>/.tmp/<task-key>`（0o700，跨命令持久，交付 diff 统一排除 `.tmp/`），再回退 `mktemp -d` 并告警（Issue #2225 / #6017 / #6285）。**atomcode 例外**：其 headless fs world 只认工位（cwd）为可写根，适配层在 env_extra 合并后把这两键改写为 `<workspace>/.tmp`（原值留 `GRAPE_ATOMCODE_TMPDIR_ORIGINAL`），该目录被 `.gitignore` 排除、不进入提交（Issue #6034） | 全部 | `service.py` `enqueue_task` 下发；`agent.py` / `direct_executor.py` / `scheduler.py` 创建校验；`engine/atomcode.py::prepare_env` 收敛 atomcode 临时目录 |
+| `GRAPE_TASK_TMPDIR_ORIGINAL` | 平台原下发 `TASK_TMPDIR` 值；仅在实际发生回退时写入，便于诊断「被回退到工作区」的原路径（Issue #6285） | 全部 | worker / direct 执行前 `ensure_session_tmpdir` |
+| `GRAPE_SESSION_TMPDIR_FALLBACK` | `0` = 使用平台下发路径；`1` = 已回退（平台变量缺失/不可写、可写但不持久、沙箱 tmpfs），日志有告警 | 全部 | worker / direct 执行前 `ensure_session_tmpdir` |
 | `REPO_FULL_NAME` | `owner/repo` 仓库全名（服务端注入，原始语义）。**格式契约（#721）**：形如 `GTDTeam/CodeArts`——**无 host 前缀、无 provider 前缀（`gitcode:`/`github:`）、无 `.git` 后缀**；注入侧统一 `from_repo_key` 归一（幂等），runbook 拼接 clone URL 前仍应做一次归一兜底（见下「runbook clone URL 模板」） | 全部（devops 事件） | `_execute_agent` |
 | `REPO_OWNER` | **仓库属主（owner，组织或个人的泛化概念）**；从 repository 拆分，始终不含 `/repo` | 全部（devops 事件） | `_execute_agent`（`split_owner_repo`） |
 | `REPO_NAME` | 仓库名（repo，如 `grape`，即 `${REPO_FULL_NAME#*/}`） | 全部（devops 事件） | `_execute_agent`（`split_owner_repo`） |
 | `ACCOUNT` | **个人账号（webhook 触发人 / A2A 触发人，如 `Jason7602`）**；与仓库属主解耦，**解析为空时不会回退为仓库属主** | 全部（devops 事件） | `_execute_agent` / `_enqueue_pipeline_task`（`resolve_actor_account`：a2a_event 为 `payload.account` → `actor` → Issue `created_by`） |
 | `ISSUE_NUMBER` | Issue 编号（去 # 前缀的数字） | 事件任务（有 Issue） | `_execute_agent` |
 | `GRAPE_ISSUE_ID` | **需求卡片 id（issue 表主键，整数**；awaiting-input / pending-review / review-pass 的 `--issue_id` 用此值，**非 ISSUE_NUMBER**） | 事件任务（有 Issue） | `_execute_agent`（按 `(repo_key, issue_number)` 查卡片） |
+| `GRAPE_PR_TICKET_ID` | **PR 订阅审核点载体标识**，形如 `pr_<PR号>_<场景id>`（PR 无关联 Issue 时替代 `GRAPE_ISSUE_ID`）。非 CLI 调用可直接作 `pending-review` 的 `--issue_id`；CLI 0.3.4 只收纯数字，改用 `$PR_NUMBER`。**不**注入 `ISSUE_NUMBER`/`GRAPE_ISSUE_ID`（Issue #528 口径） | PR 订阅任务（PR 无关联 Issue） | `event_pipeline._inject_issue_pr_env`（Issue #3593）；hermes ACP env 白名单透传 |
 | `PR_NUMBER` | PR 编号 | 事件任务（有真实 PR） | `_execute_agent`（`_inject_issue_pr_env` → `_extract_pr_number`）：`payload.pr_number` → `evt._pr_sub_pr_number` 为显式来源、始终可信；仅 **PR/MR 实体事件**才开放对象结构来源（`payload.pull_request.{number,iid}` / `payload.merge_request.{number,iid}` / `payload.object_attributes.iid`），均为去 `#` 后纯数字，Issue #595。**note_hook_pr**：payload 优先（`noteable_iid` / `merge_request` / `pull_request`），缺失时从结构化 URL（`object_attributes.url` / `merge_request`、`pull_request` 的 `web_url`，形如 .../merge_requests/<N>）兜底，不从事件标题猜号，Issue #1579。**Issue #1802 口径**：Issue 实体事件的 `object_attributes.iid` 是 Issue 自身编号，**永不作 PR 号来源**；无真实关联 PR 时**静默不注入** `PR_NUMBER`（不写占位值、不用 `ISSUE_NUMBER` 顶替）；仅 PR/MR 实体解析失败才注入 `PR_NUMBER_PARSE_FAILED=1` 告警。**URL 兜底取到的号会先做一次存在性校验**（`_pr_number_exists`，60s 缓存；明确 404 才丢弃，查询异常按存在处理） |
 | `BOT_USERNAME` | 全局 bot 用户名（grape_bot）——**作者过滤/幂等查重必须用它**，缺失时不得退化为「按评论形态判定」 | 全部 devops 事件 + 定时调度（autopilot） | 四条执行路径统一 `_inject_bot_agent_env`（`event_pipeline` ×2 / `direct_executor` / `runtime/scheduler`）；`_resolve_bot_username` 解析为空时**打 warning 而非静默降级** |
 | `GRAPE_WORK_BRANCH` | 场景工作基线分支 | Coding/QA/SRE（git 类） | `_read_scene_work_branch` → env_extra |
@@ -76,7 +78,7 @@ GitCode 事件（Issue/PR/评论）
 > `DEVOPS_EVENT_TYPE` = **时机**（在响应什么触发事件，如 `issue_comment`/`push`，技能据此分派分支）。
 > 例：同一 `QA Agent`（名字恒为 `QA Agent`）可以在 `pr_opened`、`issue_comment` 等不同事件类型下被触发。
 
-## 会话级暂存目录（Issue #2225）
+## 会话级暂存目录（Issue #2225 / #6017 / #6285）
 
 共享 worker 上并发 Agent 会话共用固定名暂存文件会互相覆写，可能把其他 Issue 的正文写进线上 Issue/PR。
 平台为每个任务下发唯一暂存目录，技能应统一使用：
@@ -87,13 +89,27 @@ printf '%s' "$BODY" > "$TMP/body.md"
 ```
 
 - 平台只下发路径，worker/direct **在建树与 cwd rebind 之后**创建并做可写探针；目录名由 task_id 派生。
-- 平台变量已注入但路径不可写（只读 `/tmp` 等）→ 回退工作区 `<workspace>/.tmp/<task-key>`：
-  0o700、随 worktree 生命周期持久、跨 bash 调用同路径；交付判定统一按 `.tmp/` 排除，
-  不会把临时产物当成交付证据。再失败才回退 `mktemp -d`（`GRAPE_SESSION_TMPDIR_FALLBACK=1`），
-  不静默退回固定名。
+- **`/tmp` 不是持久目录**：沙箱把 `/tmp` 挂成私有 tmpfs，容器/沙箱重置即清空。`TASK_TMPDIR`
+  的存在与可写不能证明跨 bash 块持久（Issue #6285）。
+- 持久性探针：声明的 `/tmp` 路径首次准备时写入标记，**期望令牌持久化到工作区**
+  `<workspace>/.tmp/<task-key>/.grape-session-persist-expect`；下次准备（含跨进程重启/单次
+  prepare）比对标记，标记丢失（两次 bash 块之间被清空）判为非持久。`GRAPE_AGENT_SANDBOX`
+  开启时 `/tmp` 为 tmpfs，直接按非持久处理。探针失败 fail-open 回旧行为并 WARN——不因探测本身阻断任务。
+- **每次任务准备 + 执行前校验**：`ensure_session_tmpdir` 首次准备写探针与期望令牌并信任声明路径；
+  `verify_session_tmpdir` 供执行器在真正执行前复核（比对工作区期望令牌与声明目录探针），
+  清空则立即回退工作区。会话结束 `cleanup_session_tmpdir` 必须与声明路径一并清理工作区期望目录。
+- 平台变量已注入但路径不可写（只读 `/tmp` 等）或**可写但不持久** → 回退工作区
+  `<workspace>/.tmp/<task-key>`：0o700、随 worktree 生命周期持久、跨 bash 调用同路径；
+  交付判定统一按 `.tmp/` 排除，不会把临时产物当成交付证据。原下发值写入
+  `GRAPE_TASK_TMPDIR_ORIGINAL`。再失败才回退 `mktemp -d`
+  （`GRAPE_SESSION_TMPDIR_FALLBACK=1`），不静默退回固定名。
+- `/tmp` 可持久的既有环境（如未开沙箱的本机 worker）不触发回退、不打 WARN，行为不变。
 - 会话结束由执行器清理自身子目录（工作区回退只删本会话子目录，不删共享 `.tmp` 根）；
-  sweeper 另按 TTL 兜底清理 `/tmp/opencode` 存量平铺文件与超时会话子目录
-  （`SWEEPER_TASK_TMPDIR_TTL_SECONDS`，默认 7200 秒）。
+  sweeper 另按 TTL 仅兜底清理 `/tmp/opencode` 存量平铺文件与超时会话子目录
+  （`SWEEPER_TASK_TMPDIR_TTL_SECONDS`，默认 7200 秒），不清理工作区 `.tmp`。
+- **技能锚点文件**统一写 `$TASK_TMPDIR`；读取时若锚点缺失，先输出「环境不持久」诊断并
+  复核 `$GRAPE_TASK_TMPDIR_ORIGINAL` / `$GRAPE_SESSION_TMPDIR_FALLBACK`，**不得直接判定只读
+  （ro）**而把可写会话降级为只读交付。
 
 ## 发布前 Issue 号一致性断言（Issue #2225）
 

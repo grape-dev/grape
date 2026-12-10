@@ -4690,6 +4690,32 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
                          body=_body, related_issue_nums=related,
                           allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
+    # Issue #6274 问题 3：coding 侧建 PR 放行闸门。仅对 coding agent 的 ``feat/issue-N``
+    # 分支生效：同仓库存在超过阈值的在途 PR 且不是本 issue 自己的 PR 时，默认阻塞后序
+    # issue 建 PR；开启 ``GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT`` 后放行（超时解除串行）。
+    try:
+        if is_worker_session(user):
+            _gate_m = re.search(r"feat/issue-(\d+)", str(getattr(body, "head", "") or ""))
+            if _gate_m:
+                from src.kernel.repo_key import to_repo_key as _to_rk
+                _gate = _runtime_public.serial_pr_creation_allowed(
+                    _to_rk(f"{owner}/{repo}", p), _gate_m.group(1))
+                if not _gate.get("allowed", True):
+                    raise HTTPException(status_code=409, detail={
+                        "code": 409,
+                        "reason": "serial_pr_blocked",
+                        "message": (
+                            "同仓库存在超过阈值的在途 PR，后序 issue 暂不放行建 PR；"
+                            "开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 可超时解除串行"),
+                        "blocked": _gate.get("blocked") or [],
+                        "blocked_count": _gate.get("blocked_count") or 0,
+                        "oldest_pr": _gate.get("oldest_pr") or 0,
+                        "max_age_hours": _gate.get("max_age_hours") or 0.0,
+                    })
+    except HTTPException:
+        raise
+    except Exception as _gate_e:  # noqa: BLE001 - 闸门故障 fail-open，不误伤建 PR
+        log.warning(f"serial pr create gate failed (fail-open): {owner}/{repo}: {_gate_e}")
 
     # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。
     # Issue #728：自动关联走上下文过滤层——调用方未显式传 related_issue_nums 且

@@ -544,6 +544,11 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   var _sidebarReposQuery = '';
   var _sidebarProviders = [];       // Issue #5269：来源（gitcode/github/gitee...）多选筛选
   var _repoPickerOpen = false;
+  // Issue #6376：仓库下拉的组织就绪门控。_orgsReady 只在 /orgs 成功返回后置 true；
+  // 未就绪（含请求失败）时不画下拉，避免把未过滤的托管仓库全量当成可见集合。
+  // 就绪后由 _fetchOrgs 触发一次幂等重画（_sidebarAwaitingOrgs 标记有待重画）。
+  var _orgsReady = false;
+  var _sidebarAwaitingOrgs = false;
   // 语言切换后 i18n 会重写 [data-i18n] 元素；触发器/弹层文案由 JS 生成，
   // 标签不再挂 data-i18n（避免被回写成占位），改在这里按新语言重算一次。
   window.addEventListener('grape:langchange', function() {
@@ -645,6 +650,17 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
   }
 
+  // Issue #6376：仓库下拉可见集合按组织就绪状态确定：
+  //   未就绪（含请求失败）→ null，不画未过滤全量，等组织到达后由 _fetchOrgs 重画；
+  //   就绪                → 走唯一作用域入口 _scopedRepoList 过滤（个人空间不混入组织仓库，
+  //                         团队组织只看本组织），只过滤一次，无「过滤后为空就换全量」的回落。
+  function _scopeSidebarRepos(repos, state) {
+    state = state || {};
+    if (!state.ready) return null;
+    var ctx = state.ctx || _orgContext();
+    return _scopedRepoList(repos, ctx);
+  }
+
   // 仓库下拉统一渲染：关注组置顶 → 组织仓库 → 普通仓库按平台分组。
   function _renderSidebarRepoOptions(repos) {
     _sidebarReposAll = (repos || []).slice();
@@ -662,14 +678,16 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     var sel = $('repoSelect');
     if (!sel) return;
-    // 仓库下拉只展示「当前组织」作用域内的仓库：个人空间不混入组织仓库/团队组织仓库，
-    // 团队组织只展示该组织的仓库。组织清单未就绪时不做过滤（保持旧行为，避免误隐藏）。
-    // 组织作用域过滤（weekly-13 原逻辑）：个人空间不混入组织仓库，团队组织只看本组织。
-    // 唯一新增：如果过滤后一条都不剩（仓库 org_id 指向别的账号组织 / 已被置空），
-    // 才回落到全量清单，避免「明明有仓库却是空列表」。
-    // 与基线（weekly-13）一致：只按组织作用域过滤，不做「为空就回落全量」的兜底。
-    // 统一走 _scopedRepoList（组织清单未就绪时内部 fail-open）。
-    repos = _scopedRepoList(repos);
+    // Issue #6376：组织未就绪（含请求失败）不画未过滤全量，登记等待后由
+    // _fetchOrgs 就绪回调幂等重画一次；就绪后经 _scopeSidebarRepos 过滤。
+    var _orgState = { ready: _orgsReady };
+    if (_orgsReady) _orgState.ctx = _orgContext();
+    var _visible = _scopeSidebarRepos(repos, _orgState);
+    if (_visible === null) {
+      _sidebarAwaitingOrgs = true;
+      return;
+    }
+    repos = _visible;
     var current = currentRepo();
     var orgRepos = [];
     var normal = [];
@@ -799,7 +817,12 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (!wrap) return;
     // 与列表同作用域：来源标签只呈现当前组织作用域内真实可见的来源，
     // 否则跨组织账号会看到「有该来源标签、筛选却是 0 条」（架构守护附加观察）。
-    var pool = _scopedRepoList(_sidebarReposAll);
+    // Issue #6376：来源标签同样等组织就绪后再取可见集合；未就绪不渲染，避免闪现未过滤来源。
+    var pool = _scopeSidebarRepos(_sidebarReposAll, {
+      ready: _orgsReady,
+      ctx: _orgsReady ? _orgContext() : null
+    });
+    if (pool === null) { wrap.hidden = true; wrap.innerHTML = ''; return; }
     var present = _providersOfRepoList(pool);
     if (!present.length) { wrap.hidden = true; wrap.innerHTML = ''; return; }
     var order = (window.__REPO_PLATFORMS__ || [])
@@ -1637,16 +1660,28 @@ function loadEngineMeta() {
   // 「我的组织」，仓库下拉也会退化成「所有组织的托管仓库混在一起」。
   var _orgsFetchPromise = null;
   function _fetchOrgs(force) {
-    if (!force && window.__orgsList) return Promise.resolve(window.__orgsList);
+    if (!force && window.__orgsList) {
+      // __orgsList 只会由成功的 /orgs 响应写入；已有清单即视为组织就绪，
+      // 避免「清单在、就绪标记未置」导致下拉永远等不到重画（Issue #6376）。
+      _orgsReady = true;
+      return Promise.resolve(window.__orgsList);
+    }
     if (_orgsFetchPromise) return _orgsFetchPromise;
     _orgsFetchPromise = API.get('/orgs').then(function(orgs) {
       window.__orgsList = orgs || [];
       _cacheOrgs(window.__orgsList);
+      _orgsReady = true;
       return window.__orgsList;
     }).catch(function() {
       return window.__orgsList || [];
     }).then(function(list) {
       _orgsFetchPromise = null;
+      // Issue #6376：组织就绪后补一次绘制——之前因未就绪跳过的绘制（等待中）
+      // 在此幂等重画为过滤集合；请求失败则继续等待下一次 _fetchOrgs 成功。
+      if (_sidebarAwaitingOrgs) {
+        _sidebarAwaitingOrgs = false;
+        try { _paintSidebarRepoOptions(); } catch (_) {}
+      }
       return list;
     });
     return _orgsFetchPromise;
@@ -2374,6 +2409,7 @@ function loadEngineMeta() {
     API.get('/orgs').then(function(orgs) {
       window.__orgsList = orgs || [];
       _cacheOrgs(window.__orgsList);
+      _orgsReady = true;
       var target = (window.__orgsList).find(function(o) { return String(o.id) === String(orgId); });
       if (target && !target.is_personal) { _enterTeamOrgWorkbench(); return; }
       _loadOrgReposForSwitch(true);
@@ -2634,6 +2670,12 @@ function loadEngineMeta() {
     // 先拿组织清单：仓库下拉要按当前组织作用域过滤，且 currentRepo 可能缺 org_id
     //（深链 / 旧会话快照），需要用 /repos/managed 的 org_id 回填后再决定组织上下文。
     return _fetchOrgs().then(function(orgs) {
+      // Issue #6376：组织上下文缺失（如登出后重新登录）时先落个人组织，使
+      // /repos/managed 的 X-Org-ID 与后续作用域过滤同口径；已有选择不覆盖。
+      if (!localStorage.getItem('current_org_id') && orgs && orgs.length) {
+        var _pid = _personalOrgId(orgs);
+        if (_pid) localStorage.setItem('current_org_id', _pid);
+      }
       return API.get('/repos/managed').then(d => {
         const repos = d.repos || [];
         window._managedRepoMap = {};
@@ -3494,13 +3536,20 @@ function loadEngineMeta() {
     document.querySelectorAll('.sb-nav a').forEach(a => a.classList.remove('act'));
     const navEl = $('nav-' + view);
     if (navEl) navEl.classList.add('act');
-    // 场景·技能页面内的 tab 切换（skills/skill/scene-detail）也高亮场景·技能菜单
-    if (!navEl && (view === 'skills' || view === 'skill' || view === 'scene-detail')) {
+    // 场景·技能·插件视图是市场中心的页内页签，自身无侧栏锚点，统一回指高亮市场入口（Issue #6378）
+    let marketTab = false;
+    if (!navEl && (view === 'skills' || view === 'skill' || view === 'scene-detail' || view === 'plugins')) {
       const marketNav = $('nav-scene-market');
-      if (marketNav) marketNav.classList.add('act');
+      if (marketNav) {
+        marketNav.classList.add('act');
+        marketTab = true;
+      }
     }
     document.querySelectorAll('.sb-nav a').forEach(a => {
       const o = a.getAttribute('onclick') || '';
+      // 市场页内页签的 param 指向页内实体（技能/场景/插件名），不是侧栏导航参数；
+      // 若参与下面的 onclick 字面量匹配，会与同名侧栏项（如 'gitcode'）撞名而双重高亮（Issue #6378）
+      if (marketTab) return;
       if (param && o.includes("'" + param + "'")) a.classList.add('act');
       else if (!param && o === "nav('" + view + "')") a.classList.add('act');
     });
