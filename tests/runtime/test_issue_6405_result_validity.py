@@ -104,6 +104,24 @@ class TestAssessResultValidity:
             r = rv.assess_result_validity(text, issue_id="#198239")
             assert r["valid"] is True
 
+    def test_bracket_led_prose_not_misjudged_as_broken_json(self):
+        """``[`` 起头的纯文本（日志/步骤标记）不得误判为破损 JSON（MR 3545 r8）。"""
+        samples = [
+            "[INFO] 修复完成",
+            "[1] 第一步完成\n[2] 第二步完成",
+        ]
+        for text in samples:
+            r = rv.assess_result_validity(text, issue_id="#6405")
+            assert r["outcome"] == rv.OUTCOME_VALID, (
+                f"bracket-led prose misjudged as {r['outcome']}: {text!r}")
+            assert r["valid"] is True
+
+    def test_brace_led_broken_json_still_failed(self):
+        """``{`` 起头的破损 JSON 仍判 failed（收窄后回归保障）。"""
+        r = rv.assess_result_validity('{"actions": [1, 2,', issue_id="#6405")
+        assert r["outcome"] == rv.OUTCOME_FAILED
+        assert r["code"] == rv.CODE_STRUCTURE_INVALID
+
     def test_json_without_target_identity_is_valid(self):
         # 内部任务无编号可核对 → 不误杀可解析 JSON。
         r = rv.assess_result_validity(json.dumps({"status": "ok"}), issue_id="")

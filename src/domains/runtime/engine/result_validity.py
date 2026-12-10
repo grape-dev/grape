@@ -55,7 +55,9 @@ _FIELD_TYPES = {
 # 健康分聚合识别的 failure_category（与降级映射一致，供 health_scorer 独立计数）。
 ZERO_DELIVERY_CATEGORIES = ("empty_delivery", "result_invalid", "result_blocked")
 
-_JSON_START_RE = re.compile(r"^[\[{]")
+# 仅 ``{`` 起头才视为「结构化输出损坏」嫌疑：``[`` 起头的非 JSON 文本
+# （如 ``[INFO] 修复完成``、``[1] 第一步完成``）按纯文本放行，不误判为破损 JSON。
+_JSON_START_RE = re.compile(r"^\{")
 
 
 def _issue_number(issue_id) -> int:
@@ -124,6 +126,10 @@ def _find_json_document(text: str):
     else:
         # 只认 JSON 容器（对象/数组）；裸标量按纯文本处理，避免误判正常结论。
         return obj, "", isinstance(obj, (dict, list))
+    # ``[`` 起头但整段不是合法 JSON → 纯文本放行（如 ``[INFO] 修复完成``、
+    # ``[1] 第一步完成``）。仅 ``{`` 起头才按「结构化输出损坏」嫌疑处理。
+    if s[0] == "[":
+        return None, err, False
     start = next((i for i, ch in enumerate(s) if ch in "{["), -1)
     if start < 0:
         return None, err, False
