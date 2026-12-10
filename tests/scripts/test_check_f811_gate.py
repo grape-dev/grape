@@ -215,16 +215,44 @@ class TestMainVerdict:
         rc = f811.main()
         return rc, capsys.readouterr()
 
-    def test_missing_ruff_exits_nonzero(self, monkeypatch, capsys):
+    def test_missing_ruff_returns_env_missing_exit_code(self, monkeypatch, capsys):
         def _boom(target):
-            raise RuntimeError("ruff 不可用（当前解释器未安装）→ 门禁显式失败，不跳过")
+            raise f811.RuffMissing("ruff 不可用（当前解释器未安装，且 PATH 上找不到 ruff）")
 
         monkeypatch.setattr(sys, "argv", ["check_f811.py", "src"])
         monkeypatch.setattr(f811, "collect", _boom)
         rc = f811.main()
         err = capsys.readouterr().err
-        assert rc == 1
-        assert "ruff 不可用" in err
+        assert rc == 2
+        assert "环境缺失" in err
+
+    def test_env_missing_wording_distinguishable_from_violation(self, monkeypatch, capsys):
+        """exit 2 与 exit 1 的 stderr 文案必须可区分（审查节点按文案归因环境/代码）。"""
+
+        def _boom(target):
+            raise f811.RuffMissing("ruff 不可用（当前解释器未安装，且 PATH 上找不到 ruff）")
+
+        monkeypatch.setattr(sys, "argv", ["check_f811.py", "src"])
+        monkeypatch.setattr(f811, "collect", _boom)
+        f811.main()
+        env_err = capsys.readouterr().err
+
+        monkeypatch.setattr(f811, "collect", lambda t: [_hit("src/api/main.py", 758)])
+        monkeypatch.setattr(f811, "load_baseline", lambda: {"total": 0, "items": []})
+        f811.main()
+        viol_err = capsys.readouterr().err
+
+        assert "SKIP" in env_err and "环境缺失" in env_err
+        assert "新增" in viol_err and "SKIP" not in viol_err
+
+    def test_ruff_missing_is_runtimeerror_subclass(self):
+        """RuffMissing 仍是 RuntimeError 子类：既有 RuntimeError 捕获契约不破。"""
+        assert issubclass(f811.RuffMissing, RuntimeError)
+
+    def test_collect_missing_ruff_raises_ruff_missing(self, monkeypatch):
+        monkeypatch.setattr(f811, "_ruff_available", lambda: False)
+        with pytest.raises(f811.RuffMissing, match="ruff 不可用"):
+            f811.collect("src")
 
     def test_not_above_baseline_passes(self, monkeypatch, capsys):
         rc, out = self._run_main(monkeypatch, capsys, hits=[],
@@ -259,7 +287,7 @@ class TestRealInvocation:
         # 探测必须与脚本实际执行同源（Issue #5329：`_ruff_available()` 认 PATH 上的
         # ruff，而 find_spec 只看本解释器 → QA 工位形态下两判定分叉、本用例恒红）。
         if not f811._ruff_available():
-            assert proc.returncode == 1, proc.stdout
+            assert proc.returncode == 2, proc.stdout
             assert "ruff 不可用" in proc.stderr
         else:
             # 修法②：空扫描根 fail-closed，0 个 Python 文件不得伪装成通过。
