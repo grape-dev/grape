@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "rebaseline: #5993 capability bit + #5237 repo bindings; align footers across shell copy and baselines",
-  "source_commit": "48df6869b2"
+  "change_reason": "rebaseline after superseded commit rewrite; footer anchored to cb6c3f0c98",
+  "source_commit": "cb6c3f0c98"
 }

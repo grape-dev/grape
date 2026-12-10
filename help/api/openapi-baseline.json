@@ -41270,8 +41270,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "48df6869b2",
-  "x-generated-at": "2026-12-10T07:17:59.112233+00:00",
-  "change_reason": "rebaseline: #5993 capability bit + #5237 repo bindings; align footers across shell copy and baselines",
-  "updated_at": "2026-12-10T07:17:59.117274+00:00"
+  "x-source-commit": "cb6c3f0c98",
+  "x-generated-at": "2026-12-10T09:21:17.401439+00:00",
+  "change_reason": "rebaseline after superseded commit rewrite; footer anchored to cb6c3f0c98",
+  "updated_at": "2026-12-10T09:21:17.404973+00:00"
 }
