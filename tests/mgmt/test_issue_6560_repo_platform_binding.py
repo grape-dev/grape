@@ -45,7 +45,7 @@ class _FakeDB:
 
 
 def _setup(tmp_path, monkeypatch):
-    conn = sqlite3.connect(tmp_path / "c.db")
+    conn = sqlite3.connect(tmp_path / "c.db", check_same_thread=False)
     conn.execute(DDL)
     conn.executemany(
         "INSERT INTO user_repos (user_id, repo_key) VALUES (?,?)",
@@ -126,3 +126,42 @@ def test_member_hides_never_bound_platform_rows(monkeypatch):
     assert r.status_code == 200, r.text
     keys = [x["repo_key"] for x in r.json()["repos"]]
     assert keys == ["gitcode:u6560/own"], r.json()
+
+
+def test_sync_route_prunes_never_bound_platform_rows(tmp_path, monkeypatch):
+    """POST /api/repos/sync 落库时清掉从未绑定平台的残留行（写侧自愈的端到端看护）。"""
+    from src.api.deps import require_org_member
+    from src.api.main import app
+    import src.domains.platform.public as platform_public
+    from src.domains.mgmt.auth import grape_account_db as gad
+    from src.domains.mgmt.routes import repos as repos_route
+    from src.domains.mgmt.user import db as user_db
+
+    conn, _udb = _setup(tmp_path, monkeypatch)
+    user = {"id": "33", "username": "u33", "auth_type": "jwt", "org_id": 0}
+    app.dependency_overrides[require_org_member] = lambda: user
+
+    monkeypatch.setattr(repos_route, "_repo_listable_providers",
+                        lambda: {"gitcode", "github", "gitee"})
+    monkeypatch.setattr(platform_public, "is_platform_visible", lambda p: True)
+    monkeypatch.setattr(gad, "list_platform_links", lambda uid: [{
+        "provider": "gitcode", "source": "identity", "status": 1,
+        "token_usable": True, "has_pat_token": False,
+        "has_oauth_token": True, "external_login": "u33",
+    }])
+    monkeypatch.setattr(repos_route, "with_oauth_token",
+                        lambda user, provider, fn, *a, **kw: [
+                            {"repo_key": f"{provider}:a/1", "full_name": "a/1",
+                             "owner": "a", "name": "1", "role": "Admin", "is_admin": 1}])
+    monkeypatch.setattr(repos_route, "_start_stale_probe_async", lambda *a, **kw: None)
+    monkeypatch.setattr(user_db, "get_user_repo_favorites", lambda uid: {})
+
+    try:
+        r = TestClient(app).post("/api/repos/sync")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert r.status_code == 200, r.text
+    keys = {row[0] for row in conn.execute(
+        "SELECT repo_key FROM user_repos WHERE user_id='33'")}
+    assert keys == {"gitcode:a/1"}, "可同步平台外的残留行必须被写侧自愈清除"
