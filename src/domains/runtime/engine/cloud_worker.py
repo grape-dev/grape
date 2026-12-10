@@ -2234,9 +2234,29 @@ async def _reconcile_sandboxes_on_startup(provider_configs, device: str = "") ->
     return _report
 
 
-async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed, device_name):
-    from src.domains.runtime.engine.agent import _run_loop as run_loop
+def _retire_revoked_credential(reason: str) -> None:
+    """凭据吊销时退役自己的 unit，再把原因交给调用方退出。
 
+    只退出不退役不够：unit 仍带 Restart=on-failure 与开机自启的 wants 软链，
+    主控重启后 systemd 会再拉起一轮注定 401 的进程，直到按地址鉴权预算把整个
+    来源地址 ban 掉（#4347）。
+    """
+    from src.domains.runtime.engine.worker_retire import retire_unit
+    retire_unit(f"credential revoked ({reason})")
+
+
+async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed, device_name):
+    """cloud_worker 主循环——复用 agent.py 的 run_loop，注入 _execute_fn。
+
+    另起后台任务定期刷新模板（60s）→ 对比 runtime_info → 变化的更新。
+    runtime_ids 传 list（原地修改共享引用）——refresh 下线的引擎从中剔除，
+    否则 run_loop 的心跳会把已下线引擎刷回 online（心跳 UPDATE 无条件 online）。
+    """
+    from src.domains.runtime.engine.agent import _run_loop as run_loop  # [沙箱迁移] main 谱系为 _run_loop（私有名）；签名含 _execute_fn 注入位
+    from src.domains.runtime.engine.agent import _note_credential_invalid
+    from src.domains.runtime.engine.client import CredentialRevokedError
+
+    # rid → name 反查（engine_by_rid 是 rid→实例名）
     _name_by_rid = {rid: (nm or "").split("-")[0] for rid, nm in (engine_by_rid or {}).items()}
 
     # 后台模板刷新任务
@@ -2343,7 +2363,12 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                         # [N=5 用户裁定 2026-10-30] 401 是确定性证据(网络抖动产生超时/连接错误而非 401),
                         # 5 次(~75s)足够容错真 TLS hiccup 又不拖吊销判定
                         if _whoami_401_streak >= 5:
-                            log.error("credential revoked (whoami 401/403 x5), exiting")
+                            log.error("credential revoked (whoami 401/403 x5), retiring")
+                            # 先落终态再退役：重启后由启动闸门零 HTTP 拦下；unit 退场
+                            # （disable --now）挡住 systemd 的 Restart + 开机 wants 软链。
+                            _note_credential_invalid(client, device_name, installed,
+                                                     reason="401/403 on whoami x5")
+                            _retire_revoked_credential("whoami 401/403 x5")
                             import sys as _sys
                             _sys.exit(1)
                     except Exception as _we:
@@ -2379,7 +2404,10 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                 log.warning(f"[refresh] credential revoked streak={_whoami_401_streak}")
                 # [N=5 用户裁定 2026-10-30] 同 whoami 路径统一(原 10 偏保守——401 确定性证据无需长窗口)
                 if _whoami_401_streak >= 5:
-                    log.error("credential revoked (refresh 401 x5), exiting")
+                    log.error("credential revoked (refresh 401 x5), retiring")
+                    _note_credential_invalid(client, device_name, installed,
+                                             reason="401 on template refresh x5")
+                    _retire_revoked_credential("refresh 401 x5")
                     import sys as _sys
                     _sys.exit(1)
             except Exception as e:
@@ -2406,6 +2434,14 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
             # 注入云沙箱执行函数（tracked 版：登记活跃任务集，收割线程据此排除在跑任务）
             _execute_fn=_cloud_execute_task_tracked,
         )
+    except CredentialRevokedError as _revoked:
+        # claim(共享 run_loop 已落一次)/心跳/任务执行期的 401 从这里穿出。先落终态
+        # 再退役上抛：重启后由启动闸门零 HTTP 拦下，unit 也不再被 systemd 拉起——
+        # 只退出的话两条重启通道（daemon 与 systemd）都会把同一条 401 再打一轮。
+        _note_credential_invalid(client, device_name, _installed_live,
+                                 reason=f"credential revoked in run loop ({_revoked})")
+        _retire_revoked_credential(str(_revoked))
+        raise
     finally:
         _refresh_task.cancel()
         try:
@@ -2459,6 +2495,14 @@ def main():
     # 的唯一通道。**不可单独回滚本映射**，否则 cloud_worker 的 bwrap 白名单静默断。
     os.environ.setdefault("RUNTIME_TOKEN", worker_key)
 
+    # Issue #3878：启动闸门——上一进程已把该 token 判死（401/403 终态落盘）且 token
+    # 未换 → 零 HTTP 退出（42）。cloud worker 的心跳/claim/任务执行 401 都发生在本
+    # 进程，闸门缺席时 daemon/看门狗只会把同一条 401 再打一轮。
+    from src.domains.runtime.engine.agent import _startup_credential_guard
+    if _startup_credential_guard(worker_key):
+        raise SystemExit(42)
+
+    # 沙箱组件初始化（和 agent.py 一致）
     try:
         from src.domains.runtime.agents.sandbox.bootstrap import init_sandbox_components
         init_sandbox_components()
@@ -2690,7 +2734,8 @@ def main():
                  f"{_probe_failed + _deferred} pending (failed/deferred)")
         return out, _probe_failed + _deferred
 
-    from src.domains.runtime.engine.client import RuntimeClient
+    from src.domains.runtime.engine.agent import _clear_credential_terminal, _note_credential_invalid
+    from src.domains.runtime.engine.client import CredentialRevokedError, RuntimeClient
 
     async def _amain() -> int:
         client = RuntimeClient(config["server_url"], worker_key)
@@ -2699,6 +2744,14 @@ def main():
 
         try:
             templates = await client.get_templates()
+        except CredentialRevokedError as _revoked:
+            # 重启后的第一个请求就是这里：401 说明凭据已吊销。先落终态（下次拉起由
+            # 启动闸门零 HTTP 拦下），再退役 unit（Restart=on-failure 不再复活）。
+            log.error(f"credential revoked while fetching sandbox-templates: {_revoked}")
+            _note_credential_invalid(client, device, [],
+                                     reason=f"401 on startup templates ({_revoked})")
+            _retire_revoked_credential(str(_revoked))
+            return 1
         except Exception as e:
             log.error(f"Failed to fetch sandbox-templates on startup: {e}")
         # [对接优先 2026-10-30 用户裁定] 空模板/空引擎不再拒启——安装成功的语义
@@ -2712,11 +2765,19 @@ def main():
                      "Bind engines on the grape WebUI (platform detail page); they will register within ~60s "
                      "via the template refresh loop.")
 
-        ids, probe_url = await client.register(
-            runtimes, device_name=device,
-            cli_version="cloud-worker-1.0",
-            provider="",
-        )
+        try:
+            ids, probe_url = await client.register(
+                runtimes, device_name=device,
+                cli_version="cloud-worker-1.0",
+                provider="",
+            )
+        except CredentialRevokedError as _revoked:
+            # 注册被 401 拒绝 = 凭据吊销；先落终态再退役，然后退出。
+            _note_credential_invalid(client, device, runtimes,
+                                     reason=f"401 on startup register ({_revoked})")
+            log.error(f"register rejected with a revoked credential: {_revoked}")
+            _retire_revoked_credential(str(_revoked))
+            return 1
         if not ids:
             # [对接优先] 空引擎列表的 register 返回空 ids 也放行(引擎列表本来就空,
             # 服务端没有 rid 可分配)——服务连通即对接成功
@@ -2726,6 +2787,10 @@ def main():
             else:
                 log.error("Register failed (check key file / server URL) (exit_code=4)")
                 return 4
+
+        # Issue #3878：注册成功 = 服务端认可当前 token ——清除历史终态（终态只对
+        # 被拒绝的 token 有效，换 token / 服务端误判撤销时由此自愈）。
+        _clear_credential_terminal()
 
         # _expand_templates 已按 cubesandbox 优先排序，ids 顺序与 runtimes 一致
         # 初始化 _refresh_templates 的缓存——避免首次心跳刷新全量重复注册

@@ -71,7 +71,8 @@ _credential_revoked = asyncio.Event()
 # 客户端三件事：
 #   1. 按状态码分流：401/403 → 永久错误（落本地终态 + ERROR 告警 + 停止重注册）；
 #      网络/5xx/超时保持既有退避重试；
-#   2. 本地终态文件（~/.grape/worker-credential-state.json，token sha256 锚定）：
+#   2. 本地终态文件（安装形态落 `<install>/data/worker-credential-state.json`，
+#      源码裸跑回退 `~/.grape`；token sha256 锚定）：
 #      daemon/看门狗拉起重启时若 RUNTIME_TOKEN 未换（hash 一致）→ 不发任何注册
 #      请求直接退出（42），把「重启重放 401」的最后一环也止住；
 #   3. 恢复只认显式人工动作：换新 token（hash 不同自动失效）/ 删除终态文件 /
@@ -80,8 +81,36 @@ RUNTIME_CREDENTIAL_INVALID = "RUNTIME_CREDENTIAL_INVALID"
 CREDENTIAL_STATE_FILENAME = "worker-credential-state.json"
 
 
+def _own_install_dir() -> str:
+    """本实例安装根（`RUNTIME_INSTALL_DIR` 显式优先，否则按模块位置回推）。
+
+    一个安装目录 = 一个 worker 实例，实例级状态落在这里才不会被同机其它实例覆盖。
+    """
+    _dir = (os.environ.get("RUNTIME_INSTALL_DIR") or "").strip()
+    if _dir:
+        return _dir
+    # 模块位于 <install>/src/domains/runtime/engine/，逐层回推到安装根。
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))))))
+
+
 def _credential_state_path():
+    """凭据终态文件路径：跟安装根走，源码裸跑才回退 ~/.grape。
+
+    同机可并存多个 worker 实例（`/opt/grape-cw/<uid8>`、普通线、`--dir` 实例），
+    各持不同 token；机器级单份文件被后写者整文件覆盖后，先写者的终态即失忆，
+    被 daemon/看门狗拉起时重放 401。真实安装（有 VERSION）落 `<install>/data/`；
+    源码裸跑回退 `cache_dir()`（GRAPE_CONFIG_DIR 可覆盖，测试注入口）。
+    """
+    import pathlib
     from src.domains.runtime.engine.contract_guard import cache_dir
+    _install = _own_install_dir()
+    if _install and os.path.isfile(os.path.join(_install, "VERSION")):
+        _data = os.path.join(_install, "data")
+        _writable = (os.access(_data, os.W_OK) if os.path.isdir(_data)
+                     else os.access(_install, os.W_OK))
+        if _writable:
+            return pathlib.Path(_data) / CREDENTIAL_STATE_FILENAME
     return cache_dir() / CREDENTIAL_STATE_FILENAME
 
 
@@ -2092,15 +2121,8 @@ def _model_gate_state_file_candidates() -> list[str]:
         out.append(os.path.join(config_dir(), name))
     except Exception:
         pass
-    # 沙箱/自定义安装形态：`install-worker.sh:208` 的 `CFG_DIR="$INSTALL_DIR/etc"`。
-    # 安装目录优先取显式 `RUNTIME_INSTALL_DIR`，否则按本模块位置回推（与
-    # `agent._auto_upgrade` 同口径：engine/ → runtime/ → domains/ → src/ → 安装根）。
-    install_dir = (os.environ.get("RUNTIME_INSTALL_DIR") or "").strip()
-    if not install_dir:
-        # engine/ → runtime/ → domains/ → src/ → 安装根（与 `_auto_upgrade` 同口径）
-        install_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.abspath(__file__))))))
-    out.append(os.path.join(install_dir, "etc", name))
+    # 沙箱/自定义安装形态：安装期状态落 `$INSTALL_DIR/etc`（`install-worker.sh` 的 CFG_DIR）。
+    out.append(os.path.join(_own_install_dir(), "etc", name))
     out.append(os.path.join("/etc/grape", name))
     return out
 
@@ -6083,10 +6105,7 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             log.error(f"Auto-upgrade: download install script failed: {r.stderr[-300:]}")
             return False
 
-        _install_dir = os.environ.get("RUNTIME_INSTALL_DIR", "")
-        if not _install_dir:
-            _here = os.path.dirname(os.path.abspath(__file__))
-            _install_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(_here))))
+        _install_dir = _own_install_dir()
 
         _upgrade_env = dict(os.environ)
         _upgrade_env["TOKEN"] = token

@@ -964,7 +964,8 @@ jobs:
                             tests/runtime/test_platform_disabled_switch.py \
                             tests/runtime/test_pull_worker.py \
                             tests/runtime/test_pull_worker_guard.py \
-                            tests/runtime/test_pull_worker_retire.py \
+                            tests/runtime/test_worker_retire.py \
+                            tests/runtime/test_worker_credential_state_instance.py \
                             tests/runtime/test_pull_worker_state.py \
                             tests/runtime/test_sandbox_server_candidates.py \
                             tests/runtime/test_scene_recommend_opencode_family.py
