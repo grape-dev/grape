@@ -106,7 +106,25 @@ curl -G "$BASE/api/authz/effective" \
 - 当前 `GRAPE_AUTHZ_GLOBAL=shadow`，验证完可设 `off` 或移除 `authz_global.install(app)`；
 - 全接口 PEP 的自动推导只用于 shadow 覆盖统计；业务接入仍以显式守卫为准，避免 scope 推导错误。
 
-## 5. 演示现场建议
+'## 5. 可视化演示页 `/authz-demo`
+
+只读，不写数据，适合投屏：
+
+- ① 能力目录（按模块分组，读/写标签）
+- ② 预置角色边界矩阵
+- ③ 判定模拟器（主体 + 能力 + 范围 → ALLOW/DENY + reason）
+- ④ API Key 绑定的能力项（只读）
+- ⑤ 业务接入代码与验收三步
+
+**验证结束后删除（三处一起删）：**
+
+1. `src/api/frontend/shell/authz-demo.html`
+2. `src/api/authz_demo_page.py`
+3. `src/api/grape_server.py` 里的 `from src.api import authz_demo_page` / `app.include_router(authz_demo_page.router)`
+
+然后重启 mgmt 即可，`/authz-demo` 会回到 404（不再被 SPA 兜底）。
+
+## 6. 演示现场建议'
 
 1. 打开 `/org-permissions`：展示角色、能力项、API Key；
 2. 跑 `authz_demo.py`：展示 allow → revoke → deny；
