@@ -6677,7 +6677,7 @@ onBeforeUnmount(function () {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 8px;
+  padding: 8px 8px 14px;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--t3) 45%, transparent) transparent;
 }
@@ -6698,7 +6698,7 @@ onBeforeUnmount(function () {
 .skm-row {
   width: 100%;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 14px;
   padding: 12px 14px;
   margin: 0 0 8px;
@@ -6783,9 +6783,11 @@ onBeforeUnmount(function () {
   font-size: 11.5px;
   color: var(--t3);
   line-height: 1.45;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 .skm-tick {
   flex-shrink: 0;

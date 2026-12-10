@@ -1,14 +1,9 @@
-"""A2A 派发 context 基准 sha 与交付 sha（GRAPE_DELIVERY_SHA）对齐（Issue #5108）。
+"""A2A 派发解析交付 sha 并透传 context（Issue #5108 / #6389）。
 
-背景：PR #39 在 A2A 排队期间 head 前进两次（477b9aa → 93e2800），交办 payload 的
-context 文本仍写「以 477b9aa 为基准」，而 QA 工位注入的 ``GRAPE_DELIVERY_SHA`` 已是
-93e2800。文本与字段分属两个提交且未标注以何者为准，QA 只能按 context 做锚点校对，
-前两轮锚点不一致显式失败、未产出 finding（空跑）。
-
-本模块在**真正派发时**（run_a2a_dispatch，覆盖正常与排队 drain 两条路径）解析当前
-PR head 作为交付 sha，并把 context 文本里的基准 sha 重写成它；解析失败时保留历史
-context，但写入权威标注。事件 payload 落库 ``context_sha`` / ``delivery_sha`` 及来源、
-时点，供事件详情回显与下游判定。
+``payload.context`` 是调用方的不透明文本，正文里任意 40-hex 串都可能是评论 id，
+不能被 sha 归一改写。交付 PR head sha 只以独立结构化字段 ``delivery_sha`` 承载，
+派发时（run_a2a_dispatch，覆盖正常与排队 drain 两条路径）解析并落库，供事件详情
+回显与下游判定。``context_sha`` 仅记录 context 里显式声明的基准 sha，作为参考。
 """
 from __future__ import annotations
 
@@ -16,7 +11,7 @@ import re
 from datetime import datetime, timezone
 
 # Issue #5981（Standards）：与 review_anchor.same_commit 去重，统一唯一实现。
-from src.domains.runtime.engine.review_anchor import same_commit as _same_commit
+from src.kernel.sha_snapshot import same_commit as _same_commit  # Issue #5514/#5981: kernel.sha_snapshot is the canonical impl
 
 CONTEXT_SHA_SOURCE = "a2a.context"
 DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
@@ -79,10 +74,10 @@ _BASIS_HINTS = ("为基准", "基准", "base", "head", "sha", "commit", "提交"
 
 
 def extract_reference_sha(context: str) -> str:
-    """从 context 文本提取被当作基准的 sha（无则空串）。
+    """从 context 文本提取显式声明为基准的 sha（无则空串）。
 
-    优先选择「<sha> ... 为基准/基准/base/head/sha/commit/提交」中的 token；找不到
-    语义线索时退回第一个 sha 样 token。返回原文形态（短 sha 保持短，不擅自补齐）。
+    只接受紧邻「为基准/基准/base/head/sha/commit/提交」语义线索的 token；裸 40-hex
+    串（评论 id 等）不当作基准，避免结构化字段误标。返回原文形态，不擅自补齐短 sha。
     """
     text = str(context or "")
     if not text:
@@ -95,42 +90,33 @@ def extract_reference_sha(context: str) -> str:
         tail = lowered[match.end():match.end() + 12]
         if any(hint in tail for hint in _BASIS_HINTS):
             return match.group(0)
-    return matches[0].group(0)
+    return ""
 
 
-def _same_commit(left: str, right: str) -> bool:
-    """短/全 sha 判同一提交（Issue #5514 QA：统一委托 kernel.sha_snapshot）。"""
-    from src.kernel.sha_snapshot import same_commit
-    return same_commit(left, right)
 
 
 def reconcile_context_sha(context: str, delivery_sha: str) -> dict:
-    """把 context 基准 sha 对齐到 delivery sha。
+    """记录 context 的显式基准 sha，正文始终原样返回。
 
-    - 上下文里没有 sha → 不重写；
-    - 基准 sha 已指向 delivery_sha（短 sha 前缀匹配）→ 不重写；
-    - 否则把该基准 sha 的全部出现替换为 delivery_sha（交付 sha 全长度，消除歧义）。
+    context 为不透明文本，改写会把评论 id 等 40-hex 串误换成交付 sha；交付 sha 由
+    调用方以独立字段承载。``context_sha_original`` 在基准 sha 与交付 sha 不一致
+    （含交付 sha 缺失）时填入，供审计对比。
 
-    返回 ``{context, context_sha, context_sha_original, rewritten}``。
+    返回 ``{context, context_sha, context_sha_original}``。
     """
     text = str(context or "")
     original = extract_reference_sha(text)
     target = (delivery_sha or "").strip()
-    if not original or not target:
+    if not original:
         _metrics_sha_inc("reconcile", "no_reference")
-        return {"context": text, "context_sha": original,
-                "context_sha_original": "", "rewritten": False}
-    if _same_commit(original, target):
+        return {"context": text, "context_sha": "", "context_sha_original": ""}
+    if target and _same_commit(original, target):
         _metrics_sha_inc("reconcile", "aligned")
         return {"context": text, "context_sha": original,
-                "context_sha_original": "", "rewritten": False}
-    # 只替换被识别为基准的那个 token，不碰正文里的其它提交号。
-    new_text = re.sub(
-        r"(?<![0-9A-Za-z])" + re.escape(original) + r"(?![0-9A-Za-z])",
-        target, text)
-    _metrics_sha_inc("reconcile", "rewritten")
-    return {"context": new_text, "context_sha": target,
-            "context_sha_original": original, "rewritten": True}
+                "context_sha_original": ""}
+    _metrics_sha_inc("reconcile", "preserved")
+    return {"context": text, "context_sha": original,
+            "context_sha_original": original}
 
 
 def build_sha_authority_payload(context: str, pr_number, repo_key: str,
@@ -139,11 +125,11 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
                                 resolved_at: str = "",
                                 resolver=None,
                                 capture_base: bool = False) -> dict:
-    """构造 context/delivery 双 sha 的 payload 字段（含对齐后的 context）。
+    """构造 context/delivery 双 sha 的 payload 字段（context 原样透传）。
 
-    仅在「带 PR 号」且「目标是 inspector（qa）或 context 已带 sha」时解析交付 sha，
-    避免给所有 A2A 交办增加一次 PR 查询。解析失败不抛异常：保留历史 context 并
-    写权威标注，派发继续。
+    仅在「带 PR 号」且「目标是 inspector（qa）或 context 已带基准 sha」时解析交付 sha，
+    避免给所有 A2A 交办增加一次 PR 查询。context 文本不被改写；交付 sha 走
+    ``delivery_sha`` 字段。解析失败不抛异常：保留 context 并写权威标注，派发继续。
 
     Issue #5514：``capture_base=True`` 时即使目标不是 inspector、context 也无 sha，
     也解析同一 ``pulls get`` 响应里的目标分支 base sha 并写入 ``target_base_sha``
@@ -198,12 +184,10 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
     new_context = reconciled["context"]
     final_context_sha = reconciled["context_sha"]
     original_sha = reconciled["context_sha_original"]
-    rewritten = bool(reconciled["rewritten"])
 
     fields = {
         "context_sha": final_context_sha,
-        "context_sha_source": (CONTEXT_SHA_SOURCE + ":rewritten_to_delivery"
-                               if rewritten else CONTEXT_SHA_SOURCE),
+        "context_sha_source": CONTEXT_SHA_SOURCE,
         "context_sha_generated_at": str(context_generated_at or ""),
         "delivery_sha": delivery_sha,
         "delivery_sha_source": (DELIVERY_SHA_SOURCE_API if delivery_sha
@@ -222,10 +206,7 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
     if original_sha:
         fields["context_sha_original"] = original_sha
     if delivery_sha:
-        if rewritten:
-            # 历史 context 的基准 sha 与交付 sha 不一致 → 已按最新 head 重写，并保留权威口径。
-            fields["sha_authority_note"] = AUTHORITY_NOTE + "（派发时已按最新 PR head 对齐）"
-        elif final_context_sha and _same_commit(final_context_sha, delivery_sha):
+        if final_context_sha and _same_commit(final_context_sha, delivery_sha):
             fields["sha_authority_note"] = ALIGNED_NOTE
         else:
             fields["sha_authority_note"] = AUTHORITY_NOTE

@@ -280,7 +280,13 @@ class EmailChangeService:
         sent = self._verification.send_code(new_email, self._policy.scene, req.ip,
                                             rate_limit_key=key, target=new_email)
         if not sent.get("ok"):
-            raise EmailChangeError(429, sent.get("error_code") or "CODE_SEND_FAILED",
+            # Issue #6292：发码失败按原因分流——限流 429 / 上游邮件服务故障 503，
+            # 不能一律 429（会把 SMTP/Resend 故障伪装成限流）。
+            _status = verification_service.send_failure_status(sent)
+            log.warning("email_change send-code failed: scene=%s reason=%s error_code=%s",
+                        self._policy.scene, verification_service.send_failure_reason(sent),
+                        sent.get("error_code") or "CODE_SEND_FAILED")
+            raise EmailChangeError(_status, sent.get("error_code") or "CODE_SEND_FAILED",
                                    sent.get("message") or "验证码发送失败",
                                    retry_after=sent.get("retry_after") or 0)
 
@@ -289,7 +295,12 @@ class EmailChangeService:
                                                    rate_limit_key=key, target=old_email)
             if not confirm.get("ok"):
                 # 原邮箱确认码发不出去 → 后续提交必然失败，直接如实反馈（不静默降级）
-                raise EmailChangeError(429, confirm.get("error_code") or "CODE_SEND_FAILED",
+                _status = verification_service.send_failure_status(confirm)
+                log.warning("email_change old-email send-code failed: scene=%s reason=%s error_code=%s",
+                            self._policy.confirm_scene,
+                            verification_service.send_failure_reason(confirm),
+                            confirm.get("error_code") or "CODE_SEND_FAILED")
+                raise EmailChangeError(_status, confirm.get("error_code") or "CODE_SEND_FAILED",
                                        "原邮箱确认码发送失败，请稍后重试",
                                        retry_after=confirm.get("retry_after") or 0)
         return EmailChangeResult("验证码已发送", factor)

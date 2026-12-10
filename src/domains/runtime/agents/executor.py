@@ -1094,11 +1094,12 @@ def reset_runtime_env_contract_streak() -> None:
         _contract_streak.clear()
 
 
-def _runtime_agent_type(label: str) -> str:
-    """从执行标签解析 agent_type（低基数维度）。
+def _runtime_label_head(label: str) -> tuple:
+    """拆分执行标签首个 ``|`` 段为 ``(kind, agent_type)``（Issue #6299）。
 
-    标签形如 ``"[Agent:coding|repo:o/r|engine:hermes-1] "`` / ``"[Autopilot:issue|repo:…]"``；
-    解析失败归 ``unknown``，repo/issue 号不进指标标签（防高基数）。
+    标签形如 ``"[Agent:coding|repo:o/r]"`` / ``"[Autopilot:issue|repo:o/r]"``：
+    kind = ``:`` 前的种类（agent/autopilot/chat/event-conv…，小写），
+    agent_type = ``:`` 后的值。两者共用同一份解析，避免 GoF Duplicated Code 漂移。
     """
     try:
         s = (label or "").strip()
@@ -1106,17 +1107,23 @@ def _runtime_agent_type(label: str) -> str:
             s = s[1:]
         head = s.split("|", 1)[0]
         if ":" in head:
-            # 截断 40 与 insight.observability 的 backend/agent_type 标签同口径
-            # （短枚举 + 前缀余量，见 record_runtime_env_contract_missing 注释）；
-            # 这里只取 `[agent:xxx]` 标签里的 agent_type，超长值必然是拼接串。
-            return (head.split(":", 1)[1] or "").strip()[:40] or "unknown"
+            kind, agent = head.split(":", 1)
+            # 截断 40 与 insight.observability 的 backend/agent_type 标签同口径。
+            _kind = (kind or "").strip()[:40].lower() or "unknown"
+            _agent = (agent or "").strip()[:40] or "unknown"
+            return _kind, _agent
     except Exception:
         pass
-    return "unknown"
+    return "unknown", "unknown"
+
+
+def _runtime_agent_type(label: str) -> str:
+    """从执行标签解析 agent_type（低基数维度）。失败归 ``unknown``。"""
+    return _runtime_label_head(label)[1]
 
 
 def _record_contract_missing(missing: list, backend_name: str, label: str,
-                             issue_scoped: bool = True) -> None:
+                             issue_scoped: bool = True, dims: str = "") -> None:
     """Issue #3905：契约缺失结构化计数 + 连续全缺升级告警（观测不得拖垮任务）。
 
     ``issue_scoped``（PR #2170 复审 Optional）：只有 Issue 域任务参与「连续全缺」计数。
@@ -1144,22 +1151,46 @@ def _record_contract_missing(missing: list, backend_name: str, label: str,
         streak = _contract_streak[key]
     limit = max(1, RUNTIME_CONTRACT_STREAK_ALERT)
     if full_missing and streak >= limit and streak % limit == 0:
+        _dims = dims or ("backend=" + (backend_name or "-") + ", agent=" + agent_type)
         log.error(f"{label}runtime env contract missing on {streak} consecutive tasks: "
-                  f"{','.join(missing)} (backend={backend_name or '-'}, agent={agent_type}); "
+                  f"missing={','.join(missing)} ({_dims}); "
                   f"dispatch path is dropping env — check agent_tasks.env_extra snapshot "
                   f"(Issue #3905)")
 
 
-def _runtime_contract_scope(env: dict, event_type: str) -> tuple:
-    """Issue #3905：本次任务实际适用的契约变量集合。
+def _runtime_label_kind(label: str) -> str:
+    """从执行标签解析前缀种类（agent / autopilot / chat / event-conv…）。
+
+    标签形如 ``"[Agent:coding|repo:o/r]"`` / ``"[Autopilot:issue|repo:o/r]"``；
+    取 ``[`` 后首个 ``:`` 之前的一段，用于 Issue #6299 的显式域分级——
+    autopilot 标签内层是 issue，单看 ``_runtime_agent_type`` 会误判为 Issue 域。
+    """
+    return _runtime_label_head(label)[0]
+
+
+def _runtime_contract_scope(env: dict, event_type: str, agent_type: str = "",
+                            label_kind: str = "") -> tuple:
+    """Issue #3905 / #6299：本次任务实际适用的契约变量集合。
 
     非 Issue 域任务（autopilot 定时任务 / chat）本就没有 Issue 编号：
     ``GRAPE_ISSUE_ID``（卡片 id）与 ``GRAPE_WORK_BRANCH``（场景基线）不适用，
     继续按「缺失」告警会让 Loki 的 24h 计数永远无法归零（每任务一条噪声）。
-    判据 = 是否带 Issue 上下文（ISSUE_NUMBER / GRAPE_ISSUE_ID 任一非空）
-    或事件类型不属于 autopilot/chat；其余情形只校验 DEVOPS_EVENT_TYPE + ACCOUNT。
+
+    Issue #6299：改为**显式** ``agent_type``（+ 标签前缀/事件类型）分级，不再用
+    「env 里是否带 ISSUE_NUMBER」推断是否为 Issue 域——派发侧丢号时会把 issue 任务
+    误降为 chat 域，形成假阴性。chat / autopilot 仅校验 DEVOPS_EVENT_TYPE + ACCOUNT；
+    其它 / 未知 agent_type 回退原有「Issue 上下文或事件类型」判据，兼容旧标签。
     """
     _et = (event_type or "").strip().lower()
+    _at = (agent_type or "").strip().lower()
+    _lk = (label_kind or "").strip().lower()
+    if _at == "chat" or _lk == "chat" or _et == "chat" \
+            or _at.startswith("autopilot") or _lk.startswith("autopilot") \
+            or _et.startswith("autopilot"):
+        return ("DEVOPS_EVENT_TYPE", "ACCOUNT")
+    if _at and _at != "unknown":
+        return _RUNTIME_CONTRACT_ENV
+    # agent_type 不可解析（如 event-conv 标签）→ 回退旧判据，避免整类任务失去校验
     _issue_scoped = bool(str(env.get("ISSUE_NUMBER") or "").strip()) or \
         bool(str(env.get("GRAPE_ISSUE_ID") or "").strip())
     if not _issue_scoped and (_et.startswith("autopilot") or _et == "chat"):
@@ -1302,7 +1333,9 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     # 不覆盖 env_extra 显式值——修「OWNER 有值、NAME 缺失时整块跳过」的闸门漏洞。
     _fill_repo_identity_env(env, repo_key=repo_key, label=label,
                             backend_name=backend_name)
-    _scope = _runtime_contract_scope(env, event_type)
+    _agent_type = _runtime_agent_type(label)
+    _scope = _runtime_contract_scope(env, event_type, agent_type=_agent_type,
+                                     label_kind=_runtime_label_kind(label))
     # 仓库三变量只在存在仓库上下文时视为必需：无仓库的通用 chat 任务不注入仓库身份
     # 属正常，不能刷 contract missing 噪声（「补齐失败才告警」）。
     _has_repo_context = bool(
@@ -1314,14 +1347,24 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         if not (env.get(name) or "").strip()
         and not (name in _REPO_IDENTITY_ENV and not _has_repo_context)
     ]
+    # Issue #6299：告警行携带 task_id / issue_id / repo / backend / agent_type / event_type，
+    # 让「哪个任务、哪条 Issue、哪个后端」可按结构化字段回溯（此前只能靠日志文本 grep）。
+    # 仍不进 Prometheus 标签（repo/issue 高基数，指标维度只放 backend/agent_type/var）。
+    _alert_task_id = str(env.get("GRAPE_TASK_ID") or "").strip()
+    _alert_issue_id = str(env.get("GRAPE_ISSUE_ID") or "").strip()
+    _alert_repo = str(env.get("REPO_FULL_NAME") or repo_key or "").strip()
+    _alert_event_type = str(event_type or env.get("DEVOPS_EVENT_TYPE") or "").strip()
+    _alert_dims = (f"task_id={_alert_task_id or '-'} issue_id={_alert_issue_id or '-'} "
+                   f"repo={_alert_repo or '-'} backend={backend_name or '-'} "
+                   f"agent_type={_agent_type} event_type={_alert_event_type or '-'}")
     if missing:
-        log.warning(f"{label}runtime env contract missing: {','.join(missing)} "
-                    f"(backend={backend_name or '-'}); task continues with degraded env")
+        log.warning(f"{label}runtime env contract missing: missing={','.join(missing)} "
+                    f"({_alert_dims}); task continues with degraded env")
         # Issue #3905：单行 WARNING 无法聚合/告警 → 结构化计数（backend/agent_type/var）
         # + 连续三变量全缺升级 ERROR（派发侧整链丢 env 的确定性信号）。
         # 连续计数只统计 Issue 域任务（autopilot/chat 无 ISSUE 变量，不得稀释告警）。
         _record_contract_missing(missing, backend_name, label,
-                                 issue_scoped=(_scope == _RUNTIME_CONTRACT_ENV))
+                                 issue_scoped=(_scope == _RUNTIME_CONTRACT_ENV), dims=_alert_dims)
     return env
 
 
@@ -2476,6 +2519,9 @@ _ACP_CONTEXT_ENV_KEYS = (
     # 供 #3905 源级守卫（tests/runtime/test_issue_3905_env_contract_completion.py）
     # 锁定该键不回退。
     "GRAPE_ISSUE_ID",
+    # Issue #3593：PR 订阅任务的审核点载体标识（PR 无关联 Issue 时替代 GRAPE_ISSUE_ID）。
+    # 前缀谓词已覆盖 GRAPE_*，此处显式枚举供源级守卫锁定该键不被裁剪。
+    "GRAPE_PR_TICKET_ID",
 )
 
 _ACP_PLAIN_ENV_KEYS = ("NO_COLOR", "TERM", "HERMES_YOLO_MODE", "PYTHONUNBUFFERED")

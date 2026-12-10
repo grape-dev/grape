@@ -35,10 +35,16 @@ from ...channel.channel import (
 from ...channel.capability import Capability
 from ...channel.message import InboundMessage, OutboundMessage, SendResult
 from ...channel.types import Type
+from ...ws_connection_lost_guard import install as _install_ws_lost_guard
 from .inbound import parsed_to_inbound
 from .outbound import FeishuSender
 
 log = logging.getLogger(__name__)
+
+# Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
+# ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
+# 导入即装，覆盖本通道全部 ws_connect 入口（12.x 无该类时静默跳过）。
+_install_ws_lost_guard()
 
 # 永久错误码短路（A5）：WS 端点 10002/10003/10014（app 不存在/secret 无效）
 PERMANENT_WS_ERROR_CODES = ("10002", "10003", "10014")

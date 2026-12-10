@@ -114,8 +114,9 @@ _SHA_TEXT_RE = re.compile(
     r"\b(?:commit|head(?:\s*sha)?|sha|被审\s*head)\s*[:=]?\s*([0-9a-f]{7,64})\b",
     re.IGNORECASE,
 )
-_HEAD_FIELDS = ("_review_head_sha", "review_head_sha", "head_sha",
-                "_pr_sub_head_sha", "reviewed_head_sha", "_reviewed_head_sha")
+_HEAD_FIELDS = ("delivery_sha", "_review_head_sha", "review_head_sha",
+                "head_sha", "_pr_sub_head_sha", "reviewed_head_sha",
+                "_reviewed_head_sha")
 # Issue #5034 R2：复用 #4842 的有界重试，避免一次抖动即 fail-open 放行重复派发。
 _LIVE_HEAD_ATTEMPTS = 3
 
@@ -144,7 +145,11 @@ def _extract_sha_from_text(*texts) -> str:
 
 
 def _event_head_sha(payload: dict, result: str = "", summary: str = "") -> str:
-    """QA 事件记录的 head sha：payload 显式字段优先，其次 PR 对象，最后文本回溯。"""
+    """QA 事件记录的 head sha：payload 显式字段优先，其次 PR 对象，最后文本回溯。
+
+    ``delivery_sha`` 是派发时经 ``pulls.get`` 解析的权威 head，排在最前；context
+    已不再被改写成交付 sha，故其文本回溯只作存量事件兜底。
+    """
     if isinstance(payload, dict):
         for key in _HEAD_FIELDS:
             val = str(payload.get(key) or "").strip().lower()

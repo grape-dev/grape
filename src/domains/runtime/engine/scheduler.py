@@ -978,8 +978,11 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
     _mu.start()
 
     try:
-        from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
+        from src.domains.runtime.engine.session_tmpdir import (
+            ensure_session_tmpdir, verify_session_tmpdir)
         ensure_session_tmpdir(env_extra, f"autopilot-{exec_id}", workspace=ws)
+        # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
+        verify_session_tmpdir(env_extra, workspace=ws)
     except Exception as _tmp_e:
         log.warning(f"Autopilot exec {exec_id}: ensure session tmpdir failed: {_tmp_e}")
     try:

@@ -24,7 +24,7 @@ dependencies = [
     "fastapi>=0.100",
     "uvicorn[standard]>=0.23",
     "python-multipart>=0.0.9",
-    "websockets>=12.0",
+    "websockets>=12.0,<15",
     # --- HTTP / async ---
     "aiohttp>=3.9",
     "httpx>=0.24",

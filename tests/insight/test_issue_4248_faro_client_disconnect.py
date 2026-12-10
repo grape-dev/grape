@@ -62,20 +62,55 @@ def test_faro_cancelled_error_returns_499(monkeypatch, caplog):
     assert not any("status=500" in rec.getMessage() for rec in caplog.records)
 
 
-def test_faro_upstream_unreachable_still_502_and_warns(monkeypatch, caplog):
-    """上游不可达是真故障：仍返回 502 并记 warning（含异常类名）。"""
+def test_faro_upstream_unreachable_degrades_to_204_and_warns(monkeypatch, caplog):
+    """Issue #6292：上游不可达是真故障，但 RUM 上报不得放大成网关 5xx。
+
+    遥测 best-effort：降级 204（已接收并丢弃），日志带 reason=upstream_unavailable，
+    避免 /faro/collect 持续制造 502/503 错误面、掩盖真实业务 5xx 率。
+    """
     client = TestClient(_faro_app(monkeypatch))
 
     with caplog.at_level(logging.DEBUG, logger="src.api.spa"):
         r = client.post("/faro/collect", json={"events": []})
 
-    assert r.status_code == 502
+    assert r.status_code == 204, "上游不可达不得放大成 5xx"
     warnings = [rec for rec in caplog.records
                 if rec.levelno == logging.WARNING
                 and "faro collect proxy error" in rec.getMessage()]
     assert warnings, [(rec.levelname, rec.getMessage()) for rec in caplog.records]
     # 空异常串也必须带类名（本例为 httpx.ConnectError）
     assert any("Error" in rec.getMessage() for rec in warnings)
+    assert any("reason=upstream_unavailable" in rec.getMessage() for rec in warnings)
+
+
+def test_faro_upstream_5xx_degrades_to_204(monkeypatch, caplog):
+    """Issue #6292：faroreceiver 自身 5xx 不得原样透传成网关 5xx。"""
+    import http.server
+    import threading
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):  # 静默
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_address[1]
+        client = TestClient(_faro_app(monkeypatch, upstream=f"http://127.0.0.1:{port}/collect"))
+        with caplog.at_level(logging.DEBUG, logger="src.api.spa"):
+            r = client.post("/faro/collect", json={"events": []})
+        assert r.status_code == 204, "上游 5xx 不得透传成网关 5xx"
+        assert any("reason=upstream_unavailable" in rec.getMessage()
+                   for rec in caplog.records if rec.levelno == logging.WARNING)
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def _install_server_common(app):
