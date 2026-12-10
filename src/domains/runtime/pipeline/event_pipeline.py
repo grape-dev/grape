@@ -5503,8 +5503,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             # soul-only 节点（节点 skill 空、soul 非空）必须清空会话默认技能——
             # 会话表 skill 是旧的 agent 配置，不清掉会让 Skill 段照注入，
             # 与场景节点的单选语义冲突（scene_node_dual_binding 误报）。
-            _node_soul_raw = resolve_soul_from_pipeline(
-                repo_key, agent_type, scene_id=_issue_scene, user_id=_issue_scene_uid)
+            # QA BLOCKED-1 修复：模块内只有 pair 版本（返回 (text, name)），单值调用会 F821/NameError
+            _node_soul_raw = resolve_soul_from_pipeline_pair(
+                repo_key, agent_type, scene_id=_issue_scene, user_id=_issue_scene_uid)[0]
             if _node_soul_raw:
                 skill_name = ""
                 skill_id = 0
