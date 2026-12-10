@@ -599,11 +599,12 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
     try:
         with cursor_for("mgmt") as _c:
             _c.execute(
+                # Issue #6425 复审 N2：此处只做列表投影，托管人/密钥列由
+                # managed_repo_credential_states 统一判定；不要 SELECT 未消费的
+                # host_user_id / webhook_secret（后者是密钥列，读入内存即风险）。
                 "SELECT m.repo_key, m.webhook_id, m.org_id, m.host_status, COALESCE(o.name,''), "
                 # Issue #4241：实际注册 hook 地址（三态判定基线）
-                "COALESCE(m.webhook_url,''), COALESCE(m.host_user_id,''), "
-                # Issue #6425：推送凭据完整性判定（托管人 / webhook 密钥）
-                "COALESCE(m.webhook_secret,'') "
+                "COALESCE(m.webhook_url,'') "
                 "FROM managed_repos m LEFT JOIN organization o ON o.id=m.org_id")
             for _r in _c.fetchall():
                 managed[_r[0]] = _r[1]

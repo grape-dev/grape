@@ -3087,10 +3087,18 @@ def set_managed_repo_host_user(repo_key: str, host_user_id) -> bool:
     try:
         with db_lock:
             c = _mg_db.cursor()
-            cur = c.execute("UPDATE managed_repos SET host_user_id=? WHERE repo_key=?",
-                            (_hid, _rk))
+            # Issue #6425 复审 N1：命中判定不得依赖 rowcount——MySQL 的 rowcount 是
+            # **实际改变行数**（pymysql 未开 CLIENT.FOUND_ROWS），对已登记同一托管人的
+            # 仓库重复提交会得到 0，从而被误判成「仓库不存在」并返回 404。
+            # 与 clear_managed_repo_webhook_secret 同法：写前先读存在性，写完返回该判定。
+            _hit = bool(c.execute(
+                "SELECT 1 FROM managed_repos WHERE repo_key=? LIMIT 1", (_rk,)
+            ).fetchone())
+            if _hit:
+                c.execute("UPDATE managed_repos SET host_user_id=? WHERE repo_key=?",
+                          (_hid, _rk))
             _mg_db.commit()
-            return int(getattr(cur, "rowcount", 0) or 0) > 0
+            return _hit
     except Exception as e:
         try:
             _mg_db.rollback()
