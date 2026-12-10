@@ -61,13 +61,16 @@ def test_scene_qa_skill_returns_soul_key(monkeypatch):
     assert got == ep.soul_pseudo_key("复核口径")
 
 
-def test_worker_materialize_skips_soul_only_with_log(caplog):
+def test_worker_materialize_skips_soul_only_with_log(tmp_path, caplog):
     from src.domains.runtime.engine.agent import _materialize_worker_skill
     task = {"id": "t1", "agent_type": "coding", "skill": ""}
     env = {"GRAPE_SOUL_NODE": "1", "GRAPE_SOUL_HASH": "soul:abcd1234"}
     prompt = "PROMPT"
-    out = _materialize_worker_skill(task, env, prompt, "/tmp/does-not-matter")
-    assert out == prompt
+    out = _materialize_worker_skill(task, env, prompt, str(tmp_path))
+    # Issue #6523 合并后：soul-only 仍跳过技能物化（meta 为空、skip 日志在），
+    # 但会物化本职责 CLI 命令卡并追加一行指针——prompt 以原文本开头且带指针行。
+    assert out.startswith(prompt)
+    assert "cli-reference" in out
     assert task["_skill_materialize_meta"] == {}
     assert "soul_node_skip_materialize" in caplog.text
 
