@@ -544,11 +544,17 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
 
     Issue #4962：附带关注字段（is_favorite/favorite_at），支持 q 名称子串过滤，
     并始终按「关注优先」排序（关注组内 favorite_at 倒序，未关注组保持默认顺序）。
+
+    Issue #5538（dev 实测复现）：managed_repos / organization 归 mgmt 域，必须走
+    mgmt 域连接（cursor_for("mgmt")），不能用 session_manager 本进程主库——
+    insight 进程主库是 insight RDS，无 organization 表，1146 被 except 吞掉后
+    走 fail-closed 把全部托管仓标 _UNKNOWN_ORG 隐藏，观测页带 repo 筛选即 404
+    （repo not found）。mgmt 进程里两者同库，行为不变。
     """
     from src.kernel.repo_key import to_repo_key
+    from src.kernel.db_registry import cursor_for
     favorites = user_db.get_user_repo_favorites(user_id) if user_id else {}
     # 获取所有托管仓库及其 org_id
-    from src.kernel.session_manager import db as _db, db_lock as _dbl
     managed = {}
     managed_org = {}
     managed_org_name = {}
@@ -557,9 +563,8 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
     # Issue #3943 复审：托管表读取失败时组织归属未知，禁止把 org_id 置 0
     # （那会让组织隔离退化为不过滤，跨组织仓库被放行）。用哨兵标记并 fail-closed。
     _UNKNOWN_ORG = object()
-    with _dbl:
-        _c = _db.cursor()
-        try:
+    try:
+        with cursor_for("mgmt") as _c:
             _c.execute(
                 "SELECT m.repo_key, m.webhook_id, m.org_id, m.host_status, COALESCE(o.name,''), "
                 # Issue #4241：实际注册 hook 地址（三态判定基线）
@@ -571,33 +576,33 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
                 managed_status[_r[0]] = _r[3] or ""
                 managed_org_name[_r[0]] = _r[4] or ""
                 managed_webhook_url[_r[0]] = _r[5] or ""
-            # Issue #4962 联调：仓库可能被「别的账号/别的组织」托管并带上对方 org_id，
-            # 当前用户不是该组织成员。此时若把该 org_id 透给前端，前端会把它当作当前
-            # 组织上下文（X-Org-ID）→ 整站 403「不是该组织的成员」，表现为「明明有仓库
-            # 却打不开工作台」。这里只对本人是成员的组织透出 org 归属，其余置空（前端
-            # 回落到个人组织）。
-            # 隔离用原始 org，展示用「成员校验后」的 org（非成员组织不下发，
-            # 但绝不能因此让组织隔离失效——隔离仍按原始 org_id 判定）。
-            _my_orgs = _member_org_ids(user_id)
-            managed_org_display = {}
-            managed_org_name_display = {}
-            for _rk0, _oid0 in list(managed_org.items()):
-                if _oid0 and str(_oid0) in _my_orgs:
-                    managed_org_display[_rk0] = _oid0
-                    managed_org_name_display[_rk0] = managed_org_name.get(_rk0, "")
-                else:
-                    managed_org_display[_rk0] = ""
-                    managed_org_name_display[_rk0] = ""
-        except Exception as e:  # noqa: BLE001 - 兜底分支必须显式 fail-closed
-            log.warning(f"_filter_repos managed lookup failed, failing closed: {e}")
-            for r in user_db.get_all_managed_repos():
-                managed[r["repo_key"]] = r["webhook_id"]
-                managed_org[r["repo_key"]] = _UNKNOWN_ORG
-                managed_org_name[r["repo_key"]] = ""
-                managed_status[r["repo_key"]] = r.get("host_status", "") or ""
-                managed_webhook_url[r["repo_key"]] = r.get("webhook_url", "") or ""
-            managed_org_display = {}
-            managed_org_name_display = {}
+        # Issue #4962 联调：仓库可能被「别的账号/别的组织」托管并带上对方 org_id，
+        # 当前用户不是该组织成员。此时若把该 org_id 透给前端，前端会把它当作当前
+        # 组织上下文（X-Org-ID）→ 整站 403「不是该组织的成员」，表现为「明明有仓库
+        # 却打不开工作台」。这里只对本人是成员的组织透出 org 归属，其余置空（前端
+        # 回落到个人组织）。
+        # 隔离用原始 org，展示用「成员校验后」的 org（非成员组织不下发，
+        # 但绝不能因此让组织隔离失效——隔离仍按原始 org_id 判定）。
+        _my_orgs = _member_org_ids(user_id)
+        managed_org_display = {}
+        managed_org_name_display = {}
+        for _rk0, _oid0 in list(managed_org.items()):
+            if _oid0 and str(_oid0) in _my_orgs:
+                managed_org_display[_rk0] = _oid0
+                managed_org_name_display[_rk0] = managed_org_name.get(_rk0, "")
+            else:
+                managed_org_display[_rk0] = ""
+                managed_org_name_display[_rk0] = ""
+    except Exception as e:  # noqa: BLE001 - 兜底分支必须显式 fail-closed
+        log.warning(f"_filter_repos managed lookup failed, failing closed: {e}")
+        for r in user_db.get_all_managed_repos():
+            managed[r["repo_key"]] = r["webhook_id"]
+            managed_org[r["repo_key"]] = _UNKNOWN_ORG
+            managed_org_name[r["repo_key"]] = ""
+            managed_status[r["repo_key"]] = r.get("host_status", "") or ""
+            managed_webhook_url[r["repo_key"]] = r.get("webhook_url", "") or ""
+        managed_org_display = {}
+        managed_org_name_display = {}
     # Issue #4241：权威地址取一次，逐仓只做前缀比对（零远程调用）
     _wh_authority = user_db.get_webhook_url()
     result = []
@@ -655,11 +660,13 @@ def _member_org_ids(user_id) -> set:
     托管关系可能由别的账号写入（managed_repos.linked_by/org_id 指向对方组织）。
     只有本人是成员的组织才允许作为「仓库所属组织」透给前端，否则前端会把它当成
     当前组织上下文（X-Org-ID）→ 整站 403，表现为「仓库列表正常但工作台报错」。
+
+    org_member 归 mgmt 域：走 cursor_for("mgmt")，不能用本进程主库——
+    insight 进程主库无 org_member（Issue #5538，同 _filter_repos）。
     """
-    from src.kernel.session_manager import db as _db2, db_lock as _dbl2
+    from src.kernel.db_registry import cursor_for
     try:
-        with _dbl2:
-            _c2 = _db2.cursor()
+        with cursor_for("mgmt") as _c2:
             _c2.execute("SELECT org_id FROM org_member WHERE user_id=?", (str(user_id),))
             return {str(_row[0]) for _row in _c2.fetchall()}
     except Exception as exc:  # noqa: BLE001 - 组织成员查询失败只降级（不跨租户），但必须留痕
