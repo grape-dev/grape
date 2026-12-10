@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "rebaseline after superseded commit rewrite; footer anchored to cb6c3f0c98",
-  "source_commit": "cb6c3f0c98"
+  "change_reason": "re-anchor footers after commit-body translation rewrote the PR history",
+  "source_commit": "eee92b0a8a"
 }
