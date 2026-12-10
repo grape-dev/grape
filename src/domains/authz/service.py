@@ -1050,6 +1050,8 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("repo.task.cancel", "repo", "task", "cancel", 1, "any"),
     ("repo.settings.write", "repo", "settings", "write", 1, "any"),
     ("repo.pull_request.merge", "repo", "pull_request", "merge", 1, "jwt"),
+    ("repo.pull_request.delete", "repo", "pull_request", "delete", 1, "jwt|key"),
+    ("repo.settings.read", "repo", "settings", "read", 0, "any"),
     ("repo.settings.delete", "repo", "settings", "delete", 1, "any"),
     ("org.member.read", "org", "member", "read", 0, "any"),
     ("org.member.grant", "org", "member", "grant", 1, "jwt|key"),
@@ -1066,6 +1068,9 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("platform.config.write", "platform", "config", "write", 1, "jwt|key"),
     ("self.credential.read", "self", "credential", "read", 0, "jwt|key"),
     ("self.credential.write", "self", "credential", "write", 1, "jwt"),
+    ("self.credential.delete", "self", "credential", "delete", 1, "jwt"),
+    ("self.notification.write", "self", "notification", "write", 1, "jwt"),
+    ("self.password.write", "self", "password", "write", 1, "jwt"),
     ("global.skill.read", "global", "skill", "read", 0, "any"),
     # 项目场景（/api/scenes，repo 上下文在 query/会话里）
     ("repo.scene.read", "repo", "scene", "read", 0, "any"),
