@@ -60,7 +60,8 @@
                   >{{ i + 1 }}</span
                 >
                 <span class="ap-nd-name">{{ agentIcon(node.id) }} {{ agentLabel(node.id) }}</span>
-                <span v-if="nodeSoulActive(node)" class="dbv-soul-badge" :title="nodeSoulTitle(node)"
+                <span v-if="nodeSoulActive(node)" class="dbv-soul-badge soul-badge-btn"
+                  :title="nodeSoulTitle(node)" @click.stop="openSoulModal(node.id)"
                   >Soul</span
                 >
                 <span
@@ -92,33 +93,6 @@
                   }}</span>
                 </template>
                 <span v-else class="ap-nd-none">{{ t('agent_disabled') }}</span>
-              </div>
-              <div v-if="node.enabled !== false" class="ap-nd-soulbox">
-                <div class="ap-nd-lbl">{{ t('soul_mode_label') }}</div>
-                <div class="ap-nd-soulmode">
-                  <button type="button" :class="{ on: node.soulMode === 'skill' }"
-                    @click.stop="setSoulMode(node, 'skill')">{{ t('soul_mode_skill') }}</button>
-                  <button type="button" :class="{ on: node.soulMode === 'soul' }"
-                    @click.stop="setSoulMode(node, 'soul')">{{ t('soul_mode_soul') }}</button>
-                  <button type="button" :class="{ on: node.soulMode === 'both' }"
-                    @click.stop="setSoulMode(node, 'both')">{{ t('soul_mode_both') }}</button>
-                </div>
-                <template v-if="node.soulMode !== 'skill'">
-                  <input v-model="node.soul_name" class="dbv-soul-name"
-                    :placeholder="t('soul_name_placeholder')" />
-                  <textarea v-model="node.soul" class="dbv-soul-input"
-                    :placeholder="t('soul_placeholder')"></textarea>
-                  <div class="dbv-soul-count" :class="{ over: soulLen(node) > SOUL_MAX_LEN }">
-                    {{ soulLen(node) }} / {{ SOUL_MAX_LEN }}
-                  </div>
-                  <div v-if="soulLen(node) > SOUL_MAX_LEN" class="dbv-soul-error">
-                    {{ t('soul_too_long') }}
-                  </div>
-                  <details class="dbv-soul-preview">
-                    <summary>{{ t('soul_preview') }}</summary>
-                    <pre>{{ node.soul || '' }}</pre>
-                  </details>
-                </template>
               </div>
               <div class="ap-nd-engbox">
                 <div class="ap-nd-lbl">{{ t('label_engine') }}</div>
@@ -414,7 +388,8 @@
                     {{ agentLabel(node.tag || node.id) }}</span
                   >
                   <span v-if="nodeSoulActive(node)" class="dbv-soul-badge"
-                    :title="nodeSoulTitle(node)">Soul</span
+                    :class="{ 'soul-badge-btn': flowEditing }" :title="nodeSoulTitle(node)"
+                    @click.stop="flowEditing && openSoulModal(node.id)">Soul</span
                   >
                   <span
                     v-if="flowEditing && canToggle(node.id)"
@@ -458,79 +433,6 @@
                   <span v-else class="ap-nd-none">{{
                     flowEditing ? t('agent_disabled') : 'none'
                   }}</span>
-                </div>
-                <!-- #3355 / #5461：节点插件行——编辑态可配置插件，标签 ✕ 直删 -->
-                <div class="ap-nd-plugbox">
-                  <div class="ap-nd-lbl">{{ t('label_plugins') }}</div>
-                  <template v-if="node.enabled !== false">
-                    <button
-                      v-if="flowEditing"
-                      type="button"
-                      class="ap-nd-engbtn dbv-skillbtn"
-                      :class="{ 'is-unset': !nodePlugins(node).length }"
-                      @click.stop="openPluginModal(node.id)"
-                    >
-                      <span class="dbv-skillbtn-t">{{
-                        nodePlugins(node).length
-                          ? t('dv2.plugin_configure_count', { count: nodePlugins(node).length })
-                          : t('dv2.plugin_configure')
-                      }}</span>
-                    </button>
-                    <div v-if="nodePlugins(node).length" class="ap-nd-plugtags">
-                      <span
-                        v-for="pn in nodePlugins(node)"
-                        :key="pn"
-                        class="ap-nd-plugtag"
-                        :class="{ 'is-pending': (node.plugin_pending || []).includes(pn) }"
-                        :title="pn"
-                        >🧩 {{ pluginLabel(pn) }}
-                        <span
-                          v-if="(node.plugin_pending || []).includes(pn)"
-                          class="ap-nd-plugpending"
-                          >{{ t('dv2.plugin_pending_badge') }}</span
-                        >
-                        <span
-                          v-if="flowEditing"
-                          class="ap-nd-plugdel"
-                          :title="t('dv2.plugin_remove')"
-                          @click.stop="removeNodePlugin(node, pn)"
-                          >✕</span
-                        ></span
-                      >
-                    </div>
-                  </template>
-                  <span v-else class="ap-nd-none">none</span>
-                </div>
-                <div v-if="flowEditing && node.enabled !== false" class="ap-nd-soulbox">
-                  <div class="ap-nd-lbl">{{ t('soul_mode_label') }}</div>
-                  <div class="ap-nd-soulmode">
-                    <button type="button" :class="{ on: node.soulMode === 'skill' }"
-                      @click.stop="setSoulMode(node, 'skill')">{{ t('soul_mode_skill') }}</button>
-                    <button type="button" :class="{ on: node.soulMode === 'soul' }"
-                      @click.stop="setSoulMode(node, 'soul')">{{ t('soul_mode_soul') }}</button>
-                    <button type="button" :class="{ on: node.soulMode === 'both' }"
-                      @click.stop="setSoulMode(node, 'both')">{{ t('soul_mode_both') }}</button>
-                  </div>
-                  <template v-if="node.soulMode !== 'skill'">
-                    <input v-model="node.soul_name" class="dbv-soul-name"
-                      :placeholder="t('soul_name_placeholder')" />
-                    <textarea v-model="node.soul" class="dbv-soul-input"
-                      :placeholder="t('soul_placeholder')"></textarea>
-                    <div class="dbv-soul-count" :class="{ over: soulLen(node) > SOUL_MAX_LEN }">
-                      {{ soulLen(node) }} / {{ SOUL_MAX_LEN }}
-                    </div>
-                    <div v-if="soulLen(node) > SOUL_MAX_LEN" class="dbv-soul-error">
-                      {{ t('soul_too_long') }}
-                    </div>
-                    <details class="dbv-soul-preview">
-                      <summary>{{ t('soul_preview') }}</summary>
-                      <pre>{{ node.soul || '' }}</pre>
-                    </details>
-                  </template>
-                </div>
-                <div v-else-if="!flowEditing && nodeSoulActive(node)" class="ap-nd-soulview">
-                  <span class="dbv-soul-badge">Soul · {{ nodeSoulTitle(node) }}</span>
-                  <div class="dbv-soul-summary">{{ nodeSoulSummary(node) }}</div>
                 </div>
                 <div class="ap-nd-engbox">
                   <div class="ap-nd-lbl">{{ t('label_engine') }}</div>
@@ -1045,13 +947,15 @@
           <h3 class="skm-title">{{ t('select_skill') }}</h3>
           <div class="skm-sub">
             <span class="skm-agent">{{ agentLabel(skillPanel.agentType) }}</span>
-            <span class="skm-dash">—</span>
-            <span class="skm-count">{{ skillPanel.skills.length }}</span>
-            <span class="skm-unit">{{ t('skill_unit') }}</span>
+            <template v-if="skillPanel.mode === 'skills'">
+              <span class="skm-dash">—</span>
+              <span class="skm-count">{{ skillPanel.skills.length }}</span>
+              <span class="skm-unit">{{ t('skill_unit') }}</span>
+            </template>
           </div>
         </div>
 
-        <div class="skm-search">
+        <div v-if="skillPanel.mode === 'skills'" class="skm-search">
           <input
             v-model="skillPanel.q"
             class="skm-input"
@@ -1060,17 +964,45 @@
           <span v-if="skillPanel.q" class="skm-qclear" @click="skillPanel.q = ''">✕</span>
         </div>
 
-        <div class="skm-well">
+        <div v-if="skillPanel.mode === 'soul'" class="skm-soul-editor">
+          <div class="skm-soul-hint">{{ t('soul_edit_hint') }}</div>
+          <textarea
+            v-model="skillPanel.soulDraft"
+            class="skm-soul-input dbv-soul-input"
+            :placeholder="t('soul_placeholder')"
+          ></textarea>
+          <div class="dbv-soul-count" :class="{ over: skillPanel.soulDraft.length > SOUL_MAX_LEN }">
+            {{ skillPanel.soulDraft.length }} / {{ SOUL_MAX_LEN }}
+          </div>
+          <div v-if="skillPanel.soulDraft.length > SOUL_MAX_LEN" class="dbv-soul-error">
+            {{ t('soul_too_long') }}
+          </div>
+        </div>
+
+        <div v-if="skillPanel.mode === 'skills'" class="skm-well">
           <div class="skm-list">
             <button
               type="button"
               class="skm-row skm-row--none"
-              :class="{ on: !skillPanel.current && !skillPanel.currentKey }"
+              :class="{ on: !skillPanel.current && !skillPanel.currentKey && !skillPanel.soulDraft.trim() }"
               @click="selectSkill('', '')"
             >
               <span class="skm-num">—</span>
               <span class="skm-body">
                 <span class="skm-name">{{ t('skill_unbind') }}</span>
+              </span>
+              <span class="skm-tick"></span>
+            </button>
+            <button
+              type="button"
+              class="skm-row skm-row--soul"
+              :class="{ on: skillPanel.mode === 'soul' || !!skillPanel.soulDraft.trim() }"
+              @click="enterSoulMode()"
+            >
+              <span class="skm-num">✦</span>
+              <span class="skm-body">
+                <span class="skm-name">{{ t('soul_mode_soul') }}</span>
+                <span class="skm-desc">{{ t('soul_option_desc') }}</span>
               </span>
               <span class="skm-tick"></span>
             </button>
@@ -1117,7 +1049,11 @@
           <button type="button" class="skm-ghost" @click="closeSkillModal()">
             {{ t('cancel') }}
           </button>
-          <button type="button" class="skm-cta" @click="confirmSkillPick()">
+          <button
+            type="button"
+            class="skm-cta"
+            @click="skillPanel.mode === 'soul' ? confirmSoulPick() : confirmSkillPick()"
+          >
             {{ t('confirm') }}
           </button>
         </div>
@@ -1976,6 +1912,8 @@ function pickLinkedRepo(i, value) {
 const skillPanel = reactive({
   open: false,
   agentType: '',
+  mode: 'skills',
+  soulDraft: '',
   current: '',
   currentId: 0,
   currentKey: '',
@@ -3234,34 +3172,19 @@ const SOUL_MAX_LEN = 20000
 function soulLen(node) {
   return node && typeof node.soul === 'string' ? node.soul.length : 0
 }
-function inferSoulMode(node) {
-  const hasSoul = !!(node && node.soul && String(node.soul).trim())
-  const hasSkill = !!(node && node.skill && String(node.skill).trim())
-  if (hasSoul && hasSkill) return 'both'
-  if (hasSoul) return 'soul'
-  return 'skill'
-}
-function effectiveSkill(node) {
-  const mode = (node && node.soulMode) || inferSoulMode(node)
-  return mode === 'soul' ? '' : (node && node.skill) || ''
-}
-function effectiveSoul(node) {
-  const mode = (node && node.soulMode) || inferSoulMode(node)
-  return mode === 'skill' ? '' : String((node && node.soul) || '').trim()
+function soulText(node) {
+  return String((node && node.soul) || '').trim()
 }
 function nodeConfigured(node) {
-  return !!(String(effectiveSkill(node)).trim() || effectiveSoul(node))
+  return !!(String((node && node.skill) || '').trim() || soulText(node))
 }
 function nodeSoulActive(node) {
-  return !!(effectiveSoul(node))
+  return !!soulText(node)
 }
 function nodeSoulTitle(node) {
+  const firstLine = soulText(node).split(/\r?\n/)[0] || ''
+  if (firstLine) return firstLine.length > 60 ? firstLine.slice(0, 60) + '…' : firstLine
   return String((node && node.soul_name) || '').trim() || '自定义 Soul'
-}
-function nodeSoulSummary(node) {
-  const txt = String((node && node.soul) || '').trim()
-  const first = txt.split(/\r?\n/)[0] || ''
-  return first.length > 60 ? first.slice(0, 60) + '…' : first
 }
 function nodeSkill(node) {
   const tag = node.tag || node.id
@@ -3511,7 +3434,6 @@ function serializeNodes(nodes) {
       skill_id: n.skill_id || 0,
       soul: n.soul || '',
       soul_name: n.soul_name || '',
-      soulMode: n.soulMode || inferSoulMode(n),
       skill_display_name: n.skill_display_name,
       is_user_skill: !!n.is_user_skill,
       skill_owner: n.skill_owner || '',
@@ -3543,7 +3465,6 @@ function applyDraftNodes(draft) {
       en.skill_id = dn.skill_id || 0
       en.soul = dn.soul || ''
       en.soul_name = dn.soul_name || ''
-      en.soulMode = dn.soulMode || inferSoulMode(dn)
       en.skill_display_name = dn.skill_display_name || ''
       en.is_user_skill = !!dn.is_user_skill
       en.skill_owner = dn.skill_owner || ''
@@ -3589,7 +3510,6 @@ function enterCreateMode() {
     skill_id: 0,
     soul: '',
     soul_name: '',
-    soulMode: 'skill',
     skill_display_name: '',
     is_user_skill: false,
     skill_owner: '',
@@ -3762,14 +3682,33 @@ function resetScopeViolations(list) {
     if (k) scopeViolations[k] = v
   })
 }
-function setSoulMode(node, mode) {
-  if (!node) return
-  node.soulMode = mode
-  if (mode === 'skill') {
-    // 切回技能模式时保留 Soul 文本便于再次切换，但不参与派发/保存（effectiveSoul 返回空）
-  } else if (!String(node.soul || '').trim() && mode === 'soul') {
-    node.soul = node.soul || ''
+// Issue #6525：Soul 编辑入口收敛进技能选择弹窗（弹窗内容区原地切换，UI 单选语义）
+function enterSoulMode() {
+  skillPanel.mode = 'soul'
+}
+function openSoulModal(agentType) {
+  openSkillModal(agentType, 'soul')
+}
+function confirmSoulPick() {
+  const node = editNodes.value.find((n) => n.id === skillPanel.agentType)
+  if (!node) {
+    skillPanel.open = false
+    return
   }
+  const text = String(skillPanel.soulDraft || '').trim()
+  if (text.length > SOUL_MAX_LEN) {
+    app().showToast(t('soul_too_long'))
+    return
+  }
+  node.soul = text
+  // UI 单选：选 Soul 即清技能；空文本确定等同解绑
+  node.skill = ''
+  node.skill_id = 0
+  node.skill_display_name = ''
+  node.is_user_skill = false
+  node.skill_owner = ''
+  if (scopeViolations[node.id || '']) delete scopeViolations[node.id]
+  skillPanel.open = false
   if (mode.value === 'create') saveCreateDraft()
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
 }
@@ -3799,9 +3738,9 @@ function buildNodesPayload(nodes) {
     .map((n, i, arr) => ({
       id: n.id,
       tag: n.tag,
-      skill: effectiveSkill(n),
+      skill: String(n.skill || '').trim(),
       skill_id: n.skill_id || 0,
-      soul: effectiveSoul(n),
+      soul: soulText(n),
       soul_name: String(n.soul_name || '').trim(),
       mode: n.mode || 'emit',
       next: i < arr.length - 1 ? arr[i + 1].id : 'done',
@@ -3950,9 +3889,11 @@ function toggleAgent(agentType) {
 // ═══ 技能选择弹窗（Issue #292 分组+搜索） ═══
 // 2026-11-18：由「跟随点击定位的浮层下拉」改为与引擎选择同构的居中弹窗（用户口径），
 // 交互也随之对齐：点选只改高亮，确定才落库。
-function openSkillModal(agentType) {
+function openSkillModal(agentType, initialMode) {
   skillPanel.agentType = agentType
   const node = editNodes.value.find((n) => n.id === agentType)
+  skillPanel.mode = initialMode === 'soul' ? 'soul' : 'skills'
+  skillPanel.soulDraft = node ? String(node.soul || '') : ''
   skillPanel.current = node ? node.skill || '' : ''
   // Issue #979/#2324-followup：节点自带 skill_id 是用户实际选中的档位，回显优先用它
   skillPanel.currentId = node ? node.skill_id || 0 : 0
@@ -4051,6 +3992,8 @@ function pickSkill(skillName, skillKey) {
     node.skill = skillName || ''
     // 清空时同步清 id，避免旧 id 残留指向已不存在的档位
     node.skill_id = 0
+    // Issue #6525：UI 单选——选技能即清 Soul
+    node.soul = ''
     if (scopeViolations[node.id || '']) delete scopeViolations[node.id]
     applySreLockForVodSkill(node, skillName)
     const cache = skillPickCache[skillPanel.agentType] || {}
@@ -4886,7 +4829,6 @@ function buildEditNodes(originalNodes, ags) {
         skill_id: node.skill_id || 0,
         soul: node.soul || '',
         soul_name: node.soul_name || '',
-        soulMode: node.soulMode || inferSoulMode(node),
         skill_display_name: _display,
         is_user_skill: !!node.is_user_skill,
         skill_owner: node.skill_owner || '',
@@ -4911,7 +4853,6 @@ function buildEditNodes(originalNodes, ags) {
       skill_id: 0,
       soul: '',
       soul_name: '',
-      soulMode: 'skill',
       skill_display_name: '',
       mode: 'emit',
       next: 'done',
@@ -6114,40 +6055,7 @@ onBeforeUnmount(function () {
   white-space: nowrap;
   vertical-align: middle;
 }
-/* Issue #5999：场景节点 Soul —— 三模式切换、编辑区、徽标与只读摘要 */
-.ap-nd-soulbox {
-  background: var(--c);
-  border: 1px solid var(--hairline);
-  border-radius: 10px;
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 8px;
-  align-items: stretch;
-}
-.ap-nd-soulmode {
-  display: flex;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-.ap-nd-soulmode button {
-  flex: 1;
-  min-width: 64px;
-  font-size: 10px;
-  padding: 4px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--hairline);
-  background: transparent;
-  color: var(--t3);
-  cursor: pointer;
-}
-.ap-nd-soulmode button.on {
-  color: var(--a);
-  border-color: var(--a);
-  background: rgba(49, 104, 224, 0.08);
-}
-.dbv-soul-name,
+/* Issue #5999/#6525：场景节点 Soul —— 弹窗内编辑区、徽标 */
 .dbv-soul-input {
   width: 100%;
   box-sizing: border-box;
@@ -6157,8 +6065,6 @@ onBeforeUnmount(function () {
   color: var(--t);
   font-size: 11px;
   padding: 6px 8px;
-}
-.dbv-soul-input {
   min-height: 88px;
   resize: vertical;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -6176,23 +6082,6 @@ onBeforeUnmount(function () {
 .dbv-soul-error {
   font-size: 10px;
 }
-.dbv-soul-preview summary {
-  font-size: 10px;
-  color: var(--a);
-  cursor: pointer;
-}
-.dbv-soul-preview pre {
-  margin: 4px 0 0;
-  max-height: 120px;
-  overflow: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-size: 10px;
-  color: var(--t2);
-  background: var(--bg);
-  border-radius: 6px;
-  padding: 6px;
-}
 .dbv-soul-badge {
   display: inline-block;
   margin-left: 6px;
@@ -6205,21 +6094,29 @@ onBeforeUnmount(function () {
   white-space: nowrap;
   vertical-align: middle;
 }
-.ap-nd-soulview {
-  background: var(--c);
-  border: 1px solid var(--hairline);
-  border-radius: 10px;
-  padding: 8px 10px;
-  margin-bottom: 8px;
-  text-align: center;
+.dbv-soul-badge.soul-badge-btn {
+  cursor: pointer;
 }
-.dbv-soul-summary {
-  font-size: 10px;
-  color: var(--t2);
-  margin-top: 4px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.dbv-soul-badge.soul-badge-btn:hover {
+  background: color-mix(in srgb, var(--a) 12%, transparent);
+}
+.skm-soul-editor {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 14px 32px 0;
+}
+.skm-soul-hint {
+  font-size: 11.5px;
+  color: var(--t3);
+  line-height: 1.45;
+}
+.skm-soul-input {
+  flex: 1;
+  min-height: 180px;
+  max-height: 46vh;
 }
 .skm-badge {
   display: inline-block;
