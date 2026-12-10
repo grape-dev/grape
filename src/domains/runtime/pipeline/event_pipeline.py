@@ -4220,6 +4220,27 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _is_native_issue_ident(_pre_linked):
             evt["_pr_sub_linked_issue"] = _pre_linked
 
+    # sre 关闭态豁免（sre_merge_exempt 模块）：PR 合入回流既可能被 bot 自循环 /
+    # 出站台账两道守卫当回声吞掉，也会因「合入时平台自己先关单」把 stage 写成
+    # pending_review/done 而使阶段矩阵无路由。这里在守卫之前一次性判定，三处入口
+    # （自循环、出站台账、阶段矩阵）共用同一结论，避免各写一份判据漂移。
+    _sre_merge_exempt = False
+    if event_type == "pull_request_merged" and _pre_issue_id:
+        try:
+            from src.domains.runtime.sre_merge_exempt import allow_sre_after_close
+            _sre_merge_exempt, _sre_exempt_reason = allow_sre_after_close(
+                repo_key, _pre_issue_id, require_merge=False)
+            evt["_sre_exempt_reason"] = _sre_exempt_reason
+            if _sre_merge_exempt:
+                evt["_sre_merge_exempt"] = True
+                log.info(f"Pipeline: sre exempt-after-close applied for {_pre_issue_id} "
+                         f"repo={repo_key} — merge event routes to sre despite closed issue")
+            else:
+                log.info(f"Pipeline: sre exempt-after-close not applied for {_pre_issue_id} "
+                         f"repo={repo_key} reason={_sre_exempt_reason}")
+        except Exception as _se_e:
+            log.warning(f"Pipeline: sre exempt-after-close precheck failed: {_se_e}")
+
     if not evt["repository"] or event_type == "unknown":
         log.info(f"Pipeline skipped: repository='{evt['repository']}' or event_type='{event_type}' not recognized")
         from src.api.event_store import append_skipped_event
@@ -4518,7 +4539,12 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 if _handler:
                     # 多任务豁免：bot 创建的子任务 issue_opened（body 含「## 父任务」）不跳过
                     _allow_through = False
-                    if event_type == "issue_opened" and _is_bot_actor:
+                    if event_type == "pull_request_merged" and evt.get("_sre_merge_exempt"):
+                        # sre 关闭态豁免：本仓 bot 自己合入的 PR 不是回声，而是
+                        # sre 收尾的唯一触发器；只放行 merge→sre 这一条（routing 侧
+                        # 已把 agent 锁到 sre），其它 agent 的回声拦截不变。
+                        _allow_through = True
+                    elif event_type == "issue_opened" and _is_bot_actor:
                         # Issue #565: bot 创建的建单 issue_opened 一律放行 → 进入流水线触发
                         # 智能推荐（VOD 判定场景写 scene_id）。评论族拦截（上方）不动，
                         # 防死循环最后闸门保留。
@@ -4534,7 +4560,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         except Exception:
                             pass
                     if _allow_through:
-                        if evt.get("_bot_opened"):
+                        if evt.get("_sre_merge_exempt"):
+                            log.info(f"Pipeline: self-loop guard bypassed for sre exempt-after-close "
+                                     f"(actor={actor}, repo={repo_key}, merge→sre)")
+                        elif evt.get("_bot_opened"):
                             log.info(f"Pipeline: bot={actor} opened issue, allow through for scene recommend (Issue #565)")
                         else:
                             log.info(f"Pipeline: bot={actor} created subtask issue, allow through")
@@ -4557,12 +4586,19 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             bot_usernames = _bot_usernames_early
             if actor in bot_usernames:
                 _allow_through = False
-                if event_type == "issue_opened":
+                if event_type == "pull_request_merged" and evt.get("_sre_merge_exempt"):
+                    # 同主路径：bot 合入回流放行给 sre（仅 merge→sre）
+                    _allow_through = True
+                elif event_type == "issue_opened":
                     # Issue #565: bot 建单 issue_opened 一律放行（与主路径同构）→ 智能推荐
                     _allow_through = True
                     evt["_bot_opened"] = True
                 if _allow_through:
-                    log.info(f"Pipeline: bot={actor} opened issue, allow through for scene recommend (fallback, Issue #565)")
+                    if evt.get("_sre_merge_exempt"):
+                        log.info(f"Pipeline: self-loop guard bypassed for sre exempt-after-close "
+                                 f"(fallback, actor={actor}, repo={repo_key})")
+                    else:
+                        log.info(f"Pipeline: bot={actor} opened issue, allow through for scene recommend (fallback, Issue #565)")
                 elif _self_loop_clear_bypass_allows(evt, repo_key, event_type):
                     log.info(f"Pipeline: self-loop guard bypassed for authorized clear redispatch "
                              f"(fallback, actor={actor}, repo={repo_key})")
@@ -4658,7 +4694,13 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             # Issue #4185：单点触发判定（有新 commit 或目标分支变化），与 1.5 预匹配/主路由同口径
             _pr_update_triggers = (event_type == "pull_request_updated"
                                    and _pr_update_triggers_subscription(_payload))
-            if not _pr_opened_exempt and not _pr_update_triggers:
+            if evt.get("_sre_merge_exempt"):
+                # sre 关闭态豁免：平台代发的自合并必然命中 pr_merge 台账，但这条回流
+                # 正是 sre 收尾的输入，不能当回声吞掉（只放行 merge→sre）。
+                log.info(f"Pipeline: outbound ledger guard bypassed for sre exempt-after-close "
+                         f"(event={event_type}, repo={repo_key})")
+            if not _pr_opened_exempt and not _pr_update_triggers \
+                    and not evt.get("_sre_merge_exempt"):
                 from src.kernel.repo_key import parse_repo_key
                 _provider_name = parse_repo_key(repo_key)[0] if repo_key else ""
                 from src.kernel.outbound_ledger import is_our_outbound
@@ -4926,7 +4968,24 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         else:
             _default = NON_ISSUE_EVENT_ROUTE.get(event_type, "")
         agent_type = _resolve_issue_stage_agent(repo_key, event_type, evt.get("payload", {}) or {}, _default)
+        if evt.get("_sre_merge_exempt"):
+            # 关闭态豁免：合入回流按阶段矩阵往往查不到 agent（stage=pending_review/done
+            # 映射为空）。豁免判据已确认有 sre 节点且 sre 未跑过，这里只把路由锁到 sre。
+            _scene_route_agent = agent_type
+            agent_type = "sre"
+            log.info(f"Pipeline: sre exempt-after-close routing override "
+                     f"'{_scene_route_agent}' -> 'sre' (repo={repo_key})")
         log.info(f"Pipeline: routing result -> agent_type='{agent_type}'")
+    # 合入回流重放：sre 已经跑过（或已发布）时阶段矩阵仍会把合入事件路由到 sre，
+    # 再派一次等于二次部署。豁免判据已给出「已处理」结论，这里按重放跳过并留痕。
+    if (event_type == "pull_request_merged" and agent_type == "sre"
+            and evt.get("_sre_exempt_reason") in ("sre_already_ran", "release_done")):
+        log.info(f"Pipeline: merge replay for {_pre_issue_id or ''} -> skip sre dispatch "
+                 f"(reason={evt.get('_sre_exempt_reason')})")
+        from src.api.event_store import append_skipped_event
+        _replay_reason = str(evt.get("_sre_exempt_reason") or "sre_already_ran")
+        append_skipped_event(repo_key, event_type, _replay_reason, issue_id=_pre_issue_id)
+        return result
     # 仓库级事件订阅匹配（提前，供 fallback 与双路径共用）：
     # - 主路由为空 → 订阅兜底（现状）
     # - 主路由非空且订阅命中不同 Agent → 双路径并行（event-routing-subscription-design.md §2.2）
@@ -5111,24 +5170,46 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _rid_sre:
             from src.api.session_store import get_issue_stage as _gis
             _st_sre = _gis(repo_key, _rid_sre)
-            if _st_sre and _merged_release_pending(repo_key, _rid_sre, _st_sre):
+            # 重投/重放时事件上的标记仍在，但 sre 可能已跑过：此处重新判定，避免
+            # 绕过「还没发布」判断重复派发（与豁免同源，不另立口径）。
+            _exempt_stage = False
+            if evt.get("_sre_merge_exempt"):
+                try:
+                    from src.domains.runtime.sre_merge_exempt import (
+                        allow_sre_after_close as _allow_sre)
+                    _exempt_stage = bool(_allow_sre(repo_key, _rid_sre,
+                                                    require_merge=False)[0])
+                except Exception as _exempt_e:  # noqa: BLE001 - 判定失败按不放行
+                    log.warning(f"Pipeline: sre exempt recheck failed for {_rid_sre}: "
+                                f"{_exempt_e}")
+            if (_st_sre and _merged_release_pending(repo_key, _rid_sre, _st_sre)) or _exempt_stage:
                 # Issue #1573: PR 合并视同审核通过——qa 阶段 pending_review 时用户直接合并
                 # PR 会将卡片永久留在待审核列；此处先恢复 processing，失败降级不阻断后续推进。
-                try:
-                    from src.api.session_store import get_issue_status as _gist
-                    if _gist(repo_key, _rid_sre) == "pending_review":
-                        _num_sre = str(_rid_sre).lstrip("#")
-                        if is_native_issue_ident(_num_sre):
-                            from src.api.issues_center import _resume_issue_waiting
-                            if _resume_issue_waiting(repo_key, native_issue_number(_num_sre)):
-                                log.info(f"Pipeline: PR merged treated as review pass, "
-                                         f"pending_review→processing for {_rid_sre}")
-                except Exception as _resume_e:
-                    log.warning(f"Pipeline: PR merged resume pending_review failed "
-                                f"for {_rid_sre}: {_resume_e}")
+                if _exempt_stage:
+                    # 关闭态豁免：Issue 已关（stage 多为 pending_review/done），
+                    # 走豁免专用复位（status=processing + stage=sre）。
+                    try:
+                        from src.domains.runtime.sre_merge_exempt import resume_card_for_sre
+                        resume_card_for_sre(repo_key, _rid_sre)
+                    except Exception as _sre_resume_e:
+                        log.warning(f"Pipeline: sre exempt resume failed for {_rid_sre}: "
+                                    f"{_sre_resume_e}")
+                else:
+                    try:
+                        from src.api.session_store import get_issue_status as _gist
+                        if _gist(repo_key, _rid_sre) == "pending_review":
+                            _num_sre = str(_rid_sre).lstrip("#")
+                            if is_native_issue_ident(_num_sre):
+                                from src.api.issues_center import _resume_issue_waiting
+                                if _resume_issue_waiting(repo_key, native_issue_number(_num_sre)):
+                                    log.info(f"Pipeline: PR merged treated as review pass, "
+                                             f"pending_review→processing for {_rid_sre}")
+                    except Exception as _resume_e:
+                        log.warning(f"Pipeline: PR merged resume pending_review failed "
+                                    f"for {_rid_sre}: {_resume_e}")
                 set_issue_stage(repo_key, _rid_sre, "sre", "sre")
                 log.info(f"Pipeline: PR merged, advance stage {(_st_sre or {}).get('stage')}→sre "
-                         f"for {_rid_sre} (release pending, Issue #6141)")
+                         f"for {_rid_sre} (release pending, exempt_after_close={_exempt_stage})")
 
     # 3.2 任务中心全覆盖（task-center-issue-coverage-design.md §3-A）：
     # Issue 事件幂等建档；closed 动作自动完成对应任务（P5 webhook 兜底）。

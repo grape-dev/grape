@@ -5207,6 +5207,15 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     return {"message": "智能推荐规则已保存"}
 
 
+def _require_repo_access(user: dict, repo_key: str) -> None:
+    """仓库级读/写端点统一鉴权（A9 水平越权防护）。
+
+    任意已登录用户不得读改他人托管仓的开关；与 default-scene 等同类端点同口径。
+    """
+    from src.api.deps import check_repo_access
+    check_repo_access(user, repo_key)
+
+
 class IssueClosedAutocloseBody(BaseModel):
     """Issue #6020：源 Issue 关闭自动收口开关。
 
@@ -5224,17 +5233,12 @@ def get_issue_closed_autoclose(owner: str, repo: str,
                                provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                scene_id: str = Query("", description="场景级开关的场景 ID（可空=只看仓库级）"),
                                user: dict = Depends(require_no_session_token)):
-    from src.domains.runtime.issue_closed_autoclose import (
-        get_repo_switch, get_scene_switch, is_enabled)
+    from src.domains.runtime import meta_switch
+    from src.domains.runtime.issue_closed_autoclose import _SWITCH_PREFIX as _prefix
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
-    _scene = (scene_id or "").strip()
-    return {
-        "repo_key": repo_key,
-        "repo_enabled": get_repo_switch(repo_key),
-        "scene_id": _scene,
-        "scene_enabled": get_scene_switch(_scene) if _scene else None,
-        "effective_enabled": is_enabled(repo_key, _scene),
-    }
+    _require_repo_access(user, repo_key)
+    # 自动收口默认关闭：生效值与 issue_closed_autoclose.is_enabled 同口径。
+    return meta_switch.snapshot(_prefix, repo_key, scene_id, default=False)
 
 
 @router.put("/{owner}/{repo}/issue-closed-autoclose",
@@ -5244,44 +5248,68 @@ def get_issue_closed_autoclose(owner: str, repo: str,
 def set_issue_closed_autoclose(owner: str, repo: str, body: IssueClosedAutocloseBody,
                                provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                user: dict = Depends(require_no_session_token)):
-    from src.domains.runtime.issue_closed_autoclose import (
-        get_repo_switch, get_scene_switch, set_repo_switch, set_scene_switch)
+    from src.domains.runtime import meta_switch
+    from src.domains.runtime.issue_closed_autoclose import _SWITCH_PREFIX as _prefix
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
-    _scene = (body.scene_id or "").strip()
-    # 写后自检（#487 口径）：set_meta_value 内部吞异常只告警，不主动回读会「假成功」。
-    if _scene:
-        try:
-            set_scene_switch(_scene, body.enabled)
-            saved = get_scene_switch(_scene)
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": f"场景级自动收口开关保存失败：{e}"})
-        if saved != body.enabled:
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "场景级自动收口开关保存失败（落库值未改变），请稍后重试"})
-        log_audit(
-            "repos_issue_closed_autoclose_set",
-            user_id=user.get("id", 0),
-            operator_id=user.get("id", 0),
-            detail={"repo_key": repo_key, "scene_id": _scene, "enabled": saved},
-        )
-        return {"ok": True, "scope": "scene", "scene_id": _scene, "enabled": saved}
+    _require_repo_access(user, repo_key)
     try:
-        set_repo_switch(repo_key, body.enabled)
-        saved = get_repo_switch(repo_key)
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "message": f"仓库级自动收口开关保存失败：{e}"})
-    if saved != body.enabled:
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "message": "仓库级自动收口开关保存失败（落库值未改变），请稍后重试"})
+        out = meta_switch.save(_prefix, repo_key, body.scene_id, body.enabled, "自动收口")
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
     log_audit(
         "repos_issue_closed_autoclose_set",
         user_id=user.get("id", 0),
         operator_id=user.get("id", 0),
-        detail={"repo_key": repo_key, "scene_id": "", "enabled": saved},
+        detail={"repo_key": repo_key, "scene_id": out.get("scene_id", ""),
+                "enabled": out["enabled"]},
     )
-    return {"ok": True, "scope": "repo", "repo_key": repo_key, "enabled": saved}
+    return out
+
+
+class SreMergeExemptBody(BaseModel):
+    """合入后 sre 关闭态豁免开关：``scene_id`` 非空写场景级，为空写仓库级。默认开启。"""
+    enabled: bool = True
+    scene_id: str = ""
+
+
+@router.get("/{owner}/{repo}/sre-merge-exempt",
+            operation_id="repos_sre_merge_exempt_get",
+            summary="Get sre merge-exempt switch",
+            description="Reads the repo/scene level switch for allowing sre to start from a merge event even when the linked Issue is already closed (default on).")
+def get_sre_merge_exempt(owner: str, repo: str,
+                         provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                         scene_id: str = Query("", description="场景级开关的场景 ID（可空=只看仓库级）"),
+                         user: dict = Depends(require_no_session_token)):
+    from src.domains.runtime import meta_switch
+    from src.domains.runtime.sre_merge_exempt import SWITCH_PREFIX as _prefix
+    repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _require_repo_access(user, repo_key)
+    return meta_switch.snapshot(_prefix, repo_key, scene_id, default=True)
+
+
+@router.put("/{owner}/{repo}/sre-merge-exempt",
+            operation_id="repos_sre_merge_exempt_set",
+            summary="Set sre merge-exempt switch",
+            description="Sets the repo-level (scene_id empty) or scene-level (scene_id given) switch; default on keeps the exemption active, off restores the closed-issue gate for that repo or scene.")
+def set_sre_merge_exempt(owner: str, repo: str, body: SreMergeExemptBody,
+                         provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                         user: dict = Depends(require_no_session_token)):
+    from src.domains.runtime import meta_switch
+    from src.domains.runtime.sre_merge_exempt import SWITCH_PREFIX as _prefix
+    repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _require_repo_access(user, repo_key)
+    try:
+        out = meta_switch.save(_prefix, repo_key, body.scene_id, body.enabled, "sre 豁免")
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
+    log_audit(
+        "repos_sre_merge_exempt_set",
+        user_id=user.get("id", 0),
+        operator_id=user.get("id", 0),
+        detail={"repo_key": repo_key, "scene_id": out.get("scene_id", ""),
+                "enabled": out["enabled"]},
+    )
+    return out
 
 
 class SetDefaultSceneBody(BaseModel):

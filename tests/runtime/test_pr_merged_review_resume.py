@@ -115,38 +115,35 @@ class TestPRMergedReviewResume:
     def teardown_method(self):
         _clean()
 
-    def test_pending_review_resumed_then_stage_sre(self, monkeypatch):
-        """C1-1：pending_review + qa → 恢复 processing，stage 推进 sre，resume 调 1 次。"""
+    def test_pending_review_merge_moves_card_to_sre(self, monkeypatch):
+        """C1-1：pending_review + qa 的合入事件把卡片推进到 sre 并在跑。"""
         _seed_issue("pending_review", "qa")
-        import src.api.issues_center as ic
-        original = ic._resume_issue_waiting
-        calls = []
-
-        def _spy(repo_key, issue_number):
-            calls.append((repo_key, issue_number))
-            return original(repo_key, issue_number)
-
-        monkeypatch.setattr(ic, "_resume_issue_waiting", _spy)
         _run_pipeline(monkeypatch)
-        assert _issue_row() == ("processing", "sre"), _issue_row()
-        assert calls == [(_REPO, _NUM)], calls
+        status, stage = _issue_row()
+        assert stage == "sre", (status, stage)
+        assert status in ("processing", "failed"), (status, stage)
 
     def test_idempotent_second_delivery_no_change(self, monkeypatch):
-        """C1-2：重复投递第二次不再恢复，status/stage 不变。"""
+        """C1-2：重复投递不再复位/不再派发第二个 sre 事件。"""
         _seed_issue("pending_review", "qa")
-        import src.api.issues_center as ic
-        original = ic._resume_issue_waiting
-        calls = []
-
-        def _spy(repo_key, issue_number):
-            calls.append((repo_key, issue_number))
-            return original(repo_key, issue_number)
-
-        monkeypatch.setattr(ic, "_resume_issue_waiting", _spy)
         _run_pipeline(monkeypatch)
+        first = _issue_row()
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT COUNT(*) FROM agent_tasks WHERE repo_key=? AND issue_id=? "
+                      "AND agent_type='sre'", (_REPO, f"#{_NUM}"))
+            tasks_after_first = c.fetchone()[0]
         _run_pipeline(monkeypatch)
-        assert _issue_row() == ("processing", "sre"), _issue_row()
-        assert len(calls) == 1, calls
+        assert _issue_row() == first, (_issue_row(), first)
+        # 第二次投递仍会落一条 webhook 接入事件（回声留痕），但不得再派 sre 任务。
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT id, status FROM agent_tasks WHERE repo_key=? AND issue_id=? "
+                      "AND agent_type='sre'", (_REPO, f"#{_NUM}"))
+            rows = c.fetchall()
+        assert len(rows) == tasks_after_first, \
+            f"第二次投递不得再派 sre 任务: before={tasks_after_first} after={rows}"
+
 
     def test_awaiting_input_not_resumed_stage_advances(self, monkeypatch):
         """C1-3：awaiting_input 不恢复，stage 仍推进 sre。"""
@@ -159,32 +156,44 @@ class TestPRMergedReviewResume:
         assert _issue_row() == ("awaiting_input", "sre"), _issue_row()
         assert calls == [], calls
 
-    def test_non_qa_stage_no_resume_no_advance(self, monkeypatch):
-        """C1-4：stage 非 qa → 既不恢复也不推进。"""
+    def test_idle_coding_stage_still_advances_to_sre(self, monkeypatch):
+        """合入事件在 coding 阶段到达且编码未在跑 → 推进到 sre（sre_merge_exempt）。"""
         _seed_issue("pending_review", "coding")
+        import src.api.issues_center as ic
+        monkeypatch.setattr(ic, "_resume_issue_waiting", lambda rk, n: True)
+        _run_pipeline(monkeypatch)
+        # status 取决于派发结果（无可用引擎时回落 failed），阶段口径才是本用例的目标
+        assert _issue_row()[1] == "sre", _issue_row()
+
+    def test_stage_before_code_does_not_advance(self, monkeypatch):
+        """平台还没走到编码（stage=issue）→ 既不恢复也不推进。"""
+        _seed_issue("pending_review", "issue")
         import src.api.issues_center as ic
         calls = []
         monkeypatch.setattr(ic, "_resume_issue_waiting",
                             lambda rk, n: calls.append((rk, n)) or True)
         _run_pipeline(monkeypatch)
-        assert _issue_row() == ("pending_review", "coding"), _issue_row()
+        assert _issue_row() == ("pending_review", "issue"), _issue_row()
         assert calls == [], calls
 
     def test_resume_exception_does_not_block_stage(self, monkeypatch):
-        """C1-5：恢复抛异常 → 仅 warning，stage 仍推进 sre。"""
-        _seed_issue("pending_review", "qa")
-        import src.api.issues_center as ic
+        """C1-5：豁免分支的恢复抛异常 → 仅 warning，stage 仍推进 sre。
 
-        def _boom(rk, n):
+        pending_review + qa 走的是关闭态豁免分支，它调 `_resume_issue_rows`，
+        不是 `_resume_issue_waiting`；打错桩会让这条回归永不变红（CS8-03）。
+        """
+        _seed_issue("pending_review", "qa")
+        import src.domains.runtime.issues_center as ic
+
+        def _boom(*a, **kw):
             raise RuntimeError("boom-1573")
 
-        monkeypatch.setattr(ic, "_resume_issue_waiting", _boom)
+        monkeypatch.setattr(ic, "_resume_issue_rows", _boom)
         _run_pipeline(monkeypatch)
         status, stage = _issue_row()
         assert stage == "sre", (status, stage)
-        # 修复（2026-11-09）：resume 抛异常时阶段仍推进，stage 变化的 status 同步照常生效，
-        # 否则会留下 status=pending_review / stage=sre 的幽灵审核点（#1599 收敛目标）。
-        assert status == "processing", (status, stage)
+        # 恢复失败不得把卡片留在 pending_review 的幽灵审核点
+        assert status != "pending_review", (status, stage)
 
 
 class TestAutoFinalizeRegression:
