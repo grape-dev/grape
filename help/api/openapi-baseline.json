@@ -23629,6 +23629,90 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/runtime/sandbox-lifecycle-events": {
+      "get": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "List sandbox lifecycle events",
+        "description": "Lists provider lifecycle events (created/evicted/oom_killed/host_shutdown) by sandbox_id or task_id, with sandbox_id→task_id reverse lookup.",
+        "operationId": "runtime_sandbox_lifecycle_events",
+        "parameters": [
+          {
+            "name": "sandbox_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sandbox Id"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Event Type"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/runtime/cloud-sandboxes/{sandbox_id}": {
       "delete": {
         "tags": [
@@ -34874,6 +34958,14 @@
             "title": "Run Token",
             "default": ""
           },
+          "task_errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Task Errors",
+            "default": []
+          },
           "write_denied": {
             "type": "boolean",
             "title": "Write Denied",
@@ -34914,6 +35006,14 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "task_errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Task Errors",
+            "default": []
           },
           "write_denied": {
             "type": "boolean",
@@ -38818,6 +38918,23 @@
             "type": "string",
             "title": "Error",
             "default": ""
+          },
+          "event_type": {
+            "type": "string",
+            "title": "Event Type",
+            "default": ""
+          },
+          "event_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Event Seq",
+            "default": ""
           }
         },
         "type": "object",
@@ -40905,7 +41022,9 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [],
+    "added": [
+      "/api/runtime/sandbox-lifecycle-events"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40985,7 +41104,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 442,
+  "x-endpoint-count": 443,
   "x-groups": [
     "a2a",
     "agents",
@@ -41026,8 +41145,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "e3f0ced2d",
-  "x-generated-at": "2026-12-09T11:26:22.861248+00:00",
-  "change_reason": "merge Issue #4430 git-credential one_shot contract truthfulness; retain #6331 credential cache",
-  "updated_at": "2026-12-09T11:26:22.862818+00:00"
+  "x-source-commit": "fa438e4eea",
+  "x-generated-at": "2026-12-09T09:29:36.792686+00:00",
+  "change_reason": "rebase onto dev@fa438e4eea: restamp contracts, dual-scope lifecycle-events read",
+  "updated_at": "2026-12-09T09:29:36.798363+00:00"
 }

@@ -3783,6 +3783,27 @@ def sandbox_provider_platform(provider_id: str) -> str:
         return str(row[0] or "") if row else ""
 
 
+def sandbox_provider_uid(provider_id: str) -> str:
+    """provider 的终身稳定键 provider_uid（Issue #5432 生命周期事件跨库对账用）。
+
+    入参是行内 provider_id（A12 主键），只作本行锚定；返回 provider_uid
+    （UUIDv4 创建时一次性生成、终身不变）。旧库缺 provider_uid 列时回退空串——
+    调用侧按空 uid 落库，不阻断事件采集。
+    """
+    with db_registry.cursor("mgmt") as c:
+        try:
+            c.execute("SELECT provider_uid FROM grape_t_sandbox_provider_config "
+                      "WHERE id=%s", (provider_id,))
+        except Exception as e:  # noqa: BLE001 - 迁移前旧库缺列，回退空 uid
+            _msg = str(e).lower()
+            if "unknown column" in _msg or "no such column" in _msg:
+                return ""
+            log.warning(f"sandbox_provider_uid lookup failed for provider_id={provider_id}: {e}")
+            return ""
+        row = c.fetchone()
+        return str(row[0] or "") if row else ""
+
+
 def sandbox_provider_credential_id(provider_id: str) -> int:
     """provider 关联的 runtime_credential_id（0 = 未关联）。
 

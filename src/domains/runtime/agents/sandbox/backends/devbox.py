@@ -879,6 +879,9 @@ class DevBoxAdapter(E2BAdapterBase):
     display_name = "DevBox"
     priority = 100
     is_cloud = True
+    # Issue #5398：建箱期 configure_repo → _clone_repo 真会 git clone，工作目录存在
+    # `.git`，PR 订阅 QA 可在该 head 上复跑门禁——不得按「无 worktree」降级。
+    materializes_repo = True
 
     # [USP] 能力声明（docs/sandbox/usp-sandbox-protocol-spec.md §4）。
     # 无 pty（文件轮询 transport）；list_templates 有实现（SDK 未装返回 None）。

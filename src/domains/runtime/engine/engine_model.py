@@ -389,6 +389,41 @@ def _resolve_fallback_gateway(entry: dict, cfg: dict, env, default_url: str,
     return default_url, (api_key or default_key)
 
 
+def _collect_key_env_names(cfg: dict) -> list[str]:
+    """收集 config 中所有 `key_env` / `api_key_env` 指名的环境变量（去重、保序）。
+
+    Issue #6021：provider_check 需要在 targets 解析不到 api_key 时兜底判断
+    「配置声明的 key 环境变量是否已由调用环境提供」。解析器只把已解析出 key 的
+    网关放进 targets，未附带 key_env 名字，故在读取视角里显式暴露。
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def _add(entry) -> None:
+        if not isinstance(entry, dict):
+            return
+        for _k in ("key_env", "api_key_env"):
+            v = str(entry.get(_k) or "").strip()
+            if v and v not in seen:
+                seen.add(v)
+                names.append(v)
+
+    _add(cfg.get("model"))
+    for _key in ("providers", "model_aliases", "custom_providers"):
+        block = cfg.get(_key)
+        items = block.values() if isinstance(block, dict) else (
+            block if isinstance(block, list) else [])
+        for entry in items:
+            _add(entry)
+    for _key in ("fallback_providers", "fallback_model"):
+        block = cfg.get(_key)
+        items = block if isinstance(block, list) else (
+            [block] if isinstance(block, dict) else [])
+        for entry in items:
+            _add(entry)
+    return names
+
+
 def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = None) -> dict | None:
     """读取 hermes 模型配置，返回统一校验视角。
 
@@ -398,6 +433,7 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
         "default_model": str,
         "targets": [{"base_url": str, "api_key": str, "models": [str, ...]}],  # 按网关分组
         "warnings": [str, ...],  # 无法解析的别名/自定义 provider（不阻断，仅提示）
+        "key_env_names": [str, ...],  # config 中 key_env/api_key_env 指名的环境变量
       }
     模型名全集 = model.default + model_aliases[*].model + custom_providers[*].model
     （Spec 风险缓解：校验 default 与显式 model_aliases/custom_providers.model 全集，
@@ -414,7 +450,8 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
             cfg = parse_hermes_config(f.read(), parse_warnings)
     except Exception as e:
         return {"config_path": config_path, "default_model": "", "targets": [],
-                "warnings": [f"cannot parse config.yaml ({e}); validation skipped"]}
+                "warnings": [f"cannot parse config.yaml ({e}); validation skipped"],
+                "key_env_names": []}
 
     # 对齐 hermes `_normalize_root_model_keys`：兼容 configure-model.sh 实际产出的
     # 「顶层 provider/base_url/api_base + 标量 model」写法。hermes 加载时自动归位为
@@ -504,7 +541,8 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
             t["models"].append(entry["model"])
 
     return {"config_path": config_path, "default_model": default_model,
-            "targets": targets, "warnings": warnings}
+            "targets": targets, "warnings": warnings,
+            "key_env_names": _collect_key_env_names(cfg)}
 
 # ===== 网关 /v1/models 对齐校验（安装期，Seam A-2）=====
 
