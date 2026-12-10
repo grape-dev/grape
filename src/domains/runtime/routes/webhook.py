@@ -5779,15 +5779,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     skill_name = ""
                     skill_id = 0
                     skill_path = ""
-                    evt["_soul"] = _a2a_soul
-                    evt["_soul_name"] = _a2a_soul_name
                     log.info(f"A2A: soul-only node override agent={agent_name} "
                              f"(scene={_a2a_issue_scene}, soul_len={len(_a2a_soul)})")
             except Exception as _soul_e:
                 log.warning(f"A2A: scene soul override failed: {_soul_e}")
 
         # 回退：DB 未配置 skill 时从 pipelines.json (plugin) 或 agent-skill-mapping.json (legacy) 获取默认 skill
-        if not skill_name and not evt.get("_soul"):
+        if not skill_name and not _a2a_soul:
             # Plugin mode: try pipelines.json first
             try:
                 from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode, resolve_skill_from_pipeline
@@ -5857,6 +5855,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             "_skill_path": skill_path,
             "payload": _payload,
         }
+        # Issue #5999：Soul 正文随事件下传；soul-only 节点 skill 已清空，供派发侧跳过技能回退。
+        if _a2a_soul:
+            evt["_soul"] = _a2a_soul
+            evt["_soul_name"] = _a2a_soul_name
         if _skill_origin:
             evt["_skill_origin"] = _skill_origin
             _evt_ext = evt.get("_env_extra")

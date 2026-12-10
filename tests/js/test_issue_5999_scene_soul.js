@@ -72,6 +72,7 @@ check('取消不落改动；重开 Soul 编辑态并回显原文', function () {
   assert.ok(/skillPanel\.soulDraft = node \? String\(node\.soul \|\| ''\) : ''/.test(open),
     '打开时应把已有 soul 预填到草稿');
   assert.ok(/initialMode === 'soul'/.test(open), '应支持直达 Soul 编辑态');
+  assert.ok(/!initialMode && _soulOnly/.test(open), 'soul-only 节点默认入口重开应落 Soul 编辑态');
   const close = fnSeg('closeSkillModal', 200);
   assert.ok(!/node\.soul\s*=/.test(close), '取消不应写 node.soul');
 });

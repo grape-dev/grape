@@ -3892,7 +3892,9 @@ function toggleAgent(agentType) {
 function openSkillModal(agentType, initialMode) {
   skillPanel.agentType = agentType
   const node = editNodes.value.find((n) => n.id === agentType)
-  skillPanel.mode = initialMode === 'soul' ? 'soul' : 'skills'
+  // Issue #6525 AC2：soul-only 节点默认入口（无显式 initialMode）重开即落 Soul 编辑态。
+  const _soulOnly = !!(node && String(node.soul || '').trim() && !String(node.skill || '').trim())
+  skillPanel.mode = initialMode === 'soul' || (!initialMode && _soulOnly) ? 'soul' : 'skills'
   skillPanel.soulDraft = node ? String(node.soul || '') : ''
   skillPanel.current = node ? node.skill || '' : ''
   // Issue #979/#2324-followup：节点自带 skill_id 是用户实际选中的档位，回显优先用它
