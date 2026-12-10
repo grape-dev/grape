@@ -1,4 +1,4 @@
-﻿"""auth 能力演示 / 验收脚本（对 mgmt BFF，不直连库）。
+"""auth 能力演示 / 验收脚本（对 mgmt BFF，不直连库）。
 
 演示链：能力目录 → 建自定义角色 → 授权 → effective 允许 → 撤销 → effective 拒绝
 → 清理角色；可选演示 API Key 绑定能力项。
@@ -74,10 +74,18 @@ def main() -> int:
         login = _call(base, "/api/auth/login", {"username": args.username, "password": args.password})
         token = login.get("token") or ""
         uid = str((login.get("user") or {}).get("id") or "")
-        subject = args.subject or (f"grape:{uid}" if uid else "")
-        if not token or not subject:
-            raise DemoError("登录成功但拿不到 token/user id；请显式传 --subject")
+        subject = args.subject or f"grape:demo-{role}"
+        if not token:
+            raise DemoError("登录成功但拿不到 token")
         authed = True
+
+        _call(base, "/api/authz/subjects/upsert", {
+            "external_ref": subject, "kind": "human", "op": "upsert",
+        }, token=token)
+        _call(base, "/api/authz/bindings", {
+            "op": "grant", "subject": subject, "bundle": "org-member",
+            "scope": f"org:{args.org_id}", "org_id": args.org_id,
+        }, token=token)
 
         caps = _call(base, "/api/authz/capabilities", token=token).get("items", [])
         ok &= _check("能力目录", len(caps) >= 1, f"{len(caps)} 条")
@@ -139,8 +147,13 @@ def main() -> int:
         if authed:
             try:
                 _call(base, "/api/authz/bindings", {
-                    "op": "revoke", "subject": args.subject or f"grape:{uid}",
+                    "op": "revoke", "subject": subject,
                     "bundle": role, "scope": scope, "org_id": args.org_id,
+                }, token=token)
+                _call(base, "/api/authz/bindings", {
+                    "op": "revoke", "subject": subject,
+                    "bundle": "org-member", "scope": f"org:{args.org_id}",
+                    "org_id": args.org_id,
                 }, token=token)
             except Exception:  # noqa: BLE001
                 pass
