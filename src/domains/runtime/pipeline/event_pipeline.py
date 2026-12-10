@@ -5323,7 +5323,23 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             if _pipe_skill:
                 skill_name = _pipe_skill
                 backend = backend or ""
-                log.info(f"Pipeline (plugin): skill for {agent_type}={_pipe_skill} (scene={_issue_scene})")
+                # 节点显式 skill_id 权威优先，无 id/失效按名降级 repo→official。
+                # 回填 name/path/source 与另外两条派发分支同口径，避免目录名与 id 行漂移。
+                from src.domains.mgmt.public import resolve_skill_dispatch
+                _node_sid = resolve_scene_node_skill_id(repo_key, agent_type,
+                                                        scene_id=_issue_scene,
+                                                        user_id=_issue_scene_uid)
+                _res = resolve_skill_dispatch(_pipe_skill, _node_sid, repo_key=repo_key,
+                                              user_id=_issue_scene_uid,
+                                              scene_id=_issue_scene, node_tag=agent_type,
+                                              agent_type=agent_type, allow_user=False)
+                if _res.get("skill_name"):
+                    skill_name = _res["skill_name"]
+                skill_id = int(_res.get("skill_id") or 0)
+                skill_path = _res.get("skill_path") or _pipe_skill
+                if isinstance(evt.get("payload"), dict):
+                    evt["payload"]["skill_source"] = _res.get("skill_source") or ""
+                log.info(f"Pipeline (plugin): skill for {agent_type}={_pipe_skill} sid={skill_id} (scene={_issue_scene})")
         if not skill_name and not _is_scene_recommend:
             # 推荐模式不需要 skill（用 build_scene_recommender_prompt 内置 prompt），
             # 跳过 fallback 的 no_agent_session 检查，直接走引擎选择 → 广播入队
@@ -10098,15 +10114,17 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         from src.domains.runtime.engine.engine_select import _repo_user_id
         _scene_uid = _repo_user_id(repo_key, issue_creator=evt.get("actor", ""))
 
-    # skill 解析（Issue #4040：场景语境按名禁个人档，只认 repo→official）
-    from src.domains.mgmt.public import resolve_skill_id, get_skill_by_id, get_skill_path  # 跨域走 owner public
-    skill_name = vod_skill
-    skill_id = resolve_skill_id(vod_skill, repo_key=repo_key, user_id=_scene_uid,
-                                allow_user=False) or 0
-    skill_path = vod_skill
-    if skill_id:
-        _sk = get_skill_by_id(skill_id)
-        skill_path = (_sk.get("skill_path") or vod_skill) if _sk else vod_skill
+    # skill 解析：判官只对显式 skill_id 放行个人档，节点绑定必须原样带过去；
+    # 无 id 或行已失效才按名降级 repo→official（Issue #4040）。
+    from src.domains.mgmt.public import resolve_skill_dispatch
+    _node_sid = resolve_scene_node_skill_id(repo_key, "vod", scene_id=_scene_id,
+                                            user_id=_scene_uid)
+    _res = resolve_skill_dispatch(vod_skill, _node_sid, repo_key=repo_key,
+                                  user_id=_scene_uid, scene_id=_scene_id,
+                                  node_tag="vod", agent_type="vod",
+                                  allow_user=False)
+    skill_id = int(_res.get("skill_id") or 0)
+    skill_path = _res.get("skill_path") or vod_skill
 
     # 构建 evt 副本（_enqueue_pipeline_task 内部会构建 prompt）
     evt_copy = dict(evt)
