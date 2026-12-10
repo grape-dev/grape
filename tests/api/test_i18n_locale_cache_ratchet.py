@@ -23,12 +23,14 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '889dce14c38a27dc'
+LOCALE_FINGERPRINT = 'ca6eac404929a72d'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
 # 2026-12-08：#5486 followup 同款抬档（162→163 / 20261208-6→-7 / 124→125×2）。
 # 2026-12-11：#3467 组织升级轮询到期文案 detail.upgrade_pending 入库（179 / 20261211-1 / 139×2）。
+# 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
+# cacheVer 取 dev 侧 12-11 抬档值即可（179 / 20261211-1 / 139 已覆盖）。
 CACHE_VER = {
     'index.html': ('179', '53'),
     'admin.html': ('20261211-1', '20261114-23'),
