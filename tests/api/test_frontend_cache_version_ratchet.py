@@ -58,7 +58,7 @@ FROZEN = {
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'repos-view.js': '86',
+        'repos-view.js': '87',
         'runtimes-view.js': '120',
         'sandbox-view.js': '20',
         'scene-market.js': '71',
@@ -174,7 +174,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('199', 'ae8c3976a3e48179')
+ALL_VIEWS = ('200', 'f76fc6fa94d53d2f')
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
