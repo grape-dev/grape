@@ -23,6 +23,25 @@ def test_permission_probe_capability_follows_adapter_port():
     assert caps.can_probe_permission("gitlab") is False
 
 
+def test_assignee_member_check_capability_follows_adapter_port():
+    """#3486 CS8-02：指派成员预检能力位必须由适配器声明，不得靠 provider 白名单。"""
+    assert caps.can_check_assignee_member("gitcode") is True
+    assert caps.can_check_assignee_member("github") is False
+    assert caps.can_check_assignee_member("gitee") is False
+    assert caps.can_check_assignee_member("gitlab") is False
+    assert caps.can_check_assignee_member("unknown-provider") is False
+
+
+def test_assignee_member_check_flag_on_adapters():
+    from src.domains.mgmt.vcs.base import RepoCapability
+    from src.domains.mgmt.vcs.gitcode import GitCodeProvider
+    from src.domains.mgmt.vcs.gitee import GiteeProvider
+
+    assert RepoCapability.supports_assignee_member_check is False
+    assert GitCodeProvider.supports_assignee_member_check is True
+    assert GiteeProvider.supports_assignee_member_check is False
+
+
 def test_unsupported_adapters_return_explicit_unsupported():
     for provider_cls, name in ((GiteeProvider, "gitee"), (GitLabProvider, "gitlab")):
         result = provider_cls().fetch_archive("o", "r", "main", "")
