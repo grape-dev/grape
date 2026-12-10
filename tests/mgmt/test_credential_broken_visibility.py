@@ -238,7 +238,7 @@ def mixed_client(monkeypatch):
     monkeypatch.setattr(user_db, "get_user_repos", lambda uid: list(state["cached"]))
     monkeypatch.setattr(user_db, "get_user_repos_synced_at", lambda uid: state["synced_at"])
 
-    def _save(uid, repos, providers=None):
+    def _save(uid, repos, providers=None, **kwargs):
         state["saved"].append({"repos": list(repos),
                                "providers": list(providers) if providers is not None else None})
         return True

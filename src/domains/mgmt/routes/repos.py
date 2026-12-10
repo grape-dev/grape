@@ -321,23 +321,31 @@ def _credential_broken_notice(broken_providers, broken_reason) -> dict:
     return {"hint": _hint, "_credential_broken": providers, "_reauth_provider": providers[0]}
 
 
-def _drop_broken_platform_rows(rows, broken_providers) -> list:
-    """剔除凭据失效或用户面不可见平台的仓库行（含缓存行）。
+def _drop_broken_platform_rows(rows, broken_providers, bound_providers=None) -> list:
+    """剔除凭据失效、未绑定或用户面不可见平台的仓库行（含缓存行）。
 
     Issue #3943 复审：``/repos/member`` 与 ``operable_repo_keys`` 必须同口径——
     平台被禁用后缓存行若仍返回，会出现「下拉可见但保存 403」。因此这里统一
     按 ``is_platform_visible``（真源=平台行 enabled）过滤，并按 provider 缓存
     判定结果，避免逐行查库。
+
+    Issue #6560：缓存行前缀必须属于用户当前绑定集合。``bound_providers`` 给定时
+    逐行按前缀收口——从未绑定平台的残留行（历史 K4 兜底错位数据）不再返回；
+    为 None 时保持旧口径（只剔 broken + 不可见），供未声明平台不受影响的
+    ``operable_repo_keys`` 历史语义使用。
     """
     if not rows:
         return list(rows or [])
     _broken = {str(p) for p in (broken_providers or [])}
+    _bound = None if bound_providers is None else {str(p) for p in bound_providers}
     from src.domains.platform.public import is_platform_visible
     from src.kernel.repo_key import parse_repo_key
     _visible_cache: dict[str, bool] = {}
     result = []
     for r in rows:
         provider = parse_repo_key(r.get("repo_key") or "")[0]
+        if _bound is not None and provider not in _bound:
+            continue
         if provider in _broken:
             continue
         if provider not in _visible_cache:
@@ -478,12 +486,37 @@ def _merge_member_repos(cached: list[dict], all_repos: list[dict],
     return deduped
 
 
+def _declared_platform_providers(user_id) -> set:
+    """用户「声明过」的平台集合 = 身份行 ∪ PAT（不要求凭据当前可用）。
+
+    与 ``GET /repos/member`` 的 ``_declared_providers`` 同一来源。写侧自愈只清
+    「既无身份也无 PAT」的平台行——已声明但凭据失效的平台缓存保留，等重授权后
+    读侧按 ``_bound_providers`` 决定是否展示。
+    """
+    from src.domains.mgmt.auth.grape_account_db import list_platform_links
+    _listable = _repo_listable_providers()
+    return {i["provider"] for i in list_platform_links(user_id)
+            if i.get("provider") in _listable}
+
+
 def _save_member_repos(user: dict, providers: list[str], repos: list[dict],
                        failed_providers: list[str]) -> None:
-    """只替换本次刷新成功的平台，失败平台旧缓存保留（save_user_repos providers 语义）。"""
+    """只替换本次刷新成功的平台，失败平台旧缓存保留（save_user_repos providers 语义）。
+
+    同时按用户声明平台集合自愈：从未绑定平台的残留缓存行（历史错位数据）在本次
+    同步落库时删除，避免解绑/换绑后长期回显。
+    """
     ok_providers = [p for p in providers if p not in failed_providers]
-    if ok_providers:
+    if not ok_providers:
+        return
+    declared = _declared_platform_providers(user["id"])
+    # 声明扫描不可用（身份域读失败/平台目录缺失）时返回空集，此时不得据此清空缓存：
+    # 至少本次刷新成功的平台本身就是有效绑定，空集只代表「读不出来」。
+    if not declared:
         user_db.save_user_repos(user["id"], repos, providers=ok_providers)
+        return
+    user_db.save_user_repos(
+        user["id"], repos, providers=ok_providers, declared_providers=declared)
 
 
 def _refresh_member_repos_cache(user: dict, providers: list[str]) -> None:
@@ -1205,7 +1238,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
     if cached:
         expired = _is_expired()
         if not refresh and not expired:
-            return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers), org_id=_filter_org_id, q=q),
+            return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q),
                     "_cached": True, **_notice}
         # stale-while-revalidate：缓存过期时立即返回旧缓存，后台异步刷新
         # （singleflight 保证并发请求只回源一次），用户侧不等 VCS。
@@ -1227,7 +1260,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
                     f"returning cached rows")
             cached = user_db.get_user_repos(user["id"]) or cached
             expired = _is_expired()
-        result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers), org_id=_filter_org_id, q=q),
+        result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q),
                   "_cached": not _waited, **_notice}
         if expired:
             result["_stale"] = True
@@ -1252,7 +1285,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         _deduped = _merge_member_repos([], all_repos, failed_providers)
         # 部分成功也落库（只替换取到数据的平台，失败平台旧缓存保留）
         _save_member_repos(user, _providers, _deduped, failed_providers)
-        return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(_deduped), _broken_providers), org_id=_filter_org_id, q=q),
+        return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(_deduped), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q),
                 **_notice, "_partial": True, "_reauth_provider": _reauth_provider}
     # 有平台需要重新授权且无任何结果：
     # - 显式 ?provider=<p>（定向请求）→ 仍抛 401，调用方明确要该平台数据；
@@ -1293,7 +1326,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         log.warning(f"member: stale probe start failed (non-fatal): {e}")
 
     # 部分平台失败时附加提示
-    result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(repos), _broken_providers), org_id=_filter_org_id, q=q), "_cached": False}
+    result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(repos), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q), "_cached": False}
     if failed_providers:
         result["_partial"] = True
         result["_failed_providers"] = failed_providers
@@ -1388,9 +1421,13 @@ def sync_repos(user: dict = Depends(require_org_member)):
             seen_keys.add(rk)
             deduped.append(r)
     repos = deduped
-    # 只替换刷新成功的平台，失败平台旧缓存保留（与 member 同口径）
-    user_db.save_user_repos(user["id"], repos,
-                            providers=[p for p in _providers if p not in failed_providers])
+    # 只替换刷新成功的平台，失败平台旧缓存保留（与 member 同口径）；
+    # 同时清掉用户从未绑定平台的残留缓存行（Issue #6560 写侧自愈）。
+    _declared_sync = {i["provider"] for i in _links if i.get("provider") in _listable}
+    user_db.save_user_repos(
+        user["id"], repos,
+        providers=[p for p in _providers if p not in failed_providers],
+        declared_providers=_declared_sync)
 
     org_id = user.get("org_id", "")
     # 个人组织不隔离（显示全量用户仓库），非个人组织才隔离
