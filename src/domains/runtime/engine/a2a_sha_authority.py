@@ -1,17 +1,9 @@
-"""A2A 派发解析交付 sha 并透传 context（Issue #5108 / #6389）。
-
-``payload.context`` 是调用方的不透明文本，正文里任意 40-hex 串都可能是评论 id，
-不能被 sha 归一改写。交付 PR head sha 只以独立结构化字段 ``delivery_sha`` 承载，
-派发时（run_a2a_dispatch，覆盖正常与排队 drain 两条路径）解析并落库，供事件详情
-回显与下游判定。``context_sha`` 仅记录 context 里显式声明的基准 sha，作为参考。
-"""
 from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
 
-# Issue #5981（Standards）：与 review_anchor.same_commit 去重，统一唯一实现。
-from src.kernel.sha_snapshot import same_commit as _same_commit  # Issue #5514/#5981: kernel.sha_snapshot is the canonical impl
+from src.kernel.sha_snapshot import same_commit as _same_commit
 
 CONTEXT_SHA_SOURCE = "a2a.context"
 DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
@@ -57,7 +49,6 @@ except Exception as _e:  # noqa: BLE001
 
 
 def _metrics_sha_inc(operation: str, outcome: str) -> None:
-    """埋点失败不改变对齐判定（Metrics 不可用 = 降级观测）。"""
     if _a2a_sha_authority_total is not None:
         try:
             _a2a_sha_authority_total.labels(operation=operation, outcome=outcome).inc()
@@ -74,11 +65,6 @@ _BASIS_HINTS = ("为基准", "基准", "base", "head", "sha", "commit", "提交"
 
 
 def extract_reference_sha(context: str) -> str:
-    """从 context 文本提取显式声明为基准的 sha（无则空串）。
-
-    只接受紧邻「为基准/基准/base/head/sha/commit/提交」语义线索的 token；裸 40-hex
-    串（评论 id 等）不当作基准，避免结构化字段误标。返回原文形态，不擅自补齐短 sha。
-    """
     text = str(context or "")
     if not text:
         return ""
@@ -96,14 +82,6 @@ def extract_reference_sha(context: str) -> str:
 
 
 def reconcile_context_sha(context: str, delivery_sha: str) -> dict:
-    """记录 context 的显式基准 sha，正文始终原样返回。
-
-    context 为不透明文本，改写会把评论 id 等 40-hex 串误换成交付 sha；交付 sha 由
-    调用方以独立字段承载。``context_sha_original`` 在基准 sha 与交付 sha 不一致
-    （含交付 sha 缺失）时填入，供审计对比。
-
-    返回 ``{context, context_sha, context_sha_original}``。
-    """
     text = str(context or "")
     original = extract_reference_sha(text)
     target = (delivery_sha or "").strip()
@@ -125,18 +103,6 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
                                 resolved_at: str = "",
                                 resolver=None,
                                 capture_base: bool = False) -> dict:
-    """构造 context/delivery 双 sha 的 payload 字段（context 原样透传）。
-
-    仅在「带 PR 号」且「目标是 inspector（qa）或 context 已带基准 sha」时解析交付 sha，
-    避免给所有 A2A 交办增加一次 PR 查询。context 文本不被改写；交付 sha 走
-    ``delivery_sha`` 字段。解析失败不抛异常：保留 context 并写权威标注，派发继续。
-
-    Issue #5514：``capture_base=True`` 时即使目标不是 inspector、context 也无 sha，
-    也解析同一 ``pulls get`` 响应里的目标分支 base sha 并写入 ``target_base_sha``
-    快照（派发卡片必须携带目标 base）。默认 False 保持存量调用行为不变。
-
-    返回：``{context, ...payload fields...}``；不适用时返回 ``{}``。
-    """
     text = str(context or "")
     pr = str(pr_number or "").strip()
     if not pr:
@@ -218,10 +184,6 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
 
 
 def build_event_sha_echo(payload: dict) -> dict | None:
-    """事件详情回显结构：context sha 与 delivery sha（含来源/生成时点）。
-
-    历史事件没有这些字段时返回 None（展示端兼容降级，不伪造）。
-    """
     if not isinstance(payload, dict):
         return None
     keys = ("context_sha", "delivery_sha", "sha_authority_note",

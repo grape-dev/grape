@@ -1,16 +1,3 @@
-"""仓库平台卡（vcs_providers_config）——PlatformCard 值对象 + Builder + 注册缓存。
-
-DDD 落位（见 docs/weekly-09/multi-platform-decouple-design.md 实现纪律）：
-- PlatformCard = 值对象（不可变配置快照）；build_platform_card = Builder，
-  D14 校验（dialect 枚举 / host 必填 / webhook_path 规范 / auth 枚举 / token_env 命名）
-  作为构建 invariant，非法即构建失败拒绝（S18 的校验面）。
-- 双配置卡分离（D10）：本卡不含任何 OAuth 字段；登录渠道卡 = auth/providers.py。
-- 加载机制复用 auth/providers.py 模式：配置文件 → meta 表 → 内存缓存 + TTL +
-  主动失效（invalidate_platform_card_cache）。
-
-内置默认（gitcode/github/gitlab）与现状行为一致（向前兼容）；gitee 起所有新平台
-纯配置接入。非标准平台走 register_vcs_backend 子类插件口（保留 escape hatch）。
-"""
 from __future__ import annotations
 
 import json
@@ -21,10 +8,10 @@ import threading
 from dataclasses import dataclass, field
 
 from src.kernel.config import log
-from src.kernel.repo_key import parse_repo_key  # S85/D60③：provider 派生单一入口
-
 # F-C（Issue #5302）：webhook 归一化声明位的默认值只有一份（card_defaults），
 # canonical 出口与平台卡 Builder 共用，避免两处各自维护而相互漂移。
+from src.kernel.repo_key import parse_repo_key
+
 from src.domains.runtime.vcs.card_defaults import (  # noqa: E402
     DEFAULT_BODY_PATHS,
     DEFAULT_CONTENT_KEY_PATHS,
@@ -36,17 +23,12 @@ from src.domains.runtime.vcs.card_defaults import (  # noqa: E402
 
 _VALID_DIALECTS = ("github", "gitlab")
 _VALID_API_AUTH = {"query_token", "bearer_header", "token_header", "private_token"}
-# D41/S61：issue 写端点形态（实弹观测的 gitee 方言差异，能力位非平台名）
 _VALID_ISSUE_WRITE_FORM = {"repo_path", "owner_param"}
 _VALID_BRANCH_CREATE_FORM = {"form", "refs_sha"}
 _VALID_WEBHOOK_VERIFY = ("hmac", "token_compare")
-# D105-19：托管 webhook 形态（分派 webhook 三件套的实现家族）
-# Issue #3580：gitlab_v4 = GitLab /projects/{id}/hooks 家族（自建实例可复用）
 _VALID_WEBHOOK_DIALECTS = ("github_web", "gitee_v5", "gitlab_v4")
 _VALID_CLONE_AUTH = ("x_access_token", "oauth2", "basic_password")
 
-# 一实例一卡（Issue #3580）：卡名即 provider。仅允许字母/数字/下划线/短横线，
-# 长度受限；显式拒绝 `@`（避免把账号/实例语法混进 provider 前缀）。
 _PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # host 为裸主机名（可带合法端口），不含 scheme/路径/内嵌凭据。
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
@@ -54,85 +36,66 @@ _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5}
 
 @dataclass(frozen=True)
 class PlatformCard:
-    """仓库平台卡（值对象，不可变）。
-
-    与登录渠道卡（oauth_providers_config）正交：本卡只描述仓库托管能力，
-    不含 auth_url/token_url/scope 等 OAuth 字段（D10）。
-    """
 
     provider: str
     name: str
-    dialect: str                      # github | gitlab（webhook/API 方言家族）
-    host: str                         # git 传输 host（clone URL）
-    webhook_path: str                 # /webhook/<provider>
-    event_header: str                 # X-<Provider>-Event
+    dialect: str
+    host: str
+    webhook_path: str
+    event_header: str
     api_base: str
-    api_auth: str                     # query_token | bearer_header
-    webhook_verify: str = "hmac"      # hmac | token_compare
-    # D105-19（用户拍板平台化到位）：托管 webhook 形态进卡——github_web=GitHub web-hooks
-    # （config.url 匹配 / name=web 形态）；gitee_v5=v5 hooks（顶层 url 匹配 / form 形态）。
     # 必须显式声明（不按 dialect 派生——同为 github API 方言的 gitcode/gitee webhook
     # 形态实为 v5，派生会静默换家族）；未声明时托管消费侧 fail-closed（D105-17 冻结
-    # 因此解除）。
+    api_auth: str
+    webhook_verify: str = "hmac"
     webhook_dialect: str = ""
     # D105-19：平台默认 workflows 写权限（三态回退位，替代 provider=="github" 硬分派）。
     # github=False（App token 无 workflow scope，push 前删 .github/workflows）；其余平台 True。
     workflows_write: bool = True
-    # 建仓可选参数（auto_init/default_branch）能力位：卡驱动替代 kernel 内
-    # 二元 provider 字面量分叉。true = 该平台适配器接受这两个可选参数。
     create_repo_options: bool = False
-    clone_auth: str = "x_access_token"  # x_access_token | oauth2 | basic_password
-    token_env: str = ""               # BOT_<PROVIDER>_TOKEN 环境变量名（空=派生）
-    bot_username: str = ""            # B2：bot 身份（空=无 bot 协作能力）
-    user_images_base: str = ""        # 平台编辑器图片附件基址（空=该平台无此机制）
-    download_base: str = ""           # 仓库 ZIP 下载基址（github=codeload，gitcode=raw）
-    # Issue #3580：自建/私有实例的 TLS CA（PEM 绝对路径，仅 git 传输使用）。
     # 空=使用系统 CA；改卡即生效，不引入环境变量。
+    clone_auth: str = "x_access_token"
+    token_env: str = ""
+    bot_username: str = ""
+    user_images_base: str = ""
+    download_base: str = ""
     ca_bundle: str = ""
-    issue_search: bool = False        # D36/S56：有无 issue 搜索端点（策略能力位，非平台名）
-    issue_write_form: str = "repo_path"  # D41/S61：issue 写端点形态（repo_path=存量 /repos/{o}/{r}/issues；owner_param=gitee /repos/{o}/issues+repo 入 body，实弹观测）
-    branch_create_form: str = "form"     # D44/S66：建分支形态（form=Gitee 系 v5 POST /branches {branch_name,refs}；refs_sha=GitHub 查 sha→POST /git/refs，存量两形态）
-    # D105-19 补充：PR 列表 head 过滤参数形态（owner_ref=GitHub "owner:branch"，缺省
     # =存量 github 语义；bare_ref=裸分支名——gitcode 实弹实测：owner:ref 形态返回空
     # 列表、裸 ref 命中，gitee v5 同家族口径）。发错形态=服务端过滤成空→branch_guard
     # fail-open 守卫失效，故形态进卡不按 dialect 猜。
+    issue_search: bool = False
+    issue_write_form: str = "repo_path"
+    branch_create_form: str = "form"
     pr_head_filter: str = "owner_ref"
     # 2026-11-13 if/else 收口：仓库 token 统一读链补充回落能力位（见 build 卡注释）
     owner_identity_token_fallback: bool = False
-    # S40-S42（2026-11-13 代理能力位上翻）：providers/<p>.py 模块开关的卡键形态
     # （小写下划线）。默认 None=键缺席 → _pflag 回退模块开关（存量行为零变化）；
     # 卡显式声明（含 False）优先。Builder 只接受 bool；管理面"能力"tab 经卡驱动
-    # 自动可见可编辑（field_docs 词条内置指导）。新平台纯配卡接入零 Python 模块。
-    milestone_verify_readback: "bool | None" = None          # issue 改 milestone 后 GET 回读校验
-    milestone_id_resolve_to_number: "bool | None" = None     # milestone_id 先解析为上游 number
-    milestone_due_on_required: "bool | None" = None          # milestones 建立强制 due_on
-    milestone_due_date_only: "bool | None" = None            # due_on 只认 YYYY-MM-DD
-    milestone_due_time_only: "bool | None" = None            # due_on 只认 ISO datetime
-    closing_refs_auto_close_default: "bool | None" = None    # closing keywords 上游自动关闭
-    labels_array_form: "bool | None" = None                  # labels 必须数组形态
-    labels_color_prefix_hash: "bool | None" = None           # labels 颜色 # 前缀 hex
-    issue_update_owner_path: "bool | None" = None            # issue 更新 owner-path 形态
-    issue_body_repo_bare: "bool | None" = None               # issue 写 body repo=纯仓名
-    pr_comment_id_hex: "bool | None" = None                  # PR 评论 id 32 位 hex
-    legacy_repo_token_getter: "bool | None" = None           # 存量四级 fallback 读链
-    # S88/D64：github 独有怪癖能力位（非方言——gitee 同 github 方言但 API 跟随 gitcode v5）
-    pr_comment_endpoint: str = "pulls"        # github="issues"（其 /pulls/{n}/comments 是 inline-review 端点）
-    pr_labels_via_issues: bool = False        # github=True（PATCH /pulls 不接受 labels 字段，422 实测）
-    # S89/D65：树 API 家族（github.com API=default_branch/recursive/直连 ref；
-    # v5 系=branches[0]/commits?sha 预校验/recursive 拒绝——gitcode/gitee 存量语义）
+    milestone_verify_readback: "bool | None" = None
+    milestone_id_resolve_to_number: "bool | None" = None
+    milestone_due_on_required: "bool | None" = None
+    milestone_due_date_only: "bool | None" = None
+    milestone_due_time_only: "bool | None" = None
+    closing_refs_auto_close_default: "bool | None" = None
+    labels_array_form: "bool | None" = None
+    labels_color_prefix_hash: "bool | None" = None
+    issue_update_owner_path: "bool | None" = None
+    issue_body_repo_bare: "bool | None" = None
+    pr_comment_id_hex: "bool | None" = None
+    legacy_repo_token_getter: "bool | None" = None
+    pr_comment_endpoint: str = "pulls"
+    pr_labels_via_issues: bool = False
     git_tree_family: str = "v5"
-    # D22 存储字段进卡（内置默认=存量 Provider 类现值，逐字节对齐）
     # F4/D106 终态口径：空串=无物理列，仓库凭据唯一落点=grape_t_repo_credentials
     # （repo_key × cred_type 至多一行；契约见 configs/platforms/SCHEMA.md）
-    token_storage_field: str = ""     # managed_repos 仓库 bot token 列（空=无托管列存储，凭据只落 grape_t_repo_credentials）
-    webhook_token_field: str = ""     # managed_repos webhook token 列（空=同上）
-    session_token_field: str = ""     # devops_agent_session token 列
-    global_bot_meta_key: str = ""     # 全局 bot token meta key（空=派生 global_bot_<p>_token）
-    global_bot_status_meta_key: str = ""  # 过期状态 meta key（空=派生 global_<p>_bot_token_status）
-    pat_create_url: str = ""          # PAT 创建页（空=派生 https://<host>/profile/...）
-    brand_color: str = ""             # 品牌色（#RRGGBB；空=前端兜底表）——台阶2：品牌资产进卡
-    # K1 通用化：arch 基线遗留的「平台专用取 token 符号」在此声明（空=该平台无遗留符号）。
     # 代码侧不写平台名——deps.py 的兼容别名由本字段派生（模块级 __getattr__）。
+    token_storage_field: str = ""
+    webhook_token_field: str = ""
+    session_token_field: str = ""
+    global_bot_meta_key: str = ""
+    global_bot_status_meta_key: str = ""
+    pat_create_url: str = ""
+    brand_color: str = ""
     legacy_token_symbol: str = ""
     # 台阶3：资源 API 声明化映射段（空=未声明，走 providers 模块回退）。
     # 形态见 _build_resources；github 系 REST 形态为缺省（新卡最少配置）。
@@ -142,13 +105,11 @@ class PlatformCard:
     capabilities: tuple = ()
     event_map_overrides: dict = field(default_factory=dict)
     fields_overrides: dict = field(default_factory=dict)
-    # D1（Issue #5302）：webhook 归一化声明位——用数据表达平台差异，不新增平台分支。
-    # 动作词表必须落平台卡（不得落 webhook_dialect 族：gitee_v5 被 gitcode/gitee 共用）。
-    webhook_action_map: dict = field(default_factory=dict)       # 平台动作 → canonical 事件类型（支持按事件族嵌套）
-    webhook_body_paths: tuple = ()                              # 正文回显有序回退链（点分路径）
-    webhook_content_key_paths: tuple = ()                       # 内容键有序回退链（点分路径）
-    webhook_redact_keys: tuple = ()                             # 入库前剥离的载荷键（D1 声明位，消费在 C2）
-    webhook_object_family_paths: tuple = ()                     # 对象族判定：命中即被评论对象是 PR
+    webhook_action_map: dict = field(default_factory=dict)
+    webhook_body_paths: tuple = ()
+    webhook_content_key_paths: tuple = ()
+    webhook_redact_keys: tuple = ()
+    webhook_object_family_paths: tuple = ()
 
     def token_env_name(self) -> str:
         return self.token_env or f"BOT_{self.provider.upper()}_TOKEN"
@@ -158,16 +119,10 @@ class PlatformCard:
 
 
 class PlatformCardError(ValueError):
-    """平台卡构建失败（校验 invariant 不满足）。"""
+    pass
 
 
 class PlatformCardMissingError(ValueError):
-    """provider 未注册（三条来源全断：表/契约、文件卡、代码默认都没有）。
-
-    Issue #3632：未知 provider 原先抛裸 ValueError，被上层与"工作区 git 目录
-    不可写"混为一谈，任务以 completed/exit 0 收尾却没有任何仓库。带上稳定的
-    `code` 让上游按"平台未注册"分桶上报，不再伪装成权限问题。
-    """
 
     code = "platform_not_registered"
 
@@ -183,7 +138,6 @@ class PlatformCardMissingError(ValueError):
 
 
 def _build_brand_color(provider: str, raw: dict) -> str:
-    """台阶2：brand_color 校验（#RRGGBB 十六进制；空串=未配置合法）。"""
     c = str(raw.get("brand_color") or "").strip()
     if not c:
         return ""
@@ -193,11 +147,6 @@ def _build_brand_color(provider: str, raw: dict) -> str:
 
 
 def _validate_provider_name(provider: str) -> None:
-    """Issue #3580/R2：卡名即 provider，一实例一卡。
-
-    只允许 `[A-Za-z0-9_-]`、长度 1..64；显式拒绝 `@`（账号/实例语法不得混入
-    provider 前缀），并给出「每实例一卡」的可执行提示。
-    """
     if "@" in (provider or ""):
         raise PlatformCardError(
             f"provider 名不得包含 '@'（每实例一卡）：{provider!r}——"
@@ -208,13 +157,11 @@ def _validate_provider_name(provider: str) -> None:
 
 
 def _validate_host(provider: str, host: str) -> None:
-    """Issue #3580/R3：host 为裸主机名（可带合法端口），不含 scheme/路径/凭据。"""
     if not host or not _HOST_RE.match(host) or ".." in host:
         raise PlatformCardError(f"{provider}: host 非法: {host!r}（应为裸主机名，可带端口）")
 
 
 def _validate_instance_url(provider: str, name: str, url: str, *, required: bool) -> None:
-    """Issue #3580/R3：实例 URL 必须 https、无内嵌凭据/query/fragment/`..`。"""
     if not url:
         if required:
             raise PlatformCardError(f"{provider}: {name} 不能为空")
@@ -238,7 +185,6 @@ def _validate_instance_url(provider: str, name: str, url: str, *, required: bool
 
 
 def _build_ca_bundle(provider: str, raw: dict) -> str:
-    """Issue #3580/R4：ca_bundle 为 PEM 绝对路径（空=系统 CA）。"""
     raw_ca = str(raw.get("ca_bundle") or "").strip()
     if not raw_ca:
         return ""
@@ -250,7 +196,6 @@ def _build_ca_bundle(provider: str, raw: dict) -> str:
     return raw_ca
 
 
-# 台阶3：resources 段合法键（声明化资源 API 映射）
 _VALID_QUERY_STATES = {"open", "closed", "all"}
 
 
@@ -264,13 +209,6 @@ _VALID_CAPABILITIES = {
 
 
 def _build_capabilities(provider: str, raw: dict, rules: dict) -> tuple:
-    """可选 capabilities 数组构建与校验（差距一）+ 覆盖一致性校验（差距二剩余）。
-
-    - 取值必须在 _VALID_CAPABILITIES 枚举内（未知值 fail-closed）
-    - 覆盖一致性：声明的 "<resource>.<op>" 能力必须有承载——卡 resources.rules
-      有对应键，或 provider 在 _MODULES（代码模块承接）；两者皆无 = 声明了
-      做不到的能力，构建期即红（把"零代码成立"从真机验证前移为可判定条件）
-    """
     caps = raw.get("capabilities")
     if caps in (None, []):
         return ()
@@ -297,12 +235,6 @@ def _build_capabilities(provider: str, raw: dict, rules: dict) -> tuple:
 
 
 def card_capabilities(provider: str, card: "PlatformCard | None" = None) -> "tuple | None":
-    """查询平台声明的能力集（差距一：能力一等公民、可查询）。
-
-    card 缺省时走 get_platform_card（文件/meta 卡）；运行期构建的卡可显式传入。
-    返回 None = 卡未声明（既有推断语义，不限制）；返回 tuple = 白名单，
-    消费侧对集合外能力应显式拒绝（require_capability）。
-    """
     card = card or get_platform_card(provider)
     if card is None:
         return None
@@ -311,10 +243,6 @@ def card_capabilities(provider: str, card: "PlatformCard | None" = None) -> "tup
 
 def require_capability(provider: str, capability: str,
                        card: "PlatformCard | None" = None) -> None:
-    """消费侧 fail-closed：卡声明了能力白名单且不含 capability → 显式拒绝。
-
-    卡未声明 capabilities（存量四平台）→ 不限制（既有推断语义）。
-    """
     caps = card_capabilities(provider, card=card)
     if caps is not None and capability not in caps:
         raise PlatformCardError(
@@ -322,24 +250,10 @@ def require_capability(provider: str, capability: str,
             "该平台不支持此操作，显式拒绝而非静默降级")
 
 
-_COMMON_TRIGGER_FIELDS = {"number"}  # D105-14：跨平台通用触发锚（issue 编号——模板示例 Closes #{number} 的合法域）
+_COMMON_TRIGGER_FIELDS = {"number"}
 
 
 def _build_resources(provider: str, raw: dict) -> dict:
-    """台阶3：resources 段 schema 校验（守卫面，非法即 PlatformCardError）。
-
-    形态（github 系 REST 形态为缺省，缺省键即 github 语义，新卡最少配置）：
-        "resources": {
-          "repo_segment": "repos/{owner}/{repo}",       # 仓库资源段（必含 {owner}/{repo} 占位符）
-          "path_map": {"/pulls": "/merge_requests"},     # 网关子路径 → 原生子路径
-          "query_state": {"open": "opened", ...},        # 中性 state → query 值（键⊆open/closed/all）
-          "rules": {"issues.create": {"title": "title",  # <resource>.<op> → 字段映射（apply_rules 形态）
-                                       "assignee": {"drop": true},
-                                       "state": {"native": "state", "values": {...}}}}
-        }
-    缺省语义：repo_segment=repos/{owner}/{repo}；path_map={}；rules={}（同名透传）；
-    query_state=恒等。transform 回调不可 JSON 化——卡规则只支持 str/native+values/drop。
-    """
     res = raw.get("resources")
     if res in (None, {}):
         return {}
@@ -390,7 +304,6 @@ def _build_resources(provider: str, raw: dict) -> dict:
                     '{"drop": true}/{"native": ..., "values": ...}: {r!r}')
             if r.get("drop"):
                 continue
-            # D105-14 改动点 C：模板插值第四形态构建期校验（报错三要素）
             if "template" in r:
                 if r.get("values") is not None or "transform" in r or "drop" in r:
                     raise PlatformCardError(
@@ -438,12 +351,10 @@ def _build_resources(provider: str, raw: dict) -> dict:
     return out
 
 
-# 构建期算一次：此前每校验一个动作词表条目就重建一次集合（F4-23 重复计算）。
 _CANONICAL_EVENT_NAMES: frozenset | None = None
 
 
 def _canonical_event_names() -> frozenset:
-    """D1：webhook_action_map 值域 = canonical 事件类型（拼错/臆造构建期即红）。"""
     global _CANONICAL_EVENT_NAMES
     if _CANONICAL_EVENT_NAMES is None:
         from .event_types import (
@@ -472,8 +383,6 @@ def _validate_webhook_map_value(provider: str, key: str, value) -> None:
 
 
 def _build_webhook_action_map(provider: str, raw: dict) -> dict:
-    """构建动作词表：flat {verb: event_type} 或按事件族嵌套
-    {family: {verb: event_type}}（family=issue/pull_request/其他 header 别名）。"""
     value = raw.get("webhook_action_map")
     if value in (None, {}):
         return {}
@@ -504,7 +413,6 @@ _DEFAULT_OBJECT_FAMILY_PATHS = DEFAULT_OBJECT_FAMILY_PATHS
 
 
 def _build_webhook_paths(provider: str, raw: dict, key: str, default: tuple) -> tuple:
-    """有序点分路径声明位校验；键缺席时用内置默认（存量行为零变化）。"""
     value = raw.get(key)
     if value is None:
         return default
@@ -522,7 +430,6 @@ def _build_webhook_paths(provider: str, raw: dict, key: str, default: tuple) -> 
 
 
 def _build_webhook_object_family_paths(provider: str, raw: dict) -> tuple:
-    """对象族判定声明位：字符串=路径存在即 PR；对象={path, equals}——值相等才算 PR。"""
     value = raw.get("webhook_object_family_paths")
     if value is None:
         return _DEFAULT_OBJECT_FAMILY_PATHS
@@ -567,17 +474,12 @@ def _build_webhook_redact_keys(provider: str, raw: dict) -> tuple:
 
 
 def _explicit_or_default(raw: dict, key: str, default: str) -> str:
-    """F4/D106：显式空串语义——键存在（含 ""）即尊重原值（""=无物理列存储），
-    仅键缺席才回退 default（派生列名）。meta 运行时覆盖与 configs/platforms
-    文件共用同一构建入口，语义一致。"""
     if key in raw:
         return str(raw.get(key) or "")
     return default
 
 
 def _opt_bool(raw: dict, key: str) -> "bool | None":
-    """S40-S42：可选布尔能力键——键缺席/空值→None（=回退模块开关），显式
-    布尔（含 False）尊重。与 _explicit_or_default 同"显式声明优先"口径。"""
     if key in raw:
         v = raw.get(key)
         if isinstance(v, bool):
@@ -597,17 +499,14 @@ from src.domains.runtime.vcs.card_overrides import (  # noqa: E402
 
 
 def card_field_overrides(submitted: dict, card: "PlatformCard") -> dict:
-    """管理面提交值与基线卡的字段差异（A2 覆盖层，只记变化过的键）。"""
     return _diff_card_fields(submitted, card)
 
 
 def apply_card_overrides(base_raws: dict, overrides: dict) -> None:
-    """把覆盖层叠加到卡 raw（原地）。必须在文件/meta/表行之后叠。"""
     _CardOverrides.from_mapping(overrides).apply_to(base_raws)
 
 
 def build_platform_card(provider: str, raw: dict) -> PlatformCard:
-    """Builder：dict → PlatformCard，校验失败抛 PlatformCardError（S18 校验面）。"""
     if not isinstance(provider, str):
         raise PlatformCardError(f"provider 名非法: {provider!r}")
     _validate_provider_name(provider)
@@ -755,8 +654,6 @@ _DIALECT_DEFAULTS: dict[str, dict] = {
         "webhook_dialect": "gitlab_v4",
         "event_header": "X-Gitlab-Event",
         "download_base": "https://{host}",
-        # GitLab 17.0（2024-05）删除了 /profile/personal_access_tokens 旧路由，
-        # PAT 页迁到 /-/user_settings/personal_access_tokens（自建实例同构）。
         "pat_create_url": "https://{host}/-/user_settings/personal_access_tokens",
     },
 }
@@ -767,7 +664,6 @@ def _dialect_default(dialect: str, key: str, host: str) -> str:
     return tpl.replace("{host}", host) if tpl else ""
 
 
-# 内置默认：三平台与现状行为一致（D14 存量回归锁的基线）
 _DEFAULT_CARDS_RAW: dict[str, dict] = {
     "gitcode": {
         "name": "GitCode", "dialect": "github", "host": "gitcode.com",
@@ -864,8 +760,6 @@ _DEFAULT_WEBHOOK_PATHS = {
     "webhook_content_key_paths": DEFAULT_CONTENT_KEY_PATHS,
     "webhook_redact_keys": DEFAULT_REDACT_KEYS,
 }
-# 对象族声明是「按平台」的卡侧数据（card_defaults 里的 DEFAULT_OBJECT_FAMILY_PATHS 是
-# 通用空默认，不属于同一份清单），因此这张按平台表留在这里，不是重复定义。
 _DEFAULT_OBJECT_FAMILY = {
     "gitcode": ({"path": "object_attributes.noteable_type", "equals": "MergeRequest"},),
     "gitlab": ({"path": "object_attributes.noteable_type", "equals": "MergeRequest"},),
@@ -905,7 +799,6 @@ _loaded = False
 
 
 def _repo_root(start: str) -> str:
-    """向上找仓库根（含 configs/ 或 scripts/ 的目录），模块搬迁后仍稳。"""
     cur = os.path.dirname(os.path.abspath(start))
     while cur and cur != "/":
         if os.path.isdir(os.path.join(cur, "configs")) or os.path.isdir(os.path.join(cur, "scripts")):
@@ -917,14 +810,6 @@ _CONFIGS_DIR = os.path.join(_repo_root(__file__), "configs", "platforms")
 
 
 def _builtin_raws_from_dir(dir_path: str) -> "dict[str, dict]":
-    """S83/D59：从 configs/platforms/*.json 读内置卡 raw（每平台一个文件 =
-    能力聚合点，替代代码内 dict 作为值的载体；_DEFAULT_CARDS_RAW 保留为
-    目录缺失时的代码兜底）。
-
-    守卫（S70 教训的结构性免疫）：文件键集合 ⊆ PlatformCard dataclass
-    字段名——未知键（拼写错误/臆造能力位）整卡拒绝并 error 级响亮
-    （静默丢键=能力静默丢失，S69 反模式）。
-    """
     import dataclasses as _dc
     import glob as _glob
     import json as _json
@@ -938,8 +823,6 @@ def _builtin_raws_from_dir(dir_path: str) -> "dict[str, dict]":
         except Exception as e:
             log.error(f"platform_card: 配置文件解析失败 {path}: {e}（整卡拒绝）")
             continue
-        # 下划线前缀 = 文档键（JSON 没有注释语法，用 _readme / _fields / _note 承载说明）。
-        # 先剥离说明键再做键集校验与卡构建——说明不会变成能力位，也不会触发"未知键整卡拒绝"。
         card_raw = {k: v for k, v in raw.items() if not str(k).startswith("_")}
         unknown = set(card_raw.keys()) - valid_fields
         if unknown:
@@ -947,7 +830,7 @@ def _builtin_raws_from_dir(dir_path: str) -> "dict[str, dict]":
                       f"（合法键=PlatformCard 字段），整卡拒绝——修文件或扩展 Builder")
             continue
         try:
-            build_platform_card(provider, card_raw)  # 校验预演（非法整卡拒绝）
+            build_platform_card(provider, card_raw)
             raws[provider] = card_raw
         except PlatformCardError as e:
             log.error(f"platform_card: {provider} 卡构建失败: {e}（整卡拒绝）")
@@ -976,78 +859,33 @@ _PLATFORM_CARD_COLUMNS = (
 
 
 def _table_source() -> "object":
-    """表来源（owner 域 `grape_t_repo_platforms`）——列投影口径由本模块持有。
-
-    来源本身的"判据收口/留痕/失败回落"在 `card_sources.OwnerTableCardSource`；
-    这里只负责把"非卡字段"清单（`_TABLE_SKIP`）喂给它；列白名单由
-    mgmt 契约（`get_repo_platform_cards`）/ owner 原语单一提供，不再复制一份。
-    """
     from src.domains.runtime.vcs.card_sources import OwnerTableCardSource
 
     return OwnerTableCardSource(skip_columns=_TABLE_SKIP)
 
 
 def _server_source() -> "object":
-    """契约来源（worker 引擎进程→主控 `/api/runtime/platform-cards`）。"""
     from src.domains.runtime.vcs.card_sources import ServerContractCardSource
 
     return ServerContractCardSource()
 
 
 def row_to_card_raw(row: dict) -> dict:
-    """表行 → 卡 raw 的公开面（实现在 card_projection：空值列省略，假值保留）。
-
-    Issue #3580：管理面/测试直接引用；卡域公开面保持薄壳，实现只此一份。
-    """
     from src.domains.runtime.vcs.card_projection import row_to_card_raw as _impl
 
     return _impl(row, _PLATFORM_CARD_COLUMNS, _TABLE_SKIP)
 
 
 def _raws_from_table() -> dict:
-    """D109 表卡 raw（委托 `OwnerTableCardSource`，保留模块级薄壳以兼容既有调用/测试）。
-
-    未就绪 / 读失败 → 空 dict，调用方保持「meta > 文件 > 代码兜底」原路径。
-
-    Issue #3632（第 1/2 层）：原实现第一句是 `if not is_table_backed(): return {}`
-    —— 静默返回空字典，调用方看到的是"这个平台没有卡"，不是"读卡失败"；而
-    `is_table_backed()` 的判据是**本进程的库**，在无 mgmt DSN 的 worker/engine
-    进程里恒假，于是表卡路径对该进程永久关闭。现在判据收口到 owner 域并由
-    来源对象留痕（debug 带 owner_dsn 状态），不可用即让位给契约来源。
-    """
     return _table_source().raws()
 
 
-def _raws_from_server() -> dict:
-    """契约卡 raw（委托 `ServerContractCardSource`；无 RUNTIME_TOKEN 时为空且不吵）。"""
-    return _server_source().raws()
-
-
 def builtin_cards_from_dir(dir_path: str) -> "dict[str, PlatformCard]":
-    """S83/D59：configs/platforms/*.json → 平台卡（raw 读取复用
-    _builtin_raws_from_dir，守卫语义一致）。"""
     return {p: build_platform_card(p, raw)
             for p, raw in _builtin_raws_from_dir(dir_path).items()}
 
 
 def _build_cards(include_overrides: bool = True) -> "dict[str, PlatformCard]":
-    """无锁构建平台卡（meta > 文件 > 代码兜底 > 表/契约）。
-
-    Issue #3632：装配逻辑收进 `card_sources.PlatformCardAssembler`——本函数只做
-    "把本模块的原料与几个来源接上"，优先级链与回落语义都在装配器里各由一类
-    对象承担（策略模式），加新来源不再改这里的分支。
-
-    Issue #3580/A2：`include_overrides=False` 跳过管理面覆盖层——管理面保存时
-    用它做 diff 基线，避免把上一轮覆盖当成基线（`base_platform_card`）。
-
-    2026-11-19：**调用本函数时不得持有 `_cache_lock`**。函数内部经
-    `get_meta_value()` / `_raws_from_table()` 会走到 `runtime.public._any_cursor`，
-    进而拿 `session_manager.db_lock`；而调用方常在已持 db_lock 的路径上进来
-    （如 mgmt.routes.scenes._resolve_repo_key → repo_key_candidates → list_vcs_platforms）。
-    「_cache_lock 里读库」与「db_lock 里读平台卡」反序，就是 2026-11-19 两次
-    全站卡死的 ABBA 死锁（thread dump 实证：一边卡 platform_card.py:620，
-    另一边卡 runtime/public._any_cursor）。
-    """
     from src.domains.runtime.vcs.card_sources import (
         CardOverridesSource,
         ServerContractCardSource,
@@ -1086,11 +924,6 @@ _STALE_OVERRIDE_WARNED = False
 
 
 def _warn_stale_overrides_once() -> None:
-    """一次性告警：meta 覆盖层里与当前文件卡等价的残留（升级后"改了不生效"）。
-
-    只在进程内报一次，不写库、不改优先级——真正的清理发生在管理面保存
-    （runtime.public.compute_card_overrides 里 prune_stale）。
-    """
     global _STALE_OVERRIDE_WARNED
     if _STALE_OVERRIDE_WARNED:
         return
@@ -1127,7 +960,6 @@ def _load_cards() -> None:
 
 
 def invalidate_platform_card_cache() -> None:
-    """admin 改平台卡后主动失效缓存（复用 P2-2 热失效模式）。"""
     global _loaded
     with _cache_lock:
         _loaded = False
@@ -1135,22 +967,10 @@ def invalidate_platform_card_cache() -> None:
 
 
 def platform_card_degraded_reason() -> str:
-    """最近一次装配的降级原因（"" = 正常）。
-
-    clone 端在 `get_platform_card()` 返回 None 时用它区分两类故障：
-      · 非空（contract_unavailable / contract_error）→ 取卡通道坏了，修链路；
-      · 空 → 真的没有这张卡，去配卡。
-    """
     return _degraded_reason
 
 
 def base_platform_card(provider: str) -> "PlatformCard | None":
-    """不带管理面覆盖层的卡（= 配置文件 + meta + 表行的结果）。
-
-    管理面保存时用它做 diff 基线：与它相同 → 不产生覆盖（等于「改回文件值」，
-    覆盖自动解除）；不同 → 只记变化的键。用生效卡做基线会把上一轮覆盖当成基线，
-    清空后仍留一条 `字段: ""` 的永久覆盖。
-    """
     if not provider:
         return None
     return (_build_cards(include_overrides=False) or {}).get(provider)
@@ -1191,28 +1011,22 @@ def platform_gates_workflow_write(provider: str) -> bool:
 
 
 def display_name_for_repo_key(repo_key: str) -> str:
-    """S76/D51：平台展示名按 repo_key 前缀取卡 name（无卡回退存量二分
-    默认——裸键=gitcode）。替代 chat/IM 展示层的 "GitHub"/"GitCode" 字面
-    二分（gitee 仓显示错平台名）。"""
-    provider = parse_repo_key(repo_key or "")[0]  # S85/D60③：统一 parse_repo_key
+    provider = parse_repo_key(repo_key or "")[0]
     try:
         card = get_platform_card(provider)
         if card is not None:
             return card.name or provider
     except Exception:
         pass
-    return provider or "unknown"  # 无卡：回退 provider key（不冒充具体平台）
+    return provider or "unknown"
 
 
 def host_for_repo_key(repo_key: str) -> str:
-    """S76/D51：issue 链接 host 按 repo_key 前缀取卡 host（无卡回退存量
-    二分默认）。替代 issues 路由的 "github.com"/"gitcode.com" 字面二分
-    （gitee 仓 issue_url 指错平台）。"""
-    provider = parse_repo_key(repo_key or "")[0]  # S85/D60③：统一 parse_repo_key
+    provider = parse_repo_key(repo_key or "")[0]
     try:
         card = get_platform_card(provider)
         if card is not None:
             return card.host or provider
     except Exception:
         pass
-    return f"{provider}.com" if provider else ""  # 无卡：按 provider 推导（不冒充具体平台）
+    return f"{provider}.com" if provider else ""

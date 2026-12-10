@@ -1,19 +1,6 @@
-"""中性 Git 契约 base（git-repo-provider-neutral-interface-design.md §4.2）。
-
-apply_rules：把中性字段 dict 按 (resource, op) 规则翻译为 provider 原生 payload。
-"""
 
 
 def apply_rules(rules: dict, neutral: dict, ctx: dict) -> dict:
-    """统一翻译引擎：中性字段 → 原生字段/值映射/transform 回调。
-
-    规则形态（rule）：
-    - str                         → 原生字段名，值原样拷贝
-    - {"native": name, "values": {...}} → 原生字段名 + 值映射
-    - {"native": None, "transform": fn} → 无原生字段，fn(value, neutral, native, ctx) 写 native
-    - 无规则                     → 原样透传（中性字段名即原生字段名）
-    空值（None/""/空容器）跳过。
-    """
     import re as _re
 
     native = {}
@@ -52,8 +39,6 @@ def apply_rules(rules: dict, neutral: dict, ctx: dict) -> dict:
         if rule is None:
             native[key] = value
             continue
-        # 台阶3：声明化 drop 形态（{"drop": true}）——providers/<name>.py 此前用
-        # no-op transform 实现"显式丢弃"，纯 JSON 卡表达不了回调，补此形态。
         if isinstance(rule, dict) and rule.get("drop"):
             continue
         if isinstance(rule, str):

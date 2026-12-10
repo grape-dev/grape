@@ -1,15 +1,3 @@
-"""Issue #4064：VCS 客户端日志统一脱敏入口（query / header / 文本三载体）。
-
-日志是凭据的唯一泄露通道：请求 URL、请求头、上游 `err_body` 与异常串里出现的 token
-与预签名参数，一律在「写日志的那一刻」过一次本模块；**请求本身与返回值逐字节不变**
-（`error` / `status_code` / `detail` 契约按 #558 口径保持，`detail` 仍为上游原文）。
-
-设计取舍（见 docs/issue-4064/plan.md）：
-- 按参数名屏蔽，而非按已知 token 值匹配 —— 凭据轮换后自动生效；
-- 掩码为整值 `***`，不留前后缀（长度/前缀本身即信息）；
-- 纯函数、只依赖标准库；非 str / 解析失败返回占位，**绝不抛异常**
-  （日志路径不能因脱敏失败而中断请求处理）。
-"""
 from __future__ import annotations
 
 import re
@@ -23,7 +11,6 @@ URL_PLACEHOLDER = "<url-redacted>"
 #: 非 str / 替换失败时的文本占位
 TEXT_PLACEHOLDER = "<text-redacted>"
 
-#: 敏感 query 参数名（大小写不敏感）：token 家族 + 预签名家族（OBS/S3）+ 密钥/口令家族
 SENSITIVE_PARAMS = (
     "access_token",
     "token",
@@ -56,11 +43,8 @@ _PARAM_ALT = "|".join(sorted((_param_alt(p) for p in SENSITIVE_PARAMS),
 _URL_PARAM_RE = re.compile(
     r"(?i)(?P<lead>[?&])(?P<name>" + _PARAM_ALT + r")=(?P<value>[^&#\s]*)")
 
-#: 需要整值掩码的请求头（小写比较）
 CREDENTIAL_HEADERS = frozenset({"authorization", "private-token", "x-gitee-token"})
 
-# 文本里的 key=value / key: value（容忍引号、JSON 形态、行内标点）。
-# `\b` 保证 `status_code=` / `error_code=` 不被误掩（`_` 是 word 字符）。
 _TEXT_KEY_RE = re.compile(
     r"(?i)(?P<prefix>\b(?:" + _PARAM_ALT + r")\b[\"']?\s*[=:]\s*[\"']?)"
     r"(?P<value>[^\s&\"'<>,;)\]]+)")
@@ -82,10 +66,6 @@ _TEXT_ENCODED_KV_RE = re.compile(
 
 
 def redact_url(url) -> str:
-    """把 URL 中敏感 query 参数值替换为 `***`，保留参数名与其余结构。
-
-    非 str 或无法解析（如非法 IPv6 字面量）返回 `URL_PLACEHOLDER`，不抛异常。
-    """
     if not isinstance(url, str):
         return URL_PLACEHOLDER
     try:
@@ -100,10 +80,6 @@ def redact_url(url) -> str:
 
 
 def redact_headers(headers) -> dict:
-    """返回掩码后的 headers 副本（不修改入参）；非 Mapping 返回 `{}`。
-
-    掩码 `Authorization` / `PRIVATE-TOKEN` / `X-Gitee-Token`，键名大小写不敏感。
-    """
     if not isinstance(headers, Mapping):
         return {}
     out = {}
@@ -117,10 +93,6 @@ def redact_headers(headers) -> dict:
 
 
 def redact_text(text) -> str:
-    """对任意串做 `key=value` / 编码形态 `key%3Dvalue` / `Bearer|token <凭据>` / 裸前缀打码。
-
-    None → ""；非 str 先 `str()` 兜底；任何失败返回 `TEXT_PLACEHOLDER`，不抛异常。
-    """
     if text is None:
         return ""
     if not isinstance(text, str):

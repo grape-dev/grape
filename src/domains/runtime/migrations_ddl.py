@@ -266,6 +266,8 @@ ALTERS_SKILL_ENGINE_COLUMNS = (
     # ===== Issue #498: 健康统计自愈留痕（失败衰减窗口有效失败数 + 最近失败时间）=====
     "ALTER TABLE runtime_health_scores ADD COLUMN failed_tasks_effective INTEGER DEFAULT 0",
     "ALTER TABLE runtime_health_scores ADD COLUMN last_failure_at TEXT DEFAULT ''",
+    # ===== Issue #6405: 零有效交付计数（独立可观测维度，不回溯改写历史/不参与健康分）=====
+    "ALTER TABLE runtime_health_scores ADD COLUMN zero_delivery_tasks INTEGER DEFAULT 0",
     # ===== Issue-11: skill 表加 is_featured + like_count =====
     "ALTER TABLE skill ADD COLUMN is_featured INTEGER DEFAULT 0",
     "ALTER TABLE skill ADD COLUMN like_count INTEGER DEFAULT 0",

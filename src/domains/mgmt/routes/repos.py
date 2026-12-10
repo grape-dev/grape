@@ -5736,13 +5736,16 @@ def _issue_implementation_repo_key(user: dict) -> str:
 
 
 def _session_scene_linked_repo_keys(user: dict) -> frozenset:
-    """会话任务绑定场景的关联仓库 repo_key 集合（Issue #4393）。
+    """会话任务绑定场景的关联仓库 + 目标实现仓 repo_key 集合（Issue #4393/#6471）。
 
     链路：session_key → agent_tasks(issue_id, repo_key) → issue 绑定场景 →
-    devops_pipeline_scene.linked_repos（独立列优先，advanced_options 回退）。
+    devops_pipeline_scene.linked_repos（独立列优先，advanced_options 回退）+ 场景
+    声明的目标实现仓（``target_repo`` / role=target 的 linked_repos，Issue #6101）。
 
-    容错口径：任何一步缺失/异常都返回空集合——换券仍按原「仅本仓」作用域拒绝，
-    **绝不因解析失败而放宽**。takeover 会话 key 带 `takeover:` 前缀，先剥离再查任务。
+    容错口径：解析失败的放宽面仅限任务行的 Issue 归属仓——无会话/无任务行返回空集合
+    （换券按原「仅本仓」作用域拒绝）；有任务行即纳入其 ``repo_key``，``scene_id`` 缺失
+    或场景仓库读取异常时仍保留该归属仓，绝不因场景解析失败而丢弃它。takeover 会话 key
+    带 `takeover:` 前缀，先剥离再查任务。
     """
     try:
         session_key = str(user.get("session_key") or "").strip()
@@ -5758,32 +5761,43 @@ def _session_scene_linked_repo_keys(user: dict) -> frozenset:
         repo_key = str(user.get("repo_key") or row[1] or "")
         if not repo_key:
             return frozenset()
+        from src.kernel.repo_key import to_repo_key
+        keys = set()
+        # Issue #6471：任务行的 repo_key 是 Issue 实际归属仓（跨仓实现时会话仓 ≠ 归属仓）。
+        # 归属仓必须可换券，否则 agent 只能在会话仓开工、目标仓仅 patch 降级。
+        _task_repo = str(row[1] or "").strip()
+        if _task_repo:
+            keys.add(to_repo_key(_task_repo))
         from src.api.session_store import resolve_scene_id
         scene_id = resolve_scene_id(repo_key, issue_id)
         if not scene_id:
-            return frozenset()
+            return frozenset(keys)
         from src.domains.mgmt import public as _mgmt_public
         scene_row = _mgmt_public.scene_linked_repos_any(scene_id, repo_key)
-        if not scene_row:
-            return frozenset()
-        import json as _json
-        raw = scene_row[0]
-        if not raw and len(scene_row) > 1 and scene_row[1]:
+        if scene_row:
+            import json as _json
+            raw = scene_row[0]
+            if not raw and len(scene_row) > 1 and scene_row[1]:
+                try:
+                    raw = (_json.loads(scene_row[1]) or {}).get("linked_repos") or "[]"
+                except Exception:
+                    raw = "[]"
             try:
-                raw = (_json.loads(scene_row[1]) or {}).get("linked_repos") or "[]"
+                items = _json.loads(raw) if isinstance(raw, str) else (raw or [])
             except Exception:
-                raw = "[]"
-        try:
-            items = _json.loads(raw) if isinstance(raw, str) else (raw or [])
-        except Exception:
-            return frozenset()
-        from src.kernel.repo_key import to_repo_key
-        keys = set()
-        for item in items or []:
-            rk = (item.get("repo_key") if isinstance(item, dict) else item) or ""
-            rk = str(rk).strip()
-            if rk:
-                keys.add(to_repo_key(rk))
+                items = []
+            for item in items or []:
+                rk = (item.get("repo_key") if isinstance(item, dict) else item) or ""
+                rk = str(rk).strip()
+                if rk:
+                    keys.add(to_repo_key(rk))
+        # Issue #6471：场景声明的目标实现仓也在换券授权面内。此前只认 linked_repos，
+        # 跨仓任务（target_repo ≠ 会话仓）换券恒 403「仓库作用域不匹配」，目标仓只能
+        # 只读、无法 clone/push。目标仓与 linked 一样受限：仅按本仓凭据写，不越权。
+        _target = _rt_public.resolve_target_repo_any(repo_key, issue_id, scene_id) or {}
+        _trk = str(_target.get("repo_key") or "").strip()
+        if _trk:
+            keys.add(to_repo_key(_trk))
         return frozenset(keys)
     except Exception as e:
         log.debug(f"scene linked repos resolve skipped: {e}")

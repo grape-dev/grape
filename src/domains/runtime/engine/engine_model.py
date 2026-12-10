@@ -1,21 +1,3 @@
-"""hermes 引擎模型名统一读取与网关对齐校验（Issue #2545）。
-
-hermes chat 的 `HTTP 404: Model not found` 根因是 config.yaml 配置的模型名
-不在 API key 所属网关的可用列表（/v1/models）中。本模块把「模型名来源」收敛为
-单一实现，供三处共用（Linux/Windows 行为一致，Spec 决策「统一复用 engine_model.py」）：
-
-  1. 安装期校验：install-worker.sh / install-worker.ps1 调
-     `python -m src.runtime.engine_model --check`，模型名不在可用列表 → exit 1
-     并打印对照；网关不可达降级为告警（exit 0，不误伤离线安装）。
-  2. 探活期最小调用：local_probe.py 在 ACP 握手后调 minimal_model_call()
-     发 1-token 补全，404/模型不存在 → healthy=False + 原因。
-  3. 部署自检：运维按 docs/deployment/model-gateway-alignment.md 手动执行 --check。
-
-依赖约束：worker 侧 venv 仅 stdlib + aiohttp/click/httpx（无 pyyaml），故 config.yaml
-解析优先用 pyyaml（服务端可用），缺失时走内置降级解析器（覆盖 hermes config.yaml
-实际使用的子集：嵌套映射 / 标量 / 内联 {k: v} 流映射）；解析异常按「无法校验」告警
-而非误杀（Spec 风险缓解：解析容错）。
-"""
 from __future__ import annotations
 
 import json
@@ -41,17 +23,16 @@ __all__ = [
 ]
 
 try:
-    import yaml as _yaml  # 服务端可用时优先；worker venv 缺失时走降级解析器
+    import yaml as _yaml
 except ImportError:
     _yaml = None
 
 ENV_PATTERN = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 HERMES_HOME_ENV = "HERMES_HOME"
-GATEWAY_TIMEOUT = 8          # /v1/models 与最小调用超时（秒），短超时防拖慢安装
-GATEWAY_RETRIES = 1          # 网络失败重试一次（Spec：失败可重试一次）
+GATEWAY_TIMEOUT = 8
+GATEWAY_RETRIES = 1
 
 
-# ===== config.yaml 解析 =====
 
 def _strip_comment(line: str) -> str:
     out, quote = [], ""
@@ -78,7 +59,6 @@ def _unquote(s: str) -> str:
 
 
 def _split_flow_items(s: str) -> list:
-    """按顶层逗号切分流映射内各项：{a: 1, b: {c: 2}} → ["a: 1", "b: {c: 2}"]。"""
     items, depth, quote, cur = [], 0, "", []
     for ch in s:
         if quote:
@@ -104,7 +84,6 @@ def _split_flow_items(s: str) -> list:
 
 
 def _split_key_value(s: str) -> tuple[str, str]:
-    """取第一个不在引号/花括号内的冒号作为 k:v 分隔（值内含 `https://` 冒号时不受影响）。"""
     depth, quote = 0, ""
     for i, ch in enumerate(s):
         if quote:
@@ -142,23 +121,12 @@ def _parse_scalar_or_flow(s: str, warnings: list | None = None):
         if warnings is not None:
             warnings.append(msg)
         else:
-            # 调用方未传列表时也必须留信号，不得静默丢弃（Issue #3874 审查建议）
             sys.stderr.write(f"Warning: {msg}\n")
         return ""
     return _unquote(s)
 
 
 def _fallback_parse(text: str, warnings: list | None = None) -> dict:
-    """降级 YAML 解析器：覆盖 hermes config.yaml 实际子集。
-
-    支持：缩进嵌套映射 / 标量 / 内联 {k: v} 流映射 / 注释 / **块序列**（`- ` 项，映射或
-    标量）——`fallback_providers` 是列表（Issue #3822：此前整份配置被判「无法解析」→ 跳过
-    校验，2 个 404 id 正是从该缺口漏过）；不支持锚点/多行标量等，遇到即抛 ValueError，
-    由上层按「无法校验」告警（worker 安装不受阻，Issue #3874：无法校验 ≠ 配置错误）。
-
-    warnings 为 None 时内部自建列表并把降级提示写 stderr（Issue #3874 审查建议：
-    调用方漏传列表时不得整块静默丢弃、无任何信号）。
-    """
     emit_to_stderr = warnings is None
     if warnings is None:
         warnings = []
@@ -176,9 +144,6 @@ def _fallback_parse(text: str, warnings: list | None = None) -> dict:
         return content == "-" or content.startswith("- ")
 
     def parse_seq(i: int, indent: int):
-        """块序列：`- scalars` / `- {k: v}` / `- k: v` + 同项续行（更深缩进映射）。"""
-        # Issue #3874 非阻断信号兼容：块序列在降级模式下解析成功也保留 warning 提示，
-        # 校验覆盖可能不完整（含 "sequences" 关键字，供既有守门用例断言）。
         warnings.append(
             "fallback parser parsed YAML block sequences (line: %r) in degraded mode; "
             "model validation may be incomplete" % lines[i][1])
@@ -193,7 +158,6 @@ def _fallback_parse(text: str, warnings: list | None = None) -> dict:
                 break
             rest = content[1:].strip()
             if not rest:
-                # `-` 后空：子块（映射或下一层序列）
                 if i + 1 < len(lines) and lines[i + 1][0] > indent:
                     child, i = parse_block(i + 1, lines[i + 1][0])
                     items.append(child)
@@ -207,7 +171,7 @@ def _fallback_parse(text: str, warnings: list | None = None) -> dict:
                 continue
             k, v = _split_key_value(rest)
             if not k:
-                items.append(_unquote(rest))       # `- scalar`
+                items.append(_unquote(rest))
                 i += 1
                 continue
             item = {}
@@ -262,21 +226,14 @@ def _fallback_parse(text: str, warnings: list | None = None) -> dict:
 
 
 def parse_hermes_config(text: str, warnings: list | None = None) -> dict:
-    """解析 hermes config.yaml 文本为 dict（pyyaml 优先，降级解析器兜底）。
-
-    warnings（可选）由调用方传入列表：降级解析器遇到不支持的 YAML 结构（列表等）
-    时不抛异常，而是向其追加非阻断 warning（Issue #3874）。
-    """
     if _yaml is not None:
         loaded = _yaml.safe_load(text)
         return loaded if isinstance(loaded, dict) else {}
     return _fallback_parse(text, warnings)
 
 
-# ===== 模型名/网关提取 =====
 
 def _resolve_env_value(raw, env) -> str:
-    """${VAR} → 环境变量值；字面量原样；非字符串（int 等）转 str。"""
     if raw is None:
         return ""
     s = str(raw).strip()
@@ -285,10 +242,6 @@ def _resolve_env_value(raw, env) -> str:
 
 
 def _resolve_entry_key(entry: dict, env, key_env_first: bool = True) -> str:
-    """providers / custom_providers 条目统一取 key：api_key 字面量与 key_env→${ENV}
-    两种形态（此前在 _resolve_gateway 与 custom_providers 循环两处重复同一惯用法）。
-    key_env_first=True：key_env 优先（providers 段惯例）；False：api_key 优先、
-    key_env 兜底（custom_providers 段既有行为，保持不变）。"""
     key_env = entry.get("key_env")
     if key_env_first and key_env:
         return _resolve_env_value("${%s}" % key_env, env)
@@ -297,7 +250,6 @@ def _resolve_entry_key(entry: dict, env, key_env_first: bool = True) -> str:
 
 
 def _resolve_gateway(model_cfg: dict, cfg: dict, env) -> tuple[str, str]:
-    """由 model 段解析 default 模型网关：base_url + api_key（含 providers.key_env 回退）。"""
     base_url = str(model_cfg.get("base_url") or "").strip().rstrip("/")
     api_key = _resolve_env_value(model_cfg.get("api_key"), env)
     if not api_key:
@@ -312,7 +264,6 @@ def _resolve_gateway(model_cfg: dict, cfg: dict, env) -> tuple[str, str]:
 
 
 def _resolve_provider_gateway(provider_name: str, cfg: dict, env) -> tuple[str, str]:
-    """`providers.<name>` 条目的网关（`api` + `key_env`/`api_key`），缺失返回空串。"""
     providers = cfg.get("providers") or {}
     if not isinstance(providers, dict) or not provider_name:
         return "", ""
@@ -324,12 +275,6 @@ def _resolve_provider_gateway(provider_name: str, cfg: dict, env) -> tuple[str, 
 
 
 def _fallback_entries(cfg: dict, warnings: list) -> list[dict]:
-    """`fallback_providers`（主）+ 旧键 `fallback_model`（兜底）的有效条目。
-
-    与 hermes `get_fallback_chain` 同口径：两者都是列表或单对象；按
-    `(provider, model, base_url)` 去重，`fallback_providers` 顺序优先。
-    Issue #3822：此前 fallback 链完全不参与校验，本机 2 个 404 id 正是从该缺口漏过。
-    """
     out: list[dict] = []
     seen: set[tuple[str, str, str]] = set()
     for key in ("fallback_providers", "fallback_model"):
@@ -365,12 +310,6 @@ def _fallback_entries(cfg: dict, warnings: list) -> list[dict]:
 
 def _resolve_fallback_gateway(entry: dict, cfg: dict, env, default_url: str,
                               default_key: str) -> tuple[str, str]:
-    """fallback 条目的网关：条目自带 base_url → 只用条目自己的 key（不借主网关 key）。
-
-    独立网关没有可解析 key 时返回空 key，由 `_target` 告警并跳过该网关——绝不把主网关的
-    key 发到第三方 base_url（凭证串用）。仅当条目没有独立网关（回落主网关/providers 段）时
-    才允许借用默认 key。
-    """
     raw = entry.get("raw") or {}
     base_url = entry.get("base_url") or ""
     api_key = _resolve_entry_key(raw, env, key_env_first=False)
@@ -379,7 +318,6 @@ def _resolve_fallback_gateway(entry: dict, cfg: dict, env, default_url: str,
         if api_key_env:
             api_key = env.get(api_key_env, "")
     if base_url:
-        # 同一网关（base_url 与主网关一致）可沿用主 key；第三方网关绝不借 key（凭证串用）
         if not api_key and default_url and base_url.rstrip("/") == default_url.rstrip("/"):
             api_key = default_key
         return base_url, api_key
@@ -481,7 +419,6 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
     targets: list[dict] = []
 
     def _target(b: str, k: str) -> dict | None:
-        """按 (base_url, api_key) 分组聚合模型名；无 key 的网关跳过并告警。"""
         if not b:
             return None
         for t in targets:
@@ -532,8 +469,6 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
         if t and c_model not in t["models"]:
             t["models"].append(c_model)
 
-    # Issue #3822：fallback 链（fallback_providers + 旧 fallback_model）纳入校验——
-    # 主模型对齐不代表 fallback 对齐，错位的 fallback 一旦被选中即 100% Model not found。
     for entry in _fallback_entries(cfg, warnings):
         f_url, f_key = _resolve_fallback_gateway(entry, cfg, env, base_url, api_key)
         t = _target(f_url, f_key)
@@ -544,10 +479,8 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
             "targets": targets, "warnings": warnings,
             "key_env_names": _collect_key_env_names(cfg)}
 
-# ===== 网关 /v1/models 对齐校验（安装期，Seam A-2）=====
 
 def gateway_models_url(base_url: str) -> str:
-    """网关可用列表 URL：base 已含 /v1 则补 /models，否则补 /v1/models（兼容两种写法）。"""
     base = base_url.rstrip("/")
     if base.endswith("/models"):
         return base
@@ -555,9 +488,6 @@ def gateway_models_url(base_url: str) -> str:
 
 
 def gateway_chat_url(base_url: str) -> str:
-    """最小补全 URL：与 gateway_models_url 同口径归一化——base 已含 /v1 则补
-    /chat/completions，否则补 /v1/chat/completions（否则 base 不含 /v1 的配置
-    探活会打错路由，普通路由 404 被误判 model_not_found → healthy=False 误报）。"""
     base = base_url.rstrip("/")
     if base.endswith("/chat/completions"):
         return base
@@ -565,7 +495,6 @@ def gateway_chat_url(base_url: str) -> str:
 
 
 def _parse_models_payload(text: str) -> list[str]:
-    """解析 /v1/models 响应：data[].id 为主，容错顶层 list / models[].id（OpenAI 兼容差异）。"""
     try:
         payload = json.loads(text)
     except Exception:
@@ -588,7 +517,6 @@ def _parse_models_payload(text: str) -> list[str]:
 
 
 def _default_fetch(url: str, api_key: str, timeout: float, method: str = "GET", body: dict | None = None):
-    """真实 HTTP（urllib，stdlib）：返回 (status_code, text)；异常 = 网络不可达。"""
     req = urllib.request.Request(url, method=method)
     if api_key:
         req.add_header("Authorization", "Bearer %s" % api_key)
@@ -608,14 +536,6 @@ def _default_fetch(url: str, api_key: str, timeout: float, method: str = "GET", 
 
 
 def check_models_against_gateway(config: dict, fetch=None, timeout: float = GATEWAY_TIMEOUT) -> dict:
-    """校验配置模型名是否都在 key 所属网关的 /v1/models 可用列表。
-
-    三分支（Spec 验收：合法/非法/不可达）：
-      ok          —— 全部在列表（fetch 可注入以便无网络测试）
-      misaligned  —— 有模型名不在列表（对照输出由 CLI/调用方打印）
-      unreachable —— 网关连不上（fetch 抛异常 / 网关 5xx 视为不可达）→ 降级告警
-      响应无法解析 → invalid_response（按「无法校验」告警，不误杀）
-    """
     fetch = fetch or _default_fetch
     detail, misaligned = [], []
     for t in config.get("targets", []):
@@ -661,14 +581,6 @@ def check_models_against_gateway(config: dict, fetch=None, timeout: float = GATE
 # ===== 探活期最小模型调用（Seam B 后端，Issue #2545）=====
 
 def minimal_model_call(config: dict, timeout: float = GATEWAY_TIMEOUT, post=None) -> tuple[bool, dict]:
-    """1-token 最小 chat 补全：真实暴露「模型名不在该 key 可用列表」。
-
-    返回 (ok, detail)：
-      200                   → (True,  {"model_call": "ok", "model": <default_model>})
-      404 / 模型不存在       → (False, {"model_call": "model_not_found: <model>"})  # 探针据此置 unhealthy
-      连接异常/超时           → (True,  {"model_call": "skipped: network unreachable"})  # 不误判
-      其它 HTTP 状态          → (True,  {"model_call": "http_<code> (not model-not-found, ignored)"})
-    """
     targets = config.get("targets") or []
     if not targets:
         return True, {"model_call": "skipped: no gateway target"}
@@ -694,27 +606,15 @@ def minimal_model_call(config: dict, timeout: float = GATEWAY_TIMEOUT, post=None
 # ===== Issue #3820：opencode 模型名对齐校验（启动/注册 + 探活共用）=====
 
 MODEL_CHECK_DISABLED_ENV = "GRAPE_MODEL_CHECK_DISABLED"
-#: 逃生门命中时 CLI 的固定打印行（Issue #4526：安装脚本据此判定「已跳过」而非「通过」，
-#: 验收要求「不得静默通过」——文案本身即契约，改动需同步 install-worker.sh 的 grep）
 MODEL_CHECK_SKIPPED_MARKER = "模型检查已跳过（人工指定）"
-#: opencode provider 的 apiKey 插值语法 `{env:VAR}`（与 `${VAR}` 两种形态都解析）
 _OPENCODE_ENV_REF = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
 _TRUTHY = ("1", "true", "yes", "on")
-#: 模型名不存在短语（`Model not found` / `model_not_found` / `model-not-found`）
 _MODEL_MISSING_RE = re.compile(r"model[\s_-]*(?:is\s+)?not[\s_-]*found", re.I)
-#: 错误码形态（带下划线/连字符）本身就是 API 契约，足以判定模型不存在
 _MODEL_CODE_RE = re.compile(r"model[_\-]not[_\-]?found|model[_\-]?not[_\-]found", re.I)
-#: 404 状态上下文：裸 `404` / `Not Found:` 状态标签 / `NotFoundError`
 _MODEL_404_CONTEXT_RE = re.compile(r"\b404\b|\bnot\s*found\s*:|\bnotfound(?:error)?\b", re.I)
 
 
 def is_model_not_found_error(text: str) -> bool:
-    """404 + `Model not found` 双条件判定（Issue #3820，分类/探活共用）。
-
-    双条件防文本匹配过宽：业务文案里的 `model ... not found`（如 "model file not found in
-    expected list"）没有 404 状态上下文，不得误判为配置错误。错误码形态
-    `model_not_found` / `model-not-found` 本身即 API 契约，直接判定。
-    """
     raw = str(text or "")
     if not raw.strip():
         return False
@@ -728,7 +628,6 @@ def _is_truthy(value) -> bool:
 
 
 def _model_check_disabled(env=None) -> bool:
-    """进程级运维开关：显式 env 或 os.environ 任一为真即关闭校验。"""
     if _is_truthy(os.environ.get(MODEL_CHECK_DISABLED_ENV)):
         return True
     if env is None or env is os.environ:
@@ -737,7 +636,6 @@ def _model_check_disabled(env=None) -> bool:
 
 
 def opencode_config_path(config_path: str | None = None) -> str:
-    """opencode 配置路径：显式入参 > ~/.config/opencode/opencode.json > opencode.jsonc。"""
     if config_path:
         return config_path
     base = os.path.expanduser("~/.config/opencode")
@@ -749,7 +647,6 @@ def opencode_config_path(config_path: str | None = None) -> str:
 
 
 def _strip_jsonc(text: str) -> str:
-    """去掉 JSONC 的 `//` 行注释与尾逗号（字符串内的 `//` 不处理）。"""
     lines = []
     for line in text.splitlines():
         in_single = in_double = False
@@ -771,7 +668,6 @@ def _strip_jsonc(text: str) -> str:
 
 
 def _resolve_opencode_key(raw, env) -> str:
-    """opencode apiKey：`{env:VAR}` / `${VAR}` → 环境变量值；字面量原样。"""
     if raw is None:
         return ""
     s = str(raw).strip()
@@ -797,16 +693,6 @@ def _opencode_models(provider: dict) -> list[str]:
 
 
 def split_model_prefix(model: str, provider_ids=None) -> tuple[str, str]:
-    """`provider/model-id` → `(provider, bare)`；无前缀（或前缀不是已知 provider）→ `("", model)`。
-
-    Issue #3822：网关 `/v1/models` 只认**裸 id**（`glm-5.3`），带 provider 前缀的写法
-    （`opengw/glm-5.3`）会 HTTP 404 `Model not found`；而 opencode 本地按裸 id 查 provider 的
-    `models` 映射，键写成 `opengw/glm-5.3` 时本地先报 `Model not found: opengw/glm-5.3`。
-    两个比对口径都必须以裸 id 为准，否则会出现「网关清单里有、却报 Model not found」。
-
-    `provider_ids` 为空表示「不做白名单校验」（首段即前缀）；非空时仅当首段在集合内才拆，
-    避免把自带 `/` 的模型名（`org/model-x`）误归一。
-    """
     raw = str(model or "").strip()
     head, sep, rest = raw.partition("/")
     if not sep or not head or not rest:
@@ -828,7 +714,6 @@ def _opencode_candidate_paths() -> list[str]:
 
 
 def _peek_opencode_model(path: str) -> str:
-    """尽力读取某份 opencode 配置的顶层 `model`（失败/无值返回空串，不抛）。"""
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = f.read()
@@ -842,16 +727,6 @@ def _peek_opencode_model(path: str) -> str:
 
 
 def _pick_opencode_config(path: str, explicit: str | None) -> tuple[str, str]:
-    """两份配置（`opencode.json` / `opencode.jsonc`）并存时的取用口径。
-
-    Issue #3822 实测：同一台机器上 `opencode.json` 有完整 provider/model，`opencode.jsonc`
-    只有 `$schema` 空壳；反之也有仅维护 jsonc 的主机（SRE 轨 A 整改的正是 jsonc）。
-    `opencode_config_path` 的固定顺序（json 优先）会在「生效配置其实是 jsonc」的主机上
-    读到空壳 → 校验结论与实际运行期不符（可能误拒/漏报）。故：显式路径不动；非显式时
-    **优先取有顶层 model 的那份**，两份都有 model 则维持既有顺序（json 优先）。
-
-    返回 `(chosen, other)`：`other` 为另一份存在的文件路径（无则空串）。
-    """
     if explicit:
         return path, ""
     candidates = _opencode_candidate_paths()
@@ -864,18 +739,6 @@ def _pick_opencode_config(path: str, explicit: str | None) -> tuple[str, str]:
 
 def read_opencode_model_config(config_path: str | None = None,
                                env: dict | None = None) -> dict | None:
-    """读取 opencode 模型配置，返回与 hermes 同构的校验视角（Issue #3820）。
-
-    返回 None = 配置文件不存在（调用方跳过校验）。返回结构：
-      {
-        "config_path": str,
-        "default_model": str,   # 顶层 model 的 provider 前缀已剥离（网关只认裸 model-id）
-        "targets": [{"base_url": str, "api_key": str, "models": [str, ...]}],
-        "warnings": [str, ...],
-      }
-    网关与密钥来自 `provider.<id>.options.baseURL` / `options.apiKey`（支持 `{env:VAR}`）；
-    已配置模型全集 = `provider.<id>.models` 键集 + default 模型。
-    """
     env = dict(os.environ) if env is None else env
     path = opencode_config_path(config_path)
     if not os.path.isfile(path):
@@ -917,13 +780,8 @@ def read_opencode_model_config(config_path: str | None = None,
     if alt:
         warnings.append("检测到两份 opencode 配置（%s / %s），本次按生效的一份（%s）校验；"
                         "两份不一致时请人工确认实际生效配置" % (path, alt, path))
-    #: Issue #3822 本地查表类诊断（网关清单对齐 ≠ 运行期可用）：
-    #:   prefixed_key       —— `models` 键重复 provider 前缀（opencode 本地按裸 id 查表）
-    #:   undeclared_default —— default 裸 id 未在该 provider 的 `models` 声明
     local_issues: list[dict] = []
 
-    #: default 无 provider 前缀且配置里只有一个 provider（opencode 允许省略前缀）时，
-    #: 本地查表仍落在这个唯一 provider 的 `models` 映射上——按它做 undeclared_default 判定。
     declared_provider = provider_id
     if not declared_provider and default_model:
         _dict_providers = [str(k) for k, v in providers.items() if isinstance(v, dict)]
@@ -994,7 +852,6 @@ def read_opencode_model_config(config_path: str | None = None,
 
 def _engine_model_config(engine_name: str, config_path: str | None = None,
                          env: dict | None = None) -> dict | None:
-    """按引擎名读取模型配置（hermes / opencode 共用校验视角）。"""
     name = str(engine_name or "").strip().lower()
     if name.startswith("opencode"):
         return read_opencode_model_config(config_path, env=env)
@@ -1004,11 +861,6 @@ def _engine_model_config(engine_name: str, config_path: str | None = None,
 
 
 def _check_status(check: dict) -> str:
-    """把 `check_models_against_gateway` 结果收敛为注册/启动判定口径。
-
-    http_error / invalid_response 同 `unreachable`：无法校验时放行（不误拒），
-    仅 misaligned（确认缺失）才拒绝。
-    """
     if check.get("status") == "misaligned":
         return "misaligned"
     detail = check.get("detail") or []
@@ -1034,11 +886,6 @@ def _misaligned_message(engine_name: str, detail: list) -> str:
 
 
 def _local_issues_message(engine_name: str, cfg: dict, detail: list | None = None) -> str:
-    """本地查表类诊断的差异文案（Issue #3822）：配置原值 + 建议值 + 网关可用列表。
-
-    这类问题网关 `/v1/models` 看起来「有模型」，但 opencode 运行期本地按裸 id 查 provider 的
-    `models` 映射会直接 `Model not found: <provider>/<id>`——必须在注册期判死并给出可执行改写。
-    """
     issues = [i for i in (cfg.get("local_issues") or []) if isinstance(i, dict)]
     if not issues:
         return ""
@@ -1070,13 +917,6 @@ def _local_issues_message(engine_name: str, cfg: dict, detail: list | None = Non
 def validate_engine_model(engine_name: str, config_path: str | None = None,
                           env: dict | None = None, fetch=None,
                           timeout: float = GATEWAY_TIMEOUT) -> dict:
-    """启动/注册阶段模型可用性校验（Issue #3820）。
-
-    返回 {"engine", "status", "default_model", "message", "detail"}：
-      ok / no_config / no_validatable_target / disabled → 放行；
-      misaligned → 调用方拒绝健康注册（message 即「配置模型名 vs /v1/models 可用列表」差异）；
-      unreachable → 网关不可达/响应不可用，放行并告警（风险缓解：不误拒）。
-    """
     name = str(engine_name or "").strip().lower()
     out = {"engine": name, "status": "not_applicable", "default_model": "",
            "message": "", "detail": []}
@@ -1098,8 +938,6 @@ def validate_engine_model(engine_name: str, config_path: str | None = None,
     status = _check_status(check)
     out["status"] = status
     warnings = [w for w in (cfg.get("warnings") or []) if w]
-    # Issue #3822：本地查表类诊断（前缀重复 / default 未声明）——网关清单可能对齐，
-    # 但运行期依然 100% Model not found，故同样判 misaligned（真错位才拒，不误拒）。
     local_msg = _local_issues_message(name, cfg, out["detail"])
     if status == "misaligned":
         out["message"] = _misaligned_message(name, out["detail"])
@@ -1133,12 +971,6 @@ def validate_engine_model(engine_name: str, config_path: str | None = None,
 def probe_engine_model_call(engine_name: str, config_path: str | None = None,
                             env: dict | None = None, timeout: float = GATEWAY_TIMEOUT,
                             post=None, fetch=None) -> tuple[bool, dict, str]:
-    """探活期最小模型调用（max_tokens=1，Issue #3820，opencode/hermes 共用）。
-
-    返回 (ok, detail, error_message)：
-      200 / 网络不可达 / 无配置 → (True, detail, "")            不误判；
-      404 模型不存在            → (False, detail, 差异文案)      探针置 unhealthy + 运行时页展示。
-    """
     name = str(engine_name or "").strip().lower()
     if _model_check_disabled(env):
         return True, {"model_call": "skipped: model check disabled"}, ""
@@ -1162,7 +994,6 @@ def probe_engine_model_call(engine_name: str, config_path: str | None = None,
     return False, detail, message
 
 
-# ===== CLI（安装脚本/人工自检统一入口）=====
 
 def _print_check_result(cfg: dict, result: dict) -> int:
     for w in result.get("warnings", []):
@@ -1307,13 +1138,6 @@ def _codearts_model() -> str:
 
 
 def _aishell_dsh_model() -> str:
-    """acp profile 的 agent-default-model 段 → "provider/model"。
-
-    路径：~/.aishell/profiles/acp/*.patch.yml（HERMES_HOME 无关，AISHELL_HOME
-    可覆盖）。dsh profile 是 patch 列表，取 id=agent-default-model 段的
-    config.provider + config.model；只取模型名，apiKeyEnv/base_url 不进返回值
-    （Issue #865 安全约束）。worker 可能无 pyyaml——正则兜底（对齐 hermes 分支）。
-    """
     import glob
     home = os.environ.get("AISHELL_HOME", os.path.expanduser("~/.aishell"))
     paths = sorted(glob.glob(os.path.join(home, "profiles", "acp", "*.patch.yml")),
@@ -1321,8 +1145,6 @@ def _aishell_dsh_model() -> str:
     for path in paths:
         if not os.path.isfile(path):
             continue
-        # GBK 兼容：Windows 手工保存的 profile 可能是 ANSI/GBK（中文注释），
-        # utf-8 硬读会 UnicodeDecodeError（真机实证 2026-11-09）——先 utf-8 后 gbk
         with open(path, "rb") as f:
             raw_bytes = f.read()
         try:
@@ -1334,8 +1156,6 @@ def _aishell_dsh_model() -> str:
             for item in (yaml.safe_load(raw) or []):
                 if isinstance(item, dict) and item.get("id") == "agent-default-model":
                     cfg = item.get("config") or {}
-                    # 只返回模型名，不带 provider 前缀（provider 名属内部网关标识，
-                    # 开源合规不外泄；opencode 的 provider/modelid 先例不适用此场景）
                     return _sanitize(cfg.get("model"))
         except Exception:
             pass
@@ -1374,7 +1194,6 @@ _CONFIG_PATHS = {
 
 
 def _config_signature(name: str) -> tuple:
-    """配置指纹：文件 (路径, mtime_ns, size) + 会覆盖配置的环境变量取值。"""
     sig = []
     fn = _CONFIG_PATHS.get(name)
     if fn:
@@ -1390,7 +1209,6 @@ def _config_signature(name: str) -> tuple:
 
 
 def detect_engine_model(name: str) -> str:
-    """按引擎名解析本机配置的模型名；未知名/失败一律返回空串（降级不影响注册）。"""
     key = str(name or "").strip().lower()
     fn = _PARSERS.get(key)
     if not fn:

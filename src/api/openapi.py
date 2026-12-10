@@ -842,6 +842,10 @@ def own_process_contract_gate(schema: dict) -> None:
 SIDE_PROCESS_CONTRACT_GROUPS: tuple[tuple[str, str, str], ...] = (
     # webhook(/api/a2a，Issue #9427)：交办命令缺失，流水线停在 issue 节点
     ("/api/a2a", "event", "src.domains.runtime.routes.webhook"),
+    # 跨流水线交接(/api/pipeline/handoff，Issue #6438)：POST 只挂 event 的 webhook 路由，
+    # mgmt 只有 GET 展示路由。不并入会让 live /openapi.json 缺 `grape pipeline handoff`
+    # 命令（静态落盘契约有、live 契约没有，CLI 刷新口径不一致）。
+    ("/api/pipeline", "event", "src.domains.runtime.routes.webhook"),
     # runtime 全量（标签/别名/接管等用户态操作）
     ("/api/runtime", "worker", "src.domains.runtime.routes.runtime"),
     # 可观测性 L1 视图

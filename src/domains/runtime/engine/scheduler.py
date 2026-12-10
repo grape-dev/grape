@@ -1,14 +1,3 @@
-"""Autopilot 定时调度引擎 v3.0
-
-重构要点（v3.0）：
-- 不再创建 Issue 触发完整流水线，改为直接执行单个 agent
-- 不走 run_pipeline / build_devops_agent_prompt / 事件系统
-- prompt 在 _build_autopilot_prompt 中直接构建（巡检指令 + findings 格式模板）
-- 底层复用 pick_engine / get_agent_workdir / _materialize_direct_workdir / stream_devops_agent
-- 执行结果独立存储在 autopilot_executions，不写 issue 表 / events 表
-- agent 产出中解析问题列表(findings)，用户可手动派发为真实 Issue 走完整流水线
-- event_seq 用 900_000_000 + autopilot_executions.id（高位命名空间，避开真实 events 序号；见 _autopilot_event_seq）
-"""
 
 from __future__ import annotations
 
@@ -61,19 +50,19 @@ from src.kernel.task_states import ACTIVE_TASK_STATUSES  # noqa: E402
 # 的未完成事务（架构守护 3.0 B1：撕裂事务 / sqlite 下写丢）。
 from src.kernel.db_registry import cursor_for as _rt_cursor_for
 
-_SCHEDULER_INTERVAL = 60  # 秒：调度器扫描间隔
-
-_BASE_RETRY_DELAY = 10    # 秒：指数退避基数
-
-_MAX_RETRY_DELAY = 300    # 秒：退避上限
-
 # Issue #3897：失败 exec 的 cause 里 agent 输出尾行截断长度（单行日志可读、可 grep）
+_SCHEDULER_INTERVAL = 60
+
+_BASE_RETRY_DELAY = 10
+
+_MAX_RETRY_DELAY = 300
+
 _AUTOPILOT_CAUSE_TAIL_MAX = 300
 # Issue #3897 QA R1：exit_code 缺失/不可解析时的占位码（cause 里另带注记，与真实 -1 可区分）
 _AUTOPILOT_EXIT_CODE_UNKNOWN = -1
 
-_RUNNING_TASKS: set[int] = set()  # 内存互斥锁：正在执行的 task_id 集合
 # Issue #3818 复审 F4：载荷拦截告警的进程内去重键 (task_id, state)，避免每 tick 一条 ERROR。
+_RUNNING_TASKS: set[int] = set()
 _PAYLOAD_ALERT_SEEN: set[tuple[int, str]] = set()
 
 # Issue #3763：autopilot_executions 归 runtime 域；缺表必须显式失败/告警，不能静默吞掉。
@@ -82,17 +71,10 @@ _AUTOPILOT_EXECUTIONS_DOMAIN = "runtime"
 
 
 class AutopilotSchemaError(RuntimeError):
-    """autopilot_executions 缺表（拓扑/迁移缺陷）——必须 fail-fast，不得被普通 except 吞掉。"""
+    pass
 
 
 def _autopilot_executions_table_present() -> bool:
-    """探测 autopilot_executions 是否存在于 runtime owner 库。
-
-    探针走 runtime 域游标（#2075）：三库拓扑下取 runtime 自有 DSN，mgmt 进程
-    手动触发时也能看到 owner 库里的真实表状态，不会把进程库缺表误判为迁移缺失。
-    探针自身异常按「存在」处理（fail-safe）：连接抖动不应被误判成缺表而停机；
-    真正缺表时 INSERT 仍会报 1146，由 _create_execution 兜底包装为 AutopilotSchemaError。
-    """
     try:
         from src.kernel.session_manager import _is_mysql_backend
         with _rt_cursor_for("runtime") as c:
@@ -112,7 +94,6 @@ def _autopilot_executions_table_present() -> bool:
 
 
 def _assert_autopilot_executions_table() -> None:
-    """缺表 → 抛 AutopilotSchemaError（含表名与期望域），供启动/每 tick 显式告警。"""
     if _autopilot_executions_table_present():
         return
     raise AutopilotSchemaError(
@@ -122,7 +103,6 @@ def _assert_autopilot_executions_table() -> None:
 
 
 def _is_missing_table_error(exc: BaseException) -> bool:
-    """识别本表的「表不存在」错误（MySQL 1146 / SQLite no such table），避免误包其它 DB 错误。"""
     text = str(exc).lower()
     if "no such table" in text:
         return True
@@ -137,17 +117,13 @@ def _is_missing_table_error(exc: BaseException) -> bool:
 _NOT_DISPATCHABLE_SEEN: dict[int, str] = {}
 
 # ── Issue #3800：环境性失败（绑定引擎离线/悬空）分类 + 退避 + 熔断 ────────────
-#
-# 缺陷：任务绑定的引擎全部离线时，健康过滤为空的路径直接写 failed 返回，而
-# `_execute_task` 之后无条件推进 next_run_at —— 60s cron 下形成
 # 「建 exec → 秒失败 → 再建一条」的空转（生产实测 1 小时 60 条 failed exec +
 # 60+ 条 ERROR/WARNING，且没有任何告警）。
 # 修复：环境性失败单独归类，走「指数退避 → 连续同因熔断 → 一次性告警 → 恢复自愈」。
-ERROR_ENGINE_OFFLINE = "ENGINE_OFFLINE"   # 绑定引擎全部离线（环境性，重试无意义）
-ERROR_BINDING_STALE = "BINDING_STALE"     # 绑定 uid/id 在 agent_runtimes 中查无此行（需重绑）
 # Issue #4445 QA 第二轮 Optional：绑定节点都健康、但 /tmp 水位 ≥ 阈值（默认 90%，可用
-# <10%）→ 容量不足。原实现折进 `healthy` 后被记成 ENGINE_OFFLINE，排查会指向「节点挂了」
 # 而不是「/tmp 满了」。独立错误码，文案带当前水位与阈值，与真正的 offline/stale 区分。
+ERROR_ENGINE_OFFLINE = "ENGINE_OFFLINE"
+ERROR_BINDING_STALE = "BINDING_STALE"
 ERROR_TMP_HEADROOM_EXHAUSTED = "TMP_HEADROOM_EXHAUSTED"
 _ENV_FAILURE_CODES = (ERROR_ENGINE_OFFLINE, ERROR_BINDING_STALE,
                       ERROR_TMP_HEADROOM_EXHAUSTED)
@@ -169,7 +145,6 @@ DEFAULT_AUTOPILOT_MIN_RUNTIME_SECONDS = 60
 
 
 def _autopilot_poll_timeout() -> int:
-    """轮询超时（秒）：允许部署级环境变量覆盖，非法值回退默认。"""
     raw = (os.environ.get("AUTOPILOT_POLL_TIMEOUT_SECONDS") or "").strip()
     if raw:
         try:
@@ -183,7 +158,6 @@ def _autopilot_poll_timeout() -> int:
 
 
 def _autopilot_min_runtime() -> int:
-    """最小运行时长保护窗口（秒），允许环境变量覆盖。"""
     raw = (os.environ.get("AUTOPILOT_MIN_RUNTIME_SECONDS") or "").strip()
     if raw:
         try:
@@ -208,15 +182,14 @@ def _autopilot_min_runtime() -> int:
 from src.domains.runtime.engine.service import (
     REPO_DISPATCH_BUSY as ERROR_REPO_DISPATCH_BUSY,
     REPO_DISPATCH_BUSY_LOG_FINGERPRINT as _BUSY_LOG_FINGERPRINT)
-_BUSY_RETRY_BUDGET = 3                                 # 同 tick 内的瞬态重试次数
-_BUSY_RETRY_DELAYS = (1, 2, 4)                         # 秒：短退避基数
-_BUSY_RETRY_JITTER_RATIO = 0.2                         # 抖动：避免多实例同刻齐抢
-_BACKOFF_CAP_SECONDS = 1800               # 退避封顶 30min
-_BACKOFF_MIN_BASE_SECONDS = 60            # 退避基数下限（cron 周期更短时按 60s 起算）
-_CIRCUIT_THRESHOLD = 3                    # 连续同因失败 → 熔断
-_CIRCUIT_MIN_OFFLINE_SECONDS = 300        # 熔断附加门槛：离线持续 ≥5min（防健康抖动误停）
-# 既有 Loki 查询按该指纹聚合（生产 Grafana：`|= "all offline (Issue #259)"`），
 # ERROR 行内必须保留这段字面子串——改名会让历史看板/告警规则失明。
+_BUSY_RETRY_BUDGET = 3
+_BUSY_RETRY_DELAYS = (1, 2, 4)
+_BUSY_RETRY_JITTER_RATIO = 0.2
+_BACKOFF_CAP_SECONDS = 1800
+_BACKOFF_MIN_BASE_SECONDS = 60
+_CIRCUIT_THRESHOLD = 3
+_CIRCUIT_MIN_OFFLINE_SECONDS = 300
 _OFFLINE_LOG_FINGERPRINT = "all offline (Issue #259)"
 # Issue #3827：`autopilot_executions.error_code` 落库失败（存量库缺列 1054）时的
 # 分类兜底。本条与 `_binding_failure_code` 的 BINDING_STALE 文案同源（本模块常量），
@@ -228,11 +201,6 @@ _TMP_HEADROOM_LOG_FINGERPRINT = "tmp headroom exhausted (Issue #4445)"
 
 
 def _scheduler_now() -> datetime:
-    """调度侧「当前时间」唯一 seam（aware local datetime）。
-
-    cron 计算、退避/熔断判定、运行时间回写全部走这里——假时钟测试只 patch 这一个
-    函数，就能把 1 小时的空转窗口压成毫秒级回归（Issue #3800）。
-    """
     return datetime.now().astimezone()
 
 
@@ -273,32 +241,12 @@ _NO_PROGRESS_SCAN_FAILURE_ALERT_THRESHOLD = 5
 # 120s 为留足余量的默认值；不同部署的派发链耗时差异用 env 覆盖，与相邻两个宽限常量口径一致。
 ZOMBIE_YOUNG_GRACE_SECONDS = int(os.environ.get("ZOMBIE_YOUNG_GRACE_SECONDS", "120"))
 
-# agent_type 固定为 'issue'，不再由用户选择
 _FIXED_AGENT_TYPE = "issue"
 
-# 组织仓库 AI 分析受管任务使用的 skill（与 mgmt.org_analysis.ANALYSIS_SKILL 同值）。
-# 跨域不直接 import mgmt 常量，避免 runtime→mgmt 依赖；仅用于 prompt 输出要求判定。
 _ORG_ANALYSIS_SKILL = "org-repo-analyzer"
 
 
 def _autopilot_issue_ref(task_id) -> str:
-    """P8-consistency：autopilot 任务（agent_type='issue'）的 issue 统计回链键。
-
-    autopilot 巡检任务没有真实 issue 关联，但 agent_tasks.issue_id 是 dashboard issue
-    统计/时间线的分组键（src/domains/insight/routes/dashboard.py:565 按 issue_id IS NOT
-    NULL 回链分组）——创建入队时不落 issue_id，失败任务就整体丢出 issue 统计，导致三页面
-    数字对不上。本函数在任务创建时即产出确定性合成键（同一 autopilot 任务每次触发相同），
-    使直接模式与远端入队模式（含失败路径）的 agent_tasks 行都带回链。
-
-    为什么必须无数字：issue_id 的下游解析链
-    - engine/service.py `_issue_num`（re 搜任意数字）→ collect_knowledge_files 按真实
-      issue 号过滤成员知识；
-    - engine/agent.py / repogit.py worktree 分支派生。
-    含数字的合成 id（如 autopilot-12）会被 `_issue_num` 误挂到真实 issue #12。纯字母键使
-    `_issue_num`→0、get_issue_scene 查不到场景行（回退 default），worktree 门
-    （issue 型非 _GIT_AGENTS）天然短路——合成键只作为统计分组键生效，不驱动任何 issue
-    号解析行为。串行锁继续走 issue_session_id（合成会话 autopilot-<id>），与本键无关。
-    """
     try:
         n = int(task_id or 0)
     except (TypeError, ValueError):
@@ -313,14 +261,6 @@ def _autopilot_issue_ref(task_id) -> str:
 
 
 def _skip_autopilot_for_takeover(repo_key, task, exec_id) -> bool:
-    """Issue #3201：接管 active 期间 autopilot 派发同样统一拦截。
-
-    autopilot 巡检任务没有真实 Issue 维度（`_autopilot_issue_ref` 是纯字母统计合成键，
-    与真实接管会话的 `#<数字>` 永远不可能命中），因此按**仓库**判定：该仓库存在任一
-    active 接管（`active_takeover_in_repo`）即冻结自动派发。命中后执行记录置
-    ``skipped``、不建 task、不消耗重试次数，并日志留痕。
-    返回 True 表示本次派发已被拦截，调用方须立即 return。
-    """
     if not repo_key:
         return False
     try:
@@ -342,7 +282,6 @@ _FINDINGS_PATTERN = re.compile(
     re.DOTALL
 )
 
-# 宽松匹配：不要求结尾完整 -->，-- 即可（chunk 可能拆断 --> 为 --\n>）
 _FINDINGS_PATTERN_LOOSE = re.compile(
     r'<!--\s*autopilot-findings\s*(.*?)(?:\s*-->|\s*--\s*$)',
     re.DOTALL
@@ -366,23 +305,12 @@ _FINDINGS_FORMAT_TEMPLATE = """\
 - 即使未发现问题也要包含空数组：{"result":"ok","summary":"任务执行完成，未发现问题","findings":[]}"""
 
 def _strip_trailing_garbage(raw: str) -> str:
-    """剥离 JSON 尾部非 JSON 残余字符。
-
-    ACP 流式 chunk 边界可能在 --> 前留下 - 或 -- 残片，
-    _ensure_closed 只补闭合括号不剥这类垃圾 → json.loads 报 Extra data。
-    策略：从尾部往前扫，跳过空白和 - 字符，找到最后一个 } 为止。
-    """
     s = raw.rstrip()
     while s and s[-1] in ('-', ' ', '\t', '\n', '\r'):
         s = s[:-1].rstrip()
     return s
 
 def _heal_findings_marker(text: str) -> str:
-    """修复 ACP 流式输出在标记头中插入的换行符。
-
-    流式 chunk 边界可能在 <!-- autopilot-findings 中插入 \\n，
-    如 <!-- autop\\nilot-findings，导致正则匹配失败。
-    """
     idx = text.find('<!-- autop')
     if idx < 0:
         return text
@@ -392,12 +320,9 @@ def _heal_findings_marker(text: str) -> str:
     header_end = fidx + len('findings')
     header = text[idx:header_end]
     if '\n' in header:
-        # 标记头被插换行（如 <!-- autop\nilot-findings），拼回去
         text = text[:idx] + header.replace('\n', '') + text[header_end:]
         header_end = idx + len('<!-- autopilot-findings')
 
-    # 修复流式 chunk 边界拆断结尾 --> 的情况（如 --\n> / --\n\n>）：
-    # 仅当整个文本找不到完整 --> 时才归一，避免误伤正文里恰好出现的 --\n>
     if '-->' not in text:
         _TAIL_BROKEN = re.compile(r'--[ \t]*\n+[ \t]*>')
         m = _TAIL_BROKEN.search(text, header_end)
@@ -413,44 +338,29 @@ DEDUP_LEVEL_NOT = "not_duplicate"
 
 DEDUP_LEVELS = (DEDUP_LEVEL_EXACT, DEDUP_LEVEL_SUSPECTED, DEDUP_LEVEL_NOT)
 
-# 写入公开 Issue 描述 / 确认人字段的限长（防 LLM 长文注入公开面）
 DEDUP_NOTE_MAX_CHARS = 200
 
 DEDUP_CONFIRMED_BY_MAX_CHARS = 64
 
 def normalize_dedup_level(raw) -> str:
-    """判定级别归一（fail-closed）。
-
-    合法枚举原样返回；空串=LLM 未分类（保持既有放行行为）；
-    非法/拼错的非空级别一律降级为 suspected_duplicate，杜绝漏发/拼错绕过 409 门禁。
-    """
     level = str(raw or "").strip().lower()
     if not level:
         return ""
     return level if level in DEDUP_LEVELS else DEDUP_LEVEL_SUSPECTED
 
 def sanitize_dedup_note(raw) -> str:
-    """dedup_note 压平换行 + 限长（写入公开 Issue 描述前调用）。"""
     return " ".join(str(raw or "").split())[:DEDUP_NOTE_MAX_CHARS]
 
 def sanitize_dedup_confirmed_by(raw) -> str:
-    """dedup_confirmed_by 压平 + 限长（确认人身份字段，非自由文本）。"""
     return " ".join(str(raw or "").split())[:DEDUP_CONFIRMED_BY_MAX_CHARS]
 
 def dedup_auto_merge_allowed(dedup_level, dedup_confirmed: bool = False) -> bool:
-    """并入挂靠门禁：exact 允许；未分类（空）保持既有行为允许；疑似/未知需 owner 确认。"""
     level = normalize_dedup_level(dedup_level)
     if level in ("", DEDUP_LEVEL_NOT, DEDUP_LEVEL_EXACT):
         return True
     return bool(dedup_confirmed)
 
 def parse_findings(agent_output: str) -> dict:
-    """从 agent 产出中解析问题列表。
-
-    返回: {"summary": str, "findings": list, "parse_error": str}
-    解析失败时 findings 为空列表。
-    """
-    # 修复 ACP 流式输出在标记头中插入的换行符（如 autop\nilot → autopilot）
     _text = _heal_findings_marker(agent_output or "")
 
     # 宽松匹配：允许 autopilot 和 -findings 之间有换行/空格，标记头后换行或同行均接受
@@ -477,19 +387,16 @@ def parse_findings(agent_output: str) -> dict:
             raw = _fix_json_newlines(raw)
             raw = _ensure_closed(raw)
         except ImportError:
-            pass  # hermes_acp 不可用时回退原有容错
         # 剥离 JSON 尾部残余（流式 chunk 可能在 --> 前留下 - 或 -- 残片，
-        # _ensure_closed 不处理非括号垃圾 → json.loads 报 Extra data）
+            pass
         raw = _strip_trailing_garbage(raw)
         data = json.loads(raw)
-        # 修复流式输出在 JSON key 中插入的换行符（如 "description\n" → "description"）
         data = {k.replace('\n', '') if isinstance(k, str) else k: v for k, v in data.items()}
         findings = data.get("findings", [])
         valid = []
         for f in findings:
             if not isinstance(f, dict):
                 continue
-            # 同上，修复 finding 对象 key 中的换行符
             f = {k.replace('\n', '') if isinstance(k, str) else k: v for k, v in f.items()}
             if not f.get("id") or not f.get("title") or not f.get("description"):
                 continue
@@ -511,7 +418,6 @@ def parse_findings(agent_output: str) -> dict:
         return {"summary": "", "findings": [], "parse_error": str(e)}
 
 def _build_autopilot_prompt(task: dict, repo_key: str, repository: str) -> str:
-    """构建定时任务的 prompt。不依赖 issue/scene/pipeline 上下文。"""
     parts = []
     parts.append("## 定时任务\n")
     parts.append(f"任务名称: {task['name']}\n")
@@ -519,7 +425,6 @@ def _build_autopilot_prompt(task: dict, repo_key: str, repository: str) -> str:
     parts.append(f"任务指令:\n{_payload_guard.INSTRUCTION_BEGIN}\n{task.get('instruction', '')}\n"
                  f"{_payload_guard.INSTRUCTION_END}\n")
 
-    # skill 注入（可选）
     skill_name = task.get("skill_name", "")
     if skill_name:
         parts.append(f"\n## Skill: {skill_name}\n")
@@ -530,7 +435,6 @@ def _build_autopilot_prompt(task: dict, repo_key: str, repository: str) -> str:
         parts.append("若技能目录为空或文件缺失（降级下发，见 [Skill Materialization Notice]），"
                      "改用 `grape skills detail` 或平台 skills API 取回技能内容，禁止无技能继续执行。\n")
 
-    # 环境变量提示（custom_fields + work_branch）
     env_lines = []
     wb = task.get("work_branch", "")
     if wb:
@@ -578,9 +482,6 @@ def _build_autopilot_prompt(task: dict, repo_key: str, repository: str) -> str:
 # 静态守护用例（test_autopilot_event_seq_namespace.py）继续有效。
 _AUTOPILOT_ISSUE_ID_PREFIX = SYNTHETIC_CARD_PREFIX
 
-# Autopilot 不使用 events 表，但 agent_tasks.event_seq 需要非 0 且不能与真实事件
-# 序号碰撞（历史实现直接传 exec_id，重放/已有 events 的库会命中旧事件状态，
-# 被 executor 误判为 event:failed 而提前 kill）。用高位命名空间隔离。
 _AUTOPILOT_EVENT_SEQ_BASE = AUTOPILOT_EVENT_SEQ_BASE
 
 
@@ -590,15 +491,6 @@ def _autopilot_event_seq(exec_id: int) -> int:
 
 def _resolve_autopilot_account(task: dict, repo_key: str, exec_id: int,
                                repository: str = "") -> str:
-    """Issue #3905：autopilot 任务 $ACCOUNT 解析（任务创建者 → 仓库属主兜底）。
-
-    autopilot 无事件触发人，三级事件回退链（actor → payload.account → issue_creator）
-    对它恒空。此前只取「任务创建者」（autopilot_tasks.created_by）且硬编码
-    ``owner_fallback=False``，created_by=0 的历史任务必然落空 → 生产日 2,762 条
-    ACCOUNT_MISSING。本函数在创建者缺失时**显式为 autopilot 放行**仓库属主回退
-    （人工/事件驱动路径仍禁止，Issue #1819 语义不变），并留结构化审计：
-    ``ACCOUNT_OWNER_FALLBACK``（命中）/ ``ACCOUNT_MISSING``（仍不可得，owner_fallback=true）。
-    """
     from src.domains.runtime.pipeline.account_env import (
         log_account_alert, owner_account_for_repo, task_creator_account)
 
@@ -632,11 +524,6 @@ def _resolve_autopilot_account(task: dict, repo_key: str, exec_id: int,
 
 
 def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
-    """执行单个 autopilot agent（在线程池中运行）。
-
-    不走 _execute_agent_inner / build_devops_agent_prompt / 事件系统。
-    直接构建 prompt → 物化 workdir → 调 stream_devops_agent。
-    """
     from src.kernel.repo_key import from_repo_key, split_owner_repo
     from src.domains.runtime.engine.engine_select import pick_engine, engine_name
     from src.domains.runtime.engine.instances import runtime_instance_name
@@ -645,11 +532,10 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
         _create_direct_task,
     )
 
-    agent_type = _FIXED_AGENT_TYPE  # 固定 'issue'，不再从 task 读取
+    agent_type = _FIXED_AGENT_TYPE
     skill_name = task.get("skill_name", "")
     repository = from_repo_key(repo_key) or repo_key
 
-    # 1. 选引擎
     engine_id = pick_engine(repo_key, agent_type, fallback_runtime_id=0)
     # legacy 模式 / 无场景绑定时，按任务级 engine_runtime_ids 随机选健康引擎。
     # 组织 AI 分析任务通过该路径实现「随机可用运行时」，不依赖场景绑定。
@@ -690,7 +576,6 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
     inst_name = runtime_instance_name(engine_id) or engine_name(engine_id) or ""
     backend = inst_name
 
-    # 判断执行模式：DIRECT（本机）或 REMOTE（远端 worker）/ 广播
     from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT, get_execution_mode
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
     if engine_id:
@@ -701,7 +586,6 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
     _is_broadcast = (_kind == "broadcast")
     _is_direct = (_kind == EXEC_MODE_DIRECT)
 
-    # 2. 工作目录
     ws = get_agent_workdir(repo_key, agent_type, "")
     os.makedirs(ws, exist_ok=True)
 
@@ -717,11 +601,9 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
             log.warning(f"Autopilot exec {exec_id}: no bot token configured for {repo_key} (empty short-circuit)")
         elif _lvl == "user":
             log.warning(f"Autopilot exec {exec_id}: repo {repo_key} is user-level (claim-time injection)")
-        # repo_token 不再赋值传输——恒空进 enqueue（行值退役）
     except Exception as e:
         log.warning(f"Autopilot exec {exec_id}: token config check failed: {e}")
 
-    # 4. 构建 prompt
     prompt = _build_autopilot_prompt(task, repo_key, repository)
 
     # 5. 物化 workdir（project-info + skill 如果有）
@@ -738,7 +620,6 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
         prompt = _materialize_direct_workdir(ws, repo_key, agent_type, skill_name, evt, "",
                                              prompt, engine_name=inst_name or backend or "")
 
-    # 6. 环境变量（定时任务不需要场景/issue相关变量）
     agent_display_name = get_agent_display_name(agent_type)
     from src.kernel.prompt_builder import resolve_task_server_env
     # Issue #1660：REPO_OWNER/REPO_NAME 由 REPO_FULL_NAME 派生（缺失回退 repo_key）。
@@ -811,8 +692,6 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
                                    for n in _prev_raw if n}
                 elif isinstance(_prev_raw, dict):
                     _prev_allow = {str(k): v for k, v in _prev_raw.items() if k}
-                # 新版清单登记 name→value，executor 只取登记值，不再回读 proc_env
-                # 同名键（防止未注入的大写敏感键被清单名顺带带进沙箱，Issue #6146 QA）。
                 _prev_allow.update({str(n): env_extra.get(str(n), "")
                                     for n in _cf_injected if n})
                 env_extra[CUSTOM_ENV_ALLOW_KEY] = json.dumps(
@@ -849,9 +728,7 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
             "skill author filtering will degrade"
         )
 
-    # 7. 分流执行
     if _is_direct:
-        # DIRECT 模式：本机执行
         _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
                                   engine_id, backend, inst_name, ws, prompt,
                                   repo_token, agent_display_name, env_extra, repository,
@@ -863,12 +740,6 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
                                   repo_token, agent_display_name, env_extra, repository, evt)
 
 def _persist_execution_agent_task_id(exec_id: int, task_id) -> None:
-    """Issue #5456：回写 autopilot_executions.agent_task_id（direct/remote 同口径）。
-
-    agent_task_id 是字段级审计反查任务侧 custom_fields 的唯一权威关联；direct 模式
-    历史只在 enqueue 后就绪，直发从未回写 → 已配置且已注入字段被误报未配置。
-    回写失败只告警，不影响派发主流程（历史空值行另有受约束兜底）。
-    """
     try:
         with _rt_cursor_for("runtime", write=True) as _c:
             _c.execute(
@@ -882,10 +753,8 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
                               engine_id, backend, inst_name, ws, prompt,
                               repo_token, agent_display_name, env_extra, repository,
                               evt=None):
-    """DIRECT 模式：本机 stream_devops_agent 执行。"""
     from src.domains.runtime.pipeline.event_pipeline import _create_direct_task
 
-    # Issue #3201：接管 active 期间不建 task、不起 agent（执行记录置 skipped）。
     if _skip_autopilot_for_takeover(repo_key, task, exec_id):
         return
 
@@ -1007,15 +876,12 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
         final_text = f"执行异常: {e}"
         exit_code = 1
 
-    # Issue #2225：direct 自动化任务结束清理自身暂存目录。
     try:
         from src.domains.runtime.engine.session_tmpdir import cleanup_session_tmpdir
         cleanup_session_tmpdir(env_extra)
     except Exception as _tmp_e:
         log.warning(f"Autopilot exec {exec_id}: session tmpdir cleanup failed: {_tmp_e}")
-    # 更新 agent_tasks 状态（用 task_id 精确更新）
     _finalize_autopilot_task(task_id, exec_id, exit_code, final_text)
-    # 用量落台账：放在任务终态之后（引擎已退出、账本已落盘），失败只打日志
     try:
         _mu.finish(session_id="")
     except Exception as _ue:
@@ -1024,14 +890,12 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
 def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
                               engine_id, backend, inst_name, ws, prompt,
                               repo_token, agent_display_name, env_extra, repository, evt):
-    """REMOTE / 广播模式：入队让远端 worker 认领执行。"""
     from src.domains.runtime.engine.service import enqueue_task
     from src.domains.runtime.engine.engine_select import POOL_SOURCE_DIRECTED as _PS_DIRECTED
     from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir as _gaw
     from src.api.session_store import get_or_create_agent_session, get_or_create_issue_session
     from src.kernel.prompt_builder import _resolve_server_url
 
-    # 获取会话
     session = get_or_create_agent_session(repo_key, agent_type, backend or "")
     agent_session_id = session.get("id", "")
     if not agent_session_id:
@@ -1060,7 +924,6 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
         except Exception as _ce:
             log.warning(f"Autopilot exec {exec_id}: clear synthetic session pointer failed: {_ce}")
 
-    # 广播模式设 pool_tag
     _pool_tag = agent_type if engine_id == 0 else ""
 
     # 任务级引擎限定：uid 模式（engine_runtime_uids 非空）优先 → uid 池路径；
@@ -1097,8 +960,6 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
                          f"engines={_pool_engine_ids} pool_explicit=1")
             else:
                 _code, _msg = _binding_failure_code(_probe)
-                # 单条结构化行由 `_handle_environmental_failure` 在收口段输出（含指纹），
-                # 此处不再另发 WARNING/ERROR，避免「ERROR 无因 + WARNING 有因」割裂。
                 _update_execution_result(exec_id, "failed", error=_msg, error_code=_code)
                 return
 
@@ -1110,7 +971,7 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
     _skill_id = 0
     if skill_name:
         try:
-            from src.domains.mgmt.public import resolve_skill_id  # 跨域走 owner public
+            from src.domains.mgmt.public import resolve_skill_id
             _skill_id = resolve_skill_id(skill_name, repo_key=repo_key,
                                          user_id=task.get("created_by") or 0,
                                          allow_user=False)
@@ -1133,8 +994,8 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
             runtime_session_id="",
             event_type="autopilot_event",
             account=repository,
-            user_id=task.get("created_by") or 0,  # Issue #432: 写任务创建者，user scope 引擎才能认领（原硬编码 0 导致个人级引擎绑定的自动化任务永久 queued）
-            repo_gitcode_token="",  # D101: 行值退役恒空，claim 现取（W5）
+            user_id=task.get("created_by") or 0,
+            repo_gitcode_token="",
             user_gitcode_token="",
             env_extra=env_extra,
             event_seq=_autopilot_event_seq(exec_id),
@@ -1192,15 +1053,6 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
         _update_execution_result(exec_id, _status, error=f"入队异常: {e}", error_code=_code)
 
 def _coerce_exit_code(exit_code) -> tuple[int, str]:
-    """归一化 exec 的 exit_code：None/非法值 → ``(-1, 注记)``。
-
-    Issue #3897 QA R1：上游 done 事件的 exit_code 可能为 None（`CommandResult.exit_code`
-    初值，见 src/domains/runtime/agents/executor.py:2632），也可能被序列化成字符串。
-    原先 `int(exit_code)` 直接抛 TypeError，从 `_finalize_autopilot_task` 无 try 包裹的
-    收尾路径逃逸 → exec 行停留 running，结果/订阅/用量收尾全被跳过。
-    返回 ``(code, note)``：note 非空表示「退出码未上报/不可解析」，让 cause 可区分
-    「agent 明确返回 -1」与「根本没拿到退出码」。
-    """
     if exit_code is None:
         return _AUTOPILOT_EXIT_CODE_UNKNOWN, "exit_code unavailable: executor reported None"
     try:
@@ -1211,17 +1063,6 @@ def _coerce_exit_code(exit_code) -> tuple[int, str]:
 
 
 def _autopilot_failure_cause(exit_code, final_text: str, note: str = "") -> str:
-    """失败 exec 的结构化 cause（恒非空）：`exit_code=<n>; output=<agent 输出尾行>`。
-
-    Issue #3897（生产 Loki：`Autopilot: task 83 exec <id> failed after 0 retries`）：
-    此前 `_finalize_autopilot_task` 失败时只写 status、`error` 留空，调度收口日志回落到
-    字面量 `failed after N retries` —— 既没有失败原因，也不解释为什么 max_retry=0
-    一次都不重试。本函数保证「失败必有 cause」：输出为空时也给出可辨识的空输出标记，
-    让日志能直接区分「agent 报错」与「agent 什么都没产出」。
-
-    ``note`` 由调用方传入已归一化的注记（如 None → -1）；直接传入原始值也可——
-    内部同样走 `_coerce_exit_code`，绝不因 None/非数字退出码抛异常。
-    """
     _lines = [ln.strip() for ln in str(final_text or "").splitlines() if ln.strip()]
     tail = _lines[-1] if _lines else ""
     if not tail:
@@ -1237,11 +1078,6 @@ def _autopilot_failure_cause(exit_code, final_text: str, note: str = "") -> str:
 
 
 def _retry_skip_reason(max_retry: int, attempt: int, error_code: str) -> str:
-    """解释「为什么 0 重试」（Issue #3897）：环境性失败 / 任务配置 / 已达上限。
-
-    收口日志用该字段替代原来的裸 `failed after {max_retry} retries` —— 后者在
-    max_retry=0 时是一句同义反复，读日志的人无法判断「配置就是 0」还是「代码没重试」。
-    """
     if error_code in _ENV_FAILURE_CODES:
         return (f"environmental failure error_code={error_code}: retry is pointless "
                 f"(handed to backoff/circuit)")
@@ -1254,17 +1090,7 @@ def _retry_skip_reason(max_retry: int, attempt: int, error_code: str) -> str:
 
 
 def _finalize_autopilot_task(task_id: str, exec_id: int, exit_code, final_text: str):
-    """执行完成后更新 agent_tasks + autopilot_executions + 解析 findings。
-
-    Issue #3897 QA R1：入参 exit_code 允许为 None（done 事件 exit_code 可为 None）。
-    本函数是先落终态再发通知的收尾路径，中途异常会让 exec 永远停留 running，
-    故先归一化（None/非法 → -1 + 注记），再走原有逻辑。
-    """
     exit_code, _code_note = _coerce_exit_code(exit_code)
-    # 更新 agent_tasks 状态（用 task_id 精确更新）
-    # L1（2026-10-17）：改为统一终态入口 update_task_status，其内部完成
-    #   release_busy_slot（防 busy_slots 泄漏 → 本机引擎误判满载）＋ events 状态同步。
-    # 直接 UPDATE agent_tasks 会绕过统一递减（见 local-engine-busy-slots-zombie-fix-design.md §九）。
     try:
         from src.domains.runtime.engine.service import update_task_status
         update_task_status(
@@ -1273,13 +1099,11 @@ def _finalize_autopilot_task(task_id: str, exec_id: int, exit_code, final_text: 
             exit_code=exit_code,
             result_text=final_text[:5000],
             completed_at=datetime.now(timezone.utc).isoformat(),
-            # Issue #1938：补偿归因——该路径由 scheduler 收尾，非任务自报
             cascade_trigger="sweeper",
         )
     except Exception as e:
         log.warning(f"Autopilot exec {exec_id}: update agent_tasks failed: {e}")
 
-    # 解析 findings
     findings_result = parse_findings(final_text)
 
     # result 只存 summary（不存原始工作日志），解析失败时降级存最后 500 字
@@ -1288,10 +1112,7 @@ def _finalize_autopilot_task(task_id: str, exec_id: int, exit_code, final_text: 
     else:
         _result_summary = final_text[-500:] if final_text else ""
 
-    # 更新 autopilot_executions
     status = "success" if exit_code == 0 else "failed"
-    # Issue #3897：失败必须落 cause（exit_code + agent 输出尾行）。此前失败行 error 恒为空，
-    # 调度收口只能打 `failed after N retries`，生产 task 83 每分钟一条、无法自诊断。
     _ev_error = ("" if status == "success"
                  else _autopilot_failure_cause(exit_code, final_text, _code_note))
     if status == "success":
@@ -1308,7 +1129,6 @@ def _finalize_autopilot_task(task_id: str, exec_id: int, exit_code, final_text: 
             _evd = {"checked": False}
         if _evd.get("checked") and not _evd.get("passed"):
             status = "failed"
-            # Issue #3897：证据失败也是失败，cause 同时带证据原因与 agent 输出尾行。
             _ev_error = (f"deploy_evidence: {_evd.get('reason', '部署证据校验未通过')}; "
                          f"{_autopilot_failure_cause(exit_code, final_text, _code_note)}")
             log.info(f"Autopilot exec {exec_id}: deploy evidence failed -> {status} ({_evd.get('reason')})")
@@ -1319,8 +1139,6 @@ def _finalize_autopilot_task(task_id: str, exec_id: int, exit_code, final_text: 
 
     log.info(f"Autopilot exec {exec_id}: completed status={status} findings={len(findings_result['findings'])}")
 
-    # 飞书订阅通知（autopilot-feishu-subscription-design.md §4.4）：终态挂载点①（worker 回调收尾）
-    # 与 _poll_dispatched_completion 挂载点②以 notified 列互斥，先到者发
     _notify_subscribers(_exec_task_id(exec_id), exec_id, status,
                         _result_summary, findings_result)
 
@@ -1333,7 +1151,6 @@ _RESULT_TITLE = {"ok": "✅ 任务执行完成", "warning": "⚠️ 任务执行
 _SEVERITY_EMOJI = {"high": "🔴", "medium": "🟡", "low": "🟢"}
 
 def _autopilot_result_level(status: str, findings_result: dict) -> str:
-    """终态 → 判级：执行失败/取消直接 error；成功取 findings 的 result 字段（旧数据缺省空）。"""
     if status in ("failed", "cancelled"):
         return "error"
     _r = (findings_result or {}).get("result", "")
@@ -1341,15 +1158,9 @@ def _autopilot_result_level(status: str, findings_result: dict) -> str:
 
 def build_exec_card(task_name: str, repo_key: str, exec_id: int, status: str,
                     result_summary: str, findings_result: dict, web_url: str) -> dict:
-    """构建第一段推送卡（§5.1）。
-
-    纯函数：发卡与（未来的）更新共用同一渲染，输入即 findings_json 同源数据。
-    返回 send_card_to_user 参数组（1.0 参数 + 2.0 完整卡，发送侧择优）。
-    """
     _lvl = _autopilot_result_level(status, findings_result)
     _findings = (findings_result or {}).get("findings", [])
     _summary = (result_summary or "").strip() or (findings_result or {}).get("summary", "")
-    # findings 以列表呈现：每条 severity emoji + 类别 + 标题
     text_parts = []
     if _summary:
         text_parts.append(_summary)
@@ -1370,8 +1181,6 @@ def build_exec_card(task_name: str, repo_key: str, exec_id: int, status: str,
     if web_url:
         actions.append({"tag": "button", "text": {"tag": "plain_text", "content": "查看网页详情 ↗"},
                         "url": web_url})
-    # 卡片 2.0 完整 JSON（2.0 支持 font 灰字；按钮走 behaviors.callback.value，
-    # cmd 同 1.0 解析链）
     body_elements = (
         [{"tag": "div", "text": {"tag": "lark_md", "content": _summary or notify_text[:200]}}]
         + _lark_findings_elements(_findings)
@@ -1379,13 +1188,11 @@ def build_exec_card(task_name: str, repo_key: str, exec_id: int, status: str,
         + [{"tag": "div", "fields": [
             {"is_short": True, "text": {"tag": "lark_md", "content": f"**仓库**\n{repo_key or '-'}"}},
             {"is_short": True, "text": {"tag": "lark_md", "content": f"**产出问题**\n{len(_findings)} 个"}}]}]
-        # 有 findings 时才放「查看问题详情」按钮（空 findings 点进去只看到"无产出"，没意义）
         + ([{"tag": "button", "text": {"tag": "plain_text", "content": "查看问题详情"},
              "type": "primary", "behaviors": [{"type": "callback", "value": {
                  "cmd": "/finding-list", "exec_id": exec_id}}]}] if _findings else [])
         + ([{"tag": "button", "text": {"tag": "plain_text", "content": "网页详情 ↗"},
              "behaviors": [{"type": "open_url", "default_url": web_url}]}] if web_url else [])
-        # 有 findings 时才放引导脚注
         + ([{"tag": "hr"},
             {"tag": "div", "text": {"tag": "lark_md",
                                     "content": "<font color='grey'>点击「查看问题详情」可逐条派发为 Issue</font>"}}]
@@ -1408,7 +1215,6 @@ def build_exec_card(task_name: str, repo_key: str, exec_id: int, status: str,
     }
 
 def _lark_findings_elements(findings: list) -> list:
-    """findings → 2.0 卡片元素列表（div 列表——emoji 分级 + 标题 + 灰字类别）。空列表返回空。"""
     if not findings:
         return []
     lines = ["**产出问题**"]
@@ -1423,7 +1229,6 @@ def _lark_findings_elements(findings: list) -> list:
 
 async def _run_autopilot_notify(ctx, api, user_id: int, open_id: str,
                                 card: dict, task_id: int, exec_id: int):
-    """单订阅者发送（仅静态卡片，不触发 ChatAgent/LLM）。"""
     try:
         if open_id and api and ctx:
             # 优先 2.0 卡（card_v2 字段）；无则回退 1.0 参数组
@@ -1441,7 +1246,6 @@ async def _run_autopilot_notify(ctx, api, user_id: int, open_id: str,
         log.warning(f"[autopilot-notify] task={task_id} exec={exec_id} user={user_id} send failed: {e}")
 
 def _exec_task_id(exec_id: int) -> int:
-    """exec_id → task_id 反查（通知挂载点用）；查不到返回 0（_notify_subscribers 内 JOIN 不到行 → noop）。"""
     try:
         with _rt_cursor_for("runtime") as c:
             row = c.execute("SELECT task_id FROM autopilot_executions WHERE id=?",
@@ -1453,30 +1257,19 @@ def _exec_task_id(exec_id: int) -> int:
 
 def _notify_subscribers(task_id: int, exec_id: int, status: str,
                         result_summary: str, findings_result: dict):
-    """终态通知订阅者（§4.4）。全 try 包裹：任何故障不炸调度循环——通知失败不影响执行结果已落库。
-
-    幂等护栏：autopilot_executions.notified 列，UPDATE ... WHERE notified=0 抢占成功才发
-    （两个终态挂载点先到者发，后到者 noop）。
-    表结构保障：notified/订阅表缺失（迁移失败的极端场景）时 SELECT/UPDATE 抛错 → 记日志跳过，
-    不影响主流程。
-    """
-    try:
         # 抢占通知权（幂等）：失败=已通知或表缺列
+    try:
         with _rt_cursor_for("runtime", write=True) as c:
             cur = c.execute("UPDATE autopilot_executions SET notified=1 WHERE id=? AND notified=0",
                             (exec_id,)).rowcount
         if not cur:
             return
-        # 查订阅者 + 任务信息（JOIN 取 name/repo_key；订阅表缺失时抛错被外层捕获）
-        # mgmt 归属原语：订阅表与任务表同属 mgmt，JOIN 不跨域；SQL 只在归属域留一份，
-        # 任意拓扑可用（自有 DSN → mgmt 连接；单库 → 进程主库）。
         from src.domains.mgmt import public as _mgmt_public
         rows = _mgmt_public.autopilot_subscribers_any(task_id)
         if not rows:
             return
         _task_name = rows[0][1] or f"task-{task_id}"
         _repo_key = rows[0][2] or ""
-        # Web 详情页 URL（前端 autopilot 页路由）
         _web_url = ""
         try:
             from src.kernel.prompt_builder import _resolve_server_url
@@ -1497,15 +1290,12 @@ def _notify_subscribers(task_id: int, exec_id: int, status: str,
             try:
                 open_id = _get_feishu_open_id_by_user_id(user_id) or ""
                 ctx = _resolve_user_chat_bot(None, user_id)
-                # 旧 IM 下线 A2 M2：api 不再来自 BotManager，按本人 bot 的 app_id 取共享客户端
                 api = feishu_api(ctx.app_id) if ctx is not None else None
                 _coro = _run_autopilot_notify(ctx, api, user_id, open_id,
                                               card, task_id, exec_id)
                 if _loop is not None:
                     _loop.create_task(_coro)
                 else:
-                    # 无运行中 loop 时 create_task 的 task 永不执行（通知静默丢失）；
-                    # 这条路径常在地线程/同步上下文里被调用，直接跑完再说。
                     asyncio.run(_coro)
             except Exception as e:
                 log.warning(f"[autopilot-notify] task={task_id} exec={exec_id} user={user_id} "
@@ -1515,14 +1305,6 @@ def _notify_subscribers(task_id: int, exec_id: int, status: str,
 
 def _update_execution_result(exec_id: int, status: str, result: str = "",
                              error: str = "", findings_json: str = "", error_code: str = ""):
-    """更新 autopilot_executions 执行结果。
-
-    Issue #3800：`error_code` 记录失败分类（`ENGINE_OFFLINE` / `BINDING_STALE` / 空=普通失败），
-    调度收口据此改走退避/熔断通道。列缺失（迁移未跑的极端场景）时降级为不写该列，
-    保证结果回写本身不因新列而失败。
-    （PR #2075：连接走 cursor_for("runtime", write=True)——mgmt 进程手动触发路径
-    下进程库里没有 autopilot_executions；本地路由由 write=True 自动提交。）
-    """
     def _write(with_code: bool) -> None:
         fields = ["status=?"]
         vals = [status]
@@ -1569,21 +1351,6 @@ def _update_execution_result(exec_id: int, status: str, result: str = "",
 
 def _mark_not_dispatchable(task_id: int, state: str, reason: str,
                            db_state: str = "") -> bool:
-    """把任务标记为「不可派发」（库内状态为跨进程权威），返回**状态是否真的变更**。
-
-    Issue #3733：拦截语义不变，但「拦截」不能再只靠每 tick 一条 WARNING 表达——
-    线上 1 小时 240 条 ≈ 每 15s 一条，而扫描间隔常量是 60s，说明有多个持调度器副本，
-    仅进程内去重会按副本数残留噪音。因此：
-
-    - `db_state` = 本 tick 刚读到的库内状态。已是目标状态 → **不写库**、**不打 WARNING**
-      （只在本进程首次观察到时记一条 INFO，便于排查「谁标的」）；
-    - 否则调 `set_autopilot_dispatch_state_any`，其返回值本身就是「变更行数」：
-      `>0` = 真的从别的状态转进来 → 返回 True，调用方留痕一次；`0` = 并发副本抢先写过；
-    - 进程内 `_NOT_DISPATCHABLE_SEEN` 只在「库内已一致」时省掉 DB 往返，
-      **不阻断**「用户补齐指令后又清空」的重新标记（那条路径 db_state 会变回空串）。
-
-    指令补齐后（库内不再是空指令）本函数不再被调用，状态由 mgmt 路由清空，cron 派发恢复。
-    """
     tid = int(task_id)
     if db_state == state:
         if _NOT_DISPATCHABLE_SEEN.get(tid) != state:
@@ -1606,12 +1373,6 @@ def _mark_not_dispatchable(task_id: int, state: str, reason: str,
 
 
 def _enqueue_failure_code(exc: BaseException) -> str:
-    """入队异常 → 失败分类（Issue #3963）。
-
-    - 结构化异常（`RepoDispatchBusyError.error_code`）优先：显式分类永远可信；
-    - 旧写入方/跨进程序列化丢了属性时，按 service 侧稳定文案指纹回推 busy；
-    - 其它异常返回空串（普通失败，保持原语义）。
-    """
     _code = getattr(exc, "error_code", "") or ""
     if _code:
         return str(_code)
@@ -1621,12 +1382,6 @@ def _enqueue_failure_code(exc: BaseException) -> str:
 
 
 def _classify_env_error(error_code: str, error: str) -> str:
-    """Issue #3827：`error_code` 为空时按稳定指纹回推环境性失败分类。
-
-    仅用于「列缺失/旧写入方没写 error_code」的存量库兜底：显式分类永远优先，
-    普通失败（文案不含环境性指纹）保持原样。指纹是本模块 `_binding_failure_code`
-    自己产出的字面子串（Loki 看板同源），不是随手解析的第三方文案。
-    """
     if error_code:
         return error_code
     _err = error or ""
@@ -1644,11 +1399,6 @@ def _classify_env_error(error_code: str, error: str) -> str:
 
 
 def _read_exec_state(exec_id: int) -> tuple[str, str, str]:
-    """读执行记录终态三元组 (status, error, error_code)；老库缺 error_code 列时回落。
-
-    缺列回落路径不再把分类丢弃（Issue #3827）：`error_code` 缺失时按稳定指纹从
-    `error` 回推 ENGINE_OFFLINE / BINDING_STALE，保证退避/熔断链路不被缺列整条断掉。
-    """
     try:
         with _rt_cursor_for("runtime") as c:
             try:
@@ -1671,10 +1421,6 @@ def _read_exec_state(exec_id: int) -> tuple[str, str, str]:
 
 
 def _get_enabled_tasks() -> list[dict]:
-    """获取所有启用的 autopilot 任务（空指令任务被跳过并标记为「不可派发」）。"""
-    # autopilot_tasks 归 mgmt：走归属域任意拓扑原语（列序与原查询逐字一致，
-    # Issue #3733 的状态三列追加在末尾；Issue #3800 的五列在其前面：r[13..17]，
-    # 故状态三列按 r[18..20] 定位）
     from src.domains.mgmt import public as _mgmt_public
     rows = _mgmt_public.list_enabled_autopilot_tasks_any()
     tasks = []
@@ -1713,7 +1459,6 @@ def _get_enabled_tasks() -> list[dict]:
     return tasks
 
 def _is_cron_due(cron_expr: str, last_run: str) -> bool:
-    """判断 cron 表达式是否在当前时间窗口（最近 60s）内到期。"""
     try:
         from croniter import croniter
         now = _scheduler_now()
@@ -1741,7 +1486,6 @@ def _is_cron_due(cron_expr: str, last_run: str) -> bool:
         return False
 
 def _compute_next_run(cron_expr: str) -> str:
-    """计算 cron 表达式的下次触发时间（本地时区，ISO 格式）。"""
     try:
         from croniter import croniter
         now_local = _scheduler_now()
@@ -1755,7 +1499,6 @@ def _compute_next_run(cron_expr: str) -> str:
 
 
 def _cron_period_seconds(cron_expr: str) -> int:
-    """cron 周期秒数（相邻两次触发差）；解析失败按调度扫描周期兜底。"""
     try:
         from croniter import croniter
         cron = croniter(cron_expr or "", _scheduler_now())
@@ -1770,11 +1513,6 @@ def _cron_period_seconds(cron_expr: str) -> int:
 
 
 def _compute_backoff_next_run(cron_expr: str, consecutive_failures, now=None) -> str:
-    """环境性失败的指数退避：`now + min(base·2^(n-1), 1800s)`。
-
-    base = max(cron 周期, 60s)：60s cron 下退避序列为 60/120/240/480/960 → 封顶 1800s，
-    1 小时内环境性失败最多产生 4 条 exec（Issue #3800 验收），而不是 60 条。
-    """
     _now = now if now is not None else _scheduler_now()
     n = max(int(consecutive_failures or 1), 1)
     base = _cron_period_seconds(cron_expr)
@@ -1783,7 +1521,6 @@ def _compute_backoff_next_run(cron_expr: str, consecutive_failures, now=None) ->
 
 
 def _json_list(raw) -> list:
-    """宽松解析 JSON 数组列（已是 list 则原样返回；非法/空 → 空列表）。"""
     if not raw:
         return []
     if isinstance(raw, (list, tuple)):
@@ -1796,17 +1533,6 @@ def _json_list(raw) -> list:
 
 
 def _probe_task_binding(task: dict, repo_key: str | None = None) -> dict:
-    """任务级引擎绑定探测（Issue #3800 唯一 seam，派发侧与自愈侧共用）。
-
-    返回：
-      - `mode`：`"uid"`（`engine_runtime_uids` 非空，生态优先）/ `"ids"`（legacy）/ `""`（无任务级绑定）
-      - `uids` / `ids`：原绑定值
-      - `members`：`agent_runtimes` 中命中的行（**不看健康**——查无此行才是「悬空绑定」）
-      - `healthy`：`members` 中健康可达者（复用 engine_select._health_ok 单一真尺子）
-      - `engine_ids`：命中的 runtime_id 列表（日志/告警里的 `engine_ids`）
-
-    分叉判据沿用 #1011：uids 非空优先，ids 仅在 uids 为空时回落。
-    """
     out = {"mode": "", "uids": [], "ids": [], "members": [], "healthy": [],
            "engine_ids": [], "tmp_blocked": [], "error": ""}
     if not task:
@@ -1832,41 +1558,26 @@ def _probe_task_binding(task: dict, repo_key: str | None = None) -> dict:
             out["mode"] = "ids"
             out["ids"] = ids
             out["members"] = _engines_by_ids(ids, _repo, load_engine_selection()) or []
-        # Issue #4445：/tmp 已见底的节点不算可派发（独立错误码 TMP_HEADROOM_EXHAUSTED，
-        # 不折进 ENGINE_OFFLINE —— 那会让「/tmp 满了」被读成「节点挂了」）
         _tmp_blocked: list = []
         out["healthy"] = _filter_by_tmp_headroom(
             [m for m in out["members"] if _health_ok(m)], blocked=_tmp_blocked)
         out["tmp_blocked"] = _tmp_blocked
         out["engine_ids"] = [m.get("runtime_id") for m in out["members"]]
-    except Exception as e:  # 探测失败不判死：交回原有「无可用引擎」路径
+    except Exception as e:
         out["error"] = str(e)
         log.warning(f"Autopilot: probe task binding failed: {e}")
     return out
 
 
 def _binding_failure_code(probe: dict) -> tuple[str, str]:
-    """绑定探测结果 → 环境性失败分类 `(error_code, error_msg)`；可派发时返回 `("", "")`。
-
-    - 绑定存在且至少一个健康引擎 → 可派发；
-    - 绑定存在但全不健康 → `ENGINE_OFFLINE`（环境性，重试无意义）；
-    - 绑定 uid/id 在 `agent_runtimes` 中查无此行 → `BINDING_STALE`（需重绑，不是等引擎上线）；
-    - 探测本身失败（DB 异常，`probe["error"]` 非空）→ 返回 `("", "")` 不分类：
-      一次瞬时抖动不该被记成「绑定悬空」并触发重绑告警，交回原有「无可用引擎」路径。
-    """
     if not probe or probe.get("error") or not probe.get("mode") or probe.get("healthy"):
         return ("", "")
     _blocked = [b for b in probe.get("tmp_blocked") or [] if b]
     _members = [m for m in probe.get("members") or [] if m]
-    # QA 第三轮 Optional：「部分引擎真离线 + 部分 /tmp 见底」是混合失败，不能整体记成
-    # 容量不足——真离线节点会被误诊为「/tmp 满了」，且报文丢掉 ENGINE_OFFLINE 指纹
-    # （存量库缺 error_code 列时按指纹回推分类也随之失真）。只有**全部成员**都被
-    # /tmp 拦下才算纯容量不足，混合场景沿用 ENGINE_OFFLINE 并在报文里并列两类原因。
     _blocked_ids = {b[0] for b in _blocked if b}
     _member_ids = {m.get("runtime_id") for m in _members if m}
     _all_tmp_blocked = bool(_member_ids) and _member_ids <= _blocked_ids
     if _members and _blocked and _all_tmp_blocked:
-        # 引擎都健康、只是目标节点 /tmp 见底 → 容量不足，不是「引擎离线」
         _worst = max((float(b[1]) for b in _blocked if len(b) > 1), default=0.0)
         _threshold = max((float(b[2]) for b in _blocked if len(b) > 2), default=0.9)
         _label = probe.get("uids") if probe.get("mode") == "uid" else probe.get("ids")
@@ -1876,8 +1587,6 @@ def _binding_failure_code(probe: dict) -> tuple[str, str]:
                 f"{_TMP_HEADROOM_LOG_FINGERPRINT}")
     if probe.get("members"):
         _is_uid = probe.get("mode") == "uid"
-        # 报文里报「用户绑的是什么」（uids/ids 原值），不是命中的 runtime_id——
-        # 排查者对着任务配置能立刻对上号。
         label = probe.get("uids") if _is_uid else probe.get("ids")
         kind = "uid" if _is_uid else ""
         # 混合失败时并列两类原因：分类锚定 ENGINE_OFFLINE（保住指纹与存量库回推口径），
@@ -1904,7 +1613,6 @@ def _binding_failure_code(probe: dict) -> tuple[str, str]:
 
 
 def _task_binding_label(task: dict) -> str:
-    """任务绑定标签（日志用，零 DB 开销）：uid 优先，回落 legacy ids。"""
     uids = _json_list(task.get("engine_runtime_uids")) if task else []
     if uids:
         return json.dumps([str(u) for u in uids if str(u or "").strip()])
@@ -1913,14 +1621,11 @@ def _task_binding_label(task: dict) -> str:
 
 
 def _backoff_active(task: dict, now=None) -> bool:
-    """退避窗口是否仍然有效（`backoff_until` 未到 → 本 tick 不派发）。"""
     until = _parse_iso_aware(task.get("backoff_until") or "")
     if until is None:
         return False
     return (now if now is not None else _scheduler_now()) < until
 
-# 终态集合：NOT IN 本集合即「非终态/活跃」。#6146 QA：变量名原为 _EXEC_ACTIVE_*
-# 但存的是终态，名实不符易误用，改按实义命名。
 _EXEC_TERMINAL_STATUSES = ("success", "failed", "cancelled", "skipped")
 
 # 库级单飞 MySQL 命名锁（连接级 GET_LOCK）等待上限。并发主控同时到点派发时，
@@ -1939,17 +1644,6 @@ def _single_flight_lock_name(task_id: int) -> str:
 
 def _single_flight_insert(task_id: int, agent_type: str, params_json: str,
                           now_str: str) -> int:
-    """库级单飞插入；返回 execution_id，0 = 已有非终态执行/活跃 agent_task。
-
-    方言：外层 `FROM (SELECT 1 AS _one) AS _rows` 派生表——MySQL 的 WHERE 依附表
-    表达式，`INSERT ... SELECT ... WHERE NOT EXISTS` 无 FROM 会报 1064；派生表带别名
-    在 MySQL/MariaDB/SQLite 上均成立（SQLite 虽容忍无 FROM 的 WHERE，但不作为门禁口径）。
-
-    并发：MySQL 上 NOT EXISTS 是快照读，仅靠它无法阻止双主控同时插入。先取
-    **连接级命名锁** `GET_LOCK(task_id)`，再在同一连接内「查重+插入」，把两个主控
-    串行化；SQLite 由调度协程与 db_lock 串行，无需命名锁。锁/连接都是池外专用，
-    finally 必释放并真关，避免会话残留持锁。
-    """
     _synthetic_issue = f"{_AUTOPILOT_ISSUE_ID_PREFIX}{task_id}"
     _guard_sql = (
         "INSERT INTO autopilot_executions "
@@ -2026,23 +1720,11 @@ def _single_flight_insert(task_id: int, agent_type: str, params_json: str,
 
 def _create_execution(task_id: int, agent_type: str, params_json: str = "",
                       *, single_flight: bool = False) -> int:
-    """创建执行记录，返回 execution_id。params_json 记录本次一次性触发参数。
-
-    Issue #3763：缺表属拓扑/迁移缺陷，必须 fail-fast（AutopilotSchemaError，含表名与
-    期望域），并 `from` 保留原始异常；不得以普通运行期异常被 _execute_task 外层吞掉。
-
-    Issue #6146：``single_flight=True`` 时在**入库语句内**按同一 autopilot task_id
-    做库级单飞——存在非终态 execution（或同任务仍有活跃 agent_task）则不插入、返回 0。
-    进程内 ``_RUNNING_TASKS`` 在多主控/重启窗口失效；MySQL 侧再叠加连接级命名锁
-    （见 `_single_flight_insert`）保证跨进程并行安全。
-    """
     now_str = datetime.now().astimezone().isoformat()
     _assert_autopilot_executions_table()
     try:
         if single_flight:
             return _single_flight_insert(task_id, agent_type, params_json, now_str)
-        # 写路径走 runtime 域游标（#2075）：三库拓扑取 runtime 自有 DSN（autocommit）；
-        # 本地路由由 write=True 自动提交，禁止再显式 db.commit()。
         with _rt_cursor_for("runtime", write=True) as c:
             c.execute(
                 "INSERT INTO autopilot_executions "
@@ -2061,11 +1743,9 @@ def _create_execution(task_id: int, agent_type: str, params_json: str = "",
 
 def _update_execution(exec_id: int, status: str, result: str = "", error: str = "",
                       retry_count: Optional[int] = None):
-    """更新执行记录状态（兼容旧调用，内部转 _update_execution_result）。"""
     _update_execution_result(exec_id, status, result=result, error=error)
 
 def _update_task_run_info(task_id: int, next_run: str):
-    """更新任务最近运行时间和下次预计运行时间。"""
     now_str = _scheduler_now().isoformat()
     # P3-5d：autopilot_tasks 是 mgmt 基表；runtime 进程写入走 mgmt lib + 幂等意图
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_ri
@@ -2088,7 +1768,6 @@ def _update_task_run_info(task_id: int, next_run: str):
     _mgmt_public.set_autopilot_run_info_any(task_id, now_str, next_run)
 
 def _parse_iso_aware(value):
-    """解析 ISO 时间串为 aware datetime（无时区按 UTC 补齐），失败返回 None。"""
     if not value:
         return None
     try:
@@ -2103,12 +1782,6 @@ def _parse_iso_aware(value):
 def _write_failure_state(task_id: int, consecutive_failures, last_error_code: str,
                          offline_since: str, backoff_until: str, circuit_paused,
                          updated_at: str) -> None:
-    """写回「运行时间 + 退避/熔断状态」（Issue #3800，跨域写 mgmt 基表）。
-
-    一次 UPDATE 同时落 `last_run_at/next_run_at` 与失败状态，避免两次跨域写出现
-    「状态写了、下次运行时间没写」的半写；通道与 `_update_task_run_info` 一致
-    （mgmt lib 意图优先，归属域任意拓扑原语兜底）。
-    """
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_fs
     _mg_fs = _mgmt_lib_fs(foreign_only=True)
     if _mg_fs is not None and hasattr(_mg_fs, "set_autopilot_failure_state"):
@@ -2137,7 +1810,6 @@ def _write_failure_state(task_id: int, consecutive_failures, last_error_code: st
 
 
 def _clear_failure_state(task_id: int, next_run: str) -> None:
-    """清空退避/熔断状态并推进正常 `next_run_at`（环境性失败已恢复）。"""
     now_str = _scheduler_now().isoformat()
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_cs
     _mg_cs = _mgmt_lib_cs(foreign_only=True)
@@ -2159,12 +1831,6 @@ def _clear_failure_state(task_id: int, next_run: str) -> None:
 
 
 def _offline_duration_pair(error_code: str, offline_seconds: float) -> tuple[str, str]:
-    """离线时长出口口径（Issue #3823）：悬空绑定没有可度量的在线时长。
-
-    `BINDING_STALE` 首派时 `offline_since` 被重置为 now，差值为 0；直接把 `0` 输出
-    会被值守读成「刚掉线」，而绑定可能已悬空数小时。该路径显式输出 unknown/未知，
-    其余错误码仍输出秒数，既有 `offline_seconds=` 数字口径不变。
-    """
     secs = int(offline_seconds)
     if error_code == ERROR_BINDING_STALE and secs <= 0:
         return "unknown", "未知（绑定失效，无在线时长）"
@@ -2174,17 +1840,6 @@ def _offline_duration_pair(error_code: str, offline_seconds: float) -> tuple[str
 def _alert_task_failure(task: dict, exec_id: int, error_code: str, error: str,
                         consecutive_failures: int, circuit_paused: bool,
                         offline_seconds: float = 0.0) -> None:
-    """一次性结构化告警（Issue #3800 / #3823）：ERROR 结构化行 + 订阅者通知。
-
-    只在「跨越门槛的那一刻」被调用（`BINDING_STALE` 首派 / `ENGINE_OFFLINE` 熔断），
-    因此同一 episode 只发一次；卡片侧幂等仍由 `_notify_subscribers` 的
-    `notified=0` 抢占保证（同一 exec 不会重复发送）。
-
-    Issue #3823：告警须同时带 `task id` / `引擎 id` / `离线时长`，值守才能判断引擎
-    已经掉了多久、是否需要人工介入；`offline_seconds` 与主 ERROR 行同源。
-    `BINDING_STALE` 首派没有可度量的在线时长，按 `_offline_duration_pair` 输出
-    「未知（绑定失效，无在线时长）」，不伪报 0s。
-    """
     task_id = task.get("id") or 0
     # 报文里的 engine_ids 一律是「用户绑定了什么」（uid 优先、回落 legacy ids），
     # 与 `_task_binding_label` 同一口径：收到告警的人对着任务配置就能对上号，
@@ -2209,16 +1864,11 @@ def _alert_task_failure(task: dict, exec_id: int, error_code: str, error: str,
                f"离线时长 {_off_text}；{_state}。原因：{error or '无'}。{guidance}")
     try:
         _notify_subscribers(task_id, exec_id, "failed", summary, {})
-    except Exception as e:  # 通知失败不影响状态已落库
+    except Exception as e:
         log.warning(f"[autopilot-alert] task={task_id} exec={exec_id} notify failed: {e}")
 
 
 def _handle_environmental_failure(task: dict, exec_id: int, error_code: str, error: str) -> dict:
-    """环境性失败收口（Issue #3800）：计数 → 退避 → 熔断 → 一次性告警，返回状态快照。
-
-    离线时长取 `offline_since`（落库，进程重启后仍生效）而非引擎 `last_seen_at`：
-    熔断判据是「本任务持续撞同一面墙」而不是「某引擎心跳断了多久」。
-    """
     task_id = task.get("id") or 0
     now = _scheduler_now()
     prev_code = task.get("last_error_code") or ""
@@ -2269,10 +1919,6 @@ def _handle_environmental_failure(task: dict, exec_id: int, error_code: str, err
 
 
 def _try_resume_task(task: dict) -> bool:
-    """熔断自愈（Issue #3800）：绑定引擎恢复健康 / 悬空绑定重新存在 → 解除暂停。
-
-    无任务级绑定的任务（广播池）不参与熔断，直接放行（健康由派发侧判定）。
-    """
     probe = _probe_task_binding(task)
     if probe.get("mode") and not probe.get("healthy"):
         return False
@@ -2293,10 +1939,6 @@ def _try_resume_task(task: dict) -> bool:
 
 
 def _scan_task_once(task: dict, last_run: str) -> str:
-    """单任务单轮派发裁决（scheduler_loop 与假时钟测试共用的同一条判定路径）。
-
-    返回：`dispatch` / `paused`（熔断未解除）/ `backoff`（退避窗口内）/ `not-due`。
-    """
     task_id = task.get("id") or 0
     if task.get("circuit_paused"):
         if not _try_resume_task(task):
@@ -2313,11 +1955,6 @@ def _scan_task_once(task: dict, last_run: str) -> str:
     return "dispatch"
 
 def _payload_scan_state(task: dict) -> tuple[str, str]:
-    """指令载荷静态审查（不写库）。
-
-    返回 ``(state, reason)``：命中高危规则 → blocked_payload；否则空串。
-    ``reason`` 是稳定 code（规则名逗号分隔，不含指令原文），供出参与审计。
-    """
     _instr = task.get("instruction") or ""
     _kinds = _payload_guard.blocked_kinds(_instr)
     if not _kinds:
@@ -2326,11 +1963,6 @@ def _payload_scan_state(task: dict) -> tuple[str, str]:
 
 
 def _payload_dispatch_gate(task: dict) -> dict:
-    """派发前的载荷审查 + 同载荷重复投递熔断（Issue #3818）。
-
-    在建 execution 之前调用：命中任一条件即返回拦截状态，调用方**不得**建 exec。
-    台账故障按 Spec fail-open（不阻断正常派发），但审查命中一律硬拒。
-    """
     _state, _reason = _payload_scan_state(task)
     if _state:
         return {"state": _state, "reason": _reason,
@@ -2349,7 +1981,6 @@ def _payload_dispatch_gate(task: dict) -> dict:
 
 
 def _refuse_payload_task(task: dict, gate: dict) -> None:
-    """拦截派发：写不可派发状态（库内跨进程权威）+ 一次性结构化告警。"""
     task_id = task.get("id") or 0
     _state = gate.get("state") or _MGMT_STATE_BLOCKED_PAYLOAD
     _reason = gate.get("reason") or "payload_rejected"
@@ -2383,7 +2014,6 @@ def _refuse_payload_task(task: dict, gate: dict) -> None:
 _AGENT_TASK_SELECT = "id, status, result_text, exit_code, skill, env_extra, runtime_id"
 
 def _agent_task_view(row):
-    """将 agent_tasks 行（`_AGENT_TASK_SELECT` 列序）映射为 evidence 校验用 dict。"""
     return {
         "status": row[1] or "",
         "result_text": row[2] or "",
@@ -2393,19 +2023,6 @@ def _agent_task_view(row):
     }
 
 def _get_exec_agent_task(c, exec_id, agent_task_id="", started_at="", created_at=""):
-    """按执行记录解析对应 agent_tasks 行（Issue #1546）。
-
-    入参为执行记录的显式字段（调用方按列名取值后传入，避免行内魔数下标契约）：
-    `exec_id`（= events 序列旁路关联键）、`agent_task_id`、`started_at`、`created_at`。
-
-    - `agent_task_id` 非空：按任务主键 `id` 直查（唯一权威关联）；
-    - 为空（历史行）：受约束兜底 `event_seq=? AND event_type='autopilot_event'
-      AND created_at >= exec.started_at`（started_at 空则用 created_at，aware
-      比较；started_at/created_at 为空或解析失败均视为不匹配）；
-    - 两路皆无 → 返回 None（调用方跳过，禁止退回裸 event_seq）。
-
-    返回列序：id, status, result_text, exit_code, skill, env_extra, runtime_id。
-    """
     _atid = str(agent_task_id or "").strip()
     if _atid:
         try:
@@ -2440,13 +2057,6 @@ def _get_exec_agent_task(c, exec_id, agent_task_id="", started_at="", created_at
 def _classify_poll_timeout(c, exec_id: int, task_id, status: str,
                            started_at: str, created_at: str,
                            timeout: int) -> dict:
-    """Issue #6146：轮询超时三类归因 + 文案（排队秒数/候选引擎数/静默秒数）。
-
-    返回 ``{error_code, text, runtime_sec, recent_claim}``：
-    - 从未认领（queued/dispatched 或 started_at 空）→ ``queue_wait_timeout``；
-    - 已认领但最后一条有效消息是 tool_use（tool_exec 无返回）→ ``tool_call_hung``；
-    - 其余已跑满 → ``task_runtime_timeout``。
-    """
     import time as _time
     _now = _time.time()
     _started = _parse_iso_aware(started_at)
@@ -2518,17 +2128,6 @@ def _classify_poll_timeout(c, exec_id: int, task_id, status: str,
 
 async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
                                      poll_interval: float = 10.0) -> str:
-    """轮询 dispatched 状态的 exec 等待 worker 完成执行。
-
-    通过 agent_task_id 直连优先、历史空值按 event_type+started_at 兜底解析任务，
-    据其状态推断 autopilot_executions 终态：
-    - agent_tasks status=completed/success → exec success（部署类任务先过 evidence 校验）
-    - agent_tasks status=failed → exec failed
-    - agent_tasks status=timeout_failed → exec failed（带超时说明，不等自身 3600s）
-    - agent_tasks status 仍为 queued/dispatched/running/pending_self_report → 继续等
-      （pending_self_report 为 Issue #537 主控停机中间态，视同 running 等待 worker 自报）
-    - 超时 → exec failed (timeout)
-    """
     import time as _time
     _start = _time.time()
     # PR #2160 复审 Required：记住本轮轮询期间首次观察到的任务执行（started_at）。
@@ -2540,9 +2139,6 @@ async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
     while _time.time() - _start < timeout:
         await asyncio.sleep(poll_interval)
         try:
-            # agent_tasks 同归 runtime：域游标下 exec 行与 agent_tasks 反查同库，
-            # _get_exec_agent_task 复用同一游标（mgmt 进程手动触发时两表都只在
-            # runtime 库——旧代码这里在 mgmt 进程下同样会 1146）。
             with _rt_cursor_for("runtime") as c:
                 _erow = c.execute(
                     "SELECT agent_task_id, started_at, created_at "
@@ -2585,7 +2181,6 @@ async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
                                              error=f"部署证据校验未通过: {_evd.get('reason', '')}")
                     log.info(f"Autopilot poll exec {exec_id}: -> failed (deploy evidence: {_evd.get('reason')})")
                     return "failed"
-                # worker 完成，同步终态到 autopilot_executions
                 findings_result = parse_findings(_result_text)
                 # result 只存 summary（不存原始工作日志），解析失败时降级存最后 500 字
                 if findings_result["summary"]:
@@ -2599,7 +2194,6 @@ async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
                                     _result_summary, findings_result)
                 return "success"
             elif _at_status == "cancelled":
-                # 用户杀死：原样同步 cancelled（不翻译成 failed）
                 _update_execution_result(exec_id, "cancelled",
                                          result=_result_text[:5000],
                                          error="用户手动终止")
@@ -2623,7 +2217,6 @@ async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
                 # worker 已认领并开始执行（pending_self_report = 主控停机等自报），
                 # 同步 autopilot_executions 为 running
                 _update_execution_result(exec_id, "running")
-            # queued/dispatched → 继续等
         except Exception as e:
             log.warning(f"Autopilot poll exec {exec_id}: query failed: {e}")
 
@@ -2690,8 +2283,6 @@ async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
     except Exception as e:
         log.warning(f"Autopilot poll exec {exec_id}: timeout task lookup failed: {e}")
     if _stuck_task_id and not _task_no_progress_gate(_stuck_task_id):
-        # Issue #3741（PR #2160 审查 ③）：本单新增的终止路径必须可整体回滚——
-        # no_progress_enabled=false 时只留 exec failed 诊断，不动仍活跃的任务。
         log.info(f"Autopilot poll exec {exec_id}: no_progress_enabled=false, "
                  f"skip terminating task {_stuck_task_id} (diagnostic only)")
         _stuck_task_id = None
@@ -2716,7 +2307,6 @@ async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
     return "failed"
 
 async def _execute_task(task: dict):
-    """执行单个 autopilot 任务（含重试逻辑）。"""
     task_id = task["id"]
     if not (task.get("instruction") or "").strip():
         # 手动触发也走这里：空指令不可能产出有意义的任务，直接拒绝并落库状态，
@@ -2774,11 +2364,9 @@ async def _execute_task(task: dict):
                 return
             log.info(f"Autopilot: executing task {task_id} ('{task['name']}'), exec_id={exec_id}, attempt={attempt}")
 
-            # 在线程池中执行 agent（不阻塞事件循环）
             loop = asyncio.get_event_loop()
             await loop.run_in_executor(None, _execute_autopilot_agent, task["repo_key"], task, exec_id)
 
-            # 检查执行结果（status/error/error_code 一并取出：error_code 是 #3800 的分类依据）
             exec_status, exec_error, exec_error_code = _read_exec_state(exec_id)
 
             # REMOTE 模式下状态为 "dispatched"，需要轮询等待 worker 完成
@@ -2878,10 +2466,6 @@ async def _execute_task(task: dict):
         _RUNNING_TASKS.discard(task_id)
 
 def _offline_duration_seconds(last_seen_at: str):
-    """引擎已离线秒数；last_seen_at 缺失/解析失败 → None（信息不足，不判死）。
-
-    parse_dt 返回 epoch 秒（float），兼容 datetime 分支。
-    """
     if not last_seen_at:
         return None
     try:
@@ -2910,13 +2494,6 @@ from src.domains.runtime.engine.liveness import (  # noqa: E402
 )
 
 def _pending_self_report_stream_active(cursor, task_id: str) -> bool:
-    """活跃流豁免判据（Issue #1071）：task_messages 最新一条写入距 now < 活跃窗 → True。
-
-    返回 False（回退原判死逻辑，Spec：数据缺失不豁免，宁可误回收不留死任务）：
-    - 该任务在 task_messages 无任何记录（执行流从未产出，无法证明在跑）；
-    - created_at 缺失/无法解析（parse_dt 失败）；
-    - 查询异常（表缺失等）。
-    """
     try:
         row = cursor.execute(
             "SELECT created_at FROM task_messages WHERE task_id=? "
@@ -2936,17 +2513,6 @@ def _pending_self_report_stream_active(cursor, task_id: str) -> bool:
 
 def _task_has_execution_trace(cursor, task_id: str, runtime_session_id: str,
                               issue_session_id: str = "") -> bool:
-    """任务是否真的建立过引擎会话（判「从未执行」的唯一判据）。
-
-    历史实现只看 `agent_tasks.runtime_session_id`，但这一列在 pipeline/ACP 链路上**不写**：
-    实测全库 21375 条任务只有 4575 条非空，issue 类 3325 条只有 228 条非空 —— 于是
-    「有 42 条执行消息、结论齐全」的任务照样被当成「从未建立会话」，走 600s 短窗判死
-    （2026-11-24 issue #5）。判据改为三选一，任一成立即算有执行痕迹：
-
-    1. agent_tasks.runtime_session_id 非空（非 ACP 引擎的常规写法）；
-    2. task_messages 有该任务的任何一条记录（执行流本身，最可靠）；
-    3. issue_agent_session.runtime_session_id 非空（会话指针落在 issue 会话上）。
-    """
     if str(runtime_session_id or "").strip():
         return True
     try:
@@ -2971,15 +2537,6 @@ def _task_has_execution_trace(cursor, task_id: str, runtime_session_id: str,
 
 
 def _parse_pending_since(value: str) -> float | None:
-    """pending_since → epoch 秒。
-
-    历史坑（#588 / #9495）：executor 曾用 gmtime() 写**无时区**的 "YYYY-MM-DDTHH:MM:SS"，
-    而 health.parse_dt 在 MySQL 后端把无时区值按 CST(+08:00) 解释，凭空多 8 小时 →
-    刚置 pending 就被判超时。这里单独解析：
-    - 带偏移/Z：直接按偏移；
-    - 含 "T" 但无偏移：本仓库写入语义是 UTC（executor gmtime）→ 按 UTC；
-    - 空格分隔的旧格式：沿用 parse_dt（MySQL=CST 历史口径 / SQLite=UTC）。
-    """
     s = (value or "").strip()
     if not s:
         return None
@@ -3011,12 +2568,10 @@ from src.domains.runtime.engine.queued_baseline import (  # noqa: E402
 
 
 def _queued_baseline_set_fragment() -> tuple[str, tuple]:  # noqa: F811
-    """Issue #3635：900s 硬窗口计时基线 SET 片段（A8 单一来源，见 queued_baseline.py）。"""
     return _qbs_set_fragment()
 
 
 def _has_no_session_redispatch(errs: list) -> bool:
-    """是否已经历过「无会话自动重派」（同 task 只允许一次）。"""
     for e in errs:
         if isinstance(e, dict) and e.get("error_code") == NO_SESSION_REDISPATCH_CODE:
             return True
@@ -3026,20 +2581,6 @@ def _has_no_session_redispatch(errs: list) -> bool:
 def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
                                 pool_type: str, agent_type: str, errs: list,
                                 original_reason: str) -> bool:
-    """Issue #3635：600s 无会话原地重派一次（原子、可审计）。
-
-    把 pending_self_report 任务复位回 queued：清 started_at/pending_since、归零 runtime_id、
-    复位 stream/self_report/exit_code/result，回填 pool_tag/pool_agent_type 防永久 queued
-    （对齐 _requeue_no_progress 的重派复位惯例），并把审计条目写入 errors：
-    ``redispatch_attempt=1`` + 原判死原因 + 重派目标。归还 busy slot、事件回 pending。
-
-    关键点（PR #2353 复审）：
-    - 计数只增 ``no_session_redispatch_count`` 专用列，**不碰通用 attempts**——后者会被
-      dispatched/running 回收与 _do_requeue 无关自增，复用会把自动重派误抑制；
-    - 清空 ``pool_engine_ids`` / ``pool_engine_uids``（pool_engine_source 标 degraded），
-      降级为广播——否则池绑定任务重派后仍只能由原（故障）引擎认领。
-    返回 True = 本次成功重派；False = 并发下已被其它路径处理（不覆盖终态）。
-    """
     from src.domains.runtime.engine.transient_retry import TASK_ERROR_SLOTS
     _now = datetime.now(timezone.utc).isoformat()
     _tag = (pool_tag or agent_type or "").strip()
@@ -3112,19 +2653,6 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
 
 
 def _sweep_pending_self_report_timeouts() -> int:
-    """pending_self_report 超时兜底（Issue #537 P0-1）：worker 未在阈值内自报 → timeout_failed。
-
-    主控停机时 REMOTE 任务被置 pending_self_report；正常路径是 worker 继续执行并
-    complete_task/fail_task 自报。若 worker 失联/永远不自报，超过
-    PENDING_SELF_REPORT_TIMEOUT_SECONDS（默认 90min，Issue #1071 放宽）→ 判
-    timeout_failed（带说明的终态，区别于 plain failed），并同步 events=failed +
-    autopilot_executions=failed。
-
-    Issue #1071 活跃流豁免：部署类长任务（打包+生产部署约 40-50 分钟）按设计在执行中
-    重启主控，重启瞬间 pending_since 重置；判死前先查 task_messages 最新一条写入时间，
-    距 now < 600s 说明 worker 仍在执行（执行流持续产出），跳过本轮判死、下轮再评估；
-    无消息/解析失败回退原判死逻辑（数据缺失不豁免）。
-    """
     from src.domains.runtime.engine.service import update_task_status
     from src.api.event_store import update_event_complete
     _cutoff_ts = datetime.now(timezone.utc).timestamp() - PENDING_SELF_REPORT_TIMEOUT_SECONDS
@@ -3184,10 +2712,7 @@ def _sweep_pending_self_report_timeouts() -> int:
                     _ts = None
                 if not _ts:
                     continue
-                # 「是否真的跑过」看执行痕迹（消息/会话指针），不看单列 runtime_session_id
                 _has_session = _task_has_execution_trace(c, _r[0], _r[4], _r[6])
-                # 活跃流豁免（Issue #1071）：执行流 <600s 内仍在写入 → 任务在跑，
-                # 跳过判死等下轮（同一事务内查询，不加额外锁、每候选一条主键查询开销小）。
                 if _pending_self_report_stream_active(c, _r[0]):
                     continue
                 # 执行流已正常收尾（最后一条是 end_turn）→ agent 干完了，只是那次自报
@@ -3216,9 +2741,6 @@ def _sweep_pending_self_report_timeouts() -> int:
                     _redispatch_count = int(_r[11] or 0)
                 except (TypeError, ValueError):
                     _redispatch_count = 0
-                # 专用计数（只数 no_session_redispatch_count + errors 标记），不复用全局
-                # attempts——attempts 会被 dispatched/running 回收与 _do_requeue 无关自增，
-                # 用它当闸门会让「无会话」任务永远拿不到 AC3 的自动重派机会。
                 _already_redispatched = (
                     _has_no_session_redispatch(_errs)
                     or _redispatch_count >= NO_SESSION_REDISPATCH_MAX)
@@ -3243,7 +2765,6 @@ def _sweep_pending_self_report_timeouts() -> int:
                     _full_window_expired.add(_r[0])
                 if not _has_session and _already_redispatched:
                     _second_strike.add(_r[0])
-                # 下游按 4 元组解包；把「无会话」标记塞进第 4 位之外的 map
                 _pending_rows.append((_r[0], _r[1], _r[2], _r[3], _has_session))
             rows = _pending_rows
         # 先按「执行流正常收尾」收敛：这些任务不需要等自报，直接 completed
@@ -3342,12 +2863,6 @@ _SKILL_FALLBACK_MARKER = ".grape_skill_fallback.json"
 
 
 def _read_skill_fallback(skill_root: str, skill_name: str) -> str:
-    """读取「已声明 fallback」标记（Issue #5161 QA R2 低项）。
-
-    物化声明 fallback 后把映射原子写入 `.skills/.grape_skill_fallback.json`，
-    下次预检即使任务行不带 fallback 信息，也不会把已达成的 fallback 工位判成
-    未就绪而每轮重复物化。
-    """
     if not skill_root or not skill_name:
         return ""
     try:
@@ -3363,7 +2878,6 @@ def _read_skill_fallback(skill_root: str, skill_name: str) -> str:
 
 
 def _write_skill_fallback(skill_root: str, skill_name: str, fallback_name: str) -> None:
-    """原子登记本次物化声明的 fallback 技能名（bound → fallback）。"""
     if not (skill_root and skill_name and fallback_name):
         return
     try:
@@ -3389,15 +2903,6 @@ def _write_skill_fallback(skill_root: str, skill_name: str, fallback_name: str) 
 
 def _skill_materialized_ready(skill_root: str, skill_name: str,
                               fallback_name: str = "") -> bool:
-    """技能是否已物化就绪（就绪即跳过，防重复物化/双重覆盖）。
-
-    Issue #5161（QA 复审 S1）：只接受**绑定技能名**或**本次物化声明的替身技能名**
-    （`materialize_skill_with_fallback` 返回的 `skill_name`，如按 agent_type 回退的
-    官方检查器）。绝不能以「`.skills/` 下任意子目录含 SKILL.md」兜底——否则绑定技能
-    实际缺失、目录里只剩异名/stale 技能时会被误判就绪而跳过物化，重排实例继续降级。
-    Issue #5161（QA R2）：任务行不携带 fallback 时，从工位标记读取上次声明的 fallback，
-    避免对 fallback 工位每轮重物化。
-    """
     if not (skill_name or "").strip():
         return True
     if not os.path.isdir(skill_root):
@@ -3413,12 +2918,6 @@ def _skill_materialized_ready(skill_root: str, skill_name: str,
 def _assert_requeue_workspace_ready(ws: str, *, is_git: bool, skill_root: str,
                                     skill_name: str, base: str = "",
                                     skill_fallback: str = "") -> list:
-    """重排拉起前的「工作区/技能就绪」目录存在性断言（Issue #5161）。
-
-    返回缺失项列表（空 = 就绪）。AGENTS.md 只在该仓库 HEAD 存在 AGENTS.md 时才要求
-    工作区里也必须存在——避免对没有该文件的仓库误报。生产共享基线是 bare 仓，
-    ``base/AGENTS.md`` 文件不存在，必须判对象库 ``HEAD:AGENTS.md``（QA R2）。
-    """
     missing = []
     if not os.path.isdir(ws or ""):
         missing.append("cwd")
@@ -3440,7 +2939,6 @@ def _assert_requeue_workspace_ready(ws: str, *, is_git: bool, skill_root: str,
 
 
 def _requeue_task_token(repo_key: str, task_id: str) -> str:
-    """重排预检取建树凭据（失败返回空，由建树/凭据归因兜底）。"""
     try:
         from src.domains.mgmt.public import task_token
         return task_token({"repo_key": repo_key, "id": task_id}) or ""
@@ -3453,33 +2951,11 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
                                  issue_id: str, skill: str = "", skill_id: int = 0,
                                  skill_files: str = "", cwd: str = "",
                                  env_extra: str = "", exec_mode: str = "") -> dict:
-    """Issue #5161：重排拉起执行实例前重建工作区（cwd/AGENTS.md）并重新物化绑定技能。
-
-    复用既有入口（不另起一套）：
-    - 工作区/AGENTS.md ← `repogit.ensure_issue_worktree`（与 direct/worker 同源建树，
-      检出即包含仓库 AGENTS.md）；
-    - `.skills` ← `event_pipeline._materialize_direct_workdir`（与 direct 端同源物化）。
-
-    语义：
-    - **就绪即跳过**：cwd/.git/.skills 均就绪时不重复建树/物化（防双重覆盖）；
-    - **不破坏活工位**：工作区已存在时只补 `.skills`，不 rebuild worktree（旧执行仍可能
-      在使用该目录，避免重建清空现场）；
-    - **远端执行不在调度宿主重建**（QA R2）：部署未共享卷，worker 用 `_remap_cwd`
-      映射到各自 home；对 `exec_mode=queue_remote` 直接返回 deferred，由 worker
-      `_execute_task_impl` 在 claim 侧建树/物化并补 AGENTS.md（同源 helper），
-      避免在调度宿主准备一个远端 claim 根本用不到的工位；
-    - **共享基线缺失时延期**：无法在不拉网的前提下重建时返回 deferred，交给执行期
-      （worker/direct）照常建树，预检不阻塞调度；
-    - **失败显式告警**：返回 not_ready + 结构化诊断，不静默降级。
-
-    Returns: {"status": ready|rebuilt|deferred|skipped|not_ready, "cwd", "detail", "missing"}
-    """
     import json as _json
 
     out = {"status": "skipped", "cwd": cwd or "", "detail": "", "missing": []}
     try:
         from src.domains.runtime.engine import repogit
-        # 远端 claim 的环境准备在执行侧（worker），调度宿主目录不共享（QA R2）。
         if (exec_mode or "").strip() == "queue_remote":
             out.update(status="deferred", cwd=cwd or "",
                        detail="remote runtime: workspace rebuild deferred to claim/execution side")
@@ -3535,18 +3011,14 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
             out["status"] = "ready"
             out["detail"] = "workspace and skill already ready; skip"
             return out
-        # 共享基线缺失 → 不在调度线程拉网，延期到执行期 rebuild
         if not base or not os.path.isdir(base):
             out["status"] = "deferred"
             out["detail"] = "repo base absent; defer rebuild to execution path"
             return out
-        # 1) 工作区：缺失才重建，已存在的活工位不重建（避免破坏仍可能被旧执行使用的目录）
         _rebuilt = False
         if not (os.path.isdir(ws) and os.path.exists(os.path.join(ws, ".git"))):
             _token = _requeue_task_token(repo_key, task_id)
             _delivery_info: dict = {}
-            # Issue #6038：重建 PR 维度 coding 工位时同样带上被审 PR head，保证
-            # 就绪后 HEAD == PR head.sha（只看 PR_NUMBER 会重建在基线 tip 上）。
             _delivery_ctx = bool(repogit.is_inspector_agent(agent_type)
                                  or agent_type == "coding")
             _wt = repogit.ensure_issue_worktree(
@@ -3572,8 +3044,6 @@ delivery_info=_delivery_info if _delivery_ctx else None,
             except Exception as _me:
                 out.update(status="not_ready", detail=f"cwd mkdir failed: {_me}")
                 return out
-        # 1b) 活工位缺 AGENTS.md：从对象库 HEAD:AGENTS.md 补回（bare 基线没有工作树文件，
-        #     不能按 base/AGENTS.md 判存在，Issue #5161 QA R2）。与执行侧共用 helper。
         _agents = repogit.ensure_agents_md_present(ws, source_dirs=(base,))
         if _agents.get("restored"):
             _rebuilt = True
@@ -3617,7 +3087,6 @@ delivery_info=_delivery_info if _delivery_ctx else None,
             out["skill_materialize_status"] = _mat_status or "unknown"
             if _mat_status == "fallback" and _mat.get("skill_name"):
                 _fallback_name = str(_mat["skill_name"])
-                # 登记 fallback，下一次预检据此判就绪，不再重复物化（QA R2 低项）。
                 _write_skill_fallback(skill_root, skill, _fallback_name)
             elif _mat_status == "degraded":
                 out.update(status="not_ready", missing=[".skills/" + skill],
@@ -3643,7 +3112,6 @@ delivery_info=_delivery_info if _delivery_ctx else None,
             except Exception as _sv_e:
                 log.warning(f"no_progress: requeue preflight skill consistency "
                             f"verify failed task {task_id}: {_sv_e}")
-        # 3) 就绪断言（目录存在性；accept declared fallback name）
         missing = _assert_requeue_workspace_ready(
             ws, is_git=_is_git, skill_root=skill_root, skill_name=skill, base=base,
             skill_fallback=_fallback_name)
@@ -3660,7 +3128,6 @@ delivery_info=_delivery_info if _delivery_ctx else None,
 
 
 def _record_requeue_preflight(task_id: str, result: dict) -> None:
-    """重排预检结果落审计：失败写显式告警 + 结构化诊断（不静默降级）。"""
     _status = (result or {}).get("status") or "skipped"
     if _status not in ("not_ready",):
         if _status in ("rebuilt", "deferred"):
@@ -3688,11 +3155,6 @@ def _record_requeue_preflight(task_id: str, result: dict) -> None:
 
 
 def _peek_requeue_row(task_id, started_at):
-    """Issue #5161：锁内只读快照当前 running 任务行（供锁外预检取任务视图）。
-
-    不写库、不占锁做 IO：预检所需字段先在此读出，随后锁外重建工作区/技能，
-    最后再进入回炉事务做乐观条件更新。
-    """
     with db_lock:
         c = db.cursor()
         row = c.execute(
@@ -3706,11 +3168,6 @@ def _peek_requeue_row(task_id, started_at):
 
 
 def _last_runtime_id_from_errors(errs) -> int:
-    """Issue #4846：从 errors 诊断槽解析「最后执行引擎」（last_runtime_id 键）。
-
-    `_requeue_no_progress` 归零 runtime_id 前把原值写入该键；重派后未被再认领时
-    该值是任务唯一可靠的引擎归属（收口回填与失败指标上报都从这取）。
-    """
     for e in reversed(errs or []):
         if isinstance(e, dict):
             v = e.get("last_runtime_id")
@@ -3724,21 +3181,6 @@ def _last_runtime_id_from_errors(errs) -> int:
 
 
 def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "") -> bool:
-    """Issue #2793：原子回炉一次假死任务（仅当仍是同一 running 执行）。
-
-    对齐 transient_retry._do_requeue 的重派复位惯例（service.py 实测教训）：
-    归零 runtime_id 后必须回填 pool_tag/pool_agent_type，否则池匹配不命中、
-    定向 claim 失配 → 任务永久 queued；同时 attempts+1、复位 stream_ended/
-    self_reported/exit_code/result_text，避免旧执行信号污染新一轮。
-
-    - `started_at=?` 条件更新 = 乐观并发：worker 在此期间已自报终态/已被其它路径
-      回收时 rowcount=0，不覆盖终态（防新旧执行同时写终态）；
-    - 置 started_at=NULL 即「旧执行 superseded」——started_at 是 worker run_token，
-      旧实例迟到上报会被 validate_run_token 判 stale 拒收；
-    - 释放 busy slot、事件同步回 pending，诊断写入 errors（NO_PROGRESS_REQUEUE）。
-    - Issue #5161：工作区/技能预检先于置 queued/pending 完成（锁内只读快照 → 锁外
-      建树/物化 → 回炉事务），事件提交后才可被 claim，保证「拉起前」工作区已就绪。
-    """
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, parse_task_errors,
     )
@@ -3863,7 +3305,6 @@ def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "") -
 TERMINAL_EXEC_REVERSE_GRACE_SECONDS = int(
     os.environ.get("TERMINAL_EXEC_REVERSE_GRACE_SECONDS", "60"))
 
-# 仍处于「可继续执行/等待上报」的任务状态——这些状态下才会被终止。
 _STUCK_ACTIVE_STATUSES = ("queued", "dispatched", "running", "pending_self_report")
 
 # Issue #3741（PR #2160 复审 Required）：判定「exec 与任务当前执行是否同一轮」的时间容差。
@@ -3874,20 +3315,6 @@ _ROUND_CLOCK_TOLERANCE_SECONDS = 5.0
 
 
 def _exec_and_task_same_round(exec_started_at, exec_terminal_at, task_started_at) -> bool:
-    """Issue #3741：exec 与其关联任务的「当前执行」是否属于同一轮。
-
-    `agent_task_id` 与 `autopilot_executions` 是 1:N：`_requeue_no_progress` 把同一个 task
-    置 queued/started_at=NULL 后会被重新 claim，旧 exec 的终态不能用来终止新一轮执行。
-    判据（时间区间包含，而非相等——两者时间戳语义不同，见上方常量注释）：
-
-    - `task_started_at` 为空：queued/尚未 claim → 无本轮执行身份，返回 False；
-    - 任务 claim 时刻早于 exec 派发时刻（超出容差）→ 属于更早的执行，返回 False；
-    - 任务 claim 时刻晚于 exec 终态时刻（超出容差）→ 旧 exec 结束后才开始的重新 claim，
-      属于新一轮，返回 False；
-    - 其余（落在 [exec.started_at, exec.terminal_at] 内）→ 同一轮，返回 True。
-
-    时间不可解析时保守返回 False（宁可下一轮再判，也不误杀）。
-    """
     _task = _parse_iso_aware(task_started_at)
     if _task is None:
         return False
@@ -3906,19 +3333,6 @@ def _exec_and_task_same_round(exec_started_at, exec_terminal_at, task_started_at
 def _terminate_stuck_agent_task(task_id, reason: str, *, status: str = "failed",
                                 error_code: str = "", cascade_trigger: str = "sweeper",
                                 cancel_origin: str = "", expected_started_at: str = "") -> bool:
-    """Issue #3741：把仍活跃的 agent_task 收口为终态（failed/cancelled）。
-
-    收敛口径与 `terminate_active_agents` 一致：`update_task_status` 内部负责
-    释放 busy 槽（TASK_TERMINAL_STATUSES + runtime_id>0）、事件级联终态与会话 token 失效；
-    这里只补一条带 error_code 的结构化诊断，让「为什么被终止」在任务详情/exec cause 可查。
-
-    乐观条件（PR #2160 审查 ⑤，与 plan.md「风险与回滚」一致）：
-    - 状态面：只有 queued/dispatched/running/pending_self_report 才动，已终态返回 False，
-      避免覆盖 worker 真实自报结果（终态幂等由 update_task_status 再次兜底）；
-    - 执行面：`started_at` 也必须仍是本次观察到的那个执行——终态写入带上
-      `expect_started_at=?`，重派（复位 started_at）后条件不成立 → 放弃写入并返回 False。
-    REMOTE 任务终止后，worker 侧 sid watchdog 会在 ≤60s 内发现服务端终态并杀掉引擎进程。
-    """
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, parse_task_errors,
     )
@@ -3975,11 +3389,6 @@ def _terminate_stuck_agent_task(task_id, reason: str, *, status: str = "failed",
 
 
 def _fail_exec_for_agent_task(task_id, error: str, error_code: str = "") -> int:
-    """Issue #3741：按 agent_task_id 反查仍在运行/dispatched 的 autopilot exec 并收口 failed。
-
-    无进展收口发生在巡检线程，轮询协程可能还停在 running；把 exec 一并收口，
-    避免 exec 侧再等 3600s 才失败（报告中的「failed 但仍在跑」反向残留）。
-    """
     _tid = str(task_id)
     try:
         with _rt_cursor_for("runtime") as c:
@@ -4002,15 +3411,6 @@ def _fail_exec_for_agent_task(task_id, error: str, error_code: str = "") -> int:
 
 
 def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
-    """Issue #3741：重派上限耗尽后把无进展任务收口为 failed（不再无限留 running）。
-
-    与 `_requeue_no_progress` 共用乐观并发条件（status='running' AND started_at=?），
-    保证只收口「本轮观察到的那个执行」；rowcount=0 表示执行已被 worker 自报/被其它
-    路径收口，直接放弃，不覆盖真实终态。
-
-    收口顺序：先写任务终态（update_task_status 内释放 busy 槽 + 事件级联），再同步
-    autopilot exec——exec 的终态幂等不会阻断任务侧资源释放。
-    """
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, parse_task_errors,
     )
@@ -4105,7 +3505,6 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
 
 
 def _record_no_progress_scan_failure(exc: Exception) -> None:
-    """记录一次扫描失败：指标累加 + 连续计数，达到阈值升级 ERROR（Issue #3772）。"""
     global _NO_PROGRESS_SCAN_FAILURE_STREAK
     _NO_PROGRESS_SCAN_FAILURE_STREAK += 1
     try:
@@ -4121,21 +3520,11 @@ def _record_no_progress_scan_failure(exc: Exception) -> None:
 
 
 def _reset_no_progress_scan_failure_streak() -> None:
-    """扫描成功即清零连续失败计数。"""
     global _NO_PROGRESS_SCAN_FAILURE_STREAK
     _NO_PROGRESS_SCAN_FAILURE_STREAK = 0
 
 
 def _no_progress_repeat_window(threshold, repeat_steps, explicit_window=0) -> float:
-    """Issue #3741：指纹判据的参与窗口（秒）——与 `no_progress_timeout_sec` **解耦**。
-
-    窗口原本直接复用 `no_progress_timeout_sec`（默认 600s）：115s/步的真实空转节奏下
-    窗口内最多只有约 5 条连续命中，`no_progress_repeat_steps=8` 永远达不到 → 主场景
-    （死循环空转）根本没被识别（PR #2160 审查 ①）。
-
-    取值：显式窗口 > 0 → 直接采用；否则 `max(threshold, repeat_steps × 每步预算)`，
-    保证「阈值要判的步数」能被窗口完整覆盖。窗口只决定往回看多远，不改变判据语义。
-    """
     from src.domains.runtime.engine.task_timeout import REPEAT_STEP_BUDGET_SECONDS
     _explicit = float(explicit_window or 0)
     if _explicit > 0:
@@ -4144,13 +3533,6 @@ def _no_progress_repeat_window(threshold, repeat_steps, explicit_window=0) -> fl
 
 
 def _no_progress_termination_enabled(task) -> bool:
-    """Issue #3741：新增终止路径的放行判定（复用 #2793 的 no_progress_enabled 配置链）。
-
-    本单新增两类「终止仍活跃任务」的路径（poll 超时收口、反向残留 sweep），它们都会
-    直接杀任务 + 释放引擎槽位，必须可整体回滚：`no_progress_enabled=false`
-    （任务 env > per_skill > per_repo > 顶层 > 进程 env）→ 只留诊断、不动任务，
-    与 docs/issue-3741/plan.md「风险与回滚」一致。配置读取异常按默认放行。
-    """
     from src.domains.runtime.engine import task_timeout as tt
     try:
         return tt.no_progress_enabled(task or {}, tt.load_timeout_config())
@@ -4159,7 +3541,6 @@ def _no_progress_termination_enabled(task) -> bool:
 
 
 def _task_no_progress_gate(task_id) -> bool:
-    """按任务 id 解析 no_progress 终止门禁（skill/repo_key/env_extra 决定覆盖值）。"""
     task = None
     try:
         # 与同函数内 _get_exec_agent_task 一致走 runtime 游标短查询：本门禁在
@@ -4178,13 +3559,6 @@ def _task_no_progress_gate(task_id) -> bool:
 
 
 def _heartbeat_trustworthy(runtime_id, exec_mode=None) -> bool:
-    """心跳判据是否可信：仅远端（EXEC_MODE_REMOTE）任务采信 ``last_seen_at``。
-
-    Issue #4902 复审：远端引擎失联会降级本机 direct，但 ``agent_tasks.runtime_id``
-    仍指向失联 runtime；若继续采信心跳，健康的本机长任务会被误判 heartbeat_missing
-    回炉/收口。direct/降级路径一律返回 False（心跳按 unknown 处理），只保留
-    task_messages 进展判据。
-    """
     if not runtime_id:
         return False
     try:
@@ -4204,24 +3578,6 @@ def _heartbeat_trustworthy(runtime_id, exec_mode=None) -> bool:
 
 
 def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None, ts=None):
-    """读取任务最近心跳/进展并调用 ``liveness.stall_verdict``（双判据单一来源）。
-
-    Issue #4902 复审：双判据不能只停在定义/单测——生产 no-progress sweeper 每轮
-    用同一份判定。远端任务心跳缺失（runtime.last_seen_at 超窗）或无进展
-    （``classify_progress`` 判 stalled）任一命中即 stalled；direct/降级任务不采信心跳，
-    避免失联 runtime 的陈旧 last_seen_at 误杀健康长任务。
-
-    Issue #5222 收敛：进展侧不再自己取「最后活动时间」，改读
-    ``task_activity.progress_timestamps`` 的四类时间戳并交给
-    ``liveness.stall_verdict`` → ``classify_progress``（reasoning 有界豁免在此生效）。
-
-    窗口口径：心跳窗取 ``liveness.heartbeat_stall_window_seconds()``；进展窗取全局
-    ``liveness.progress_stall_window_seconds()``（LIVENESS_* 配置）。本函数只负责
-    **诊断与 legacy 兼容判定**；判死/重派的权威结论由 sweeper 直接调用
-    ``classify_progress`` 给出（按任务生效的 ``no_progress_timeout_sec``，被
-    ``timeout_policy.stale_window`` 只收紧不放宽），因此这里刻意不接收任务阈值——
-    避免同一失败路径上出现两个从不同来源取值、都可能被误当权威的进展窗口。
-    """
     from src.domains.runtime.engine import liveness
     from src.domains.runtime.engine.task_activity import epoch_of, progress_timestamps
 
@@ -4250,13 +3606,6 @@ def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None, 
 
 
 def _no_progress_reason(repeated, no_activity, stall) -> str:
-    """诊断 reason 与实际触发判据一致（Issue #4902 复审）。
-
-    仅心跳缺失触发时不得误标 no_activity；指纹命中优先 repeated_step，
-    其余取 ``stall_reason`` 的首个判据（heartbeat_missing / no_progress）。
-    Issue #5222：``no_activity`` 的语义是「有效进展判据（classify_progress）判 stalled」，
-    文案保持不变（运维既有告警规则按该字符串匹配）。
-    """
     if repeated:
         return "repeated_step"
     if no_activity:
@@ -4266,35 +3615,6 @@ def _no_progress_reason(repeated, no_activity, stall) -> str:
 
 
 def _sweep_no_progress_tasks(now_epoch=None) -> int:
-    """Issue #2793：running 无新日志/无进展超时自愈巡检。
-
-    判据（Issue #5222 起）：status='running' ∧ started_at 距今 ≥ no_progress_timeout_sec ∧
-    **有效进展**超窗（工具调用/消息产出，见 `task_activity.progress_timestamps`）∧ 无豁免。
-    有效进展判定由 `liveness.classify_progress` 单点给出（与事件侧 sweeper 同一把尺子，
-    与 Issue #4902 的心跳判据组合成 `liveness.stall_verdict`，优先级见该函数文档）：
-
-    - `progress`：窗口内有有效进展 → 不动作；
-    - `reasoning_idle`：只有 reasoning 在输出、无工具调用/无产出，且仍在豁免上限内 →
-      只写一次 `NO_PROGRESS_REASONING_IDLE` 诊断（reasoning 空转可观测，不判死）；
-    - `stalled`：无有效进展且无豁免 → 走下面的重派/收口路径，诊断里带
-      `stall_kind`（stream_silent / reasoning_idle_exhausted / engine_heartbeat_without_progress /
-      no_progress_data）与四类时间戳（见 `liveness.DIAGNOSTIC_FIELD_NAMES`）。
-
-    命中 stalled 后：
-      1. 未达 `no_progress_retries` 上限 → 写 NO_PROGRESS_REQUEUE 诊断并原子回炉一次
-         （按 _do_requeue 惯例复位 runtime_id/attempts/信号字段并回填 pool_tag，
-         先置旧执行 superseded 再排队，防新旧执行同时写终态）；
-      2. 已达上限（含 `no_progress_retries=0`）→ 写 NO_PROGRESS_EXHAUSTED 诊断后由
-         `_finalize_no_progress` **直接收口** failed(reason=no_progress)（不再「交给原
-         失败路径」等 3600s 超时，期间会一直占用独占引擎）；
-      3. `no_progress_enabled=false`（全局/per_skill/per_repo/任务 env）→ 仅写一次
-         NO_PROGRESS_DISABLED 诊断，不重派、不收口（文档承诺的「只留诊断」）。
-    判据为「有效进展超窗」与「连续相同 tool+input 指纹」并列命中即算无进展；指纹判据的
-    参与窗口由 `_no_progress_repeat_window` 与 `no_progress_timeout_sec` 解耦推导。
-    阈值/次数非法值由 task_timeout 配置链静默回退默认，坏配置不拖垮主链路。
-    重派计数存于 errors 槽位，配置上限按 TASK_ERROR_SLOTS 截断，防计数被截断丢失后无限重派。
-    返回本轮成功重派次数。
-    """
     from src.domains.runtime.engine import task_timeout as tt
     from src.domains.runtime.engine import liveness as lv
     from src.domains.runtime.engine.task_activity import (
@@ -4363,7 +3683,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         if _started is None:
             _started = _parse_iso_aware(created_at)
             if _started is None:
-                continue  # started_at 与 created_at 都不可解析，信息不足不判死
+                continue
             _started_missing = True
         silent_sec = now - _started.timestamp()
         if silent_sec < threshold:
@@ -4430,8 +3750,6 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 _stall = _task_stall_verdict(_cursor, tid, _rt_id, now,
                                              exec_mode=_exec_mode, ts=_ts)
                 _progress_age = _stall.get("progress_age")
-                # Issue #5222：「无有效进展」取 classify_progress 的结论，不再用
-                # 「最后活动时间」——reasoning 空转不算进展（有界豁免另有 handling）。
                 no_activity = progress["progress_verdict"] == lv.PROGRESS_VERDICT_STALLED
                 if not no_activity and repeat_steps > 0:
                     repeated = repeated_tool_steps(
@@ -4451,7 +3769,6 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             # 超上限后 verdict 转 stalled 走原重派/收口路径，不会无限推迟判死。
             errs = parse_task_errors(errors)
             if not enabled:
-                # 开关关闭时连 reasoning_idle 诊断也不写，只留一次 DISABLED（Spec-1）。
                 if not any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_DISABLED"
                            for e in errs):
                     try:
@@ -4496,7 +3813,6 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             continue
         errs = parse_task_errors(errors)
         if not enabled:
-            # Spec-1：开关关闭时文档承诺「只留诊断」——写一次即可，避免每轮刷屏。
             if not any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_DISABLED"
                        for e in errs):
                 try:
@@ -4524,9 +3840,6 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                         "threshold": threshold,
                         "requeues": len(prior),
                         "limit": limit,
-                        # PR #2160 复审 Nit：这里只是「准备收口」的意图记录，finalize 可能
-                        # 因执行已被替换而返回 False（见 `_finalize_no_progress` 乐观条件）；
-                        # note 必须中性，不得预先写死「已 finalized」与事实相反。
                         "note": "no-progress requeue limit reached; no further requeue, "
                                 "finalizing as failed(reason=no_progress)",
                         **lv.diagnostic_fields(progress)})
@@ -4607,16 +3920,6 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
 
 
 def _reap_zombie_executions() -> None:
-    """僵尸执行回收：主控重启后 _poll_dispatched_completion 协程被杀，
-    autopilot_executions 卡在 running/dispatched，但 agent_tasks 可能已完成。
-    每轮扫描顺带检查并同步终态（幂等自愈）。
-
-    Issue #537 增强（生产 exec incident case 误报根因修复）：
-    - engine 离线判死加宽限（ZOMBIE_OFFLINE_GRACE_SECONDS，默认 5min）——
-      停双主/重启 master 的短暂离线不误判 failed；last_seen 信息缺失也不判死；
-    - pending_self_report 不判死（等 worker 自报，超时由 _sweep_pending_self_report_timeouts 兜底）；
-    - 收口 success 前对部署类任务做 evidence 校验（版本指纹/健康检查，见 deploy_evidence.py）。
-    """
     try:
         with _rt_cursor_for("runtime") as c:
             c.execute(
@@ -4628,9 +3931,6 @@ def _reap_zombie_executions() -> None:
             stuck = c.fetchall()
         for row in stuck:
             _exec_id, _exec_atid, _exec_started, _exec_created = row
-            # Issue #1546 D1：年轻度保护——派发协程尚未 enqueue 落库时回收器已开跑，
-            # started_at/created_at 距今 < 120s 的执行本轮跳过，避免误判历史同号行。
-            # 时区解析规则同 C1：started_at 空则用 created_at，为空或解析失败均跳过。
             if _exec_started:
                 _ref_ts = _parse_iso_aware(_exec_started)
             else:
@@ -4715,19 +4015,16 @@ def _reap_zombie_executions() -> None:
                             continue
                         _update_execution_result(_exec_id, "failed",
                             error=f"worker 引擎离线 (runtime={_rt_id}) 超过 {_offline_secs:.0f}s，任务无法完成")
-                        # 同步 agent_tasks 判死（任务实际已不可能自报，终态对齐全链路）
                         try:
                             from src.domains.runtime.engine.service import update_task_status
                             update_task_status(_at_id, "failed", exit_code=-1,
                                 errors=json.dumps([f"worker 引擎离线超过 {_offline_secs:.0f}s，任务无法完成"],
                                                   ensure_ascii=False),
-                                # Issue #1938：补偿归因（sweeper 僵尸回收判死）
                                 cascade_trigger="sweeper")
                         except Exception as _tk:
                             log.warning(f"Autopilot zombie recovery: task {_at_id} mark failed failed: {_tk}")
                         log.info(f"Autopilot zombie recovery: exec {_exec_id} -> failed "
                                  f"(agent_task {_at_status}, engine {_rt_id} offline {_offline_secs:.0f}s)")
-                    # 引擎在线 → 活任务，等下一轮
                 except Exception as _oe:
                     log.warning(f"Autopilot zombie recovery offline-check failed for exec {_exec_id}: {_oe}")
             # pending_self_report → 等待（不判死）；超时由 _sweep_pending_self_report_timeouts 兜底
@@ -4735,29 +4032,8 @@ def _reap_zombie_executions() -> None:
         log.warning(f"Autopilot zombie recovery error: {_ze}")
 
 def _reap_terminal_exec_running_tasks() -> int:
-    """Issue #3741：反向僵尸回收——exec 已终态（failed/cancelled）但 agent_task 仍活跃。
-
-    既有 `_reap_zombie_executions` 只扫 exec 在 running/dispatched 的行，做
-    `agent_tasks → exec` 单向同步；exec 一旦 failed 就退出扫描范围，
-    「exec failed + agent_tasks running」的反向残留无人处理（报告中的空转 36 分钟）。
-
-    判据与保护：
-    - 仅匹配 `agent_task_id` 非空的执行（历史空值行无法权威关联，跳过）；
-    - exec 终态时间距今 ≥ TERMINAL_EXEC_REVERSE_GRACE_SECONDS（默认 60s）才动，
-      避免与正常收口链路（poll/complete 回写）抢；
-    - 任务状态必须仍是 queued/dispatched/running/pending_self_report；
-    - exec 终态语义映射：cancelled → 任务 cancelled（用户终止），failed → 任务 failed；
-    - 整体可回滚：`no_progress_enabled=false`（含 per_skill/per_repo/任务 env）不放行本 sweep。
-
-    返回本轮收口的任务数。
-    """
     try:
         with _rt_cursor_for("runtime") as c:
-            # JOIN 活跃任务做预过滤：避免 LIMIT 被大量正常终态 exec 占满而饿死老残留。
-            # PR #2160 复审 Required：一个 agent_task_id 可对应多条 exec（重派/重新 claim），
-            # 只取该任务**最新**一条 exec——否则旧 exec 的失败会误伤新一轮执行。
-            # queued 且 started_at 为空 = 已回炉但尚未被 claim，不属于任何 exec 的本轮执行，
-            # 从活跃集里排除（等它重新 claim 后由新 exec/巡检负责）。
             rows = c.execute(
                 "SELECT e.id, e.agent_task_id, e.status, e.completed_at, "
                 "e.created_at, e.started_at, t.skill, t.repo_key, t.env_extra, t.runtime_id, "
@@ -4785,8 +4061,6 @@ def _reap_terminal_exec_running_tasks() -> int:
             continue
         if (_now - _ref).total_seconds() < TERMINAL_EXEC_REVERSE_GRACE_SECONDS:
             continue
-        # PR #2160 复审 Required：先确认任务当前执行仍是这条 exec 的那一轮。
-        # queued(未 claim)/重新 claim 的新执行都不匹配 → 旧 exec 的终态不得终止它。
         if not _exec_and_task_same_round(
                 _started or _created, _done or _created or _started, _t_started):
             log.info(f"terminal-exec reverse sweep: task {_atid} is not on the same "
@@ -4838,7 +4112,6 @@ _last_env_extra_reenencrypt_at = 0.0
 
 
 def _env_extra_reenencrypt_due(now: float | None = None) -> bool:
-    """到期判定并登记时间戳（先登记再抢锁：抢锁失败/无锁也不每 tick 重试）。"""
     global _last_env_extra_reenencrypt_at
     ts = time.time() if now is None else now
     if (_last_env_extra_reenencrypt_at
@@ -4849,18 +4122,9 @@ def _env_extra_reenencrypt_due(now: float | None = None) -> bool:
 
 
 async def scheduler_loop():
-    """Autopilot 调度主循环——每 60 秒扫描到期任务。
-
-    P1-D (Issue #357): Distributed lock ensures only one worker runs the
-    scheduler loop when uvicorn uses --workers N (prevents duplicate task dispatch).
-    Issue #3742: 锁 CM 不跳过 body，未拿到锁必须在此消费 `acquired` 跳过本轮扫描，
-    否则每个 worker 都会对同一批到期任务各派发一次。
-    """
     from src.domains.runtime.engine.task_lock import run_with_distributed_lock
     log.info("Autopilot scheduler loop started (60s interval)")
     while True:
-        # Issue #3763：每 tick 先做表存在性自检；缺表 → 显式 ERROR（含表名/期望域）并跳过本轮，
-        # 不再进入派发后被 _create_execution 的 1146 吞成普通 ERROR。
         try:
             await asyncio.to_thread(_assert_autopilot_executions_table)
         except AutopilotSchemaError as _se:
@@ -4879,7 +4143,6 @@ async def scheduler_loop():
                         task_id = task["id"]
                         if task_id in _RUNNING_TASKS:
                             continue
-                        # autopilot_tasks 归 mgmt：last_run 走归属域任意拓扑原语
                         from src.domains.mgmt import public as _mgmt_public
                         row = await asyncio.to_thread(
                             _mgmt_public.autopilot_task_last_run_any, task_id)
@@ -4905,7 +4168,6 @@ async def scheduler_loop():
             await asyncio.to_thread(_reap_zombie_executions)
         except Exception as _ze2:
             log.warning(f"Autopilot zombie recovery error: {_ze2}")
-        # Issue #3741：反向残留——exec 已终态但 agent_task 仍活跃 → 终止任务、释放槽位
         try:
             await asyncio.to_thread(_reap_terminal_exec_running_tasks)
         except Exception as _rte:
@@ -4920,7 +4182,6 @@ async def scheduler_loop():
             await asyncio.to_thread(_sweep_no_progress_tasks)
         except Exception as _np:
             log.warning(f"Autopilot no-progress sweep error: {_np}")
-        # Issue #4444：周期增量重加密 env_extra 存量明文行（不依赖启动迁移）。
         try:
             if _env_extra_reenencrypt_due():
                 async with run_with_distributed_lock("env_extra_reencrypt", ttl=600) as _env_acq:
@@ -4957,7 +4218,6 @@ async def scheduler_loop():
 _scheduler_task: Optional[asyncio.Task] = None
 
 def start_scheduler():
-    """启动 Autopilot 调度器（在 FastAPI lifespan 中调用）。"""
     global _scheduler_task
     if _scheduler_task and not _scheduler_task.done():
         log.info("Autopilot scheduler already running")
@@ -4972,7 +4232,6 @@ def start_scheduler():
     log.info("Autopilot scheduler started")
 
 async def stop_scheduler():
-    """停止 Autopilot 调度器（在 FastAPI lifespan shutdown 中调用）。"""
     global _scheduler_task
     if _scheduler_task:
         _scheduler_task.cancel()
@@ -4984,10 +4243,6 @@ async def stop_scheduler():
         log.info("Autopilot scheduler stopped")
 
 async def trigger_task_now(task_id: int, params: dict | None = None) -> dict:
-    """手动触发任务执行（异步入口）。params 作为本次一次性运行参数注入 prompt。"""
-    # autopilot_tasks 归 mgmt：单行全列走归属域任意拓扑原语。
-    # 原 lib 分支写的是 `c = lib.read_one(...).fetchone()`（元组再取 fetchone → AttributeError，
-    # 且错赋给 c 让 row 未绑定），lib 可用时手动触发恒抛错——本批一并修正。
     from src.domains.mgmt import public as _mgmt_public
     row = _mgmt_public.autopilot_task_row_any(task_id)
     if not row:
@@ -5011,9 +4266,6 @@ async def trigger_task_now(task_id: int, params: dict | None = None) -> dict:
         "dispatch_state": row[18] if len(row) > 18 else "",
     }
     if not (task["instruction"] or "").strip():
-        # Issue #3733：手动触发拒绝必须「有状态、有原因」，而不是每次调用一条 WARNING。
-        # 在建协程之前返回 → 不建 execution、不写 last_run_at（两者都在 _execute_task 里）。
-        # 路由按 result["ok"]=False 转 409，界面直接展示 message。
         if _mark_not_dispatchable(
                 task["id"], _MGMT_STATE_BLOCKED_EMPTY_INSTRUCTION,
                 _MGMT_EMPTY_INSTRUCTION_REASON, task.get("dispatch_state") or ""):
@@ -5023,8 +4275,6 @@ async def trigger_task_now(task_id: int, params: dict | None = None) -> dict:
         return {"ok": False, "message": _MGMT_EMPTY_INSTRUCTION_REASON}
     _scan_state, _scan_reason = _payload_scan_state(task)
     if _scan_state:
-        # Issue #3818：手动触发同一道载荷闸门（只审查、不累计投递次数——计数在
-        # `_execute_task` 内做，避免一次触发算两次）。命中即拒绝，不建 execution。
         _gate = {"state": _scan_state, "reason": _scan_reason,
                  "payload_hash": _payload_guard.payload_hash_prefix(task["instruction"] or ""),
                  "dispatch_count": 0}

@@ -1,14 +1,3 @@
-"""跨域写补偿队列的运维入口（从 src.kernel.cross_write 迁出）。
-
-理由：kernel 不能 import domains（check-arch R1）。原先这段运维 CLI 写在
-kernel 模块的 ``__main__`` 里并 import ``src.domains.runtime.public``，
-把域名依赖带进了内核层。handler 只服务运行域，因此整块放到运行域下。
-
-用法::
-
-    python -m src.domains.runtime.pipeline.xwrite_cli drain
-    python -m src.domains.runtime.pipeline.xwrite_cli stats
-"""
 from __future__ import annotations
 
 import sys

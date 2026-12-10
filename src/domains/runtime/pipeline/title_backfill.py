@@ -1,14 +1,3 @@
-"""Issue #2925：流水线标题兜底（窗口内批量、有界、可收敛）。
-
-分层说明（架构守护 A8 整改）：缓存三件套、窗口收敛编排与写回护栏原先落在
-`src/domains/runtime/routes/pipeline.py`，现下沉到 domains/runtime/pipeline；
-routes 只负责注入 DB 与调用，不再持有编排逻辑。
-
-三层收敛：
-  1. 范围有界：只处理调用方给定的窗口 issue，窗口外不触发外呼；
-  2. 执行有界：token/客户端复用 + 有限并发 + 总 deadline（见 event_pipeline）；
-  3. 状态有界：占位判定单一事实源 + 同口径写回护栏 + 已尝试标记负缓存。
-"""
 import os
 import time
 
@@ -23,14 +12,12 @@ _EVENT_TYPE_NAMES = frozenset({
     "pull_request_opened", "pull_request_updated", "pull_request_merged",
     "note_hook_pr", "vod_signal", "a2a_event", "build_start", "build_failure",
     "deploy_start", "deploy_failure", "deploy_finish",
-    # Issue #329: cross-pipeline handoff event types
     "assignee_changed", "cross_scene_handoff",
 })
 _PLACEHOLDER_PREFIXES = ("A2A:", "A2A (订阅):", "PR 订阅 QA:")
 
 
 def _is_placeholder_title(t: str) -> bool:
-    """标题是否为占位符（空 / 事件类型名 / A2A 等派生标题）。"""
     if not isinstance(t, str):
         t = str(t or "")
     return (not t) or t in _EVENT_TYPE_NAMES or any(
@@ -52,7 +39,6 @@ _TITLE_NEG_CACHE_MAX = 4096
 
 
 def _title_cache_put(cache: dict, key, value) -> None:
-    """写入进程内缓存；超过上限时剔除过期条目，保证有界。"""
     if len(cache) >= _TITLE_NEG_CACHE_MAX:
         _ttl = _title_negative_ttl()
         _now = time.time()
@@ -70,12 +56,10 @@ def _title_cache_put(cache: dict, key, value) -> None:
 
 
 def _title_neg_cache_put(key, ts: float) -> None:
-    """写入进程内负缓存；超过上限时剔除过期条目（无列降级路径专用）。"""
     _title_cache_put(_TITLE_NEG_CACHE, key, ts)
 
 
 def _title_real_cache_put(key, title: str, ts: float) -> None:
-    """写入进程内真实标题缓存（issue 表无行时避免重复外呼）。"""
     _title_cache_put(_TITLE_REAL_CACHE, key, (title, ts))
 
 
@@ -98,8 +82,6 @@ _TITLE_NEG_CACHE_TTL_DEFAULT = 21600
 
 
 def _title_negative_ttl() -> int:
-    """负缓存有效期（秒）。默认 6h：足够覆盖热请求，又允许上游改标题后自然重试。
-    0/负数表示标记永久有效（只靠「写回真实标题」解除）。"""
     try:
         raw = os.environ.get("GRAPE_PIPELINE_TITLE_NEG_CACHE_TTL", "")
         return int(raw) if str(raw).strip() != "" else _TITLE_NEG_CACHE_TTL_DEFAULT
@@ -108,7 +90,6 @@ def _title_negative_ttl() -> int:
 
 
 def _title_marker_fresh(ts, now: float, ttl: int) -> bool:
-    """已尝试标记是否仍在有效期内（负缓存命中）。ts 为 epoch 秒字符串/数字。"""
     if not ts:
         return False
     if ttl <= 0:
@@ -116,18 +97,11 @@ def _title_marker_fresh(ts, now: float, ttl: int) -> bool:
     try:
         age = now - float(ts)
     except Exception:
-        # 无法解析的标记按「已尝试」处理，宁可少一次外呼也不重复打爆上游
         return True
     return age < ttl
 
 
 def _issue_number_of(issue_id: str):
-    """`#123` → 123；平台 ident（`IKW28R`/`I1J8U4`）→ 原样字符串；PR 伪 id / 空 → None。
-
-    Issue #3055：基线实现用 `isdigit()` 判定，会把字符串 ident 判成 None →
-    pipeline 的标题回填对 gitee/ident 单完全不生效（与入口收口同源问题）。
-    判据统一走 kernel.issue_ident（数字恒 int、ident 恒 str、pr_/空恒 None）。
-    """
     from src.kernel.issue_ident import native_issue_number, normalize_issue_ident
 
     if not normalize_issue_ident(issue_id):
@@ -136,7 +110,6 @@ def _issue_number_of(issue_id: str):
 
 
 def _default_db():
-    """延迟取 runtime 域 DB 代理（避免与 event_pipeline 的顶层 import 成环）。"""
     from src.domains.runtime.pipeline.event_pipeline import _rt_db
     return _rt_db
 
@@ -144,21 +117,6 @@ def _default_db():
 def backfill_window_titles(repo_key: str, repo_keys: list, title_map: dict,
                            issue_ids: list, events_by_issue: dict = None,
                            window_size: int = 0, db=None) -> dict:
-    """Issue #2925：仅对当前页窗口内的占位标题做有界兜底，并落「已尝试」标记。
-
-    三层收敛中的「范围有界 + 状态有界」：
-      1. 范围：只处理调用方给定的窗口 issue（`window_size` 之外的 issue 不触发外呼，
-         保持占位并由日志计数显式标记未核实）；
-      2. 负缓存：`title_fetched_at` 仍在 TTL 内（或进程内缓存命中）直接跳过；
-      3. 写回：只有「取到且非占位」的标题才落库，条件与 `_is_placeholder_title`
-         同口径；取不到真实标题只落已尝试标记，不回写占位值。
-
-    `db`：runtime 域 DB 代理；缺省取 `event_pipeline._rt_db`（生产路径）。
-    调用方（routes 层）显式传入自己的代理，测试可注入内存库。
-
-    返回就地更新后的 `title_map`（真实标题立即可用于本次响应）。
-    整段 best-effort：任何异常都不允许阻断流水线列表返回。
-    """
     if db is None:
         db = _default_db()
     if title_map is None:
@@ -344,7 +302,6 @@ def backfill_window_titles(repo_key: str, repo_keys: list, title_map: dict,
             try:
                 _db.commit()
             except Exception as e:
-                # 不静默：commit 失败会让标记/标题回写整体丢失，必须留可观测信号。
                 log.warning(f"[pipeline] title backfill commit failed "
                             f"(markers may be lost): {e}")
     except Exception as e:

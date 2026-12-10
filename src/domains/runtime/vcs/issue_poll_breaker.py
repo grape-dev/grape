@@ -1,33 +1,3 @@
-"""仓库级 VCS 永久失败熔断（Issue #3759）。
-
-现象：`huaweicloud-mate/repository-requests` 在上游 GitCode 已被删除（`Project
-not found`），但平台台账里仍留有仓库卡与 Issue 62/63。巡检每轮对这两条 issue
-各打一次上游 GET，404 被当作可重试错误：一小时 76 条 WARNING，永不收敛，
-既烧上游配额又淹没同仓库真实告警。
-
-本模块给出仓库级（不是 issue 级）熔断：
-
-1. **永久失败判定**：4xx 除 429 视为不可自愈（401/403 等同理，覆盖权限/归属
-   错配；429 是限流，属可重试）；
-2. **仓库级存在性探测**：首次永久失败时探测一次 `/repos/{owner}/{repo}`，
-   得出 missing/exists/unknown 并落仓库卡台账——这样「仓库不存在」这一事实
-   只需一次上游请求，不随 issue 数线性增长；
-   ⚠️ **只有 404/410 + 平台仓储凭据**才能构成仓库级事实（`CREDENTIAL_REPO`）。
-   400/401/403/422 与任何来自调用方凭据的失败只走 `note_caller_error`（零写库）：
-   私有仓/机器人失可见性时上游 `/repos` 同样返 404，用调用方凭据落台账会把健康
-   仓库判死、并让用户态 GET 吃到合成 404；
-3. **退避放行**：探测结论 missing → `vcs_missing`，熔断期间该仓库的逐 issue 读
-   直接短路（0 上游请求），只在 `vcs_next_probe_at` 到点后由 `allow_read` **原子
-   占位**放行一次（8 并发批量复核不会整批打上游）；退避档位 5min → 15min → 60min
-   封顶（上限依据验收项「≤1 次/小时」）；探测结论 unknown **不解除**已确认的熔断；
-4. **自动恢复**：探测结论 exists、或熔断外的正常读成功 → 清除 `vcs_missing`，
-   订阅读路径自动恢复；
-5. **运维入口**：`reset()` 一键清除（重绑 provider / 人工处置后调用）。
-
-事实源 = 仓库卡（`managed_repos` 归 mgmt 域，经 `mgmt.public` 读写，跨域写走
-`cross_write` 幂等意图）；进程内只保留 30s TTL 短缓存。读不到台账时**一律
-fail-open**（不短路）——宁可多打一次上游，也不能把健康仓库当孤儿熔断。
-"""
 from __future__ import annotations
 
 import os
@@ -106,7 +76,6 @@ def _caller_log_deduper():
 
 
 def clear_cache() -> None:
-    """清空进程内台账缓存（测试 / 运维手动刷新用）。"""
     global _CALLER_LOG_DEDUPER
     with _CACHE_LOCK:
         _STATE_CACHE.clear()
@@ -117,11 +86,6 @@ def clear_cache() -> None:
 
 
 def is_permanent_status(status: Any) -> bool:
-    """上游状态码是否属「永久失败」：4xx 除 429（限流可重试）。
-
-    仅用于「日志分类 / 不再按可重试重试」的判定；**不等于可以写仓库级台账**——
-    写台账的门槛见 :func:`is_repo_absence_status`。
-    """
     try:
         code = int(status)
     except (TypeError, ValueError):
@@ -130,7 +94,6 @@ def is_permanent_status(status: Any) -> bool:
 
 
 def is_repo_absence_status(status: Any) -> bool:
-    """状态码是否足以作为「该仓库在当前凭据下不存在」的证据（仅 404/410）。"""
     try:
         code = int(status)
     except (TypeError, ValueError):
@@ -139,7 +102,6 @@ def is_repo_absence_status(status: Any) -> bool:
 
 
 def backoff_seconds(fail_count: int) -> int:
-    """按连续失败次数取退避档位（超出档位表即封顶）。"""
     try:
         n = int(fail_count)
     except (TypeError, ValueError):
@@ -169,10 +131,8 @@ def _parse_iso(raw: Any) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-# ---------------------------------------------------------------- 台账读写
 
 def _mgmt_lib():
-    """mgmt 域 public lib 句柄：优先走跨域 lib（独立连接），否则用进程内实现。"""
     try:
         from src.kernel.domain_read import mgmt_lib
         lib = mgmt_lib(foreign_only=False)
@@ -201,7 +161,6 @@ def _read_state_db(repo_key: str) -> Optional[dict]:
 
 
 def _write_state_db(repo_key: str, fields: dict) -> bool:
-    """写台账：跨域写走 cross_write 幂等意图，失败回落直接写（lib 在即同源）。"""
     if not fields:
         return True
     lib = _mgmt_lib()
@@ -229,7 +188,6 @@ def _write_state_db(repo_key: str, fields: dict) -> bool:
 
 
 def state(repo_key: str, *, fresh: bool = False) -> dict:
-    """读仓库台账（30s 进程缓存）；读不到返回空 dict（调用方 fail-open）。"""
     rk = to_repo_key(repo_key)
     if not rk:
         return {}
@@ -248,7 +206,6 @@ def state(repo_key: str, *, fresh: bool = False) -> dict:
 
 
 def _update_state(repo_key: str, fields: dict) -> dict:
-    """合并写台账并刷新缓存，返回合并后的状态（写失败也返回内存视图）。"""
     rk = to_repo_key(repo_key)
     cur = state(rk, fresh=True)
     merged = dict(cur)
@@ -261,15 +218,8 @@ def _update_state(repo_key: str, fields: dict) -> dict:
     return merged
 
 
-# ---------------------------------------------------------------- 探测
 
 def probe_repo(repo_key: str, *, client=None) -> str:
-    """仓库级存在性探测：exists / missing / unknown。
-
-    - missing：上游明确 404（仓库被删/改名/迁移，或 provider 归属错配）；
-    - exists：仓库可读；
-    - unknown：无 token / 超时 / 5xx / 401·403（权限可能只是局部失效，不据此熔断）。
-    """
     rk = to_repo_key(repo_key)
     if not rk:
         return "unknown"
@@ -298,7 +248,6 @@ def probe_repo(repo_key: str, *, client=None) -> str:
 
 
 def _probe_due(st: dict, now: datetime) -> bool:
-    """是否允许再探测一次（首次无探测记录 → 是；否则按退避档位判断）。"""
     if st.get("vcs_status") == VCS_STATUS_MISSING:
         due_at = _parse_iso(st.get("vcs_next_probe_at"))
         return due_at is None or now >= due_at
@@ -308,16 +257,8 @@ def _probe_due(st: dict, now: datetime) -> bool:
     return (now - last_probe).total_seconds() >= backoff_seconds(st.get("vcs_fail_count") or 1)
 
 
-# ---------------------------------------------------------------- 对外判定
 
 def blocked(repo_key: str, *, now: Optional[datetime] = None) -> tuple[bool, dict]:
-    """只读判定：该仓库当前是否处于熔断（不占位、不放行）。
-
-    熔断生效 = 台账 `vcs_status == vcs_missing` 且未到 `vcs_next_probe_at`。
-    台账读不到（含无卡/DB 不可用）→ 一律不熔断（fail-open）。
-    仅供「不该放行探测」的旁路查询（如批量复核前判断是否可信）；真正要走一次
-    上游读的调用方必须用 :func:`allow_read`（到点会原子占位，只放行一次）。
-    """
     st = state(repo_key)
     if not st or st.get("vcs_status") != VCS_STATUS_MISSING:
         return False, st
@@ -330,14 +271,6 @@ def blocked(repo_key: str, *, now: Optional[datetime] = None) -> tuple[bool, dic
 
 
 def allow_read(repo_key: str, *, now: Optional[datetime] = None) -> tuple[bool, dict]:
-    """该仓库的逐 issue 读是否放行上游：返回 (是否放行, 台账状态)。
-
-    - 未熔断 / 台账读不到 → ``(True, st)``（fail-open，正常打上游）；
-    - 熔断中且未到点 → ``(False, st)``（短路，0 上游）；
-    - 熔断且到点 → **原子占位**后 ``(True, st)``：进程内按 repo 单飞 + 把
-      `vcs_next_probe_at` 前移一个租约，8 并发批量复核在同一 due 时点只有 1 个
-      线程走出熔断，其余继续短路（QA 复审 Required 2-①）。
-    """
     st = state(repo_key)
     if not st or st.get("vcs_status") != VCS_STATUS_MISSING:
         return True, st
@@ -368,11 +301,6 @@ def allow_read(repo_key: str, *, now: Optional[datetime] = None) -> tuple[bool, 
 
 
 def _throttle_note(rk: str, now_dt: datetime) -> bool:
-    """同仓库「永久失败记账」节流：返回 True 表示本次应跳过。
-
-    「判断 + 置位」在**同一次持锁**内完成（QA 复审 Optional：原实现分两次取锁，
-    并发首次失败会各探测一次）。
-    """
     with _CACHE_LOCK:
         _last = _LAST_NOTE_AT.get(rk)
         if _last is not None and (now_dt - _last).total_seconds() < NOTE_MIN_INTERVAL_SECONDS:
@@ -383,13 +311,6 @@ def _throttle_note(rk: str, now_dt: datetime) -> bool:
 
 def note_caller_error(repo_key: str, status_code: Any, *,
                       operation: str = "", now: Optional[datetime] = None) -> dict:
-    """记录一次**调用方层面**的永久失败（凭据/请求错误）：只留日志，不碰台账。
-
-    QA 复审 Required 1 的解耦落点：400/401/403/422 以及任何来自调用方凭据的失败，
-    只说明「这一方凭据/这一次请求」有问题，既不能证明仓库已删，也不代表其它调用方。
-    因此这里**零写库**（仓库卡是仓库级事实源，不能挂上某个人过期 token 的错误码），
-    只返回当前台账状态供调用方继续走状态码透传；告警仍由日志层的窗口聚合给出。
-    """
     rk = to_repo_key(repo_key)
     if not rk or not is_permanent_status(status_code):
         return state(rk)
@@ -410,16 +331,6 @@ def note_caller_error(repo_key: str, status_code: Any, *,
 def note_permanent_failure(repo_key: str, status_code: Any, *,
                            operation: str = "", now: Optional[datetime] = None,
                            credential: str = CREDENTIAL_REPO) -> dict:
-    """记录一次永久失败：累积计数 → 必要时做一次仓库级探测 → 落熔断状态。
-
-    探测只在「首次失败」或「退避到点」时发生，因此首次 404 只多一次上游请求，
-    后续同仓库 issue 的读在熔断期内 0 上游请求。
-
-    写仓库级台账需要两个前提（QA 复审 Required 1）：
-    1. `status_code` 属 :data:`REPO_ABSENCE_STATUSES`（404/410）；
-    2. `credential == CREDENTIAL_REPO`（探测与读用同一平台凭据）。
-    任一不满足 → 退化为 :func:`note_caller_error`（只记错误码）。
-    """
     rk = to_repo_key(repo_key)
     if not rk or not is_permanent_status(status_code):
         return state(rk)
@@ -475,7 +386,6 @@ def note_permanent_failure(repo_key: str, status_code: Any, *,
 
 
 def _state_is_dirty(st: dict) -> bool:
-    """台账是否有「需要清除」的痕迹（熔断中 / 失败计数 / 错误码 / 探测点）。"""
     return bool(st.get("vcs_status") == VCS_STATUS_MISSING
                 or int(st.get("vcs_fail_count") or 0)
                 or st.get("vcs_last_error_code")
@@ -484,13 +394,6 @@ def _state_is_dirty(st: dict) -> bool:
 
 def note_recovery(repo_key: str, *, operation: str = "",
                   now: Optional[datetime] = None) -> bool:
-    """上游读成功 → 清除熔断状态（自动恢复）；返回是否真的清除了状态。
-
-    读路径是批量的（一次列表要复核几十上百条 issue），因此**先用 30s 缓存判定
-    环境卫生**：缓存显示无脏状态 → 直接返回，不查库（QA 复审 Optional：原实现
-    每次成功读都 `fresh=True` 查一次库，97 条 ≈ 97 次 SELECT）。缓存脏时才做一次
-    fresh 复查（防其它副本/其它进程已恢复），确认仍脏才写库。
-    """
     rk = to_repo_key(repo_key)
     if not rk:
         return False
@@ -517,11 +420,6 @@ def note_recovery(repo_key: str, *, operation: str = "",
 
 
 def drop_cache(repo_key: str) -> None:
-    """只清本进程的台账缓存/租约/节流（不写库）。
-
-    供 mgmt 侧直接写台账后（如运维 reset）让本进程立刻看到新值，避免 30s 缓存
-    让「已清除」看起来没生效；写语义本身由调用方在归属域完成（不做跨域写）。
-    """
     rk = to_repo_key(repo_key)
     if not rk:
         return
@@ -533,7 +431,6 @@ def drop_cache(repo_key: str) -> None:
 
 def reset(repo_key: str, *, reason: str = "ops_reset",
           now: Optional[datetime] = None) -> dict:
-    """运维一键清除熔断台账（禁用/重绑 provider 后调用；幂等）。"""
     rk = to_repo_key(repo_key)
     if not rk:
         return {}

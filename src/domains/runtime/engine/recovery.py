@@ -1,18 +1,3 @@
-"""Issue #2133：引擎恢复加回闭环 + spawn_failed 派单缺口 + 任务绑定对账。
-
-在 PR !1202 建立的 spawn_failed 三态语义之上补齐闭环：
-
-1. 认领闸门挡 spawn_failed：见 ``service._has_verified_executor``（状态驱动，
-   探活恢复 ok 自动出黑名单）。
-2. 时间窗兜底：连续 spawn_failed 达告警阈值（次数或时长）发强告警；超第二阈值
-   标记 degraded（UI 高亮），**不自动摘除**（保留 PR !1202 不误摘除语义）。
-3. 恢复加回：探活连续 M 次 ok + 心跳正常 → 自动按 ``scene_engine_detach_log``
-   重建场景节点绑定并广播日志告知；前端一键加回走同一实现（manual）。
-4. 加回时对账：已取消任务回写终态（completed_at + errors 留痕）；worker 从未
-   收到的 dispatched 悬挂任务释放为 queued；busy_slots 收敛；全过程审计。
-
-所有阈值走环境变量可调；所有写操作幂等（重复加回不重复加绑定/不重复回写）。
-"""
 from __future__ import annotations
 
 import json
@@ -26,7 +11,6 @@ from src.kernel.config import log
 # 强告警：连续 spawn_failed 次数或持续时长任一达到即告警（默认 10 次 / 10 分钟）
 SPAWN_FAIL_WARN_STREAK = max(1, int(os.environ.get("RUNTIME_SPAWN_FAIL_WARN_STREAK", "10")))
 SPAWN_FAIL_WARN_SECONDS = max(1, int(os.environ.get("RUNTIME_SPAWN_FAIL_WARN_SECONDS", "600")))
-# degraded：持续 spawn_failed 超过该时长 → 标记 degraded（UI 高亮，不摘除）
 SPAWN_FAIL_DEGRADE_SECONDS = max(1, int(os.environ.get("RUNTIME_SPAWN_FAIL_DEGRADE_SECONDS", "1800")))
 # 恢复判定：连续探活 ok 次数
 RECOVER_OK_STREAK = max(1, int(os.environ.get("RUNTIME_RECOVER_OK_STREAK", "3")))
@@ -55,7 +39,6 @@ def _ts(value: str) -> float | None:
 
 
 def _audit(c, runtime_id: int, runtime_name: str, kind: str, detail: dict) -> None:
-    """写引擎生命周期审计（scene_row_id/node_tag 恒取列默认值，绑定明细在 detail JSON）。"""
     try:
         c.execute(
             "INSERT INTO grape_t_engine_lifecycle_audit "
@@ -74,14 +57,6 @@ def _append_error(errors: str, note: str) -> str:
 
 
 def note_spawn_failed(c, runtime_id: int, probe_error: str = "", now_iso: str = "") -> dict:
-    """心跳 spawn_failed 分支的时间窗兜底（调用于同事务内）。
-
-    维护 spawn_fail_since / spawn_fail_warned_at / spawn_fail_degraded_at：
-    - 首见 spawn_failed 记 since；
-    - 连续次数达 WARN_STREAK 或持续时长达 WARN_SECONDS → 首次强告警 + 审计；
-    - 持续时长达 DEGRADE_SECONDS → 首次标记 degraded + 审计（不摘除引擎）。
-    同时清零 probe_ok_streak（连败链开始）。
-    """
     now_iso = now_iso or _now_iso()
     row = c.execute(
         "SELECT name, probe_spawn_fail_count, spawn_fail_since, spawn_fail_warned_at, "
@@ -132,7 +107,6 @@ def note_spawn_failed(c, runtime_id: int, probe_error: str = "", now_iso: str = 
 
 
 def note_probe_break(c, runtime_id: int) -> None:
-    """非 spawn_failed 观测（fail/model_unreachable/skip/pending）断开时间窗链路。"""
     try:
         c.execute(
             "UPDATE agent_runtimes SET spawn_fail_since='', spawn_fail_warned_at='', "
@@ -143,11 +117,6 @@ def note_probe_break(c, runtime_id: int) -> None:
 
 
 def note_probe_ok(c, runtime_id: int, now_iso: str = "") -> dict:
-    """探活 ok：清零 spawn_failed 时间窗、累计连续 ok，达 M 次触发自动加回。
-
-    恢复判定口径 = 连续 RECOVER_OK_STREAK 次探活 ok + 心跳正常（本函数由心跳调用，
-    天然满足）；且此前确有告警/降级/解绑事实才触发，避免无意义加回。
-    """
     now_iso = now_iso or _now_iso()
     row = c.execute(
         "SELECT name, probe_ok_streak, spawn_fail_warned_at, spawn_fail_degraded_at, "
@@ -178,7 +147,6 @@ def note_probe_ok(c, runtime_id: int, now_iso: str = "") -> dict:
 
 
 def _readd_scene_bindings(c, runtime_id: int, now_iso: str) -> list:
-    """按解绑审计记录重建场景节点绑定（幂等：已绑不打重，处理后标 rebound）。"""
     added = []
     try:
         rows = c.execute(
@@ -258,12 +226,6 @@ def _readd_scene_bindings(c, runtime_id: int, now_iso: str) -> list:
 
 
 def _reconcile_task_bindings(c, runtime_id: int, now_iso: str) -> dict:
-    """加回时任务绑定对账（幂等）。
-
-    - 已取消且未落终态时刻的任务 → 回写 completed_at + errors 审计留痕；
-    - dispatched 但 started_at 为空（worker 从未收到的悬挂绑定）→ 释放回 queued 重派；
-    - busy_slots 按真实 dispatched/running 收敛。
-    """
     result = {"terminalized": [], "released": [], "busy_slots": 0}
     try:
         rows = c.execute(
@@ -357,19 +319,6 @@ def _recover_in_tx(c, runtime_id: int, trigger: str, force: bool, now_iso: str =
 
 
 def recover_engine(runtime_id: int, trigger: str = "manual", force: bool = False) -> dict:
-    """加回引擎场景绑定 + 任务绑定对账（供一键兜底端点调用，独立事务）。
-
-    Issue #3909：本函数被 **mgmt 进程**（`routes/settings.py` 一键加回）调用，而它读写的
-    `agent_runtimes` / `scene_engine_detach_log` / `agent_tasks` / `task_messages` 全归
-    **runtime 域**。原实现 `with db_lock: db.cursor()` 直连进程主库，mgmt 进程即恒 1146。
-    现在按域取事务（`db_registry.transaction_for("runtime")`：三库 → runtime 独立事务，
-    单库/测试拓扑 → 主库 + 进程锁，零回归）。
-
-    基线唯一真实缺陷是 `db.cursor()` 写在 `try` 之外（连接异常直接冒泡成 500）与跨库
-    1146；基线异常路径本身返回 dict。本实现保留「显式失败原因」改进：域不可用或异常
-    一律返回 `{"recovered": False, "reason": ..., "degraded": True, "bindings": [],
-    "terminalized": [], "released": []}`，端点据此给出明确原因而不是无原因 503。
-    """
     def _failed(reason: str) -> dict:
         return {"recovered": False, "reason": reason, "degraded": True,
                 "bindings": [], "terminalized": [], "released": []}

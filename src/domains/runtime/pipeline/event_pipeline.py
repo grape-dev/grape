@@ -2993,13 +2993,19 @@ def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
         _wb = _read_scene_work_branch(repo_key, issue_id)
     except Exception as _wb_e:  # noqa: BLE001 - 解析失败不得阻断 env 组装
         env_extra["GRAPE_WORK_BRANCH_RESOLVE_FAILED"] = "1"
+        env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
         log.warning(f"Pipeline env{_where}: GRAPE_WORK_BRANCH resolve failed "
                     f"(repo={repo_key or '-'}, issue={issue_id or '-'}): {_wb_e}")
         return
     if _wb:
         env_extra["GRAPE_WORK_BRANCH"] = _wb
+        # 实际值就位后，解析过程中留下的缺失/故障标记已不成立，必须清掉，
+        # 避免快照同时出现「有基线」与「缺基线」两个矛盾信号。
+        env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
+        env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
     else:
         env_extra["GRAPE_WORK_BRANCH_MISSING"] = "1"
+        env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
 
 
 def _inject_qa_gate_script_probe(evt: dict, repo_key: str, agent_type: str) -> None:
@@ -7150,18 +7156,30 @@ def _is_engine_unreachable_queue(payload: dict, qinfo: dict) -> bool:
     return str(qinfo.get("reason") or "") == "engine_unreachable"
 
 
+def _is_rate_limited_queue(payload: dict, qinfo: dict) -> bool:
+    """Issue #6407：判断排队行是否因「出站派发限流」入队（无阻塞前序，按批间隔续投）。"""
+    if not isinstance(qinfo, dict):
+        return False
+    return str(qinfo.get("queue_kind") or "") == "rate_limited"
+
+
 def _expire_engine_unreachable_queue(qseq: int, payload: dict, qinfo: dict,
                                      reason: str = "") -> None:
-    """Issue #5418：超过 TTL 的队列事件写 expired 流转后置 failed（留痕、不无限滞留）。"""
+    """超过 TTL 的队列事件写 expired 流转后置 failed（留痕、不无限滞留）。
+
+    Issue #6407：``queue_kind`` 区分 engine_unreachable / rate_limited，过期文案与
+    诊断原因随排队类型走，避免限流排队被误标成引擎不可达。
+    """
     from src.domains.runtime.event_store import mark_a2a_queue_expired
-    _ttl_reason = (f"A2A 队列事件超过 TTL 仍未投递（engine_unreachable，"
+    _kind = str((qinfo or {}).get("queue_kind") or "engine_unreachable")
+    _ttl_reason = (f"A2A 队列事件超过 TTL 仍未投递（{_kind}，"
                    f"attempts={int((qinfo or {}).get('attempts') or 0)}）："
                    f"{str(reason or (qinfo or {}).get('last_error') or '')[:160]}")
     mark_a2a_queue_expired(qseq, _ttl_reason)
     _fail_event(qseq, _ttl_reason, diag={
         "code": "a2a_queue_ttl_expired",
         "phase": "queue_expired",
-        "reason": "engine_unreachable",
+        "reason": _kind,
         "attempts": int((qinfo or {}).get("attempts") or 0),
         "expires_at": (qinfo or {}).get("expires_at") or "",
     })
@@ -7249,6 +7267,8 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
     dispatch_delayed_recheck 都经由此处），``_not_before`` 退避必须在这里统一校验；
     未到期则保持 queued，等巡检下一轮到期后补派，不得被任一派发入口绕过。
     """
+    from src.domains.runtime.engine.a2a_dispatch_compensate import (
+        is_dispatch_cancelled, record_dispatch_cancelled)
     if not _not_before_ready(payload):
         log.info(f"a2a queue claim: seq={qseq} not due yet (_not_before="
                  f"{(payload or {}).get('_not_before')}), keep queued")
@@ -7324,6 +7344,11 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
             evt = dict(evt, payload=_evt_payload)
     try:
         from src.api.a2a_dispatch import run_a2a_dispatch, A2ADispatchTimeout
+        # Issue #6407：限流排队行补派必须重新过准入窗口，否则一轮 drain 会把所有
+        # 到期行整批放行、绕过窗口上限，重演下游集中取消；未被准入者由
+        # run_a2a_dispatch 原地回 queued 延后（见下）。引擎不可达等其它排队已由
+        # 其自身退避节流，维持不占窗口。
+        _admit_dispatch = _is_rate_limited_queue(payload, qinfo)
         result = run_a2a_dispatch(
             repo_key, qseq, agent_type or "", evt,
             skill_name=dispatch_info.get("skill_name") or (agent_type or ""),
@@ -7337,7 +7362,13 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
             # Issue #4360：排队 drain 不加 hold 窗口（事件已被抢占为 running，
             # hold 会留下无人补派的占位）；接管窗口只走显式 /api/a2a 请求。
             allow_queue=False,
+            admit=_admit_dispatch,
         )
+        if isinstance(result, dict) and result.get("status") == "queued":
+            # Issue #6407：准入窗口仍满 → run_a2a_dispatch 已把事件原地回 queued
+            # 并写新延后时点，本行留到下轮巡检，不计入已派发。
+            log.info(f"a2a queue drain: queue_seq={qseq} rate limited, re-queued")
+            return False
         if isinstance(result, dict) and result.get("status") == "skipped":
             # Issue #2816 复审：派发入口终态短路命中的排队事件不是失败，也不是
             # 「已派发」——事件已由 run_a2a_dispatch 落 cancelled 并写 event_skipped。
@@ -7357,6 +7388,14 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
                 _retry_engine_unreachable_queue(
                     qseq, payload, qinfo,
                     str(_reason or "dispatch returned no task"))
+                return False
+            # Issue #6407：下游取消不是执行失败 → 收敛 cancelled + retryable，
+            # 与 listener 路径同口径，避免已排队事件补派遇取消时误落 failed。
+            if is_dispatch_cancelled(_reason):
+                record_dispatch_cancelled(
+                    qseq, f"A2A 排队补派被下游取消（queue_seq={qseq}）："
+                          f"{str(_reason or '')[:200]}",
+                    target_agent=agent_type or "")
                 return False
             _fail_event(qseq, f"A2A 排队派发失败（queue_seq={qseq}，前序 seq={prior_seq}）: "
                               f"{str(_reason or 'dispatch returned no task')[:200]}",
@@ -7384,6 +7423,11 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
             return False
         if _is_engine_unreachable_queue(payload, qinfo):
             _retry_engine_unreachable_queue(qseq, payload, qinfo, str(_de)[:200])
+            return False
+        if is_dispatch_cancelled(str(_de)):
+            record_dispatch_cancelled(
+                qseq, f"A2A 排队补派异常（下游取消，queue_seq={qseq}）：{str(_de)[:200]}",
+                target_agent=agent_type or "")
             return False
         try:
             _fail_event(qseq, f"A2A 排队派发异常（queue_seq={qseq}，前序 seq={prior_seq}）: "
@@ -7594,7 +7638,10 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
         for qseq, _repo, agent_type, issue_id, payload, qinfo, _linked_seqs in parsed_rows:
             if not _linked_seqs:
                 # Issue #5418：引擎不可达入队的行没有阻塞前序，TTL 内按退避时点持续续投。
-                if _is_engine_unreachable_queue(payload, qinfo):
+                # 无阻塞前序的续投队列：限流（#6407，按窗口逐批放行）与引擎不可达
+                # （#5418，按退避重投）均为「TTL 内到点续投」，共用一个分支。
+                if _is_rate_limited_queue(payload, qinfo) or \
+                        _is_engine_unreachable_queue(payload, qinfo):
                     from src.domains.runtime.event_store import (
                         a2a_queue_is_expired, a2a_queue_retry_due)
                     if a2a_queue_is_expired(qinfo):
@@ -8523,8 +8570,19 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             companion_repo_name,
             CUSTOM_ENV_ALLOW_KEY,
         )
-        from src.api.session_store import get_scene_advanced_options
+        from src.api.session_store import get_scene_advanced_options, get_scene_work_branch
         import json as _json
+        # Issue #6419：GRAPE_WORK_BRANCH 与 GRAPE_SCENE_ID 同源，都取自本场景配置的
+        # work_branch（派发评论的基线声明由同一份字段渲染），杜绝两处口径漂移。
+        # 复用 get_scene_work_branch 的哨兵过滤，不在此处重复判定 local-* 方言。
+        # 场景未声明时不写空串，交由运行时读取处做缺失/不一致的显式告警。
+        _declared_wb = get_scene_work_branch(repo_key, scene_id=scene_id)
+        if _declared_wb:
+            env_extra["GRAPE_WORK_BRANCH"] = _declared_wb
+            # 场景声明已给出实际基线，清除此前解析留下的缺失/故障标记，避免快照
+            # 同时出现「有基线」与「缺基线」的矛盾信号（#6299 标记 / #6419 注入）。
+            env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
+            env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
         # 读 advanced_options 的 custom_fields（统一口径，避免重复裸 SQL）
         opts = get_scene_advanced_options(repo_key, scene_id)
         if not opts:
@@ -8729,8 +8787,12 @@ def _issue_implementation_repo(repo_key: str, issue_id: str) -> dict:
         return {}
 
 
-def _task_linked_repos(repo_key: str, issue_id: str, evt: dict) -> list:
-    """任务授权仓库集合：场景 linked_repos + Issue 声明实现仓（Issue #4996）。"""
+def _task_linked_repos(repo_key: str, issue_id: str, evt: dict,
+                       context: dict | None = None) -> list:
+    """任务授权仓库集合：场景 linked_repos + Issue 声明实现仓 + 场景目标实现仓（Issue #4996/#6471）。
+
+    ``context`` 传入已解析的 dispatch context 时复用它，避免同一次调用内重复解析场景。
+    """
     linked = list(_read_scene_linked_repos(repo_key, issue_id) or [])
     implementation = _issue_implementation_repo(repo_key, issue_id)
     if implementation:
@@ -8740,6 +8802,21 @@ def _task_linked_repos(repo_key: str, issue_id: str, evt: dict) -> list:
         linked = [item for item in linked
                   if item.get("repo_key") != carried_implementation.get("repo_key")]
         linked.append(carried_implementation)
+    # Issue #6471：场景声明的目标实现仓必须并入 linked_repos 并带 target 标记，
+    # 否则 worker/direct 的开工前置不会在目标仓物化 worktree、也不会按目标仓取凭据，
+    # 跨仓任务仍退化为只读 + patch 降级。目标仓 = 宿主仓时 augment 内部直接跳过。
+    try:
+        from src.domains.runtime.engine.target_repo_dispatch import (
+            augment_linked_repos_with_target,
+            resolve_dispatch_context,
+        )
+        _ctx = context if context is not None else resolve_dispatch_context(
+            repo_key, issue_id, "")
+        linked = augment_linked_repos_with_target(
+            linked, (_ctx or {}).get("target") or {}, repo_key)
+    except Exception as _te:  # noqa: BLE001 - 目标仓解析失败不阻断派发，回退普通关联仓
+        log.warning(f"target repo augment skipped repo={repo_key} "
+                    f"issue={issue_id}: {_te}")
     return linked
 
 
@@ -8812,7 +8889,18 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     _inject_scene_env(env, repo_key, issue_id, agent_type,
                       scene_id_override=scene_id_override)
     try:
-        _linked = _task_linked_repos(repo_key, issue_id, {})
+        # Issue #6471：与 direct/webhook 同源，resolve→augment→inject 收敛到单一
+        # helper（coding 才注入 GRAPE_TARGET_REPO*）；解析一次同时喂给 linked 集合
+        # 与注入，消除同一次 build_task_env 内重复解析场景。
+        from src.domains.runtime.engine.target_repo_dispatch import (
+            augment_and_inject_target,
+            resolve_dispatch_context,
+        )
+        _tctx = resolve_dispatch_context(repo_key, issue_id, "")
+        _linked = _task_linked_repos(repo_key, issue_id, {}, _tctx)
+        _tres = augment_and_inject_target(
+            repo_key, issue_id, agent_type, env, _linked, "", _tctx)
+        _linked = _tres.get("linked_repos") or _linked
         if _linked:
             env["GRAPE_LINKED_REPOS"] = _json.dumps(_linked, ensure_ascii=False)
             # Issue #466: 关联仓 token 随 env 分发（worker 端本地无库，纯本地解析必为空）

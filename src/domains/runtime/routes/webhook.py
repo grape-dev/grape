@@ -462,6 +462,7 @@ from src.api.a2a_skip_nodes import (
     REJECT_FORWARD_SKIP as _REJECT_FORWARD_SKIP,
     attach_skipped_nodes as _attach_skipped_nodes,
     build_skipped_nodes_notice as _build_skipped_nodes_notice,
+    collect_node_terminal_states as _collect_node_terminal_states,
     compute_skipped_nodes as _compute_skipped_nodes,
     is_deploy_class as _is_deploy_class,
     is_legal_forward_skip as _is_legal_forward_skip,
@@ -989,6 +990,18 @@ def _qa_verdict_procedure_hint() -> str:
             "守卫在 QA pass + head 一致时直接放行，无需 force")
 
 
+def _qa_verdict_reanchor_guidance() -> dict:
+    """Issue #6406：显式 head_sha 重锚自愈路径（对齐判定以 worktree HEAD 为准）。"""
+    return {
+        "switch": "payload.head_sha=<worktree HEAD>",
+        "placement": "payload.head_sha（也接受 worktree_head_sha / delivery_sha）",
+        "usage": ("当 verdict=pass 且 worktree HEAD 与远端 PR head.sha 指向同一提交时，"
+                  "在 payload 传 head_sha；守卫据此重锚对齐并放行"),
+        "boundary": ("重锚只改变对齐判定锚点，不改变 QA 结论；锚点无法证明与远端 head "
+                     "一致时 fail-open 放行并留断言日志，绝不静默派发过期代码"),
+    }
+
+
 def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                                   gate: dict, pr_number,
                                   source_seq: int = 0) -> JSONResponse:
@@ -1020,6 +1033,18 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     skip_message = ""
     skip_reason_code = ""
     skip_retryable = None
+    _reanchor = _qa_verdict_reanchor_guidance()
+    # Issue #6406：两枚比对 sha + 显式 head_sha 重锚自愈路径；adopted tip /
+    # pushed commit 只作诊断回显，不参与判定。
+    _anchor_extra = {
+        "compared_head_sha": str((gate or {}).get("compared_head_sha") or verdict_head),
+        "compared_live_head_sha": str((gate or {}).get("compared_live_head_sha") or live_head),
+        "head_anchor": str((gate or {}).get("head_anchor_sha") or ""),
+        "head_anchor_source": str((gate or {}).get("head_anchor_source") or ""),
+        "adopted_tip_sha": str((gate or {}).get("adopted_tip_sha") or ""),
+        "pushed_commit_sha": str((gate or {}).get("pushed_commit_sha") or ""),
+        "reanchor": _reanchor,
+    }
     if kind == "dedupe":
         reason = f"qa_verdict_duplicate:{verdict_seq}"
         skipped = "qa_verdict_duplicate"
@@ -1041,7 +1066,8 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "aligned": True,
                  "criterion": criterion,
                  "force": _force_guide,
-                 "procedure_hint": _procedure_hint}
+                 "procedure_hint": _procedure_hint,
+                 **_anchor_extra}
     elif gate_reason == QA_INFRA_ERROR_RETRY_REASON:
         reason = f"qa_verdict_infra_error_retry:{verdict_seq}"
         skipped = "qa_verdict_infra_error_retry"
@@ -1094,7 +1120,8 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "aligned": True,
                  "criterion": criterion,
                  "force": _force_guide,
-                 "procedure_hint": _procedure_hint}
+                 "procedure_hint": _procedure_hint,
+                 **_anchor_extra}
     if gate_reason == QA_INFRA_ERROR_RETRY_REASON:
         message = skip_message
     else:
@@ -1104,6 +1131,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
         # 故补顶层可读 error 让 force/criterion/工序正路进可见文案（error 不在 reserved）。
         message = (f"{reason} — {criterion}. "
                    f"工序放行：{_procedure_hint}. "
+                   f"重锚自愈：{_reanchor.get('switch')}（{_reanchor.get('placement')}）。 "
                    f"确需重派：{_force_guide.get('switch')}（{_force_guide.get('placement')}），"
                    f"仅越过派发去重门禁，不改 QA 结论、不修复真实 head 不一致，越界写审计留痕。")
         extra["error"] = message
@@ -1517,15 +1545,11 @@ _A2A_SKIP_RESERVED_KEYS = (
 
 
 # Issue #4922：跨流水线交办的可复制样例（错误提示 / 帮助文本共用同一形状）。
-_CROSS_PIPELINE_HANDOFF_EXAMPLE = {
-    "agent": "coding",
-    "payload": {
-        "repository": "owner/repo",
-        "issue_number": "5",
-        "target_scene_id": "custom-696e35a0",
-        "target_node": "coding",
-    },
-}
+# Issue #6438：样例与 mgmt 侧 405 重定向共用内核单点常量（含 carried_context），
+# 避免两处各写一份 target_scene_id/target_node 而漂移。
+from src.kernel.a2a_handoff_hint import (
+    CROSS_PIPELINE_HANDOFF_EXAMPLE as _CROSS_PIPELINE_HANDOFF_EXAMPLE,
+)
 
 # Issue #4922：跨流水线跳过码 → 结构化错误码 / 需补齐的字段。
 _CROSS_PIPELINE_SKIP_CONTRACT = {
@@ -2001,6 +2025,11 @@ def _queued_a2a_response(agent_name: str, issue_number, *, reason: str,
         _content["blocking_seqs"] = sorted({int(s) for s in blocking_seqs if s})
     if downstream_event is not None:
         _content["downstream_event"] = downstream_event
+    # Issue #6407：排队响应同样回显批量汇总与逐条 seq+原因，口径与派发响应一致。
+    from src.api.a2a_dispatch_rate_limit import build_summary
+    _item = {"seq": int(queue_seq or 0), "status": "queued", "reason": reason}
+    _content.setdefault("items", [_item])
+    _content.setdefault("summary", build_summary([_item]))
     return JSONResponse(status_code=200, content=_content)
 
 
@@ -2042,6 +2071,37 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
         _skipped = [str(n).strip() for n in (skipped_nodes or []) if str(n).strip()]
         if _skipped:
             result.setdefault("skipped_nodes", _skipped)
+        # Issue #6407：逐条回显本次派发 seq+原因，并汇总 dispatched/queued/
+        # cancelled/failed 计数（单次调用即一条，批量调用方按响应累加）。
+        _st = str(result.get("status") or "").strip().lower()
+        _skipped_reason = str(result.get("skipped") or "").strip()
+        if _skipped_reason == "queued" or _st == "queued":
+            _item_status = "queued"
+        elif _st == "failed":
+            _item_status = "failed"
+        elif _st == "cancelled" or _st == "canceled":
+            _item_status = "cancelled"
+        elif _st == "ok" or _st == "dispatched":
+            # status=ok 但 seq=0 表示派发无引擎/异常，事件已落 failed（见 _handoff_result_of），
+            # 只有真正建出事件（seq>0）才算 dispatched，否则汇总会把失败记成成功。
+            try:
+                _has_seq = int(result.get("seq") or 0) > 0
+            except (TypeError, ValueError):
+                _has_seq = False
+            _item_status = "dispatched" if _has_seq else "failed"
+        else:
+            _item_status = _st or "unknown"
+        _item = {
+            "seq": int(result.get("seq") or result.get("queue_seq") or 0),
+            "status": _item_status,
+            "reason": str(result.get("reason") or result.get("error")
+                          or result.get("skipped") or "")[:300],
+        }
+        result.setdefault("items", [_item])
+        from src.api.a2a_dispatch_rate_limit import build_summary
+        # 事件驱动（plugin）路径在 listener 之前即返回，下游取消是事后收敛，无法出现在
+        # 本次 HTTP 汇总里：故立即返回体的 cancelled 恒为 0，取消终态以事件 seq 状态为准。
+        result.setdefault("summary", build_summary([_item]))
     if isinstance(result, dict) and result.get("status") == "ok":
         dispatch_seq = result.get("seq")
         if isinstance(dispatch_seq, int) and dispatch_seq > 0:
@@ -2101,7 +2161,8 @@ def _skipped_nodes_notice_timeout() -> float:
 
 
 async def _notify_skipped_nodes(repo_key: str, repository: str, issue_number,
-                                target_agent: str, skipped_nodes, scene_id: str = "") -> bool:
+                                target_agent: str, skipped_nodes, scene_id: str = "",
+                                source_seq: int = 0) -> bool:
     """Issue #2792：前向跳步的用户可见提醒（Issue 评论）。
 
     Spec 实现路径 3：`skipped_nodes` 非空时经既有 VCS 评论能力在 Issue 上提醒，
@@ -2112,7 +2173,8 @@ async def _notify_skipped_nodes(repo_key: str, repository: str, issue_number,
     无凭据外呼（拖慢交办，且评论会挂到错误身份下）。这类降级只告警。
     """
     notice = _build_skipped_nodes_notice(
-        issue_number, target_agent, skipped_nodes, scene_id=scene_id)
+        issue_number, target_agent, skipped_nodes, scene_id=scene_id,
+        seq=source_seq)
     if not notice:
         return False
     _bot_tok = ""
@@ -5626,10 +5688,15 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         _skip_current_stage: str = ""
         if issue_number:
             _skip_current_stage = _resolve_a2a_current_stage(repo_key, issue_number)
+            # Issue #6455：按节点本轮终态复核——已完成/存在 running 产物的节点
+            # 不列入 skipped，避免把刚完成（如 12 秒内完成）的节点误报为「本轮未执行」。
+            _skip_terminal_nodes = _collect_node_terminal_states(
+                repo_key, issue_number) or set()
             _skipped_nodes = _compute_skipped_nodes(
                 _scene_ck.get("nodes") or [],
                 _skip_current_stage,
-                agent_name)
+                agent_name,
+                terminal_nodes=_skip_terminal_nodes)
         # Issue #5183：合法跳步白名单——部署/发布类前向跳步（典型 issue→sre
         # 且 Issue 命中 deploy 标签/标题）仍照常落 `skipped_nodes` 事件链，但不再
         # 发用户可见提醒评论。deploy 证据是必要条件，单独 issue→sre 组合不豁免。
@@ -6691,7 +6758,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         if _skipped_nodes and not _legal_skip:
             await _notify_skipped_nodes(
                 repo_key, repository, issue_number, agent_name,
-                _skipped_nodes, scene_id=_event_scene)
+                _skipped_nodes, scene_id=_event_scene, source_seq=seq)
 
         # Issue #1770：短时间窗内同 Issue/PR 锚点同目标 agent 多次派发 → 告警日志。
         if _event_anchor:

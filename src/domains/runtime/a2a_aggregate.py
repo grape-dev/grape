@@ -1,13 +1,4 @@
 # -*- coding: utf-8 -*-
-"""组织下派终态 → org_aggregate 重排事件（runtime 域实现）。
-
-从 ``src/api/a2a_dispatch.py`` 下沉：组织聚合事件属于 runtime 事件/队列语义，
-放在 runtime 域后，mgmt 侧只能经 ``src.domains.runtime.public`` 契约调用（H3），
-不再跨域 import API 装配模块。
-
-幂等键 ``org_agg:<dispatch_id>:<terminal_status>`` 由 events 唯一索引兜底；
-事件以 queued 持久化，由巡检 ``reconcile_queued_a2a`` 按 ``_not_before`` 补派。
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -19,10 +10,6 @@ from src.kernel.repo_key import from_repo_key
 
 def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
                           terminal_status: str) -> dict:
-    """批次进入终态时幂等持久化一条 org_aggregate 重排事件。
-
-    返回 ``{"status": "queued"|"dedup"|"skipped", "seq": N}``。
-    """
     from src.domains.mgmt.public import (
         get_pipeline_config,
         get_pipeline_transition,
@@ -72,7 +59,6 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
         "dispatch_revision": revision,
         "terminal_status": str(terminal_status or ""),
         "ref_seq": 0,
-        # 到点即可由巡检派发（sweeper 已确认批次终态）
         "_not_before": datetime.now(timezone.utc).isoformat(),
     }
     evt = {
@@ -104,7 +90,6 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
     except Exception as exc:  # noqa: BLE001 - 持久化失败不阻断批次 sweeper
         log.warning(f"org-aggregate: persist recheck event failed dispatch={dispatch_id}: {exc}")
         return {"status": "skipped", "seq": 0}
-    # 批次终态时才触发聚合节点，这里同步把组织 Issue stage 推进到聚合角色。
     try:
         from src.api.session_store import set_issue_stage
         set_issue_stage(repo_key, f"#{issue_number}", role, "org_aggregate")

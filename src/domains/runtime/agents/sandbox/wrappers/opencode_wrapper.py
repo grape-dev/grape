@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""opencode Wrapper — 在 CubeSandbox 沙箱内执行 opencode 命令。
-
-NDJSON 共享原语由 _ndjson_common.py 提供。
-本文件只定义 opencode 的启动命令 + session 降级重试逻辑。
-"""
 import os
 import sys
 

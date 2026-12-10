@@ -1,20 +1,3 @@
-"""SkillMaterializer——skill 物化 + {{SKILL_DIR}} 替换。
-
-独立类，不依赖 KnowledgeMaterializer 或 FileContentResolver。
-依赖 FileSink 接口（Bridge），不直接碰 sandbox。
-
-降级链（OBS zip → skill_files 文本，是降级关系）：
-① 有 OBS URL → sink.upload_skill 下载
-   成功 → 结束
-   失败 → 降级到 skill_files
-② skill_files 文本写入 → sink.write_file
-   成功 → 结束
-   失败 → 抛 SkillMaterializeError（skill 是 agent 前置依赖）
-③ 都没有（无 OBS URL 且无 skill_files）
-   → 不物化，替换 {{SKILL_DIR}}，继续
-
-日志上报通过 progress 回调（async），不直接依赖 client。
-"""
 
 import json
 import asyncio
@@ -24,10 +7,6 @@ log = logging.getLogger(__name__)
 
 
 class MaterializeStage:
-    """物化阶段常量——不裸写字符串，防止拼写错误。
-
-    progress 回调的 stage 参数用这些常量，不裸写字符串。
-    """
     SKILL_UPLOADED = "skill_uploaded"
     SKILL_UPLOAD_FAIL = "skill_upload_fail"
     SKILL_MATERIALIZED = "skill_materialized"
@@ -39,33 +18,18 @@ class MaterializeStage:
 
 
 class SkillMaterializeError(Exception):
-    """skill 物化失败——降级链全部失败时抛出，cloud_worker catch 后中断任务。"""
     pass
 
 
 class SkillMaterializer:
-    """Skill 物化——OBS zip → skill_files 降级 + {{SKILL_DIR}} 替换。
-
-    依赖 FileSink 接口（Bridge），不直接碰 sandbox。
-    日志上报通过 progress 回调（async），不直接依赖 client。
-    """
 
     def __init__(self, sink, env: dict, progress=None, log_tag: str = ""):
-        """
-        Args:
-            sink: FileSink 实例（Bridge 注入）
-            env: 环境变量 dict（取 SKILL_OBS_URL）
-            progress: async 回调 (stage: str, detail: str) -> None，用于日志上报。
-                      吞异常，不影响主流程。
-            log_tag: 日志前缀（如 "|engine:hermes"）
-        """
         self._sink = sink
         self._env = env
         self._progress_cb = progress
         self._log_tag = log_tag
 
     async def _progress(self, stage: str, detail: str = "") -> None:
-        """日志上报——吞异常，不影响主流程。"""
         if not self._progress_cb:
             return
         try:
@@ -74,10 +38,6 @@ class SkillMaterializer:
             pass
 
     async def materialize(self, task: dict, prompt: str) -> str:
-        """物化 skill + 替换 {{SKILL_DIR}}，返回替换后的 prompt。
-
-        降级全部失败时抛 SkillMaterializeError。
-        """
         _skill_obs_url = self._env.get("SKILL_OBS_URL", "")
         _skill_files = task.get("skill_files", "")
 
@@ -97,7 +57,6 @@ class SkillMaterializer:
 
         _materialized = False
 
-        # ① OBS zip 直连
         if _skill_obs_url:
             try:
                 await asyncio.to_thread(self._sink.upload_skill, _skill_obs_url)
@@ -143,10 +102,8 @@ class SkillMaterializer:
                 "skill materialize failed: OBS upload failed + skill_files fallback failed"
             )
 
-        # 替换 {{SKILL_DIR}}
         return self._replace_skill_dir(prompt)
 
     def _replace_skill_dir(self, prompt: str) -> str:
-        """替换 {{SKILL_DIR}} 占位符。"""
         _skill_dir = self._sink.skill_dir or '/home/user/repo/.skills'
         return prompt.replace("{{SKILL_DIR}}", _skill_dir)

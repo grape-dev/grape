@@ -1,17 +1,3 @@
-"""Issue #5206：skill_mismatch fail-closed 失败收敛出口。
-
-守卫（``[skill_mismatch]``、技能物化校验）拦截任务后，仅把事件/任务置 failed
-不足以让失败对外可见：Issue 长期停在 processing（仅 stalled=true）、负责人只能
-人工轮询 redispatch 才发现。本模块在守卫杀任务的收口处提供统一「失败收敛」：
-评论（含缺失文件清单 / mismatch 项）、Issue 状态收敛（awaiting_input / failed）、
-事件 payload 留痕（按 event seq 可追溯），并提供默认关闭的显式降级开关。
-
-设计约束（Spec v2）：
-- 不改变守卫 fail-closed 的判定逻辑本身，只补失败后的表达与收敛；
-- 降级开关 ``GRAPE_SKILL_MISMATCH_DEGRADE`` 默认关闭；开启时按可恢复处理
-  （awaiting_input）并记录降级原因，失败仍可观测（评论/事件照常写入）；
-- 收敛路径自身异常只记日志，绝不上抛，避免二次静默。
-"""
 from __future__ import annotations
 
 import os
@@ -26,7 +12,6 @@ db, db_lock = db_pair("runtime")
 DEGRADE_ENV = "GRAPE_SKILL_MISMATCH_DEGRADE"
 #: 事件 payload 收敛留痕键（按 event seq 可反查评论/状态）。
 CONVERGENCE_PAYLOAD_KEY = "_skill_mismatch_convergence"
-#: 技能一致性拒绝的统一标记（``skill_materialize.skill_mismatch_error`` 产出）。
 SKILL_MISMATCH_MARK = "[skill_mismatch]"
 #: 物料校验门禁拒绝标记。
 SKILL_GATE_MARK = "技能物化校验未通过"
@@ -35,12 +20,10 @@ _TRUTHY = ("1", "true", "yes", "on", "y")
 
 
 def degrade_enabled() -> bool:
-    """显式降级开关是否开启（默认关闭，每次调用读 env，运行期可调）。"""
     return str(os.environ.get(DEGRADE_ENV, "") or "").strip().lower() in _TRUTHY
 
 
 def is_skill_mismatch_reason(reason: str, diag: dict | None = None) -> bool:
-    """失败原因/诊断是否属于 skill_mismatch（守卫拦截）族。"""
     if str((diag or {}).get("code") or "") in ("skill_mismatch", "skill_gate"):
         return True
     text = str(reason or "")
@@ -48,11 +31,6 @@ def is_skill_mismatch_reason(reason: str, diag: dict | None = None) -> bool:
 
 
 def collect_missing_files(diag: dict | None, reason: str = "") -> list:
-    """缺失文件清单（供失败评论/通知，去重保序）。
-
-    来源优先级：diag 显式 ``missing_files`` → 绑定技能 ``SKILL.md``（未物化）→
-    本地/引擎缓存残留（actual 可能是将跑错的技能）。
-    """
     diag = diag or {}
     out: list = []
 
@@ -77,13 +55,6 @@ def collect_missing_files(diag: dict | None, reason: str = "") -> list:
 
 
 def is_recoverable(diag: dict | None, reason: str = "") -> bool:
-    """失败是否可补齐后重跑（awaiting_input）而非不可恢复（failed）。
-
-    判定口径：
-    - diag 显式 ``recoverable`` 布尔优先；
-    - 缺失文件 / 本地缓存残留 / 绑定技能未物化 → 可补齐重跑；
-    - 降级开关开启 → 一律按可恢复处理（调用方另记降级原因）。
-    """
     diag = diag or {}
     explicit = diag.get("recoverable")
     if isinstance(explicit, bool):
@@ -96,7 +67,6 @@ def is_recoverable(diag: dict | None, reason: str = "") -> bool:
 
 
 def build_convergence_status(diag: dict | None, reason: str = "") -> dict:
-    """计算收敛结论：{recoverable, degrade, degrade_reason, status}。"""
     _degrade = degrade_enabled()
     _recoverable = is_recoverable(diag, reason)
     _degrade_reason = ""
@@ -115,7 +85,6 @@ def build_convergence_status(diag: dict | None, reason: str = "") -> dict:
 
 def build_comment(repo_key: str, issue_number, seq: int, reason: str,
                   diag: dict | None, status: dict, agent_type: str = "") -> str:
-    """构造失败评论正文（含缺失文件清单 / mismatch 项 / event seq / 修复指引）。"""
     diag = diag or {}
     missing = collect_missing_files(diag, reason)
     _status = status.get("status") or "failed"
@@ -146,7 +115,6 @@ def build_comment(repo_key: str, issue_number, seq: int, reason: str,
 
 def build_notify_text(issue_number, reason: str, diag: dict | None,
                       status: dict) -> str:
-    """负责人/管理员通知正文（原因 + 缺失文件 + 可执行修复指引）。"""
     diag = diag or {}
     _num = str(issue_number or "").lstrip("#")
     missing = collect_missing_files(diag, reason)
@@ -166,7 +134,6 @@ def build_notify_text(issue_number, reason: str, diag: dict | None,
 
 
 def _default_post_comment(repo_key: str, issue_number, body: str) -> bool:
-    """默认评论投递（复用平台卡驱动 + 评论台账，bot 身份回帖）。"""
     from src.kernel.repo_key import from_repo_key, parse_repo_key
     from src.domains.mgmt.public import get_repo_token_with_refresh
     from src.domains.runtime.pipeline.event_pipeline import _post_issue_comment_ledgered
@@ -180,11 +147,6 @@ def _default_post_comment(repo_key: str, issue_number, body: str) -> bool:
 
 def _default_set_status(repo_key: str, issue_number, target: str,
                         reason: str = "") -> bool:
-    """默认状态收敛：可恢复 → awaiting_input（含 stage），否则 → failed。
-
-    awaiting_input 允许从 failed 回收（守卫已先写 failed 终态，这里是失败收敛的
-    覆盖，属同一次失败处置，不改变 fail-closed 的任务失败语义）。
-    """
     from src.kernel.issue_ident import card_ident_number
     num = card_ident_number(issue_number)
     if not num:
@@ -224,7 +186,6 @@ def _default_set_status(repo_key: str, issue_number, target: str,
 
 
 def _record_payload(seq: int, data: dict) -> None:
-    """把收敛结论写入 events.payload（幂等：已有则合并，保留首次失败现场）。"""
     if not seq:
         return
     import json
@@ -257,12 +218,6 @@ def _record_payload(seq: int, data: dict) -> None:
 def converge_skill_mismatch_failure(repo_key: str, issue_id, seq: int, reason: str,
                                     diag: dict | None = None, agent_type: str = "",
                                     *, poster=None, status_setter=None) -> dict:
-    """skill_mismatch 失败收敛统一出口（评论 + 状态 + 留痕）。
-
-    幂等：同一 ``seq`` 已收敛（events.payload 已有键）→ 直接返回 ``already``。
-    任何异常只记日志并保留可观测结论，绝不上抛阻断任务失败链路。
-    poster / status_setter 可注入（测试用）。
-    """
     out = {"converged": False, "reason": "", "seq": int(seq or 0)}
     if not is_skill_mismatch_reason(reason, diag):
         out["reason"] = "not_skill_mismatch"

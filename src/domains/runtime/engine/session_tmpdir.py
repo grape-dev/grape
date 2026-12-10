@@ -1,16 +1,3 @@
-"""Issue #2225：会话级唯一暂存目录。
-
-背景：共享 worker 上多个 Agent 会话曾共用 `/tmp/opencode/body.md` 等固定名文件，
-并发会话互相覆写，导致「把其他 Issue 的正文写进线上 Issue/PR」。
-
-本模块提供四件事：
-- 平台侧下发：`inject_session_tmpdir_env` 只把会话唯一路径写入 env（不建目录，
-  worker 可能在远端，服务端建目录只会留下本地空目录）。
-- worker 侧 ensure：`ensure_session_tmpdir` 创建并校验目录；平台变量缺失或不可写时
-  回退 `tempfile.mkdtemp` 并告警，禁止静默退回固定名。
-- 会话结束清理：`cleanup_session_tmpdir` 只删自身会话子目录，带根目录白名单校验。
-- 存量治理：sweeper 通过 `is_staging_path` 识别可清理的暂存路径（见 cleanup.py）。
-"""
 from __future__ import annotations
 
 import os
@@ -36,8 +23,6 @@ _PERSIST_PROBE_NAME = ".grape-session-persist-probe"
 _PERSIST_EXPECT_NAME = ".grape-session-persist-expect"
 _NONPERSIST_FLAG_NAME = ".grape-session-nonpersist"
 _PROBE_SEEN: dict[str, str] = {}
-# 进程内按 task key 登记工作区期望目录（`<workspace>/.tmp/<task-key>`，仅承载跨进程
-# 期望令牌）。声明路径可持久时也会创建它，因此 cleanup 必须能按 key 一并回收。
 _EXPECT_DIRS: dict[str, str] = {}
 # 本进程内已创建的会话目录（task key → 实际路径）。worker 结束清理通常直接读 env；
 # direct 执行路径的 finally 可能拿不到 env，用该登记表兜底清理，避免回退 mktemp 目录泄漏。
@@ -58,7 +43,6 @@ def _worker_temp_root(root: str | None = None) -> str:
 
 
 def staging_base(root: str | None = None) -> str:
-    """会话暂存根目录（worker 本机临时目录下的 opencode/）。"""
     return os.path.join(_worker_temp_root(root), STAGING_DIR_NAME)
 
 
@@ -69,27 +53,18 @@ def _safe_name(task_id: str) -> str:
 
 
 def platform_tmpdir(task_id: str, root: str = "/tmp") -> str:
-    """平台下发路径（POSIX 约定）；worker 不可用时自行回退。"""
     return os.path.join(root, STAGING_DIR_NAME, _safe_name(task_id))
 
 
 def workspace_tmpdir(workspace: str) -> str:
-    """任务工作区内的持久回退暂存根 `<workspace>/.tmp`（Issue #6017）。"""
     return os.path.join(str(workspace), WORKSPACE_TMP_DIR_NAME)
 
 
 def workspace_session_tmpdir(workspace: str, task_id: str) -> str:
-    """`<workspace>/.tmp/<task-key>`：会话级工作区回退目录（Issue #6017）。
-
-    平台注入的 ``TASK_TMPDIR`` 因只读卷不可写时回退到这里。相比直接复用
-    `<workspace>/.tmp` 根，按 task key 隔离可保证清理只删本会话 scratch，
-    不会误删共享/复用工作区里其他任务的临时产物。
-    """
     return os.path.join(workspace_tmpdir(workspace), _safe_name(task_id))
 
 
 def inject_session_tmpdir_env(env: dict, task_id: str, *, root: str | None = None) -> dict:
-    """平台侧：把会话级路径写入 env（不创建目录）。"""
     if env is None:
         env = {}
     path = platform_tmpdir(task_id, root=root or "/tmp")
@@ -108,11 +83,6 @@ def _declared_path(env: dict) -> str:
 
 
 def _try_prepare(path: str, *, private: bool = False) -> bool:
-    """创建目录并做一次可写探针（原子、失败即返回 False）。
-
-    ``private=True`` 用于工作区 `.tmp` 回退目录：按 Spec 要求设置仅本人可访问
-    权限（0o700），对已存在目录同样 chmod 收敛，避免 umask 022 留下 0755。
-    """
     if not path:
         return False
     try:
@@ -133,7 +103,6 @@ def _try_prepare(path: str, *, private: bool = False) -> bool:
 
 
 def _apply_fallback(env: dict, key: str, path: str, scope: str) -> dict:
-    """统一回填会话目录四键 + 进程内登记，避免各回退档重复赋值漂移。"""
     env[ENV_TASK_TMPDIR] = path
     env[ENV_SESSION_DIR] = path
     env[ENV_SESSION_KEY] = key
@@ -148,7 +117,6 @@ def _new_probe_token() -> str:
 
 
 def _try_write_persist_probe(path: str, token: str) -> bool:
-    """在声明目录写持久性探针（先写临时名再 rename，避免半截文件）。"""
     if not path or not token:
         return False
     try:
@@ -171,14 +139,6 @@ def _read_persist_probe(path: str) -> str:
 
 
 def _declared_persistent(path: str, expect_dir: str = "") -> bool:
-    """「存在且可写 ≠ 跨准备持久」的执行前校验：期望令牌持久化到工作区再比对。
-
-    旧行为只在本进程 `_PROBE_SEEN` 缓存里记期望，生产每任务只调用一次
-    `ensure_session_tmpdir`，新进程缓存为空会盲目信任声明路径。现把期望令牌持久到
-    工作区，**任何进程的首个 prepare（真正单次 prepare）**即可比对：令牌存在但探针
-    丢失/不匹配（两次 bash 块之间被清空）判非持久，回退工作区。首次准备（无期望令牌）
-    写探针 + 期望令牌并信任声明路径；写标记失败时 fail-open 回退旧行为，不阻断任务。
-    """
     real = os.path.realpath(path)
     if expect_dir:
         expected = _read_expect(expect_dir)
@@ -217,7 +177,6 @@ def _read_expect(expect_dir: str) -> str:
 
 
 def _write_expect(expect_dir: str, token: str) -> bool:
-    """在工作区写持久化期望令牌（先写临时名再 rename，避免半截文件）。"""
     if not expect_dir or not token:
         return False
     try:
@@ -243,11 +202,6 @@ def _ensure_expect_dir(ws_tmp: str, key: str = "") -> str:
 
 
 def _sandbox_tmpfs_nonpersistent(path: str) -> bool:
-    """沙箱把 `/tmp` 挂成私有 tmpfs（任务结束/重置即丢），声明路径在沙箱内不可持久。
-
-    Issue #6285：`GRAPE_AGENT_SANDBOX` 开启时 `/tmp` 为 tmpfs 隔离，宿主侧创建的
-    会话目录与沙箱内 `/tmp` 不是同一份；此时直接按非持久处理，回退工作区 `.tmp`。
-    """
     if not path:
         return False
     raw = (os.environ.get("GRAPE_AGENT_SANDBOX") or "").strip().lower()
@@ -267,7 +221,6 @@ def _nonpersist_flag_path(ws_tmp: str) -> str:
 
 
 def _mark_workspace_nonpersist(ws_tmp: str, declared: str) -> None:
-    """在持久工作区回退目录留标记：后续（含新进程）准备直接沿用回退，不再信任 `/tmp`。"""
     try:
         with open(_nonpersist_flag_path(ws_tmp), "w", encoding="utf-8") as fh:
             fh.write(declared)
@@ -282,25 +235,11 @@ def _workspace_marked_nonpersist(ws_tmp: str) -> bool:
 
 def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
                           workspace: str | None = None) -> dict:
-    """worker 侧：保证会话暂存目录存在且可写，返回回填后的 env。
-
-    优先级（与实现逐档对应）：
-    平台注入路径 → 工作区 `<workspace>/.tmp`（仅当平台变量已注入但不可写）
-    → worker 本地 `{临时目录}/opencode/{task_id}` → `mkdtemp`。
-    平台变量缺失或路径不可写时告警，绝不静默退回固定名。
-
-    Issue #6017：反馈环境里 `/tmp`、``HOME/.cache`` 均为只读卷，原实现三档全失败后
-    env 仍指向不可写的声明路径，临时产物只能落进仓库工作区。新增工作区 `.tmp`
-    回退——位于任务 worktree 内、任务生命周期内持久、跨 bash 调用可达，且交付判定
-    已把 `.tmp/` 当平台物化产物排除。
-    """
     env = env if isinstance(env, dict) else {}
     key = _safe_name(task_id)
     declared = _declared_path(env)
     ws_tmp = workspace_session_tmpdir(workspace, key) if (declared and workspace) else ""
     if workspace:
-        # Issue #6285：登记工作区根，cleanup 时据此回收 `<workspace>/.tmp/<task-key>`
-        # 期望目录（声明路径可持久时也会创建，必须与会话目录一并删除）。
         env[ENV_WORKSPACE] = workspace
     prior_nonpersist = _workspace_marked_nonpersist(ws_tmp)
     fallback_reason = ""
@@ -382,14 +321,6 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
 
 def verify_session_tmpdir(env: dict, *, root: str | None = None,
                           workspace: str | None = None) -> dict:
-    """执行前校验：复核当前会话目录的跨块持久性，清空则切到工作区回退。
-
-    与 `ensure_session_tmpdir` 的「任务准备（首次建立/写入首个令牌）」不同，本函数只做
-    校验、不写首个令牌：若 env 当前指向声明路径，且工作区存在此前准备的期望令牌，但声明
-    目录探针丢失/不匹配（两次 bash 块之间被清空），立即把 env 切到工作区
-    `<workspace>/.tmp/<task-key>` 回退；其余情况原样返回（幂等），供执行器在真正执行
-    任务/读取锚点前再校验一次（Spec「每次任务准备 + 执行前校验」）。
-    """
     env = env if isinstance(env, dict) else {}
     key = str(env.get(ENV_SESSION_KEY) or "").strip()
     path = _declared_path(env)
@@ -424,11 +355,6 @@ def _staging_roots(root: str | None = None) -> list[str]:
 
 
 def is_staging_path(path: str, *, root: str | None = None) -> bool:
-    """路径是否属于本模块创建/下发的暂存目录（且不是根本身）。
-
-    只允许两类：`{临时目录}/opencode/...`（含 /tmp/opencode），以及 mktemp 回退
-    直接落在临时目录下的 `opencode-*`。其它路径一律拒绝，避免误删系统文件。
-    """
     if not path:
         return False
     real = os.path.realpath(path)
@@ -453,7 +379,6 @@ def is_staging_path(path: str, *, root: str | None = None) -> bool:
 
 
 def _workspace_expect_dir(env: dict) -> str:
-    """从 env 反查工作区期望目录 `<workspace>/.tmp/<task-key>`（用于会话结束清理）。"""
     ws = str((env or {}).get(ENV_WORKSPACE) or "").strip()
     key = str((env or {}).get(ENV_SESSION_KEY) or "").strip()
     if not ws or not key:
@@ -462,7 +387,6 @@ def _workspace_expect_dir(env: dict) -> str:
 
 
 def _remove_session_dir(path: str, *, root: str | None = None) -> bool:
-    """删除单个会话暂存子目录，带根目录白名单校验与进程内登记回收。"""
     if not path:
         return False
     if not is_staging_path(path, root=root):
@@ -479,11 +403,6 @@ def _remove_session_dir(path: str, *, root: str | None = None) -> bool:
 
 
 def cleanup_session_tmpdir(env: dict, *, root: str | None = None) -> bool:
-    """会话结束清理自身暂存子目录；非白名单路径拒绝删除。
-
-    Issue #6285：声明路径可持久时，工作区 `<workspace>/.tmp/<task-key>` 仅承载跨进程
-    持久性期望令牌；会话结束必须与声明路径一并清理，避免每个任务在工作树留下未跟踪目录。
-    """
     env = env if isinstance(env, dict) else {}
     path = _declared_path(env)
     ws_expect = _workspace_expect_dir(env)
@@ -505,11 +424,6 @@ def cleanup_session_tmpdir(env: dict, *, root: str | None = None) -> bool:
 
 
 def cleanup_session_tmpdir_by_key(task_id: str, *, root: str | None = None) -> bool:
-    """按 task key 清理（供拿不到 env 的执行路径 finally 兜底）。
-
-    Issue #6285：同时回收按 key 登记的工作区期望目录，避免声明路径可持久时遗留
-    `<workspace>/.tmp/<task-key>` 未跟踪目录。
-    """
     key = _safe_name(task_id)
     path = _CREATED.pop(key, None)
     ws_expect = _EXPECT_DIRS.pop(key, None)

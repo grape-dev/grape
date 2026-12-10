@@ -1,18 +1,3 @@
-"""worker/engine → 主控 的平台卡契约客户端（Issue #3632）。
-
-3 库 4 进程下 worker 引擎进程的启动环境只有 `RUNTIME_TOKEN` +
-`RUNTIME_SERVER_URL`（没有任何 `GRAPE_DSN_*`），因此它读不到
-`grape_t_repo_platforms`（mgmt 域真源）。平台卡只能经主控的只读契约取回：
-
-    GET {RUNTIME_SERVER_URL}/api/runtime/platform-cards
-    Authorization: Bearer <RUNTIME_TOKEN>
-    → {"cards": {provider: {卡字段...}}}
-
-本模块只做"一次契约调用"这一件事（地址/令牌/超时/响应整形），
-不缓存、不回落、不打业务日志——回落策略属于 `card_sources` 的来源对象，
-缓存/TTL 属于门面（`platform_card`）。这样契约通道可以被独立替换
-（例如将来改走 GSB 服务发现）而不动取卡链。
-"""
 from __future__ import annotations
 
 import json
@@ -36,11 +21,6 @@ _TIMEOUT_MAX = 30.0
 
 
 def resolve_card_timeout(explicit: float | None = None) -> float:
-    """解析单次取卡超时（秒）：显式值 > `GRAPE_PLATFORM_CARD_TIMEOUT` > 默认。
-
-    解析一律**带守卫**：非数字 / ≤0 / >30s 都回落默认并告警——裸 float() 抛异常
-    会被调用点的 try/except 吞成"取卡失败"，等于把配置错误伪装成网络故障。
-    """
     if explicit is not None:
         return float(explicit)
     raw = (os.environ.get(_TIMEOUT_ENV) or "").strip()
@@ -60,21 +40,11 @@ def resolve_card_timeout(explicit: float | None = None) -> float:
 
 
 class PlatformCardContractError(RuntimeError):
-    """契约取卡失败（不可达 / 非 2xx / 响应格式非法）。"""
+    pass
 
 
 class PlatformCardUnavailableError(PlatformCardContractError):
-    """取卡通道**本身**不可用：网络/超时、HTTP 5xx、或服务端显式回 `error`
-    （`platform_cards_unavailable` —— 主控读 mgmt 表失败）。
-
-    与「平台未注册」严格区分，这是两类完全不同的故障：
-      · 本异常  → 修链路（主控是否可达 / RUNTIME_TOKEN 是否有效 / 表是否可读）；
-      · 平台未注册（`PlatformCardMissingError.code=platform_not_registered`）
-        → 去配卡。
-    为什么必须区分（2026-11-21）：服务端一直以 `{"cards": {}, "error": ...}` 形式
-    报告故障（绝不 5xx），但客户端只取 `cards` 并把它当"没有卡"，装配层随即回落
-    到代码默认卡（不含 gitee），最终任务侧看到的是 `platform_not_registered` ——
-    把系统性故障伪装成"平台没注册"，排查方向被带偏。"""
+    pass
 
 
 #: 取卡失败后的重试次数与间隔（仅对 `PlatformCardUnavailableError` 生效；
@@ -84,17 +54,6 @@ _RETRY_DELAY = 0.5
 
 
 class PlatformCardContractClient:
-    """主控平台卡只读契约的客户端（worker 侧唯一取卡通道）。
-
-    Args:
-        base_url: 主控 runtime 基址；缺省读 `RUNTIME_SERVER_URL`（拆地址部署时
-                  worker 的回连基址，与 A2A/tasks 同一口径）。
-        token:    runtime 凭证；缺省读 `RUNTIME_TOKEN`。
-        timeout: 单次取卡超时上限（秒）；缺省读 `GRAPE_PLATFORM_CARD_TIMEOUT`，
-                 再缺省用 `_DEFAULT_CARD_TIMEOUT`（10.0s）。取卡在任务准备关键
-                 路径上；失败路径另有 1 次重试（`_RETRY_DELAY`），最坏等待约 20.5s。
-        opener:  注入点（测试用），默认 `urllib.request.urlopen`。
-    """
 
     PATH = "/api/runtime/platform-cards"
 
@@ -110,7 +69,6 @@ class PlatformCardContractClient:
 
     @property
     def timeout(self) -> float:
-        """单次超时（秒），**调用期**解析（显式参数 > 环境变量 > `_DEFAULT_CARD_TIMEOUT`）。"""
         return resolve_card_timeout(self._timeout)
 
     @property
@@ -132,20 +90,10 @@ class PlatformCardContractClient:
         return (os.environ.get("RUNTIME_TOKEN") or "").strip()
 
     def configured(self) -> bool:
-        """是否具备发起契约的条件（非 worker 进程为 False，属正常路径）。"""
         return bool(self.base_url and self.token)
 
-    # ---- 契约调用 ------------------------------------------------------------
 
     def fetch_cards(self) -> dict[str, dict]:
-        """取回 `{provider: 卡字段 raw}`；失败抛 `PlatformCardContractError` 系。
-
-        返回值里不含凭据列——由服务端契约端点保证（mgmt 原语的列白名单），
-        客户端不做二次裁剪，避免出现第二份投影。
-
-        可重试的失败（网络 / 超时 / 5xx / 服务端 `error`）最多尝试
-        `_RETRY_ATTEMPTS` 次；不可重试的失败（401/403/404、响应格式非法）立即抛。
-        """
         if not self.configured():
             raise PlatformCardContractError("未配置 RUNTIME_SERVER_URL / RUNTIME_TOKEN")
         last: PlatformCardUnavailableError | None = None
@@ -163,7 +111,6 @@ class PlatformCardContractClient:
         raise last
 
     def _fetch_once(self) -> dict[str, dict]:
-        """单次契约调用（不含重试）。见 `fetch_cards` 的失败分类。"""
         url = f"{self.base_url}{self.PATH}"
         req = urllib.request.Request(
             url,
@@ -221,20 +168,6 @@ class PlatformCardContractClient:
 
 
 class PlatformCardContractServer:
-    """平台卡契约的**服务端**（runtime 进程内）：把 mgmt 契约行整形成对外响应。
-
-    为什么服务端也建模成对象：契约两侧（worker 客户端 / 主控服务端）共用
-    `PATH` 与响应结构，任何一侧单独改都会静默破坏对端；放在同一模块里，
-    契约的"形状"只有一个定义点。
-
-    数据来源必须是**跨域契约**（`get_service("mgmt").get_repo_platform_cards()`），
-    不是直读 `grape_t_repo_platforms`：3 库 4 进程下该表归 mgmt 域，runtime 进程
-    只持有 mgmt 的 DSN/契约，不持有它的表；经契约还能同时覆盖单库与拆库两种
-    拓扑（矩阵恒 lib 时走 Local，将来解禁远程调用时自动走 Remote）。
-
-    Args:
-        mgmt_service: 注入点（测试用）；缺省 `get_service("mgmt")`。
-    """
 
     def __init__(self, mgmt_service=None):
         self._mgmt = mgmt_service
@@ -247,12 +180,6 @@ class PlatformCardContractServer:
         return get_service("mgmt")
 
     def snapshot(self, enabled_only: bool = True) -> dict:
-        """返回 `{"cards": {provider: 卡字段...}}`；失败带 `error`，绝不打 5xx。
-
-        失败降级为"空卡 + error 标记"而不是抛异常：worker 侧据此打 WARNING 并
-        回落文件卡/代码默认（fail-open 且响亮）；若这里 500，worker 只会看到
-        "取卡失败"而拿不到"表读不了"这一层信息。
-        """
         from src.kernel.config import log  # noqa: PLC0415
 
         try:

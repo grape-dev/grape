@@ -1324,6 +1324,7 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            "list_user_ids_by_open_id", "get_feishu_open_id", "list_all_user_ids",
            "find_repo_key_in", "list_alert_user_ids", "get_user_id_by_mapping_column",
            "get_account_id_by_username", "get_account_username_by_id",
+           "nicknames_by_usernames",
            # 需求中心（runtime/issues_center）外域读：仓库镜像 + 平台登录名（任意拓扑）
            "mapping_user_id_preferring_account", "platform_login_by_user_id_any",
            "repo_key_exists_any", "repo_keys_existing_any",
@@ -3753,6 +3754,41 @@ def usernames_by_ids(user_ids) -> dict:
     with db_registry.cursor("mgmt") as c:
         c.execute(f"SELECT id, username FROM grape_accounts WHERE id IN ({ph})", tuple(keys))
         return {r[0]: (r[1] or "") for r in c.fetchall()}
+
+
+def nicknames_by_usernames(usernames) -> dict:
+    """批量按账号名（大小写不敏感）取昵称 {username_lower: nickname}。
+
+    需求中心列表/详情展示人员昵称时一次批量查，避免逐行 N+1。账号不存在或昵称
+    为空串时该键缺省，调用方自行回退账号名。
+    """
+    keys = sorted({str(u).strip().lower() for u in (usernames or []) if str(u).strip()})
+    if not keys:
+        return {}
+    # username_lower 生成列只在 MySQL 存在（SQLite 是 LOWER(username) 表达式索引、无此列）。
+    # MySQL 下 WHERE LOWER(username) 用不上索引会整表扫，故优先查生成列；未命中（历史行
+    # 未回填）或该列不可用时回退函数匹配，口径同 get_account_id_by_username。
+    from src.kernel import db_registry
+    from src.kernel.session_manager import _is_mysql_backend
+    _use_lower_col = db_registry.uses_own_dsn("mgmt") or _is_mysql_backend()
+    out: dict = {}
+    with _any_cursor() as c:
+        if _use_lower_col:
+            ph = ",".join(["?"] * len(keys))
+            c.execute(f"SELECT username_lower, nickname FROM grape_accounts "
+                      f"WHERE username_lower IN ({ph})", tuple(keys))
+            for r in (c.fetchall() or []):
+                out[r[0]] = r[1] or ""
+            missing = [k for k in keys if k not in out]
+        else:
+            missing = list(keys)
+        if missing:
+            ph2 = ",".join(["?"] * len(missing))
+            c.execute(f"SELECT LOWER(username), nickname FROM grape_accounts "
+                      f"WHERE LOWER(username) IN ({ph2})", tuple(missing))
+            for r in (c.fetchall() or []):
+                out.setdefault(r[0], r[1] or "")
+    return out
 
 
 def sandbox_provider_credential_ids(provider_ids) -> dict:

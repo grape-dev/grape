@@ -168,7 +168,7 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
         runs_inc("run_not_found")
         raise _run_not_found(run_id)
 
-    task = tasks[-1] if tasks else {}  # takeover 重派同 run 复用 → 取最新执行实例
+    task = tasks[-1] if tasks else {}
     repo_key = task.get("repo_key") or (sessions[0].get("repo_key") if sessions else "")
     if not repo_key:
         raise _run_not_found(run_id)
@@ -181,7 +181,6 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
     issue_id = task.get("issue_id") or (sessions[0].get("issue_id") if sessions else "")
     events: list[dict] = []
     if not _form_ok:
-        # 非规范形态不做 LIKE 反查（events 为增强项，缺省不影响主体）
         log.info(f"runs status: non-canonical run_id form, skipping events LIKE "
                  f"lookup run={run_id[:4]}***")
     else:

@@ -295,16 +295,20 @@ def _snapshot_read_lock():
     return _lock()
 
 
-def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str]:
+def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     """Issue #3927：短锁快照读——只取行，不做聚合。
 
-    只发两条 SELECT 并 fetchall（取窗口内终态行 + 最近一条状态），聚合计算
-    在 `_aggregate_task_rows` 里锁外完成，避免 COUNT/SUM 大扫描 + 逐行判断占用
-    进程级 `_lock()`。MySQL 下快照读整体不持进程锁。异常时返回空快照。
+    取窗口内终态行 + 最近一条状态 + 零有效交付计数（Issue #6405 独立维度），
+    聚合计算在 `_aggregate_task_rows` 里锁外完成，避免 COUNT/SUM 大扫描 +
+    逐行判断占用进程级 `_lock()`。MySQL 下快照读整体不持进程锁。
+    异常时返回空快照。
     """
     rows: list = []
     last_status = ""
+    zero_delivery = 0
     try:
+        from src.domains.runtime.engine.result_validity import zero_delivery_categories
+        _zc = zero_delivery_categories()
         with lock_owner(f"health:stats:{runtime_id}"):
             with _snapshot_read_lock():
                 c = _db().cursor()
@@ -334,12 +338,26 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str]:
                 last = c.fetchone()
                 if last:
                     last_status = last[0] or ""
+                # Issue #6405：零有效交付独立计数——不进入 total/failed，不改写
+                # 健康分公式；仅作 runtime 维度可观测口径（旧库缺列时保持 0）。
+                try:
+                    _ph = ",".join("?" for _ in _zc)
+                    c.execute(
+                        "SELECT COUNT(*) FROM agent_tasks "
+                        "WHERE runtime_id=? AND created_at >= ? "
+                        f"AND failure_category IN ({_ph})",
+                        (runtime_id, window, *_zc))
+                    _row = c.fetchone()
+                    zero_delivery = int(_row[0] or 0) if _row else 0
+                except Exception:
+                    zero_delivery = 0
     except Exception as e:
         log.warning(f"health_scorer: snapshot_task_rows failed for runtime={runtime_id}: {e}")
-    return rows, last_status
+    return rows, last_status, zero_delivery
 
 
-def _aggregate_task_rows(rows: list, decay: str, last_status: str = "") -> dict:
+def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
+                         zero_delivery: int = 0) -> dict:
     """Issue #3927：锁外聚合（纯函数，便于单测/无锁调用）。
 
     口径与原 SQL 聚合一致：
@@ -409,6 +427,8 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "") -> dict:
         "consecutive_failures": consec,
         "last_failure_at": last_failure_at,
         "last_status": last_status or "",
+        # Issue #6405：零有效交付计数（独立维度，不参与健康分公式）。
+        "zero_delivery": int(zero_delivery or 0),
     }
 
 
@@ -434,8 +454,9 @@ def _fetch_task_stats(runtime_id: int) -> dict:
     """
     window = _to_sql_utc(_effective_window_start(runtime_id))
     decay = _decay_start()
-    rows, last_status = _snapshot_task_rows(runtime_id, window)
-    return _aggregate_task_rows(rows, decay, last_status=last_status)
+    rows, last_status, zero_delivery = _snapshot_task_rows(runtime_id, window)
+    return _aggregate_task_rows(rows, decay, last_status=last_status,
+                                zero_delivery=zero_delivery)
 
 
 def _fetch_heartbeat(runtime_id: int) -> bool:
@@ -678,6 +699,7 @@ def _compute_and_persist(runtime_id: int) -> dict:
         "failed_tasks": stats["failed"],
         "failed_tasks_effective": int(failed_effective),
         "completed_tasks": stats["completed"],
+        "zero_delivery_tasks": int(stats.get("zero_delivery") or 0),
         "consecutive_failures": stats["consecutive_failures"],
         "failure_rate": round(stats["failed"] / stats["total"], 4) if stats["total"] > 0 else 0.0,
         "last_status": stats["last_status"],
@@ -718,14 +740,15 @@ def _persist_score(data: dict):
                         "INSERT OR REPLACE INTO runtime_health_scores "
                         "(runtime_id, health_score, total_tasks, failed_tasks, completed_tasks, "
                         "consecutive_failures, failure_rate, last_status, window_days, updated_at, "
-                        "failed_tasks_effective, last_failure_at) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "failed_tasks_effective, last_failure_at, zero_delivery_tasks) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (data["runtime_id"], data["health_score"], data["total_tasks"],
                          data["failed_tasks"], data["completed_tasks"],
                          data["consecutive_failures"], data["failure_rate"],
                          data["last_status"], data["window_days"], data["updated_at"],
                          data.get("failed_tasks_effective", 0),
-                         data.get("last_failure_at", "")))
+                         data.get("last_failure_at", ""),
+                         int(data.get("zero_delivery_tasks") or 0)))
                 except Exception:
                     # 旧库未迁移（新列缺失）→ 降级旧列集
                     c.execute(
@@ -769,7 +792,7 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
                 c.execute(
                     "SELECT health_score, total_tasks, failed_tasks, completed_tasks, "
                     "consecutive_failures, failure_rate, last_status, window_days, updated_at, "
-                    "failed_tasks_effective, last_failure_at "
+                    "failed_tasks_effective, last_failure_at, zero_delivery_tasks "
                     "FROM runtime_health_scores WHERE runtime_id=?",
                     (runtime_id,))
                 row = c.fetchone()
@@ -788,6 +811,7 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
                     "updated_at": row[8] or "",
                     "failed_tasks_effective": int(row[9] or 0),
                     "last_failure_at": row[10] or "",
+                    "zero_delivery_tasks": int(row[11] or 0) if len(row) > 11 else 0,
                 }
                 data.update(_derive_health_flag(data))
                 data.update(_session_fields(runtime_id))
@@ -926,6 +950,7 @@ def _empty_score(runtime_id: int) -> dict:
         "failed_tasks": 0,
         "failed_tasks_effective": 0,
         "completed_tasks": 0,
+        "zero_delivery_tasks": 0,
         "consecutive_failures": 0,
         "failure_rate": 0.0,
         "last_status": "",

@@ -1,16 +1,3 @@
-"""Telegram InlineKeyboard 组装 + callback_data 短码编解码（Issue #1613 §3.4）。
-
-Telegram 的 `callback_data` 只有 **1–64 字节（UTF-8）**，这是本渠道唯一的硬设计约束：
-  - 常规动作压成短码 `verb:参数...`，如 `b:2`（bind 第 2 项）、`h`（help）、
-    `fd:12:34`（finding-dispatch 的 exec_id:finding_id）；
-  - 短码放不下（如 finding-scene 带 UUID scene_id）→ 生成 `c:<cid>`（8 位 base36），
-    完整 action_payload 记入 `TelegramCardLedger`（内存 + 可选持久化钩子），回调按 cid 回查；
-  - 映射表也放不下 → 编码返回 None，渲染层把按钮降级为「回复 `/命令`」文本，
-    计 `card_action_unsupported`（不静默丢动作）。
-
-按钮上限与 Slack 对齐：**总数 ≤25，每行 ≤8**（官方无总数硬上限，但消息体积与体验在此
-附近显著下降）。超出部分转文本提示。
-"""
 from __future__ import annotations
 
 import itertools
@@ -47,7 +34,6 @@ _VERBS = {
 }
 _VERB_TO_ID = {verb: action_id for action_id, verb in _VERBS.items()}
 
-# 无位置参数动作的参数顺序（短码按此顺序拼接，decode 时还原）
 _PARAM_ORDER = {
     "finding-list": ("exec_id",),
     "finding-select": ("exec_id", "finding_id"),
@@ -74,7 +60,6 @@ _DEFAULT_LEDGER: "TelegramCardLedger | None" = None
 
 
 def default_ledger() -> "TelegramCardLedger":
-    """进程级共享台账：renderer 写入的 cid 由 channel 回调侧回查。"""
     global _DEFAULT_LEDGER
     if _DEFAULT_LEDGER is None:
         _DEFAULT_LEDGER = TelegramCardLedger()
@@ -82,7 +67,6 @@ def default_ledger() -> "TelegramCardLedger":
 
 
 class TelegramCardLedger:
-    """cid → 完整 action_payload 台账（进程内有界；可选持久化钩子）。"""
 
     def __init__(self, max_entries: int = LEDGER_MAX_ENTRIES,
                  persist: Callable[[str, dict], None] | None = None,
@@ -130,7 +114,6 @@ class TelegramCardLedger:
 
 
 def _encode_simple(action: Action) -> str | None:
-    """尝试生成完整语义短码；放不下返回 None（调用方回落台账/降级）。"""
     verb = _VERBS.get(action.id)
     if verb is None:
         return None
@@ -153,7 +136,6 @@ def _encode_simple(action: Action) -> str | None:
 
 def encode_callback_data(action: Action,
                          ledger: TelegramCardLedger | None = None) -> str | None:
-    """Action → callback_data（≤64 字节）；短码放不下则走台账；都放不下返回 None。"""
     if action.url:
         return None
     simple = _encode_simple(action)
@@ -169,10 +151,6 @@ def encode_callback_data(action: Action,
 
 def decode_callback_data(data: str,
                          ledger: TelegramCardLedger | None = None) -> dict:
-    """callback_data → action_payload（{"cmd": ..., **params}）。
-
-    无法识别返回空字典（调用方丢弃，不抛异常穿透轮询循环）。
-    """
     raw = str(data or "")
     if not raw:
         return {}
@@ -202,7 +180,6 @@ def decode_callback_data(data: str,
 
 def button_element(action: Action,
                    ledger: TelegramCardLedger | None = None) -> dict | None:
-    """语义动作 → inline_keyboard 按钮；url 动作用 url 按钮；无法编码返回 None。"""
     label = (action.label or action.id or "").strip() or "操作"
     text = label[:MAX_BUTTON_TEXT]
     if action.url:
@@ -227,7 +204,6 @@ def action_hint(action: Action) -> str:
 def inline_keyboard(actions: list[Action],
                     ledger: TelegramCardLedger | None = None
                     ) -> tuple[list[list[dict]], list[str]]:
-    """动作列表 → (inline_keyboard 行, 降级提示行)。总数 ≤25、每行 ≤8。"""
     rows: list[list[dict]] = []
     hints: list[str] = []
     row: list[dict] = []

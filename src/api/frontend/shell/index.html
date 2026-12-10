@@ -63,14 +63,14 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   outline:none;transition:border-color .15s ease,box-shadow .15s ease}
 .sb-sel .sb-repopick-trigger:hover{border-color:var(--a)}
 .sb-sel .sb-repopick-trigger:focus-visible{border-color:var(--a);box-shadow:0 0 0 3px var(--hover-accent)}
-.sb-sel .sb-repopick-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;text-align:left}
+.sb-sel .sb-repopick-label{overflow-wrap:anywhere;word-break:break-word;white-space:normal;min-width:0;flex:1;text-align:left}
 .sb-sel .sb-repopick-label.is-placeholder{color:var(--t3)}
 .sb-sel .sb-repopick-caret{color:var(--t3);font-size:10px;flex-shrink:0}
 /* 弹层尺寸单一来源（架构守护 B2/C1）：CSS 变量是唯一出处，JS 通过
    getComputedStyle 读取，不再各自写 70vh / 420px 两套上限。
-   420px = 搜索区+来源区约 110px + 约 8 条仓库（含分组标题）；300px 保证
-   owner/repo 可读截断；8px = 视口安全边；6px = 与触发器的绑定间隙。 */
-.sb-repopanel{--rp-max-h:420px;--rp-min-w:300px;--rp-edge:8px;--rp-gap:6px;
+   420px = 搜索区+来源区约 110px + 约 8 条仓库（含分组标题）；360px 保证
+   40 字符 owner/repo 在列表项完整可读；8px = 视口安全边；6px = 与触发器的绑定间隙。 */
+.sb-repopanel{--rp-max-h:420px;--rp-min-w:360px;--rp-edge:8px;--rp-gap:6px;
   position:fixed;z-index:10001;display:flex;flex-direction:column;max-height:var(--rp-max-h);
   box-sizing:border-box;padding:8px;border:0.5px solid var(--b);border-radius:12px;
   background:var(--c);color:var(--t);box-shadow:0 12px 32px rgba(0,0,0,.18);overflow:hidden}
@@ -97,14 +97,14 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 .sb-repolist{overflow-y:auto;min-height:0;flex:1;padding-top:2px}
 .sb-repogroup{padding:6px 8px 2px;font-size:10px;font-weight:600;letter-spacing:.04em;
   text-transform:uppercase;color:var(--t3)}
-.sb-repoopt{display:flex;align-items:center;gap:6px;width:100%;padding:6px 8px;border:none;
+.sb-repoopt{display:flex;align-items:flex-start;gap:6px;width:100%;padding:6px 8px;border:none;
   border-radius:7px;background:transparent;color:var(--t);font:inherit;font-size:12px;
-  line-height:1.4;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  line-height:1.4;text-align:left;cursor:pointer;white-space:normal;overflow-wrap:anywhere;word-break:break-word}
 .sb-repoopt:hover{background:var(--hover-accent)}
 .sb-repoopt.is-selected{font-weight:600}
 .sb-repoopt-add{color:var(--a);font-weight:600}
 .sb-repoopt-icon{display:inline-flex;align-items:center;flex-shrink:0;color:var(--t2)}
-.sb-repoopt-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.sb-repoopt-text{overflow-wrap:anywhere;word-break:break-word;white-space:normal;min-width:0;flex:1}
 .sb-repoopt-empty{padding:10px 8px;font-size:11px;color:var(--t3)}
 </style>
 </head>
@@ -395,12 +395,12 @@ function _toggleAppLang(){
 <script src="/static/js/api.js?v=46" defer></script>
 <script src="/static/js/pwd-blocklist.js?v=3" defer></script><!-- 改密/设密预检消费（复核 #3） -->
 <script src="/static/js/worker-name.js?v=2" defer></script><!-- worker 显示名统一取值（Issue #701：rc.name 唯一来源 + 空名占位） -->
-<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=165"></script>
+<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=166"></script>
 <script type="module" src="/static-vue/viewjs/pipeline.js?v=63"></script>
 <script type="module" src="/static-vue/viewjs/agent-view.js?v=56"></script>
 <script type="module" src="/static-vue/viewjs/event-view.js?v=81"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=75"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=58"></script>
-<script type="module" src="/static-vue/viewjs/repos-view.js?v=87"></script>
-<script type="module" src="/static-vue/viewjs/issues-view.js?v=99"></script>
+<script type="module" src="/static-vue/viewjs/repos-view.js?v=86"></script>
+<script type="module" src="/static-vue/viewjs/issues-view.js?v=100"></script>
 <script type="module" src="/static-vue/viewjs/account-view.js?v=75"></script>
 <script type="module" src="/static-vue/viewjs/scene-market.js?v=71"></script>
 <script type="module" src="/static-vue/viewjs/skills-view.js?v=109"></script>

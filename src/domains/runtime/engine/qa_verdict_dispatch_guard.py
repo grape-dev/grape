@@ -1,21 +1,3 @@
-"""Issue #5034：A2A 派发 coding 前「最新 QA verdict 与 PR head 对齐」去重门禁。
-
-背景：PR #564 复审已在同一 head 通过（pipeline seq=138566）后，派发链仍按首轮
-Required 清单再次交办 coding，造成无效复核与重复实现。
-
-本模块提供两类纯函数能力，供 ``/api/a2a`` 派发入口在**建事件之前**调用：
-
-1. ``latest_qa_verdict``：按 (repo, pr) 读最近一条 qa a2a 事件（seq 最大 = 评论/
-   流水线顺序最新），结论复用 ``qa_gate.classify_qa_conclusion``（pass/fail/
-   unknown），head sha 优先取派发时落库的 ``payload._review_head_sha``，缺失时
-   从 context/result 的 commit/head 文本回溯（兼容 #5034 之前的存量事件）。
-2. ``evaluate_coding_dispatch``：实时读取 PR 当前 head sha 并对齐判定。
-   - pass + head 一致 → ``block``（不再派发 coding，由调用方写 event_skipped 留痕）；
-   - fail + head 一致 → 首次放行并以最新一轮结论刷新 context；同 verdict 已派发
-     过 → ``dedupe``（幂等键 (repo, pr, head_sha, verdict)，命中仅留痕）；
-   - head 不一致 / 无 verdict / 结论不可解析 / 读取异常 → fail-open 放行并告警，
-     守卫缺陷不得阻断正常调度。
-"""
 from __future__ import annotations
 
 import re
@@ -102,7 +84,6 @@ except Exception as _e:  # noqa: BLE001
 
 
 def _metrics_guard_inc(action: str, reason: str) -> None:
-    """埋点失败不改变门禁判定（Metrics 不可用 = fail-open 观测）。"""
     if _qa_verdict_guard_total is not None:
         try:
             _qa_verdict_guard_total.labels(action=action, reason=reason or "noop").inc()
@@ -120,13 +101,31 @@ _HEAD_FIELDS = ("delivery_sha", "_review_head_sha", "review_head_sha",
 # Issue #5034 R2：复用 #4842 的有界重试，避免一次抖动即 fail-open 放行重复派发。
 _LIVE_HEAD_ATTEMPTS = 3
 
+# Issue #6406：派发侧显式 head 锚点（worktree HEAD / 已确认交付 head）。它与远端
+# `pulls.get(head).sha` 同为可核验的提交锚点；adopted tip / pushed commit 是 transfer
+# 诊断字段，rebase/force-push 期间会短暂分叉，只作诊断日志，不参与对齐判定。
+_DISPATCH_HEAD_ANCHOR_FIELDS = (
+    "_worktree_head_sha", "worktree_head_sha",
+    "head_sha", "_head_sha",
+    "delivery_sha", "_delivery_sha",
+)
+_ADOPTED_TIP_FIELDS = ("adopted_tip_sha", "_adopted_tip_sha",
+                       "adopted_tip", "_adopted_tip")
+_PUSHED_COMMIT_FIELDS = ("pushed_commit_sha", "_pushed_commit_sha",
+                         "pushed_commit", "_pushed_commit")
+
+# Issue #6406：显式 head 锚点对齐/失配两条放行 reason，区别于 verdict 对齐的
+# REASON_VERDICT_ALIGNED。
+REASON_HEAD_ANCHOR_ALIGNED = "head_anchor_aligned_reanchor"
+REASON_HEAD_ANCHOR_MISMATCH = "head_anchor_mismatch_fail_open"
+REANCHOR_FIELD = "head_sha"
+
 
 def _normalize_pr(pr_number) -> str:
     return str(pr_number or "").strip().lstrip("#")
 
 
 def _sha_aligned(a: str, b: str) -> bool:
-    """head sha 对齐判定（Issue #5514 QA：统一委托 kernel.sha_snapshot.same_commit）。"""
     from src.kernel.sha_snapshot import same_commit
     return same_commit(a, b)
 
@@ -145,11 +144,6 @@ def _extract_sha_from_text(*texts) -> str:
 
 
 def _event_head_sha(payload: dict, result: str = "", summary: str = "") -> str:
-    """QA 事件记录的 head sha：payload 显式字段优先，其次 PR 对象，最后文本回溯。
-
-    ``delivery_sha`` 是派发时经 ``pulls.get`` 解析的权威 head，排在最前；context
-    已不再被改写成交付 sha，故其文本回溯只作存量事件兜底。
-    """
     if isinstance(payload, dict):
         for key in _HEAD_FIELDS:
             val = str(payload.get(key) or "").strip().lower()
@@ -175,7 +169,6 @@ _ROUND_FIELDS = ("_qa_review_round", "round", "qa_round", "_qa_round",
 
 
 def normalize_round(value) -> int:
-    """轮次归一为 >=0 的整数；缺省/非法返回 0（不误判同一轮次）。"""
     try:
         _v = int(str(value or "").strip())
     except (TypeError, ValueError):
@@ -184,7 +177,6 @@ def normalize_round(value) -> int:
 
 
 def extract_round_from_text(*texts) -> int:
-    """从幂等键/文本提取 ``qa-r<N>`` 轮次；未命中返回 0。"""
     for text in texts:
         if not text:
             continue
@@ -198,7 +190,6 @@ def extract_round_from_text(*texts) -> int:
 
 
 def event_idempotency_key(payload: dict, *fallbacks) -> str:
-    """事件幂等键：payload 显式字段优先，其次调用方回退值。"""
     if isinstance(payload, dict):
         for key in ("_qa_review_idempotency_key", "idempotency_key", "_idempotency_key"):
             val = str(payload.get(key) or "").strip()
@@ -213,11 +204,6 @@ def event_idempotency_key(payload: dict, *fallbacks) -> str:
 
 def event_round(payload: dict, idempotency_key: str = "",
                 result: str = "", summary: str = "") -> int:
-    """QA 事件轮次：payload 显式 round 字段优先，其次幂等键的 ``qa-r<N>``。
-
-    Issue #5202：上游 coding 交棒携带的 ``coding-pr<N>-fix-qa-r<N>`` 语义下沉为
-    下游派发幂等判据；head_sha 文本提取失败时仍可凭轮次+幂等键命中。缺失返回 0。
-    """
     if isinstance(payload, dict):
         for key in _ROUND_FIELDS:
             _val = normalize_round(payload.get(key))
@@ -234,12 +220,34 @@ def event_round(payload: dict, idempotency_key: str = "",
     return extract_round_from_text(result, summary)
 
 
-def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
-    """从 PR webhook 原始 payload 提取 ``(pr_number, head_sha)``。
+def _first_sha_field(payload: dict, fields) -> tuple[str, str]:
+    """取 payload 中首个合法 sha 字段，返回 ``(sha, source_key)``；缺失返回 ("", "")。"""
+    if not isinstance(payload, dict):
+        return "", ""
+    for key in fields:
+        val = str(payload.get(key) or "").strip().lower()
+        if len(val) >= _MIN_SHA_LEN:
+            return val, key
+    return "", ""
 
-    供 PR 订阅等非 ``/api/a2a`` 的 qa 事件创建点补全顶层 ``pr_number`` /
-    ``_review_head_sha``（Issue #5034 R2）。缺失字段返回空串，调用方保留原值。
+
+def dispatch_head_anchor(payload: dict) -> tuple[str, str]:
+    """派发侧显式 head 锚点（worktree HEAD / 已确认交付 head）。
+
+    Issue #6406：调用方显式传入的 head 是「本次派发的真实提交」，与远端
+    ``pulls.get(head).sha`` 同源可核验；verdict=pass 时以它越过已审阻断。
     """
+    return _first_sha_field(payload, _DISPATCH_HEAD_ANCHOR_FIELDS)
+
+
+def diagnostic_transfer_shas(payload: dict) -> dict:
+    """transfer 诊断 sha（adopted tip / pushed commit）仅作诊断，不参与对齐判定。"""
+    adopted, _ = _first_sha_field(payload, _ADOPTED_TIP_FIELDS)
+    pushed, _ = _first_sha_field(payload, _PUSHED_COMMIT_FIELDS)
+    return {"adopted_tip_sha": adopted, "pushed_commit_sha": pushed}
+
+
+def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
     if not isinstance(payload, dict):
         return "", ""
     pr_obj = payload.get("pull_request") or payload.get("merge_request") or {}
@@ -266,13 +274,6 @@ def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
 
 
 def ensure_pr_review_meta(payload: dict) -> dict:
-    """补齐 qa 事件 payload 的顶层 ``pr_number`` / ``_review_head_sha``（不覆盖已有值）。
-
-    Issue #5468 复审：Note Hook（noteable_type=MergeRequest）的顶层 ``pr_number``
-    可能已被历史 `ensure_pr_review_meta` 用评论 id（``object_attributes.iid``）污染；
-    此时若能从 ``noteable_iid`` 得到真实 PR 号，必须覆盖该污染值，不能因「已有值」
-    而保留。
-    """
     out = dict(payload) if isinstance(payload, dict) else {}
     pr_number, head_sha = pr_review_meta_from_payload(out)
     obj_attrs = out.get("object_attributes")
@@ -289,7 +290,6 @@ def ensure_pr_review_meta(payload: dict) -> dict:
 
 
 def latest_qa_verdict(repo_key: str, pr_number) -> dict:
-    """最近一条 QA verdict（含对齐所需 head sha 与结论），无记录返回 {}。"""
     _pr = _normalize_pr(pr_number)
     if not (repo_key and _pr):
         return {}
@@ -341,7 +341,6 @@ def latest_qa_verdict(repo_key: str, pr_number) -> dict:
 
 
 def resolve_live_pr_head(repo_key: str, pr_number) -> tuple[str, str]:
-    """实时读取 PR 当前 head sha（Issue #4842 读取链路复用），返回 (sha, reason)。"""
     try:
         from src.domains.runtime.engine.repogit import resolve_pr_head_from_api
 
@@ -356,11 +355,6 @@ def resolve_live_pr_head(repo_key: str, pr_number) -> tuple[str, str]:
 
 def build_fresh_coding_context(verdict_info: dict, live_head: str = "",
                                original_context: str = "") -> str:
-    """按最新一轮 verdict 组装 coding 派发 context（显式携带 verdict head sha）。
-
-    verdict=fail 时以最新一轮 Required 清单为准，不拼回首轮调用方 context；
-    其它结论（pass + head 漂移）在后面附调用方上下文，避免丢失派发原因。
-    """
     info = verdict_info or {}
     conclusion = str(info.get("conclusion") or "").strip()
     if not conclusion:
@@ -380,13 +374,6 @@ def build_fresh_coding_context(verdict_info: dict, live_head: str = "",
 
 
 def detect_procedure_intent(dispatch_payload: dict) -> str:
-    """Issue #5270：识别「仅 rebase/squash 等不改代码工序」的交办意图。
-
-    返回非空字符串 = 命中工序意图（值说明命中来源，便于审计）；空串 = 未命中。
-    显式 ``payload.task_kind=procedure`` 等字段优先；文本判据必须**同时**出现
-    「无代码改动」语义与 rebase/squash 等工序语义，避免把「rebase 后修复冲突」
-    误判成纯工序而放行真实代码修复。
-    """
     if not isinstance(dispatch_payload, dict):
         return ""
     for key in _PROCEDURE_INTENT_FIELDS:
@@ -409,13 +396,6 @@ def detect_procedure_intent(dispatch_payload: dict) -> str:
 
 def evaluate_coding_dispatch(repo_key: str, pr_number,
                              dispatch_payload: dict | None = None) -> dict:
-    """coding 派发前门禁判定（A13：出结果后单点埋点，不改判定逻辑）。
-
-    返回 ``{action, verdict, verdict_seq, verdict_head_sha, live_head_sha,
-    existing_seq, fresh_context, procedure_intent, reason}``；``action`` ∈
-    allow/block/dedupe。``dispatch_payload`` 用于 Issue #5270 识别工序类意图
-    （缺省不传时维持原行为）。任何读取/解析异常均 fail-open（action=allow）并告警。
-    """
     out = _evaluate_coding_dispatch_impl(repo_key, pr_number, dispatch_payload)
     _metrics_guard_inc(out.get("action") or "allow", out.get("reason") or "")
     return out
@@ -427,7 +407,11 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
            "verdict_head_sha": "", "live_head_sha": "", "existing_seq": 0,
            "fresh_context": "", "procedure_intent": "", "reason": "",
            "infra_cause": "", "infra_signal": "", "infra_duration": None,
-           "infra_reason_code": ""}
+           "infra_reason_code": "",
+           "head_anchor_sha": "", "head_anchor_source": "",
+           "compared_head_sha": "", "compared_live_head_sha": "",
+           "adopted_tip_sha": "", "pushed_commit_sha": "",
+           "reanchor_field": ""}
     _pr = _normalize_pr(pr_number)
     if not (repo_key and _pr):
         return out
@@ -453,7 +437,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
             out["reason"] = REASON_INFRA_ERROR_RETRY
             return out
         if verdict not in ("pass", "fail"):
-            # 无结论/不可解析 = fail-open，保持原派发行为。
             if verdict == "unknown":
                 log.warning(f"qa verdict guard: verdict seq={out['verdict_seq']} "
                             f"unparseable (repo={repo_key} pr=#{_pr}); "
@@ -473,6 +456,39 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                         f"fail-open dispatch")
             out["reason"] = "live_head_unresolved_fail_open"
             return out
+        # Issue #6406：调用方显式传入的 head 锚点（worktree HEAD / 已确认交付 head）
+        # 仅在 verdict=pass 时越过已审阻断；verdict=fail 仍走同轮去重/fresh context。
+        # adopted tip / pushed commit 仅作诊断，不参与判定。
+        _payload = dispatch_payload or {}
+        anchor_sha, anchor_src = dispatch_head_anchor(_payload)
+        transfer = diagnostic_transfer_shas(_payload)
+        out.update(head_anchor_sha=anchor_sha, head_anchor_source=anchor_src,
+                   adopted_tip_sha=transfer["adopted_tip_sha"],
+                   pushed_commit_sha=transfer["pushed_commit_sha"],
+                   reanchor_field=REANCHOR_FIELD)
+        if anchor_sha:
+            out.update(compared_head_sha=anchor_sha,
+                       compared_live_head_sha=live_sha)
+            if verdict == "pass":
+                if _sha_aligned(anchor_sha, live_sha):
+                    out["reason"] = REASON_HEAD_ANCHOR_ALIGNED
+                    log.info(f"qa verdict guard: explicit head anchor aligned pr=#{_pr} "
+                             f"anchor={anchor_sha[:12]} source={anchor_src} "
+                             f"live_head={live_sha[:12]}; dispatch re-anchored")
+                else:
+                    out["reason"] = REASON_HEAD_ANCHOR_MISMATCH
+                    log.warning(
+                        f"qa verdict guard assertion: explicit head anchor mismatch pr=#{_pr} "
+                        f"anchor={anchor_sha[:12]} source={anchor_src} "
+                        f"live_head={live_sha[:12]} "
+                        f"adopted_tip={out['adopted_tip_sha'][:12] or '-'} "
+                        f"pushed_commit={out['pushed_commit_sha'][:12] or '-'}; "
+                        f"transfer anchors are diagnostic only, fail-open dispatch")
+                return out
+            # verdict=fail：显式锚点不越过同轮去重与 fresh context；继续按 verdict
+            # head 对齐判定，同一轮 fail verdict 仍只派发一次且携带最新 Required。
+        out.update(compared_head_sha=out["verdict_head_sha"],
+                   compared_live_head_sha=live_sha)
         if not _sha_aligned(out["verdict_head_sha"], live_sha):
             log.info(f"qa verdict guard: head mismatch pr=#{_pr} "
                      f"verdict_head={out['verdict_head_sha'][:12]} "
@@ -491,8 +507,17 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                 return out
             out["action"] = "block"
             out["reason"] = REASON_VERDICT_ALIGNED
+            # Issue #6406：已对齐仍拒绝的断言日志——记录判定源与 transfer 诊断，
+            # 便于定位「worktree 已对齐却被拒」的误判来源。
+            log.warning(
+                f"qa verdict guard assertion: aligned head still rejected pr=#{_pr} "
+                f"verdict_seq={out['verdict_seq']} "
+                f"verdict_head={out['verdict_head_sha'][:12]} "
+                f"live_head={live_sha[:12]} anchor=- "
+                f"adopted_tip={out['adopted_tip_sha'][:12] or '-'} "
+                f"pushed_commit={out['pushed_commit_sha'][:12] or '-'}; "
+                f"reanchor via payload.{REANCHOR_FIELD} if the worktree tip is the PR head")
             return out
-        # verdict=fail 且 head 一致：同一轮 verdict 只派发一次。
         from src.domains.runtime.event_store import find_coding_dispatch_for_qa_verdict
 
         existing = find_coding_dispatch_for_qa_verdict(
@@ -513,11 +538,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
 
 
 def persist_review_head(repo_key: str, pr_number, payload: dict) -> dict:
-    """qa 派发事件落库前记录被审 head sha（供后续 coding 门禁对齐）。
-
-    调用方已带 ``_review_head_sha`` 时不重复外呼；解析失败只告警，不阻断派发
-    （门禁侧按 head 缺失 fail-open 处理）。
-    """
     _payload = dict(payload) if isinstance(payload, dict) else {}
     for key in ("_review_head_sha", "review_head_sha"):
         if str(_payload.get(key) or "").strip():

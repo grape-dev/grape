@@ -1,8 +1,3 @@
-"""PolicyManager——策略管理器，屏蔽 detector / guard 内部结构 + 直接写审计。
-
-不持有 sandbox 依赖。audit 从 common.audit 导入。
-线程安全：check_input / check_command 无共享可变状态（不加锁）。
-"""
 from __future__ import annotations
 import logging
 
@@ -15,11 +10,6 @@ log = logging.getLogger("devops-bot")
 
 
 class PolicyManager:
-    """策略管理器——屏蔽 detector / guard 内部结构 + 直接写审计。
-
-    不持有 sandbox 依赖。audit 从 common.audit 导入。
-    线程安全：无共享可变状态。
-    """
 
     def __init__(self, *,
                  detector: PromptInjectionDetector = NullPromptInjectionDetector(),
@@ -30,12 +20,6 @@ class PolicyManager:
         self._audit = audit
 
     def check_input(self, user_input: str, task_id: str = "") -> InjectionResult:
-        """任务级检测。返回 InjectionResult（含 decision + score）。
-
-        内部写审计：DENY 时 log POLICY_DECISION + score + detail + task_id。
-        P0-12 修复：detector 抛异常时 fail-closed（was fail-open 返回 ALLOW）。
-        检测器异常意味着无法判断安全性——拒绝比放行更安全。
-        """
         try:
             result = self._detector.check(user_input)
         except Exception as e:
@@ -56,12 +40,6 @@ class PolicyManager:
         return result
 
     def check_command(self, cmd: list[str], task_id: str = "") -> GuardResult:
-        """命令级检测。
-
-        内部写审计：DENY 时 log POLICY_DECISION + reason + task_id。
-        P0-12 修复：guard 抛异常时 fail-closed（was fail-open 返回 ALLOW）。
-        守卫异常意味着无法判断命令安全性——拒绝比放行更安全。
-        """
         try:
             result = self._guard.check(cmd)
         except Exception as e:
@@ -80,6 +58,5 @@ class PolicyManager:
 
     @property
     def is_null(self) -> bool:
-        """是否运行在 Null 模式。启动自检用。"""
         return (isinstance(self._detector, NullPromptInjectionDetector)
                 and isinstance(self._guard, NullCommandGuard))

@@ -1,11 +1,3 @@
-"""sweeper：Issue `done` 后清理 workdir（见 multi-issue-isolation-design.md §3.4.2）。
-
-- 仅清理 `issue_state.stage='done'`（终态）的 Issue workdir，进行中绝不清理；
-- 保留 event.json 档案（独立路径）与 issue_agent_session DB 行（审计）；
-- 跳过有 dispatched/running 任务的会话；
-- 对超 TTL 未活跃的僵尸 workdir 兜底清理；
-- 对 chat / feishu / vod / history 目录做 TTL 清理（无活跃会话时删除）。
-"""
 import asyncio, contextlib, fnmatch, json, os, re, shutil, tempfile, time
 
 from src.kernel import config, db_registry
@@ -15,11 +7,11 @@ from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine import repogit
 from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 
-_SWEEP_INTERVAL = int(os.environ.get("SWEEPER_INTERVAL_SECONDS", "900"))  # 15min
-
-_ZOMBIE_TTL_DAYS = int(os.environ.get("SWEEPER_ZOMBIE_TTL_DAYS", "3"))  # 非 done issue workdir 3 天不活跃清理
-
 # Chat / feishu / vod 目录 TTL（默认 3 天未活跃清理，比 issue 的 7 天更短——这些是临时会话目录）
+_SWEEP_INTERVAL = int(os.environ.get("SWEEPER_INTERVAL_SECONDS", "900"))
+
+_ZOMBIE_TTL_DAYS = int(os.environ.get("SWEEPER_ZOMBIE_TTL_DAYS", "3"))
+
 _SESSION_DIR_TTL_DAYS = int(os.environ.get("SWEEPER_SESSION_DIR_TTL_DAYS", "3"))
 
 # 悬空 agent_tasks 回收 TTL（sweep_stuck_agent_tasks_once，单位分钟）：
@@ -28,21 +20,13 @@ _SESSION_DIR_TTL_DAYS = int(os.environ.get("SWEEPER_SESSION_DIR_TTL_DAYS", "3"))
 _QUEUED_STALE_MINUTES = int(os.environ.get("SWEEPER_QUEUED_STALE_MINUTES", "180"))
 # Issue #2225：会话暂存目录 / 存量平铺文件 TTL（默认 2h；worker 单任务超时 1h）。
 _TASK_TMPDIR_TTL_SECONDS = int(os.environ.get("SWEEPER_TASK_TMPDIR_TTL_SECONDS", "7200"))
-# QA round-2 F6：历史固定名平铺残留白名单——sweeper 只清理这些约定文件名，
-# 非约定文件名（第三方工具可能写入共享暂存根）不触碰。
 _OPCODE_FLAT_RESIDUAL_NAMES = frozenset({
     "body.md", "req.json", "spec.md",
 })
-# 会话子目录归属标记（与 session_tmpdir._MARKER_NAME 同步）。
 _SESSION_DIR_MARKER = ".grape-session-tmpdir"
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
-    """安全解析正整数 env（Issue #4445 QA Optional）。
-
-    原实现在模块导入期直接 ``int(os.environ[...])``：运维误配空串/非数字会让 worker
-    **导入即崩溃**（心跳全断），比清理策略本身更严重。这里失败回落默认值并留 warning。
-    """
     raw = (os.environ.get(name) or "").strip()
     if not raw:
         return default
@@ -62,7 +46,6 @@ _TMP_JANITOR_MODES = ("on", "dry", "off")
 
 
 def _tmp_janitor_mode() -> str:
-    """janitor 模式：只接受 on/dry/off，未知拼写保守落 dry（不删、仍可观测）。"""
     raw = (os.environ.get("SWEEPER_TMP_JANITOR") or "on").strip().lower()
     if raw in _TMP_JANITOR_MODES:
         return raw
@@ -90,11 +73,6 @@ _TMP_JANITOR_MIN_LITERAL_PREFIX = 2
 
 
 def _sanitize_tmp_patterns(raw) -> tuple:
-    """校验白名单 pattern：拒收以通配符起头/字面前缀过短的过宽模式（QA Optional）。
-
-    返回校验后的 tuple；一个都不剩时回落 ``_TMP_JANITOR_DEFAULT_PATTERNS``，
-    保证「误配」永远比「删多了」先失败。
-    """
     kept = []
     for item in raw or ():
         _pat = str(item or "").strip()
@@ -155,12 +133,6 @@ def _sweep_base_branch(repo_key: str) -> str:
         return ""
 
 def _long_running_minutes() -> int:
-    """running·dispatched 孤儿回收阈值（分钟）。
-
-    Issue #470：默认值随统一超时配置派生（timeout 分钟 × 6——worker 超时 1h 时
-    6h 仍运行必为孤儿），不再写死 360；SWEEPER_LONG_RUNNING_MINUTES env 兜底
-    优先级保留（运维显式调参 > 配置派生）。
-    """
     _env = os.environ.get("SWEEPER_LONG_RUNNING_MINUTES", "").strip()
     if _env:
         try:
@@ -198,12 +170,10 @@ _NO_TASK_TXT = "中断：running 超时无任务执行记录，且 agent_tasks �
 _TIMEOUT_TXT = "中断：running 超时无活跃任务执行记录（sweeper 兜底回收）"
 
 #: 系统时间线留痕事件类型（stall_observe / 人工重派写入，actor=grape-runtime）。
-#: 这类行**不携带任务**：执行归属在 payload.task_id / payload.event_seq 指向的
-#: 真实任务与原事件上，自身 seq 恒查不到 agent_tasks。因此它们必须排除在
 #: 「无任务 ⇒ 疑似创建任务失败」判死路径之外——否则创建满阈值就被改写成假原因
 #: 并置 failed（实测 runtime_retry/runtime_stalled 全部中招，而对应任务仍在跑）。
 #: 收敛由 _converge_timeline_events 按被引用任务的终态完成。
-_TIMELINE_EVENT_TYPES = SYSTEM_TRACE_EVENT_TYPES  # 唯一口径：src.kernel.system_trace_events
+_TIMELINE_EVENT_TYPES = SYSTEM_TRACE_EVENT_TYPES
 _TIMELINE_REF_TXT = ("时间线留痕（非执行事件）：关联任务 {tid} 终态 {st}；"
                      "本行只记录重派/停摆/阻塞/处置诊断，执行结果看该任务与原事件。")
 
@@ -229,12 +199,6 @@ _PROCESS_STARTED_AT = time.time()
 
 
 def _restart_grace_minutes() -> float:
-    """重启恢复窗口（分钟）：进程启动后该窗口内不回收在途事件（Issue #4303）。
-
-    默认 10 分钟——重启后首轮巡检天然落在窗口内；SWEEPER_RESTART_GRACE_MINUTES
-    可调（0 = 关闭护栏）。仅靠 created_at 距今阈值不够：被重启打断的事件
-    created_at 早于重启，护栏必须扣住「进程刚启动过」这个信号。
-    """
     _env = (os.environ.get("SWEEPER_RESTART_GRACE_MINUTES") or "").strip()
     if _env:
         try:
@@ -278,7 +242,6 @@ def _use_own_sweeper_conn() -> bool:
 
 
 def _log_round(scope: str, cleaned: int, elapsed: float) -> None:
-    """每轮结束的总耗时（>=2s 记 warning：扫描慢到影响业务时能直接从日志看出来）。"""
     if elapsed >= 2.0:
         log.warning(f"sweeper round '{scope}' took {elapsed:.1f}s, cleaned={cleaned}")
     else:
@@ -286,12 +249,6 @@ def _log_round(scope: str, cleaned: int, elapsed: float) -> None:
 
 
 def _commit() -> None:
-    """legacy 模式下显式提交；own 模式 autocommit 已在语句结束提交（避免误提交主连接）。
-
-    Issue #4303：此前 legacy 分支误写为 `_commit()` 自调用——无限递归被 except
-    吞成 log.debug，单库拓扑下 sweeper 实际从未显式提交。改为与全仓一致的
-    `with db_lock: db.commit()`（db_lock 为 RLock，_sweep_cursor 临界区内重入安全）。
-    """
     if _use_own_sweeper_conn():
         return
     try:
@@ -302,11 +259,6 @@ def _commit() -> None:
 
 
 class _ReplicaLock:
-    """跨副本互斥句柄：acquire/release 各自在线程池里跑，持有期间连接保持打开。
-
-    MySQL GET_LOCK(name, 0) 非阻塞：抢不到说明另一个副本正在扫，本轮直接跳过。
-    非 own 模式 / 锁机制不可用时一律放行 —— 退化成改造前的行为，不把清扫停掉。
-    """
 
     def __init__(self, key: str):
         self.key = key
@@ -362,13 +314,6 @@ _CHAT_STATUS_IDX_READY = False
 
 
 def _ensure_chat_status_index(conn) -> None:
-    """确保 chat_conversations(status) 索引存在（own 模式下用 sweeper 自己的 runtime 连接建）。
-
-    为什么不在注册式迁移里做：三库模式（GRAPE_DOMAIN_LIB=1）进程**跳过 init_database**，
-    注册迁移只在单库模式下执行；而 mgmt 进程的库是 mgmt 域，对 runtime 表只能跳过。
-    索引的唯一真实消费者就是 sweeper 的 `WHERE status='active'`，所以在首次用到时
-    用归属域连接幂等建一次最稳（MySQL 的 TEXT 列必须带前缀长度，这里给 191）。
-    """
     global _CHAT_STATUS_IDX_READY
     if _CHAT_STATUS_IDX_READY:
         return
@@ -390,7 +335,6 @@ def _ensure_chat_status_index(conn) -> None:
 
 @contextlib.contextmanager
 def _sweep_mgmt_cursor():
-    """IM 三张表归 mgmt 域：own 模式必须换 mgmt 域连接，用 runtime 连接会 1146。"""
     if _use_own_sweeper_conn() and db_registry.uses_own_dsn("mgmt"):
         conn = db_registry.new_connection("mgmt", autocommit=True)
         try:
@@ -407,13 +351,6 @@ def _sweep_mgmt_cursor():
 
 @contextlib.contextmanager
 def _sweep_cursor():
-    """sweeper 专用游标：三库拓扑走 runtime 域独立连接，单库/测试拓扑回落主库 + db_lock。
-
-    sweeper 是批量扫描（整张 agent_tasks / events），若和请求路径共用进程级 db_lock，
-    扫描期间心跳、claim、/tags、tasks/complete、tasks/current 全部排队，nginx 直接
-    504（2026-11-15 seq=9762 实测：qa 任务跑完 742 条消息，`grape tasks complete`
-    连续 7 次 504，最后只能被 sweeper 判失败）。独立连接把两条路径彻底解耦。
-    """
     if db_registry.uses_own_dsn("runtime"):
         conn = db_registry.new_connection("runtime", autocommit=True)
         try:
@@ -429,37 +366,16 @@ def _sweep_cursor():
         yield db.cursor()
 
 def _second_sweep_cursor(c):
-    """同一连接上的第二个游标——方言翻译层必须与第一游标一致（Issue #4303）。
-
-    - own 模式（三库，uses_own_dsn("runtime")）：第一游标是
-      `db_registry._CompatCursor`，`c.connection` 经其 `__getattr__` 透传到
-      **裸 pymysql 连接**，再 `.cursor()` 得到的是不带 `?→%s` 翻译的裸游标——
-      首条含 `?` 的 UPDATE 与 `_cascade_event_terminal` 内的 SELECT 都抛
-      `TypeError: not all arguments converted during string formatting`，
-      per-seq 精收整段失效并回落 bulk 一刀切判 failed（#4303 生产实例：
-      worker 重启后 9 个在途事件同秒被写 failed）。必须重新包一层
-      `_CompatCursor` 恢复方言层。
-    - legacy 模式：主库游标由 `db.cursor()` 统一提供正确方言（sqlite 原生
-      `?` / MySQLCompatCursor 自带翻译；后者无 connection 属性，沿旧写法
-      `c.connection.cursor()` 在 legacy MySQL 下会 AttributeError）。**不能**
-      在此分支包 `_CompatCursor`——sqlite 上 `?` 会被译成 `%s`，绑定直接报错。
-    """
     if isinstance(c, db_registry._CompatCursor):
         return db_registry._CompatCursor(c.connection.cursor())
     return db.cursor()
 
 def _done_issues() -> list[tuple[str, str]]:
-    """返回到达终态（stage='done'）的 (repo_key, issue_id) 列表。Phase C3：读 issue 单表。"""
     with _sweep_cursor() as c:
         rows = c.execute("SELECT repo_key, issue_number FROM issue WHERE stage='done'").fetchall()
         return [(r[0], f"#{r[1]}") for r in rows]
 
 def _issue_pr_numbers(repo_key: str, issue_num) -> list[str]:
-    """已落盘的 Issue PR 子目录编号（`issues/<n>/pr-<p>`，Issue #3375）。
-
-    done-issue 清扫时除基础工位外，还需按 PR 维度逐个回收；PR 号从目录名反推，
-    数量通常极少（同 Issue 多 PR），无目录时返回空列表。
-    """
     from src.domains.runtime.engine import repogit
     from src.kernel.pr_scope import normalize_pr_number
     issue_root = os.path.dirname(repogit.issue_dir_for(repo_key, "coding", issue_num))
@@ -478,12 +394,6 @@ def _issue_pr_numbers(repo_key: str, issue_num) -> list[str]:
 
 
 def _query_active_issue_sessions(where: str = "", params: tuple = ()) -> list:
-    """dispatched/running 任务的 (task_id, repo_key, agent_type, issue_id) 行。
-
-    Issue #6118 QA 复审：``_active_issue_sessions`` / ``_active_issue_sibling_tasks``
-    共用同一条 task↔session 关联查询，避免两处各写一份；``where`` 只追加调用方
-    专属过滤（repo/agent/自身任务），由 SQL 下推，建树热路径不拉全库回内存。
-    """
     with _sweep_cursor() as c:
         c.execute(
             "SELECT DISTINCT t.id, s.repo_key, s.agent_type, s.issue_id "
@@ -496,11 +406,9 @@ def _query_active_issue_sessions(where: str = "", params: tuple = ()) -> list:
 
 
 def _active_issue_sessions() -> set[tuple[str, str, str]]:
-    """有 dispatched/running 任务的 (repo_key, agent_type, issue_num) 集合（不清理）。"""
     from src.api.session_store import split_issue_session_key
     active = set()
     for _tid, rk, ag, iid in _query_active_issue_sessions():
-        # Issue #3375：PR 维度会话键带 `::pr<n>` 后缀，还原真实 Issue 号再比对
         _issue_id, _pr = split_issue_session_key(iid or "")
         active.add((rk, ag, str(_issue_id).lstrip("#")))
     return active
@@ -508,16 +416,6 @@ def _active_issue_sessions() -> set[tuple[str, str, str]]:
 
 def _active_issue_sibling_tasks(repo_key: str, agent_type: str, issue_num,
                                 task_id: str, pr_number="") -> set | None:
-    """**当前 PR 工位**（Issue+PR）上但**不属于当前任务**的在飞任务 id 集合。
-
-    Issue #6118：建树前判断「是否另有任务正在写此工位」时必须排除当前任务自身
-    （当前任务在 ensure 阶段已是 running，``_active_issue_sessions`` 会把它算在内）。
-    工位按 PR 隔离（``issues/<n>/pr-<p>/<agent>``），因此兄弟口径也必须带 PR：
-    复用 ``pr-3087`` 工位时，``pr-3086`` 上的在飞任务不能判它忙。无 PR 工位
-    （pr_number 空）只匹配无 PR 会话，避免不同工位互相误伤。
-
-    DB 不可用 / 查询异常 → None（未知，调用方 fail-closed 视为有在飞任务）。
-    """
     tid = str(task_id or "")
     if not tid:
         return None
@@ -543,12 +441,6 @@ def _active_issue_sibling_tasks(repo_key: str, agent_type: str, issue_num,
 
 
 def _resolve_repo_git_token(repo_key: str) -> str:
-    """sweeper 侧的仓库执行 token（Issue #2041）。
-
-    未推送判定的远端事实复核（worktree_guard._remote_branch_head → `ls-remote`）
-    需要鉴权；sweeper 不在任务上下文内，只能自行解析。解析失败/无 token → 空串，
-    判定自动回退本地 ref 链（保守，不改变「宁可残留，不可丢改动」口径）。
-    """
     if not repo_key:
         return ""
     try:
@@ -560,11 +452,6 @@ def _resolve_repo_git_token(repo_key: str) -> str:
 
 
 def _zombie_issue_dirs(ttl: float) -> list[str]:
-    """超 TTL 未活跃的 issue workdir。
-
-    主结构：{owner}/{repo}/issues/{n}/{agent}/（按 Issue 统一隔离，见 workdir-issue-centric-design.md）。
-    过渡期兼容旧结构 {owner}/{repo}/{agent}/issues/{n}/，新代码不再写入、仅扫描兜底清理。
-    """
     out = []
     now = time.time()
     # Issue #5044：僵尸 TTL 是「超期兜底」，绝不能碰执行态工作区。两道判据：
@@ -573,7 +460,7 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
         _active = _active_issue_sessions()
     except Exception as _ae:
         log.debug(f"sweeper zombie active-session probe skipped: {_ae}")
-        _active = None  # 探测失败 → 未知，repogit.workspace_in_flight fail-closed
+        _active = None
     from src.domains.runtime.engine import repogit as _rg
 
     def _in_flight(p: str) -> bool:
@@ -583,7 +470,7 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
             rk, num, ag = parse_issue_workdir(p)
             return _rg.workspace_in_flight(p, rk, num, ag, active=_active)
         except Exception:
-            return True  # 解析/判定异常 → 保守保留
+            return True
 
     def _check(p: str):
         if not os.path.isdir(p):
@@ -598,10 +485,8 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
             out.append(p)
 
     def _scan_repo_dir(repo_dir: str):
-        """扫描单个 repo 目录下的 issue workdir（兼容新旧结构）。"""
         if not os.path.isdir(repo_dir):
             return
-        # 新结构：{repo}/issues/{n}/{agent}/
         issues_root = os.path.join(repo_dir, "issues")
         if os.path.isdir(issues_root):
             for num in os.listdir(issues_root):
@@ -610,7 +495,6 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
                     continue
                 for agent in _GIT_AGENTS:
                     _check(os.path.join(issue_dir, agent))
-                # Issue #3375：同 Issue 多 PR 的 {repo}/issues/{n}/pr-<p>/{agent}
                 for sub in os.listdir(issue_dir):
                     if not sub.startswith("pr-"):
                         continue
@@ -619,7 +503,6 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
                         continue
                     for agent in _GIT_AGENTS:
                         _check(os.path.join(pr_dir, agent))
-        # Issue #3375：issue-less PR 的 {repo}/prs/<pr>/{agent}
         prs_root = os.path.join(repo_dir, "prs")
         if os.path.isdir(prs_root):
             for pr in os.listdir(prs_root):
@@ -637,9 +520,6 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
                 _check(os.path.join(issues, num))
 
     try:
-        # 遍历 WORKSPACE_DIR 下所有目录，找到含 issues/ 的 repo 目录
-        # 新结构：{WORKSPACE_DIR}/{provider}/{owner}/{repo}/issues/
-        # 旧结构：{WORKSPACE_DIR}/{owner}/{repo}/issues/
         _ws = config.WORKSPACE_DIR
         if not os.path.isdir(_ws):
             return out
@@ -647,17 +527,13 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
             d1 = os.path.join(_ws, entry1)
             if not os.path.isdir(d1):
                 continue
-            # 检查 d1 是否为 provider 目录（新结构）或 owner 目录（旧结构）
-            # provider 目录下是 owner 层；owner 目录下是 repo 层
             for entry2 in os.listdir(d1):
                 d2 = os.path.join(d1, entry2)
                 if not os.path.isdir(d2):
                     continue
-                # 检查 d2 是否直接含 issues/prs（旧结构：d2=repo_dir）
                 if (os.path.isdir(os.path.join(d2, "issues"))
                         or os.path.isdir(os.path.join(d2, "prs"))):
                     _scan_repo_dir(d2)
-                # 新结构：d2 是 owner 目录，下面还有 repo 层
                 for entry3 in os.listdir(d2):
                     d3 = os.path.join(d2, entry3)
                     if os.path.isdir(d3) and (
@@ -669,7 +545,6 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
     return out
 
 def _active_chat_conv_ids() -> set[str]:
-    """有活跃任务的 chat conversation ID 集合（不清理）。"""
     try:
         with _sweep_cursor() as c:
             c.execute("SELECT id FROM chat_conversations WHERE status='active'")
@@ -678,13 +553,6 @@ def _active_chat_conv_ids() -> set[str]:
         return set()
 
 def _stale_session_dirs(ttl: float) -> list[str]:
-    """超 TTL 未活跃的 chat / feishu / vod / history 目录。
-
-    chat: {CHAT_CWD_BASE}/chat/{user_id}/{conv_id}/  — 跳过 DB 中 status='active' 的会话
-    feishu: {WORKSPACE_DIR}/feishu/{repo}/{sess}/
-    vod: {WORKSPACE_DIR}/vod/{repo}/
-    history: {WORKSPACE_DIR}/history/{account}/{repo}/
-    """
     out = []
     now = time.time()
 
@@ -698,7 +566,6 @@ def _stale_session_dirs(ttl: float) -> list[str]:
         if now - mtime > ttl:
             out.append(p)
 
-    # --- chat 目录 --- 
     try:
         active_convs = _active_chat_conv_ids()
         chat_base = os.path.join(CHAT_CWD_BASE, "chat")
@@ -711,7 +578,6 @@ def _stale_session_dirs(ttl: float) -> list[str]:
                     conv_path = os.path.join(user_path, conv_dir)
                     if not os.path.isdir(conv_path):
                         continue
-                    # 跳过活跃会话
                     if conv_dir in active_convs:
                         continue
                     _check_dir(conv_path)
@@ -733,9 +599,7 @@ def _stale_session_dirs(ttl: float) -> list[str]:
                     conv_path = os.path.join(user_path, conv_dir)
                     if not os.path.isdir(conv_path):
                         continue
-                    # 旧残留目录无需跳过 active——正确位置在 CHAT_CWD_BASE 下
                     _check_dir(conv_path)
-            # 如果 legacy_chat_base 本身已空，也清理掉
             try:
                 if not os.listdir(legacy_chat_base):
                     os.rmdir(legacy_chat_base)
@@ -744,7 +608,6 @@ def _stale_session_dirs(ttl: float) -> list[str]:
     except Exception as e:
         log.warning(f"sweeper legacy chat dir scan failed: {e}")
 
-    # --- feishu 目录 ---
     try:
         feishu_base = os.path.join(config.WORKSPACE_DIR, "feishu")
         if os.path.isdir(feishu_base):
@@ -757,8 +620,6 @@ def _stale_session_dirs(ttl: float) -> list[str]:
     except Exception as e:
         log.warning(f"sweeper feishu dir scan failed: {e}")
 
-    # --- vod 目录 ---
-    # 结构：vod/{provider}/{owner_repo}/ 或旧 vod/{owner_repo}/
     try:
         vod_base = os.path.join(config.WORKSPACE_DIR, "vod")
         if os.path.isdir(vod_base):
@@ -766,20 +627,16 @@ def _stale_session_dirs(ttl: float) -> list[str]:
                 entry_path = os.path.join(vod_base, entry)
                 if not os.path.isdir(entry_path):
                     continue
-                # 新结构：provider 目录下有子目录
                 has_subdirs = any(os.path.isdir(os.path.join(entry_path, d))
                                   for d in os.listdir(entry_path))
                 if has_subdirs:
                     for repo_dir in os.listdir(entry_path):
                         _check_dir(os.path.join(entry_path, repo_dir))
                 else:
-                    # 旧结构：直接是 repo 目录
                     _check_dir(entry_path)
     except Exception as e:
         log.warning(f"sweeper vod dir scan failed: {e}")
 
-    # --- history 目录 ---
-    # 结构：history/{account}/{provider}/{owner_repo}/ 或旧 history/{account}/{owner_repo}/
     try:
         hist_base = os.path.join(config.WORKSPACE_DIR, "history")
         if os.path.isdir(hist_base):
@@ -791,14 +648,12 @@ def _stale_session_dirs(ttl: float) -> list[str]:
                     entry_path = os.path.join(account_path, entry)
                     if not os.path.isdir(entry_path):
                         continue
-                    # 新结构：provider 目录下有子目录
                     has_subdirs = any(os.path.isdir(os.path.join(entry_path, d))
                                       for d in os.listdir(entry_path))
                     if has_subdirs:
                         for repo_dir in os.listdir(entry_path):
                             _check_dir(os.path.join(entry_path, repo_dir))
                     else:
-                        # 旧结构：直接是 repo 目录
                         _check_dir(entry_path)
     except Exception as e:
         log.warning(f"sweeper history dir scan failed: {e}")
@@ -806,26 +661,6 @@ def _stale_session_dirs(ttl: float) -> list[str]:
     return out
 
 def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> set:
-    """pending_self_report 事件里「worker 仍在产执行流」的 seq 集合（活跃窗内）。
-
-    判据与任务侧同源（Issue #1071 + Issue #4902 + Issue #5222）：窗口取
-    `liveness.progress_stall_window_seconds()`（env `LIVENESS_PROGRESS_STALL_SECONDS`，
-    与任务侧缺省进展窗同一来源），判定用 `liveness.classify_progress`——不再各写一份
-    `< window` 比较。模块别名 `_PENDING_STREAM_ACTIVE_WINDOW_SECONDS` 仍保留（活跃窗
-    与源级守卫），但判死口径已收敛到这个函数。
-
-    Issue #5222 判据变化：只有 reasoning 在输出（工具调用/消息产出都超窗）的执行，
-    原先恒被当作「活跃」（reasoning 也是 task_messages 行）→ 事件永远不回收；
-    现在按同一把尺子判：reasoning 在窗内且有效进展未超豁免上限 → 仍豁免（有界）；
-    超上限或执行流也停了 → 判 stalled，事件照旧可回收。
-
-    数据缺失（无消息/解析失败/无任务行）一律不豁免：宁可照旧回收，也不留一个永远
-    判不死的僵尸事件。
-
-    健壮性：IN 查询按 `batch`（默认 200）分片，避免僵尸规模大时一次绑定撞驱动参数上限；
-    某一批探测失败只让该批不豁免，并在日志里带数量（log.error），不让整轮静默失效
-    —— 这个探针唯一的价值就是在故障态下生效，恰在故障态最可能抛错。
-    """
     if not seqs:
         return set()
     _batch = int(batch or _PROBE_BATCH)
@@ -835,8 +670,7 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
     from src.domains.runtime.engine.health import parse_dt
     now_ts = datetime.now(timezone.utc).timestamp()
     out = set()
-    pend = []      # [(event_seq, task_id, since_epoch)]
-    # ① 事件 → pending 任务（连带取本轮计时基线：started_at > created_at > pending_since）
+    pend = []
     for i in range(0, len(seqs), _batch):
         chunk = list(seqs)[i:i + _batch]
         ph = ",".join("?" * len(chunk))
@@ -881,13 +715,6 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
     )
 
     def _hb_stale_window() -> float:
-        """心跳 stale 窗口——与任务侧 timeout_policy 单源同口径（env 可覆盖）。
-
-        事件侧（本函数）与任务侧 scheduler 判活窗必须同源（跨侧分叉即 #1071/#5165
-        误判形态）：心跳周期读 `RUNTIME_HEARTBEAT_INTERVAL`（同 resolve_policy 的
-        proc_env 入口），stale 显式 `RUNTIME_STALE_WINDOW` 优先、缺省按 3× 周期派生
-        ——默认配置下仍为 90s（30s 周期 × 3），行为不变。
-        """
         _iv = _derive_hb_interval(_HB_SILENT, os.environ.get("RUNTIME_HEARTBEAT_INTERVAL"))
         _stale = None
         try:
@@ -976,11 +803,6 @@ _ACTIVE_EVENT_STATUSES = ("pending", "running", "dispatched")
 
 
 def _event_active(cursor, seq) -> bool:
-    """事件是否仍处于活跃态。
-
-    级联返回 False 时区分「事件已终态、本就无需处理」与「写路径失败、
-    需降级重试」（Issue #4303）；读不出来按仍活跃处理（保守降级）。
-    """
     try:
         cursor.execute("SELECT status FROM events WHERE seq=?", (seq,))
         row = cursor.fetchone()
@@ -993,7 +815,6 @@ _RESULT_CODE_RE = None
 
 
 def _result_has_code_prefix(result) -> bool:
-    """事件 result 是否已带机器可读错误码前缀 ``[CODE] ...``。"""
     global _RESULT_CODE_RE
     if _RESULT_CODE_RE is None:
         import re as _re
@@ -1002,12 +823,6 @@ def _result_has_code_prefix(result) -> bool:
 
 
 def _read_event_attribution(cursor, seq) -> dict:
-    """读取事件归因（result / failure_info.error_code / payload._fail_diag）。
-
-    Issue #6048：sweeper 兜底不得覆盖已有归因；返回结构化字段供调用方在
-    result 为空时按归因码补齐可读文案（终态⇔result 非空 #1503）。
-    读列失败/事件不存在时返回 unattributed 空结构，交由调用方补写 NO_TASK_ROW。
-    """
     row = None
     try:
         cursor.execute(
@@ -1046,20 +861,10 @@ def _read_event_attribution(cursor, seq) -> dict:
             "diag_code": _diag_code, "attributed": _attributed}
 
 
-def _event_has_failure_attribution(cursor, seq) -> bool:
-    """事件是否已有结构化归因（兼容入口，语义同 _read_event_attribution）。"""
-    return bool((_read_event_attribution(cursor, seq) or {}).get("attributed"))
-
-
 _EVENTS_FAILURE_INFO_SUPPORTED = None
 
 
 def _events_supports_failure_info(cursor) -> bool:
-    """events 表是否有 failure_info 列（老库/降级拓扑缺列时回退旧文案）。
-
-    列探测结果按模块缓存（Issue #6048 复审）：同一进程内 schema 不变，
-    避免 sweeper 每个 seq 都跑一次 ``SELECT ... WHERE 1=0``（N+1）。
-    """
     global _EVENTS_FAILURE_INFO_SUPPORTED
     if _EVENTS_FAILURE_INFO_SUPPORTED is None:
         try:
@@ -1071,24 +876,11 @@ def _events_supports_failure_info(cursor) -> bool:
 
 
 def _derive_attributed_result(attr: dict, fallback_txt: str) -> str:
-    """已有归因但 result 为空时的可读文案（不覆盖非空 result）。"""
     _code = str((attr or {}).get("error_code") or (attr or {}).get("diag_code") or "").strip()
     return f"[{_code}] {fallback_txt}" if _code else fallback_txt
 
 
 def _recover_one_stuck_event(cursor, seq, now_iso: str, *, has_task_row: bool) -> int:
-    """收敛单个无终态归因的僵尸事件（Issue #6048 单点收口）。
-
-    - 已有结构化归因（failure_info.error_code / payload._fail_diag / [CODE] 前缀）：
-      置 failed + 补 completed_at；result 为空时按归因码补齐（终态⇔result 非空
-      #1503），**不覆盖既有非空 result**；
-    - 无归因：写既有兜底文案，并在 failure_info 补 ``error_code=NO_TASK_ROW``
-      （有任务行但超时则保持空码，沿用 _TIMEOUT_TXT 语义）。
-
-    返回受影响行数。缺 failure_info 列时回退不写该列的旧 SQL，保证旧库不报错。
-    兜底 UPDATE 附 ``result 为空`` 守卫，闭合「归因 SELECT 与兜底 UPDATE 非事务」
-    的并发覆盖窗口（并发 _fail_event 已写 result 时不再被兜底文案覆盖）。
-    """
     _txt = _TIMEOUT_TXT if has_task_row else _NO_TASK_TXT
     _attr = _read_event_attribution(cursor, seq) or {}
     if _attr.get("attributed"):
@@ -1131,25 +923,6 @@ def _recover_one_stuck_event(cursor, seq, now_iso: str, *, has_task_row: bool) -
 
 
 def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> int:
-    """按 seq 逐条精收僵尸事件终态，返回本轮收敛条数（Issue #4303 重构）。
-
-    主路径（#587/#1938 精收语义）：
-    - 任务已终态 → `_cascade_event_terminal` 级联（回填真实 result_text）；
-    - agent_tasks 无关联行 → `_NO_TASK_TXT`（创建任务失败）；
-    - 有任务行但非活跃 → `_TIMEOUT_TXT`（running 超时）。
-
-    失败降级（不再整段回落 bulk 一刀切——此前 per-seq 任一异常会把该轮全部
-    dead seq 统一写 failed+超时文案，8 条生产事件停留 failed 即此根因）：
-    1. 单个 seq 的异常只影响该 seq：按 seq 记 warning（失败原因不静默），
-       其余 seq 照常收敛；
-    2. 失败 seq 换新游标重读该 seq 的 agent_tasks 终态再试一轮——能级联则
-       级联（回填真实 result_text），确实无法级联才写对应兜底文案；
-    3. 降级也失败的 seq 才走最后手段 bulk UPDATE（**占位符绑定文案**，
-       不再 f-string 直拼），并 log.error 显式告警；任务已终态的事件即使
-       级联写失败也绝不进 bulk——宁可保留 running 下一轮重试，也不把
-       completed/cancelled 任务的事件误标成 failed。
-    """
-    # Nit 修复（保留）：import 移出 db_lock 临界区（首次导入不应持锁执行）
     from src.domains.runtime.engine.service import CASCADE_SKIPPED, _cascade_event_terminal
     fixed = 0
     failed_seqs: list = []
@@ -1161,8 +934,6 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
             _with_task_rows = {r[0] for r in _c.fetchall()}
         except Exception as _we:
             log.warning(f"sweeper: with-task lookup failed: {_we}")
-        # 第二游标必须与第一游标同一方言层（Issue #4303 根因：
-        # 裸 pymysql 游标绕过 ?→%s 翻译 → 首条 UPDATE 必抛 TypeError）
         _c2 = _second_sweep_cursor(_c)
         for s in dead:
             try:
@@ -1254,18 +1025,6 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
 
 
 def _converge_timeline_events(no_start_minutes: int = 10) -> int:
-    """系统时间线留痕事件按被引用任务的终态收敛（替代「无任务 ⇒ 判死」）。
-
-    留痕行（runtime_retry / runtime_stalled / runtime_blocked / runtime_disposal）自身
-    seq 没有 agent_tasks 关联，payload 里带 task_id（重派另带 event_seq）。判据：
-    - 被引用任务已终态（completed/failed/cancelled/timeout_failed）→ 留痕行镜像
-      该终态，并写明「非执行事件」；result 为空时补一句可读说明，不覆盖既有诊断正文；
-    - 被引用任务仍非终态 / payload 解析不出引用 → 保持 running，等下一轮；
-    - 任务行已不存在 → 按原事件（payload.event_seq）的终态镜像；两者都没有则保持。
-    终态口径：任务侧用 timeout_failed、事件侧用 timeout（event_store 视其为终态），
-    镜像到事件行时统一折算成 timeout，避免把任务状态词汇写进 events.status。
-    返回本轮收敛条数。
-    """
     from datetime import datetime, timezone
     fixed = 0
     try:
@@ -1303,9 +1062,9 @@ def _converge_timeline_events(no_start_minutes: int = 10) -> int:
                         _r = c.fetchone()
                         st = str((_r[0] if _r else "") or "")
                     if st not in _terminal:
-                        continue  # 真实执行还没结束 → 留痕行保持 running
+                        continue
                     if st == "timeout_failed":
-                        st = "timeout"  # 任务侧词汇折算成事件侧终态
+                        st = "timeout"
                     _txt = result or _TIMELINE_REF_TXT.format(tid=ref_task or f"seq={ref_seq}",
                                                               st=st)
                     c.execute(
@@ -1323,19 +1082,6 @@ def _converge_timeline_events(no_start_minutes: int = 10) -> int:
 
 
 def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30) -> int:
-    """兜底回收：running 事件超时且无 agent_tasks 活跃任务支撑 → 置 failed（防卡 running 僵尸）。
-
-    事件在 append_event 时即 running，若入队/启动失败或执行中断且未更新终态，
-    事件永远 running（Agent 详情页显示"进行中"，但无任务/日志/结果）。两类僵尸：
-    - started_at 为空（从未开始）且 created_at 超过 no_start_minutes → 入队/启动从未成功
-    - started_at 非空但超过 stale_minutes 且无活跃任务 → 执行中断（任务记录已消失）
-    有 queued/dispatched/running 任务支撑的 running 事件一律跳过（真在执行）。
-    created_at 为 DB 本地时间（MySQL），started_at 为 UTC ISO 字符串，分开比较。
-
-    Issue #4303 重启恢复窗口护栏：进程启动后 _restart_grace_minutes() 分钟内
-    直接整轮跳过——重启把「执行到一半被切断」的在途事件留在 running，它们正是
-    最不该在首轮巡检被一刀切回收的一批；窗口外僵尸照常回收（不引入漏收）。
-    """
     from datetime import datetime, timezone, timedelta
     fixed = 0
     try:
@@ -1380,9 +1126,6 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
                 "AND status IN ('queued','dispatched','running')",
                 seqs)
             live = {r[0] for r in c.fetchall()}
-            # pending_self_report 不是活跃状态，但 worker 可能在继续跑（主控重启把执行中的
-            # REMOTE 任务转成 pending_self_report，等 worker 自报）。用 task_messages 最新
-            # 写入距 now < 活跃窗补判，避免「任务在写消息、事件先被判 failed」的次序颠倒。
             live |= _pending_self_report_live_seqs(c, seqs)
         dead = [s for s in seqs if s not in live]
         if dead:
@@ -1412,7 +1155,6 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
             fixed += _recover_stuck_events(dead, _terminal_by_seq, now_iso)
             if fixed:
                 log.info(f"sweeper: recovered {fixed} stuck running event(s): {dead}")
-            # 取消对应的线程池排队任务（防止 event 已 failed 但子进程还在跑）
             try:
                 from src.domains.runtime.pipeline.event_pipeline import cancel_direct_task
                 for _seq in dead:
@@ -1424,7 +1166,6 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
     return fixed
 
 def _dt_age_minutes(s: str | None, now: float | None = None) -> float | None:
-    """解析 created_at/started_at（ISO 或本地 'YYYY-MM-DD HH:MM:SS'）距今分钟数；解析失败返回 None。"""
     if not s:
         return None
     from datetime import datetime
@@ -1450,7 +1191,6 @@ def _dt_age_minutes(s: str | None, now: float | None = None) -> float | None:
     return max(0.0, (_now - dt.timestamp()) / 60.0)
 
 def _task_idle_minutes(c, task_id, now: float) -> float | None:
-    """running 任务最近一次执行消息距今分钟数（无消息返回 None）。"""
     try:
         row = c.execute("SELECT MAX(created_at) FROM task_messages WHERE task_id=?",
                         (task_id,)).fetchone()
@@ -1465,32 +1205,6 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                                  dead_runtime_minutes: int | None = None,
                                  long_running_minutes: int | None = None,
                                  idle_running_minutes: int | None = None) -> int:
-    """兜底回收悬空 agent_tasks（需求中心「运行中/雷达扫描」亮灯的直接依据）。
-
-    现状：sweeper 只回收 events（sweep_stuck_events_once），完全不碰 agent_tasks。
-    广播任务无 worker 认领（runtime_id=0）、或 runtime 被删/离线后，queued/dispatched/running
-    永远悬空 → `_batch_running_agent_tasks` 恒命中 → issue 卡片 is_running=true 雷达动画永久亮。
-    实例：#210 孤儿广播任务 t_84b3622a7c2d（2026-09-29 07:18 入队，广播回落本机修复 17:36 才部署）。
-
-    回收规则（保守，防误伤活跃任务）：
-    - `queued` 且 created_at 超 queued_stale_minutes（默认 180min）→ 判死。正常集群入队→认领仅数秒。
-    - 任意非终态且 stream_ended=1 ∧ self_reported=1 → 判死。双信号齐意味着收敛必须发生且应瞬时完成，
-      仍停留非终态即收敛失败（finalize 路径中断）。实例：hello-calculator-14 #10 QA 任务
-      t_1a1a9c440f9a（事件 2219 已 completed、structured_output 齐全，任务却恒 running 亮雷达）。
-    - `running`/`dispatched` 且 started_at 超 long_running_minutes（默认 360min，worker 侧任务超时 1h，
-      6h 仍运行必为孤儿，与 runtime 是否在线无关）→ 判死。
-    - `running`/`dispatched` 且 runtime_id!=0 且二次复查确认 runtime 离线，且 started_at 超
-      dead_runtime_minutes（默认 30min）且 runtime last_seen_at 也超同一阈值 → 判死。
-      Issue #5469：单次 online 快照不再作为判死依据——候选 runtime 按 id 批量二次查询
-      status/last_seen_at；证据不足（记录缺失/last_seen 缺失/状态不确定/最近有心跳）一律
-      保持非终态转下轮复查；单轮二次复核确认离线 runtime 数达阈值（默认 3，
-      SWEEPER_DEAD_RUNTIME_BATCH_THRESHOLD 可调，<=0 关闭告警）时 ERROR 告警，
-      已确认离线任务仍按证据回收（避免只能等 6h 长超时兜底）。
-      重启恢复窗口（_restart_grace_minutes，默认 10min）内跳过 dead-runtime 分支。
-    started_at 为空的 running（本机 direct 自执行）与 runtime_id=0 均按上述年龄规则保守判定，不盲杀；
-    但双信号规则无年龄要求（信号齐即完成态）。
-    关联事件若仍 running 一并置 failed（与 sweep_stuck_events_once 语义一致）。
-    """
     from datetime import datetime, timezone, timedelta
     now = time.time()
     q_stale = _QUEUED_STALE_MINUTES if queued_stale_minutes is None else int(queued_stale_minutes)
@@ -1498,7 +1212,7 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
     l_stale = _long_running_minutes() if long_running_minutes is None else int(long_running_minutes)
     i_stale = _RUNNING_IDLE_MINUTES if idle_running_minutes is None else int(idle_running_minutes)
     if l_stale <= d_stale:
-        l_stale = d_stale  # 长超时阈值不得小于 runtime 死亡阈值（避免重叠误读）
+        l_stale = d_stale
 
     _grace_min = _restart_grace_minutes()
     _grace_active = (_grace_min > 0
@@ -1517,8 +1231,8 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
         log.warning(f"sweeper agent_tasks runtime scan failed: {e}")
         return 0
 
-    dead: list = []  # (task_id, event_seq, result_text, runtime_id, ok)
-    dead_runtime_candidates: list = []  # (task_id, event_seq, runtime_id, age_minutes)
+    dead: list = []
+    dead_runtime_candidates: list = []
     try:
         with _sweep_cursor() as c:
             c.execute("SELECT id, event_seq, runtime_id, created_at, started_at, status, "
@@ -1548,11 +1262,9 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                         # 命中 dead-runtime 候选即保留原优先级：护栏窗口/待复查期间不再走
                         # idle 分支，避免同一任务被另一条判据在本轮直接置终态。
                     elif str(rt_session or "").strip() and age is not None:
-                        # Issue #3352：有会话但长时间没有执行消息 —— 引擎在跑却不再产出，
-                        # 典型是 complete/fail 回报丢了（网关 504/断网），必须回收槽位。
                         _idle = _task_idle_minutes(c, tid, now)
                         if _idle is None:
-                            _idle = age   # 建会话后一条消息都没有 → 用任务年龄保守兜底
+                            _idle = age
                         if _idle >= i_stale:
                             dead.append((tid, event_seq, _IDLE_RUNNING_TXT, rid, False))
     except Exception as e:
@@ -1576,11 +1288,9 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
 
         # 二次复核：只有「二次查询仍 offline + last_seen_at 也超阈值」才算确认死亡。
         # 任一证据不足（记录缺失 / 状态非 offline / last_seen 缺失 / 最近有心跳）一律
-        # 保持非终态转下轮复查——这正对应 Issue #5469 期望改动 2 的「仍可疑则等待」。
         # 说明：agent_tasks 的 claim 只消费 status='queued'（见 claim FIFO 候选查询），
         # 直接置 pending 会永不被认领而悬空，故本仓以「保持 running/dispatched 非终态 +
-        # 下一轮重新取证」实现等待语义，而非写 pending。
-        _confirmed: list = []  # (task_id, event_seq, runtime_id, last_seen, last_seen_age_min)
+        _confirmed: list = []
         _confirmed_runtime_ids: set = set()
         for tid, event_seq, rid, _age in dead_runtime_candidates:
             _ev = _evidence.get(int(rid))
@@ -1683,7 +1393,6 @@ def _sweeper_env_int(name: str, default: int, minimum: int = 0) -> int:
 
 
 def _path_size_bytes(path: str) -> int:
-    """目录/文件体积（best-effort；读不了的条目按 0 计，不阻断清理）。"""
     try:
         if os.path.isfile(path):
             return os.path.getsize(path)
@@ -1700,13 +1409,6 @@ def _path_size_bytes(path: str) -> int:
 
 
 def _iter_reset_archives(workspace: str | None = None):
-    """遍历所有仓库的 worktree 重置归档目录：yield (issue_dir, archive_dirs)。
-
-    只走固定层级（``<provider>/<owner>/<repo>/.grape`` 与旧 ``<owner>/<repo>/.grape``），
-    不做无深度限制的 ``os.walk``：sweeper 每 15min 一轮，全递归会把所有活跃 worktree
-    的 ``.git`` / ``node_modules`` / ``.venv`` 全部过一遍（QA #2259 Optional-1，同文件
-    既有仓库枚举是三层 ``listdir``）。
-    """
     root = workspace or config.WORKSPACE_DIR
     if not os.path.isdir(root):
         return
@@ -1725,17 +1427,17 @@ def _iter_reset_archives(workspace: str | None = None):
     for l1 in _subdirs(root):
         p1 = os.path.join(root, l1)
         if _has_grape(p1):
-            repo_dirs.append(p1)          # 兼容：repo 直接放在工作区根
+            repo_dirs.append(p1)
             continue
         for l2 in _subdirs(p1):
             p2 = os.path.join(p1, l2)
             if _has_grape(p2):
-                repo_dirs.append(p2)      # 旧结构 <owner>/<repo>/.grape
+                repo_dirs.append(p2)
                 continue
             for l3 in _subdirs(p2):
                 p3 = os.path.join(p2, l3)
                 if _has_grape(p3):
-                    repo_dirs.append(p3)  # 新结构 <provider>/<owner>/<repo>/.grape
+                    repo_dirs.append(p3)
     for repo_dir in repo_dirs:
         archive_root = os.path.join(repo_dir, ".grape", "archive")
         for issue_name in _subdirs(archive_root):
@@ -1744,26 +1446,12 @@ def _iter_reset_archives(workspace: str | None = None):
 
 
 def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
-    """归档 bundle 保留上限：份数保留交回 worktree_guard，这里只做全局字节回收。
-
-    - 份数保留（每 issue 最新 N 份，``GRAPE_WORKTREE_ARCHIVE_KEEP``）只存在于归档侧
-      canonical 实现 ``worktree_guard._prune_archive_snapshots``，本 sweeper 直接复用，
-      **不再自建 ``SWEEPER_BUNDLE_KEEP``**：两个 env 控同一策略必然分叉（QA #2259
-      Required-1）。
-    - 只处理 ``worktree_guard.archive_snapshot_dirs``（``_SNAPSHOT_NAME_RE`` 命中）的
-      时间戳快照目录；bundle/patch/manifest 文件与运维手工放在同层的目录一律不碰。
-    - 全局字节上限回收时 **每 issue 最新一份永不删除**：bundle 是 reset 后未推送
-      commit / 未提交改动 / 未跟踪文件的唯一副本，磁盘压力下宁超上限也不丢副本
-      （QA #2259 Required-2）。
-
-    返回 ``(cleaned, failed)``。
-    """
     max_bytes = _sweeper_env_int("SWEEPER_BUNDLE_MAX_BYTES",
                                  _DEFAULT_BUNDLE_MAX_BYTES)
     cleaned = 0
     failed = 0
     from src.domains.runtime.engine import worktree_guard
-    entries: list[tuple[float, str, bool]] = []   # (mtime, path, 是否该 issue 最新)
+    entries: list[tuple[float, str, bool]] = []
     for issue_dir, _dirs in _iter_reset_archives(workspace):
         try:
             cleaned += worktree_guard._prune_archive_snapshots(issue_dir)
@@ -1785,11 +1473,11 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
             entries.append((ts, path, path == newest))
     if max_bytes > 0 and entries:
         total = sum(_path_size_bytes(p) for _ts, p, _keep in entries)
-        for _ts, path, protected in sorted(entries, key=lambda t: t[0]):  # 旧 → 新
+        for _ts, path, protected in sorted(entries, key=lambda t: t[0]):
             if total <= max_bytes:
                 break
             if protected:
-                continue    # 每 issue 最新一份是唯一副本，不参与回收
+                continue
             size = _path_size_bytes(path)
             try:
                 shutil.rmtree(path, ignore_errors=False)
@@ -1819,13 +1507,6 @@ def _build_cache_root() -> str:
 
 
 def _prune_build_cache_retention(root: str | None = None) -> tuple[int, int]:
-    """构建缓存按全局字节上限回收最旧条目（默认 ``bun_cache_dir()``）。
-
-    回收根固定为 ``bun_cache_dir()``（``GRAPE_BUN_CACHE_DIR`` 可覆盖），**不是它的
-    父目录** ``~/.cache/grape``：父目录下还有其它 grape 缓存，且按父目录回收会在超限
-    时把整个 ``bun-compile`` 一次删掉 = 全量缓存失效、下轮任务全量重编译（QA #2259
-    Required-3）。超限时按条目（entry）最旧优先回收。
-    """
     max_bytes = _sweeper_env_int("SWEEPER_BUILD_CACHE_MAX_BYTES",
                                  _DEFAULT_BUILD_CACHE_MAX_BYTES)
     root = root or _build_cache_root()
@@ -1843,7 +1524,7 @@ def _prune_build_cache_retention(root: str | None = None) -> tuple[int, int]:
             entries.append((os.path.getmtime(path), path, _path_size_bytes(path)))
         except OSError:
             continue
-    entries.sort(key=lambda t: t[0])  # 旧 → 新
+    entries.sort(key=lambda t: t[0])
     total = sum(e[2] for e in entries)
     cleaned = failed = 0
     for _ts, path, size in entries:
@@ -1877,11 +1558,6 @@ def _local_device_name() -> str:
 
 
 def _mark_local_disk_pressure(state: str) -> int:
-    """把本节点凭据的 disk_pressure_state 置为 state（空串=恢复可调度）。
-
-    只匹配 device_name == 本机名（worker 注册时的自报值），避免误摘其它节点；
-    列不存在（迁移未跑）或本机名缺失 → 跳过，不影响清理主流程。
-    """
     device = _local_device_name()
     if not device:
         return 0
@@ -1915,20 +1591,14 @@ _codearts_residual_snapshot = {"codearts_tasks_residual_dirs": 0,
 
 
 def codearts_tasks_metrics_snapshot() -> dict:
-    """最近一轮 codearts per-task 目录残留快照（目录数 / 字节数）。"""
     return dict(_codearts_residual_snapshot)
 
 
 def _codearts_tasks_base() -> str:
-    """codearts per-task 数据根目录（CODEARTS_TASKS_DIR，默认 /var/cache/codearts-tasks）。"""
     return (os.environ.get("CODEARTS_TASKS_DIR") or "").strip() or "/var/cache/codearts-tasks"
 
 
 def _codearts_dir_size(path: str) -> int:
-    """目录体积统计（PR #2879 QA CS1-01：从 _sweep_codearts_task_dirs 抽出）。
-
-    统计失败返回 0——体积只影响指标，不影响回收决策。
-    """
     try:
         return int(_tmp_janitor_size(path))
     except Exception:  # noqa: BLE001 - 体积统计失败不影响回收
@@ -1936,10 +1606,6 @@ def _codearts_dir_size(path: str) -> int:
 
 
 def _reclaim_codearts_dir(path: str, ttl: float, now: float) -> bool:
-    """回收单个 per-task 目录（PR #2879 QA CS1-01：从 _sweep_codearts_task_dirs 抽出）。
-
-    mtime 未超 TTL / 删除失败 → False（保留计残留）；删除成功 → True。
-    """
     import shutil as _shutil
     try:
         if now - os.path.getmtime(path) < ttl:
@@ -1955,21 +1621,6 @@ def _reclaim_codearts_dir(path: str, ttl: float, now: float) -> bool:
 
 
 def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) -> int:
-    """Issue #5370：回收 CODEARTS_TASKS_DIR 下超过 TTL 的 per-task 数据目录。
-
-    - TTL：``SWEEPER_CODEARTS_TASKS_TTL_DAYS``（默认 3 天，与 ``SWEEPER_ZOMBIE_TTL_DAYS``
-      同量级），按目录 mtime 判定——活跃任务持续写盘会刷新 mtime，不会误删；
-    - 活跃豁免：目录名 ∈ queued/dispatched/running 的 task_id → 跳过（长时间不写盘的
-      活跃任务也不会被回收）；
-    - 活跃探测真故障（连接/权限/锁）→ 本轮只统计不删除（fail-closed，宁漏删不误删）；
-    - 只处理真实目录：符号链接不跟随、不删除；非目录条目不动；
-    - ``roots`` / ``now`` / ``probe`` 可注入便于单测（与 ``_sweep_opencode_tmpdirs`` 同款）；
-    - 每轮刷新进程内快照（``codearts_tasks_metrics_snapshot()``，随心跳上报，见
-      模块头注释的 #4445 同型通路）。
-
-    Returns:
-        本轮删除的目录数。
-    """
     ttl_days = _sweeper_env_int("SWEEPER_CODEARTS_TASKS_TTL_DAYS", 3, minimum=1)
     ttl = ttl_days * 86400
     _now = time.time() if now is None else float(now)
@@ -2017,10 +1668,6 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
 
 
 def sweep_disk_retention_once() -> dict:
-    """一轮 bundle/构建缓存回收；失败即摘流，成功即恢复。
-
-    返回 ``{"cleaned": int, "failed": int, "state": str}``。
-    """
     cleaned = failed = 0
     for name, fn in (("bundle", _prune_bundle_retention),
                      ("build_cache", _prune_build_cache_retention)):
@@ -2049,18 +1696,6 @@ def sweep_disk_retention_once() -> dict:
 
 
 def _sweep_local_disk_once() -> dict:
-    """节点本地 bundle/构建缓存回收 + 摘流标记（不依赖集群级 sweeper 锁）。
-
-    与 ``_sweep_local_tmp_once`` 同一根因（Issue #4445 QA Optional）：``SWEEPER_LOCK_MODE=own``
-    时 ``grape:sweeper:merged`` 每轮只有一台节点能拿到锁，其余节点若只在 ``sweep_once``
-    里跑 retention，本机回收频率就降为 15min×N、``cleanup_failed`` 摘流也只在轮到它
-    持锁时才置位——盘满节点在别人那一轮里仍被 claim，正好落回本 Issue 要消除的静默
-    降级。本机磁盘治理属于本节点资源管理，必须与锁归属无关地每轮照跑；``sweep_loop``
-    未持锁分支与 ``sweep_once`` 持锁分支都走这里（同一实现，不分叉）。
-
-    返回 ``{"cleaned": int, "failed": int, "state": str}``；异常不外抛（未持锁分支不能
-    因本机回收失败打断睡眠节奏）。
-    """
     try:
         return sweep_disk_retention_once()
     except Exception as e:  # noqa: BLE001 - 本机回收失败不得打断 sweeper 循环
@@ -2071,8 +1706,6 @@ def _sweep_local_disk_once() -> dict:
 def sweep_once() -> int:
     cleaned = 0
     try:
-        # worker 端本地 SQLite 可能无 events/issue_state 表，
-        # 统一检测一次，跳过所有 DB 依赖的清理（事件回收/issue worktree 清理）
         _has_db_tables = True
         try:
             with _sweep_cursor() as c:
@@ -2105,11 +1738,10 @@ def sweep_once() -> int:
                 cleaned += sweep_stuck_agent_tasks_once()
             except Exception as e:
                 log.warning(f"sweeper stuck-task sweep failed: {e}")
-            pass  # （占位：保持上面的收尾结构）
         # IM 实例心跳表只增不减（每次重启留一行）→ 周期清理 24h 前的行；
         # 实例靠心跳 UPSERT 自愈（≤10s 重建），见 bot_lease.purge_stale_instances。
-        # 注意：**不能**放在上面 `if _has_db_tables:` 块里 —— 那个判断查的是 SQLite 的
         # sqlite_master，MySQL 后端恒为 False，钩子会被整块跳过（实测踩过）。
+            pass
         try:
             from src.domains.runtime.im.bot_lease import purge_stale_instances
             cleaned += purge_stale_instances(older_than_hours=24)
@@ -2180,7 +1812,8 @@ def sweep_once() -> int:
                     guard_issue_workdir_removal, parse_issue_workdir)
                 _zrk, _znum, _zag = parse_issue_workdir(p)
                 if not guard_issue_workdir_removal(p, reason="zombie_ttl",
-                                                   token=_tok(_zrk)):
+                                                   token=_tok(_zrk),
+                                                   skip_if_dirty=True):
                     continue
                 shutil.rmtree(p, ignore_errors=True)
                 cleaned += 1
@@ -2226,7 +1859,6 @@ def sweep_once() -> int:
 
 
 def _opencode_staging_roots() -> set:
-    """Issue #2225：会话暂存根集合（worker 临时目录 + 兼容 `/tmp`）。"""
     bases = set()
     try:
         from src.domains.runtime.engine.session_tmpdir import staging_base
@@ -2239,20 +1871,6 @@ def _opencode_staging_roots() -> set:
 
 
 def _query_active_task_ids() -> tuple[bool, set]:
-    """(探测是否成功, queued/dispatched/running 的 task_id 集合)。
-
-    两类失败必须分开（Issue #4445 QA 第二轮 Required）：
-
-    - **缺表/缺列**（``missing_schema``）：worker 进程的本地 SQLite 由打包方随包浇好、
-      agent 从不迁移主库（``src/kernel/db_errors.py`` docstring），默认部署形态下
-      ``SELECT id FROM agent_tasks`` 恒为 ``no such table``。这不是故障，而是「本机
-      没有活跃任务这一概念」——按 ``missing_schema`` 既有语义返回 ``(True, set())``，
-      沿用 #2225 ``_sweep_opencode_tmpdirs`` 口径继续按 TTL 清理；否则 janitor 在所有
-      此类 worker 节点上每轮 0 删除（spec 背景正是 worker 节点 /tmp 见底），
-      ``tmp_janitor_removed_items_total`` 恒 0，还会每轮刷一条 WARNING。
-    - **其它异常**（连接失败/权限/锁超时）：真故障 → ``(False, set())``，调用方本轮
-      不删任何东西（fail-closed），绝不把「查不到」当成「没有活跃任务」。
-    """
     ids: set = set()
     try:
         # G-01/A7 棘轮正解：读侧走免锁通道 bulk_read.reader()，不持 db_lock
@@ -2274,35 +1892,7 @@ def _query_active_task_ids() -> tuple[bool, set]:
         return False, ids
 
 
-def _active_session_task_ids() -> set:
-    """Issue #2225：仍在 queued/dispatched/running 的任务 id（其会话子目录跳过）。
-
-    便捷访问器（只取 id、丢掉探测成功标志）。Issue #4445 QA 第二轮起，两条本机 /tmp
-    清理都直接用 ``_query_active_task_ids()`` 的 ``(ok, ids)`` 并共用同一次探测——
-    需要「探测失败就别删」的调用方请用后者，别用本函数（否则又回到「查不到 == 没有
-    活跃任务」的老口径）。
-    """
-    return _query_active_task_ids()[1]
-
-
 def _sweep_opencode_tmpdirs(now: float, roots=None, probe=None) -> int:
-    """Issue #2225：清理 `/tmp/opencode` 存量平铺固定名文件与超 TTL 会话子目录。
-
-    - 平铺文件仅清理约定固定名残留（body.md/req.json/spec.md/a2a_*.json 等，
-      ``_OPCODE_FLAT_RESIDUAL_NAMES`` 白名单），超过 ``_TASK_TMPDIR_TTL_SECONDS``
-      即删除，避免误导后续会话。非约定文件名不触碰——暂存根是与 /tmp 同级的
-      共享目录，无权清理第三方工具的文件（QA round-2 F6）。
-    - 会话子目录必须携带 ``.grape-session-tmpdir`` 标记才视为 grape 会话目录；
-      超同一 TTL 兜底清理，活跃会话持续写入会刷新 mtime，不会被误删。无标记
-      的目录（非 grape 创建）跳过。
-    - QA 复审 R3：``roots`` 显式传入时只扫描这些目录——共享 worker 上跑 pytest 必须
-      收敛扫描根到 tmp_path，否则会删掉其他会话的真实暂存目录。
-    - QA 复审 Nice-to-have：``{task_id}`` 目录即便超 TTL，只要任务仍处
-      queued/dispatched/running 就跳过，避免「长时间不写暂存」的活跃会话被误清。
-    - QA 复审第二轮 Optional：``probe`` 可传入已完成的活跃任务探测结果
-      ``(ok, ids)``，与 janitor 共用同一次查询；``ok is False``（真故障）时本函数
-      **也**跳过会话子目录清理（保留平铺残留清理），两条路径口径统一。
-    """
     import shutil as _shutil
     cleaned = 0
     bases = list(roots) if roots is not None else sorted(_opencode_staging_roots())
@@ -2343,25 +1933,10 @@ def _sweep_opencode_tmpdirs(now: float, roots=None, probe=None) -> int:
 
 
 def _sweep_tmp_residuals() -> int:
-    """兜底清理 /tmp 及 ~/.cache 下 agent 残留（sweeper 每 15min 调一次）。
-
-    清理目标：
-    - hermes-iso-* / hermes-sandbox-* / hermes-snap-*：hermes 引擎隔离目录残留
-      （issue #238: 已从 /tmp 迁移到 ~/.cache；hermes-acp-homes 是持久化目录不清理）
-    - hermes-results：agent call 结果缓存（只增不删）
-    - pytest-of-root：测试残留
-    - pip-unpack-* / pip-metadata-*：pip 安装临时目录
-    - tf-deploy-* / blog-* / ptmpl_*：SRE/VOD agent 工作产物
-
-    安全策略：
-    - 只清理已知前缀的文件/目录，不碰其他进程
-    - 目录按 mtime 判断：超过 1 小时未修改才清理（避免清到正在执行的任务）
-    - 单文件（如 hermes-results 内的文件）同样按 mtime 判断
-    """
     import glob as _glob
     import time as _time
 
-    _TMP_TTL_SECONDS = 3600  # 1 小时
+    _TMP_TTL_SECONDS = 3600
     _now = _time.time()
     cleaned = 0
 
@@ -2388,14 +1963,14 @@ def _sweep_tmp_residuals() -> int:
         "/tmp/pip-metadata-*",
         "/tmp/pytest-of-root",
         "/tmp/tirith-install-*",
-        "/tmp/scene_sync_zip_*",   # scene sync 临时包泄漏（2026-10 曾 2486 个/5.7G 打满 /tmp）
+        "/tmp/scene_sync_zip_*",
     ]
     for pattern in _dir_prefixes:
         for path in _glob.glob(pattern):
             try:
                 mtime = os.path.getmtime(path)
                 if _now - mtime < _TMP_TTL_SECONDS:
-                    continue  # 仍在使用中
+                    continue
                 if os.path.isdir(path):
                     shutil.rmtree(path, ignore_errors=True)
                     cleaned += 1
@@ -2412,7 +1987,6 @@ def _sweep_tmp_residuals() -> int:
     # Issue #4445：/tmp 任务派生残留扩面回收（qa*/pr*/verify* 等无标记目录）
     cleaned += _sweep_tmp_task_residuals(_now, probe=_active_probe)
 
-    # 文件类清理（hermes-results 目录内的文件 + 散落文件）
     _file_targets = [
         "/tmp/hermes-results",
         "/tmp/tf-state-backup.json",
@@ -2449,7 +2023,6 @@ def _sweep_tmp_residuals() -> int:
     return cleaned
 
 def tmp_janitor_metrics_snapshot() -> dict:
-    """Issue #4445：本进程累计的 /tmp janitor 清理计数（心跳上报/指标导出用）。"""
     return {
         "tmp_janitor_removed_items_total": int(_tmp_janitor_items_total),
         "tmp_janitor_removed_bytes_total": float(_tmp_janitor_bytes_total),
@@ -2457,12 +2030,10 @@ def tmp_janitor_metrics_snapshot() -> dict:
 
 
 def _tmp_janitor_match(name: str) -> bool:
-    """名字是否命中任务派生残留前缀白名单（支持 env 覆盖 pattern）。"""
     return any(fnmatch.fnmatchcase(name, pat) for pat in _TMP_JANITOR_PATTERNS)
 
 
 def _tmp_janitor_protected_paths() -> set:
-    """必须豁免的绝对路径：当前任务 TASK_TMPDIR + 会话暂存根。"""
     protected = set()
     for key in ("TASK_TMPDIR", "SESSION_DIR"):
         value = (os.environ.get(key) or "").strip()
@@ -2476,7 +2047,6 @@ def _tmp_janitor_protected_paths() -> set:
 
 
 def _tmp_janitor_size(path: str) -> int:
-    """不跟随符号链接统计路径占用字节数（目录递归、lstat 取真实大小）。"""
     try:
         if os.path.islink(path):
             return 0
@@ -2501,15 +2071,6 @@ def _tmp_janitor_size(path: str) -> int:
 
 
 def _tmp_janitor_owned_by_active(name: str, active_ids: set) -> bool:
-    """目录名是否归属某个活跃任务（Issue #4445 QA Required）。
-
-    真实残留目录由 Agent/技能自行拼名（`qa-1839`、`pr2031-head`、`verify4356`…），
-    目录名**等于** task_id 是罕见的；原实现只判 `name in active_ids`，于是并发多任务
-    worker 上仍在运行、但超 2h 未写入的 `qa-<task_id>` 目录会被误删。这里按「名字被
-    非字母数字分隔符切出的段 == 活跃 task_id」判定归属，另兼容紧贴前缀形态（`qa1839`）。
-
-    判定偏保守：命中即跳过删除（漏删好于误删），未命中不影响正常回收。
-    """
     if not active_ids or not name:
         return False
     if name in active_ids:
@@ -2530,24 +2091,6 @@ def _tmp_janitor_owned_by_active(name: str, active_ids: set) -> bool:
 
 
 def _sweep_tmp_task_residuals(now: float | None = None, roots=None, probe=None) -> int:
-    """Issue #4445：按「前缀白名单 + mtime TTL」清理 /tmp 下任务派生残留。
-
-    返回清理条目数；清理字节数累计到 ``tmp_janitor_metrics_snapshot()``。
-    安全边界（全部命中即跳过，不删除）：
-
-    - 符号链接一律不跟随、不删除（防止越界删除链接目标）；
-    - ``SWEEPER_TMP_JANITOR=off`` 完全关闭；``dry`` 只统计不删除（且**不累加**累计指标）；
-    - 未命中 ``SWEEPER_TMP_PATTERNS`` 前缀白名单的第三方文件不碰；
-    - mtime 在 ``SWEEPER_TMP_TTL_SECONDS``（默认 2h）内的仍在写入对象不删；
-    - 目录名归属 queued/dispatched/running 的 task_id（含 `qa-<task_id>` 等前缀形态）、
-      或路径位于当前 ``TASK_TMPDIR``/会话暂存根之下 → 活跃会话豁免；
-    - 活跃任务探测**真故障**（连接/权限/锁）→ 本轮整体跳过（fail-closed，宁漏删不误删）；
-    - 本地库缺 ``agent_tasks``（worker 默认形态，``missing_schema``）→ 不是故障：
-      视为「本机无活跃任务概念」，照 #2225 口径继续按 TTL 清理（QA 第二轮 Required）。
-
-    ``roots``/``now`` 可注入便于单测（与 ``_sweep_opencode_tmpdirs`` 同款设计）；
-    ``probe`` 可传入调用方已取到的 ``(ok, ids)``，避免同一轮重复查询。
-    """
     global _tmp_janitor_items_total, _tmp_janitor_bytes_total
     if _TMP_JANITOR_MODE == "off" or not _TMP_JANITOR_PATTERNS:
         return 0
@@ -2635,12 +2178,6 @@ def _sweep_tmp_task_residuals(now: float | None = None, roots=None, probe=None) 
 
 
 def _sweep_local_tmp_once(now: float | None = None, roots=None) -> int:
-    """节点本地 /tmp 清理（不依赖集群级 sweeper 锁，Issue #4445 QA Optional）。
-
-    ``SWEEPER_LOCK_MODE=own`` 时 ``grape:sweeper:merged`` 每轮只有一台节点能拿到锁，
-    其余节点的 /tmp 永不清理（轮转下每节点频率降为 15min×N）。janitor 与 opencode
-    暂存清理都是**本机**资源治理，未持锁的节点也必须照跑。
-    """
     _now = time.time() if now is None else float(now)
     cleaned = 0
     # QA 第二轮 Optional：两条本机清理共用同一次活跃任务探测——口径统一（探测真失败
@@ -2658,26 +2195,11 @@ def _sweep_local_tmp_once(now: float | None = None, roots=None) -> int:
 
 
 def _sweep_stale_workspace_repos() -> int:
-    """清理不活跃 repo 的 project-info / codebase 目录。
-
-    grape-workspaces/{owner}/{repo}/ 下有两个 repo 级别的大目录：
-    - project-info/：codegraph 基线数据（单个可达 496M）
-    - codebase/：代码克隆快照（单个可达 275M）
-
-    这些目录不属于单个 issue workdir，sweeper 的 issue 清理逻辑覆盖不到。
-    当 repo 没有任何活跃 issue（dispatched/running）且目录超过 TTL 未修改时清理。
-
-    安全策略：
-    - 只清理 project-info 和 codebase 两个子目录，不删整个 repo 目录
-    - 只清理非活跃 repo（无 dispatched/running 任务）
-    - 超过 3 天未修改才清理
-    """
     import time as _time
-    _REPO_TTL = 3 * 86400  # 3 天
+    _REPO_TTL = 3 * 86400
     _now = _time.time()
     cleaned = 0
 
-    # 获取有活跃任务的 repo_key 集合
     active_repos = set()
     try:
         with _sweep_cursor() as c:
@@ -2699,12 +2221,10 @@ def _sweep_stale_workspace_repos() -> int:
                 repo_dir = os.path.join(owner_dir, repo_name)
                 if not os.path.isdir(repo_dir):
                     continue
-                # 构造 repo_key（workspace 用 owner/repo 结构，检查两种 provider 前缀）
                 _base_key = f"{owner}/{repo_name}"
                 from src.kernel.repo_key import repo_key_candidates
                 if any(_rk in active_repos for _rk in repo_key_candidates(_base_key)):
-                    continue  # 有活跃任务，跳过
-                # 检查 issue 目录是否有活跃任务
+                    continue
                 issues_root = os.path.join(repo_dir, "issues")
                 has_active_issue = False
                 if os.path.isdir(issues_root):
@@ -2721,7 +2241,6 @@ def _sweep_stale_workspace_repos() -> int:
                             pass
                 if has_active_issue:
                     continue
-                # 清理 project-info 和 codebase
                 for subdir in ("project-info", "codebase"):
                     target = os.path.join(repo_dir, subdir)
                     if not os.path.isdir(target):
@@ -2740,7 +2259,6 @@ def _sweep_stale_workspace_repos() -> int:
     return cleaned
 
 async def sweep_loop():
-    """服务端后台周期清理（main.py lifespan 挂载）。"""
     import asyncio as _aio
     while True:
         _lock = _ReplicaLock("grape:sweeper:merged")
@@ -2781,21 +2299,12 @@ async def sweep_loop():
 
 
 def _reconcile_failed_issue_statuses_once() -> dict:
-    """Issue #5087：失败终态存量回填，强制走 sweeper 专用连接（``_sweep_cursor``）。
-
-    批量扫描不得占用进程级 ``db_lock``（2026-11-15 seq=9762 504 事故），与同文件其余
-    扫描口径一致。
-    """
     from src.domains.runtime.issues_center import reconcile_failed_issue_statuses
     with _sweep_cursor() as c:
         return reconcile_failed_issue_statuses(cursor=c)
 
 
 async def sweep_events_loop() -> None:
-    """Event 进程：僵尸事件回收 + IM 实例清理 + workdir 清理。
-
-    workdir 清理依赖 issue_state（Event 独占表），放在 Event 进程合理。
-    """
     import asyncio as _aio
     while True:
         _lock = _ReplicaLock("grape:sweeper:events")
@@ -2828,7 +2337,6 @@ async def sweep_events_loop() -> None:
                 log.debug(f"Event sweeper im-instance purge skipped: {e}")
 
             active = await _aio.to_thread(_active_issue_sessions)
-            # Issue #2041：远端事实复核需 ls-remote 鉴权；单次 sweep 每仓解析一次。
             _tok_cache: dict = {}
 
             async def _tok(key: str) -> str:
@@ -2885,11 +2393,6 @@ async def sweep_events_loop() -> None:
         await _aio.sleep(_SWEEP_INTERVAL)
 
 async def sweep_tasks_loop() -> None:
-    """Worker 进程：悬空 agent_tasks 回收。
-
-    sweep_stuck_agent_tasks_once 内部会重派 queued 任务，依赖 Worker 的
-    local_claimer 在线认领，放在 Worker 进程合理。
-    """
     import asyncio as _aio
     while True:
         _lock = _ReplicaLock("grape:sweeper:tasks")
@@ -2930,7 +2433,6 @@ from dataclasses import dataclass as _dc
 
 @_dc(frozen=True)
 class ArtifactScope:
-    """产物清理定位参数（Issue #996）：仓库/分支/Issue 与访问凭据。"""
     repo_key: str
     ref: str
     issue_number: object
@@ -2940,12 +2442,6 @@ class ArtifactScope:
 def precheck_issue_artifacts(scope: ArtifactScope, *,
                              targets: list | None = None,
                              scripts: dict | None = None) -> dict:
-    """只读预检：返回待删路径与守卫影响，不执行任何删除（命令/查询分离）。
-
-    返回 {"targets": 原始条目, "paths": 路径列表, "guard_impact": {...}|None}。
-    调用方据 guard_impact.breaking 决定是否删除；命中时由调用方自行写入
-    事件 payload，避免本函数隐式修改外部对象。
-    """
     from src.domains.runtime.vcs.guard_impact import assess_guard_impact, list_issue_artifacts
 
     resolved = list(targets) if targets is not None else list_issue_artifacts(
@@ -2964,15 +2460,6 @@ def clean_issue_artifacts(scope: ArtifactScope, *,
                           targets: list | None = None,
                           scripts: dict | None = None,
                           remover=None) -> dict:
-    """产物清理入口（Issue #996）：删除 docs/issue-N/* 前做守卫影响预检。
-
-    - 守卫脚本（scripts/check-*、tests/check-*）引用待删路径 → 跳过删除，
-      返回 guard_impact{scripts, breaking:true}；
-    - 无引用 → 调用 remover(targets) 删除，返回值不含 guard_impact 字段。
-
-    清理动作（remover）由调用方注入（本地 worktree 删除 / VCS 删除 API 均可），
-    本函数只负责守卫影响决策，保证保守侧：宁可保留产物，不让守卫由绿转红。
-    """
     pre = precheck_issue_artifacts(scope, targets=targets, scripts=scripts)
     paths = pre["paths"]
     if not paths:
@@ -3002,17 +2489,6 @@ from datetime import datetime, timedelta, timezone
 from src import config
 
 def _sweep_im_tables() -> int:
-    """A7/F4：IM 只增表按 created_at TTL 清理（sqlite / MySQL 双后端同一写法）。
-
-    时间比较走**应用层预计算 cutoff + `?` 参数**：`datetime('now','-N hours')` 是
-    SQLite 私有修饰符方言，mysql_compat 只翻译无参形式，带修饰符会在 MySQL 报 1305
-    （B1 强制约束，参照 src/domains/runtime/engine/branch_guard.py / src/domains/runtime/engine/table_maintenance.py）。
-
-    - grape_t_channel_inbound_dedup：去重窗口仅 90s，历史行无保留价值 → 24h
-    - grape_t_channel_inbound_message：入站消息流水（问题定位用）→ 24h
-    - grape_t_channel_outbound_card：卡片台账（重启后回调反查用）→ 7d
-    失败记 warning（不静默），单表失败不影响其余表。
-    """
     cleaned = 0
     specs = (
         ("grape_t_channel_inbound_dedup", "created_at", 24),
@@ -3047,11 +2523,6 @@ def _sweep_im_tables() -> int:
     return cleaned
 
 def _sweep_branch_guard_state() -> int:
-    """Issue #993 R9：按 updated_at TTL 清理 branch_guard_state（每分支一行、只增不减）。
-
-    MySQL 后端下不能放在 `_has_db_tables` 判定块里（sqlite_master 检测恒 False）。
-    有 pending 候选的行由 prune_guard_state 保留，避免漏一次漂移比对。
-    """
     try:
         from src.domains.runtime.engine.branch_guard import prune_guard_state
         return prune_guard_state()
@@ -3060,17 +2531,8 @@ def _sweep_branch_guard_state() -> int:
         return 0
 
 def _has_issue_state_tables() -> bool:
-    """worker 端本地 SQLite 可能无 events/issue_state 表——统一检测一次。
-
-    与 sweep_once 同语义：表缺失时跳过 DB 依赖的清理。
-    注意：该检测查 SQLite 的 sqlite_master，MySQL 后端恒为 False
-    （sweep_once 注释的实测结论），因此 MySQL 侧需另行兜底——
-    直接 try/except 每个清理步骤（下方两个循环已按此处理）。
-    """
     try:
         with _sweep_cursor() as c:
-            # 与 sweep_once 同一个坑：MySQL 下 sqlite_master 必抛 → 恒 False →
-            # sweep_events_once 整段跳过，僵尸事件永不回收。改用后端无关探测。
             c.execute("SELECT 1 FROM issue_state LIMIT 1")
             c.fetchall()
             return True
@@ -3078,15 +2540,6 @@ def _has_issue_state_tables() -> bool:
         return False
 
 def sweep_events_once() -> int:
-    """B 维度清理（单次）：僵尸事件回收 + IM 实例清理 + workdir/目录类清理。
-
-    从 sweep_once 拆出（设计文档 §5.2）：
-    - sweep_stuck_events_once：回收卡 running 的 events（B 独占表）；
-    - purge_stale_instances：IM 实例心跳表清理（A/B 共库可清）；
-    - done-issue workdir 清理（读 issue 表 + issue_agent_session，与事件生命周期强相关）；
-    - 僵尸 workdir / chat / feishu / vod / history 目录 TTL 清理；
-    - /tmp 残留与 workspace repo 级清理（本机文件系统操作，B 所在主机执行）。
-    """
     cleaned = 0
     try:
         _has_db_tables = _has_issue_state_tables()
@@ -3157,12 +2610,12 @@ def sweep_events_once() -> int:
         ttl = _ZOMBIE_TTL_DAYS * 86400
         for p in _zombie_issue_dirs(ttl):
             try:
-                # Issue #2281：僵尸路径同样过保全闸（与 sweep_once 一致）。
                 from src.domains.runtime.engine.worktree_guard import (
                     guard_issue_workdir_removal, parse_issue_workdir)
                 _zrk, _znum, _zag = parse_issue_workdir(p)
                 if not guard_issue_workdir_removal(p, reason="zombie_ttl",
-                                                   token=_resolve_repo_git_token(_zrk)):
+                                                   token=_resolve_repo_git_token(_zrk),
+                                                   skip_if_dirty=True):
                     continue
                 shutil.rmtree(p, ignore_errors=True)
                 cleaned += 1
@@ -3198,11 +2651,6 @@ def sweep_events_once() -> int:
         return 0
 
 def sweep_tasks_once() -> int:
-    """C 维度清理（单次）：悬空 agent_tasks 回收。
-
-    从 sweep_once 拆出（设计文档 §5.2）。回收依赖 C 进程 local_claimer
-    在线认领（回收的 queued 重派需要执行方），故归 C 进程。
-    """
     cleaned = 0
     try:
         cleaned += sweep_stuck_agent_tasks_once()

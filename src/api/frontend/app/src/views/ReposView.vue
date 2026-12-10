@@ -545,10 +545,8 @@ const wsLoaded = ref(false)
 const templatesRef = ref(null)
 const crNameRef = ref(null)
 
-const REPO_PAGE_SIZE = 9
-// 补绑请求超时（毫秒）。五源未命中，登记于 docs/issue-6425/pending-values.md。
-// <undecided: 需要上游 P95 与前端超时预算实测>
-const BIND_TIMEOUT_MS = 15000
+// 需为 .project-list 栅格列数的整数倍，否则每页末行留孤卡半行空位。
+const REPO_PAGE_SIZE = 10
 const orgMenu = reactive({ open: false })
 const userMenu = reactive({ open: false })
 const createModal = reactive({

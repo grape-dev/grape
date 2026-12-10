@@ -1,13 +1,3 @@
-"""企微身份/媒体解析（Issue #1254，对标 dingtalk/resolvers.py 的两跳纪律）。
-
-媒体两跳（P4 修正，钉钉同款）：
-  第一跳「下载」在**适配器收帧时**完成 —— 企微给的 COS 直链只有 5 分钟有效期，
-  过期即 403，所以不能延后到 worker；下载后按 AES-256-CBC 解密（每条 URL 独立
-  aeskey，PKCS#7 填充至 32 字节，IV=aeskey 前 16 字节）落内存缓存。
-  第二跳「理解」（VLM）仍在 worker 侧，绝不内联 handler 协程。
-
-aeskey 不落库：随帧携带、只在进程内用于解密，用完即弃（官方口径：每条 URL 一个 key）。
-"""
 from __future__ import annotations
 
 import base64
@@ -21,18 +11,17 @@ from ...channel.message import InboundMessage
 
 log = logging.getLogger(__name__)
 
-MEDIA_URL_TTL = 5 * 60.0          # 官方：COS 直链 5 分钟内有效
-DEFAULT_FETCH_TIMEOUT = 15.0    # 单次媒体抓取上限：企微 COS 直链 5 分钟内有效，
                                 # 15s 取 95 分位 3s 的 5x 余量，超时即降级为「下载失败」指标。
-CACHE_DEFAULT_TTL = 2 * 3600.0    # handler/worker 拉取窗口
+MEDIA_URL_TTL = 5 * 60.0
+DEFAULT_FETCH_TIMEOUT = 15.0
+CACHE_DEFAULT_TTL = 2 * 3600.0
 
 
 class WecomMediaError(RuntimeError):
-    """媒体下载/解密失败（显式失败，不返回空串冒充成功）。"""
+    pass
 
 
 def decode_aeskey(aeskey: str) -> bytes:
-    """aeskey → 32 字节密钥（base64 优先，回落 utf-8 截断，长度不足即失败）。"""
     raw = (aeskey or "").strip()
     if not raw:
         raise WecomMediaError("empty aeskey")
@@ -53,7 +42,6 @@ def decode_aeskey(aeskey: str) -> bytes:
 
 
 def decrypt_media(data: bytes, aeskey: str) -> bytes:
-    """AES-256-CBC 解密 + PKCS#7（32 字节块）去填充。"""
     if not data:
         raise WecomMediaError("empty media payload")
     key = decode_aeskey(aeskey)
@@ -80,7 +68,6 @@ def media_storage_key(msg_id: str, index: int, url: str = "") -> str:
 
 
 class WecomMediaCache:
-    """进程内媒体缓存（下载后字节，按 storage_key 取回），有界 + TTL。"""
 
     def __init__(self, ttl: float = CACHE_DEFAULT_TTL, max_entries: int = 512,
                  clock: Callable[[], float] = time.monotonic) -> None:
@@ -122,7 +109,6 @@ async def _default_http_get(url: str, timeout: float = DEFAULT_FETCH_TIMEOUT) ->
 
 
 class WecomMediaResolver:
-    """收帧即下载 + 解密 + 落缓存。httpx / 时钟 / 解密均可注入（测试不触网）。"""
 
     def __init__(self, *, http_get: Callable[[str], Awaitable[bytes]] | None = None,
                  cache: WecomMediaCache | None = None,
@@ -138,7 +124,6 @@ class WecomMediaResolver:
         return self._cache
 
     async def fetch(self, items: list[Any], msg_id: str = "") -> list[str]:
-        """媒体引用 → storage_key 列表（失败项留空串，**不移位**后续索引）。"""
         keys: list[str] = []
         for index, item in enumerate(items or []):
             url = str(getattr(item, "url", "") or "")
@@ -162,11 +147,6 @@ class WecomMediaResolver:
 
 
 class WecomIdentityResolver:
-    """from.userid → grape 用户（grape_t_channel_sender_identity 的企微视图）。
-
-    企微 userid 在企业主体内可能为加密串（智能机器人创建者非超管时）→ 明文映射
-    需自建应用对接，v1 只做同名直查；查不到由 Router 走 identity_bind 逃生口。
-    """
 
     def __init__(self, lookup: Callable[[str], str | None] | None = None) -> None:
         self._lookup = lookup

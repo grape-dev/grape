@@ -1317,18 +1317,51 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
             except Exception as exc:
                 log.warning(f"{label}runtime env contract: GRAPE_ISSUE_ID resolve failed "
                             f"(backend={backend_name or '-'}): {exc}")
-    if not (env.get("GRAPE_WORK_BRANCH") or "").strip() and repo_key:
+    # Issue #6419：GRAPE_WORK_BRANCH 与派发声明（场景配置 work_branch）的一致性校验。
+    # 派发侧已按场景配置注入；这里以同一份场景声明复核，缺失/不一致时显式告警并以
+    # 声明为准补齐——绝不静默回退仓库默认分支，也不让注入值与声明口径漂移。
+    _injected_wb = (env.get("GRAPE_WORK_BRANCH") or "").strip()
+    _issue_ctx = bool(str(env.get("ISSUE_NUMBER") or "").strip()) or \
+        bool(str(env.get("GRAPE_ISSUE_ID") or "").strip())
+    _declared_wb = ""
+    if repo_key:
         try:
             from src.domains.runtime.engine.repogit import _read_scene_work_branch
             # R1（PR #1460 审查）：_read_scene_work_branch 的 issue_id 形参按
             # issue 表 issue_number（仓库 Issue 编号）索引，与 direct_executor 同口径；
             # 传 GRAPE_ISSUE_ID（内部卡片 id）会命中恒错键，回退查询恒空。
-            work_branch = _read_scene_work_branch(repo_key, env.get("ISSUE_NUMBER") or "")
-            if work_branch:
-                env["GRAPE_WORK_BRANCH"] = work_branch
+            # Issue #6419 R2：GRAPE_SCENE_ID 是派发侧生效场景（PR 订阅任务为 override
+            # 订阅场景），声明基线必须按该场景解析；无场景 id 才回退 ISSUE_NUMBER 的
+            # Issue 绑定场景——否则订阅任务会用 Issue 场景基线覆盖订阅声明。
+            _scene_id = str(env.get("GRAPE_SCENE_ID") or "").strip()
+            if _scene_id:
+                _declared_wb = (_read_scene_work_branch(
+                    repo_key, env.get("ISSUE_NUMBER") or "",
+                    scene_id=_scene_id) or "").strip()
+            else:
+                _declared_wb = (_read_scene_work_branch(
+                    repo_key, env.get("ISSUE_NUMBER") or "") or "").strip()
         except Exception as exc:
-            log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH resolve failed "
+            log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH declared lookup failed "
                         f"(backend={backend_name or '-'}): {exc}")
+    if _issue_ctx:
+        if _declared_wb and not _injected_wb:
+            log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH missing from dispatch; "
+                        f"using declared scene baseline '{_declared_wb}' instead of repo default "
+                        f"branch (backend={backend_name or '-'})")
+            env["GRAPE_WORK_BRANCH"] = _declared_wb
+        elif _declared_wb and _injected_wb != _declared_wb:
+            log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH inconsistent "
+                        f"(dispatch='{_injected_wb}', declared='{_declared_wb}'); "
+                        f"using declared scene baseline (backend={backend_name or '-'})")
+            env["GRAPE_WORK_BRANCH"] = _declared_wb
+        elif not _declared_wb and not _injected_wb:
+            log.warning(f"{label}runtime env contract: no declared scene baseline and no "
+                        f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo default "
+                        f"branch (backend={backend_name or '-'})")
+    elif _declared_wb and not _injected_wb:
+        # 非 Issue 域任务（autopilot/chat）沿用原场景回退，缺失不告警噪声。
+        env["GRAPE_WORK_BRANCH"] = _declared_wb
     # Issue #4363：仓库身份三变量逐变量补齐（同源 derive_repo_identity），
     # 不覆盖 env_extra 显式值——修「OWNER 有值、NAME 缺失时整块跳过」的闸门漏洞。
     _fill_repo_identity_env(env, repo_key=repo_key, label=label,

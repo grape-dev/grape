@@ -1,15 +1,3 @@
-"""webhook 归一化 canonical 出口（Issue #5302 D1/D2）。
-
-归一化只产出**一份** canonical 结构，守卫不再各分支自猜载荷形态：
-- ``canonical_event`` / ``canonical_action`` / ``canonical_content_key`` /
-  ``canonical_body`` / ``canonical_object_family``（+ 既有 actor/repository）。
-
-平台差异用平台卡声明位表达（动作词表必须落卡，不得落 webhook_dialect 族）：
-``webhook_action_map`` / ``webhook_body_paths`` / ``webhook_content_key_paths`` /
-``webhook_object_family_paths`` / ``webhook_redact_keys``。
-
-本模块只做字段读取与 canonical 化，不改变既有分类判定语义（批次 1）。
-"""
 from __future__ import annotations
 
 from src.domains.runtime.vcs.card_defaults import (
@@ -35,7 +23,6 @@ from src.domains.runtime.vcs.event_types import (
     PR_UPDATED,
 )
 
-# canonical 事件类型 → canonical 动作（守卫/规则读这一份，不再按平台猜动词）
 _ACTION_BY_EVENT = {
     ISSUE_OPENED: "open",
     ISSUE_UPDATED: "update",
@@ -76,7 +63,6 @@ _PRESERVE_RAW_ACTIONS = {
     PR_REVIEW: ("submitted", "created", "dismissed", "edited"),
 }
 
-# 事件族键别名（卡片动作词表可按 issue / pull_request 嵌套声明）
 _ISSUE_FAMILY_KEYS = ("issue", "issues", "issue_comment", "note")
 _PR_FAMILY_KEYS = ("pull_request", "pull_request_comment", "merge_request",
                    "note", "pull_request_review", "pull_request_review_comment")
@@ -88,7 +74,6 @@ _DEFAULT_OBJECT_FAMILY_PATHS = DEFAULT_OBJECT_FAMILY_PATHS
 
 
 def lookup_path(payload: dict, path: str):
-    """按点分路径取值（只走 dict；缺失/空值返回 None）。"""
     cur = payload
     for seg in str(path or "").split("."):
         if not isinstance(cur, dict) or seg not in cur:
@@ -98,7 +83,6 @@ def lookup_path(payload: dict, path: str):
 
 
 def first_path(payload: dict, paths) -> str:
-    """按声明顺序取首个非空值并字符串化。"""
     for path in paths or ():
         value = lookup_path(payload, path)
         if value is None:
@@ -136,11 +120,6 @@ def _object_family_name(family: str) -> str:
 
 
 def _resolve_object_family(payload: dict, specs) -> str:
-    """对象族判定：命中声明路径（存在/值相等）→ pr；未命中 → 空串。
-
-    空串由调用方按事件类型兜底（PR 事件→pr / Issue 事件→issue），避免声明位
-    对未覆盖的载荷形态误判成 issue。
-    """
     for spec in specs or ():
         if isinstance(spec, dict):
             path = spec.get("path", "")
@@ -174,10 +153,6 @@ def _card_declarations(card):
 
 
 def _apply_action_map(event_type: str, raw_action: str, action_map: dict) -> str:
-    """动作词表翻译（只补方言兜底，不覆盖既有精确分类，避免 merge/closed 回退）。
-
-    支持 flat ``{verb: event_type}`` 与按事件族嵌套 ``{family: {verb: event_type}}``。
-    """
     if not action_map or not raw_action:
         return event_type
     family = _event_family(event_type)
@@ -197,12 +172,6 @@ def _apply_action_map(event_type: str, raw_action: str, action_map: dict) -> str
 
 def build_canonical(provider: str, evt: dict, raw_action: str = "",
                     card=None) -> dict:
-    """就地补齐 canonical 字段并返回 evt。
-
-    canonical 字段同时写入 ``evt`` 顶层与 ``evt['payload']['_canonical_*']``：
-    - 顶层供归一化验收/审计；
-    - payload 内供守卫沿用既有 ``payload`` 入参直接读取。
-    """
     if not isinstance(evt, dict):
         return evt
     payload = evt.get("payload")
@@ -214,14 +183,12 @@ def build_canonical(provider: str, evt: dict, raw_action: str = "",
             from src.domains.runtime.vcs.platform_card import get_platform_card
             card = get_platform_card(provider)
         except (ImportError, AttributeError) as e:
-            # 代码不一致（模块/符号缺失）——与「该平台没建卡」不是一类
             from src.kernel.config import log
             log.warning(f"canonicalize_event: platform card code mismatch for "
                         f"provider={provider!r} ({type(e).__name__}: {e!r}); "
                         f"continuing with empty declarations")
             card = None
         except Exception as e:
-            # 预期面：未登记/未建卡的 provider（按空声明继续归一化）
             from src.kernel.config import log
             log.warning(f"canonicalize_event: no usable platform card for "
                         f"provider={provider!r} ({type(e).__name__}: {e!r}); "
@@ -234,7 +201,6 @@ def build_canonical(provider: str, evt: dict, raw_action: str = "",
     event_type = _apply_action_map(event_type, raw_action, decl["webhook_action_map"])
 
     object_family = _resolve_object_family(payload, decl["webhook_object_family_paths"])
-    # 评论族对象归属改读声明位（GitHub issue.pull_request / GitLab noteable_type）。
     if event_type == ISSUE_COMMENT and object_family == "pr":
         event_type = PR_COMMENT
     if not object_family:
@@ -244,7 +210,6 @@ def build_canonical(provider: str, evt: dict, raw_action: str = "",
     canonical_content_key = first_path(payload, decl["webhook_content_key_paths"])
     canonical_action = _ACTION_BY_EVENT.get(event_type, raw_action)
     if raw_action in _PRESERVE_RAW_ACTIONS.get(event_type, ()):
-        # 规则表按 (event_type, action) 匹配：可区分动作不得被折叠（见上表注释）
         canonical_action = raw_action
 
     evt["type"] = event_type

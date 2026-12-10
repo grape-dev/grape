@@ -1,15 +1,3 @@
-"""Issue #4362：run_id / generation 贯穿（生成 + 落库 + 环境注入）。
-
-生成点：takeover claim（`start_takeover` / 重连）时服务端生成 run_id（uuid4），
-幂等落 ``agent_tasks.run_id`` / ``agent_tasks.generation``（迁移补列，#4361 同批）与
-``takeover_sessions.run_id``，并经 ``GRAPE_RUN_ID`` / ``GRAPE_GENERATION`` 注入
-执行环境（takeover bundle env）——客户端据此在 commit 末段写 git trailer
-（``Grape-Run-Id`` / ``Grape-Generation``）、PR body 尾部写 ``<!-- grape:run -->`` 块。
-
-注意：``generation`` 字段与 #4361 的 lease/generation 语义对齐（同事务生成）；
-#4361 未合入前 generation 以本模块的自增口径为准（首生成记 1）。
-任何异常不阻断主链路（返回空值，闸门侧自动降级跳过回读一致性校验）。
-"""
 from __future__ import annotations
 
 import uuid
@@ -34,7 +22,6 @@ _RUN_ID_MAX_ATTEMPTS = 8
 
 
 class RunIdConflictError(RuntimeError):
-    """run_id 分配冲突：候选值已被占用且重试耗尽（显式错误，禁止静默复用）。"""
 
     code = "RUN_ID_CONFLICT"
 
@@ -45,34 +32,21 @@ class RunIdConflictError(RuntimeError):
 
 
 def dumps_event_payload(payload: dict) -> str:
-    """events.payload 统一序列化（紧凑分隔符，无 `": "` 空格）。
-
-    写侧（本模块）与读侧（`routes/runs.py` 反查）必须同一口径：默认
-    ``json.dumps`` 会产出 ``"run_id": "x"``（冒号后带空格），而紧凑形态为
-    ``"run_id":"x"``；两侧不一致会导致 LIKE 反查恒不匹配（Issue #4362 QA S3）。
-    """
     import json as _json
     return _json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def event_run_id_like_patterns(run_id: str) -> tuple[str, str]:
-    """events.payload 里 run_id 的两种历史序列化形态 LIKE 模式（读侧共用）。
-
-    返回 (紧凑形态, 带空格形态)：新写入走紧凑形态；带空格形态兼容旧行，避免
-    反查在历史数据上失效（S3 的兼容面）。
-    """
     return f'%"run_id":"{run_id}"%', f'%"run_id": "{run_id}"%'
 
 
 def _is_missing_column_error(exc: Exception) -> bool:
-    """区分「旧库缺列（迁移未跑）」与代码错误（QA Standards #3）。"""
     _m = str(exc).lower()
     return ("no such column" in _m or "unknown column" in _m
             or "1054" in _m or "1146" in _m)
 
 
 def _log_degrade(op: str, exc: Exception, **fields) -> None:
-    """降级日志：缺列（滚动窗口）用 warning，其余代码错误用 error 便于巡检发现。"""
     detail = " ".join(f"{k}={v}" for k, v in fields.items())
     if _is_missing_column_error(exc):
         log.warning(f"run_identity: {op} degraded (缺列/迁移未跑) {detail}: {exc}")
@@ -81,7 +55,6 @@ def _log_degrade(op: str, exc: Exception, **fields) -> None:
 
 
 def new_run_id() -> str:
-    """生成 run_id（uuid4 十六进制，32 位，URL/日志安全）。"""
     return uuid.uuid4().hex
 
 
@@ -96,7 +69,6 @@ def _unique_conflict_error(exc: Exception) -> bool:
 
 
 def run_id_exists(run_id: str) -> bool:
-    """run_id 是否已在注册表 / agent_tasks / takeover_sessions 中被占用。"""
     _rid = str(run_id or "").strip()
     if not _rid:
         return False
@@ -124,7 +96,6 @@ def run_id_exists(run_id: str) -> bool:
 
 
 def _register_run_id(run_id: str, task_id: str = "") -> bool:
-    """注册表原子占位。返回 True=占位成功；False=表缺失（退化为存在性检查）。"""
     from src.kernel.time_utils import utc_now_iso
     db, lock = _rt_pair()
     with lock:
@@ -149,10 +120,6 @@ def _register_run_id(run_id: str, task_id: str = "") -> bool:
 
 def allocate_run_id(prefix: str = "", task_id: str = "",
                     max_attempts: int = _RUN_ID_MAX_ATTEMPTS) -> str:
-    """并发安全分配全局唯一 run_id；冲突重试耗尽抛 ``RunIdConflictError``。
-
-    ``prefix`` 只用于可读性（如 ``t``），不参与唯一性；候选恒为 uuid4。
-    """
     _prefix = str(prefix or "").strip()
     attempts = max(1, int(max_attempts or _RUN_ID_MAX_ATTEMPTS))
     last_conflict = ""
@@ -194,12 +161,6 @@ _TASK_ID_ATTEMPTS = 5
 
 
 def new_unique_task_id(attempts: int = _TASK_ID_ATTEMPTS) -> str:
-    """生成平台内唯一 task_id（``t_`` + uuid4 前 12 位），撞号时重试。
-
-    Issue #4909：uuid 为随机源，但并发/极端碰撞下仍可能重复。建 task 前查
-    ``agent_tasks.id``，命中即换新值；全部尝试失败时退回完整 uuid4 hex（32 位，
-    碰撞概率可忽略）。异常（表未就绪/读失败）直接返回首个候选，不阻断建任务。
-    """
     import uuid as _uuid
     for _ in range(max(int(attempts or 1), 1)):
         _tid = "t_" + _uuid.uuid4().hex[:12]
@@ -217,7 +178,6 @@ def new_unique_task_id(attempts: int = _TASK_ID_ATTEMPTS) -> str:
 
 
 def get_task_run(task_id: str) -> tuple[str, int]:
-    """读取执行实例的 (run_id, generation)；无/异常 → ("", 0)。"""
     if not task_id:
         return "", 0
     try:
@@ -235,12 +195,6 @@ def get_task_run(task_id: str) -> tuple[str, int]:
 
 
 def ensure_task_run(task_id: str, strict: bool = False) -> tuple[str, int]:
-    """幂等确保执行实例有 run_id（无则全局唯一分配、generation 置 1）。
-
-    ``strict=True`` 时 run_id 分配冲突抛 ``RunIdConflictError``（claim/takeover
-    显式报错路径）；默认 False 保持既有「异常不阻断 claim」的降级语义。
-    返回 (run_id, generation)；异常/无 task_id → ("", 0)。
-    """
     if not task_id:
         return "", 0
     try:
@@ -290,11 +244,6 @@ def ensure_task_run(task_id: str, strict: bool = False) -> tuple[str, int]:
 
 
 def inject_run_env(env: dict, task_id: str) -> dict:
-    """把 GRAPE_RUN_ID / GRAPE_GENERATION 注入执行环境（已有值不覆盖）。
-
-    env 无 run_id 时按 task_id 幂等生成并回写 agent_tasks（claim 侧单点收口）；
-    注入失败静默跳过（不阻断 bundle 组装）。返回注入后的 env（原 dict 就地更新）。
-    """
     if not isinstance(env, dict):
         return env
     try:
@@ -310,7 +259,6 @@ def inject_run_env(env: dict, task_id: str) -> dict:
 
 
 def bind_takeover_session(session_id: str, run_id: str) -> bool:
-    """run_id 落 takeover session（列缺失/异常静默降级，不阻断）。"""
     if not (session_id and run_id):
         return False
     try:
@@ -326,11 +274,6 @@ def bind_takeover_session(session_id: str, run_id: str) -> bool:
 
 
 def merge_event_run_payload(event_seq: int, run_id: str, generation: int = 0) -> bool:
-    """run_id/generation 并入 events.payload（JSON merge，异常静默降级）。
-
-    反查链路（PR body/trailer → run_id → events）的落点；payload JSON 解析失败
-    视为空 dict 重建（不覆盖已有键，只 setdefault run_id/generation）。
-    """
     if not (event_seq and run_id):
         return False
     import json as _json

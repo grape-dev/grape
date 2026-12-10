@@ -1,8 +1,3 @@
-"""NullProvider + NullSandbox——组合式，和 BwrapSandbox 结构同构。
-
-Null Object 模式：和真实实现同构，只是无操作。
-NullSandbox 持有 Null 组件（NullNetworkIsolation / NullResourceLimiter / NullAuditLogger / NullCredentialStrategy）。
-"""
 from __future__ import annotations
 
 from ..api import Sandbox, SandboxProvider
@@ -14,16 +9,6 @@ from src.domains.runtime.agents.common.audit import NullAuditLogger
 
 
 class NullSandbox:
-    """空沙箱——wrap 返回原命令，不包装。
-
-    组合式：持有 Null 组件，和 BwrapSandbox 结构同构。
-    execution_mode = NONE：仅 caps 显式 allow_unsandboxed=True 时选。
-
-    非 bwrap 模式行为和基线 weekly-05 完全一致：
-    - 不注入 per-task HOME（HOME 保持宿主机路径）
-    - 不调 prepare_task_env
-    - 不注入代理 env——清除继承的 proxy 环境变量
-    """
 
     execution_mode = ExecutionMode.NONE
 
@@ -40,23 +25,12 @@ class NullSandbox:
         return self._state
 
     def prepare_env(self, env: dict[str, str], engine_backend: object, resource_stack: object | None = None) -> None:
-        """NullSandbox = 不隔离：不注入 per-task HOME，不调 prepare_task_env。
-
-        非bwrap模式行为和基线 weekly-05 完全一致——env 不被修改，HOME 保持宿主机路径。
-
-        根因：v5 把 HOME 注入放在 agent.py 无条件执行，非 bwrap 模式下 codearts installer
-        用 per-task HOME 拼接 KERNEL_DATA_DIR → 空目录 → database migration → text_len=0。
-        v6 把 HOME 注入移到 BwrapSandbox.prepare_env，NullSandbox.prepare_env 空操作。
-        设计文档：docs/weekly-05/bwrap-sandbox-abstraction-v6.md
-        """
         pass
 
     def wrap(self, cmd: list[str], proc_env: dict[str, str] | None = None) -> list[str]:
         if self._state == SandboxState.CLEANED:
             raise RuntimeError("Sandbox already cleaned")
         self._state = SandboxState.ACTIVE
-        # NullSandbox 不注入代理 env——清除继承的 proxy 环境变量
-        # 防止 codearts 子进程读到宿主 HTTP_PROXY 连不存在的 8888 端口
         if proc_env is not None:
             for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                       "http_proxy", "https_proxy", "all_proxy",
@@ -76,10 +50,9 @@ class NullSandbox:
         self._state = SandboxState.CLEANED
 
     def is_active(self) -> bool:
-        return False  # NullSandbox 不是真实沙箱，is_active 返回 False
+        return False
 
     def kill(self) -> bool:
-        """空操作。"""
         return True
 
     def __enter__(self) -> "NullSandbox":
@@ -95,7 +68,6 @@ class NullSandbox:
 
 
 class NullProvider:
-    """Null Provider——创建 NullSandbox。统一走 Provider 路径。"""
 
     name = "null"
 
@@ -116,7 +88,6 @@ class NullProvider:
 
 
 class NullAdapter:
-    """Null 沙箱适配器。is_cloud=False -> 不进 UI 平台列表。"""
     platform = "null"
     display_name = "None"
     priority = 9999

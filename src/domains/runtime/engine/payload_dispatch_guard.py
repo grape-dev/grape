@@ -1,22 +1,3 @@
-"""同一 payload 的重复投递熔断 + 死信台账（Issue #3818）。
-
-生产实测：agent 每次拒绝凭据外传载荷，fake completion guard 把 exit 0 降级为
-failed，autopilot 下一 tick 立刻新建 exec 再投同一份载荷（1 小时 66 次、88+ 轮），
-调度侧没有任何 dead-letter / 熔断 / 升级告警。本模块给出跨进程可查的熔断台账：
-
-- 键 = ``payload_guard.payload_hash``（归一化指令的 SHA-256），抗空白/编码/大小写改写；
-- ``record_dispatch`` 在**建 execution 之前**调用：已进 dead-letter 即返回
-  ``allowed=False``，调度器据此跳过建 exec、把任务标记为不可派发并告警；
-- ``record_failure`` 由 fake completion guard 降级 failed（agent 拒绝执行、exit 0 且无
-  写入动作）时调用：同一载荷累计失败/拒绝达到阈值即进 dead-letter，避免「拒绝 → 重试」
-  被无限放大。调度侧其它失败（环境性/超时）不参与熔断（Spec：熔断只由拒绝驱动）。
-  **熔断只由失败驱动**：正常周期任务天天同指令（从未失败）不应被停派（Spec Risks）。
-- 台账行保留 ``status=dead_letter`` 与 ``reason``，执行/死信记录可直接 SQL 查询。
-
-表归属 runtime（configs/table_ownership.json）。调度器走
-``db_registry.cursor_for("runtime")``，因此建表也在这条连接上惰性完成——runtime 域的
-表由 mgmt 进程的注册式迁移盖章，worker 侧等不到迁移（与 #3527 / webhook_inbox 同因）。
-"""
 from __future__ import annotations
 
 import os
@@ -56,7 +37,6 @@ _LEDGER_ALERT_SEEN: set[str] = set()
 
 
 def _warn_fail_open(stage: str, exc: BaseException) -> None:
-    """台账不可用的限频 ERROR（每阶段进程内一次）。"""
     if stage in _LEDGER_ALERT_SEEN:
         return
     _LEDGER_ALERT_SEEN.add(stage)
@@ -66,13 +46,11 @@ def _warn_fail_open(stage: str, exc: BaseException) -> None:
 
 
 def guard_enabled() -> bool:
-    """熔断开关（默认开；``GRAPE_AUTOPILOT_PAYLOAD_GUARD_ENABLED=0`` 可回滚）。"""
     raw = os.environ.get(_ENV_ENABLED, "1").strip().lower()
     return raw not in ("0", "false", "off", "no")
 
 
 def dispatch_limit() -> int:
-    """同一载荷允许的投递次数（默认 3；非法值回落默认，下限 1）。"""
     raw = (os.environ.get(_ENV_LIMIT) or "").strip()
     try:
         value = int(raw)
@@ -82,7 +60,6 @@ def dispatch_limit() -> int:
 
 
 def is_autopilot_seq(seq) -> bool:
-    """event_seq 是否属于 autopilot 合成命名空间。"""
     try:
         return int(seq or 0) >= AUTOPILOT_EVENT_SEQ_BASE
     except (TypeError, ValueError):
@@ -94,7 +71,6 @@ def _now() -> str:
 
 
 def ensure_table() -> bool:
-    """幂等建表（首次写前调用；失败返回 False，由调用方 fail-open）。"""
     global _TABLE_READY
     if _TABLE_READY:
         return True
@@ -121,7 +97,6 @@ def _row(payload_hash: str) -> dict | None:
 
 
 def guard_state(payload_hash: str) -> dict | None:
-    """读台账状态（不存在返回 None）；查询失败返回 None（fail-open）。"""
     if not payload_hash:
         return None
     try:
@@ -132,7 +107,6 @@ def guard_state(payload_hash: str) -> dict | None:
 
 def _upsert(payload_hash: str, task_id: int, repo_key: str,
             dispatch_inc: int, failure_inc: int, limit: int) -> dict:
-    """先 UPDATE 再 INSERT（`ON DUPLICATE KEY` 两后端语法不同，不用）。"""
     now = _now()
     for _attempt in range(2):
         with _rt_cursor_for("runtime", write=True) as c:
@@ -190,11 +164,6 @@ def _upsert(payload_hash: str, task_id: int, repo_key: str,
 
 
 def record_dispatch(payload_hash: str, task_id: int = 0, repo_key: str = "") -> dict:
-    """登记一次投递并判定是否放行。
-
-    返回 ``{"allowed": bool, "status": str, "reason": str, "dispatch_count": int}``；
-    已是 dead_letter 的行不再累加（每 tick 一次写放大），直接拒绝。
-    """
     limit = dispatch_limit()
     if not guard_enabled() or not payload_hash:
         return {"allowed": True, "status": STATUS_ACTIVE, "reason": "",
@@ -220,10 +189,6 @@ def record_dispatch(payload_hash: str, task_id: int = 0, repo_key: str = "") -> 
 
 
 def record_failure(payload_hash: str, task_id: int = 0, repo_key: str = "") -> dict:
-    """登记一次同载荷失败/拒绝（fake completion 降级 failed 的输入）。
-
-    返回 ``{"blocked": bool, "status": str, "reason": str, "failure_count": int}``。
-    """
     limit = dispatch_limit()
     if not guard_enabled() or not payload_hash:
         return {"blocked": False, "status": STATUS_ACTIVE, "reason": "",

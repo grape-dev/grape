@@ -1,20 +1,3 @@
-"""测试证据单一来源（Issue #4419）。
-
-背景：同一批测试在 PR 描述与 QA 报告中出现不同的「新增数量」——两处各自统计，
-循环 / subTest 参数组合被当作独立方法累计，也没有绑定同一提交 SHA 与执行日志。
-
-本模块只做确定性提取与渲染（纯函数，零 DB / 零网络）：
-
-- 从 test discovery 输出（unittest `-v` / pytest collect 或 verbose）解析测试标识；
-- 与基线测试清单做差异，得到总数 / 原有 / 新增；
-- 方法数与参数组合数分列，subTest / 参数组合不并入方法数；
-- 类别子集显式标注为「新增」的子集，不二次相加；
-- 基线缺失时标记 `unconfirmed`，只输出「无法确认新增数」，不生成推测数字；
-- PR 描述与 QA 报告共用同一证据记录渲染，两处差异经 `diff_evidence` 提示。
-
-与 Issue #4417 的关系：本模块产出的 `TestEvidenceRecord` 就是门禁与报告共用的证据源，
-门禁的红 / 绿判定不在本模块内实现。
-"""
 from __future__ import annotations
 
 import json
@@ -41,25 +24,20 @@ __all__ = [
 BASELINE_CONFIRMED = "confirmed"
 BASELINE_UNCONFIRMED = "unconfirmed"
 
-# pytest 参数化标识：`tests/test_x.py::TestC::test_m[a-1]`
 _PARAM_SUFFIX_RE = re.compile(r"\[.*\]$")
-# unittest -v：`test_m (tests.test_x.TestC.test_m) ... ok`
 _UNITTEST_RE = re.compile(
     r"^(?P<name>[A-Za-z_]\w*)\s+\((?P<loc>[^()]+)\)(?:\s+\.\.\.)?"
     r"(?:\s+(?P<status>[A-Za-z_]+))?"
 )
-# 允许的 unittest 状态词（避免把任意括号行当测试）
 _UNITTEST_STATUS = frozenset({
     "", "ok", "FAIL", "ERROR", "skipped", "expectedFailure", "unexpectedSuccess",
 })
-# 已知 pytest 逐条状态后缀
 _PYTEST_STATUS = frozenset({
     "PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS",
 })
 
 
 def _base_method_id(test_id: str) -> str:
-    """去掉 pytest 参数组合后缀，得到方法级标识。"""
     return _PARAM_SUFFIX_RE.sub("", (test_id or "").strip())
 
 
@@ -108,7 +86,6 @@ def _pytest_id(line: str) -> Optional[str]:
     if rest:
         first = rest.split()[0]
         if first not in _PYTEST_STATUS and not first.startswith("["):
-            # collect-only 后续说明文字（如 `tests collected`）不是标识
             return None
     return token
 
@@ -129,12 +106,6 @@ def _manifest_id(line: str) -> Optional[str]:
 
 
 def parse_test_ids(text: str, source: str = "auto") -> list[str]:
-    """从 discovery 输出或基线清单解析测试标识（顺序保留、去重）。
-
-    source: ``auto`` / ``unittest`` / ``pytest`` / ``manifest``。``auto`` 依次尝试
-    unittest 与 pytest 形态，最后回退到「一行一个标识」的清单形态；无法识别的行
-    直接忽略，绝不猜测。
-    """
     if not text:
         return []
     out: list[str] = []
@@ -180,7 +151,6 @@ def _parse_iterable(value: Iterable[str]) -> list[str]:
 
 @dataclass
 class CategorySubset:
-    """类别子集：显式标注它属于哪个计数（默认新增方法），避免二次相加。"""
 
     name: str
     method_ids: list[str] = field(default_factory=list)
@@ -197,7 +167,6 @@ class CategorySubset:
 
 @dataclass
 class TestEvidenceRecord:
-    """一份测试证据记录：PR 描述与 QA 报告共同消费它渲染统计段。"""
 
     commit_sha: str = ""
     execution_log: str = ""
@@ -234,7 +203,6 @@ class TestEvidenceRecord:
 
 
 def _normalize_rules(category_rules) -> list[tuple[str, str]]:
-    """类别规则归一为 [(name, regex)]，顺序即优先级（首个命中即归类）。"""
     out: list[tuple[str, str]] = []
     if not category_rules:
         return out
@@ -253,7 +221,6 @@ def _normalize_rules(category_rules) -> list[tuple[str, str]]:
 
 
 def _match_key(pattern: str, method_id: str) -> Optional[tuple[int, int]]:
-    """返回 (命中长度, 命中起点)；无效正则或未命中返回 None。"""
     try:
         match = re.search(pattern, method_id)
     except re.error:
@@ -264,12 +231,6 @@ def _match_key(pattern: str, method_id: str) -> Optional[tuple[int, int]]:
 
 
 def _classify(added_methods: list[str], rules: list[tuple[str, str]]) -> list[CategorySubset]:
-    """按「命中具体度」归类，不依赖规则顺序。
-
-    同一方法命中多条规则时，取命中文本最长者（更具体的类别）；命中长度与起点
-    都相同时才按规则声明顺序兜底。这样把 `order|cli` 排在 `checkout` 之前也不会
-    把 `test_checkout_order` 误归入订单/CLI，计数不随规则书写顺序漂移。
-    """
     if not rules:
         return []
     buckets: dict[str, list[str]] = {name: [] for name, _ in rules}
@@ -294,13 +255,6 @@ def _classify(added_methods: list[str], rules: list[tuple[str, str]]) -> list[Ca
 def build_evidence(discovered, *, baseline=None, commit_sha: str = "",
                    execution_log: str = "", source: str = "auto",
                    category_rules=None, generated_at: str = "") -> TestEvidenceRecord:
-    """构建测试证据记录。
-
-    - ``discovered``：discovery 原始输出或多条测试标识；
-    - ``baseline``：基线测试清单；``None`` 表示无可靠基线 → ``unconfirmed``；
-    - 方法数按去参数后的唯一方法计，参数组合单列，二者不混算；
-    - 类别规则只作用于新增方法，结果标注 ``subset_of=added``。
-    """
     ids = _as_ids(discovered, source=source)
     methods = _dedupe(_base_method_id(i) for i in ids)
     param_combo_count = sum(1 for i in ids if _has_param(i))
@@ -341,11 +295,6 @@ def _fmt(value, fallback: str = "未提供") -> str:
 def render_summary(record: TestEvidenceRecord, *, audience: str = "pr",
                    counterpart: Optional[TestEvidenceRecord] = None,
                    title: str = "") -> str:
-    """从同一证据记录渲染统计段（PR 描述 / QA 报告共用）。
-
-    ``counterpart`` 存在时追加 ``diff_evidence`` 的差异提示，不静默各写各的。
-    ``audience`` 仅决定标题后缀，统计字段完全一致。
-    """
     label = {"pr": "PR 描述", "qa": "QA 报告"}.get(audience, audience or "摘要")
     heading = title or f"## 测试证据（{label}）"
     lines = [
@@ -391,7 +340,6 @@ def render_summary(record: TestEvidenceRecord, *, audience: str = "pr",
 
 
 def diff_evidence(a: TestEvidenceRecord, b: TestEvidenceRecord) -> list[str]:
-    """比较两处证据，返回人类可读差异（空列表 = 一致）。"""
     diffs: list[str] = []
 
     def _cmp(label: str, left, right):
@@ -413,7 +361,6 @@ def diff_evidence(a: TestEvidenceRecord, b: TestEvidenceRecord) -> list[str]:
 
 
 def record_from_dict(data: dict) -> TestEvidenceRecord:
-    """从 JSON 证据记录还原（PR / QA 共用同一份落盘证据）。"""
     data = data or {}
     categories = [
         CategorySubset(
@@ -443,12 +390,6 @@ _MAX_EVIDENCE_JSON = 256 * 1024
 
 
 def parse_evidence(value) -> Optional[TestEvidenceRecord]:
-    """把外部证据（dict / JSON 文本 / 记录对象）还原为证据记录。
-
-    仅接受内存中的结构化数据，不读取请求方给出的文件路径——报告链路接入口
-    不允许用任意路径读取服务器本地文件。无法解析或超限返回 None（调用方按
-    「无证据」降级，不猜测数字）。
-    """
     if value is None or isinstance(value, TestEvidenceRecord):
         return value
     if isinstance(value, str):
@@ -472,7 +413,6 @@ def parse_evidence(value) -> Optional[TestEvidenceRecord]:
 
 def render_report_section(evidence, *, audience: str = "pr",
                           counterpart=None, title: str = "") -> str:
-    """报告链路入口：从同一证据记录渲染统计段（无有效证据返回空串）。"""
     record = parse_evidence(evidence)
     if record is None:
         return ""
@@ -485,7 +425,6 @@ def render_report_section(evidence, *, audience: str = "pr",
 
 
 def merge_report_section(body: str, section: str) -> str:
-    """把统计段幂等并入报告正文（已包含同一段时不再重复追加）。"""
     body = body or ""
     section = (section or "").strip()
     if not section:

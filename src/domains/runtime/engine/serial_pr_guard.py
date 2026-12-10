@@ -1,20 +1,3 @@
-"""Issue #6274 问题 3：coding 同段在途 PR 阻塞判定 + 可配超时解除串行的纯逻辑层。
-
-职责边界（只做判定，不碰 DB / 网络 / 告警发送）：
-
-- 读取两个可配开关：
-  - ``GRAPE_SERIAL_PR_BLOCK_HOURS``：在途 PR 超过该小时数判为阻塞（默认 4）；
-  - ``GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT``：开启后超时不再判阻塞（超时解除串行，
-    后序 issue 允许先建 PR；默认关闭 = 保持现状）。
-- ``evaluate_serial_pr_blocks`` 把「PR 生命周期末态」与「后序 issue 等待态」折算成
-  每仓库阻塞统计：
-  - 末态为 ``opened`` 且已持续超过阈值 → 计为一条阻塞（release 开启时不计）；
-  - 后序 coding issue 超过阈值仍未建 PR → 计为一条阻塞（release 开启时不计）。
-  二者是同段串行阻塞的两个面：前者是「前序 PR 卡 review」，后者是「后序 issue 永久空等」。
-
-数据来源由运行域 public 负责（events 表 PR 生命周期事件 + coding 派发事件），本模块
-保持零依赖、可单测（不 import 任何域模块）。
-"""
 from __future__ import annotations
 
 import os
@@ -32,8 +15,8 @@ _OPEN_STATE = "opened"
 _TRUTHY = {"1", "true", "yes", "on"}
 
 #: 阻塞原因（告警明细用，禁止散落硬编码字符串）。
-REASON_PR_PENDING_REVIEW = "pr_pending_review"   # 前序 PR opened 超阈值未合入
-REASON_ISSUE_NO_PR = "issue_no_pr"               # 后序 issue 超阈值仍未建 PR
+REASON_PR_PENDING_REVIEW = "pr_pending_review"
+REASON_ISSUE_NO_PR = "issue_no_pr"
 
 
 def _env_float(name: str, default: float) -> float:
@@ -48,7 +31,6 @@ def _env_float(name: str, default: float) -> float:
 
 
 def serial_pr_block_hours() -> float:
-    """判为阻塞所需的在途小时数（默认 4h）。"""
     return _env_float("GRAPE_SERIAL_PR_BLOCK_HOURS", DEFAULT_BLOCK_HOURS)
 
 
@@ -57,12 +39,10 @@ def serial_pr_block_threshold_seconds() -> float:
 
 
 def serial_pr_release_on_timeout() -> bool:
-    """超时解除串行开关（默认关闭）。"""
     return (os.environ.get("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT") or "").strip().lower() in _TRUTHY
 
 
 def serial_pr_presence_days() -> float:
-    """指标维度存在期（天）：比阻塞阈值长，保证恢复后能走 resolved 分支。"""
     return _env_float("GRAPE_SERIAL_PR_PRESENCE_DAYS", DEFAULT_PRESENCE_DAYS)
 
 
@@ -71,7 +51,6 @@ def serial_pr_presence_seconds() -> float:
 
 
 def serial_pr_scan_limit() -> int:
-    """单轮 events 扫描上界（有界扫描，防 db_lock 长扫）。"""
     raw = (os.environ.get("GRAPE_SERIAL_PR_SCAN_LIMIT") or "").strip()
     try:
         val = int(raw)
@@ -81,11 +60,6 @@ def serial_pr_scan_limit() -> int:
 
 
 def parse_event_ts(raw) -> float | None:
-    """把 events.created_at 解析成 epoch 秒；无法解析返回 None。
-
-    兼容 SQLite ``datetime('now')`` 的无时区 ``YYYY-MM-DD HH:MM:SS``（按 UTC）
-    与显式 ISO（含 ``Z`` / offset）。
-    """
     s = str(raw or "").strip()
     if not s:
         return None
@@ -108,7 +82,6 @@ def _to_int(value) -> int:
 
 
 def _normalize_issue(value) -> str:
-    """Issue 号归一到纯数字串（接受 ``#123`` / ``123`` / ``feat/issue-123``）；无法归一返回空串。"""
     s = str(value or "").strip()
     if not s:
         return ""
@@ -126,7 +99,6 @@ def _normalize_issue(value) -> str:
 
 
 def serial_pr_creation_allowed(blocked_count: int, release_enabled: bool) -> bool:
-    """建 PR 放行判定的纯逻辑：无阻塞或开启超时解除串行即放行。"""
     return bool(release_enabled) or int(blocked_count or 0) <= 0
 
 
@@ -154,25 +126,6 @@ def _append_blocked(m: dict, issue_id: str, pr_number, reason: str, age_hours: f
 def evaluate_serial_pr_blocks(lifecycle, now_ts: float, threshold_sec: float,
                               release_enabled: bool = False,
                               waiting_issues=None) -> dict:
-    """把 PR 生命周期与后序 issue 等待态折算成每仓库阻塞统计。
-
-    Args:
-        lifecycle: 可迭代 ``(repo_key, pr_number, latest_event_type, opened_ts[, issue_id])``。
-            ``latest_event_type`` 是该 PR 在窗口内的最新 PR 生命周期事件类型；
-            ``opened_ts`` 是该 PR 首次 ``pull_request_opened`` 的 epoch 秒（未知为 None）；
-            ``issue_id`` 是关联 Issue 号（可能为空）。
-        now_ts: 当前 epoch 秒。
-        threshold_sec: 阻塞阈值（秒）。
-        release_enabled: 超时解除串行开关；开启后超阈值不再计为阻塞。
-        waiting_issues: 可迭代 ``(repo_key, issue_id, waiting_since_ts)``——已派发 coding
-            但超过阈值仍未建 PR 的后序 issue。
-
-    Returns:
-        ``{repo_key: {"serial_pr_blocked": n, "pr_numbers": [...], "oldest_pr": pr,
-        "max_age_hours": h, "blocked_items": [{issue_id, pr_number, reason, age_hours}]}}``。
-        窗口内出现过生命周期事件或等待 issue 的仓库都会出现在结果中（即使当前阻塞数为 0），
-        以支持告警 resolved 收口。
-    """
     out: dict = {}
     blocked_issue_refs: set = set()
     threshold = float(threshold_sec)
@@ -216,7 +169,7 @@ def evaluate_serial_pr_blocks(lifecycle, now_ts: float, threshold_sec: float,
         if release_enabled:
             continue
         if (repo, _normalize_issue(issue_id)) in blocked_issue_refs:
-            continue  # 该 issue 的 PR 已按前序 PR 计入，避免同一条阻塞双计
+            continue
         since_ts = row[2]
         if since_ts is None:
             continue

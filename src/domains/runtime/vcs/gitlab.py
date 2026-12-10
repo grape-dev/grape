@@ -1,4 +1,3 @@
-"""GitLab VCS 后端实现 — 支持 GitLab Webhook 事件归一化"""
 from src.kernel.config import log
 from .base import VcsBackend
 from .event_types import (
@@ -16,7 +15,6 @@ class GitLabBackend(VcsBackend):
     event_header_key = "X-Gitlab-Event"
 
     def normalize(self, raw, event_header) -> dict:
-        """GitLab Webhook → 统一事件格式"""
         payload = self.decode_payload(raw)
 
         object_kind = payload.get("object_kind", "")
@@ -47,8 +45,6 @@ class GitLabBackend(VcsBackend):
         }, action)
 
     def verify(self, headers: dict, raw_body: bytes, secret: str) -> "tuple[bool, str]":
-        """S70（实弹发现补齐）：GitLab webhook 验签——X-Gitlab-Token 头 = secret
-        明文常量时间比对（generic webhook 路由调本方法，原缺失 → 500）。"""
         import hmac as _hmac
         _h = {str(k).lower(): v for k, v in (headers or {}).items()}
         token = _h.get("x-gitlab-token") or ""
@@ -59,7 +55,6 @@ class GitLabBackend(VcsBackend):
         return False, "signature mismatch"
 
     def _map_event_type(self, object_kind: str, action: str, changes: dict, payload: dict) -> str:
-        # Issue events
         if object_kind == "issue":
             if action == "open": return ISSUE_OPENED
             if action == "close": return ISSUE_CLOSED
@@ -72,13 +67,11 @@ class GitLabBackend(VcsBackend):
                 return ISSUE_UPDATED
             return ISSUE_UPDATED
 
-        # Note (comment) events
         if object_kind == "note":
             obj = payload.get("object_attributes", {})
             noteable_type = obj.get("noteable_type", "") if isinstance(obj, dict) else ""
             return PR_COMMENT if noteable_type == "MergeRequest" else ISSUE_COMMENT
 
-        # Merge request events
         if object_kind == "merge_request":
             if action == "merge": return PR_MERGED
             if action == "open": return PR_OPENED
@@ -87,7 +80,6 @@ class GitLabBackend(VcsBackend):
             if action == "reopen": return PR_OPENED
             return PR_OPENED
 
-        # Other events
         if object_kind == "push": return PUSH
         if object_kind == "tag_push": return TAG_CREATED
         if object_kind == "release": return RELEASE_CREATED
@@ -122,7 +114,6 @@ class GitLabBackend(VcsBackend):
         return ""
 
     def get_collaborators_url(self, owner: str, repo: str) -> str:
-        """协作者端点：跟卡走（自建实例不能用 gitlab.com），owner/repo 整体编码。"""
         from urllib.parse import quote as _q
 
         base = str(getattr(self._card, "api_base", "") or "").rstrip("/")

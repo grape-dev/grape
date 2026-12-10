@@ -1,23 +1,3 @@
-"""Issue #5176：coding 会话的构建缓存落会话工作区（Maven）。
-
-背景（用户反馈 20980）：coding 会话的沙箱/worker 继承宿主机只读的 ``/root/.m2``，
-且 ``/tmp`` 逐命令独立，导致：
-
-- ``./mvnw test`` → ``mkdir /root/.m2/wrapper: Read-only file system``；
-- ``mvn -o test`` → ``com.h2database:h2 not cached``；
-- 「一次性拷贝 248M ``~/.m2``」跨命令不可复用（``/tmp`` 每命令独立）。
-
-本模块把 Maven 本地仓库与 wrapper home 收敛到会话工作区 ``<workdir>/.m2``：
-
-- 可写：与工作区同处沙箱 ``workspace-write`` 可写范围，``mvnw``/``mvn`` 直接可写；
-- 可复用：落盘在工作区（而非 ``/tmp``），跨命令共享同一份缓存；
-- 可预热：从可读的种子缓存复制常用依赖（默认 ``com/h2database/h2`` 与 ``wrapper``），
-  让 ``mvn -o test`` 在无网络时也能命中已缓存依赖。
-
-工作区不可写时不静默继续——对 env 打 ``GRAPE_MAVEN_REPO_READONLY`` 标，由
-``dependency_check.validate_workspace_execution_env`` 前置显式失败并给出降级指引
-（对齐 #3482 fail-closed 语义），避免执行中途才报底层 IO 错误。
-"""
 from __future__ import annotations
 
 import os
@@ -53,18 +33,15 @@ DEFAULT_SEED_DEPS = (
 
 
 def workspace_maven_home(workdir: str) -> str:
-    """会话工作区内的 Maven home（``<workdir>/.m2``）。"""
     return os.path.join(workdir, MAVEN_DIRNAME) if workdir else ""
 
 
 def workspace_maven_repo_local(workdir: str) -> str:
-    """会话工作区内的 Maven 本地仓库（``<workdir>/.m2/repository``）。"""
     home = workspace_maven_home(workdir)
     return os.path.join(home, MAVEN_REPO_DIRNAME) if home else ""
 
 
 def is_maven_project(workdir: str) -> bool:
-    """工作区是否为 Maven 项目（存在 pom.xml / mvnw / .mvn）。非 Maven 零副作用。"""
     if not workdir or not os.path.isdir(workdir):
         return False
     for name in ("pom.xml", "mvnw", "mvnw.cmd", ".mvn"):
@@ -74,7 +51,6 @@ def is_maven_project(workdir: str) -> bool:
 
 
 def _probe_path_writable(path: str) -> tuple[bool, str]:
-    """实写探测目录可写（root/只读挂载语义，不依赖 os.access）。"""
     if not path:
         return False, "empty path"
     try:
@@ -92,11 +68,6 @@ def _probe_path_writable(path: str) -> tuple[bool, str]:
 
 
 def _resolve_home(env: dict, workdir: str, user_home: str | None) -> str:
-    """选择 Maven home：显式参数 > 已声明且可写 > 会话工作区 ``<workdir>/.m2``。
-
-    已声明的 ``MAVEN_USER_HOME`` 若可写（如任务已预置可写卷）则沿用；若指向只读
-    的 ``/root/.m2`` 则改用会话工作区，避免继续撞 ``Read-only file system``。
-    """
     if user_home:
         return user_home
     declared = (env.get(ENV_MAVEN_USER_HOME) or "").strip()
@@ -108,16 +79,6 @@ def _resolve_home(env: dict, workdir: str, user_home: str | None) -> str:
 def inject_maven_workspace_env(env: dict, workdir: str, *,
                                repo_local: str | None = None,
                                user_home: str | None = None) -> dict:
-    """把 Maven 本地仓库/wrapper home 注入 env 并指向会话工作区（可写、可复用）。
-
-    - ``MAVEN_OPTS`` 追加 ``-Dmaven.repo.local=<workspace>/.m2/repository``（去重，保留
-      任务已有的其它 JVM 参数）；
-    - ``MAVEN_USER_HOME=<workspace>/.m2``（``mvnw`` 的发行版/wrapper 缓存落此）；
-    - 附加 ``GRAPE_MAVEN_REPO_LOCAL`` / ``GRAPE_MAVEN_USER_HOME`` 供下游观测；
-    - home 不可写时置 ``GRAPE_MAVEN_REPO_READONLY=true`` + 原因，交由前置检查 fail-closed。
-
-    ``workdir`` 为空时零副作用（原样返回 env）。
-    """
     env = env if isinstance(env, dict) else {}
     if not workdir:
         return env
@@ -155,7 +116,6 @@ def _resolve_seed_home(seed_home: str | None, env: dict) -> str:
 
 
 def _normalize_seed_dep(dep) -> tuple[str, str]:
-    """把依赖项归一化为 ``(scope, rel)``；裸字符串按本地仓库（repository）锚点处理。"""
     if isinstance(dep, (tuple, list)) and len(dep) == 2:
         scope, rel = dep
         return str(scope), str(rel)
@@ -174,15 +134,6 @@ def _resolve_seed_deps(deps, env: dict) -> tuple:
 def preseed_maven_repo(env: dict, workdir: str, *,
                        seed_home: str | None = None,
                        deps=None) -> dict:
-    """从可读的种子缓存复制常用依赖到会话工作区 Maven home（best-effort、幂等）。
-
-    - 种子源：``seed_home`` > env ``GRAPE_MAVEN_SEED_HOME`` > ``~/.m2``（= ``MAVEN_USER_HOME``）；
-    - 依赖清单：``deps`` > env ``GRAPE_MAVEN_SEED_DEPS``（逗号分隔）> ``DEFAULT_SEED_DEPS``；
-      每项可写 ``(scope, rel)`` 指定锚点：``repository`` 相对 ``<home>/repository``，
-      ``home`` 相对 ``<home>``（wrapper 发行版缓存）；裸字符串按 ``repository`` 处理；
-    - 目标已存在则跳过（幂等，不重复拷贝）；种子缺失则记 ``missing`` 不阻断；
-    - 任何 IO 失败仅告警，不阻断会话（预热是加速，不是硬依赖）。
-    """
     env = env if isinstance(env, dict) else {}
     out = {"seeded": False, "target": "", "seed": "", "copied": [], "missing": []}
     if not workdir:
@@ -195,7 +146,6 @@ def preseed_maven_repo(env: dict, workdir: str, *,
     if not os.path.isdir(seed_root):
         log.info("maven preseed: seed home not found, skip (%s)", seed_root)
         return out
-    # 按锚点区分源/目标根：repository -> <home>/repository，home -> <home>。
     roots = {
         SEED_SCOPE_REPOSITORY: (os.path.join(seed_root, MAVEN_REPO_DIRNAME), repo),
         SEED_SCOPE_HOME: (seed_root, home),
@@ -231,10 +181,6 @@ def preseed_maven_repo(env: dict, workdir: str, *,
 def maybe_inject_maven_env(env: dict, workdir: str, *,
                            seed_home: str | None = None,
                            deps=None) -> dict:
-    """按需为 Maven 项目注入 workspace 缓存并预热；非 Maven 项目零副作用。
-
-    Returns: ``{"applicable", "repo_local", "user_home", "preseed", "readonly"}``。
-    """
     out = {"applicable": False, "repo_local": "", "user_home": "",
            "preseed": {}, "readonly": False}
     if not workdir or not is_maven_project(workdir):

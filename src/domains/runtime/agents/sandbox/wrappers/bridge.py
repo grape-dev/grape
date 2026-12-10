@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""PTY stdin → fifo 桥——显式打开 PTY slave 路径，不依赖 stdin 继承。
-
-用法：python3 bridge.py /dev/pts/N
-启动方在 shell 里用 tty 命令拿到 PTY slave 路径，作为参数传入。
-
-退出条件：
-- exit_code 文件出现 → hermes 已退出，桥退出
-- PTY 关闭（os.read 返回空）→ break
-- 写 fifo 时 BrokenPipeError → break
-
-零第三方依赖，只用 Python 标准库。
-"""
 import os
 import sys
 import select
@@ -35,7 +23,6 @@ def main():
                 continue
             if not data:
                 break
-            # 记录收到的数据（调试用）
             try:
                 with open(RX_LOG, "ab") as f:
                     f.write(data)

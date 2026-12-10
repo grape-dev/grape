@@ -1,21 +1,3 @@
-"""LLM provider 前置校验（Issue #4346）——注册/启用期拦截，避免派发时 500。
-
-生产实测：引擎未配 LLM provider 时 `session/new` 直接返回
-`No LLM provider configured` 500，任务判 failed 且只能人工重派。本模块把该校验
-前移到注册/启用入口（与 `dependency_check.py` 同层）：
-
-- `validate_engine_llm_provider(engine_name, ...)`：读引擎本地配置判断 provider
-  是否可用（hermes `config.yaml` / opencode `opencode.json`，复用
-  `engine_model.read_*_model_config` 的唯一解析实现）；
-- `registration_state(...)`：归一 worker 上报/本地校验结果；
-- `apply_registration_state(...)`：服务端注册落库——缺失即 `llm_provider_ok=0`
-  + `healthy=0`（存量行不进调度池，派发链路不再产生该 500）。
-
-判定口径（宁放行不误杀）：
-- 只有「明确缺配置」才拒绝：配置文件缺失且无可用 env key / 配置存在但解析不到
-  任何 (base_url, api_key) 目标；
-- 解析异常 / 未知引擎类型（provider 由服务端或云端管理）→ 放行（`unverified`）。
-"""
 from __future__ import annotations
 
 import os
@@ -40,11 +22,6 @@ _MANAGED_RUNTIME_TYPES = (
 
 
 def _engine_family(engine_name: str) -> str:
-    """引擎族：只有本地配置决定 provider 的引擎（hermes/opencode）需要校验。
-
-    不用 `canonical_engine`（未知名会兜底成 opencode），避免把其它引擎
-    误判成 opencode 而读错配置。
-    """
     name = (engine_name or "").strip().lower()
     if name.startswith("hermes"):
         return "hermes"
@@ -152,14 +129,6 @@ def registration_state(engine_name: str, reported: dict | None = None,
 
 def apply_registration_state(c, runtime_id: int, engine_name: str,
                              reported: dict | None = None) -> dict:
-    """注册落库：`llm_provider_ok` 写列；缺失 → healthy=0 并大声告警。
-
-    只消费 worker 上报（`reported` 为 dict 且含 `ok`）：远端 worker 的引擎配置
-    不在服务端主机上，服务端自行读本地配置会误判。未上报（旧 worker）→ 不改列
-    （`llm_provider_ok` 默认 1，保持旧行为）。
-
-    返回归一状态 dict；写库异常只告警（注册主链路不因校验器故障中断）。
-    """
     if not (isinstance(reported, dict) and "ok" in reported):
         return {"engine": (engine_name or "").strip(), "ok": True,
                 "provider": "", "reason": "worker did not report llm provider state",

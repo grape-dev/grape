@@ -40,7 +40,6 @@ from src.kernel.repo_archive import (
 
 
 def _env_int(name: str, default: int) -> int:
-    """可选整数环境变量：缺省/非法返回默认值（不静默吞非法输入，只回退并告警）。"""
     raw = (os.environ.get(name) or "").strip()
     if not raw:
         return default
@@ -63,8 +62,6 @@ MAX_FIRST_FRAME = _env_int("GRAPE_FAILURE_INFO_MAX_FIRST_FRAME", 300)
 # 模块名（dotted path）独立上限，不回用 MAX_FIRST_FRAME 的语义。
 MAX_MODULE = _env_int("GRAPE_FAILURE_INFO_MAX_MODULE", 300)
 
-# Issue #4887：可归因字段（模块名 / 端口名 / 堆栈首帧），复用 failure_info 载体，
-# 不新增对外 schema。未知时缺省不写，保持既有结构兼容。
 _ATTRIBUTION_KEYS = ("module", "port", "first_frame")
 
 # Issue #5068：结构化重试建议（retryable / suggested_action / action_label）。
@@ -107,8 +104,6 @@ TERM_CAUSES = {
     # 保留独立 cause 以免落库被兜底成 SandboxEvicted/SIGHUP。
     "self_reported_error": "引擎自报错误",
 }
-# cause → (phase, error_type)：有 cause 标签时取代 classify_phase / infer_error_type 的
-# 猜测；无标签时既有行为完全不变（#3433 断言保护）。
 _CAUSE_PHASE_ERROR_TYPE = {
     "user_cancel": ("cancelled", "CancelledByUser"),
     "task_timeout": ("timeout", "TimeoutError"),
@@ -124,15 +119,9 @@ _TERMINATED_HINTS = ("sigkill", "sigterm", "killed", "被 kill", "被kill", "ter
                      "terminate", "shutdown", "进程被", "强制中止")
 _CANCELLED_HINTS = ("用户手动终止", "人工终止", "cancelled", "canceled")
 _DISPATCH_HINTS = ("dispatch", "派发", "入队", "no available engine", "engine offline")
-# Issue #5284：agent 尚未进入执行（基线闸门 / 建树 / 工作区不可用）≠ 进程被杀。
-# worker 对这些前置失败历史上以 exit_code=-1 上报，按负数退出码会被误判
-# terminated/ProcessKilled；先按工作区阶段特征收口。
 _WORKSPACE_HINTS = ("workspace baseline mismatch", "workspace_unavailable",
                     "[workspace_unavailable]", "worktree_failed",
                     "git worktree 创建失败", "git worktree ensure failed")
-# Issue #4887：上游 agent 运行时/模型网关把未捕获异常压成通用文案（本仓不产出该
-# 字符串，实际来自外部运行时），单独归为 UpstreamServerError，避免被当成普通
-# 退出码失败而丢失「不是本进程执行阶段崩溃」的语义。
 _GENERIC_UPSTREAM_HINTS = ("unexpected server error",)
 
 # ── Issue #5281：失败证据源优先级 ──────────────────────────────────────────
@@ -206,7 +195,6 @@ _WORKSPACE_BASELINE_UNAVAILABLE_CODE = "WORKSPACE_BASELINE_UNAVAILABLE"
 _WORKSPACE_BASELINE_MISMATCH_CODE = "WORKSPACE_BASELINE_MISMATCH"
 _WORKSPACE_ERROR_CODES = frozenset((
     _WORKSPACE_BASELINE_UNAVAILABLE_CODE, _WORKSPACE_BASELINE_MISMATCH_CODE,
-    # Issue #6132：磁盘/容量类错误与基线错误同归工作区阶段（外层不记 ProcessKilled 假象）。
     _WorkspaceErrorCode.GIT_DISK_FULL.value,
     _WorkspaceErrorCode.WORKSPACE_NO_SPACE.value))
 # Issue #5380：只有真实终止信号码才附 cause/信号名。-1 是 service.fail_task 的默认
@@ -222,7 +210,6 @@ def _is_real_termination(exit_code) -> bool:
 
 
 def _error_code(value) -> str:
-    """从异常 dict / 文本中取机器可读 error_code（Issue #5380）。"""
     if isinstance(value, dict):
         return str(value.get("error_code") or "").strip()
     s = str(value or "")
@@ -233,14 +220,6 @@ def _error_code(value) -> str:
 
 
 def is_workspace_stage_error(text) -> bool:
-    """失败文本是否为可识别的工作区阶段异常。
-
-    复用 repogit.parse_baseline_error_text（要求 issue + reason 齐备，半截截断文本
-    不会被误判）；另识别 #5056 的无可校验基线错误码、结构化
-    `error_code=WORKSPACE_BASELINE_MISMATCH`（task_errors 已保存完整结构），以及
-    Issue #6132 的磁盘/容量 errno 文案（ENOSPC/EDQUOT/EIO，与
-    GIT_DISK_FULL / WORKSPACE_NO_SPACE 同归工作区阶段）。导入失败时保守返回 False。
-    """
     if isinstance(text, dict):
         if _error_code(text) in _WORKSPACE_ERROR_CODES:
             return True
@@ -250,7 +229,6 @@ def is_workspace_stage_error(text) -> bool:
         return False
     if _error_code(s) in _WORKSPACE_ERROR_CODES:
         return True
-    # Issue #6132：磁盘错误码可能只体现在 task_error 结构化字段里。
     if _capacity_errno_reason(s):
         return True
     try:
@@ -263,11 +241,6 @@ def is_workspace_stage_error(text) -> bool:
 
 
 def _workspace_stage_text(texts) -> str:
-    """从展示用截断文本 / 完整 errors 中挑出首个可识别的工作区阶段异常全文。
-
-    Issue #5380：service.fail_task 先把 error 截断成 200 字再传入 result，reason=
-    可能被切掉；但完整 error 同时在 errors 中，阶段识别必须看全文。
-    """
     for value in texts:
         if is_workspace_stage_error(value):
             if isinstance(value, dict):
@@ -287,11 +260,6 @@ def _real_signal_name(exit_code) -> str:
 
 
 def _term_cause_text(message: str, exit_code=None, cause_label: str = "") -> str:
-    """阶段异常被包装成终止时，保留原始信号/终止线索（Issue #5380）。
-
-    仅对真实终止信号码（-15/-9）附信号名；显式 cause 标签在非真实信号下只保留
-    `cause=<label>`，不改写为伪信号。哨兵 exit_code=-1 无线索时返回空串。
-    """
     real = _is_real_termination(exit_code)
     label = str(cause_label or "").strip() or parse_term_cause(message)
     if not label and real:
@@ -305,7 +273,6 @@ def _term_cause_text(message: str, exit_code=None, cause_label: str = "") -> str
 
 
 def _stage_override(message: str, exit_code=None, upstream: str = "") -> dict:
-    """工作区阶段异常统一归因；保留原始终止线索到 upstream_error_type / cause。"""
     cause = _term_cause_text(message, exit_code)
     if not upstream:
         upstream = infer_error_type(
@@ -321,11 +288,6 @@ def _stage_override(message: str, exit_code=None, upstream: str = "") -> dict:
 def _resolve_attribution(message: str, exit_code=None, *, cause_label: str = "",
                          upstream: str = "", phase: str = "", error_type: str = "",
                          stage_text: str = "", full_cause: bool = False):
-    """五个失败收口入口共用的 cause/阶段/退出码分派（Issue #5380）。
-
-    优先级：显式 cause 标签 > 工作区阶段异常 > 按 exit_code/文本推断。
-    返回 ``(phase, error_type, upstream, cause_text)``；调用方按需回填 message。
-    """
     upstream = upstream or ""
     if cause_label in TERM_CAUSES:
         _phase = phase or _CAUSE_PHASE_ERROR_TYPE[cause_label][0]
@@ -358,13 +320,11 @@ def _resolve_attribution(message: str, exit_code=None, *, cause_label: str = "",
 
 
 def classify_root_cause(info) -> str:
-    """Issue #5380：把 failure_info 归成可分流根因类别 workspace / engine / dispatch。"""
     data = info if isinstance(info, dict) else parse_failure_info(info)
     if not data:
         return ""
     error_type = str(data.get("error_type") or "")
     phase = str(data.get("phase") or "")
-    # Issue #6045：仓库归档属外部状态故障，独立于 engine/workspace 根因类别。
     if error_type == REPO_ARCHIVED_ERROR_TYPE or data.get("repo_state_fault"):
         return "repo_state"
     if error_type == WORKSPACE_SETUP_ERROR or phase == WORKSPACE_PHASE:
@@ -565,10 +525,6 @@ _FALSE_TOKENS = {"false", "0", "no", "n", "off"}
 
 
 def _coerce_bool(value):
-    """显式布尔解析：字符串 ``"false"`` 不得被 ``bool()`` 误判为 True。
-
-    无法识别的值返回 ``None``（调用方据此不写字段，保持旧结构兼容）。
-    """
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
@@ -583,12 +539,6 @@ def _coerce_bool(value):
 
 
 def classify_phase(exit_code=None, hint: str = "", *, workspace_hint: bool = True) -> str:
-    """按退出码与报错文本推断失败阶段（仅在调用方未显式指定时使用）。
-
-    Issue #5380：``workspace_hint=False`` 供阶段异常归因时计算「原始归因」用——
-    workspace 线索此时描述的正是待覆盖的阶段，不能再用它推断 upstream，否则终止
-    线索（ProcessKilled）会被自身覆盖丢失。
-    """
     text = str(hint or "").lower()
     if any(k in text for k in _TIMEOUT_HINTS):
         return "timeout"
@@ -612,7 +562,6 @@ def classify_phase(exit_code=None, hint: str = "", *, workspace_hint: bool = Tru
 
 
 def infer_error_type(exit_code=None, phase: str = "", hint: str = "") -> str:
-    """推断异常类型标签（调用方显式提供时优先，此处仅兜底）。"""
     if phase == "timeout":
         return "TimeoutError"
     if phase == "terminated":
@@ -638,11 +587,6 @@ def infer_error_type(exit_code=None, phase: str = "", hint: str = "") -> str:
 
 
 def is_repo_archived_error(text) -> bool:
-    """失败文本是否命中仓库归档特征（Issue #6045）。
-
-    复用 ``src.kernel.repo_archive`` 的统一判别：显式归档文案，或仓库级
-    ``Project not found``（归档后 git-repo API/推送的典型表现）。
-    """
     if isinstance(text, dict):
         if str(text.get("error_code") or "") == REPO_ARCHIVED:
             return True
@@ -657,12 +601,6 @@ def _repo_archived_enrichment(message: str, *, error_code: str = "",
                               request_id: str = "", failure_layer: str = "",
                               failed_at: str = "", recovery: str = "",
                               reason: str = "") -> dict:
-    """归档失败的统一结构化补充字段（错误码/失败分类/失败层/留证）。
-
-    优先采用调用方传入的结构化 ``reason``（如 ``disabled_marker`` /
-    ``project_not_found``），缺失时再从文案回读，避免只凭 ``Project not found``
-    把 disabled/archived/project_not_found 压成一种。
-    """
     _reason = (str(reason or "").strip()
                or _classify_repo_archive_text(message)
                or REASON_ARCHIVED)
@@ -681,7 +619,6 @@ def _repo_archived_enrichment(message: str, *, error_code: str = "",
 
 
 def _message_attribution(message: str) -> dict:
-    """Issue #4887：从错误文案提取端口/模块，供任何失败收口自动补齐归因。"""
     try:
         from src.kernel.assembly_selfcheck import extract_from_message
         return extract_from_message(message)
@@ -692,12 +629,6 @@ def _message_attribution(message: str) -> dict:
 def _retry_fields(error_class: str = "", message: str = "", exit_code=None,
                   retryable=None, suggested_action: str = "",
                   action_label: str = "") -> dict:
-    """解析可重试提示字段。
-
-    显式 error_class 优先；否则按错误文案复用 transient_retry 分类器推断。
-    未命中具体错误类时按 task_failure 口径落 retryable=false 与人工介入建议；
-    无可判定文案时仍会写 retryable=false（前端按既有失败卡片渲染，不误报可重试）。
-    """
     _ec = str(error_class or "").strip()
     _hints: dict = {}
     try:
@@ -797,7 +728,6 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _cause = _clip(cause, MAX_MESSAGE)
     if _cause:
         info["cause"] = _cause
-    # Issue #6003：dispatch 阶段自动补偿用尽 → 显式标记需人工重派 + 建议命令。
     if manual_redispatch_required:
         info["manual_redispatch_required"] = True
     if compensation_attempted:
@@ -843,7 +773,6 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
 
 
 def parse_failure_info(raw) -> dict:
-    """把 dict / JSON 字符串归一为结构化失败原因；无效输入返回空 dict。"""
     if not raw:
         return {}
     data = raw
@@ -906,7 +835,6 @@ def parse_failure_info(raw) -> dict:
         _stalled = _coerce_bool(data.get("stalled"))
         if _stalled is not None:
             out["stalled"] = _stalled
-    # Issue #6003：需人工重派标记 / 建议命令随失败归因落库并原样读回。
     if "manual_redispatch_required" in data:
         out["manual_redispatch_required"] = bool(data.get("manual_redispatch_required"))
     if "compensation_attempted" in data:
@@ -986,7 +914,6 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
 
 def fallback_failure_info(result: str = "", exit_code=None, agent: str = "",
                           runtime: str = "", phase: str = "") -> dict:
-    """按事件 result / exit_code 生成兜底失败原因（统一收尾入口使用）。"""
     text = str(result or "").strip()
     _phase, error_type, upstream, cause = _resolve_attribution(
         text, exit_code, cause_label=parse_term_cause(text), phase=phase)
@@ -1003,10 +930,6 @@ def fallback_failure_info(result: str = "", exit_code=None, agent: str = "",
 
 
 def signal_name_for_exit(exit_code) -> str:
-    """负数 exit_code → 信号名（SIGTERM/SIGKILL…）；非负/未知返回空串。
-
-    POSIX 语义：负数退出码 = 进程被信号终止，绝对值为信号编号。
-    """
     try:
         code = int(exit_code)
     except (TypeError, ValueError):
@@ -1033,7 +956,6 @@ def build_term_cause_text(cause: str, exit_code, sandbox_id=None,
     ``null``（不再用 ``n/a``），便于跨仓对账区分「确实没有」与「字段未采」。
     """
     _cause = str(cause or "").strip() or "unknown"
-    # Issue #6128：引擎自报错误不是信号终止，exit=-1 不能渲染成 SIGHUP。
     if _cause == "self_reported_error":
         return f"{_cause}(cause={_cause}) exit_code={exit_code}"
     _sig = signal_name_for_exit(exit_code)
@@ -1047,11 +969,6 @@ def build_term_cause_text(cause: str, exit_code, sandbox_id=None,
 
 
 def parse_term_cause(text, errors=None) -> str:
-    """从上报文本 / errors 解析显式 cause 标签（严格模式）。
-
-    只认 ``cause=<TERM_CAUSES 之一>`` 字面标签；无标签时返回空串——
-    不做激进文本猜测（#3433 既有断言依赖「killed/SIGKILL → ProcessKilled」路径）。
-    """
     import re as _re
     for chunk in [text] + [str(e or "") for e in (errors or [])][:3]:
         _text = str(chunk or "")
@@ -1188,10 +1105,6 @@ def failure_info_for_stream(status: str, errors=None, result: str = "",
 
 def failure_info_from_exception(exc, tb: str = "", *, phase: str = "execution",
                                 exit_code=1) -> dict:
-    """顶层未捕获异常兜底归因（direct / pipeline 崩溃兜底共用）。
-
-    Issue #4887：异常对象在场时补齐模块名/端口名/堆栈首帧，事件详情可直接归因。
-    """
     attribution: dict = {}
     try:
         from src.kernel.assembly_selfcheck import attribution_for_exception
@@ -1218,12 +1131,6 @@ def failure_info_from_exception(exc, tb: str = "", *, phase: str = "execution",
 def failure_info_for_cascade(*, task_status: str = "", result: str = "",
                              exit_code=None, phase: str = "", agent: str = "",
                              runtime: str = "") -> dict:
-    """级联收敛 / 孤儿回收判死的事件归因（timeout / recover）。
-
-    - ``timeout_failed`` 任务恒判 ``timeout``；
-    - 调用方显式 phase 优先（如孤儿 sweeper 传 ``recover``）；
-    - 其余普通失败无超时/终止线索时归 ``recover``（回收判死，而非执行阶段异常）。
-    """
     _task_status = (task_status or "").strip()
     text = str(result or "")
     default_phase = phase or ("timeout" if _task_status == "timeout_failed" else "")

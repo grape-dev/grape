@@ -1,37 +1,4 @@
 # -*- coding: utf-8 -*-
-"""codearts-acp 后端 — 内部版 codearts runtime（2.02 线）的 ACP 接入（P0b 接入样板）。
-
-按 P0a/P0b 目标形态接入（executor.py _stream_acp docstring 认定）：
-descriptor（codearts-acp.json）+ 本薄 backend + _BACKENDS 一行注册 +
-probe_dispatch impl token 一行 + discover capability token 一行，零 executor
-分派核心改动、零名字分支。
-
-版本事实（docs/todo/2026-11-19-codearts-26.11.11-provider-acp.md，实测）：
-- 公网 26.x（26.8.8 / 26.11.11）：`codearts acp` 在 BLOCKED_COMMANDS2 被封装层
-  硬封禁（KERNEL_APP_TYPE="cli" 编译期字面量），本引擎对它恒 installed=False
-  （discover.capability=codearts_acp → codearts_acp_capable 判定）。
-- 内部 runtime（包版本 1.0.6，自报 2.02）：ACP stdio JSON-RPC 完整可用——
-  initialize → session/new(configOptions: model/mode) → session/update
-  (agent_message_chunk / usage_update / state_update) → session/prompt
-  (stopReason=end_turn)。与 hermes/hwcloud 同为 stdio 形态，无需 acpws 桥。
-
-quirk 清单（全部收在本模块，不进共享层）：
-1. ACP 进程级存在性门禁：CODEARTS_CLI_AK/SK 缺失时 initialize 不会来
-   （打印「认证失败，没有设置环境变量…」）——get_env 对二者 setdefault dummy
-   （存在性闸门，dummy 可过；真值走 user_credentials → _collect_server_env 注入）。
-2. 自定义 provider 注册表闸门：26.11.x / 内部版共用同一机制——不设
-   CUSTOM_PROVIDER_KEYS 则 provider 注册表为空，所有任务 Model not found
-   （§2/§10.4 双版本实测）。get_env 从 codearts_cli.json 的 provider 键派生
-   该值，env CUSTOM_PROVIDER_KEYS 显式指定优先。
-3. session/new 已带模型默认值（codearts_cli.json 的 model 字段，
-   §10.7 实测 currentValue="opengw/glm-5.3"），无需 session/set_config_option。
-4. agent_message_chunk / tool_call 形态与基类 _ACPSimpleClient 默认处理一致
-   （content.text / title+rawInput），无需客户端子类；usage_update 基类忽略
-   （usage.mode=none，一期不做账本，token 计量后续按 usage_update 轨道补）。
-
-与本文件配套的单测: tests/runtime/test_codearts_acp_engine.py（L1 段，
-fake stdio 引擎 + 能力闸门/派生单测）。B7 契约套件 L0 自动纳入本 descriptor。
-"""
 from __future__ import annotations
 
 import json
@@ -77,11 +44,6 @@ _OPENCODE_DATA_DIRNAME = "opencode"
 
 
 def _acp_data_dir(env: dict | None) -> str:
-    """folder-trust 写入目录 = CLI 实际读取的数据目录（PR #2272 F3 单源）。
-
-    优先级：env KERNEL_DATA_DIR（quirk 6 隔离注入 / 运维显式覆盖）→
-    XDG_DATA_HOME/<opencode> → ~/.local/share/<opencode>（CLI 默认同源）。
-    """
     env = env or {}
     if env.get("KERNEL_DATA_DIR"):
         return env["KERNEL_DATA_DIR"]
@@ -91,13 +53,6 @@ def _acp_data_dir(env: dict | None) -> str:
 
 
 class _FolderTrustLock:
-    """folder-trust 读改写的跨平台文件锁（PR #2272 F4）。
-
-    POSIX 用 fcntl.flock；Windows 用 msvcrt.locking（本仓 os_adapter 明确
-    登记了 codearts 的 Windows 安装位，prepare_env 不能在该平台静默 no-op）。
-    两者皆不可用（非预期平台）时退化为无锁执行并留痕——信任写入失败本就
-    不阻断任务（prepare_env 宽 except 语义），锁缺失同理降级而非吞掉整步。
-    """
 
     def __init__(self, lock_path: str):
         self._path = lock_path
@@ -109,8 +64,6 @@ class _FolderTrustLock:
             import fcntl
             fcntl.flock(self._fh, fcntl.LOCK_EX)
         except ImportError:
-            # Windows: msvcrt.locking（Linux stubs 无该属性，用 getattr 兜住
-            # 静态检查；运行时本分支只在 fcntl 不可用的平台上触达）
             try:
                 import msvcrt
                 _lock = getattr(msvcrt, "LK_LOCK", None)
@@ -151,11 +104,6 @@ class _FolderTrustLock:
 
 
 def _prewrite_folder_trust(data_dir: str, cwd: str) -> None:
-    """把 cwd 幂等并入指定数据目录的 trustedFolders（prepare_env / 探活共用）。
-
-    _FolderTrustLock 串行化读改写（F4 跨平台锁）；write_trust_settings 保留
-    enabled 标志（精确放行，而非全局关信任）。
-    """
     from src.domains.runtime.engine.codearts import write_trust_settings
     os.makedirs(data_dir, exist_ok=True)
     lock_path = os.path.join(data_dir, ".folder-trust.lock")
@@ -164,12 +112,6 @@ def _prewrite_folder_trust(data_dir: str, cwd: str) -> None:
 
 
 def _custom_provider_keys() -> str:
-    """从 codearts_cli.json 的 provider 键派生 CUSTOM_PROVIDER_KEYS（§2 闸门）。
-
-    env CUSTOM_PROVIDER_KEYS 显式指定优先；config 读取失败回退空串
-    （= 不注册自定义 provider，任务将报 Model not found——探测/日志可诊断，
-    不在此猜测默认值掩盖配置缺失）。
-    """
     explicit = (os.environ.get("CUSTOM_PROVIDER_KEYS") or "").strip()
     if explicit:
         return explicit
@@ -184,17 +126,6 @@ def _custom_provider_keys() -> str:
 
 
 def codearts_acp_capable(cli_path: str) -> bool:
-    """discover 防误识别闸门：该 codearts 二进制是否真的放行 `acp` 子命令。
-
-    公网 26.x：`acp` 在 BLOCKED_COMMANDS2，`codearts acp --help` 打印
-    `The 'acp' command is not supported.` 且 exit 1 → False；
-    内部 2.02：正常打印 usage 且 exit 0 → True。
-    判据只看实际行为，不看版本号（§10.6：两版本线参数互斥，版本号不可靠）。
-
-    探测骨架（缓存/负 TTL/env 可调超时/告警去重/显式 utf-8 解码）复用
-    cli_capability_probe.run_capability_probe——#1190 已确立口径单源化
-    （PR #2272 F7 整改），判据差异只在本函数的 judge 回调里。
-    """
     if not cli_path:
         return False
 
@@ -213,26 +144,11 @@ def codearts_acp_capable(cli_path: str) -> bool:
     )
 
 
-codearts_acp_capable._cache = {}    # cli_path -> (monotonic_ts, capable, ttl_used)
-codearts_acp_capable._warned = set()  # (cli_path, reason) 告警去重
+codearts_acp_capable._cache = {}
+codearts_acp_capable._warned = set()
 
 
 def _probe_codearts_acp(cli_path: str) -> dict:
-    """深探（probe_dispatch impl token=codearts_acp）：initialize + session/new。
-
-    到 session/new 为止 = ACP 通道活 + AK/SK 存在性门已过（dummy 可过）。
-    不发 session/prompt——模型调用会打真实网关（dummy AK 下 503 IAM unavailable
-    是华为侧正常回包，不是本引擎不健康，§10.2 实测），探活只判通道不判模型。
-
-    folder-trust 预写（真机事故根因）：探活曾用 worker cwd
-    （如 worker 部署根目录）裸起进程——folderTrust.enabled 且 cwd 不在
-    trustedFolders 时 CLI 读完 AK/SK 即 fatal exit 1，request() 死等满
-    30s 把真因掩盖成超时。探活与执行（prepare_env）不同：不该动宿主真实
-    数据目录，也不依赖「探活 cwd 恰好被信任」——用专用探针数据目录
-    （KERNEL_DATA_DIR 重定向到 <data_dir>-probe，同 ndjson probe_env 的
-    cli-data-probe 思路）并在其中把探活 cwd 写进 trustedFolders。预写失败
-    降级继续（探活会走到 folder-trust 闸门，由 EOF 快速失败带出真因）。
-    """
     import time as _time
 
     if not cli_path:
@@ -265,7 +181,6 @@ def _probe_codearts_acp(cli_path: str) -> dict:
             assert proc.stderr is not None
             for raw in proc.stderr:
                 err_out.append(raw.decode("utf-8", "replace"))
-            # keep last line
 
         threading.Thread(target=_stderr_reader, daemon=True).start()
 
@@ -278,8 +193,6 @@ def _probe_codearts_acp(cli_path: str) -> dict:
                     except Exception:
                         pass
             finally:
-                # 子进程秒退（管道 EOF）不再让 request() 死等满 30s：
-                # 立即 fail 所有 pending，错误带出退出码（顺带修）。
                 _exit = proc.poll()
                 client.notify_eof(
                     f"agent exited early (exit={_exit})"
@@ -340,32 +253,17 @@ def _probe_codearts_acp(cli_path: str) -> dict:
 
 
 class CodeArtsACPBackend:
-    """codearts-acp ACP 后端 — 不走 build_args/parse_output，stream_execute 直 yield 事件。"""
 
     name = "codearts-acp"
     binary = "codearts"
-    prompt_via_stdin = False  # ACP 模式用 JSON-RPC，不用 stdin 传 prompt
-
     # [P0a A3] ACP 能力钩子：executor.stream_agent 按 callable(acp_backend) 分派
-    # 统一 _stream_acp。本 backend 自身就是 ACP 后端 → 返回 self。
+    prompt_via_stdin = False
+
     def acp_backend(self):
         return self
 
     @staticmethod
     def _capable_cli_path(find_cli_fn) -> str:
-        """Issue #471-C2(ACP)：双版本共存机器上选第一个 capable 的 CLI。
-
-        find_cli 返回 PATH/兜底的第一个命中，不区分外部版 26.x 与内部版 2.x
-        （双版本验证机实测：PATH 上有 26.11.11、runtime 包里有 2.02 时，find_cli 命中
-        外版，`codearts acp` 直接 not supported exit 1）。本引擎的执行器必须
-        是内部版——按候选序逐个跑 codearts_acp_capable 行为探测
-        （缓存生效，单候选成本一次 --help），返回第一个放行 acp 的路径；
-        全部落空回退 find_cli 原值（discover 闸门会以同一判据拒绝注册，
-        行为一致不漂移）。
-        PR #2272 F1：候选枚举下沉到 os_adapter.find_cli_candidates，
-        discover 侧（executor.discover_backends）与执行侧同一候选序，
-        双版本选型口径单源。
-        """
         try:
             from src.domains.runtime.engine.os_adapter import find_cli_candidates
         except Exception:
@@ -381,14 +279,12 @@ class CodeArtsACPBackend:
         return ["acp"]
 
     def get_env(self, account: str = "", user_id: int = 0) -> dict:
-        """基础 env：存在性门禁 + provider 注册表闸门（见模块 docstring quirk 1/2）。"""
         env = os.environ.copy()
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
         # quirk 1：ACP 进程级 AK/SK 存在性门禁（真值由凭据注入链覆盖，dummy 保底过闸）
         env.setdefault("CODEARTS_CLI_AK", "dummy")
         env.setdefault("CODEARTS_CLI_SK", "dummy")
-        # quirk 2：自定义 provider 注册表闸门
         keys = _custom_provider_keys()
         if keys:
             env["CUSTOM_PROVIDER_KEYS"] = keys
@@ -434,22 +330,6 @@ class CodeArtsACPBackend:
         return env
 
     def prepare_env(self, env: dict, cwd: str = "") -> None:
-        """Issue #471-C2(ACP)：per-task 预写 codearts folder-trust，根治无 TTY exit 1。
-
-        与 codearts run 运行时（agent.py _prepare_codearts_data_dir）不同：ACP
-        依赖宿主数据目录的 opencode.db / provider 配置，故不重定向 per-task
-        KERNEL_DATA_DIR（重定向会触发空库 migration 等已知问题），只把任务
-        cwd 幂等并入 CLI 实际读取的数据目录（_acp_data_dir，PR #2272 F3 单源）
-        的 trustedFolders，保留 enabled 标志（精确放行，而非全局关信任）。
-        并发多任务用 _FolderTrustLock 串行化读改写（PR #2272 F4：POSIX
-        fcntl / Windows msvcrt，不再顶层 import fcntl 让 Windows 静默 no-op）。
-
-        调用点：executor._stream_acp 已有 prepare_env 钩子（token 文件用途
-        dsh 在用），本方法返回 None 即可（返回值仅 dsh 用于 token 清理）。
-        详见 docs/todo/2026-11-27-codearts信任目录问题.md §5.1（本机实测：
-        无 trust 时 codearts acp 在 initialize/session/new 阶段
-        「文件夹未被信任: <cwd>」exit 1 → worker 熔断循环）。
-        """
         try:
             _prewrite_folder_trust(_acp_data_dir(env), cwd or os.getcwd())
         except Exception as e:  # noqa: BLE001 - 信任预写失败不阻断任务，留痕即可
@@ -465,14 +345,6 @@ class CodeArtsACPBackend:
         max_exec_seconds: int = 600,
         agent_label: str = "",
     ) -> Generator:
-        """ACP 协议执行，yield (event_type, data) 事件（契约与 aishell/hwcloud 一致）。
-
-        事件：step_start / text / tool_use / tool_finish / tool_result /
-        done{rc, exit_code, session_id, oc_session_id, text, stderr,
-        stop_reason, errors}（exit_code/oc_session_id 为生产 ACP 契约主键，
-        rc 为兼容别名——PR #2272 F1）。
-        resume 一期不做（内部版 sessionCapabilities 含 resume，后续按需补）。
-        """
         label = f"{agent_label} " if agent_label else ""
         from src.domains.runtime.engine.os_adapter import find_cli as _find_cli
 
@@ -570,7 +442,7 @@ class CodeArtsACPBackend:
             assert proc.stderr is not None
             for raw in proc.stderr:
                 stderr_tail.append(raw.decode("utf-8", "replace"))
-            del stderr_tail[:-20]  # 末 20 行遗言
+            del stderr_tail[:-20]
 
         threading.Thread(target=_reader, daemon=True, name="codearts-acp-reader").start()
         threading.Thread(target=_stderr_reader, daemon=True, name="codearts-acp-stderr").start()
@@ -607,8 +479,6 @@ class CodeArtsACPBackend:
                 return
             new_session_id = (sess or {}).get("sessionId") or ""
 
-            # 与 hermes/hwcloud/mock 生产同构：prompt 前手工注册 pending
-            #（_handle_response 只对 _pending 中的 id 触发 on_prompt_done）
             client.set_prompt_req_id(client.next_id())
             with client._lock:
                 client._pending[client._prompt_req_id] = prompt_done
@@ -620,7 +490,7 @@ class CodeArtsACPBackend:
             }) + "\n").encode("utf-8"))
 
             # 事件泵：prompt 结束、子进程 EOF 或超时前持续吐流
-            deadline = None  # 由 max_exec_seconds 控制等待，不额外实现
+            deadline = None
             import time as _t
             deadline = _t.monotonic() + max_exec_seconds
             timed_out = False
@@ -633,10 +503,6 @@ class CodeArtsACPBackend:
                     yield evt
                 if prompt_done.is_set():
                     break
-                # PR #2272 F2：子进程 EOF 提前收口——stdout 关闭 + 进程已退出
-                # 且 prompt 未答完 = 子进程崩溃/异常退出。此前会按满
-                # max_exec_seconds 空等并把原因误写成 prompt timeout，真实
-                # 病因（stderr 遗言）被丢弃；现在立即收口并带出末 20 行遗言。
                 if reader_done.is_set() and proc.poll() is not None:
                     crashed = True
                     break
@@ -662,7 +528,6 @@ class CodeArtsACPBackend:
                 return
 
             if crashed:
-                # 等 stderr 末行落袋（_CRASH_TAIL_GRACE），把子进程遗言带出来
                 _t.sleep(_CRASH_TAIL_GRACE)
                 _tail = ("".join(stderr_tail)).strip()[:300]
                 _exit = proc.poll()

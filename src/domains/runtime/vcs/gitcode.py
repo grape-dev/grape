@@ -1,4 +1,3 @@
-"""GitCode VCS 后端实现"""
 from src.kernel.config import log
 from .base import VcsBackend
 from .event_types import (
@@ -25,13 +24,11 @@ class GitCodeBackend(VcsBackend):
         }
         evt_type = event_type_map.get(event_header, event_header)
 
-        # 提取 action 和 changes
         obj = payload.get("object_attributes", {})
         action = obj.get("action", "") if isinstance(obj, dict) else ""
         raw_changes = payload.get("changes", {})
         changes = normalize_changes(raw_changes) if isinstance(raw_changes, dict) else {}
 
-        # Issue Hook action 细分
         if event_header == "Issue Hook":
             if action in ("open", "create"):
                 evt_type = ISSUE_OPENED
@@ -49,12 +46,10 @@ class GitCodeBackend(VcsBackend):
             else:
                 evt_type = ISSUE_UPDATED
 
-        # Note Hook: 区分 Issue 评论 vs PR 评论
         if event_header == "Note Hook":
             noteable_type = obj.get("noteable_type", "") if isinstance(obj, dict) else ""
             evt_type = PR_COMMENT if noteable_type == "MergeRequest" else ISSUE_COMMENT
 
-        # Merge Request Hook action 细分
         if event_header in ("Merge Request Hook", "pull_request"):
             if action == "merge":
                 evt_type = PR_MERGED
@@ -67,7 +62,6 @@ class GitCodeBackend(VcsBackend):
             elif action == "reopen":
                 evt_type = PR_OPENED
             elif action in ("review", "approve"):
-                # 审查/通过审查：独立事件，避免被归入 PR_OPENED 误触发执行 agent
                 evt_type = PR_REVIEW
             else:
                 evt_type = PR_OPENED

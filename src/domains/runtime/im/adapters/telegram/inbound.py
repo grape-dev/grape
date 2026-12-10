@@ -1,23 +1,3 @@
-"""Telegram 入站翻译 —— Update / callback_query → InboundMessage 信封（Issue #1613）。
-
-真实 Update 形态（Bot API）：
-
-    {"update_id": 100, "message": {"message_id": 5, "date": ...,
-        "chat": {"id": 123, "type": "private"},
-        "from": {"id": 42, "first_name": "Alice"},
-        "text": "hello", "reply_to_message": {...}, "message_thread_id": 9,
-        "photo": [{"file_id": "small", "file_size": 100}, {"file_id": "big", ...}],
-        "document": {"file_id": "...", "file_name": "a.pdf", "file_size": 1024}}}
-
-    {"update_id": 101, "callback_query": {"id": "cq-1", "from": {"id": 42},
-        "data": "b:2", "message": {"message_id": 7, "chat": {"id": 123}}}}
-
-防坑（设计 §3.2）：
-  1. `edited_message` 显式忽略（channel 侧推进 offset 但不派发），防同一条被当新消息；
-  2. 群消息剥 `@botname`；剥离后为空 → 未 @ 机器人（引擎群过滤丢弃）；
-  3. 媒体只存 `file_id` 引用（两跳纪律），`file_size` 超 20MB 标记超限（channel 回执）；
-  4. 解析异常返回 None（绝不穿透接收循环）。
-"""
 from __future__ import annotations
 
 import logging
@@ -47,7 +27,6 @@ def chat_type_of(chat: Any) -> ChatType:
 
 
 def strip_bot_mention(text: str, bot_username: str = "") -> tuple[str, bool]:
-    """剥离 `@botname`（Telegram 群内 @ 提及）；返回 (正文, 是否提及机器人)。"""
     raw = text or ""
     if bot_username:
         pattern = re.compile(r"@" + re.escape(bot_username.lstrip("@")) + r"\b",
@@ -55,7 +34,6 @@ def strip_bot_mention(text: str, bot_username: str = "") -> tuple[str, bool]:
         mentioned = bool(pattern.search(raw))
         cleaned = pattern.sub("", raw)
     else:
-        # 未知 bot 用户名：只剥离首部 @token，避免误删用户正文中的邮箱/提及
         pattern = re.compile(r"^@[A-Za-z0-9_]{1,64}\s*")
         mentioned = bool(pattern.match(raw))
         cleaned = pattern.sub("", raw)
@@ -71,7 +49,6 @@ def _file_ext(item: dict) -> str:
 
 
 def media_from_message(message: dict) -> tuple[list[MediaRef], MsgType, bool]:
-    """message 媒体字段 → (MediaRef 列表, 消息主类型, 是否超限)。"""
     refs: list[MediaRef] = []
     msg_type = MsgType.TEXT
     too_large = False
@@ -115,7 +92,6 @@ def media_from_message(message: dict) -> tuple[list[MediaRef], MsgType, bool]:
 
 
 def update_to_inbound(update: Any, bot_username: str = "") -> InboundMessage | None:
-    """Update（message 分支）→ InboundMessage；不可翻译返回 None。"""
     data = _as_dict(update)
     message = _as_dict(data.get("message"))
     if not message:
@@ -140,7 +116,6 @@ def update_to_inbound(update: Any, bot_username: str = "") -> InboundMessage | N
     if chat_type == ChatType.P2P:
         addressed = True
     else:
-        # privacy mode：群内只有 /cmd 与 @bot 可见
         addressed = mentioned or text.startswith("/")
 
     thread_root = str(message.get("message_thread_id") or "")
@@ -177,16 +152,6 @@ def update_to_inbound(update: Any, bot_username: str = "") -> InboundMessage | N
 
 def callback_query_to_inbound(callback: Any,
                               ledger: TelegramCardLedger | None = None) -> InboundMessage | None:
-    """callback_query → InboundMessage（按钮点击变成一条"用户命令"）。
-
-    `data` 是我们渲染时写入的短码（`b:2` / `c:<cid>`）；解码后 `text` 就是
-    `"/bind 2"`，与"回数字"走同一份 `_handle_selection`。
-
-    `raw` 额外带：
-      - `action_value`：载荷字典（命令链路读它）；
-      - `token`：`<chat_id>|<message_id>`，供 editMessageText 原地更新；
-      - `callback_query_id`：ack 用。
-    """
     data = _as_dict(callback)
     payload = decode_callback_data(str(data.get("data") or ""), ledger)
     command = str(payload.get("cmd") or "").strip()

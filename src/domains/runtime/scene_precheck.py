@@ -1,15 +1,3 @@
-"""Issue #1245: 建单前场景可用性预校验（静态只读）。
-
-目标：在创建 Issue 之前，对所选场景中「存在且 enabled」的节点做四检：
-1) 绑定引擎在 agent_runtimes 存在；
-2) 至少一台可用（沿用派发链路的在线/心跳判定 + 健康分阈值）；
-3) 引擎归属合法（user 档属创建者本人，repo 档属当前仓库）；
-4) 节点技能对创建者可解析（skill_id 有效或 resolve_skill_id 命中）。
-
-另有结构校验（next 悬空 / 节点 id 重复）与三类豁免（空绑定=广播模式
-（Issue #3396：SRE 特例已删）、enabled=false、skill 为空）。配置缺失/解析失败回落默认全开（不因缺配置跳过
-校验），查询/探测异常逐一 fail-open，避免误拦正常建单。
-"""
 
 import json
 
@@ -40,11 +28,6 @@ def _default_config() -> dict:
             "fail_open": False}
 
 def load_precheck_config() -> dict:
-    """读取预校验开关。
-
-    文件缺失/解析失败/字段异常一律回落默认全开（enforce=true + 全部 reason 开启），
-    即「缺配置仍校验」，不因配置文件缺失静默跳过预校验。
-    """
     cfg = _default_config()
     try:
         with open(_PREHECK_CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -86,12 +69,6 @@ def _node_skill_id(node: dict) -> int:
         return 0
 
 def _user_identities(user) -> tuple[set[str], set[str]]:
-    """返回可用于 user 档归属比对的用户名集合与数字 uid 集合。
-
-    生产数据形态：user 凭据的 runtime_credentials.owner_id 恒为 ''（用户名写在
-    owner_name），用户引擎 agent_runtimes.owner_id 存 grape_accounts.id 数字串。
-    因此这里同时产出「用户名」与「数字 uid」两套标识，双向按需解析。
-    """
     user = user or {}
     names: set[str] = set()
     uids: set[str] = set()
@@ -128,7 +105,6 @@ def _user_identities(user) -> tuple[set[str], set[str]]:
     return names, uids
 
 def _lookup_engine_rows(engine_ids: list[int]) -> dict[int, dict]:
-    """单次批量查询引擎存在性、归属与在线信息（1 次 DB 查询/节点）。"""
     if not engine_ids:
         return {}
     from src.kernel.domain_db import cursor
@@ -159,7 +135,6 @@ def _lookup_engine_rows(engine_ids: list[int]) -> dict[int, dict]:
     return out
 
 def _read_health_scores(runtime_ids: list[int]) -> dict[int, int]:
-    """只读查询健康分（不触发 health_scorer 的现算落库，保持预校验零副作用）。"""
     if not runtime_ids:
         return {}
     from src.kernel.domain_db import cursor
@@ -172,12 +147,6 @@ def _read_health_scores(runtime_ids: list[int]) -> dict[int, int]:
         return {int(r[0]): int(r[1] or 0) for r in c.fetchall()}
 
 def _available_engines(rows: list[dict]) -> list[dict]:
-    """按派发链路同一把尺子判定可用：本机引擎隐藏判据 + status/心跳 + 健康分阈值（只读）。
-
-    Issue #5294：开关开启（不识别本机引擎）时，本机直连行（``credential_id=0``）与派发池
-    一样不参与可用性判定——否则同一场景预检通过、实际派发空池，预检结论与派发结果相反。
-    过滤点复用 ``engine_select.hide_local_engine``（单一真源），不另立判据。
-    """
     if not rows:
         return []
     from src.domains.runtime.engine.engine_select import _health_ok, hide_local_engine
@@ -201,11 +170,6 @@ def _available_engines(rows: list[dict]) -> list[dict]:
         return healthy
 
 def _pipeline_skill_names() -> set[str]:
-    """configs/pipelines.json 引用的官方/平台技能名集合（Issue #5486 报错分层）。
-
-    被随仓库发布的场景模板引用 = 平台负责交付；不在其中且物化失败 = 用户配置问题。
-    文件缺失/解析失败返回空集合（分层降级为用户配置，不误判平台缺包）。
-    """
     names: set[str] = set()
     try:
         with open(os.path.join(CONFIG_DIR, "pipelines.json"), "r", encoding="utf-8") as f:
@@ -221,7 +185,6 @@ def _pipeline_skill_names() -> set[str]:
 
 
 def _skill_failure_layer(skill_name: str) -> str:
-    """技能物化失败归因：`platform`（平台未交付）或 `user`（用户配置/拼写）。"""
     skill_name = (skill_name or "").strip()
     if not skill_name:
         return "user"
@@ -238,11 +201,6 @@ def _skill_failure_layer(skill_name: str) -> str:
 
 
 def scene_skill_readiness(nodes: list, repo_key: str, user_id: str = "") -> dict:
-    """场景级技能就绪度（Issue #5486）：返回 {ready, missing:[{node,skill,reason}]}。
-
-    判据与建单预检同源：`evaluate` scope 判定 + `_skill_resolvable`（resolve→物化门禁），
-    不另写解析链。仅用于列表可见性（未就绪置灰），不新增阻断。
-    """
     from src.api.scene_skill_scope import evaluate
     missing: list[dict] = []
     for n in nodes or []:
@@ -290,7 +248,7 @@ def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
     skill_id = _node_skill_id(node)
     if skill_id:
         try:
-            from src.domains.mgmt.public import get_skill_by_id  # 跨域走 owner public
+            from src.domains.mgmt.public import get_skill_by_id
             if get_skill_by_id(skill_id):
                 return True
         except Exception as e:
@@ -299,8 +257,8 @@ def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
     if not skill_name:
         return False
     try:
-        from src.domains.mgmt.public import resolve_skill_id  # 跨域走 owner public
         # Issue #4040：场景节点按名解析只认 repo→official，与派发/门禁同口径。
+        from src.domains.mgmt.public import resolve_skill_id
         if resolve_skill_id(skill_name, repo_key=repo_key, user_id=user_id or "",
                             allow_user=False):
             return True
@@ -322,7 +280,6 @@ def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
 
 def _ownership_problem(rows: list[dict], repo_key: str,
                        names: set[str], uids: set[str]) -> dict | None:
-    """返回首个归属非法引擎信息；合法/无法判定返回 None。"""
     from src.kernel.repo_key import from_repo_key
     current_repo = (from_repo_key(repo_key or "") or "").strip()
     names_lower = {n.lower() for n in names if n}
@@ -334,7 +291,6 @@ def _ownership_problem(rows: list[dict], repo_key: str,
         if scope == "user":
             candidates = [c for c in (owner, owner_name) if c]
             if not candidates:
-                # 归属字段全空 → 无法判定，fail-open
                 continue
             if any(c.lower() in names_lower or c in uid_set for c in candidates):
                 continue
@@ -368,13 +324,11 @@ def _append_problem(problems: list, cfg: dict, reason_code: str, node_tag: str,
     problems.append(item)
 
 def summarize_problems(problems: list, limit: int = 3) -> str:
-    """把 problems 压成一行摘要（API / webhook 共用，避免重复实现）。"""
     return "；".join(
         str(p.get("message") or p.get("reason_code") or "")
         for p in (problems or [])[:limit])
 
 def problem_reason_codes(problems: list) -> list[str]:
-    """按出现顺序去重 reason_code（API / webhook 共用）。"""
     codes = []
     for p in problems or []:
         code = p.get("reason_code") or ""
@@ -452,8 +406,6 @@ def _check_engine_binding(tag: str, eids: list[int], scene_id: str,
 
     available = _available_engines(existing)
     if not available:
-# Issue #5294：开关开启时「全部离线」文案会把「本机行被开关隐藏」误报成机器掉线，
-        # 用户按提示去启机器/选本机仍是同一个空池——只绑本机行时点明开关与替代路径。
         from src.domains.runtime.engine.engine_select import (
             disable_recognize_local_engine, is_local_direct_member)
         _ids = [r["runtime_id"] for r in existing]
@@ -496,9 +448,6 @@ def _check_skill(node: dict, tag: str, repo_key: str,
         # 必须在这里拦住，否则会建出永远跑不起来的死单。
         if result.get("source") == "unresolved" and not _skill_resolvable(
                 node, repo_key, user_id):
-            # Issue #5486：报错分层——平台内置技能包未交付 vs 用户配置问题。
-            # 平台缺包时用户无自救手段，必须给出「改用普通流水线」替代路径，
-            # 不能把平台交付缺口描述成用户拼写/上传问题。
             if _skill_failure_layer(skill_name) == "platform":
                 message = (f"节点 {tag} 的技能未交付：{skill_name or skill_id}"
                            "（平台内置技能包缺失，不是你的配置问题）")
@@ -524,22 +473,10 @@ def _check_skill(node: dict, tag: str, repo_key: str,
         suggestion=_suggestion)
 
 def _resolve_engine_refs(n: dict) -> list[int]:
-    """节点引擎引用解析（uid 优先、id 回落）——与调度层 get_scene_pool_engine_ids
-    同一判据（#646/#868 uid 改造口径 + #1208 三模式）。
-
-    - engine_runtime_uids 非空 → 按 agent_runtimes.engine_uid 解析为引擎 id 列表
-      （uid 悬空/查不到 → 0 哨兵，交由 _check_engine_binding 的存在性校验报
-      「绑定的引擎不存在」，不静默放行）；
-    - uids 为空 → 回落 engine_runtime_ids（legacy 轨，行为不变）。
-
-    注意 selector 模式节点两轨均空是**合法**（按标签圈池）；Issue #3396 起
-    SRE 空绑定同款按广播模式放行（禁广播特例已删）。
-    """
     _uids = [u for u in (n.get("engine_runtime_uids") or []) if str(u or "").strip()]
     if _uids:
         from src.domains.runtime import public as _rt_pcheck
         try:
-            # owner 域公开读原语（任意拓扑；lib 模式走注册面）
             return _rt_pcheck.runtime_ids_by_engine_uids(_uids)
         except Exception:
             return [0 for _u in _uids]
@@ -567,7 +504,6 @@ def _scene_unresolved(scene: dict | None, scene_id: str) -> bool:
             or bool(scene.get("scene_id") and scene.get("scene_id") != scene_id))
 
 def _load_user_scene_nodes(scene_id: str, uids: set[str]):
-    """标准解析未命中时补查用户个人场景（Issue #979 / #1245）。"""
     from src.api.pipeline_config import _query_user_market_scene_nodes
     for uid in sorted(uids):
         try:
@@ -585,20 +521,6 @@ def _load_user_scene_nodes(scene_id: str, uids: set[str]):
 
 def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = True,
                    skip_terminal_sre: bool = False) -> dict:
-    """建单前场景可用性预校验。
-
-    返回 {"ok", "problems", "warnings", "trace_id"}；problems 非空即 ok=False。
-    配置 enforce=false、场景不存在、查询异常一律放行（fail-open）。
-    标准解析未命中时会补查 user 个人场景（scene_market scope='user'）。
-
-    explicit=False 表示场景不是用户显式选的（建单选智能推荐/留空时由仓库
-    dev_scene 或内置 default 兜底）：这种场景的节点问题用户无从修复，
-    转为 warnings 放行，不拦建单（否则 default 模板自带的 sre 节点会把
-    所有走智能推荐的仓库全部拦死）。
-
-    skip_terminal_sre=True 仅用于组织下派：末尾 SRE/部署节点默认由组织级
-    部署流程负责，此时该节点的引擎/技能问题不阻断建单；其它节点问题照旧。
-    """
     trace_id = "pc_" + uuid.uuid4().hex[:16]
     out = {"ok": True, "problems": [], "warnings": [], "trace_id": trace_id}
     cfg = load_precheck_config()
@@ -675,7 +597,6 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
             problems = out["problems"]
         out["ok"] = not problems
     except Exception as e:
-        # fail-open：预校验自身的异常不得误拦正常建单
         log.warning(f"scene_precheck: precheck failed, fail-open (scene={scene_id}): {e}")
         out["warnings"].append(f"precheck failed, fail-open: {e}")
         out["ok"] = True

@@ -1,17 +1,3 @@
-"""调度侧仓库归档感知 / 告警留证（Issue #6045）。
-
-当代理层或执行写路径识别到「目标仓库已归档」时，本模块：
-
-1. 查出该仓库当前处于 ``queued/dispatched/running`` 的任务（即将/正在交付的任务）；
-2. 打一条结构化 WARNING（含 repo / request-id / 来源 / 受影响任务），供告警规则抓取；
-3. best-effort 写审计留痕（``repo_archive_observed``），记录状态变化证据；
-4. 返回受影响任务清单，供调用方在错误包络/失败记录中引用。
-
-设计约束：
-- **事件驱动**，不主动轮询上游（正常仓库零额外延迟，对齐 #6045 Spec）；
-- 观测链故障（DB/审计不可用）不得改变上游错误语义，只降级为日志；
-- 按 ``repo + source + request-id`` 做短窗口去重，避免同一归档事件刷屏。
-"""
 from __future__ import annotations
 
 import os
@@ -41,7 +27,6 @@ _ACTIVE_STATUSES_FALLBACK = ("queued", "pending", "dispatched", "running")
 
 
 def _active_statuses() -> tuple:
-    """任务活跃态（可认领 + 已派发），单一来源对齐 service.TASK_CLAIMABLE_STATUSES。"""
     try:
         from src.domains.runtime.engine.service import TASK_CLAIMABLE_STATUSES
         return tuple(dict.fromkeys(tuple(TASK_CLAIMABLE_STATUSES) + ("dispatched",)))
@@ -50,7 +35,6 @@ def _active_statuses() -> tuple:
 
 
 def _repo_key_candidates(repo_key: str) -> list:
-    """仓库键候选（兼容 ``owner/repo`` 裸名与 ``provider:owner/repo`` 全名）。"""
     raw = str(repo_key or "").strip()
     if not raw:
         return []
@@ -70,12 +54,10 @@ def _dedupe_key(repo_key: str, source: str, request_id: str) -> str:
 
 
 def _alert_window_s() -> float:
-    """去重窗口（秒，env 可覆盖，非法值回落默认，下限 1.0）。"""
     return env_float(_ALERT_WINDOW_ENV, _ALERT_WINDOW_S, minimum=1.0)
 
 
 def _alert_state_cap() -> int:
-    """状态表容量上限（env 可覆盖，非法值回落默认，下限 16）。"""
     return env_int(_ALERT_STATE_CAP_ENV, _ALERT_STATE_CAP, minimum=16)
 
 
@@ -103,11 +85,6 @@ def _should_emit(repo_key: str, source: str, request_id: str) -> bool:
 
 
 def _active_tasks_for_repo(repo_key: str) -> list:
-    """查询绑定该仓库的活跃任务（queued/pending/dispatched/running）。
-
-    表归 runtime 域，走 ``db_registry.cursor_for("runtime")`` 保证三库拓扑下
-    读到 owner 库真实状态；查询失败返回空列表（不阻断观测）。
-    """
     candidates = _repo_key_candidates(repo_key)
     if not candidates:
         return []
@@ -133,11 +110,6 @@ def _active_tasks_for_repo(repo_key: str) -> list:
 
 def classify_write_failure(repo_key: str, text: str, *, evidence: str = "",
                            source: str = "execution_write") -> dict | None:
-    """执行写路径（push 等）失败时识别归档并观测，返回结构化包络或 None。
-
-    供 direct / worker 的关联仓推送失败路径复用：命中归档特征即
-    ``observe_repo_archived``，调用方把返回值并入失败结果作为结构化证据。
-    """
     from src.kernel.repo_archive import (
         FAILURE_LAYER_EXECUTION_WRITE, build_error_payload, classify,
     )
@@ -160,10 +132,6 @@ def classify_write_failure(repo_key: str, text: str, *, evidence: str = "",
 
 def observe_repo_archived(repo_key: str, *, source: str, payload: dict | None = None,
                           evidence: str = "") -> dict:
-    """仓库归档观测入口：告警 + 运行中任务留证（返回观测结果）。
-
-    幂等/去重：同一 ``repo + source + request-id`` 在窗口内只完整记录一次。
-    """
     payload = payload or {}
     _rid = str(payload.get("request_id") or "")
     resolved_key = str(repo_key or payload.get("repo") or "").strip()

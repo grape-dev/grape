@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.kernel.config import log
-from src.kernel.issue_ident import (  # Issue #3055；Issue #4162 归一化收敛内核
+from src.kernel.issue_ident import (
     native_issue_number, canonical_issue_ref, issue_id_candidates, is_pr_subscription_ref,
 )
 from src.kernel.event_scope import LEDGER_EVENT_TYPES as _LEDGER_EVENT_TYPES
@@ -603,7 +603,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "事件未找到"})
 
-    # 权限校验：用户必须有权访问该事件所属仓库
     from src.api.deps import check_repo_access
     check_repo_access(user, row[1] or "")
 
@@ -659,8 +658,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         "started_at": normalize_event_time(row[17] or ""),
         "completed_at": normalize_event_time(row[18] or ""),
         "result": row[19] or "",
-        # Issue #5415：只读投影已 SELECT 的 scene_id（row[21]），供事件页按自定义场景
-        # 渲染实际节点；不改写 payload/数据结构，缺值时前端退化标准五阶段。
         "scene_id": (row[21] if len(row) > 21 else "") or "",
     }
     if _a2a_sha_echo:
@@ -736,8 +733,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
             c2 = db.cursor()
             if issue_scope:
                 nav_scope = "issue"
-                # 历史行可能存 "#123"，也可能存裸 "123" —— 两种形态都算同一需求。
-                # 两种都查：当前行是裸形态时，也要能命中 #N 形态的历史行（反之亦然）。
                 _bare = issue_scope.lstrip("#")
                 _keys = tuple(dict.fromkeys((issue_scope, "#" + _bare, _bare)))
                 _phs = ",".join("?" for _ in _keys)
@@ -831,7 +826,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                     except Exception:
                         pass
                 if not runtime_id:
-                    # direct 模式：查该 repo+agent 会话绑定的实例
                     c2.execute(
                         "SELECT runtime_id FROM devops_agent_session WHERE repo_key=? AND agent_type=? AND runtime_id>0 LIMIT 1",
                         (row[1] or "", row[5] or ""))
@@ -907,7 +901,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["engine_device"] = engine_device
     result["engine_ip"] = engine_ip
 
-    # 引擎健康分（Issue #134 展示增强）
     engine_health = {"score": None, "total_tasks": 0, "failed_tasks": 0,
                      "consecutive_failures": 0, "heartbeat_alive": None}
     if runtime_id:
@@ -925,8 +918,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
             pass
     result["engine_health"] = engine_health
 
-    # 关联任务（重派按钮展示/判定用，见 event-redispatch-design.md §4.1.1）
-    # Issue #494：带出 task_errors（失败归因摘要，前端失败态展示用）
     task_info = {"task_id": "", "task_status": "", "runtime_id": 0,
                  "runtime_session_id": "", "task_created_at": "", "task_started_at": "",
                  "task_errors": []}
@@ -964,8 +955,6 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["engine_model_source"] = _ms.get("source", "unknown")
     result["engine_models"] = _ms.get("models", [])
 
-    # Issue #4965：自循环拦截状态 + owner 自助清除入口（前端按 allowed 渲染，
-    # 后端重派时仍做服务端强校验，前端仅做展示控制）。
     try:
         _ss_evt = {
             "seq": row[0], "repo_key": row[1] or "", "issue_id": row[2] or "",
@@ -1015,9 +1004,6 @@ def _redispatch_pool_columns(old: dict) -> tuple:
         log.warning(f"[redispatch] pool columns: scene lookup failed for {repo_key}#{issue_id}: {e}")
     if scene_id:
         try:
-            # 读序与 `_scene_pool_gate` 一致：先 selector，selector 模式（tags 非空）下根本
-            # 不问 id 池——SRE 空绑定恒定返回 None，若先读 id 池，一次异常/None 就会把
-            # selector 模式误判成「绑定全灭」（409「引擎全部离线」），文案还会误导人去查在线状态。
             sel = get_scene_engine_selector(scene_id, agent_type, repo_key=repo_key, user_id=scene_uid)
             ids = None if (sel and (sel.get("tags") or [])) else \
                 get_scene_pool_engine_ids(scene_id, agent_type, repo_key=repo_key, user_id=scene_uid)
@@ -1125,7 +1111,6 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
     db = _rt_db
     from src.api.event_store import update_event_status
 
-    # 查事件状态（含 repo_key 供归属校验）
     with db_lock:
         c = db.cursor()
         c.execute("SELECT status, repo_key FROM events WHERE seq=?", (seq,))
@@ -1139,7 +1124,6 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
     if evt_status not in ('pending', 'running', 'dispatched'):
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"事件状态为 {evt_status}，无法终止"})
 
-    # 查关联 task_id（agent_tasks 表按 event_seq 关联）
     task_id = ""
     try:
         with db_lock:
@@ -1350,15 +1334,11 @@ def _redispatch_success(task_id, event_seq, token_reissued=None, prior_task=None
 
 
 # Issue #2517：redispatch 内部通道——takeover abort 的原子重派跳过用户级 30s 幂等门。
-# 防抖挡的是 UI 手动重复点击；接管让渡的重派是同一用户动作（abort）的后半段，
 # 不应被拦（实测：409 后 abort 回执仍成功、节点停在 cancelled、链静默断裂）。
-# 特权位用**显式参数** skip_debounce 承载（#2678 复审观察 6）：只有服务内调用能传 True，
-# 公共 HTTP 路由的函数签名里没有该参数（query 里塞 skip_debounce 无效），外部无法放宽防抖。
-
 # ===== Issue #4345：30s 同 seq 幂等回放（回放上次回执，不再 500/409 交替）=====
 # 回执缓存与既有 `redispatch:{seq}` meta 时间戳同源：只有 30s 窗口内（meta 有值）
 # 才回放，窗口外照常重新执行。meta 读取失败 / 无值（历史库、测试桩）→ 不回放，
-# 行为与旧版一致，避免把一次失败永久钉死。
+
 _REDISPATCH_REPLAY_TTL = 30.0
 _REDISPATCH_REPLAY_MAX = 256
 _redispatch_replay: dict[int, tuple[float, int, object]] = {}
@@ -1602,7 +1582,7 @@ def _emit_redispatch_plugin_event(bus, event, *, seq: int, task_id: str = "",
         try:
             task = loop.create_task(coro)
         except Exception as e:  # noqa: BLE001 - 建任务失败同样必须可见
-            coro.close()        # 未调度 → 关闭，避免 "coroutine was never awaited"
+            coro.close()
             return _fail("no_running_loop", e)
         task.add_done_callback(_reap)
         return True
@@ -1659,11 +1639,8 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
                                  skip_debounce=True, clear_self_loop=True,
                                  reason=reason)
         else:
-            # 兼容既有内部调用/测试替身：普通重派保持原调用签名（不传清除参数）。
             _event_kwargs = dict(seq=seq, local_only=local_only, user=user,
                                  skip_debounce=skip_debounce)
-        # Issue #5207：仅在显式请求刷新时透传新关键字，保持既有 _redispatch_event
-        # 桩/调用点（monkeypatch 测试）的签名兼容。
         if refresh_binding:
             _event_kwargs["refresh_binding"] = True
         _result = _redispatch_event(**_event_kwargs)
@@ -1688,7 +1665,6 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
         if not skip_debounce and not clear_self_loop:
             _redispatch_replay_store(seq, 500, _detail, local_only=local_only)
             _redispatch_log_failure(seq, _detail)
-        # 转成 HTTPException：避免裸异常冒泡到 ASGI 再落一条无 seq 的 error 行（幽灵双写）。
         raise HTTPException(status_code=500, detail=_detail) from _e
     # Issue #4965（Spec-P1）：重派真正成功后才清除自循环标记并写审计，避免
     # 「已清除未重派」半完成态；重派失败在上一段已 raise，标记保持原样。
@@ -1718,7 +1694,7 @@ def _guard_trace_target(seq: int) -> None:
         c.execute("SELECT event_type, source, actor FROM events WHERE seq=?", (seq,))
         row = c.fetchone()
     if not row:
-        return  # 不存在交给原有 404 路径处理
+        return
     if not is_system_trace_event({"event_type": row[0], "source": row[1], "actor": row[2]}):
         return
     origin = 0
@@ -1836,11 +1812,9 @@ def _redispatch_a2a_event(seq: int, evt: dict):
         if _a2a_result.get("status") == "ok":
             _new_seq = _a2a_result.get("seq", 0)
             log.info(f"[redispatch] seq={seq} a2a re-dispatch ok, new seq={_new_seq}")
-            # Issue #600：原事件标记 cancelled（被新事件接管，非失败态），
-            # 避免流水线卡片/segments 长期残留失败红卡片
             _mark_event_redispatched(seq, _new_seq, "A2A")
             try:
-                from src.domains.mgmt.public import set_meta_value as _smv  # 跨域走 owner public
+                from src.domains.mgmt.public import set_meta_value as _smv
                 import time as _tm
                 _smv(f"redispatch:{seq}", str(_tm.time()))
             except Exception:
@@ -1865,7 +1839,6 @@ def _redispatch_a2a_event(seq: int, evt: dict):
         if _code == 422:
             _detail.setdefault("hint", "重派通道不可用，请显式指定可用的 A2A "
                                        "base_url（--base-url）后重试")
-        # 单点 error 行由出口包装 _run_redispatch 统一 emit（避免 seq='' 幽灵行）。
         raise HTTPException(status_code=_code, detail=_detail) from _de
     except Exception as _e:  # noqa: BLE001 — 未分类异常归本端 5xx（传输层）
         _reason = f"重派派发异常（传输层）：{type(_e).__name__}: {str(_e)[:200]}"
@@ -2360,7 +2333,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
 
     # 1) 幂等：30s 内已重派过则拒绝
     try:
-        from src.domains.mgmt.public import get_meta_value, set_meta_value  # 跨域走 owner public
+        from src.domains.mgmt.public import get_meta_value, set_meta_value
         _last = get_meta_value(f"redispatch:{seq}") or ""
         if _last:
             import time as _time
@@ -2376,7 +2349,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
 
     evt = _load_event(seq)
 
-    # 1.0）归属校验：仅仓库归属人（managed_repos）可重派
     from src.api.deps import check_repo_access
     check_repo_access(user, evt.get("repo_key", "") or "")
 
@@ -2384,12 +2356,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     _, _binding_info = _refresh_task_binding(None, evt, refresh_binding)
 
     # Issue #2547：旧版入口审计留痕已移至出口包装（成功 redispatch/失败 redispatch_failed
-    # 与主流程结果对齐，入口不再写——避免失败重派被记成成功）。
-
-    # Issue #3201：接管 active 期间"重派"同样统一拦截（spec 目标第 1 段点名重派）。
-    # 判定放在归属校验之后、任何建 task / 起 agent 分支之前：queued 复用直跑、local_only
     # 复用与快照重建、终态重建、无关联任务重触发等分支全部收敛到这一处，避免只在
     # 某个分支加判定而漏掉其余出口（重派会与本地接管会话双写同一 worktree）。
+
     _tko_repo_key = evt.get("repo_key", "") or ""
     _tko_issue_raw = evt.get("issue_id", "") or ""
     if _tko_repo_key and _tko_issue_raw:
@@ -2510,13 +2479,12 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         _owner, _repo = split_owner_repo(evt.get("repo_key", "") or "")
         log.info(f"[redispatch] seq={seq} onboarding {_onb_target}: task-level retry, repo={evt.get('repo_key')}")
         _res = retry_onboarding_task(evt.get("repo_key", "") or "", _owner, _onb_target)
-        # Issue #600：原事件标记 cancelled（被新任务接管，非失败态），避免流水线卡片残留失败
         try:
             _mark_event_redispatched(seq, None, "onboarding 重建任务")
         except Exception:
             pass
         try:
-            from src.domains.mgmt.public import set_meta_value as _smv  # 跨域走 owner public
+            from src.domains.mgmt.public import set_meta_value as _smv
             import time as _time
             _smv(f"redispatch:{seq}", str(_time.time()))
         except Exception:
@@ -2530,7 +2498,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                    note="onboarding 重派走任务级自愈重建，不产生新 agent 任务（task_id 为空）",
                                    **_redispatch_binding_extra(_binding_info))
 
-    # 2) 查关联任务
     task_id = ""
     with db_lock:
         c = db.cursor()
@@ -2559,7 +2526,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         if not _orig_rid:
             raise HTTPException(status_code=409, detail={"code": 409,
                 "message": "原任务未绑定引擎（runtime_id=0），无法本机重试"})
-        # 健康校验：原 runtime_id 必须 online + healthy
         from src.domains.runtime.engine.service import runtime_credential_id, _remote_runtime_ready
         try:
             with db_lock:
@@ -2592,7 +2558,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     _apply_refreshed_binding_to_row(clq, task_id, old, _binding_info)
                 db.commit()
             if _lq_reused:
-                # 本机 direct 引擎 → 直接触发执行（复用原行，task_id 不变）
                 if _cid == 0:
                     try:
                         from src.domains.runtime.engine.direct_executor import _execute_agent, start_direct_agent
@@ -2621,7 +2586,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 reset_event_terminal(seq)
                 _tok_reissued = _reissue_task_session_token(task_id)
                 try:
-                    from src.domains.mgmt.public import set_meta_value  # 跨域走 owner public
+                    from src.domains.mgmt.public import set_meta_value
                     import time as _time
                     set_meta_value(f"redispatch:{seq}", str(_time.time()))
                 except Exception:
@@ -2668,7 +2633,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 issue_session_id=_sid, plugin=_is_plugin_mode(),
                 pool_agent_type="", pool_engine_ids=_pool_ids_l,
                 pool_selector=_pool_sel_l))
-        # 本机 direct 引擎 → 触发直接执行
         if _is_local_direct and _new_task_id:
             try:
                 from src.domains.runtime.engine.direct_executor import _execute_agent, start_direct_agent
@@ -2699,7 +2663,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         reset_event_terminal(seq)
         _tok_reissued = _reissue_task_session_token(_new_task_id)
         try:
-            from src.domains.mgmt.public import set_meta_value  # 跨域走 owner public
+            from src.domains.mgmt.public import set_meta_value
             import time as _time
             set_meta_value(f"redispatch:{seq}", str(_time.time()))
         except Exception:
@@ -2711,9 +2675,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                    token_reissued=bool(_tok_reissued),
                                    **_redispatch_binding_extra(_binding_info, _orig_rid))
 
-    # 3) 分支处理
     if task_id and task_status in ("dispatched", "running"):
-        # 非终态 → requeue + reassign engine in one atomic operation
         try:
             from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
             _is_plugin = is_plugin_mode()
@@ -2721,13 +2683,11 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             _is_plugin = False
 
         if _is_plugin:
-            # Plugin mode: requeue + reassign to an engine with the right tag atomically
             _new_rid = 0
             # Issue #5294：开关开启时不识别本机直连引擎——本分支不做本机回退、不触发直跑。
             _hide_local_engine = _local_engine_switch_on()
             with db_lock:
                 c2 = db.cursor()
-                # Get pool_tag + pool_engine_ids + pool_selector + repo_key + user_id for scope filtering
                 c2.execute("SELECT pool_tag, pool_engine_ids, pool_selector, repo_key, user_id FROM agent_tasks WHERE id=?", (task_id,))
                 _ptag_row = c2.fetchone()
                 _ptag = ""
@@ -2757,12 +2717,10 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                            _qbs_param + (task_id,))
                 _requeued = c2.rowcount > 0
                 if _requeued:
-                    # Issue #5207：requeue 复用原行时按 refresh_binding 刷新 skill/prompt。
                     if refresh_binding:
                         _rq_old, _binding_info = _refresh_task_binding(
                             get_task(task_id), evt, refresh_binding)
                         _apply_refreshed_binding_to_row(c2, task_id, _rq_old, _binding_info)
-                    # Release busy slot on old runtime（统一收口 release_busy_slot）
                     c2.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
                     _old_rid_row = c2.fetchone()
                     if _old_rid_row and _old_rid_row[0]:
@@ -2786,9 +2744,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             _scope_params = list(_pool_eids)
                         else:
                             _repo_bare = _task_repo.split(":", 1)[1] if ":" in _task_repo else _task_repo
-                            # D32-补丁：user 轨的 username 由 mgmt 域解析（本侧不留外域表）
                             _scope_extra, _scope_params = _engine_scope_extra(_repo_bare, _task_uid)
-                        # Query 1: prefer remote (credential_id > 0)
                         c2.execute(
                             "SELECT ar.id, ar.credential_id FROM agent_runtimes ar "
                             "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
@@ -2832,8 +2788,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 db.commit()
                 _effective_engine_id = _new_rid or _effective_engine_id
 
-            # If reassigned to a local direct engine, trigger direct execution
-            # （Issue #5294：开关开启时不识别本机直连 → 不触发本地直跑）
             if _new_rid and not _hide_local_engine:
                 try:
                     from src.domains.runtime.engine.service import runtime_credential_id
@@ -2843,7 +2797,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         from src.domains.runtime.engine.engine_select import engine_name
                         from src.kernel.repo_key import from_repo_key as _frk2
                         _be = engine_name(_new_rid) or ""
-                        # Build a minimal evt for _execute_agent
                         _evt = {
                             "repo_key": evt.get("repo_key", ""),
                             "repository": _frk2(evt.get("repo_key", "")),
@@ -2864,11 +2817,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         else:
             requeue_task(task_id)
 
-        # Plugin mode: emit event（Issue #4442）
-        # ⚠️ 本路由是同步端点 → 执行在 AnyIO 线程池线程，该线程**没有运行中的 loop**：
-        # 任何 get_event_loop() 都会抛 RuntimeError（旧实现被下面 except 整体吞掉，
-        # 事件零 emit）。投递统一走 _emit_redispatch_plugin_event（get_running_loop
-        # 判定 → 主 loop 投递 / 本线程 asyncio.run），失败按 reason 打点并带五字段。
         try:
             from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
             if is_plugin_mode():
@@ -2941,7 +2889,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 _q_scope_params = list(_q_pool_eids)
             else:
                 _q_bare = _q_repo.split(":", 1)[1] if ":" in _q_repo else _q_repo
-                # user 轨 username 由 mgmt 域解析（runtime 侧不留外域表）
                 _q_scope_extra, _q_scope_params = _engine_scope_extra(_q_bare, _q_uid)
             try:
                 with db_lock:
@@ -2982,7 +2929,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             except Exception:
                 pass
         else:
-            # 确定路由：fallback 链 task.runtime_id → session 主引擎 → pick_engine（与终态重建分支一致）
             if not _q_rid:
                 try:
                     with db_lock:
@@ -3047,7 +2993,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     log.info(f"[redispatch] seq={seq} queued reuse: direct execution started on rid={_q_rid}")
             except Exception as e:
                 log.warning(f"[redispatch] seq={seq} queued reuse direct trigger failed: {e}")
-        # 回执返回实际有效任务（复用原行 → 原 task_id）
         _effective_task_id = task_id
         _effective_engine_id = _q_rid
     else:
@@ -3058,10 +3003,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             _prompt_source = "snapshot"
             _fallback_missed_reason = ""
             _prior_task_id = (old.get("id") or task_id) if old else task_id
-            # Issue #5934: snapshot prompt empty (from _create_direct_task) →
-            # rebuild from event payload context/summary first, then fall back to
-            # the last same-event_seq task snapshot. Miss/exception is WARNING,
-            # never a silent `except: pass`.
             if old and not (old.get("prompt") or "").strip():
                 def _history_prompt_lookup(_event_seq):
                     with db_lock:
@@ -3095,24 +3036,18 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 _env = {}
                 # ===== Issue #253 改动1：重派贴证 — 绑定从 issue 场景重读（不抄旧任务快照）=====
                 # 终态重建的新任务此前不带 pool_engine_ids：绑定引擎查询瞬时落空 → _rid=0
-                # → 新任务退化为无限制广播，池外全局 worker（'all' 标签）可抢走任务（#253 事故形态）。
-                # Issue #1208 补漏（2026-11-18）：池三列（id/uid 池 + selector）由 _redispatch_pool_columns
                 # 按「场景现行配置」成对解析——只重读 id 池 + 透传旧快照 selector 会让场景改模式后的
-                # 重派任务双池并存（互斥死锁）或两列皆空（退化成广播）。
-                _pool_253 = ""                      # 重读绑定（JSON 串；"" = 无绑定）
-                _pool_253_authoritative = False     # True = 场景存在且重读成功（以场景为准）
+                _pool_253 = ""
+                _pool_253_authoritative = False
                 _pool_ids_253, _rp_sel_253, _scene_253, _scene_uid_253, _auth_253 = \
                     _redispatch_pool_columns(old)
                 # Issue #5294：开关开启时不识别本机直连引擎——旧绑定/贴证链不得再把任务
                 # 落到 credential_id=0 行并直跑（本机 local_claimer 已停止认领）。
                 _hide_local_engine_253 = _local_engine_switch_on()
                 if _pool_ids_253 is None:
-                    # 绑定全灭 → 宁失败不跑飞：事件保持 failed + 人话原因（#259 通路）。
-                    # 早退在函数末尾 reset_event_terminal 之前 → 事件不会被掰回 running 悬挂。
                     from src.domains.runtime.pipeline.event_pipeline import _fail_scene_all_offline
                     _fail_scene_all_offline(seq, _scene_253, old.get("agent_type") or "",
                                             context="Redispatch", repo_key=old.get("repo_key") or "")
-                    # Issue #541：报错区分「场景仓内不存在 / 未绑定引擎 / 引擎全部离线」
                     _msg_541 = "场景绑定的引擎全部离线，无法重派（请检查引擎在线状态）"
                     try:
                         from src.domains.runtime.engine.engine_select import scene_dispatch_failure_reason
@@ -3203,7 +3138,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         _old_pool_eids = []
                         import json as _json_pe2
                         if _pool_253_authoritative:
-                            # 场景重读为准：非空 → 只在绑定集合内选；空 → 无绑定，不动 _rid（广播）
                             if _pool_253:
                                 _old_pool_eids = [int(x) for x in _json_pe2.loads(_pool_253) if x]
                             else:
@@ -3223,12 +3157,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             _scope_params2 = list(_old_pool_eids)
                         else:
                             _repo_bare2 = _old_repo.split(":", 1)[1] if ":" in _old_repo else _old_repo
-                            # D32-补丁：user 轨 username 由 mgmt 域解析（runtime 侧不留外域表）
                             _scope_extra2, _scope_params2 = _engine_scope_extra(_repo_bare2, _old_uid)
                         with db_lock:
                             c3 = db.cursor()
-                            # Issue #5294：开关开启时贴证候选仅限远端引擎（credential_id>0），
-                            # 本机直连行不参与选台。
                             _cid_guard2 = (" AND ar.credential_id > 0"
                                            if _hide_local_engine_253 else "")
                             c3.execute(
@@ -3248,16 +3179,12 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         pass
                 if not _rid and not is_plugin_mode():
                     raise HTTPException(status_code=409, detail={"code": 409, "message": "无可用引擎，无法重派"})
-                # Determine engine type to choose execution path
-                # Check credential_id directly (not just runtime_execution_kind, which is affected by global mode)
                 try:
                     from src.domains.runtime.engine.service import runtime_credential_id
                     _cid = runtime_credential_id(_rid) or 0
                 except Exception:
                     _cid = -1
-                # Issue #5294：开关开启时不识别本机直连 → 不进入本机直跑路径
                 _is_local_direct = (_cid == 0) and not _hide_local_engine_253
-                # cwd
                 try:
                     from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
                     _cwd = get_agent_workdir(old.get("repo_key") or "", old.get("agent_type") or "",
@@ -3299,7 +3226,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         issue_session_id=_sid, plugin=is_plugin_mode(),
                         pool_engine_ids=_pool_ids_253,
                         pool_selector=_rp_sel_253,
-                        # Issue #5978：场景现读的新池（authoritative）即显式集合
                         pool_explicit=(1 if (_pool_253_authoritative and _pool_ids_253) else None)))
                 # Issue #2547 QA Spec-2：出口防御守卫——收口被旁路/契约破坏（返回空）
                 # 直落出口时，先于 reset_event_terminal 与幂等时间戳触发 500，事件保持
@@ -3307,7 +3233,6 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 if not _new_task_id:
                     raise HTTPException(status_code=500, detail={"code": 500,
                         "message": f"重派出出口缺少有效任务 id（seq={seq}，入队收口被旁路）"})
-                # Issue #521：终态重建的实际有效任务 = 新任务，回执不得再返回旧（终态）task_id
                 _effective_task_id = _new_task_id
                 _effective_engine_id = _rid
                 # Issue #4412（QA 第二轮）：旧任务快照交给回执，retry_preview 基于
@@ -3361,13 +3286,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             # 无关联任务（引擎不可用时未创建 task 快照的历史事件）
             _event_type = evt.get("event_type", "unknown")
 
-            # A2A 事件不能走 run_pipeline（payload 格式不同，且无 webhook header 映射）
-            # → 直接重新触发 A2A 交办
 
-            # PR 订阅事件分支：issue_id 以 #pr_ 开头且 scene_id 非空
-            # 不能走 A2A 端点（payload 是 webhook 原始格式，无 issue_number → 400；
-            # issue_id 非纯数字 → A2A 端点 PR订阅模式拦截拒绝）
-            # 正确做法：在原事件上直接重新创建 task，不创建新事件
             _issue_id = evt.get("issue_id", "") or ""
             _scene_id = evt.get("scene_id", "") or ""
             if _event_type == "a2a_event" and _issue_id.startswith("#pr_") and _scene_id:
@@ -3377,14 +3296,13 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     if _res:
                         log.info(f"[redispatch] seq={seq} PR subscription re-dispatch ok, scene={_scene_id}")
                         try:
-                            from src.domains.mgmt.public import set_meta_value as _smv  # 跨域走 owner public
+                            from src.domains.mgmt.public import set_meta_value as _smv
                             import time as _tm
                             _smv(f"redispatch:{seq}", str(_tm.time()))
                         except Exception:
                             pass
                         from src.api.event_store import mark_event_redispatch_of as _mark_redisp
                         _mark_redisp(seq, seq)
-                        # Issue #2547：该路径产出新事件（A2A 重入），无新 agent 任务可指
                         return _redispatch_success(None, seq,
                                                    note="重派走事件重建（同 seq 重入），无新 agent 任务",
                                                    **_redispatch_binding_extra(_binding_info))
@@ -3414,9 +3332,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     except Exception:
                         _payload = {}
                 _event_type = evt.get("event_type", "unknown")
-                # 构造 normalize_event 格式的 evt dict
                 _fake_raw = _json.dumps(_payload).encode() if isinstance(_payload, dict) else b"{}"
-                # 反推 event_header：issue_opened → Issue Hook, pull_request_merged → Merge Request Hook
                 _header_map = {"issue_opened": "Issue Hook", "issue_updated": "Issue Hook",
                                "issue_comment": "Note Hook", "pull_request_merged": "Merge Request Hook",
                                "pull_request_opened": "Merge Request Hook", "push": "push"}
@@ -3428,10 +3344,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                      _self_loop_replay_bypass(evt) if _clear_authorized else None))
                 if _rp_result.get("ok"):
                     log.info(f"[redispatch] seq={seq} re-run_pipeline ok, new seq={_rp_result.get('seq')}")
-                    # Issue #600：原事件标记 cancelled（被新事件接管，非失败态）
                     _mark_event_redispatched(seq, _rp_result.get("seq", 0), "run_pipeline")
                     try:
-                        from src.domains.mgmt.public import set_meta_value as _smv  # 跨域走 owner public
+                        from src.domains.mgmt.public import set_meta_value as _smv
                         import time as _tm
                         _smv(f"redispatch:{seq}", str(_tm.time()))
                     except Exception:
@@ -3459,7 +3374,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
 
     # 5) 记录幂等时间戳
     try:
-        from src.domains.mgmt.public import set_meta_value  # 跨域走 owner public
+        from src.domains.mgmt.public import set_meta_value
         import time as _time
         set_meta_value(f"redispatch:{seq}", str(_time.time()))
     except Exception:
@@ -3484,21 +3399,19 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                **_redispatch_binding_extra(_binding_info, _effective_engine_id))
 
 
-# ====== Event 对话（event-conversation-design.md）======
 
 class ConversationMessage(BaseModel):
     message: str
 
 
 class KnowledgeBody(BaseModel):
-    scope: str = "issue"           # project / issue / issue_agent
+    scope: str = "issue"
     content: str = ""
-    status: str = "accepted"       # accepted / rejected
+    status: str = "accepted"
 
 
 class A2ARedoBody(BaseModel):
     agent: str = ""
-    # Issue #1962：补发时排除源事件自身（0=不排除，缺省保持既有行为）。
     exclude_event_seq: int = 0
 
 
@@ -3512,13 +3425,12 @@ def a2a_redo_scene(seq: int, user: dict = Depends(require_no_session_token)):
     repo_key = evt.get("repo_key", "") or ""
     agents_in_scene: list = []
     next_agent = ""
-    upstream_agents: list = []  # 该 Issue 已有 completed 事件的 agent（防手误提示用）
+    upstream_agents: list = []
     if issue_id and not issue_id.startswith("pr_"):
         try:
             from src.domains.runtime.routes.webhook import _scene_node_check
             _ck = _scene_node_check(repo_key, issue_id, evt.get("agent_type") or "")
             agents_in_scene = [n.get("id") for n in (_ck.get("nodes") or []) if n.get("id")]
-            # 默认预选：当前 agent 的下一个节点（仅 UI 预选）
             _cur = evt.get("agent_type") or ""
             for _n in (_ck.get("nodes") or []):
                 if _n.get("id") == _cur and _n.get("next"):
@@ -3555,7 +3467,7 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     幂等：同 seq+agent 30s 内重复补发拒绝；同 issue+agent 已有未终态 A2A 事件
     由 /api/a2a 的 duplicate_a2a 检查拦截（透传给前端）。
     """
-    _capture_plugin_main_loop()  # Issue #4442：主 loop 引用，供 sync 重派路径投递 emit
+    _capture_plugin_main_loop()
     import time as _time
     agent_name = (body.agent or "").strip()
     if agent_name not in ("vod", "issue", "coding", "qa", "sre"):
@@ -3572,12 +3484,11 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     if not issue_id or issue_id.startswith("pr_"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "事件无关联 Issue，无法 A2A 补发"})
 
-    # 2) 归属校验：仅仓库归属人（managed_repos）可补发
     from src.api.deps import check_repo_access
     check_repo_access(user, evt.get("repo_key", "") or "")
 
     # 3) 幂等：30s 内同 seq+agent 已补发过则拒绝（同 redispatch:{seq} 模式）
-    from src.domains.mgmt.public import get_meta_value, set_meta_value  # 跨域走 owner public
+    from src.domains.mgmt.public import get_meta_value, set_meta_value
     _mk = f"a2a-redo:{seq}:{agent_name}"
     _last = get_meta_value(_mk) or ""
     if _last and (_time.time() - float(_last or 0)) < 30:
@@ -3588,8 +3499,6 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     except ValueError:
         pass
 
-    # 4) 组装 payload，以当前登录用户身份走标准 /api/a2a 链路
-    #    （jwt 分支内部会再校验 managed_repos 归属，与第 2 步双保险）
     repo_key = evt.get("repo_key", "") or ""
     repository = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
     actor = evt.get("actor") or ""
@@ -3611,15 +3520,12 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
         # 补发分支解析源事件并继承 pr_number/issue_number、回填 source_seq/ref_seq。
         "source_event_seq": int(seq or 0),
         "compensated_by": f"manual:{user.get('username', '')}",
-        # Issue #1962：补发排除源事件自身，避免同 Issue 同 agent 的 completed 源事件
-        # 在 120s 去重窗内把补发再次拦成 duplicate_key。
         "exclude_event_seq": _exclude_seq,
         # D5 评审修正③：手工路径必传 compensated_by=manual+操作用户（不给默认值，防审计底线被稀释）；
         # 结构化标记见上方 compensated_by，context 文案仅保留人工说明。
         "context": f"用户手动补发 A2A[compensated_by=manual:{user.get('username', '')}]：原事件 seq={seq}（{evt.get('agent_type') or 'agent'}）已完成但未交办下游，请基于该事件结论继续处理。",
     })
     _res = await a2a_endpoint(None, _a2a_body, _redo_user)  # type: ignore[arg-type]  # jwt 分支不读 request
-    # JSONResponse（拦截类 skipped）原样透传
     if not isinstance(_res, dict):
         import json as _rjson
         _raw = getattr(_res, "body", b"") or b""
@@ -3857,7 +3763,6 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
     from src.kernel.repo import Repo
     bot_token = Repo(repo_key).bot_token
     repository = from_repo_key(repo_key)
-    # Issue #1819：对话执行同样注入个人账号，禁止用仓库全名充当 $ACCOUNT。
     from src.domains.runtime.pipeline.event_pipeline import resolve_actor_account
     account = resolve_actor_account(evt, repo_key)
 
@@ -3891,7 +3796,6 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
             event_dialogue_path = resolve_official_skill_path("event-dialogue") \
                 or os.path.join(SKILLS_DIR, "event-dialogue", "SKILL.md")
             from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
-            # Fix 1：cwd 用该 issue 的 agent 目录（与 issue 会话项目一致）
             ws = get_agent_workdir(repo_key, agent_type, issue_id)
             os.makedirs(ws, exist_ok=True)
             # 路由对齐 _enqueue_pipeline_task：pick_engine 按引擎集合/会话主引擎选引擎
@@ -3916,15 +3820,15 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
                 tid = enqueue_task(
                     agent_session_id=agent_sid, runtime_id=runtime_id, prompt=prompt, cwd=ws,
                     runtime_session_id=oc_session_id,
-                    issue_session_id=issue_sess_id,        # Fix E：串行槽绑定本 issue 会话
+                    issue_session_id=issue_sess_id,
                     event_type="event_conversation",
                     repo_key=repo_key, agent_type=agent_type,
-                    skill="event-dialogue",                 # Fix A：打包下发对话技能
+                    skill="event-dialogue",
                     skill_path=event_dialogue_path,
                     account=account, repo_gitcode_token=bot_token,
                     issue_id=issue_id or "#0",
                     env_extra=_conv_env,
-                    pool_agent_type=agent_type if not runtime_id else "",  # plugin 广播模式下需要 pool_tag
+                    pool_agent_type=agent_type if not runtime_id else "",
                 )
                 # Fix C：超时/失败要有回显与清理，不再 30 分钟静默
                 task = None
@@ -4048,18 +3952,15 @@ def delete_event_knowledge(seq: int, scope: str, user: dict = Depends(require_no
     if scope != "project" and _in == 0:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "该事件无关联 Issue，无法删除 issue/issue_agent 级知识"})
 
-    # 1. 删工作区文件
     file_path = knowledge_path(evt["repo_key"], scope, agent_type=_ag, issue_num=_in)
     if os.path.isfile(file_path):
         os.remove(file_path)
 
-    # 2. 删 OBS 对象（从 DB 取实际 obs_key，不用 knowledge_storage_key 重新生成）
     try:
         from src.kernel.storage import get_storage
         storage = get_storage()
         if storage is not None:
             from src.domains.mgmt import public as _mgmt_public_obs
-            # obs_key 枚举由 mgmt（表归属域）出，任意拓扑同一份语句
             for obs_key in _mgmt_public_obs.knowledge_obs_keys_scoped(
                     evt["repo_key"], scope, _ag, _in):
                 storage.delete_object(obs_key)
@@ -4132,7 +4033,6 @@ async def stream_conversation(seq: int, body: ConversationMessage, user: dict = 
                              headers={"Cache-Control": "no-cache", "Connection": "keep-alive"})
 
 
-# ===== 事件对话持久化查询（对齐 Chat Agent v31）=====
 import threading as _conv_threading
 import time as _conv_time
 import uuid as _conv_uuid
@@ -4260,7 +4160,7 @@ def _conv_elapsed_seconds(created_at, finished_at=None, now=None) -> int:
 @router.post("/{seq}/chat/submit", operation_id="events_chat_submit", summary="Submit event conversation (async)", description="Submits a conversation query and immediately returns a task_id; the agent executes in the background.")
 async def submit_conversation(seq: int, body: ConversationMessage, user: dict = Depends(require_no_session_token)):
     """提交对话查询 → 立即返回 task_id。后台异步执行 agent。"""
-    _capture_plugin_main_loop()  # Issue #4442：主 loop 引用，供 sync 重派路径投递 emit
+    _capture_plugin_main_loop()
     _cleanup_conv_tasks()
     evt = _load_event(seq)
     gate = _thread_gate(evt["repo_key"], evt["issue_id"])
@@ -4277,7 +4177,6 @@ async def submit_conversation(seq: int, body: ConversationMessage, user: dict = 
                         "user", body.message.strip(), username,
                         task_id=conv_task_id, generate_status=1)
 
-    # 写入内存任务缓冲
     with _conv_tasks_lock:
         _conv_tasks[conv_task_id] = {
             "status": "queued", "events": [], "result": "", "error": "",
@@ -4298,7 +4197,6 @@ async def submit_conversation(seq: int, body: ConversationMessage, user: dict = 
         t = _conv_tasks.get(conv_task_id)
         if t:
             t["status"] = "running"
-    # 启动后台执行（run_in_executor）
     loop.run_in_executor(None, _execute_conv_task, conv_task_id, loop)
 
     return {"task_id": conv_task_id, "seq": seq, "status": "running",
@@ -4323,7 +4221,7 @@ def _execute_conv_task(task_id: str, loop):
         username = task["username"]
         message = task["message"]
 
-    _mu = None          # 采集器占位：_load_event 等前置步骤失败时收尾也要安全（见下方 finish）
+    _mu = None
     try:
         evt = _load_event(seq)
         # R20.15.4: 更新 devops_agent_session.last_active_at → 让 check_running_task
@@ -4343,7 +4241,6 @@ def _execute_conv_task(task_id: str, loop):
                 _sdb.commit()
         except Exception:
             pass
-        # 直接用同步 stream_devops_agent（在线程中运行，不阻塞主 loop）
         from src.domains.runtime.agents.executor import stream_devops_agent
         _worker_final_text = ""
         repo_key = evt["repo_key"]
@@ -4357,7 +4254,6 @@ def _execute_conv_task(task_id: str, loop):
         from src.kernel.prompt_builder import build_conversation_prompt
         from src.api.session_store import get_or_create_issue_session
         issue_num = _issue_num_from(issue_id)
-        # 会话复用
         issue_sess_id = ""
         oc_session_id = ""
         if issue_num:
@@ -4380,17 +4276,15 @@ def _execute_conv_task(task_id: str, loop):
         from src.kernel.repo import Repo
         bot_token = Repo(repo_key).bot_token
         repository = from_repo_key(repo_key)
-        # Issue #1819：worker 模式对话同样注入个人账号，禁止用仓库全名充当 $ACCOUNT。
         from src.domains.runtime.pipeline.event_pipeline import resolve_actor_account
         account = resolve_actor_account(evt, repo_key)
         _worker_final_text = ""
-        _conv_error_detail = ""  # R20.8b.1: 保存 error 信息用于 401 标记
         # 用量采集（审计 2026-10-17）：本机直跑的事件对话以前不记 token
+        _conv_error_detail = ""
         from src.domains.insight.public import master_usage_for_task as _master_for_task
         _mu = _master_for_task(task_id, "hermes", cwd=ws, session_id=oc_session_id,
                                seq=anchor_seq, repo_key=repo_key, agent_type=agent_type)
         _mu.start()
-        # 用 hermes 引擎（对齐 Chat Agent）
         for evt_type, data in stream_devops_agent(
             prompt, cwd=ws, session_id=oc_session_id, event_type="event_dialogue",
             backend_name="hermes", account=account, bot_token=bot_token,
@@ -4405,7 +4299,6 @@ def _execute_conv_task(task_id: str, loop):
             elif evt_type == "done" or evt_type == "complete":
                 if isinstance(data, dict):
                     _worker_final_text = data.get("text", "") or _worker_final_text
-                    # R20.8b.1: 保存 errors/stderr 用于 401 标记
                     _d_errs = data.get("errors") or []
                     _d_stderr = data.get("stderr") or ""
                     if _d_errs:
@@ -4428,12 +4321,8 @@ def _execute_conv_task(task_id: str, loop):
         _conv_error_detail = str(e)[:500]
         loop.call_soon_threadsafe(_push_conv_event, task_id, "error", _worker_final_text)
 
-    # finally 写 DB（带 task_id + generate_status）
-    # Issue #5429：收尾必须保证释放会话执行权（下一条排队任务晋升），
-    # 因此把写库/归档/落台账包进 try/finally，避免 _add_thread_message 等写库异常
-    # 跳过 _conv_start_next_task 导致整个会话串行队列被永久钉死。
-    try:
         # R20.8b.1: 401 标记——防止 token 过期后用户重发 event dialogue 死循环
+    try:
         if repo_key and _conv_error_detail:
             _err_lower = _conv_error_detail.lower()
             _is_401 = is_auth_401_error(_err_lower)
@@ -4456,7 +4345,6 @@ def _execute_conv_task(task_id: str, loop):
             _add_thread_message(seq, repo_key, issue_id, agent_type, "agent", _worker_final_text, agent_type,
                                 task_id=task_id, generate_status=2)
 
-        # Issue #67: 记录注入的知识 ID 到事件线程
         if injected_ids:
             _add_thread_message(seq, repo_key, issue_id, agent_type, "system",
                                 f"📌 本次注入知识：{', '.join(str(i) for i in injected_ids)}")
@@ -4492,25 +4380,7 @@ def _execute_conv_task(task_id: str, loop):
         if _mu is not None:
             _mu.finish(session_id=oc_session_id)
     finally:
-        # Issue #5429：释放会话执行权并启动下一条排队任务（异常也必须执行）
         _conv_start_next_task(seq, task_id, loop)
-
-
-async def _collect_conv_events(gen, task_id: str, loop):
-    """消费 async generator，投递事件到主 loop。"""
-    final_text = ""
-    async for evt_type, data in gen:
-        if evt_type == "text":
-            t = data if isinstance(data, str) else str(data)
-            final_text += t
-            loop.call_soon_threadsafe(_push_conv_event, task_id, "text", t)
-        elif evt_type == "thinking":
-            loop.call_soon_threadsafe(_push_conv_event, task_id, "thinking", data)
-        elif evt_type == "done":
-            if isinstance(data, dict):
-                final_text = data.get("reply", "") or final_text
-            loop.call_soon_threadsafe(_push_conv_event, task_id, "done", final_text)
-    return {"final_text": final_text}
 
 
 def _push_conv_event(task_id: str, evt_type: str, data):
@@ -4526,7 +4396,6 @@ def _push_conv_event(task_id: str, evt_type: str, data):
 @router.get("/chat/task/{task_id}/status", operation_id="events_chat_task_status", summary="Event conversation async status", description="Queries conversation task status (memory first, DB fallback).")
 def conv_task_status(task_id: str, user: dict = Depends(require_no_session_token)):
     """查询对话任务状态（内存优先 → DB 兜底）。"""
-    # 1. 内存
     with _conv_tasks_lock:
         task = _conv_tasks.get(task_id)
         if task:
@@ -4599,7 +4468,6 @@ async def conv_task_stream(task_id: str, user: dict = Depends(require_no_session
             agent_row = next((r for r in rows if r[0] == "agent"), None)
             return user_row, agent_row
 
-        # 重放已有事件
         with _conv_tasks_lock:
             task = _conv_tasks.get(task_id)
             events = list(task["events"]) if task else []
@@ -4608,7 +4476,6 @@ async def conv_task_stream(task_id: str, user: dict = Depends(require_no_session
             sent += 1
             last_yield = _wt.time()
 
-        # 内存任务已完成 → 结束
         with _conv_tasks_lock:
             task = _conv_tasks.get(task_id)
             if task and task["status"] in ("done", "error"):
@@ -4738,21 +4605,17 @@ def list_events(owner: str, repo: str,
     # 候选键卡派生 + 仓登记实际大小写（Issue #3397：全小写路径也要命中实际大小写行）
     _cand = set(repo_key_candidates_ci(f"{owner}/{repo}"))
 
-    # tk_ 会话 token：限定其绑定仓库（防 Agent 跨仓库读事件列表）
-    # Issue #3397：token 签发写法与请求路径大小写可能不同 → 大小写不敏感比对。
     if is_worker_session(user):
         _tok_repo = user.get("repo_key") or ""
         if _tok_repo and not any(same_repo_key(_tok_repo, _k) for _k in _cand):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
 
-    # 权限校验：用户必须有权访问该仓库
     from src.api.deps import check_repo_access
     check_repo_access(user, repo_key)
 
     from src.kernel.session_manager import db_lock
 
     db = _rt_db
-    # 跨平台 repo_key 候选（用户可能通过 GitHub OAuth 登录）
     _owner_repo = f"{owner}/{repo}"
     _repo_keys = sorted(_cand)
     _rk_placeholders = ",".join("?" * len(_repo_keys))
@@ -4827,8 +4690,6 @@ def list_events(owner: str, repo: str,
         except Exception:
             return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
 
-    # Issue #4162：seq 作用域显式标注——本视图 seq 为本部署 events 表全局单调序号
-    # （跨实例/跨环境不保证相同）；archive 序列另属一个域（seq_source=archive）
     return {"events": events, "total": total, "page": page, "page_size": page_size, "seq_scope": "live"}
 
 
@@ -4847,7 +4708,6 @@ def list_events(owner: str, repo: str,
 ops_router = APIRouter(prefix="/api/events", tags=["events"])
 
 _EVENTS_OPS_ENDPOINTS = [
-    # (method, path, function_name, kwargs)
     ("post", "/{seq}/terminate", "terminate_event", dict(
         operation_id="events_terminate", summary="Terminate event",
         description="Forcefully terminates a running event task. Worker mode cancels the task (cancelled); direct mode fail_task + cancels the subprocess. The event is marked failed.")),
@@ -4882,7 +4742,7 @@ def _register_ops_routes() -> None:
     for method, path, func_name, kwargs in _EVENTS_OPS_ENDPOINTS:
         fn = getattr(_self, func_name, None)
         if fn is None:
-            continue  # 原函数被重命名/删除时跳过（防御）
+            continue
         decorator = getattr(ops_router, method)
         decorator(path, **kwargs)(fn)
 

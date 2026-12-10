@@ -1,9 +1,3 @@
-"""backends 包——pkgutil 自动发现平台 + Provider。
-
-新增平台只需：1) 创建 backends/{platform}.py 导出 PROVIDER/ADAPTER
-              2) 重启服务
-不需要改本文件。
-"""
 from __future__ import annotations
 
 import functools
@@ -83,17 +77,14 @@ def _build_registries() -> tuple[dict, dict, dict, dict]:
 
 
 def get_cloud_registry() -> dict[str, type]:
-    """返回 {platform: ProviderClass}——云沙箱平台。"""
     return _build_registries()[0]
 
 
 def get_local_registry() -> dict[str, type]:
-    """返回 {platform: ProviderClass}——本地沙箱平台（bwrap/null）。"""
     return _build_registries()[1]
 
 
 def get_adapter(platform: str):
-    """返回指定平台的 adapter 实例，无则 None。"""
     return _build_registries()[2].get(platform)
 
 
@@ -108,22 +99,18 @@ def get_adapter_unfiltered(platform: str):
 
 
 def get_all_adapters() -> list:
-    """返回所有 adapter 实例列表。"""
     return list(_build_registries()[2].values())
 
 
 def get_supported_platforms() -> list[str]:
-    """返回所有已注册平台名（含本地）。"""
     return sorted(_build_registries()[2].keys())
 
 
 def get_cloud_platforms() -> list[str]:
-    """返回云沙箱平台名列表（不含 bwrap/null）。"""
     return sorted(_build_registries()[0].keys())
 
 
 def get_default_cloud_platform() -> str | None:
-    """返回优先级最高（priority 最小）的云沙箱平台名。"""
     cloud = _build_registries()[0]
     adapters = _build_registries()[2]
     if not cloud:
@@ -144,9 +131,4 @@ def default_registry() -> Mapping[str, Callable]:
 
 
 def reload_registries() -> None:
-    """清除 lru_cache，下次调用 _build_registries() 重新扫描。
-
-    测试 mock adapter 或开发时 --reload 后手动调用。
-    进程启动一次构建，正常运行不重试。
-    """
     _build_registries.cache_clear()

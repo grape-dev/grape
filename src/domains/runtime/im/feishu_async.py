@@ -1,13 +1,3 @@
-"""纯异步飞书多Bot连接管理器 — 支持100+Bot单进程隔离运行
-
-架构:
-  BotContext  — 单Bot完整隔离上下文（token缓存/并发槽/指标/WS连接）
-  FeishuAsync — aiohttp 飞书API客户端（token/消息发送/WS端点获取）
-  BotManager  — 编排所有Bot的启动/停止/健康检查/热加载
-
-传输层使用 aiohttp + websockets 直连飞书 Connections OpenAPI；
-WS 协议帧解析复用 lark-oapi 的 protobuf 定义（Frame / FrameType / MessageType）。
-"""
 
 import json, asyncio, time, logging, re
 
@@ -58,7 +48,6 @@ FEISHU_ELEMENT_CHARS = 2000
 
 
 def _card_text_parts(text: str, budget: int = FEISHU_CARD_TEXT_CHARS) -> list[str]:
-    """把长正文按行切成 ≤budget 字符的若干块（单行超长按元素粒度硬切），保证每张卡片 <30KB。"""
     text = text or ""
     if len(text) <= budget:
         return [text]
@@ -128,10 +117,10 @@ class BotMetrics:
     messages_failed: int = 0
     reconnect_count: int = 0
     last_message_at: float = 0.0
-    last_user_message_at: float = 0.0  # 仅用户消息更新（空闲超时检测用，PING 不更新）
+    last_user_message_at: float = 0.0
     connected_at: float = 0.0
     last_error: str = ""
-    disconnect_reasons: dict = field(default_factory=dict)  # {lease|ws_transport|shutdown: count}
+    disconnect_reasons: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -147,7 +136,6 @@ class BotMetrics:
 
 @dataclass
 class BotContext:
-    """单Bot完全隔离的上下文 — 无任何全局共享状态"""
     app_id: str
     app_secret: str
     bot_type: str = "chat_bot"
@@ -164,12 +152,9 @@ class BotContext:
 
     reconnect_delay: float = 2.0
     max_reconnect_delay: float = 15.0
-    # 本次停止/移出原因（重连账本，cluster-im-lease-stability-design.md §2.5）：
-    #   lease=宽限期/优雅让渡断开；shutdown=stop()；否则 ws_transport
     stop_reason: str = ""
     # websockets 协议级 ping 禁用（None）：飞书 WS 不回协议级 pong，会导致 ping_timeout 断连。
-    # 保活依赖飞书应用层 PING/PONG（run_bot 里收到 PING 帧回 PONG）。
-    ws_ping_interval: float = 0.0  # 0 → websockets.connect(ping_interval=None) 禁用协议级 ping
+    ws_ping_interval: float = 0.0
 
     _task: Optional[asyncio.Task] = None
     _ws: Optional[Any] = None
@@ -201,11 +186,6 @@ class BotContext:
         }
 
 def _fetch_gitcode_collaborators(owner: str, repo: str, api_token: str) -> list:
-    """分页拉取 GitCode 仓库协作者（同步 urllib，快速场景）。
-
-    独立为模块级函数便于单测注入替换（避免 mock urllib.request.urlopen
-    在 async 上下文中的兼容问题）。
-    """
     collabs = []
     import urllib.request
     page = 1
@@ -222,7 +202,6 @@ def _fetch_gitcode_collaborators(owner: str, repo: str, api_token: str) -> list:
     return collabs
 
 def _fetch_github_collaborators(owner: str, repo: str, api_token: str) -> list:
-    """分页拉取 GitHub 仓库协作者（同步 urllib，快速场景）。"""
     collabs = []
     import urllib.request
     page = 1
@@ -241,21 +220,10 @@ def _fetch_github_collaborators(owner: str, repo: str, api_token: str) -> list:
     return collabs
 
 def _resolve_uid_by_platform_login(login: str, provider: str) -> int:
-    """FR-21.2: 按平台 login 解析 grape 账号 id（external_identities 归 mgmt 域）。
-
-    原来这里是「跨进程 lib 具名查询优先 + 进程库兜底 SQL」双分支。兜底那句只在 lib
-    不可用时执行（单库 / 视图期），而三库拓扑正是那个分支：runtime 库没有
-    external_identities（视图 0 → 1146），异常被外层吞成「解析不到」——群成员映射
-    静默失配、只绑不上飞书身份。上移后两条拓扑共用 mgmt public 的同一句可移植查询，
-    本文件不再持有任何跨域 SQL（含 `%s` 的 lib 注册名也不再被消费）。
-
-    入参与返回值不变：`(login, provider)` 顺序照旧，未命中返回 0。
-    """
     from src.domains.mgmt import public as _mgmt_public_eil
     return _mgmt_public_eil.external_user_id_by_login(provider, login)
 
 class FeishuAsync:
-    """纯异步飞书API客户端 — 基于 aiohttp，无阻塞调用"""
 
     def __init__(self, session: aiohttp.ClientSession = None):
         self._session = session
@@ -276,10 +244,8 @@ class FeishuAsync:
         if self._own_session and self._session and not self._session.closed:
             await self._session.close()
 
-    # ── Token ──────────────────────────────────────────────
 
     async def get_tenant_token(self, ctx: BotContext) -> str:
-        """获取 tenant_access_token（带缓存，提前5分钟过期）"""
         now = time.time()
         if ctx.token and now < ctx.token_expire:
             return ctx.token
@@ -302,19 +268,11 @@ class FeishuAsync:
             log.warning(f"[{ctx.name}] token error: {e}")
         return ""
 
-    # ── WS Endpoint ────────────────────────────────────────
-
     # WS endpoint 永久失败错误码（凭证无效/App 不存在，重试无意义）
-    _WS_PERMANENT_ERROR_CODES = frozenset({10002, 10014, 10003})  # app not found / secret invalid / app disabled
+
+    _WS_PERMANENT_ERROR_CODES = frozenset({10002, 10014, 10003})
 
     async def get_ws_endpoint(self, ctx: BotContext) -> tuple[str, int]:
-        """获取飞书 WebSocket 动态端点 URL。
-
-        返回 (url, error_code)。error_code=0 表示成功，非0 表示飞书 API 错误码。
-        - 10014 = app secret invalid（永久失效）
-        - 10002 = app not found（永久失效）
-        - 其他 = 临时/未知
-        """
         session = await self._get_session()
         payload = {"AppID": ctx.app_id, "AppSecret": ctx.app_secret}
         try:
@@ -333,7 +291,6 @@ class FeishuAsync:
             log.warning(f"[{ctx.name}] endpoint error: {e}")
         return "", -1
 
-    # ── Message Send ───────────────────────────────────────
 
     async def _ensure_token(self, ctx: BotContext) -> str:
         token = await self.get_tenant_token(ctx)
@@ -342,7 +299,6 @@ class FeishuAsync:
         return token
 
     async def reply_text(self, ctx: BotContext, message_id: str, text: str) -> str:
-        """回复纯文本消息"""
         token = await self._ensure_token(ctx)
         if not token:
             return ""
@@ -374,7 +330,6 @@ class FeishuAsync:
 
     async def reply_card(self, ctx: BotContext, message_id: str, text: str,
                          title: str = "DevOps Bot", template: str = "blue") -> str:
-        """回复交互卡片消息（自动追加[帮助]按钮）"""
         token = await self._ensure_token(ctx)
         if not token:
             return ""
@@ -387,7 +342,6 @@ class FeishuAsync:
         first_msg_id = ""
         for idx, part in enumerate(parts):
             elements = to_lark_elements(part, 2000)
-            # 每条卡片消息底部追加[帮助]按钮
             elements.append({
                 "tag": "action",
                 "actions": [{"tag": "button", "text": {"tag": "plain_text", "content": "❓ 帮助"}, "value": {"cmd": "/help"}}]
@@ -422,18 +376,12 @@ class FeishuAsync:
         return first_msg_id
 
     async def download_image(self, ctx: BotContext, image_key: str, message_id: str = "") -> bytes:
-        """Download image from Feishu API. Returns raw bytes.
-
-        优先用消息资源 API（GET /im/v1/messages/{msg_id}/resources/{file_key}?type=image），
-        降级用图片 API（GET /im/v1/images/{image_key}?image_type=message）。
-        """
         token = await self._ensure_token(ctx)
         if not token:
             return b""
         session = await self._get_session()
         headers = {"Authorization": f"Bearer {token}"}
 
-        # 方法1：消息资源 API（需要 message_id，更可靠）
         if message_id and message_id.startswith("om_"):
             url1 = f"{FEISHU_BASE}/im/v1/messages/{message_id}/resources/{image_key}?type=image"
             try:
@@ -464,11 +412,6 @@ class FeishuAsync:
             return b""
 
     async def download_file(self, ctx: BotContext, file_key: str, message_id: str = "", file_type: str = "file") -> bytes:
-        """Download file (video/audio/file) from Feishu API. Returns raw bytes.
-
-        Uses the message resources API: GET /im/v1/messages/{msg_id}/resources/{file_key}?type={file_type}
-        For videos, type=video; for generic files, type=file.
-        """
         token = await self._ensure_token(ctx)
         if not token:
             return b""
@@ -544,7 +487,6 @@ class FeishuAsync:
 
     async def _post_chat_card(self, ctx: BotContext, session, headers: dict, rid: str,
                               card_content: str, by_open_id: bool = False):
-        """POST 一张卡片到会话；返回 (msg_id, code, err)。receive_id 走请求体，query 只带类型。"""
         rtype = "open_id" if by_open_id else "chat_id"
         url = f"{FEISHU_BASE}/im/v1/messages?receive_id_type={rtype}"
         payload = {"receive_id": rid, "msg_type": "interactive", "content": card_content}
@@ -558,12 +500,6 @@ class FeishuAsync:
 
     async def send_card_raw_to_chat(self, ctx: BotContext, chat_id: str, card: dict,
                                     fallback_open_id: str = "") -> str:
-        """主动发送**已有卡片体**（不 reply，chat_id 直发，失败回落 open_id）。
-
-        为什么需要：待审核/待澄清这类主动通知没有入站 msg_id，reply API 不可用；
-        若退回 `send_card_to_chat(text)` 会丢掉已构建好的卡片内容（用户侧看到空卡片，
-        只剩「❓ 帮助」按钮 —— 2026-11-18 实障）。这里原样投递 raw card。
-        """
         content = json.dumps(card, ensure_ascii=False)
         for rid, rtype in ((chat_id, "chat_id"), (fallback_open_id, "open_id")):
             if not rid:
@@ -592,7 +528,6 @@ class FeishuAsync:
         return ""
 
     async def send_text_to_user(self, ctx: BotContext, open_id: str, text: str) -> str:
-        """主动发送文本消息给用户"""
         token = await self._ensure_token(ctx)
         if not token:
             return ""
@@ -626,12 +561,6 @@ class FeishuAsync:
     ]
 
     async def set_bot_menu(self, ctx: BotContext) -> bool:
-        """配置飞书 Bot 对话框上方快捷菜单（消息快捷菜单）
-
-        ⚠️ 飞书开放平台暂无公开 API 设置 Bot 快捷菜单，
-        需要在飞书智能体后台 / 开放平台后台手动配置。
-        此方法仅用于检查 API 可用性。
-        """
         log.info(f"[{ctx.name}] set_bot_menu: 飞书暂无公开菜单 API，请在智能体后台手动配置快捷提问")
         return False
 
@@ -639,14 +568,6 @@ class FeishuAsync:
                                 title: str = "DevOps Bot", actions: list | None = None,
                                 template: str = "blue", fields: list | None = None,
                                 note: str | None = None, card_v2: dict | None = None) -> str:
-        """主动发送卡片给用户
-
-        template: 头部模板色（blue/wathet/turquoise/green/yellow/orange/red/grey...）。
-        fields:   结构化键值对字段元素（{"is_short":...,"text":{...}} 列表），正文后追加 div。
-        note:     卡片底部灰色注释（如发送时间戳）。
-        card_v2:  完整卡片 2.0 JSON（schema:"2.0"）——传入时忽略上述参数直接发送 2.0 卡
-                  （autopilot 飞书订阅通知等新卡片用 2.0 排版）。
-        """
         token = await self._ensure_token(ctx)
         if not token:
             return ""
@@ -685,12 +606,6 @@ class FeishuAsync:
         return ""
 
     async def update_card_by_token(self, ctx: BotContext, action_token: str, card: dict) -> bool:
-        """延迟更新卡片（飞书 interactive/v1/card/update）。
-
-        用 card.action.trigger 事件回传的 token 原地更新同一张卡，不产生新消息。
-        限制：token 30 分钟有效、同一 token 只能用 2 次；必须在 3s 内先 ACK 回调。
-        card 为完整卡片 JSON（1.0 或 2.0 均可，飞书按内容自动识别）。
-        """
         if not action_token:
             log.warning(f"[{ctx.name}] update_card_by_token: empty token")
             return False
@@ -716,14 +631,6 @@ class FeishuAsync:
 
     async def send_quick_cmd_card(self, ctx: BotContext, open_id: str,
                                   chat_id: str = "") -> str:
-            """发送欢迎卡片，包含快捷命令按钮
-
-            用户点击按钮 → 飞书推送 card.action.trigger 事件 →
-            _parse_card_action 解析 cmd → 等同于输入命令文本
-
-            chat_id 非空时发到该会话（群里点帮助要在群里看得见回执），
-            否则发到用户私聊。
-            """
             token = await self._ensure_token(ctx)
             if not token:
                 return ""
@@ -771,7 +678,6 @@ class FeishuAsync:
             return ""
 
     async def update_message(self, ctx: BotContext, message_id: str, text: str) -> bool:
-        """编辑/替换已有消息"""
         token = await self._ensure_token(ctx)
         if not token:
             return False
@@ -795,7 +701,6 @@ class FeishuAsync:
 
     async def add_reaction(self, ctx: BotContext, message_id: str,
                            emoji_type: str = "OK") -> bool:
-        """添加 emoji 回应"""
         token = await self._ensure_token(ctx)
         if not token:
             return False
@@ -816,16 +721,6 @@ class FeishuAsync:
     _CHAT_KIND_MAX = 500
 
     async def is_group_chat(self, ctx: BotContext, chat_id: str) -> bool:
-        """会话是不是群（卡片回调里只能回查：解析层拿不到 chat_type）。
-
-        卡片回调事件（card.action.trigger）只有 context.open_chat_id，没有 chat_type，
-        旧的解析两处都写死 "p2p"，于是群里点「帮助」按钮被当成私聊、卡片发到点击人私聊。
-        这里用 GET /open-apis/im/v1/chats/{chat_id} 回查会话：群返回 chat_mode=group/topic，
-        p2p 会话不是群。查不到（无 token / 网络失败 / 错误码）一律按私聊处理——与旧行为一致，
-        最多是回执不到位，不会把卡片发进别人的会话。
-
-        结果按 (chat_id) 缓存 10 分钟（含否定结果），一次点击最多一次调用。
-        """
         if not chat_id:
             return False
         now = time.time()
@@ -860,20 +755,9 @@ class FeishuAsync:
         return is_group
 
     async def chat_is_group(self, ctx: BotContext, chat_id: str) -> bool:
-        """`is_group_chat` 的门面别名。
-
-        legacy 出站模式（GRAPE_IM_EGRESS_MODE=legacy）下 handler 收到的 egress 就是
-        本类实例，它只认 `chat_is_group`；缺这个别名会抛 AttributeError，被 handler
-        兜成「按私聊处理」——回滚路径上群内点帮助又退回旧行为。
-        """
         return await self.is_group_chat(ctx, chat_id)
 
     async def get_chat_members(self, ctx: BotContext, chat_id: str) -> list:
-        """获取群聊全部成员（分页），返回规范化的 [{name, open_id}]。
-
-        与旧同步版 feishu.get_chat_members 输出格式一致：每条为
-        {"name": str, "open_id": str}（open_id 取 member_id 字段）。
-        """
         token = await self._ensure_token(ctx)
         if not token:
             return []
@@ -904,13 +788,6 @@ class FeishuAsync:
 
     async def sync_repo_feishu_mapping(self, ctx: BotContext, repo_key: str,
                                        chat_id: str) -> int:
-        """异步同步群成员 ↔ VCS 协作者映射（repo_key 带平台前缀）。
-
-        等价值于旧同步 feishu.sync_repo_feishu_mapping（feishu.py:360-418）：
-          - members = await self.get_chat_members(ctx, chat_id)
-          - api_token = 按平台分流获取（GitHub → get_github_token，GitCode → get_bot_token_by_repo / 全局）
-          - 协作者分页拉取（按平台选 API）→ 按昵称匹配写 unified_user_mapping
-        """
         members = await self.get_chat_members(ctx, chat_id)
         if not members:
             return 0
@@ -922,7 +799,6 @@ class FeishuAsync:
         repo_key = to_repo_key(repo_key)
         provider, _, _ = parse_repo_key(repo_key)
 
-        # R20.7.3: 统一走 TokenResolver（GitHub 侧也走 Repo.bot_token → TokenResolver）
         from src.kernel.token_service import get_repo_bot_token
         api_token = get_repo_bot_token(repo_key) or ""
         if not api_token:
@@ -930,7 +806,7 @@ class FeishuAsync:
             # R20.9.1: token 过期时跳过 sync + 飞书群发通知卡片
             try:
                 _error_code = ""
-                from src.kernel.token_service import detect_and_mark_repo_token_expired  # D101 T8 门面改名
+                from src.kernel.token_service import detect_and_mark_repo_token_expired
                 _error_code = detect_and_mark_repo_token_expired(repo_key) or ""
                 if _error_code:
                     _msg = f"⚠️ 仓库 {repo_key} 的 Token 已过期，协作者映射同步已跳过，请重新绑定 Token"
@@ -940,8 +816,6 @@ class FeishuAsync:
             return 0
 
         try:
-            # D44/S66：协作者拉取统一走适配器端口（存量平台子类委托原实现，
-            # generic/config-only 平台卡驱动自动正确，无平台名分支）
             from src.domains.mgmt.public import create_provider
             collabs = create_provider(provider).list_collaborators(api_token, owner, repo)
         except Exception as e:
@@ -952,7 +826,6 @@ class FeishuAsync:
         from src.kernel.repo_key import um_login_is_grape_account
         matched = 0
         for collab in collabs:
-            # GitCode 协作者字段: nick_name/username；GitHub: login/name
             nick = collab.get("nick_name", "") or collab.get("login", "")
             login = collab.get("username", "") or collab.get("login", "")
             if not nick or not login:
@@ -992,12 +865,6 @@ class FeishuAsync:
         return ""
 
     async def get_bot_open_id(self, ctx: BotContext) -> tuple[str, str]:
-        """GET /open-apis/bot/v3/info → (bot_open_id, bot_user_id)。
-
-        群消息「是否 @ 了本机器人」的唯一权威依据：事件里 mentions[].id.open_id
-        是 app 级 open_id，必须拿本 app 自己的 open_id 去比。失败返回 ("", "")，
-        调用方按"身份未知"降级处理（不拦消息）。
-        """
         token = await self._ensure_token(ctx)
         if not token:
             return "", ""
@@ -1017,7 +884,6 @@ class FeishuAsync:
 
 
 def parse_ws_message(raw: str) -> dict | None:
-    """解析飞书 WS 原始 JSON 消息，返回标准化的消息 dict 或 None"""
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -1099,24 +965,12 @@ def _get_header(headers, key: str) -> str:
     return ""
 
 def _build_ack_frame(frame) -> bytes:
-    """构造飞书 WS ack 帧：payload 替换为 {"code":200}，其余字段不变，原样回传。
-
-    飞书 WS 长连接要求对每条 DATA(EVENT) 帧回传 ack，否则认为消息未送达，
-    会用新的 message_id 反复投递（导致消息重复消费）。ack 帧 = 原帧 payload
-    替换为 ack 响应后序列化回传，headers（含 message_id）保持不变。
-    """
     frame.payload = json.dumps({"code": 200}).encode("utf-8")
     return frame.SerializeToString()
 
 def _parse_card_action(event_data: dict) -> dict | None:
-    """解析飞书消息快捷菜单 / 卡片按钮点击事件（card.action.trigger）
-
-    快捷菜单点击或卡片按钮点击时，飞书推送 card.action.trigger 事件。
-    提取 action.value 中的 cmd 字段作为命令文本，等同于用户发送了该命令。
-    """
     header = event_data.get("header", {})
     event_type = header.get("event_type", "")
-    # CARD 类型事件可能无 header，直接从 event_data 取 action
     if event_type != "card.action.trigger":
         if "action" not in event_data and "action" not in event_data.get("event", {}):
             return None
@@ -1149,8 +1003,6 @@ def _parse_card_action(event_data: dict) -> dict | None:
                     _sel = None
             if isinstance(_sel, dict) and _sel.get("cmd"):
                 value = _sel
-    # 卡片 2.0 按钮：回调值在 behaviors[].value（type=callback；不在 action.value）。
-    # 兼容 behaviors[].callback.value 包装形态（部分事件网关会包一层）。
     if not (value or {}).get("cmd"):
         for _bh in (action.get("behaviors") or []):
             if not isinstance(_bh, dict):
@@ -1165,9 +1017,6 @@ def _parse_card_action(event_data: dict) -> dict | None:
     if not cmd:
         log.info(f"card.action.trigger without cmd: {value_raw}")
         return None
-    # card.action.trigger 字段结构：
-    #   operator.open_id = 点击用户
-    #   context.open_chat_id / open_message_id
     operator = event.get("operator", {}) or {}
     context_ = event.get("context", {}) or {}
     sender_open_id = operator.get("open_id", "") or event.get("open_id") or event_data.get("open_id") or ""
@@ -1180,22 +1029,14 @@ def _parse_card_action(event_data: dict) -> dict | None:
         "chat_type": "p2p",
         "sender_id": event.get("user_id") or event_data.get("user_id") or "",
         "sender_open_id": sender_open_id,
-        "message_id": header.get("event_id") or msg_id,  # event_id 唯一，用于去重
-        "_reply_id": msg_id,  # 真实消息 ID，用于回复
+        "message_id": header.get("event_id") or msg_id,
+        "_reply_id": msg_id,
         "message_type": "text",
-        "_card_value": value if isinstance(value, dict) else {},  # 按钮附加字段（cmd 之外的 目标上下文）
-        # 延迟更新令牌（interactive/v1/card/update 用，30 分钟有效、每次交互刷新）：
-        # 供"卡片原地状态流转"方案（选问题→选场景→确认 同一张卡）使用
+        "_card_value": value if isinstance(value, dict) else {},
         "_action_token": str(event.get("token") or "")[:200],
     }
 
 async def _resolve_card_chat_type(ctx, api, parsed: dict) -> dict:
-    """卡片回调事件里没有 chat_type（解析层只能写死 p2p），按会话回查后写回 group。
-
-    飞书的 card.action.trigger 只给 operator / context.open_chat_id，没有群/私聊标志，
-    旧解析两处都填 "p2p"，于是「群里点帮助按钮」被当成私聊。这里在分发前回查一次会话
-    （api.is_group_chat 自带 10 分钟缓存），查不到就保持 p2p —— 与旧行为一致。
-    """
     if not parsed or not parsed.get("_action_token"):
         return parsed
     if str(parsed.get("chat_type") or "") != "p2p":
@@ -1215,12 +1056,10 @@ async def _resolve_card_chat_type(ctx, api, parsed: dict) -> dict:
 
 
 def _parse_event(event_data: dict) -> dict | None:
-    """从飞书事件 JSON 提取标准化消息 dict"""
     header = event_data.get("header", {})
     event_type = header.get("event_type", "")
 
     if event_type != "im.message.receive_v1":
-        # 尝试解析 card.action.trigger（可能无 header，直接从 data 取）
         if event_type == "card.action.trigger" or header.get("event_type") is None:
             return _parse_card_action(event_data)
         return None
@@ -1261,7 +1100,6 @@ def _parse_event(event_data: dict) -> dict | None:
             text = msg_content
 
     elif msg_type == "image":
-        # 图片消息：提取 image_key，后续由 handler 下载并理解
         try:
             img_data = json.loads(msg_content)
             image_key = img_data.get("image_key", "")
@@ -1271,7 +1109,6 @@ def _parse_event(event_data: dict) -> dict | None:
             pass
 
     elif msg_type == "media":
-        # 视频/文件消息：提取 file_key，后续由 handler 下载并理解
         try:
             media_data = json.loads(msg_content)
             file_key = media_data.get("file_key", "")
@@ -1281,7 +1118,6 @@ def _parse_event(event_data: dict) -> dict | None:
             pass
 
     elif msg_type == "file":
-        # 文件消息：提取 file_key
         try:
             file_data = json.loads(msg_content)
             file_key = file_data.get("file_key", "")
@@ -1303,7 +1139,7 @@ def _parse_event(event_data: dict) -> dict | None:
         "type": "message",
         "text": text,
         "chat_id": message.get("chat_id", ""),
-        "chat_type": message.get("chat_type", ""),  # p2p=私聊 / group=群聊
+        "chat_type": message.get("chat_type", ""),
         "sender_id": sender_id,
         "sender_open_id": sender_open_id,
         "message_id": message.get("message_id", ""),
@@ -1313,9 +1149,6 @@ def _parse_event(event_data: dict) -> dict | None:
     }
 
 async def _disable_bot(app_id: str):
-    """永久停用 Bot（凭证失效/App 不存在），写入 DB is_active=0 防止重启后重载。
-    同时释放 lease（遗漏修复 3）——防止 lease 脏数据。
-    """
     try:
         with db_lock:
             c = db.cursor()
@@ -1327,7 +1160,6 @@ async def _disable_bot(app_id: str):
         log.warning(f"BotManager: disable bot {app_id} failed: {e}")
 
 def _im_ring(instances: list, vnodes: int = 50) -> list:
-    """一致性哈希环：[(hash, instance)] 升序。实例均匀打点，增删只影响邻近。"""
     import hashlib
     ring = []
     for inst in instances:
@@ -1338,7 +1170,6 @@ def _im_ring(instances: list, vnodes: int = 50) -> list:
     return ring
 
 def _im_owner(ring: list, app_id: str) -> str:
-    """app_id 顺时针落到的实例（归属）。ring 空 → ''。"""
     import hashlib
     if not ring:
         return ""
@@ -1349,7 +1180,6 @@ def _im_owner(ring: list, app_id: str) -> str:
     return ring[0][1]
 
 def _lease_expiry_ts(exp: str) -> float:
-    """'YYYY-MM-DD HH:MM:SS'(UTC) → epoch 秒；解析失败返回 0。"""
     try:
         from datetime import datetime, timezone
         return datetime.strptime(exp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
@@ -1358,14 +1188,6 @@ def _lease_expiry_ts(exp: str) -> float:
 
 async def run_bot(ctx: BotContext, api: FeishuAsync,
                   on_message: Callable[[BotContext, dict], Awaitable[None]]):
-    """单Bot的WS连接主协程 — 完整生命周期：鉴权→获取端点→连接→接收→重连
-
-    特性:
-      - 指数退避重连（5s → 300s）
-      - 消息并发限流（asyncio.Semaphore）
-      - 消息处理异常不扩散
-      - 优雅停止（CancelledError）
-    """
     ctx._running = True
     delay = ctx.reconnect_delay
     _cleanup_seen_msg_ids(ctx.app_id)
@@ -1421,7 +1243,6 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                 delay = ctx.reconnect_delay
                 log.info(f"[{ctx.name}] connected")
 
-                # 问题 A：重连后检查 lease 是否还在自己手里
                 if ctx._lease_token:
                     try:
                         with db_lock:
@@ -1499,8 +1320,6 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                             hs = frame.headers
                             type_ = _get_header(hs, "type")
                             if type_ == MessageType.PING.value:
-                                # 回 PONG 保活：飞书发应用层 PING，不回 PONG 会被判定死连接，
-                                # 停止推送消息（WS 假死根因 — TCP 未断但消息不再到达）
                                 try:
                                     for h in frame.headers:
                                         if h.key == "type":
@@ -1524,15 +1343,12 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                             event_data = json.loads(payload_str)
                             log.info(f"[WS] event_type={event_data.get('header',{}).get('event_type','?')} type={type_} keys={list(event_data.keys())}")
                         except Exception as e:
-                            # 解析失败也需 ack，否则飞书重推导致死循环
                             try:
                                 await ws.send(_build_ack_frame(frame))
                             except Exception:
                                 pass
                             continue
 
-                        # 统一 ack：无论消息是否被处理（seen 命中 / 无文本 / 处理中），
-                        # 都必须回传 ack 帧，否则飞书会用新的 message_id 反复投递该消息。
                         try:
                             await ws.send(_build_ack_frame(frame))
                         except Exception as e:
@@ -1540,14 +1356,12 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
 
                         parsed = _parse_event(event_data)
                         if not parsed or not parsed.get("text"):
-                            # CARD 类型 → 卡片按钮点击事件（card.action.trigger）
                             if type_ == MessageType.CARD.value:
                                 parsed = _parse_card_action(event_data)
                                 if parsed and parsed.get("text"):
                                     log.info(f"[WS] card action parsed: cmd={parsed['text'][:30]}")
                             if not parsed or not parsed.get("text"):
                                 continue
-                        # 卡片回调没有 chat_type：群里点按钮必须按群处理（群里要看到回执）
                         if parsed.get("_action_token"):
                             await _resolve_card_chat_type(ctx, api, parsed)
 
@@ -1564,8 +1378,6 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                         ctx.metrics.messages_received += 1
                         ctx.metrics.last_message_at = time.time()
                         ctx.metrics.last_user_message_at = time.time()
-                        # 不检查 semaphore —— asyncio.Semaphore 自带 FIFO 排队，
-                        # 满时自动阻塞等待，不存在丢消息。
                         t = asyncio.create_task(
                             _safe_handle(ctx, api, on_message, parsed),
                             name=f"msg-{ctx.name}-{ctx.metrics.messages_received}",
@@ -1603,7 +1415,6 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
             delay = min(delay * 2, ctx.max_reconnect_delay)
 
     ctx.state = BotState.STOPPED
-    # 重连账本：记录本次断开归因（lease / ws_transport / shutdown）
     _reason = ctx.stop_reason or "ws_transport"
     ctx.metrics.disconnect_reasons[_reason] = ctx.metrics.disconnect_reasons.get(_reason, 0) + 1
     ctx.stop_reason = ""
@@ -1612,7 +1423,6 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
 
 async def _safe_handle(ctx: BotContext, api: FeishuAsync,
                        on_message: Callable, parsed: dict):
-    """安全处理单条消息 — semaphore限流 + 异常隔离"""
     async with ctx.semaphore:
         try:
             await on_message(ctx, parsed)
@@ -1622,29 +1432,20 @@ async def _safe_handle(ctx: BotContext, api: FeishuAsync,
             log.warning(f"[{ctx.name}] message handle error: {e}")
 
 class BotManager:
-    """编排所有Bot的启动/停止/健康检查/热加载
-
-    设计:
-      - 单 aiohttp.ClientSession 共享（连接池复用）
-      - 每个 Bot 一个 asyncio.Task（完全隔离）
-      - 支持运行时动态增删Bot（热加载）
-      - 统一健康检查和指标采集
-    """
 
     def __init__(self, max_concurrent_per_bot: int = 10, lease_store=None):
         self._bots: dict[str, BotContext] = {}
         self._api: FeishuAsync | None = None
         self._on_message: Callable | None = None
         self._max_concurrent = max_concurrent_per_bot
-        self._lease_store = lease_store  # BotLeaseStore 或 None（旧模式）
-        self._held_leases: dict[str, str] = {}  # {app_id: lease_token} 本实例持有的 lease
-        self._eligible_bots: dict[str, dict] = {}  # 登记的 bot 配置（IDLE，未连接）
-        self._grace_deadlines: dict[str, float] = {}  # {app_id: timestamp} 宽限期到期时间（问题 C）
-        # cluster-im-lease-stability-design.md：抗抖/粘性/账本
+        self._lease_store = lease_store
+        self._held_leases: dict[str, str] = {}
+        self._eligible_bots: dict[str, dict] = {}
+        self._grace_deadlines: dict[str, float] = {}
         self._instance_id = (lease_store.instance_id if lease_store else "") or ""
-        self._renew_fails: dict[str, int] = {}  # {app_id: 连续续约失败次数}
-        self._handoff_apps: set[str] = set()     # 环迁移后本实例不再续约、随 lease 过期让渡的 bot
-        self._acquire_cooldown: dict[str, float] = {}  # {app_id: time.monotonic 冷却截至}
+        self._renew_fails: dict[str, int] = {}
+        self._handoff_apps: set[str] = set()
+        self._acquire_cooldown: dict[str, float] = {}
 
     @property
     def api(self) -> FeishuAsync:
@@ -1654,10 +1455,7 @@ class BotManager:
         self._on_message = handler
 
     async def start(self):
-        """初始化共享 aiohttp 会话"""
         import asyncio
-        # 记下主事件循环：web→飞书推送等后台线程需要把 aiohttp 调用投递回主 loop，
-        # 避免跨事件循环复用共享 session（Timeout context manager should be used inside a task）
         self.loop = asyncio.get_running_loop()
         session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=15, connect=5),
@@ -1666,7 +1464,6 @@ class BotManager:
         self._api = FeishuAsync(session=session)
 
     async def stop(self):
-        """优雅停止所有Bot + 释放所有 lease"""
         for ctx in self._bots.values():
             ctx._running = False
             ctx.stop_reason = "shutdown"
@@ -1676,7 +1473,7 @@ class BotManager:
         for ctx in self._bots.values():
             if ctx._task and not ctx._task.done():
                 try:
-                    await asyncio.wait_for(ctx._task, timeout=30)  # 问题 I：增大到 30 秒等消息处理完
+                    await asyncio.wait_for(ctx._task, timeout=30)
                 except (asyncio.CancelledError, asyncio.TimeoutError):
                     pass
 
@@ -1687,7 +1484,6 @@ class BotManager:
         if self._api:
             await self._api.close()
 
-        # 释放所有 lease（遗漏修复：stop 时释放 lease 让其他实例立即接管）
         if self._lease_store and self._held_leases:
             self._lease_store.release_all(self._held_leases)
             self._held_leases.clear()
@@ -1701,12 +1497,6 @@ class BotManager:
                       bot_type: str = "chat_bot",
                       name: str = "",
                       max_concurrent: int = 0) -> BotContext:
-        """运行时动态添加Bot。
-
-        lease 模式下只登记到 _eligible_bots（IDLE），由 sweep 决定是否连接（待优化 3）。
-        旧模式直接连接 WebSocket。
-        """
-        # 待优化 3：lease 模式下只登记不连接
         if self._lease_store:
             self._eligible_bots[app_id] = {
                 "bot_type": bot_type,
@@ -1738,13 +1528,8 @@ class BotManager:
         return ctx
 
     async def remove_bot(self, app_id: str, reason: str = ""):
-        """运行时动态移除Bot。lease 模式下同时释放 lease（待优化 3）。
-
-        reason：重连账本归因（lease=宽限期/优雅让渡；shutdown=停止；其余 ws_transport）。
-        """
         self._handoff_apps.discard(app_id)
         ctx = self._bots.pop(app_id, None)
-        # lease 模式下释放 lease
         if self._lease_store:
             token = self._held_leases.pop(app_id, "")
             if token:
@@ -1763,27 +1548,11 @@ class BotManager:
         log.info(f"BotManager: removed bot {ctx.name}")
 
     async def load_from_db(self):
-        """从 DB 加载所有 Bot 配置。
-
-        lease 模式（BOT_LEASE_DISABLED=false）：
-          - 只登记 bot 配置到 _eligible_bots（state=IDLE），不连接 WebSocket
-          - 连接由 lease_sweep_loop 决定——抢到 lease 的才连
-
-        旧模式（BOT_LEASE_DISABLED=true 或 lease_store=None）：
-          - 无条件 add_bot 连接 WebSocket（和原有行为一致）
-
-        - chat_bot：以用户级 chat_agent_session（repo_key='' 的配置行）为准，
-          每个用户配置的 im_app_id 都启动一个 bot（按 app_id 去重）；
-          global_im_bot_config 的 chat_bot 登记作为兜底来源。
-        - vod_bot：从 devops_agent_session（repo 维度）取 secret，
-          以 global_im_bot_config 登记为准。
-        - load_eligible_bots 时确保所有 bot 登记到 global_im_bot_config（遗漏修复 4）
-        """
-
-        bots: dict[str, str] = {}  # app_id -> bot_type（先去重）
-        secrets: dict[str, str] = {}  # app_id -> secret
-
         # 1) chat_bot：用户级配置优先
+
+        bots: dict[str, str] = {}
+        secrets: dict[str, str] = {}
+
         with db_lock:
             c = db.cursor()
             try:
@@ -1810,8 +1579,8 @@ class BotManager:
                 continue
             if bot_type == "chat_bot":
                 if bot_app_id in bots:
-                    continue  # 用户级已加载
                 # 兜底：从用户级配置补 secret
+                    continue
                 with db_lock:
                     c2 = db.cursor()
                     c2.execute("SELECT im_app_secret FROM chat_agent_session WHERE im_app_id=? AND im_app_secret!='' AND (repo_key='' OR repo_key IS NULL) LIMIT 1", (bot_app_id,))
@@ -1820,7 +1589,6 @@ class BotManager:
                     bots[bot_app_id] = "chat_bot"
                     secrets[bot_app_id] = srow[0]
             else:
-                # vod_bot：从 devops_agent_session（repo 维度）取 secret
                 with db_lock:
                     c2 = db.cursor()
                     c2.execute("SELECT im_app_secret FROM devops_agent_session WHERE im_app_id=? AND im_app_secret!='' LIMIT 1", (bot_app_id,))
@@ -1829,7 +1597,6 @@ class BotManager:
                     bots[bot_app_id] = bot_type
                     secrets[bot_app_id] = srow[0]
 
-        # 遗漏修复 4：确保所有 bot 登记到 global_im_bot_config
         for bot_app_id, bot_type in bots.items():
             with db_lock:
                 c = db.cursor()
@@ -1841,9 +1608,8 @@ class BotManager:
                     )
                     db.commit()
 
-        # lease 模式：只登记不连接
         if self._lease_store:
-            self._eligible_bots.clear()  # 清旧配置（已删的 bot 不再保留）
+            self._eligible_bots.clear()
             for bot_app_id, bot_type in bots.items():
                 self._eligible_bots[bot_app_id] = {
                     "bot_type": bot_type,
@@ -1852,7 +1618,6 @@ class BotManager:
             log.info(f"BotManager: loaded {len(self._eligible_bots)} eligible bot(s) (lease mode, IDLE)")
             return
 
-        # 旧模式：无条件连接
         added = 0
         for bot_app_id, bot_type in bots.items():
             if bot_app_id in self._bots:
@@ -1865,16 +1630,9 @@ class BotManager:
         log.info(f"BotManager: loaded {added} bot(s) from DB, total={len(self._bots)}")
 
     async def lease_sweep_loop(self):
-        """lease 扫描循环——每 SWEEP_INTERVAL 秒（cluster-im-lease-stability-design.md §2）：
-
-        0. 实例心跳上报 + 一致性哈希环（均匀 + 粘性归属）
-        1. 游标分页查可抢 bot → 仅归属实例 try_acquire（含 owner 存活保护）→ 连接
-        2. 批量续约（失败连续达阈值才进宽限期；宽限期到才断开）
-        3. 环迁移 → 优雅让渡（不再续约，随 lease 过期释放）
-        """
         if not self._lease_store:
             return
-        lease_store = self._lease_store  # 本地引用避免 Pyright None 检查
+        lease_store = self._lease_store
         import time as _time
         import socket as _socket
         from src.kernel.config import (
@@ -1886,7 +1644,6 @@ class BotManager:
         sweep_count = 0
         while True:
             try:
-                # 问题 M：lease 字段不存在时退回旧模式（无条件连接所有 bot）
                 if lease_store._disabled:
                     log.warning("[lease] lease disabled (migration may have failed), falling back to legacy mode")
                     self._lease_store = None
@@ -1902,7 +1659,6 @@ class BotManager:
                 actives = lease_store.list_active_instances(IM_INSTANCE_TIMEOUT) if IM_LEASE_STICKY else []
                 ring = _im_ring(actives, IM_HASH_VNODES) if actives else []
 
-                # 1. 游标分页查询可抢的 bot → 归属过滤 → try_acquire
                 cursor = ""
                 while True:
                     candidates = lease_store.list_expired_or_unheld(cursor=cursor, limit=500)
@@ -1913,12 +1669,12 @@ class BotManager:
                         if app_id not in self._eligible_bots:
                             continue
                         if app_id in self._bots:
-                            continue  # 已经在连
                         # 空环（心跳表缺失/心跳失败）→ 退化为旧"先到先得"，避免 IM 整体不连
+                            continue
                         if IM_LEASE_STICKY and ring and _im_owner(ring, app_id) != self._instance_id:
-                            continue  # 非归属实例不抢（均匀 + 粘性）
+                            continue
                         if self._acquire_cooldown.get(app_id, 0.0) > _time.monotonic():
-                            continue  # 上一轮连接失败冷却期
+                            continue
                         token = lease_store.try_acquire(app_id,
                                                         steal_after=IM_STEAL_AFTER,
                                                         instance_timeout=IM_INSTANCE_TIMEOUT)
@@ -1932,7 +1688,7 @@ class BotManager:
                                     bot_type=eligible["bot_type"],
                                     max_concurrent=self._max_concurrent,
                                 )
-                                ctx._lease_token = token  # 问题 A：供重连后检查
+                                ctx._lease_token = token
                                 self._bots[app_id] = ctx
                                 if self._on_message and self._api:
                                     ctx._task = asyncio.create_task(
@@ -1961,7 +1717,6 @@ class BotManager:
                         else:
                             self._handoff_apps.discard(app_id)
 
-                # 2. 批量续约（每 RENEW_INTERVAL 秒续约一次；跳过让渡中的 bot）
                 _renew_div = max(1, BOT_LEASE_RENEW_INTERVAL // BOT_LEASE_SWEEP_INTERVAL)
                 if self._held_leases and sweep_count % _renew_div == 0:
                     to_renew = {a: t for a, t in self._held_leases.items() if a not in self._handoff_apps}
@@ -2014,7 +1769,6 @@ class BotManager:
                         except Exception as e:
                             log.warning(f"[lease] handoff check {app_id} error: {e}")
 
-                # 2b. 每次 sweep 检查宽限期到期 → 断开（reason=lease）
                 if self._grace_deadlines:
                     now = _time.time()
                     expired_grace = [aid for aid, dl in self._grace_deadlines.items() if now >= dl]
@@ -2040,15 +1794,13 @@ class BotManager:
                         if app_id in self._bots:
                             await self.remove_bot(app_id, reason="lease")
 
-                # 4. 定期重新加载 bot 配置（问题 B：每 5 分钟重新加载）
-                if sweep_count % (300 // BOT_LEASE_SWEEP_INTERVAL) == 0:  # 约 5 分钟
+                if sweep_count % (300 // BOT_LEASE_SWEEP_INTERVAL) == 0:
                     try:
                         await self.load_from_db()
                     except Exception as e:
                         log.warning(f"[lease] reload eligible bots failed: {e}")
 
             except Exception as e:
-                # 问题 O：异常不杀死循环
                 log.error(f"[lease] sweep error: {e}")
             await asyncio.sleep(BOT_LEASE_SWEEP_INTERVAL)
 
@@ -2059,17 +1811,14 @@ class BotManager:
         return dict(self._bots)
 
     def health_check(self) -> dict:
-        """统一健康检查 + lease 状态（问题 N）。"""
         total = len(self._bots)
         connected = sum(1 for b in self._bots.values() if b.is_connected)
         total_received = sum(b.metrics.messages_received for b in self._bots.values())
         total_sent = sum(b.metrics.messages_sent for b in self._bots.values())
         total_failed = sum(b.metrics.messages_failed for b in self._bots.values())
-        # lease 状态（问题 N）
         lease_status = {}
         if self._lease_store and self._bots:
             lease_status = self._lease_store.get_lease_status(list(self._bots.keys()))
-        # 重连账本（cluster-im-lease-stability-design.md §2.5）：各 bot 断开归因聚合
         flap = {"lease": 0, "ws_transport": 0, "shutdown": 0}
         total_recon = 0
         for b in self._bots.values():
@@ -2089,7 +1838,7 @@ class BotManager:
             "lease": lease_status,
         }
 
-from src.domains.runtime.im.seen_store import (  # Issue: 旧 IM 下线 M1 —— 原模块内实现迁到中立模块
+from src.domains.runtime.im.seen_store import (
     _SEEN_MSG_MAX_LOAD, _SEEN_MSG_TTL, _cleanup_seen_msg_ids, _load_seen_msg_ids, _persist_seen_msg_id,
 )
 

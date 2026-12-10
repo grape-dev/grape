@@ -569,6 +569,10 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
     # Issue #5246：PR 订阅伪卡片读回载体审核点态（review_status/references）。
     from src.api.pipeline_status import derive_review_status as _derive_review_status
     _review_map = _pr_card_review_map(_review_rows)
+    # Issue #6441：触发人昵称按 actor 集合一次批量查（与 _query_tasks 同口径）；
+    # 无账号/无昵称为空串，前端回退账号名。详情路径经 _attach_person_nicknames 已有同源昵称。
+    from src.domains.runtime.issues_center import _nicknames_by_usernames
+    _actor_nick_map = _nicknames_by_usernames([ev["actor"] for ev in _pr_map.values()])
     for pr_num, ev in _pr_map.items():
         _status = ev["status"]
         # 映射到需求中心状态
@@ -614,6 +618,7 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
             "events_count": _pr_counts.get(str(pr_num), 0),
             "latest_event": {"seq": ev["seq"], "status": ev["status"], "title": ev["title"], "created_at": ev["created_at"]},
             "assignee": ev["actor"],
+            "assignee_nickname": _actor_nick_map.get((ev["actor"] or "").strip().lower(), ""),
             "review_point": {
                 "status": "pending_review" if _in_place else "",
                 "references": (_rev.get("references") or "") if _in_place else "",
@@ -689,7 +694,8 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
         with runtime_read(_rt_db) as c:
             c.execute(
                 f"SELECT id, issue_number, stage, owner_agent, assignee, a2a_seq, scene_id, "
-                f"parent_issue_id, is_subtask_mode, scene_user_id, allow_scene_override, org_id "
+                f"parent_issue_id, is_subtask_mode, scene_user_id, allow_scene_override, org_id, "
+                f"created_by "
                 f"FROM issue WHERE repo_key IN ({placeholders}){_num_clause} "
                 f"ORDER BY {_order_sql}",
                 repo_keys + _num_params + _order_params)
@@ -704,6 +710,7 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
                     "is_subtask_mode": r[8] or 0, "scene_user_id": r[9] or 0,
                     "allow_scene_override": r[10] or 0,
                     "org_id": str(r[11] or ""),
+                    "created_by": r[12] or "",
                 }
     except Exception as e:
         log.warning(f"issues: load issue table failed: {e}")
@@ -1114,6 +1121,19 @@ def _issue_title_map(repo_keys: list[str], numbers: list[str] | None = None) -> 
                 break
     return out
 
+def _attach_person_nicknames(out: dict) -> None:
+    """给 creator/assignee 补 nickname 字段（一次批量查账号表）。
+
+    无账号/无昵称均写空串，前端回退账号名；账号表读失败也不阻断详情（展示增强）。
+    """
+    from src.domains.runtime.issues_center import _nicknames_by_usernames
+    creator = out.get("creator") or ""
+    assignee = out.get("assignee") or ""
+    nick_map = _nicknames_by_usernames([creator, assignee])
+    out["creator_nickname"] = nick_map.get(creator.strip().lower(), "")
+    out["assignee_nickname"] = nick_map.get(assignee.strip().lower(), "")
+
+
 def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_map: dict,
                     group_map: dict, title_map: dict) -> dict:
     """聚合单个 Issue 展示对象（列表条目）。"""
@@ -1168,6 +1188,7 @@ def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_m
         "owner_agent": stage.get("owner_agent") or "vod",
         "scene_id": stage.get("scene_id", ""),
         "assignee": stage.get("assignee", ""),
+        "creator": stage.get("created_by", ""),
         "is_subtask_mode": stage.get("is_subtask_mode") or 0,
         "parent_issue_id": stage.get("parent_issue_id", ""),
         "events_count": len(events),
@@ -4797,6 +4818,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "review_point": {"status": "", "references": ""},
         }
         _attach_detail_readout(_fb_out, _fb_pipeline, _fb_latest)
+        _attach_person_nicknames(_fb_out)
         # QA round-16 Optional-1：VCS 兜底出口在聚合读失败持续时带 events_read_error
         # ——0 条事件与「读失败」可区分（docs 11-issues.md 契约同源）。
         if _fb_read_error:
@@ -4847,6 +4869,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
     base.update(_issue_sync_fields(
         owner, repo, repo_keys, num,
         known_exists=bool(_resolved.get("synced"))))
+    _attach_person_nicknames(base)
     # Issue #5246：PR 订阅伪 id 详情——标注 PR 卡形态 + 用 PR 事件标题兜底。
     _pr_info = _parse_pr_pseudo_issue_id(number)
     if _pr_info is not None:

@@ -1,20 +1,9 @@
-"""GitCode provider 中性翻译（git-repo-provider-neutral-interface-design.md §4.2/4.2.2）。"""
 
 from . import base
 
 API_BASE = "https://gitcode.com/api/v5"
 
 def request(method, url, token, body=None):
-    """GitCode 原生调用：写接口（POST/PATCH/PUT）body 用 x-www-form-urlencoded。
-
-    实测实锤（2026-11-11 部署验证）：上游写接口对 JSON body 的解析不一致——
-    issue 创建容忍 JSON，但 labels 创建 400 "Required request parameter 'name'
-    is not present"（Spring 形态，只认 form/query 参数）。与 api_client
-    _request 的 form=True 既有口径对齐（JSON 会 400 "body不能为空"）。
-    GET 无 body 不受影响。出网口走 mgmt 域 public 契约（gitcode_req / gitcode_req_form），
-    public 转发体在调用时按属性取 `repo_manager._req` / `._requests`，故测试
-    monkeypatch `src.domains.mgmt.user.repo_manager._req` 仍能拦到（from-import 旧引用
-    会让 patch 失效、真 HTTP 出网——实测教训）。"""
     from src.domains.mgmt.public import gitcode_req, gitcode_req_form
     # form 必需端点（实测 400 实锤）：labels 创建对 JSON body 报
     # "Required request parameter 'name' is not present"（Spring form/query 形态）。
@@ -57,8 +46,6 @@ _RULES = {
     ("issues", "update"): {
         "labels": "labels",
         "assignee": "assignee",
-        # Issue #640: 上游 PATCH /repos/{owner}/issues/{number} 里程碑参数名为 milestone（int），
-        # 不存在 milestone_id —— 同名直传会被静默忽略（200 假成功）
         "milestone_id": "milestone",
         "state": {"native": "state", "values": _UPDATE_STATE},
         "body": "body",
@@ -70,8 +57,6 @@ _RULES = {
         "body": "body",
         "related_issue_nums": {"native": "inner_issue_nums", "transform": _gc_related},
         "auto_close_issues": "close_related_issue",
-        # 中性名与 GitCode 原生名一致（apply_rules 无规则时会原样透传），此处显式
-        # 声明仅为语义可读：后来人不必翻文档确认「这个字段到底支不支持」。
         "prune_source_branch": "prune_source_branch",
     },
 }
@@ -138,7 +123,6 @@ ISSUE_BODY_REPO_BARE = True
 #   /pulls/comments/{hex} 解析成数字 note_id（#623 解析器复用）。
 PR_COMMENT_ID_HEX = True
 
-# 托管全流程（bot 合作者 + webhook 建/删/探 + 库回写）已实装：
 HOSTING_FULL_FLOW = True
 
 # git 传输取仓 token 走存量四级 fallback（agent session → 仓库 bot → 全局 bot → 用户），
@@ -155,17 +139,12 @@ PR_WEB_PATH = "merge_requests"
 
 
 def repo_segment(owner: str, repo: str) -> str:
-    """资源根片段（github 方言）：repos/{owner}/{repo}（URL 段编码）。"""
     import urllib.parse
     return (f"repos/{urllib.parse.quote(owner, safe='')}/"
             f"{urllib.parse.quote(repo, safe='')}")
 
 
-# ── 通道能力位（Issue #3632 后继：checks/status 通道不再按平台名分派）──
-# GitCode 无原生 check-runs，由 Actions v8 适配器映射成 check-run 语义。
 CHECK_RUNS_VIA_ACTIONS = True
-# 原生 combined status（Gitea 血统 v5 路径），ref 需先解析成 commit sha。
 STATUS_NATIVE = True
 STATUS_RESOLVE_SHA = True
-# PR↔Issue 关联有原生存储（issues 字段 / PATCH inner_issue_nums），支持解除。
 PR_ISSUE_LINK_NATIVE = True
