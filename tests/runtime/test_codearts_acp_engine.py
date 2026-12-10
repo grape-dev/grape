@@ -287,6 +287,67 @@ class TestStreamExecuteFakeEngine:
         assert done["text"] == "chunk-1 chunk-2"
         assert done["errors"] == []
 
+    def test_thinking_only_turn_falls_back_to_thinking_text(self, fake_cli, tmp_path):
+        """issue #5474 回归：整轮只有 agent_thought_chunk、零个
+        agent_message_chunk 时（glm 推理档实测形态，2026-12-08 grape-8070
+        任务 t_8dffe285e9a4：thinking 140 条 / text 0 条），done.text 不得
+        为空——用思考通道聚合文本兜底，而不是让上游落
+        「本轮未生成答复（引擎返回了空结果）」。"""
+        with open(fake_cli, encoding="utf-8") as f:
+            body = f.read()
+        # 假引擎默认先流两段 agent_message_chunk；把它们整体改写成
+        # agent_thought_chunk（思考通道独走，正文通道零输出）
+        body = body.replace('"agent_message_chunk"', '"agent_thought_chunk"')
+        body = body.replace('"chunk-1 "', '"think-1 "').replace(
+            '"chunk-2"', '"think-2"')
+        with open(fake_cli, "w", encoding="utf-8") as f:
+            f.write(body)
+        events = self._collect(
+            CodeArtsACPBackend().stream_execute(
+                prompt="hi", cwd=str(tmp_path), max_exec_seconds=30))
+        done = [d for t, d in events if t == "done"][0]
+        assert done["exit_code"] == 0
+        assert done["stop_reason"] == "end_turn"
+        # 兜底命中：思考 chunk 按序拼接作为 done.text，固定英文 "thinking:" 标签
+        # （2026-12-08 用户裁定：不做 i18n，轮末一次性展示带标签区分）
+        assert done["text"] == f"thinking:{os.linesep}{os.linesep}think-1 think-2"
+        assert done["errors"] == []
+        # 事件流侧 thinking 事件照常转发（兜底不吞事件流）
+        thinking_events = [d for t, d in events if t == "thinking"]
+        assert thinking_events == ["think-1 ", "think-2"]
+        # 正文通道确实零输出（不是把 thinking 误标成 text）
+        assert not [d for t, d in events if t == "text"]
+
+    def test_mixed_text_and_thinking_prefers_text(self, fake_cli, tmp_path):
+        """正文非空时不走思考兜底——兜底只在空轮生效，正常轮次
+        done.text 必须是纯正文通道聚合（thinking 混入会污染 result_text）。"""
+        with open(fake_cli, encoding="utf-8") as f:
+            body = f.read()
+        # 复制一段 message chunk 模板，改成 agent_thought_chunk，插到
+        # 两段正文 chunk 之间（混合形态：think-x 先流，随后正文 chunk-2）
+        # 注意：body 是 _FAKE_ACP_ENGINE.format() 落盘后的文本——{{ 已渲染成
+        # 单个 {，换行是真换行；模板必须用渲染后形态才能 replace 命中。
+        _tmpl = ('        send({"jsonrpc": "2.0", "method": "session/update", '
+                 '"params": {"update": {\n'
+                 '            "sessionUpdate": "agent_message_chunk",\n'
+                 '            "content": {"type": "text", "text": "chunk-1 "},\n'
+                 '        }}})\n')
+        _thought = _tmpl.replace("agent_message_chunk", "agent_thought_chunk").replace(
+            "chunk-1 ", "think-x")
+        body = body.replace(_tmpl, _tmpl + _thought)
+        with open(fake_cli, "w", encoding="utf-8") as f:
+            f.write(body)
+        events = self._collect(
+            CodeArtsACPBackend().stream_execute(
+                prompt="hi", cwd=str(tmp_path), max_exec_seconds=30))
+        done = [d for t, d in events if t == "done"][0]
+        assert done["exit_code"] == 0
+        # 正文非空 → 不兜底，done.text 只含正文通道内容
+        assert done["text"] == "chunk-1 chunk-2"
+        assert "think-x" not in done["text"]
+        # 思考事件照常转发到事件流（兜底不吞事件流，也不吞思考转发）
+        assert [d for t, d in events if t == "thinking"] == ["think-x"]
+
     def test_missing_cli_fails_with_named_error(self, tmp_path, monkeypatch):
         # Issue #471-C2：find_cli 现有 codearts 安装位兜底——本机恰好装有
         # 内部版 runtime 包时真身会被命中。隔离 HOME 才构造得出"CLI 不存在"。

@@ -2,11 +2,12 @@
 
 覆盖（对应 Spec 验收标准）：
 ① failure_info.py cause 三函数：build_term_cause_text 构造 / parse_term_cause 解析 /
-   infer_term_cause 推断（负数 exit 无线索 → sandbox_evict 兜底）；
+   infer_term_cause 推断（负数 exit 无线索 → unknown_termination 兜底，Issue #5432）；
 ② failure_info_for_exit 带 cause 细化 phase/error_type/message；无 cause 标签时保持
    #3433 既有行为（terminated / ProcessKilled）；
 ③ agent.py worker 侧终止点登记（record/take/上报前缀构造）；
-④ done(exit<0) 三路径 cause 可区分：user_cancel / task_timeout / sandbox_evict。
+④ done(exit<0) 三路径 cause 可区分：user_cancel / task_timeout / unknown_termination
+   （sandbox_evict 只在有平台驱逐证据时出现）。
 """
 import os
 import sys
@@ -59,11 +60,11 @@ class TestTermCauseHelpers:
         from src.domains.runtime.agents.failure_info import infer_term_cause
         assert infer_term_cause(-15, "SIGTERM(cause=user_cancel) exit_code=-15") == "user_cancel"
 
-    def test_infer_term_cause_negative_exit_defaults_sandbox_evict(self):
+    def test_infer_term_cause_negative_exit_defaults_unknown_termination(self):
         from src.domains.runtime.agents.failure_info import infer_term_cause
-        # worker 未登记 + 文本无线索 → 沙箱/宿主驱逐口径（Spec 兜底）
-        assert infer_term_cause(-15, "") == "sandbox_evict"
-        assert infer_term_cause(-9, "engine exit_code=-9, errors: ") == "sandbox_evict"
+        # Issue #5432：worker 未登记 + 文本无线索 → 不再断言沙箱驱逐，落 unknown_termination
+        assert infer_term_cause(-15, "") == "unknown_termination"
+        assert infer_term_cause(-9, "engine exit_code=-9, errors: ") == "unknown_termination"
 
     def test_infer_term_cause_timeout_and_shutdown_hints(self):
         from src.domains.runtime.agents.failure_info import infer_term_cause
@@ -196,17 +197,17 @@ class TestDoneReportCausePrefix:
         prefix = ag.task_term_cause_report_prefix("t_c2", -15, "", [])
         assert "cause=task_timeout" in prefix
 
-    def test_unregistered_negative_exit_defaults_sandbox_evict(self):
+    def test_unregistered_negative_exit_defaults_unknown_termination(self):
         from src.domains.runtime.engine import agent as ag
         prefix = ag.task_term_cause_report_prefix("t_c3", -15, "", [])
-        assert "cause=sandbox_evict" in prefix
+        assert "cause=unknown_termination" in prefix
         assert "SIGTERM" in prefix
 
     def test_sigkill_signal_name(self):
         from src.domains.runtime.engine import agent as ag
         prefix = ag.task_term_cause_report_prefix("t_c4", -9, "", [])
         assert "SIGKILL" in prefix
-        assert "cause=sandbox_evict" in prefix
+        assert "cause=unknown_termination" in prefix
 
     def test_positive_exit_no_prefix(self):
         from src.domains.runtime.engine import agent as ag
@@ -230,7 +231,7 @@ class TestDoneReportCausePrefix:
         from src.domains.runtime.engine import agent as ag
         prefix = ag.task_term_cause_report_prefix("t_c9", -15, "",
                                                   ["engine stack overflow"])
-        assert "cause=sandbox_evict" in prefix
+        assert "cause=unknown_termination" in prefix
         assert "engine stack overflow" in prefix
 
     def test_apply_prefix_joins_with_pipe(self):
@@ -245,7 +246,7 @@ class TestDoneReportCausePrefix:
     def test_apply_prefix_to_empty_text_yields_cause_only(self):
         from src.domains.runtime.engine import agent as ag
         _out = ag.apply_term_cause_to_report("t_cb", -15, "", ["e1", "e2"])
-        assert "cause=sandbox_evict" in _out
+        assert "cause=unknown_termination" in _out
         assert "e1" in _out and "e2" in _out
 
     def test_apply_prefix_positive_exit_unchanged(self):

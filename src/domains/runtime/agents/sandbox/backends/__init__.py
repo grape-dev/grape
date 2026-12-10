@@ -17,7 +17,7 @@ log = logging.getLogger("sandbox-backends")
 
 
 @functools.lru_cache(maxsize=1)
-def _build_registries() -> tuple[dict, dict, dict]:
+def _build_registries() -> tuple[dict, dict, dict, dict]:
     """扫描 backends/ 目录，自动发现所有 Provider + Adapter。
 
     约定：每个 backend 模块导出 PROVIDER（class）和 ADAPTER（实例）。
@@ -28,6 +28,11 @@ def _build_registries() -> tuple[dict, dict, dict]:
     cloud_registry: dict[str, type] = {}
     local_registry: dict[str, type] = {}
     adapter_registry: dict[str, object] = {}
+    # 全量 adapter 注册表（不受 GRAPESANDBOX_DISABLED_PLATFORMS 过滤）。
+    # Issue #5398 F7 单源：降级判据（cloud_worker._provider_materializes_repo）按
+    # 「任务实际路由到的平台」读能力声明——本机默认下架（如 devbox）不改变该平台
+    # 物化仓库的事实，故取 adapter 必须绕过过滤；单源收口在注册表内部，勿再各自 importlib。
+    full_adapter_registry: dict[str, object] = {}
 
     for mod_info in pkgutil.iter_modules(__path__):
         if mod_info.name.startswith("_") or mod_info.name == "api":
@@ -55,6 +60,7 @@ def _build_registries() -> tuple[dict, dict, dict]:
         else:
             local_registry[adapter.platform] = provider
         adapter_registry[adapter.platform] = adapter
+        full_adapter_registry[adapter.platform] = adapter
 
     # [平台开关 2026-11-10 用户裁定 → 12-02 翻转] DevBox 已正式上架：
     # 12-01 生产 E2E 全链验收 + 12-02 凭据表单平台差异化落地，"暂下架"默认值
@@ -73,7 +79,7 @@ def _build_registries() -> tuple[dict, dict, dict]:
                 cloud_registry.pop(_p, None)
                 adapter_registry.pop(_p, None)
 
-    return cloud_registry, local_registry, adapter_registry
+    return cloud_registry, local_registry, adapter_registry, full_adapter_registry
 
 
 def get_cloud_registry() -> dict[str, type]:
@@ -89,6 +95,16 @@ def get_local_registry() -> dict[str, type]:
 def get_adapter(platform: str):
     """返回指定平台的 adapter 实例，无则 None。"""
     return _build_registries()[2].get(platform)
+
+
+def get_adapter_unfiltered(platform: str):
+    """返回指定平台的 adapter 实例（不受 GRAPESANDBOX_DISABLED_PLATFORMS 过滤），无则 None。
+
+    Issue #5398 F7 单源：供「按任务实际路由平台读事实性能力声明」的判定使用
+    （如 cloud_worker._provider_materializes_repo 的 materializes_repo 读取）——
+    本机下架开关只影响可选面，不改变平台物化仓库的事实。选路/列表仍用 get_adapter。
+    """
+    return _build_registries()[3].get(platform)
 
 
 def get_all_adapters() -> list:
@@ -122,7 +138,7 @@ def default_registry() -> Mapping[str, Callable]:
     所有平台一视同仁——bwrap/null 的"不接受 config"是它们的实现细节。
     factory 返回的 callable 接受全关键字参数。
     """
-    _, _, adapter_registry = _build_registries()
+    _, _, adapter_registry, _full = _build_registries()
     return {platform: functools.partial(adapter.build_provider)
             for platform, adapter in adapter_registry.items()}
 

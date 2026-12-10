@@ -104,6 +104,7 @@ EXPECTED_PUBLIC = {
     "external_api_audit_query": ("get", "/admin/sandbox/external-api-audit/{task_id}"),
     "runtime_cloud_sandbox_kill": ("delete", "/api/runtime/cloud-sandboxes/{sandbox_id}"),
     "runtime_cloud_sandboxes": ("get", "/api/runtime/cloud-sandboxes"),
+    "runtime_sandbox_lifecycle_events": ("get", "/api/runtime/sandbox-lifecycle-events"),
     "runtime_sandbox_engines": ("get", "/api/runtime/admin/sandbox/engines"),
     "sandbox_alerts_query": ("get", "/admin/sandbox/audit/{task_id}/alerts"),
     "sandbox_audit_query": ("get", "/admin/sandbox/audit/{task_id}"),

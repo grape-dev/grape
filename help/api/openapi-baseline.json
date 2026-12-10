@@ -10825,6 +10825,69 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/settings/runtime-credentials/{cid}/repos": {
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Update credential repo bindings",
+        "description": "Replaces the bound repository set of a repo-scoped credential. Owner-only, active-only, repo scope only.",
+        "operationId": "settings_runtime_credential_repo_bindings",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Cid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CredReposBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/settings/runtime-credentials/{cid}/revoke": {
       "post": {
         "tags": [
@@ -23629,6 +23692,96 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/runtime/sandbox-lifecycle-events": {
+      "get": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "List sandbox lifecycle events",
+        "description": "Lists provider lifecycle events (created/evicted/oom_killed/host_shutdown) by sandbox_id or task_id, with sandbox_id→task_id reverse lookup.",
+        "operationId": "runtime_sandbox_lifecycle_events",
+        "parameters": [
+          {
+            "name": "sandbox_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sandbox Id"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Event Type"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/runtime/cloud-sandboxes/{sandbox_id}": {
       "delete": {
         "tags": [
@@ -34189,6 +34342,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34203,6 +34357,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34217,6 +34372,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34236,6 +34392,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34280,6 +34437,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34330,6 +34488,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34344,6 +34503,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34404,6 +34564,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34485,6 +34646,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34499,6 +34661,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34874,6 +35037,14 @@
             "title": "Run Token",
             "default": ""
           },
+          "task_errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Task Errors",
+            "default": []
+          },
           "write_denied": {
             "type": "boolean",
             "title": "Write Denied",
@@ -34914,6 +35085,14 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "task_errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Task Errors",
+            "default": []
           },
           "write_denied": {
             "type": "boolean",
@@ -35711,6 +35890,20 @@
         ],
         "title": "CreateUserBody"
       },
+      "CredReposBody": {
+        "properties": {
+          "repo_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Repo Keys",
+            "default": []
+          }
+        },
+        "type": "object",
+        "title": "CredReposBody"
+      },
       "CredScopeBody": {
         "properties": {
           "scope": {
@@ -35722,6 +35915,14 @@
             "type": "string",
             "title": "Repo Key",
             "default": ""
+          },
+          "repo_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Repo Keys",
+            "default": []
           }
         },
         "type": "object",
@@ -38578,6 +38779,14 @@
             "title": "Repo Key",
             "default": ""
           },
+          "repo_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Repo Keys",
+            "default": []
+          },
           "cred_type": {
             "type": "string",
             "title": "Cred Type",
@@ -38817,6 +39026,23 @@
           "error": {
             "type": "string",
             "title": "Error",
+            "default": ""
+          },
+          "event_type": {
+            "type": "string",
+            "title": "Event Type",
+            "default": ""
+          },
+          "event_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Event Seq",
             "default": ""
           }
         },
@@ -39404,6 +39630,24 @@
         },
         "type": "object",
         "title": "TaskSelfCompleteBody"
+      },
+      "TaskStartBody": {
+        "properties": {
+          "workspace_identity": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Identity"
+          }
+        },
+        "type": "object",
+        "title": "TaskStartBody"
       },
       "ToggleLoginWhitelistBody": {
         "properties": {
@@ -40905,7 +41149,10 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [],
+    "added": [
+      "/api/runtime/sandbox-lifecycle-events",
+      "/api/settings/runtime-credentials/{cid}/repos"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40985,7 +41232,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 442,
+  "x-endpoint-count": 444,
   "x-groups": [
     "a2a",
     "agents",
@@ -41026,8 +41273,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "e3f0ced2d",
-  "x-generated-at": "2026-12-09T11:26:22.861248+00:00",
-  "change_reason": "merge Issue #4430 git-credential one_shot contract truthfulness; retain #6331 credential cache",
-  "updated_at": "2026-12-09T11:26:22.862818+00:00"
+  "x-source-commit": "0bcb4d804",
+  "x-generated-at": "2026-12-10T01:32:49.323721+00:00",
+  "change_reason": "merge dev into batch2 integration branch: resync OpenAPI baseline",
+  "updated_at": "2026-12-10T01:32:49.325838+00:00"
 }

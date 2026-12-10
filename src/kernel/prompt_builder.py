@@ -1565,7 +1565,24 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`grape git-repo contents --ref <head sha> --path <path>` 或 "
                      "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>），"
                      "不要用必然失败的 `git show`；\n")
+        parts.append("  - `api_only`（云沙箱未物化仓库、无 worktree，Issue #5398）→ "
+                     "只能走 `grape git-repo contents --ref <head sha> --path <path>` 或 "
+                     "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>）"
+                     "只读取证，不得断言本地检出/门禁复跑；\n")
         parts.append("  - 任一形态都应在结论中注明只读降级。\n")
+    if agent_type == "qa":
+        # Issue #5398: 云沙箱无仓库 worktree，PR 订阅 QA 门禁不可复跑——先自举物化仓库，
+        # 失败再转只读降级。自举走 CLI 进程内换券，用户 git token 不入沙箱。
+        parts.append("- 若 env `GRAPE_DELIVERY_HEAD_CHECK=degraded`"
+                     "（`GRAPE_DELIVERY_ALTERNATIVE_KIND=api_only`，云沙箱未物化仓库 worktree）："
+                     "**先尝试自举物化仓库**——用 `grape git clone --depth 1 <repo>.git .`"
+                     "（repo 从 env `REPO_FULL_NAME` 取，CLI 进程内换券认证、无需 git token；"
+                     "浅克隆对象不足时先 `git fetch --depth 1 origin <head sha>` 或 fetch PR 源分支再检出）；"
+                     "自举成功并检出 env `GRAPE_REVIEW_HEAD_SHA` 后，**照常复跑门禁**"
+                     "（覆盖本降级分支），结论注明「降级后自愈复跑」并记录被审 head sha；\n")
+        parts.append("  - 以下降级分支仅当自举失败时生效，此时不再适用「会话 worktree 必须检出到该 head sha 并在"
+                     "该 head 上复跑门禁」的要求：本任务无仓库 worktree，不得要求「HEAD 检出 + 复跑 `scripts/run-checks.sh`」，"
+                     "改以只读 API 取证；结论中必须记录被审 head sha、未复跑门禁及原因。\n")
     # Issue #5514：派发（变基）卡片的目标 base sha 快照。下游 non_ff/conflict
     # 必须以该快照为基准；实时 tip 推进不得静默推翻已通过的结论。
     _payload_base = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}

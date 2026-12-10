@@ -9,6 +9,14 @@
 事件收尾入口（event_store.update_event_complete / update_event_status）在 status=failed
 且调用方未提供有效归因时按 result / exit_code 自动兜底，保证任何中断路径都有可读原因。
 成功（completed）与取消（cancelled）不写该字段，既有展示与归档结构不变。
+
+Issue #5281：``message`` 必须是真实错误证据（turn/stream 级 error 帧 > 引擎失败分类 >
+进程退出兜底），任务自述的进度叙述不再充当失败原因；来源写 ``error_source``，被剔除的
+进度叙述移入 ``progress`` 辅助字段。
+
+Issue #5281 复审 F1/F2：关键词清单只用于「排序 / 来源标注」，**绝不淘汰真实一手证据**
+——无关键词命中、也无结构化分类码的一手帧仍原样成为 ``message`` 并标 ``unclassified``；
+来源判定优先读结构化字段（``error_code`` / ``raw_type``），文案子串只作回退。
 """
 from __future__ import annotations
 
@@ -85,12 +93,14 @@ DEFAULT_ERROR_TYPE = "UnclassifiedFailure"
 DEFAULT_MESSAGE = "任务异常中断，未捕获到原始报错"
 
 # Issue #4448：信号终止原因标签体系（worker 终止点登记 → 上报文本 → 服务端落库全链路统一）。
-# sandbox_evict 是 exit<0 且无任何登记/线索时的兜底口径（沙箱/宿主驱逐是 worker
-# 唯一无法在终止前观测的场景）；engine_crash / daemon_shutdown 由文本线索或上游显式传递。
+# Issue #5432：exit<0 且无任何登记/线索时不再兜底冒充 ``sandbox_evict``（“驱逐”是断言，
+# 不是兜底）；无证据终止落 ``unknown_termination``，只有采集到平台侧生命周期事件
+# （evicted / oom_killed / host_shutdown）时才输出 ``sandbox_evict``。
 TERM_CAUSES = {
     "user_cancel": "用户取消",
     "task_timeout": "任务超时",
     "sandbox_evict": "沙箱/宿主驱逐",
+    "unknown_termination": "未归因终止",
     "engine_crash": "引擎崩溃",
     "daemon_shutdown": "守护进程退出",
     # Issue #6128：ACP 引擎通过 stopReason=error 自报的失败不是信号终止，
@@ -103,6 +113,7 @@ _CAUSE_PHASE_ERROR_TYPE = {
     "user_cancel": ("cancelled", "CancelledByUser"),
     "task_timeout": ("timeout", "TimeoutError"),
     "sandbox_evict": ("terminated", "SandboxEvicted"),
+    "unknown_termination": ("terminated", "UnknownTermination"),
     "engine_crash": ("execution", "EngineCrash"),
     "daemon_shutdown": ("terminated", "DaemonShutdown"),
     "self_reported_error": ("execution", "EngineReportedError"),
@@ -124,6 +135,68 @@ _WORKSPACE_HINTS = ("workspace baseline mismatch", "workspace_unavailable",
 # 退出码失败而丢失「不是本进程执行阶段崩溃」的语义。
 _GENERIC_UPSTREAM_HINTS = ("unexpected server error",)
 
+# ── Issue #5281：失败证据源优先级 ──────────────────────────────────────────
+# 收口只认「一手错误证据」：turn/stream 级 error 帧 > 引擎 parse_output 给出的
+# 失败分类（如 #4953 的 context_window_exceeded）> 通用进程退出信息。
+# 任务自述的进度叙述（result_text）绝不充当失败原因——它最多进 progress 辅助字段。
+ERROR_SOURCE_TURN_ERROR = "turn_error"
+ERROR_SOURCE_ENGINE_CLASSIFIED = "engine_classified"
+# 一手证据在场但既无结构化分类码、也无失败原因措辞：证据仍然可用（原样入 message），
+# 只是来源无法细分。复审 F1 禁止把它当成「无证据」淘汰掉。
+ERROR_SOURCE_UNCLASSIFIED = "unclassified"
+ERROR_SOURCE_PROCESS_EXIT = "process_exit"
+ERROR_SOURCES = (ERROR_SOURCE_TURN_ERROR, ERROR_SOURCE_ENGINE_CLASSIFIED,
+                 ERROR_SOURCE_UNCLASSIFIED, ERROR_SOURCE_PROCESS_EXIT)
+# 进度叙述辅助字段上限:与 MAX_MESSAGE 同值,理由同它——事件详情按同一量级回看发言。
+MAX_PROGRESS = _env_int("GRAPE_FAILURE_INFO_MAX_PROGRESS", 800)
+
+# 引擎侧失败分类标记（由 #4953 / PR #2525 的 parse_output 识别产出；本模块只消费，
+# 不实现超限识别与降级链）。⚠️ 复审 F1/F2：本清单只做「来源标注 / 排序」，不参与淘汰。
+_ENGINE_CLASSIFIED_HINTS = (
+    "context_window_exceeded",
+    "context window exceeded",
+    "exceeds the usable context window",
+    "prompt is too long",
+    "providererror",
+)
+
+# 结构化分类码（同一分类的机器可读形态）：error_code / raw_type 归一后逐值比对。
+# 复审 F2：结构化字段在场时**优先于**文案子串判定，避免文案漂移静默改变归因。
+_ENGINE_CLASSIFIED_CODES = frozenset({
+    "contextwindowexceeded",
+    "exceededcontextwindow",
+    "prompttoolong",
+    "providererror",
+})
+# 承载机器可读分类的字段名（按可信度排序：#4953 的 parse_output 两者择一产出）。
+_STRUCTURED_ERROR_KEYS = ("error_code", "raw_type")
+
+# errors 列表里「非引擎一手错误帧」的条目：本仓自造的退出/超时/遗言补采文案。
+# ⚠️ 复审 F1：它们只在 errors 组内**降到末位**（排序），不得因命中本清单而被整条丢弃
+# ——若它们是一手帧里唯一可读的失败陈述，仍须原样成为 message。
+_SYNTHETIC_ERROR_HINTS = (
+    "执行超时",
+    "进程被 sigterm 终止",
+    "jsonl ended without a terminal event",
+    "terminate failed",
+    " timed out",
+    "exited rc=",
+    "agent_logs tail",
+    "suspected oom",
+    "killed by sigkill (",
+    "engine reported no error details",
+)
+
+# 「这段文本像失败原因」判据：用于区分进度叙述与失败原因（无一手证据时的兜底判定）。
+# 只收强失败信号词——弱词（如「没有」、裸 "kill"）会把进度叙述误判成失败原因。
+_FAILURE_REASON_HINTS = (
+    "失败", "错误", "异常", "超时", "中断", "终止", "崩溃", "拒绝", "不存在",
+    "无法", "未完成", "不可用", "报错", "诊断",
+    "error", "failed", "failure", "exception", "traceback", "timeout",
+    "timed out", "killed", "sigterm", "sigkill", "terminated",
+    "refused", "denied", "missing", "not found", "unavailable", "cancelled",
+    "canceled", "abort", "crash",
+)
 # Issue #5380：工作区阶段异常（基线失配 / 无可校验基线）的归因口径。这些异常发生在
 # Agent 引擎启动前（agent_logs 0 行），却可能因 exit_code<0 被误判成进程被终止；
 # 归因入口统一识别该文本，恒归 WorkspaceSetupError + phase=workspace。
@@ -315,6 +388,178 @@ def _clip(value, limit: int) -> str:
     return text[: max(0, limit - 1)] + "…"
 
 
+def looks_like_failure_reason(text) -> bool:
+    """文本是否在陈述失败原因（而非任务自述的进度）。
+
+    收口兜底用它区分「失败原因文本」与「进度叙述」：后者不得被复制成失败原因。
+    """
+    lowered = str(text or "").strip().lower()
+    if not lowered:
+        return False
+    return any(hint in lowered for hint in _FAILURE_REASON_HINTS)
+
+
+def _error_entry_text(entry) -> str:
+    """errors / error_frames 条目归一为文本（dict 取 message/reason/error/detail）。
+
+    复审 F2：文本字段全空但带结构化分类码（``error_code`` / ``raw_type``）的条目不得
+    被当成空条目丢掉——用分类码本身充当证据文本（它是机器可读的一手陈述）。
+    """
+    if isinstance(entry, dict):
+        for key in ("message", "reason", "error", "detail"):
+            val = entry.get(key)
+            if val is not None and str(val).strip():
+                return str(val)
+        for key in _STRUCTURED_ERROR_KEYS:
+            val = entry.get(key)
+            if val is not None and str(val).strip():
+                return str(val)
+        return ""
+    return str(entry or "")
+
+
+def _normalize_code(value) -> str:
+    """分类码归一：小写并去掉分隔符，使 ``context_window_exceeded`` 与
+    ``CONTEXTWINDOWEXCEEDED`` / ``context-window-exceeded`` 等价。"""
+    return "".join(ch for ch in str(value or "").lower() if ch.isalnum())
+
+
+def _structured_error_source(entry) -> str:
+    """按结构化字段判定证据来源（复审 F2：结构化优先，文案回退）。"""
+    if not isinstance(entry, dict):
+        return ""
+    for key in _STRUCTURED_ERROR_KEYS:
+        code = _normalize_code(entry.get(key))
+        if code and code in _ENGINE_CLASSIFIED_CODES:
+            return ERROR_SOURCE_ENGINE_CLASSIFIED
+    return ""
+
+
+def _is_synthetic_error_text(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(hint in low for hint in _SYNTHETIC_ERROR_HINTS)
+
+
+def _entry_segments(entry):
+    """把一条条目拆成候选文本段（复合条目 ``engine exit_code=.., errors: A; B`` 拆段）。
+
+    复合条目拆段后若没有任何一段可用，仍回退为整条文本——不得整条丢弃（复审 F1）。
+    """
+    import re as _re
+    text = _error_entry_text(entry).strip()
+    if not text:
+        return []
+    if not _is_synthetic_error_text(text):
+        return [text]
+    segments = [s.strip() for s in _re.split(r"[;；]\s*", text)]
+    segments = [s for s in segments if s]
+    return segments or [text]
+
+
+def _first_hand_candidates(error_frames):
+    """一手错误帧候选：原样产出，**绝不做关键词淘汰**（复审 F1）。
+
+    ``error_frames`` 由引擎 JSONL 解析直接产出，按定义就是一手证据：不含任何关键词清单
+    词的帧（如 ``socket hang up`` / ``upstream returned 502 Bad Gateway``）同样必须
+    成为 message，来源标 ``unclassified``。
+    """
+    for entry in (error_frames or []):
+        for text in _entry_segments(entry):
+            yield text, entry
+
+
+def _error_list_candidates(errors):
+    """errors 列表候选（含本仓合成条目——只排序，不淘汰）。"""
+    for entry in (errors or []):
+        for text in _entry_segments(entry):
+            yield text, entry
+
+
+def _all_candidates(error_frames, errors):
+    """候选全集：一手帧在前、errors 在后，各自保持出现顺序。"""
+    yield from _first_hand_candidates(error_frames)
+    yield from _error_list_candidates(errors)
+
+
+def _error_source_for(text: str, entry=None) -> str:
+    """证据来源标注（只标注，不参与淘汰）。
+
+    判定顺序（复审 F2）：结构化分类码 > 引擎分类文案 > 失败原因措辞 > ``unclassified``。
+    永远不返回空串——空串曾是「证据被关键词淘汰」的入口（复审 F1）。
+    """
+    structured = _structured_error_source(entry)
+    if structured:
+        return structured
+    lowered = str(text or "").lower()
+    if any(hint in lowered for hint in _ENGINE_CLASSIFIED_HINTS):
+        return ERROR_SOURCE_ENGINE_CLASSIFIED
+    if looks_like_failure_reason(text):
+        return ERROR_SOURCE_TURN_ERROR
+    return ERROR_SOURCE_UNCLASSIFIED
+
+
+# 来源优先级（排序用）：引擎失败分类 > 失败原因措辞帧 > 无法细分的一手帧。
+_SOURCE_RANK = {
+    ERROR_SOURCE_ENGINE_CLASSIFIED: 0,
+    ERROR_SOURCE_TURN_ERROR: 1,
+    ERROR_SOURCE_UNCLASSIFIED: 2,
+}
+
+
+def select_failure_evidence(error_frames=None, errors=None) -> dict:
+    """按优先级挑第一条一手失败证据，返回 ``{"message", "error_source"}``。
+
+    排序依次为：非合成条目优先于本仓合成条目 > 来源优先级（engine_classified >
+    turn_error > unclassified）> 出现顺序（``error_frames`` 组整体优先于 ``errors`` 组）。
+    关键词清单只影响上述排序与 ``error_source`` 标注，**任何条目都不会仅因「不含关键词」
+    被丢弃**（复审 F1）；只要有任何候选，必返回原文作为 message。无候选才返回空 dict，
+    由调用方按进程退出信息兜底。
+    """
+    scored = []
+    for index, (text, entry) in enumerate(_all_candidates(error_frames, errors)):
+        source = _error_source_for(text, entry)
+        rank = (1 if _is_synthetic_error_text(text) else 0,
+                _SOURCE_RANK.get(source, len(_SOURCE_RANK)),
+                index)
+        scored.append((rank, text, source))
+    if not scored:
+        return {}
+    scored.sort(key=lambda item: item[0])
+    _, text, source = scored[0]
+    return {"message": text, "error_source": source}
+
+
+def process_exit_message(exit_code=None) -> str:
+    """无一手证据时的通用进程退出口径（明确标注「未捕获到错误帧」）。"""
+    if exit_code is None:
+        return "任务失败：未捕获到错误帧，任务自述仅为进度叙述（已移入 progress 字段）"
+    return (f"任务失败（exit_code={exit_code}）：未捕获到错误帧，"
+            f"任务自述仅为进度叙述（已移入 progress 字段）")
+
+
+def resolve_failure_message(*, error_frames=None, errors=None, result: str = "",
+                            exit_code=None) -> dict:
+    """失败原因的单一选择器：一手证据 > 失败原因文本 > 通用进程退出口径。
+
+    返回 ``{"message", "error_source", "progress"}``。进度叙述只在「不是失败原因」
+    的前提下被移入 ``progress``，绝不与 message 同源复用（复审 F4：本身在陈述失败原因
+    的 result 文本不得混入 ``progress``，否则该字段语义退化成「另一条失败原因」）。
+    """
+    evidence = select_failure_evidence(error_frames, errors)
+    text = str(result or "").strip()
+    if evidence:
+        message = evidence["message"]
+        progress = _clip(text, MAX_PROGRESS) if text and text != message \
+            and not looks_like_failure_reason(text) else ""
+        return {"message": message, "error_source": evidence["error_source"],
+                "progress": progress}
+    if text and looks_like_failure_reason(text):
+        return {"message": text, "error_source": ERROR_SOURCE_PROCESS_EXIT, "progress": ""}
+    return {"message": process_exit_message(exit_code),
+            "error_source": ERROR_SOURCE_PROCESS_EXIT,
+            "progress": _clip(text, MAX_PROGRESS)}
+
+
 _TRUE_TOKENS = {"true", "1", "yes", "y", "on"}
 _FALSE_TOKENS = {"false", "0", "no", "n", "off"}
 
@@ -484,6 +729,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
                        first_frame: str = "", error_code: str = "",
+                       error_source: str = "", progress: str = "",
                        upstream_error_type: str = "", cause: str = "",
                        failure_category: str = "", failure_layer: str = "",
                        request_id: str = "", failed_at: str = "",
@@ -493,7 +739,8 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        manual_redispatch_required: bool = False,
                        compensation_attempted: bool = False,
                        compensation_exhausted: bool = False,
-                       suggested_command: str = "") -> dict:
+                       suggested_command: str = "",
+                       sandbox_id=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -502,6 +749,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     Issue #4767：``error_code``（如 LLM_CRED_MISSING / ENV_ASSEMBLY_*）为可选
     机器可读码——仅非空时写入，既有消费方（无该字段的历史数据）不受影响。
 
+    Issue #5281：``error_source``（turn_error / engine_classified / process_exit）标记
+    失败原因的证据来源；``progress`` 存放任务自述的进度叙述（辅助字段，不与 message
+    同源）。两者仅非空时写入，历史数据与既有消费方结构不变。
     Issue #6045：仓库归档失败自动补齐 ``repo_archived`` 结构化字段（失败分类 /
     失败层 / request-id / 失败时间点 / 恢复指引），使任务结果可区分「仓库状态
     故障」与「代码交付失败」。
@@ -522,6 +772,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         "message": _message,
         "runtime": _clip(runtime, MAX_ACTOR),
         "agent": _clip(agent, MAX_ACTOR),
+        # Issue #5432：沙箱实例关联键，缺值显式 None（JSON null），
+        # 不使用 "n/a" 字符串（跨仓对账需区分「确实没有」与「字段未采」）。
+        "sandbox_id": (_clip(sandbox_id, MAX_ACTOR) if sandbox_id not in (None, "") else None),
     }
     if _module:
         info["module"] = _module
@@ -532,6 +785,12 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _ec = _clip(error_code, MAX_ERROR_TYPE)
     if _ec:
         info["error_code"] = _ec
+    _src = _clip(error_source, MAX_PHASE).lower()
+    if _src:
+        info["error_source"] = (_src if _src in ERROR_SOURCES else ERROR_SOURCE_PROCESS_EXIT)
+    _progress = _clip(progress, MAX_PROGRESS)
+    if _progress:
+        info["progress"] = _progress
     _upstream = _clip(upstream_error_type, MAX_ERROR_TYPE)
     if _upstream and _upstream != info["error_type"]:
         info["upstream_error_type"] = _upstream
@@ -598,8 +857,10 @@ def parse_failure_info(raw) -> dict:
     out = {}
     # Issue #4767：error_code（机器可读失败码）随结构化字段一并保留，
     # 供 events detail 的 failure_info 区分 LLM_CRED_MISSING / ENV_ASSEMBLY_*。
+    # Issue #5281：error_source / progress（证据来源与进度叙述）同样原样保留，
+    # 读侧不得丢弃，否则事件详情无法判定失败原因的证据强度。
     for key in ("error_type", "phase", "phase_label", "message", "runtime", "agent",
-                "error_code", "upstream_error_type", "cause",
+                "error_code", "error_source", "upstream_error_type", "cause",
                 # Issue #6045：仓库归档失败的结构化证据字段随失败原因一并保留。
                 "failure_category", "failure_layer", "request_id", "failed_at",
                 "recovery", "reason"):
@@ -607,6 +868,8 @@ def parse_failure_info(raw) -> dict:
         if val is not None and str(val).strip():
             out[key] = _clip(
                 val, MAX_MESSAGE if key in ("message", "cause", "recovery") else MAX_ACTOR)
+    if data.get("progress") is not None and str(data.get("progress")).strip():
+        out["progress"] = _clip(data.get("progress"), MAX_PROGRESS)
     if data.get("repo_state_fault") is not None:
         out["repo_state_fault"] = bool(data.get("repo_state_fault"))
     _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
@@ -626,6 +889,11 @@ def parse_failure_info(raw) -> dict:
             out["retryable"] = _retryable
     if "exit_code" in data and data.get("exit_code") is not None:
         out["exit_code"] = data.get("exit_code")
+    # Issue #5432：sandbox_id 显式 null 也要保留（缺值与字段缺失语义不同）。
+    if "sandbox_id" in data:
+        _sid = data.get("sandbox_id")
+        out["sandbox_id"] = (_clip(_sid, MAX_ACTOR)
+                             if _sid not in (None, "") else None)
     # Issue #4902：终态三元组（finish_reason/terminal/stalled）随失败归因落库，
     # 读取侧必须原样保留，否则会被 parse 丢成「无终态语义」。
     if data.get("finish_reason"):
@@ -651,16 +919,28 @@ def parse_failure_info(raw) -> dict:
 
 
 def finalize_failure_info(raw, *, result: str = "", exit_code=None,
-                          agent: str = "", runtime: str = "") -> dict:
+                          agent: str = "", runtime: str = "",
+                          errors=None, error_frames=None) -> dict:
     """补齐调用方未提供的字段，保证返回的失败原因非空可读。
 
-    - message 缺失 → 回退事件 result；再缺失 → 通用中断文案；
+    - message 缺失 → 按证据优先级取一手错误（error_frames / errors），无证据时
+      只接受「像失败原因」的 result，进度叙述移入 progress（Issue #5281）；
     - phase 缺失 → 按 exit_code 与 message 推断；
     - error_type 缺失 → 按 phase 推断；
     - runtime / agent 缺失 → 用事件行里的值回填。
     """
     info = parse_failure_info(raw)
-    message = info.get("message") or _clip(result, MAX_MESSAGE)
+    resolved = {}
+    if info.get("message"):
+        message = info["message"]
+        error_source = info.get("error_source", "")
+        progress = info.get("progress", "")
+    else:
+        resolved = resolve_failure_message(
+            error_frames=error_frames, errors=errors, result=result, exit_code=exit_code)
+        message = resolved["message"]
+        error_source = info.get("error_source") or resolved["error_source"]
+        progress = info.get("progress") or resolved.get("progress", "")
     cause_label = parse_term_cause(info.get("cause", "")) or parse_term_cause(message)
     resolved_exit_code = info.get("exit_code", exit_code)
     phase, error_type, upstream, cause = _resolve_attribution(
@@ -682,6 +962,8 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         port=info.get("port", ""),
         first_frame=info.get("first_frame", ""),
         error_code=info.get("error_code", ""),
+        error_source=error_source,
+        progress=progress,
         upstream_error_type=upstream,
         cause=cause,
         failure_category=info.get("failure_category", ""),
@@ -698,6 +980,7 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         compensation_attempted=bool(info.get("compensation_attempted")),
         compensation_exhausted=bool(info.get("compensation_exhausted")),
         suggested_command=info.get("suggested_command", ""),
+        sandbox_id=info.get("sandbox_id"),
     )
 
 
@@ -737,13 +1020,17 @@ def signal_name_for_exit(exit_code) -> str:
         return ""
 
 
-def build_term_cause_text(cause: str, exit_code) -> str:
+def build_term_cause_text(cause: str, exit_code, sandbox_id=None,
+                          include_sandbox_id: bool = False) -> str:
     """Issue #4448：构造全链路统一终止原因文案。
 
     形如 ``SIGTERM(cause=user_cancel) exit_code=-15``：
     - 信号名取自负数 exit_code（-15→SIGTERM / -9→SIGKILL），未知信号回落 SIGKILL
       语境之外的字面 ``signal(<n>)``；
     - cause 缺省时输出 ``cause=unknown``（调用方兜底口径由 infer_term_cause 决定）。
+
+    Issue #5432：``include_sandbox_id=True`` 时摘要附 ``sandbox_id``；缺值用显式
+    ``null``（不再用 ``n/a``），便于跨仓对账区分「确实没有」与「字段未采」。
     """
     _cause = str(cause or "").strip() or "unknown"
     # Issue #6128：引擎自报错误不是信号终止，exit=-1 不能渲染成 SIGHUP。
@@ -752,7 +1039,11 @@ def build_term_cause_text(cause: str, exit_code) -> str:
     _sig = signal_name_for_exit(exit_code)
     if not _sig:
         _sig = "signal"
-    return f"{_sig}(cause={_cause}) exit_code={exit_code}"
+    text = f"{_sig}(cause={_cause}) exit_code={exit_code}"
+    if include_sandbox_id:
+        _sid = str(sandbox_id) if sandbox_id not in (None, "") else "null"
+        text += f" sandbox_id={_sid}"
+    return text
 
 
 def parse_term_cause(text, errors=None) -> str:
@@ -773,8 +1064,9 @@ def parse_term_cause(text, errors=None) -> str:
 def infer_term_cause(exit_code, text: str = "") -> str:
     """Issue #4448：负数 exit_code 的终止原因推断（无登记上报的兜底口径）。
 
-    优先级：显式 ``cause=`` 标签 > 文本线索（超时 / 取消 / daemon 退出）>
-    ``sandbox_evict``（沙箱/宿主驱逐是 worker 无法登记的默认场景）。
+    Issue #5432：优先级：显式 ``cause=`` 标签 > 文本线索（超时 / 取消 / daemon
+    退出）> ``unknown_termination``。无平台侧证据时不再把兜底值写成断言值
+    ``sandbox_evict``（否则监控把未归因死亡记成沙箱驱逐）。
     非负 exit_code 一律返回空串（信号归因只对负数退出码有意义）。
     """
     try:
@@ -793,27 +1085,29 @@ def infer_term_cause(exit_code, text: str = "") -> str:
         return "user_cancel"
     if "daemon" in low or "shutdown" in low:
         return "daemon_shutdown"
-    return "sandbox_evict"
+    return "unknown_termination"
 
 
 def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                           fake_completion: bool = False, cause: str = "",
-                          error_class: str = "") -> dict:
+                          error_class: str = "", error_frames=None,
+                          sandbox_id=None) -> dict:
     """执行流结束失败时构造归因：区分假完成 / 超时 / 被 kill / 普通非零退出。
 
     Issue #4448：``cause`` 显式传入或 result 文本携带 ``cause=`` 标签时，用标签
     细化 phase / error_type，并把统一文案并入 message；无标签时保持既有行为
     （#3433 回归保护：killed → terminated / ProcessKilled）。
 
+    Issue #5281：message 改由 ``resolve_failure_message`` 按证据优先级选择——
+    ``error_frames``（turn/stream 级 error 帧）> errors 中的引擎失败分类 >
+    通用进程退出口径；``result``（任务自述）不再直接充当失败原因。
+
     Issue #5068：``error_class`` 显式传入时按该类固定可重试建议；否则按失败文案
     推断（network error / 流中断 → upstream_transient 可重试）。
     """
-    parts = []
-    for e in (errors or []):
-        text = str(e or "").strip()
-        if text:
-            parts.append(text[:300])
-    message = str(result or "").strip() or "；".join(parts[:3])
+    resolved = resolve_failure_message(
+        error_frames=error_frames, errors=errors, result=result, exit_code=exit_code)
+    message = resolved["message"]
     # Issue #6045：worker 显式上报的结构化归档证据优先（文本可能不含 marker），
     # 保留其 error_code / reason / request-id / 失败层 / 时间点。
     _structured: dict = {}
@@ -836,7 +1130,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                 _ec = ""
         return build_failure_info(
             error_type="FakeCompletion", phase="completion_gate",
-            message=message or "引擎正常退出但无可信产出，判定为未完成",
+            message=(str(result or "").strip() or "引擎正常退出但无可信产出，判定为未完成"),
             exit_code=exit_code, error_class=_ec)
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
     stage_text = _workspace_stage_text([result] + list(errors or []))
@@ -854,13 +1148,19 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     if _cause in TERM_CAUSES and _is_real_termination(exit_code):
         if f"cause={_cause}" not in message:
             message = f"{cause_text} | {message}"
+        # Issue #5432：终止摘要附 sandbox_id（缺值显式 null），供跨仓对账。
+        if sandbox_id and "sandbox_id=" not in message:
+            message = f"{message} sandbox_id={sandbox_id}"
     return build_failure_info(
         error_type=error_type,
         phase=phase,
         message=message or f"任务失败（exit_code={exit_code}）",
         exit_code=exit_code,
+        error_source=resolved["error_source"],
+        progress=resolved["progress"],
         upstream_error_type=upstream,
         cause=cause_text,
+        sandbox_id=sandbox_id,
         error_code=str(_structured.get("error_code") or ""),
         request_id=_req_id,
         failed_at=str(_structured.get("failed_at") or ""),
@@ -872,17 +1172,18 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",
                             exit_code=None, fake_completion: bool = False,
-                            error_class: str = ""):
+                            error_frames=None, error_class: str = ""):
     """执行流收尾按终态判定归因：非 failed（completed/cancelled）返回 None。
 
     direct / pipeline 两条执行链的终态收尾块共用，避免各自重复「status==failed
-    才构造」的判定与调用。
+    才构造」的判定与调用。Issue #5281：``error_frames`` 为引擎 turn/stream 级
+    error 帧（一手证据），优先级高于 errors 与本任务自述。
     """
     if status != "failed":
         return None
     return failure_info_for_exit(
         errors, result, exit_code, fake_completion=fake_completion,
-        error_class=error_class)
+        error_frames=error_frames, error_class=error_class)
 
 
 def failure_info_from_exception(exc, tb: str = "", *, phase: str = "execution",

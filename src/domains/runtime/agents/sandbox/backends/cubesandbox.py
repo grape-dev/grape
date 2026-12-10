@@ -838,6 +838,9 @@ class CubeSandboxAdapter(E2BAdapterBase):
     display_name = "CubeSandbox"
     priority = 50
     is_cloud = True
+    # Issue #5398：平台不建箱期克隆仓库（见 configure_repo），工作目录无 `.git`，
+    # PR 订阅 QA 无法检出 head / 复跑门禁——按「无 worktree」显式降级。
+    materializes_repo = False
 
     # [USP] 能力声明（docs/sandbox/usp-sandbox-protocol-spec.md §4）——代码即 manifest。
     # 一致性断言（双向）见 tests/test_manifest_contract.py；probe_engines 位为

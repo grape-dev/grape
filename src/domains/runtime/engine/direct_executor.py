@@ -590,6 +590,8 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     final_text = ""
     new_oc_session_id = ""
     _exec_done_errors = []  # R20.8a.1: done 事件 errors 用于 401 标记
+    # Issue #5281: done 事件的 turn/stream 级 error 帧（一手失败证据），收口归因用
+    _exec_done_error_frames = []
     _exec_done_stderr = ""
     tool_uses = []
     agent_logs = []
@@ -1253,6 +1255,9 @@ if (_delivery_ctx or _pr_num) else "",
                 new_oc_session_id = d.get("oc_session_id", "")
                 # R20.8a.1: 保存 errors/stderr 用于 401 标记
                 _exec_done_errors = d.get("errors") or []
+                # Issue #5281：turn/stream 级 error 帧（一手证据）单列保存，收口按它
+                # 写 failure_info.message，优先于任务自述的进度叙述。
+                _exec_done_error_frames = d.get("error_frames") or []
                 _exec_done_stderr = d.get("stderr") or ""
                 log.info(f"Agent done: [Agent:{agent_type}|repo:{repo_name}] exit={exit_code}, text_len={len(final_text)}, new_oc_session={new_oc_session_id[:20] if new_oc_session_id else 'none'}")
                 # 智能推荐完成处理：解析 scene_id → 持久化 → 重派 VOD
@@ -1651,7 +1656,7 @@ if (_delivery_ctx or _pr_num) else "",
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     _failure_info_arg = failure_info_for_stream(
         new_status, _exec_done_errors, result_text, exit_code,
-        fake_completion=_fake_completion,
+        fake_completion=_fake_completion, error_frames=_exec_done_error_frames,
         error_class=_retry_info.get("error_class", ""))
     if _asb_reason:
         from src.kernel.account_security import block_failure_info

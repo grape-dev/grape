@@ -519,6 +519,13 @@ class CodeArtsACPBackend:
         stderr_tail: list[str] = []
         new_session_id = session_id
         collected_text: list[str] = []
+        # 思考通道聚合（issue #5474 根因）：glm 推理档存在「整轮只出
+        # agent_thought_chunk、零个 agent_message_chunk」的轮次——模型把完整
+        # 答复起草在思考通道里然后 end_turn，done.text 为空，上游只能落
+        #「本轮未生成答复」兜底文案（2026-12-08 grape-8070 实测：任务
+        # t_8dffe285e9a4 thinking 140 条 / text 0 条，思考里已含完整目录清单）。
+        # collected_thinking 留作 done.text 空轮的兜底素材。
+        collected_thinking: list[str] = []
 
         def _enqueue(evt_type: str, data) -> None:
             with queue_lock:
@@ -533,6 +540,10 @@ class CodeArtsACPBackend:
             # 按序拼接 "" 即完整原文，不插换行。
             if msg_type == "text":
                 collected_text.append(content)
+            elif msg_type == "thinking":
+                # 同 C-b 口径：思考 chunk 按序聚合（拼接不加换行），
+                # 供 done.text 空轮兜底，事件流转发不受影响。
+                collected_thinking.append(content)
             _enqueue(msg_type, content)
 
         def _on_prompt_done(result: dict) -> None:
@@ -682,7 +693,24 @@ class CodeArtsACPBackend:
                 else:
                     done_errors.append("prompt error: engine returned stopReason=error without details")
             full_text = "".join(collected_text)
-            log.info(f"{label}codearts-acp done: stopReason={stop_reason} text_chars={len(full_text)}")
+            # 空轮思考兜底（issue #5474 根因）：end_turn 但零个 text chunk 时，
+            # 以思考通道聚合文本作为 done.text——实测该形态下模型已在思考里
+            # 起草完整答复（t_8dffe285e9a4：140 条 thinking 拼出完整目录清单），
+            # 比落「本轮未生成答复」兜底文案更有用。仅 success 路径生效
+            # （stopReason=error 不兜底，让 errors 按实失败语义上报）。
+            # 标签（2026-12-08 用户裁定）：固定英文 "thinking:"，不做 i18n、
+            # 不加 env 开关；思考在轮末一次性展示（非流式），置于正文位置。
+            used_fallback = False
+            if not full_text and rc == 0 and collected_thinking:
+                full_text = (
+                    f"thinking:{os.linesep}{os.linesep}"
+                    f"{''.join(collected_thinking)}")
+                used_fallback = True
+            log.info(
+                f"{label}codearts-acp done: stopReason={stop_reason}"
+                f" text_chars={len(full_text)}"
+                f" thinking_chunks={len(collected_thinking)}"
+                f" used_thinking_fallback={used_fallback}")
             # done 契约对齐生产 ACP 形态（aishell/hermes 同层，PR #2272 F1 整改）：
             # exit_code 是 direct_executor/worker 侧的判定主键（worker 缺该键按
             # 「no done event」直接落 failed），oc_session_id 是续聊链路会话号。

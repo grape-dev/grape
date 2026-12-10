@@ -195,6 +195,8 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
                                              work_dir=entry.get("work_dir") or "",
                                              engine=entry.get("engine") or "",
                                              run_token=run_token, engine_uid=_euid, error_sink=_sink,
+                                             # Issue #5281：重放同样透传一手错误帧
+                                             task_errors=entry.get("task_errors") or [],
                                              write_denied=bool(entry.get("write_denied")))
             if resp is not None:
                 queue.remove(task_id)
