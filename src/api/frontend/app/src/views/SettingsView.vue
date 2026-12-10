@@ -449,7 +449,7 @@ onMounted(() => {
 }
 .sv__expired {
   padding: 8px 12px;
-  background: rgba(255, 59, 48, 0.1);
+  background: color-mix(in srgb, var(--r) 10%, transparent);
   border-radius: 6px;
   margin-bottom: 8px;
   color: var(--r);
@@ -464,15 +464,15 @@ onMounted(() => {
   line-height: 1.45;
 }
 .sv__health--ok {
-  background: rgba(52, 199, 89, 0.12);
-  color: #34c759;
+  background: color-mix(in srgb, var(--g) 12%, transparent);
+  color: var(--g);
 }
 .sv__health--warn {
   background: color-mix(in srgb, var(--y) 14%, transparent);
   color: var(--y);
 }
 .sv__health--danger {
-  background: rgba(255, 59, 48, 0.1);
+  background: color-mix(in srgb, var(--r) 10%, transparent);
   color: var(--r);
 }
 .sv__health--muted {
@@ -486,7 +486,7 @@ onMounted(() => {
   word-break: break-word;
 }
 .sv__verify--ok {
-  color: #34c759;
+  color: var(--g);
 }
 .sv__verify--danger {
   color: var(--r);
