@@ -14,11 +14,17 @@
 幂等：`CREATE TABLE/INDEX IF NOT EXISTS` + `INSERT OR IGNORE` / `INSERT IGNORE`，
 重复执行零写入。失败必须抛出（不盖章、下次启动重试，Issue #995 口径）。
 
+连接：建表/索引/回填/后置校验都走 `db_pair("runtime")`（owner 域连接），
+不借道进程库——本段代码在 mgmt/insight 进程被加载时也必须落 runtime 库
+（`scripts/scan_pgconn.py` A11）。
+
 版本号：取 `202612100001`——大于目标线最大号 `202612090002`
 （issue4555-attachments-column）与已发布基线 max 202612060001，避免同号异名被台账
 判已执行而永久跳过（AGENTS §7 / #3759 取号口径）。
 """
 from __future__ import annotations
+
+import os
 
 _TABLE = "grape_t_runtime_credential_repos"
 
@@ -41,32 +47,49 @@ INDEXES = (
 )
 
 
-def ensure_credential_repo_bindings() -> None:
+def _env_batch_size(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, "") or default))
+    except (TypeError, ValueError):
+        return default
+
+
+#: 存量回填单批行数（每批一次加锁 + 一次提交，控制批内内存与锁持有长度）。
+#: 来源=五源登记：<undecided: 需要回填批大小的内存/锁时长实测>
+#: 200 是安全默认，可用 env 覆盖校准。
+_BACKFILL_BATCH_SIZE = _env_batch_size("GRAPE_CREDENTIAL_REPO_BACKFILL_BATCH", 200)
+
+
+def ensure_credential_repo_bindings(conn=None) -> None:
     """建表 + 索引 + 存量 `scope='repo'` 单仓凭据回填一条绑定行。
 
-    锁纪律（check_async_blocking A7）：DDL 与回填写入都在 `db_lock` 内做**短**操作，
-    候选扫描（`SELECT ... FROM runtime_credentials WHERE scope='repo'`）放在锁外，
-    回填按批提交——不让长扫描持进程级锁把心跳/认领一起排队。
+    锁纪律（check_async_blocking A7）：DDL 与回填写入都在 runtime owner 锁内做**短**
+    操作，候选扫描（`SELECT ... FROM runtime_credentials WHERE scope='repo'`）放在锁外，
+    回填按批提交——不让长扫描持域锁把心跳/认领一起排队。
     """
     from src.kernel.config import log
     from src.kernel.id_gen import uuid7_str
+    from src.kernel.mysql_compat import get_db_backend
+    from src.kernel.owner_db import db_pair
     from src.kernel.repo_key import to_repo_key
-    from src.kernel.session_manager import _is_mysql_backend, db, db_lock
 
-    with db_lock:
-        c = db.cursor()
+    db, lock = db_pair("runtime")
+    if conn is None:
+        conn = db
+    with lock:
+        c = conn.cursor()
         c.execute(_DDL)
         for idx in INDEXES:
             c.execute(idx)
-        db.commit()
+        conn.commit()
 
     # 锁外读候选（历史「仓库 scope 存 owner_id」的行退回 owner_id；两者皆空的行不猜——
     # 留空集合，读侧仍按主仓库双读兜底）。
-    rows = db.cursor().execute(
+    rows = conn.cursor().execute(
         "SELECT id, COALESCE(repo_key, ''), COALESCE(owner_id, '') "
         "FROM runtime_credentials WHERE scope='repo'").fetchall() or []
 
-    ignore = "INSERT IGNORE" if _is_mysql_backend() else "INSERT OR IGNORE"
+    ignore = "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
     backfilled = 0
     batch: list[tuple[str, int, str]] = []
     for cid, repo_key, owner_id in rows:
@@ -79,25 +102,28 @@ def ensure_credential_repo_bindings() -> None:
             log.warning(f"202612100001: 凭据 {cid} repo_key 归一失败，跳过: {_e}")
             continue
         batch.append((uuid7_str(), int(cid), key))
-    for i in range(0, len(batch), 200):
-        chunk = batch[i:i + 200]
-        with db_lock:
-            c = db.cursor()
+    for i in range(0, len(batch), _BACKFILL_BATCH_SIZE):
+        chunk = batch[i:i + _BACKFILL_BATCH_SIZE]
+        with lock:
+            c = conn.cursor()
             for rid, cid, key in chunk:
                 cur = c.execute(
                     f"{ignore} INTO {_TABLE} (id, credential_id, repo_key) VALUES (?,?,?)",
                     (rid, cid, key))
                 backfilled += int(getattr(cur, "rowcount", 0) or 0)
-            db.commit()
+            conn.commit()
     log.info(f"202612100001: ensured {_TABLE} + 2 索引，存量回填 {backfilled} 行"
              f"（候选 {len(rows)} 条 scope=repo 凭据）")
 
 
-def verify_credential_repo_bindings() -> None:
+def verify_credential_repo_bindings(conn=None) -> None:
     """后置校验：表与两条索引在位，且无「仍有主仓库却缺绑定」的 scope=repo 行。"""
     from src.kernel.config import log
-    from src.kernel.session_manager import db as conn
+    from src.kernel.owner_db import db_pair
 
+    db, _lock = db_pair("runtime")
+    if conn is None:
+        conn = db
     c = conn.cursor()
     rows = c.execute(f"PRAGMA index_list({_TABLE})").fetchall() or []
     names = {r[1] for r in rows}
@@ -115,4 +141,3 @@ def verify_credential_repo_bindings() -> None:
         raise RuntimeError(f"202612100001 post_check 未收敛：仍缺绑定的 repo 凭据 "
                            f"{int(left[0])} 条（不盖章，下次启动重试）")
     log.info(f"202612100001 post_check 通过：{_TABLE} 表与 2 索引在位，存量回填无缺口")
-

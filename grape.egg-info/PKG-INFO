@@ -1,0 +1,280 @@
+Metadata-Version: 2.4
+Name: grape
+Version: 2.2.0
+Summary: Grape — Agentic DevOps platform (三域四进程融合架构)
+Author: Grape Team
+License: MIT License
+        
+        Copyright (c) 2026 Grape contributors
+        
+        Permission is hereby granted, free of charge, to any person obtaining a copy
+        of this software and associated documentation files (the "Software"), to deal
+        in the Software without restriction, including without limitation the rights
+        to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        copies of the Software, and to permit persons to whom the Software is
+        furnished to do so, subject to the following conditions:
+        
+        The above copyright notice and this permission notice shall be included in all
+        copies or substantial portions of the Software.
+        
+        THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+        IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+        FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+        AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+        LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+        OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+        SOFTWARE.
+Project-URL: Homepage, https://gitcode.com/grape-dev/grape
+Project-URL: Repository, https://gitcode.com/grape-dev/grape
+Keywords: agentic,devops,fastapi
+Classifier: Programming Language :: Python :: 3
+Classifier: Programming Language :: Python :: 3.10
+Classifier: Programming Language :: Python :: 3.11
+Classifier: Programming Language :: Python :: 3.12
+Classifier: Framework :: FastAPI
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+License-File: LICENSE
+Requires-Dist: cubesandbox>=0.7
+Requires-Dist: fastapi>=0.100
+Requires-Dist: uvicorn[standard]>=0.23
+Requires-Dist: python-multipart>=0.0.9
+Requires-Dist: websockets>=12.0
+Requires-Dist: aiohttp>=3.9
+Requires-Dist: httpx>=0.24
+Requires-Dist: requests>=2.31
+Requires-Dist: python-jose[cryptography]>=3.3
+Requires-Dist: bcrypt>=4.0
+Requires-Dist: markdown>=3.4
+Requires-Dist: pyyaml>=6.0
+Requires-Dist: click>=8.0
+Requires-Dist: sqlalchemy>=2.0
+Requires-Dist: paramiko>=3.0
+Requires-Dist: prometheus_client>=0.20
+Requires-Dist: psutil>=5.9
+Requires-Dist: croniter>=3.0
+Requires-Dist: jsonschema<5,>=4.18
+Provides-Extra: mysql
+Requires-Dist: pymysql>=1.1; extra == "mysql"
+Requires-Dist: DBUtils>=3.0; extra == "mysql"
+Provides-Extra: otel
+Requires-Dist: opentelemetry-sdk>=1.20; extra == "otel"
+Requires-Dist: opentelemetry-exporter-otlp-proto-grpc>=1.20; extra == "otel"
+Requires-Dist: opentelemetry-instrumentation-fastapi>=0.41b0; extra == "otel"
+Requires-Dist: opentelemetry-instrumentation-requests>=0.41b0; extra == "otel"
+Provides-Extra: obs
+Requires-Dist: esdk-obs-python>=3.26; extra == "obs"
+Provides-Extra: im
+Requires-Dist: lark-oapi>=1.0; extra == "im"
+Provides-Extra: worker
+Requires-Dist: aiohttp>=3.9; extra == "worker"
+Requires-Dist: bcrypt>=4.0; extra == "worker"
+Requires-Dist: click>=8.0; extra == "worker"
+Requires-Dist: httpx>=0.24; extra == "worker"
+Requires-Dist: fastapi>=0.110; extra == "worker"
+Requires-Dist: cubesandbox>=0.7; extra == "worker"
+Requires-Dist: requests>=2.31; extra == "worker"
+Requires-Dist: cryptography>=42; extra == "worker"
+Requires-Dist: pyyaml>=6.0; extra == "worker"
+Requires-Dist: pymysql>=1.1; extra == "worker"
+Requires-Dist: DBUtils>=3.0; extra == "worker"
+Requires-Dist: ruff<0.18,>=0.6; extra == "worker"
+Provides-Extra: dev
+Requires-Dist: pytest>=7.4; extra == "dev"
+Requires-Dist: pytest-mock>=3.12; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.23; extra == "dev"
+Requires-Dist: pytest-cov>=4.1; extra == "dev"
+Requires-Dist: pytest-randomly>=3.15; extra == "dev"
+Requires-Dist: pytest-timeout>=2.2; extra == "dev"
+Requires-Dist: pytest-xdist>=3.5; extra == "dev"
+Requires-Dist: pytest-rerunfailures>=13.0; extra == "dev"
+Requires-Dist: playwright>=1.40; extra == "dev"
+Requires-Dist: ruff<0.18,>=0.6; extra == "dev"
+Provides-Extra: all
+Requires-Dist: grape[im,mysql,obs]; extra == "all"
+Provides-Extra: all-dev
+Requires-Dist: grape[dev,im,mysql,obs]; extra == "all-dev"
+Dynamic: license-file
+
+<div align="center">
+
+  <h1><a href="https://www.grapedev.cn/" target="_blank" rel="noopener noreferrer"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/grape-wordmark-dark.png"><img src="assets/grape-wordmark-light.png" alt="Grape" height="56"></picture></a></h1>
+
+  <p>
+    <strong>AI Native DevOps —— Turn Any Git Project into an AI-Driven Development Workflow with One Click</strong>
+    <br>
+    People set requirements and review; agents do the delivery.
+  </p>
+  <p>
+    English / <a href="README.zh.md">中文</a>
+  </p>
+  <p>
+    <a href="https://www.grapedev.cn/">▶ Try it live</a> ·
+    <a href="#5-quick-start">Quick start</a> ·
+    <a href="https://github.com/grape-dev/grape/issues">Issues</a> ·
+    <a href="https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.md">Contributing</a>
+  </p>
+  <p>
+    <a href="https://github.com/grape-dev/grape/%62lob/main/LICENSE"><img src="https://img.shields.io/github/license/grape-dev/grape?color=blue&style=flat-square" alt="License: MIT"></a>
+    <a href="https://github.com/grape-dev/grape/tags"><img src="https://img.shields.io/github/v/tag/grape-dev/grape?label=latest%20tag&labelColor=black&style=flat-square" alt="latest tag"></a>
+    <a href="https://github.com/grape-dev/grape/issues"><img src="https://img.shields.io/github/issues/grape-dev/grape?style=flat-square" alt="Issues"></a>
+    <a href="https://github.com/grape-dev/grape/commits/main"><img src="https://img.shields.io/github/last-commit/grape-dev/grape?style=flat-square" alt="Last commit"></a>
+    <a href="https://github.com/grape-dev/grape/graphs/contributors"><img src="https://img.shields.io/github/contributors/grape-dev/grape?color=c4f042&labelColor=black&style=flat-square" alt="contributors"></a>
+  </p>
+
+  <p>
+    <a href="https://devstation.developer.huaweicloud.com/aidevspace?utm_source=grape&amp;dc=XM49SsRAGMbxq4SnzsJ-JbszrYXsAcRCtniTvNmNzLwzzCQpDAO2Wglews4LeJ14DsmWlg_84flNELIMjd-3z_nnNbsP5Dl75OrhhBz1EHtnuxfqOycRegJ1DY_RU83Lqq8kwgYaDY9snOeAHI2z1MmpgQYdy3VRHNv1dlvsd2VBu_1OHeigik2pSsXIYWiQ-gr9NMG70ENvlFIqnXMIc3PnpO2ChW7JRM4Re_bxFhuqbs_zx_f8_vUf7qwlWQTPrlqxjCtLQhcO2eCzy5IinVNKfwEAAP__&amp;dc_sign=98a24c0b6c5eb94b5e6d06d6847a150a5137930190d2e21dd0e9f8ed660286f0"><img src="assets/deploy-on-ai-devspace.png" alt="Deploy on AI DevSpace" height="30"></a>
+    <a href="https://railway.com/deploy/grape-ai-native-devops"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="30"></a>
+  </p>
+
+  <p>
+    <a href="https://www.grapedev.cn/community.html?cat=join" title="Join the community"><img src="assets/community/feishu.svg" width="18" height="18" alt="Feishu">&nbsp;Feishu</a> ·
+    <a href="https://www.grapedev.cn/community.html?cat=join" title="Join the community"><img src="assets/community/wechat.svg" width="18" height="18" alt="WeChat">&nbsp;WeChat</a>
+  </p>
+</div>
+
+---
+
+## 1. What Grape is
+
+Grape turns any Git project into an autonomous AI development team: requirements, implementation, review and deployment are handed off along a single chain of agents, and people only write requirements and review.
+
+**In one line: turn your Git project into an AI-driven autonomous development team.**
+
+<p align="center">
+  <img src="assets/screenshots/pipeline.png" alt="Grape pipeline dashboard: VOD -> Issue -> Coding -> QA stages (all done), with the issue/PR task table below showing duration, agents, stage, scene and owner">
+</p>
+
+> **Three design principles**
+>
+> - **The repository is the source of truth** — requirements, decisions, review evidence and delivery records all live in the repo, so context survives personnel changes
+> - **AI is a participant in the process** — agents hold roles, context and artifacts, hand over via A2A, and people approve at key points
+> - **Experience is an asset** — every run distils experience, decisions and Q&A, recalled by later tasks
+
+## 2. What Grape can do
+
+| Capability | What you get |
+| --- | --- |
+| **Five-stage agent pipeline** | VOD collects voice and files issues → Issue triages and assigns → Coding implements and opens PRs → QA reviews and scans for security → SRE builds, deploys and operates; the Chat agent answers anytime. Any incoming event runs the whole chain automatically. |
+| **One-click hosting for any Git project** | Pick a template or point at an existing repo → the Agent × Skill scene is applied → async onboarding analyses the project and files trial-deployment and exploration issues → from then on every issue / PR is handled automatically. |
+| **Skills library** | 15+ official skills across the lifecycle (voice collection, issue management, implementation, PR review, build/deploy/ops, notifications, onboarding), plus custom skills at official / repository / personal level. |
+| **Multi-tenant and auditable** | GitHub/GitCode OAuth sign-up, login allowlist, per-user credentials; every agent run is logged (logs, duration, verdict) and traceable in the pipeline. |
+| **Pluggable engines** | opencode / codearts and more, chosen by online-healthy-installed. |
+
+## 3. The Problem
+
+Traditional DevOps relies heavily on manual effort across the pipeline: Issues need manual triage, code needs developers to write, PRs need human review, builds and deployments need manual triggers. More projects, more overhead.
+
+Grape's goal is to **AI-ify every one of these steps**, turning developers from executors into decision-makers — you define the direction, AI handles the rest.
+
+| Stage | Traditional | Grape AI Native |
+|-------|-----------|-----------------|
+| Issue Triage | Manual classification & assignment | VOD / Issue Agent auto-classify & assign |
+| Implementation | Developer writes code | Coding Agent auto-implements & submits PR |
+| Code Review | Human review | QA Agent auto-review & security scan |
+| Build & Deploy | Manual / CI trigger | SRE Agent auto-build, deploy, monitor |
+| Requirements | Manual feedback collection | VOD Agent gathers developer voice, clusters insights |
+
+## 4. Efficiency, Measured in Production
+
+### 1. Organisation efficiency - output per unit time
+
+Daily agent tasks across the org rose from 901 to 3,072 (3.4x); per active person from 9.4 to 39.4 (4.2x); demand intake from 98 to 733 issues per day (7.5x). All three are normalised per day and reflect a change in output rhythm rather than in window length.
+
+<p align="center">
+  <img src="assets/metrics/en/org.svg" alt="Organisation efficiency: daily agent tasks 901 -> 3,072 (3.4x); per active person 9.4 -> 39.4 (4.2x); new issues 98 -> 733 per day (7.5x)">
+</p>
+
+### 2. Sustained acceleration - capacity and quality in step
+
+Monthly average agent tasks per day: 171 -> 200 -> 901 -> 3,072, a further 3.4x in the latest period; over the same period the task failure rate fell from 9.1% to 8.0%, so the throughput gain came without a quality regression.
+
+<p align="center">
+  <img src="assets/metrics/en/speedup.svg" alt="Monthly average agent tasks per day 171 -> 200 -> 901 -> 3,072; task failure rate 9.1% -> 8.0%">
+</p>
+
+### 3. Where the gain originates - VOD clarification and QA verification
+
+59% of agent tasks sit at the two ends of the pipeline: VOD converges a vague demand into an executable task (<=3 rounds) before handing it over via A2A, and QA verification must pass before merge (8,386 test cases, 90.3% task completion). Coding accounts for only 12%, which indicates the bottleneck is not code production but whether these two ends are delegated to agents.
+
+<p align="center">
+  <img src="assets/metrics/en/gate.svg" alt="Agent task mix: qa verify 16,545 (33%), vod clarify demand 13,019 (26%), issue 11,073, coding 6,217 (12%), sre 2,918; VOD and QA together 59%">
+</p>
+
+## 5. Quick Start
+
+Two install paths — pick one: hand it to an agent, or do it yourself.
+
+### ① Let an agent install it (recommended)
+
+Send the paragraph below to your AI agent; it will install and start the platform:
+
+**GitHub**
+
+```text
+Install and start the Grape platform for me by following https://github.com/grape-dev/grape/blob/main/SETUP.AGENT.md
+```
+
+**GitCode**
+
+```text
+Install and start the Grape platform for me by following https://gitcode.com/grape-dev/grape/blob/main/SETUP.AGENT.md
+```
+
+Execution engine and model configuration, hosting your first repository, the preflight check and deployment are covered in **[SETUP.AGENT.md](SETUP.AGENT.md)**.
+
+Prerequisites: Python ≥ 3.10 (the script creates its own `venv`); on mainland networks the install uses the Aliyun PyPI mirror (`mirrors.aliyun.com`). Full steps: [SETUP.HUMAN.md](SETUP.HUMAN.md).
+
+First-time deployment? Follow the self-check list: [docs/0-to-1-checklist.md](docs/0-to-1-checklist.md).
+
+<details>
+<summary><strong>② Manual installation (one command)</strong></summary>
+
+**GitHub**
+
+```bash
+git clone https://github.com/grape-dev/grape.git && python3 grape/quickstart.py
+```
+
+**GitCode**
+
+```bash
+git clone https://gitcode.com/grape-dev/grape.git && python3 grape/quickstart.py
+```
+
+**Windows PowerShell** (5.1 does not support `&&` — use `;` instead; the GitHub URL works the same way):
+
+```powershell
+git clone https://github.com/grape-dev/grape.git ; python grape/quickstart.py
+git clone https://gitcode.com/grape-dev/grape.git ; python grape/quickstart.py
+```
+
+The first sign-in, platform-facing configuration and deployment are covered in **[SETUP.HUMAN.md](SETUP.HUMAN.md)**.
+
+</details>
+
+### Two required steps (self-hosting)
+
+| Step | If skipped | How |
+| --- | --- | --- |
+| **Configure OAuth app credentials** | GitCode / GitHub sign-in returns 400 (`not_configured`) and the buttons stay grey | Fill `client_id` / `client_secret` for both providers in `configs/oauth-providers.json`; the callback must be `https://<domain>/api/auth/callback/{gitcode,github}` |
+| **Configure the public base URL** | Falls back to `localhost:3000`; OAuth callbacks cannot reach the service and login/hosting fail | Set `server_base_url` and `webhook_url` in `configs/server-config.json` to the public address |
+
+## Community
+
+- **Website**: [grapedev.cn](https://www.grapedev.cn/)
+- **Scenes and cases**: [community and use cases](https://www.grapedev.cn/community.html)
+- **Feedback**: [Issues](https://github.com/grape-dev/grape/issues)
+- **Chat**: <a href="https://www.grapedev.cn/community.html?cat=join" title="Join the community"><img src="assets/community/feishu.svg" width="18" height="18" alt="Feishu">&nbsp;Feishu</a> · <a href="https://www.grapedev.cn/community.html?cat=join" title="Join the community"><img src="assets/community/wechat.svg" width="18" height="18" alt="WeChat">&nbsp;WeChat</a>
+- **Contributing**: bug fixes, feature requests and new Skills are all welcome — see [CONTRIBUTING.md](https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.md)
+
+## Security and privacy
+
+Vulnerability reporting and the security model of agent execution: [SECURITY.md](https://github.com/grape-dev/grape/%62lob/main/SECURITY.md).
+
+## License
+
+MIT.
+
+
+Engine model-name ↔ gateway key alignment convention (hermes `/v1/models`): [docs/deployment/model-gateway-alignment.md](docs/deployment/model-gateway-alignment.md).

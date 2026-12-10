@@ -73,3 +73,7 @@ CREATE TABLE IF NOT EXISTS grape_t_runtime_credential_repos (
 ```
 
 索引 `(repo_key)` 支撑「按仓反查可用凭据」，`(credential_id)` 支撑详情列表。
+
+## 8. Pending decisions
+
+- `_BACKFILL_BATCH_SIZE`（存量回填单批行数，默认 200；env `GRAPE_CREDENTIAL_REPO_BACKFILL_BATCH` 可覆盖）：<undecided: 需要回填批大小的内存/锁时长实测>。
