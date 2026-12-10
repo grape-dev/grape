@@ -47,7 +47,7 @@ def test_invalidate_user_repos_marks_stale_and_preserves_data():
     user_db.clear_user_repos(uid)
 
 
-def _patch_member_deps(monkeypatch, cached_repos, fresh_repos, synced_at):
+def _patch_member_deps(monkeypatch, cached_repos, fresh_repos, synced_at, providers=("gitcode",)):
     from src.domains.mgmt.routes import repos as repos_route
     from src.domains.mgmt.auth import grape_account_db as acct_db
     from src.domains.platform import visibility
@@ -70,7 +70,7 @@ def _patch_member_deps(monkeypatch, cached_repos, fresh_repos, synced_at):
 
     monkeypatch.setattr(repos_route.user_db, "save_user_repos", _save)
     monkeypatch.setattr(acct_db, "list_platform_links",
-                        lambda uid: [{"provider": "gitcode", "token_usable": True}])
+                        lambda uid: [{"provider": p, "token_usable": True} for p in providers])
     monkeypatch.setattr(visibility, "is_platform_visible", lambda p: True)
 
     def _fetch(user, provider, fn, *a, **kw):
@@ -335,7 +335,7 @@ def test_remove_managed_repo_resets_join_and_refreshes_list(monkeypatch):
             "full_name": "2121owner/unhost-demo", "owner": "2121owner", "name": "unhost-demo",
             "role": "Admin", "is_admin": True, "repo_key": repo_key,
         }]
-        calls = _patch_member_deps(monkeypatch, cached, fresh, "")
+        calls = _patch_member_deps(monkeypatch, cached, fresh, "", providers=("gitcode", "github"))
         member = repos_route.list_member_repos(USER, provider="", refresh=0)
         # Issue #3356: 缓存失效先返回旧缓存（stale-while-revalidate），后台刷新
         assert member["_cached"] is True
@@ -344,7 +344,7 @@ def test_remove_managed_repo_resets_join_and_refreshes_list(monkeypatch):
         assert target["is_joined"] is False
         assert target["is_hosted"] is False, "解除托管后应回到未托管列表"
 
-        key = repos_route._member_refresh_key(uid, ["gitcode"])
+        key = repos_route._member_refresh_key(uid, ["gitcode", "github"])
         assert repos_route._wait_member_refresh(key, 5), "后台刷新未完成"
         assert calls["saved"] is not None, "缓存失效后应向 VCS 回源并落库"
     finally:
