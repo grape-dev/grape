@@ -278,6 +278,21 @@ _MESSAGES: Final[dict[str, str]] = {
 }
 
 
+def capability_required_detail(capability: str, user: dict | None, message: str) -> dict:
+    """`CAPABILITY_REQUIRED` 403 拒绝体的唯一构造点（Issue #5974）。
+
+    依赖入口、仓库作用域、场景作用域三处此前各自拼装同一组字段；这里只固定
+    `code`/`error_code`/`capability`/`auth_type`，message 由调用方给出场景语义。
+    """
+    return {
+        "code": 403,
+        "error_code": "CAPABILITY_REQUIRED",
+        "capability": capability,
+        "auth_type": auth_type_of(user),
+        "message": message,
+    }
+
+
 def _forbidden(cap: str, auth_type: str) -> HTTPException:
     return HTTPException(status_code=403, detail={
         "code": 403,

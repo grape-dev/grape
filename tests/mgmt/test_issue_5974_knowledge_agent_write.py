@@ -118,6 +118,18 @@ def test_agent_session_writes_bound_repo_with_traceability(agent_token, monkeypa
     assert "/project-info/member/" not in row["file_path"]
 
 
+def test_agent_session_pr_subscription_id_does_not_record_pr_number(agent_token, monkeypatch):
+    # PR 订阅任务的 issue_id 形如 `#pr_<PR号>_<scene>`：首个数字是 PR 号，不能当 issue_num。
+    monkeypatch.setattr("src.domains.runtime.public.task_issue_repo",
+                        lambda tid: ("#pr_3571_s1", REPO))
+    r = _post(agent_token, {"repo": REPO, "name": "pr note", "content": "body",
+                            "scene_ids": [SCENE], "agent_type": "coding"})
+    assert r.status_code == 200, r.text
+    row = _row()
+    assert row["source"] == "agent"
+    assert row["issue_num"] == 0
+
+
 def test_agent_session_cross_repo_forbidden(agent_token):
     r = _post(agent_token, {"repo": OTHER_REPO, "name": "x", "content": "y"})
     assert r.status_code == 403

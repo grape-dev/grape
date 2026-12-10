@@ -436,17 +436,18 @@ def require_knowledge_entry_writer(user: dict = Depends(get_current_user_or_api_
     - 任务会话（tk_）：只认动作级 `knowledge:write`，端点再校验本任务 repo/scene 绑定；
     - 接管会话（tko_）与未知类型：两者都没有，fail-closed。
     """
-    from src.api.auth_caps import (KNOWLEDGE_WRITE, USER_SCOPE, auth_type_of,
-                                   has_capability, has_scope)
+    from src.api.auth_caps import (KNOWLEDGE_WRITE, USER_SCOPE,
+                                   capability_required_detail, has_capability,
+                                   has_scope)
 
-    if has_capability(user, USER_SCOPE) or has_scope(user, KNOWLEDGE_WRITE):
+    # knowledge:write 只对 worker 会话（tk_）生效，与端点内 `is_worker_session` 的身份
+    # 分支同一判据：否则未来给 tko_ 登记该 scope 时，端点会把接管会话误走用户成员分支。
+    if has_capability(user, USER_SCOPE) or (
+            is_worker_session(user) and has_scope(user, KNOWLEDGE_WRITE)):
         return user
-    raise HTTPException(status_code=403, detail={
-        "code": 403, "error_code": "CAPABILITY_REQUIRED",
-        "capability": KNOWLEDGE_WRITE,
-        "auth_type": auth_type_of(user),
-        "message": ("需要 user_scope（用户凭据）或 knowledge:write（绑定本任务仓库的会话凭据）"),
-    })
+    raise HTTPException(status_code=403, detail=capability_required_detail(
+        KNOWLEDGE_WRITE, user,
+        "需要 user_scope（用户凭据）或 knowledge:write（绑定本任务仓库的会话凭据）"))
 
 
 def require_no_session_token_or_admin(

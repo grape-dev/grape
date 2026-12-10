@@ -17,7 +17,8 @@ from src.api.knowledge import read_entry_content
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.localfs import write_text as _atomic_write
 from src.api.time_utils import normalize_event_time
-from src.api.auth_caps import is_worker_session, session_can_write_repo
+from src.api.auth_caps import (capability_required_detail, is_worker_session,
+                                session_can_write_repo)
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 
@@ -99,16 +100,18 @@ def _check_agent_entry_repo(user: dict, repo_key: str):
     """
     if session_can_write_repo(user, repo_key):
         return
-    raise HTTPException(status_code=403, detail={
-        "code": 403, "error_code": "CAPABILITY_REQUIRED",
-        "capability": "repo_scope",
-        "auth_type": str(user.get("auth_type") or ""),
-        "message": "任务会话只能写入其绑定仓库的知识库",
-    })
+    raise HTTPException(status_code=403, detail=capability_required_detail(
+        "repo_scope", user, "任务会话只能写入其绑定仓库的知识库"))
 
 
 def _agent_issue_num(task_id: str) -> int:
-    """任务绑定的 Issue 编号，用于 source=agent 条目的溯源；无法解析时返回 0。"""
+    """任务绑定的 Issue 编号（数字），用于 source=agent 条目的溯源；无法解析时返回 0。
+
+    `task_issue_repo` 的 issue_id 可能是 PR 订阅伪 id（`#pr_<PR号>_<scene>`，见
+    event_pipeline 的 PR 订阅任务），首个数字是 PR 号而非 Issue 号；正则截取会把
+    PR 号写进溯源字段。这里收敛到 `issue_ident` 判据：归一后必须是可执行的原生
+    Issue 编号且为数字，否则记 0（知识表 issue_num 是数字列，字符串 ident 同样记 0）。
+    """
     if not task_id:
         return 0
     try:
@@ -118,9 +121,11 @@ def _agent_issue_num(task_id: str) -> int:
     except Exception as e:
         log.debug(f"[knowledge] task issue lookup failed for {task_id}: {e}")
         return 0
-    import re
-    m = re.search(r"(\d+)", issue_id)
-    return int(m.group(1)) if m else 0
+    from src.kernel.issue_ident import is_actionable_issue_number, normalize_issue_ident
+    ident = normalize_issue_ident(issue_id)
+    if not ident or not is_actionable_issue_number(ident) or not ident.isdigit():
+        return 0
+    return int(ident)
 
 
 _ORG_SCOPE = "org"
@@ -550,12 +555,8 @@ def create_knowledge_entry(body: KnowledgeEntryBody,
         invalid = [sid for sid in scene_ids if sid not in valid_ids]
         if invalid:
             if is_agent:
-                raise HTTPException(status_code=403, detail={
-                    "code": 403, "error_code": "CAPABILITY_REQUIRED",
-                    "capability": "scene_scope",
-                    "auth_type": str(user.get("auth_type") or ""),
-                    "message": f"任务会话不能绑定本仓库之外的场景: {invalid}",
-                })
+                raise HTTPException(status_code=403, detail=capability_required_detail(
+                    "scene_scope", user, f"任务会话不能绑定本仓库之外的场景: {invalid}"))
             raise HTTPException(status_code=400,
                 detail={"code": 400, "message": f"场景不存在: {invalid}"})
 
@@ -576,8 +577,8 @@ def create_knowledge_entry(body: KnowledgeEntryBody,
         owner_dir = os.path.join("member", username)
         obs_owner = f"member/{username}"
     filename = f"entry_{int(time.time())}_{uuid.uuid4().hex[:6]}.md"
-    member_dir = os.path.join(base, "project-info", owner_dir)
-    file_path = os.path.join(member_dir, filename)
+    entry_dir = os.path.join(base, "project-info", owner_dir)
+    file_path = os.path.join(entry_dir, filename)
     _atomic_write(file_path, body.content.strip())
 
     rel = os.path.relpath(file_path, WORKSPACE_DIR)
