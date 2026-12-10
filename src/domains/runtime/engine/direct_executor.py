@@ -564,7 +564,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             prompt = _reused_prompt
             log.info(f"Exec agent: reuse enqueued task prompt ({len(prompt)} chars, task={task_id}), skip rebuild")
         else:
-# Issue #5276：重建 prompt 前按 repo_key 探测真实 QA 门禁脚本。
+            # Issue #5276：重建 prompt 前按 repo_key 探测真实 QA 门禁脚本。
             _inject_qa_gate_script_probe(evt, repo_key, agent_type)
             # Issue #5999：soul-only 任务不把 agent_type 当技能名，也不产出 Skill 段。
             _soul_text = str(evt.get("_soul") or "").strip()

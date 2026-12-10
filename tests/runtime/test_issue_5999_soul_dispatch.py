@@ -112,7 +112,7 @@ def test_webhook_a2a_soul_only_skips_default_skill_fallback_source_guard():
     assert "Issue #5999：场景节点 Soul 解析" in src
     # soul-only 跳过默认技能回退按解析出的局部变量判定，不得读构建前的 evt。
     assert "if not skill_name and not _a2a_soul:" in src
-    _i_resolve = src.index("_a2a_soul = _rsoul")
+    _i_resolve = src.index("_a2a_soul, _pair_name = _rsoul_pair")
     _i_evt = src.index("evt = {", _i_resolve)
     _i_backfill = src.index('evt["_soul"] = _a2a_soul', _i_evt)
     assert _i_resolve < _i_evt < _i_backfill, "soul 不得在 evt 构建前写入 evt[...]"

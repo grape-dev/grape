@@ -5766,16 +5766,14 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             try:
                 from src.domains.runtime.pipeline.event_pipeline import (
                     resolve_skill_from_pipeline as _rsp_soul,
-                    resolve_soul_from_pipeline as _rsoul,
-                    resolve_soul_name_from_pipeline as _rsoul_name)
+                    resolve_soul_from_pipeline_pair as _rsoul_pair)
                 _node_skill = (_rsp_soul(repo_key, agent_name, scene_id=_a2a_issue_scene,
                                          user_id=_a2a_issue_uid) or "").strip()
-                _a2a_soul = _rsoul(repo_key, agent_name, scene_id=_a2a_issue_scene,
-                                   user_id=_a2a_issue_uid)
+                _a2a_soul, _pair_name = _rsoul_pair(repo_key, agent_name,
+                                                    scene_id=_a2a_issue_scene,
+                                                    user_id=_a2a_issue_uid)
                 if _a2a_soul and not _node_skill:
-                    _a2a_soul_name = _rsoul_name(repo_key, agent_name,
-                                                 scene_id=_a2a_issue_scene,
-                                                 user_id=_a2a_issue_uid)
+                    _a2a_soul_name = _pair_name
                     skill_name = ""
                     skill_id = 0
                     skill_path = ""

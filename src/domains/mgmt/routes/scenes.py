@@ -573,10 +573,10 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
         for n in (cfg.get("nodes") or []):
             _sk = n.get("skill", "")
             if not _sk:
-                # Issue #5999：soul-only 节点展示 soul_name（缺省「自定义 Soul」），
-                # 保留 skill=""/skill_id=0，不伪造技能名。
+                # Issue #5999：soul-only 节点展示 soul_name；缺省留空，由前端
+                # 按 locale 渲染「自定义 Soul」，避免后端写死中文。
                 if _node_soul(n):
-                    n["skill_display_name"] = _node_soul_name(n) or SOUL_DEFAULT_DISPLAY
+                    n["skill_display_name"] = _node_soul_name(n)
                 else:
                     n["skill_display_name"] = ""
                 continue
@@ -3247,7 +3247,6 @@ def list_plugins_for_agent(agent_type: str, user: dict = Depends(get_current_use
 
 # Issue #5999：场景节点 Soul 注入——skill 或 soul 至少其一即可启动场景。
 SOUL_MAX_LEN = 20000
-SOUL_DEFAULT_DISPLAY = "自定义 Soul"
 
 
 def _node_soul(node) -> str:
@@ -3348,7 +3347,7 @@ def _validate_scene_node_roles(nodes: list):
 def _validate_scene_nodes(nodes: list, *, require_configured: bool = True):
     """Issue #5999：场景节点 Soul 校验（创建/更新/复制共用同一口径）。
 
-    三个不变式：
+    四个不变式：
     1. enabled 节点必须 skill（trim 非空）或 soul（trim 非空）至少其一；
     2. soul 长度 ≤ SOUL_MAX_LEN（20000），超限 400 并给出当前字数与上限；
     3. soul 为空串/全空白视为未配置，不参与判定；

@@ -1391,6 +1391,32 @@ def resolve_soul_name_from_pipeline(repo_key: str, agent_type: str, scene_id: st
     return ""
 
 
+def resolve_soul_from_pipeline_pair(repo_key: str, agent_type: str, scene_id: str = "",
+                                    user_id: int = 0) -> tuple:
+    """Issue #5999：一次节点读取同时返回 Soul 正文与展示名，避免成对查询重复 DB 往返。
+
+    返回 ``(soul, soul_name)``；scene 为空 / 节点无 Soul → ``("", "")``。
+    与 ``resolve_soul_from_pipeline`` 同口径：soul 为 trim 后正文，name 缺省回落 tag/id。
+    """
+    try:
+        from src.api.pipeline_config import get_node_by_tag
+        if not scene_id:
+            return "", ""
+        node = get_node_by_tag(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
+        if not isinstance(node, dict):
+            return "", ""
+        raw = node.get("soul")
+        soul = str(raw).strip() if isinstance(raw, str) else ""
+        if not soul:
+            return "", ""
+        raw_name = node.get("soul_name")
+        name = str(raw_name).strip() if isinstance(raw_name, str) else ""
+        return soul, name or str(node.get("tag") or node.get("id") or "").strip()
+    except Exception as e:
+        log.warning(f"resolve_soul_from_pipeline_pair failed: {e}")
+        return "", ""
+
+
 def soul_pseudo_key(soul: str) -> str:
     """Issue #5999：Soul 去重稳定伪键 `soul:<sha1(正文) 前 8 位>`。
 
@@ -1800,11 +1826,10 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
         _soul_scene = (evt.get("_pr_sub_scene_id") or evt.get("scene_id")
                        or evt.get("_scene_id") or "")
         if _soul_scene and not _soul_text:
-            _soul_text = resolve_soul_from_pipeline(
+            _soul_text, _pair_name = resolve_soul_from_pipeline_pair(
                 repo_key, agent_type, scene_id=_soul_scene)
             if _soul_text:
-                _soul_name = resolve_soul_name_from_pipeline(
-                    repo_key, agent_type, scene_id=_soul_scene)
+                _soul_name = _pair_name
         evt["repo_key"] = repo_key
         evt["issue_id"] = issue_id
         evt["_skill_path"] = skill_path
@@ -5302,9 +5327,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             # skill 保持空串——不得把伪键/agent_type 当技能名物化。
             skill_name = ""
             skill_path = ""
-            _soul_text = resolve_soul_from_pipeline(
-                repo_key, "qa", scene_id=_issue_scene, user_id=_issue_scene_uid)
-            _soul_name = resolve_soul_name_from_pipeline(
+            _soul_text, _soul_name = resolve_soul_from_pipeline_pair(
                 repo_key, "qa", scene_id=_issue_scene, user_id=_issue_scene_uid)
         else:
             skill_name = _sub_skill
@@ -5331,11 +5354,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 log.warning(f"Pipeline (PR-sub): skill dispatch resolve failed: {_se979}")
             # 历史脏数据/手工 API：节点同时有 skill 与 soul → skill 为主、soul 追加。
             if skill_name:
-                _soul_text = resolve_soul_from_pipeline(
+                _soul_text, _pair_name = resolve_soul_from_pipeline_pair(
                     repo_key, "qa", scene_id=_issue_scene, user_id=_issue_scene_uid)
                 if _soul_text:
-                    _soul_name = resolve_soul_name_from_pipeline(
-                        repo_key, "qa", scene_id=_issue_scene, user_id=_issue_scene_uid)
+                    _soul_name = _pair_name
                     log.warning(f"scene_node_dual_binding agent=qa scene={_issue_scene} "
                                 f"skill={skill_name}: skill is primary, soul appended")
         backend = ""  # PR 订阅不走 agent_session，backend 置空让 pick_engine 自动选
@@ -5376,11 +5398,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             log.info(f"Pipeline (plugin): issue scene skill override: {agent_type}={_pipe_skill} sid={skill_id} (scene={_issue_scene})")
     # Issue #5999：非 PR 订阅路径解析节点 Soul（soul-only 或 skill+soul 追加）。
     if _issue_scene and not _is_scene_recommend and not _soul_text:
-        _soul_text = resolve_soul_from_pipeline(
+        _soul_text, _pair_name = resolve_soul_from_pipeline_pair(
             repo_key, agent_type, scene_id=_issue_scene, user_id=_issue_scene_uid)
         if _soul_text:
-            _soul_name = resolve_soul_name_from_pipeline(
-                repo_key, agent_type, scene_id=_issue_scene, user_id=_issue_scene_uid)
+            _soul_name = _pair_name
             if skill_name:
                 log.warning(f"scene_node_dual_binding agent={agent_type} scene={_issue_scene} "
                             f"skill={skill_name}: skill is primary, soul appended")
@@ -7758,9 +7779,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     _soul_scene = (evt.get("_pr_sub_scene_id") or scene_id
                    or evt.get("scene_id") or evt.get("_scene_id") or "")
     if _soul_scene and not _soul_text:
-        _soul_text = resolve_soul_from_pipeline(
+        _soul_text, _pair_name = resolve_soul_from_pipeline_pair(
             repo_key, agent_type, scene_id=_soul_scene, user_id=user_id)
-    if _soul_scene and _soul_text and not _soul_name:
+        if not _soul_name:
+            _soul_name = _pair_name
+    elif _soul_scene and _soul_text and not _soul_name:
         _soul_name = resolve_soul_name_from_pipeline(
             repo_key, agent_type, scene_id=_soul_scene, user_id=user_id)
     if _soul_text:

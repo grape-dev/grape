@@ -1228,15 +1228,12 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     if _a2a_scene and issue_number and not _a2a_soul:
         try:
             from src.domains.runtime.pipeline.event_pipeline import (
-                resolve_soul_from_pipeline, resolve_soul_name_from_pipeline)
-            _a2a_soul = resolve_soul_from_pipeline(
+                resolve_soul_from_pipeline_pair)
+            _a2a_soul, _name = resolve_soul_from_pipeline_pair(
                 repo_key, agent_name, scene_id=_a2a_scene, user_id=_a2a_scene_uid)
-            if _a2a_soul:
-                _name = resolve_soul_name_from_pipeline(
-                    repo_key, agent_name, scene_id=_a2a_scene, user_id=_a2a_scene_uid)
-                if isinstance(evt, dict):
-                    evt["_soul"] = _a2a_soul
-                    evt["_soul_name"] = _name
+            if _a2a_soul and isinstance(evt, dict):
+                evt["_soul"] = _a2a_soul
+                evt["_soul_name"] = _name
         except Exception as _soul_e:
             log.warning(f"A2A: resolve scene soul failed seq={seq}: {_soul_e}")
     _a2a_effective_skill = skill_name if (skill_name or _a2a_soul) else agent_name
