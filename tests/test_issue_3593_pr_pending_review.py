@@ -211,7 +211,7 @@ def test_scene_id_disambiguates_and_missing_scene_404():
     bad = _expect(404, lambda: _call(
         str(PR), ic.TaskPendingReviewBody(review_points="场景不存在", scene_id="scene-missing"),
         _pr_task_user()))
-    assert bad["reason"] == "pr_ticket_not_found"
+    assert bad["reason"] == "pr_subscription_not_found"
     assert f"pr_{PR}_scene-3593b" in bad["pr_ticket_ids"]
 
 
@@ -262,7 +262,7 @@ def test_unknown_pr_ticket_404_carries_degrade_body():
     d = _expect(404, lambda: _call(
         "#pr_5000_scene-none", ic.TaskPendingReviewBody(review_points="无处可置"),
         _user(session_key="task-5000")))
-    assert d["reason"] == "pr_ticket_not_found"
+    assert d["reason"] == "pr_subscription_not_found"
     assert d["pr_ticket_ids"] == []
     assert d["fallback"]["channel"] == "pr_comment"
     assert "降级路径" in d["message"] and "PR 评论" in d["message"] and "references" in d["message"]
@@ -274,7 +274,7 @@ def test_numeric_pr_number_without_ticket_404_points_to_degrade():
     d = _expect(404, lambda: _call(
         "4242", ic.TaskPendingReviewBody(review_points="无票据"),
         _user(session_key="task-4242")))
-    assert d["reason"] == "pr_ticket_not_found" and d["pr_ticket_ids"] == []
+    assert d["reason"] == "pr_subscription_not_found" and d["pr_ticket_ids"] == []
     assert "references" in d["message"]
 
 

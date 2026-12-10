@@ -183,8 +183,8 @@ def test_unknown_pr_subscription_returns_structured_404_with_alternative():
     detail = r.json().get("detail") or {}
     assert detail.get("code") == 404
     # #6197 判定仍在最前（防伪 id 造卡），但 404 响应体统一为 #3593 降级契约：
-    # reason=pr_ticket_not_found + pr_ticket_ids + fallback（两侧语义并存）。
-    assert detail.get("reason") == "pr_ticket_not_found"
+    # reason=pr_subscription_not_found + pr_ticket_ids + fallback（两侧语义并存）。
+    assert detail.get("reason") == "pr_subscription_not_found"
     assert detail.get("pr_ticket_ids") == []
     assert detail.get("fallback", {}).get("channel") == "pr_comment"
     assert "PR 票据不存在" in detail.get("message", "")

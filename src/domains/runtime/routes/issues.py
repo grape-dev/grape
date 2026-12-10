@@ -288,7 +288,7 @@ def _pr_ticket_not_found(pr_number: int, scene_id: str, tickets: list[dict]) -> 
         _msg += "该 PR 可用票据：" + "、".join(_ids) + "。"
     _msg += _PR_DEGRADE_HINT
     return HTTPException(status_code=404, detail={
-        "code": 404, "message": _msg, "reason": "pr_ticket_not_found",
+        "code": 404, "message": _msg, "reason": "pr_subscription_not_found",
         "pr_number": int(pr_number), "scene_id": scene_id,
         "pr_ticket_ids": _ids, "fallback": dict(_PR_FALLBACK_DETAIL),
     })
@@ -3280,7 +3280,7 @@ def _set_pr_pseudo_pending_review(pr_info: dict, body: TaskPendingReviewBody, us
             "message": "会话 token 缺少 review:decide 动作 scope"})
     if not _pr_subscription_event_exists(_repo, pr_info["pr_number"]):
         # Issue #6197 Spec 方案 2 × Issue #3593 并集口径：#6197 的存在性判定仍在最前
-        # （防伪 id 造卡），但 404 响应体统一为 #3593 降级契约（reason=pr_ticket_not_found
+        # （防伪 id 造卡），但 404 响应体统一为 #3593 降级契约（reason=pr_subscription_not_found
         # + pr_ticket_ids + fallback + 官方降级指引），并保留 #6197 的可执行替代入口 hint
         # —— 两侧语义并存（判定归属 #6197，响应体归属 #3593），调用方契约单点化。
         _exc = _pr_ticket_not_found(int(pr_info["pr_number"]),
