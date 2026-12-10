@@ -156,7 +156,7 @@ def test_enforce_own_repo_all_capabilities_unchanged(monkeypatch, env):
         assert len(calls) > before, f"{name} 应真的打到上游"
 
 
-# ───────────────────────── enforce：关联仓只开建单/评论/读 ─────────────────────────
+# ───────────────────────── enforce：关联仓只开建单/评论/读与本任务 PR 字段更新 ─────────────────────────
 
 def test_enforce_linked_repo_allows_read_create_comment(monkeypatch, env):
     user, calls = env
@@ -205,6 +205,64 @@ def test_enforce_linked_repo_denies_other_writes_before_upstream(monkeypatch, en
         assert detail["reason"] == srs.REASON_CAPABILITY_NOT_ALLOWED
         assert detail["capability"] == cap
         assert len(calls) == before, f"关联仓 {name} 被拒后不得触达上游"
+
+
+# ───────────────────────── enforce：关联仓放行本任务 PR 的 title/body ─────────────────────────
+
+def _wire_linked_pull_update(monkeypatch, pr_detail):
+    """关联仓 `pulls update` 接线：只 stub 上游 IO 与凭据解析。
+
+    能力闸、字段白名单、归属判定全部真执行——本组用例证明放行与拒绝都在同一请求内收口。
+    """
+    calls: list[tuple] = []
+
+    def _fake_vcs(provider, method, url, token_, payload=None, *a, **k):
+        calls.append((method, url))
+        if method == "GET":
+            return dict(pr_detail)
+        return {"number": 1, "title": (payload or {}).get("title", ""),
+                "body": (payload or {}).get("body", "")}
+
+    monkeypatch.setattr(api, "_vcs_req", _fake_vcs)
+    monkeypatch.setattr(api, "_repo_token", lambda *a, **k: "BOT")
+    monkeypatch.setattr(api, "_pr_origin_task", lambda *a, **k: "")
+    return calls
+
+
+def test_enforce_linked_repo_allows_own_task_pr_title_update(monkeypatch, env):
+    """本任务 PR（head 为 feat/issue-7）：关联仓 title 更新放行并真的打到上游。"""
+    user, _ = env
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    calls = _wire_linked_pull_update(
+        monkeypatch, {"number": 1, "issues": [], "head": {"ref": "feat/issue-7"}})
+    status, detail = _call(api.update_pull, "demo", "skills", 1,
+                           api.PRUpdateBody(title="fix: #7 校正标题"), user, "gitcode")
+    assert status == 200, detail
+    assert len([c for c in calls if c[0] == "PATCH"]) == 1
+
+
+def test_enforce_linked_repo_denies_foreign_pr_update(monkeypatch, env):
+    """归属三信号皆无（关联 Issue/台账/任务分支）→ 403，零上游 PATCH。"""
+    user, _ = env
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    calls = _wire_linked_pull_update(
+        monkeypatch, {"number": 1, "issues": [], "head": {"ref": "main"}})
+    status, detail = _call(api.update_pull, "demo", "skills", 1,
+                           api.PRUpdateBody(body="外部 PR 正文"), user, "gitcode")
+    assert status == 403 and detail["error_code"] == "session_token_scope_denied"
+    assert [c for c in calls if c[0] == "PATCH"] == []
+
+
+def test_enforce_linked_repo_denies_out_of_face_field(monkeypatch, env):
+    """越界字段（state）仍在字段白名单处 403，且在取 PR 详情之前。"""
+    user, _ = env
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    calls = _wire_linked_pull_update(
+        monkeypatch, {"number": 1, "issues": [{"number": 7}], "head": {"ref": "feat/issue-7"}})
+    status, detail = _call(api.update_pull, "demo", "skills", 1,
+                           api.PRUpdateBody(title="x", state="closed"), user, "gitcode")
+    assert status == 403 and detail["error_code"] == "session_token_scope_denied"
+    assert calls == []
 
 
 # ───────────────────────── enforce：非关联仓全拒 ─────────────────────────
