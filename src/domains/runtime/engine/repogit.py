@@ -3687,7 +3687,8 @@ def target_repo_writable_block(target_repos: list, agent_type: str, issue_num,
         token = _linked_repo_token(rk, env)
         reason = ""
         if not token:
-            reason = "credential_missing（任务未派发该仓库可用 git 凭据）"
+            reason = ("credential_missing（任务未派发该仓库可用 git 凭据；"
+                      "可在仓库设置 → 凭据 补绑仓库级 Token 或指定托管人后重跑）")
         else:
             try:
                 wt = ensure_issue_worktree(
@@ -3714,8 +3715,15 @@ def target_repo_writable_block(target_repos: list, agent_type: str, issue_num,
                                      issue_num=issue_num, agent_type=agent_type)
         log.error(f"repogit workspace.target_repo_unavailable repo={rk} "
                   f"issue={issue_num} agent={agent_type} reason={reason}")
-        return ({"_error": msg, "_started": False, "target_repo_key": rk},
-                worktrees)
+        _block = {"_error": msg, "_started": False, "target_repo_key": rk}
+        if reason.startswith("credential_missing"):
+            # Issue #6425：缺凭据是可修复状态，给出结构化修复入口（前端可渲染为可点击动作）。
+            _block["remediation"] = {
+                "kind": "bind_credential",
+                "repo_key": rk,
+                "message": "仓库缺推送凭据：请补绑仓库级 Token 或指定托管人",
+            }
+        return (_block, worktrees)
     return None, worktrees
 
 

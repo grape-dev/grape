@@ -356,6 +356,8 @@ EXPECTED_PUBLIC = {
     "repos_bot_token_set": ("put", "/api/repos/bot-token"),
     # Issue #3427: 显式绑定接口（写入即校验）
     "repos_bot_token_bind": ("put", "/api/repos/{owner}/{repo_name}/bot-token"),
+    # Issue #6425: 半截托管补绑托管人（缺推送凭据修复入口）
+    "repos_host_user_bind": ("put", "/api/repos/{owner}/{repo_name}/host-user"),
     "repos_check_name": ("get", "/api/repos/check-name"),
     "repos_create": ("post", "/api/repos/create"),
     "repos_deploy_url": ("get", "/api/repos/deploy-url/{owner}/{repo_name}"),
@@ -618,6 +620,7 @@ EXPECTED_PUBLIC = {
     "track_device_token": ("post", "/api/track/device-token"),
     "version_gate_get": ("get", "/api/version-gate"),
     # —— 基线自带登记缺口（dev 即红）：DevBox 凭据三条与 #5237 凭据多仓绑定 ——
+    # DevBox 第四卡：公开的用户面凭据换发/状态端点（分支已并入契约，补齐期望）
     "devbox_credentials_status": ("get", "/api/devbox/credentials/status"),
     "devbox_credentials_install_status": ("get", "/api/devbox/credentials/install-status"),
     "devbox_credentials_auto_create": ("post", "/api/devbox/credentials"),

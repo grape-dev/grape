@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 445,
-  "min_endpoint_count": 400,
+  "endpoint_count": 446,
+  "min_endpoint_count": 401,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge PR 3516 into arch-weekly-11-yaw",
-  "source_commit": "673f0fad04"
+  "change_reason": "merge PR 3478",
+  "source_commit": "6d6fb5d3b3"
 }

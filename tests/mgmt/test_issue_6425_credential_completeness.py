@@ -1,0 +1,348 @@
+"""Issue #6425：已托管仓库凭据完整性（半截托管 → credential_missing）。
+
+覆盖：
+- 完整性口径（webhook + 验签密钥 + 推送凭据）；
+- webhook 已建但缺推送凭据 → 列表不再 is_hosted，输出 credential_missing；
+- 补绑托管人后状态重算恢复；
+- 存量巡检脚本默认 dry-run。
+"""
+import importlib.util
+import os
+import sys
+
+import pytest
+
+os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
+    os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from src.kernel.session_manager import db, db_lock  # noqa: E402
+
+RK_MISSING = "gitcode:c6425/missing"
+RK_HOST = "gitcode:c6425/host"
+RK_BOT = "gitcode:c6425/bot"
+_KEYS = (RK_MISSING, RK_HOST, RK_BOT)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _ensure_tables():
+    from src.api import db_setup
+    db_setup.init_database()
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    def _wipe():
+        with db_lock:
+            c = db.cursor()
+            for sql in (
+                "DELETE FROM managed_repos WHERE repo_key IN (?,?,?)",
+                "DELETE FROM grape_t_repo_credentials WHERE repo_key IN (?,?,?)",
+            ):
+                try:
+                    c.execute(sql, _KEYS)
+                except Exception:
+                    pass
+            db.commit()
+
+    _wipe()
+    yield
+    _wipe()
+
+
+def _insert(repo_key, webhook_id=0, host_user_id="", webhook_secret=""):
+    owner, name = repo_key.split(":", 1)[1].split("/", 1)
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
+            "webhook_id, host_user_id, webhook_secret) VALUES (?,?,?,?,?,?,?)",
+            (repo_key, owner, name, f"{owner}/{name}", webhook_id, host_user_id, webhook_secret))
+        db.commit()
+
+
+def _seed_rc(repo_key, *rows):
+    from datetime import datetime
+    from src.domains.insight import public as ins
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for cred_type, value in rows:
+        ins.upsert_repo_credential_value(repo_key, cred_type, value, now)
+
+
+def _repo(repo_key):
+    owner, name = repo_key.split(":", 1)[1].split("/", 1)
+    return {"repo_key": repo_key, "full_name": f"{owner}/{name}", "owner": owner,
+            "name": name, "description": "", "is_admin": True}
+
+
+class TestCredentialState:
+    def test_webhook_only_is_incomplete(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_MISSING, webhook_id=123)
+        st = managed_repo_credential_state(RK_MISSING)
+        assert st["has_webhook"] is True
+        assert st["has_push"] is False
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_host_user_with_secret_is_complete(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_HOST, webhook_id=123, host_user_id="user-1", webhook_secret="wh-secret")
+        st = managed_repo_credential_state(RK_HOST)
+        assert st["complete"] is True
+        assert st["missing"] == []
+
+    def test_repo_bot_credential_completes_push_and_secret(self):
+        """路径 A：仓库级 bot token 既作推送凭据，也作 webhook 验签口令。"""
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_BOT, webhook_id=123)
+        _seed_rc(RK_BOT, ("bot", "enc-bot"))
+        st = managed_repo_credential_state(RK_BOT)
+        assert st["has_push"] is True
+        assert st["has_secret"] is True
+        assert st["complete"] is True
+
+    def test_unmanaged_returns_none(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        assert managed_repo_credential_state("gitcode:c6425/none") is None
+
+
+class TestReconcile:
+    def test_marks_then_clears_after_bind(self):
+        from src.domains.mgmt.user.db import (
+            reconcile_credential_host_status, set_managed_repo_host_user,
+            get_host_status)
+        _insert(RK_MISSING, webhook_id=123, webhook_secret="wh-secret")
+        reconcile_credential_host_status(RK_MISSING)
+        assert get_host_status(RK_MISSING) == "credential_missing"
+        # 补绑托管人（其用户凭据已在上游校验过）→ 完整
+        set_managed_repo_host_user(RK_MISSING, "user-1")
+        st = reconcile_credential_host_status(RK_MISSING)
+        assert st["complete"] is True
+        assert get_host_status(RK_MISSING) == ""
+
+
+class TestFilterRepos:
+    def test_half_hosted_not_hosted(self):
+        from src.domains.mgmt.routes import repos as repos_mod
+        _insert(RK_MISSING, webhook_id=123)
+        rows = repos_mod._filter_repos(6425, [_repo(RK_MISSING)], org_id="")
+        row = rows[0]
+        assert row["is_hosted"] is False
+        assert row["credential_missing"] is True
+        assert "push_credential" in row["credential_missing_fields"]
+        assert row["host_status"] == "credential_missing"
+
+    def test_complete_still_hosted(self):
+        from src.domains.mgmt.routes import repos as repos_mod
+        _insert(RK_HOST, webhook_id=123, host_user_id="user-1", webhook_secret="wh-secret")
+        rows = repos_mod._filter_repos(6425, [_repo(RK_HOST)], org_id="")
+        row = rows[0]
+        assert row["is_hosted"] is True
+        assert row["credential_missing"] is False
+        assert row["host_status"] != "credential_missing"
+
+
+class TestCredentialGate:
+    """QA BLOCK（SEMANTIC）：host_repo 成功出口门禁的判定可看护。"""
+
+    def test_half_hosted_gated_to_credential_missing(self):
+        from src.domains.mgmt.routes import repos as repos_mod
+        _insert(RK_MISSING, webhook_id=123)
+        out = repos_mod._apply_credential_gate(
+            RK_MISSING, {"message": "仓库托管成功", "webhook_id": 123})
+        assert out["hosted"] is False
+        assert out["host_status"] == "credential_missing"
+        assert "push_credential" in out["missing"]
+
+    def test_complete_passes_through(self):
+        from src.domains.mgmt.routes import repos as repos_mod
+        _insert(RK_HOST, webhook_id=123, host_user_id="user-1", webhook_secret="wh-secret")
+        assert repos_mod._apply_credential_gate(RK_HOST, {"message": "仓库托管成功"}) is None
+
+
+class TestListManagedCredentialMissing:
+    """QA BLOCK（SEMANTIC）：/repos/managed 的 credential_missing 输出可看护。"""
+
+    def _row(self, repo_key, owner, name, webhook_id):
+        return {
+            "repo_key": repo_key, "repo_owner": owner, "repo_name": name,
+            "full_name": f"{owner}/{name}", "webhook_id": webhook_id,
+            "bot_gitcode_token": "", "gitcode_webhook_token": "", "bot_username": "",
+            "created_at": "", "is_join": True, "is_admin": True, "host_status": "",
+            "org_id": "", "org_name": "", "is_org_repo": False,
+            "vcs_status": "", "vcs_missing": False, "vcs_missing_since": "",
+            "vcs_last_error_code": "", "vcs_next_probe_at": "", "webhook_url": "",
+        }
+
+    def test_half_hosted_listed_as_credential_missing(self, monkeypatch):
+        from src.domains.mgmt.routes import repos as repos_mod
+        _insert(RK_MISSING, webhook_id=123)
+        row = self._row(RK_MISSING, "c6425", "missing", 123)
+        monkeypatch.setattr(repos_mod.user_db, "get_managed_repos", lambda *a, **k: [row])
+        monkeypatch.setattr(repos_mod, "_schedule_managed_repo_metadata_refresh",
+                            lambda *a, **k: None)
+        monkeypatch.setattr(repos_mod, "_member_org_ids", lambda uid: set())
+        out = repos_mod.list_managed_repos(user={"id": "u6425", "org_id": ""})
+        r = [x for x in out["repos"] if x["repo_key"] == RK_MISSING][0]
+        assert r["is_hosted"] is False
+        assert r["credential_missing"] is True
+        assert "push_credential" in r["credential_missing_fields"]
+        assert r["host_status"] == "credential_missing"
+
+
+class TestSettingsCredentialFields:
+    """QA BLOCK（SEMANTIC）：设置页 gitcode-repo 完整性字段可看护。"""
+
+    def test_half_hosted_fields(self):
+        from src.domains.mgmt.routes import settings as settings_mod
+        _insert(RK_MISSING, webhook_id=123)
+        f = settings_mod._credential_state_fields(RK_MISSING)
+        assert f["is_hosted"] is False
+        assert f["credential_missing"] is True
+        assert "push_credential" in f["credential_missing_fields"]
+
+    def test_complete_fields_show_host_user(self):
+        from src.domains.mgmt.routes import settings as settings_mod
+        _insert(RK_HOST, webhook_id=123, host_user_id="user-1", webhook_secret="wh-secret")
+        f = settings_mod._credential_state_fields(RK_HOST)
+        assert f["is_hosted"] is True
+        assert f["credential_missing"] is False
+        assert f["credential_missing_fields"] == []
+        assert f["host_user_id"] == "user-1"
+
+
+class TestRepogitRemediation:
+    """QA BLOCK（SEMANTIC）：缺凭据阻断回传结构化补绑入口。"""
+
+    def test_credential_missing_block_has_remediation(self, monkeypatch):
+        from src.domains.runtime.engine import repogit
+        monkeypatch.setattr(repogit, "_linked_repo_token", lambda rk, env: "")
+        block, worktrees = repogit.target_repo_writable_block(
+            [{"repo_key": "gitcode:c6425/missing", "target": True, "branch": "feat/x"}],
+            "coding", 6425, env={}, record=False)
+        assert worktrees == []
+        assert block["remediation"]["kind"] == "bind_credential"
+        assert block["remediation"]["repo_key"] == "gitcode:c6425/missing"
+
+
+class TestBindHostUserEndpoint:
+    """QA BLOCK：PUT /api/repos/{owner}/{repo}/host-user 写端点的行为用例。"""
+
+    def _client(self, user, monkeypatch):
+        from fastapi.testclient import TestClient
+        from src.api.main import app
+        from src.api.deps import require_no_session_token
+        from src.domains.mgmt.routes import repos as repos_mod
+        monkeypatch.setattr(repos_mod, "_require_repo_bot_token_owner",
+                            lambda *a, **k: None)
+        app.dependency_overrides[require_no_session_token] = lambda: user
+        return TestClient(app), app
+
+    def _put(self, client, owner, repo, body="__default__"):
+        payload = {} if body == "__default__" else body
+        return client.put(f"/api/repos/{owner}/{repo}/host-user", json=payload)
+
+    def test_unmanaged_404(self, monkeypatch):
+        client, app = self._client(
+            {"id": "u-admin-6425", "username": "admin6425", "role": "admin",
+             "auth_type": "api_key"}, monkeypatch)
+        try:
+            r = self._put(client, "c6425", "none", {"host_user_id": ""})
+            assert r.status_code == 404
+            assert r.json()["detail"]["error_code"] == "REPO_NOT_FOUND"
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_non_admin_cannot_target_other_403(self, monkeypatch):
+        _insert(RK_HOST, webhook_id=123)
+        client, app = self._client(
+            {"id": "u-member-6425", "username": "member6425", "role": "",
+             "auth_type": "api_key"}, monkeypatch)
+        try:
+            r = self._put(client, "c6425", "host", {"host_user_id": "someone-else"})
+            assert r.status_code == 403
+            assert r.json()["detail"]["error_code"] == "PERMISSION_DENIED"
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_admin_target_without_credential_rejected(self, monkeypatch):
+        """Required 回归：管理员指定他人时按目标账号身份查凭据。
+
+        旧实现把发起者 username 配目标 id 传入，OAuth 兜底命中发起者令牌 →
+        目标无凭据也判可用。此处发起者有令牌、目标无令牌，必须 400。
+        """
+        from src.domains.mgmt.auth import grape_account_db as acct_db
+        from src.domains.mgmt.routes import repos as repos_mod
+        _insert(RK_HOST, webhook_id=123)
+        acc = acct_db.create_grape_account("tgt6425", "tgt6425@example.com", "pw-6425")
+        assert isinstance(acc, dict), acc
+        target_id, target_name = acc["id"], acc["username"]
+        calls = []
+
+        def _fake_token(username, user_id="", provider="gitcode"):
+            calls.append((username, user_id))
+            # 发起者有令牌，目标账号没有——旧实现会命中发起者用户名而误判可用。
+            return "initiator-token" if username == "admin6425" else ""
+
+        monkeypatch.setattr(repos_mod, "get_user_token_for", _fake_token)
+        client, app = self._client(
+            {"id": "u-admin-6425", "username": "admin6425", "role": "admin",
+             "auth_type": "api_key"}, monkeypatch)
+        try:
+            r = self._put(client, "c6425", "host", {"host_user_id": target_id})
+            assert r.status_code == 400, r.text
+            assert r.json()["detail"]["error_code"] == "TOKEN_NOT_BOUND"
+            assert calls and calls[0][0] == target_name
+            assert calls[0][1] == target_id
+        finally:
+            app.dependency_overrides.clear()
+            with db_lock:
+                db.cursor().execute("DELETE FROM grape_accounts WHERE id=?", (target_id,))
+                db.commit()
+
+    def test_success_binds_host_and_recomputes(self, monkeypatch):
+        from src.domains.mgmt.routes import repos as repos_mod
+        from src.domains.mgmt.user.db import get_host_user_id
+        _insert(RK_HOST, webhook_id=123, webhook_secret="wh-secret")
+        monkeypatch.setattr(repos_mod, "get_user_token_for",
+                            lambda username, user_id="", provider="gitcode": "tok-6425")
+        uid = "u-admin-6425"
+        client, app = self._client(
+            {"id": uid, "username": "admin6425", "role": "admin",
+             "auth_type": "api_key"}, monkeypatch)
+        try:
+            r = self._put(client, "c6425", "host")
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["host_user_id"] == uid
+            assert body["is_hosted"] is True
+            assert body["missing"] == []
+            assert get_host_user_id(RK_HOST) == uid
+        finally:
+            app.dependency_overrides.clear()
+
+
+class TestRepairScript:
+    def _load(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "..",
+                            "scripts", "repair_credential_missing_repos.py")
+        spec = importlib.util.spec_from_file_location("repair_cred_6425", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_defaults_to_dry_run(self):
+        mod = self._load()
+        args = mod._parser().parse_args([])
+        assert args.execute is False
+        assert args.limit == 0
+
+    def test_dry_run_reports_without_marking(self):
+        from src.domains.mgmt.user.db import get_host_status
+        mod = self._load()
+        _insert(RK_MISSING, webhook_id=123)
+        report = mod.scan_credential_missing(dry_run=True)
+        item = [i for i in report["items"] if i["repo_key"] == RK_MISSING]
+        assert item and item[0]["missing"]
+        assert get_host_status(RK_MISSING) == ""

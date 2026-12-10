@@ -2975,6 +2975,144 @@ def get_host_user_id(repo_key: str) -> "str | int":
         log.warning(f"get_host_user_id: query managed_repos failed: {e}")
     return 0
 
+def _credential_state_from_row(repo_key: str, webhook_id, host_user_id,
+                               webhook_secret, bot_keys: set, webhook_keys: set) -> dict:
+    """凭据完整性判定（单一实现，批量/单条共用）。
+
+    webhook、验签密钥、推送凭据三者齐备才视为完整托管：
+      - 验签密钥：``managed_repos.webhook_secret`` ∨ rc ``webhook`` 行 ∨ 仓库级 bot
+        凭据——路径 A 以 bot token 作 webhook 口令，bot 凭据存在即验签密钥齐备；
+      - 推送凭据：rc ``bot`` 行 ∨ ``host_user_id``（路径 B 托管人）。
+    缺推送凭据是「半截托管」的核心形态（webhook 已建但 clone/push 无凭据可用）。
+    """
+    has_webhook = int(webhook_id or 0) > 0
+    has_push = (repo_key in bot_keys) or (str(host_user_id or "") not in ("", "0"))
+    has_secret = bool(webhook_secret) or (repo_key in webhook_keys) or (repo_key in bot_keys)
+    missing = []
+    if not has_webhook:
+        missing.append("webhook")
+    if not has_secret:
+        missing.append("webhook_secret")
+    if not has_push:
+        missing.append("push_credential")
+    return {
+        "repo_key": repo_key,
+        "webhook_id": int(webhook_id or 0),
+        "has_webhook": has_webhook,
+        "has_secret": has_secret,
+        "has_push": has_push,
+        "complete": not missing,
+        "missing": missing,
+    }
+
+
+def managed_repo_credential_states(repo_keys=None) -> dict:
+    """批量凭据完整性判定：``{repo_key: state}``（state 见 ``_credential_state_from_row``）。
+
+    列表接口一次读 rc 非空 ``bot``/``webhook`` key 集合，避免逐仓多查询。
+    ``repo_keys`` 为空时判定全部托管行；只返回查到的行。
+    """
+    from src.kernel.repo_key import to_repo_key
+    _keys = []
+    for _k in (repo_keys or []):
+        _rk = to_repo_key(_k) if _k else ""
+        if _rk:
+            _keys.append(_rk)
+    _keys = sorted(set(_keys))
+
+    bot_keys: set = set()
+    webhook_keys: set = set()
+    try:
+        from src.domains.insight import public as _insight_public
+        bot_keys = set(_insight_public.repo_keys_with_nonempty_credential("bot") or [])
+        webhook_keys = set(_insight_public.repo_keys_with_nonempty_credential("webhook") or [])
+    except Exception as e:  # noqa: BLE001 - rc 不可读时返回空，调用方回退为原 webhook 口径（勿误判全员缺凭据）
+        log.warning(f"managed_repo_credential_states: read rc keys failed, "
+                    f"falling back to legacy hosting state: {e}")
+        return {}
+
+    rows = []
+    try:
+        # 列表整表扫描走免锁读通道（Issue #6425 / QA A7）：持 db_lock 的全表 SELECT
+        # 会让心跳、claim 与请求一同排队。managed_repos 归 mgmt 域。
+        from src.kernel.bulk_read import reader
+        with reader("mgmt") as c:
+            _sql = ("SELECT repo_key, webhook_id, host_user_id, webhook_secret "
+                    "FROM managed_repos")
+            if _keys:
+                _ph = ",".join("?" * len(_keys))
+                c.execute(_sql + f" WHERE repo_key IN ({_ph})", tuple(_keys))
+            else:
+                c.execute(_sql)
+            rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"managed_repo_credential_states: query managed_repos failed: {e}")
+        return {}
+
+    states = {}
+    for r in rows:
+        _rk = r[0]
+        if not _rk:
+            continue
+        states[_rk] = _credential_state_from_row(
+            _rk, r[1], r[2], r[3] or "", bot_keys, webhook_keys)
+    return states
+
+
+def managed_repo_credential_state(repo_key: str) -> "dict | None":
+    """单仓凭据完整性判定；未托管返回 None。"""
+    from src.kernel.repo_key import to_repo_key
+    _rk = to_repo_key(repo_key) if repo_key else ""
+    if not _rk:
+        return None
+    return managed_repo_credential_states([_rk]).get(_rk)
+
+
+def set_managed_repo_host_user(repo_key: str, host_user_id) -> bool:
+    """写入仓库托管人（路径 B）。``''``/``'0'`` 视为清除。返回是否命中托管行。"""
+    from src.kernel.repo_key import to_repo_key
+    _rk = to_repo_key(repo_key) if repo_key else ""
+    if not _rk:
+        return False
+    _hid = "" if str(host_user_id or "") in ("", "0") else str(host_user_id)
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            cur = c.execute("UPDATE managed_repos SET host_user_id=? WHERE repo_key=?",
+                            (_hid, _rk))
+            _mg_db.commit()
+            return int(getattr(cur, "rowcount", 0) or 0) > 0
+    except Exception as e:
+        try:
+            _mg_db.rollback()
+        except Exception:
+            pass
+        log.warning(f"set_managed_repo_host_user failed repo={_rk}: {e}")
+        return False
+
+
+def reconcile_credential_host_status(repo_key: str) -> "dict | None":
+    """凭据写入后重算托管状态：完整则清除 ``credential_missing``，缺推送凭据则标记。
+
+    只接管 ``credential_missing`` 这一态：webhook 缺失/其它失败诊断保留原值，
+    避免把已有的更具体失败原因（webhook_missing / bot_missing / partial）冲掉。
+    """
+    state = managed_repo_credential_state(repo_key)
+    if not state:
+        return None
+    _rk = state["repo_key"]
+    if not state["has_webhook"]:
+        return state
+    if state["complete"]:
+        if get_host_status(_rk) == "credential_missing":
+            set_host_status(_rk, "")
+    elif not state["has_push"]:
+        set_host_status(
+            _rk, "credential_missing", "bind_credential",
+            "仓库托管缺推送凭据（仓库级 Token 或托管人），写仓任务不可用")
+    return state
+
+
 def clear_managed_repo_webhook_token(repo_key: str, provider: str = "") -> bool:
     """Issue #4787(A8)：清空平台 webhook 令牌列（保留 webhook_secret）。
 

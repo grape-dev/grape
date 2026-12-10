@@ -1946,6 +1946,85 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo_name}/host-user": {
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Bind repository host user (credential repair)",
+        "description": "Binds a user (default: current account) as the repository host after verifying the account has a usable user credential for the platform. Repairs a credential_missing (half-hosted) repo without re-hosting.",
+        "operationId": "repos_host_user_bind",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/HostUserBindBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/repos/deploy-url": {
       "put": {
         "tags": [
@@ -37236,6 +37315,18 @@
         "title": "HeartbeatBodyV2",
         "description": "v2 心跳 body：v1 字段 + engine_uids 数组（uid 优先解析，失效回退 runtime_ids）。"
       },
+      "HostUserBindBody": {
+        "properties": {
+          "host_user_id": {
+            "type": "string",
+            "title": "Host User Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "HostUserBindBody",
+        "description": "Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"
+      },
       "InstallationStatusBody": {
         "properties": {
           "status": {
@@ -41424,7 +41515,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 445,
+  "x-endpoint-count": 446,
   "x-groups": [
     "a2a",
     "agents",
@@ -41465,8 +41556,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "673f0fad04",
-  "x-generated-at": "2026-12-10T11:29:01.056352+00:00",
-  "change_reason": "merge PR 3516 into arch-weekly-11-yaw",
-  "updated_at": "2026-12-10T11:29:01.058895+00:00"
+  "x-source-commit": "6d6fb5d3b3",
+  "x-generated-at": "2026-12-10T11:30:49.083652+00:00",
+  "change_reason": "merge PR 3478",
+  "updated_at": "2026-12-10T11:30:49.085660+00:00"
 }
