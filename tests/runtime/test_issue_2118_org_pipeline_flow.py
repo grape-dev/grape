@@ -24,8 +24,8 @@ import src.api.session_store as session_store
 import src.domains.runtime.engine.service as engine_service
 from src.domains.runtime.engine.service import _auto_advance_after_complete
 from src.domains.runtime.pipeline.event_pipeline import (
-    _org_scene_entry_role,
     _resolve_issue_opened_agent,
+    _scene_entry_role,
 )
 from src.domains.runtime.routes.webhook import _scene_node_check, _scene_node_order
 
@@ -109,23 +109,71 @@ def test_scene_node_order_exposes_id_and_tag_aliases(monkeypatch):
     assert order["org_aggregate"] == "done"
 
 
-def test_org_scene_entry_role_bootstraps_first_node(monkeypatch):
+def test_scene_entry_role_bootstraps_first_node(monkeypatch):
     _patch_scene(monkeypatch)
 
     evt = {"issue_id": "#42", "payload": {"issue": {"number": 42}}}
-    assert _org_scene_entry_role(ORG_REPO, evt) == "issue"
+    assert _scene_entry_role(ORG_REPO, evt) == "issue"
 
-    # 普通场景保持 vod 启动
+    # 场景类型不再参与判定：标准场景同样按首节点启动（org_intake 的 tag=issue）
     _patch_scene(monkeypatch, nodes=ORG_NODES, scene_type="standard")
-    assert _org_scene_entry_role(NORMAL_REPO, evt) == ""
+    assert _scene_entry_role(NORMAL_REPO, evt) == "issue"
 
 
-def test_org_scene_entry_role_routes_vod_for_four_node_template(monkeypatch):
+def test_scene_entry_role_standard_scene_non_vod_first_node(monkeypatch):
+    """标准场景首节点不是 vod（sre-only / qa 开头 / issue 开头）时按首节点启动。
+
+    旧实现在非 org 场景一律回落 vod，随后被 3.4 场景节点校验判 not_in_scene
+    静默丢弃（建单后零事件、零任务、卡片无提示）。
+    """
+    evt = {"issue_id": "#7", "payload": {"issue": {"number": 7}}}
+
+    for nodes, expect in (
+        ([{"id": "sre", "tag": "sre", "next": "done", "handoff": "complete"}], "sre"),
+        ([{"id": "qa", "tag": "qa"}, {"id": "sre", "tag": "sre"}], "qa"),
+        ([{"id": "issue", "tag": "issue", "next": "coding"},
+          {"id": "coding", "tag": "coding"}], "issue"),
+        ([{"id": "coding", "tag": "编码阶段", "next": "qa"}], "coding"),
+    ):
+        _patch_scene(monkeypatch, nodes=nodes, scene_type="standard")
+        assert _scene_entry_role(NORMAL_REPO, evt) == expect
+
+
+def test_scene_entry_role_skips_disabled_leading_node(monkeypatch):
+    """首节点被禁用时取下一个可派发节点，避免落到必然被 not_in_scene 拦下的角色。"""
+    nodes = [
+        {"id": "vod", "tag": "vod", "enabled": False},
+        {"id": "qa", "tag": "qa", "next": "done", "handoff": "complete"},
+    ]
+    _patch_scene(monkeypatch, nodes=nodes, scene_type="standard")
+
+    evt = {"issue_id": "#8", "payload": {"issue": {"number": 8}}}
+    assert _scene_entry_role(NORMAL_REPO, evt) == "qa"
+
+
+def test_issue_opened_routes_standard_scene_first_node(monkeypatch):
+    """建单入口回归：标准场景首节点是 sre 时按 sre 起跑，不再回落 vod 被静默丢弃。"""
+    nodes = [{"id": "sre", "tag": "sre", "next": "done", "handoff": "complete"}]
+    cfg = {"scene_id": "sre-only-scene", "scene_type": "standard", "nodes": nodes}
+    monkeypatch.setattr(pipeline_config, "get_pipeline_config", lambda *a, **kw: cfg)
+    monkeypatch.setattr(session_store, "get_issue_scene",
+                        lambda *a, **kw: ("sre-only-scene", 0))
+
+    evt = {"issue_id": "#9", "payload": {"issue": {"number": 9}}}
+    agent, scene, is_recommend = _resolve_issue_opened_agent(
+        NORMAL_REPO, evt, attempts=1, interval=0)
+
+    assert agent == "sre"
+    assert scene == "sre-only-scene"
+    assert is_recommend is False
+
+
+def test_scene_entry_role_routes_vod_for_four_node_template(monkeypatch):
     """Issue #2321：4 节点组织场景首节点是 org_vod，入口必须路由 vod。"""
     _patch_scene(monkeypatch, nodes=ORG_NODES_V4)
 
     evt = {"issue_id": "#42", "payload": {"issue": {"number": 42}}}
-    assert _org_scene_entry_role(ORG_REPO, evt) == "vod"
+    assert _scene_entry_role(ORG_REPO, evt) == "vod"
 
     cfg = {"scene_id": SCENE_ID, "scene_type": "org", "nodes": ORG_NODES_V4}
     monkeypatch.setattr(pipeline_config, "get_pipeline_config", lambda *a, **kw: cfg)

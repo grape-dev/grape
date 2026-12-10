@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 443,
-  "min_endpoint_count": 398,
+  "endpoint_count": 444,
+  "min_endpoint_count": 399,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "rebase onto dev@fa438e4eea: restamp contracts, dual-scope lifecycle-events read",
-  "source_commit": "fa438e4eea"
+  "change_reason": "re-anchor footers after commit-body translation rewrote the PR history",
+  "source_commit": "eee92b0a8a"
 }

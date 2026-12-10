@@ -37,10 +37,6 @@ CANCELLABLE_ISSUE_STATUSES = ("active", "processing")
 _SWITCH_PREFIX = "issue-closed-autoclose:switch"
 _HANDLED_PREFIX = "issue-closed-autoclose:handled"
 
-_TRUE_VALUES = ("1", "true", "on", "yes")
-_FALSE_VALUES = ("0", "false", "off", "no")
-
-
 def _meta_get(key: str) -> str:
     try:
         from src.domains.mgmt.public import get_meta_value
@@ -58,46 +54,32 @@ def _meta_set(key: str, value: str) -> None:
         raise RuntimeError(f"issue-closed-autoclose: meta write not persisted ({key})")
 
 
-def _parse_switch(raw: str):
-    _v = str(raw or "").strip().lower()
-    if _v in _TRUE_VALUES:
-        return True
-    if _v in _FALSE_VALUES:
-        return False
-    return None
-
-
 def get_repo_switch(repo_key: str):
     """仓库级开关；未显式配置返回 None。"""
-    return _parse_switch(_meta_get(f"{_SWITCH_PREFIX}:repo:{repo_key}"))
+    from src.domains.runtime import meta_switch
+    return meta_switch.get_repo(_SWITCH_PREFIX, repo_key)
 
 
 def set_repo_switch(repo_key: str, enabled: bool) -> None:
-    _meta_set(f"{_SWITCH_PREFIX}:repo:{repo_key}", "1" if enabled else "0")
+    from src.domains.runtime import meta_switch
+    meta_switch.set_repo(_SWITCH_PREFIX, repo_key, enabled)
 
 
 def get_scene_switch(scene_id: str):
     """场景级开关；未显式配置返回 None。"""
-    if not scene_id:
-        return None
-    return _parse_switch(_meta_get(f"{_SWITCH_PREFIX}:scene:{scene_id}"))
+    from src.domains.runtime import meta_switch
+    return meta_switch.get_scene(_SWITCH_PREFIX, scene_id)
 
 
 def set_scene_switch(scene_id: str, enabled: bool) -> None:
-    if not scene_id:
-        raise ValueError("scene_id 不能为空")
-    _meta_set(f"{_SWITCH_PREFIX}:scene:{scene_id}", "1" if enabled else "0")
+    from src.domains.runtime import meta_switch
+    meta_switch.set_scene(_SWITCH_PREFIX, scene_id, enabled)
 
 
 def is_enabled(repo_key: str, scene_id: str = "") -> bool:
     """开关解析：仓库级优先 → 场景级 → 默认关闭。"""
-    repo = get_repo_switch(repo_key)
-    if repo is not None:
-        return bool(repo)
-    scene = get_scene_switch(scene_id)
-    if scene is not None:
-        return bool(scene)
-    return False
+    from src.domains.runtime import meta_switch
+    return meta_switch.is_enabled(_SWITCH_PREFIX, repo_key, scene_id, default=False)
 
 
 def event_unique_key(repo_key: str, issue_number, evt=None) -> str:

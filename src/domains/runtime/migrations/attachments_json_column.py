@@ -13,8 +13,8 @@ agent 只能回退解析评论签名 URL 再下载（Issue #2123 反馈，后台
 归属：agent_tasks 归 runtime（configs/table_ownership.json），补列 SQL 住本域
 migrations 下；注册由 src/api/db_setup.py 引导器做（字面量登记）。
 
-取号：#3759 口径——rebase 到基线 weekly-mys@34026471ba 后已占用末号 202612090001，
-顺延取 202612090002（原号 202612080001 被基线 repo-host-failures 改名迁移占用）。
+取号：#3759 口径——紧接本树既有末号 202612090001 取 202612090002（> 已发布基线
+max 202612060001）；原号 202612080001 已被基线 repo-host-failures 改名迁移占用。
 
 失败语义（对齐 202611280008）：非 owner 库（表缺失/跨库只读视图）→ 跳过不盖章，
 由 runtime 库收敛后下次启动重试；属主域守卫命中 → 显式抛错；post_check 探列齐全才盖章。

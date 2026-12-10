@@ -9961,6 +9961,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 if _guard.get("branch_delivered_hint"):
                     _branch_delivered_hint = _guard["branch_delivered_hint"]
             _write_askpass(issue_dir, repo_key)
+            _archive_stale = False
             if not reuse and _branch_reused and not _pr_head_mode:
                 # Issue #2281：分支 ref 仍在 → 上一轮 commit 随分支保留，标记
                 # 「已自动找回（source=branch）」，下一轮提示先重试 push。
@@ -9978,7 +9979,9 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 # Issue #5139：远端分支缺失的基线检出工位不恢复归档 bundle（那是
                 # feat/issue-N 的历史提交，恢复回去等于又造出「未交付分支」占位）。
                 _restore = restore_worktree_from_bundle(
-                    issue_dir, repo_key, issue_num, agent_type, token=token)
+                    issue_dir, repo_key, issue_num, agent_type, token=token,
+                    base_branch=base_branch)
+                _archive_stale = bool(_restore.get("stale"))
                 if _restore.get("ok"):
                     _mark_auto_restored(repo_key, issue_num, agent_type,
                                         head=_restore.get("head", ""),
@@ -10003,7 +10006,9 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             # `git status --porcelain` 核验；冲突保留现场、恢复失败输出可执行步骤。
             # 仅作者类 agent 的新建基线 worktree 执行，不动 inspector 审查基线。
             if (not reuse and not foreign_kept and not _baseline_checkout
-                    and not is_inspector_agent(agent_type)):
+                    and not is_inspector_agent(agent_type) and not _archive_stale):
+                # 归档出自已被重建的基线时，回放它的 dirty.patch/untracked 等于把
+                # 旧线内容搬回新基线；这份归档整体作废，未提交改动一并放弃。
                 try:
                     from src.domains.runtime.engine.worktree_guard import (
                         reconcile_archived_worktree_changes as _reconcile_changes)
@@ -10435,25 +10440,165 @@ def _mark_auto_restored(repo_key: str, issue_num, agent_type: str,
                     f"{repo_key} issue={issue_num} agent={agent_type}: {e}")
 
 
+_RESTORE_ANCHOR = "_grape_runtime_worktree_archive_restore_total"
+# 归档找回的结果枚举（有界标签）：每次派发都会走到这里，可巡检「哪些单在放弃找回」。
+RESTORE_RESULTS = ("restored", "no_bundle", "bundle_verify_failed",
+                   "archive_baseline_rewritten", "archive_base_tip_unknown",
+                   "archive_baseline_check_error", "fetch_failed", "reset_failed")
+
+
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    """取（或首次构造）观测 Counter —— 同一 registry 上始终只有一个实例。"""
+    from src.domains.insight import public as _obs_public
+
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception as _anchor_e:  # noqa: BLE001 - 只读 registry 时不设锚点，退化为原行为
+        log.debug(f"obs counter anchor unavailable: {type(_anchor_e).__name__}: {_anchor_e}")
+    return _counter
+
+
+_restore_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _restore_total = _obs_counter(
+        _RESTORE_ANCHOR,
+        "grape_runtime_worktree_archive_restore_total",
+        "worktree archive restore outcomes (per dispatch that rebuilds an issue worktree)",
+        ["result"])
+except Exception as _e:  # noqa: BLE001
+    _restore_total = None
+    log.warning(f"worktree archive restore counter unavailable: "
+                f"{type(_e).__name__}: {_e}")
+
+
+def _restore_result_label(res: dict) -> str:
+    """把返回字典的 reason 归约成有界标签（认识以外的原因记 unknown）。"""
+    reason = str(res.get("reason") or "").split(":", 1)[0].strip()
+    return reason if reason in RESTORE_RESULTS else "unknown"
+
+
+def _restore_metrics_inc(result: str) -> None:
+    """埋点失败不改变找回结论（Metrics 不可用 = 降级观测）。"""
+    if _restore_total is not None:
+        try:
+            _restore_total.labels(result=result).inc()
+        except Exception as _me:  # noqa: BLE001 - 埋点失败不影响找回结论
+            log.debug(f"repogit: restore metric inc failed result={result}: {_me}")
+
+
+def _archive_stale_reason(wt_dir: str, bundle_path: str, base_branch: str,
+                          token: str = "") -> str:
+    """归档是否属于被重写的基线（空串 = 可恢复）。
+
+    归档 manifest 记录的 base_tip 是归档时刻的基线 tip。基线被整批重建后，这份
+    归档的提交树整体落在旧线上：`reset --hard` 回工作区只会得到一个永远既 ahead
+    又 behind 的分叉，自愈 rebase 必然冲突。判据取 `merge-base --is-ancestor
+    <base_tip> origin/<baseline>`；无法判定（旧归档无 base_tip / 基线 ref 不可用）
+    返回空串，保持原恢复行为并在日志留痕。
+    """
+    if not bundle_path:
+        return ""
+    manifest_path = os.path.join(os.path.dirname(bundle_path), "manifest.json")
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+    except Exception:
+        log.warning(f"repogit: archive manifest unreadable, restore unguarded "
+                    f"{manifest_path}")
+        return ""
+    base_tip = str(manifest.get("base_tip") or "").strip()
+    if not base_tip:
+        log.warning(f"repogit: archive without base_tip, restore unguarded "
+                    f"{manifest_path}")
+        return ""
+    mb = base_branch or str(manifest.get("base_branch") or "").strip()
+    stored_ref = str(manifest.get("base_ref") or "").strip()
+    cands = ([f"origin/{mb}"] if mb else []) + ([stored_ref] if stored_ref else [])
+    ref = ""
+    for cand in dict.fromkeys(cands):
+        have_ref = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet", cand],
+                            token=token)
+        if have_ref is not None and have_ref.returncode == 0:
+            ref = cand
+            break
+    if not ref:
+        log.warning(f"repogit: archive base guard skipped, no baseline ref for "
+                    f"{manifest_path} in {wt_dir}")
+        return ""
+    have_tip = _run_git(["-C", wt_dir, "cat-file", "-e", f"{base_tip}^{{commit}}"],
+                        token=token)
+    if have_tip is None or have_tip.returncode != 0:
+        return "archive_base_tip_unknown"
+    anc = _run_git(["-C", wt_dir, "merge-base", "--is-ancestor", base_tip, ref],
+                   token=token)
+    if anc is None:
+        return "archive_baseline_check_error"
+    if anc.returncode == 0:
+        return ""
+    if anc.returncode == 1:
+        return "archive_baseline_rewritten"
+    return "archive_baseline_check_error"
+
+
 def restore_worktree_from_bundle(wt_dir: str, repo_key: str, issue_num,
-                                 agent_type: str = "", token: str = "") -> dict:
-    """Issue #2281：从最近归档 bundle 找回上一轮未推送 commit。
+                                 agent_type: str = "", token: str = "",
+                                 base_branch: str = "") -> dict:
+    """Issue #2281：从最近归档 bundle 找回上一轮未推送 commit（结果计入 result 计数器）。"""
+    res = _restore_worktree_from_bundle_impl(wt_dir, repo_key, issue_num,
+                                             agent_type, token, base_branch)
+    _restore_metrics_inc(_restore_result_label(res))
+    return res
+
+
+def _restore_worktree_from_bundle_impl(wt_dir: str, repo_key: str, issue_num,
+                                       agent_type: str = "", token: str = "",
+                                       base_branch: str = "") -> dict:
+    """校验归档并把它复位到工作区，返回 {"ok", "reason", "bundle_path", "head", "stale"}。
 
     调用时机：ensure_issue_worktree 已按基线新建 worktree（分支 ref 不可复用）
-    之后。流程 `bundle verify` → `git fetch <bundle>` → `git reset --hard
-    FETCH_HEAD`；只在新建的干净基线 worktree 上执行，不会覆盖当轮已有改动。
+    之后。流程 `bundle verify` → 归档基线守卫 → `git fetch <bundle>` →
+    `git reset --hard FETCH_HEAD`；只在新建的干净基线 worktree 上执行，不会覆盖
+    当轮已有改动。
 
-    返回 {"ok", "reason", "bundle_path", "head"}。无 bundle/校验失败/fetch 失败/
-    reset 失败 → ok=False 且不改变 worktree（保留基线现场），调用方仅告警，
-    不阻断建树（找回是增强，不是前置条件）。
+    归档的 base_tip 已不在当前基线上（基线整批重建）时放弃恢复并返回
+    reason=archive_baseline_rewritten：旧线整棵树回到工作区，基线闸门
+    （WORKSPACE_BASELINE_MISMATCH）在后续每次派发都会拒。
+
+    返回 {"ok", "reason", "bundle_path", "head", "stale"}。无 bundle/校验失败/
+    fetch 失败/reset 失败 → ok=False 且不改变 worktree（保留基线现场），调用方
+    仅告警，不阻断建树（找回是增强，不是前置条件）。
     """
-    res = {"ok": False, "reason": "no_bundle", "bundle_path": "", "head": ""}
+    res = {"ok": False, "reason": "no_bundle", "bundle_path": "", "head": "",
+           "stale": False}
     bundle_path = latest_archived_bundle(repo_key, issue_num, agent_type)
     if not bundle_path:
         return res
     res["bundle_path"] = bundle_path
     if not bundle_verify(wt_dir, bundle_path, token=token):
         res["reason"] = "bundle_verify_failed"
+        return res
+    stale = _archive_stale_reason(wt_dir, bundle_path, base_branch, token=token)
+    if stale:
+        res["reason"] = stale
+        res["stale"] = True
+        try:
+            from src.domains.runtime.engine.worktree_guard import mark_archive_stale
+            mark_archive_stale(
+                repo_key, issue_num, agent_type, stale,
+                manifest_path=os.path.join(os.path.dirname(bundle_path),
+                                           "manifest.json"))
+        except Exception as e:  # noqa: BLE001 - 标记失败不改变「放弃恢复」的结论
+            log.warning(f"repogit: mark archive stale failed {bundle_path}: {e}")
+        log.warning(f"repogit: archived bundle belongs to a rewritten baseline, "
+                    f"keep baseline worktree {repo_key} issue={issue_num} "
+                    f"agent={agent_type} reason={stale} bundle={bundle_path}")
         return res
     ok, err = fetch_from_bundle(wt_dir, bundle_path, token=token)
     if not ok:
@@ -10764,7 +10909,8 @@ def _unpushed_archive_start(issue_dir: str, token: str = "") -> str:
 
 
 def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, token: str = "",
-                                    task_id: str = "", pr_number="") -> bool:
+                                    task_id: str = "", pr_number="",
+                                    base_branch: str = "") -> bool:
     """任务终态清理 Issue 级 worktree（Issue #2514 收紧语义）。
 
     旧语义 = 仅当本地 HEAD 已与远程分支一致（已 push）才删，导致失败任务/未 push 轮次的
@@ -10825,6 +10971,7 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
                             f"failed) {repo_key} issue={issue_num} path={issue_dir}")
                 return False
         return cleanup_issue_worktree(repo_key, agent_type, issue_num, token=token,
+                                      base_branch=base_branch,
                                       reason="task_terminal", task_id=task_id,
                                       pr_number=pr_number)
     except Exception as e:

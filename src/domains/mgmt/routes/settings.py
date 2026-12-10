@@ -75,6 +75,115 @@ def _resolve_repo_key(owner_repo: str, provider: str = "") -> str:
         pass
     return rk
 
+
+def _norm_repo_key_list(raw_items) -> list[str]:
+    """绑定集合归一：换行/逗号切分 → strip → 平台前缀解析 → 去重（保序）。
+
+    Issue #5237 三个入口（创建 / 切换 scope / 全量替换绑定）共用同一实现：
+    同一份输入在任一入口都必须得到同一集合，否则授权边界会随入口漂移。
+    """
+    out: list[str] = []
+    for item in raw_items or []:
+        for part in str(item or "").replace("\n", ",").split(","):
+            raw = part.strip()
+            if not raw:
+                continue
+            key = _resolve_repo_key(raw)
+            if key and key not in out:
+                out.append(key)
+    return out
+
+
+def _repo_credential_snapshot(repo_key: str) -> "tuple[str, bool]":
+    """仓库级 bot 凭据快照 `(bot_token_status, has_credential)`（Issue #4411 单一读口）。
+
+    两个来源与解析链同口径：卡派生列（gitcode/github 有物理列）优先，卡列空平台
+    （gitee/gitlab 终态）读 rc 权威行。读失败不抛——健康状态是展示面，不能让读库
+    抖动把设置页整个打成 500。
+    """
+    _status = ""
+    _has = False
+    try:
+        from src.kernel.session_manager import db, db_lock
+        from src.kernel.repo_key import parse_repo_key
+        from src.domains.mgmt.vcs import create_provider as _cp_cfg
+        _provider_name, _, _ = parse_repo_key(repo_key)
+        _token_col = _cp_cfg(_provider_name).token_storage_field()
+        with db_lock:
+            c = db.cursor()
+            if _token_col:
+                c.execute(f"SELECT bot_token_status, {_token_col} FROM managed_repos "
+                          "WHERE repo_key=? LIMIT 1", (repo_key,))
+                _row = c.fetchone()
+                if _row:
+                    _status = _row[0] or ""
+                    _has = bool(_row[1])
+            else:
+                c.execute("SELECT bot_token_status FROM managed_repos "
+                          "WHERE repo_key=? LIMIT 1", (repo_key,))
+                _row = c.fetchone()
+                if _row:
+                    _status = _row[0] or ""
+        if not _has:
+            from src.domains.insight.public import repo_credential_value as _rc_val
+            _has = bool(_rc_val(repo_key, "bot"))
+    except Exception as e:  # noqa: BLE001 - 展示面读失败降级为「未知/无」
+        log.warning(f"settings: repo credential snapshot failed ({repo_key}): "
+                    f"{type(e).__name__}")
+    return _status, _has
+
+
+def _repo_credential_health(repo_key: str, bot_token_status: "str | None" = None,
+                            has_credential: "bool | None" = None) -> dict:
+    """仓库维度凭据健康状态投影（Issue #4411）。
+
+    到期语义唯一判定处仍是 `credential_expiry`（本函数只取数据 + 传参）；
+    到期时间来自绑定时 data-only 落的 rc `expires_at`（不新增表、不迁移）。
+    """
+    from src.domains.mgmt.user.credential_expiry import repo_credential_health
+    _status = bot_token_status if bot_token_status is not None else ""
+    _has = bool(has_credential) if has_credential is not None else False
+    if bot_token_status is None or has_credential is None:
+        _probe_status, _probe_has = _repo_credential_snapshot(repo_key)
+        if bot_token_status is None:
+            _status = _probe_status
+        if has_credential is None:
+            _has = _probe_has
+    _exp = ""
+    if _has:
+        try:
+            from src.domains.insight.public import repo_credential_value as _rc_val
+            _exp = str(_rc_val(repo_key, "expires_at") or "")
+        except Exception:  # noqa: BLE001 - 无到期行即「平台不给信息」
+            _exp = ""
+    return repo_credential_health(
+        _exp, marked_expired=((_status or "") == "expired"), has_credential=_has)
+
+
+def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
+    """Issue #5237 授权边界：绑定仓库必须都在调用方可见仓库集合内。
+
+    复用 `mgmt.public.user_repo_keys_by_username` + `repo_key.bare_matches`（与
+    提交审查意见同口径，不新增第二套成员判据）：任一目标仓不在调用方已加入的仓库
+    集合内即 403。跨项目/跨组织共享为 Issue 范围外。
+    """
+    from src.kernel.repo_key import bare_matches
+
+    username = (user.get("username") or "").strip()
+    visible_bare: list[str] = []
+    if username:
+        try:
+            from src.domains.mgmt.public import user_repo_keys_by_username
+            visible_bare = [from_repo_key(k) for k in (user_repo_keys_by_username(username) or []) if k]
+        except Exception as _e_vis:  # noqa: BLE001 - 读不到可见集合时 fail-closed（下面 403）
+            log.warning(f"_assert_caller_owns_repos: resolve visible repos failed user={username}: {_e_vis}")
+            visible_bare = []
+    for rk in repo_keys or ():
+        if not any(bare_matches(rk, vb) for vb in visible_bare):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": f"无权绑定仓库: {from_repo_key(rk)}"})
+
+
 @router.get("/credentials", operation_id="settings_credentials_get", summary="Get third-party credential status", description="Returns the status of third-party credentials (VCS platform PATs from the platform-card catalog, plus huawei-cloud/codearts) for the current user. Credential secrets (AK/SK/tokens) are never returned in plaintext; only existence flags are exposed.")
 def get_credentials(user: dict = Depends(require_no_session_token), repo_key: str = ""):
     # 契约登记（2026-11-18，#3200）：legacy 键 gitcode.api_token_exists / github.token_exists
@@ -931,42 +1040,20 @@ def get_gitcode_repo_config(owner: str, repo: str,
             bot_username = r.get("bot_username", "") or bot_username
             break
 
-    # R16.2.3: 返回仓库级 bot token 状态
-    _bot_token_status = ""
-    _has_repo_bot_token = False
-    try:
-        from src.kernel.session_manager import db, db_lock
-        # FR-21.4: 按 repo_key 前缀选列（D43/S63：列名卡派生）
-        from src.kernel.repo_key import parse_repo_key
-        from src.domains.mgmt.vcs import create_provider as _cp_cfg
-        _provider_name, _, _ = parse_repo_key(_rk)
-        _token_col = _cp_cfg(_provider_name).token_storage_field()
-        if _token_col:
-            with db_lock:
-                c = db.cursor()
-                c.execute(f"SELECT bot_token_status, {_token_col} FROM managed_repos WHERE repo_key=? LIMIT 1", (_rk,))
-                _row = c.fetchone()
-                if _row:
-                    _bot_token_status = _row[0] or ""
-                    _has_repo_bot_token = bool(_row[1])
-        else:
-            # F4/D106：卡列空平台（gitee/gitlab 终态）→ 状态列 + rc 权威行
-            from src.domains.mgmt.user.db import get_repo_credential_value
-            with db_lock:
-                c = db.cursor()
-                c.execute("SELECT bot_token_status FROM managed_repos WHERE repo_key=? LIMIT 1", (_rk,))
-                _row = c.fetchone()
-            if _row:
-                _bot_token_status = _row[0] or ""
-                _has_repo_bot_token = bool(get_repo_credential_value(_rk, "bot"))
-    except Exception:
-        pass
+    # R16.2.3: 返回仓库级 bot token 状态（Issue #4411：读口收敛到 _repo_credential_snapshot，
+    # 健康状态与存在性必须同源，否则「有凭据」与「健康」两处会读出不同答案）
+    _bot_token_status, _has_repo_bot_token = _repo_credential_snapshot(_rk)
 
     return {
         "devops_bot_token_exists": bool(bot_token),
         "has_repo_bot_token": _has_repo_bot_token,
         "resolved_token_level": _resolved_level,
         "bot_token_status": _bot_token_status,
+        # Issue #4411：仓库维度凭据健康状态（ok/soon/expired/unknown/none，
+        # 判定复用 credential_expiry；前端只渲染，不再自己算天数）
+        "credential_health": _repo_credential_health(
+            _rk, bot_token_status=_bot_token_status,
+            has_credential=_has_repo_bot_token),
         "webhook_url": user_db.get_webhook_url() or "",
         "bot_username": bot_username,
     }
@@ -1035,12 +1122,13 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
             pass  # 查询失败不阻断
 
     _wf_warnings: list[str] = []
+    _verified_login = ""
+    _verified = False
     if body.bot_token and not _is_placeholder(body.bot_token):
         token = body.bot_token.strip()
         # FR-9.1: verify token 有效性（与 R15 同口径）
         from src.domains.mgmt.vcs import create_provider_from_repo_key
         _vcs_provider = create_provider_from_repo_key(repo_key)
-        _verified_login = ""
         _bot_headers: dict = {}
         try:
             # Reuse the baseline header capture (#3386 verify_token_with_headers) so
@@ -1051,7 +1139,27 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
             else:
                 _info = _vcs_provider.verify_token(token)
             _verified_login = str((_info or {}).get("login") or "").strip()
-        except Exception:
+            _verified = True
+        except Exception as _ve:  # noqa: BLE001 - 失败必须分档，不许折叠成通用 400
+            # Issue #4411「保存并验证」：验证失败的**原因**必须可判定，且验证发生在
+            # 写库之前——失败即未保存（不吞保存结果）。三档口径与
+            # `bind_repo_bot_token`（PUT /repos/{owner}/{repo}/bot-token）对齐：
+            #   401  → 401 CREDENTIAL_TOKEN_REJECTED_UPSTREAM（仓库凭据失效，含仓库名/端点）
+            #   无状态码（provider 构造失败/网络）→ 502 TOKEN_VERIFY_UNAVAILABLE
+            #   其余 4xx/5xx → 保留 400 TOKEN_INVALID（既有语义）
+            from src.kernel.credential_errors import (
+                CredentialErrorCode, as_repo_credential_error, credential_error_detail)
+            _provider_name = repo_key.split(":", 1)[0] if ":" in repo_key else ""
+            _rejected = as_repo_credential_error(
+                _ve, provider=_provider_name, repo_key=repo_key)
+            if _rejected is not None:
+                raise HTTPException(status_code=401, detail=_rejected.detail())
+            from src.domains.runtime.vcs.token_error import extract_http_status_from_exc
+            if not extract_http_status_from_exc(_ve):
+                log.warning(f"settings: bot token verify channel failed for {repo_key}: "
+                            f"{type(_ve).__name__}")
+                raise HTTPException(status_code=502, detail=credential_error_detail(
+                    CredentialErrorCode.TOKEN_VERIFY_UNAVAILABLE.value, _provider_name))
             raise HTTPException(status_code=400, detail={
                 "code": 400, "error_code": "TOKEN_INVALID",
                 "message": "Bot Token 无效，请检查后重试"
@@ -1108,6 +1216,22 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
                                    "capability": bool(_wf_cap), "source": "settings_gitcode_repo"})
             except Exception as _wfe:
                 _log.warning(f"settings: persist workflows_write failed: {_wfe}")
+        # Issue #4411：到期信息 data-only 落既有 rc 行（复用 #4301 workflows_write
+        # 同款写法：不新增表、不新增列、不迁移）。平台不提供到期信息（GitHub PAT）
+        # 时跳过——健康状态会如实报 none，不猜测 ok。
+        try:
+            _exp_meta = _vcs_provider.token_expiry(token) or {}
+        except Exception:  # noqa: BLE001 - 取不到到期信息不影响保存
+            _exp_meta = {}
+        _exp_at = str(_exp_meta.get("expires_at") or "")
+        if _exp_at:
+            try:
+                from datetime import datetime, timezone
+                from src.domains.insight.public import upsert_repo_credential_value as _rc_upsert
+                _rc_upsert(repo_key, "expires_at", _exp_at,
+                           datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+            except Exception as _exp_e:  # noqa: BLE001 - 到期投影失败不阻断保存
+                _log.warning(f"settings: persist expires_at failed: {_exp_e}")
     else:
         _result = {"ok": True, "warning": "", "related_repos": []}
     if body.bot_username:
@@ -1117,6 +1241,12 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
         update_managed_repo_bot_username(repo_key, body.bot_username)
     # FR-20.11: 返回 warning + related_repos
     _response: dict = {"message": "GitCode Repo 配置已更新"}
+    # Issue #4411「保存并验证」回执：让前端能明确区分「保存成功且已通过上游验证」与
+    # 「保存成功但本次没带新凭据」，不必靠猜。敏感值不回显（只有 login 与状态）。
+    _response["verified"] = bool(_verified)
+    if _verified_login:
+        _response["verified_login"] = _verified_login
+    _response["credential_health"] = _repo_credential_health(repo_key)
     if _result.get("warning"):
         _response["warning"] = _result["warning"]
     _scope_warnings = list(_wf_warnings)
@@ -1345,7 +1475,7 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
         cid = rt.get("credential_id") or 0
         cred = cred_map.get(cid) or {"name": "", "device_name": "", "scope": "global",
                                      "owner_name": "", "owner_id": "", "last_ip": ""}
-        if not _visible_credential(cid, cred["scope"], cred["owner_name"], cred["owner_id"], from_repo_key(cred.get("repo_key", ""))):
+        if not _visible_credential(cid, cred["scope"], cred["owner_name"], cred["owner_id"], from_repo_key(cred.get("repo_key", "")), cred.get("repo_keys") or ()):
             continue
         # Issue #4917：逐条下发角色标签修改能力位（缺省 false 由前端保守处理）。
         # 判定与写接口共用 user_can_edit_runtime_tags，禁止第二套口径。
@@ -1720,6 +1850,21 @@ def _build_cred_map(db, db_lock) -> dict:
                          "repo_key": crepo_key or "", "org_id": corg_id or "",
                          "spec": cspec or "",
                          "cred_type": ccred_type or "worker", "platform": cplatform or ""}
+    # Issue #5237：绑定仓库集合（多仓）——一次批量取，repo 作用域并用主仓库兜底
+    # （回填未跑/旧行只写 owner_id 时等价单元素集合），供可见性闭包与详情展示使用。
+    try:
+        _bound_map = _rt.credential_repo_map(list(cred_map.keys()))
+    except Exception as _e_bound:  # noqa: BLE001 - 读不到集合时退回主仓库单值
+        log.debug(f"settings: credential_repo_map failed, fallback to primary only: {_e_bound}")
+        _bound_map = {}
+    for _cid_k, _rec in cred_map.items():
+        _keys = list(_bound_map.get(int(_cid_k), []))
+        if (_rec.get("scope") or "") == "repo":
+            for _raw_k in (_rec.get("repo_key"), _rec.get("owner_id")):
+                _k = str(_raw_k or "").strip()
+                if _k and _k not in _keys:
+                    _keys.append(_k)
+        _rec["repo_keys"] = _keys
 
     # [沙箱迁移 i7] 沙箱凭据关联的平台 id + 启用态（设备卡片禁用徽标 / 跳 Provider 详情用）
     # grape_t_sandbox_provider_config 归 mgmt：mgmt 进程本地游标
@@ -1744,7 +1889,7 @@ def _make_visible_credential_fn(uname: str, user_repos: set, repo_filter: str = 
     repo_filter: 当前仓库 full_name（无前缀），非空时 repo scope 仅允许该仓库（Issue #277 数据隔离）
     """
     def _visible_credential(cid: int, cscope: str, cowner_name: str, cowner_id: str,
-                            crepo_key: str = "") -> bool:
+                            crepo_key: str = "", crepo_keys=()) -> bool:
         if not cid:                      # credential_id=0（历史本机引擎）
             return True
         if cscope == "global":
@@ -1754,15 +1899,19 @@ def _make_visible_credential_fn(uname: str, user_repos: set, repo_filter: str = 
         if cscope == "repo":
             # owner_id 为空（历史转换入口没写）时回退用 cred 的 repo_key（防御性，
             # 2026-10-16：转换后设备对仓库成员不可见的根因）
+            # Issue #5237：绑定集合（多仓）∪ 主仓库 = 有效仓库集合，判定改为「有交集」。
             _rk = from_repo_key(cowner_id) or from_repo_key(crepo_key)
+            _crepo_set = {from_repo_key(k) for k in (crepo_keys or ()) if k}
+            if _rk:
+                _crepo_set.add(_rk)
             # repo_filter 非空（Issue #277 数据隔离）：仅允许当前仓库的设备/引擎
             if repo_filter:
-                return _rk == repo_filter
+                return repo_filter in _crepo_set
             if cowner_name == uname:
                 return True
             # repo_key 存储为 gitcode:owner/repo（带前缀），user_repos 无前缀
             # 统一用 from_repo_key 剥前缀后比对（Issue #248）
-            return _rk in user_repos
+            return bool(_crepo_set & set(user_repos or ()))
         return False
     return _visible_credential
 
@@ -1825,7 +1974,7 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         cred = cred_map.get(cid)
         if not cred:
             continue  # cred_map 已被组织过滤 — 不在 map 中的凭据跳过
-        if not visible_credential(cid, cred.get("scope", "global"), cred.get("owner_name", ""), cred.get("owner_id", ""), from_repo_key(cred.get("repo_key", ""))):
+        if not visible_credential(cid, cred.get("scope", "global"), cred.get("owner_name", ""), cred.get("owner_id", ""), from_repo_key(cred.get("repo_key", "")), cred.get("repo_keys") or ()):
             continue
         # P4：删视图后 agent_runtimes 走 lib 读
         from src.kernel.domain_read import runtime_lib as _rt_lib_lr
@@ -2385,6 +2534,9 @@ class RuntimeCredBody(BaseModel):
     name: str
     scope: str = "user"       # user(个人)/repo(仓库)/global(全局)，默认个人
     repo_key: str = ""        # scope=repo 时必填（目标仓库全名，如 owner/repo）
+    # Issue #5237：scope=repo 时可一次绑定多个仓库（与 repo_key 并存，取并集，
+    # 集合首个为主仓库）；空列表等价于只绑 repo_key。
+    repo_keys: list[str] = []
     cred_type: str = "worker" # worker(普通设备)/sandbox(沙箱 worker)——[沙箱迁移] i7 移植
     platform: str = ""        # cred_type=sandbox 时必填（沙箱平台，如 cubesandbox/devbox）
     # [endpoint 直接入库] 平台连接信息——生成时直接写入 Provider（endpoint/api_key 加密），
@@ -2401,6 +2553,17 @@ class RuntimeCredBody(BaseModel):
     # 写 Provider；范围 1~20（与 sandbox-providers 面同口径，越界回落 10）。
     # 缺省 10；devbox 第四卡与通用沙箱凭据表单共用本通道。
     max_sandboxes: int = 10
+
+def _apply_credential_repo_keys(cid, repo_keys, scope: str = "") -> list[str]:
+    """把绑定集合落到 runtime 域（Issue #5237），返回生效后的集合（已剥平台前缀）。
+
+    绑定集合是授权与派发判定的事实源，写失败必须上抛（不静默丢集合）。
+    """
+    from src.kernel.repo_key import from_repo_key as _frk
+
+    keys = _rt.set_credential_repos(int(cid), list(repo_keys or []), scope=scope or "")
+    return [_frk(k) for k in keys]
+
 
 def _normalize_scope(scope: str) -> str:
     s = _SCOPE_ALIAS.get((scope or "").strip().lower())
@@ -2491,12 +2654,18 @@ def create_runtime_credential(body: RuntimeCredBody,
     if _is_admin_ctx:
         owner = f"admin:{owner}" if owner else "admin:console"
     repo_key = ""
+    # Issue #5237：scope=repo 的多仓绑定集合（归一/去空/去重，集合首个为主仓库）。
+    # repo_keys 与 repo_key 并存时取并集，兼容旧客户端只传单值。
+    _repo_keys: list[str] = []
     if scope in ("repo", "user"):
-        raw_key = (body.repo_key or "").strip()
-        if scope == "repo" and not raw_key:
+        _repo_keys = _norm_repo_key_list(
+            [*(body.repo_keys or []), (body.repo_key or "")])
+        if scope == "repo" and not _repo_keys:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库范围凭据必须指定 repo_key"})
-        if raw_key:
-            repo_key = _resolve_repo_key(raw_key)
+        repo_key = _repo_keys[0] if _repo_keys else ""
+        # Issue #5237 授权边界：绑定仓库必须都在调用方可见仓库集合内（跨组织/越权 403）
+        if scope == "repo":
+            _assert_caller_owns_repos(user, _repo_keys)
     # 解析当前组织 org_id
     _org_id = user.get("org_id", "")
     _is_personal = is_org_personal(_org_id) if _org_id else True
@@ -2551,6 +2720,27 @@ def create_runtime_credential(body: RuntimeCredBody,
         if _cc_res.get("action") == "duplicate":
             raise HTTPException(status_code=400, detail={"code": 400, "message": f"凭据名称已存在（全局唯一）: {name}"})
         cred_id = int(_cc_res.get("id") or 0)
+    # Issue #5237：落多仓绑定集合。主仓库已由插入原语写入 repo_key/owner_id；集合变更时
+    # 由 set_credential_repos 同步主仓库，保证引擎注册/场景同步等单值消费方与集合一致。
+    # 写失败不静默：绑定集合是授权事实源，缺集合会让凭据在多仓下静默不可用。
+    if scope == "repo" and cred_id > 0 and len(_repo_keys) > 0:
+        try:
+            _rt.set_credential_repos(cred_id, _repo_keys, scope="repo")
+        except Exception as _e_rk:
+            log.error(f"create_runtime_credential: 写入多仓绑定失败 cid={cred_id} "
+                      f"repo_keys={_repo_keys}: {_e_rk}")
+            # CS3-08：凭据行已落库但绑定集合失败 → 补偿删除半成品实体，
+            # 否则用户按提示重试会命中同名唯一约束，只能先删再建。
+            try:
+                _rt.delete_runtime_credential(str(cred_id))
+            except Exception as _e_rb:  # noqa: BLE001 - 补偿失败不能让原始错误丢失
+                log.error(f"create_runtime_credential: 补偿删除失败 cid={cred_id}: {_e_rb}")
+                raise HTTPException(status_code=500, detail={
+                    "code": 500,
+                    "message": f"凭据已创建但仓库绑定写入失败，且补偿删除失败，"
+                               f"请手动删除后重试: {_e_rk}"})
+            raise HTTPException(status_code=500, detail={
+                "code": 500, "message": f"仓库绑定写入失败，已回滚新建凭据，请重试: {_e_rk}"})
     # [endpoint 直接入库] 沙箱凭据：同时在云沙箱 Provider 侧登记一条（幂等，按
     # runtime_credential_id 一凭据一 Provider）——生成时即写入平台连接信息（i7 移植）
     _sb_warnings: list[str] = []
@@ -2690,6 +2880,8 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
 class CredScopeBody(BaseModel):
     scope: str = "user"
     repo_key: str = ""
+    # Issue #5237：切换为 repo 时可一次给出完整绑定集合（全量替换，集合首个为主仓库）
+    repo_keys: list[str] = []
 
 @router.put("/runtime-credentials/{cid}/scope", operation_id="settings_runtime_credential_scope", summary="Change credential scope", description="Switches a credential scope (repo/personal). Owner-only, active-only; global is not allowed.")
 def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(require_org_member)):
@@ -2699,9 +2891,22 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
     if scope == "global":
         raise HTTPException(status_code=400, detail={"code": 400, "message": "不允许设为全局，仅可切换仓库/个人"})
     raw_key = (body.repo_key or "").strip()
-    if scope == "repo" and not raw_key:
+    # Issue #5237 A9：绑定集合只属于 repo 作用域。非 repo 传入仓库键会写出
+    # 与 scope 不符的绑定行，令非成员借绑定表命中看到凭据——入口直接拒绝。
+    if scope != "repo" and (raw_key or any(
+            str(_item or "").strip() for _item in (body.repo_keys or []))):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "repo_key_not_allowed",
+            "message": "非仓库作用域不允许指定 repo_key/repo_keys"})
+    # Issue #5237：全量替换绑定集合（repo_keys 与 repo_key 并存时取并集，集合首个为主仓库）
+    _scope_keys: list[str] = _norm_repo_key_list(
+        [*(body.repo_keys or []), raw_key])
+    if scope == "repo" and not _scope_keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库 scope 需填写 repo_key"})
-    repo_key = _resolve_repo_key(raw_key) if raw_key else ""
+    # Issue #5237 授权边界：切换 scope 时绑定集合同样必须都在调用方可见仓库内
+    if scope == "repo":
+        _assert_caller_owns_repos(user, _scope_keys)
+    repo_key = _scope_keys[0] if _scope_keys else ""
     # Issue #371：切换 scope 时同步 org_id，消除「scope 已改但 org_id 仍是旧归属」的脏数据。
     # - repo scope：org_id 对齐到仓库所属组织（managed_repos.org_id 权威单一来源），无组织归属时置 ''；
     #   这样非个人组织视图按 org_id 过滤时 repo scope 引擎不会被错误滤除。
@@ -2739,6 +2944,9 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
         #   判断走 from_repo_key(owner_id) in user_repos，owner_id 为空 → 同仓库其他成员永远看不到）；
         # - user scope：owner_id 清空（user scope 注册时按 owner_name 从 grape_accounts 重算，不依赖此字段）。
         _new_owner_id = repo_key if (scope == "repo" and repo_key) else ""
+        # Issue #5237 C3：切换 scope 会全量重写绑定集合（授权/派发边界随之改变），
+        # 审计需要旧集合做对比，必须在覆写前取。
+        _old_scope_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(int(cid)) or []]
         # P3-5f-2：凭据行 + 引擎行 + 重名合并全在 runtime 域 → 一个组合原语（同步直连，切 scope 要立刻生效）
         from src.kernel.domain_read import runtime_lib as _rt_lib_csc
         _rt_csc = _rt_lib_csc(foreign_only=True)
@@ -2748,15 +2956,89 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
             log.info(f"Credential scope changed via lib: cid={cid} scope={scope} "
                      f"repo_key={repo_key} org_id={_new_org_id} engines={_csc.get('engines')} "
                      f"merged={_csc.get('merged')}")
-            return {"scope": scope, "repo_key": repo_key}
-        # 凭据行 + 引擎行 + 同凭据重名合并是一个运行域组合原语（一次事务）；
-        # 单库拓扑回落进程库，三库拓扑走 owner 连接 —— 与 lib 分支同一实现。
-        _csc = _rt.change_credential_scope(str(cid), scope, repo_key or "",
-                                           _new_owner_id, _new_org_id)
-        log.info(f"Credential scope changed: cid={cid} scope={scope} repo_key={repo_key} "
-                 f"engines={_csc.get('engines')} merged={_csc.get('merged')}")
-    log.info(f"Credential scope changed: cid={cid} scope={scope} repo_key={repo_key} org_id={_new_org_id}")
-    return {"scope": scope, "repo_key": repo_key}
+            _applied = _apply_credential_repo_keys(cid, _scope_keys, scope)
+        else:
+            # 凭据行 + 引擎行 + 同凭据重名合并是一个运行域组合原语（一次事务）；
+            # 单库拓扑回落进程库，三库拓扑走 owner 连接 —— 与 lib 分支同一实现。
+            _csc = _rt.change_credential_scope(str(cid), scope, repo_key or "",
+                                               _new_owner_id, _new_org_id)
+            log.info(f"Credential scope changed: cid={cid} scope={scope} repo_key={repo_key} "
+                     f"engines={_csc.get('engines')} merged={_csc.get('merged')}")
+            _applied = _apply_credential_repo_keys(cid, _scope_keys, scope)
+    # Issue #5237 架构守护 C3：切换 scope 直接改变授权/派发边界，普通 log 无
+    # append-only 链；detail 只记 cid/旧新集合/scope/operator，不落密钥。
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("runtime_credential_scope_changed",
+                  user_id=str(user.get("id") or ""),
+                  operator_id=str(user.get("id") or ""),
+                  ip=str(user.get("ip") or user.get("client_ip") or ""),
+                  detail={"cred_id": int(cid),
+                          "scope": scope,
+                          "old_repo_keys": _old_scope_keys,
+                          "new_repo_keys": _applied,
+                          "operator": str(user.get("username") or "")})
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断已生效的 scope 写入
+        log.warning("runtime credential scope audit log failed: %s", _ae)
+    log.info(f"Credential scope changed: cid={cid} scope={scope} repo_key={repo_key} org_id={_new_org_id} "
+             f"repo_keys={_applied}")
+    return {"scope": scope, "repo_key": repo_key, "repo_keys": _applied}
+
+class CredReposBody(BaseModel):
+    # Issue #5237：全量替换绑定集合（集合首个为主仓库；空列表拒绝——repo 凭据至少绑一仓）
+    repo_keys: list[str] = []
+
+@router.put("/runtime-credentials/{cid}/repos",
+            operation_id="settings_runtime_credential_repo_bindings",
+            summary="Update credential repo bindings",
+            description="Replaces the bound repository set of a repo-scoped credential. Owner-only, active-only, repo scope only.")
+def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(require_org_member)):
+    """全量替换 repo 作用域凭据的绑定仓库集合（Issue #5237）。
+
+    授权边界 = 绑定集合 ∪ 项目成员：增删绑定即改变该凭据可被哪些仓库的流水线
+    与引擎派发使用，因此仅 owner 可改、仅 active 可改、仅 repo 作用域可改。
+    """
+    _cid = int(cid or 0)
+    if _cid <= 0:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "凭据 id 无效"})
+    # 全量替换语义——去空/去重后至少保留一个仓库，避免把凭据改成「无主仓库」导致
+    # 派发断链（不再需要仓库凭据请改用 scope 切换为个人）。
+    _keys: list[str] = _norm_repo_key_list(body.repo_keys or [])
+    if not _keys:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "至少需要绑定一个仓库"})
+    # Issue #5237 授权边界：全量替换后的绑定集合同样必须都在调用方可见仓库内
+    _assert_caller_owns_repos(user, _keys)
+    row = _rt.read_one_any("runtime_credential_scope_owner_status", (_cid,))
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
+    _cscope, _cowner, _cstatus = (row[0] or ""), (row[1] or ""), (row[2] or "")
+    if _cstatus != "active":
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可修改绑定仓库"})
+    if _cscope != "repo":
+        raise HTTPException(status_code=400, detail={"code": 400,
+                          "message": "仅仓库作用域凭据支持绑定仓库（个人/全局作用域不适用）"})
+    if _cowner != (user.get("username") or ""):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可修改绑定仓库"})
+    _old_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(_cid)]
+    _applied = _apply_credential_repo_keys(_cid, _keys, "repo")
+    log.info(f"Credential repo bindings updated: cid={_cid} repo_keys={_applied} "
+             f"by={user.get('username') or ''}")
+    # Issue #5237 架构守护 C3：全量替换绑定集合直接改变授权/派发边界，普通 log 无
+    # append-only 链；detail 只记 cid/旧新集合/operator，不落密钥。
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("runtime_credential_repos_updated",
+                  user_id=str(user.get("id") or ""),
+                  operator_id=str(user.get("id") or ""),
+                  ip=str(user.get("ip") or user.get("client_ip") or ""),
+                  detail={"cred_id": _cid,
+                          "old_repo_keys": _old_keys,
+                          "new_repo_keys": _applied,
+                          "operator": str(user.get("username") or "")})
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断已生效的绑定写入
+        log.warning("runtime credential repos audit log failed: %s", _ae)
+    return {"id": _cid, "repo_key": _applied[0] if _applied else "",
+            "repo_keys": _applied}
 
 @router.get("/runtime-credentials", operation_id="settings_runtime_credentials", summary="List runtime credentials", description="Lists runtime credentials without token_hash/plaintext.")
 def list_runtime_credentials(user: dict = Depends(require_org_member)):
@@ -2774,7 +3056,9 @@ def list_runtime_credentials(user: dict = Depends(require_org_member)):
         return {"credentials": [
             {**row, "last_seen_at": normalize_event_time(row["last_seen_at"]),
              "created_at": normalize_event_time(row["created_at"]),
-             "repo_key": from_repo_key(row["repo_key"] or "")}
+             "repo_key": from_repo_key(row["repo_key"] or ""),
+             # Issue #5237：完整绑定集合（剥平台前缀，前端展示/增删用）
+             "repo_keys": [from_repo_key(k) for k in (row.get("repo_keys") or [])]}
             for row in _rc_lib.list_runtime_credentials(org_id or "", _is_personal)
         ]}
     with db_lock:
@@ -2785,12 +3069,24 @@ def list_runtime_credentials(user: dict = Depends(require_org_member)):
         else:
             # 个人组织或未指定：显示全部（兼容现有行为）
             _rc_rows = _rt.read_all_any("runtime_credentials_list")
-        return {"credentials": [
-            {"id": r[0], "name": r[1], "device_name": r[2] or "", "scope": r[3],
-             "owner_id": r[4], "owner": r[5] or "", "status": r[6], "last_seen_at": normalize_event_time(r[7]), "created_at": normalize_event_time(r[8]),
-             "repo_key": from_repo_key(r[9] or "")}
-            for r in _rc_rows
-        ]}
+        # Issue #5237：绑定集合一次批量取（按 credential_id 分组，避免逐行查询）
+        _rc_bound = _rt.credential_repo_map([int(r[0]) for r in _rc_rows if r and r[0]])
+        _rc_out = []
+        for r in _rc_rows:
+            _keys = list(_rc_bound.get(int(r[0]), []))
+            if str(r[3] or "") == "repo":
+                for _raw in (r[9] or "", r[4] or ""):
+                    _key = str(_raw or "").strip()
+                    if _key and _key not in _keys:
+                        _keys.append(_key)
+            _rc_out.append(
+                {"id": r[0], "name": r[1], "device_name": r[2] or "", "scope": r[3],
+                 "owner_id": r[4], "owner": r[5] or "", "status": r[6],
+                 "last_seen_at": normalize_event_time(r[7]),
+                 "created_at": normalize_event_time(r[8]),
+                 "repo_key": from_repo_key(r[9] or ""),
+                 "repo_keys": [from_repo_key(k) for k in _keys]})
+        return {"credentials": _rc_out}
 
 def _cleanup_scene_engine_runtime_ids(rid_list: list):
     """清理场景配置中引用了即将被删除的 runtime_id 的 engine_runtime_ids（Issue #250）。

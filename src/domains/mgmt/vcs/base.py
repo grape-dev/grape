@@ -110,6 +110,26 @@ class TokenCapability(ABC):
 class RepoCapability(ABC):
     """仓库读写能力（建仓 / 协作者 / 仓库列举）。"""
 
+    #: Issue #5993 能力位：默认平台不具备归档读取/权限探针，适配器覆写方法并置 True。
+    supports_fetch_archive: bool = False
+    supports_permission_probe: bool = False
+    supports_assignee_member_check: bool = False
+
+    def fetch_archive(self, owner: str, repo: str, branch: str = "",
+                      token: str = "") -> dict:
+        """读取仓库指定分支归档（bytes）。默认显式 unsupported（fail-closed）。"""
+        return {"ok": False, "unsupported": True,
+                "error": f"该平台暂不支持来源归档读取: {self.provider_name}"}
+
+    def set_default_branch(self, api_token: str, owner: str, repo: str,
+                           branch: str) -> bool:
+        """把已存在分支设为仓库默认分支；默认平台不支持 → False（best-effort）。"""
+        return False
+
+    def token_login_status(self, token: str) -> dict:
+        """令牌有效性探针：{status, login}；默认平台不支持 → 0/空（保守 unknown）。"""
+        return {"status": 0, "login": ""}
+
     def create_repo(self, api_token: str, name: str, description: str = "",
                     private: bool = False, owner: str = "", path: str = "") -> dict:
         """D42/S62 端口：在 token 用户名下建仓，返回平台 repo dict。
@@ -281,6 +301,16 @@ class GenericVcsProvider(VCSProvider):
             log.warning(f"vcs upstream {self._card.provider} {method} "
                         f"{self._card.api_base}{_log_path} -> {e.code} "
                         f"{( _time.monotonic() - _t0) * 1000:.0f}ms")
+            if int(getattr(e, "code", 0) or 0) == 401:
+                # Issue #4411：上游 401 只说明「凭据在但被拒」，与会话登录是两种凭据。
+                # 抛携带 provider/endpoint 的仓库凭据失效错误（端点剥 query，防
+                # access_token 外泄），让每一层都渲染「仓库凭据」而不是猜。
+                from src.kernel.credential_errors import RepoCredentialRejectedError
+                raise RepoCredentialRejectedError(
+                    provider=self._card.provider,
+                    endpoint=f"{self._card.api_base}{_log_path}",
+                    upstream=(str(getattr(e, "msg", "") or "") or "Bad credentials"),
+                ) from e
             raise RuntimeError(
                 f"{self._card.name} API {method} {path} failed ({e.code}): {e}"
                 + (f" | {_detail}" if _detail else "")) from e

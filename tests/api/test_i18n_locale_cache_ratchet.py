@@ -23,16 +23,16 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '0a7964c4e2eb21fc'  # merged ours+dev locale union recomputed
+LOCALE_FINGERPRINT = '5014484cd60b9884'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
 # 2026-12-08：#5486 followup 同款抬档（162→163 / 20261208-6→-7 / 124→125×2）。
 CACHE_VER = {
-    'index.html': ('172', '53'),
-'admin.html': ('20261208-14', '20261114-23'),
-    'register.html': ('133', '45'),
-    'forgot.html': ('133', '45'),
+    'index.html': ('175', '53'),
+    'admin.html': ('20261208-18', '20261114-23'),
+    'register.html': ('136', '45'),
+    'forgot.html': ('136', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
