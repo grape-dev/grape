@@ -3769,16 +3769,28 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
     即可读到 `grape skills detail` 权威取回命令）+ log.warning 结构化留痕；
     物化成功路径不受影响。
     """
-    from src.domains.runtime.engine.skill_materialize import write_skill_fallback
-    # Issue #5999：soul-only 节点显式跳过技能物化与 #617 agent_type 回退——
-    # 空技能名若继续走物化回退，会把官方 coding-cli/qa-cli 静默装进沙箱，
-    # 「不选技能」语义被破坏。task.skill 保持空串，仅留证据日志。
-    if (not str(task.get("skill") or "").strip()
-            and str(env.get("GRAPE_SOUL_NODE") or "") == "1"):
+    from src.domains.runtime.engine.skill_materialize import (
+        cli_reference_pointer_line,
+        is_soul_only_task,
+        materialize_cli_reference_card,
+        write_skill_fallback,
+    )
+    # Issue #5999 × #6523：soul-only 节点跳过技能物化与 #617 agent_type 回退（skill
+    # 节点走正常物化、自带命令卡）；同时物化本职责 CLI 命令卡并追加一行指针，
+    # 让纯 soul 的 agent 也能正确调用 grape CLI 完成平台闭环。
+    if is_soul_only_task(task.get("skill") or "", env=env):
         log.info(f"soul_node_skip_materialize task={task.get('id') or '-'} "
                  f"agent={task.get('agent_type') or '-'} "
                  f"soul_hash={env.get('GRAPE_SOUL_HASH') or '-'} "
                  f"reason=node has soul but no skill")
+        _card = materialize_cli_reference_card(skill_dir, task.get("agent_type") or "")
+        if _card.get("status") == "ok":
+            env["DEVOPS_SKILLS_DIR"] = skill_dir
+            prompt += cli_reference_pointer_line(_card["path"])
+        else:
+            log.warning(
+                f"cli_reference_card_missing agent_type={task.get('agent_type') or '-'} "
+                f"status={_card.get('status')} detail={_card.get('detail')}")
         task["_skill_materialize_meta"] = {}
         return prompt
     try:

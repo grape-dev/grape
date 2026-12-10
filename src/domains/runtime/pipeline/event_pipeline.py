@@ -8813,6 +8813,31 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
     #    Issue #564：原子物化（tmp+rename）+ 完整性校验（SKILL.md+references 按定义清单）
     #    + 官方技能包回退 + 降级标注（evt._skill_materialize / prompt 降级说明），不静默空注入。
     skill_dir = os.path.join(ws, ".skills")
+    # Issue #6523：soul-only 任务物化职责 CLI 命令卡并追加一行指针；skill 节点
+    # 自带 references、老场景无 Soul，均不进入本分支，保持既有行为逐字节不变。
+    from src.domains.runtime.engine.skill_materialize import (
+        SKILL_CONSISTENCY_KEY,
+        cli_reference_pointer_line,
+        is_soul_only_task,
+        materialize_cli_reference_card,
+        verify_skill_execution_consistency,
+    )
+    if is_soul_only_task(skill_name, evt=evt):
+        try:
+            _card = materialize_cli_reference_card(skill_dir, agent_type)
+            if _card.get("status") == "ok":
+                prompt += cli_reference_pointer_line(_card["path"])
+            else:
+                log.warning(
+                    f"cli_reference_card_missing agent_type={agent_type or '-'} "
+                    f"status={_card.get('status')} detail={_card.get('detail')}")
+            prompt = prompt.replace("{{SKILL_DIR}}", skill_dir)
+            # 绑定技能为空：无技能可跑偏，仅落 unbound 结论供执行前门禁消费。
+            evt[SKILL_CONSISTENCY_KEY] = verify_skill_execution_consistency(
+                "", skill_dir)
+        except Exception as e:
+            log.warning(f"soul-only cli reference materialize failed: {e}")
+        return prompt
     try:
         # Issue #1635：记录主渠道技能来源（skill_id/scope），供漂移校验惰性取值。
         # 基线物化链路不带来源 meta（#1635 能力缺口），此处为「基线行为保留 + 我方
