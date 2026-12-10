@@ -2582,6 +2582,174 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo}/sre-merge-exempt": {
+      "get": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get sre merge-exempt switch",
+        "description": "Reads the repo/scene level switch for allowing sre to start from a merge event even when the linked Issue is already closed (default on).",
+        "operationId": "repos_sre_merge_exempt_get",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "scene_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "场景级开关的场景 ID（可空=只看仓库级）",
+              "default": "",
+              "title": "Scene Id"
+            },
+            "description": "场景级开关的场景 ID（可空=只看仓库级）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      },
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Set sre merge-exempt switch",
+        "description": "Sets the repo-level (scene_id empty) or scene-level (scene_id given) switch; default on keeps the exemption active, off restores the closed-issue gate for that repo or scene.",
+        "operationId": "repos_sre_merge_exempt_set",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SreMergeExemptBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/repos/{owner}/{repo}/default-scene": {
       "put": {
         "tags": [
@@ -39461,6 +39629,23 @@
         "type": "object",
         "title": "SloUpdateBody"
       },
+      "SreMergeExemptBody": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "scene_id": {
+            "type": "string",
+            "title": "Scene Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "SreMergeExemptBody",
+        "description": "合入后 sre 关闭态豁免开关：``scene_id`` 非空写场景级，为空写仓库级。默认开启。"
+      },
       "TaskAwaitingInputBody": {
         "properties": {
           "questions": {
@@ -41149,7 +41334,9 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [],
+    "added": [
+      "/api/repos/{owner}/{repo}/sre-merge-exempt"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -41229,7 +41416,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 444,
+  "x-endpoint-count": 445,
   "x-groups": [
     "a2a",
     "agents",
@@ -41270,6 +41457,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "eee92b0a8a",
-  "x-generated-at": "2026-12-10T09:33:57.436850+00:00"
+  "x-source-commit": "fb3a531c06",
+  "x-generated-at": "2026-12-10T10:43:28.756591+00:00"
 }
