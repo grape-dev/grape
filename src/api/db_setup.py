@@ -5915,6 +5915,8 @@ def init_database():
     # 缺失时立刻可诊断（生产曾出现「代码已上线、runtime 库视图未建」→ 每次身份解析 1146）。
     # 失败不阻断启动（自检只负责可见性，修复交给迁移/部署脚本）。
     _check_identity_relations()
+    # Issue #6605：列级 schema 契约自检（plugin registry 三档列 / rc 凭据列）
+    _check_schema_contracts()
 
 
 #: 启动自检覆盖的跨域身份关系（owner=mgmt；非 owner 库形态为跨域视图）。
@@ -5994,6 +5996,86 @@ def _check_identity_relations(relation_kind=None) -> list[str]:
                  _db_label or "current", _IDENTITY_DOMAIN, _domain_route or "unavailable",
                  ",".join(_IDENTITY_RELATIONS))
     return missing
+
+
+# ===== Issue #6605：启动期 schema 契约自检（列级）=====
+# identity 关系自检（#3897）只答「关系在不在」；列级漂移（owner 已迁移、非 owner
+# 视图快照缺列）同样让读路径静默降级（plugin_state 1054→registry-only、RepoBotToken
+# rc miss→legacy 回落）。本自检把契约列漂移在启动那一刻变成可 grep 的 ERROR。
+#: 契约定义：表 →（契约列、期望迁移/盖章版本、探测路由）。via=main = 进程主库
+#: （plugin_state 的读取路径）；via=insight = insight 域路由（token_resolver 的
+#: rc 读取路径，非 owner 库即该路由下的跨域视图）。
+_SCHEMA_CONTRACTS = (
+    {"table": "grape_t_plugin_registry", "columns": ("scope", "owner_id"),
+     "migration": "202612040006", "via": "main"},
+    {"table": "grape_t_repo_credentials", "columns": ("id", "repo_key", "cred_type", "value"),
+     "migration": "202611220001", "via": "insight"},
+)
+_SCHEMA_SELFCHECK_REMEDIATION = (
+    "owner 库执行对应迁移/建表后，跑 python3 scripts/domain_view_freshness.py "
+    "--repair 重建非 owner 库跨域视图（scripts/view_create_missing_allowlist.txt "
+    "已登记），再重启进程；rc 回填走 scripts/backfill_repo_bot_credentials.py")
+
+
+def _schema_selfcheck_strict() -> bool:
+    """``GRAPE_SCHEMA_SELFCHECK_STRICT=1`` → 缺契约 fail-fast（默认只 ERROR 不阻断）。"""
+    return (os.environ.get("GRAPE_SCHEMA_SELFCHECK_STRICT") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _check_schema_contracts(column_exists=None, relation_kind=None) -> list:
+    """启动期自检：当前读路径上的契约列是否在位（返回缺失清单，探测异常不抛）。
+
+    每契约一条 ERROR（表名/列名/期望迁移版本/修复命令）；strict 模式抛错 fail-fast。
+    探测自身异常只 WARN（不伪装成缺列——#3897 同口径，方言/权限差异不得误报）。
+    """
+    from src.domains.runtime.schema_probe import column_exists as _default_col
+    from src.domains.runtime.schema_probe import relation_kind as _default_rel
+
+    probe_col = column_exists or _default_col
+    probe_rel = relation_kind or _default_rel
+    missing: list[str] = []
+    for contract in _SCHEMA_CONTRACTS:
+        table = contract["table"]
+        try:
+            if contract["via"] == "insight":
+                from src.kernel import db_registry
+
+                with db_registry.cursor_for("insight") as c:
+                    _missing = _contract_columns_missing(c, contract, probe_col, probe_rel)
+            else:
+                with db_lock:
+                    c = db.cursor()
+                    _missing = _contract_columns_missing(c, contract, probe_col, probe_rel)
+        except Exception as _e:  # noqa: BLE001 - 自检自身故障只 WARN，不伪装缺列
+            log.warning(f"schema self-check (contracts) skipped for {table}: {_e}")
+            continue
+        missing.extend(_missing)
+        if _missing:
+            log.error(
+                "schema self-check: contract drift — %s 缺列 %s（期望迁移 %s，探测路由 "
+                "%s）；该表读路径将降级/停用；remediation: %s",
+                table, ",".join(_missing), contract["migration"], contract["via"],
+                _SCHEMA_SELFCHECK_REMEDIATION)
+    if missing and _schema_selfcheck_strict():
+        raise RuntimeError(
+            f"schema self-check failed (GRAPE_SCHEMA_SELFCHECK_STRICT): {missing}")
+    if not missing:
+        log.info("schema self-check: contracts present (%s)",
+                 ",".join(c["table"] for c in _SCHEMA_CONTRACTS))
+    return missing
+
+
+def _contract_columns_missing(c, contract, probe_col, probe_rel) -> list:
+    """单契约探测：关系在位与否 + 契约列逐一探测（返回缺失描述清单）。"""
+    table = contract["table"]
+    out: list[str] = []
+    if probe_rel(c, table) is None:
+        return [f"{table}(relation)"]
+    for col in contract["columns"]:
+        if not probe_col(c, table, col):
+            out.append(f"{table}.{col}")
+    return out
 
 
 def _migrate_event_status_pending():
