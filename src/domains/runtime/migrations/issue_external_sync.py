@@ -1,8 +1,8 @@
-"""建 `issue_external_sync` 补挂状态表到 runtime 域库（迁移 202612070007）。
+"""建 `grape_t_issue_external_sync` 补挂状态表到 runtime 域库（迁移 202612070007）。
 
 背景（Issue #6336，reland #3561）：建单主链路改为「平台先落库立即返回 + 预分配
 issue_number + GitCode Issue 异步补挂/降级」。请求周期只做本地可完成的工作，权威
-外部建单与卡键迁移由后台按 `issue_external_sync` 行的状态机（pending→syncing→
+外部建单与卡键迁移由后台按 `grape_t_issue_external_sync` 行的状态机（pending→syncing→
 synced/failed）推进。没有落点表时，补挂状态无处记录、失败无处退避，等于降级静默。
 
 表归 runtime 域（`configs/table_ownership.json` owner=runtime），连接走
@@ -18,7 +18,7 @@ synced/failed）推进。没有落点表时，补挂状态无处记录、失败�
 """
 from __future__ import annotations
 
-_TABLE = "issue_external_sync"
+_TABLE = "grape_t_issue_external_sync"
 
 _DDL = f"""
 CREATE TABLE IF NOT EXISTS {_TABLE} (

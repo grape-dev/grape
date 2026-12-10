@@ -4802,7 +4802,7 @@ def _schedule_post_create_dedup_recheck_thread(api_token: str, provider: str, ow
 # 请求周期只做本地可完成的工作（本地查重/场景预校验/预分配号/落 issue_external_sync 行），
 # 权威建单与卡键迁移由后台 worker 按状态机 pending→syncing→synced/failed 推进。
 # 补挂失败不阻断建单：状态披露 + 15/30/60s 指数退避（上限 1h）+ retry_failed_issue_sync 补偿。
-_ISSUE_EXTERNAL_SYNC_TABLE = "issue_external_sync"
+_ISSUE_EXTERNAL_SYNC_TABLE = "grape_t_issue_external_sync"
 _ISSUE_EXTERNAL_SYNC_TASKS: set = set()
 _issue_external_sync_table_ready = False
 

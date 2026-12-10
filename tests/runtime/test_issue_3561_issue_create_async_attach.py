@@ -3,7 +3,7 @@
 覆盖：
 1. 快路径：外部建单秒回，响应仍是外部实际号，契约与旧同步链一致；
 2. 慢/超时：外部建单超时 → 降级，返回预分配号 + external_sync=pending，不阻断建单；
-3. 预分配号落 issue_external_sync 行，可立即可查（get_external_sync_status）；
+3. 预分配号落 grape_t_issue_external_sync 行，可立即可查（get_external_sync_status）；
 4. 后台 worker synced：权威建单成功 → 卡键迁移（preassigned→actual）+ 建档；
 5. 后台权威查重命中既有单 → 不重复建单，卡键迁移到既有号；
 6. 5xx 失败：status=failed + attempts + 指数退避（15/30/60 起，上限 1h）；
@@ -41,7 +41,7 @@ def _clean_repo():
     with db_lock:
         c = db.cursor()
         for _t in ("issue", "issue_state", "events", "agent_tasks",
-                   "issue_external_sync"):
+                   "grape_t_issue_external_sync"):
             try:
                 c.execute(f"DELETE FROM {_t} WHERE repo_key=?", (REPO_KEY,))
             except Exception:
