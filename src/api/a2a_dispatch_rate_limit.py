@@ -15,12 +15,17 @@ import threading
 import time
 from collections import deque
 
-#: 单个 (repo,issue,agent) 窗口内的派发上限。默认值取保守值以约束突发，
-#: 可用 ``A2A_DISPATCH_MAX_PER_WINDOW`` 覆盖。
+# B2 数值五源（架构守护 B2，Issue #6407）：
+#: 单个 (repo,issue,agent) 窗口内的派发上限（policy bound），可用
+#: ``A2A_DISPATCH_MAX_PER_WINDOW`` 覆盖。<undecided: 需要单轮突发派发在
+#: 每个 (repo,issue,agent) 窗口内的峰值命中数实测，以据以定界；当前按 spec
+#: 「308 次派发 21 次取消、约 6.8%」的突发背景取保守上限>。
 DEFAULT_MAX_PER_WINDOW = 50
-#: 滑动窗口长度（秒）。
+#: 滑动窗口长度（秒，policy bound）。<undecided: 需要突发在窗口内的到达率
+#: 实测，以确认该窗口长度可把 6.8% 取消压到 0>。
 DEFAULT_WINDOW_SEC = 60.0
-#: 相邻批次的最小间隔（毫秒），超限事件按此间隔延后重投。
+#: 相邻批次的最小间隔（毫秒，policy bound；超限首次延后与续投的最小间隔）。
+#: <undecided: 需要下游可接受的续投速率实测，以定留 queued 后多快放行不再触发取消>。
 DEFAULT_BATCH_INTERVAL_MS = 500
 
 

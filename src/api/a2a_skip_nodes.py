@@ -53,8 +53,9 @@ ROUND_BOUNDARY_EVENT_TYPES = ("issue_opened",)
 #: 视为「本轮已有产物」的终态；failed/cancelled 不排除，仍需提醒补跑。
 NODE_TERMINAL_STATUSES = ("completed", "running")
 
-#: 单轮终态扫描上界：按轮次边界 + 状态过滤后，一轮内终态事件数远低于此；
-#: 上界只防 db_lock 内无界扫描，不参与正确性（Issue #6455 复查）。
+#: 单轮终态扫描上界（B2 数值五源）：按轮次边界 + 状态过滤后，一轮内终态事件数
+#: 远低于此；上界只防 db_lock 内无界扫描，不参与正确性（Issue #6455 复查）。
+#: <undecided: 需要单轮终态事件规模实测；500 为 policy bound，超界需改分页读取>。
 _TERMINAL_SCAN_LIMIT = 500
 
 SKIPPED_NODES_FIELD = "skipped_nodes"
