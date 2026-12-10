@@ -244,10 +244,11 @@ def test_missing_reports_three_exits_with_commands_and_guidance():
     assert rep["issue_number"] == n
     assert len(rep["commands"]) == 3
     assert "grape a2a handoff" in rep["commands"][0]
-    assert '"agent":"qa"' in rep["commands"][0]
+    assert '"agent":"<你判断的下一站>"' in rep["commands"][0]
     assert "grape issues pending-review" in rep["commands"][1]
     assert "grape issues awaiting-input" in rep["commands"][2]
-    assert "下一棒 qa" in rep["guidance"]
+    assert "由你判断" in rep["guidance"]
+    assert "是否结束本单" in rep["guidance"]
     assert "现在不要结束本次会话" in rep["guidance"]
 
 
