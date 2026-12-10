@@ -221,9 +221,11 @@ class TaskCloseBody(BaseModel):
 # 归因是每条 webhook 的热路径，而 #6125 之前 um 两跳读**整段在 db_lock 临界区内**：
 # 未映射的高频推送方每条事件都在全局锁内往返。现在：
 #   · 读路径（身份域 / um 两跳）**全部在锁外**执行；
-#   · 进程内负缓存（TTL 60s）：同一 (provider, login) 二次 miss 不再读库、不再写台账；
+#   · 进程内负缓存（TTL 60s）：同一 (provider, login, repo) 二次 miss 不再读库、不再写台账；
 #   · 进程内正缓存（TTL 300s）：命中结果直接复用（映射变更由认领/回填与 TTL 收敛）。
-# 缓存键是 (provider, login.lower())，不进任何 label（用户名无界基数）。
+# 缓存键是 (provider, login.lower(), repo_key)，不进任何 label（用户名无界基数）。
+# 缓存键必须带 repo_key：bot actor 归属与待认领台账都按仓判定，只用 (provider, login)
+# 会让某仓的 miss 在 TTL 内压掉另一仓的 bot 命中、并漏写该仓台账。
 _ATTRIBUTION_NEG_TTL_SEC = 60.0
 _ATTRIBUTION_POS_TTL_SEC = 300.0
 #: 缓存条目上限（防御：随机登录名噪声打满内存；超限整表清空，语义等价于全过期）
@@ -233,8 +235,9 @@ _ATTRIBUTION_POS: dict[tuple, tuple] = {}   # key -> (expire_at, uid, outcome)
 _ATTRIBUTION_NEG: dict[tuple, float] = {}   # key -> expire_at
 
 
-def _attribution_cache_key(provider: str, login: str) -> tuple:
-    return (str(provider or "").lower(), str(login or "").strip().lower())
+def _attribution_cache_key(provider: str, login: str, repo_key: str = "") -> tuple:
+    return (str(provider or "").lower(), str(login or "").strip().lower(),
+            str(repo_key or "").strip().lower())
 
 
 def _attribution_cache_lookup(key: tuple) -> tuple[str, object, str]:
@@ -436,7 +439,7 @@ def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None
     # miss 日志 / 待认领台账使用同一归一值；原样值仅在归一未命中时兜底（仅扩大等价命中）。
     _norm = _normalize_attribution_login(_login)
     _provider = _attribution_provider(repo_key)
-    _key = _attribution_cache_key(_provider, _norm)
+    _key = _attribution_cache_key(_provider, _norm, repo_key)
 
     # ① 进程内缓存（正/负）：命中即返回，不再读库 —— 锁内往返在此之前恒为 0
     _state, _cached_uid, _cached_outcome = _attribution_cache_lookup(_key)

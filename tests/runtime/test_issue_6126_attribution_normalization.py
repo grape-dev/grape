@@ -12,10 +12,13 @@ import pytest
 from src.kernel.session_manager import db, db_lock
 
 UID = "61261"
+UID_BOT = "61262"
 LOGIN = "issue6126_user"
 RAW_LOGIN = "  Issue6126_User  "          # webhook 原始形态：空白 + 大小写噪声
 REPO = "gitcode:acme/attr6126"
 REPO_NAME = "acme/attr6126"
+BOT_REPO = "gitcode:acme/attr6126bot"     # 同一登录名在此仓配置为 repo bot
+PLAIN_REPO = "gitcode:acme/attr6126plain"  # 同一登录名在此仓仍未映射（用于按仓台账）
 GH_REPO = "github:acme/attr6126"
 GCW_LOGIN = "gcw_6126host"
 
@@ -23,9 +26,14 @@ GCW_LOGIN = "gcw_6126host"
 def _cleanup():
     with db_lock:
         c = db.cursor()
-        c.execute("DELETE FROM external_identities WHERE grape_user_id=?", (UID,))
-        c.execute("DELETE FROM grape_accounts WHERE id=?", (UID,))
-        c.execute("DELETE FROM unified_user_mapping WHERE user_id=?", (UID,))
+        for _uid in (UID, UID_BOT):
+            c.execute("DELETE FROM external_identities WHERE grape_user_id=?", (_uid,))
+            c.execute("DELETE FROM grape_accounts WHERE id=?", (_uid,))
+            c.execute("DELETE FROM unified_user_mapping WHERE user_id=?", (_uid,))
+        for _repo_key, _name in ((REPO, REPO_NAME),
+                                 (BOT_REPO, "acme/attr6126bot"),
+                                 (PLAIN_REPO, "acme/attr6126plain")):
+            c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_repo_key,))
         c.execute("DELETE FROM grape_t_user_attribution_pending "
                   "WHERE platform_login IN (?, ?, 'gcw_no_such_6126')",
                   (LOGIN, GCW_LOGIN))
@@ -57,6 +65,16 @@ def _seed_identity(uid: str, provider: str, login: str):
             "INSERT OR REPLACE INTO external_identities "
             "(grape_user_id, provider, external_id, external_login, status) "
             "VALUES (?, ?, ?, ?, 1)", (uid, provider, f"ext-{uid}", login))
+        db.commit()
+
+
+def _seed_repo_bot(repo_key: str, name: str, bot_login: str):
+    with db_lock:
+        db.cursor().execute(
+            "INSERT OR REPLACE INTO managed_repos "
+            "(repo_key, repo_owner, repo_name, full_name, bot_username) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (repo_key, name.split("/")[0], name.split("/")[1], name, bot_login))
         db.commit()
 
 
@@ -195,3 +213,28 @@ def test_gcw_internal_account_without_host_account_is_explicit_unknown():
     assert _get_user_id_by_gitcode("gcw_no_such_6126", repo_key=REPO) is None
     rows = _pending_rows("gcw_no_such_6126", "gitcode")
     assert len(rows) == 1 and rows[0]["repo_key"] == REPO
+
+
+# ---------------------------------------------------------------- 6. 缓存按仓隔离
+
+
+def test_miss_in_one_repo_does_not_suppress_bot_hit_in_another():
+    """仓 A miss 后仓 B（同登录名配置为 repo bot）在同进程内必须 bot_hit，不被负缓存压掉。"""
+    from src.domains.runtime.issues_center import _get_user_id_by_gitcode
+
+    assert _get_user_id_by_gitcode(LOGIN, repo_key=REPO) is None
+    assert [r["repo_key"] for r in _pending_rows(LOGIN, "gitcode")] == [REPO]
+
+    _seed_account(UID_BOT, LOGIN)
+    _seed_repo_bot(BOT_REPO, "acme/attr6126bot", LOGIN)
+    assert str(_get_user_id_by_gitcode(LOGIN, repo_key=BOT_REPO)) == UID_BOT
+
+
+def test_miss_is_recorded_per_repo_not_shared_across_repos():
+    """仓 A 的负缓存不得压掉仓 C（同登录名仍未映射）——每个仓各写自己的台账行。"""
+    from src.domains.runtime.issues_center import _get_user_id_by_gitcode
+
+    assert _get_user_id_by_gitcode(LOGIN, repo_key=REPO) is None
+    assert _get_user_id_by_gitcode(LOGIN, repo_key=PLAIN_REPO) is None
+
+    assert {r["repo_key"] for r in _pending_rows(LOGIN, "gitcode")} == {REPO, PLAIN_REPO}

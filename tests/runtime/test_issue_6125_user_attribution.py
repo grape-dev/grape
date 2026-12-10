@@ -246,8 +246,8 @@ def test_metric_labels_are_bounded_and_carry_no_username():
     assert "grape_user_attribution_total" in body
     line = next(ln for ln in body.splitlines()
                 if ln.startswith("grape_user_attribution_total{")
-                and 'outcome="miss"' in ln and 'provider="gitcode"' in ln)
-    assert 'repo="gitcode:acme/attr6125"' in line
+                and 'outcome="miss"' in ln and 'provider="gitcode"' in ln
+                and 'repo="gitcode:acme/attr6125"' in ln)
     assert LOGIN not in body, "用户名不得进入指标 label（无界基数）"
     assert "username" not in line
     assert "pending_claim" in _OUTCOMES_OF_MODULE()
