@@ -1,5 +1,5 @@
 {
-  "contract_version": "2.3.1b1",
+  "contract_version": "2.3.1b2",
   "endpoint_count": 446,
   "min_endpoint_count": 401,
   "groups": [
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "regenerate all contract artifacts on current head; align x-source-commit",
-  "source_commit": "13d38daec"
+  "change_reason": "regenerate artifacts on contract-version bump commit (#6425)",
+  "source_commit": "50169bb62"
 }
