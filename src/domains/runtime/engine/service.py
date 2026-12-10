@@ -8275,8 +8275,14 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     _rv_result = None
     _rv_outcome = ""
     _rv_failed = False
+    # MR 3545 r6：身份校验收窄到 A2A 非 coding/qa 收尾——coding 已有 delivery
+    # verify 兜底，qa 有独立门禁；非 A2A 零改动（与 delivery_verify.py 口径一致），
+    # 避免结构化身份校验误伤既有工作流（#4440 / #5370 共 7 条红盘）。
+    from src.domains.runtime.engine.delivery_verify import is_a2a_entered as _rv_is_a2a
     if (task and exit_code == 0 and not _dv_failed and not _wd_failed
-            and not _asb_reason):
+            and not _asb_reason
+            and _rv_is_a2a(task.get("event_type"))
+            and (task.get("agent_type") or "") not in ("coding", "qa")):
         from src.domains.runtime.engine.result_validity import (
             assess_result_validity, is_result_invalid)
         # 分支/PR 号从任务 env 快照取（event_pipeline 派发时写入 GRAPE_WORK_BRANCH /
