@@ -1,4 +1,4 @@
-﻿"""Mgmt 进程（grape_server :38080）——用户面 API、身份认证、配置管理、IM WS、前端托管。
+"""Mgmt 进程（grape_server :38080）——用户面 API、身份认证、配置管理、IM WS、前端托管。
 
 Issue #699 Phase 4 四进程拆分：本进程把 main.py 的「用户面」职责独立出来，
 只注册 Mgmt 域路由 + 跨进程路由的用户面端点（issues/chat/events/runtime 只读），
@@ -772,6 +772,11 @@ def _serve_org_permissions_page():
     resp = FileResponse(page)
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return resp
+
+
+# 演示页（临时）：验证后删除本行与 authz_demo_page.py / authz-demo.html
+from src.api import authz_demo_page
+app.include_router(authz_demo_page.router)
 
 
 # 全接口 PEP：注册表 + shadow/enforce（默认 off，不改变现有守卫）

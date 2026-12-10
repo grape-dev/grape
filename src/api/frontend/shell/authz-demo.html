@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>auth 能力演示</title>
+<style>
+  :root{--bg:#f6f8fa;--card:#fff;--line:#e5e7eb;--text:#111827;--muted:#6b7280;--blue:#2563eb;--green:#059669;--red:#dc2626;--violet:#7c3aed;--amber:#b45309}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  a{color:var(--blue);text-decoration:none}
+  .wrap{max-width:1180px;margin:0 auto;padding:20px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:#fff;border:1px solid var(--line);border-radius:12px}
+  header h1{font-size:18px;margin:0}
+  .badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;background:#fff7ed;color:var(--amber);border:1px solid #fed7aa;margin-left:8px}
+  .sub{color:var(--muted);font-size:12px;margin-top:2px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-top:16px}
+  .card h2{font-size:15px;margin:0 0 4px}
+  .hint{color:var(--muted);font-size:12px;margin:0 0 14px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+  .mod{border:1px solid var(--line);border-radius:10px;padding:12px}
+  .mod h3{margin:0 0 8px;font-size:13px;display:flex;justify-content:space-between;gap:8px}
+  .mod h3 span{color:var(--muted);font-weight:400;font-size:11px}
+  .cap{display:flex;align-items:flex-start;gap:7px;padding:5px 0;border-top:1px dashed #f0f2f5;font-size:12px}
+  .cap:first-of-type{border-top:0}
+  .cap .name{flex:1;min-width:0}
+  .cap code{display:block;color:var(--muted);font-size:11px;font-family:ui-monospace,Consolas,monospace;word-break:break-all}
+  .tag{font-size:10px;padding:1px 6px;border-radius:999px;white-space:nowrap}
+  .tag.read{background:#ecfdf5;color:var(--green)}
+  .tag.write{background:#fff1f2;color:var(--red)}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line)}
+  th{color:var(--muted);font-weight:500;font-size:12px}
+  .yes{color:var(--green);font-weight:600}.no{color:#9ca3af}
+  .row{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}
+  label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+  input,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font:inherit;color:inherit}
+  .field{flex:1;min-width:150px}
+  button{padding:9px 16px;border:0;border-radius:8px;background:var(--blue);color:#fff;font:inherit;cursor:pointer}
+  button:hover{filter:brightness(.95)}
+  button.ghost{background:#fff;color:var(--blue);border:1px solid #bfdbfe}
+  .result{margin-top:12px;border-radius:10px;padding:12px 14px;font-size:13px;display:none}
+  .result.show{display:block}
+  .result.allow{background:#ecfdf5;border:1px solid #a7f3d0}
+  .result.deny{background:#fef2f2;border:1px solid #fecaca}
+  .result b{font-size:14px}
+  .kv{color:var(--muted);font-size:12px;margin-top:4px;word-break:break-all}
+  .key{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--line);font-size:12px}
+  .key:last-child{border-bottom:0}
+  .key .caps{color:var(--muted);text-align:right}
+  pre{background:#0f172a;color:#e2e8f0;padding:12px 14px;border-radius:10px;overflow:auto;font-size:12px;line-height:1.55}
+  .note{background:#f8fafc;border:1px dashed var(--line);border-radius:10px;padding:10px 12px;color:var(--muted);font-size:12px}
+  .err{color:var(--red);font-size:12px}
+  .hide{display:none}
+  footer{margin:18px 0 8px;color:var(--muted);font-size:11px;text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>auth 能力演示<span class="badge">演示页 · 验证后删除</span></h1>
+      <div class="sub">能力目录 → 角色边界 → 判定模拟 → API Key；本页只读，不写数据</div>
+    </div>
+    <div style="font-size:12px;color:var(--muted)"><a href="/org-permissions">去组织权限页</a></div>
+  </header>
+
+  <div id="needLogin" class="card hide">
+    <h2>未登录</h2>
+    <p class="hint">请先在 <a href="/">首页</a> 登录，再回到本页。登录态来自 localStorage.token。</p>
+  </div>
+
+  <div id="main" class="hide">
+    <div class="card">
+      <h2>① 能力目录</h2>
+      <p class="hint" id="capSummary">加载中…</p>
+      <div class="grid" id="capGrid"></div>
+    </div>
+
+    <div class="card">
+      <h2>② 预置角色边界</h2>
+      <p class="hint">组织权限与仓库权限分开：org admin 不自动获得 repo 写权限。</p>
+      <table>
+        <thead><tr><th>组织能力</th><th>owner</th><th>admin</th><th>member</th></tr></thead>
+        <tbody>
+          <tr><td>各类 read、<code>org.role.read</code></td><td class="yes">✓</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+          <tr><td>设置 / 成员 / 角色 / 仓库 / 审计 / 调度</td><td class="yes">✓</td><td class="yes">✓</td><td class="no">—</td></tr>
+          <tr><td><code>org.settings.delete</code>（删组织）</td><td class="yes">✓</td><td class="no">—</td><td class="no">—</td></tr>
+          <tr><td>凭据 / provision</td><td class="yes">✓</td><td class="no">—</td><td class="no">—</td></tr>
+          <tr><td>任免 admin / owner</td><td class="yes">✓</td><td class="no">—</td><td class="no">—</td></tr>
+        </tbody>
+      </table>
+      <p class="hint" style="margin-top:10px">仓库预置：<code>repo-admin</code>（全部）、<code>repo-viewer</code>（只读）。</p>
+    </div>
+
+    <div class="card">
+      <h2>③ 判定模拟器</h2>
+      <p class="hint">调 <code>/api/authz/effective</code>，只读。切换主体/能力/范围，看 auth 为什么放行或拒绝。</p>
+      <div class="row">
+        <div class="field" style="flex:2"><label>主体</label><input id="subject" placeholder="grape:<uid> 或 key:<token_id>"></div>
+        <div class="field"><label>组织 ID</label><input id="orgId" placeholder="organization.id"></div>
+        <div class="field"><label>仓库名（可空）</label><input id="repo" placeholder="repo_name"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div class="field" style="flex:2"><label>能力</label><select id="capability"></select></div>
+        <button id="useMe" class="ghost" type="button">用我（当前登录人）</button>
+        <button id="simulate" type="button">验证</button>
+      </div>
+      <div id="result" class="result"></div>
+    </div>
+
+    <div class="card">
+      <h2>④ API Key 绑定的能力项</h2>
+      <p class="hint">只读展示当前登录人的 Key；新增/修改去 <a href="/org-permissions">组织权限页</a>。</p>
+      <div id="keys"><div class="hint">加载中…</div></div>
+    </div>
+
+    <div class="card">
+      <h2>⑤ 业务接入（三步）</h2>
+      <pre># 1. 能力码已登记
+GET /api/authz/capabilities
+
+# 2. 接口挂一处守卫
+from src.api.authz_pep_guard import guard_repo
+guard_repo(user, "repo.issue.close", owner, repo)
+
+# 3. 自测
+GET /api/authz/effective?subject=grape:&lt;uid&gt;&amp;capability=repo.issue.close&amp;scope=org:&lt;org&gt;/repo:&lt;repo&gt;
+# 有权限 → allow=true；撤销后 ≤1s → allow=false + reason</pre>
+      <div class="note">验收标准见 <code>docs/AUTHZ-DEMO-ACCEPTANCE.md</code>；完整链路可跑 <code>scripts/authz_demo.py</code>。</div>
+    </div>
+  </div>
+
+  <footer>auth 演示页 · 单文件，删除时移除路由、HTML 与本页 include 即可</footer>
+</div>
+
+<script>
+(function () {
+  var token = '';
+  try { token = localStorage.getItem('token') || ''; } catch (e) {}
+  if (!token) {
+    document.getElementById('needLogin').classList.remove('hide');
+    return;
+  }
+  document.getElementById('main').classList.remove('hide');
+
+  var MODULE_NAMES = {
+    'org.member': '组织成员', 'org.role': '组织角色', 'org.settings': '组织设置',
+    'org.repo': '组织仓库', 'org.audit': '组织审计',
+    'repo.code': '代码', 'repo.issue': 'Issue', 'repo.pull_request': 'PR',
+    'repo.comment': '评论', 'repo.task': '任务 / 流水线', 'repo.settings': '仓库设置',
+    'self.credential': '个人凭据', 'global.skill': '公共技能'
+  };
+  var caps = [];
+
+  function api(path) {
+    return fetch(path, { headers: { 'Authorization': 'Bearer ' + token } }).then(function (r) {
+      if (!r.ok) return r.text().then(function (t) { throw new Error(r.status + ' ' + t.slice(0, 160)); });
+      return r.json();
+    });
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function uidFromToken() {
+    try {
+      var p = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+      return String(p.sub || '');
+    } catch (e) { return ''; }
+  }
+
+  function renderCaps(items) {
+    caps = items || [];
+    var groups = {};
+    caps.forEach(function (c) {
+      var key = c.domain + '.' + c.resource;
+      (groups[key] = groups[key] || []).push(c);
+    });
+    var html = '';
+    Object.keys(groups).sort().forEach(function (key) {
+      var list = groups[key];
+      html += '<div class="mod"><h3>' + esc(MODULE_NAMES[key] || key) +
+        '<span>' + esc(key) + ' · ' + list.length + '</span></h3>';
+      list.forEach(function (c) {
+        var write = Number(c.mutating) === 1;
+        html += '<div class="cap"><div class="name">' + esc(c.name_zh || c.code) +
+          '<code>' + esc(c.code) + '</code></div><span class="tag ' + (write ? 'write' : 'read') + '">' +
+          (write ? '写' : '读') + '</span></div>';
+      });
+      html += '</div>';
+    });
+    document.getElementById('capGrid').innerHTML = html || '<div class="hint">能力目录为空</div>';
+    document.getElementById('capSummary').textContent =
+      '共 ' + caps.length + ' 条能力 · ' + Object.keys(groups).length + ' 个业务模块';
+
+    var sel = document.getElementById('capability');
+    sel.innerHTML = caps.map(function (c) {
+      return '<option value="' + esc(c.code) + '">' + esc(c.name_zh || c.code) + ' · ' + esc(c.code) + '</option>';
+    }).join('');
+    var prefer = caps.filter(function (c) { return c.code === 'repo.issue.update'; })[0];
+    if (prefer) sel.value = prefer.code;
+  }
+
+  function scopeValue() {
+    var org = document.getElementById('orgId').value.trim();
+    var repo = document.getElementById('repo').value.trim();
+    if (!org) return '';
+    return repo ? 'org:' + org + '/repo:' + repo : 'org:' + org;
+  }
+
+  function simulate() {
+    var subject = document.getElementById('subject').value.trim();
+    var cap = document.getElementById('capability').value;
+    var scope = scopeValue();
+    var box = document.getElementById('result');
+    if (!subject || !cap || !scope) {
+      box.className = 'result show deny';
+      box.innerHTML = '<b>请填写主体、组织与能力</b>';
+      return;
+    }
+    var q = '/api/authz/effective?subject=' + encodeURIComponent(subject) +
+      '&capability=' + encodeURIComponent(cap) + '&scope=' + encodeURIComponent(scope);
+    api(q).then(function (r) {
+      var allow = !!r.allow;
+      box.className = 'result show ' + (allow ? 'allow' : 'deny');
+      box.innerHTML = '<b>' + (allow ? 'ALLOW · 允许' : 'DENY · 拒绝') + '</b>' +
+        '<div class="kv">reason: ' + esc(r.reason || '') + ' · ' + esc(r.reason_zh || '') + '</div>' +
+        '<div class="kv">matched: ' + esc(r.matched || '—') + '</div>' +
+        '<div class="kv">scope: ' + esc(scope) + '</div>' +
+        (r.grants && r.grants.length ? '<div class="kv">grants: ' + esc(r.grants.map(function (g) { return g.bundle_code || g.bundle || ''; }).join(', ')) + '</div>' : '');
+    }).catch(function (e) {
+      box.className = 'result show deny';
+      box.innerHTML = '<b>判定失败</b><div class="kv err">' + esc(e.message) + '</div>';
+    });
+  }
+
+  function renderKeys(list) {
+    if (!list.length) {
+      document.getElementById('keys').innerHTML = '<div class="hint">当前账号没有 API Key</div>';
+      return;
+    }
+    document.getElementById('keys').innerHTML = list.map(function (k) {
+      return '<div class="key"><div><b>#' + esc(k.id) + '</b> ' + esc(k.name || '') +
+        '<div class="caps" style="text-align:left">' + esc(k.created_at || '') + '</div></div>' +
+        '<div class="caps" id="keycaps-' + esc(k.id) + '">加载中…</div></div>';
+    }).join('');
+    list.forEach(function (k) {
+      api('/api/authz/bindings?subject_ref=' + encodeURIComponent('key:' + k.id))
+        .then(function (r) {
+          var items = (r.items || []).filter(function (b) { return (b.status || 'active') === 'active'; });
+          var text = items.length ? items.map(function (b) {
+            return (b.scope_ref || '') + ' · ' + (b.bundle_code || b.bundle || '');
+          }).join('<br>') : '未绑定';
+          document.getElementById('keycaps-' + k.id).innerHTML = text;
+        }).catch(function () {
+          document.getElementById('keycaps-' + k.id).textContent = '读取失败';
+        });
+    });
+  }
+
+  var params = new URLSearchParams(location.search);
+  document.getElementById('orgId').value = params.get('org') || '';
+  document.getElementById('repo').value = params.get('repo') || '';
+  var uid = uidFromToken();
+  document.getElementById('subject').value = uid ? ('grape:' + uid) : '';
+
+  api('/api/authz/capabilities').then(function (r) {
+    renderCaps(r.items || []);
+  }).catch(function (e) {
+    document.getElementById('capSummary').innerHTML = '<span class="err">能力目录加载失败：' + esc(e.message) + '</span>';
+  });
+
+  api('/api/authz/api-tokens').then(function (r) { renderKeys(r.items || []); })
+    .catch(function (e) { document.getElementById('keys').innerHTML = '<div class="err">' + esc(e.message) + '</div>'; });
+
+  document.getElementById('simulate').addEventListener('click', simulate);
+  document.getElementById('useMe').addEventListener('click', function () {
+    var id = uidFromToken();
+    if (id) document.getElementById('subject').value = 'grape:' + id;
+  });
+})();
+</script>
+</body>
+</html>
