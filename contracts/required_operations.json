@@ -895,7 +895,7 @@
         "now": "推送凭据完整才 true（webhook-only 半截态 => false，并由 host_status/credential_missing 表达）",
         "reason": "#6425 半截托管需与可用推送凭据区分：界面显示已托管但无补绑入口不可接受",
         "migration": "依赖 is_hosted 判断能否推送的调用方改看 host_status/credential_missing；只需 webhook 态的场景显式记录 webhook 标志",
-        "since": "2.3.1b2",
+        "since": "2.3.1b1",
         "pr": "#3572"
       },
       {
@@ -905,7 +905,7 @@
         "now": "HTTP 200 也可能 hosted=false + host_status=credential_missing（webhook 建成但缺推送凭据）",
         "reason": "#6425 半截态需要显式可判定，避免 200 被当作完全成功",
         "migration": "判断托管成功改看 is_hosted/host_status，不要仅凭 HTTP 200",
-        "since": "2.3.1b2",
+        "since": "2.3.1b1",
         "pr": "#3572"
       }
     ]
