@@ -2773,6 +2773,33 @@ def _a2a_repo_known(repo_key: str) -> bool:
         return False
 
 
+def _classify_a2a_session_failure(token: str, repo_key: str) -> str:
+    """A2A 鉴权失败原因：只对**同仓** ``tk_`` 会话 token 复用 #2508 的分类。
+
+    跨仓 token 一律返回空串——它证明不了「本仓任务已终态」，若把它提升成停机
+    语义，调用方会因拿错仓的凭据而误判自己的任务已结束。查无此行同理：没有
+    repo 归属就无法确认是哪个仓库的会话，只能保持不可区分。
+
+    终态判定需要任务状态，而 ``agent_tasks`` 归 runtime 域（kernel 不直查，
+    check-arch A11），所以由本域经 runtime public 原语取值后传给分类器。
+    """
+    from src.kernel.auth_sdk.auth_token import (
+        SESSION_TOKEN_PREFIX, classify_session_token_failure, inspect_session_token)
+    from src.kernel.repo_key import same_repo_key
+    if not token or not token.startswith(SESSION_TOKEN_PREFIX):
+        return ""
+    state = inspect_session_token(token) or {}
+    info = state.get("info") or {}
+    if not same_repo_key(str(info.get("repo_key") or ""), repo_key):
+        return ""
+    _session_key = state.get("session_key") or info.get("session_key") or ""
+    _task_status = ""
+    if _session_key:
+        from src.domains.runtime import public as _rt_public
+        _task_status = _rt_public.task_status_by_id(_session_key)
+    return classify_session_token_failure(token, _task_status)
+
+
 def _authorize_a2a(request: Request, repo_key: str) -> dict | None:
     """A2A 端点仓库级鉴权：bot token 或会话级临时 token（repo 作用域）二选一通过。
 
@@ -2804,7 +2831,9 @@ def _authorize_a2a(request: Request, repo_key: str) -> dict | None:
         raise _a2a_http_error(400, reason_code="missing_repository", retryable=True,
                                  message="missing repository in payload")
     from src.domains.mgmt.public import get_repo_bot_token_no_global
-    from src.kernel.auth_sdk.auth_token import verify_session_token, verify_session_token_for_repo
+    from src.kernel.auth_sdk.auth_token import (
+        SESSION_TOKEN_FAILURE_ACTIONS, TOKEN_REVOKED_OR_TASK_FINISHED,
+        verify_session_token, verify_session_token_for_repo)
     _expected = get_repo_bot_token_no_global(repo_key) or ""
     _bot_ok = bool(_expected) and _auth == _expected
     # 严格匹配：会话 token 绑定仓库 == 目标仓库 → 返回 info（可反查调用方身份）
@@ -2875,6 +2904,23 @@ def _authorize_a2a(request: Request, repo_key: str) -> dict | None:
             retryable=False, detail={"repo_key": repo_key},
             message=("目标仓库未托管且调用方无该仓库凭据：本次 A2A 未派发、也不会"
                      "以 'defer to downstream' 放行；请先在平台上托管该仓库后重试"))
+    _fail_code = _classify_a2a_session_failure(_auth, repo_key)
+    if _fail_code == TOKEN_REVOKED_OR_TASK_FINISHED:
+        # 任务终态后 token 按宽限撤销：这是「不必再等」的信号。若与「凭据不对」
+        # 共用 invalid_token，调用方会按可恢复处理继续轮询直到自身超时。
+        log.warning(
+            f"A2A: unauthorized — 任务已终态，会话 token 已撤销，调用方应停止轮询 "
+            f"repo={repo_key} auth_code={TOKEN_REVOKED_OR_TASK_FINISHED}")
+        raise _a2a_http_error(
+            403, reason_code="token_revoked_task_finished", error_code="invalid_token",
+            retryable=False,
+            detail={
+                "auth_code": TOKEN_REVOKED_OR_TASK_FINISHED,
+                "action": SESSION_TOKEN_FAILURE_ACTIONS[TOKEN_REVOKED_OR_TASK_FINISHED],
+                "repo_key": repo_key,
+            },
+            message=("会话 token 所属任务已终态、token 已被撤销：请立即停止轮询"
+                     "（stop_task_no_recovery），不要重试或恢复"))
     log.warning(f"A2A: unauthorized (token mismatch) for repo={repo_key}")
     raise _a2a_http_error(403, reason_code="invalid_token", retryable=False,
                           message="invalid token")
