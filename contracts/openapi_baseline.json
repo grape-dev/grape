@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync dev before push",
-  "source_commit": "589562f5f9"
+  "change_reason": "rebaseline: #5993 capability bit + #5237 repo bindings; align footers across shell copy and baselines",
+  "source_commit": "48df6869b2"
 }

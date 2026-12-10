@@ -131,7 +131,9 @@ def test_update_issue_gitcode_title_backfill_empty_raises_502(monkeypatch):
         gra.update_issue(
             "grape-dev", "grape", 640,
             gra.IssueUpdateBody(state="close"),
-            user={"auth_type": "session_token"}, p="gitcode",
+            # 用户级身份：state 变更对会话/agent 通道已收紧（403），
+            # 本用例验证的是 title 回填与 PATCH 语义，故走用户凭据。
+            user={"auth_type": "api_key", "username": "tester", "id": 1}, p="gitcode",
         )
     assert ei.value.status_code == 502
     assert "title" in ei.value.detail["message"]
@@ -148,7 +150,8 @@ def test_update_issue_gitcode_no_milestone_no_readback(monkeypatch):
     resp = gra.update_issue(
         "grape-dev", "grape", 640,
         gra.IssueUpdateBody(state="close"),
-        user={"auth_type": "session_token"}, p="gitcode",
+        # 同上：state 变更走用户级凭据，验证 PATCH/回读语义。
+        user={"auth_type": "api_key", "username": "tester", "id": 1}, p="gitcode",
     )
     gets = [c for c in calls if c[0] == "GET"]
     patches = [c for c in calls if c[0] == "PATCH"]

@@ -53,16 +53,21 @@ class TestC2TrustedHosts:
 
 class TestC3AdminDefaultPassword:
     def test_c3_default_password_admin123(self):
-        """C3: 未设 GRAPE_ADMIN_PASSWORD → 种子账号用默认 admin123（公网部署风险源）。"""
-        import src.api.db_setup as ds
-        src_text = _read_src(ds.__file__)
-        assert 'or "admin123"' in src_text, "C3: 默认密码 fallback 不在（行为变更？更新契约）"
+        """C3: 未设 GRAPE_ADMIN_PASSWORD → 种子账号用默认 admin123（公网部署风险源）。
+
+        口径更新（单一来源）：默认口令常量收敛到 mgmt/admin/db.py，
+        db_setup 通过 `_DEFAULT_ADMIN_PASSWORD` 引用，不再内联字面量。
+        """
+        from src.domains.mgmt.admin import db as admin_db
+        src_text = _read_src(admin_db.__file__)
+        assert 'DEFAULT_ADMIN_PASSWORD = "admin123"' in src_text, \
+            "C3: 默认密码常量不在（行为变更？更新契约）"
 
     def test_c3b_env_overrides_default(self):
         """C3b: GRAPE_ADMIN_PASSWORD 环境变量优先于默认值。"""
         import src.api.db_setup as ds
         src_text = _read_src(ds.__file__)
-        assert 'os.environ.get("GRAPE_ADMIN_PASSWORD") or "admin123"' in src_text, \
+        assert 'os.environ.get("GRAPE_ADMIN_PASSWORD") or _DEFAULT_ADMIN_PASSWORD' in src_text, \
             "C3b: env 优先序被改（行为变更？更新契约）"
 
 
