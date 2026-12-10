@@ -67,8 +67,10 @@ def ensure_credential_repo_bindings(conn=None) -> None:
     """建表 + 索引 + 存量 `scope='repo'` 单仓凭据回填一条绑定行。
 
     锁纪律（check_async_blocking A7）：DDL 与回填写入都在 runtime owner 锁内做**短**
-    操作，候选扫描（`SELECT ... FROM runtime_credentials WHERE scope='repo'`）放在锁外，
-    回填按批提交——不让长扫描持域锁把心跳/认领一起排队。
+    操作，候选扫描（`SELECT ... FROM runtime_credentials WHERE scope='repo'`）放在锁外。
+    回填默认一次性处理全部候选（不分批），设置 env
+    `GRAPE_CREDENTIAL_REPO_BACKFILL_BATCH` 时才按批提交——批大小的取值依据
+    <undecided: 待内存/锁时长实测，登记于 docs/issue-5237/pending-values.md>。
     """
     from src.kernel.config import log
     from src.kernel.id_gen import uuid7_str
