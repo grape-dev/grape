@@ -75,7 +75,24 @@ _LOCK = threading.Lock()
 # 防止 _WINDOWS 只增不减（长跑进程大量 (repo,issue,agent) 组合 → 内存泄漏）。
 _WINDOWS: OrderedDict[tuple[str, str, str], deque] = OrderedDict()
 #: 窗口键上限（同款 pr_resync._BoundedTTLCache 的 max_entries 语义）。
-_MAX_WINDOWS = 4096
+# B2 数值五源（架构守护 B2，Issue #6407）：
+# 1. Spec：长驻进程下 (repo,issue,agent) 组合数无上界 → 内存泄漏（CS4-22）。
+# 2. 实测：<undecided: 需要单进程常驻 (repo,issue,agent) 键基数峰值测量>
+# 3. 推导：与仓内既有 4096 档位一致（pr_resync / 6045 / 6048），暂作临时工作值。
+# 4. 默认：4096（未定值临时上限，policy bound）。
+# 5. 覆盖：环境变量 A2A_DISPATCH_MAX_WINDOWS。
+_DEFAULT_MAX_WINDOWS = 4096
+
+
+def _max_windows() -> int:
+    raw = os.environ.get("A2A_DISPATCH_MAX_WINDOWS")
+    if not raw:
+        return _DEFAULT_MAX_WINDOWS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_MAX_WINDOWS
+    return value if value > 0 else _DEFAULT_MAX_WINDOWS
 
 
 def _admission_key(repo_key: str, issue_id, agent: str) -> tuple[str, str, str]:
@@ -119,7 +136,7 @@ def admit(repo_key: str, issue_id, agent: str, *, now: float | None = None) -> d
         if window is None:
             # CS4-22：插入新键前清扫过期窗口 + 上限淘汰最旧键。
             _evict_stale(ts, window_sec)
-            while len(_WINDOWS) >= _MAX_WINDOWS:
+            while len(_WINDOWS) >= _max_windows():
                 _WINDOWS.popitem(last=False)
             window = deque()
             _WINDOWS[key] = window
