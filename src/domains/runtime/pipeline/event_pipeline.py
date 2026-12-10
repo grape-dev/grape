@@ -3285,6 +3285,13 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
                 issue = _max_issue_from_issues(data.get("issues"), exclude_num=_pr_self_num)
                 if issue:
                     return issue
+                # 4.4 平台关联端点：载荷 issues 为空、PR 详情也不回显关联，
+                # GitCode 的关联数据只在这条端点（/pulls/{n}/issues）。漏读会让
+                # 已关联 issue 的 PR 解析不出编号，推送事件进不了主流程。
+                issue = _max_issue_from_issues(
+                    _c.pr_linked_issues(pr_number), exclude_num=_pr_self_num)
+                if issue:
+                    return issue
             except Exception:
                 return ""
     return ""
