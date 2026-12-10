@@ -10489,8 +10489,8 @@ def _restore_metrics_inc(result: str) -> None:
     if _restore_total is not None:
         try:
             _restore_total.labels(result=result).inc()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _me:  # noqa: BLE001 - 埋点失败不影响找回结论
+            log.debug(f"repogit: restore metric inc failed result={result}: {_me}")
 
 
 def _archive_stale_reason(wt_dir: str, bundle_path: str, base_branch: str,
