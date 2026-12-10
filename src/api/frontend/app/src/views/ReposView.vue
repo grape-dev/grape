@@ -116,6 +116,15 @@
               <div class="project-section-header">
                 <div class="project-section-header-left">
                   <h2>{{ t('repos.lobby.my_projects') }}</h2>
+                  <!-- Issue #6161：解除托管入口说明，跳转帮助文档 FAQ 步骤 -->
+                  <a
+                    class="project-unhost-help"
+                    :href="unhostHelpUrl"
+                    target="_blank"
+                    rel="noopener"
+                  >
+                    {{ t('repos.lobby.unhost_help_link') }}
+                  </a>
                 </div>
                 <div class="project-section-header-right">
                   <button
@@ -235,6 +244,16 @@
                       @click.stop
                     >
                       {{ t('repos.card.no_permission_host') }}
+                    </button>
+                    <!-- Issue #6161：已托管仓库卡片补齐可发现的「解除托管」入口 -->
+                    <button
+                      v-if="r.is_hosted"
+                      class="project-card-btn project-card-btn-danger"
+                      :title="t('repos.managed.unhost_btn')"
+                      :disabled="unhostingRepo === repoIdentity(r)"
+                      @click.stop="unhostRepo(r, $event)"
+                    >
+                      {{ t('repos.managed.unhost_btn') }}
                     </button>
                   </div>
                 </div>
@@ -453,6 +472,8 @@ const G = globalThis
 
 // static asset must be runtime-bound — vite tries to resolve literal /static/... src as a module
 const logoSrc = '/static/img/grape-logo.jpg?v=1'
+// Issue #6161：解除托管帮助说明入口（FAQ 步骤：GitHub / GitCode 取消托管）
+const unhostHelpUrl = '/static/help.html#/usage/faq#faq-q14-unhost'
 const props = defineProps({
   initialRepos: { type: Array, default: null },
   initialTabName: { type: String, default: '' },
@@ -473,6 +494,7 @@ const onlyHosted = ref(false)
 const platformFilter = ref('')
 const refreshing = ref(false)
 const repairingRepo = ref('')
+const unhostingRepo = ref('')
 const wsLoaded = ref(false)
 const templatesRef = ref(null)
 const crNameRef = ref(null)
@@ -1076,7 +1098,12 @@ function unhostRepo(repoOrName, event) {
   const _r = typeof repoOrName === 'string' ? { full_name: repoOrName } : (repoOrName || {})
   const fullName = _r.full_name || ''
   const _rk = _r.repo_key || ''
+  const _id = repoIdentity(_r) || fullName
+  // 在途去重：确认后重复点击会对已删仓库再发一次 /repos/remove，得到 404 失败提示
+  if (unhostingRepo.value) return
   const doUnhost = function () {
+    if (unhostingRepo.value) return
+    unhostingRepo.value = _id
     // 同名仓跨平台隔离：一定把带前缀 repo_key 带上，否则后端只能按默认平台/候选集猜，
     // 可能把另一个平台的同名仓解绑
     G.API.post('/repos/remove', {
@@ -1085,6 +1112,7 @@ function unhostRepo(repoOrName, event) {
       provider: providerFromRepoKey(_rk),
     })
       .then(() => {
+        unhostingRepo.value = ''
         G.app.showToast(t('repos.unhost.done'))
         try {
           localStorage.removeItem('repo_member_cache')
@@ -1122,7 +1150,10 @@ function unhostRepo(repoOrName, event) {
           })
         })
       })
-      .catch((e) => G.app.showToast(t('repos.unhost.failed', { msg: e.message })))
+      .catch((e) => {
+        unhostingRepo.value = ''
+        G.app.showToast(t('repos.unhost.failed', { msg: e.message }))
+      })
   }
   if (G.window._grapeConfirm) {
     G.window._grapeConfirm(
@@ -1488,5 +1519,15 @@ defineExpose({
   color: var(--t3);
   opacity: 0.65;
   cursor: not-allowed;
+}
+/* Issue #6161：解除托管帮助说明入口 */
+.project-unhost-help {
+  font-size: 12px;
+  color: var(--a);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.project-unhost-help:hover {
+  text-decoration: underline;
 }
 </style>

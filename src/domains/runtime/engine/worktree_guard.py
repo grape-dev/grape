@@ -1269,6 +1269,43 @@ def _snapshot_platform_assets(wt_dir: str, archive_dir: str) -> tuple:
         return [], f"platform asset snapshot failed: {e}"
 
 
+def _archive_base_identity(wt_dir: str, base_branch: str = "",
+                           token: str = "") -> tuple:
+    """归档时刻的基线身份 (分支名, ref, tip)。
+
+    归档入口未必知道基线名（任务终态清理只拿到 repo/issue），因此按工作区自身的
+    证据解析：显式传入的基线名 → 当前分支的上游 ref → origin/HEAD → origin/main、
+    origin/master。全部不可解析时返回空三元组，记录里不写 base_tip（恢复侧按
+    「无指纹」处理）。
+    """
+    from src.domains.runtime.engine.repogit import _run_git
+    cands = []
+    if base_branch:
+        cands.append(f"origin/{base_branch}")
+    up = _run_git(["-C", wt_dir, "rev-parse", "--abbrev-ref", "@{upstream}"],
+                  token=token)
+    if up is not None and up.returncode == 0 and (up.stdout or "").strip():
+        cands.append(up.stdout.strip())
+    head_ref = _run_git(["-C", wt_dir, "symbolic-ref", "--short",
+                         "refs/remotes/origin/HEAD"], token=token)
+    if head_ref is not None and head_ref.returncode == 0 and (head_ref.stdout or "").strip():
+        cands.append(head_ref.stdout.strip())
+    cands += ["origin/main", "origin/master"]
+    seen = set()
+    for ref in cands:
+        if ref in seen:
+            continue
+        seen.add(ref)
+        r = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet", ref],
+                     token=token)
+        if r is None or r.returncode != 0:
+            continue
+        branch = ref.split("/", 1)[1] if "/" in ref else ref
+        return branch, ref, (r.stdout or "").strip()
+    log.warning(f"worktree reset guard: archive baseline unresolved in {wt_dir}")
+    return "", "", ""
+
+
 def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
                         bundle_path: str, dirty_patch: str,
                         snap_files: list, snap_skipped: list, archived_at: str,
@@ -1428,6 +1465,12 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
                                  snap_excluded=snap_excluded)
     record["platform_assets"] = plat_entries
     record["platform_snapshot"] = PLATFORM_SNAPSHOT_DIR if plat_entries else ""
+    # 归档时刻的基线指纹：恢复侧据此判断这份归档是否出自已被重建的基线。
+    _mb, _mref, _mtip = _archive_base_identity(wt_dir, base_branch, token=token)
+    if _mtip:
+        record["base_branch"] = _mb
+        record["base_ref"] = _mref
+        record["base_tip"] = _mtip
     # Issue #6372：恢复侧据此定位 untracked 快照目录（旧记录无此字段时回退
     # bundle_path/dirty_patch 的同级目录）。
     record["archive_dir"] = archive_dir
@@ -1507,6 +1550,35 @@ def load_reset_record(repo_key: str, issue_num, agent_type: str) -> dict | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def mark_archive_stale(repo_key: str, issue_num, agent_type: str,
+                       reason: str = "", manifest_path: str = "") -> bool:
+    """把重置记录标记为「归档作废」（归档出自已被重建的基线）。
+
+    恢复侧放弃归档找回时调用。标记后 `inject_reset_context` 不再给出
+    `git reset --hard FETCH_HEAD` 的恢复指引 —— 那条路会把工作区拉回旧线。
+    """
+    from datetime import datetime, timezone
+    rec = load_reset_record(repo_key, issue_num, agent_type)
+    if not rec:
+        return False
+    rec["archive_stale"] = True
+    rec["archive_stale_reason"] = reason or "archive_baseline_rewritten"
+    rec["archive_stale_at"] = datetime.now(timezone.utc).isoformat()
+    ok = _atomic_json_write(reset_record_path(repo_key, issue_num, agent_type), rec)
+    if manifest_path:
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+            manifest["archive_stale"] = True
+            manifest["archive_stale_reason"] = rec["archive_stale_reason"]
+            manifest["archive_stale_at"] = rec["archive_stale_at"]
+            _atomic_json_write(manifest_path, manifest)
+        except Exception as e:  # noqa: BLE001 - manifest 缺失不影响记录侧结论
+            log.warning(f"worktree reset guard: mark manifest stale failed "
+                        f"{manifest_path}: {e}")
+    return bool(ok)
 
 
 def mark_reset_record_consumed(repo_key: str, issue_num, agent_type: str,
@@ -2558,6 +2630,15 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
             return prompt, False
         if record.get("consumed_at"):
             # 已告知过（同一记录只注入一次）→ 不再重复污染 prompt/env
+            return prompt, False
+        if record.get("archive_stale"):
+            # 归档出自已被重建的基线：不再注入 reset 指引（会把工作区拉回旧线），
+            # 标记消费避免每轮重复判定。
+            log.info(f"worktree reset guard: archive stale, skip reset notice "
+                     f"{rk} issue={num} agent={ag} "
+                     f"reason={record.get('archive_stale_reason', '')}")
+            mark_reset_record_consumed(rk, num, ag,
+                                       task_id=(task or {}).get("id") or "")
             return prompt, False
         env["GRAPE_WORKTREE_RESET"] = "true"
         env["GRAPE_WORKTREE_RESET_INFO"] = json.dumps(record, ensure_ascii=False)

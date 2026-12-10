@@ -4975,11 +4975,39 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     log.warning(
                         f"A2A #6141: sre release gate probe failed for "
                         f"issue #{issue_number}: {_sre_gate_e}")
+            # sre 的输入是「合入」本身，Issue 关闭不该拦发布棒：合入证据在、
+            # 该单还没跑过 sre、非人工终态时定向放行。判据集中在
+            # sre_merge_exempt；放行时把平台卡复位为 processing+sre，远端不动。
+            _sre_exempt_handoff = False
+            if (_block_code in ("issue_closed", "issue_closed_prematurely")
+                    and agent_name == "sre" and not _sre_release_handoff):
+                try:
+                    from src.domains.runtime.sre_merge_exempt import (
+                        allow_sre_after_close, resume_card_for_sre)
+                    _exempt_ok, _exempt_why = await _aio_closed.to_thread(
+                        allow_sre_after_close, repo_key, issue_number)
+                    if _exempt_ok:
+                        _sre_exempt_handoff = True
+                        await _aio_closed.to_thread(
+                            resume_card_for_sre, repo_key, issue_number)
+                        log.info(
+                            f"A2A sre exempt-after-close: allowed handoff "
+                            f"issue=#{issue_number} repository={repository}")
+                    else:
+                        log.info(
+                            f"A2A sre exempt-after-close not applied: "
+                            f"issue=#{issue_number} repository={repository} "
+                            f"reason={_exempt_why}")
+                except Exception as _sre_ex:
+                    log.warning(
+                        f"A2A sre exempt-after-close check failed "
+                        f"issue=#{issue_number}: {_sre_ex}")
             if (_block_code and not _cancelled_recoverable
                     and not _lifecycle_drift_force_recoverable
                     and not _allow_cancelled_handoff
                     and not _allow_closed_followup
-                    and not _sre_release_handoff):
+                    and not _sre_release_handoff
+                    and not _sre_exempt_handoff):
                 _platform_status = str(
                     _lifecycle.get("platform_status") or _task_status or "unknown")
                 _vcs_state = str(

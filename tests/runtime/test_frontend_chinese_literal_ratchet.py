@@ -46,7 +46,11 @@ ZH = re.compile(r"['\"]([^'\"]*[\u4e00-\u9fff][^'\"]*)['\"]")
 
 # 2026-11-13 迁移后快照（只减不增）
 FROZEN = {
-    "AccountView.vue": 102, "AdminView.vue": 1, "AgentView.vue": 0,
+    # #5261 注册（2026-12-01）：AccountView 102→105 为新增的 3 条 zh 兜底串
+    # （autofill_password_hint / autofill_clear / err_password_autofill，键已同步
+    # locales/{zh,en}/app.json 的 account 块，兜底串仅缺语言包时首帧可见），
+    # 按既有「现状重刷、此后只减不增」口径如实入账。
+    "AccountView.vue": 105, "AdminView.vue": 1, "AgentView.vue": 0,
 "AutopilotView.vue": 13, "ChatView.vue": 92, "DashboardView.vue": 122,
     "EventView.vue": 132, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
     "IssuesView.vue": 180, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,

@@ -3927,8 +3927,10 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             try:
                 _tk = sync_task_session_token(task_id, renew_window=_SESSION_TOKEN_RENEW_WINDOW)
                 if _tk:
+                    _renew_desc = (f"{_SESSION_TOKEN_RENEW_WINDOW}s"
+                                   if _SESSION_TOKEN_RENEW_WINDOW is not None else "disabled")
                     log.info(f"claim: task {task_id} session token fresh "
-                             f"(renewed if expiring within {_SESSION_TOKEN_RENEW_WINDOW}s)")
+                             f"(renewed if expiring within {_renew_desc})")
             except Exception as _tke:
                 log.warning(f"claim: session token renew failed for task {task_id}: {_tke}")
         # 可观察性埋点：任务被 claim/dispatched
@@ -4349,7 +4351,8 @@ _PLACEHOLDER_STAGE_PREFETCH_MAX = max(0, int(os.environ.get("GRAPE_CLAIM_STAGE_P
 
 
 def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, cursor,
-                         ph_guard_t: str, ph_guard: str, limit: int, uid_hint: int = 0):
+                         ph_guard_t: str, ph_guard: str, limit: int, uid_hint: int = 0,
+                         repos: tuple = ()):
     """绑定型认领（expected_task_id）用的候选 SQL：tag/scope/串行槽 + LIMIT。
 
     与 FIFO 枚举（_claim_candidates_fifo）同一口径的 tag/scope 过滤，区别是这里把
@@ -4365,11 +4368,15 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
                            else "(pool_tag=? AND runtime_id=0)")
     params: list = [] if tag == "all" else [tag]
     if scope == "repo":
-        params.extend([owner_id, f"gitcode:{owner_id}", f"github:{owner_id}"])
+        # Issue #5237：绑定集合内任一仓库的任务都可被本凭据的引擎绑定认领。
+        # 候选面由 repo_key_candidates 派生（覆盖全部平台卡 provider），空集合收敛为
+        # IN (NULL) 恒假——不再拼出 `AND ()` 语法错误，也不硬编码 gitcode/github。
+        _match_ph, _match_args = _claim_repo_match(_claim_repo_set(owner_id, repos))
+        params.extend(_match_args)
         return (
             "SELECT t.id FROM agent_tasks t "
             f"WHERE {_tag_match} AND t.status='queued'{ph_guard_t} "
-            "AND (t.repo_key=? OR t.repo_key=? OR t.repo_key=?) "
+            f"AND t.repo_key IN ({_match_ph}) "
             f"AND {_session_serial_guard_sql('t', 'a2')} "
             f"ORDER BY t.created_at ASC LIMIT {int(limit)}"
         ), params
@@ -4393,9 +4400,46 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
     ), params
 
 
+def _claim_repo_set(owner_id: str, repos: tuple = ()) -> list:
+    """repo 作用域认领的仓库集合（Issue #5237）：主仓库(owner_id) ∪ 绑定集合，保序去重。
+
+    owner_id 可能是「owner/repo」也可能带平台前缀，绑定集合存的是 ``provider:owner/repo``，
+    统一剥前缀后比对——与任务行 t.repo_key 的裸名/带前缀两种存量写法都可比。
+    """
+    from src.kernel.repo_key import from_repo_key
+
+    out: list = []
+    for _raw in (owner_id, *(repos or ())):
+        _bare = from_repo_key(str(_raw or "").strip()) or str(_raw or "").strip()
+        if _bare and _bare not in out:
+            out.append(_bare)
+    return out
+
+
+def _claim_repo_match(repos) -> tuple:
+    """repo 作用域认领的 ``t.repo_key IN (...)`` 占位符与参数（Issue #5237）。
+
+    复用 ``kernel.repo_key.repo_key_candidates``：候选集覆盖全部平台卡 provider
+    （gitee/gitlab 等非 gitcode/github 绑定仓不再静默失效），空候选集收敛为
+    ``("NULL", ())``——``IN (NULL)`` 三值逻辑恒 UNKNOWN，不匹配任何行，且不产生
+    ``IN ()`` 语法错误。与 engine_select.py 同口径（S100/D75：占位符与参数同源构造）。
+    """
+    from src.kernel.repo_key import repo_key_candidates
+
+    cands: list[str] = []
+    for _bare in repos or ():
+        for _c in (repo_key_candidates(_bare) or [_bare]):
+            if _c and _c not in cands:
+                cands.append(_c)
+    if not cands:
+        return "NULL", ()
+    return ",".join(["?"] * len(cands)), tuple(cands)
+
+
 def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_name: str,
                            ph_guard_t: str, limit: int, uid_hint: int = 0,
-                           extra_where: str = "") -> list:
+                           extra_where: str = "",
+                           repos: tuple = ()) -> list:
     """锁外枚举可认领候选（FIFO），按顺序返回最多 ``limit`` 个 id。
 
     2026-11-30：原来候选是「锁内 while 循环 + 相关子查询 NOT EXISTS + id NOT IN(已试过)」，
@@ -4410,8 +4454,11 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
     params: list = [] if tag == "all" else [tag]
     where = f"{_tag_match} AND t.status='queued'{ph_guard_t}{extra_where or ''}"
     if scope == "repo":
-        params.extend([owner_id, f"gitcode:{owner_id}", f"github:{owner_id}"])
-        where += " AND (t.repo_key=? OR t.repo_key=? OR t.repo_key=?)"
+        # Issue #5237：repo 作用域凭据绑定多个仓库时，可认领任一绑定仓的任务；
+        # 与 _claim_candidate_sql 同口径（repo_key_candidates 覆盖全平台，空集 IN (NULL) 恒假）。
+        _match_ph, _match_args = _claim_repo_match(_claim_repo_set(owner_id, repos))
+        params.extend(_match_args)
+        where += f" AND t.repo_key IN ({_match_ph})"
     elif scope == "user":
         uid = int(uid_hint or 0)
         if not uid:
@@ -4515,7 +4562,7 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
     # 单库/测试拓扑自动回落「db_lock + 主连接」的原路径——两条路径都不会与写事务交织。
     with _rt_read_ctx() as c:
         c.execute(
-            "SELECT ec.tag, rc.scope, rc.owner_id, rc.owner_name "
+            "SELECT ec.tag, rc.scope, rc.owner_id, rc.owner_name, COALESCE(rc.id,0) "
             "FROM engine_capabilities ec "
             "JOIN agent_runtimes ar ON ar.id = ec.runtime_id "
             "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
@@ -4533,6 +4580,18 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
     scope = row[1] or "global"
     owner_id = row[2] or ""
     owner_name = row[3] or ""
+    # Issue #5237：repo 作用域凭据可绑定多仓 → 认领面 = 绑定集合 ∪ 主仓库。锁外读一次
+    # （绑定表在运行域，本域直读，不跨域 JOIN）。
+    _repos: list = []
+    if scope == "repo":
+        _cred_id = int(row[4] or 0) if len(row) > 4 else 0
+        if _cred_id:
+            try:
+                from src.domains.runtime.public import credential_repo_keys as _crk_plan
+                _repos = list(_crk_plan(_cred_id) or [])
+            except Exception as _rke:  # noqa: BLE001 - 读不到集合时退回主仓库单值
+                log.debug(f"claim_by_tag: repo set resolve failed cid={_cred_id}: {_rke}")
+                _repos = []
     # user scope 的 username→uid 跨域解析在锁外做一次，bound 与 FIFO 路径共用
     # （审查 M-02：bound claim 原来在 db_lock 内做这次解析）。
     _uid = 0
@@ -4563,7 +4622,7 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
     # 「显式」就是无约束广播，与 claim 侧同一把尺子（同收窄，不靠报错兜底）。
     _explicit_only = (not _broadcast_enabled) and _has_pool_explicit
     plan = {"scope": scope, "owner_id": owner_id, "owner_name": owner_name, "uid": _uid,
-            "has_event_type": _has_event_type, "candidates": None,
+            "repos": tuple(_repos), "has_event_type": _has_event_type, "candidates": None,
             "broadcast_enabled": _broadcast_enabled,
             "explicit_only": _explicit_only}
     if expected_task_id is not None:
@@ -4574,6 +4633,7 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
     with _rt_read_ctx() as c:
         plan["candidates"] = _claim_candidates_fifo(
             c, tag, scope, owner_id, owner_name, _ph, _CLAIM_CANDIDATE_LIMIT, uid_hint=_uid,
+            repos=plan["repos"],
             # 复审 F1：显式标记 + 集合非空缺一不可（空集合 = 无约束广播，见上方注释）。
             extra_where=(" AND t.pool_explicit=1 AND COALESCE(t.pool_engine_ids,'') != ''"
                          if _explicit_only else ""))
@@ -4849,7 +4909,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                 # 追加 expected 精确匹配）；未命中 → 无任务，绝不回退 FIFO。
                 sql, params = _claim_candidate_sql(
                     tag, scope, owner_id, owner_name, c, _ph_guard_t, _ph_guard, 1,
-                    uid_hint=_plan.get("uid") or 0)
+                    uid_hint=_plan.get("uid") or 0, repos=_plan.get("repos") or ())
                 c.execute(
                     sql.replace(" ORDER BY", " AND id=? AND event_seq=? ORDER BY"),
                     tuple(list(params) + [expected_task_id, expected_event_seq]))
@@ -12689,11 +12749,14 @@ def _release_capacity_pinned_tasks() -> dict:
 # 远端 worker 取不到 env、引擎不启动，任务被误报为 "task timed out after 3600s"。
 _SESSION_TOKEN_LOCK_TIMEOUT = 10  # 秒：同任务跨进程轮换锁等待上限
 # Issue #5248：执行期自愈窗口——快照 token 剩余有效期不足该秒数时，执行前同步即
-# 主动轮换并回写快照，避免长任务跑到 TTL 边界后才 401（env 可覆盖便于按 TTL 调参）。
-# MR !3138 第 1 轮 B2 数值占位（docs/issue-5248/pending-values.md）：
-# <undecided: 需要任务执行时长 p99 与 token TTL 的余量实测；900 为临时工作值>
-_SESSION_TOKEN_RENEW_WINDOW = int(
-    (os.environ.get("GRAPE_SESSION_TOKEN_RENEW_WINDOW") or "900").strip() or 900)
+# 主动轮换并回写快照，避免长任务跑到 TTL 边界后才 401。
+# <undecided: 需要任务执行时长 p99 与 token TTL 的余量实测；未测值不得作线上默认，
+# 故缺省关闭执行期自愈（None = 仅在 token 失效时轮换），由
+# GRAPE_SESSION_TOKEN_RENEW_WINDOW=<秒> 显式启用>
+_SESSION_TOKEN_RENEW_WINDOW: int | None = (
+    int(os.environ["GRAPE_SESSION_TOKEN_RENEW_WINDOW"])
+    if (os.environ.get("GRAPE_SESSION_TOKEN_RENEW_WINDOW") or "").strip()
+    else None)
 
 
 def _session_token_remaining(token: str) -> int | None:
@@ -12803,7 +12866,7 @@ def _acquire_task_token_lock(task_id: str):
 
 
 def sync_task_session_token(task_id: str, force: bool = False,
-                            renew_window: int = 0) -> str:
+                            renew_window: int | None = 0) -> str:
     """同步任务的会话 token：保证 shell 环境快照与运行时注入值一致（Issue #990）。
 
     `agent_tasks.env_extra` 是任务创建时的 shell 环境快照；运行时进程执行前会经
@@ -12977,7 +13040,7 @@ def sync_task_session_token(task_id: str, force: bool = False,
 
 
 def renew_task_session_token(task_id: str, *, force: bool = True,
-                             renew_window: int = _SESSION_TOKEN_RENEW_WINDOW) -> dict:
+                             renew_window: int | None = _SESSION_TOKEN_RENEW_WINDOW) -> dict:
     """执行期续签入口（Issue #5248）：轮换任务级 tk_ 并回写 env_extra 快照。
 
     返回 ``{ok, task_id, token, expires_at, status}``：

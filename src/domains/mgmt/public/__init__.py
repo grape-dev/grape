@@ -5562,11 +5562,51 @@ def session_token_by_sha(token_sha256: str, kind: str | None = None) -> tuple | 
         return c.fetchone()
 
 
+def session_token_repo_by_session(session_key: str, kind: str = "session") -> str:
+    """按 session_key 取该会话绑定的仓库键；查无此行返回空串。
+
+    Issue #4430/A9：一次性券行只记录签发目标仓（可能是场景关联仓），代理需还原
+    原会话仓做关联仓作用域判定。同一 session_key 允许多枚并存，取最新一枚。
+    """
+    key = str(session_key or "").strip()
+    if not key:
+        return ""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key FROM session_api_tokens "
+            "WHERE session_key=? AND kind=? ORDER BY id DESC LIMIT 1",
+            (key, kind))
+        row = c.fetchone()
+    return str((row[0] if row else "") or "")
+
+
 def session_token_set_expiry(session_key: str, expires_at: int) -> int:
     """把某会话的全部 token 有效期改写（延迟吊销用）；返回影响行数。"""
     with _any_cursor(write=True) as c:
         cur = c.execute("UPDATE session_api_tokens SET expires_at=? WHERE session_key=?",
                         (int(expires_at), session_key))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def session_token_set_expiry_by_prefix(prefix: str, expires_at: int) -> int:
+    """把 `session_key` 以 prefix 开头的全部 token 有效期改写（按前缀批量吊销）；返回影响行数。
+
+    Issue #4430：一次性 git 券行落在独立命名空间
+    ``gitcredential:<原会话键>:<随机>``，只按精确 session_key 吊销命中不了。任务终态
+    按 ``gitcredential:<原会话键>:`` 前缀批量作废，券不再在会话结束后继续可用。
+
+    LIKE 通配符必须转义（前缀里的 ``%``/``_``/``!`` 不能当通配），用 `!` 作 ESCAPE
+    字符 —— 不能选反斜杠：SQLite 不解释字符串里的反斜杠转义，`ESCAPE '\\\\'`
+    会被判成两个字符而报错，`!` 在 SQLite/MySQL 语义一致。
+    """
+    pattern = (prefix.replace("!", "!!")
+                     .replace("%", "!%")
+                     .replace("_", "!_")) + "%"
+    with _any_cursor(write=True) as c:
+        cur = c.execute(
+            "UPDATE session_api_tokens SET expires_at=? "
+            "WHERE session_key LIKE ? ESCAPE '!'",
+            (int(expires_at), pattern))
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
@@ -7180,6 +7220,48 @@ def github_token_scopes(token: str):
     from src.domains.mgmt.user.repo_manager import get_github_token_scopes as _impl
 
     return _impl(token)
+
+
+def workflow_token_scopes(provider: str, token: str):
+    """Issue #6174：探测某平台 token 的 scope 集合（None = 未登记探测器/未知）。
+
+    推送预检（runtime 域）经本端口取 scope，调用点只传 provider、不判断平台名。
+    """
+    from src.domains.mgmt.user.repo_manager import (
+        probe_workflow_token_scopes as _impl,
+    )
+
+    return _impl(provider, token)
+
+
+def repo_requires_workflow_write(repo_key: str) -> bool:
+    """Issue #6174：仓库级 workflow 需求开关（rc 数据行，默认 False）。"""
+    from src.domains.mgmt.user.repo_manager import (
+        repo_requires_workflow_write as _impl,
+    )
+
+    return _impl(repo_key)
+
+
+def workflow_probe_token(repo_key: str) -> str:
+    """Issue #6174：取推送链路实际令牌用于 scope 探测（空串=未知/无凭据）。"""
+    from src.domains.mgmt.user.repo_manager import workflow_probe_token as _impl
+
+    return _impl(repo_key)
+
+
+def workflows_capability_for_credential(repo_key: str, provider: str,
+                                        credential_source: str = "",
+                                        user_id: str = "") -> dict:
+    """Issue #6174：按本次换发凭据档位读 workflow 写能力（三态，不换 token）。
+
+    ``user_id`` 仅 session_user 档使用（读会话用户自己的能力位），见实现侧说明。
+    """
+    from src.domains.mgmt.user.repo_manager import (
+        workflows_capability_for_credential as _impl,
+    )
+
+    return _impl(repo_key, provider, credential_source, user_id=user_id)
 
 
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",

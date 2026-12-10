@@ -5040,15 +5040,18 @@ def _sync_external_sync_row(row: dict) -> None:
         _fail_external_sync_row(row, "credential_missing")
         return
     _assignee = row.get("assignee") or ""
-    if _assignee and _provider != "github":
-        try:
-            _state = _gitcode_assignee_member_check(_token, _owner, _repo, _assignee)
-            if _state == "not_member":
-                log.warning(f"issue_external_sync: assignee {_assignee} not member, "
-                            f"drop assignee on #{row.get('preassigned_number')}")
-                _assignee = ""
-        except Exception as _e:
-            log.debug(f"issue_external_sync: member precheck failed: {_e}")
+    if _assignee:
+        # Issue #5993：平台差异走能力位，不写 provider 白名单；不具备成员预检的平台跳过。
+        from src.domains.mgmt.vcs import capabilities as _vcs_caps
+        if _vcs_caps.can_check_assignee_member(_provider):
+            try:
+                _state = _gitcode_assignee_member_check(_token, _owner, _repo, _assignee)
+                if _state == "not_member":
+                    log.warning(f"issue_external_sync: assignee {_assignee} not member, "
+                                f"drop assignee on #{row.get('preassigned_number')}")
+                    _assignee = ""
+            except Exception as _e:
+                log.debug(f"issue_external_sync: member precheck failed: {_e}")
     try:
         _existing = _find_open_issue_by_title(
             _token, _owner, _repo, _title, provider=_provider)

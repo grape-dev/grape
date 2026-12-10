@@ -135,7 +135,8 @@ def _validate_engine_runtime_ids(user: dict, repo_key: str, engine_ids: list) ->
             invalid.append(str(eid))
             continue
         if not _visible(cid, cred.get("scope", "global"), cred.get("owner_name", ""),
-                        cred.get("owner_id", ""), from_repo_key(cred.get("repo_key", ""))):
+                        cred.get("owner_id", ""), from_repo_key(cred.get("repo_key", "")),
+                        cred.get("repo_keys") or ()):
             invalid.append(str(eid))
     if invalid:
         raise HTTPException(status_code=400, detail={
@@ -188,7 +189,8 @@ def _validate_engine_runtime_uids(user: dict, repo_key: str, engine_uids: list) 
             invalid.append(v)
             continue
         if not _visible(cid, cred.get("scope", "global"), cred.get("owner_name", ""),
-                        cred.get("owner_id", ""), from_repo_key(cred.get("repo_key", ""))):
+                        cred.get("owner_id", ""), from_repo_key(cred.get("repo_key", "")),
+                        cred.get("repo_keys") or ()):
             invalid.append(v)
     if invalid:
         raise HTTPException(status_code=400, detail={

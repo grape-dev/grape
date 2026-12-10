@@ -102,6 +102,7 @@ from src.domains.runtime.schema_ddl import (
     _TASK_MESSAGES_DDL,
     _AGENT_TYPE_RUNTIME_POOL_DDL,
     _RUNTIME_CREDENTIALS_DDL,
+    _RUNTIME_CREDENTIAL_REPOS_DDL,
     _ISSUE_STATE_DDL,
     _ISSUE_AGENT_SESSION_DDL,
     _EVENT_THREAD_DDL,
@@ -414,6 +415,9 @@ _NEW_TABLES = [
     ("task_messages", _TASK_MESSAGES_DDL),
     ("agent_type_runtime_pool", _AGENT_TYPE_RUNTIME_POOL_DDL),
     ("runtime_credentials", _RUNTIME_CREDENTIALS_DDL),
+    # Issue #5237：repo 作用域凭据多仓绑定集合表（新装库在此首跑；存量库由注册式
+    # 迁移 202612100001 建表 + 存量回填）。
+    ("grape_t_runtime_credential_repos", _RUNTIME_CREDENTIAL_REPOS_DDL),
     # issue_state: 保留创建（session_store.py 兜底读取 + 测试引用），
     # C5 DROP 条件性跳过（生产环境确认无孤儿后才删，测试环境保留）
     ("issue_state", _ISSUE_STATE_DDL),
@@ -14828,12 +14832,31 @@ register_migration(
     post_check=_post_nickname_override_column,
 )
 
+# ===== Issue #5237：repo 作用域凭据多仓绑定集合（202612100001）=====
+# 内容：建 grape_t_runtime_credential_repos 表 + 两条索引 + 存量 scope='repo' 单仓凭据回填
+# 一条绑定行（回填只 INSERT IGNORE，重复执行零写入）。新装库另有 _NEW_TABLES 登记；
+# 存量库靠本迁移（已盖 legacy-stamp 的库启动不跑 _create_tables()）。
+# 取号：取新号段 202612100001，大于目标线既有迁移号与已发布基线 max 202612060001，
+# 避免同号异名被台账判已执行而永久跳过（AGENTS §7 / #3759）。
+from src.domains.runtime.migrations.credential_multi_repo_bindings import (  # noqa: E402
+    ensure_credential_repo_bindings as _fn_credential_repo_bindings,
+    verify_credential_repo_bindings as _post_credential_repo_bindings,
+)
+register_migration(
+    version="202612100001",
+    name="credential-multi-repo-bindings",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_credential_repo_bindings,
+    post_check=_post_credential_repo_bindings,
+)
+
 # ===== Issue #4555：agent_tasks.attachments 附件派发清单（202612090002）=====
 # 派发 task payload 增加附件清单（复用 issues_center._attach_list 并补 expires_at），
 # worker/direct 据此物化到 {ws}/attachments/，prompt 引用真实本地路径、缺失降级签名 URL。
 # 新装库由 runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条登记式迁移补列。
-# 取号：rebase 到 weekly-mys@34026471ba 后基线末号为 202612090001，顺延取 202612090002
-# （原号 202612080001 已被基线 repo-host-failures 改名迁移占用，同号会被台账判已执行）。
+# 取号：紧接本树既有最大号 202612090001，且 > 已发布基线 max 202612060001；原号
+# 202612080001 已被基线 repo-host-failures 改名迁移占用，同号会被台账判已执行。
 from src.domains.runtime.migrations.attachments_json_column import (  # noqa: E402
     add_attachments_json_column as _fn_attachments_json_column,
     verify_attachments_json_column as _post_attachments_json_column,

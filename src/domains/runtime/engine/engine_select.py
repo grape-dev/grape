@@ -1,3 +1,11 @@
+"""引擎选择 / 派发。
+
+核心模型：每个场景 node 的 engine_runtime_ids 指定该 (场景, agent) 可用的引擎列表。
+- pick_engine：plugin 模式统一返回 0（广播），engine_runtime_ids 写入 pool_engine_ids 限定范围；
+  legacy 模式按「专属（仓库级）→ 全局 → 本机直连」优先级 + 健康过滤从列表选一个引擎；
+  列表为空时回退会话主引擎（session.runtime_id），无则 None（engine_unavailable）。
+- 本机直连（credential_id=0）为最低优先级成员：选中即 direct；远端引擎入队该引擎（确定路由）。
+"""
 
 import os
 
@@ -13,7 +21,7 @@ import time as _time
 
 import threading
 
-from src.kernel.host_identity import engine_host
+from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
 from src.kernel.config import CONFIG_DIR, log
 from src.kernel.session_manager import db
 from src.kernel.repo_key import repo_key_in_params
@@ -23,7 +31,8 @@ from src.domains.runtime.engine.agent_tags import load_engine_tags
 _ENGINE_SELECTION_PATH = os.path.join(CONFIG_DIR, "engine-selection.json")
 
 # resolve_local_engine 结果缓存（30s TTL）——避免每条飞书消息都查 DB agent_runtimes 表
-_resolve_local_cache: dict = {}
+# （handler_async + chat.py 两处各调一次，叠加 _remote_runtime_ready 再查，单条消息 5+ 次 DB 查询）
+_resolve_local_cache: dict = {}  # {"result": int|None, "expires": float}
 
 _RESOLVE_LOCAL_TTL = 30.0
 
@@ -53,11 +62,17 @@ KNOWN_AGENT_ROLES = {"coding", "issue", "qa", "vod", "chat", "sre"}
 _KNOWN_AGENT_ROLES = KNOWN_AGENT_ROLES
 
 def node_agent_role(node) -> str:
+    """Issue #955：解析节点角色名（agent_type）——id 优先、tag 兜底。
+
+    节点 id 为角色名（标准写侧口径），tag 为展示用阶段名（可为中文等任意值，
+    仅存量 tag-only 节点兜底）；非 dict 节点返回空串。
+    """
     if not isinstance(node, dict):
         return ""
     return (node.get("id") or node.get("tag") or "").strip()
 
 def node_matches_agent_role(node, role) -> bool:
+    """Issue #955：节点是否匹配指定角色——id 优先、tag 兜底（存量兼容）。"""
     if not isinstance(node, dict) or not role:
         return False
     return node.get("id") == role or node.get("tag") == role
@@ -69,6 +84,11 @@ _DEFAULT_ENGINE_TYPES = ("opencode", "hermes", "codearts", "codex")
 
 
 def known_engine_types() -> list:
+    """engine: 维度值域：agent_runtimes DISTINCT name（动态值域，v2 审查整改）。
+
+    - 查询成功且非空 → 全部引擎类型名（小写去空白去重排序）；
+    - 查询异常或空库 → 回退 _DEFAULT_ENGINE_TYPES（保存端 L1 校验不因 DB 抖动失效）。
+    """
     try:
         db, lock = _db()
         with lock:
@@ -82,8 +102,20 @@ def known_engine_types() -> list:
     return sorted(names) if names else sorted(_DEFAULT_ENGINE_TYPES)
 
 
+# ===== Issue #1208：selector 标签化调度（按特征圈池）=====
+# 匹配语义（D14）：无 op 字段，按冒号前缀分组推导——组内 OR（同维度勾多值=任一）
+# + 组间 AND（跨维度=定语叠加，不勾的组=不约束）。角色维度让给 #658（正交），
+# selector 只管"是不是"（特征圈池），#658 管"会不会"（能力闸门）。
 
 def _selector_match(selector: dict, engine_tags: set) -> bool:
+    """Issue #1208：selector 匹配（组内 OR + 组间 AND）。
+
+    - selector 为空（None/{}/tags 空）→ True（不约束）；
+    - engine_tags：该引擎 agent_tags 快照（含 engine:/scope:/scene: 派生维度 + 平铺能力标签）；
+    - 按冒号前缀分组，任一组无交集 → False；全部组有交集 → True；
+    - 未知前缀（label: 等）按分组推导自然参与匹配（L1 保存校验负责值域，匹配层不做判断）；
+    - 脏数据容错：tags 非列表按空 selector（不约束），标签统一小写归一。
+    """
     if not selector:
         return True
     tags = selector.get("tags") if isinstance(selector, dict) else None
@@ -106,6 +138,11 @@ def _selector_match(selector: dict, engine_tags: set) -> bool:
 
 def get_scene_engine_selector(scene_id: str, agent_type: str, repo_key: str = "",
                               user_id: int = 0) -> dict | None:
+    """Issue #1208：读场景 node 的 engine_selector（入队分叉判据第一支）。
+
+    返回 None = 未配 selector（uid/id 池路径或未绑定）；{"tags":[...]} = selector 路径。
+    查询异常降级 None（不阻断派发，与 get_scene_engine_binding 同口径）。
+    """
     try:
         from src.api.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id, repo_key=repo_key)
@@ -123,6 +160,11 @@ def get_scene_engine_selector(scene_id: str, agent_type: str, repo_key: str = ""
 
 def get_scene_engine_uids(scene_id: str, agent_type: str, repo_key: str = "",
                           user_id: int = 0) -> list:
+    """Issue #1208：读场景 node 的 engine_runtime_uids（uid 池路径分叉判据）。
+
+    读侧 uids 优先回落 ids 的回落逻辑在 get_scene_engine_binding（engine_ids），
+    本函数只返回显式 uids（空列表 = 未配 uid 模式）。
+    """
     try:
         from src.api.pipeline_config import get_scene_engine_binding
         return get_scene_engine_binding(scene_id, agent_type,
@@ -136,6 +178,21 @@ def resolve_redispatch_pool(*, scene_authoritative: bool, scene_engine_ids,
                             scene_selector: dict | None,
                             snapshot_engine_ids: str = "",
                             snapshot_selector: str = "") -> tuple:
+    """重派（redispatch）的池列归一：三列互斥，返回 (pool_engine_ids, pool_selector)。
+
+    背景（Issue #1208 补漏，2026-11-18）：重派终态重建路径同时「按当前场景重读 id 池」与
+    「原样透传旧任务 pool_selector」，同一行挂两套圈池语义 → claim 第③级 selector 守卫排除
+    池内引擎、Issue #605 池过滤排除池外引擎，没有任何引擎能认领，事件长挂 running。
+    反方向同样丢语义：场景由 id/uid 池切成 selector 模式时，旧快照 selector 为空、场景 id 池
+    也为空 → 新任务两列皆空退化为全量广播，圈池静默失效。
+
+    口径：场景读成功（scene_authoritative）时以场景现行配置为准，与配置模式一一对应；
+    场景读不到才回落任务快照，且快照自身也按互斥归一（id 池非空即弃 selector，
+    与 enqueue_task 的单点收口同尺）。
+
+    返回值：scene_engine_ids 为 None（场景绑定全灭，#259/#653 fail-closed）时原样透传 None，
+    由调用方按既有语义报错；其余情况返回两个字符串列（selector 为 JSON 串或空）。
+    """
     import json as _json
     if scene_authoritative:
         # O-1（QA 架构守护第 3 轮）：selector 判定必须早于「绑定全灭」短路。SRE 场景在
@@ -148,6 +205,7 @@ def resolve_redispatch_pool(*, scene_authoritative: bool, scene_engine_ids,
         # 逐字一致：`{"tags": []}` 不是 selector 模式（dict 真值判定会把它当 selector，从而丢掉
         # 同节点的 id/uid 绑定，与派发侧口径相反）。
         if scene_selector and (scene_selector.get("tags") or []):
+            # 场景现行 = selector 模式：id/uid 池必须清空（模式互斥，B-01 同尺）
             return "", _json.dumps(scene_selector, ensure_ascii=False)
         if scene_engine_ids is None:
             return None, ""
@@ -159,6 +217,14 @@ def resolve_redispatch_pool(*, scene_authoritative: bool, scene_engine_ids,
 
 
 def _all_engines_snapshot() -> list:
+    """全量引擎快照（selector 候选集底表）：agent_runtimes LEFT JOIN credentials。
+
+    档位列按 ``_engine_scope_info`` 同款口径取（QA 架构守护 I-1）：凭据列优先、
+    镜像列回退——claim_by_tag 读的是 runtime_credentials，只读 agent_runtimes 的
+    镜像列在注册时账号域不可用等场景会漂移，候选与认领两侧分叉。
+    不做 scope/健康过滤（候选分层判定在 selector_candidate_engines）；
+    查询异常返回空列表（零候选 → fail-closed 语义）。
+    """
     db, lock = _db()
     with lock:
         c = db.cursor()
@@ -196,6 +262,25 @@ def _all_engines_snapshot() -> list:
 
 
 def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0) -> bool:
+    """Issue #1208：claim 第 ⑥ 级 scope 隔离在候选集里的同尺判定（2026-11-19）。
+
+    背景：selector 候选/命中预览此前对所有档位引擎一律放行（仅 SRE 收紧 global），
+    而 claim_by_tag 的 scope SQL 是隔离的——repo 档只认领本仓任务、user 档只认领
+    owner 本人创建的任务。于是别人的个人引擎、别的仓库的仓库级引擎被算成「命中」：
+    场景详情页徽章按全库候选计 6 台，弹窗按 dashboard 可见引擎计 4 台；更关键的是
+    入队 fail-closed 门禁（selector_enqueue_failure_reason）同样被这批永远认领不到的
+    引擎骗过，任务照常入队后没人接。
+
+    判定与 claim 同尺（agent_runtimes 的 scope/owner_id 是凭据的镜像列）：
+    - credential_id=0（本机直连）→ 不设限（claim 侧不查凭据 scope）；
+    - global → 不设限（可认领任意仓库的池任务）；
+    - user → owner_id 必须等于请求 user_id（claim 侧 t.user_id = owner 账号）；
+    - repo → repo_key 必须落在 claim_by_tag 同款三精确候选集（owner_id /
+      gitcode:owner_id / github:owner_id）内——不做去前缀归一，避免跨平台同
+      owner/repo 被放宽成「候选命中、claim 永远认不到」。
+    上下文缺失（user_id=0 / repo_key 空）或 owner_id 未落库时该维度不设限：调用方
+    没给上下文就无法判定，宁放行不误杀（与既有 fail-open 容错口径一致）。
+    """
     if (m.get("credential_id") or 0) == 0:
         return False
     scope = (m.get("scope") or "global").strip().lower()
@@ -224,6 +309,15 @@ def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0) -> boo
 
 def selector_candidate_engines(selector: dict, agent_type: str,
                                repo_key: str = "", user_id: int = 0) -> tuple:
+    """Issue #1208 入队即时校验（§2.3 步骤 2）：selector 候选集 + 分层排除原因。
+
+    判定顺序即语义（对齐 claim 六层守卫，正交勿合并）：
+      selector 匹配（agent_tags 派生快照）→ #658 角色硬过滤 → 健康尺子（#259 语义）→
+      凭据 scope 隔离（第 ⑥ 级同尺）→ 能力行（Issue #3396：SRE scope 收紧档已删）。
+    返回 (matched, dropped)：matched 为通过全部过滤的引擎列表；
+    dropped 为 [{"runtime_id", "name", "reason"}]，reason ∈ selector/role/offline/stale/scope，
+    供命中预览分层标注与配置死/瞬时死分流判定复用。
+    """
     members = _all_engines_snapshot()
     if not selector or not (selector.get("tags") or []):
         return [], []
@@ -262,6 +356,13 @@ def selector_candidate_engines(selector: dict, agent_type: str,
 
 def selector_enqueue_failure_reason(selector: dict, agent_type: str,
                                     repo_key: str = "", user_id: int = 0) -> str:
+    """Issue #1208 入队 fail-closed 文案分流（单函数封装留切换余地，§2.3 步骤 3）。
+
+    - 命中 ≥1（健康候选存在）→ ""（可入队，非失败）；
+    - 配置死（引擎从来没带过该标签，写错永远不会好）→「无引擎满足标签 X——去改场景」；
+    - 瞬时死（命中引擎当前均不在线，可能正在重启）→「稍后 redispatch 重试」（不下死刑结论）。
+    redispatch 重派时重新校验（对齐 _fresh_server_url 的"重派不信旧判断"模式）。
+    """
     matched, dropped = selector_candidate_engines(selector, agent_type,
                                                   repo_key=repo_key, user_id=user_id)
     if matched:
@@ -277,6 +378,15 @@ def selector_enqueue_failure_reason(selector: dict, agent_type: str,
 
 
 def validate_selector_tags(tags, scene_values=None) -> str:
+    """Issue #1208 保存端 L1 语法校验（D13，服务端 agents.py/scenes.py 为权威）。
+
+    - 格式规范：字符串、含冒号、全小写、值非空、不含空白；
+    - 值域查表：scope:global|user|repo 固定硬编码；engine: 取引擎类型名值域；
+      scene: 动态查 scene_market 活跃行（调用方传 scene_values，空回退 default）；
+    - 未知前缀 → 文案含「未实现的维度，自定义请用 label: 前缀」（label: 用户 CRUD
+      逃生舱维度独立 spec，v1 未上线前同样按未知前缀拒绝）；
+    - 返回 "" = 合法；非空 = 人话错误文案（调用方 400 透传）。
+    """
     if not tags:
         return ""
     if not isinstance(tags, list):
@@ -306,6 +416,8 @@ def validate_selector_tags(tags, scene_values=None) -> str:
                 return f"scene 值域外：{v}（合法值：{'/'.join(scene_values)}，动态取自场景市场活跃行）"
         else:
             if p == "label":
+                # [F10 文案对齐 2026-11-13] label: 是已预留但未实现的维度（D20 排期），
+                # 特判明示，不再落「自定义请用 label: 前缀」的误导文案。
                 return "label: 维度排期中（Issue #1208 D20），本期不可用"
             return (f"未实现的维度：{p}:（本期仅支持 engine:/scope:/scene:，"
                     f"自定义标签维度未开放）")
@@ -313,9 +425,15 @@ def validate_selector_tags(tags, scene_values=None) -> str:
 
 
 def is_agent_role(tag: str) -> bool:
+    """pool_tag 是否为已知节点角色（Issue #658 认领侧守卫的适用判定）。"""
     return (tag or "").strip().lower() in KNOWN_AGENT_ROLES
 
 def engine_role_tags(engine_name: str, role_tags_json: str = "") -> list | None:
+    """解析引擎注册声明的 role_tags（注册透传轨）。
+
+    Issue #3396：角色守卫已统一改读 engine_capabilities（单一事实源，UI 勾选即生效），
+    本函数仅供注册链路透传解析与展示，**守卫不再消费**；返回值 None = 未声明（仅注册语义）。
+    """
     raw = (role_tags_json or "").strip()
     if raw:
         try:
@@ -330,6 +448,13 @@ def engine_role_tags(engine_name: str, role_tags_json: str = "") -> list | None:
     return _DEFAULT_ENGINE_ROLE_TAGS.get(name)
 
 def engine_capability_tags(runtime_id: int) -> list:
+    """读引擎角色标签（Issue #3396 单一事实源：engine_capabilities，UI 勾选即生效）。
+
+    返回 enabled=1 的标签列表；runtime_id 无效或查询异常 → 空列表。
+    空标签 fail-closed（A7 裁定：手动清空标签的引擎任何角色两侧均不可调度，
+    绝不回退「不限角色」敞开口径）；存量未手工设标签的引擎由注册/本机发现
+    自动补 'all'（A8），行为与基线一致。
+    """
     rid = runtime_id or 0
     if not rid:
         return []
@@ -348,6 +473,11 @@ def engine_capability_tags(runtime_id: int) -> list:
 
 
 def engine_allows_role(runtime_id: int, agent_type: str) -> bool:
+    """Issue #3396 统一判定：引擎是否可服务指定角色（engine_capabilities 单一事实源）。
+
+    agent_type ∈ tags 或 'all' ∈ tags 即放行；空标签/查询异常 fail-closed。
+    agent_type 为空（未指定角色）不限制。
+    """
     at = (agent_type or "").strip().lower()
     if not at:
         return True
@@ -356,15 +486,22 @@ def engine_allows_role(runtime_id: int, agent_type: str) -> bool:
 
 
 def _member_role_tags(m: dict) -> list:
+    """从候选引擎成员读有效角色集（Issue #3396：engine_capabilities 单一事实源；空 = fail-closed）。"""
     return engine_capability_tags(m.get("runtime_id") or 0)
 
 def _filter_by_role(members: list[dict], agent_type: str) -> list[dict]:
+    """Issue #658 角色硬过滤（候选筛选最前置）：agent_type ∈ engine 有效角色集。
+
+    Issue #3396：有效角色集改读 engine_capabilities（单一事实源，UI 勾选即生效，
+    与 _filter_by_tags 同口径）；空标签 fail-closed——无标签引擎不参与任何角色调度。
+    """
     at = (agent_type or "").strip().lower()
     if not at or not members:
         return members
     return [m for m in members if engine_allows_role(m.get("runtime_id") or 0, at)]
 
 def _role_no_candidates_detail(members: list[dict], agent_type: str) -> str:
+    """角色硬过滤后无候选的显式错误信息（含 agent_type 与各候选引擎标签）。"""
     at = (agent_type or "").strip().lower()
     parts = []
     for m in members:
@@ -375,6 +512,7 @@ def _role_no_candidates_detail(members: list[dict], agent_type: str) -> str:
 
 def _log_role_no_candidates(stage: str, repo_key: str, agent_type: str, scene_id: str,
                             members: list[dict]) -> None:
+    """角色无候选统一留痕：结构化决策日志 + 明确错误日志（不静默降级）。"""
     detail = _role_no_candidates_detail(members, agent_type)
     _decision_log(stage, repo_key=repo_key, agent_type=agent_type, scene_id=scene_id,
                   result="role_no_candidates", detail=detail)
@@ -392,6 +530,7 @@ _DEFAULT_CFG = {
 }
 
 def load_engine_selection() -> dict:
+    """读 configs/engine-selection.json；缺失/损坏回默认（默认也是"必选已注册引擎"，不回落 opencode）。"""
     try:
         if os.path.exists(_ENGINE_SELECTION_PATH):
             with open(_ENGINE_SELECTION_PATH, encoding="utf-8") as f:
@@ -409,6 +548,11 @@ _TRUTHY_FLAGS = {"1", "true", "on", "yes", "y"}
 
 
 def _flag_true(value) -> bool:
+    """开关取值解析（Issue #5294）：``1/true/on/yes``（含 JSON 里的字符串形态）= 真。
+
+    其余（``0/false/off/空/None``、无法识别的取值）一律为假——安全缺省，绝不因
+    解析异常把开关误开（误开会静默摘掉本机算力）。
+    """
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
@@ -419,6 +563,18 @@ def _flag_true(value) -> bool:
 
 
 def disable_recognize_local_engine(cfg: dict | None = None) -> bool:
+    """Issue #5294 单一真源：是否关闭「本机直连引擎」（``credential_id=0`` 行）的识别。
+
+    生效顺序（前者优先，任一为真即关闭；全仓只有本函数读这两个来源）：
+
+    1. 进程环境变量 ``GRAPE_DISABLE_LOCAL_ENGINE``（部署级，容器/进程环境注入即可）；
+    2. ``configs/engine-selection.json`` 顶层 ``disable_recognize_local_engine``
+       （复用引擎域既有配置文件，不新增独立文件）。
+
+    未设置 / ``0`` / ``false`` / ``off`` / 空 → **不关闭**，行为与现状完全一致。
+    配置文件每次调用都读（``load_engine_selection`` 无缓存），因此改配置在下一轮
+    读取即生效；本机探活/落库属周期任务，下一轮探测周期自然收敛。
+    """
     if _flag_true(os.environ.get(_DISABLE_LOCAL_ENV)):
         return True
     if cfg is None:
@@ -427,26 +583,44 @@ def disable_recognize_local_engine(cfg: dict | None = None) -> bool:
 
 
 def local_engine_recognition_enabled(cfg: dict | None = None) -> bool:
+    """开关的反向读数：True = 仍识别本机引擎（默认）。
+
+    写路径（本机探测落库）与读路径（列表/设备/驾驶舱/场景候选/派发池）统一经
+    ``disable_recognize_local_engine`` 判定，禁止各处自行读环境变量或配置文件键。
+    """
     return not disable_recognize_local_engine(cfg)
 
 
 def is_local_direct_credential(credential_id) -> bool:
+    """``credential_id`` 是否代表本机直连引擎（``0``/空）。
+
+    Issue #5294 / CS1-14：全仓统一用本谓词判断「本机直连」，不再散落
+    ``(credential_id or 0) == 0`` 的多份复制。
+    """
     return (credential_id or 0) == 0
 
 
 def is_local_direct_member(m: dict) -> bool:
+    """引擎成员 dict 是否为本机直连引擎（``credential_id=0``）。"""
     return is_local_direct_credential(m.get("credential_id"))
 
 
 def hide_local_engine(m: dict, cfg: dict | None = None) -> bool:
+    """开关开启时，本机直连成员是否应从当前出口隐藏（Issue #5294 单点判据）。"""
     return is_local_direct_member(m) and disable_recognize_local_engine(cfg)
 
 
 def _norm_repo(repo_key: str) -> str:
+    """仓库标识归一化为 owner/repo（与 runtime_credentials.owner_id 对齐）。"""
     from src.kernel.repo_key import from_repo_key
     return (from_repo_key(repo_key or "") or "").strip()
 
 def engine_name(runtime_id: int) -> str:
+    """按已注册引擎 id 反查类型名（agent_runtimes.name）；查不到返回空串。
+
+    派发选中引擎后，执行 backend 必须取该已注册引擎的类型名（engine-selection-design.md v2），
+    而非会话/调用方传来的字面默认。
+    """
     if not runtime_id:
         return ""
     db, lock = _db()
@@ -460,6 +634,12 @@ def engine_name(runtime_id: int) -> str:
     return row[0] or "" if row else ""
 
 def _db():
+    """引擎相关的表（agent_runtimes / runtime_credentials / engine_capabilities）都在 runtime 域。
+
+    本模块同时被 mgmt 进程调用（创建需求后选引擎），三库模式下 mgmt 进程的主库是本域库，
+    直连进程库会撞「表不存在」，于是选引擎失败、需求永远不入队。这里按域取连接：
+    own DSN 优先（线程本地连接），单库/测试拓扑回落进程库。
+    """
     from src.kernel import db_registry
     if db_registry.uses_own_dsn("runtime"):
         conn = db_registry.domain_db("runtime")
@@ -469,9 +649,10 @@ def _db():
     return db, db_lock
 
 def _member_scope(m: dict, repo: str) -> str:
+    """成员档位：repo（仓库级专属）/ global（远端全局）/ local（本机直连）。"""
     cid = m.get("credential_id") or 0
     if cid == 0:
-        return "local"
+        return "local"                       # 本机直连（默认视为全局，但归 local 档位最后兜底）
     if m.get("scope") == "repo":
         from src.kernel.repo_key import from_repo_key
         oid = from_repo_key(m.get("owner_id") or "")
@@ -480,6 +661,13 @@ def _member_scope(m: dict, repo: str) -> str:
     return "global"
 
 def _health_ok(m: dict) -> bool:
+    """健康判定：唯一真源 src.domains.runtime.engine.health.engine_health_ok
+    （Issue #592 / #259 / #1487 / #1496 收敛，对齐 origin/weekly-10）——派发与认领共用同一把尺子，
+    禁止在此复制判定逻辑（arch 分叉期间此处曾保留独立实现，导致与认领侧口径分叉）。
+
+    本机直连（credential_id=0）→ installed+healthy，不判心跳（本机不参与 15s worker 心跳）；
+    远端（credential_id>0）→ status 在线 + healthy==1 + last_seen_at 在 _RUNTIME_STALE_SECONDS 内。
+    """
     from src.domains.runtime.engine.health import engine_health_ok
     return engine_health_ok(
         m.get("credential_id") or 0,
@@ -492,6 +680,13 @@ def _health_ok(m: dict) -> bool:
 
 
 def _backend_claimable_map(runtime_ids: list) -> dict | None:
+    """Issue #3928 R2：派发候选与认领闸门同尺（backend_status + circuit_*）。
+
+    返回 ``{runtime_id: 是否可认领}``；空列表输入返回 ``{}``。缺列（存量库未迁移）/
+    查询异常 → 返回 ``None``：调用方不参与后端过滤（fail-open 旧行为，绝不因健康态
+    查询失败挡住派发）。注意 ``{}`` 与 ``None`` 语义不同——前者是「查到了，但全部不可
+    认领」，后者是「查不了」。
+    """
     ids = sorted({int(r) for r in runtime_ids if r})
     if not ids:
         return {}
@@ -523,10 +718,19 @@ def _backend_claimable_map(runtime_ids: list) -> dict | None:
 
 
 def _backend_claimable(members: list[dict]) -> dict | None:
+    """Issue #3928 R2：候选 runtime_id → 后端健康态是否可认领（``None`` = 查不了）。
+
+    与 ``backend_health.claim_eligible`` 同一把尺子（认领 / 池可达性 / 派发候选）。
+    """
     return _backend_claimable_map([m.get("runtime_id") for m in members])
 
 
 def _backend_blocked(m: dict, claimable: dict | None) -> bool:
+    """候选是否被后端健康态挡住。
+
+    ``claimable=None``（缺列/查询异常）或行不存在（老库/合成候选）→ 不拦，保持旧行为；
+    只有「查到了且明确不可认领」才拦。
+    """
     if claimable is None:
         return False
     _rid = m.get("runtime_id")
@@ -572,6 +776,16 @@ def _apply_filters(members: list[dict], cfg: dict) -> list[dict]:
     return out
 
 def engine_unique_key(m: dict) -> str:
+    """引擎候选的唯一键（Issue #400 单选约束 / 候选去重）。
+
+    以**引擎身份**派生归一键，而非 owner 字符串/display 名（对齐 <canonical_account_id> canonical
+    account identity 思路）：同一实例（同一 name+device+credential）只会有一个键，
+    历史重复行、user/repo 双档同实例被归一为单条候选。
+
+    - 本机直连（credential_id=0）：`local:{engine_type}@{host_name}`（本机引擎以类型名+归属主控机为键——
+      多主控机同名引擎是两台不同的机器，不是重复行；host_name 缺失时退回 `local:{engine_type}`）
+    - 个人/远端：`{scope}:{instance_name}`（instance_name 与 src/domains/runtime/engine/instances.py 同源）
+    """
     cid = m.get("credential_id") or 0
     scope = (m.get("scope") or "global").strip().lower()
     name = (m.get("name") or "").strip()
@@ -588,6 +802,11 @@ def engine_unique_key(m: dict) -> str:
     return f"{scope}:{ins.lower()}"
 
 def dedupe_engines(members: list[dict]) -> list[dict]:
+    """按唯一键去重（保留首个出现项，即查询/排序中的权威行）。
+
+    输入顺序即权威顺序（如 query_engines 按 id 排序、_engines_by_ids 按给定 id 列表），
+    首个出现的行保留，后续同名/同实例行合并。不改变成员的字段结构。
+    """
     seen: set = set()
     out: list[dict] = []
     for m in members:
@@ -602,6 +821,23 @@ def dedupe_engines(members: list[dict]) -> list[dict]:
     return out
 
 def _repo_user_id(repo_key: str, issue_creator: str = "") -> int:
+    """反查 repo_key 对应的 user_id（优先 Issue 创建者）。
+
+    解析链全部经 mgmt public 原语（任意拓扑），本文件不持有任何 SQL：
+      1. 平台登录名 → 账号：external_identities 是平台登录名的权威域，命中即权威（D31）；
+      2. OAuth 映射按平台列取 user_id（Issue #76 修复）；
+      3. 平台登录名 → 账号（EXISTS 校验登录名，注册名≠平台 login 也命中，D32 补丁）；
+      4. 平台数字 ID → 账号；
+      5. 仓库成员回退：按创建者过滤（而非取第一个 join 用户），未注册成员靠它命中。
+    issue_creator 为空时保留原逻辑——取最早加入的成员。
+
+    Issue #76 修复：原逻辑按 user_id ASC 取第一条 is_join=1 的记录，
+    对于多用户仓库会返回"最早加入的用户"而非 Issue 创建者，
+    导致 scope=user 引擎无法通过 claim_by_tag 认领任务。
+
+    Issue #211 增强：二级回退 + 成员回退按创建者过滤，
+    确保已注册 grape 的项目组成员能正确映射而非落为 user_id=0。
+    """
     if not repo_key:
         return 0
     repo = _norm_repo(repo_key)
@@ -644,6 +880,7 @@ def _repo_user_id(repo_key: str, issue_creator: str = "") -> int:
         return 0
 
 def _engine_scope_info(runtime_id: int) -> tuple[str, str]:
+    """返回引擎行档位 (scope, owner_id)：本机直连（credential_id=0）→ local；失败返回 ('global', '')。"""
     db, lock = _db()
     with lock:
         try:
@@ -662,6 +899,7 @@ def _engine_scope_info(runtime_id: int) -> tuple[str, str]:
     return row[3] or row[0] or "global", row[4] or row[1] or ""
 
 def _default_priority(runtime_id: int, repo: str, cfg: dict) -> int:
+    """按档位派生默认优先级：repo=10 / global=50 / local=local_priority。"""
     scope, owner_id = _engine_scope_info(runtime_id)
     from src.kernel.repo_key import from_repo_key
     if scope == "repo" and from_repo_key(owner_id or "") == repo:
@@ -669,6 +907,7 @@ def _default_priority(runtime_id: int, repo: str, cfg: dict) -> int:
     return int(cfg.get("local_priority", _PRIO_LOCAL)) if scope == "local" else _PRIO_GLOBAL
 
 def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
+    """按 runtime_id 列表查引擎详情（含 scope/priority），供 pick_engine 多引擎选择。"""
     if not engine_ids:
         return []
     db, lock = _db()
@@ -688,9 +927,12 @@ def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
         except Exception as e:
             log.warning(f"_engines_by_ids failed: {e}")
             return []
+    # 开关判定复用调用方已加载的 cfg（热路径不重复读配置文件）
     _hide_local = disable_recognize_local_engine(cfg)
     for r in rows:
         rid = r[0]
+        # Issue #5294：场景唯一绑定本机引擎时，此处在候选组装阶段即剔除该行，
+        # 下游按「全部无候选」走显式失败（严格模式 fail-closed），不静默改派。
         if _hide_local and is_local_direct_credential(r[5]):
             continue
         members.append({
@@ -703,6 +945,13 @@ def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
 
 
 def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> list[dict]:
+    """Issue #1011：按 engine_uid 列表查引擎详情（uid 池路径，字段同 _engines_by_ids）。
+
+    uid 无效/未迁移（NULL uid）行不命中即排除——语义与 id 池一致；
+    未迁移旧库（缺 engine_uid 列）返回空列表（调用方按全灭处理）。
+    ``cfg`` 与 ``_engines_by_ids`` 对齐：调用方已加载配置时直接传入，
+    开关判定不重复读配置文件（Issue #5294 / CS1-14）。
+    """
     if not engine_uids:
         return []
     norm = [str(u or "").strip().lower() for u in engine_uids if str(u or "").strip()]
@@ -740,6 +989,7 @@ def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> l
 
 
 def _filter_by_tags(members: list[dict], agent_type: str) -> list[dict]:
+    """过滤绑定集合，只保留标签匹配 agent_type 的引擎。"""
     if not agent_type or not members:
         return members
     db, lock = _db()
@@ -757,6 +1007,11 @@ def _filter_by_tags(members: list[dict], agent_type: str) -> list[dict]:
     return result
 
 def _filter_by_health(members: list[dict]) -> list[dict]:
+    """健康度过滤增强层：从候选引擎中过滤出健康的。
+
+    健康分 >= HEALTH_SCORE_THRESHOLD（默认 30）且连续失败 < MAX_CONSECUTIVE_FAILURES（默认 5）。
+    全部不健康时返回空列表（调用方降级兜底）。
+    """
     try:
         from src.domains.runtime.engine.health_scorer import filter_healthy
         rids = [m["runtime_id"] for m in members if m.get("runtime_id")]
@@ -764,13 +1019,15 @@ def _filter_by_health(members: list[dict]) -> list[dict]:
         return [m for m in members if m.get("runtime_id") in healthy_rids]
     except Exception as e:
         log.warning(f"_filter_by_health failed, skipping health filter: {e}")
-        return members
+        return members  # 模块异常时不过滤（不阻塞派发）
 
 def _tmp_headroom_guard_on() -> bool:
+    """Issue #4445：派发前 /tmp 水位门开关（DISPATCH_TMP_HEADROOM_GUARD=off 关闭）。"""
     return (os.environ.get("DISPATCH_TMP_HEADROOM_GUARD", "on") or "on").strip().lower() != "off"
 
 
 def _tmp_headroom_max_ratio() -> float:
+    """派发拒绝阈值：目标节点 /tmp 使用率 ≥ 该值（默认 0.9，即可用 <10%）拒绝派发。"""
     try:
         return float(os.environ.get("DISPATCH_TMP_MAX_USED_RATIO", "0.9"))
     except (TypeError, ValueError):
@@ -778,6 +1035,10 @@ def _tmp_headroom_max_ratio() -> float:
 
 
 def _tmp_used_ratios_by_credential(credential_ids: list[int]) -> dict | None:
+    """读取 runtime_credentials.tmp_percent → ``{credential_id: ratio(0~1)}``。
+
+    查询失败/缺列（存量库未迁移）→ ``None``：调用方 fail-open，不因水位查询异常挡住派发。
+    """
     ids = sorted({int(c) for c in credential_ids if c and int(c) > 0})
     if not ids:
         return {}
@@ -797,13 +1058,24 @@ def _tmp_used_ratios_by_credential(credential_ids: list[int]) -> dict | None:
             except (TypeError, ValueError, IndexError):
                 continue
         return out
-    except Exception as e:
+    except Exception as e:  # 缺表/缺列不阻断派发
         log.debug(f"_tmp_used_ratios_by_credential skipped: {e}")
         return None
 
 
 def _filter_by_tmp_headroom(members: list[dict], ratios: dict | None = None,
                             blocked: list | None = None) -> list[dict]:
+    """Issue #4445：过滤 /tmp 水位 ≥ 阈值（默认 90%）的目标节点。
+
+    - 本机直连（credential_id=0）不参与远端心跳水位，始终放行；
+    - 无该凭据水位行 → 放行（从未上报过 tmp_percent 的旧 worker 不因缺数据被挡）；
+    - 查询失败 → 返回原成员（fail-open，绝不因水位查询异常挡住派发）；
+    - 全部被挡 → 返回空列表，调用方按既有「全档位不可用」路径报错/降级。
+
+    ``blocked`` 传入 list 时，被挡下的成员以 ``(runtime_id, ratio, threshold)`` 追加
+    进去（QA 第二轮 Optional）：派发侧据此把「容量不足」与「引擎真的离线」分成两个
+    错误码，而不是把 /tmp 92% 的节点记成 `ENGINE_OFFLINE` 让排查指向「节点挂了」。
+    """
     if not _tmp_headroom_guard_on() or not members:
         return members
     if ratios is None:
@@ -834,6 +1106,7 @@ def _filter_by_tmp_headroom(members: list[dict], ratios: dict | None = None,
 # 计数——多场景交织下同一 2 引擎场景若恒定落在奇/偶 seq 会固定命中同一台（QA 复审意见）。
 # advance/peek 均加锁：peek 供取证路径只读预测下一次派发序号，不推进真实轮转。
 class _RotationSeq:
+    """进程内轮转序号。advance() 递增并返回当前值；peek() 只读下一次将用的值。"""
 
     __slots__ = ("_lock", "_next")
 
@@ -857,6 +1130,7 @@ class _RotationSeq:
 _ROTATION_POOL_MAX_BUCKETS = 4096
 
 class _RotationPool:
+    """按桶键维护独立轮转序号；不同场景/角色/候选集合互不干扰（Issue #3584 QA 复审）。"""
 
     __slots__ = ("_lock", "_seqs")
 
@@ -890,6 +1164,7 @@ _PICK_ROTATION_POOL = _RotationPool()
 
 def _rotation_bucket(repo_key: str, agent_type: str, scene_id: str,
                      runtime_ids) -> tuple:
+    """轮转分桶键：repo/角色/场景 + 同档候选 runtime_id 升序集合（稳定可复现）。"""
     return (repo_key or "", agent_type or "", scene_id or "",
             tuple(sorted(int(rid) for rid in runtime_ids if rid)))
 
@@ -900,6 +1175,11 @@ def _peek_rotation_seq(key: tuple) -> int:
     return _PICK_ROTATION_POOL.peek(key)
 
 def _engine_loads(engine_ids: list[int]) -> dict[int, int]:
+    """批量查询引擎实时负载：agent_tasks 中 running/dispatched/pending_self_report 计数。
+
+    口径与 service._real_active_count 一致（方案 D：真实在跑数为唯一事实源，
+    busy_slots 仅为展示快照）。单次 GROUP BY 查询，避免 N 次明细查询。
+    """
     if not engine_ids:
         return {}
     db, lock = _db()
@@ -923,12 +1203,21 @@ def _engine_loads(engine_ids: list[int]) -> dict[int, int]:
             return {}
 
 def _attach_loads(members: list[dict]) -> list[dict]:
+    """返回带 load 字段的候选副本（缺省 0），不就地改写调用方 dict。
+
+    load 键只进入本次选择/取证使用的副本，不外泄到其它 _engines_by_ids 消费者。
+    """
     if not members:
         return members
     loads = _engine_loads([m.get("runtime_id") for m in members if m.get("runtime_id")])
     return [dict(m, load=loads.get(m.get("runtime_id"), 0)) for m in members]
 
 def _engine_tags_by_ids(engine_ids: list[int]) -> dict[int, list[str]] | None:
+    """批量查询候选引擎的 enabled 标签（单次 IN 查询，避免逐候选 N+1）。
+
+    返回 None = 查询失败（调用方回退逐候选查询，fail-open 不改变原因口径）。
+    返回的映射只含至少一条 enabled 标签的引擎；缺失 rid 表示该引擎无 enabled 标签。
+    """
     ids = [rid for rid in engine_ids if rid]
     if not ids:
         return {}
@@ -950,6 +1239,12 @@ def _engine_tags_by_ids(engine_ids: list[int]) -> dict[int, list[str]] | None:
             return None
 
 def _decision_candidates(cand: list[dict], cfg: dict, agent_type: str) -> list[dict]:
+    """决策日志候选全集（rid/priority/load/reasons）——random/order 两分支共用。
+
+    reasons 与实际过滤链同口径（_candidate_reject_reasons）；cfg 由调用方传入，
+    避免热路径每个候选重复读取 engine-selection.json。候选全集仅在 INFO 决策日志
+    开启时构造，tags 批量预取（单次 IN 查询），降低热路径 N+1 开销（QA 复审意见）。
+    """
     if not cand:
         return []
     if not log.isEnabledFor(logging.INFO):
@@ -973,6 +1268,19 @@ def _pick_decision(cand: list[dict], *, repo_key: str = "", agent_type: str = ""
                    scene_id: str = "", scope: str = "", rule: str = "order",
                    cfg: dict | None = None, advance: bool = True,
                    members: list[dict] | None = None) -> dict | None:
+    """Issue #3584：优先级档内选择决策——最小负载优先，负载并列按 seq 取模轮转。
+
+    替换旧的 min(priority, runtime_id) 钉死语义（多引擎绑定下恒选最小 id、其余空转）。
+    - rule=order：key = (priority, load)，最小负载集合内按轮转 seq 取模挑一台。
+    - rule=random：保持随机分支不变（广播语义不在此收口）。
+    - 其它未知值：显式告警并沿用旧语义回退 random（旧代码非 order 即 random），
+      避免配置拼写错误静默改变派发口径（QA 审查意见 #2）。
+    - advance=False：只读取证模式，peek 下一次轮转序号而不推进（explain_engine_selection
+      复用），取证调用不改变后续真实派发顺序。
+    - members：候选全集（含被过滤成员）。选择仍只在 cand 内进行；决策日志
+      （engine_select_decision）的 candidates 输出候选全集（rid/priority/load/reasons），
+      每候选过滤原因可还原（Issue #605：0 派发必须可解释），缺省回退 cand。
+    """
     if not cand:
         return None
     if cfg is None:
@@ -1003,6 +1311,8 @@ def _pick_decision(cand: list[dict], *, repo_key: str = "", agent_type: str = ""
         reason = (f"scope={scope} rule={_rule} priority={prio_min} "
                   f"load={load_min} rotation=1")
     else:
+        # 桶键用「同档候选全集」而非当次最小负载子集：负载随派发变化时轮转序号仍连续，
+        # 避免子集变化导致 seq 反复归零（公平性）；不同场景/角色/候选集合各自独立。
         bucket = _rotation_bucket(repo_key, agent_type, scene_id,
                                   [m["runtime_id"] for m in tier])
         seq = _next_rotation_seq(bucket) if advance else _peek_rotation_seq(bucket)
@@ -1018,6 +1328,7 @@ def _pick_decision(cand: list[dict], *, repo_key: str = "", agent_type: str = ""
     return picked
 
 def _best_health_fallback(members: list[dict]) -> int | None:
+    """全部不健康时的降级兜底：取健康分最高的引擎。"""
     try:
         from src.domains.runtime.engine.health_scorer import best_fallback
         rids = [m["runtime_id"] for m in members if m.get("runtime_id")]
@@ -1047,6 +1358,17 @@ POOL_EXPLICIT_SOURCES = (POOL_SOURCE_SCENE, POOL_SOURCE_DIRECTED)
 
 def resolve_pool_explicit(pool_engine_ids, pool_engine_source: str = "",
                           scene_id: str = "", hint: int | None = None) -> int:
+    """Issue #5978：推导 agent_tasks.pool_explicit（1=显式集合 / 0=广播或自动选择）。
+
+    - 调用方已知语义（场景池门禁产出 / 显式定向）→ 直接传 ``hint``；
+    - 否则按来源判：source ∈ {scene, directed} → 1；
+    - 来源非显式（``auto`` 自动选择 / ``scene_missing`` 场景未登记）→ 0，
+      **即使带了 scene_id**（复审 F4：来源优先，显式来源早退，scene_id 只是
+      「门禁未标来源」时的兼容兜底）；
+    - 兼容门禁未标记来源的派发路径：带 ``scene_id`` 且池非空 → 该池只可能来自场景
+      绑定（``get_scene_pool_engine_ids`` 只读场景 node 绑定）→ 1；
+    - 其余（selector 池 / 空池）→ 0。
+    """
     if hint is not None:
         return 1 if int(hint) else 0
     _ids = (pool_engine_ids or "").strip() if isinstance(pool_engine_ids, str) else (
@@ -1072,6 +1394,13 @@ _SCENE_MISSING_ALERT_WINDOW_MAX = 86400
 
 
 def _scene_missing_alert_window_seconds(raw: str | None = None) -> int:
+    """Issue #3790 审查 R1：`SCENE_MISSING_ALERT_WINDOW` 解析必须健壮。
+
+    原实现 `int(os.environ.get(...))` 在**模块导入期**执行：env 写成 `5m`/`300s`/空串/
+    负数会让整个 engine_select 导入抛 ValueError（派发链路全断）——「可观测性配置
+    炸掉主链路」。现口径：缺省/非法/越界（≤0 或 > 上限）一律回落默认 300 秒并留痕，
+    绝不在导入期抛异常。
+    """
     if raw is None:
         raw = os.environ.get("SCENE_MISSING_ALERT_WINDOW", "")
     _txt = str(raw).strip()
@@ -1094,11 +1423,19 @@ def _scene_missing_alert_window_seconds(raw: str | None = None) -> int:
 _SCENE_MISSING_ALERT_WINDOW_SECONDS = _scene_missing_alert_window_seconds()
 _SCENE_MISSING_ALERT_MAX_KEYS = 512
 _SCENE_MISSING_ALERT_TTL_SECONDS = 3600
-_scene_missing_alert_state: dict = {}
+_scene_missing_alert_state: dict = {}   # {(repo_key, scene_id, agent_type): {...}}
 _scene_missing_alert_lock = threading.Lock()
 
 
 def resolve_scene_user_scope(repo_key: str, issue_id, actor: str = "") -> tuple[str, int]:
+    """Issue / PR 级场景 + 场景 user scope 的单点解析（派发入口共用）。
+
+    scene_user_id 参与技能 scope 门禁与任务行 user_id；Task Center 建的 repo 级场景
+    任务可能漏写（=0），此时按 actor 反查兜底。场景解析异常必须留痕（Issue #653：
+    曾经静默回退「default」= 节点查不到 → 全局池的旁路）。
+
+    返回 (scene_id, user_id)；scene_id 恒非空（回落 "default"）。
+    """
     _scene_id, _scene_uid = "", 0
     try:
         from src.api.session_store import get_issue_scene
@@ -1117,6 +1454,11 @@ def resolve_scene_user_scope(repo_key: str, issue_id, actor: str = "") -> tuple[
 
 def log_directed_fallback(directive, runtime_id, pool_engine_ids, repo_key: str,
                           agent_type: str = "", seq=0) -> str:
+    """定向未命中时的结构化 WARN（单点实现：所有派发入口共用同一行格式）。
+
+    字段固定为 runtime_id + 回落原因 + 最终选中引擎 + pool + repo/agent/seq，
+    Spec 验收「不静默换引擎」就靠这一行的可观测性。返回写出的日志正文。
+    """
     _final_desc = "broadcast"
     try:
         if runtime_id:
@@ -1142,10 +1484,17 @@ def log_directed_fallback(directive, runtime_id, pool_engine_ids, repo_key: str,
 
 
 def directed_pool_engine_ids(runtime_id: int) -> str:
+    """定向命中的 pool 收敛值：单元素 JSON 串（锁定引擎 = pool 就是它自己）。"""
     return json.dumps([int(runtime_id)])
 
 
 def parse_engine_config_runtime_id(engine_config) -> int:
+    """Issue #2791：从 A2A `engine_config` 解析定向 runtime_id（0 = 未指定/非法）。
+
+    契约形态（cross-pipeline-handoff-design.md）：`{"type": "runtime", "runtime_id": N}` | null。
+    兼容宽松形态（只给 runtime_id / 纯整数 / 数字串），但**只认 runtime 类型**——
+    `{"type": "pool"}` 之类不是定向派发，一律 0（不改变池选择语义）。
+    """
     if engine_config is None or isinstance(engine_config, bool):
         return 0
     _raw = engine_config
@@ -1167,6 +1516,26 @@ def parse_engine_config_runtime_id(engine_config) -> int:
 
 
 def resolve_directive_engine(engine_config, repo_key: str, agent_type: str = "") -> dict:
+    """Issue #2791：派发入口对 `engine_config.runtime_id` 的单点解析（命中即锁定）。
+
+    返回 dict：
+    - requested: 配置指定的 runtime_id（0 = 未配置）
+    - runtime_id: 命中时为该引擎 id；未命中 0
+    - hit: 是否命中（已注册且健康可达）
+    - reason: 未命中原因（engine_not_registered / engine_not_installed /
+      engine_not_online(status=..) / engine_unhealthy / stale_heartbeat / lookup_failed）；
+      命中恒为 "hit"（标签不匹配不改变命中，见 tag_mismatch）
+    - engine_name: 命中或未命中时该引擎行的类型名（未注册时为空）
+    - tag_mismatch: 命中但该引擎没有 agent_type 的能力标签（命中仍成立）
+
+    「健康可达」与池选择同一把尺子（engine_health_ok，见 health.py），保证
+    「池里选得到」与「定向锁得住」不会互相矛盾。
+
+    能力标签则**故意不同尺**（评审 P4 取舍）：池选择用 `_filter_by_tags` 把无该 agent
+    标签的引擎过滤掉；定向派发是显式指令（运维/上游明确点名一台引擎），再做标签否决
+    等于把显式指令降级成建议。因此命中条件不含标签，但命中时会把 tag_mismatch 打成
+    结构化 WARN——「池会排除它，但被显式指定」必须可观测，不能是静默旁路。
+    """
     _out = {"requested": 0, "runtime_id": 0, "hit": False, "reason": "",
             "engine_name": "", "tag_mismatch": False}
     requested = parse_engine_config_runtime_id(engine_config)
@@ -1219,6 +1588,16 @@ def _select_rid_from_members(members: list[dict], cfg: dict, repo_key: str,
                              *, advance: bool = True,
                              log_members: list[dict] | None = None
                              ) -> tuple[int | None, str]:
+    """Issue #3584：从已加载（含 load）的候选成员中选出 runtime_id——档位 → 健康过滤 →
+    档内最小负载 + seq 轮转（所有角色统一走通用选择链，Issue #3396 已删除 SRE 特例）。
+
+    pick_engine 与 explain_engine_selection 共用此入口，保证取证 selected 与
+    实际派发使用同一候选 load 快照、同一套选择逻辑（QA 审查意见 #3）。
+    返回 (runtime_id|None, scope)；scope 为空串 = 未选中。
+    - log_members：决策日志候选全集（含被标签过滤成员，Issue #605）；缺省回退 members。
+    - 零派发/健康兜底路径同步输出 engine_select_decision（Issue #605：0 派发必须可解释）：
+      全档位不健康兜底选中 → health_fallback；全档位不健康且无兜底 → all_scopes_unhealthy。
+    """
     repo = _norm_repo(repo_key)
     if log_members is None:
         log_members = members
@@ -1245,9 +1624,11 @@ def _select_rid_from_members(members: list[dict], cfg: dict, repo_key: str,
         # 不改变广播协议/分发语义：仅在 pick_engine 选机阶段生效
         cand = _filter_by_health(cand)
         if not cand:
+            continue  # 该档位全不健康，尝试下一档位
+        # Issue #4445：目标节点 /tmp 可用 <10% 时拒绝派发（fail-open，查询异常不挡）
         # QA Optional：水位按候选凭据**一次预取**后在各档位复用——原实现每个档位各查
+        # 一次 runtime_credentials（派发热路径重复持锁查询）。预取失败落空 dict = 无水位
         # 数据 = 放行，与 _filter_by_tmp_headroom 的 fail-open 语义一致。
-            continue
         cand = _filter_by_tmp_headroom(cand, tmp_ratios)
         if not cand:
             continue
@@ -1271,15 +1652,36 @@ def _select_rid_from_members(members: list[dict], cfg: dict, repo_key: str,
             return _best, "fallback"
     # Issue #605：全档位不健康且无兜底 = 零派发，必须留痕可解释
     _log_zero_dispatch("engine_unavailable", "all_scopes_unhealthy")
-    return None, ""
+    return None, ""     # 集合存在但无健康成员 → engine_unavailable
 
 def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
                 scene_id: str = "", user_id: int = 0,
                 issue_creator: str = "") -> int | None:
+    """从场景节点绑定选引擎（engine_runtime_uids 优先、engine_runtime_ids 回落）；
+    绑定为空时回退会话主引擎（legacy）。
+
+    返回 None = engine_unavailable（调用方跳过执行）。
+    返回 0 = 无主池广播（plugin 模式），场景绑定限定广播范围（通过 pool_engine_ids 字段）。
+
+    plugin 模式：统一返回 0（广播），不读任何绑定。
+    legacy 模式：uids 非空 → 按 uid 解析候选；否则 ids 非空 → 按 id 解析候选；
+    两者皆空 → 回退 fallback_runtime_id。候选按角色标签过滤 + 健康选择；绑定存在但
+    候选被标签全过滤/解析为空时与 ids 轨一致回落 fallback_runtime_id。
+    """
     cfg = load_engine_selection()
 
     def _log_pick_decision(result: str, selected=None, reason: str = "",
                            members=None) -> None:
+        """Issue #605：pick_engine 决策留痕（候选全集 + 每候选过滤原因 + 选中理由）。
+
+        复用模块级 _decision_candidates，保证 candidates schema（rid/priority/load/reasons）
+        与主选择路径一致；disabled/plugin/fallback 事件同样可按 AC4 还原候选负载
+        （QA 复审意见：内嵌日志 schema 与 _decision_candidates 双轨需统一）。
+        - disabled / plugin_broadcast 在读取绑定引擎之前即返回，天然没有候选集合，
+          日志 candidates 为空是预期行为（非漏传），AC4 只要求可还原已加载候选。
+        - fallback（绑定引擎被标签全过滤）会带入已加载的 all_members（含 load），
+          使该事件也能还原候选与负载（QA 复审 AC4 意见）。
+        """
         _decision_log(
             "pick_engine", repo_key=repo_key, agent_type=agent_type, scene_id=scene_id,
             result=result, selected=selected, reason=reason,
@@ -1289,6 +1691,8 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
     if not cfg.get("enabled", True):
         _log_pick_decision("disabled")
         return None
+    # Plugin 模式：统一广播，engine_runtime_ids 由 get_scene_pool_engine_ids 写入 pool_engine_ids
+    # （Issue #3396：SRE 禁广播特例已删除，广播范围收口统一为角色/健康过滤）
     try:
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
         if is_plugin_mode():
@@ -1296,11 +1700,15 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
             return 0
     except Exception:
         pass
+    # Legacy 模式：从场景 node 读 engine_runtime_ids
     repo = _norm_repo(repo_key)
     if not user_id:
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
     if scene_id:
         try:
+            # Issue #5938：与 explain/pool 统一读 get_scene_engine_binding——
+            # Issue #1208 D11 后场景绑定落 engine_runtime_uids 并清空 engine_runtime_ids，
+            # 只读 ids 会把已绑定场景误判为未绑定/全部离线。
             from src.api.pipeline_config import get_scene_engine_binding
             _binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo, user_id=user_id)
             engine_ids = (_binding or {}).get("engine_ids") or []
@@ -1330,9 +1738,10 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
                                                    log_members=all_members)
             if rid is not None:
                 return rid
+            return None     # 集合存在但无健康成员 → engine_unavailable
+        # 绑定存在但候选被角色标签全过滤 / 解析为空 → 与 legacy ids 轨一致：
         # 不在此直接失败，继续回落 fallback_runtime_id。
     # 绑定引擎为空/候选被过滤 → 回退会话主引擎（legacy）
-            return None
     if fallback_runtime_id:
         # Issue #5294：开关开启（不识别本机引擎）时，回退目标若是本机直连行
         # （credential_id=0）则不可派发——执行侧 local_claimer 已停止认领，派给它
@@ -1352,6 +1761,7 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
 
 
 def _prune_scene_missing_alert_state(now: float) -> None:
+    """Issue #3790：回收过期/超量的收敛状态（调用方必须持有 _scene_missing_alert_lock）。"""
     stale = [k for k, v in _scene_missing_alert_state.items()
              if now - float(v.get("last_emit") or 0) > _SCENE_MISSING_ALERT_TTL_SECONDS]
     for k in stale:
@@ -1365,6 +1775,13 @@ def _prune_scene_missing_alert_state(now: float) -> None:
 
 
 def _alert_scene_missing(repo_key: str, scene_id: str, agent_type: str = "") -> dict:
+    """Issue #3790：scene_missing 结构化告警 + 按 (repo_key, scene_id, agent_type) 窗口收敛。
+
+    未登记场景每次派发都会走到这里（生产实测 22 条/时）：窗口内仅首条输出完整 WARNING，
+    后续只累加 suppressed 计数；窗口滚动后输出汇总行（含被抑制条数），既不丢总量也不刷屏。
+    返回 {"emitted", "window_count", "suppressed", "total_count", "window_seconds"}
+    供调用方/测试断言。
+    """
     now = _time.time()
     key = (repo_key or "", scene_id or "", agent_type or "")
     with _scene_missing_alert_lock:
@@ -1408,6 +1825,34 @@ def _alert_scene_missing(repo_key: str, scene_id: str, agent_type: str = "") -> 
 
 def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = "", user_id: int = 0,
                               issue_creator: str = "", source_out: dict | None = None) -> str | None:
+    """获取限定广播引擎列表，返回 JSON 字符串供 agent_tasks.pool_engine_ids 使用。
+
+    只从场景 node 的 engine_runtime_ids 读取，并按健康过滤（Issue #259）：
+    离线（status!=online）或心跳超时（last_seen_at 距今 > _RUNTIME_STALE_SECONDS，默认 100s）
+    的引擎不写入 pool。
+
+    Issue #3396：删除 SRE 禁广播特例（原 sre-repo-worker-relax §1.1 只放行
+    user/repo 两档、空 = 全灭）——SRE 与其他角色同口径：未配置节点 → 全量广播，
+    越权机器由 engine_capabilities 角色守卫在派发侧（_filter_by_role）与认领侧
+    （service.claim_by_tag #658 守卫）拦截。
+
+    Issue #653（空值语义单点收口 + 严格模式开关，默认严格）/ Issue #2791 回归复核：
+    通过 get_scene_engine_binding 区分节点绑定四态（no_scene/no_node/unbound/bound）：
+    - bound（已配置）：候选解析为空（引擎行不存在/被删）或全部不健康 → None（显式报错，
+      绝不回退全局池）；strict_scene_engines=False 时回退 ""（广播）但打告警日志。
+    - unbound / no_node（未配置）：""（全量广播，存量行为不变）。
+    - 场景查询异常：严格模式 fail-closed → None；关闭时 ""（广播）+ 告警。
+
+    返回值（三方语义，调用方必须用 is None 显式区分 None 与 ""）：
+    - JSON 字符串：场景配了引擎且有健康的 → 限定名单（仅健康引擎）
+    - ""：场景没配引擎 / node 不存在（原行为不变）
+    - None：场景配了引擎但全部不健康 / 解析为空 / 查询异常（严格模式）→ 全灭，
+      调用方不入队并明确报错（Issue #259 方案A / #653）
+
+    Issue #3790：`source_out` 为可选出参（dict），场景未在仓内 scene pool 登记时写入
+    `{"pool_engine_source": POOL_SOURCE_SCENE_MISSING}`；返回语义保持不变，未传/未命中
+    时调用方行为零变化（既有调用点无需改动）。
+    """
     import json
     if not user_id:
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
@@ -1424,6 +1869,7 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                     _alert_scene_missing(repo_key, scene_id, agent_type)
             except Exception as _e541:
                 log.warning(f"get_scene_pool_engine_ids: repo existence check failed: {_e541}")
+        # Issue #653：严格模式开关（engine-selection.json strict_scene_engines，默认 True）
         _strict_653 = bool(load_engine_selection().get("strict_scene_engines", True))
         try:
             from src.api.pipeline_config import get_scene_engine_binding
@@ -1433,6 +1879,7 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
             # 存量 id 节点 uids 恒空 → 走 ids 原路径（行为零变化）
             _bound_uids = (_binding_653 or {}).get("engine_uids") or []
         except Exception as e:
+            # 场景查询异常：严格模式 fail-closed（宁失败不跑飞，#253 语义）；关闭时维持广播
             log.warning(f"get_scene_pool_engine_ids: scene query failed: {e}")
             if _strict_653:
                 _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
@@ -1464,6 +1911,7 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                 if not members:
                     _log_role_no_candidates("pool_engine_uids", repo_key, agent_type, scene_id, _pre_role)
                     return None
+            # Issue #3928 R2：池可达性叠加后端健康态（与 claim_allowed 同尺）
             _claimable = _backend_claimable(members)
             if _claimable is not None:
                 members = [m for m in members if not _backend_blocked(m, _claimable)]
@@ -1475,8 +1923,11 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                           result="all_offline")
             return None
         if ids:
+            # Issue #653：bound（已配置）→ 硬约束，空候选绝不让路给全量广播
+            # Issue #259：写入 pool 前按健康过滤（与 legacy pick_engine 的 _health_ok 同一把尺子）
             members = dedupe_engines(_engines_by_ids(ids, _norm_repo(repo_key), load_engine_selection()))
             if not members:
+                # 配置的引擎在 agent_runtimes 已不存在（被删/revoke）→ 空候选
                 if not _strict_653:
                     log.warning(f"get_scene_pool_engine_ids: scene={scene_id} agent={agent_type} "
                                 f"bound engines {ids} missing in agent_runtimes, fallback to broadcast "
@@ -1521,6 +1972,7 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                               healthy_ids=healthy_ids, dropped=_dropped,
                               result="healthy_pool")
                 return json.dumps(healthy_ids)
+            # 配了引擎但全灭 → None（方案A：调用方报错，不放开广播）
             _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
                           scene_id=scene_id, bound_engine_ids=ids,
                           healthy_ids=[], dropped=_dropped,
@@ -1529,6 +1981,14 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
     return ""
 
 def _pick_local_engine(user_id: int = 0, agent_type: str = "") -> int | None:
+    """只挑「本机直连」档的健康引擎（role 过滤 + 同主机限定 + 用户稳定取模）。
+
+    从 resolve_local_engine 抽出（2026-11-20），供 chat 四档兜底复用：
+    resolve_local_engine 语义不变（local → global），chat 走 resolve_chat_engine
+    （local → user → repo → global，用户裁定）。
+    """
+    # Issue #5294：开关开启后 local 档位不可用（chat 四档兜底的 local 档直接跳过，
+    # 落到 user/repo/global；全无候选时调用方给「无可用引擎」明确提示）。
     if disable_recognize_local_engine():
         return None
     cand = query_engines("", "local")
@@ -1536,6 +1996,7 @@ def _pick_local_engine(user_id: int = 0, agent_type: str = "") -> int | None:
     if agent_type:
         cand = [m for m in cand if engine_allows_role(m.get("runtime_id") or 0, agent_type)]
     if user_id:
+        # 方案 A：只挑当前主控机自己的直连引擎（别的 master 的行留显示，不留执行）
         try:
             _hn = engine_host()
             _own = [m for m in cand if (m.get("host_name") or "") == _hn]
@@ -1547,6 +2008,7 @@ def _pick_local_engine(user_id: int = 0, agent_type: str = "") -> int | None:
     if not cand:
         return None
     if user_id:
+        # 稳定取模：同一用户恒定命中同一引擎（会话连续），用户间均匀散开
         _seed_src = str(user_id)
         try:
             _seed = int(_seed_src)
@@ -1560,6 +2022,13 @@ def _pick_local_engine(user_id: int = 0, agent_type: str = "") -> int | None:
 
 def resolve_chat_engine(user_id: int = 0, username: str = "", repo_key: str = "",
                         agent_type: str = "chat") -> int | None:
+    """Chat 未显式绑定时的默认引擎：**本机 → 个人 → 仓库 → 全局**（用户 2026-11-20 裁定）。
+
+    覆盖 engine-selection-design.md §8.2 的「local → global」两档：用户的私有引擎与
+    当前仓库引擎现在也是合法兜底（此前会被跳过，直接落到排队更慢的 global worker）。
+    每一档都必须过角色过滤（engine_capabilities 含 agent_type 或 all；空标签 fail-closed），
+    不符合的档位视为无候选、继续往后找；全都没有返回 None（调用方给明确提示）。
+    """
     at = (agent_type or "chat").strip().lower()
     try:
         rid = _pick_local_engine(user_id, agent_type=at)
@@ -1569,6 +2038,8 @@ def resolve_chat_engine(user_id: int = 0, username: str = "", repo_key: str = ""
         return rid
     plans = (
         ("user", "", {"username": username, "user_id": user_id}),
+        # repo 档同样带 username：空 repo_key 时靠它把候选收紧到"用户已加入的仓库"，
+        # 否则只有在明确指定 repo_key 时才有候选（别人仓库的引擎永远不可用）。
         ("repo", repo_key, {"username": username}),
         ("global", "", {}),
     )
@@ -1586,6 +2057,14 @@ def resolve_chat_engine(user_id: int = 0, username: str = "", repo_key: str = ""
 
 def get_scene_engine_priorities(scene_id: str, agent_type: str, repo_key: str = "",
                                 user_id: int = 0) -> str:
+    """Issue #3564：场景节点实例绑定优先级映射（JSON 字符串，供 agent_tasks.engine_priorities）。
+
+    仅实例绑定模式（engine_runtime_ids 非空）且节点显式配置 engine_priorities 时返回
+    JSON（{"<engine_id>": 1..9}，1 最高）；其余情况返回 ""（未配置 = 旧行为）。
+
+    与 get_scene_pool_engine_ids 同源读取 get_scene_engine_binding，但**不做在线健康过滤**：
+    优先级闸在认领侧按「可达 + 健康分达标 + 未满载」复核，离线/不健康的高优引擎不会误挡低优引擎。
+    """
     if not scene_id:
         return ""
     try:
@@ -1603,6 +2082,30 @@ def get_scene_engine_priorities(scene_id: str, agent_type: str, repo_key: str = 
 
 
 def resolve_local_engine(user_id: int = 0, agent_type: str = "") -> int | None:
+    """返回一个健康的本机直连引擎（credential_id=0 且 installed+healthy）；无则 None。
+
+    用于 chat 等未显式绑定时的本机兜底（engine-selection-design.md §8.2）。
+    无本机直连时回退全局健康引擎（credential_id>0 的远端 worker，chat 走队列执行），
+    避免"无可用引擎"硬失败（#60：清理设备后无 cred0 引擎，chat 全挂）。
+
+    Issue #3396：agent_type 非空时（chat 调用面统一传 "chat"），本机直连与
+    global 回退候选均须过角色过滤（engine_capabilities 勾了 agent_type 或 all，
+    空标签 fail-closed）；无合规候选返回 None（调用方给出"无可用引擎"明确提示，
+    不静默调度到越出可选面的引擎），决策日志 role_no_candidates 留痕。
+
+    user_id 非空且非哨兵（chat 场景，per-user-random-default-engine 设计；D105 后为 uuid
+    str）：候选限定**当前这台
+    主控机**的直连引擎（host_name=本机 hostname，ELB 分流下请求落哪台就直连哪台，
+    跨主机的直连行无法本机拉进程），再按 user_id 稳定取模挑选——同一用户在同一台
+    机器上恒定同一引擎，不同用户自然散开，避免全员滑向同一个默认引擎（此前取
+    MIN(id) 造成单引擎压力集中）。
+    user_id=0（IM 等无用户上下文兜底）：维持旧行为取最小 id。
+
+    结果缓存 30 秒——仅 user_id=0 且未指定 agent_type 的旧语义调用使用；
+    带角色过滤的结果不缓存（改标签后 30s 内不得仍落不合规引擎）。
+    """
+    # Issue #5294：开关开启时不读也不写 30s 结果缓存——缓存里可能留着开关关闭时
+    # 选中的本机引擎 id，开关翻转后继续返回它等于「读路径仍识别本机引擎」。
     _hide_local = disable_recognize_local_engine()
     now = _time.time()
     _ck = _resolve_local_cache.get("expires", 0)
@@ -1644,6 +2147,10 @@ def resolve_local_engine(user_id: int = 0, agent_type: str = "") -> int | None:
     return result
 
 def resolve_default_engine(repo_key: str, agent_type: str = "") -> int | None:
+    """托管默认选择：按 专属→全局→本机直连 优先级从仓库可选引擎中选一个（用于种子绑定集合）。
+
+    不依赖既有绑定集合；无候选返回 None（集合留空，agent 标识"无 engine，不可用"）。
+    """
     cfg = load_engine_selection()
     if not cfg.get("enabled", True):
         return None
@@ -1660,6 +2167,16 @@ def resolve_default_engine(repo_key: str, agent_type: str = "") -> int | None:
 
 def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str = "",
                   user_id: int | str = 0, _raise_on_failure: bool = False) -> list[dict]:
+    """返回某仓库在某档位的候选引擎：repo=仓库级；global=远端全局；local=本机直连。
+    agent_type 非空时，只返回标签匹配的引擎（tags 包含 agent_type 或 "all"）。
+    user scope：user_id 非空时**按 owner_id 精确过滤**（别人名下的个人引擎绝不返回）；
+    owner_id 为空的存量行才用 username 兜底匹配。只给 username 时维持旧行为。
+    repo scope 只返回当前仓库的仓库级引擎（按 repo_key 过滤 owner_id）；
+    空 repo_key 时按当前用户加入的仓库收紧，无 username 则空集（别人仓库的引擎不可用）。
+
+    PR #2865 QA round-6 F1：`_raise_on_failure`（仅内部使用，调用方走
+    public.query_engines_status）让 DB 读失败上抛而非吞成空集——外层
+    「degraded 置位」才对真实故障可达；默认 False 保持旧行为（吞 + 返回 []）。"""
     repo = _norm_repo(repo_key)
     db, lock = _db()
     # 收集用户加入的仓库列表（用于 repo scope 无 repo_key 时的回退过滤）
@@ -1668,6 +2185,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
         try:
             from src.kernel.repo_key import from_repo_key
             from src.domains.mgmt import public as _mgmt_public_ur
+            # 成员关系 + 账号名都在 mgmt 域内：一次具名查询，本域不拆 JOIN
             for _repo_key in _mgmt_public_ur.user_repo_keys_by_username(username):
                 user_repos.add(from_repo_key(_repo_key or ""))
         except Exception as _e:
@@ -1686,11 +2204,16 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                         " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
                         " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
-                        " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
+                        " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,''),"
+                        " COALESCE(rc.repo_key,'')"
                         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                         "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
-                        f"AND rc.owner_id IN ({_ph}) ORDER BY r.id",
-                        _args)
+                        # Issue #5237：多仓绑定——命中主仓库(owner_id/repo_key)或绑定集合
+                        # 任一路即视为「属于当前仓库」，占位符与参数同源构造（S100/D75）。
+                        f"AND (rc.owner_id IN ({_ph}) OR rc.repo_key IN ({_ph})"
+                        " OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
+                        f" WHERE repo_key IN ({_ph}))) ORDER BY r.id",
+                        list(_args) * 3)
                 else:
                     # 2026-11-20 用户裁定：「别人仓库的也不能用」。
                     # 空 repo_key 时**不再**返回全部仓库级引擎（那会把别人仓库的执行资源
@@ -1716,10 +2239,14 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                             " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                             " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
                             " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
-                            " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
+                            " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,''),"
+                            " COALESCE(rc.repo_key,'')"
                             "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                             "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
-                            f"AND rc.owner_id IN ({_ph2}) ORDER BY r.id", tuple(_repo_cands))
+                            f"AND (rc.owner_id IN ({_ph2}) OR rc.repo_key IN ({_ph2})"
+                            " OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
+                            f" WHERE repo_key IN ({_ph2}))) ORDER BY r.id",
+                            tuple(_repo_cands) * 3)
             elif scope == "local":
                 # Issue #5294：开关开启后本机直连档零候选（引擎列表/场景候选/chat
                 # 兜底均经本函数取 local 档，此处收口后下游不再出现本机引擎）。
@@ -1782,16 +2309,38 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
             log.warning(f"query_engines({scope}) failed: {e}")
             return []
     out = []
+    # Issue #5237：repo 作用域的候选面 = 绑定仓集合 ∪ 主仓库。SQL 已按集合放宽，
+    # 这里的 Python 兜底过滤必须同口径，否则只认单仓的 owner_id 会把绑定仓筛掉。
+    _crepo_map: dict = {}
+    if scope == "repo" and rows:
+        try:
+            _cids = [int(r[5] or 0) for r in rows if int(r[5] or 0) > 0]
+            from src.domains.runtime.public import credential_repo_map as _crm
+            _crepo_map = _crm(_cids) or {}
+        except Exception as _cme:  # noqa: BLE001 - 读不到集合时退回 owner_id 单值口径
+            log.warning(f"query_engines(repo) repo set resolve failed: {_cme}")
+            _crepo_map = {}
     for r in rows:
         if scope == "repo":
             from src.kernel.repo_key import from_repo_key
             _repo_owner = from_repo_key(r[9] or "")
+            _repo_labels = {_repo_owner} if _repo_owner else set()
+            # Issue #5237：主仓库还有 repo_key 列（owner_id 为空/回填未跑的存量行只写它）
+            _repo_primary = from_repo_key(r[17] or "") if len(r) > 17 else ""
+            if _repo_primary:
+                _repo_labels.add(_repo_primary)
+            for _k in (_crepo_map.get(int(r[5] or 0)) or ()):
+                _bare = from_repo_key(_k or "")
+                if _bare:
+                    _repo_labels.add(_bare)
             if repo:
-                if _repo_owner != repo:
+                # 有 repo_key 时：只返回「主仓库或任一绑定仓库 == 当前仓库」的引擎
+                if repo not in _repo_labels:
                     continue
-            elif username and user_repos and _repo_owner not in user_repos:
+            elif username and user_repos and not (_repo_labels & set(user_repos)):
                 # 无 repo_key 回退：只返回用户加入的仓库的引擎
                 continue
+        # agent_type 标签过滤（r[10] = GROUP_CONCAT(tag) from engine_capabilities, e.g. "all" or "all,coding"）
         if agent_type:
             tags_str = r[10] or ""
             tags = [t.strip() for t in tags_str.split(",") if t.strip()]
@@ -1815,6 +2364,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
             "scene_tags": _scene_tags,
             "org_id": normalize_org_id(r[13]),
             "host_name": (r[14] or "") if len(r) > 14 else "",
+            # Issue #1208：uid（前端 uid 输出/uid 回显预勾）+ role_tags（命中预览角色分层）
             "engine_uid": (r[15] or "") if len(r) > 15 else "",
             "role_tags_raw": (r[16] or "") if len(r) > 16 else "",
         })
@@ -1826,6 +2376,12 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
 _ENGINE_DETACH_AFTER_SECONDS = int(os.environ.get("ENGINE_DETACH_AFTER_SECONDS", "0"))
 
 def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:
+    """从所有活跃场景的 nodes_json 中移除对 rid_list 引擎的绑定（Issue #250 原逻辑抽出共享）。
+
+    返回被修改的场景数。供两处调用：
+    - settings.py 删除 runtime 时（原 _cleanup_scene_engine_runtime_ids，行为等价）
+    - _detach_dead_engine_bindings 离线超阈值解绑（引擎绑定真实性同步）
+    """
     if not rid_list:
         return 0
     import json as _json
@@ -1837,6 +2393,7 @@ def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:
         c = db.cursor()
         try:
             from src.domains.mgmt import public as _mgmt_scene_cl
+            # 场景表归 mgmt：任意拓扑具名查询，列序 (id, nodes_json) 与原查询一致
             rows = _mgmt_scene_cl.list_active_scene_nodes()
         except Exception as _e:
             log.warning(f"cleanup_scene_engine_bindings: query scenes failed: {_e}")
@@ -1879,9 +2436,20 @@ def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:
 
 
 def merge_duplicate_engine_rows(credential_id: int, c=None) -> dict:
+    """按 (credential_id, lower(name)) 去重合并引擎行（Issue #654），保留 MAX(id)。
+
+    与 scope 切换/重注册的「保留最新行」口径一致。被替换行的配置迁移到存活行：
+    - engine_capabilities：存活行无 capabilities 行时，被替换行的 capabilities 改指向存活行
+      （priority/标签/max_concurrent 继承，不静默回默认 50/'all'）；
+    - tags_user_set：存活行=0 且任一被替换行=1 时置 1（用户手动配置过的标记继承）。
+    返回 {old_rid: surviving_rid} 映射（无重复行时为空 dict），供调用方
+    remap_engine_references 改写引擎 id 引用 + 输出结构化变更事件。
+    事务边界：传入 cursor（c）时由调用方 commit；c=None 时自取 db_lock 并 commit。
+    """
     from src.kernel.session_manager import db, db_lock
     _own_tx = c is None
     if _own_tx:
+        # db_lock 可重入，with 只是保证互斥
         with db_lock:
             c = db.cursor()
             return _merge_duplicate_engine_rows_locked(credential_id, c, _own_tx)
@@ -1889,10 +2457,15 @@ def merge_duplicate_engine_rows(credential_id: int, c=None) -> dict:
 
 
 def _find_scene_bindings_for_runtime(c, runtime_id: int) -> list:
+    """查所有活跃场景中绑定了 runtime_id 的 (row_id, repo_key, scene_id, node_tag, before_ids)。
+
+    供 detach 审计用：先记录被移除前的绑定事实，再执行清理。
+    """
     import json as _json
     hits = []
     try:
         from src.domains.mgmt import public as _mgmt_scene_find
+        # 场景表归 mgmt：任意拓扑具名查询，列序 (id, repo_key, scene_id, nodes_json)
         rows = _mgmt_scene_find.list_active_scene_bindings()
     except Exception as _e:
         log.warning(f"_find_scene_bindings_for_runtime: query failed: {_e}")
@@ -1910,10 +2483,12 @@ def _find_scene_bindings_for_runtime(c, runtime_id: int) -> list:
     return hits
 
 def _find_autopilot_tasks_for_runtime(c, runtime_id: int) -> list:
+    """查仍绑定 runtime_id 的 autopilot 巡检任务 [{id, name}]（两表协同提示用，不删绑定）。"""
     import json as _json
     out = []
     try:
         from src.domains.mgmt import public as _mgmt_apb
+        # 任务表归 mgmt：任意拓扑具名查询，列序 (id, name, engine_runtime_ids)
         rows = _mgmt_apb.list_enabled_autopilot_engine_ids()
     except Exception as _e:
         log.warning(f"_find_autopilot_tasks_for_runtime: query failed: {_e}")
@@ -1929,6 +2504,7 @@ def _find_autopilot_tasks_for_runtime(c, runtime_id: int) -> list:
 
 
 def _engine_uid_by_rid(c, runtime_id) -> str:
+    """Issue #868 前端 uid 消费：runtime_id → engine_uid（旧库缺列/行不存在降级 ''）。"""
     try:
         row = c.execute("SELECT COALESCE(engine_uid,'') FROM agent_runtimes WHERE id=?",
                         (int(runtime_id or 0),)).fetchone()
@@ -1939,6 +2515,26 @@ def _engine_uid_by_rid(c, runtime_id) -> str:
 
 def get_detached_engine_hints(scene_row_id: int = 0, runtime_ids: list | None = None,
                               repo_key: str = "") -> dict:
+    """查询场景/引擎的被解绑提示信息（引擎绑定真实性同步 §4.3/§5.1b 前端数据源）。
+
+    - scene_row_id 非空：查该场景的未重绑（rebound_at 空）解绑记录 → detached_engines
+    - runtime_ids 非空：查这些引擎的未重绑解绑记录 → autopilot 任务 engine_detached 提示。
+      卡点④修复：必须传 repo_key（任务所属仓库）——引擎审计是全局的，任务提示只关心
+      「本仓库场景」的解绑记录，否则其他仓库同引擎的审计会误报到无关任务上。
+
+    Issue #3909：`scene_engine_detach_log` / `agent_runtimes` 都归 **runtime 域**
+    （`configs/table_ownership.json`），本函数却被 mgmt 进程（主库=`grape_prod_mgmt`）调用，
+    直连进程主库在线上恒 1146 并被吞成空列表 → 「查询失败」与「无解绑」同形。现在按域取连接
+    （`db_registry.cursor_for("runtime")`，单库/测试拓扑回落进程主库），并把失败显式降级。
+
+    返回 `{"hints": [...], "degraded": bool, "reason": ""|"domain"|"query"}`：
+    - `degraded=False`：`hints` 就是事实（可能为空 = 确实无解绑）；
+    - `degraded=True`：本域不可用（`reason="domain"`）或查询失败（`reason="query"`），
+      调用方**不得**把空列表渲染成「无解绑」。
+
+    每个 hint：`{scene_row_id, scene_id, node_tag, runtime_id, runtime_name, engine_uid,
+    detached_at, affected_autopilot_tasks}`。
+    """
     from src.kernel import db_registry
     out: list = []
 
@@ -1962,6 +2558,7 @@ def get_detached_engine_hints(scene_row_id: int = 0, runtime_ids: list | None = 
                     "FROM scene_engine_detach_log WHERE scene_row_id=? AND (rebound_at='' OR rebound_at IS NULL)",
                     (scene_row_id,))
             elif repo_key:
+                # 卡点④：按仓库过滤（autopilot 任务提示语义 = 本仓库场景受影响）
                 _ph = ",".join("?" * len(_rids))
                 c.execute(
                     "SELECT scene_row_id, scene_id, node_tag, runtime_id, runtime_name, "
@@ -1997,6 +2594,13 @@ def get_detached_engine_hints(scene_row_id: int = 0, runtime_ids: list | None = 
     return {"hints": out, "degraded": False, "reason": ""}
 
 def _detach_dead_engine_bindings() -> dict:
+    """引擎绑定真实性同步核心：离线超阈值的引擎，真实清理场景绑定 + 审计留痕。
+
+    幂等：agent_runtimes.detached_from_scenes_at 非空 = 已处理过，跳过。
+    双主安全：db_lock + detached 标记在全部场景处理完后才写，失败下轮 reap 重试。
+    不删的：agent_runtimes 行本身（保留 status=offline 防历史任务悬空）、
+    autopilot_tasks.engine_runtime_ids（任务级意图声明，只提示不删，见设计 §5.1b）。
+    """
     import json as _json
     from datetime import datetime, timezone
     from src.domains.runtime.engine.health import parse_dt
@@ -2037,14 +2641,15 @@ def _detach_dead_engine_bindings() -> dict:
             bindings = _find_scene_bindings_for_runtime(c, rid)
             affected_tasks = _find_autopilot_tasks_for_runtime(c, rid)
 
+            # 3. 真实清理场景绑定
             try:
                 cleaned = cleanup_scene_engine_bindings([rid])
                 stats["scenes_cleaned"] += cleaned
             except Exception as e:
                 log.warning(f"_detach_dead_engine_bindings: cleanup runtime={rid} failed: {e}")
-            # 4. 审计留痕（每 scene+node 一行）
-                continue
+                continue  # 清理失败不写标记，下轮重试
 
+            # 4. 审计留痕（每 scene+node 一行）
             for row_id, repo_key, scene_id, node_tag, before_ids in bindings:
                 try:
                     c.execute(
@@ -2072,8 +2677,16 @@ def _detach_dead_engine_bindings() -> dict:
         log.info(f"_detach_dead_engine_bindings: {stats} (threshold={_ENGINE_DETACH_AFTER_SECONDS}s)")
     return stats
 
+# ── Issue #605：候选过滤原因（由 weekly-10 迁入，只读解释，不改选择行为） ──
 def _candidate_reject_reasons(m: dict, cfg: dict, agent_type: str = "",
                               *, tags: list[str] | None = None) -> list:
+    """计算单个候选引擎会被过滤掉的原因列表（与实际过滤链同一口径，只读不改行为）。
+
+    覆盖 _apply_filters（enabled/installed/healthy/_health_ok/本机已知引擎名）、
+    _filter_by_tags（engine_capabilities 标签）、_filter_by_health（健康分）三层。
+    tags 可传入批量预取结果，避免召回路径逐候选查库；None = 按需单查。
+    返回空列表 = 该候选可通过全部过滤。
+    """
     reasons = []
     f = cfg.get("filters") or {}
     if not m.get("enabled", True):
@@ -2119,8 +2732,24 @@ def _candidate_reject_reasons(m: dict, cfg: dict, agent_type: str = "",
             pass
     return reasons
 
+# ── Issue #605：引擎派发解释（由 weekly-10 迁入） ──
 def explain_engine_selection(repo_key: str, agent_type: str, scene_id: str = "",
                              user_id: int = 0, issue_creator: str = "") -> dict:
+    """主控侧取证入口（Issue #605）：解释某 (repo, agent_type, scene) 的引擎候选与过滤全景。
+
+    返回：
+    - mode：plugin（广播）/ legacy
+    - bound_engine_ids：场景 node 绑定的 engine_runtime_ids
+    - candidates：候选全集（含 scope/priority/healthy/last_seen_at/tags/load），每个候选带
+      reasons（会被过滤的具体原因，空 = 可通过全部过滤）；load 为派发前实时在跑数
+      （与决策日志 engine_select_decision 的候选 load 同口径）
+    - pool_engine_ids：广播名单（get_scene_pool_engine_ids 实际结果，None = 全灭）
+    - selected：legacy 模式实际会选中的 runtime_id（None = engine_unavailable）；
+      plugin 广播模式下仍按同一候选快照给出「诊断性」选中值（不改派发行为，
+      selected_is_diagnostic=True），便于与 /engine-status 互证。
+    - selected_scope：选中候选命中的档位（repo/global/local/fallback，空 = 未选中）
+    - selected_is_diagnostic：True = plugin 广播模式下仅供取证，非实际单引擎派发。
+    """
     out = {"repo": _norm_repo(repo_key), "agent_type": agent_type, "scene_id": scene_id,
            "mode": "legacy", "binding_status": "", "bound_engine_ids": [],
            "bound_engine_uids": [], "candidates": [],
@@ -2189,6 +2818,11 @@ def explain_engine_selection(repo_key: str, agent_type: str, scene_id: str = "",
     return out
 
 def _scene_binding_members(binding: dict, repo_key: str, cfg: dict) -> tuple:
+    """Issue #5938：按 binding 解析候选成员（uids 优先、ids 回落）。
+
+    返回 (members, ids, uids)。与 get_scene_pool_engine_ids/pick_engine 同一读侧口径，
+    members 按 engine 唯一键去重（与 pool/pick 的 dedupe_engines 保持一致）。
+    """
     uids = (binding or {}).get("engine_uids") or []
     ids = (binding or {}).get("engine_ids") or []
     if uids:
@@ -2202,6 +2836,7 @@ def _scene_binding_members(binding: dict, repo_key: str, cfg: dict) -> tuple:
 
 def scene_binding_is_bound(scene_id: str, agent_type: str, repo_key: str = "",
                            user_id: int = 0, issue_creator: str = "") -> bool:
+    """Issue #5938：场景该 Agent 节点是否显式绑定了引擎（派发失败文案分叉判据）。"""
     if not scene_id:
         return False
     if not user_id:
@@ -2216,6 +2851,17 @@ def scene_binding_is_bound(scene_id: str, agent_type: str, repo_key: str = "",
 
 def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
                         user_id: int = 0, issue_creator: str = "") -> dict:
+    """Issue #5938：场景派发失败阶段诊断（结构化、可定位、与 /engine-status 互证）。
+
+    阶段（与 Spec 对齐）：
+    - no_scene / no_node / unbound：绑定不存在（广播或配置缺失）
+    - query_failed：配置读取异常（严格模式 fail-closed）
+    - deregistered：绑定存在但引擎行全部缺失（注销/删除）
+    - tag_filtered：绑定存在但无引擎具备该角色能力标签
+    - heartbeat / all_offline：绑定存在但全部不健康（心跳过期 / 离线 / 后端不可认领）
+    - ""：存在健康候选（不应作为失败文案）
+    返回 {stage, binding_status, engine_ids, engine_uids, healthy_ids, details}。
+    """
     out = {"stage": "", "binding_status": "", "engine_ids": [], "engine_uids": [],
            "healthy_ids": [], "details": []}
     if not scene_id:
@@ -2272,6 +2918,7 @@ def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
                 healthy_ids = [_best]
         out["healthy_ids"] = healthy_ids
         return out
+    # 无可派发候选 → 逐候选归因（与上述过滤链逐层对应）
     claimable = _backend_claimable(role_members)
     details = []
     for m in role_members:
@@ -2302,6 +2949,17 @@ def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
 
 def scene_dispatch_failure_reason(scene_id: str, agent_type: str, repo_key: str = "",
                                   user_id: int = 0, issue_creator: str = "") -> str:
+    """Issue #541/#5938：场景派发失败原因判定（调用方在池/选择返回 None 后使用）。
+
+    按阶段输出（此前统一报「场景绑定的引擎全部离线」，无法定位真实原因）：
+    1. no_scene：场景仓内不存在（误绑模板场景名 / 回退 default）→ 提示重新应用场景
+    2. no_node：场景存在但无该 Agent 节点
+    3. unbound：节点未绑定引擎（全量广播）；广播无候选不属于此函数职责
+    4. query_failed：配置读取异常（严格模式 fail-closed）
+    5. deregistered：绑定引擎行全部缺失（已注销/被删）
+    6. tag_filtered：绑定引擎均不具备该角色能力标签
+    7. heartbeat / all_offline：绑定存在但全部不健康（心跳过期 / 离线 / 后端不可认领）
+    """
     if not scene_id:
         return f"场景未绑定引擎（scene=空, agent={agent_type}），请先为任务绑定场景"
     if repo_key:
@@ -2368,6 +3026,7 @@ f"engines={_bind}，stage=deregistered），请检查引擎注册状态后重新
 from src.kernel.repo_key import repo_key_in_params
 
 def _decision_log(event: str, **fields) -> None:
+    """engine_select 决策结构化日志（Issue #605）：单行 JSON，便于 grep/采集。"""
     try:
         payload = {"event": event}
         payload.update(fields)
@@ -2384,8 +3043,11 @@ def _merge_duplicate_engine_rows_locked(credential_id: int, c, commit: bool) -> 
     except Exception as _e:
         log.warning(f"merge_duplicate_engine_rows: query failed: {_e}")
         return rid_map
+    # Issue #826（外部审查修复）：uid 轨道就绪时，capabilities 迁移须同步 engine_uid
+    # 指向存活行（否则 dup 行 uid 悬挂；MySQL FK RESTRICT 会拦截删除 → 注册静默失败）。
     _uid_ready = False
     try:
+        # 列探测实现归 runtime 域（refs_reconcile），同域直import，不再绕 mgmt.user.db
         from src.domains.runtime.engine.refs_reconcile import columns_exist as _columns_exist
         _uid_ready = (_columns_exist(c, "agent_runtimes", ("engine_uid",))
                       and _columns_exist(c, "engine_capabilities", ("engine_uid",)))
@@ -2401,6 +3063,7 @@ def _merge_duplicate_engine_rows_locked(credential_id: int, c, commit: bool) -> 
         items_sorted = sorted(items, key=lambda x: x[0])
         surviving = items_sorted[-1][0]
         replaced = [rid for rid, _ in items_sorted[:-1]]
+        # capabilities 迁移：存活行无 → 被替换行首个有 capabilities 的改指向存活行
         try:
             has_cap = c.execute(
                 "SELECT 1 FROM engine_capabilities WHERE runtime_id=? LIMIT 1",
@@ -2429,6 +3092,7 @@ def _merge_duplicate_engine_rows_locked(credential_id: int, c, commit: bool) -> 
                         break
         except Exception as _e:
             log.warning(f"merge_duplicate_engine_rows: migrate capabilities failed: {_e}")
+        # tags_user_set 继承
         try:
             if items_sorted[-1][1] == 0 and any(tus for _, tus in items_sorted[:-1]):
                 c.execute("UPDATE agent_runtimes SET tags_user_set=1 WHERE id=?", (surviving,))
@@ -2440,6 +3104,7 @@ def _merge_duplicate_engine_rows_locked(credential_id: int, c, commit: bool) -> 
     if replaced_ids:
         _ph = ",".join("?" * len(replaced_ids))
         try:
+            # 未迁移的 capabilities 残留一并清理（避免悬空 runtime_id）
             c.execute(f"DELETE FROM engine_capabilities WHERE runtime_id IN ({_ph})", replaced_ids)
             c.execute(f"DELETE FROM agent_runtimes WHERE id IN ({_ph})", replaced_ids)
         except Exception as _e:
@@ -2450,6 +3115,12 @@ def _merge_duplicate_engine_rows_locked(credential_id: int, c, commit: bool) -> 
 
 
 def remap_scene_engine_bindings(rid_map: dict) -> int:
+    """将所有活跃场景 nodes_json 的 engine_runtime_ids 按 rid_map {old: new} 重映射（Issue #654）。
+
+    cleanup_scene_engine_bindings 的泛化：不是移除引用而是改指向存活引擎行，
+    场景配置的引擎绑定在引擎行替换（scope 切换去重/重注册）后不悬空。
+    返回被修改的场景数。
+    """
     if not rid_map:
         return 0
     import json as _json
@@ -2460,6 +3131,7 @@ def remap_scene_engine_bindings(rid_map: dict) -> int:
         c = db.cursor()
         try:
             from src.domains.mgmt import public as _mgmt_scene_rm
+            # 场景表归 mgmt：任意拓扑具名查询，列序 (id, nodes_json) 与原查询一致
             rows = _mgmt_scene_rm.list_active_scene_nodes()
         except Exception as _e:
             log.warning(f"remap_scene_engine_bindings: query scenes failed: {_e}")
@@ -2500,6 +3172,17 @@ def remap_scene_engine_bindings(rid_map: dict) -> int:
     return len(changed_rows)
 
 def remap_engine_references(rid_map: dict, cid: int = 0, reason: str = "engine_row_replaced") -> dict:
+    """引擎行替换后统一 remap 引擎 id 引用（Issue #654），输出结构化变更事件日志。
+
+    覆盖的引用面（每表独立 try/except，旧库缺列/缺表不致命）：
+    - devops_pipeline_scene.nodes_json 的 engine_runtime_ids（场景绑定）
+    - autopilot_tasks.engine_runtime_ids（任务级意图声明）
+    - devops_agent_session.runtime_id / chat_agent_session.runtime_id（agent backend 引用）
+    - agent_type.default_runtime_id / agent_type_runtime_pool.runtime_id
+
+    事件日志格式（可追溯）：JSON 单行，含 cid、reason、影响引擎数、旧→新 id 映射、
+    各表命中行数。返回 {"scenes": n, "sessions": n, ...} 统计。
+    """
     if not rid_map:
         return {}
     import json as _json
@@ -2510,10 +3193,12 @@ def remap_engine_references(rid_map: dict, cid: int = 0, reason: str = "engine_r
     _ph = ",".join("?" * len(old_ids))
     with db_lock:
         c = db.cursor()
+        # 1. 场景 nodes_json（结构化 JSON，逐节点替换）
         try:
             stats["scenes"] = remap_scene_engine_bindings(rid_map)
         except Exception as _e:
             log.warning(f"remap_engine_references: remap scenes failed: {_e}")
+        # 2. autopilot_tasks.engine_runtime_ids（JSON 列表字符串）
         try:
             from src.domains.mgmt import public as _mg_at_pub
             from src.kernel.domain_read import mgmt_lib as _mgmt_lib_at
@@ -2551,10 +3236,12 @@ def remap_engine_references(rid_map: dict, cid: int = 0, reason: str = "engine_r
                             _mg_at_pub.set_autopilot_engine_ids_any(int(tid), _new_json)
                             stats["autopilot_tasks"] += 1
                     else:
+                        # 单库/测试拓扑：owner 域任意拓扑写原语（同一份 SQL，自提交）
                         _mg_at_pub.set_autopilot_engine_ids_any(int(tid), _new_json)
                         stats["autopilot_tasks"] += 1
         except Exception as _e:
             log.warning(f"remap_engine_references: remap autopilot_tasks failed: {_e}")
+        # 3. agent backend 引用（整型列，CASE 批量替换）
         for table, col in (("devops_agent_session", "runtime_id"),
                            ("chat_agent_session", "runtime_id"),
                            ("agent_type", "default_runtime_id"),
@@ -2567,6 +3254,7 @@ def remap_engine_references(rid_map: dict, cid: int = 0, reason: str = "engine_r
             except Exception as _e:
                 log.warning(f"remap_engine_references: remap {table}.{col} failed: {_e}")
         db.commit()
+    # 结构化变更事件（Issue #654 验收：cid、影响引擎数、旧→新 id 映射）
     event = {"event": "engine_reference_remap", "credential_id": cid, "reason": reason,
              "engines_affected": len(rid_map), "id_mapping": {str(k): v for k, v in rid_map.items()},
              **stats}
@@ -2577,6 +3265,14 @@ def remap_engine_references(rid_map: dict, cid: int = 0, reason: str = "engine_r
 # ===== Issue #5098：派发期瞬时不可达 → 延迟入队重试 =====
 def get_scene_bound_engine_ids(scene_id: str, agent_type: str, repo_key: str = "",
                                user_id: int = 0, issue_creator: str = "") -> list:
+    """场景绑定的原始引擎 id 列表（**不按健康过滤**，供瞬时不可达重试入队）。
+
+    与 :func:`get_scene_pool_engine_ids` 的区别：后者在全部不健康时返回 ``None``，
+    派发入口会立即失败；本函数返回原始绑定 id（含已被删除的 id），交由
+    ``scene_transient_retry_engine_ids`` 判定是瞬时还是永久错误。
+    uid 绑定按 ``_engines_by_uids`` 解析；解析不到（引擎行已删除）返回空列表
+    （= 永久错误，调用方保持立即失败）。
+    """
     if not scene_id:
         return []
     _repo = _norm_repo(repo_key)
@@ -2603,6 +3299,12 @@ def get_scene_bound_engine_ids(scene_id: str, agent_type: str, repo_key: str = "
 
 def scene_transient_retry_engine_ids(scene_id: str, agent_type: str, repo_key: str = "",
                                      user_id: int = 0, issue_creator: str = "") -> list:
+    """绑定的引擎全不可达且**仅有瞬时原因**时，返回原始 engine_ids 供延迟入队重试。
+
+    Issue #5098：任一瞬时桶（offline/stale_heartbeat/backend_degraded）命中即视为可
+    重试（混合原因按「任一瞬时即可重试」）；只有无对应标签/scope 不匹配/引擎行缺失
+    /分类漏网时返回空列表（调用方保持 #259 立即失败语义）。
+    """
     _ids = get_scene_bound_engine_ids(
         scene_id, agent_type, repo_key=repo_key, user_id=user_id,
         issue_creator=issue_creator)
@@ -2627,6 +3329,14 @@ def resolve_transient_retry_pool_ids_json(scene_id: str, agent_type: str, *,
                                           repo_key: str = "", user_id: int = 0,
                                           issue_creator: str = "", scene_missing: bool = False,
                                           log_prefix: str = "") -> str | None:
+    """派发入口共用：瞬时不可达时返回「原始绑定 id 的 JSON 串」供入队重试，否则 None。
+
+    Issue #5098 复审：a2a_dispatch / pipeline_executor / event_pipeline 三处曾各复制
+    约 20 行「瞬时不可达→原始绑定 id 入队」块，统一收敛到本 helper：
+    - ``scene_missing`` 为真（场景未登记）→ 返回 None，保持调用方立即失败语义；
+    - 解析异常/无瞬时绑定 → 返回 None（吞异常并落 WARNING，不阻断派发主流程）；
+    - 命中瞬时桶 → 返回 ``json.dumps(ids)`` 并落 WARNING 日志。
+    """
     if scene_missing or not scene_id:
         return None
     try:
@@ -2646,6 +3356,20 @@ def resolve_transient_retry_pool_ids_json(scene_id: str, agent_type: str, *,
 def resolve_transient_dispatch_retry_5098(engine_id, pool_engine_ids, scene_id,
                                           agent_type, repo_key="", user_id=0,
                                           scene_missing=False, log_prefix=""):
+    """Issue #5098：绑定引擎全不可达但仅有瞬时原因 → 原始绑定 id 回填池 + 引擎占位。
+
+    三入口（a2a_dispatch / pipeline_executor / event_pipeline）共用同一实现，避免
+    各复制一份「早退前解算」逻辑。仅当 ``pool_engine_ids`` 为 None（场景池解析为空）
+    且原始绑定集合只含瞬时不可达原因（offline / stale_heartbeat / backend_degraded）
+    时回填：
+
+    - ``engine_id`` 为 None（pick_engine 无可用引擎）→ 取原始绑定首 id 作引擎占位，
+      使派发继续入队重试而非提前判死；
+    - ``engine_id`` 为 0（plugin broadcast）→ 保留 0，仅回填池供广播认领。
+
+    永久错误（no_tag / scope_mismatch / engine_missing）或非场景任务返回原值。
+    返回 ``(engine_id, pool_engine_ids_json)``。
+    """
     if pool_engine_ids is not None:
         return engine_id, pool_engine_ids
     try:
