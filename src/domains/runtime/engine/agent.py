@@ -5042,8 +5042,11 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     # worktree 不含 `.tmp`，$TASK_TMPDIR 指向已不存在的路径。此处 workspace=cwd 已是
     # 建树后的最终工作区，回退目录随 worktree 生命周期持久。
     try:
-        from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
+        from src.domains.runtime.engine.session_tmpdir import (
+            ensure_session_tmpdir, verify_session_tmpdir)
         ensure_session_tmpdir(env, tid, workspace=cwd)
+        # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
+        verify_session_tmpdir(env, workspace=cwd)
     except Exception as _tmp_e:
         log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # Issue #4996：目标实现仓建树/可写性必须在物化与 Agent 执行前完成；

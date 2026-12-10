@@ -85,6 +85,36 @@ def _rate_limit_detail(verdict: dict) -> dict:
     return detail
 
 
+def _email_not_configured(scene: str) -> HTTPException:
+    """Issue #6292：邮件 provider 未配置 → 503 EMAIL_NOT_CONFIGURED + 结构化日志。
+
+    与「上游邮件服务不可用」（``CODE_SEND_FAILED``）同状态码但不同错误码/日志 reason，
+    运维可从响应 error_code 与日志 ``reason=provider_unconfigured`` 直接区分。
+    """
+    log.warning("auth send-code provider unconfigured: scene=%s reason=provider_unconfigured", scene)
+    return HTTPException(status_code=503, detail={
+        "code": 503, "error_code": "EMAIL_NOT_CONFIGURED",
+        "message": "Email service not configured, please contact administrator"})
+
+
+def _raise_send_code_failure(verdict: dict, scene: str) -> None:
+    """Issue #6292：发码失败按原因分流（限流 429 / 服务端故障 503）+ 结构化日志。
+
+    旧实现一律 ``_rate_limit_detail`` → 429，把 SMTP/Resend 故障伪装成「被限流」，
+    客户端无意义退避、运维无法从状态码区分「provider 未配置」与「上游不可用」。
+    """
+    verdict = verdict or {}
+    status = auth_verification.send_failure_status(verdict)
+    if status == 429:
+        raise HTTPException(status_code=429, detail=_rate_limit_detail(verdict))
+    error_code = verdict.get("error_code") or "CODE_SEND_FAILED"
+    reason = auth_verification.send_failure_reason(verdict)
+    log.warning("auth send-code failed: scene=%s reason=%s error_code=%s", scene, reason, error_code)
+    raise HTTPException(status_code=status, detail={
+        "code": status, "error_code": error_code,
+        "message": verdict.get("message") or "验证码服务暂不可用，请稍后重试"})
+
+
 def _get_client_ip(request: Request) -> str:
     """客户端 IP（P2-1 口径：仅在配置了可信代理时才信任 X-Forwarded-For）。
 
@@ -286,9 +316,7 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
         if is_production_env():
             # 复审 P2：生产环境 verify 侧已 fail-closed 503，发码侧却回 200 软提示，
             # 用户按引导走到最后必然失败——两端口径必须一致。
-            raise HTTPException(status_code=503, detail={
-                "code": 503, "error_code": "EMAIL_NOT_CONFIGURED",
-                "message": "Email service not configured, please contact administrator"})
+            raise _email_not_configured("register")
         return {"error_code": "EMAIL_NOT_CONFIGURED",
                 "message": "Email service not configured, please register with username and password directly"}
 
@@ -318,7 +346,7 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
     if not already_registered:
         result = auth_verification.send_code(email, "register", ip)
         if not result["ok"]:
-            raise HTTPException(status_code=429, detail=_rate_limit_detail(result))
+            _raise_send_code_failure(result, "register")
     else:
         # 已注册邮箱：模拟限流检查，使 429 vs 200 不可区分
         rl_result = auth_verification.check_rate_limit(email, "register", ip)
@@ -475,7 +503,7 @@ def forgot_password_send_code(body: ForgotPasswordSendCodeBody, request: Request
     # R7: 无邮箱配置降级——返回 503，提示联系管理员
     from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
-        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "EMAIL_NOT_CONFIGURED", "message": "Email service not configured, please contact administrator to reset password"})
+        raise _email_not_configured("reset_password")
 
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
@@ -487,7 +515,7 @@ def forgot_password_send_code(body: ForgotPasswordSendCodeBody, request: Request
     if account:
         result = auth_verification.send_code(email, "reset_password", ip)
         if not result["ok"]:
-            raise HTTPException(status_code=429, detail=_rate_limit_detail(result))
+            _raise_send_code_failure(result, "reset_password")
     else:
         # 未注册邮箱：模拟限流检查，返回与已注册邮箱一致的响应
         rl_result = auth_verification.check_rate_limit(email, "reset_password", ip)
@@ -574,7 +602,7 @@ def set_password_send_code(user: dict = Depends(require_jwt_only), request: Requ
     # R14-2: 无邮箱配置降级——返回 503，对齐 forgot_password_send_code 模式
     from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
-        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "EMAIL_NOT_CONFIGURED", "message": "Email service not configured, please contact administrator"})
+        raise _email_not_configured("set_password")
 
     ip = _get_client_ip(request) if request else ""
 
@@ -592,7 +620,7 @@ def set_password_send_code(user: dict = Depends(require_jwt_only), request: Requ
 
     result = auth_verification.send_code(account["email"], "set_password", ip)
     if not result["ok"]:
-        raise HTTPException(status_code=429, detail=_rate_limit_detail(result))
+        _raise_send_code_failure(result, "set_password")
 
     return {"message": "验证码已发送"}
 
@@ -652,7 +680,7 @@ def change_email_send_code(body: ChangeEmailSendCodeBody, user: dict = Depends(r
     # R14-2: 无邮箱配置降级——返回 503，对齐 forgot_password_send_code 模式
     from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
-        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "EMAIL_NOT_CONFIGURED", "message": "Email service not configured, please contact administrator"})
+        raise _email_not_configured("change_email")
 
     ip = _get_client_ip(request) if request else ""
     # Issue #3469 G/P/Q：编排与判定全在领域服务（auth/email_change.py），路由只做映射
@@ -703,7 +731,7 @@ def delete_account_send_code(user: dict = Depends(require_jwt_only), request: Re
     # R14-2: 无邮箱配置降级——返回 503，对齐 forgot_password_send_code 模式
     from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
-        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "EMAIL_NOT_CONFIGURED", "message": "Email service not configured, please contact administrator"})
+        raise _email_not_configured("delete_account")
 
     ip = _get_client_ip(request) if request else ""
 
@@ -718,7 +746,7 @@ def delete_account_send_code(user: dict = Depends(require_jwt_only), request: Re
 
     result = auth_verification.send_code(account["email"], "delete_account", ip)
     if not result["ok"]:
-        raise HTTPException(status_code=429, detail=_rate_limit_detail(result))
+        _raise_send_code_failure(result, "delete_account")
 
     return {"message": "验证码已发送"}
 
@@ -899,7 +927,7 @@ def unlock_send_code(body: UnlockSendCodeBody, request: Request):
     # P44: 无邮箱配置降级——返回 503，与 forgot-password/send-code 一致
     from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
-        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "EMAIL_NOT_CONFIGURED", "message": "Email service not configured, please contact administrator"})
+        raise _email_not_configured("unlock_account")
 
     # BUG-5 修复：防枚举——账号不存在时不返回 404，统一返回"验证码已发送"。
     # P1-4 修复：账号不存在时也调 check_rate_limit，防止 200 vs 429 枚举 + DoS。
@@ -917,7 +945,7 @@ def unlock_send_code(body: UnlockSendCodeBody, request: Request):
 
     result = auth_verification.send_code(account["email"], "unlock_account", ip)
     if not result["ok"]:
-        raise HTTPException(status_code=429, detail=_rate_limit_detail(result))
+        _raise_send_code_failure(result, "unlock_account")
 
     return {"message": "验证码已发送"}
 
@@ -2379,7 +2407,7 @@ def oauth_associate_send_code(provider: str, body: OAuthAssociateSendCodeBody, r
     if account:
         result = auth_verification.send_code(email, "oauth_associate", ip)
         if not result["ok"]:
-            raise HTTPException(status_code=429, detail=_rate_limit_detail(result))
+            _raise_send_code_failure(result, "oauth_associate")
     else:
         rl_result = auth_verification.check_rate_limit(email, "oauth_associate", ip)
         if not rl_result["ok"]:

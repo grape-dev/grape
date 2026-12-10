@@ -2737,10 +2737,11 @@ function scopeLabel(s) {
 // ═══ 技能选择器 ═══
 function openSkillPicker() {
   // 每次打开重新拉取（老代码注释：全局缓存切仓库不失效）
+  // Issue #6274：定时任务候选改走 Autopilot 专用接口——包含当前仓库 repo 级技能
+  // （不限 agent_type）与通用技能；不再只按 agent_type=auto 过滤（该类型恒空）。
   const repo = currentRepo()
-  const url =
-    '/skills?agent_type=auto&page_size=0' +
-    (repo ? '&repo=' + encodeURIComponent(repo.fullName || '') : '')
+  const rk = repo && (repo.repoKey || repo.fullName) ? repo.repoKey || repo.fullName : ''
+  const url = '/autopilot/skill-candidates' + (rk ? '?repo_key=' + encodeURIComponent(rk) : '')
   API()
     .get(url)
     .then(function (d) {
@@ -4302,7 +4303,7 @@ onBeforeUnmount(function () {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 8px;
+  padding: 8px 8px 14px;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--t3) 45%, transparent) transparent;
 }
@@ -4323,7 +4324,7 @@ onBeforeUnmount(function () {
 .skm-row {
   width: 100%;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 14px;
   padding: 12px 14px;
   margin: 0 0 8px;
@@ -4408,9 +4409,11 @@ onBeforeUnmount(function () {
   font-size: 11.5px;
   color: var(--t3);
   line-height: 1.45;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 .skm-tick {
   flex-shrink: 0;

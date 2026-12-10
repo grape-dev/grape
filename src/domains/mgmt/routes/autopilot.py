@@ -535,6 +535,30 @@ def list_tasks(
             _t["engine_detached_degraded"] = True
     return {"tasks": tasks}
 
+@router.get("/skill-candidates")
+def list_skill_candidates(
+    user: dict = Depends(get_current_user),
+    repo_key: str = Query("", description="当前仓库 repo_key（owner/repo 或 provider:owner/repo）"),
+    q: str = Query("", description="搜索词（skill_name/display_name/description）"),
+    scope: str = Query("", description="按作用域过滤：repo / official / user；空 = 不过滤"),
+):
+    """Autopilot 定时任务的技能候选（Issue #6274 问题 4）。
+
+    与场景/节点技能下拉不同：定时任务是仓库级共享配置，候选**包含当前仓库 repo 级技能
+    （不限 agent_type）** 与 official/本人 user 的通用技能（agent_type 空或 auto）。
+    「留空 Skill」仍表示纯指令模式（仅 API 级写，无 git workflow）。
+    """
+    _rk = (repo_key or "").strip()
+    if not _rk:
+        return {"skills": [], "total": 0}
+    check_repo_access(user, _rk)
+    from src.kernel.repo_key import to_repo_key
+    _rk = to_repo_key(_rk)
+    skills = _rt_ap.autopilot_skill_candidates(
+        str(user.get("id") or ""), _rk, q=q, scope=scope)
+    return {"skills": skills, "total": len(skills)}
+
+
 @router.get("/tasks/{task_id}")
 def get_task(task_id: int, user: dict = Depends(get_current_user)):
     """获取单个自动化任务详情。"""

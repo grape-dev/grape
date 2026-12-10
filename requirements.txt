@@ -18,7 +18,12 @@ uvicorn>=0.23
 python-multipart>=0.0.9
 aiohttp>=3.9
 requests>=2.31
-websockets>=12.0
+# Issue #6203: bound the upper version. websockets 15.x enables proxy-by-default
+# in connect() (reads HTTPS_PROXY/ALL_PROXY) and its asyncio ClientConnection
+# raises AttributeError on connection_lost when the TLS/HTTP upgrade handshake is
+# aborted before connection_made. 12.0-14.x have neither trigger (runtime guard:
+# src/domains/runtime/im/ws_connection_lost_guard.py).
+websockets>=12.0,<15
 pymysql>=1.1
 DBUtils>=3.0
 esdk-obs-python>=3.26

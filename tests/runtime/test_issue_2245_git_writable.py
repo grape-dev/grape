@@ -125,9 +125,15 @@ class TestRelocate:
     def test_native_mode_keeps_writable_worktree_unchanged(self, worktree):
         before = repogit.resolve_gitdir(worktree)
         status = repogit.ensure_worktree_git_writable("gitcode:owner/repo", worktree)
-        assert status == {"writable": True, "mode": "native", "gitdir": before,
-                          "common_dir": repogit.git_common_dir(before),
-                          "reason": "", "hint": ""}
+        assert status["writable"] is True
+        assert status["mode"] == "native"
+        assert status["gitdir_mode"] == "native"
+        assert status["degraded"] is False
+        assert status["reason_code"] == ""
+        assert status["gitdir"] == before
+        assert status["common_dir"] == repogit.git_common_dir(before)
+        assert status["reason"] == ""
+        assert status["hint"] == ""
         assert repogit.resolve_gitdir(worktree) == before
 
 

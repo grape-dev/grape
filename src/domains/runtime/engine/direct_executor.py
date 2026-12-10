@@ -1165,9 +1165,11 @@ if (_delivery_ctx or _pr_num) else "",
     # Issue #2225：direct 模式与 worker 同机执行，直接落会话级唯一暂存目录（缺失回退 mktemp）。
     try:
         from src.domains.runtime.engine.session_tmpdir import (
-            ensure_session_tmpdir, inject_session_tmpdir_env)
+            ensure_session_tmpdir, inject_session_tmpdir_env, verify_session_tmpdir)
         inject_session_tmpdir_env(env_extra, task_id or f"d_{seq}")
         ensure_session_tmpdir(env_extra, task_id or f"d_{seq}", workspace=ws)
+        # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
+        verify_session_tmpdir(env_extra, workspace=ws)
     except Exception as _tmp_e:
         log.warning(f"Exec agent: session tmpdir ensure failed: {_tmp_e}")
 

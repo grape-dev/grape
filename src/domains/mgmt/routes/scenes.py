@@ -886,25 +886,23 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             classify_binding, UNBOUND as _UNBOUND)
 
         def _node_runtime_ids(_ids, _uids) -> list:
-            # Issue #5938：与 get_scene_engine_binding / 派发池统一——uids 为权威（D11 升格后
-            # 绑定落 uids、ids 清空），uids 空才回落 ids，避免 engine-status 与派发读侧分叉。
-            _out = []
+            # Issue #5938：uids 为权威（D11 升格后绑定落 uids、ids 清空）。
+            # Issue #5512：uids 非空时解析为空即 unbound，绝不回落 ids——派发侧 uid
+            # 路径（get_scene_pool_engine_ids 严格模式）不回落，读侧回落会让
+            # engine-status 显示 bound/partial 而派发按 unbound 失败，口径分叉。
             if _uids:
                 try:
-                    # Issue #5512：runtime_ids_by_engine_uids 对缺失 uid 以 0 占位；
-                    # 0 不是可用实例，必须剔除，否则会被当作「引擎不存在」而非「unbound」。
-                    _resolved = [int(x) for x in (runtime_ids_by_engine_uids(list(_uids)) or [])
-                                 if str(x).strip() and int(x) > 0]
-                    if _resolved:
-                        return _resolved
+                    return [int(x) for x in (runtime_ids_by_engine_uids(list(_uids)) or [])
+                            if str(x).strip() and int(x) > 0]
                 except Exception as _ue:
                     log.warning(f"engine-status: resolve uids failed {_uids}: {_ue}")
+                    return []
+            _out = []
             if _ids:
                 for _x in _ids:
                     _ci = _coerce_engine_id(_x)
                     if _ci is not None and int(_ci) > 0:
                         _out.append(int(_ci))
-                return _out
             return _out
 
         for n in (cfg_nodes or []):

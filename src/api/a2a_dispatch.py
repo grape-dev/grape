@@ -664,12 +664,12 @@ def _apply_base_snapshot(payload: dict, persisted: dict, fields: dict,
 
 def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                             evt: dict, payload: dict) -> dict:
-    """在真正派发前把 context 基准 sha 对齐到最新 PR head（Issue #5108）。
+    """在真正派发前解析交付 sha 并透传 context（Issue #5108 / #6389）。
 
-    覆盖正常派发与排队 drain（两者都经过 run_a2a_dispatch）：排队期间 PR head 前进后，
-    这里按当前 head 重写 context 的基准 sha，并把 context_sha / delivery_sha 及来源、
-    时点落库到事件 payload，供事件详情回显。无法解析 delivery sha 时保留历史 context，
-    但写「context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准」权威标注。
+    覆盖正常派发与排队 drain（两者都经过 run_a2a_dispatch）。``payload.context`` 原样
+    落库/下发，不做 sha 归一改写；交付 PR head 走独立字段 ``delivery_sha`` 并写入任务
+    env。无法解析 delivery sha 时保留 context，但写「context_sha 仅供参考、以
+    GRAPE_DELIVERY_SHA 为准」权威标注。
 
     Issue #5514：派发卡片同时固化目标分支 base sha 快照 ``target_base_sha``；若事件
     上一次派发已带快照且基线已推进，显式写 ``base_sha_mismatch`` 并用实时 tip 作为
@@ -782,7 +782,7 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
              f"delivery_sha={fields.get('delivery_sha') or '-'} "
              f"target_base_sha={fields.get('target_base_sha') or '-'} "
              f"base_sha_mismatch={bool(fields.get('base_sha_mismatch'))} "
-             f"rewritten={bool(fields.get('context_sha_original'))}")
+             f"context_preserved=True")
     return fields
 
 

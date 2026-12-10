@@ -36,6 +36,7 @@ from ...channel.channel import (
 )
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import ChatType, Type
+from ...ws_connection_lost_guard import install as _install_ws_lost_guard
 from .inbound import (
     CMD_PING,
     WECOM_WS_URL,
@@ -62,6 +63,11 @@ from .outbound import (
 from .resolvers import WecomMediaCache, WecomMediaResolver
 
 log = logging.getLogger(__name__)
+
+# Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
+# ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
+# 导入即装，覆盖本通道全部 ws_connect 入口（12.x 无该类时静默跳过）。
+_install_ws_lost_guard()
 
 SUBSCRIBE_ACK_TIMEOUT = 10.0   # 官方：订阅须 10s 内收到 errcode=0
 PING_INTERVAL = 30.0           # 官方建议 30s 一次心跳

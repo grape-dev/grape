@@ -27,6 +27,7 @@ import os
 from datetime import datetime, timezone
 
 from src.kernel.config import log
+from src.api.pipeline_constants import HANDOFF_RESULT_PENDING_REVIEW
 
 # A13 观测接入（架构守护 S0a 整改 2026-11-30）：指纹幂等台账结果计数。
 # 注册失败降级 None 不阻断派发路径；重导入经 registry 锚点复用同一实例
@@ -83,6 +84,8 @@ __all__ = [
     "record_comment_dispatch_skip",
     "A2A_ISSUE_CLOSED_REASON",
     "A2A_ISSUE_CLOSED_PREMATURELY_REASON",
+    "A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON",
+    "record_pending_review_fallback",
     "A2A_TASK_CANCELLED_REASON",
     "A2A_TASK_FAILED_REASON",
     "A2A_ISSUE_CLOSED_ERROR_CODE",
@@ -143,6 +146,9 @@ A2A_ISSUE_CLOSED_REASON = "issue_closed"
 # Issue #6102：Issue 已关闭但本任务关联 PR 尚未合入（登记了「合入后自动关闭」的待关闭
 # 行仍处 pending/closing）→ 属创建阶段被误提前关闭，与「真实收口」区分返回原因。
 A2A_ISSUE_CLOSED_PREMATURELY_REASON = "issue_closed_prematurely"
+# Issue #6386：目标 PR 已合入、关联 Issue 已关闭时的派发回落留证码。与真实拒绝
+# （issue_closed）分开落 event_skipped，供巡检/消费方区分「未建任务但未静默丢失」。
+A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON = "issue_closed_pending_review"
 # Issue #5357：把「任务被终止/失败」从「Issue 已关闭」中拆出。两者同属
 # Issue 生命周期终态，但触发方与恢复动作不同，调用方必须能分支处理。
 A2A_TASK_CANCELLED_REASON = "task_cancelled"
@@ -747,6 +753,30 @@ def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
     return detail
 
 
+def record_pending_review_fallback(repo_key: str, issue_number, agent: str,
+                                   pr_number, repository: str,
+                                   block_code: str) -> str:
+    """Issue #6386：已合入 PR 的 closed Issue 回落 pending-review 的持久化留证。
+
+    与 ``record_dispatch_block_skip`` 的拒绝留痕分开落码：响应不被消费时，
+    event_skipped 仍可按此码查到该回落（含 PR 号/目标 agent/仓库），
+    避免修复项静默丢失。
+    """
+    detail = (f"target={agent} "
+              f"reason={A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON} "
+              f"pr={pr_number or ''} repository={repository} "
+              f"block_code={block_code} fallback={HANDOFF_RESULT_PENDING_REVIEW}")
+    try:
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(
+            repo_key, "a2a_event", A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON, detail,
+            issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            f"a2a fingerprint: record pending_review fallback failed: {exc}")
+    return detail
+
+
 # ---------------------------------------------------------------------------
 # Issue #6227：派发入口同源幂等（event seq 优先，a2a 业务去重键兜底）
 # ---------------------------------------------------------------------------
@@ -1271,7 +1301,6 @@ def check_issue_state_consistency(repo_key: str, issue_number,
 # Issue #5260：closed Issue 的显式后续语义放行（口径 A）与结构化替代指引（口径 B）
 # ---------------------------------------------------------------------------
 
-A2A_ISSUE_CLOSED_ERROR_CODE = "A2A_ISSUE_CLOSED"
 # 放行事件在 payload 里的豁免标记：排队 drain / 派发入口据此跳过终态守卫，
 # 不再对「显式后续语义」的合法交办二次短路。
 A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY = "_closed_followup"

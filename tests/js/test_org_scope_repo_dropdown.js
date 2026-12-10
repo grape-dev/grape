@@ -65,9 +65,14 @@ check('已选组织优先，缺失时默认个人组织（不被仓库归属反�
 });
 
 check('仓库下拉按组织作用域过滤', function () {
-  // Issue #5483：过滤统一收敛到 _scopedRepoList，渲染入口不得再各自直调 _repoInOrgScope。
+  // Issue #6376：过滤收口到 _scopeSidebarRepos（按显式组织就绪状态求可见集合），
+  // 内部仍复用唯一作用域入口 _scopedRepoList。
   const paint = funcBody('_paintSidebarRepoOptions');
-  assert.ok(/_scopedRepoList\(repos\)/.test(paint), '渲染前应经唯一作用域入口 _scopedRepoList 过滤');
+  assert.ok(/_scopeSidebarRepos\(repos, _orgState\)/.test(paint),
+    '渲染前应经 _scopeSidebarRepos 按显式组织状态求可见集合');
+  const scopeRepos = funcBody('_scopeSidebarRepos');
+  assert.ok(/_scopedRepoList\(repos, ctx\)/.test(scopeRepos),
+    '组织就绪时 _scopeSidebarRepos 应走唯一作用域入口 _scopedRepoList');
   const scoped = funcBody('_scopedRepoList');
   assert.ok(/_repoInOrgScope\(r, ctx\)/.test(scoped), '_scopedRepoList 应复用 _repoInOrgScope');
   const scope = funcBody('_repoInOrgScope');

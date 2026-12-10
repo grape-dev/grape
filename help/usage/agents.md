@@ -40,3 +40,28 @@
 > **能力**：华为云 ECS/VPC/EIP/安全组/RDS/OBS 管理，Terraform IaC，部署脚本执行
 >
 > **安全机制**：销毁类操作需用户在 Issue 评论区确认后才执行
+
+## 定时任务（Autopilot）— 执行边界与技能选择
+
+> **触发方式**：Cron 定时调度（控制台「自动化」页创建）
+>
+> **两种执行模式**：
+> - **纯指令模式**（留空 Skill）：直接按「巡检指令」执行，**没有 git worktree**，不能
+>   clone → 改文件 → commit → push → 建 PR；只具备 API 级写——发评论
+>   （`git-repo issues comments create`）、打标签（`git-repo issues update`）、
+>   关闭 Issue（`git-repo issues close`）、需求卡片评审去向
+>   （`issues review-reject` / `issues review-pass`）。**不存在 `grape issues cancel` 命令**，
+>   指令里写它会被静默跳过。
+> - **技能模式**（选择技能）：按所选技能声明的工具与流程执行；选择具备 git workflow 的技能
+>   时才可做提交/推送/建 PR。若定时任务要「提 evolution PR」，推荐只做巡检判定，把改文件/建 PR
+>   通过 A2A 交办 Coding，或选择/绑定一个具备 git workflow 的仓库级技能。
+>
+> **技能候选**：技能选择器列出**当前仓库的仓库级技能（不限 agent_type）** + 通用技能
+> （`agent_type` 为空或 `auto`）。`grape skills list --agent_type auto` 返回空是正常现象——
+> 平台没有内置 `auto` 类型技能；`auto` 只是「通用技能」的一个兼容标签，**不等于纯指令模式**。
+> 纯指令模式是「不选择任何技能」，与是否 `auto` 无关。
+>
+> **同段在途 PR 阻塞**：Coding 默认「同段恒 1 个在途 PR」，前序 PR 待 review 时会延后建 PR。
+> 平台对超过 `GRAPE_SERIAL_PR_BLOCK_HOURS`（默认 4 小时）仍未合入/关闭的 PR 产生
+> `serial_pr_blocked` 告警（含仓库、PR、阻塞时长）；开启
+> `GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT` 后超时不再判阻塞（超时解除串行，后序 Issue 可先建 PR）。
