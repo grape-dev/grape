@@ -1565,6 +1565,8 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
+        # Issue #6299：快照带任务 id，worker/executor 契约告警可按 task_id 回溯。
+        _snapshot_env["GRAPE_TASK_ID"] = task_id
     except Exception as _env_e:  # noqa: BLE001 - 组装失败仍建任务（快照降级为空，不阻断派发）
         log.warning(f"create_direct_task: env snapshot assemble failed task={task_id}: {_env_e}")
         _snapshot_env = {}
@@ -1586,13 +1588,14 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             event_seq=seq, issue_id=issue_id, repo_key=repo_key or "",
             agent_type=agent_type or "", skill=skill_name or "", skill_id=skill_id or 0,
             skill_allow_user=0,
-            prompt="", cwd="", runtime_session_id="", event_type="",
+            prompt="", cwd="", runtime_session_id="",
+            event_type=(evt.get("type", "") or evt.get("event_type", "") or ""),
             user_id=(_dispatch_uid or 0),  # Issue #21 第 2 步：on 模式写派发人 id，其它模式仍 0
             account=(_dispatch_acct if _dispatch_uid else ""),
             repo_gitcode_token="",  # D101: 行值退役恒空，claim 现取,
-            env_extra=_env_sealed, skill_files="{}", server_url="", issue_session_id="",
+            env_extra=_env_sealed, skill_files="{}", server_url="", sandbox_server_url="", issue_session_id="",
             project_info_files="{}", project_info_meta="{}", knowledge_files="{}",
-            project_info_file_urls="{}", knowledge_file_urls="{}", attempts=0,
+            project_info_file_urls="{}", knowledge_file_urls="{}", attachments="[]", attempts=0,
             pool_agent_type="", affinity_runtime_id=0, pool_tag="", pool_engine_ids="",
             # Issue #646：uid 引用 + 引擎展示名快照（引擎删除后历史可读；失败不阻断任务创建）
             pool_engine_uids=_snap[2], engine_uid=_snap[0], engine_name_snapshot=_snap[1],
@@ -1786,6 +1789,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             _inject_task_python_env(env_extra, agent_type)
         except Exception as _min_e:  # noqa: BLE001 - 降级再失败只丢扩展项
             log.warning(f"create_failed_task: degraded env snapshot failed seq={seq}: {_min_e}")
+    # Issue #6299：失败快照同样带任务 id（重派/接管读该行时告警可按 task_id 回溯）。
+    env_extra["GRAPE_TASK_ID"] = task_id
 
     # repo_gitcode_token（按 provider 分流，用户 token 写空由运行时实时获取）
 
@@ -1818,9 +1823,9 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             event_type=evt.get("type", "") or "",
             account=_resolved_account, user_id=0,
             repo_gitcode_token="",  # D101: 行值退役恒空，claim 现取
-            env_extra=_env_sealed, skill_files="{}", server_url="", issue_session_id="",
+            env_extra=_env_sealed, skill_files="{}", server_url="", sandbox_server_url="", issue_session_id="",
             project_info_files="{}", project_info_meta="{}", knowledge_files="{}",
-            project_info_file_urls="{}", knowledge_file_urls="{}", attempts=0,
+            project_info_file_urls="{}", knowledge_file_urls="{}", attachments="[]", attempts=0,
             pool_agent_type=_pool_tag, affinity_runtime_id=0, pool_tag=_pool_tag, pool_engine_ids="",
             # Issue #646：uid 引用快照（引擎不可用时多为 NULL/空，不阻断失败快照落库）
             pool_engine_uids="", engine_uid=None, engine_name_snapshot="",
@@ -2648,6 +2653,9 @@ def _resolve_pre_issue_id(event_type: str, payload: dict, repo_key: str,
         except Exception:
             return ""
     return str(resolve_issue_id(payload) or evt_issue_id or "").strip()
+# Issue #3593：PR 订阅伪票据 id（`#pr_<PR号>_<场景id>` 去 `#` 前缀后的形态）。
+# 命中即注入 GRAPE_PR_TICKET_ID（审核点载体标识），不注入 ISSUE_NUMBER/GRAPE_ISSUE_ID。
+_PR_TICKET_ENV_RE = re.compile(r"pr_\d+(?:_[A-Za-z0-9._-]+)?")
 
 
 def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
@@ -2709,7 +2717,21 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                     log.info(f"Pipeline env: issue #{_effective_issue_num} card row missing, backfilled id={_card_id} (Issue #667)")
             except Exception as _e:
                 log.warning(f"Pipeline env: backfill issue card #{_effective_issue_num} failed: {_e}")
-        env_extra["GRAPE_ISSUE_ID"] = _card_id
+        # Issue #6299：解析失败时不得写入空 GRAPE_ISSUE_ID（空串会在消费侧被当作
+        # 「已有键、值空」而跳过回退）。改为不写键 + 快照标记 + WARNING，让契约函数
+        # 仍走解析回退，且缺失可观测。
+        if _card_id:
+            env_extra["GRAPE_ISSUE_ID"] = _card_id
+        else:
+            env_extra["GRAPE_ISSUE_ID_RESOLVE_FAILED"] = "1"
+            log.warning(f"Pipeline env: GRAPE_ISSUE_ID resolve failed for issue "
+                        f"#{_issue_num} repo={repo_key or '-'}; skip empty injection")
+    elif _PR_TICKET_ENV_RE.fullmatch(_issue_num):
+        # Issue #3593：PR 订阅场景（PR 无关联 Issue）没有需求卡片行——注入 PR 票据 id 作为
+        # 可替代的审核点载体（非 CLI 调用可直接用；CLI 0.3.4 只收纯数字，改用 $PR_NUMBER）。
+        # 仍不注入 ISSUE_NUMBER/GRAPE_ISSUE_ID（Issue #528 口径），下游不会把 PR 号当 Issue。
+        env_extra["GRAPE_PR_TICKET_ID"] = _issue_num
+        log.info(f"Pipeline env: PR subscription ticket '{_issue_num}', inject GRAPE_PR_TICKET_ID")
     elif _pr_sub_ctx:
         # Issue #5468：无关联 Issue 显式置空并标注，避免与「变量缺失」混淆。
         env_extra["ISSUE_NUMBER"] = ""
@@ -2859,6 +2881,33 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")
         env_extra["PR_NUMBER_PARSE_FAILED"] = "1"
+
+
+def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
+                            where: str = "") -> None:
+    """Issue #6299：解析并注入场景基线 ``GRAPE_WORK_BRANCH``（派发/重派/直连同源）。
+
+    收敛此前 ``_enqueue_pipeline_task`` / ``build_task_env`` 各自内联的
+    ``_read_scene_work_branch`` 组装，杜绝派发主路径 ``except: pass`` 静默吞错：
+
+    - 解析**异常** → 不写空值，置 ``GRAPE_WORK_BRANCH_RESOLVE_FAILED=1`` + WARNING；
+    - 解析返回**空**（无基线配置，属正常缺失而非故障）→ 置 ``GRAPE_WORK_BRANCH_MISSING=1``，
+      不冒充 RESOLVE_FAILED，便于按标记区分「解析故障」与「未配置」；
+    - 解析成功 → 写 ``GRAPE_WORK_BRANCH``，不置任何标记。
+    """
+    _where = f" ({where})" if where else ""
+    try:
+        from src.domains.runtime.engine.repogit import _read_scene_work_branch
+        _wb = _read_scene_work_branch(repo_key, issue_id)
+    except Exception as _wb_e:  # noqa: BLE001 - 解析失败不得阻断 env 组装
+        env_extra["GRAPE_WORK_BRANCH_RESOLVE_FAILED"] = "1"
+        log.warning(f"Pipeline env{_where}: GRAPE_WORK_BRANCH resolve failed "
+                    f"(repo={repo_key or '-'}, issue={issue_id or '-'}): {_wb_e}")
+        return
+    if _wb:
+        env_extra["GRAPE_WORK_BRANCH"] = _wb
+    else:
+        env_extra["GRAPE_WORK_BRANCH_MISSING"] = "1"
 
 
 def _inject_qa_gate_script_probe(evt: dict, repo_key: str, agent_type: str) -> None:
@@ -7589,6 +7638,25 @@ def _apply_qa_review_skill_routing(repo_key, seq, agent_type, skill_name,
                     f"repo={repo_key}: {e}")
     return skill_name, skill_id, skill_path
 
+def _prompt_build_failure_fields(repo_key, seq, issue_id, agent_type, evt, e):
+    """入队 prompt 构建失败的定位字段（Issue #6204）。
+
+    此前日志只有裸异常文本（KeyError 形如 `'payload'`），现场无法归因到具体
+    仓库 / 任务 / 事件。本函数把定位维度收敛为单一出处，供
+    `_enqueue_pipeline_task` 的失败分支打点与回归测试断言；``missing_key``
+    对 KeyError 取 ``e.args[0]``（缺失键名），非 KeyError 记为 ``-``。
+    """
+    miss_key = str(e.args[0]) if isinstance(e, KeyError) and e.args else ""
+    return {
+        "repo_key": repo_key,
+        "issue_id": issue_id,
+        "seq": seq,
+        "event_type": evt.get("type") or evt.get("event_type") or "-",
+        "agent_type": agent_type or "-",
+        "error": type(e).__name__,
+        "missing_key": miss_key or "-",
+    }
+
 
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                            skill_id, skill_path, runtime_id, issue_id="", pool_engine_ids="", user_id=0,
@@ -7882,12 +7950,20 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             prompt = build_devops_agent_prompt(evt, [], "", [skill_name] if skill_name else [agent_type],
                                   skill_path=skill_path, runtime_id=runtime_id, agent_type=agent_type)
     except Exception as e:
-        log.error(f"Pipeline enqueue: prompt build failed: {e}")
-        _sum = _exc_summary(e)
+        # Issue #6204：入队失败日志必须可定位——补 repo_key / issue_id / seq /
+        # event_type / agent_type 与 KeyError 的缺失键名。此前只有裸异常文本
+        # （形如 `'payload'`），现场无法归因到具体仓库与任务。
+        _fail_fields = _prompt_build_failure_fields(repo_key, seq, issue_id, agent_type, evt, e)
+        log.warning(
+            "Pipeline enqueue: prompt build failed: repo_key=%s issue_id=%s seq=%s "
+            "event_type=%s agent_type=%s error=%s missing_key=%s detail=%s",
+            _fail_fields["repo_key"], _fail_fields["issue_id"], _fail_fields["seq"],
+            _fail_fields["event_type"], _fail_fields["agent_type"],
+            _fail_fields["error"], _fail_fields["missing_key"], e)
         _observe_create_task_failure("prompt_failed", repo_key, seq, e, phase="prompt")
-        _fail_event(seq, f"入队失败：prompt 构建异常 {_sum['message'][:150]}", diag={
-            "code": CREATE_TASK_FAILED_CODE, "phase": "prompt",
-            "module": _sum["module"], "first_frame": _sum["first_frame"]})
+        _miss_key = _fail_fields["missing_key"]
+        _fail_event(seq, f"入队失败：prompt 构建异常 {_fail_fields['error']}: {str(e)[:130]}"
+                         + (f" missing_key={_miss_key}" if _miss_key != "-" else ""))
         return ""
 
     from src.kernel.prompt_builder import resolve_task_server_env
@@ -7913,13 +7989,9 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # PR 有关联 Issue 时 issue_id 是真实编号，按其解析会拿到 Issue 场景，
     # 订阅场景 custom_fields（口令/IP）全丢；无关联 Issue 时 override 与伪 id
     # 正则解析结果同值，行为不变；普通任务无该键 → 空串回退。
-    try:
-        from src.domains.runtime.engine.repogit import _read_scene_work_branch
-        _wb = _read_scene_work_branch(repo_key, issue_id)
-        if _wb:
-            env_extra["GRAPE_WORK_BRANCH"] = _wb
-    except Exception:
-        pass
+    # Issue #6299：派发主路径与 build_task_env 统一走共享 helper——基线解析异常
+    # 不再 ``except: pass`` 静默吞掉，改为 WARNING + 快照标记（不写空值）。
+    _inject_work_branch_env(env_extra, repo_key, issue_id, where="enqueue")
     _pr_sub_scene_id = str(evt.get("_pr_sub_scene_id", "") or "")
     _pr_target_scene_id = ""
     _pr_target_scene_name = ""
@@ -8444,13 +8516,9 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     env.update(resolve_task_server_env(runtime_id))
 
     # ── 场景环境（work_branch / scene_id / custom_fields / linked_repos）──
-    try:
-        from src.domains.runtime.engine.repogit import _read_scene_work_branch
-        _wb = _read_scene_work_branch(repo_key, issue_id)
-        if _wb:
-            env["GRAPE_WORK_BRANCH"] = _wb
-    except Exception:
-        pass
+    # Issue #6299：与 _enqueue_pipeline_task 统一走共享 helper——解析异常 WARNING +
+    # RESOLVE_FAILED 标记，返回空（未配置）另置 MISSING 标记，两者区分且不写空值。
+    _inject_work_branch_env(env, repo_key, issue_id, where="build_task_env")
     _inject_scene_env(env, repo_key, issue_id, agent_type,
                       scene_id_override=scene_id_override)
     try:

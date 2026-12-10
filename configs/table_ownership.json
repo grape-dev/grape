@@ -194,7 +194,8 @@
     "grape_t_run_id_registry": "runtime",
     "grape_t_pr_issue_auto_close": "runtime",
     "grape_t_task_commit_bindings": "runtime",
-    "grape_t_sandbox_lifecycle_events": "runtime"
+    "grape_t_sandbox_lifecycle_events": "runtime",
+    "issue_external_sync": "runtime"
   },
   "views": {
     "admin_accounts": [

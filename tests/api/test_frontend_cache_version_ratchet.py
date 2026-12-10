@@ -23,16 +23,15 @@ FROZEN = {
         '.min.js': '1',
         'account-view.js': '74',
         'agent-view.js': '56',
-        'all-views.css': '191',
-        'api.js': '46',
+        'all-views.css': '193',        'api.js': '46',
         'app.css': '12',
         'app.js': '353',
         'auth.css': '1',
         'auto-recovery.js': '2',
-        'autopilot-view.js': '83',
+        'autopilot-view.js': '85',
         'browser-check.js': '1',
         'chat-view.js': '74',
-        'dashboard-view.js': '160',        'deeplink.js': '1',
+        'dashboard-view.js': '162',        'deeplink.js': '1',
         'echarts.min.js': '1',
         'event-view.js': '81',
         'faro-web-sdk.iife.js': '1',
@@ -173,8 +172,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('191', '1e959db15e885e6a')  # merged ours+dev union recomputed
-# admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
+ALL_VIEWS = ('193', 'f45f7b804fe53d3c')  # recompute: #6377 skill-modal desc two-line clamp + dashboard tweaks onto final tree# admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

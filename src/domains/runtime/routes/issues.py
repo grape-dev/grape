@@ -143,7 +143,8 @@ from src.api.issues_center import (TaskAwaitingInputBody, TaskPendingReviewBody,
                                    _set_issue_pending_review_with_prior,
                                    _read_issue_status, _read_issue_status_by_id,
                                    issue_status_text, read_issue_business_status_by_id,
-                                   read_issue_row_by_id)
+                                   read_issue_row_by_id,
+                                   get_external_sync_status as _get_external_sync_status)
 
 router = APIRouter(prefix="/api/issues", tags=["issues"])
 
@@ -226,6 +227,122 @@ def _pr_subscription_title(repo_key: str, pr_number: int) -> str:
         return (row[0] if row else "") or ""
     except Exception:
         return ""
+
+
+# Issue #3593：PR 维度审核点无法承载时的官方降级路径（与 #10730 runbook 降级分支一致）。
+_PR_DEGRADE_HINT = (
+    "PR 订阅场景请核对可用票据：CLI（grape 0.3.4 仅收纯数字）用 `--issue_id $PR_NUMBER`，"
+    "非 CLI 可直接用 PR 票据 id 或 body.pr_number；若平台未提供该票据，"
+    "按官方降级路径一次收尾：在 PR 评论中记录待人工判断项，"
+    "并把 PR 链接写入 references 字段（与 #10730 runbook 降级分支一致），不要重复重试本接口。"
+)
+_PR_FALLBACK_DETAIL = {
+    "channel": "pr_comment",
+    "references": "PR 链接 + 待人工判断项",
+    "runbook": "#10730 降级分支",
+}
+
+
+def _pr_subscription_tickets(repo_key: str, pr_number: int) -> list[dict]:
+    """仓库内该 PR 的订阅伪票据（`#pr_<num>_<scene>`），按事件倒序、按票据去重。
+
+    Issue #3593：PR 订阅任务没有真实 Issue 卡片行，票据存在性以 events 为证据
+    （PR 订阅派发本身即事件）；同时为 404 降级体提供可用票据清单。
+
+    只读走 `bulk_read.reader("runtime")`（免进程锁读通道）：请求链路持 `db_lock`
+    扫 events 会让心跳/claim 一起排队，故不得用 `db_lock` + `fetchall`。
+    """
+    if not repo_key or not int(pr_number or 0):
+        return []
+    from src.kernel.bulk_read import reader
+    try:
+        with reader("runtime") as c:
+            c.execute(
+                "SELECT seq, issue_id, scene_id, event_type, agent_type, title, status "
+                "FROM events WHERE repo_key=? AND issue_id LIKE ? ORDER BY seq DESC",
+                (repo_key, f"#pr_{int(pr_number)}%"))
+            rows = c.fetchall()
+    except Exception as _e:
+        log.warning(f"issues: read PR subscription tickets failed {repo_key}/#{pr_number}: {_e}")
+        return []
+    _out, _seen = [], set()
+    for r in rows:
+        _iid = r[1] or ""
+        _parsed = _parse_pr_pseudo_issue_id(_iid)
+        if _parsed is None or _parsed["pr_number"] != int(pr_number) or _iid in _seen:
+            continue
+        _seen.add(_iid)
+        _scene = r[2] or _parsed["scene_id"]
+        _out.append({"seq": r[0], "ticket_id": _iid, "scene_id": _scene,
+                     "event_type": r[3] or "", "agent_type": r[4] or "",
+                     "title": r[5] or "", "status": r[6] or ""})
+    return _out
+
+
+def _pr_ticket_not_found(pr_number: int, scene_id: str, tickets: list[dict]) -> HTTPException:
+    """PR 票据无法承载 → 404 降级体（含 reason / pr_ticket_ids / fallback + 指引）。"""
+    _want = f"pr_{int(pr_number)}" + (f"_{scene_id}" if scene_id else "")
+    _ids = [t["ticket_id"].lstrip("#") for t in tickets]
+    _msg = f"PR 票据不存在：仓库内没有该 PR 的订阅任务记录（{_want}）。"
+    if _ids:
+        _msg += "该 PR 可用票据：" + "、".join(_ids) + "。"
+    _msg += _PR_DEGRADE_HINT
+    return HTTPException(status_code=404, detail={
+        "code": 404, "message": _msg, "reason": "pr_ticket_not_found",
+        "pr_number": int(pr_number), "scene_id": scene_id,
+        "pr_ticket_ids": _ids, "fallback": dict(_PR_FALLBACK_DETAIL),
+    })
+
+
+def _session_pr_ticket(user: dict):
+    """会话 token 对应的 PR 订阅票据 → (PR 号, 场景id)；非 PR 订阅任务返回 None。
+
+    Issue #3593：`session_key` 即 `agent_tasks.id`，其 `issue_id` 为 `#pr_<num>_<scene>`
+    才是 PR 订阅任务；真实 Issue 任务（issue_id 为数字）永不进入 PR 维度，从根上消除
+    「PR 号恰等于真实卡片主键」的歧义。内部直调（无 session_key）返回 None（不阻断）。
+    只读走 `bulk_read.reader("runtime")`（免进程锁读通道），不在请求链路持 `db_lock`。
+    """
+    if user.get("auth_type") != "session_token":
+        return None
+    _key = str(user.get("session_key") or "")
+    if not _key:
+        return None
+    try:
+        from src.kernel.bulk_read import reader
+        with reader("runtime") as c:
+            c.execute("SELECT issue_id FROM agent_tasks WHERE id=?", (_key,))
+            _row = c.fetchone()
+    except Exception as _e:
+        log.warning(f"issues: read session PR ticket failed ({_key}): {_e}")
+        return None
+    _parsed = _parse_pr_pseudo_issue_id(_row[0]) if _row and _row[0] else None
+    if _parsed is None:
+        return None
+    return _parsed["pr_number"], _parsed["scene_id"]
+
+
+def _require_pr_review_scope(pr_number: int, user: dict) -> None:
+    """PR 维度归属校验：仅允许 PR 订阅任务给「自己那张 PR」置审核点。
+
+    票据存在性之外再校验会话任务归属，防止同仓任意 devops token 跨 PR 置点。
+    无 `session_key` 的内部直调（既有单测/内部调用）不在此拦截，保持兼容。
+    """
+    if not str(user.get("session_key") or ""):
+        return
+    _scope = _session_pr_ticket(user)
+    if not _scope:
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "message": "PR 维度审核点仅限 PR 订阅任务调用（会话任务 issue_id 非 pr_ 伪票据）",
+            "reason": "pr_review_requires_pr_subscription",
+        })
+    if _scope[0] != int(pr_number):
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "message": f"跨 PR 越权：会话任务属于 PR #{_scope[0]}，不能写 PR #{int(pr_number)}",
+            "reason": "pr_ticket_scope_mismatch", "pr_number": int(pr_number),
+            "session_pr_number": _scope[0],
+        })
 
 
 def _issue_group_key(repo_key: str, ident) -> str:
@@ -3127,14 +3244,21 @@ async def issue_pending_review_empty_id():
     raise _invalid_issue_id()
 
 
-def _set_pr_pseudo_pending_review(pr_info: dict, body: TaskPendingReviewBody, user: dict) -> dict:
-    """Issue #5246：PR-only 任务 pending_review 置位（伪 id 载体分支）。
+def _set_pr_pseudo_pending_review(pr_info: dict, body: TaskPendingReviewBody, user: dict,
+                                  resolved_as: str = "pr_ticket") -> dict:
+    """Issue #5246/#3593：PR-only 任务 pending_review 置位（PR 维度载体分支）。
 
-    仓库作用域 = 会话 token 绑定仓库（伪 id 不含仓库维度）；先在 issue 表为
-    `pr_<pr_num>_[scene]` 建/复用最小卡片行，再复用数字链路的同一置位实现，
+    仓库作用域 = 会话 token 绑定仓库（伪 id 不含仓库维度）；先在 issue 表为解析出的
+    订阅票据 `pr_<pr_num>_[scene]` 建/复用最小卡片行，再复用数字链路的同一置位实现，
     保证 `issue.status` 单源与 detail/status/pipeline 读回同口径。
-    PR-only 场景**不**写任务会话、**不**发飞书审核通知（避免误发到无关真实 Issue），
-    不阻断置位本身。
+
+    Issue #3593：入口三形态统一收敛到「真实订阅票据」——
+    - 伪 id 带场景：按场景精确匹配；
+    - 伪 id 省略场景 / 纯数字 PR 号：取该 PR 最新订阅票据（确定性）；
+    - body.scene_id 可显式消歧。
+    归属上仅允许 PR 订阅任务写「自己那张 PR」，真实 Issue 任务永不进入本分支；
+    无法承载时返回 404 降级体（reason/pr_ticket_ids/fallback + 官方指引）。
+    PR-only 场景**不**写任务会话、**不**发飞书审核通知（避免误发到无关真实 Issue）。
     """
     from src.api.issues_center import (ensure_pr_subscription_card,
                                        _set_issue_pending_review_with_prior)
@@ -3155,37 +3279,64 @@ def _set_pr_pseudo_pending_review(pr_info: dict, body: TaskPendingReviewBody, us
             "code": 403, "error_code": "review_scope_denied",
             "message": "会话 token 缺少 review:decide 动作 scope"})
     if not _pr_subscription_event_exists(_repo, pr_info["pr_number"]):
-        # Issue #6197 Spec 方案 2：无法唯一映射 → 结构化错误必须带替代入口，
-        # 不再是调用方无从处置的无说明 404。
-        raise HTTPException(status_code=404, detail={
-            "code": 404, "reason": "pr_subscription_not_found",
-            "message": f"PR 订阅任务不存在（{pr_info['ref']}），无法映射到审核点载体",
-            "hint": "核对 PR 号与订阅场景；若该 PR 确无订阅任务，改用 PR 评论承载审核结论："
-                    "grape git-repo pulls comments create --number <pr_num> "
-                    "--json '{\"body\":\"...\"}'"})
+        # Issue #6197 Spec 方案 2 × Issue #3593 并集口径：#6197 的存在性判定仍在最前
+        # （防伪 id 造卡），但 404 响应体统一为 #3593 降级契约（reason=pr_ticket_not_found
+        # + pr_ticket_ids + fallback + 官方降级指引），并保留 #6197 的可执行替代入口 hint
+        # —— 两侧语义并存（判定归属 #6197，响应体归属 #3593），调用方契约单点化。
+        _exc = _pr_ticket_not_found(int(pr_info["pr_number"]),
+                                    pr_info.get("scene_id") or "",
+                                    _pr_subscription_tickets(_repo, int(pr_info["pr_number"])))
+        _exc.detail["hint"] = (
+            "PR 订阅任务不存在（pr_subscription_not_found，无法映射到审核点载体）；"
+            "核对 PR 号与订阅场景，若该 PR 确无订阅任务，改用 PR 评论承载审核结论："
+            "grape git-repo pulls comments create --number <pr_num> "
+            "--json '{\"body\":\"...\"}'")
+        raise _exc
+    _pr_number = int(pr_info["pr_number"])
+    # Issue #3593：body.pr_number（API-only）与路径数字必须一致，不静默改写目标。
+    _explicit_pr = int(getattr(body, "pr_number", 0) or 0)
+    if _explicit_pr and _explicit_pr != _pr_number:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": "body.pr_number 与路径 issue_id 不一致（PR 维度请传同一 PR 号）",
+        })
+    _require_pr_review_scope(_pr_number, user)
+    _scene = (getattr(body, "scene_id", "") or "").strip() or pr_info["scene_id"]
+    _tickets = _pr_subscription_tickets(_repo, _pr_number)
+    if _scene:
+        _ticket = next((t for t in _tickets if t["ticket_id"] == f"#pr_{_pr_number}_{_scene}"), None)
+    else:
+        _ticket = _tickets[0] if _tickets else None
+    if not _ticket:
+        raise _pr_ticket_not_found(_pr_number, _scene, _tickets)
+    _scene = _ticket.get("scene_id") or _scene
+    _ticket_id = _ticket["ticket_id"]
+    _key = _ticket_id.lstrip("#")
     _card = ensure_pr_subscription_card(
-        _repo, pr_info["issue_number"], scene_id=pr_info["scene_id"],
-        title=_pr_subscription_title(_repo, pr_info["pr_number"]))
+        _repo, _key, scene_id=_scene, title=_pr_subscription_title(_repo, _pr_number))
     if not _card:
         raise HTTPException(status_code=500, detail={
             "code": 500, "message": "PR 订阅审核点载体不可用"})
     _refs = (body.references or "").strip()
     _points = (body.review_points or "").strip()
     prior_status, status_after, _changed = _set_issue_pending_review_with_prior(
-        _repo, pr_info["issue_number"], _points, _refs)
+        _repo, _key, _points, _refs)
     # 与数字链路同样按内部主键回读落库真值（单源：issue.status + issue.stage）。
     _pair = _issue_stage_status_by_id(_card.get("id"))
     _status = _pair[1] if _pair is not None else (status_after or prior_status)
     _stage = _pair[0] if _pair is not None else (_card.get("stage") or "")
-    return {"ok": True, "issue_id": _card.get("id"), "prior_status": prior_status,
+    return {"ok": True, "issue_id": _card.get("id"), "ticket_id": _ticket_id,
+            "pr_number": _pr_number, "scene_id": _scene,
+            "prior_status": prior_status,
             "status": _status, "review_status": derive_review_status(_stage, _status),
-            "changed": _changed, "idempotent": not _changed}
+            "changed": _changed, "idempotent": not _changed,
+            "carrier": "issue_card", "resolved_as": resolved_as}
 
 
 @router.post("/{issue_id}/pending-review", operation_id="issues_pending-review",
              summary="Agent declares issue pending_review (阶段审核点)",
 
-             description="任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063）：已在位且 review_points/references 未变时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；审核点**内容变更**时 changed:true 并刷新快照。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。")
+             description="任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063）：已在位且 review_points/references 未变时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；审核点**内容变更**时 changed:true 并刷新快照。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。Issue #3593：PR 维度仅对 PR 订阅任务 token 启用（归属同一 PR）——可用 PR 票据 id，或用纯数字 `$PR_NUMBER`（CLI 0.3.4 只收纯数字，回执 resolved_as=pr_number），或用 body.pr_number 显式声明（须与路径数字一致，否则 400）；body.scene_id 可消歧多场景。跨 PR / 真实 Issue 任务使用 PR 维度 → 403；无法承载 → 404 降级体 detail{reason,pr_ticket_ids,fallback} + 官方降级指引（PR 评论记录 + references）。")
 async def issue_pending_review(issue_id: str, body: TaskPendingReviewBody,
                                _issue_id_check: None = Depends(_require_numeric_issue_id),
                                user: dict = Depends(get_current_user_or_api_key)):
@@ -3210,7 +3361,29 @@ async def issue_pending_review(issue_id: str, body: TaskPendingReviewBody,
     _pr_info = _parse_pr_pseudo_issue_id(issue_id)
     if _pr_info is not None:
         return _set_pr_pseudo_pending_review(_pr_info, body, user)
-    it = _session_devops_issue(int(issue_id), user)
+    _num = int(issue_id)
+    # Issue #3593：PR 维度纯数字入口——
+    # ① body.pr_number（API-only，非 CLI 可显式声明）；与路径数字不一致 → 400。
+    # ② PR 订阅任务传自己的 $PR_NUMBER（CLI 0.3.4 只收纯数字）。
+    # 真实 Issue 任务（会话任务 issue_id 非 pr_ 伪票据）永不进入 PR 维度。
+    _explicit_pr = int(body.pr_number or 0)
+    if _explicit_pr:
+        if _explicit_pr != _num:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": "body.pr_number 与路径 issue_id 不一致（PR 维度请传同一 PR 号）",
+            })
+        return _set_pr_pseudo_pending_review(
+            {"pr_number": _explicit_pr, "scene_id": "",
+             "issue_number": f"pr_{_explicit_pr}", "ref": f"#pr_{_explicit_pr}"},
+            body, user, resolved_as="pr_number")
+    _session_pr = _session_pr_ticket(user)
+    if _session_pr and _session_pr[0] == _num:
+        return _set_pr_pseudo_pending_review(
+            {"pr_number": _num, "scene_id": _session_pr[1],
+             "issue_number": f"pr_{_num}", "ref": f"#pr_{_num}"},
+            body, user, resolved_as="pr_number")
+    it = _session_devops_issue(_num, user)
 
     # Issue #4103：统一在同一事务内实读 prior_status，不再用 it["status"] 旧读做终态
     # 早返回；completed/cancelled 不在可覆盖源状态集合内，函数会写前/写后实读且零写入。
@@ -4546,6 +4719,16 @@ def get_issue_detail(owner: str, repo: str, number: str,
     _resolved = _resolve_issue_presence(
         owner, repo, repo_keys, number, user,
         stage_map=stage_map, status_map=status_map, group_map=group_map, backfill=True)
+    # Issue #6336（reland #3561）：建单降级为「平台先落库 + 预分配 issue_number」时，
+    # 预分配号尚未落 issue 台账，detail 从 issue_external_sync 补挂行透出状态。
+    _external_sync = None
+    for _rk in repo_keys or []:
+        try:
+            _external_sync = _get_external_sync_status(_rk, num)
+        except Exception:
+            _external_sync = None
+        if _external_sync is not None:
+            break
     if _resolved["vcs"] is not None:
         # Issue #672：本地聚合 miss 时按 number+owner/repo 走 git-repo 通道兜底，
         # 消除 issues detail 与 git-repo issues get 同编号 404/正常分裂（eduSwarm 实测）。
@@ -4618,8 +4801,37 @@ def get_issue_detail(owner: str, repo: str, number: str,
         # ——0 条事件与「读失败」可区分（docs 11-issues.md 契约同源）。
         if _fb_read_error:
             _fb_out["events_read_error"] = True
+        if _external_sync is not None:
+            _fb_out["external_sync"] = _external_sync
         return _fb_out
     if _resolved["state"] != "exists":
+        # Issue #6336：预分配号尚在异步补挂中（未落 issue 台账）→ 透出 pending 详情，
+        # 让「预分配号立即可查」与「最终一致迁移卡键」语义闭合。
+        if _external_sync is not None and _external_sync.get("status") != "synced":
+            return {
+                "number": num,
+                "issue_id": None,
+                "id": None,
+                "issue_number": num,
+                "title": "",
+                "stage": "created",
+                "task_status": "pending",
+                "status": "pending",
+                "owner_agent": "",
+                "scene_id": "",
+                "assignee": "",
+                "creator": "",
+                "is_subtask_mode": 0,
+                "parent_issue_id": "",
+                "events_count": 0,
+                "attachments_count": 0,
+                "latest_event": None,
+                "events": [],
+                "pipeline": {},
+                "source": "external_sync",
+                "external_sync": _external_sync,
+                "review_point": {"status": "", "references": ""},
+            }
         # Issue #667：三表未命中 → VCS 兜底核实并自动补建内部行（存在）/
         # 语义区分 404（不存在 vs 内部缺行且无法核实）
         raise _detail_404("issue_not_found" if _resolved["state"] == "missing" else "internal_sync_missing", number)
@@ -4721,6 +4933,9 @@ def get_issue_detail(owner: str, repo: str, number: str,
         log.warning(f"issue detail observability attach failed: {_obs_e}")
     _out = {**base, "state": _state, "labels": _labels,
             "events": events, "pipeline": pipeline}
+    # Issue #6336：补挂行在场时 detail 透出 external_sync（synced 亦透出，便于对账）。
+    if _external_sync is not None:
+        _out["external_sync"] = _external_sync
     # Issue #5378：顶层读数域/时点（live 域 + pipeline 参与域/mismatch 同步透出）。
     _attach_detail_readout(_out, pipeline, events[-1] if events else None)
     if _group_read_failed(group_map):

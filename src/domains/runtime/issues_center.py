@@ -205,6 +205,13 @@ class TaskAwaitingInputBody(BaseModel):
 class TaskPendingReviewBody(BaseModel):
     review_points: str = ""
     references: str = ""
+    # Issue #3593：PR 订阅场景可选场景 id（API-only；多个场景订阅同一 PR 时消歧）；
+    # 真实 Issue 路径忽略本字段，缺省取该 PR 最新订阅票据。
+    scene_id: str = ""
+    # Issue #3593（QA 复审）：显式 PR 标识（API-only）——非 CLI 调用可用专用字段声明
+    # PR 维度，无需依赖纯数字 issue_id 的「PR 号 vs 真实卡片主键」歧义；仍要求与路径
+    # 数字一致，且会话任务属于同一 PR。
+    pr_number: int = 0
 
 class TaskCloseBody(BaseModel):
     repo_key: str = ""
@@ -4791,6 +4798,404 @@ def _schedule_post_create_dedup_recheck_thread(api_token: str, provider: str, ow
                     f"(repo={owner}/{rname}): {_e}")
 
 
+# ===== Issue #6336（reland #3561）：建单平台先落库 + 预分配 issue_number + 外部异步补挂 =====
+# 请求周期只做本地可完成的工作（本地查重/场景预校验/预分配号/落 issue_external_sync 行），
+# 权威建单与卡键迁移由后台 worker 按状态机 pending→syncing→synced/failed 推进。
+# 补挂失败不阻断建单：状态披露 + 15/30/60s 指数退避（上限 1h）+ retry_failed_issue_sync 补偿。
+_ISSUE_EXTERNAL_SYNC_TABLE = "issue_external_sync"
+_ISSUE_EXTERNAL_SYNC_TASKS: set = set()
+_issue_external_sync_table_ready = False
+
+
+def _external_sync_enabled() -> bool:
+    """异步补挂开关（默认开启）。``ISSUE_EXTERNAL_SYNC=0`` 回到旧同步链。"""
+    return str(os.environ.get("ISSUE_EXTERNAL_SYNC", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _external_sync_autorun() -> bool:
+    """是否允许后台自动起巡检（测试默认不自起，由用例显式调 tick）。"""
+    if os.environ.get("ISSUE_EXTERNAL_SYNC_AUTORUN") is not None:
+        return str(os.environ.get("ISSUE_EXTERNAL_SYNC_AUTORUN")).strip().lower() not in (
+            "0", "false", "off", "no")
+    return not os.environ.get("PYTEST_CURRENT_TEST")
+
+
+def _ensure_external_sync_table() -> None:
+    """幂等建表（迁移已登记；此处兜底直连，保证降级建单首次即可落行）。"""
+    global _issue_external_sync_table_ready
+    if _issue_external_sync_table_ready:
+        return
+    from src.domains.runtime.migrations.issue_external_sync import (
+        ensure_issue_external_sync_table,
+    )
+    ensure_issue_external_sync_table()
+    _issue_external_sync_table_ready = True
+
+
+def _external_sync_backoff_sec(attempts: int) -> float:
+    """补挂失败退避：15/30/60s 起，逐次翻倍，上限 1h。"""
+    _override = os.environ.get("ISSUE_EXTERNAL_SYNC_BACKOFF_SEC")
+    if _override is not None:
+        try:
+            return max(0.0, float(_override))
+        except (TypeError, ValueError):
+            pass
+    _a = max(1, int(attempts or 1))
+    return float(min(3600, 15 * (2 ** (_a - 1))))
+
+
+def _external_sync_now() -> float:
+    import time as _t
+    return _t.time()
+
+
+def _external_sync_stamp(now: float | None = None) -> str:
+    from datetime import datetime as _dt, timezone as _tz
+    _now = _external_sync_now() if now is None else now
+    return _dt.fromtimestamp(_now, _tz.utc).isoformat()
+
+
+def _allocate_preassigned_issue_number(repo_key: str) -> int:
+    """本地预分配 issue_number：取 issue 台账与本表已预分配号的最大值 +1。"""
+    _ensure_external_sync_table()
+    with db_lock:
+        c = _rt_db.cursor()
+        _max = 0
+        try:
+            c.execute("SELECT issue_number FROM issue WHERE repo_key=?", (repo_key,))
+            while True:
+                _row = c.fetchone()
+                if not _row:
+                    break
+                try:
+                    _max = max(_max, int(str(_row[0]).lstrip("#")))
+                except (TypeError, ValueError):
+                    continue
+        except Exception:  # pragma: no cover - 台账不可用按预分配表兜底
+            pass
+        try:
+            c.execute(
+                f"SELECT MAX(preassigned_number) FROM {_ISSUE_EXTERNAL_SYNC_TABLE} "
+                "WHERE repo_key=?", (repo_key,))
+            _r = c.fetchone()
+            if _r and _r[0]:
+                _max = max(_max, int(_r[0]))
+        except Exception:  # pragma: no cover
+            pass
+    return _max + 1
+
+
+def _insert_external_sync_row(*, repo_key: str, owner: str, repo: str, provider: str,
+                              preassigned_number: int, title: str, body_text: str,
+                              assignee: str, creator: str, scene_id: str,
+                              scene_name: str) -> str:
+    """落 pending 补挂行，返回补挂 id（请求周期唯一本地副作用）。"""
+    _ensure_external_sync_table()
+    import uuid as _uuid
+    _id = f"iesy_{_uuid.uuid4().hex[:20]}"
+    _now = _external_sync_now()
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute(
+            f"INSERT INTO {_ISSUE_EXTERNAL_SYNC_TABLE} "
+            "(id, repo_key, owner, repo, provider, preassigned_number, issue_number, "
+            " title, body, assignee, creator, scene_id, scene_name, status, attempts, "
+            " next_retry_at, last_error, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'',?,?)",
+            (_id, repo_key, owner, repo, provider, preassigned_number, "",
+             title, body_text, assignee, creator, scene_id, scene_name,
+             _external_sync_stamp(_now), _external_sync_stamp(_now)),
+        )
+        _rt_db.commit()
+    return _id
+
+
+def _claim_external_sync_rows(limit: int = 10, now: float | None = None) -> list[dict]:
+    """原子认领到期补挂行（pending/failed 且 next_retry_at 已到）→ syncing。"""
+    _ensure_external_sync_table()
+    _now = _external_sync_now() if now is None else now
+    _claimed: list[dict] = []
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute(
+            f"SELECT * FROM {_ISSUE_EXTERNAL_SYNC_TABLE} "
+            "WHERE status IN ('pending','failed') AND next_retry_at<=? "
+            "ORDER BY created_at ASC, id ASC LIMIT ?", (_now, int(limit)))
+        _cols = [d[0] for d in (c.description or [])]
+        _rows = []
+        while True:
+            _r = c.fetchone()
+            if not _r:
+                break
+            _rows.append(_r)
+        for _r in _rows:
+            _row = dict(zip(_cols, _r))
+            c.execute(
+                f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='syncing', updated_at=? "
+                "WHERE id=? AND status IN ('pending','failed')",
+                (_external_sync_stamp(_now), _row["id"]))
+            if c.rowcount:
+                _row["status"] = "syncing"
+                _claimed.append(_row)
+        _rt_db.commit()
+    return _claimed
+
+
+def _fail_external_sync_row(row: dict, last_error: str, now: float | None = None) -> None:
+    """补挂失败：status=failed + attempts+1 + 指数退避 next_retry_at（不阻断建单）。"""
+    _now = _external_sync_now() if now is None else now
+    _attempts = int(row.get("attempts") or 0) + 1
+    _next = _now + _external_sync_backoff_sec(_attempts)
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute(
+            f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='failed', attempts=?, "
+            "next_retry_at=?, last_error=?, updated_at=? WHERE id=?",
+            (_attempts, _next, str(last_error)[:500], _external_sync_stamp(_now),
+             row["id"]))
+        _rt_db.commit()
+    log.warning(f"issue_external_sync: row {row['id']} failed (attempts={_attempts}, "
+                f"retry_in={int(_next - _now)}s): {str(last_error)[:160]}")
+
+
+def _resolve_external_sync_token(repo_key: str) -> str:
+    """后台补挂取凭据（不落库、不落日志；token 不入 issue_external_sync 行）。"""
+    try:
+        from src.domains.mgmt.auth.credential_resolver import resolve_credential_detailed
+        _cred = resolve_credential_detailed(repo_key, probe=False)
+        if _cred and _cred.ok and _cred.token:
+            return _cred.token
+    except Exception as _e:  # pragma: no cover - 凭据解析失败走降级
+        log.debug(f"issue_external_sync: credential resolve failed: {_e}")
+    return ""
+
+
+def _finish_external_sync_row(row: dict, actual_number, now: float | None = None) -> None:
+    """补挂成功：迁移卡键（preassigned→actual）+ 建档 + 场景/流水线收尾。"""
+    from src.domains.runtime.vcs.api_client import _native_issue_number as _nnum
+    _actual = _nnum(actual_number)
+    _now = _external_sync_now() if now is None else now
+    _repo_key = row["repo_key"]
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute(
+            f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='synced', issue_number=?, "
+            "attempts=attempts+1, last_error='', updated_at=? WHERE id=?",
+            (str(_actual), _external_sync_stamp(_now), row["id"]))
+        _rt_db.commit()
+    # 本地卡键迁移：新建单号建档（幂等）
+    try:
+        ensure_issue_task(
+            _repo_key, _actual, row.get("title") or "", row.get("body") or "",
+            assignee=row.get("assignee") or "",
+            creator=row.get("creator") or "")
+    except Exception as _e:
+        log.warning(f"issue_external_sync: ensure_issue_task failed #{_actual}: {_e}")
+    try:
+        from src.domains.runtime.vcs.api_client import remember_open_issue_title
+        remember_open_issue_title(
+            row.get("provider") or "gitcode", row.get("owner") or "",
+            row.get("repo") or "", row.get("title") or "", _actual)
+    except Exception:
+        pass
+    _scene = (row.get("scene_id") or "").strip()
+    if _scene:
+        try:
+            from src.api.session_store import set_issue_scene
+            set_issue_scene(_repo_key, f"#{_actual}", _scene)
+        except Exception as _e:
+            log.warning(f"issue_external_sync: set_issue_scene failed #{_actual}: {_e}")
+    try:
+        from src.api.session_store import set_issue_stage
+        set_issue_stage(_repo_key, f"#{_actual}", "vod", "vod",
+                        assignee=row.get("assignee") or "")
+    except Exception as _e:
+        log.debug(f"issue_external_sync: set_issue_stage failed #{_actual}: {_e}")
+    # 流水线触发（best-effort，失败不阻断补挂成功）
+    try:
+        import json as _json
+        _assign = row.get("creator") or ""
+        _payload, _headers = _internal_issue_trigger_contract(
+            row.get("provider") or "gitcode", row.get("owner") or "",
+            row.get("repo") or "", _actual, row.get("title") or "", _assign)
+        _payload["_grape_internal_trigger"] = True
+        from src.domains.runtime.pipeline.event_pipeline import run_pipeline
+        run_pipeline(_json.dumps(_payload).encode(), _headers,
+                     account=_repo_key, repo_key_override=_repo_key)
+    except Exception as _e:
+        log.warning(f"issue_external_sync: pipeline trigger failed #{_actual}: {_e}")
+    log.info(f"issue_external_sync: synced #{row.get('preassigned_number')} -> #{_actual} "
+             f"repo={_repo_key}")
+
+
+def _sync_external_sync_row(row: dict) -> None:
+    """单行补挂：权威查重 → 成员预校验 → 建单 → 卡键迁移/finalize。"""
+    _provider = row.get("provider") or "gitcode"
+    _owner = row.get("owner") or ""
+    _repo = row.get("repo") or ""
+    _title = row.get("title") or ""
+    _token = _resolve_external_sync_token(row["repo_key"])
+    if not _token:
+        _fail_external_sync_row(row, "credential_missing")
+        return
+    _assignee = row.get("assignee") or ""
+    if _assignee and _provider != "github":
+        try:
+            _state = _gitcode_assignee_member_check(_token, _owner, _repo, _assignee)
+            if _state == "not_member":
+                log.warning(f"issue_external_sync: assignee {_assignee} not member, "
+                            f"drop assignee on #{row.get('preassigned_number')}")
+                _assignee = ""
+        except Exception as _e:
+            log.debug(f"issue_external_sync: member precheck failed: {_e}")
+    try:
+        _existing = _find_open_issue_by_title(
+            _token, _owner, _repo, _title, provider=_provider)
+    except Exception as _e:
+        _fail_external_sync_row(row, f"dedup_failed: {str(_e)[:200]}")
+        return
+    try:
+        if _existing is not None:
+            _actual = _existing
+        else:
+            _resp = _create_issue_unified(
+                _token, _provider, _owner, _repo, _title,
+                row.get("body") or "", assignee=_assignee)
+            if not isinstance(_resp, dict):
+                raise RuntimeError(f"create returned non-dict: {str(_resp)[:200]}")
+            _actual = _resp.get("number") or _resp.get("iid") or _resp.get("id")
+            if _actual in (None, ""):
+                raise RuntimeError(f"create returned no issue number: {str(_resp)[:200]}")
+    except Exception as _e:
+        _fail_external_sync_row(row, f"create_failed: {str(_e)[:200]}")
+        return
+    _finish_external_sync_row(row, _actual)
+
+
+def run_external_sync_tick(limit: int = 10, now: float | None = None) -> int:
+    """巡检一轮：认领到期行并逐行补挂，返回本轮处理行数（2s 巡检 worker 的核心）。"""
+    _rows = _claim_external_sync_rows(limit=limit, now=now)
+    for _r in _rows:
+        try:
+            _sync_external_sync_row(_r)
+        except Exception as _e:  # pragma: no cover - 单行异常不拖垮整轮
+            log.warning(f"issue_external_sync: tick row {_r.get('id')} crashed: {_e}")
+            try:
+                _fail_external_sync_row(_r, f"tick_crashed: {str(_e)[:200]}")
+            except Exception:
+                pass
+    return len(_rows)
+
+
+def retry_failed_issue_sync(now: float | None = None) -> int:
+    """补偿重挂：把 failed 行立即置为到期，返回置位行数。"""
+    _ensure_external_sync_table()
+    _now = _external_sync_now() if now is None else now
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute(
+            f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='pending', next_retry_at=0, "
+            "updated_at=? WHERE status='failed'", (_external_sync_stamp(_now),))
+        _n = c.rowcount or 0
+        _rt_db.commit()
+    return int(_n)
+
+
+def _schedule_external_sync_tick(delay: float = 2.0) -> None:
+    """调度一次后台巡检（2s 巡检；测试默认不自起，由用例显式调 tick）。"""
+    if not _external_sync_autorun():
+        return
+    try:
+        async def _run_tick():
+            await asyncio.sleep(max(0.0, float(delay)))
+            await asyncio.to_thread(run_external_sync_tick)
+        _t = asyncio.ensure_future(_run_tick())
+        _ISSUE_EXTERNAL_SYNC_TASKS.add(_t)
+        _t.add_done_callback(_ISSUE_EXTERNAL_SYNC_TASKS.discard)
+    except Exception as _e:  # pragma: no cover - 调度兜底
+        log.warning(f"issue_external_sync: schedule tick failed: {_e}")
+
+
+def get_external_sync_status(repo_key: str, issue_number) -> dict | None:
+    """读补挂状态（issues detail 透出用）：按预分配号或实际号命中最新一行。"""
+    try:
+        _ensure_external_sync_table()
+        _num = str(issue_number).lstrip("#").strip()
+        if not _num:
+            return None
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                f"SELECT status, preassigned_number, issue_number, attempts, "
+                f"next_retry_at, last_error, created_at, updated_at "
+                f"FROM {_ISSUE_EXTERNAL_SYNC_TABLE} "
+                "WHERE repo_key=? AND (preassigned_number=? OR issue_number=?) "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (repo_key, _num, _num))
+            _r = c.fetchone()
+        if not _r:
+            return None
+        return {
+            "status": _r[0],
+            "preassigned_number": _r[1],
+            "issue_number": _r[2] or None,
+            "attempts": int(_r[3] or 0),
+            "next_retry_at": _r[4],
+            "last_error": _r[5] or "",
+            "created_at": _r[6] or "",
+            "updated_at": _r[7] or "",
+        }
+    except Exception as _e:  # pragma: no cover - 读侧失败不阻断 detail
+        log.debug(f"issue_external_sync: status read failed: {_e}")
+        return None
+
+
+def _begin_external_sync_degrade(*, repo_key: str, provider: str, owner: str,
+                                 repo: str, title: str, body_text: str,
+                                 assignee: str, creator: str, scene_id: str,
+                                 scene_name: str, idempotency_key: str,
+                                 trace_id: str, preassigned_number: int | None = None,
+                                 credential_identity: str = "",
+                                 identity_fallback: bool = False,
+                                 trigger_pipeline: bool = True) -> dict:
+    """请求周期降级：预分配号 + 落 pending 行 + 调度后台补挂，立即返回。"""
+    _pre = preassigned_number or _allocate_preassigned_issue_number(repo_key)
+    _sync_id = _insert_external_sync_row(
+        repo_key=repo_key, owner=owner, repo=repo, provider=provider,
+        preassigned_number=_pre, title=title, body_text=body_text,
+        assignee=assignee, creator=creator, scene_id=scene_id, scene_name=scene_name)
+    _schedule_external_sync_tick(2.0)
+    return {
+        "ok": True,
+        "issue_id": _pre,
+        "task_id": _pre,
+        "issue_number": _pre,
+        "created": True,
+        "assignee": assignee,
+        "is_subtask_mode": 0,
+        "scene_id": scene_id,
+        "scene_name": scene_name,
+        "scene_name_source": "external_sync_pending" if scene_name else "",
+        "credential_identity": credential_identity or "service",
+        "identity_fallback": bool(identity_fallback),
+        "trigger_pipeline": bool(trigger_pipeline),
+        "idempotency_key": idempotency_key,
+        "external_sync": {
+            "status": "pending",
+            "sync_id": _sync_id,
+            "preassigned_number": _pre,
+            "issue_number": None,
+            "attempts": 0,
+            "next_retry_at": 0,
+            "last_error": "",
+        },
+        "message": ("任务已创建（平台已落库，issue_number 为预分配号；"
+                    "GitCode Issue 异步补挂中，补挂失败不阻断建单）"),
+        "trace_id": trace_id,
+    }
+
+
 def _gitcode_assignee_member_check(api_token: str, owner: str, repo: str, username: str) -> str:
     """Issue #649: 校验 assignee 是否为 GitCode 仓库成员（GET /collaborators/{u}/permission）。
 
@@ -5889,6 +6294,21 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                 log.info(f"create_task: upstream timeout but issue #{_reconciled_num} exists "
                          f"(reconciled) repo={repo_key} title={body.title.strip()[:80]}")
                 return {"number": _reconciled_num, "reconciled": True}
+            if _external_sync_enabled():
+                # Issue #6336（reland #3561）：外部建单超时且对账不到 → 平台先落库，
+                # 返回预分配 issue_number，GitCode Issue 改由后台异步补挂（不阻断建单）。
+                _cred_identity = "service" if _preauth_token else "caller"
+                log.warning(f"create_task: upstream create timeout, degrade to external_sync "
+                            f"(preassigned) repo={repo_key} title={body.title.strip()[:80]}")
+                return _begin_external_sync_degrade(
+                    repo_key=repo_key, provider=_provider, owner=owner, repo=rname,
+                    title=body.title.strip(), body_text=_desc_with_attach,
+                    assignee=assignee, creator=_creator_login,
+                    scene_id=(body.scene_id if body.scene_id != "vod-auto" else ""),
+                    scene_name=str(getattr(body, "scene_name", "") or ""),
+                    idempotency_key=_idempotency_key, trace_id=_trace_id,
+                    credential_identity=_cred_identity, identity_fallback=_fell_back,
+                    trigger_pipeline=bool(getattr(body, "trigger_pipeline", True)))
             raise HTTPException(status_code=504, detail={
                 "code": 504,
                 "error": "upstream_timeout",
@@ -6108,6 +6528,10 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                     "code": 502,
                     "message": f"创建 Issue 失败: {_err_msg[:200]}"
                 })
+        # Issue #6336：外部建单超时降级为「平台先落库 + 预分配号」的响应，直接返回，
+        # 不走后续「响应无 issue number」校验（预分配号不是上游 number）。
+        if isinstance(resp, dict) and resp.get("external_sync"):
+            return resp
         n = None
         if isinstance(resp, dict):
             n = resp.get("number") or resp.get("iid") or resp.get("id")

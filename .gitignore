@@ -16,6 +16,8 @@ __pycache__/
 .grape-task-*.env
 .venv/
 .venv
+# Issue #6285：工作区 `<workspace>/.tmp/<task-key>` 持久性期望令牌目录（交付 diff 排除）
+.tmp/
 data/test_*
 data/backups/
 node_modules/

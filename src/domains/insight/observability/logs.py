@@ -32,6 +32,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.kernel.config import log
+from src.domains.insight.observability.redact_refs import (
+    is_reference_or_placeholder,
+    is_uncertain_reference,
+)
 
 RETENTION_DAYS = 14
 
@@ -46,22 +50,63 @@ _DB_LOG_ENABLED = os.environ.get("OBS_LOG_DB", "1").strip() not in ("0", "false"
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 
 # 只打码"凭据类"，不动 IP/主机名：设备 IP 在设备页本来就对用户可见，打掉反而没法排障
+# Issue #6379：`$TOKEN` / `${TOKEN}` / `$(...)` 等 shell 变量引用与占位符不是真实密钥，
+# 展示时原样保留，否则会把 `Authorization: Bearer $TOKEN` 篡改成 `Bearer ***`；真实
+# 密钥字面量仍打码；字面量与变量混合、无法判定的值保留原文并在行尾加 `<redacted?>`。
 _TOKEN_RES = [
     re.compile(r"\b(grape_|gcw_|rta_|tk_|ghp_|glpat-)[A-Za-z0-9_\-]{6,}"),
-    re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[=:]\s*[\"']?([^\s\"',;]+)"),
-    re.compile(r"://([^:/\s]+):([^@/\s]+)@"),                      # scheme://user:pass@host
-    re.compile(r"(?i)(authorization:\s*(?:bearer|token)\s+)\S+"),
+    re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[=:]\s*[\"']?"
+               r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|[^\s\"',;]+)"),
+    re.compile(r"://([^:/\s]+):(?P<value>[^@/\s]+)@"),             # scheme://user:pass@host
+    re.compile(r"(?i)(authorization:\s*(?:bearer|token)\s+)"
+               r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|\S+)"),
 ]
 
+_UNCERTAIN_MARKER = " <redacted?>"
+
+
+def _mask_keep_reference(pattern, masker, text, uncertain_lines):
+    """命中值若是变量引用/占位符则原样保留；若是混合不确定值则保留并登记行号待标记。"""
+
+    def _repl(m):
+        value = m.groupdict().get("value")
+        if value is not None:
+            if is_reference_or_placeholder(value):
+                return m.group(0)
+            if is_uncertain_reference(value):
+                uncertain_lines.add(text.count("\n", 0, m.start()))
+                return m.group(0)
+        return masker(m)
+
+    return pattern.sub(_repl, text)
+
+
+def _mark_uncertain(text, uncertain_lines):
+    """在含混合不确定值的行尾追加轻量标记（一次，保持幂等）。"""
+    if not uncertain_lines:
+        return text
+    lines = text.split("\n")
+    for idx in sorted(uncertain_lines):
+        if 0 <= idx < len(lines) and _UNCERTAIN_MARKER.strip() not in lines[idx]:
+            lines[idx] = lines[idx].rstrip() + _UNCERTAIN_MARKER
+    return "\n".join(lines)
+
+
 def redact(text: str) -> str:
-    """把凭据类信息打码（幂等）。入库前调用，用户面查询时再兜一层。"""
+    """把凭据类信息打码（幂等）。入库前调用，用户面查询时再兜一层。
+
+    变量引用 / 占位符不是真实密钥，原样保留；真实密钥字面量替换为 `***`；
+    字面量与变量混合、无法判定的值保留原文并在行尾加 `<redacted?>`。
+    """
     if not text:
         return ""
     s = str(text)
+    uncertain_lines = set()
     s = _TOKEN_RES[0].sub(lambda m: m.group(1) + "***", s)
-    s = _TOKEN_RES[1].sub(lambda m: f"{m.group(1)}=***", s)
-    s = _TOKEN_RES[2].sub(lambda m: f"://{m.group(1)}:***@", s)
-    s = _TOKEN_RES[3].sub(lambda m: m.group(1) + "***", s)
+    s = _mask_keep_reference(_TOKEN_RES[1], lambda m: f"{m.group(1)}=***", s, uncertain_lines)
+    s = _mask_keep_reference(_TOKEN_RES[2], lambda m: f"://{m.group(1)}:***@", s, uncertain_lines)
+    s = _mask_keep_reference(_TOKEN_RES[3], lambda m: m.group(1) + "***", s, uncertain_lines)
+    s = _mark_uncertain(s, uncertain_lines)
     return s[:4000]
 
 def _dedup_key(source: str, ts: str, level: str, component: str, task_id: str, msg: str) -> str:

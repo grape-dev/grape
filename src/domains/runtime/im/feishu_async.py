@@ -35,6 +35,12 @@ from src.kernel.owner_db import db_pair
 db, db_lock = db_pair("runtime")
 
 from src.domains.runtime.im.lark_md import to_lark_elements
+# Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
+# ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
+# 导入即装，覆盖本文件全部 websockets.connect 入口（12.x 无该类时静默跳过）。
+from src.domains.runtime.im.ws_connection_lost_guard import install as _install_ws_lost_guard
+
+_install_ws_lost_guard()
 
 FEISHU_BASE = "https://open.feishu.cn/open-apis"
 

@@ -20,7 +20,9 @@ uvicorn>=0.23
 python-multipart>=0.0.9
 aiohttp>=3.9
 requests>=2.31
-websockets>=12.0
+# Issue #6203: same bound as requirements.txt / pyproject.toml (websockets 15.x
+# proxy-handshake abort path breaks ClientConnection.connection_lost).
+websockets>=12.0,<15
 pymysql>=1.1
 DBUtils>=3.0
 lark-oapi>=1.0

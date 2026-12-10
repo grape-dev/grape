@@ -111,6 +111,19 @@ SEED_RULES: List[Dict[str, Any]] = [
         "description": "近 5 分钟有任务因云沙箱容量不足排队 >900s（只告警不判死，任务留在池中）；"
                        "持续出现说明 provider 容量缺口或泄漏沙箱，需扩容排查",
     },
+    # Issue #6274 问题 3：coding 同段在途 PR 阻塞告警——同仓库存在「opened 且超过
+    # GRAPE_SERIAL_PR_BLOCK_HOURS（默认 4h）未合入/未关闭」的 PR 即告警。值 = 阻塞 PR 数；
+    # 开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 后超时不再计阻塞（指标归 0 → 自动 resolved）。
+    # 维度 = 仓库；去重/静默走既有 obs_alert_events 生命周期。排查日志关键字
+    # "serial_pr_blocked:"（含 repo / pr 列表 / oldest_age_hours）。
+    {
+        "name": "serial_pr_blocked", "kind": "metric", "level": "user",
+        "metric": "serial_pr_blocked",
+        "comparator": "gt", "threshold": 0, "window_sec": 1800, "for_sec": 1800,
+        "severity": "warning", "seed_source": "GrapeSerialPRBlocked",
+        "description": "同仓库存在超过阈值（默认 4h）仍未合入/关闭的在途 PR，后序 issue 被串行阻塞；"
+                       "可开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 超时解除串行",
+    },
     {
         "name": "task_queue_backlog", "kind": "metric", "level": "user", "metric": "task_queued",
         "comparator": "gt", "threshold": 10, "window_sec": 600, "for_sec": 600,
@@ -341,6 +354,20 @@ def _event_source(rule: Dict[str, Any]) -> str:
     if (rule.get("kind") or "metric") == "gap":
         return "gap"
     return "mutation" if str(rule.get("metric") or "").endswith("_mutation") else "monitor"
+
+
+def _serial_pr_detail_text(repo_m: Dict[str, Dict], repo_key: str) -> str:
+    """Issue #6274：serial_pr_blocked 告警明细（issue 号 / PR 号 / 原因 / 时长）。"""
+    items = (repo_m.get(repo_key) or {}).get("_serial_pr_detail") or []
+    if not items:
+        return ""
+    parts = []
+    for it in items[:10]:
+        parts.append(
+            f"issue={it.get('issue_id') or '?'} pr={it.get('pr_number') or '-'} "
+            f"reason={it.get('reason') or '?'} age={it.get('age_hours') or 0}h")
+    more = f" 等 {len(items)} 条" if len(items) > 10 else ""
+    return "阻塞明细: " + "; ".join(parts) + more
 
 
 # ---------------------------------------------------------------- 工具
@@ -679,6 +706,36 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                     m["_mut1_bad"] += float(n1 or 0)
     except Exception as e:
         log.warning(f"obs repo metrics failed: {e}")
+    # Issue #6274 问题 3：coding 同段在途 PR 阻塞指标。独立于 insight db_lock 段
+    # （读取运行域 events 表走运行域游标），失败只丢本项，不连带其它告警指标。
+    try:
+        _serial_metrics = _rt_alerts.serial_pr_block_metrics()
+        if _serial_metrics is not None:
+            for _rk, _sm in _serial_metrics.items():
+                m = out.setdefault(_rk, {"task_stuck": 0.0, "task_queued": 0.0,
+                                         "_done": 0.0, "_bad": 0.0,
+                                         "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                         "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m["serial_pr_blocked"] = float(_sm.get("serial_pr_blocked") or 0)
+                # Issue #6274：告警明细含 issue 号 / 前序 PR 号 / 阻塞原因 / 时长。
+                m["_serial_pr_detail"] = _sm.get("blocked_items") or []
+                if m["serial_pr_blocked"] > 0:
+                    _items = m["_serial_pr_detail"]
+                    log.info(
+                        f"serial_pr_blocked: repo={_rk} count={int(m['serial_pr_blocked'])} "
+                        f"prs={_sm.get('pr_numbers') or []} "
+                        f"issues={[it.get('issue_id') for it in _items if it.get('issue_id')]} "
+                        f"reasons={sorted({it.get('reason') for it in _items if it.get('reason')})} "
+                        f"oldest_pr={_sm.get('oldest_pr') or 0} "
+                        f"oldest_age_hours={_sm.get('max_age_hours') or 0} "
+                        f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+            # 查询成功：本轮未命中的仓库显式补 0，让已 firing 事件走 resolved 收口
+            # （查询失败返回 None 时不做兜底，避免瞬时故障误 resolved，见 #3750）。
+            for _m in out.values():
+                _m.setdefault("serial_pr_blocked", 0.0)
+                _m.setdefault("_serial_pr_detail", [])
+    except Exception as _e:
+        log.warning(f"obs serial pr block metric skipped: {_e}")
     for m in out.values():
         tot = m["_done"]
         m["task_failure_rate"] = round(m["_bad"] / tot, 4) if tot else 0.0
@@ -1213,6 +1270,8 @@ def evaluate_rules() -> Dict[str, Any]:
                                 "severity": r.get("severity") or "warning", "metric": metric,
                                 "value": float(val), "threshold": thr, "dim_key": dim_key,
                                 "repo_key": repo_key, "metric_name": metric,
+                                "detail": (_serial_pr_detail_text(repo_m, repo_key)
+                                           if metric == "serial_pr_blocked" else ""),
                                 "first_fired_at": now_iso, "silenced_until": "",
                             })
                     else:
@@ -1271,6 +1330,9 @@ def evaluate_rules() -> Dict[str, Any]:
                         open_ev["escalated"] = True
                         open_ev["severity"] = esc["severity"]
                         open_ev["_escalate_channels"] = esc.get("channels") or ""
+                        if metric == "serial_pr_blocked":
+                            open_ev["detail"] = _serial_pr_detail_text(
+                                repo_m, open_ev.get("repo_key") or "")
                         _seen_ids.add(int(open_ev["id"]))
                         new_events.append(open_ev)
                         log.info(f"obs alert escalated: rule={name} dim={open_ev['dim_key']} "
@@ -1286,6 +1348,9 @@ def evaluate_rules() -> Dict[str, Any]:
                     elif _policy.repeat_due(r, open_ev, now):
                         renominate = True
                     if renominate:
+                        if metric == "serial_pr_blocked":
+                            open_ev["detail"] = _serial_pr_detail_text(
+                                repo_m, open_ev.get("repo_key") or "")
                         _seen_ids.add(int(open_ev["id"]))
                         new_events.append(open_ev)
             except Exception as e:
@@ -1600,8 +1665,10 @@ def _event_text(ev: Dict[str, Any], rule: Dict[str, Any]) -> str:
             pass
     sev = _policy.normalize_severity(ev.get("severity"))
     tag = "·升级" if ev.get("escalated") else ""
+    detail = str(ev.get("detail") or "").strip()
     return (f"[Grape 告警{tag}·{sev}] {ev.get('rule_name')} @ {where}\n"
-            f"当前值 {val}（阈值 {ev.get('threshold')}）\n{desc}")
+            f"当前值 {val}（阈值 {ev.get('threshold')}）\n{desc}"
+            + (f"\n{detail}" if detail else ""))
 
 
 def _notify_webhook(rule: Dict[str, Any], event: Dict[str, Any], text: str = "") -> None:

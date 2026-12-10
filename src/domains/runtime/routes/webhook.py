@@ -36,8 +36,10 @@ from src.api.a2a_dispatch import _on_handoff_dispatch, run_a2a_dispatch
 from src.kernel import webhook_metrics as _webhook_metrics  # Issue #3906：投递/拒绝指标
 from src.api.pipeline_constants import (
     DISPATCHABLE_AGENTS,
+    HANDOFF_FALLBACK_FIELD,
     HANDOFF_RESULT_FAILED,
     HANDOFF_RESULT_OK,
+    HANDOFF_RESULT_PENDING_REVIEW,
     HANDOFF_RESULT_REJECTED,
     QA_INFRA_ERROR_RETRY_REASON,
     QA_VERDICT_INFRA_ERROR,
@@ -1548,6 +1550,61 @@ def _cross_pipeline_missing_fields_detail(missing: list[str]) -> dict:
                  "target_scene_id 为目标流水线 ID，target_node 为目标场景内起始节点"),
         "example": _CROSS_PIPELINE_HANDOFF_EXAMPLE,
     }
+
+
+def _a2a_issue_has_merged_pr(repo_key: str, issue_number) -> bool:
+    """Issue #6386：目标 Issue 是否存在真实 PR 合入证据。
+
+    只认 events 表 VCS 权威的 ``pull_request_merged`` 事件；读失败按「未合入」
+    处理（fail-closed），避免把人为关闭/提前误关当成已合入回落。
+    """
+    try:
+        from src.domains.runtime.issues_center import _issue_has_merged_pr
+        return bool(_issue_has_merged_pr(repo_key, issue_number))
+    except Exception as exc:  # noqa: BLE001 - 读失败不得把未合入当合入
+        log.debug(f"A2A #6386: merged-PR evidence probe failed "
+                  f"repo={repo_key} issue=#{issue_number}: {exc}")
+        return False
+
+
+def _a2a_closed_issue_pending_review(
+        block_code: str, issue_number, agent: str, pr_number,
+        repository: str, task_status: str, issue_state: str,
+        state_source: str, source_seq: int) -> JSONResponse:
+    """Issue #6386：已合入 PR 且关联 Issue 关闭时的 A2A 派发回落出口。
+
+    直接失败会让下游修复项静默丢失；这里显式回落为 pending_review 留证，响应
+    detail 带证据、顶层 fallback 标明已回落，区分「交办成功」（ok）与「已回落
+    留证」（pending_review）。原因/消息统一为回落语义，不复用拒绝文案。
+    """
+    evidence = {
+        "issue_number": int(issue_number) if str(issue_number).isdigit() else str(issue_number),
+        "pr_number": str(pr_number or ""),
+        "repository": repository,
+        "agent": agent or "",
+        "block_code": block_code,
+        HANDOFF_FALLBACK_FIELD: HANDOFF_RESULT_PENDING_REVIEW,
+    }
+    pending_reason = (
+        f"Issue #{issue_number} 已关闭且关联 PR #{pr_number} 已合入："
+        "A2A 未创建新任务，已回落 pending-review 留证；无需重新打开 Issue，"
+        "可直接在对应 PR 评论继续。")
+    hint = (
+        "目标 PR 已合入且 Issue 已关闭。A2A 未创建新任务，已回落 pending-review "
+        "留证；请确认修复项是否已随 PR 合入，或直接在对应 PR 评论中继续。")
+    return _a2a_skip_response(
+        block_code, agent=agent, source_seq=source_seq,
+        reason=pending_reason, message=pending_reason,
+        error_message=pending_reason,
+        status=HANDOFF_RESULT_PENDING_REVIEW, status_code=200,
+        retryable=False, queue=False,
+        error_code=A2A_ISSUE_CLOSED,
+        hint=hint,
+        handoff_result=HANDOFF_RESULT_PENDING_REVIEW,
+        extra={HANDOFF_FALLBACK_FIELD: HANDOFF_RESULT_PENDING_REVIEW},
+        detail={HANDOFF_RESULT_PENDING_REVIEW: evidence},
+        task_status=task_status, issue_state=issue_state,
+        state_source=state_source)
 
 
 def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = None,
@@ -4745,7 +4802,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             from src.api.a2a_dispatch_idempotency import (
                 check_issue_lifecycle, record_dispatch_block_skip,
                 should_allow_closed_dispatch, closed_issue_alternatives,
-                A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
+                A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY, A2A_ISSUE_CLOSED_REASON,
+                record_pending_review_fallback)
             import asyncio as _aio_closed
             _lifecycle = await _aio_closed.to_thread(
                 check_issue_lifecycle, repo_key, issue_number)
@@ -4922,6 +4980,25 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         "交办入口（见 detail.alternatives 的具体命令）。")
                 else:
                     _block_hint = _a2a_lifecycle_hint(_block_code)
+                # Issue #6386：仅对「已合入 PR」的 issue_closed 回落 pending-review；
+                # issue_closed_prematurely（PR 未合入即误关）保留原拒绝语义，不掩盖
+                # 提前关闭，也不吞掉 reopen 指引。
+                if (_block_code == A2A_ISSUE_CLOSED_REASON
+                        and pr_number
+                        and _a2a_issue_has_merged_pr(repo_key, issue_number)):
+                    _pending_detail = record_pending_review_fallback(
+                        repo_key, issue_number, agent_name, pr_number,
+                        repository, _block_code)
+                    log.info(
+                        f"A2A #6386: closed issue fallback → "
+                        f"{HANDOFF_RESULT_PENDING_REVIEW} "
+                        f"issue=#{issue_number} repository={repository} "
+                        f"agent={agent_name} pr={pr_number} code={_block_code} "
+                        f"detail={_pending_detail}")
+                    return _a2a_stamp_degraded(_a2a_closed_issue_pending_review(
+                        _block_code, issue_number, agent_name, pr_number,
+                        repository, _task_status, _issue_state,
+                        _state_source, _source_seq), _a2a_degraded)
                 if _ignorable and _ignore_code:
                     _block_hint = (
                         "该 Issue 已进入不可恢复终态，自动化调用方可读取 "
