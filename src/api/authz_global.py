@@ -28,7 +28,7 @@ MODES = ("off", "shadow", "enforce")
 EXEMPT_PREFIXES = (
     "/health", "/api/auth/", "/api/authz/", "/api/admin/", "/internal/",
     "/static/", "/assets/", "/docs", "/redoc", "/openapi", "/api/frontend/",
-    "/org-permissions", "/permissions", "/favicon",
+    "/org-permissions", "/favicon",
 )
 
 # 路径段 → 业务资源（与能力目录的 resource 对齐）
