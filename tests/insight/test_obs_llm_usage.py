@@ -411,6 +411,50 @@ def test_opencode_adapter_aggregates_session_and_respects_watermark(tmp_path, mo
     assert sum(g["input"] for g in got2) == 1500
 
 
+def test_opencode_v2_adapter_reads_session_message_and_model_id(tmp_path):
+    """opencode 2.x 写 session_message(type=assistant, data.model.id)，旧 message 表同 id 不重复计入。"""
+    db_path = str(tmp_path / "opencode.db")
+    _tmp_sqlite([
+        "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)",
+        "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER,"
+        " time_created INTEGER, time_updated INTEGER, data TEXT)",
+    ], db_path)
+
+    def _sm(mid, sid, typ, ts, data):
+        return ("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                (mid, sid, typ, ts, ts, ts, json.dumps(data)))
+
+    v2 = {"model": {"id": "glm-5.3", "providerID": "zhipu"},
+          "tokens": {"input": 500, "output": 25, "reasoning": 5,
+                     "cache": {"read": 700, "write": 0}}, "cost": 0.02}
+    conn = sqlite3.connect(db_path)
+    for args in [
+        _sm("s_v2", "ses_new", "assistant", 150, v2),
+        _sm("s_user", "ses_new", "user", 160, {"tokens": {"input": 999}}),
+        _sm("s_old", "ses_new", "assistant", 50, v2),
+    ]:
+        conn.execute(args[0], args[1])
+    # 迁移残留：旧 message 表复制了同一条 2.x 消息（同 id），不应重复计入。
+    conn.execute("INSERT INTO message VALUES (?,?,?,?)",
+                 ("s_v2", "ses_new", 150, json.dumps(
+                     {"modelID": "glm-5.3", "providerID": "zhipu",
+                      "tokens": {"input": 5000, "output": 250}})))
+    conn.commit()
+    conn.close()
+
+    col = uc.UsageCollector("opencode", session_id="ses_new", opencode_db=db_path)
+    col.start()
+    assert col._baseline == {"opencode": 160}
+
+    col._baseline = {"opencode": 100}
+    got = col.finish()
+    assert len(got) == 1
+    assert got[0]["model"] == "glm-5.3" and got[0]["provider"] == "zhipu"
+    assert got[0]["input"] == 500 and got[0]["output"] == 25
+    assert got[0]["reasoning"] == 5 and got[0]["cache_read"] == 700
+    assert got[0]["cost_usd"] == 0.02
+
+
 def test_hermes_adapter_takes_delta_not_sum(tmp_path, monkeypatch):
     """hermes 的 session_model_usage 是累计值：取差值，SUM 会把历史任务重复计入。"""
     db_path = str(tmp_path / "state.db")

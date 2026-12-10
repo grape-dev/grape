@@ -4785,12 +4785,14 @@ async def _report_llm_usage(client, tid: str, collector, done) -> None:
             await asyncio.sleep(1.5)
             usages = collector.finish(session_id=sid or "")
         if not usages:
-            # PR !2367 E2E：hermes_cumulative 三级（账本/直报/camel）全空。
-            # done 事件为空 = 引擎根本没跑（如 session/new 失败）→ 正常缺失；
-            # done 有内容 = 任务实际执行过 → 链路坏了，静默 0 不可接受，必须可见。
-            if _usage_mode_of(collector.engine) == "hermes_cumulative" and done:
-                log.warning(f"llm usage empty after 3 tiers (ledger/fed/camel) "
-                            f"task={tid} engine={collector.engine} — usage chain broken?")
+            # hermes_cumulative 三级（账本/直报/camel）全空；opencode_watermark 等其余
+            # 有账本引擎同样可能因引擎表结构变更而静默读空。done 事件为空 = 引擎根本
+            # 没跑（如 session/new 失败）→ 正常缺失；done 有内容 = 任务实际执行过 →
+            # 链路坏了，静默 0 不可接受，必须可见。
+            mode = _usage_mode_of(collector.engine)
+            if done and mode and mode != "none":
+                log.warning(f"llm usage empty while task ran task={tid} "
+                            f"engine={collector.engine} mode={mode} — usage chain broken?")
             return
         sent = 0
         for u in usages:
