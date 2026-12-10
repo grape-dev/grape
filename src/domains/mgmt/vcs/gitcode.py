@@ -20,6 +20,7 @@ class GitCodeProvider(GenericVcsProvider):
 
     supports_fetch_archive = True
     supports_permission_probe = True
+    supports_assignee_member_check = True
 
     def __init__(self):
         super().__init__(_require_card("gitcode"))
