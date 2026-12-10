@@ -114,11 +114,22 @@ class TestCompleteResultValidity:
                    for e in errs), errs
 
     def test_valid_structured_output_completes(self, _hooks):
-        _complete(json.dumps({"actions": ["x"], "conclusion": "done"}))
+        _complete(json.dumps({"actions": ["x"], "conclusion": "done #6405"}))
         row = _task_row()
         assert row[0] == "completed"
         assert row[1] == 0
         assert row[4] == ""
+
+    def test_structured_output_without_issue_ref_is_blocked(self, _hooks):
+        """Issue #6405：结构化收尾字段存在但编号不匹配 → blocked。"""
+        _complete(json.dumps({"actions": ["x"], "conclusion": "done"}))
+        row = _task_row()
+        assert row[0] == "blocked"
+        assert row[1] != 0
+        assert row[4] == "result_blocked"
+        errs = json.loads(row[3] or "[]")
+        assert any(isinstance(e, dict) and e.get("error_code") == "RESULT_UNRELATED_OUTPUT"
+                   for e in errs), errs
 
     def test_plain_text_result_completes(self, _hooks):
         _complete("需求已收敛并交办下游，结论正常。")

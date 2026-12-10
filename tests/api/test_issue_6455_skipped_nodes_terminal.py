@@ -153,3 +153,27 @@ def test_notice_empty_when_no_skipped():
     """无跳步不发提醒。"""
     assert build_skipped_nodes_notice(
         6455, "coding", [], scene_id="s", seq=928) == ""
+
+
+def test_collect_reads_all_terminal_events_beyond_500_page(_round_repo):
+    """Issue #6455：>500 终态事件分页全量读——第二页的节点不得被截断漏读。
+
+    种 550 条终态事件（500 issue + 50 coding），按 seq DESC 排序第一页全是
+    issue，coding 落在第二页。若分页失效（只读一页），coding 会被漏掉。
+    """
+    from src.domains.runtime.event_store import append_event
+
+    num = "#6455"
+    append_event(REPO, "issue_opened", "opened", issue_id=num, agent_type="vod")
+    # 先种 50 条 coding（seq 较低 → 排序在后面 → 落第二页）
+    for i in range(50):
+        append_event(REPO, "a2a_event", f"coding done {i}", issue_id=num,
+                     agent_type="coding", status="completed")
+    # 再种 500 条 issue（seq 较高 → 排序在前面 → 落第一页）
+    for i in range(500):
+        append_event(REPO, "a2a_event", f"issue done {i}", issue_id=num,
+                     agent_type="issue", status="completed")
+
+    terminal = collect_node_terminal_states(REPO, "6455")
+    assert "issue" in terminal, "第一页 issue 节点应被读取"
+    assert "coding" in terminal, "第二页 coding 节点不得被分页截断漏读"

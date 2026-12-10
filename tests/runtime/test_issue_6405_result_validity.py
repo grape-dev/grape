@@ -72,9 +72,18 @@ class TestAssessResultValidity:
         assert r["code"] == rv.CODE_STRUCTURE_INVALID
 
     def test_structured_output_valid(self):
-        out = {"actions": ["a"], "conclusion": "done", "artifacts": [], "next_step": "done"}
-        r = rv.assess_result_validity("", issue_id="#6405", structured_output=out)
+        out = {"actions": ["a"], "conclusion": "done #6405", "artifacts": [], "next_step": "done"}
+        text = json.dumps(out, ensure_ascii=False)
+        r = rv.assess_result_validity(text, issue_id="#6405", structured_output=out)
         assert r["valid"] is True
+
+    def test_structured_output_without_issue_ref_is_blocked(self):
+        """Issue #6405：结构化收尾字段存在但编号不匹配 → blocked（非静默 completed）。"""
+        out = {"actions": ["a"], "conclusion": "done"}
+        text = json.dumps(out, ensure_ascii=False)
+        r = rv.assess_result_validity(text, issue_id="#6405", structured_output=out)
+        assert r["outcome"] == rv.OUTCOME_BLOCKED
+        assert r["code"] == rv.CODE_UNRELATED_OUTPUT
 
     def test_empty_delivery_for_delivery_role(self):
         r = rv.assess_result_validity("   ", issue_id="#6405", agent_type="coding")
