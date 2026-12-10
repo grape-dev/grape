@@ -244,6 +244,15 @@ jobs:
                             tests/api/test_frontend_cache_version_ratchet.py \
                             tests/api/test_i18n_locale_cache_ratchet.py \
                             tests/api/test_frontend_bundle_source_ratchet.py
+      - name: "Engine dispatch_blocked / claim-chain parity regression (issue #6501)"
+        # Issue #6501 观测面与认领链同尺子：新增后端熔断（backend_status degraded）
+        # 覆盖、engine-status 三个新字段，以及 Dashboard 徽标源级断言。此前只跑在
+        # 本地，CI 无入口——原因码/detail/uid 键被改回都不会红。与 PR 描述「测试」
+        # 段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/api/test_issue_6501_engine_dispatch_block.py \
+                            tests/runtime/test_issue_5208_dispatch_decision.py
+          node tests/js/test_issue_6501_engine_dispatch_badge.js
       - name: "Chat engines degraded contract regression (PR #2865 QA F1)"
         # PR #2865 QA F1：/chat/config 的 engines_degraded/engines_unavailable_reason
         # 契约（正常 False / 真空引擎 False / 查询失败 True+query_failed）此前只在

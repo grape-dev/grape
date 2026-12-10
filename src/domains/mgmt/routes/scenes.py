@@ -699,6 +699,10 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     # 前者是 health_scorer 不可用，后者是健康行查询失败，两者都可能同时发生）
     health_degraded = False
     health_error = ""
+    # Issue #6501：引擎侧统一接活判定（与认领链同尺子），默认不阻断。
+    dispatch_blocked = False
+    dispatch_block_reason = ""
+    dispatch_block_detail = {}
     try:
         # runtime_health_row 走运行域 public 的 any-cursor（三库独立拓扑下
         # mgmt 进程不直连 runtime 库；get_runtime 的 db_registry 通道仅限
@@ -779,7 +783,10 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
              "health_abnormal": health_abnormal, "query_failed": query_failed,
              "health_degraded": health_degraded, "health_error": health_error,
              "reachability": reachability, "reason": reason,
-             "health_reason": health_reason, "node": node_tag}
+             "health_reason": health_reason, "node": node_tag,
+             "dispatch_blocked": dispatch_blocked,
+             "dispatch_block_reason": dispatch_block_reason,
+             "dispatch_block_detail": dispatch_block_detail}
     # Issue #5208：场景编辑页与派发拒绝错误体共用同一判定入口——逐引擎补
     # heartbeat/阈值/失败率/连败/命中规则/未达标差距（只读，不触发现算落表）。
     _dispatch_degraded = False
@@ -798,6 +805,9 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
             "total_tasks": _dec.get("total_tasks"),
             "matched_rules": _dec.get("matched_rules") or [],
             "threshold_source": _dec.get("threshold_source") or "",
+            "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
+            "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
+            "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
         })
         if health_score is None and _dec.get("health_score") is not None:
             entry["health_score"] = int(_dec.get("health_score"))
@@ -838,10 +848,15 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
         entry["dispatch_block_reason"] = (
             entry.get("health_reason") or "health_unavailable")
     else:
-        entry["dispatch_blocked"] = not bool(_eligible)
-        entry["dispatch_block_reason"] = ("" if _eligible
-                                          else (entry.get("reason_code")
-                                                or entry.get("health_reason") or ""))
+        # Issue #6501：dispatch_blocked 以 evaluate_engine_dispatch 的判定为准，
+        # 已含引擎饱和/容量等拒派原因，不能仅用 eligible 反推覆盖。
+        entry["dispatch_blocked"] = not bool(_eligible) or bool(
+            entry.get("dispatch_blocked"))
+        entry["dispatch_block_reason"] = (
+            entry.get("dispatch_block_reason")
+            or ("" if _eligible
+                else (entry.get("reason_code")
+                      or entry.get("health_reason") or "")))
     return entry
 
 

@@ -1896,7 +1896,88 @@ def machine_health_overview(user: dict = Depends(require_no_session_token)):
     scores = get_all_health_scores()
     for s in scores:
         s["engine_name"] = runtime_instance_name(s.get("runtime_id", 0))
+    _attach_dispatch_block(scores)
     return {"engines": scores}
+
+
+def _cache_env_float(name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(name, ""))
+        return v if v >= 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _cache_env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+# machine-health 概览是前端轮询入口，逐引擎判定含 2~3 次只读查询；进程内 TTL
+# 缓存收敛重复查询。健康/接活判定的秒级陈旧可接受，超期自然失效，不额外维护
+# 失效钩子。
+# 数值口径（平台待决策清单 / 五源占位法，非实测最终值，登记见
+# docs/issue-6501/pending-values.md）：
+#   _DISPATCH_BLOCK_CACHE_TTL=5.0 <undecided: 需要前端轮询刷新间隔与可接受
+#     陈旧度、单引擎 dispatch 查询耗时实测来收敛（TTL 内状态陈旧窗口=值本身）>
+#   _DISPATCH_BLOCK_CACHE_MAX=1024 <undecided: 需要单进程活跃 runtime_id
+#     基数峰值测量>
+# 两者保留 env override，测量数据到位后收敛最终值。
+_DISPATCH_BLOCK_CACHE: dict[int, tuple[float, dict]] = {}
+_DISPATCH_BLOCK_CACHE_LOCK = threading.Lock()
+_DISPATCH_BLOCK_CACHE_TTL = _cache_env_float(
+    "MACHINE_HEALTH_DISPATCH_CACHE_TTL", 5.0)
+_DISPATCH_BLOCK_CACHE_MAX = _cache_env_int(
+    "MACHINE_HEALTH_DISPATCH_CACHE_MAX", 1024)
+
+
+def _attach_dispatch_block(rows: list[dict]) -> None:
+    """Issue #6501：machine-health 条目补引擎侧接活判定（与认领链同尺子）。
+
+    只读增补 ``dispatch_blocked`` / ``dispatch_block_reason`` /
+    ``dispatch_block_detail``；读取异常不阻断健康概览，按未阻断降级。
+    该端点是前端轮询入口，逐引擎判定含 2~3 次只读查询，按
+    ``MACHINE_HEALTH_DISPATCH_CACHE_TTL``（秒，默认 5，0 关闭）缓存，
+    避免每次轮询都放大成全引擎查询。
+    """
+    import time as _time
+    try:
+        from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
+    except Exception as _ie:  # noqa: BLE001
+        log.warning(f"machine-health: dispatch decision import failed: {_ie}")
+        return
+    _now = _time.monotonic()
+    for s in rows or []:
+        rid = s.get("runtime_id")
+        if not rid:
+            continue
+        _rid = int(rid)
+        _payload = None
+        if _DISPATCH_BLOCK_CACHE_TTL > 0:
+            with _DISPATCH_BLOCK_CACHE_LOCK:
+                _hit = _DISPATCH_BLOCK_CACHE.get(_rid)
+            if _hit and (_now - _hit[0]) < _DISPATCH_BLOCK_CACHE_TTL:
+                _payload = _hit[1]
+        if _payload is None:
+            try:
+                _dec = evaluate_engine_dispatch(_rid, allow_compute=False)
+            except Exception as _e:  # noqa: BLE001
+                log.warning(f"machine-health: dispatch decision failed runtime={rid}: {_e}")
+                continue
+            _payload = {
+                "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
+                "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
+                "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+            }
+            if _DISPATCH_BLOCK_CACHE_TTL > 0:
+                with _DISPATCH_BLOCK_CACHE_LOCK:
+                    if len(_DISPATCH_BLOCK_CACHE) >= _DISPATCH_BLOCK_CACHE_MAX:
+                        _DISPATCH_BLOCK_CACHE.clear()
+                    _DISPATCH_BLOCK_CACHE[_rid] = (_now, _payload)
+        s.update(_payload)
 
 
 @router.get("/admin/machine-health/{runtime_id}", operation_id="runtime_machine_health_detail", summary="Single runtime health detail", description="Health detail for a single engine. Issue #498: includes health_abnormal/health_reason (unified verdict), failed_tasks_effective (decayed-window failures) and last_failure_at for self-heal observability.")
@@ -1915,6 +1996,7 @@ def machine_health_detail(runtime_id: int, user: dict = Depends(require_no_sessi
     from src.domains.runtime.engine.instances import runtime_instance_name
     data = get_health_score(runtime_id, force_refresh=True)
     data["engine_name"] = runtime_instance_name(runtime_id)
+    _attach_dispatch_block([data])
     return data
 
 
