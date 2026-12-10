@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.1b2",
+    "version": "2.3.1b1",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -41492,7 +41492,7 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.1b2",
+    "version": "2.3.1b1",
     "added": [],
     "removed": [],
     "deprecated": [
@@ -41591,7 +41591,7 @@
         "pr": "#3572"
       }
     ],
-    "breaking_version": "2.3.1b2"
+    "breaking_version": "2.3.1b1"
   },
   "x-endpoint-count": 446,
   "x-groups": [
@@ -41634,8 +41634,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "50169bb62",
-  "x-generated-at": "2026-12-10T17:24:03.181628+00:00",
-  "change_reason": "regenerate artifacts on contract-version bump commit (#6425)",
-  "updated_at": "2026-12-10T17:24:03.183606+00:00"
+  "x-source-commit": "7e9f5145f",
+  "x-generated-at": "2026-12-10T17:53:14.806838+00:00",
+  "change_reason": "record is_hosted/repos_host breaking entries (#6425)",
+  "updated_at": "2026-12-10T17:53:14.808810+00:00"
 }
