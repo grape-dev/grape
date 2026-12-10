@@ -1,5 +1,7 @@
 # 华为云 IaC 安全检查清单（QA Agent 用）
 
+> 临时目录：见仓库根 `references/temp-dir-snippet.md`（先执行片段取 `TMP`/`RUN`；下文 `"$RUN/..."` 均指该片段的 `$RUN`，每次运行唯一子目录）。
+
 在通用安全检查（references/security-checklist.md）基础上，审查华为云 Terraform IaC PR 时增加以下专项检查。
 
 ## 凭证获取（QA 执行 terraform plan 时需要）
@@ -25,7 +27,7 @@ export AWS_DEFAULT_REGION="cn-north-4"
 - [ ] variables.tf 中所有密码类变量标记 `sensitive = true`
 - [ ] variables.tf 中密码变量无 default 值（强制运行时注入）
 - [ ] terraform plan / state 输出中无明文密码
-- [ ] 临时凭证文件（如 /tmp/tf-deploy-env.sh）使用 `shred` 销毁，非 rm
+- [ ] 临时凭证文件（如 `$RUN/tf-deploy-env.sh`）使用 `shred` 销毁，非 rm
 
 ## OBS 远程状态安全
 

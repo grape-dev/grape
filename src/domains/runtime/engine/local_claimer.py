@@ -316,6 +316,20 @@ def _rebuild_evt_from_task(task: dict) -> dict:
     # 存量行 id=0 → 名字降级 + 任务行 __obs_key__ 取包桥（见 _obs_key_from_skill_files）。
     _skill = task.get("skill") or ""
     _sid = int(task.get("skill_id") or 0)
+    # Issue #6523：soul 桥接——任务行 env_extra（加密信封）快照存有 GRAPE_SOUL_NODE
+    # （#5999 入队时写入）。direct 认领重建 evt 时若不桥接 soul 标记，
+    # is_soul_only_task(evt) 恒 False → CLI 命令卡物化（职责全集卡+prompt 指针行）不触发。
+    # soul 正文不入 evt（prompt 已复用任务行原稿）；此处只补认领侧的判定标记。
+    try:
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+        _ee_raw = task.get("env_extra") or ""
+        _env_extra = decrypt_env_extra(_ee_raw, task_id=str(task.get("id") or "")) or {}
+        if str(_env_extra.get("GRAPE_SOUL_NODE") or "") == "1" and not _skill.strip():
+            # 只桥接判定标记：is_soul_only_task 走 evt['GRAPE_SOUL_NODE'] 通道即命中；
+            # prompt 复用任务行原稿（含 Soul 段），无需正文。
+            evt["GRAPE_SOUL_NODE"] = "1"
+    except Exception as _se_b:
+        log.warning(f"local_claimer: soul env_extra bridge failed: {_se_b}")
     if _sid:
         evt["_skill_id"] = _sid
         try:

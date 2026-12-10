@@ -7,7 +7,9 @@
 - 每个结论必须绑定证据，标注 **已观察（observed）** 或 **未观察（unobserved）**。
 - **未观察 ≠ 没有**。只标注"未获得证据"，不用推断补齐、不虚构、不评分。
 - **没有证据就不评分**。维度评分只在证据充分时给出；证据不足的维度输出 `unobserved` + 原因。
-- 只通过 `grape git-repo contents`（及 `grape git-repo pulls get`）获取仓库文件；会话历史 `data/workspaces/history/{account}/{repository}/session_history.json` 用 read 读取。
+- **判 `unobserved` 前必须先完成 R2 根目录枚举**。禁止单次 404 或单一规范路径缺失就标注「未观察」；回退顺序见下方「回退取证顺序（R1→R5）」。
+- `unobserved` 结论必须附「已尝试路径清单」（R2 枚举到的实际布局 + R4 逐个候选及其返回），供人工复核；无清单的 `unobserved` 视为无效输出。
+- 只通过 `grape git-repo contents` / `grape git-repo tree`（及 `grape git-repo pulls get`）获取仓库文件；会话历史 `data/workspaces/history/{account}/{repository}/session_history.json` 用 read 读取。
 - 全部命令用 `grape` CLI（认证用 `$GRAPE_SESSION_TOKEN`），见 `references/grape-cli-reference.md`。
 
 ## 证据来源
@@ -23,7 +25,32 @@
 | 构建脚本、`package.json` / `requirements.txt` | `grape git-repo contents` | 受控执行、变更验证 |
 | 会话历史 `session_history.json` | read 工具 | 任务理解、受控执行、经验沉淀 |
 
-> `grape git-repo contents` 返回的 `content` 为 Base64，需解码后读取。文件不存在时命令返回 404（即该证据来源 `unobserved`）。
+> `grape git-repo contents` 返回的 `content` 为 Base64，需解码后读取；目录返回 entry list。**单次 404 不等于 `unobserved`**——按下方「回退取证顺序（R1→R5）」执行完毕仍无证据，才允许标注 `unobserved`。
+
+## 回退取证顺序（R1→R5）
+
+**单次 404 不等于 `unobserved`。** 规范路径落空时按下列顺序逐级回退；R2 根目录枚举为**强制步骤**，走完 R1–R4 仍无证据，才允许在 R5 标注 `unobserved`。
+
+| 步 | 动作 | 命令（grape CLI，可原样照抄） | 进入下一步的条件 |
+|----|------|------------------------------|-----------------|
+| R1 | 规范路径直取 | 上表「获取方式」列命令的完整形态：`grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path <规范路径> --ref "$WORK_BRANCH" --json-out`（取单文件加 `--raw`） | 404 / 目录为空 → R2 |
+| R2 | **根目录枚举（强制）** | `grape git-repo tree --owner "$REPO_OWNER" --repo "$REPO_NAME" --ref "$WORK_BRANCH" --depth single --json-out` | 无条件进入 R3——先拿到根层真实布局 |
+| R3 | 子目录下潜 | `grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path "<dir>" --ref "$WORK_BRANCH" --json-out`（取单文件加 `--raw`） | R2/R3 结果中出现候选名 → R4 逐个核验 |
+| R4 | 等效候选模糊匹配 | 按下方映射表**一次一个候选**执行 R1 形态命令（取单文件加 `--raw`），**命中即停** | 命中 → 记为 `observed`，结论注明 `等效路径: <path>` |
+| R5 | 判定未观察 | R4 候选全部落空 | 输出 `unobserved` + **已尝试路径清单**（R2 根层枚举结果 + R4 逐个候选及其返回） |
+
+> 命令口径：`tree` **只取单层**（`--depth single`），**无 `--path` 参数**；`--depth recursive` 在 GitCode 返回 400，不要使用。`contents` 一律带 `--ref "$WORK_BRANCH"` 锚定审查基线。
+
+**等效候选映射表（R4 用；按优先级自上而下，命中即停）**
+
+| 规范来源 | 等效候选（按优先级，命中即停） |
+|---------|------------------------------|
+| `AGENTS.md` / `CLAUDE.md` | `README.md` 的 Agent / 开发指引段（如 grape-cli 的 「Development & Testing」）→ `.clinerules` → `rules/` → `docs/AGENTS.md` |
+| `spec` / `DESIGN.md` / 需求文档 | `docs/` → `docs/issue-<N>/` → `docs/specs/` → `design/` → `docs/*-design.md` |
+| `tests/`、测试配置 | `test/` → `testing/` → `__tests__/` → `spec/`（RSpec 风格）→ 根层 `test_*.py` / `*_test.go` |
+| `.github/workflows` / `.gitlab-ci.yml` | `.gitcode-ci.yml` → `.gitcode/workflows/` → `Jenkinsfile` → `.github/workflows/`（R2 根层已见 `.github` 时只需下潜 `workflows`） |
+| `skills/` 目录 | `.claude/skills/` → `.agents/` → `prompts/` |
+| 构建脚本 / 依赖清单 | `pyproject.toml` → `Makefile` → `package.json` → `go.mod` → `Cargo.toml` → `requirements.txt` |
 
 ## 五个维度
 
@@ -64,8 +91,10 @@
 | CI 是否运行并提供结果？ | CI 状态、流水线记录 |
 | lint / 构建 / 静态检查是否通过？ | CI 日志、PR 检查 |
 | PR 中"测试通过"的声明是否有证据？ | **claim 需核对原对象** |
+| PR 自述中的复跑命令是否给出全部必填参数、且经脚本 `--help` 核对？ | 受检仓库 `scripts/` 下脚本 `--help` 输出 vs 自述命令 |
 
 **发现样例**：PR 无测试且 CI 未运行 / "tests pass" 声明无证据 → 只有"能运行"，没有验证。
+**发现样例**：自述只写 `--check` 而缺 `--owner-json`/`--owner` 必填参数 → 照抄必失败，claim 不成立；`--owner` 误喂 JSON → 空归属假绿灯。复跑前置见 `qa-runbook.md` Step 4b。
 
 ### 4. 可靠交付（Reliable Delivery）
 

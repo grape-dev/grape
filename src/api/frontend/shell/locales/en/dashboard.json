@@ -121,6 +121,13 @@
   "scene_search_no_hit_desc": "no scene matched (searched by name / description)",
   "scene_search_clear": "Clear Search",
   "skill_empty_warning": "The following agents have no skill selected: {{agents}}",
+  "soul_mode_soul": "Custom Soul",
+  "soul_option_desc": "Write persona and task instructions as this node's Soul",
+  "soul_edit_hint": "The Soul is injected into this node agent prompt; picking a skill clears the Soul",
+  "soul_placeholder": "Write persona and task instructions (≤20000 chars); injected into this node agent prompt",
+  "soul_too_long": "Soul exceeds the 20000 character limit",
+  "soul_too_long_warning": "{{agent}} Soul is too long: {{len}} chars (limit {{max}})",
+  "skill_or_soul_empty_warning": "The following agents have neither a skill nor a Soul: {{agents}}",
   "edit_info": "Edit Info",
   "current_applied": "Current",
   "advanced_options": "Advanced",
@@ -377,5 +384,6 @@
   "next_page": "Next page",
   "please_fill": "Enter: ",
   "value_suffix": "value",
-  "config_value": "Value"
+  "config_value": "Value",
+  "soul_unbind_option": "No skill — use a custom Soul"
 }

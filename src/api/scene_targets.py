@@ -93,6 +93,14 @@ def _node_scope_check(node: dict, repo_key: str, scene_id: str = "",
     from src.api.scene_skill_scope import evaluate
     result = evaluate(node, repo_key, "repo", scene_id=scene_id,
                       operator_id=operator_id, cache=cache)
+    # Issue #5999：soul-only 节点（skill 为空、soul 非空）视为已配置：
+    # resolvable=true / scope_check.ok=true，reason 说明「使用自定义 Soul，无技能绑定」。
+    _node_soul = str(node.get("soul") or "").strip()
+    if not str(node.get("skill") or "").strip() and _node_soul:
+        result = dict(result)
+        result["ok"] = True
+        result["reason"] = "节点使用自定义 Soul，无技能绑定"
+        result["source"] = "soul"
     # Issue #4041：直接消费判官新增投影，避免在此重复由 actual_scope 推导。
     _scope = result.get("skill_scope")
     if _scope is None:
