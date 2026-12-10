@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "record is_hosted/repos_host breaking entries (#6425)",
-  "source_commit": "7e9f5145f"
+  "change_reason": "align breaking since to 2.3.1b1 (#6425)",
+  "source_commit": "a055523b5"
 }
