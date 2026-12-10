@@ -217,6 +217,12 @@ def assess_result_validity(result_text, *, issue_id="", pr_number=None, branch="
             if not schema["ok"]:
                 return _result(OUTCOME_FAILED, CODE_STRUCTURE_INVALID,
                                f"结构化收尾字段损坏：{schema['reason']}", False)
+            # Issue #6405：结构化收尾字段也走编号匹配判定，
+            # 避免结构正确但内容与本单无关的退化输出被放行。
+            if has_identity and not _mentions_identity(text, issue_number, pr, branch):
+                return _result(OUTCOME_BLOCKED, CODE_UNRELATED_OUTPUT,
+                               "结构化收尾字段存在但与本单编号/分支无关联，疑似输出退化",
+                               False)
             return _result(OUTCOME_VALID, "", "", True)
         # 可解析 JSON 文档但既非结构化收尾、又不引用本单身份 → 疑似退化输出。
         if has_identity and not _mentions_identity(text, issue_number, pr, branch):

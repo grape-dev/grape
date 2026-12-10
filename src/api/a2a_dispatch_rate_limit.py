@@ -16,16 +16,28 @@ import time
 from collections import deque
 
 # B2 数值五源（架构守护 B2，Issue #6407）：
-#: 单个 (repo,issue,agent) 窗口内的派发上限（policy bound），可用
-#: ``A2A_DISPATCH_MAX_PER_WINDOW`` 覆盖。<undecided: 需要单轮突发派发在
-#: 每个 (repo,issue,agent) 窗口内的峰值命中数实测，以据以定界；当前按 spec
-#: 「308 次派发 21 次取消、约 6.8%」的突发背景取保守上限>。
+# 1. Spec：Issue #6407 spec 观测——单轮 308 次派发中 21 次被下游取消（~6.8%），
+#    需按 (repo,issue,agent) 维度窗口限流压降取消率。
+# 2. 实测：<undecided: 需要单轮突发派发在每个 (repo,issue,agent) 窗口内的
+#    峰值命中数实测，以据以定界>
+# 3. 推导：按 spec 突发背景（308 派发 / 21 取消）取保守上限，使 6.8% 取消率趋零。
+# 4. 默认：50（未定值临时上限，policy bound）。
+# 5. 覆盖：环境变量 A2A_DISPATCH_MAX_PER_WINDOW。
 DEFAULT_MAX_PER_WINDOW = 50
-#: 滑动窗口长度（秒，policy bound）。<undecided: 需要突发在窗口内的到达率
-#: 实测，以确认该窗口长度可把 6.8% 取消压到 0>。
+# 1. Spec：Issue #6407 spec 观测——取消集中在单轮突发窗口内，需足够窗口长度覆盖
+#    突发批次以平滑派发。
+# 2. 实测：<undecided: 需要突发在窗口内的到达率实测，以确认该窗口长度可把
+#    6.8% 取消压到 0>
+# 3. 推导：60 秒覆盖典型单轮突发持续时间（spec 观测背景）。
+# 4. 默认：60.0（未定值临时上限，秒，policy bound）。
+# 5. 覆盖：环境变量 A2A_DISPATCH_WINDOW_SEC。
 DEFAULT_WINDOW_SEC = 60.0
-#: 相邻批次的最小间隔（毫秒，policy bound；超限首次延后与续投的最小间隔）。
-#: <undecided: 需要下游可接受的续投速率实测，以定留 queued 后多快放行不再触发取消>。
+# 1. Spec：Issue #6407 spec 观测——超限派发需延后续投，续投间隔过短仍触发取消。
+# 2. 实测：<undecided: 需要下游可接受的续投速率实测，以定留 queued 后多快放行
+#    不再触发取消>
+# 3. 推导：500ms 为保守续投间隔，避免连续突发再次触发下游取消。
+# 4. 默认：500（未定值临时上限，毫秒，policy bound）。
+# 5. 覆盖：环境变量 A2A_DISPATCH_BATCH_INTERVAL_MS。
 DEFAULT_BATCH_INTERVAL_MS = 500
 
 

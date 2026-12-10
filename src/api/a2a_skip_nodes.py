@@ -53,10 +53,13 @@ ROUND_BOUNDARY_EVENT_TYPES = ("issue_opened",)
 #: 视为「本轮已有产物」的终态；failed/cancelled 不排除，仍需提醒补跑。
 NODE_TERMINAL_STATUSES = ("completed", "running")
 
-#: 单轮终态扫描上界（B2 数值五源）：按轮次边界 + 状态过滤后，一轮内终态事件数
-#: 远低于此；上界只防 db_lock 内无界扫描，不参与正确性（Issue #6455 复查）。
-#: <undecided: 需要单轮终态事件规模实测；500 为 policy bound，超界需改分页读取>。
-_TERMINAL_SCAN_LIMIT = 500
+#: 终态扫描分页页大小（B2 数值五源，Issue #6455 修复）：
+#: 1. Spec：Issue #6455——固定 LIMIT 500 会截断 >500 的终态事件导致误算跳步。
+#: 2. 实测：<undecided: 需要单轮终态事件规模实测以调优页大小>
+#: 3. 推导：500 为分页页大小（非截断上界），循环读取全量终态事件。
+#: 4. 默认：500（未定值临时页大小，policy bound）。
+#: 5. 覆盖：无（内部分页参数，不影响正确性）。
+_TERMINAL_SCAN_PAGE = 500
 
 SKIPPED_NODES_FIELD = "skipped_nodes"
 
@@ -172,9 +175,19 @@ def collect_node_terminal_states(repo_key: str, issue_number) -> set:
         from src.domains.runtime.event_store import get_events
 
         boundary = _latest_round_boundary_seq(repo_key, issue_id)
-        events = get_events(repo_key, issue_id=issue_id,
-                            status=NODE_TERMINAL_STATUSES, after_seq=boundary,
-                            limit=_TERMINAL_SCAN_LIMIT) or []
+        # Issue #6455：分页读取全量终态事件，消除 >500 截断误算。
+        events: list = []
+        offset = 0
+        while True:
+            page = get_events(repo_key, issue_id=issue_id,
+                              status=NODE_TERMINAL_STATUSES, after_seq=boundary,
+                              limit=_TERMINAL_SCAN_PAGE, offset=offset) or []
+            if not page:
+                break
+            events.extend(page)
+            if len(page) < _TERMINAL_SCAN_PAGE:
+                break
+            offset += len(page)
     except Exception as e:
         from src.kernel.config import log
 
