@@ -25111,7 +25111,7 @@
           "knowledge"
         ],
         "summary": "Create knowledge entry",
-        "description": "Creates a knowledge entry from plain text (source=manual).",
+        "description": "Creates a knowledge entry from plain text. Credentials: user JWT / grape_ API Key / internal (user_scope, source=manual, repo membership checked), or a task session (tk_) holding the knowledge:write scope (source=agent, limited to the session's bound repo; out-of-scope repo/scene returns 403 with capability=repo_scope/scene_scope, missing scope returns 403 capability=knowledge:write).",
         "operationId": "knowledge_entry_create",
         "requestBody": {
           "content": {

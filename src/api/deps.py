@@ -429,6 +429,26 @@ def require_no_session_token(user: dict = Depends(get_current_user_or_api_key)) 
     return user
 
 
+def require_knowledge_entry_writer(user: dict = Depends(get_current_user_or_api_key)) -> dict:
+    """知识条目写入鉴权（Issue #5974）：用户通道或任务会话的动作级 scope。
+
+    - 用户（JWT / grape_ API Key / internal）：沿用 `user_scope`（仓库成员校验仍在端点内）；
+    - 任务会话（tk_）：只认动作级 `knowledge:write`，端点再校验本任务 repo/scene 绑定；
+    - 接管会话（tko_）与未知类型：两者都没有，fail-closed。
+    """
+    from src.api.auth_caps import (KNOWLEDGE_WRITE, USER_SCOPE, auth_type_of,
+                                   has_capability, has_scope)
+
+    if has_capability(user, USER_SCOPE) or has_scope(user, KNOWLEDGE_WRITE):
+        return user
+    raise HTTPException(status_code=403, detail={
+        "code": 403, "error_code": "CAPABILITY_REQUIRED",
+        "capability": KNOWLEDGE_WRITE,
+        "auth_type": auth_type_of(user),
+        "message": ("需要 user_scope（用户凭据）或 knowledge:write（绑定本任务仓库的会话凭据）"),
+    })
+
+
 def require_no_session_token_or_admin(
         user: dict = Depends(get_current_user_or_api_key_or_admin)) -> dict:
     """`require_no_session_token` + 管理台 JWT（Issue #3855）。

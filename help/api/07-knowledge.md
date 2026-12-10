@@ -3,7 +3,8 @@
 > 对外公开，认证：`get_current_user_or_api_key`。
 > scope（x-token-scope）：读接口 `list/stats/detail` = **dual**（会话 token `tk_` 可用，要求**仓库作用域匹配**——
 > token 绑定的 repo_key 与 `repo` 一致（provider+owner/repo），不一致 403；详情按 id 读取不额外校验仓库）；
-> 写操作（entry/refs/delete/update）= **user_only**（`grape_` API Key / JWT；`tk_` → 403）。
+> 写操作中 `entry create` = **user_or_task**（用户 `grape_` API Key / JWT，或持有 `knowledge:write` 的任务会话 `tk_`，后者限定本任务绑定仓库并写 `source=agent`）；
+> 其余写操作（refs/delete/update）= **user_only**（`grape_` API Key / JWT；`tk_` → 403）。
 > 概念：知识 = 仓库/场景/Agent 注入的说明文档。**文件型**（`source=system/agent`，按 repo+file 落 OBS/工作区）
 > 与**条目型**（`source=manual`，用户 Web 直接录入，以 `knowledge_id` 定位）两类并存。
 
@@ -46,7 +47,9 @@
 
 ### POST /api/knowledge/entry — 创建知识条目
 
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）。
+> scope（x-token-scope）：**user_or_task**——用户凭据（`grape_` API Key / JWT，要求仓库成员）
+> 写 `source=manual`；任务会话 `tk_`（`knowledge:write`）写 `source=agent`，仅限 token 绑定的仓库，
+> 越界仓库/场景 403（`capability=repo_scope` / `scene_scope`），缺 scope 403（`capability=knowledge:write`）。
 
 请求头：`Content-Type: application/json`
 
@@ -59,9 +62,11 @@
 | `repo` | string | ✅ | 归属仓库（repo_key / owner-repo） |
 | `description` | string | 否 | 描述（≤200） |
 | `agent_type` | string | 否 | 关联 agent 类型 |
+| `scene_ids` | string[] | 否 | 绑定场景（须属于同仓库的启用场景） |
+| `agent_types` | string[] | 否 | 绑定 Agent 类型 |
 
 | 出参 | `{"ok": true, "message", "file_path", "id"}` |
-| 返回 | 200；400 缺 name/content/repo 或超长 |
+| 返回 | 200；400 缺 name/content/repo 或超长；403 凭据缺 scope / 越界仓库或场景 |
 
 ### PUT /api/knowledge/{knowledge_id} — 编辑知识
 
