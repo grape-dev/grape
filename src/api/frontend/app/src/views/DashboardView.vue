@@ -2639,7 +2639,7 @@ const detailUserSkillBadge = computed(() => {
   })
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
-}
+})
 // Issue #5999：场景详情卡「自定义 Soul」徽标
 const detailSoulBadge = computed(() => {
   const nodes = (detail.value && detail.value.nodes) || []
@@ -2654,7 +2654,7 @@ function sceneHasSoul(s) {
   return sceneChain(s).some(function (n) {
     return n && !String(n.skill || '').trim() && String(n.soul || '').trim()
   })
-})
+}
 // 配置项智能识别：读取场景各节点技能的 SKILL.md，提取自定义变量（{{VAR}} / ${VAR} / 环境变量表），
 // 按节点对应的 agent 生成配置行（值留空，作用域=该 agent），已存在的同名配置跳过。
 async function detectConfigItems() {

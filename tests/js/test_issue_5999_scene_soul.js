@@ -10,7 +10,9 @@
  */
 const assert = require('assert');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const FE = path.resolve(__dirname, '../../src/api/frontend');
 const read = (p) => fs.readFileSync(path.join(FE, p), 'utf8');
@@ -20,7 +22,9 @@ const zhDash = JSON.parse(read('shell/locales/zh/dashboard.json'));
 const enDash = JSON.parse(read('shell/locales/en/dashboard.json'));
 
 let passed = 0;
+let total = 0;
 function check(name, fn) {
+  total++;
   fn();
   passed++;
   console.log('  ✓ ' + name);
@@ -110,6 +114,19 @@ check('保存负载/草稿/编辑节点全链携带 soul 与 soul_name', functio
   assert.ok(!/soulMode/.test(build), '编辑态不应再回显模式');
 });
 
+check('<script setup> 抽取后为合法 ES 模块（SFC 语法校验）', function () {
+  const start = DASH.indexOf('<script setup>');
+  assert.ok(start >= 0, '应存在 <script setup>');
+  const body = DASH.slice(start + '<script setup>'.length, DASH.indexOf('</script>'));
+  const tmp = path.join(os.tmpdir(), 'dash-5999-' + process.pid + '.mjs');
+  fs.writeFileSync(tmp, body);
+  try {
+    execFileSync(process.execPath, ['--check', tmp], { stdio: 'pipe' });
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+});
+
 check('i18n：新增/调整词条进入 zh/en 双包', function () {
   ;['soul_mode_soul', 'soul_option_desc', 'soul_edit_hint', 'soul_placeholder',
     'soul_too_long', 'skill_or_soul_empty_warning'].forEach(function (k) {
@@ -118,4 +135,4 @@ check('i18n：新增/调整词条进入 zh/en 双包', function () {
   });
 });
 
-console.log('\n#5999/#6525 场景节点 Soul 前端契约通过 (' + passed + '/9)');
+console.log('\n#5999/#6525 场景节点 Soul 前端契约通过 (' + passed + '/' + total + ')');

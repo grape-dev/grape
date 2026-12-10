@@ -29,7 +29,7 @@ LOCALE_FINGERPRINT = '0a7964c4e2eb21fc'  # merged ours+dev locale union recomput
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
 # 2026-12-08：#5486 followup 同款抬档（162→163 / 20261208-6→-7 / 124→125×2）。
 CACHE_VER = {
-    'index.html': ('171', '53'),
+    'index.html': ('172', '53'),
 'admin.html': ('20261208-14', '20261114-23'),
     'register.html': ('133', '45'),
     'forgot.html': ('133', '45'),
