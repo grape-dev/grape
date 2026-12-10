@@ -25154,7 +25154,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/knowledge/{knowledge_id}": {
@@ -25275,7 +25275,7 @@
           "knowledge"
         ],
         "summary": "Delete knowledge entry",
-        "description": "Deletes a source=manual knowledge entry.",
+        "description": "Deletes a source=manual knowledge entry (creator only) or a source=agent entry (repository admin).",
         "operationId": "knowledge_delete",
         "parameters": [
           {
@@ -41457,6 +41457,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "fb3a531c06",
-  "x-generated-at": "2026-12-10T10:43:28.756591+00:00"
+  "x-source-commit": "9e1c3d3ca0",
+  "x-generated-at": "2026-12-10T12:10:29.228579+00:00"
 }
