@@ -47,6 +47,11 @@ def _error_log_deduper():
 _HTTP_NOT_FOUND = 404
 _GITLAB_USERS_ENDPOINT = "/users?username={name}"
 
+# PR 关联 issue 端点可用性（provider → 上游有没有这条路由）。
+# 404/405 是能力事实而不是瞬态错误：记住一次，避免逐次重试把同一份 404
+# 刷进上游日志窗口，也避免每来一条 PR 事件都白等一次超时。
+_PR_LINKED_ISSUES_UNSUPPORTED: dict[str, bool] = {}
+
 
 # ── 建单幂等：open 标题索引缓存（Issue #3250）────────────────────────────────
 # 非 github 平台没有标题过滤参数，只能 `state=open&per_page=50&page=N` 全量翻页：
@@ -939,7 +944,26 @@ class VcsApiClient:
             f"/repos/{self.owner}/{self.repo}/pulls/{pr_number}",
             f"/merge_requests/{pr_number}"))
 
+    def pr_linked_issues(self, pr_number: int, timeout: int = 30) -> list:
+        """读取 PR 关联的 issue 列表（平台的关联数据，PR 详情不回显）。
 
+        PR 载荷的 ``issues`` 为空、PR 详情也没有关联列表时，关联只存在于这条
+        端点（GitCode v5 ``/pulls/{n}/issues``）；漏读会让「已关联 issue」的 PR
+        解析不出 issue，推送事件因此进不了关联 issue 的主流程。上游没有该路由
+        的平台（404/405）按 provider 记住并返回空表，调用方据此退回「未关联」。
+        """
+        if _PR_LINKED_ISSUES_UNSUPPORTED.get(self.provider):
+            return []
+        if self._dialect_is_gitlab():
+            path = self._generic_path("", f"/merge_requests/{pr_number}/closes_issues")
+        else:
+            path = f"/repos/{self.owner}/{self.repo}/pulls/{pr_number}/issues"
+        resp = self._request("GET", path, timeout=timeout)
+        if isinstance(resp, list):
+            return resp
+        if isinstance(resp, dict) and resp.get("status_code") in (_HTTP_NOT_FOUND, 405):
+            _PR_LINKED_ISSUES_UNSUPPORTED[self.provider] = True
+        return []
 
     def list_branches(self, max_pages: int = 5, per_page: int = 100,
                       with_truncation: bool = False):

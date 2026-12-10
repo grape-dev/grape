@@ -263,3 +263,48 @@ class TestQaReviewFixes:
         from src.domains.runtime.pipeline.event_pipeline import _resolve_event_issue_id
         evt = {"type": "push", "payload": {}, "issue_id": "not-a-number"}
         assert _resolve_event_issue_id(evt, "gitcode:o/r") == ""
+
+
+# ===== 8. 关联端点兜底：载荷与 PR 详情都不带 issues =====
+
+class TestLinkedIssuesEndpointFallback:
+    """PR 载荷 issues 为空、PR 详情无 issues 字段时，关联只能从平台端点读到。
+
+    GitCode v5 的关联数据只在 /pulls/{n}/issues；不读这条端点，已关联 issue
+    的 PR 解析恒为空，推送事件不会给关联 issue 的主流程建事件。
+    """
+
+    @staticmethod
+    def _patch_client(monkeypatch, linked):
+        class _Client:
+            def get_pr(self, _n):
+                return {"title": "update skill", "head": {"ref": "docs/dns-list-item-keys"}}
+
+            def pr_linked_issues(self, _n):
+                return linked
+
+        monkeypatch.setattr("src.domains.runtime.vcs.api_client.create_client",
+                            lambda repo_key, token="": _Client())
+
+    def _payload(self):
+        return {"object_attributes": {"iid": 244, "title": "update skill",
+                                      "source_branch": "docs/dns-list-item-keys"},
+                "issues": [], "repository": {"full_name": "o/r"}}
+
+    def test_linked_endpoint_resolves_issue(self, monkeypatch):
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
+        self._patch_client(monkeypatch, [{"number": "447"}])
+        assert resolve_pr_issue_id(self._payload(), api_token="tok",
+                                   repo_key="gitcode:o/r") == "#447"
+
+    def test_linked_endpoint_skips_pr_self_number(self, monkeypatch):
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
+        self._patch_client(monkeypatch, [{"number": "244"}, {"number": "447"}])
+        assert resolve_pr_issue_id(self._payload(), api_token="tok",
+                                   repo_key="gitcode:o/r") == "#447"
+
+    def test_linked_endpoint_empty_stays_unresolved(self, monkeypatch):
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
+        self._patch_client(monkeypatch, [])
+        assert resolve_pr_issue_id(self._payload(), api_token="tok",
+                                   repo_key="gitcode:o/r") == ""
