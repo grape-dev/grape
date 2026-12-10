@@ -8,7 +8,7 @@ M3：/api/runtime/* 协议端点（register/heartbeat/claim/report），仅 rta_
 import asyncio, collections, contextlib, hashlib, json, os, threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import NoReturn
+from typing import NoReturn, Union
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 # Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
@@ -1037,7 +1037,9 @@ class CompleteBody(BaseModel):
     run_token: str = ""  # Step 4：认领时刻 started_at，补报守卫
     # Issue #5281：引擎 turn/stream 级 error 帧（一手失败证据），服务端据此写
     # failure_info.message 并标记 error_source；旧 worker 不传则空列表，行为不变。
-    task_errors: list[str] = []
+    # Issue #6445：帧可为文本，或带 error_kind/retriable 的 dict（结构化分类码
+    # 随帧送达 failure_info，终态推导不依赖文案指纹）。
+    task_errors: list[Union[str, dict]] = []
     # Issue #5370：worker 侧已核实「输出含拒绝写证据 ∧ 工作区无 git 改动/commit」。
     # 服务端据此按 fail-closed 改记 codearts_write_denied（旧 worker 不传 = False，行为不变）。
     write_denied: bool = False
@@ -1050,6 +1052,11 @@ class FailBody(BaseModel):
     # 服务端据此回填 agent_tasks.errors 与 events.failure_info.error_code。
     run_token: str = ""
     error_code: str = ""
+    # Issue #6445：无 assistant 文本的失败（no content 形态）只在文字里带引擎指纹，
+    # 服务端文本判据要求「provider 错误标记 + 空内容指纹」同在场，快照错误文本
+    # 不含标记 → 空响应判据失效。帧随 fail 上报送达结构化 error_kind 后，恢复决策
+    # 不再依赖文案。旧 worker 不传则空列表，行为不变。
+    task_errors: list[Union[str, dict]] = []
 
 
 class RequeueBody(BaseModel):
@@ -3202,7 +3209,7 @@ def runtime_task_fail_v2(task_id: str, body: FailBodyV2,
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = FailBody(error=body.error, failure_reason=body.failure_reason,
                        exit_code=body.exit_code, run_token=body.run_token,
-                       error_code=body.error_code)
+                       error_code=body.error_code, task_errors=body.task_errors)
     return runtime_task_fail(task_id, v1_body, credential_id)
 
 
@@ -3448,8 +3455,10 @@ def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends
     # 永不触发，坏指针清不掉）；旧 worker 不传则默认 -1，与 fail_task 签名一致。
     # Issue #4767：error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_*）一并透传，供
     # fail_task 回填 task_errors 与 failure_info。
+    # Issue #6445：error 帧一并透传，fail_task 从中取结构化 error_kind 判恢复。
     service.fail_task(task_id, body.error or body.failure_reason or "unknown error",
-                      exit_code=body.exit_code, error_code=body.error_code)
+                      exit_code=body.exit_code, error_code=body.error_code,
+                      task_errors=body.task_errors)
     resp = {"status": "failed"}
     diag = _task_env_injection_diagnostic(task_id, credential_id)
     if diag:

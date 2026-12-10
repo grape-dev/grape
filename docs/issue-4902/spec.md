@@ -9,7 +9,7 @@
 
 | 字段 | 取值 | 说明 |
 |------|------|------|
-| `finish_reason` | completed / timeout / stalled / blocked_permission / cancelled / failed | `failed` 为普通非零退出/未分类失败兜底；其余五项为业务终态分类 |
+| `finish_reason` | completed / timeout / stalled / blocked_permission / cancelled / failed / provider_empty_response | `failed` 为普通非零退出/未分类失败兜底；`provider_empty_response` 为 provider 返回空内容（no content / no tool calls）的可重试终态；其余为业务终态分类 |
 | `terminal` | bool | completed/failed/cancelled/timeout_failed/success 为真 |
 | `stalled` | bool | 无进展/静默挂起，或「completed 但未交付」可见标记 |
 
@@ -25,6 +25,10 @@
 5. `NO_PROGRESS`/`no_activity`/`repeated_step`/`phase=stalled` → `stalled`；
 6. completed + 非零退出 → 不计成功；
 7. 完成流曾静默（SELF_REPORTED_STREAM_LOST）保留 completed 但 `stalled=true`。
+
+provider 空内容（Issue #6445）：引擎结构化 `error_kind=provider_empty_response` 即判定；
+无结构化码时只采信「引擎自报 provider 错误标记 + 空内容指纹」的组合，任务自述的
+result 文本不参与判定。该终态可重试——换 backend 或按 checkpoint 续跑，不整单判死。
 
 ## 双判据 Stall
 

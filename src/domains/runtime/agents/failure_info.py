@@ -660,6 +660,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
                        first_frame: str = "", error_code: str = "",
+                       error_kind: str = "",
                        error_source: str = "", progress: str = "",
                        upstream_error_type: str = "", cause: str = "",
                        failure_category: str = "", failure_layer: str = "",
@@ -716,6 +717,11 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _ec = _clip(error_code, MAX_ERROR_TYPE)
     if _ec:
         info["error_code"] = _ec
+    # Issue #6445：引擎 parse_output 的结构化失败分类（如 provider_empty_response）；
+    # 终态推导按它区分「空响应可重试」与普通 failed，不依赖文案指纹。
+    _kind = _clip(error_kind, MAX_PHASE).lower()
+    if _kind:
+        info["error_kind"] = _kind
     _src = _clip(error_source, MAX_PHASE).lower()
     if _src:
         info["error_source"] = (_src if _src in ERROR_SOURCES else ERROR_SOURCE_PROCESS_EXIT)
@@ -789,7 +795,7 @@ def parse_failure_info(raw) -> dict:
     # Issue #5281：error_source / progress（证据来源与进度叙述）同样原样保留，
     # 读侧不得丢弃，否则事件详情无法判定失败原因的证据强度。
     for key in ("error_type", "phase", "phase_label", "message", "runtime", "agent",
-                "error_code", "error_source", "upstream_error_type", "cause",
+                "error_code", "error_kind", "error_source", "upstream_error_type", "cause",
                 # Issue #6045：仓库归档失败的结构化证据字段随失败原因一并保留。
                 "failure_category", "failure_layer", "request_id", "failed_at",
                 "recovery", "reason"):
@@ -890,6 +896,7 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         port=info.get("port", ""),
         first_frame=info.get("first_frame", ""),
         error_code=info.get("error_code", ""),
+        error_kind=info.get("error_kind", ""),
         error_source=error_source,
         progress=progress,
         upstream_error_type=upstream,
@@ -1005,6 +1012,24 @@ def infer_term_cause(exit_code, text: str = "") -> str:
     return "unknown_termination"
 
 
+def _structured_frame_fields(error_frames):
+    """从一手错误帧里提结构化分类码与可重试标记（引擎 parse_output 产出）。
+
+    返回 ``(error_kind, retriable)``；无结构化帧时均为空/None，收口按既有口径
+    从文案与退出码推断。
+    """
+    kind = ""
+    retriable = None
+    for frame in (error_frames or []):
+        if not isinstance(frame, dict):
+            continue
+        if not kind:
+            kind = str(frame.get("error_kind") or "").strip()
+        if retriable is None and frame.get("retriable"):
+            retriable = True
+    return kind, retriable
+
+
 def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                           fake_completion: bool = False, cause: str = "",
                           error_class: str = "", error_frames=None,
@@ -1025,6 +1050,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     resolved = resolve_failure_message(
         error_frames=error_frames, errors=errors, result=result, exit_code=exit_code)
     message = resolved["message"]
+    _error_kind, _frame_retriable = _structured_frame_fields(error_frames)
     # Issue #6045：worker 显式上报的结构化归档证据优先（文本可能不含 marker），
     # 保留其 error_code / reason / request-id / 失败层 / 时间点。
     _structured: dict = {}
@@ -1078,13 +1104,14 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         upstream_error_type=upstream,
         cause=cause_text,
         sandbox_id=sandbox_id,
+        error_kind=_error_kind,
         error_code=str(_structured.get("error_code") or ""),
         request_id=_req_id,
         failed_at=str(_structured.get("failed_at") or ""),
         failure_layer=str(_structured.get("failure_layer") or ""),
         recovery=str(_structured.get("recovery") or ""),
         reason=str(_structured.get("reason") or ""),
-        error_class=error_class)
+        error_class=error_class, retryable=_frame_retriable)
 
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",

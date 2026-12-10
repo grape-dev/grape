@@ -149,7 +149,10 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
                 # 否则「首次上报网络失败 → 入队重放」的失败在服务端只剩文本归因。
                 resp = await client.fail(task_id, entry.get("result_text") or "", entry.get("exit_code") or -1,
                                          run_token=run_token, engine_uid=_euid, error_sink=_sink,
-                                         error_code=str(entry.get("error_code") or ""))
+                                         error_code=str(entry.get("error_code") or ""),
+                                         # Issue #6445：重放同样透传 error 帧，否则首报
+                                         # 网络失败后的空响应在服务端只剩文本、判据失效。
+                                         task_errors=entry.get("task_errors") or [])
             else:
                 resp = await client.complete(task_id, entry.get("result_text") or "", entry.get("exit_code") or 0,
                                              session_id=entry.get("session_id") or "",

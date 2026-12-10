@@ -890,6 +890,17 @@ jobs:
         # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_5281_failure_evidence.py
+      - name: "Provider empty response classification / recovery regression (issue #6445)"
+        # Issue #6445：provider 空响应（no content / no tool calls，attempts 6/6）必须判成
+        # 可重试终态而不是死单，且已完成 tool 工作随续跑保留。本 job 逐文件列举 pytest
+        # step、无全量 `pytest tests/` 兜底，未登记即 CI 零命中，下列不变量被改坏都不会变红：
+        # 空响应单源判定与分类（上下文超限/普通失败不得误判为空响应）；finish_reason
+        # 可重试终态与 atomcode 整轮 ProviderError 归类；恢复决策按预算（有已完成工作才
+        # 续跑、耗尽走 fail）；空响应回队不熔断引擎（已回队幂等、普通失败不进该路由）；
+        # checkpoint tool_count 续跑保留（登记 0 不得回读上一轮快照）与计数器/日志签名。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6445_provider_empty_response.py
       - name: "Sandbox manifest contract / drift / route guard regression (issue #5124)"
         # QA 复审 Required：桶 1 新增 24 例 pytest（MANIFEST 契约、drift 脚本、
         # 端点能力前置闸、读写划线路由不变式）与 3 例 JS 用例此前只在本地跑过，
@@ -912,6 +923,13 @@ jobs:
         # 故 checkout 显式 fetch-depth: 0（浅克隆里祖先 sha 不可解析会假红）。
         run: |
           python -m pytest -q tests/contracts/test_issue_5326_openapi_footer_drift.py
+
+      - name: "OpenAPI root x-changelog baseline selection regression (issue #6445)"
+        # Issue #6445 CS8-02：x-changelog.added/removed 的基准必须发布快照优先、
+        # checked-in 兜底。本 job 逐文件列举 pytest step、无全量兜底，此前该文件
+        # 无入口——基准一旦回退成 checked-in 自比，added 归零、无人工可察。
+        run: |
+          python -m pytest -q tests/api/test_contract_changelog.py
 
       - name: "Cloud sandbox error frame empty payload regression (issue #4802)"
         # PR #2744 复审 Required：本单新增回归套件此前只在本地跑过——本 job 逐文件列举

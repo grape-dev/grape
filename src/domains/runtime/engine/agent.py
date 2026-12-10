@@ -3937,7 +3937,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # Issue #516 M2：进度快照——流式事件周期性原子落盘；超时被杀前留有可用快照，
     # 自动重试时加载注入续跑上下文（见下方 resume 段）。成功/异常路径随 dispose 清理。
     from src.domains.runtime.engine.checkpoint import TaskCheckpoint
-    _ckpt = TaskCheckpoint(tid)
+    _ckpt = TaskCheckpoint(tid, attempt=task.get("attempts") or 0)
     # Issue #5165：快照携带可续跑工作快照（worktree diff / todo / 最后步骤），
     # 超时收尾 result 与重试续跑上下文共用同一份 progress_snapshot。
     # 复审：计数由流式事件实时累计（executor 的 step_start/tool_use），不再写死 0；
@@ -3948,7 +3948,8 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
 
         def _progress_provider(_ckpt=_ckpt, _cwd=cwd, _counts=_progress_counts):
             return build_progress_snapshot(
-                _cwd, _ckpt.recent_text(), _counts["step"], _counts["tool"])
+                _cwd, _ckpt.recent_text(), _counts["step"], _counts["tool"],
+                attempt=_ckpt.attempt)
 
         _ckpt.set_snapshot_provider(_progress_provider)
     except Exception as _spe:
@@ -5509,7 +5510,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                         if kind == "failed":
                             resp = await client.fail(_tid, text, exit_code=exit_code, run_token=_run_token,
                                                      engine_uid=_task_engine_uid,
-                                                     error_code=str(kw.get("error_code") or ""))
+                                                     error_code=str(kw.get("error_code") or ""),
+                                                     # Issue #6445：无 assistant 文本的失败
+                                                     # 只能靠结构化帧送达分类码。
+                                                     task_errors=kw.get("task_errors") or [])
                         else:
                             resp = await client.complete(_tid, text, exit_code, run_token=_run_token,
                                                          engine_uid=_task_engine_uid, **kw)
@@ -5553,7 +5557,9 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 # 复审 Optional-3：error_code（枚举白名单）随 fail 透传，
                                 # 服务端回填 failure_info，可枚举归因而非仅靠文本匹配。
                                 await _do_report("failed", _err_msg, -1,
-                                                 error_code=_result.get("_error_code"))
+                                                 error_code=_result.get("_error_code"),
+                                                 task_errors=(_result.get("error_frames")
+                                                              or _result.get("errors") or []))
                         elif _result is _TIMED_OUT:
                             # 超时：透传负数 exit_code，服务端死 session 检测（连续3次负数）才能触发。
                             # Issue #516 M2：保留 "timed out after" 签名（M3 观测聚合依赖），
@@ -5620,7 +5626,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # exit_code!=0 + 无文本 → 失败（崩溃/超时/启动失败）
                             # exit_code!=0 + 有文本 → 交服务端 complete_task 判断（有结构化输出覆盖逻辑）
                             if _exit == 0 and not _text and _errs:
-                                await _do_report("failed", f"engine errors: {'; '.join(_errs[:3])}", _exit)
+                                await _do_report("failed", f"engine errors: {'; '.join(_errs[:3])}", _exit,
+                                                 task_errors=_result.get("error_frames") or _errs)
                             elif _exit != 0 and not _text:
                                 # seq#559 排障盲点：errors 空时 fail 消息只剩空壳
                                 # （"engine exit_code=-1, errors: "），真实原因不可见。
@@ -5646,7 +5653,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                         _tid, _exit, _msg, _errs)
                                 else:
                                     _msg = apply_term_cause_to_report(_tid, _exit, _msg, _errs)
-                                await _do_report("failed", _msg, _exit)
+                                await _do_report("failed", _msg, _exit,
+                                                 # 无 assistant 文本：文案可能只有快照错误
+                                                 # （无 ProviderError 标记），分类码随帧送达
+                                                 # 服务端，空响应恢复才不依赖文本判据。
+                                                 task_errors=_result.get("error_frames") or _errs)
                             else:
                                 # Issue #4448：exit!=0 有文本（引擎被 SIGTERM 后产出 done）
                                 # → 文本前置 cause 标签；服务端 parse_agent_output_json 为

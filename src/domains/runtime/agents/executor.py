@@ -1694,6 +1694,28 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         collected_text = []
         new_session_id = use_session_id
         error_events = []
+        # Issue #6445：turn/stream 级 error 帧与 errors 分列——帧保留引擎分类码
+        # （error_kind/retriable），errors 只存文本，供日志与任务诊断展示。
+        error_frames = []
+
+        def _record_error(entry) -> None:
+            """登记一条错误帧：文本进 errors，结构化分类码留在 error_frames。
+
+            ``entry`` 为引擎 parse_output 产出的 error 帧 dict 时保留其分类码；
+            其余来源的文本帧原样登记，收口按 #5281 一手证据口径消费。
+            """
+            if isinstance(entry, dict):
+                text = _redact(str(entry.get("message") or ""), _tokens)
+                frame: dict = {"message": text}
+                if entry.get("error_kind"):
+                    frame["error_kind"] = str(entry["error_kind"])
+                if entry.get("retriable"):
+                    frame["retriable"] = True
+                error_frames.append(frame)
+            else:
+                text = _redact(str(entry or ""), _tokens)
+                error_frames.append(text)
+            error_events.append(text)
         _terminal_seen = False
         # atomcode 用量兜底：正常路径每轮 usage 事件直报；若进程被提前终止导致
         # usage 事件缺失，退回 turn.completed 的整轮汇总（同一口径，不重复计入）。
@@ -1803,8 +1825,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                         # opencode 会话失效错误经 stdout 以 ANSI 原始行输出（非 NDJSON），
                         # 计入 error_events 使下方 session_missing 检测能命中（重跑无 session）
                         if "session not found" in line.lower():
-                            error_events.append(_redact(line, _tokens))
-                        yield ("raw", _redact(line, _tokens))
+                            _record_error(line)
+                            yield ("raw", _redact(line, _tokens))
                         continue
                     _parsed_count += 1
                     _terminal_seen = _terminal_seen or parsed.get("terminal", False)
@@ -1836,7 +1858,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                         _tok = parsed.get("tokens", "")
                         yield ("step_finish", f"Step {step_count} done" + (f", tokens={_tok}" if _tok else ""))
                     elif et == "error":
-                        error_events.append(_redact(parsed["message"], _tokens))
+                        _record_error(parsed)
                         yield ("error", _redact(parsed["message"], _tokens))
                     elif et in ("tool_finish", "tool_result", "api_call", "api_response", "session"):
                         # Hermes verbose 模式新事件类型：直接转发 text 字段
@@ -1911,7 +1933,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     # 先 SIGTERM 给 agent 收尾窗口（_terminate_proc 内部 grace_seconds=10 等待优雅退出）
                     # 终止失败不吞掉 done 事件：收尾窗口照常走，失败原因进 errors
                     if not _safe_terminate(proc, f"{label}{backend.name}"):
-                        error_events.append(f"{backend.name} terminate failed")
+                        _record_error(f"{backend.name} terminate failed")
                     # 收尾窗口内尝试读取 SIGTERM 后 opencode 冲刷的最终输出（避免把已产出的收尾当卡死）
                     _grace_tail = ""
                     try:
@@ -1939,7 +1961,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                                 if _parsed.get("usage_total"):
                                     _usage_fallback = _parsed["usage_total"]
                                 if _parsed["type"] == "error":
-                                    error_events.append(_redact(_parsed["message"], _tokens))
+                                    _record_error(_parsed)
                             if _parsed["type"] == "text":
                                 collected_text.append(_parsed["text"])
                             elif _parsed["type"] == "tool_use":
@@ -1949,7 +1971,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     _grace_exit = -9 if not _grace_tail.strip() else (proc.returncode if proc.returncode is not None else -1)
                     if backend.name == "atomcode":
                         if not _terminal_seen:
-                            error_events.append("AtomCode JSONL ended without a terminal event")
+                            _record_error("AtomCode JSONL ended without a terminal event")
                         if error_events and _grace_exit == 0:
                             _grace_exit = 1
                     log.info(f"{label}{backend.name} hang fallback: tail_chars={len(_grace_tail)} outcome={_killed}")
@@ -1959,8 +1981,12 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     try:
                         _progress_snapshot = _tp.build_progress_snapshot(
                             cwd, _text_sep.join(collected_text), step_count, _tool_count)
-                    except Exception:
+                    except Exception as e:  # noqa: BLE001 - 快照降级不阻断超时收尾
                         _progress_snapshot = None
+                        # 快照缺失会让续跑丢掉已完成的工具工作，降级本身必须可检索。
+                        log.warning(
+                            f"{label}{backend.name} progress snapshot skipped on silent "
+                            f"timeout (cwd={cwd}, tool_count={_tool_count}): {e}")
                     _timeout_detail = (
                         f"{backend.name} 无输出静默超时被终止"
                         f"（tier={_timeout_tier}, silent_window={_silent_window:.0f}s, "
@@ -1975,7 +2001,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                             _silent_window, _timeout_detail)] if _grace_tail.strip() == "" else []),
                         # Issue #5281：turn/stream 级 error 帧单列上报，收口按一手证据
                         # 写 failure_info.message（与合成/超时条目分开，避免证据被稀释）。
-                        "error_frames": list(error_events),
+                        "error_frames": list(error_frames),
                         "stderr": _redact(_stderr_tail.text(), _tokens),
                         "backend": backend.name, "parsed_count": _parsed_count,
                         "text_count": _text_count, "tool_count": _tool_count,
@@ -2006,7 +2032,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         except subprocess.TimeoutExpired:
             log.warning(f"{label}{backend.name} did not exit after stdout EOF, terminating")
             if not _safe_terminate(proc, f"{label}{backend.name}"):
-                error_events.append(f"{backend.name} terminate failed")
+                _record_error(f"{backend.name} terminate failed")
             _reader_thread.join(timeout=5)
             # Issue #1982 复审：terminate+close 已产生 EOF，stderr reader 同步 join 回收
             _stderr_thread.join(timeout=2)
@@ -2048,7 +2074,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     if parsed.get("usage_total"):
                         _usage_fallback = parsed["usage_total"]
                     if parsed["type"] == "error":
-                        error_events.append(_redact(parsed["message"], _tokens))
+                        _record_error(parsed)
                     elif parsed["type"] == "step_start" and parsed.get("sessionID"):
                         new_session_id = parsed["sessionID"]
                     elif parsed.get("usage"):
@@ -2117,13 +2143,29 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
 
         if backend.name == "atomcode" and not _usage_seen and _usage_fallback:
             yield ("usage", _usage_fallback)
+        # Issue #6445：provider 空内容整轮失败（如 atomcode ProviderError exit=1）
+        # 也要带出已完成工作快照，checkpoint 续跑时保留 tool_count，避免整单丢弃。
+        _progress_snapshot = None
+        if _tp is None:
+            log.debug(f"{label}{backend.name} progress tracker unavailable; "
+                      f"failure exit={_exit_code} carries no resumable snapshot")
+        else:
+            try:
+                _progress_snapshot = _tp.build_progress_snapshot(
+                    cwd, _text_sep.join(collected_text), step_count, _tool_count)
+            except Exception as e:  # noqa: BLE001 - 快照降级不阻断收口
+                # 失败收口丢弃已完成工具进度会改变恢复结果，降级本身必须可检索。
+                log.warning(
+                    f"{label}{backend.name} progress snapshot skipped on failure "
+                    f"exit={_exit_code} (cwd={cwd}, tool_count={_tool_count}): {e}")
         yield ("done", {
             "exit_code": _exit_code, "text": _redact(full_text, _tokens),
             "oc_session_id": new_session_id,
             "errors": _final_errors, "stderr": _redact(stderr_output, _tokens),
+            "progress_snapshot": _progress_snapshot,
             # Issue #5281：turn/stream 级 error 帧（引擎 JSONL 解析产出）单列上报，
             # 收口据此写 failure_info.message，优先于任务自述进度叙述。
-            "error_frames": list(error_events),
+            "error_frames": list(error_frames),
             "backend": backend.name, "reader_total": _reader_total, "parsed_count": _parsed_count,
             "text_count": _text_count, "tool_count": _tool_count,
         })

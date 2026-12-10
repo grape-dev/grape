@@ -3,6 +3,10 @@ from __future__ import annotations
 import os
 
 from src.kernel.config import log
+from src.domains.runtime.engine.finish_reason_terms import (
+    FINISH_PROVIDER_EMPTY_RESPONSE,
+    is_retriable_finish_reason,
+)
 
 # 与 engine_model 的解析口径对齐：这些引擎的 provider 由本地配置文件决定。
 _CONFIG_ENGINES = ("hermes", "opencode")
@@ -39,6 +43,73 @@ def _env_key_present(env: dict, extra_names=()) -> str:
         if (env.get(name) or "").strip():
             return name
     return ""
+
+
+#: provider 返回空内容（no content / 无 tool calls）的引擎自报指纹。atomcode 在
+#: provider 网关抖动时把整轮判失败并回报 ``stop_reason=ProviderError``（exit=1），
+#: 这类失败应换 backend 或按 checkpoint 续跑，而不是整单判死、丢弃已完成工具工作
+#: （Issue #6445）。指纹只取引擎自报的空内容句式：``empty response`` 一类短语在本仓
+#: 业务文本里高频出现（如候选模型全失败），按其归类会把普通失败误送入回队通道。
+_EMPTY_RESPONSE_HINTS = (
+    "returned no content",
+    "no content and no tool calls",
+)
+
+#: 归一后的可读原因：落库条目与日志共用同一句，避免各处拼接出不同文案。
+EMPTY_RESPONSE_REASON = "provider returned no content and no tool calls"
+
+
+def is_empty_provider_response(text: str) -> bool:
+    """错误文本是否带引擎自报的「provider 返回空内容且无 tool calls」指纹。
+
+    只认空响应指纹，不把普通超时/权限/业务失败纳入——那些各有独立终态分类；
+    调用方须同时具备结构化信号（atomcode ``stop_reason=ProviderError`` 或
+    ``error_kind=provider_empty_response``）才可据此归类，指纹本身不单独构成判据。
+    """
+    low = str(text or "").lower()
+    if not low:
+        return False
+    return any(hint in low for hint in _EMPTY_RESPONSE_HINTS)
+
+
+#: 引擎把整轮失败回报为 provider 错误的结构化标记（atomcode ``stop_reason`` 落文后）。
+_PROVIDER_ERROR_MARKERS = ("providererror", "provider error")
+
+
+def is_engine_declared_empty_response(text: str) -> bool:
+    """文本是否同时带引擎自报的 provider 错误标记与空内容指纹（Issue #6445）。
+
+    atomcode 把整轮失败回报为 ``stop_reason=ProviderError``（落文形如
+    ``AtomCode turn failed: ProviderError (exit=1)``），空内容指纹描述失败内容。
+    两项同在场才是可归类的空响应；只有指纹（业务文本也可能讨论空响应）或只有
+    ProviderError（上下文超限等非空失败同样如此）都不够。
+    """
+    low = str(text or "").lower()
+    if not low or not is_empty_provider_response(low):
+        return False
+    return any(marker in low for marker in _PROVIDER_ERROR_MARKERS)
+
+
+def classify_provider_response(text: str, *, structured_kind: str = "") -> dict:
+    """归一 provider 响应失败：结构化分类码或引擎自报空内容 → 可重试分类。
+
+    ``structured_kind`` 来自引擎 parse_output 的 ``error_kind``（如
+    ``provider_empty_response``），是首选判据；给出 ``error_kind`` 时按该码直接
+    归类。仅当无结构化码时，才采信文本中「引擎 provider 错误标记 + 空内容指纹」
+    的组合。返回 ``{"kind", "retriable", "reason"}``；非空响应 ``kind`` 为空串。
+    """
+    coded = str(structured_kind or "").strip().lower()
+    if coded:
+        kind = FINISH_PROVIDER_EMPTY_RESPONSE if coded == FINISH_PROVIDER_EMPTY_RESPONSE else ""
+        empty = bool(kind)
+    else:
+        empty = is_engine_declared_empty_response(text)
+        kind = FINISH_PROVIDER_EMPTY_RESPONSE if empty else ""
+    return {
+        "kind": kind,
+        "retriable": is_retriable_finish_reason(kind),
+        "reason": (EMPTY_RESPONSE_REASON if empty else ""),
+    }
 
 
 def validate_engine_llm_provider(engine_name: str, config_path: str | None = None,

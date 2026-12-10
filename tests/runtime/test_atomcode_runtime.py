@@ -98,6 +98,13 @@ if mode in ('empty', 'empty_with_tool'):
 if mode == 'hang':
     import time
     time.sleep(30)
+if mode == 'provider_empty':
+    emit('tool.started', name='read', arguments='{}')
+    emit('tool.started', name='read', arguments='{}')
+    emit('turn.completed', exit_code=1, stop_reason='ProviderError',
+         snapshot_error='the provider returned no content and no tool calls '
+                        '(attempts 6/6, reserved wait ~65-69s/300000ms)')
+    sys.exit(1)
 if mode == 'resume_error':
     emit('run.failed', message='session not found')
     sys.exit(1)
@@ -175,6 +182,25 @@ def test_empty_completion_fails_without_new_session(fake_cli, tmp_path, session_
     assert "session preserved" in done[0]["errors"][-1]
     assert len(fake_cli._atomcode_test_paths) == 1  # no second invocation
     assert all(not path.exists() for path in fake_cli._atomcode_test_paths)
+
+
+def test_provider_empty_turn_preserves_tool_progress(fake_cli, tmp_path):
+    """Issue #6445：provider 空内容整轮失败也要带出已完成 tool 进度（不整单丢弃）。"""
+    from src.domains.runtime.engine.provider_check import is_empty_provider_response
+
+    events = list(fake_cli.stream_agent(
+        "中文\nlong prompt\n", str(tmp_path), session_id="resume-this",
+        backend_name="atomcode", env_extra={"ATOMCODE_TEST_MODE": "provider_empty"},
+    ))
+    done = next(data for kind, data in events if kind == "done")
+    assert done["exit_code"] != 0
+    assert done["tool_count"] == 2
+    assert done["progress_snapshot"]["tool_count"] == 2
+    assert is_empty_provider_response(" ".join(done.get("errors") or []))
+    # Issue #6445：结构化分类码随 error 帧送达收口，不被扁平成 message 文本
+    frames = [f for f in done.get("error_frames") or [] if isinstance(f, dict)]
+    assert frames and frames[-1].get("error_kind") == "provider_empty_response"
+    assert frames[-1].get("retriable") is True
 
 
 def test_cancel_terminates_owned_cli_and_cleans_prompt(fake_cli, tmp_path):

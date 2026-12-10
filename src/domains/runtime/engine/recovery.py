@@ -29,6 +29,31 @@ _DEGRADE_HINT = (
 )
 
 
+def provider_empty_recovery_decision(attempts, max_attempts, tool_count=0) -> dict:
+    """provider 空响应的恢复决策（Issue #6445，纯函数）。
+
+    provider 空内容不是引擎不可用（引擎侧健康正常），因此**不熔断引擎**；但整单
+    丢弃会连带丢弃已完成的工具工作。决策：仍在重试预算内 → 回队续跑，且当已有
+    完成的 ``tool_count`` 时显式标注从 checkpoint 续跑；预算耗尽 → 交回判死链路。
+    """
+    try:
+        attempts = int(attempts or 0)
+        max_attempts = int(max_attempts or 0)
+        tool_count = int(tool_count or 0)
+    except (TypeError, ValueError):
+        attempts, max_attempts, tool_count = 0, 0, 0
+    recover = attempts < max_attempts
+    return {
+        "recover": recover,
+        "resume_from_checkpoint": bool(tool_count) and recover,
+        "tool_count": tool_count,
+        "attempts": attempts,
+        "max_attempts": max_attempts,
+        "reason": ("retry_budget_remaining" if recover
+                   else "retry_budget_exhausted"),
+    }
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
