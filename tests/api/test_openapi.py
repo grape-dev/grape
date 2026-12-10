@@ -775,16 +775,23 @@ def test_x_token_scope_consistency():
 def test_knowledge_entry_scope_matches_committed_contract():
     """Issue #5974：入仓契约副本的 x-token-scope 必须等于当前代码渲染值。
 
-    副本是部署即用的静态回落（`scripts/release_pack.py` 打进发布包），手改副本
-    会声明出代码并不放行的凭据类型；两份副本都要与渲染值一致。
+    `src/api/frontend/shell/openapi.json` 入仓，是部署即用的静态回落
+    （`scripts/release_pack.py` 打进发布包），只会手改而漂移——钉住它。
+    `help/api/openapi.json` 是构建/启动期落盘的规范副本，`.gitignore` 排除且测试期
+    不刷新（`src/api/grape_server.py` 的 test 环境分支），清理过的 checkout 下不存在，
+    因此存在才比对。
     """
     rendered = _schema()["paths"]["/api/knowledge/entry"]["post"]["x-token-scope"]
     # 用户凭据（user_scope）或持有 knowledge:write 的 tk_；tko_ 在依赖处按 scope 403
     assert rendered == "dual", f"渲染值漂移: {rendered!r}"
 
     root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    for rel in ("src/api/frontend/shell/openapi.json", "help/api/openapi.json"):
-        with open(os.path.join(root, rel), encoding="utf-8") as f:
+    copies = ("src/api/frontend/shell/openapi.json", "help/api/openapi.json")
+    for rel in copies:
+        path = os.path.join(root, rel)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
             committed = json.load(f)["paths"]["/api/knowledge/entry"]["post"].get("x-token-scope")
         assert committed == rendered, (
             f"{rel} 的 x-token-scope={committed!r} 与代码渲染值 {rendered!r} 不一致"
