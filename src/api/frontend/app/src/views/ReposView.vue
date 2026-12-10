@@ -546,6 +546,9 @@ const templatesRef = ref(null)
 const crNameRef = ref(null)
 
 const REPO_PAGE_SIZE = 9
+// 补绑请求超时（毫秒）。五源未命中，登记于 docs/issue-6425/pending-values.md。
+// <undecided: 需要上游 P95 与前端超时预算实测>
+const BIND_TIMEOUT_MS = 15000
 const orgMenu = reactive({ open: false })
 const userMenu = reactive({ open: false })
 const createModal = reactive({
@@ -1162,7 +1165,13 @@ function closeBindModal() {
   bindModal.submitting = false
 }
 function _bindUrl(suffix, r) {
-  return '/repos/' + r.owner + '/' + r.name + '/' + suffix
+  // 同名仓跨平台隔离：带实际 repo_key，后端精确解析目标行，不再按候选集取首行
+  const _rk = r.repo_key || ''
+  const _prov = providerFromRepoKey(_rk)
+  const _q = _rk
+    ? '?repo_key=' + encodeURIComponent(_rk)
+    : (_prov ? '?provider=' + encodeURIComponent(_prov) : '')
+  return '/repos/' + r.owner + '/' + r.name + '/' + suffix + _q
 }
 function _afterBind(d) {
   bindModal.submitting = false
@@ -1179,7 +1188,7 @@ function bindByToken() {
   const token = (bindModal.token || '').trim()
   if (!r || !token || bindModal.submitting) return
   bindModal.submitting = true
-  G.API.put(_bindUrl('bot-token', r), { bot_token: token }, 15000)
+  G.API.put(_bindUrl('bot-token', r), { bot_token: token }, BIND_TIMEOUT_MS)
     .then(_afterBind)
     .catch((e) => {
       bindModal.submitting = false
@@ -1191,7 +1200,7 @@ function bindByHostUser() {
   const r = bindModal.repo
   if (!r || bindModal.submitting) return
   bindModal.submitting = true
-  G.API.put(_bindUrl('host-user', r), {}, 15000)
+  G.API.put(_bindUrl('host-user', r), {}, BIND_TIMEOUT_MS)
     .then(_afterBind)
     .catch((e) => {
       bindModal.submitting = false

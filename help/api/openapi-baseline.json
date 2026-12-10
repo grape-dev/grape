@@ -1900,6 +1900,30 @@
               "type": "string",
               "title": "Repo Name"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
           }
         ],
         "requestBody": {
@@ -1972,6 +1996,30 @@
               "type": "string",
               "title": "Repo Name"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
           }
         ],
         "requestBody": {
@@ -39427,6 +39475,16 @@
             "title": "Skill Id",
             "default": 0
           },
+          "soul": {
+            "type": "string",
+            "title": "Soul",
+            "default": ""
+          },
+          "soul_name": {
+            "type": "string",
+            "title": "Soul Name",
+            "default": ""
+          },
           "skill_pending": {
             "type": "string",
             "title": "Skill Pending",
@@ -41556,8 +41614,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "6d6fb5d3b3",
-  "x-generated-at": "2026-12-10T11:30:49.083652+00:00",
-  "change_reason": "merge PR 3478",
-  "updated_at": "2026-12-10T11:30:49.085660+00:00"
+  "x-source-commit": "d3eb51461e",
+  "x-generated-at": "2026-12-10T12:45:26.786454+00:00",
+  "change_reason": "PR 3572: bind endpoints accept provider/repo_key hints",
+  "updated_at": "2026-12-10T12:45:26.788440+00:00"
 }
