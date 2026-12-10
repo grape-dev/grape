@@ -357,7 +357,6 @@ EXPECTED_PUBLIC = {
     # Issue #3427: 显式绑定接口（写入即校验）
     "repos_bot_token_bind": ("put", "/api/repos/{owner}/{repo_name}/bot-token"),
     # Issue #6425: 半截托管补绑托管人（缺推送凭据修复入口）
-    "repos_host_user_bind": ("put", "/api/repos/{owner}/{repo_name}/host-user"),
     "repos_check_name": ("get", "/api/repos/check-name"),
     "repos_create": ("post", "/api/repos/create"),
     "repos_deploy_url": ("get", "/api/repos/deploy-url/{owner}/{repo_name}"),
