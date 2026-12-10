@@ -3382,14 +3382,20 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
         if _owner in ("vod", "issue", "coding", "qa", "sre"):
             _agent = _owner
 
-    # Issue #6141：PR 合入触发自动关单后，close 侧可能先把阶段收口到
-    # pending_review（owner_agent=issue_closed）。此类「阶段未到 sre 且未发布」的形态
-    # 仍需路由到 sre 完成发布；普通 pending_review（人工审核点）维持原路由不变。
-    if event_type == "pull_request_merged" and not _agent and stage == "pending_review" \
-            and _merged_release_pending(repo_key, issue_id, st):
-        _agent = "sre"
-        log.info(f"Pipeline: PR merged + auto-closed issue still pending release "
-                 f"→ route sre (issue={issue_id})")
+    # Issue #6141/#6543：PR 合入时「阶段未到 sre 且未发布」需推进 sre。
+    # - 自动关单收口成 pending_review（owner_agent=issue_closed）→ 补路由 sre；
+    # - 合入发生在 coding 阶段（阶段矩阵默认回派 coding）→ 直接推进 sre，
+    #   否则 sre 永不派发、后续再被自动关单收口成终态形成静默断链。
+    # 已到 sre/done 或已发布时 _merged_release_pending=False，维持原路由不变。
+    if event_type == "pull_request_merged" and _merged_release_pending(repo_key, issue_id, st):
+        if stage == "coding" and _agent == "coding":
+            _agent = "sre"
+            log.info(f"Pipeline: PR merged at coding stage + release pending "
+                     f"→ route sre (issue={issue_id})")
+        elif not _agent and stage == "pending_review":
+            _agent = "sre"
+            log.info(f"Pipeline: PR merged + auto-closed issue still pending release "
+                     f"→ route sre (issue={issue_id})")
 
     # 特例已由 _STAGE_EVENT_AGENT_MAP 表驱动处理：
     # pull_request_updated + coding → qa（weekly-02 修复 Issue #46：QA↔coding 回流闭环）
@@ -3399,14 +3405,16 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
 
 
 def _merged_release_pending(repo_key: str, issue_id: str, stage_info: dict | None) -> bool:
-    """Issue #6141：PR merged 时该 Issue 是否仍待 sre 发布。
+    """Issue #6141/#6543：PR merged 时该 Issue 是否仍待 sre 发布。
 
     放宽 merged→sre 的推进：结单侧先把 Issue「合入自动关单」（收口成
     ``pending_review`` 且 ``owner_agent=issue_closed``，或已 ``completed/issue_closed``）
     后，发布侧仍可继续推进。判定统一由 ``issues_center.issue_pending_release`` 承载
     「阶段未到 sre 且未被标记为已发布」，已到 sre/done 或已完成发布则幂等跳过。
 
-    普通 ``pending_review``（人工审核点、非自动关单）不在此放宽，维持原路由/推进逻辑。
+    ``qa`` 与 ``coding`` 阶段均按待发布判定放宽（#6543 补齐 coding 阶段：合入发生在
+    coding 时必须推进 sre 而非回派 coding）。普通 ``pending_review``（人工审核点、
+    非自动关单）不在此放宽，维持原路由/推进逻辑。
     """
     _stage = str((stage_info or {}).get("stage") or "").strip().lower()
     _owner = str((stage_info or {}).get("owner_agent") or "").strip().lower()
@@ -3416,8 +3424,8 @@ def _merged_release_pending(repo_key: str, issue_id: str, stage_info: dict | Non
         # 仅自动关单收口（owner=issue_closed）放宽；普通审核点维持原逻辑。
         if _owner != "issue_closed":
             return False
-    elif _stage != "qa":
-        # 保持 vod/issue/coding 等原有路由/推进行为不变（其目标由阶段矩阵决定）。
+    elif _stage not in ("qa", "coding"):
+        # 保持 vod/issue 等原有路由/推进行为不变（其目标由阶段矩阵决定）。
         return False
     try:
         from src.domains.runtime.issues_center import issue_pending_release
