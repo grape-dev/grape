@@ -384,5 +384,6 @@
   "next_page": "Next page",
   "please_fill": "Enter: ",
   "value_suffix": "value",
-  "config_value": "Value"
+  "config_value": "Value",
+  "soul_unbind_option": "No skill — use a custom Soul"
 }

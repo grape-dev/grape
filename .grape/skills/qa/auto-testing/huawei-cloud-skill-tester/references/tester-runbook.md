@@ -83,14 +83,28 @@ grep -rn -i -E "access[_-]?key|secret[_-]?key" <skill_dir> --include="*.md" --in
 
 ## 流程 4 · 报告（Issue 评论 + PR 评论——必做，两次都要发）
 
+
+> 临时目录：见仓库根 `references/temp-dir-snippet.md`。以下 `"$RUN/..."` 均指该片段的 `$RUN`（每次运行唯一子目录），禁止改回绝对临时路径或固定文件名。
+
+```bash
+TMP="${TASK_TMPDIR:-${SESSION_DIR:-}}"
+[ -n "$TMP" ] || TMP="$(mktemp -d)" || exit 1
+mkdir -p "$TMP" 2>/dev/null || TMP="$(mktemp -d)" || exit 1
+if ! ( : > "$TMP/.grape-write-probe.$$" ) 2>/dev/null; then
+  TMP="$(mktemp -d)" || exit 1
+fi
+rm -f "$TMP/.grape-write-probe.$$" 2>/dev/null
+RUN="$(mktemp -d "$TMP/run.XXXXXX")" || exit 1
+```
+
 ```bash
 # ⚠️ 测试完成后必须发 Issue 评论 + PR 评论（固定标记开头；详细格式见 references/acceptance-criteria.md 报告段）：
 # Issue 评论（长 body 先写文件再 --json @file）：
-cat > /tmp/tester-issue-comment.json <<'EOF'
+cat > "$RUN/tester-issue-comment.json" <<'EOF'
 {"body":"[QA Agent] ✅ 测试通过\n\n## Skill 测试报告：<skill-name> v<version>\n\n| 检查项 | 状态 | 证据 | 说明 |\n|--------|------|------|------|\n| 三轨八阶段流水线 | ✅ | PASS: N FAIL: M | 真实/DRYRUN 模式 |\n| 规范检查 | ✅ | yaml/命名/四件套 | 对表逐项 |\n| 安全扫描 | ✅ | gitleaks 0 处 | 无密钥 |\n\n## 结论\n✅ 测试通过，可合并发布"}
 EOF
 grape git-repo issues comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" \
-  --number "$ISSUE_NUMBER" --json @/tmp/tester-issue-comment.json --json-out
+  --number "$ISSUE_NUMBER" --json @"$RUN/tester-issue-comment.json" --json-out
 # PR 评论：
 grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" \
   --number "$PR_NUMBER" --json '{"body": "[QA Agent] ✅ 测试通过"}' --json-out

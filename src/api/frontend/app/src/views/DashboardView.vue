@@ -81,11 +81,12 @@
                   <button
                     type="button"
                     class="ap-nd-engbtn dbv-skillbtn"
-                    :class="{ 'is-unset': !(node.skill_display_name || node.skill) }"
+                    :class="{ 'is-unset': !(node.skill_display_name || node.skill) && !soulText(node) }"
+                    :title="nodeSoulTitle(node)"
                     @click.stop="openSkillModal(node.id)"
                   >
                     <span class="dbv-skillbtn-t">{{
-                      node.skill_display_name || node.skill || t('select_skill')
+                      nodeSkillDisplay(node)
                     }}</span>
                   </button>
                   <span v-if="node.is_user_skill" class="dbv-skill-badge">{{
@@ -415,11 +416,12 @@
                       v-if="flowEditing"
                       type="button"
                       class="ap-nd-engbtn dbv-skillbtn"
-                      :class="{ 'is-unset': !(node.skill_display_name || node.skill) }"
+                      :class="{ 'is-unset': !(node.skill_display_name || node.skill) && !soulText(node) }"
+                      :title="nodeSoulTitle(node)"
                       @click.stop="openSkillModal(node.id)"
                     >
                       <span class="dbv-skillbtn-t">{{
-                        node.skill_display_name || node.skill || t('select_skill')
+                        nodeSkillDisplay(node)
                       }}</span>
                     </button>
                     <span v-else-if="nodeSkill(node)" class="dbv-skillname">{{
@@ -1010,7 +1012,7 @@
           <div class="skm-soul-hint">{{ t('soul_edit_hint') }}</div>
           <textarea
             v-model="skillPanel.soulDraft"
-            class="skm-soul-input dbv-soul-input"
+            class="skm-soul-input dbv-soul-input skm-soul-input--grow"
             :placeholder="t('soul_placeholder')"
           ></textarea>
           <div class="dbv-soul-count" :class="{ over: skillPanel.soulDraft.length > SOUL_MAX_LEN }">
@@ -1023,27 +1025,17 @@
 
         <div v-if="skillPanel.mode === 'skills'" class="skm-well">
           <div class="skm-list">
-            <button
-              type="button"
-              class="skm-row skm-row--none"
-              :class="{ on: !skillPanel.current && !skillPanel.currentKey && !skillPanel.soulDraft.trim() }"
-              @click="selectSkill('', '')"
-            >
-              <span class="skm-num">—</span>
-              <span class="skm-body">
-                <span class="skm-name">{{ t('skill_unbind') }}</span>
-              </span>
-              <span class="skm-tick"></span>
-            </button>
+            <!-- Issue #6525 终版口径（2026-12-10）：「不绑定技能」与「自定义 Soul」
+                 合并为一个选项；点击后弹窗内容区原地变输入框（可编辑可拖高）。 -->
             <button
               type="button"
               class="skm-row skm-row--soul"
-              :class="{ on: skillPanel.mode === 'soul' || !!skillPanel.soulDraft.trim() }"
+              :class="{ on: (!skillPanel.current && !skillPanel.currentKey) || !!skillPanel.soulDraft.trim() }"
               @click="enterSoulMode()"
             >
               <span class="skm-num">✦</span>
               <span class="skm-body">
-                <span class="skm-name">{{ t('soul_mode_soul') }}</span>
+                <span class="skm-name">{{ t('soul_unbind_option') }}</span>
                 <span class="skm-desc">{{ t('soul_option_desc') }}</span>
               </span>
               <span class="skm-tick"></span>
@@ -1646,7 +1638,7 @@ import {
   sceneCreatePayload,
   sceneCreateDoneTarget,
 } from '../lib/linked-repo.js'
-import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 
 const G = globalThis
 
@@ -3228,14 +3220,24 @@ function nodeSoulTitle(node) {
   if (firstLine) return firstLine.length > 60 ? firstLine.slice(0, 60) + '…' : firstLine
   return String((node && node.soul_name) || '').trim() || t('soul_mode_soul')
 }
+
+// Issue #6525：节点卡技能位显示——soul 节点显示 Soul 标识（非默认技能名/空占位）。
+function nodeSkillDisplay(node) {
+  if (soulText(node) && !String((node && node.skill) || '').trim()) {
+    return '✦ ' + t('soul_mode_soul')
+  }
+  return (node && (node.skill_display_name || node.skill)) || t('select_skill')
+}
+
 function nodeSkill(node) {
   const tag = node.tag || node.id
+  // Issue #6525：soul-only 节点（skill 空、soul 非空）优先显示 Soul 标识——
+  // 服务端回读的残留 skill_display_name / agents 默认技能名都不得覆盖它。
+  if (soulText(node) && !String((node && node.skill) || '').trim()) {
+    return '✦ ' + t('soul_mode_soul')
+  }
   const explicit = node.skill_display_name || node.skill || ''
   if (explicit) return explicit
-  // Issue #5999：soul-only 节点优先展示 Soul，不能被 agents 默认技能覆盖。
-  if (node && node.soul && String(node.soul).trim()) {
-    return String(node.soul_name || '').trim() || t('soul_mode_soul')
-  }
   const ag = agents.value.find((a) => a.agent_type === tag) || {}
   return ag.skill_display_name || ag.skill || ''
 }
@@ -3727,6 +3729,14 @@ function resetScopeViolations(list) {
 // Issue #6525：Soul 编辑入口收敛进技能选择弹窗（弹窗内容区原地切换，UI 单选语义）
 function enterSoulMode() {
   skillPanel.mode = 'soul'
+  // 自动聚焦并给足初始高度（可继续向下拖高）
+  nextTick(function () {
+    const el = document.querySelector('.skm-soul-input--grow')
+    if (el) {
+      el.focus()
+      el.style.height = Math.max(240, Math.min(560, 26 * (String(skillPanel.soulDraft || '').split('\n').length + 5))) + 'px'
+    }
+  })
 }
 function openSoulModal(agentType) {
   openSkillModal(agentType, 'soul')
@@ -6100,6 +6110,41 @@ onBeforeUnmount(function () {
   vertical-align: middle;
 }
 /* Issue #5999/#6525：场景节点 Soul —— 弹窗内编辑区、徽标 */
+
+/* ═══ Issue #6525 终版：合并「不绑定技能+自定义 Soul」选项 · 原地大输入框 ═══ */
+.skm-soul-input--grow {
+  width: 100%;
+  min-height: 220px;
+  max-height: 60vh;
+  resize: vertical;
+  font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, Consolas, monospace);
+  font-size: 13px;
+  line-height: 1.7;
+  padding: 14px 16px;
+  border: 1px solid var(--line, #ddd);
+  border-radius: 10px;
+  background: var(--bg, #fafafa);
+  color: var(--ink, #222);
+  outline: none;
+}
+.skm-soul-input--grow:focus {
+  border-color: var(--r, #b5654d);
+  box-shadow: 0 0 0 3px rgba(181, 101, 77, 0.08);
+}
+.skm-soul-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+}
+.skm-soul-editor .dbv-soul-count {
+  margin-top: 2px;
+}
+.skm-row--soul .skm-num {
+  color: var(--r, #b5654d);
+}
+
 .dbv-soul-input {
   width: 100%;
   box-sizing: border-box;

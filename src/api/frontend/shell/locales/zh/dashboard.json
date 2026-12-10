@@ -384,5 +384,6 @@
   "next_page": "下一页",
   "please_fill": "请填入：",
   "value_suffix": "的值",
-  "config_value": "配置值"
+  "config_value": "配置值",
+  "soul_unbind_option": "不绑定技能，改用自定义 Soul"
 }

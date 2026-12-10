@@ -5406,6 +5406,19 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         _pipe_skill = resolve_skill_from_pipeline(repo_key, agent_type, scene_id=_issue_scene, user_id=_issue_scene_uid)
         if _pipe_skill:
             skill_name = _pipe_skill
+        else:
+            # Issue #5999 修复（2026-12-10，用户口径「有 soul 即无 skill」）：
+            # soul-only 节点（节点 skill 空、soul 非空）必须清空会话默认技能——
+            # 会话表 skill 是旧的 agent 配置，不清掉会让 Skill 段照注入，
+            # 与场景节点的单选语义冲突（scene_node_dual_binding 误报）。
+            _node_soul_raw = resolve_soul_from_pipeline(
+                repo_key, agent_type, scene_id=_issue_scene, user_id=_issue_scene_uid)
+            if _node_soul_raw:
+                skill_name = ""
+                skill_id = 0
+                skill_path = ""
+                log.info(f"Pipeline (plugin): soul-only node, clear session skill "
+                         f"(agent={agent_type} scene={_issue_scene})")
             # 同步更新 skill_id 和 skill_path，否则执行时仍用旧 skill_id 查到旧 skill
             # Issue #979: 节点 skill_id 权威优先（三档同名锁定用户选择的档位），
             # 无 id/失效 → 名字降级（repo→official，Issue #3789）+ warning
