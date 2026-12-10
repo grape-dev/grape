@@ -47,7 +47,8 @@ def test_invalidate_user_repos_marks_stale_and_preserves_data():
     user_db.clear_user_repos(uid)
 
 
-def _patch_member_deps(monkeypatch, cached_repos, fresh_repos, synced_at):
+def _patch_member_deps(monkeypatch, cached_repos, fresh_repos, synced_at,
+                       providers=("gitcode",)):
     from src.domains.mgmt.routes import repos as repos_route
     from src.domains.mgmt.auth import grape_account_db as acct_db
     from src.domains.platform import visibility
@@ -70,7 +71,7 @@ def _patch_member_deps(monkeypatch, cached_repos, fresh_repos, synced_at):
 
     monkeypatch.setattr(repos_route.user_db, "save_user_repos", _save)
     monkeypatch.setattr(acct_db, "list_platform_links",
-                        lambda uid: [{"provider": "gitcode", "token_usable": True}])
+                        lambda uid: [{"provider": p, "token_usable": True} for p in providers])
     monkeypatch.setattr(visibility, "is_platform_visible", lambda p: True)
 
     def _fetch(user, provider, fn, *a, **kw):
@@ -143,6 +144,11 @@ def test_experience_reports_host_failure(monkeypatch):
                         lambda tid: {"template": {"default_repo_name": "demo-repo", "id": "demo-tpl"}})
     monkeypatch.setattr(oauth_token, "with_oauth_token",
                         lambda user, provider, fn, *a, **kw: "u_2121")
+    monkeypatch.setattr(scenes_route, "with_oauth_token",
+                        lambda user, provider, fn, *a, **kw: "u_2121")
+    from src.domains.mgmt.auth import grape_account_db as acct_db
+    monkeypatch.setattr(acct_db, "list_platform_links",
+                        lambda uid: [{"provider": "gitcode", "token_usable": True}])
 
     async def _fake_create(req, user):
         return {"full_name": "u_2121/demo-repo", "webhook_id": 0,
@@ -189,6 +195,11 @@ def test_experience_host_error_extracts_dict_message(monkeypatch):
                         lambda tid: {"template": {"default_repo_name": repo_name, "id": "demo-tpl"}})
     monkeypatch.setattr(oauth_token, "with_oauth_token",
                         lambda user, provider, fn, *a, **kw: "u_2121")
+    monkeypatch.setattr(scenes_route, "with_oauth_token",
+                        lambda user, provider, fn, *a, **kw: "u_2121")
+    from src.domains.mgmt.auth import grape_account_db as acct_db
+    monkeypatch.setattr(acct_db, "list_platform_links",
+                        lambda uid: [{"provider": "gitcode", "token_usable": True}])
 
     def _raise_host(*a, **kw):
         raise HTTPException(status_code=403, detail={
@@ -234,6 +245,11 @@ def test_experience_avoids_duplicate_host_warning_prefix(monkeypatch):
                         lambda tid: {"template": {"default_repo_name": repo_name, "id": "demo-tpl"}})
     monkeypatch.setattr(oauth_token, "with_oauth_token",
                         lambda user, provider, fn, *a, **kw: "u_2121")
+    monkeypatch.setattr(scenes_route, "with_oauth_token",
+                        lambda user, provider, fn, *a, **kw: "u_2121")
+    from src.domains.mgmt.auth import grape_account_db as acct_db
+    monkeypatch.setattr(acct_db, "list_platform_links",
+                        lambda uid: [{"provider": "gitcode", "token_usable": True}])
 
     async def _fake_create(req, user):
         return {"full_name": "u_2121/" + repo_name, "webhook_id": 0,
@@ -261,6 +277,8 @@ def test_host_repo_github_success_invalidates_cache(monkeypatch, existing_webhoo
 
     monkeypatch.setattr(repos_route, "get_user_github_token_with_refresh",
                         lambda *a, **kw: "gh-token")
+    monkeypatch.setattr(repos_route, "get_user_token_for",
+                        lambda *a, **kw: "gh-token")
     monkeypatch.setattr(user_db, "get_webhook_url",
                         lambda: "http://localhost/webhook/gitcode")
     monkeypatch.setattr(user_db, "get_global_github_bot_token", lambda: "bot-token")
@@ -272,9 +290,13 @@ def test_host_repo_github_success_invalidates_cache(monkeypatch, existing_webhoo
         return fn("gh-token")
 
     monkeypatch.setattr(repos_route, "with_oauth_token", _fake_with_oauth)
-    monkeypatch.setattr(repo_manager, "find_existing_github_webhook",
-                        lambda *a, **kw: existing_webhook)
-    monkeypatch.setattr(repo_manager, "setup_github_webhook", lambda *a, **kw: 7778)
+    monkeypatch.setitem(repo_manager._WEBHOOK_FUNC_FAMILIES, "github_web",
+                        (lambda *a, **kw: existing_webhook,
+                         lambda *a, **kw: 7778,
+                         lambda *a, **kw: True))
+    monkeypatch.setattr(repos_route, "ensure_github_hook_consistent",
+                        lambda *a, **kw: {"action": "ok"})
+    monkeypatch.setattr(user_db, "get_webhook_secret", lambda repo_key: "stored-secret")
     monkeypatch.setattr(repos_route, "_try_github_bot_collaborator",
                         lambda *a, **kw: {"bot_collaborator_needed": False})
     monkeypatch.setattr(onboarding, "cleanup_stale_repo_data", lambda *a, **kw: None)
@@ -335,7 +357,8 @@ def test_remove_managed_repo_resets_join_and_refreshes_list(monkeypatch):
             "full_name": "2121owner/unhost-demo", "owner": "2121owner", "name": "unhost-demo",
             "role": "Admin", "is_admin": True, "repo_key": repo_key,
         }]
-        calls = _patch_member_deps(monkeypatch, cached, fresh, "")
+        calls = _patch_member_deps(monkeypatch, cached, fresh, "",
+                                   providers=("github",))
         member = repos_route.list_member_repos(USER, provider="", refresh=0)
         # Issue #3356: 缓存失效先返回旧缓存（stale-while-revalidate），后台刷新
         assert member["_cached"] is True
@@ -344,7 +367,7 @@ def test_remove_managed_repo_resets_join_and_refreshes_list(monkeypatch):
         assert target["is_joined"] is False
         assert target["is_hosted"] is False, "解除托管后应回到未托管列表"
 
-        key = repos_route._member_refresh_key(uid, ["gitcode"])
+        key = repos_route._member_refresh_key(uid, ["github"])
         assert repos_route._wait_member_refresh(key, 5), "后台刷新未完成"
         assert calls["saved"] is not None, "缓存失效后应向 VCS 回源并落库"
     finally:
