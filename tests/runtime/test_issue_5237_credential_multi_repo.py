@@ -251,6 +251,31 @@ def test_scope_change_to_repo_multi_then_user_clears_bindings():
     assert vis(cid, "user", "bob", "", "") is False
 
 
+def test_non_repo_scope_rejects_repo_keys_and_leaves_no_bindings():
+    """A9：非 repo 作用域传 repo_key 不得写出绑定行，也不能让非成员可见。"""
+    user = _seed_user("privacy-owner", ["acme/a"])
+    cid = _mk_cred("privacy", scope="user", owner_id="", owner_name=user["username"])
+
+    # 入口拒绝：user scope 携带 repo_key → 明确 400，不落任何绑定
+    with pytest.raises(HTTPException) as ei:
+        change_credential_scope(
+            str(cid), CredScopeBody(scope="user", repo_key="acme/x"), user=user)
+    assert ei.value.status_code == 400
+    assert ei.value.detail.get("error_code") == "repo_key_not_allowed"
+    assert rtp.credential_repo_keys(cid) == []
+
+    # 原语兜底：非 repo 作用域即便给了 keys 也只清空、不插绑定行
+    assert rtp.set_credential_repos(cid, ["acme/x"], scope="user") == []
+    assert rtp.credential_repo_keys(cid) == []
+
+    vis = _make_visible_credential_fn(user["username"], set())
+    assert vis(cid, "user", user["username"], "", "") is True
+    assert vis(cid, "user", "bob", "", "") is False
+    # 非成员按该绑定仓查询也看不到（绑定表分支须收敛到 repo scope）
+    assert cid not in rtp.credential_ids_visible(
+        uname="bob", repo_keys=["gitcode:acme/x"])
+
+
 def test_global_scope_unaffected_by_bindings():
     cid = _mk_cred("glob", scope="global", owner_id="", owner_name="")
     vis = _make_visible_credential_fn("anyone", set(), repo_filter="acme/z")
