@@ -1,5 +1,5 @@
 {
-  "files_scanned": 981,
+  "files_scanned": 983,
   "stats": {
     "total": 62,
     "bare": 62,
@@ -833,7 +833,7 @@
     },
     {
       "file": "src/domains/runtime/engine/plugin_state.py",
-      "line": 100,
+      "line": 107,
       "func": "_read_registry_plugins",
       "host": "runtime",
       "status": "bare",
@@ -846,7 +846,7 @@
     },
     {
       "file": "src/domains/runtime/engine/plugin_state.py",
-      "line": 122,
+      "line": 129,
       "func": "_read_disabled_plugin_names",
       "host": "runtime",
       "status": "bare",
@@ -859,7 +859,7 @@
     },
     {
       "file": "src/domains/runtime/engine/plugin_state.py",
-      "line": 135,
+      "line": 144,
       "func": "_hidden_plugin_names",
       "host": "runtime",
       "status": "bare",
@@ -872,7 +872,7 @@
     },
     {
       "file": "src/domains/runtime/storage/plugin_sync.py",
-      "line": 41,
+      "line": 42,
       "func": "_category_id_by_name",
       "host": "runtime",
       "status": "bare",
@@ -885,7 +885,7 @@
     },
     {
       "file": "src/domains/runtime/storage/plugin_sync.py",
-      "line": 71,
+      "line": 72,
       "func": "sync_official_plugins_to_db",
       "host": "runtime",
       "status": "bare",
@@ -898,7 +898,7 @@
     },
     {
       "file": "src/domains/runtime/storage/plugin_sync.py",
-      "line": 131,
+      "line": 132,
       "func": "sync_official_plugins_to_obs",
       "host": "runtime",
       "status": "bare",
