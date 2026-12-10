@@ -447,7 +447,10 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
 #     disabled/hidden 返回 None（fail-closed，复用既有 registry-only 降级链），
 #     registry 返回 []；
 #   · 探测走 schema_probe 双方言（MySQL 查 information_schema，视图列也在其中；
-#     sqlite 走 PRAGMA），探测失败按缺列降级（schema_probe 既有契约）。
+#     sqlite 走 PRAGMA）。探测失败口径不对称是有意的：column_exists 自身失败
+#     按缺列（fail-closed，守住安全过滤）；外层组装失败按在位（fail-open，
+#     守卫故障不拦读取）——与 token_resolver 侧「凭据读取保可用」的 fail-open
+#     互补：安全过滤宁可误降级，凭据读取宁可多试一次。
 _REGISTRY_SCOPE_COLUMNS = ("scope", "owner_id")
 _REGISTRY_SCOPE_MIGRATION = "202612040006"
 _REGISTRY_SCOPE_REMEDIATION = (
@@ -470,8 +473,15 @@ def reset_registry_scope_probe() -> None:
 def _registry_scope_columns_present() -> bool:
     """grape_t_plugin_registry 的 scope/owner_id 契约列在当前库是否在位。
 
-    每进程探测一次并缓存；缺列只产出一条 ERROR（含修复命令），探测异常不抛
-    （column_exists 契约：失败按缺列返回 False，与调用方降级口径一致）。
+    每进程探测一次并缓存；缺列只产出一条 ERROR（含修复命令）。
+
+    探测失败的两种口径（均不抛异常，读取继续按降级链走）：
+      · ``column_exists`` 自身失败（方言/权限异常）→ 返回 False，按缺列处理
+        ——fail-closed：这里守住的是**安全过滤**（disabled/hidden 可见性名单），
+        探测故障误判缺列只是退到 registry-only 降级，误判在位才会放行越权数据；
+      · 外层组装探测（import/cursor）失败 → 缺列清单为空，按列在位处理
+        ——fail-open：守卫自身故障不应拦截读取（保持原行为），读取路径随后
+        自行失败并走各自的既有降级。
     """
     global _registry_scope_state
     if _registry_scope_state is not None:

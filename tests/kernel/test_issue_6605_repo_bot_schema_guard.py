@@ -98,6 +98,7 @@ def test_rc_schema_missing_skips_rc_sql_and_warns_once(monkeypatch, caplog):
     assert len(errs) == 1
     msg = errs[0].getMessage()
     assert "grape_t_repo_credentials" in msg and "cred_type" in msg
+    assert "202611220001" in msg
     assert "domain_view_freshness" in msg
     # 每进程一条：再解析不新增告警
     _strategy(rk)._resolve_bot_token(rk, "bot_gitcode_token")

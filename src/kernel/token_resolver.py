@@ -517,6 +517,7 @@ def _legacy_fallback_log(repo_key: str, field: str) -> None:
 _rc_schema_guard_state: "dict | None" = None
 _rc_schema_guard_resolved: bool = False
 _rc_schema_guard_warned: bool = False
+_RC_SCHEMA_MIGRATION = "202611220001"
 _RC_SCHEMA_REMEDIATION = (
     "确认 owner(insight) 库 grape_t_repo_credentials 基表在位后，执行 "
     "python3 scripts/domain_view_freshness.py --repair 重建非 owner 库跨域视图，"
@@ -558,7 +559,7 @@ def _rc_schema_state() -> "dict | None":
 
 
 def _warn_rc_schema_missing(missing) -> None:
-    """rc 契约列缺失的一次性 ERROR（含表/缺列/修复命令；每进程一条）。"""
+    """rc 契约列缺失的一次性 ERROR（含表/缺列/期望迁移/修复命令；每进程一条）。"""
     global _rc_schema_guard_warned
     if _rc_schema_guard_warned:
         return
@@ -566,9 +567,9 @@ def _warn_rc_schema_missing(missing) -> None:
     log.error(
         "RepoBotToken: grape_t_repo_credentials 契约列缺失（missing=%s）——"
         "rc 读取停用（本进程跳过 rc 查询，rc miss 每次解析回落 legacy 列）；"
-        "remediation: %s",
+        "期望迁移 %s；remediation: %s",
         ",".join(str(m) for m in (missing or [])) or "unknown",
-        _RC_SCHEMA_REMEDIATION)
+        _RC_SCHEMA_MIGRATION, _RC_SCHEMA_REMEDIATION)
 
 
 class RepoBotToken(TokenStrategy):
