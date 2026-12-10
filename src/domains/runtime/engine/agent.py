@@ -6021,7 +6021,18 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
 
 
 def _read_local_worker_version() -> str:
-    from src.domains.runtime.engine.os_adapter import is_windows, version_file
+    """读取本机 Worker 安装包版本（install-worker.sh / .ps1 写入）。
+
+    路径统一走 os_adapter.version_file()：config_dir() 优先消费安装脚本
+    落成的事实键 GRAPE_WORKER_CONFIG_DIR（自定义 --dir 实例 = <install>/etc；默认
+    目录 = /etc/grape 或 ~/.grape），与写侧单一事实源，不再四处推导。
+
+    兜底：戳文件缺失（手工部署 / 写戳失败）时退回读安装包自带的 VERSION。
+    没有兜底的话本地版本恒为 ""，心跳每次都比对失败 → 每个检查周期都触发一次升级，
+    表现为"升级循环"（下载 35MB 包 + 重启 worker）。戳文件在位时行为不变。
+    （2026-10-21 恢复：fbc499c4a 误删，67b11da14 为 2026-10-18 worker 升级死循环事故加的防线。）
+    """
+    from src.domains.runtime.engine.os_adapter import version_file
     # [凭据目录 i7 漏迁移恢复] 沙箱 worker 版本戳在凭据状态目录 etc/ 下
     # (/opt/grape-cw/<cred_uid8>/etc/worker.version)——systemd WorkingDirectory=该目录,
     # 按 cwd 优先读; 读不到(普通 worker/裸跑)回落原路径。漏改后果: local 版本
@@ -6037,12 +6048,7 @@ def _read_local_worker_version() -> str:
                 return got
         except Exception:
             pass
-    if is_windows():
-        vp = version_file()
-    elif os.environ.get("RUNTIME_ROOT_MODE") == "1" or (hasattr(os, "geteuid") and os.geteuid() == 0):
-        vp = "/etc/grape/worker.version"
-    else:
-        vp = os.path.join(os.path.expanduser("~"), ".grape", "worker.version")
+    vp = version_file()
     try:
         with open(vp, "r", encoding="utf-8") as f:
             got = f.read().strip()
@@ -6118,6 +6124,11 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
 
         _install_dir = _own_install_dir()
 
+        # [F4 中改 2026-12-10] 源码裸跑形态（无 VERSION）不得补传 --dir：安装器
+        # 会把包解压进该目录（= 源码树）。裸跑形态回落既有行为（不传 --dir，
+        # 安装进默认目录），避免把开发树当安装根。
+        _install_has_version = os.path.isfile(os.path.join(_install_dir, "VERSION"))
+
         _upgrade_env = dict(os.environ)
         _upgrade_env["TOKEN"] = token
 
@@ -6126,17 +6137,18 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             result = await asyncio.to_thread(
                 subprocess.run,
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", tmp_script,
-                 "-Token", token, "-Server", server, "-Dir", _install_dir]
+                 "-Token", token, "-Server", server] + (["-Dir", _install_dir] if _install_has_version else [])
                 + (["-Device", device_name] if device_name else []),
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600, env=_upgrade_env
             )
         else:
-            # [沙箱迁移/spec §4.2] install-worker.sh 已删 --dir（安装目录由 whoami 派生，
-            # 重复安装自认家门）；这里不再传 --dir，防升级命令 60s 循环报错（.17 实测）
-            log.info(f"Auto-upgrade: running install-worker.sh (whoami-derived dir)")
+            # 自动升级必须传 --dir：安装目录不由 whoami 派生（whoami 只回
+            # cred_type，普通 worker 的自定义目录与默认目录无差别）——不传则
+            # 装进默认目录，旧 unit 指旧目录死掉。与 Windows 分支同口径。
+            log.info(f"Auto-upgrade: running install-worker.sh (dir={_install_dir})")
             result = await asyncio.to_thread(
                 subprocess.run,
-                ["bash", tmp_script, "--server", server],
+                ["bash", tmp_script, "--server", server] + (["--dir", _install_dir] if _install_has_version else []),
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600, env=_upgrade_env
             )
 

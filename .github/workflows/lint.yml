@@ -56,6 +56,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_5284_session_gitdir_alternates.py \
             tests/runtime/test_issue_5359_missing_registered_worktree.py
+      - name: Worker config-dir instance split regression
+        # PR #3546 QA C-2：root 放行快照/自动升级 --dir 等此前只在本地跑，CI 无入口。
+        # os_adapter 为本 PR 核心判据套件，一并登记（跨形态用例均显式注入形态）。
+        run: |
+          python -m pytest -q tests/runtime/test_worker_auto_upgrade.py \
+            tests/runtime/test_os_adapter.py \
+            tests/scripts/test_issue_3602_root_engine_env.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。

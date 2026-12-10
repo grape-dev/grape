@@ -123,11 +123,21 @@ if (-not $Server) {
 }
 $Server = $Server.TrimEnd('/')
 
+if (-not $Dir) {
+    # 设备名复用块要按 $Dir 定位实例 runtime.env，必须先落定默认安装目录。
+    $Dir = Join-Path $HOME "grape"
+}
+
 if (-not $Device) {
     # 已有安装记录过设备名就沿用。auto-upgrade 重跑本脚本时不带 -Device，
     # 若在此回落到「worker-<主机名>」，设备名与引擎实例名会漂移，
     # 服务端按实例名派发随之失效（任务卡在 runtime_id=None）。
-    $existingEnvFile = Join-Path (Join-Path $HOME ".grape") "runtime.env"
+    # 配置目录实例化后实例位置优先（自定义 -Dir 的 runtime.env 在 <Dir>\etc），
+    # 共享位置只作回落（默认目录形态）。
+    $existingEnvFile = Join-Path (Join-Path $Dir "etc") "runtime.env"
+    if (-not (Test-Path $existingEnvFile)) {
+        $existingEnvFile = Join-Path (Join-Path $HOME ".grape") "runtime.env"
+    }
     if (Test-Path $existingEnvFile) {
         $existingDevice = (Select-String -Path $existingEnvFile -Pattern '^RUNTIME_DEVICE_NAME=(.+)$' -ErrorAction SilentlyContinue |
                            Select-Object -First 1)
@@ -144,11 +154,20 @@ if (-not $Device) {
     $Device = "worker-" + ($rawHost.ToLower() -replace '[^a-z0-9]','-' -replace '-+','-' -replace '^-|-$','')
 }
 
-if (-not $Dir) {
-    $Dir = Join-Path $HOME "grape"
-}
 $Venv = Join-Path $Dir ".venv"
-$CfgDir = Join-Path $HOME ".grape"
+# Config dir follows the install dir (same judgement as install-worker.sh):
+# the default dir keeps the shared ~/.grape; a custom -Dir owns <install>\etc.
+# The fact lands in runtime.env (GRAPE_WORKER_CONFIG_DIR — dedicated key; the
+# repo already consumes GRAPE_CONFIG_DIR with three other semantics) so the
+# worker-side read consumes it instead of re-deriving. Default-dir installs do
+# NOT export the key at all (shared paths, no env pollution).
+$DefaultDir = Join-Path $HOME "grape"
+if (([System.IO.Path]::GetFullPath($Dir)) -ne ([System.IO.Path]::GetFullPath($DefaultDir))) {
+    $CfgDir = Join-Path $Dir "etc"
+    Log "Config dir: $CfgDir (custom install dir, instance-private)"
+} else {
+    $CfgDir = Join-Path $HOME ".grape"
+}
 $EnvFile = Join-Path $CfgDir "runtime.env"
 $VersionFile = Join-Path $CfgDir "worker.version"
 
@@ -236,6 +255,10 @@ function restore_upgrade_backup {
     $script:rolledBackVersion = "$restoredVer"
     Log "Restored old code ($restoredVer)"
     # 重启旧 agent
+    # Start-Process (Windows PowerShell 5.1) has no -Environment parameter (7.4+ only).
+    # Set the fact key process-level instead: the child inherits it.
+    # Custom -Dir installs only (default dir keeps the shared path, no key).
+    if ($CfgDir -eq (Join-Path $Dir "etc")) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
     Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript -WindowStyle Hidden -PassThru | Out-Null
     Start-Sleep -Seconds 5
     $restoredProc = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object {
@@ -407,6 +430,10 @@ if ($expectedVersion) {
     Log "Already up-to-date (VERSION=$finalVersion), skipping reinstall and starting worker"
     $startScript = Join-Path $Dir "start-worker.ps1"
     if (Test-Path $startScript) {
+        # Start-Process (Windows PowerShell 5.1) has no -Environment parameter (7.4+ only).
+        # Set the fact key process-level instead: the child inherits it.
+        # Custom -Dir installs only (default dir keeps the shared path, no key).
+        if ($CfgDir -eq (Join-Path $Dir "etc")) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
         Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript -WindowStyle Hidden -PassThru | Out-Null
         Log "Worker started (no reinstall needed)"
         exit 0
@@ -577,7 +604,11 @@ if ($grapeWheel) {
 }
 
 # ===== 5. 写入接入配置（凭据 + 主系统地址）=====
-# 保留已有 HERMES_CUSTOM_* 等 API key
+# [配置目录实例化 · 用户裁定 2026-12-10] 不做共享→实例的迁移（错误配置也会被
+# 带过来）；保证的是「重写不丢键」：自定义键（HERMES_CUSTOM_* 等）由下方
+# $preservedKeys 从实例 EnvFile 保留；全新首装（实例文件不存在）本就无键可保。
+# 保留已有 HERMES_CUSTOM_* 等 API key；脚本自管键（GRAPE_WORKER_CONFIG_DIR 等
+# RUNTIME_*/CLOUD_WORKER_*/自管开关）不保留——受管块重写，旧值不反向覆盖。
 $preservedKeys = @()
 if (Test-Path $EnvFile) {
     $lines = Get-Content $EnvFile -ErrorAction SilentlyContinue
@@ -595,6 +626,8 @@ RUNTIME_DEVICE_NAME=$Device
 RUNTIME_MAX_CONCURRENT_TASKS=20
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
+# Custom -Dir installs only (default dir keeps the shared path, no key in env file).
+$(if ($CfgDir -eq (Join-Path $Dir "etc")) { "GRAPE_WORKER_CONFIG_DIR=$CfgDir" })
 # GRAPE_MODEL_CHECK_DISABLED=1  # emergency: skip install-time model check (hermes engine only; skip is always logged explicitly)
 "@
 
@@ -802,6 +835,10 @@ if (Test-Path $workerLog) {
     if ($existingLog) { $agentLogOffset = [long]$existingLog.Length }
 }
 
+# Start-Process (Windows PowerShell 5.1) has no -Environment parameter (7.4+ only).
+# Set the fact key process-level instead: the child inherits it.
+# Custom -Dir installs only (default dir keeps the shared path, no key).
+if ($CfgDir -eq (Join-Path $Dir "etc")) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
 Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript -WindowStyle Hidden -PassThru | Out-Null
 
 # 启动验证 + 失败回滚（与 Linux install-worker.sh 对齐）：
