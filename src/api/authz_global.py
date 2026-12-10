@@ -1,4 +1,4 @@
-﻿"""全接口 PEP：路由能力注册表 + 全量 shadow/按模块 enforce。
+"""全接口 PEP：路由能力注册表 + 全量 shadow/按模块 enforce。
 
 启动时扫描 mgmt 路由，按路径族推导能力码与作用域；请求进入时先认证，
 再按 `GRAPE_AUTHZ_GLOBAL`（off/shadow/enforce）调用 authz。默认 off。
@@ -49,6 +49,7 @@ VERBS = {
     "clean", "push", "transfer", "bind", "unbind", "sync", "analyze", "approve",
     "reject", "archive", "restore", "rotate", "invite", "remove", "upsert",
     "validate", "test", "run", "dispatch", "disable", "enable", "finish",
+    "pin", "copy", "reveal", "like", "subscribe", "trigger",
 }
 
 KNOWN_CODES = {c[0] for c in SEED_CAPABILITIES}
@@ -72,9 +73,15 @@ def _exempt(path: str) -> bool:
     return any(path == p or path.startswith(p) for p in EXEMPT_PREFIXES)
 
 
+ACTION_ALIASES = {
+    "pin": "update", "like": "update", "retry": "write", "recover": "write",
+    "preview": "read", "detect": "read", "experience": "apply",
+}
+
+
 def _action(method: str, segs: list[str]) -> str:
     if segs and segs[-1] in VERBS:
-        return segs[-1]
+        return ACTION_ALIASES.get(segs[-1], segs[-1])
     return {"GET": "read", "POST": "create", "PUT": "update",
             "PATCH": "update", "DELETE": "delete"}.get(method.upper(), "read")
 
@@ -88,18 +95,41 @@ def derive(path: str, method: str) -> tuple[str, str] | None:
     if not segs:
         return None
     if segs[0] == "git-repo" and len(segs) >= 3:
-        domain, rest, scope = "repo", segs[3:], "repo"
+        domain, rest, scope, fixed = "repo", segs[3:], "repo", ""
     elif segs[0] == "repos" and len(segs) >= 3:
-        domain, rest, scope = "repo", segs[3:], "repo"
+        domain, rest, scope, fixed = "repo", segs[3:], "repo", ""
     elif segs[0] == "orgs" and len(segs) >= 2:
-        domain, rest, scope = "org", segs[2:], "org"
+        domain, rest, scope, fixed = "org", segs[2:], "org", ""
     elif segs[0] in ("self", "me"):
-        domain, rest, scope = "self", segs[1:], "self"
+        domain, rest, scope, fixed = "self", segs[1:], "self", ""
+    elif segs[:2] == ["scenes", "market"]:
+        domain, rest, scope, fixed = "platform", segs[2:], "platform", "scene_market"
+    elif segs[0] == "scenes":
+        domain, rest, scope, fixed = "repo", segs[1:], "repo", "scene"
+    elif segs[0] == "knowledge":
+        domain, rest, scope, fixed = "repo", segs[1:], "repo", "knowledge"
+    elif segs[0] == "autopilot":
+        domain, rest, scope, fixed = "repo", segs[1:], "repo", "autopilot"
+    elif segs[0] == "pipeline":
+        domain, rest, scope, fixed = "repo", segs[1:], "repo", "pipeline"
+    elif segs[0] == "im":
+        domain, rest, scope, fixed = "self", segs[1:], "self", "im"
+    elif segs[0] == "runtime":
+        domain, rest, scope, fixed = "self", segs[1:], "self", "runtime"
+    elif segs[0] == "obs":
+        domain, rest, scope, fixed = "org", segs[1:], "org", "observability"
     else:
-        domain, rest, scope = "platform", segs, "platform"
+        domain, rest, scope, fixed = "platform", segs, "platform", ""
     words = [s for s in rest if not s.startswith("{")]
-    resource = RESOURCE_MAP.get(words[0], words[0]) if words else "misc"
+    resource = fixed or (RESOURCE_MAP.get(words[0], words[0]) if words else "misc")
     action = _action(method, words)
+    if fixed == "scene_market":
+        if action in ("apply", "experience"):
+            return "repo.scene.apply", "repo"
+        if action != "read":
+            action = "write"
+    if fixed in ("im", "runtime") and action != "read":
+        action = "write"
     return f"{domain}.{resource}.{action}", scope
 
 
@@ -152,6 +182,13 @@ def install(app) -> None:
     if mode == "off":
         return
     entries = build_registry(app)
+    unknown = sorted({e.capability for e in entries if e.capability not in KNOWN_CODES})
+    log.info(
+        f"[AUTHZ_GLOBAL] mode={mode} routes={len(entries)} "
+        f"catalog={len(KNOWN_CODES)} unmapped={len(unknown)}"
+    )
+    if unknown:
+        log.warning(f"[AUTHZ_GLOBAL] unmapped capabilities: {', '.join(unknown[:12])}")
     logged: set[str] = set()
 
     @app.middleware("http")

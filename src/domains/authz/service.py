@@ -106,6 +106,31 @@ CAP_LABELS_ZH: dict[str, str] = {
     "self.password.write": "修改我的密码",
     "self.notification.write": "修改我的通知设置",
     "global.skill.read": "使用共享技能",
+    "repo.scene.read": "查看项目场景",
+    "repo.scene.create": "创建项目场景",
+    "repo.scene.update": "修改项目场景",
+    "repo.scene.delete": "删除项目场景",
+    "repo.scene.copy": "复制项目场景",
+    "repo.scene.apply": "应用场景到仓库",
+    "repo.scene.reveal": "查看场景密钥字段",
+    "repo.pipeline.read": "查看流水线",
+    "repo.autopilot.read": "查看自动化任务",
+    "repo.autopilot.create": "创建自动化任务",
+    "repo.autopilot.update": "修改自动化任务",
+    "repo.autopilot.delete": "删除自动化任务",
+    "repo.autopilot.trigger": "触发自动化任务",
+    "repo.autopilot.subscribe": "订阅自动化任务",
+    "repo.knowledge.read": "查看项目知识库",
+    "repo.knowledge.create": "新增知识条目",
+    "repo.knowledge.update": "修改知识条目",
+    "repo.knowledge.delete": "删除知识条目",
+    "platform.scene_market.read": "查看场景市场",
+    "platform.scene_market.write": "管理场景市场",
+    "self.im.read": "查看 IM 渠道",
+    "self.im.write": "管理 IM 渠道",
+    "self.runtime.read": "查看 Agent 运行时",
+    "self.runtime.write": "管理 Agent 运行时",
+    "org.observability.read": "查看运行驾驶舱",
 }
 
 BUNDLE_LABELS_ZH: dict[str, str] = {
@@ -140,6 +165,12 @@ CAP_CATEGORY_ZH: dict[str, str] = {
     "repo": "仓库管理",
     "knowledge": "知识库",
     "context": "上下文",
+    "scene_market": "场景市场",
+    "pipeline": "流水线",
+    "autopilot": "自动化",
+    "im": "IM 渠道",
+    "runtime": "设备中心",
+    "observability": "可观测性",
     "audit": "审计",
     "dispatch": "跨仓调度",
     "credential": "平台凭据",
@@ -1036,6 +1067,39 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("self.credential.read", "self", "credential", "read", 0, "jwt|key"),
     ("self.credential.write", "self", "credential", "write", 1, "jwt"),
     ("global.skill.read", "global", "skill", "read", 0, "any"),
+    # 项目场景（/api/scenes，repo 上下文在 query/会话里）
+    ("repo.scene.read", "repo", "scene", "read", 0, "any"),
+    ("repo.scene.create", "repo", "scene", "create", 1, "jwt|key"),
+    ("repo.scene.update", "repo", "scene", "update", 1, "jwt|key"),
+    ("repo.scene.delete", "repo", "scene", "delete", 1, "jwt|key"),
+    ("repo.scene.copy", "repo", "scene", "copy", 1, "jwt|key"),
+    ("repo.scene.apply", "repo", "scene", "apply", 1, "jwt|key"),
+    ("repo.scene.reveal", "repo", "scene", "reveal", 1, "jwt"),
+    # 流水线（runtime 进程 /api/pipeline）
+    ("repo.pipeline.read", "repo", "pipeline", "read", 0, "any"),
+    # 自动化（/api/autopilot）
+    ("repo.autopilot.read", "repo", "autopilot", "read", 0, "any"),
+    ("repo.autopilot.create", "repo", "autopilot", "create", 1, "jwt|key"),
+    ("repo.autopilot.update", "repo", "autopilot", "update", 1, "jwt|key"),
+    ("repo.autopilot.delete", "repo", "autopilot", "delete", 1, "jwt|key"),
+    ("repo.autopilot.trigger", "repo", "autopilot", "trigger", 1, "jwt|key"),
+    ("repo.autopilot.subscribe", "repo", "autopilot", "subscribe", 1, "jwt|key"),
+    # 项目知识库（/api/knowledge）
+    ("repo.knowledge.read", "repo", "knowledge", "read", 0, "any"),
+    ("repo.knowledge.create", "repo", "knowledge", "create", 1, "jwt|key"),
+    ("repo.knowledge.update", "repo", "knowledge", "update", 1, "jwt|key"),
+    ("repo.knowledge.delete", "repo", "knowledge", "delete", 1, "jwt|key"),
+    # 市场场景（/api/scenes/market，平台管理）
+    ("platform.scene_market.read", "platform", "scene_market", "read", 0, "jwt|key"),
+    ("platform.scene_market.write", "platform", "scene_market", "write", 1, "jwt|key"),
+    # IM 渠道（/api/im）
+    ("self.im.read", "self", "im", "read", 0, "jwt|key"),
+    ("self.im.write", "self", "im", "write", 1, "jwt|key"),
+    # Agent 运行时（/api/runtime）
+    ("self.runtime.read", "self", "runtime", "read", 0, "jwt|key"),
+    ("self.runtime.write", "self", "runtime", "write", 1, "jwt|key"),
+    # 可观测性（insight /api/obs）
+    ("org.observability.read", "org", "observability", "read", 0, "jwt|key"),
 ]
 
 
