@@ -3784,19 +3784,26 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
         log.warning(f"Pipeline subscription dispatch failed: {e}")
 
 
-def _org_scene_entry_role(repo_key: str, evt: dict, scene_id: str = "") -> str:
-    """Issue #2118：组织场景的入口节点角色（issue_opened 启动用）。
+def _scene_entry_role(repo_key: str, evt: dict, scene_id: str = "") -> str:
+    """issue_opened 按场景首节点启动（原 Issue #2118「组织场景入口」放开到全场景）。
 
-    issue_opened 默认路由 vod；组织场景首节点可能是 org_vod(tag=vod)
-    或 org_intake(tag=issue)。已绑定组织场景的 Issue 必须按场景首节点启动，
-    否则会被 not_in_scene 静默拦截，组织流水线永不开始。
-    非组织场景/无场景/解析异常返回空串（保持原 vod 行为）。
+    issue_opened 默认路由 vod；但场景首节点可以是任意可派发角色——组织场景是
+    org_vod(tag=vod)/org_intake(tag=issue)，标准场景可能是 sre-only、qa 开头、
+    issue 开头等短链形态。首节点不是 vod 的场景，旧实现一律回落 vod，随后在
+    3.4 场景节点校验被判 not_in_scene 静默丢弃（不建事件、不建任务、卡片无提示）。
+    这里统一按场景首节点（第一个 enabled 且角色可派发的节点）起步。
+
+    角色口径走 ``dispatchable_roles``（id 或 tag 命中 DISPATCHABLE_AGENTS 白名单），
+    与 ``/api/a2a`` 接受的目标集合同源：org 节点按 tag 产出 vod/issue，标准场景
+    按 id 产出 coding/qa/sre，展示用中文 tag 不参与匹配。
+    无场景/无节点/无可派发节点/解析异常返回空串（保持原 vod 回落行为）。
 
     scene_id：调用方已等待/解析到的 Issue 场景绑定。传入时直接使用，避免
     issue_opened 在 set_issue_scene 落库前二次查询再次落空（竞态回落 vod）。
     """
     try:
-        from src.api.pipeline_config import get_pipeline_config, node_role
+        from src.api.pipeline_config import get_pipeline_config
+        from src.api.scene_targets import dispatchable_roles
         from src.api.session_store import get_issue_scene
 
         _scene_id = (scene_id or "").strip()
@@ -3808,14 +3815,18 @@ def _org_scene_entry_role(repo_key: str, evt: dict, scene_id: str = "") -> str:
         if not _scene_id:
             return ""
         _cfg = get_pipeline_config(_scene_id, repo_key=repo_key) or {}
-        if (_cfg.get("scene_type") or "standard") != "org":
-            return ""
-        _nodes = [n for n in (_cfg.get("nodes") or []) if isinstance(n, dict)]
-        if not _nodes:
-            return ""
-        return node_role(_nodes[0])
+        for _node in (_cfg.get("nodes") or []):
+            if not isinstance(_node, dict):
+                continue
+            if _node.get("enabled", True) is False:
+                continue
+            _roles = dispatchable_roles(_node)
+            if _roles:
+                return _roles[0]
+        log.info(f"scene entry role unresolved: repo={repo_key} scene={_scene_id} (fallback vod)")
+        return ""
     except Exception as e:
-        log.warning(f"org scene entry role resolve failed: {e}")
+        log.warning(f"scene entry role resolve failed: {e}")
         return ""
 
 
@@ -3846,8 +3857,8 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
             except Exception as _re:
                 log.warning(f"Pipeline: issue_opened scene check failed: {_re}")
                 break
-    _org_entry = _org_scene_entry_role(repo_key, evt, scene_id=_existing_scene)
-    return (_org_entry or "vod", _existing_scene, _is_recommend)
+    _entry = _scene_entry_role(repo_key, evt, scene_id=_existing_scene)
+    return (_entry or "vod", _existing_scene, _is_recommend)
 
 
 # 状态变更型投递的“创建语义”判据：只有首次出现的新单才可能被提级。
@@ -4895,7 +4906,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         agent_type, _existing_scene, _is_scene_recommend = \
             _resolve_issue_opened_agent(repo_key, evt)
         if agent_type != "vod":
-            log.info(f"Pipeline: issue_opened org scene -> {agent_type} (scene first node)")
+            log.info(f"Pipeline: issue_opened scene first node -> {agent_type} (scene entry role)")
         else:
             log.info("Pipeline: issue_opened -> VOD (stage init)")
         # project-info 后台刷新（服务端 codegraph 生成基线，不阻塞 webhook；见 codegraph-builder-plan.md）
