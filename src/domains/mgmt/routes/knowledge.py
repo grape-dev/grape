@@ -397,6 +397,21 @@ def _get_knowledge_by_id(knowledge_id: int):
     }
 
 
+def _require_repo_admin(user: dict, repo_key: str, message: str):
+    """仓库托管者（`user_repos.is_admin`）校验，fail-closed。"""
+    from src.domains.mgmt.user.db import get_user_repos
+    user_id = user.get("id")
+    try:
+        repos = get_user_repos(user_id) or []
+        is_admin = any(r.get("repo_key") == repo_key and r.get("is_admin") for r in repos)
+        if not is_admin:
+            raise HTTPException(status_code=403, detail={"code": 403, "message": message})
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "权限校验失败"})
+
+
 def _check_ref_permission(knowledge_id: int, user: dict):
     """校验用户是否有权限管理该知识的关联。"""
     row = _get_knowledge_by_id(knowledge_id)
@@ -408,18 +423,7 @@ def _check_ref_permission(knowledge_id: int, user: dict):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "仅创建者可管理关联"})
     else:
         # system/agent 知识——仓库托管者可管理
-        from src.domains.mgmt.user.db import get_user_repos
-        user_id = user.get("id")
-        repo_key = row.get("repo_key", "")
-        try:
-            repos = get_user_repos(user_id) or []
-            is_admin = any(r.get("repo_key") == repo_key and r.get("is_admin") for r in repos)
-            if not is_admin:
-                raise HTTPException(status_code=403, detail={"code": 403, "message": "仅仓库托管者可管理系统知识的关联"})
-        except HTTPException:
-            raise
-        except Exception:
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "权限校验失败"})
+        _require_repo_admin(user, row.get("repo_key", ""), "仅仓库托管者可管理系统知识的关联")
     return row
 
 
@@ -612,6 +616,10 @@ def create_knowledge_entry(body: KnowledgeEntryBody,
             kid = c.lastrowid
 
             # 2. 绑定关联（幂等，跳过已存在）
+            # 任务会话只能校验「场景属于本仓库」，无法证明场景归属本任务；agent 来源
+            # 的关联若直接启用，本仓该场景全部 issue 的 agent 上下文立刻拿到这条知识。
+            # 因此 agent 来源落 enabled=0，由仓库托管者在关联管理里启用（PUT /ref/{id}）。
+            ref_enabled = 0 if is_agent else 1
             for scene_id, agent_type in items:
                 if not scene_id and not agent_type:
                     continue
@@ -624,8 +632,8 @@ def create_knowledge_entry(body: KnowledgeEntryBody,
                     c.execute(
                         "INSERT INTO scene_knowledge_ref "
                         "(knowledge_id, scene_id, agent_type, enabled, created_by) "
-                        "VALUES (?, ?, ?, 1, ?)",
-                        (kid, scene_id, agent_type, created_by)
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (kid, scene_id, agent_type, ref_enabled, created_by)
                     )
 
             # 3. 全部成功才 commit
@@ -763,17 +771,22 @@ def update_knowledge(knowledge_id: int, body: KnowledgeUpdateBody,
     return {"ok": True, "message": "知识已更新"}
 
 
-@router.delete("/{knowledge_id}", operation_id="knowledge_delete", summary="Delete knowledge entry", description="Deletes a source=manual knowledge entry.")
+@router.delete("/{knowledge_id}", operation_id="knowledge_delete", summary="Delete knowledge entry", description="Deletes a source=manual knowledge entry (creator only) or a source=agent entry (repository admin).")
 def delete_knowledge_by_id(knowledge_id: int, user: dict = Depends(require_no_session_token)):
-    """删除 source=manual 的知识条目。"""
+    """删除知识条目：source=manual 仅创建者；source=agent 由仓库托管者撤销。"""
     row = _get_knowledge_by_id(knowledge_id)
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "知识不存在"})
     _reject_org_scope(row)
-    if row["source"] != "manual":
+    if row["source"] == "manual":
+        if row["created_by"] != user.get("username"):
+            raise HTTPException(status_code=403, detail={"code": 403, "message": "仅创建者可删除"})
+    elif row["source"] == "agent":
+        # 任务会话登记的条目没有可回到的创建者账号，撤销权归仓库托管者——否则错写的
+        # 内容只能靠停用关联止血，知识行 / 工作区文件 / OBS 对象永久留存。
+        _require_repo_admin(user, row.get("repo_key", ""), "仅仓库托管者可撤销任务会话登记的知识")
+    else:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "系统生成的知识不可删除"})
-    if row["created_by"] != user.get("username"):
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "仅创建者可删除"})
 
     _delete_knowledge_full(knowledge_id, row)
     return {"ok": True, "message": "知识已删除"}

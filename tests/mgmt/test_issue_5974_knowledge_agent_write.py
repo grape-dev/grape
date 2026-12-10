@@ -105,6 +105,16 @@ def _row(repo_key=REPO):
     return dict(zip(("source", "created_by", "issue_num", "file_path", "scope"), row)) if row else None
 
 
+def _refs_enabled(repo_key=REPO):
+    with db_lock:
+        rows = db.cursor().execute(
+            "SELECT enabled FROM scene_knowledge_ref WHERE knowledge_id IN "
+            "(SELECT id FROM agent_shared_knowledge WHERE repo_key=?) ORDER BY id",
+            (repo_key,)
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
 def test_agent_session_writes_bound_repo_with_traceability(agent_token, monkeypatch):
     monkeypatch.setattr("src.domains.runtime.public.task_issue_repo", lambda tid: ("#5974", REPO))
     r = _post(agent_token, {"repo": REPO, "name": "agent note", "content": "body",
@@ -116,6 +126,8 @@ def test_agent_session_writes_bound_repo_with_traceability(agent_token, monkeypa
     assert row["issue_num"] == 5974
     assert "/project-info/agent/coding/" in row["file_path"]
     assert "/project-info/member/" not in row["file_path"]
+    # agent 来源的关联默认不启用：场景归属无法由会话证明，启用即全局注入
+    assert _refs_enabled() == [0]
 
 
 def test_agent_session_pr_subscription_id_does_not_record_pr_number(agent_token, monkeypatch):
@@ -154,9 +166,44 @@ def test_credential_without_knowledge_scope_forbidden():
 
 
 def test_user_credential_still_writes_manual(user_api_key):
-    r = _post(user_api_key, {"repo": REPO, "name": "user note", "content": "body"})
+    r = _post(user_api_key, {"repo": REPO, "name": "user note", "content": "body",
+                             "scene_ids": [SCENE]})
     assert r.status_code == 200, r.text
     row = _row()
     assert row["source"] == "manual"
     assert row["issue_num"] == 0
     assert "/project-info/member/" in row["file_path"]
+    assert _refs_enabled() == [1]
+
+
+def _agent_entry_id(agent_token, monkeypatch):
+    monkeypatch.setattr("src.domains.runtime.public.task_issue_repo", lambda tid: ("#5974", REPO))
+    r = _post(agent_token, {"repo": REPO, "name": "agent note", "content": "body",
+                            "scene_ids": [SCENE]})
+    assert r.status_code == 200, r.text
+    return r.json()["id"]
+
+
+def test_repo_admin_can_revoke_agent_entry(agent_token, user_api_key, monkeypatch):
+    # 任务会话没有可回到的创建者账号：错写的条目要能被仓库托管者整条撤销
+    kid = _agent_entry_id(agent_token, monkeypatch)
+    r = client.delete(f"/api/knowledge/{kid}",
+                      headers={"Authorization": f"Bearer {user_api_key}"})
+    assert r.status_code == 200, r.text
+    assert _row() is None
+    assert _refs_enabled() == []
+
+
+def test_non_admin_cannot_revoke_agent_entry(agent_token, monkeypatch):
+    kid = _agent_entry_id(agent_token, monkeypatch)
+    account = grape_account_db.create_grape_account(
+        f"u5974n_{uuid.uuid4().hex[:6]}", email=None, password="pw")
+    with db_lock:
+        db.cursor().execute(
+            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+            "VALUES (?, ?, 'org', 'k5974', 0, 1)", (account["id"], REPO))
+        db.commit()
+    token = auth_token.generate_api_token(account["id"], name=f"t5974_{uuid.uuid4().hex[:6]}")["token"]
+    r = client.delete(f"/api/knowledge/{kid}", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 403, r.text
+    assert _row() is not None
