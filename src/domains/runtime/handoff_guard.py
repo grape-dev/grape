@@ -317,8 +317,11 @@ def _handoff_event_since(repo_key: str, ident: str, since) -> bool:
     return False
 
 
-def _commands(repo_key: str, ident: str, target_agent: str) -> list[str]:
-    """三条出口的可执行命令模板（环境变量为 agent 工位已注入的约定变量）。"""
+def _commands(repo_key: str, ident: str) -> list[str]:
+    """三条出口的可执行命令模板（环境变量为 agent 工位已注入的约定变量）。
+
+    下一棒由 agent 判断：a2a 目标只留占位符，平台不注入场景 `next` 节点名。
+    """
     try:
         from src.kernel.repo_key import from_repo_key
 
@@ -327,13 +330,13 @@ def _commands(repo_key: str, ident: str, target_agent: str) -> list[str]:
         log.debug(f"[handoff-guard] repo_full failed repo={repo_key}: {e}")
         repo_full = ""
     a2a = (  # noqa: UP031 - shell 命令模板，%s 是给 agent 的占位符
-        'grape a2a handoff --json \'{"agent":"%s","payload":'
+        'grape a2a handoff --json \'{"agent":"<你判断的下一站>","payload":'
         '{"repository":"%s","account":"${ACCOUNT:-$BOT_USERNAME}",'
         '"issue_number":%s,"context":"<本次结论一句话>"}}\' --json-out'
-    ) % (target_agent or "<下一棒>", repo_full, ident)
+    ) % (repo_full, ident)
     pending = (
         'grape issues pending-review --issue_id "$GRAPE_ISSUE_ID" '
-        '--json \'{"review_points":"<需要人确认的点>"}\''
+        '--json \'{"review_points":"<需要人决定的点：是否继续、是否结束>"}\''
     )
     awaiting = (
         'grape issues awaiting-input --issue_id "$GRAPE_ISSUE_ID" '
@@ -342,16 +345,18 @@ def _commands(repo_key: str, ident: str, target_agent: str) -> list[str]:
     return [a2a, pending, awaiting]
 
 
-def _guidance(repo_key: str, ident: str, target_agent: str, node_id: str) -> str:
+def _guidance(node_id: str) -> str:
+    """缺交接的续跑指引：下一棒交给谁由 agent 判断，出口之一是把决定权交给人。"""
     return (
-        f"[交接校验] 本任务（节点 {node_id or '-'}，下一棒 {target_agent}）已自报成功，"
-        "但没有检测到任何交接动作。流水线的下一棒不会自己启动，直接结束 = 这条链停在这里。\n"
+        f"[交接校验] 本任务（节点 {node_id or '-'}）已经收尾，但没有检测到任何交接动作。"
+        "下一棒不会自己启动，直接结束 = 这条链停在这里。\n"
+        "下一棒交给谁由你判断，平台不替你指定；确实没有后续动作时，就交给人来收尾。\n"
         "结束前必须完成下面三选一：\n"
-        f"  1) 交下一棒（推荐）：调用 grape a2a handoff，agent={target_agent}；\n"
+        "  1) 交下一棒（推荐）：调用 grape a2a handoff，agent 填你判断的下一站；\n"
         "     若返回 skipped（下游在跑/门禁拦截），不要重试，直接做 2)。\n"
-        "  2) 挂待审核：grape issues pending-review，说明为什么需要人来决定是否继续；\n"
+        "  2) 挂待审核：grape issues pending-review，把后续决定交给人——\n"
+        "     是否继续推进、是否结束本单，都由负责人定，写清需要人确认什么；\n"
         "  3) 挂待澄清：grape issues awaiting-input，写清需要用户回答什么才能继续。\n"
-        "如果你认为本次确实没有任何要交接的后续工作，用 2) 挂待审核并写清原因。\n"
         "现在不要结束本次会话，先执行上面其中一条命令。"
     )
 
@@ -440,8 +445,8 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
 
         report["status"] = STATUS_MISSING
         report["reason"] = "no_handoff"
-        report["commands"] = _commands(repo_key, ident, target_agent)
-        report["guidance"] = _guidance(repo_key, ident, target_agent, agent_type)
+        report["commands"] = _commands(repo_key, ident)
+        report["guidance"] = _guidance(agent_type)
         return report
     except Exception as e:  # noqa: BLE001 - fail-open：判定异常绝不阻断自报完成
         log.warning(f"[handoff-guard] check failed task={task.get('id')}: {e}")
