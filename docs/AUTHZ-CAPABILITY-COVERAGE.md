@@ -1,4 +1,4 @@
-# auth 能力覆盖：复盘与规则
+﻿# auth 能力覆盖：复盘与规则
 
 ## 现象
 
@@ -54,7 +54,7 @@ python scripts/authz_demo.py --api-key-demo
 
 ## 当前结果
 
-- 能力：**69 条 / 21 个模块**；
+- 能力：**66 条 / 21 个模块**（3 条 demo 码已清理）；
 - 新增：`repo.scene`(7)、`repo.pipeline`(1)、`repo.autopilot`(6)、`repo.knowledge`(4)、
   `platform.scene_market`(2)、`self.im`(2)、`self.runtime`(2)、`org.observability`(1)；
 - 仍需业务负责人挂守卫：这些码只是登记，未逐个路由接 PEP。
