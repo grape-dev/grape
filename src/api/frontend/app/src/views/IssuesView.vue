@@ -183,9 +183,9 @@
                     ' · ' +
                     (tk.title || '')
                   }}
-                  <span v-html="issueStateBadge(tk)"></span>
                 </div>
                 <div class="tsk-r-meta">
+                  <span class="isk-istate-sm" v-html="issueStateBadge(tk)"></span>
                   <span
                     >⏱ {{ fmtLocal(tk.created_at).substring(0, 16) }} ·
                     {{ bareRepo(tk.repo_key) }}</span
@@ -469,17 +469,21 @@
               <div v-if="isRunning(tk)" class="tsk-radar-sweep" :style="radarBg(tk)"></div>
               <div class="isk-bcard-in">
                 <div class="isk-bcard-top">
-                  <span class="isk-muted">{{ tk.issue_number ? '#' + tk.issue_number : '' }}</span>
-                  <span v-html="issueStateBadge(tk)"></span>
-                  <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
-                  <span v-else class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
-                  <span
-                    v-if="takeoverOf(tk)"
-                    class="isk-tko-pill"
-                    :title="takeoverTitle(tk)"
-                    @click.stop="abortTakeover(tk)"
-                    >{{ t('takeover.active') }}</span
-                  >
+                  <span class="isk-bcard-left"
+                    ><span class="isk-muted">{{ tk.issue_number ? '#' + tk.issue_number : '' }}</span>
+                  <span v-html="issueStateBadge(tk)"></span
+                  ></span>
+                  <span class="isk-bcard-right">
+                    <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
+                    <span v-else class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
+                    <span
+                      v-if="takeoverOf(tk)"
+                      class="isk-tko-pill"
+                      :title="takeoverTitle(tk)"
+                      @click.stop="abortTakeover(tk)"
+                      >{{ t('takeover.active') }}</span
+                    >
+                  </span>
                 </div>
                 <p class="isk-bcard-title">{{ tk.title || '' }}</p>
                 <div class="isk-bcard-meta">
@@ -640,7 +644,38 @@
             ⇄ {{ t2('cross_pipeline.handoff_btn') }}
           </button>
         </div>
+        <!-- Issue #5540: the two columns stack independently (left = issue
+             body, right = execution/pipeline). Plain grid auto-flow row pairs
+             cards per row and uneven heights leave big holes (detail 340h vs
+             dispatch 72h -> 256px blank), which reads as misalignment. -->
+        <div class="isk-dp-col">
         <div class="isk-detail-card" v-html="detailCardHtml"></div>
+        <div class="isk-vhtml-review" v-html="reviewBannerHtml"></div>
+        <div class="isk-attach-card">
+          <div class="isk-card-tt">{{ td('attachments') }}</div>
+          <div class="isk-attach-list">
+            <div v-if="attachments.state === 'loading'" class="isk-muted">{{ tc('loading') }}</div>
+            <div v-else-if="attachments.state === 'error'" class="isk-muted">
+              {{ td('attach_load_failed') }}
+            </div>
+            <div v-else-if="!attachments.list.length" class="isk-muted">
+              {{ td('no_attachments') }}
+            </div>
+            <div v-for="a in attachments.list" :key="a.filename" class="isk-attach-item">
+              <img v-if="a.is_image" :src="a.url" class="isk-attach-thumb" />
+              <span v-else class="isk-attach-clip">📎</span>
+              <a :href="a.url" target="_blank" rel="noopener">{{ a.filename }}</a>
+              <span class="isk-muted">{{ formatSize(a.size) }}</span>
+              <button class="isk-attach-del" @click="deleteAttach(a.filename)">删除</button>
+            </div>
+          </div>
+          <label v-if="detailView.status === 'active'" class="isk-upload-label">
+            ⬆ {{ td('upload_attach') }}
+            <input type="file" style="display: none" @change="onAttachSelect" />
+          </label>
+        </div>
+        </div>
+        <div class="isk-dp-col">
         <div v-if="dispatchLoading" class="isk-card isk-dispatch-card">
           <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
           <div class="isk-muted">{{ t('loading') }}</div>
@@ -714,35 +749,11 @@
             </div>
           </div>
         </div>
-        <div class="isk-vhtml-review" v-html="reviewBannerHtml"></div>
         <div
           class="isk-vhtml-agent"
           @click="onPipelineClick($event)"
           v-html="agentStatusCardHtml"
         ></div>
-        <div class="isk-attach-card">
-          <div class="isk-card-tt">{{ td('attachments') }}</div>
-          <div class="isk-attach-list">
-            <div v-if="attachments.state === 'loading'" class="isk-muted">{{ tc('loading') }}</div>
-            <div v-else-if="attachments.state === 'error'" class="isk-muted">
-              {{ td('attach_load_failed') }}
-            </div>
-            <div v-else-if="!attachments.list.length" class="isk-muted">
-              {{ td('no_attachments') }}
-            </div>
-            <div v-for="a in attachments.list" :key="a.filename" class="isk-attach-item">
-              <img v-if="a.is_image" :src="a.url" class="isk-attach-thumb" />
-              <span v-else class="isk-attach-clip">📎</span>
-              <a :href="a.url" target="_blank" rel="noopener">{{ a.filename }}</a>
-              <span class="isk-muted">{{ formatSize(a.size) }}</span>
-              <button class="isk-attach-del" @click="deleteAttach(a.filename)">删除</button>
-            </div>
-          </div>
-          <label v-if="detailView.status === 'active'" class="isk-upload-label">
-            ⬆ {{ td('upload_attach') }}
-            <input type="file" style="display: none" @change="onAttachSelect" />
-          </label>
-        </div>
         <div class="isk-pipeline-card">
           <div v-if="pipeline.loading" class="isk-muted" style="text-align: center; padding: 20px">
             {{ t('loading') }}...
@@ -755,6 +766,7 @@
           >
             <div @click="onPipelineClick($event)" v-html="pipelineCardHtml"></div>
           </template>
+        </div>
         </div>
       </template>
     </div>
@@ -4809,9 +4821,14 @@ onBeforeUnmount(function () {
   font-size: 12px;
 }
 .isk-board-col {
-  min-width: 240px;
+  /* Issue #5539: 7 status columns x min 240px = 1740px, while a 1440 viewport
+     gives the board ~1138px -- the last column is clipped in half with no
+     scroll hint, which reads as "broken layout". Narrow the base to 168px
+     (7 cols ~ 1124px) so 1440 fits on one screen; <=1280 still falls back
+     to horizontal scrolling. */
+  min-width: 152px;
   max-width: 300px;
-  flex: 1 1 240px;
+  flex: 1 1 152px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -4900,11 +4917,34 @@ onBeforeUnmount(function () {
   z-index: 1;
 }
 .isk-bcard-top {
+  /* Issue #5541: space-between pushed the open/closed badge to the middle of
+     the card. Keep it left, next to the issue number; stage/PR/takeover pills
+     stay right via the .isk-bcard-right wrapper (margin-left auto). */
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   margin-bottom: 4px;
+}
+.isk-bcard-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.isk-bcard-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+/* Issue #5541：列表模式徽标挪到 meta 行后的缩小版（原内联 font-size:10px/padding 1px 7px
+   在 11px meta 行里偏大，压到 9px/1px 5px 并去掉垂直居中带来的下沉） */
+.tsk-r-meta .isk-istate-sm span {
+  font-size: 9px !important;
+  padding: 0 5px !important;
+  vertical-align: baseline !important;
+  margin-left: 0 !important;
+  margin-right: 6px;
 }
 .isk-bcard-top .isk-muted {
   font-size: 11px;
@@ -4976,10 +5016,14 @@ onBeforeUnmount(function () {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     column-gap: 12px;
     align-items: start;
+    /* Issue #5540: two column containers (.isk-dp-col) stack independently --
+       grid auto-flow row pairs cards per row and uneven heights leave big
+       holes (detail 340h vs dispatch 72h -> 256px blank in the right column). */
   }
-  .isk-detailpage--grid > .isk-dp-head,
-  .isk-detailpage--grid > .isk-dp-actions {
-    grid-column: 1 / -1;
+  .isk-dp-col {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
   }
   .isk-detailpage--grid :deep(.isk-row b) {
     max-width: 74%;
