@@ -3291,6 +3291,13 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
                 issue = _max_issue_from_issues(data.get("issues"), exclude_num=_pr_self_num)
                 if issue:
                     return issue
+                # 4.4 平台关联端点：载荷 issues 为空、PR 详情也不回显关联，
+                # GitCode 的关联数据只在这条端点（/pulls/{n}/issues）。漏读会让
+                # 已关联 issue 的 PR 解析不出编号，推送事件进不了主流程。
+                issue = _max_issue_from_issues(
+                    _c.pr_linked_issues(pr_number), exclude_num=_pr_self_num)
+                if issue:
+                    return issue
             except Exception:
                 return ""
     return ""
@@ -3316,7 +3323,7 @@ _STAGE_EVENT_AGENT_MAP = {
 
 
 def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
-                               default_agent: str) -> str:
+                               default_agent: str, pre_issue_id: str = "") -> str:
     """阶段矩阵路由（D9，见 vod-skill-upgrade-plan.md §3.0.3）——表驱动（Issue #49 §5.3）。
 
     - issue_opened 恒给 vod（D8）
@@ -3333,9 +3340,10 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
     if event_type not in ISSUE_EVENT_TYPES and event_type not in PR_EVENT_TYPES:
         return default_agent
 
-    # 解析关联 issue_id：PR 类事件优先用 title/分支提取（无需 token），Issue 类用 payload 字段
+    # 解析关联 issue_id：PR 类事件优先复用调用方已解析的结果（带 token，含平台
+    # 关联端点），再退回 title/分支/载荷的本地解析；Issue 类用 payload 字段。
     if event_type in PR_EVENT_TYPES:
-        issue_id = resolve_pr_issue_id(payload, repo_key=repo_key) or resolve_issue_id(payload) or ""
+        issue_id = pre_issue_id or resolve_pr_issue_id(payload, repo_key=repo_key) or resolve_issue_id(payload) or ""
     else:
         issue_id = resolve_issue_id(payload) or ""
     if not issue_id:
@@ -5068,7 +5076,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _default = "issue"          # Issue 类事件无关联 issue 时默认 Issue Agent（审视）
         else:
             _default = NON_ISSUE_EVENT_ROUTE.get(event_type, "")
-        agent_type = _resolve_issue_stage_agent(repo_key, event_type, evt.get("payload", {}) or {}, _default)
+        agent_type = _resolve_issue_stage_agent(repo_key, event_type, evt.get("payload", {}) or {}, _default,
+                                                pre_issue_id=_pre_issue_id)
         if evt.get("_sre_merge_exempt"):
             # 关闭态豁免：合入回流按阶段矩阵往往查不到 agent（stage=pending_review/done
             # 映射为空）。豁免判据已确认有 sre 节点且 sre 未跑过，这里只把路由锁到 sre。
