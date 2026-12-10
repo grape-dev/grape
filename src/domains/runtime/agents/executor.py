@@ -1897,6 +1897,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                         "oc_session_id": new_session_id,
                         "errors": error_events + ([timeout_error_text(
                             _silent_window, _timeout_detail)] if _grace_tail.strip() == "" else []),
+                        # Issue #5281：turn/stream 级 error 帧单列上报，收口按一手证据
+                        # 写 failure_info.message（与合成/超时条目分开，避免证据被稀释）。
+                        "error_frames": list(error_events),
                         "stderr": _redact(_stderr_tail.text(), _tokens),
                         "backend": backend.name, "parsed_count": _parsed_count,
                         "text_count": _text_count, "tool_count": _tool_count,
@@ -1942,7 +1945,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     except Exception: _serve_proc.kill()
             yield ("done", {
                 "exit_code": -1, "text": "", "oc_session_id": new_session_id,
-                "errors": [f"{backend.name} timed out"], "stderr": ""
+                "errors": [f"{backend.name} timed out"], "stderr": "",
+                # Issue #5281：进程超时无引擎 error 帧可采 → 收口走 process_exit 兜底口径。
+                "error_frames": [],
             })
             return
 
@@ -2040,6 +2045,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             "exit_code": _exit_code, "text": _redact(full_text, _tokens),
             "oc_session_id": new_session_id,
             "errors": _final_errors, "stderr": _redact(stderr_output, _tokens),
+            # Issue #5281：turn/stream 级 error 帧（引擎 JSONL 解析产出）单列上报，
+            # 收口据此写 failure_info.message，优先于任务自述进度叙述。
+            "error_frames": list(error_events),
             "backend": backend.name, "reader_total": _reader_total, "parsed_count": _parsed_count,
             "text_count": _text_count, "tool_count": _tool_count,
         })

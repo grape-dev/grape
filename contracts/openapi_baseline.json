@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 442,
-  "min_endpoint_count": 397,
+  "endpoint_count": 444,
+  "min_endpoint_count": 399,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge Issue #4430 git-credential one_shot contract truthfulness; retain #6331 credential cache",
-  "source_commit": "e3f0ced2d"
+  "change_reason": "merge dev into batch2 integration branch: resync OpenAPI baseline",
+  "source_commit": "0bcb4d804"
 }

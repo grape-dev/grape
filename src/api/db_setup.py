@@ -9788,6 +9788,12 @@ register_migration(
 # （mgmt 那份 0 行、runtime 反而缺）。迁移内容在 owner 域，只为把表补到正确库。
 from src.domains.runtime.migrations.ensure_cloud_sandboxes_table import MIGRATION as _M_CLOUD_SB
 register_migration(**_M_CLOUD_SB)
+# Issue #5432：沙箱平台侧生命周期事件表（created/evicted/oom_killed/host_shutdown，
+# 关联 sandbox_id/provider_id/task_id/event_seq），为 sandbox_evict 提供可对账证据。
+from src.domains.runtime.migrations.sandbox_lifecycle_events_table import (
+    MIGRATION as _M_SB_LIFECYCLE,
+)
+register_migration(**_M_SB_LIFECYCLE)
 # Issue #4366：events.agent_logs 拆条进 append-only 子表 + 存量 >100KB 大行清理（可回滚）。
 # 版本号 202611250016：基线前进后 202611250001..015 全部被占用（012=webhook_rejects_uuid_pk、
 # 013=payload_guard_uuid_pk、015=#4374 节点磁盘容量列；#4445 tmp-janitor 指标列原先占 014，

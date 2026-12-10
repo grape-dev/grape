@@ -1128,6 +1128,91 @@ def _resolve_max_exec_seconds(policy: dict | None, task_timeout: int) -> int:
     return max_exec
 
 
+def _task_cloud_platform(task):
+    """解析任务实际使用的云沙箱平台名（sandbox_provider → runtime_info.platform → provider_id 配置）。"""
+    _platform = str((task or {}).get("sandbox_provider") or "").strip()
+    if _platform:
+        return _platform
+    _ri = (task or {}).get("runtime_info")
+    if isinstance(_ri, str):
+        try:
+            import json as _json
+            _ri = _json.loads(_ri)
+        except Exception as _e:
+            # QA CS3-02（Issue #5398 三轨审查）：解析失败留痕，不静默吞
+            log.debug(f"task runtime_info not JSON, platform probe fallback: {_e}")
+            _ri = {}
+    if isinstance(_ri, dict):
+        _platform = str(_ri.get("platform") or "").strip()
+        if _platform:
+            return _platform
+        _pid = _ri.get("provider_id")
+        if _pid is not None:
+            # Issue #5398 F7：runtime_info 里 provider_id 可能为字符串（JSON 下发），
+            # _provider_configs 以 int id 索引——裸 get(str) 落空 → 平台解析空 → 误降级。
+            for _key in (_pid, int(_pid) if str(_pid).isdigit() else None):
+                if _key is not None and _key in _provider_configs:
+                    return str((_provider_configs.get(_key) or {}).get("platform") or "").strip()
+    return ""
+
+
+def _provider_materializes_repo(platform: str) -> bool:
+    """平台能力判定：该云沙箱建箱期是否物化仓库工作树（存在 `.git`）。
+
+    Issue #5398 F2：降级判据不能只看 `runtime_type=cloud`——devbox 等平台
+    建箱期 `configure_repo` → `_clone_repo()` 真会 git clone，工作目录有仓库，
+    门禁可复跑；只有不物化仓库的平台才降级。能力由 adapter 的
+    `materializes_repo` 声明，避免把平台名硬编码进执行层。
+
+    Issue #5398 F7 单源：改经注册表的 `get_adapter_unfiltered`（不受部署开关
+    `GRAPESANDBOX_DISABLED_PLATFORMS` 过滤）——任务若已路由到该平台，其能力
+    声明仍应生效（不能因「本机默认下架」而误判为无工作树）；平台名→adapter
+    的解析与注册表/drift 守卫同源，不再 importlib 二次实现。
+    """
+    if not platform or not platform.isidentifier():
+        return False
+    try:
+        from src.domains.runtime.agents.sandbox.backends import get_adapter_unfiltered
+        adapter = get_adapter_unfiltered(platform)
+        return bool(adapter is not None and getattr(adapter, "materializes_repo", False))
+    except Exception as _e:
+        log.warning(f"sandbox provider capability lookup failed for {platform}: {_e}")
+        return False
+
+
+def _degrade_delivery_head_check_for_no_worktree(task, env):
+    """Issue #5398: 云沙箱未物化仓库时显式降级 PR 订阅 QA 门禁。
+
+    只有「实际无仓库工作树」的平台才降级（按 adapter `materializes_repo` 能力，
+    见 Issue #5398 F2），禁止只凭 `runtime_type=cloud` 一刀切；devbox 等建箱期
+    真克隆仓库的平台保持门禁复跑。
+
+    已由派发侧写入的 `GRAPE_DELIVERY_HEAD_CHECK`（如更强的
+    `degraded_unverified`/`pr_query_failed`）不得被无条件改写（Issue #5398 F4）。
+
+    Returns:
+        head sha 字符串（可能为空）表示本次已降级；None 表示平台有工作树或已有降级标记。
+    """
+    from src.domains.runtime.engine import repogit as _rg
+
+    if _provider_materializes_repo(_task_cloud_platform(task)):
+        return None
+    if (env.get(_rg.DELIVERY_HEAD_CHECK_ENV) or "").strip():
+        return None
+    head_sha = (env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+    env[_rg.DELIVERY_HEAD_CHECK_ENV] = _rg.DELIVERY_HEAD_CHECK_DEGRADED_NO_WORKTREE
+    env.setdefault(_rg.DELIVERY_ALTERNATIVE_KIND_ENV, _rg.DELIVERY_ALT_API_ONLY)
+    return head_sha
+
+
+def _delivery_head_check_degrade_line(head_sha: str) -> str:
+    """观测行正文（Issue #5398 F6）：字段/顺序单源，避免字符串各自漂移。"""
+    from src.domains.runtime.engine import repogit as _rg
+    return (f"{_rg.DELIVERY_HEAD_CHECK_DEGRADED_NO_WORKTREE} "
+            f"kind={_rg.DELIVERY_ALT_API_ONLY} head={head_sha or '-'} "
+            f"reason={_rg.DELIVERY_REASON_NO_WORKTREE}")
+
+
 async def _cloud_execute_task(client, task, engine_name: str = ""):
     """云沙箱任务执行：claim 拿到 task dict → 创建/复用沙箱 → dispatch_execution → 回报。
 
@@ -1270,6 +1355,12 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 env.update(_env_extra)
         except Exception:
             pass
+
+    # Issue #5398: 云沙箱无仓库 worktree，PR 订阅 QA 门禁不可复跑——显式降级。
+    _head_sha_5398 = _degrade_delivery_head_check_for_no_worktree(task, env)
+    if _head_sha_5398 is not None:
+        await _log("delivery_head_check",
+                   _delivery_head_check_degrade_line(_head_sha_5398))
 
     # LLM 凭据从 /env API 取
     if task_env.get("_LLM_API_KEY"):
@@ -2841,6 +2932,45 @@ def main():
         out = []
         _probe_failed = 0   # 建箱探测异常计数（不含无引擎的成功探测）
         _leak_watch: set = set()  # 本批触碰过的 sandbox_id（批末清扫验证）
+
+        def _kill_probe_inst(inst, tid: str) -> None:
+            """[Issue #6212 F3] 探针箱即建即杀（异常路径同样保证执行）。
+
+            探测超时抛 ProbeEngineTimeout 时若不做 finally kill，原「扫描后 kill」
+            分支会被异常跳过 → 探针箱泄漏。此 helper 在该 finally 中无条件跑完
+            kill + 存活复核 + 批末清扫登记，语义与原内联块一致。
+            """
+            try:
+                _killed = bool(inst.kill())
+                # [2026-11-06 泄漏修复] kill 返回成功≠平台真终止——E2E 实证
+                # DELETE 2xx 后箱仍 running（CubeMaster 侧吞掉）。kill 后
+                # get_info 验证，仍存活则 connect+kill 重试至多 2 次。
+                for _attempt in range(2):
+                    if not _killed:
+                        break
+                    try:
+                        _info = inst.get_info() if hasattr(inst, "get_info") else None
+                        _alive = bool(_info) and (getattr(_info, "state", "") or "") not in (
+                            "", "terminated", "killed")
+                    except Exception:
+                        _alive = False  # 404=已销毁（预期）
+                    if not _alive:
+                        break
+                    log.warning(f"[engine-probe] probe sandbox still alive after kill "
+                                f"(tpl={tid[:16]}), retry {_attempt + 1}/2")
+                    _killed = bool(inst.kill())
+                if _killed:
+                    log.info(f"[engine-probe] probe sandbox killed (tpl={tid[:16]})")
+                else:
+                    log.warning(f"[engine-probe] probe sandbox kill FAILED (tpl={tid[:16]})")
+            except Exception as _ke:
+                log.warning(f"[engine-probe] probe sandbox kill error (tpl={tid[:16]}): {_ke}")
+            # 兜底记录 sid——批末清扫用（kill 语义成功但平台未终止的箱）
+            try:
+                _leak_watch.add(getattr(inst, "sandbox_id", "") or "")
+            except Exception as _lw_e:
+                log.debug(f"[engine-probe] leak-watch add failed: {_lw_e}")
+
         _total = len([t for t in (tpl_list or []) if (t.get("template_id") or "").strip()])
         log.info(f"[engine-probe] start: {_total} templates, ~20-40s each (creates a "
                  f"temporary sandbox per template, kills it right after)")
@@ -2868,43 +2998,12 @@ def main():
                 engines = []
                 try:
                     with inst:   # __enter__ 建箱+初始化（失败自会 _do_kill 防泄漏）
-                        engines = adapter._probe_engines_shell(inst)
-                        # [泄漏修复 v2 2026-11-03] kill 必须在 with 内做——
-                        # cloud_base.__exit__ 会 cleanup SDK 会话（_sandbox 置空），
-                        # with 外再调 _do_kill 会走"未连接返回 False"分支，
-                        # 远端沙箱实际未销毁（某真机实证：三箱泄漏，6000
-                        # milli-core 资源账挂到 shim 进程手杀才释放）。探测即建即杀
-                        # 语义 = 扫描完立刻销毁，不等 with 退出。
+                        # [Issue #6212 F3] 探测因引擎级超时抛异常时，finally 仍执行
+                        # kill——否则异常跳过原 kill 分支，探针箱泄漏。
                         try:
-                            _killed = bool(inst.kill())
-                            # [2026-11-06 泄漏修复] kill 返回成功≠平台真终止——E2E 实证
-                            # DELETE 2xx 后箱仍 running（CubeMaster 侧吞掉）。kill 后
-                            # get_info 验证，仍存活则 connect+kill 重试至多 2 次。
-                            for _attempt in range(2):
-                                if not _killed:
-                                    break
-                                try:
-                                    _info = inst.get_info() if hasattr(inst, "get_info") else None
-                                    _alive = bool(_info) and (getattr(_info, "state", "") or "") not in (
-                                        "", "terminated", "killed")
-                                except Exception:
-                                    _alive = False  # 404=已销毁（预期）
-                                if not _alive:
-                                    break
-                                log.warning(f"[engine-probe] probe sandbox still alive after kill "
-                                            f"(tpl={tid[:16]}), retry {_attempt + 1}/2")
-                                _killed = bool(inst.kill())
-                            if _killed:
-                                log.info(f"[engine-probe] probe sandbox killed (tpl={tid[:16]})")
-                            else:
-                                log.warning(f"[engine-probe] probe sandbox kill FAILED (tpl={tid[:16]})")
-                        except Exception as _ke:
-                            log.warning(f"[engine-probe] probe sandbox kill error (tpl={tid[:16]}): {_ke}")
-                        # 兜底记录 sid——批末清扫用（kill 语义成功但平台未终止的箱）
-                        try:
-                            _leak_watch.add(getattr(inst, "sandbox_id", "") or "")
-                        except Exception as _lw_e:
-                            log.debug(f"[engine-probe] leak-watch add failed: {_lw_e}")
+                            engines = adapter._probe_engines_shell(inst)
+                        finally:
+                            _kill_probe_inst(inst, tid)
                 finally:
                     pass  # enter 失败路径由 cloud_base.__enter__ 自 _do_kill 兜底
                 return engines

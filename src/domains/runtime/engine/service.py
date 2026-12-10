@@ -8141,11 +8141,14 @@ def _worker_failure_phrasing(task, result_text, result_show, exit_code):
 
 
 def complete_task(task_id, result_text, exit_code=0, usage=None,
-                  revive_from_timeout_failed: bool = False):
+                  revive_from_timeout_failed: bool = False, task_errors=None):
     """完成：解析结构化 output → 业务失败检测 → finalize_event_archive → update_event_complete → 终态。
 
     revive_from_timeout_failed（Issue #1071）：由 service.revive_timeout_task 传入，
     表示这是一次已校验过的「兜底超时判死后迟到结果」复活，允许把事件侧 failed 改判 completed。
+
+    task_errors（Issue #5281）：worker 上报的 turn/stream 级 error 帧（一手失败证据）。
+    exit!=0 判定失败时，failure_info.message 取该证据而非 result_text 的进度叙述。
 
     MR-2（2026-11-05）：task.finish span——从任务行 trace_context 恢复同一 trace；
     覆盖 complete 与 fail 两个终态（fail_task 单独埋同款）。未启用/坏数据 → 零影响。
@@ -8185,11 +8188,41 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # 的任务同样强制写 agent_tasks.errors；_output_structured 记录结构化收尾解析
     # 结果（有完整收尾 → errors 不写 cause 行，保持假失败保护语义）。
     _sig_cause = ""
+    _sig_sandbox_id = ""
     if isinstance(exit_code, int) and exit_code < 0:
         from src.domains.runtime.agents.failure_info import (
             parse_term_cause, infer_term_cause)
         _sig_cause = (parse_term_cause(result_text or "")
                       or infer_term_cause(exit_code, result_text or ""))
+        # Issue #5432：无证据终止只落 unknown_termination；只有采集到平台侧驱逐事件
+        # （evicted/oom_killed/host_shutdown）才升级为 sandbox_evict，并带 sandbox_id。
+        if _sig_cause in ("unknown_termination", "sandbox_evict"):
+            # 本次 attempt 的 sandbox_id：同 task_id 跨尝试复用时会话里可能留着上一轮
+            # 的驱逐事件，只有把证据收敛到当前沙箱才不会被它冒充。
+            _cur_sbx = ""
+            try:
+                from src.kernel.owner_db import db_pair as _dp_sbx
+                _sdb, _slk = _dp_sbx("runtime")
+                with _slk:
+                    _sr = _sdb.cursor().execute(
+                        "SELECT sandbox_id FROM grape_t_cloud_sandboxes WHERE task_id=? "
+                        "ORDER BY last_refresh_at DESC LIMIT 1", (task_id,)).fetchone()
+                _cur_sbx = str(_sr[0] or "") if _sr else ""
+            except Exception as _se:  # noqa: BLE001 - 取不到就退回按 task_id 反查
+                _cur_sbx = ""
+                log.debug(f"complete_task sandbox_id lookup skipped for {task_id}: {_se}")
+            try:
+                from src.domains.runtime.agents.sandbox.lifecycle_events import (
+                    sandbox_eviction_evidence)
+                _evidence = sandbox_eviction_evidence(
+                    task_id=task_id, sandbox_id=_cur_sbx)
+            except Exception as _ee:  # noqa: BLE001 - 证据查询失败保持 unknown_termination
+                _evidence = None
+                log.warning(f"complete_task sandbox eviction evidence lookup failed "
+                            f"for {task_id}: {_ee}")
+            if _evidence:
+                _sig_cause = "sandbox_evict"
+                _sig_sandbox_id = str(_evidence.get("sandbox_id") or "")
     _output_structured = None
     # 幂等保护：如果 task 已经是终态（failed/cancelled/blocked），不覆盖（防止 worker 终止后残留进程
     # 跑完调 complete 把 failed 状态覆盖成 completed，2026-08-24 seq#2488 实例）。
@@ -8377,14 +8410,23 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                     codearts_write_denied_message)
                 _result_show = f"{codearts_write_denied_message(_wd_result)}｜{_result_show}"
             # Issue #4448：exit<0（信号终止）强制留因——_sig_cause 为函数级计算值
-            # （worker 前缀标签优先，无标签兜底 sandbox_evict）；无结构化收尾
+            # （worker 前缀标签优先，无标签兜底 unknown_termination，有平台驱逐事件才升级
+            # sandbox_evict）；无结构化收尾
             # （_conclusion 为空）时统一文案前置进事件 result。
             if status == "failed" and _sig_cause:
                 from src.domains.runtime.agents.failure_info import build_term_cause_text
                 if not _conclusion and "cause=" not in (_result_show or ""):
-                    _cause_text = build_term_cause_text(_sig_cause, exit_code)
+                    _cause_text = build_term_cause_text(
+                        _sig_cause, exit_code, sandbox_id=_sig_sandbox_id,
+                        include_sandbox_id=True)
                     _result_show = (f"{_cause_text} | {_result_show}"
                                     if (_result_show or "").strip() else _cause_text)
+                # Issue #5432：worker 已带 cause 前缀时也补 sandbox_id（缺值显式 null）。
+                if "sandbox_id=" not in (_result_show or ""):
+                    _sid_show = _sig_sandbox_id or "null"
+                    _result_show = (f"{_result_show} sandbox_id={_sid_show}"
+                                    if (_result_show or "").strip()
+                                    else f"sandbox_id={_sid_show}")
             _failure_info = None
             if status == "failed":
                 # Issue #5068：耗尽判死时把分类透传给 failure_info，保证
@@ -8401,9 +8443,13 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                 _result_show = _worker_failure_phrasing(
                     task, result_text, _result_show, exit_code)
                 from src.domains.runtime.agents.failure_info import failure_info_for_exit
+                # Issue #5281：失败原因取一手证据（worker 上报的 turn/stream 级 error 帧），
+                # result_text 仅作 progress 辅助——不得把它当失败原因复用。
                 _failure_info = failure_info_for_exit(
                     None, result_text or _result_show, exit_code,
-                    cause=_sig_cause, error_class=_fail_error_class)
+                    cause=_sig_cause, error_frames=task_errors,
+                    error_class=_fail_error_class,
+                    sandbox_id=_sig_sandbox_id or None)
             if _asb_reason:
                 # 看板/任务表可按 error_code 聚合；详情可见结论、原因、动作与账号
                 from src.kernel.account_security import block_failure_info
@@ -8443,7 +8489,9 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             and not (_output_structured and _output_structured.get("actions")
                      and _output_structured.get("conclusion"))):
         from src.domains.runtime.agents.failure_info import build_term_cause_text
-        _err_items.insert(0, build_term_cause_text(_sig_cause, exit_code))
+        _err_items.insert(0, build_term_cause_text(
+            _sig_cause, exit_code, sandbox_id=_sig_sandbox_id,
+            include_sandbox_id=True))
     # Issue #4440：交付核实未通过 → 结构化错误码 + 原因落 agent_tasks.errors，
     # 任务详情可见且机器可判（不与瞬时重试码混淆）。
     if _dv_failed:
@@ -8818,7 +8866,7 @@ class _FinalizeClaim:
 
 
 def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int = 0,
-                           usage: dict | None = None) -> bool:
+                           usage: dict | None = None, task_errors=None) -> bool:
     """单信号收尾入口：同一任务串行，重复上报幂等返回 False。"""
     task = get_task(task_id)
     if not task:
@@ -8835,14 +8883,16 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
                  f"finalize, skip duplicate stream-end")
         return False
     try:
-        return _finalize_stream_end_locked(task_id, fallback_text, exit_code, usage, task)
+        return _finalize_stream_end_locked(task_id, fallback_text, exit_code, usage, task,
+                                           task_errors)
     finally:
         _claim.release()
         _release_finalize_lock(task_id, _lock)
 
 
 def _finalize_stream_end_locked(task_id: str, fallback_text: str = "", exit_code: int = 0,
-                                usage: dict | None = None, task: dict | None = None) -> bool:
+                                usage: dict | None = None, task: dict | None = None,
+                                task_errors=None) -> bool:
     """单信号收尾（stream-end-finalize-single-signal-design.md）：引擎流结束即任务终态。
 
     不再区分「自报/普通」技能、不再等双信号；结构化 self_report 只是产物而非闸门：
@@ -8850,6 +8900,9 @@ def _finalize_stream_end_locked(task_id: str, fallback_text: str = "", exit_code
     - 否则回落调用方传入的流/引擎文本。
     complete_task 负责全部落库副作用（事件、结果、回帖、stage、token 延迟失效）。
     已终态 → 幂等返回 False（补挂走 enrich_task_on_late_report）。
+
+    Issue #5281：``task_errors`` 为 worker 上报的 turn/stream 级 error 帧（一手失败
+    证据），一并交给 complete_task 写 failure_info，避免失败原因退化成进度叙述。
     """
     if task is None or task.get("status") not in TASK_TERMINAL_STATUSES:
         # 入参快照取自锁外：只有「已终态」可以直接复用，否则进锁后必须重读，
@@ -8957,7 +9010,8 @@ def _finalize_stream_end_locked(task_id: str, fallback_text: str = "", exit_code
                 result_text = _stored
         except Exception:
             pass
-    complete_task(task_id, result_text, exit_code, usage=usage or {})
+    complete_task(task_id, result_text, exit_code, usage=usage or {},
+                  task_errors=task_errors)
     return True
 
 

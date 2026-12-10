@@ -39,6 +39,9 @@ from src.kernel.issue_ident import (SYNTHETIC_CARD_STAGE, card_stage_for_new_iss
 
 from src.kernel.config import log, WORKSPACE_DIR
 
+# 纯读游标：三库自有 DSN 下走独立连接，不陪跑进程级 db_lock（见 db_read.py 说明）。
+from src.domains.runtime.db_read import runtime_read
+
 from src.kernel import task_conversation_metrics
 from src.api.pipeline_constants import (
     DEDUP_TERMINAL_ISSUE_STATUSES, DEDUP_TERMINAL_TASK_STATUSES,
@@ -7097,8 +7100,7 @@ def _batch_fetch_pr_issue_keys(keys: list) -> set:
         _ors = " OR ".join(["(repo_key=? AND issue_id=?)"] * len(_chunk))
         _flat = [v for k in _chunk for v in k]
         try:
-            with db_lock:
-                c = _rt_db.cursor()
+            with runtime_read(_rt_db) as c:
                 _ph = ",".join("?" * len(_pr_types))
                 c.execute(
                     f"SELECT DISTINCT repo_key, issue_id FROM events "
@@ -7136,8 +7138,7 @@ def _batch_fetch_issue_state(keys: list) -> dict:
             _n = str(_k[1]).lstrip("#")
             _flat.extend([_k[0], _native_issue_number(_n) if str(_n or "").strip() else -1])
         try:
-            with db_lock:
-                c = _rt_db.cursor()
+            with runtime_read(_rt_db) as c:
                 c.execute("SELECT repo_key, issue_number, stage, scene_id FROM issue WHERE " + _ors, _flat)
                 for row in c.fetchall():
                     out[(row[0], f"#{row[1]}")] = {"stage": row[2] or "", "scene_id": row[3] or ""}
@@ -7166,8 +7167,7 @@ def _batch_running_agent_tasks(keys: list) -> set:
         _ors = " OR ".join(["(repo_key=? AND issue_id=?)"] * len(_chunk))
         _flat = [v for k in _chunk for v in k]
         try:
-            with db_lock:
-                c = _rt_db.cursor()
+            with runtime_read(_rt_db) as c:
                 c.execute(
                     "SELECT repo_key, issue_id FROM agent_tasks "
                     "WHERE status IN ('running','pending_self_report') AND (" + _ors + ")", _flat)
@@ -7434,8 +7434,7 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
     _limit_sql = ""
     if limit is not None and int(limit) > 0:
         _limit_sql = f" LIMIT {int(limit)} OFFSET {int(offset)}"
-    with db_lock:
-        c = _rt_db.cursor()
+    with runtime_read(_rt_db) as c:
         try:
             c.execute(f"{_select} FROM issue WHERE {where} ORDER BY {order_by}{_limit_sql}", params)
             rows = c.fetchall()

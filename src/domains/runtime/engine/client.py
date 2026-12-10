@@ -12,6 +12,7 @@ from src.domains.runtime.engine.runtime_id_guard import (
     missing_runtime_id_error,
     parse_runtime_id,
 )
+from src.kernel.env_values import env_int
 from src.kernel.sandbox_status_metrics import record_failure as _record_sandbox_status_failure
 
 log = logging.getLogger("devops-bot")
@@ -93,9 +94,32 @@ class ReportBatchError(Exception):
 # 404 runtime gone / 408+429 可重试），不得进入 ReportBatchError 拆批降级分支
 NON_BATCH_4XX_STATUSES = (401, 404, 408, 429)
 
+# Issue #5281：一手错误帧上报体量上限。复审 F5：上限之外必须留痕（截断标记/丢弃计数），
+# 否则事件详情看不出「证据被截短」，会把不完整的帧当成完整根因。
+# 不是协议上限：两值均可由 env 覆盖（GRAPE_TASK_ERROR_FRAMES / _CHARS），
+# 实测分布见 docs/issue-5281/pending-values.md（Issue #5281 复审 F5）。
+MAX_TASK_ERROR_FRAMES = env_int("GRAPE_TASK_ERROR_FRAMES", 5, minimum=1)
+MAX_TASK_ERROR_CHARS = env_int("GRAPE_TASK_ERROR_CHARS", 300, minimum=1)
+_TRUNCATED_MARK = "…[truncated]"
+
+
+def clip_task_errors(task_errors) -> list:
+    """收敛待上报的一手错误帧：保留原顺序，截断/超限都留可见标记（复审 F5）。"""
+    items = [str(e) for e in (task_errors or []) if str(e or "").strip()]
+    kept = [e if len(e) <= MAX_TASK_ERROR_CHARS else e[:MAX_TASK_ERROR_CHARS] + _TRUNCATED_MARK
+            for e in items[:MAX_TASK_ERROR_FRAMES]]
+    dropped = len(items) - len(kept)
+    if dropped > 0:
+        tail = f"…[{dropped} more error frames dropped]"
+        if kept:
+            kept[-1] = f"{kept[-1]} {tail}"
+        else:
+            kept = [tail]
+    return kept
+
 # 任务已不存在 / 已不归属本凭据：服务端 task_access 归属校验拒绝时固定回
 # 404 {"detail": "not found"}（Issue #4422 IDOR 修复，故意与「任务不存在」同形）。
-# 必须与「网络错误、拿不到结论」区分开——前者是终态（调用方应清理本地会话），
+# 必须与「网络错误，拿不到结论」区分开——前者是终态（调用方应清理本地会话），
 # 后者只是本轮查不到。历史上 404 被当成网络错误无限重试，导致外部 worker 上的
 # 幽灵会话每 0.5s 对已不归自己的任务刷日志（2026-12-03 404 风暴：峰值 200+ QPS）。
 TASK_NOT_FOUND = "not_found"
@@ -1099,10 +1123,14 @@ class RuntimeClient:
     async def complete(self, task_id: str, result_text: str, exit_code: int, session_id: str = "",
                        work_dir: str = "", engine: str = "", run_token: str = "",
                        engine_uid: str = "", error_sink: dict | None = None,
-                       write_denied: bool = False):
+                       task_errors=None, write_denied: bool = False):
         # 必须 return：补报队列以 "resp is not None" 作为 ack 判据（漏 return 会导致条目
         # 永不出队、每 10s 无限重放，2026-10-19 补报重放事故根因）。
         # Issue #1011：engine_uid 非空时 v2-first（按 uid 校验归属，不一致 403 → 回退 v1）。
+        # Issue #5281：task_errors 为引擎 turn/stream 级 error 帧（一手失败证据），
+        # 服务端据此写 failure_info.message（优先于 result_text 进度叙述）；旧服务端
+        # 忽略未知字段，兼容。
+        _errs = clip_task_errors(task_errors)
         _uid = (engine_uid or "").strip().lower()
         if _uid and self._v2_enabled:
             status, data, text = await self._request_raw(
@@ -1110,6 +1138,7 @@ class RuntimeClient:
                 {"result_text": result_text, "exit_code": exit_code,
                  "session_id": session_id, "work_dir": work_dir,
                  "engine": engine, "run_token": run_token, "engine_uid": _uid,
+                 "task_errors": _errs,
                  # Issue #5370：worker 侧「拒绝写 ∧ 无 git 改动」判定结果；旧服务端
                  # 忽略未知字段，向后兼容。
                  "write_denied": bool(write_denied)}, retries=1)
@@ -1122,6 +1151,7 @@ class RuntimeClient:
                                    {"result_text": result_text, "exit_code": exit_code,
                                     "session_id": session_id, "work_dir": work_dir,
                                     "engine": engine, "run_token": run_token,
+                                    "task_errors": _errs,
                                     "write_denied": bool(write_denied)}, retries=4,
                                    error_sink=error_sink)
 

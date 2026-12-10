@@ -7299,10 +7299,17 @@ DELIVERY_HEAD_CHECK_DEGRADED_READONLY = "degraded_readonly"
 # Issue #4842 J7：pulls get 抖动导致无法核验被审 head 时的显式「未核验」结论。
 # 严禁把分支 tip 自洽当成 verified（否则 API 抖动 + origin 分支落后会静默检旧树）。
 DELIVERY_HEAD_CHECK_DEGRADED_UNVERIFIED = "degraded_unverified"
+# Issue #5398：云沙箱平台未物化仓库 worktree（无 `.git`），PR 订阅 QA 的
+# 「HEAD 检出 + 复跑门禁」不可执行——显式降级为只读 API 取证形态。
+DELIVERY_HEAD_CHECK_DEGRADED_NO_WORKTREE = "degraded"
 DELIVERY_ALT_OBJECT_PRESENT = "object_present_checkout_blocked"
 DELIVERY_ALT_OBJECT_MISSING = "object_missing_api_ref"
+# Issue #5398：无 worktree 时的替代读取方式（只能走 VCS contents/API ref=<sha>）。
+DELIVERY_ALT_API_ONLY = "api_only"
 DELIVERY_REASON_READONLY_UNREFRESHABLE = "readonly_unrefreshable"
 DELIVERY_REASON_PR_QUERY_FAILED = "pr_query_failed"
+# Issue #5398：被审 head 所在仓库未在沙箱内物化（无工作树可复跑门禁）。
+DELIVERY_REASON_NO_WORKTREE = "no_worktree"
 # Issue #6096：交付 head 全形态 fetch 失败（非只读）——恢复层据此触发自动 reset。
 DELIVERY_REASON_UNREFRESHABLE = "delivery_head_unrefreshable"
 

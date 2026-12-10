@@ -855,6 +855,16 @@ jobs:
           python -m pytest -q tests/api/test_session_repo_scope.py \
                             tests/api/test_session_repo_scope_integration.py
 
+      - name: "Failure evidence selection regression (issue #5281)"
+        # Issue #5281：失败收口 message 必须取真实一手 error 帧，禁止复用 result_text 的
+        # 进度叙述。本步骤守住的四条不变量此前只在本地跑过、CI 无入口：
+        # ① 证据优先级（error 帧 > 引擎分类 > process_exit）；② error_source / progress
+        # 结构读写；③ executor → direct/worker → 服务端的一手帧透传不丢帧；
+        # ④ 复审 F1/F2 回归：关键词清单只排序/标注、不淘汰真实一手证据（无关键词帧与
+        # `request timed out` 帧原样入 message，来源按结构化 error_code/raw_type 判定）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5281_failure_evidence.py
       - name: "Sandbox manifest contract / drift / route guard regression (issue #5124)"
         # QA 复审 Required：桶 1 新增 24 例 pytest（MANIFEST 契约、drift 脚本、
         # 端点能力前置闸、读写划线路由不变式）与 3 例 JS 用例此前只在本地跑过，
@@ -933,6 +943,16 @@ jobs:
                             tests/runtime/test_pull_worker_state.py \
                             tests/runtime/test_sandbox_server_candidates.py \
                             tests/runtime/test_scene_recommend_opencode_family.py
+
+      - name: "Provider check managed-runtime allowlist regression (issue #6021)"
+        # QA 复审 REQ-D15：PR #3017 新增回归套件此前只在本地跑过——本 job 逐文件
+        # 列举 pytest step、无全量兜底，合入后「cloud/managed 引擎缺本机 key 仍放行
+        # unverified」「本地 direct 引擎仍拒绝」「config key_env 指名变量已提供即算
+        # env 提供」「agent 注册循环传递 runtime_type」四条断言面被改坏都不会变红。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6021_provider_check.py \
+                            tests/runtime/test_issue_4346_session_guard.py
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest
@@ -1108,6 +1128,13 @@ jobs:
                             tests/runtime/test_issue_4448_term_cause.py \
                             tests/runtime/test_cloud_usage_report.py
 
+      - name: "Cloud sandbox no-worktree delivery gate regression (issue #5398)"
+        # PR #3194 QA REQ-D15（F1）：本套件此前只在本地跑，CI 显式清单制下无入口。
+        # 守护：平台能力判定（devbox 物化仓库不降级、cubesandbox 降级）、
+        # 已有更强降级标记不被改写、观测行字段稳定、prompt 锚点降级分支。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5398_cloud_worker_no_worktree.py
+
       - name: "PR !2367 field-found defect regression (auto-fix requeue race + cloud usage direct-report)"
         # 某环境 E2E 发现的两处 live 缺陷回归（内部 commit 编号已脱敏）：
         # 预检回队被 messages auto-fix 打回 running 的竞态守卫 + 云路径 PromptResponse
@@ -1136,6 +1163,14 @@ jobs:
         # 回归不可见。与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_4447_sandbox_status_contract.py
+
+      - name: "Sandbox engine probe cold-start timeout regression (issue #6212)"
+        # Issue #6212：冷启动首次 `--version` 实测 12-15s，旧 15s 上限会撞边缘超时，
+        # 超时又被静默折叠为「引擎不存在」并写 ok=true 负缓存。本步骤守住三条不变量：
+        # 探测 timeout=30s、引擎级超时抛 ProbeEngineTimeout 走既有 retry 下轮重探、
+        # 且不外折为 ok=true 负缓存。此前套件只在本地跑，未接 CI 白名单。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6212_probe_timeout.py
 
       - name: Descriptor isolation + health score probe alignment regression (issue #5126)
         # Issue #5126: the descriptor impl-registration guard, invalid isolation
@@ -1278,3 +1313,12 @@ jobs:
         # 此前仅本地执行，未接 CI 白名单，分类口径可能静默回归。
         run: |
           python -m pytest -q tests/runtime/test_issue_5009_health_check_reason.py
+
+      - name: "Sandbox lifecycle events + unknown termination regression (issue #5432)"
+        # QA 复审 REQ-D15：本单新增的未知终止归因（unknown_termination / UnknownTermination、
+        # sandbox_id 显式 null）与平台侧生命周期事件（created/evicted/oom_killed/host_shutdown
+        # 采集、sandbox_id→task_id 反查、仅驱逐类构成 sandbox_evict 证据）此前只在本地跑过。
+        # 本 workflow 是逐文件清单式 pytest、无目录兜底，未登记即 CI 零命中——把无证据死亡
+        # 重新判成 SandboxEvicted 或删掉事件采集都不会变红。与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5432_unknown_termination_lifecycle.py
