@@ -11,9 +11,16 @@ ARG TEMPLATES_REF=main
 # 系统依赖——gcc/g++ 编译 C 扩展（bcrypt/cffi 等）
 # git/curl/ca-certificates：模板同步（scripts/sync_templates.sh 走 git clone）、
 # 配置种子兜底下载、TLS 证书链
+# Issue #6568：default-jdk-headless（Debian bookworm = OpenJDK 17，headless 无 GUI
+# 依赖）与默认宿主 JDK 11 并存；会话经 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-*
+# 切换后 target=17 工程可过 mvn 编译/测试门禁。ENV GRAPE_JDK_CANDIDATE 把稳定
+# 路径暴露给会话（arch 由 TARGETARCH 展开，不硬编码单架构）。java -version 构建期自证。
+ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc g++ git curl ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+    gcc g++ git curl ca-certificates default-jdk-headless && \
+    rm -rf /var/lib/apt/lists/* && \
+    java -version && echo "JDK17 home: /usr/lib/jvm/java-17-openjdk-${TARGETARCH:-amd64}"
+ENV GRAPE_JDK_CANDIDATE=/usr/lib/jvm/java-17-openjdk-${TARGETARCH:-amd64}
 
 # Python 依赖（Issue #699 Phase 0: pyproject.toml replaces requirements.txt）
 # 安装全部可选依赖（mysql + obs + im），生产部署需全部功能
