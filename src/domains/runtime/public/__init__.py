@@ -3225,16 +3225,17 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
         else:
             row = None
         c.execute("DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?", (cid,))
-        for _seq, key in enumerate(keys):
-            c.execute("INSERT OR IGNORE INTO grape_t_runtime_credential_repos "
-                      "(id, credential_id, repo_key, seq) VALUES (?,?,?,?)",
-                      (uuid7_str(), cid, key, _seq))
-        if scope == "repo" and keys:
-            primary = keys[0]
-            if not row or (row[0] or "", row[1] or "") != (primary, primary):
-                c.execute("UPDATE runtime_credentials SET repo_key=?, owner_id=? WHERE id=?",
-                          (primary, primary, cid))
-    return keys
+        if scope == "repo":
+            for _seq, key in enumerate(keys):
+                c.execute("INSERT OR IGNORE INTO grape_t_runtime_credential_repos "
+                          "(id, credential_id, repo_key, seq) VALUES (?,?,?,?)",
+                          (uuid7_str(), cid, key, _seq))
+            if keys:
+                primary = keys[0]
+                if not row or (row[0] or "", row[1] or "") != (primary, primary):
+                    c.execute("UPDATE runtime_credentials SET repo_key=?, owner_id=? WHERE id=?",
+                              (primary, primary, cid))
+    return keys if scope == "repo" else []
 
 
 def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> list[dict[str, Any]]:
@@ -7995,7 +7996,7 @@ def _cred_visibility_where(org_id: str = "", personal_org: bool = True,
             " AND (scope='global' OR (scope='user' AND owner_name=?)"
             f" OR repo_key IN ({ph}) OR owner_id IN ({ph})"
             " OR id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
-            f" WHERE repo_key IN ({ph})))",
+            f" WHERE repo_key IN ({ph}) AND runtime_credentials.scope='repo'))",
             [uname, *_expanded, *_expanded, *_expanded])
     return " AND (scope='global' OR (scope='user' AND owner_name=?))", [uname]
 

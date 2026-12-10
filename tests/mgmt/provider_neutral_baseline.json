@@ -1,7 +1,7 @@
 {
   "issue": 5993,
   "initial_total": 57,
-  "total": 55,
+  "total": 56,
   "items": [
     "src/api/git_repo_api.py|equality|if card is not None and str(getattr(card, \"dialect\", \"\") or \"\") == \"gitlab\":",
     "src/api/git_repo_api.py|equality|② 卡方言同族（`card.dialect == \"gitlab\"`）——自建实例卡（gitlab-corp 等）走纯配卡",
@@ -46,6 +46,7 @@
     "src/domains/mgmt/user/task_token_identity.py|equality|if provider == \"github\":",
     "src/domains/runtime/issues_center.py|dialect|elif _dialect == \"gitlab_v4\":",
     "src/domains/runtime/issues_center.py|dialect|if _dialect == \"github_web\":",
+    "src/domains/runtime/issues_center.py|equality|if _assignee and _provider != \"github\":",
     "src/domains/runtime/issues_center.py|equality|if provider == \"github\":",
     "src/domains/runtime/issues_center.py|equality|if provider == \"github\":",
     "src/domains/runtime/issues_center.py|equality|if provider == \"gitlab\":",

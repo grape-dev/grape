@@ -2870,6 +2870,13 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
     if scope == "global":
         raise HTTPException(status_code=400, detail={"code": 400, "message": "不允许设为全局，仅可切换仓库/个人"})
     raw_key = (body.repo_key or "").strip()
+    # Issue #5237 A9：绑定集合只属于 repo 作用域。非 repo 传入仓库键会写出
+    # 与 scope 不符的绑定行，令非成员借绑定表命中看到凭据——入口直接拒绝。
+    if scope != "repo" and (raw_key or any(
+            str(_item or "").strip() for _item in (body.repo_keys or []))):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "repo_key_not_allowed",
+            "message": "非仓库作用域不允许指定 repo_key/repo_keys"})
     # Issue #5237：全量替换绑定集合（repo_keys 与 repo_key 并存时取并集，集合首个为主仓库）
     _scope_keys: list[str] = []
     for _raw_item in [*(body.repo_keys or []), raw_key]:
