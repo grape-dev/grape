@@ -113,6 +113,32 @@ class TestAssessResultValidity:
         assert rv.validate_structured_output_schema(
             {"actions": [], "conclusion": "", "extra": 1})["ok"] is True
 
+    def test_skip_identity_unrelated_json_is_valid(self):
+        """skip_identity=True 时无关 JSON 不判 blocked（身份匹配跳过）。"""
+        payload = json.dumps({"试卷文档": {"title": "数学期末"}}, ensure_ascii=False)
+        r = rv.assess_result_validity(payload, issue_id="#6405", skip_identity=True)
+        assert r["valid"] is True
+
+    def test_skip_identity_empty_delivery_still_detected(self):
+        """skip_identity=True 时空交付判定仍生效（不受身份跳过影响）。"""
+        r = rv.assess_result_validity("   ", issue_id="#6405",
+                                      agent_type="coding", skip_identity=True)
+        assert r["outcome"] == rv.OUTCOME_EMPTY
+
+    def test_skip_identity_schema_check_still_runs(self):
+        """skip_identity=True 时 schema 校验仍生效。"""
+        r = rv.assess_result_validity(
+            "ignored", issue_id="#6405",
+            structured_output={"actions": "not-a-list"},
+            skip_identity=True)
+        assert r["outcome"] == rv.OUTCOME_FAILED
+
+    def test_skip_identity_broken_json_still_detected(self):
+        """skip_identity=True 时 JSON 结构损坏仍判 failed。"""
+        r = rv.assess_result_validity('{"actions": [1, 2,', issue_id="#6405",
+                                      skip_identity=True)
+        assert r["outcome"] == rv.OUTCOME_FAILED
+
     def test_zero_delivery_categories(self):
         assert "empty_delivery" in rv.zero_delivery_categories()
 

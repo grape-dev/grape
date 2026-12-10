@@ -8275,16 +8275,28 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     _rv_result = None
     _rv_outcome = ""
     _rv_failed = False
-    # MR 3545 r6：身份校验收窄到 A2A 非 coding/qa 收尾——coding 已有 delivery
-    # verify 兜底，qa 有独立门禁；非 A2A 零改动（与 delivery_verify.py 口径一致），
-    # 避免结构化身份校验误伤既有工作流（#4440 / #5370 共 7 条红盘）。
+    # MR 3545 r7（G-1 fix）：assess_result_validity 对**所有成功收尾**生效——
+    # schema 校验 + 空交付判定（zero_delivery/empty_delivery）全覆盖
+    # DELIVERY_AGENT_TYPES(coding/issue/qa/sre)，不再整段跳过判定入口。
+    # 身份复述校验（编号匹配）按交付事实跳过：非 A2A / 交付核实已通过 / 非应交付
+    # 角色时 skip_identity=True，仅 A2A 且交付未核实时执行身份匹配——平衡 #6405
+    # 需求与 #4440 / #5370 回归。
     from src.domains.runtime.engine.delivery_verify import is_a2a_entered as _rv_is_a2a
     if (task and exit_code == 0 and not _dv_failed and not _wd_failed
-            and not _asb_reason
-            and _rv_is_a2a(task.get("event_type"))
-            and (task.get("agent_type") or "") not in ("coding", "qa")):
+            and not _asb_reason):
         from src.domains.runtime.engine.result_validity import (
             assess_result_validity, is_result_invalid)
+        _rv_a2a = _rv_is_a2a(task.get("event_type"))
+        _rv_agent = (task.get("agent_type") or "")
+        # 交付核实已通过：coding 走了 delivery_verify 且 delivered=True。
+        _rv_delivery_confirmed = bool(
+            _dv_result and _dv_result.get("delivered") and not _dv_failed)
+        # 身份匹配仅 A2A + issue/sre（无独立门禁角色）+ 交付未核实时执行。
+        # coding 有 delivery verify 兜底，qa 有独立门禁，非 A2A 无交付义务 → 跳过。
+        _rv_skip_identity = (
+            not _rv_a2a
+            or _rv_delivery_confirmed
+            or _rv_agent not in ("issue", "sre"))
         # 分支/PR 号从任务 env 快照取（event_pipeline 派发时写入 GRAPE_WORK_BRANCH /
         # PR_NUMBER）；缺省时 assess 内部从 issue_id 伪 id 反解，保证相关性判据生效。
         _rv_env = task.get("env_extra") if isinstance(task.get("env_extra"), dict) else {}
@@ -8293,7 +8305,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             pr_number=_rv_env.get("PR_NUMBER") or None,
             branch=_rv_env.get("GRAPE_WORK_BRANCH") or "",
             structured_output=_pre_output,
-            agent_type=task.get("agent_type") or "")
+            agent_type=_rv_agent,
+            skip_identity=_rv_skip_identity)
         if is_result_invalid(_rv_result):
             _rv_outcome = _rv_result.get("outcome") or ""
             _rv_failed = True

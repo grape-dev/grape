@@ -172,7 +172,8 @@ def _result(outcome: str, code: str, reason: str, valid: bool) -> dict:
 
 
 def assess_result_validity(result_text, *, issue_id="", pr_number=None, branch="",
-                           structured_output=None, agent_type="") -> dict:
+                           structured_output=None, agent_type="",
+                           skip_identity: bool = False) -> dict:
     """评估收尾结果是否与本单有效相关（纯函数）。
 
     Args:
@@ -182,6 +183,9 @@ def assess_result_validity(result_text, *, issue_id="", pr_number=None, branch="
         branch: 本单分支（可选，命中即视为相关）。
         structured_output: 已解析的结构化收尾 dict（``parse_agent_output_json``）。
         agent_type: 任务 agent 类型（决定空结果是否属于「应交付」角色）。
+        skip_identity: 跳过编号匹配（身份复述）判定——交付核实已通过或任务无交付
+            义务时由调用方置 True。schema 校验和空交付判定不受此 flag 影响（始终
+            覆盖所有 DELIVERY_AGENT_TYPES），仅跳过 BLOCKED(UNRELATED) 结局。
 
     Returns:
         ``{"applies", "valid", "outcome", "code", "reason"}``。``applies=False``
@@ -190,6 +194,8 @@ def assess_result_validity(result_text, *, issue_id="", pr_number=None, branch="
     issue_number = _issue_number(issue_id)
     pr = _pr_number_of(issue_id, pr_number)
     has_identity = bool(issue_number or pr or (branch or "").strip())
+    # 身份复述判定是否生效：有目标身份且调用方未要求跳过。
+    check_identity = has_identity and not skip_identity
 
     # 结构化收尾块：字段类型不合 schema → 结构损坏（failed）；否则视为有效交付。
     if structured_output is not None:
@@ -200,7 +206,7 @@ def assess_result_validity(result_text, *, issue_id="", pr_number=None, branch="
         # Issue #6405：结构化收尾字段也走编号匹配判定，
         # 避免结构正确但内容与本单无关的退化输出被放行。
         _text = str(result_text or "").strip()
-        if has_identity and not _mentions_identity(_text, issue_number, pr, branch):
+        if check_identity and not _mentions_identity(_text, issue_number, pr, branch):
             return _result(OUTCOME_BLOCKED, CODE_UNRELATED_OUTPUT,
                            "结构化收尾字段存在但与本单编号/分支无关联，疑似输出退化",
                            False)
@@ -226,13 +232,13 @@ def assess_result_validity(result_text, *, issue_id="", pr_number=None, branch="
                                f"结构化收尾字段损坏：{schema['reason']}", False)
             # Issue #6405：结构化收尾字段也走编号匹配判定，
             # 避免结构正确但内容与本单无关的退化输出被放行。
-            if has_identity and not _mentions_identity(text, issue_number, pr, branch):
+            if check_identity and not _mentions_identity(text, issue_number, pr, branch):
                 return _result(OUTCOME_BLOCKED, CODE_UNRELATED_OUTPUT,
                                "结构化收尾字段存在但与本单编号/分支无关联，疑似输出退化",
                                False)
             return _result(OUTCOME_VALID, "", "", True)
         # 可解析 JSON 文档但既非结构化收尾、又不引用本单身份 → 疑似退化输出。
-        if has_identity and not _mentions_identity(text, issue_number, pr, branch):
+        if check_identity and not _mentions_identity(text, issue_number, pr, branch):
             return _result(OUTCOME_BLOCKED, CODE_UNRELATED_OUTPUT,
                            "结果为 JSON 文档但与本单编号/分支无关联，疑似输出退化", False)
         # 无目标身份可核对（如内部任务）→ 无法判相关，放行由其他判据兜底。

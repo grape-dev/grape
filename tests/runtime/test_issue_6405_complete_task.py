@@ -135,3 +135,66 @@ class TestCompleteResultValidity:
         _complete("需求已收敛并交办下游，结论正常。")
         row = _task_row()
         assert row[0] == "completed"
+
+
+def _seed_task_non_a2a(issue_id="#6405", agent_type="coding"):
+    """Seed a non-A2A task (event_type != a2a_event) for G-1 fix tests."""
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM agent_tasks WHERE id=?", (WTASK,))
+        c.execute("DELETE FROM events WHERE seq=?", (WSEQ,))
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, issue_id, "
+            "agent_type, event_type, status, prompt, cwd, skill, event_seq, started_at, "
+            "failure_category) "
+            "VALUES (?, 'sess-6405', 0, ?, ?, ?, 'issue_event', 'running', 'p', '/tmp', "
+            "'issue-cli', ?, ?, '')",
+            (WTASK, REPO, issue_id, agent_type, WSEQ, "2026-12-08T00:00:00+00:00"))
+        c.execute(
+            "INSERT INTO events (seq, repo_key, issue_id, event_type, agent_type, status, "
+            "summary, result) VALUES (?,?,?,?,?, 'running', 'issue created', '')",
+            (WSEQ, REPO, issue_id, "issue_event", agent_type))
+        db.commit()
+
+
+def _complete_non_a2a(result_text, exit_code=0, agent_type="coding"):
+    from src.domains.runtime.engine.service import complete_task
+    _seed_task_non_a2a(agent_type=agent_type)
+    complete_task(WTASK, result_text, exit_code=exit_code)
+
+
+class TestNonA2AResultValidity:
+    """MR 3545 r7 G-1 fix: non-A2A paths keep schema + empty-delivery checks,
+    identity matching (BLOCKED) is skipped."""
+
+    def test_non_a2a_empty_delivery_is_failed(self, _hooks):
+        """Non-A2A coding empty result → failed + empty_delivery (check not skipped)."""
+        _complete_non_a2a("   ", agent_type="coding")
+        row = _task_row()
+        assert row[0] == "failed"
+        assert row[1] != 0
+        assert row[4] == "empty_delivery"
+
+    def test_non_a2a_issue_empty_delivery_is_failed(self, _hooks):
+        """Non-A2A issue empty result → failed + empty_delivery."""
+        _complete_non_a2a("   ", agent_type="issue")
+        row = _task_row()
+        assert row[0] == "failed"
+        assert row[1] != 0
+        assert row[4] == "empty_delivery"
+
+    def test_non_a2a_unrelated_json_completes(self, _hooks):
+        """Non-A2A unrelated JSON → completed (identity matching skipped, not blocked)."""
+        payload = json.dumps({"试卷文档": {"title": "数学期末", "questions": [1, 2, 3]}},
+                             ensure_ascii=False)
+        _complete_non_a2a(payload, agent_type="issue")
+        row = _task_row()
+        assert row[0] == "completed", "non-A2A unrelated JSON should not be blocked"
+        assert row[1] == 0
+
+    def test_non_a2a_broken_json_is_failed(self, _hooks):
+        """Non-A2A broken JSON → failed (schema check not skipped)."""
+        _complete_non_a2a('{"actions": [1, 2,', agent_type="coding")
+        row = _task_row()
+        assert row[0] == "failed"
+        assert row[1] != 0
