@@ -14,11 +14,13 @@ from typing import Any
 #: 适配器类能力位（False = 平台暂不支持；调用方按 unsupported 显式降级）。
 FETCH_ARCHIVE = "fetch_archive"
 PERMISSION_PROBE = "permission_probe"
+ASSIGNEE_MEMBER_CHECK = "assignee_member_check"
 
 #: 适配器属性名 → 能力标识（新增能力位只在此登记一次）。
 _ADAPTER_ATTRS = {
     FETCH_ARCHIVE: "supports_fetch_archive",
     PERMISSION_PROBE: "supports_permission_probe",
+    ASSIGNEE_MEMBER_CHECK: "supports_assignee_member_check",
 }
 
 
@@ -51,6 +53,11 @@ def can_fetch_archive(provider: str) -> bool:
 def can_probe_permission(provider: str) -> bool:
     """是否具备仓库成员权限探针（权限三态 unknown 的保守边界用）。"""
     return supports(provider, PERMISSION_PROBE)
+
+
+def can_check_assignee_member(provider: str) -> bool:
+    """是否具备指派人成员预检能力（issue 外部同步指派前校验用）。"""
+    return supports(provider, ASSIGNEE_MEMBER_CHECK)
 
 
 def fetch_archive(provider: str, owner: str, repo: str, branch: str = "",
