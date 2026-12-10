@@ -88,20 +88,20 @@ def _ready_ok():
 
 
 def test_rc_schema_missing_skips_rc_sql_and_warns_once(monkeypatch, caplog):
-    caplog.set_level(logging.ERROR)
+    caplog.set_level(logging.ERROR, logger="devops-bot")
     rk = _rk("a")
     state = _wire(monkeypatch, {"legacy": ""}, {"ready": False, "missing": ["cred_type", "id"], "probe_ok": True})
     token, source, _cred = _strategy(rk)._resolve_bot_token(rk, "bot_gitcode_token")
     assert token == "" and source == "rc_schema_missing"
     assert state["rc_reads"] == 0, "rc SQL 不得发出"
-    errs = [r for r in caplog.records if r.levelname == logging.ERROR]
+    errs = [r for r in caplog.records if r.levelname == "ERROR"]
     assert len(errs) == 1
     msg = errs[0].getMessage()
     assert "grape_t_repo_credentials" in msg and "cred_type" in msg
     assert "domain_view_freshness" in msg
     # 每进程一条：再解析不新增告警
     _strategy(rk)._resolve_bot_token(rk, "bot_gitcode_token")
-    assert len([r for r in caplog.records if r.levelname == logging.ERROR]) == 1
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
 
 
 def test_rc_schema_missing_legacy_hit_not_cached(monkeypatch):

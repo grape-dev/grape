@@ -29,6 +29,7 @@ from src.domains.mgmt.autopilot_state import (  # noqa: F401
 from typing import Any
 
 from src.kernel import db_registry
+from src.kernel.ddl_safety import table_columns_probe as _table_columns_probe
 
 
 @contextmanager
@@ -3399,15 +3400,57 @@ def clear_autopilot_failure_state_any(task_id, next_run_at, updated_at) -> int:
 # 同表副本存在时则按副本判定（过期标记/登录名与实际不一致）。列序与谓词照抄原语句。
 
 
+#: Issue #6605：legacy bot 列物理存在性探测缓存（列名 → 是否存在）；每进程每列一次。
+_legacy_column_state: dict = {}
+_legacy_column_warned: set = set()
+
+
+def reset_legacy_column_probe() -> None:
+    """清空 legacy 列探测缓存与告警去重状态（测试/运维复检用；无外部副作用）。"""
+    _legacy_column_state.clear()
+    _legacy_column_warned.clear()
+
+
+def _legacy_column_present(column: str) -> bool:
+    """managed_repos 是否有该物理列（每进程每列探测一次；探测失败 fail-open）。
+
+    漂移库上视图快照过期/新装库无列时，legacy 回落 SQL 是必然报错/必然空的噪声
+    （rc miss 后逐请求刷 ``historical column fallback hit``）——列不在位即不发 SQL。
+    探列自身失败返回 True（不拦截，保持既有行为）。
+    """
+    if column in _legacy_column_state:
+        return _legacy_column_state[column]
+    present = True
+    try:
+        with _any_cursor() as c:
+            cols, probe_error = _table_columns_probe(c, "managed_repos")
+            present = True if probe_error else column in cols
+    except Exception:  # noqa: BLE001 - 探测失败不拦截回落路径
+        present = True
+    _legacy_column_state[column] = present
+    return present
+
+
 def repo_bot_token_from_legacy_column_any(repo_key: str, column: str) -> str:
     """读 managed_repos 的 legacy bot token 列（密文原值）；列名走本域白名单。
 
     返回原值（未解密）——解密在调用方（credential_crypto 属 mgmt auth，由调用方函数内
     导入，读侧密钥口径不变）。空行/空值返回空串。未登记列抛 KeyError。
+    Issue #6605：物理列不存在（漂移库/新装库）→ 不发 SQL、返回空串，每进程每列
+    一条 WARNING（含修复指引）——「rc miss 后回落一个不存在的列」是纯噪声路径。
     """
     name = _REPO_TOKEN_COLUMN_QUERIES.get(column)
     if name is None:
         raise KeyError(f"unsupported managed_repos token column: {column}")
+    if not _legacy_column_present(column):
+        if column not in _legacy_column_warned:
+            _legacy_column_warned.add(column)
+            log.warning(
+                "mgmt: managed_repos 缺物理列 %s——legacy bot token 回落分支跳过"
+                "（不发 SQL，返回空）；修复：确认 owner 库列在位后执行 "
+                "python3 scripts/domain_view_freshness.py --repair 重建跨域视图并重启进程",
+                column)
+        return ""
     row = read_one_any(name, (repo_key,))
     return str(row[0]) if row and row[0] else ""
 

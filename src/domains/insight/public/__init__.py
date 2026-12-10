@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from src.kernel import db_registry
+from src.kernel.ddl_safety import table_columns_probe as _table_columns_probe
 
 
 _REPO_CRED_QUERIES: dict[str, str] = {
@@ -224,7 +225,7 @@ def repo_credential_schema_ready() -> dict:
     state: dict = {"ready": False, "missing": list(_RC_CONTRACT_COLUMNS), "probe_ok": False}
     try:
         with _any_cursor() as c:
-            present, probe_error = _rc_columns_probe(c)
+            present, probe_error = _table_columns_probe(c, "grape_t_repo_credentials")
         if probe_error:
             state = {"ready": False, "missing": [], "probe_ok": False, "error": probe_error}
         else:
@@ -235,32 +236,6 @@ def repo_credential_schema_ready() -> dict:
         log.warning(f"insight: rc schema probe failed: {_e}")
     _rc_schema_state = state
     return state
-
-
-def _rc_columns_probe(c) -> "tuple[set[str], str]":
-    """grape_t_repo_credentials 列集合探测（双方言；异常显式上报不吞）。
-
-    返回 ``(columns, error)``：``error != ""`` = 探测自身失败（驱动/权限/方言异常），
-    必须与「真无列」区分——把探测失败当缺列会伪装成「rc 关系缺失」（#6605 口径，
-    镜像 db_setup._managed_repos_columns_probe 的探列先例）。
-    """
-    try:
-        from src.kernel.session_manager import _is_mysql_backend
-
-        is_mysql = bool(_is_mysql_backend())
-    except Exception:  # noqa: BLE001 - 探不到后端按 sqlite 口径试 PRAGMA
-        is_mysql = False
-    try:
-        if is_mysql:
-            rows = c.execute(
-                "SELECT COLUMN_NAME FROM information_schema.columns "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='grape_t_repo_credentials'"
-            ).fetchall()
-            return {r[0] for r in rows}, ""
-        return {r[1] for r in c.execute(
-            "PRAGMA table_info(grape_t_repo_credentials)").fetchall()}, ""
-    except Exception as e:  # noqa: BLE001 - 探列失败显式上报，由调用方拒绝拦截读路径
-        return set(), str(e)
 
 
 def _invalidate_token_resolve_cache(repo_key: str) -> None:
