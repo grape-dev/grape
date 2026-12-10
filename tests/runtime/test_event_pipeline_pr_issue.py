@@ -308,3 +308,37 @@ class TestLinkedIssuesEndpointFallback:
         self._patch_client(monkeypatch, [])
         assert resolve_pr_issue_id(self._payload(), api_token="tok",
                                    repo_key="gitcode:o/r") == ""
+
+
+# ===== 9. 路由复用已解析的关联 Issue（PR 更新唤醒绑定流水线）=====
+
+class TestRoutingUsesResolvedIssue:
+    """路由曾用无 token 的本地解析，平台侧关联读不到 → PR 更新落到订阅场景。"""
+
+    def test_pr_update_routes_by_pre_resolved_issue(self, monkeypatch):
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        import src.api.session_store as ss
+
+        class _Cur:
+            def execute(self, *_a, **_k):
+                pass
+
+            def fetchone(self):
+                return None
+
+        class _Conn:
+            def cursor(self):
+                return _Cur()
+
+        monkeypatch.setattr(ss, "get_issue_stage_read",
+                            lambda *_a: ({"stage": "qa", "owner_agent": "qa"}, False))
+        monkeypatch.setattr(ep, "_rt_db", _Conn())
+        payload = {"object_attributes": {"iid": 244, "title": "update skill",
+                                         "source_branch": "docs/dns-list-item-keys"},
+                   "issues": []}
+        assert ep._resolve_issue_stage_agent(
+            "gitcode:o/r", "pull_request_updated", payload, "",
+            pre_issue_id="#447") == "qa"
+        # 没有已解析结果时行为不变：本地解析不出关联 → 默认路由
+        assert ep._resolve_issue_stage_agent(
+            "gitcode:o/r", "pull_request_updated", payload, "") == ""
