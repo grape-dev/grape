@@ -434,6 +434,48 @@
                     flowEditing ? t('agent_disabled') : 'none'
                   }}</span>
                 </div>
+                <!-- #3355 / #5461：节点插件行——编辑态可配置插件，标签 ✕ 直删 -->
+                <div class="ap-nd-plugbox">
+                  <div class="ap-nd-lbl">{{ t('label_plugins') }}</div>
+                  <template v-if="node.enabled !== false">
+                    <button
+                      v-if="flowEditing"
+                      type="button"
+                      class="ap-nd-engbtn dbv-skillbtn"
+                      :class="{ 'is-unset': !nodePlugins(node).length }"
+                      @click.stop="openPluginModal(node.id)"
+                    >
+                      <span class="dbv-skillbtn-t">{{
+                        nodePlugins(node).length
+                          ? t('dv2.plugin_configure_count', { count: nodePlugins(node).length })
+                          : t('dv2.plugin_configure')
+                      }}</span>
+                    </button>
+                    <div v-if="nodePlugins(node).length" class="ap-nd-plugtags">
+                      <span
+                        v-for="pn in nodePlugins(node)"
+                        :key="pn"
+                        class="ap-nd-plugtag"
+                        :class="{ 'is-pending': (node.plugin_pending || []).includes(pn) }"
+                        :title="pn"
+                        >🧩 {{ pluginLabel(pn) }}
+                        <span
+                          v-if="(node.plugin_pending || []).includes(pn)"
+                          class="ap-nd-plugpending"
+                          >{{ t('dv2.plugin_pending_badge') }}</span
+                        >
+                        <span
+                          v-if="flowEditing"
+                          class="ap-nd-plugdel"
+                          :title="t('dv2.plugin_remove')"
+                          @click.stop="removeNodePlugin(node, pn)"
+                          >✕</span
+                        ></span
+                      >
+                    </div>
+                  </template>
+                  <span v-else class="ap-nd-none">none</span>
+                </div>
                 <div class="ap-nd-engbox">
                   <div class="ap-nd-lbl">{{ t('label_engine') }}</div>
                   <template v-if="node.enabled !== false">
@@ -843,7 +885,7 @@
                   <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
                     sceneUserSkillBadge(s)
                   }}</span>
-                  <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">自定义 Soul</span>
+                  <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
                 </div>
                 <div class="dbv-scene-descrow">
                   <span class="scn-row-desc" :title="s.description">{{
@@ -2604,7 +2646,7 @@ const detailSoulBadge = computed(() => {
   return nodes.some(function (n) {
     return n && !String(n.skill || '').trim() && String(n.soul || '').trim()
   })
-    ? '自定义 Soul'
+    ? t('soul_mode_soul')
     : ''
 })
 // Issue #5999：场景列表/详情技能列——存在自定义 Soul 节点时以「自定义 Soul」回显
@@ -3184,7 +3226,7 @@ function nodeSoulActive(node) {
 function nodeSoulTitle(node) {
   const firstLine = soulText(node).split(/\r?\n/)[0] || ''
   if (firstLine) return firstLine.length > 60 ? firstLine.slice(0, 60) + '…' : firstLine
-  return String((node && node.soul_name) || '').trim() || '自定义 Soul'
+  return String((node && node.soul_name) || '').trim() || t('soul_mode_soul')
 }
 function nodeSkill(node) {
   const tag = node.tag || node.id
@@ -3192,7 +3234,7 @@ function nodeSkill(node) {
   if (explicit) return explicit
   // Issue #5999：soul-only 节点优先展示 Soul，不能被 agents 默认技能覆盖。
   if (node && node.soul && String(node.soul).trim()) {
-    return String(node.soul_name || '').trim() || '自定义 Soul'
+    return String(node.soul_name || '').trim() || t('soul_mode_soul')
   }
   const ag = agents.value.find((a) => a.agent_type === tag) || {}
   return ag.skill_display_name || ag.skill || ''
@@ -4822,7 +4864,7 @@ function buildEditNodes(originalNodes, ags) {
       // Issue #5999：soul-only 节点不得被 agents 默认技能补成「两者」。
       const _nodeHasSoul = !!(node.soul && String(node.soul).trim())
       const _display = _nodeHasSoul
-        ? (node.skill_display_name || node.soul_name || '自定义 Soul')
+        ? (node.skill_display_name || node.soul_name || t('soul_mode_soul'))
         : (node.skill_display_name || a.skill_display_name || '')
       return {
         id: at,

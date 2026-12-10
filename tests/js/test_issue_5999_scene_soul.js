@@ -85,8 +85,8 @@ check('Soul 徽标保留且点击直达 Soul 编辑态', function () {
   const active = fnSeg('nodeSoulActive', 300);
   assert.ok(/soulText\(node\)/.test(active), '徽标按 node.soul 判定');
   const title = fnSeg('nodeSoulTitle', 500);
-  assert.ok(/split\(\/\\r\?\\n\/\)/.test(title) && /自定义 Soul/.test(title),
-    'tooltip 取首行并回落默认文案');
+  assert.ok(/split\(\/\\r\?\\n\/\)/.test(title) && /t\('soul_mode_soul'\)/.test(title),
+    'tooltip 取首行并按 locale 回落默认文案');
 });
 
 check('UI 单选：选技能清 Soul；配置判定按 skill/soul 直读', function () {
