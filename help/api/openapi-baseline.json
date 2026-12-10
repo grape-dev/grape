@@ -41634,8 +41634,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "336cfec15",
-  "x-generated-at": "2026-12-10T16:39:43.722925+00:00",
-  "change_reason": "declare is_hosted/host 200 breaking change for #6425",
-  "updated_at": "2026-12-10T16:39:43.724849+00:00"
+  "x-source-commit": "13d38daec",
+  "x-generated-at": "2026-12-10T17:01:44.409454+00:00",
+  "change_reason": "regenerate all contract artifacts on current head; align x-source-commit",
+  "updated_at": "2026-12-10T17:01:44.411363+00:00"
 }

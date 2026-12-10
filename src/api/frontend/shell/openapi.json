@@ -1900,6 +1900,30 @@
               "type": "string",
               "title": "Repo Name"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
           }
         ],
         "requestBody": {
@@ -1972,6 +1996,30 @@
               "type": "string",
               "title": "Repo Name"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
           }
         ],
         "requestBody": {
@@ -39427,6 +39475,16 @@
             "title": "Skill Id",
             "default": 0
           },
+          "soul": {
+            "type": "string",
+            "title": "Soul",
+            "default": ""
+          },
+          "soul_name": {
+            "type": "string",
+            "title": "Soul Name",
+            "default": ""
+          },
           "skill_pending": {
             "type": "string",
             "title": "Skill Pending",
@@ -41576,6 +41634,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "265a3a4fd3",
-  "x-generated-at": "2026-12-10T12:01:50.737973+00:00"
+  "x-source-commit": "13d38daec",
+  "x-generated-at": "2026-12-10T17:03:58.928855+00:00"
 }

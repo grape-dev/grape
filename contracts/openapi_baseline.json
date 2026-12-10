@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "declare is_hosted/host 200 breaking change for #6425",
-  "source_commit": "336cfec15"
+  "change_reason": "regenerate all contract artifacts on current head; align x-source-commit",
+  "source_commit": "13d38daec"
 }
