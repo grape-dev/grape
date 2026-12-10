@@ -2404,13 +2404,22 @@ def get_managed_repo_bot_username(repo_key: str) -> str:
         return ""
 
 
-def resolve_managed_repo_key(repo_owner: str, repo_name: str) -> str:
-    """owner/repo → 带前缀 repo_key（按 managed_repos 候选集探针解析真实前缀）。
+def resolve_managed_repo_key(repo_owner: str, repo_name: str,
+                             provider: str = "", repo_key: str = "") -> str:
+    """owner/repo → 带前缀 repo_key（同名仓跨平台时按调用方平台线索精确解析）。
 
     P9 抽取自 get_bot_token_by_repo 的探针段——单仓 bot-token 端点与
     token 读取链共用同一解析，避免两处前缀口径漂移。
+
+    ``provider`` / ``repo_key`` 由写端点显式给出时直取该平台键，不做候选集探针：
+    同名仓跨平台（如 github:acme/x 与 gitcode:acme/x）并存时，靠 LIMIT 1 会落到
+    另一平台行，把凭据/托管人写错仓。两者都不给时保持历史候选集探针语义。
     """
     from src.kernel.repo_key import to_repo_key, repo_key_candidates
+    if repo_key:
+        return repo_key
+    if provider:
+        return to_repo_key(f"{repo_owner}/{repo_name}", provider=provider)
     repo_key = to_repo_key(f"{repo_owner}/{repo_name}")
     # 实弹验证 2026-11-10：裸 to_repo_key 默认 gitcode: 前缀，gitee/github 仓查错行。
     # 候选集探针按 managed_repos 解析真实前缀（幂等）。

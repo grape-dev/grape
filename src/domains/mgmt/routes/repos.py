@@ -4557,6 +4557,8 @@ class BotTokenBindBody(BaseModel):
                         "against the upstream platform (GET /user) first, then stores it "
                         "encrypted in grape_t_repo_credentials (cred_type=bot).")
 def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
+                        provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                        repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
                         user: dict = Depends(require_no_session_token)):
     """Issue #3427：仓库级 bot token 显式绑定（写入即校验）。
 
@@ -4575,7 +4577,11 @@ def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
     owner = _strip_provider_prefix(owner or "")
     if not owner or not repo_name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
-    repo_key = resolve_managed_repo_key(owner, repo_name)
+    if provider or repo_key:
+        repo_key = resolve_managed_repo_key(owner, repo_name,
+                                            provider=provider, repo_key=repo_key)
+    else:
+        repo_key = resolve_managed_repo_key(owner, repo_name)
     # resolve_managed_repo_key 对未注册仓也返回构造 key——必须显式判存在
     if not managed_repo_exists(repo_key):
         raise HTTPException(status_code=404, detail={
@@ -4674,6 +4680,8 @@ class HostUserBindBody(BaseModel):
                         "verifying the account has a usable user credential for the platform. "
                         "Repairs a credential_missing (half-hosted) repo without re-hosting.")
 def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | None = None,
+                        provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                        repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
                         user: dict = Depends(require_no_session_token)):
     """Issue #6425：为半截托管仓库指定托管人（补绑入口）。
 
@@ -4690,7 +4698,11 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
     owner = _strip_provider_prefix(owner or "")
     if not owner or not repo_name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
-    repo_key = resolve_managed_repo_key(owner, repo_name)
+    if provider or repo_key:
+        repo_key = resolve_managed_repo_key(owner, repo_name,
+                                            provider=provider, repo_key=repo_key)
+    else:
+        repo_key = resolve_managed_repo_key(owner, repo_name)
     if not managed_repo_exists(repo_key):
         raise HTTPException(status_code=404, detail={
             "code": 404, "error_code": "REPO_NOT_FOUND",
