@@ -13,7 +13,7 @@ import math
 import os
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 
 # B2 数值五源（架构守护 B2，Issue #6407）：
 # 1. Spec：Issue #6407 spec 观测——单轮 308 次派发中 21 次被下游取消（~6.8%），
@@ -71,7 +71,11 @@ def admission_config() -> dict:
 
 _LOCK = threading.Lock()
 #: key=(repo_key, issue_id, agent) → 窗口内已准入派发的单调时间戳。
-_WINDOWS: dict[tuple[str, str, str], deque] = {}
+# CS4-22：OrderedDict 保插入顺序，插入新键时淘汰最旧 + 清扫过期窗口，
+# 防止 _WINDOWS 只增不减（长跑进程大量 (repo,issue,agent) 组合 → 内存泄漏）。
+_WINDOWS: OrderedDict[tuple[str, str, str], deque] = OrderedDict()
+#: 窗口键上限（同款 pr_resync._BoundedTTLCache 的 max_entries 语义）。
+_MAX_WINDOWS = 4096
 
 
 def _admission_key(repo_key: str, issue_id, agent: str) -> tuple[str, str, str]:
@@ -81,6 +85,20 @@ def _admission_key(repo_key: str, issue_id, agent: str) -> tuple[str, str, str]:
 def _prune(window: deque, cutoff: float) -> None:
     while window and window[0] <= cutoff:
         window.popleft()
+
+
+def _evict_stale(now: float, window_sec: float) -> None:
+    """CS4-22：清扫所有过期窗口（deque 全空者弹出），限制遍历开销。"""
+    if not _WINDOWS:
+        return
+    cutoff = now - window_sec
+    stale = []
+    for k, w in _WINDOWS.items():
+        _prune(w, cutoff)
+        if not w:
+            stale.append(k)
+    for k in stale:
+        _WINDOWS.pop(k, None)
 
 
 def admit(repo_key: str, issue_id, agent: str, *, now: float | None = None) -> dict:
@@ -99,6 +117,10 @@ def admit(repo_key: str, issue_id, agent: str, *, now: float | None = None) -> d
     with _LOCK:
         window = _WINDOWS.get(key)
         if window is None:
+            # CS4-22：插入新键前清扫过期窗口 + 上限淘汰最旧键。
+            _evict_stale(ts, window_sec)
+            while len(_WINDOWS) >= _MAX_WINDOWS:
+                _WINDOWS.popitem(last=False)
             window = deque()
             _WINDOWS[key] = window
         _prune(window, cutoff)
