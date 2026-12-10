@@ -3744,7 +3744,25 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
     即可读到 `grape skills detail` 权威取回命令）+ log.warning 结构化留痕；
     物化成功路径不受影响。
     """
-    from src.domains.runtime.engine.skill_materialize import write_skill_fallback
+    from src.domains.runtime.engine.skill_materialize import (
+        cli_reference_pointer_line,
+        is_soul_only_task,
+        materialize_cli_reference_card,
+        write_skill_fallback,
+    )
+    # Issue #6523：soul-only 任务无技能包 references，物化本职责 CLI 命令卡并追加
+    # 一行指针；skill 节点自带命令卡，老场景无 Soul，二者零注入（逐字节不变）。
+    if is_soul_only_task(task.get("skill") or "", env=env):
+        _card = materialize_cli_reference_card(skill_dir, task.get("agent_type") or "")
+        if _card.get("status") == "ok":
+            env["DEVOPS_SKILLS_DIR"] = skill_dir
+            prompt += cli_reference_pointer_line(_card["path"])
+        else:
+            log.warning(
+                f"cli_reference_card_missing agent_type={task.get('agent_type') or '-'} "
+                f"status={_card.get('status')} detail={_card.get('detail')}")
+        task["_skill_materialize_meta"] = {}
+        return prompt
     try:
         # Issue #564：技能物化降级/回退的 prompt 降级说明（追加在 prompt 尾部，Agent 可见）
         _skill_notes = []
