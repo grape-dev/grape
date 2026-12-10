@@ -99,6 +99,14 @@ if [ -n "${GRAPE_PR_FILES:-}" ]; then
   # shellcheck disable=SC2086
   python3 scripts/check-doc-redaction.py --files $GRAPE_PR_FILES || exit 1
 fi
+# Issue #5030（PR #2751 增量复审 🔴 告警 F1 / REQ-D15）：任务 event_type 写侧权威值/
+# 读侧兜底/claim 与 claim_by_tag 下发回填、运行时契约告警分级——本单新增/改写的三个
+# 套件此前只在本机跑过，CI 与本门禁均无 pytest 入口，回归断言脱离看护。与
+# .github/workflows/lint.yml 的同名单独步骤保持同一组命令。放置在前端缓存/语言包棘轮
+# 之前：那组棘轮在既有基线上即失败并提前 exit，排在其后会让本单回归入口不可达。
+"$PY" -m pytest -q tests/runtime/test_issue_5030_event_type_backfill.py \
+                      tests/runtime/test_issue_3905_env_contract_completion.py \
+                      tests/runtime/test_issue_2395_runtime_env_contract.py || exit 1
 # PR #1377 复审 I-5：check-all 全绿 ≠ 守卫绿。两条前端缓存棘轮（页面模块 ?v= 冻结表、
 # 语言包内容指纹/cacheVer 单调）与 node 前端用例此前不在本门禁内，导致「check-all exit 0」
 # 掩盖了 head 上真实失败的守卫。此处纳入统一门禁。

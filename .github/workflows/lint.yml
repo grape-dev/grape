@@ -876,6 +876,16 @@ jobs:
         run: |
           python -m pytest -q tests/api/test_issue_4992_labels_write_403_reasons.py \
                             tests/api/test_issue_4351_comment_credential_receipt.py
+      - name: "Task event_type backfill + env contract grading regression (issue #5030)"
+        # PR #2751 增量复审 🔴 告警 F1（REQ-D15）：本单新增/改写的三个测试文件此前只在
+        # 本地跑过——`make lint` 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，
+        # 于是「写侧权威值 / 读侧兜底 / claim 与 claim_by_tag 下发回填 / 契约告警分级」
+        # 这几族不变量被改坏都不会变红（与 #4203/#4295/#3878 同一复审判据）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5030_event_type_backfill.py \
+                            tests/runtime/test_issue_3905_env_contract_completion.py \
+                            tests/runtime/test_issue_2395_runtime_env_contract.py
 
 
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现

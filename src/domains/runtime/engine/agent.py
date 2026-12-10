@@ -4076,9 +4076,46 @@ def worktree_block_result(tid: str, repo_key: str, issue_num=None,
     return {"_error": reason, "_started": False}
 
 
+def _backfill_task_event_type(task: dict) -> bool:
+    """Issue #5030：worker 读侧兜底——任务行 event_type 为空时按 event_seq 回查 events。
+
+    远端 worker 只读 `task.event_type`（local_claimer 才有 `_rebuild_evt_from_task`
+    的重建逻辑），历史直派任务行恒为空 → 注入 `DEVOPS_EVENT_TYPE=""` → #2395 契约
+    校验判缺失，任务在降级环境下执行；`event_type == "chat"` 的用户身份判定也跟着失真。
+
+    回填写进本次任务的工作副本（``task["event_type"]``），日志标注 seq → 回填值，
+    供排查存量任务。回填失败（events 行已清理 / 查询异常）只记日志，不阻断执行。
+
+    Returns:
+        True = 本次发生了回填。
+    """
+    if (task.get("event_type") or "").strip():
+        return False
+    seq = task.get("event_seq") or 0
+    if not seq:
+        return False
+    from src.domains.runtime.event_store import resolve_event_type_for_seq
+    value, hit = resolve_event_type_for_seq(
+        seq, context=f"task {task.get('id') or ''}: event_type backfill")
+    if not hit:
+        log.info(f"task {task.get('id') or ''}: event_type empty and events seq={seq} has "
+                 f"no event_type; keep empty (degraded env)")
+        return False
+    task["event_type"] = value
+    log.info(f"task {task.get('id') or ''}: event_type backfilled from events seq={seq} "
+             f"-> {value} (was empty)")
+    return True
+
+
 async def _execute_task_impl(client, task, engine_name: str = ""):
     import os as _os
     tid = task.get("id", "")
+    # Issue #5030：读侧兜底——任务行 event_type 为空时按 event_seq 回填 events.event_type，
+    # 必须在 chat 身份判定与 stream_runtime 注入之前（否则空值一路传导成契约缺失）。
+    try:
+        _backfill_task_event_type(task)
+    except Exception as _bf_e:  # noqa: BLE001 - 回填是补偿逻辑，绝不影响主执行链路
+        log.warning(f"task {tid}: event_type backfill skipped: {_bf_e}")
     # Issue #3752：cwd 一律由任务目标仓派生，**不得**回退到 worker 自身进程 cwd
     # （旧实现 `task.get("cwd") or os.getcwd()` 在任务行 cwd 缺失时落到 worker 检出目录
     #  → coding 会话在 foreign repo 上跑 git，凭据注入 403 repo scope mismatch）。
@@ -4855,6 +4892,8 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             user_token=user_token,
             agent_label=_agent_label,
             repo_key=task.get("repo_key") or "",
+            # Issue #5030：契约告警文案带 seq 便于定位（回填后 task.event_seq 即权威序号）
+            event_seq=task.get("event_seq") or 0,
         ):
             if evt_type == "done":
                 done = data
