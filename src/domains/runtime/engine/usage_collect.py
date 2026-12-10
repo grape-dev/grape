@@ -437,6 +437,14 @@ class UsageCollector:
         return [t for t in ("session_message", "message") if t in present]
 
     def _opencode_watermark(self) -> int:
+        """基线 = 全库当前最大 time_created(毫秒)。
+
+        不按 session 取:新会话的 session_id 要跑完才知道,start() 时拿不到。
+        用全库水位即可精确圈出"本任务新写入的消息"(opencode 的 time_created 单调递增)。
+        Returns:
+            最大时间戳；0 表示账本无数据（尚未跑过）；-1 表示查询/结构错误，
+            基线不可知——采集必须放弃，否则 0 会被当成"全库都是新消息"。
+        """
         conn = _open_sqlite_readonly(self.opencode_db, self._workdir())
         if conn is None:
             return 0
@@ -447,32 +455,44 @@ class UsageCollector:
                 watermark = max(watermark, int(row[0] or 0) if row else 0)
             return watermark
         except Exception as e:
-            log.warning(f"usage_collect: opencode watermark failed: {e}")
-            return 0
+            # 表不存在已在 _opencode_message_tables 排除；走到这里是 schema/锁差异，
+            # 归零会把迁移来的历史消息全算成本次用量（过量计数），改为声明基线不可知。
+            log.error(f"usage_collect: opencode watermark unavailable: {e}")
+            return -1
         finally:
             conn.close()
 
     def _opencode_usage(self) -> List[Dict[str, Any]]:
+        """按 session 聚合 assistant / compaction 消息的 tokens(只取基线之后的新消息)。"""
         if not self.session_id:
             return []
         watermark = int((self._baseline or {}).get("opencode") or 0)
+        if watermark < 0:
+            log.warning("usage_collect: opencode watermark unknown at start; skipping usage"
+                        " instead of counting the whole ledger")
+            return []
         conn = _open_sqlite_readonly(self.opencode_db, self._workdir())
         if conn is None:
             return []
         try:
             rows: List[tuple] = []
+            # 逐表隔离：某张表 schema 缺列时只丢该表，另一张表的消息仍计入。
             for table in self._opencode_message_tables(conn):
-                if table == "session_message":
-                    cur = conn.execute(
-                        "SELECT id, data, time_created FROM session_message"
-                        " WHERE session_id=? AND type='assistant' AND time_created > ?",
-                        (self.session_id, watermark))
-                else:
-                    cur = conn.execute(
-                        "SELECT id, data, time_created FROM message"
-                        " WHERE session_id=? AND time_created > ?",
-                        (self.session_id, watermark))
-                rows.extend(cur.fetchall())
+                try:
+                    if table == "session_message":
+                        cur = conn.execute(
+                            "SELECT id, data, time_created FROM session_message"
+                            " WHERE session_id=? AND type IN ('assistant','compaction')"
+                            " AND time_created > ?",
+                            (self.session_id, watermark))
+                    else:
+                        cur = conn.execute(
+                            "SELECT id, data, time_created FROM message"
+                            " WHERE session_id=? AND time_created > ?",
+                            (self.session_id, watermark))
+                    rows.extend(cur.fetchall())
+                except Exception as e:
+                    log.warning(f"usage_collect: opencode read {table} failed: {e}")
             # V1Migration 可能把同一消息复制进两张表，按 id 去重后再按写入时间排序。
             seen = set()
             deduped = []

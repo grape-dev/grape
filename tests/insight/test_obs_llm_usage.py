@@ -455,6 +455,46 @@ def test_opencode_v2_adapter_reads_session_message_and_model_id(tmp_path):
     assert got[0]["cost_usd"] == 0.02
 
 
+def test_opencode_v2_adapter_counts_compaction_usage(tmp_path):
+    """opencode 2.x 的 compaction 行同样带 tokens/cost（上游 CompactionUsage），只取 assistant 会少计。"""
+    db_path = str(tmp_path / "opencode.db")
+    _tmp_sqlite([
+        "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER,"
+        " time_created INTEGER, time_updated INTEGER, data TEXT)",
+    ], db_path)
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                 ("s_asst", "ses_new", "assistant", 1, 150, 150, json.dumps(
+                     {"model": {"id": "glm-5.3", "providerID": "zhipu"},
+                      "tokens": {"input": 500, "output": 25}, "cost": 0.02})))
+    # 压缩请求自身的一次模型调用：压缩跑在独立上下文，data 无 model，但仍计 tokens/cost。
+    conn.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                 ("s_compact", "ses_new", "compaction", 2, 160, 160, json.dumps(
+                     {"tokens": {"input": 900, "output": 40}, "cost": 0.5})))
+    conn.commit()
+    conn.close()
+
+    col = uc.UsageCollector("opencode", session_id="ses_new", opencode_db=db_path)
+    col._baseline = {"opencode": 100}
+    got = {(g["model"] or "unknown"): g for g in col.finish()}
+    assert got["glm-5.3"]["input"] == 500 and got["glm-5.3"]["cost_usd"] == 0.02
+    assert got["unknown"]["input"] == 900 and got["unknown"]["output"] == 40
+    assert got["unknown"]["cost_usd"] == 0.5
+
+
+def test_opencode_adapter_skips_usage_when_watermark_unavailable(tmp_path):
+    """水位查询失败（schema 缺列）时不得归零：归零会把全库历史算成本次用量。"""
+    db_path = str(tmp_path / "opencode.db")
+    # 缺 time_created 列 → MAX(time_created) 抛 OperationalError。
+    _tmp_sqlite(["CREATE TABLE message (id TEXT, session_id TEXT, data TEXT)"], db_path)
+
+    col = uc.UsageCollector("opencode", session_id="ses_new", opencode_db=db_path)
+    col.start()
+    assert col._baseline == {"opencode": -1}
+    assert col.finish() == []
+
+
 def test_hermes_adapter_takes_delta_not_sum(tmp_path, monkeypatch):
     """hermes 的 session_model_usage 是累计值：取差值，SUM 会把历史任务重复计入。"""
     db_path = str(tmp_path / "state.db")

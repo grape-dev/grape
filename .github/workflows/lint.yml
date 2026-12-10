@@ -555,6 +555,13 @@ jobs:
         run: |
           python -m pytest -q tests/insight/test_obs_llm_usage.py \
                             -k "issue4151 or workdir_rebuilds or idempotent_no_errno2"
+      - name: "Opencode ledger usage regression (issue #6542)"
+        # PR #3532 复审 Required：opencode 2.x 的 compaction 行自带 tokens/cost，只过滤
+        # type='assistant' 会让压缩调用静默少计；水位查询失败归零还会把全库历史重复计入。
+        # 本 step 用 `-k opencode` 选中该适配器全部用例（含 1.x/2.x/compaction/水位失败），
+        # 避免用例只在本地跑过——与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/insight/test_obs_llm_usage.py -k opencode
       - name: "Runtime auth failure budget regression (issue #4347)"
         # step 名整串加引号：`(issue #4347)` 里裸 `#` 前有空格，YAML 会把它后续内容当注释，
         # CI 面板显示名被截断成「…regression (issue」而丢失单号（同 #3878 step 的判据）。
