@@ -135,9 +135,13 @@ const API = (() => {
   var _REAUTH_MARK_TTL_MS = 60 * 1000;
   var _REAUTH_PROVIDER_PATHS = {gitcode: '/auth/login/gitcode', github: '/auth/login/github'};
   var _REAUTH_NOTICE_ID = 'oauthReauthNotice';
+  // forgot/register 页不加载 platform-icons.js，window.platformLabel 缺席时按同一份
+  // 品牌名兜底，避免提示里回落到小写原始 provider id。
+  var _REAUTH_PROVIDER_LABELS = {gitcode: 'GitCode', github: 'GitHub'};
 
   function _reauthProviderLabel(provider) {
-    return (typeof window.platformLabel === 'function' && window.platformLabel(provider)) || provider;
+    return (typeof window.platformLabel === 'function' && window.platformLabel(provider))
+      || _REAUTH_PROVIDER_LABELS[provider] || provider;
   }
 
   // provider 归一化：只认 gitcode/github；缺失（旧后端无 provider 字段）→ 回退 GitCode；

@@ -12,22 +12,26 @@ spec.loader.exec_module(gate)
 
 
 def test_new_file_under_limit_passes():
-    result = gate.evaluate("400\t0\tnew.py\n", "A\tnew.py")
+    result = gate.evaluate("400\t0\tnew.py\n", "A\tnew.py",
+                           new_file_limit=400, total_limit=800)
     assert result["violations"] == []
 
 
 def test_new_file_over_limit_is_rejected():
-    result = gate.evaluate("401\t0\tnew.py\n", "A\tnew.py")
+    result = gate.evaluate("401\t0\tnew.py\n", "A\tnew.py",
+                           new_file_limit=400, total_limit=800)
     assert [v["kind"] for v in result["violations"]] == ["new-file-too-large"]
 
 
 def test_existing_file_large_diff_not_misjudged_as_new_file():
-    result = gate.evaluate("500\t0\texisting.py\n", "M\texisting.py")
+    result = gate.evaluate("500\t0\texisting.py\n", "M\texisting.py",
+                           new_file_limit=400, total_limit=800)
     assert result["violations"] == []
 
 
 def test_total_change_over_limit_is_rejected():
-    result = gate.evaluate("500\t301\ta.py\n", "M\ta.py")
+    result = gate.evaluate("500\t301\ta.py\n", "M\ta.py",
+                           new_file_limit=400, total_limit=800)
     assert [v["kind"] for v in result["violations"]] == ["total-change-too-large"]
 
 

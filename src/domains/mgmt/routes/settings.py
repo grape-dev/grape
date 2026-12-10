@@ -2923,6 +2923,9 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
         #   判断走 from_repo_key(owner_id) in user_repos，owner_id 为空 → 同仓库其他成员永远看不到）；
         # - user scope：owner_id 清空（user scope 注册时按 owner_name 从 grape_accounts 重算，不依赖此字段）。
         _new_owner_id = repo_key if (scope == "repo" and repo_key) else ""
+        # Issue #5237 C3：切换 scope 会全量重写绑定集合（授权/派发边界随之改变），
+        # 审计需要旧集合做对比，必须在覆写前取。
+        _old_scope_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(int(cid)) or []]
         # P3-5f-2：凭据行 + 引擎行 + 重名合并全在 runtime 域 → 一个组合原语（同步直连，切 scope 要立刻生效）
         from src.kernel.domain_read import runtime_lib as _rt_lib_csc
         _rt_csc = _rt_lib_csc(foreign_only=True)
@@ -2933,14 +2936,29 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
                      f"repo_key={repo_key} org_id={_new_org_id} engines={_csc.get('engines')} "
                      f"merged={_csc.get('merged')}")
             _applied = _apply_credential_repo_keys(cid, _scope_keys, scope)
-            return {"scope": scope, "repo_key": repo_key, "repo_keys": _applied}
-        # 凭据行 + 引擎行 + 同凭据重名合并是一个运行域组合原语（一次事务）；
-        # 单库拓扑回落进程库，三库拓扑走 owner 连接 —— 与 lib 分支同一实现。
-        _csc = _rt.change_credential_scope(str(cid), scope, repo_key or "",
-                                           _new_owner_id, _new_org_id)
-        log.info(f"Credential scope changed: cid={cid} scope={scope} repo_key={repo_key} "
-                 f"engines={_csc.get('engines')} merged={_csc.get('merged')}")
-        _applied = _apply_credential_repo_keys(cid, _scope_keys, scope)
+        else:
+            # 凭据行 + 引擎行 + 同凭据重名合并是一个运行域组合原语（一次事务）；
+            # 单库拓扑回落进程库，三库拓扑走 owner 连接 —— 与 lib 分支同一实现。
+            _csc = _rt.change_credential_scope(str(cid), scope, repo_key or "",
+                                               _new_owner_id, _new_org_id)
+            log.info(f"Credential scope changed: cid={cid} scope={scope} repo_key={repo_key} "
+                     f"engines={_csc.get('engines')} merged={_csc.get('merged')}")
+            _applied = _apply_credential_repo_keys(cid, _scope_keys, scope)
+    # Issue #5237 架构守护 C3：切换 scope 直接改变授权/派发边界，普通 log 无
+    # append-only 链；detail 只记 cid/旧新集合/scope/operator，不落密钥。
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("runtime_credential_scope_changed",
+                  user_id=str(user.get("id") or ""),
+                  operator_id=str(user.get("id") or ""),
+                  ip=str(user.get("ip") or user.get("client_ip") or ""),
+                  detail={"cred_id": int(cid),
+                          "scope": scope,
+                          "old_repo_keys": _old_scope_keys,
+                          "new_repo_keys": _applied,
+                          "operator": str(user.get("username") or "")})
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断已生效的 scope 写入
+        log.warning("runtime credential scope audit log failed: %s", _ae)
     log.info(f"Credential scope changed: cid={cid} scope={scope} repo_key={repo_key} org_id={_new_org_id} "
              f"repo_keys={_applied}")
     return {"scope": scope, "repo_key": repo_key, "repo_keys": _applied}
