@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge PR 3553 into arch-weekly-11-yaw",
-  "source_commit": "9923ea187e"
+  "change_reason": "merge PR 3516 into arch-weekly-11-yaw",
+  "source_commit": "673f0fad04"
 }

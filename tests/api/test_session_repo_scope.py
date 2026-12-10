@@ -65,9 +65,10 @@ def _mode(monkeypatch, mode):
 
 # ───────────── 模式与能力集 ─────────────
 
-def test_linked_allowed_capabilities_is_issue_create_comment_read():
+def test_linked_allowed_capabilities_are_read_issue_create_comment_and_task_pr_update():
     assert srs.LINKED_ALLOWED_CAPABILITIES == {
-        srs.CAP_READ, srs.CAP_ISSUES_CREATE, srs.CAP_ISSUES_COMMENT}
+        srs.CAP_READ, srs.CAP_ISSUES_CREATE, srs.CAP_ISSUES_COMMENT, srs.CAP_PULLS_UPDATE}
+    assert srs.CAP_PULLS_WRITE not in srs.LINKED_ALLOWED_CAPABILITIES
 
 
 def test_off_mode_keeps_current_behaviour(monkeypatch):
@@ -102,6 +103,18 @@ def test_linked_repo_read_and_create_and_comment_allowed(monkeypatch):
     srs.check_session_repo_scope(_user(), LINKED_REPO)
     srs.check_session_capability(_user(), LINKED_REPO, srs.CAP_ISSUES_CREATE)
     srs.check_session_capability(_user(), LINKED_REPO, srs.CAP_ISSUES_COMMENT)
+
+
+def test_linked_repo_allows_task_pr_field_update(monkeypatch):
+    """字段受限的 PR 更新（pulls:update）在关联仓放行；整体 pulls:write 仍拒绝。
+
+    归属与字段面由 `pulls update` 端点在同一请求内收口，能力闸只回答这一步是否登记。
+    """
+    _stub_chain(monkeypatch)
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    srs.check_session_capability(_user(), LINKED_REPO, srs.CAP_PULLS_UPDATE)
+    with pytest.raises(HTTPException):
+        srs.check_session_capability(_user(), LINKED_REPO, srs.CAP_PULLS_WRITE)
 
 
 def test_linked_repo_other_capabilities_denied(monkeypatch):

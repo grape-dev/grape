@@ -41344,9 +41344,7 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [
-      "/api/repos/{owner}/{repo}/sre-merge-exempt"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -41467,8 +41465,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "9923ea187e",
-  "x-generated-at": "2026-12-10T11:04:23.716070+00:00",
-  "change_reason": "merge PR 3553 into arch-weekly-11-yaw",
-  "updated_at": "2026-12-10T11:04:23.717716+00:00"
+  "x-source-commit": "673f0fad04",
+  "x-generated-at": "2026-12-10T11:29:01.056352+00:00",
+  "change_reason": "merge PR 3516 into arch-weekly-11-yaw",
+  "updated_at": "2026-12-10T11:29:01.058895+00:00"
 }

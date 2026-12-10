@@ -38,6 +38,7 @@ from src.api.session_repo_scope import (
     CAP_MILESTONES_WRITE,
     CAP_PULLS_COMMENT,
     CAP_PULLS_UNLINK,
+    CAP_PULLS_UPDATE,
     CAP_PULLS_WRITE,
     check_session_capability,
     check_session_repo_scope,
@@ -1216,9 +1217,10 @@ def _capability_guard(owner: str, repo: str, user: dict, provider: str, capabili
 
     ``_repo_token`` answers "is this repository inside the token's allowed set";
     this gate answers "may this caller perform THIS action there". Linked repos
-    only grant issue create / issue comment / read; every other write (issue
-    update or close, PR open or merge, PR comment, label/milestone writes,
-    artifact cleanup) is rejected before any upstream call.
+    grant issue create, issue comment, read, and title/body updates of the task's
+    own pull requests; every other write (issue update or close, PR open or
+    merge, PR comment, label/milestone writes, artifact cleanup) is rejected
+    before any upstream call.
     """
     # Issue #5403：owner 带 `provider:` 前缀时先归一再拼键（否则同源双前缀 → 关联仓写被 403）。
     check_session_capability(user, _repo_key_for(provider, owner, repo), capability)
@@ -5157,7 +5159,9 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # 永远带标记）。pull_request_updated 回声判定走 outbound_ledger 台账编号键
     # 对账（本函数下方记 "pr" 台账），不依赖正文标记；存量带标记正文的对账
     # 兼容见 outbound_ledger.strip_marker / content_hash_md5（保持不动）。
-    _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
+    # 能力按字段面收窄为 pulls:update：关联仓放行本任务 PR 的 title/body，建 PR / 合并仍
+    # 走 pulls:write（关联仓不授权）。下方字段白名单与归属判定在同一请求内继续收口。
+    _capability_guard(owner, repo, user, p, CAP_PULLS_UPDATE)
     _body = body.body or ""
     # Issue #6025：会话 token 走字段受限写通道——只有 `_AGENT_PR_UPDATABLE_FIELDS`
     # 内的字段下发上游。用户级字段各有专用 403（reason/required_credential/next_step）：

@@ -70,7 +70,8 @@ _REPO_PERMISSION_MARKERS = (
 FAILURE_LAYER_RECOVERY: dict[str, str] = {
     CredentialFailureLayer.REPO_SCOPE.value: (
         "会话 token 可操作范围不含该仓库：请确认目标仓是本任务会话仓，或由任务场景的"
-        " linked_repos / advanced_options 登记为关联仓后重试（关联仓仅授权建单/评论/读）"),
+        " linked_repos / advanced_options 登记为关联仓后重试（关联仓授权建单、评论、读取，"
+        "以及更新本任务 PR 的 title/body）"),
     CredentialFailureLayer.VCS_PROXY.value: (
         "鉴权在 VCS 代理/通道层被拒绝（凭据类型或代理映射问题）：请检查该仓库的"
         " VCS 绑定与代理凭据映射，或改用平台接口（/api/repos、git-credential）操作；"
