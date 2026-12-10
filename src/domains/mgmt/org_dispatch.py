@@ -508,6 +508,20 @@ def get_dispatch_detail(org_id: str, dispatch_id: str) -> dict:
     return payload
 
 
+def get_dispatch_creator(org_id: str, dispatch_id: str) -> str:
+    """批次创建者 user id（归属事实，供取消/重试的创建者豁免判定）。
+
+    返回空串表示「无所属组织批次」或「批次未记录创建者」——两种情况调用方都
+    不得放开创建者豁免，只能按管理员侧权限判定（历史批次无归属事实可依）。
+    """
+    with db_lock:
+        c = db.cursor()
+        d = _get_dispatch_row(c, str(dispatch_id))
+    if not d or str(d["org_id"] or "") != str(org_id):
+        return ""
+    return str(d["created_by"] or "")
+
+
 def get_dispatch_snapshot(dispatch_id: str) -> dict:
     """只读快照（dispatch + targets），供聚合收口/引擎终态钩子复用。"""
     with db_lock:

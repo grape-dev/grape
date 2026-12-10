@@ -16,9 +16,13 @@ from src.domains.mgmt.org_dispatch import (
 )
 from src.domains.mgmt.routes.org_repos import (
     _error,
-    _require_admin,
     _require_member,
     _require_team_org,
+)
+from src.domains.mgmt.routes.org_guard import (
+    guard_dispatch_cancel,
+    guard_dispatch_create,
+    guard_dispatch_retry,
 )
 
 router = APIRouter(prefix="/api/orgs", tags=["orgs"])
@@ -44,7 +48,7 @@ class CreateDispatchBody(BaseModel):
 async def create(org_id: str, body: CreateDispatchBody,
                  user: dict = Depends(require_org_api_user)):
     _require_team_org(org_id)
-    _require_admin(user["id"], org_id)
+    guard_dispatch_create(user, org_id)
     payload, status = await create_dispatch(
         org_id,
         org_issue_number=native_issue_number(body.org_issue_number),
@@ -133,7 +137,7 @@ def detail(org_id: str, dispatch_id: str,
 def cancel(org_id: str, dispatch_id: str,
            user: dict = Depends(require_no_session_token)):
     _require_team_org(org_id)
-    _require_admin(user["id"], org_id)
+    guard_dispatch_cancel(user, org_id, dispatch_id)
     return cancel_dispatch(org_id, dispatch_id, user=user)
 
 
@@ -142,7 +146,7 @@ def cancel(org_id: str, dispatch_id: str,
 async def retry(org_id: str, dispatch_id: str, repo_key: str,
                 user: dict = Depends(require_no_session_token)):
     _require_team_org(org_id)
-    _require_admin(user["id"], org_id)
+    guard_dispatch_retry(user, org_id, dispatch_id)
     if not (repo_key or "").strip():
         raise _error(400, "INVALID_TARGET", "repo_key is required")
     return await retry_target(org_id, dispatch_id, repo_key, user=user)
