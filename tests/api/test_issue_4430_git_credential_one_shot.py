@@ -146,6 +146,46 @@ def test_grant_for_other_repo_is_rejected(repo_key, monkeypatch):
     assert seen == {}
 
 
+def test_enforce_linked_repo_push_via_one_shot_grant_is_denied(repo_key, monkeypatch):
+    """A9：一次性券 push 与 tk_ push 同口径——关联仓的代码写通道必须 403。
+
+    会话仓 A、场景关联仓 B（=repo_key）。券按 B 签发，代理必须还原原会话仓 A 再做
+    作用域判定，命中 ``capability_not_allowed_for_linked_repo``。修复前券的
+    ``user["repo_key"]`` 取券绑定仓 B，与目标相等即放行，请求会到达上游。
+    """
+    from src.api import session_repo_scope as srs
+    from src.kernel.auth_sdk import auth_token as at
+
+    session_key = f"t-a9-{uuid.uuid4().hex[:8]}"
+    session_repo = f"gitcode:acme/session-{uuid.uuid4().hex[:8]}"
+    linked_repo = repo_key
+    at.issue_session_token(session_key=session_key, repo_key=session_repo,
+                           agent_type="coding", user_id="7")
+    monkeypatch.setattr(srs, "_issue_id_for_session", lambda _k: "#7")
+    monkeypatch.setattr(srs, "_scene_id_for", lambda _rk, _i: "scene-a9")
+    monkeypatch.setattr(srs, "_linked_repo_keys", lambda _s, _rk: [linked_repo])
+    srs.reset_scope_cache()
+    monkeypatch.setenv(srs.ENV_MODE, srs.MODE_ENFORCE)
+    token = grant.issue_git_credential(session_key=session_key, repo_key=linked_repo,
+                                       agent_type="coding", user_id="7")
+    seen: dict = {}
+    _patch_upstream(monkeypatch, seen)
+    owner, repo = linked_repo.split(":", 1)[1].split("/", 1)
+    try:
+        r = _client.post(f"/api/git-proxy/{owner}/{repo}.git/git-receive-pack",
+                         headers=_basic(token), content=b"pack")
+        assert r.status_code == 403, r.text
+        detail = r.json()["detail"]
+        assert detail["error_code"] == srs.ERROR_CODE
+        assert detail["reason"] == srs.REASON_CAPABILITY_NOT_ALLOWED
+        assert detail["session_repo"] == session_repo
+        assert detail["target_repo"] == linked_repo
+        assert seen == {}, "关联仓 push 不得到达上游"
+    finally:
+        srs.reset_scope_cache()
+        at.revoke_session_token_immediate(session_key)
+
+
 # ---------------------------------------------------------------- 端点契约
 def _patch_credential_resolution(monkeypatch):
     import src.domains.runtime.vcs.clone_identity as ci

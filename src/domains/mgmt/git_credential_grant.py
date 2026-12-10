@@ -105,6 +105,19 @@ def inspect_git_credential(token: str, *, now: int | None = None) -> dict:
     return {"status": _VALID, "info": info}
 
 
+def session_repo_for_grant(session_key: str) -> str:
+    """券签发时的原会话仓键；查询失败抛给调用方（不可退回券目标仓）。
+
+    A9：券行只记录签发目标仓（场景关联仓亦可），代理还原原会话仓后，
+    ``check_session_capability`` 才能把「关联仓 receive-pack」判成写越权。
+    原会话行不存在返回空串（历史 standalone 券），代理保持券绑定仓的既有行为。
+    """
+    key = str(session_key or "").strip()
+    if not key:
+        return ""
+    return _tokens.session_token_repo_by_session(key) or ""
+
+
 def verify_git_credential_for_repo(token: str, repo_key: str) -> dict:
     """在 :func:`inspect_git_credential` 之上追加仓库绑定校验。
 

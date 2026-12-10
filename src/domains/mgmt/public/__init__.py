@@ -5526,6 +5526,24 @@ def session_token_by_sha(token_sha256: str, kind: str | None = None) -> tuple | 
         return c.fetchone()
 
 
+def session_token_repo_by_session(session_key: str, kind: str = "session") -> str:
+    """按 session_key 取该会话绑定的仓库键；查无此行返回空串。
+
+    Issue #4430/A9：一次性券行只记录签发目标仓（可能是场景关联仓），代理需还原
+    原会话仓做关联仓作用域判定。同一 session_key 允许多枚并存，取最新一枚。
+    """
+    key = str(session_key or "").strip()
+    if not key:
+        return ""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key FROM session_api_tokens "
+            "WHERE session_key=? AND kind=? ORDER BY id DESC LIMIT 1",
+            (key, kind))
+        row = c.fetchone()
+    return str((row[0] if row else "") or "")
+
+
 def session_token_set_expiry(session_key: str, expires_at: int) -> int:
     """把某会话的全部 token 有效期改写（延迟吊销用）；返回影响行数。"""
     with _any_cursor(write=True) as c:

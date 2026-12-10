@@ -31,6 +31,7 @@ from src.api.auth_caps import SESSION_TOKEN, TAKEOVER
 from src.domains.mgmt.git_credential_grant import (
     GIT_CREDENTIAL_PREFIX,
     inspect_git_credential,
+    session_repo_for_grant,
     verify_git_credential_for_repo,
 )
 from src.domains.runtime.public import clone_auth_header, clone_url
@@ -130,11 +131,14 @@ def _grant_user(info: dict) -> dict:
     # 取回原会话键供 scene 关联仓作用域判定；worker 任务 id 不含冒号。
     ns = str(info.get("session_key") or "")
     orig_key = ns.split(":", 2)[1] if ns.startswith("gitcredential:") else ns
+    # A9：券只记录签发目标仓（可能是场景关联仓），关联仓判定必须以原会话仓为准。
+    # 原会话行不在时退回券绑定仓（历史 standalone 券；签发路径总已先校验会话身份）。
+    session_repo = session_repo_for_grant(orig_key)
     return {
         "id": info.get("user_id") or 0, "username": "", "token": "",
         "token_type": SESSION_TOKEN, "auth_type": SESSION_TOKEN,
         "session_kind": "worker", "session_key": orig_key,
-        "repo_key": str(info.get("repo_key") or ""),
+        "repo_key": session_repo or str(info.get("repo_key") or ""),
         "agent_type": str(info.get("agent_type") or "worker"),
     }
 
