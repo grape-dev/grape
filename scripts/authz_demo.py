@@ -1,4 +1,4 @@
-"""auth 能力演示 / 验收脚本（对 mgmt BFF，不直连库）。
+﻿"""auth 能力演示 / 验收脚本（对 mgmt BFF，不直连库）。
 
 演示链：能力目录 → 建自定义角色 → 授权 → effective 允许 → 撤销 → effective 拒绝
 → 清理角色；可选演示 API Key 绑定能力项。
@@ -58,7 +58,7 @@ def main() -> int:
     ap.add_argument("--repo", default=os.environ.get("GRAPE_DEMO_REPO", ""))
     ap.add_argument("--subject", default=os.environ.get("GRAPE_DEMO_SUBJECT", ""),
                     help="默认用登录人 grape:<uid>")
-    ap.add_argument("--capability", default="repo.issue.read")
+    ap.add_argument("--capability", default="repo.issue.update")
     ap.add_argument("--api-key-demo", action="store_true")
     args = ap.parse_args()
     base = args.base_url.rstrip("/")

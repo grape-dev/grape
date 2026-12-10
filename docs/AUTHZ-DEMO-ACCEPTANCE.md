@@ -1,4 +1,4 @@
-# auth 能力演示与接入验收标准
+﻿# auth 能力演示与接入验收标准
 
 面向业务负责人：怎么证明"能力已经接入 auth"，以及演示怎么跑。
 
@@ -19,7 +19,7 @@ export GRAPE_DEMO_PASSWORD=<密码>
 export GRAPE_DEMO_ORG=<organization.id>
 export GRAPE_DEMO_REPO=<repo_name>
 
-python scripts/authz_demo.py --capability repo.issue.read --api-key-demo
+python scripts/authz_demo.py --capability repo.issue.update --api-key-demo
 ```
 
 脚本自动执行并清理：
@@ -27,11 +27,11 @@ python scripts/authz_demo.py --capability repo.issue.read --api-key-demo
 | 步骤 | 期望 |
 |---|---|
 | 登录 | 拿到 token |
-| 能力目录 | 返回 ≥1 条，且 `repo.issue.read` 存在 |
+| 能力目录 | 返回 ≥1 条，且 `repo.issue.update` 存在 |
 | 建自定义角色 | 成功（`demo-<ts>`） |
-| 授权 | `grape:<uid>` @ `org:<org>/repo:<repo>` |
+| 建 demo 主体 | 普通 human（非 owner/admin），避免管理员包掩盖撤销 |\n| 授权 | `grape:demo-*` @ `org:<org>/repo:<repo>`（写能力） |
 | effective | `allow=true`，带 `reason_zh` |
-| 撤销 | `allow=false`，带拒绝原因 |
+| 撤销 | `allow=false`，带拒绝原因（默认档只有读，不含写） |
 | API Key（可选） | `key:<id>` 能力项生效，随后清空 |
 | 清理 | 绑定/角色删除 |
 
