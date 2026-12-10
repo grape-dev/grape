@@ -10,6 +10,8 @@
 
 import os
 
+import json
+
 import sys
 
 import pytest
@@ -754,7 +756,9 @@ def test_x_token_scope_consistency():
                     # Issue 状态只读轮询（CLI wait 用）保持 dual
                     "/api/issues/{issue_id}/status": "get",
                     # 意见反馈提交：Agent（tk_）自动反馈场景 → dual
-                    "/api/feedback": "post"}
+                    "/api/feedback": "post",
+                    # Issue #5974：用户凭据或持有 knowledge:write 的 tk_ 均可写（tko_ 按 scope 403）
+                    "/api/knowledge/entry": "post"}
     for path, method in dual_samples.items():
         assert s["paths"][path][method]["x-token-scope"] == "dual",             f"期望 dual: {method} {path}"
 
@@ -767,6 +771,25 @@ def test_x_token_scope_consistency():
                        "/api/repos/{owner}/{repo}/workspace": "get"}
     for path, method in session_samples.items():
         assert (method, path) in actual_session_only,             f"期望 session_only: {method} {path}"
+
+def test_knowledge_entry_scope_matches_committed_contract():
+    """Issue #5974：入仓契约副本的 x-token-scope 必须等于当前代码渲染值。
+
+    副本是部署即用的静态回落（`scripts/release_pack.py` 打进发布包），手改副本
+    会声明出代码并不放行的凭据类型；两份副本都要与渲染值一致。
+    """
+    rendered = _schema()["paths"]["/api/knowledge/entry"]["post"]["x-token-scope"]
+    # 用户凭据（user_scope）或持有 knowledge:write 的 tk_；tko_ 在依赖处按 scope 403
+    assert rendered == "dual", f"渲染值漂移: {rendered!r}"
+
+    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    for rel in ("src/api/frontend/shell/openapi.json", "help/api/openapi.json"):
+        with open(os.path.join(root, rel), encoding="utf-8") as f:
+            committed = json.load(f)["paths"]["/api/knowledge/entry"]["post"].get("x-token-scope")
+        assert committed == rendered, (
+            f"{rel} 的 x-token-scope={committed!r} 与代码渲染值 {rendered!r} 不一致"
+            f"（跑 scripts/regenerate_openapi.py 重新生成）"
+        )
 
 def _user():
     """创建临时测试账号，返回 (id, username)。
