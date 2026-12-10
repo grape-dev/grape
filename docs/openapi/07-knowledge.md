@@ -1,7 +1,7 @@
 # Knowledge 知识接口（/api/knowledge）
 
 > 对外公开，认证：`get_current_user_or_api_key`。
-> scope（x-token-scope）：读接口 `list/stats/detail` = **dual**；写操作中 `entry create` = **user_or_task**
+> scope（x-token-scope）：读接口 `list/stats/detail` = **dual**；写操作中 `entry create` = **dual**
 > （用户 `grape_` API Key / JWT，或持有 `knowledge:write` 的任务会话 `tk_`，后者限定本任务绑定仓库并写 `source=agent`）；
 > 其余写操作（refs/delete/update）= **user_only**（`grape_` API Key / JWT；`tk_` → 403）。
 > 概念：知识 = 仓库/场景/Agent 注入的说明文档。**文件型**（`source=system/agent`，按 repo+file 落 OBS/工作区）
@@ -46,7 +46,7 @@
 
 ### POST /api/knowledge/entry — 创建知识条目
 
-> scope（x-token-scope）：**user_or_task**——用户凭据（`grape_` API Key / JWT，要求仓库成员）
+> scope（x-token-scope）：**dual**——用户凭据（`grape_` API Key / JWT，要求仓库成员）
 > 写 `source=manual`；任务会话 `tk_`（`knowledge:write`）写 `source=agent`，仅限 token 绑定的仓库，
 > 越界仓库/场景 403（`capability=repo_scope` / `scene_scope`），缺 scope 403（`capability=knowledge:write`）。
 
@@ -67,6 +67,10 @@
 | 出参 | `{"ok": true, "message", "file_path", "id"}` |
 | 返回 | 200；400 缺 name/content/repo 或超长；403 凭据缺 scope / 越界仓库或场景 |
 
+> 溯源：`source=agent` 条目的 `issue_num` 取任务绑定的 Issue 编号；PR 订阅伪 id（`#pr_<PR号>_<scene>`）
+> 与非数字形态 Issue 编号（如 gitee `IK*`）无法解析为数字 → 记 0（fail-closed，不是字段丢失）。
+> 注入：`source=agent` 建立的场景/Agent 关联默认 `enabled=0`，由仓库托管者在关联管理中启用后才生效。
+
 ### PUT /api/knowledge/{knowledge_id} — 编辑知识
 
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）。
@@ -79,10 +83,12 @@
 ### DELETE /api/knowledge/{knowledge_id} — 删除知识条目
 
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）。
+> 撤销权：`source=manual` 归创建者；`source=agent` 归仓库托管者（任务会话没有可回到的账号）；
+> `source=system` 不可删除。
 
 | Path | `{knowledge_id}` int |
 | 出参 | `{"ok": true, "message": "知识已删除"}` |
-| 返回 | 200；403 系统生成不可删除/非创建者；404 |
+| 返回 | 200；403 非创建者 / 非仓库托管者 / 系统生成不可删除；404 |
 
 ---
 
