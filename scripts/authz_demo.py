@@ -1,4 +1,4 @@
-﻿"""auth 能力演示 / 验收脚本（对 mgmt BFF，不直连库）。
+"""auth 能力演示 / 验收脚本（对 mgmt BFF，不直连库）。
 
 演示链：能力目录 → 建自定义角色 → 授权 → effective 允许 → 撤销 → effective 拒绝
 → 清理角色；可选演示 API Key 绑定能力项。
@@ -27,13 +27,13 @@ class DemoError(RuntimeError):
     pass
 
 
-def _call(base: str, path: str, payload=None, token: str | None = None):
+def _call(base: str, path: str, payload=None, token: str | None = None, method: str | None = None):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(base + path, data=data, headers=headers,
-                                 method="POST" if data is not None else "GET")
+                                 method=method or ("POST" if data is not None else "GET"))
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read() or b"{}")
@@ -87,7 +87,7 @@ def main() -> int:
         _call(base, f"/api/authz/roles/{role}", {
             "code": role, "org_id": args.org_id, "selector": None,
             "capabilities": [args.capability],
-        }, token=token)
+        }, token=token, method="PUT")
         ok &= _check("创建自定义角色", True, role)
 
         _call(base, "/api/authz/bindings", {
@@ -121,7 +121,7 @@ def main() -> int:
                 key_ref = f"key:{tid}"
                 _call(base, f"/api/authz/api-keys/{tid}/grants", {
                     "org_id": args.org_id, "scope": scope, "capabilities": [args.capability],
-                }, token=token)
+                }, token=token, method="PUT")
                 keff = _call(base, f"/api/authz/effective?subject={urllib.parse.quote(key_ref)}"
                                   f"&capability={urllib.parse.quote(args.capability)}"
                                   f"&scope={urllib.parse.quote(scope)}&credential_kind=key", token=token)
@@ -129,7 +129,7 @@ def main() -> int:
                              f"key={tid} reason={keff.get('reason')}")
                 _call(base, f"/api/authz/api-keys/{tid}/grants", {
                     "org_id": args.org_id, "scope": scope, "capabilities": [],
-                }, token=token)
+                }, token=token, method="PUT")
                 print("[CLEAN] API Key 演示授权已撤销")
 
     except DemoError as exc:
