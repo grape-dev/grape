@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.1b1",
+    "version": "2.3.1rc1",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -41589,7 +41589,7 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.1b1",
+    "version": "2.3.1rc1",
     "added": [
       "/api/issues/{issue_id}/workspace/rebuild",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
@@ -41671,9 +41671,29 @@
         "migration": "jq '.[]' → '.files[]'；总数读 _pagination.changed_files（不可知时为 null，不冒充页内条数）",
         "since": "2.3.1b1",
         "pr": "#3070"
+      },
+      {
+        "operationId": "issues_list",
+        "field": "number",
+        "was": "int（VCS Issue 编号，合成卡为 null）",
+        "now": "int|string（恒非 null）：真实卡为 VCS Issue 编号；合成卡为 synthetic:<kind>:<card_id>",
+        "reason": "#6514 合成卡 number 从 null 变为稳定引用串——既有对外响应字段类型/语义变更，须递进版本",
+        "migration": "严格按 int 断言的消费者需容忍 string（synthetic: 前缀与真实编号不相交）；真实卡路径行为不变",
+        "since": "2.3.1rc1",
+        "pr": "#3624"
+      },
+      {
+        "operationId": "issues_mine",
+        "field": "number",
+        "was": "int（VCS Issue 编号，合成卡为 null）",
+        "now": "int|string（恒非 null）：真实卡为 VCS Issue 编号；合成卡为 synthetic:<kind>:<card_id>",
+        "reason": "#6514 合成卡 number 从 null 变为稳定引用串——既有对外响应字段类型/语义变更，须递进版本",
+        "migration": "严格按 int 断言的消费者需容忍 string（synthetic: 前缀与真实编号不相交）；真实卡路径行为不变",
+        "since": "2.3.1rc1",
+        "pr": "#3624"
       }
     ],
-    "breaking_version": "2.3.1b1"
+    "breaking_version": "2.3.1rc1"
   },
   "x-endpoint-count": 448,
   "x-groups": [
@@ -41716,6 +41736,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "08ccf294d1",
-  "x-generated-at": "2026-12-10T13:41:47.338804+00:00"
+  "x-source-commit": "55b3ba088b",
+  "x-generated-at": "2026-12-11T04:18:55.216621+00:00"
 }

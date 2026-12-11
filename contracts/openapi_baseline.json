@@ -1,7 +1,7 @@
 {
-  "contract_version": "2.3.1b1",
-  "endpoint_count": 444,
-  "min_endpoint_count": 399,
+  "contract_version": "2.3.1rc1",
+  "endpoint_count": 448,
+  "min_endpoint_count": 403,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "re-anchor footers after commit-body translation rewrote the PR history",
-  "source_commit": "eee92b0a8a"
+  "change_reason": "A14: contract version 2.3.1b1 -> 2.3.1rc1 for number field type widening (Issue #6514)",
+  "source_commit": "55b3ba088b"
 }
