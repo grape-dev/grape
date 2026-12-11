@@ -166,9 +166,13 @@ def _make_fake_create():
     async def _fake(body, user=None):
         seq["n"] += 1
         number = 8000 + seq["n"]
-        calls.append({"repo_key": body.repo_key, "title": body.title,
-                      "scene_id": body.scene_id, "description": body.description,
-                      "user": user})
+        def _f(name, default=None):
+            return body.get(name, default) if isinstance(body, dict) else getattr(body, name, default)
+        calls.append({"repo_key": _f("repo_key"), "title": _f("title"),
+                      "scene_id": _f("scene_id"), "description": _f("description"),
+                      "user": user,
+                      "skip_terminal_sre": bool(_f("skip_terminal_sre", False)),
+                      "precheck_skip_terminal_sre": bool(_f("precheck_skip_terminal_sre", False))})
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -241,11 +245,17 @@ def test_create_dispatch_creates_child_issues(client):
     assert all(t["status"] == "running" for t in body["targets"])
     assert all(t["child_issue_number"] > 0 for t in body["targets"])
     assert len(calls) == 2
-    assert calls[0]["title"].startswith(f"[Org #{ORG_ISSUE}]")
-    assert calls[0]["scene_id"] == SCENE_A
-    assert calls[1]["scene_id"] == SCENE_B
+    # 并发创建不保证回调顺序：按 repo_key 映射断言
+    _by_repo = {c["repo_key"]: c for c in calls}
+    assert all(c["title"].startswith(f"[Org #{ORG_ISSUE}]") for c in calls)
+    assert _by_repo[TARGET_A]["scene_id"] == SCENE_A
+    assert _by_repo[TARGET_B]["scene_id"] == SCENE_B
     assert all(c["user"]["auth_type"] == "internal" for c in calls)
     assert all(c["user"]["token"] == "bot-token-ok" for c in calls)
+    # P0-4：预检容忍 SRE，但不写执行跳过标记（SRE 仍会跑）
+    assert all(c["skip_terminal_sre"] is False for c in calls)
+    # 标准场景无末尾 SRE：预检也不放宽
+    assert all(c["precheck_skip_terminal_sre"] is False for c in calls)
 
     with db_lock:
         c = db.cursor()
@@ -254,6 +264,37 @@ def test_create_dispatch_creates_child_issues(client):
             (f"%{TARGET_A}%",)).fetchall()]
     assert "dispatch_created" in events
     assert "target_created" in events
+
+
+def test_dispatch_sre_scene_precheck_tolerated_but_execution_not_skipped(client):
+    """P0-4：末尾 SRE 只在预检放宽；执行跳过标记必须为 False（SRE 仍会跑）。"""
+    api, _state, calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    _seed_scene(TARGET_A, SCENE_A, nodes=[
+        {"id": "vod", "tag": "vod", "skill": "vod-cli", "next": "issue", "handoff": "a2a"},
+        {"id": "issue", "tag": "issue", "skill": "issue-cli", "next": "coding", "handoff": "a2a"},
+        {"id": "coding", "tag": "coding", "skill": "coding-cli", "next": "qa", "handoff": "a2a"},
+        {"id": "qa", "tag": "qa", "skill": "qa-cli", "next": "sre", "handoff": "a2a"},
+        {"id": "sre", "tag": "sre", "skill": "deploy-cli", "next": "done", "handoff": "complete"},
+    ])
+    resp = _create(api, org_id, [TARGET_A])
+    assert resp.status_code == 201, resp.text
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["skip_terminal_sre"] is False
+    assert call["precheck_skip_terminal_sre"] is True
+    # 目标行仍记录 sre_skipped=1（父收口忽略 SRE），但子 Issue 不写执行跳过标记
+    with db_lock:
+        c = db.cursor()
+        trow = c.execute(
+            "SELECT sre_skipped FROM grape_t_org_dispatch_target WHERE repo_key=?",
+            (TARGET_A,)).fetchone()
+        irow = c.execute(
+            "SELECT skip_terminal_sre FROM issue WHERE repo_key=? ORDER BY issue_number DESC LIMIT 1",
+            (TARGET_A,)).fetchone()
+    assert int(trow[0] or 0) == 1
+    assert int(irow[0] or 0) == 0
 
 
 def test_duplicate_dispatch_is_idempotent(client):
@@ -625,9 +666,12 @@ def test_timeout_query_uses_parameterized_utc_cutoff():
 
     from src.domains.mgmt import org_dispatch
 
+    # 超时改为证据判定：_timeout_targets 委托 refresh，时间基准走参数化 helper
     source = inspect.getsource(org_dispatch._timeout_targets)
-    assert "COALESCE(started_at, created_at) <= ?" in source
-    assert "datetime('now'," not in source
+    assert "_refresh_targets_from_issues" in source
+    helper = inspect.getsource(org_dispatch._target_timeout_cutoff)
+    assert "TARGET_TIMEOUT_SECONDS" in helper
+    assert "datetime('now'," not in helper
 
 
 def test_cancel_held_when_target_already_completed(client):
@@ -892,6 +936,455 @@ def test_sweep_marks_target_failed_on_a2a_dispatch_failure(client):
         status, error = c.fetchone()
     assert status == "failed"
     assert "A2A_DISPATCH_FAILED" in (error or "")
+
+
+def test_transient_a2a_failure_recovers_after_real_qa_completion(client):
+    """attempt 语义：早期 A2A 失败不得永久钉死；后续 QA completed 覆盖旧失败。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    _seed_scene(TARGET_A, SCENE_A, nodes=[
+        {"id": "vod", "tag": "vod", "skill": "vod-cli", "next": "issue", "handoff": "a2a"},
+        {"id": "issue", "tag": "issue", "skill": "issue-cli", "next": "coding", "handoff": "a2a"},
+        {"id": "coding", "tag": "coding", "skill": "coding-cli", "next": "qa", "handoff": "a2a"},
+        {"id": "qa", "tag": "qa", "skill": "qa-cli", "next": "sre", "handoff": "a2a"},
+        {"id": "sre", "tag": "sre", "skill": "deploy-cli", "next": "done", "handoff": "complete"},
+    ])
+    body = _create(api, org_id, [TARGET_A]).json()
+    dispatch_id = body["dispatch_id"]
+    child = body["targets"][0]["child_issue_number"]
+    from src.domains.mgmt import org_dispatch
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE issue SET status='processing', stage='coding' WHERE repo_key=? AND issue_number=?",
+                  (TARGET_A, child))
+        c.execute("INSERT INTO events (repo_key, event_type, source, issue_id, title, status, result, created_at) "
+                  "VALUES (?,?,?,?,?,?,?,datetime('now'))",
+                  (TARGET_A, "a2a_event", "a2a", f"#{child}", "handoff", "failed",
+                   "[a2a_dispatch_failed] enqueue failed"))
+        db.commit()
+    org_dispatch._refresh_targets_from_issues(dispatch_id)
+    with db_lock:
+        c = db.cursor()
+        status, fc = c.execute("SELECT status, failure_class FROM grape_t_org_dispatch_target "
+                               "WHERE dispatch_id=? AND repo_key=?", (dispatch_id, TARGET_A)).fetchone()
+    assert status == "failed" and fc == "transient", (status, fc)
+
+    # 后续 QA 真实完成：旧 attempt 失败被覆盖
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE issue SET status='pending_review', stage='qa' WHERE repo_key=? AND issue_number=?",
+                  (TARGET_A, child))
+        c.execute("INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, issue_id, "
+                  "repo_key, agent_type, status, attempts, event_seq) "
+                  "VALUES (?,?,?,?,?,?,?,?,0,?)",
+                  ("t_test_qa_after_a2a_fail", "sess", 1, "p", f"#{child}", TARGET_A,
+                   "qa", "completed", 99))
+        db.commit()
+    org_dispatch._refresh_targets_from_issues(dispatch_id)
+    with db_lock:
+        c = db.cursor()
+        status, outcome = c.execute("SELECT status, outcome FROM grape_t_org_dispatch_target "
+                                    "WHERE dispatch_id=? AND repo_key=?", (dispatch_id, TARGET_A)).fetchone()
+    assert status == "completed" and outcome == "qa_passed", (status, outcome)
+
+
+def test_consecutive_transient_a2a_failures_exhaust_budget(client):
+    """连续瞬时 A2A 失败按失败事件计数：预算耗尽才转 needs_review。
+
+    retry_count 是「连续瞬时失败次数」：同一条失败事件不重复计数，人工重试清零。
+    """
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    body = _create(api, org_id, [TARGET_A]).json()
+    dispatch_id = body["dispatch_id"]
+    child = body["targets"][0]["child_issue_number"]
+    from src.domains.mgmt import org_dispatch
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE issue SET status='processing', stage='coding' "
+                  "WHERE repo_key=? AND issue_number=?", (TARGET_A, child))
+        db.commit()
+    limit = org_dispatch.ORG_DISPATCH_TRANSIENT_RETRY_MAX
+    for attempt in range(1, limit + 1):
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO events (repo_key, event_type, source, issue_id, "
+                "title, status, result, created_at) "
+                "VALUES (?,?,?,?,?,?,?,datetime('now'))",
+                (TARGET_A, "a2a_event", "a2a", f"#{child}", "handoff", "failed",
+                 "[a2a_dispatch_failed] enqueue failed"))
+            db.commit()
+        org_dispatch._refresh_targets_from_issues(dispatch_id)
+        with db_lock:
+            c = db.cursor()
+            status, failure_class, retry_count = c.execute(
+                "SELECT status, failure_class, retry_count FROM grape_t_org_dispatch_target "
+                "WHERE dispatch_id=? AND repo_key=?", (dispatch_id, TARGET_A)).fetchone()
+        assert retry_count == attempt, (status, failure_class, retry_count)
+        if attempt < limit:
+            assert status == "failed" and failure_class == "transient", (status, failure_class)
+        else:
+            assert status == "needs_review", (status, failure_class)
+            assert failure_class == "retry_exhausted", failure_class
+
+
+def test_a2a_failure_seq_reads_event_field_not_result_text(client):
+    """失败计数读事件序号字段，而不是从 result 文案里反解 seq（QA CS5-16）。"""
+    from src.domains.mgmt import org_dispatch
+
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO events (repo_key, event_type, source, issue_id, title, status, "
+            "result, created_at) VALUES (?,?,?,?,?,?,?,datetime('now'))",
+            (TARGET_A, "a2a_event", "a2a", "#7999", "handoff", "failed",
+             "dispatch exploded without a seq token"),
+        )
+        db.commit()
+        seq = c.lastrowid
+    got_seq, err = org_dispatch._latest_failed_a2a(TARGET_A, "#7999")
+    assert got_seq == seq, (got_seq, seq)
+    assert err.startswith(f"A2A_DISPATCH_FAILED(seq={seq})"), err
+
+
+def test_terminal_same_conclusion_decision_is_evidence_only():
+    """终态同结论只刷新证据（不抬 revision）：防止聚合 recheck 每分钟重派。"""
+    import json
+    from src.domains.mgmt.org_dispatch import _target_decision
+
+    t = {"id": "t-evidence-only", "status": "needs_review", "revision": 3,
+         "outcome": "needs_review", "failure_class": "needs_review", "error": "",
+         "pr_number": 8, "retry_count": 0, "attempt_started_seq": 0,
+         "evidence_json": json.dumps({"merged": False, "task_seq": 20})}
+    ev = {"attempt_seq": 0, "issue_number": 17, "timed_out": False,
+          "issue_status": "awaiting_input", "stage": "coding",
+          "task_status": "completed", "task_agent_type": "coding",
+          "task_seq": 28, "qa_done": False, "merged": False, "pr_number": 8,
+          "last_progress": "2026-12-11T10:50:53"}
+    d = _target_decision(t, ev)
+    assert d is not None and d.get("evidence_only") is True, d
+    assert d["status"] == "needs_review"
+
+
+def test_evidence_only_write_keeps_revision(client):
+    """evidence_only 写回只更新证据，不动 revision / 不触发终态收口。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    import json
+    from src.domains.mgmt import org_dispatch
+
+    body = _create(api, org_id, [TARGET_A]).json()
+    dispatch_id = body["dispatch_id"]
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE grape_t_org_dispatch_target SET status='needs_review', "
+            "outcome='needs_review', failure_class='needs_review', error='', "
+            "pr_number=8, revision=5, evidence_json=? "
+            "WHERE dispatch_id=? AND repo_key=?",
+            (json.dumps({"merged": False, "task_seq": 20}), dispatch_id, TARGET_A),
+        )
+        rev_before = c.execute(
+            "SELECT revision FROM grape_t_org_dispatch WHERE id=?", (dispatch_id,)
+        ).fetchone()[0]
+        db.commit()
+        tid = c.execute(
+            "SELECT id FROM grape_t_org_dispatch_target WHERE dispatch_id=? AND repo_key=?",
+            (dispatch_id, TARGET_A),
+        ).fetchone()[0]
+    decision = {"id": tid, "old": "needs_review", "status": "needs_review",
+                "revision": 5, "pr_number": 8, "attempt_started_seq": 0,
+                "evidence_only": True, "last_progress": "2026-12-11T10:50:53",
+                "evidence": {"task_seq": 28, "merged": False}}
+    org_dispatch._apply_target_decisions(dispatch_id, [decision])
+    with db_lock:
+        c = db.cursor()
+        rev_after = c.execute(
+            "SELECT revision FROM grape_t_org_dispatch WHERE id=?", (dispatch_id,)
+        ).fetchone()[0]
+        target_rev, ev_json = c.execute(
+            "SELECT revision, evidence_json FROM grape_t_org_dispatch_target "
+            "WHERE dispatch_id=? AND repo_key=?", (dispatch_id, TARGET_A)
+        ).fetchone()
+        closure = c.execute(
+            "SELECT COUNT(*) FROM grape_t_org_dispatch_closure WHERE dispatch_id=?",
+            (dispatch_id,),
+        ).fetchone()[0]
+    assert rev_after == rev_before, (rev_before, rev_after)
+    assert target_rev == 5, target_rev
+    assert json.loads(ev_json).get("task_seq") == 28
+    assert closure == 0, closure
+
+
+def test_timeout_with_pr_evidence_is_needs_review_not_failed(client):
+    """超时但有 PR 证据：不能判失败，交人工补 QA。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    body = _create(api, org_id, [TARGET_A]).json()
+    dispatch_id = body["dispatch_id"]
+    child = body["targets"][0]["child_issue_number"]
+    old = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
+    import json
+    from src.domains.mgmt import org_dispatch
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE grape_t_org_dispatch_target SET started_at=? WHERE dispatch_id=? AND repo_key=?",
+                  (old, dispatch_id, TARGET_A))
+        c.execute("INSERT INTO events (repo_key, event_type, source, issue_id, title, status, payload, created_at) "
+                  "VALUES (?,?,?,?,?,?,?,datetime('now'))",
+                  (TARGET_A, "pull_request_opened", "vcs", f"#{child}", "pr", "completed",
+                   json.dumps({"pull_request": {"number": 6}})))
+        db.commit()
+    org_dispatch._refresh_targets_from_issues(dispatch_id)
+    with db_lock:
+        c = db.cursor()
+        status, err = c.execute("SELECT status, error FROM grape_t_org_dispatch_target "
+                                "WHERE dispatch_id=? AND repo_key=?", (dispatch_id, TARGET_A)).fetchone()
+    assert status == "needs_review", (status, err)
+    assert "PR" in (err or "")
+
+
+def test_transient_failed_target_times_out_to_needs_review(client):
+    """瞬时失败后无新失败事件、又越过超时：预算视为耗尽转人工，批次可收口。
+
+    QA CS5-16 回归：此前 timeout_status 与原 failed 相同直接返回 None，
+    transient failed 被聚合视为非终态，批次永久 running。
+    """
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    body = _create(api, org_id, [TARGET_A]).json()
+    dispatch_id = body["dispatch_id"]
+    old = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
+    from src.domains.mgmt import org_dispatch
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE grape_t_org_dispatch_target SET started_at=?, status='failed', "
+            "failure_class='transient', outcome='failed_retryable', retry_count=1, "
+            "attempt_started_seq=10, error='A2A_DISPATCH_FAILED(seq=9)' "
+            "WHERE dispatch_id=? AND repo_key=?",
+            (old, dispatch_id, TARGET_A),
+        )
+        db.commit()
+    org_dispatch._refresh_targets_from_issues(dispatch_id)
+    with db_lock:
+        c = db.cursor()
+        status, failure_class, outcome = c.execute(
+            "SELECT status, failure_class, outcome FROM grape_t_org_dispatch_target "
+            "WHERE dispatch_id=? AND repo_key=?", (dispatch_id, TARGET_A)
+        ).fetchone()
+    assert status == "needs_review", (status, failure_class)
+    assert failure_class == "retry_exhausted", failure_class
+    assert outcome == "needs_review", outcome
+    assert org_dispatch._aggregate_dispatch(dispatch_id) == "needs_review"
+
+
+def test_target_transition_writes_audit(client):
+    """证据驱动的目标级收口/重开必须写 audit_logs（QA F-1 C3）。
+
+    批次仍在 running 时 target 已终态，批次终态审计覆盖不到该判定；按 dispatch
+    过滤应恰好 2 条（有 PR → needs_review，无 PR → failed），重复 sweep 不再新增。
+    """
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    body = _create(api, org_id, [TARGET_A, TARGET_B]).json()
+    dispatch_id = body["dispatch_id"]
+    child_a = next(t["child_issue_number"] for t in body["targets"]
+                   if t["repo_key"] == TARGET_A)
+    old = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
+    import json as _json
+    from src.domains.mgmt import org_dispatch
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE grape_t_org_dispatch_target SET started_at=? "
+                  "WHERE dispatch_id=?", (old, dispatch_id))
+        c.execute("INSERT INTO events (repo_key, event_type, source, issue_id, title, "
+                  "status, payload, created_at) VALUES (?,?,?,?,?,?,?,datetime('now'))",
+                  (TARGET_A, "pull_request_opened", "vcs", f"#{child_a}", "pr",
+                   "completed", _json.dumps({"pull_request": {"number": 6}})))
+        db.commit()
+    org_dispatch._refresh_targets_from_issues(dispatch_id)
+
+    def _audit_rows():
+        with db_lock:
+            c = db.cursor()
+            return c.execute(
+                "SELECT detail FROM audit_logs WHERE event_type='target_transition' "
+                "AND detail LIKE ?", (f"%{dispatch_id}%",)
+            ).fetchall()
+
+    rows = _audit_rows()
+    parsed = [_json.loads(r[0]) for r in rows]
+    assert len(parsed) == 2, parsed
+    by_repo = {p["repo_key"]: p for p in parsed}
+    a, b = by_repo[TARGET_A], by_repo[TARGET_B]
+    assert a["from_status"] == "running" and a["to_status"] == "needs_review", a
+    assert a["outcome"] == "needs_review" and a["failure_class"] == "timeout", a
+    assert a["evidence"]["pr_number"] == 6, a
+    assert b["to_status"] == "failed" and b["failure_class"] == "timeout", b
+    assert b["outcome"] == "failed_retryable", b
+    # 重复 sweep 不再新增审计（同状态同证据不重复落库）
+    org_dispatch._refresh_targets_from_issues(dispatch_id)
+    assert len(_audit_rows()) == 2
+
+
+def test_repeated_refresh_on_timed_out_target_does_not_rewrite(client):
+    """连续 sweep 不重写已超时终态目标：target revision / outbox / closure 不增长。
+
+    覆盖两条超时终态：有 PR → needs_review，无 PR → failed。
+    """
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    body = _create(api, org_id, [TARGET_A, TARGET_B]).json()
+    dispatch_id = body["dispatch_id"]
+    child_a = next(t["child_issue_number"] for t in body["targets"]
+                   if t["repo_key"] == TARGET_A)
+    old = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
+    import json
+
+    from src.domains.mgmt import org_dispatch
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE grape_t_org_dispatch_target SET started_at=? "
+                  "WHERE dispatch_id=?", (old, dispatch_id))
+        c.execute("INSERT INTO events (repo_key, event_type, source, issue_id, title, "
+                  "status, payload, created_at) "
+                  "VALUES (?,?,?,?,?,?,?,datetime('now'))",
+                  (TARGET_A, "pull_request_opened", "vcs", f"#{child_a}", "pr",
+                   "completed", json.dumps({"pull_request": {"number": 6}})))
+        db.commit()
+    org_dispatch._refresh_targets_from_issues(dispatch_id)
+    with db_lock:
+        c = db.cursor()
+        states = dict(c.execute(
+            "SELECT repo_key, status FROM grape_t_org_dispatch_target "
+            "WHERE dispatch_id=?", (dispatch_id,)).fetchall())
+    assert states[TARGET_A] == "needs_review", states
+    assert states[TARGET_B] == "failed", states
+
+    def _snapshot() -> tuple:
+        with db_lock:
+            c = db.cursor()
+            revs = tuple(sorted(c.execute(
+                "SELECT repo_key, revision FROM grape_t_org_dispatch_target "
+                "WHERE dispatch_id=?", (dispatch_id,)).fetchall()))
+            outbox = c.execute(
+                "SELECT COUNT(*) FROM grape_t_org_dispatch_comment_outbox "
+                "WHERE dispatch_id=?", (dispatch_id,)).fetchone()[0]
+            closure = c.execute(
+                "SELECT COUNT(*) FROM grape_t_org_dispatch_closure "
+                "WHERE dispatch_id=?", (dispatch_id,)).fetchone()[0]
+        return revs, int(outbox or 0), int(closure or 0)
+
+    settled = _snapshot()
+    org_dispatch._refresh_targets_from_issues(dispatch_id)
+    org_dispatch._refresh_targets_from_issues(dispatch_id)
+    assert _snapshot() == settled, (settled, _snapshot())
+
+
+def test_batch_with_completed_and_transient_failure_stays_running(client):
+    """一个完成 + 一个瞬时失败：批次不能提前 partial_failed。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    body = _create(api, org_id, [TARGET_A, TARGET_B]).json()
+    dispatch_id = body["dispatch_id"]
+    from src.domains.mgmt import org_dispatch
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE grape_t_org_dispatch_target SET status='completed' "
+                  "WHERE dispatch_id=? AND repo_key=?", (dispatch_id, TARGET_A))
+        c.execute("UPDATE grape_t_org_dispatch_target SET status='failed', failure_class='transient', "
+                  "error='A2A_DISPATCH_FAILED(seq=1)' WHERE dispatch_id=? AND repo_key=?",
+                  (dispatch_id, TARGET_B))
+        db.commit()
+    status = org_dispatch._aggregate_dispatch(dispatch_id)
+    assert status == "running", status
+
+
+def test_retry_increments_attempt_and_clears_evidence(client):
+    """重试必须开启新 attempt，旧失败证据不再参与。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    body = _create(api, org_id, [TARGET_A]).json()
+    dispatch_id = body["dispatch_id"]
+    from src.domains.mgmt import org_dispatch
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE grape_t_org_dispatch_target SET status='failed', failure_class='timeout', "
+                  "outcome='failed_retryable', attempt_no=1, retry_count=0 WHERE dispatch_id=? AND repo_key=?",
+                  (dispatch_id, TARGET_A))
+        db.commit()
+    resp = api.post(f"/api/orgs/{org_id}/dispatches/{dispatch_id}/targets/{TARGET_A}/retry")
+    assert resp.status_code == 200, resp.text
+    with db_lock:
+        c = db.cursor()
+        row = c.execute("SELECT status, attempt_no, retry_count, outcome, failure_class "
+                        "FROM grape_t_org_dispatch_target WHERE dispatch_id=? AND repo_key=?",
+                        (dispatch_id, TARGET_A)).fetchone()
+    assert row[0] == "running" and row[1] == 2 and row[2] == 0
+    assert row[3] == "" and row[4] == ""
+
+
+def test_join_policy_none_failed_min_one_success_completes_batch(client):
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    body = _create(api, org_id, [TARGET_A, TARGET_B]).json()
+    dispatch_id = body["dispatch_id"]
+    from src.domains.mgmt import org_dispatch
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE grape_t_org_dispatch SET join_policy='none_failed_min_one_success' WHERE id=?",
+                  (dispatch_id,))
+        c.execute("UPDATE grape_t_org_dispatch_target SET status='completed' "
+                  "WHERE dispatch_id=? AND repo_key=?", (dispatch_id, TARGET_A))
+        c.execute("UPDATE grape_t_org_dispatch_target SET status='needs_review', failure_class='needs_review' "
+                  "WHERE dispatch_id=? AND repo_key=?", (dispatch_id, TARGET_B))
+        db.commit()
+    status = org_dispatch._aggregate_dispatch(dispatch_id)
+    assert status == "completed", status
+
+
+@pytest.mark.parametrize("status_a,status_b,expected", [
+    ("failed", "cancelled", "failed"),
+    ("completed", "failed", "partial_failed"),
+    ("completed", "needs_review", "needs_review"),
+    ("needs_review", "needs_review", "needs_review"),
+])
+def test_join_policy_all_terminal_aggregates(client, status_a, status_b, expected):
+    """all_terminal 三分支：全失败 → failed，部分失败 → partial_failed，其余 → needs_review。
+
+    QA CS8-02 回归：该分支排在 transient/默认口径之前，写错会静默错误收口。
+    """
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    body = _create(api, org_id, [TARGET_A, TARGET_B]).json()
+    dispatch_id = body["dispatch_id"]
+    from src.domains.mgmt import org_dispatch
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE grape_t_org_dispatch SET join_policy='all_terminal' "
+                  "WHERE id=?", (dispatch_id,))
+        c.execute("UPDATE grape_t_org_dispatch_target SET status=? "
+                  "WHERE dispatch_id=? AND repo_key=?",
+                  (status_a, dispatch_id, TARGET_A))
+        c.execute("UPDATE grape_t_org_dispatch_target SET status=? "
+                  "WHERE dispatch_id=? AND repo_key=?",
+                  (status_b, dispatch_id, TARGET_B))
+        db.commit()
+    status = org_dispatch._aggregate_dispatch(dispatch_id)
+    assert status == expected, (status_a, status_b, status)
 
 
 def test_sweep_marks_target_failed_on_failed_task(client):
@@ -1636,7 +2129,38 @@ def test_org_dispatch_skips_terminal_sre_without_copying_scene():
     assert detail["scene_id"] == SCENE_A, detail
     cfg = get_pipeline_config(SCENE_A, repo_key=TARGET_A, use_cache=False) or {}
     assert [n.get("id") for n in cfg.get("nodes") or []] == ["vod", "issue", "coding", "qa", "sre"]
+    # QA 真正完成（最新任务=qa/completed）才收口
     status, _ = org_dispatch._terminal_status_for(
         "issue_done", issue_status="pending_review", stage="qa",
-        task_status="completed", merged=False, sre_skipped=True)
+        task_status="completed", merged=False, sre_skipped=True,
+        task_agent_type="qa")
     assert status == "completed"
+
+    # QA 还在跑：即使 issue pending_review 也不能提前收口
+    status, _ = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="qa",
+        task_status="running", merged=False, sre_skipped=True,
+        task_agent_type="qa")
+    assert status == "", status
+
+    # 非 QA 的最新任务 completed + issue pending_review：不能冒充 QA 完成
+    status, _ = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="qa",
+        task_status="completed", merged=False, sre_skipped=True,
+        task_agent_type="coding")
+    assert status == "", status
+
+    # QA 已过、SRE 失败/在跑：父 target 仍收口 completed（P0-1）
+    for _stage, _status, _task in (("sre", "failed", "failed"),
+                                   ("sre", "active", "running"),
+                                   ("deploy", "failed", "failed")):
+        status, _ = org_dispatch._terminal_status_for(
+            "issue_done", issue_status=_status, stage=_stage,
+            task_status=_task, merged=False, sre_skipped=True)
+        assert status == "completed", (_stage, _status, status)
+
+    # QA 自身失败：不得伪装成功
+    status, _ = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="failed", stage="qa",
+        task_status="failed", merged=False, sre_skipped=True)
+    assert status == "", status

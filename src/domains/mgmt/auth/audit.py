@@ -110,6 +110,7 @@ EVENT_TYPES = frozenset({
     "dispatch_partial_failed",      # 下派存在失败目标（含全部失败）
     "dispatch_cancelled",           # 下派被取消
     "target_retried",               # 单目标重试（复用既有子 Issue）
+    "target_transition",            # 单目标证据驱动状态迁移（收口/重开；detail 含 from/to/outcome/failure_class/evidence 摘要）
     "dispatch_needs_review",        # 下派批次等待人工复核
     # 插件市场写操作（QA #1847 C3：未登记会被静默丢弃，等于没有审计）
     "plugin_upload",                # 插件上传（detail: plugin/version/scope）
@@ -313,6 +314,7 @@ _DISPATCH_EVENT_TYPES = frozenset({
     "dispatch_partial_failed",
     "dispatch_cancelled",
     "target_retried",
+    "target_transition",
     "dispatch_needs_review",
 })
 

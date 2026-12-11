@@ -767,6 +767,50 @@ def issue_brief(repo_key: str, issue_number) -> dict[str, Any] | None:
     }
 
 
+def issue_brief_many(repo_key: str, issue_numbers) -> dict[int, dict[str, Any]]:
+    """批量版 ``issue_brief``：一次查询返回 ``{issue_number: brief}``。
+
+    组织下派收口每轮要读一批子 Issue 的状态；逐条读在目标数增长时把跨域往返
+    拉成线性。缺失的编号不出现在结果里，调用方按空 dict 处理。
+    """
+    nums: list[int] = []
+    for n in issue_numbers or ():
+        num = native_issue_number(n)
+        if num:
+            nums.append(int(num))
+    if not nums:
+        return {}
+    nums = sorted(set(nums))
+    placeholders = ",".join("?" for _ in nums)
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, repo_key, issue_number, title, task_description, status, stage, "
+            "scene_id, parent_issue_number, vcs_exists, vcs_checked_at FROM issue "
+            f"WHERE repo_key=? AND issue_number IN ({placeholders}) ORDER BY id",
+            (repo_key, *nums),
+        )
+        rows = c.fetchall()
+    out: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        num = int(native_issue_number(row[2]) or 0)
+        if not num:
+            continue
+        out[num] = {
+            "id": int(row[0] or 0),
+            "repo_key": str(row[1] or ""),
+            "issue_number": num,
+            "title": str(row[3] or ""),
+            "task_description": str(row[4] or ""),
+            "status": str(row[5] or ""),
+            "stage": str(row[6] or ""),
+            "scene_id": str(row[7] or ""),
+            "parent_issue_number": native_issue_number(row[8]),
+            "vcs_exists": bool(row[9]) if row[9] is not None else True,
+            "vcs_checked_at": str(row[10] or ""),
+        }
+    return out
+
+
 def recent_issues(repo_key: str, limit: int = 100) -> list[dict[str, Any]]:
     """某仓库最近 Issue（跨域只读口，供组织上下文渲染）。"""
     limit = max(1, min(int(limit or 100), 500))
@@ -833,6 +877,46 @@ def latest_task_status(repo_key: str, issue_id: str) -> str:
         )
         row = c.fetchone()
     return str(row[0] or "") if row else ""
+
+
+def has_completed_task(repo_key: str, issue_id: str, agent_type: str) -> bool:
+    """某 Issue 是否已有指定 agent_type 的 completed 任务（收口证据，不看最新）。"""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT 1 FROM agent_tasks WHERE repo_key=? AND issue_id=? "
+            "AND agent_type=? AND status='completed' LIMIT 1",
+            (repo_key, str(issue_id), str(agent_type)),
+        )
+        return c.fetchone() is not None
+
+
+def latest_task_result(repo_key: str, issue_id: str) -> str:
+    """某 Issue 最新 agent_task 的 result_text（只读，用于 PR 证据兜底）。"""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT result_text FROM agent_tasks WHERE repo_key=? AND issue_id=? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (repo_key, str(issue_id)),
+        )
+        row = c.fetchone()
+    return str(row[0] or "") if row else ""
+
+
+def latest_task_meta(repo_key: str, issue_id: str) -> dict[str, Any]:
+    """某 Issue 最新 agent_task 的状态/类型/事件序号/完成时间；无任务返回空 dict。"""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT status, agent_type, event_seq, completed_at, created_at "
+            "FROM agent_tasks WHERE repo_key=? AND issue_id=? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (repo_key, str(issue_id)),
+        )
+        row = c.fetchone()
+    if not row:
+        return {}
+    return {"status": str(row[0] or ""), "agent_type": str(row[1] or ""),
+            "event_seq": int(row[2] or 0), "completed_at": str(row[3] or ""),
+            "created_at": str(row[4] or "")}
 
 
 def latest_event_brief(repo_key: str, issue_id: str) -> dict[str, Any] | None:

@@ -34510,6 +34510,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34524,6 +34525,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34538,6 +34540,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34557,6 +34560,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34601,6 +34605,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34651,6 +34656,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34665,6 +34671,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34725,6 +34732,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34806,6 +34814,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34820,6 +34829,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35610,6 +35620,11 @@
             "type": "string",
             "title": "Done When",
             "default": "issue_done"
+          },
+          "join_policy": {
+            "type": "string",
+            "title": "Join Policy",
+            "default": "qa_all_success"
           }
         },
         "type": "object",
@@ -39326,6 +39341,16 @@
             "title": "Skill Id",
             "default": 0
           },
+          "soul": {
+            "type": "string",
+            "title": "Soul",
+            "default": ""
+          },
+          "soul_name": {
+            "type": "string",
+            "title": "Soul Name",
+            "default": ""
+          },
           "skill_pending": {
             "type": "string",
             "title": "Skill Pending",
@@ -41457,6 +41482,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "fb3a531c06",
-  "x-generated-at": "2026-12-10T10:43:28.756591+00:00"
+  "x-source-commit": "a192bab75a",
+  "x-generated-at": "2026-12-11T08:24:55.631389+00:00"
 }

@@ -11842,6 +11842,64 @@ register_migration(
 
 
 
+def _fn_org_dispatch_attempt_evidence() -> None:
+    """组织下派收口：attempt/证据/join policy 字段（org-only 表）。"""
+    cols = (
+        ("join_policy", "TEXT NOT NULL DEFAULT 'qa_all_success'"),
+        ("attempt_no", "INTEGER NOT NULL DEFAULT 1"),
+        ("attempt_started_seq", "INTEGER NOT NULL DEFAULT 0"),
+        ("outcome", "TEXT DEFAULT ''"),
+        ("failure_class", "TEXT DEFAULT ''"),
+        ("evidence_json", "TEXT DEFAULT ''"),
+        ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_progress_at", "TEXT DEFAULT NULL"),
+    )
+    with db_lock:
+        c = db.cursor()
+        for _tbl, _col, _typ in (
+            [("grape_t_org_dispatch", "join_policy", "TEXT NOT NULL DEFAULT 'qa_all_success'")]
+            + [("grape_t_org_dispatch_target", col, typ) for col, typ in cols if col != "join_policy"]
+        ):
+            _ensure_column(c, _tbl, _col, _typ, allow_copy=True, strict=True)
+        # 历史失败行补齐 failure_class，使新 sweeper 能重新评估旧 A2A/超时目标
+        c.execute("UPDATE grape_t_org_dispatch_target SET failure_class='transient' "
+                  "WHERE COALESCE(failure_class,'')='' AND status='failed' "
+                  "AND error LIKE 'A2A_DISPATCH_FAILED%'")
+        c.execute("UPDATE grape_t_org_dispatch_target SET failure_class='timeout' "
+                  "WHERE COALESCE(failure_class,'')='' AND status='failed' "
+                  "AND error LIKE 'timeout:%'")
+        db.commit()
+
+
+def _post_org_dispatch_attempt_evidence() -> None:
+    if _owned_skip("grape_t_org_dispatch", "check attempt evidence"):
+        return
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute(
+                "SELECT join_policy FROM grape_t_org_dispatch LIMIT 1").fetchone()
+            c.execute(
+                "SELECT attempt_no, attempt_started_seq, outcome, failure_class, "
+                "evidence_json, retry_count, last_progress_at "
+                "FROM grape_t_org_dispatch_target LIMIT 1").fetchone()
+        except Exception as exc:
+            raise RuntimeError(
+                f"org dispatch attempt/evidence schema missing after migration: {exc}"
+            ) from exc
+
+
+register_migration(
+    # 取号：基线已占用 202612090001..003（nickname_override / attachments_json /
+    # sandbox-lifecycle-events），顺延取 004，避免同号被判「已执行」而跳过。
+    version="202612090004",
+    name="org-dispatch-attempt-evidence-join",
+    kind="safe",
+    fn=_fn_org_dispatch_attempt_evidence,
+    post_check=_post_org_dispatch_attempt_evidence,
+)
+
+
 def _fn_add_managed_repo_analysis_branch() -> None:
     """组织关联仓库的仓库地图分析分支（默认 main → dev，需用户显式选择）。"""
     if _owned_skip("managed_repos", "add analysis_branch"):

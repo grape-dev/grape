@@ -63,6 +63,7 @@ jobs:
         run: |
           node tests/js/test_org_dispatch_ui_guards.js
           node tests/js/test_org_repo_branch_picker.js
+          node tests/js/test_org_ux_provision_status.js
           node tests/js/test_org_scope_repo_dropdown.js
           node tests/js/test_issue_4931_default_repo_entry.js
           # Issue #5483：组织作用域仓库上下文（刷新/深链空组织、大厅选仓、tasks/autopilot）
