@@ -450,3 +450,23 @@
 | 入参 | `{plugins: [name...], repo?}` |
 | 出参 | `{ok, node: {...}}` |
 | 返回 | 200；403 非本仓成员；404 场景/节点不存在 |
+
+---
+
+## POST /api/scenes/skill-scope-repair — 批量修复场景技能 scope 冲突（Issue #6499）
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> CLI：未开放（内部 Web 端点，operation_id=`scenes_skill_scope_repair`）。
+
+修复仓库活跃场景中引用 user 级技能的节点：`mode=copy` 先把个人技能复制为仓库技能再保留引用，
+`mode=unbind`（默认）清空不匹配引用并把原名写入 `skill_pending`。环境类冲突（scope_lookup_error 等）不自动改写。
+`dry_run=1` 返回计划动作但不写入。写操作落审计（`scene_skill_scope_repair`）。
+
+| Query | 类型 | 必填 | 说明 |
+|------|------|:---:|------|
+| `repo` | string | ✅ | 仓库（`owner/repo`），调用者须托管该仓库 |
+| `mode` | string | 否 | `unbind`（默认）/ `copy` |
+| `limit` | int | 否 | 检查场景上限（默认 200，≤1000） |
+| `dry_run` | bool | 否 | 只读预览（默认 false） |
+
+| 出参 | `{"repo", "mode", "dry_run", "checked_scenes", "repaired_scenes", "total_actions", "scenes": [{scene_id, scene_name, actions}], "note"}` |
+| 返回 | 200；400（缺 repo / mode 非法）；403（无权修复该仓库） |

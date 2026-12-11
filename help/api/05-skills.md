@@ -313,3 +313,24 @@
 | 返回 | 200；400/403/404/502/503 |
 
 仅返回建议、不落库；时延由上游 LLM 决定，受 `GRAPE_AI_FILL_TIMEOUT_SECONDS`（默认 60s）约束。
+
+---
+
+## POST /api/skills/by-id/{skill_id}/copy-to-repo — 个人技能复制为仓库技能（Issue #6499）
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> CLI：未开放（内部 Web 端点，operation_id=`skills_copy_to_repo`）。
+
+一键修复场景 scope 冲突：将个人技能复制为目标仓库的仓库级技能（源个人技能保留，非移动）。
+同名仓库技能已存在时直接返回既有 id（幂等），供存量场景批量修复重复调用。
+
+请求头：`Content-Type: application/json`
+
+请求体（CopySkillToRepoRequest）：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|:---:|------|
+| `repo` | string | ✅ | 目标仓库（`owner/repo`） |
+
+| Path | `{skill_id}` |
+| 出参 | `{"message", "skill_id", "target_skill_id", "copied": bool, "scope": "repo", "repo"}`（`copied=false` 时 `skill_id` 为既有仓库技能 id） |
+| 返回 | 200；400（非个人技能）；403（无写权限）；404（技能不存在）；409（源包缺失/同名冲突）；502（OBS 读写失败）；503（OBS 未启用/源包缺失） |
