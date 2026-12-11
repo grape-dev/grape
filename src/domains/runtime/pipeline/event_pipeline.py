@@ -10880,9 +10880,12 @@ def _gate_scene_context(repo_key: str, evt: dict,
 #   Spec=暂用值声明（去重窗口与容量上限，防无界增长）；
 #   实测=<undecided: scope 不匹配告警在 1h 窗口内的去重命中率实测>；
 #   推导=3600s TTL 覆盖单轮任务派发窗口，512 keys 覆盖单进程常驻场景数上限；
-#   默认=3600 / 512；覆盖=无（内进程去重参数，暂不 env 化）。
+#   默认=0 / 512（去重默认关闭——实测缺位，禁止生产路径静默采用未测量默认值；
+#           TTL=0 即每次都告警，去重关）；
+#   覆盖=GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL（env 可覆盖；设 >0 开启去重）。
 _SKILL_SCOPE_MISMATCH_ALERTED: dict[str, float] = {}
-_SKILL_SCOPE_MISMATCH_ALERT_TTL = 3600
+_SKILL_SCOPE_MISMATCH_ALERT_TTL = int(
+    (os.environ.get("GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL") or "0").strip() or 0)
 _SKILL_SCOPE_MISMATCH_ALERT_MAX_KEYS = 512
 _SKILL_SCOPE_MISMATCH_ALERT_LOCK = threading.Lock()
 

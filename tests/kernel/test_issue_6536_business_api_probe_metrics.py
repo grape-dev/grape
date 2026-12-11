@@ -104,7 +104,8 @@ class TestStartupSampling:
             assert pb.startup_sample_business_probe(7) == 0
             probe.assert_not_called()
 
-    def test_unreachable_startup_result_keeps_normal_ttl(self):
+    def test_unreachable_startup_result_keeps_normal_ttl(self, monkeypatch):
+        monkeypatch.setenv("GRAPE_BUSINESS_API_PROBE_STARTUP_TTL", "600")
         patches = _patch_candidates()
         for p in patches:
             p.start()
@@ -121,7 +122,8 @@ class TestStartupSampling:
                 p.stop()
             _clear()
 
-    def test_startup_sample_reuses_long_ttl_cache(self):
+    def test_startup_sample_reuses_long_ttl_cache(self, monkeypatch):
+        monkeypatch.setenv("GRAPE_BUSINESS_API_PROBE_STARTUP_TTL", "600")
         calls = {"health": 0}
 
         def health(_base, _timeout):

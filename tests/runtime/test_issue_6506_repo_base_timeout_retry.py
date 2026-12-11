@@ -84,11 +84,12 @@ class TestRunGitRetryTimeout:
 
         monkeypatch.setattr(repogit, "_run_git", _fake)
         monkeypatch.setattr(repogit.time, "sleep", lambda _s: None)
+        # Test the retry mechanism with explicit count (default is 0 = disabled).
         r = repogit._run_git_retry(
-            ["fetch"], timeout=120, retries=repogit.DEFAULT_GIT_CLONE_TIMEOUT_RETRIES + 1,
+            ["fetch"], timeout=120, retries=3,
             retry_on_timeout=True, timeout_budget=570, base_delay=0.01)
         assert r is not None and r.returncode == repogit._GIT_TIMEOUT_RETURN_CODE
-        assert len(calls) == repogit.DEFAULT_GIT_CLONE_TIMEOUT_RETRIES + 1
+        assert len(calls) == 3
         assert calls[0] == 120 and calls[1] == 180 and calls[2] == 270
 
     def test_total_budget_caps_attempts(self, monkeypatch):
@@ -126,6 +127,8 @@ class TestEnsureRepoBaseTimeoutRetry:
             return real_run(args, **kw)
 
         monkeypatch.setattr(repogit, "_run_git", _run)
+        # Enable retries for this integration test (default is 0 = disabled).
+        monkeypatch.setattr(repogit, "DEFAULT_GIT_CLONE_TIMEOUT_RETRIES", 2)
         repogit.clear_worktree_failure()
         assert repogit.ensure_repo_base("gitcode:owner/repo", event_seq=650600) is None
         assert len(fetch_calls) == repogit.DEFAULT_GIT_CLONE_TIMEOUT_RETRIES + 1

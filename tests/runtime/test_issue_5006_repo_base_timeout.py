@@ -105,6 +105,8 @@ class TestRepoBaseFailureCodes:
             return real_run(args, **kw)
 
         monkeypatch.setattr(repogit, "_run_git", _run)
+        # Enable retries for this integration test (default is 0 = disabled).
+        monkeypatch.setattr(repogit, "DEFAULT_GIT_CLONE_TIMEOUT_RETRIES", 2)
         repogit.clear_worktree_failure()
         assert repogit.ensure_repo_base("gitcode:owner/repo") is None
         scene = repogit.worktree_last_failure("gitcode:owner/repo")

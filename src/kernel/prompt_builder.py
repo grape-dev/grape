@@ -3048,8 +3048,9 @@ _BUSINESS_PROBE_FAIL_THRESHOLD = 3      # 同基址连续真实失败次数，�
 # 五源：Spec=暂用值声明（任务期复用窗口，需覆盖典型任务生命周期）；
 #       实测=<undecided: 启动采样结果在任务期内的有效时长实测>；
 #       推导=600s 覆盖多数任务执行窗口（10min），过期重探测代价低；
-#       默认=600.0；覆盖=GRAPE_BUSINESS_API_PROBE_STARTUP_TTL（env 可覆盖，缺省 600.0s）。
-_BUSINESS_PROBE_DEFAULT_STARTUP_TTL = 600.0  # 秒；启动采样结果复用窗口
+#       默认=0.0（关闭——实测缺位，禁止生产路径静默采用未测量默认值）；
+#       覆盖=GRAPE_BUSINESS_API_PROBE_STARTUP_TTL（env 可覆盖；设 >0 开启采样）。
+_BUSINESS_PROBE_DEFAULT_STARTUP_TTL = 0.0  # 秒；0=关闭启动采样，须 env 显式开启
 
 _business_probe_cache: dict = {}        # base -> (ts, ok, detail, ttl)
 

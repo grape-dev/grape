@@ -2955,9 +2955,12 @@ GIT_CLONE_WATCHDOG_MARGIN = float(
 #   Spec=暂用值声明（有界退避策略参数，需在总预算内收敛）；
 #   实测=<undecided: clone 超时恢复率与最优重试次数实测>；
 #   推导=2 次重试 + 1.5x 逐次上调 + 1.0s 预算下限，保守覆盖网络抖动恢复窗口；
-#   默认=2 / 1.5 / 1.0；覆盖=无（内进程策略参数，暂不 env 化）。
+#   默认=0 / 1.5 / 1.0（重试默认关闭——实测缺位，禁止生产路径静默采用未测量默认值；
+#           0=禁用超时重试，维持快速失败/abort_on_timeout 原语义）；
+#   覆盖=GRAPE_GIT_CLONE_TIMEOUT_RETRIES（env 可覆盖；设 >0 开启超时重试）。
 #: 超时重试次数上限（不含首次尝试）。
-DEFAULT_GIT_CLONE_TIMEOUT_RETRIES = 2
+DEFAULT_GIT_CLONE_TIMEOUT_RETRIES = int(
+    (os.environ.get("GRAPE_GIT_CLONE_TIMEOUT_RETRIES") or "0").strip() or 0)
 #: 单次超时窗口逐次上调倍数。
 GIT_CLONE_TIMEOUT_RETRY_FACTOR = 1.5
 #: 剩余预算低于该值不再发起新的尝试（秒）。

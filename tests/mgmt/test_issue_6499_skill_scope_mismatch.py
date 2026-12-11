@@ -218,9 +218,13 @@ class TestDispatchDegrade:
             {"source": "name", "actual_scope": "user", "expected_scope": "repo"}) is True
         assert should_degrade_skill_scope_mismatch({"source": "db_error"}) is False
 
-    def test_one_time_alert_dedupes(self):
+    def test_one_time_alert_dedupes(self, monkeypatch):
         from src.domains.runtime.pipeline.event_pipeline import (
             _alert_skill_scope_mismatch_once, _SKILL_SCOPE_MISMATCH_ALERTED)
+        # Enable dedup for this test (default TTL=0 = disabled).
+        monkeypatch.setattr(
+            "src.domains.runtime.pipeline.event_pipeline._SKILL_SCOPE_MISMATCH_ALERT_TTL",
+            3600)
         _SKILL_SCOPE_MISMATCH_ALERTED.clear()
         args = ("gitcode:o/r", "skill-x", "scene-x", "coding")
         res = {"actual_scope": "user", "expected_scope": "repo", "reason": "mismatch"}
