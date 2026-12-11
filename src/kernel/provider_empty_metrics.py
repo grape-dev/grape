@@ -78,4 +78,4 @@ def record_provider_empty_response(reason: str = "", *, task_id: str = "",
         f"provider_empty_response: task={task_id or '-'} "
         f"engine={engine_label} outcome={outcome_label} "
         f"tool_count={int(tool_count or 0)} "
-        f"reason={str(reason or '')[:240]}")
+        f"reason={str(reason or '')[:120]}")
