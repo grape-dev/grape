@@ -4824,16 +4824,19 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         raise HTTPException(status_code=404, detail={
             "code": 404, "error_code": "REPO_NOT_FOUND", "message": "仓库未找到"})
     # 补绑前已通过上游校验：该凭据恢复有效，清掉旧的失效投影（Issue #6677）。
+    # 托管人凭据是「一份凭据服务多个仓」的单一状态源，必须整批清——只清当前仓会把
+    # 同凭据名下的兄弟仓留在 credential_expired/denied。只接管凭据态，webhook/bot
+    # 诊断不被冲掉。
     try:
         from src.domains.mgmt.public import set_credential_health_any
         import time as _time
         set_credential_health_any(
             _target, _provider, "pat", "valid", "",
             _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime()))
-        from src.domains.mgmt.user.db import get_host_status as _ghs
-        if _ghs(repo_key) in ("credential_expired", "credential_denied"):
-            from src.domains.mgmt.user.db import set_host_status as _shs
-            _shs(repo_key, "")
+        from src.domains.mgmt.user.db import set_host_status_for_host_credential
+        set_host_status_for_host_credential(
+            _target, _provider, "",
+            only_from=("credential_expired", "credential_denied"))
     except Exception as _che:  # noqa: BLE001 - 清除投影失败不阻断补绑
         log.warning(f"bind_repo_host_user: clear credential health failed: {_che}")
     state = reconcile_credential_host_status(repo_key) or {}

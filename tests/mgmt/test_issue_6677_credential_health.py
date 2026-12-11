@@ -290,6 +290,41 @@ class TestBindRejectsInvalidPat:
             app.dependency_overrides.clear()
 
 
+class TestBindRestoresSibling:
+    def test_bind_success_clears_sibling_credential_projection(self, monkeypatch):
+        """补绑成功：同凭据名下兄弟仓的失效投影同步清除（Issue #6677 验收 #4）。"""
+        from src.domains.mgmt.user.db import get_host_status, set_host_status
+        import src.domains.mgmt.vcs as vcs_mod
+        _client = TestBindRejectsInvalidPat()
+        rk2 = "gitcode:c6677/hostpat2"
+        try:
+            _insert(RK_HOST, webhook_id=1, host_user_id=_UID)
+            _insert(rk2, webhook_id=1, host_user_id=_UID)
+            set_host_status(RK_HOST, "credential_expired")
+            set_host_status(rk2, "credential_denied")
+
+            class _P:
+                def verify_token(self, token):
+                    return True
+
+            monkeypatch.setattr(vcs_mod, "create_provider", lambda p: _P())
+            client, app = _client._client(
+                monkeypatch, {"id": _UID, "username": "u6677", "role": "admin",
+                              "auth_type": "api_key"})
+            try:
+                r = client.put("/api/repos/c6677/hostpat/host-user", json={})
+                assert r.status_code == 200, r.text
+                assert get_host_status(RK_HOST) == ""
+                assert get_host_status(rk2) == ""
+            finally:
+                app.dependency_overrides.clear()
+        finally:
+            with db_lock:
+                c = db.cursor()
+                c.execute("DELETE FROM managed_repos WHERE repo_key=?", (rk2,))
+                db.commit()
+
+
 class TestPatFieldRegistry:
     def test_expiry_fields_optional(self):
         from src.domains.mgmt.user.credential_registry import validate_fields
