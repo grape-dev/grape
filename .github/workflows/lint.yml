@@ -1404,6 +1404,19 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6422_jq_guard.py
 
+      - name: "Package-manager install timeout/attribution regression (issue #6422, PR #3427)"
+        # PR #3427 复审 Required：安装段（升级通道）对 apt/yum/apk 无总超时上界、
+        # stderr 全丢弃，受限网络下把「jq 装不上」放大成「升级流程挂住」。本 workflow
+        # 逐文件列举、无目录兜底，pkg_install 的超时归因（124 不重试）、单次重试、
+        # 冷镜像 update 路径与 sshpass 静默成功任一退化，此处必须变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6422_pkg_install.py
+
+      - name: "Bundled per-arch static jq selection regression (issue #6422, PR #3427)"
+        # 受限网络兜底：包内 jq-<arch>/jq 的架构校验与「默认不联网补下载」。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6422_jq_bundle.py
+
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest
