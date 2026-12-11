@@ -907,6 +907,26 @@
         "migration": "严格按 int 断言的消费者需容忍 string（synthetic: 前缀与真实编号不相交）；真实卡路径行为不变",
         "since": "2.3.1rc1",
         "pr": "#3624"
+      },
+      {
+        "operationId": "repos_member",
+        "field": "is_hosted",
+        "was": "webhook 已建即 true（webhook-only 半截态也算已托管）",
+        "now": "推送凭据完整才 true（webhook-only 半截态 => false，并由 host_status/credential_missing 表达）",
+        "reason": "#6425 半截托管需与可用推送凭据区分：界面显示已托管但无补绑入口不可接受",
+        "migration": "依赖 is_hosted 判断能否推送的调用方改看 host_status/credential_missing；只需 webhook 态的场景显式记录 webhook 标志",
+        "since": "2.3.1rc1",
+        "pr": "#3572"
+      },
+      {
+        "operationId": "repos_host",
+        "status": "200 语义",
+        "was": "HTTP 200 = 已托管（webhook 建成功即视为成功）",
+        "now": "HTTP 200 也可能 hosted=false + host_status=credential_missing（webhook 建成但缺推送凭据）",
+        "reason": "#6425 半截态需要显式可判定，避免 200 被当作完全成功",
+        "migration": "判断托管成功改看 is_hosted/host_status，不要仅凭 HTTP 200",
+        "since": "2.3.1rc1",
+        "pr": "#3572"
       }
     ]
   }
