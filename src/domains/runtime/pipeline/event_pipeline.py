@@ -10905,6 +10905,11 @@ def _gate_scene_context(repo_key: str, evt: dict,
 # Issue #6499：派发侧 scope 不匹配一次性告警的进程内去重状态。
 # 带 TTL + 容量上限回收，避免模块级 set 无界增长；多进程 worker 各自独立，
 # 每个进程对同一场景告警至多一次（跨进程唯一性需平台级共享存储，不在本单范围）。
+# 五源（_SKILL_SCOPE_MISMATCH_ALERT_TTL / _SKILL_SCOPE_MISMATCH_ALERT_MAX_KEYS）：
+#   Spec=暂用值声明（去重窗口与容量上限，防无界增长）；
+#   实测=<undecided: scope 不匹配告警在 1h 窗口内的去重命中率实测>；
+#   推导=3600s TTL 覆盖单轮任务派发窗口，512 keys 覆盖单进程常驻场景数上限；
+#   默认=3600 / 512；覆盖=无（内进程去重参数，暂不 env 化）。
 _SKILL_SCOPE_MISMATCH_ALERTED: dict[str, float] = {}
 _SKILL_SCOPE_MISMATCH_ALERT_TTL = 3600
 _SKILL_SCOPE_MISMATCH_ALERT_MAX_KEYS = 512

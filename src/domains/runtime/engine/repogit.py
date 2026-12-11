@@ -2933,6 +2933,12 @@ GIT_CLONE_WATCHDOG_MARGIN = float(
 
 # Issue #6506：单次超时不直接放弃，在总预算（no_progress 阈值 - 看门狗余量）内
 # 做有界退避重试；单次窗口逐次上调，耗尽重试次数或预算即失败。
+# 五源（DEFAULT_GIT_CLONE_TIMEOUT_RETRIES / GIT_CLONE_TIMEOUT_RETRY_FACTOR /
+#       GIT_CLONE_MIN_ATTEMPT_BUDGET）：
+#   Spec=暂用值声明（有界退避策略参数，需在总预算内收敛）；
+#   实测=<undecided: clone 超时恢复率与最优重试次数实测>；
+#   推导=2 次重试 + 1.5x 逐次上调 + 1.0s 预算下限，保守覆盖网络抖动恢复窗口；
+#   默认=2 / 1.5 / 1.0；覆盖=无（内进程策略参数，暂不 env 化）。
 #: 超时重试次数上限（不含首次尝试）。
 DEFAULT_GIT_CLONE_TIMEOUT_RETRIES = 2
 #: 单次超时窗口逐次上调倍数。

@@ -3044,6 +3044,23 @@ def repair_scene_skill_scope(repo: str = "",
         total_actions += len(actions)
         scenes.append({"scene_id": scene_id, "scene_name": scene_name,
                        "actions": actions})
+    # C3 审计（Issue #6499）：dry_run 不落审计；实际写操作须留痕。
+    if not dry_run and scenes:
+        try:
+            from src.domains.mgmt.auth import audit as auth_audit
+            auth_audit.log_audit(
+                "scene_skill_scope_repair", operator_id=user.get("id") or 0,
+                detail={"repo_key": repo_key, "mode": mode,
+                        "repaired_scenes": len(scenes),
+                        "total_actions": total_actions,
+                        "scene_ids": [s["scene_id"] for s in scenes],
+                        "actions_summary": [
+                            {"scene_id": s["scene_id"],
+                             "actions": [a.get("action") for a in s["actions"]]}
+                            for s in scenes],
+                        "operator": user.get("username") or ""})
+        except Exception as _audit_err:
+            log.warning(f"scene-skill-scope-repair audit failed repo={repo_key}: {_audit_err}")
     return {
         "repo": repo_key,
         "mode": mode,
