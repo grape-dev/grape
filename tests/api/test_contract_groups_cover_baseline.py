@@ -229,6 +229,37 @@ def test_gateway_template_routes_runs_to_worker(rel):
         )
 
 
+@pytest.mark.parametrize("rel", _GATEWAY_TEMPLATES)
+def test_gateway_template_routes_tasks_to_worker(rel):
+    """在用网关模板必须把 `/api/tasks/` 整体反代 worker。
+
+    前缀位置不能按「已存在端点枚举」写正则：worker 的 tasks 路由集随功能增长
+    （commit-binding、preflight、{task_id}/token/renew 都是后加的），枚举漏一个
+    就落到兜底 `/` → mgmt（无该路由）→ 网关层裸 404，而契约门禁仍绿。
+    mgmt 自身不含任何 /api/tasks 路径，故整段前缀归 worker 是唯一不漂移的写法。
+    """
+    with open(os.path.join(_REPO_ROOT, rel), encoding="utf-8") as f:
+        conf = f.read()
+    dp = _deploy_preflight()
+    task_locs = [
+        loc for loc in dp.parse_locations(conf)
+        if dp._normalized_pattern(loc).startswith("/api/tasks")
+    ]
+    assert task_locs, (
+        f"{rel} 缺生效的 `/api/tasks/` 映射——worker 域端点（commit-binding 等）会落兜底 "
+        "location / 到 mgmt 裸 404"
+    )
+    assert any(
+        dp._normalized_pattern(loc) == "/api/tasks/" for loc in task_locs
+    ), f"{rel} 的 /api/tasks 映射仍是端点枚举正则：{[loc.pattern for loc in task_locs]}"
+    for loc in task_locs:
+        assert loc.proxies, f"{rel} 的 {loc.pattern} location 缺 proxy_pass"
+        upstreams = [raw for raw, _line in loc.proxies]
+        assert any("worker" in raw.lower() for raw in upstreams), (
+            f"{rel} 的 /api/tasks/ proxy_pass 未指向 worker：{upstreams}"
+        )
+
+
 def test_gateway_gate_rejects_commented_out_runs_mapping():
     """O2 敏感性负控：把整块 location 注释禁用后，同一解析判据必须判缺。
 
