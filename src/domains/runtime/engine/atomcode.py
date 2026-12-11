@@ -6,6 +6,8 @@ import tempfile
 from contextlib import contextmanager
 
 from .base import AgentRuntime
+from .finish_reason_terms import FINISH_PROVIDER_EMPTY_RESPONSE
+from .provider_check import is_empty_provider_response
 
 
 @functools.lru_cache(maxsize=4)
@@ -132,18 +134,50 @@ class AtomCodeRuntime(AgentRuntime):
             return {"type": "step_finish", "tokens": usage["input"] + usage["output"] + usage["cache_read"],
                     "usage": usage}
         if kind in ("error", "run.failed"):
-            return {"type": "error", "message": str(event.get("message") or kind),
-                    "terminal": kind == "run.failed"}
+            message = str(event.get("message") or kind)
+            out = {"type": "error", "message": message,
+                   "terminal": kind == "run.failed"}
+            kind_tag = self._classify_provider_empty(event, message, structured=False)
+            if kind_tag:
+                out.update(error_kind=kind_tag, retriable=True)
+            return out
         if kind == "turn.completed":
             if event.get("exit_code") != 0 or event.get("snapshot_error"):
-                return {"type": "error", "terminal": True, "message": str(event.get("snapshot_error") or
-                        f"AtomCode turn failed: {event.get('stop_reason')} (exit={event.get('exit_code')})"),
-                        "usage_total": self._split_usage(event)}
+                message = str(event.get("snapshot_error") or
+                              f"AtomCode turn failed: {event.get('stop_reason')} "
+                              f"(exit={event.get('exit_code')})")
+                out = {"type": "error", "terminal": True, "message": message,
+                       "usage_total": self._split_usage(event)}
+                kind_tag = self._classify_provider_empty(event, message)
+                if kind_tag:
+                    out.update(error_kind=kind_tag, retriable=True)
+                return out
             # Totals repeat usage events; do not count them twice.
             # usage_total 仅作兜底：每轮 usage 事件缺失时才计入（如进程被提前终止）。
             return {"type": "other", "raw": kind, "terminal": True,
                     "usage_total": self._split_usage(event)}
         return {"type": "other", "raw": kind}
+
+    @staticmethod
+    def _classify_provider_empty(event: dict, message: str,
+                                 structured: bool = True) -> str:
+        """识别 provider 返回空内容（no content / no tool calls）的整轮失败。
+
+        返回 ``"provider_empty_response"`` 表示可重试失败分类，否则空串。
+        ``structured=True``（``turn.completed``）要求引擎同时自报
+        ``stop_reason=ProviderError``（exit=1）与空内容指纹——两项同在场才是空响应
+        判据；ProviderError 本身不等于空响应（上下文超限等非空失败同样报
+        ProviderError），指纹单独出现也不足以归类（业务文本可能讨论空响应）。
+        ``structured=False``（流式 ``error``/``run.failed`` 事件）本身即引擎的结构化
+        错误事件，按该事件的空内容指纹归类。
+        """
+        if structured and \
+                str(event.get("stop_reason") or "").strip().lower() != "providererror":
+            return ""
+        raw = " ".join(str(event.get(k) or "") for k in (
+            "snapshot_error", "message", "error", "reason"))
+        return (FINISH_PROVIDER_EMPTY_RESPONSE
+                if is_empty_provider_response(raw + " " + message) else "")
 
     @staticmethod
     def _split_usage(event: dict) -> dict:

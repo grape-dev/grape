@@ -1,0 +1,268 @@
+{
+  "functional": [
+    {
+      "check": "1973-1 自派发放行（exclude_seq 精确排除调用方自身）",
+      "pass": true,
+      "detail": "result={}"
+    },
+    {
+      "check": "1973-1b 不排除时仍按下游拦截（#1770 防抖不退化）",
+      "pass": true,
+      "detail": "seq=1"
+    },
+    {
+      "check": "1973-2 全部活跃下游进入 blocking_seqs（含 queued 下游）",
+      "pass": true,
+      "detail": "blocking=[1, 2, 3]"
+    },
+    {
+      "check": "1973-3 末节点目标无下游约束",
+      "pass": true,
+      "detail": "result={}"
+    },
+    {
+      "check": "1973-4 异场景活跃不阻塞本单（场景维度收窄）",
+      "pass": true,
+      "detail": "result={}, other_seq=4"
+    },
+    {
+      "check": "1973-5 queue=true 真正落库 status=queued",
+      "pass": true,
+      "detail": "seq=5 status=queued"
+    },
+    {
+      "check": "1973-6 blocking_seqs 持久化全部阻塞前序",
+      "pass": true,
+      "detail": "blocking_seqs=[1, 2]"
+    },
+    {
+      "check": "1973-7 仅一个前序终态时其余仍活跃 → 不补派",
+      "pass": true,
+      "detail": "drained=[] calls=0"
+    },
+    {
+      "check": "1973-8 全部前序终态后自动补派一次（终态钩子）",
+      "pass": true,
+      "detail": "calls=[('gitcode:wk11/acme-perf', 5, 'coding')]"
+    },
+    {
+      "check": "1973-9 重复 drain 不重复派发（原子抢占 queued→running）",
+      "pass": true,
+      "detail": "second_drain=[] calls=1 status=running"
+    },
+    {
+      "check": "1973-10 downstream_running 未入队响应显式 not_queued + queueable",
+      "pass": true,
+      "detail": "status=not_queued queued=False queueable=True"
+    },
+    {
+      "check": "2248-1 原始键可命中终态旧事件",
+      "pass": true,
+      "detail": "seq=6"
+    },
+    {
+      "check": "2248-2 命中响应带 existing_status / replayable（调用方不必盲试）",
+      "pass": true,
+      "detail": "existing_status=completed replayable=True"
+    },
+    {
+      "check": "2248-3 force 派生新轮次键且不与旧键/唯一索引冲突",
+      "pass": true,
+      "detail": "new_key=issue-905-a2a-qa-r1-fr-6"
+    },
+    {
+      "check": "2248-4 同一原始键可落第二条事件（修复轮不再被吞）",
+      "pass": true,
+      "detail": "first=6 second=7 rows=2 key2=issue-905-a2a-qa-r1-fr-6"
+    },
+    {
+      "check": "2248-5 第二次 force 继续派生递增键（可反复重派）",
+      "pass": true,
+      "detail": "new_key2=issue-905-a2a-qa-r1-fr-6-2"
+    },
+    {
+      "check": "2248-6 后续同原始键仍返回首轮事件（幂等语义不回退）",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "2121-1 缓存落库后 synced_at 有值",
+      "pass": true,
+      "detail": "synced_at=2026-11-12 15:11:59"
+    },
+    {
+      "check": "2121-2 invalidate 后 synced_at 置空（命中 TTL 过期路径）",
+      "pass": true,
+      "detail": "synced_at=''"
+    },
+    {
+      "check": "2121-3 失效不删缓存行（is_join 等用户状态保留）",
+      "pass": true,
+      "detail": "rows=3"
+    },
+    {
+      "check": "2121-4 失效后首次读回源（新建仓库立即可见）",
+      "pass": true,
+      "detail": "fetches=1 repos=4"
+    },
+    {
+      "check": "2121-5 紧接着再读命中缓存，不再回源（TTL 30min 仍然有效）",
+      "pass": true,
+      "detail": "_cached=True fetches=1"
+    },
+    {
+      "check": "2121-6 refresh=1 强制回源（写后立刻要准路径）",
+      "pass": true,
+      "detail": "fetches=2 _cached=False"
+    },
+    {
+      "check": "2121-7 host 失败详情只透出面向用户 message（不再静默成功）",
+      "pass": true,
+      "detail": "msg='GitCode Token 已过期'"
+    },
+    {
+      "check": "2120-1 issues.js 详情保住用例全通过（node 真实源码沙箱）",
+      "pass": true,
+      "detail": "rc=0 ✓ Issue #2120 detail survives search: all assertions passed"
+    }
+  ],
+  "perf": {
+    "js_test_runtime_ms": 56.7,
+    "guard_find_running_downstream": {
+      "10000": {
+        "rows_in_db": 10000,
+        "p50_ms": 0.016,
+        "p95_ms": 0.017,
+        "max_ms": 0.073,
+        "tput_8t_per_s": 33077.9
+      },
+      "100000": {
+        "rows_in_db": 100000,
+        "p50_ms": 0.096,
+        "p95_ms": 0.151,
+        "max_ms": 0.187,
+        "tput_8t_per_s": 7911.3
+      },
+      "200000": {
+        "rows_in_db": 200000,
+        "p50_ms": 0.171,
+        "p95_ms": 0.186,
+        "max_ms": 0.276,
+        "tput_8t_per_s": 4622.4
+      }
+    },
+    "guard_at_1m": {
+      "rows_in_db": 1000000,
+      "p50_ms": 0.051,
+      "p95_ms": 0.056,
+      "max_ms": 0.143,
+      "tput_8t_per_s": 12370.2,
+      "query_plan": [
+        "SEARCH events USING INDEX idx_events_repo_issue (repo_key=? AND issue_id=?)"
+      ]
+    },
+    "active_a2a_event_seqs": {
+      "10000": {
+        "rows_in_db": 10000,
+        "p50_ms": 0.012,
+        "p95_ms": 0.013,
+        "active_seqs": 0
+      },
+      "100000": {
+        "rows_in_db": 100000,
+        "p50_ms": 0.024,
+        "p95_ms": 0.025,
+        "active_seqs": 7
+      },
+      "200000": {
+        "rows_in_db": 200000,
+        "p50_ms": 0.037,
+        "p95_ms": 0.039,
+        "active_seqs": 15
+      }
+    },
+    "idempotency_2248": {
+      "10000": {
+        "rows_in_db": 10000,
+        "lookup_p50_ms": 0.005,
+        "lookup_p95_ms": 0.006,
+        "force_key_p50_ms": 0.006
+      },
+      "200000": {
+        "rows_in_db": 200000,
+        "lookup_p50_ms": 0.005,
+        "lookup_p95_ms": 0.009,
+        "force_key_p50_ms": 0.006
+      }
+    },
+    "cache_invalidate_2121": {
+      "20": {
+        "invalidate_p50_ms": 0.013,
+        "get_user_repos_p50_ms": 0.049,
+        "save_user_repos_p50_ms": 0.568
+      },
+      "500": {
+        "invalidate_p50_ms": 0.151,
+        "get_user_repos_p50_ms": 1.081,
+        "save_user_repos_p50_ms": 3.293
+      },
+      "5000": {
+        "invalidate_p50_ms": 1.458,
+        "get_user_repos_p50_ms": 12.217,
+        "save_user_repos_p50_ms": 22.041
+      }
+    },
+    "filter_repos_managed_scan": {
+      "1000": {
+        "managed_rows": 1000,
+        "p50_ms": 1.279,
+        "p95_ms": 1.316
+      },
+      "10000": {
+        "managed_rows": 10000,
+        "p50_ms": 14.641,
+        "p95_ms": 15.481
+      },
+      "50000": {
+        "managed_rows": 50000,
+        "p50_ms": 80.638,
+        "p95_ms": 82.063
+      }
+    },
+    "drain_queued_a2a": {
+      "1": {
+        "p50_ms": 2.068,
+        "p95_ms": 3.268,
+        "dispatched_per_round": 0
+      },
+      "10": {
+        "p50_ms": 2.115,
+        "p95_ms": 3.72,
+        "dispatched_per_round": 0
+      },
+      "50": {
+        "p50_ms": 3.172,
+        "p95_ms": 4.064,
+        "dispatched_per_round": 0
+      }
+    },
+    "endpoint_a2a": {
+      "p50_ms": 6.51,
+      "p95_ms": 9.4,
+      "max_ms": 48.31,
+      "tput_8t_per_s": 129.1,
+      "errors": 0
+    },
+    "scale_10k": {
+      "assume": "10k 活跃用户 × 20 次 A2A/天（含修复轮 force 重派），峰值系数 10x",
+      "avg_rps": 2.31,
+      "peak_rps": 23.15,
+      "per_request_p95_ms": 9.4,
+      "single_worker_capacity_rps": 106.4,
+      "peak_utilization_pct": 21.76,
+      "daily_a2a_events": 200000,
+      "events_table_180d_rows": 36000000
+    }
+  },
+  "notes": []
+}

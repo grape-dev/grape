@@ -27,6 +27,12 @@ from src.domains.runtime.engine import os_adapter
 _is_win = sys.platform == "win32"
 
 
+@pytest.fixture(autouse=True)
+def _clear_config_dir_override(monkeypatch):
+    """宿主 GRAPE_WORKER_CONFIG_DIR（config_dir 的最高优先级 override）不得渗入用例。"""
+    monkeypatch.delenv("GRAPE_WORKER_CONFIG_DIR", raising=False)
+
+
 class TestPlatformDetection:
     def test_is_windows_matches_sys_platform(self):
         assert os_adapter.is_windows() == _is_win
@@ -430,6 +436,79 @@ class TestConfigDir:
     def test_config_dir_ends_with_grape(self):
         cd = os_adapter.config_dir()
         assert cd.endswith(os.path.join(os.sep, ".grape")) or cd.endswith(".grape")
+
+
+class TestConfigDirInstanceSplit:
+    """普通 worker 配置目录实例口径（--dir 隔离，M1′）。
+
+    判据与 install-worker.sh 写侧同源：默认目录（/opt/grape root、~/grape 非
+    root）走共享路径；自定义 --dir 且安装根带 VERSION → <install>/etc；
+    源码裸跑（无 VERSION）回落 ~/.grape。
+    """
+
+    def _reset_env(self, monkeypatch, **env):
+        for k in ("RUNTIME_INSTALL_DIR", "RUNTIME_ROOT_MODE", "GRAPE_WORKER_CONFIG_DIR"):
+            monkeypatch.delenv(k, raising=False)
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+
+    def test_custom_dir_with_version_uses_instance_etc(self, monkeypatch, tmp_path):
+        install = tmp_path / "grape-worker-b"
+        install.mkdir()
+        (install / "VERSION").write_text("1.0.0")
+        self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR=str(install))
+        assert os_adapter.config_dir() == os.path.join(str(install), "etc")
+
+    def test_default_root_dir_keeps_shared_config_dir(self, monkeypatch):
+        # 跨平台构造默认目录：Unix root=/opt/grape；Windows 家目录 grape
+        # （实现侧 _legacy_default_root_install 同口径）。
+        default = os_adapter._legacy_default_root_install()
+        self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR=default, RUNTIME_ROOT_MODE="1")
+        if os_adapter.is_windows():
+            assert os_adapter.config_dir() == os.path.join(os_adapter.home_dir(), ".grape")
+        else:
+            assert os_adapter.config_dir() == "/etc/grape"
+
+    def test_default_user_dir_keeps_home_grape(self, monkeypatch):
+        # 非 root 形态显式注入（不依赖运行测试的账号：root 跑 pytest 时 ~/grape
+        # 也必须按非 root 默认目录判共享 ~/.grape，不得误判为自定义目录）。
+        monkeypatch.setattr(os_adapter, "_is_root_execution", lambda: False)
+        self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR=os.path.expanduser("~/grape"))
+        assert os_adapter.config_dir() == os.path.join(os.path.expanduser("~"), ".grape")
+
+    def test_root_execution_with_user_default_dir_is_custom(self, monkeypatch):
+        # 跨形态：root + --dir $HOME/grape（带 VERSION）→ 写侧 ROOT_MODE 判
+        # $INSTALL_DIR != /opt/grape → CFG_DIR=<install>/etc；读侧同口径返回
+        # <install>/etc，读写相等（不再跨形态并集判共享）。
+        monkeypatch.setattr(os_adapter, "_is_root_execution", lambda: True)
+        home_grape = os.path.join(os.path.expanduser("~"), "grape")
+        monkeypatch.setattr(os.path, "isfile", lambda p: p.endswith("VERSION"))
+        self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR=home_grape)
+        assert os_adapter.config_dir() == os.path.join(home_grape, "etc")
+
+    def test_non_root_with_root_default_dir_is_custom(self, monkeypatch):
+        # 跨形态：非 root + --dir /opt/grape（带 VERSION）→ 写侧 _DEFAULT_DIR=
+        # $HOME/grape → CFG_DIR=/opt/grape/etc；读侧返回同值，读写相等。
+        if os_adapter.is_windows():
+            return  # Windows 无 root 形态（默认目录恒家目录 grape）
+        monkeypatch.setattr(os_adapter, "_is_root_execution", lambda: False)
+        monkeypatch.setattr(os.path, "isfile", lambda p: p.endswith("VERSION"))
+        self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR="/opt/grape")
+        assert os_adapter.config_dir() == "/opt/grape/etc"
+
+    def test_bare_run_without_version_falls_back_home(self, monkeypatch, tmp_path):
+        # 源码裸跑：安装根（临时目录）无 VERSION → 不进实例口径，回落 ~/.grape
+        bare = tmp_path / "checkout"
+        bare.mkdir()
+        self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR=str(bare))
+        assert os_adapter.config_dir().endswith(os.path.join(os.sep, ".grape"))
+
+    def test_worker_config_dir_override_wins(self, monkeypatch, tmp_path):
+        install = tmp_path / "inst"
+        install.mkdir()
+        (install / "VERSION").write_text("1.0.0")
+        self._reset_env(monkeypatch, RUNTIME_INSTALL_DIR=str(install), GRAPE_WORKER_CONFIG_DIR="/tmp/ov")
+        assert os_adapter.config_dir() == "/tmp/ov"
 
 
 class TestDefaultInstallDir:

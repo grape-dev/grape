@@ -55,6 +55,10 @@ DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS = 15.0
 # 未通过核实的机器可读错误码（写 agent_tasks.errors / 事件 failure_info）。
 DELIVERY_UNVERIFIED_ERROR_CODE = "CODING_DELIVERY_UNVERIFIED"
 
+# 组织派发节点（org-dispatch-cli）的交付物是「子 Issue + dispatch 记录」，不产 PR；
+# Issue #6390 的「A2A 零交付」只针对代码交付型 coding，不能把派发节点判失败。
+DISPATCH_ONLY_SKILLS = frozenset({"org-dispatch-cli"})
+
 # 未交付状态文案前缀（事件 result / result_text 展示用）。
 DELIVERY_NOT_DELIVERED_PREFIX = "Coding 未交付"
 
@@ -213,9 +217,11 @@ def delivery_verify_applies(agent_type: str, skill: str,
     """
     if (agent_type or "").strip().lower() != "coding":
         return False
+    s = (skill or "").strip().lower()
+    if s in DISPATCH_ONLY_SKILLS:
+        return False
     if entered_via_a2a:
         return True
-    s = (skill or "").strip().lower()
     if not s:
         # 显式留痕：skill 缺失时跳过核实（fail-open），避免「静默放行」不可观测。
         log.warning("delivery verify: empty skill for coding task; "

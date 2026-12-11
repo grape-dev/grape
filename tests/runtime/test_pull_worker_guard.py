@@ -57,10 +57,12 @@ def test_pull_worker_does_not_import_cloud_worker_or_agent():
     src = _read(_PULL_WORKER)
     hits = _FORBIDDEN_IMPORT_RE.findall(src)
     assert hits == [], f"pull_worker.py must not import cloud_worker/agent internals: {hits}"
-    # the only engine-module import allowed is the client
+    # the only engine-module imports allowed are the client and the shared
+    # retire helper (neutral: it only touches systemd, never cloud_worker/agent)
     imports = re.findall(r"^\s*(?:from\s+|import\s+)([^\n]+)", src, re.MULTILINE)
     engine_imports = [i for i in imports if "engine" in i]
-    assert all("client" in i or "pull_worker" in i for i in engine_imports), engine_imports
+    assert all("client" in i or "pull_worker" in i or "worker_retire" in i
+               for i in engine_imports), engine_imports
 
 
 def test_pull_worker_imports_runtime_client():

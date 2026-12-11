@@ -3794,6 +3794,14 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 (runtime_id, datetime.now(timezone.utc).isoformat()) + _qbc_param + (task_id,))
             claimed = c.rowcount > 0
             if claimed:
+                # Issue #6445：新执行代次认领 → 清除本进程内的 tool 进度登记。执行计数
+                # 登记在 worker 进程，跨进程/重派的不继承由 checkpoint 的 attempt
+                # 代次比对承担，不依赖本处清理。
+                try:
+                    from src.domains.runtime.engine.checkpoint import clear_tool_progress
+                    clear_tool_progress(task_id)
+                except Exception as _cte:
+                    log.debug(f"claim: clear tool progress skipped for {task_id}: {_cte}")
                 # Issue #3928：半开试探占位（冷却结束后的首次认领）
                 try:
                     from src.domains.runtime.engine import backend_health as _bh_half2
@@ -8386,12 +8394,33 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     _rv_result = None
     _rv_outcome = ""
     _rv_failed = False
+    # Issue #6445 F2：provider 空响应若带 assistant 文本会走 complete（exit!=0 有文本），
+    # 此前不经 failover 直接判死。这里接入与 fail 分支同一恢复决策（回队/续跑），
+    # 预算耗尽才继续判死。放在账号安全（#6026）/ codearts 写拒绝（#5370）/ 交付核实
+    # （#4440）收口之后：同一任务命中这些结构化错误码时，其终态归因优先，恢复决策只在
+    # 无结构化失败证据时才接管。结构化自述复活（_revive_to_success）同样优先。
+    if (exit_code != 0 and not _revive_to_success and task
+            and not _asb_reason and not _dv_failed and not _wd_failed):
+        _pe = "not_backend"
+        try:
+            from src.domains.runtime.engine import backend_failover as _bf_pe
+            _pe = _bf_pe.recover_provider_empty_on_complete(
+                task_id, task, exit_code, task_errors)
+        except Exception as _pe_err:  # noqa: BLE001 - 恢复检查故障退回既有判死链路
+            log.warning(f"complete_task: provider empty recovery check failed "
+                        f"for {task_id}: {_pe_err}")
+        if _pe in ("requeued", "already_requeued"):
+            log.info(f"Task {task_id}: provider empty response on complete path → "
+                     f"{_pe}, skip terminal write (exit={exit_code})")
+            return
     # MR 3545 r7（G-1 fix）：assess_result_validity 对**所有成功收尾**生效——
     # schema 校验 + 空交付判定（zero_delivery/empty_delivery）全覆盖
     # DELIVERY_AGENT_TYPES(coding/issue/qa/sre)，不再整段跳过判定入口。
     # 身份复述校验（编号匹配）按交付事实跳过：非 A2A / 交付核实已通过 / 非应交付
     # 角色时 skip_identity=True，仅 A2A 且交付未核实时执行身份匹配——平衡 #6405
     # 需求与 #4440 / #5370 回归。
+    # 与 #6445 provider 空响应恢复块按 exit_code 互斥：该块只拦失败路径，本块只
+    # 核成功路径（exit_code==0），两者互不吞并。
     from src.domains.runtime.engine.delivery_verify import is_a2a_entered as _rv_is_a2a
     if (task and exit_code == 0 and not _dv_failed and not _wd_failed
             and not _asb_reason):
@@ -10365,11 +10394,14 @@ def _note_capacity_failure(task, error: str = "", error_code: str = "") -> dict:
         return {}
 
 
-def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
+def fail_task(task_id, error, exit_code=-1, error_code: str = "", task_errors=None):
     # MR-2（2026-11-05）：task.finish span（fail 终态，与 complete_task 同款串联）
     # Issue #4767：error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_* 等机器可读失败码）
     # 回填 worker 终态——task_errors 结构化条目 + events.failure_info.error_code；
     # 旧 worker 不传则空串，既有行为完全不变。
+    # Issue #6445：task_errors 为 worker 上报的一手 error 帧。无 assistant 文本的
+    # 失败只有文案，provider 空响应判据（标记+指纹）可能命中不了；帧里的结构化
+    # error_kind 是恢复决策与 failure_info 的权威判据。
     try:
         from src.kernel.otel import start_task_span
         _fin_span, _ = start_task_span(f"task {task_id} finish FAIL", {
@@ -10442,7 +10474,9 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     # requeue 到健康同类型实例；超上限才继续走判死。必须先于通用瞬时重试判定。
     try:
         from src.domains.runtime.engine import backend_failover as _bf
-        _fo = _bf.handle_task_failure(task_id, task, error, exit_code)
+        _fo = _bf.handle_task_failure(
+            task_id, task, error, exit_code,
+            error_kind=_bf.structured_empty_kind(task_errors))
         if _fo in ("requeued", "already_requeued"):
             log.info(f"Task {task_id}: backend unavailable → failover {_fo}, "
                      f"skip fail_task (exit={exit_code})")
@@ -10691,7 +10725,8 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
             _fail_info = failure_info_for_exit(_fail_evidence or None,
                                                _fail_full, exit_code,
-                                               error_class=_fail_error_class)
+                                               error_class=_fail_error_class,
+                                               error_frames=task_errors)
             if error_code and not _archived_hint:
                 _fail_info["error_code"] = str(error_code)[:120]
             if _archived_hint:

@@ -63,13 +63,14 @@ DEVICE=""
 INSTALL_DIR=""
 ROOT_MODE=0
 SERVICE_NAME_ARG="${SERVICE_NAME:-}"
+_DIR_ARG_EXPLICIT=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --token)   TOKEN="$2"; shift 2 ;;
     --server)  SERVER="$2"; shift 2 ;;
     --device)  DEVICE="$2"; shift 2 ;;
-    --dir)     INSTALL_DIR="$2"; shift 2 ;;
+    --dir)     INSTALL_DIR="$2"; _DIR_ARG_EXPLICIT=1; shift 2 ;;
     --service-name) SERVICE_NAME_ARG="$2"; shift 2 ;;
     --root)    ROOT_MODE=1; shift ;;
     # [spec §4.2] --type/--platform 已删除（whoami 派生）——显式报错引导而非
@@ -235,11 +236,37 @@ VENV="$INSTALL_DIR/.venv"
 if [ "$CRED_TYPE" = "sandbox" ]; then
   CFG_DIR="$INSTALL_DIR/etc"
 else
-  if [ "$ROOT_MODE" = "1" ]; then
-    CFG_DIR="/etc/grape"
-  else
-    CFG_DIR="$HOME/.grape"
+  # 普通 worker：默认目录沿用共享配置路径（/etc/grape / ~/.grape，存量零迁移）；
+  # 显式 --dir 的自定义目录实例改配置随目录（$INSTALL_DIR/etc）——同机多实例互不共享
+  # runtime.env/worker.version/model_gate_failures。显式 --dir 等于默认目录时仍走共享
+  # 路径（判据同侧），安装日志明示。比较用规范化绝对路径（realpath 化尾斜杠/相对
+  # 路径/符号链接），与读侧 os_adapter 的 normpath 口径对齐——`--dir /opt/grape/.`
+  # 或相对 --dir 不得因字面量差异被写侧判自定义、读侧判默认。
+  _norm_dir() { realpath -m -- "$1" 2>/dev/null || printf '%s' "$1"; }
+  _DEFAULT_DIR="/opt/grape"
+  [ "$ROOT_MODE" != "1" ] && _DEFAULT_DIR="$HOME/grape"
+  if [ "$(_norm_dir "$INSTALL_DIR")" != "$(_norm_dir "$_DEFAULT_DIR")" ]; then
+    CFG_DIR="$INSTALL_DIR/etc"
+    log "Config dir: $CFG_DIR (custom install dir, instance-private)"
+  elif [ "$_DIR_ARG_EXPLICIT" = "1" ]; then
+    log "Config dir stays shared ($_DEFAULT_DIR mode) although --dir was passed explicitly"
   fi
+  if [ -z "${CFG_DIR:-}" ]; then
+    if [ "$ROOT_MODE" = "1" ]; then
+      CFG_DIR="/etc/grape"
+    else
+      CFG_DIR="$HOME/.grape"
+    fi
+  fi
+fi
+# 写侧把生效配置目录落成事实（GRAPE_WORKER_CONFIG_DIR，专有键：仓内
+# GRAPE_CONFIG_DIR 已有 CLI 契约缓存 / devbox configs 根 / 仓库根三种既有
+# 语义消费者，同名键会被误读——读写单一事实源不得复用），worker 读侧
+# （os_adapter/start-worker）只消费不推导。仅自定义目录实例导出：默认目录
+# 安装沿用共享路径，不导出（不污染既有 GRAPE_CONFIG_DIR 消费者的解析）。
+CFG_DIR_FACT="${CFG_DIR}"
+if [ "$CFG_DIR" = "$INSTALL_DIR/etc" ]; then
+  export GRAPE_WORKER_CONFIG_DIR="$CFG_DIR_FACT"
 fi
 START_SCRIPT="$INSTALL_DIR/start-worker.sh"
 ENV_FILE="$CFG_DIR/runtime.env"
@@ -522,6 +549,12 @@ if [ -d "$INSTALL_DIR/src" ]; then
 fi
 log "Extracting worker package to $INSTALL_DIR"
 tar -xzf "$TMP_PKG" -C "$INSTALL_DIR" --strip-components=1 || fail "Failed to extract worker package"
+# [配置目录实例化] 读侧（os_adapter.config_dir）以「安装根带 VERSION」作实例口径
+# 判据之一：包缺 VERSION（手工拼树/异常包）时读侧会回落共享路径，与写侧
+# $INSTALL_DIR/etc 分叉——显式告警让分叉可见，不静默。
+if [ "$CFG_DIR" = "$INSTALL_DIR/etc" ] && [ ! -f "$INSTALL_DIR/VERSION" ]; then
+  log "Warning: $INSTALL_DIR has no VERSION after extraction; worker-side config_dir falls back to the shared path until VERSION is laid down"
+fi
 
 # ===== 3.1 清理遗留顶层模块目录（与 Windows install-worker.ps1 同口径）=====
 # arch 分支把 src/runtime|agent|user|auth|observability 等顶层模块迁到
@@ -1060,8 +1093,42 @@ fi
 #   llm-pi-ai: no credential for provider route "opengw"
 umask 077
 _PRESERVED_KEYS=""
+# 受管键清单（受管块整段重写；未带入键告警用全表）。
+_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR)='
+# [配置目录实例化 · 用户裁定 2026-12-10] 不做共享→实例的迁移（错误配置也会被
+# 带过来）；保证的是「重写不丢键」：非受管键由下方 _PRESERVED_KEYS 从实例
+# ENV_FILE 保留（实例文件在=升级/重装场景，键在文件里），全新首装（实例文件
+# 不存在）本就无键可保，直接写新文件。
+# 配套告警：自定义 --dir 实例首落 <install>/etc 时，若旧共享 runtime.env 里
+# 还有非受管键（OPENGW_API_KEY / HERMES_CUSTOM_* 等运维手写项），它们不会被
+# 自动带入——安装日志显式列出未带入键名，运维确认后手工并入（显式不静默）。
+if [ "$CFG_DIR" = "$INSTALL_DIR/etc" ] && [ ! -f "$ENV_FILE" ]; then
+  if [ "$ROOT_MODE" = "1" ]; then _OLD_ENV="/etc/grape/runtime.env"; else _OLD_ENV="$HOME/.grape/runtime.env"; fi
+  if [ -f "$_OLD_ENV" ]; then
+    _NOT_CARRIED=$(grep -vE "$_MANAGED_KEYS_RE" "$_OLD_ENV" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | grep -oE '^[A-Za-z_][A-Za-z0-9_]*' | sort -u | tr '\n' ' ' || true)
+    if [ -n "$_NOT_CARRIED" ]; then
+      log "WARN: shared runtime.env ($_OLD_ENV) has non-managed keys NOT carried into the instance config: $_NOT_CARRIED-- copy them manually into $ENV_FILE if still needed (first switch does not migrate, per user ruling 2026-12-10)"
+    fi
+  fi
+fi
+# root 放行键的旧值快照（受管块截断重写前取——放行块 grep 新文件恒不命中，
+# 会无条件写 =1 翻转运维手写的 0；有旧值则原样重写，无值才默认放行）。
+# 非 root 形态同样取（F2：非 root 不重写该键，快照用于下方「未重写自管键保留」）。
+_PREV_ALLOW_ROOT=""
 if [ -f "$ENV_FILE" ]; then
-  _PRESERVED_KEYS=$(grep -vE '^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID)=' "$ENV_FILE" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' || true)
+  _PREV_ALLOW_ROOT="$(grep -m1 '^GRAPE_ALLOW_ROOT_ENGINE=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+fi
+# 平台下架开关旧值快照（F2：非 sandbox 安装不重写该键，旧值显式补回防静默丢失；
+# sandbox 形态的平台自证清空覆盖它）。
+_PREV_DISABLED_PLATFORMS=""
+if [ -f "$ENV_FILE" ]; then
+  _PREV_DISABLED_PLATFORMS="$(grep -m1 '^GRAPESANDBOX_DISABLED_PLATFORMS=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+fi
+if [ -f "$ENV_FILE" ]; then
+  # 受管键=脚本重写的键 + 脚本自管键（GRAPESANDBOX_DISABLED_PLATFORMS 的平台
+  # 自证清空、GRAPE_ALLOW_ROOT_ENGINE 的 root 放行、配置目录事实键）——自管键
+  # 不得从旧文件保留（1118 行清空会被旧值反向覆盖），见下方受管块重写。
+    _PRESERVED_KEYS=$(grep -vE "$_MANAGED_KEYS_RE" "$ENV_FILE" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' || true)
 fi
 if [ "$CRED_TYPE" = "sandbox" ]; then
   # [沙箱迁移] 沙箱 worker：cloud_worker 配置（rta_ token 直用 Bearer 鉴权；
@@ -1094,6 +1161,28 @@ RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 EOF
 fi
+# 配置目录事实键随受管块写入（worker 读侧消费；保留行过滤表已排除该键）。
+# 仅自定义目录实例写：默认目录安装不落键（读侧回落共享路径，且不得污染
+# 既有 GRAPE_CONFIG_DIR 消费者）。
+if [ "$CFG_DIR" = "$INSTALL_DIR/etc" ]; then
+  printf 'GRAPE_WORKER_CONFIG_DIR=%s\n' "$CFG_DIR_FACT" >> "$ENV_FILE"
+fi
+# [F2 中改 2026-12-10] 本形态不重写的自管键从旧文件保留（受管 heredoc 截断重写
+# 会把整文件换掉，两个自管键不在保留行过滤表内，若不显式补回会静默丢键）：
+# ① 非 root 安装不重写 GRAPE_ALLOW_ROOT_ENGINE（运维手写的 0/1 原样保留；
+#    root 形态由下方放行块按快照回写）；
+# ② 非 sandbox 安装不重写 GRAPESANDBOX_DISABLED_PLATFORMS（环境级下架配置保留；
+#    sandbox 形态由上方平台自证清空覆盖）。
+if [ "$ROOT_MODE" != "1" ] && [ -n "${_PREV_ALLOW_ROOT:-}" ]; then
+  printf 'GRAPE_ALLOW_ROOT_ENGINE=%s\n' "$_PREV_ALLOW_ROOT" >> "$ENV_FILE"
+fi
+# R1（第 10 轮）：sandbox + SANDBOX_KEEP_DISABLED_PLATFORMS=1 逃生门形态下沙箱块
+# 不写该键（保留环境级下架语义），旧值同样必须补回——否则受管表剔除 + 沙箱块不写
+# + 补回块按 sandbox 跳过三路皆空，环境级下架清单静默消失、语义反转。
+if [ -n "${_PREV_DISABLED_PLATFORMS:-}" ] && \
+   { [ "$CRED_TYPE" != "sandbox" ] || [ "${SANDBOX_KEEP_DISABLED_PLATFORMS:-0}" = "1" ]; }; then
+  printf 'GRAPESANDBOX_DISABLED_PLATFORMS=%s\n' "$_PREV_DISABLED_PLATFORMS" >> "$ENV_FILE"
+fi
 # Issue #4526（A 档）：安装期模型校验逃生门模板（注释示例，默认不启用）。
 # 启用后 engine_model --check 会显式打印「模型检查已跳过（人工指定）」，绝不静默通过；
 # 该键写进 ENV_FILE 后安装脚本也会读取（见 §5.9 hermes_model_gate 前的抬升逻辑）。
@@ -1109,7 +1198,9 @@ fi
 # EnvironmentFile= / start-worker.sh 的 set -a; . ENV_FILE），写在这里跟着环境文件
 # 走，回滚也带不走。已存在该键则不动（尊重运维手写的 0/1）。
 if [ "$ROOT_MODE" = "1" ]; then
-  if ! grep -q '^GRAPE_ALLOW_ROOT_ENGINE=' "$ENV_FILE" 2>/dev/null; then
+  if [ -n "$_PREV_ALLOW_ROOT" ]; then
+    printf 'GRAPE_ALLOW_ROOT_ENGINE=%s\n' "$_PREV_ALLOW_ROOT" >> "$ENV_FILE"
+  else
     printf 'GRAPE_ALLOW_ROOT_ENGINE=1\n' >> "$ENV_FILE"
   fi
 fi
@@ -1504,6 +1595,13 @@ if [ "$ROOT_MODE" = "1" ] && _has_systemd; then
     _RESTART_POLICY="on-failure"
     _START_LIMIT_BURST="5"
   fi
+  # 配置目录事实键仅自定义目录实例注入。空 Environment= 指令会把此前全部
+  # Environment 赋值清空（systemd 语义：Environment= 重置）——默认目录不输出
+  # 该指令（变量为空串 → 模板行渲染成空行，systemd 忽略空行）。
+  _UNIT_FACT_ENV=""
+  if [ "$CFG_DIR" = "$INSTALL_DIR/etc" ]; then
+    _UNIT_FACT_ENV="Environment=GRAPE_WORKER_CONFIG_DIR=$CFG_DIR_FACT"
+  fi
   cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=Grape RuntimeAgent (edge, $DEVICE)
@@ -1531,6 +1629,7 @@ Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:/usr/local/sbin:/usr/lo
 # UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。
 UnsetEnvironment=PYTHONHOME PYTHONPATH
 EnvironmentFile=$ENV_FILE
+${_UNIT_FACT_ENV}
 
 [Install]
 WantedBy=multi-user.target
@@ -1627,6 +1726,10 @@ else
     # 容器内 root 也需要 start-worker.sh，路径用 INSTALL_DIR 而非 /opt/grape 硬编码
     START_SCRIPT="$INSTALL_DIR/start-worker.sh"
   fi
+  _FACT_EXPORT_LINE=""
+  if [ "$CFG_DIR" = "$INSTALL_DIR/etc" ]; then
+    _FACT_EXPORT_LINE="export GRAPE_WORKER_CONFIG_DIR=\"$CFG_DIR_FACT\""
+  fi
   cat > "$START_SCRIPT" <<EOF
 #!/usr/bin/env bash
 # Grape Worker 启动脚本（由 install-worker.sh 生成，支持崩溃自动重启）
@@ -1673,6 +1776,9 @@ export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOM
 # 容器/无 systemd 的 root 回退路径同样会撞 agent.py 的 root 引擎守卫（exit 78）：
 # 按 euid 放行；非 root 安装不受影响（守卫只在 root 下生效）。
 if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
+# 配置目录事实键：start-worker.sh 路径同样注入（读侧只消费不推导；仅自定义
+# 目录实例——模板脚本本就位于安装目录内，读侧脚本位置派生口径同效，双保险）。
+${_FACT_EXPORT_LINE}
 set -a; . "$ENV_FILE"; set +a
 # Issue #5370：每次启动自愈 codearts 安装器 wrapper 的 KERNEL_DATA_DIR 行
 # （codearts 重装/镜像重建会覆盖为无条件 export）。单一实现：

@@ -673,6 +673,20 @@ class TestA2AEnteredZeroDelivery:
         assert r["code"] == "zero_delivery"
         assert r["next_step"], "零交付必须携带可操作下一步"
 
+    def test_unit_dispatch_skill_skips_zero_delivery(self, _vcs):
+        """组织派发节点（org-dispatch-cli）交付物是子 Issue/派发记录，不要求 PR。"""
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        r = verify_coding_delivery(REPO, "#5", "coding", "org-dispatch-cli",
+                                   entered_via_a2a=True)
+        assert r["applies"] is False and r["delivered"] is True, r
+
+    def test_worker_a2a_dispatch_skill_completes_without_pr(self, _vcs, _worker_hooks):
+        """A2A 派发节点无 PR 也应按成功收尾（#6390 零交付不适用于 org-dispatch-cli）。"""
+        _vcs(REPO, prs=[])
+        _complete(skill="org-dispatch-cli", issue_id="#5", event_type="a2a_event")
+        assert _task_row()[0] == "completed" and _task_row()[1] == 0
+        assert _worker_hooks["advances"]
+
     def test_unit_a2a_delivered_with_pr_keeps_success(self, _vcs):
         _vcs(REPO, prs=[_pr(301, "fixes #6390")])
         r = self._verify(entered_via_a2a=True)

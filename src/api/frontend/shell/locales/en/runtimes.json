@@ -383,7 +383,6 @@
     "llm_src_user": "user settings (personal sandbox)",
     "llm_not_ready": " — ⚠ not configured, tasks will fail",
     "go_config": "Configure now",
-    "llm_missing_short": "No LLM credential configured yet — engines in this sandbox cannot run tasks",
     "auto_install_btn": "One-click install",
     "manual_install_hint": "No install host available right now; generate the credential and install manually",
     "install_queued": "Queued: install host {host} claimed the task, installing…",

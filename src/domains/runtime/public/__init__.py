@@ -767,6 +767,50 @@ def issue_brief(repo_key: str, issue_number) -> dict[str, Any] | None:
     }
 
 
+def issue_brief_many(repo_key: str, issue_numbers) -> dict[int, dict[str, Any]]:
+    """批量版 ``issue_brief``：一次查询返回 ``{issue_number: brief}``。
+
+    组织下派收口每轮要读一批子 Issue 的状态；逐条读在目标数增长时把跨域往返
+    拉成线性。缺失的编号不出现在结果里，调用方按空 dict 处理。
+    """
+    nums: list[int] = []
+    for n in issue_numbers or ():
+        num = native_issue_number(n)
+        if num:
+            nums.append(int(num))
+    if not nums:
+        return {}
+    nums = sorted(set(nums))
+    placeholders = ",".join("?" for _ in nums)
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, repo_key, issue_number, title, task_description, status, stage, "
+            "scene_id, parent_issue_number, vcs_exists, vcs_checked_at FROM issue "
+            f"WHERE repo_key=? AND issue_number IN ({placeholders}) ORDER BY id",
+            (repo_key, *nums),
+        )
+        rows = c.fetchall()
+    out: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        num = int(native_issue_number(row[2]) or 0)
+        if not num:
+            continue
+        out[num] = {
+            "id": int(row[0] or 0),
+            "repo_key": str(row[1] or ""),
+            "issue_number": num,
+            "title": str(row[3] or ""),
+            "task_description": str(row[4] or ""),
+            "status": str(row[5] or ""),
+            "stage": str(row[6] or ""),
+            "scene_id": str(row[7] or ""),
+            "parent_issue_number": native_issue_number(row[8]),
+            "vcs_exists": bool(row[9]) if row[9] is not None else True,
+            "vcs_checked_at": str(row[10] or ""),
+        }
+    return out
+
+
 def recent_issues(repo_key: str, limit: int = 100) -> list[dict[str, Any]]:
     """某仓库最近 Issue（跨域只读口，供组织上下文渲染）。"""
     limit = max(1, min(int(limit or 100), 500))
@@ -833,6 +877,46 @@ def latest_task_status(repo_key: str, issue_id: str) -> str:
         )
         row = c.fetchone()
     return str(row[0] or "") if row else ""
+
+
+def has_completed_task(repo_key: str, issue_id: str, agent_type: str) -> bool:
+    """某 Issue 是否已有指定 agent_type 的 completed 任务（收口证据，不看最新）。"""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT 1 FROM agent_tasks WHERE repo_key=? AND issue_id=? "
+            "AND agent_type=? AND status='completed' LIMIT 1",
+            (repo_key, str(issue_id), str(agent_type)),
+        )
+        return c.fetchone() is not None
+
+
+def latest_task_result(repo_key: str, issue_id: str) -> str:
+    """某 Issue 最新 agent_task 的 result_text（只读，用于 PR 证据兜底）。"""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT result_text FROM agent_tasks WHERE repo_key=? AND issue_id=? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (repo_key, str(issue_id)),
+        )
+        row = c.fetchone()
+    return str(row[0] or "") if row else ""
+
+
+def latest_task_meta(repo_key: str, issue_id: str) -> dict[str, Any]:
+    """某 Issue 最新 agent_task 的状态/类型/事件序号/完成时间；无任务返回空 dict。"""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT status, agent_type, event_seq, completed_at, created_at "
+            "FROM agent_tasks WHERE repo_key=? AND issue_id=? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (repo_key, str(issue_id)),
+        )
+        row = c.fetchone()
+    if not row:
+        return {}
+    return {"status": str(row[0] or ""), "agent_type": str(row[1] or ""),
+            "event_seq": int(row[2] or 0), "completed_at": str(row[3] or ""),
+            "created_at": str(row[4] or "")}
 
 
 def latest_event_brief(repo_key: str, issue_id: str) -> dict[str, Any] | None:
@@ -8238,42 +8322,6 @@ def serial_pr_block_metrics(scan_limit: int | None = None) -> dict | None:
         serial_pr_release_on_timeout(), waiting_issues=waiting)
 
 
-def serial_pr_creation_allowed(repo_key: str, issue_number: str = "") -> dict:
-    """coding 侧建 PR 放行闸门（Issue #6274 问题 3）。
-
-    默认（超时解除串行关闭）：同仓库存在超过阈值的在途 PR，且不是当前 issue 自己的 PR
-    → 阻塞后序 issue 建 PR（返回 ``allowed=False`` + 阻塞明细，含 issue 号/原因/时长）。
-    开启 ``GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT`` → 恒放行（超时解除串行，后序 issue 可先建 PR）。
-    查询失败 fail-open（``allowed=True`` / ``reason=query_failed``），不误伤建 PR。
-    """
-    from src.domains.runtime.engine.serial_pr_guard import (
-        REASON_PR_PENDING_REVIEW, _normalize_issue)
-    rk = str(repo_key or "").strip()
-    if serial_pr_release_allowed():
-        return {"allowed": True, "reason": "release_on_timeout", "blocked": []}
-    metrics = serial_pr_block_metrics()
-    if metrics is None:
-        return {"allowed": True, "reason": "query_failed", "blocked": []}
-    m = metrics.get(rk) or {}
-    items = m.get("blocked_items") or []
-    cur = _normalize_issue(issue_number)
-    # 只按「前序 PR 待 review 超过阈值」放行判定；`issue_no_pr` 等待态只用于告警，
-    # 不参与建 PR 闸门（否则多个后序 issue 会互相以等待态阻塞成死锁）。
-    blockers = [it for it in items
-                if it.get("reason") == REASON_PR_PENDING_REVIEW
-                and (not cur or _normalize_issue(it.get("issue_id")) != cur)]
-    if blockers:
-        return {
-            "allowed": False,
-            "reason": "serial_pr_blocked",
-            "blocked": blockers,
-            "blocked_count": int(m.get("serial_pr_blocked") or 0),
-            "oldest_pr": m.get("oldest_pr") or 0,
-            "max_age_hours": m.get("max_age_hours") or 0.0,
-        }
-    return {"allowed": True, "reason": "no_block", "blocked": []}
-
-
 def runtime_with_credential(runtime_id) -> tuple | None:
     """引擎行 + 其凭据的 (credential_id, credential_scope, credential_owner_id)。"""
     with _any_cursor() as c:
@@ -10432,3 +10480,62 @@ def dispatch_observability_notification(*args, **kwargs):
     )
 
     return _impl(*args, **kwargs)
+
+def machine_health_capacity_reader(specs: list) -> dict:
+    """provider 容量批量读取（判定入口的 ``provider_capacity_reader`` 实现）。
+
+    Issue #6501 F1 整改 + A8-1 归位：engine 模块（``dispatch_decision``）不持
+    任何 mgmt 读，容量事实由本函数（runtime 域 public 入口）供给，经
+    ``provider_capacity_reader`` 注入判定入口；消费方为 mgmt/event 进程路由与
+    runtime 进程 machine-health 路由（加载方进程须配置 ``GRAPE_DSN_MGMT``，
+    否则容量维度 fail-open 静默缺省）。
+
+    ``specs``：``[(rid, runtime_type, runtime_info)]``；返回 ``{rid: cap | None}``，
+    ``cap = {"active", "max_sandboxes", "provider_uid"}``（仅阻断条目）。
+
+    容量口径与认领链同源：``sandbox_provider_capacity_snapshot``（本模块；mgmt 域
+    配置行一次性批量 + 台账活性/在途占位计数）；provider_uid 经
+    ``src.domains.mgmt.public.sandbox_provider_uid``（mgmt 进程内为本地读，
+    终身稳定键跨进程 payload 统一键）。配置缺行/未启用 → 条目缺省 →
+    fail-open（与认领闸同口径，不把「没配置」当「恒满」）。
+    """
+    out = {int(rid): None for rid, _, _ in (specs or [])}
+    try:
+        from src.domains.runtime.engine.sandbox_capacity import provider_id_of
+    except Exception as _ie:  # noqa: BLE001 - 读入口缺失按无容量处理
+        log.warning(f"machine-health: capacity reader import failed: {_ie}")
+        return out
+    _pid_by_rid: dict[int, str] = {}
+    for rid, rtype, rinfo in (specs or []):
+        if str(rtype or "").strip().lower() != "cloud":
+            continue
+        pid = provider_id_of(rinfo)
+        if pid:
+            _pid_by_rid[int(rid)] = str(pid)
+    if not _pid_by_rid:
+        return out
+    try:
+        _pids = sorted(set(_pid_by_rid.values()))
+        snap = {str(r.get("provider_id")): r
+                for r in sandbox_provider_capacity_snapshot(_pids)}
+    except Exception as _e:  # noqa: BLE001 - 快照不可读 fail-open
+        log.warning(f"machine-health: provider capacity snapshot failed: {_e}")
+        return out
+    _uid: dict[str, str] = {}
+    try:
+        from src.domains.mgmt.public import sandbox_provider_uid
+        for pid in _pids:
+            if snap.get(pid, {}).get("at_capacity"):
+                _uid[pid] = sandbox_provider_uid(pid)
+    except Exception as _ue:  # noqa: BLE001 - uid 解析失败不阻断容量判定
+        log.warning(f"machine-health: provider uid lookup failed: {_ue}")
+    for rid, pid in _pid_by_rid.items():
+        row = snap.get(pid)
+        if not row or not row.get("at_capacity"):
+            continue
+        out[rid] = {
+            "active": int(row.get("active") or 0),
+            "max_sandboxes": int(row.get("max") or 0),
+            "provider_uid": str(_uid.get(pid) or ""),
+        }
+    return out

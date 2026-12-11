@@ -126,7 +126,7 @@ PR body / commit message 里的 `fixes #N`、`tests pass`、`small fix` 都是 c
 ### 证据优先
 所有发现必须绑定证据，区分**已观察（observed）** 与 **未观察（unobserved）**：
 - 未观察行为**显式标注**，不得用推断补齐、不得虚构证据。
-- **没有证据就不评分**。证据不足的维度标注 `unobserved` 并说明原因；工作区无目标仓库 worktree（只剩注入目录 / 会话 git 只读）时先按 `references/worktree-absent-fallback.md` 物化 PR head 后复跑门禁，复跑不了即标 `unobserved`，不得判通过或跳过。
+- **没有证据就不评分**。证据不足的维度标注 `unobserved` 并说明原因；工作区无目标仓库 worktree（只剩注入目录 / 会话 git 只读）时先按 `references/worktree-absent-fallback.md` 物化 PR head 做静态取证；仓库门禁不由本技能复跑（全量套件跑不完命令窗口，超时会被当成失败），门禁结论只取 CI 检查，取不到即标 `unobserved(ci-unavailable)`，不得判通过或跳过。
 
 ### Consult freely, decide carefully
 可以自主拉取上下文做评估/review，但 merge/close/roadmap 等硬决策需人工确认。

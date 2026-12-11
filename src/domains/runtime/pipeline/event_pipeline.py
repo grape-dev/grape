@@ -1819,11 +1819,6 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
         issue_id = evt.get("issue_id", "") or evt.get("payload", {}).get("issue_number", "") or ""
 
     # 构建 prompt（重派复用）
-    # Issue #5276：失败快照 prompt 落库后会被 direct_executor 的复派路径直接复用
-    # （`_reused_prompt` 命中即跳过重建），故必须在构建前同样按 repo_key 探测真实
-    # QA 门禁脚本，与 `_enqueue_pipeline_task` / direct_executor 重建路径同序，
-    # 否则重派/接管会绕过存在性校验、以 fallback 的错误脚本下发。
-    _inject_qa_gate_script_probe(evt, repo_key, agent_type)
     prompt = ""
     try:
         from src.kernel.prompt_builder import build_devops_agent_prompt
@@ -3037,31 +3032,9 @@ def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
         env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
 
 
-def _inject_qa_gate_script_probe(evt: dict, repo_key: str, agent_type: str) -> None:
-    """派发前按 repo_key 探测 QA 门禁脚本存在性（Issue #5276）。
-
-    仅对 qa 复核 PR 任务生效（与 prompt_builder 的被审 PR head 锚点/``_INSPECTOR_AGENTS``
-    对齐）：探测目标 ref（优先被审 PR head sha，缺失回退默认分支）上实际存在的
-    ``scripts/check-all.sh`` / ``scripts/run-checks.sh``，结果写入
-    ``evt["_qa_gate_scripts_existing"]`` 供 prompt 解析真实门禁命令。探测失败
-    降级为空清单，prompt 侧回退到已知真实脚本并附可探测说明，绝不阻断派发。
-    """
-    if agent_type != "qa" or not repo_key:
-        return
-    if "_qa_gate_scripts_existing" in evt:
-        return
-    from src.kernel.prompt_builder import _pr_number_from_event
-    if not _pr_number_from_event(evt):
-        return
-    try:
-        from src.domains.runtime.vcs.repo_scripts import probe_qa_gate_scripts
-        _ref = resolve_pr_head_sha(evt) or ""
-        evt["_qa_gate_scripts_existing"] = probe_qa_gate_scripts(repo_key, ref=_ref)
-    except Exception as e:  # noqa: BLE001 - 探测失败降级，不阻断派发
-        log.warning(f"QA gate script probe failed (repo={repo_key}): {e}")
-# Issue #5317：QA 任务模板复跑门禁统一入口为 `scripts/check-all.sh`；该脚本按
-# `GRAPE_PYTHON` → 部署 venv → 仓内 `.venv` → `$HOME/grape/.venv` → `python3`
-# 挑选可 `import fastapi` 的解释器。部署默认 python3 为 3.9，缺依赖时会把环境问题
+# Issue #5317：QA 任务执行的仓库脚本（如 `scripts/check-all.sh`）按 `GRAPE_PYTHON`
+# → 部署 venv → 仓内 `.venv` → `$HOME/grape/.venv` → `python3` 挑选可
+# `import fastapi` 的解释器。部署默认 python3 为 3.9，缺依赖时会把环境问题
 # 误判成代码回归，故派发 qa 任务时显式注入部署 venv 解释器路径。
 DEFAULT_TASK_PYTHON = "/opt/grape/.venv/bin/python"
 
@@ -3078,7 +3051,7 @@ def _resolve_task_python() -> str:
 def _inject_task_python_env(env_extra: dict, agent_type: str = "") -> None:
     """向 qa 任务 env 注入 GRAPE_PYTHON（Issue #5317，不覆盖显式值）。
 
-    仅 qa 任务需要按模板复跑门禁，避免影响其它 agent 的 env 契约；调用方已注入
+    仅 qa 任务需要解释器口径（静态取证脚本 / CI 复算用），避免影响其它 agent 的 env 契约；调用方已注入
     GRAPE_PYTHON（场景 custom_fields / 事件 _env_extra）时保持原值。
     """
     if str(agent_type or "").strip().lower() != "qa":
@@ -8315,8 +8288,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
 
 
     # 4) 构建 prompt（含技能占位符化，见 skill-delivery-remote.md）
-    # Issue #5276：QA 门禁命令按 repo_key 探测真实脚本后再拼 prompt（存在性校验）。
-    _inject_qa_gate_script_probe(evt, repo_key, agent_type)
     try:
         evt["repo_key"] = repo_key
         evt["issue_id"] = issue_id

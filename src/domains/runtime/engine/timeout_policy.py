@@ -627,18 +627,30 @@ def git_diff_stat_cached(cwd: Optional[str], ttl: float = _DIFF_TTL_SECONDS) -> 
 
 def build_progress_snapshot(cwd: Optional[str], last_text: str = "",
                             step_count: int = 0, tool_count: int = 0,
+                            attempt: int = 0,
                             # 1200 数值来源（载荷上界）：last_step 只服务续跑展示与
                             # 无进展诊断，1200 字符 ≈ 30 行 × 40 列的终端可视窗口；
                             # 与 diff-stat 的 2000 字符同族（timeout_policy.py
                             # _refresh_git_diff），共同上限 ≪ 事件载荷预算
                             # （event_store.py A2A context cap 500/400 同源思路）。
                             max_text: int = 1200) -> Dict[str, Any]:
+    """构建可续跑工作快照：worktree diff stat + todo 摘要 + 最后完成步骤。
+
+    全部 best-effort：git 不存在/非仓库/超时 → diff 字段留空，不影响主链路。
+    ``attempt`` 落进快照标明计数的执行代次：续跑读取据此区分「本轮已完成」与
+    「上一轮留下的计数」，回队后的新 attempt 不被旧计数回填。
+    """
+    try:
+        _attempt = max(0, int(attempt or 0))
+    except (TypeError, ValueError):
+        _attempt = 0
     snap: Dict[str, Any] = {
         "worktree_diff_stat": "",
         "todo": [],
         "last_step": "",
         "step_count": int(step_count or 0),
         "tool_count": int(tool_count or 0),
+        "attempt": _attempt,
         "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     if cwd:

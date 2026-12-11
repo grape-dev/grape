@@ -431,7 +431,6 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # pipeline 侧 helper 在此函数级延迟 import（模块级会成环）。
     from src.domains.runtime.pipeline.event_pipeline import (
         _fail_event, _inject_bot_agent_env, _inject_issue_pr_env, _inject_linked_repo_tokens,
-        _inject_qa_gate_script_probe,
         _inject_scene_env, _inject_task_python_env, _issue_num_from, _post_all_subtasks_done,
         _post_result_to_issue, _post_result_to_pr, _post_subtask_completion_to_parent,
         _read_scene_linked_repos, _redispatch_vod_after_recommend, _submit_direct_linked_prs,
@@ -564,8 +563,6 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             prompt = _reused_prompt
             log.info(f"Exec agent: reuse enqueued task prompt ({len(prompt)} chars, task={task_id}), skip rebuild")
         else:
-            # Issue #5276：重建 prompt 前按 repo_key 探测真实 QA 门禁脚本。
-            _inject_qa_gate_script_probe(evt, repo_key, agent_type)
             # Issue #5999：soul-only 任务不把 agent_type 当技能名，也不产出 Skill 段。
             _soul_text = str(evt.get("_soul") or "").strip()
             _soul_name = str(evt.get("_soul_name") or "").strip()

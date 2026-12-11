@@ -203,6 +203,12 @@ _install_issue_card_metrics(registry)
 from src.kernel.handoff_metrics import install as _install_handoff_metrics
 
 _install_handoff_metrics(registry)
+# Issue #6445：provider 空响应观测指标（grape_provider_empty_response_total{engine,outcome}）。
+# 此前只有进程内计数器 + ERROR 日志，/metrics 上看不到该失败类别；收集器定义在 kernel，
+# 这里注册进本模块 registry，/metrics 才能带出。
+from src.kernel.provider_empty_metrics import install as _install_provider_empty_metrics
+
+_install_provider_empty_metrics(registry)
 # Issue #3906：webhook 投递/拒绝指标（grape_webhook_deliveries_total{provider} /
 # grape_webhook_rejected_total{provider,reason}）。此前「某仓 42% 投递被 403」只存在于日志，
 # 没有分母就没有比率，告警无从下手；收集器定义在 kernel，这里注册进本模块 registry。

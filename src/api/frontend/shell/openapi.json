@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.1rc1",
+    "version": "2.3.1b1",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -16196,69 +16196,6 @@
         "x-token-scope": "user_only"
       }
     },
-    "/api/skills/by-id/{skill_id}/copy-to-repo": {
-      "post": {
-        "tags": [
-          "skills"
-        ],
-        "summary": "Copy a personal skill to a repo skill",
-        "description": "Issue #6499: one-click repair for a repo scene referencing a user-scope skill. Copies a personal skill into the target repo as a repo-scope skill (the source personal skill is kept). Idempotent: returns the existing repo skill when one with the same name already exists.",
-        "operationId": "skills_copy_to_repo",
-        "parameters": [
-          {
-            "name": "skill_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Skill Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CopySkillToRepoRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
     "/api/skills/by-id/{skill_id}/content": {
       "put": {
         "tags": [
@@ -18620,94 +18557,6 @@
         "x-token-scope": "dual"
       }
     },
-    "/api/scenes/skill-scope-repair": {
-      "post": {
-        "tags": [
-          "scenes"
-        ],
-        "summary": "Batch repair scene skill scope conflicts",
-        "description": "Issue #6499: repairs active repo scenes whose nodes reference a user-scope skill by copying the personal skill to the repo (mode=copy) or clearing the mismatched reference (mode=unbind). dry_run=1 returns the planned actions without writing. Requires repo membership.",
-        "operationId": "scenes_skill_scope_repair",
-        "parameters": [
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "mode",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "unbind | copy",
-              "default": "unbind",
-              "title": "Mode"
-            },
-            "description": "unbind | copy"
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 1000,
-              "minimum": 1,
-              "default": 200,
-              "title": "Limit"
-            }
-          },
-          {
-            "name": "dry_run",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false,
-              "title": "Dry Run"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
     "/api/scenes/{scene_id}/custom-env/detect": {
       "post": {
         "tags": [
@@ -20681,82 +20530,6 @@
           },
           "500": {
             "description": "Workspace cleanup failed"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/issues/{issue_id}/workspace/rebuild": {
-      "post": {
-        "tags": [
-          "issues"
-        ],
-        "summary": "Rebuild issue workspace (idempotent)",
-        "description": "Issue #6472: rebuilds an issue's workdir after accidental deletion. Recreates the worktree (including the session gitdir credential) from the shared baseline, restores platform-materialized assets from the latest snapshot, and re-arms the execution lease when a task_id is supplied. Returns success when the workdir already exists (idempotent). Requires repository access; API keys are re-checked against managed repos.",
-        "operationId": "issues_workspace_rebuild",
-        "parameters": [
-          {
-            "name": "issue_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Issue Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/_WorkspaceResetBody"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Body"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "403": {
-            "description": "No permission to access this repository"
-          },
-          "409": {
-            "description": "Workspace rebuild blocked (baseline unavailable)"
           },
           "422": {
             "description": "Validation Error",
@@ -34737,6 +34510,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34751,6 +34525,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34765,6 +34540,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34784,6 +34560,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34828,6 +34605,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34878,6 +34656,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34892,6 +34671,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34952,6 +34732,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35033,6 +34814,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35047,6 +34829,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35725,19 +35508,6 @@
         "type": "object",
         "title": "CopySceneRequest"
       },
-      "CopySkillToRepoRequest": {
-        "properties": {
-          "repo": {
-            "type": "string",
-            "title": "Repo"
-          }
-        },
-        "type": "object",
-        "required": [
-          "repo"
-        ],
-        "title": "CopySkillToRepoRequest"
-      },
       "CreateApiKeyBody": {
         "properties": {
           "name": {
@@ -35850,6 +35620,11 @@
             "type": "string",
             "title": "Done When",
             "default": "issue_done"
+          },
+          "join_policy": {
+            "type": "string",
+            "title": "Join Policy",
+            "default": "qa_all_success"
           }
         },
         "type": "object",
@@ -40893,12 +40668,6 @@
             "title": "Pr Number",
             "description": "PR 维度工作区编号（可选，同 Issue 多 PR 隔离）",
             "default": ""
-          },
-          "task_id": {
-            "type": "string",
-            "title": "Task Id",
-            "description": "重建时重挂执行态租约的任务 id（可选，reset 忽略）",
-            "default": ""
           }
         },
         "type": "object",
@@ -41589,12 +41358,9 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.1rc1",
+    "version": "2.3.1b1",
     "added": [
-      "/api/issues/{issue_id}/workspace/rebuild",
-      "/api/repos/{owner}/{repo}/sre-merge-exempt",
-      "/api/scenes/skill-scope-repair",
-      "/api/skills/by-id/{skill_id}/copy-to-repo"
+      "/api/repos/{owner}/{repo}/sre-merge-exempt"
     ],
     "removed": [],
     "deprecated": [
@@ -41671,31 +41437,11 @@
         "migration": "jq '.[]' → '.files[]'；总数读 _pagination.changed_files（不可知时为 null，不冒充页内条数）",
         "since": "2.3.1b1",
         "pr": "#3070"
-      },
-      {
-        "operationId": "issues_list",
-        "field": "number",
-        "was": "int（VCS Issue 编号，合成卡为 null）",
-        "now": "int|string（恒非 null）：真实卡为 VCS Issue 编号；合成卡为 synthetic:<kind>:<card_id>",
-        "reason": "#6514 合成卡 number 从 null 变为稳定引用串——既有对外响应字段类型/语义变更，须递进版本",
-        "migration": "严格按 int 断言的消费者需容忍 string（synthetic: 前缀与真实编号不相交）；真实卡路径行为不变",
-        "since": "2.3.1rc1",
-        "pr": "#3624"
-      },
-      {
-        "operationId": "issues_mine",
-        "field": "number",
-        "was": "int（VCS Issue 编号，合成卡为 null）",
-        "now": "int|string（恒非 null）：真实卡为 VCS Issue 编号；合成卡为 synthetic:<kind>:<card_id>",
-        "reason": "#6514 合成卡 number 从 null 变为稳定引用串——既有对外响应字段类型/语义变更，须递进版本",
-        "migration": "严格按 int 断言的消费者需容忍 string（synthetic: 前缀与真实编号不相交）；真实卡路径行为不变",
-        "since": "2.3.1rc1",
-        "pr": "#3624"
       }
     ],
-    "breaking_version": "2.3.1rc1"
+    "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 448,
+  "x-endpoint-count": 445,
   "x-groups": [
     "a2a",
     "agents",
@@ -41736,6 +41482,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "55b3ba088b",
-  "x-generated-at": "2026-12-11T04:18:55.216621+00:00"
+  "x-source-commit": "f99885744d",
+  "x-generated-at": "2026-12-11T08:24:55.631389+00:00"
 }
