@@ -215,7 +215,7 @@
                   <div class="project-card-actions">
                     <!-- Issue #6425：webhook 已建但缺推送凭据（半截托管）→ 补绑入口 -->
                     <button
-                      v-if="r.credential_missing"
+                      v-if="needsCredentialRepair(r)"
                       class="project-card-btn project-card-btn-warn"
                       @click.stop="openBindModal(r, $event)"
                     >
@@ -479,7 +479,7 @@
           <button class="create-repo-x" @click="closeBindModal">✕</button>
         </div>
         <div class="create-repo-form">
-          <p class="cr-hint">{{ t('repos.bind.desc') }}</p>
+          <p class="cr-hint">{{ bindModalHint() }}</p>
           <div class="create-repo-field">
             <label for="bindToken">{{ t('repos.bind.token_label') }}</label>
             <input
@@ -1107,15 +1107,25 @@ function hostAndSelect(r, event) {
 // （webhook_state_for_row 生成，纯本地比对）。注意与 host_status 的 'webhook_stale'
 // 区分：本字段不含 webhook_ 前缀，stale = 实际注册地址与当前权威 webhook_url 不一致
 // → 显示「需修复托管」。
+// Issue #6677：上游 401/403 会把推送凭据标成 expired/denied，与「缺凭据」共用同一补绑入口。
+function needsCredentialRepair(r) {
+  if (!r) return false
+  return !!r.credential_missing ||
+    r.push_credential_health === 'expired' ||
+    r.push_credential_health === 'denied'
+}
 function repoStatusClass(r) {
-  if (!r || (!r.is_hosted && !r.credential_missing)) return 'project-card-status-none'
-  if (r.credential_missing) return 'project-card-status-stale'
+  if (!r || (!r.is_hosted && !needsCredentialRepair(r))) return 'project-card-status-none'
+  if (needsCredentialRepair(r) || r.push_credential_health === 'expiring_soon') return 'project-card-status-stale'
   if (r.webhook_state === 'stale') return 'project-card-status-stale'
   return 'project-card-status-hosted'
 }
 function repoStatusText(r) {
-  if (!r || (!r.is_hosted && !r.credential_missing)) return t('repos.card.status_not_joined')
+  if (!r || (!r.is_hosted && !needsCredentialRepair(r))) return t('repos.card.status_not_joined')
+  if (r.push_credential_health === 'expired') return t('repos.card.status_credential_expired')
+  if (r.push_credential_health === 'denied') return t('repos.card.status_credential_denied')
   if (r.credential_missing) return t('repos.card.status_credential_missing')
+  if (r.push_credential_health === 'expiring_soon') return t('repos.card.status_credential_expiring')
   if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')
   return t('repos.card.status_hosted')
 }
@@ -1154,6 +1164,18 @@ function openBindModal(r, event) {
 function closeBindModal() {
   bindModal.open = false
   bindModal.submitting = false
+}
+// Issue #6677：补绑弹窗文案按「已失效（上游拒绝）」与「预计到期（登记日期）」区分，
+// 不把两个来源混成同一句话。
+function bindModalHint() {
+  const h = (bindModal.repo && bindModal.repo.push_credential_health) || ''
+  if (h === 'expired') return t('repos.bind.desc_expired')
+  if (h === 'denied') return t('repos.bind.desc_denied')
+  if (h === 'expiring_soon') {
+    const at = (bindModal.repo && bindModal.repo.expires_at) || ''
+    return t('repos.bind.desc_expiring', { date: at })
+  }
+  return t('repos.bind.desc')
 }
 function _bindUrl(suffix, r) {
   // 同名仓跨平台隔离：带实际 repo_key，后端精确解析目标行，不再按候选集取首行
