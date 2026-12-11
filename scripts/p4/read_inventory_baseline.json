@@ -1,5 +1,5 @@
 {
-  "files_scanned": 991,
+  "files_scanned": 990,
   "stats": {
     "total": 64,
     "bare": 64,
@@ -846,7 +846,7 @@
     },
     {
       "file": "src/domains/mgmt/routes/settings.py",
-      "line": 2362,
+      "line": 2358,
       "func": "_runtime_console_desired_plugins",
       "host": "mgmt",
       "status": "bare",
