@@ -658,6 +658,13 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
         _cred_states = user_db.managed_repo_credential_states(list(managed.keys()))
     except Exception as e:  # noqa: BLE001 - 判定失败回退为原 webhook 口径（不阻断列表）
         log.warning(f"_filter_repos credential state failed: {e}")
+    # Issue #6677：推送凭据健康投影（只读库；路径 A/B 各自取状态，零上游调用）。
+    _health_states = {}
+    try:
+        from src.domains.mgmt.user.credential_health import push_credential_health_bulk
+        _health_states = push_credential_health_bulk(list(managed.keys()))
+    except Exception as e:  # noqa: BLE001 - 健康投影失败按空值（未知）展示
+        log.warning(f"_filter_repos push credential health failed: {e}")
     # Issue #4241：权威地址取一次，逐仓只做前缀比对（零远程调用）
     _wh_authority = user_db.get_webhook_url()
     result = []
@@ -677,6 +684,17 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             _cred_out = None
             hosted = in_managed and bool(managed.get(repo_key))
             cred_missing = False
+        # Issue #6677：真实使用失败（401/403）投影为两态，优先于旧的托管诊断。
+        _health = _health_states.get(repo_key) or {
+            "push_credential_health": "", "expires_at": "",
+            "checked_at": "", "push_credential_source": ""}
+        _health_val = _health.get("push_credential_health") or ""
+        _host_status = ("credential_missing" if cred_missing
+                        else (managed_status.get(repo_key, "") if in_managed else ""))
+        if _health_val == "expired":
+            _host_status = "credential_expired"
+        elif _health_val == "denied":
+            _host_status = "credential_denied"
         repo_org_id = managed_org.get(repo_key, "")
 
         # fail-closed：托管表不可读时无法判定组织归属 → 一律隐藏（宁可少显示不越权）
@@ -706,8 +724,12 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "credential_missing": cred_missing,
             "credential_missing_fields": (_cred_out["credential_missing_fields"]
                                           if _cred_out else []),
-            "host_status": ("credential_missing" if cred_missing
-                            else (managed_status.get(repo_key, "") if in_managed else "")),
+            "host_status": _host_status,
+            # Issue #6677：推送凭据健康（valid/expiring_soon/expired/denied/unknown）
+            # 与到期登记/最近校验时间；读取只读库，零上游调用。
+            "push_credential_health": _health_val,
+            "expires_at": _health.get("expires_at") or "",
+            "checked_at": _health.get("checked_at") or "",
             # Issue #4241：托管仓库的 webhook 三态（ReposView 徽标/修复入口消费）
             "webhook_state": (user_db.webhook_state_for_row(
                 managed.get(repo_key) or 0,
@@ -3948,6 +3970,13 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     except Exception as _cse:  # noqa: BLE001
         log.warning(f"list_managed_repos credential state failed: {_cse}")
         _cred_states = {}
+    # Issue #6677：推送凭据健康投影（读库，零上游调用）。
+    try:
+        from src.domains.mgmt.user.credential_health import push_credential_health_bulk
+        _health_states = push_credential_health_bulk([r["repo_key"] for r in repos])
+    except Exception as _hse:  # noqa: BLE001
+        log.warning(f"list_managed_repos credential health failed: {_hse}")
+        _health_states = {}
     # Issue #4962 联调：只透出本人是成员的组织归属（详见 _member_org_ids）。
     _my_orgs = _member_org_ids(user["id"])
     # Issue #6425：托管完整性标志。判定不可用（rc 读失败）时回退原 webhook 口径，
@@ -3968,6 +3997,18 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
                 "credential_missing_fields": [],
                 "host_status": r.get("host_status", "") or "",
             }
+    # Issue #6677：真实使用失败的两态优先于原托管诊断；健康/到期字段一并透出。
+    for r in repos:
+        _flags = _cred_flags[r["repo_key"]]
+        _h = _health_states.get(r["repo_key"]) or {}
+        _hv = _h.get("push_credential_health") or ""
+        if _hv == "expired":
+            _flags["host_status"] = "credential_expired"
+        elif _hv == "denied":
+            _flags["host_status"] = "credential_denied"
+        _flags["push_credential_health"] = _hv
+        _flags["expires_at"] = _h.get("expires_at") or ""
+        _flags["checked_at"] = _h.get("checked_at") or ""
     _rows = [{
         "repo_key": r["repo_key"],
         "full_name": r["full_name"],
@@ -3990,6 +4031,10 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         # 与 /repos/bot-token 单仓接口同一口径——修复 gitee 仓凭据有值恒 false。
         "has_bot_token": user_db.repo_has_bot_credential(r["repo_key"]),
         "host_status": _cred_flags[r["repo_key"]]["host_status"],
+        # Issue #6677：推送凭据健康与到期登记/最近校验时间（只读投影）。
+        "push_credential_health": _cred_flags[r["repo_key"]].get("push_credential_health", ""),
+        "expires_at": _cred_flags[r["repo_key"]].get("expires_at", ""),
+        "checked_at": _cred_flags[r["repo_key"]].get("checked_at", ""),
         # Issue #2264：个人空间下拉也要能标出仓库所属组织
         # Issue #4962：非成员组织不透出（否则前端当组织上下文 → 403）
         "org_id": (r.get("org_id", "") or "") if str(r.get("org_id", "") or "") in _my_orgs else "",
@@ -4743,9 +4788,54 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "TOKEN_NOT_BOUND",
             "message": "当前账号缺少该平台的用户凭据，请先在设置中绑定 PAT 后再补绑托管人"})
+    # Issue #6677 验收第 1 条：写库前用上游校验「这份 PAT 此刻可用」，过期/被撤销
+    # （401）或无该仓权限（403）直接拒绝——不写 host_user_id，不制造「已托管」假象。
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        create_provider(_provider).verify_token(_tok)
+    except HTTPException:
+        raise
+    except Exception as _ve:
+        from src.domains.runtime.vcs.token_error import extract_http_status_from_exc
+        _code = extract_http_status_from_exc(_ve)
+        if _code in (401, 403):
+            try:
+                from src.domains.mgmt.public import set_credential_health_any
+                import time as _time
+                set_credential_health_any(
+                    _target, _provider, "pat",
+                    "expired" if _code == 401 else "denied",
+                    "绑定校验上游拒绝该凭据",
+                    _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime()))
+            except Exception as _he:  # noqa: BLE001 - 健康落库失败不改变拒绝结论
+                log.warning(f"bind_repo_host_user: mark credential health failed: {_he}")
+        if _code == 401:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "CREDENTIAL_TOKEN_REJECTED_UPSTREAM",
+                "message": "该账号绑定的 PAT 已过期或被撤销，请先在设置中重新绑定有效 PAT"})
+        if _code == 403:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "CREDENTIAL_PERMISSION_DENIED",
+                "message": "该账号绑定的 PAT 无权访问此仓库，请重新授权或加回协作者后重试"})
+        raise HTTPException(status_code=502, detail={
+            "code": 502, "error_code": "CREDENTIAL_VERIFY_FAILED",
+            "message": "暂时无法校验该账号的凭据（上游不可达），请稍后重试"})
     if not set_managed_repo_host_user(repo_key, _target):
         raise HTTPException(status_code=404, detail={
             "code": 404, "error_code": "REPO_NOT_FOUND", "message": "仓库未找到"})
+    # 补绑前已通过上游校验：该凭据恢复有效，清掉旧的失效投影（Issue #6677）。
+    try:
+        from src.domains.mgmt.public import set_credential_health_any
+        import time as _time
+        set_credential_health_any(
+            _target, _provider, "pat", "valid", "",
+            _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime()))
+        from src.domains.mgmt.user.db import get_host_status as _ghs
+        if _ghs(repo_key) in ("credential_expired", "credential_denied"):
+            from src.domains.mgmt.user.db import set_host_status as _shs
+            _shs(repo_key, "")
+    except Exception as _che:  # noqa: BLE001 - 清除投影失败不阻断补绑
+        log.warning(f"bind_repo_host_user: clear credential health failed: {_che}")
     state = reconcile_credential_host_status(repo_key) or {}
     log_audit("repos_host_user_bind", user_id=user["id"], operator_id=user["id"],
               detail={"repo_key": repo_key, "host_user_id": _target,

@@ -1415,6 +1415,10 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            # OAuth 身份原值（api/deps.py 取 token / 预刷新判定；任意拓扑）
            "oauth_token_status_any", "token_expires_at_any", "stored_access_token_any",
            "mark_external_identity_expired_any",
+           # Issue #6677：凭据级健康（401/403 回流 / 成功自愈 / 读取投影）
+           "get_credential_health_any", "set_credential_health_any",
+           "repo_credential_target_any", "record_repo_credential_failure_any",
+           "record_repo_credential_success_any", "push_credential_health_any",
            # 事件动作过滤器启用规则（api/event_rule.py 的 L1 准入判定；任意拓扑）
            "event_action_filter_enabled_rows",
            # 流水线责任人展示（runtime/routes/pipeline.py；任意拓扑）
@@ -2717,6 +2721,18 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE repo_key=? AND bot_github_token IS NOT NULL AND bot_github_token!='' LIMIT 1"),
     "repo_bot_token_status": "SELECT bot_token_status FROM managed_repos WHERE repo_key=? LIMIT 1",
     "repo_bot_token_status_set": "UPDATE managed_repos SET bot_token_status=? WHERE repo_key=?",
+    # Issue #6677：凭据级健康（user_credentials，mgmt 域）。
+    # 按归一形态 (user_id, provider, kind) 定位单行；空值=未知（存量不回填）。
+    "user_credential_health_get": (
+        "SELECT health, health_reason, checked_at FROM user_credentials "
+        "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=? LIMIT 1"),
+    "user_credential_health_set": (
+        "UPDATE user_credentials SET health=?, health_reason=?, checked_at=? "
+        "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?"),
+    # 读托管仓的推送凭据归属：路径 B 看 host_user_id，路径 A 看仓库级 bot 状态。
+    "managed_repo_credential_target": (
+        "SELECT COALESCE(host_user_id,''), COALESCE(bot_token_status,'') "
+        "FROM managed_repos WHERE repo_key=? LIMIT 1"),
     # 用户 token 原始值（token_resolver 的 read_stored_token：读侧解密在调用方，
     # 本域只交出密文；status IN (1, 4) 覆盖「正常 + 标记过期」两种存量口径）
     "ei_stored_access_token": (
@@ -3429,6 +3445,54 @@ def set_repo_bot_token_status_any(repo_key: str, status: str) -> int:
     UPDATE：唯一可变的是状态值，谓词与 rowcount 语义（仓库不存在 → 0）不变。
     """
     return exec_any("repo_bot_token_status_set", (status or "", repo_key))
+
+
+# ---------- Issue #6677：凭据级健康（上游 401/403 回流） ----------
+#
+# 401/403 是「这份推送凭据还能不能用」的唯一权威证据，按凭据维度落唯一状态，
+# 再投影到该凭据名下的托管仓。写侧由 runtime 的真实使用失败/成功触发；读侧只读库，
+# 不做任何上游探测（列表接口零新增外部调用）。
+
+def get_credential_health_any(user_id: Any, provider: str, kind: str = "pat") -> Any | None:
+    """读凭据健康行 ``(health, health_reason, checked_at)``；无行返回 None。
+
+    空 health 串与无行同义：未知，调用方不得据此判 ``valid``。
+    """
+    uid = "" if user_id is None else str(user_id)
+    return read_one_any("user_credential_health_get", (uid, provider or "", kind or "pat"))
+
+
+def set_credential_health_any(user_id: Any, provider: str, kind: str,
+                              health: str, reason: str = "",
+                              checked_at: str = "") -> int:
+    """写凭据健康状态，返回影响行数（凭据不存在 → 0）。"""
+    uid = "" if user_id is None else str(user_id)
+    return exec_any("user_credential_health_set",
+                    (health or "", reason or "", checked_at or "",
+                     uid, provider or "", kind or "pat"))
+
+
+def repo_credential_target_any(repo_key: str) -> Any | None:
+    """读仓库推送凭据归属 ``(host_user_id, bot_token_status)``；未托管返回 None。"""
+    return read_one_any("managed_repo_credential_target", (repo_key or "",))
+
+
+def record_repo_credential_failure_any(repo_key: str, http_status, reason: str = "") -> Any | None:
+    """上游 401/403 使用失败回流（任意拓扑）。429/5xx/超时返回 None 不改状态。"""
+    from src.domains.mgmt.user.credential_health import record_repo_use_failure
+    return record_repo_use_failure(repo_key, http_status, reason)
+
+
+def record_repo_credential_success_any(repo_key: str) -> Any | None:
+    """上游使用成功自愈：清除该凭据失效状态并同步名下托管仓。"""
+    from src.domains.mgmt.user.credential_health import record_repo_use_success
+    return record_repo_use_success(repo_key)
+
+
+def push_credential_health_any(repo_key: str) -> dict:
+    """读仓库推送凭据健康投影（零上游调用）。"""
+    from src.domains.mgmt.user.credential_health import push_credential_health_for_repo
+    return push_credential_health_for_repo(repo_key)
 
 
 def stored_access_token_any(grape_user_id: Any, provider: str) -> str:

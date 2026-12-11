@@ -14909,6 +14909,24 @@ register_migration(
     post_check=_post_credential_repo_bindings,
 )
 
+# ===== Issue #6677：user_credentials 凭据健康列（202612110001）=====
+# 上游 401/403 回流需要「凭据级」状态承载（health / health_reason / checked_at）；
+# 列可空、存量不回填，新装库由 user/db.py::_CREDENTIALS_DDL 带列。已盖 legacy-stamp
+# 的存量库只跑注册式迁移，因此必须在本处登记。取号：本树既有最大号 202612100001，
+# 且 > 已发布基线 max 202612060001，顺延 202612110001。
+from src.domains.mgmt.migrations.user_credentials_health_columns import (  # noqa: E402
+    add_credential_health_columns as _fn_credential_health_columns,
+    verify_credential_health_columns as _post_credential_health_columns,
+)
+register_migration(
+    version="202612110001",
+    name="issue6677-user-credential-health-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_credential_health_columns,
+    post_check=_post_credential_health_columns,
+)
+
 # ===== Issue #4555：agent_tasks.attachments 附件派发清单（202612090002）=====
 # 派发 task payload 增加附件清单（复用 issues_center._attach_list 并补 expires_at），
 # worker/direct 据此物化到 {ws}/attachments/，prompt 引用真实本地路径、缺失降级签名 URL。

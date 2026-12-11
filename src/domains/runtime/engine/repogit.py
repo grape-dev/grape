@@ -3665,6 +3665,11 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
              f"remote={_remote_object_format or 'unknown'}")
     def _fail(op: str, r, stderr: str, code: str = ""):
         code = code or classify_repo_base_error(r)
+        # Issue #6677：克隆/拉取阶段的真实 401/403 回流凭据健康（429/网络/超时不改）。
+        if code == CREDENTIAL_TOKEN_REJECTED_UPSTREAM:
+            _reflow_credential_use(repo_key, 401)
+        elif code == CREDENTIAL_PERMISSION_DENIED:
+            _reflow_credential_use(repo_key, 403)
         elapsed = round(time.time() - _t0, 3)
         rc = getattr(r, "returncode", None) if r is not None else None
         # Issue #6100：认证失败的错误面必须带 repo_key / provider / 用户名来源，
@@ -3815,6 +3820,8 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                     # Issue #3923：建树失败要能透传 git 原文与失败阶段（不落 not_configured）
                     _fail("fetch", r, _stderr)
                     return None
+            # Issue #6677：fetch 成功 = 该仓库推送凭据已被上游接受 → 清除失效状态。
+            _reflow_credential_success(repo_key)
             # 空仓可运行：全新仓库（远端 0 分支）是合法初始态，不应被阻断。fetch 已
             # 成功时由 _seed_empty_repo_base 内部确认 0 refs 后播种（探测失败不播种）。
             _seeded_branch = _seed_empty_repo_base(
@@ -5095,6 +5102,30 @@ def _atomic_push_unsupported(stderr: str) -> bool:
                             "unknown option", "not recognized"))
 
 
+def _reflow_credential_use(repo_key: str, http_status) -> None:
+    """Issue #6677：把真实上游 401/403 回流到凭据健康（best-effort）。
+
+    只认 401/403；429/5xx/超时/网络异常一律不写（避免抖动误判）。
+    """
+    if not repo_key:
+        return
+    try:
+        from src.domains.mgmt.public import record_repo_credential_failure_any
+        record_repo_credential_failure_any(repo_key, http_status)
+    except Exception as _e:  # noqa: BLE001 - 状态回流失败不改变本次 git 结果
+        log.warning(f"credential reflow failed repo={repo_key} status={http_status}: {_e}")
+
+
+def _reflow_credential_success(repo_key: str) -> None:
+    if not repo_key:
+        return
+    try:
+        from src.domains.mgmt.public import record_repo_credential_success_any
+        record_repo_credential_success_any(repo_key)
+    except Exception as _e:  # noqa: BLE001 - 自愈失败不改变本次 git 结果
+        log.warning(f"credential self-heal failed repo={repo_key}: {_e}")
+
+
 def _push_refspecs(repo_key: str, worktree_dir: str, refspecs: list,
                    token: str, use_no_verify: bool, use_atomic: bool,
                    run_git=None):
@@ -5106,7 +5137,17 @@ def _push_refspecs(repo_key: str, worktree_dir: str, refspecs: list,
         args.append("--atomic")
     args.append("origin")
     args.extend(refspecs)
-    return _g(args, token=token, timeout=120, repo_key=repo_key)
+    r = _g(args, token=token, timeout=120, repo_key=repo_key)
+    # Issue #6677：推送的真实鉴权结论回流凭据健康；成功即自愈。
+    if r is not None and getattr(r, "returncode", None) == 0:
+        _reflow_credential_success(repo_key)
+    elif r is not None:
+        _err = ((getattr(r, "stderr", "") or "") + "\n" + (getattr(r, "stdout", "") or ""))
+        if _CRED_401_RE.search(_err):
+            _reflow_credential_use(repo_key, 401)
+        elif _CRED_403_RE.search(_err):
+            _reflow_credential_use(repo_key, 403)
+    return r
 
 
 def push_branch_with_baseline(repo_key: str, worktree_dir: str, head_branch: str,

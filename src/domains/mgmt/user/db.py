@@ -318,6 +318,11 @@ CREATE TABLE IF NOT EXISTS user_credentials (
     config_json MEDIUMTEXT NOT NULL,
     created_at VARCHAR(191) DEFAULT '',
     updated_at VARCHAR(191) DEFAULT '',
+    -- Issue #6677：凭据级健康（上游 401/403 回流）。空值=未知，存量行不回填；
+    -- 读取路径只读三列，不做上游探测。
+    health VARCHAR(32),
+    health_reason VARCHAR(255),
+    checked_at VARCHAR(40),
     PRIMARY KEY (user_id, provider, kind)   -- upsert 语义键：一用户一平台一类型一条
 )
 """
@@ -357,6 +362,13 @@ def set_credential(user_id: "int | str", provider: str, config: dict, kind: str 
                        ON CONFLICT(user_id, provider, kind) DO UPDATE
                        SET config_json=excluded.config_json, updated_at=excluded.updated_at""",
                     row)
+            if (kind or "") == "pat":
+                # Issue #6677：重新保存/绑定新的 PAT 就是一次「凭据已更换」，
+                # 旧的 401/403 结论不再适用；下次真实使用成功前按未知处理。
+                c.execute(
+                    "UPDATE user_credentials SET health='', health_reason='', checked_at='' "
+                    "WHERE user_id=? AND (provider=? OR provider=?)",
+                    (user_id, provider, legacy or f"{provider}_pat"))
             _mg_db.commit()
             if (kind or "") == "pat":
                 try:
@@ -3145,7 +3157,10 @@ def reconcile_credential_host_status(repo_key: str) -> "dict | None":
     if not state["has_webhook"]:
         return state
     if state["complete"]:
-        if get_host_status(_rk) == "credential_missing":
+        # Issue #6677：重新绑定/补绑写入的是刚校验过的凭据——旧的失效投影随新凭据
+        # 清除（真实使用成功仍会再自愈一次，二者幂等）。
+        if get_host_status(_rk) in ("credential_missing", "credential_expired",
+                                    "credential_denied"):
             set_host_status(_rk, "")
     elif not state["has_push"]:
         set_host_status(
