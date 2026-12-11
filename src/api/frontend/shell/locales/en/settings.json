@@ -89,6 +89,8 @@
     "health_ok": "Repository credential valid",
     "health_soon": "Repository credential expires in {{days}} days — rotate soon",
     "health_expired": "Repository credential expired: update and save below (save = verify)",
+    "health_denied": "Repository credential cannot write to this repo: re-authorize or add the account back, then update and save below",
+    "health_expires_at": "Registered expiry: {{date}}",
     "health_unknown": "Repository credential expiry is unparsable; re-save after checking",
     "health_none": "Repository credential configured (platform reports no expiry)",
     "health_missing": "No repository credential configured for this repo"

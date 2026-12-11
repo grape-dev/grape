@@ -89,6 +89,8 @@
     "health_ok": "仓库凭据有效",
     "health_soon": "仓库凭据即将过期（剩 {{days}} 天），请尽快轮换",
     "health_expired": "仓库凭据已失效：请在下方更新并保存（保存即验证）",
+    "health_denied": "仓库凭据无权写入该仓库：请重新授权或加回协作者后，在下方更新并保存",
+    "health_expires_at": "到期登记：{{date}}",
     "health_unknown": "仓库凭据到期时间无法解析，请确认后重新保存",
     "health_none": "仓库凭据已配置（平台未提供到期信息）",
     "health_missing": "该仓库尚未配置仓库凭据"
