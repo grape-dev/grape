@@ -153,9 +153,10 @@ class TestHostPatReflow:
             record_repo_use_failure(rk2, 401)
             assert get_host_status(RK_HOST) == "credential_expired"
             assert get_host_status(rk2) == "credential_expired"
-            # 任一仓使用成功 → 凭据恢复；另一仓在下次读取时不再显示失效
+            # 任一仓使用成功 → 凭据恢复；另一仓的失效投影同步清除
             record_repo_use_success(RK_HOST)
             assert get_host_status(RK_HOST) == ""
+            assert get_host_status(rk2) == ""
             assert _health(rk2)["push_credential_health"] == "valid"
         finally:
             with db_lock:
@@ -173,6 +174,41 @@ class TestRepoBotReflow:
         out = record_repo_use_failure(RK_BOT, 401)
         assert out and out["push_credential_health"] == "expired"
         assert repo_bot_token_status_any(RK_BOT) == "expired"
+
+    @pytest.mark.parametrize("stored,expected", [
+        ("invalid", "expired"), ("expired", "expired"),
+        ("denied", "denied"), ("valid", "valid"),
+    ])
+    def test_legacy_and_new_vocab_agree(self, stored, expected):
+        """既有 invalid 与新写 expired/denied 在两条读路径上结论一致。
+
+        同一次失败落在 ``managed_repos.bot_token_status``：凭据健康投影与
+        repo_bot_status 对外三态必须读出同一份答案（历史 invalid 不得读成 unknown，
+        denied 不得被报成 ok）。
+        """
+        from src.domains.mgmt.public import set_repo_bot_token_status_any
+        from src.domains.mgmt.repo_bot_status import public_status
+        _insert(RK_BOT, webhook_id=1)
+        _seed_rc_bot(RK_BOT)
+        set_repo_bot_token_status_any(RK_BOT, stored)
+        assert _health(RK_BOT)["push_credential_health"] == expected
+        assert public_status(RK_BOT, True) == (
+            "invalid" if stored in ("invalid", "expired", "denied") else "ok")
+
+    def test_success_clears_legacy_invalid_memory(self):
+        from src.domains.mgmt.public import (
+            repo_bot_token_status_any, set_repo_bot_token_status_any,
+        )
+        from src.domains.mgmt.repo_bot_status import public_status
+        from src.domains.mgmt.user.credential_health import record_repo_use_success
+        _insert(RK_BOT, webhook_id=1)
+        _seed_rc_bot(RK_BOT)
+        set_repo_bot_token_status_any(RK_BOT, "invalid")
+        record_repo_use_success(RK_BOT)
+        # 路径 A 成功后只清失效记忆（无正向探测就不宣称 valid）：两条读路径都回到「无失效」。
+        assert repo_bot_token_status_any(RK_BOT) == ""
+        assert public_status(RK_BOT, True) == "ok"
+        assert _health(RK_BOT)["push_credential_health"] == "unknown"
 
 
 class TestExpiryHintOnly:

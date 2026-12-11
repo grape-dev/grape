@@ -2102,6 +2102,38 @@ def upsert_host_status(repo_key: str, status: str = "", step: str = "", error: s
         clear_host_failure(rk)
 
 
+def set_host_status_for_host_credential(host_uid: str, provider: str, status: str = "",
+                                        step: str = "", error: str = "",
+                                        only_from: tuple = ()) -> int:
+    """按托管人凭据批量写 ``managed_repos.host_status``，返回影响行数（Issue #6677）。
+
+    托管人凭据是「一份凭据服务多个仓」的单一状态源：失败/恢复只写当前仓会让
+    同凭据名下的其它仓停在旧结论（凭据已自愈、页面仍报失效）。``only_from`` 限定
+    只覆盖这些旧状态——恢复时不得清掉兄弟仓更具体的 webhook/bot 诊断。
+    """
+    uid = str(host_uid or "").strip()
+    if not uid or uid == "0" or not provider:
+        return 0
+    _status = status or ""
+    if not _status:
+        step, error = "", ""
+    _sql = ("UPDATE managed_repos SET host_status=?, host_step=?, host_error=?, "
+            "host_updated_at=datetime('now') WHERE host_user_id=? AND repo_key LIKE ?")
+    _args = [_status, step or "", error or "", uid, f"{provider}:%"]
+    if only_from:
+        _sql += f" AND COALESCE(host_status, '') IN ({','.join('?' * len(only_from))})"
+        _args.extend(list(only_from))
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(_sql, tuple(_args))
+            n = c.rowcount
+            _mg_db.commit()
+            return n
+    except Exception as e:
+        log.warning(f"Set host status for host credential failed: {e}")
+        return 0
+
 def get_host_status(repo_key: str) -> str:
     """读取仓库托管状态（managed_repos.host_status），无记录返回空串。"""
     from src.kernel.repo_key import to_repo_key
