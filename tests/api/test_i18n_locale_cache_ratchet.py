@@ -30,7 +30,7 @@ LOCALE_FINGERPRINT = 'ca6eac404929a72d'
 # 2026-12-08：#5486 followup 同款抬档（162→163 / 20261208-6→-7 / 124→125×2）。
 # 2026-12-11：#3467 组织升级轮询到期文案 detail.upgrade_pending 入库（179 / 20261211-1 / 139×2）。
 # 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
-# cacheVer 取 dev 侧 12-11 抬档值即可（179 / 20261211-1 / 139 已覆盖）。
+# 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
 CACHE_VER = {
     'index.html': ('179', '53'),
     'admin.html': ('20261211-1', '20261114-23'),
