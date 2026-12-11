@@ -67,9 +67,8 @@ promtool check rules deploy/alerts.yml
 - `grape_db_*` 的聚合用 `max()`：这些值取自 MySQL `SHOW GLOBAL STATUS`，每个进程都会把同一份数字报一遍，
   用 `sum()` 会把真实值放大 N 倍（实测把 48/min 显示成 384/min）。
 
-注意：`/faro/collect` 与 `/api/faro/collect`（新旧前端产物）在 `GRAPE_FARO_UPSTREAM` 未配置时均固定返回 503（代码里的 feature-off 分支），属于设计行为。
-它会长期占据 5xx 的绝大部分，所以 5xx 面板与告警都用 `route!~"(/api)?/faro/collect"` 同时排除双前缀，另用「RUM 反代 503」面板（`route=~"(/api)?/faro/collect"`）单独跟踪：
-该面板为 0 表示反代已配置并在转发，持续 > 0 表示浏览器 RUM 数据在丢。
+注意：`/faro/collect` 与 `/api/faro/collect`（新旧前端产物）在 `GRAPE_FARO_UPSTREAM` 未配置时均回 204 + `X-Grape-Faro: disabled`（feature-off 分支），不再产生 5xx。
+5xx 面板与告警仍用 `route!~"(/api)?/faro/collect"` 同时排除双前缀，「RUM 反代 503」面板（`route=~"(/api)?/faro/collect"`）应为 0；持续 > 0 说明端点又回到了 5xx。
 
 ## 数据源 uid 不是固定的
 

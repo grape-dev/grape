@@ -25,11 +25,17 @@ from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_
 log = logging.getLogger(__name__)
 
 # Faro 上报反代上游（Alloy faro.receiver）。必须经 GRAPE_FARO_UPSTREAM 显式配置，
-# 无默认值：未配置时 /faro/collect 直接 503 disabled，避免把部署拓扑写进代码
-# （QA §1.1-1-5 / 架构审查 P2-1）。
+# 无默认值：未配置时 /faro/collect 回 204 + X-Grape-Faro: disabled（Issue #6619：503 会被
+# 网关 access log / 错误率记成事故，缓存了旧 HTML 的客户端还会按 5xx 反复重试），
+# 避免把部署拓扑写进代码（QA §1.1-1-5 / 架构审查 P2-1）。
 _FARO_UPSTREAM = os.environ.get("GRAPE_FARO_UPSTREAM", "").strip()
 # 单次上报体上限（SDK 批量上报通常 <64KB；公开端点防滥用）
 _FARO_MAX_BODY = int(os.environ.get("GRAPE_FARO_MAX_BODY", str(256 * 1024)))
+
+# 退避提示（Retry-After，秒）：未启用是配置状态，重试无意义 → 长退避；上游故障是
+# 瞬时状态，短退避即可。
+_FARO_RETRY_AFTER_DISABLED = "3600"
+_FARO_RETRY_AFTER_DEGRADED = "60"
 
 # 前端 RUM 脚本块的双向开关在 frontend_flags（与 feature flags 同一处下发源）：
 # 未配 GRAPE_FARO_UPSTREAM 时整块移除，配了自动恢复。
@@ -352,7 +358,9 @@ document.documentElement.classList.remove('i18n-loading');})();
 
         同源路径，避免浏览器直连内部地址 + 硬编码 host。
         路由键两条：/faro/collect（新口径）与 /api/faro/collect（线上旧产物兼容）。
-        上游必须由 GRAPE_FARO_UPSTREAM 提供；未配置时返回 503 disabled。
+        上游必须由 GRAPE_FARO_UPSTREAM 提供；未配置时回 204 + X-Grape-Faro: disabled
+        （Issue #6619：503 会被网关 access log / 错误率记成事故，缓存了旧 HTML 的
+        客户端还会按 5xx 反复重试）。
         透传 JSON body（gzip 由 SDK 自带 transport 处理），非 2xx 原样透传状态码。
 
         公开端点防护（架构守护 Medium-2）：
@@ -362,8 +370,14 @@ document.documentElement.classList.remove('i18n-loading');})();
         - 无鉴权（浏览器 RUM 无法携带 token）；限速建议在 nginx 层配置
         """
         if not _FARO_UPSTREAM:
-            return Response(content='{"error":"faro relay disabled"}', status_code=503,
-                            media_type="application/json")
+            # 未启用 RUM（未配 GRAPE_FARO_UPSTREAM）：204 + 可识别 header + 长退避。
+            # 204 无响应体（HTTP 语义禁止带体），旧客户端按上报成功处理，不再重试/报错。
+            log.debug("faro collect skipped: reason=faro_disabled")
+            return Response(status_code=204, headers={
+                "X-Grape-Faro": "disabled",
+                "X-Grape-Faro-Reason": "faro_disabled",
+                "Retry-After": _FARO_RETRY_AFTER_DISABLED,
+            })
         # 同源校验（Origin 优先，其次 Referer）
         if _FARO_STRICT_ORIGIN:
             _origin = request.headers.get("origin") or request.headers.get("referer") or ""
@@ -407,14 +421,22 @@ document.documentElement.classList.remove('i18n-loading');})();
                 log.warning(
                     "faro collect upstream unavailable: status=%s reason=upstream_unavailable",
                     upstream.status_code)
-                return Response(status_code=204)
+                return Response(status_code=204, headers={
+                    "X-Grape-Faro": "degraded",
+                    "X-Grape-Faro-Reason": "upstream_unavailable",
+                    "Retry-After": _FARO_RETRY_AFTER_DEGRADED,
+                })
             return Response(content=upstream.content, status_code=upstream.status_code,
                             media_type="application/json")
         except Exception as e:
             # Issue #6292：上游不可达同样降级 204，不放大成 502；日志带 reason 字段供检索。
             log.warning(
                 f"faro collect proxy error: {type(e).__name__}: {e} reason=upstream_unavailable")
-            return Response(status_code=204)
+            return Response(status_code=204, headers={
+                "X-Grape-Faro": "degraded",
+                "X-Grape-Faro-Reason": "upstream_unavailable",
+                "Retry-After": _FARO_RETRY_AFTER_DEGRADED,
+            })
 
     @_spa_get(app, "/")
     async def serve_spa():

@@ -465,3 +465,37 @@ sum by (path) (count_over_time({job="nginx-access", status="429"}[5m]))
 20 次/60s 封 1h）与 `grape-gateway-ratelimit`（读 `access.log`，200 次/60s 封 10min），
 `ignoreip` 放行回环与内网段（worker/主控经内网访问网关，误封会断派发链路）。
 完整步骤见 `deploy/fail2ban/README.md`。
+
+## 前端 RUM（Faro）上报链路：启用 / 禁用（Issue #6619）
+
+前端 SDK 上报同源 `/faro/collect`（旧产物 `/api/faro/collect`），由页面进程反代到
+Grafana Alloy 的 `faro.receiver`。唯一开关是环境变量 `GRAPE_FARO_UPSTREAM`，
+**默认留空 = 未启用**，前端不初始化 SDK、服务端也不回 5xx。
+
+| 期望状态 | 操作 | 页面/网关表现 |
+|---|---|---|
+| 未启用（默认） | `GRAPE_FARO_UPSTREAM` 留空，重启页面进程 | shell HTML 不含 faro 脚本，`__FEATURES__.rum=false` / `__FARO_ENABLED__=false`；`POST /faro/collect` → 204 + `X-Grape-Faro: disabled` + `Retry-After`（缓存旧页面的客户端同样不会打出 5xx） |
+| 启用 | `GRAPE_FARO_UPSTREAM=http://127.0.0.1:12347/collect`（Alloy faro.receiver 地址），重启页面进程 | 脚本回注、上报生效；上游 5xx / 不可达 → 204 + `X-Grape-Faro: degraded` + `X-Grape-Faro-Reason: upstream_unavailable` + `Retry-After` |
+
+可选：`GRAPE_FARO_MAX_BODY`（单次上报体上限，默认 262144）、
+`GRAPE_FARO_STRICT_ORIGIN`（同源校验，默认开；本地调试可置 0）。
+详见 `.env.example` 的同名段落。
+
+### beta 启用步骤
+
+1. 确认 Alloy 侧已有 `faro.receiver`（未配置时先补，端口与 `GRAPE_FARO_UPSTREAM` 对齐）。
+2. 在 beta 的 env 文件写入 `GRAPE_FARO_UPSTREAM`，重启页面进程（A 进程 / 单进程）。
+3. 验证启用：`curl -i -X POST https://<beta-host>/faro/collect -H 'content-type: application/json' -d '{"events":[]}'`
+   → `204`，无 `X-Grape-Faro` 或值为 `degraded`；浏览器 devtools 里 `/faro/collect` 有数据入站。
+4. 验证禁用：注释掉该变量并重启 → 同上请求回 `204` + `X-Grape-Faro: disabled`，
+   shell HTML 中 `grep -c 'faro-web-sdk.iife.js'` 为 0。
+
+### 降噪与观测
+
+- 未启用是配置状态而非事故：请求全程 204，网关 access log 不会出现 5xx，错误率与告警不受影响。
+- 启用后的失败仍可定位，日志按 reason 检索（level=warning）：
+  ```logql
+  {job="grape"} |= "faro collect" |~ "reason=(faro_disabled|upstream_unavailable)"
+  ```
+- 启用后上游持续 5xx 属真故障，但按 best-effort 降级为 204，不会污染业务 5xx 率——
+  排查请走上面的日志，而不是网关状态码分布。

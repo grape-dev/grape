@@ -250,11 +250,7 @@ def install_request_middleware(app: FastAPI) -> None:
                     "duration_ms": round(duration),
                 }
                 msg = f"{request.method} {redacted_path} status={status} duration={duration:.0f}ms"
-                # RUM 反代未配置（GRAPE_FARO_UPSTREAM 空）时 /faro/collect 与 /api/faro/collect 固定 503：
-                # 这是 feature-off 状态而非事故，前端会持续上报 → 降到 debug，避免刷 ERROR。
-                if redacted_path in ("/faro/collect", "/api/faro/collect") and status == 503:
-                    _log.debug(msg, extra=extra)
-                elif status >= 500:
+                if status >= 500:
                     # Issue #3699：中继禁用（配置缺失）是 feature-off，非事故 → debug；
                     # 其他 5xx（含上游 LGTM 故障透传）保持 ERROR，不被误抑制。
                     if relay_disabled:
