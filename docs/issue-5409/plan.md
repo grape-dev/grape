@@ -1,3 +1,5 @@
+> 状态说明：本文为 #5409 实施阶段的存档；`src/kernel/review_gate.py` 与派发期门禁预探测已随 QA prompt 门禁段移除而退役（PR #3638）。
+
 # Plan — Issue #5409
 
 ## 1. 门禁判定单一入口
@@ -36,4 +38,4 @@
 - 旧静态双分支清单已删除，锚点只剩统一探测段。
 
 ## 5. 门禁
-`python3 -m pytest tests/kernel/test_issue_5409_review_gate_probe.py tests/runtime/test_issue_5409_gate_asset_probe.py tests/runtime/test_issue_5264_gate_probe_anchor.py tests/kernel/test_issue_5321_prompt_gate_fallback.py tests/runtime/test_issue_4842_pr_head_worktree.py -q`；`make lint`；`python3 scripts/check-arch.py`。
+`python3 -m pytest tests/kernel/test_issue_5321_prompt_gate_fallback.py tests/runtime/test_issue_5317_qa_gate_entry.py tests/runtime/test_issue_4842_pr_head_worktree.py -q`；`make lint`；`python3 scripts/check-arch.py`。

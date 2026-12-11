@@ -1,3 +1,7 @@
+> 状态说明：QA 审查 prompt 的门禁段已移除（PR #3638），`src/kernel/review_gate.py`、
+> 派发期门禁脚本预探测与 `repogit.probe_gate_entry` 随之退役。本文保留为 #5409 的
+> 设计存档，其中「prompt 注入门禁段」「映射优先」等描述已不再对应当前实现。
+
 # Spec — Issue #5409 任务模板/锚点 gate 段门禁探测式回退链
 
 ## 目标

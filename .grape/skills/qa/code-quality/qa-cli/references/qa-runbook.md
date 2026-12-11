@@ -88,7 +88,7 @@
   - **命中（`$PR_NUMBER` 解析后非空）→ 从 Step A2 起复审**：跳过 Step A1（PR 配置检查），变更按首次审查处理——与判据 A 口径一致。若 `pulls get` 返回 404，提示写「PR #N 不存在或不可见」，与「未解析到 PR 编号」**分开表述**。
   - **未命中（四级全未命中）→ 衔接判据 B（纯 Issue 评论入口）收尾**：只回复 Issue + `tasks complete`（不置审核点、不发起 A2A）；提示文案固定为「未从本次评论 / prompt 解析到可关联的 PR 编号（判据 A 未命中），本次仅做 Issue 答复」，**不得**写成「PR 不存在」——后者只在拿到具体编号且 `pulls get` 返回 404 时使用。
 
-- ⚠️ **工作区无目标仓库 worktree**（只剩 `.skills/`/`.project-info/` 注入目录，或会话 git 只读 `GRAPE_GIT_WRITABLE=false`）→ 进入 Step A1 前先过判定门 `git -C <WS> rev-parse --is-inside-work-tree`（+ `--show-toplevel` 防外层父仓库假 present），命中 `absent` 按 `references/worktree-absent-fallback.md` 路径 A 物化 `pulls get` 的 `head.sha` 后单次前台复跑门禁；物化失败转路径 B 静态取证并标 `unobserved(环境不满足: materialize-failed)`；**不得**因「工作区没有代码」判通过或跳过。
+- ⚠️ **工作区无目标仓库 worktree**（只剩 `.skills/`/`.project-info/` 注入目录，或会话 git 只读 `GRAPE_GIT_WRITABLE=false`）→ 进入 Step A1 前先过判定门 `git -C <WS> rev-parse --is-inside-work-tree`（+ `--show-toplevel` 防外层父仓库假 present），命中 `absent` 按 `references/worktree-absent-fallback.md` 路径 A 物化 `pulls get` 的 `head.sha` 后做静态取证；门禁不复跑，只取 CI 检查（`grape git-repo checks list --ref <head sha>`），取不到标 `unobserved(ci-unavailable)`；物化失败转路径 B 静态取证并标 `unobserved(环境不满足: materialize-failed)`；**不得**因「工作区没有代码」判通过或跳过。
 
 ### Step A1 · PR 配置检查（仅首次 `pull_request_opened`）
 ```bash
@@ -252,17 +252,16 @@ grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path spec --
 grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path tests --raw                                    # 变更验证
 grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path .github/workflows --json-out                   # CI 门禁
 grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out                     # 审查/合并记录
-# CI 状态取证：先探测通道是否上线，不得静默跳过（0.3.4 实测无 pulls checks 子命令，grape-dev/grape#3329 待上线；无独立 commit status 通道，不输出 absent 假象）
+# CI 状态取证：只读 checks list，不得静默跳过（0.3.4 实测无 `pulls checks` 子命令，
+# 可用通道是 `grape git-repo checks list --ref <head sha>`，GET /commits/{ref}/check-runs）
 HEAD_SHA="$(grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out | jq -r '.head.sha // empty')"
-CI_CHECKS="$(grape commands git-repo | grep -cE '^git-repo pulls checks( |$)' || true)"   # 0=未上线
-echo "ci_channel: checks=$CI_CHECKS"
-if [ -z "$HEAD_SHA" ]; then echo "CI_CHANNEL_CHECKS=absent"   # head.sha 空 → 不探测，走降级②（原因码 empty）
-elif [ "$CI_CHECKS" -gt 0 ]; then grape git-repo pulls checks list --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out; else echo "CI_CHANNEL_CHECKS=absent（grape-dev/grape#3329 通道待上线）"; fi
+if [ -z "$HEAD_SHA" ]; then echo "CI_CHANNEL_CHECKS=absent"   # head.sha 空 → 走降级②（原因码 empty）
+else grape git-repo checks list --owner "$REPO_OWNER" --repo "$REPO_NAME" --ref "$HEAD_SHA" --json-out; fi
 grape git-repo pulls files --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out
 # ↑ 同为信封 {_pagination, files}，取值与两态写法见 Step 1「pulls files 出参口径」；勿按平铺数组取 .filename
 ```
 - 证据来源标注 **observed / unobserved**；未观察显式标注、不得推断/评分。
-- ⚠️ **CI 取证硬口径**：必须先探测通道（`pulls checks`）不得静默跳过；未取证不得自造「未确认/未运行」措辞，统一写 `CI 门禁 unobserved（原因：<code>）`；PR 评论/commit message 的 CI 结论仅作参考性证据，不得升级为 observed、不得据此判「CI 通过」。
+- ⚠️ **CI 取证硬口径**：必须调用 `grape git-repo checks list --ref <head sha>` 不得静默跳过；未取证不得自造「未确认/未运行」措辞，统一写 `CI 门禁 unobserved（原因：<code>）`；PR 评论/commit message 的 CI 结论仅作参考性证据，不得升级为 observed、不得据此判「CI 通过」。
 - CI 三级降级：① 参考性证据（`pulls comments list` + `commits --sha "$HEAD_SHA"` 取 `.[0].commit.message`，标注来源与时间）；② 仍无 → unobserved + 已尝试命令 + 原因码闭集 `no_such_subcommand`/`404`/`403`/`empty`；③ 红线：不得把通道失败写成 CI 通过、不得编造，unobserved ≠「没有 CI」。
 - 发现按 `references/findings-format.md` 契约记录（维度/证据/严重度/影响/修复/验收）。
 
@@ -463,7 +462,7 @@ grape tasks complete --json '{
 | 401 凭据失效 | 说明"凭据已失效"，不换 token |
 | 403 账户/平台类 | 说明需 `grape_`/JWT，本技能一般不涉及 |
 | `contents` 路径不存在 / 无基线 | 用 `tree --depth single` / `contents --path ""` 定位 |
-| `git -C <WS> rev-parse` 报 `fatal: not a git repository` / 输出非 `true` | 工作区无目标仓库 worktree（仅注入目录）→ 按 `references/worktree-absent-fallback.md` 路径 A 物化 PR head（`refs/merge-requests/N/head`，失败直取 `head.sha`）后复跑门禁；物化失败转路径 B 静态取证并标 `unobserved(环境不满足: materialize-failed)`，不判通过、不跳过 |
+| `git -C <WS> rev-parse` 报 `fatal: not a git repository` / 输出非 `true` | 工作区无目标仓库 worktree（仅注入目录）→ 按 `references/worktree-absent-fallback.md` 路径 A 物化 PR head（`refs/merge-requests/N/head`，失败直取 `head.sha`）后做静态取证；门禁只取 CI 检查，不自行复跑；物化失败转路径 B 静态取证并标 `unobserved(环境不满足: materialize-failed)`，不判通过、不跳过 |
 | `pulls merge` 成功 | **必须跟随 A2A 交办 sre agent**（`a2a handoff agent=sre`），否则 SRE Agent 收不到后续部署/发布任务 |
 | `pulls merge` 失败（409 冲突） | 评论说明不可合入原因，不强行合并；**不 A2A sre** |
 | `pulls comments create` 405 | **GitCode v5 API 端点方法级拒绝（open/merged PR 均可触发，非 PR 状态问题）** → 降级 `issues comments create` 发关联 Issue 评论（body 注明 PR 编号 + 降级原因）；无关联 Issue → 结论写入 tasks complete result_text（见 Step 6 降级块） |
