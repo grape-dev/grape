@@ -3,7 +3,9 @@
 engine 模块（``dispatch_decision``）不再持有任何 mgmt 读——provider 容量事实
 （mgmt 配置 + provider_uid + runtime 容量口径）统一在本层取，经
 ``provider_capacity_reader`` 注入判定入口。worker 进程侧不注入即零 mgmt 依赖；
-本模块只被 API 路由（mgmt/event 进程）加载。
+本模块被 API 路由（mgmt/event 进程）与 runtime 进程的 machine-health
+路由（``runtime.py``）共同加载——加载方所在进程必须配置
+``GRAPE_DSN_MGMT``，否则容量维度按 fail-open 静默缺省。
 """
 from __future__ import annotations
 
