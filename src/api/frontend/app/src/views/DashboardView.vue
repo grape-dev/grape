@@ -861,6 +861,13 @@
               <button class="ap-btn" @click="openSceneRecommendModal()">
                 {{ t('scene_recommend_rules') }}
               </button>
+              <button
+                class="ap-btn"
+                :disabled="!(dashOwner && dashName)"
+                @click="auditAndRepairSceneSkillScope()"
+              >
+                {{ t('dv2.skill_scope_audit') }}
+              </button>
               <button class="ap-btn" @click="enterCreateMode()">＋ {{ t('add_scene') }}</button>
             </div>
           </div>
@@ -3268,6 +3275,37 @@ function sceneUserSkillBadge(s) {
   })
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
+}
+// Issue #6499：存量场景技能 scope 体检 + 一键修复（个人技能复制为仓库技能）。
+function auditAndRepairSceneSkillScope() {
+  if (!dashOwner.value || !dashName.value) {
+    app().showToast(t('dv2.pick_repo_first'))
+    return
+  }
+  const repo = encodeURIComponent(dashOwner.value + '/' + dashName.value)
+  API()
+    .get('/scenes/skill-scope-audit?repo=' + repo)
+    .then(function (d) {
+      const count = (d && d.total_conflicts) || 0
+      if (!count) {
+        app().showToast(t('dv2.skill_scope_audit_ok'))
+        return null
+      }
+      if (!G.confirm(t('dv2.skill_scope_repair_confirm', { count: count }))) return null
+      return API()
+        .post('/scenes/skill-scope-repair?repo=' + repo + '&mode=copy', {})
+        .then(function (r) {
+          const fixed = (r && r.total_actions) || 0
+          app().showToast(t('dv2.skill_scope_repair_done', { count: fixed }))
+          G.window.location.reload()
+        })
+    })
+    .catch(function (e) {
+      app().showToast(
+        t('dv2.skill_scope_audit_failed') +
+          ((e && e.detail && e.detail.message) || (e && e.message) || '')
+      )
+    })
 }
 function chainTagLabel(n) {
   const tag = n.tag || n.id || ''

@@ -78,7 +78,12 @@ Issue 对象字段：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `number` | int | VCS Issue 编号（等同 `issue_number`） |
+| `number` | int/string | 可用标识（恒非 null）：真实卡为 VCS Issue 编号（等同 `issue_number`）；合成卡为稳定引用 `synthetic:<kind>:<card_id>` |
+
+> **契约版本 2.3.1rc1（Issue #6514 A14，2026-12-11）**：`number` 字段类型由 `int` 拓宽为 `int|string`（合成卡透出 `synthetic:<kind>:<card_id>` 而非 null）。属既有对外响应字段类型/语义变更，已按契约版本策略递进 2.3.1b1 → 2.3.1rc1 并在 `x-changelog.breaking` 登记。调用方迁移：严格按 int 断言的消费者需容忍 string（`synthetic:` 前缀与真实编号不相交）；真实卡路径行为不变。
+
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
+| `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
 | `vcs_exists` | bool | VCS 侧是否仍存在该编号（`false`=已删除） |
@@ -668,7 +673,12 @@ Issue 对象字段：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `number` | int | VCS Issue 编号（等同 `issue_number`） |
+| `number` | int/string | 可用标识（恒非 null）：真实卡为 VCS Issue 编号（等同 `issue_number`）；合成卡为稳定引用 `synthetic:<kind>:<card_id>` |
+
+> **契约版本 2.3.1rc1（Issue #6514 A14，2026-12-11）**：`number` 字段类型由 `int` 拓宽为 `int|string`（合成卡透出 `synthetic:<kind>:<card_id>` 而非 null）。属既有对外响应字段类型/语义变更，已按契约版本策略递进 2.3.1b1 → 2.3.1rc1 并在 `x-changelog.breaking` 登记。调用方迁移：严格按 int 断言的消费者需容忍 string（`synthetic:` 前缀与真实编号不相交）；真实卡路径行为不变。
+
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
+| `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
 | `vcs_exists` | bool | VCS 侧是否仍存在该编号（`false`=已删除） |
@@ -997,6 +1007,22 @@ Issue 对象字段：
 
 > 删除前先由归档守卫保留未推送提交/补丁；拒绝删除时如实返回非 2xx（不会把恢复失败伪装成成功）。
 > 每次调用写 `admin_action` 审计事件（action=workspace_reset，含操作者/actor_id/auth_type/issue/workdir/result）。
+
+### POST /api/issues/{issue_id}/workspace/rebuild — 重建 Issue 工作区（幂等）
+
+> Issue #6472：误删工作区后经任务内入口重建目录与凭据，使任务可重跑失败用例，无需降级只读取件。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| 鉴权 | 需仓库访问权（真实 repo 成员；API Key 按 managed_repos 复核归属），否则 403 |
+| Path | `{issue_id}` int（需求中心 `issue.id`，非 VCS 编号） |
+| Body | `{"agent": "coding", "pr_number": "", "task_id": ""}`（可选；`agent` ∈ coding/qa/sre；`task_id` 非空时重建后重挂执行态租约） |
+| 出参 | `{"status": "ok", "issue": "#N", "agent", "workdir", "created", "restored", "git_session", "idempotent"}` |
+| 返回 | 200（`created` 表示本次是否新建；`idempotent` = 目录已存在复用）；409 重建受阻（基线不可用/凭据 gitdir 未恢复）；500 重建异常；400 非法 agent；403 无仓库访问权；404 需求不存在 |
+
+> 重建成功以目录与凭据 gitdir 均就位为准（`git_session=true`），仅目录存在不算恢复成功。
+> 每次调用写 `admin_action` 审计事件（action=workspace_rebuild，含操作者/actor_id/auth_type/issue/workdir/task_id/结果）。
 
 ### GET /api/issues/{issue_id}/pipeline — 流水线路线图
 

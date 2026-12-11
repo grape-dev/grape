@@ -3937,6 +3937,9 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 if _tk:
                     _renew_desc = (f"{_SESSION_TOKEN_RENEW_WINDOW}s"
                                    if _SESSION_TOKEN_RENEW_WINDOW is not None else "disabled")
+                    # Issue #6513：轮换会作废旧 token，claim 响应必须带上新值——
+                    # get_task 在本同步之前读行，不回填就会把刚吊销的旧 token 发给执行端。
+                    apply_synced_session_token(task, _tk)
                     log.info(f"claim: task {task_id} session token fresh "
                              f"(renewed if expiring within {_renew_desc})")
             except Exception as _tke:
@@ -5382,6 +5385,40 @@ def _cascade_real_result(cursor, event_seq: int, task_result_text: str = None,
     return _cand
 
 
+_ORIGINAL_FAILURE_STATUSES = ("completed", "failed", "cancelled",
+                              "timeout_failed", "blocked")
+
+
+def _fetch_original_task_failure(cursor, event_seq: int, task_id: str = "") -> dict:
+    """Issue #6511：回读原任务的原始失败证据（errors/result/exit_code/id）。
+
+    补偿只拿到「任务终态 + 事件仍活跃」时，原始错误在 agent_tasks 行里；按 task_id
+    精确回读，缺 task_id 时取该事件最新的终态任务（同一 event_seq 可有多条重试任务）。
+    回读失败返回空 dict——补偿仍可继续，只标注原始证据缺失，绝不阻断收敛。
+    """
+    _sql = ("SELECT id, errors, result_text, exit_code FROM agent_tasks "
+            "WHERE id=? LIMIT 1")
+    _params: tuple = (task_id,)
+    if not task_id:
+        _ph = ",".join("?" * len(_ORIGINAL_FAILURE_STATUSES))
+        _sql = ("SELECT id, errors, result_text, exit_code FROM agent_tasks "
+                f"WHERE event_seq=? AND status IN ({_ph}) "
+                "ORDER BY created_at DESC LIMIT 1")
+        _params = (event_seq, *_ORIGINAL_FAILURE_STATUSES)
+    try:
+        _assert_sql_arity(_sql, _params, context="agent_tasks original failure lookup",
+                          event_seq=event_seq, columns=["errors", "result_text", "exit_code"])
+        row = cursor.execute(_sql, _params).fetchone()
+    except Exception as _e:  # noqa: BLE001 - 原始证据回读失败不阻断收敛
+        log.warning(f"_fetch_original_task_failure: lookup failed for seq={event_seq} "
+                    f"task={task_id}: {_e}")
+        return {}
+    if not row:
+        return {}
+    return {"id": str(row[0] or ""), "errors": row[1], "result_text": row[2] or "",
+            "exit_code": row[3]}
+
+
 def _cascade_event_terminal(cursor, event_seq: int, status: str, exit_code: int = None,
                             triggered_by: str = _cascade.TRIGGER_UPDATE_TASK_STATUS,
                             task_status: str = "", task_result_text: str = None,
@@ -5909,13 +5946,27 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                         _agent = str(_meta[0] or "")
                         _runtime = str(_meta[1] or "") if _has_runtime else ""
                     from src.domains.runtime.agents.failure_info import (
-                        failure_info_for_cascade, failure_info_json)
+                        failure_info_for_compensation, failure_info_json)
                     if not _phase_hint and _event_status == "completed":
                         # completed 的 stalled 只来自完成流静默，归入收尾阶段而非执行失败。
                         _phase_hint = "stream"
-                    _fi = failure_info_for_cascade(
-                        task_status=_task_status, result=_result, exit_code=_event_exit,
-                        phase=_phase_hint, agent=_agent, runtime=_runtime)
+                    # Issue #6511：补偿优先透传原任务失败证据；取不到才兜底归因并
+                    # 显式标注「原始回报丢失」，同时保留最后已知事件与原始 task/event 关联。
+                    _orig = _fetch_original_task_failure(cursor, event_seq, task_id)
+                    _orig_id = _orig.get("id") or task_id
+                    _orig_exit = _orig.get("exit_code")
+                    if _orig_exit is None:
+                        _orig_exit = _event_exit
+                    _fi = failure_info_for_compensation(
+                        task_status=_task_status,
+                        errors=_orig.get("errors"),
+                        result=_orig.get("result_text") or "",
+                        exit_code=_orig_exit,
+                        phase=_phase_hint, agent=_agent, runtime=_runtime,
+                        last_known_event={"status": _prev_event_status,
+                                          "seq": event_seq},
+                        original_task_id=_orig_id,
+                        original_event_seq=event_seq)
                     # Issue #4902：终态语义随失败归因落库（读取侧无需再猜测）。
                     _terms = terminal_fields(
                         status=_task_status, exit_code=_event_exit, result=_result,
@@ -10650,7 +10701,16 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = "", task_errors=No
             # error/errors（基线 reason= 常在 200 字之外），否则工作区阶段异常
             # 会被误判成 ProcessKilled/terminated。
             _fail_full = _result_show if _result_show is not None else (error or "")
-            _fail_msg = (_fail_full or "")[:200]
+            # Issue #6500：基线错误（expected/actual/ahead/behind/reason 六要素）必须
+            # 全量透出——200 字截断会把 behind=476 读成 behind=4（#6412/#6444）。
+            # 其余失败仍按展示需要截断到 200 字。
+            from src.domains.runtime.engine.repogit import (
+                parse_baseline_error_text as _parse_bl_text,
+            )
+            if _parse_bl_text(str(error or "")):
+                _fail_msg = str(error or "")
+            else:
+                _fail_msg = (_fail_full or "")[:200]
             _fail_evidence = [error] if error else []
             if error_code:
                 _fail_evidence.append({
@@ -10673,6 +10733,22 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = "", task_errors=No
                 # Issue #6045：归档状态故障优先，覆盖通用退出码归因。
                 _fail_info.update(archive_failure_fields(_archived_hint))
                 _fail_info.update({"phase": "execution", "phase_label": "执行阶段"})
+            # Issue #6511：失败终态也要带上最后已知事件（状态/seq）与原始 task/event
+            # 关联，与补偿路径同口径，详情可直接定位原始回报与关联记录。
+            try:
+                from src.domains.runtime.agents.failure_info import attach_failure_context
+                with db_lock:
+                    _prev_ev = _rt_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?",
+                        (task["event_seq"],)).fetchone()
+                attach_failure_context(
+                    _fail_info,
+                    last_known_event={"status": (_prev_ev[0] if _prev_ev else ""),
+                                      "seq": task["event_seq"]},
+                    original_task_id=task_id,
+                    original_event_seq=task["event_seq"])
+            except Exception as _ctx_e:  # noqa: BLE001 - 关联增强失败不阻断失败落库
+                log.debug(f"fail_task: attach failure context failed {task_id}: {_ctx_e}")
             update_event_complete(
                 task["event_seq"], "failed", exit_code=exit_code,
                 completed_at=datetime.now(timezone.utc).isoformat(),
@@ -12898,6 +12974,23 @@ def _acquire_task_token_lock(task_id: str):
     except Exception:
         guard.release()
         raise
+
+
+def apply_synced_session_token(task: dict, token: str) -> bool:
+    """把 claim 时同步出的有效 token 回填到返回给执行端的任务 env 快照（Issue #6513）。
+
+    ``claim`` 在读取任务行之后才调用 ``sync_task_session_token``；轮换会把旧 token 立即
+    作废并只回写 DB，若不回填 ``task["env_extra"]``，claim 响应里仍是刚被吊销的旧值，
+    执行端据此注入 shell 即报 ``Session token was revoked``。``token`` 为空（同步失败）
+    时不改动，避免抹掉可能仍有效的快照值。返回是否写入。
+    """
+    if not isinstance(task, dict) or not token:
+        return False
+    env = task.get("env_extra")
+    if not isinstance(env, dict):
+        return False
+    env["GRAPE_SESSION_TOKEN"] = token
+    return True
 
 
 def sync_task_session_token(task_id: str, force: bool = False,

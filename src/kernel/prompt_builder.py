@@ -10,6 +10,7 @@ from src.kernel.ports import tokens as _tokens
 from src.kernel.ports import vcs_cards as _vcs_cards
 from src.kernel.ports import plugins as _plugins
 from src.kernel.ports import repos as _repos
+from src.kernel import business_api_probe_metrics as _probe_metrics
 
 # 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
 _DEPLOY_ROOT = os.path.dirname(os.path.dirname(DB_PATH))
@@ -1444,6 +1445,8 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref"
                      "（来源见 `GRAPE_REVIEW_HEAD_SHA_SOURCE`：`pulls.get:head.sha` 为派发时"
                      "权威解析；`payload:*` 表示未取到权威值、可能滞后，以 `pulls get` 为准）；"
+                     "解析时点见 `GRAPE_REVIEW_HEAD_SHA_RESOLVED_AT`（长排队后该值可能早于"
+                     "当前 pulls head，执行时以现场 `pulls get` 为准）；"
                      "二者与 `pulls get` 的 head.sha 不一致时按显式失败上报，"
                      "不得静默沿用旧树；\n")
         # Issue #4842 J7：pulls get 抖动导致无法核验被审 head 时，必须显式标记未核验，
@@ -2315,6 +2318,14 @@ def _business_probe_ttl() -> float:
     except (TypeError, ValueError):
         return _BUSINESS_PROBE_DEFAULT_TTL
 
+def _business_probe_startup_ttl() -> float:
+    """启动采样结果的缓存 TTL（秒），可由 GRAPE_BUSINESS_API_PROBE_STARTUP_TTL 覆盖。"""
+    try:
+        return max(0.0, float(os.environ.get("GRAPE_BUSINESS_API_PROBE_STARTUP_TTL")
+                              or _BUSINESS_PROBE_DEFAULT_STARTUP_TTL))
+    except (TypeError, ValueError):
+        return _BUSINESS_PROBE_DEFAULT_STARTUP_TTL
+
 def _business_port() -> str:
     """本机业务 API 端口：显式配置 > GRAPE_BUSINESS_PORT > `_local_port()` 兼容默认。"""
     try:
@@ -2434,18 +2445,36 @@ def _business_probe_fail_threshold() -> int:
     except (TypeError, ValueError):
         return _BUSINESS_PROBE_FAIL_THRESHOLD
 
-def _remember_probe_result(base: str, ok: bool, detail: dict | None = None) -> None:
-    """写入探测缓存：先清过期项，再按最旧优先淘汰，保持条数上限；保留诊断明细。"""
+def _remember_probe_result(base: str, ok: bool, detail: dict | None = None,
+                           ttl: float | None = None) -> None:
+    """写入探测缓存：先清过期项，再按最旧优先淘汰，保持条数上限；保留诊断明细。
+
+    ``ttl`` 缺省用普通探测 TTL；启动期采样显式传长 TTL，使单次采样在任务期复用。
+    """
     now = time.monotonic()
-    ttl = _business_probe_ttl()
+    entry_ttl = _business_probe_ttl() if ttl is None else max(0.0, float(ttl))
     with _business_probe_lock:
-        _business_probe_cache[base] = (now, ok, detail or {})
-        stale = [k for k, rec in _business_probe_cache.items() if now - rec[0] >= ttl]
-        for k in stale:
-            _business_probe_cache.pop(k, None)
+        _business_probe_cache[base] = (now, ok, detail or {}, entry_ttl)
+        for k, rec in list(_business_probe_cache.items()):
+            rec_ttl = rec[3] if len(rec) >= 4 else _business_probe_ttl()
+            if now - rec[0] >= rec_ttl:
+                _business_probe_cache.pop(k, None)
         while len(_business_probe_cache) > _BUSINESS_PROBE_CACHE_MAX:
             oldest = min(_business_probe_cache, key=lambda k: _business_probe_cache[k][0])
             _business_probe_cache.pop(oldest, None)
+
+def _cached_probe_result(base: str) -> tuple[bool, dict] | None:
+    """取未过期的缓存探测结果 (ok, detail)；无缓存或过期返回 None（按条目 TTL）。"""
+    now = time.monotonic()
+    with _business_probe_lock:
+        record = _business_probe_cache.get(base)
+        if not record:
+            return None
+        rec_ttl = record[3] if len(record) >= 4 else _business_probe_ttl()
+        if now - record[0] >= rec_ttl:
+            return None
+        detail = record[2] if len(record) >= 3 and isinstance(record[2], dict) else {}
+        return bool(record[1]), detail
 
 def _probe_detail(base: str) -> dict:
     """取某基址最近一次探测诊断明细（无则空 dict）。"""
@@ -2478,12 +2507,10 @@ def _probe_business_api(base_url: str) -> bool:
     base = (base_url or "").strip().rstrip("/")
     if not base:
         return False
+    cached = _cached_probe_result(base)
+    if cached is not None:
+        return cached[0]
     now = time.monotonic()
-    ttl = _business_probe_ttl()
-    with _business_probe_lock:
-        cached = _business_probe_cache.get(base)
-        if cached and now - cached[0] < ttl:
-            return cached[1]
     budget = _business_probe_timeout()
     deadline = now + budget
     stages: list[dict] = []
@@ -2558,6 +2585,42 @@ def _clear_business_probe_cache() -> None:
         _business_probe_fail_streak.clear()
         _business_probe_fail_log_cache.clear()
 
+def startup_sample_business_probe(runtime_id: int = 0) -> int:
+    """启动期对业务 API 候选链采样一次，可达结果按长 TTL 缓存供任务期复用。
+
+    逐候选探测到首个可达即短路（与任务期判定一致）。可达候选按
+    ``GRAPE_BUSINESS_API_PROBE_STARTUP_TTL`` 缓存；不可达候选保留普通 TTL，
+    避免一次瞬时失败被固化成长窗口不可达。``GRAPE_BUSINESS_API_GUARD=off``
+    或该 TTL 为 0 时不探测、返回 0。返回采样候选数。
+    """
+    if _business_api_guard_mode() == "off":
+        return 0
+    ttl = _business_probe_startup_ttl()
+    if ttl <= 0:
+        return 0
+    try:
+        explicit = _norm_business_base(_tokens.get_business_api_url_explicit())
+        server_url = _norm_business_base(_tokens.get_server_base_url())
+        candidates, _local = _business_candidate_chain(runtime_id, explicit, server_url)
+    except Exception:
+        return 0
+    sampled = 0
+    for url, source in candidates:
+        if not url:
+            continue
+        ok = _probe_business_api(url)
+        if ok:
+            cached = _cached_probe_result(url)
+            detail = cached[1] if cached else _probe_detail(url)
+            _remember_probe_result(url, ok, detail, ttl=ttl)
+        _probe_metrics.observe_probe(
+            _probe_metrics.OUTCOME_REACHABLE if ok else _probe_metrics.OUTCOME_UNREACHABLE,
+            source)
+        sampled += 1
+        if ok:
+            break
+    return sampled
+
 def _log_safe(level: str, message: str) -> None:
     """审计/诊断日志尽力而为，不因日志依赖异常影响基址解析。"""
     try:
@@ -2617,13 +2680,22 @@ def _select_local_business_base(public_url: str) -> tuple[str, str]:
     返回 (基址, 命中来源)；探测失败的候选不认领来源标签，避免审计失真。
     """
     local_base = _local_business_base()
-    if _probe_business_api(local_base):
+    local_ok = _probe_business_api(local_base)
+    _probe_metrics.observe_probe(
+        _probe_metrics.OUTCOME_REACHABLE if local_ok else _probe_metrics.OUTCOME_UNREACHABLE,
+        "local_business_port")
+    if local_ok:
         return local_base, "local_business_port"
     _log_safe(
         "debug",
         "prompt_builder: local business API candidate unreachable "
         f"({_redact_url(local_base)}); falling back to server_base_url")
-    if public_url and _probe_business_api(public_url):
+    public_ok = bool(public_url) and _probe_business_api(public_url)
+    if public_url:
+        _probe_metrics.observe_probe(
+            _probe_metrics.OUTCOME_REACHABLE if public_ok else _probe_metrics.OUTCOME_UNREACHABLE,
+            "server_base_url")
+    if public_ok:
         return public_url, "server_base_url"
     _log_safe(
         "debug",
@@ -2693,14 +2765,24 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
         if mode == "off":
             # Issue #1731 旧行为：显式配置最高优先且不探测；远程直接使用对外基址。
             if explicit:
+                _probe_metrics.observe_probe(_probe_metrics.OUTCOME_GUARD_OFF, "explicit_config")
                 return explicit, "explicit_config"
             if local is False:
+                _probe_metrics.observe_probe(_probe_metrics.OUTCOME_GUARD_OFF, "server_base_url")
                 return public_url, "server_base_url"
-            return _select_local_business_base(public_url)
+            chosen, chosen_source = _select_local_business_base(public_url)
+            _probe_metrics.observe_probe(_probe_metrics.OUTCOME_GUARD_OFF, chosen_source)
+            return chosen, chosen_source
         failed: list[tuple[str, str, dict]] = []
         max_streak = 0
-        for url, source in candidates:
-            if _probe_business_api(url):
+        for idx, (url, source) in enumerate(candidates):
+            ok = _probe_business_api(url)
+            _probe_metrics.observe_probe(
+                _probe_metrics.OUTCOME_REACHABLE if ok else _probe_metrics.OUTCOME_UNREACHABLE,
+                source)
+            if ok:
+                for _u, _s in candidates[idx + 1:]:
+                    _probe_metrics.observe_probe(_probe_metrics.OUTCOME_SKIPPED, _s)
                 return url, source
             failed.append((url, source, _probe_detail(url)))
             max_streak = max(max_streak, _probe_fail_streak(url))
@@ -2726,6 +2808,7 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
                 "returns 301→404 (Issue #3766)."
             )
             if mode == "strict":
+                _probe_metrics.observe_fallback(_probe_metrics.REASON_STRICT_BLOCKED)
                 raise BusinessApiGuardError(message)
             # Issue #6023：默认 WARNING 降噪；strict 直接阻断，同基址连续 N 次
             # 真实失败才升 ERROR，保留 #3766 对 admin 前端误配的告警能力。
@@ -2733,10 +2816,13 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
                      else "warning")
             if _should_log_probe_failure(preferred[0], runtime_id):
                 _log_safe(level, message)
+            _probe_metrics.observe_fallback(_probe_metrics.REASON_UNREACHABLE_FALLBACK)
             return preferred[0], "unreachable_fallback"
         # 无任何候选（极端配置缺失）：远程 runtime 不得注入本机回环。
         if local is False:
+            _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
             return "", "unreachable_fallback"
+        _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
         return _norm_business_base(_local_business_base()), "unreachable_fallback"
     except BusinessApiGuardError:
         raise
@@ -2744,10 +2830,13 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
         pass
     # 求值异常时仍先探测本机业务端口，避免直接落到 runtime 网关（Issue #1731）。
     try:
-        return _select_local_business_base("")
+        chosen, chosen_source = _select_local_business_base("")
+        _probe_metrics.observe_fallback(_probe_metrics.REASON_EXCEPTION_FALLBACK)
+        return chosen, chosen_source
     except Exception:
         pass
     # Issue #372 §15.5: 异常 fallback 用 _local_port()，非硬编码 8080
+    _probe_metrics.observe_fallback(_probe_metrics.REASON_EXCEPTION_FALLBACK)
     return f"http://localhost:{_local_port()}", "exception_fallback"
 
 def _join_base_prefix(base_url: str, prefix: str) -> str:
@@ -2939,8 +3028,8 @@ def _collect_comment_media_for_injection(repo_key: str, owner: str, repo: str, i
 # 业务基址会让 issues/knowledge/repos 全量 404。返回回环候选前先探测业务端点，
 # 失败即跳过并回退 server_base_url。
 # 取值依据（Issue #6023 公网实测口径）：
-# - 3.0s：公网 TLS 握手 + 网关往返常超过旧 1.0s 共享预算，导致 health 探针被
-#   deadline 截断后误判不可达。3s 覆盖慢链路，同时仍把最坏等待限制在派发可接受量级。
+# - 3.0s：公网 TLS 握手 + 网关往返在更小预算下会截断 health 探针并误判不可达。
+#   3s 覆盖慢链路，同时仍把最坏等待限制在派发可接受量级。
 # - 60s：与仓库内其它事件级缓存（PR 存在性、媒体注入）同量级，覆盖一次派发风暴内复用，
 #   又能在端口修好后一分钟内自愈。
 # - 64：按「单部署最多几十个候选基址（本机口 + server_base_url + 少数多地址）」取整，
@@ -2954,7 +3043,16 @@ _BUSINESS_PROBE_CACHE_MAX = 64          # 缓存条数上限（长驻进程防�
 
 _BUSINESS_PROBE_FAIL_THRESHOLD = 3      # 同基址连续真实失败次数，达到即升 ERROR
 
-_business_probe_cache: dict = {}        # base -> (ts, ok, detail)
+# 启动期采样的长 TTL：可达候选在任务期复用该缓存，过期后才重新探测；
+# 每条目自带 TTL，普通探测与启动采样结果共存于同一缓存（Issue #6536）。
+# 五源：Spec=暂用值声明（任务期复用窗口，需覆盖典型任务生命周期）；
+#       实测=<undecided: 启动采样结果在任务期内的有效时长实测>；
+#       推导=600s 覆盖多数任务执行窗口（10min），过期重探测代价低；
+#       默认=0.0（关闭——实测缺位，禁止生产路径静默采用未测量默认值）；
+#       覆盖=GRAPE_BUSINESS_API_PROBE_STARTUP_TTL（env 可覆盖；设 >0 开启采样）。
+_BUSINESS_PROBE_DEFAULT_STARTUP_TTL = 0.0  # 秒；0=关闭启动采样，须 env 显式开启
+
+_business_probe_cache: dict = {}        # base -> (ts, ok, detail, ttl)
 
 _business_probe_fail_streak: dict = {}  # base -> 连续真实探测失败次数
 

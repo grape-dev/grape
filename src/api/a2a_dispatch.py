@@ -819,6 +819,10 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                 DELIVERY_SHA_SOURCE_API)
             ext["GRAPE_REVIEW_HEAD_SHA_SOURCE"] = (
                 fields.get("delivery_sha_source") or DELIVERY_SHA_SOURCE_API)
+            # Issue #6513：记录该 head 的解析时点，长排队后执行端可据此判断与实时
+            # pulls head 的时序差（执行时还会按 live head 再同步一次）。
+            if fields.get("delivery_sha_resolved_at"):
+                ext["GRAPE_REVIEW_HEAD_SHA_RESOLVED_AT"] = fields["delivery_sha_resolved_at"]
             if fields.get("delivery_ref"):
                 ext["GRAPE_REVIEW_HEAD_REF"] = fields["delivery_ref"]
             evt["_env_extra"] = ext

@@ -40,7 +40,12 @@ from typing import NamedTuple
 # 信封 `{files, _pagination}`（此前 GitCode/GitHub 返回顶层数组，GitLab 的 changes 由服务端解包）。
 # 属**响应结构**语义变更 → 必须递进版本，否则 CLI 按旧版本号缓存后仍按下标解析、静默取空。
 # 调用方迁移：`jq '.[]'` → `.files[]`；总数读 `_pagination.changed_files`（未知时为 null）。
-CONTRACT_VERSION = "2.3.1b1"
+# 2.3.1rc1（Issue #6514 A14）：issues list/mine/detail 响应字段 `number` 类型由 int 拓宽为
+# int|string——合成卡（assignee/pr_subscription）透出 `synthetic:<kind>:<card_id>` 而非 null。
+# 属**既有对外响应字段类型/语义变更** → 必须递进版本 + x-changelog breaking 登记。
+# 调用方迁移：严格按 int 类型断言的消费者需容忍 string（`synthetic:` 前缀与真实编号不相交）；
+# 既有真实卡消费路径行为不变（number 仍为 int）。
+CONTRACT_VERSION = "2.3.1rc1"
 
 #: 现网（已发布）契约版本，来自 help/api/openapi-baseline.json 的发布快照。
 # 2026-11-27 promote：2.3.0 发布冻结快照落盘（contracts/released/2.3.0.json，release_index=2），

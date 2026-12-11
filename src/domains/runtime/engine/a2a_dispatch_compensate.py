@@ -129,6 +129,70 @@ def claim_dispatch_compensation(seq: int, idempotency_key: str = "") -> dict | N
         return dict(marker)
 
 
+def _merge_superseded_error(errors_raw, seq: int) -> str:
+    """在失败快照 errors 追加「已被兜底接管」结构化条目（去重、保留原判定明细）。"""
+    from src.kernel.task_states import SUPERSEDED_ERROR_CODE
+    try:
+        parsed = json.loads(errors_raw) if errors_raw else []
+    except (TypeError, ValueError):
+        parsed = [str(errors_raw)] if errors_raw else []
+    if not isinstance(parsed, list):
+        parsed = [parsed]
+    entry = {
+        "error_code": SUPERSEDED_ERROR_CODE,
+        "note": ("派发失败快照已由同事件兜底补偿接管；该行不再计为业务失败，"
+                 "事件继续由兜底引擎执行"),
+        "event_seq": int(seq),
+    }
+    if not any(isinstance(e, dict) and e.get("error_code") == SUPERSEDED_ERROR_CODE
+               for e in parsed):
+        parsed.append(entry)
+    return json.dumps(parsed, ensure_ascii=False)
+
+
+def reconcile_failed_snapshot(seq: int, outcome: str = "") -> int:
+    """兜底成功后回写同事件的派发失败快照（Issue #6475）。
+
+    派发期 engine_unavailable 会落一条 completed_at==created_at 的 failed 快照；
+    同一事件随后被兜底引擎成功执行时，该快照若不收敛，就会与成功 event 并存，
+    污染失败率与可观测性。这里把该事件下仍为 failed 的快照改判为非业务失败终态
+    （cancelled + 结构化 superseded 错误码），真实执行由兜底任务行承载。
+    仅 ``outcome=dispatched`` 生效；返回改判行数。
+    """
+    if str(outcome or "").strip().lower() != "dispatched":
+        return 0
+    try:
+        from src.kernel.owner_db import owner_db, owner_lock
+        from src.kernel.task_states import SUPERSEDED_TASK_STATUS
+        db = owner_db("runtime")
+        lock = owner_lock("runtime")
+        now = _now_iso()
+        with lock:
+            c = db.cursor()
+            # 只改判派发失败快照（result_text 为空、从未产出结论），真实执行失败
+            # （有 result_text / 执行痕迹）不在此列，避免误伤业务失败记录。
+            rows = c.execute(
+                "SELECT id, errors FROM agent_tasks "
+                "WHERE event_seq=? AND status='failed' "
+                "AND COALESCE(result_text,'')=''",
+                (int(seq),)).fetchall()
+            for task_id, errors_raw in rows or []:
+                c.execute(
+                    "UPDATE agent_tasks SET status=?, exit_code=-1, completed_at=?, "
+                    "result_text=?, errors=? WHERE id=? AND status='failed'",
+                    (SUPERSEDED_TASK_STATUS, now,
+                     "派发失败快照已由兜底补偿接管，事件继续执行",
+                     _merge_superseded_error(errors_raw, seq), task_id))
+            db.commit()
+        if rows:
+            log.info(f"A2A #6475: reconciled {len(rows)} failed snapshot(s) "
+                     f"superseded by compensation seq={seq}")
+        return len(rows or [])
+    except Exception as e:  # noqa: BLE001 - 收敛失败只留痕，不回滚已成功的补偿
+        log.warning(f"A2A #6475: reconcile failed snapshot failed seq={seq}: {e}")
+        return 0
+
+
 def record_compensation_outcome(seq: int, outcome: str, *,
                                 status: str = "", error: str = "") -> dict:
     patch = {
@@ -142,6 +206,8 @@ def record_compensation_outcome(seq: int, outcome: str, *,
     _updated = _update_marker(seq, patch)
     if str(outcome or "").strip() == "dispatched":
         _metrics_compensation_inc("applied")
+        # Issue #6475：兜底成功 → 回写原派发失败快照终态，消除失败/成功并存。
+        reconcile_failed_snapshot(seq, outcome)
     return _updated
 
 

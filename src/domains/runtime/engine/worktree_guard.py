@@ -65,6 +65,7 @@ _MAX_FILE_BYTES = 5 * 1024 * 1024  # 指纹/扫描单文件上限（超大文件
 _SENSITIVE_BASENAMES = (
     ".grape-workspace.json",
     ".grape-workspace-lease.json",
+    ".grape-workspace-children.json",
     ".git-askpass.sh",
     ".git-askpass-wrapper.sh",
 )
@@ -88,6 +89,7 @@ WORKSPACE_EXCLUDE_PATTERNS = (
     _SESSION_TOKEN_GLOB,
     ".grape-workspace.json",
     ".grape-workspace-lease.json",
+    ".grape-workspace-children.json",
     ".git-askpass.sh",
     ".git-askpass-wrapper.sh",
     ".m2/",
@@ -2840,3 +2842,303 @@ def readonly_gitdir_degradation_hint(gitdir: str, reason: str = "",
         "push to the PR head; (3) when the push lease baseline cannot be aligned with the "
         f"real remote ref, retry explicitly: {_lease} "
         "(Issue #4972).")
+
+
+# ===========================================================================
+# Issue #6500：派发前工作区一致性预检 + 基线 mismatch 决定/应用分离自愈
+#
+# 现场：`workspace baseline mismatch` 仅比对+判死，工作区被后台回收/Windows 文件
+# 占用/HEAD 受损后无自动恢复路径，同一坏工作区逐轮重派仍判死（24h 20 条）。
+# 本组函数把「决定」与「执行」拆开：
+#   - precheck_workspace_consistency：派发前只读预检 head 可解析 + 无占用；
+#   - decide_baseline_recovery_reconcile：只读产出结构化重建决定；
+#   - apply_baseline_recovery_reconcile：存档（dirty.patch/untracked）→ 重置基线
+#     → 重放 dirty patch → 校验，重试一次后才由调用方判死。
+# ===========================================================================
+
+# Git 运行期锁文件名（占用/上次异常残留的判据；Windows 上文件被占用同样命中）。
+_GIT_LOCK_FILENAMES = (
+    "index.lock", "HEAD.lock", "config.lock", "shallow.lock",
+    "packed-refs.lock", "worktree.lock",
+)
+
+PRECHECK_OK = "ok"
+PRECHECK_REBUILD = "rebuild"
+PRECHECK_REASON_HEAD_UNRESOLVABLE = "head_unresolvable"
+PRECHECK_REASON_OCCUPIED = "worktree_occupied"
+PRECHECK_REASON_NOT_GIT = "not_git_repo"
+
+BASELINE_RECOVERY_NOOP = "noop"
+BASELINE_RECOVERY_RESET_REPLAY = "reset_replay"
+BASELINE_RECOVERY_UNRECOVERABLE = "unrecoverable"
+
+# 可由「重置基线 + 重放」自愈的原因：不依赖已提交的本地历史（脏树/纯落后/
+# HEAD 不可读/占用/ff 失败）。有未推送本地提交的分叉在 _UNRECOVERABLE 中排除。
+_RECOVERABLE_REASONS = frozenset({
+    "head_unreachable", "head_unresolvable", "count_parse_failed",
+    "ff_failed", "diverged", "stale_baseline_dirty", "stale_baseline_unreadable",
+    "stale_baseline_reset_failed", "stale_baseline_ahead_unknown",
+    "worktree_occupied", "not_git_repo",
+})
+# 既 ahead 又 behind 且本地有未推送提交：保留原 fail-closed（分支级自愈已尝试过，
+# 再 reset 会丢已提交工作）。
+_UNRECOVERABLE_AHEAD_REASONS = frozenset({"diverged_unaligned", "diverged"})
+
+
+def _worktree_gitdir(wt_dir: str) -> str:
+    """worktree 的 gitdir：``<wt>/.git`` 目录本身，或 ``gitdir:`` 文件指向路径。"""
+    dot = os.path.join(wt_dir, ".git")
+    if os.path.isdir(dot):
+        return dot
+    if os.path.isfile(dot):
+        try:
+            with open(dot, "r", encoding="utf-8") as fh:
+                first = fh.readline().strip()
+            if first.startswith("gitdir:"):
+                return os.path.normpath(
+                    os.path.join(wt_dir, first.split(":", 1)[1].strip()))
+        except Exception:  # noqa: BLE001 - 指针损坏按无 gitdir 处理
+            return ""
+    return ""
+
+
+def detect_worktree_lock_files(wt_dir: str) -> list:
+    """返回 worktree 本地 gitdir 下现存的 git 运行期锁文件路径（占用判据）。
+
+    只探测 worktree 私有 gitdir，不探测共享 commondir：共享锁由主仓统一管理，
+    误删会波及同仓其它工作树。顺序稳定便于断言。
+    """
+    gd = _worktree_gitdir(wt_dir)
+    if not gd:
+        return []
+    found = []
+    for name in _GIT_LOCK_FILENAMES:
+        p = os.path.join(gd, name)
+        if os.path.exists(p):
+            found.append(p)
+    return found
+
+
+def _clear_stale_git_locks(wt_dir: str) -> list:
+    """清理 worktree 私有 gitdir 下的锁文件（占用重建的前置；失败静默）。
+
+    仅供派发前/重建路径调用：任务开工时该工作树本应空闲，残留锁来自上次异常退出
+    （进程崩溃/被杀）。真实并发占用（Windows 被别进程持有）时删除会失败——此处
+    忽略，由后续 git 操作如实报错，调用方保留现场不静默复用。
+    """
+    removed = []
+    for p in detect_worktree_lock_files(wt_dir):
+        try:
+            os.remove(p)
+            removed.append(p)
+        except OSError as e:
+            log.warning(f"worktree guard: stale lock remove failed {p}: {e}")
+    if removed:
+        log.warning(f"worktree guard: cleared {len(removed)} stale git lock(s) "
+                    f"in {wt_dir}")
+    return removed
+
+
+def _worktree_head_sha(wt_dir: str, token: str = "") -> str:
+    from src.domains.runtime.engine.repogit import _run_git
+    r = _run_git(["-C", wt_dir, "rev-parse", "HEAD"], token=token)
+    if r is None or r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()
+
+
+def precheck_workspace_consistency(wt_dir: str, token: str = "") -> dict:
+    """派发前工作区一致性预检（只读）：head 可解析 + 无占用。
+
+    Returns:
+        ``{ok, action, reason, head_sha, head_resolvable, lock_files}``。
+        ``action`` ∈ ``{ok, rebuild}``：``rebuild`` 表示工作树不可自证可用（HEAD 不可
+        解析 / 存在 git 运行期锁文件 / 非 git 目录），调用方应走重建路径，**不得**据此
+        直接判死——Windows 文件占用同样落到 rebuild，由 archive→remove→add 或就地
+        重置修复（对齐 #6472/#6447 工作区生命周期口径）。
+    """
+    out = {"ok": True, "action": PRECHECK_OK, "reason": "", "head_sha": "",
+           "head_resolvable": True, "lock_files": []}
+    if not wt_dir or not os.path.isdir(wt_dir):
+        out.update(ok=False, action=PRECHECK_REBUILD,
+                   reason=PRECHECK_REASON_NOT_GIT, head_resolvable=False)
+        return out
+    if not _worktree_gitdir(wt_dir):
+        out.update(ok=False, action=PRECHECK_REBUILD,
+                   reason=PRECHECK_REASON_NOT_GIT, head_resolvable=False)
+        return out
+    locks = detect_worktree_lock_files(wt_dir)
+    out["lock_files"] = locks
+    head = _worktree_head_sha(wt_dir, token=token)
+    out["head_sha"] = head
+    out["head_resolvable"] = bool(head)
+    if not head:
+        out.update(ok=False, action=PRECHECK_REBUILD,
+                   reason=PRECHECK_REASON_HEAD_UNRESOLVABLE)
+        return out
+    if locks:
+        out.update(ok=False, action=PRECHECK_REBUILD,
+                   reason=PRECHECK_REASON_OCCUPIED)
+        return out
+    return out
+
+
+def decide_baseline_recovery_reconcile(wt_dir: str, *, expected_baseline: str = "",
+                                       actual_head: str = "", ahead=None, behind=None,
+                                       reason: str = "", token: str = "") -> dict:
+    """决定是否对 baseline mismatch 做自愈重置（只读，零副作用）。
+
+    决定与执行分离：本函数只产出结构化决定，不改工作区、不删文件。``action``：
+    - ``noop``：无需自愈（未命中任何可重建情形）；
+    - ``reset_replay``：存档后重置到基线、重放 dirty patch、校验后重试一次；
+    - ``unrecoverable``：不可自愈（有未推送本地提交的既 ahead 又 behind 分叉等），
+      保留原 fail-closed 语义，交由分支级自愈/人工处置。
+
+    Returns:
+        ``{action, reason, expected_baseline, actual_head, ahead, behind, dirty,
+        untracked, head_resolvable, lock_files, precheck}``。
+    """
+    pre = precheck_workspace_consistency(wt_dir, token=token)
+    out = {"action": BASELINE_RECOVERY_NOOP, "reason": reason or "",
+           "expected_baseline": expected_baseline or "",
+           "actual_head": actual_head or "", "ahead": ahead, "behind": behind,
+           "dirty": 0, "untracked": 0,
+           "head_resolvable": pre.get("head_resolvable"),
+           "lock_files": list(pre.get("lock_files") or []),
+           "precheck": pre}
+    if not wt_dir or not os.path.isdir(wt_dir):
+        out["action"] = BASELINE_RECOVERY_UNRECOVERABLE
+        return out
+    try:
+        risk = collect_reset_risk(wt_dir, token=token,
+                                  base_branch=expected_baseline)
+    except Exception as e:  # noqa: BLE001 - 探测失败按无改动处理，不误判
+        log.warning(f"worktree guard: recovery risk probe failed {wt_dir}: {e}")
+        risk = {}
+    out["dirty"] = int(risk.get("dirty_count") or 0) if risk else 0
+    out["untracked"] = int(risk.get("untracked_count") or 0) if risk else 0
+    # HEAD 不可解析 / 存在运行期锁文件 → 重建（先试修复，不当场判死）。
+    if pre.get("action") == PRECHECK_REBUILD:
+        out["action"] = BASELINE_RECOVERY_RESET_REPLAY
+        out["reason"] = pre.get("reason") or reason or "precheck_rebuild"
+        return out
+    ahead_i = ahead if isinstance(ahead, int) else -1
+    if reason in _UNRECOVERABLE_AHEAD_REASONS and ahead_i > 0:
+        out["action"] = BASELINE_RECOVERY_UNRECOVERABLE
+        return out
+    # 有未提交/未跟踪改动：存档后重置+重放（保留 dirty.patch/untracked 快照）。
+    if out["dirty"] > 0 or out["untracked"] > 0:
+        out["action"] = BASELINE_RECOVERY_RESET_REPLAY
+        return out
+    if reason in _RECOVERABLE_REASONS or (ahead_i == 0 and int(behind or 0) > 0):
+        out["action"] = BASELINE_RECOVERY_RESET_REPLAY
+        return out
+    return out
+
+
+def apply_baseline_recovery_reconcile(wt_dir: str, repo_key: str, issue_num,
+                                      agent_type: str, decision: dict, *,
+                                      token: str = "", reason: str = "",
+                                      task_id: str = "") -> dict:
+    """执行基线自愈（存档 → 重置基线 → 重放 dirty patch → 校验）。
+
+    严格执行 ``decision``：仅 ``reset_replay`` 动手；其它决定原样返回不产生副作用。
+    任一步失败保留现场并 ``ok=False``，调用方据此按原 fail-closed 语义处置（不静默
+    复用坏树）。成功时对新 HEAD 复算 ahead/behind，``behind`` 必须归零。
+
+    HEAD 不可解析（篡改/损坏）时不做存档（bundle 依赖 HEAD，无从打包），直接
+    ``reset --hard origin/<baseline>`` 修复 HEAD；未跟踪文件不受 reset 影响而保留。
+
+    Returns:
+        ``{ok, action, reason, head_before, head_after, ahead, behind, archive_dir,
+        dirty_patch, replay_status, replay_reason, lock_cleared}``。
+    """
+    from src.domains.runtime.engine.repogit import _run_git, _worktree_state
+
+    out = {"ok": False, "action": (decision or {}).get("action", ""),
+           "reason": "", "head_before": "", "head_after": "", "ahead": None,
+           "behind": None, "archive_dir": "", "dirty_patch": "",
+           "replay_status": "", "replay_reason": "", "lock_cleared": []}
+    if not wt_dir or not os.path.isdir(wt_dir):
+        out["reason"] = "no_worktree"
+        return out
+    if (decision or {}).get("action") != BASELINE_RECOVERY_RESET_REPLAY:
+        out["reason"] = "not_reset_replay"
+        return out
+    expected = str((decision or {}).get("expected_baseline") or "").strip()
+    if not expected:
+        out["reason"] = "no_baseline"
+        return out
+    _, _, head_before = _worktree_state(wt_dir, token=token)
+    out["head_before"] = head_before or ""
+    head_readable = bool(head_before)
+    # 占用重建：清掉上次异常退出的残留锁，后续 git 操作才可能成功（真实并发占用会
+    # 删除失败，保留现场由调用方判死）。
+    if decision.get("lock_files"):
+        out["lock_cleared"] = _clear_stale_git_locks(wt_dir)
+    if head_readable:
+        # 1) 存证：dirty.patch + untracked 快照（对齐 #6372，绝不丢未提交改动）。
+        arch = archive_worktree_before_reset(
+            wt_dir, repo_key, issue_num, agent_type, token=token,
+            base_branch=expected, reason=reason or "baseline_mismatch",
+            task_id=task_id)
+        out["archive_dir"] = str(arch.get("archive_dir") or "")
+        if not arch.get("ok"):
+            out["reason"] = f"archive_refused:{arch.get('error') or ''}"
+            return out
+    # 2) 重置到基线（drop 本地临时改动，已由存证保全；HEAD 损坏时此举自动修复）。
+    rr = _run_git(["-C", wt_dir, "reset", "--hard", f"origin/{expected}"],
+                  token=token)
+    if rr is None or rr.returncode != 0:
+        _err = ((rr.stderr if rr is not None else "") or "")
+        if "index.lock" in _err or "File exists" in _err:
+            out["lock_cleared"] = _clear_stale_git_locks(wt_dir)
+            rr = _run_git(["-C", wt_dir, "reset", "--hard", f"origin/{expected}"],
+                          token=token)
+        if rr is None or rr.returncode != 0:
+            out["reason"] = "reset_failed"
+            return out
+    # 3) 重放 dirty patch（仅 HEAD 可读、确有存证时；幂等）。
+    if head_readable:
+        try:
+            rec = reconcile_archived_dirty_patch(
+                wt_dir, repo_key, issue_num, agent_type, token=token)
+        except Exception as e:  # noqa: BLE001 - 重放异常不得伪装成已恢复
+            rec = {"status": "error", "reason": str(e)[:200], "patch_path": ""}
+        out["replay_status"] = rec.get("status") or ""
+        out["replay_reason"] = rec.get("reason") or ""
+        out["dirty_patch"] = rec.get("patch_path") or ""
+        if out["replay_status"] == "conflict":
+            # 冲突：回到干净基线（不留半成品/冲突标记），归档现场即取证；
+            # 调用方按原语义失败，下一轮可按归档人工/自动处置。
+            _run_git(["-C", wt_dir, "reset", "--hard", f"origin/{expected}"],
+                     token=token)
+            out["reason"] = "replay_conflict"
+            return out
+    # 4) 校验：behind 必须归零（不允许"重置了但仍在基线后"）。
+    b = _run_git(["-C", wt_dir, "rev-list", "--left-right", "--count",
+                  f"HEAD...origin/{expected}"], token=token)
+    if b is None or b.returncode != 0:
+        out["reason"] = "count_unreadable"
+        return out
+    try:
+        ahead_s, behind_s = (b.stdout or "").split()[:2]
+        out["ahead"], out["behind"] = int(ahead_s), int(behind_s)
+    except Exception:  # noqa: BLE001 - 计数不可解析按失败处理
+        out["reason"] = "count_parse_failed"
+        return out
+    _, _, head_after = _worktree_state(wt_dir, token=token)
+    out["head_after"] = head_after or ""
+    if out["behind"] != 0:
+        out["reason"] = "behind_not_zero"
+        return out
+    out["ok"] = True
+    out["reason"] = "recovered"
+    log.warning(
+        f"worktree guard: baseline recovery recovered issue={issue_num} "
+        f"agent={agent_type} path={wt_dir} baseline={expected} "
+        f"head={ (out['head_before'] or '-')[:12] }->{ (out['head_after'] or '-')[:12] } "
+        f"ahead={out['ahead']} behind={out['behind']} "
+        f"replay={out['replay_status'] or 'skipped'} "
+        f"archive={out['archive_dir'] or '-'}")
+    return out

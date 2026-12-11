@@ -452,7 +452,8 @@ def evaluate_engine_dispatch_batch(runtime_ids: list, thresholds: dict | None = 
     for rid in runtime_ids or []:
         try:
             _rid = int(rid)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as _re:
+            log.debug(f"dispatch decision: skip non-numeric runtime id {rid!r}: {_re}")
             continue
         if not _rid or _rid in seen:
             continue
@@ -594,6 +595,56 @@ def format_dispatch_failure_reason(detail: dict, fallback: str = "") -> str:
     if lines:
         return f"{summary}；候选判定：{lines}"
     return summary
+
+
+#: engine_unavailable 失败快照错误码（errors 列结构化首项与普通文本共用）。
+ERROR_CODE_ENGINE_UNAVAILABLE = "engine_unavailable"
+
+
+def _candidate_summary(candidate: dict) -> dict:
+    """候选判定明细压缩为可归档字段（保留 runtime 与排除原因，Issue #6475）。"""
+    return {
+        "runtime_id": candidate.get("engine_id"),
+        "name": candidate.get("name") or "",
+        "reason_code": candidate.get("reason_code") or "",
+        "reason_codes": list(candidate.get("reason_codes") or []),
+        "heartbeat": {
+            "last_seen_at": (candidate.get("heartbeat") or {}).get("last_seen_at") or "",
+            "age_seconds": (candidate.get("heartbeat") or {}).get("age_seconds"),
+            "overdue": (candidate.get("heartbeat") or {}).get("overdue"),
+        },
+        "health_score": candidate.get("health_score"),
+        "health_threshold": candidate.get("health_threshold"),
+        "failure_rate": candidate.get("failure_rate"),
+        "consecutive_failures": candidate.get("consecutive_failures"),
+        "matched_rules": list(candidate.get("matched_rules") or []),
+    }
+
+
+def build_engine_unavailable_errors(detail: dict | None,
+                                    fallback: str = "") -> str:
+    """把派发失败明细序列化为错误快照的 ``errors`` 列（Issue #6475）。
+
+    产出 JSON 列表：``[summary, structured]``。``summary`` 供人读，``structured``
+    带 ``reason_code``/``reason_codes`` 与逐候选 runtime + 排除原因——失败快照
+    不再只落一句笼统的「无可用引擎」，误判时可据 errors 直接定位候选与门槛。
+    无明细时回退历史单行文案，保持存量消费方兼容。
+    """
+    import json as _json
+    d = detail if isinstance(detail, dict) else {}
+    summary = d.get("summary") or fallback or (
+        "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+    structured = {
+        "error_code": ERROR_CODE_ENGINE_UNAVAILABLE,
+        "reason_code": d.get("reason_code") or ERROR_CODE_ENGINE_UNAVAILABLE,
+        "reason_codes": list(d.get("reason_codes") or []),
+        "all_offline": bool(d.get("all_offline")),
+        "scene_id": d.get("scene_id") or "",
+        "agent_type": d.get("agent_type") or "",
+        "candidates": [_candidate_summary(c) for c in (d.get("candidates") or [])],
+        "thresholds": d.get("thresholds"),
+    }
+    return _json.dumps([summary, structured], ensure_ascii=False)
 
 
 def scene_binding_runtime_ids(scene_id: str, agent_type: str, repo_key: str = "",

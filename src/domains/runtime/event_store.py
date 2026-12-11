@@ -21,6 +21,10 @@ from src.domains.runtime.agents.failure_info import (
     failure_info_json,
     parse_failure_info,
 )
+from src.domains.runtime.agents.tasks_complete_check import (
+    apply_missing_tasks_complete,
+    annotate_result as _annotate_missing_tasks_complete,
+)
 
 _EVENTS_COLUMNS_CACHE = None
 
@@ -2511,6 +2515,80 @@ def _event_owner_mismatch(actual_repo, actual_issue, expect_repo, expect_issue) 
     return _act_issue != _exp_issue
 
 
+def _completion_check_messages(c, seq: int, task_id: str = "", agent_logs=None) -> list:
+    """取本次失败的 task_messages（回退 agent_logs）供收尾调用检查。
+
+    复用调用方已持有的游标 ``c``（同一连接/事务），避免在事件终态锁内嵌套获取
+    ``db_lock``。优先按 ``task_id`` 查 task_messages；缺省时按 ``event_seq`` 关联
+    找回任务；两类来源都为空时返回空列表（调用方据此不判定，防止误报）。
+    """
+    _tid = str(task_id or "").strip()
+    if not _tid and seq:
+        try:
+            row = c.execute(
+                "SELECT id FROM agent_tasks WHERE event_seq=? LIMIT 1", (seq,)).fetchone()
+            _tid = str(row[0] or "") if row else ""
+        except Exception as e:  # noqa: BLE001 - 归因增强不得影响失败落库
+            log.debug(f"completion check task lookup failed seq={seq}: {e}")
+    if _tid:
+        try:
+            rows = c.execute(
+                "SELECT type, content, input_json, actor FROM task_messages "
+                "WHERE task_id=? ORDER BY seq", (_tid,)).fetchall()
+            if rows:
+                return [{"type": r[0], "content": r[1] or "",
+                         "input_json": r[2] or "",
+                         "actor": (r[3] if len(r) > 3 else "agent") or "agent"}
+                        for r in rows]
+        except Exception as e:  # noqa: BLE001 - 表缺失/查询失败时回退日志
+            log.debug(f"completion check task_messages read failed task={_tid}: {e}")
+    # #4366：生产日志写 grape_t_event_agent_logs 子表，旧列 events.agent_logs 存量置 NULL。
+    # 回退必须两者都读：子表是权威结构（type/data），旧列兼容 direct 路径的 {time,type,msg}。
+    legacy_items = []
+    try:
+        row = c.execute("SELECT agent_logs FROM events WHERE seq=?", (seq,)).fetchone()
+        legacy_items = _agent_logs_from_legacy_items(row[0] if row else None)
+    except Exception as e:  # noqa: BLE001 - 旧列解析失败等同于无日志
+        log.debug(f"completion check agent_logs read failed seq={seq}: {e}")
+    sub_items = list(agent_logs) if agent_logs else []
+    try:
+        rows = c.execute(
+            f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
+            "WHERE event_seq=? ORDER BY idx", (seq,)).fetchall()
+        sub_items.extend(_agent_log_row_item(r) for r in rows)
+    except Exception as e:  # noqa: BLE001 - 子表缺失/读取失败时只用旧列
+        log.debug(f"completion check agent_event_logs read failed seq={seq}: {e}")
+    return _merge_completion_logs(legacy_items, sub_items)
+
+
+def _merge_completion_logs(legacy_items: list, sub_items: list) -> list:
+    """合并旧列与子表日志并去重：旧列在前、子表在后（保持时间序）。
+
+    与 ``get_agent_logs`` 共用条目形态，但去重键额外包含 ``msg``——direct 旧列
+    条目只有 ``{time,type,msg}``，不带 ``data``，不能按 ``data`` 判重。
+    """
+    seen = set()
+    merged = []
+    for item in list(legacy_items) + list(sub_items):
+        if not isinstance(item, dict):
+            item = {"type": "log", "data": item}
+        payload = item.get("data")
+        if payload is None:
+            payload = item.get("msg")
+        try:
+            payload_key = json.dumps(payload, ensure_ascii=False, default=str,
+                                     sort_keys=True)
+        except Exception:
+            payload_key = str(payload)
+        key = (str(item.get("type") or "log"),
+               str(item.get("ts") or item.get("time") or ""), payload_key)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+    return merged
+
+
 def update_event_status(seq: int, status: str, result: str = "", exit_code: int = None,
                         failure_info: dict = None, repo_key: str = "", issue_id: str = ""):
     """更新事件状态（含终态保护）。
@@ -2593,6 +2671,9 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                 _reason = result or (
                     _FALLBACK_REASON if _need_fallback else (cur[0] if cur else _FALLBACK_REASON))
                 _exit = exit_code if exit_code is not None else (cur[1] if cur and cur[1] is not None else 1)
+                # 归因判定用真实退出码：调用方未传且库里未知时不触发（与
+                # update_event_complete 的 None 不判定口径一致），_exit 仅用于展示兜底。
+                _check_exit = exit_code if exit_code is not None else (cur[1] if cur else None)
                 _completed = (cur[2] if cur and cur[2] else
                               datetime.now(_tz.utc).isoformat())
                 _agent_type = (cur[3] or "") if cur else ""
@@ -2606,6 +2687,12 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                     _failure_value = finalize_failure_info(
                         failure_info, result=_reason, exit_code=_exit,
                         agent=_agent_type, runtime=_runtime)
+                    if _agent_type == "coding":
+                        _tc_messages = _completion_check_messages(c, seq)
+                        _failure_value = apply_missing_tasks_complete(
+                            _failure_value, messages=_tc_messages, exit_code=_check_exit,
+                            agent_type=_agent_type)
+                        _reason = _annotate_missing_tasks_complete(_reason, _failure_value)
                     _failure_sql = ", failure_info=?"
                     _failure_param = (failure_info_json(_failure_value),)
                 # Issue #2432：失败终态落库失败节点名（执行失败/超时/重试耗尽统一走此入口）
@@ -3046,10 +3133,20 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                             _failure_value = finalize_failure_info(
                                 failure_info, result=result, exit_code=exit_code,
                                 agent=_agent_type, runtime=_runtime)
+                            # coding 失败检查 tasks complete 收尾调用，缺失时归因
+                            # MissingTasksComplete 并透出到事件 result。
+                            if _agent_type == "coding":
+                                _tc_messages = _completion_check_messages(
+                                    c, seq, task_id, agent_logs)
+                                _failure_value = apply_missing_tasks_complete(
+                                    _failure_value, messages=_tc_messages,
+                                    exit_code=exit_code, agent_type=_agent_type)
                             if _result_was_empty and _raw_failure_info.get("message"):
                                 result = (f"[{_failure_value['error_type']}/"
                                           f"{_failure_value['phase_label']}] "
                                           f"{_failure_value['message']}")[:500]
+                            result = _annotate_missing_tasks_complete(
+                                result, _failure_value)
                             if _events_column_exists(c, "failure_info"):
                                 _failure_sql = ", failure_info=?"
                                 _failure_param = (failure_info_json(_failure_value),)

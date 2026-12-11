@@ -672,6 +672,8 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        compensation_attempted: bool = False,
                        compensation_exhausted: bool = False,
                        suggested_command: str = "",
+                       task_complete_calls=None, last_agent_message: str = "",
+                       upstream_message: str = "",
                        sandbox_id=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
@@ -731,6 +733,20 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _upstream = _clip(upstream_error_type, MAX_ERROR_TYPE)
     if _upstream and _upstream != info["error_type"]:
         info["upstream_error_type"] = _upstream
+    # MissingTasksComplete 归因的次级证据字段（原始消息 + 收尾调用次数）。
+    if task_complete_calls is not None:
+        try:
+            info["task_complete_calls"] = int(task_complete_calls)
+        except (TypeError, ValueError):
+            import logging
+            logging.getLogger("devops-bot").warning(
+                "failure_info: invalid task_complete_calls %r, skipping", task_complete_calls)
+    _last_msg = _clip(last_agent_message, MAX_MESSAGE)
+    if _last_msg:
+        info["last_agent_message"] = _last_msg
+    _upstream_msg = _clip(upstream_message, MAX_MESSAGE)
+    if _upstream_msg and _upstream_msg != info["message"]:
+        info["upstream_message"] = _upstream_msg
     _cause = _clip(cause, MAX_MESSAGE)
     if _cause:
         info["cause"] = _cause
@@ -849,6 +865,38 @@ def parse_failure_info(raw) -> dict:
         out["compensation_exhausted"] = bool(data.get("compensation_exhausted"))
     if data.get("suggested_command"):
         out["suggested_command"] = _clip(data.get("suggested_command"), MAX_MESSAGE)
+    # Issue #6511：补偿时透传的原始证据（最后已知事件 / 原始 task/event 关联）。
+    # 读取侧必须原样保留，否则 sweeper 补偿后详情只能看到笼统的「原始回报丢失」。
+    if isinstance(data.get("last_known_event"), dict):
+        _lke = data.get("last_known_event") or {}
+        _lke_out = {}
+        if _lke.get("status") is not None:
+            _lke_out["status"] = _clip(_lke.get("status"), MAX_PHASE)
+        if _lke.get("seq") is not None:
+            _lke_out["seq"] = _lke.get("seq")
+        if _lke_out:
+            out["last_known_event"] = _lke_out
+    if data.get("original_task_id"):
+        out["original_task_id"] = _clip(data.get("original_task_id"), MAX_ACTOR)
+    if data.get("original_event_seq") is not None:
+        out["original_event_seq"] = data.get("original_event_seq")
+    if data.get("stack_summary"):
+        out["stack_summary"] = _clip(data.get("stack_summary"), MAX_MESSAGE)
+    if "original_report_missing" in data:
+        out["original_report_missing"] = bool(data.get("original_report_missing"))
+    # MissingTasksComplete 归因的次级字段随失败原因读回，事件详情可直接判定。
+    if "task_complete_calls" in data and data.get("task_complete_calls") is not None:
+        try:
+            out["task_complete_calls"] = int(data.get("task_complete_calls"))
+        except (TypeError, ValueError):
+            import logging
+            logging.getLogger("devops-bot").warning(
+                "failure_info: invalid task_complete_calls in stored data %r, skipping",
+                data.get("task_complete_calls"))
+    if data.get("last_agent_message"):
+        out["last_agent_message"] = _clip(data.get("last_agent_message"), MAX_MESSAGE)
+    if data.get("upstream_message"):
+        out["upstream_message"] = _clip(data.get("upstream_message"), MAX_MESSAGE)
     return out
 
 
@@ -884,7 +932,7 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         phase=info.get("phase") or "",
         error_type=info.get("error_type") or "")
     cause = info.get("cause", "") or cause
-    return build_failure_info(
+    finalized = build_failure_info(
         error_type=error_type,
         phase=phase,
         phase_label=info.get("phase_label", ""),
@@ -915,8 +963,20 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         compensation_attempted=bool(info.get("compensation_attempted")),
         compensation_exhausted=bool(info.get("compensation_exhausted")),
         suggested_command=info.get("suggested_command", ""),
+        task_complete_calls=info.get("task_complete_calls"),
+        last_agent_message=info.get("last_agent_message", ""),
+        upstream_message=info.get("upstream_message", ""),
         sandbox_id=info.get("sandbox_id"),
     )
+    # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
+    # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
+    if info.get("stack_summary"):
+        finalized["stack_summary"] = _clip(info.get("stack_summary"), MAX_MESSAGE)
+    return attach_failure_context(
+        finalized, last_known_event=info.get("last_known_event"),
+        original_task_id=info.get("original_task_id") or "",
+        original_event_seq=info.get("original_event_seq"),
+        original_report_missing=bool(info.get("original_report_missing")))
 
 
 def fallback_failure_info(result: str = "", exit_code=None, agent: str = "",
@@ -1177,6 +1237,138 @@ def failure_info_for_cascade(*, task_status: str = "", result: str = "",
         exit_code=exit_code,
         upstream_error_type=upstream,
         cause=cause)
+
+
+def normalize_task_errors(errors) -> list:
+    """agent_tasks.errors（JSON 列表 / 原文）→ 归因可消费的列表。
+
+    ``errors`` 列既可能是 JSON 数组（结构化条目），也可能是历史原文；
+    ``failure_info_for_exit`` 只接受可迭代条目，这里统一归一，解析失败按原文单条。
+    """
+    if errors is None:
+        return []
+    if isinstance(errors, (list, tuple)):
+        return list(errors)
+    text = str(errors or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return [text]
+        return list(parsed) if isinstance(parsed, list) else [parsed]
+    return [text]
+
+
+def _original_error_evidence(errors, result: str) -> str:
+    """原始任务是否留有可归因的失败证据（非空文本/结构化条目）。"""
+    for entry in errors or []:
+        if isinstance(entry, dict):
+            if str(entry.get("message") or entry.get("error") or entry.get("error_code") or "").strip():
+                return "present"
+        elif str(entry or "").strip():
+            return "present"
+    if str(result or "").strip():
+        return "present"
+    return ""
+
+
+def attach_failure_context(info: dict, *, last_known_event=None,
+                           original_task_id: str = "", original_event_seq=None,
+                           original_report_missing: bool = False) -> dict:
+    """Issue #6511：给失败归因附加原始 task/event 关联与最后已知事件。
+
+    补偿路径必须能在事件详情里追溯「原始 task / 原始 event / 最后已知事件状态」；
+    原始证据缺失时由调用方置 ``original_report_missing``，绝不静默丢掉关联。
+    """
+    if not isinstance(info, dict):
+        return info
+    if isinstance(last_known_event, dict):
+        _lke = {}
+        if last_known_event.get("status"):
+            _lke["status"] = _clip(last_known_event.get("status"), MAX_PHASE)
+        if last_known_event.get("seq") is not None:
+            _lke["seq"] = last_known_event.get("seq")
+        if _lke:
+            info["last_known_event"] = _lke
+    _tid = _clip(original_task_id, MAX_ACTOR)
+    if _tid:
+        info["original_task_id"] = _tid
+    if original_event_seq is not None:
+        info["original_event_seq"] = original_event_seq
+    if original_report_missing:
+        info["original_report_missing"] = True
+    return info
+
+
+def failure_info_for_compensation(*, task_status: str = "", errors=None,
+                                  result: str = "", exit_code=None,
+                                  phase: str = "", agent: str = "",
+                                  runtime: str = "", error_class: str = "",
+                                  last_known_event=None,
+                                  original_task_id: str = "",
+                                  original_event_seq=None) -> dict:
+    """Issue #6511：系统补偿时优先透传原始任务的失败证据。
+
+    sweeper 级联看到的只是「任务已终态、事件仍活跃」，原实现用补偿文案反推归因，
+    于是原始 ProcessExitError 等根因被「系统补偿，原始回报丢失」覆盖。这里：
+    - 原始任务留有 errors/result 证据 → 用原始证据构造归因（保留异常类型/摘要/exit_code）；
+    - 原始证据缺失 → 仍按级联兜底归因，但显式标记 ``original_report_missing``；
+    - 两种情况都附加 ``last_known_event`` 与 ``original_task_id`` / ``original_event_seq``。
+    """
+    _errs = normalize_task_errors(errors)
+    _task_result = str(result or "").strip()
+    # 结构化 errors 条目（dict）需转成可读文本再归因，否则 str(dict) 会把
+    # 异常类型/堆栈摘要压成 Python repr；同时保留其结构化字段。
+    _err_texts: list = []
+    _extra: dict = {}
+    for entry in _errs:
+        if isinstance(entry, dict):
+            for key in ("error_type", "exception_type", "type"):
+                if entry.get(key) and "error_type" not in _extra:
+                    _extra["error_type"] = str(entry.get(key))
+            if entry.get("error_code") and "error_code" not in _extra:
+                _extra["error_code"] = str(entry.get("error_code"))
+            _stack = entry.get("traceback") or entry.get("stack") or entry.get("stack_trace")
+            if _stack and "stack_summary" not in _extra:
+                _extra["stack_summary"] = _clip(_stack, MAX_MESSAGE)
+            _text = str(entry.get("message") or entry.get("error") or "").strip()
+            if _text:
+                _err_texts.append(_text)
+        else:
+            _text = str(entry or "").strip()
+            if _text:
+                _err_texts.append(_text)
+    _evidence = _original_error_evidence(_errs, _task_result)
+    _missing = not _evidence
+    if _evidence:
+        # 原始 errors 才是根因原文；result_text 在失败任务里可能只是可读摘要或真实结论，
+        # 有 errors 时不让它抢占 message，避免又回到「结论覆盖原始错误」。
+        info = failure_info_for_exit(
+            _err_texts, "" if _err_texts else _task_result, exit_code,
+            error_class=error_class)
+        for _k, _v in _extra.items():
+            if _v and _k not in info:
+                info[_k] = _v
+        if phase:
+            info["phase"] = _clip(phase, MAX_PHASE)
+            info["phase_label"] = PHASE_LABELS.get(info["phase"], info["phase"])
+        if not info.get("agent"):
+            info["agent"] = _clip(agent, MAX_ACTOR)
+        if not info.get("runtime"):
+            info["runtime"] = _clip(runtime, MAX_ACTOR)
+    else:
+        info = failure_info_for_cascade(
+            task_status=task_status, result=_task_result, exit_code=exit_code,
+            phase=phase, agent=agent, runtime=runtime)
+        _base = str(info.get("message") or "").strip()
+        info["message"] = f"{DEFAULT_MESSAGE}（原始回报丢失）" if not _base \
+            else f"原始回报丢失：{_base}"
+    return attach_failure_context(
+        info, last_known_event=last_known_event,
+        original_task_id=original_task_id, original_event_seq=original_event_seq,
+        original_report_missing=_missing)
 
 
 def failure_info_json(info: dict) -> str:

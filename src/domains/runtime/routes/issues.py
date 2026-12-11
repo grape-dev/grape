@@ -595,6 +595,11 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
         items.append({
             "id": -pr_num,  # 负数避免跟真实 task id 冲突
             "issue_number": pr_num,
+            # Issue #6514：PR 伪卡片同样带可用 number/state，避免下游读到 null。
+            # number 即真实 PR 编号（可关联），state 取卡片生命周期态。
+            "number": pr_num,
+            "state": "closed" if _task_status in ("completed", "cancelled") else "open",
+            "incomplete": False,
             "title": ev["title"],
             "task_description": "",
             "conversation_id": "",
@@ -1699,16 +1704,14 @@ def get_issue_status(issue_id: str,
 class _WorkspaceResetBody(BaseModel):
     agent: str = Field(default="coding", description="工作区角色（默认 coding）")
     pr_number: str = Field(default="", description="PR 维度工作区编号（可选，同 Issue 多 PR 隔离）")
+    task_id: str = Field(default="", description="重建时重挂执行态租约的任务 id（可选，reset 忽略）")
 
 
-@router.post("/{issue_id}/workspace/reset", operation_id="issues_workspace_reset", summary="Reset issue workspace (idempotent)", description="Issue #4429: idempotently clears an issue's coding workdir (returns success when absent). Archives unpushed commits/patches before removal and writes an admin_action audit event (operator/issue/workdir/result). Used to recover from a deterministic workspace baseline gate block without logging into the worker. Requires repository access (real repo membership); API keys are re-checked against managed repos.", responses={409: {"description": "Archive guard refused removal (workdir kept)"}, 500: {"description": "Workspace cleanup failed"}})
-def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
-                    user: dict = Depends(require_no_session_token)):
-    """Issue #4429：幂等清理 Issue 工作区并留审计（平台侧解除基址闸门死锁）。
+def _resolve_workspace_target(issue_id: int, body, user: dict) -> dict:
+    """reset/rebuild 共用的工作区定位与鉴权（issue 行 → repo/agent → 仓库访问权）。
 
-    - 工作区不存在 → 直接成功（幂等，可重复调用）；
-    - 存在 → 先由归档守卫保留未推送提交/补丁，再移除；拒绝删除时如实回报；
-    - 审计：写 admin_action 事件（action=workspace_reset，含操作者/issue/workdir/结果）。
+    reset 与 rebuild 必须对「需求不存在/非法 agent/缺 repo_key/无仓库访问权」给出
+    同一出口：两处各写一份会让鉴权缺口只修在一个端点上。
     """
     from src.kernel.session_manager import db_lock
     with db_lock:
@@ -1720,7 +1723,6 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
     repo_key = row[0] or ""
     issue_number = str(row[1] or "").lstrip("#")
     agent = ((body.agent if body else "") or "coding").strip()
-    pr_number = body.pr_number if body else ""
     if agent not in ("coding", "qa", "sre"):
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "invalid agent: expected one of coding/qa/sre"})
@@ -1743,6 +1745,34 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
             raise HTTPException(status_code=403, detail={
                 "code": 403, "message": "No permission to access this repository"})
 
+    return {
+        "repo_key": repo_key,
+        "issue_number": issue_number,
+        "agent": agent,
+        "pr_number": (body.pr_number if body else ""),
+        "task_id": ((body.task_id if body else "") or "").strip(),
+        "actor_id": actor_id,
+        "auth_type": auth_type,
+    }
+
+
+@router.post("/{issue_id}/workspace/reset", operation_id="issues_workspace_reset", summary="Reset issue workspace (idempotent)", description="Issue #4429: idempotently clears an issue's coding workdir (returns success when absent). Archives unpushed commits/patches before removal and writes an admin_action audit event (operator/issue/workdir/result). Used to recover from a deterministic workspace baseline gate block without logging into the worker. Requires repository access (real repo membership); API keys are re-checked against managed repos.", responses={409: {"description": "Archive guard refused removal (workdir kept)"}, 500: {"description": "Workspace cleanup failed"}})
+def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
+                    user: dict = Depends(require_no_session_token)):
+    """Issue #4429：幂等清理 Issue 工作区并留审计（平台侧解除基址闸门死锁）。
+
+    - 工作区不存在 → 直接成功（幂等，可重复调用）；
+    - 存在 → 先由归档守卫保留未推送提交/补丁，再移除；拒绝删除时如实回报；
+    - 审计：写 admin_action 事件（action=workspace_reset，含操作者/issue/workdir/结果）。
+    """
+    target = _resolve_workspace_target(issue_id, body, user)
+    repo_key = target["repo_key"]
+    issue_number = target["issue_number"]
+    agent = target["agent"]
+    pr_number = target["pr_number"]
+    actor_id = target["actor_id"]
+    auth_type = target["auth_type"]
+
     from src.domains.runtime.engine import repogit
     workdir = repogit.issue_dir_for(repo_key, agent, issue_number, pr_number=pr_number)
     existed = os.path.isdir(workdir)
@@ -1755,7 +1785,7 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
         try:
             removed = repogit.cleanup_issue_worktree(
                 repo_key, agent, issue_number,
-                reason="workspace_reset", pr_number=pr_number)
+                reason="workspace_reset", pr_number=pr_number, force=True)
             result = "removed" if removed else "kept_archive_refused"
         except Exception as e:  # noqa: BLE001 - 端点如实回报，不伪造成功
             log.warning(f"issues: workspace reset failed issue=#{issue_number} "
@@ -1848,6 +1878,80 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
         "removed": removed,
         "result": result,
         "idempotent": True,
+    }
+
+
+@router.post("/{issue_id}/workspace/rebuild", operation_id="issues_workspace_rebuild", summary="Rebuild issue workspace (idempotent)", description="Issue #6472: rebuilds an issue's workdir after accidental deletion. Recreates the worktree (including the session gitdir credential) from the shared baseline, restores platform-materialized assets from the latest snapshot, and re-arms the execution lease when a task_id is supplied. Returns success when the workdir already exists (idempotent). Requires repository access; API keys are re-checked against managed repos.", responses={403: {"description": "No permission to access this repository"}, 409: {"description": "Workspace rebuild blocked (baseline unavailable)"}})
+def rebuild_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
+                      user: dict = Depends(require_no_session_token)):
+    """Issue #6472：误删后任务内可重入的 workspace 重建入口（目录 + 凭据）。
+
+    与 reset 相反方向：reset 删除，rebuild 重建。幂等——目录已存在时走 ensure 的复用
+    闸门。人工处置留痕为 admin_action（action=workspace_rebuild）。
+    """
+    target = _resolve_workspace_target(issue_id, body, user)
+    repo_key = target["repo_key"]
+    issue_number = target["issue_number"]
+    agent = target["agent"]
+    pr_number = target["pr_number"]
+    task_id = target["task_id"]
+    actor_id = target["actor_id"]
+    auth_type = target["auth_type"]
+
+    from src.domains.runtime.engine import repogit
+    try:
+        result = repogit.rebuild_issue_workspace(
+            repo_key, agent, issue_number, pr_number=pr_number, task_id=task_id)
+    except Exception as e:  # noqa: BLE001 - 端点如实回报，不伪造成功
+        log.warning(f"issues: workspace rebuild failed issue=#{issue_number} "
+                    f"agent={agent}: {e}")
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "message": "workspace rebuild failed",
+            "issue": f"#{issue_number}", "agent": agent})
+
+    operator = ((user or {}).get("username", "") or (user or {}).get("login", "")
+                or actor_id or "unknown")
+    try:
+        from datetime import datetime, timezone
+        from src.api.event_store import append_event
+        append_event(
+            repo_key=repo_key, event_type="admin_action",
+            title=f"Admin workspace_rebuild: issue #{issue_number}",
+            issue_id=f"#{issue_number}", agent_type=agent, source="admin",
+            actor=operator,
+            summary=(f"{operator} 重建 Issue #{issue_number} 的 {agent} 工作区"
+                     f"（path={result.get('workdir') or ''} "
+                     f"ok={result.get('ok')} created={result.get('created')}）"),
+            payload={
+                "action": "workspace_rebuild", "actor": operator,
+                "actor_id": actor_id, "auth_type": auth_type,
+                "time": datetime.now(timezone.utc).isoformat(),
+                "issue": f"#{issue_number}", "issue_number": issue_number,
+                "workdir": result.get("workdir") or "", "agent": agent,
+                "pr_number": pr_number, "task_id": task_id,
+                "created": result.get("created"),
+                "restored": result.get("restored") or [],
+                "git_session": result.get("git_session"),
+                "result": "rebuilt" if result.get("ok") else "error",
+                "error": result.get("error") or "",
+            },
+            status="completed",
+        )
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断恢复动作
+        log.warning(f"issues: workspace rebuild audit failed issue=#{issue_number}: {e}")
+
+    if not result.get("ok") and result.get("error"):
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "message": "workspace rebuild blocked",
+            "issue": f"#{issue_number}", "agent": agent,
+            "error": result.get("error")})
+    return {
+        "status": "ok", "issue": f"#{issue_number}", "agent": agent,
+        "workdir": result.get("workdir") or "",
+        "created": result.get("created"),
+        "restored": result.get("restored") or [],
+        "git_session": result.get("git_session"),
+        "idempotent": not result.get("created"),
     }
 
 
@@ -4444,7 +4548,8 @@ def list_repo_issues(owner: str, repo: str,
     _attach_map = _issue_attachments_batch(repo_keys)
     for it in issues:
         _num = it.get("issue_number")
-        it["number"] = _num or it.get("number")
+        # Issue #6514：保留 _query_tasks 已回填的 number（合成卡为稳定引用）；仅在缺失时兜底。
+        it["number"] = it.get("number") or _num
         it["task_status"] = it["task_status"] if "task_status" in it else it.get("status", "")
         _st = stage_map.get(str(_num or "")) or {}
         it["owner_agent"] = it.get("owner_agent") or _st.get("owner_agent", "vod")

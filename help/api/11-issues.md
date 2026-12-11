@@ -78,7 +78,9 @@ Issue 对象字段：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `number` | int | VCS Issue 编号（等同 `issue_number`） |
+| `number` | int/string | 可用标识（恒非 null）：真实卡为 VCS Issue 编号（等同 `issue_number`）；合成卡为稳定引用 `synthetic:<kind>:<card_id>` |
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
+| `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
 | `vcs_exists` | bool | VCS 侧是否仍存在该编号（`false`=已删除） |
@@ -688,7 +690,9 @@ Issue 对象字段：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `number` | int | VCS Issue 编号（等同 `issue_number`） |
+| `number` | int/string | 可用标识（恒非 null）：真实卡为 VCS Issue 编号（等同 `issue_number`）；合成卡为稳定引用 `synthetic:<kind>:<card_id>` |
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
+| `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
 | `vcs_exists` | bool | VCS 侧是否仍存在该编号（`false`=已删除） |
@@ -1024,6 +1028,24 @@ Issue 对象字段：
 
 > 删除前先由归档守卫保留未推送提交/补丁；拒绝删除时如实返回非 2xx（不会把恢复失败伪装成成功）。
 > 每次调用写 `admin_action` 审计事件（action=workspace_reset，含操作者/actor_id/auth_type/issue/workdir/result）。
+
+### POST /api/issues/{issue_id}/workspace/rebuild — 重建 Issue 工作区（幂等）
+
+> Issue #6472：误删后任务内可重入的 workspace 重建入口（目录 + 凭据）。
+> 与 reset 相反方向：reset 删除，rebuild 重建。幂等——目录已存在时走 ensure 的复用闸门。
+> 人工处置留痕为 `admin_action`（action=workspace_rebuild）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| 鉴权 | 需仓库访问权（真实 repo 成员；API Key 按 managed_repos 复核归属），否则 403 |
+| Path | `{issue_id}` int（需求中心 `issue.id`，非 VCS 编号） |
+| Body | `{"agent": "coding", "pr_number": "", "task_id": ""}`（可选；`agent` ∈ coding/qa/sre，`task_id` 重建时重挂执行态租约） |
+| 出参 | `{"status": "ok", "issue": "#N", "agent", "workdir", "created": bool, "restored": [...], "git_session", "idempotent": bool}` |
+| 返回 | 200；403 无仓库访问权；404 需求不存在；409 重建阻断（基线不可用）；500 重建异常 |
+
+> 从共享基线重建 worktree（含 session gitdir 凭据），恢复平台物化资产快照，并在 `task_id` 存在时重挂执行租约。
+> 每次调用写 `admin_action` 审计事件（含操作者/actor_id/auth_type/issue/workdir/created/restored）。
 
 ### GET /api/issues/{issue_id}/pipeline — 流水线路线图
 

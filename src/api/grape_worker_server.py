@@ -74,6 +74,19 @@ async def lifespan(app: FastAPI):
     if _gsb is not None:
         await _gsb.startup()
 
+    # Issue #6536：启动期对业务 API 候选链采样一次并写长 TTL 缓存，任务期命中缓存不再
+    # 逐任务重探；daemon 线程执行，不阻塞启动，单候选探测受 _business_probe_timeout 约束。
+    try:
+        import threading
+        from src.kernel.prompt_builder import startup_sample_business_probe
+        threading.Thread(
+            target=startup_sample_business_probe,
+            name="business-api-probe-sample",
+            daemon=True,
+        ).start()
+    except Exception as _probe_sample_err:
+        log.warning(f"[business-api-probe] startup sample skipped: {_probe_sample_err}")
+
     # Worker 进程定时任务（设计 §5.3）
     _worker_h = await server_tasks.start_worker_tasks(app)
     log.info("Grape Worker Server lifespan started")

@@ -44,10 +44,13 @@ WORKSPACE_MARKER = ".grape-workspace.json"
 # Issue #5044：任务执行态租约文件（issue_dir 内）。存在且未过期 = 有任务正在使用该
 # 工作区，巡检/僵尸回收必须跳过；任务终态清理时释放。与归属标记一样不进脏判定。
 WORKSPACE_LEASE = ".grape-workspace-lease.json"
+# Issue #6472：任务派生子进程存活引用（issue_dir 内）。任务启动的后台进程（长门禁等）
+# 在该文件登记进程组 pgid；子进程未退出前，即使任务已终态，回收闸门也保留工作区。
+WORKSPACE_CHILDREN = ".grape-workspace-children.json"
 
 # 脏检测白名单：平台物化的轻文件与凭据辅助脚本不是「他人改动」，不计入脏判定
 #（口径与 worktree_guard._ARTIFACT_DIR_PREFIXES 一致；.git-askpass* 由 _write_askpass 写入）
-_DIRT_IGNORE_NAMES = (WORKSPACE_MARKER, WORKSPACE_LEASE,
+_DIRT_IGNORE_NAMES = (WORKSPACE_MARKER, WORKSPACE_LEASE, WORKSPACE_CHILDREN,
                       ".git-askpass.sh", ".git-askpass-wrapper.sh")
 def _platform_dirt_prefixes() -> tuple:
     """脏检测白名单前缀由平台物化目录唯一常量派生，避免两处口径漂移。"""
@@ -61,7 +64,8 @@ def _platform_dirt_prefixes() -> tuple:
 # `_platform_assets_present` 会把 `.tmp` 当成已恢复的平台产物而短路 #5044 的
 # `.skills/.project-info/.knowledge` 恢复链路。
 _DIRT_IGNORE_PREFIXES = (_platform_dirt_prefixes()
-                         + (".tmp/", WORKSPACE_LEASE + "."))
+                         + (".tmp/", WORKSPACE_LEASE + ".",
+                            WORKSPACE_CHILDREN + "."))
 
 # Issue #3482（B）：worktree 目标目录「已存在且无 .git」时的平台白名单产物——
 # 这些条目由平台物化生成、可重建，处置为清空后建树；出现其它条目即隔离留证。
@@ -1238,6 +1242,181 @@ def release_workspace_lease(issue_dir: str, task_id: str = "") -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Issue #6472：后台子进程存活引用（任务派生子进程未退出 → 工作区不回收）
+#
+# QA 长门禁（check-all.sh + pytest）由任务派生成后台进程，任务本身可能先进入终态，
+# 而门禁仍在运行。租约只覆盖任务执行期，终态后即失效 → 回收会删掉目录，门禁进程
+# 随后 `cd` 报 No such file or directory，无法重跑失败用例。这里把任务启动的进程组
+# pgid 登记为存活引用：只要该进程组仍有成员，回收闸门一律保留工作区。
+# ---------------------------------------------------------------------------
+
+def _workspace_children_path(issue_dir: str) -> str:
+    return os.path.join(issue_dir, WORKSPACE_CHILDREN)
+
+
+def _workspace_child_ttl_seconds() -> float:
+    """子进程引用 TTL（秒）：GRAPE_WORKSPACE_CHILD_TTL_SECONDS，缺省/非法 → 6h。
+
+    worker 单任务超时 1h，门禁实测约 5min；6h 远大于任何正常后台门禁。超过 TTL 的
+    引用即便 pgid 看似存活也强制放弃（防 pgid 复用把工作区钉死），由终态兜底回收。
+    """
+    try:
+        return float(os.environ.get(
+            "GRAPE_WORKSPACE_CHILD_TTL_SECONDS", "") or 6 * 3600.0)
+    except (TypeError, ValueError):
+        return 6 * 3600.0
+
+
+def _read_workspace_children(issue_dir: str) -> dict:
+    """读子进程引用：{pgid(str): registered_at(epoch float)}；缺失/损坏 → {}。
+
+    单条时间戳不可解析时跳过该条并告警（读层容错），不因一条坏数据丢弃全部。
+    pgids 字段非 dict 时告警并返回 {}（整体类型损坏，非单条问题）。
+    """
+    try:
+        with open(_workspace_children_path(issue_dir), "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        pgids = raw.get("pgids") if isinstance(raw, dict) else None
+    except Exception:
+        return {}
+    if not isinstance(pgids, dict):
+        if pgids is not None:
+            log.warning(
+                "workspace child read: pgids field is %s, expected dict; treating as empty",
+                type(pgids).__name__)
+        return {}
+    result: dict[str, float] = {}
+    for k, v in pgids.items():
+        try:
+            result[str(k)] = float(v)
+        except (TypeError, ValueError):
+            log.warning("workspace child read: unparseable ts %r for pgid %r, skipping", v, k)
+    return result
+
+
+def _write_workspace_children(issue_dir: str, pgids: dict) -> bool:
+    """原子写子进程引用文件（与租约同一 replace 语义）。"""
+    path = _workspace_children_path(issue_dir)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"pgids": {str(k): float(v) for k, v in pgids.items()}},
+                      f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        log.warning(f"workspace children write failed {issue_dir}: {e}")
+        try:
+            os.remove(tmp)
+        except Exception:
+            log.debug(f"workspace children write: temp file cleanup failed {tmp}")
+        return False
+
+
+def _pgid_alive(pgid) -> bool:
+    """进程组是否仍有存活成员（POSIX killpg(pgid,0)）；无该能力/无法判定 → False。
+
+    不把 EPERM 当死亡：进程组存在但当前进程无权发信号时仍是活的。
+    """
+    if not hasattr(os, "killpg"):
+        return False
+    try:
+        _pgid = int(pgid)
+    except (TypeError, ValueError):
+        return False
+    if _pgid <= 0:
+        return False
+    try:
+        os.killpg(_pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as e:
+        return e.errno == errno.EPERM
+    except Exception:
+        return False
+
+
+def register_workspace_child_pgid(issue_dir: str, pgid, task_id: str = "") -> bool:
+    """登记任务派生的进程组 pgid 为工作区存活引用。
+
+    仅对 Issue 工作区（含 WORKSPACE_MARKER）生效，聊天/临时目录无副作用。同一进程组
+    重复登记幂等；读取时清掉已退出/超 TTL 的引用，避免无限增长。
+    """
+    try:
+        if not issue_dir or not os.path.isdir(issue_dir):
+            return False
+        if not os.path.isfile(os.path.join(issue_dir, WORKSPACE_MARKER)):
+            return False
+        now = time.time()
+        pgids = _prune_workspace_children(_read_workspace_children(issue_dir), now)
+        try:
+            _pgid = int(pgid)
+        except (TypeError, ValueError):
+            return False
+        pgids[str(_pgid)] = now
+        return _write_workspace_children(issue_dir, pgids)
+    except Exception as e:
+        log.warning(f"workspace child register failed {issue_dir}: {e}")
+        return False
+
+
+def _prune_workspace_children(pgids: dict, now: float | None = None) -> dict:
+    """丢弃已退出或超 TTL 的子进程引用（读取/写入共用，口径单一）。
+
+    读层 ``_read_workspace_children`` 已保证条目时间戳可解析；此处不再
+    保留不可解析条目（原 try/except + kept 路径有 ``_ts`` 未绑定崩溃风险）。
+    """
+    _now = time.time() if now is None else float(now)
+    _ttl = _workspace_child_ttl_seconds()
+    kept = {}
+    for pgid, ts in (pgids or {}).items():
+        _ts = float(ts)
+        if _now - _ts > _ttl:
+            continue
+        if _pgid_alive(pgid):
+            kept[str(pgid)] = _ts
+    return kept
+
+
+def workspace_children_live(issue_dir: str, now: float | None = None) -> bool:
+    """工作区是否仍有未退出的后台子进程（存活引用非空）。
+
+    回收前的最后一道闸门：任务已终态、租约已释放时，只要任务派生的进程组还有成员，
+    就不允许删除工作区。返回 True 时顺手把已退出/超 TTL 的引用剪掉。
+    """
+    try:
+        if not issue_dir or not os.path.isdir(issue_dir):
+            return False
+        pgids = _read_workspace_children(issue_dir)
+        if not pgids:
+            return False
+        kept = _prune_workspace_children(pgids, now)
+        if kept != pgids:
+            _write_workspace_children(issue_dir, kept)
+        return bool(kept)
+    except Exception as e:
+        log.debug(f"workspace children probe failed {issue_dir}: {e}")
+        return False
+
+
+def clear_workspace_children(issue_dir: str) -> bool:
+    """任务收尾丢失引用 / 人工重置时清空存活引用（幂等）。"""
+    try:
+        path = _workspace_children_path(issue_dir)
+        if os.path.isfile(path):
+            os.remove(path)
+        return True
+    except Exception as e:
+        log.warning(f"workspace children clear failed {issue_dir}: {e}")
+        return False
+
+
 _ACTIVE_UNSET = object()
 
 
@@ -1272,6 +1451,10 @@ def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: st
     - 未传 exclude_task_id 时保持原语义（patrol/cleanup 用，不排除任何任务）。
     """
     tid = str(exclude_task_id or "")
+    # 任务派生的后台子进程未退出 → 工作区仍在被使用，任何回收路径保留。
+    # workspace_children_live 内部已兜底异常（返回 False），此处不再重复 try。
+    if workspace_children_live(agent_dir, now=now):
+        return True
     try:
         if tid:
             live, holder = _lease_live_holder(agent_dir, now=now)
@@ -2765,6 +2948,24 @@ GIT_FETCH_TIMEOUT_UNKNOWN = "unknown"
 GIT_CLONE_WATCHDOG_MARGIN = float(
     (os.environ.get("GRAPE_GIT_CLONE_WATCHDOG_MARGIN") or "30.0").strip() or 30.0)
 
+# Issue #6506：单次超时不直接放弃，在总预算（no_progress 阈值 - 看门狗余量）内
+# 做有界退避重试；单次窗口逐次上调，耗尽重试次数或预算即失败。
+# 五源（DEFAULT_GIT_CLONE_TIMEOUT_RETRIES / GIT_CLONE_TIMEOUT_RETRY_FACTOR /
+#       GIT_CLONE_MIN_ATTEMPT_BUDGET）：
+#   Spec=暂用值声明（有界退避策略参数，需在总预算内收敛）；
+#   实测=<undecided: clone 超时恢复率与最优重试次数实测>；
+#   推导=2 次重试 + 1.5x 逐次上调 + 1.0s 预算下限，保守覆盖网络抖动恢复窗口；
+#   默认=0 / 1.5 / 1.0（重试默认关闭——实测缺位，禁止生产路径静默采用未测量默认值；
+#           0=禁用超时重试，维持快速失败/abort_on_timeout 原语义）；
+#   覆盖=GRAPE_GIT_CLONE_TIMEOUT_RETRIES（env 可覆盖；设 >0 开启超时重试）。
+#: 超时重试次数上限（不含首次尝试）。
+DEFAULT_GIT_CLONE_TIMEOUT_RETRIES = int(
+    (os.environ.get("GRAPE_GIT_CLONE_TIMEOUT_RETRIES") or "0").strip() or 0)
+#: 单次超时窗口逐次上调倍数。
+GIT_CLONE_TIMEOUT_RETRY_FACTOR = 1.5
+#: 剩余预算低于该值不再发起新的尝试（秒）。
+GIT_CLONE_MIN_ATTEMPT_BUDGET = 1.0
+
 #: 基线阶段（repo_base）的稳定错误码（Issue #5006 / #6100）。`WORKSPACE_WORKTREE_CONFLICT`
 #: 只保留给 `worktree add` 真冲突；网络/超时/认证失败不得再复用它。
 GIT_FETCH_TIMEOUT = "GIT_FETCH_TIMEOUT"
@@ -2816,6 +3017,30 @@ def _positive_seconds(raw) -> "float | None":
     return v if v > 0 else None
 
 
+def git_clone_timeout_info(task: dict | None = None) -> dict:
+    """基线 clone/fetch 的超时配置与总预算（Issue #6506）。
+
+    ``configured`` = env `GRAPE_GIT_CLONE_TIMEOUT` / 默认 120s；``budget`` = 任务
+    **生效** no_progress 阈值 - 看门狗余量（即超时重试可用的总预算 T_total）；
+    ``effective`` = min(configured, budget)，作为单次尝试窗口上限。``clamped``
+    表示配置值被看门狗下调，失败提示需显式说明。配置读取失败时 budget 回落到
+    configured，只允许首次尝试，保证仍先于看门狗失败。
+    """
+    configured = (_positive_seconds(os.environ.get(GRAPE_GIT_CLONE_TIMEOUT_ENV))
+                  or DEFAULT_GIT_CLONE_TIMEOUT)
+    budget = float(configured)
+    try:
+        from src.domains.runtime.engine import task_timeout as _tt
+        threshold, _src = _tt.no_progress_timeout_sec(
+            task or {}, _tt.load_timeout_config())
+        budget = max(1.0, float(threshold) - GIT_CLONE_WATCHDOG_MARGIN)
+    except Exception as e:  # noqa: BLE001 - 配置读取失败回落独立默认值
+        log.warning(f"repogit clone timeout resolve from watchdog failed: {e}")
+    effective = min(configured, budget)
+    return {"configured": float(configured), "effective": float(effective),
+            "budget": float(budget), "clamped": effective < configured}
+
+
 def git_clone_timeout(task: dict | None = None) -> float:
     """基线 clone/fetch 的生效超时（秒）。
 
@@ -2823,16 +3048,7 @@ def git_clone_timeout(task: dict | None = None) -> float:
     no_progress 阈值（per-env/per-skill/per-repo/全局）收敛，保证前置步骤
     总短于看门狗，避免「clone 卡住 → 看门狗重派 → 再卡」的连环。
     """
-    configured = (_positive_seconds(os.environ.get(GRAPE_GIT_CLONE_TIMEOUT_ENV))
-                  or DEFAULT_GIT_CLONE_TIMEOUT)
-    try:
-        from src.domains.runtime.engine import task_timeout as _tt
-        threshold, _src = _tt.no_progress_timeout_sec(
-            task or {}, _tt.load_timeout_config())
-        configured = min(configured, max(1.0, float(threshold) - GIT_CLONE_WATCHDOG_MARGIN))
-    except Exception as e:  # noqa: BLE001 - 配置读取失败回落独立默认值
-        log.warning(f"repogit clone timeout resolve from watchdog failed: {e}")
-    return float(configured)
+    return git_clone_timeout_info(task)["effective"]
 
 
 def git_large_repo_threshold() -> int:
@@ -2899,7 +3115,9 @@ def _parse_fetch_progress_bytes(text: str) -> "int | None":
 
 def classify_fetch_timeout(repo_bytes: "int | None" = None,
                            elapsed_sec: float = 0.0,
-                           stderr: str = "") -> dict:
+                           stderr: str = "",
+                           timeout_configured: "float | None" = None,
+                           timeout_effective: "float | None" = None) -> dict:
     """基线 fetch/clone 超时 → 「大仓慢 / 网络慢 / 未知」归因与可操作提示。
 
     Issue #6224：错误码仍保持 `GIT_FETCH_TIMEOUT`，在事件日志上补
@@ -2907,6 +3125,9 @@ def classify_fetch_timeout(repo_bytes: "int | None" = None,
     - 拉取量（落盘体积或进度行已接收字节）≥ 阈值 → ``large_repo``（大仓慢）；
     - 低于阈值（含 0 字节）→ ``network``（网络/连通性慢）；
     - 体积无法探测 → ``unknown``，提示结合 stderr 排查。
+
+    Issue #6506：超时可能长期掩盖凭据/代理问题，hint 固定追加排查路径；
+    配置值被看门狗下调时显式说明 ``timeout_configured`` → ``timeout_effective``。
     """
     threshold = git_large_repo_threshold()
     progress_bytes = _parse_fetch_progress_bytes(stderr or "")
@@ -2930,9 +3151,16 @@ def classify_fetch_timeout(repo_bytes: "int | None" = None,
         hint = (f"{_elapsed}内仅拉取约 {transferred / (1024 ** 2):.1f} MiB，"
                 "疑似网络/连通性慢：请检查网络、代理与远端可连通性，"
                 "必要时上调 GRAPE_GIT_CLONE_TIMEOUT 后重试")
+    if (timeout_configured is not None and timeout_effective is not None
+            and float(timeout_effective) < float(timeout_configured)):
+        hint += (f"；配置超时 {float(timeout_configured):.0f}s 已被看门狗下调为 "
+                 f"{float(timeout_effective):.0f}s（受总预算约束）")
+    hint += "；持续超时仍需排查凭据有效期与代理/连通性"
     return {"attribution": attribution, "hint": hint,
             "repo_bytes": repo_bytes, "fetch_bytes": progress_bytes,
-            "threshold_bytes": threshold}
+            "threshold_bytes": threshold,
+            "timeout_configured": timeout_configured,
+            "timeout_effective": timeout_effective}
 
 
 def _is_git_timeout_result(result) -> bool:
@@ -3023,7 +3251,10 @@ def _run_git_retry(args: list, token: str = "", timeout: int = 900,
                        retries: int = 3, base_delay: float = 1.0, scheme: str = "",
                        provider: str = "", username: str = "", repo_key: str = "",
                        ca_bundle: str = "", abort_on_timeout: bool = False,
-                       retry_non_network: bool = False):
+                       retry_non_network: bool = False,
+                       retry_on_timeout: bool = False,
+                       timeout_budget: "float | None" = None,
+                       timeout_factor: float = GIT_CLONE_TIMEOUT_RETRY_FACTOR):
     """执行 git；网络类错误有限次退避重试（默认 3 次：1s/2s/4s）。
 
     - 成功（returncode==0）立即返回；
@@ -3033,28 +3264,70 @@ def _run_git_retry(args: list, token: str = "", timeout: int = 900,
       形态 fetch，避免一次性远端抖动/mirror 落后直接判死；
     - `abort_on_timeout=True` 时，子进程超时不再重试（Issue #5006：避免把
       120s 超时放大成 3×120s，抢在看门狗之前失败）；
+    - ``retry_on_timeout=True``（Issue #6506）：超时也纳入重试，但受
+      ``timeout_budget``（总预算，秒）约束——每次尝试窗口逐次乘 ``timeout_factor``
+      上调，且不超过剩余预算；预算不足 ``GIT_CLONE_MIN_ATTEMPT_BUDGET`` 即返回，
+      保证整段耗时先于看门狗失败。凭据/非网络类失败仍立即返回。
     - 全部重试失败返回最后一次结果（调用方按原有 None/非 0 逻辑降级）。
     Issue #3580：repo_key 透传，保证每次重试都用同一实例的 CA/鉴权方式。
     """
     delay = base_delay
     last = None
+    attempt_timeout = float(timeout)
+    deadline = None
+    if retry_on_timeout and timeout_budget is not None:
+        deadline = time.monotonic() + max(0.0, float(timeout_budget))
     for attempt in range(retries):
-        last = _run_git(args, token=token, timeout=timeout, scheme=scheme,
+        call_timeout = attempt_timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if last is not None and remaining < GIT_CLONE_MIN_ATTEMPT_BUDGET:
+                log.warning(f"repogit git retry budget exhausted (attempt "
+                            f"{attempt + 1}/{retries}): {args[:3]}")
+                return last
+            call_timeout = max(GIT_CLONE_MIN_ATTEMPT_BUDGET,
+                               min(attempt_timeout, max(remaining, 0.0)))
+        last = _run_git(args, token=token, timeout=call_timeout, scheme=scheme,
                             provider=provider, username=username, repo_key=repo_key,
                             ca_bundle=ca_bundle)
         if last is not None and last.returncode == 0:
             return last
-        if abort_on_timeout and _is_git_timeout_result(last):
-            log.warning(f"repogit git timed out (attempt {attempt + 1}/{retries}), "
-                        f"no retry to fail before no_progress watchdog: {args[:3]}")
-            return last
+        if _is_git_timeout_result(last):
+            if retry_on_timeout:
+                if attempt >= retries - 1:
+                    return last
+                remaining = (deadline - time.monotonic()
+                             if deadline is not None else float("inf"))
+                if remaining < GIT_CLONE_MIN_ATTEMPT_BUDGET:
+                    log.warning(f"repogit git timed out (attempt {attempt + 1}/{retries}), "
+                                f"retry budget exhausted: {args[:3]}")
+                    return last
+                _wait = min(delay, remaining)
+                _next = min(attempt_timeout * timeout_factor, remaining)
+                log.warning(f"repogit git timed out (attempt {attempt + 1}/{retries}), "
+                            f"retrying in {_wait:.1f}s with timeout {_next:.0f}s: {args[:3]}")
+                time.sleep(_wait)
+                delay *= 2
+                attempt_timeout *= timeout_factor
+                continue
+            if abort_on_timeout:
+                log.warning(f"repogit git timed out (attempt {attempt + 1}/{retries}), "
+                            f"no retry to fail before no_progress watchdog: {args[:3]}")
+                return last
         if not _is_git_retryable_result(last, retry_non_network=retry_non_network):
             return last
         if attempt < retries - 1:
+            remaining = (deadline - time.monotonic()
+                         if deadline is not None else float("inf"))
+            if remaining < GIT_CLONE_MIN_ATTEMPT_BUDGET:
+                log.warning(f"repogit git retry budget exhausted (attempt "
+                            f"{attempt + 1}/{retries}): {args[:3]}")
+                return last
+            _wait = min(delay, remaining)
             log.warning(
-                f"repogit git failed (attempt {attempt + 1}/{retries}), retrying in {delay:.1f}s: "
+                f"repogit git failed (attempt {attempt + 1}/{retries}), retrying in {_wait:.1f}s: "
                 f"{(last.stderr if last else 'git exec failed')[:200]}")
-            time.sleep(delay)
+            time.sleep(_wait)
             delay *= 2
     return last
 
@@ -3318,15 +3591,29 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     base = repo_base_dir(repo_key)
     url = clone_url_for(repo_key)
     _scheme = _clone_auth_scheme_for(repo_key)
-    _timeout = git_clone_timeout(no_progress_task or {"repo_key": repo_key})
+    _tinfo = git_clone_timeout_info(no_progress_task or {"repo_key": repo_key})
+    _timeout = _tinfo["effective"]
     _t0 = time.time()
+    _deadline = time.monotonic() + float(_tinfo["budget"])
+
+    def _remaining_budget() -> float:
+        return max(0.0, _deadline - time.monotonic())
+
     _start_bytes = repo_base_scale(base).get("repo_bytes")
     _repo_base_event_log(event_seq, "start", repo_key,
                          base=base, timeout=_timeout, issue=str(issue_num or ""),
-                         agent=agent_type or "", repo_bytes=_start_bytes)
+                         agent=agent_type or "", repo_bytes=_start_bytes,
+                         timeout_configured=_tinfo["configured"],
+                         timeout_effective=_tinfo["effective"])
     log.info(f"repo_base start repo_key={repo_key} issue={issue_num or '-'} "
              f"agent={agent_type or '-'} timeout={_timeout:.0f}s "
+             f"timeout_configured={_tinfo['configured']:.0f}s "
+             f"timeout_effective={_tinfo['effective']:.0f}s "
              f"repo_bytes={_start_bytes if _start_bytes is not None else '-'}")
+    if _tinfo["clamped"]:
+        log.warning(f"repo_base clone timeout clamped by watchdog repo_key={repo_key} "
+                    f"configured={_tinfo['configured']:.0f}s "
+                    f"effective={_tinfo['effective']:.0f}s")
     # 用户名按平台卡 clone_auth 派生；basic_password 只能由本次令牌派生（Issue #6100）。
     from src.kernel.repo_key import parse_repo_key as _parse_rk
 
@@ -3370,8 +3657,10 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
         _remote_object_format = _pre_local_fmt
     else:
         _remote_object_format = detect_remote_object_format(
-            repo_key, token=token, timeout=_timeout, scheme=_scheme,
-            provider=_provider, username=_clone_user)
+            repo_key, token=token,
+            timeout=max(GIT_CLONE_MIN_ATTEMPT_BUDGET,
+                        min(_timeout, _remaining_budget())),
+            scheme=_scheme, provider=_provider, username=_clone_user)
     log.info(f"repo_base object_format repo_key={repo_key} "
              f"remote={_remote_object_format or 'unknown'}")
     def _fail(op: str, r, stderr: str, code: str = ""):
@@ -3385,12 +3674,15 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                       f"username_source={_clone_user_src or 'token_derived'}]")
         # Issue #6224：失败面透出仓库规模；超时再按体积/拉取进度区分大仓慢/网络慢。
         _scale = repo_base_scale(base)
-        _extra = {"repo_bytes": _scale.get("repo_bytes")}
+        _extra = {"repo_bytes": _scale.get("repo_bytes"),
+                  "timeout_configured": _tinfo["configured"],
+                  "timeout_effective": _tinfo["effective"]}
         _attr = None
         if code == GIT_FETCH_TIMEOUT:
             _attr = classify_fetch_timeout(
                 repo_bytes=_scale.get("repo_bytes"), elapsed_sec=elapsed,
-                stderr=stderr)
+                stderr=stderr, timeout_configured=_tinfo["configured"],
+                timeout_effective=_tinfo["effective"])
             _extra.update({
                 "timeout_attribution": _attr.get("attribution"),
                 "fetch_bytes": _attr.get("fetch_bytes"),
@@ -3399,6 +3691,8 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
         log.warning(f"repo_base fail repo_key={repo_key} op={op} elapsed={elapsed}s "
                     f"git_exit={rc if rc is not None else '-'} error_code={code} "
                     f"repo_bytes={_scale.get('repo_bytes') if _scale.get('repo_bytes') is not None else '-'} "
+                    f"timeout_configured={_tinfo['configured']:.0f}s "
+                    f"timeout_effective={_tinfo['effective']:.0f}s "
                     f"provider={_provider} username_source={_clone_user_src or '-'} "
                     f"stderr={(stderr or '')[:400]}"
                     + (f" timeout_attribution={_attr.get('attribution')} "
@@ -3426,7 +3720,10 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
         _init_args.append(base)
         r = _run_git_retry(_init_args, token=token, scheme=_scheme,
                            provider=_provider, username=_clone_user,
-                           timeout=_timeout, abort_on_timeout=True)
+                           timeout=_timeout,
+                           retries=DEFAULT_GIT_CLONE_TIMEOUT_RETRIES + 1,
+                           retry_on_timeout=True,
+                           timeout_budget=_remaining_budget())
         if r is None or r.returncode != 0:
             _stderr = (r.stderr if r is not None else "git exec failed") or ""
             log.warning(f"repogit init failed {repo_key}: {_stderr[:300]}")
@@ -3436,7 +3733,10 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
             return False
         r = _run_git_retry(["-C", base, "remote", "add", "origin", url], token=token, scheme=_scheme,
                            provider=_provider, username=_clone_user,
-                           timeout=_timeout, abort_on_timeout=True)
+                           timeout=_timeout,
+                           retries=DEFAULT_GIT_CLONE_TIMEOUT_RETRIES + 1,
+                           retry_on_timeout=True,
+                           timeout_budget=_remaining_budget())
         if r is None or r.returncode != 0:
             _stderr = (r.stderr if r is not None else "git exec failed") or ""
             log.warning(f"repogit remote add failed {repo_key}: {_stderr[:300]}")
@@ -3450,7 +3750,8 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
             ["-C", base, "fetch", "--progress", "--prune", "origin",
              "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
             token=token, scheme=_scheme, provider=_provider, username=_clone_user,
-            timeout=_timeout, abort_on_timeout=True)
+            timeout=_timeout, retries=DEFAULT_GIT_CLONE_TIMEOUT_RETRIES + 1,
+            retry_on_timeout=True, timeout_budget=_remaining_budget())
 
     def _cleanup_for_mismatch(reason: str) -> None:
         """格式不匹配：复用 corrupt 自愈路径幂等清理 bare 镜像（可重建缓存）。"""
@@ -7797,6 +8098,10 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     strict = bool(strict_delivery and (expected or pr_number))
     api_reason = ""
     pr_query_failed = False
+    # Issue #6513：执行侧 head 的真正来源——只有执行时 pulls.get 解析成功才算核验；
+    # 否则 sha 可能来自派发注入锚点或 origin/<branch>，下游标注不得伪称权威。
+    live_verified = False
+    sha_source = ""
     # Issue #5981：执行时锚点漂移判定（injected = 入队/派发时锚点，live = 执行时 pulls head）。
     from src.domains.runtime.engine import review_anchor as _ra
     anchor = {"injected_sha": injected, "live_sha": "", "drift": False,
@@ -7816,6 +8121,7 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
                        "anchor_drift": _eval["drift"]})
         if _live_sha:
             expected = _live_sha
+            live_verified = True
             _ref = _live_ref or _ref
             if _eval["drift"]:
                 _obs = _ra.drift_observation(
@@ -7880,6 +8186,7 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
         sha, _src = resolve_delivery_sha(
             base, delivery_branch, token=token,
             allow_origin_branch=not branch_missing)
+        sha_source = _src
         if pr_query_failed:
             # Issue #4842 J7：pulls get 有界重试后仍失败 = 被审 head **未核验**。分支
             # tip 只能作为参考，绝不能自洽校验后报 verified（API 抖动 + origin 分支
@@ -7961,6 +8268,11 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     _info["anchor_actual_sha"] = sha
     _info["anchor_drift"] = bool(anchor.get("anchor_drift"))
     _info["anchor_redispatch_count"] = int(anchor_attempt or 0)
+    # Issue #6513：把 head 的真实来源交给下游 env 同步，避免未核验锚点/分支 tip
+    # 被标注成执行时 pulls.get 权威值。
+    _info["live_verified"] = live_verified
+    if sha_source:
+        _info["sha_source"] = sha_source
     if aligned:
         _info["head_check"] = DELIVERY_HEAD_CHECK_VERIFIED
     _record_delivery_info(delivery_info, _info)
@@ -8297,6 +8609,11 @@ _WORKSPACE_METRICS = {
     "gate_blocked": 0,             # 闸门最终阻断（升级信号源）
     "empty_repo_seeded": 0,        # 空仓播种成功（首笔提交由正常交付带上远端）
     "empty_repo_seed_failed": 0,   # 空仓播种失败（mktree/commit-tree/update-ref）
+    # Issue #6500：派发前一致性预检 + 基线 mismatch 自愈重建（决定/应用分离）
+    "precheck_rebuild": 0,             # 预检命中（head 不可解析/占用）→ 走重建
+    "baseline_recovery_attempted": 0,  # mismatch 自动重建尝试
+    "baseline_recovery_succeeded": 0,  # 自动重建成功（任务得以继续，不再判死）
+    "baseline_recovery_failed": 0,     # 自动重建失败（保留现场、按原语义判死）
 }
 _WORKSPACE_METRICS_LOCK = threading.Lock()
 
@@ -9352,17 +9669,23 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                           author_pr_head: bool = False,
                           no_progress_task: dict | None = None,
                           event_seq=None,
-                          _delivery_reset_attempted: bool = False) -> str | None:
-    """确保共享基线 + Issue 级 worktree；交付 head 不可刷新时自动 reset 后重试一次。
+                          _delivery_reset_attempted: bool = False,
+                          _baseline_recovery_attempted: bool = False) -> str | None:
+    """确保共享基线 + Issue 级 worktree；基线类失败自动重建后重试一次。
 
     Issue #6096：``delivery_head_unrefreshable`` 不再直接终态——按
     ``WORKSPACE_RESET_ENDPOINT`` 同源动作（``cleanup_issue_worktree``，先归档再移除）
     自动重建工位后重试一次；仍失败才把原 ``WorkspaceBaselineError``（含
     ``recovery_endpoint``）上抛，保持 fail-closed 语义（不静默复用旧树）。
 
-    重试有界：``_delivery_reset_attempted`` 保证同一次调用最多自动恢复一次，避免
-    无限「失败 → reset → 失败」循环。其它基线原因（分叉/基线不可用）不触发 reset，
-    仍按原路径显式失败（#5001/#4842 语义不变）。
+    Issue #6500：其余可自愈的基线失败（HEAD 不可解析/锁占用/脏树/纯落后/ff 失败/
+    stale_*）不再直接判死——决定与执行分离：``worktree_guard.decide_baseline_recovery_reconcile``
+    只读产出决定，``apply_baseline_recovery_reconcile`` 存档（dirty.patch/untracked）
+    → 重置基线 → 重放 dirty patch → 校验；成功后返回已对齐的工作区。重试上限一次，
+    仍失败才原样上抛（有未推送本地提交的分叉仍按 #4410/#4429 语义 fail-closed）。
+
+    重试有界：``_delivery_reset_attempted`` / ``_baseline_recovery_attempted`` 保证
+    同一次调用每类恢复最多一次，避免无限「失败 → reset → 失败」循环。
     """
     try:
         return _ensure_issue_worktree_impl(
@@ -9374,27 +9697,95 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             strict_delivery=strict_delivery, author_pr_head=author_pr_head,
             no_progress_task=no_progress_task, event_seq=event_seq)
     except WorkspaceBaselineError as _ws_err:
-        if (_delivery_reset_attempted
-                or getattr(_ws_err, "reason", "") != DELIVERY_REASON_UNREFRESHABLE):
-            raise
-        _rec = _auto_reset_delivery_workspace(
-            repo_key, agent_type, issue_num, token=token,
-            pr_number=pr_number, task_id=task_id, event_seq=event_seq,
-            detail=str(_ws_err))
-        if not _rec.get("ok"):
-            raise
+        if (not _delivery_reset_attempted
+                and getattr(_ws_err, "reason", "") == DELIVERY_REASON_UNREFRESHABLE):
+            _rec = _auto_reset_delivery_workspace(
+                repo_key, agent_type, issue_num, token=token,
+                pr_number=pr_number, task_id=task_id, event_seq=event_seq,
+                detail=str(_ws_err))
+            if not _rec.get("ok"):
+                raise
+            log.warning(
+                f"repogit delivery recovery retry issue={issue_num} "
+                f"agent={agent_type} pr=#{pr_number or '-'} after workspace reset")
+            return ensure_issue_worktree(
+                repo_key, agent_type, issue_num, token=token,
+                work_branch=work_branch, task_id=task_id,
+                strict_override=strict_override, delivery_branch=delivery_branch,
+                delivery_info=delivery_info, pr_number=pr_number,
+                delivery_sha=delivery_sha, delivery_ref=delivery_ref,
+                strict_delivery=strict_delivery, author_pr_head=author_pr_head,
+                no_progress_task=no_progress_task, event_seq=event_seq,
+                _delivery_reset_attempted=True,
+                _baseline_recovery_attempted=_baseline_recovery_attempted)
+        if not _baseline_recovery_attempted:
+            _recovered = _try_baseline_recovery(
+                repo_key, agent_type, issue_num, _ws_err, token=token,
+                pr_number=pr_number, task_id=task_id)
+            if _recovered:
+                return _recovered
+        raise
+
+
+def _try_baseline_recovery(repo_key: str, agent_type: str, issue_num,
+                           ws_err, token: str = "", pr_number="",
+                           task_id: str = "") -> str | None:
+    """Issue #6500：对可自愈的基线失败尝试一次就地重建，成功返回工作区目录。
+
+    决定（只读）→ 执行（存档/重置/重放/校验）分离；只在决定为 ``reset_replay`` 且执行
+    ``ok`` 时返回目录，否则返回 None 由调用方原样上抛（fail-closed）。恢复期间持有
+    仓库锁，与建树/清理串行，避免与后台回收竞争。
+    """
+    from src.domains.runtime.engine import worktree_guard as _wg
+    _dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
+    _expected = (getattr(ws_err, "expected_baseline", "") or "").strip()
+    try:
+        _dec = _wg.decide_baseline_recovery_reconcile(
+            _dir, expected_baseline=_expected,
+            actual_head=getattr(ws_err, "actual_head", "") or "",
+            ahead=getattr(ws_err, "ahead", None),
+            behind=getattr(ws_err, "behind", None),
+            reason=getattr(ws_err, "reason", "") or "",
+            token=token)
+    except Exception as e:  # noqa: BLE001 - 决定失败按不可自愈处理
+        log.warning(f"repogit baseline recovery decide failed issue={issue_num} "
+                    f"agent={agent_type}: {e}")
+        return None
+    if _dec.get("action") != _wg.BASELINE_RECOVERY_RESET_REPLAY:
+        log.warning(f"repogit baseline recovery not_applicable issue={issue_num} "
+                    f"agent={agent_type} reason={getattr(ws_err, 'reason', '')} "
+                    f"action={_dec.get('action')}")
+        return None
+    _metric_bump("baseline_recovery_attempted")
+    _metrics_self_heal_inc("attempted", "reset_replay")
+    try:
+        _base = repo_base_dir(repo_key)
+        with _repo_lock(_base):
+            _res = _wg.apply_baseline_recovery_reconcile(
+                _dir, repo_key, issue_num, agent_type, _dec, token=token,
+                reason="baseline_mismatch_rebuild", task_id=task_id)
+    except Exception as e:  # noqa: BLE001 - 执行异常按失败上抛
+        log.warning(f"repogit baseline recovery apply failed issue={issue_num} "
+                    f"agent={agent_type}: {e}")
+        _res = {"ok": False, "reason": str(e)[:200]}
+    if _res.get("ok"):
+        _metric_bump("baseline_recovery_succeeded")
+        _metrics_self_heal_inc("healed", "reset_replay")
         log.warning(
-            f"repogit delivery recovery retry issue={issue_num} "
-            f"agent={agent_type} pr=#{pr_number or '-'} after workspace reset")
-        return ensure_issue_worktree(
-            repo_key, agent_type, issue_num, token=token,
-            work_branch=work_branch, task_id=task_id,
-            strict_override=strict_override, delivery_branch=delivery_branch,
-            delivery_info=delivery_info, pr_number=pr_number,
-            delivery_sha=delivery_sha, delivery_ref=delivery_ref,
-            strict_delivery=strict_delivery, author_pr_head=author_pr_head,
-            no_progress_task=no_progress_task, event_seq=event_seq,
-            _delivery_reset_attempted=True)
+            f"repogit baseline recovery retry issue={issue_num} agent={agent_type} "
+            f"reason={getattr(ws_err, 'reason', '')} "
+            f"head={(getattr(ws_err, 'actual_head', '') or '-')[:12]}->"
+            f"{(_res.get('head_after') or '-')[:12]} "
+            f"replay={_res.get('replay_status') or 'skipped'} "
+            f"archive={_res.get('archive_dir') or '-'}")
+        return _dir
+    _metric_bump("baseline_recovery_failed")
+    _metrics_self_heal_inc("refused", "reset_replay")
+    log.warning(
+        f"repogit baseline recovery failed issue={issue_num} agent={agent_type} "
+        f"reason={getattr(ws_err, 'reason', '')} "
+        f"apply_reason={_res.get('reason') or '-'} (fail-closed, re-raise)")
+    return None
 
 
 def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token: str = "",
@@ -9615,21 +10006,41 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 dirty, cur_branch, _cur_head = _worktree_state(issue_dir, token=token)
                 marker = _read_workspace_marker(issue_dir)
                 reason = ""
-                if (not marker
+                # Issue #6500：派发前一致性预检（head 可解析 + 无占用）。命中即拒绝
+                # 复用走重建，而不是复用后在基线闸门判死——Windows 文件占用/上次
+                # 异常退出的残留锁同样落到这里，先清残留锁再重建。
+                if not _pr_head_mode:
+                    try:
+                        from src.domains.runtime.engine import worktree_guard as _wg_pc
+                        _pc = _wg_pc.precheck_workspace_consistency(issue_dir, token=token)
+                        if _pc.get("action") == _wg_pc.PRECHECK_REBUILD:
+                            reason = f"precheck_{_pc.get('reason') or 'rebuild'}"
+                            _metric_bump("precheck_rebuild")
+                            if _pc.get("lock_files"):
+                                _wg_pc._clear_stale_git_locks(issue_dir)
+                            log.warning(f"workspace.precheck_rebuild issue={issue_num} "
+                                        f"agent={agent_type} path={issue_dir} "
+                                        f"reason={_pc.get('reason') or 'rebuild'} "
+                                        f"head_resolvable={_pc.get('head_resolvable')} "
+                                        f"locks={len(_pc.get('lock_files') or [])}")
+                    except Exception as _pc_e:  # noqa: BLE001 - 预检失败不阻断建树
+                        log.debug(f"workspace.precheck consistency skipped: {_pc_e}")
+                if not reason and (not marker
                         or str(marker.get("issue_number", "")) != str(issue_num)
                         or str(marker.get("agent", "")) != str(agent_type)):
                     reason = "stale_marker"
-                elif cur_branch and cur_branch != branch and not (
+                elif not reason and cur_branch and cur_branch != branch and not (
                         is_inspector_agent(agent_type) and cur_branch == "HEAD"):
                     reason = "wrong_branch"
-                elif dirty > 0:
+                elif not reason and dirty > 0:
                     reason = "dirty"
                 elif dirty < 0:
                     # git 状态不可读（#2245/#1891 只读 gitdir）→ 不据此拒绝，
                     # 复用并由后续基线闸门兜底
                     log.warning(f"workspace.reuse_status_unreadable issue={issue_num} "
                                 f"agent={agent_type} path={issue_dir} (git status failed)")
-                else:
+                # 预检已给出重建原因时不再按分叉覆盖（否则重建原因被 diverged_ahead 冲掉）。
+                if not reason:
                     # 已存在的 git 工作区若停在「既 ahead 又 behind」的本地 feat
                     # 分支上，复用会被基线闸门判 diverged（sre 2 秒 failed，agent 从未
                     # 启动）。检测/发布类环境、或提交已推到远端的，按分叉拒绝复用，
@@ -10827,7 +11238,7 @@ def workspace_disposal_snapshot(repo_key: str, agent_type: str, issue_num,
 def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
                            token: str = "", base_branch: str = "",
                            reason: str = "", task_id: str = "",
-                           pr_number="") -> bool:
+                           pr_number="", force: bool = False) -> bool:
     """移除 Issue 级 worktree + 删除目录（sweeper 用）。
 
     Issue #2041：删除/重置前过保全守卫——存在未推送提交或白名单外的未提交/
@@ -10849,6 +11260,14 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
     返回 True=已删除；False=保留（守卫拒绝/未删除）。
     """
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
+    # Issue #6472：任务派生的后台子进程未退出 → 即便任务已终态（租约已释放）也保留
+    # 工作区，避免长门禁在目录被删后 `cd` 失败、无法重跑失败用例。force=True 仅用于
+    # 操作者显式重置/重建（人工处置优先于存活引用）。
+    if not force and workspace_children_live(issue_dir):
+        log.info(f"workspace.cleanup deferred (surviving child processes) "
+                 f"issue={issue_num} agent={agent_type} path={issue_dir} "
+                 f"reason={reason or 'unspecified'}")
+        return False
     _git_marker = os.path.join(issue_dir, ".git")
     _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
     if os.path.isdir(issue_dir) and not _has_git and is_git_agent(agent_type):
@@ -10876,6 +11295,7 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
     # Issue #5044（Low）：守卫通过后才释放租约——守卫拒绝保留现场时，租约仍在，
     # 后续巡检/僵尸不会在无快照情况下再次删除该目录。
     release_workspace_lease(issue_dir)
+    clear_workspace_children(issue_dir)
     base = repo_base_dir(repo_key)
     log.info(f"workspace.cleanup issue={issue_num} agent={agent_type} path={issue_dir} "
              f"reason={reason or 'unspecified'} task_id={task_id or '-'}")
@@ -10893,6 +11313,80 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
         log.warning(f"workspace.cleanup dir kept (remove failed, #1891 read-only gitdir?): "
                     f"issue={issue_num} agent={agent_type} path={issue_dir}")
     return removed
+
+
+def rebuild_issue_workspace(repo_key: str, agent_type: str, issue_num,
+                            pr_number="", task_id: str = "",
+                            work_branch: str = "", token: str = "") -> dict:
+    """Issue #6472：任务内可重入的 workspace 重建入口（误删后恢复目录与凭据）。
+
+    误删恢复必须是**幂等可重入**的：目录已被删时按共享基线重建 worktree（含会话
+    `.git-session` gitdir 与 push 凭据辅助脚本），已存在则走 ensure 的复用闸门。
+    重建后从最近平台快照恢复 `.skills/.project-info` 等物化资产，并重挂执行态租约，
+    使任务可重跑失败用例而不再降级为只读 API 取件。
+
+返回 ``{ok, workdir, created, restored, git_session, error}``：
+    - ``ok=True`` 要求目录与凭据 gitdir 均就位；凭据未恢复时 ``ok=False``；
+    - ``ok=False`` 时 ``error`` 说明根因（建树失败/基线不可用/凭据未恢复），不伪造成功；
+    - ``git_session`` 表示凭据 gitdir 是否就位（.git-session 或 .git）。
+    """
+    out = {"ok": False, "workdir": "", "created": False, "restored": [],
+           "git_session": False, "error": ""}
+    issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
+    existed = os.path.isdir(issue_dir)
+    if not token:
+        try:
+            from src.kernel.repo import Repo
+            token = Repo(repo_key).bot_token or ""
+        except Exception as e:
+            log.warning(f"workspace rebuild token resolve failed {repo_key}: {e}")
+    _work_branch = (work_branch or os.environ.get("GRAPE_WORK_BRANCH") or "").strip()
+    if not _work_branch:
+        try:
+            _work_branch = _read_scene_work_branch(repo_key, issue_id=f"#{issue_num}") or ""
+        except Exception as e:
+            log.debug(f"workspace rebuild work branch probe skipped: {e}")
+    try:
+        wt = ensure_issue_worktree(
+            repo_key, agent_type, issue_num, token=token,
+            work_branch=_work_branch, task_id=task_id, pr_number=pr_number)
+    except WorkspaceBaselineError as e:
+        out["error"] = str(e)
+        out["workdir"] = issue_dir
+        log.warning(f"workspace.rebuild failed (baseline) issue={issue_num} "
+                    f"agent={agent_type} pr={pr_number or '-'}: {e}")
+        return out
+    except Exception as e:
+        out["error"] = f"ensure_issue_worktree failed: {e}"
+        out["workdir"] = issue_dir
+        log.warning(f"workspace.rebuild failed issue={issue_num} agent={agent_type}: {e}")
+        return out
+    if not wt:
+        out["error"] = "ensure_issue_worktree returned empty (baseline unavailable)"
+        out["workdir"] = issue_dir
+        return out
+    out["workdir"] = wt
+    out["created"] = not existed
+    try:
+        assets = restore_latest_platform_assets(wt, repo_key, issue_num, agent_type)
+        out["restored"] = list(assets.get("restored") or [])
+    except Exception as e:
+        log.debug(f"workspace rebuild platform asset restore skipped {wt}: {e}")
+    out["git_session"] = (os.path.isdir(os.path.join(wt, _SESSION_GITDIR_NAME))
+                          or os.path.isfile(os.path.join(wt, ".git")))
+    if task_id:
+        try:
+            begin_workspace_lease(wt, task_id=task_id, owner=agent_type)
+        except Exception as e:
+            log.warning(f"workspace rebuild lease re-arm failed {wt}: {e}")
+    out["ok"] = os.path.isdir(wt) and out["git_session"]
+    if not out["ok"] and not out["error"]:
+        out["error"] = ("workspace gitdir credential not restored"
+                        if os.path.isdir(wt) else "worktree missing after ensure")
+    log.info(f"workspace.rebuild issue={issue_num} agent={agent_type} "
+             f"path={wt} created={out['created']} git_session={out['git_session']} "
+             f"task_id={task_id or '-'}")
+    return out
 
 
 def _unpushed_archive_start(issue_dir: str, token: str = "") -> str:

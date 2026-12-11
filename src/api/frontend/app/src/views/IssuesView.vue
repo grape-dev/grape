@@ -874,7 +874,7 @@
               </div>
               <label class="isk-upload-label">
                 ⬆ 添加附件
-                <input type="file" style="display: none" @change="onModalAttachSelect" />
+                <input type="file" multiple style="display: none" @change="onModalAttachSelect" />
               </label>
             </div>
           </template>
@@ -3258,10 +3258,16 @@ function goSceneRebind() {
 }
 // 创建弹窗附件
 function onModalAttachSelect(e) {
-  const file = e.target.files && e.target.files[0]
-  if (!file) return
+  const files = e.target.files ? Array.from(e.target.files) : []
+  if (!files.length) return
   const repo = currentRepo()
   const repoKey = repo ? repo.repoKey || repo.fullName || '' : ''
+  files.forEach(function (file) {
+    uploadModalAttach(file, repoKey)
+  })
+  e.target.value = ''
+}
+function uploadModalAttach(file, repoKey) {
   const formData = new FormData()
   formData.append('file', file)
   const loadingItem = { filename: file.name, safe_name: '', size: 0, url: '', loading: true }
@@ -3291,7 +3297,6 @@ function onModalAttachSelect(e) {
       if (err && err.name === 'AbortError' && err.silent) return
       app().showToast(td('upload_failed', { msg: err.message }), null, 6000)
     })
-  e.target.value = ''
 }
 function removeModalAttach(idx) {
   const a = createAttachments.value[idx]

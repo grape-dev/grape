@@ -165,6 +165,10 @@ def test_catalog_only_scene_rejected_even_if_resolver_would_hit():
     detail = data["detail"]
     assert detail["requested_scene_id"] == CATALOG_ONLY_SCENE
     assert detail["available_scenes"] == [{"id": LOCAL_SCENE, "name": "Safety Review"}]
+    # Issue #6516：409 detail 必须含可读 message/reason_code，与顶层一致。
+    assert detail["code"] == 409
+    assert detail["message"] == data["message"] and detail["message"]
+    assert detail["reason_code"] == data["reason_code"]
     assert CATALOG_ONLY_SCENE in data["error_message"]
     assert "Safety Review" in data["error_message"]
     assert data["hint"]

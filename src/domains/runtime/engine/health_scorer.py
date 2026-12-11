@@ -290,8 +290,8 @@ def _snapshot_read_lock():
         if _is_mysql_backend():
             from contextlib import nullcontext
             return nullcontext()
-    except Exception:  # noqa: BLE001 - 探测失败按 SQLite 保守处理
-        pass
+    except Exception as _e:  # noqa: BLE001 - 探测失败按 SQLite 保守处理
+        log.debug(f"health_scorer: mysql backend probe failed, fall back to sqlite: {_e}")
     return _lock()
 
 
@@ -843,8 +843,8 @@ def _write_auto_reset(runtime_id: int, stats: dict, score: int,
     except Exception as e:  # noqa: BLE001 - 自愈写入失败不得阻断健康分主链路
         try:
             _db().rollback()
-        except Exception:  # noqa: BLE001 - 回滚失败只影响本条连接，继续降级
-            pass
+        except Exception as _re:  # noqa: BLE001 - 回滚失败只影响本条连接，继续降级
+            log.debug(f"health_scorer: rollback after sandbox auto reset failure failed: {_re}")
         log.warning(f"health_scorer: sandbox auto reset write failed for runtime={runtime_id}: {e}")
         return ""
     if _sandbox_auto_reset_total is not None:
@@ -1117,16 +1117,55 @@ def is_healthy(runtime_id: int, threshold: int | None = None,
     issue #439 小样本保护：窗口任务总数 < _MIN_SAMPLES 时连败拒派豁免
     （单次/少量失败不把低样本引擎打入拒派区，避免 claim_by_tag 拒派死锁）；
     total_tasks 未知（旧档/兼容 mock）时维持原判定。
+
+    Issue #6475：候可用性 = **实时心跳存活 AND 健康分达阈值**。读档路径
+    （get_health_score 非现算）不携带实时心跳（heartbeat_alive=None），且写档
+    可能是「曾经心跳失联导致分数被强制 0」留下的旧值——若只看旧分，在线引擎会
+    在上一次瞬时失联后长期被判不可用（seq=202435 根因）。这里在含读档标记时
+    补查实时心跳；心跳已存活且**健康档已过期**但旧分不达标时现算一次再判定，
+    既不以过期 0 分拒派在线引擎，也尊重写侧新鲜落表的不健康结论。
     """
     if not runtime_id:
         return True  # runtime_id=0（广播/未绑定）不参与健康过滤
     _thr = threshold if threshold is not None else _HEALTH_THRESHOLD
     data = get_health_score(runtime_id, force_refresh=force_refresh)
+    if not isinstance(data, dict):
+        return True  # 读不到健康档时 fail-open（不阻塞派发）
+    # 仅读档路径（显式带 heartbeat_alive 键但为 None）才补查实时心跳；现算档
+    # 已含判定结果，测试/兼容 mock 无该键时维持原分数口径（不引入额外查询）。
+    if "heartbeat_alive" in data and data.get("heartbeat_alive") is None:
+        alive = _fetch_heartbeat(runtime_id)
+        if not alive:
+            return False
+        if int(data.get("health_score") or 0) < _thr and _score_row_stale(
+                data.get("updated_at")):
+            # 心跳已存活且档已过期（刷新调度未覆盖本进程）→ 现算一次再判。
+            fresh = get_health_score(runtime_id, force_refresh=True)
+            if isinstance(fresh, dict):
+                data = fresh
+            if not data.get("heartbeat_alive"):
+                return False
     _total = data.get("total_tasks")
     if _total is None or _total >= _MIN_SAMPLES:
-        if data["consecutive_failures"] >= _MAX_CONSECUTIVE_FAILURES:
+        if int(data.get("consecutive_failures") or 0) >= _MAX_CONSECUTIVE_FAILURES:
             return False
-    return data["health_score"] >= _thr
+    return int(data.get("health_score") or 0) >= _thr
+
+
+def _score_row_stale(updated_at) -> bool:
+    """健康档是否已过期（超过心跳失联阈值未刷新）。
+
+    过期档可能停在「上次心跳失联时被强制 0」的旧值；新鲜档则视为写侧刚落的
+    真实结论（例如任务终态即时重算），不得因心跳在线而推翻。
+    """
+    from src.domains.runtime.engine.health import parse_dt
+    ts = parse_dt(updated_at) if updated_at else None
+    if ts is None:
+        return True
+    try:
+        return (time.time() - ts) > _heartbeat_stale_threshold()
+    except (TypeError, ValueError, OverflowError):
+        return True
 
 
 def filter_healthy(runtime_ids: list[int], threshold: int | None = None,

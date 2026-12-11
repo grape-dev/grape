@@ -8,7 +8,7 @@
     "agent": {"type": "string", "description": "Target agent. Built-in roles are vod/issue/coding/qa/sre; custom scene pipelines may target any node tag — the scene nodes list is the single source of truth (POST /api/a2a validates against it, not against a fixed enum)."},
     "payload": {
       "type": "object",
-      "description": "Issue #5129: the anchor is relaxed from issue_number-only to issue_number / pr_number (at least one). A PR without a linked Issue can hand off by pr_number and the event is recorded by PR dimension (#pr_<n>) without injecting ISSUE_NUMBER.",
+      "description": "Issue #5129: the anchor is relaxed from issue_number-only to issue_number / pr_number (at least one). A PR without a linked Issue can hand off by pr_number and the event is recorded by PR dimension (#pr_<n>) without injecting ISSUE_NUMBER. Issue #6521: when the linked Issue is already closed but the associated pr_number still points to an open (reviewable) PR, review-type agents (qa) are dispatched without requiring a follow-up context marker.",
       "required": ["repository"],
       "anyOf": [
         {"required": ["issue_number"]},
@@ -18,7 +18,7 @@
         "repository": {"type": "string", "pattern": "^[^/]+/[^/]+$"},
         "issue_number": {"type": ["integer", "string"], "description": "Numeric issue number (integer or digit string) or a letter-based ident (D102-G). Issue #5129: optional when pr_number is supplied (at least one anchor is required)."},
         "pr_number": {"type": ["integer", "string"], "description": "Issue #5129: PR number anchor for a PR that has no linked Issue. When issue_number is absent, the event is recorded by PR dimension (#pr_<n>) with entity_type=pull_request; at least one of issue_number / pr_number is required."},
-        "context": {"type": "string", "description": "Issue #5260: for a closed Issue (e.g. auto-closed by a merged PR), an explicit follow-up marker in context (followup/follow-up/post-merge/re-review/reopen/复审/复核/重新审查/后续交办/后续 PR/链式, case-insensitive) allows the handoff instead of being rejected as issue_closed."},
+        "context": {"type": "string", "description": "Issue #5260: for a closed Issue (e.g. auto-closed by a merged PR), an explicit follow-up marker in context (followup/follow-up/post-merge/re-review/reopen/复审/复核/重新审查/后续交办/后续 PR/链式, case-insensitive) allows the handoff instead of being rejected as issue_closed. Issue #6521: a review-type agent (qa) targeting an open associated pr_number does not need this marker."},
         "source_event_seq": {"type": "integer", "minimum": 0},
         "source_seq": {"type": "integer", "minimum": 0},
         "target_scene_id": {"type": "string", "description": "Issue #4922: cross-pipeline handoff target scene. Passing this field opts the request into cross_pipeline mode. Issue #4922 (A14 remediation 2026-11-28): target_node stays optional with the legacy default vod; omitting it is answered with a deprecation notice in response detail instead of a 400."},

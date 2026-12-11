@@ -394,18 +394,31 @@ def _issue_pr_numbers(repo_key: str, issue_num) -> list[str]:
 
 
 def _query_active_issue_sessions(where: str = "", params: tuple = ()) -> list:
+    """未到终态任务的会话行（终态集合是唯一放行条件）。
+
+    终态 = completed/failed/cancelled/timeout_failed。其余状态都视为任务仍占用工作区：
+    主控重启会把执行中的 REMOTE 任务转成 pending_self_report，此时工作区仍在被使用，
+    不得判成无活跃任务而回收。``status`` 为 NULL 的异常行同样按活跃处理（fail-closed，
+    宁保留工作区）；空串 status 沿用既有口径排除。
+
+    ``_active_issue_sessions`` / ``_active_issue_sibling_tasks`` 共用同一条 task↔session
+    关联查询；``where`` 只追加调用方专属过滤（repo/agent/自身任务），由 SQL 下推，
+    建树热路径不拉全库回内存。
+    """
     with _sweep_cursor() as c:
         c.execute(
             "SELECT DISTINCT t.id, s.repo_key, s.agent_type, s.issue_id "
             "FROM agent_tasks t JOIN issue_agent_session s "
             "ON s.id=t.issue_session_id "
-            "WHERE t.status IN ('dispatched','running') "
+            "WHERE (t.status IS NULL OR (t.status NOT IN "
+            "('completed','failed','cancelled','timeout_failed') AND t.status!='')) "
             "AND t.issue_session_id!=''" + (where or ""),
             params)
         return c.fetchall()
 
 
 def _active_issue_sessions() -> set[tuple[str, str, str]]:
+    """有未到终态任务的 (repo_key, agent_type, issue_num) 集合（不清理）。"""
     from src.api.session_store import split_issue_session_key
     active = set()
     for _tid, rk, ag, iid in _query_active_issue_sessions():
@@ -416,6 +429,20 @@ def _active_issue_sessions() -> set[tuple[str, str, str]]:
 
 def _active_issue_sibling_tasks(repo_key: str, agent_type: str, issue_num,
                                 task_id: str, pr_number="") -> set | None:
+    """**当前 PR 工位**（Issue+PR）上但**不属于当前任务**的在飞任务 id 集合。
+
+    Issue #6118：建树前判断「是否另有任务正在写此工位」时必须排除当前任务自身
+    （当前任务在 ensure 阶段已是 running，``_active_issue_sessions`` 会把它算在内）。
+    工位按 PR 隔离（``issues/<n>/pr-<p>/<agent>``），因此兄弟口径也必须带 PR：
+    复用 ``pr-3087`` 工位时，``pr-3086`` 上的在飞任务不能判它忙。无 PR 工位
+    （pr_number 空）只匹配无 PR 会话，避免不同工位互相误伤。
+
+    并发写者只算 dispatched/running：queued 尚未落盘、pending_self_report 已结束执行，
+    二者由回收闸门 ``_active_issue_sessions`` 保护工作区不被清除，但不阻塞复用检出
+    （否则仅排队/待自报的兄弟会让正常复用误判 WORKSPACE_REUSE_BUSY）。
+
+    DB 不可用 / 查询异常 → None（未知，调用方 fail-closed 视为有在飞任务）。
+    """
     tid = str(task_id or "")
     if not tid:
         return None
@@ -423,7 +450,8 @@ def _active_issue_sibling_tasks(repo_key: str, agent_type: str, issue_num,
     from src.kernel.pr_scope import normalize_pr_number
     try:
         rows = _query_active_issue_sessions(
-            " AND t.id!=? AND s.repo_key=? AND s.agent_type=?",
+            " AND t.id!=? AND s.repo_key=? AND s.agent_type=? "
+            "AND t.status IN ('dispatched','running')",
             (tid, str(repo_key or ""), str(agent_type or "")))
     except Exception as e:
         log.debug(f"active issue sibling probe skipped: {e}")
@@ -940,7 +968,8 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                 if s in terminal_by_seq:
                     # 任务已终态 → 级联到任务终态（探活收敛，幂等）
                     _st, _ec, _tid = terminal_by_seq[s]
-                    _out = _cascade_event_terminal(_c2, s, _st, exit_code=_ec)
+                    _out = _cascade_event_terminal(_c2, s, _st, exit_code=_ec,
+                                                   task_id=_tid)
                     if _out is CASCADE_SKIPPED:
                         # Issue #4350 复审 R1：退避跳过 ≠ 写失败。只打 debug 且不进
                         # failed_seqs——否则每轮固定 warning+error 两行，恒定失败场景
@@ -974,7 +1003,7 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
         try:
             with _sweep_cursor() as _fc:
                 _fc.execute(
-                    "SELECT status, exit_code FROM agent_tasks WHERE event_seq=? "
+                    "SELECT status, exit_code, id FROM agent_tasks WHERE event_seq=? "
                     "AND status IN ('completed','failed','cancelled') "
                     "ORDER BY created_at ASC", (s,))
                 _rows = _fc.fetchall()
@@ -987,7 +1016,7 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                     # 连接/游标级瞬时故障无法同轮恢复，恢复设计实际失效。
                     _retry = _cascade_event_terminal(
                         _fc, s, _rows[-1][0], exit_code=_rows[-1][1],
-                        ignore_backoff=True)
+                        task_id=_rows[-1][2], ignore_backoff=True)
                     if _retry:
                         fixed += 1
                     else:

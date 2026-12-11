@@ -94,6 +94,8 @@ jobs:
           # Issue #6004: create-project platform set = identity bindings ∪ usable
           # PAT credentials (decoupled from the repo list), single-platform render.
           node tests/js/test_issue_6004_create_platform_set.js
+          # Issue #6477: 托管列表星标点击不得即时重排（同名仓跨平台各自独立）。
+          node tests/js/test_issue_6477_favorite_click_order.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -296,15 +298,18 @@ jobs:
         run: |
           python -m pytest -q tests/api/test_llm_credential_user_toggle.py \
                             tests/api/test_openapi.py
-      - name: Project favourites and searchable repo switcher regression (issue #4962)
+      - name: Project favourites and searchable repo switcher regression (issue #4962, #6477)
         # Issue #4962 新增的用例此前只在本地跑过（CI 无入口），合入后
         # 「关注写入鉴权/可见性、幂等、搜索单一口径、侧边栏兜底节奏配置项」
         # 四族静默回归不可见；本步骤让 PR 描述的用例计数在 CI 上可复算。
+        # Issue #6477 追加：星标写入按精确 repo_key 命中，同名仓跨平台互不影响；
+        # 本 job 逐文件列举、无目录级兜底，未登记即 CI 零命中，PR 声明的用例数无法复算。
         run: |
           python -m pytest -q tests/mgmt/test_issue_4962_repo_favorites.py \
                             tests/mgmt/test_issue_4962_favorite_auth.py \
                             tests/mgmt/test_issue_4962_repo_search_query.py \
-                            tests/api/test_issue_4962_sidebar_fill_config.py
+                            tests/api/test_issue_4962_sidebar_fill_config.py \
+                            tests/mgmt/test_issue_6477_favorite_exact_key.py
       - name: Autopilot no-progress stall regression (issue #3741)
         # PR #2160 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
         # 合入后「指纹判据 / 重派耗尽收口 / poll 超时终止 / 反向残留 sweep」四族静默回归不可见。

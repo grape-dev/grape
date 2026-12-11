@@ -59,6 +59,8 @@ EVENT_TYPES = frozenset({
     "repo_archive_observed",        # 运行中任务所绑仓库被归档的观测告警留痕（Issue #6045）
     "repos_issue_closed_autoclose_set",  # issue 关闭自动收口开关写入留痕（QA C3：PUT 落库后补审计）
     "repos_sre_merge_exempt_set",  # sre 合入豁免开关写入留痕（C3：非查询写操作必须可审计）
+    "scene_skill_scope_repair",   # 场景技能 scope 批量修复（C3/Issue #6499：批量 unbind/copy 写操作须留痕，detail 含 repo/mode/scene_id/actions 摘要）
+    "skill_copied_to_repo",       # 个人技能复制为仓库技能（C3/Issue #6499：copy_skill_to_repo 写新技能须留痕，detail 含 source/target skill_id/repo）
     "a2a_qa_verdict_force_bypass",  # Issue #5270：force 越过 qa_verdict coding 去重门禁（detail 含 verdict/head 证据）
     # 运维类破坏性 DDL 留痕（QA C3，2026-11-21）：启动期删副本表 / 列宽 MODIFY
     "table_copy_cleanup",           # 别域副本表清理（detail: table/owner/rows/db/role/migration/phase）
