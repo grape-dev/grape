@@ -1966,7 +1966,7 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         "agents": agent_sessions,
         "agent_engines": agent_engines,
         "scene_nodes": scene_nodes,
-"host_status": host_status,
+        "host_status": host_status,
         # Issue #6677：推送凭据健康与到期登记/最近校验（只读投影，零上游调用）
         "push_credential_health": _push_health.get("push_credential_health") or "",
         "expires_at": _push_health.get("expires_at") or "",
