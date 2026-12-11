@@ -525,6 +525,31 @@ def _save_member_repos(user: dict, providers: list[str], repos: list[dict],
         user["id"], repos, providers=ok_providers, declared_providers=declared)
 
 
+def _save_synced_repos(user: dict, repos: list[dict], providers: list[str],
+                       failed_providers: list[str]) -> None:
+    """`/repos/sync` 落库：只替换刷新成功的平台 + 按 strict 声明集合自愈（Issue #6560 F2）。
+
+    与 `_save_member_repos` 同一口径：声明集合读不出来（``PlatformScanError``）时
+    一律跳过清理——「未知」不得当作「全平台解绑」把有效缓存行删掉。
+    """
+    from src.domains.mgmt.user.repo_platform_binding import (
+        PlatformScanError, declared_platform_providers)
+
+    ok_providers = [p for p in providers if p not in failed_providers]
+    try:
+        declared = set(declared_platform_providers(user["id"]))
+    except PlatformScanError as e:
+        log.warning(f"sync repos: declared platform scan unavailable, skip self-heal "
+                    f"(user={user.get('username')}): {e}")
+        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
+        return
+    if not declared:
+        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
+        return
+    user_db.save_user_repos(user["id"], repos, providers=ok_providers,
+                            declared_providers=declared)
+
+
 def _refresh_member_repos_cache(user: dict, providers: list[str]) -> None:
     """后台刷新主体：并行回源 → 合并旧缓存 → 落库 → 异步探活。
 
@@ -1457,11 +1482,7 @@ def sync_repos(user: dict = Depends(require_org_member)):
     repos = deduped
     # 只替换刷新成功的平台，失败平台旧缓存保留（与 member 同口径）；
     # 同时清掉用户从未绑定平台的残留缓存行（Issue #6560 写侧自愈）。
-    _declared_sync = {i["provider"] for i in _links if i.get("provider") in _listable}
-    user_db.save_user_repos(
-        user["id"], repos,
-        providers=[p for p in _providers if p not in failed_providers],
-        declared_providers=_declared_sync)
+    _save_synced_repos(user, repos, _providers, failed_providers)
 
     org_id = user.get("org_id", "")
     # 个人组织不隔离（显示全量用户仓库），非个人组织才隔离

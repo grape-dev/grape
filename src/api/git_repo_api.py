@@ -1334,6 +1334,29 @@ def _agent_pull_denied_fields(body) -> "list[str]":
     return sorted(_fields - _allowed)
 
 
+def _is_session_owned_repo(user: dict, owner: str, repo: str) -> bool:
+    """目标仓是否就是本会话仓（A9：跨仓的归属判定不得再依赖分支名兜底）。"""
+    from src.api import session_repo_scope as _scope
+    from src.kernel.repo_key import same_repo_key
+
+    _session = _scope.normalize_repo_key((user or {}).get("repo_key"))
+    _target = _scope.normalize_repo_key(f"{owner}/{repo}")
+    return bool(_session) and bool(_target) and same_repo_key(_session, _target)
+
+
+def _agent_pull_ownership_unverifiable(number: int, task_issue: int) -> HTTPException:
+    """A9：上游 PR 详情不可用 → 归属无法核验，按 fail-closed 拒绝（会话 token 写面收口）。"""
+    return _agent_write_error(
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"无法核验 PR #{number} 是否属于本任务（Issue #{task_issue}）：上游 PR 详情暂不可用，"
+        "会话 token 的 PR 元数据写按 fail-closed 拒绝。",
+        reason="pr_ownership_unverifiable",
+        required_credential="user_level",
+        next_step=(f"上游恢复后重试；需立即更新时由维护者用用户级凭据"
+                   f"（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行，"
+                   f"或先让 PR #{number} 显式关联 Issue #{task_issue}。"))
+
+
 def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
                                number: int, pr_detail: dict | None) -> HTTPException | None:
     """PR 归属判定（Issue #6383）：返回 None = 本任务 PR，否则返回 403。
@@ -1343,8 +1366,11 @@ def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
     - 台账 `origin_task` 就是本会话（本任务创建的 PR，建并入账）；
     - head 分支是任务分支 `feat/issue-{n}`（平台未写关联/入账失败时的兜底信号）。
 
-    任务 Issue 不可确定（chat 等无 Issue 上下文的会话）或上游详情读不到时 fail-open——
-    与 #2225 一致性断言的既有语义一致：守卫缺上下文不阻断，上游不可用时写请求本身会失败。
+    权威信号 = PR 显式 `issues` 关联 / 台账 `origin_task`；head 分支名仅对**会话仓**保留为兜底，
+    关联仓（跨仓）不再采信分支名（由写入方自由命名，撞号即等于放行他人 PR）。
+
+    任务 Issue 不可确定（chat 等无 Issue 上下文的会话）→ 不做归属判定；
+    上游 PR 详情读不到 → **fail-closed 拒绝**（A9）：无法核验归属时不得放行跨仓写。
     """
     from src.domains.runtime.vcs.release_guard import resolve_session_task_issue
 
@@ -1353,16 +1379,17 @@ def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
         return None
     if _task in _pr_explicit_issue_nums(pr_detail):
         return None
-    _head = pr_detail.get("head") if isinstance(pr_detail, dict) else None
-    if str((_head or {}).get("ref") or "").strip() == f"feat/issue-{_task}":
-        return None
     _origin = _pr_origin_task(provider, owner, repo, number)
     if _origin and _origin == str((user or {}).get("session_key") or ""):
         return None
     if pr_detail is None:
-        log.warning(f"pulls update ownership unverifiable (upstream detail unavailable): "
-                    f"{owner}/{repo}#{number} task=#{_task}")
-        return None
+        log.warning(f"pulls update ownership unverifiable (upstream detail unavailable, "
+                    f"fail-closed deny): {owner}/{repo}#{number} task=#{_task}")
+        return _agent_pull_ownership_unverifiable(number, _task)
+    if _is_session_owned_repo(user, owner, repo):
+        _head = pr_detail.get("head") if isinstance(pr_detail, dict) else None
+        if str((_head or {}).get("ref") or "").strip() == f"feat/issue-{_task}":
+            return None
     return _agent_pull_foreign_denied(number, _task)
 
 
@@ -5279,7 +5306,11 @@ def unlink_pull_issue(owner: str, repo: str, number: int, issue_number: int,
 
 def _fetch_pull_detail(owner: str, repo: str, number: int, p: str,
                        token: str) -> dict | None:
-    """best-effort 取 PR 详情：成功返回 dict，上游异常返回 None（fail-open 放行）。
+    """best-effort 取 PR 详情：成功返回 dict，上游异常返回 None。
+
+    合入门禁对该 None fail-open（不破坏合入可用性）；PR 归属判定 fail-closed
+    （见 ``_agent_pull_foreign_denial``，A9）。
+
 
     供合入门禁与 base 快照复用同一次响应，避免合入路径重复 GET 同一 PR。
     """

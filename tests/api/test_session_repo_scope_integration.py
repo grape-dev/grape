@@ -230,15 +230,53 @@ def _wire_linked_pull_update(monkeypatch, pr_detail):
 
 
 def test_enforce_linked_repo_allows_own_task_pr_title_update(monkeypatch, env):
-    """本任务 PR（head 为 feat/issue-7）：关联仓 title 更新放行并真的打到上游。"""
+    """本任务 PR（显式关联 Issue #7）：关联仓 title 更新放行并真的打到上游。
+
+    A9 后归属只认权威信号（显式 `issues` 关联 / 台账 `origin_task`），分支名仅会话仓保留。
+    """
+    user, _ = env
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    calls = _wire_linked_pull_update(
+        monkeypatch, {"number": 1, "issues": [{"number": 7}],
+                      "head": {"ref": "feat/issue-7"}})
+    status, detail = _call(api.update_pull, "demo", "skills", 1,
+                           api.PRUpdateBody(title="fix: #7 校正标题"), user, "gitcode")
+    assert status == 200, detail
+    assert len([c for c in calls if c[0] == "PATCH"]) == 1
+
+
+def test_enforce_linked_repo_branch_name_is_not_ownership(monkeypatch, env):
+    """A9：关联仓不再采信 head 分支名兜底——撞号 `feat/issue-7` 也算外来 PR。"""
     user, _ = env
     _mode(monkeypatch, srs.MODE_ENFORCE)
     calls = _wire_linked_pull_update(
         monkeypatch, {"number": 1, "issues": [], "head": {"ref": "feat/issue-7"}})
     status, detail = _call(api.update_pull, "demo", "skills", 1,
                            api.PRUpdateBody(title="fix: #7 校正标题"), user, "gitcode")
-    assert status == 200, detail
-    assert len([c for c in calls if c[0] == "PATCH"]) == 1
+    assert status == 403 and detail["error_code"] == "session_token_scope_denied"
+    assert [c for c in calls if c[0] == "PATCH"] == []
+
+
+def test_enforce_linked_repo_detail_unavailable_fails_closed(monkeypatch, env):
+    """A9：上游 PR 详情取不到 → fail-closed 403（pr_ownership_unverifiable），零补丁。"""
+    user, _ = env
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    calls = []
+
+    def _fake_vcs(provider, method, url, token_, payload=None, *a, **k):
+        calls.append((method, url))
+        if method == "GET":
+            raise RuntimeError("upstream 502")
+        return {}
+
+    monkeypatch.setattr(api, "_vcs_req", _fake_vcs)
+    monkeypatch.setattr(api, "_repo_token", lambda *a, **k: "BOT")
+    monkeypatch.setattr(api, "_pr_origin_task", lambda *a, **k: "")
+    status, detail = _call(api.update_pull, "demo", "skills", 1,
+                           api.PRUpdateBody(title="fix: #7 校正标题"), user, "gitcode")
+    assert status == 403, detail
+    assert detail.get("reason") == "pr_ownership_unverifiable", detail
+    assert [c for c in calls if c[0] == "PATCH"] == []
 
 
 def test_enforce_linked_repo_denies_foreign_pr_update(monkeypatch, env):

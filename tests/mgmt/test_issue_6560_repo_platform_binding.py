@@ -135,3 +135,49 @@ def test_member_hides_never_bound_platform_rows(monkeypatch):
     assert r.status_code == 200, r.text
     keys = [x["repo_key"] for x in r.json()["repos"]]
     assert keys == ["gitcode:u6560/own"], r.json()
+
+def test_sync_skips_self_heal_when_declared_scan_unavailable(monkeypatch):
+    """F2：`/repos/sync` 落库走 strict 集合；扫描失败必须跳过清理（不当空集）。"""
+    from src.domains.mgmt.routes import repos as routes
+    from src.domains.mgmt.user import repo_platform_binding as binding
+    import src.domains.mgmt.user.db as udb
+
+    captured: dict = {}
+
+    def _boom(user_id):
+        raise binding.PlatformScanError("identity scan failed")
+
+    def _save(user_id, repos, providers=None, declared_providers=None):
+        captured.update(user_id=user_id, providers=providers,
+                        declared_providers=declared_providers)
+
+    monkeypatch.setattr(binding, "declared_platform_providers", _boom, raising=True)
+    monkeypatch.setattr(udb, "save_user_repos", _save, raising=True)
+
+    routes._save_synced_repos({"id": "33", "username": "u"}, [], ["gitcode"], [])
+
+    assert captured["declared_providers"] is None, "扫描读不出来时不得按未知集合清缓存"
+    assert captured["providers"] == ["gitcode"]
+
+
+def test_sync_passes_strict_declared_set(monkeypatch):
+    """F2：扫描可用时把 strict 声明集合交给 save_user_repos 做自愈。"""
+    from src.domains.mgmt.routes import repos as routes
+    from src.domains.mgmt.user import repo_platform_binding as binding
+    import src.domains.mgmt.user.db as udb
+
+    captured: dict = {}
+
+    def _save(user_id, repos, providers=None, declared_providers=None):
+        captured.update(user_id=user_id, providers=providers,
+                        declared_providers=declared_providers)
+
+    monkeypatch.setattr(binding, "declared_platform_providers",
+                        lambda user_id: frozenset({"gitcode"}), raising=True)
+    monkeypatch.setattr(udb, "save_user_repos", _save, raising=True)
+
+    routes._save_synced_repos({"id": "33", "username": "u"}, [], ["gitcode", "github"],
+                              ["github"])
+
+    assert captured["declared_providers"] == {"gitcode"}
+    assert captured["providers"] == ["gitcode"], "失败平台不应被当作本次刷新成功"
