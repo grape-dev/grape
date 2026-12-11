@@ -3407,9 +3407,30 @@ const webhookLabel = computed(() => {
 const hostBanner = computed(() => {
   const d = dashData.value || {}
   const hs = d.host_status || ''
-  if (!hs) return null
+  // Issue #6677：上游 401/403 的凭据结论只能靠重新绑定修复——「重检修复」不做上游校验，
+  // 按钮必须触达补绑（与列表页同一入口）。凭据投影优先于 host_status：托管拓扑诊断
+  // （webhook/bot）不会因为凭据失效而被改写，只看 host_status 会把失效藏起来。
+  // 原因文案不用 host_error：后端 detail 是中文原文，英文界面会中西混排。
+  const ph = d.push_credential_health || ''
+  if (!hs && !ph) return null
   const err = d.host_error ? '：' + d.host_error : ''
   const stage = d.host_step ? ' [' + d.host_step + ']' : ''
+  if (ph === 'expired' || hs === 'credential_expired')
+    return {
+      error: true,
+      text: t('dv2.host_credential_expired'),
+      btn: t('dv2.host_rebind'),
+      action: 'rebind',
+    }
+  if (ph === 'denied' || hs === 'credential_denied')
+    return {
+      error: true,
+      text: t('dv2.host_credential_denied'),
+      btn: t('dv2.host_rebind'),
+      action: 'rebind',
+    }
+  // 凭据健康非失效（valid/unknown/临期提示）不是托管失败：没有 host_status 时不出 banner。
+  if (!hs) return null
   if (hs === 'bot_missing')
     return {
       error: true,
@@ -3425,25 +3446,6 @@ const hostBanner = computed(() => {
   // 中文原文，英文界面会中西混排；原因文案由 dv2.host_webhook_mismatch 承担。
   if (hs === 'webhook_mismatch')
     return { error: true, text: t('dv2.host_webhook_mismatch'), btn: t('dv2.host_recheck') }
-  // Issue #6677：上游 401/403 的凭据结论只能靠重新绑定修复——「重检修复」不做上游校验，
-  // 按钮必须触达补绑（与列表页同一入口）。凭据投影优先于 host_status：托管拓扑诊断
-  // （webhook/bot）不会因为凭据失效而被改写，只看 host_status 会把失效藏起来。
-  // 原因文案不用 host_error：后端 detail 是中文原文，英文界面会中西混排。
-  const ph = d.push_credential_health || ''
-  if (ph === 'expired' || hs === 'credential_expired')
-    return {
-      error: true,
-      text: t('dv2.host_credential_expired'),
-      btn: t('dv2.host_rebind'),
-      action: 'rebind',
-    }
-  if (ph === 'denied' || hs === 'credential_denied')
-    return {
-      error: true,
-      text: t('dv2.host_credential_denied'),
-      btn: t('dv2.host_rebind'),
-      action: 'rebind',
-    }
   return { error: false, text: t('dv2.host_flow_incomplete') + err + stage, btn: t('dv2.host_recheck') }
 })
 function repairHost() {
