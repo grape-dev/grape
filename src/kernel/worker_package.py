@@ -1,4 +1,4 @@
-import contextlib, errno, hashlib, io, os, re, shutil, subprocess, sys, tarfile, threading
+import contextlib, errno, hashlib, io, os, re, shutil, subprocess, sys, tarfile, threading, urllib.request
 
 try:
     import fcntl
@@ -533,6 +533,20 @@ PY_ARCH_ALIASES = {
 }
 _UV_INSTALL_REQUEST = "3.12"
 
+#: 受限网络兜底：运行包按架构携带静态 jq（包内 jq-<arch>/jq，沿用 python-<arch>/ 布局）。
+#: 包管理器路径被镜像不可达阻断时，安装脚本仍能用包内 jq 完成升级（Issue #6422 复审）。
+#: 构建机有 GitHub 出口且希望随包下发时置 GRAPE_JQ_BUNDLE=1（默认不下载：构建机常无
+#: 该出口，硬等下载会把「打包」变成新的挂起点）。GRAPE_JQ_BIN_DIR 内已存在的二进制
+#: 无论开关都会打包。
+JQ_BIN_DIR = os.path.expanduser(os.environ.get("GRAPE_JQ_BIN_DIR", "~/.local/share/grape/jq"))
+JQ_VERSION = os.environ.get("GRAPE_JQ_VERSION", "1.7.1")
+_JQ_RELEASE_URL = "https://github.com/jqlang/jq/releases/download/jq-{ver}/jq-linux-{suffix}"
+_JQ_ARCH_SUFFIX = {"x86_64": "amd64", "aarch64": "arm64"}
+_JQ_ELF_MACHINE = {"x86_64": 0x3E, "aarch64": 0xB7}
+_JQ_MIN_BYTES = 500_000
+#: 进程内短路：首轮补下载失败后，同进程其余打包不再重复等待网络（构建机常无 GitHub 出口）。
+_JQ_FETCH_DISABLED = False
+
 
 def _py_ver_key(py_root: str) -> tuple:
     try:
@@ -643,6 +657,113 @@ def _pythons_fingerprint(pythons: dict[str, str]) -> str:
     for arch in sorted(pythons):
         h.update(arch.encode("utf-8"))
         h.update(_python_fingerprint(pythons[arch]).encode("utf-8"))
+    return h.hexdigest()[:8]
+
+
+def _jq_binary_ok(path: str, arch: str) -> bool:
+    """静态 jq 是否为该架构的完整体：ELF 魔数 + e_machine 与架构一致 + 体积下界。
+
+    构建机无法执行交叉架构的二进制（aarch64 机跑不了 x86_64 jq），只能静态校验；
+    体积下界挡住 HTML 错误页/半截下载。
+    """
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < _JQ_MIN_BYTES:
+            return False
+        with open(path, "rb") as fh:
+            head = fh.read(20)
+        if len(head) < 20 or head[:4] != b"\x7fELF":
+            return False
+        machine = int.from_bytes(head[18:20], "little")
+        return machine == _JQ_ELF_MACHINE.get(arch)
+    except Exception:
+        return False
+
+
+def _scan_jq_binaries() -> dict[str, str]:
+    """扫描 GRAPE_JQ_BIN_DIR，返回 {arch: jq 路径}（支持 jq-<arch> 与 <arch>/jq 两种布局）。"""
+    found: dict[str, str] = {}
+    if not os.path.isdir(JQ_BIN_DIR):
+        return found
+    for arch in sorted(_JQ_ARCH_SUFFIX):
+        for cand in (os.path.join(JQ_BIN_DIR, f"jq-{arch}"),
+                     os.path.join(JQ_BIN_DIR, arch, "jq")):
+            if _jq_binary_ok(cand, arch):
+                found[arch] = cand
+                break
+    return found
+
+
+def _fetch_jq(url: str, dest: str, timeout: int = 60) -> None:
+    """下载静态 jq 到 dest：优先 curl（--max-time 硬上界），无 curl 退回 urllib。"""
+    curl = shutil.which("curl")
+    if curl:
+        r = subprocess.run(
+            [curl, "-fsSL", "--connect-timeout", "5", "--max-time", str(timeout), "-o", dest, url],
+            check=False, capture_output=True, text=True, timeout=timeout + 10)
+        if r.returncode != 0:
+            raise RuntimeError(f"curl rc={r.returncode}: {(r.stderr or '')[-200:]}")
+        return
+    req = urllib.request.Request(url, headers={"User-Agent": "grape-worker-packager"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
+        shutil.copyfileobj(resp, out)
+
+
+def _find_jq_binaries() -> dict[str, str]:
+    """定位可打包的静态 jq（按架构）；缺失架构尝试从官方 release 补下载，失败仅告警。
+
+    下载/校验失败不阻断打包：安装脚本在包内无 jq 时回退在线包管理器，仍可完成升级。
+    """
+    global _JQ_FETCH_DISABLED
+    found = _scan_jq_binaries()
+    missing = [a for a in sorted(_JQ_ARCH_SUFFIX) if a not in found]
+    if not missing or _JQ_FETCH_DISABLED \
+            or (os.environ.get("GRAPE_JQ_BUNDLE", "").strip().lower() not in ("1", "true", "yes")):
+        return found
+    try:
+        os.makedirs(JQ_BIN_DIR, exist_ok=True)
+    except Exception as e:
+        log.warning(f"worker_package: cannot create jq dir {JQ_BIN_DIR}: {e}")
+        return found
+    for arch in missing:
+        if _JQ_FETCH_DISABLED:
+            break
+        url = _JQ_RELEASE_URL.format(ver=JQ_VERSION, suffix=_JQ_ARCH_SUFFIX[arch])
+        dest = os.path.join(JQ_BIN_DIR, f"jq-{arch}")
+        tmp = f"{dest}.tmp.{os.getpid()}"
+        try:
+            _fetch_jq(url, tmp)
+            os.replace(tmp, dest)
+            os.chmod(dest, 0o755)
+            if _jq_binary_ok(dest, arch):
+                found[arch] = dest
+                log.info(f"worker_package: fetched static jq {arch} from {url}")
+            else:
+                log.warning(f"worker_package: static jq {arch} failed ELF check ({url})")
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+        except Exception as e:
+            _JQ_FETCH_DISABLED = True
+            log.warning(f"worker_package: fetch static jq {arch} failed: {e}")
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return found
+
+
+def _jq_fingerprint(bins: dict[str, str]) -> str:
+    """静态 jq 指纹（架构 + 文件 size/mtime），任一变化触发包重建。"""
+    h = hashlib.sha256()
+    for arch in sorted(bins):
+        try:
+            st = os.stat(bins[arch])
+        except Exception:
+            continue
+        h.update(arch.encode("utf-8"))
+        h.update(str(st.st_size).encode())
+        h.update(str(int(st.st_mtime)).encode())
     return h.hexdigest()[:8]
 
 
@@ -962,7 +1083,8 @@ def package_version(force: bool = False) -> str:
     if not base:
         base = "h-" + _manifest_version()
     py = _pythons_fingerprint(_scan_pythons())
-    ver = f"{base}-w{_wheels_fingerprint()}-p{py}"
+    jq = _jq_fingerprint(_scan_jq_binaries())
+    ver = f"{base}-w{_wheels_fingerprint()}-p{py}-j{jq}"
     _cached_package_version = ver
     _cached_package_version_ts = _now
     return ver
@@ -1175,6 +1297,7 @@ def build_package(*, validate_manifest: bool = True) -> str:
         return PKG_PATH
 
     pythons = _find_pythons()
+    jq_bins = _find_jq_binaries()
     ver = package_version(force=True)
     code_ver = _compute_worker_code_version()
 
@@ -1265,6 +1388,17 @@ def build_package(*, validate_manifest: bool = True) -> str:
                                 members.append((arc, fh.read()))
                     except Exception as e:
                         log.warning(f"worker_package: add python {arch}/{r} failed: {e}")
+            # 静态 jq（按架构分目录 jq-<arch>/jq）：包管理器镜像不可达时的兜底，
+            # install-worker.sh 的 _install_bundled_jq 按 TARGET_ARCH 取。
+            for arch in sorted(jq_bins):
+                fp = jq_bins[arch]
+                arc = f"grape-worker/jq-{arch}/jq"
+                try:
+                    tar.add(fp, arcname=arc, filter=_tar_filter)
+                    with open(fp, "rb") as fh:
+                        members.append((arc, fh.read()))
+                except Exception as e:
+                    log.warning(f"worker_package: add jq {arch} failed: {e}")
             _write_sha256sums(tar, members)
         if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
             _verify_hook_dep_closure(tmp)
