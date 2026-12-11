@@ -185,7 +185,6 @@
                   }}
                 </div>
                 <div class="tsk-r-meta">
-                  <span class="isk-istate-sm" v-html="issueStateBadge(tk)"></span>
                   <span
                     >⏱ {{ fmtLocal(tk.created_at).substring(0, 16) }} ·
                     {{ bareRepo(tk.repo_key) }}</span
@@ -470,9 +469,7 @@
               <div class="isk-bcard-in">
                 <div class="isk-bcard-top">
                   <span class="isk-bcard-left"
-                    ><span class="isk-muted">{{ tk.issue_number ? '#' + tk.issue_number : '' }}</span>
-                  <span v-html="issueStateBadge(tk)"></span
-                  ></span>
+                    ><span class="isk-muted">{{ tk.issue_number ? '#' + tk.issue_number : '' }}</span></span>
                   <span class="isk-bcard-right">
                     <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
                     <span v-else class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
@@ -1023,9 +1020,6 @@ const TASK_DEFAULTS = {
   'status.reason_issue_closed': '（Issue 已关闭）',
   'status.reason_reassigned': '（已转派）',
   'status.reason_bot_takeover': '（引擎接管）',
-  'status.issue_state_open': 'Open',
-  'status.issue_state_closed': 'Closed',
-  'status.issue_state_unknown': '状态未知',
   'agent_status.title': 'Agent 节点状态',
   'agent_status.pending': '待执行',
   'agent_status.running': '执行中',
@@ -1162,43 +1156,6 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
-}
-// Issue #6238：需求编号旁的平台原生 Issue 状态徽标（open/closed；读取失败降级未知态）。
-// 内联样式同时适用于 Vue 模板与 v-html 详情卡（详情卡无 scoped data 属性）。
-function issueStateBadge(tk) {
-  if (!tk || tk.is_pr_event) return ''
-  const raw = String(tk.issue_vcs_state || '')
-    .trim()
-    .toLowerCase()
-  let label = ''
-  let style = ''
-  if (!raw) {
-    label = t('status.issue_state_unknown')
-    style = 'background:transparent;color:var(--t3);border:1px dashed var(--t3)'
-  } else if (raw === 'open' || raw === 'opened' || raw === 'reopen' || raw === 'reopened') {
-    label = t('status.issue_state_open')
-    // B2：徽标色改走主题令牌（--c-success 明暗双主题各自取值），alpha 用 color-mix（R-Δ1：token 拼不上 rgba 后缀）
-    style =
-      'background:color-mix(in srgb, var(--c-success) 12%, transparent);color:var(--c-success);' +
-      'border:1px solid color-mix(in srgb, var(--c-success) 28%, transparent)'
-  } else if (raw === 'closed') {
-    label = t('status.issue_state_closed')
-    // B2：closed 中性灰同走令牌（--c-text-2/--c-text-3），不再写死浅色系 rgba/hex
-    style =
-      'background:color-mix(in srgb, var(--c-text-3) 16%, transparent);color:var(--c-text-2);' +
-      'border:1px solid color-mix(in srgb, var(--c-text-3) 30%, transparent)'
-  } else {
-    label = raw
-    style = 'background:transparent;color:var(--t3);border:1px solid var(--t3)'
-  }
-  return (
-    '<span class="isk-istate" style="display:inline-block;font-size:10px;line-height:1.5;' +
-    'padding:1px 7px;border-radius:999px;margin-left:6px;white-space:nowrap;vertical-align:middle;' +
-    style +
-    '">' +
-    esc(label) +
-    '</span>'
-  )
 }
 // 系统留痕事件（重派/停滞/阻塞时间线）——由后端 record_observability_timeline 写入，
 // 天生没有引擎、没有执行日志；真正的执行挂在 payload.event_seq 指向的原事件上。
@@ -2001,7 +1958,7 @@ const detailCardHtml = computed(() => {
       <div class="isk-row"><span>${esc(td('detail.status'))}</span><b style="color:${statusColor}">${esc(tagText)}</b></div>
       <div class="isk-row"><span>${esc(td('detail.issue_id'))}</span><b>#${tk.id}</b></div>
       <div class="isk-row"><span>${esc(td('detail.assignee'))}</span><b title="${esc(cardOwner(tk))}">${esc(displayPerson(cardOwner(tk), cardOwnerNickname(tk)))}</b></div>
-      <div class="isk-row"><span>${tk.is_pr ? 'PR' : 'Issue'}</span><b><a href="${esc(issueLink)}" target="_blank" rel="noopener" class="isk-link">#${tk.issue_number} ↗</a>${issueStateBadge(tk)}</b></div>
+      <div class="isk-row"><span>${tk.is_pr ? 'PR' : 'Issue'}</span><b><a href="${esc(issueLink)}" target="_blank" rel="noopener" class="isk-link">#${tk.issue_number} ↗</a></b></div>
       <div class="isk-row"><span>${esc(td('detail.repo'))}</span><b>${esc(bareRepo(tk.repo_key))}</b></div>
       <div class="isk-row"><span>Stage</span><b>${esc(stageLabel(tk))}</b></div>
       <div class="isk-row"><span>${esc(t('pipeline_scene'))}</span><b>${esc(sceneName)}${sceneBadge}</b></div>
@@ -3764,7 +3721,6 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
         title: d.title || '',
         status: d.task_status || 'active',
         task_status: d.task_status || '',
-        issue_vcs_state: d.issue_vcs_state || '',
         stage: d.stage || '',
         owner_agent: d.owner_agent || 'vod',
         scene_id: d.scene_id || '',
@@ -4924,15 +4880,6 @@ onBeforeUnmount(function () {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-/* Issue #5541：列表模式徽标挪到 meta 行后的缩小版（原内联 font-size:10px/padding 1px 7px
-   在 11px meta 行里偏大，压到 9px/1px 5px 并去掉垂直居中带来的下沉） */
-.tsk-r-meta .isk-istate-sm span {
-  font-size: 9px !important;
-  padding: 0 5px !important;
-  vertical-align: baseline !important;
-  margin-left: 0 !important;
-  margin-right: 6px;
 }
 .isk-bcard-top .isk-muted {
   font-size: 11px;
