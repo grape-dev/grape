@@ -8337,6 +8337,12 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         exit_code = 1
         log.warning(f"Task {task_id}: codearts writes denied with zero output "
                     f"(code={CODEARTS_WRITE_DENIED_CODE}), overriding exit_code to 1")
+    # Issue #6405：收尾结果有效性校验——exit 0 但 result 与本单编号/分支无关或为
+    # 零有效交付时不得静默 completed。只对已通过交付核实/未被账号安全拦截的成功
+    # 上报生效，按缺陷形态分层落 failed / blocked / empty-delivery。
+    _rv_result = None
+    _rv_outcome = ""
+    _rv_failed = False
     # Issue #6445 F2：provider 空响应若带 assistant 文本会走 complete（exit!=0 有文本），
     # 此前不经 failover 直接判死。这里接入与 fail 分支同一恢复决策（回队/续跑），
     # 预算耗尽才继续判死。放在账号安全（#6026）/ codearts 写拒绝（#5370）/ 交付核实
