@@ -82,7 +82,7 @@ FROZEN = {
     "runtimes-view.js": ("120", '98', "7feeb5633e7004b7", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/engineMeta.js", "lib/features.js", "styles/bridge.css", "views/RuntimesView.vue", "views/entries/runtimes-view.js", "views/runtime-plugin-scope.js", "views/runtime-tag-link.js"]),
     "sandbox-view.js": ("20", '11', "642fe0de10970eeb", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/repo-provider.js", "styles/bridge.css", "views/SandboxView.vue", "views/entries/sandbox-view.js"]),
     "scene-market.js": ("71", None, "84a36295b9d81e29", ["components/ui/AGButton.vue", "components/ui/AGInput.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "lib/plainTextSummary.js", "lib/scene-name.js", "views/SceneApplyGuideDialog.vue", "views/SceneCard.vue", "views/SceneMarket.vue", "views/entries/scene-market.js", "views/scene-apply-guide.js"]),
-    "skills-view.js": ("109", None, "c0051c9111491b41", ["components/ui/AGButton.vue", "components/ui/AGDrawer.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/SkillsView.vue", "views/entries/skills-view.js"]),
+    "skills-view.js": ("110", None, "1f2046ec5159ace1", ["components/ui/AGButton.vue", "components/ui/AGDrawer.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/SkillsView.vue", "views/entries/skills-view.js"]),
 }
 
 
@@ -114,7 +114,7 @@ SHIPPED = {
     "runtimes-view.js": ("120", '98', "7feeb5633e7004b7", 'cc9a4dc32243a08f'),
     "sandbox-view.js": ("20", '11', "642fe0de10970eeb", '473d8a4f4fae2364'),
     "scene-market.js": ("71", None, "84a36295b9d81e29", None),
-    "skills-view.js": ("109", None, "c0051c9111491b41", None),
+    "skills-view.js": ("110", None, "1f2046ec5159ace1", None),
 }
 
 

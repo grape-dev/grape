@@ -61,7 +61,7 @@ FROZEN = {
         'runtimes-view.js': '120',
         'sandbox-view.js': '20',
         'scene-market.js': '71',
-        'skills-view.js': '109',
+        'skills-view.js': '110',
         'tokens.css': '3',        'vue.global.prod.min.js': '1',
         'worker-name.js': '2',
     },
