@@ -10,7 +10,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+
+_log = logging.getLogger("devops-bot")
 
 MISSING_TASKS_COMPLETE = "MissingTasksComplete"
 # 只认实际调用 ``grape tasks complete``：命令必须从 shell 分段起点（可带包装/环境变量）
@@ -71,7 +74,7 @@ def _embedded_command(text) -> str:
             if cmd:
                 return str(cmd).strip()
     except (TypeError, ValueError):
-        pass
+        _log.debug("command_of: JSON parse failed for value, falling back to regex")
     match = re.search(r"['\"]command['\"]\s*:\s*(['\"])(.*?)\1", value, re.DOTALL)
     return match.group(2).strip() if match else ""
 

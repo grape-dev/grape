@@ -1359,7 +1359,8 @@ def _prune_workspace_children(pgids: dict, now: float | None = None) -> dict:
         try:
             _ts = float(ts)
         except (TypeError, ValueError):
-            continue
+            log.warning("workspace child prune: unparseable ts %r for pgid %r, keeping entry", ts, pgid)
+            kept[str(pgid)] = float(_now)
         if _now - _ts > _ttl:
             continue
         if _pgid_alive(pgid):
