@@ -35747,6 +35747,11 @@
             "type": "string",
             "title": "Done When",
             "default": "issue_done"
+          },
+          "join_policy": {
+            "type": "string",
+            "title": "Join Policy",
+            "default": "qa_all_success"
           }
         },
         "type": "object",
@@ -41634,8 +41639,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "278ce4850e",
-  "x-generated-at": "2026-12-11T09:58:37.859810+00:00",
-  "change_reason": "host-user bind returns host_status (#3572)",
-  "updated_at": "2026-12-11T09:58:37.861766+00:00"
+  "x-source-commit": "a50728cb6d",
+  "x-generated-at": "2026-12-11T11:56:39.792102+00:00",
+  "change_reason": "realign contract artifacts after dev sync (#3572)",
+  "updated_at": "2026-12-11T11:56:39.794299+00:00"
 }

@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "host-user bind returns host_status (#3572)",
-  "source_commit": "278ce4850e"
+  "change_reason": "realign contract artifacts after dev sync (#3572)",
+  "source_commit": "a50728cb6d"
 }
