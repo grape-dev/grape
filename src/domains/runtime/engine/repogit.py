@@ -1272,6 +1272,7 @@ def _read_workspace_children(issue_dir: str) -> dict:
     """读子进程引用：{pgid(str): registered_at(epoch float)}；缺失/损坏 → {}。
 
     单条时间戳不可解析时跳过该条并告警（读层容错），不因一条坏数据丢弃全部。
+    pgids 字段非 dict 时告警并返回 {}（整体类型损坏，非单条问题）。
     """
     try:
         with open(_workspace_children_path(issue_dir), "r", encoding="utf-8") as f:
@@ -1279,8 +1280,14 @@ def _read_workspace_children(issue_dir: str) -> dict:
         pgids = raw.get("pgids") if isinstance(raw, dict) else None
     except Exception:
         return {}
+    if not isinstance(pgids, dict):
+        if pgids is not None:
+            log.warning(
+                "workspace child read: pgids field is %s, expected dict; treating as empty",
+                type(pgids).__name__)
+        return {}
     result: dict[str, float] = {}
-    for k, v in (pgids or {}).items():
+    for k, v in pgids.items():
         try:
             result[str(k)] = float(v)
         except (TypeError, ValueError):
