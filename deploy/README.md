@@ -493,9 +493,10 @@ Grafana Alloy 的 `faro.receiver`。唯一开关是环境变量 `GRAPE_FARO_UPST
 ### 降噪与观测
 
 - 未启用是配置状态而非事故：请求全程 204，网关 access log 不会出现 5xx，错误率与告警不受影响。
-- 启用后的失败仍可定位，日志按 reason 检索（level=warning）：
+- 启用后的失败仍可定位，日志按 reason 检索（`upstream_unavailable` 为 warning 级）：
   ```logql
-  {job="grape"} |= "faro collect" |~ "reason=(faro_disabled|upstream_unavailable)"
+  {job="grape"} |= "faro collect" |~ "reason=upstream_unavailable"
   ```
+  `faro_disabled` 仅在未启用时以 debug 级输出，不纳入上面的失败检索。
 - 启用后上游持续 5xx 属真故障，但按 best-effort 降级为 204，不会污染业务 5xx 率——
   排查请走上面的日志，而不是网关状态码分布。
