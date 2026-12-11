@@ -3102,7 +3102,6 @@ delivery_info=_delivery_info if _delivery_ctx else None,
                 _sv = verify_skill_execution_consistency(
                     skill, skill_root,
                     skill_fallback=({"skill_name": _fallback_name} if _fallback_name else None),
-                    taskbook_check=(_mat.get("taskbook") or None),
                     skill_origin=str((evt or {}).get("_skill_origin") or ""))
                 out["skill_source"] = _sv.get("source") or ""
                 if not _sv.get("ok"):
