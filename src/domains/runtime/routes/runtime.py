@@ -1976,14 +1976,11 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
         _pending.append((s, _rid))
     if not _pending:
         return
-    # CS4-02：概览行即健康档（get_health_score 同源产物），按 rid 传入批量判定，
-    # 判定路径不再逐引擎 SELECT。
-    _health_rows = {int(s.get("runtime_id")): {
-        k: s.get(k) for k in (
-            "health_score", "total_tasks", "failed_tasks", "failure_rate",
-            "consecutive_failures", "last_failure_at", "heartbeat_alive",
-            "health_abnormal", "health_reason")}
-        for s in rows or [] if s.get("runtime_id")}
+    # CS4-02：概览行即健康档（get_health_score 同源产物），按 rid 整行传入批量
+    # 判定——投影键集归 dispatch_decision._health_snapshot 单一实现（CS1-14），
+    # 路由层不再重列键名；判定路径不再逐引擎 SELECT。
+    _health_rows = {int(s.get("runtime_id")): s
+                    for s in rows or [] if s.get("runtime_id")}
     try:
         _decs = evaluate_engine_dispatch_batch(
             [_rid for _, _rid in _pending], allow_compute=False,

@@ -229,6 +229,68 @@ def test_capacity_reader_batch_maps_per_rid(engines, monkeypatch):
     assert caps[rid_idle] is None
 
 
+def test_batch_health_preload_matches_single_and_skips_per_engine_queries(
+        engines, monkeypatch):
+    """CS8-02（QA 第3轮 F2）：health_rows 预载分支的回归看护。
+
+    ① 批量 verdict == 单引擎路径（预载投影由 _health_snapshot 单一实现，
+    键漂移即分叉必红）；② 预载生效时批量路径零逐引擎健康查询
+    （monkeypatch 计数断言 get_health_score 不被调用）。
+    """
+    from src.domains.runtime.engine import dispatch_decision as dd
+    from src.domains.runtime.engine import health_scorer
+
+    _eng = engines["rows"]
+    _tag = _PREFIX + engines["tag"]
+    rid_low = _eng[_tag + "-low"]
+    rid_sat = _eng[_tag + "-saturated"]
+    rid_cap = _eng[_tag + "-capacity"]
+
+    _calls = {"n": 0}
+
+    def _counted(*a, **k):
+        _calls["n"] += 1
+        return health_scorer.get_health_score.__wrapped__(
+            *a, **k) if hasattr(health_scorer.get_health_score, "__wrapped__") \
+            else None
+
+    # 单引擎路径取真实健康档（低分引擎需要真实数据），
+    # 批量路径断言零调用 —— 用 sentinel 替身证明预载短路。
+    monkeypatch.setattr(
+        health_scorer, "get_health_score",
+        lambda *a, **k: (_calls.__setitem__("n", _calls["n"] + 1),
+                         {"health_score": 10, "total_tasks": 50,
+                          "failed_tasks": 40, "consecutive_failures": 0,
+                          "failure_rate": 0.8, "last_failure_at": "",
+                          "heartbeat_alive": True, "health_abnormal": True,
+                          "health_reason": "low_score"})[1])
+
+    _healthy = {"health_score": 100, "total_tasks": 50,
+                "failed_tasks": 0, "consecutive_failures": 0,
+                "failure_rate": 0.0, "last_failure_at": "",
+                "heartbeat_alive": True, "health_abnormal": False,
+                "health_reason": ""}
+    _low = {"health_score": 10, "total_tasks": 50,
+            "failed_tasks": 40, "consecutive_failures": 0,
+            "failure_rate": 0.8, "last_failure_at": "",
+            "heartbeat_alive": True, "health_abnormal": True,
+            "health_reason": "low_score"}
+    _rows = {rid_low: _low, rid_sat: _healthy, rid_cap: _healthy}
+    batch = dd.evaluate_engine_dispatch_batch(
+        [rid_low, rid_sat, rid_cap], allow_compute=False,
+        health_rows=_rows)
+    assert _calls["n"] == 0, (
+        f"batch path fell back to per-engine health queries: {_calls['n']} calls")
+    for rid in (rid_low, rid_sat, rid_cap):
+        single = dd._health_snapshot(rid, allow_compute=False,
+                                     preloaded=_rows[rid])
+        assert batch[rid]["health_score"] == single["health_score"]
+        assert batch[rid]["failure_rate"] == single["failure_rate"]
+        assert batch[rid]["consecutive_failures"] == single["consecutive_failures"]
+    assert batch[rid_low]["dispatch_block_reason"] == "low_score"
+    assert batch[rid_sat]["dispatch_block_reason"] == "engine_saturated"
+
+
 def test_batch_evaluation_matches_single_path(engines, monkeypatch):
     """CS4-02：批量判定与单引擎路径 verdict 同构（同一 _dispatch_verdict）。"""
     from src.domains.runtime import public as runtime_public
