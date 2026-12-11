@@ -41,7 +41,7 @@ FROZEN = {
         'feedback-dialog.js': '50',
         'host-status.js': '1',
         'im-channel.js': '58',
-    'issues-view.js': '112',        'jquery.min.js': '1',
+    'issues-view.js': '113',        'jquery.min.js': '1',
         'knowledge-view.js': '49',
         'login-view.js': '2',
         'marked.min.js': '1',
