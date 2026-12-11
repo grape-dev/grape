@@ -942,15 +942,31 @@ def custom_openapi(app, check_baseline: bool = True):
 
     schema["paths"] = paths
     # Issue #2784：契约根透出 x-changelog（版本 -> 新增/删除/弃用端点清单），
-    # 供 CLI `refresh --diff` 直接读取变更摘要。基线取现网发布快照
-    # （help/api/openapi-baseline.json），缺失/损坏时降级为空清单而非报错。
-    # Issue #2784：x-changelog 基线取全量发布快照（help/api/openapi-baseline.json）；
-    # 完整性门禁的组级基线（contracts/openapi_baseline.json）不含 paths，两口径分离。
+    # 供 CLI `refresh --diff` 直接读取变更摘要。
+    # Issue #6445：added/removed 的基准取**已发布快照**（contracts/released/ 里
+    # release_index 最大的冻结快照）而不是 checked-in 基线——基线随每次重定基被
+    # 当前端点覆盖，以上一次基线自比会把本发布期的新增记录抹成空清单，下游再也
+    # 查不到「本版本新增了什么」。发布快照不可得（部署副本不带 contracts/、快照
+    # 损坏）时才退回 checked-in 基线；两者都缺则保持 baseline_available=False。
     try:
         import json as _json
         _snap = _json.loads(open(os.path.join(_REPO_ROOT, "help/api/openapi-baseline.json"), encoding="utf-8").read())
+        _baseline_paths = _snap.get("paths")
+        try:
+            from src.domains.contracts.deprecation import latest_released_snapshot
+            _released = latest_released_snapshot()
+        except (OSError, RuntimeError):
+            # 变更通知不是启动的硬依赖：快照目录缺失/损坏只影响基准选择，不阻断契约。
+            _released = None
+        if _released is not None:
+            _baseline_paths = _released.get("paths") or {}
+        elif _baseline_paths is not None:
+            # 兜底必须可见：checked-in 顶替发布快照基准时若无信号，added 口径漂移无人可察。
+            log.warning(
+                "x-changelog diff baseline falls back to checked-in "
+                "(released snapshot unavailable)")
         schema["x-changelog"] = build_changelog(
-            paths, _snap.get("paths"), version=app.version, meta=_snap.get("info") or {})
+            paths, _baseline_paths, version=app.version, meta=_snap.get("info") or {})
     except Exception as _ce:
         schema["x-changelog"] = {"error": f"baseline snapshot unreadable: {_ce}"}
     # Issue #2837（等价 #2783）：挂牌登记表 → deprecated / x-deprecated-since /

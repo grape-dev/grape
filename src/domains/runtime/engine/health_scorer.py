@@ -365,13 +365,20 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     - failed_effective 按 completed_at ≥ 衰减窗口起点（None 不计）；
     - consecutive_failures 从最近一条终态倒序，遇到非 failed 即停；最近失败
       已滚出衰减窗口 → 清零（Issue #498 自愈）。
+    - Issue #4848：平台侧拒绝行（failure_category='sandbox_resource'，由 #4888 在
+      失败入口/历史订正处标记）单列 failed_platform 计数——既不计入引擎失败预算，
+      也保持「平台拒绝 vs 引擎自因」可观测；last_self_failure_at 供沙箱引擎自动
+      复位判定「近 N 分钟无自因失败」。
     """
     total = 0
     failed = 0
     completed = 0
     failed_effective = 0
+    failed_platform = 0
+    failed_platform_effective = 0
     consec = 0
     last_failure_at = ""
+    last_self_failure_at = ""
 
     def _is_failed(st_row, exit_row):
         if st_row in ("failed", "timeout_failed"):
@@ -382,6 +389,7 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
             return not counts_as_success(status=st_row, exit_code=exit_row)
         return False
 
+    from src.domains.runtime.engine.health import parse_dt
     _rows = []
     for raw in rows:
         st, comp_at = raw[0], raw[1]
@@ -392,12 +400,21 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
         if category == "sandbox_resource":
             # 沙箱平台限流/资源耗尽不是引擎失败——不参与 total/failed/连败统计
             # （平台恢复后健康分立即回升，不占用失败预算）。
+            # Issue #4848：单独计数透出，平台侧拒绝不静默丢弃。
+            failed_platform += 1
+            if comp_at and comp_at >= decay:
+                failed_platform_effective += 1
             continue
         total += 1
         if _is_failed(st, exit_row):
             failed += 1
             if comp_at and comp_at >= decay:
                 failed_effective += 1
+            if comp_at:
+                _ca_ts = parse_dt(comp_at)
+                _ls_ts = parse_dt(last_self_failure_at) if last_self_failure_at else None
+                if _ca_ts is not None and (_ls_ts is None or _ca_ts > _ls_ts):
+                    last_self_failure_at = comp_at
         elif st == "completed":
             completed += 1
     # rows 已按 completed_at DESC 排序：连续失败统计到第一个非失败为止
@@ -424,8 +441,12 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
         "failed": failed,
         "completed": completed,
         "failed_effective": failed_effective,
+        # Issue #4848：平台侧拒绝（沙箱限流/资源）单独计数，不混入 failed。
+        "failed_platform": failed_platform,
+        "failed_platform_effective": failed_platform_effective,
         "consecutive_failures": consec,
         "last_failure_at": last_failure_at,
+        "last_self_failure_at": last_self_failure_at,
         "last_status": last_status or "",
         # Issue #6405：零有效交付计数（独立维度，不参与健康分公式）。
         "zero_delivery": int(zero_delivery or 0),
@@ -451,6 +472,9 @@ def _fetch_task_stats(runtime_id: int) -> dict:
     - failed_effective：completed_at ≥ 衰减窗口起点的失败数（老失败不计入健康分）
     - last_failure_at：最近一次失败时间（排障透出）
     - 最近失败已滚出衰减窗口 → consecutive_failures 清零（无新失败不长期判异常）
+
+    Issue #4848：failed_platform（平台侧拒绝，failure_category='sandbox_resource'）
+    与 last_self_failure_at（最近一次自因失败）随统计返回，供自动复位与双维度展示。
     """
     window = _to_sql_utc(_effective_window_start(runtime_id))
     decay = _decay_start()
@@ -654,6 +678,203 @@ def _session_fields(runtime_id: int) -> dict:
         return {}
 
 
+# ===== Issue #4848：沙箱引擎健康分自动复位（自愈）=====
+# 沙箱引擎生命周期短于 72h 失败衰减窗口：分数一旦被压到阈值下 → claim 拒派 →
+# 永远拿不到任务成功回补 → 自锁。这里在「沙箱类引擎 + 心跳在线 + 近 N 分钟无自因
+# 失败 + 当前确会被拒派」等同源判据下复用 health_reset_at 的赦免语义自动复位
+# （与人工 reset_health 同一口径，零 schema 变更）；人工重置入口保持不变。
+
+# Issue #4848 QA（架构 B2）：默认静默窗口 30 分钟是产品决策值，不是拍脑袋常量。
+# 依据：#4848 给定沙箱引擎「生命周期短于 72h 衰减窗口」的业务前提，复验口径要求
+# 「近 30 分钟无自因失败 + 距上次复位 30 分钟」才允许赦免；窗口过短会形成
+# 「复位→派发→再失败」的派发抖动，过长则短生命周期引擎在 72h 窗口内持续自锁。
+# 该值是产品默认（服务端可 env 覆盖），换口径需同时改 spec 与用例。
+_SANDBOX_AUTO_RESET_QUIET_DEFAULT_MINUTES = 30.0
+try:
+    _SANDBOX_AUTO_RESET_QUIET_MINUTES = float(os.environ.get(
+        "HEALTH_SANDBOX_AUTO_RESET_QUIET_MINUTES",
+        str(_SANDBOX_AUTO_RESET_QUIET_DEFAULT_MINUTES)))
+except (TypeError, ValueError):
+    # 坏值只回落默认，不在导入期炸掉整个健康分模块（env 可被部署侧手改错）。
+    _SANDBOX_AUTO_RESET_QUIET_MINUTES = _SANDBOX_AUTO_RESET_QUIET_DEFAULT_MINUTES
+
+# Issue #4848 QA（架构 A13）：自愈是会改变派发资格的生产写操作，必须可观测。
+# 注册失败降级 None（worker 包无 prometheus_client），不阻断健康分主链路。
+_sandbox_auto_reset_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    from prometheus_client import Counter as _PC_AUTO_RESET
+    from src.domains.insight import public as _obs_public_auto_reset
+    _sandbox_auto_reset_total = _PC_AUTO_RESET(
+        "grape_runtime_sandbox_health_auto_reset_total",
+        "sandbox engine health auto-reset events by health reason (issue #4848)",
+        ["reason"], registry=_obs_public_auto_reset.prometheus_registry())
+except Exception as _e:  # noqa: BLE001
+    _sandbox_auto_reset_total = None
+    log.warning(f"sandbox health auto-reset counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def _sandbox_auto_reset_enabled() -> bool:
+    """自愈总开关（HEALTH_SANDBOX_AUTO_RESET，默认开；0/false/off/no 关闭）。"""
+    _v = str(os.environ.get("HEALTH_SANDBOX_AUTO_RESET", "1")).strip().lower()
+    return _v not in ("0", "false", "off", "no")
+
+
+def _sandbox_auto_reset_quiet_seconds() -> float:
+    """自动复位静默窗口（秒）：近 N 分钟无自因失败才允许复位；env 可调。
+
+    非法值（<=0 / 非数值）一律回落默认 30 分钟——0 会让静默窗口坍塌为
+    「每轮刷新都洗白」，正是本单要防的掩盖真实故障形态（QA R3）。
+    """
+    try:
+        minutes = float(os.environ.get(
+            "HEALTH_SANDBOX_AUTO_RESET_QUIET_MINUTES",
+            str(_SANDBOX_AUTO_RESET_QUIET_MINUTES)))
+    except (TypeError, ValueError):
+        minutes = _SANDBOX_AUTO_RESET_QUIET_MINUTES
+    if minutes <= 0:
+        minutes = _SANDBOX_AUTO_RESET_QUIET_DEFAULT_MINUTES
+    return minutes * 60.0
+
+
+def _is_sandbox_runtime(runtime_id: int) -> bool:
+    """引擎是否沙箱类（runtime_type=sandbox/cloud 或 runtime_info 带平台路由键）。"""
+    try:
+        with _lock():
+            c = _db().cursor()
+            c.execute(
+                "SELECT COALESCE(runtime_type,''), COALESCE(runtime_info,'') "
+                "FROM agent_runtimes WHERE id=?", (runtime_id,))
+            row = c.fetchone()
+    except Exception as e:  # noqa: BLE001 - 判定失败按非沙箱处理（不自动复位）
+        log.warning(f"health_scorer: sandbox type read failed for {runtime_id}: {e}")
+        return False
+    if not row:
+        return False
+    if str(row[0] or "").strip().lower() in ("sandbox", "cloud"):
+        return True
+    raw = row[1]
+    info = raw
+    if isinstance(raw, str):
+        try:
+            info = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            return False
+    if not isinstance(info, dict):
+        return False
+    return bool(info.get("provider_id") or info.get("platform") or info.get("template_id"))
+
+
+def _sandbox_auto_reset_gate(runtime_id: int, stats: dict, heartbeat_alive: bool,
+                             blocked: bool) -> bool:
+    """复位的纯判据（零写入）：心跳在线 ∧ 会被拒派 ∧ 沙箱类 ∧ 近 N 分钟无自因失败。
+
+    自因失败新鲜度读 ``stats["last_self_failure_at"]``（平台侧拒绝行
+    category=sandbox_resource 不计入该字段）。上一复位窗口检查属写入侧
+    check-then-act，不在此判。
+    """
+    if not heartbeat_alive or not blocked:
+        return False
+    if not _sandbox_auto_reset_enabled():
+        return False
+    if not _is_sandbox_runtime(runtime_id):
+        return False
+    quiet = _sandbox_auto_reset_quiet_seconds()
+    now = time.time()
+    from src.domains.runtime.engine.health import parse_dt
+    _last_self_raw = stats.get("last_self_failure_at") or ""
+    _last_self = parse_dt(_last_self_raw) if _last_self_raw else None
+    if _last_self is not None and (now - _last_self) < quiet:
+        return False
+    return True
+
+
+def _write_auto_reset(runtime_id: int, stats: dict, score: int,
+                      probe_streak: int, reason: str) -> str:
+    """复位的写入侧：分布式锁内 check-then-act 写赦免点 + 审计行 + 指标。
+
+    距上次复位的窗口检查在锁内重复执行（多副本下进程内锁不够，必须以
+    ``lock_owner`` 串行，否则 N 个副本同时通过检查写 N 次）。审计失败
+    fail-open，写入失败回滚并返回空串。
+    """
+    quiet = _sandbox_auto_reset_quiet_seconds()
+    now = time.time()
+    from src.domains.runtime.engine.health import parse_dt
+    _last_self_raw = stats.get("last_self_failure_at") or ""
+    reset_at = _utcnow().isoformat()
+    prev = ""
+    name = ""
+    try:
+        # 多副本下进程内 _lock() 不够：复位是跨进程写，必须用分布式锁串行，
+        # 否则 N 个副本会同时通过「距上次复位」检查，写 N 次赦免点与审计。
+        with lock_owner(f"health:auto_reset:{runtime_id}"):
+            with _lock():
+                c = _db().cursor()
+                c.execute("SELECT COALESCE(health_reset_at,''), COALESCE(name,'') "
+                          "FROM agent_runtimes WHERE id=?", (runtime_id,))
+                row = c.fetchone()
+                if not row:
+                    return ""
+                prev, name = str(row[0] or ""), str(row[1] or "")
+                _prev_ts = parse_dt(prev) if prev else None
+                if _prev_ts is not None and (now - _prev_ts) < quiet:
+                    return ""
+                c.execute("UPDATE agent_runtimes SET health_reset_at=? WHERE id=?",
+                          (reset_at, runtime_id))
+                try:
+                    c.execute(
+                        "INSERT INTO grape_t_engine_lifecycle_audit "
+                        "(runtime_id, runtime_name, kind, scene_row_id, node_tag, detail, created_at) "
+                        "VALUES (?,?,?,0,'',?,?)",
+                        (runtime_id, name, "health_auto_reset",
+                         json.dumps({
+                             "reason": reason,
+                             "health_score": int(score),
+                             "threshold": _HEALTH_THRESHOLD,
+                             "quiet_seconds": int(quiet),
+                             "probe_ok_streak": int(probe_streak),
+                             "last_self_failure_at": _last_self_raw,
+                             "previous_reset_at": prev,
+                         }, ensure_ascii=False),
+                         reset_at))
+                except Exception as _ae:  # noqa: BLE001 - 审计失败 fail-open，不阻断复位
+                    log.warning("health_scorer: sandbox auto reset audit insert failed "
+                                f"runtime={runtime_id}: {_ae}")
+                _db().commit()
+    except Exception as e:  # noqa: BLE001 - 自愈写入失败不得阻断健康分主链路
+        try:
+            _db().rollback()
+        except Exception:  # noqa: BLE001 - 回滚失败只影响本条连接，继续降级
+            pass
+        log.warning(f"health_scorer: sandbox auto reset write failed for runtime={runtime_id}: {e}")
+        return ""
+    if _sandbox_auto_reset_total is not None:
+        try:
+            _sandbox_auto_reset_total.labels(reason=reason or "unknown").inc()
+        except Exception as _me:  # noqa: BLE001 - 指标失败不影响复位
+            log.warning(f"health_scorer: sandbox auto reset metric failed: {_me}")
+    log.info(f"[SANDBOX_AUTO_RESET] health_scorer: runtime={runtime_id} auto-reset "
+             f"health_reset_at={reset_at} (score={score} < threshold={_HEALTH_THRESHOLD}, "
+             f"reason={reason or 'unknown'}, quiet={int(quiet)}s, "
+             f"probe_ok_streak={int(probe_streak)}, last_self_failure_at={_last_self_raw or '-'})")
+    return reset_at
+
+
+def _maybe_auto_reset_sandbox(runtime_id: int, stats: dict, heartbeat_alive: bool,
+                              score: int, blocked: bool, probe_streak: int,
+                              reason: str) -> str:
+    """Issue #4848 复位入口：``_sandbox_auto_reset_gate`` 判据通过才进
+    ``_write_auto_reset``（写入侧锁内再做复位窗口 check-then-act）。
+
+    probe 证据（probe_ok_streak）不作为门槛：它若新鲜，连败已按 0 计、分数下限 50，
+    is_healthy 必然为真——再要求它作门槛会让本通道永远不可达。它只作为审计线索。
+    判定顺序按成本从低到高：健康检查零 DB 查询，只有确实会被拒派的引擎才继续
+    做类型/复位窗口查询（QA R4）。
+    """
+    if not _sandbox_auto_reset_gate(runtime_id, stats, heartbeat_alive, blocked):
+        return ""
+    return _write_auto_reset(runtime_id, stats, score, probe_streak, reason)
+
+
 def _compute_and_persist(runtime_id: int) -> dict:
     """计算健康分并持久化到 DB + 更新内存缓存。返回健康度数据 dict。
 
@@ -665,13 +886,19 @@ def _compute_and_persist(runtime_id: int) -> dict:
     Issue #498 自愈：健康分按 failed_effective（衰减窗口内的失败数）计算——
     探活/心跳正常 + 衰减窗口内无新失败 → 分数回升至满分口径、连败清零；
     failed_tasks 保留 7 天窗口信息口径便于排障对比。
+
+    Issue #4848：沙箱类引擎在心跳在线且近 N 分钟无自因失败、当前确会被拒派时，
+    复用 health_reset_at 赦免语义自动复位（见 _maybe_auto_reset_sandbox），复位后
+    当轮按新窗口重算；平台侧拒绝（failed_platform）单列透出，不计入失败预算。
     """
     stats = _fetch_task_stats(runtime_id)
+    heartbeat_alive = _fetch_heartbeat(runtime_id)
     # 自锁解除：consecutive_failures 是任务层面的连败，惩罚 + 拒领组合起来会形成死结 ——
     # 引擎因数次失败被判 unhealthy → claim 拒绝它 → 它永远拿不到任务 → 永远无法"成功一次"
     # 来清零连败。本机探测（probe）成功是引擎可用性的独立强证据：CLI 起得来、版本答得出。
     # 因此 probe 证据 >= 1 即把任务连败按 0 计（原始值仍保留在返回字段里可观测）。
     # Issue #4888：云端引擎要求模板探测证据新鲜（见 _probe_evidence_streak）。
+    _probe_streak = 0
     try:
         _probe_streak = _probe_evidence_streak(runtime_id)
         if _probe_streak >= 1 and int(stats.get("consecutive_failures") or 0) > 0:
@@ -681,8 +908,7 @@ def _compute_and_persist(runtime_id: int) -> dict:
             log.info(f"health: runtime={runtime_id} probe_ok_streak={_probe_streak} "
                      f"→ task-level consecutive_failures {_orig} treated as 0 (claim deadlock breaker)")
     except Exception as _pe:
-        log.debug(f"health: probe streak override skipped for {runtime_id}: {_pe}")
-    heartbeat_alive = _fetch_heartbeat(runtime_id)
+        log.warning(f"health_scorer: probe streak override skipped for {runtime_id}: {_pe}")
     # 旧 mock/旧档无 failed_effective 字段 → 回退 failed（兼容）
     failed_effective = stats.get("failed_effective")
     if failed_effective is None:
@@ -692,12 +918,49 @@ def _compute_and_persist(runtime_id: int) -> dict:
             stats["total"], failed_effective, stats["consecutive_failures"])
     else:
         score = 0  # 失联强制 0，优先于失败率
+    # Issue #4848 QA（设备 F1）：自愈判据必须与 is_healthy/_derive_health_flag 同源，
+    # 并在 probe 证据豁免之后再计算——已被 probe 证据判定健康的引擎不写赦免点。
+    _flag = _derive_health_flag({
+        "heartbeat_alive": heartbeat_alive,
+        "total_tasks": stats["total"],
+        "consecutive_failures": stats["consecutive_failures"],
+        "health_score": score,
+    })
+    # Issue #4848：沙箱引擎自愈。复位成功后必须重读统计（赦免窗口已前移）。
+    _auto_reset_at = ""
+    try:
+        _auto_reset_at = _maybe_auto_reset_sandbox(
+            runtime_id, stats, heartbeat_alive, score,
+            bool(_flag.get("health_abnormal")), _probe_streak,
+            str(_flag.get("health_reason") or ""))
+    except Exception as _ae:  # noqa: BLE001 - 自愈失败不得阻断健康分主链路
+        log.warning(f"health: sandbox auto reset skipped for {runtime_id}: {_ae}")
+    if _auto_reset_at:
+        stats = _fetch_task_stats(runtime_id)
+        # probe 证据仍新鲜：复位后重读到的历史连败继续按 0 计（与赦免语义一致）。
+        if _probe_streak >= 1 and int(stats.get("consecutive_failures") or 0) > 0:
+            _orig = int(stats.get("consecutive_failures") or 0)
+            stats["consecutive_failures"] = 0
+            stats["consecutive_failures_raw"] = _orig
+        failed_effective = stats.get("failed_effective")
+        if failed_effective is None:
+            failed_effective = stats["failed"]
+        if heartbeat_alive:
+            score = _compute_health_score(
+                stats["total"], failed_effective, stats["consecutive_failures"])
+        else:
+            score = 0
     data = {
         "runtime_id": runtime_id,
         "health_score": score,
         "total_tasks": stats["total"],
         "failed_tasks": stats["failed"],
         "failed_tasks_effective": int(failed_effective),
+        # Issue #4848：平台侧拒绝（沙箱限流/资源）单列——不计入失败预算，但可观测。
+        "failed_platform_tasks": int(stats.get("failed_platform") or 0),
+        "failed_platform_tasks_effective": int(stats.get("failed_platform_effective") or 0),
+        "last_self_failure_at": stats.get("last_self_failure_at", ""),
+        "health_auto_reset_at": _auto_reset_at,
         "completed_tasks": stats["completed"],
         "zero_delivery_tasks": int(stats.get("zero_delivery") or 0),
         "consecutive_failures": stats["consecutive_failures"],
@@ -711,6 +974,16 @@ def _compute_and_persist(runtime_id: int) -> dict:
     }
     data.update(_derive_health_flag(data))
     data.update(_session_fields(runtime_id))
+    # 平台侧拒绝计数变化时留一条可检索日志（不逐轮刷屏：值未变不再打）。
+    _plat = int(stats.get("failed_platform") or 0)
+    if _plat > 0:
+        with _cache_lock:
+            _prev_plat = (_cache.get(runtime_id, {}).get("data") or {}).get(
+                "failed_platform_tasks")
+        if _prev_plat != _plat:
+            log.info(f"health_scorer: runtime={runtime_id} platform-side failures excluded={_plat} "
+                     f"(effective={data['failed_platform_tasks_effective']}), "
+                     f"self_failures_effective={failed_effective}")
     # Issue #5222：无进展（有效进展维度）观测字段——只透出，不改写 health_score 语义。
     data.update(_stall_stats(runtime_id))
     # 内存缓存

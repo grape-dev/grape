@@ -41639,8 +41639,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "432b4c902c",
-  "x-generated-at": "2026-12-11T12:22:19.424201+00:00",
-  "change_reason": "sync dev 4da0f7f6 and realign (#3572)",
-  "updated_at": "2026-12-11T12:22:19.426611+00:00"
+  "x-source-commit": "7c3e205d9a",
+  "x-generated-at": "2026-12-10T09:34:12.529401+00:00",
+  "change_reason": "re-anchor footers after commit-body translation rewrote the PR history",
+  "updated_at": "2026-12-10T09:34:12.533428+00:00"
 }

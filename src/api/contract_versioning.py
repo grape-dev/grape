@@ -226,8 +226,10 @@ def _is_deprecated(ops) -> bool:
 def build_changelog(current_paths, baseline_paths=None, version=None, meta=None) -> dict:
     """生成契约变更摘要（契约根 `x-changelog` 的内容）。
 
-    `baseline_paths` 为 None 表示现网快照不可得：此时 `added`/`removed` 留空
-    并置 `baseline_available=False`——把「不知道」明确说成「不知道」，
+    `baseline_paths` 是「本发布期新增/删除」的比对基准，调用方传最近一次已发布
+    冻结快照（`contracts/released/`）：checked-in 基线随每次重定基被当前端点覆盖，
+    拿它自比会让新增记录归零。基准为 None（发布快照不可得）时 `added`/`removed`
+    留空并置 `baseline_available=False`——把「不知道」明确说成「不知道」，
     而不是把全量端点当成新增（后者会让 CLI 每次 refresh 都报一堆假变更）。
     """
     changelog = {

@@ -71,7 +71,8 @@ _credential_revoked = asyncio.Event()
 # 客户端三件事：
 #   1. 按状态码分流：401/403 → 永久错误（落本地终态 + ERROR 告警 + 停止重注册）；
 #      网络/5xx/超时保持既有退避重试；
-#   2. 本地终态文件（~/.grape/worker-credential-state.json，token sha256 锚定）：
+#   2. 本地终态文件（安装形态落 `<install>/data/worker-credential-state.json`，
+#      源码裸跑回退 `~/.grape`；token sha256 锚定）：
 #      daemon/看门狗拉起重启时若 RUNTIME_TOKEN 未换（hash 一致）→ 不发任何注册
 #      请求直接退出（42），把「重启重放 401」的最后一环也止住；
 #   3. 恢复只认显式人工动作：换新 token（hash 不同自动失效）/ 删除终态文件 /
@@ -80,8 +81,32 @@ RUNTIME_CREDENTIAL_INVALID = "RUNTIME_CREDENTIAL_INVALID"
 CREDENTIAL_STATE_FILENAME = "worker-credential-state.json"
 
 
+def _own_install_dir() -> str:
+    """本实例安装根——os_adapter.install_dir 的别名（单一实现）。
+
+    一个安装目录 = 一个 worker 实例，实例级状态落在这里才不会被同机其它实例覆盖。
+    """
+    from src.domains.runtime.engine.os_adapter import install_dir
+    return install_dir()
+
+
 def _credential_state_path():
+    """凭据终态文件路径：跟安装根走，源码裸跑才回退 ~/.grape。
+
+    同机可并存多个 worker 实例（`/opt/grape-cw/<uid8>`、普通线、`--dir` 实例），
+    各持不同 token；机器级单份文件被后写者整文件覆盖后，先写者的终态即失忆，
+    被 daemon/看门狗拉起时重放 401。真实安装（有 VERSION）落 `<install>/data/`；
+    源码裸跑回退 `cache_dir()`（GRAPE_CONFIG_DIR 可覆盖，测试注入口）。
+    """
+    import pathlib
     from src.domains.runtime.engine.contract_guard import cache_dir
+    _install = _own_install_dir()
+    if _install and os.path.isfile(os.path.join(_install, "VERSION")):
+        _data = os.path.join(_install, "data")
+        _writable = (os.access(_data, os.W_OK) if os.path.isdir(_data)
+                     else os.access(_install, os.W_OK))
+        if _writable:
+            return pathlib.Path(_data) / CREDENTIAL_STATE_FILENAME
     return cache_dir() / CREDENTIAL_STATE_FILENAME
 
 
@@ -2092,15 +2117,8 @@ def _model_gate_state_file_candidates() -> list[str]:
         out.append(os.path.join(config_dir(), name))
     except Exception:
         pass
-    # 沙箱/自定义安装形态：`install-worker.sh:208` 的 `CFG_DIR="$INSTALL_DIR/etc"`。
-    # 安装目录优先取显式 `RUNTIME_INSTALL_DIR`，否则按本模块位置回推（与
-    # `agent._auto_upgrade` 同口径：engine/ → runtime/ → domains/ → src/ → 安装根）。
-    install_dir = (os.environ.get("RUNTIME_INSTALL_DIR") or "").strip()
-    if not install_dir:
-        # engine/ → runtime/ → domains/ → src/ → 安装根（与 `_auto_upgrade` 同口径）
-        install_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.abspath(__file__))))))
-    out.append(os.path.join(install_dir, "etc", name))
+    # 沙箱/自定义安装形态：安装期状态落 `$INSTALL_DIR/etc`（`install-worker.sh` 的 CFG_DIR）。
+    out.append(os.path.join(_own_install_dir(), "etc", name))
     out.append(os.path.join("/etc/grape", name))
     return out
 
@@ -3915,7 +3933,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # Issue #516 M2：进度快照——流式事件周期性原子落盘；超时被杀前留有可用快照，
     # 自动重试时加载注入续跑上下文（见下方 resume 段）。成功/异常路径随 dispose 清理。
     from src.domains.runtime.engine.checkpoint import TaskCheckpoint
-    _ckpt = TaskCheckpoint(tid)
+    _ckpt = TaskCheckpoint(tid, attempt=task.get("attempts") or 0)
     # Issue #5165：快照携带可续跑工作快照（worktree diff / todo / 最后步骤），
     # 超时收尾 result 与重试续跑上下文共用同一份 progress_snapshot。
     # 复审：计数由流式事件实时累计（executor 的 step_start/tool_use），不再写死 0；
@@ -3926,7 +3944,8 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
 
         def _progress_provider(_ckpt=_ckpt, _cwd=cwd, _counts=_progress_counts):
             return build_progress_snapshot(
-                _cwd, _ckpt.recent_text(), _counts["step"], _counts["tool"])
+                _cwd, _ckpt.recent_text(), _counts["step"], _counts["tool"],
+                attempt=_ckpt.attempt)
 
         _ckpt.set_snapshot_provider(_progress_provider)
     except Exception as _spe:
@@ -4785,12 +4804,14 @@ async def _report_llm_usage(client, tid: str, collector, done) -> None:
             await asyncio.sleep(1.5)
             usages = collector.finish(session_id=sid or "")
         if not usages:
-            # PR !2367 E2E：hermes_cumulative 三级（账本/直报/camel）全空。
-            # done 事件为空 = 引擎根本没跑（如 session/new 失败）→ 正常缺失；
-            # done 有内容 = 任务实际执行过 → 链路坏了，静默 0 不可接受，必须可见。
-            if _usage_mode_of(collector.engine) == "hermes_cumulative" and done:
-                log.warning(f"llm usage empty after 3 tiers (ledger/fed/camel) "
-                            f"task={tid} engine={collector.engine} — usage chain broken?")
+            # hermes_cumulative 三级（账本/直报/camel）全空；opencode_watermark 等其余
+            # 有账本引擎同样可能因引擎表结构变更而静默读空。done 事件为空 = 引擎根本
+            # 没跑（如 session/new 失败）→ 正常缺失；done 有内容 = 任务实际执行过 →
+            # 链路坏了，静默 0 不可接受，必须可见。
+            mode = _usage_mode_of(collector.engine)
+            if done and mode and mode != "none":
+                log.warning(f"llm usage empty while task ran task={tid} "
+                            f"engine={collector.engine} mode={mode} — usage chain broken?")
             return
         sent = 0
         for u in usages:
@@ -5485,7 +5506,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                         if kind == "failed":
                             resp = await client.fail(_tid, text, exit_code=exit_code, run_token=_run_token,
                                                      engine_uid=_task_engine_uid,
-                                                     error_code=str(kw.get("error_code") or ""))
+                                                     error_code=str(kw.get("error_code") or ""),
+                                                     # Issue #6445：无 assistant 文本的失败
+                                                     # 只能靠结构化帧送达分类码。
+                                                     task_errors=kw.get("task_errors") or [])
                         else:
                             resp = await client.complete(_tid, text, exit_code, run_token=_run_token,
                                                          engine_uid=_task_engine_uid, **kw)
@@ -5529,7 +5553,9 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 # 复审 Optional-3：error_code（枚举白名单）随 fail 透传，
                                 # 服务端回填 failure_info，可枚举归因而非仅靠文本匹配。
                                 await _do_report("failed", _err_msg, -1,
-                                                 error_code=_result.get("_error_code"))
+                                                 error_code=_result.get("_error_code"),
+                                                 task_errors=(_result.get("error_frames")
+                                                              or _result.get("errors") or []))
                         elif _result is _TIMED_OUT:
                             # 超时：透传负数 exit_code，服务端死 session 检测（连续3次负数）才能触发。
                             # Issue #516 M2：保留 "timed out after" 签名（M3 观测聚合依赖），
@@ -5596,7 +5622,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # exit_code!=0 + 无文本 → 失败（崩溃/超时/启动失败）
                             # exit_code!=0 + 有文本 → 交服务端 complete_task 判断（有结构化输出覆盖逻辑）
                             if _exit == 0 and not _text and _errs:
-                                await _do_report("failed", f"engine errors: {'; '.join(_errs[:3])}", _exit)
+                                await _do_report("failed", f"engine errors: {'; '.join(_errs[:3])}", _exit,
+                                                 task_errors=_result.get("error_frames") or _errs)
                             elif _exit != 0 and not _text:
                                 # seq#559 排障盲点：errors 空时 fail 消息只剩空壳
                                 # （"engine exit_code=-1, errors: "），真实原因不可见。
@@ -5622,7 +5649,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                         _tid, _exit, _msg, _errs)
                                 else:
                                     _msg = apply_term_cause_to_report(_tid, _exit, _msg, _errs)
-                                await _do_report("failed", _msg, _exit)
+                                await _do_report("failed", _msg, _exit,
+                                                 # 无 assistant 文本：文案可能只有快照错误
+                                                 # （无 ProviderError 标记），分类码随帧送达
+                                                 # 服务端，空响应恢复才不依赖文本判据。
+                                                 task_errors=_result.get("error_frames") or _errs)
                             else:
                                 # Issue #4448：exit!=0 有文本（引擎被 SIGTERM 后产出 done）
                                 # → 文本前置 cause 标签；服务端 parse_agent_output_json 为
@@ -5986,7 +6017,18 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
 
 
 def _read_local_worker_version() -> str:
-    from src.domains.runtime.engine.os_adapter import is_windows, version_file
+    """读取本机 Worker 安装包版本（install-worker.sh / .ps1 写入）。
+
+    路径统一走 os_adapter.version_file()：config_dir() 优先消费安装脚本
+    落成的事实键 GRAPE_WORKER_CONFIG_DIR（自定义 --dir 实例 = <install>/etc；默认
+    目录 = /etc/grape 或 ~/.grape），与写侧单一事实源，不再四处推导。
+
+    兜底：戳文件缺失（手工部署 / 写戳失败）时退回读安装包自带的 VERSION。
+    没有兜底的话本地版本恒为 ""，心跳每次都比对失败 → 每个检查周期都触发一次升级，
+    表现为"升级循环"（下载 35MB 包 + 重启 worker）。戳文件在位时行为不变。
+    （2026-10-21 恢复：fbc499c4a 误删，67b11da14 为 2026-10-18 worker 升级死循环事故加的防线。）
+    """
+    from src.domains.runtime.engine.os_adapter import version_file
     # [凭据目录 i7 漏迁移恢复] 沙箱 worker 版本戳在凭据状态目录 etc/ 下
     # (/opt/grape-cw/<cred_uid8>/etc/worker.version)——systemd WorkingDirectory=该目录,
     # 按 cwd 优先读; 读不到(普通 worker/裸跑)回落原路径。漏改后果: local 版本
@@ -6002,12 +6044,7 @@ def _read_local_worker_version() -> str:
                 return got
         except Exception:
             pass
-    if is_windows():
-        vp = version_file()
-    elif os.environ.get("RUNTIME_ROOT_MODE") == "1" or (hasattr(os, "geteuid") and os.geteuid() == 0):
-        vp = "/etc/grape/worker.version"
-    else:
-        vp = os.path.join(os.path.expanduser("~"), ".grape", "worker.version")
+    vp = version_file()
     try:
         with open(vp, "r", encoding="utf-8") as f:
             got = f.read().strip()
@@ -6081,10 +6118,12 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             log.error(f"Auto-upgrade: download install script failed: {r.stderr[-300:]}")
             return False
 
-        _install_dir = os.environ.get("RUNTIME_INSTALL_DIR", "")
-        if not _install_dir:
-            _here = os.path.dirname(os.path.abspath(__file__))
-            _install_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(_here))))
+        _install_dir = _own_install_dir()
+
+        # [F4 中改 2026-12-10] 源码裸跑形态（无 VERSION）不得补传 --dir：安装器
+        # 会把包解压进该目录（= 源码树）。裸跑形态回落既有行为（不传 --dir，
+        # 安装进默认目录），避免把开发树当安装根。
+        _install_has_version = os.path.isfile(os.path.join(_install_dir, "VERSION"))
 
         _upgrade_env = dict(os.environ)
         _upgrade_env["TOKEN"] = token
@@ -6094,17 +6133,18 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             result = await asyncio.to_thread(
                 subprocess.run,
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", tmp_script,
-                 "-Token", token, "-Server", server, "-Dir", _install_dir]
+                 "-Token", token, "-Server", server] + (["-Dir", _install_dir] if _install_has_version else [])
                 + (["-Device", device_name] if device_name else []),
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600, env=_upgrade_env
             )
         else:
-            # [沙箱迁移/spec §4.2] install-worker.sh 已删 --dir（安装目录由 whoami 派生，
-            # 重复安装自认家门）；这里不再传 --dir，防升级命令 60s 循环报错（.17 实测）
-            log.info(f"Auto-upgrade: running install-worker.sh (whoami-derived dir)")
+            # 自动升级必须传 --dir：安装目录不由 whoami 派生（whoami 只回
+            # cred_type，普通 worker 的自定义目录与默认目录无差别）——不传则
+            # 装进默认目录，旧 unit 指旧目录死掉。与 Windows 分支同口径。
+            log.info(f"Auto-upgrade: running install-worker.sh (dir={_install_dir})")
             result = await asyncio.to_thread(
                 subprocess.run,
-                ["bash", tmp_script, "--server", server],
+                ["bash", tmp_script, "--server", server] + (["--dir", _install_dir] if _install_has_version else []),
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600, env=_upgrade_env
             )
 

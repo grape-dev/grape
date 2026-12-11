@@ -8,7 +8,7 @@ M3：/api/runtime/* 协议端点（register/heartbeat/claim/report），仅 rta_
 import asyncio, collections, contextlib, hashlib, json, os, threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import NoReturn
+from typing import NoReturn, Union
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 # Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
@@ -1037,7 +1037,9 @@ class CompleteBody(BaseModel):
     run_token: str = ""  # Step 4：认领时刻 started_at，补报守卫
     # Issue #5281：引擎 turn/stream 级 error 帧（一手失败证据），服务端据此写
     # failure_info.message 并标记 error_source；旧 worker 不传则空列表，行为不变。
-    task_errors: list[str] = []
+    # Issue #6445：帧可为文本，或带 error_kind/retriable 的 dict（结构化分类码
+    # 随帧送达 failure_info，终态推导不依赖文案指纹）。
+    task_errors: list[Union[str, dict]] = []
     # Issue #5370：worker 侧已核实「输出含拒绝写证据 ∧ 工作区无 git 改动/commit」。
     # 服务端据此按 fail-closed 改记 codearts_write_denied（旧 worker 不传 = False，行为不变）。
     write_denied: bool = False
@@ -1050,6 +1052,11 @@ class FailBody(BaseModel):
     # 服务端据此回填 agent_tasks.errors 与 events.failure_info.error_code。
     run_token: str = ""
     error_code: str = ""
+    # Issue #6445：无 assistant 文本的失败（no content 形态）只在文字里带引擎指纹，
+    # 服务端文本判据要求「provider 错误标记 + 空内容指纹」同在场，快照错误文本
+    # 不含标记 → 空响应判据失效。帧随 fail 上报送达结构化 error_kind 后，恢复决策
+    # 不再依赖文案。旧 worker 不传则空列表，行为不变。
+    task_errors: list[Union[str, dict]] = []
 
 
 class RequeueBody(BaseModel):
@@ -1896,7 +1903,123 @@ def machine_health_overview(user: dict = Depends(require_no_session_token)):
     scores = get_all_health_scores()
     for s in scores:
         s["engine_name"] = runtime_instance_name(s.get("runtime_id", 0))
+    _attach_dispatch_block(scores)
     return {"engines": scores}
+
+
+def _cache_env_float(name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(name, ""))
+        return v if v >= 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _cache_env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+# machine-health 概览是前端轮询入口，逐引擎判定含 2~3 次只读查询；进程内 TTL
+# 缓存收敛重复查询。健康/接活判定的秒级陈旧可接受，超期自然失效，不额外维护
+# 失效钩子。
+# 数值口径（平台待决策清单 / 五源占位法，非实测最终值，登记见
+# docs/issue-6501/pending-values.md）：
+#   _DISPATCH_BLOCK_CACHE_TTL=5.0 <undecided: 需要前端轮询刷新间隔与可接受
+#     陈旧度、单引擎 dispatch 查询耗时实测来收敛（TTL 内状态陈旧窗口=值本身）>
+#   _DISPATCH_BLOCK_CACHE_MAX=1024 <undecided: 需要单进程活跃 runtime_id
+#     基数峰值测量>
+# 两者保留 env override，测量数据到位后收敛最终值。
+_DISPATCH_BLOCK_CACHE: dict[int, tuple[float, dict]] = {}
+_DISPATCH_BLOCK_CACHE_LOCK = threading.Lock()
+_DISPATCH_BLOCK_CACHE_TTL = _cache_env_float(
+    "MACHINE_HEALTH_DISPATCH_CACHE_TTL", 5.0)
+_DISPATCH_BLOCK_CACHE_MAX = _cache_env_int(
+    "MACHINE_HEALTH_DISPATCH_CACHE_MAX", 1024)
+
+
+def _attach_dispatch_block(rows: list[dict]) -> None:
+    """Issue #6501：machine-health 条目补引擎侧接活判定（与认领链同尺子）。
+
+    只读增补 ``dispatch_blocked`` / ``dispatch_block_reason`` /
+    ``dispatch_block_detail``；读取异常不阻断健康概览返回本身，但判定字段按
+    fail-closed 写「拒派 + health_unavailable」（与 scenes engine-status 同口径，
+    不与场景页互相矛盾）。
+    该端点是前端轮询入口，判定按批取数（一次引擎行 + 一次分组在跑计数 +
+    一次 provider 容量快照——``runtime.public`` 注入），再按
+    ``MACHINE_HEALTH_DISPATCH_CACHE_TTL``（秒，默认 5，0 关闭）缓存，
+    避免每次轮询都放大成全引擎查询。
+    """
+    import time as _time
+    try:
+        from src.domains.runtime.engine.dispatch_decision import (
+            evaluate_engine_dispatch_batch)
+        from src.domains.runtime.public import (
+            machine_health_capacity_reader)
+    except Exception as _ie:  # noqa: BLE001
+        # A8-2 同口径：import 失败也 fail-closed（见批量判定 except 注释）
+        log.warning(f"machine-health: dispatch decision import failed: {_ie}")
+        for s in rows or []:
+            s.update({
+                "dispatch_blocked": True,
+                "dispatch_block_reason": "health_unavailable",
+                "dispatch_block_detail": {"query_failed": True},
+            })
+        return
+    _now = _time.monotonic()
+    _pending: list[tuple[dict, int]] = []
+    for s in rows or []:
+        rid = s.get("runtime_id")
+        if not rid:
+            continue
+        _rid = int(rid)
+        if _DISPATCH_BLOCK_CACHE_TTL > 0:
+            with _DISPATCH_BLOCK_CACHE_LOCK:
+                _hit = _DISPATCH_BLOCK_CACHE.get(_rid)
+            if _hit and (_now - _hit[0]) < _DISPATCH_BLOCK_CACHE_TTL:
+                s.update(_hit[1])
+                continue
+        _pending.append((s, _rid))
+    if not _pending:
+        return
+    # CS4-02：概览行即健康档（get_health_score 同源产物），按 rid 整行传入批量
+    # 判定——投影键集归 dispatch_decision._health_snapshot 单一实现（CS1-14），
+    # 路由层不再重列键名；判定路径不再逐引擎 SELECT。
+    _health_rows = {int(s.get("runtime_id")): s
+                    for s in rows or [] if s.get("runtime_id")}
+    try:
+        _decs = evaluate_engine_dispatch_batch(
+            [_rid for _, _rid in _pending], allow_compute=False,
+            provider_capacity_reader=machine_health_capacity_reader,
+            health_rows=_health_rows)
+    except Exception as _e:  # noqa: BLE001
+        # A8-2（QA 16:40 Medium）：与 scenes engine-status 同口径 fail-closed——
+        # 批量判定降级不静默缺省（否则徽章按健康分显绿，与场景页「拒派/未知」
+        # 同刻互相矛盾），显式写拒派 + health_unavailable + query_failed 明细。
+        log.warning(f"machine-health: dispatch decision batch failed: {_e}")
+        for s, _rid in _pending:
+            s.update({
+                "dispatch_blocked": True,
+                "dispatch_block_reason": "health_unavailable",
+                "dispatch_block_detail": {"query_failed": True},
+            })
+        return
+    for s, _rid in _pending:
+        _dec = _decs.get(_rid) or {}
+        _payload = {
+            "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
+            "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
+            "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+        }
+        if _DISPATCH_BLOCK_CACHE_TTL > 0:
+            with _DISPATCH_BLOCK_CACHE_LOCK:
+                if len(_DISPATCH_BLOCK_CACHE) >= _DISPATCH_BLOCK_CACHE_MAX:
+                    _DISPATCH_BLOCK_CACHE.clear()
+                _DISPATCH_BLOCK_CACHE[_rid] = (_now, _payload)
+        s.update(_payload)
 
 
 @router.get("/admin/machine-health/{runtime_id}", operation_id="runtime_machine_health_detail", summary="Single runtime health detail", description="Health detail for a single engine. Issue #498: includes health_abnormal/health_reason (unified verdict), failed_tasks_effective (decayed-window failures) and last_failure_at for self-heal observability.")
@@ -1915,6 +2038,7 @@ def machine_health_detail(runtime_id: int, user: dict = Depends(require_no_sessi
     from src.domains.runtime.engine.instances import runtime_instance_name
     data = get_health_score(runtime_id, force_refresh=True)
     data["engine_name"] = runtime_instance_name(runtime_id)
+    _attach_dispatch_block([data])
     return data
 
 
@@ -3120,7 +3244,7 @@ def runtime_task_fail_v2(task_id: str, body: FailBodyV2,
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = FailBody(error=body.error, failure_reason=body.failure_reason,
                        exit_code=body.exit_code, run_token=body.run_token,
-                       error_code=body.error_code)
+                       error_code=body.error_code, task_errors=body.task_errors)
     return runtime_task_fail(task_id, v1_body, credential_id)
 
 
@@ -3366,8 +3490,10 @@ def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends
     # 永不触发，坏指针清不掉）；旧 worker 不传则默认 -1，与 fail_task 签名一致。
     # Issue #4767：error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_*）一并透传，供
     # fail_task 回填 task_errors 与 failure_info。
+    # Issue #6445：error 帧一并透传，fail_task 从中取结构化 error_kind 判恢复。
     service.fail_task(task_id, body.error or body.failure_reason or "unknown error",
-                      exit_code=body.exit_code, error_code=body.error_code)
+                      exit_code=body.exit_code, error_code=body.error_code,
+                      task_errors=body.task_errors)
     resp = {"status": "failed"}
     diag = _task_env_injection_diagnostic(task_id, credential_id)
     if diag:

@@ -2,7 +2,11 @@ import os
 import sys
 import shutil
 import platform
+import logging
 import re as _re
+
+
+_log = logging.getLogger(__name__)
 
 
 _IS_WINDOWS = sys.platform == "win32" or os.name == "nt"
@@ -16,7 +20,90 @@ def home_dir() -> str:
     return os.path.expanduser("~")
 
 
+def install_dir() -> str:
+    """安装根的公开入口：agent/cloud 状态路径等消费方一律经此取值。"""
+    return _resolve_install_dir()
+
+
+def _resolve_install_dir() -> str:
+    """本进程所在 worker 安装目录：RUNTIME_INSTALL_DIR > 模块路径回推。"""
+    explicit = (os.environ.get("RUNTIME_INSTALL_DIR") or "").strip()
+    if explicit:
+        # 与写侧 realpath 口径对齐：相对路径按进程 cwd 解析为绝对路径
+        return os.path.abspath(os.path.normpath(explicit))
+    root = os.path.dirname(os.path.abspath(__file__))
+    # engine/ → runtime/ → domains/ → src/ → 安装根
+    for _ in range(4):
+        root = os.path.dirname(root)
+    return os.path.normpath(root)
+
+
+def _legacy_default_root_install() -> str:
+    """root 模式的默认安装目录（与 install-worker.sh 同口径，跨平台）。"""
+    if _IS_WINDOWS:
+        return os.path.join(home_dir(), "grape")
+    return "/opt/grape"
+
+
+def _is_root_execution() -> bool:
+    """root 执行形态（与写侧 install-worker.sh 的 ROOT_MODE 同口径，可注入测试）。"""
+    if _IS_WINDOWS:
+        return False
+    if os.environ.get("RUNTIME_ROOT_MODE") == "1":
+        return True
+    try:
+        return os.geteuid() == 0
+    except AttributeError:
+        return False
+
+
+def _is_legacy_default_install(install_dir: str) -> bool:
+    """是否落在共享配置时代的默认安装目录（与写侧 ROOT_MODE 二选一同口径）。
+
+    按执行形态取单一默认目录：root 只认 /opt/grape、非 root 只认 $HOME/grape
+    （写侧 install-worker.sh 的 ROOT_MODE 判定同构）。跨形态指向（root +
+    ~/grape、非 root + /opt/grape）判为自定义目录——与写侧一致：root 安装
+    器指向 ~/grape 时 CFG_DIR 也落 <install>/etc，读侧不得读写分叉。
+    """
+    d = os.path.normpath(install_dir)
+    if _is_root_execution():
+        return d == _legacy_default_root_install()
+    return d == os.path.join(home_dir(), "grape")
+
+
 def config_dir() -> str:
+    """grape 配置目录。
+
+    显式 override（GRAPE_WORKER_CONFIG_DIR，专有键——仓内 GRAPE_CONFIG_DIR
+    已有 CLI 契约缓存 / devbox configs 根 / 仓库根三种既有语义消费者，
+    不得复用同名键）优先。实例口径（与 install-worker.sh
+    写侧同判据）：默认目录安装沿用 ~/.grape / /etc/grape；自定义 --dir
+    安装 → <install>/etc（要求安装根带 VERSION——与写侧安装包布局一致，
+    缺失时告警回落 ~/.grape）。
+    """
+    override = (os.environ.get("GRAPE_WORKER_CONFIG_DIR") or "").strip()
+    if override:
+        return override
+    try:
+        install_dir = _resolve_install_dir()
+        root_mode = _is_root_execution()
+        if not _is_legacy_default_install(install_dir):
+            if not os.path.isfile(os.path.join(install_dir, "VERSION")):
+                # 无 VERSION 的非默认目录 = 源码裸跑/异常包（非安装形态）：
+                # root 与否都回落家目录，不读写其它实例的共享路径。
+                _log.warning(
+                    "install dir %s has no VERSION; config dir falls back to "
+                    "the shared path (worker process and install script must "
+                    "agree on the install root; re-run the installer to lay "
+                    "down VERSION)", install_dir)
+            else:
+                return os.path.join(install_dir, "etc")
+        elif root_mode:
+            # Windows 无 root 模式（ps1 与本判据都以家目录 grape 作默认目录）
+            return os.path.join(home_dir(), ".grape") if _IS_WINDOWS else "/etc/grape"
+    except OSError as _e:
+        _log.warning("config dir resolution failed (%s); falling back to %s",
+                     _e, os.path.join(home_dir(), ".grape"))
     return os.path.join(home_dir(), ".grape")
 
 

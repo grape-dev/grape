@@ -60,32 +60,52 @@ def provider_active_count(provider_id: str) -> int:
     return _as_bool_max(_rt_public.cloud_sandboxes_capacity_count([provider_id]))
 
 
-def claim_capacity_block(runtime_id: int, runtime_type: Any, runtime_info: Any,
-                         max_reader: Callable[[str], Any] | None = None,
-                         active_reader: Callable[[str], Any] | None = None) -> tuple[bool, str]:
+def claim_capacity_detail(runtime_id: int, runtime_type: Any, runtime_info: Any,
+                          max_reader: Callable[[str], Any] | None = None,
+                          active_reader: Callable[[str], Any] | None = None) -> tuple[bool, dict]:
+    """容量判定单一实现：返回 ``(blocked, detail)``，detail 为结构化字段。
+
+    ``blocked=True`` 时 ``detail = {"provider_id", "active", "max_sandboxes"}``——
+    观测/看板侧直接取字段，不再解析人类可读文本（CS4-24）。文本形态由
+    ``claim_capacity_detail_text``（原 ``claim_capacity_block``）从本结构派生。
+    """
     if str(runtime_type or "").strip().lower() != "cloud":
-        return False, ""
+        return False, {}
     provider_id = provider_id_of(runtime_info)
     if not provider_id:
         # 老引擎行/未上报 provider 锚 → 无容量口径可比，fail-open
-        return False, ""
+        return False, {}
     try:
         raw_max = (max_reader or provider_max_sandboxes)(provider_id)
     except Exception as _e:  # noqa: BLE001 - 容量不可读必须 fail-open
         log.warning(f"claim capacity: read max_sandboxes failed for provider {provider_id}: {_e}")
-        return False, ""
+        return False, {}
     if _as_bool_max(raw_max) <= 0:
         # 配置缺行 / max=0（未配置）→ fail-open，不把「没配置」当「恒满」
-        return False, ""
+        return False, {}
     max_sandboxes = effective_max(raw_max)
     try:
         active = _as_bool_max((active_reader or provider_active_count)(provider_id))
     except Exception as _e:  # noqa: BLE001 - 计数失败必须 fail-open
         log.warning(f"claim capacity: count active sandboxes failed for provider {provider_id}: {_e}")
-        return False, ""
+        return False, {}
     if active < max_sandboxes:
+        return False, {}
+    return True, {"provider_id": provider_id, "active": active,
+                  "max_sandboxes": max_sandboxes}
+
+
+def claim_capacity_block(runtime_id: int, runtime_type: Any, runtime_info: Any,
+                         max_reader: Callable[[str], Any] | None = None,
+                         active_reader: Callable[[str], Any] | None = None) -> tuple[bool, str]:
+    """认领闸的文本形态（结构化字段由 ``claim_capacity_detail`` 单源派生）。"""
+    blocked, detail = claim_capacity_detail(
+        runtime_id, runtime_type, runtime_info,
+        max_reader=max_reader, active_reader=active_reader)
+    if not blocked:
         return False, ""
-    return True, f"provider_id={provider_id} active={active}/{max_sandboxes}"
+    return True, (f"provider_id={detail['provider_id']} "
+                  f"active={detail['active']}/{detail['max_sandboxes']}")
 
 
 def note_capacity_rejection(provider_id: str, runtime_id: int = 0, detail: str = "") -> None:

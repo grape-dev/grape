@@ -1,24 +1,43 @@
+"""运行时任务终态语义（Issue #4902）。
+
+背景：历史实现把 ``exit_code=0`` / ``status=completed`` 当作任务成功的唯一判据，
+超时截断、agent 静默挂起、写权限阻断仍可能以 ``completed`` 收口，事件没有
+``finish_reason``/``terminal``/``stalled`` 三元语义，监控与 eval 只能轮询业务步骤。
+
+本模块是终态语义的**单一来源**（写入侧 scheduler/cascade 与读取侧 pipeline/聚合共用）：
+
+- ``finish_reason`` 取值：completed / timeout / stalled / blocked_permission /
+  cancelled / failed / provider_empty_response（``failed`` 是普通非零退出/未分类
+  失败的兜底值，``provider_empty_response`` 是可重试的 provider 空内容终态，
+  其余为 Spec 明确要求的终态分类）；取值表与可重试判据见
+  :mod:`src.domains.runtime.engine.finish_reason_terms`；
+- ``terminal``：是否已终态（completed/failed/cancelled/timeout_failed/success）；
+- ``stalled``：是否为「无进展/静默挂起」或「completed 但未交付」的可见标记。
+
+设计原则：
+1. 判定为纯函数，输入来自库里已有信号（任务状态 / exit_code / errors /
+   result / failure_info），**不新增数据库列**，存量任务按读取时兼容推导；
+2. ``exit_code=0`` 只有在 ``finish_reason=completed`` 时才计成功——completed 但
+   非零退出、超时、权限阻断、无进展一律不计为成功。
+"""
 from __future__ import annotations
 
 import json
 import re
 
-FINISH_COMPLETED = "completed"
-FINISH_TIMEOUT = "timeout"
-FINISH_STALLED = "stalled"
-FINISH_BLOCKED_PERMISSION = "blocked_permission"
-FINISH_CANCELLED = "cancelled"
-FINISH_FAILED = "failed"
-
-#: Spec 要求的终态分类（``failed`` 为普通失败兜底值，不改变五项业务语义）。
-FINISH_REASONS = (
-    FINISH_COMPLETED,
-    FINISH_TIMEOUT,
-    FINISH_STALLED,
+from src.domains.runtime.engine.finish_reason_terms import (
     FINISH_BLOCKED_PERMISSION,
     FINISH_CANCELLED,
+    FINISH_COMPLETED,
     FINISH_FAILED,
+    FINISH_PROVIDER_EMPTY_RESPONSE,
+    FINISH_REASONS,
+    FINISH_STALLED,
+    FINISH_TIMEOUT,
+    RETRIABLE_FINISH_REASONS,
+    is_retriable_finish_reason,
 )
+from src.domains.runtime.engine.provider_check import classify_provider_response
 
 TERMINAL_STATUSES = ("completed", "success", "failed", "cancelled", "timeout_failed")
 
@@ -144,6 +163,17 @@ def _structured_signal_text(failure_info=None, errors=None) -> str:
     return " ".join(p for p in parts if p)
 
 
+def _looks_empty_provider_response(*texts) -> bool:
+    """结构化信号/自由文本是否指向可重试的 provider 空内容失败（Issue #6445）。
+
+    ``classify_provider_response`` 给出分类码，``is_retriable_finish_reason``
+    决定该码是否走重试通道；终态推导与恢复决策共用这一对判据。
+    """
+    return any(
+        is_retriable_finish_reason(classify_provider_response(t).get("kind"))
+        for t in texts if t)
+
+
 def normalize_finish_reason(value) -> str:
     text = str(value or "").strip().lower()
     return text if text in FINISH_REASONS else ""
@@ -182,6 +212,9 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
         if info.get("phase") in ("stalled", "no_progress") or \
                 _has_any(structured, _STALL_HINTS):
             return FINISH_STALLED
+        if is_retriable_finish_reason(info.get("error_kind")):
+            return FINISH_PROVIDER_EMPTY_RESPONSE
+        # completed 但非零退出 → 不是成功完成。
         if code is not None and code != 0:
             return FINISH_FAILED
         return FINISH_COMPLETED
@@ -197,6 +230,12 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
         return FINISH_STALLED
     if _has_any(text, _STALL_HINTS):
         return FINISH_STALLED
+    # provider 空响应的自由文本兜底只认结构化归因与 errors（引擎一手错误证据）；
+    # 任务自述 result 可能只是在讨论空响应，不参与判定（Issue #6445）。
+    if is_retriable_finish_reason(info.get("error_kind")) or \
+            _looks_empty_provider_response(
+                _structured_signal_text(failure_info, errors)):
+        return FINISH_PROVIDER_EMPTY_RESPONSE
     if st in ("failed", "timeout_failed"):
         return FINISH_FAILED
     return ""
@@ -273,11 +312,14 @@ __all__ = [
     "FINISH_BLOCKED_PERMISSION",
     "FINISH_CANCELLED",
     "FINISH_FAILED",
+    "FINISH_PROVIDER_EMPTY_RESPONSE",
     "FINISH_REASONS",
+    "RETRIABLE_FINISH_REASONS",
     "TERMINAL_STATUSES",
     "text_of",
     "normalize_finish_reason",
     "is_terminal_status",
+    "is_retriable_finish_reason",
     "derive_finish_reason",
     "derive_stalled",
     "terminal_fields",
