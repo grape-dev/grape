@@ -1358,6 +1358,23 @@ def _agent_pull_ownership_unverifiable(number: int, task_issue: int) -> HTTPExce
                    f"或先让 PR #{number} 显式关联 Issue #{task_issue}。"))
 
 
+def _agent_pull_ownership_no_task(number: int) -> HTTPException:
+    """CS3-08：会话没有 Issue 上下文时，关联仓的 PR 元数据写无法核验归属 → fail-closed。
+
+    会话仓（本任务自己的仓）不需要该判定，保持放行；跨仓（关联仓）没有任务锚点，
+    无法证明 PR 属于本会话，不得改写他人 PR 的 title/body。
+    """
+    return _agent_write_error(
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"无法确定 PR #{number} 所属任务：本会话没有 Issue 上下文，关联仓上的 "
+        "PR 元数据写按 fail-closed 拒绝。",
+        reason="pr_ownership_no_task_context",
+        required_credential="user_level",
+        next_step=(f"在对应的 Issue 会话内发起，或由维护者用用户级凭据"
+                   f"（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行；"
+                   f"本会话仓的 PR 不受此限制。"))
+
+
 def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
                                number: int, pr_detail: dict | None) -> HTTPException | None:
     """PR 归属判定（Issue #6383）：返回 None = 本任务 PR，否则返回 403。
@@ -1377,7 +1394,12 @@ def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
 
     _task = resolve_session_task_issue(user)
     if not _task:
-        return None
+        # CS3-08：无 Issue 上下文只对会话仓放行；关联仓无任务锚点 → fail-closed。
+        if _is_session_owned_repo(user, owner, repo):
+            return None
+        log.warning(f"pulls update ownership unverifiable (no task context, "
+                    f"fail-closed deny): {owner}/{repo}#{number}")
+        return _agent_pull_ownership_no_task(number)
     if _task in _pr_explicit_issue_nums(pr_detail):
         return None
     _origin = _pr_origin_task(provider, owner, repo, number)

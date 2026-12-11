@@ -97,3 +97,24 @@ def test_session_repo_keeps_branch_fallback(monkeypatch):
         _mine, "gitcode", "mine", "own", 7,
         {"head": {"ref": f"feat/issue-{_TASK}"}}) is None
     assert calls == []
+
+
+def test_linked_repo_without_task_context_fails_closed(monkeypatch):
+    """CS3-08：关联仓 + 无 Issue 上下文（chat 等）→ fail-closed，不得改写他人 PR。"""
+    monkeypatch.setattr("src.domains.runtime.vcs.release_guard.resolve_session_task_issue",
+                        lambda user: None)
+    exc = gra._agent_pull_foreign_denial(
+        _LINKED_USER, "gitcode", "someone", "other", 7,
+        {"head": {"ref": "feat/issue-1"}})
+    assert isinstance(exc, HTTPException) and exc.status_code == 403
+    assert exc.detail.get("reason") == "pr_ownership_no_task_context"
+    assert exc.detail.get("required_credential") == "user_level"
+
+
+def test_session_owned_repo_without_task_context_allowed(monkeypatch):
+    """会话仓自带归属，无 Issue 上下文时保持放行（旧行为不变）。"""
+    monkeypatch.setattr("src.domains.runtime.vcs.release_guard.resolve_session_task_issue",
+                        lambda user: None)
+    user = dict(_LINKED_USER, repo_key="gitcode:someone/other")
+    assert gra._agent_pull_foreign_denial(
+        user, "gitcode", "someone", "other", 7, {"head": {"ref": "any"}}) is None

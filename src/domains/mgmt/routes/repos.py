@@ -499,47 +499,27 @@ def _declared_platform_providers(user_id) -> set:
     return set(declared_platform_providers(user_id))
 
 
-def _save_member_repos(user: dict, providers: list[str], repos: list[dict],
-                       failed_providers: list[str]) -> None:
-    """只替换本次刷新成功的平台，失败平台旧缓存保留（save_user_repos providers 语义）。
+def _save_repos_with_self_heal(user: dict, repos: list[dict], providers: list[str],
+                               failed_providers: list[str], entry: str) -> None:
+    """两个清缓存入口的单一落库实现（CS1-14）：按刷新成功的平台替换 + strict 声明集合自愈。
 
-    同时按用户声明平台集合自愈：从未绑定平台的残留缓存行（历史错位数据）在本次
-    同步落库时删除，避免解绑/换绑后长期回显。
+    - 全部平台失败（``ok_providers`` 空）→ 保持旧缓存，不写库（避免把 synced_at 提前）；
+    - 声明集合读不出来（``PlatformScanError``）→ 只做本次成功平台的行替换，不清缓存；
+    - 声明集合为空 → 同上（空集不等于「全部解绑」）；
+    - 否则按声明集合删除从未绑定平台的残留行（Issue #6560 自愈）。
     """
     ok_providers = [p for p in providers if p not in failed_providers]
     if not ok_providers:
+        log.info(f"{entry}: no provider refreshed, keep cache "
+                 f"(user={user.get('username')})")
         return
-    from src.domains.mgmt.user.repo_platform_binding import PlatformScanError
-    try:
-        declared = _declared_platform_providers(user["id"])
-    except PlatformScanError as e:
-        # 扫描读不出来 = 绑定状态未知：只做本次成功平台的行替换，不按未知集合清缓存。
-        log.warning(f"member repos: declared platform scan unavailable, skip self-heal "
-                    f"(user={user.get('username')}): {e}")
-        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
-        return
-    if not declared:
-        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
-        return
-    user_db.save_user_repos(
-        user["id"], repos, providers=ok_providers, declared_providers=declared)
-
-
-def _save_synced_repos(user: dict, repos: list[dict], providers: list[str],
-                       failed_providers: list[str]) -> None:
-    """`/repos/sync` 落库：只替换刷新成功的平台 + 按 strict 声明集合自愈（Issue #6560 F2）。
-
-    与 `_save_member_repos` 同一口径：声明集合读不出来（``PlatformScanError``）时
-    一律跳过清理——「未知」不得当作「全平台解绑」把有效缓存行删掉。
-    """
     from src.domains.mgmt.user.repo_platform_binding import (
         PlatformScanError, declared_platform_providers)
 
-    ok_providers = [p for p in providers if p not in failed_providers]
     try:
         declared = set(declared_platform_providers(user["id"]))
     except PlatformScanError as e:
-        log.warning(f"sync repos: declared platform scan unavailable, skip self-heal "
+        log.warning(f"{entry}: declared platform scan unavailable, skip self-heal "
                     f"(user={user.get('username')}): {e}")
         user_db.save_user_repos(user["id"], repos, providers=ok_providers)
         return
@@ -548,6 +528,18 @@ def _save_synced_repos(user: dict, repos: list[dict], providers: list[str],
         return
     user_db.save_user_repos(user["id"], repos, providers=ok_providers,
                             declared_providers=declared)
+
+
+def _save_member_repos(user: dict, providers: list[str], repos: list[dict],
+                       failed_providers: list[str]) -> None:
+    """`/repos/member` 落库入口（口径见 ``_save_repos_with_self_heal``）。"""
+    _save_repos_with_self_heal(user, repos, providers, failed_providers, "member repos")
+
+
+def _save_synced_repos(user: dict, repos: list[dict], providers: list[str],
+                       failed_providers: list[str]) -> None:
+    """`/repos/sync` 落库入口（同一实现，避免两入口对同一输入产生不同缓存）。"""
+    _save_repos_with_self_heal(user, repos, providers, failed_providers, "sync repos")
 
 
 def _refresh_member_repos_cache(user: dict, providers: list[str]) -> None:
