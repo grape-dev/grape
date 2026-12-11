@@ -161,6 +161,33 @@ class TestPatrolFilterBounded:
         assert kept == []
         assert client.calls == 1
 
+    def test_cross_issue_distinct_baseline_without_explicit(self, monkeypatch):
+        """Same repo, two issues with different resolved baselines (no explicit
+        baseline_branch) — each finding must use its own baseline, not the first
+        issue's cached value (MR 3624 r3)."""
+        _install_client(monkeypatch, [])
+
+        def _fake_resolve(repo_key, issue_number, explicit="", payload=None):
+            return "weekly-08" if str(issue_number) == "#314" else "weekly-09"
+
+        def _fake_classify(repo_key, issue_id, baseline, prs=None):
+            if baseline == "weekly-08":
+                return {"status": autoclose.DELIVERY_STATUS_DELIVERED}
+            return {"status": autoclose.DELIVERY_STATUS_NOT_DELIVERED}
+
+        monkeypatch.setattr(
+            autoclose, "resolve_delivery_baseline_branch", _fake_resolve)
+        monkeypatch.setattr(
+            autoclose, "classify_issue_delivery", _fake_classify)
+
+        findings = [
+            {"repo_key": "gitcode:owner/repo", "issue_id": "#314", "task_id": "a"},
+            {"repo_key": "gitcode:owner/repo", "issue_id": "#315", "task_id": "b"},
+        ]
+        kept = patrol.filter_delivered_findings(findings)
+        assert len(kept) == 1
+        assert kept[0]["issue_id"] == "#315"
+
     def test_pr_merge_commit_reads_diff_refs(self):
         pr = _merged_pr(266, "feat/issue-314", "f4b261d2")
         assert autoclose._pr_merge_commit(pr) == "f4b261d2"
