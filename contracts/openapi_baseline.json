@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 448,
-  "min_endpoint_count": 403,
+  "endpoint_count": 449,
+  "min_endpoint_count": 404,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "A14: contract version 2.3.1b1 -> 2.3.1rc1 for number field type widening (Issue #6514)",
-  "source_commit": "55b3ba088b"
+  "change_reason": "frontend cache realign after dev sync (#3572)",
+  "source_commit": "1b259832b9"
 }

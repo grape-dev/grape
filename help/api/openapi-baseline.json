@@ -41811,6 +41811,7 @@
       "/api/plugins/install-requests",
       "/api/plugins/{name}/status",
       "/api/repos/favorite",
+      "/api/repos/{owner}/{repo_name}/host-user",
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
@@ -41930,7 +41931,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 448,
+  "x-endpoint-count": 449,
   "x-groups": [
     "a2a",
     "agents",
@@ -41971,8 +41972,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "6ff011f824",
-  "x-generated-at": "2026-12-11T15:38:03.122527+00:00",
-  "change_reason": "A14: contract version 2.3.1b1 -> 2.3.1rc1 for number field type widening (Issue #6514)",
-  "updated_at": "2026-12-11T15:38:03.139723+00:00"
+  "x-source-commit": "1b259832b9",
+  "x-generated-at": "2026-12-11T21:30:17.077996+00:00",
+  "change_reason": "frontend cache realign after dev sync (#3572)",
+  "updated_at": "2026-12-11T21:30:17.079635+00:00"
 }
