@@ -1017,20 +1017,16 @@ def _credential_state_fields(repo_key: str) -> dict:
     """Issue #6425：凭据页展示用的托管完整性字段（缺推送凭据 → 补绑入口）。"""
     try:
         from src.domains.mgmt.user.db import (
-            managed_repo_credential_state, get_host_user_id)
+            managed_repo_credential_state, get_host_user_id,
+            credential_state_fields)
         _st = managed_repo_credential_state(repo_key) or {}
     except Exception as e:
         from src.kernel.config import log as _log
         _log.warning(f"settings: credential state failed repo={repo_key}: {e}")
         return {}
-    _complete = bool(_st.get("complete"))
-    _has_wh = bool(_st.get("has_webhook"))
-    return {
-        "is_hosted": _complete,
-        "credential_missing": _has_wh and not _complete,
-        "credential_missing_fields": [] if _complete else _st.get("missing", []),
-        "host_user_id": str(get_host_user_id(repo_key) or ""),
-    }
+    _fields = credential_state_fields(_st)
+    _fields["host_user_id"] = str(get_host_user_id(repo_key) or "")
+    return _fields
 
 
 @router.get("/gitcode-repo/{owner}/{repo}", operation_id="settings_gitcode_repo_get", summary="Get repo GitCode config", description="Returns GitCode config for a specific repo.")

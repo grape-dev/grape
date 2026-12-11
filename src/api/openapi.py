@@ -916,7 +916,9 @@ def custom_openapi(app, check_baseline: bool = True):
 
     # 契约完整性（四进程模式）：下列路由只注册在各自进程，但 CLI/agent 按 Mgmt 的
     # /openapi.json 生成命令 —— 不并入就会出现「端点在跑但命令不存在」。
-    # 前缀/属主/模块清单一律取自 SIDE_PROCESS_CONTRACT_GROUPS（单一事实源，见其注释）。
+    # 前缀/属主/模块清单取自 CONTRACT_MERGE_GROUPS：它 = 侧进程组
+    # （SIDE_PROCESS_CONTRACT_GROUPS）+ 本进程补组（SELF_PROCESS_CONTRACT_GROUPS，如 DevBox）。
+    # 只改其中一份清单会静默丢掉一族端点。
     # 仅合并 schema，Mgmt 进程不新增真实端点。
     def _merge_router(router, prefixes):
         _paths, _schemas = _side_process_openapi_paths(router, prefixes)

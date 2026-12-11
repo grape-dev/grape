@@ -488,17 +488,6 @@ def _merge_member_repos(cached: list[dict], all_repos: list[dict],
     return deduped
 
 
-def _declared_platform_providers(user_id) -> set:
-    """用户「声明过」的平台集合 = 身份行 ∪ PAT（不要求凭据当前可用）。
-
-    与 ``GET /repos/member`` 的 ``_declared_providers`` 同一来源，判据实现在
-    ``src.domains.mgmt.user.repo_platform_binding``（在线自愈与离线清理脚本共用）。
-    扫描读不出来时抛 ``PlatformScanError``：调用方必须跳过清理，不得当空集用。
-    """
-    from src.domains.mgmt.user.repo_platform_binding import declared_platform_providers
-    return set(declared_platform_providers(user_id))
-
-
 def _save_repos_with_self_heal(user: dict, repos: list[dict], providers: list[str],
                                failed_providers: list[str], entry: str) -> None:
     """两个清缓存入口的单一落库实现（CS1-14）：按刷新成功的平台替换 + strict 声明集合自愈。
@@ -680,9 +669,12 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
         _cred = _cred_states.get(repo_key) if in_managed else None
         if _cred is not None:
             # 完整性口径覆盖 webhook-only 的旧判定：缺推送凭据不再显示为已托管。
-            hosted = _cred["complete"]
-            cred_missing = _cred["has_webhook"] and not _cred["complete"]
+            # 出参映射走 user_db.credential_state_fields（三接口单一实现）。
+            _cred_out = user_db.credential_state_fields(_cred)
+            hosted = _cred_out["is_hosted"]
+            cred_missing = _cred_out["credential_missing"]
         else:
+            _cred_out = None
             hosted = in_managed and bool(managed.get(repo_key))
             cred_missing = False
         repo_org_id = managed_org.get(repo_key, "")
@@ -712,7 +704,8 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "is_hosted": hosted,
             # Issue #6425：webhook 已建但缺推送凭据 → 半截托管，前端显示「缺推送凭据」并给补绑入口
             "credential_missing": cred_missing,
-            "credential_missing_fields": (_cred.get("missing", []) if (cred_missing and _cred) else []),
+            "credential_missing_fields": (_cred_out["credential_missing_fields"]
+                                          if _cred_out else []),
             "host_status": ("credential_missing" if cred_missing
                             else (managed_status.get(repo_key, "") if in_managed else "")),
             # Issue #4241：托管仓库的 webhook 三态（ReposView 徽标/修复入口消费）
@@ -3962,19 +3955,16 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     for r in repos:
         _st = _cred_states.get(r["repo_key"])
         if _st is not None:
-            _cmiss = bool(_st.get("has_webhook") and not _st.get("complete"))
-            _cred_flags[r["repo_key"]] = {
-                "is_hosted": bool(_st.get("complete")),
-                "credential_missing": _cmiss,
-                "missing": [] if _st.get("complete") else _st.get("missing", []),
-                "host_status": ("credential_missing" if _cmiss
-                                else (r.get("host_status", "") or "")),
-            }
+            # 出参映射走 user_db.credential_state_fields（三接口单一实现）
+            _flags = user_db.credential_state_fields(_st)
+            _flags["host_status"] = ("credential_missing" if _flags["credential_missing"]
+                                     else (r.get("host_status", "") or ""))
+            _cred_flags[r["repo_key"]] = _flags
         else:
             _cred_flags[r["repo_key"]] = {
                 "is_hosted": bool(r.get("webhook_id")),
                 "credential_missing": False,
-                "missing": [],
+                "credential_missing_fields": [],
                 "host_status": r.get("host_status", "") or "",
             }
     _rows = [{
@@ -3987,7 +3977,7 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         # webhook 已建但缺推送凭据 → credential_missing=true，前端标「缺推送凭据」。
         "is_hosted": _cred_flags[r["repo_key"]]["is_hosted"],
         "credential_missing": _cred_flags[r["repo_key"]]["credential_missing"],
-        "credential_missing_fields": _cred_flags[r["repo_key"]]["missing"],
+        "credential_missing_fields": _cred_flags[r["repo_key"]]["credential_missing_fields"],
         # webhook_ok 保留 bool 兼容语义：仅「地址一致(ok)」与「无判据(unknown)」为 true，
         # 地址漂移(stale) 与未建立(absent) 为 false；新增 stale/state 供前端三态渲染。
         "webhook_ok": _wh_states[r["repo_key"]] in ("ok", "unknown"),

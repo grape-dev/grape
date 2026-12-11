@@ -21,7 +21,8 @@ from src.kernel.session_manager import db, db_lock  # noqa: E402
 RK_MISSING = "gitcode:c6425/missing"
 RK_HOST = "gitcode:c6425/host"
 RK_BOT = "gitcode:c6425/bot"
-_KEYS = (RK_MISSING, RK_HOST, RK_BOT)
+RK_NOWH = "gitcode:c6425/nowebhook"
+_KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -35,9 +36,10 @@ def _clean():
     def _wipe():
         with db_lock:
             c = db.cursor()
+            _ph = ",".join("?" * len(_KEYS))
             for sql in (
-                "DELETE FROM managed_repos WHERE repo_key IN (?,?,?)",
-                "DELETE FROM grape_t_repo_credentials WHERE repo_key IN (?,?,?)",
+                f"DELETE FROM managed_repos WHERE repo_key IN ({_ph})",
+                f"DELETE FROM grape_t_repo_credentials WHERE repo_key IN ({_ph})",
             ):
                 try:
                     c.execute(sql, _KEYS)
@@ -189,6 +191,32 @@ class TestListManagedCredentialMissing:
         assert r["credential_missing"] is True
         assert "push_credential" in r["credential_missing_fields"]
         assert r["host_status"] == "credential_missing"
+
+    def test_unbuilt_webhook_reports_no_missing_fields(self, monkeypatch):
+        """webhook 都没建的仓库是「未托管」，不是「缺项」：三接口必须同一口径。
+
+        同一仓库状态在 /repos/member、/repos/managed、设置页给出不同的
+        ``credential_missing_fields``，调用方据以做补绑引导时会读到互相矛盾的事实。
+        """
+        from src.domains.mgmt.routes import repos as repos_mod
+        from src.domains.mgmt.routes import settings as settings_mod
+        _insert(RK_NOWH, webhook_id=0)
+
+        member = repos_mod._filter_repos(6425, [_repo(RK_NOWH)], org_id="")[0]
+        settings_fields = settings_mod._credential_state_fields(RK_NOWH)
+        row = self._row(RK_NOWH, "c6425", "nowebhook", 0)
+        monkeypatch.setattr(repos_mod.user_db, "get_managed_repos", lambda *a, **k: [row])
+        monkeypatch.setattr(repos_mod, "_schedule_managed_repo_metadata_refresh",
+                            lambda *a, **k: None)
+        monkeypatch.setattr(repos_mod, "_member_org_ids", lambda uid: set())
+        out = repos_mod.list_managed_repos(user={"id": "u6425", "org_id": ""})
+        managed = [x for x in out["repos"] if x["repo_key"] == RK_NOWH][0]
+
+        for name, body in (("member", member), ("managed", managed),
+                           ("settings", settings_fields)):
+            assert body["is_hosted"] is False, name
+            assert body["credential_missing"] is False, name
+            assert body["credential_missing_fields"] == [], name
 
 
 class TestSettingsCredentialFields:

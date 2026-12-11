@@ -3081,6 +3081,26 @@ def managed_repo_credential_state(repo_key: str) -> "dict | None":
     return managed_repo_credential_states([_rk]).get(_rk)
 
 
+def credential_state_fields(state: dict) -> dict:
+    """托管完整性 → 出参字段（单一映射实现，列表/托管列表/设置页共用）。
+
+    ``/repos/member``、``/repos/managed``、``/settings/{provider}-repo`` 都必须用这一份，
+    否则同一仓库在三个接口上给出互相矛盾的「缺哪几项」。
+
+    「半截托管」= webhook 已建而凭据不全（webhook 存在是前提，见 Issue #6425 spec）；
+    此时才下发 ``credential_missing_fields`` —— 连 webhook 都没有的仓库不是「缺项」，
+    而是未托管，由 ``is_hosted=False`` 与托管入口承接，报缺项会误导补绑引导。
+    """
+    complete = bool((state or {}).get("complete"))
+    credential_missing = bool((state or {}).get("has_webhook")) and not complete
+    return {
+        "is_hosted": complete,
+        "credential_missing": credential_missing,
+        "credential_missing_fields": (list(state.get("missing") or [])
+                                      if credential_missing else []),
+    }
+
+
 def set_managed_repo_host_user(repo_key: str, host_user_id) -> bool:
     """写入仓库托管人（路径 B）。``''``/``'0'`` 视为清除。返回是否命中托管行。"""
     from src.kernel.repo_key import to_repo_key

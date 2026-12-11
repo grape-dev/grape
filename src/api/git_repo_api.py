@@ -1387,7 +1387,8 @@ def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
     权威信号 = PR 显式 `issues` 关联 / 台账 `origin_task`；head 分支名仅对**会话仓**保留为兜底，
     关联仓（跨仓）不再采信分支名（由写入方自由命名，撞号即等于放行他人 PR）。
 
-    任务 Issue 不可确定（chat 等无 Issue 上下文的会话）→ 不做归属判定；
+    无 Issue 上下文（chat 等会话）→ 只对会话仓放行，关联仓 fail-closed
+    （``pr_ownership_no_task_context``）：跨仓没有任务锚点，无法证明 PR 属于本会话；
     上游 PR 详情读不到 → **fail-closed 拒绝**（A9）：无法核验归属时不得放行跨仓写。
     """
     from src.domains.runtime.vcs.release_guard import resolve_session_task_issue
