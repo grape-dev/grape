@@ -12,14 +12,15 @@ _PROBE_TIMEOUT = 30
 #
 # 300s 是 **best-effort 上限，不覆盖最坏情况**（架构守护 B2 复审勘正）：串行最坏
 # 需求按真实单步量算远超 300s——
-#   - 单次 ACP 尝试上限 = _acp_default_deadline = probe_timeout×2 + prompt_timeout
-#     = 30+30+30 = 90s（agent.py）；冷启动重试是再跑一次完整尝试（再至多 90s），
-#     不是 30s；
+#   - 单次 ACP 尝试上限 = _acp_default_deadline = probe_timeout×3 + prompt_timeout
+#     = 30+30+30+30 = 120s（agent.py；Issue #6187 会话复用多一条条件回落步，
+#     initialize → resume → new → prompt，故步数由 ×2 改 ×3）；冷启动重试是再跑一次
+#     完整尝试（再至多 120s），不是 30s；
 #   - descriptor 面有 4 个 acp_handshake 引擎（hermes / hwcloud / aishell-dsh /
-#     codearts-acp）+ 7 个 cli_run 引擎，4×90 + 7×30 = 570s ≫ 300s。
+#     codearts-acp）+ 7 个 cli_run 引擎，4×120 + 7×30 = 690s ≫ 300s。
 # 预算耗尽的引擎按 fail 记账（agent.py _worker_probe_once）并继续下一引擎，由
-# `_worker_probe_loop`（默认 600s 周期）下一轮补探纠正——探测结果是暂时性结论，
-# 不是永久离线判定。
+# `_worker_probe_loop`（默认 1800s 周期，Issue #6187 D）下一轮补探纠正——探测结果
+# 是暂时性结论，不是永久离线判定。
 #
 # 五源登记（templates/numerical-recommendation.md，详见 docs/issue-5371/plan.md §1）：
 #   Proposed value: 300s（策略值）

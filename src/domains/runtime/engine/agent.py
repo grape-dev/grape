@@ -37,6 +37,9 @@ from src.domains.runtime.engine.metrics_collect import (
 )
 from src.domains.runtime.engine.runtime_id_guard import RuntimeIdMissingError, RUNTIME_ID_MISSING
 from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
+# Issue #6187：探活缺省间隔的唯一来源（worker 周期探测 / server 新鲜窗口 / insight
+# 探活循环共用）——两侧缺省漂移会让「新鲜窗口(2×间隔) 短于间隔」重现 #700 healthy 抖动。
+from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
 # Issue #4423：worker 侧 QA 交付环境装配与 direct 共用 repogit 交付段的唯一实现
 # （顶层符号导入 → tests/test_import_symbol_integrity.py 覆盖缺符号；此前 worker 侧
 #  `delivery_info` / `GRAPE_DELIVERY_*` 全文 0 命中，交付环境只存在于 direct 的注释里）。
@@ -414,7 +417,10 @@ def _probe_step_timeout(default: float, deadline) -> float:
 
 
 def _acp_default_deadline() -> float:
-    return _time_mod.monotonic() + _acp_probe_timeout() * 2 + _ACP_PROMPT_TIMEOUT
+    # 无外部 deadline 时自设单次总预算：initialize / session/resume / session/new
+    # 三步（_acp_probe_timeout）+ prompt。resume 静默超时会挤占回落 new 的预算，
+    # 把本可成功的 new 截断成 no response → false fail 并触发整轮重试（Issue #6187 F3）。
+    return _time_mod.monotonic() + _acp_probe_timeout() * 3 + _ACP_PROMPT_TIMEOUT
 
 
 def _acp_probe_deadline(deadline=None) -> float:
@@ -539,12 +545,16 @@ def _acp_stderr_tail(proc, timeout: float = 1.0) -> str:
         return ""
 
 
+# 引擎探测间隔。Issue #6187（D）：缺省 600s → 1800s（30 分钟）——探针会话复用后，
+# 剩余噪声（每轮一次 prompt / title_generation）与频率线性相关；缺省值与解析单源在
+# probe_defaults（server 新鲜窗口 = 2×本值、insight 循环同源）。RUNTIME_PROBE_INTERVAL
+# 覆盖语义不变；非法值统一回退并告警（复审 F2：不再在导入期 ValueError）。
+_PROBE_INTERVAL = resolve_probe_interval_seconds()
+
 # Issue #2791（P1-13）：首探时延窗口。worker 安装/启动完成（注册成功、或重注册拾起
 # 「起机后新装的引擎」）属于「安装完成事件」，必须立即探测，失败按指数退避重试，
 # 把「安装完成 → 首探 ok」压进 60s（P95）。此前只有注册时的一次性探测 + 600s 周期，
 # 新装引擎实测要等约 10 分钟才第一次被判 ok（母单 #2747 P1-13）。
-_PROBE_INTERVAL = int(os.environ.get("RUNTIME_PROBE_INTERVAL", "600"))
-
 _PROBE_RETRY_BASE = float(os.environ.get("RUNTIME_PROBE_RETRY_BASE", "4"))
 _PROBE_RETRY_MAX = float(os.environ.get("RUNTIME_PROBE_RETRY_MAX", "20"))
 _PROBE_FIRST_WINDOW = float(os.environ.get("RUNTIME_PROBE_FIRST_WINDOW", "60"))
@@ -657,6 +667,176 @@ def _probe_hermes_acp(cli_path: str, deadline=None) -> dict:
     return result
 
 
+def _probe_state_home() -> str:
+    """探针状态/工作目录的家目录基址（惰性读取，便于测试用 HOME 隔离）。
+
+    Issue #6187：家目录在 devspace/网络挂载场景可能不可写，因此这里只做路径推导，
+    真正的创建/写入失败都在调用点静默降级，不抛。
+    """
+    try:
+        return os.path.expanduser("~")
+    except Exception as _e:  # noqa: BLE001 - 取不到家目录也要能探活（降级为临时目录）
+        log.debug(f"probe home unavailable: {type(_e).__name__}: {_e}")
+        return ""
+
+
+def _probe_session_state_path() -> str:
+    """探针会话持久化文件：``~/.grape/state/probe-session.json``（Issue #6187）。
+
+    跨进程/重启保持探针会话复用；按 cli 维度分桶，多引擎互不串用。
+    """
+    home = _probe_state_home()
+    if not home:
+        return ""
+    return os.path.join(home, ".grape", "state", "probe-session.json")
+
+
+def _probe_workspace_path() -> str:
+    """固定探针工作目录：``~/.grape/probe-workspace``（Issue #6187 B 项）。
+
+    替代 ``mkdtemp(prefix="hermes-probe-")``：cwd 稳定，Hermes 侧可按该目录识别
+    探针会话（配合约定见 docs/issue-6187/hermes-acp-probe-session-contract.md）。
+    """
+    home = _probe_state_home()
+    if not home:
+        return ""
+    return os.path.join(home, ".grape", "probe-workspace")
+
+
+def _probe_session_key(cli_path: str) -> str:
+    """探针会话状态的分桶键（engine/cli 维度；空路径归 ``hermes``）。"""
+    return (cli_path or "").strip() or "hermes"
+
+
+def _probe_extract_session_id(result) -> str:
+    """从 ACP 响应中提取 sessionId（对齐 hermes_acp._extract_session_id 口径）。
+
+    hermes 的 session/resume 成功时把 id 回放在
+    ``_meta.hermes.sessionProvenance.acpSessionId``；未知 id 则**不报错**并返回
+    不含 sessionId 的结果（`agents/hermes_acp.py` 事故注记）。因此调用方必须按
+    「无 id = 复用失败」处理，绝不能把陈旧 id 带进 prompt。
+    """
+    if not result or not isinstance(result, dict):
+        return ""
+    sid = result.get("sessionId") or result.get("session_id")
+    if sid:
+        return sid
+    meta = result.get("_meta", {})
+    if isinstance(meta, dict):
+        provenance = meta.get("hermes", {})
+        if isinstance(provenance, dict):
+            hp = provenance.get("sessionProvenance", {})
+            if isinstance(hp, dict):
+                sid = hp.get("acpSessionId") or hp.get("currentHermesSessionId")
+                if sid:
+                    return sid
+    return ""
+
+
+def _probe_session_id_load(cli_path: str) -> str:
+    """读取持久化的探针 sessionId；任何异常/缺失 → ``""``（静默降级）。
+
+    降级语义 = 本轮走 ``session/new``（现状行为），探活不因状态文件故障而失败。
+    """
+    import json as _json
+    path = _probe_session_state_path()
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as _f:
+            data = _json.load(_f)
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as _e:
+        # 文件不可读/损坏（半写、手工编辑）→ 降级为每轮新建，留调试线索
+        log.debug(f"probe session state unreadable ({path}): {type(_e).__name__}: {_e}")
+        return ""
+    if not isinstance(data, dict):
+        log.debug(f"probe session state malformed ({path}): top-level {type(data).__name__}")
+        return ""
+    buckets = data.get("sessions")
+    if not isinstance(buckets, dict):
+        return ""
+    entry = buckets.get(_probe_session_key(cli_path))
+    if not isinstance(entry, dict):
+        return ""
+    sid = entry.get("sessionId")
+    return sid if isinstance(sid, str) else ""
+
+
+def _probe_session_id_save(cli_path: str, session_id: str) -> bool:
+    """写回探针 sessionId（原子替换）；失败只 ``log.debug``，返回 False。
+
+    原子性：先写临时文件再 ``os.replace``——并发探针（worker 周期探测 + insight
+    循环）不会读到半截 JSON。复审 F5：临时文件用 ``tempfile.mkstemp`` 在目标目录内
+    生成，名字含进程 + 线程 + 随机后缀（此前仅 pid，同进程两个线程并发写会撞同名
+    tmp）。失败不抛：探活语义不受状态文件影响。
+    """
+    import json as _json
+    import tempfile as _tempfile
+    if not session_id:
+        return False
+    path = _probe_session_state_path()
+    if not path:
+        return False
+    parent = os.path.dirname(path)
+    tmp = ""
+    try:
+        data: dict = {"version": 1, "sessions": {}}
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as _f:
+                    _existing = _json.load(_f)
+                if isinstance(_existing, dict) and isinstance(_existing.get("sessions"), dict):
+                    data["sessions"].update(_existing["sessions"])
+            except (OSError, ValueError) as _e:
+                # 既有文件损坏/不可读：放弃合并（只保留本次桶），不让写回失败
+                log.debug(f"probe session state merge skipped ({path}): "
+                          f"{type(_e).__name__}: {_e}")
+        data["sessions"][_probe_session_key(cli_path)] = {
+            "sessionId": session_id,
+            "updatedAt": _time_mod.strftime("%Y-%m-%dT%H:%M:%SZ", _time_mod.gmtime()),
+        }
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        _fd, tmp = _tempfile.mkstemp(
+            dir=parent or ".", prefix=".probe-session-", suffix=".tmp")
+        os.close(_fd)
+        with open(tmp, "w", encoding="utf-8") as _f:
+            _json.dump(data, _f)
+        os.replace(tmp, path)
+        tmp = ""
+        return True
+    except (OSError, TypeError, ValueError) as _e:
+        # 目录不可写/磁盘满/家目录只读 → 降级为每轮 session/new（现状语义）
+        log.debug(f"probe session state not writable ({path}): {type(_e).__name__}: {_e}")
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError as _ce:
+                log.debug(f"probe session state tmp cleanup skipped: {type(_ce).__name__}: {_ce}")
+        return False
+
+
+def _probe_workspace_ensure() -> tuple:
+    """确保固定探针 cwd 存在，返回 ``(cwd, is_temp)``（Issue #6187 B 项）。
+
+    - 正常：``~/.grape/probe-workspace``（``exist_ok=True`` 幂等，并发探针共享）；
+    - 家目录只读/不可创建：回落 ``mkdtemp``，由调用方在 ``finally`` 清理（原来的行为）；
+    ``is_temp`` 决定 ``finally`` 是否回收目录——固定目录**不得**删除（复用会话的
+    cwd 必须稳定，且可能被并发探针共用）。
+    """
+    import tempfile as _tempfile
+    fixed = _probe_workspace_path()
+    if fixed:
+        try:
+            os.makedirs(fixed, exist_ok=True)
+            return fixed, False
+        except OSError as _e:
+            log.debug(f"probe workspace unavailable ({fixed}): {type(_e).__name__}: {_e}")
+    return _tempfile.mkdtemp(prefix="hermes-probe-"), True
+
+
 def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
     import json as _json
     import shutil as _shutil
@@ -668,9 +848,15 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
 
     start = _time_mod.time()
     proc = None
-        # 属潜伏同款 bug，一并修复）。
+    # 探针 cwd（try 内赋值，finally 清理需判空）。Issue #6187：正常走固定目录
+    # （is_temp=False，绝不删除）；仅家目录不可写时回落临时目录并由 finally 回收。
     _probe_cwd = ""
+    _probe_cwd_is_temp = False
+    _session_step = "session/new"
     try:
+        # 二进制模式（同 _probe_hwcloud_acp 修复——TextIOWrapper 解码缓冲
+        # 会吞掉 select 之后的字节；hermes 暂未触发仅因无大块多字节通知，
+        # 属潜伏同款 bug，一并修复）。
         proc = _subprocess.Popen(
             [agent_cmd, "acp"],
             stdin=_subprocess.PIPE,
@@ -763,31 +949,62 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             return {"status": "fail", "latency": latency,
                     "error": f"ACP initialize error: {_err}", "retryable": False}
 
-        # 2. session/new — 获取真实 sessionId（Issue #441，对齐 _probe_hwcloud_acp）：
-        # hermes ACP 服务端对空/不存在的 sessionId 的 prompt 返回 stopReason=refusal，
-        # 旧探针 sessionId 写死 "" → 升级 #423 refusal 口径后监控全量 refused。
-        # cwd 用轻量临时目录（对齐 hwcloud 探针）：家目录在 devspace/网络挂载场景
-        # 可能不可写或初始化慢，探活不应受其拖累；mcpServers 必须空数组。
-        import tempfile as _tempfile
-        _probe_cwd = _tempfile.mkdtemp(prefix="hermes-probe-")
-        _send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
-               "params": {"cwd": _probe_cwd, "mcpServers": []}})
-        _new_resp = _read_response(2, _step_timeout)
-        if not _new_resp or "error" in _new_resp:
-            latency = round(_time_mod.time() - start, 1)
-            _err = "no response" if not _new_resp else _acp_error_detail(_new_resp)
-            return {"status": "fail", "latency": latency, "error": f"ACP session/new: {_err}",
-                    "retryable": not _new_resp}
-        _sid = (_new_resp.get("result") or {}).get("sessionId", "")
+        # 2. 会话复用（Issue #6187 A）：session/resume 优先，失败回落 session/new。
+        # 前置事实（Issue #441）：hermes ACP 服务端对空/不存在的 sessionId 的 prompt
+        # 返回 stopReason=refusal，旧探针 sessionId 写死 "" → 升级 #423 refusal 口径后
+        # 监控全量 refused；因此必须始终拿「真实可用」的 sessionId 才发 prompt。
+        # 复用链：持久化 id（~/.grape/state/probe-session.json）存在 → session/resume
+        # （hermes 无 session/load，协议矩阵见 docs/issues/hwcloud-runtime-acp-design.md）；
+        # 仅「无 error 且能提取到 id」算复用成功。失败/无 id（hermes 对未知 id 静默
+        # 新建会话且不回 id）→ 回落 session/new 并写回新 id，绝不让陈旧 id 进 prompt
+        # （会把 session not found 的 refusal 误当真故障）。
+        # cwd 固定（B 项）——会话 cwd 稳定，Hermes 侧才可能按 cwd 识别探针会话。
+        _probe_cwd, _probe_cwd_is_temp = _probe_workspace_ensure()
+        _sid = ""
+        _persisted_sid = _probe_session_id_load(agent_cmd)
+        if _persisted_sid:
+            _send({"jsonrpc": "2.0", "id": 2, "method": "session/resume",
+                   "params": {"cwd": _probe_cwd, "sessionId": _persisted_sid,
+                              "mcpServers": []}})
+            _resume_resp = _read_response(
+                2, _probe_step_timeout(_acp_probe_timeout(), _deadline))
+            if _resume_resp and "error" not in _resume_resp:
+                _sid = _probe_extract_session_id(_resume_resp.get("result"))
+            if _sid:
+                _session_step = "session/resume"
+            else:
+                # 静默降级（本模块既有口径）：不阻断探活，只留调试线索
+                _why = "no response" if not _resume_resp else (
+                    _acp_error_detail(_resume_resp) if "error" in _resume_resp
+                    else "response missing sessionId")
+                log.debug(f"hermes probe session/resume unavailable ({_why}); "
+                          f"falling back to session/new")
         if not _sid:
-            latency = round(_time_mod.time() - start, 1)
-            return {"status": "fail", "latency": latency,
-                    "error": "ACP session/new: response missing sessionId", "retryable": False}
+            _send({"jsonrpc": "2.0", "id": 3, "method": "session/new",
+                   "params": {"cwd": _probe_cwd, "mcpServers": []}})
+            _new_resp = _read_response(
+                3, _probe_step_timeout(_acp_probe_timeout(), _deadline))
+            if not _new_resp or "error" in _new_resp:
+                latency = round(_time_mod.time() - start, 1)
+                _err = "no response" if not _new_resp else _acp_error_detail(_new_resp)
+                return {"status": "fail", "latency": latency,
+                        "error": f"ACP session/new: {_err}",
+                        "retryable": not _new_resp}
+            _sid = _probe_extract_session_id(_new_resp.get("result"))
+            if not _sid:
+                # session/new 成功但无 sessionId → 不把空 sessionId 带进 prompt（重蹈 #441 覆辙）
+                latency = round(_time_mod.time() - start, 1)
+                return {"status": "fail", "latency": latency,
+                        "error": "ACP session/new: response missing sessionId",
+                        "retryable": False}
+            # 持久化新 id：下一轮起走 resume（写失败静默降级为每轮新建，不影响本次结果）
+            _probe_session_id_save(agent_cmd, _sid)
 
-        _send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+        # 3. session/prompt "hi" — 端到端验证 provider + 模型推理（真实 sessionId）
+        _send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
                "params": {"sessionId": _sid,
                           "prompt": [{"type": "text", "text": "hi"}]}})
-        _prompt_resp = _read_response(3, _probe_step_timeout(_ACP_PROMPT_TIMEOUT, _deadline))
+        _prompt_resp = _read_response(4, _probe_step_timeout(_ACP_PROMPT_TIMEOUT, _deadline))
         if not _prompt_resp:
             latency = round(_time_mod.time() - start, 1)
             _stderr = _acp_stderr_tail(proc)
@@ -811,9 +1028,9 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
         # （spawn_failed 另有独立计数 probe_spawn_fail_count 兜底，连续超阈值才降级）。
         if _stop == "refusal":
             return {"status": "refused", "latency": latency, "error": "",
-                    "output": "ACP initialize+session/new+prompt refused (stopReason=refusal)"}
+                    "output": f"ACP initialize+{_session_step}+prompt refused (stopReason=refusal)"}
         return {"status": "ok", "latency": latency, "error": "",
-                "output": f"ACP initialize+session/new+prompt ok (stopReason={_stop})"}
+                "output": f"ACP initialize+{_session_step}+prompt ok (stopReason={_stop})"}
 
     except _ProbeIOTimeout as e:
         # Issue #5371：stdin 写入超出 deadline（子进程/孙进程不再消费 stdin）。
@@ -847,11 +1064,14 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             # 必然可达，finally 不再因孙进程持管道句柄而失效。
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
-        # 探针临时 cwd 清理（hwcloud 探针同款；session 随子进程 terminate 终止）
-        try:
-            _shutil.rmtree(_probe_cwd, ignore_errors=True)
-        except Exception:
-            pass
+        # 探针 cwd 清理：只回收回落路径的临时目录（is_temp）。Issue #6187（B）：
+        # 固定目录 ~/.grape/probe-workspace 必须保留——复用会话的 cwd 要稳定，
+        # 且并发探针（worker 周期 + insight 循环）共用同一目录，删了会互相打穿。
+        if _probe_cwd_is_temp and _probe_cwd:
+            try:
+                _shutil.rmtree(_probe_cwd, ignore_errors=True)
+            except Exception as _ce:  # noqa: BLE001 - 清理失败不影响探活结论
+                log.debug(f"probe temp cwd cleanup skipped: {type(_ce).__name__}: {_ce}")
 
 
 

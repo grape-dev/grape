@@ -1413,3 +1413,12 @@ jobs:
         # 探测明细区分 301/403/404 与 connect_error：未登记则注入守护退化在 CI 不红。
         run: |
           python -m pytest -q tests/kernel/test_issue_6700_business_api_guard_semantics.py
+      - name: "Hermes ACP probe session reuse + probe interval single-source (issue #6187, PR #3140)"
+        # PR #3140（QA 复审 F1 / REQ-D15）：A+B+D 的探针会话复用、降级链、固定 cwd
+        # 不被删、状态文件并发写、以及探活间隔三面同源（worker 周期 / server 新鲜窗口 /
+        # insight 循环）此前只在本地跑。lint.yml 是逐套件显式清单，未登记即 CI 零命中：
+        # resume 回落、固定目录误删、env 非法值解析分叉任一回归都会静默。本步骤同时钉住
+        # #700 healthy 抖动的新鲜窗口断言（缺省窗口 1200→3600s）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6187_probe_session_reuse.py \
+                            tests/runtime/test_issue_700_healthy_oscillation.py

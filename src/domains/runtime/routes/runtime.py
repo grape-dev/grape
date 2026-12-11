@@ -35,6 +35,10 @@ from src.domains.runtime.engine import service
 # 本模块不再维护第二份字面量：两份不同步会让新角色被静默过滤/误折叠。
 from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES as AGENT_TAGS, _PRIO_GLOBAL
 from src.domains.runtime.engine.role_caps import _DEFAULT_MAX_CONCURRENT
+# Issue #6187（D）：探活间隔缺省/解析的单源（与 worker 周期探测、insight 循环共用），
+# 新鲜窗口 = 2×本值。两份不同步（600 vs 1800）会让窗口短于探测周期，#700 healthy
+# 抖动复发；复审 F2：解析收敛到 probe_defaults，非法值三面一致回退告警。
+from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
 # Issue #4422（A 档止血）：worker 端点按 task_id 取数的对象级归属校验
 # （凭据 ↔ 任务 runtime/owner 双锚，fail-closed；详见 task_access.py 模块注释）。
 from src.domains.runtime.task_access import (
@@ -137,12 +141,12 @@ def _register_healthy_guard(c, rid: int, reported: bool) -> int:
     """Issue #700：register 降级守卫——已 healthy 且探活新鲜的行不被瞬时探测打回 0。
 
     震荡根因：worker re-register（每 300s）用 ACP 握手探测（15s 总闸）判
-    healthy，Windows 冷启动易超时 → 上报 False；而心跳探活（每 600s）真跑
-    ACP 成功后把 healthy 升回 1。两写入源打架导致 healthy 大部分时间为 0。
+    healthy，Windows 冷启动易超时 → 上报 False；而心跳探活（每 1800s，Issue #6187
+    起）真跑 ACP 成功后把 healthy 升回 1。两写入源打架导致 healthy 大部分时间为 0。
 
     守卫规则（仅作用于 UPDATE 分支的 1→0 方向）：
     - DB 行 healthy=1 且 probe_status='ok' 且 probe_last 距今 ≤ 新鲜窗口
-      （默认 2×RUNTIME_PROBE_INTERVAL=1200s，env RUNTIME_PROBE_INTERVAL 可调）
+      （默认 2×RUNTIME_PROBE_INTERVAL=3600s，env RUNTIME_PROBE_INTERVAL 可调）
       → 保持 1（探活方为更权威的端到端判定，瞬时握手超时不降级）；
     - 探活过期 / probe_status 非 ok / 已不健康 / 上报 True → 不干预
       （真实故障仍由心跳连败路径（probe_fail_count≥2 → 0）正常摘除；
@@ -1126,23 +1130,16 @@ def _require_credential(request: Request) -> int:
 def _resolve_probe_fresh_window() -> int:
     """解析 register healthy-guard 探活新鲜窗口（秒）。
 
-    默认 2×RUNTIME_PROBE_INTERVAL（interval 默认 600s → 窗口 1200s）；
-    RUNTIME_PROBE_FRESH_WINDOW 可显式覆盖。非法值（非整数/非正数/超范围）
-    回退默认并告警，不抛异常——否则守卫会静默失效（#837 Suggested-1，
-    对齐 acp_bootstrap._resolve_acp_check_timeout 模式）。
+    默认 2×RUNTIME_PROBE_INTERVAL（interval 缺省 1800s → 窗口 3600s，缺省值与解析
+    单源在 engine/probe_defaults.py::resolve_probe_interval_seconds，与 worker 周期
+    探测、insight 循环同源——Issue #6187 D 上调间隔后，窗口若仍按 600s 折算（1200s）
+    就会短于探测周期，#700 的 re-register 抖动会复发）；RUNTIME_PROBE_FRESH_WINDOW
+    可显式覆盖。非法值（非整数/非正数/超范围）回退默认并告警，不抛异常——否则守卫
+    会静默失效（#837 Suggested-1，对齐 acp_bootstrap._resolve_acp_check_timeout 模式）。
+    复审 F2：interval 的 env 解析不再在本函数内联，统一走 probe_defaults 单一函数，
+    与 worker/insight 三面同源（非法值一致回退告警而非导入期崩溃）。
     """
-    _interval_raw = (os.environ.get("RUNTIME_PROBE_INTERVAL") or "").strip()
-    _interval = 600
-    if _interval_raw:
-        try:
-            _val = int(_interval_raw)
-        except ValueError:
-            log.warning(f"RUNTIME_PROBE_INTERVAL 非法值 '{_interval_raw}'（非整数），回退默认 600s")
-            _val = 600
-        if _val < 1 or _val > 86400:
-            log.warning(f"RUNTIME_PROBE_INTERVAL 非法值 '{_interval_raw}'（超出 1~86400 范围），回退默认 600s")
-        else:
-            _interval = _val
+    _interval = resolve_probe_interval_seconds()
     _default = 2 * _interval
     _raw = (os.environ.get("RUNTIME_PROBE_FRESH_WINDOW") or "").strip()
     if not _raw:
