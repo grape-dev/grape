@@ -2502,17 +2502,28 @@ function downloadTemplate() {
   fetch('/api/skills/template?token=' + token)
     .then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status)
-      return r.blob()
-    })
-    .then(function (blob) {
-      var url = URL.createObjectURL(blob)
-      var a = document.createElement('a')
-      a.href = url
-      a.download = 'skill-template.zip'
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
+      // OBS 模式回 {"url","expires_in"} 签名地址而非 zip 字节，按 json 取 url 打开；
+      // local 模式回 zip 流，直接存盘。与 downloadZip 同一判定。
+      var ct = r.headers.get('content-type') || ''
+      if (ct.includes('application/json')) {
+        return r.json().then(function (d) {
+          if (d && d.url) {
+            G.window.open(d.url, '_blank')
+            return
+          }
+          throw new Error('no url')
+        })
+      }
+      return r.blob().then(function (blob) {
+        var url = URL.createObjectURL(blob)
+        var a = document.createElement('a')
+        a.href = url
+        a.download = 'skill-template.zip'
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+        URL.revokeObjectURL(url)
+      })
     })
     .catch(function () {
       G.app.showToast(tt2('toast.download_failed'))
