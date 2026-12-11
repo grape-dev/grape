@@ -1269,14 +1269,23 @@ def _workspace_child_ttl_seconds() -> float:
 
 
 def _read_workspace_children(issue_dir: str) -> dict:
-    """读子进程引用：{pgid(str): registered_at(epoch float)}；缺失/损坏 → {}。"""
+    """读子进程引用：{pgid(str): registered_at(epoch float)}；缺失/损坏 → {}。
+
+    单条时间戳不可解析时跳过该条并告警（读层容错），不因一条坏数据丢弃全部。
+    """
     try:
         with open(_workspace_children_path(issue_dir), "r", encoding="utf-8") as f:
             raw = json.load(f)
         pgids = raw.get("pgids") if isinstance(raw, dict) else None
-        return {str(k): float(v) for k, v in (pgids or {}).items()}
     except Exception:
         return {}
+    result: dict[str, float] = {}
+    for k, v in (pgids or {}).items():
+        try:
+            result[str(k)] = float(v)
+        except (TypeError, ValueError):
+            log.warning("workspace child read: unparseable ts %r for pgid %r, skipping", v, k)
+    return result
 
 
 def _write_workspace_children(issue_dir: str, pgids: dict) -> bool:
@@ -1351,16 +1360,16 @@ def register_workspace_child_pgid(issue_dir: str, pgid, task_id: str = "") -> bo
 
 
 def _prune_workspace_children(pgids: dict, now: float | None = None) -> dict:
-    """丢弃已退出或超 TTL 的子进程引用（读取/写入共用，口径单一）。"""
+    """丢弃已退出或超 TTL 的子进程引用（读取/写入共用，口径单一）。
+
+    读层 ``_read_workspace_children`` 已保证条目时间戳可解析；此处不再
+    保留不可解析条目（原 try/except + kept 路径有 ``_ts`` 未绑定崩溃风险）。
+    """
     _now = time.time() if now is None else float(now)
     _ttl = _workspace_child_ttl_seconds()
     kept = {}
     for pgid, ts in (pgids or {}).items():
-        try:
-            _ts = float(ts)
-        except (TypeError, ValueError):
-            log.warning("workspace child prune: unparseable ts %r for pgid %r, keeping entry", ts, pgid)
-            kept[str(pgid)] = float(_now)
+        _ts = float(ts)
         if _now - _ts > _ttl:
             continue
         if _pgid_alive(pgid):

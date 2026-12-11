@@ -119,6 +119,32 @@ class TestChildSurvivalReference:
         finally:
             g.stop()
 
+    def test_unparseable_ts_skipped_at_read_layer(self, tmp_path, caplog):
+        """一条坏时间戳条目→该条跳过+告警+其余正常剪除。"""
+        import json as _json
+        wt = _wt()
+        g = _SleepingGroup()
+        try:
+            # 直接写一个含坏时间戳的 children 文件
+            path = repogit._workspace_children_path(wt)
+            good_ts = time.time()
+            bad_payload = {"pgids": {str(g.pgid): good_ts, "99999": "not-a-number"}}
+            with open(path, "w", encoding="utf-8") as f:
+                _json.dump(bad_payload, f)
+
+            with caplog.at_level("WARNING", logger=repogit.log.name):
+                pgids = repogit._read_workspace_children(wt)
+            # 坏条目被跳过，好条目保留
+            assert str(g.pgid) in pgids
+            assert "99999" not in pgids
+            # 告警已发出
+            assert any("unparseable" in r.message for r in caplog.records)
+
+            # 好条目仍正常参与存活判定
+            assert repogit.workspace_children_live(wt) is True
+        finally:
+            g.stop()
+
 
 class TestCleanupGate:
     def test_sweeper_keeps_workspace_while_child_alive(self):
