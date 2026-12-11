@@ -83,7 +83,13 @@ _CLOUD_SPECS = (
 
 # 族 2：PAT 复合名（平台卡派生——平台清单动态，注册表按"派生规则"登记
 # 而非逐平台枚举。已知平台实锚：gitcode_pat/github_pat/gitee_pat/gitlab_pat）
-_PAT_FIELDS = (("token", True, True),)
+# Issue #6677：到期日只做提示、不做判据（人工/上游给的日期可能不准）；两字段可选，
+# 不填时保存照常成功。expires_source: manual=用户填的，oauth=上游返回的有效期。
+_PAT_FIELDS = (
+    ("token", True, True),
+    ("expires_at", False, False),
+    ("expires_source", False, False),
+)
 
 
 # 扫雷⑦（中危①）：内置平台实锚补 gitlab（configs/platforms/gitlab.json 在册，
