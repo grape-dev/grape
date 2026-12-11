@@ -2040,11 +2040,14 @@ def filter_delivered_findings(findings: list, baseline_branch: str = "",
         return prs_by_repo[repo_key]
 
     kept = []
+    baseline_cache: dict = {}
     for f in findings:
         repo_key = f.get("repo_key") or ""
         issue_id = f.get("issue_id") or ""
-        baseline = resolve_delivery_baseline_branch(
-            repo_key, issue_id, explicit=baseline_branch)
+        if repo_key not in baseline_cache:
+            baseline_cache[repo_key] = resolve_delivery_baseline_branch(
+                repo_key, issue_id, explicit=baseline_branch)
+        baseline = baseline_cache[repo_key]
         if not baseline:
             kept.append(f)
             continue
