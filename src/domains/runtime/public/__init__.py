@@ -8238,42 +8238,6 @@ def serial_pr_block_metrics(scan_limit: int | None = None) -> dict | None:
         serial_pr_release_on_timeout(), waiting_issues=waiting)
 
 
-def serial_pr_creation_allowed(repo_key: str, issue_number: str = "") -> dict:
-    """coding 侧建 PR 放行闸门（Issue #6274 问题 3）。
-
-    默认（超时解除串行关闭）：同仓库存在超过阈值的在途 PR，且不是当前 issue 自己的 PR
-    → 阻塞后序 issue 建 PR（返回 ``allowed=False`` + 阻塞明细，含 issue 号/原因/时长）。
-    开启 ``GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT`` → 恒放行（超时解除串行，后序 issue 可先建 PR）。
-    查询失败 fail-open（``allowed=True`` / ``reason=query_failed``），不误伤建 PR。
-    """
-    from src.domains.runtime.engine.serial_pr_guard import (
-        REASON_PR_PENDING_REVIEW, _normalize_issue)
-    rk = str(repo_key or "").strip()
-    if serial_pr_release_allowed():
-        return {"allowed": True, "reason": "release_on_timeout", "blocked": []}
-    metrics = serial_pr_block_metrics()
-    if metrics is None:
-        return {"allowed": True, "reason": "query_failed", "blocked": []}
-    m = metrics.get(rk) or {}
-    items = m.get("blocked_items") or []
-    cur = _normalize_issue(issue_number)
-    # 只按「前序 PR 待 review 超过阈值」放行判定；`issue_no_pr` 等待态只用于告警，
-    # 不参与建 PR 闸门（否则多个后序 issue 会互相以等待态阻塞成死锁）。
-    blockers = [it for it in items
-                if it.get("reason") == REASON_PR_PENDING_REVIEW
-                and (not cur or _normalize_issue(it.get("issue_id")) != cur)]
-    if blockers:
-        return {
-            "allowed": False,
-            "reason": "serial_pr_blocked",
-            "blocked": blockers,
-            "blocked_count": int(m.get("serial_pr_blocked") or 0),
-            "oldest_pr": m.get("oldest_pr") or 0,
-            "max_age_hours": m.get("max_age_hours") or 0.0,
-        }
-    return {"allowed": True, "reason": "no_block", "blocked": []}
-
-
 def runtime_with_credential(runtime_id) -> tuple | None:
     """引擎行 + 其凭据的 (credential_id, credential_scope, credential_owner_id)。"""
     with _any_cursor() as c:

@@ -98,10 +98,6 @@ def _normalize_issue(value) -> str:
     return digits
 
 
-def serial_pr_creation_allowed(blocked_count: int, release_enabled: bool) -> bool:
-    return bool(release_enabled) or int(blocked_count or 0) <= 0
-
-
 def _empty_repo_metric() -> dict:
     return {
         "serial_pr_blocked": 0,
