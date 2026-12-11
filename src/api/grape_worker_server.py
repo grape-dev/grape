@@ -103,6 +103,13 @@ app.include_router(runs.router)
 # tasks：Agent 自报完成（POST /complete）、通知（POST /notify）、当前任务自省（GET /current）
 app.include_router(tasks.router)
 
+# commit-binding（POST/GET /api/tasks/commit-binding）：此前只注册在 legacy 单进程
+# src/api/main.py，四进程拆分后 worker 未挂 → 端点在生产裸 404，合并契约缺这族、
+# 恒降级（ContractDegradedError）。与 runs（Issue #5182）同族：端点属 runtime 域，
+# worker 是唯一该挂它的活进程，这里补挂。
+from src.domains.runtime.routes import commit_binding as commit_binding_routes
+app.include_router(commit_binding_routes.router)
+
 # chat 执行端点（POST 系：send / send/stream / submit / send/async 等，设计 §5.5）
 server_common.include_selected(app, chat.router, methods={"POST"})
 

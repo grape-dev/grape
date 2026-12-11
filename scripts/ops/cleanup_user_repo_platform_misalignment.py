@@ -29,10 +29,14 @@ from src.kernel.repo_key import parse_repo_key  # noqa: E402
 
 
 def _declared_providers(user_id: str) -> set[str]:
-    """用户「有身份或有 PAT」的平台集合；扫描读不出来时抛错，由调用方跳过整户。"""
-    from src.domains.mgmt.auth.grape_account_db import list_platform_links
-    return {str(i["provider"]) for i in list_platform_links(user_id, strict=True)
-            if i.get("provider")}
+    """用户「有身份或有 PAT」的平台集合（与在线自愈同一实现，strict）。
+
+    扫描读不出来时抛 ``PlatformScanError``，由调用方跳过整户——「未知」不得当
+    「没绑定」删行。在线写路径（``routes/repos.py::_save_member_repos``）消费同一
+    函数，两侧判据不再各写一份。
+    """
+    from src.domains.mgmt.user.repo_platform_binding import declared_platform_providers
+    return set(declared_platform_providers(user_id))
 
 
 def plan(user_filter: str = "") -> tuple[list[dict], list[dict]]:
@@ -50,7 +54,7 @@ def plan(user_filter: str = "") -> tuple[list[dict], list[dict]]:
     for uid, repo_keys in by_user.items():
         try:
             declared = _declared_providers(uid)
-        except Exception as e:  # noqa: BLE001 - 扫描失败=状态未知，整户跳过
+        except Exception as e:  # noqa: BLE001 - 扫描失败=状态未知，整户跳过（PlatformScanError）
             skipped.append({"user_id": uid, "reason": "platform_scan_failed",
                             "error": str(e)[:200], "rows": len(repo_keys)})
             continue

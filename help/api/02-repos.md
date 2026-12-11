@@ -77,6 +77,19 @@
 
 ---
 
+## PUT /api/repos/{owner}/{repo_name}/host-user — 补绑托管人（Issue #6425）
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+
+| Query | `provider` / `repo_key`（可选；同名仓跨平台精确匹配） |
+| Body | `{"host_user_id": "<目标用户 id>"}`（省略 = 当前登录账号） |
+| 出参 | `{repo_key, host_user_id, is_hosted, missing, host_status}` |
+| 返回 | 200；未托管 404 `REPO_NOT_FOUND`；目标账号无该平台凭据 400 `TOKEN_NOT_BOUND`；普通成员指定他人 403 `PERMISSION_DENIED` |
+
+半截托管（webhook 已建、缺推送凭据）的补绑入口：写前用**目标账号身份**校验该平台
+用户凭据可用（PAT 或 OAuth），写后重算完整性状态。普通成员只能绑定自己，管理员可指定他人。
+
+---
+
 ## POST /api/repos/{owner}/{repo}/repair-host — 修复托管
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 

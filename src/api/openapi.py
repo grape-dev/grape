@@ -852,9 +852,22 @@ SIDE_PROCESS_CONTRACT_GROUPS: tuple[tuple[str, str, str], ...] = (
     ("/api/obs", "insight", "src.domains.insight.routes.observability"),
     # runs 只读反查（Issue #5182：仅挂 legacy 时四进程合并契约缺 runs 组、恒降级）
     ("/api/runs", "worker", "src.domains.runtime.routes.runs"),
+)
+
+# 本进程（mgmt）自己挂载、但需要并入契约的路由组：只补 schema，**不**参与
+# 「侧进程挂载面剔除」。把这类组塞进 SIDE_PROCESS_CONTRACT_GROUPS 会把属主写成
+# mgmt，而剔除逻辑按「侧进程真实路由表」比对，mgmt 永远拿不到 → 该前缀静默绕过
+# 挂载面门禁（Issue #5182 A2 的侧进程白名单不变量）。单列一份，语义才干净。
+SELF_PROCESS_CONTRACT_GROUPS: tuple[tuple[str, str], ...] = (
     # DevBox 个人沙箱凭据链（第四卡）：devbox router 只挂 grape_server（mgmt），
-    # 单进程渲染/CLI 契约面缺这组则「端点在跑但命令不存在」——与 runs 同款并入。
-    ("/api/devbox", "mgmt", "src.domains.mgmt.routes.devbox"),
+    # 单进程渲染/CLI 契约面缺这组则「端点在跑但命令不存在」。
+    ("/api/devbox", "src.domains.mgmt.routes.devbox"),
+)
+
+# 合并时消费的完整清单（侧进程组 + 本进程补组）。
+CONTRACT_MERGE_GROUPS: tuple[tuple[str, str, str], ...] = (
+    SIDE_PROCESS_CONTRACT_GROUPS
+    + tuple((_p, "mgmt", _m) for _p, _m in SELF_PROCESS_CONTRACT_GROUPS)
 )
 
 
@@ -918,7 +931,7 @@ def custom_openapi(app, check_baseline: bool = True):
 
     from importlib import import_module
 
-    for _prefix, _role, _module in SIDE_PROCESS_CONTRACT_GROUPS:
+    for _prefix, _role, _module in CONTRACT_MERGE_GROUPS:
         try:
             _merge_router(import_module(_module).router, (_prefix,))
         except Exception:

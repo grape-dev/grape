@@ -273,11 +273,13 @@ def _hosting_implemented_providers() -> frozenset:
 # ?provider=gitee 被静默忽略（前端 Gitee Tab 恒空）。拉取走 token_resolver 端口
 # create_provider(p).fetch_repos_with_role（S62 契约），新增平台零 routes 改动。
 def _repo_listable_providers() -> set:
-    """可列仓平台集合 = 在册平台卡目录。"""
+    """可列仓平台集合 = 在册平台卡目录（读失败按空集，供只读判定使用）。"""
+    from src.domains.mgmt.user.repo_platform_binding import (
+        PlatformScanError, listable_repo_providers,
+    )
     try:
-        from src.domains.runtime.public import list_vcs_platforms
-        return set(list_vcs_platforms())
-    except Exception as e:
+        return set(listable_repo_providers())
+    except PlatformScanError as e:
         log.warning(f"repo platform directory unavailable: {e}")
         return set()
 
@@ -489,14 +491,12 @@ def _merge_member_repos(cached: list[dict], all_repos: list[dict],
 def _declared_platform_providers(user_id) -> set:
     """用户「声明过」的平台集合 = 身份行 ∪ PAT（不要求凭据当前可用）。
 
-    与 ``GET /repos/member`` 的 ``_declared_providers`` 同一来源。写侧自愈只清
-    「既无身份也无 PAT」的平台行——已声明但凭据失效的平台缓存保留，等重授权后
-    读侧按 ``_bound_providers`` 决定是否展示。
+    与 ``GET /repos/member`` 的 ``_declared_providers`` 同一来源，判据实现在
+    ``src.domains.mgmt.user.repo_platform_binding``（在线自愈与离线清理脚本共用）。
+    扫描读不出来时抛 ``PlatformScanError``：调用方必须跳过清理，不得当空集用。
     """
-    from src.domains.mgmt.auth.grape_account_db import list_platform_links
-    _listable = _repo_listable_providers()
-    return {i["provider"] for i in list_platform_links(user_id)
-            if i.get("provider") in _listable}
+    from src.domains.mgmt.user.repo_platform_binding import declared_platform_providers
+    return set(declared_platform_providers(user_id))
 
 
 def _save_member_repos(user: dict, providers: list[str], repos: list[dict],
@@ -509,9 +509,15 @@ def _save_member_repos(user: dict, providers: list[str], repos: list[dict],
     ok_providers = [p for p in providers if p not in failed_providers]
     if not ok_providers:
         return
-    declared = _declared_platform_providers(user["id"])
-    # 声明扫描不可用（身份域读失败/平台目录缺失）时返回空集，此时不得据此清空缓存：
-    # 至少本次刷新成功的平台本身就是有效绑定，空集只代表「读不出来」。
+    from src.domains.mgmt.user.repo_platform_binding import PlatformScanError
+    try:
+        declared = _declared_platform_providers(user["id"])
+    except PlatformScanError as e:
+        # 扫描读不出来 = 绑定状态未知：只做本次成功平台的行替换，不按未知集合清缓存。
+        log.warning(f"member repos: declared platform scan unavailable, skip self-heal "
+                    f"(user={user.get('username')}): {e}")
+        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
+        return
     if not declared:
         user_db.save_user_repos(user["id"], repos, providers=ok_providers)
         return
@@ -2591,29 +2597,35 @@ def _host_http_error_code(detail) -> str:
     return "host_failed"
 
 
-def _apply_credential_gate(_repo_key: str, _payload: dict) -> "dict | None":
-    """Issue #6425：托管写成功出口的完整性门禁决策。
+def _apply_credential_gate(_repo_key: str, _payload: dict, *,
+                           _mark_fn=None, _finalize=None) -> dict:
+    """托管写成功的唯一出口：完整性门禁 + 收尾（标记加入 / 建会话 / 失效缓存）。
 
-    返回 ``None`` = 凭据完整或判定失败（沿用原成功收尾）；否则返回覆盖后的
-    payload（``credential_missing`` + 缺失项），调用方据此写非成功态。
-    webhook 已建但缺推送凭据（仓库级 Token / 托管人都没有）不得显示为已托管。
+    webhook 已建但缺推送凭据（仓库级 Token / 托管人都没有）不得写成功态：改标
+    ``credential_missing`` 并回传缺失项，让前端显示缺凭据与补绑入口。完整性判定
+    失败时按原行为收尾，不阻断已完成的托管写。
     """
+    _gated = None
     try:
         from src.domains.mgmt.user.db import reconcile_credential_host_status as _recon
         _st = _recon(_repo_key)
     except Exception as _ce:  # noqa: BLE001
         log.warning(f"host_repo credential gate failed repo={_repo_key}: {_ce}")
-        return None
+        _st = None
     if _st is not None and not _st.get("complete"):
-        _out = dict(_payload or {})
-        _out.update({
+        _gated = dict(_payload or {})
+        _gated.update({
             "hosted": False,
             "host_status": "credential_missing",
             "missing": _st.get("missing", []),
             "message": "仓库 webhook 已建立，但缺推送凭据：请补绑仓库级 Token 或指定托管人",
         })
-        return _out
-    return None
+    if _gated is not None:
+        # 无 finalize（判定单测/只读调用）返回改判后的 payload；有则走统一收尾出口。
+        return _finalize(_repo_key, _gated) if _finalize else _gated
+    if _mark_fn:
+        _mark_fn("")
+    return _finalize(_repo_key, _payload) if _finalize else None
 
 
 @router.post("/host", operation_id="repos_host", summary="Host repository", description="Registers an existing repository for hosting: creates the webhook and sets up the repo bot.")
@@ -2838,19 +2850,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         _payload["org_attached"] = bool(_org_id)
         return _payload
 
-    def _credential_gate(_repo_key: str, _mark_fn, _payload: dict) -> dict:
-        """托管写成功出口的完整性门禁（Issue #6425）。
-
-        webhook 已建但缺推送凭据（仓库级 Token / 托管人都没有）时不得写成功态：
-        改标 ``credential_missing`` 并回传缺失项，让前端显示「缺推送凭据」与补绑入口。
-        完整性判定失败时按原行为收尾（不阻断已完成的托管写）。
-        """
-        _gated = _apply_credential_gate(_repo_key, _payload)
-        if _gated is not None:
-            return _finalize_host_write(_repo_key, _gated)
-        _mark_fn("")
-        return _finalize_host_write(_repo_key, _payload)
-
     # ===== GitHub 仓库托管 =====
     if _dialect == "github_web":
         repo_key = to_repo_key(body.full_name, provider=provider)
@@ -3059,9 +3058,11 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     if _gh_owner_webhook:
                         # add_managed_repo 对空值是「保留已存值」，清平台令牌列必须显式做
                         _clear_gh_webhook_token(repo_key, provider)
-                    return _credential_gate(
-                        repo_key, _gh_mark,
-                        {"message": "仓库已托管（复用已有 webhook）", "webhook_id": existing_id, **_bot_result})
+                    return _apply_credential_gate(
+                        repo_key,
+                        {"message": "仓库已托管（复用已有 webhook）",
+                         "webhook_id": existing_id, **_bot_result},
+                        _mark_fn=_gh_mark, _finalize=_finalize_host_write)
 
             # Issue #372 §16.3a: 先检查 bot 协作者状态再建 webhook + 写 DB
             _bot_result = {"bot_collaborator_needed": False}
@@ -3100,8 +3101,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             if _gh_owner_webhook:
                 # 同上：清掉平台 webhook 令牌列，验签只走 webhook_secret
                 _clear_gh_webhook_token(repo_key, provider)
-            return _credential_gate(
-                repo_key, _gh_mark, {"message": "仓库托管成功", "webhook_id": hook_id, **_bot_result})
+            return _apply_credential_gate(
+                repo_key, {"message": "仓库托管成功", "webhook_id": hook_id, **_bot_result},
+                _mark_fn=_gh_mark, _finalize=_finalize_host_write)
         except HTTPException as _he:
             # 失败阶段沿用 detail.step（如 owner_token / token_missing），避免所有 HTTP 类
             # 失败都被误标成 precheck_permission，掩盖真实卡点（前端「修复」入口据 stage 引导）。
@@ -3366,9 +3368,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     _mark("webhook_mismatch", "clear_webhook_secret",
                           _host_error_text("webhook_mismatch"))
                     raise _secret_clear_failed_http()
-            return _credential_gate(
-                repo_key, _mark,
-                {"message": "仓库已托管（复用已有 webhook）", "webhook_id": existing_id})
+            return _apply_credential_gate(
+                repo_key, {"message": "仓库已托管（复用已有 webhook）",
+                           "webhook_id": existing_id},
+                _mark_fn=_mark, _finalize=_finalize_host_write)
 
         # 路径 B: webhook_password 用随机密钥；路径 A: 用 bot token
         try:
@@ -3410,8 +3413,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 _mark("webhook_mismatch", "clear_webhook_secret",
                       _host_error_text("webhook_mismatch"))
                 raise _secret_clear_failed_http()
-        return _credential_gate(
-            repo_key, _mark, {"message": "仓库托管成功", "webhook_id": hook_id})
+        return _apply_credential_gate(
+            repo_key, {"message": "仓库托管成功", "webhook_id": hook_id},
+            _mark_fn=_mark, _finalize=_finalize_host_write)
     except HTTPException:
         raise
     except Exception as e:
