@@ -170,12 +170,12 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1,
             "max": max_attempts,
             "runtime_id": rid,
             "engine": canonical_engine_type(engine) or engine,
-            "reason": reason[:240],
+            "reason": reason[:120],
             "note": "backend unavailable and failover attempts exhausted; task will be failed",
         })
         log.warning(
             f"BACKEND_FAILOVER_EXHAUSTED: task_id={task_id} runtime_id={rid} engine={engine} "
-            f"attempts={attempts}/{max_attempts} reason={reason[:240]}")
+            f"attempts={attempts}/{max_attempts} reason={reason[:120]}")
         return "exhausted"
 
     # 未超上限：requeue 回池，由健康同类型实例认领；故障实例已熔断。
@@ -187,7 +187,7 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1,
         "max": max_attempts,
         "runtime_id": rid,
         "engine": canonical_engine_type(engine) or engine,
-        "reason": reason[:240],
+        "reason": reason[:120],
         "note": "requeued to another healthy runtime; failed runtime circuit-opened",
     })
     log.info(
@@ -343,13 +343,13 @@ def _note_provider_empty_exhausted(task_id: str, rid: int, engine: str, text: st
         "error_code": "PROVIDER_EMPTY_RESPONSE_EXHAUSTED",
         "attempts": attempts, "max": max_attempts,
         "runtime_id": rid, "engine": engine, "tool_count": tool_count,
-        "reason": text[:240],
+        "reason": text[:120],
         "note": "provider returned no content; retry budget exhausted; task will be failed",
     })
     log.warning(
         f"PROVIDER_EMPTY_RESPONSE_EXHAUSTED: task_id={task_id} runtime_id={rid} "
         f"engine={engine} attempts={attempts}/{max_attempts} "
-        f"tool_count={tool_count} reason={text[:240]}")
+        f"tool_count={tool_count} reason={text[:120]}")
     return "exhausted"
 
 
@@ -364,7 +364,7 @@ def _requeue_provider_empty(task_id: str, rid: int, engine: str, text: str,
         "attempt": attempts + 1, "max": max_attempts,
         "runtime_id": rid, "engine": engine, "tool_count": tool_count,
         "resume_from_checkpoint": bool(decision["resume_from_checkpoint"]),
-        "reason": text[:240],
+        "reason": text[:120],
         # resume_from_checkpoint 是决策标注（是否按快照续跑），不是「已续跑」回执。
         "note": "provider returned no content; requeued to another healthy runtime; "
                 + ("decision: resume from checkpoint" if decision["resume_from_checkpoint"]

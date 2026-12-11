@@ -1945,9 +1945,11 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
     """Issue #6501：machine-health 条目补引擎侧接活判定（与认领链同尺子）。
 
     只读增补 ``dispatch_blocked`` / ``dispatch_block_reason`` /
-    ``dispatch_block_detail``；读取异常不阻断健康概览，按未阻断降级。
+    ``dispatch_block_detail``；读取异常不阻断健康概览返回本身，但判定字段按
+    fail-closed 写「拒派 + health_unavailable」（与 scenes engine-status 同口径，
+    不与场景页互相矛盾）。
     该端点是前端轮询入口，判定按批取数（一次引擎行 + 一次分组在跑计数 +
-    一次 provider 容量快照——``dispatch_glue`` 注入），再按
+    一次 provider 容量快照——``runtime.public`` 注入），再按
     ``MACHINE_HEALTH_DISPATCH_CACHE_TTL``（秒，默认 5，0 关闭）缓存，
     避免每次轮询都放大成全引擎查询。
     """
@@ -1955,10 +1957,17 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
     try:
         from src.domains.runtime.engine.dispatch_decision import (
             evaluate_engine_dispatch_batch)
-        from src.domains.runtime.routes.dispatch_glue import (
+        from src.domains.runtime.public import (
             machine_health_capacity_reader)
     except Exception as _ie:  # noqa: BLE001
+        # A8-2 同口径：import 失败也 fail-closed（见批量判定 except 注释）
         log.warning(f"machine-health: dispatch decision import failed: {_ie}")
+        for s in rows or []:
+            s.update({
+                "dispatch_blocked": True,
+                "dispatch_block_reason": "health_unavailable",
+                "dispatch_block_detail": {"query_failed": True},
+            })
         return
     _now = _time.monotonic()
     _pending: list[tuple[dict, int]] = []
@@ -1987,7 +1996,16 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             provider_capacity_reader=machine_health_capacity_reader,
             health_rows=_health_rows)
     except Exception as _e:  # noqa: BLE001
+        # A8-2（QA 16:40 Medium）：与 scenes engine-status 同口径 fail-closed——
+        # 批量判定降级不静默缺省（否则徽章按健康分显绿，与场景页「拒派/未知」
+        # 同刻互相矛盾），显式写拒派 + health_unavailable + query_failed 明细。
         log.warning(f"machine-health: dispatch decision batch failed: {_e}")
+        for s, _rid in _pending:
+            s.update({
+                "dispatch_blocked": True,
+                "dispatch_block_reason": "health_unavailable",
+                "dispatch_block_detail": {"query_failed": True},
+            })
         return
     for s, _rid in _pending:
         _dec = _decs.get(_rid) or {}

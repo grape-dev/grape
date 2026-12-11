@@ -792,7 +792,7 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     _dispatch_degraded = False
     try:
         from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
-        from src.domains.runtime.routes.dispatch_glue import (
+        from src.domains.runtime.public import (
             machine_health_capacity_reader)
         _dec = evaluate_engine_dispatch(
             rid, allow_compute=False,

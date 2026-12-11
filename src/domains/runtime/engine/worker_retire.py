@@ -60,6 +60,10 @@ def resolve_unit_name() -> str:
     return _unit_from_cgroup() or _unit_from_credential_uid()
 
 
+#: systemctl disable --now 子进程超时（秒）。
+_SYSTEMCTL_TIMEOUT = float(os.getenv("GRAPE_WORKER_RETIRE_SYSTEMCTL_TIMEOUT", "30"))
+
+
 def retire_unit(reason: str) -> bool:
     unit = resolve_unit_name()
     if not unit:
@@ -70,9 +74,14 @@ def retire_unit(reason: str) -> bool:
         return False
     log.error(f"[retire] retiring: disable+stop {unit} ({reason}) -- this install host is no longer "
               f"in the pool; re-run the bootstrap from the console to re-enable it")
+    # <undecided: 本机 systemctl disable --now 空载往返 <1s，但带 ExecStop 的
+    # 真实单元最坏耗时未实测；占位 30s，可经 GRAPE_WORKER_RETIRE_SYSTEMCTL_TIMEOUT
+    # 覆盖（docs/issue-4347/pending-values.md 登记）。超时上限只须大于该单元
+    # TimeoutStopSec（默认 90s）之说不成立——超时本身即判失败走手动停路径。>
     try:
         proc = subprocess.run(["systemctl", "disable", "--now", unit],
-                              check=False, timeout=30,
+                              check=False,
+                              timeout=_SYSTEMCTL_TIMEOUT,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as e:  # noqa: BLE001 - retiring is best-effort, the exit still happens
         log.error(f"[retire] self-retire failed ({type(e).__name__}: {e}); stop {unit} manually")

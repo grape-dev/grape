@@ -155,7 +155,7 @@ def test_engine_saturated_blocked_with_concurrency_numbers(engines):
 
 def _cap_reader(specs):
     """F1 整改后的容量供给源：API 进程侧注入（engine 模块零 mgmt 读）。"""
-    from src.domains.runtime.routes.dispatch_glue import machine_health_capacity_reader
+    from src.domains.runtime.public import machine_health_capacity_reader
     return machine_health_capacity_reader(specs)
 
 
@@ -209,7 +209,7 @@ def test_engine_dispatch_module_has_no_mgmt_public_reads():
 def test_capacity_reader_batch_maps_per_rid(engines, monkeypatch):
     from src.domains.runtime import public as runtime_public
     from src.domains.mgmt import public as mgmt_public
-    from src.domains.runtime.routes.dispatch_glue import machine_health_capacity_reader
+    from src.domains.runtime.public import machine_health_capacity_reader
 
     monkeypatch.setattr(
         runtime_public, "sandbox_provider_capacity_snapshot",
@@ -352,6 +352,36 @@ def test_health_and_executor_both_fail_reports_health_first(engines):
     assert dec["dispatch_blocked"] is True
     assert dec["dispatch_block_reason"] == "low_score"
     assert dec["dispatch_block_detail"]["health_score"] == 10
+
+
+def test_machine_health_batch_failure_fails_closed(engines, monkeypatch):
+    """A8-2（QA 16:40 Medium）：machine-health 判定降级必须 fail-closed。
+
+    批量判定抛异常（import/查询任一）时不得静默缺省——否则徽章按健康分显
+    绿，与 scenes engine-status 的「拒派/未知」同刻矛盾。降级条目必须显式
+    写 dispatch_blocked=True + health_unavailable + query_failed 明细。
+    """
+    import src.domains.runtime.routes.runtime as rt
+
+    rows = [{"runtime_id": _rid(engines, "-idle"),
+             "health_score": 100, "health_abnormal": False,
+             "total_tasks": 5, "failed_tasks": 0, "failure_rate": 0.0,
+             "consecutive_failures": 0, "last_failure_at": "",
+             "heartbeat_alive": True, "health_reason": ""}]
+    # 让缓存失效（TTL=0），强制走批量判定分支
+    monkeypatch.setattr(rt, "_DISPATCH_BLOCK_CACHE_TTL", 0.0)
+    # 路由内函数级 import——patch 判定源模块，调用时才解析
+    from src.domains.runtime.engine import dispatch_decision as dd
+    monkeypatch.setattr(
+        dd, "evaluate_engine_dispatch_batch",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("probe boom")))
+
+    rt._attach_dispatch_block(rows)
+
+    assert rows[0]["dispatch_blocked"] is True, (
+        "批量判定降级时条目静默缺省——fail-open 徽章会显健康（A8-2）")
+    assert rows[0]["dispatch_block_reason"] == "health_unavailable"
+    assert rows[0]["dispatch_block_detail"] == {"query_failed": True}
 
 
 def test_busy_query_failure_blocks_like_claim(engines, monkeypatch):
