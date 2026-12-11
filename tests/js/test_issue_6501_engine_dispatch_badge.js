@@ -82,7 +82,7 @@ check('中英语言包齐备（原因码文案 + 数值 detail）', () => {
 });
 
 check('i18n cacheVer 棘轮已更新', () => {
-  assert.ok(/__I18N_CACHE_VER__='172'/.test(INDEX));
+  assert.ok(/__I18N_CACHE_VER__='178'/.test(INDEX));
 });
 
 console.log('\n全部通过：' + passed + ' 项检查');
