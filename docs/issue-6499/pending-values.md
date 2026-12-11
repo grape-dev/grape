@@ -7,7 +7,7 @@ B2 数值五源登记：以下常量已在代码就近注释标注五源（Spec 
 
 | 常量 | 默认值 | 单位 | Spec 源 | 实测源 | 推导 | 覆盖 |
 |------|--------|------|---------|--------|------|------|
-| `_BUSINESS_PROBE_DEFAULT_STARTUP_TTL` | 600.0 | seconds | 暂用值声明（任务期复用窗口，需覆盖典型任务生命周期） | `<undecided: 启动采样结果在任务期内的有效时长实测>` | 600s 覆盖多数任务执行窗口（10min），过期重探测代价低 | 无（内进程缓存参数） |
+| `_BUSINESS_PROBE_DEFAULT_STARTUP_TTL` | 600.0 | seconds | 暂用值声明（任务期复用窗口，需覆盖典型任务生命周期） | `<undecided: 启动采样结果在任务期内的有效时长实测>` | 600s 覆盖多数任务执行窗口（10min），过期重探测代价低 | `GRAPE_BUSINESS_API_PROBE_STARTUP_TTL`（env 可覆盖，缺省 600.0s） |
 
 ## repogit.py
 
