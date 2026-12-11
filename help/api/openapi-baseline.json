@@ -41639,8 +41639,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "a50728cb6d",
-  "x-generated-at": "2026-12-11T11:56:39.792102+00:00",
-  "change_reason": "realign contract artifacts after dev sync (#3572)",
-  "updated_at": "2026-12-11T11:56:39.794299+00:00"
+  "x-source-commit": "432b4c902c",
+  "x-generated-at": "2026-12-11T12:22:19.424201+00:00",
+  "change_reason": "sync dev 4da0f7f6 and realign (#3572)",
+  "updated_at": "2026-12-11T12:22:19.426611+00:00"
 }

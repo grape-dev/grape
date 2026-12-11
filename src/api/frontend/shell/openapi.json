@@ -1900,6 +1900,30 @@
               "type": "string",
               "title": "Repo Name"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
           }
         ],
         "requestBody": {
@@ -1908,6 +1932,109 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/BotTokenBindBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo_name}/host-user": {
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Bind repository host user (credential repair)",
+        "description": "Binds a user (default: current account) as the repository host after verifying the account has a usable user credential for the platform. Repairs a credential_missing (half-hosted) repo without re-hosting.",
+        "operationId": "repos_host_user_bind",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/HostUserBindBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
               }
             }
           }
@@ -37241,6 +37368,18 @@
         "title": "HeartbeatBodyV2",
         "description": "v2 心跳 body：v1 字段 + engine_uids 数组（uid 优先解析，失效回退 runtime_ids）。"
       },
+      "HostUserBindBody": {
+        "properties": {
+          "host_user_id": {
+            "type": "string",
+            "title": "Host User Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "HostUserBindBody",
+        "description": "Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"
+      },
       "InstallationStatusBody": {
         "properties": {
           "status": {
@@ -41359,9 +41498,7 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [
-      "/api/repos/{owner}/{repo}/sre-merge-exempt"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -41437,11 +41574,31 @@
         "migration": "jq '.[]' → '.files[]'；总数读 _pagination.changed_files（不可知时为 null，不冒充页内条数）",
         "since": "2.3.1b1",
         "pr": "#3070"
+      },
+      {
+        "operationId": "repos_member",
+        "field": "is_hosted",
+        "was": "webhook 已建即 true（webhook-only 半截态也算已托管）",
+        "now": "推送凭据完整才 true（webhook-only 半截态 => false，并由 host_status/credential_missing 表达）",
+        "reason": "#6425 半截托管需与可用推送凭据区分：界面显示已托管但无补绑入口不可接受",
+        "migration": "依赖 is_hosted 判断能否推送的调用方改看 host_status/credential_missing；只需 webhook 态的场景显式记录 webhook 标志",
+        "since": "2.3.1b1",
+        "pr": "#3572"
+      },
+      {
+        "operationId": "repos_host",
+        "status": "200 语义",
+        "was": "HTTP 200 = 已托管（webhook 建成功即视为成功）",
+        "now": "HTTP 200 也可能 hosted=false + host_status=credential_missing（webhook 建成但缺推送凭据）",
+        "reason": "#6425 半截态需要显式可判定，避免 200 被当作完全成功",
+        "migration": "判断托管成功改看 is_hosted/host_status，不要仅凭 HTTP 200",
+        "since": "2.3.1b1",
+        "pr": "#3572"
       }
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 445,
+  "x-endpoint-count": 446,
   "x-groups": [
     "a2a",
     "agents",
@@ -41482,6 +41639,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "f99885744d",
-  "x-generated-at": "2026-12-11T08:24:55.631389+00:00"
+  "x-source-commit": "432b4c902c",
+  "x-generated-at": "2026-12-11T12:22:08.532692+00:00"
 }

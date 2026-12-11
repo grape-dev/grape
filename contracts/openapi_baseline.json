@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "realign contract artifacts after dev sync (#3572)",
-  "source_commit": "a50728cb6d"
+  "change_reason": "sync dev 4da0f7f6 and realign (#3572)",
+  "source_commit": "432b4c902c"
 }
