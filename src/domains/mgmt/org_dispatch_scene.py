@@ -181,7 +181,8 @@ def scene_catalog(org_id: str, *, repo_key: str = "",
 
 def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
                                 *, user: dict | None = None,
-                                skip_terminal_sre: bool = False) -> dict:
+                                skip_terminal_sre: bool = False,
+                                precheck_cache: dict | None = None) -> dict:
     """解析目标仓库场景。
 
     顺序：显式推荐（须在仓内且可执行）→ 仓库 dev_scene（须可执行）→ 唯一场景
@@ -191,7 +192,7 @@ def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
     requested = str(requested_scene_id or "").strip()
     warnings: list[str] = []
     problems: list[dict] = []
-    precheck_cache: dict[tuple, dict] = {}
+    precheck_cache = precheck_cache if precheck_cache is not None else {}
 
     def _usable(scene_id: str) -> bool:
         nonlocal problems

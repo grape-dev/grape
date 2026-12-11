@@ -47,7 +47,7 @@ class TransferRepoBody(BaseModel):
 def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int = 0) -> None:
     """仓库绑定后触发组织级 AI 分析（后台去抖，不阻断绑定请求）。
 
-    不再按单仓拆任务：10s 去抖窗口把一次批量绑定的多个仓库合并成一次
+    不再按单仓拆任务：短去抖窗口（见 ANALYSIS_LINK_DEBOUNCE_SECONDS）把一次批量绑定合并成一次
     mode=all 分析，AI 一次拿到全部关联仓库，逐个分析并回传。
     """
     # legacy 组织没有组织仓库/场景，先不排队分析；升级后再由用户触发。
@@ -68,7 +68,7 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
         log.warning(f"org repo map capability check failed org={org_id}: {exc}")
         return
 
-    # 立即把 AI 台账写成 queued，再进入 10s 去抖。自动分析不是同步完成，
+    # 立即把 AI 台账写成 queued，再进入短去抖（ANALYSIS_LINK_DEBOUNCE_SECONDS）。自动分析不是同步完成，
     # 前端若在去抖窗口内只看到旧的 ready，会误以为“没在分析”而停止轮询。
     try:
         from src.domains.mgmt.org_repo_map import mark_ai_status
@@ -83,7 +83,7 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
 
             org_analysis.ensure_analysis_automation(org_id, actor_id=actor_id)
             org_analysis.schedule_all_analysis(
-                org_id, trigger="link", delay=10.0,
+                org_id, trigger="link", delay=org_analysis.ANALYSIS_LINK_DEBOUNCE_SECONDS,
                 fallback_repo_key=repo_key, actor_id=actor_id)
         except Exception as exc:  # noqa: BLE001 - best-effort
             from src.kernel.config import log

@@ -52,7 +52,8 @@
     "repo_owner_unknown": "未识别的空间（不可选）",
     "repo_owner_unknown_tag": "类型未识别",
     "repo_owner_none": "该账号当前没有可用建仓空间（平台可能限制个人建仓），请绑定组织或联系管理员",
-    "repo_owner_no_personal": "该账号不支持在个人名下建仓，请选择组织"
+    "repo_owner_no_personal": "该账号不支持在个人名下建仓，请选择组织",
+    "repo_provision_pending": "组织已创建，但仓库仍在创建/托管中；请稍后刷新组织页查看结果"
   },
   "detail": {
     "back": "← 返回组织列表",
@@ -112,11 +113,19 @@
     "upgrade_button": "一键升级",
     "upgrade_running": "升级中…",
     "upgrade_started": "已开始升级，正在补齐组织仓库与场景…",
+    "upgrade_pending": "已开始升级，组织仓库/场景仍在补齐中；请稍后刷新查看结果",
     "upgrade_success": "组织已升级，正在刷新…",
     "upgrade_failed": "升级失败: {msg}",
     "upgrade_admin_hint": "仅组织 owner/admin 可执行一键升级",
     "upgrade_map_hint": "该组织尚未升级，仓库地图分析暂不可用；点击一键升级补齐组织仓库与场景后再分析。",
-    "upgrade_failed_fallback": "升级失败，请稍后重试"
+    "upgrade_failed_fallback": "升级失败，请稍后重试",
+    "provision_failed_title": "组织仓库创建失败",
+    "provision_failed_fallback": "未返回具体原因，可点击重试",
+    "provision_retry": "重试创建组织仓库",
+    "provision_retrying": "正在重试…",
+    "provision_retry_started": "已开始重试，请稍候",
+    "provision_branches_pending": "组织仓库分支仍在创建中，稍后会重试；可在此页稍后刷新",
+    "repo_map_progress": "仓库地图：分析中 {analyzing} · 排队中 {queued}"
   },
   "add_member": {
     "title": "添加成员",

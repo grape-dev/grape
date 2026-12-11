@@ -52,7 +52,8 @@
     "repo_owner_unknown": "Unrecognized namespaces (not selectable)",
     "repo_owner_unknown_tag": "unrecognized type",
     "repo_owner_none": "This account has no usable namespace (the platform may block personal repositories); bind an organization or ask an administrator.",
-    "repo_owner_no_personal": "This account cannot create repositories under itself; choose an organization."
+    "repo_owner_no_personal": "This account cannot create repositories under itself; choose an organization.",
+    "repo_provision_pending": "Organization created, but its repository is still being created/hosted. Refresh the organization page later."
   },
   "detail": {
     "back": "← Back to organizations",
@@ -112,11 +113,19 @@
     "upgrade_button": "One-click upgrade",
     "upgrade_running": "Upgrading…",
     "upgrade_started": "Upgrade started; provisioning the organization repository and scene…",
+    "upgrade_pending": "Upgrade started; provisioning is still in progress. Refresh later to check the result.",
     "upgrade_success": "Organization upgraded; refreshing…",
     "upgrade_failed": "Upgrade failed: {msg}",
     "upgrade_admin_hint": "Only organization owners/admins can upgrade",
     "upgrade_map_hint": "This organization has not been upgraded yet, so repository-map analysis is unavailable. Use one-click upgrade first.",
-    "upgrade_failed_fallback": "Upgrade failed. Please retry."
+    "upgrade_failed_fallback": "Upgrade failed. Please retry.",
+    "provision_failed_title": "Organization repository provisioning failed",
+    "provision_failed_fallback": "No detailed reason returned. You can retry.",
+    "provision_retry": "Retry repository provisioning",
+    "provision_retrying": "Retrying…",
+    "provision_retry_started": "Retry started, please wait",
+    "provision_branches_pending": "Organization repository branches are still being created; retry will run automatically. Refresh this page later.",
+    "repo_map_progress": "Repository map: analyzing {analyzing} · queued {queued}"
   },
   "add_member": {
     "title": "Add Member",

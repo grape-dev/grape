@@ -35747,6 +35747,11 @@
             "type": "string",
             "title": "Done When",
             "default": "issue_done"
+          },
+          "join_policy": {
+            "type": "string",
+            "title": "Join Policy",
+            "default": "qa_all_success"
           }
         },
         "type": "object",
@@ -41634,6 +41639,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "278ce4850e",
-  "x-generated-at": "2026-12-11T09:58:27.218961+00:00"
+  "x-source-commit": "a192bab75a",
+  "x-generated-at": "2026-12-11T08:24:55.631389+00:00"
 }

@@ -3597,6 +3597,8 @@ class TaskCreateBody(BaseModel):
     org_context_snapshot_id: str = ""
     # 组织下派策略：末尾 SRE/部署节点默认跳过（部署统一由组织级负责）
     skip_terminal_sre: bool = False
+    # 仅在建单预检阶段容忍末尾 SRE 的问题，不写执行跳过标记（SRE 仍会执行）
+    precheck_skip_terminal_sre: bool = False
 
     # Issue #3621：可选开关（默认 true 零破坏）。false = 只建单 + 同步平台 Issue，
     # 跳过流水线启动（stage=created 挂单，后续经 trigger_pending_issue_pipeline 首次触发入链）
@@ -6230,13 +6232,16 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                 _scene_for_precheck = ""
         # 内部字段只允许组织下派内部身份使用；外部用户即使传了也不能绕过 SRE 预检查。
         _skip_terminal_sre = bool(body.skip_terminal_sre) and is_internal(user)
+        _precheck_skip_sre = bool(
+            getattr(body, "precheck_skip_terminal_sre", False)) and is_internal(user)
         if _scene_for_precheck:
             from src.domains.runtime.scene_precheck import precheck_scene, summarize_problems
             # 显式选择的场景严格拦单；以下回落的只告警不拦——用户没有修复入口
             # （3576aaa 语义；此段曾在 to_thread 改造时被误删，QA A14 判 BLOCKED）
             _precheck = precheck_scene(_scene_for_precheck, repo_key, user,
                                        explicit=_scene_is_explicit,
-                                       skip_terminal_sre=_skip_terminal_sre)
+                                       skip_terminal_sre=(
+                                           _skip_terminal_sre or _precheck_skip_sre))
             if not _precheck.get("ok"):
                 _pc_problems = _precheck.get("problems") or []
                 _pc_summary = summarize_problems(_pc_problems)

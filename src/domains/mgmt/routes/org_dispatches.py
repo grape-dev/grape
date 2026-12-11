@@ -37,6 +37,8 @@ class CreateDispatchBody(BaseModel):
     scene_reasons: dict[str, str] = Field(default_factory=dict)
     # Issue #2251：完成判定口径 issue_done（默认）/ pr_merged / task_terminal
     done_when: str = "issue_done"
+    # LoopForge 式 join：qa_all_success（默认）/ all_success / none_failed_min_one_success / all_terminal
+    join_policy: str = "qa_all_success"
 
 
 @router.post("/{org_id}/dispatches", operation_id="org_dispatches_create",
@@ -57,6 +59,7 @@ async def create(org_id: str, body: CreateDispatchBody,
         scene_reasons=dict(body.scene_reasons or {}),
         user=user,
         done_when=body.done_when or "issue_done",
+        join_policy=body.join_policy or "qa_all_success",
     )
     return JSONResponse(status_code=status, content=payload)
 
