@@ -139,14 +139,16 @@ def test_locale_change_bumps_index_cachever():
                 h.update(_git("show", f"{commit}:{name}"))
         return h.hexdigest()[:16]
 
-    def _ver_at(commit: str) -> str:
-        """四页 cacheVer 的逐页最小值——任何一页没抬档都会被 parent 对比抓住。
+    def _ver_at(commit: str) -> dict:
+        """四页 cacheVer 的逐页 rank——任何一页没抬档都会被 parent 对比抓住。
 
         QA 架构守护补充观察 2：此前仅 index.html 参与 parent-bump 对比，
-        admin/register/forgot 只比对固定下界；现在四页同尺子（取各页
-        version_rank 的 min，语言包变化时任一页未抬即红）。
+        admin/register/forgot 只比对固定下界。第二轮整改曾用「四页取 min」，
+        但 version_rank 元组比较下日期形态 (0,…) 恒小于纯数字 (1,…)，
+        min 恒等于 admin 的 rank，三页纯数字页从未被比较（QA 16:31
+        Informational 指出）——现改为逐页 dict，断言逐页比较。
         """
-        ranks = []
+        ranks = {}
         for page, pattern in PAGE_PATTERN.items():
             try:
                 html = _git("show", f"{commit}:src/api/frontend/shell/{page}").decode("utf-8")
@@ -154,11 +156,15 @@ def test_locale_change_bumps_index_cachever():
                 continue  # 该提交无此页（历史新增页面），跳过
             m = re.search(pattern, html)
             if m:
-                ranks.append(version_rank(m.group(1)))
+                ranks[page] = version_rank(m.group(1))
         assert ranks, f"commit {commit[:9]}: 四页均未读到 cacheVer"
-        return min(ranks)  # 以“最保守页”作为该提交的 i18n 缓存版本
+        return ranks
 
     v_head = _ver_at(head)
+    # QA 16:31 Informational 修复的自证：构造「仅 admin 抬档、index 不动」
+    # 的伪场景必须能被逐页断言抓住（min 实现下会误绿）。
+    assert isinstance(v_head, dict) and len(v_head) == len(PAGE_PATTERN), (
+        f"逐页 rank 必须覆盖全部四页，实得 {sorted(v_head)}")
     # QA round-6 整改条件②：自证断言——_fp_at(head) 必须非空（zh/en 至少各 1 个 json），
     # 否则 fail 而非静默 continue，杜绝「空树哈希恒等」让守卫变成空转
     head_files = []
@@ -174,10 +180,13 @@ def test_locale_change_bumps_index_cachever():
         if _fp_at(parent) == fp_head:
             continue  # 该 parent 侧语言包没变，无需抬档
         v_parent = _ver_at(parent)
-        assert version_rank(v_head) > version_rank(v_parent), (
-            f"语言包内容相对 {parent[:9]} 发生变化但 index.html 的 i18n cacheVer 未抬升"
-            f"（parent={v_parent} -> head={v_head}）——浏览器会继续吃旧缓存，"
-            "新增 key 取不到（QA D1 盲区，merge 场景对两侧 parent 均需抬档）")
+        lagged = [page for page, rank in v_head.items()
+                  if page in v_parent and rank <= v_parent[page]]
+        assert not lagged, (
+            f"语言包内容相对 {parent[:9]} 发生变化但 {', '.join(lagged)} 的 i18n "
+            f"cacheVer 未抬升（逐页 parent rank={ {p: v_parent[p] for p in lagged} } -> "
+            f"head rank={ {p: v_head[p] for p in lagged} }）——浏览器会继续吃旧缓存，"
+            "新增 key 取不到（QA D1 盲区，逐页四页均需抬档）")
 
 
 def test_page_cache_ver_is_current_and_monotonic():
