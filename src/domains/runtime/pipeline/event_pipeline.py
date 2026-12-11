@@ -3022,7 +3022,7 @@ def _resolve_task_python() -> str:
 def _inject_task_python_env(env_extra: dict, agent_type: str = "") -> None:
     """向 qa 任务 env 注入 GRAPE_PYTHON（Issue #5317，不覆盖显式值）。
 
-    仅 qa 任务需要按模板复跑门禁，避免影响其它 agent 的 env 契约；调用方已注入
+    仅 qa 任务需要解释器口径（静态取证脚本 / CI 复算用），避免影响其它 agent 的 env 契约；调用方已注入
     GRAPE_PYTHON（场景 custom_fields / 事件 _env_extra）时保持原值。
     """
     if str(agent_type or "").strip().lower() != "qa":

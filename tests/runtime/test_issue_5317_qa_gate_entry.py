@@ -1,7 +1,7 @@
 """Issue #5317：QA 任务模板门禁入口/解释器口径对齐。
 
 覆盖：
-- prompt 模板不再引用不存在的 `scripts/run-checks.sh`，统一为 `scripts/check-all.sh`；
+- prompt 不再下发任何仓库门禁命令（门禁结论由 CI 承担）；
 - 入口缺失 / 解释器不可用必须给可区分的显式环境报错，不误判为代码回归；
 - 派发 qa 任务注入 `GRAPE_PYTHON`（默认 `/opt/grape/.venv/bin/python`，可被环境覆盖）；
 - `scripts/check-all.sh` 解释器候选补入部署 venv。

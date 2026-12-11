@@ -162,15 +162,12 @@ jobs:
         # fallback for legacy rows.
         run: |
           python -m pytest -q tests/runtime/test_issue_4486_scene_owner_uid.py
-      - name: "QA gate script resolution regression (issue #5276)"
-        # QA 复审 Required：本单新增的 `test_issue_5276_qa_gate_script.py` 与承载
-        # `resolve_qa_gate_script()` 的 `test_prompt_builder.py` 此前只在本地跑过，
-        # 本 job 逐文件列举 pytest step、无全量兜底，CI 里 0 命中 → PR 声明的
-        # 「按仓库实际脚本清单解析 check-all / run-checks / 双缺失回退」与 prompt
-        # 锚点产出无法在 PR 上复算，退回写死 `scripts/run-checks.sh` 也不会变红。
+      - name: "QA review prompt regression (issue #5321)"
+        # QA 审查 prompt 不再携带门禁段（门禁由 CI/场景承担）。本步锁定
+        # 「prompt 里没有门禁命令 / 复跑要求 / gate 记录格式」并复跑 prompt 构建套件，
         # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
-          python -m pytest -q tests/kernel/test_issue_5276_qa_gate_script.py \
+          python -m pytest -q tests/kernel/test_issue_5321_prompt_gate_fallback.py \
                             tests/kernel/test_prompt_builder.py
       - name: Repo identity single-source regression (issue #4087)
         # PR #2186 复审 Optional：新回归文件未挂 CI，合入后「身份单点解析 + 出站硬校验 +

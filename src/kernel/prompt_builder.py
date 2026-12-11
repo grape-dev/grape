@@ -9,7 +9,6 @@ from src.kernel.ports import engines as _engines
 from src.kernel.ports import tokens as _tokens
 from src.kernel.ports import vcs_cards as _vcs_cards
 from src.kernel.ports import plugins as _plugins
-from src.kernel.ports import pipeline as _pipeline
 from src.kernel.ports import repos as _repos
 
 # 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
@@ -413,7 +412,7 @@ def _scene_advanced_options(repo_key: str, issue_id: str = "") -> tuple[dict, st
 
     webhook / repogit / prompt_builder 共用 session_store 的 resolve_scene_id +
     get_scene_advanced_options；此前 prompt_builder 内两处重复做 scene_id 解析与
-    options 读取，场景层门禁映射与自定义字段读取口径因此分叉。查询失败返回空。
+    options 读取，自定义字段口径因此分叉。查询失败返回空。
     """
     if not repo_key:
         return {}, ""

@@ -14,7 +14,7 @@
 
 - **不得**因「工作区没有代码」直接判通过或跳过：判定门命中 `absent` 必须走路径 A 或路径 B，并落下上表三态之一。
 - **缺证据时「合并检查」只能写 `⚠️ 未确认`，禁止写 ✅。**
-- **仓库门禁（`make test`、`npm test`、`mvn test` 等）不由本技能复跑**：审查是静态判定，全量门禁在任务命令窗口内跑不完，超时被杀会把「没跑完」写成「失败」。门禁结论只取 CI 检查（`grape git-repo pulls checks`），取不到即 `unobserved(ci-unavailable)`，不得自起测试/构建。
+- **仓库门禁（`make test`、`npm test`、`mvn test` 等）不由本技能复跑**：审查是静态判定，全量门禁在任务命令窗口内跑不完，超时被杀会把「没跑完」写成「失败」。门禁结论只取 CI 检查（`grape git-repo checks list --owner … --repo … --ref <head sha>`），取不到即 `unobserved(ci-unavailable)`，不得自起测试/构建。
 
 ## 1. 判定门（唯一允许的工作区检查）
 
@@ -67,7 +67,7 @@ git -C "$TREE" rev-parse HEAD          # 必须 == $HEAD_SHA，否则按物化�
 
 - 可做：diff 逐行核对、上下文代码阅读、调用链静态追踪、配置/测试声明检查、依赖与脚本静态阅读、Markdown 行号引用与锚点/链接可达性核对（核对工具未安装即标「未观察（unobserved）」，不作阻塞项）。
 - **禁止**跑构建/测试（`make` / `npm` / `mvn` / `pytest` 一律不跑）：缺文件、缺依赖会产出假失败，全量套件还会吃满命令窗口。
-- 需要门禁结论时走 CI：`grape git-repo pulls checks --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out`；无检查记录写 `unobserved(ci-unavailable)`，不得据 PR 自述判绿。
+- 需要门禁结论时走 CI：`grape git-repo checks list --owner "$REPO_OWNER" --repo "$REPO_NAME" --ref "$HEAD_SHA" --json-out`（0.3.4 无 `pulls checks` 子命令）；`total_count=0` 或无记录写 `unobserved(ci-unavailable)`，不得据 PR 自述判绿。
 
 ## 3. 路径 B：仅静态物化（禁止跑构建）
 
