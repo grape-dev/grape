@@ -35,6 +35,8 @@ TOKEN_B = "tok_issue3504_b"
 RESPONSE_FIELDS = {
     "provider", "username", "username_source", "password", "clone_url",
     "expires_in", "has_bot_token", "bot_token_status", "criteria_repo",
+    # Issue #4430：默认直取模式如实标注代理券/TTL 语义字段
+    "auth_mode", "one_shot", "ttl_enforced",
 }
 
 

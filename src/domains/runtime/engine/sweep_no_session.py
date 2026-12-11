@@ -1,12 +1,3 @@
-"""「认领了但引擎会话从未建立」任务的独立兜底回收。
-
-背景（2026-11-15，#87/#88 等 5 个 issue 永久「处理中」）：
-- agent 认领任务后，引擎进程没起来（runtime_session_id 恒空、task_messages 恒 0）；
-- 这类任务原本只由 agent 主动调 /recover-orphans 时才被处理，
-  一旦 agent 自身卡住或不再调用，任务就永远停在 running、事件永远 running；
-- 判死条件与 recover-orphans 保持一致（无会话 + 超阈值 + 最近无消息），
-  避免误杀「静默型长任务」。
-"""
 from __future__ import annotations
 
 import logging
@@ -19,7 +10,6 @@ log = logging.getLogger(__name__)
 
 # 与 routes/runtime.py 的 CLAIM_NO_SESSION_FAIL_SECONDS 保持同一口径
 NO_SESSION_FAIL_SECONDS = int(os.environ.get("CLAIM_NO_SESSION_FAIL_SECONDS", "90"))
-# 近期有消息说明引擎确实活着，不动它
 RECENT_MESSAGE_ACTIVE_SECONDS = int(os.environ.get("RUNTIME_RECENT_MESSAGE_ACTIVE_SECONDS", "180"))
 # Issue #3353：认领后从未建会话，通常是「认领方被重启/杀掉」而非任务本身失败。
 # 直接判死会让流水线永久停在当前节点（只能外部逐跳重派）；这里先原地回队重派，
@@ -31,17 +21,6 @@ FAIL_TXT = ("claimed but the engine session never started "
 
 
 def sweep_claim_without_session_once() -> int:
-    """回收「认领超过阈值仍无引擎会话」的 running 任务：先回队重派，超限再判死。
-
-    Issue #3353：认领后从未建会话的成因是「认领方没起来」（worker 重启/OOM/机器漂移），
-    不是任务内容失败。直接落终态会让流水线永久停在该节点（a2a 对同节点终态任务不会重建
-    task，只能外部逐跳重派）。因此 attempts < MAX_NO_SESSION_RETRIES 时把任务原地回队
-    （status=queued、started_at=NULL、attempts+1、事件回 pending、归还 busy_slot），
-    超过次数才按原逻辑判 failed 并级联事件。
-
-    返回收敛（判死）的任务数；回队重派数在日志里给出。幂等：已终态/已被其它路径处理的
-    行不会被重复处理。
-    """
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(seconds=NO_SESSION_FAIL_SECONDS)).isoformat()
     msg_cutoff = (now - timedelta(seconds=RECENT_MESSAGE_ACTIVE_SECONDS)).isoformat()

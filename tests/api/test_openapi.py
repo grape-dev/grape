@@ -104,6 +104,7 @@ EXPECTED_PUBLIC = {
     "external_api_audit_query": ("get", "/admin/sandbox/external-api-audit/{task_id}"),
     "runtime_cloud_sandbox_kill": ("delete", "/api/runtime/cloud-sandboxes/{sandbox_id}"),
     "runtime_cloud_sandboxes": ("get", "/api/runtime/cloud-sandboxes"),
+    "runtime_sandbox_lifecycle_events": ("get", "/api/runtime/sandbox-lifecycle-events"),
     "runtime_sandbox_engines": ("get", "/api/runtime/admin/sandbox/engines"),
     "sandbox_alerts_query": ("get", "/admin/sandbox/audit/{task_id}/alerts"),
     "sandbox_audit_query": ("get", "/admin/sandbox/audit/{task_id}"),
@@ -616,6 +617,11 @@ EXPECTED_PUBLIC = {
     "track_collect": ("post", "/api/track/collect"),
     "track_device_token": ("post", "/api/track/device-token"),
     "version_gate_get": ("get", "/api/version-gate"),
+    # —— 基线自带登记缺口（dev 即红）：DevBox 凭据三条与 #5237 凭据多仓绑定 ——
+    "devbox_credentials_status": ("get", "/api/devbox/credentials/status"),
+    "devbox_credentials_install_status": ("get", "/api/devbox/credentials/install-status"),
+    "devbox_credentials_auto_create": ("post", "/api/devbox/credentials"),
+    "settings_runtime_credential_repo_bindings": ("put", "/api/settings/runtime-credentials/{cid}/repos"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

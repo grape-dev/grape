@@ -1,22 +1,3 @@
-"""Slack CardRenderer：Card IR → Block Kit（Issue #1309 §4.4）。
-
-渲染契约（`channel/renderers/__init__.py` RenderedCard）：
-  payload = `{"blocks": [...]}`，degraded 收集降级原因（由 egress 计 metrics）。
-
-映射（业务层零改动）：
-  - `title`    → `header` block；
-  - `text`     → `section`（>3000 字符按段切分）；
-  - `fields`   → `section.fields`（每段 ≤10 个字段）；
-  - `divider`  → `divider`；
-  - `select` / `row_block` / `button` / `card.actions` → `actions.elements[].button`
-    （`action_id=action.id`，`value=json(action_payload(action))`）。
-
-上限（Slack 硬约束）：
-  - 单条 ≤50 blocks；超出部分汇总为一条文本 section（计 `card_text_fallback`），
-    内容不静默丢弃；
-  - 按钮总计 ≤25 个；超出按钮降级为「回复 `/cmd`」文本行（计 `card_action_unsupported`），
-    绝不发出会被 Slack 拒收的 payload，也不静默丢动作。
-"""
 from __future__ import annotations
 
 from ..card import Action, Card, render_text
@@ -42,7 +23,6 @@ _OVERFLOW_TRUNCATED_HINT = "\n…（内容过长，其余已截断）"
 
 
 def _block_text(block: dict) -> str:
-    """提取 block 的可读文本（用于 50 blocks 溢出时的内容汇总）。"""
     kind = block.get("type")
     if kind == "header":
         return str((block.get("text") or {}).get("text") or "")
@@ -61,7 +41,6 @@ def _block_text(block: dict) -> str:
 
 
 class SlackCardRenderer(CardRenderer):
-    """Card IR → Slack Block Kit 载荷。"""
 
     def render(self, card: Card) -> RenderedCard:
         degraded: list[str] = []
@@ -124,7 +103,6 @@ class SlackCardRenderer(CardRenderer):
                 pending.append(block.action)
 
         pending.extend(card.actions)
-        # 底部按钮区在页脚之前（页脚是 context）
         flush_actions()
 
         if hints:

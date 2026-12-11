@@ -48,7 +48,7 @@ def _audit_im(user: dict, request: Request | None, action: str, *,
                              user_id=int(user.get("id") or 0),
                              operator_id=int(user.get("id") or 0),
                              ip=ip, detail=detail)
-    except Exception as e:      # 审计失败不得阻断业务
+    except Exception as e:
         log.warning(f"IM audit log failed (action={action}): {e}")
 
 
@@ -144,8 +144,8 @@ def im_engine_status(user: dict = Depends(get_current_user_or_api_key)):
     mgmt = _mgmt_public()
     counts = {str(r[0]): int(r[1]) for r in mgmt.installation_status_counts_any()}
     return {
-        "mode": mode,                                   # on | off（data/im_engine_mode 优先）
-        "active_engine": "new" if eng is not None else "idle",  # 旧 legacy 链路已下线
+        "mode": mode,
+        "active_engine": "new" if eng is not None else "idle",
         "instance_id": health.get("instance_id", ""),
         "running": bool(health.get("running")),
         "channels": int(health.get("channels", 0) or 0),
@@ -258,7 +258,6 @@ def im_set_installation_status(installation_id: str, body: InstallationStatusBod
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作其他用户的安装"})
     if scope == "repo":
         check_repo_access(user, repo_key)
-    # 单语句写由归属域原语自行提交（自有 DSN autocommit / 单库 db_lock+commit）
     mgmt.installation_set_status_any(new_status, installation_id)
     log.info(f"IM engine: installation {installation_id} status -> {new_status} (by user={user.get('id')})")
     _audit_im(user, request, f"installation_{new_status}",
@@ -266,14 +265,12 @@ def im_set_installation_status(installation_id: str, body: InstallationStatusBod
     return {"installation_id": installation_id, "status": new_status}
 
 
-# 旧 IM（legacy BotManager）已下线（A2 M2）：不再提供 on/off 双链路切换。
 # 引擎总开关仍可用文件/env（data/im_engine_mode / GRAPE_IM_ENGINE）→ 5s watcher 生效。
 
-# ---------------------------------------------------------------- 钉钉互动卡片（批 5 · A2）
 
 class DingtalkCardSetupBody(BaseModel):
     installation_id: str
-    template_id: str = ""       # 空 = 关闭互动卡片（回落文字卡 + 回数字）
+    template_id: str = ""
 
 
 def _load_dingtalk_install(installation_id: str, user: dict) -> dict:
@@ -362,7 +359,6 @@ async def im_dingtalk_card_setup_save(
 
     from src.domains.runtime.im.engine.supervisor import fingerprint
     from src.domains.runtime.im.adapters.dingtalk.cards import set_card_mode_file
-    # config 与指纹同一语句写（指纹必须跟着配置变），提交由归属域原语负责
     mgmt.installation_set_config_and_fingerprint_any(
         json.dumps(cfg, ensure_ascii=False), fingerprint(cfg), body.installation_id)
     # 全局开关：还有别的安装启用着就不能关（订阅 topic 是进程级/渠道级）

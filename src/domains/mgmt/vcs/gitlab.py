@@ -21,6 +21,13 @@ class GitLabProvider(GenericVcsProvider):
 
     _GL_MAINTAINER = 40  # GitLab access_level：Developer=30 / Maintainer=40
 
+    supports_fetch_archive = False
+    supports_permission_probe = False
+
+    def fetch_archive(self, owner, repo, branch="", token=""):
+        return {"ok": False, "unsupported": True,
+                "error": "该平台暂不支持来源归档读取: gitlab"}
+
     def __init__(self, card=None):
         # Issue #3580：一实例一卡——允许传入任意 GitLab 实例卡（如 gitlab-corp）；
         # 缺省仍取内置 gitlab 卡（存量行为不变，缺卡仍 fail-closed）。

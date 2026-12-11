@@ -479,12 +479,25 @@ Issue 对象字段：
 > **400 `{"detail":{"code":400,"message":"invalid issue_id"}}`**（平台统一信封，见本文件「错误返回」与 `README.md`
 > 「错误响应统一格式」）；空 id 拼出的 `/api/issues//pending-review` 同口径，不再落 method-mismatch 兜底 405
 > （历史症状：`HTTP 405: request failed` 且无 detail，调用方无法自诊断）。
+>
+> **PR 维度三形态（Issue #3593，仅对 PR 订阅任务 + 同一 PR 放行）**：
+> - **PR 票据 id**：`pr_<PR号>_<场景id>`（或 URL 编码的 `#pr_...`），省略场景时取该 PR 最新订阅票据；API/非 CLI 可直接用。
+> - **纯数字 PR 号**：CLI（grape 0.3.4 只收纯数字）用 `--issue_id $PR_NUMBER`，服务端按会话任务归属解析，
+>   回执 `resolved_as=pr_number`，审核点同样落在 PR 订阅票据卡片上（`pending_review` / `review_status`）。
+> - **显式 `body.pr_number`**（API-only）：非 CLI 调用可显式声明 PR 维度，须与路径数字一致，否则 400；
+>   `body.scene_id`（API-only）用于多场景订阅同一 PR 时消歧。
+> - 派发侧为 PR 订阅任务注入 `GRAPE_PR_TICKET_ID=pr_<PR号>_<场景id>`（非 CLI 可替代 `GRAPE_ISSUE_ID`），
+>   不注入 `ISSUE_NUMBER`/`GRAPE_ISSUE_ID`。跨 PR 或真实 Issue 任务使用 PR 维度 → **403**。
+> - **无法承载（票据不存在 / 场景不符）→ 404 降级体**：`detail{reason,pr_ticket_ids,fallback}` 并给出官方
+>   降级路径——在 PR 评论中记录待人工判断项，并把 PR 链接写入 `references` 字段（与 #10730 降级分支一致）。
+>
 > **仅 POST**：上面的收敛只作用于本端点（`POST`）；`GET/PUT/DELETE` 对空路径段的行为保持不变，
 > 不会返回 `invalid issue_id`。
 > 新版 grape CLI 对非数字且非合法伪 id 的 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
 > worker 启动会核对 CLI 版本，版本线陈旧时提示升级（不阻断启动）。
 > **无法唯一映射时的替代入口（Issue #6197）**：伪 id 对应的 PR 在本仓库无订阅事件时，服务端返回
-> 404 结构化错误 `{"detail":{"code":404,"reason":"pr_subscription_not_found","message":"...","hint":"..."}}`，
+> 404 降级体 `{"detail":{"code":404,"reason":"pr_ticket_not_found","message":"...","pr_ticket_ids":[],"fallback":{...},"hint":"..."}}`
+> （Issue #6197 存在性判定在前、Issue #3593 降级契约；`hint` 含 `pr_subscription_not_found` 语义与替代入口），
 > `hint` 明确指出改用 PR 评论承载审核结论（`grape git-repo pulls comments create --number <pr_num>`）。
 > 调用方按 `hint` 处置，不要把该 404 当作「无说明报错」重试。
 
@@ -492,8 +505,8 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT → 403） |
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
-| Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)"}` |
-| 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "changed": true, "idempotent": false}` |
+| Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)", "scene_id": "...(API-only 可选)", "pr_number": 0(API-only 可选)}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "review_status": "pending_review", "changed": true, "idempotent": false}`（PR 维度另带 `ticket_id`/`pr_number`/`scene_id`/`resolved_as`） |
 | 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 非会话 / 仓库作用域不匹配 / 非 devops agent；404 |
 
 > 鉴权：`agent_type∈{vod,issue,coding,qa,sre}` 且 `issue.repo_key == token.repo_key`。效果：
@@ -1092,12 +1105,25 @@ Issue 对象字段：
 > **400 `{"detail":{"code":400,"message":"invalid issue_id"}}`**（平台统一信封，见本文件「错误返回」与 `README.md`
 > 「错误响应统一格式」）；空 id 拼出的 `/api/issues//pending-review` 同口径，不再落 method-mismatch 兜底 405
 > （历史症状：`HTTP 405: request failed` 且无 detail，调用方无法自诊断）。
+>
+> **PR 维度三形态（Issue #3593，仅对 PR 订阅任务 + 同一 PR 放行）**：
+> - **PR 票据 id**：`pr_<PR号>_<场景id>`（或 URL 编码的 `#pr_...`），省略场景时取该 PR 最新订阅票据；API/非 CLI 可直接用。
+> - **纯数字 PR 号**：CLI（grape 0.3.4 只收纯数字）用 `--issue_id $PR_NUMBER`，服务端按会话任务归属解析，
+>   回执 `resolved_as=pr_number`，审核点同样落在 PR 订阅票据卡片上（`pending_review` / `review_status`）。
+> - **显式 `body.pr_number`**（API-only）：非 CLI 调用可显式声明 PR 维度，须与路径数字一致，否则 400；
+>   `body.scene_id`（API-only）用于多场景订阅同一 PR 时消歧。
+> - 派发侧为 PR 订阅任务注入 `GRAPE_PR_TICKET_ID=pr_<PR号>_<场景id>`（非 CLI 可替代 `GRAPE_ISSUE_ID`），
+>   不注入 `ISSUE_NUMBER`/`GRAPE_ISSUE_ID`。跨 PR 或真实 Issue 任务使用 PR 维度 → **403**。
+> - **无法承载（票据不存在 / 场景不符）→ 404 降级体**：`detail{reason,pr_ticket_ids,fallback}` 并给出官方
+>   降级路径——在 PR 评论中记录待人工判断项，并把 PR 链接写入 `references` 字段（与 #10730 降级分支一致）。
+>
 > **仅 POST**：上面的收敛只作用于本端点（`POST`）；`GET/PUT/DELETE` 对空路径段的行为保持不变，
 > 不会返回 `invalid issue_id`。
 > 新版 grape CLI 对非数字且非合法伪 id 的 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
 > worker 启动会核对 CLI 版本，版本线陈旧时提示升级（不阻断启动）。
 > **无法唯一映射时的替代入口（Issue #6197）**：伪 id 对应的 PR 在本仓库无订阅事件时，服务端返回
-> 404 结构化错误 `{"detail":{"code":404,"reason":"pr_subscription_not_found","message":"...","hint":"..."}}`，
+> 404 降级体 `{"detail":{"code":404,"reason":"pr_ticket_not_found","message":"...","pr_ticket_ids":[],"fallback":{...},"hint":"..."}}`
+> （Issue #6197 存在性判定在前、Issue #3593 降级契约；`hint` 含 `pr_subscription_not_found` 语义与替代入口），
 > `hint` 明确指出改用 PR 评论承载审核结论（`grape git-repo pulls comments create --number <pr_num>`）。
 > 调用方按 `hint` 处置，不要把该 404 当作「无说明报错」重试。
 
@@ -1105,8 +1131,8 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT → 403） |
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
-| Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)"}` |
-| 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "changed": true, "idempotent": false}` |
+| Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)", "scene_id": "...(API-only 可选)", "pr_number": 0(API-only 可选)}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "review_status": "pending_review", "changed": true, "idempotent": false}`（PR 维度另带 `ticket_id`/`pr_number`/`scene_id`/`resolved_as`） |
 | 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 非会话 / 仓库作用域不匹配 / 非 devops agent；404 |
 
 > 鉴权：`agent_type∈{vod,issue,coding,qa,sre}` 且 `issue.repo_key == token.repo_key`。效果：

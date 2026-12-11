@@ -8,9 +8,15 @@ repos host / POST /api/issues / a2a 三入口共用。
 - 解密失败（密钥变更/密文损坏）不与「未配置」合并——排障需要区分；
 - 上游 401 在解析成功后立即探活（GET /user）暴露，避免误报「未配置」；
 - a2a 403 与 token 类错误解耦，指向 user_repos 未关联。
+
+Issue #4411 补充：401 必须按**凭据类型**分流。仓库凭据（Bot Token / PAT）失效与会话
+登录失效是两种凭据、两种处置——`RepoCredentialRejectedError` 把
+`repo_key / provider / endpoint` 随异常带出，两条 401 文案指向「仓库凭据」，
+避免把用户指向「重新登录/重注入会话 token」这条错路。
 """
 from __future__ import annotations
 
+import re
 from enum import Enum
 
 
@@ -96,6 +102,10 @@ class CredentialErrorCode(str, Enum):
     CRITERIA_REPO_NOT_ALLOWED = "CRITERIA_REPO_NOT_ALLOWED"      # 目标仓不在受控名单 → 403
     CRITERIA_REPO_PROVIDER_AMBIGUOUS = "CRITERIA_REPO_PROVIDER_AMBIGUOUS"  # 同名仓多平台登记、缺前缀 → 403
     CRITERIA_REPO_USER_PAT_MISSING = "CRITERIA_REPO_USER_PAT_MISSING"  # 用户未绑平台 PAT → 424
+    # ---- Issue #6174：workflow scope（.github/workflows 写能力）缺失 ----
+    # 424 语义：可自助修复的凭据能力缺失（补齐 scope / 换凭据即恢复），不是服务端故障，
+    # 也不是仓库不存在；换券端点与推送预检共用本码，CLI 侧据此输出结构化指引且不重试。
+    WORKFLOW_SCOPE_REQUIRED = "WORKFLOW_SCOPE_REQUIRED"
 
 
 # 各错误码的可行动文案（用户可直接照做）
@@ -109,8 +119,9 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
         "请调用 PUT /api/repos/{owner}/{repo}/bot-token 重新绑定仓库级 Bot Token，"
         "或重新走 OAuth 绑定流程刷新用户凭据"),
     CredentialErrorCode.TOKEN_REJECTED_UPSTREAM.value: (
-        "凭据已被上游平台拒绝（401，token 已失效或被吊销）："
-        "请在平台重新生成 PAT，并调用 PUT /api/repos/{owner}/{repo}/bot-token 重新绑定"),
+        "仓库凭据已被上游平台拒绝（401，已失效或被吊销），与会话登录无关："
+        "请在控制台「仓库设置」中更新该仓库凭据并保存（保存即验证），"
+        "或调用 PUT /api/repos/{owner}/{repo}/bot-token 重新绑定"),
     CredentialErrorCode.REPO_NOT_BOUND_TO_USER.value: (
         "当前用户未关联该仓库（user_repos 无关联记录，与凭据无关）："
         "请先同步/加入该仓库，或由托管人在仓库成员中添加后再发起 A2A"),
@@ -121,7 +132,8 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
         "请把 bot_username 改为机器人令牌所属账号 login（该字段仅用于机器人身份/"
         "self-loop/协作者邀请，不参与克隆），或更换为与该用户名匹配的令牌"),
     CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value: (
-        "令牌已被上游平台拒绝（401，失效或被吊销）：请在平台重新生成 PAT 后重新绑定"),
+        "仓库凭据已被上游平台拒绝（401，已失效或被吊销），与会话登录无关："
+        "请在控制台「仓库设置」中更新该仓库凭据并保存（保存即验证）"),
     CredentialErrorCode.CREDENTIAL_PERMISSION_DENIED.value: (
         "令牌账号无权访问该仓库（403）：请确认令牌账号是该仓库成员且有克隆/推送权限，"
         "或改用有权限的令牌"),
@@ -145,7 +157,65 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
     CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value: (
         "受控判据仓校验已通过，但当前用户在平台未绑定对应 VCS 账号 / PAT，无法以用户身份执行 git 写："
         "请在个人设置绑定平台账号或 PAT 后重试"),
+    # ---- Issue #6174：workflow scope 缺失（含「所需权限 / 补齐方式 / 降级路径 / 不要重试」）----
+    CredentialErrorCode.WORKFLOW_SCOPE_REQUIRED.value: (
+        "本次改动声明需要推送 workflow 文件（.github/workflows/*），但当前推送凭据的 "
+        "workflows_write 能力位未确认具备：远端会以「refusing to allow a Personal Access "
+        "Token to create or update workflow without workflow scope」拒绝，且重试不会改变结果。"
+        "补齐方式：重新创建带 workflow 写权限的凭据后重新绑定——经典 PAT 勾选 workflow（及 repo）；"
+        "细粒度 PAT 勾选 Workflows: Read and write；GitHub App token 在 App 安装配置中开启 "
+        "Workflows 写权限；仓库级/平台级 Bot 令牌由维护者更换。"
+        "降级路径：把 CI 文件改动拆到独立提交/任务，交由具备该权限的凭据或人工通道交付，"
+        "本次任务不带 .github/workflows/* 推送。"),
 }
+
+# Issue #6174：workflow 能力位键名（平台卡字段名即契约键，CLI/前端按此对齐）。
+WORKFLOW_CAPABILITY_KEY = "workflows_write"
+#: 回执里 workflow 文件列表的展示上限与文案预览条数（切片与文案共用，避免两处漂移）。
+_WORKFLOW_FILES_DISPLAY_LIMIT = 10
+_WORKFLOW_FILES_MESSAGE_PREVIEW = 3
+# Issue #6174：仓库级「本仓任务需要推送 workflow 文件」开关的 rc 表 cred_type（默认 false）。
+WORKFLOW_REQUIREMENT_CRED_TYPE = "requires_workflow_write"
+
+
+def workflow_scope_required_detail(provider_name: str = "", *,
+                                   capability_source: str = "",
+                                   requirement: str = "",
+                                   workflow_files: "list | tuple" = ()) -> dict:
+    """Issue #6174：`WORKFLOW_SCOPE_REQUIRED`（424）的单一 detail 构造器。
+
+    换券端点（GET /api/repos/{owner}/{repo}/git-credential）与推送预检共用，
+    避免文案/字段两处漂移。``capability_source`` 指明结论来源（repo_bot /
+    global_bot / pat / login_channel / declared_restricted / scope_probe /
+    git_proxy / unknown），``requirement`` 指明声明来源（repo_switch /
+    task_header / push_precheck），二者只含枚举值，不泄露 token 内容。
+    """
+    files = [str(f).replace("\\", "/") for f in (workflow_files or [])]
+    total_files = len(files)  # 先计数再截断：截断只作用于展示列表，不得影响总数
+    detail = credential_error_detail(CredentialErrorCode.WORKFLOW_SCOPE_REQUIRED.value,
+                                     provider_name)
+    detail.update({
+        "capability": WORKFLOW_CAPABILITY_KEY,
+        "capability_source": capability_source or "unknown",
+        "requirement": requirement or "unspecified",
+        "workflow_files": files[:_WORKFLOW_FILES_DISPLAY_LIMIT],  # 避免回执体随文件数线性膨胀
+        "workflow_files_count": total_files,
+    })
+    if files:
+        _preview = files[:_WORKFLOW_FILES_MESSAGE_PREVIEW]
+        detail["message"] = (f"{detail['message']} 本次改动涉及 {total_files} 个 workflow 文件"
+                             f"（{', '.join(_preview)}"
+                             f"{'…' if total_files > _WORKFLOW_FILES_MESSAGE_PREVIEW else ''}；"
+                             f"回执列表最多展示 {_WORKFLOW_FILES_DISPLAY_LIMIT} 个）。")
+    detail["guide"] = [
+        "补齐推送凭据的 workflow 写权限后重新绑定（经典 PAT 勾选 workflow；"
+        "细粒度 PAT 勾选 Workflows: Read and write）",
+        "或由维护者更换仓库级/平台级 Bot 令牌为具备 workflow 权限的令牌",
+        "降级：把 .github/workflows/* 改动拆成独立提交/任务，由具备该权限的通道交付",
+    ]
+    detail["do_not_retry"] = True
+    return detail
+
 
 # 错误码 → HTTP 状态码（Spec：401/403 分层）
 CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
@@ -164,6 +234,8 @@ CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
     CredentialErrorCode.CRITERIA_REPO_NOT_ALLOWED.value: 403,
     CredentialErrorCode.CRITERIA_REPO_PROVIDER_AMBIGUOUS.value: 403,
     CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value: 424,
+    # Issue #6174：workflow 能力缺失同样是「可自助修复的配置缺失」→ 424
+    CredentialErrorCode.WORKFLOW_SCOPE_REQUIRED.value: 424,
 }
 
 
@@ -257,20 +329,130 @@ def attribute_message(message: str, fields: dict) -> str:
     return f"{prefix}{_msg}"
 
 
+def repo_key_label(repo_key: str) -> str:
+    """repo_key → 用户可读仓库名（`"github:a/b"` → `"a/b"`；空/畸形返回空串）。
+
+    文案不得回显 `provider:` 前缀（用户面对的是仓库，不是内部键格式）。
+    """
+    raw = str(repo_key or "").strip()
+    if not raw:
+        return ""
+    body = raw.split(":", 1)[1] if ":" in raw else raw
+    return body.strip("/")
+
+
+def _strip_query(url: str) -> str:
+    """端点去 query/fragment——`access_token` 可能在 query 里，绝不出现在文案中。"""
+    return str(url or "").split("#", 1)[0].split("?", 1)[0].strip()
+
+
+def _upstream_endpoint_of(exc: Exception) -> str:
+    """从上游异常提取端点（优先 `.url`，其次消息内首个 URL），统一剥 query。"""
+    url = str(getattr(exc, "url", "") or "")
+    if not url:
+        m = re.search(r"https?://[^\s'\"）)]+", str(exc))
+        url = m.group(0) if m else ""
+    return _strip_query(url)
+
+
+def _upstream_status_of(exc: Exception) -> "int | None":
+    """从上游异常提取 HTTP 状态码（`.status_code` 优先，其次消息内 `(401)`/`HTTP 401`）。"""
+    raw = getattr(exc, "status_code", None)
+    try:
+        if raw is not None and int(raw):
+            return int(raw)
+    except (TypeError, ValueError):
+        pass
+    msg = str(exc)
+    m = re.search(r"\((\d{3})\)", msg) or re.search(r"\bHTTP[ _-]?(\d{3})\b", msg)
+    return int(m.group(1)) if m else None
+
+
+class RepoCredentialRejectedError(RuntimeError):
+    """仓库凭据被上游拒绝（Issue #4411）。
+
+    为什么单独成型：此前上游 401 只剩一句 `Bad credentials`，错误码还是
+    「权限不足」，文案又被解释成「会话 token 失效」——排障方向整个偏到登录上。
+    本异常把**凭据类型 + 仓库 + 端点**随异常一起带出，让每一层都能渲染
+    「仓库凭据失效」而不是猜。
+
+    继承 RuntimeError：既有 `except RuntimeError` 调用点零改动；`str()` 保留
+    `... failed (401): ...` 形态，`extract_http_status_from_exc` 判定不破。
+    只携带上下文，不携带任何令牌明文或 query 串。
+    """
+
+    error_code = CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value
+
+    def __init__(self, provider: str = "", repo_key: str = "", endpoint: str = "",
+                 upstream: str = ""):
+        self.provider = str(provider or "")
+        self.repo_key = str(repo_key or "")
+        self.endpoint = _strip_query(endpoint)
+        self.status_code = 401
+        self.upstream = str(upstream or "")
+        self.message = CREDENTIAL_ERROR_MESSAGES[self.error_code]
+        super().__init__(self._render())
+
+    def _render(self) -> str:
+        _who = self.provider or "upstream"
+        _at = f" {self.endpoint}" if self.endpoint else ""
+        return f"{_who} API{_at} failed (401): {self.upstream or 'Bad credentials'}"
+
+    def detail(self) -> dict:
+        """HTTPException.detail：稳定错误码 + 仓库名 + 端点 + 可行动文案。"""
+        out = credential_error_detail(
+            self.error_code, self.provider,
+            repo_key=self.repo_key, endpoint=self.endpoint)
+        if self.repo_key:
+            out["repo_key"] = self.repo_key
+        if self.endpoint:
+            out["endpoint"] = self.endpoint
+        return out
+
+
+def as_repo_credential_error(exc: Exception, provider: str = "",
+                             repo_key: str = "", endpoint: str = "",
+                             ) -> "RepoCredentialRejectedError | None":
+    """上游异常 → 仓库凭据失效错误；非 401 返回 None（调用方原样抛出）。
+
+    判据是**状态码**而非平台：任何平台的上游 401 都说明「凭据在但被拒」，
+    与「会话 token 失效」是两种凭据，不能共用一句排障建议。
+    """
+    if isinstance(exc, RepoCredentialRejectedError):
+        return exc
+    if _upstream_status_of(exc) != 401:
+        return None
+    return RepoCredentialRejectedError(
+        provider=provider,
+        repo_key=repo_key,
+        endpoint=endpoint or _upstream_endpoint_of(exc),
+        upstream=str(getattr(exc, "message", "") or exc),
+    )
+
+
 def credential_error_detail(error_code: str, provider_name: str = "",
+                            repo_key: str = "", endpoint: str = "",
                             failure_layer: str = "") -> dict:
     """构造 HTTPException.detail dict：code + error_code + 可行动 message。
 
-    provider_name 仅用于拼接上下文前缀；不泄露任何 token/密文内容。
+    provider_name / repo_key / endpoint 仅用于拼接上下文前言，不泄露任何
+    token/密文内容（endpoint 一律剥 query）。后两个参数缺省空串 = 旧调用零改动。
     failure_layer（Issue #6006）为纯增量可选字段：给出时同挂 failure_category/recovery，
     不改变既有字段语义与文案（未给出时输出与改造前逐字一致）。
     """
     message = CREDENTIAL_ERROR_MESSAGES.get(error_code, f"凭据读取失败（{error_code}）")
     prefix = f"{provider_name}: " if provider_name else ""
+    _ctx: list[str] = []
+    _repo = repo_key_label(repo_key)
+    if _repo:
+        _ctx.append(f"仓库 {_repo}")
+    if endpoint:
+        _ctx.append(f"端点 {_strip_query(endpoint)}")
+    suffix = f"（{'，'.join(_ctx)}）" if _ctx else ""
     detail = {
         "code": CREDENTIAL_ERROR_HTTP_STATUS.get(error_code, 400),
         "error_code": error_code,
-        "message": f"{prefix}{message}",
+        "message": f"{prefix}{message}{suffix}",
     }
     if failure_layer:
         detail.update(auth_failure_fields(
@@ -303,6 +485,9 @@ __all__ = [
     "CREDENTIAL_ERROR_HTTP_STATUS",
     "FAILURE_CATEGORY_AUTH",
     "FAILURE_LAYER_RECOVERY",
+    "RepoCredentialRejectedError",
+    "as_repo_credential_error",
+    "repo_key_label",
     "credential_error_detail",
     "credential_error_code_for",
     "credential_error_detail_for",
@@ -311,4 +496,7 @@ __all__ = [
     "auth_failure_recovery",
     "auth_failure_fields",
     "attribute_message",
+    "WORKFLOW_CAPABILITY_KEY",
+    "WORKFLOW_REQUIREMENT_CRED_TYPE",
+    "workflow_scope_required_detail",
 ]

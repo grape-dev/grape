@@ -1,19 +1,3 @@
-"""微信 ilink Bot 协议层（Issue #1728）——端点/请求头/消息模型/HTTP 传输收敛单文件。
-
-协议事实来源：腾讯官方 `@tencent-weixin/openclaw-weixin` v2.4.10 的
-`docs/protocol_zh_CN.md` 与 `src/channel.ts`。该文档是插件作者按客户端代码反推，
-不是服务端正式契约，腾讯可随时调整，因此本文件是**唯一**协议知识落点：
-
-  - 所有端点路径、请求头、`base_info` 字段、`ret/errcode` 语义集中在此；
-  - 所有字段解析全部容错（缺字段/类型漂移返回安全默认值，绝不抛穿透轮询循环）；
-  - 业务层（channel/inbound/outbound/login/media）只使用本文件的类型与访问器。
-
-硬约束：
-  - `AuthorizationType: ilink_bot_token` + `Authorization: Bearer <bot_token>`；
-  - `X-WECHAT-UIN` 为随机 uint32 十进制再 base64；`iLink-App-Id: bot`；
-  - 鉴权 POST 一律带 `base_info: {channel_version, bot_agent}`；
-  - `getupdates` 返回 `ret/errcode = -14` 表示账号会话暂停 1 小时（暂停不重试）。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -36,7 +20,6 @@ DEFAULT_TIMEOUT = 20.0
 LONGPOLL_TIMEOUT = 35.0
 MAX_RETRIES = 3
 
-# 端点
 PATH_GET_QRCODE = "/ilink/bot/get_bot_qrcode"
 PATH_QRCODE_STATUS = "/ilink/bot/get_qrcode_status"
 PATH_GET_UPDATES = "/ilink/bot/getupdates"
@@ -47,7 +30,6 @@ PATH_SEND_TYPING = "/ilink/bot/sendtyping"
 PATH_NOTIFY_START = "/ilink/bot/msg/notifystart"
 PATH_NOTIFY_STOP = "/ilink/bot/msg/notifystop"
 
-# 消息枚举
 MSG_TYPE_USER = 1
 MSG_TYPE_BOT = 2
 MSG_STATE_NEW = 0
@@ -70,7 +52,6 @@ SESSION_PAUSE_SECONDS = 3600.0
 
 
 class WechatApiError(RuntimeError):
-    """ilink HTTP/业务失败（`ret != 0`、传输失败、重试耗尽）。"""
 
     def __init__(self, message: str, *, ret: int = 0, errcode: int = 0,
                  status: int = 0) -> None:
@@ -84,7 +65,6 @@ class WechatApiError(RuntimeError):
         return self.ret == RET_SESSION_PAUSED or self.errcode == RET_SESSION_PAUSED
 
 
-# ---------------------------------------------------------------- 容错访问器
 
 def as_dict(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
@@ -114,7 +94,6 @@ def item_type(item: Any) -> int:
 
 
 def item_text(item: Any) -> str:
-    """取文本项/语音转写正文；其它类型返回空串。"""
     data = as_dict(item)
     kind = as_int(data.get("type"))
     if kind == ITEM_TEXT:
@@ -145,7 +124,6 @@ def message_type_of(msg: Any) -> int:
 
 
 def extract_text(items: Any) -> str:
-    """拼接 item_list 的可见文本（文本项 + 语音转写），保持顺序。"""
     parts: list[str] = []
     for item in as_list(items):
         text = item_text(item).strip()
@@ -172,7 +150,6 @@ def errmsg_of(body: Any) -> str:
 
 
 def version_code(version: str = CHANNEL_VERSION) -> int:
-    """`1.2.3` → 编码整数（协议只要求一个客户端版本号）。"""
     digits = [as_int(part, 0) for part in str(version or "").split(".")]
     major = digits[0] if digits else 1
     minor = digits[1] if len(digits) > 1 else 0
@@ -181,7 +158,6 @@ def version_code(version: str = CHANNEL_VERSION) -> int:
 
 
 def random_uin() -> str:
-    """`X-WECHAT-UIN`：随机 uint32 十进制字符串再 base64。"""
     value = str(random.randint(0, 0xFFFFFFFF))
     return base64.b64encode(value.encode("ascii")).decode("ascii")
 
@@ -205,7 +181,6 @@ def build_headers(bot_token: str = "", *, uin: str = "") -> dict:
 
 
 def parse_media(item: Any) -> dict:
-    """从 item 提取媒体引用描述（URL / aes key / 文件名），容错缺字段。"""
     data = as_dict(item)
     kind = as_int(data.get("type"))
     field = {
@@ -234,7 +209,6 @@ def parse_media(item: Any) -> dict:
     }
 
 
-# ---------------------------------------------------------------- HTTP 传输
 
 async def _default_http_post(url: str, payload: dict, headers: dict, timeout: float
                              ) -> tuple[int, dict, bytes]:
@@ -271,10 +245,6 @@ def _decode_body(raw: bytes) -> dict:
 
 
 class WechatClient:
-    """ilink HTTP 客户端：鉴权头 + `ret` 校验 + 5xx/429 指数退避重试。
-
-    注入点：`http_post` / `http_get` / `http_post_bytes` / `sleep` —— 单测全程不触网。
-    """
 
     def __init__(self, bot_token: str = "", *, base_url: str = DEFAULT_BASE_URL,
                  http_post: Callable[..., Awaitable[tuple[int, dict, bytes]]] | None = None,
@@ -303,7 +273,6 @@ class WechatClient:
         return self._base_url
 
     def with_base_url(self, base_url: str) -> "WechatClient":
-        """服务端重定向后切换 API 基址（登录 `baseurl` 可覆盖默认）。"""
         self._base_url = as_str(base_url or self._base_url).rstrip("/")
         return self
 

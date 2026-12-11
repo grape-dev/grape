@@ -1,11 +1,3 @@
-"""Issue #3928：引擎后端健康态 + runtime 熔断 + 跨引擎可观测。
-
-- 注册/心跳观测：``available / degraded / unavailable / unknown`` 落
-  ``agent_runtimes.backend_*``；blocking 状态立即 ``healthy=0`` 并告警（带 runtime_id）。
-- 熔断：runtime_id 粒度，指数冷却（默认 300s 起、封顶 3600s）；冷却结束只允许一次
-  半开试探；探活 ok 或任务成功自动恢复。
-- 跨引擎：任务最终由与 session 指针不同引擎类型执行 → WARNING + 计数，按 task 去重。
-"""
 from __future__ import annotations
 
 import json
@@ -87,28 +79,21 @@ def _cooldown_seconds(fail_count: int) -> int:
 
 
 def _degraded_cooldown_seconds(strikes: int) -> int:
-    """degraded 短冷却（指数退避，封顶 DEGRADED_COOLDOWN_MAX_SECONDS）。
-
-    首次 120s（远小于 600s 探活周期），连续 degraded 逐次翻倍到 600s 封顶。
-    """
     n = max(1, int(strikes or 1))
     return min(DEGRADED_COOLDOWN_SECONDS * (2 ** (n - 1)), DEGRADED_COOLDOWN_MAX_SECONDS)
 
 
 def is_capacity_reason(reason: str) -> bool:
-    """失败原因是否为本机磁盘/容量类（Issue #6132，调用方以 ``capacity:`` 前缀标记）。"""
     return str(reason or "").strip().lower().startswith(CAPACITY_REASON_PREFIX)
 
 
 def _capacity_cooldown_seconds(fail_count: int) -> int:
-    """容量类失败冷却（独立时长 + 指数退避，封顶 CAPACITY_COOLDOWN_MAX_SECONDS）。"""
     n = max(1, int(fail_count or 1))
     return min(CAPACITY_COOLDOWN_SECONDS * (2 ** (n - 1)), CAPACITY_COOLDOWN_MAX_SECONDS)
 
 
 def observe_capability(c, runtime_id: int, status: str, reason: str = "",
                        checked_at: str = "") -> dict:
-    """落库一次后端能力观测（注册/心跳同入口；按状态决定 healthy/熔断）。"""
     status = (status or "").strip().lower()
     if status not in (STATUS_AVAILABLE, STATUS_DEGRADED, STATUS_UNAVAILABLE, STATUS_UNKNOWN):
         return {}
@@ -190,7 +175,7 @@ def observe_capability(c, runtime_id: int, status: str, reason: str = "",
                     "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, "
                     "backend_checked_at=? WHERE id=?",
                     (_write_status, reason, checked_at, runtime_id))
-        else:  # unknown：不摘除（防探针故障导致全量停摆）
+        else:
             c.execute(
                 "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, "
                 "backend_checked_at=? WHERE id=?",
@@ -229,18 +214,10 @@ def _open_circuit_in_tx(c, runtime_id: int, reason: str = "") -> dict:
 
 
 def _db():
-    """agent_runtimes 归 runtime 域：三库拓扑下必须走 owner 连接。"""
     return owner_db("runtime")
 
 
 def _lock():
-    """与 runtime 域既有约定同锁（QA 复审 Optional）。
-
-    单库/本域拓扑下 ``owner_db("runtime")`` 回落 session_manager.db，域内其余代码
-    （service.py / recovery.py / transient_retry.py）统一用 db_lock；若这里另用
-    owner_lock 就是「同一连接两把锁」，多语句事务可能交错提交。三库自有 DSN 时
-    用 db_registry.domain_lock("runtime")（与该连接配套）。
-    """
     from src.kernel import db_registry
     if db_registry.uses_own_dsn("runtime"):
         return db_registry.domain_lock("runtime")
@@ -249,7 +226,6 @@ def _lock():
 
 
 def note_backend_failure(runtime_id: int, reason: str = "") -> dict:
-    """spawn 期后端不可用 → 熔断该 runtime（计数 + 指数冷却 + WARNING）。"""
     with _lock():
         d = _db()
         c = d.cursor()
@@ -267,12 +243,6 @@ def note_backend_failure(runtime_id: int, reason: str = "") -> dict:
 
 
 def claim_eligible(status: str, until: str, half, now: float | None = None) -> bool:
-    """认领闸门纯判定（Issue #3928 R2：认领 / 池可达性 / 派发候选共用同一把尺子）。
-
-    - 非 blocking 状态 → 放行；
-    - blocking（degraded/unavailable）且无冷却窗口 → 拒绝（注册/心跳会补开冷却）；
-    - 冷却期内 → 拒绝；冷却结束且未占半开位 → 放行一次试探。
-    """
     _now = datetime.now(timezone.utc).timestamp() if now is None else float(now)
     _status = (status or "").strip().lower()
     if _status not in BLOCKING_STATUSES:
@@ -286,7 +256,6 @@ def claim_eligible(status: str, until: str, half, now: float | None = None) -> b
 
 
 def claim_allowed(runtime_id: int, now: float | None = None, cursor=None) -> bool:
-    """认领闸门：blocking 状态在冷却期内拒绝；冷却结束仅放行一次半开试探。"""
     _now = datetime.now(timezone.utc).timestamp() if now is None else now
     try:
         if cursor is not None:
@@ -311,7 +280,6 @@ def claim_allowed(runtime_id: int, now: float | None = None, cursor=None) -> boo
 
 
 def note_claim_started(c, runtime_id: int) -> None:
-    """认领成功后置半开试探占位（同一 runtime 冷却结束后只允许一个试探任务）。"""
     row = _runtime_row(c, runtime_id)
     if not row:
         return
@@ -335,12 +303,6 @@ def note_claim_started(c, runtime_id: int) -> None:
 
 def note_claim_outcome(c, runtime_id: int, backend_failed: bool = False,
                        executed: bool = True) -> None:
-    """认领任务结果：后端失败 → 续开冷却；真实执行成功 → 释放半开并恢复可用。
-
-    ``executed=False`` 表示任务在 spawn **之前**就失败（skill_mismatch / prompt 为空 /
-    skill 未配置 / workspace baseline / credential_* 等），并未验证后端可执行性
-    （QA 复审 R3）：此时不得释放熔断，只复位半开占位并续一小段冷却，避免热循环。
-    """
     if backend_failed:
         _open_circuit_in_tx(c, runtime_id, "backend unavailable during task execution")
         return
@@ -386,7 +348,6 @@ def note_task_success(runtime_id: int) -> None:
         log.debug(f"note_task_success failed (runtime={runtime_id}): {e}")
 
 
-# ── 跨引擎执行可观测 ─────────────────────────────────────────
 
 _CROSS_ENGINE_SEEN: OrderedDict[str, float] = OrderedDict()
 _CROSS_ENGINE_LOCK = threading.Lock()
@@ -397,10 +358,6 @@ _CROSS_ENGINE_MAX_KEYS = 4096
 
 def note_cross_engine(task_id: str, runtime_id: int, engine_name: str,
                       pointer_engine: str) -> bool:
-    """任务由与 session 指针不同的引擎类型执行 → WARNING（按 task 去重）。
-
-    返回 True 表示本次产生了告警；同 task 重复调用只累加 suppressed 计数。
-    """
     global _CROSS_ENGINE_TOTAL, _CROSS_ENGINE_SUPPRESSED
     et = canonical_engine_type(engine_name) or (engine_name or "").strip().lower()
     pt = canonical_engine_type(pointer_engine) or (pointer_engine or "").strip().lower()

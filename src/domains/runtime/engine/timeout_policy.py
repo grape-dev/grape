@@ -1,22 +1,3 @@
-"""Issue #5165：超时 / 心跳策略单一来源（timeout policy）。
-
-背景：此前的长任务判活分散在两处且口径漂移——
-- worker 侧 ``executor._silent_window`` 只按 stdout 静默计时，长命令/长思考无输出即被 -1/-9 误杀；
-- 服务端 ``scheduler._sweep_no_progress_tasks`` 只按 ``task_messages`` 活跃度回炉，
-  没有「进程存活 + 结构化心跳」双轨，心跳在但无 stdout 的任务仍会被回炉。
-
-本模块收敛超时家族的数值来源，供 worker（executor）与服务端（scheduler）**同源**读取：
-- 静默窗口 ``silent_window``（基准 600s）；
-- 任务超时 ``task_timeout``（基准 1800s）；
-- 心跳周期 ``heartbeat_interval``（默认 30s，下限 10s / 上限 120s，且 ≤ silent_window/10）；
-- 无进展 stale 阈值 ``stale_window``（默认 3× 心跳周期 = 90s）。
-
-分档（standard 1× / long 2× / xlong 3× / max 4×）由 skill / agent_type 兜底 / 场景 / 全局优先级解析；
-默认口径见 docs/issue-516/spec.md：coding=7200（max）、其余 agent=3600（long），
-自定义 skill 名未命中映射表时按 agent_type 兜底，不再静默落到 standard=1800。
-所有数值都允许任务级 env 显式覆盖（手动调参最高优先，且不再重复乘档位）。
-配置文件复用 ``task_timeout.load_timeout_config``（坏配置静默回落默认）。
-"""
 from __future__ import annotations
 
 import os
@@ -89,7 +70,6 @@ AGENT_TIER_DEFAULTS: Mapping[str, str] = SKILL_TIERS
 _SRC_TASK_ENV = "task-env"
 _SRC_ENV = "env"
 _SRC_RESOLVED = "resolved"
-#: 值相等判定的容差（秒）；归因只做展示，0.5s 足以吸收浮点/取整误差。
 _OVERRIDE_EPS = 0.5
 
 #: 任务级 env 键（显式手动调参，最高优先）。
@@ -110,7 +90,6 @@ HEARTBEAT_ENFORCE_AFTER_ENV = "HEARTBEAT_ENFORCE_AFTER"
 
 
 def _positive_float(raw: Any) -> Optional[float]:
-    """正有限数值才有效（0/负/NaN/非数字 → None）。"""
     if raw is None:
         return None
     try:
@@ -123,7 +102,6 @@ def _positive_float(raw: Any) -> Optional[float]:
 
 
 def _task_env(task: Optional[Dict[str, Any]]) -> Dict[str, str]:
-    """解析任务 env（env_extra 解密失败/坏 JSON → 空 dict）。"""
     if not isinstance(task, dict):
         return {}
     env = task.get("env")
@@ -152,7 +130,6 @@ def _lookup_section(cfg: Dict[str, Any], section: str, key: str) -> Any:
 
 
 def _section_timeout(cfg: Dict[str, Any], section: str, key: str) -> Optional[float]:
-    """配置段里的显式超时值（标量或 ``{"timeout": N}`` 形态）。"""
     raw = _lookup_section(cfg, section, key)
     if isinstance(raw, dict):
         raw = raw.get("timeout")
@@ -160,19 +137,11 @@ def _section_timeout(cfg: Dict[str, Any], section: str, key: str) -> Optional[fl
 
 
 def normalize_tier(name: Any) -> str:
-    """档位名归一；未知返回空串。"""
     t = str(name or "").strip().lower()
     return t if t in TIER_MULTIPLIERS else ""
 
 
 def match_skill_tier(skill: Any) -> str:
-    """skill → SKILL_TIERS 键（精确优先，其次按 ``key-`` 前缀最长匹配）。
-
-    Issue #5471：旧实现只做精确匹配，``qa-mattpocock`` / ``coding-cli-2`` 这类
-    带后缀的场景 skill 会漏配落到 standard（1800s），长 QA 因此被外层超时截断。
-    这里做前缀归一：``qa-mattpocock`` → ``qa``，``coding-cli-2`` → ``coding-cli``。
-    匹配必须落在 ``-`` 边界上，避免 ``coder`` 误命中 ``coding``。
-    """
     s = str(skill or "").strip().lower()
     if not s:
         return ""
@@ -188,11 +157,6 @@ def match_skill_tier(skill: Any) -> str:
 def resolve_tier(task: Optional[Dict[str, Any]] = None,
                  cfg: Optional[Dict[str, Any]] = None,
                  env: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
-    """解析任务档位，返回 ``(tier, source)``。
-
-    优先级（高 → 低）：任务级显式 env > skill 映射 > skill 配置 > 场景配置 >
-    仓库配置 > agent_type 兜底 > 全局 env > standard。
-    """
     tenv = _task_env(task)
     proc_env = os.environ if env is None else env
     if cfg is None:
@@ -229,7 +193,6 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
         if v:
             return v, f"repo:{repo}"
 
-    # skill 名未命中（自定义 skill 如 atomic-pr-qa / deploy-cli）时按
     # agent_type 兜底，避免静默落到 standard=1800（文档口径 coding=7200/其余 3600）。
     agent = str((task or {}).get("agent_type") or "").strip().lower()
     if agent and agent in AGENT_TIER_DEFAULTS:
@@ -243,7 +206,6 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
 
 def derive_heartbeat_interval(silent_window: float,
                               requested: Any = None) -> float:
-    """从静默窗口派生心跳周期（下限 10s / 上限 120s，且 ≤ silent_window/10）。"""
     try:
         win = float(silent_window)
     except (TypeError, ValueError):
@@ -262,7 +224,6 @@ def derive_heartbeat_interval(silent_window: float,
 
 
 def derive_stale_window(heartbeat_interval: float) -> float:
-    """无进展 stale 阈值 = 3× 心跳周期（默认 90s）。"""
     hb = _positive_float(heartbeat_interval) or DEFAULT_HEARTBEAT_INTERVAL_SECONDS
     return hb * STALE_HEARTBEAT_MULTIPLIER
 
@@ -270,7 +231,6 @@ def derive_stale_window(heartbeat_interval: float) -> float:
 def tier_timeouts(tier: str,
                   base_silent: float = DEFAULT_SILENT_WINDOW_SECONDS,
                   base_task: float = DEFAULT_TASK_TIMEOUT_SECONDS) -> Tuple[float, float, float]:
-    """档位 → (silent_window, task_timeout, multiplier)。未知档位按 standard。"""
     m = TIER_MULTIPLIERS.get(normalize_tier(tier) or "standard", 1.0)
     return float(base_silent) * m, float(base_task) * m, m
 
@@ -279,17 +239,6 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
                    env: Optional[Dict[str, str]] = None,
                    cfg: Optional[Dict[str, Any]] = None,
                    base_task_timeout: Optional[float] = None) -> Dict[str, Any]:
-    """解析单任务超时/心跳策略（worker 与 scheduler 同源）。
-
-    显式 env（任务级 / 进程级）优先且**不再乘档位**；未显式配置时按档位放大基准值。
-    ``base_task_timeout`` 用于承接既有 ``task_timeout.resolve_task_timeout`` 的解析结果
-    （per-skill/per-repo/agent 默认已含具体值，不再二次放大）。
-    """
-    # Issue #5165（QA 四轮 S2）：cfg 未显式传入时必须先加载配置文件，
-    # 否则 per_skill / per_repo / agent 默认只在 resolve_tier 内部局部加载、
-    # 不回流到本函数的 per_skill/per_repo 分支——运行时配置的更长超时会被静默
-    # 丢弃（实测 coding-cli-1=10800 被解析成 3600）。worker 的 agent.py /
-    # cloud_worker.py / 看门狗 / executor 调用点均不传 cfg，此加载是必需路径。
     if cfg is None:
         try:
             from src.domains.runtime.engine.task_timeout import load_timeout_config
@@ -412,14 +361,6 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
 def resolve_policy_for_injection(task: Optional[Dict[str, Any]] = None,
                                  task_env: Optional[Dict[str, str]] = None,
                                  cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """注入路径专用：任务 env 叠加在进程 ``os.environ`` 之上解析策略。
-
-    ``agent.py`` / ``cloud_worker.py`` 的注入点此前把「任务 env dict」直接当进程 env
-    传给 ``resolve_policy``，导致部署级 ``os.environ`` 的 ``RUNTIME_TASK_TIMEOUT`` /
-    ``AGENT_SILENT_WINDOW`` 等在该路径被忽略；而看门狗 ``resolve_policy(task=t)``
-    （env=None）仍读 ``os.environ``，同一任务出现两套超时值。这里以 ``os.environ``
-    为底、任务 env 覆盖（任务级手动调参仍最高优先），保证注入点与看门狗同源。
-    """
     merged: Dict[str, str] = {str(k): str(v) for k, v in os.environ.items()}
     if isinstance(task_env, dict):
         merged.update({str(k): str(v) for k, v in task_env.items() if v is not None})
@@ -429,12 +370,6 @@ def resolve_policy_for_injection(task: Optional[Dict[str, Any]] = None,
 def apply_policy_env(env: Dict[str, str],
                      task: Optional[Dict[str, Any]] = None,
                      cfg: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """解析并注入超时/心跳策略 env（``agent.py`` / ``cloud_worker.py`` 共用）。
-
-    以 ``os.environ`` 为底叠加任务 env 解析（与看门狗同源），再以 ``setdefault``
-    写入，保留 ``env_extra`` 显式手动调参优先。返回解析出的 policy；异常时返回
-    ``None``，由调用方走旧链路兜底。
-    """
     try:
         p = resolve_policy_for_injection(task=task, task_env=env, cfg=cfg)
         silent = int(round(p["silent_window"]))
@@ -452,7 +387,6 @@ def apply_policy_env(env: Dict[str, str],
 
 
 def heartbeat_enforce_after(env: Optional[Dict[str, str]] = None) -> bool:
-    """旧 worker 兼容开关：缺心跳字段是否即判无进展（默认关闭）。"""
     src = os.environ if env is None else env
     raw = str(src.get(HEARTBEAT_ENFORCE_AFTER_ENV, "")).strip().lower()
     return raw in ("1", "true", "yes", "on")
@@ -463,18 +397,6 @@ def silence_verdict(*, silent_elapsed: float, silent_window: float,
                     heartbeat_interval: Optional[float] = None,
                     process_alive: bool = False,
                     extension_exhausted: bool = False) -> Dict[str, Any]:
-    """双轨静默判定（纯函数）：stdout / 心跳 / 进程存活任一活跃即可续期。
-
-    口径（Issue #5165 复审）：
-    - ``stdout_active`` = 静默未超窗（**真实进展**，由 stdout 触发的 _last_output 驱动）；
-    - ``heartbeat_active`` = 心跳新鲜（**进程存活**信号，不等同真实进展）；
-    - ``process_alive`` = 探活存活（**进程存活**信号）。
-    - 心跳/探活只提供**有界续期**：``extension_exhausted=True`` 时视为不活跃，
-      避免「心跳周期重置静默计时」绕过 ``_silent_extend_cap`` 硬上限，
-      让活着但卡死的任务必须等 task_timeout。
-
-    用于 executor 判活 seam 与单测；executor 以本函数为终止判据的单一来源。
-    """
     try:
         win = float(silent_window)
     except (TypeError, ValueError):
@@ -519,22 +441,6 @@ def silence_verdict(*, silent_elapsed: float, silent_window: float,
 def decide_timeout_action(*, elapsed: float, task_timeout: float,
                           total_budget: float, silent_elapsed: float,
                           silent_window: float, progress_active: bool) -> Dict[str, Any]:
-    """Issue #5471：外层看门狗到期决策（纯函数）。
-
-    输入：任务已运行时长、基础预算、总预算、距上次进度/心跳的静默时长、静默窗口、
-    当前是否有持续进度（progress_snapshot/心跳新鲜）。
-
-    规则（与 #3634/#5165 口径一致）：
-    1. 先看总预算：``elapsed >= total_budget`` → 必然判超时（硬上限，防无限占用槽位）；
-    2. 有持续进度 → 继续等待（不 kill），即便已超过基础 task_timeout；
-    3. 无进度且静默已达 ``silent_window`` → 静默超时（真静默 600s 即判死）；
-    4. 无进度但尚未静默满窗 → 短续期继续观察；
-    5. 已过基础预算且无新进度 → 预算耗尽超时（不再无限等静默）。
-
-    说明：内置档位的 silent_window 均小于 task_timeout，规则 3 先命中，故规则 5
-    的 ``no_progress_after_budget`` 仅在显式把 ``AGENT_SILENT_WINDOW`` 调到大于
-    ``task_timeout``（或配置更长静默窗）时可达——属显式手动调参下的合法分支。
-    """
     try:
         elapsed_v = float(elapsed)
     except (TypeError, ValueError):
@@ -575,7 +481,6 @@ def decide_timeout_action(*, elapsed: float, task_timeout: float,
 
 
 def timeout_task_type(task: Optional[Dict[str, Any]]) -> str:
-    """超时归因里的任务类型：agent_type 优先，其次 skill，最后 unknown。"""
     if not isinstance(task, dict):
         return "unknown"
     return str(task.get("agent_type") or task.get("skill") or "unknown")
@@ -585,11 +490,6 @@ def timeout_attribution(task: Optional[Dict[str, Any]] = None,
                         base_task_timeout: Optional[float] = None,
                         cfg: Optional[Dict[str, Any]] = None,
                         env: Optional[Dict[str, str]] = None) -> str:
-    """超时归因串（``tier`` / ``silent_window`` / ``task_type`` 三项同源）。
-
-    归因值由 ``resolve_policy`` 单一来源解析，避免 fail 文案与 executor 实际窗口分叉。
-    解析失败时仍输出 task_type，保证失败文案至少可归因到任务类型。
-    """
     try:
         p = resolve_policy(task=task, env=env, cfg=cfg,
                            base_task_timeout=base_task_timeout)
@@ -633,13 +533,6 @@ def build_timeout_failure_message(task: Optional[Dict[str, Any]],
                                   env: Optional[Dict[str, str]] = None,
                                   phase: str = "timeout",
                                   timeout_reason: str = "") -> str:
-    """构造分档超时 fail 文案（含归因与可选 progress_snapshot）。
-
-    保留 ``task timed out after {N}s`` 签名（Issue #516 / #4448 的 classify_phase
-    依赖），在签名后追加归因；自动重试时保留 attempts/retries。
-    Issue #5471：终态显式带 ``phase`` 与触发原因（``silent_timeout`` /
-    ``timeout_budget_exhausted`` / ``no_progress_after_budget``），便于归因。
-    """
     msg = f"task timed out after {task_timeout}s"
     if attempts > 1:
         msg += f" (attempts: {attempts}, retries: {retries})"
@@ -715,7 +608,6 @@ def _refresh_git_diff(cwd: str) -> None:
 
 
 def git_diff_stat_cached(cwd: Optional[str], ttl: float = _DIFF_TTL_SECONDS) -> str:
-    """非阻塞获取 ``git diff --stat``：返回缓存（可能为空），后台线程限频刷新。"""
     if not cwd:
         return ""
     key = str(cwd)
@@ -741,10 +633,6 @@ def build_progress_snapshot(cwd: Optional[str], last_text: str = "",
                             # _refresh_git_diff），共同上限 ≪ 事件载荷预算
                             # （event_store.py A2A context cap 500/400 同源思路）。
                             max_text: int = 1200) -> Dict[str, Any]:
-    """构建可续跑工作快照：worktree diff stat + todo 摘要 + 最后完成步骤。
-
-    全部 best-effort：git 不存在/非仓库/超时 → diff 字段留空，不影响主链路。
-    """
     snap: Dict[str, Any] = {
         "worktree_diff_stat": "",
         "todo": [],
@@ -770,7 +658,6 @@ def build_progress_snapshot(cwd: Optional[str], last_text: str = "",
 
 
 def render_progress_snapshot_text(snap: Optional[Dict[str, Any]]) -> str:
-    """快照 → 便于落到 result 的可读文本块（空快照返回空串）。"""
     if not isinstance(snap, dict) or not any(
             snap.get(k) for k in ("worktree_diff_stat", "todo", "last_step")):
         return ""

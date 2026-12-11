@@ -87,7 +87,7 @@ grape issues pending-review --issue_id "${GRAPE_ISSUE_ID}" \
 ```
 
 - 审核点置入后，报告结论标注「Medium 待人工判断」；用户回复后 `grape issues review-pass --json '{"target":"done/processing","evidence":"..."}'` / `grape issues review-reject --json '{"reason":"..."}'` 续接（幂等，`changed:false` 忽略）。
-- **PR 订阅伪 id（PR 无关联 Issue）**：`--issue_id` 直接用 `$GRAPE_ISSUE_ID`（形如 `#pr_<pr_num>_<scene>`，Issue #5246/#6197 已支持伪 id 置位落库），不得因 PR 无关联 Issue 跳过本步。服务端返回 404 `reason=pr_subscription_not_found`（无法唯一映射）或 400 `invalid issue_id`（旧版本不支持伪 id）→ **替代入口**：报告仍以 PR 评论承载「待人工判断」结论（`pulls comments create`）并注明限制。
+- **PR 订阅伪 id（PR 无关联 Issue）**：`--issue_id` 直接用 `$GRAPE_ISSUE_ID`（形如 `#pr_<pr_num>_<scene>`，Issue #5246/#6197 已支持伪 id 置位落库），不得因 PR 无关联 Issue 跳过本步。服务端返回 404 降级体 `reason=pr_ticket_not_found`（#6197 存在性判定在前：无对应订阅任务、无法唯一映射，`hint` 含 `pr_subscription_not_found` 语义）或 400 `invalid issue_id`（旧版本不支持伪 id）→ **替代入口**：报告仍以 PR 评论承载「待人工判断」结论（`pulls comments create`）并注明限制。
 - 无 Medium 级不符合 → 跳过本步。
 
 ### Step 5 · 发布 PR 评论（必做）

@@ -434,9 +434,18 @@ def resolve_dispatch_context(repo_key: str, issue_number="", scene_id: str = "")
             "target": _target_from_opts(host, opts)}
 
 
-def resolve_target_repo(repo_key: str, scene_id: str = "") -> dict:
-    """解析场景目标实现仓：显式 target_repo > 标注 role 的 linked_repos > 宿主仓。"""
-    return resolve_dispatch_context(repo_key, "", scene_id)["target"]
+def resolve_target_repo(repo_key: str, scene_id: str = "", issue_number="") -> dict:
+    """解析场景目标实现仓：显式 target_repo > 标注 role 的 linked_repos > 宿主仓。
+
+    解析异常回退宿主仓，绝不放宽授权。
+    """
+    host = str(repo_key or "").strip()
+    try:
+        return resolve_dispatch_context(host, issue_number, scene_id)["target"]
+    except Exception as exc:  # noqa: BLE001 - 解析失败回退宿主仓（授权不放宽）
+        log.warning(f"resolve_target_repo failed repo={host} "
+                    f"issue={issue_number}: {exc}")
+        return {"repo_key": host, "branch": "", "source": _SOURCE_HOST}
 
 
 def _default_probe():
@@ -594,19 +603,25 @@ def evaluate_coding_target_dispatch(repo_key: str, issue_number="", scene_id: st
 
 def augment_linked_repos_with_target(linked_repos, target: dict | None,
                                      host_repo_key: str) -> list:
-    """把目标实现仓并入 linked_repos（供既有 worktree 初始化链路复用）。"""
+    """把目标实现仓并入 linked_repos（供既有 worktree 初始化链路复用）。
+
+    目标条目必须带 ``target: True``：worker/direct 的开工前置 ``target_linked_repos_from_env``
+    只认该标记来物化目标仓 worktree 并按仓签发凭据；仅写 ``role`` 会让目标仓落进普通
+    关联仓分支（无目标前置、无可用凭据），跨仓任务仍在会话仓开工（Issue #6471）。
+    """
     items = [dict(x) for x in (linked_repos or []) if isinstance(x, dict)]
     repo = str((target or {}).get("repo_key") or "").strip()
     if not repo or repo == str(host_repo_key or "").strip():
         return items
     for item in items:
         if str(item.get("repo_key") or "").strip() == repo:
+            item["target"] = True
             item.setdefault("role", "target")
             if not item.get("branch") and (target or {}).get("branch"):
                 item["branch"] = target["branch"]
             return items
     entry = {"repo_key": repo, "branch": str((target or {}).get("branch") or ""),
-             "role": "target"}
+             "target": True, "role": "target"}
     items.append(entry)
     return items
 

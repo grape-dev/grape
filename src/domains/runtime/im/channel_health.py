@@ -1,31 +1,3 @@
-"""IM 渠道健康状态机 + 风控暂停告警 + 失败日志小时聚合（Issue #3799）。
-
-背景（Issue #3799）：微信 ilink 渠道被 `ret=-14`（session timeout，账号级风控）暂停时，
-原实现只打一条 WARNING 再 `sleep(3600)`：不进管理台、不告警、上层无「渠道不可用」感知，
-11 个实例 24h 309 条静默暂停；`notifystart/notifystop` 失败又逐条 WARNING 刷屏。
-
-本模块提供三件东西：
-
-1. **状态机 + 持久化**（`ChannelHealthTracker` + `ChannelHealthStore`）：
-   `active/paused` 两态，逐安装记录 `last_pause_at` / `next_retry_at` / 连续暂停次数 /
-   告警态，落 `grape_t_channel_health`（owner=runtime）。进程重启/多主控共享同一行，
-   管理台与告警读同一真源。**不复用 installation.config**：config 参与 Supervisor 指纹
-   （任一非 volatile 键变化即热重建连接），写健康态会自我触发重建。
-
-2. **告警判定**（可配置常量）：
-   - 单实例「连续 ≥2 次」= 距上次暂停 ≤ `PAUSE_REPEAT_WINDOW_SECONDS` 内再次暂停
-     （覆盖「暂停 1h → 恢复 → 再暂停」的小时级循环，这类循环里 consecutive 永不累积）；
-   - 或全实例 1h 内全部暂停（≥2 个同渠道安装，覆盖本次事故形态）→ 立即告警；
-   - 首次单实例暂停只记事件（WARNING + 状态行 + `alert_state=pending`），抑制单次抖动。
-   告警可检索：ERROR 行带 `alert=<rule>`，状态行 `alert_state/alerted_at/alert_reason`
-   由管理台 API 直接返回。
-
-3. **日志聚合**（`HourlyLogAggregator`）：`(instance, reason)` 键的小时窗口，
-   窗口内只累加，**窗口滚动时**输出上窗口 1 条汇总（每实例每小时 ≤1 条）。
-
-时间口径与 outbox/bot_lease 一致：库内存 UTC epoch，展示/API 输出
-`YYYY-MM-DD HH:MM:SS`（UTC），不经 SQL `datetime('now')`。
-"""
 from __future__ import annotations
 
 import logging
@@ -59,7 +31,6 @@ _TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 
 def _iso(ts: float) -> str:
-    """epoch 秒 → UTC 'YYYY-MM-DD HH:MM:SS'（0/None → 空串，管理台按空串显示「-」）。"""
     try:
         value = float(ts or 0.0)
     except (TypeError, ValueError):
@@ -71,7 +42,6 @@ def _iso(ts: float) -> str:
 
 @dataclass
 class ChannelHealthState:
-    """单安装的健康状态（内存视图；落库口径见 `ChannelHealthStore`）。"""
 
     installation_id: str = ""
     channel_type: str = ""
@@ -83,7 +53,7 @@ class ChannelHealthState:
     consecutive_pauses: int = 0
     last_pause_reason: str = ""
     last_resume_at: float = 0.0
-    alert_state: str = ""            # "" | pending | firing | resolved
+    alert_state: str = ""
     alerted_at: float = 0.0
     alert_reason: str = ""
     degraded_count: int = 0
@@ -96,12 +66,6 @@ class ChannelHealthState:
     extra: dict = field(default_factory=dict)
 
     def to_dict(self, now: Optional[float] = None) -> dict:
-        """对外快照：ISO 时间串 + `paused` + `stale`（暂停态超 TTL 视为遗留）。
-
-        `paused` 与 `is_paused()` 同口径（PR #1983 R2 复审 Nit）：超 TTL 的遗留暂停
-        行对外 `paused=False`，只保留 `stale=True` 标记——否则管理台 paused 计数与
-        渠道卡片长期显示「暂停」，而通知侧早已放过（崩溃进程遗留行永不消散）。
-        """
         now = float(now if now is not None else time.time())
         stale = bool(self.paused and self.last_pause_at
                      and now - self.last_pause_at > PAUSE_STATE_TTL_SECONDS)
@@ -135,7 +99,6 @@ class ChannelHealthState:
         return out
 
 
-# ---------------------------------------------------------------- 仓储
 
 _COLUMNS = (
     "installation_id", "channel_type", "instance_id", "paused",
@@ -152,18 +115,11 @@ _INSERT = (
 
 
 def _default_conn_factory() -> Any:
-    """IM 域库连接（跨进程共享的 runtime 库，与 outbox/租约同源）。"""
     from src.domains.runtime.im.engine_wiring import _connect, default_db_path
     return _connect(default_db_path())
 
 
 class ChannelHealthStore:
-    """`grape_t_channel_health` 的最小仓储（同步；调用方决定线程）。
-
-    `ensure_ddl`：写侧（引擎里的渠道健康状态机）建表兜底——本表 owner=runtime，
-    IM 库由 runtime 侧写入时幂等建表；读侧（管理台快照）默认不建表，缺表返回空，
-    不因跨库 DDL 权限刷告警、也不影响其它页面。
-    """
 
     def __init__(self, conn_factory: Optional[Callable[[], Any]] = None,
                  ensure_ddl: bool = True) -> None:
@@ -178,14 +134,13 @@ class ChannelHealthStore:
                 from src.domains.runtime.schema_ddl import _CHANNEL_HEALTH_DDL
                 conn.execute(_CHANNEL_HEALTH_DDL)
                 conn.commit()
-            except Exception as e:      # 老库/权限问题：读失败由调用方降级，不阻断主链路
+            except Exception as e:
                 log.warning("[im-channel-health] ensure table skipped: %s", e)
             else:
                 self._ensured = True
         return conn
 
     def load(self) -> dict[str, ChannelHealthState]:
-        """全表状态（读失败 → 空 dict，健康检查按 fail-open 处理）。"""
         try:
             conn = self._conn()
             try:
@@ -194,7 +149,7 @@ class ChannelHealthStore:
             finally:
                 try:
                     conn.close()
-                except Exception as e:   # 共享连接 close 为空操作；关闭失败不掩盖正常返回
+                except Exception as e:
                     log.debug("[im-channel-health] close skipped: %s", e)
         except Exception as e:
             log.warning("[im-channel-health] load failed: %s", e)
@@ -272,16 +227,8 @@ def _row_to_state(row) -> ChannelHealthState:
     )
 
 
-# ---------------------------------------------------------------- 日志聚合
 
 class HourlyLogAggregator:
-    """按 `(instance, reason)` 的小时窗口聚合失败日志。
-
-    契约：同一窗口内 `note()` 只计数、不输出；窗口滚动时返回**上窗口**的 1 条汇总
-    （count / 首末时间 / 首条样本）。`flush()` 在渠道断开/停机时补输出当前窗口
-    （count>=1：单次失败也立即落日志——PR #1983 审查 Required，原先 count>1
-    才输出会静默丢单次失败）。
-    """
 
     def __init__(self, window_seconds: float = LOG_WINDOW_SECONDS,
                  clock: Callable[[], float] = time.time) -> None:
@@ -314,7 +261,6 @@ class HourlyLogAggregator:
         return int(bucket["count"]) if bucket else 0
 
     def flush(self) -> list[dict]:
-        """输出并清空所有未滚动窗口（count>=1，单次失败也立即落日志不丢）。"""
         out = []
         for key, bucket in list(self._buckets.items()):
             if bucket["count"] >= 1:
@@ -337,7 +283,6 @@ class HourlyLogAggregator:
 
 
 def log_summary(prefix: str, summary: dict) -> None:
-    """统一的汇总日志行（4 个失败点共用，便于 Loki 按 `failures aggregated` 检索）。"""
     log.warning(
         "%s failures aggregated for channel state: inst=%s reason=%s count=%d "
         "window_start=%s last_at=%s sample=%s",
@@ -346,15 +291,8 @@ def log_summary(prefix: str, summary: dict) -> None:
         summary.get("last_at", ""), summary.get("detail", ""))
 
 
-# ---------------------------------------------------------------- 状态机
 
 class ChannelHealthTracker:
-    """渠道健康状态机 + 指标 + 告警（引擎级共享，逐安装记录）。
-
-    注入项全部可选（测试替身 / 非引擎场景）：`store` 持久化、`metrics` 计数、
-    `clock` 时钟、`alert_sink` 告警外发、`installations_provider` 安装全集
-    （判「全实例均暂停」）。
-    """
 
     def __init__(self, *, store: Optional[ChannelHealthStore] = None,
                  metrics: Any = None, instance_id: str = "",
@@ -373,7 +311,6 @@ class ChannelHealthTracker:
         self._local_ids: set[str] = set()
         self._peer_refreshed_at = float("-inf")
 
-    # ---------------- 状态读取
 
     def _load(self) -> None:
         if self._loaded or self._store is None:
@@ -381,7 +318,7 @@ class ChannelHealthTracker:
             return
         try:
             self._states = self._store.load()
-        except Exception as e:      # 读失败按空态继续（不因为看板读不出而阻断渠道）
+        except Exception as e:
             log.warning("[im-channel-health] state load failed: %s", e)
             self._states = {}
         self._loaded = True
@@ -418,7 +355,7 @@ class ChannelHealthTracker:
         if not state.paused:
             return False
         if state.last_pause_at and now - state.last_pause_at > PAUSE_STATE_TTL_SECONDS:
-            return False        # 遗留暂停态（进程崩溃）不再拦通知
+            return False
         return True
 
     def paused_ids(self, now: Optional[float] = None) -> set[str]:
@@ -426,11 +363,9 @@ class ChannelHealthTracker:
         now = float(now if now is not None else self._clock())
         return {inst for inst in list(self._states) if self.is_paused(inst, now)}
 
-    # ---------------- 事件写入
 
     def record_pause(self, installation_id: str, channel_type: str = "",
                      reason: str = "", next_retry_at: Optional[float] = None) -> dict:
-        """记一次暂停：状态 → 连续计数 → 阈值判定 → 指标/告警/持久化。"""
         now = self._clock()
         state = self._state(installation_id, channel_type)
         # 登记在 `_should_alert`（内部可能 `_refresh_peers`）之前：否则首次暂停时本安装
@@ -465,7 +400,7 @@ class ChannelHealthTracker:
             if self._alert_sink is not None:
                 try:
                     self._alert_sink(state.to_dict(now), alert_reason)
-                except Exception as e:      # 外发失败不影响状态与主链路
+                except Exception as e:
                     log.warning("[im-channel-health] alert sink failed: %s", e)
         else:
             state.alert_state = "pending"
@@ -481,12 +416,6 @@ class ChannelHealthTracker:
         return state.to_dict(now)
 
     def record_resume(self, installation_id: str, channel_type: str = "") -> Optional[dict]:
-        """成功轮询即恢复：清 paused，告警落 resolved。未暂停 → None（不写库）。
-
-        `consecutive_pauses` 语义 = 「repeat 窗口内的暂停次数」（不是"本次连续暂停时长"）：
-        小时级风控循环里「暂停 1h → 恢复 → 再暂停」，若在这里清零，阈值永远停在 1、
-        系统性失效永远不会升级为告警。窗口外的长健康期才会自然归零（见 record_pause）。
-        """
         state = self._state(installation_id, channel_type)
         if not state.paused:
             return None
@@ -504,7 +433,6 @@ class ChannelHealthTracker:
         return state.to_dict(now)
 
     def clear_pause(self, installation_id: str, channel_type: str = "") -> dict:
-        """人工清除暂停态（不动连接）：复位看板与连续计数。"""
         now = self._clock()
         state = self._state(installation_id, channel_type)
         state.paused = False
@@ -521,7 +449,6 @@ class ChannelHealthTracker:
 
     def mark_recover(self, installation_id: str, action: str,
                      channel_type: str = "") -> dict:
-        """记录一次人工恢复动作：`next_retry_at=now`（立即重试）并标记动作。"""
         now = self._clock()
         state = self._state(installation_id, channel_type)
         state.next_retry_at = now
@@ -535,7 +462,6 @@ class ChannelHealthTracker:
 
     def record_degraded_delivery(self, installation_id: str, channel_type: str,
                                  to: str = "", ok: bool = False) -> dict:
-        """记一次「暂停期间的通知降级」：改投哪个渠道、是否成功（空 = 无可用降级渠道）。"""
         now = self._clock()
         state = self._state(installation_id, channel_type)
         state.degraded_count += 1
@@ -549,27 +475,13 @@ class ChannelHealthTracker:
                  state.last_degraded_to or "<none>", state.last_degraded_ok)
         return state.to_dict(now)
 
-    # ---------------- 内部
 
     def _mark_local(self, installation_id: str) -> None:
-        """登记「本进程写侧」安装：peer 刷新不得覆盖其内存态（PR #1983 R2 复审）。
-
-        写侧真源 = 内存：`record_pause` 等入口在**修改前**登记，`_refresh_peers`
-        就不会把这台安装正在写入的状态对象换成 store 里读出来的新对象。
-        """
         key = str(installation_id or "")
         if key:
             self._local_ids.add(key)
 
     def _refresh_peers(self, now: float, keep: str = "") -> None:
-        """按短 TTL 重读 store 里的 peer 状态（PR #1983 审查 Required）。
-
-        多主控/跨进程下 `_load()` 只在首次执行：别的实例之后写入的暂停行
-        内存快照看不到，「全实例均暂停」规则会漏告警。判该规则前按
-        `PEER_STATE_REFRESH_SECONDS` 重读 store；本进程写过的安装
-        （`_local_ids`）与调用栈上正在写入的安装（`keep`，PR #1983 R2 复审
-        Critical）以内存为准，不被 store 旧值覆盖。
-        """
         if self._store is None:
             return
         if now - self._peer_refreshed_at <= PEER_STATE_REFRESH_SECONDS:
@@ -608,7 +520,6 @@ class ChannelHealthTracker:
         return False, ""
 
     def _population(self, channel_type: str) -> list[str]:
-        """同渠道的活跃安装全集（无 provider → 空，退化为只看单实例阈值）。"""
         if self._installations_provider is None:
             return []
         kind = str(channel_type or "").strip().lower()
@@ -656,21 +567,16 @@ class ChannelHealthTracker:
         self._local_ids.add(state.installation_id)
         try:
             self._store.upsert(state)
-        except Exception as e:      # 仓储自身已兜底；这里再保一层，绝不打断渠道
+        except Exception as e:
             log.warning("[im-channel-health] persist error inst=%s: %s",
                         state.installation_id, e)
 
 
-# ---------------------------------------------------------------- 默认实例 / 对外契约
 
 _STORE: Optional[ChannelHealthStore] = None
 
 
 def default_store() -> ChannelHealthStore:
-    """进程级默认仓储（DB 路径在调用期解析，测试可换 env）。
-
-    读侧（管理台/告警面板）不建表：缺表就返回空，DDL 责任在写侧与启动迁移。
-    """
     global _STORE
     if _STORE is None:
         _STORE = ChannelHealthStore(ensure_ddl=False)
@@ -683,7 +589,6 @@ def _reset_for_tests() -> None:
 
 
 def health_rows() -> list[dict]:
-    """全渠道健康快照（管理台渠道卡片 / 告警看板读口；读失败 → 空列表）。"""
     try:
         states = default_store().load()
     except Exception as e:
@@ -696,42 +601,24 @@ def health_rows() -> list[dict]:
 
 
 def recent_successful_channels(user_id: Any, limit: int = 200) -> list[str]:
-    """该用户最近成功送达的渠道类型（MRU，最新在前）——Issue #5453 渠道优选。
-
-    只读复用 outbox 表（`grape_t_channel_outbound_card` 最近 `sent` 行）；读失败或
-    outbox 未迁移 → 空列表（调用方保持原顺序，不阻断通知）。
-    """
     try:
         from src.domains.runtime.im.outbox import recent_sent_channels
         return recent_sent_channels(user_id, limit=limit)
-    except Exception as e:      # outbox 不可用只让对方回落默认顺序
+    except Exception as e:
         log.debug("[im-channel-health] recent channels read skipped: %s", e)
         return []
 
 
 def _wake_pending_rows(installation_id: str) -> None:
-    """恢复成功后立即补投：清掉该安装 pending 行的暂停退避（best-effort）。
-
-    配套 `outbox.release_sending(retry_after=...)`：暂停行会被推到渠道
-    `next_retry_at`（最长 1h），人工恢复要把它拉回「立刻可认领」。
-    """
     try:
         from src.domains.runtime.im.outbox import wake_pending_rows
         wake_pending_rows(installation_id)
-    except Exception as e:      # outbox 不可用/未迁移不影响恢复结果
+    except Exception as e:
         log.debug("[im-channel-health] outbox wake skipped inst=%s: %s", installation_id, e)
 
 
 def recover_channel(installation_id: str, action: str,
                     engine: Any = None, tracker: Optional[ChannelHealthTracker] = None) -> dict:
-    """人工恢复入口（管理台）：`relogin / clear_pause / retry_now`。
-
-    返回 `{ok, action, installation_id, reason, health}`：
-      - `retry_now`：唤醒渠道的暂停等待 → 立即重试 getupdates（成功即 record_resume）；
-      - `relogin`：同 retry_now + 打断 Supervisor 扫描窗口（重连会重新执行 notifystart）；
-      - `clear_pause`：只清状态（不动连接），用于人工确认已另行处理。
-    无引擎（B/C/D 进程）→ `engine_unavailable`，**不改状态**（不假装成功）。
-    """
     inst = str(installation_id or "")
     act = str(action or "").strip().lower()
     if act not in RECOVER_ACTIONS:
@@ -770,7 +657,7 @@ def recover_channel(installation_id: str, action: str,
         return {"ok": False, "action": act, "installation_id": inst,
                 "reason": "channel_not_running"}
     state = tracker.mark_recover(inst, act)
-    _wake_pending_rows(inst)     # 提前唤醒：恢复后 pending 行不再等暂停窗口
+    _wake_pending_rows(inst)
     if act == "relogin" and supervisor is not None:
         kick = getattr(supervisor, "kick", None)
         if kick is not None:

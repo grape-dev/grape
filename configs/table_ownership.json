@@ -142,6 +142,7 @@
     "repo_im_group_binding": "runtime",
     "repo_platform_tokens": "mgmt",
     "runtime_credentials": "runtime",
+    "grape_t_runtime_credential_repos": "runtime",
     "runtime_health_scores": "runtime",
     "grape_t_sandbox_provider_config": "mgmt",
     "grape_t_sandbox_templates": "mgmt",
@@ -193,7 +194,9 @@
     "grape_t_org_dispatch_comment_outbox": "mgmt",
     "grape_t_run_id_registry": "runtime",
     "grape_t_pr_issue_auto_close": "runtime",
-    "grape_t_task_commit_bindings": "runtime"
+    "grape_t_task_commit_bindings": "runtime",
+    "grape_t_sandbox_lifecycle_events": "runtime",
+    "grape_t_issue_external_sync": "runtime"
   },
   "views": {
     "admin_accounts": [
@@ -331,6 +334,10 @@
     "grape_t_cloud_sandboxes": [
       "insight",
       "mgmt"
+    ],
+    "grape_t_sandbox_lifecycle_events": [
+      "insight",
+      "runtime"
     ],
     "community_comments": [
       "insight",

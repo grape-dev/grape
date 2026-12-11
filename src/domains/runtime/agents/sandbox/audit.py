@@ -1,13 +1,3 @@
-"""FileAuditLogger——JSONL 哈希链 + 异步写入。
-
-实现 common.audit.AuditListener Protocol。
-全局单例，由 SandboxManager 构造时注入（引用，不拥有生命周期）。
-
-设计参考：agent-bom/proxy_audit.py
-- HMAC-SHA256 哈希链（prev_hash + record_hash），篡改断链
-- 异步写入（不阻塞请求）
-- 审计写失败传播而非静默丢弃
-"""
 from __future__ import annotations
 
 import hashlib
@@ -24,20 +14,15 @@ from src.domains.runtime.agents.common.audit import AuditListener, AuditEvent, A
 
 log = logging.getLogger("devops-bot")
 
-_MAX_BYTES = 100 * 1024 * 1024  # 100 MB
+_MAX_BYTES = 100 * 1024 * 1024
 _MAX_ROTATED = 5
 
 
 class _AsyncWriter:
-    """异步磁盘写入器。哈希链同步计算，磁盘 I/O 异步。
-
-    group commit：攒满 100 条或 10ms 超时后批量写盘，减少 I/O 次数。
-    队列满时同步写入兜底（不丢审计）。
-    """
 
     _FLUSH_SENTINEL = object()
-    _BATCH_SIZE = 100       # 攒满 100 条触发写盘
-    _BATCH_TIMEOUT = 0.01   # 10ms 超时触发写盘
+    _BATCH_SIZE = 100
+    _BATCH_TIMEOUT = 0.01
 
     def __init__(self):
         self._q: queue.Queue[Any] = queue.Queue(maxsize=10000)
@@ -54,7 +39,6 @@ class _AsyncWriter:
                     f.write(line)
 
     def flush(self) -> None:
-        """等待队列清空。最多等 5 秒。"""
         self._q.put(self._FLUSH_SENTINEL)
         import time as _t
         deadline = _t.monotonic() + 5
@@ -66,7 +50,6 @@ class _AsyncWriter:
     def _run(self) -> None:
         import time as _t
         while True:
-            # 阻塞等第一条
             item = self._q.get()
             if item is self._FLUSH_SENTINEL:
                 self._q.task_done()
@@ -91,7 +74,6 @@ class _AsyncWriter:
             if not batch:
                 continue
 
-            # 按 path 分组，批量写盘
             by_path: dict[str, list[str]] = {}
             for path, line in batch:
                 by_path.setdefault(path, []).append(line)
@@ -110,7 +92,6 @@ _write_lock = threading.Lock()
 
 
 def _write_with_rotate(path: str, data: str):
-    """写入审计数据（单行或多行拼接）。检查文件大小并轮转。"""
     with _write_lock:
         current = os.path.getsize(path) if os.path.exists(path) else 0
         if current > _MAX_BYTES:
@@ -136,12 +117,6 @@ def _rotate(path: str):
 
 
 class FileAuditLogger:
-    """JSONL 审计日志 + HMAC-SHA256 哈希链。
-
-    实现 common.audit.AuditListener Protocol。
-    全局单例——跨任务共享一条哈希链。
-    verify() 是运维/CI 独立入口。
-    """
 
     def __init__(self, log_path: str):
         self._path = log_path
@@ -152,7 +127,6 @@ class FileAuditLogger:
         self._chain_lock = threading.Lock()
 
     def log(self, event: AuditEvent) -> None:
-        """记录审计事件。哈希链同步计算，磁盘 I/O 异步。"""
         with self._chain_lock:
             record = {
                 "ts": event.ts,
@@ -176,7 +150,6 @@ class FileAuditLogger:
         self._writer.put(self._path, line)
 
     def verify(self) -> bool:
-        """验证哈希链完整性。运维/CI 调用。"""
         try:
             with open(self._path) as f:
                 lines = f.readlines()
@@ -203,11 +176,6 @@ class FileAuditLogger:
             return False
 
     def get_events_by_task(self, task_id: str) -> list[dict]:
-        """线性扫描审计 JSONL，返回该 task_id 的全部记录（按 ts 升序）。
-
-        P1 线性扫描，P2 考虑索引/分片。
-        上限 MAX_EVENTS_SCAN 防止超大文件拖慢 cleanup。
-        """
         from .alert import _AlertConstants
 
         if not task_id or not os.path.exists(self._path):

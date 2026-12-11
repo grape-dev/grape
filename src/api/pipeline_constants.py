@@ -61,6 +61,10 @@ TARGET_SOURCE_UNKNOWN = ""
 HANDOFF_RESULT_OK = "ok"
 HANDOFF_RESULT_FAILED = "failed"
 HANDOFF_RESULT_REJECTED = "rejected"
+# Issue #6386：closed Issue 派发回落留证（显式区分「交办成功」与「已回落留证」）
+HANDOFF_RESULT_PENDING_REVIEW = "pending_review"
+# 回落留证响应里标识「已回落」的字段名；取值复用 HANDOFF_RESULT_PENDING_REVIEW。
+HANDOFF_FALLBACK_FIELD = "fallback"
 
 # Issue #5290：建单同标题查重「终态放行」词表单源。
 # issue.status 已终态（completed/cancelled/failed）命中后，同标题复跑不应再 409；

@@ -58,6 +58,19 @@ def _post(ref, headers=None, points="Medium 级不遵从：B2", refs="PR #2338 +
         json={"review_points": points, "references": refs})
 
 
+def _seed_pr_task(session_key="pr-6197-task", ticket=REF):
+    """#3593/#6339：PR 维度仅允许 PR 订阅任务 token 调用——给会话种一张
+    agent_tasks 票据（issue_id=pr_ 伪票据），使 `_require_pr_review_scope` 放行。"""
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO agent_tasks (id, agent_session_id, runtime_id, "
+            "issue_id, repo_key, agent_type, prompt) VALUES (?,?,?,?,?,?,?)",
+            (session_key, "sess-6197", 1, ticket, RK, "qa", "pr6197"))
+        db.commit()
+    return session_key
+
+
 def _seed_pr_event(issue_id=REF, title="PR 订阅审查任务"):
     with db_lock:
         c = db.cursor()
@@ -74,6 +87,7 @@ def _cleanup_pr_card():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number LIKE 'pr_%'", (RK,))
         c.execute("DELETE FROM events WHERE repo_key=? AND issue_id LIKE '#pr_%'", (RK,))
+        c.execute("DELETE FROM agent_tasks WHERE repo_key=? AND issue_id LIKE '#pr_%'", (RK,))
         db.commit()
 
 
@@ -123,7 +137,7 @@ def _clean_pr_state():
 
 def test_pr_subscription_pseudo_id_sets_pending_review():
     _seed_pr_event()
-    r = _post(REF)
+    r = _post(REF, headers=_session_headers(session_key=_seed_pr_task()))
     assert r.status_code == 200, f"{r.request.url} -> {r.status_code} {r.text[:400]}"
     out = r.json()
     assert out["ok"] is True
@@ -139,9 +153,10 @@ def test_pr_subscription_pseudo_id_sets_pending_review():
 
 def test_pr_subscription_pseudo_id_repeat_idempotent_and_update():
     _seed_pr_event()
-    assert _post(REF).json()["changed"] is True
-    assert _post(REF).json()["changed"] is False
-    assert _post(REF, points="Medium 级不遵从：B2+B4",
+    _h = _session_headers(session_key=_seed_pr_task())
+    assert _post(REF, headers=_h).json()["changed"] is True
+    assert _post(REF, headers=_h).json()["changed"] is False
+    assert _post(REF, headers=_h, points="Medium 级不遵从：B2+B4",
                  refs="PR #2338 + 评论 v2").json()["changed"] is True
     row = _carrier_row()
     assert row[3] == "Medium 级不遵从：B2+B4"
@@ -151,9 +166,9 @@ def test_pr_subscription_pseudo_id_repeat_idempotent_and_update():
 def test_pr_subscription_pseudo_id_readback_same_source():
     """置位后 status get 按同一 `issue.status` 读回 pending_review。"""
     _seed_pr_event()
-    _post(REF)
-    r = client.get(f"/api/issues/{quote(REF, safe='')}/status",
-                   headers=_session_headers())
+    _hdr = _session_headers(session_key=_seed_pr_task())
+    _post(REF, headers=_hdr)
+    r = client.get(f"/api/issues/{quote(REF, safe='')}/status", headers=_hdr)
     assert r.status_code == 200, r.text[:400]
     out = r.json()
     assert out["status"] == "pending_review"
@@ -167,10 +182,16 @@ def test_unknown_pr_subscription_returns_structured_404_with_alternative():
     assert r.status_code == 404, f"{r.status_code} {r.text[:400]}"
     detail = r.json().get("detail") or {}
     assert detail.get("code") == 404
+    # #6197 判定仍在最前（防伪 id 造卡），但 404 响应体统一为 #3593 降级契约：
+    # reason=pr_subscription_not_found + pr_ticket_ids + fallback（两侧语义并存）。
     assert detail.get("reason") == "pr_subscription_not_found"
-    assert "PR 订阅" in detail.get("message", "")
-    hint = detail.get("hint") or ""
-    assert "pulls comments create" in hint, "404 须给出可执行的替代入口（PR 评论承载）"
+    assert detail.get("pr_ticket_ids") == []
+    assert detail.get("fallback", {}).get("channel") == "pr_comment"
+    assert "PR 票据不存在" in detail.get("message", "")
+    assert "pr_subscription_not_found" in detail.get("hint", ""), \
+        "404 须保留 #6197 的存在性判定语义（pr_subscription_not_found）"
+    assert "pulls comments create" in detail.get("hint", ""), \
+        "404 须给出可执行的替代入口（PR 评论承载）"
 
 
 # ---------- 非法 id / 数字 id 不回归 ----------

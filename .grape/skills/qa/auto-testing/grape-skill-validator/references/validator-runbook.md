@@ -107,7 +107,8 @@ grape a2a handoff --json '{
 
 ```bash
 # ISSUE_ID 优先用已注入环境变量 $GRAPE_ISSUE_ID；未注入才降级用 issues detail 解析
-ISSUE_ID="${GRAPE_ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.id')}"
+# issues detail 返回顶层 issue_id（旧版可能仅 id），故用 .issue_id // .id 双兜底；解析为空 → 不得把空值传给 --issue_id，不得用 ISSUE_NUMBER 编号兜底（issue 编号 ≠ 内部 id）
+ISSUE_ID="${GRAPE_ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.issue_id // .id')}"
 # ① 置审核点（review_points=审查结论，references=PR#；changed:true=成功）
 grape issues pending-review --issue_id "$ISSUE_ID" \
   --json '{"review_points":"PR #'"${PR_NUMBER:-0}"' skill 合规检查全部通过（{总项数}/{总项数}），请确认是否合入","references":"PR #'"${PR_NUMBER:-0}"'"}' --json-out

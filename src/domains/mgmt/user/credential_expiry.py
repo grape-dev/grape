@@ -67,3 +67,31 @@ class CredentialExpiry:
         if self.days_left is not None:
             out["expires_in_days"] = self.days_left
         return out
+
+
+def repo_credential_health(expires_at: str = "", *, marked_expired: bool = False,
+                           has_credential: bool = False) -> dict:
+    """仓库维度凭据健康状态（Issue #4411；到期判定的唯一处仍是本模块）。
+
+    为什么在值对象旁而不是路由里：控制台仓库设置页、将来的任务前置检查都要读
+    「这个仓库的凭据还行吗」——各写一份 `state` 推导必然与 `CredentialExpiry`
+    漂移。这里只做**投影**，判定继续用 `CredentialExpiry.parse()`。
+
+    状态口径（与设置页 `<p>_pat` 同词汇，前端零学习成本）：
+    - `marked_expired=True`（仓库行 `bot_token_status='expired'`，上游确实拒绝过）
+      → `expired`，优先级最高（这是实证失效，不是推算）；
+    - 有到期时间 → `ok / soon / expired / unknown`（`CredentialExpiry` 语义）；
+    - 有凭据但平台不给到期信息（GitHub PAT 即如此）→ `none`：**不猜测 ok**；
+    - 没有仓库凭据 → `none` + `has_credential=False`（调用方据此区分「没配」与「无到期信息」）。
+    """
+    out: dict = {"has_credential": bool(has_credential)}
+    snap = CredentialExpiry.parse(expires_at)
+    if marked_expired:
+        out["state"] = STATE_EXPIRED
+    else:
+        out["state"] = snap.state
+    if snap.at:
+        out["expires_at"] = snap.at
+    if snap.days_left is not None:
+        out["expires_in_days"] = snap.days_left
+    return out

@@ -4,8 +4,8 @@
 「以 477b9aa 为基准」，而交付 sha 已是 93e2800，QA 按 context 锚点连轮空跑。
 
 覆盖：
-- 派发时按最新 PR head 重写 context 基准 sha；
-- PR 查询失败时保留历史 context 并写「以 GRAPE_DELIVERY_SHA 为准」权威标注；
+- 派发时解析交付 sha 并原样透传 context（不按 head 改写正文）；
+- PR 查询失败时保留 context 并写「以 GRAPE_DELIVERY_SHA 为准」权威标注；
 - context_sha / delivery_sha（来源 + 生成/解析时点）落库并可在事件详情回显。
 """
 from __future__ import annotations
@@ -32,28 +32,27 @@ def test_extract_reference_sha_prefers_basis_hint():
     assert extract_reference_sha(ctx) == OLD_SHA
 
 
-def test_reconcile_rewrites_context_to_latest_head():
+def test_reconcile_preserves_context_verbatim():
     from src.domains.runtime.engine.a2a_sha_authority import reconcile_context_sha
 
     ctx = "请以 477b9aa 为基准审查 PR #39"
     out = reconcile_context_sha(ctx, NEW_SHA)
-    assert out["rewritten"] is True
+    assert out["context"] == ctx
+    assert out["context_sha"] == OLD_SHA
     assert out["context_sha_original"] == OLD_SHA
-    assert out["context_sha"] == NEW_SHA
-    assert NEW_SHA in out["context"]
-    assert OLD_SHA not in out["context"]
 
 
-def test_build_payload_aligns_context_and_records_echo_fields():
+def test_build_payload_records_echo_fields_and_keeps_context():
     from src.domains.runtime.engine.a2a_sha_authority import build_sha_authority_payload
 
+    ctx = "PR #39 以 477b9aa 为基准"
     info = build_sha_authority_payload(
-        "PR #39 以 477b9aa 为基准", "39", REPO_KEY, "qa",
+        ctx, "39", REPO_KEY, "qa",
         context_generated_at="2026-11-30T01:00:00+00:00",
         resolved_at="2026-11-30T02:00:00+00:00",
         resolver=_resolver_stub())
-    assert NEW_SHA in info["context"]
-    assert info["context_sha"] == NEW_SHA
+    assert info["context"] == ctx
+    assert info["context_sha"] == OLD_SHA
     assert info["context_sha_original"] == OLD_SHA
     assert info["delivery_sha"] == NEW_SHA
     assert info["delivery_sha_source"] == "pulls.get:head.sha"
@@ -118,16 +117,16 @@ def test_dispatch_applies_authority_and_persists_echo(monkeypatch):
 
     assert fields["delivery_sha"] == NEW_SHA
     assert fields["context_sha_original"] == OLD_SHA
-    assert NEW_SHA in evt["payload"]["context"]
+    assert evt["payload"]["context"] == "PR #39 以 477b9aa 为基准"
     assert evt["_a2a_context"] == evt["payload"]["context"]
     assert evt["_env_extra"]["GRAPE_REVIEW_HEAD_SHA"] == NEW_SHA
 
     stored = _event_payload(seq)
     assert stored["delivery_sha"] == NEW_SHA
-    assert stored["context_sha"] == NEW_SHA
+    assert stored["context_sha"] == OLD_SHA
     assert stored["context_sha_original"] == OLD_SHA
     assert stored["context_sha_generated_at"], "事件落库需记录 context 生成时点"
-    assert "477b9aa" not in stored["context"]
+    assert stored["context"] == "PR #39 以 477b9aa 为基准"
 
     from src.domains.runtime.engine.a2a_sha_authority import build_event_sha_echo
     echo = build_event_sha_echo(stored)

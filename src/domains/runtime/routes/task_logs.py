@@ -31,10 +31,6 @@ _HEARTBEAT_S = 15
 # 延迟 = 尾随周期 + ingestion 批处理（~0.2s），1.5s 可接受；环境变量可调。
 _TAIL_POLL_S = float(os.getenv("TASK_LOG_TAIL_POLL_S", "1.5"))
 
-def _require_task_exists(task_id: str):
-    from src.domains.runtime.engine.service import get_task
-    if not get_task(task_id):
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
 
 _WROTE_FILES_SCHEMA = {
     "type": "object",
@@ -94,7 +90,7 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     # 「查看实时日志」整块 500。改走 runtime 域游标：本进程即 runtime 时用主库，
     # 三库跨进程时新建 runtime 连接，单库/测试拓扑回落进程库。
     from src.domains.runtime.engine.service import _rt_db as _task_db
-    _require_task_access(task_id, user)  # 扫雷⑨-H5：任务归属校验
+    _require_task_access(task_id, user)
     with db_lock:
         c = _task_db.cursor()
         c.execute(
@@ -171,7 +167,7 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
 def get_task_messages(task_id: str, user: dict = Depends(require_no_session_token),
                             since: int = Query(0, ge=0)):
     """增量拉取：since 之后的消息（seq 单调递增）。"""
-    _require_task_access(task_id, user)  # 扫雷⑨-H5：任务归属校验（兼 404）
+    _require_task_access(task_id, user)
     return list_task_messages(task_id, since=since)
 
 @router.get("/{task_id}/stream", operation_id="task_logs_stream", summary="Task message stream (SSE)", description="SSE live stream: buffered messages after `since`, then a live subscription with heartbeat.")
@@ -184,11 +180,10 @@ async def stream_task_messages(task_id: str, request: Request,
     超时则查 task_messages（共享 DB）补发 since=last_seq 之后的增量——
     解决双主 fanout 不互通导致远端 worker 事件面板不刷新（#379）。
     """
-    _require_task_access(task_id, user)  # 扫雷⑨-H5：任务归属校验（兼 404）
+    _require_task_access(task_id, user)
     from src.domains.runtime.engine.task_log_stream import subscribe, unsubscribe, sse_frame
 
     async def gen():
-        # 1) 存量（断线/新开页 catch-up，seq 去重由前端 merge 保证）
         last_seq = since
         try:
             initial = list_task_messages(task_id, since=since)
@@ -198,9 +193,8 @@ async def stream_task_messages(task_id: str, request: Request,
                 last_seq = initial[-1].get("seq", last_seq)
         except Exception as e:
             log.warning(f"task-log stream: catch-up failed: {e}")
-        # 2) 实时订阅 + DB 增量尾随（跨 master 补发）
         q = await subscribe(task_id)
-        idle = 0.0  # 累计无消息时间，达 _HEARTBEAT_S 发 keepalive
+        idle = 0.0
         try:
             while True:
                 if await request.is_disconnected():
@@ -213,7 +207,6 @@ async def stream_task_messages(task_id: str, request: Request,
                         last_seq = _sq
                     idle = 0.0
                 except asyncio.TimeoutError:
-                    # 尾随查询：补发另一台 master 落库的增量（共享 DB）
                     try:
                         tailed = list_task_messages(task_id, since=last_seq)
                         for m in tailed:
@@ -240,7 +233,7 @@ async def stream_task_messages(task_id: str, request: Request,
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",  # 关 nginx 缓冲，保证流式实时
+            "X-Accel-Buffering": "no",
         },
     )
 

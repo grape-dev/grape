@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""ACP Wrapper — 在 CubeSandbox 沙箱内桥接 hermes acp。
-
-用 subprocess.Popen + OS 管道启动 hermes acp，完成完整 ACP 握手
-（initialize → session/new → session/prompt），把结果以 NDJSON 事件流
-输出到 stdout。PTY 只负责启动本脚本，ACP 协议在本脚本内部的管道上完成。
-
-对外接口：
-  输入：环境变量 GRAPE_TASK_PROMPT（任务 prompt）
-        环境变量 GRAPE_TASK_CWD（工作目录，可选）
-        环境变量 GRAPE_TASK_TIMEOUT（超时秒数，可选，默认 600）
-        其他环境变量（HERMES_HOME, LLM_API_KEY 等）由调用方传入
-  输出（stdout）：NDJSON 事件流，每行一个 JSON 对象
-  输出（stderr）：调试日志
-  退出码：0=成功，1=ACP 协议错误，2=hermes 未找到，3=超时
-
-零第三方依赖，只用 Python 标准库。
-"""
 import json
 import os
 import select
@@ -25,10 +8,8 @@ import sys
 import threading
 import time
 
-# ── NDJSON 输出辅助 ──
 
 def emit(event: dict):
-    """输出一个 NDJSON 事件到 stdout，立即 flush。"""
     line = json.dumps(event, ensure_ascii=False)
     sys.stdout.write(line + "\n")
     sys.stdout.flush()
@@ -59,12 +40,10 @@ def emit_done(exit_code: int, stop_reason: str = "", session_id: str = "", error
           "session_id": session_id, "errors": errors or []})
 
 def log(msg: str):
-    """调试日志到 stderr。"""
     sys.stderr.write(f"[acp_wrapper] {msg}\n")
     sys.stderr.flush()
 
 
-# ── ACP JSON-RPC 消息解析 ──
 
 _UPDATE_TYPE_MAP = {
     "agentmessagechunk": "agent_message_chunk",
@@ -93,10 +72,6 @@ def _tool_name_from_title(title: str) -> str:
     return title
 
 def _tool_name_from_call_id(tool_call_id: str) -> str:
-    """按 toolCallId 前缀兜底解析真实工具名（Issue #5377，与 acp_tool_names 同口径）。
-
-    仅识别 edit-approval 前缀；未知前缀返回空串，不改变其他工具行为。
-    """
     key = str(tool_call_id or "").strip().lower()
     if key.startswith("edit-approval"):
         return "edit-approval"
@@ -118,10 +93,8 @@ def _extract_session_id(result) -> str:
     return ""
 
 
-# ── ACP Wrapper 主体 ──
 
 class ACPWrapper:
-    """极简 ACP 客户端：用 OS 管道跟 hermes acp 通信。"""
 
     def __init__(self, prompt: str, cwd: str, timeout: int):
         self.prompt = prompt
@@ -131,9 +104,9 @@ class ACPWrapper:
         self.session_id = ""
         self._next_id = 1
         self._lock = threading.Lock()
-        self._pending: dict = {}  # id → Event
-        self._results: dict = {}  # id → result
-        self._errors: dict = {}   # id → error str
+        self._pending: dict = {}
+        self._results: dict = {}
+        self._errors: dict = {}
         self._prompt_req_id = 0
         self._prompt_done = threading.Event()
         self._prompt_result = {}
@@ -154,7 +127,6 @@ class ACPWrapper:
         self._tool_use_ids: set = set()
 
     def _remember_tool_name(self, tool_call_id, tool_name) -> None:
-        """toolCallId → 工具名（strip 口径与 ACPToolNameCache 一致；unknown 不落缓存）。"""
         key = str(tool_call_id or "").strip()
         val = str(tool_name or "").strip()
         if not key or not val or val == "unknown":
@@ -176,7 +148,6 @@ class ACPWrapper:
         self.proc.stdin.flush()
 
     def _request(self, method: str, params: dict, wait_timeout: float = 60) -> tuple:
-        """发送请求，等待响应。返回 (result, error)。"""
         rid = self._next()
         evt = threading.Event()
         with self._lock:
@@ -201,23 +172,19 @@ class ACPWrapper:
             return None, f"{method} timeout after {wait_timeout}s"
 
     def _handle_line(self, line: str):
-        """处理从 hermes stdout 收到的一行 JSON-RPC 消息。"""
         try:
             raw = json.loads(line)
         except json.JSONDecodeError:
             return
 
-        # 1. Response（有 id，有 result/error）
         if "id" in raw and ("result" in raw or "error" in raw):
             self._handle_response(raw)
             return
 
-        # 2. Agent → client request（有 id，有 method）
         if "id" in raw and "method" in raw:
             self._handle_agent_request(raw)
             return
 
-        # 3. Notification（无 id，有 method）
         if "method" in raw and "id" not in raw:
             self._handle_notification(raw)
             return
@@ -258,7 +225,6 @@ class ACPWrapper:
         evt.set()
 
     def _handle_agent_request(self, raw: dict):
-        """处理 agent → client 的 JSON-RPC 请求（如 session/request_permission）。"""
         method = raw.get("method", "")
         rid = raw["id"]
 
@@ -291,7 +257,6 @@ class ACPWrapper:
             log(f"write response error: {e}")
 
     def _handle_notification(self, raw: dict):
-        """处理 session/update 通知。"""
         method = raw.get("method", "")
         if method not in ("session/update", "session/notification"):
             return
@@ -366,9 +331,6 @@ class ACPWrapper:
                     output_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)[:500]
                     emit_tool_result(output_text)
                 else:
-                    # Issue #5666：hermes 的 tool_call_update 常不带 rawOutput，
-                    # 无输出时也落一条 tool_result（至少 status 摘要），否则沙箱轮
-                    # tool_result 恒 0，工具结局无法与 tool_use 对账。
                     emit_tool_result(f"Tool {tool_name} {status}")
         elif update_type_norm == "turn_end":
             stop_reason = update.get("stopReason", "")
@@ -390,7 +352,6 @@ class ACPWrapper:
                 emit_reasoning(line)
 
     def _reader(self):
-        """非阻塞读 hermes stdout，逐行解析 JSON-RPC。"""
         assert self.proc is not None and self.proc.stdout is not None
         fd = self.proc.stdout.fileno()
         import fcntl
@@ -428,22 +389,18 @@ class ACPWrapper:
             log("reader EOF")
 
     def _stderr_reader(self):
-        """排空 stderr 管道，防止管道满导致死锁。"""
         assert self.proc is not None and self.proc.stderr is not None
         try:
             while True:
                 line = self.proc.stderr.readline()
                 if not line:
                     break
-                # stderr 日志直接转发到 wrapper 的 stderr（供调试）
                 sys.stderr.write(line.decode("utf-8", errors="replace"))
                 sys.stderr.flush()
         except Exception:
             pass
 
     def run(self) -> int:
-        """主流程：启动 hermes acp → 握手 → 发 prompt → 等完成 → 收尾。"""
-        # 1. 找到 hermes
         import shutil
         hermes_cmd = shutil.which("hermes") or shutil.which("hermes.cmd")
         if not hermes_cmd:
@@ -451,7 +408,6 @@ class ACPWrapper:
             emit_done(2, errors=["hermes not found"])
             return 2
 
-        # 2. 启动 hermes acp
         self.proc = subprocess.Popen(
             [hermes_cmd, "acp"],
             stdin=subprocess.PIPE,
@@ -468,7 +424,6 @@ class ACPWrapper:
         stderr_thread.start()
 
         try:
-            # 3. initialize 握手
             init_result, init_err = self._request("initialize", {
                 "protocolVersion": 1,
                 "clientInfo": {"name": "grape-agent", "version": "0.1.0"},
@@ -480,7 +435,6 @@ class ACPWrapper:
                 return 1
             log("initialized")
 
-            # 4. session/new
             cwd_arg = self.cwd if self.cwd else "."
             result, err = self._request("session/new", {
                 "cwd": cwd_arg,
@@ -493,12 +447,10 @@ class ACPWrapper:
             self.session_id = _extract_session_id(result) or ""
             log(f"session: {self.session_id[:12]}...")
 
-            # 清理残留 pending
             with self._lock:
                 for pid in list(self._pending.keys()):
                     self._pending.pop(pid, None)
 
-            # 5. session/prompt
             prompt_id = self._next()
             self._prompt_req_id = prompt_id
             with self._lock:
@@ -529,7 +481,6 @@ class ACPWrapper:
                     emit_done(3, stop_reason="timeout", session_id=self.session_id,
                               errors=[f"timeout after {self.timeout}s"])
                     return 3
-                # hermes 进程退出但没发 PromptResponse
                 if self._reader_done.is_set() and not self._prompt_done.is_set():
                     self._flush_text()
                     self._flush_thinking()
@@ -538,20 +489,17 @@ class ACPWrapper:
                     return 0
                 time.sleep(0.05)
 
-            # 7. 收尾
             self._flush_text()
             self._flush_thinking()
 
             stop_reason = self._prompt_result.get("stopReason", "end_turn")
             log(f"done: stopReason={stop_reason}")
 
-            # 关闭 stdin 让 hermes 退出
             try:
                 self.proc.stdin.close()
             except Exception:
                 pass
 
-            # 等待进程退出（grace 5s）
             try:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -576,7 +524,6 @@ class ACPWrapper:
             self._kill_proc()
 
     def _kill_proc(self):
-        """kill hermes 进程。"""
         if self.proc and self.proc.poll() is None:
             try:
                 os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)

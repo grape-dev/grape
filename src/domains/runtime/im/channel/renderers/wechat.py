@@ -1,27 +1,3 @@
-"""微信 CardRenderer：Card IR → 纯文本「标题 + 正文 + 编号选项」（Issue #1728 M3）。
-
-微信 ilink 通道**没有卡片、没有按钮、没有回调**（能力声明仅 direct/media/
-blockStreaming），因此本 renderer 是唯一形态：
-
-    【标题】
-    正文行…
-    1. 选项一
-    2. 选项二
-    回复数字选择
-
-映射（业务层零改动）：
-  - `title`   → `【标题】` 首行；
-  - `text`    → 原样正文（/repo 卡片正文自带 1..N 编号列表）；
-  - `fields`  → `键：值` 行；
-  - `divider` → `──────` 分隔行；
-  - `select`  → 占位行 + 编号选项；
-  - 动作类块/`card.actions`：带 `num` 参数或纯数字 label 的选项已在正文编号，
-    不重复编号；其余动作降级为「回复 `/cmd`」提示；url 动作输出链接；
-  - `page`    → `第 x/y 页`；`hint` → 末行提示。
-
-用户回数字后由既有 `_handle_selection`（pending selection）承担选择，
-本渠道**不新增**第二条选择逻辑（避免路径漂移）。
-"""
 from __future__ import annotations
 
 from ..card import Action, Card, action_payload, numbered_option_label, render_text
@@ -44,7 +20,6 @@ def _action_hint(action: Action) -> str:
 
 
 class WechatCardRenderer(CardRenderer):
-    """Card IR → 微信纯文本载荷（`{"text": ...}`）。"""
 
     def render(self, card: Card) -> RenderedCard:
         degraded: list[str] = []

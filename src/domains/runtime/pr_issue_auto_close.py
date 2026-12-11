@@ -1,18 +1,4 @@
 # -*- coding: utf-8 -*-
-"""Issue #6102：pulls create「合入后自动关闭」登记 + 合入事件原子关闭。
-
-背景：GitCode provider 把 `auto_close_issues` 翻译成原生 `close_related_issue`，
-上游在 PR **创建阶段**即关闭关联 Issue（而非合入时），导致开发链路尚未完成时
-Issue 提前进入终态、后续 A2A 交办被 `issue_closed` 拒绝、会话 token 无法重开。
-
-本模块把关闭时机收敛到本仓可控的 `pull_request_merged` 事件：
-
-1. ``register_pending_close``：建 PR 携带 ``auto_close_issues=true`` 时登记待关闭行
-   （status=pending），创建阶段**不**触发关闭。
-2. ``close_pending_on_merge``：``pull_request_merged`` 事件落地时按 PR 号认领 pending
-   行并逐条关闭关联 Issue（认领用 status pending→closing 的原子 UPDATE，避免重复关闭）。
-3. ``has_pending_close_for_issue``：A2A 生命周期门禁区分「真实收口」与「误提前关闭」。
-"""
 
 from datetime import datetime, timedelta, timezone
 
@@ -63,10 +49,6 @@ def _norm_issue_numbers(issue_numbers) -> list[str]:
 
 
 def register_pending_close(repo_key: str, pr_number, issue_numbers) -> int:
-    """登记 PR 合入后需自动关闭的关联 Issue（幂等覆盖）。
-
-    返回写入的 issue 数；``pr_number`` 非法或 issue 列表为空时不做任何事。
-    """
     try:
         pr_num = int(str(pr_number).strip())
     except (TypeError, ValueError):
@@ -102,7 +84,6 @@ def register_pending_close(repo_key: str, pr_number, issue_numbers) -> int:
 
 
 def has_pending_close_for_issue(repo_key: str, issue_number) -> bool:
-    """该 Issue 是否存在尚未合入执行的待关闭登记（存在=若已关闭则属提前误关）。"""
     ident = _norm_issue_numbers([issue_number])
     if not repo_key or not ident:
         return False
@@ -120,11 +101,6 @@ def has_pending_close_for_issue(repo_key: str, issue_number) -> bool:
 
 
 def was_autoclosed_on_merge(repo_key: str, issue_number) -> bool:
-    """Issue #6141：该 Issue 是否已被「PR 合入自动关闭」真实收口（reason=merged）。
-
-    仅合入触发的自动关单返回 True；人工关闭 / 创建阶段误提前关闭不放宽，供 A2A
-    生命周期门禁对「发布在途、尚未落盘」的 sre 交办做定向放行。
-    """
     ident = _norm_issue_numbers([issue_number])
     if not repo_key or not ident:
         return False
@@ -165,11 +141,6 @@ def _mark(repo_key: str, pr_num: int, ident: str, status: str, reason: str) -> N
 
 
 def _claim(repo_key: str, pr_num: int, ident: str) -> bool:
-    """原子认领一条待处理行（pending/failed/陈旧 closing→closing）。
-
-    仅 pending/failed/updated_at 早于陈旧窗口的 closing 可被认领；已被其它事件
-    认领且仍在进行的 closing 行返回 False，避免重复关闭。
-    """
     try:
         with db_lock:
             c = db.cursor()
@@ -189,7 +160,6 @@ def _claim(repo_key: str, pr_num: int, ident: str) -> bool:
 
 
 def _pending_rows(repo_key: str, pr_num: int) -> list[str]:
-    """列出需本次处理的 Issue：pending + failed（幂等重试）+ 陈旧 closing（中断回收）。"""
     try:
         with db_lock:
             c = db.cursor()
@@ -214,12 +184,6 @@ def _pending_rows(repo_key: str, pr_num: int) -> list[str]:
 
 
 def close_pending_on_merge(repo_key: str, pr_number) -> dict:
-    """``pull_request_merged`` 落地：认领并关闭该 PR 登记的待关闭 Issue。
-
-    关闭走仓库 bot 凭据（与 confirm-done 同源 VcsApiClient）；已 closed 视为成功。
-    合入事件重投会重试 failed 行与超过陈旧窗口的 closing 行，避免一次失败后永不关闭。
-    返回汇总 ``{"closed": [...], "failed": [...], "skipped": [...]}``。
-    """
     result = {"closed": [], "failed": [], "skipped": []}
     try:
         pr_num = int(str(pr_number).strip())

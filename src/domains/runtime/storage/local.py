@@ -1,10 +1,3 @@
-"""LocalStorage — 技能对象本地磁盘后端（OBS 未启用时单机可用）。
-
-见 docs/weekly-06/skill-local-storage-fallback-design.md：
-- 权威存储落盘 `SKILL_STORAGE_DIR`（默认 <部署根>/data/skills/）；
-- key 与 `skill_key(...)` 完全一致 → 本地路径 = `{root}/{object_key}`（含 OBS_PREFIX 段）；
-- 仅单机语义（无多实例共享需求）；集群应 `SKILL_STORAGE=obs` 或共享盘。
-"""
 import os
 import shutil
 
@@ -16,7 +9,6 @@ from src.domains.runtime.storage import (
 
 
 class LocalStorage(StorageBackend):
-    """磁盘对象存储后端：key → {root}/{key}。"""
 
     def __init__(self, root: str):
         self._root = os.path.abspath(root)
@@ -58,7 +50,6 @@ class LocalStorage(StorageBackend):
             return None
 
     def read_object(self, key: str) -> tuple[bytes | None, str, dict | None]:
-        """带分类读（Issue #4413 S3）：本地后端缺失=missing，读失败=upstream。"""
         try:
             p = self._path(key)
         except ValueError as e:

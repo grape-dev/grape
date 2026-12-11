@@ -141,6 +141,25 @@ def normalize_issue_ident(value) -> str:
     return ""
 
 
+def owner_scope_key(value) -> str:
+    """事件归属比较键：在 ``normalize_issue_ident`` 之上保留 PR 订阅伪 id 的身份。
+
+    ``normalize_issue_ident`` 把 ``#pr_<n>`` 等伪 id 一律归空（它们不是 Issue 号），
+    直接拿它做归属比较会把同仓不同 PR 判成相等；此函数对伪 id 返回去掉前导 ``#``
+    与空白后的原文本，使 ``#pr_123`` 与 ``#pr_456`` 可区分。真实 Issue 仍按
+    ``normalize_issue_ident`` 归一（容忍 ``#6409`` 与 ``6409`` 写法差异）。
+    返回空串表示无法作为归属依据，调用方应按「未声明」处理。
+    """
+    if value is None:
+        return ""
+    text = str(value).strip().lstrip("#").strip()
+    if not text:
+        return ""
+    if text.lower().startswith(PSEUDO_IDENT_PREFIXES):
+        return text
+    return normalize_issue_ident(value)
+
+
 def is_native_issue_ident(value) -> bool:
     """是否为平台原生 issue 编号（纯数字或字符串 ident）。
 

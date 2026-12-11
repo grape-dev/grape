@@ -1,23 +1,4 @@
 # -*- coding: utf-8 -*-
-"""CLI 能力探测共享 helper（PR #2272 F7 整改：#1190 已确立口径单源化）。
-
-`<cli> acp --help` 型能力判别的公共骨架，由 aishell_dsh_capable 与
-codearts_acp_capable 复用（此前两份各写一遍，codearts 侧缺缓存/告警/可调
-超时，每轮 discover 重复拉起子进程且失败静默——QA PR #2272 F7）。
-
-口径（继承 aishell_acp QA #1190 M1/I1/I2/I4 整改结论）：
-- 超时默认 20s（同仓 Windows 冷启动实测口径，hermes.exe 冷启 8s+ 实证），
-  env RUNTIME_ENGINE_CAP_TIMEOUT 可调（范围校验 + 非法值告警）；
-- 结果按 cli_path 进程内缓存，TTL 同 RUNTIME_PROBE_INTERVAL（默认 600s）；
-- 负面结论（exit≠0 / 无签名 / 异常）按 RUNTIME_PROBE_NEGATIVE_TTL
-  （默认 6h）负缓存；超时仍按短 TTL 重试（可能是真冷启动）；
-- 判 False 时 log.warning 一次（按 (cli_path, reason) 去重）；
-- 解码显式 utf-8+replace、判定读 stdout+stderr，防中文 Windows 默认编码
-  静默误判；stdin=DEVNULL 防交互式同名工具抢占父进程 stdin。
-
-引擎差异只允许出现在 judge 回调（能力签名/封禁文案判据）与 engine_label，
-不得另写超时/缓存/告警分支（B2 五源纪律：差异值须登记来源）。
-"""
 from __future__ import annotations
 
 import logging
@@ -28,9 +9,6 @@ log = logging.getLogger("devops-bot")
 
 
 def _env_float(name: str, default: float) -> float:
-    """env 数值解析：范围校验 + 非法值告警（QA #1230 I4——对齐
-    routes/runtime.py:206 既有口径 1~86400：非法/越界不再静默回退默认，
-    TTL<=0 等价关缓存会让发现层每轮重新拉起子进程，必须显式可见）。"""
     import os
     raw = os.environ.get(name, "")
     try:
@@ -55,13 +33,6 @@ def run_capability_probe(
     warned: set,
     default_timeout: float = 20.0,
 ) -> bool:
-    """跑一次带缓存/告警口径的 CLI 能力判别。
-
-    - judge(returncode, output_lower, tail) -> (capable: bool, reason: str)：
-      引擎各自的判据（reason 为 "" 时视为 capable=True）；
-    - cache / warned 由调用方的公开函数持有（进程内、按函数隔离，
-      形态 cli_path -> (monotonic_ts, capable, ttl_used)）。
-    """
     if not cli_path:
         return False
     timeout = _env_float("RUNTIME_ENGINE_CAP_TIMEOUT", default_timeout)

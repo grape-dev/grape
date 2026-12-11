@@ -1,10 +1,3 @@
-"""webhook 归一化声明位的默认值（Issue #5302 F-C 单一真源）。
-
-canonical 出口（读侧兜底）与平台卡 Builder（建卡默认）共用这一份，避免两处各自
-维护「正文回退链 / 内容键路径 / 对象族路径」的默认值而相互漂移。
-
-本模块只放常量，不 import 任何业务模块（无循环依赖）。
-"""
 from __future__ import annotations
 
 #: 正文回显位置的有序回退链（GitCode/GitLab: object_attributes.description；
@@ -16,7 +9,6 @@ DEFAULT_BODY_PATHS = (
     "changes.body.to",
 )
 
-#: 内容键路径（评论 id / 对象 id）
 DEFAULT_CONTENT_KEY_PATHS = (
     "comment.id",
     "object_attributes.id",

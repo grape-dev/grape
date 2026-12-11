@@ -1,32 +1,3 @@
-"""Issue #5132 / #5202：QA 复审派发前的「四元组幂等去重 / 下游 coding 运行中」门禁。
-
-Issue #5202 在 #5132 的 (PR, head_sha) 基础上显式加入 ``round`` 维度：幂等键为
-``(repo, pr_number, head_sha, round)``，同 head 不同轮次（r5→r6）合法放行；
-上游 ``idempotency_key``（``*-qa-r<N>``）下沉为派发判据，head_sha 文本提取失败
-时仍可凭同键命中。
-
-背景：同一 PR head 未变更且下游 coding 仍 running/queued 时，a2a_event 仍会重复
-触发 QA 复审，重复产出审查报告并重复尝试 A2A 交办，浪费算力且可能产生相互矛盾
-的审查结论。
-
-本模块是 #5034（coding 派发按最新 QA verdict head 门禁）在 QA 复审触发侧的对称
-补全，复用同一状态源（events 表 a2a_event payload）：
-
-1. ``evaluate_qa_review_dispatch``：QA 派发前判定，``action`` ∈
-   ``allow`` / ``dedupe`` / ``delay``：
-   - 同 PR 最新一条 QA 事件已完成且被审 head 与 PR 当前 head 一致 → ``dedupe``；
-   - 同 PR 下游 coding 事件仍 running/queued → ``delay``（合并/延迟，待其终态）；
-   - head 已变化 / 无历史 QA → ``allow``；
-   - ``force=true`` 显式复审 → ``allow`` 并记录旁路原因；
-   - 任一状态读取/解析异常 → fail-open ``allow`` 并告警（门禁故障不得阻断复审）。
-
-Issue #5379：``exclude_seq`` 是发起方自身事件（source=self）。自身事件不构成对目标
-节点的真实占用，必须精确排除，否则 coding 在自己事件 running 期间向空闲 qa 发起
-重审会被自己的事件判成「下游 active」，形成 qa↔coding 互相 downstream_running
-的死锁。``delay`` 结果同时返回 ``blocking_seqs``，供拒绝响应/排队精确等待全部阻塞。
-2. ``qa_review_gate_markers``：把门禁判定结果转成可查询的 payload 标记，
-   随 qa 事件或跳过响应落库，满足「是否命中幂等跳过」可追溯。
-"""
 from __future__ import annotations
 
 from src.kernel.config import log
@@ -57,20 +28,11 @@ def _normalize_pr(pr_number) -> str:
 
 
 def _is_completed(status) -> bool:
-    """事件状态是否为「已完成」终态。"""
     return str(status or "").strip() in _QA_COMPLETED_STATUS
 
 
 def _candidate_dedupe(candidate: dict, cur_key: str, live_sha: str,
                       exclude_seq: int) -> tuple[bool, int, str, int, str]:
-    """候选 QA 事件是否与本次派发命中同一 ``(head_sha, round)`` 元组。
-
-    命中条件：事件已完成、非发起方自身事件，且
-    (a) 被审 head 与实时 head 对齐（head 维度），或
-    (b) 幂等键完全相同（head_sha 文本提取失败时的键兜底，Issue #5202）。
-    返回 ``(hit, seq, head_sha, round, idempotency_key)``；seq/round/key 供
-    dedupe 分支统一回填，避免复用错误轮次的结论。
-    """
     if not candidate:
         return False, 0, "", 0, ""
     seq = int(candidate.get("seq") or 0)
@@ -103,18 +65,6 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
                                 exclude_seq: int = 0, force: bool = False,
                                 idempotency_key: str = "",
                                 dispatch_payload: dict | None = None) -> dict:
-    """QA 复审派发前门禁判定（Issue #5202：幂等键显式加入 round 维度）。
-
-    返回 ``{action, reason, head_sha, round, last_qa_seq, last_qa_head_sha,
-    last_qa_round, idempotency_key, last_qa_idempotency_key, idempotency_key_hit,
-    last_qa_status, downstream_seq, downstream_status, blocking_seqs}``；
-    ``action`` ∈ allow/dedupe/delay。
-
-    幂等四元组 ``(repo, pr_number, head_sha, round)``：同四元组已有已完成 QA
-    结论 → ``dedupe``；同 head 但上游幂等键轮次不同（r5→r6）→ 放行，无需
-    ``force=true``。下游 coding running/queued 且本轮未命中同轮结论 → ``delay``，
-    返回全部阻塞 seq 供排队/重试。状态读取/解析异常均 fail-open 并告警。
-    """
     out = {"action": "allow", "reason": "", "head_sha": "", "round": 0,
            "last_qa_seq": 0, "last_qa_head_sha": "", "last_qa_round": 0,
            "idempotency_key": "", "last_qa_idempotency_key": "",
@@ -275,7 +225,6 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
 
 
 def qa_review_gate_markers(gate: dict) -> dict:
-    """门禁判定结果 → 可查询 payload 标记（仅在非空判定时写入）。"""
     if not isinstance(gate, dict):
         return {}
     action = str(gate.get("action") or "")

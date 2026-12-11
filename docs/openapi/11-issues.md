@@ -476,7 +476,8 @@ Issue 对象字段：
 > 新版 grape CLI 对非数字且非合法伪 id 的 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
 > worker 启动会核对 CLI 版本，版本线陈旧时提示升级（不阻断启动）。
 > **无法唯一映射时的替代入口（Issue #6197）**：伪 id 对应的 PR 在本仓库无订阅事件时，服务端返回
-> 404 结构化错误 `{"detail":{"code":404,"reason":"pr_subscription_not_found","message":"...","hint":"..."}}`，
+> 404 降级体 `{"detail":{"code":404,"reason":"pr_ticket_not_found","message":"...","pr_ticket_ids":[],"fallback":{...},"hint":"..."}}`
+> （Issue #6197 存在性判定在前、Issue #3593 降级契约；`hint` 含 `pr_subscription_not_found` 语义与替代入口），
 > `hint` 明确指出改用 PR 评论承载审核结论（`grape git-repo pulls comments create --number <pr_num>`）。
 > 调用方按 `hint` 处置，不要把该 404 当作「无说明报错」重试。
 
@@ -1082,7 +1083,8 @@ Issue 对象字段：
 > 新版 grape CLI 对非数字且非合法伪 id 的 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
 > worker 启动会核对 CLI 版本，版本线陈旧时提示升级（不阻断启动）。
 > **无法唯一映射时的替代入口（Issue #6197）**：伪 id 对应的 PR 在本仓库无订阅事件时，服务端返回
-> 404 结构化错误 `{"detail":{"code":404,"reason":"pr_subscription_not_found","message":"...","hint":"..."}}`，
+> 404 降级体 `{"detail":{"code":404,"reason":"pr_ticket_not_found","message":"...","pr_ticket_ids":[],"fallback":{...},"hint":"..."}}`
+> （Issue #6197 存在性判定在前、Issue #3593 降级契约；`hint` 含 `pr_subscription_not_found` 语义与替代入口），
 > `hint` 明确指出改用 PR 评论承载审核结论（`grape git-repo pulls comments create --number <pr_num>`）。
 > 调用方按 `hint` 处置，不要把该 404 当作「无说明报错」重试。
 

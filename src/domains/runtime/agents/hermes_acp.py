@@ -1,24 +1,3 @@
-"""Hermes ACP 后端：通过 JSON-RPC over stdin/stdout 与 hermes 通信。
-
-学习 multica 的 hermes ACP 集成模式，替代旧的 `hermes chat -q -v` CLI 文本解析。
-
-核心优势：
-1. 结构化 JSON-RPC 通信，不需要正则解析文本输出
-2. hermes ACP 模式内部线程模型更简单，不触发 CLI 模式的 futex 死锁
-3. state.db 按 conversation 隔离（per-issue 独立文件），不同 issue 间不争锁
-4. 工具调用/消息/思考都是结构化事件，无需 guess parse
-
-ACP 协议流程：
-  1. 启动 `hermes acp` 子进程
-  2. 发 initialize → 握手
-  3. 发 session/new（或 session/resume 续接）→ 获取 sessionId
-  4. 发 session/prompt → 等 PromptResponse（stopReason）
-  5. 期间收 session/update 通知（agent_message_chunk / tool_call / tool_call_update / agent_thought_chunk）
-  6. 处理 session/request_permission（自动批准 allow_once）
-  7. stdin EOF → hermes 退出
-
-通信格式：每行一个 JSON-RPC 消息（NDJSON over stdin/stdout）
-"""
 
 import os
 
@@ -44,18 +23,11 @@ import shlex
 import select as _select_mod
 from typing import Generator, Protocol, Callable
 from src.kernel.config import log
-# Issue #4346：session/new 失败文案统一带稳定分类标记（服务端按标记分流
-# ENGINE_UNREACHABLE / SESSION_CREATE_BLOCKED / ENGINE_MISCONFIGURED）。
 from src.domains.runtime.engine.session_guard import format_session_error as _format_session_error
 
 _bwrap_fail_notified = False
 
 def _note_bwrap_fail_once(message: str) -> None:
-    """issue #500：bwrap 包装失败告警只发一次（后续降 DEBUG），防逐命令刷屏。
-
-    放在调用方模块（而非 src.domains.runtime.agents.sandbox）是因为本函数需覆盖 sandbox
-    自身导入失败的场景，此时不能依赖 sandbox 内的助手。
-    """
     global _bwrap_fail_notified
     if _bwrap_fail_notified:
         log.debug(message)
@@ -64,18 +36,6 @@ def _note_bwrap_fail_once(message: str) -> None:
     log.warning(message)
 
 def _global_timeout_for(max_exec_seconds: float, env: dict | None = None) -> float:
-    """hermes ACP 内循环全局墙钟上限（#282 对齐修复）。
-
-    取 RUNTIME_TASK_TIMEOUT（与 src/domains/runtime/engine/agent.py 任务级看门狗同一配置源、
-    同默认值），下限保护 max_exec_seconds——全局上限始终 ≥ 静默超时窗口，
-    防止配置异常把全局上限压到静默超时之下。
-    旧逻辑 `max_exec_seconds * 2`（=1200s 写死倍率）会在长任务 20 分钟处
-    硬切仍在正常输出的任务，已废弃。
-
-    Issue #470：任务级 env 优先（服务端经 env_extra 注入的统一配置值），
-    os.environ 次之（worker runtime.env 手动调参/测试），默认 3600——
-    与同文件 _silent_timeout_for(env) 模式一致（#378/#416 先例）。
-    """
     _src = (env or {}).get("RUNTIME_TASK_TIMEOUT") or os.environ.get("RUNTIME_TASK_TIMEOUT")
     try:
         _v = float(_src) if _src not in (None, "") else 3600.0
@@ -90,16 +50,6 @@ def _global_timeout_for(max_exec_seconds: float, env: dict | None = None) -> flo
 PREMATURE_END_MARKER = "[PREMATURE_END_TURN]"
 
 def _text_incomplete_timeout_for() -> float:
-    """text 静默且无收尾记录时的等待上限（默认 300s，与 tool 静默窗口对齐）。
-
-    语义：模型输出 text 后 60s 无事件只说明「暂时没输出」，不代表干完了——可能正在
-    生成一个大 tool call（补丁/大文件），这期间 hermes 不会发任何 ACP 事件。
-    因此：
-      · ≤60s 静默：按原逻辑先查完成证据；
-      · 60s ~ 本上限：无证据也继续等（不再判完成、不再掐会话）；
-      · 超过本上限仍无证据：按「疑似提前结束」收尾（exit 0 + [PREMATURE_END_TURN] 标记）。
-    可用 RUNTIME_TEXT_SILENT_TIMEOUT 覆盖（设成 ≤60 即退回旧的 60s 判完成行为）；解析失败回退 300。
-    """
     try:
         _v = float(os.environ.get("RUNTIME_TEXT_SILENT_TIMEOUT", "300"))
     except Exception:
@@ -107,12 +57,6 @@ def _text_incomplete_timeout_for() -> float:
     return max(_v, 0.0)
 
 def _silent_timeout_for(env: dict | None = None) -> float:
-    """hermes ACP 工具静默超时（HERMES_SILENT_TIMEOUT env 可调，默认 300s）。
-
-    与 hwcloud_acp RUNTIME_TOOL_SILENT_TIMEOUT 同模式——任务级 env 注入
-    （src/domains/runtime/engine/agent.py _execute_task 按 agent_type setdefault，coding/qa=1200s）。
-    env 优先（任务级），os.environ 次之（手动调参/测试），默认 300s。
-    """
     _silent_src = (env or {}).get("HERMES_SILENT_TIMEOUT") or \
         os.environ.get("HERMES_SILENT_TIMEOUT", "300")
     try:
@@ -121,11 +65,6 @@ def _silent_timeout_for(env: dict | None = None) -> float:
         return 300.0
 
 def _init_timeout_for(env: dict | None = None) -> float:
-    """hermes ACP initialize 握手超时（HERMES_INIT_TIMEOUT env 可调，默认 100s）。
-
-    issue #416（T6）：引擎冷启动慢导致 initialize 100s 固定超时直接失败、不可重试。
-    env 优先（任务级），os.environ 次之，默认 100s；解析失败回退 100。
-    """
     _src = (env or {}).get("HERMES_INIT_TIMEOUT") or \
         os.environ.get("HERMES_INIT_TIMEOUT", "100")
     try:
@@ -134,11 +73,6 @@ def _init_timeout_for(env: dict | None = None) -> float:
         return 100.0
 
 def _init_retries_for(env: dict | None = None) -> int:
-    """initialize 超时后的重试次数（HERMES_INIT_RETRIES env 可调，默认 1，≥0）。
-
-    issue #416：冷启动慢可自愈——超时后按配置重发 initialize（进程存活时），
-    默认重试 1 次；设 0 关闭重试。
-    """
     _src = (env or {}).get("HERMES_INIT_RETRIES") or \
         os.environ.get("HERMES_INIT_RETRIES", "1")
     try:
@@ -147,12 +81,10 @@ def _init_retries_for(env: dict | None = None) -> int:
         return 1
 
 class HermesACPBackend:
-    """Hermes ACP 后端 — 不走 build_args/parse_output，直接 stream_execute yield 事件。"""
     name = "hermes"
     binary = "hermes"
-    prompt_via_stdin = False  # ACP 模式不用 stdin 传 prompt，用 JSON-RPC
+    prompt_via_stdin = False
 
-    # ===== [沙箱迁移] ProtocolAware / PTYAware（云沙箱路径 isinstance 能力检查用）=====
 
     @property
     def protocol(self) -> str:
@@ -165,17 +97,12 @@ class HermesACPBackend:
         return True
 
     def pty_use_ndjson_common(self) -> bool:
-        return False  # ACP 不走 NDJSON 公共模块
+        return False
 
     def pty_prepare_env(self, env: dict, session_id: str) -> None:
-        pass  # ACP 无额外 env 注入（hermes 引擎云沙箱 PTY 路径无前置 env 需求）
+        pass
 
     def build_remote_invocation(self, prompt: str, session_id: str = "") -> tuple[list[str] | str, str | None]:
-        """hermes ACP：命令行只传 hermes acp，prompt 通过 stdin JSON-RPC 传。
-
-        ACP 协议不走命令行参数传 prompt——通过 stdin 发 JSON-RPC 消息
-        （initialize + session/prompt），hermes 进程从 stdin 读取。
-        """
         import json as _json
         _init_msg = _json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         _prompt_msg = _json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/prompt", "params": {"prompt": prompt}})
@@ -188,7 +115,6 @@ class HermesACPBackend:
         env["DEVOPS_SKILLS_DIR"] = SKILLS_DIR
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
-        # ACP 模式自动批准工具执行（等效旧 --yolo）
         env["HERMES_YOLO_MODE"] = "1"
         # 2026-10-28 止血（initialize 100s 超时）：ACP 子进程禁止 pm 懒安装——
         # 隔离 home 里依赖/运行时由 overlay symlink 共享源 home（见
@@ -207,19 +133,6 @@ class HermesACPBackend:
         max_exec_seconds: int = 600,
         agent_label: str = "",
     ) -> Generator:
-        """ACP 协议执行，yield (event_type, data) 事件。
-
-        事件类型与 stream_agent 兼容：
-        - ("step_start", str)
-        - ("text", str)
-        - ("reasoning", str)
-        - ("tool_use", {"tool": str, "input": dict})
-        - ("tool_finish", {"text": str, "tool": str, "tool_call_id": str})
-        - ("tool_result", str)
-        - ("step_finish", str)
-        - ("usage", dict)   # issue #727：PromptResponse result.usage 直报（LLM 用量采集）
-        - ("done", {"exit_code": int, "text": str, "oc_session_id": str, "errors": list, "stderr": str})
-        """
         label = f"{agent_label} " if agent_label else ""
         agent_cmd = shutil.which(self.binary) or shutil.which(self.binary + ".cmd")
         if not agent_cmd:
@@ -230,10 +143,6 @@ class HermesACPBackend:
             })
             return
 
-        # ── 准备 HERMES_HOME overlay（学习 multica 的 per-task overlay 机制）──
-        # state.db 按 cwd 隔离（per-conversation 独立文件），不同会话间不争锁。
-        # 使用基于 cwd 的稳定路径（非随机临时目录），使 state.db 在任务结束后持久化，
-        # 下次同一 cwd 执行时 session/resume 能找到历史会话数据（chat-ctx-fix §方向一）。
         import hashlib
         src_home = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
         # 2026-11-20 Windows 修复：symlink 需要 SeCreateSymbolicLinkPrivilege，
@@ -244,7 +153,7 @@ class HermesACPBackend:
         # 非 POSIX 平台直接复用原 HERMES_HOME，不建 overlay：worker 一次只跑一个
         # 任务，state.db 无并发争用，牺牲 per-task 隔离换功能可用。
         _use_overlay = _overlay_supported()
-        _shared_home_mode = False  # 回退共享 home 时串行化（state.db 单文件）
+        _shared_home_mode = False
         if _use_overlay:
             _cwd_hash = hashlib.md5((cwd or ".").encode()).hexdigest()[:12]
             # 使用当前用户家目录下的缓存目录，避免 /tmp 多用户权限冲突（issue #238）
@@ -253,8 +162,6 @@ class HermesACPBackend:
             iso_home = os.path.join(_hermes_homes_root, _cwd_hash)
             os.makedirs(iso_home, exist_ok=True)
 
-            # symlink 镜像共享 home 的内容（学习 multica mirrorSharedHermesHome）
-            # 只覆写 state.db（task-local）和 config.yaml（tool_progress=new）
             _build_notes = _build_overlay_home(iso_home, src_home)
             # issue #439 worker 写前兜底：可写目录必须是真实目录（reparse point 会触发
             # Windows 提权引擎 hermes_dir_acl 拒绝授权）。覆盖存量 home 与构建后竞态。
@@ -312,7 +219,6 @@ class HermesACPBackend:
 
         log.info(f"{label}hermes ACP starting: HERMES_HOME={iso_home} cwd={cwd}")
 
-        # ── 启动 hermes acp 子进程 ──
         _popen_kwargs = {}
         if hasattr(os, "getpgid"):
             _popen_kwargs["start_new_session"] = True
@@ -343,7 +249,6 @@ class HermesACPBackend:
             cwd=cwd, env=proc_env, bufsize=0, **_popen_kwargs
         )
 
-        # 注册到全局进程表（供 shutdown 时终止）—— 延迟导入避免循环引用
         try:
             from src.domains.runtime.engine.executor import _track_proc, _untrack_proc, _safe_terminate
         except ImportError:
@@ -361,12 +266,9 @@ class HermesACPBackend:
         else:
             _stderr_tail = None
 
-        # TaskResourceStack: unified resource lifecycle (effect/dispose pattern)
         from src.domains.runtime.engine.resource_stack import TaskResourceStack
         _res = TaskResourceStack(task_id="", cwd=cwd)
         if _use_overlay:
-            # 非 overlay（Windows）时 iso_home 就是用户真实 HERMES_HOME；
-            # 注册为清理目标会在 dispose 时 rmtree 掉共享 home。绝不注册。
             _res.track_overlay(iso_home)
         _res.track_proc(proc)
 
@@ -382,22 +284,19 @@ class HermesACPBackend:
         _CHAT_IDLE_SECONDS = 5
         _chat_first_text_time = 0.0
         _chat_last_text_time = 0.0
-        # 判断是否 chat 任务：env 里有 DEVOPS_EVENT_TYPE=chat 或 AGENT_NAME 含 chat
         _is_chat_task = False
         if env:
             _evt = env.get("DEVOPS_EVENT_TYPE", "") or ""
             _ag = env.get("AGENT_NAME", "") or ""
             _is_chat_task = (_evt == "chat") or ("chat" in _ag.lower())
 
-        # ── ACP JSON-RPC 客户端 ──
         client = _HermesACPSimpleClient(
             stdin=proc.stdin,
             stdout=proc.stdout,
             label=label,
-            on_message=lambda msg_type, content: None,  # 占位，下面重新设
+            on_message=lambda msg_type, content: None,
         )
 
-        # 事件队列：reader 线程 → 主循环
         event_queue: list[tuple[str, object]] = []
         queue_lock = threading.Lock()
         reader_done = threading.Event()
@@ -405,10 +304,9 @@ class HermesACPBackend:
         prompt_result: dict = {}
         prompt_error: str = ""
 
-        # 文本缓冲区：ACP 每次只发几个 token 的 chunk，需要缓冲到换行或一定长度再 flush
         _text_buf = []
         _think_buf = []
-        _BUF_MAX = 200  # 字符上限，避免过长不 flush
+        _BUF_MAX = 200
 
         def _flush_text():
             if _text_buf:
@@ -426,13 +324,10 @@ class HermesACPBackend:
                     _enqueue("reasoning", line)
 
         def _on_message(msg_type: str, content):
-            """ACP 通知回调 → 缓冲 chunk，换行或积累到 _BUF_MAX 再 flush"""
             if msg_type == "text":
                 _text_buf.append(content)
                 if "\n" in content or sum(len(s) for s in _text_buf) >= _BUF_MAX:
                     _flush_text()
-                    # chat 任务不输出 JSON 记录块，用 text 输出稳定检测：
-                    # 记录首次有 text 的时间，连续 _CHAT_IDLE_SECONDS 无新 text → 认为已完成
                     if _is_chat_task and collected_text and not prompt_done.is_set():
                         nonlocal _chat_first_text_time, _chat_last_text_time
                         if _chat_first_text_time == 0:
@@ -449,7 +344,7 @@ class HermesACPBackend:
                 if "\n" in content or sum(len(s) for s in _think_buf) >= _BUF_MAX:
                     _flush_thinking()
             elif msg_type == "tool_use":
-                _flush_text()   # 工具调用前 flush 残留文本
+                _flush_text()
                 _flush_thinking()
                 _enqueue("tool_use", content)
             elif msg_type == "tool_finish":
@@ -473,12 +368,8 @@ class HermesACPBackend:
             prompt_done.set(),
         )
 
-        # ── reader 线程：非阻塞读 stdout（readline 在 hermes acp 下会阻塞）──
-        # hermes acp 一次性 flush 多行 JSON-RPC，Python readline 只读第一行就阻塞。
-        # 用 select + 非阻塞 read 代替。
         import select as _select
         _fd = proc.stdout.fileno()
-        # Windows 没有 fcntl
         import sys as _sys
         if _sys.platform != "win32":
             import fcntl as _fcntl
@@ -533,10 +424,6 @@ class HermesACPBackend:
         reader_thread = threading.Thread(target=_reader, daemon=True)
         reader_thread.start()
 
-        # stderr reader 线程：持续排空 stderr 管道，防止管道缓冲区满导致死锁
-        # Windows 管道缓冲区约 4KB，hermes ACP 启动时输出大量 stderr 日志
-        # 不排空会导致 hermes 进程阻塞在 stderr 写入上，stdout 不再输出 → 管道死锁
-        # issue #416：采集改尾采（末尾 ≥2000B，崩溃栈在末尾），不再只保前 200/500B
         def _stderr_reader():
             try:
                 while True:
@@ -579,7 +466,6 @@ class HermesACPBackend:
                                 f"{init_err}, retrying (timeout={_INIT_TIMEOUT:.0f}s)")
             if init_err:
                 error_events.append(init_err)
-                # 等 stderr 尾巴读尽（进程已 EOF 时立即返回；活着则最多 2s）
                 try:
                     stderr_thread.join(timeout=2)
                 except Exception:
@@ -589,7 +475,6 @@ class HermesACPBackend:
 
             log.info(f"{label}hermes ACP initialized")
 
-            # ── 2. session/new 或 session/resume ──
             yield ("step_start", "Step 1 started (session: ACP)")
             cwd_arg = cwd if cwd else "."
             if session_id:
@@ -609,15 +494,6 @@ class HermesACPBackend:
                         return
                     new_session_id = _extract_session_id(result) or ""
                 else:
-                    # Hermes ACP does NOT report an error for an unknown session: the server
-                    # silently creates a fresh session but returns a result WITHOUT a
-                    # sessionId (only models/modes). A successful resume echoes the same id
-                    # in _meta.hermes.sessionProvenance.acpSessionId.
-                    # Keeping the stale id here means session/prompt hits "session not
-                    # found" and the server answers stopReason=refusal with no text, which
-                    # surfaces to users as an empty assistant turn.
-                    # So: when resume returns no session id, always fall back to session/new
-                    # and never prompt with the stale id.
                     new_session_id = _extract_session_id(result)
                     if not new_session_id:
                         log.warning(
@@ -642,12 +518,10 @@ class HermesACPBackend:
                 new_session_id = _extract_session_id(result) or ""
             log.info(f"{label}hermes ACP session: {new_session_id[:12]}...")
 
-            # 清理残留的 _pending entry
             with client._lock:
                 for _pid in list(client._pending.keys()):
                     client._pending.pop(_pid, None)
 
-            # ── 3. session/prompt（fire-and-forget）──
             with client._lock:
                 _prompt_id = client._next_id
                 client._next_id += 1
@@ -676,13 +550,13 @@ class HermesACPBackend:
             # 与 hwcloud_acp RUNTIME_TOOL_SILENT_TIMEOUT 同模式——任务级 env 注入
             # （src/domains/runtime/engine/agent.py _execute_task 按 agent_type setdefault，coding/qa=1200s）。
             _SILENT_TIMEOUT = _silent_timeout_for(env)
-            _TEXT_SILENT_TIMEOUT = 60  # text 输出后静默 60s → 先做一次「完成证据」检查
-            _TEXT_INCOMPLETE_TIMEOUT = _text_incomplete_timeout_for()  # 无证据时最多再等到这里 → 按疑似提前结束收尾
+            _TEXT_SILENT_TIMEOUT = 60
+            _TEXT_INCOMPLETE_TIMEOUT = _text_incomplete_timeout_for()
             _GLOBAL_TIMEOUT = _global_timeout_for(max_exec_seconds, env)
-            _last_event_type = ""   # 记录最后一次事件类型
-            _timeout_secs = None    # Issue #494：触发超时的实际上限秒数（归因文案用）
-            _rec_check_n = -1       # 已完成收尾记录检查的 collected_text 长度（避免静默期每 50ms 重复解析）
-            _rec_ok = False         # 是否已检测到收尾记录（actions + conclusion）
+            _last_event_type = ""
+            _timeout_secs = None
+            _rec_check_n = -1
+            _rec_ok = False
             _silent_wait_logged = False
 
             while True:
@@ -708,7 +582,6 @@ class HermesACPBackend:
                         log.info(f"{label}hermes ACP reader EOF with {len(collected_text)} text chunks, assuming done")
                         prompt_result["stopReason"] = "end_turn"
                         break
-                    # issue #416（E7）：启动即死必须可诊断——errors 记退出码
                     _rc_early = proc.poll()
                     error_events.append(
                         f"hermes exited rc={_rc_early if _rc_early is not None else 'unknown'} "
@@ -759,7 +632,6 @@ class HermesACPBackend:
 
                 time.sleep(0.05)
 
-            # ── 5. 收尾 ──
             _flush_text()
             _flush_thinking()
 
@@ -803,13 +675,11 @@ class HermesACPBackend:
                         yield (et, data)
                     event_queue.clear()
 
-            # 关闭 stdin 让 hermes 退出
             try:
                 proc.stdin.close()
             except Exception:
                 pass
 
-            # 等待进程退出（grace 5s）
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -824,10 +694,8 @@ class HermesACPBackend:
                         yield (et, data)
                     event_queue.clear()
 
-            # issue #416：stderr 尾巴（末尾 ≥2000B，崩溃栈在末尾），不再保头 500B
             stderr_output = _stderr_text()
 
-            # exit_code 判定
             if stop_reason == "end_turn" and not error_events:
                 exit_code = 0
             elif stop_reason == "premature_end":
@@ -843,10 +711,6 @@ class HermesACPBackend:
             elif stop_reason == "error":
                 exit_code = -1
             elif stop_reason == "refusal":
-                # refusal with no text: the session does not exist / the engine refused the
-                # request. Previously it fell through to the final else and was reported as
-                # exit 0 "success with empty output", so the UI showed only an empty
-                # assistant turn and there was nothing to diagnose afterwards.
                 error_events.append(
                     f"ACP refused the request (stopReason=refusal, session={new_session_id[:12]}...): "
                     "the session does not exist or the engine rejected it; no output produced")
@@ -863,7 +727,6 @@ class HermesACPBackend:
                 error_events.append(f"hermes exited rc={_rc_final}")
 
             full_text = "\n".join(collected_text)
-            # JSON 鲁棒拼接：修复 flush 边界 \n 导致的字段名断裂、缺闭合 } 等
             if _detect_structured_output(full_text):
                 _fixed = _robust_join_json(collected_text)
                 if _fixed and _detect_structured_output(_fixed):
@@ -888,8 +751,6 @@ class HermesACPBackend:
                 "errors": error_events,
                 "stderr": stderr_output,
                 "backend": "hermes",
-                # Issue #6128：引擎自报错误（stopReason=error）不是信号终止，
-                # worker 侧据此标注 self_reported_error，不合成 SIGHUP。
                 "self_reported_error": stop_reason == "error",
             })
 
@@ -902,22 +763,17 @@ class HermesACPBackend:
                 "errors": error_events, "stderr": _stderr_text(),
             })
         finally:
-            # Unified cleanup via TaskResourceStack (replaces scattered _untrack_proc + _cleanup_overlay)
             try:
                 proc.stdin.close()
             except Exception:
                 pass
             if proc.poll() is None:
                 _safe_terminate(proc, f"{label}hermes ACP")
-            # 不再 dispose overlay 目录：iso_home 现在是稳定路径（基于 cwd hash），
-            # state.db 需要持久化供下次 session/resume 使用（chat-ctx-fix §方向一）。
-            # 只杀进程，不删目录。
             _res.dispose(kill_procs=False, keep_overlays=True)
             try:
                 if _locked:
                     _SHARED_HOME_LOCK.release()
             except (NameError, RuntimeError) as _le:
-                # 任务在加锁前就失败（异常早于 _locked 赋值）时无事可做
                 log.debug(f"{label}hermes ACP: shared-home lock release skipped: {_le}")
 
 # ═══════════════ [P0-1/A5] ACP 客户端单源化（2026-11-13 spec）═══════════════
@@ -933,20 +789,11 @@ from src.domains.runtime.agents.acp_client import (  # noqa: F401
 
 
 class _HermesACPSimpleClient(_ACPSimpleClientBase):
-    """hermes 版 ACP 客户端 = 单源机制 + hermes quirk 覆写（不复制基类代码）。
-
-    quirk（issue #976）：hermes acp_adapter 对 write_file/patch 等 polished tools
-    只发 content diff 块不发 rawInput——入参走 _extract_tool_call_input 四级提取；
-    name/title 皆解析不到时产出占位 tool_use 事件（不静默丢弃，任务日志可感知缺口）。
-    """
 
     def _process_tool_call(self, update: dict):
         tool_call_id = update.get("toolCallId", "")
         name = update.get("name", "")
         title = update.get("title", "")
-        # issue #976：按 ACP 语义读取工具入参（rawInput → input → parameters →
-        # content 文本/diff 块），hermes 0.9-0.20 的 acp_adapter 对 write_file/patch
-        # 等 polished tools 只发 content diff 块不发 rawInput，落库恒为空即此因。
         raw_input = _extract_tool_call_input(update)
         tool_name = _tool_name_from_title(title) or name
         if tool_name:
@@ -964,7 +811,6 @@ class _HermesACPSimpleClient(_ACPSimpleClientBase):
                 self._tool_use_ids.add(tool_call_id)
 
     def _tool_input_from_update(self, update: dict) -> dict:
-        """Issue #5377：补齐 edit-approval 的 tool_use 时沿用 #976 入参提取口径。"""
         return _extract_tool_call_input(update)
 
 
@@ -972,14 +818,6 @@ class _HermesACPSimpleClient(_ACPSimpleClientBase):
 _TOOL_INPUT_MAX_BYTES = int(os.environ.get("HERMES_TOOL_INPUT_MAX_BYTES") or 262144)
 
 def _extract_tool_call_input(update: dict) -> dict:
-    """issue #976：按 ACP 语义提取 tool_call 入参。
-
-    优先级：rawInput → input → parameters → content 文本/diff 块。
-    hermes acp_adapter 对 write_file/patch 等工具（_POLISHED_TOOLS）不携带
-    rawInput，但会把完整 diff（path/oldText/newText）放进 content 块，这里
-    统一还原为 {path, content}（write）/ {path, old, new}（patch）。
-    超限裁剪走 _clip_tool_input（带 truncated/original_bytes/sha256 前缀）。
-    """
     for key in ("rawInput", "input", "parameters"):
         val = update.get(key)
         if isinstance(val, dict) and val:
@@ -994,7 +832,6 @@ def _extract_tool_call_input(update: dict) -> dict:
     return _clip_tool_input(_input_from_content_blocks(update.get("content")))
 
 def _input_from_content_blocks(content) -> dict:
-    """从 ACP tool_call 的 content 块（diff / text）还原入参。"""
     if not isinstance(content, list):
         return {}
     edits: list[dict] = []
@@ -1023,12 +860,6 @@ def _input_from_content_blocks(content) -> dict:
     return {}
 
 def _clip_tool_input(inp: dict) -> dict:
-    """issue #976 裁剪契约：超限入参不静默截断，带可校验元数据。
-
-    输出 {truncated: true, original_bytes: <原始字节数>, sha256_prefix: <sha256 前
-    16 hex>, preview: <前 2KB>}。上限 HERMES_TOOL_INPUT_MAX_BYTES（默认 256KB，
-    Issue 验收的 57KB content 在保真区间内全量透传）。
-    """
     import hashlib as _hashlib
     try:
         payload = json.dumps(inp, ensure_ascii=False, default=str)
@@ -1048,11 +879,9 @@ def _clip_tool_input(inp: dict) -> dict:
 def _extract_session_id(result) -> str:
     if not result or not isinstance(result, dict):
         return ""
-    # 顶层 sessionId
     sid = result.get("sessionId") or result.get("session_id")
     if sid:
         return sid
-    # hermes ACP 返回在 _meta.hermes.sessionProvenance.acpSessionId
     meta = result.get("_meta", {})
     if isinstance(meta, dict):
         hp = meta.get("hermes", {}).get("sessionProvenance", {})
@@ -1064,15 +893,6 @@ def _extract_session_id(result) -> str:
 
 
 def _extract_prompt_usage(result) -> dict | None:
-    """issue #727：从 `session/prompt` 的 PromptResponse result 里提取 `usage`。
-
-    hermes 0.9.0 起 PromptResponse result 携带 usage（token 计数字段命名跨版本
-    有波动：input_tokens/input、completion_tokens/output……），这里是治本路径——
-    用量经事件流 `("usage", {...})` 直报给 UsageCollector，不依赖 state.db 表结构。
-
-    返回形态与 UsageCollector.feed 的 usage dict 对齐：
-    {model, provider, input, output, cache_read, cache_write, reasoning}；全 0/缺失返回 None。
-    """
     if not isinstance(result, dict):
         return None
     usage = result.get("usage")
@@ -1121,15 +941,6 @@ def _extract_prompt_usage(result) -> dict | None:
 
 
 def _has_completion_record(chunks: list) -> bool:
-    """累计 text 输出里是否已出现 agent 的收尾记录（actions + conclusion）。
-
-    仅用于 text 静默后的「到底干完没干完」判定：
-      · 能解析出 actions + conclusion 的对象才算完成证据（与 Grape agent 收尾契约一致）；
-      · 不做子串匹配——模型在正文里引用 JSON 字段示例时会误判（_detect_structured_output 的短板）；
-      · chunk 边界可能把 JSON 拆坏（字段名中间插 \\n / 键名尾部插 \\n），
-        先按 _robust_join_json 修一遍再解析，解析后按键名 strip 后比对；
-      · 只看末尾窗口（收尾记录总在最后），避免长文本全文扫描。
-    """
     if not chunks:
         return False
     window = chunks[-40:]
@@ -1140,8 +951,6 @@ def _has_completion_record(chunks: list) -> bool:
         if not m:
             continue
         try:
-            # strict=False：允许字符串里夹带 flush 边界引入的字面换行
-            # （正常输出解析不用宽松模式，这里只服务"有没有收尾记录"的启发判定）
             obj, _end = json.JSONDecoder(strict=False).raw_decode(candidate[m.start():])
         except Exception:
             continue
@@ -1152,27 +961,12 @@ def _has_completion_record(chunks: list) -> bool:
     return False
 
 def _detect_structured_output(text: str) -> bool:
-    """检测 agent 累积输出中是否包含结构化 JSON 记录块。
-
-    Grape agent 任务完成时输出含 actions + conclusion + issue_summary
-    字段的 JSON 块。有则任务真正完成；无则 LLM 提前 end_turn，需续步。
-
-    ACP chunk 可能将 JSON 字段名拆分到不同 chunk（如 '"actions' + '": [...]'),
-    flush 后 \n join 会在字段名中间插入换行，导致精确字符串匹配失败。
-    因此先去除所有空白字符再做匹配，避免 chunk 边界干扰。
-    """
     if not text:
         return False
-    # 去除所有空白字符（空格、换行、制表符）后匹配
     compact = re.sub(r'\s+', '', text)
     return '"actions"' in compact and '"conclusion"' in compact and '"issue_summary"' in compact
 
 def _detect_findings_block(text: str) -> bool:
-    """检测 agent 输出中是否包含 autopilot findings JSON 块。
-
-    与 _detect_structured_output 同理：去空白后按字段特征匹配，
-    不依赖 HTML 注释标记完整性（<!-- --> 可能被 chunk 拆断）。
-    """
     if not text:
         return False
     compact = re.sub(r'\s+', '', text)
@@ -1184,67 +978,46 @@ _FINDINGS_JSON_FIELDS = ("summary", "findings", "id", "title", "severity",
                          "category", "description", "suggested_assignee", "suggested_skill")
 
 def _robust_join_json(chunks: list) -> str:
-    """拼接 collected_text，修复 flush 边界导致的 JSON 损坏。
-
-    只对 JSON 块部分操作，不影响非 JSON 文本。
-    """
     full = "\n".join(chunks)
-    # 定位 JSON 块起点：找 {"actions" 模式
     m = re.search(r'\{\s*"actions"', full)
     if not m:
         return full
     start = m.start()
     json_part = full[start:]
-    # 去掉尾部非 JSON 标记
     for marker in ('[PREMATURE_END_TURN]', '\n---', '\n\n['):
         idx = json_part.rfind(marker)
         if idx > 0:
             json_part = json_part[:idx]
-    # 修复 1: 断裂字段名（\n 在字段名中间）
     for field in _KNOWN_JSON_FIELDS:
         for i in range(1, len(field)):
             broken = field[:i] + '\n' + field[i:]
             if broken in json_part:
                 json_part = json_part.replace(broken, field)
-    # 修复 2: 字符串外 \n 去除，字符串内裸 \n 转义
     json_part = _fix_json_newlines(json_part)
-    # 修复 3: 补闭合 } 如果缺失
     json_part = _ensure_closed(json_part)
     return full[:start] + json_part
 
 def _robust_join_findings(chunks: list) -> str:
-    """拼接 collected_text，修复 autopilot findings JSON 的 flush 边界损坏。
-
-    与 _robust_join_json 逻辑相同，适配 findings 格式：
-    - 起点匹配 {"summary"（而非 {"actions"）
-    - 字段名列表使用 _FINDINGS_JSON_FIELDS
-    - 尾部标记清理包含 --> 和 --\n>（注释标记可能被 chunk 拆断）
-    """
     full = "\n".join(chunks)
     m = re.search(r'\{\s*"summary"', full)
     if not m:
         return full
     start = m.start()
     json_part = full[start:]
-    # 去掉尾部非 JSON 标记：HTML 注释结束符（可能被 chunk 拆断）+ 其他杂标记
     for marker in ('-->', '--\n>', '\n---', '\n\n['):
         idx = json_part.rfind(marker)
         if idx > 0:
             json_part = json_part[:idx]
-    # 修复 1: 断裂字段名（\n 在字段名中间）
     for field in _FINDINGS_JSON_FIELDS:
         for i in range(1, len(field)):
             broken = field[:i] + '\n' + field[i:]
             if broken in json_part:
                 json_part = json_part.replace(broken, field)
-    # 修复 2: 字符串外 \n 去除，字符串内裸 \n 转义
     json_part = _fix_json_newlines(json_part)
-    # 修复 3: 补闭合 } 如果缺失
     json_part = _ensure_closed(json_part)
     return full[:start] + json_part
 
 def _fix_json_newlines(json_str: str) -> str:
-    """去掉 JSON 中非字符串值内的换行符，字符串内的裸 \\n 转为 \\\\n。"""
     result = []
     in_string = False
     escape = False
@@ -1264,13 +1037,11 @@ def _fix_json_newlines(json_str: str) -> str:
         if ch == '\n':
             if in_string:
                 result.append('\\n')
-            # 字符串外: 跳过
             continue
         result.append(ch)
     return "".join(result)
 
 def _ensure_closed(json_str: str) -> str:
-    """如果 JSON 缺少闭合 }，按括号深度补上（忽略字符串内的 {{ }}）。"""
     s = json_str.rstrip()
     if s.endswith('}'):
         return s
@@ -1310,7 +1081,6 @@ _PROMPT_ERROR_MAX_CHARS = 300
 
 
 def _extract_prompt_error_detail(payload, limit: int = _PROMPT_ERROR_MAX_CHARS) -> str:
-    """从 PromptResponse / turn_end update / acp_client 回调里提取错误详情。"""
     if isinstance(payload, str):
         return payload.strip()[:limit]
     if not isinstance(payload, dict):
@@ -1325,7 +1095,6 @@ def _extract_prompt_error_detail(payload, limit: int = _PROMPT_ERROR_MAX_CHARS) 
         return text[:limit]
     if isinstance(err, str) and err.strip():
         return err.strip()[:limit]
-    # turn_end update 的错误字段可能直接挂在 update 上（而非 JSON-RPC error）。
     update = payload.get("update")
     if isinstance(update, dict) and update is not payload:
         detail = _extract_prompt_error_detail(update, limit)
@@ -1340,11 +1109,6 @@ def _extract_prompt_error_detail(payload, limit: int = _PROMPT_ERROR_MAX_CHARS) 
 
 def _prompt_error_events(prompt_result, pending_errors=None,
                          limit: int = _PROMPT_ERROR_MAX_CHARS) -> list[str]:
-    """把 result.error / turn_end error / _pending_errors 归一成 error_events。
-
-    只对 stopReason=error 的收尾调用；每条均带 ``prompt error:`` 前缀并截断，
-    去重后保证同一错误只落一次。完全没有载荷时给出明确 fallback，避免空壳。
-    """
     result = (prompt_result or {}).get("result") if isinstance(prompt_result, dict) else None
     texts: list[str] = []
     for payload in (result, prompt_result):
@@ -1367,11 +1131,6 @@ def _prompt_error_events(prompt_result, pending_errors=None,
 
 def _check_state_db_before_resume(iso_home: str, session_id: str, label: str = "",
                                   shared_home_mode: bool = False):
-    """Issue #3773：拉起 hermes 前治理 state.db，返回 (health, skip_resume)。
-
-    把本次即将 resume 的 ``session_id`` 并入保护集，避免它不在“最近 N 个”时被
-    清理掉后 resume 失败回落 session/new 且不计 ACP_RESUME_SKIPPED。
-    """
     from src.domains.runtime.engine.context_compaction import check_state_db_size
     from src.domains.runtime.engine.state_db_maintenance import record_resume_skipped
 
@@ -1388,15 +1147,11 @@ def _check_state_db_before_resume(iso_home: str, session_id: str, label: str = "
         return health, True
     return health, False
 
-# ── issue #439：overlay home 条目分类（替代全量 symlink）──
-# 可写状态目录白名单：per-task 真实目录。Windows 提权引擎下 symlink 是 reparse
-# point，hermes_dir_acl 拒绝授权 → 引擎写 cron/memories 即 exit_code=-1。
 _OVERLAY_WRITABLE_DIRS = frozenset({
     "cron", "sessions", "logs", "log", "cache", "tmp", "temp",
     "memories", "history", "backups", "output", "outputs", "data",
 })
 
-# lock/pid 类：真实空文件（引擎自行接管内容）
 _OVERLAY_LOCK_FILES = frozenset({
     "processes.json", ".port-locks", "gateway.pid", "hermes.pid",
 })
@@ -1422,8 +1177,6 @@ _OVERLAY_READONLY_SYMLINK_ENTRIES = frozenset({
     "profiles",
 })
 
-# 新归入 symlink 的 hermes 自管运行时目录（构建期遇到历史真实空目录/下载残骸时
-# 删除重建 symlink；见 overlay 构建分支 2026-10-28 修复）
 _OVERLAY_RUNTIME_SYMLINK_DIRS = frozenset({
     "installs", "tools", "bin", "lsp", "huaweicloud-plugins",
 })
@@ -1440,26 +1193,15 @@ _OVERLAY_FORCE_SYMLINK_DIRS = _OVERLAY_RUNTIME_SYMLINK_DIRS | frozenset({"profil
 # 膨胀（生产实测 1.03GB，每任务 skipping resume）、usage_collect 读不到 overlay
 # state.db。两表分列于此，自检按「必需 − 跳过」求值，任一侧新增条目都不会再现互斥。
 _OVERLAY_NOT_MIRRORED = frozenset({
-    # 任务本地/覆写条目
     "state.db", "state.db-wal", "state.db-shm",
     "config.yaml", ".env", "active_profile",
-    # 网关控制文件（gateway-ctl-not-mirrored，2026-10-24）：镜像进任务 home 会让
-    # hermes 网关归属判定判 unsafe_control_path → ACP session/new 被拒（-32603）。
     "gateway.sock", "gateway.sock.path", "gateway.lock",
     "gateway.pid", "gateway_state.json", "gateway-starts.log",
 })
 
-# 引擎启动硬依赖：缺任何一个就不值得尝试 overlay（源 home 没有的条目跳过不判）。
 _OVERLAY_REQUIRED_ENTRIES = ("tools", "installs", "skills", "plugins", "auth", "profiles")
 
 def _overlay_entry_kind(entry: str, src_path: str | None = None) -> str:
-    """分类 overlay 条目的构建类型："dir"（真实目录）/ "file"（真实空文件）/
-    "symlink"（只读共享资产）。
-
-    分类依据显式白名单（确定性高、易测试）；未知目录保守按真实目录处理
-    （issue #439：宁可多建目录，也不再对可能被写的目录产生 reparse point）；
-    未知文件按只读资产 symlink 处理（失败降级复制，issue #416）。
-    """
     if entry.endswith(".lock") or entry in _OVERLAY_LOCK_FILES:
         return "file"
     if entry in _OVERLAY_WRITABLE_DIRS:
@@ -1471,12 +1213,6 @@ def _overlay_entry_kind(entry: str, src_path: str | None = None) -> str:
     return "symlink"
 
 def _is_reparse_point_or_link(path: str) -> bool:
-    """判断 path 是否为 symlink / Windows reparse point（junction 等）。
-
-    os.path.islink 覆盖 symlink；Windows 上目录 junction 也是 reparse point
-    （st_file_attributes 含 FILE_ATTRIBUTE_REPARSE_POINT），hermes_dir_acl
-    同样拒绝授权，需一并识别。
-    """
     if os.path.islink(path):
         return True
     if os.name == "nt":
@@ -1489,17 +1225,10 @@ def _is_reparse_point_or_link(path: str) -> bool:
     return False
 
 def _remove_path(path: str):
-    """删除文件/链接/目录（构建期遗留清理用）。
-
-    安全要点：Windows 目录 junction 是 reparse point（os.path.islink=False、
-    isdir=True），若走 shutil.rmtree 会穿透 junction 递归删除共享 HERMES_HOME
-    目标目录内容（共享资产/状态数据丢失风险）。reparse point 目录必须用
-    os.rmdir 仅删链接本身；symlink 用 os.remove；真实目录才走 rmtree。
-    """
     if os.path.islink(path):
-        os.remove(path)  # 链接本身（含 dangling link）
+        os.remove(path)
     elif _is_reparse_point_or_link(path):
-        os.rmdir(path)  # Windows junction/reparse point 目录：仅删链接本身
+        os.rmdir(path)
     elif os.path.isdir(path):
         shutil.rmtree(path)
     elif os.path.exists(path):
@@ -1507,12 +1236,6 @@ def _remove_path(path: str):
 
 
 def _remove_overlay_tree(path: str):
-    """删除整个 overlay home，绝不穿透 junction/symlink。
-
-    `shutil.rmtree` 对 Windows junction 会递归进目标目录，删掉共享 HERMES_HOME
-    里的真实资产（回退共享 home 的路径上这是不可接受的数据损失）。逐项判定：
-    链接用 os.remove、reparse point 目录用 os.rmdir、真实目录最后删。
-    """
     try:
         if not os.path.exists(path) and not _is_reparse_point_or_link(path):
             return
@@ -1535,14 +1258,13 @@ def _remove_overlay_tree(path: str):
                 _p = os.path.join(root, _d)
                 try:
                     if os.path.islink(_p):
-                        os.remove(_p)  # symlink to dir：rmdir 报 ENOTDIR
+                        os.remove(_p)
                     else:
-                        os.rmdir(_p)   # 真实空目录 / Windows junction
+                        os.rmdir(_p)
                 except OSError:
                     try:
-                        os.rmdir(_p)   # Windows junction 在 islink=True 时走这里
+                        os.rmdir(_p)
                     except OSError:
-                        # 真实目录里还有内容（walk 漏掉的 reparse point 等）→ 不强删
                         log.debug(f"hermes ACP overlay: kept non-empty dir {_p}")
         try:
             os.rmdir(path)
@@ -1552,14 +1274,6 @@ def _remove_overlay_tree(path: str):
         log.debug(f"hermes ACP overlay: safe removal of {path} failed: {_e}")
 
 def ensure_overlay_writable_dirs(iso_home: str):
-    """issue #439 worker 写前兜底：确保可写状态目录为真实目录。
-
-    覆盖两类场景：
-    - 存量 overlay home：旧版本构建的全量 symlink（升级窗口期内遗留）；
-    - 构建与写入之间的竞态/外部工具误建。
-    对每个可写目录名：是链接/reparse point → 删除后建真实目录；已是真实
-    目录 → 幂等保留（不清理内容）。只读资产不受影响。
-    """
     for name in _OVERLAY_WRITABLE_DIRS:
         p = os.path.join(iso_home, name)
         try:
@@ -1572,8 +1286,6 @@ def ensure_overlay_writable_dirs(iso_home: str):
             log.warning(f"hermes ACP overlay: ensure real dir '{name}' failed: {_e}")
 
 _PLATFORM_ENABLE_CRED_KEYS = frozenset({
-    # 键名对应 hermes 各平台插件的 gateway_env.ENV_ENABLE_CREDENTIALS（plugins/platforms/*/）：
-    # 网关在 .env 里看到这些键就**自动启用**对应 IM 平台适配器。
     "FEISHU_APP_ID", "FEISHU_APP_SECRET",
     "DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET",
     "WECOM_BOT_ID", "WECOM_SECRET",
@@ -1585,11 +1297,10 @@ _PLATFORM_ENABLE_CRED_KEYS = frozenset({
     "BLUEBUBBLES_SERVER_URL", "BLUEBUBBLES_PASSWORD",
     "WHATSAPP_CLOUD_PHONE_NUMBER_ID", "WHATSAPP_CLOUD_ACCESS_TOKEN", "WHATSAPP_ENABLED",
     "TWILIO_ACCOUNT_SID", "GATEWAY_RELAY_URL",
-})  # 升级 hermes 后核对该清单是否仍与 plugins/platforms/*/gateway_env.py 一致
+})
 
 
 def _is_platform_enable_cred(line: str) -> bool:
-    """该 .env 行是否是某个 IM 平台的「启用凭据」（`export ` 前缀也认）。"""
     key = line.strip()
     if key.startswith("export "):
         key = key[len("export "):].strip()
@@ -1598,28 +1309,10 @@ def _is_platform_enable_cred(line: str) -> bool:
 
 
 def _overlay_supported() -> bool:
-    """是否尝试 per-task HERMES_HOME overlay（所有平台都试）。
-
-    历史上 Windows 直接禁用 overlay：symlink 需要 SeCreateSymbolicLinkPrivilege，
-    普通用户/服务账号默认没有，失败后「浅拷贝」出来的 home 缺运行时，引擎把它当
-    全新数据根重新 bootstrap，ACP 却已不响应（2026-11-20 Windows 实测 0.2s EOF）。
-
-    现在 overlay 构建有三个梯次：
-      1. symlink（POSIX，或有特权的 Windows）
-      2. junction（Windows 目录，无提权；`mklink /J`）
-      3. 有界递归复制（文件/目录，上限见 _MIRROR_* 常量）
-    构建完再做可用性自检（_overlay_looks_usable），不达标就整体回退共享
-    HERMES_HOME —— 宁可放弃隔离，也不让引擎在残缺 home 上重新 bootstrap。
-    """
     return True
 
 
 def _junction_dir(target: str, link: str) -> bool:
-    """Windows 目录 junction（``mklink /J``）——不需要 SeCreateSymbolicLinkPrivilege。
-
-    junction 是 NTFS 重解析点，对普通目录 API 透明；引擎读写 assets 的语义与
-    symlink 相同，但只需目标目录的写权限。非 Windows 或目标不是目录时返回 False。
-    """
     if os.name != "nt" or not os.path.isdir(target) or os.path.exists(link):
         return False
     try:
@@ -1665,7 +1358,6 @@ def shared_home_fallback_cwds() -> set[str]:
 
 
 def _record_overlay_fallback() -> int:
-    """回退计数 +1，返回累计值（日志与用例共用）。"""
     global _OVERLAY_FALLBACK_TOTAL
     with _OVERLAY_FALLBACK_LOCK:
         _OVERLAY_FALLBACK_TOTAL += 1
@@ -1678,7 +1370,6 @@ def overlay_fallback_total() -> int:
 
 
 def _overlay_fallback_tier(notes: list[str]) -> str:
-    """回退诊断用的梯次（symlink < junction < mirror < build_failed）。"""
     joined = " ".join(notes or [])
     for tier in ("build_failed", "build_error", "mirror", "junction"):
         if tier in joined:
@@ -1687,20 +1378,13 @@ def _overlay_fallback_tier(notes: list[str]) -> str:
 
 
 def _overlay_unusable_reasons(iso_home: str, src_home: str) -> list[str]:
-    """overlay 自检：返回不可用原因（空列表 = 可用）。
-
-    检查口径：源 home 里存在且非空的条目，目标必须同样存在且非空（junction/
-    真实目录/复制的文件都算）。#3904：遍历必需清单时**先剔除构建跳过清单**
-    （_OVERLAY_NOT_MIRRORED）——构建不产出的条目永远不该被自检要求，两张表
-    各自硬编码正是本缺陷的来源。
-    """
     reasons: list[str] = []
     for entry in _OVERLAY_REQUIRED_ENTRIES:
         if entry in _OVERLAY_NOT_MIRRORED:
             continue
         _src = os.path.join(src_home, entry)
         if not os.path.exists(_src):
-            continue  # 源 home 本来没有（比如 auth 用 env 注入），不算缺陷
+            continue
         _dst = os.path.join(iso_home, entry)
         if not os.path.exists(_dst):
             reasons.append(f"{entry}:missing")
@@ -1715,39 +1399,12 @@ def _overlay_unusable_reasons(iso_home: str, src_home: str) -> list[str]:
 
 
 def _overlay_looks_usable(iso_home: str, src_home: str) -> bool:
-    """构建后自检：引擎启动必须的条目是否就位。
-
-    缺运行时（tools/installs）或身份目录（skills/plugins/auth/profiles）时，
-    hermes 会把该 home 当全新数据根重新 bootstrap —— 那正是 Windows 上任务
-    0.2s EOF 的根因。口径见 `_overlay_unusable_reasons`（与构建跳过清单同源）。
-    """
     return not _overlay_unusable_reasons(iso_home, src_home)
 
 
 def _build_overlay_home(iso_home: str, src_home: str) -> list[str]:
-    """构建 per-task HERMES_HOME overlay（学习 multica mirrorSharedHermesHome）。
-
-    issue #439：不再对 src_home 全量 symlink。Windows 提权引擎下 symlink 是
-    NTFS reparse point，hermes_dir_acl 拒绝给 reparse point 授权 → 引擎写
-    cron/memories 即 exit_code=-1。改为按条目类型分类构建：
-    - 可写状态目录 → per-task 真实目录（per-task 隔离 + ACL 可授权）
-    - lock/pid 文件 → 真实空文件
-    - 只读共享资产 → 保留 symlink（Linux 不回归；失败降级 _mirror_without_symlink）
-    - 未知目录 → 保守按真实目录处理（宁可多建目录也不再产生 reparse point）
-    并在构建期清理历史遗留的同类旧链接（旧版本 `if os.path.exists(dst):
-    continue` 会放过全量 symlink 时代的产物）。
-
-    issue #3904：跳过条件统一走 `_OVERLAY_NOT_MIRRORED`（与自检必需清单同源），
-    返回值是构建期备注（梯次/失败条目），供调用方区分「正常降级」与「确实构建
-    失败」——回退时日志带上它才能定位是哪一梯次出的问题。
-
-    - 覆写 config.yaml（tool_progress=new）
-    - 覆写 .env（pin HERMES_HOME + 保留凭据）
-    - state.db 保持 task-local（不 symlink，每个 task 独立）
-    """
     _notes: list[str] = []
     try:
-        # 镜像共享 home 的条目
         if os.path.isdir(src_home):
             for entry in os.listdir(src_home):
                 dst = os.path.join(iso_home, entry)
@@ -1758,7 +1415,6 @@ def _build_overlay_home(iso_home: str, src_home: str) -> list[str]:
                 kind = _overlay_entry_kind(entry, src)
                 try:
                     if kind == "dir":
-                        # 遗留清理：旧版本可能建了 symlink/reparse point 或类型不符
                         if _is_reparse_point_or_link(dst) or \
                                 (os.path.exists(dst) and not os.path.isdir(dst)):
                             _remove_path(dst)
@@ -1768,10 +1424,9 @@ def _build_overlay_home(iso_home: str, src_home: str) -> list[str]:
                                 (os.path.exists(dst) and not os.path.isfile(dst)):
                             _remove_path(dst)
                         if not os.path.exists(dst):
-                            # 真实空文件：lock/pid 类，引擎自行接管内容
                             with open(dst, "a", encoding="utf-8"):
                                 pass
-                    else:  # symlink：只读共享资产
+                    else:
                         if os.path.isdir(dst) and not os.path.islink(dst):
                             # 2026-10-28 修复（initialize 100s 超时善后）：installs/tools 等新归入
                             # symlink 的自管运行时，历史上被 #439 兜底规则建成"真实空目录"
@@ -1782,19 +1437,18 @@ def _build_overlay_home(iso_home: str, src_home: str) -> list[str]:
                             if entry in _OVERLAY_FORCE_SYMLINK_DIRS:
                                 _remove_path(dst)
                             else:
-                                continue  # issue #416 降级复制的真实目录，可用
+                                continue
                         if os.path.isfile(dst) and not os.path.islink(dst):
                             if entry in _OVERLAY_FORCE_SYMLINK_DIRS:
                                 _remove_path(dst)
                             else:
-                                continue  # issue #416 降级复制的真实文件，可用
+                                continue
                         if _is_reparse_point_or_link(dst):
                             # 遗留/失效链接 → 删除重建
                             _remove_path(dst)
                         try:
                             os.symlink(src, dst)
                         except Exception as _sl_e:
-                            # Windows 无 symlink 特权时先试 junction（目录，无提权）
                             if os.path.isdir(src) and _junction_dir(src, dst):
                                 log.info(f"hermes ACP overlay: dir '{entry}' linked via "
                                          f"junction (symlink failed: {_sl_e})")
@@ -1812,8 +1466,6 @@ def _build_overlay_home(iso_home: str, src_home: str) -> list[str]:
                     log.warning(f"hermes ACP overlay: build entry '{entry}' failed: {_e_e}")
                     _notes.append(f"{entry}:build_failed({_e_e})")
 
-        # issue #439：共享 home 中不存在的可写目录也补建为真实目录
-        # （cron/memories/sessions 等是引擎运行时必然要写的状态目录）
         ensure_overlay_writable_dirs(iso_home)
 
         # gateway-ctl-cleanup（2026-10-24 修复）：清掉历史遗留的网关控制文件链接——
@@ -1828,7 +1480,6 @@ def _build_overlay_home(iso_home: str, src_home: str) -> list[str]:
             except Exception:
                 pass
 
-        # 覆写 config.yaml：从源复制 + 改 tool_progress=new
         src_cfg = os.path.join(src_home, "config.yaml")
         dst_cfg = os.path.join(iso_home, "config.yaml")
         if os.path.isfile(src_cfg):
@@ -1852,7 +1503,7 @@ def _build_overlay_home(iso_home: str, src_home: str) -> list[str]:
                     for line in f:
                         stripped = line.strip()
                         if stripped.startswith("HERMES_HOME=") or stripped.startswith("export HERMES_HOME="):
-                            continue  # 删掉源 HERMES_HOME 行
+                            continue
                         if _is_platform_enable_cred(stripped):
                             # 平台适配器启用凭据不带给子 home（2026-11-18 修复）：
                             # hermes 网关「env 里有平台凭据 ⇒ 自动启用该平台」，于是每个
@@ -1864,7 +1515,6 @@ def _build_overlay_home(iso_home: str, src_home: str) -> list[str]:
                         env_body += line
             except Exception:
                 pass
-        # pin HERMES_HOME 到 overlay（单引号防变量展开）
         if env_body and not env_body.endswith("\n"):
             env_body += "\n"
         env_body += f"HERMES_HOME='{iso_home}'\n"
@@ -1885,7 +1535,6 @@ def _build_overlay_home(iso_home: str, src_home: str) -> list[str]:
 _MIRROR_FILE_MAX_BYTES = 10 * 1024 * 1024
 
 class _MirrorBudgetExceeded(Exception):
-    """递归复制的预算（文件数/字节数）耗尽 —— 该 entry 视为不可用。"""
 
     def __init__(self, name: str):
         super().__init__(name)
@@ -1899,14 +1548,6 @@ _MIRROR_MAX_BYTES = 512 * 1024 * 1024
 
 
 def _mirror_without_symlink(src: str, dst: str, entry: str, reason: str):
-    """symlink/junction 都失败后的最后降级：有界递归复制。
-
-    旧实现目录只复制一层、深层目录整段跳过 —— Windows 上 `tools/` 浅拷贝
-    `tools/` 只留下几个文件，嵌套的 runtime 目录全缺，hermes 判定"未装完"开始
-    联网重装，ACP 随即不响应（2026-11-20 实测）。现在递归复制，只受两个上限
-    约束（文件数 / 单文件大小），触上限时整条 entry 判为不可用并明确告警，
-    由调用方的可用性自检回退共享 home。
-    """
     _budget = {"files": _MIRROR_MAX_FILES, "bytes": _MIRROR_MAX_BYTES}
     _skipped: list[str] = []
 
@@ -1918,7 +1559,6 @@ def _mirror_without_symlink(src: str, dst: str, entry: str, reason: str):
             _name = f"{_rel}/{sub}" if _rel else sub
             try:
                 if os.path.islink(_s) or _is_reparse_point_or_link(_s):
-                    # 源侧链接先解析成实路径再决定（不把 reparse point 复制进 home）
                     _real = os.path.realpath(_s)
                     if os.path.isdir(_real):
                         _copy_tree(_real, _d, _name)
@@ -1978,18 +1618,6 @@ def _mirror_without_symlink(src: str, dst: str, entry: str, reason: str):
         log.warning(f"hermes ACP overlay: mirror fallback for '{entry}' failed: {_cp_e}")
 
 
-def _cleanup_overlay(iso_home: str):
-    """清理 per-task HERMES_HOME（保留 state.db 供可能的续接，只删 symlink）。"""
-    try:
-        shutil.rmtree(iso_home, ignore_errors=True)
-    except Exception:
-        pass
-
-
-
-
-# ═══════════════ [USP搬迁] Transport 层已迁至 backends/（api.py 协议+异常族; 各平台文件 Transport 类）═══════════════
-# re-export 别名过渡（引用点全部切换后删除）:
 from src.domains.runtime.agents.sandbox.backends.api import (  # noqa: F401
     TransportError, TransportTimeout, TransportClosed, ACPTransport,
 )
@@ -2005,26 +1633,16 @@ def _run_acp_session(
     session_id: str,
     label: str,
     max_exec_seconds: int,
-    session_mode: str = "new",  # "new" | "resume"
+    session_mode: str = "new",
     silent_timeout: float = 60.0,
-    text_idle_timeout: float = 300.0,  # P1-7 修复：60s→300s，非 chat 任务 text 后做长时间工具调用不会误判完成
+    text_idle_timeout: float = 300.0,
     tool_idle_timeout: float = 300.0,
     on_message: Callable | None = None,
 ) -> Generator[tuple[str, object], None, None]:
-    """ACP 协议交互——initialize → session → prompt → reader → yield 事件 → done。
-
-    职责：只做 ACP 协议交互。高内聚低耦合——不关心 transport 实现、进程生命周期、
-    stderr 收集、chat 检测、text 后处理。transport.close() 在 finally 中通过 client.close() 完成。
-
-    on_message: 业务回调 (msg_type, content, prompt_done_event) → None。
-        调用方在此做 chat 检测等业务逻辑，检测到完成后 set prompt_done_event。
-        协议层只调不解释。
-    """
     collected_text: list[str] = []
     new_session_id = session_id
     error_events: list[str] = []
 
-    # 事件队列：reader 线程 → 主循环
     event_queue: list[tuple[str, object]] = []
     queue_lock = threading.Lock()
     prompt_done = threading.Event()
@@ -2033,8 +1651,8 @@ def _run_acp_session(
     # 文本缓冲区 + messageId 分桶
     _text_buf: list[str] = []
     _think_buf: list[str] = []
-    _text_mid: str | None = None   # 当前 text buffer 的 messageId
-    _think_mid: str | None = None  # 当前 think buffer 的 messageId
+    _text_mid: str | None = None
+    _think_mid: str | None = None
     _BUF_MAX = 200
 
     def _flush_text():
@@ -2053,18 +1671,10 @@ def _run_acp_session(
                 _enqueue("reasoning", line)
 
     def _on_message_internal(msg_type: str, content, message_id: str | None = None):
-        """ACP 通知回调 → 缓冲 chunk，按 turn 聚合后 flush。
-
-        flush 时机（严格"非 text 事件之前"）：
-        1. messageId 变化——前一条 message 结束，新 message 开始
-        2. tool_use / tool_finish 之前——文本排在工具调用之前
-        3. prompt_done——收尾（由主循环调用 _flush_text）
-        不再遇 \\n 就 flush——\\n 是文本内容的一部分，不是消息边界。
-        """
         nonlocal _text_mid, _think_mid
         if msg_type == "text":
             if message_id is not None and message_id != _text_mid:
-                _flush_text()       # messageId 变化——先吐前一条
+                _flush_text()
                 _text_mid = message_id
             _text_buf.append(content)
             if sum(len(s) for s in _text_buf) >= _BUF_MAX:
@@ -2086,7 +1696,6 @@ def _run_acp_session(
             _enqueue("tool_finish", content)
         elif msg_type == "tool_result":
             _enqueue("tool_result", content)
-        # 调用方业务回调（chat 检测等）——收到 (msg_type, content, prompt_done_event)
         if on_message:
             try:
                 on_message(msg_type, content, prompt_done)
@@ -2097,7 +1706,6 @@ def _run_acp_session(
         with queue_lock:
             event_queue.append((et, data))
 
-    # ── 创建 client ──
     client = _HermesACPSimpleClient(
         transport=transport,
         label=label,
@@ -2112,7 +1720,6 @@ def _run_acp_session(
         ),
     )
 
-    # ── 启动 reader 线程 ──
     _GLOBAL_TIMEOUT = max_exec_seconds * 2
     _global_deadline = time.monotonic() + _GLOBAL_TIMEOUT
     client.start_reader(
@@ -2121,7 +1728,6 @@ def _run_acp_session(
     )
 
     try:
-        # ── 1. initialize 握手 ──
         init_result, init_err = client.request("initialize", {
             "protocolVersion": 1,
             "clientInfo": {"name": "grape-agent", "version": "0.1.0"},
@@ -2134,7 +1740,6 @@ def _run_acp_session(
 
         log.info(f"{label}hermes ACP initialized")
 
-        # ── 2. session/new 或 session/resume（按 session_mode）──
         yield ("step_start", "Step 1 started (session: ACP)")
         cwd_arg = cwd if cwd else "."
         if session_mode == "resume" and session_id:
@@ -2147,12 +1752,6 @@ def _run_acp_session(
                     "cwd": cwd_arg, "mcpServers": [],
                 }, timeout=100)
             else:
-                # On a successful resume Hermes echoes the SAME id through
-                # _meta.hermes.sessionProvenance.acpSessionId (it is not a "new" id); only
-                # an unknown session produces a result with no id at all.
-                # Therefore the only signal of a dead session is an EMPTY id. Treating the
-                # echoed id as invalid would rebuild the session on every resume and drop
-                # the conversation context.
                 _check_sid = _extract_session_id(result)
                 if not _check_sid:
                     log.warning(f"{label}hermes ACP resume returned no session ID "
@@ -2171,10 +1770,8 @@ def _run_acp_session(
         new_session_id = _extract_session_id(result) or session_id
         log.info(f"{label}hermes ACP session: {new_session_id[:12]}...")
 
-        # 清理残留的 _pending entry（用公共方法）
         client.clear_pending()
 
-        # ── 3. session/prompt（fire-and-forget）──
         _prompt_id = client.next_id()
         _prompt_evt = client.register_pending(_prompt_id)
         client.set_prompt_req_id(_prompt_id)
@@ -2291,7 +1888,6 @@ def _run_acp_session(
                         _stdout_tail = f"(read stdout failed: {_e})"
                 _diag = f"hermes ACP silent {elapsed_silent:.0f}s, timeout\n--- stderr (last 3000) ---\n{_stderr_tail}\n--- stdout (last 3000) ---\n{_stdout_tail}"
                 log.warning(f"{label}{_diag[:500]}")
-                # 上报诊断到服务端 task-log（前端可见，不用 SSH 沙箱）
                 yield ("text", f"[diagnostic] {_diag}")
                 yield ("error", f"silent timeout {elapsed_silent:.0f}s; stderr: {_stderr_tail[:300]}")
                 prompt_result["stopReason"] = "timeout"
@@ -2306,7 +1902,6 @@ def _run_acp_session(
 
             time.sleep(0.05)
 
-        # ── 5. 收尾 ──
         _flush_text()
         _flush_thinking()
 
@@ -2342,7 +1937,6 @@ def _run_acp_session(
                     yield (et, data)
                 event_queue.clear()
 
-        # exit_code 判定
         if stop_reason == "end_turn" and not error_events:
             exit_code = 0
         elif stop_reason == "timeout":
@@ -2355,15 +1949,12 @@ def _run_acp_session(
             exit_code = 0
 
         full_text = "\n".join(collected_text)
-        # 不做 _robust_join_json / _detect_structured_output——文本后处理留给调用方
 
-        # done 事件不含 stderr/backend/sandbox_id——由调用方填充
         yield ("done", {
             "exit_code": exit_code,
             "text": full_text,
             "oc_session_id": new_session_id,
             "errors": error_events,
-            # Issue #6128：引擎自报错误标记（云沙箱路径），供 worker 不做信号归因。
             "self_reported_error": stop_reason == "error",
         })
 

@@ -66,16 +66,14 @@ class TestA2aShaAuthorityMetrics:
         stub = _StubCounter()
         monkeypatch.setattr(m, "_a2a_sha_authority_total", stub)
         r1 = m.reconcile_context_sha("no sha here", "a" * 40)
-        assert r1["rewritten"] is False
         assert stub.calls[-1] == {"operation": "reconcile", "outcome": "no_reference"}
         ctx = "以 " + ("a" * 40) + " 为基准"
         r2 = m.reconcile_context_sha(ctx, "a" * 40)
-        assert r2["rewritten"] is False
         assert stub.calls[-1] == {"operation": "reconcile", "outcome": "aligned"}
         r3 = m.reconcile_context_sha(ctx, "b" * 40)
-        assert r3["rewritten"] is True
-        assert r3["context_sha"] == "b" * 40
-        assert stub.calls[-1] == {"operation": "reconcile", "outcome": "rewritten"}
+        assert r3["context"] == ctx
+        assert r3["context_sha"] == "a" * 40
+        assert stub.calls[-1] == {"operation": "reconcile", "outcome": "preserved"}
 
     def test_apply_skipped_bumps(self, monkeypatch):
         from src.api import a2a_dispatch as d

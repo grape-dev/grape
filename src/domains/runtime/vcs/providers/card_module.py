@@ -1,20 +1,8 @@
-"""台阶3：纯配置平台的资源 API 通用模块垫片（卡驱动，零平台 Python 模块）。
-
-providers/<name>.py 四模块的内容 = 路径形态 + 字段映射 + 凭据钩子。其中
-github 系 REST 形态可纯 JSON 表达（卡 resources 段声明），凭据钩子在通用链
-（rc 单表 get_repo_bot_token / get_user_token_for）已平台无关——故新平台
-无需再写模块：本垫片按 PlatformCard 生成等价的模块形态对象（API_BASE/
-repo_segment/PATH_MAP/request/bot_token/user_token），供 git_repo_api 的
-_vcs_url/_vcs_req/_repo_token 消费。
-
-存量四平台不走本垫片（module_for 先查 _MODULES，行为零变更）。
-"""
 import json as _json
 import urllib.error as _ue
 import urllib.parse as _up
 import urllib.request as _ur
 
-# 上游异常类型走 owner 域 public
 from src.domains.mgmt import public as _mgmt_pub
 UpstreamAPIError = _mgmt_pub.UpstreamAPIError
 
@@ -23,12 +11,10 @@ import re as _re
 
 
 def _redact_query_token(url: str) -> str:
-    """access_token 是 query 凭据，异常/日志 URL 内替换为 ***（N1，gitee 同款）。"""
     return _re.sub(r"([?&]access_token=)[^&]+", r"\1***", url)
 
 
 def _make_request(card):
-    """按卡 api_auth 生成 request(method, url, token, body)。"""
     auth = card.api_auth
 
     def request(method, url, token, body=None):
@@ -58,7 +44,6 @@ def _make_request(card):
 
 
 class CardProviderModule:
-    """卡驱动的模块形态对象（duck-type providers/<name>.py 的消费面）。"""
 
     def __init__(self, card):
         self.card = card
@@ -86,7 +71,6 @@ _CARD_MODULES: dict = {}
 
 
 def card_module_for(card) -> CardProviderModule:
-    """按卡取（并缓存）垫片实例。"""
     mod = _CARD_MODULES.get(card.provider)
     if mod is None or mod.card is not card:
         mod = CardProviderModule(card)

@@ -1,22 +1,3 @@
-"""OBS 存储后端（esdk-obs-python）。
-
-凭据边界（安全约束）：仅对配置桶（self.bucket）内对象操作
-（put/get/copy/delete/list/签临时 URL），不调用任何桶级/账号级越权 API
-（不列桶 ListBuckets、不创建/删除桶、不跨桶复制）。copyObject 仅限同桶。
-
-配置注意：OBS_ENDPOINT 传区域 endpoint（如 https://obs.cn-north-4.myhuaweicloud.com，
-不含桶名），OBS_BUCKET 单独传桶名；SDK 会自动拼 {bucket}.{endpoint} 访问域名。
-
-失败可诊断性（Issue #4413 S1/S2/S3）：
-- 所有非 2xx / 异常经 `_emit_error` 统一出口：提取 status / errorCode / errorMessage /
-  requestId（SDK 响应属性 + `x-obs-request-id` 头），分档为 denied / missing / upstream，
-  打一条结构化 ERROR（missing 降为 DEBUG，避免存在性探针刷屏）并计入
-  `grape_obs_op_failures_total`；
-- 每个 op 计时并计入 `grape_obs_op_duration_seconds`（其 _count 即失败率分母）；
-- `read_object` 返回分类结果，`read_bytes` 保持 `bytes | None` 兼容签名。
-
-见 docs/new-version2/obs-storage/obs-skill-storage-design.md §3 N3 / §7。
-"""
 import contextlib
 import os
 import time
@@ -46,7 +27,6 @@ def _coerce_status(status) -> int:
 
 
 def _resp_field(resp, name: str) -> str:
-    """从 SDK 响应对象（或 dict 子类）取字段，取不到返回空串。"""
     try:
         value = getattr(resp, name, None)
     except Exception:
@@ -60,7 +40,6 @@ def _resp_field(resp, name: str) -> str:
 
 
 def _request_id_of(resp) -> str:
-    """优先响应属性 requestId，回退响应头 `x-obs-request-id`（OBS 侧对账的唯一键）。"""
     rid = _resp_field(resp, "requestId")
     if rid:
         return rid
@@ -76,7 +55,6 @@ def _request_id_of(resp) -> str:
 
 @contextlib.contextmanager
 def _op_timer(op: str):
-    """记录 op 时延（指标未安装时 no-op；计时失败不影响主流程）。"""
     started = time.monotonic()
     try:
         yield
@@ -130,11 +108,6 @@ class ObsStorage(StorageBackend):
 
     def _emit_error(self, op: str, key: str, resp=None, exc=None,
                     kind: str = "") -> StorageError:
-        """统一失败出口（Issue #4413 S1/S2）：结构化日志 + 指标 + 分类异常。
-
-        返回带 status/errorCode/errorMessage/requestId/kind 的 StorageError，
-        调用方决定抛出（写路径）还是按分类返回（读路径）。
-        """
         status = 0
         error_code = ""
         error_message = ""
@@ -174,7 +147,6 @@ class ObsStorage(StorageBackend):
         obs_metrics.observe_failure(op, status, kind)
         return err
 
-    # ---- 写入 ----
     def save_bytes(self, key: str, data: bytes) -> str:
         from src.kernel.otel import external_call_span
         with external_call_span("obs", "put %s" % key, {"obs.op": "put", "obs.size": len(data)}):
@@ -203,14 +175,7 @@ class ObsStorage(StorageBackend):
                 except Exception as e:
                     raise self._emit_error("put_file", key, exc=e) from e
 
-    # ---- 读取 ----
     def read_object(self, key: str) -> tuple[bytes | None, str, dict | None]:
-        """带分类读入口（Issue #4413 S3）：返回 (data, kind, detail)。
-
-        kind：ok / missing(404) / denied(401,403) / upstream(5xx,超时,网络) / error。
-        detail 为脱敏白名单字段（ok / missing 时为 None 或原样 detail）。
-        调用方禁止把 denied/upstream 当 missing（缺包判定只由 404 触发）。
-        """
         with _op_timer("get"):
             try:
                 resp = self.client.getObject(self.bucket, self._full(key),
@@ -226,13 +191,11 @@ class ObsStorage(StorageBackend):
                 buf = body.get("buffer")
                 if isinstance(buf, bytes):
                     return buf, STORAGE_KIND_OK, None
-            # 2xx 但无可读 body → 上游异常（不得当作 missing，否则会误报「缺包」）
             err = self._emit_error("get", key, resp=resp, exc=ValueError("empty object body"),
                                    kind=STORAGE_KIND_UPSTREAM)
             return None, err.kind, err.diagnostics()
 
     def read_bytes(self, key: str) -> bytes | None:
-        """兼容签名：bytes 或 None。分类信息由 `read_object` 提供（此处仍会记日志/指标）。"""
         data, _kind, _detail = self.read_object(key)
         return data
 
@@ -254,7 +217,6 @@ class ObsStorage(StorageBackend):
         data, _kind, _detail = self.read_object(key)
         return data is not None
 
-    # ---- 枚举 / 删除（仅配置桶内，按前缀） ----
     def list_keys(self, prefix: str) -> list[str]:
         keys: list[str] = []
         with _op_timer("list"):
@@ -278,7 +240,7 @@ class ObsStorage(StorageBackend):
                             keys.append(self._strip_prefix(full_key))
                     truncated = body.get("is_truncated") or body.get("isTruncated")
                     if truncated and keys:
-                        marker = self._full(keys[-1])  # 分页：用最后一个 key 续拉
+                        marker = self._full(keys[-1])
                     else:
                         break
             except Exception as e:
@@ -286,11 +248,6 @@ class ObsStorage(StorageBackend):
         return keys
 
     def list_objects_with_meta(self, prefix: str, cursor: str = "", limit: int = 1000) -> tuple[list[dict], str | None]:
-        """枚举指定前缀下的对象，返回 (items, next_cursor)。
-
-        OBS listObjects 已返回 size 和 lastModified——直接用。
-        每个 item: {key, size, last_modified(ISO 8601)}。
-        """
         items: list[dict] = []
         next_cursor: str | None = None
         with _op_timer("list"):
@@ -336,12 +293,6 @@ class ObsStorage(StorageBackend):
         return items, next_cursor
 
     def generate_file_urls(self, filtered_files: dict) -> dict:
-        """基于已过滤结果生成 OBS 预签名 URL（Issue #95：不再独立查 DB）。
-
-        filtered_files: {rel: {content, obs_key}}（来自 collect_knowledge_files）
-        返回: {rel: {url, storage_key}}
-        obs_key 非空 → 生成预签名 URL；空 → url 和 storage_key 留空。
-        """
         out: dict = {}
         try:
             for rel, meta in (filtered_files or {}).items():
@@ -355,7 +306,6 @@ class ObsStorage(StorageBackend):
         return out
 
     def delete_object(self, key: str) -> bool:
-        """单对象删除（固定 key 模型：每技能仅 1 对象，删除 = 单对象）。"""
         with _op_timer("delete"):
             try:
                 resp = self.client.deleteObject(self.bucket, self._full(key))
@@ -374,7 +324,6 @@ class ObsStorage(StorageBackend):
         with _op_timer("delete_prefix"):
             try:
                 from obs import DeleteObjectsRequest, Object
-                # 同桶内批量删除（DeleteObjectsRequest，最多 1000/批）
                 for i in range(0, len(keys), 900):
                     batch = keys[i:i + 900]
                     req = DeleteObjectsRequest()
@@ -389,7 +338,6 @@ class ObsStorage(StorageBackend):
                 self._emit_error("delete_prefix", prefix, exc=e)
                 return 0
 
-    # ---- 同桶复制（转换/提升用；不跨桶） ----
     def copy_object(self, src_key: str, dst_key: str) -> bool:
         with _op_timer("copy"):
             try:
@@ -404,14 +352,12 @@ class ObsStorage(StorageBackend):
                 self._emit_error("copy", src_key, exc=e)
                 return False
 
-    # ---- 临时签名 URL（仅 GET；每次动态签发，短时效） ----
     def temporary_url(self, key: str, expires: int = 300) -> str:
         with _op_timer("sign"):
             try:
                 resp = self.client.createSignedUrl(
                     "GET", self.bucket, self._full(key),
                     expires=int(expires or self.default_expires))
-                # _CreateSignedUrlResponse 为 dict 子类，signedUrl 属性化访问
                 url = None
                 try:
                     url = resp.signedUrl

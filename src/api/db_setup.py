@@ -102,6 +102,7 @@ from src.domains.runtime.schema_ddl import (
     _TASK_MESSAGES_DDL,
     _AGENT_TYPE_RUNTIME_POOL_DDL,
     _RUNTIME_CREDENTIALS_DDL,
+    _RUNTIME_CREDENTIAL_REPOS_DDL,
     _ISSUE_STATE_DDL,
     _ISSUE_AGENT_SESSION_DDL,
     _EVENT_THREAD_DDL,
@@ -414,6 +415,9 @@ _NEW_TABLES = [
     ("task_messages", _TASK_MESSAGES_DDL),
     ("agent_type_runtime_pool", _AGENT_TYPE_RUNTIME_POOL_DDL),
     ("runtime_credentials", _RUNTIME_CREDENTIALS_DDL),
+    # Issue #5237：repo 作用域凭据多仓绑定集合表（新装库在此首跑；存量库由注册式
+    # 迁移 202612100001 建表 + 存量回填）。
+    ("grape_t_runtime_credential_repos", _RUNTIME_CREDENTIAL_REPOS_DDL),
     # issue_state: 保留创建（session_store.py 兜底读取 + 测试引用），
     # C5 DROP 条件性跳过（生产环境确认无孤儿后才删，测试环境保留）
     ("issue_state", _ISSUE_STATE_DDL),
@@ -570,6 +574,7 @@ CREATE TABLE IF NOT EXISTS runtime_health_scores (
     failed_tasks        INTEGER NOT NULL DEFAULT 0,    -- 近 N 天失败数
     completed_tasks     INTEGER NOT NULL DEFAULT 0,    -- 近 N 天完成数
     consecutive_failures INTEGER NOT NULL DEFAULT 0,   -- 连续失败次数
+    zero_delivery_tasks INTEGER NOT NULL DEFAULT 0,    -- Issue #6405：零有效交付计数（独立维度，不参与健康分）
     failure_rate        REAL NOT NULL DEFAULT 0.0,     -- 失败率 (0-1)
     last_status         TEXT DEFAULT '',               -- 最近一条任务状态
     window_days         INTEGER NOT NULL DEFAULT 7,    -- 滑动窗口天数
@@ -9787,6 +9792,12 @@ register_migration(
 # （mgmt 那份 0 行、runtime 反而缺）。迁移内容在 owner 域，只为把表补到正确库。
 from src.domains.runtime.migrations.ensure_cloud_sandboxes_table import MIGRATION as _M_CLOUD_SB
 register_migration(**_M_CLOUD_SB)
+# Issue #5432：沙箱平台侧生命周期事件表（created/evicted/oom_killed/host_shutdown，
+# 关联 sandbox_id/provider_id/task_id/event_seq），为 sandbox_evict 提供可对账证据。
+from src.domains.runtime.migrations.sandbox_lifecycle_events_table import (
+    MIGRATION as _M_SB_LIFECYCLE,
+)
+register_migration(**_M_SB_LIFECYCLE)
 # Issue #4366：events.agent_logs 拆条进 append-only 子表 + 存量 >100KB 大行清理（可回滚）。
 # 版本号 202611250016：基线前进后 202611250001..015 全部被占用（012=webhook_rejects_uuid_pk、
 # 013=payload_guard_uuid_pk、015=#4374 节点磁盘容量列；#4445 tmp-janitor 指标列原先占 014，
@@ -14824,12 +14835,31 @@ register_migration(
     post_check=_post_nickname_override_column,
 )
 
+# ===== Issue #5237：repo 作用域凭据多仓绑定集合（202612100001）=====
+# 内容：建 grape_t_runtime_credential_repos 表 + 两条索引 + 存量 scope='repo' 单仓凭据回填
+# 一条绑定行（回填只 INSERT IGNORE，重复执行零写入）。新装库另有 _NEW_TABLES 登记；
+# 存量库靠本迁移（已盖 legacy-stamp 的库启动不跑 _create_tables()）。
+# 取号：取新号段 202612100001，大于目标线既有迁移号与已发布基线 max 202612060001，
+# 避免同号异名被台账判已执行而永久跳过（AGENTS §7 / #3759）。
+from src.domains.runtime.migrations.credential_multi_repo_bindings import (  # noqa: E402
+    ensure_credential_repo_bindings as _fn_credential_repo_bindings,
+    verify_credential_repo_bindings as _post_credential_repo_bindings,
+)
+register_migration(
+    version="202612100001",
+    name="credential-multi-repo-bindings",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_credential_repo_bindings,
+    post_check=_post_credential_repo_bindings,
+)
+
 # ===== Issue #4555：agent_tasks.attachments 附件派发清单（202612090002）=====
 # 派发 task payload 增加附件清单（复用 issues_center._attach_list 并补 expires_at），
 # worker/direct 据此物化到 {ws}/attachments/，prompt 引用真实本地路径、缺失降级签名 URL。
 # 新装库由 runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条登记式迁移补列。
-# 取号：rebase 到 weekly-mys@34026471ba 后基线末号为 202612090001，顺延取 202612090002
-# （原号 202612080001 已被基线 repo-host-failures 改名迁移占用，同号会被台账判已执行）。
+# 取号：紧接本树既有最大号 202612090001，且 > 已发布基线 max 202612060001；原号
+# 202612080001 已被基线 repo-host-failures 改名迁移占用，同号会被台账判已执行。
 from src.domains.runtime.migrations.attachments_json_column import (  # noqa: E402
     add_attachments_json_column as _fn_attachments_json_column,
     verify_attachments_json_column as _post_attachments_json_column,
@@ -14841,3 +14871,19 @@ register_migration(
     domains=("runtime",),
     fn=_fn_attachments_json_column,
     post_check=_post_attachments_json_column,)
+# ===== Issue #6336：建单平台先落库 + GitHub/GitCode Issue 异步补挂表（202612070007，原 004 与安装机池冲突顺延）=====
+# reland #3561：建单请求周期只做本地可完成的工作并预分配 issue_number，权威外部建单
+# 与卡键迁移由后台 worker 按 issue_external_sync 状态机（pending→syncing→synced/failed）
+# 推进；补挂失败不阻断建单。新表只加进 _NEW_TABLES 对存量库无效，故登记本迁移建表。
+# 版本号 202612070007：原 202612070004 与本基线安装机池迁移同号异名（#3759 口径会判已执行跳过），顺延取 007（004=install-pool、005=agent-tasks-sandbox-server-url、006=add-install-host-server-url 已占）。
+from src.domains.runtime.migrations.issue_external_sync import (  # noqa: E402
+    ensure_issue_external_sync_table as _fn_issue_external_sync_table,
+    _postcheck_issue_external_sync as _post_issue_external_sync_table,
+)
+register_migration(
+    version="202612070007",
+    name="ensure-issue-external-sync-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_issue_external_sync_table,
+    post_check=_post_issue_external_sync_table,)

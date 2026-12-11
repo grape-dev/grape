@@ -622,7 +622,9 @@ def test_direct_claim_entry_writes_binding(monkeypatch):
     monkeypatch.setattr(ep, "_pr_num_for_evt", lambda *a, **k: 0)
     monkeypatch.setattr(ep, "get_agent_display_name", lambda *a, **k: "coding")
     monkeypatch.setattr(ep, "resolve_actor_account", lambda *a, **k: "tester")
-    monkeypatch.setattr(ep, "_inject_scene_env", lambda *a, **k: None)
+    # Issue #6419：GRAPE_WORK_BRANCH 由场景环境组装单点注入，桩函数据此提供基线。
+    monkeypatch.setattr(ep, "_inject_scene_env",
+                        lambda env, *a, **k: env.__setitem__("GRAPE_WORK_BRANCH", "weekly-mys"))
     monkeypatch.setattr(ep, "_inject_bot_agent_env", lambda *a, **k: None)
     monkeypatch.setattr(ep, "_inject_issue_pr_env", lambda *a, **k: None)
     monkeypatch.setattr(ep, "_inject_linked_repo_tokens", lambda *a, **k: None)

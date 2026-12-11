@@ -12,9 +12,12 @@
 
 行为语义（fail-closed）：
 
+- 对 A2A 派发进入（``event_type=a2a_event``）的 coding 任务一律核实：流水线
+  已按节点派发 coding，交付目标就是可核实 PR，不受 skill 清单限制。A2A 进入
+  但无关联 PR 记 ``zero_delivery``（零交付），不置 completed。
 - 仅对配置了交付核实的 Coding 工作流生效（默认 ``atomcode-bug-fix``，可用环境
-  变量 ``GRAPE_DELIVERY_VERIFY_SKILLS`` 覆盖，逗号分隔）；其他 Coding 工作流
-  ``applies=False`` 直接放行，行为零改动。
+  变量 ``GRAPE_DELIVERY_VERIFY_SKILLS`` 覆盖，逗号分隔）；非 A2A 且未命中清单的
+  Coding 工作流 ``applies=False`` 直接放行，行为零改动。
 - 按原需求编号查询托管平台关联 PR（open/merged/closed 全量，PR↔Issue 关联
   判据与 IM 通知同源）。
 - 核实通过（存在关联 PR）→ ``delivered=True``，正常记录成功并推进。
@@ -59,6 +62,13 @@ DELIVERY_NOT_DELIVERED_PREFIX = "Coding 未交付"
 DELIVERY_CODE_NO_ISSUE_NUMBER = "no_issue_number"
 DELIVERY_CODE_PR_QUERY_FAILED = "pr_query_failed"
 DELIVERY_CODE_NO_LINKED_PR = "no_linked_pr"
+# Issue #6390：A2A 进入的 coding 任务以「产出可核实 PR」为交付目标；无关联 PR
+# 即零交付——与通用「无关联 PR」区分开，给出独立的可操作下一步。
+DELIVERY_CODE_ZERO_DELIVERY = "zero_delivery"
+A2A_ENTRY_EVENT_TYPE = "a2a_event"
+ZERO_DELIVERY_NEXT_STEP = (
+    "确认本次改动已提交并推送，且已创建关联 Issue 的 PR；"
+    "若工作区无任何提交，重新派发 coding 并核对交付物")
 
 # ===== Issue #5370：codearts 拒绝写 + 零产出（fail-closed，同 #4440 语义族）=====
 # 缺陷：安装器 wrapper 覆盖 KERNEL_DATA_DIR → per-task 写权限白名单从未生效，无 TTY 下
@@ -159,18 +169,23 @@ def is_delivery_unverified(result) -> bool:
 
 
 def delivery_unverified_error_entry(result, skill: str = "") -> dict:
-    """统一构造 agent_tasks.errors 结构化错误项（错误码 + code + 原因 + skill）。"""
+    """统一构造 agent_tasks.errors 结构化错误项（错误码 + code + 原因 + 下一步 + skill）。"""
     r = result or {}
     return {"error_code": DELIVERY_UNVERIFIED_ERROR_CODE,
             "code": r.get("code") or "",
             "message": r.get("reason") or "",
+            "next_step": r.get("next_step") or "",
             "skill": skill or ""}
 
 
 def not_delivered_message(result) -> str:
     """统一「Coding 未交付」展示文案（事件 result / result_text 前缀）。"""
     r = result or {}
-    return f"⚠️ {DELIVERY_NOT_DELIVERED_PREFIX}：{r.get('reason') or ''}"
+    msg = f"⚠️ {DELIVERY_NOT_DELIVERED_PREFIX}：{r.get('reason') or ''}"
+    next_step = str(r.get("next_step") or "").strip()
+    if next_step:
+        msg += f"（下一步：{next_step}）"
+    return msg
 
 
 def delivery_verify_skills() -> tuple:
@@ -182,10 +197,24 @@ def delivery_verify_skills() -> tuple:
     return items or DEFAULT_DELIVERY_VERIFY_SKILLS
 
 
-def delivery_verify_applies(agent_type: str, skill: str) -> bool:
-    """判定该任务是否需要交付核实：coding agent 且 skill 命中核实清单。"""
+def is_a2a_entered(event_type) -> bool:
+    """任务是否由 A2A 派发进入（``a2a_event``）；A2A 进入的 coding 必须核实交付。"""
+    return str(event_type or "").strip().lower() == A2A_ENTRY_EVENT_TYPE
+
+
+def delivery_verify_applies(agent_type: str, skill: str,
+                            entered_via_a2a: bool = False) -> bool:
+    """判定该任务是否需要交付核实。
+
+    coding agent 且满足以下任一：
+    - A2A 进入：流水线已按节点派发 coding，交付目标就是可核实 PR，不受 skill 清单限制；
+    - skill 命中核实清单（既有 #4440 口径）。
+    非 coding / 非 A2A 且 skill 未命中清单 → 不核实（行为零改动）。
+    """
     if (agent_type or "").strip().lower() != "coding":
         return False
+    if entered_via_a2a:
+        return True
     s = (skill or "").strip().lower()
     if not s:
         # 显式留痕：skill 缺失时跳过核实（fail-open），避免「静默放行」不可观测。
@@ -528,7 +557,8 @@ def codearts_write_denied_message(result) -> str:
     return f"⚠️ {CODEARTS_WRITE_DENIED_PREFIX}（{r.get('code') or CODEARTS_WRITE_DENIED_CODE}）：{r.get('reason') or ''}"
 
 
-def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str) -> dict:
+def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
+                           entered_via_a2a: bool = False) -> dict:
     """统一交付核实入口（远程 Worker / direct 两条收尾路径共用）。
 
     Args:
@@ -536,15 +566,18 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str)
         issue_id: 原需求编号（``#1842`` / ``1842``；PR 订阅伪 id 无法核实）。
         agent_type: 任务 agent 类型（仅 ``coding`` 生效）。
         skill: 任务绑定的 skill/工作流名（命中核实清单才生效）。
+        entered_via_a2a: 任务是否由 A2A 派发进入；是则不受 skill 清单限制。
 
     Returns:
         ``{"applies": bool, "delivered": bool, "code": str, "reason": str,
-        "prs": list}``；``delivered=False`` 时 ``code`` ∈
-        ``no_issue_number`` / ``pr_query_failed`` / ``no_linked_pr``。
+        "next_step": str, "prs": list}``；``delivered=False`` 时 ``code`` ∈
+        ``no_issue_number`` / ``pr_query_failed`` / ``no_linked_pr`` /
+        ``zero_delivery``（A2A 进入但无关联 PR）。
         非核实工作流返回 ``applies=False, delivered=True``（零行为改动）。
     """
-    result = {"applies": False, "delivered": True, "code": "", "reason": "", "prs": []}
-    if not delivery_verify_applies(agent_type, skill):
+    result = {"applies": False, "delivered": True, "code": "", "reason": "",
+              "next_step": "", "prs": []}
+    if not delivery_verify_applies(agent_type, skill, entered_via_a2a):
         return result
     if is_pr_subscription_issue_id(issue_id):
         # PR 订阅任务是对既有 PR 的跟进，不要求新交付 PR；worker/direct 同口径跳过。
@@ -570,6 +603,14 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str)
         log.warning(f"delivery verify: query failed repo={repo_key} issue=#{num}: {err}")
         return result
     if not prs:
+        if entered_via_a2a:
+            # Issue #6390：A2A 进入的 coding 以产出 PR 为交付目标，无 PR 即零交付。
+            result.update(delivered=False, code=DELIVERY_CODE_ZERO_DELIVERY,
+                          reason=f"A2A 进入的 coding 任务在 Issue #{num} 无关联 PR（零交付）",
+                          next_step=ZERO_DELIVERY_NEXT_STEP)
+            log.warning(f"delivery verify: zero delivery (A2A) repo={repo_key} "
+                        f"issue=#{num} skill={skill}")
+            return result
         result.update(delivered=False, code=DELIVERY_CODE_NO_LINKED_PR,
                       reason=f"Issue #{num} 在托管平台无关联 PR")
         log.warning(f"delivery verify: no linked PR repo={repo_key} issue=#{num} skill={skill}")
@@ -588,23 +629,27 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str)
     return result
 
 
-def verify_coding_delivery_safe(repo_key: str, issue_id, agent_type: str, skill: str) -> dict:
+def verify_coding_delivery_safe(repo_key: str, issue_id, agent_type: str, skill: str,
+                                entered_via_a2a: bool = False) -> dict:
     """带异常兜底的统一核实入口（两条收尾路径统一调用，禁止各自 try/except）。
 
-    关键约束：兜底只对**命中核实清单**的工作流按未交付处理；未命中清单的
-    coding 工作流即便核实链路异常也必须 ``applies=False, delivered=True``，
-    不得因兜底误杀（#4440 复审 Standards 判断项）。
+    关键约束：兜底只对**命中核实清单**（含 A2A 进入）的工作流按未交付处理；
+    未命中清单且非 A2A 进入的 coding 工作流即便核实链路异常也必须
+    ``applies=False, delivered=True``，不得因兜底误杀（#4440 复审 Standards 判断项）。
     """
-    if not delivery_verify_applies(agent_type, skill):
-        return {"applies": False, "delivered": True, "code": "", "reason": "", "prs": []}
+    if not delivery_verify_applies(agent_type, skill, entered_via_a2a):
+        return {"applies": False, "delivered": True, "code": "", "reason": "",
+                "next_step": "", "prs": []}
     try:
-        result = verify_coding_delivery(repo_key, issue_id, agent_type, skill)
+        result = verify_coding_delivery(repo_key, issue_id, agent_type, skill,
+                                        entered_via_a2a)
     except Exception as e:  # fail-closed：仅命中清单的工作流按未交付处理
         log.warning(f"delivery verify: crashed repo={repo_key} issue={issue_id!r} "
-                    f"skill={skill}: {e}")
+                    f"skill={skill} a2a={entered_via_a2a}: {e}")
         result = {"applies": True, "delivered": False,
                   "code": DELIVERY_CODE_PR_QUERY_FAILED,
-                  "reason": f"交付核实异常：{str(e)[:200]}", "prs": []}
+                  "reason": f"交付核实异常：{str(e)[:200]}",
+                  "next_step": "", "prs": []}
     _bump_delivery_verify_metric(result)
     return result
 
@@ -623,15 +668,17 @@ def verify_task_delivery(task_id) -> dict | None:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             row = db.cursor().execute(
-                "SELECT repo_key, issue_id, agent_type, skill FROM agent_tasks WHERE id=?",
+                "SELECT repo_key, issue_id, agent_type, skill, event_type "
+                "FROM agent_tasks WHERE id=?",
                 (task_id,)).fetchone()
         if not row:
             return None
-        repo_key, issue_id, agent_type, skill = row
+        repo_key, issue_id, agent_type, skill, event_type = row
         if (agent_type or "").strip().lower() != "coding":
             return None
         return verify_coding_delivery_safe(
-            repo_key or "", issue_id or "", agent_type, skill or "")
+            repo_key or "", issue_id or "", agent_type, skill or "",
+            is_a2a_entered(event_type))
     except Exception as e:
         log.warning(f"delivery verify: load task {task_id} failed: {e}")
         return None

@@ -1,22 +1,3 @@
-"""企微模板卡片（Issue #1254 批 3）—— Card IR 的企微承载 + 回调解码 + 台账。
-
-企微「智能机器人」的模板卡片不是「先在后台建模板再引用 template_id」，而是
-**随消息内联声明 card_type + 结构体**（官方文档 /document/path/101463「模板卡片消息」）：
-
-  - card_type = text_notice        纯展示（main_title / sub_title_text /
-                                   horizontal_content_list / jump_list）
-  - card_type = button_interaction 可点按钮（button_list[{text, style, key}] + task_id）
-                                    点击回 `aibot_event_callback`，
-                                    eventtype=template_card_event，
-                                    template_card_event.event_key 即按钮 key
-
-因此「模板卡片」能力是**真回调**（能拿操作人 userid、可按 task_id 原地更新），
-与钉钉 actionCard 只能跳 URL 的退化路线不同 —— 这也是本渠道申报 CARD_ACTION 的依据。
-
-降级口径：模板卡片被显式关闭（`GRAPE_WECOM_TEMPLATE_CARD=off` / 构造参数
-template_enabled=False）或结构不合法时，渲染层退回 markdown（按钮变「回复 /cmd」
-文本提示），计 `card_action_unsupported`，**不丢内容、不静默**。
-"""
 from __future__ import annotations
 
 import json
@@ -32,19 +13,17 @@ from ...channel.card import Action, Card, action_payload, numbered_option_label
 log = logging.getLogger(__name__)
 
 CARD_ENV = "GRAPE_WECOM_TEMPLATE_CARD"
-MAX_BUTTONS = 6              # button_list 上限内再留余量（超出降级为文本提示）
-SUB_TITLE_LIMIT = 1000       # sub_title_text 字节预算（保守，正文过长会被客户端截断）
-TASK_TTL = 6 * 3600.0        # task_id 台账保留时长（覆盖 24h 回复窗口内的一次会话）
+MAX_BUTTONS = 6
+SUB_TITLE_LIMIT = 1000
+TASK_TTL = 6 * 3600.0
 
 
 def template_card_enabled() -> bool:
-    """模板卡片开关：默认开；off/0/false → 全渠道 markdown 降级（回滚开关）。"""
     env = os.environ.get(CARD_ENV, "on").strip().lower()
     return env not in ("off", "0", "false", "no")
 
 
 def decode_action_key(key: str) -> dict[str, Any] | None:
-    """按钮 key → 结构化动作载荷（渲染期写入的 action_payload 序列化）。"""
     if not key:
         return None
     try:
@@ -59,7 +38,6 @@ def encode_action_key(action: Action) -> str:
 
 
 def event_key_to_command(key: str) -> str:
-    """按钮 key → 命令串（`/bind 2`）；非结构化 key 回落 `/<key>`（不丢动作语义）。"""
     value = decode_action_key(key)
     if isinstance(value, dict):
         cmd = str(value.get("cmd") or "").strip()
@@ -71,7 +49,6 @@ def event_key_to_command(key: str) -> str:
     return key if key.startswith("/") else f"/{key}"
 
 
-# ---------------------------------------------------------------- 渲染
 
 def _bytes(s: str) -> int:
     return len(s.encode("utf-8"))
@@ -85,11 +62,6 @@ def _truncate_bytes(text: str, limit: int) -> str:
 
 
 def _split_actions(card: Card) -> tuple[list[Action], list[Action]]:
-    """动作分流：(可点按钮, 跳转链接)。
-
-    select（选项列表）与 actions（按钮行）/ button / card.actions 都产出可点按钮：
-    点击回调回 `action_payload`（`/bind 2`），与「回复数字」走同一份处理路径。
-    """
     key_actions: list[Action] = []
     url_actions: list[Action] = []
     for block in card.blocks:
@@ -112,18 +84,13 @@ _DEFAULT_CARD_URL = "https://www.grapedev.cn"
 
 
 def _card_action_url() -> str:
-    """企业微信 template_card 的 card_action 是**必填**字段（type=1 + url）。
-
-    卡片自身没有跳转链接时用平台主页兜底：env GRAPE_PUBLIC_BASE_URL → meta.server_base_url
-    → 现网默认域名。缺了这一项企微直接回 42045「card_action Missing or Invalid」。
-    """
     global _CARD_ACTION_URL
     if _CARD_ACTION_URL:
         return _CARD_ACTION_URL
     url = (os.environ.get("GRAPE_PUBLIC_BASE_URL") or "").strip()
     if not url:
         try:
-            from src.domains.mgmt.public import get_server_base_url  # 跨域走 owner public
+            from src.domains.mgmt.public import get_server_base_url
             url = (get_server_base_url() or "").strip()
         except Exception:
             url = ""
@@ -133,11 +100,6 @@ def _card_action_url() -> str:
 
 def build_template_card(card: Card, *, task_id: str = "",
                         chat_id: str = "") -> dict[str, Any]:
-    """Card IR → 企微 template_card 消息体（msgtype + template_card）。
-
-    chat_id 只用于台账登记的可读性（task_id 才是卡片更新与回调关联键）。
-    按钮数超出上限的部分降级为「标签：回复 `/cmd`」文本行，动作语义不丢。
-    """
     key_actions, url_actions = _split_actions(card)
     buttons = key_actions[:MAX_BUTTONS]
     overflow = key_actions[MAX_BUTTONS:]
@@ -205,12 +167,10 @@ _STYLE_MAP = {"default": 1, "primary": 1, "danger": 2}
 
 
 def _button_style(action: Action) -> int:
-    """ButtonStyle → 企微 style（1 灰/2 红，语义 danger 优先）。"""
     style = getattr(action.style, "value", "default")
     return _STYLE_MAP.get(str(style), 1)
 
 
-# ---------------------------------------------------------------- 台账
 
 @dataclass
 class CardRecord:
@@ -220,7 +180,6 @@ class CardRecord:
 
 
 class CardLedger:
-    """task_id / 卡片键 → 会话反查（原地更新与回调归属用），容量有界 + TTL。"""
 
     def __init__(self, ttl: float = TASK_TTL, max_entries: int = 4096,
                  clock=time.monotonic) -> None:

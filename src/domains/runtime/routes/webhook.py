@@ -36,8 +36,10 @@ from src.api.a2a_dispatch import _on_handoff_dispatch, run_a2a_dispatch
 from src.kernel import webhook_metrics as _webhook_metrics  # Issue #3906：投递/拒绝指标
 from src.api.pipeline_constants import (
     DISPATCHABLE_AGENTS,
+    HANDOFF_FALLBACK_FIELD,
     HANDOFF_RESULT_FAILED,
     HANDOFF_RESULT_OK,
+    HANDOFF_RESULT_PENDING_REVIEW,
     HANDOFF_RESULT_REJECTED,
     QA_INFRA_ERROR_RETRY_REASON,
     QA_VERDICT_INFRA_ERROR,
@@ -460,6 +462,7 @@ from src.api.a2a_skip_nodes import (
     REJECT_FORWARD_SKIP as _REJECT_FORWARD_SKIP,
     attach_skipped_nodes as _attach_skipped_nodes,
     build_skipped_nodes_notice as _build_skipped_nodes_notice,
+    collect_node_terminal_states as _collect_node_terminal_states,
     compute_skipped_nodes as _compute_skipped_nodes,
     is_deploy_class as _is_deploy_class,
     is_legal_forward_skip as _is_legal_forward_skip,
@@ -987,6 +990,18 @@ def _qa_verdict_procedure_hint() -> str:
             "守卫在 QA pass + head 一致时直接放行，无需 force")
 
 
+def _qa_verdict_reanchor_guidance() -> dict:
+    """Issue #6406：显式 head_sha 重锚自愈路径（对齐判定以 worktree HEAD 为准）。"""
+    return {
+        "switch": "payload.head_sha=<worktree HEAD>",
+        "placement": "payload.head_sha（也接受 worktree_head_sha / delivery_sha）",
+        "usage": ("当 verdict=pass 且 worktree HEAD 与远端 PR head.sha 指向同一提交时，"
+                  "在 payload 传 head_sha；守卫据此重锚对齐并放行"),
+        "boundary": ("重锚只改变对齐判定锚点，不改变 QA 结论；锚点无法证明与远端 head "
+                     "一致时 fail-open 放行并留断言日志，绝不静默派发过期代码"),
+    }
+
+
 def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                                   gate: dict, pr_number,
                                   source_seq: int = 0) -> JSONResponse:
@@ -1018,6 +1033,18 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     skip_message = ""
     skip_reason_code = ""
     skip_retryable = None
+    _reanchor = _qa_verdict_reanchor_guidance()
+    # Issue #6406：两枚比对 sha + 显式 head_sha 重锚自愈路径；adopted tip /
+    # pushed commit 只作诊断回显，不参与判定。
+    _anchor_extra = {
+        "compared_head_sha": str((gate or {}).get("compared_head_sha") or verdict_head),
+        "compared_live_head_sha": str((gate or {}).get("compared_live_head_sha") or live_head),
+        "head_anchor": str((gate or {}).get("head_anchor_sha") or ""),
+        "head_anchor_source": str((gate or {}).get("head_anchor_source") or ""),
+        "adopted_tip_sha": str((gate or {}).get("adopted_tip_sha") or ""),
+        "pushed_commit_sha": str((gate or {}).get("pushed_commit_sha") or ""),
+        "reanchor": _reanchor,
+    }
     if kind == "dedupe":
         reason = f"qa_verdict_duplicate:{verdict_seq}"
         skipped = "qa_verdict_duplicate"
@@ -1039,7 +1066,8 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "aligned": True,
                  "criterion": criterion,
                  "force": _force_guide,
-                 "procedure_hint": _procedure_hint}
+                 "procedure_hint": _procedure_hint,
+                 **_anchor_extra}
     elif gate_reason == QA_INFRA_ERROR_RETRY_REASON:
         reason = f"qa_verdict_infra_error_retry:{verdict_seq}"
         skipped = "qa_verdict_infra_error_retry"
@@ -1092,7 +1120,8 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "aligned": True,
                  "criterion": criterion,
                  "force": _force_guide,
-                 "procedure_hint": _procedure_hint}
+                 "procedure_hint": _procedure_hint,
+                 **_anchor_extra}
     if gate_reason == QA_INFRA_ERROR_RETRY_REASON:
         message = skip_message
     else:
@@ -1102,6 +1131,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
         # 故补顶层可读 error 让 force/criterion/工序正路进可见文案（error 不在 reserved）。
         message = (f"{reason} — {criterion}. "
                    f"工序放行：{_procedure_hint}. "
+                   f"重锚自愈：{_reanchor.get('switch')}（{_reanchor.get('placement')}）。 "
                    f"确需重派：{_force_guide.get('switch')}（{_force_guide.get('placement')}），"
                    f"仅越过派发去重门禁，不改 QA 结论、不修复真实 head 不一致，越界写审计留痕。")
         extra["error"] = message
@@ -1515,15 +1545,11 @@ _A2A_SKIP_RESERVED_KEYS = (
 
 
 # Issue #4922：跨流水线交办的可复制样例（错误提示 / 帮助文本共用同一形状）。
-_CROSS_PIPELINE_HANDOFF_EXAMPLE = {
-    "agent": "coding",
-    "payload": {
-        "repository": "owner/repo",
-        "issue_number": "5",
-        "target_scene_id": "custom-696e35a0",
-        "target_node": "coding",
-    },
-}
+# Issue #6438：样例与 mgmt 侧 405 重定向共用内核单点常量（含 carried_context），
+# 避免两处各写一份 target_scene_id/target_node 而漂移。
+from src.kernel.a2a_handoff_hint import (
+    CROSS_PIPELINE_HANDOFF_EXAMPLE as _CROSS_PIPELINE_HANDOFF_EXAMPLE,
+)
 
 # Issue #4922：跨流水线跳过码 → 结构化错误码 / 需补齐的字段。
 _CROSS_PIPELINE_SKIP_CONTRACT = {
@@ -1548,6 +1574,61 @@ def _cross_pipeline_missing_fields_detail(missing: list[str]) -> dict:
                  "target_scene_id 为目标流水线 ID，target_node 为目标场景内起始节点"),
         "example": _CROSS_PIPELINE_HANDOFF_EXAMPLE,
     }
+
+
+def _a2a_issue_has_merged_pr(repo_key: str, issue_number) -> bool:
+    """Issue #6386：目标 Issue 是否存在真实 PR 合入证据。
+
+    只认 events 表 VCS 权威的 ``pull_request_merged`` 事件；读失败按「未合入」
+    处理（fail-closed），避免把人为关闭/提前误关当成已合入回落。
+    """
+    try:
+        from src.domains.runtime.issues_center import _issue_has_merged_pr
+        return bool(_issue_has_merged_pr(repo_key, issue_number))
+    except Exception as exc:  # noqa: BLE001 - 读失败不得把未合入当合入
+        log.debug(f"A2A #6386: merged-PR evidence probe failed "
+                  f"repo={repo_key} issue=#{issue_number}: {exc}")
+        return False
+
+
+def _a2a_closed_issue_pending_review(
+        block_code: str, issue_number, agent: str, pr_number,
+        repository: str, task_status: str, issue_state: str,
+        state_source: str, source_seq: int) -> JSONResponse:
+    """Issue #6386：已合入 PR 且关联 Issue 关闭时的 A2A 派发回落出口。
+
+    直接失败会让下游修复项静默丢失；这里显式回落为 pending_review 留证，响应
+    detail 带证据、顶层 fallback 标明已回落，区分「交办成功」（ok）与「已回落
+    留证」（pending_review）。原因/消息统一为回落语义，不复用拒绝文案。
+    """
+    evidence = {
+        "issue_number": int(issue_number) if str(issue_number).isdigit() else str(issue_number),
+        "pr_number": str(pr_number or ""),
+        "repository": repository,
+        "agent": agent or "",
+        "block_code": block_code,
+        HANDOFF_FALLBACK_FIELD: HANDOFF_RESULT_PENDING_REVIEW,
+    }
+    pending_reason = (
+        f"Issue #{issue_number} 已关闭且关联 PR #{pr_number} 已合入："
+        "A2A 未创建新任务，已回落 pending-review 留证；无需重新打开 Issue，"
+        "可直接在对应 PR 评论继续。")
+    hint = (
+        "目标 PR 已合入且 Issue 已关闭。A2A 未创建新任务，已回落 pending-review "
+        "留证；请确认修复项是否已随 PR 合入，或直接在对应 PR 评论中继续。")
+    return _a2a_skip_response(
+        block_code, agent=agent, source_seq=source_seq,
+        reason=pending_reason, message=pending_reason,
+        error_message=pending_reason,
+        status=HANDOFF_RESULT_PENDING_REVIEW, status_code=200,
+        retryable=False, queue=False,
+        error_code=A2A_ISSUE_CLOSED,
+        hint=hint,
+        handoff_result=HANDOFF_RESULT_PENDING_REVIEW,
+        extra={HANDOFF_FALLBACK_FIELD: HANDOFF_RESULT_PENDING_REVIEW},
+        detail={HANDOFF_RESULT_PENDING_REVIEW: evidence},
+        task_status=task_status, issue_state=issue_state,
+        state_source=state_source)
 
 
 def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = None,
@@ -1944,6 +2025,11 @@ def _queued_a2a_response(agent_name: str, issue_number, *, reason: str,
         _content["blocking_seqs"] = sorted({int(s) for s in blocking_seqs if s})
     if downstream_event is not None:
         _content["downstream_event"] = downstream_event
+    # Issue #6407：排队响应同样回显批量汇总与逐条 seq+原因，口径与派发响应一致。
+    from src.api.a2a_dispatch_rate_limit import build_summary
+    _item = {"seq": int(queue_seq or 0), "status": "queued", "reason": reason}
+    _content.setdefault("items", [_item])
+    _content.setdefault("summary", build_summary([_item]))
     return JSONResponse(status_code=200, content=_content)
 
 
@@ -1985,6 +2071,37 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
         _skipped = [str(n).strip() for n in (skipped_nodes or []) if str(n).strip()]
         if _skipped:
             result.setdefault("skipped_nodes", _skipped)
+        # Issue #6407：逐条回显本次派发 seq+原因，并汇总 dispatched/queued/
+        # cancelled/failed 计数（单次调用即一条，批量调用方按响应累加）。
+        _st = str(result.get("status") or "").strip().lower()
+        _skipped_reason = str(result.get("skipped") or "").strip()
+        if _skipped_reason == "queued" or _st == "queued":
+            _item_status = "queued"
+        elif _st == "failed":
+            _item_status = "failed"
+        elif _st == "cancelled" or _st == "canceled":
+            _item_status = "cancelled"
+        elif _st == "ok" or _st == "dispatched":
+            # status=ok 但 seq=0 表示派发无引擎/异常，事件已落 failed（见 _handoff_result_of），
+            # 只有真正建出事件（seq>0）才算 dispatched，否则汇总会把失败记成成功。
+            try:
+                _has_seq = int(result.get("seq") or 0) > 0
+            except (TypeError, ValueError):
+                _has_seq = False
+            _item_status = "dispatched" if _has_seq else "failed"
+        else:
+            _item_status = _st or "unknown"
+        _item = {
+            "seq": int(result.get("seq") or result.get("queue_seq") or 0),
+            "status": _item_status,
+            "reason": str(result.get("reason") or result.get("error")
+                          or result.get("skipped") or "")[:300],
+        }
+        result.setdefault("items", [_item])
+        from src.api.a2a_dispatch_rate_limit import build_summary
+        # 事件驱动（plugin）路径在 listener 之前即返回，下游取消是事后收敛，无法出现在
+        # 本次 HTTP 汇总里：故立即返回体的 cancelled 恒为 0，取消终态以事件 seq 状态为准。
+        result.setdefault("summary", build_summary([_item]))
     if isinstance(result, dict) and result.get("status") == "ok":
         dispatch_seq = result.get("seq")
         if isinstance(dispatch_seq, int) and dispatch_seq > 0:
@@ -2044,7 +2161,8 @@ def _skipped_nodes_notice_timeout() -> float:
 
 
 async def _notify_skipped_nodes(repo_key: str, repository: str, issue_number,
-                                target_agent: str, skipped_nodes, scene_id: str = "") -> bool:
+                                target_agent: str, skipped_nodes, scene_id: str = "",
+                                source_seq: int = 0) -> bool:
     """Issue #2792：前向跳步的用户可见提醒（Issue 评论）。
 
     Spec 实现路径 3：`skipped_nodes` 非空时经既有 VCS 评论能力在 Issue 上提醒，
@@ -2055,7 +2173,8 @@ async def _notify_skipped_nodes(repo_key: str, repository: str, issue_number,
     无凭据外呼（拖慢交办，且评论会挂到错误身份下）。这类降级只告警。
     """
     notice = _build_skipped_nodes_notice(
-        issue_number, target_agent, skipped_nodes, scene_id=scene_id)
+        issue_number, target_agent, skipped_nodes, scene_id=scene_id,
+        seq=source_seq)
     if not notice:
         return False
     _bot_tok = ""
@@ -4745,7 +4864,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             from src.api.a2a_dispatch_idempotency import (
                 check_issue_lifecycle, record_dispatch_block_skip,
                 should_allow_closed_dispatch, closed_issue_alternatives,
-                A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
+                A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY, A2A_ISSUE_CLOSED_REASON,
+                record_pending_review_fallback)
             import asyncio as _aio_closed
             _lifecycle = await _aio_closed.to_thread(
                 check_issue_lifecycle, repo_key, issue_number)
@@ -4855,11 +4975,39 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     log.warning(
                         f"A2A #6141: sre release gate probe failed for "
                         f"issue #{issue_number}: {_sre_gate_e}")
+            # sre 的输入是「合入」本身，Issue 关闭不该拦发布棒：合入证据在、
+            # 该单还没跑过 sre、非人工终态时定向放行。判据集中在
+            # sre_merge_exempt；放行时把平台卡复位为 processing+sre，远端不动。
+            _sre_exempt_handoff = False
+            if (_block_code in ("issue_closed", "issue_closed_prematurely")
+                    and agent_name == "sre" and not _sre_release_handoff):
+                try:
+                    from src.domains.runtime.sre_merge_exempt import (
+                        allow_sre_after_close, resume_card_for_sre)
+                    _exempt_ok, _exempt_why = await _aio_closed.to_thread(
+                        allow_sre_after_close, repo_key, issue_number)
+                    if _exempt_ok:
+                        _sre_exempt_handoff = True
+                        await _aio_closed.to_thread(
+                            resume_card_for_sre, repo_key, issue_number)
+                        log.info(
+                            f"A2A sre exempt-after-close: allowed handoff "
+                            f"issue=#{issue_number} repository={repository}")
+                    else:
+                        log.info(
+                            f"A2A sre exempt-after-close not applied: "
+                            f"issue=#{issue_number} repository={repository} "
+                            f"reason={_exempt_why}")
+                except Exception as _sre_ex:
+                    log.warning(
+                        f"A2A sre exempt-after-close check failed "
+                        f"issue=#{issue_number}: {_sre_ex}")
             if (_block_code and not _cancelled_recoverable
                     and not _lifecycle_drift_force_recoverable
                     and not _allow_cancelled_handoff
                     and not _allow_closed_followup
-                    and not _sre_release_handoff):
+                    and not _sre_release_handoff
+                    and not _sre_exempt_handoff):
                 _platform_status = str(
                     _lifecycle.get("platform_status") or _task_status or "unknown")
                 _vcs_state = str(
@@ -4922,6 +5070,25 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         "交办入口（见 detail.alternatives 的具体命令）。")
                 else:
                     _block_hint = _a2a_lifecycle_hint(_block_code)
+                # Issue #6386：仅对「已合入 PR」的 issue_closed 回落 pending-review；
+                # issue_closed_prematurely（PR 未合入即误关）保留原拒绝语义，不掩盖
+                # 提前关闭，也不吞掉 reopen 指引。
+                if (_block_code == A2A_ISSUE_CLOSED_REASON
+                        and pr_number
+                        and _a2a_issue_has_merged_pr(repo_key, issue_number)):
+                    _pending_detail = record_pending_review_fallback(
+                        repo_key, issue_number, agent_name, pr_number,
+                        repository, _block_code)
+                    log.info(
+                        f"A2A #6386: closed issue fallback → "
+                        f"{HANDOFF_RESULT_PENDING_REVIEW} "
+                        f"issue=#{issue_number} repository={repository} "
+                        f"agent={agent_name} pr={pr_number} code={_block_code} "
+                        f"detail={_pending_detail}")
+                    return _a2a_stamp_degraded(_a2a_closed_issue_pending_review(
+                        _block_code, issue_number, agent_name, pr_number,
+                        repository, _task_status, _issue_state,
+                        _state_source, _source_seq), _a2a_degraded)
                 if _ignorable and _ignore_code:
                     _block_hint = (
                         "该 Issue 已进入不可恢复终态，自动化调用方可读取 "
@@ -5521,10 +5688,15 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         _skip_current_stage: str = ""
         if issue_number:
             _skip_current_stage = _resolve_a2a_current_stage(repo_key, issue_number)
+            # Issue #6455：按节点本轮终态复核——已完成/存在 running 产物的节点
+            # 不列入 skipped，避免把刚完成（如 12 秒内完成）的节点误报为「本轮未执行」。
+            _skip_terminal_nodes = _collect_node_terminal_states(
+                repo_key, issue_number) or set()
             _skipped_nodes = _compute_skipped_nodes(
                 _scene_ck.get("nodes") or [],
                 _skip_current_stage,
-                agent_name)
+                agent_name,
+                terminal_nodes=_skip_terminal_nodes)
         # Issue #5183：合法跳步白名单——部署/发布类前向跳步（典型 issue→sre
         # 且 Issue 命中 deploy 标签/标题）仍照常落 `skipped_nodes` 事件链，但不再
         # 发用户可见提醒评论。deploy 证据是必要条件，单独 issue→sre 组合不豁免。
@@ -5758,8 +5930,32 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             except Exception as _oe:
                 log.warning(f"A2A: issue scene skill override failed: {_oe}")
 
+        # Issue #5999：场景节点 Soul 解析——soul-only 节点必须清空 session/默认技能，
+        # 且不再走 legacy 默认技能回退（否则会按 agent_type 静默装上官方技能）。
+        _a2a_soul = ""
+        _a2a_soul_name = ""
+        if issue_number and _a2a_issue_scene:
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import (
+                    resolve_skill_from_pipeline as _rsp_soul,
+                    resolve_soul_from_pipeline_pair as _rsoul_pair)
+                _node_skill = (_rsp_soul(repo_key, agent_name, scene_id=_a2a_issue_scene,
+                                         user_id=_a2a_issue_uid) or "").strip()
+                _a2a_soul, _pair_name = _rsoul_pair(repo_key, agent_name,
+                                                    scene_id=_a2a_issue_scene,
+                                                    user_id=_a2a_issue_uid)
+                if _a2a_soul and not _node_skill:
+                    _a2a_soul_name = _pair_name
+                    skill_name = ""
+                    skill_id = 0
+                    skill_path = ""
+                    log.info(f"A2A: soul-only node override agent={agent_name} "
+                             f"(scene={_a2a_issue_scene}, soul_len={len(_a2a_soul)})")
+            except Exception as _soul_e:
+                log.warning(f"A2A: scene soul override failed: {_soul_e}")
+
         # 回退：DB 未配置 skill 时从 pipelines.json (plugin) 或 agent-skill-mapping.json (legacy) 获取默认 skill
-        if not skill_name:
+        if not skill_name and not _a2a_soul:
             # Plugin mode: try pipelines.json first
             try:
                 from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode, resolve_skill_from_pipeline
@@ -5829,6 +6025,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             "_skill_path": skill_path,
             "payload": _payload,
         }
+        # Issue #5999：Soul 正文随事件下传；soul-only 节点 skill 已清空，供派发侧跳过技能回退。
+        if _a2a_soul:
+            evt["_soul"] = _a2a_soul
+            evt["_soul_name"] = _a2a_soul_name
         if _skill_origin:
             evt["_skill_origin"] = _skill_origin
             _evt_ext = evt.get("_env_extra")
@@ -6558,7 +6758,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         if _skipped_nodes and not _legal_skip:
             await _notify_skipped_nodes(
                 repo_key, repository, issue_number, agent_name,
-                _skipped_nodes, scene_id=_event_scene)
+                _skipped_nodes, scene_id=_event_scene, source_seq=seq)
 
         # Issue #1770：短时间窗内同 Issue/PR 锚点同目标 agent 多次派发 → 告警日志。
         if _event_anchor:

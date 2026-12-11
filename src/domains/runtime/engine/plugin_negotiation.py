@@ -37,11 +37,6 @@ _QUEUE_TTL_DAYS = env_int(
 
 
 def _purge_stale_queue_rows(c) -> int:
-    """删除超保留期的队列行（A7：防只增不删；尽力而为，失败不阻断入队）。
-
-    created_at 列两后端同为 'YYYY-MM-DD HH:MM:SS' 文本形态，字典序即时间序，
-    与 Python 生成的 cutoff 字符串直接比较（双后端同语义，不引入方言函数）。
-    """
     try:
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(days=_QUEUE_TTL_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
@@ -53,7 +48,6 @@ def _purge_stale_queue_rows(c) -> int:
 
 
 def _plugin_name(entry) -> str:
-    """容忍 str / dict（{"name": ...}）两种所需能力表达。"""
     if isinstance(entry, str):
         return entry.strip()
     if isinstance(entry, dict):
@@ -62,13 +56,6 @@ def _plugin_name(entry) -> str:
 
 
 def build_missing_plugin_report(required, installed=None, task_ref: str = "") -> dict:
-    """比对任务所需插件与已装清单 → 结构化缺插件报告。
-
-    required: list[str | dict]（dict 可带 reason，如 {"name": "@o/x", "reason": "..."}）；
-    installed: list[dict]（collect_plugin_capabilities 归一化条目）或 list[str]。
-    返回 {"type", "task_ref", "missing": [{name, reason, status}],
-          "installed_names": [...], "degraded": bool}。
-    """
     installed = installed or []
     installed_names = []
     for it in installed:
@@ -98,13 +85,6 @@ def build_missing_plugin_report(required, installed=None, task_ref: str = "") ->
 
 
 def build_install_request(report: dict, task_ref: str = "") -> dict:
-    """由缺插件报告构造建议安装项（B3 统一确认单契约 payload）。
-
-    契约字段（对齐 B3 统一插件卡片）：
-    - name: @owner/name 命名空间全名；namespace: owner 段；version: 缺省 latest
-    - credentials_required: 凭据声明（报告未携带时为空数组，卡片上补配）
-    - reason: 安装原因（来自报告）；source_task: 发起任务
-    """
     items = []
     for m in (report or {}).get("missing", []):
         name = m.get("name", "")
@@ -126,16 +106,6 @@ def build_install_request(report: dict, task_ref: str = "") -> dict:
 
 def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = "",
                            runtime_id: int = 0, source: str = "agent_report") -> dict:
-    """入 #1089 统一确认队列 grape_t_plugin_install_requests（B3 确认单落地队列）。
-
-    - source：agent_report（D1-a Agent 主动上报）/ console（#5490 控制台请求安装）；
-    - 幂等：同插件同来源同作用域同 runtime 已存在 queued 请求 → deduped，不重复入队；
-      runtime_id 必须入去重键：#5490 面板按 runtime_id 读队列，同仓库不同引擎各自
-      排队才不会互相吞掉（否则 runtime B 的请求 deduped 且无任何排队反馈）。
-    - 表未就绪/写库异常 → {"ok": False}，由调用方继续降级。
-    - 队列归属 runtime 域（迁移 202612040007 建表），读写统一走
-      `db_pair("runtime")`，保证 mgmt 路由/worker 进程都落到 owner 库。
-    """
     queued, deduped = [], []
     try:
         from src.kernel.owner_db import db_pair
@@ -177,16 +147,6 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
 def list_install_requests(runtime_id: int = 0, repo_key: str = "",
                           plugin_name: str = "", limit: int = 200,
                           repo_keys=None) -> list[dict]:
-    """读取缺件安装队列（控制台排队态渲染 / 排障；Issue #5490）。
-
-    支持按 runtime_id / repo_key / plugin_name 过滤，最新在前；表未就绪或
-    读取异常 → []（降级先行，不影响页面其余数据）。
-
-    - repo_keys（A9，PR #2871）：repo_key 为空时的**可见仓库集合**（set/list，
-      None = 不限，仅供内部/测试）。空集合 → []；给定时按 `repo_key IN (…)`
-      过滤，队列不再对空过滤全表可读。repo_key 与 repo_keys 同时给定时以
-      repo_key 精确过滤为准（调用方已先过 check_repo_access）。
-    """
     try:
         from src.kernel.owner_db import db_pair
         db, _db_lock = db_pair("runtime")
@@ -213,7 +173,6 @@ def list_install_requests(runtime_id: int = 0, repo_key: str = "",
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(max(1, min(int(limit or 200), 500)))
-        # 单条只读查询不持 db_lock（避免请求路径排队）
         rows = db.cursor().execute(sql, tuple(params)).fetchall()
         return [{
             "plugin_name": r[0], "version": r[1] or "", "source": r[2] or "",
@@ -226,17 +185,6 @@ def list_install_requests(runtime_id: int = 0, repo_key: str = "",
 
 def submit_install_request(request: dict, repo_key: str = "", agent_type: str = "",
                            runtime_id: int = 0, source: str = "agent_report") -> dict:
-    """提交补装请求（契约对接 + 降级先行，绝不抛异常）。
-
-    提交源链（命中即返回）：
-    1. B3 市场服务端契约：src.api.plugin_market.create_plugin_install_request(request)
-       （B1/B3 合入后提供；返回统一确认单引用 dict）→ channel=confirmation_card；
-    2. #1089 统一确认队列：grape_t_plugin_install_requests 入队（source 可指定，幂等去重）
-       → channel=unified_queue；
-    3. 均未就绪/失败 → 降级 comment 通道：
-       {"submitted": False, "channel": "comment", "reason": ..., "request": ...}
-       Agent 将协商文本回帖/写入报告，用户确认后走补装——不阻塞核心链路。
-    """
     try:
         from src.api.plugin_market import create_plugin_install_request
         confirm_ref = create_plugin_install_request(request)
@@ -259,7 +207,6 @@ def submit_install_request(request: dict, repo_key: str = "", agent_type: str = 
 
 
 def render_negotiation_comment(report: dict, request: dict) -> str:
-    """降级 comment 通道：生成用户可见的协商文本（缺插件报告 + 建议安装项 + 确认指引）。"""
     task_ref = (report or {}).get("task_ref") or (request or {}).get("source_task", "")
     lines = [f"[degraded] 缺插件协商（任务 {task_ref or '-'}）",
              "", f"```json\n{json.dumps(report, ensure_ascii=False)}\n```", "",

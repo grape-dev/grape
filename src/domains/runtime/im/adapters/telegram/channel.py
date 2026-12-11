@@ -1,21 +1,3 @@
-"""Telegram Channel 实现（Issue #1613 批 1：getUpdates 长轮询 + offset 持久化）。
-
-生命周期纪律（与 feishu / dingtalk / wecom / slack 适配器同构）：
-
-  - **长轮询**：`getUpdates(offset, timeout=25, allowed_updates=[...])`，零公网、零域名；
-    `offset = last_update_id + 1` 推进并持久化（回调注入），重启后从断点继续，不重投；
-  - **同一 Bot Token 只能有一个 getUpdates 消费者**（多消费者会 409 抢 update），
-    与「一安装一连接 + 租约」模型天然匹配；
-  - **callback_query 先 ack**：收到即 `answerCallbackQuery(id)`，再异步派发业务
-    （Telegram 对 ack 有时限，不 ack 会重投且客户端按钮一直转圈）；
-  - **edited_message 显式忽略**（推进 offset 但不派发），防同一条被当新消息重复派发；
-  - **异常不穿透接收循环**：单条 update 解析/分发异常兜住并计数，只有链路级失败
-    （网络/401/404）才抛 ChannelError / PermanentChannelError；
-  - lease 复查失配 → 优雅让渡。
-
-依赖注入：update_fetcher / answer_callback / offset_loader / offset_persist /
-lease_checker / seen 钩子全部可替身，测试用假服务器，不触网。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -53,7 +35,6 @@ def _trim_seen(seen: dict, max_size: int) -> None:
 
 
 class TelegramChannel(Channel):
-    """Telegram getUpdates 长轮询渠道。"""
 
     def __init__(
         self,
@@ -95,7 +76,7 @@ class TelegramChannel(Channel):
         self._poll_timeout = float(poll_timeout or LONG_POLL_TIMEOUT)
         self._offset = 0
         self._seen: dict = {}
-        self.answered_callbacks: list[str] = []   # 测试观察哨：ack 先行证据
+        self.answered_callbacks: list[str] = []
         self.messages_handled: list = []
         self.updates_seen = 0
         self.parse_fail = 0
@@ -120,10 +101,8 @@ class TelegramChannel(Channel):
     def _install_tag(self) -> str:
         return str(getattr(self._cfg, "installation_id", "") or "")[-12:] or "install"
 
-    # ---------------------------------------------------------- 连接
 
     async def connect(self, ctx: CancelContext) -> None:
-        """阻塞运行长轮询直到 ctx 取消 / 链路断开（契约同 Channel.connect）。"""
         if not self.bot_token:
             raise PermanentChannelError(
                 "telegram config missing bot_token（@BotFather 发放的 Bot Token）")
@@ -197,7 +176,6 @@ class TelegramChannel(Channel):
             self._advance_offset(update_id + 1)
         self.updates_seen += 1
 
-        # edited_message 显式忽略：offset 已推进，但不派发（防重复）
         if "edited_message" in update and "message" not in update:
             return
         if "callback_query" in update:
@@ -241,7 +219,6 @@ class TelegramChannel(Channel):
             self.parse_fail += 1
             return
         cq_id = str(callback.get("id") or "")
-        # ⚠️ ACK 先行：先 answerCallbackQuery 再派发业务（不 ack 会重投）
         if cq_id:
             try:
                 if self._answer_callback is not None:

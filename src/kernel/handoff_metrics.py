@@ -23,10 +23,16 @@ ALERT_RESULTS = ("sent", "deferred", "no_channel", "failed")
 #: Issue #5484：完成时点缺交接的处置结果（自动补派 outcome）
 COMPENSATE_RESULTS = ("compensated", "idempotent", "disabled", "failed",
                       "skipped", "no_identity")
+#: Issue #6407：出站派发准入结果（admitted / queued）。
+RATE_LIMIT_RESULTS = ("admitted", "queued")
+#: Issue #6407：下游取消收敛结果（枚举控制基数）。
+DISPATCH_CANCEL_RESULTS = ("cancelled",)
 
 CHECK_TOTAL_METRIC = "grape_task_handoff_total"
 ALERT_TOTAL_METRIC = "grape_handoff_alert_total"
 COMPENSATE_TOTAL_METRIC = "grape_completed_no_handoff_total"
+RATE_LIMIT_TOTAL_METRIC = "grape_a2a_dispatch_rate_limit_total"
+DISPATCH_CANCEL_TOTAL_METRIC = "grape_a2a_dispatch_cancel_total"
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
@@ -67,6 +73,20 @@ def install(registry: Any) -> bool:
                     ["result"],
                     registry=registry,
                 ),
+                "rate_limit": Counter(
+                    RATE_LIMIT_TOTAL_METRIC,
+                    "A2A outbound dispatch admissions by enum result "
+                    "(admitted/queued).",
+                    ["result"],
+                    registry=registry,
+                ),
+                "dispatch_cancel": Counter(
+                    DISPATCH_CANCEL_TOTAL_METRIC,
+                    "A2A downstream dispatch cancellations by enum result "
+                    "(cancelled).",
+                    ["result"],
+                    registry=registry,
+                ),
             }
         except ValueError:  # pragma: no cover - 同一 registry 重复注册
             return False
@@ -103,4 +123,22 @@ def observe_compensation(result) -> str:
     with _LOCK:
         for inst in _INSTALLS:
             inst["compensate"].labels(result=r).inc()
+    return r
+
+
+def observe_rate_limit(result) -> str:
+    """记录一次出站派发准入结果（Issue #6407）。"""
+    r = _norm(result, RATE_LIMIT_RESULTS)
+    with _LOCK:
+        for inst in _INSTALLS:
+            inst["rate_limit"].labels(result=r).inc()
+    return r
+
+
+def observe_dispatch_cancel(result) -> str:
+    """记录一次下游派发取消（Issue #6407）。"""
+    r = _norm(result, DISPATCH_CANCEL_RESULTS)
+    with _LOCK:
+        for inst in _INSTALLS:
+            inst["dispatch_cancel"].labels(result=r).inc()
     return r

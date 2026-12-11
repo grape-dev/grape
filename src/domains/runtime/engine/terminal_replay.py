@@ -1,17 +1,3 @@
-"""Issue #5304：终态单（cancelled/failed）cancel+resume 后追补消息的按 seq 去重补投。
-
-背景：终态单在 cancelled/failed 期间收到的用户评论无法派发给 agent（
-``_resolve_issue_stage_agent`` 对 cancelled 直接返回空路由）。这些消息此前
-仅作为无路由事件被丢弃，resume 拉回后也无从补投。
-
-修复：
-- 派发入口对 cancelled/failed 单的用户评论按「待补投」落一行 ``events``
-  （status='skipped'，payload ``_terminal_suppressed.reason=issue_terminal_pending``）；
-- resume 时 ``replay_terminal_comments`` 按事件 **seq** 去重，把尚未补投的消息
-  合并成一条 a2a 事件派发给恢复目标 agent；
-- 补投成功后才把源事件标记 ``replayed=True``（失败保留，下次 resume 重试），
-  以此实现「按 seq 去重、不重复投递、不静默丢消息」。
-"""
 from __future__ import annotations
 
 import json
@@ -29,7 +15,6 @@ def _ident_variants(issue_number) -> tuple:
 
 
 def _extract_note(payload: dict) -> str:
-    """从评论事件 payload 提取用户消息正文（兼容 GitCode/GitHub 形态）。"""
     if not isinstance(payload, dict):
         return ""
     oa = payload.get("object_attributes") or {}
@@ -49,9 +34,6 @@ def _suppressed_meta(payload: dict) -> dict:
 
 
 def list_pending_terminal_comments(repo_key: str, issue_ref) -> list:
-    """列出尚未补投的终态追补评论，按 seq 升序（去重与顺序的权威来源）。"""
-    # Issue #3857：events 归 runtime 域，本模块可能被非 runtime 进程加载，
-    # 必须走 owner 域连接（db_pair("runtime")），不得用进程库。
     from src.kernel.owner_db import db_pair
     from src.kernel.issue_ident import card_ident_number
 
@@ -92,8 +74,6 @@ def list_pending_terminal_comments(repo_key: str, issue_ref) -> list:
 
 
 def _mark_replayed(repo_key: str, seqs: list, replay_seq: int) -> int:
-    """把已补投的源事件标记 replayed（保留原 payload 其余字段）。返回标记行数。"""
-    # Issue #3857：events 归 runtime 域，走 owner 域连接（同 list_pending_*）。
     from src.kernel.owner_db import db_pair
 
     if not seqs:
@@ -131,7 +111,6 @@ def _mark_replayed(repo_key: str, seqs: list, replay_seq: int) -> int:
 
 
 def _mark_event_failed(seq: int, reason: str) -> None:
-    """补投派发失败时把 a2a 事件落 failed，避免遗留永远 running 的事件。"""
     if int(seq or 0) <= 0:
         return
     try:
@@ -145,11 +124,6 @@ _CONTEXT_LIMIT = 1800
 
 
 def _batch_pending(pending: list, limit: int = _CONTEXT_LIMIT) -> list:
-    """把待补投消息按合并上下文 ≤ ``limit`` 字符分批。
-
-    每条消息整条纳入（不做正文截断），超长单条自成一批——保证「不静默丢消息」。
-    返回 ``[[pending_item, ...], ...]``，各批 seq 互不重叠。
-    """
     batches = []
     cur = []
     cur_len = 0
@@ -170,11 +144,6 @@ def _batch_pending(pending: list, limit: int = _CONTEXT_LIMIT) -> list:
 
 def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
                   batch: list) -> dict:
-    """把一批待补投消息合并成一条 a2a 事件派发，成功后仅标记该批 seq。
-
-    返回 ``{"ok": bool, "replayed": n, "replay_seq": seq, "reason": str}``。
-    ``ok=False`` 表示该批派发失败，源消息保持待补投、下次 resume 重试。
-    """
     out = {"ok": False, "replayed": 0, "replay_seq": 0, "reason": ""}
     seqs = [p["seq"] for p in batch]
     lines = [f"[追补消息 seq={p['seq']}] {p['note']}" for p in batch]
@@ -246,6 +215,13 @@ def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
             out["reason"] = f"error:{_de}"
             out["replay_seq"] = replay_seq
             return out
+        if (isinstance(res, dict) and res.get("status") == "queued"
+                and int(res.get("seq") or 0) == int(replay_seq)):
+            # Issue #6407：限流命中时补投事件已原地转持久 queued（非失败），保留
+            # 排队、不标 failed；源消息仍未补投，下次 resume 按 seq 去重续投。
+            out["reason"] = "queued"
+            out["replay_seq"] = replay_seq
+            return out
         ok = isinstance(res, dict) and res.get("status") == "ok" \
             and int(res.get("seq") or 0) == int(replay_seq)
         if not ok:
@@ -269,15 +245,6 @@ def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
 
 def replay_terminal_comments(repo_key: str, issue_ref, target_agent: str,
                              scene_id: str = "") -> dict:
-    """按 seq 去重补投终态追补消息到恢复目标 agent。
-
-    多条待补投消息按合并上下文 ≤1800 字符分批，每批派发一条 a2a 事件、只在
-    该批成功后标记对应 seq；被分到后续批次的消息不会因前批成功而被误标已补投，
-    避免「截断+全量标记」导致静默丢消息。
-
-    返回 ``{"replayed": n, "replay_seq": seq, "reason": str}``。
-    ``replayed`` 为本次成功补投的源消息条数（幂等重入返回 0）。
-    """
     out = {"replayed": 0, "replay_seq": 0, "reason": ""}
     if not target_agent:
         out["reason"] = "no_target_agent"

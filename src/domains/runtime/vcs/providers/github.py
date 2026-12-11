@@ -1,8 +1,3 @@
-"""GitHub provider 中性翻译（git-repo-provider-neutral-interface-design.md §4.2/4.2.2）。
-
-GitHub 无「PR 关联自动关 Issue」原生字段：related_issue_nums → body 追加 `Closes #N`；
-auto_close_issues 无原生等价（Closes 即自动关闭），丢弃。
-"""
 import re
 
 from . import base
@@ -17,10 +12,6 @@ SETTINGS_TOKEN_FIELD_SUFFIX = "token"
 # PATCH /issues 的 labels 必须是数组（逗号串 422 实测）；v5 系平台接收逗号串。
 LABELS_ARRAY_FORM = True
 
-# - milestones due_on 上游只认 ISO 8601 datetime（纯日期 422 "not a valid
-#   date-time"，2026-11-11 三平台实弹；ISO 时间戳 200）。与 v5 系的
-#   MILESTONE_DUE_DATE_ONLY（gitcode）对称：代理层把纯日期补成 T00:00:00Z，
-#   调用方无需记忆平台差异（平台差异收进开关，业务侧零感知）。
 MILESTONE_DUE_TIME_ONLY = True
 
 # 同 gitcode MILESTONE_VERIFY_READBACK：github 上游亦有 milestone 静默忽略
@@ -55,7 +46,7 @@ def request(method, url, token, body=None):
 
 
 def bot_token(repo_key):
-    from src.domains.mgmt.public import get_github_token  # 跨域走 owner public
+    from src.domains.mgmt.public import get_github_token
     return get_github_token(repo_key=repo_key) or ""
 
 
@@ -84,7 +75,6 @@ def _gh_close_body(nums, neutral, native, ctx):
 
 
 def _gh_auto_close(value, neutral, native, ctx):
-    """auto_close=false 且无 related_issue_nums 时，仍需清除 body 自带的关闭引用。"""
     if value is False and "body" in native:
         native["body"] = _strip_closing_refs(native["body"]).rstrip()
 
@@ -129,7 +119,6 @@ _RULES = {
 
 
 def default_rule_fields(resource: str, op: str) -> set:
-    """D105-14 改动点 C：github 缺省规则的中性字段集（模板构建期校验的合法域）。"""
     return set(_RULES.get((resource, op), {}).keys())
 
 
@@ -140,7 +129,6 @@ def translate(resource: str, op: str, neutral: dict, ctx: dict) -> dict:
 def query_state(state: str) -> str:
     return _QUERY_STATE.get(state, state)
 
-# 托管全流程（bot 合作者 + webhook 建/删/探 + 库回写）已实装：
 HOSTING_FULL_FLOW = True
 
 # PR/MR 网页路径段（前端 PR 详情链接与 QA 门禁链接共用；能力位驱动，业务侧零平台判断）。
@@ -148,16 +136,12 @@ PR_WEB_PATH = "pull"
 
 
 def repo_segment(owner: str, repo: str) -> str:
-    """资源根片段（github 方言）：repos/{owner}/{repo}（URL 段编码）。"""
     import urllib.parse
     return (f"repos/{urllib.parse.quote(owner, safe='')}/"
             f"{urllib.parse.quote(repo, safe='')}")
 
 
-# ── 通道能力位（Issue #3632 后继：checks/status 通道不再按平台名分派）──
-# 原生 check-runs 端点（GET /commits/{ref}/check-runs，GitHub 原生形态）。
 CHECK_RUNS_NATIVE = True
-# 原生 combined status 端点（GET /commits/{ref}/status，ref 可直接是分支名）。
 STATUS_NATIVE = True
 # PR↔Issue 原生关联存储（GitHub 无：关联只是 body 文本，解除为幂等 no-op）。
 PR_ISSUE_LINK_NATIVE = False

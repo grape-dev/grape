@@ -1324,6 +1324,7 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            "list_user_ids_by_open_id", "get_feishu_open_id", "list_all_user_ids",
            "find_repo_key_in", "list_alert_user_ids", "get_user_id_by_mapping_column",
            "get_account_id_by_username", "get_account_username_by_id",
+           "nicknames_by_usernames",
            # 需求中心（runtime/issues_center）外域读：仓库镜像 + 平台登录名（任意拓扑）
            "mapping_user_id_preferring_account", "platform_login_by_user_id_any",
            "repo_key_exists_any", "repo_keys_existing_any",
@@ -3755,6 +3756,41 @@ def usernames_by_ids(user_ids) -> dict:
         return {r[0]: (r[1] or "") for r in c.fetchall()}
 
 
+def nicknames_by_usernames(usernames) -> dict:
+    """批量按账号名（大小写不敏感）取昵称 {username_lower: nickname}。
+
+    需求中心列表/详情展示人员昵称时一次批量查，避免逐行 N+1。账号不存在或昵称
+    为空串时该键缺省，调用方自行回退账号名。
+    """
+    keys = sorted({str(u).strip().lower() for u in (usernames or []) if str(u).strip()})
+    if not keys:
+        return {}
+    # username_lower 生成列只在 MySQL 存在（SQLite 是 LOWER(username) 表达式索引、无此列）。
+    # MySQL 下 WHERE LOWER(username) 用不上索引会整表扫，故优先查生成列；未命中（历史行
+    # 未回填）或该列不可用时回退函数匹配，口径同 get_account_id_by_username。
+    from src.kernel import db_registry
+    from src.kernel.session_manager import _is_mysql_backend
+    _use_lower_col = db_registry.uses_own_dsn("mgmt") or _is_mysql_backend()
+    out: dict = {}
+    with _any_cursor() as c:
+        if _use_lower_col:
+            ph = ",".join(["?"] * len(keys))
+            c.execute(f"SELECT username_lower, nickname FROM grape_accounts "
+                      f"WHERE username_lower IN ({ph})", tuple(keys))
+            for r in (c.fetchall() or []):
+                out[r[0]] = r[1] or ""
+            missing = [k for k in keys if k not in out]
+        else:
+            missing = list(keys)
+        if missing:
+            ph2 = ",".join(["?"] * len(missing))
+            c.execute(f"SELECT LOWER(username), nickname FROM grape_accounts "
+                      f"WHERE LOWER(username) IN ({ph2})", tuple(missing))
+            for r in (c.fetchall() or []):
+                out.setdefault(r[0], r[1] or "")
+    return out
+
+
 def sandbox_provider_credential_ids(provider_ids) -> dict:
     """{provider_id: runtime_credential_id} —— 原 LEFT JOIN grape_t_sandbox_provider_config。"""
     keys = [str(x) for x in (provider_ids or []) if x]
@@ -3779,6 +3815,27 @@ def sandbox_provider_platform(provider_id: str) -> str:
     """provider 的 platform 键（沙箱杀灭时用来查后端工厂）。"""
     with db_registry.cursor("mgmt") as c:
         c.execute("SELECT platform FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        row = c.fetchone()
+        return str(row[0] or "") if row else ""
+
+
+def sandbox_provider_uid(provider_id: str) -> str:
+    """provider 的终身稳定键 provider_uid（Issue #5432 生命周期事件跨库对账用）。
+
+    入参是行内 provider_id（A12 主键），只作本行锚定；返回 provider_uid
+    （UUIDv4 创建时一次性生成、终身不变）。旧库缺 provider_uid 列时回退空串——
+    调用侧按空 uid 落库，不阻断事件采集。
+    """
+    with db_registry.cursor("mgmt") as c:
+        try:
+            c.execute("SELECT provider_uid FROM grape_t_sandbox_provider_config "
+                      "WHERE id=%s", (provider_id,))
+        except Exception as e:  # noqa: BLE001 - 迁移前旧库缺列，回退空 uid
+            _msg = str(e).lower()
+            if "unknown column" in _msg or "no such column" in _msg:
+                return ""
+            log.warning(f"sandbox_provider_uid lookup failed for provider_id={provider_id}: {e}")
+            return ""
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
@@ -5505,11 +5562,51 @@ def session_token_by_sha(token_sha256: str, kind: str | None = None) -> tuple | 
         return c.fetchone()
 
 
+def session_token_repo_by_session(session_key: str, kind: str = "session") -> str:
+    """按 session_key 取该会话绑定的仓库键；查无此行返回空串。
+
+    Issue #4430/A9：一次性券行只记录签发目标仓（可能是场景关联仓），代理需还原
+    原会话仓做关联仓作用域判定。同一 session_key 允许多枚并存，取最新一枚。
+    """
+    key = str(session_key or "").strip()
+    if not key:
+        return ""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key FROM session_api_tokens "
+            "WHERE session_key=? AND kind=? ORDER BY id DESC LIMIT 1",
+            (key, kind))
+        row = c.fetchone()
+    return str((row[0] if row else "") or "")
+
+
 def session_token_set_expiry(session_key: str, expires_at: int) -> int:
     """把某会话的全部 token 有效期改写（延迟吊销用）；返回影响行数。"""
     with _any_cursor(write=True) as c:
         cur = c.execute("UPDATE session_api_tokens SET expires_at=? WHERE session_key=?",
                         (int(expires_at), session_key))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def session_token_set_expiry_by_prefix(prefix: str, expires_at: int) -> int:
+    """把 `session_key` 以 prefix 开头的全部 token 有效期改写（按前缀批量吊销）；返回影响行数。
+
+    Issue #4430：一次性 git 券行落在独立命名空间
+    ``gitcredential:<原会话键>:<随机>``，只按精确 session_key 吊销命中不了。任务终态
+    按 ``gitcredential:<原会话键>:`` 前缀批量作废，券不再在会话结束后继续可用。
+
+    LIKE 通配符必须转义（前缀里的 ``%``/``_``/``!`` 不能当通配），用 `!` 作 ESCAPE
+    字符 —— 不能选反斜杠：SQLite 不解释字符串里的反斜杠转义，`ESCAPE '\\\\'`
+    会被判成两个字符而报错，`!` 在 SQLite/MySQL 语义一致。
+    """
+    pattern = (prefix.replace("!", "!!")
+                     .replace("%", "!%")
+                     .replace("_", "!_")) + "%"
+    with _any_cursor(write=True) as c:
+        cur = c.execute(
+            "UPDATE session_api_tokens SET expires_at=? "
+            "WHERE session_key LIKE ? ESCAPE '!'",
+            (int(expires_at), pattern))
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
@@ -7123,6 +7220,48 @@ def github_token_scopes(token: str):
     from src.domains.mgmt.user.repo_manager import get_github_token_scopes as _impl
 
     return _impl(token)
+
+
+def workflow_token_scopes(provider: str, token: str):
+    """Issue #6174：探测某平台 token 的 scope 集合（None = 未登记探测器/未知）。
+
+    推送预检（runtime 域）经本端口取 scope，调用点只传 provider、不判断平台名。
+    """
+    from src.domains.mgmt.user.repo_manager import (
+        probe_workflow_token_scopes as _impl,
+    )
+
+    return _impl(provider, token)
+
+
+def repo_requires_workflow_write(repo_key: str) -> bool:
+    """Issue #6174：仓库级 workflow 需求开关（rc 数据行，默认 False）。"""
+    from src.domains.mgmt.user.repo_manager import (
+        repo_requires_workflow_write as _impl,
+    )
+
+    return _impl(repo_key)
+
+
+def workflow_probe_token(repo_key: str) -> str:
+    """Issue #6174：取推送链路实际令牌用于 scope 探测（空串=未知/无凭据）。"""
+    from src.domains.mgmt.user.repo_manager import workflow_probe_token as _impl
+
+    return _impl(repo_key)
+
+
+def workflows_capability_for_credential(repo_key: str, provider: str,
+                                        credential_source: str = "",
+                                        user_id: str = "") -> dict:
+    """Issue #6174：按本次换发凭据档位读 workflow 写能力（三态，不换 token）。
+
+    ``user_id`` 仅 session_user 档使用（读会话用户自己的能力位），见实现侧说明。
+    """
+    from src.domains.mgmt.user.repo_manager import (
+        workflows_capability_for_credential as _impl,
+    )
+
+    return _impl(repo_key, provider, credential_source, user_id=user_id)
 
 
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",

@@ -25,6 +25,36 @@ from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.mgmt.user import db as udb  # noqa: E402
 
 
+def _call_kwargs_in_func(rel_path, outer_func, callee):
+    """读取 outer_func 函数体内对 callee 的调用 kwargs（按 AST，不跨函数）。"""
+    path = os.path.join(os.path.dirname(__file__), "..", "..", rel_path)
+    with open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=path)
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name != outer_func:
+            continue
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Call):
+                continue
+            fn = sub.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else (
+                fn.id if isinstance(fn, ast.Name) else "")
+            if name != callee:
+                continue
+            kwargs = {}
+            for kw in sub.keywords:
+                if not kw.arg:
+                    continue
+                try:
+                    kwargs[kw.arg] = ast.literal_eval(kw.value)
+                except Exception:  # noqa: BLE001 - 非字面量参数只记录存在性
+                    kwargs[kw.arg] = object()
+            found.append(kwargs)
+        break
+    return found
+
+
 def _call_kwargs(rel_path, func_name):
     """按 AST 读取模块内对 func_name 的调用关键字（直接断言调用 kwargs）。
 
@@ -346,11 +376,13 @@ class TestNameChannelsPassAllowUserFalse:
         assert ep_dispatch and all(
             kw.get("allow_user") is False for kw in ep_dispatch), (
             "event_pipeline 派发名字通道须禁个人档")
-        ep_redispatch = _call_kwargs(
-            "src/domains/runtime/pipeline/event_pipeline.py", "resolve_skill_id")
-        assert ep_redispatch and all(
-            kw.get("allow_user") is False for kw in ep_redispatch), (
-            "event_pipeline VOD 重派名字通道须禁个人档")
+        # VOD 重派改为按节点显式 skill_id 派发（resolve_skill_dispatch 已在上一段守到），
+        # 这里守「不得再残留按名解析」——按名解析是个人档被静默放行/拦不住的源头。
+        ep_redispatch = _call_kwargs_in_func(
+            "src/domains/runtime/pipeline/event_pipeline.py",
+            "_redispatch_vod_after_recommend", "resolve_skill_id")
+        assert not ep_redispatch, (
+            "VOD 重派不得按名解析技能，须用节点 skill_id 走 resolve_skill_dispatch")
         ep_enqueue = _call_kwargs(
             "src/domains/runtime/pipeline/event_pipeline.py", "enqueue_task")
         assert ep_enqueue and all(

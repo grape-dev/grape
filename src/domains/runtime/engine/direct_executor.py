@@ -566,8 +566,15 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         else:
             # Issue #5276：重建 prompt 前按 repo_key 探测真实 QA 门禁脚本。
             _inject_qa_gate_script_probe(evt, repo_key, agent_type)
-            prompt = build_devops_agent_prompt(evt, [], "", [skill_name] if skill_name else [agent_type],
-                                  skill_path=evt.get("_skill_path", ""), runtime_id=runtime_id, agent_type=agent_type)
+            # Issue #5999：soul-only 任务不把 agent_type 当技能名，也不产出 Skill 段。
+            _soul_text = str(evt.get("_soul") or "").strip()
+            _soul_name = str(evt.get("_soul_name") or "").strip()
+            _skills_arg = ([skill_name] if skill_name
+                           else ([] if _soul_text else [agent_type]))
+            prompt = build_devops_agent_prompt(
+                evt, [], "", _skills_arg,
+                skill_path=evt.get("_skill_path", ""), runtime_id=runtime_id,
+                agent_type=agent_type, soul=_soul_text, soul_name=_soul_name)
     except Exception as e:
         log.warning(f"Exec agent: prompt build failed: {e}")
         _prompt_skip_iid = evt.get("issue_id", "") or evt.get("payload", {}).get("issue_number", "")
@@ -590,6 +597,8 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     final_text = ""
     new_oc_session_id = ""
     _exec_done_errors = []  # R20.8a.1: done 事件 errors 用于 401 标记
+    # Issue #5281: done 事件的 turn/stream 级 error 帧（一手失败证据），收口归因用
+    _exec_done_error_frames = []
     _exec_done_stderr = ""
     tool_uses = []
     agent_logs = []
@@ -625,13 +634,6 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # 注入场景环境变量（scene_id / work_branch / custom_fields；direct 模式同样注入，保持与 worker 模式一致）
     # Issue #427：PR 订阅 direct 派发（evt 带 _pr_sub_scene_id）同样按订阅场景注入
     # Issue #5984：目标场景（TARGET_SCENE_ID/TARGET_SCENE）随 evt 字段注入，与入队路径同口径。
-    try:
-        from src.domains.runtime.engine.repogit import _read_scene_work_branch
-        _wb = _read_scene_work_branch(repo_key, issue_id)
-        if _wb:
-            env_extra["GRAPE_WORK_BRANCH"] = _wb
-    except Exception:
-        pass
     _inject_scene_env(env_extra, repo_key, issue_id, agent_type,
                       scene_id_override=evt.get("_pr_sub_scene_id", ""),
                       target_scene_id=str(evt.get("_pr_target_scene_id", "") or ""),
@@ -1156,9 +1158,11 @@ if (_delivery_ctx or _pr_num) else "",
     # Issue #2225：direct 模式与 worker 同机执行，直接落会话级唯一暂存目录（缺失回退 mktemp）。
     try:
         from src.domains.runtime.engine.session_tmpdir import (
-            ensure_session_tmpdir, inject_session_tmpdir_env)
+            ensure_session_tmpdir, inject_session_tmpdir_env, verify_session_tmpdir)
         inject_session_tmpdir_env(env_extra, task_id or f"d_{seq}")
         ensure_session_tmpdir(env_extra, task_id or f"d_{seq}", workspace=ws)
+        # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
+        verify_session_tmpdir(env_extra, workspace=ws)
     except Exception as _tmp_e:
         log.warning(f"Exec agent: session tmpdir ensure failed: {_tmp_e}")
 
@@ -1253,6 +1257,9 @@ if (_delivery_ctx or _pr_num) else "",
                 new_oc_session_id = d.get("oc_session_id", "")
                 # R20.8a.1: 保存 errors/stderr 用于 401 标记
                 _exec_done_errors = d.get("errors") or []
+                # Issue #5281：turn/stream 级 error 帧（一手证据）单列保存，收口按它
+                # 写 failure_info.message，优先于任务自述的进度叙述。
+                _exec_done_error_frames = d.get("error_frames") or []
                 _exec_done_stderr = d.get("stderr") or ""
                 log.info(f"Agent done: [Agent:{agent_type}|repo:{repo_name}] exit={exit_code}, text_len={len(final_text)}, new_oc_session={new_oc_session_id[:20] if new_oc_session_id else 'none'}")
                 # 智能推荐完成处理：解析 scene_id → 持久化 → 重派 VOD
@@ -1470,10 +1477,13 @@ if (_delivery_ctx or _pr_num) else "",
     if (new_status == "completed" and agent_type == "coding"
             and not evt.get("_pr_sub_pr_number")):
         from src.domains.runtime.engine.delivery_verify import (
-            delivery_unverified_error_entry, is_delivery_unverified,
+            delivery_unverified_error_entry, is_a2a_entered, is_delivery_unverified,
             not_delivered_message, verify_coding_delivery_safe)
         # safe 入口：未命中清单直接放行；命中清单异常才 fail-closed（不误杀其他工作流）
-        _dv = verify_coding_delivery_safe(repo_key, issue_id, "coding", skill_name)
+        # Issue #6390：A2A 进入的 coding 任务同样走核实，无关联 PR 即零交付。
+        _dv = verify_coding_delivery_safe(
+            repo_key, issue_id, "coding", skill_name,
+            is_a2a_entered(evt.get("type")))
         if is_delivery_unverified(_dv):
             _dv_failed = True
             new_status = "failed"
@@ -1651,7 +1661,7 @@ if (_delivery_ctx or _pr_num) else "",
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     _failure_info_arg = failure_info_for_stream(
         new_status, _exec_done_errors, result_text, exit_code,
-        fake_completion=_fake_completion,
+        fake_completion=_fake_completion, error_frames=_exec_done_error_frames,
         error_class=_retry_info.get("error_class", ""))
     if _asb_reason:
         from src.kernel.account_security import block_failure_info

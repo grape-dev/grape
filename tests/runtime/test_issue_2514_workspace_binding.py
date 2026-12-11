@@ -421,21 +421,19 @@ class TestPatrol:
         assert os.path.isdir(wt)
         assert stats["kept"] >= 1
 
-    def test_patrol_archives_dirty_marked_before_removal(self):
-        """超期带标记且脏 → 先存档再回收（证据不丢）。"""
+    def test_patrol_keeps_dirty_marked_before_removal(self):
+        """Issue #6447：超期带标记且脏 → 跳过回收并保留现场（在途改动优先于回收）。"""
         wt = _wt(task_id="t-dirty")
         with open(os.path.join(wt, "a.txt"), "w", encoding="utf-8") as f:
             f.write("dirty in stale workspace")
         os.utime(wt, (0, 0))
         repogit.patrol_workspaces(active_dirs=[], ttl_hours=1)
-        assert not os.path.isdir(wt)
-        art = _artifacts("workspace-t-dirty-patrol.patch")
-        assert os.path.isfile(art), "巡检回收脏目录前必须先存档"
-        with open(art, encoding="utf-8") as f:
-            assert "dirty in stale workspace" in f.read()
+        assert os.path.isdir(wt), "带未提交改动的超期工作区不得被回收"
+        with open(os.path.join(wt, "a.txt"), encoding="utf-8") as f:
+            assert f.read() == "dirty in stale workspace"
 
-    def test_patrol_distinct_archives_for_multiple_dirty_dirs(self):
-        """同仓多份超期脏工作区（marker 无 task_id）存档不得同名覆盖。"""
+    def test_patrol_keeps_multiple_dirty_dirs_independently(self):
+        """Issue #6447：同仓多份超期脏工作区各自独立保留，不合并回收。"""
         wt1 = _wt(task_id="")
         wt2 = _wt(num="1588", task_id="")
         with open(os.path.join(wt1, "a.txt"), "w", encoding="utf-8") as f:
@@ -445,14 +443,12 @@ class TestPatrol:
         for d in (wt1, wt2):
             os.utime(d, (0, 0))
         stats = repogit.patrol_workspaces(active_dirs=[], ttl_hours=1)
-        assert stats["removed"] >= 2
-        art1 = _artifacts("workspace-issue2514-coding-patrol.patch")
-        art2 = _artifacts("workspace-issue1588-coding-patrol.patch")
-        assert os.path.isfile(art1) and os.path.isfile(art2), "每份脏目录都必须各留一份存档"
-        with open(art1, encoding="utf-8") as f:
-            assert "dirty dir one" in f.read()
-        with open(art2, encoding="utf-8") as f:
-            assert "dirty dir two" in f.read()
+        assert stats["removed"] == 0
+        assert os.path.isdir(wt1) and os.path.isdir(wt2), "脏工作区不得被合并回收"
+        with open(os.path.join(wt1, "a.txt"), encoding="utf-8") as f:
+            assert f.read() == "dirty dir one"
+        with open(os.path.join(wt2, "a.txt"), encoding="utf-8") as f:
+            assert f.read() == "dirty dir two"
 
 # ===================== 证据完整性（复审修复） =====================
 

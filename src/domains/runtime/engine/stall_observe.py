@@ -1,26 +1,3 @@
-"""Issue #4412：静默停摆可观测性与恢复（阻塞终态 / 三分进展 / stalled / 通知留痕 / 重试预览）。
-
-病根：任务「设备健康、日志通道已连接」但 CLI 长期无输出时，状态仍是 running；
-阻塞（401/403/缺配置）只在对话上下文里，Issue 时间线、流水线视图与通知渠道都
-看不到原因。用户无法区分「排队/模型慢」与「故障」，只能主动追问 Agent。
-
-本模块把判定与派发收敛到一处（纯函数优先，便于单测）：
-
-1. ``classify_blocking_error``：把 401/403/缺配置类错误分类为结构化
-   ``blocked_reason``（类型/阶段/引擎/修复指引），调用方据此终止为阻塞终态，
-   而不是静默 running。
-2. ``compute_progress_snapshot``：三分进展——设备健康 / 日志通道连接 / 任务有效
-   进展，并给出阶段链、最后有效进展与心跳时间。
-3. ``evaluate_stall``：只按「有效进展信号」判 stalled（不看连接心跳），并对长耗时
-   工具命令给阈值放大，避免把静默长计算误判成故障。
-4. 通知与时间线：``record_observability_timeline``（events 表幂等留痕）+
-   ``dispatch_observability_notification``（会话内 / IM / 通知中心多级）。
-5. 恢复：``build_retry_preview`` 给出保留/重做范围，``retry_idempotency_key`` 提供
-   跨轮次幂等键（不重复建 PR / 不重发相同评论 / 不重复推进下游）。
-
-阈值与开关全部可配置（任务 env > per-skill > per-repo > 配置文件 > 进程 env >
-默认），坏配置静默回退，不拖垮主链路。
-"""
 from __future__ import annotations
 
 import json
@@ -31,7 +8,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.kernel.config import log
 
-# ── 阻塞分类 ─────────────────────────────────────────────────────────────
 
 BLOCK_KIND_CREDENTIAL = "credential"
 BLOCK_KIND_PERMISSION = "permission"
@@ -109,11 +85,6 @@ def _iso_now() -> str:
 def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
                             phase: str = "", agent_type: str = "",
                             engine: str = "") -> Optional[Dict[str, Any]]:
-    """把失败原因分类为结构化 ``blocked_reason``；非阻塞类返回 None。
-
-    判定顺序：凭据（401）→ 权限（403）→ 工作区 → 缺配置。凭据/权限/缺配置均属
-    「修好才能继续」的阻塞类，``retryable`` 恒为 False（盲目重试只会重复失败）。
-    """
     text = str(error or "")
     if not text.strip():
         return None
@@ -152,9 +123,6 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
         "retryable": False,
         "detected_at": _iso_now(),
     }
-    # Issue #5934：重派空 prompt 诊断字段从 dependency_check 的错误文本上提为
-    # 结构化字段（prompt_source=snapshot|event_payload|none + fallback_missed_reason），
-    # 让 Issue 时间线/通知能区分「真缺配置」与「重派未取到 prompt」。
     if "prompt is empty" in text:
         _ps = re.search(r"prompt_source=([A-Za-z_]+)", text)
         if _ps:
@@ -170,7 +138,6 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
 
 def build_blocked_notification_text(reason: Dict[str, Any], *, repo_key: str = "",
                                     issue_number: Any = 0) -> str:
-    """阻塞告警文案（含原因、阶段、修复指引；供会话内/IM/通知中心共用）。"""
     ref = f"{repo_key}#{issue_number}" if repo_key else f"#{issue_number}"
     return (
         f"⛔ 任务已阻塞：{ref}\n"
@@ -182,7 +149,6 @@ def build_blocked_notification_text(reason: Dict[str, Any], *, repo_key: str = "
     )
 
 
-# ── 三分进展 + 阶段链 ─────────────────────────────────────────────────────
 
 PHASE_QUEUED = "queued"
 PHASE_PICKED = "picked"
@@ -192,7 +158,6 @@ PHASE_MODEL = "waiting_model"
 PHASE_TOOL = "tool_exec"
 PHASE_DONE = "done"
 
-#: 阶段链顺序（展示用；status 三态 completed/active/pending）
 PHASE_ORDER = (PHASE_QUEUED, PHASE_PICKED, PHASE_WORKSPACE, PHASE_CLI, PHASE_MODEL, PHASE_TOOL)
 
 #: 视为「有效进展」的消息类型（模型输出 / 思考 / 工具调用与结果 / 步骤完成 / 终态）。
@@ -216,7 +181,6 @@ _TS_PARSE_FALLBACK = object()
 
 
 def _parse_ts(value: Any) -> Optional[float]:
-    """库内时间串 → epoch；不可解析返回 None（复用 health.parse_dt 双后端口径）。"""
     if not value:
         return None
     try:
@@ -227,11 +191,6 @@ def _parse_ts(value: Any) -> Optional[float]:
 
 
 def _phase_chain(task: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-    """按任务状态与消息类型推导阶段链（排队→已领取→工作区→CLI→等待模型→工具执行）。
-
-    blocked（#4412）与 failed/timeout_failed/cancelled 同为终态：已达阶段标
-    completed、不再有 active——否则主终态的阶段链会永远停在 queued active。
-    """
     status = str(task.get("status") or "").lower()
     types = {str(m.get("type") or "") for m in messages if isinstance(m, dict)}
     _picked = ("dispatched", "running", "pending_self_report", "completed", "failed",
@@ -287,22 +246,10 @@ _WRITE_TOOL_NAMES = frozenset({
 
 
 def _is_write_tool(tool_l: str) -> bool:
-    """写文件工具名精确判定（允许 `namespace.tool` 前缀）。"""
     return tool_l.rsplit(".", 1)[-1] in _WRITE_TOOL_NAMES
 
 
 def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
-    """构造「长驻进程关键字」扫描文本（Issue #5991 / #6019）。
-
-    写入文件正文是数据，不是命令/进程：写文件型调用的正文（heredoc body /
-    content / new_string / diff）不得命中 `_LONG_RUNNING_TOOL_TOKENS`；写文件
-    的 bash 调用只扫命令主体、目标路径与重定向（`command_for_process_scan`）。
-    写文件工具的 `path` 是文件名数据而非命令，不参与扫描（否则
-    `tests/test_foo.py` / `src/build/settings.py` 会误命中 test/build）。
-    真实执行命令（`pytest`、`npm install`、`python3 -m http.server`、
-    `npm run dev`、`node server.js`）保持原样，长驻识别能力不回退；无法解析的
-    入参沿用旧的整段文本扫描（保守）。
-    """
     tool_l = str(tool or "").strip().lower()
     data: Any = input_json
     if isinstance(data, str):
@@ -312,7 +259,6 @@ def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
             data = None
     if isinstance(data, dict):
         if _is_write_tool(tool_l):
-            # 工具名本身不携带长驻关键字；path/content 都是数据。
             return tool_l
         cmd = data.get("command") or data.get("cmd")
         if isinstance(cmd, str) and cmd:
@@ -330,7 +276,6 @@ def compute_progress_snapshot(task: Dict[str, Any],
                               messages: Optional[Iterable[Dict[str, Any]]] = None,
                               runtime: Optional[Dict[str, Any]] = None,
                               *, now_epoch: Optional[float] = None) -> Dict[str, Any]:
-    """三分进展快照：设备健康 / 日志连接 / 有效进展 + 阶段链 + 心跳。"""
     now = float(now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp())
     msgs = [m for m in (messages or []) if isinstance(m, dict)]
     msgs.sort(key=lambda m: m.get("seq") or 0)
@@ -378,8 +323,6 @@ def compute_progress_snapshot(task: Dict[str, Any],
         "status": str(task.get("status") or ""),
         "phase_chain": _phase_chain(task, msgs),
         "device_health": device_health,
-        # 日志通道连接必须有消息流证据（QA 复审：`stream_ended in ("0","")` 对
-        # running 任务恒真，会把「从未连上」冒充「已连接」——信号失真）。
         "log_connected": bool(msgs) and str(task.get("stream_ended") or "") != "1",
         "effective_progress": {
             "count": effective_count,
@@ -398,10 +341,10 @@ def compute_progress_snapshot(task: Dict[str, Any],
 
 
 # ── 配置（阈值/开关） ────────────────────────────────────────────────────
-
 # B2 数值来源（架构守护整改 2026-11-28）：600s 策略上界，与 liveness 的
 # _DEFAULT_*_STALL_SECONDS 同值同源（任一判据超窗即 stalled，见该文件注释）。
 # <undecided: 同 liveness 待生产 stalled 分布采样后校准，待复核人签署>
+
 DEFAULT_STALL_THRESHOLD_SEC = 600.0
 DEFAULT_STALL_OBSERVE_ENABLED = True
 DEFAULT_BLOCKED_OBSERVE_ENABLED = True
@@ -457,7 +400,6 @@ def _section_entry(cfg: Dict[str, Any], section: str, key: str) -> Any:
 
 def stall_threshold_sec(task: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None
                         ) -> Tuple[float, str]:
-    """解析单任务 stalled 阈值（秒）。优先级同 task_timeout 配置链。"""
     cfg = _config() if cfg is None else cfg
     tenv = _task_env(task)
     v = _positive(tenv.get("RUNTIME_STALL_TIMEOUT"))
@@ -509,13 +451,11 @@ def blocked_observe_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
 
 
 def effective_threshold(snapshot: Dict[str, Any], base_threshold: float) -> float:
-    """有效进展阈值：长耗时工具命令命中时放大，避免静默长计算误判。"""
     if snapshot.get("effective_progress", {}).get("long_running_hint"):
         return float(base_threshold) * LONG_RUNNING_THRESHOLD_FACTOR
     return float(base_threshold)
 
 
-# ── stalled 判定 ─────────────────────────────────────────────────────────
 
 STALL_REASON_NO_EFFECTIVE_PROGRESS = "no_effective_progress"
 STALL_REASON_HEARTBEAT_ONLY = "heartbeat_without_progress"
@@ -536,11 +476,6 @@ _QUESTION_MARKERS = (
 
 
 def result_looks_like_question(text: Any) -> bool:
-    """结果文本是否像「向用户提问」（形态②判定，Issue #5453）。
-
-    保守启发式：去尾部标点后以问号结尾，或尾部片段命中明确求助/确认词。
-    只用于「任务 completed 且 issue 未进 awaiting_input」的停滞归因，不改变任务状态。
-    """
     s = str(text or "").strip()
     if not s:
         return False
@@ -553,11 +488,6 @@ def result_looks_like_question(text: Any) -> bool:
 
 def evaluate_stall(snapshot: Dict[str, Any], *, threshold_sec: float,
                    now_epoch: Optional[float] = None) -> Dict[str, Any]:
-    """按「有效进展信号」判定 stalled（连接/心跳正常但无有效进展也算停摆）。
-
-    返回 ``{stalled, reason, effective_silent_sec, threshold_sec, signal}``。
-    非 running 状态、无开始时间、或被阻塞的任务不判 stalled。
-    """
     out = {"stalled": False, "reason": "", "effective_silent_sec": None,
            "threshold_sec": float(threshold_sec), "signal": ""}
     status = str(snapshot.get("status") or "").lower()
@@ -589,7 +519,6 @@ def evaluate_stall(snapshot: Dict[str, Any], *, threshold_sec: float,
 def build_stalled_notification_text(snapshot: Dict[str, Any], stall: Dict[str, Any], *,
                                     repo_key: str = "", issue_number: Any = 0,
                                     stage: str = "", reason: str = "") -> str:
-    """停滞通知正文（纯文本渠道可读；卡片四要素另由 build_card 渲染）。"""
     ref = f"{repo_key}#{issue_number}" if repo_key else f"#{issue_number}"
     last = (snapshot.get("effective_progress") or {}).get("last_at") or "无"
     _lines = [f"⏳ 任务疑似静默停摆：{ref}"]
@@ -611,15 +540,10 @@ def build_stalled_notification_text(snapshot: Dict[str, Any], stall: Dict[str, A
 
 
 def build_retry_url(task: Dict[str, Any]) -> str:
-    """停滞卡片的「重派本阶段」入口（事件详情页内可重派，Issue #5453）。
-
-    复用 ``handoff_guard.event_detail_url`` 的公开基址/仓库路由口径（单源），
-    同轮次重复点击由服务端 ``retry_idempotency_key`` 幂等，链接本身无副作用。
-    """
     try:
         from src.domains.runtime.handoff_guard import event_detail_url
         return event_detail_url(task or {})
-    except Exception as e:      # 链接失败只影响按钮，不影响通知
+    except Exception as e:
         log.debug(f"stall_observe: build retry url skipped: {e}")
         return ""
 
@@ -634,12 +558,10 @@ EVENT_TYPE_RETRY = "runtime_retry"
 # 事件/任务上，读侧按 trace 折叠口径与失败-成功链路关联。
 EVENT_TYPE_DISPOSAL = "runtime_disposal"
 
-#: 处置动作类型（写进 payload.action_type，看板/复盘按它分类）。
 DISPOSAL_ACTION_BASELINE_REALIGN = "baseline_realign"
 DISPOSAL_ACTION_BASELINE_FAST_FORWARD = "baseline_fast_forward"
 DISPOSAL_ACTION_WORKSPACE_RESET = "workspace_reset"
 
-#: 处置触发方（自愈自动处置 vs 人工处置）。actor 区分到具体操作者/系统。
 DISPOSAL_TRIGGER_AUTO = "auto"
 DISPOSAL_TRIGGER_MANUAL = "manual"
 DISPOSAL_ACTOR_SYSTEM = "system"
@@ -650,14 +572,6 @@ def record_observability_timeline(*, repo_key: str, issue_id: str, agent_type: s
                                   payload: Optional[Dict[str, Any]] = None,
                                   idempotency_key: str = "",
                                   status: str = "failed") -> int:
-    """写一条可观测性时间线事件（幂等：同 key 撞唯一索引返回已有 seq 负值）。
-
-    ``status``：任务已终态（blocked）用 failed（与 cascade 事件侧口径一致）；
-    running 任务的 stalled/疑似阻塞留痕用 running（非终态）——写 failed 会
-    把未失败任务计入失败节点/红卡统计（QA #4412 第二轮）。
-
-    失败不抛（时间线留痕是增强能力，不得影响任务终态写入）。
-    """
     if not repo_key:
         return 0
     try:
@@ -679,13 +593,6 @@ def build_disposal_payload(*, action_type: str, trigger: str, actor: str,
                            task_id: str = "", event_seq: Any = None,
                            failed_event_seq: Any = None,
                            extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """构造处置轨迹的结构化 detail（Issue #5474 验收字段单一来源）。
-
-    字段：action_type / trigger(auto|manual) / actor / occurred_at / 处置前后
-    baseline 与 HEAD / reason / source / task_id / event_seq（本次/后续成功 attempt）
-    / failed_event_seq（被处置的失败 attempt）。``event_seq``/``failed_event_seq``
-    允许为空（人工处置可能只按 issue 维度记录）。
-    """
     ts = occurred_at or datetime.now(timezone.utc).isoformat()
     payload: Dict[str, Any] = {
         "action_type": str(action_type or ""),
@@ -717,13 +624,6 @@ def record_disposal_timeline(*, repo_key: str, issue_id: str = "",
                              event_seq: Any = None, failed_event_seq: Any = None,
                              summary: str = "", extra: Optional[Dict[str, Any]] = None,
                              idempotency_key: str = "") -> int:
-    """写一条「处置动作」时间线留痕（best-effort，失败不阻断处置主路径）。
-
-    复用系统 trace 事件机制：event_type=``runtime_disposal``。处置动作在写入时
-    已经完成（rebase/重置/快进已落盘），故 status=completed 直接可查；它与
-    runtime_retry/stalled/blocked 同属系统留痕族（cleanup/迁移清扫排除）。
-    payload 即结构化 detail。
-    """
     if not repo_key:
         return 0
     payload = build_disposal_payload(
@@ -742,7 +642,6 @@ def record_disposal_timeline(*, repo_key: str, issue_id: str = "",
         payload=payload, idempotency_key=idempotency_key or "", status="completed")
 
 
-# ── 通知派发（会话内 / IM / 通知中心）────────────────────────────────────
 
 def dispatch_observability_notification(*, repo_key: str, issue_number: Any, kind: str,
                                         text: str, discriminator: str = "",
@@ -751,12 +650,6 @@ def dispatch_observability_notification(*, repo_key: str, issue_number: Any, kin
                                         question_text: str = "",
                                         retry_url: str = "",
                                         event_url: str = "") -> Dict[str, Any]:
-    """多级通知派发：Issue 归属人（会话内/IM/通知中心扇出）+ 仓库群兜底。
-
-    全部同步入队、best-effort：任一渠道失败不影响其它渠道与调用方主流程。
-    Issue #5453：``discriminator`` 作为 episode 幂等键（同一停滞期只提醒一次），
-    阶段/时长/原因/问题原文/重派入口随卡片下发。
-    """
     out = {"issue_owner": False, "repo_group": False, "channels": []}
     if not repo_key:
         return out
@@ -793,16 +686,6 @@ def dispatch_observability_notification(*, repo_key: str, issue_number: Any, kin
 
 def build_retry_preview(task: Dict[str, Any], *,
                         redo_from: str = "", new_task_id: str = "") -> Dict[str, Any]:
-    """重试前预览：保留 Issue/PR/输入/历史 attempt，注明重做范围。
-
-    - 保留：issue_id、PR_NUMBER、event_seq、prompt 指纹（同一输入不重复提交）、
-      历史 attempts（含错误诊断）；
-    - 重做：从 started_at 之后重新执行（工作区保留，已提交产物不回滚）；
-    - 幂等键：同任务同轮次的重试请求命中同一 key，避免重复建 PR/重复评论/重复推进下游。
-    - ``new_task_id``（QA #4412 第二轮）：重派重建新任务时，预览必须基于**被取代的
-      旧任务**生成（保留范围/历史 attempt/幂等键都以旧任务为准），``redo.task_id``
-      指向新任务——用新任务生成会把 historical_attempts 归零、丢失历史。
-    """
     attempts = task.get("attempts") or 0
     prompt = str(task.get("prompt") or "")
     prompt_digest = ""
@@ -831,15 +714,13 @@ def build_retry_preview(task: Dict[str, Any], *,
 
 
 def retry_idempotency_key(task: Dict[str, Any]) -> str:
-    """重试幂等键：task + event_seq + 轮次。同一轮重复点击落到同一 key。"""
     return "retry:{}:{}:{}".format(
         str(task.get("id") or ""), task.get("event_seq") or 0,
         int(task.get("attempts") or 0))
 
 
-# ── 阻塞失败收口（fail_task 调用） ───────────────────────────────────────
-
 #: blocked 类错误码单源（QA：pipeline_status 读侧不得再各留一份字面量）。
+
 _BLOCKED_ERROR_CODES = frozenset(_BLOCK_KIND_ERROR_CODE.values())
 BLOCKED_ERROR_CODES = _BLOCKED_ERROR_CODES
 _STALL_ERROR_CODES = frozenset({"STALL_DETECTED"})
@@ -847,11 +728,6 @@ _STALL_ERROR_CODES = frozenset({"STALL_DETECTED"})
 
 def _append_task_error_entry(task_id: str, entry: Dict[str, Any], *,
                              episode: str, codes: frozenset) -> bool:
-    """把结构化诊断写入 agent_tasks.errors（同 task 同 episode 同类错误码幂等）。
-
-    QA #4412 第二轮：blocked / stalled 两个收口的 DB 读改写几乎重复，收敛到
-    本单源；返回 True=本次写入，False=同轮次已存在（调用方据此跳过重复通知）。
-    """
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -884,7 +760,6 @@ def _append_task_error_entry(task_id: str, entry: Dict[str, Any], *,
 
 def _append_blocked_diagnostic(task_id: str, reason: Dict[str, Any],
                                episode: str = "") -> bool:
-    """把 blocked_reason 写入 agent_tasks.errors（同 task 同轮次幂等）。"""
     entry = {
         "error_code": reason.get("error_code"),
         "blocked": True,
@@ -897,10 +772,6 @@ def _append_blocked_diagnostic(task_id: str, reason: Dict[str, Any],
 
 def maybe_handle_blocked_failure(task_id: str, task: Optional[Dict[str, Any]],
                                  error: Any, exit_code: Optional[int] = None) -> Optional[Dict[str, Any]]:
-    """fail_task 收口钩子：阻塞类错误 → 结构化原因 + 时间线留痕 + 通知（幂等）。
-
-    返回 blocked_reason 或 None；异常一律吞掉（可观测性增强不得改写失败主路径）。
-    """
     try:
         if not blocked_observe_enabled():
             return None
@@ -950,7 +821,6 @@ def maybe_handle_blocked_failure(task_id: str, task: Optional[Dict[str, Any]],
         return None
 
 
-# ── stalled 巡检（调度器调用，只观测不改派） ─────────────────────────────
 
 def _load_running_tasks(limit: int = 200) -> List[Dict[str, Any]]:
     from src.kernel.session_manager import db, db_lock
@@ -971,8 +841,6 @@ def _load_running_tasks(limit: int = 200) -> List[Dict[str, Any]]:
 
 
 def _load_task_messages(task_id: str, limit: int = 200) -> List[Dict[str, Any]]:
-    """读任务消息流（时间升序）。读侧实现下沉 public（QA：API 层不得 import
-    engine 私有符号），engine 内保留同名薄封装便于本模块与既有单测。"""
     from src.domains.runtime import public as _rt_public
     try:
         return _rt_public.latest_task_messages(task_id, limit=limit)
@@ -982,7 +850,6 @@ def _load_task_messages(task_id: str, limit: int = 200) -> List[Dict[str, Any]]:
 
 
 def _runtime_for(runtime_id: Any) -> Dict[str, Any]:
-    """运行时健康快照（读侧单源同 public.runtime_snapshot）。"""
     from src.domains.runtime import public as _rt_public
     try:
         return _rt_public.runtime_snapshot(runtime_id)
@@ -998,10 +865,6 @@ _BLOCK_STREAM_HINT_LIMIT = 400
 
 def _latest_blocking_error(messages: List[Dict[str, Any]],
                            task: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """QA #4412 第二轮 Spec 兜底：running 任务的错误流已出现阻塞类错误
-    （401/403/缺配置）时提前给出结构化 blocked_reason——静默期间 CLI 不退出、
-    worker 不上报 fail，仅靠 fail_task 分类会永远看不到。只观测，不改派、
-    不写任务终态（终态仍由 fail_task 权威落 blocked）。"""
     if not blocked_observe_enabled():
         return None
     for m in reversed(messages):
@@ -1028,7 +891,6 @@ def _latest_blocking_error(messages: List[Dict[str, Any]],
 
 def _append_stall_diagnostic(task_id: str, snapshot: Dict[str, Any], stall: Dict[str, Any],
                              episode_key: str) -> bool:
-    """写 STALL_DETECTED 诊断（同一停滞期只写一次，last_effective_at 变化才新一轮）。"""
     entry = {
         "error_code": "STALL_DETECTED",
         "episode": episode_key,
@@ -1087,16 +949,6 @@ def _metrics_blocked_inc(kind: str) -> None:
 
 def sweep_stall_observability(now_epoch: Optional[float] = None,
                               cfg: Optional[Dict[str, Any]] = None) -> int:
-    """Issue #4412：running 任务静默停摆巡检（只观测/留痕/通知，不重派）。
-
-    与 Issue #2793 的 ``_sweep_no_progress_tasks`` 分工：后者负责「无进展→重派」，
-    本函数负责「可观测性」——按**有效进展信号**判定 stalled，并写时间线与通知。
-    同一停滞期（last_effective_at 不变）只留痕/通知一次，避免每轮刷屏。
-
-    QA #4412 第二轮 Spec 兜底：对未 stalled 的 running 任务扫描错误流——
-    阻塞类错误（error 消息也计有效进展，永不触发 stalled）在 ≤ 一个巡检周期内
-    留痕/通知一次（幂等键锚定错误消息时间戳），让「静默期 401/403」可见。
-    """
     cfg = _config() if cfg is None else cfg
     if not stall_observe_enabled(cfg=cfg):
         return 0
@@ -1138,8 +990,6 @@ def sweep_stall_observability(now_epoch: Optional[float] = None,
                      f">= {stall.get('threshold_sec')}s"),
             result=text,
             payload={"task_id": tid, "snapshot": snapshot, "stall": stall},
-            # running 任务未失败：时间线 status 用 running（非终态），
-            # 不把未失败任务写进失败节点/红卡统计（QA #4412 第二轮）。
             idempotency_key=f"stalled:{episode_key}", status="running")
         dispatch_observability_notification(
             repo_key=repo_key, issue_number=issue_number,
@@ -1155,8 +1005,6 @@ def sweep_stall_observability(now_epoch: Optional[float] = None,
 
 def _observe_blocked_error_stream(task: Dict[str, Any], tid: str,
                                   messages: List[Dict[str, Any]]) -> None:
-    """running 任务错误流的阻塞兜底观测（时间线 + 通知；不写 errors 诊断——
-    避免与 fail_task 收口的 episode 口径冲突导致双重诊断/通知）。"""
     repo_key = str(task.get("repo_key") or "")
     issue_id = str(task.get("issue_id") or "")
     if not repo_key:

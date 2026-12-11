@@ -654,23 +654,19 @@ app.include_router(chat.router)          # 聊天对话、SSE 流式发送
 app.include_router(pipeline.router)      # 仓库流水线展示
 
 # Issue #4922：pipeline handoff 的权威实现是 event 进程的 webhook.router；本进程只有
-# /api/pipeline 的 GET 展示路由，POST 会落到 Starlette 的裸 405（无 detail，调用方
 # 误判为「a2a endpoint is not routed」）。显式兜底返回可执行替代提示，网关漏配 exact
-# location 时调用方也能一次定位（正确部署由 deploy/nginx-grape-*.conf 的
-# `location = /api/pipeline/handoff` 转 event 进程）。
+# Issue #4922 / #6438：pipeline handoff 的权威实现是 event 进程的 webhook.router；本进程
+# 只有 /api/pipeline 的 GET 展示路由，POST 会落到 Starlette 的裸 405（无 detail，调用方
+# 误判为「a2a endpoint is not routed」）。显式兜底返回结构化、可直接改道的 a2a 指引
+# （字段名 + 可复制样例，含 carried_context），网关漏配 exact location 时调用方也能一次
+# 定位（正确部署由 deploy/nginx-grape-*.conf 的 `location = /api/pipeline/handoff`
+# 转 event 进程）。
 @app.post("/api/pipeline/handoff", include_in_schema=False)
 async def _pipeline_handoff_mgmt_hint():
     from fastapi.responses import JSONResponse
-    return JSONResponse(status_code=405, content={
-        "code": 405,
-        "error_code": "A2A_PIPELINE_HANDOFF_NOT_ROUTED",
-        "error_message": ("跨流水线 handoff 在 event 进程处理，当前 mgmt 进程未路由该 POST "
-                          "（网关缺少 /api/pipeline/handoff 的 event 上游配置）"),
-        "message": "pipeline handoff is served by the event process, not mgmt",
-        "hint": ("改用 POST /api/a2a 并在 payload 同时提供 target_scene_id + target_node，"
-                 "或由运维把 /api/pipeline/handoff 的 nginx location 指向 event 进程"),
-        "alternative": "POST /api/a2a with payload.target_scene_id + payload.target_node",
-    })
+
+    from src.kernel.a2a_handoff_hint import build_mgmt_pipeline_handoff_redirect
+    return JSONResponse(status_code=405, content=build_mgmt_pipeline_handoff_redirect())
 
 app.include_router(task_logs.router)     # 任务日志查看 / SSE 流（TC-4.10）
 

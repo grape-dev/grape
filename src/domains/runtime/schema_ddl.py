@@ -1,9 +1,3 @@
-"""DDL：runtime 域基表建表语句（由 db_setup 拆分而来，归属本域）。
-
-搬迁原因见 scripts/split_schema_ddl.py：DDL 属表的归属域（方案 D9），
-放在 owner 域模块里才能让「跨域引用」统计反映真实依赖。
-行为不变：db_setup 仍按原顺序执行这些语句。
-"""
 
 _EVENTS_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS events (
@@ -123,7 +117,6 @@ CREATE TABLE IF NOT EXISTS grape_t_skill_version (
 )
 """
 
-# 技能包文件清单（Issue #3168 D9）：上传时解析 zip 落库，供资源 Tab 文件树。
 _SKILL_FILE_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_skill_file (
     id TEXT PRIMARY KEY,
@@ -134,7 +127,6 @@ CREATE TABLE IF NOT EXISTS grape_t_skill_file (
 )
 """
 
-# 技能用户评论（Issue #3168 D11）：概览 Tab 底部评论区，纯文本。
 _SKILL_COMMENT_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_skill_comment (
     id TEXT PRIMARY KEY,
@@ -436,6 +428,21 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
 )
 """
 
+# Issue #5237：repo 作用域凭据的多仓绑定集合。`runtime_credentials.repo_key/owner_id`
+# 保留为**主仓库**（集合首个）供引擎注册/场景同步等单值消费方使用；授权与派发判定
+# 以本表 ∪ 主仓库为有效集合。唯一键保证重复写幂等；两条索引分别支撑「按凭据取集合」
+# 与「按仓反查可用凭据」。
+_RUNTIME_CREDENTIAL_REPOS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_runtime_credential_repos (
+    id            VARCHAR(64) PRIMARY KEY,    -- uuid7_str 生成(D105 数据库主键口径)
+    credential_id INTEGER NOT NULL,           -- runtime_credentials.id
+    repo_key      TEXT NOT NULL,              -- 绑定仓库(平台前缀形式,如 gitcode:owner/repo)
+    seq           INTEGER NOT NULL DEFAULT 0, -- 写入序(集合首个=主仓库);UUID 主键不保证同毫秒有序
+    created_at    TEXT DEFAULT (datetime('now')),
+    UNIQUE (credential_id, repo_key)
+)
+"""
+
 _ISSUE_STATE_DDL = """
 CREATE TABLE IF NOT EXISTS issue_state (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -725,9 +732,6 @@ CREATE TABLE IF NOT EXISTS grape_t_webhook_inbox (
 )
 """
 
-# Issue #3580 复审 A7：收件箱是纯追加的高写入表，dead/长期 pending 若只删不归档，
-# 故障排查就失去原始投递；若只留不删，单表无界增长。归档表与主表同构、无唯一键
-# （同一 delivery 允许在主/归档各留一份），由 purge 每小时搬一次。
 _WEBHOOK_INBOX_ARCHIVE_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_webhook_inbox_archive (
     repo_key VARCHAR(255) NOT NULL,
@@ -752,13 +756,6 @@ CREATE TABLE IF NOT EXISTS grape_t_webhook_inbox_archive (
 )
 """
 
-# A7 残留：清扫/排障都按 status、时间过滤，补索引（主表与归档表各自）。
-# 两个后端的建索引语法不同，索引声明因此带两套列定义，由 ensure 侧按后端择一：
-#   MySQL  —— 不支持 `CREATE INDEX IF NOT EXISTS`，且 created_at 是 TEXT，前缀长度必填
-#             （否则 1170 "BLOB/TEXT column used in key specification without a key length"）；
-#   SQLite —— 支持 `IF NOT EXISTS`，但**不支持**前缀长度（created_at(20) 会被当作函数调用
-#             报 "no such function"）。只写 MySQL 一套会让 SQLite 下索引永不创建。
-# 形如 (表, 索引名, MySQL 列定义, SQLite 列定义)。
 _WEBHOOK_INBOX_INDEXES = (
     ("grape_t_webhook_inbox", "idx_webhook_inbox_status_created",
      "(status, created_at(20))", "(status, created_at)"),

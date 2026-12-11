@@ -54,12 +54,26 @@ tfsec iac/ 2>&1 | tail -30 || echo "tfsec 不可用——按 checklist 人工核
 
 ## Step 4 · 报告输出（必做）
 
+
+> 临时目录：见仓库根 `references/temp-dir-snippet.md`。以下 `"$RUN/..."` 均指该片段的 `$RUN`（每次运行唯一子目录），禁止改回绝对临时路径或固定文件名。
+
+```bash
+TMP="${TASK_TMPDIR:-${SESSION_DIR:-}}"
+[ -n "$TMP" ] || TMP="$(mktemp -d)" || exit 1
+mkdir -p "$TMP" 2>/dev/null || TMP="$(mktemp -d)" || exit 1
+if ! ( : > "$TMP/.grape-write-probe.$$" ) 2>/dev/null; then
+  TMP="$(mktemp -d)" || exit 1
+fi
+rm -f "$TMP/.grape-write-probe.$$" 2>/dev/null
+RUN="$(mktemp -d "$TMP/run.XXXXXX")" || exit 1
+```
+
 ```bash
 # 完整报告写文件（结论 + P0-P3 问题表 + 资源交叉验证结果 + 安全扫描 + plan 摘要）→ Issue 评论 @file：
-cat > /tmp/qa-full-report.json << 'JSONEOF'
+cat > "$RUN/qa-full-report.json" << 'JSONEOF'
 {"body":"[qa Agent] 审查报告\n\n{结论 ✅ LGTM / ❌ Request Changes}\n\n## 问题清单（P0-P3）\n| 级别 | 文件 | 行号 | 问题 | 建议 |\n|--|--|--|--|--|\n{逐条}\n\n## 资源规格交叉验证\n{已查结果 / 未交叉验证（AK/SK 无值）}\n\n## 安全扫描\n{结果}\n\n## terraform plan 摘要\n{create/update/destroy 资源数 + 验证项}"}
 JSONEOF
-grape git-repo issues comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json @/tmp/qa-full-report.json --json-out
+grape git-repo issues comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json @"$RUN/qa-full-report.json" --json-out
 # MR 评论（结论摘要——@file 或内联）：
 grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" \
   --json '{"body":"[qa Agent] {结论}——{摘要}"}' --json-out
@@ -84,10 +98,10 @@ grape git-repo pulls merge --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$
 # 合并确认（state=merged 后再 A2A sre——防未合并就交办空转）：
 grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out 2>&1 | grep -E '"state"|merged' | head -3
 # ── 分支 B 续：交办 sre（通过 + 已合并；payload 用 @file 避免转义）──
-cat > /tmp/a2a-sre-payload.json << EOF
+cat > "$RUN/a2a-sre-payload.json" << EOF
 {"agent":"sre","payload":{"repository":"$ACCOUNT/$REPO_NAME","account":"$ACCOUNT","issue_number":$ISSUE_NUMBER,"pr_number":$PR_NUMBER,"context":"PR #$PR_NUMBER 已合并，QA 审查通过（含资源规格交叉验证），交办部署验证"}}
 EOF
-grape a2a handoff --json @/tmp/a2a-sre-payload.json --json-out
+grape a2a handoff --json @"$RUN/a2a-sre-payload.json" --json-out
 
 # A2A 失败 → 重试 ≤3 次 → 仍失败：最终评论说明 + next_step 人工介入
 ```

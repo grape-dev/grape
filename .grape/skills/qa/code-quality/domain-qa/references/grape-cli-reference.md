@@ -68,7 +68,10 @@ grape git-repo issues list --owner XOcto --repo grape-cli
 | `grape git-repo repo --owner <o> --repo <r>` | 仓库信息 |
 | `grape git-repo branches --owner <o> --repo <r>` | 分支列表 |
 | `grape git-repo commits --owner <o> --repo <r>` | 提交历史 |
+| `grape git-repo commits --owner <o> --repo <r> --sha "feat/issue-{n}"` | 提交历史（--sha 按 PR 分支/head、tag 或 commit sha 过滤；缺省=默认分支） |
 | `grape git-repo contents --owner <o> --repo <r> --path <p>` | 文件内容 |
+
+> ⚠️ commits 的 ref 过滤用 `--sha <ref>`；`--ref` 仅适用于 contents/tree，误用于 commits 会报 No such option '--ref'。
 
 > ⚠️ `grape git-repo git credential` **不存在**（0.3.3 实测 `No such command`——v2.1.0 契约已移除该端点）——git 克隆/拉取认证统一由 **GIT_ASKPASS 注入**处理，不要引用。
 

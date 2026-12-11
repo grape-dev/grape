@@ -1,4 +1,3 @@
-"""Rust-based AtomCode CLI: prompt files and schema-v1 headless JSONL."""
 import functools
 import json
 import os
@@ -11,13 +10,6 @@ from .base import AgentRuntime
 
 @functools.lru_cache(maxsize=4)
 def cli_help_text(binary: str = "atomcode") -> str:
-    """Return `atomcode --help` output, or "" when the CLI cannot be probed.
-
-    Issue #3511: CLI 版本间参数集不同（5.0.4 没有 `--output-format`，多了会
-    `error: unexpected argument` → exit=2，任务全灭）。可选参数一律按 help
-    能力探测决定，探测失败（CLI 缺失/超时）返回空串表示「不知道」——调用方
-    此时保持既有参数不变，避免把老环境改坏。
-    """
     try:
         proc = subprocess.run(
             [binary, "--help"], capture_output=True, text=True, timeout=15,
@@ -32,7 +24,6 @@ ENV_TMPDIR_KEYS = ("TASK_TMPDIR", "SESSION_DIR")
 
 
 def _is_within(child: str, parent: str) -> bool:
-    """路径 child 是否位于 parent 之内（含真实路径解析，跨平台大小写归一）。"""
     if not child or not parent:
         return False
     try:
@@ -44,19 +35,6 @@ def _is_within(child: str, parent: str) -> bool:
 
 
 def fence_safe_tmpdir(env: dict, cwd: str) -> str:
-    """Issue #6034：把会话临时目录收敛到 atomcode fs world 的可写根内。
-
-    atomcode headless 的 fs world 以 cwd 为可写根；平台注入的
-    TASK_TMPDIR/SESSION_DIR 指向 `<worker 临时根>/opencode/<task>`（工位之外）
-    → write_file 报 `outside the world's root`。
-
-    处理规则（仅这两把会话临时目录键，不放宽任意路径）：
-    - 未声明 → 补 `<cwd>/.tmp`（会话唯一目录语义由任务级 cwd 提供）；
-    - 已声明且在 cwd 内 → 原样保留；
-    - 已声明且在 cwd 外 → 改写为 `<cwd>/.tmp`，原值留存
-      `GRAPE_ATOMCODE_TMPDIR_ORIGINAL` 供审计。
-    目录创建/可写探测失败 → 不改 env、返回 ""（fail-open 回旧行为）。
-    """
     if not isinstance(env, dict) or not cwd or not os.path.isdir(cwd):
         return ""
     declared = next((str(env.get(k) or "").strip() for k in ENV_TMPDIR_KEYS
@@ -84,34 +62,16 @@ class AtomCodeRuntime(AgentRuntime):
     name = "atomcode"
     binary = "atomcode"
     prompt_via_stdin = False
-    text_separator = ""  # message.delta contains fragments, not complete messages
+    text_separator = ""
 
-    # Issue #6034：atomcode 的 fs world 以 cwd（工位）为可写根，平台注入的
-    # TASK_TMPDIR（/tmp/opencode/<task>）在根之外 → write_file 报
-    # `outside the world's root`。把会话临时目录映射进工位受控子目录，
-    # 不放宽 fence 边界（工位外非临时路径仍拒绝）。
     WORKSPACE_TMPDIR_NAME = ".tmp"
 
     def prepare_env(self, env: dict, cwd: str = "") -> "str | None":
-        """headless 收尾钩子：把会话临时目录收敛到工作区内 `.tmp`。
-
-        平台注入的 TASK_TMPDIR/SESSION_DIR 落在 worker 临时根（/tmp/opencode/*），
-        而 atomcode 的 fs world 只认 cwd 为可写根。此处把它们改写到
-        `<cwd>/.tmp`（交付时由 .gitignore 排除），语义不变、不改上游 fence。
-
-        只在 cwd 是真实目录时生效；目录创建/可写探测失败则保持原值（fail-open
-        回旧行为，绝不因适配层故障阻断任务）。返回映射后的**目录**路径（不是
-        凭据文件；收尾清理按目录跳过，见 executor._cleanup_session_auth_file），
-        未映射返回 None。
-        """
         safe = fence_safe_tmpdir(env, cwd)
         return safe or None
 
     @contextmanager
     def prepare_prompt(self, prompt: str, cwd: str):
-        # Keep prompts outside the checkout so an agent's git add cannot commit
-        # them. The executor mounts this one file read-only when using bwrap.
-        # Close before launch for Windows readers; mkstemp creates a private file.
         fd, path = tempfile.mkstemp(prefix="grape-atomcode-", suffix=".txt")
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
@@ -124,7 +84,6 @@ class AtomCodeRuntime(AgentRuntime):
                 pass
 
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:
-        """prompt is the file path yielded by prepare_prompt, never prompt text."""
         args = ["--prompt-file", prompt]
         _help = cli_help_text(self.binary)
         # 能力探测：help 里没有的开关绝不传（AtomCode 5.0.4 收到
@@ -188,10 +147,6 @@ class AtomCodeRuntime(AgentRuntime):
 
     @staticmethod
     def _split_usage(event: dict) -> dict:
-        """把 atomcode 的 token 字段拆成看板口径（input/output/cache_read）。
-
-        kernel 契约：prompt 是总输入，cached 是其中的缓存命中子集——两者不可相加。
-        """
         def number(key):
             try:
                 return max(0, int(event.get(key) or 0))

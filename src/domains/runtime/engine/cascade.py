@@ -1,37 +1,19 @@
-"""Issue #1938: 事件级联收敛补偿的归因模型（单一真源）。
-
-背景（#587 引入）：任务进入终态、但关联事件仍停在 pending/running/dispatched（回报丢失）时，
-服务端会把事件直接收敛到终态并写一句 result 文案。原实现把固定文案
-「任务已完成：级联收敛（回报丢失补偿）」写进 `events.result`，而该位置在事件列表 / Issue
-处理记录里就是「Agent 答复结论」——补偿伪装成 Agent 结论，既不可归因也无法与真实答复区分。
-
-本模块把补偿结论拆成**结构化字段**（`cascade_reason` / `report_missing` / `triggered_by` /
-`cascade_task_status` / `cascade_prev_event_status`），文案由字段渲染；同时提供展示层判定
-（`is_agent_conclusion`）与指标上报。写入点仍是 `service._cascade_event_terminal` 唯一一处。
-
-不变式：
-- 补偿文案恒以 :data:`CASCADE_NOTICE` 开头，显式自述「系统补偿，原始回报丢失」。
-- `report_missing` 恒为 1（补偿发生即原始回报确实丢失）；是否取到真实结论由 `cascade_reason` 区分。
-- `timeout_failed` 任务的事件终态映射为 `failed` + 非零 exit_code（绝不写 completed/0）。
-"""
 from __future__ import annotations
 
 import os
 import random
 from typing import Any, Dict, Optional, Tuple
 
-# ===== 补偿路径（triggered_by）=====
-TRIGGER_UPDATE_TASK_STATUS = "update_task_status"   # 任务状态机事务内兜底
-TRIGGER_SWEEPER = "sweeper"                         # 定期巡检兜底（scheduler）
-TRIGGER_CONVERGE_EVENT = "converge_event"           # 管理端补偿端点
+TRIGGER_UPDATE_TASK_STATUS = "update_task_status"
+TRIGGER_SWEEPER = "sweeper"
+TRIGGER_CONVERGE_EVENT = "converge_event"
 CASCADE_TRIGGERS = (TRIGGER_UPDATE_TASK_STATUS, TRIGGER_SWEEPER, TRIGGER_CONVERGE_EVENT)
 
 # ===== 补偿结论来源（cascade_reason）=====
-REASON_SYNTHESIZED = "report_missing_synthesized"   # 原始回报丢失且无真实结论 → 写补偿文案
-REASON_BACKFILLED = "report_missing_backfilled"     # 原始回报丢失，但已回填真实结论
+REASON_SYNTHESIZED = "report_missing_synthesized"
+REASON_BACKFILLED = "report_missing_backfilled"
 CASCADE_REASONS = (REASON_SYNTHESIZED, REASON_BACKFILLED)
 
-#: 补偿文案统一前缀——展示层据此标注/过滤（历史文案亦在 :func:`is_cascade_result_text` 内识别）
 CASCADE_NOTICE = "系统补偿，原始回报丢失"
 
 # ===== 同事务收敛失败归因（Issue #5166）=====
@@ -55,11 +37,9 @@ CASCADE_ATOMIC_RETRY_BASE_SECONDS = 0.05
 CASCADE_ATOMIC_RETRY_MAX_SECONDS = 1.0
 #: 退避抖动比例（±）：副本同相位遇到锁风暴时避免同一时刻齐步重试再次撞锁。
 CASCADE_ATOMIC_RETRY_JITTER_RATIO = 0.5
-#: 登记见 docs/issue-5166/pending-values.md。
 
 
 def atomic_retry_attempts() -> int:
-    """读取同事务收敛重试次数（env 覆盖，非法值回退默认）。"""
     try:
         return max(1, int(os.environ.get("CASCADE_ATOMIC_RETRY_ATTEMPTS",
                                          str(CASCADE_ATOMIC_RETRY_ATTEMPTS))))
@@ -68,13 +48,6 @@ def atomic_retry_attempts() -> int:
 
 
 def atomic_retry_delay(attempt: int) -> float:
-    """第 ``attempt`` 次失败后的退避时长（指数增长 + 抖动、封顶）。
-
-    Issue #5166 复审（Required-2）：纯指数退避在 4 副本同相位重试时仍可能齐步
-    撞锁，本期的锁风暴会被再次放大；因此在指数值上叠加 ``±jitter_ratio`` 的
-    随机抖动，再按上限封顶。抖动比例可用 ``CASCADE_ATOMIC_RETRY_JITTER_RATIO``
-    覆盖（0 表示关闭抖动）。
-    """
     try:
         _base = float(os.environ.get("CASCADE_ATOMIC_RETRY_BASE_SECONDS",
                                      str(CASCADE_ATOMIC_RETRY_BASE_SECONDS)))
@@ -95,7 +68,6 @@ def atomic_retry_delay(attempt: int) -> float:
     except (TypeError, ValueError, OverflowError):
         return CASCADE_ATOMIC_RETRY_MAX_SECONDS
 
-#: 终态事件状态（与 service._TERMINAL_STATUSES 对齐）
 _EVENT_TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 
 #: 任务终态 → (事件终态, exit_code 兜底)。
@@ -106,18 +78,11 @@ _TERMINAL_STATE_MAP = {
     "failed": ("failed", 1),
     "cancelled": ("cancelled", -1),
     "timeout_failed": ("failed", -1),
-    # Issue #4412：阻塞终态的事件侧仍记 failed（events.status 不扩散新枚举）。
     "blocked": ("failed", -1),
 }
 
 
 def cascade_event_terminal_state(task_status: str, exit_code: Optional[int] = None) -> Tuple[str, int]:
-    """任务终态 → (事件终态, exit_code)。
-
-    覆盖全部 ``TASK_TERMINAL_STATUSES``（completed/failed/cancelled/timeout_failed/blocked）。
-    failed/timeout_failed 的 exit_code 显式非 0：调用方传 0 或空都按非 0 兜底，
-    避免「失败被记成成功」。未知状态回退 failed/-1（**不再**写 completed/0）。
-    """
     _st = (task_status or "").strip()
     _ev, _ec = _TERMINAL_STATE_MAP.get(_st, ("failed", -1))
     if _ev == "completed":
@@ -130,7 +95,6 @@ def cascade_event_terminal_state(task_status: str, exit_code: Optional[int] = No
             _completed_exit = 0
         return "completed", _completed_exit
     if _ev == "cancelled":
-        # 保持 #587 语义：cancel 恒 exit_code=-1（cancel 不作为业务通过）
         return "cancelled", -1
     if exit_code is None or int(exit_code) == 0:
         return _ev, _ec
@@ -147,10 +111,6 @@ _STATUS_NOTES = {
 
 def build_cascade_result(*, task_status: str, prev_event_status: str,
                          triggered_by: str) -> str:
-    """由结构化字段渲染补偿文案（不再硬编码常量、不再拼串兜底）。
-
-    单行可读 + 可解析：`系统补偿，原始回报丢失｜补偿路径=…｜原始任务终态=…｜最后已知事件状态=…[｜说明=…]`
-    """
     _st = (task_status or "").strip()
     _text = (f"{CASCADE_NOTICE}｜补偿路径={triggered_by or 'unknown'}"
              f"｜原始任务终态={_st or 'unknown'}"
@@ -162,10 +122,6 @@ def build_cascade_result(*, task_status: str, prev_event_status: str,
 
 
 def is_cascade_result_text(text: str) -> bool:
-    """文本是否为补偿文案（含历史 #587 固定文案）。
-
-    用于展示层对**存量**记录兜底识别（老行没有结构化字段）。
-    """
     _t = (text or "").strip()
     if not _t:
         return False
@@ -180,11 +136,6 @@ def is_cascade_result_text(text: str) -> bool:
 
 def is_compensation_state(*, event_status: str = "", result_text: str = "",
                           cascade_reason: str = "") -> bool:
-    """事件是否处于「系统补偿」状态（多信号归一判定）。
-
-    供接管 finish 等消费方判断「该事件是否需要改判为已回填真实结论」，避免各处自行
-    复制 ``status == cancelled`` / 补偿文案 / ``REASON_SYNTHESIZED`` 的组合逻辑。
-    """
     if (event_status or "").strip() == "cancelled":
         return True
     if (cascade_reason or "").strip() == REASON_SYNTHESIZED:
@@ -193,7 +144,6 @@ def is_compensation_state(*, event_status: str = "", result_text: str = "",
 
 
 def is_structured_agent_output(text: str) -> bool:
-    """文本是否为结构化 Agent 产出（与 routes/tasks.py 的组装口径一致）。"""
     _t = (text or "").strip()
     if not _t or not _t.startswith("{"):
         return False
@@ -208,14 +158,6 @@ def is_structured_agent_output(text: str) -> bool:
 def display_meta(*, cascade_reason: str = "", report_missing: Any = 0,
                  triggered_by: str = "", task_status: str = "",
                  prev_event_status: str = "", result_text: str = "") -> Dict[str, Any]:
-    """展示层标注：是否系统补偿、是否计入「Agent 答复结论」口径、以及归因信息。
-
-    口径决策：
-    - 无补偿字段（历史正常回复）→ ``is_agent_conclusion=True``（可计入）。
-    - ``report_missing_backfilled`` → 回填的是 Agent 真实结论（只是迟到），**可计入**。
-    - ``report_missing_synthesized`` → 系统合成文案，**不计入** Agent 答复。
-    - 老数据（无字段但文案命中历史固定串）→ 识别为「系统补偿（历史记录，无归因）」，不计入。
-    """
     _reason = (cascade_reason or "").strip()
     _legacy = False
     if not _reason:
@@ -262,24 +204,17 @@ def _truthy_int(value: Any) -> bool:
 
 
 def normalize_label(value: str, fallback: str = "unknown") -> str:
-    """指标标签规范化：空值/None → fallback，超长截断（防标签基数爆炸与非法字符）。"""
     _v = (value or "").strip()
     if not _v:
         return fallback
     return _v[:64]
 
 
-#: events 表补偿归因列（顺序与 :func:`fetch_display_meta` 读取一致）
 CASCADE_FIELDS = ("cascade_reason", "report_missing", "triggered_by",
                   "cascade_task_status", "cascade_prev_event_status")
 
 
 def fetch_display_meta(cursor, seqs, result_by_seq: Optional[Dict[Any, str]] = None) -> Dict[int, Dict[str, Any]]:
-    """按 seq 批量取补偿归因 → ``{seq: display_meta(...)}``（展示层共用）。
-
-    - 老库缺列 / 查询异常 → 返回空 dict（调用方退回「无补偿字段」口径，绝不抛错）；
-    - ``result_by_seq`` 可选：已知 result 文本时用于匹配历史固定文案（存量兜底识别）。
-    """
     _seqs = [int(s) for s in (seqs or []) if s]
     if not _seqs:
         return {}
@@ -303,12 +238,4 @@ def fetch_display_meta(cursor, seqs, result_by_seq: Optional[Dict[Any, str]] = N
 
 def record_compensation(*, agent_type: str, scene_id: str, triggered_by: str,
                         task_status: str) -> None:
-    """回报丢失补偿计数（**当前为空操作**）。
-
-    原实现在函数内 `from src.domains.insight.observability import record_cascade_compensation`
-    并带上这四个归一化标签调用——但该符号在 insight 域**从未实现**（全仓 grep 无定义），
-    每次调用都是 ImportError 落进下面的 `except: pass`，所以这个指标自建立起就没上报过一次。
-    跨域收敛时摘掉这条死路，不再朝一个不存在的契约 import；真实计数器落地后（`metric_rollup`
-    已有 `cascade_compensation` 口径），改调 `src.domains.insight.public` 的对应原语即可。
-    """
     return None

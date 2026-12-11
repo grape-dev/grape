@@ -1,12 +1,3 @@
-"""飞书 Bot Lease 分布式锁——保证同一 bot 同一时刻只有一个实例连 WebSocket。
-
-基于 SQLite CAS（lease_token + lease_expires_at）。
-
-参数（config.py）：
-  BOT_LEASE_TTL=60             lease 存活时间（秒）
-  BOT_LEASE_RENEW_INTERVAL=20  续约间隔（秒）
-  BOT_LEASE_SWEEP_INTERVAL=10  sweep 扫描间隔（秒）
-"""
 
 import secrets, socket, time
 
@@ -60,7 +51,6 @@ class BotLeaseStore:
         expires_at = _future(self.ttl)
         channel_type, installation_id = split_lease_key(key)
         try:
-            # 归属安装必须仍 active：安装被 revoke/disable 后不得再被抢锁建连
             if not self._installation_active(installation_id):
                 return None
             # 接管保护（cluster-im-lease-stability-design.md §2.3）：
@@ -84,7 +74,6 @@ class BotLeaseStore:
             # 时钟口径统一（#869）：写入（_future=Python UTC）与比较（_now=Python UTC）
             # 同钟 —— 不用数据库时间函数（MySQL NOW() 是服务器本地 CST，与 UTC 写入差 8h）。
             now = _now()
-            # 行惰性创建（不预铺全量安装行）+ CAS 抢占，两句在 owner 域同一事务内
             if _mgmt_lease.lease_acquire_row(key, channel_type, installation_id, token,
                                              self.instance_id, expires_at, now):
                 return token
@@ -95,14 +84,6 @@ class BotLeaseStore:
             return None
 
     def _installation_active(self, installation_id: str) -> bool:
-        """归属安装是否仍 active（revoke/disable 后不得再被抢锁建连）。
-
-        先查主连接（生产：session_manager 的 MySQL/共享库），查不到再回落 engine_wiring
-        的同源连接——两者在生产指向同一个库，只有测试里可能各挂一个 sqlite 文件。
-        两处都查不到（表缺失/异常）→ 放行，避免租约整体失效（与旧实现"表缺则跳过"一致）。
-        """
-        # 安装表归 mgmt：一次 owner 域查询即可（单库拓扑下该原语回落进程库，
-        # 原先「主连接查不到再试 wiring 连接」的双路探测不再需要）
         try:
             _status = _mgmt_lease.installation_status(installation_id)
             if _status is not None:
@@ -112,7 +93,6 @@ class BotLeaseStore:
         return True
 
     def renew(self, key: str, token: str) -> bool | None:
-        """续期：只推到到期时间，不动 token/owner（与 renew_channel_lease 的 CAS 语义不同）。"""
         expires_at = _future(self.ttl)
         try:
             return _mgmt_lease.lease_renew_expiry(key, token, expires_at, _now()) > 0
@@ -136,12 +116,6 @@ class BotLeaseStore:
             self.release(key, token)
 
     def list_expired_or_unheld(self, cursor: str = "", limit: int = 500) -> list[dict]:
-        """active 安装里「没有有效租约」的清单（巡检/对账用）。
-
-        A2 M3 起租约键=安装键，本方法的自然语义变成"哪些安装当前没被任何实例锁住"。
-        注意：Supervisor 的扫描源是 InstallationProvider（grape_t_channel_installation），
-        不依赖本方法；这里只服务运维排查与测试。
-        """
         try:
             now = _now()
             # 安装清单与有效租约集合都在 owner 域取（安装表 + 租约表同属 mgmt）
@@ -162,7 +136,6 @@ class BotLeaseStore:
         results = {}
         expires_at = _future(self.ttl)
         try:
-            # 先按 owner 批量续期，再回读 token 做「是否仍由我持有」判定（同属 mgmt 域）
             _mgmt_lease.lease_renew_all_by_owner(self.instance_id, expires_at, _now())
             db_tokens = _mgmt_lease.lease_tokens_by_keys(list(held_bots.keys()))
             for app_id, my_token in held_bots.items():
@@ -264,14 +237,6 @@ class BotLeaseStore:
             log.warning(f"[lease] heartbeat error: {e}")
 
     def _heartbeat_window(self, timeout: float, now_dt=None):
-        """心跳有效窗口 (下界, 上界)，都是 UTC 口径的本地时间串（各后端可字符串比较）。
-
-        下界 = now - timeout（原有语义：多久没心跳算失联）。
-        上界 = now + FUTURE_TOLERANCE_SEC（**2026-10-18 加固**）：历史/未修实例曾用 MySQL 本地时间
-        （CST=UTC+8）写 last_heartbeat，那些值在 UTC 视角下"落在未来"，只判下界会让它们继续被当成
-        活实例占住一致性哈希环（部署后最长残留 ≈8h+timeout；滚动升级期间未修实例仍在写 CST）。
-        60s 容差用于覆盖主机间的正常时钟漂移。
-        """
         from datetime import datetime, timezone, timedelta
         now = (now_dt or datetime.now(timezone.utc)).replace(tzinfo=None)
         low = (now - timedelta(seconds=timeout)).strftime("%Y-%m-%d %H:%M:%S")
@@ -310,7 +275,6 @@ class BotLeaseStore:
             return []
 
     def lease_owner_info(self, key: str) -> dict:
-        """返回某租约键当前 owner/token/到期时间（查存活与防误抢）。"""
         try:
             r = _mgmt_lease.lease_owner_info(key)
             return {"owner": (r[0] or "") if r else "", "token": (r[1] or "") if r else "",
@@ -320,7 +284,6 @@ class BotLeaseStore:
             return {"owner": "", "token": "", "expires_at": ""}
 
     def is_owner_alive(self, owner: str, timeout: float = 45.0) -> bool:
-        """lease 当前 owner 是否在存活实例表中。"""
         if not owner:
             return False
         try:
@@ -338,13 +301,6 @@ class BotLeaseStore:
             return False
 
 def purge_stale_instances(older_than_hours: float = 24.0) -> int:
-    """清理长期无心跳的实例行（`grape_im_instance` 只增不减，需周期兜底）。
-
-    - 只删 `last_heartbeat` 早于 `now_utc - older_than_hours` 的行；**不删"未来时间"的行**
-      （那可能是仍在写 CST 的未修实例；它们的行由读侧上界护栏排除，不影响一致性哈希环）
-    - 删除是安全的：写侧是 UPSERT，实例下一次心跳（10s 内）会重建自己
-    - 返回删除行数（便于 sweeper 日志与观察）
-    """
     from datetime import datetime, timedelta, timezone
     cutoff = (datetime.now(timezone.utc).replace(tzinfo=None)
               - timedelta(hours=older_than_hours)).strftime("%Y-%m-%d %H:%M:%S")
@@ -366,7 +322,6 @@ def purge_stale_instances(older_than_hours: float = 24.0) -> int:
         return 0
 
 def split_lease_key(key: str) -> tuple[str, str]:
-    """'<channel_type>:<installation_id>' → (channel_type, installation_id)。"""
     if ":" in key:
         channel_type, installation_id = key.split(":", 1)
         return channel_type, installation_id

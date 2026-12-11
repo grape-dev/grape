@@ -1,9 +1,3 @@
-"""仓库真实门禁脚本探测（Issue #5276）。
-
-QA 任务 prompt 的门禁命令曾写死为 ``scripts/run-checks.sh``，而本仓真实脚本为
-``scripts/check-all.sh``，导致 QA 按 prompt 执行必然 ``No such file``。派发前按
-repo_key 探测候选脚本在目标 ref 上是否存在，供 prompt 下发侧解析真实命令。
-"""
 
 from __future__ import annotations
 
@@ -16,11 +10,6 @@ QA_GATE_SCRIPT_CANDIDATES = ("scripts/check-all.sh", "scripts/run-checks.sh")
 
 
 def probe_qa_gate_scripts(repo_key: str, ref: str = "", token: str = "") -> list[str]:
-    """返回候选门禁脚本中在目标 ref 上实际存在的路径（保持候选顺序）。
-
-    探测失败（无 repo_key / 建客户端异常 / 单文件读取异常）按「不存在」处理，
-    由下发侧回退到已知真实脚本并附可探测说明，绝不阻断派发。
-    """
     existing: list[str] = []
     if not repo_key:
         return existing

@@ -256,6 +256,20 @@ def collect_drift() -> list[str]:
                     f"{platform}: 实现面存在能力 {capability!r} 但 MANIFEST 未声明"
                     "（漏写=前端隐藏按钮/调度链静默降级）")
 
+        # 面 6（Issue #5398 F8/N1）：materializes_repo 必须显式声明且为 bool。
+        # 消费侧 getattr(adapter, "materializes_repo", False) 缺省 False——漏声明即
+        # 静默降级（真物化仓库的平台被判无 worktree），正是 drift 面要防的「漏写=静默」。
+        # N1 修复：本块必须在循环体内——先前落在循环外用泄漏变量，只校验最后一个 adapter。
+        _materializes = getattr(adapter, "materializes_repo", None)
+        if _materializes is None or not isinstance(_materializes, bool):
+            problems.append(
+                f"{platform}: materializes_repo 未声明或非 bool（adapter={_materializes!r}）——"
+                "每个云平台 adapter 必须显式声明建箱期是否物化仓库工作树")
+        elif "materializes_repo" in manifest and manifest["materializes_repo"] != _materializes:
+            problems.append(
+                f"{platform}: materializes_repo 漂移 adapter={_materializes!r} "
+                f"manifest={manifest['materializes_repo']!r}")
+
     problems.extend(_scatter_drift(scan_scatter()))
     problems.extend(_expand_templates_priority_source_check())
     return problems
@@ -269,7 +283,7 @@ def main() -> int:
             print(f"  - {p}", file=sys.stderr)
         return 1
     print("sandbox manifest drift check: OK "
-          f"({len(cloud_adapters())} cloud adapters, 5 对账面零漂移)")
+          f"({len(cloud_adapters())} cloud adapters, 6 对账面零漂移)")
     return 0
 
 

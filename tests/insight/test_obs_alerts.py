@@ -146,8 +146,8 @@ def test_seed_rules_idempotent_and_levels():
                           "completed_no_handoff",
                           # dev #6102 合并带入：沙箱建箱排队时长（用户面）
                           "sandbox_setup_queued_long"}
-    assert len(al.list_rules()) == 24, \
-        "种子规则应为 24 条（dev 合并带入 sandbox_setup_queued_long）"
+    assert len(al.list_rules()) == 25, \
+        "种子规则应为 25 条（#6274 新增 serial_pr_blocked）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
@@ -158,7 +158,9 @@ def test_seed_rules_idempotent_and_levels():
                           # #5484 域：云沙箱资源回收重排队（用户面可见）
                           "sandbox_resource_requeued",
                           # dev #6102 合并带入：沙箱建箱排队时长（用户面）
-                          "sandbox_setup_queued_long"}
+                          "sandbox_setup_queued_long",
+                          # Issue #6274：同段在途 PR 阻塞（用户面）
+                          "serial_pr_blocked"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
                  "http_error_rate_5xx_critical", "all_runtimes_offline",
                  "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):

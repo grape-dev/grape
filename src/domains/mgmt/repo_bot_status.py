@@ -29,9 +29,9 @@ REBIND_URL = "/#settings"
 
 _INVALID_STORED = frozenset({"expired", "invalid"})
 
-# 数值五源（QA F2）：TTL=300s 取 git-credential 端点 TTL（_CREDENTIAL_TTL=600s）的 1/2——
-# 探测结果在该窗口内复用，单仓凭据换券 QPS≤1/300s 不放大上游限流；失效窗口容忍
-# ≤300s（下一次换券即拦截）。BACKOFF=60s 取上游 429 Retry-After 典型值——非 401
+# 数值五源（QA F2）：TTL=300s 取 git-credential 端点 `expires_in` 刷新提示
+# （`_CREDENTIAL_TTL=600s`）的 1/2——探测结果在该窗口内复用，单仓凭据换券
+# QPS≤1/300s 不放大上游限流；失效窗口容忍 ≤300s（下一次换券即拦截）。BACKOFF=60s 取上游 429 Retry-After 典型值——非 401
 # 失败（网络抖动/5xx）短退避防抖，不写失效记忆。两者 env 可覆盖；后续按探测命中率
 # 实测（pending 决策清单）再调优。
 _PROBE_TTL_SECONDS = float(os.environ.get("GRAPE_BOT_TOKEN_PROBE_TTL", "300"))
