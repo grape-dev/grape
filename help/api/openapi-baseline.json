@@ -41634,8 +41634,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "a055523b5",
-  "x-generated-at": "2026-12-10T18:23:37.217385+00:00",
-  "change_reason": "align breaking since to 2.3.1b1 (#6425)",
-  "updated_at": "2026-12-10T18:23:37.219374+00:00"
+  "x-source-commit": "278ce4850e",
+  "x-generated-at": "2026-12-11T09:58:37.859810+00:00",
+  "change_reason": "host-user bind returns host_status (#3572)",
+  "updated_at": "2026-12-11T09:58:37.861766+00:00"
 }
