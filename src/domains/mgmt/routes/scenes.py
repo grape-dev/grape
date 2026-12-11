@@ -2948,6 +2948,9 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
             item["scene_id"] = scene_id
             item["scene_name"] = scene_name
             item["suggested_skills"] = list(v.get("rebind_candidates") or [])
+            # Issue #6499：告警清单透出根因与修复路径，管理页可直接触发批量修复。
+            item["root_cause"] = v.get("root_cause") or ""
+            item["repair_paths"] = list(v.get("repair_paths") or [])
             violations.append(item)
             conflict_scenes.add(scene_id)
     return {
@@ -2961,7 +2964,96 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
             "只读体检：下列场景节点引用了 user 级技能（按名引用属隐式漂移需处理；显式 skill_id 绑定为 #4041 合法口径，仅提示）。"
             "请改用 repo/official 级技能后重新保存场景；本接口不会改写任何数据。"
             "suggested_skills 仅为改绑指引，需仓库管理员显式改绑。"
+            "可调用 POST /api/scenes/skill-scope-repair（mode=copy|unbind）批量修复。"
         ) if violations else "只读体检：未发现技能 scope 冲突。",
+    }
+
+
+@router.post("/skill-scope-repair", operation_id="scenes_skill_scope_repair",
+             summary="Batch repair scene skill scope conflicts",
+             description="Issue #6499: repairs active repo scenes whose nodes reference a user-scope skill by copying the personal skill to the repo (mode=copy) or clearing the mismatched reference (mode=unbind). dry_run=1 returns the planned actions without writing. Requires repo membership.",
+             dependencies=[Depends(require_no_session_token)])
+def repair_scene_skill_scope(repo: str = "",
+                             mode: str = Query(default="unbind", description="unbind | copy"),
+                             limit: int = Query(default=200, ge=1, le=1000),
+                             dry_run: bool = Query(default=False),
+                             user: dict = Depends(require_org_member)):
+    """存量场景技能 scope 批量修复（Issue #6499）。
+
+    与只读体检同源（``_collect_scene_skill_scope_violations``）；默认 ``unbind``
+    清空不匹配引用并把原名写入 ``skill_pending``，``copy`` 先尝试把个人技能复制为
+    仓库技能再保留引用。环境类冲突（scope_lookup_error 等）不自动改写。
+
+    写端点与 create/update scene 同口径：``require_no_session_token`` 拒绝会话级
+    token（tk_/tko_），并要求调用者托管本次操作的仓库——否则任一组织成员可对任意
+    仓库场景执行批量 unbind/复制（破坏性跨仓写入）。
+    """
+    repo_key = _resolve_scene_repo_key(repo, user)
+    if not repo_key:
+        raise HTTPException(status_code=400,
+                            detail={"code": 400, "message": "请先选择仓库"})
+    from src.domains.mgmt.routes.skills import _user_repo_keys
+    from src.kernel.repo_key import same_repo_key
+    _owned = _user_repo_keys(user)
+    if not any(same_repo_key(repo_key, k) for k in _owned):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "无权修复该仓库的场景技能 scope（需托管该仓库）"})
+    mode = (mode or "unbind").strip().lower()
+    if mode not in ("unbind", "copy"):
+        raise HTTPException(status_code=400,
+                            detail={"code": 400, "message": "mode 必须为 unbind 或 copy"})
+    from src.kernel.repo_key import from_repo_key
+    from src.api.pipeline_config import update_custom_scene
+    repo_display = from_repo_key(repo_key) or repo
+    if not isinstance(limit, int) or limit < 1:
+        limit = 200
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute(
+                "SELECT scene_id, name, display_name, nodes_json FROM devops_pipeline_scene "
+                "WHERE repo_key=? AND is_active=1 ORDER BY id LIMIT ?",
+                (repo_key, limit))
+            rows = c.fetchall()
+        except Exception as e:
+            if "no such column" not in str(e).lower():
+                raise
+            c.execute(
+                "SELECT scene_id, name, nodes_json FROM devops_pipeline_scene "
+                "WHERE repo_key=? AND is_active=1 ORDER BY id LIMIT ?",
+                (repo_key, limit))
+            rows = [(r[0], r[1], "", r[2]) for r in c.fetchall()]
+    scenes: list[dict] = []
+    total_actions = 0
+    for scene_id, name, display_name, nodes_json in rows:
+        try:
+            nodes = json.loads(nodes_json) if nodes_json else []
+        except Exception:
+            nodes = []
+        scene_name = display_name or name or scene_id
+        violations = _collect_scene_skill_scope_violations(
+            nodes, repo_key, scene_id=scene_id, user_id=user.get("id") or "")
+        if not violations:
+            continue
+        repaired_nodes, actions = _repair_scene_skill_scope_nodes(
+            nodes, violations, mode, repo_display, user)
+        if actions and not dry_run:
+            update_custom_scene(scene_id, repo_key, nodes=repaired_nodes,
+                                user_id=int(user.get("id") or 0))
+        total_actions += len(actions)
+        scenes.append({"scene_id": scene_id, "scene_name": scene_name,
+                       "actions": actions})
+    return {
+        "repo": repo_key,
+        "mode": mode,
+        "dry_run": bool(dry_run),
+        "checked_scenes": len(rows),
+        "repaired_scenes": len(scenes),
+        "total_actions": total_actions,
+        "scenes": scenes,
+        "note": ("计划动作，未写入任何数据（dry_run）。" if dry_run
+                 else "已按 mode 修复；环境类冲突跳过，需人工处理。"),
     }
 
 
@@ -4388,6 +4480,63 @@ def _project_scene_scope_violation(v: dict) -> dict:
     不扩展 violations[] 既有字段集，避免破坏前端/测试的字段契约。
     """
     return {k: v[k] for k in _SCENE_SCOPE_VIOLATION_FIELDS}
+
+
+def _repair_scene_skill_scope_nodes(nodes: list, violations: list, mode: str,
+                                    repo_display: str, user: dict):
+    """Issue #6499：按体检结果修复单场景节点，返回 (nodes, actions)。
+
+    ``copy``：调用「个人技能复制为仓库技能」接口后保留节点引用（幂等）；复制失败
+    （OBS/403/存储不可用）只登记跳过、不改写节点——请求复制的语义不能被静默替换成
+    破坏性 unbind。
+    ``unbind``：清空不匹配引用，原名写入 ``skill_pending`` 供重新选择。
+    ``scope_lookup_error`` 等环境类冲突不做自动改写，只登记跳过原因。
+    """
+    by_key: dict = {}
+    for v in violations or []:
+        for key in (v.get("node_id"), v.get("node_tag")):
+            if key:
+                by_key[str(key)] = v
+    actions: list[dict] = []
+    out: list = []
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            out.append(node)
+            continue
+        v = by_key.get(str(node.get("id") or "")) or by_key.get(str(node.get("tag") or ""))
+        if not v:
+            out.append(node)
+            continue
+        node_key = v.get("node_tag") or v.get("node_id") or ""
+        skill = str(v.get("skill") or node.get("skill") or "").strip()
+        if v.get("root_cause") not in ("", "scope_mismatch"):
+            actions.append({"node": node_key, "skill": skill, "action": "skipped",
+                            "reason": f"根因 {v.get('root_cause') or '-'} 非 scope 冲突，不自动修复"})
+            out.append(node)
+            continue
+        if mode == "copy" and int(v.get("skill_id") or 0):
+            try:
+                from src.domains.mgmt.routes.skills import (
+                    CopySkillToRepoRequest, copy_skill_to_repo)
+                res = copy_skill_to_repo(
+                    int(v["skill_id"]), CopySkillToRepoRequest(repo=repo_display), user)
+                actions.append({"node": node_key, "skill": skill, "action": "copied",
+                                "target_skill_id": res.get("skill_id") or 0})
+                out.append(node)
+                continue
+            except Exception as e:  # noqa: BLE001 - 复制失败跳过不改写（禁止回落 unbind）
+                actions.append({"node": node_key, "skill": skill,
+                                "action": "copy_failed", "error": str(e)[:200]})
+                out.append(node)
+                continue
+        repaired = dict(node)
+        repaired["skill"] = ""
+        repaired["skill_id"] = 0
+        if skill:
+            repaired["skill_pending"] = skill
+        out.append(repaired)
+        actions.append({"node": node_key, "skill": skill, "action": "unbound"})
+    return out, actions
 
 def _project_scene_plugin_violation(v: dict) -> dict:
     """Issue #5461：插件 scope violations[] 对外裁剪（字段与技能侧同构）。"""

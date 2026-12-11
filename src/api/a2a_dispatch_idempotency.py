@@ -122,6 +122,9 @@ __all__ = [
     "has_followup_semantics",
     "should_allow_closed_dispatch",
     "closed_issue_alternatives",
+    # Issue #6521: closed Issue + reviewable associated PR review handoff.
+    "A2A_REVIEW_AGENTS",
+    "check_associated_pr_reviewable",
 ]
 
 from src.kernel.repo_key import (  # noqa: E402
@@ -1406,3 +1409,77 @@ def closed_issue_alternatives(repository: str = "", issue_number="",
                     repo.split("/", 1)[1] if "/" in repo else "<repo>", pr)),
         },
     ]
+
+
+# Issue #6521：复核类交办的目标 Agent。复核的对象是 PR 而非 Issue，Issue 关闭
+# 不改变关联 PR 仍待审查的事实，故仅对复核角色放行「closed Issue + PR open」。
+A2A_REVIEW_AGENTS = ("qa",)
+
+_PR_OPEN_STATES = frozenset({"open", "opened", "active"})
+_PR_CLOSED_STATES = frozenset({"closed"})
+_PR_MERGED_STATES = frozenset({"merged"})
+
+
+def _pr_lifecycle_state(pr: dict) -> str:
+    """VCS PR 原始 dict → 归一化生命周期 ``open`` / ``merged`` / ``closed`` / ``unknown``。
+
+    合并优先于关闭：GitHub/GitLab 合并后 state 常为 closed，必须靠 merged/merged_at
+    区分「已合并」与「已关闭未合并」。只有明确 open 才返回 open。
+    """
+    if not isinstance(pr, dict):
+        return "unknown"
+    if pr.get("merged") is True or pr.get("merged_at"):
+        return "merged"
+    state = str(pr.get("state") or pr.get("status") or "").strip().lower()
+    if state in _PR_MERGED_STATES:
+        return "merged"
+    if state in _PR_OPEN_STATES:
+        return "open"
+    if state in _PR_CLOSED_STATES:
+        return "closed"
+    return "unknown"
+
+
+def check_associated_pr_reviewable(repo_key: str, pr_number, pr_reader=None) -> dict:
+    """判定关联 PR 是否仍可复核（处于 open）。
+
+    返回 ``{"reviewable": bool, "state": str, "reason": str}``。``pr_reader`` 供测试/
+    离线注入，签名 ``(repo_key, pr_number) -> pr dict``。读取失败或无法确认时
+    ``reviewable=False``——不能在 VCS 抖动时把「未知」当成「有效」而放行派发。
+    """
+    out = {"reviewable": False, "state": "unknown", "reason": ""}
+    if not repo_key:
+        out["reason"] = "no_repo_key"
+        return out
+    try:
+        pr_num = int(str(pr_number or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        out["reason"] = "invalid_pr_number"
+        return out
+    if pr_num <= 0:
+        out["reason"] = "invalid_pr_number"
+        return out
+    try:
+        if pr_reader is not None:
+            pr = pr_reader(repo_key, pr_num)
+        else:
+            from src.domains.runtime.issues_center import _pr_vcs_client
+            client = _pr_vcs_client(repo_key)
+            if client is None:
+                out["reason"] = "no_client"
+                return out
+            pr = client.get_pr(pr_num)
+    except Exception as exc:  # noqa: BLE001 - 读取失败不放行
+        log.warning(f"a2a closed gate: associated PR read failed "
+                    f"{repo_key}/#{pr_num}: {exc}")
+        out["reason"] = f"pr_query_failed: {exc}"
+        return out
+    if isinstance(pr, dict) and pr.get("error"):
+        out["reason"] = f"pr_query_failed: {str(pr.get('error'))[:150]}"
+        return out
+    state = _pr_lifecycle_state(pr)
+    out["state"] = state
+    out["reviewable"] = state == "open"
+    if not out["reviewable"]:
+        out["reason"] = f"pr_{state}"
+    return out

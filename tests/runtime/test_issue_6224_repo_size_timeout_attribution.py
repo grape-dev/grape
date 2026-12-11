@@ -55,6 +55,7 @@ def _capture_event_logs(monkeypatch):
 
 def _timeout_fetch(monkeypatch):
     real_run = repogit._run_git
+    monkeypatch.setattr(repogit.time, "sleep", lambda _s: None)
 
     def _run(args, **kw):
         if "fetch" in args:

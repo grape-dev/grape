@@ -304,7 +304,8 @@ def _ownership_problem(rows: list[dict], repo_key: str,
 
 def _append_problem(problems: list, cfg: dict, reason_code: str, node_tag: str,
                     engine_ids=None, message: str = "", suggestion: str = "",
-                    detail: dict | None = None) -> None:
+                    detail: dict | None = None, root_cause: str = "",
+                    repair_paths: list | None = None) -> None:
     if not cfg["reasons"].get(reason_code, True):
         return
     item = {
@@ -314,6 +315,12 @@ def _append_problem(problems: list, cfg: dict, reason_code: str, node_tag: str,
         "message": message,
         "suggestion": suggestion,
     }
+    # Issue #6499：技能不可解析再细分根因（scope_mismatch 与其它环境/配置失败可区分），
+    # 并透出至少一条可执行修复路径；不影响既有 reason_code 消费方。
+    if root_cause:
+        item["root_cause"] = root_cause
+    if repair_paths:
+        item["repair_paths"] = list(repair_paths)
     # Issue #5208：建单拒绝错误体按候选引擎逐条透出判定明细与阈值（可选附加字段，
     # 不改变既有消费方对 reason_code/message 的读取）。
     if detail:
@@ -462,6 +469,14 @@ def _check_skill(node: dict, tag: str, repo_key: str,
                 message=message, suggestion=suggestion)
         return
     _suggestion = "重新选择技能或确认技能对当前用户/仓库可见"
+    _root_cause = ""
+    _repair = []
+    try:
+        from src.api.scene_skill_scope import failure_root_cause, repair_paths
+        _root_cause = failure_root_cause(result)
+        _repair = repair_paths(result)
+    except Exception as e:
+        log.warning(f"scene_precheck: skill root cause build failed (fail-open): {e}")
     _cand = list(result.get("rebind_candidates") or [])
     if _cand:
         _suggestion = ("repo 级场景不可引用 user 级技能，"
@@ -470,7 +485,7 @@ def _check_skill(node: dict, tag: str, repo_key: str,
         problems, cfg, "skill_unresolvable", tag, [],
         message=f"节点 {tag} 的技能不可解析：{skill_name or skill_id}"
                 f"（{result.get('reason') or 'skill scope 不匹配'}）",
-        suggestion=_suggestion)
+        suggestion=_suggestion, root_cause=_root_cause, repair_paths=_repair)
 
 def _resolve_engine_refs(n: dict) -> list[int]:
     _uids = [u for u in (n.get("engine_runtime_uids") or []) if str(u or "").strip()]

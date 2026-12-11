@@ -35,6 +35,7 @@ from src.api.pipeline_constants import (
 )
 
 PIPELINE_TERMINAL_REASON = "watchdog_redispatch_terminal"
+DELIVERY_TERMINAL_REASON = "watchdog_redispatch_delivered"
 REDISPATCH_LIMIT_REASON = "watchdog_redispatch_limit"
 CONTEXT_EMPTY_REASON = "redispatch_context_empty"
 # Issue #6133：最新 QA 段为 infra 中断（SIGHUP/sandbox_evict/exit_code=-1）时，
@@ -528,6 +529,26 @@ def record_redispatch_skip(repo_key: str, issue_number, target_agent: str,
     return detail
 
 
+def _classify_delivery(repo_key: str, issue_number, payload) -> dict:
+    """best-effort 交付判定：合并 PR 且 merge commit 在基线祖先链。"""
+    from src.domains.runtime.issue_closed_autoclose import (
+        classify_issue_delivery,
+        resolve_delivery_baseline_branch,
+        DELIVERY_STATUS_UNKNOWN,
+    )
+
+    baseline = resolve_delivery_baseline_branch(
+        repo_key, issue_number, payload=payload)
+    if not baseline:
+        return {"status": DELIVERY_STATUS_UNKNOWN, "reason": "no_baseline"}
+    try:
+        return classify_issue_delivery(repo_key, issue_number, baseline)
+    except Exception as exc:  # noqa: BLE001 - 查询失败不改既有重派行为
+        log.debug(f"[watchdog-redispatch] delivery classify failed "
+                  f"repo={repo_key} issue=#{issue_number}: {exc}")
+        return {"status": DELIVERY_STATUS_UNKNOWN, "reason": "classify_error"}
+
+
 def guard_watchdog_redispatch(repo_key: str, issue_number, target_agent: str,
                               payload=None, labels=(), exclude_seq: int = 0) -> dict:
     """重派前综合守卫：终态预检 → 频次上限 → context 非空保护。
@@ -537,6 +558,8 @@ def guard_watchdog_redispatch(repo_key: str, issue_number, target_agent: str,
     watchdog/自动重派的 payload（Spec 范围；普通 coding 派发不进入终态判定，
     避免误拦正常/人工派发——QA 复审 Spec）。
     """
+    from src.domains.runtime.issue_closed_autoclose import DELIVERY_STATUS_DELIVERED
+
     if not repo_key or not issue_number:
         return {}
     if str(target_agent or "").strip().lower() != "coding":
@@ -555,6 +578,18 @@ def guard_watchdog_redispatch(repo_key: str, issue_number, target_agent: str,
         out = dict(terminal)
         out.update({"reason": PIPELINE_TERMINAL_REASON, "detail": detail})
         return out
+
+    # 已合入且 merge commit 在基线祖先链 → 判已交付，不再补派唤醒。
+    delivery = _classify_delivery(repo_key, issue_number, payload)
+    if delivery.get("status") == DELIVERY_STATUS_DELIVERED:
+        detail = (f"target=coding criteria=delivery.merged_in_baseline "
+                  f"reason=delivered prs={len(delivery.get('prs') or [])}")
+        record_redispatch_skip(repo_key, issue_number, target_agent,
+                               DELIVERY_TERMINAL_REASON, detail)
+        return {"terminal": True, "reason": DELIVERY_TERMINAL_REASON,
+                "detail": detail, "criteria_source": "delivery.merged_in_baseline",
+                "external_block": False, "qa_passed": False,
+                "delivery_status": DELIVERY_STATUS_DELIVERED}
 
     if terminal.get("qa_infra_error"):
         # Issue #6133：QA infra 中断可重试，跳过 coding 整改式重派并留痕。

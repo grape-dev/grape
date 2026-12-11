@@ -1707,7 +1707,11 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
         content["dedup_reason_code"] = dedup_reason_code
     if suggested_actions:
         content["suggested_actions"] = list(suggested_actions)
-    if mirror_message_to_detail:
+    # Issue #6516：任何 409 冲突信封都必须把可读原因镜像进 detail。部分 CLI 只读
+    # detail.message，顶层带 message 而 detail 缺失时仍退化为 "request failed"，
+    # 调用方无法定位冲突类别。409 由显式 status_code 或冲突码默认产出，这里单点
+    # 覆盖全部 409 分支，不依赖各调用点逐一传参。
+    if mirror_message_to_detail or int(status_code) == 409:
         # 兼容仅解析 detail 的存量 CLI：把可读 message / 原因码 / 恢复建议同步进
         # detail，避免顶层已带 message 但调用方仍显示 "request failed"。
         _detail.setdefault("code", int(status_code))
@@ -4860,12 +4864,16 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #5260：closed Issue 显式后续语义放行标记（空=未放行）。
         _closed_followup = ""
         _allow_closed_followup = False
+        # Issue #6521：closed Issue + 关联 PR 可复核时放行复核类交办。
+        _allow_pr_review = False
+        _pr_review_state = ""
         if issue_number:
             from src.api.a2a_dispatch_idempotency import (
                 check_issue_lifecycle, record_dispatch_block_skip,
                 should_allow_closed_dispatch, closed_issue_alternatives,
                 A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY, A2A_ISSUE_CLOSED_REASON,
-                record_pending_review_fallback)
+                record_pending_review_fallback,
+                check_associated_pr_reviewable, A2A_REVIEW_AGENTS)
             import asyncio as _aio_closed
             _lifecycle = await _aio_closed.to_thread(
                 check_issue_lifecycle, repo_key, issue_number)
@@ -4933,26 +4941,43 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     else:
                         _allow_closed_followup, _closed_followup = (
                             should_allow_closed_dispatch(True, context, force=_force))
-                    if _allow_closed_followup:
+                        # Issue #6521：复核类交办的对象是 PR 而非 Issue。Issue 已关闭
+                        # 但关联 PR 仍处于 open 时，放行复核角色派发，无需调用方另加
+                        # 后续语义标记；PR 已合并/关闭或无法确认时保持原有拒绝。
+                        if (not _allow_closed_followup and pr_number
+                                and agent_name in A2A_REVIEW_AGENTS):
+                            _pr_guard = await _aio_closed.to_thread(
+                                check_associated_pr_reviewable, repo_key, pr_number)
+                            _pr_review_state = str(_pr_guard.get("state") or "")
+                            if _pr_guard.get("reviewable"):
+                                _allow_pr_review = True
+                                _closed_followup = f"pr_open:PR#{pr_number}"
+                    if _allow_closed_followup or _allow_pr_review:
                         log.info(
-                            f"A2A #5260: closed issue allowed by explicit follow-up "
+                            f"A2A #5260/#6521: closed issue allowed "
+                            f"(followup={_allow_closed_followup}, "
+                            f"pr_review={_allow_pr_review}) "
                             f"issue=#{issue_number} repository={repository} "
                             f"agent={agent_name} state={_issue_state} "
+                            f"pr_state={_pr_review_state or '-'} "
                             f"source={_state_source_detail or _state_source} "
                             f"followup={_closed_followup}")
                         _a2a_degraded["closed_followup_exempt"] = _closed_followup
                         if isinstance(payload, dict):
                             payload[A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY] = _closed_followup
-                        try:
-                            from src.domains.runtime.issues_center import (
-                                resume_issue_for_closed_followup)
-                            await _aio_closed.to_thread(
-                                resume_issue_for_closed_followup,
-                                repo_key, issue_number, _closed_followup)
-                        except Exception as _cfe:
-                            log.warning(
-                                f"A2A #5260: closed-followup reflow exempt failed "
-                                f"issue=#{issue_number}: {_cfe}")
+                        # 仅显式后续语义路径把 Issue 拉回 processing；PR 可复核路径
+                        # 的 Issue 已如常收口，只派发关联 PR 的复核，不再翻动 Issue。
+                        if _allow_closed_followup:
+                            try:
+                                from src.domains.runtime.issues_center import (
+                                    resume_issue_for_closed_followup)
+                                await _aio_closed.to_thread(
+                                    resume_issue_for_closed_followup,
+                                    repo_key, issue_number, _closed_followup)
+                            except Exception as _cfe:
+                                log.warning(
+                                    f"A2A #5260: closed-followup reflow exempt failed "
+                                    f"issue=#{issue_number}: {_cfe}")
             _sre_release_handoff = False
             if _block_code == "issue_closed" and agent_name == "sre":
                 # Issue #6141：PR 合入触发「合入后自动关闭」后，sre 发布任务的交办
@@ -5006,6 +5031,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     and not _lifecycle_drift_force_recoverable
                     and not _allow_cancelled_handoff
                     and not _allow_closed_followup
+                    and not _allow_pr_review
                     and not _sre_release_handoff
                     and not _sre_exempt_handoff):
                 _platform_status = str(
@@ -5068,6 +5094,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         "payload.context 写明后续语义（如「复审」/followup）"
                         "或 force=true 放行，或先 reopen Issue，或改用 PR 级"
                         "交办入口（见 detail.alternatives 的具体命令）。")
+                    # Issue #6521：复核角色自动放行的前提是关联 PR 仍可复核；PR
+                    # 已合并/关闭或无法确认时给出 PR 维度归因，调用方不必再猜。
+                    if _pr_review_state:
+                        _block_hint = (
+                            f"{_block_hint}（关联 PR 当前 state={_pr_review_state}，"
+                            "仅 PR 处于 open 时复核交办会自动放行）")
                 else:
                     _block_hint = _a2a_lifecycle_hint(_block_code)
                 # Issue #6386：仅对「已合入 PR」的 issue_closed 回落 pending-review；
@@ -5149,6 +5181,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         "state_source": _state_source,
                         "state_source_detail": _state_source_detail,
                         "audit": _block_detail,
+                        **({"associated_pr_number": str(pr_number),
+                            "associated_pr_state": _pr_review_state}
+                           if _pr_review_state else {}),
                         **({"reopen_hint": (
                                 "grape git-repo issues update --owner "
                                 f"{str(repository).split('/', 1)[0] if '/' in str(repository) else '<owner>'} "
@@ -5889,38 +5924,53 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                             scene_id=_a2a_issue_scene,
                             operator_id=_a2a_issue_uid or "")
                         if not _ev["ok"]:
-                            _reason = _ev["reason"]
-                            _fr = _fail_skill_resolve_event(
-                                repo_key, _pipe_skill, _a2a_issue_scene, agent_name,
-                                _reason,
-                                issue_id=f"#{issue_number}" if issue_number else "",
-                                scope_info=_ev)
-                            # Issue #6249：400 回执透出根因 + 至少一条可执行修复路径。
-                            _fr_paths = list(_fr.get("repair_paths") or [])
-                            _fr_msg = _reason
-                            if _fr_paths:
-                                _fr_msg = f"{_reason}；修复路径：{_fr_paths[0]}"
-                            return _a2a_stamp_degraded(JSONResponse(
-                                status_code=400,
-                                content={"code": 400, "status": "failed",
-                                         "seq": _fr.get("seq", 0),
-                                         "agent": agent_name,
-                                         "skill": _pipe_skill,
-                                         "skill_resolve_failed": True,
-                                         "root_cause": _fr.get("root_cause") or "",
-                                         "repair_paths": _fr_paths,
-                                         "skill_scope": _ev.get("actual_scope") or "",
-                                         "scene_scope": _ev.get("expected_scope") or "repo",
-                                         "rebind_candidates": list(_ev.get("rebind_candidates") or []),
-                                         "handoff_result": HANDOFF_RESULT_FAILED,
-                                         "source_seq": _source_seq,
-                                         "message": _fr_msg}), _a2a_degraded)
+                            from src.api.scene_skill_scope import (
+                                should_degrade_skill_scope_mismatch)
+                            if should_degrade_skill_scope_mismatch(_ev):
+                                # Issue #6499：scope 不匹配按配置降级为一次性告警后放行。
+                                from src.domains.runtime.pipeline.event_pipeline import (
+                                    _alert_skill_scope_mismatch_once)
+                                _alert_skill_scope_mismatch_once(
+                                    repo_key, _pipe_skill, _a2a_issue_scene,
+                                    agent_name, _ev)
+                            else:
+                                _reason = _ev["reason"]
+                                _fr = _fail_skill_resolve_event(
+                                    repo_key, _pipe_skill, _a2a_issue_scene, agent_name,
+                                    _reason,
+                                    issue_id=f"#{issue_number}" if issue_number else "",
+                                    scope_info=_ev)
+                                # Issue #6249：400 回执透出根因 + 至少一条可执行修复路径。
+                                _fr_paths = list(_fr.get("repair_paths") or [])
+                                _fr_msg = _reason
+                                if _fr_paths:
+                                    _fr_msg = f"{_reason}；修复路径：{_fr_paths[0]}"
+                                return _a2a_stamp_degraded(JSONResponse(
+                                    status_code=400,
+                                    content={"code": 400, "status": "failed",
+                                             "seq": _fr.get("seq", 0),
+                                             "agent": agent_name,
+                                             "skill": _pipe_skill,
+                                             "skill_resolve_failed": True,
+                                             "root_cause": _fr.get("root_cause") or "",
+                                             "repair_paths": _fr_paths,
+                                             "skill_scope": _ev.get("actual_scope") or "",
+                                             "scene_scope": _ev.get("expected_scope") or "repo",
+                                             "rebind_candidates": list(_ev.get("rebind_candidates") or []),
+                                             "handoff_result": HANDOFF_RESULT_FAILED,
+                                             "source_seq": _source_seq,
+                                             "message": _fr_msg}), _a2a_degraded)
                         from src.domains.mgmt.public import resolve_skill_dispatch
+                        # Issue #6499：owner 授权（随单 user id）且平台已降级放行时，
+                        # 名字解析可命中 user 档技能；默认仍只认 repo→official。
+                        from src.api.scene_skill_scope import scope_mismatch_policy
+                        _allow_user = bool(_a2a_issue_uid) and (
+                            scope_mismatch_policy() in ("warn", "allow"))
                         _res = resolve_skill_dispatch(
                             _pipe_skill, _node_sid, repo_key=repo_key,
                             user_id=_a2a_issue_uid, scene_id=_a2a_issue_scene,
                             node_tag=agent_name, agent_type=agent_name,
-                            allow_user=False)
+                            allow_user=_allow_user)
                         skill_id = _res["skill_id"]
                         skill_name = _res.get("skill_name") or _pipe_skill
                         skill_path = _res.get("skill_path") or _pipe_skill

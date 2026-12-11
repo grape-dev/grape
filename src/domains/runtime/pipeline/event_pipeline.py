@@ -1765,9 +1765,32 @@ def _repo_identity_env(repo_key, repository, where=""):
     }
 
 
+def _build_failed_snapshot_errors(repo_key, scene_id, agent_type,
+                                  failure_detail=None):
+    """失败快照 errors 列：结构化候选判定（Issue #6475）。
+
+    派发失败时把每个候选 runtime 与其排除原因一并落库，避免只写一句笼统
+    「无可用引擎」——误判在线引擎不可用时可直接从 errors 看到候选与门槛差距。
+    明细构造异常时回退历史单行文案，保证失败快照仍落库。
+    """
+    try:
+        from src.domains.runtime.engine.dispatch_decision import (
+            build_engine_unavailable_errors, scene_dispatch_failure_detail)
+        detail = failure_detail
+        if detail is None and scene_id:
+            detail = scene_dispatch_failure_detail(
+                scene_id, agent_type, repo_key=repo_key or "")
+        return build_engine_unavailable_errors(detail)
+    except Exception as e:  # noqa: BLE001 - 明细构造失败不得丢失败快照
+        log.warning(f"create_failed_task: build dispatch detail failed: {e}")
+        import json as _json
+        return _json.dumps(
+            ["无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎"][:500])
+
+
 def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
                         skill_path, skill_id, evt, issue_id="", runtime_id=0,
-                        pool_engine_source=""):
+                        pool_engine_source="", scene_id="", failure_detail=None):
     """引擎不可用时创建 failed 状态的 task 快照（供重派复用参数）。
 
     重派逻辑查 agent_tasks WHERE event_seq=?，无记录则报"无关联任务"。
@@ -1775,6 +1798,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
 
     Issue #3790：`pool_engine_source` 由调用方（run_pipeline 门禁来源）透传——本列原先
     硬编码空串，scene_missing 的失败快照行无法按来源筛选（运营只能看到「引擎离线」）。
+    Issue #6475：`scene_id` / `failure_detail` 供 errors 列落候选判定明细；缺省时
+    维持历史单行文案（存量调用方与契约测试零改动）。
     """
     from src.domains.runtime.engine.service import _TASK_COLUMNS_LIST
     from src.api.session_store import get_or_create_agent_session
@@ -1887,7 +1912,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
     # repo_gitcode_token（按 provider 分流，用户 token 写空由运行时实时获取）
 
     now = datetime.now(timezone.utc).isoformat()
-    _reason = json.dumps(["无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎"][:500])
+    _reason = _build_failed_snapshot_errors(
+        repo_key, scene_id, agent_type, failure_detail=failure_detail)
     _pool_tag = agent_type or "" if is_plugin_mode() else ""
     # Issue #3770 审查 R2：失败快照行不再明文落库（failed 行不经 get_task 读，读侧自愈
     # 覆盖不到，会长期留在明文口径）——env_extra 改落 enc:v1 信封（重派读该行时经
@@ -2951,6 +2977,9 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
             if _final_sha:
                 env_extra["GRAPE_REVIEW_HEAD_SHA"] = _final_sha
                 env_extra["GRAPE_REVIEW_HEAD_SHA_SOURCE"] = _head_source
+                # Issue #6513：记录取值时点，下游据此识别派发快照与实时 head 的时序差。
+                env_extra["GRAPE_REVIEW_HEAD_SHA_RESOLVED_AT"] = (
+                    datetime.now(timezone.utc).isoformat())
             if _final_ref:
                 env_extra["GRAPE_REVIEW_HEAD_REF"] = _final_ref
         # Issue #5514：派发卡片目标 base sha 快照 → 任务 env，下游 non_ff/conflict
@@ -6116,7 +6145,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     f"skip enqueue (Issue #1208): {_gate_fail}")
         _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
-                            pool_engine_source=_pool_source)
+                            pool_engine_source=_pool_source, scene_id=_issue_scene or "")
         _fail_event(seq, _gate_fail)
         return result
     else:
@@ -6148,7 +6177,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 创建 failed 状态的 task 快照（供重派复用参数，否则重派报"无关联任务"）
         _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
-                            pool_engine_source=_pool_source)
+                            pool_engine_source=_pool_source, scene_id=_issue_scene or "")
         # Issue #3790：场景未登记必须先报「仓内不存在（scene_missing）」，不能笼统报
         # 「无可用引擎」——否则运营只能看到「引擎离线」，丢失真实原因
         if _scene_missing:
@@ -6174,7 +6203,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         log.warning(f"Pipeline: scene={_issue_scene} agent={agent_type} engines all offline, skip (Issue #259)")
         _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
-                            pool_engine_source=_pool_source)
+                            pool_engine_source=_pool_source, scene_id=_issue_scene or "")
 # Issue #5938：绑定场景池解析为空时输出阶段化原因（deregistered/tag_filtered/
         # heartbeat/all_offline）；诊断函数异常时降级为通用文案（catch 真正兜住异常）。
         try:
@@ -6347,7 +6376,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                          f"auto-select, seq={seq}, skip (grape#253)")
                 _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
-                                    pool_engine_source=_pool_source)
+                                    pool_engine_source=_pool_source,
+                                    scene_id=_issue_scene or "")
                 _fail_event(seq, f"场景绑定的引擎（{', '.join(sorted(set(_bind_names_253)))}）"
                                  f"全部不可用，direct 模式无法选机（grape#253）"
                                  + ("；本机引擎识别已关闭（disable_recognize_local_engine），"
@@ -6388,14 +6418,16 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.info(f"Pipeline: engine_id=0 no online engine, seq={seq}, skip")
                     _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                         skill_path, skill_id, evt, issue_id, runtime_id or 0,
-                                        pool_engine_source=_pool_source)
+                                        pool_engine_source=_pool_source,
+                                        scene_id=_issue_scene or "")
                     _fail_event(seq, _no_engine_msg_5294)
                     return result
             except Exception as _e:
                 log.warning(f"Pipeline: auto-select engine failed: {_e}")
                 _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
-                                    pool_engine_source=_pool_source)
+                                    pool_engine_source=_pool_source,
+                                    scene_id=_issue_scene or "")
                 _fail_event(seq, _no_engine_msg_5294)
                 return result
     try:
@@ -8042,6 +8074,9 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # 所有派发路径（issue / PR 订阅 / fallback / vod / 订阅）都经由本函数入队，
     # 在此兜底校验；arch 移植版只搬了 _evaluate_skill_scope/_fail_skill_resolve_event
     # 两个 helper，没有接调用点 → user 档技能会被当成"显式授权"放行（979 用例）。
+    # Issue #6499：scope 门禁按配置降级放行后，必须把「允许 user 档」结论贯穿后续
+    # 物化校验与入队（否则按名 user 技能 skill_id=0 仍被 allow_user=False 判死）。
+    _scope_degraded_allow_user = False
     if skill_name:
         try:
             # Issue #3788：门禁场景从「只看 evt」改成三态解析（evt → Issue 真实绑定
@@ -8060,10 +8095,17 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                     f"{_ev_gate.get('actual_scope') or '-'} scene_id='' "
                     f"agent={agent_type or '-'} seq={seq} (Issue #3788)")
             if not _ev_gate["ok"]:
-                return _fail_skill_resolve_event(
-                    repo_key, skill_name, _gate_scene, agent_type or "",
-                    _ev_gate["reason"], issue_id=issue_id or "", seq=seq or 0,
-                    scope_info=_ev_gate)
+                # Issue #6499：scope 不匹配可按配置降级为一次性告警放行（默认 deny 仍阻断）。
+                from src.api.scene_skill_scope import should_degrade_skill_scope_mismatch
+                if should_degrade_skill_scope_mismatch(_ev_gate):
+                    _scope_degraded_allow_user = True
+                    _alert_skill_scope_mismatch_once(
+                        repo_key, skill_name, _gate_scene, agent_type or "", _ev_gate)
+                else:
+                    return _fail_skill_resolve_event(
+                        repo_key, skill_name, _gate_scene, agent_type or "",
+                        _ev_gate["reason"], issue_id=issue_id or "", seq=seq or 0,
+                        scope_info=_ev_gate)
         except Exception as _gate_e:
             log.warning(f"Pipeline: skill scope gate check failed: {_gate_e}")
 
@@ -8205,10 +8247,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     if skill_name:
         from src.domains.runtime.engine.service import verify_skill_materializable
         # Issue #4040：场景管线门禁与派发同口径——按名只认 repo→official，
-        # 同名个人技能不得被物化门禁放行（allow_user=False）。
+        # 同名个人技能不得被物化门禁放行。Issue #6499：scope 门禁已按配置降级
+        # 放行时，物化门禁沿用同一 allow_user 结论，否则按名 user 技能仍在此判死。
         _gate_ok, _gate_reason, _gate_sid = verify_skill_materializable(
             skill_name, skill_id=skill_id or 0, repo_key=repo_key, user_id=user_id,
-            allow_user=False)
+            allow_user=_scope_degraded_allow_user)
         if not _gate_ok:
             log.warning(f"Pipeline skill gate BLOCKED seq={seq} agent={agent_type} "
                         f"skill={skill_name} sid={_gate_sid}: {_gate_reason}")
@@ -8475,7 +8518,8 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             pool_explicit=pool_explicit,
             # Issue #4040：场景管线按名解析禁个人档；口径随任务落
             # agent_tasks.skill_allow_user，claim 物化/zip 必须沿用同一口径。
-            allow_user=False,
+            # Issue #6499：scope 门禁降级放行后沿用 allow_user=True，与入队前物化口径一致。
+            allow_user=_scope_degraded_allow_user,
         )
     except Exception as e:
         _sum = _exc_summary(e)
@@ -10856,6 +10900,52 @@ def _gate_scene_context(repo_key: str, evt: dict,
     if _dev:
         return _dev, SCENE_SCOPE_REPO
     return "", None
+
+
+# Issue #6499：派发侧 scope 不匹配一次性告警的进程内去重状态。
+# 带 TTL + 容量上限回收，避免模块级 set 无界增长；多进程 worker 各自独立，
+# 每个进程对同一场景告警至多一次（跨进程唯一性需平台级共享存储，不在本单范围）。
+_SKILL_SCOPE_MISMATCH_ALERTED: dict[str, float] = {}
+_SKILL_SCOPE_MISMATCH_ALERT_TTL = 3600
+_SKILL_SCOPE_MISMATCH_ALERT_MAX_KEYS = 512
+_SKILL_SCOPE_MISMATCH_ALERT_LOCK = threading.Lock()
+
+
+def _prune_skill_scope_mismatch_alerted(now: float) -> None:
+    """回收过期/超量的告警去重键（调用方必须持有 _SKILL_SCOPE_MISMATCH_ALERT_LOCK）。"""
+    stale = [k for k, ts in _SKILL_SCOPE_MISMATCH_ALERTED.items()
+             if now - float(ts or 0) > _SKILL_SCOPE_MISMATCH_ALERT_TTL]
+    for k in stale:
+        _SKILL_SCOPE_MISMATCH_ALERTED.pop(k, None)
+    if len(_SKILL_SCOPE_MISMATCH_ALERTED) <= _SKILL_SCOPE_MISMATCH_ALERT_MAX_KEYS:
+        return
+    overflow = sorted(_SKILL_SCOPE_MISMATCH_ALERTED.items(), key=lambda kv: float(kv[1] or 0))
+    for k, _ts in overflow[:len(overflow) // 2]:
+        _SKILL_SCOPE_MISMATCH_ALERTED.pop(k, None)
+
+
+def _alert_skill_scope_mismatch_once(repo_key: str, skill_name: str,
+                                     scene_id: str, agent_type: str,
+                                     result: dict) -> bool:
+    """派发侧 scope 不匹配一次性告警（Issue #6499）。
+
+    进程内按 ``repo/skill/scene/node`` 去重（TTL + 容量回收），重复派发直接放行，
+    避免同一场景反复失败刷屏。返回是否首次告警。
+    """
+    key = "|".join((repo_key or "", skill_name or "",
+                    scene_id or "", agent_type or ""))
+    now = time.time()
+    with _SKILL_SCOPE_MISMATCH_ALERT_LOCK:
+        _prune_skill_scope_mismatch_alerted(now)
+        if key in _SKILL_SCOPE_MISMATCH_ALERTED:
+            return False
+        _SKILL_SCOPE_MISMATCH_ALERTED[key] = now
+    log.warning(
+        f"Pipeline: skill scope mismatch degraded to warn (Issue #6499), "
+        f"skill={skill_name}, repo={repo_key}, scene={scene_id or '-'}, "
+        f"agent={agent_type or '-'}, actual={result.get('actual_scope') or '-'}, "
+        f"reason={str(result.get('reason') or '')[:200]}")
+    return True
 
 
 def _evaluate_skill_scope(skill_name: str, repo_key: str, skill_id: int = 0,

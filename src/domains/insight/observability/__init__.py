@@ -134,6 +134,10 @@ from src.kernel.issue_create_metrics import install as _install_issue_create_met
 # outcome=promoted|probe_failed）——「状态变更型投递被提级为创建」与
 # 「卡片探针失败导致提级不生效」此前都只能 grep 日志，这里变成可巡检的计数器。
 from src.kernel.issue_entry_metrics import install as _install_issue_entry_metrics
+# Issue #6536：业务 API 注入守护探测指标（grape_business_api_probe_total{outcome,source} /
+# grape_business_api_guard_fallback_total{reason}），让守护是否命中成功路径可巡检。
+# 收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.business_api_probe_metrics import install as _install_business_api_probe_metrics
 # Issue #4447：云沙箱状态上报失败指标（grape_sandbox_status_report_failed_total{status}）。
 # 此前 sandbox-status 422 只被吞成 WARNING，一个窗口无人发现；收集器定义在 kernel，
 # 这里注册进本模块 registry。
@@ -191,6 +195,7 @@ _install_create_task_metrics(registry)
 _install_session_scope_metrics(registry)
 _install_issue_create_metrics(registry)
 _install_issue_entry_metrics(registry)
+_install_business_api_probe_metrics(registry)
 _install_sandbox_status_metrics(registry)
 _install_issue_card_metrics(registry)
 # 交接校验（handoff guard）：自报完成的判定结果 + 巡检告警投递结果——

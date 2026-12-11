@@ -35,7 +35,8 @@ from src.kernel.time_utils import normalize_event_time
 
 from src.kernel.issue_ident import (SYNTHETIC_CARD_STAGE, card_stage_for_new_issue,
                                   is_actionable_issue_number, is_synthetic_card_ident,
-                                  native_issue_number, synthetic_card_kind)
+                                  native_issue_number, synthetic_card_kind,
+                                  synthetic_card_ref)
 
 from src.kernel.config import log, WORKSPACE_DIR
 
@@ -6878,7 +6879,7 @@ _ATTACH_DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", "
 
 _ATTACH_CODE_EXTS = {".py", ".js", ".ts", ".java", ".go", ".rs", ".c", ".cpp", ".h", ".sh", ".sql", ".tf", ".dockerfile"}
 
-_ATTACH_ARCHIVE_EXTS = {".zip", ".tar", ".gz", ".tgz", ".bz2", ".7z"}
+_ATTACH_ARCHIVE_EXTS = {".zip", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".7z"}
 
 _ATTACH_ALL_EXTS = _ATTACH_IMAGE_EXTS | _ATTACH_DOC_EXTS | _ATTACH_CODE_EXTS | _ATTACH_ARCHIVE_EXTS
 
@@ -7969,10 +7970,27 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         # 数字→int，非数字 ident→原样 str（仓库既有一等数据形态，见 db_setup 的
         # 「非数字 ident 按 text 原样存储」与 event_pipeline 的写入口径）。
         _issue_number = _native_issue_number(r[3])
+        _status_text = issue_status_text(r[7])
+        # Issue #6514：列表/我的需求出口的 number 与 state 恒非 null。
+        # 合成卡没有平台编号，以持久化卡片主键派生稳定引用；真实卡用平台原生编号。
+        # state 为卡片生命周期态（open/closed），与 provider 原生态 issue_vcs_state 分离。
+        if _is_synthetic:
+            _card_number = synthetic_card_ref(r[3], r[0])
+            _card_state = "synthetic"
+        else:
+            _card_number = _issue_number
+            _card_state = ("closed" if _status_text in _ISSUE_TERMINAL_STATUSES
+                           else "open")
+        # incomplete：编号不可用于真实的查重/关联（合成卡、非原生 ident）时显式标注，
+        # 供 CLI 输出告警而非静默误用。
+        _card_incomplete = bool(_is_synthetic) or not is_actionable_issue_number(r[3])
         item = {
             "id": r[0], "assignee": r[1], "repo_key": r[2], "issue_number": _issue_number,
+            "number": _card_number,
+            "state": _card_state,
+            "incomplete": _card_incomplete,
             "title": r[4] or "", "task_description": r[5] or "",
-            "conversation_id": r[6] or "", "status": issue_status_text(r[7]),
+            "conversation_id": r[6] or "", "status": _status_text,
             "completed_reason": r[8] or "", "created_at": normalize_event_time(r[9]), "completed_at": normalize_event_time(r[10]),
             "is_subtask_mode": r[11] or 0,
             "parent_issue_number": r[12] or 0,

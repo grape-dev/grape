@@ -465,7 +465,8 @@
 // platformIcon SVG generator kept identical (brand color inline). selectRepo stays a window global
 // (app.js/scene-market/templates cross-call). Templates tab renders the TemplatesView child.
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import TemplatesView from './TemplatesView.vue'
 
 const G = globalThis
@@ -482,6 +483,7 @@ const emit = defineEmits(['create'])
 
 const activeTab = ref('projects')
 const repos = ref([])
+const favoriteOrder = ref({})
 const projectsLoaded = ref(false)
 const projectsError = ref('')
 const projectsHint = ref('')
@@ -676,24 +678,7 @@ const allRepos = computed(() => {
       return rk.indexOf(platformFilter.value + ':') === 0 // D102-F: 前缀精确匹配（原「非 github 即 gitcode」把 gitee 错归 gitcode 桶）
     })
   }
-  return list.sort((a, b) => {
-    // Issue #4962：关注优先；关注组内按关注时间倒序（最近关注在前）
-    if (!!a.is_favorite !== !!b.is_favorite) return a.is_favorite ? -1 : 1
-    if (a.is_favorite && b.is_favorite) {
-      const fa = a.favorite_at || ''
-      const fb = b.favorite_at || ''
-      if (fa !== fb) return fa < fb ? 1 : -1
-    }
-    const pa = a.is_hosted ? 2 : a.is_joined ? 1 : 0
-    const pb = b.is_hosted ? 2 : b.is_joined ? 1 : 0
-    if (pa !== pb) return pb - pa
-    const ca = a.created_at || ''
-    const cb = b.created_at || ''
-    if (ca && cb && ca !== cb) return ca < cb ? 1 : -1
-    if (ca && !cb) return -1
-    if (!ca && cb) return 1
-    return (a.full_name || '').localeCompare(b.full_name || '')
-  })
+  return list.sort((a, b) => compareReposForDisplay(a, b, favoriteOrder.value, repoIdentity))
 })
 const filteredRepos = computed(() => {
   const q = searchQuery.value.toLowerCase().trim()
@@ -889,6 +874,14 @@ function repoIdentity(r) {
   const _fn = r.full_name || ((r.owner || '') + '/' + (r.name || ''))
   return (_p ? _p + ':' : '') + _fn
 }
+// Issue #6477：关注优先次序只在列表数据载入时固化；点击星标不得即时重排。
+watch(
+  repos,
+  (list) => {
+    favoriteOrder.value = captureFavoriteOrder(list, repoIdentity)
+  },
+  { immediate: true }
+)
 function toggleFavorite(r, event) {
   if (event) event.stopPropagation()
   const rk = repoIdentity(r)

@@ -1685,6 +1685,14 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             cwd=cwd, env=_proc_env, bufsize=0, **_popen_kwargs
         )
         _track_proc(proc, backend=backend.name, cwd=cwd)
+        # Issue #6472：登记引擎进程组为工作区存活引用。任务派生的后台子进程（长门禁等）
+        # 未退出时，即使任务先到终态，工作区也不被回收，避免门禁中途 `cd` 失败。
+        try:
+            from src.domains.runtime.engine import repogit as _rg_surv
+            if hasattr(os, "getpgid"):
+                _rg_surv.register_workspace_child_pgid(cwd, os.getpgid(proc.pid))
+        except Exception as _cs_e:
+            log.debug(f"{label}workspace child survival register skipped: {_cs_e}")
         # issue #351: prompt 经 stdin 传输（不进 argv，规避 cmd 壳多行截断）
         _stdin = getattr(proc, "stdin", None)
         if backend.prompt_via_stdin and _stdin is not None:

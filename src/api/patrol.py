@@ -2007,6 +2007,64 @@ _scan_gate_lock = threading.Lock()
 
 _scan_gate_busy = False
 
+def filter_delivered_findings(findings: list, baseline_branch: str = "",
+                              cache: dict | None = None) -> list:
+    """剔除「已交付」Issue 的停滞/断链 finding。
+
+    已合入且 merge commit 在基线祖先链的 Issue 不再进入停滞判定与补派。查询按
+    ``(repo_key, issue_id)`` 单次缓存，同一 Issue 多个 finding 不重复查询；PR 列表
+    按 ``repo_key`` 单次拉取，跨 Issue 复用，避免状态枚举带来 N+1。无法判定 /
+    查询失败按未交付保留，照常补。
+    """
+    from src.domains.runtime.issue_closed_autoclose import (
+        classify_issue_delivery,
+        resolve_delivery_baseline_branch,
+        DELIVERY_STATUS_DELIVERED,
+        DELIVERY_STATUS_UNKNOWN,
+    )
+
+    if not findings:
+        return findings
+    cache = cache if cache is not None else {}
+    prs_by_repo: dict = {}
+
+    def _prs(repo_key: str):
+        if repo_key not in prs_by_repo:
+            try:
+                from src.domains.runtime.issues_center import _pr_vcs_client
+                client = _pr_vcs_client(repo_key)
+                prs_by_repo[repo_key] = client.list_prs(state="all") if client else None
+            except Exception as e:  # noqa: BLE001 - 查询失败不据此判未交付
+                log.warning(f"[patrol] delivery pr query failed {repo_key}: {e}")
+                prs_by_repo[repo_key] = None
+        return prs_by_repo[repo_key]
+
+    kept = []
+    for f in findings:
+        repo_key = f.get("repo_key") or ""
+        issue_id = f.get("issue_id") or ""
+        baseline = resolve_delivery_baseline_branch(
+            repo_key, issue_id, explicit=baseline_branch)
+        if not baseline:
+            kept.append(f)
+            continue
+        key = (repo_key, str(issue_id).strip())
+        if key not in cache:
+            try:
+                cache[key] = classify_issue_delivery(
+                    repo_key, issue_id, baseline, prs=_prs(repo_key)).get("status")
+            except Exception as e:  # noqa: BLE001 - 查询失败不据此判未交付
+                log.warning(f"[patrol] delivery classify failed "
+                            f"{repo_key}/{issue_id}: {e}")
+                cache[key] = DELIVERY_STATUS_UNKNOWN
+        if cache[key] == DELIVERY_STATUS_DELIVERED:
+            log.info(f"[patrol] skip stalled finding: delivered "
+                     f"repo={repo_key} issue={issue_id}")
+            continue
+        kept.append(f)
+    return kept
+
+
 def run_patrol_once(mode: str = "") -> dict:
     """单轮巡检（Phase 1 只读）。mode 覆盖全局 LOOKBACK 档（audit=全历史）。
 
@@ -2083,6 +2141,12 @@ def _run_patrol_once_inner(mode: str) -> dict:
     # 交接缺失（弱信号）：完成后再无任何事件=彻底停摆；与断链检测同 kind 共用去重。
     no_handoff = _timed("no_handoff", lambda: detect_no_handoff_tasks(
         cutoff, known, timings=phase_timings, known_episodes=known_episodes))
+    # Issue #6483：已合入基线的 Issue 不再产生停滞/断链 finding，避免重复补派唤醒。
+    _delivery_cache: dict = {}
+    broken = filter_delivered_findings(broken, cache=_delivery_cache)
+    no_handoff = filter_delivered_findings(no_handoff, cache=_delivery_cache)
+    zombies = filter_delivered_findings(zombies, cache=_delivery_cache)
+    dispatch_stalled = filter_delivered_findings(dispatch_stalled, cache=_delivery_cache)
     stalled = derive_stalled_issues(broken) + dispatch_stalled
     inserted = _timed("insert", insert_findings_batch, broken + no_handoff + zombies + stalled)   # S48/R20-A：批量攒批+单块单 commit
     purged = _timed("purge", cleanup_terminal_findings)   # R11/D21：终态行 TTL 随轮执行（0=关闭）
