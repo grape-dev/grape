@@ -386,4 +386,8 @@ def test_dashboard_view_renders_dispatch_blocked_marker():
            / "src/api/frontend/app/src/views/DashboardView.vue")
     text = vue.read_text(encoding="utf-8")
     assert "engineDispatchBlocked" in text
-    assert "engine_dispatch_blocked" in text
+    # #6501 superseded the single "engine_dispatch_blocked" label with the
+    # dispatchBlockLabel() family (engine_blocked_* locale keys); assert the
+    # current consumption instead of the retired literal.
+    assert "dispatchBlockLabel" in text
+    assert "engine_blocked_anomaly" in text
