@@ -40,6 +40,7 @@ from src.api.session_repo_scope import (
     CAP_PULLS_UNLINK,
     CAP_PULLS_UPDATE,
     CAP_PULLS_WRITE,
+    CAP_READ,
     check_session_capability,
     check_session_repo_scope,
 )
@@ -5102,6 +5103,8 @@ def _refresh_mergeable_after_head_sync(owner: str, repo: str, number, token: str
 def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_current_user_or_api_key),
                  p: str = Depends(_provider)):
     _token = _repo_token(owner, repo, user, p)
+    # POST 但只读上游（重读 PR 详情 + 本地 head 同步）：关联仓按 read 放行，其余写面不放开。
+    _capability_guard(owner, repo, user, p, CAP_READ)
     _detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
     if not isinstance(_detail, dict):
         return _detail
@@ -7095,6 +7098,8 @@ def collect_review_materials_endpoint(owner: str, repo: str, body: ReviewMateria
     from src.kernel.repo_key import to_repo_key
 
     token = _repo_token(owner, repo, user, p)
+    # 聚合只读材料（Issue/PR/评论/事件），无上游写：关联仓按 read 放行。
+    _capability_guard(owner, repo, user, p, CAP_READ)
     repo_key = to_repo_key(f"{owner}/{repo}", p)
     issue_number = int(body.issue_number)
     pr_number = int(body.pr_number) if body.pr_number is not None else None
