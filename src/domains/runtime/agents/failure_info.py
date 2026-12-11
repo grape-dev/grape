@@ -732,7 +732,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         try:
             info["task_complete_calls"] = int(task_complete_calls)
         except (TypeError, ValueError):
-            pass
+            import logging
+            logging.getLogger("devops-bot").warning(
+                "failure_info: invalid task_complete_calls %r, skipping", task_complete_calls)
     _last_msg = _clip(last_agent_message, MAX_MESSAGE)
     if _last_msg:
         info["last_agent_message"] = _last_msg
@@ -881,7 +883,10 @@ def parse_failure_info(raw) -> dict:
         try:
             out["task_complete_calls"] = int(data.get("task_complete_calls"))
         except (TypeError, ValueError):
-            pass
+            import logging
+            logging.getLogger("devops-bot").warning(
+                "failure_info: invalid task_complete_calls in stored data %r, skipping",
+                data.get("task_complete_calls"))
     if data.get("last_agent_message"):
         out["last_agent_message"] = _clip(data.get("last_agent_message"), MAX_MESSAGE)
     if data.get("upstream_message"):

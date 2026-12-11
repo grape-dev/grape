@@ -1296,7 +1296,7 @@ def _write_workspace_children(issue_dir: str, pgids: dict) -> bool:
         try:
             os.remove(tmp)
         except Exception:
-            pass
+            log.debug(f"workspace children write: temp file cleanup failed {tmp}")
         return False
 
 

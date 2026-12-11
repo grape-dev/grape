@@ -2807,14 +2807,16 @@ def copy_skill_to_repo(skill_id: int, body: CopySkillToRepoRequest,
     except Exception as e:  # noqa: BLE001 - 写入失败回滚新对象
         try:
             storage.delete_object(dst_key)
-        except Exception:  # noqa: BLE001, S110 - 回滚失败不掩盖原始错误
-            pass
+        except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始错误
+            from src.kernel.config import log as _log
+            _log.warning(f"skill copy-to-repo: rollback delete_object failed for {dst_key}: {e}")
         raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能归属写入失败: {e}"})
     if not new_id:
         try:
             storage.delete_object(dst_key)
-        except Exception:  # noqa: BLE001, S110 - 回滚失败不掩盖原始错误
-            pass
+        except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始错误
+            from src.kernel.config import log as _log
+            _log.warning(f"skill copy-to-repo: rollback delete_object failed for {dst_key} (conflict)")
         raise HTTPException(status_code=409, detail={
             "code": 409, "message": f"技能 {skill_name} 记录写入失败（同名冲突）"})
 
