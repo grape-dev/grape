@@ -790,7 +790,9 @@
       <!-- host banner -->
       <div v-if="hostBanner" :class="['dbv-hostbanner', { error: hostBanner.error }]">
         ⚠️ {{ hostBanner.text }}
-        <button @click="repairHost()">{{ hostBanner.btn }}</button>
+        <button @click="hostBanner.action === 'rebind' ? rebindCredential() : repairHost()">
+          {{ hostBanner.btn }}
+        </button>
       </div>
       <!-- Hero -->
       <div class="ap-hero">
@@ -3423,6 +3425,25 @@ const hostBanner = computed(() => {
   // 中文原文，英文界面会中西混排；原因文案由 dv2.host_webhook_mismatch 承担。
   if (hs === 'webhook_mismatch')
     return { error: true, text: t('dv2.host_webhook_mismatch'), btn: t('dv2.host_recheck') }
+  // Issue #6677：上游 401/403 的凭据结论只能靠重新绑定修复——「重检修复」不做上游校验，
+  // 按钮必须触达补绑（与列表页同一入口）。凭据投影优先于 host_status：托管拓扑诊断
+  // （webhook/bot）不会因为凭据失效而被改写，只看 host_status 会把失效藏起来。
+  // 原因文案不用 host_error：后端 detail 是中文原文，英文界面会中西混排。
+  const ph = d.push_credential_health || ''
+  if (ph === 'expired' || hs === 'credential_expired')
+    return {
+      error: true,
+      text: t('dv2.host_credential_expired'),
+      btn: t('dv2.host_rebind'),
+      action: 'rebind',
+    }
+  if (ph === 'denied' || hs === 'credential_denied')
+    return {
+      error: true,
+      text: t('dv2.host_credential_denied'),
+      btn: t('dv2.host_rebind'),
+      action: 'rebind',
+    }
   return { error: false, text: t('dv2.host_flow_incomplete') + err + stage, btn: t('dv2.host_recheck') }
 })
 function repairHost() {
@@ -3459,6 +3480,32 @@ function repairHost() {
     .catch(function (e) {
       app().showToast(t('dv2.host_fix_req_failed') + (e.detail?.message || e.message || t('dv2.unknown')))
     })
+}
+
+// Issue #6677：凭据失效/无权限的修复入口是「补绑」，不是 repair-host（后者只重查
+// webhook/bot）。补绑表单只在项目列表里有一份——这里置深链标记后切过去，由列表
+// 装载完成后按 repo_key 打开，避免第二份 token 表单与两套校验口径。
+function rebindCredential() {
+  let rk = ''
+  try {
+    rk = (currentRepo() || {}).repoKey || ''
+  } catch (e) {
+    /* ignore */
+  }
+  try {
+    G.window._reposOpenBind = rk
+  } catch (e) {
+    /* ignore */
+  }
+  try {
+    if (G && G.app && typeof G.app.nav === 'function') {
+      G.app.nav('repos')
+      return
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  window.location.hash = '#repos'
 }
 
 // ═══ 主入口：renderDashboard(data) ═══

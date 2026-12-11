@@ -867,6 +867,7 @@ function loadProjects(opts) {
   G.API.get('/repos/member')
     .then((d) => {
       repos.value = d.repos || []
+      _openPendingBind()
       // 后端在"凭据坏了/过期/只读到缓存"时会带 hint + _credential_broken——
       // 以前这里整块丢掉，用户只看到空列表或旧数据，没有任何解释（2026-11-18）。
       projectsHint.value = d.hint || ''
@@ -1164,6 +1165,24 @@ function openBindModal(r, event) {
 function closeBindModal() {
   bindModal.open = false
   bindModal.submitting = false
+}
+// Issue #6677：详情页「重新绑定」切到本页时置 _reposOpenBind（repo_key）。行数据到齐
+// 才拿得到 owner/name/健康口径，故在此消费；标记即刻清空，刷新列表不重复弹窗。
+function _openPendingBind() {
+  let rk = ''
+  try {
+    rk = String(G.window._reposOpenBind || '')
+  } catch (e) {
+    return
+  }
+  if (!rk) return
+  try {
+    G.window._reposOpenBind = ''
+  } catch (e) {
+    /* ignore */
+  }
+  const row = (repos.value || []).find((r) => r.repo_key === rk)
+  if (row) openBindModal(row)
 }
 // Issue #6677：补绑弹窗文案按「已失效（上游拒绝）」与「预计到期（登记日期）」区分，
 // 不把两个来源混成同一句话。
