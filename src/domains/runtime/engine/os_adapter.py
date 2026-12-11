@@ -20,6 +20,11 @@ def home_dir() -> str:
     return os.path.expanduser("~")
 
 
+def install_dir() -> str:
+    """安装根的公开入口：agent/cloud 状态路径等消费方一律经此取值。"""
+    return _resolve_install_dir()
+
+
 def _resolve_install_dir() -> str:
     """本进程所在 worker 安装目录：RUNTIME_INSTALL_DIR > 模块路径回推。"""
     explicit = (os.environ.get("RUNTIME_INSTALL_DIR") or "").strip()

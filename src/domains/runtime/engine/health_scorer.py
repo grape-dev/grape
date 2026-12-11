@@ -764,40 +764,42 @@ def _is_sandbox_runtime(runtime_id: int) -> bool:
     return bool(info.get("provider_id") or info.get("platform") or info.get("template_id"))
 
 
-def _maybe_auto_reset_sandbox(runtime_id: int, stats: dict, heartbeat_alive: bool,
-                              score: int, blocked: bool, probe_streak: int,
-                              reason: str) -> str:
-    """Issue #4848：沙箱引擎自动复位；返回写入的 health_reset_at，未触发返回空串。
+def _sandbox_auto_reset_gate(runtime_id: int, stats: dict, heartbeat_alive: bool,
+                             blocked: bool) -> bool:
+    """复位的纯判据（零写入）：心跳在线 ∧ 会被拒派 ∧ 沙箱类 ∧ 近 N 分钟无自因失败。
 
-    触发条件（缺一不可，防掩盖真实故障）：
-    1. 心跳在线；
-    2. 当前确会被拒派（与 is_healthy/_derive_health_flag 同源判定，调用方传入）；
-    3. 引擎是沙箱类（cloud/sandbox）；
-    4. 近 N 分钟无自因失败（平台侧拒绝行 category=sandbox_resource 不计）；
-    5. 距上次复位已超过 N 分钟（避免每轮刷新重复写）。
-
-    probe 证据（probe_ok_streak）不作为门槛：它若新鲜，连败已按 0 计、分数下限 50，
-    is_healthy 必然为真——再要求它作门槛会让本通道永远不可达。它只作为审计线索。
-    判定顺序按成本从低到高：健康检查零 DB 查询，只有确实会被拒派的引擎才继续
-    做类型/复位窗口查询（QA R4）。
-
-    复位只写赦免点（health_reset_at），同时落引擎生命周期审计行并自增指标
-    （QA A13/C3）；读判据与写动作在同一临界区内完成，避免 check-then-act
-    竞态重复复位（QA R5）。调用方随后按新窗口重读统计，分数当轮回升。
+    自因失败新鲜度读 ``stats["last_self_failure_at"]``（平台侧拒绝行
+    category=sandbox_resource 不计入该字段）。上一复位窗口检查属写入侧
+    check-then-act，不在此判。
     """
     if not heartbeat_alive or not blocked:
-        return ""
+        return False
     if not _sandbox_auto_reset_enabled():
-        return ""
+        return False
     if not _is_sandbox_runtime(runtime_id):
-        return ""
+        return False
     quiet = _sandbox_auto_reset_quiet_seconds()
     now = time.time()
     from src.domains.runtime.engine.health import parse_dt
     _last_self_raw = stats.get("last_self_failure_at") or ""
     _last_self = parse_dt(_last_self_raw) if _last_self_raw else None
     if _last_self is not None and (now - _last_self) < quiet:
-        return ""
+        return False
+    return True
+
+
+def _write_auto_reset(runtime_id: int, stats: dict, score: int,
+                      probe_streak: int, reason: str) -> str:
+    """复位的写入侧：分布式锁内 check-then-act 写赦免点 + 审计行 + 指标。
+
+    距上次复位的窗口检查在锁内重复执行（多副本下进程内锁不够，必须以
+    ``lock_owner`` 串行，否则 N 个副本同时通过检查写 N 次）。审计失败
+    fail-open，写入失败回滚并返回空串。
+    """
+    quiet = _sandbox_auto_reset_quiet_seconds()
+    now = time.time()
+    from src.domains.runtime.engine.health import parse_dt
+    _last_self_raw = stats.get("last_self_failure_at") or ""
     reset_at = _utcnow().isoformat()
     prev = ""
     name = ""
@@ -855,6 +857,22 @@ def _maybe_auto_reset_sandbox(runtime_id: int, stats: dict, heartbeat_alive: boo
              f"reason={reason or 'unknown'}, quiet={int(quiet)}s, "
              f"probe_ok_streak={int(probe_streak)}, last_self_failure_at={_last_self_raw or '-'})")
     return reset_at
+
+
+def _maybe_auto_reset_sandbox(runtime_id: int, stats: dict, heartbeat_alive: bool,
+                              score: int, blocked: bool, probe_streak: int,
+                              reason: str) -> str:
+    """Issue #4848 复位入口：``_sandbox_auto_reset_gate`` 判据通过才进
+    ``_write_auto_reset``（写入侧锁内再做复位窗口 check-then-act）。
+
+    probe 证据（probe_ok_streak）不作为门槛：它若新鲜，连败已按 0 计、分数下限 50，
+    is_healthy 必然为真——再要求它作门槛会让本通道永远不可达。它只作为审计线索。
+    判定顺序按成本从低到高：健康检查零 DB 查询，只有确实会被拒派的引擎才继续
+    做类型/复位窗口查询（QA R4）。
+    """
+    if not _sandbox_auto_reset_gate(runtime_id, stats, heartbeat_alive, blocked):
+        return ""
+    return _write_auto_reset(runtime_id, stats, score, probe_streak, reason)
 
 
 def _compute_and_persist(runtime_id: int) -> dict:

@@ -76,7 +76,7 @@ class TestProviderCheck:
         """``all candidate models failed: <model>: empty response`` 是普通业务失败。"""
         assert not classify_provider_response(PROVIDER_DISCUSSION_TEXT)["kind"]
         assert not bf.provider_empty_response_text(
-            [PROVIDER_DISCUSSION_TEXT], "assistant output")
+            [PROVIDER_DISCUSSION_TEXT])
 
 
 class TestFinishReason:
@@ -546,25 +546,25 @@ class TestCompleteBranchRecovery:
     def test_evidence_extracted_from_structured_frame(self):
         frames = [{"message": EMPTY_TEXT,
                    "error_kind": "provider_empty_response", "retriable": True}]
-        text = bf.provider_empty_response_text(frames, "assistant progress narrative")
+        text = bf.provider_empty_response_text(frames)
         assert is_empty_provider_response(text)
 
     def test_structured_kind_without_fingerprint_still_detected(self):
         """帧仅带分类码、message 无指纹时补标准指纹，分类器仍可命中。"""
         frames = [{"message": "AtomCode turn failed: ProviderError (exit=1)",
                    "error_kind": "provider_empty_response"}]
-        text = bf.provider_empty_response_text(frames, "assistant text")
+        text = bf.provider_empty_response_text(frames)
         assert is_empty_provider_response(text)
 
     def test_normal_completion_has_no_evidence(self):
         frames = [{"message": "done normally"}]
-        assert bf.provider_empty_response_text(frames, "all work complete") == ""
+        assert bf.provider_empty_response_text(frames) == ""
 
     def test_complete_branch_requeues_with_text(self, failover_spy):
         calls = failover_spy(("running", 0))
         frames = [{"message": EMPTY_TEXT, "error_kind": "provider_empty_response"}]
         out = bf.recover_provider_empty_on_complete(
-            "t-6445", {"runtime_id": 7}, 1, frames, "assistant text before empty turn")
+            "t-6445", {"runtime_id": 7}, 1, frames)
         assert out == "requeued"
         assert calls["requeue"] == ["t-6445"]
         assert calls["append"][-1]["error_code"] == "PROVIDER_EMPTY_RESPONSE_REQUEUE"
@@ -574,7 +574,7 @@ class TestCompleteBranchRecovery:
         calls = failover_spy(("running", 2))
         frames = [{"message": EMPTY_TEXT, "error_kind": "provider_empty_response"}]
         out = bf.recover_provider_empty_on_complete(
-            "t-6445", {"runtime_id": 7}, 1, frames, "assistant text")
+            "t-6445", {"runtime_id": 7}, 1, frames)
         assert out == "exhausted"
         assert calls["requeue"] == []
 
@@ -587,14 +587,14 @@ class TestCompleteBranchRecovery:
             {"message": EMPTY_TEXT, "error_kind": "provider_empty_response"},
         ]
         out = bf.recover_provider_empty_on_complete(
-            "t-6445", {"runtime_id": 7}, 1, frames, "assistant text")
+            "t-6445", {"runtime_id": 7}, 1, frames)
         assert out == "requeued"
         assert calls["requeue"] == ["t-6445"]
 
     def test_complete_branch_without_empty_evidence_is_noop(self, failover_spy):
         calls = failover_spy(("running", 0))
         out = bf.recover_provider_empty_on_complete(
-            "t-6445", {"runtime_id": 7}, 1, [], "normal assistant output")
+            "t-6445", {"runtime_id": 7}, 1, [])
         assert out == "not_backend"
         assert calls["requeue"] == []
 

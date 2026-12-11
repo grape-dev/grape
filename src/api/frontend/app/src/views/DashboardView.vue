@@ -3185,12 +3185,6 @@ function classifyEngineHealth(h) {
     cls: unreachable ? 'red' : blocked || lowScore ? 'yellow' : 'green',
   }
 }
-// Issue #4848：卡片双维度——「健康分」与「是否被拒派」分开表达。后端 engine-status
-// 已给 dispatch_blocked（取反派发判定 dispatch_eligible），此处置于可达引擎上，
-// 避免 online + 低分被误读为「健康、只是没排到」。
-function engineDispatchBlocked(h) {
-  return !!(h && h.reachability === 'reachable' && h.dispatch_blocked === true)
-}
 const engineHealthMap = computed(function () {
   const m = {}
   const d = sceneEngineHealth.value.data
@@ -3226,7 +3220,6 @@ function engineHealthChipHtml(node) {
   if (!entries.length) return ''
   const chips = entries.map(function (e) {
     const c = classifyEngineHealth(e)
-    const _score = e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : ''
     const label = c.unreachable
       ? t('engine_unreachable')
       : c.blocked

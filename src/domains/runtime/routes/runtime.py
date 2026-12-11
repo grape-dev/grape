@@ -1946,44 +1946,55 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
 
     只读增补 ``dispatch_blocked`` / ``dispatch_block_reason`` /
     ``dispatch_block_detail``；读取异常不阻断健康概览，按未阻断降级。
-    该端点是前端轮询入口，逐引擎判定含 2~3 次只读查询，按
+    该端点是前端轮询入口，判定按批取数（一次引擎行 + 一次分组在跑计数 +
+    一次 provider 容量快照——``dispatch_glue`` 注入），再按
     ``MACHINE_HEALTH_DISPATCH_CACHE_TTL``（秒，默认 5，0 关闭）缓存，
     避免每次轮询都放大成全引擎查询。
     """
     import time as _time
     try:
-        from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
+        from src.domains.runtime.engine.dispatch_decision import (
+            evaluate_engine_dispatch_batch)
+        from src.domains.runtime.routes.dispatch_glue import (
+            machine_health_capacity_reader)
     except Exception as _ie:  # noqa: BLE001
         log.warning(f"machine-health: dispatch decision import failed: {_ie}")
         return
     _now = _time.monotonic()
+    _pending: list[tuple[dict, int]] = []
     for s in rows or []:
         rid = s.get("runtime_id")
         if not rid:
             continue
         _rid = int(rid)
-        _payload = None
         if _DISPATCH_BLOCK_CACHE_TTL > 0:
             with _DISPATCH_BLOCK_CACHE_LOCK:
                 _hit = _DISPATCH_BLOCK_CACHE.get(_rid)
             if _hit and (_now - _hit[0]) < _DISPATCH_BLOCK_CACHE_TTL:
-                _payload = _hit[1]
-        if _payload is None:
-            try:
-                _dec = evaluate_engine_dispatch(_rid, allow_compute=False)
-            except Exception as _e:  # noqa: BLE001
-                log.warning(f"machine-health: dispatch decision failed runtime={rid}: {_e}")
+                s.update(_hit[1])
                 continue
-            _payload = {
-                "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
-                "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
-                "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
-            }
-            if _DISPATCH_BLOCK_CACHE_TTL > 0:
-                with _DISPATCH_BLOCK_CACHE_LOCK:
-                    if len(_DISPATCH_BLOCK_CACHE) >= _DISPATCH_BLOCK_CACHE_MAX:
-                        _DISPATCH_BLOCK_CACHE.clear()
-                    _DISPATCH_BLOCK_CACHE[_rid] = (_now, _payload)
+        _pending.append((s, _rid))
+    if not _pending:
+        return
+    try:
+        _decs = evaluate_engine_dispatch_batch(
+            [_rid for _, _rid in _pending], allow_compute=False,
+            provider_capacity_reader=machine_health_capacity_reader)
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"machine-health: dispatch decision batch failed: {_e}")
+        return
+    for s, _rid in _pending:
+        _dec = _decs.get(_rid) or {}
+        _payload = {
+            "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
+            "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
+            "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+        }
+        if _DISPATCH_BLOCK_CACHE_TTL > 0:
+            with _DISPATCH_BLOCK_CACHE_LOCK:
+                if len(_DISPATCH_BLOCK_CACHE) >= _DISPATCH_BLOCK_CACHE_MAX:
+                    _DISPATCH_BLOCK_CACHE.clear()
+                _DISPATCH_BLOCK_CACHE[_rid] = (_now, _payload)
         s.update(_payload)
 
 

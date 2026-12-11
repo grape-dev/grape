@@ -153,17 +153,26 @@ def test_engine_saturated_blocked_with_concurrency_numbers(engines):
     assert detail["max_concurrent"] == 1
 
 
+def _cap_reader(specs):
+    """F1 整改后的容量供给源：API 进程侧注入（engine 模块零 mgmt 读）。"""
+    from src.domains.runtime.routes.dispatch_glue import machine_health_capacity_reader
+    return machine_health_capacity_reader(specs)
+
+
 def test_provider_at_capacity_blocked_with_numbers(engines, monkeypatch):
-    from src.domains.runtime.engine import sandbox_capacity
+    from src.domains.runtime import public as runtime_public
     from src.domains.mgmt import public as mgmt_public
     from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
 
     monkeypatch.setattr(
-        sandbox_capacity, "claim_capacity_block",
-        lambda *a, **k: (True, "provider_id=p6501 active=1/1"))
+        runtime_public, "sandbox_provider_capacity_snapshot",
+        lambda pids: [{"provider_id": "p6501", "platform": "", "max": 1,
+                       "active": 1, "ledger_active": 1, "inflight_claims": 0,
+                       "at_capacity": True}])
     monkeypatch.setattr(mgmt_public, "sandbox_provider_uid",
                         lambda provider_id: "uid-" + provider_id)
-    dec = evaluate_engine_dispatch(_rid(engines, "-capacity"))
+    dec = evaluate_engine_dispatch(_rid(engines, "-capacity"),
+                                   provider_capacity_reader=_cap_reader)
     assert dec["dispatch_blocked"] is True
     assert dec["dispatch_block_reason"] == "provider_at_capacity"
     detail = dec["dispatch_block_detail"]
@@ -171,6 +180,78 @@ def test_provider_at_capacity_blocked_with_numbers(engines, monkeypatch):
     assert "provider_id" not in detail
     assert detail["active"] == 1
     assert detail["max_sandboxes"] == 1
+
+
+def test_no_reader_means_no_provider_capacity_and_no_mgmt_read(engines, monkeypatch):
+    """F1 看护：未注入 reader 时不评估 provider 容量，也不触发任何 mgmt 读。"""
+    from src.domains.runtime import public as runtime_public
+    from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
+
+    def _boom(*a, **k):
+        raise AssertionError("engine dispatch must not read provider capacity "
+                             "without an injected reader")
+    monkeypatch.setattr(runtime_public, "sandbox_provider_capacity_snapshot", _boom)
+    dec = evaluate_engine_dispatch(_rid(engines, "-capacity"))
+    assert dec["dispatch_blocked"] is False
+
+
+def test_engine_dispatch_module_has_no_mgmt_public_reads():
+    """F1 看护：dispatch_decision 源码不得出现 mgmt public 读（worker 进程零
+    mgmt 游标；基线的 mgmt.pipeline_config 场景绑定读取不在本看护口径内）。"""
+    import inspect
+    from src.domains.runtime.engine import dispatch_decision
+    src = inspect.getsource(dispatch_decision)
+    assert "src.domains.mgmt.public" not in src
+    assert "claim_capacity" not in src
+    assert "sandbox_provider_uid" not in src
+
+
+def test_capacity_reader_batch_maps_per_rid(engines, monkeypatch):
+    from src.domains.runtime import public as runtime_public
+    from src.domains.mgmt import public as mgmt_public
+    from src.domains.runtime.routes.dispatch_glue import machine_health_capacity_reader
+
+    monkeypatch.setattr(
+        runtime_public, "sandbox_provider_capacity_snapshot",
+        lambda pids: [{"provider_id": "p6501", "platform": "", "max": 1,
+                       "active": 1, "ledger_active": 1, "inflight_claims": 0,
+                       "at_capacity": True}])
+    monkeypatch.setattr(mgmt_public, "sandbox_provider_uid",
+                        lambda provider_id: "uid-" + provider_id)
+    rid_cap = _rid(engines, "-capacity")
+    rid_idle = _rid(engines, "-idle")
+    caps = machine_health_capacity_reader([
+        (rid_cap, "cloud", '{"provider_id": "p6501"}'),
+        (rid_idle, "local", ""),
+    ])
+    assert caps[rid_cap] == {"active": 1, "max_sandboxes": 1,
+                             "provider_uid": "uid-p6501"}
+    assert caps[rid_idle] is None
+
+
+def test_batch_evaluation_matches_single_path(engines, monkeypatch):
+    """CS4-02：批量判定与单引擎路径 verdict 同构（同一 _dispatch_verdict）。"""
+    from src.domains.runtime import public as runtime_public
+    from src.domains.runtime.engine.dispatch_decision import (
+        evaluate_engine_dispatch, evaluate_engine_dispatch_batch)
+
+    monkeypatch.setattr(
+        runtime_public, "sandbox_provider_capacity_snapshot",
+        lambda pids: [{"provider_id": "p6501", "platform": "", "max": 1,
+                       "active": 1, "ledger_active": 1, "inflight_claims": 0,
+                       "at_capacity": True}])
+    _eng = engines["rows"]
+    _tag = _PREFIX + engines["tag"]
+    rids = [_eng[_tag + sfx] for sfx in
+            ("-idle", "-unverified", "-saturated", "-low", "-capacity")]
+    batch = evaluate_engine_dispatch_batch(
+        rids, allow_compute=False, provider_capacity_reader=_cap_reader)
+    assert set(batch) == set(rids)
+    for rid in rids:
+        single = evaluate_engine_dispatch(
+            rid, allow_compute=False, provider_capacity_reader=_cap_reader)
+        assert batch[rid] == single
+    assert batch[rids[-1]]["dispatch_block_reason"] == "provider_at_capacity"
 
 
 def test_low_score_uses_health_reason_and_threshold_detail(engines):

@@ -82,16 +82,12 @@ CREDENTIAL_STATE_FILENAME = "worker-credential-state.json"
 
 
 def _own_install_dir() -> str:
-    """本实例安装根（`RUNTIME_INSTALL_DIR` 显式优先，否则按模块位置回推）。
+    """本实例安装根——os_adapter.install_dir 的别名（单一实现）。
 
     一个安装目录 = 一个 worker 实例，实例级状态落在这里才不会被同机其它实例覆盖。
     """
-    _dir = (os.environ.get("RUNTIME_INSTALL_DIR") or "").strip()
-    if _dir:
-        return _dir
-    # 模块位于 <install>/src/domains/runtime/engine/，逐层回推到安装根。
-    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.dirname(os.path.abspath(__file__))))))
+    from src.domains.runtime.engine.os_adapter import install_dir
+    return install_dir()
 
 
 def _credential_state_path():

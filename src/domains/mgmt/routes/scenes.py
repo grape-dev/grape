@@ -792,7 +792,11 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     _dispatch_degraded = False
     try:
         from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
-        _dec = evaluate_engine_dispatch(rid, allow_compute=False)
+        from src.domains.runtime.routes.dispatch_glue import (
+            machine_health_capacity_reader)
+        _dec = evaluate_engine_dispatch(
+            rid, allow_compute=False,
+            provider_capacity_reader=machine_health_capacity_reader)
         entry.update({
             "dispatch_eligible": bool(_dec.get("eligible")),
             "reason_code": _dec.get("reason_code") or "",

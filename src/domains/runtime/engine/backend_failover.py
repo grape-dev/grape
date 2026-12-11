@@ -213,12 +213,12 @@ def structured_empty_kind(task_errors) -> str:
     return FINISH_PROVIDER_EMPTY_RESPONSE if FINISH_PROVIDER_EMPTY_RESPONSE in kinds else ""
 
 
-def provider_empty_response_text(task_errors, result_text: str = "") -> str:
+def provider_empty_response_text(task_errors) -> str:
     """从 complete 上报的 error 帧提取 provider 空响应的结构化证据（Issue #6445）。
 
     证据只取引擎一手信号：带 ``error_kind=provider_empty_response`` 的帧，或同时
-    带引擎 provider 错误标记与空内容指纹的帧。``result_text`` 是 agent 自述的进度
-    叙述，可能复述「empty response」等讨论文本，不参与判定。命中才返回答疑文本，
+    带引擎 provider 错误标记与空内容指纹的帧（agent 自述的进度叙述不参与判定，
+    可能复述「empty response」等讨论文本）。命中才返回答疑文本，
     否则空串——complete 分支据此决定是否接入恢复决策，正常结论不误伤。
     """
     for entry in task_errors or []:
@@ -240,7 +240,6 @@ def provider_empty_response_text(task_errors, result_text: str = "") -> str:
 
 def recover_provider_empty_on_complete(task_id: str, task: dict | None,
                                        exit_code=1, task_errors=None,
-                                       result_text: str = "",
                                        structured_kind: str = "") -> str:
     """complete 分支接入 provider 空响应恢复决策（Issue #6445）。
 
@@ -255,7 +254,7 @@ def recover_provider_empty_on_complete(task_id: str, task: dict | None,
         or structured_empty_kind(task_errors)
     if coded and coded != FINISH_PROVIDER_EMPTY_RESPONSE:
         return "not_backend"
-    text = provider_empty_response_text(task_errors, result_text)
+    text = provider_empty_response_text(task_errors)
     if not coded and not text:
         return "not_backend"
     return handle_task_failure(task_id, task, text, exit_code,

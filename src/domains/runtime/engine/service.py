@@ -8354,7 +8354,7 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         try:
             from src.domains.runtime.engine import backend_failover as _bf_pe
             _pe = _bf_pe.recover_provider_empty_on_complete(
-                task_id, task, exit_code, task_errors, result_text or "")
+                task_id, task, exit_code, task_errors)
         except Exception as _pe_err:  # noqa: BLE001 - 恢复检查故障退回既有判死链路
             log.warning(f"complete_task: provider empty recovery check failed "
                         f"for {task_id}: {_pe_err}")
@@ -8362,6 +8362,47 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             log.info(f"Task {task_id}: provider empty response on complete path → "
                      f"{_pe}, skip terminal write (exit={exit_code})")
             return
+    # MR 3545 r7（G-1 fix）：assess_result_validity 对**所有成功收尾**生效——
+    # schema 校验 + 空交付判定（zero_delivery/empty_delivery）全覆盖
+    # DELIVERY_AGENT_TYPES(coding/issue/qa/sre)，不再整段跳过判定入口。
+    # 身份复述校验（编号匹配）按交付事实跳过：非 A2A / 交付核实已通过 / 非应交付
+    # 角色时 skip_identity=True，仅 A2A 且交付未核实时执行身份匹配——平衡 #6405
+    # 需求与 #4440 / #5370 回归。
+    # 与 #6445 provider 空响应恢复块按 exit_code 互斥：该块只拦失败路径，本块只
+    # 核成功路径（exit_code==0），两者互不吞并。
+    from src.domains.runtime.engine.delivery_verify import is_a2a_entered as _rv_is_a2a
+    if (task and exit_code == 0 and not _dv_failed and not _wd_failed
+            and not _asb_reason):
+        from src.domains.runtime.engine.result_validity import (
+            assess_result_validity, is_result_invalid)
+        _rv_a2a = _rv_is_a2a(task.get("event_type"))
+        _rv_agent = (task.get("agent_type") or "")
+        # 交付核实已通过：coding 走了 delivery_verify 且 delivered=True。
+        _rv_delivery_confirmed = bool(
+            _dv_result and _dv_result.get("delivered") and not _dv_failed)
+        # 身份匹配仅 A2A + issue/sre（无独立门禁角色）+ 交付未核实时执行。
+        # coding 有 delivery verify 兜底，qa 有独立门禁，非 A2A 无交付义务 → 跳过。
+        _rv_skip_identity = (
+            not _rv_a2a
+            or _rv_delivery_confirmed
+            or _rv_agent not in ("issue", "sre"))
+        # 分支/PR 号从任务 env 快照取（event_pipeline 派发时写入 GRAPE_WORK_BRANCH /
+        # PR_NUMBER）；缺省时 assess 内部从 issue_id 伪 id 反解，保证相关性判据生效。
+        _rv_env = task.get("env_extra") if isinstance(task.get("env_extra"), dict) else {}
+        _rv_result = assess_result_validity(
+            result_text or "", issue_id=task.get("issue_id") or "",
+            pr_number=_rv_env.get("PR_NUMBER") or None,
+            branch=_rv_env.get("GRAPE_WORK_BRANCH") or "",
+            structured_output=_pre_output,
+            agent_type=_rv_agent,
+            skip_identity=_rv_skip_identity)
+        if is_result_invalid(_rv_result):
+            _rv_outcome = _rv_result.get("outcome") or ""
+            _rv_failed = True
+            exit_code = 1
+            log.warning(f"Task {task_id}: result validity rejected "
+                        f"(outcome={_rv_outcome} code={_rv_result.get('code')}), "
+                        f"overriding exit_code to 1")
     # Issue #3928：任务成功 = 后端实际可执行 → 释放熔断/半开；须在交付核实通过后
     # 执行（#4440 Spec：成功副作用不得先于核实）。
     if task and exit_code == 0:

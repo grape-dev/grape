@@ -1,6 +1,4 @@
 
-import re
-
 from src.kernel.config import log
 from src.domains.runtime.engine.claim_predicate import (
     CLAIM_REJECT_ENGINE_SATURATED as REASON_DISPATCH_ENGINE_SATURATED,
@@ -216,60 +214,53 @@ def _engine_task_busy(runtime_id: int, max_concurrent: int) -> dict:
             "blocked": bool(mc > 0 and active >= mc)}
 
 
-def _provider_capacity(runtime_id: int, runtime_type: str, runtime_info: str) -> dict | None:
-    """provider 沙箱容量（复用认领链 claim_capacity_block 判定，read-only）。
-
-    非 cloud / 无 provider 锚 / 配置缺行 → None（不构成阻断）。返回的
-    ``active``/``max_sandboxes`` 从认领链同一条 detail 文本解析，保证观测值
-    与认领使用的数值同源。
-    """
-    try:
-        from src.domains.runtime.engine.sandbox_capacity import claim_capacity_block
-        blocked, detail = claim_capacity_block(int(runtime_id), runtime_type, runtime_info)
-    except Exception as e:  # noqa: BLE001 - 容量不可读 fail-open（同认领链）
-        log.warning(f"dispatch_decision: provider capacity read failed runtime={runtime_id}: {e}")
-        return None
-    if not blocked:
-        return None
-    out = {"blocked": True, "detail": detail}
-    # detail 形如 "provider_id=p active=1/1"；provider_id 是行内主键，跨进程 payload
-    # 只透出终身稳定键 provider_uid（旧库缺列/未登记 → 空串，不阻断观测）。
-    _m = re.search(r"provider_id=(\S+)\s+active=(\d+)/(\d+)", detail or "")
-    if _m:
-        out["provider_uid"] = _provider_uid(_m.group(1))
-        out["active"] = int(_m.group(2))
-        out["max_sandboxes"] = int(_m.group(3))
-    return out
-
-
-def _provider_uid(provider_id: str) -> str:
-    """行内 provider_id → 终身稳定 provider_uid（跨进程 payload 的统一键）。"""
-    try:
-        from src.domains.mgmt.public import sandbox_provider_uid
-        return sandbox_provider_uid(provider_id)
-    except Exception as e:  # noqa: BLE001 - 观测面 uid 解析失败不阻断容量判定
-        log.warning(f"dispatch_decision: provider uid lookup failed provider={provider_id}: {e}")
-        return ""
-
-
 def evaluate_engine_dispatch(runtime_id: int, thresholds: dict | None = None,
-                             allow_compute: bool = False) -> dict:
+                             allow_compute: bool = False,
+                             provider_capacity_reader=None) -> dict:
     """单引擎派发判定明细（只读，不改变派发结果）。
 
     返回 dict：
     - engine_id / name / eligible；
     - heartbeat {last_seen_at, age_seconds, timeout_seconds, overdue}；
     - reachable；health_score / failure_rate / consecutive_failures / total_tasks；
-    - thresholds 快照；matched_rules[]（rule, actual, threshold, gap, unit）；
+    - thresholds 快照；matched_rules[]（rule, actual, threshold, gap, unit)；
     - reason_codes[] 与 primary reason_code（空/eligible 表示通过）。
 
     Issue #6501：另返回 ``dispatch_blocked`` / ``dispatch_block_reason`` /
     ``dispatch_block_detail``——与认领链同尺子的「引擎侧是否接活」。既有
     eligible/reason_code 口径保持不变（只做观测面增补，不改真派发行为）。
+
+    ``provider_capacity_reader``：provider 容量的唯一来源，由 API 进程侧调用方
+    注入（签名 ``(specs: [(rid, runtime_type, runtime_info)]) -> {rid: dict | None}``，
+    dict 带 ``active`` / ``max_sandboxes`` / ``provider_uid``）。engine 模块自身零
+    mgmt 读（worker 进程不持 mgmt 游标）；未注入时该维不评估——健康档/并发/
+    执行器判定照常，认领链容量闸不受影响。
     """
     th = thresholds or dispatch_thresholds()
     rid = int(runtime_id or 0)
     row, query_failed = _load_engine_row(rid) if rid else (None, False)
+    if not row:
+        return _dispatch_verdict(rid, None, query_failed, th, None, None, None)
+    health = _health_snapshot(rid, allow_compute)
+
+    def _cap_fn(_rid, _rtype, _rinfo):
+        caps = provider_capacity_reader([(_rid, _rtype, _rinfo)]) or {}
+        return caps.get(_rid)
+
+    return _dispatch_verdict(rid, row, query_failed, th, health,
+                             _engine_task_busy,
+                             _cap_fn if provider_capacity_reader else None)
+
+
+def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
+                      th: dict, health: dict | None, busy_fn=None, cap_fn=None) -> dict:
+    """判定本体（纯计算 + 经 ``busy_fn``/``cap_fn`` 取外部事实，无 mgmt 读）。
+
+    ``busy_fn(runtime_id, max_concurrent) -> dict`` 与 ``cap_fn(runtime_id,
+    runtime_type, runtime_info) -> dict | None`` 均为惰性调用：只在健康档/执行器
+    闸全部通过后才取值（成本从低到高，QA R4）；批量路径传入查表闭包（零查询）。
+    ``row`` 为 None 时按 engine_missing / health_unavailable 收口（``health`` 不消费）。
+    """
     heartbeat = {"last_seen_at": "", "age_seconds": None,
                  "timeout_seconds": int(th.get("heartbeat_stale_seconds") or 0),
                  "overdue": None}
@@ -312,7 +303,6 @@ def evaluate_engine_dispatch(runtime_id: int, thresholds: dict | None = None,
         row.get("credential_id") or 0, row.get("status"), row.get("healthy"),
         row.get("installed"), row.get("last_seen_at"),
         stale_seconds=int(th.get("heartbeat_stale_seconds") or 0))
-    health = _health_snapshot(rid, allow_compute)
 
     base.update({
         "name": row.get("name") or f"引擎#{rid}",
@@ -406,13 +396,13 @@ def evaluate_engine_dispatch(runtime_id: int, thresholds: dict | None = None,
             "backend_status": row.get("backend_status") or "",
         }
     else:
-        busy = _engine_task_busy(rid, row.get("max_concurrent") or 0)
+        busy = busy_fn(rid, row.get("max_concurrent") or 0) if busy_fn else None
         if busy and busy.get("blocked"):
             dispatch_reason = REASON_DISPATCH_ENGINE_SATURATED
             block_detail = dict(busy, runtime_id=rid)
         else:
-            cap = _provider_capacity(rid, row.get("runtime_type") or "",
-                                     row.get("runtime_info") or "")
+            cap = (cap_fn(rid, row.get("runtime_type") or "",
+                         row.get("runtime_info") or "") if cap_fn else None)
             if cap:
                 dispatch_reason = REASON_DISPATCH_PROVIDER_AT_CAPACITY
                 block_detail = dict(cap, runtime_id=rid)
@@ -423,6 +413,130 @@ def evaluate_engine_dispatch(runtime_id: int, thresholds: dict | None = None,
         base["dispatch_block_detail"] = block_detail
     return base
 
+
+
+def _load_engine_rows(runtime_ids: list) -> tuple[dict, dict]:
+    """批量读取引擎行（一次查询；缺列回退口径与 ``_load_engine_row`` 一致）。
+
+    返回 ``(rows_map, failed_map)``：``failed_map`` 只在整批查询失败（含回退
+    失败）时把全部 rid 标 True；查询成功时缺席引擎即 engine_missing。
+    """
+    rids = sorted({int(r) for r in runtime_ids or [] if r})
+    if not rids:
+        return {}, {}
+    _ext_cols = ("COALESCE(probe_status, ''), COALESCE(worker_version, ''), "
+                 "COALESCE(runtime_type, 'local'), COALESCE(runtime_info, ''), "
+                 "COALESCE(max_concurrent, 0), COALESCE(backend_status, '') ")
+    ph = ",".join(["?"] * len(rids))
+    try:
+        from src.kernel.domain_db import cursor
+        with cursor("runtime") as c:
+            c.execute(
+                "SELECT id, name, status, healthy, installed, credential_id, last_seen_at, "
+                + _ext_cols + f"FROM agent_runtimes WHERE id IN ({ph})", tuple(rids))
+            raw = c.fetchall() or []
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"dispatch_decision: load engine rows failed rids={rids}: {e}")
+        try:
+            from src.kernel.domain_db import cursor
+            with cursor("runtime") as c:
+                c.execute(
+                    "SELECT id, name, status, healthy, installed, credential_id, "
+                    f"last_seen_at FROM agent_runtimes WHERE id IN ({ph})", tuple(rids))
+                raw = [(tuple(r) + ("", "", "local", "", 0, "")) for r in (c.fetchall() or [])]
+        except Exception as e2:  # noqa: BLE001
+            log.warning(f"dispatch_decision: load engine rows fallback failed: {e2}")
+            return {}, {rid: True for rid in rids}
+    return {int(r[0]): {
+        "runtime_id": int(r[0]),
+        "name": r[1] or "",
+        "status": r[2] or "",
+        "healthy": bool(r[3]),
+        "installed": bool(r[4]),
+        "credential_id": r[5] or 0,
+        "last_seen_at": r[6] or "",
+        "probe_status": r[7] or "",
+        "worker_version": r[8] or "",
+        "runtime_type": r[9] or "local",
+        "runtime_info": r[10] or "",
+        "max_concurrent": int(r[11] or 0),
+        "backend_status": r[12] or "",
+    } for r in raw}, {}
+
+
+def _engine_task_busy_batch(rows_map: dict) -> dict:
+    """批量在跑计数（一次分组查询；失败口径与 ``_engine_task_busy`` 一致——
+    计数不可读一律判阻断，防库抖动期间徽章显示可派发）。"""
+    if not rows_map:
+        return {}
+    fail_form = {rid: {"active": None, "max_concurrent": int(row.get("max_concurrent") or 0),
+                       "query_failed": True, "blocked": True}
+                 for rid, row in rows_map.items()}
+    rids = list(rows_map)
+    ph = ",".join(["?"] * len(rids))
+    try:
+        from src.kernel.domain_db import cursor
+        with cursor("runtime") as c:
+            c.execute(
+                "SELECT runtime_id, COUNT(*) FROM agent_tasks WHERE runtime_id "
+                f"IN ({ph}) AND status IN ('running','dispatched','pending_self_report') "
+                "GROUP BY runtime_id", tuple(rids))
+            counts = {int(r[0]): int(r[1] or 0) for r in (c.fetchall() or [])}
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"dispatch_decision: engine busy batch count failed: {e}")
+        return fail_form
+    return {rid: {"active": counts.get(rid, 0),
+                  "max_concurrent": int(row.get("max_concurrent") or 0),
+                  "blocked": bool(int(row.get("max_concurrent") or 0) > 0
+                                   and counts.get(rid, 0) >= int(row.get("max_concurrent") or 0))}
+            for rid, row in rows_map.items()}
+
+
+def evaluate_engine_dispatch_batch(runtime_ids: list, thresholds: dict | None = None,
+                                    allow_compute: bool = False,
+                                    provider_capacity_reader=None) -> dict:
+    """批量派发判定（machine-health 用）：一次取全部引擎行、一次分组在跑计数。
+
+    每引擎 verdict 与单引擎路径共用 ``_dispatch_verdict``；健康快照逐引擎取
+    （健康表即缓存，集中查询无收益）。provider 容量经注入的
+    ``provider_capacity_reader``（调用方按 distinct provider 自行批量化）。
+    返回 ``{runtime_id: verdict}``。
+    """
+    th = thresholds or dispatch_thresholds()
+    seen, rids = set(), []
+    for rid in runtime_ids or []:
+        try:
+            _rid = int(rid)
+        except (TypeError, ValueError):
+            continue
+        if not _rid or _rid in seen:
+            continue
+        seen.add(_rid)
+        rids.append(_rid)
+    rows_map, failed_map = _load_engine_rows(rids)
+    busy_map = _engine_task_busy_batch(rows_map)
+    caps_map: dict = {}
+    if provider_capacity_reader:
+        specs = [(rid, row.get("runtime_type") or "", row.get("runtime_info") or "")
+                 for rid, row in rows_map.items()]
+        try:
+            caps_map = provider_capacity_reader(specs) or {}
+        except Exception as e:  # noqa: BLE001 - 容量不可读 fail-open（同认领闸）
+            log.warning(f"dispatch_decision: batch provider capacity failed: {e}")
+    out = {}
+    for rid in rids:
+        row = rows_map.get(rid)
+        if not row:
+            out[rid] = _dispatch_verdict(rid, None, failed_map.get(rid, False),
+                                          th, None, None, None)
+            continue
+        health = _health_snapshot(rid, allow_compute)
+        _busy = busy_map.get(rid)
+        _cap = caps_map.get(rid)
+        out[rid] = _dispatch_verdict(rid, row, False, th, health,
+                                     (lambda *a, _b=_busy: _b),
+                                     (lambda *a, _c=_cap: _c))
+    return out
 
 def evaluate_dispatch_candidates(runtime_ids: list[int], thresholds: dict | None = None,
                                  allow_compute: bool = False) -> list[dict]:
