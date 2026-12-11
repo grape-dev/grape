@@ -145,6 +145,21 @@ class TestChildSurvivalReference:
         finally:
             g.stop()
 
+    @pytest.mark.parametrize("bad_pgids", [[1, 2], "abc", 42, True])
+    def test_non_dict_pgids_returns_empty_with_warning(self, bad_pgids, caplog):
+        """pgids 字段非 dict（list/str/int/bool）→ 告警 + 返回 {}（读层守卫）。"""
+        import json as _json
+        wt = _wt()
+        path = repogit._workspace_children_path(wt)
+        with open(path, "w", encoding="utf-8") as f:
+            _json.dump({"pgids": bad_pgids}, f)
+
+        with caplog.at_level("WARNING", logger=repogit.log.name):
+            result = repogit._read_workspace_children(wt)
+
+        assert result == {}
+        assert any("expected dict" in r.message for r in caplog.records)
+
 
 class TestCleanupGate:
     def test_sweeper_keeps_workspace_while_child_alive(self):
