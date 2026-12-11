@@ -82,7 +82,7 @@ Issue 对象字段：
 
 > **契约版本 2.3.1rc1（Issue #6514 A14，2026-12-11）**：`number` 字段类型由 `int` 拓宽为 `int|string`（合成卡透出 `synthetic:<kind>:<card_id>` 而非 null）。属既有对外响应字段类型/语义变更，已按契约版本策略递进 2.3.1b1 → 2.3.1rc1 并在 `x-changelog.breaking` 登记。调用方迁移：严格按 int 断言的消费者需容忍 string（`synthetic:` 前缀与真实编号不相交）；真实卡路径行为不变。
 
-| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic`（provider 原生态见 `issue_vcs_state`） |
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
 | `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
@@ -677,7 +677,7 @@ Issue 对象字段：
 
 > **契约版本 2.3.1rc1（Issue #6514 A14，2026-12-11）**：`number` 字段类型由 `int` 拓宽为 `int|string`（合成卡透出 `synthetic:<kind>:<card_id>` 而非 null）。属既有对外响应字段类型/语义变更，已按契约版本策略递进 2.3.1b1 → 2.3.1rc1 并在 `x-changelog.breaking` 登记。调用方迁移：严格按 int 断言的消费者需容忍 string（`synthetic:` 前缀与真实编号不相交）；真实卡路径行为不变。
 
-| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic`（provider 原生态见 `issue_vcs_state`） |
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
 | `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |

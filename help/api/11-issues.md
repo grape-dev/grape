@@ -79,7 +79,7 @@ Issue 对象字段：
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `number` | int/string | 可用标识（恒非 null）：真实卡为 VCS Issue 编号（等同 `issue_number`）；合成卡为稳定引用 `synthetic:<kind>:<card_id>` |
-| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic`（provider 原生态见 `issue_vcs_state`） |
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
 | `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
@@ -691,7 +691,7 @@ Issue 对象字段：
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `number` | int/string | 可用标识（恒非 null）：真实卡为 VCS Issue 编号（等同 `issue_number`）；合成卡为稳定引用 `synthetic:<kind>:<card_id>` |
-| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic`（provider 原生态见 `issue_vcs_state`） |
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
 | `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |

@@ -92,9 +92,6 @@ def test_list_endpoint_preserves_synthetic_number(monkeypatch):
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
     monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {})
     monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {})
-    monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks: [])
-    monkeypatch.setattr(ri, "_issue_attachments_batch", lambda ks: {})
-    monkeypatch.setattr(ri, "_attach_issue_vcs_states", lambda items: None)
     monkeypatch.setattr(ic, "_query_tasks", lambda where, params, order_by,
                         include_user_id=False, limit=None, offset=None: [dict(item)])
     monkeypatch.setattr(ic, "_build_assignee_filter", lambda a, clauses, params: None)
