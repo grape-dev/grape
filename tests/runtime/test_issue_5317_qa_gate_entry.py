@@ -29,16 +29,10 @@ def _qa_review_evt() -> dict:
     }
 
 
-def test_prompt_has_no_gate_command(monkeypatch):
-    """门禁段已从 QA prompt 移除：探测命中也不下发复跑命令。"""
-    import src.kernel.prompt_builder as pb
+def test_prompt_has_no_gate_command():
+    """门禁段已从 QA prompt 移除：prompt 不下发任何仓库门禁命令。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
-    monkeypatch.setattr(pb, "_probe_review_gate", lambda *a, **k: {
-        "found": True, "path": "scripts/check-all.sh",
-        "command": "bash scripts/check-all.sh",
-        "commands": ["bash scripts/check-all.sh"], "detail": "candidate",
-        "pr_commands": []})
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
     assert "## PR 审查门禁" not in prompt
     assert "在该 head 上复跑" not in prompt
@@ -47,13 +41,9 @@ def test_prompt_has_no_gate_command(monkeypatch):
 
 
 def test_prompt_injects_no_gate_and_keeps_python_env_contract(monkeypatch):
-    import src.kernel.prompt_builder as pb
     from src.kernel.prompt_builder import build_devops_agent_prompt
     from src.domains.runtime.pipeline import event_pipeline as epl
 
-    monkeypatch.setattr(pb, "_probe_review_gate", lambda *a, **k: {
-        "found": False, "path": "", "command": "", "commands": [],
-        "detail": "not_found", "pr_commands": []})
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
     assert "门禁入口探测未命中" not in prompt
     assert "gate_probe_missing" not in prompt
