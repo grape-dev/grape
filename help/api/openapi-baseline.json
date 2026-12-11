@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.1b1",
+    "version": "2.3.1rc1",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -2544,6 +2544,174 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/IssueClosedAutocloseBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo}/sre-merge-exempt": {
+      "get": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get sre merge-exempt switch",
+        "description": "Reads the repo/scene level switch for allowing sre to start from a merge event even when the linked Issue is already closed (default on).",
+        "operationId": "repos_sre_merge_exempt_get",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "scene_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "场景级开关的场景 ID（可空=只看仓库级）",
+              "default": "",
+              "title": "Scene Id"
+            },
+            "description": "场景级开关的场景 ID（可空=只看仓库级）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      },
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Set sre merge-exempt switch",
+        "description": "Sets the repo-level (scene_id empty) or scene-level (scene_id given) switch; default on keeps the exemption active, off restores the closed-issue gate for that repo or scene.",
+        "operationId": "repos_sre_merge_exempt_set",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SreMergeExemptBody"
               }
             }
           }
@@ -16028,6 +16196,69 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/skills/by-id/{skill_id}/copy-to-repo": {
+      "post": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Copy a personal skill to a repo skill",
+        "description": "Issue #6499: one-click repair for a repo scene referencing a user-scope skill. Copies a personal skill into the target repo as a repo-scope skill (the source personal skill is kept). Idempotent: returns the existing repo skill when one with the same name already exists.",
+        "operationId": "skills_copy_to_repo",
+        "parameters": [
+          {
+            "name": "skill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Skill Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CopySkillToRepoRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/skills/by-id/{skill_id}/content": {
       "put": {
         "tags": [
@@ -17085,7 +17316,7 @@
           "scenes"
         ],
         "summary": "Scene engine online status",
-        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty).",
+        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty). Issue #4848: each engine entry also carries dispatch_blocked (bool) and dispatch_block_reason — the inverse of dispatch_eligible when the decision is available, and blocked/unknown when the health record is missing, a dispatch decision degrades or the runtime is unreachable.",
         "operationId": "scenes_engine_status",
         "parameters": [
           {
@@ -18387,6 +18618,94 @@
           }
         ],
         "x-token-scope": "dual"
+      }
+    },
+    "/api/scenes/skill-scope-repair": {
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Batch repair scene skill scope conflicts",
+        "description": "Issue #6499: repairs active repo scenes whose nodes reference a user-scope skill by copying the personal skill to the repo (mode=copy) or clearing the mismatched reference (mode=unbind). dry_run=1 returns the planned actions without writing. Requires repo membership.",
+        "operationId": "scenes_skill_scope_repair",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "unbind | copy",
+              "default": "unbind",
+              "title": "Mode"
+            },
+            "description": "unbind | copy"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 200,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Dry Run"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
       }
     },
     "/api/scenes/{scene_id}/custom-env/detect": {
@@ -20362,6 +20681,82 @@
           },
           "500": {
             "description": "Workspace cleanup failed"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/issues/{issue_id}/workspace/rebuild": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Rebuild issue workspace (idempotent)",
+        "description": "Issue #6472: rebuilds an issue's workdir after accidental deletion. Recreates the worktree (including the session gitdir credential) from the shared baseline, restores platform-materialized assets from the latest snapshot, and re-arms the execution lease when a task_id is supplied. Returns success when the workdir already exists (idempotent). Requires repository access; API keys are re-checked against managed repos.",
+        "operationId": "issues_workspace_rebuild",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_WorkspaceResetBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "No permission to access this repository"
+          },
+          "409": {
+            "description": "Workspace rebuild blocked (baseline unavailable)"
           },
           "422": {
             "description": "Validation Error",
@@ -35029,7 +35424,15 @@
           },
           "task_errors": {
             "items": {
-              "type": "string"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              ]
             },
             "type": "array",
             "title": "Task Errors",
@@ -35078,7 +35481,15 @@
           },
           "task_errors": {
             "items": {
-              "type": "string"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              ]
             },
             "type": "array",
             "title": "Task Errors",
@@ -35330,6 +35741,19 @@
         "type": "object",
         "title": "CopySceneRequest"
       },
+      "CopySkillToRepoRequest": {
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repo"
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo"
+        ],
+        "title": "CopySkillToRepoRequest"
+      },
       "CreateApiKeyBody": {
         "properties": {
           "name": {
@@ -35442,6 +35866,11 @@
             "type": "string",
             "title": "Done When",
             "default": "issue_done"
+          },
+          "join_policy": {
+            "type": "string",
+            "title": "Join Policy",
+            "default": "qa_all_success"
           }
         },
         "type": "object",
@@ -36395,6 +36824,22 @@
             "type": "string",
             "title": "Error Code",
             "default": ""
+          },
+          "task_errors": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Task Errors",
+            "default": []
           }
         },
         "type": "object",
@@ -36426,6 +36871,22 @@
             "type": "string",
             "title": "Error Code",
             "default": ""
+          },
+          "task_errors": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Task Errors",
+            "default": []
           },
           "engine_uid": {
             "type": "string",
@@ -39158,6 +39619,16 @@
             "title": "Skill Id",
             "default": 0
           },
+          "soul": {
+            "type": "string",
+            "title": "Soul",
+            "default": ""
+          },
+          "soul_name": {
+            "type": "string",
+            "title": "Soul Name",
+            "default": ""
+          },
           "skill_pending": {
             "type": "string",
             "title": "Skill Pending",
@@ -39460,6 +39931,23 @@
         },
         "type": "object",
         "title": "SloUpdateBody"
+      },
+      "SreMergeExemptBody": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "scene_id": {
+            "type": "string",
+            "title": "Scene Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "SreMergeExemptBody",
+        "description": "合入后 sre 关闭态豁免开关：``scene_id`` 非空写场景级，为空写仓库级。默认开启。"
       },
       "TaskAwaitingInputBody": {
         "properties": {
@@ -40458,6 +40946,12 @@
             "title": "Pr Number",
             "description": "PR 维度工作区编号（可选，同 Issue 多 PR 隔离）",
             "default": ""
+          },
+          "task_id": {
+            "type": "string",
+            "title": "Task Id",
+            "description": "重建时重挂执行态租约的任务 id（可选，reset 忽略）",
+            "default": ""
           }
         },
         "type": "object",
@@ -41148,8 +41642,46 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.1b1",
-    "added": [],
+    "version": "2.3.1rc1",
+    "added": [
+      "/api/chat/file/{conv_id}/{filename}",
+      "/api/devbox/credentials",
+      "/api/devbox/credentials/install-status",
+      "/api/devbox/credentials/status",
+      "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
+      "/api/git-repo/{owner}/{repo}/review-materials",
+      "/api/issues/{issue_id}/workspace/rebuild",
+      "/api/issues/{issue_id}/workspace/reset",
+      "/api/obs/plugin-calls",
+      "/api/obs/plugin-calls/summary",
+      "/api/obs/plugin-coverage",
+      "/api/obs/sandbox-resource",
+      "/api/obs/sandbox-setup",
+      "/api/orgs/{org_id}/provision/upgrade",
+      "/api/plugin-market/convert",
+      "/api/plugins/install-requests",
+      "/api/plugins/{name}/status",
+      "/api/repos/favorite",
+      "/api/repos/{owner}/{repo}/host-failure",
+      "/api/repos/{owner}/{repo}/issue-closed-autoclose",
+      "/api/repos/{owner}/{repo}/sre-merge-exempt",
+      "/api/runtime/runtimes/{runtime_id}/broadcast",
+      "/api/runtime/sandbox-lifecycle-events",
+      "/api/scenes/plugins/{agent_type}",
+      "/api/scenes/skill-scope-repair",
+      "/api/scenes/{scene_id}/custom-env/detect",
+      "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}",
+      "/api/scenes/{scene_id}/nodes/{node_id}/plugins",
+      "/api/settings/agent-runtimes/{rid}/desired-plugins",
+      "/api/settings/llm-credentials/{cred_id}/toggle",
+      "/api/settings/runtime-credentials/{cid}/repos",
+      "/api/skills/by-id/{skill_id}/copy-to-repo",
+      "/api/tasks/commit-binding",
+      "/api/tasks/preflight",
+      "/api/track/collect",
+      "/api/track/device-token",
+      "/api/version-gate"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -41225,11 +41757,31 @@
         "migration": "jq '.[]' → '.files[]'；总数读 _pagination.changed_files（不可知时为 null，不冒充页内条数）",
         "since": "2.3.1b1",
         "pr": "#3070"
+      },
+      {
+        "operationId": "issues_list",
+        "field": "number",
+        "was": "int（VCS Issue 编号，合成卡为 null）",
+        "now": "int|string（恒非 null）：真实卡为 VCS Issue 编号；合成卡为 synthetic:<kind>:<card_id>",
+        "reason": "#6514 合成卡 number 从 null 变为稳定引用串——既有对外响应字段类型/语义变更，须递进版本",
+        "migration": "严格按 int 断言的消费者需容忍 string（synthetic: 前缀与真实编号不相交）；真实卡路径行为不变",
+        "since": "2.3.1rc1",
+        "pr": "#3624"
+      },
+      {
+        "operationId": "issues_mine",
+        "field": "number",
+        "was": "int（VCS Issue 编号，合成卡为 null）",
+        "now": "int|string（恒非 null）：真实卡为 VCS Issue 编号；合成卡为 synthetic:<kind>:<card_id>",
+        "reason": "#6514 合成卡 number 从 null 变为稳定引用串——既有对外响应字段类型/语义变更，须递进版本",
+        "migration": "严格按 int 断言的消费者需容忍 string（synthetic: 前缀与真实编号不相交）；真实卡路径行为不变",
+        "since": "2.3.1rc1",
+        "pr": "#3624"
       }
     ],
-    "breaking_version": "2.3.1b1"
+    "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 444,
+  "x-endpoint-count": 448,
   "x-groups": [
     "a2a",
     "agents",
@@ -41270,8 +41822,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "7c3e205d9a",
-  "x-generated-at": "2026-12-10T09:34:12.529401+00:00",
-  "change_reason": "re-anchor footers after commit-body translation rewrote the PR history",
-  "updated_at": "2026-12-10T09:34:12.533428+00:00"
+  "x-source-commit": "6ff011f824",
+  "x-generated-at": "2026-12-11T15:38:03.122527+00:00",
+  "change_reason": "A14: contract version 2.3.1b1 -> 2.3.1rc1 for number field type widening (Issue #6514)",
+  "updated_at": "2026-12-11T15:38:03.139723+00:00"
 }
