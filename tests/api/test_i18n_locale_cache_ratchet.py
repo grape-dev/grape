@@ -140,9 +140,23 @@ def test_locale_change_bumps_index_cachever():
         return h.hexdigest()[:16]
 
     def _ver_at(commit: str) -> str:
-        html = _git("show", f"{commit}:src/api/frontend/shell/index.html").decode("utf-8")
-        m = re.search(r"__I18N_CACHE_VER__\s*=\s*['\"]([^'\"]+)['\"]", html)
-        return m.group(1) if m else ""
+        """四页 cacheVer 的逐页最小值——任何一页没抬档都会被 parent 对比抓住。
+
+        QA 架构守护补充观察 2：此前仅 index.html 参与 parent-bump 对比，
+        admin/register/forgot 只比对固定下界；现在四页同尺子（取各页
+        version_rank 的 min，语言包变化时任一页未抬即红）。
+        """
+        ranks = []
+        for page, pattern in PAGE_PATTERN.items():
+            try:
+                html = _git("show", f"{commit}:src/api/frontend/shell/{page}").decode("utf-8")
+            except RuntimeError:
+                continue  # 该提交无此页（历史新增页面），跳过
+            m = re.search(pattern, html)
+            if m:
+                ranks.append(version_rank(m.group(1)))
+        assert ranks, f"commit {commit[:9]}: 四页均未读到 cacheVer"
+        return min(ranks)  # 以“最保守页”作为该提交的 i18n 缓存版本
 
     v_head = _ver_at(head)
     # QA round-6 整改条件②：自证断言——_fp_at(head) 必须非空（zh/en 至少各 1 个 json），
