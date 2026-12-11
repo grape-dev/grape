@@ -82,6 +82,15 @@ def test_save_without_declared_keeps_legacy_semantics(tmp_path, monkeypatch):
     assert keys == {"gitcode:a/1", "github:b/1", "gitee:c/1"}, keys
 
 
+def test_save_empty_declared_does_not_wipe_cache(tmp_path, monkeypatch):
+    """空声明集合（身份域读失败/未声明）不得被当作「全部平台已解绑」清空缓存。"""
+    conn, udb = _setup(tmp_path, monkeypatch)
+    udb.save_user_repos(
+        "33", [], providers=[], declared_providers=set())
+    keys = {r[0] for r in conn.execute("SELECT repo_key FROM user_repos WHERE user_id='33'")}
+    assert keys == {"gitcode:a/1", "github:b/1", "gitee:c/1"}, keys
+
+
 def test_member_hides_never_bound_platform_rows(monkeypatch):
     """只有 gitcode 绑定的账号看不到缓存里的 github/gitee 行。"""
     from src.api.deps import require_org_member

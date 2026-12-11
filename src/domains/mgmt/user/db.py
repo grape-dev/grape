@@ -5015,7 +5015,11 @@ def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None
                 c.execute(
                     "DELETE FROM user_repos WHERE user_id=? AND substr(repo_key, 1, ?) = ?",
                     (user_id, len(_prefix), _prefix))
-        if declared_providers is not None:
+        # declared_providers 为空集 = 「读不出来」或「确实一个都没声明」：
+        # 两种情况都不能当作「全部平台都已解绑」去清空缓存（成员列表读路径
+        # `_save_member_repos` 同一口径：空集直接跳过，避免一次身份域读失败
+        # 就把用户的整个仓库缓存抹掉）。
+        if declared_providers:
             _declared = {str(p) for p in declared_providers}
             c.execute("SELECT DISTINCT repo_key FROM user_repos WHERE user_id=?", (user_id,))
             for (rk,) in c.fetchall():
