@@ -124,63 +124,20 @@ def _qa_review_evt():
     }
 
 
-def _build(monkeypatch, probe_result, mapped=()):
+def test_qa_prompt_has_no_review_gate_section(monkeypatch):
+    """QA 审查 prompt 不再注入门禁段：仓库/场景映射结果都不得出现。"""
     monkeypatch.setattr(
         "src.kernel.prompt_builder._resolve_review_gate_mapping",
-        lambda *a, **k: list(mapped))
-    if isinstance(probe_result, Exception):
-        def _probe(*a, **k):
-            raise probe_result
-    else:
-        def _probe(*a, **k):
-            return dict(probe_result)
-    monkeypatch.setattr(pipeline_port, "probe_gate_entry", _probe)
+        lambda *a, **k: ["make test"])
+    monkeypatch.setattr(
+        pipeline_port, "probe_gate_entry",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("prompt must not probe gate")))
     from src.kernel.prompt_builder import build_devops_agent_prompt
-    return build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
-
-
-def test_qa_prompt_single_gate_caliber_for_grape(monkeypatch):
-    """grape 仓（Makefile 有 test 目标）只出现一套门禁口径：make test。"""
-    prompt = _build(monkeypatch, {
-        "found": True, "command": "make test", "commands": ["make test"],
-        "path": "Makefile", "detail": "makefile_target", "pr_commands": [],
-    })
-    assert prompt.count("## PR 审查门禁") == 1
-    assert "门禁 `make test`" in prompt
-    # 不再并行下发 #5321 静态清单里的 make lint / check-arch 等矛盾命令
-    assert "`make lint`" not in prompt
-    assert "门禁入口按仓库形态判断是否存在" not in prompt
-
-
-def test_qa_prompt_uses_probed_head_assets(monkeypatch):
-    """被审 head 预探测命中 VOD 的 check-flyway.sh → 给出该仓可执行命令。"""
-    prompt = _build(monkeypatch, {
-        "found": True, "command": "bash scripts/check-flyway.sh",
-        "commands": ["bash scripts/check-flyway.sh"],
-        "path": "scripts/check-flyway.sh", "detail": "fallback_scripts", "pr_commands": [],
-    })
-    assert "已按被审 head 预探测" in prompt
-    assert "`bash scripts/check-flyway.sh`" in prompt
-    assert "标准降级" not in prompt
-
-
-def test_qa_prompt_prefers_scene_mapping(monkeypatch):
-    """映射存在 → 列出映射命令并声明优先于自动探测（不再探测）。"""
-    prompt = _build(monkeypatch, AssertionError("mapped plan must skip probe"), mapped=[
-        "mvn -o compile", "bash scripts/check-flyway.sh"])
-    assert "优先于自动探测" in prompt
-    assert "`mvn -o compile`" in prompt
-    assert "`bash scripts/check-flyway.sh`" in prompt
-
-
-def test_qa_prompt_degrades_when_probe_misses(monkeypatch):
-    prompt = _build(monkeypatch, {
-        "found": False, "path": "", "command": "", "commands": [],
-        "detail": "not_found", "pr_commands": [],
-    })
-    assert "门禁入口探测未命中" in prompt
-    assert "未发现门禁脚本，采用 <替代验证方式>" in prompt
-    assert "gate_probe_missing: scripts/run-checks.sh" in prompt
+    prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
+    assert "## 被审 PR head（一致性锚点）" in prompt
+    assert "## PR 审查门禁" not in prompt
+    assert "gate_source:" not in prompt
+    assert "复跑门禁" not in prompt
 
 
 def test_scene_custom_field_review_gate_commands(monkeypatch):
@@ -208,12 +165,11 @@ def test_file_mapping_read_end_to_end(monkeypatch, tmp_path):
         ["bash scripts/check-flyway.sh"]
 
 
-def test_gate_section_only_for_qa(monkeypatch):
-    monkeypatch.setattr(
-        "src.kernel.prompt_builder._resolve_review_gate_mapping", lambda *a, **k: [])
+def test_review_prompt_never_probes_gate(monkeypatch):
+    """任何 agent 的审查 prompt 都不再触达门禁探测。"""
     monkeypatch.setattr(
         pipeline_port, "probe_gate_entry",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("sre must not probe")))
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("prompt must not probe gate")))
     from src.kernel.prompt_builder import build_devops_agent_prompt
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["sre"], agent_type="sre")
     assert "PR 审查门禁" not in prompt

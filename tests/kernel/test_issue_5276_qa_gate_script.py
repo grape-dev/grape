@@ -106,54 +106,17 @@ def _qa_prompt(monkeypatch, entry):
     return build_devops_agent_prompt(_qa_evt(), [], "", ["qa"], agent_type="qa")
 
 
-def test_prompt_uses_resolved_check_all_and_not_missing_run_checks(monkeypatch):
-    """探测命中 check-all.sh 时，复跑指令锚定 check-all.sh，不把 run-checks 当门禁。"""
-    prompt = _qa_prompt(monkeypatch, _probe_entry(
-        True, ["bash scripts/check-all.sh"]))
-    assert "门禁 `bash scripts/check-all.sh` 在该 head 上复跑" in prompt
-    assert "- 门禁 `bash scripts/run-checks.sh` 在该 head 上复跑" not in prompt
-
-
-def test_prompt_uses_run_checks_when_repo_only_has_it(monkeypatch):
-    prompt = _qa_prompt(monkeypatch, _probe_entry(
-        True, ["bash scripts/run-checks.sh"]))
-    assert "门禁 `bash scripts/run-checks.sh` 在该 head 上复跑" in prompt
-
-
-def test_prompt_degrades_explicitly_when_probe_unknown(monkeypatch):
-    """探测未命中：显式标准降级（不得执行不存在的脚本 + 结论标注降级原因）。"""
-    prompt = _qa_prompt(monkeypatch, _probe_entry(
-        False, [], detail="not_found"))
-    assert "门禁入口探测未命中" in prompt
-    assert "gate_probe_missing" in prompt
-    # 兜底路径不得把不存在的 run-checks 当成复跑命令下发
-    assert "门禁 `scripts/run-checks.sh` 在该 head 上复跑" not in prompt
-    assert "不得声称门禁通过" in prompt
+def test_prompt_has_no_gate_command(monkeypatch):
+    """门禁命令不再进入 QA prompt：探测/映射结果都不下发。"""
+    prompt = _qa_prompt(monkeypatch, _probe_entry(True, ["bash scripts/check-all.sh"]))
+    assert "## 被审 PR head（一致性锚点）" in prompt
+    assert "## PR 审查门禁" not in prompt
+    assert "在该 head 上复跑" not in prompt
+    assert "scripts/check-all.sh" not in prompt
+    assert "scripts/run-checks.sh" not in prompt
 
 
 # ---------------------------------------------------------------- #5276 接线
-
-
-def test_prompt_consumes_pre_dispatch_existing_scripts(monkeypatch):
-    """映射/被审 head 探测均未命中时，消费 evt["_qa_gate_scripts_existing"]。
-
-    Issue #5276 复审 Required：``_inject_qa_gate_script_probe`` 写入的预探测
-    清单必须被单一入口消费——否则目标仓仅存 ``scripts/check-all.sh`` 时，
-    prompt 反而按降级段下发不存在的 ``scripts/run-checks.sh``。
-    """
-    evt = _qa_evt()
-    evt["_qa_gate_scripts_existing"] = ["scripts/check-all.sh"]
-    _with_probe(monkeypatch, _probe_entry(False, [], detail="not_found"))
-    prompt = build_devops_agent_prompt(evt, [], "", ["qa"], agent_type="qa")
-    assert "门禁 `bash scripts/check-all.sh` 在该 head 上复跑" in prompt
-    assert "门禁入口探测未命中" not in prompt
-    # 优先级不变：被审 head 门禁探测命中时不受 candidates 影响
-    evt2 = _qa_evt()
-    evt2["_qa_gate_scripts_existing"] = ["scripts/run-checks.sh"]
-    _with_probe(monkeypatch, _probe_entry(True, ["make lint"]))
-    prompt2 = build_devops_agent_prompt(evt2, [], "", ["qa"], agent_type="qa")
-    assert "make lint" in prompt2
-    assert "scripts/run-checks.sh" not in prompt2
 
 
 def test_resolve_existing_scripts_falls_back_to_degradation_when_empty(monkeypatch):
@@ -246,9 +209,6 @@ def test_create_failed_task_probes_and_persists_real_gate_script(monkeypatch):
         monkeypatch.setattr(
             repo_scripts, "probe_qa_gate_scripts",
             lambda repo_key, ref="", token="": ["scripts/run-checks.sh"])
-        # 门禁段单一入口按探测结果解析（#5409 复审后的 prompt 语义面）
-        monkeypatch.setattr(pb, "_probe_review_gate", lambda *a, **k: _probe_entry(
-            True, ["bash scripts/run-checks.sh"]))
 
         evt = {
             "type": "pull_request_opened",
@@ -267,7 +227,8 @@ def test_create_failed_task_probes_and_persists_real_gate_script(monkeypatch):
                 (repo, seq)).fetchone()
         assert row is not None, "失败快照必须落库（重派唯一参数来源）"
         prompt = row[0] or ""
-        assert "门禁 `bash scripts/run-checks.sh` 在该 head 上复跑" in prompt
-        assert "门禁 `scripts/check-all.sh`" not in prompt
+        assert "## 被审 PR head（一致性锚点）" in prompt
+        assert "## PR 审查门禁" not in prompt
+        assert "scripts/run-checks.sh" not in prompt
     finally:
         _clean()
