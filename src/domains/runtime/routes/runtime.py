@@ -2199,11 +2199,11 @@ def _attach_skill_obs(task: dict) -> None:
 
 
 def _attach_skill_scope_meta(task: dict) -> None:
-    """Issue #6209：把仓内技能 scope/归属/注册路径随 claim 载荷下发。
+    """把仓内技能的 scope/归属/注册路径随 claim 载荷下发。
 
     worker 侧 ``get_skill_by_id`` 依赖服务端 mgmt DB，远程 worker 空库解析失败 →
-    任务书仓内基线比对因 scope 未知而不启用（fail-open）。服务端在 claim 时已持库，
-    解析后写入 task 载荷，worker 以载荷兜底，确保该比对不被静默跳过。
+    来源行与漂移校验拿不到 scope。服务端在 claim 时已持库，解析后写入 task 载荷，
+    worker 以载荷兜底，避免来源字段缺失。
     """
     try:
         if not (task.get("skill") or "").strip():

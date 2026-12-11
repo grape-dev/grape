@@ -26,9 +26,6 @@ TMP_PREFIX = ".tmp"
 
 FALLBACK_FILENAME = "FALLBACK.md"
 
-# Issue #6209：任务书引用目标仓内基线来源标记（与平台注册版来源并存）。
-TASKBOOK_BASELINE_SOURCE = "taskbook_repo"
-
 _CROSS_SKILL_LOGGED: set = set()
 
 def _extract_cross_skill_prefix(ref: str, skill_name: str) -> str:
@@ -579,25 +576,10 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
 def verify_skill_execution_consistency(skill_name: str, skill_dir: str,
                                        skill_fallback: dict | None = None,
                                        extra_scan_dirs: list | None = None,
-                                       taskbook_check: dict | None = None,
                                        skill_origin: str = "") -> dict:
-    result = _verify_skill_execution_consistency_core(
+    return _verify_skill_execution_consistency_core(
         skill_name, skill_dir, skill_fallback=skill_fallback,
         extra_scan_dirs=extra_scan_dirs, skill_origin=skill_origin)
-    check = taskbook_check if isinstance(taskbook_check, dict) else {}
-    if check.get("fork"):
-        result.update({
-            "ok": False,
-            "source": "taskbook_version_fork",
-            "reason": str(check.get("reason") or (
-                f"skill version fork: materialized snapshot="
-                f"{check.get('package') or 'unknown'} vs task-book in-repo "
-                f"baseline={check.get('baseline') or 'unknown'} (Issue #6209)")),
-            "taskbook": check,
-        })
-    elif check:
-        result["taskbook"] = check
-    return result
 
 import hashlib
 
@@ -708,181 +690,6 @@ def drift_summary(drift: dict) -> str:
             f"package={ver.get('package')} baseline={ver.get('baseline')} "
             f"kind={ver.get('kind') or 'none'}")
 
-
-def _taskbook_skill_path_candidates(skill_name: str, agent_type: str = "",
-                                    skill_path: str = "") -> list:
-    name = str(skill_name or "").strip()
-    if not name:
-        return []
-    out: list = []
-
-    def _add(p: str) -> None:
-        p = str(p or "").strip().strip("/")
-        if not p:
-            return
-        if not p.endswith("/SKILL.md") and p.rsplit("/", 1)[-1] != "SKILL.md":
-            p = f"{p}/SKILL.md"
-        if p not in out:
-            out.append(p)
-
-    sp = str(skill_path or "").strip().strip("/")
-    if sp:
-        _add(sp if sp.endswith("SKILL.md") else f"{sp}/SKILL.md")
-    at = str(agent_type or "").strip().strip("/")
-    for base in (".grape/skills", "skills", ".skills"):
-        if at:
-            _add(f"{base}/{at}/{name}/SKILL.md")
-        _add(f"{base}/{name}/SKILL.md")
-    return out
-
-def _default_taskbook_fetch(repo_key: str, path: str, ref: str) -> str:
-    try:
-        from src.domains.runtime.vcs.api_client import create_client
-        data = create_client(repo_key).get_file(path, ref=ref or "") or {}
-        return str(data.get("content") or "")
-    except Exception as e:  # noqa: BLE001 - 读取失败 = 基线不可用，不阻断
-        _log.warning(f"[skill] taskbook baseline fetch failed repo={repo_key} "
-                     f"ref={ref or '-'} path={path}: {e}")
-        return ""
-
-def resolve_taskbook_skill_baseline(skill_name: str, repo_key: str = "",
-                                    branch: str = "", agent_type: str = "",
-                                    skill_path: str = "", fetch_file=None) -> dict:
-    repo = str(repo_key or "").strip()
-    result = {
-        "available": False, "source": TASKBOOK_BASELINE_SOURCE,
-        "reason": "", "repo_key": repo, "branch": str(branch or "").strip(),
-        "path": "", "version": "unknown", "content": "",
-    }
-    if not repo:
-        result["reason"] = "taskbook_repo_unavailable"
-        return result
-    if not str(skill_name or "").strip():
-        result["reason"] = "taskbook_skill_name_empty"
-        return result
-    _fetch = fetch_file or _default_taskbook_fetch
-    last_err = ""
-    for path in _taskbook_skill_path_candidates(
-            skill_name, agent_type=agent_type, skill_path=skill_path):
-        try:
-            content = _fetch(repo, path, result["branch"])
-        except Exception as e:  # noqa: BLE001 - 可注入 fetch 异常同样视为不可用
-            last_err = f"{type(e).__name__}: {e}"
-            continue
-        if not content:
-            continue
-        result.update({
-            "available": True, "reason": "taskbook_baseline_resolved",
-            "path": path, "content": content,
-            "version": read_skill_version_text(content) or "unknown",
-        })
-        return result
-    result["reason"] = ("taskbook_baseline_not_found"
-                        + (f": {last_err}" if last_err else ""))
-    return result
-
-def _version_equal(pkg_version: str, base_version: str) -> bool:
-    pkg, base = str(pkg_version or "").strip(), str(base_version or "").strip()
-    if not pkg or not base:
-        return False
-    pt, bt = _semver_tuple(pkg), _semver_tuple(base)
-    if pt and bt:
-        return pt == bt
-    return pkg == base
-
-def _digest_skill_text(text: str) -> str:
-    raw = str(text or "")
-    if not raw.strip():
-        return ""
-    norm = "\n".join(
-        line.rstrip() for line in raw.replace("\r\n", "\n").split("\n")).rstrip()
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
-
-def _read_skill_text(skill_dir: str, skill_name: str) -> str:
-    d = os.path.join(skill_dir, skill_name) if skill_name else (skill_dir or "")
-    p = os.path.join(d, "SKILL.md")
-    try:
-        with open(p, "r", encoding="utf-8") as f:
-            return f.read()
-    except Exception:
-        return ""
-
-def build_taskbook_version_check(skill_dir: str, skill_name: str,
-                                 baseline: dict | None) -> dict:
-    base = baseline if isinstance(baseline, dict) else {}
-    d = os.path.join(skill_dir, skill_name) if skill_name else (skill_dir or "")
-    pkg_version = read_skill_version(d) or "unknown"
-    base_version = str(base.get("version") or "unknown")
-    check = {
-        "source": TASKBOOK_BASELINE_SOURCE,
-        "available": bool(base.get("available")),
-        "fork": False,
-        "package": pkg_version,
-        "baseline": base_version,
-        "package_digest": "",
-        "baseline_digest": "",
-        "kind": "baseline_unavailable",
-        "repo_key": str(base.get("repo_key") or ""),
-        "branch": str(base.get("branch") or ""),
-        "path": str(base.get("path") or ""),
-        "reason": "",
-    }
-    if not check["available"]:
-        check["reason"] = str(base.get("reason") or "taskbook_repo_unavailable")
-        return check
-    if pkg_version == "unknown" or base_version == "unknown":
-        check["kind"] = "version_unknown"
-        check["reason"] = "skill version unparsable on one side; not blocking"
-        return check
-    loc = f"{check['repo_key']}@{check['branch'] or '-'}:{check['path'] or '-'}"
-    aligned = _version_equal(pkg_version, base_version)
-    if aligned:
-        pkg_digest = _digest_skill_text(_read_skill_text(skill_dir, skill_name))
-        base_digest = _digest_skill_text(str(base.get("content") or ""))
-        check["package_digest"] = pkg_digest
-        check["baseline_digest"] = base_digest
-        if pkg_digest and base_digest and pkg_digest != base_digest:
-            check["fork"] = True
-            check["kind"] = "content_fork"
-            check["reason"] = (
-                f"skill content fork: version={pkg_version} matches but digest differs "
-                f"package={pkg_digest} baseline={base_digest} "
-                f"(source={TASKBOOK_BASELINE_SOURCE} {loc}); refusing execution to "
-                f"prevent contract divergence (Issue #6209)")
-            return check
-        check["kind"] = "aligned"
-        check["reason"] = "materialized snapshot matches task-book in-repo baseline"
-        return check
-    check["fork"] = True
-    check["kind"] = "version_fork"
-    check["reason"] = (
-        f"skill version fork: materialized snapshot={pkg_version} "
-        f"(source=registered) vs task-book in-repo baseline={base_version} "
-        f"(source={TASKBOOK_BASELINE_SOURCE} {loc}); refusing execution to "
-        f"prevent contract divergence (Issue #6209)")
-    return check
-
-def evaluate_taskbook_version(skill_dir: str, skill_name: str, repo_key: str = "",
-                              branch: str = "", agent_type: str = "",
-                              skill_path: str = "", fetch_file=None) -> tuple:
-    try:
-        base = resolve_taskbook_skill_baseline(
-            skill_name, repo_key=repo_key, branch=branch, agent_type=agent_type,
-            skill_path=skill_path, fetch_file=fetch_file)
-    except Exception as e:  # noqa: BLE001 - 解析失败不得阻断主链路
-        base = {"available": False, "source": TASKBOOK_BASELINE_SOURCE,
-                "reason": f"taskbook baseline resolve failed: {e}",
-                "repo_key": repo_key, "branch": branch, "path": "",
-                "version": "unknown", "content": ""}
-    try:
-        check = build_taskbook_version_check(skill_dir, skill_name, base)
-    except Exception as e:  # noqa: BLE001 - 比对失败不得阻断主链路
-        check = {"source": TASKBOOK_BASELINE_SOURCE, "available": False,
-                 "fork": False, "kind": "check_error",
-                 "package": "unknown", "baseline": "unknown",
-                 "repo_key": repo_key, "branch": branch, "path": "",
-                 "reason": f"taskbook version check failed: {e}"}
-    return base, check
 
 def build_skill_source(skill_dir: str, skill_name: str, skill_id: int = 0,
                        scope: str = "", skill_type: str = "") -> dict:

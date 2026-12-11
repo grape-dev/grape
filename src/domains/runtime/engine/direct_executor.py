@@ -223,28 +223,6 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
                 })
         except Exception:
             pass
-        # Issue #6209 W3：任务书仓内基线比对结论（对齐/分叉/不可用）落 agent_logs，
-        # 消费 evt["_skill_version_fork"]（分叉结构化明细）——不再是无读侧的死键。
-        try:
-            _tb_fork = evt.get("_skill_version_fork") or {}
-            _tb_meta = _sk_mat.get("taskbook") or {}
-            if _tb_fork.get("fork"):
-                agent_logs.append({
-                    "time": datetime.utcnow().isoformat(),
-                    "type": "skill_version_fork",
-                    "msg": str(_tb_fork.get("summary") or ""),
-                })
-            elif _tb_meta:
-                # 对齐/不可用同样带两处版本与来源，保证 AC3 追溯完整（不再仅 reason/kind）。
-                from src.domains.runtime.engine.dispatch_decision import (
-                    format_skill_version_fork_detail)
-                agent_logs.append({
-                    "time": datetime.utcnow().isoformat(),
-                    "type": "skill_version_check",
-                    "msg": format_skill_version_fork_detail(_tb_meta),
-                })
-        except Exception:
-            pass
     # Issue #887：direct 端执行前一致性硬校验——绑定 skill 未物化而工位本地缓存
     # 存在其它技能时拒绝执行（fail-fast，显式报错，不静默跑错流程）。
     # 契约键缺失（物化异常降级）→ 显式告警后放行，不静默当作通过。

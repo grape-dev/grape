@@ -9087,9 +9087,6 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 if _sk:
                     _primary_meta["skill_id"] = int(_skill_id)
                     _primary_meta["scope"] = _sk.get("scope") or ""
-                    # Issue #6209：记录仓内技能归属与注册路径，供任务书仓内基线解析。
-                    _primary_meta["skill_path"] = _sk.get("skill_path") or skill_name or ""
-                    _primary_meta["owner_id"] = _sk.get("owner_id") or ""
                     _okey = _sk.get("file_path") or ""
                     if _okey:
                         # OBS 技能：zip 根 = {skill_name}/，原子解压到 ws/.skills/
@@ -9162,67 +9159,6 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 skill_type=agent_type, skill_id=lambda: _primary_meta.get("skill_id") or 0)
             # 降级标注写入 evt（_execute_agent_inner 落事件 agent_logs）
             evt["_skill_materialize"] = _mat
-            # Issue #6209：任务书引用目标仓/分支内基线版本比对（仅 repo scope，避免
-            # 官方/用户技能被误判）。解析失败/不可用 → 不阻断，仅记录来源。
-            _tb_check = {}
-            if _primary_meta.get("scope") == "repo" and skill_name:
-                try:
-                    from src.domains.runtime.engine.skill_materialize import (
-                        evaluate_taskbook_version)
-                    # Issue #6209 review：`evt["_target_repo"]` 全仓无生产写入方（仅测试
-                    # 注入），真实目标仓经 env_extra（GRAPE_TARGET_REPO*）或
-                    # resolve_dispatch_context 注入；worker 侧同源读环境变量。先取
-                    # evt._env_extra 快照，缺失再二次解析，避免跨仓场景静默回退
-                    # 宿主/属主仓致基线不可用 fail-open。
-                    _evt_ext_tb = evt.get("_env_extra") or {}
-                    if not isinstance(_evt_ext_tb, dict):
-                        _evt_ext_tb = {}
-                    _tb_repo = str(_evt_ext_tb.get("GRAPE_TARGET_REPO") or "")
-                    _tb_branch = str(_evt_ext_tb.get("GRAPE_TARGET_REPO_BRANCH") or "")
-                    if not _tb_repo or not _tb_branch:
-                        try:
-                            from src.domains.runtime.engine.target_repo_dispatch import (
-                                resolve_dispatch_context)
-                            _scene = (evt.get("_pr_sub_scene_id")
-                                      or evt.get("scene_id") or "")
-                            _tgt = (resolve_dispatch_context(
-                                repo_key, _issue, _scene).get("target") or {})
-                            if _tgt.get("repo_key"):
-                                _tb_repo = _tgt["repo_key"]
-                                _tb_branch = _tgt.get("branch") or ""
-                        except Exception as _te:
-                            log.warning(f"direct taskbook target resolve failed: {_te}")
-                    if not _tb_repo:
-                        _tb_repo = str(_primary_meta.get("owner_id") or repo_key)
-                    # 仅目标仓 == 宿主仓时才回退宿主工作分支；跨仓场景回退会误取
-                    # 宿主分支判错基线（Issue #6209 review [低]）。
-                    if not _tb_branch and _tb_repo == repo_key:
-                        try:
-                            from src.domains.runtime.engine.repogit import (
-                                _read_scene_work_branch)
-                            _tb_branch = _read_scene_work_branch(repo_key, _issue) or ""
-                        except Exception:
-                            pass
-                    _, _tb_check = evaluate_taskbook_version(
-                        skill_dir, skill_name, repo_key=_tb_repo, branch=_tb_branch,
-                        agent_type=agent_type,
-                        skill_path=_primary_meta.get("skill_path") or "")
-                    _mat["taskbook"] = _tb_check
-                    _mat["version_ok"] = not _tb_check.get("fork")
-                    from src.domains.runtime.engine.dispatch_decision import (
-                        build_skill_version_fork_detail,
-                        format_skill_version_fork_detail)
-                    _tb_line = format_skill_version_fork_detail(_tb_check)
-                    if _tb_check.get("fork"):
-                        # 分叉载荷结构化明细进 evt，供 direct_executor 落 agent_logs。
-                        evt["_skill_version_fork"] = build_skill_version_fork_detail(
-                            _tb_check)
-                        log.error("direct skill version fork: " + str(_tb_line))
-                    else:
-                        # 对齐/不可用同样留痕（结构化 + 日志），W3 不再只覆盖分叉路径。
-                        log.info("direct skill version baseline: " + str(_tb_line))
-                except Exception as _tbe:
-                    log.warning(f"direct taskbook baseline check failed: {_tbe}")
             if _mat.get("status") in ("fallback", "degraded"):
                 _id_hint = ""
                 if _mat.get("skill_id"):
@@ -9280,7 +9216,6 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
             evt[SKILL_CONSISTENCY_KEY] = verify_skill_execution_consistency(
                 skill_name or "", skill_dir, skill_fallback=_mat_fb,
                 extra_scan_dirs=_extra_dirs,
-                taskbook_check=(_mat.get("taskbook") or None),
                 skill_origin=str(evt.get("_skill_origin") or ""))
         except Exception as _sc_e:
             log.warning(f"direct skill consistency verify failed: {_sc_e}")
