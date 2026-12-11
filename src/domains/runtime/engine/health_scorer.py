@@ -290,8 +290,8 @@ def _snapshot_read_lock():
         if _is_mysql_backend():
             from contextlib import nullcontext
             return nullcontext()
-    except Exception:  # noqa: BLE001 - 探测失败按 SQLite 保守处理
-        pass
+    except Exception as _e:  # noqa: BLE001 - 探测失败按 SQLite 保守处理
+        log.debug(f"health_scorer: mysql backend probe failed, fall back to sqlite: {_e}")
     return _lock()
 
 
@@ -843,8 +843,8 @@ def _write_auto_reset(runtime_id: int, stats: dict, score: int,
     except Exception as e:  # noqa: BLE001 - 自愈写入失败不得阻断健康分主链路
         try:
             _db().rollback()
-        except Exception:  # noqa: BLE001 - 回滚失败只影响本条连接，继续降级
-            pass
+        except Exception as _re:  # noqa: BLE001 - 回滚失败只影响本条连接，继续降级
+            log.debug(f"health_scorer: rollback after sandbox auto reset failure failed: {_re}")
         log.warning(f"health_scorer: sandbox auto reset write failed for runtime={runtime_id}: {e}")
         return ""
     if _sandbox_auto_reset_total is not None:

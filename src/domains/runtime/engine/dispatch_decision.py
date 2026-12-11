@@ -509,7 +509,8 @@ def evaluate_engine_dispatch_batch(runtime_ids: list, thresholds: dict | None = 
     for rid in runtime_ids or []:
         try:
             _rid = int(rid)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as _re:
+            log.debug(f"dispatch decision: skip non-numeric runtime id {rid!r}: {_re}")
             continue
         if not _rid or _rid in seen:
             continue
