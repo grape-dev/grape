@@ -4710,6 +4710,7 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
     from src.domains.mgmt.user.db import (
         resolve_managed_repo_key, managed_repo_exists,
         set_managed_repo_host_user, reconcile_credential_host_status,
+        get_host_status,
     )
     from src.kernel.repo_key import parse_repo_key
 
@@ -4764,6 +4765,8 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         "host_user_id": _target,
         "is_hosted": bool(state.get("complete")),
         "missing": state.get("missing", []),
+        # F3：help/api/02-repos.md 出参声明 host_status，补绑后回读托管状态，消除文档-实现漂移
+        "host_status": get_host_status(repo_key) or "",
     }
 
 
