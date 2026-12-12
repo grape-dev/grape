@@ -61,6 +61,11 @@ MAX_ACTOR = _env_int("GRAPE_FAILURE_INFO_MAX_ACTOR", 200)
 MAX_FIRST_FRAME = _env_int("GRAPE_FAILURE_INFO_MAX_FIRST_FRAME", 300)
 # 模块名（dotted path）独立上限，不回用 MAX_FIRST_FRAME 的语义。
 MAX_MODULE = _env_int("GRAPE_FAILURE_INFO_MAX_MODULE", 300)
+# Issue #6564：逐引擎失败诊断的引擎数上限。
+# <undecided: 需要生产环境单事件引擎数峰值测量>
+# 暂作临时工作值 50（env GRAPE_FAILURE_INFO_MAX_ENGINES 可覆盖）；
+# 定案所需证据：生产环境单事件引擎数峰值统计 + 可读性评估；
+# 定案后本注释移除 <undecided> 占位，见 docs/issue-6564/pending-values.md。
 MAX_ENGINES = _env_int("GRAPE_FAILURE_INFO_MAX_ENGINES", 50)
 
 _ATTRIBUTION_KEYS = ("module", "port", "first_frame")

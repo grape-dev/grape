@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Optional, Protocol
+import os
+from typing import Protocol
 
 from ..channel.capability import Capability
 from ..channel.message import InboundMessage, OutboundMessage, SendResult
@@ -66,6 +67,12 @@ _BIND_FAILURE_NEXT = {
     "no_platform_user": "回复 /绑定 重新发起，或回复 /help 查看帮助。",
     "db_error": "回复 /绑定 重新发起，或回复 /help 查看帮助。",
 }
+# Issue #6574：连续绑定失败达到阈值时追加 /help 兜底提示。
+# <undecided: 需要用户重试行为分析确定「追加兜底提示」的最佳触发次数>
+# 暂作临时工作值 2（env GRAPE_BIND_FAIL_HINT_THRESHOLD 可覆盖）；
+# 定案所需证据：用户重试行为统计 + 兜底提示有效性测量；
+# 定案后本注释移除 <undecided> 占位，见 docs/issue-6574/pending-values.md。
+BIND_FAIL_HINT_THRESHOLD = int(os.environ.get("GRAPE_BIND_FAIL_HINT_THRESHOLD", "2") or "2")
 
 
 def bind_failure_text(channel_type: str, reason: str, fail_count: int = 1) -> str:
@@ -74,7 +81,7 @@ def bind_failure_text(channel_type: str, reason: str, fail_count: int = 1) -> st
     detail = _BIND_FAILURE_DETAIL.get(reason, _BIND_FAILURE_DETAIL["db_error"])
     next_step = _BIND_FAILURE_NEXT.get(reason, _BIND_FAILURE_NEXT["db_error"])
     text = f"绑定失败：{label}{detail}\n{next_step}"
-    if fail_count >= 2:
+    if fail_count >= BIND_FAIL_HINT_THRESHOLD:
         text += (f"\n已连续 {fail_count} 次绑定失败，"
                  "回复 /help 查看完整帮助，或联系管理员协助处理。")
     return text
