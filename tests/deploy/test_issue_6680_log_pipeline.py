@@ -90,11 +90,13 @@ class TestComposeAlloyService:
         # 短语法 "- host:container:ro" 与长语法 {mode: ro} 都认
         assert ":ro" in joined or '"mode": "ro"' in joined, "socket 与容器目录必须只读挂载"
 
-    def test_every_stack_service_loads_stack_level_env_file(self):
+    def test_alloy_loads_stack_env_file_like_app_services(self):
         # 审查硬违规：alloy 此前缺 env_file ../.env，GRAPE_LOKI_URL 写入栈级 .env 读不到，
-        # 日志会静默送错 Loki。栈内五个服务必须统一挂载。
-        for name, svc in _compose()["services"].items():
-            env_files = svc.get("env_file", [])
+        # 日志会静默送错 Loki。须与四个应用服务同一挂载（nginx 为纯反代镜像，不参与）。
+        compose = _compose()
+        for name in ("grape-server", "grape-event-server", "grape-worker-server",
+                     "grape-insight-server", "alloy"):
+            env_files = compose["services"][name].get("env_file", [])
             assert any(e.get("path") == "../.env" for e in env_files), \
                 f"{name} 缺栈级 ../.env：栈级 .env 的覆盖值对该服务不可达"
 

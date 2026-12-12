@@ -6,7 +6,8 @@
 //
 // 链路：discovery.docker 发现容器 → discovery.relabel 映射 service_name/env/job →
 // loki.source.docker 经 docker socket 直读 json-file 日志 → loki.write 推 LGTM Loki。
-// 环境变量由 docker-compose.yml 注入：
+// 环境变量经栈级 ../.env 注入（docker-compose.yml env_file，与四应用服务同一口径），
+// 未设时由下方 coalesce 回落 beta 缺省：
 //   GRAPE_ENV     标签 env（默认 beta）
 //   GRAPE_JOB     标签 job（默认 grape-beta，与现网 nginx 流的 job 口径一致）
 //   GRAPE_LOKI_URL Loki push 地址（默认 beta 可达的 LGTM Loki）
@@ -26,7 +27,15 @@ discovery.relabel "grape" {
   targets = discovery.docker.grape.targets
 
   // 容器名 → service_name（compose 容器名带前导斜杠，regex 按整值匹配；
-  // 不匹配的容器不落 target_label，靠最后的 keep 规则丢弃）
+  // 不匹配的容器不落 target_label，靠最后的 keep 规则丢弃）。
+  // 三个 grape-<role>-server 容器共用一条捕获规则（新增同类容器只改此处 regex）；
+  // mgmt 与网关的容器名不规则，单独映射。
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/grape-(event|worker|insight)-server"
+    target_label  = "service_name"
+    replacement   = "grape-$1"
+  }
   rule {
     source_labels = ["__meta_docker_container_name"]
     regex         = "/grape-server"
@@ -35,37 +44,20 @@ discovery.relabel "grape" {
   }
   rule {
     source_labels = ["__meta_docker_container_name"]
-    regex         = "/grape-event-server"
-    target_label  = "service_name"
-    replacement   = "grape-event"
-  }
-  rule {
-    source_labels = ["__meta_docker_container_name"]
-    regex         = "/grape-worker-server"
-    target_label  = "service_name"
-    replacement   = "grape-worker"
-  }
-  rule {
-    source_labels = ["__meta_docker_container_name"]
-    regex         = "/grape-insight-server"
-    target_label  = "service_name"
-    replacement   = "grape-insight"
-  }
-  rule {
-    source_labels = ["__meta_docker_container_name"]
     regex         = "/grape-nginx"
     target_label  = "service_name"
     replacement   = "nginx-gateway"
   }
 
-  // env / job 标签（source_labels 为空 + regex 缺省匹配空值 = 无条件写入）
+  // env / job 标签（source_labels 为空 + regex 缺省匹配空值 = 无条件写入；
+  // 变量来自 ../.env，未设时 coalesce 回落 beta 缺省）
   rule {
     target_label = "env"
-    replacement  = sys.env("GRAPE_ENV")
+    replacement  = coalesce(sys.env("GRAPE_ENV"), "beta")
   }
   rule {
     target_label = "job"
-    replacement  = sys.env("GRAPE_JOB")
+    replacement  = coalesce(sys.env("GRAPE_JOB"), "grape-beta")
   }
 
   // 只保留映射成功的五容器：其余容器的 service_name 为空，keep 正则不匹配即丢弃
@@ -86,6 +78,6 @@ loki.source.docker "grape" {
 
 loki.write "default" {
   endpoint {
-    url = sys.env("GRAPE_LOKI_URL")
+    url = coalesce(sys.env("GRAPE_LOKI_URL"), "http://172.16.12.78:3100/loki/api/v1/push")
   }
 }

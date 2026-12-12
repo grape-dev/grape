@@ -193,12 +193,13 @@ services:
       - grape-worker-server
       - grape-insight-server
       - nginx
-    environment:
-      # env/job 标签与现网口径对齐（{env="beta", service_name="grape-mgmt"} 可查）
-      - GRAPE_ENV=${GRAPE_ENV:-beta}
-      - GRAPE_JOB=${GRAPE_JOB:-grape-beta}
-      # LGTM Loki push 地址，beta 网段默认 172.16.12.78:3100，可被 .env 覆盖
-      - GRAPE_LOKI_URL=${GRAPE_LOKI_URL:-http://172.16.12.78:3100/loki/api/v1/push}
+    # GRAPE_ENV/GRAPE_JOB/GRAPE_LOKI_URL 统一经栈级 ../.env 注入（与其余服务同一口径）；
+    # 不在 environment 插值——插值只读 deploy/.env 且 environment 优先级高于 env_file，
+    # 挂两处时栈级覆盖值会被插值默认覆盖（Issue #6680 复审修正）。beta 缺省由
+    # alloy-config.compose.alloy 内的 coalesce 回落。
+    env_file:
+      - path: ../.env
+        required: false
     volumes:
       - ./alloy-config.compose.alloy:/etc/alloy/config.alloy:ro
       # 发现与直读都走 socket；容器目录只读挂载兜底（json-file 轮转排查/未来切文件直读）
@@ -207,8 +208,7 @@ services:
     restart: unless-stopped
     logging: *default-logging
     command:
-      ["run", "--server.http.listen-addr=0.0.0.0:12345",
-       "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+      ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
 
 volumes:
   grape-data:
