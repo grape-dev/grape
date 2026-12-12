@@ -247,3 +247,51 @@ def test_backfill_fake_success_is_reported_fail(monkeypatch):
 
     assert module.run(apply=True) == 1
     assert len(client.posts) == 1, "仍应尝试写入一次"
+
+
+def test_pull_comment_405_fallback_reads_back_linked_issue(monkeypatch):
+    """405 回退写到关联 Issue 后，回读必须按关联 Issue 号。
+
+    旧实现按 PR 号回读 /issues/{PR}/comments，会把已成功写入关联 Issue 的评论判为
+    未落库（假 502）。列表回读是不可用单条通道时的真实分支。
+    """
+    def _vcs(provider, method, url, token, body=None):
+        if method == "POST" and url.endswith("/pulls/40/comments"):
+            raise HTTPException(status_code=405, detail={"message": "merged"})
+        if method == "GET" and url.endswith("/pulls/40"):
+            return {"number": 40, "title": "fix: #80 linked issue"}
+        if method == "POST" and url.endswith("/issues/80/comments"):
+            return {"id": 456}
+        if method == "GET" and "/comments/456" in url:
+            raise HTTPException(status_code=405, detail={"message": "flat unavailable"})
+        if method == "GET" and url.split("?", 1)[0].endswith("/issues/40/comments"):
+            return []
+        if method == "GET" and url.split("?", 1)[0].endswith("/issues/80/comments"):
+            return [{"id": 456, "body": "x"}]
+        raise HTTPException(status_code=404, detail={"message": "not found"})
+
+    _patch(monkeypatch, _vcs)
+    resp = gra.create_pull_comment("o", "r", 40, gra.CommentBody(body="x"),
+                                   user={"username": "u"}, p="gitcode")
+    assert resp["id"] == 456
+    assert resp["comment_target"]["number"] == 80
+
+
+def test_merge_verdict_comment_no_linked_issue_fails_closed(monkeypatch):
+    """终裁评论 405 回退无唯一关联 Issue → fail-closed，不写同号 Issue。"""
+    posted = []
+
+    def _vcs(provider, method, url, token, body=None):
+        if method == "POST":
+            posted.append(url)
+            if url.endswith("/pulls/9/comments"):
+                raise HTTPException(status_code=405, detail={"message": "merged"})
+        if method == "GET" and url.endswith("/pulls/9"):
+            return {"number": 9, "title": "no linked issue here"}
+        return {"id": 1}
+
+    _patch(monkeypatch, _vcs)
+    out = gra._post_merge_verdict_comment("gitcode", "o", "r", 9, "reviewed1", "merge1", "tok")
+    assert out["ok"] is False
+    assert out["reason"] == "verdict_comment_no_linked_issue"
+    assert all("/issues/" not in u for u in posted), "无关联 Issue 时不得回退写同号 Issue"

@@ -5667,8 +5667,9 @@ def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
 
     正文由 ``pipeline.verdict_comment`` 统一构造（verdict/reviewed_head/merge_head
     与幂等标记）。``reviewed_head``/``merge_head`` 为空时不发送——缺 head 的终裁
-    评论无法取证，宁可结构化报告失败也不落一条空凭据。PR 评论通道 404/405 时回退
-    同号 Issue 线程，并显式标注 ``target_object=issue`` / ``cross_issue=true``。
+    评论无法取证，宁可结构化报告失败也不落一条空凭据。PR 评论通道 404/405 时先解析
+    唯一关联 Issue 再回退（Issue #6615：PR 与 Issue 号段独立，同号回退会写错对象），
+    并显式标注 ``target_object=issue`` / ``cross_issue=true``；无关联或歧义 fail-closed。
     """
     from src.domains.runtime.pipeline.verdict_comment import (
         VERDICT_PASS, build_verdict_body)
@@ -5683,24 +5684,45 @@ def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
                               _reviewed, _merged)
     primary_scope = _pull_comment_primary_scope(p)
     comments_path = f"/{_pr_comment_endpoint(p)}/{number}/comments"
-    fallback_path = None if _pr_comment_endpoint(p) == "issues" else f"/issues/{number}/comments"
+    can_fallback = _pr_comment_endpoint(p) != "issues"
     target_scope = primary_scope
+    target_number = number
     fallback = {"used": False, "target_object": "pull_request", "number": number}
     try:
         resp = _vcs_req(p, "POST", _vcs_url(owner, repo, comments_path, None, p),
                         token, {"body": body})
     except HTTPException as exc:
         status = getattr(exc, "status_code", None)
-        if not (fallback_path and status in (404, 405)):
+        if not (can_fallback and status in (404, 405)):
             return {"ok": False, "stage": "create", "http_status": status,
                     "reason": "verdict_comment_create_failed",
                     "message": str(getattr(exc, "detail", exc))[:400],
                     "fallback": fallback}
+        try:
+            _pr_detail = _vcs_req(
+                p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
+        except HTTPException as _lookup_err:
+            return {"ok": False, "stage": "fallback_lookup", "http_status": status,
+                    "lookup_status": getattr(_lookup_err, "status_code", None),
+                    "reason": "verdict_comment_linked_issue_unresolved",
+                    "message": ("PR detail fetch failed; fail-closed, no verdict "
+                                "comment written"),
+                    "fallback": fallback}
+        from src.domains.runtime.vcs.issue_ref_filter import unique_linked_issue
+        _linked = unique_linked_issue(_pr_detail)
+        if _linked is None:
+            return {"ok": False, "stage": "fallback_lookup", "http_status": status,
+                    "reason": "verdict_comment_no_linked_issue",
+                    "message": ("no unambiguous linked Issue; fallback to "
+                                "/issues/{PR number}/comments forbidden"),
+                    "fallback": fallback}
         target_scope = "issues"
+        target_number = _linked
+        fallback_path = f"/issues/{_linked}/comments"
         fallback = {"used": True, "from": "pull_request", "to": "issue",
-                    "target_object": "issue", "number": number,
+                    "target_object": "issue", "number": _linked,
                     "http_status": status, "cross_issue": True}
-        log.warning(f"Issue #6584 merge verdict comment {status} on {comments_path} "
+        log.warning(f"Issue #6584/#6615 merge verdict comment {status} on {comments_path} "
                     f"→ explicit cross-object fallback to {fallback_path}")
         try:
             resp = _vcs_req(p, "POST", _vcs_url(owner, repo, fallback_path, None, p),
@@ -5717,7 +5739,7 @@ def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
                 "message": "上游合并后评论创建未返回数字 note_id",
                 "upstream_response": _redact_upstream_snippet(resp),
                 "fallback": fallback}
-    readback = _readback_comment_by_id(p, owner, repo, number, target_scope,
+    readback = _readback_comment_by_id(p, owner, repo, target_number, target_scope,
                                        comment_id, token)
     if readback is None:
         return {"ok": False, "stage": "readback", "reason": "verdict_comment_not_persisted",
@@ -5972,6 +5994,9 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     _fallback_info = {"used": False, "target_object": "pull_request", "number": number}
     # 台账落点：正常写入 PR；405 回退改写到关联 Issue，两者号段不同须分别记账。
     _ledger_issue = str(number)
+    # 回读目标号：正常为 PR 号；405 回退写入关联 Issue 后改用该 Issue 号（否则会拿
+    # PR 号去 /issues/{PR}/comments 回读，把已落库的评论判成假 502）。
+    _readback_number = number
     try:
         resp = _vcs_req(p, "POST", _vcs_url(owner, repo, _comments_path, None, p),
                         _token, {"body": _body})
@@ -6023,6 +6048,7 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
                 })
             _fallback_path = f"/issues/{_linked_number}/comments"
             _ledger_issue = str(_linked_number)
+            _readback_number = _linked_number
             _target_scope = "issues"
             _fallback_info = {"used": True, "from": "pull_request", "to": "issue",
                               "target_object": "issue", "number": _linked_number,
@@ -6044,16 +6070,18 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
                     f"no numeric note_id in upstream response")
         raise HTTPException(status_code=502,
                             detail=_pull_comment_unverified_detail(
-                                resp, _target_object, number))
+                                resp, _target_object, _readback_number))
     # Issue #6584：拿到 id 后还要在写入同通道按 id 单条回读；回读不到即失败。
     # 单条通道不可用时由 `_readback_comment_by_id` 回退同通道列表确认。
-    _readback = _readback_comment_by_id(p, owner, repo, number, _target_scope,
+    # 回读目标号必须与写入落点同号：405 回退写到关联 Issue 时用 _readback_number，
+    # 否则按 PR 号回读会把已成功写入关联 Issue 的评论判为未落库（假 502）。
+    _readback = _readback_comment_by_id(p, owner, repo, _readback_number, _target_scope,
                                         _comment_id, _token)
     if _readback is None:
         log.warning(f"Issue #6584 PR comment create readback failed on "
-                    f"{owner}/{repo}#{number} id={_comment_id} scope={_target_scope}")
+                    f"{owner}/{repo}#{_readback_number} id={_comment_id} scope={_target_scope}")
         raise HTTPException(status_code=502, detail=_comment_not_persisted_detail(
-            _target_object, number, _comment_id,
+            _target_object, _readback_number, _comment_id,
             fallback=_fallback_info, upstream=resp))
     if _fallback_info.get("used"):
         resp = {**resp, "comment_target": _fallback_info}
