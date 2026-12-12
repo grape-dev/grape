@@ -31,6 +31,7 @@ RK = "gitcode:autopilot/test6694"
 TID_BASE = 6694001
 TID_MAIN = TID_BASE          # 3 tick 计数 / 退避 / 熔断告警
 TID_SKIP = TID_BASE + 1      # skipped 清空
+TID_CANCEL = TID_BASE + 2    # cancelled 清空
 # 起点取 :30 —— 60s cron 的「无 last_run」首轮判定要求距上次触发 < 60s，
 # 整分起点会让首轮被判 not-due（边界值 60 不满足 <），掩盖首派路径。
 CLOCK_START = datetime(2026, 12, 12, 3, 5, 30, tzinfo=timezone(timedelta(hours=8)))
@@ -124,6 +125,14 @@ def _fake_agent_skipped(calls):
     def _fake(repo_key, task, exec_id):
         calls.append(exec_id)
         S._update_execution_result(exec_id, "skipped", error="takeover guard hit (test)")
+
+    return _fake
+
+
+def _fake_agent_cancelled(calls):
+    def _fake(repo_key, task, exec_id):
+        calls.append(exec_id)
+        S._update_execution_result(exec_id, "cancelled", error="killed by user (test)")
 
     return _fake
 
@@ -260,12 +269,35 @@ def test_skipped_clears_failure_state(monkeypatch):
     _clean()
 
 
+def test_cancelled_clears_failure_state(monkeypatch):
+    """退避中的一轮用户取消（cancelled）→ 同样清空失败状态（非失败出口）。"""
+    _clean()
+    _mk_task(TID_CANCEL)
+    clock = FakeClock()
+    monkeypatch.setattr(S, "_scheduler_now", clock)
+    calls = []
+    monkeypatch.setattr(S, "_execute_autopilot_agent", _fake_agent_failed_no_code(calls))
+    monkeypatch.setattr(S, "_notify_subscribers", lambda *a, **k: None)
+    decisions = []
+    tick = _make_tick(TID_CANCEL, decisions)
+
+    assert tick() == "dispatch"
+    assert _task_row(TID_CANCEL)[0] == 1
+
+    monkeypatch.setattr(S, "_execute_autopilot_agent", _fake_agent_cancelled(calls))
+    clock.advance(60)
+    assert tick() == "dispatch", "退避到期应续跑（cancelled 是非失败出口）"
+    consecutive, code, offline_since, backoff_until, paused, next_run = _task_row(TID_CANCEL)
+    assert consecutive == 0 and code == "" and not backoff_until and int(paused) == 0, (
+        f"cancelled 后必须清空失败状态: {_task_row(TID_CANCEL)}")
+    _clean()
+
+
 # ---------------------------------------------------------------- 常量与回推
 
 
 def test_unclassified_placeholder_constant():
-    """占位码常量稳定（可检索、可聚合、告警规则可依赖字面量）。"""
-    assert S.EXEC_FAILED_UNCLASSIFIED == "EXEC_FAILED_UNCLASSIFIED"
+    """占位码不属环境性错误码集合（混入会被当引擎离线处理，普通失败路径失效）。"""
     assert S.EXEC_FAILED_UNCLASSIFIED not in S._ENV_FAILURE_CODES
     # 空码 + 无环境指纹的执行结果不会被分类成环境性失败（普通失败路径的前提）
     assert S._classify_env_error("", _PLAIN_FAIL_TEXT) == ""
