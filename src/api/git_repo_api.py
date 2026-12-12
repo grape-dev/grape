@@ -951,6 +951,7 @@ def _comment_not_persisted_detail(target_object: str, number, comment_id,
     """create 回读不到评论的错误详情（目标对象/编号/回退分支/HTTP 状态显式可判别）。"""
     detail = {
         "code": 502,
+        "error_code": "comment_not_persisted",
         "verified": False,
         "target_object": target_object,
         "number": number,
@@ -988,6 +989,7 @@ def _pull_comment_unverified_detail(resp, target_object: str = "pull_request",
     _list_hint = "issues comments list" if _is_issue else "pulls comments list"
     return {
         "code": 502,
+        "error_code": "comment_not_persisted",
         "verified": False,
         "target_object": target_object,
         "number": number,
@@ -5988,7 +5990,7 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     _token = _repo_token(owner, repo, user, p)
     _primary_scope = _pull_comment_primary_scope(p)
     _target_scope = _primary_scope
-    # Issue #6584：回退写的是同号 Issue 线程，目标对象已不是 PR；必须显式标注，
+    # Issue #6584：回退写的是唯一关联 Issue 线程，目标对象已不是 PR；必须显式标注，
     # 不得把跨对象写入伪装成 PR 评论成功。
     _fallback_info = {"used": False, "target_object": "pull_request", "number": number}
     # 台账落点：正常写入 PR；405 回退改写到关联 Issue，两者号段不同须分别记账。

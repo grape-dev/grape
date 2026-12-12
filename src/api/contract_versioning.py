@@ -45,7 +45,7 @@ from typing import NamedTuple
 # 属**既有对外响应字段类型/语义变更** → 必须递进版本 + x-changelog breaking 登记。
 # 调用方迁移：严格按 int 类型断言的消费者需容忍 string（`synthetic:` 前缀与真实编号不相交）；
 # 既有真实卡消费路径行为不变（number 仍为 int）。
-# Issues #3591/#3589 的响应语义变更（awaiting-input 终态 409 / PR 评论 405 回退唯一关联
+# Issues #6591/#6584 的响应语义变更（awaiting-input 终态 409 / PR 评论 405 回退唯一关联
 # Issue / 评论创建按 id 回读）同属未发布的 2.3.1rc1 测试线：版本策略的合法递进只到每个
 # 目标号的 a1/b1/rc1，rc 线内不再产生新版本号（见 legal_successors），故随 2.3.1 发布
 # 公告统一携带，CONTRACT_VERSION 保持 rc1。

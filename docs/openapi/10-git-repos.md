@@ -556,7 +556,7 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 ### GET/POST /api/git-repo/{owner}/{repo}/pulls/{number}/comments
 
 - **GET**：返回 PR 行内评论数组 `[{"id":1,"body":"LGTM","path":"a.py","line":5,"user":{"username":"x"},"created_at":"..."}]`。Issue #3608：默认 `order=desc`（按时间倒序回读最新一页，`page=1` 即最新窗口）；显式 `order=asc` 保留旧升序透传行为（仅透传显式给定的分页参数）；环境变量 `GRAPE_PR_COMMENTS_ORDER_DEFAULT=asc` 可整体回切默认值（消费方过渡期通道，破坏性变更已登记 breaking_changes 第 4 条）
-- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。Issue #6615：PR 已合并时上游返回 405，本接口回退到关联 Issue 评论端点；无唯一关联 Issue 时返回 **422** + `error_code=pr_comment_no_linked_issue`（PR 与 Issue 号段独立，不回退到同号 Issue）。Issue #3608/#6584：上游 2xx 后按 `comment_id` 回读验证，回读不到返回 **502** + `error_code=comment_not_persisted`（含脱敏 upstream 响应摘要供诊断）。
+- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。Issue #6615：PR 已合并时上游返回 405，本接口回退到关联 Issue 评论端点；无唯一关联 Issue 时返回 **422** + `error_code=pr_comment_no_linked_issue`；PR 详情拉取失败、无法解析关联 Issue 时返回 **422** + `error_code=pr_comment_linked_issue_unresolved`（PR 与 Issue 号段独立，不回退到同号 Issue）。Issue #3608/#6584：上游 2xx 后按 `comment_id` 回读验证，回读不到返回 **502** + `error_code=comment_not_persisted`（含脱敏 upstream 响应摘要供诊断）。
 - **PUT /pulls/{number}/comments/{discussion_id}**：标记 resolved → 更新后的评论对象。
 
 ### GET /api/git-repo/{owner}/{repo}/pulls/{number}/files
