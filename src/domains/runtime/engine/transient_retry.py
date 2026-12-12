@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine.skill_materialize import SKILL_REPULL_CAUSE
 
 # 上游瞬时特征（小写匹配）。保守面：未命中任何特征 → 不重试。
 # 独命中，要求与网络/流/鉴权上下文佐证，避免普通业务失败文本误分类为可重试。
@@ -74,7 +75,8 @@ TASK_FAILURE = "task_failure"
 #: Issue #6695：绑定技能未物化且注册源重拉未落地——技能在注册源里、只是本轮工位
 #: 没落下，换引擎或换 worker 重派会重新下发取包通道并重新物化，属派发途中的错误
 #: 而非任务内容错误（注册源根本没有该技能才落 TASK_FAILURE 终态）。
-SKILL_MATERIALIZE = "skill_materialize_transient"
+#: 单一定义源在 skill_materialize（拒执行文案与归类必须同一个字符串，各写一份会静默漂移）。
+SKILL_MATERIALIZE = SKILL_REPULL_CAUSE
 
 MODEL_CONFIG_ALERT = "MODEL_CONFIG_ALERT"
 #: 累计窗口（秒）：24h 内反复命中同一配置错位才算「配置故障」，跨窗重置

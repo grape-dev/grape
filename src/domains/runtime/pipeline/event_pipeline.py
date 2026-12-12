@@ -10467,8 +10467,10 @@ def _direct_repull_skill(skill_dir: str, skill_name: str, primary, meta: dict,
     """direct 侧按注册源重拉绑定技能（Issue #6695）。
 
     取包通道就是本函数已在用的同一来源解析（``primary``：OBS zip / 注册目录 /
-    官方目录），不新增通道。拉到即重新物化；拉不到则返回可重试原因码，供失败
-    归类判为派发错误（换引擎/worker 重派）而非任务内容错误。
+    官方目录），不新增通道。``primary`` 解析不出 zip 时（存量行 ``skill_id=0`` 只带
+    ``_skill_obs_key``，本次取包瞬时失败）仍按那把键再代拉一次——键在手上说明注册源
+    里有它，取不到属瞬时，不能记成绑定非法。拉到即重新物化；拉不到则返回可重试
+    原因码，供失败归类判为派发错误（换引擎/worker 重派）而非任务内容错误。
     """
     from src.domains.runtime.engine.skill_materialize import repull_registered_skill
     meta = meta or {}
@@ -10477,11 +10479,21 @@ def _direct_repull_skill(skill_dir: str, skill_name: str, primary, meta: dict,
         kind, payload = primary()
     except Exception as _e:
         log.warning(f"direct skill re-pull source resolve failed for {skill_name}: {_e}")
+    _obs_key = str(meta.get("obs_key") or "")
+
+    def _fetch_zip():
+        if kind == "zip" and payload:
+            return payload
+        if _obs_key:
+            from src.domains.runtime.storage import get_skill_zip_bytes
+            return get_skill_zip_bytes(_obs_key)
+        return None
+
     _out = repull_registered_skill(
         skill_dir, skill_name,
         skill_id=int(meta.get("skill_id") or 0),
         scope=str(meta.get("scope") or ""),
-        fetch_zip=(lambda: payload) if kind == "zip" and payload else None,
+        fetch_zip=_fetch_zip if (_obs_key or (kind == "zip" and payload)) else None,
         source_dir=payload if kind == "dir" and payload else "",
         meta=mat if isinstance(mat, dict) else {}, stage="direct")
     log.warning(f"direct skill re-pull {skill_name}: status={_out.get('status')} "
@@ -10628,6 +10640,10 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 # 不新增通道；无键 → 保持「按名找官方目录」既有降级。
                 _okey_bridge = evt.get("_skill_obs_key") or ""
                 if _okey_bridge:
+                    # Issue #6695：任务行写明的 OBS 键本身就是「注册源里有这个技能」的
+                    # 证据（存量行 skill_id=0，注册表查不到行）。记进 meta，重拉才能用
+                    # 同一把键代拉；否则取包瞬时失败没有证据可依，会被判成绑定非法落终态。
+                    _primary_meta["obs_key"] = str(_okey_bridge)
                     from src.domains.runtime.storage import get_skill_zip_bytes
                     _zip = get_skill_zip_bytes(_okey_bridge)
                     if _zip:

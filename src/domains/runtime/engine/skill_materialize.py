@@ -340,12 +340,16 @@ SKILL_BINDING_CAUSE = "skill_binding_invalid"
 
 #: 重拉限速：注册源与 OBS 是共享读资源，无上限重拉会把「单工位缺技能」放大成
 #: 注册源读风暴。计数在取包之前扣减——取包失败同样算一次。
+#: 口径是**单进程**：窗口保存在进程内存里，worker/引擎各自计数，集群总次数 = 进程数 ×
+#: 额度。重派本身就会换进程，这条限速只压住「同一进程反复为重派失败的任务取包」，
+#: 用于让共享读资源免遭单点打爆，不是集群级配额。
 REPULL_MAX_ENV = "GRAPE_SKILL_REPULL_MAX"
 REPULL_WINDOW_ENV = "GRAPE_SKILL_REPULL_WINDOW"
 _REPULL_MAX_DEFAULT = 3
 _REPULL_WINDOW_DEFAULT = 3600
 
 _repull_guard = threading.Lock()
+#: skill_name → 本进程内的取包时间戳（monotonic）。窗口外的戳与空键在每次取用/复位时淘汰。
 _repull_history: dict = {}
 
 def _repull_int_env(name: str, default: int) -> int:
@@ -355,22 +359,78 @@ def _repull_int_env(name: str, default: int) -> int:
         return default
 
 def _repull_take_window(skill_name: str, now: float) -> tuple:
-    """占用一次窗口配额，返回 ``(allowed, used, cap)``（used 含本次）。"""
+    """占用一次窗口配额，返回 ``(allowed, used, cap)``（used 含本次）。
+
+    同一技能名窗口过期的键会被清掉——限速表不能随技能名只增不减。
+    """
     cap = _repull_int_env(REPULL_MAX_ENV, _REPULL_MAX_DEFAULT)
     window = _repull_int_env(REPULL_WINDOW_ENV, _REPULL_WINDOW_DEFAULT)
     with _repull_guard:
-        stamps = [t for t in (_repull_history.get(skill_name) or [])
-                  if now - t < window]
+        for _name in [n for n, ts in _repull_history.items()
+                      if not [t for t in (ts or []) if now - t < window]]:
+            _repull_history.pop(_name, None)
+        stamps = list(_repull_history.get(skill_name) or [])
         used = len(stamps) + 1
         if used <= cap:
             stamps.append(now)
-        _repull_history[skill_name] = stamps
+            _repull_history[skill_name] = stamps
     return used <= cap, used, cap
 
 def reset_skill_repull_window() -> None:
     """清空限速窗口（仅测试与运维手工复位使用）。"""
     with _repull_guard:
         _repull_history.clear()
+
+def _repull_fetch_and_install(skills_root: str, name: str, *, scope: str,
+                              fetch_zip=None, source_dir: str = "",
+                              meta: dict | None = None) -> tuple:
+    """取包 + 原子物化 + 落地复验，返回 ``(ok, detail, source)``（Issue #6695）。
+
+    注册源的两条取包通道都试：zip 先打（worker 预签名 URL / ``__obs_key__`` 代拉、
+    direct 服务端取包），未落地再用注册目录。``source`` 记录本轮实际用过的通道，
+    与 ``ok`` 无关——轨迹要能看出重拉走的是哪条路。
+    """
+    _meta = meta if isinstance(meta, dict) else {}
+    ok = False
+    detail = ""
+    source = ""
+    raw: bytes | None = None
+    if callable(fetch_zip):
+        try:
+            raw = fetch_zip()
+        except Exception as e:  # noqa: BLE001 - 取包失败按未取到处理，异常不逃逸
+            raw = None
+            detail = f"registry zip fetch raised: {e}"
+        if raw:
+            source = "obs_zip"
+            _ok, installed, reason = materialize_skill_zip_atomic(
+                skills_root, raw, scope=scope, meta=_meta)
+            if not _ok:
+                detail = f"zip materialize failed: {reason}"
+            elif name not in installed:
+                detail = (f"registry package lacks bound skill '{name}' "
+                          f"(installed: {', '.join(installed[:5])})")
+            else:
+                ok = True
+        elif not detail:
+            detail = "registry zip fetch returned no content"
+    else:
+        detail = ("dispatch carried no fetch channel for the bound skill; "
+                  "the next dispatch re-issues it")
+    if not ok and source_dir:
+        ok2, reason2 = materialize_skill_dir_atomic(
+            skills_root, name, source_dir, scope=scope, meta=_meta)
+        source = source or "registry_dir"
+        if ok2:
+            ok = True
+            detail = ""
+        elif not detail:
+            detail = f"registry dir materialize failed: {reason2}"
+    if ok and not os.path.isfile(os.path.join(skills_root, name, "SKILL.md")):
+        ok = False
+        detail = f"bound skill '{name}' still absent after re-pull"
+    return ok, (detail or "")[:300], source
+
 
 def repull_registered_skill(skills_root: str, skill_name: str, *,
                             skill_id=0, scope: str = "", fetch_zip=None,
@@ -384,8 +444,10 @@ def repull_registered_skill(skills_root: str, skill_name: str, *,
 
     返回 ``status`` / ``cause`` / ``attempts`` / ``rate_limited`` / ``source`` /
     ``detail``（外加 ``skill`` / ``skill_id`` / ``scope`` / ``stage`` 供轨迹留痕）：
-    ``cause == SKILL_REPULL_CAUSE`` 表示应归为可重试派发错误；
-    ``cause == SKILL_BINDING_CAUSE`` 表示应保持拒执行终态。
+    ``cause == SKILL_REPULL_CAUSE`` 表示应归为可重试派发错误（本轮尝试过但没落地，
+    或被限速跳过）；``cause == SKILL_BINDING_CAUSE`` 表示应保持拒执行终态；
+    ``status == "ok"`` 时 ``cause`` 为空——落了地就不该留可重派原因码，复检若仍
+    不通过要按复检自己的结论判。
     """
     name = (skill_name or "").strip()
     out = {"status": "failed", "cause": SKILL_BINDING_CAUSE, "attempts": 0,
@@ -411,51 +473,25 @@ def repull_registered_skill(skills_root: str, skill_name: str, *,
                          f"window; defer to next dispatch")
         _log_fallback.warning(f"[skill] re-pull throttled: skill={name} "
                               f"skill_id={out['skill_id']} scope={out['scope'] or '-'} "
-                              f"attempts={used}/{cap} stage={stage or '-'}")
+                              f"attempts={used}/{cap} stage={stage or '-'} pid={os.getpid()}")
         return out
-    _meta = meta if isinstance(meta, dict) else {}
     try:
-        if callable(fetch_zip):
-            raw = fetch_zip()
-            if raw:
-                ok, installed, reason = materialize_skill_zip_atomic(
-                    skills_root, raw, scope=out["scope"], meta=_meta)
-                out["source"] = "obs_zip"
-                if not ok:
-                    out["detail"] = (f"zip materialize failed: {reason}")[:300]
-                elif name not in installed:
-                    out["detail"] = (f"registry package lacks bound skill '{name}' "
-                                     f"(installed: {', '.join(installed[:5])})")[:300]
-                else:
-                    ok = True
-            else:
-                ok = False
-                out["detail"] = "registry zip fetch returned no content"
-        else:
-            ok = False
-            out["detail"] = ("dispatch carried no fetch channel for the bound skill; "
-                             "the next dispatch re-issues it")
-        if not ok and source_dir:
-            ok2, reason2 = materialize_skill_dir_atomic(
-                skills_root, name, source_dir, scope=out["scope"], meta=_meta)
-            out["source"] = out["source"] or "registry_dir"
-            if ok2:
-                ok = True
-                out["detail"] = ""
-            elif not out["detail"]:
-                out["detail"] = (f"registry dir materialize failed: {reason2}")[:300]
-        if ok and not os.path.isfile(os.path.join(skills_root, name, "SKILL.md")):
-            ok = False
-            out["detail"] = f"bound skill '{name}' still absent after re-pull"
+        ok, detail, source = _repull_fetch_and_install(
+            skills_root, name, scope=out["scope"], fetch_zip=fetch_zip,
+            source_dir=source_dir, meta=meta)
     except Exception as e:  # noqa: BLE001 - 重拉是自愈通道，不得逃逸成未捕获异常
-        ok = False
-        out["detail"] = f"re-pull raised: {e}"[:300]
+        ok, detail, source = False, f"re-pull raised: {e}"[:300], ""
     out["status"] = "ok" if ok else "failed"
+    out["detail"] = detail
+    out["source"] = source
+    if ok:
+        out["cause"] = ""
     _log_fallback.warning(
         f"[skill] re-pull {'ok' if ok else 'failed'}: skill={name} "
         f"skill_id={out['skill_id']} scope={out['scope'] or '-'} "
         f"source={out['source'] or '-'} attempts={used}/{cap} "
-        f"stage={stage or '-'} detail={(out['detail'] or '-')[:200]}")
+        f"stage={stage or '-'} pid={os.getpid()} "
+        f"detail={(out['detail'] or '-')[:200]}")
     return out
 
 CLI_REFERENCE_DIRNAME = "_cli-reference"

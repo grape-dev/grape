@@ -266,8 +266,10 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
             from src.domains.runtime.engine.skill_materialize import (
                 SKILL_REPULL_CAUSE as _REPULL_CAUSE)
         except Exception:
-            _REPULL_CAUSE = "skill_materialize_transient"
-        if task_id and str(_sv_887.get("cause") or "") == _REPULL_CAUSE:
+            # 原因码模块不可导入 → 不带码，落既有拒执行终态；不猜字面量（#887 fail-closed）。
+            _REPULL_CAUSE = ""
+        if (task_id and _REPULL_CAUSE
+                and str(_sv_887.get("cause") or "") == _REPULL_CAUSE):
             try:
                 from src.domains.runtime.engine.transient_retry import retry_transient_task
                 if retry_transient_task(task_id, 1, _sv_err):
