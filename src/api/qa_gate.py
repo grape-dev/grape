@@ -397,6 +397,44 @@ def pipeline_has_qa_node(repo_key: str, issue_number) -> bool:
         return False
 
 
+_HEAD_PAYLOAD_FIELDS = ("delivery_sha", "_review_head_sha", "review_head_sha",
+                        "head_sha", "_qa_verdict_head_sha", "reviewed_head_sha",
+                        "_reviewed_head_sha")
+
+
+def _qa_event_reviewed_head(payload) -> str:
+    """qa 事件载荷里的被审 head。
+
+    取值同源：顶层 head 字段 → ``_env_extra.GRAPE_REVIEW_HEAD_SHA``（派发注入）
+    → PR 对象 head。任一处缺失或非 sha → 空串（调用方按 stale-unknown 放行）。
+    """
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            return ""
+    if not isinstance(payload, dict):
+        return ""
+    from src.kernel.sha_snapshot import MIN_SHA_LEN as _min
+
+    for _key in _HEAD_PAYLOAD_FIELDS:
+        _val = str(payload.get(_key) or "").strip().lower()
+        if len(_val) >= _min:
+            return _val
+    _ext = payload.get("_env_extra")
+    if isinstance(_ext, dict):
+        _val = str(_ext.get("GRAPE_REVIEW_HEAD_SHA") or "").strip().lower()
+        if len(_val) >= _min:
+            return _val
+    _pr = payload.get("pull_request") or payload.get("merge_request") or {}
+    if isinstance(_pr, dict):
+        _head = _pr.get("head") if isinstance(_pr.get("head"), dict) else {}
+        _val = str(_head.get("sha") or _pr.get("sha") or "").strip().lower()
+        if len(_val) >= _min:
+            return _val
+    return ""
+
+
 def latest_qa_event(repo_key: str, issue_number) -> dict | None:
     """该 Issue 同一流水线最新一条 qa 事件（按 seq 最大）。无记录/异常返回 None。"""
     _tags = _issue_tags(issue_number)
@@ -426,12 +464,18 @@ def latest_qa_event(repo_key: str, issue_number) -> dict | None:
         # Issue #6133：扩展列 seq,status,result,summary,structured_output,
         # exit_code,duration,failure_info；旧库回退到 5/4 列时按长度兜底。
         _failure_info = _fail_info(_row[7]) if len(_row) > 7 and _row[7] else {}
+        # Issue #6585：完整查询在末尾追加 payload，用于取被审 head；旧库回退查询
+        # 无该列时留空，由合入门禁按 stale-unknown 放行。
+        _reviewed_head = ""
+        if len(_row) > 8 and _row[8]:
+            _reviewed_head = _qa_event_reviewed_head(_row[8])
         return {"seq": int(_row[0] or 0), "status": (_row[1] or "").strip(),
                 "result": _row[2] or "", "summary": _row[3] or "",
                 "structured": _structured,
                 "exit_code": _row[5] if len(_row) > 5 else None,
                 "duration": _row[6] if len(_row) > 6 else None,
-                "failure_info": _failure_info}
+                "failure_info": _failure_info,
+                "reviewed_head": _reviewed_head}
     except Exception as _e:
         log.warning(f"qa gate: latest qa event query failed {repo_key}/#{issue_number}: {_e}")
         return None
@@ -892,7 +936,7 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
                "status": "", "conclusion": "", "conclusion_text": "",
                "verdict": "", "reason": "", "reason_code": "",
                "infra_cause": "", "duration": None, "terminal": False,
-               "skip_reason": ""}
+               "skip_reason": "", "reviewed_head": ""}
     try:
         if not _issue_tags(issue_number):
             return _result
@@ -912,7 +956,8 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
         _evt = latest_qa_event(repo_key, issue_number)
         if not _evt:
             return _result
-        _result.update(event_seq=_evt.get("seq") or 0, status=_evt.get("status") or "")
+        _result.update(event_seq=_evt.get("seq") or 0, status=_evt.get("status") or "",
+                       reviewed_head=_evt.get("reviewed_head") or "")
         # Issue #6133：一次检测同时拿到 verdict 与 infra 明细，结构化列
         # exit_code/duration/failure_info 一并参与归一，避免只靠 result 文本；
         # Issue #5442：正文引用仍与 verdict 同源单次取值，保证头体一致。

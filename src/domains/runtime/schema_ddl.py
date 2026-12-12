@@ -323,6 +323,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     agent_session_id  TEXT NOT NULL,        -- 外键 -> devops_agent_session.id
     runtime_id        INTEGER NOT NULL,     -- 确定路由 -> agent_runtimes.id
     event_seq         INTEGER,              -- 关联 events 表 seq
+    event_seq_unmapped INTEGER NOT NULL DEFAULT 0, -- Issue #6573：1=event_seq 因已被其它任务占用而清空（借号拦截），任务仍可执行
     issue_id          TEXT DEFAULT '',      -- 关联 event.json pipeline 段
     repo_key          TEXT DEFAULT '',
     agent_type        TEXT DEFAULT '',

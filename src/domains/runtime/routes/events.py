@@ -673,6 +673,11 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         except Exception:
             _failure_info = None
     result["failure_info"] = _failure_info
+    # Issue #6573：超时独立终态结论以 completion_reason 暴露（timeout_failed 落库时写入
+    # failure_info），与普通 failed 区分；无该字段的历史事件保持空串。
+    result["completion_reason"] = (
+        (_failure_info or {}).get("completion_reason", "")
+        if isinstance(_failure_info, dict) else "")
     # 系统留痕（重派/停滞/阻塞）不是执行载体：详情页据此重定向到原事件，
     # 否则直接打开留痕 seq 仍是「无引擎 / 无日志」空页（QA #5402 F-1）。
     # 只补展示字段，不改 payload 投影。
@@ -799,6 +804,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     engine_instance = ""
     engine_device = ""
     engine_ip = ""
+    engine_name = ""
     runtime_id = 0
     _scene_bound = False
     try:
@@ -806,10 +812,23 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         runtime_id = 0
         with db_lock:
             c2 = db.cursor()
+            # Issue #6573：event_seq 反查 runtime 前先做归属一致性校验——只认与事件
+            # 同仓库/同角色的任务。seq 借号（历史错位行指向他引擎任务）时不再把
+            # 另一引擎的 runtime 回填到本事件，避免归因连带污染。
+            _rt_where = ["event_seq=?", "runtime_id IS NOT NULL", "runtime_id>0"]
+            _rt_params = [seq]
+            _evt_repo = row[1] or ""
+            _evt_agent = row[5] or ""
+            if _evt_repo:
+                _rt_where.append("repo_key=?")
+                _rt_params.append(_evt_repo)
+            if _evt_agent:
+                _rt_where.append("agent_type=?")
+                _rt_params.append(_evt_agent)
             c2.execute(
-                "SELECT runtime_id FROM agent_tasks WHERE event_seq=? AND runtime_id IS NOT NULL AND runtime_id>0 "
-                "ORDER BY created_at DESC LIMIT 1",
-                (seq,))
+                "SELECT runtime_id FROM agent_tasks WHERE " + " AND ".join(_rt_where)
+                + " ORDER BY created_at DESC, id DESC LIMIT 1",
+                tuple(_rt_params))
             tr = c2.fetchone()
             if tr:
                 runtime_id = tr[0]
@@ -841,6 +860,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                 if ar:
                     # Issue #701：engine_device 下发凭据自定义名 rc.name；
                     # engine_instance 派生仍用 device_name（实例唯一名标识符，供 resolve 匹配）
+                    engine_name = ar[0] or ""
                     engine_instance = instance_name(ar[0] or "engine", ar[2] or "", ar[1] or 0)
                     engine_device = ar[3] or ""
                     engine_ip = ar[4] or ""
@@ -892,6 +912,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                         ar2 = c2.fetchone()
                     if ar2:
                         # Issue #701：engine_device = rc.name（凭据自定义名）；instance 派生仍用 device_name
+                        engine_name = ar2[0] or ""
                         engine_instance = instance_name(ar2[0] or "engine", ar2[2] or "", ar2[1] or 0)
                         engine_device = ar2[3] or ""
                         engine_ip = ar2[4] or ""
@@ -900,6 +921,12 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["engine_instance"] = engine_instance
     result["engine_device"] = engine_device
     result["engine_ip"] = engine_ip
+    # Issue #6537：事件级引擎归因结构化字段——runtime_id 为解析出的真实引擎实例 id
+    # （未派发/历史不可回溯时为 null），engine_type 为 descriptor canonical 引擎类型
+    # （atomcode/codearts/codearts-acp 等），不再依赖 engine_instance 展示字符串匹配。
+    from src.domains.runtime.event_store import canonical_engine_type
+    result["runtime_id"] = runtime_id or None
+    result["engine_type"] = canonical_engine_type(engine_name)
 
     engine_health = {"score": None, "total_tasks": 0, "failed_tasks": 0,
                      "consecutive_failures": 0, "heartbeat_alive": None}
@@ -924,10 +951,21 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     try:
         with db_lock:
             c4 = db.cursor()
+            # Issue #6573：与 runtime 反查同一归属口径，避免把借号的历史任务展示成
+            # 本事件的 task_id/status（跨引擎任务混入）。
+            _task_where = ["event_seq=?"]
+            _task_params = [seq]
+            if row[1]:
+                _task_where.append("repo_key=?")
+                _task_params.append(row[1])
+            if row[5]:
+                _task_where.append("agent_type=?")
+                _task_params.append(row[5])
             c4.execute(
                 "SELECT id, status, runtime_id, runtime_session_id, created_at, started_at, errors "
-                "FROM agent_tasks WHERE event_seq=? ORDER BY created_at DESC LIMIT 1",
-                (seq,))
+                "FROM agent_tasks WHERE " + " AND ".join(_task_where)
+                + " ORDER BY created_at DESC, id DESC LIMIT 1",
+                tuple(_task_params))
             tr3 = c4.fetchone()
             if tr3:
                 # #2790/#2747：errors 里的诊断条目（diagnostic=True）不冒充失败原因，
@@ -943,6 +981,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     except Exception:
         pass
     result["task"] = task_info
+    # Issue #6537：detail 顶层 task_id 回填，与 events list 行字段一致（seq ↔ task 双向可查）。
+    result["task_id"] = task_info.get("task_id") or ""
 
     # Issue #1255：执行模型展示（用量优先、配置模型回落，与 task-logs info 同一取值函数）
     try:
@@ -4599,6 +4639,8 @@ def list_events(owner: str, repo: str,
                       issue: Annotated[str | None, Query(description="Filter by issue: `n`/`#n`/`##n` normalized to `#n`; same scope as the issues views (excludes entity_type='pull_request'); `#pr_<n>` passthrough; empty or `#0` returns an empty result")] = None,
                       issue_number: Annotated[str | None, Query(description="Issue #6027: alias of `issue` (same normalization/scope), aligning the `events` group with the `issues` group naming. Pass either `issue` or `issue_number`; passing both with different normalized targets returns 400.")] = None,
                       seq: Annotated[int | None, Query(ge=1, description="Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with the effective issue filter (`issue` or `issue_number`) when both are given; page offset is ignored")] = None,
+                      engine_type: Annotated[str | None, Query(description="Issue #6537: filter by engine type (descriptor canonical, e.g. atomcode/codearts/codearts-acp; display aliases such as aishell accepted). Matches the event's executing engine from agent_tasks.runtime_id → agent_runtimes.name; events with no recorded engine (historical) are excluded.")] = None,
+                      runtime_id: Annotated[int | None, Query(ge=1, description="Issue #6537: filter by executing engine runtime_id (agent_tasks.runtime_id of the event's latest tasked run). ANDed with the other filters.")] = None,
                       user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates_ci, same_repo_key
     repo_key = to_repo_key(f"{owner}/{repo}")
@@ -4661,6 +4703,35 @@ def list_events(owner: str, repo: str,
         where_clauses.append("e.seq=?")
         params.append(seq)
 
+    # Issue #6537：事件执行引擎归属——取该事件最新一次带 runtime_id 的任务
+    # （agent_tasks.runtime_id>0，广播/未认领的 0 不算）。与 detail 一致，只认
+    # 与事件同仓库/同角色的任务（Issue #6573）：seq 借号时不会把他引擎的
+    # runtime 回填到本事件。事件 agent_type 为空时不限角色。
+    _rt_id_sub = ("(SELECT t.runtime_id FROM agent_tasks t WHERE t.event_seq=e.seq "
+                  "AND t.repo_key=e.repo_key "
+                  "AND (e.agent_type IS NULL OR e.agent_type='' OR t.agent_type=e.agent_type) "
+                  "AND t.runtime_id IS NOT NULL AND t.runtime_id>0 "
+                  "ORDER BY t.created_at DESC, t.id DESC LIMIT 1)")
+    # Issue #6537：引擎维度过滤。engine_type 展开成 canonical+aliases，匹配
+    # ``agent_runtimes.name`` 的两种形态：本地 worker 上报的一段 canonical 名（等值），
+    # 云引擎四段 ``engine:template:provider:provider_id``（首段命中 ``name:%``）。
+    # 以冒号切首段，``codearts`` 不会吞 ``codearts-acp``（两者首段不同）。
+    if runtime_id is not None:
+        where_clauses.append(f"{_rt_id_sub}=?")
+        params.append(runtime_id)
+    if engine_type:
+        from src.domains.runtime.event_store import engine_type_query_names, escape_like_literal
+        _et_names = engine_type_query_names(engine_type)
+        if not _et_names:
+            return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
+        # 用户输入可能是未注册引擎名，拼 LIKE 模式前按 mysql_compat 规则 3 转义并声明
+        # ESCAPE '|'：未转义时 `%`/`_` 会被当通配符（如 engine_type=% 匹配一切带冒号的名字）。
+        _et_match = " OR ".join("(ar.name=? OR ar.name LIKE ? ESCAPE '|')" for _ in _et_names)
+        where_clauses.append(
+            f"EXISTS (SELECT 1 FROM agent_runtimes ar WHERE ar.id={_rt_id_sub} AND ({_et_match}))")
+        for _n in _et_names:
+            params.extend([_n, f"{escape_like_literal(_n)}:%"])
+
     where_sql = " AND ".join(where_clauses)
 
     with db_lock:
@@ -4674,17 +4745,22 @@ def list_events(owner: str, repo: str,
             offset = 0 if seq is not None else (page - 1) * page_size
             # Issue #476：列表补 result / issue_id / task_id（LEFT JOIN 取最新 task）
             # result 摘要由前端截断展示；task_id 为空表示未关联任务（仍可跳 Issue）
+            # Issue #6537：行补 runtime_id / engine_type（引擎归因结构化字段）
             c.execute(
                 f"SELECT e.seq, e.event_type, e.agent_type, e.title, e.summary, e.status, e.created_at, "
                 f"e.result, e.issue_id, "
-                f"(SELECT t.id FROM agent_tasks t WHERE t.event_seq=e.seq ORDER BY t.created_at DESC LIMIT 1) AS task_id "
+                f"(SELECT t.id FROM agent_tasks t WHERE t.event_seq=e.seq ORDER BY t.created_at DESC, t.id DESC LIMIT 1) AS task_id, "
+                f"{_rt_id_sub} AS runtime_id, "
+                f"(SELECT ar.name FROM agent_runtimes ar WHERE ar.id={_rt_id_sub}) AS runtime_name "
                 f"FROM events e WHERE {where_sql} ORDER BY e.seq DESC LIMIT ? OFFSET ?",
                 params + [page_size, offset]
             )
+            from src.domains.runtime.event_store import canonical_engine_type
             events = [
                 {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "", "title": r[3] or r[1],
                  "summary": r[4] or r[3] or r[1], "status": r[5], "created_at": normalize_event_time(r[6]),
-                 "result": r[7] or "", "issue_id": r[8] or "", "task_id": r[9] or ""}
+                 "result": r[7] or "", "issue_id": r[8] or "", "task_id": r[9] or "",
+                 "runtime_id": r[10] or None, "engine_type": canonical_engine_type(r[11])}
                 for r in c.fetchall()
             ]
         except Exception:

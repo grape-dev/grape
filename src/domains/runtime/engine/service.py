@@ -524,7 +524,8 @@ def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0
 
 
 def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = "", task_user_id=0,
-                                  *, require_broadcast: bool = True) -> bool:
+                                  *, require_broadcast: bool = True,
+                                  probe_errors: list | None = None) -> bool:
     """检查 pool_engine_ids 中的引擎是否有任何一个能真正认领该 tag 的任务。
 
     检查维度：在线 + healthy + probe_status + 心跳新鲜（Issue #259）+ 后端健康态
@@ -542,6 +543,9 @@ def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = ""
     Issue #5935：``require_broadcast`` 仅池/非定向语境为 True；定向 claim 传 False，
     避免把可被定向认领但关闭广播的引擎误判为不可达。
 
+    Issue #6564 W2：``probe_errors`` 非空时，逐引擎事实探测抛异常的元素记入；调用方据
+    此区分「确认全不可达」与「探测故障」——后者不可当成不可达处理（fail-open）。
+
     Lock contract（Issue #259 Optional）：调用方必须已持有 db_lock。
     所有调用点（claim / claim_by_tag / _check_stale_queued_tasks）均在 with db_lock 块内调用。
     """
@@ -552,8 +556,25 @@ def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = ""
                                    require_broadcast=require_broadcast)
         except Exception as e:  # noqa: BLE001 - 单引擎事实探测失败跳过该引擎
             log.debug(f"service: engine facts probe failed engine={eid} tag={tag}: {e}")
+            if probe_errors is not None:
+                probe_errors.append(eid)
             continue
-        if _facts and _facts["usable"]:
+        if _facts is None:
+            # Issue #6564 W2：None 既可能是引擎行缺失（永久错误），也可能是行存在但
+            # DB/能力取数失败（瞬时抖动）。后者不可当成不可达——记 probe error 交调用方
+            # fail-open，避免持续读失败在重试耗尽后误判死。
+            _row_exists = True
+            try:
+                c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (int(eid),))
+                _row_exists = bool(c.fetchone())
+            except Exception:  # noqa: BLE001 - 无法判定按行存在 fail-open
+                _row_exists = True
+            if _row_exists:
+                log.debug(f"service: engine facts unreadable engine={eid} tag={tag}")
+                if probe_errors is not None:
+                    probe_errors.append(eid)
+            continue
+        if _facts["usable"]:
             return True
     return False
 
@@ -584,8 +605,37 @@ def _sync_event_failed(seq, reason: str, exit_code: int = 1, completed_at: str =
         log.warning(f"_sync_event_failed failed for seq={seq}: {_e}")
 
 
+def _engine_failure_detail(c, eid, name: str, bucket: str, facts: dict | None) -> dict:
+    """单引擎失败诊断体：引擎 id/名、归类桶、设备与实例名（供 failure_info 结构化）。
+
+    设备名取自 ``agent_runtimes.credential_id → runtime_credentials.device_name``；
+    实例名由引擎名、设备名与凭据 id 派生。查询异常时留空，不阻断判死。
+    Lock contract：调用方已持有 db_lock。
+    """
+    _device = ""
+    _cid = int((facts or {}).get("cred") or 0)
+    if _cid:
+        try:
+            c.execute("SELECT COALESCE(device_name,'') FROM runtime_credentials WHERE id=?",
+                      (_cid,))
+            _row = c.fetchone()
+            if _row:
+                _device = _row[0] or ""
+        except Exception:  # noqa: BLE001 - 诊断字段缺失不阻断判死
+            _device = ""
+    _instance = ""
+    try:
+        from src.domains.runtime.engine.instances import instance_name
+        _instance = instance_name(name or "engine", _device, _cid)
+    except Exception:  # noqa: BLE001 - 同上
+        _instance = ""
+    return {"engine_id": int(eid), "engine_name": name, "bucket": bucket,
+            "engine_device": _device, "engine_instance": _instance}
+
+
 def _classify_pool_unreachable_reasons(c, engine_ids: list, pool_tag: str = "",
-                                       repo_key: str = "", task_user_id=0) -> dict:
+                                       repo_key: str = "", task_user_id=0,
+                                       *, collect: list | None = None) -> dict:
     """Issue #1487 / #3635：逐引擎归类不可达原因，供失败文案分类展示。
 
     判定与 ``_engine_facts`` 同源，分类（互斥，取首个命中）：
@@ -596,11 +646,19 @@ def _classify_pool_unreachable_reasons(c, engine_ids: list, pool_tag: str = "",
     - scope_mismatch：repo/user scope 不匹配
     - engine_missing：绑定的引擎行在 agent_runtimes 已不存在（Issue #5098，永久错误）
     - unclassified：所有尺子都通过却仍被判不可达（防御分类漏网，绝不归 offline）
+    ``collect``：传入 list 时逐引擎追加结构诊断体（见 ``_engine_failure_detail``），
+    供 failure_info 机器可读，不改返回结构。
     Lock contract：调用方已持有 db_lock。
     """
     _buckets = {"offline": [], "stale_heartbeat": [], "backend_degraded": [],
                 "no_tag": [], "scope_mismatch": [], "engine_missing": [],
                 "unclassified": []}
+
+    def _place(bucket: str, name: str, eid, facts: dict | None):
+        _buckets[bucket].append(name)
+        if collect is not None:
+            collect.append(_engine_failure_detail(c, eid, name, bucket, facts))
+
     for _eid in engine_ids:
         try:
             _f = _engine_facts(c, _eid, pool_tag, repo_key, task_user_id)
@@ -615,33 +673,33 @@ def _classify_pool_unreachable_reasons(c, engine_ids: list, pool_tag: str = "",
                 _row_exists = bool(c.fetchone())
             except Exception:
                 _row_exists = True
-            _buckets["engine_missing" if not _row_exists else "offline"].append(str(_eid))
+            _place("engine_missing" if not _row_exists else "offline", str(_eid), _eid, None)
             continue
         _name = _f["name"]
         if not _f["physical"]:
             if not _f["health_ok"]:
                 if _f["cred"] == 0 or _f["status"] not in ("online", "active"):
-                    _buckets["offline"].append(_name)
+                    _place("offline", _name, _eid, _f)
                 elif (_f["healthy"] if _f["healthy"] is not None else 0) != 1 \
                         or _f["probe"] not in ("ok", "pending", ""):
-                    _buckets["offline"].append(_name)
+                    _place("offline", _name, _eid, _f)
                 else:
-                    _buckets["stale_heartbeat"].append(_name)
+                    _place("stale_heartbeat", _name, _eid, _f)
             else:
                 # 健康但 probe 失败（远端跑不了活）
-                _buckets["offline"].append(_name)
+                _place("offline", _name, _eid, _f)
             continue
         if not _f["backend_ok"]:
-            _buckets["backend_degraded"].append(_name)
+            _place("backend_degraded", _name, _eid, _f)
             continue
         if not _f["tag_ok"]:
-            _buckets["no_tag"].append(_name)
+            _place("no_tag", _name, _eid, _f)
             continue
         if not _f["scope_ok"]:
-            _buckets["scope_mismatch"].append(_name)
+            _place("scope_mismatch", _name, _eid, _f)
             continue
         # 全部尺子通过：绝不再标 offline
-        _buckets["unclassified"].append(_name)
+        _place("unclassified", _name, _eid, _f)
     return _buckets
 
 
@@ -819,7 +877,8 @@ def _without_dispatch_retry(entries: list) -> list:
 
 
 def _write_dispatch_exhausted(c, task_id: str, reason: str, reason_detail: str,
-                              entries: list, prior: int, max_retries: int) -> str:
+                              entries: list, prior: int, max_retries: int,
+                              engine_details: list | None = None) -> str:
     """耗尽：落 exhausted 结构化记录 + 判死（failure_info 机器可读）。"""
     from src.domains.runtime.engine.transient_retry import DISPATCH_UNREACHABLE
     _exhausted = _dispatch_record(_DISPATCH_RETRY_EXHAUSTED_CODE, prior,
@@ -834,16 +893,19 @@ def _write_dispatch_exhausted(c, task_id: str, reason: str, reason_detail: str,
                   f"{reason_detail[:200]}")
     except Exception:
         pass
+    _failure_info = {
+        "error_type": "DispatchError", "phase": "dispatch",
+        "message": _final_reason, "error_class": DISPATCH_UNREACHABLE,
+        "retryable": True, "suggested_action": "redispatch",
+        "attempts": _attempts, "max": max_retries,
+    }
+    if engine_details:
+        _failure_info["engines"] = engine_details
     _fail_task_with_reason(
         c, task_id, _final_reason, datetime.now(timezone.utc).isoformat(),
         log_msg=f"task {task_id} failed: transient dispatch unreachable exhausted "
                 f"({_attempts}/{max_retries}, Issue #5098)",
-        failure_info={
-            "error_type": "DispatchError", "phase": "dispatch",
-            "message": _final_reason, "error_class": DISPATCH_UNREACHABLE,
-            "retryable": True, "suggested_action": "redispatch",
-            "attempts": _attempts, "max": max_retries,
-        },
+        failure_info=_failure_info,
         errors_value=json.dumps(_records, ensure_ascii=False))
     return "exhausted"
 
@@ -903,7 +965,8 @@ def _write_dispatch_park(c, task_id: str, state: dict, records: list, *,
 
 
 def _handle_dispatch_transient_unreachable(c, task_id: str, reason: str,
-                                           reason_detail: str) -> str:
+                                           reason_detail: str,
+                                           engine_details: list | None = None) -> str:
     """瞬时不可达 → 回队列 + 停放退避；耗尽 → 判死并写结构化失败体。
 
     返回 ``parked``（已停放，事件保持 pending）/ ``skipped``（非 queued 或已在停
@@ -938,7 +1001,8 @@ def _handle_dispatch_transient_unreachable(c, task_id: str, reason: str,
     _attempt = _prior + 1
     if _attempt > _max:
         return _write_dispatch_exhausted(c, task_id, reason, reason_detail,
-                                         _entries, _prior, _max)
+                                         _entries, _prior, _max,
+                                         engine_details=engine_details)
     _parked_until, _park_secs = _dispatch_park_seconds(_attempt)
     _records = _without_dispatch_retry(_entries)
     _records.append(_dispatch_record(_DISPATCH_RETRY_CODE, _attempt, _max,
@@ -967,8 +1031,9 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
     c 为调用方传入的已持有锁事务的 cursor；本函数内部 commit 并同步事件终态。
     """
     from datetime import datetime, timezone
+    _engine_details: list = []
     _buckets = _classify_pool_unreachable_reasons(
-        c, engine_ids, pool_tag, repo_key, task_user_id)
+        c, engine_ids, pool_tag, repo_key, task_user_id, collect=_engine_details)
     _parts = []
     if _buckets["offline"]:
         _parts.append(f"离线（{', '.join(_buckets['offline'])}）")
@@ -997,7 +1062,8 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
         _reason += f"；{note}"
     _transient = any(_buckets[_k] for _k in _DISPATCH_TRANSIENT_BUCKETS)
     if _transient:
-        _outcome = _handle_dispatch_transient_unreachable(c, task_id, _reason, _reason_detail)
+        _outcome = _handle_dispatch_transient_unreachable(
+            c, task_id, _reason, _reason_detail, engine_details=_engine_details)
         if _outcome in ("parked", "skipped", "exhausted"):
             return
         # immediate（配置关闭/状态不可读）→ 走下面瞬时类判死，仍然机器可读。
@@ -1016,6 +1082,8 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
         "retryable": bool(_hints.get("retryable")),
         "suggested_action": _hints.get("suggested_action", ""),
     }
+    if _engine_details:
+        _failure_info["engines"] = _engine_details
     if _hints.get("action_label"):
         _failure_info["action_label"] = _hints["action_label"]
     _fail_task_with_reason(
@@ -1023,6 +1091,60 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
         log_msg=f"task {task_id} failed: pool engines {engine_ids} all unreachable "
                 f"({_error_class}, grape#253)",
         failure_info=_failure_info)
+
+
+def _enqueue_explicit_pool_reachability_gate(c, *, task_id: str, engine_ids: list,
+                                             pool_tag: str, repo_key: str = "",
+                                             task_user_id: int = 0) -> str:
+    """Issue #6564：入队落库后对显式引擎集合/池绑定任务做一次物理可达性预检。
+
+    显式集合任务（runtime_id=0 + pool_engine_ids 非空）绕开 #4443 的 broadcast 池闸门
+    （``queue_starve.should_gate`` 只认 runtime_id=0 + pool_tag，从不校验集合成员），
+    集合内全部引擎物理不可达时仍落 queued，靠 claimer sweep 的 120s/900s 窗口收敛，
+    生产实测同一 sweep tick 批量终态（180s~2333s）。此处短路「出生即全灭」：
+
+    - 任一引擎物理可达 → 不动，保持 queued 由 claim 正常派发；
+    - 全部不可达 → 复用 ``_fail_task_pool_unreachable``（#5098 二分）：永久桶立即判死，
+      瞬时桶回队列 + 停放退避，二者都同步事件，不再进入长期空转。
+
+    探测复用 ``_check_pool_engines_reachable`` 的缓存与超时；``require_broadcast=False``
+    与显式集合认领口径（#5935/#5978）一致，避免把广播关闭但可被定向认领的引擎误判为
+    不可达。W2 fail-open：探测/取数异常一律跳过闸门、保持原 queued 交 sweep 兜底，
+    绝不因探测故障判死。Lock contract：调用方已持有 db_lock。
+
+    Returns:
+    - ``converged``：已按 #5098 收敛（判死或停放），调用方跳过后续闸门；
+    - ``keep``：集合内存在可达引擎，保持 queued，交 claim 正常派发；
+    - ``fail_open``：探测故障，跳过所有闸门保持 queued，交 sweep 兜底。
+    """
+    if not task_id or not engine_ids:
+        return "keep"
+    _probe_errors: list = []
+    try:
+        _reachable = _check_pool_engines_reachable(
+            engine_ids, pool_tag, repo_key=repo_key, task_user_id=task_user_id,
+            require_broadcast=False, probe_errors=_probe_errors)
+    except Exception as _probe_e:  # noqa: BLE001 - 探测故障 fail-open，不判死
+        log.warning(f"enqueue: explicit pool reachability probe failed, keep queued "
+                    f"task={task_id} engines={engine_ids} tag={pool_tag}: {_probe_e}")
+        return "fail_open"
+    if _reachable:
+        return "keep"
+    if _probe_errors:
+        # 单引擎事实探测抛异常时不可断言「全部不可用」——误判会停放本可派发的任务。
+        log.warning(f"enqueue: explicit pool reachability probe error(s), keep queued "
+                    f"task={task_id} engines={engine_ids} errors={_probe_errors} "
+                    f"tag={pool_tag}")
+        return "fail_open"
+    try:
+        _fail_task_pool_unreachable(
+            c, task_id, engine_ids, pool_tag, repo_key=repo_key,
+            task_user_id=task_user_id, explicit=True)
+        return "converged"
+    except Exception as _fail_e:  # noqa: BLE001 - 收敛故障 fail-open，不判死
+        log.warning(f"enqueue: explicit pool unreachable convergence failed, keep queued "
+                    f"task={task_id} engines={engine_ids}: {_fail_e}")
+        return "fail_open"
 
 
 def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
@@ -1485,7 +1607,9 @@ _TASK_COLUMNS = (
     "usage_json, started_at, completed_at, created_at, "
     # MR-2（2026-11-05）：W3C trace 上下文随任务行下发（worker 恢复同一 trace）；列缺失时
     # _avail 过滤自动跳过，老库兼容。
-    "trace_context"
+    "trace_context, "
+    # Issue #6573：event_seq 借号拦截标记（列缺失时 _avail 过滤自动跳过，老库兼容）。
+    "event_seq_unmapped"
 )
 
 # Issue #537：任务状态机口径（集中定义，防字面量漂移）。
@@ -2906,6 +3030,60 @@ def _collect_dispatch_attachments(repo_key: str, issue_id: str, agent_type: str)
     return collect_task_attachments(repo_key, issue_id, agent_type)
 
 
+def event_seq_owned_by_other_task(cursor, event_seq, *, repo_key="", issue_id="",
+                                  agent_type="", exclude_task_id=""):
+    """Issue #6573：判定 event_seq 是否已被其它逻辑任务占用（借号）。
+
+    归属 = (repo_key, issue_id, agent_type) 组合：同仓库/同 Issue/同角色的历史任务
+    （重派、占位复用）共享同一 seq 是合法的；任一项非空且不等，即说明该 seq 属于
+    另一台引擎的独立任务，此时不得落库借号。
+
+    权威归属取该 seq 最早创建的既有行（事件原始 owner）。借号行是别处后写入的污染行，
+    排序在 owner 之后；只与 owner 比对，owner 才能在「自身行 + 污染行共存」时被识别，
+    借号方则因身份不符被拦下。``exclude_task_id`` 为兼容既有调用点保留，其语义已由
+    权威行比对覆盖（owner 自身即权威行）。
+
+    返回占用方诊断 dict（``task_id``/``repo_key``/``issue_id``/``agent_type``）或 None。
+    cursor 必须与本次写入同事务，保证「检查 + 插入」之间无并发插入窗口。
+    """
+    if not event_seq:
+        return None
+    try:
+        cursor.execute(
+            "SELECT id, repo_key, issue_id, agent_type FROM agent_tasks "
+            "WHERE event_seq=? ORDER BY created_at ASC, id ASC",
+            (event_seq,))
+        rows = cursor.fetchall() or []
+    except Exception as e:  # noqa: BLE001 - 探列失败不阻断入队（保持历史行为）
+        log.warning(f"event_seq ownership probe failed seq={event_seq}: {e}")
+        return None
+    if not rows:
+        return None
+    _repo = (repo_key or "").strip()
+    _issue = (issue_id or "").strip()
+    _agent = (agent_type or "").strip()
+
+    def _conflict(_rk, _ii, _at):
+        # repo_key / agent_type 非空即强约束：跨仓库或跨角色的 seq 必属他任务。
+        if _repo and _rk and _repo != _rk:
+            return True
+        if _agent and _at and _agent != _at:
+            return True
+        # issue_id 允许一侧为空（历史行可能未回填），仅两侧非空且不等时判占用。
+        return bool(_issue and _ii and _issue != _ii)
+
+    _owner_id, _owner_rk, _owner_ii, _owner_at = rows[0]
+    _owner = {
+        "task_id": str(_owner_id or ""),
+        "repo_key": str(_owner_rk or "").strip(),
+        "issue_id": str(_owner_ii or "").strip(),
+        "agent_type": str(_owner_at or "").strip(),
+    }
+    if not _conflict(_owner["repo_key"], _owner["issue_id"], _owner["agent_type"]):
+        return None
+    return _owner
+
+
 def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                  runtime_session_id="", event_type="", account="", user_id=0,
                  repo_gitcode_token="", user_gitcode_token="", env_extra=None,
@@ -2947,6 +3125,7 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
     # scene 来源（用户显式绑定，#253 硬约束）→ 拒绝入队（宁失败不跑飞）；
     # auto 来源（系统自动选择）→ 降级 "" 全量广播 + 告警（可审计）；
     # directed 来源（Issue #2791 显式定向，pool 恒为单元素）→ 同 scene：拒绝入队。
+    _pei_653 = None
     if pool_engine_ids:
         try:
             _pei_653 = json.loads(pool_engine_ids)
@@ -3226,11 +3405,33 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
             c = _rt_db.cursor()
             _avail = _table_columns("agent_tasks")
             _insert_cols = [x for x in _TASK_COLUMNS_LIST if x not in _TASK_SIGNAL_COLUMNS and x in _avail]
+            # Issue #6573：event_seq 归属校验——只允许指向本任务（同仓库/同 Issue/同角色）
+            # 的事件。seq 已被其它逻辑任务占用时不得借号（否则按 seq 归因会把本引擎的
+            # 失败记到另一台引擎），清空 event_seq 并置 event_seq_unmapped，任务仍可执行。
+            _unmapped_event = None
+            _unmapped_event_seq = event_seq
+            if event_seq:
+                _unmapped_event = event_seq_owned_by_other_task(
+                    c, event_seq, repo_key=repo_key, issue_id=issue_id,
+                    agent_type=agent_type)
+                if _unmapped_event:
+                    log.warning(
+                        "enqueue_task: event_seq unmapped (seq owned by another task) "
+                        f"task_id={task_id} event_seq={event_seq} "
+                        f"occupied_task_id={_unmapped_event.get('task_id') or '-'} "
+                        f"occupied_repo_key={_unmapped_event.get('repo_key') or '-'} "
+                        f"occupied_issue_id={_unmapped_event.get('issue_id') or '-'} "
+                        f"occupied_agent_type={_unmapped_event.get('agent_type') or '-'} "
+                        f"task_repo_key={repo_key or '-'} task_issue_id={issue_id or '-'} "
+                        f"task_agent_type={agent_type or '-'}; cleared event_seq, "
+                        "set event_seq_unmapped=1 (Issue #6573)")
+                    event_seq = None
             _insert_vals = {
                 "id": task_id,
                 "agent_session_id": agent_session_id,
                 "runtime_id": runtime_id,
                 "event_seq": event_seq,
+                "event_seq_unmapped": 1 if _unmapped_event else 0,
                 "issue_id": issue_id or "", "repo_key": repo_key or "",
                 "agent_type": agent_type or "", "skill": skill or "",
                 # Issue #3914 B：解析出的权威 id 优先落列（PR 订阅等调用方传 0 时不再恒 0）
@@ -3262,8 +3463,14 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                 "pool_explicit": int(pool_explicit or 0),
                 "engine_priorities": engine_priorities or "",
                 "status": "queued", "exit_code": None, "result_text": "",
-                "errors": (json.dumps([_token_diag], ensure_ascii=False)
-                           if _token_diag else ""),
+                "errors": (json.dumps(
+                    ([_token_diag] if _token_diag else [])
+                    + ([{"code": "EVENT_SEQ_UNMAPPED",
+                         "event_seq": _unmapped_event_seq,
+                         "occupied_task_id": _unmapped_event.get("task_id") or ""}]
+                       if _unmapped_event else []),
+                    ensure_ascii=False)
+                    if (_token_diag or _unmapped_event) else ""),
                 "stderr": "",
                 "usage_json": "{}", "started_at": None, "completed_at": None,
                 "pending_since": None,
@@ -3311,8 +3518,28 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                 # 注册表冷启动 / 瞬态不可用（离线·满载·低健康分）不在此判死，交龄期扫描。
                 try:
                     from src.domains.runtime.engine import queue_starve as _qs
-                    if _qs.should_gate(runtime_id=runtime_id, pool_tag=pool_tag,
-                                       pool_agent_type=pool_agent_type):
+                    # Issue #6564：显式集合/池绑定任务（runtime_id=0 + pool_engine_ids
+                    # 非空）先做一次物理可达性预检，短路「出生即全灭」。全灭时由
+                    # _fail_task_pool_unreachable 按 #5098 收敛（永久判死/瞬时停放），
+                    # 已收敛的任务不再交给 broadcast 池闸门重复处理。
+                    _explicit_gate_applied = False
+                    _explicit_probe_failed = False
+                    _route_tag = (pool_tag or pool_agent_type or "").strip()
+                    from src.domains.runtime.engine.takeover_window import (
+                        normalize_engine_ids as _normalize_engine_ids,
+                    )
+                    _explicit_ids = _normalize_engine_ids(_pei_653)
+                    if _explicit_ids and int(runtime_id or 0) == 0:
+                        _gate_result = _enqueue_explicit_pool_reachability_gate(
+                            c, task_id=task_id, engine_ids=_explicit_ids,
+                            pool_tag=_route_tag, repo_key=repo_key or "",
+                            task_user_id=user_id or 0)
+                        _explicit_gate_applied = (_gate_result == "converged")
+                        _explicit_probe_failed = (_gate_result == "fail_open")
+                    if (not _explicit_gate_applied and not _explicit_probe_failed
+                            and _qs.should_gate(
+                                runtime_id=runtime_id, pool_tag=pool_tag,
+                                pool_agent_type=pool_agent_type)):
                         _probe = _qs.probe_claim_candidates(
                             c, pool_tag=pool_tag or pool_agent_type,
                             repo_key=repo_key or "", user_id=user_id or 0)
@@ -5972,6 +6199,10 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                         status=_task_status, exit_code=_event_exit, result=_result,
                         failure_info=_fi, stalled=stalled)
                     _fi.update(_terms)
+                    # Issue #6573：超时终态的独立结论标记——事件视图可按本 seq 查到
+                    # completion_reason=timeout，与普通 failed 区分，无需再从文案推断。
+                    if _task_status == TASK_TIMEOUT_FAILED:
+                        _fi["completion_reason"] = "timeout"
                     _failure_info = failure_info_json(_fi)
         except Exception as _fe:  # noqa: BLE001 - 归因失败不得阻断收敛
             log.warning(f"_cascade_event_terminal: build failure_info failed "
@@ -6639,9 +6870,26 @@ def update_task_status(task_id, status, **kw):
             _event_seq = 0
             if status in TASK_TERMINAL_STATUSES:
                 try:
-                    _evt_row = c.execute("SELECT event_seq FROM agent_tasks WHERE id=?",
-                                         (task_id,)).fetchone()
+                    _evt_row = c.execute(
+                        "SELECT event_seq, repo_key, issue_id, agent_type "
+                        "FROM agent_tasks WHERE id=?",
+                        (task_id,)).fetchone()
+                    # Issue #6573：终态事件写不得复用他任务 seq。历史错位行（event_seq
+                    # 指向另一逻辑任务的 event）在此拦下，不把本任务的 timeout/失败
+                    # 写进别人的事件，避免跨引擎归因污染；入队侧已在此前置拦截借号。
+                    _occ_event = None
                     if _evt_row and _evt_row[0]:
+                        _occ_event = event_seq_owned_by_other_task(
+                            c, _evt_row[0], repo_key=_evt_row[1], issue_id=_evt_row[2],
+                            agent_type=_evt_row[3], exclude_task_id=task_id)
+                        if _occ_event:
+                            log.warning(
+                                "update_task_status: event_seq unmapped, skip terminal "
+                                f"cascade task_id={task_id} status={status} "
+                                f"event_seq={_evt_row[0]} "
+                                f"occupied_task_id={_occ_event.get('task_id') or '-'} "
+                                "(seq owned by another task; not reusing it, Issue #6573)")
+                    if _evt_row and _evt_row[0] and not _occ_event:
                         _event_seq = _evt_row[0]
                         # Issue #4902：终态语义单一来源——由本次写入的
                         # status/exit_code/errors/result 推导，随失败归因落库。

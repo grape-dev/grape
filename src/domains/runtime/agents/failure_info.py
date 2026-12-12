@@ -61,6 +61,12 @@ MAX_ACTOR = _env_int("GRAPE_FAILURE_INFO_MAX_ACTOR", 200)
 MAX_FIRST_FRAME = _env_int("GRAPE_FAILURE_INFO_MAX_FIRST_FRAME", 300)
 # 模块名（dotted path）独立上限，不回用 MAX_FIRST_FRAME 的语义。
 MAX_MODULE = _env_int("GRAPE_FAILURE_INFO_MAX_MODULE", 300)
+# Issue #6564：逐引擎失败诊断的引擎数上限。
+# <undecided: 需要生产环境单事件引擎数峰值测量>
+# 暂作临时工作值 50（env GRAPE_FAILURE_INFO_MAX_ENGINES 可覆盖）；
+# 定案所需证据：生产环境单事件引擎数峰值统计 + 可读性评估；
+# 定案后本注释移除 <undecided> 占位，见 docs/issue-6564/pending-values.md。
+MAX_ENGINES = _env_int("GRAPE_FAILURE_INFO_MAX_ENGINES", 50)
 
 _ATTRIBUTION_KEYS = ("module", "port", "first_frame")
 
@@ -346,6 +352,38 @@ def _clip(value, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 1)] + "…"
+
+
+_ENGINE_DETAIL_KEYS = ("engine_id", "engine_name", "bucket",
+                       "engine_device", "engine_instance")
+
+
+def _sanitize_engines(items) -> list:
+    """逐引擎失败诊断体（Issue #6564 验收 c）：只保留已知字段、截断、限量。
+
+    失败事件需携带引擎集合与逐引擎桶 + device/instance，读侧（``parse_failure_info``）
+    和写侧（``build_failure_info``）共用同一收口，避免两边字段口径漂移。
+    """
+    if not isinstance(items, list):
+        return []
+    out = []
+    for it in items[:MAX_ENGINES]:
+        if not isinstance(it, dict):
+            continue
+        rec = {}
+        for key in _ENGINE_DETAIL_KEYS:
+            val = it.get(key)
+            if val is None:
+                continue
+            if isinstance(val, int) and not isinstance(val, bool):
+                rec[key] = val
+            else:
+                text = _clip(val, MAX_ACTOR)
+                if text:
+                    rec[key] = text
+        if rec:
+            out.append(rec)
+    return out
 
 
 def looks_like_failure_reason(text) -> bool:
@@ -674,7 +712,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        suggested_command: str = "",
                        task_complete_calls=None, last_agent_message: str = "",
                        upstream_message: str = "",
-                       sandbox_id=None) -> dict:
+                       sandbox_id=None, engines=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -692,6 +730,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
 
     Issue #5068：自动补齐可重试提示（``retryable`` / ``suggested_action`` /
     ``action_label``），与 transient_retry 分类口径一致。
+
+    Issue #6564：``engines`` 为逐引擎失败诊断（id/名/归类桶/device/instance），
+    仅非空时写入，供失败事件定位具体引擎。
     """
     _phase = _clip(phase, MAX_PHASE) or "unknown"
     _message = _clip(message, MAX_MESSAGE) or DEFAULT_MESSAGE
@@ -791,6 +832,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         error_class=error_class, message=message, exit_code=exit_code,
         retryable=retryable, suggested_action=suggested_action,
         action_label=action_label))
+    _engines = _sanitize_engines(engines)
+    if _engines:
+        info["engines"] = _engines
     return info
 
 
@@ -849,6 +893,10 @@ def parse_failure_info(raw) -> dict:
     # 读取侧必须原样保留，否则会被 parse 丢成「无终态语义」。
     if data.get("finish_reason"):
         out["finish_reason"] = _clip(data.get("finish_reason"), MAX_PHASE)
+    # Issue #6573：timeout_failed 的独立终态结论（completion_reason=timeout）随失败归因
+    # 落库，读取侧原样保留，事件详情/列表可直接区分超时终态与普通失败。
+    if data.get("completion_reason"):
+        out["completion_reason"] = _clip(data.get("completion_reason"), MAX_PHASE)
     if "terminal" in data:
         _terminal = _coerce_bool(data.get("terminal"))
         if _terminal is not None:
@@ -897,6 +945,10 @@ def parse_failure_info(raw) -> dict:
         out["last_agent_message"] = _clip(data.get("last_agent_message"), MAX_MESSAGE)
     if data.get("upstream_message"):
         out["upstream_message"] = _clip(data.get("upstream_message"), MAX_MESSAGE)
+    if data.get("engines"):
+        _engines = _sanitize_engines(data.get("engines"))
+        if _engines:
+            out["engines"] = _engines
     return out
 
 
@@ -967,6 +1019,7 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         last_agent_message=info.get("last_agent_message", ""),
         upstream_message=info.get("upstream_message", ""),
         sandbox_id=info.get("sandbox_id"),
+        engines=info.get("engines"),
     )
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。

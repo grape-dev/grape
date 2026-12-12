@@ -1461,6 +1461,9 @@ def resume_issue_for_closed_followup(repo_key: str, issue_number,
 # 失败单据被迟到审核通过/审核点结算时可收口到 pending_review；直接复用同一份单源集合。
 _PENDING_REVIEW_SOURCE_STATUSES = _FINALIZE_SOURCE_STATUSES
 
+# 快照字段的唯一 SET 片段：首次置位与在位刷新共用，避免两处写列漂移。
+_PENDING_REVIEW_SNAPSHOT_SET = "review_points=?, review_refs=?"
+
 
 def _set_issue_pending_review_with_prior(repo_key: str, issue_number: int,
                                          review_points: str = "",
@@ -1476,9 +1479,9 @@ def _set_issue_pending_review_with_prior(repo_key: str, issue_number: int,
       审核点内容变更均为 True；并发方抢先置位导致条件更新命中 0 行时必须保持
       False，通知也不得重复触发。
 
-    Issue #4063：已在位（``pending_review``）时按 review_points/review_refs 内容判断——
-    内容等价 → 幂等短路零写入；内容变更 → 仅刷新快照，状态不迁移；存量在位行无快照
-    （review_points 为空）→ 无法证明变更，按幂等返回 False（兼容 #725）。
+    Issue #4063/#6361：已在位（``pending_review``）时按 review_points/review_refs
+    内容判断——内容等价（含都为空）→ 幂等短路零写入；内容变更（含库内快照为空、
+    本次非空）→ 仅刷新快照，状态不迁移。#725 的重复提交幂等只覆盖内容等价。
 
     并发语义：源状态属于 ``active/processing/awaiting_input`` 时用**条件写入**
     （``WHERE status=prior_status``）把写入基线钉在读取值上；若读后又被并发事件
@@ -1502,22 +1505,19 @@ def _set_issue_pending_review_with_prior(repo_key: str, issue_number: int,
             _stored_refs = ((_row[1] if len(_row) > 1 and _row[1] is not None else "") or "").strip()
             _wrote = 0
             if _prior == "pending_review":
-                if not _stored:
-                    # 存量在位行无内容快照：保持 #725 幂等语义（不重复写会话/通知）
-                    return _prior, _prior, False
                 if _stored == _content and _stored_refs == _refs:
                     return _prior, _prior, False
                 c.execute(
-                    "UPDATE issue SET review_points=?, review_refs=? "
-                    "WHERE repo_key=? AND issue_number=? AND status='pending_review'",
+                    "UPDATE issue SET " + _PENDING_REVIEW_SNAPSHOT_SET +
+                    " WHERE repo_key=? AND issue_number=? AND status='pending_review'",
                     (_content, _refs, repo_key, issue_number))
                 _wrote = c.rowcount
                 _rt_db.commit()
             elif _prior in _PENDING_REVIEW_SOURCE_STATUSES:
                 c.execute(
                     "UPDATE issue SET status='pending_review', completed_reason=NULL, completed_at=NULL, "
-                    "review_points=?, review_refs=? "
-                    "WHERE repo_key=? AND issue_number=? AND status=?",
+                    + _PENDING_REVIEW_SNAPSHOT_SET +
+                    " WHERE repo_key=? AND issue_number=? AND status=?",
                     (_content, _refs, repo_key, issue_number, _prior))
                 _wrote = c.rowcount
                 _rt_db.commit()
@@ -7922,7 +7922,8 @@ def _batch_fetch_agent_statuses(keys: list, scene_ids: dict | None = None,
     """
     from src.domains.runtime.routes.pipeline import AGENT_ORDER, AGENT_LABELS, STAGE_STATUS_MAP
     from src.api.pipeline_status import (
-        DONE_STAGES, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_SKIPPED)
+        DONE_STAGES, STATUS_CANCELLED, STATUS_COMPLETED,
+        STATUS_FAILED_PASSED, STATUS_SKIPPED, passed_failure_indices)
 
     out: dict = {}
     if not keys:
@@ -8018,6 +8019,13 @@ def _batch_fetch_agent_statuses(keys: list, scene_ids: dict | None = None,
                     _row["raw_status"] = _raw_status
                     _row["takeover"] = True
                 _statuses.append(_row)
+        # Issue #6539：与 compute_node_statuses 同口径——更靠后阶段已实际推进时，
+        # 前置失败改标 failed_passed，避免卡片兜底帧把「失败但已继续」画成整条失败。
+        for _i in passed_failure_indices(
+                [r["status_num"] for r in _statuses],
+                [r.get("latest_seq") for r in _statuses]):
+            _statuses[_i]["status"] = "failed_passed"
+            _statuses[_i]["status_num"] = STATUS_FAILED_PASSED
         out[key] = _statuses
 
     return out

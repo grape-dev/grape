@@ -310,7 +310,7 @@ def _seed_gate_scene(scene_id: str, nodes: list) -> None:
             "(scene_id, name, repo_key, nodes_json, is_active, pr_subscription_enabled, advanced_options) "
             "VALUES (?,?,?,?,1,0,?)",
             (scene_id, scene_id, GATE_RK, json.dumps(nodes),
-             json.dumps({"work_branch": "arch-weekly-11-yaw"})))
+             json.dumps({"work_branch": "weekly-mys"})))
         db.commit()
 
 

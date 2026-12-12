@@ -14,11 +14,20 @@
 > scope（x-token-scope）：**dual**（`grape_` API Key / JWT / `tk_` 会话 token 均可）；`tk_` 限定其绑定仓库（跨仓库 → 403）。
 
 | Path | `{owner}` `{repo}` |
-| Query | `page`、`page_size`、`status`、`issue`、`issue_number`（`issue` 的兼容别名）、`seq`（均可选；组合为 AND） |
+| Query | `page`、`page_size`、`status`、`issue`、`issue_number`（`issue` 的兼容别名）、`seq`、`engine_type`、`runtime_id`（均可选；组合为 AND） |
 | 出参 | `{events: Event[], total, page, page_size, seq_scope: "live"}`（COUNT 与列表同源） |
-| CLI | `grape events list --owner {owner} --repo {repo} [--page N --page_size N --status ...] [--issue N \| --issue_number N] [--seq S] --json-out` |
+| CLI | `grape events list --owner {owner} --repo {repo} [--page N --page_size N --status ...] [--issue N \| --issue_number N] [--seq S] [--engine_type T \| --runtime_id ID] --json-out` |
 
 Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / title / status / created_at / started_at / completed_at / duration / summary / result / actor / runtime / skill`
+
+Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
+- `runtime_id`：该事件最新一次带 `runtime_id>0` 的任务（`agent_tasks.runtime_id`）对应的真实引擎实例 id，可直接在 runtimes 视图按 id 精确匹配。
+- `engine_type`：上述实例 `agent_runtimes.name` 归一到 descriptor canonical（如 `atomcode` / `codearts` / `codearts-acp`）。本地 worker 上报一段 canonical/alias 名；云引擎为四段 `engine:template:provider:provider_id`，取**首段**归一到 canonical（如 `hermes:hermes-git-acp:s2:4` → `hermes`）。
+- 历史事件（补齐前产生）或未派发事件：`runtime_id` 为 `null`、`engine_type` 为空串，不报错。
+
+**引擎归因口径（Issue #6537）**：在补齐 `runtime_id` / `engine_type` 之前，事件引擎归属只能靠 `engine_instance` 与 runtimes 视图 `instance_name` 做**字符串精确匹配**；**前缀推断无效**——同族的 `codearts` 与 `codearts-acp` instance 前缀相同，靠前缀无法区分。补齐后请以 `runtime_id` / `engine_type` 结构化字段为准。`engine_type` 只按引擎名的**首段精确查表**归一（云四段名取首段），不对整名做前缀推断。
+
+**`engine_type` / `runtime_id` 过滤（Issue #6537）**：`engine_type` 接受 descriptor canonical 或展示别名（如 `aishell` → `hwcloud`），按该引擎 canonical+aliases 匹配 `agent_runtimes.name`：一段名等值命中，云四段名按首段（`name:%`）命中，`codearts` 不会吞 `codearts-acp`；未注册值按**字面量**匹配（`%`/`_` 不作通配符，SQL 侧 `ESCAPE '|'`）；`runtime_id` 按真实实例 id 精确匹配；二者与既有过滤条件 AND 组合，无引擎记录的事件被排除。
 
 **`issue` 过滤（Issue #4162）**：按 `events.issue_id` 精确匹配，归一化规则 = strip → 去多余 `#` → 非空补 `#`：
 - `123` / `#123` / `##123` → 均归一为 `#123`（存储侧 `#N` 与历史裸 `N` 行同口径命中）；
@@ -41,12 +50,16 @@ Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / t
 > scope（x-token-scope）：**dual**（`grape_` API Key / JWT / `tk_` 会话 token 均可）
 
 | Path | `{seq}` int |
-| 出参 | Event 完整对象（含 payload、agent_logs、result、archive、`seq_scope: "live"`） |
+| 出参 | Event 完整对象（含 payload、agent_logs、result、archive、`runtime_id`、`engine_type`、`task_id`、`seq_scope: "live"`） |
 | archive | 结构化产出段 `{seq, agent, event_type, status, runtime, skill, output, logs}`；优先 `events.structured_output`，无则回退 event.json（weekly-05 起） |
 | 返回 | 200；404 |
 | CLI | `grape events detail --seq {seq} --json-out` |
 
+> 引擎字段（Issue #6537）：`runtime_id` 为关联 runtimes 视图的真实 runtime id（对 `a2a_event` 同样生效）；解析链为 `agent_tasks.runtime_id` → 场景节点 `engine_runtime_ids` → `devops_agent_session.runtime_id` → `events.runtime` 实例名，因此场景/session 绑定事件在 detail 可能解析出实例、而 list 行（只取最新带 `runtime_id>0` 的任务）为 `null`。`engine_type` 为 descriptor canonical；顶层 `task_id` 与 `events list` 行字段一致，支持 seq ↔ task 双向查询。历史/未派发事件 `runtime_id=null`、`engine_type=""`，不报错。归因口径与过滤规则见 `events list` 的「引擎归因口径」。
+
 > seq 作用域同 events list：`seq_scope=live` = 本部署 events 表全局单调序号（与 `events list --seq` 精确互查同源）；archive 段 seq 属另一序列域。
+>
+> **归因与超时终态（Issue #6573）**：`task`/`engine_instance` 反查只认与事件同仓库/同角色的任务，seq 借号（历史错位行指向他引擎任务）不再把另一引擎的任务/引擎回填到本事件；`timeout_failed` 的独立终态结论随 `failure_info` 落库，详情以顶层 `completion_reason=timeout` 暴露，与普通 `failed` 区分。
 
 ---
 

@@ -58,7 +58,7 @@
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` 仓库 |
-| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995） |
+| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995）、`include_synthetic`（可选，默认 false/0；默认过滤合成订阅卡 `is_synthetic=true`（`issue_number` 为 0/空），传 `1`/`true` 返回并标记 `is_synthetic`/`synthetic_kind`，见 Issue #6550） |
 | 出参 | `{issues: Issue[], total: int}`（不限 user_id；默认不含 VCS 侧已删除卡片） |
 | 返回 | 200；401 未认证 |
 
@@ -73,6 +73,7 @@
 > （进程内 TTL 缓存 300s）并回写 `issue.vcs_exists`，默认隐藏 `vcs_exists=0`（VCS 侧 404）的卡片；
 > 分页模式 `total`/`has_more` 与过滤后集合一致。VCS 校验失败时 fail-open：卡片照常返回并标
 > `vcs_check=unavailable`。传 `include_deleted=1` 可返回被隐藏卡片并标 `is_vcs_deleted=true`。
+> **Issue #6550：合成订阅卡过滤**——默认排除 `is_synthetic=true` 的合成卡（如 `issue_number` 为 0/空的 assignee 订阅卡；`pr_*` 载体行本就不在列表）；过滤进同一 WHERE，分页 `total`/`has_more` 与过滤后集合同口径。传 `include_synthetic=1` 返回并标记 `is_synthetic`/`synthetic_kind`。PR 订阅伪卡片（`is_pr_event`）不受影响。
 
 Issue 对象字段：
 
@@ -97,6 +98,8 @@ Issue 对象字段：
 | `parent_issue_id` / `parent_issue_number` | string/int | 父任务 |
 | `events_count` | int | 该 Issue 事件数 |
 | `latest_event` | object? | 最新事件（seq 升序末条） |
+| `is_synthetic` | bool | 是否为合成订阅卡（默认列表已过滤；`include_synthetic=1` 时可见） |
+| `synthetic_kind` | string | 合成类型：`assignee_subscription`=0 号 assignee 订阅卡 / `pr_subscription`=PR 订阅伪 id 载体卡 / 空串=真实 Issue（见 Issue #6550） |
 
 > 空仓库返回 `{"issues": [], "total": 0}`。
 
@@ -516,9 +519,11 @@ Issue 对象字段：
 > 向本人飞书 bot 发静态卡片「需要你审核确认」（缺配置则跳过）、不改 stage、不终态化（与任务生命周期正交）。
 > 用户评论（非 bot）会自动恢复为 processing。
 >
-> **重复调用幂等（Issue #725）**：Issue 已处于 `pending_review` 时再次调用 → **200 幂等短路**，
+> **重复调用幂等（Issue #725/#4063/#6361）**：Issue 已处于 `pending_review` 且 `review_points`/`references`
+> 与库中快照**等价**（含都为空）时再次调用 → **200 幂等短路**，
 > 出参 `{"ok": true, "status": "pending_review", "changed": false, "idempotent": true}`；
 > 不重复写会话审核点、不重复发通知。`completed/cancelled` 终态重复调用同样 200 + `idempotent: true`。
+> 已处 `pending_review` 但库中快照为空、或本次内容变化时 → **在位刷新**快照并返回 `changed: true`（状态仍为 `pending_review`）。
 > CLI/Agent 重复调用处理指引：收到 `idempotent: true` 视为提交已被接受（此前审核点已生效），
 > 无需重试、无需换 `issue_id` 兜底；切勿将其当作失败走 405/重试路径。
 
@@ -664,7 +669,7 @@ s）
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` 仓库 |
-| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled/failed；**精确匹配 issue.status，不并入终态桶**）、`statuses`（可选，逗号分隔多状态；与 `status` 同时给出时以 `statuses` 为准，`status` 被忽略——不是取交集）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995） |
+| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled/failed；**精确匹配 issue.status，不并入终态桶**）、`statuses`（可选，逗号分隔多状态；与 `status` 同时给出时以 `statuses` 为准，`status` 被忽略——不是取交集）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995）、`include_synthetic`（可选，默认 false/0；默认过滤合成订阅卡 `is_synthetic=true`（`issue_number` 为 0/空），传 `1`/`true` 返回并标记 `is_synthetic`/`synthetic_kind`，见 Issue #6550） |
 | 出参 | `{issues: Issue[], total: int}`（不限 user_id；默认不含 VCS 侧已删除卡片） |
 | 返回 | 200；401 未认证 |
 
@@ -685,6 +690,7 @@ s）
 > （进程内 TTL 缓存 300s）并回写 `issue.vcs_exists`，默认隐藏 `vcs_exists=0`（VCS 侧 404）的卡片；
 > 分页模式 `total`/`has_more` 与过滤后集合一致。VCS 校验失败时 fail-open：卡片照常返回并标
 > `vcs_check=unavailable`。传 `include_deleted=1` 可返回被隐藏卡片并标 `is_vcs_deleted=true`。
+> **Issue #6550：合成订阅卡过滤**——默认排除 `is_synthetic=true` 的合成卡（如 `issue_number` 为 0/空的 assignee 订阅卡；`pr_*` 载体行本就不在列表）；过滤进同一 WHERE，分页 `total`/`has_more` 与过滤后集合同口径。传 `include_synthetic=1` 返回并标记 `is_synthetic`/`synthetic_kind`。PR 订阅伪卡片（`is_pr_event`）不受影响。
 
 Issue 对象字段：
 
@@ -709,6 +715,8 @@ Issue 对象字段：
 | `parent_issue_id` / `parent_issue_number` | string/int | 父任务 |
 | `events_count` | int | 该 Issue 事件数 |
 | `latest_event` | object? | 最新事件（seq 升序末条） |
+| `is_synthetic` | bool | 是否为合成订阅卡（默认列表已过滤；`include_synthetic=1` 时可见） |
+| `synthetic_kind` | string | 合成类型：`assignee_subscription`=0 号 assignee 订阅卡 / `pr_subscription`=PR 订阅伪 id 载体卡 / 空串=真实 Issue（见 Issue #6550） |
 
 > 空仓库返回 `{"issues": [], "total": 0}`。
 
@@ -1162,9 +1170,11 @@ Issue 对象字段：
 > 向本人飞书 bot 发静态卡片「需要你审核确认」（缺配置则跳过）、不改 stage、不终态化（与任务生命周期正交）。
 > 用户评论（非 bot）会自动恢复为 processing。
 >
-> **重复调用幂等（Issue #725）**：Issue 已处于 `pending_review` 时再次调用 → **200 幂等短路**，
+> **重复调用幂等（Issue #725/#4063/#6361）**：Issue 已处于 `pending_review` 且 `review_points`/`references`
+> 与库中快照**等价**（含都为空）时再次调用 → **200 幂等短路**，
 > 出参 `{"ok": true, "status": "pending_review", "changed": false, "idempotent": true}`；
 > 不重复写会话审核点、不重复发通知。`completed/cancelled` 终态重复调用同样 200 + `idempotent: true`。
+> 已处 `pending_review` 但库中快照为空、或本次内容变化时 → **在位刷新**快照并返回 `changed: true`（状态仍为 `pending_review`）。
 > CLI/Agent 重复调用处理指引：收到 `idempotent: true` 视为提交已被接受（此前审核点已生效），
 > 无需重试、无需换 `issue_id` 兜底；切勿将其当作失败走 405/重试路径。
 

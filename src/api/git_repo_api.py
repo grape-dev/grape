@@ -5322,28 +5322,41 @@ def _fetch_pull_detail(owner: str, repo: str, number: int, p: str,
         return None
 
 
+def _pr_own_issue_num(pr_detail) -> int:
+    """PR 自身实现的 Issue 号（head 分支 ``feat/issue-N``）；解析不到返回 0。"""
+    if not isinstance(pr_detail, dict):
+        return 0
+    _ref, _ = _pull_head_value(pr_detail)
+    _m = _re.search(r"feat/issue-(\d+)", _ref or "")
+    return int(_m.group(1)) if _m else 0
+
+
 def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
                        repo_key: str, pr_detail: dict | None = None,
                        detail_loaded: bool = False) -> None:
     """合入前 QA 结论门禁（Issue #1739）：qa 最新结论 fail 时标注并 409 阻断。
 
-    - 关联来源 = PR body 的 #N 引用 + PR 详情 ``issues`` 关联（``inner_issue_nums``
-      显式关联的 PR body 可能不含 #N，只读 body 会被绕过）；
-    - 多 Issue PR 逐一校验并标注全部失败 Issue；
+    - 关联集合只认显式 issues 关联、PR 自身 Issue（head=``feat/issue-N``）与
+      声明式正文（fixes/closes/修复/关联/关闭 #N）；引用性提及不参与门禁（Issue #6585）；
+    - 被审 head 与 PR 当前 head 不一致 / 任一侧缺失 → stale，fail-open 放行并留痕；
+    - 仅「显式关联 + 被审 head == 当前 head + verdict=fail」三者同时成立才拦截；
     - ``pr_detail``/``detail_loaded``：复用调用方已取得的 PR 详情，避免重复请求；
-    - 仅本门禁自身的 409 才阻断合入；查询异常（PR 详情 404/502 等）fail-open，
-      不破坏合入可用性。
+    - 查询异常（PR 详情 404/502 等）fail-open，不破坏合入可用性。
     """
     from src.api.merge_gate import record_gate_log
     from src.api.qa_gate import annotate_qa_failures, collect_qa_failures
-    from src.domains.runtime.vcs.issue_ref_filter import extract_related_issue_nums
+    from src.domains.runtime.vcs.issue_ref_filter import (
+        extract_declarative_issue_nums,
+    )
+    from src.kernel.sha_snapshot import same_commit
 
     _failures: list[dict] = []
+    _current_head = ""
     try:
         _pr = pr_detail if detail_loaded else _fetch_pull_detail(
             owner, repo, number, p, token)
         _pr_body = ""
-        _rel_nums = []
+        _rel_nums: list[int] = []
         if isinstance(_pr, dict):
             _pr_body = str(_pr.get("body") or _pr.get("description") or "")
             _linked = _pr.get("issues")
@@ -5352,12 +5365,17 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
                     _n = _it.get("number") if isinstance(_it, dict) else None
                     if isinstance(_n, int) and _n > 0:
                         _rel_nums.append(_n)
-        # Issue #2429：显式 issues 关联是本 PR 的权威 Issue 链；此时不再叠加 body
-        # 里的自然语言 #N，避免“同 Issue #214 / 参考 #178”这类交叉引用把其他
-        # Issue 的历史归档结论带入当前 PR 的合入门禁。无显式关联时才回退 body。
-        if _pr_body and not _rel_nums:
-            _rel_nums.extend(extract_related_issue_nums(_pr_body))
-        _rel_nums = list(dict.fromkeys(_rel_nums))  # 去重且保序
+            _, _current_head = _pull_head_value(_pr)
+        # Issue #6585：显式关联优先。无显式关联时取 PR 自身 Issue；仍无则只解析
+        # 声明式正文。正文全文 #N 回退会把「参照 #N」这类背景引用误当关联单，
+        # 让无关 Issue 的旧 fail 结论拦住干净 PR。
+        if not _rel_nums:
+            _own = _pr_own_issue_num(_pr)
+            if _own:
+                _rel_nums.append(_own)
+            elif _pr_body:
+                _rel_nums.extend(extract_declarative_issue_nums(_pr_body))
+        _rel_nums = list(dict.fromkeys(_rel_nums))
         if _rel_nums:
             _failures = collect_qa_failures(_repo_key_for(p, owner, repo), _rel_nums)
     except Exception as _e:
@@ -5366,25 +5384,67 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
     if not _failures:
         return
     _qa_rk = _repo_key_for(p, owner, repo)
+    # Issue #6585：逐单比对被审 head 与 PR 当前 head。rebase 后旧 head 的 fail
+    # 不再拦截；head 缺失（老事件无该字段/上游未给）按 stale-unknown 放行。
+    _blocking: list[dict] = []
+    _stale: list[dict] = []
+    for _f in _failures:
+        _info = _f.get("info") or {}
+        _reviewed = str(_info.get("reviewed_head") or "").strip()
+        if not _reviewed or not _current_head:
+            _stale.append({"issue": _f["issue"], "seq": _info.get("event_seq"),
+                           "reviewed_head": _reviewed, "current_head": _current_head,
+                           "stale": "unknown"})
+        elif not same_commit(_reviewed, _current_head):
+            _stale.append({"issue": _f["issue"], "seq": _info.get("event_seq"),
+                           "reviewed_head": _reviewed, "current_head": _current_head,
+                           "stale": "head_mismatch"})
+        else:
+            _blocking.append(_f)
+    if _stale:
+        record_gate_log(repo_key, number, "pre_merge_qa", "stale_passed",
+                        {"stale_issues": _stale})
+        log.info(f"qa gate: stale qa conclusion not blocking merge "
+                 f"{owner}/{repo}#{number}: reviewed_head="
+                 f"{_stale[0]['reviewed_head'] or '-'} current_head="
+                 f"{_current_head or '-'} issues="
+                 f"{[s['issue'] for s in _stale]}")
+    if not _blocking:
+        return
+    _failures = _blocking
     annotate_qa_failures(_qa_rk, _failures, pr_number=number)
     _first = _failures[0]
+    _reviewed_head = str((_first.get("info") or {}).get("reviewed_head") or "").strip()
     record_gate_log(repo_key, number, "pre_merge_qa", "blocked",
                     {"qa_failed": {"issue": _first["issue"],
                                    "event_seq": _first["info"].get("event_seq"),
-                                   "status": _first["info"].get("status")},
+                                   "status": _first["info"].get("status"),
+                                   "reviewed_head": _reviewed_head,
+                                   "current_head": _current_head},
                      "qa_failed_issues": [f["issue"] for f in _failures]})
     _all_ids = ", ".join(f"#{f['issue']}" for f in _failures)
+    _sha_text = (f"reviewed_head={_reviewed_head or '-'} "
+                 f"current_head={_current_head or '-'}")
     raise HTTPException(status_code=409, detail={
         "code": 409,
         "message": (f"merge blocked by QA gate (Issue #1739): latest qa conclusion "
                     f"is fail for issue(s) {_all_ids} "
-                    f"(seq={_first['info'].get('event_seq')}); "
+                    f"(seq={_first['info'].get('event_seq')}); {_sha_text}; "
                     f"fix and re-run qa before merge. reason: "
                     f"{(_first['info'].get('reason') or '')[:200]}"),
+        "reason": "qa_gate_fail",
+        "issue_number": _first["issue"],
+        "seq": _first["info"].get("event_seq"),
+        "reviewed_head": _reviewed_head,
+        "current_head": _current_head,
+        "stale": False,
+        "verdict": "fail",
         "gate": {"phase": "pre_merge_qa", "issue": _first["issue"],
                  "issues": [f["issue"] for f in _failures],
                  "event_seq": _first["info"].get("event_seq"),
-                 "status": _first["info"].get("status")}})
+                 "status": _first["info"].get("status"),
+                 "reviewed_head": _reviewed_head,
+                 "current_head": _current_head}})
 
 
 # ===================== Issue #2492：rebase 合入失败的中文结构化提示 =====================

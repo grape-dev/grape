@@ -71,7 +71,10 @@ from src.domains.runtime.im.engine.egress import EGRESS_ENV, HandlerEgress, egre
 from src.domains.runtime.im.engine.metrics import CountingSender, EngineMetrics
 from src.domains.runtime.im.engine.router import Identity, Installation, Router
 from src.domains.runtime.im.engine.session import SessionBinding
-from src.domains.runtime.im.engine.replier import Replier
+from src.domains.runtime.im.engine.replier import (
+    Replier, binding_guide_steps, binding_guide_text, bind_failure_text,
+    channel_label as _channel_label,
+)
 from src.domains.runtime.im.engine.supervisor import Supervisor
 
 log = logging.getLogger(__name__)
@@ -679,37 +682,16 @@ _BIND_WORDS = ("/绑定", "/bind me", "/bindme", "绑定我", "绑定账号")
 # 观感就是"帮助按钮没生效"。帮助词必须先于绑定词判断。
 _HELP_WORDS = ("/help", "/帮助", "/?", "help", "帮助")
 
-_CHANNEL_LABELS = {
-    "feishu": "飞书", "lark": "飞书", "dingtalk": "钉钉", "wecom": "企业微信",
-    "wechat": "微信", "slack": "Slack", "telegram": "Telegram",
-}
-_CARD_CHANNELS = ("feishu",)
-
-
-def _channel_label(channel_type: str = "") -> str:
-    return _CHANNEL_LABELS.get(str(channel_type or "").strip().lower(), "IM")
-
-
 def _unbound_help_text(channel_type: str = "feishu") -> str:
     label = _channel_label(channel_type)
-    card = str(channel_type or "").strip().lower() in _CARD_CHANNELS
     lines = [
         "❓ 帮助",
         f"你的{label}账号还没绑定 grape 账号，所以现在只认绑定指令。",
-        "· 点卡片上的「绑定我」按钮，或回复 /绑定 —— 绑定到本机器人所属的账号"
-        if card else "· 回复 /绑定 —— 绑定到本机器人所属的账号",
-        "· 会先回一张确认卡，点「确认绑定」才真正写入绑定关系"
-        if card else "· 会先回一条确认提示，回复「确认绑定」才真正写入绑定关系",
-        "· 绑定成功后会回一条确认，再发一条消息就能开始用",
+        *(f"· {step}" for step in binding_guide_steps(channel_type, group=True)),
         "· 绑定之后回复 /help 可以看全部命令",
-        "· 群里打字回复要先 @我，点按钮不需要" if card
-        else "· 群里打字回复要先 @我",
     ]
     return "\n".join(lines) + "\n"
 
-
-# 旧名保留给飞书默认文案（兼容外部引用）；新代码一律走 _unbound_help_text(channel)。
-_UNBOUND_HELP_TEXT = _unbound_help_text("feishu")
 
 _BIND_CONFIRM_WORDS = ("/确认绑定", "确认绑定", "/confirm bind")
 _BIND_CANCEL_WORDS = ("/取消绑定", "取消绑定", "/cancel bind")
@@ -738,15 +720,22 @@ def _identity_card(title: str, body: str,
     }
 
 
-def _binding_guide_card(group: bool = False) -> dict:
-    body = "我还没认出你是谁。绑定后我才能用 grape 账号的身份替你干活。"
-    if group:
-        body += "\n" + _GROUP_HINT
+def _binding_guide_card(body: str) -> dict:
     return _identity_card("需要先绑定你的账号", body, [
         ("✅ 绑定我", "/绑定", "primary"),
         ("👤 我是谁", "/我是谁", ""),
         ("❓ 帮助", "/help", ""),
     ])
+
+
+def _classify_bind_failure(inst_view: Installation, msg: InboundMessage) -> str:
+    if inst_view.scope != "user":
+        return "scope"
+    if not str(inst_view.owner_user_id or ""):
+        return "no_owner"
+    if not str(msg.source.sender_id or ""):
+        return "no_platform_user"
+    return "db_error"
 
 
 def _bind_confirm_card(label: str, group: bool = False, channel_type: str = "feishu") -> dict:
@@ -1519,6 +1508,17 @@ class ImEngine:
                 msg.source.sender_id, inst_view.channel_type)
             return Identity(user_id=user_id, unbound=not user_id)
 
+        bind_fail_counts: dict[str, int] = {}
+
+        def _sender_key(msg: InboundMessage) -> str:
+            return str(msg.source.sender_id or msg.source.sender_stable_id or "")
+
+        def _record_bind_failure(msg: InboundMessage) -> int:
+            key = _sender_key(msg)
+            count = bind_fail_counts.get(key, 0) + 1
+            bind_fail_counts[key] = count
+            return count
+
         async def identity_bind(inst_view: Installation, msg: InboundMessage) -> bool:
             text = (msg.command_text or msg.text or "").strip().lower()
             chat_id = msg.source.chat_id
@@ -1540,10 +1540,14 @@ class ImEngine:
                     inst_view.scope, inst_view.owner_user_id, msg.source.sender_id,
                     msg.source.sender_stable_id)
                 if not user_id:
+                    reason = _classify_bind_failure(inst_view, msg)
+                    fail_count = (_record_bind_failure(msg)
+                                  if reason == "db_error" else 1)
                     await _reply_text(
                         chat_id,
-                        "绑定失败：这个渠道没开个人身份绑定，或安装没有归属用户。")
+                        bind_failure_text(inst_view.channel_type, reason, fail_count))
                     return True
+                bind_fail_counts.pop(_sender_key(msg), None)
                 label = await asyncio.to_thread(_account_label_sync, user_id)
                 await _reply_text(
                     chat_id,
@@ -1553,8 +1557,10 @@ class ImEngine:
             if text not in _BIND_WORDS:
                 return False
             if inst_view.scope != "user" or not str(inst_view.owner_user_id):
+                reason = _classify_bind_failure(inst_view, msg)
                 await _reply_text(
-                    chat_id, "绑定失败：这个渠道没开个人身份绑定，或安装没有归属用户。")
+                    chat_id,
+                    bind_failure_text(inst_view.channel_type, reason))
                 return True
             label = await asyncio.to_thread(
                 _account_label_sync, str(inst_view.owner_user_id))
@@ -1646,9 +1652,9 @@ class ImEngine:
 
         async def unbound_card(msg: InboundMessage) -> None:
             group = msg.source.chat_type == ChatType.GROUP
-            card = _binding_guide_card(group=group)
-            text = "请先绑定你的账号以使用 grape（点「绑定我」完成绑定）。"
+            text = binding_guide_text(channel_type, group=group)
             if channel_type == "feishu":
+                card = _binding_guide_card(text)
                 sent = await _send_card(msg.source.chat_id, text, raw_card=card,
                                        kind="card")
                 if sent:

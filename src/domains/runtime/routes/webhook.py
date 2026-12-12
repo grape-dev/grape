@@ -47,6 +47,8 @@ from src.api.pipeline_constants import (
 # Issue #3758：模块级导入 = 符号缺失时进程启动即失败（fail-fast）；
 # 不再在请求内 import 后被 except Exception 吞成静默 WARNING（#1841 失效根因）。
 from src.domains.runtime.engine.repogit import resolve_work_branch
+# Issue #6540：门禁标记构造器随模块导入，符号缺失时进程启动即失败。
+from src.domains.runtime.engine.qa_review_dispatch_guard import qa_review_gate_markers
 from src.api.scene_targets import REASON_NOT_IN_SCENE  # Issue #3582 复审：409 skipped/conflict_reason 同源常量
 
 router = APIRouter(tags=["webhook"])
@@ -1235,8 +1237,59 @@ def _qa_review_retry_after_seconds() -> int:
     return max(1, val)
 
 
+def _qa_review_same_head_force_guide(ctx: dict) -> dict:
+    """Issue #6540：``qa_review_same_head_duplicate`` 拒绝响应的可执行 ``force`` 指引。
+
+    入参为单条结构化上下文（``repository`` / ``issue_number`` / ``pr_number`` /
+    ``agent`` / ``dedupe_reason`` / ``last_qa_seq`` / ``head_sha`` / ``round``），
+    输出字段名、放置位置、可复制示例与命令、判重原因与合规边界，调用方一次即可
+    正确重推，无需失败试错。force 只越过派发去重门禁，不改 QA 结论、不修复真实
+    head 不一致。
+    """
+    repository = str(ctx.get("repository") or "").strip()
+    issue_number = str(ctx.get("issue_number") or "").strip()
+    pr_number = str(ctx.get("pr_number") or "").strip()
+    agent = str(ctx.get("agent") or "qa").strip() or "qa"
+    last_qa_seq = int(ctx.get("last_qa_seq") or 0)
+    head_sha = str(ctx.get("head_sha") or "")
+    round_number = int(ctx.get("round") or 0)
+    reason = str(ctx.get("dedupe_reason") or "qa_review_same_head_duplicate")
+    example_body = {
+        "agent": agent,
+        "force": True,
+        "payload": {
+            "repository": repository,
+            "issue_number": issue_number,
+            "pr_number": pr_number,
+            "context": "仅评论/登记类整改，未改代码，请同 head 复审",
+        },
+    }
+    return {
+        "field": "force",
+        "switch": "force=true",
+        "placement": ("顶层 force（body 顶层）或 payload.force=true，二者等价，"
+                      "任一处为 true 即越过同 head 判重门禁立即派发"),
+        "example": example_body,
+        "command": ("grape a2a handoff --json '%s'" % json.dumps(
+            example_body, ensure_ascii=False, separators=(",", ":"))),
+        "reason": reason,
+        "criterion": ("同一 (repo, pr, head_sha, round) 已有完成的 QA 结论"
+                      + (f"（last_qa_seq={last_qa_seq}）" if last_qa_seq else "")
+                      + "；若本次确为仅评论/登记类整改、未改代码，可在 context 显式"
+                      "声明「评论类整改/登记类整改」或「未改代码+复审」由守卫自动放行，"
+                      "或显式 force=true 越过"),
+        "boundary": ("force 只越过派发去重门禁，不改变 QA 结论、不修复真实 head 不一致；"
+                     "不得用于掩盖未完成的代码修复，否则会重复产出审查报告"),
+        "audit": ("force=true 越过派发门禁时写审计留痕：a2a_force_handoff"
+                  "（含 repo/issue/pr/agent/reason）"),
+        "head_sha": head_sha,
+        "round": round_number,
+    }
+
+
 def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
-                                 gate: dict, pr_number) -> JSONResponse:
+                                 gate: dict, pr_number,
+                                 repository: str = "") -> JSONResponse:
     """Issue #5132 / #5202：QA 复审幂等/延迟门禁命中响应（先留痕，再返回）。
 
     - ``qa_review_same_head_duplicate``：同 ``(repo, pr, head_sha, round)`` 已
@@ -1247,11 +1300,12 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
     Issue #5202：响应显式给出 ``duplicate / skip / downstream_running`` 标识与
     可执行指引（复用结论 / 新轮次键 / queue=true / retry_after），调用方无需
     靠字符串猜「是重复还是丢单」。
+
+    Issue #6540：``qa_review_same_head_duplicate`` 响应附结构化 ``force`` 指引
+    （字段名 / 放置位置 / 可复制示例 / 判重原因 / 合规边界），并在 hint 指明
+    「仅评论/登记类整改、未改代码」的自动放行写法，调用方无需失败重试反推。
     """
     from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
-    from src.domains.runtime.engine.qa_review_dispatch_guard import (
-        qa_review_gate_markers,
-    )
 
     kind = str((gate or {}).get("action") or "")
     head = str((gate or {}).get("head_sha") or "")
@@ -1284,10 +1338,23 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
             "reuse_conclusion": True,
             "action": "reuse_existing_qa_conclusion",
         }
+        _force_guide = _qa_review_same_head_force_guide({
+            "repository": repository,
+            "issue_number": issue_number,
+            "pr_number": pr_number,
+            "agent": agent_name,
+            "dedupe_reason": reason,
+            "last_qa_seq": last_seq,
+            "head_sha": head,
+            "round": cur_round or last_round,
+        })
+        extra["force"] = _force_guide
         _hint = (f"同一 (repo, pr, head_sha, round={cur_round or last_round}) 已有 QA "
                  f"结论（seq={last_seq}），直接复用即可、无需重复回帖；如需合法开启"
-                 f"新一轮复测，请带新轮次键（如 ...-qa-r{next_round}）重发，或 "
-                 f"force=true 显式越权。")
+                 f"新一轮复测，请带新轮次键（如 ...-qa-r{next_round}）重发。若本次确为"
+                 f"仅评论/登记类整改且未改代码：在 payload.context 显式声明「评论类整改/"
+                 f"登记类整改」会自动放行；「未改代码」需与复审语义同现才放行。或按 "
+                 f"force 字段显式重发：{_force_guide.get('command')}。")
         _retryable = False
         _queue = False
         _status = "ok"
@@ -3187,7 +3254,8 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
                           skill_name: str = "", skill_id: int = 0,
                           skill_path: str = "", backend: str = "",
                           guard_state: dict | None = None,
-                          queue_requested: bool = False) -> dict:
+                          queue_requested: bool = False,
+                          queue_explicit: bool = False) -> dict:
     """Issue #2327：handoff 建事件后统一走正常 A2A 派发实现（引擎选择 + 入队）。
 
     不再自行构造 `agent/handoff` 事件手搓 payload（原实现绕过 `run_a2a_dispatch`，
@@ -3215,6 +3283,7 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
                 guard_state=guard_state,
                 allow_queue=False,
                 queue_requested=bool(queue_requested),
+                queue_explicit=bool(queue_explicit),
             )
         except Exception as _de:
             result = {"status": "failed", "seq": 0, "error": str(_de)}
@@ -3288,6 +3357,7 @@ def _cross_pipeline_handoff(
     repository: str, account: str, source_seq: int = 0,
     guard_state: dict | None = None, degraded: dict | None = None,
     workspace_strict: str = "", queue_requested: bool = False,
+    queue_explicit: bool = False,
 ) -> dict:
     """Issue #329: Cross-pipeline handoff — redirect A2A to target scene's vod node.
 
@@ -3685,6 +3755,7 @@ def _cross_pipeline_handoff(
             ref_seq=int(source_seq or 0), skill_name=_handoff_skill,
             skill_id=_handoff_skill_id, skill_path=_handoff_skill_path,
             guard_state=guard_state, queue_requested=bool(queue_requested),
+            queue_explicit=bool(queue_explicit),
         )
         if _dispatch_res.get("status") == "queued":
             # Issue #5418：queue=true 且目标引擎不可达 → 事件原地持久排队，回显 queued。
@@ -4725,7 +4796,18 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     # 永久短路，force=true 无法让修复轮重派。ctx_key 仍按调用方原始键推导，
     # 保持 #1667 活跃/排队去重语义与派生重派键解耦。
     _force = bool(getattr(body, "force", False) or payload.get("force"))
-    _queue = bool(getattr(body, "queue", False) or payload.get("queue"))
+    # Issue #6586：queue 可放 body 顶层或 payload.queue（顶层优先）；显式声明取值为
+    # false 时保留 #5418 的即时失败语义，未声明则与 queue=true 同口径转持久排队。
+    # 顶层显式性以 pydantic model_fields_set 判定，与 git_repo_api 的 auto_close 一致。
+    _queue_top_explicit = "queue" in getattr(body, "model_fields_set", set())
+    _queue_payload_explicit = isinstance(payload, dict) and "queue" in payload
+    if _queue_top_explicit:
+        _queue = bool(getattr(body, "queue", False))
+    elif _queue_payload_explicit:
+        _queue = bool(payload.get("queue"))
+    else:
+        _queue = False
+    _queue_explicit = _queue_top_explicit or _queue_payload_explicit
     _a2a_ctx_key = _a2a_context_key(_idem_key, context)
     # Issue #2741：命中可重派终态时的重派上下文（0 = 非重派路径）。
     _queue_replay_old_seq = 0
@@ -5264,6 +5346,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 degraded=_a2a_degraded,
                 workspace_strict=_ws_strict or "",
                 queue_requested=bool(_queue),
+                queue_explicit=_queue_explicit,
             )
             if _redirect.get("ok"):
                 # Issue #2327 评审 O7：ok=True 只表示「redirect 分支已处理」，不代表派发成功——
@@ -5553,7 +5636,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         _qa_review_action == "delay" and not _queue):
                     return _a2a_stamp_degraded(_a2a_qa_review_skip_response(
                         repo_key, issue_number, agent_name,
-                        _qa_review_gate, pr_number), _a2a_degraded)
+                        _qa_review_gate, pr_number,
+                        repository=repository), _a2a_degraded)
                 if _qa_review_action == "delay":
                     # queue=true：落 queued 事件，等全部阻塞 coding 终态后补派。
                     _qa_review_delay_blockers = sorted({
@@ -6265,9 +6349,6 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             if _qa_review_delay_blockers:
                 # Issue #5379：显式 queue=true 的 QA 复审不硬拒，落 queued 事件，
                 # 阻塞前序为全部活跃 coding seq；coding 终态后由 drain 自动补派。
-                from src.domains.runtime.engine.qa_review_dispatch_guard import (
-                    qa_review_gate_markers,
-                )
                 _qr_markers = qa_review_gate_markers(_qa_review_gate)
                 _qr_existing = min(_qa_review_delay_blockers)
                 # 响应里的 downstream_event 必须与 downstream_status 指向同一条
@@ -6708,9 +6789,6 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             # Issue #5132：qa 事件落门禁判定标记（allow 也可查，便于追溯
             # 「本轮为何未被幂等跳过」）。
             if _qa_review_gate:
-                from src.domains.runtime.engine.qa_review_dispatch_guard import (
-                    qa_review_gate_markers,
-                )
                 _a2a_payload.update(qa_review_gate_markers(_qa_review_gate))
         # Issue #5034 R2：coding 派发落本轮 verdict 维度，供幂等键
         # (repo, pr, head_sha, verdict) 在后续重复触发时精确命中。仅在
@@ -6735,6 +6813,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 # 等持守卫的前序终态后由 drain 补派（避免合法 handoff 断链）。
                 _holder_seq = int((_guard_result or {}).get("seq") or 0)
                 if _holder_seq > 0:
+                    # Issue #6540：qa 复审排队时须随队列 payload 透传复审门禁标记，
+                    # 否则 drain 补派后丢失 rectification_source 审计留痕。
+                    _qa_queue_markers = dict(_qa_gate_markers)
+                    if agent_name == "qa" and _qa_review_gate:
+                        _qa_queue_markers.update(
+                            qa_review_gate_markers(_qa_review_gate))
                     _qseq = _enqueue_a2a_queued(
                         repo_key, issue_number, agent_name,
                         repository=repository, account=account,
@@ -6750,7 +6834,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         skill_path=skill_path, evt=evt,
                         summary=f"A2A: → {agent_name} (queued: cross_channel_active)",
                         blocking_seqs=[_holder_seq],
-                        qa_verdict_markers=_qa_gate_markers,
+                        qa_verdict_markers=_qa_queue_markers,
                         compensation_info=_compensation_info)
                     if _qseq < 0:
                         return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
@@ -6881,6 +6965,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             guard_state=(_terminal if (issue_number and not _force) else None),
             allow_queue=_allow_queue_req,
             queue_requested=bool(_queue),
+            queue_explicit=_queue_explicit,
         )
         return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
             _augment_a2a_dispatch_response(

@@ -11,6 +11,7 @@ from src.kernel.config import WORKSPACE_DIR, SKILLS_DIR
 from src.domains.runtime.im.channel.card import Card
 
 from src.domains.runtime.im.reply_limits import MAX_REPLY_CHARS
+from src.domains.runtime.im.engine.replier import bind_failure_text, binding_hint_text
 
 from src.kernel.session_manager import get_or_create_session, update_session, update_conversation
 
@@ -69,9 +70,7 @@ def _channel_display_name(channel_type: str) -> str:
 
 
 def _unbound_user_hint(channel_type: str) -> str:
-    if _is_feishu_channel(channel_type):
-        return "请在 Chat Agent 页配置飞书。"
-    return f"请在 IM 渠道配置中绑定{_channel_display_name(channel_type)}账号。"
+    return binding_hint_text(channel_type)
 
 
 def _sender_identity_user(app_id: str, sender_id: str) -> str:
@@ -79,9 +78,11 @@ def _sender_identity_user(app_id: str, sender_id: str) -> str:
 
 
 def _bind_sender_identity(app_id: str, sender_id: str, stable_id: str = "",
-                           channel_type: str = "") -> bool:
+                           channel_type: str = "") -> str:
+    """绑定当前发送者；成功返回空串，失败返回原因码（供 bind_failure_text 回显）。"""
     if not app_id or not sender_id:
-        return False
+        return "no_platform_user"
+    user_owner_missing = False
     try:
         from src.domains.mgmt import public as _mgmt_public
         from src.domains.runtime.im.engine_wiring import _bind_identity_sync
@@ -96,15 +97,19 @@ def _bind_sender_identity(app_id: str, sender_id: str, stable_id: str = "",
                 config = {}
             if str(config.get("app_id") or "") != app_id:
                 continue
-            if str(row[2]) != "user" or not str(row[3] or ""):
+            if str(row[2]) != "user":
+                continue
+            if not str(row[3] or ""):
+                user_owner_missing = True
                 continue
             uid = _bind_identity_sync(
                 "", str(row[0]), str(row[2]), str(row[3] or ""), str(sender_id),
                 str(stable_id or ""))
-            return bool(uid)
+            return "" if uid else "db_error"
     except Exception as exc:  # noqa: BLE001 - 绑定失败仅告警，下一轮消息可重试
         log.warning(f"[im] bind sender identity failed app={app_id}: {exc}")
-    return False
+        return "db_error"
+    return "no_owner" if user_owner_missing else "scope"
 
 
 # p2p 首次消息待确认绑定：{app_id: {username: {"open_id", "gitcode_nickname", "expires"}}}
@@ -1334,12 +1339,14 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
                                         bind_feishu_identity(uid, bind_open_id, feishu_name=feishu_name,
                                                               app_id=ctx.app_id)
                                     else:
-                                        if not _bind_sender_identity(
-                                                ctx.app_id, bind_open_id,
-                                                parsed.get("sender_union_id", ""),
-                                                channel_type=channel_type):
+                                        reason = _bind_sender_identity(
+                                            ctx.app_id, bind_open_id,
+                                            parsed.get("sender_union_id", ""),
+                                            channel_type=channel_type)
+                                        if reason:
                                             await egress.reply_text(
-                                                ctx, msg_id, "❌ 绑定失败，请稍后重试。")
+                                                ctx, msg_id,
+                                                bind_failure_text(channel_type, reason))
                                             return
                                     _pending_binds.pop(key, None)
                                     await egress.reply_text(ctx, msg_id, f"✅ 已确认，你的 Grape 账号「{username}」已绑定当前{channel_name}账号。")

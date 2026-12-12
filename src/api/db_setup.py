@@ -14961,23 +14961,20 @@ register_migration(
     fn=_fn_issue_external_sync_table,
     post_check=_post_issue_external_sync_table,)
 
-# ===== Issue #6125：webhook 事件归属 miss 的「待认领台账」（202612100002）=====
-# 两跳解析（身份域 → um provider 列）全 miss 时 `issue.user_id` 被永久写成 0，个人看板与
-# scope=user 派发口径失真。本迁移只补建台账表（(provider, platform_login, repo_key) 唯一键，
-# 累计 miss 次数与首末次时间），miss 归属策略与回填实现见
-# `src/domains/mgmt/user/attribution_pending.py` + `src/domains/runtime/issues_center.py`。
-# 版本号 202612100002：yaw 基线已占 202612070001（skill-custom-vars）与至
-# 202612100001 的号段，按 #3759 取号口径顺延；同号异名会被台账判「已执行」而永久
-# 跳过 DDL。DDL 住属主域 mgmt/migrations，这里只做登记接线。
-from src.domains.mgmt.migrations.user_attribution_pending import (  # noqa: E402
-    ensure_user_attribution_pending_thin as _fn_user_attribution_pending,
-    verify_user_attribution_pending_thin as _post_user_attribution_pending,
+# ===== Issue #6573：agent_tasks.event_seq_unmapped 借号拦截标记（202612100002）=====
+# 派发/回收写入 agent_tasks.event_seq 前校验该 seq 的 task 归属：若已被其它逻辑任务
+# （repo_key/issue_id/agent_type 之一不符）占用，不落库借号，清空 event_seq 并置本列，
+# 使错位可被显式检索，而不是把一台引擎的失败归因到另一台引擎。新装库由
+# runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条登记式迁移补列。
+# 取号：202612100001 已被 credential-multi-repo-bindings 占用，顺延取 202612100002。
+from src.domains.runtime.migrations.agent_tasks_event_seq_unmapped import (  # noqa: E402
+    add_agent_tasks_event_seq_unmapped as _fn_agent_tasks_event_seq_unmapped,
+    verify_agent_tasks_event_seq_unmapped as _post_agent_tasks_event_seq_unmapped,
 )
 register_migration(
     version="202612100002",
-    name="user-attribution-pending-ledger",
+    name="agent-tasks-event-seq-unmapped",
     kind="safe",
-    domains=("mgmt",),
-    fn=_fn_user_attribution_pending,
-    post_check=_post_user_attribution_pending,
-)
+    domains=("runtime",),
+    fn=_fn_agent_tasks_event_seq_unmapped,
+    post_check=_post_agent_tasks_event_seq_unmapped,)
