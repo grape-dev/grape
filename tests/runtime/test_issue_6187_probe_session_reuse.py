@@ -4,9 +4,10 @@
 会话落库（`created_source='acp'`，约 164 条/天），会话列表/`messages_fts`/标题生成
 被 `Friendly greeting*` 污染。修复（A+B+D）：
 
-- A：首次 `session/new` 的 sessionId 持久化到 `~/.grape/state/probe-session.json`，
+- A：首次 `session/new` 的 sessionId 持久化到 `<config_dir>/state/probe-session.json`
+  （实例级：默认安装 ~/.grape，自定义 --dir 安装 <install>/etc），
   后续优先 `session/resume` 复用；失败/无 id → 回落 `session/new` 并写回；
-- B：固定探针 cwd `~/.grape/probe-workspace`（不可写才回落临时目录并在 finally 清理）；
+- B：固定探针 cwd `<config_dir>/probe-workspace`（不可写才回落临时目录并在 finally 清理）；
 - D：`_PROBE_INTERVAL` 缺省 600s → 1800s（`RUNTIME_PROBE_INTERVAL` 覆盖语义不变）。
 
 测试 seam：fake ACP CLI（可执行脚本 + stdin/stdout JSON-RPC），逐请求落 sidecar 日志；
@@ -125,10 +126,16 @@ def _read_state(home):
 
 @pytest.fixture()
 def _isolated_home(tmp_path, monkeypatch):
-    """HOME 隔离：状态文件与固定 cwd 都落在用例沙箱（不污染运行机家目录）。"""
+    """HOME 隔离：状态文件与固定 cwd 都落在用例沙箱（不污染运行机家目录）。
+
+    安装根/配置目录 override 一并清掉，路径推导只由 HOME 决定（实例口径的用例
+    自行设置 RUNTIME_INSTALL_DIR）。
+    """
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("RUNTIME_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("GRAPE_WORKER_CONFIG_DIR", raising=False)
     monkeypatch.delenv("RUNTIME_PROBE_INTERVAL", raising=False)
     monkeypatch.delenv("RUNTIME_ACP_PROBE_TIMEOUT", raising=False)
     return home
@@ -336,6 +343,70 @@ class TestProbeFixedWorkspace:
         cwd = session_req["params"]["cwd"]
         assert cwd.startswith(os.path.join(_tempfile.gettempdir(), "hermes-probe-"))
         assert set(_glob.glob(os.path.join(_tempfile.gettempdir(), "hermes-probe-*"))) - before == set()
+
+
+class TestProbeStateInstanceScope:
+    """实例口径：探针状态文件与固定 cwd 按实例（安装根）限域。
+
+    同机多实例共用 HOME 时，机器级路径会让它们串用同一条会话与同一个 cwd；不同
+    HERMES_HOME 时第二实例每轮回落 session/new，降噪静默失效。路径由实例解析入口
+    （os_adapter.config_dir）派生后，两实例同 HOME 也必须互不可见。
+    """
+
+    @staticmethod
+    def _instance(tmp_path, name):
+        """带 VERSION 的安装根——与安装包布局一致（否则配置目录回落家目录）。"""
+        root = tmp_path / name
+        root.mkdir()
+        (root / "VERSION").write_text("test\n", encoding="utf-8")
+        return str(root)
+
+    def test_two_instances_same_home_use_distinct_paths(self, tmp_path, monkeypatch,
+                                                        _isolated_home):
+        from src.domains.runtime.engine import agent as ag
+
+        inst_a = self._instance(tmp_path, "inst-a")
+        inst_b = self._instance(tmp_path, "inst-b")
+
+        monkeypatch.setenv("RUNTIME_INSTALL_DIR", inst_a)
+        state_a = ag._probe_session_state_path()
+        workspace_a = ag._probe_workspace_path()
+
+        monkeypatch.setenv("RUNTIME_INSTALL_DIR", inst_b)
+        state_b = ag._probe_session_state_path()
+        workspace_b = ag._probe_workspace_path()
+
+        assert state_a == os.path.join(inst_a, "etc", "state", "probe-session.json")
+        assert workspace_a == os.path.join(inst_a, "etc", "probe-workspace")
+        assert state_b == os.path.join(inst_b, "etc", "state", "probe-session.json")
+        assert workspace_b == os.path.join(inst_b, "etc", "probe-workspace")
+        assert state_a != state_b
+        assert workspace_a != workspace_b
+        # 两条路径都不再落在共用的家目录下
+        assert not state_a.startswith(str(_isolated_home))
+        assert not workspace_b.startswith(str(_isolated_home))
+
+    def test_instances_do_not_read_each_others_session(self, tmp_path, monkeypatch,
+                                                       _isolated_home):
+        """A 写回的 sessionId 在 B 侧读不到（否则 B 会 resume 到 A 的会话）。"""
+        from src.domains.runtime.engine import agent as ag
+
+        inst_a = self._instance(tmp_path, "inst-a")
+        inst_b = self._instance(tmp_path, "inst-b")
+        cli_a = "/fake/hermes-a"
+        cli_b = "/fake/hermes-b"
+
+        monkeypatch.setenv("RUNTIME_INSTALL_DIR", inst_a)
+        assert ag._probe_session_id_save(cli_a, "s-inst-a") is True
+
+        monkeypatch.setenv("RUNTIME_INSTALL_DIR", inst_b)
+        assert ag._probe_session_id_load(cli_a) == ""
+        assert ag._probe_session_id_save(cli_b, "s-inst-b") is True
+
+        # 回到 A：A 自己的会话不受 B 的写入影响
+        monkeypatch.setenv("RUNTIME_INSTALL_DIR", inst_a)
+        assert ag._probe_session_id_load(cli_a) == "s-inst-a"
+        assert ag._probe_session_id_load(cli_b) == ""
 
 
 class TestProbeIntervalDefault:

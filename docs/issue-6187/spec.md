@@ -19,8 +19,8 @@
 
 | 项 | 优先级 | 落地 |
 |---|---|---|
-| A 复用固定探针会话 | P0 | 首次 `session/new` 拿到 id 持久化到 `~/.grape/state/probe-session.json`；后续优先 `session/resume` 复用，失败回落 `session/new` 并写回 |
-| B 固定探针工作目录 | P1 | `~/.grape/probe-workspace`（`makedirs(exist_ok=True)`）替代 `mkdtemp`；不可写时回落临时目录（仍在 `finally` 清理） |
+| A 复用固定探针会话 | P0 | 首次 `session/new` 拿到 id 持久化到 `<config_dir>/state/probe-session.json`（实例级）；后续优先 `session/resume` 复用，失败回落 `session/new` 并写回 |
+| B 固定探针工作目录 | P1 | `<config_dir>/probe-workspace`（`makedirs(exist_ok=True)`，实例级）替代 `mkdtemp`；不可写时回落临时目录（仍在 `finally` 清理） |
 | D 降低探针频率 | P2 | `_PROBE_INTERVAL` 默认 600s → 1800s（`RUNTIME_PROBE_INTERVAL` 覆盖语义不变）；server 侧新鲜窗口与 insight 探活循环共用同一默认值 |
 | C Hermes 侧配合约定 | P0 兜底 | 见 `hermes-acp-probe-session-contract.md`：探针会话 ephemeral / hidden；无法配合时 A+B+D 兜底 |
 

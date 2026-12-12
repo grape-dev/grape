@@ -24,10 +24,17 @@ Grape 侧已落地 A+B+D（会话复用/固定 cwd/降频），可把**新增会
 | 信号 | 值 | 稳定性 |
 |---|---|---|
 | `initialize.params.clientInfo.name` | `grape-probe` | 每轮固定（探针专用，不复用任务执行路径的 clientInfo） |
-| `session/new` / `session/resume` 的 `cwd` | `~/.grape/probe-workspace`（创建失败才回落 `/tmp/hermes-probe-*`） | 跨轮稳定（B 项），Hermes 可按 cwd 前缀识别「这台机器上的 Grape 探针目录」 |
+| `session/new` / `session/resume` 的 `cwd` | `<config_dir>/probe-workspace`（创建失败才回落 `/tmp/hermes-probe-*`） | 跨轮稳定（B 项），Hermes 可按 cwd 前缀识别「这台机器上的 Grape 探针目录」；目录按实例分（见下） |
 | `mcpServers` | 恒为 `[]`（空数组，非 `{}`——传 `{}` 会 `-32602`） | 固定 |
-| 会话 id 持久化 | `~/.grape/state/probe-session.json`（按 cli 维度） | 跨进程/重启稳定，稳态只有 1 个 id |
+| 会话 id 持久化 | `<config_dir>/state/probe-session.json`（按 cli 维度） | 跨进程/重启稳定，稳态只有 1 个 id；文件按实例分（见下） |
 | 请求序列 | `initialize` → `session/resume`（失败回落 `session/new`）→ `session/prompt` | 固定 |
+
+**实例口径**：`config_dir` 是实例解析入口（`os_adapter.config_dir()`）——默认目录安装
+落 `~/.grape`（root 安装落 `/etc/grape`），自定义 `--dir` 安装落 `<install>/etc`。因此
+同一台机器、同一个 HOME 上跑多个 worker 时，各实例的状态文件与固定 cwd 互不相同，
+既不串用会话，也不共用 cwd（不同 `HERMES_HOME` 下不会出现「A 的 id 在 B 不存在 → 每轮
+回落 `session/new`」的静默失效）。Hermes 侧按 cwd 识别探针时，须把 cwd 视为**实例维度**
+的稳定值，不能假设同机只有一份 `/probe-workspace`。
 
 ## 3. 请求 Hermes 侧配合（二选一，按实现成本取低）
 
@@ -69,7 +76,7 @@ Grape **不会**先发未确认的字段：`-32602 unknown params` 会让探活�
 
 - 验收基线以「A+B+D 达成 `sessions` 新增 0 / 列表无新增」为准；`messages_fts` 与
   `title_generation` 的完全清零依赖 C，属 Hermes 侧待办，不在本仓单内。
-- `/tmp/hermes-probe-*` 残留：固定目录后正常路径不再产生；仅家目录不可写时回落临时目录，
+- `/tmp/hermes-probe-*` 残留：固定目录后正常路径不再产生；仅实例配置目录不可写时回落临时目录，
   且仍在 `finally` 清理。
 
 ### 已知边界：复用会话的上下文随轮次增长
@@ -80,7 +87,7 @@ A 项的代价是**同一条会话被反复续接**：hermes 的 `session/resume
 
 - 本单不做自动轮换：Spec 的验收口径是「`sessions` 新增 0 / 稳态 1 条」，自动轮换会在
   轮换时刻产生新会话行，与验收口径冲突（属另一决策面，需 Spec 改口径后再做）；
-- 运维缓解：删除 `~/.grape/state/probe-session.json` 即强制下一轮 `session/new` 重开
+- 运维缓解：删除 `<config_dir>/state/probe-session.json`（该实例的）即强制下一轮 `session/new` 重开
   （旧会话留在 Hermes 侧，可按下方运维单清理）；
 - 治本：C 项 ephemeral/hidden 落地后，上下文成本问题一并消解（探针会话不持久化）。
 

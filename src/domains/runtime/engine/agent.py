@@ -667,40 +667,50 @@ def _probe_hermes_acp(cli_path: str, deadline=None) -> dict:
     return result
 
 
-def _probe_state_home() -> str:
-    """探针状态/工作目录的家目录基址（惰性读取，便于测试用 HOME 隔离）。
+def _probe_state_base() -> str:
+    """探针状态/工作目录的基址：实例配置目录（``os_adapter.config_dir()``）。
 
-    Issue #6187：家目录在 devspace/网络挂载场景可能不可写，因此这里只做路径推导，
-    真正的创建/写入失败都在调用点静默降级，不抛。
+    Issue #6187：探针会话与固定 cwd 是实例级状态，必须按实例限域——同一 HOME 上跑
+    多个 worker（不同安装根）时，机器级家目录路径会让它们串用同一条会话与同一个
+    cwd（不同 HERMES_HOME 时则每轮回落 ``session/new``，降噪静默失效）。因此路径
+    只从实例解析入口派生，不在此另推导安装根：
+
+    - 默认目录安装 → ``~/.grape``（非 root）或 ``/etc/grape``（root），与实例既有
+      配置/pid/version 同目录；
+    - 自定义 ``--dir`` 安装 → ``<install>/etc``；
+    - 取不到（异常）→ ``""``，调用点降级：不读不写状态、cwd 回落临时目录。
     """
     try:
-        return os.path.expanduser("~")
-    except Exception as _e:  # noqa: BLE001 - 取不到家目录也要能探活（降级为临时目录）
-        log.debug(f"probe home unavailable: {type(_e).__name__}: {_e}")
+        from src.domains.runtime.engine.os_adapter import config_dir
+        return config_dir()
+    except Exception as _e:  # noqa: BLE001 - 解析失败也要能探活（降级为临时目录）
+        log.debug(f"probe state base unavailable: {type(_e).__name__}: {_e}")
         return ""
 
 
 def _probe_session_state_path() -> str:
-    """探针会话持久化文件：``~/.grape/state/probe-session.json``（Issue #6187）。
+    """探针会话持久化文件：``<config_dir>/state/probe-session.json``（Issue #6187）。
 
-    跨进程/重启保持探针会话复用；按 cli 维度分桶，多引擎互不串用。
+    跨进程/重启保持探针会话复用；按 cli 维度分桶，多引擎互不串用；按实例分目录，
+    同机多实例互不串用。
     """
-    home = _probe_state_home()
-    if not home:
+    base = _probe_state_base()
+    if not base:
         return ""
-    return os.path.join(home, ".grape", "state", "probe-session.json")
+    return os.path.join(base, "state", "probe-session.json")
 
 
 def _probe_workspace_path() -> str:
-    """固定探针工作目录：``~/.grape/probe-workspace``（Issue #6187 B 项）。
+    """固定探针工作目录：``<config_dir>/probe-workspace``（Issue #6187 B 项）。
 
     替代 ``mkdtemp(prefix="hermes-probe-")``：cwd 稳定，Hermes 侧可按该目录识别
     探针会话（配合约定见 docs/issue-6187/hermes-acp-probe-session-contract.md）。
+    按实例分目录——同一 HOME 上的两个 worker 不共用同一 cwd。
     """
-    home = _probe_state_home()
-    if not home:
+    base = _probe_state_base()
+    if not base:
         return ""
-    return os.path.join(home, ".grape", "probe-workspace")
+    return os.path.join(base, "probe-workspace")
 
 
 def _probe_session_key(cli_path: str) -> str:
@@ -821,7 +831,7 @@ def _probe_session_id_save(cli_path: str, session_id: str) -> bool:
 def _probe_workspace_ensure() -> tuple:
     """确保固定探针 cwd 存在，返回 ``(cwd, is_temp)``（Issue #6187 B 项）。
 
-    - 正常：``~/.grape/probe-workspace``（``exist_ok=True`` 幂等，并发探针共享）；
+    - 正常：``<config_dir>/probe-workspace``（``exist_ok=True`` 幂等，同实例的并发探针共享）；
     - 家目录只读/不可创建：回落 ``mkdtemp``，由调用方在 ``finally`` 清理（原来的行为）；
     ``is_temp`` 决定 ``finally`` 是否回收目录——固定目录**不得**删除（复用会话的
     cwd 必须稳定，且可能被并发探针共用）。
@@ -953,7 +963,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
         # 前置事实（Issue #441）：hermes ACP 服务端对空/不存在的 sessionId 的 prompt
         # 返回 stopReason=refusal，旧探针 sessionId 写死 "" → 升级 #423 refusal 口径后
         # 监控全量 refused；因此必须始终拿「真实可用」的 sessionId 才发 prompt。
-        # 复用链：持久化 id（~/.grape/state/probe-session.json）存在 → session/resume
+        # 复用链：持久化 id（<config_dir>/state/probe-session.json，实例级）存在 → session/resume
         # （hermes 无 session/load，协议矩阵见 docs/issues/hwcloud-runtime-acp-design.md）；
         # 仅「无 error 且能提取到 id」算复用成功。失败/无 id（hermes 对未知 id 静默
         # 新建会话且不回 id）→ 回落 session/new 并写回新 id，绝不让陈旧 id 进 prompt
@@ -1065,7 +1075,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
         # 探针 cwd 清理：只回收回落路径的临时目录（is_temp）。Issue #6187（B）：
-        # 固定目录 ~/.grape/probe-workspace 必须保留——复用会话的 cwd 要稳定，
+        # 固定目录 <config_dir>/probe-workspace 必须保留——复用会话的 cwd 要稳定，
         # 且并发探针（worker 周期 + insight 循环）共用同一目录，删了会互相打穿。
         if _probe_cwd_is_temp and _probe_cwd:
             try:

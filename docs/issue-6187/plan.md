@@ -21,11 +21,15 @@
 新增模块内私有状态存取（与 `_probe_hermes_acp_once` 同文件，纯函数、无新依赖）：
 
 ```
-~/.grape/state/probe-session.json
+<config_dir>/state/probe-session.json
 { "version": 1,
   "sessions": { "<cli_path>": { "sessionId": "...", "updatedAt": "..." } } }
 ```
 
+- 路径基址 = `os_adapter.config_dir()`（实例解析入口）：默认目录安装 `~/.grape`
+  （root 安装 `/etc/grape`），自定义 `--dir` 安装 `<install>/etc`。状态文件与固定 cwd
+  因此按实例分目录——同一 HOME 上的多个 worker 不串用会话、不共用 cwd（避免不同
+  `HERMES_HOME` 时「A 的 id 在 B 不存在 → 每轮回落 `session/new`」的静默失效）；
 - 状态文件按 **engine/cli 维度**（key = `cli_path`）隔离，多引擎互不串用；
 - 读：文件缺失/损坏/键缺失/类型异常一律返回空串（静默降级 = 本轮回落 `session/new`）；
 - 写：`<file>.tmp` + `os.replace` 原子替换；目录创建/写入失败只 `log.debug`，不抛（探活不因状态文件故障失败）；
@@ -51,8 +55,8 @@ sessionId 提取对齐 `hermes_acp._extract_session_id`（顶层 `sessionId` /
 
 ### 2.2 固定探针工作目录（B）
 
-- `~/.grape/probe-workspace`，`os.makedirs(exist_ok=True)`；
-- 创建失败（只读家目录/异常）→ 回落 `mkdtemp(prefix="hermes-probe-")`，并在 `finally` 清掉；
+- `<config_dir>/probe-workspace`，`os.makedirs(exist_ok=True)`（与状态文件同一实例基址，见 2.1）；
+- 创建失败（实例配置目录只读/异常）→ 回落 `mkdtemp(prefix="hermes-probe-")`，并在 `finally` 清掉；
 - 固定目录**不再** `rmtree`（复用会话的 cwd 必须稳定；误删还会带走进程内并发探针的工作目录）；
 - 会话随子进程 terminate 结束，cwd 目录仅做容器，无残留风险。
 
@@ -84,7 +88,7 @@ sessionId 持久化文件）；无法配合时 A+B+D 的降噪边界（会话行
 | # | 文件 | 变更 |
 |---|---|---|
 | 1 | `src/domains/runtime/engine/probe_defaults.py` | 新增：探活间隔缺省常量（叶子模块） |
-| 2 | `src/domains/runtime/engine/agent.py` | `_PROBE_INTERVAL` 缺省 1800；新增状态读写/固定 cwd/ sessionId 提取辅助；`_probe_hermes_acp_once` 改 resume 优先 + new 回落 + 固定 cwd；`finally` 只清临时目录 |
+| 2 | `src/domains/runtime/engine/agent.py` | `_PROBE_INTERVAL` 缺省 1800；新增状态读写/固定 cwd（路径基址 = `os_adapter.config_dir()`，实例级）/ sessionId 提取辅助；`_probe_hermes_acp_once` 改 resume 优先 + new 回落 + 固定 cwd；`finally` 只清临时目录 |
 | 3 | `src/domains/runtime/routes/runtime.py` | 新鲜窗口缺省间隔改用共享常量（1200 → 3600），注释/告警文案同步 |
 | 4 | `src/domains/insight/observability/engine_probe.py` | 循环周期改用共享常量（600 → 1800），注释/日志同步 |
 | 5 | `src/domains/runtime/agents/cli_capability_probe.py`、`aishell_acp.py` | 仅注释：TTL 缺省 600s 与探活间隔缺省解耦说明（行为不变） |
@@ -98,7 +102,7 @@ sessionId 持久化文件）；无法配合时 A+B+D 的降噪边界（会话行
 |---|---|---|---|
 | 复用动作 | `session/load` / `session/resume` | `session/resume` | hermes 无 `load`（本仓协议矩阵实证）；`resume` 实参与本仓 task 路径一致 |
 | 复用成功判据 | 仅「无 error」 / 「无 error 且提取到 id」 | 后者 | hermes 对未知 id 静默新建且不回 id，只判 error 会把陈旧 id 带进 prompt 误判 refusal |
-| 持久化位置 | 内存 / 文件 | `~/.grape/state/probe-session.json` | 跨进程、跨重启保持复用；worker 多次重启不重置 |
+| 持久化位置 | 内存 / 文件 | `<config_dir>/state/probe-session.json` | 跨进程、跨重启保持复用；worker 多次重启不重置；由实例解析入口派生 → 同机多实例互不串用 |
 | 状态文件故障 | 抛错 / 静默降级 | 静默降级（`log.debug`） | 探活不得因状态文件不可写而失败；降级 = 每轮 `session/new`（现状语义） |
 | 工作目录 | `mkdtemp` / 固定目录 | 固定目录 + 临时目录兜底 | cwd 稳定使 Hermes 可识别探针；只读家目录仍可探活 |
 | 频率缺省 | 各文各自硬编码 / 共享叶子常量 | 共享常量 | 窗口=2×周期的约束必须同源，否则 #700 抖动复发 |
@@ -109,9 +113,14 @@ sessionId 持久化文件）；无法配合时 A+B+D 的降噪边界（会话行
 - **复用会话的上下文随轮次增长**：hermes 的 `session/resume` 会让每轮 prompt 携带该会话
   历史（续聊能力本身的代价）。1800s 间隔下 48 轮/天，长跑数月后每轮 input token 会抬高。
   本单不做自动轮换——Spec 验收口径是「`sessions` 新增 0 / 稳态 1 条」，自动轮换会在轮换
-  时刻产生新会话行，属改口径的另一决策面。运维缓解：删除 `~/.grape/state/probe-session.json`
+  时刻产生新会话行，属改口径的另一决策面。运维缓解：删除 `<config_dir>/state/probe-session.json`（该实例的）
   即强制下一轮 `session/new`；治本依赖 C 项（ephemeral/hidden）。详见接口约定文档。
-- **持久化文件的可见性**：仅存放 sessionId 与时间戳（无凭据、无任务数据），位置在运行机
-  家目录 `~/.grape/state/`，不随仓库分发。
-- **并发**：worker 周期探测与 server 侧 insight 循环可能同时探活，共用固定 cwd（幂等创建）
+- **持久化文件的可见性**：仅存放 sessionId 与时间戳（无凭据、无任务数据），位置在实例
+  配置目录（`os_adapter.config_dir()`：默认安装 `~/.grape` / root 安装 `/etc/grape` /
+  自定义 `--dir` 安装 `<install>/etc`），不随仓库分发。
+- **实例口径**：状态文件与固定 cwd 都按实例分目录（基址 = `config_dir()`），同一 HOME 上
+  的多个 worker 各自持有自己的 sessionId 与 cwd——不串用会话，也不会因「A 的 id 在 B 不存在」
+  而在 B 上每轮回落 `session/new`（降噪静默失效）。升级后各实例首次探活会多一次
+  `session/new`（旧路径下的 id 不迁移），随后恢复稳态。
+- **并发**：同一实例内 worker 周期探测与 server 侧 insight 循环可能同时探活，共用固定 cwd（幂等创建）
   与同一状态文件（原子替换）；两边各自 resume 同一会话，Hermes 侧按请求串行处理即可。
