@@ -403,3 +403,140 @@ def test_sweep_scene_binding_health_emits_unbound_alert(monkeypatch):
     assert stats["unbound"] == 1
     assert stats["alerts"] == 1
     assert _calls, "unbound 场景必须产出告警"
+
+
+# ===== 8. Issue #6683：边沿触发 + 24h 同键静默 + 每轮一行汇总 =====
+
+_UNBOUND_STATE = {
+    "scene_id": SCENE, "agent_type": "qa", "status": "unbound",
+    "declared_count": 2, "resolved_count": 0,
+    "declared_uids": ["u1", "u2"], "unresolved_uids": ["u1", "u2"],
+    "unresolved_ids": [],
+}
+
+
+def _reset_bh_state(monkeypatch):
+    from src.domains.runtime.engine import binding_health as bh
+    monkeypatch.setattr(bh, "_sweep_state", {}, raising=False)
+    monkeypatch.setattr(bh, "_sweep_evicted", {}, raising=False)
+    monkeypatch.setattr(bh, "_sweep_last_at", 0.0, raising=False)
+    return bh
+
+
+class _FakeClock:
+    def __init__(self, start: float):
+        self.now = start
+
+    def time(self) -> float:
+        return self.now
+
+
+def test_same_key_emits_once_within_24h(monkeypatch):
+    """6 轮稳态同一键：首见 emit 1 次，其余全部静默累计 suppressed。"""
+    bh = _reset_bh_state(monkeypatch)
+    clock = _FakeClock(1_000_000.0)
+    monkeypatch.setattr(bh, "time", clock, raising=False)
+
+    results = [bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa",
+                                        dict(_UNBOUND_STATE)) for _ in range(6)]
+    assert sum(1 for r in results if r["emitted"]) == 1, (
+        "6 轮内同键 emit 必须恰好 1 次（首见）")
+    for i, r in enumerate(results[1:], start=1):
+        assert r["emitted"] is False and r["suppressed"] == i
+
+
+def test_reemit_only_after_silence_expiry(monkeypatch):
+    """静默期满（≥24h）后才允许再次 emit。"""
+    bh = _reset_bh_state(monkeypatch)
+    clock = _FakeClock(1_000_000.0)
+    monkeypatch.setattr(bh, "time", clock, raising=False)
+    st = dict(_UNBOUND_STATE)
+
+    assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
+    clock.now += 3600
+    assert not bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
+    clock.now += 82800  # 累计 86400+：静默期满
+    assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
+
+
+def test_recovered_edge_and_reentry(monkeypatch):
+    """unbound→bound 输出 `-` 边沿；恢复后再现按新边沿 emit，重复恢复不重发。"""
+    bh = _reset_bh_state(monkeypatch)
+    clock = _FakeClock(1_000_000.0)
+    monkeypatch.setattr(bh, "time", clock, raising=False)
+    st = dict(_UNBOUND_STATE)
+
+    assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
+    rec = bh.alert_binding_recovered("gitcode:x/5512", SCENE, "qa")
+    assert rec["emitted"] is True, "恢复边沿必须产出 `-` diff"
+    assert not bh.alert_binding_recovered("gitcode:x/5512", SCENE, "qa")["emitted"]
+    # 恢复后再现（1 轮内）：边沿翻转 → emit
+    assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
+
+
+def test_evicted_key_stays_silent_within_silence(monkeypatch):
+    """容量淘汰后重建的键沿用影子 last_emit 续算静默，不按首见重发。"""
+    bh = _reset_bh_state(monkeypatch)
+    clock = _FakeClock(1_000_000.0)
+    monkeypatch.setattr(bh, "time", clock, raising=False)
+    monkeypatch.setenv("BINDING_SWEEP_MAX_KEYS", "32")
+    st = dict(_UNBOUND_STATE)
+
+    assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
+    t0 = clock.now
+    # 以更“新”的 last_emit 填满容量，使目标键成为最旧而被淘汰
+    clock.now = t0 + 100
+    for i in range(64):
+        bh._sweep_state[(f"repo-{i}", f"scene-{i}", "qa")] = {
+            "phase": "unbound", "first_seen": t0 + 100, "last_emit": t0 + 100,
+            "count": 1, "suppressed": 0}
+    clock.now = t0 + 120
+    res = bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)
+    assert res["emitted"] is False, "淘汰重建仍处于静默期内，不得按首见重发"
+
+
+def test_cross_replica_single_emit_4x6_rounds(monkeypatch, caplog):
+    """4 副本 × 6 轮（模拟 GET_LOCK 竞争）：同键仅持锁副本 emit 1 次明细，
+    每轮 1 行汇总；未持锁副本静默跳过。"""
+    import logging
+    from src.domains.runtime.engine import cleanup as _cleanup
+    bh = _reset_bh_state(monkeypatch)
+    nodes = json.dumps([{"id": "qa", "tag": "qa", "enabled": True,
+                        "engine_runtime_uids": ["u1", "u2"]}])
+    import src.domains.mgmt.public as mp
+    monkeypatch.setattr(mp, "list_active_scene_bindings",
+                        lambda: [(1, "gitcode:x/5512", SCENE, nodes)], raising=True)
+    monkeypatch.setattr(bh, "scene_binding_state",
+                        lambda *a, **kw: dict(_UNBOUND_STATE), raising=True)
+    holder = {"flag": True}
+
+    class _FakeLock:
+        def __init__(self, key: str):
+            self.key = key
+
+        def acquire(self) -> bool:
+            return holder["flag"]
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(_cleanup, "_ReplicaLock", _FakeLock, raising=True)
+    caplog.set_level(logging.WARNING, logger="devops-bot")
+
+    for replica in range(4):
+        holder["flag"] = (replica == 0)
+        for _round in range(6):
+            stats = bh.sweep_scene_binding_health(force=True)
+            if replica == 0:
+                assert stats["held"] is True and not stats["skipped"]
+            else:
+                assert stats["skipped"] is True, "未持锁副本必须静默跳过"
+
+    detail = [r.getMessage() for r in caplog.records
+              if r.levelno == logging.WARNING and "unbound +" in r.getMessage()]
+    summary = [r.getMessage() for r in caplog.records
+               if r.levelno == logging.WARNING and "binding_health sweep:" in r.getMessage()]
+    assert len(detail) == 1, f"4 副本 × 6 轮同键只允许 1 次明细，实际 {len(detail)}"
+    assert len(summary) == 6, f"每轮恰好 1 行汇总（仅持锁副本），实际 {len(summary)}"
+    assert any("stable=1" in m and "suppressed=1" in m for m in summary), (
+        "稳态轮次汇总行必须可观察到 suppressed>0")
