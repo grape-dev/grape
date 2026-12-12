@@ -1194,11 +1194,10 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
         owner_id = (cred_row[2] or "") if cred_row else ""
         cred_repo_key = (cred_row[3] or "") if cred_row else ""
         # org_id 在 agent_runtimes / runtime_credentials 里均已 D105 TEXT 化
-        # （varchar(36)：未归属哨兵 ''，非个人组织存组织 uuid 字符串，见
-        # settings.py:2405）。旧 int() 口径对 uuid7 组织恒 ValueError→0，会把
-        # 非个人组织引擎误落未归属 '0'，与可见性判定的 _org_key 口径分叉。这里复用
-        # settings._org_key 统一归一为可比较字符串（哨兵族 ''/'0'/'None'/0/None
-        # 折叠 ''，其余去空白原样保留）。
+        # （varchar(36)：未归属哨兵 ''，非个人组织存组织 uuid 字符串）。旧 int()
+        # 口径对 uuid7 组织恒 ValueError→0，会把非个人组织引擎误落未归属 '0'，
+        # 与可见性判定的 _org_key 口径分叉。这里复用 settings._org_key 统一归一为
+        # 可比较字符串（哨兵族 ''/'0'/'None'/0/None 折叠 ''，其余去空白原样保留）。
         from src.domains.mgmt.routes.settings import _org_key
         _raw_org = cred_row[4] if cred_row else None
         cred_org_id = _org_key(_raw_org)
