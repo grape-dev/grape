@@ -6200,11 +6200,12 @@ def _pull_comment_primary_scope(p: str) -> str:
 
 def _resolve_pull_linked_issue(p: str, owner: str, repo: str, number: int,
                                token: str) -> tuple[int | None, int | None, Exception | None]:
-    """解析 PR 评论 404/405 回退的唯一关联 Issue，供终裁与创建两入口复用。
+    """解析 PR 评论回退的唯一关联 Issue，供终裁与创建两入口复用。
 
-    取 PR 原始详情后交给 ``unique_linked_issue`` 统一关联口径，避免任一处自行实现
-    导致口径分叉。返回 ``(linked, lookup_status, lookup_error)``：``lookup_error``
-    非空表示详情读取失败；``linked`` 为空且无错误表示无唯一关联 Issue（fail-closed）。
+    终裁在评论写入返回 404/405 时调用，创建在返回 405 时调用；取 PR 原始详情后交给
+    ``unique_linked_issue`` 统一关联口径，避免任一处自行实现导致口径分叉。返回
+    ``(linked, lookup_status, lookup_error)``：``lookup_error`` 非空表示详情读取失败；
+    ``linked`` 为空且无错误表示无唯一关联 Issue（fail-closed）。
     """
     try:
         _pr_detail = _vcs_req(
