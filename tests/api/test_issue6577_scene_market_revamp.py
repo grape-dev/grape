@@ -186,3 +186,62 @@ def test_wish_requires_scene_name_and_problem():
             scenes_mod.SceneWishRequest(scene_name="s", problem=""),
             user={"id": "u-6577"})
     assert ei2.value.status_code == 400
+
+
+# ── QA C3（Issue #6577）：三个新写路由补审计断言 ──
+
+def test_wish_create_writes_audit(monkeypatch):
+    """create_scene_wish 必须落 scene_wish_create 审计行，contact 不落明文。"""
+    audits = []
+    from src.domains.mgmt.auth import audit as auth_audit
+    monkeypatch.setattr(auth_audit, "log_audit",
+                        lambda event, **kw: audits.append((event, kw)))
+    monkeypatch.setattr(user_db, "get_scene_market_by_id",
+                        lambda mid: {"id": mid})
+    monkeypatch.setattr(user_db, "create_scene_wish",
+                        lambda *a, **kw: {"id": 1, "created_at": "now"})
+    scenes_mod.create_scene_wish(
+        scenes_mod.SceneWishRequest(
+            scene_name="巡检场景", problem="缺少巡检", contact="secret@email"),
+        user={"id": "u-audit"})
+    assert audits and audits[0][0] == "scene_wish_create"
+    detail = audits[0][1]["detail"]
+    assert detail["scene_name"] == "巡检场景"
+    assert "contact" not in detail  # contact 不落明文
+    assert detail["has_contact"] is True
+
+
+def test_practice_create_writes_audit(monkeypatch):
+    """create_scene_practice 必须落 scene_practice_create 审计行。"""
+    audits = []
+    from src.domains.mgmt.auth import audit as auth_audit
+    monkeypatch.setattr(auth_audit, "log_audit",
+                        lambda event, **kw: audits.append((event, kw)))
+    monkeypatch.setattr(user_db, "get_scene_market_by_id",
+                        lambda mid: {"id": mid})
+    monkeypatch.setattr(user_db, "create_scene_practice",
+                        lambda *a, **kw: {"id": 1, "status": "pending"})
+    scenes_mod.create_scene_practice(
+        "1", scenes_mod.ScenePracticeRequest(title="实践", how="做法"),
+        user={"id": "u-audit"})
+    assert audits and audits[0][0] == "scene_practice_create"
+    assert audits[0][1]["detail"]["scene_id"] == 1
+    assert audits[0][1]["detail"]["title"] == "实践"
+
+
+def test_reaction_writes_audit(monkeypatch):
+    """set_scene_reaction 必须落 scene_reaction 审计行。"""
+    audits = []
+    from src.domains.mgmt.auth import audit as auth_audit
+    monkeypatch.setattr(auth_audit, "log_audit",
+                        lambda event, **kw: audits.append((event, kw)))
+    monkeypatch.setattr(user_db, "get_scene_market_by_id",
+                        lambda mid: {"id": mid})
+    monkeypatch.setattr(user_db, "set_scene_reaction",
+                        lambda *a, **kw: {"mine": 1, "up": 1, "down": 0})
+    scenes_mod.set_scene_reaction(
+        "1", scenes_mod.SceneReactionRequest(value=1),
+        user={"id": "u-audit"})
+    assert audits and audits[0][0] == "scene_reaction"
+    assert audits[0][1]["detail"]["scene_id"] == 1
+    assert audits[0][1]["detail"]["value"] == 1

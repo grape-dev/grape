@@ -21,7 +21,15 @@ PAUSE_STATE_TTL_SECONDS = 7200.0
 # 失败日志聚合窗口（Spec：每实例每小时 ≤1 条汇总）。
 LOG_WINDOW_SECONDS = 3600.0
 # 成功轮询/投递刷新 last_ok_at 的最小间隔：轮询秒级执行，每一次都写库会放大写压力。
-LAST_OK_REFRESH_SECONDS = 300.0
+# QA B2（Issue #6583）：当前 300s 为临时工作值，定案需实测收敛。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批 IM 渠道健康节流新增（channel_health.py），非既有配置迁移
+#   2. 上游约束：无——本服务自管
+#   3. 影响面：last_ok_at 陈旧窗口=值本身（300s 内可用性判定不刷新）
+#   4. 回退路径：env LAST_OK_REFRESH_SECONDS 可覆盖
+#   5. 定案证据：<undecided: 需要轮询频率与可用性判定延迟容忍度实测来收敛
+#      （间隔过大可用性陈旧，过小写库压力放大）>
+LAST_OK_REFRESH_SECONDS = 300.0  # <undecided: pending-values>
 # 多主控下 peer 暂停态的刷新周期（PR #1983 审查 Required）：「全实例 1h 内均暂停」
 # 判定按该 TTL 重读 store——长跑进程的内存快照只到启动那一刻，跨主控 peer 之后
 # 写入的暂停行看不到会漏告警。单实例阈值仍走内存（本进程写侧，真源）。

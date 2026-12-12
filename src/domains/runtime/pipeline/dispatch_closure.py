@@ -41,8 +41,16 @@ RECEIPT_STATES = (
     RECEIPT_FAILED,
 )
 
-DEFAULT_MAX_RETRIES = 2
-DEFAULT_RETRY_DELAYS = (30, 120)
+# QA B2（Issue #6583）：有界重试参数——当前为临时工作值，定案需实测收敛。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批派发链路闭环新增（Issue #6583 spec §有界重试），非既有配置迁移
+#   2. 上游约束：无——本服务自管，不透传上游参数
+#   3. 影响面：infra 层失败重派次数与总耗时窗口（max 2 次，30s+120s=150s 最坏延迟）
+#   4. 回退路径：env MAX_RETRIES / RETRY_DELAYS_SECONDS 可覆盖（见 dispatch 入口）
+#   5. 定案证据：<undecided: 需要 infra 失败重派成功率与耗时分布实测来收敛
+#      （次数过多放大无效重派负载，过少漏掉瞬时 infra 恢复；退避梯度同理）>
+DEFAULT_MAX_RETRIES = 2  # <undecided: pending-values>
+DEFAULT_RETRY_DELAYS = (30, 120)  # <undecided: pending-values>
 
 FAILURE_LAYER_INFRA = "infra"
 FAILURE_LAYER_BUSINESS = "business"

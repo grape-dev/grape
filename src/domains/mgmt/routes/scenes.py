@@ -1614,6 +1614,15 @@ def create_scene_wish(payload: SceneWishRequest,
         raise _scene_bad_request("内容过长", "WISH_TOO_LONG")
     wish = _create(user.get("id", 0), user.get("username") or "", scene_name,
                    problem, expected_flow, contact)
+    # QA C3（Issue #6577）：场景市场留言是用户写操作——补审计（谁在何时提交了什么留言）。
+    # contact 不落明文（只记是否提供），审计失败只告警不回滚（与 scene_node_skill_set 同口径）。
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit("scene_wish_create", operator_id=user.get("id") or 0,
+            detail={"scene_name": scene_name[:60], "problem": problem[:80],
+                    "has_contact": bool(contact)})
+    except Exception as _ae:
+        log.warning(f"scene_wish_create audit failed (write kept): {_ae}")
     return {"wish": wish}
 
 
@@ -1655,6 +1664,15 @@ def create_scene_practice(market_id: str, payload: ScenePracticeRequest,
                        user.get("username") or user.get("display_name") or "",
                        title, description, how, result,
                        repo_key=bound_repo_key(user))
+    # QA C3（Issue #6577）：场景实践分享是用户写操作——补审计（谁在何时为哪个场景分享了实践）。
+    # 审计失败只告警不回滚（与 scene_node_skill_set 同口径）。
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit("scene_practice_create", operator_id=user.get("id") or 0,
+            detail={"scene_id": mid, "title": title[:60],
+                    "repo_key": bound_repo_key(user)})
+    except Exception as _ae:
+        log.warning(f"scene_practice_create audit failed (write kept): {_ae}")
     return {"practice": practice}
 
 
@@ -1668,7 +1686,16 @@ def set_scene_reaction(market_id: str, payload: SceneReactionRequest,
     _load_scene_or_404(mid)
     if payload.value not in (1, -1, 0):
         raise _scene_bad_request("value 必须是 1 / -1 / 0", "REACTION_VALUE_INVALID")
-    return _set(mid, user.get("id", 0), payload.value)
+    result = _set(mid, user.get("id", 0), payload.value)
+    # QA C3（Issue #6577）：场景赞踩是用户写操作——补审计（谁在何时对哪个场景投了什么票）。
+    # 审计失败只告警不回滚（与 scene_node_skill_set 同口径）。
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit("scene_reaction", operator_id=user.get("id") or 0,
+            detail={"scene_id": mid, "value": payload.value})
+    except Exception as _ae:
+        log.warning(f"scene_reaction audit failed (write kept): {_ae}")
+    return result
 
 
 @router.get("/market/{market_id}", operation_id="scenes_market_detail", summary="Get market scene detail", description="Scene market detail: full intro + skill chain + recommended template + used repo list.")
