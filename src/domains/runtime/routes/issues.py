@@ -1392,8 +1392,7 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
         seg.update(_terms)
         seg["output"].update(_terms)
         # Issue #6586：失败事件透出结构化诊断（failure_info），无下游日志时用派发侧
-        # 失败摘要补位；无关联任务时以事件 result/failure_info 生成 result_ref，
-        # 不再只呈现 finish_reason=failed + result_ref=unavailable + 空 logs。
+        # 失败摘要补位；无关联任务时以事件 result/failure_info 生成 result_ref。
         _fi = ev.get("failure_info") or {}
         if not isinstance(_fi, dict):
             _fi = {}
@@ -4462,10 +4461,14 @@ def list_repo_issues(owner: str, repo: str,
     if not include_deleted:
         clauses.append("NOT (vcs_exists=0 AND vcs_checked_at IS NOT NULL AND vcs_checked_at!='')")
     # Issue #6550：默认只返回真实 Issue，压掉合成订阅卡（issue_number 为 0/空的
-    # assignee 订阅卡；`pr_*` 载体行已在上方排除）。过滤进同一 WHERE，
-    # 分页 COUNT / 窗口与过滤后集合同口径。include_synthetic=1 审计旁路。
+    # assignee 订阅卡；`pr_*` 载体行已在上方排除）。判据与 is_synthetic_card_ident
+    # 同口径（0/空 + pr_/pr-/pr: 伪前缀），过滤进同一 WHERE，分页 COUNT / 窗口与
+    # 过滤后集合同口径。include_synthetic=1 审计旁路。
+    _ident_text = "LOWER(COALESCE(CAST(issue_number AS TEXT), ''))"
     if not include_synthetic:
-        clauses.append("COALESCE(CAST(issue_number AS TEXT), '') NOT IN ('', '0')")
+        clauses.append(f"{_ident_text} NOT IN ('', '0')")
+        clauses.append(f"{_ident_text} NOT LIKE 'pr-%'")
+        clauses.append(f"{_ident_text} NOT LIKE 'pr:%'")
     # Issue #926：多状态服务端过滤（白名单校验，防注入）
     # M-1 整改（PR #2871）：互斥判定在构造期完成——statuses 合法则只压 IN 子句、忽略单
     # status，否则只压单 status。此前两条条件按 SQL AND 叠加，双参数同给时取交集
@@ -4655,13 +4658,11 @@ def list_repo_issues(owner: str, repo: str,
         issues.extend(pr_items)
         _merge_sort_items(issues, mode, sort_order)
 
-    # Issue #6550：PR 订阅伪卡片（is_pr_event）不是合成订阅卡，补默认标识后
-    # 按 is_synthetic 统一过滤——默认口径与 SQL WHERE 同源，双保险防误混入。
+    # Issue #6550：PR 订阅伪卡片（is_pr_event）不是合成订阅卡，补默认标识
+    # 供出口统一读取；合成卡的默认过滤已在 SQL WHERE 完成，此处不再二次过滤。
     for it in issues:
         it.setdefault("is_synthetic", False)
         it.setdefault("synthetic_kind", "")
-    if not include_synthetic:
-        issues = [it for it in issues if not it.get("is_synthetic")]
 
     # Issue #542：分页模式返回服务端分页元数据；非分页模式 total 维持 len(issues)（兼容旧语义）
     if _total is not None:

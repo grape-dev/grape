@@ -68,11 +68,11 @@ class TestIncludeSyntheticMocked:
             include_synthetic=include_synthetic, user={"id": 1, "org_id": 0})
 
     def test_default_excludes_synthetic(self, monkeypatch):
+        # 默认过滤在 SQL WHERE 完成（见 TestIncludeSyntheticDb 的分页 total 一致性用例），
+        # 路由层不再二次过滤，故 _query_tasks 只会返回 SQL 过滤后的真实行。
         items = [
             {"id": 11, "repo_key": _REPO, "issue_number": 85, "status": "active",
              "created_at": "2026-12-10 00:00:00"},
-            {"id": 12, "repo_key": _REPO, "issue_number": 0, "status": "active",
-             "created_at": "2026-12-10 00:01:00"},
         ]
         self._patch(monkeypatch, items)
         out = self._call(include_synthetic=0)
