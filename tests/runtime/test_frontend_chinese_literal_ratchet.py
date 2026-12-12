@@ -56,7 +56,10 @@ FROZEN = {
     "IssuesView.vue": 180, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
     "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 3, "Organizations.vue": 17,
     "Pipeline.vue": 5, "ReposView.vue": 19, "RuntimesView.vue": 19,
-    "SceneCard.vue": 7, "SceneMarket.vue": 119,
+    "SceneCard.vue": 7, "SceneMarket.vue": 82,
+    # 2026-12-12 #6577（QA D1 整改）：场景市场套件/实践/留言文案改走
+    # skills.* 语言包（zh/en 双包已补），删除 keyDefaults 内联中文兜底 → 119→82。
+    # 82 < base 93，守卫维持「只减不增」。
     # 现状重刷（2026-12-06，weekly-mys→dev@7d8e3f46b0 变基并集）：ChatView 80→84 /
     # SceneCard 5→7 / SceneMarket 91→93 为 dev 基线带入的 zh 兜底串存量（#6092 场景
     # 作用域视图与聊天引擎态文案；三文件本单未触及），按「现状重刷、此后只减不增」入账。
