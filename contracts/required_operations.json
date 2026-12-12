@@ -966,6 +966,26 @@
         "migration": "调用方遇 502 comment_not_persisted → 评论未落库，须重试；不可将 502 视为上游临时故障忽略",
         "since": "2.3.1rc1",
         "pr": "#3671"
+      },
+      {
+        "operationId": "gitrepo_pulls_comments_create",
+        "field": "405 回退语义",
+        "was": "405 (PR merged) 回退到同号 Issue 评论端点，PR 号当 Issue 号用",
+        "now": "405 回退先解析唯一关联 Issue（结构信号并集 + title #N，排除自号），无关联/歧义返回 422 + error_code=pr_comment_no_linked_issue",
+        "reason": "#6615 PR 与 Issue 号段独立，同号回退可能写到无关 Issue——fail-closed",
+        "migration": "调用方遇 422 pr_comment_no_linked_issue → PR 无可回退的关联 Issue，须直接到 Issue 评论",
+        "since": "2.3.1rc1",
+        "pr": "#3671"
+      },
+      {
+        "operationId": "gitrepo_pulls_comments_create",
+        "field": "评论持久化校验",
+        "was": "上游 2xx 即视为评论创建成功，不验证评论是否真正落库",
+        "now": "上游 2xx 后按返回的 comment_id 回读验证；回读不到返回 502 + error_code=comment_not_persisted（含 upstream 响应摘要供诊断）",
+        "reason": "#3608/#6584 上游 2xx 但评论未落库的静默成功——agent 误判评论已发送",
+        "migration": "调用方遇 502 comment_not_persisted → 评论未落库，须重试",
+        "since": "2.3.1rc1",
+        "pr": "#3671"
       }
     ]
   }
