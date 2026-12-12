@@ -39,7 +39,7 @@ GRAFANA_URL=http://<sibling-host>:3000 bash deploy/grafana/import-dashboards.sh 
 
 ## 告警规则
 
-`alerts/alerts-grape-sre.json` 是 Grafana 统一告警规则的导出（rule group `grape-sre`，label `severity`/`team`）。
+`alerts/alerts-grape-sre.json` 与 `alerts/alerts-grape-logstream.json`（Issue #6680 应用日志断流）是 Grafana 统一告警规则的导出（rule group `grape-sre`，label `severity`/`team`）。
 `import-dashboards.sh` 按 `(folder, title)` 幂等 upsert：缺的建、有的改。
 
 这里**只放 `deploy/alerts.yml` 没覆盖的规则**，避免同一指标出现两套阈值：
@@ -49,6 +49,7 @@ GRAFANA_URL=http://<sibling-host>:3000 bash deploy/grafana/import-dashboards.sh 
 | 业务进程不可达 | `min by (job,host)(up{job=~"grape-.+-(mgmt\|event\|worker\|insight)"}) < 1` | 1m | P1 | `alerts.yml` 只看业务指标，不看进程/scrape 存活 |
 | 节点指标抓取掉线 | `min by (host)(up{job=~"grape-.+-node"}) < 1` | 2m | P2 | 同上，主机层盲区 |
 | 入口 5xx 超阈值（排除 RUM 反代） | 排除 `/faro/collect` 与 `/api/faro/collect` 后 5xx 比例 ≥ 0.5% | 5m | P1 | 阈值与 `alerts.yml` 的 `GrapeHTTPErrorRateWarning`（0.5%）一致；差别只在于排除 RUM 反代双前缀（见下） |
+| 应用日志断流 | beta/prod × 四服务的 Loki `absent_over_time(...[10m])` 并集，无序列=OK | 2m | P2 | 日志断流只能查 Loki；触发/恢复验证见 `deploy/README.md`「日志采集链路与 Loki 自检」 |
 
 任务卡死、任务队列积压、任务失败率、DB 连接池使用率、DB 中断连接这五条已经在 `deploy/alerts.yml` 里，
 **不要在这里复制一份**（同一指标两套阈值必然漂移）。`alerts.yml` 没被加载的环境，按它的头部注释启用：

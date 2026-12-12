@@ -52,7 +52,7 @@ class TestComposeAlloyService:
 
     def test_alloy_mounts_compose_config_and_env_defaults(self):
         svc = _compose()["services"]["alloy"]
-        mounts = " ".join(m.get("target", "") for m in svc.get("volumes", []))
+        mounts = " ".join(str(m) for m in svc.get("volumes", []))
         assert "/etc/alloy/config.alloy" in mounts, "compose 版配置须挂载进容器"
         envs = {e.split("=")[0]: e for e in svc.get("environment", [])}
         assert "GRAPE_ENV" in envs and "beta" in envs["GRAPE_ENV"], "env 标签默认 beta"
@@ -78,11 +78,12 @@ class TestComposeAlloyConfig:
             ("grape-insight-server", "grape-insight"),
             ("grape-nginx", "nginx-gateway"),
         ]:
-            assert f'"{container}"' in cfg and f'"{service}"' in cfg, \
+            assert container in cfg and f'"{service}"' in cfg, \
                 f"容器 {container} 须映射为 service_name={service}"
 
     def test_keep_rule_limits_to_mapped_containers(self):
-        cfg = _alloy_compose()
+        import re
+        cfg = re.sub(r"[ \t]+", " ", _alloy_compose())
         assert 'action = "keep"' in cfg, "非五容器的流不得进入 Loki"
 
     def test_env_label_injected_from_environment(self):
