@@ -1885,22 +1885,21 @@ def _alert_task_failure(task: dict, exec_id: int, error_code: str, error: str,
         log.warning(f"[autopilot-alert] task={task_id} exec={exec_id} notify failed: {e}")
 
 
-def _handle_environmental_failure(task: dict, exec_id: int, error_code: str, error: str) -> dict:
-    task_id = task.get("id") or 0
-    now = _scheduler_now()
+def _next_consecutive(task: dict, error_code: str) -> int:
+    """同因失败计数归一：与上次 last_error_code 同因则 +1，否则重新从 1 起。"""
     prev_code = task.get("last_error_code") or ""
     prev_n = int(task.get("consecutive_failures") or 0)
-    same_cause = (prev_code == error_code)
-    consecutive = (prev_n + 1) if same_cause else 1
-    offline_since = (task.get("offline_since") or "") if same_cause else ""
-    offline_since = offline_since or now.isoformat()
-    _since = _parse_iso_aware(offline_since)
-    offline_seconds = max((now - _since).total_seconds(), 0.0) if _since else 0.0
-    was_paused = bool(task.get("circuit_paused"))
-    circuit_paused = was_paused or (
-        consecutive >= _CIRCUIT_THRESHOLD
-        and (error_code == ERROR_BINDING_STALE
-             or offline_seconds >= _CIRCUIT_MIN_OFFLINE_SECONDS))
+    return (prev_n + 1) if prev_code == error_code else 1
+
+
+def _record_failure_state(task: dict, error_code: str, consecutive: int, offline_since: str,
+                          circuit_paused: bool, now) -> dict:
+    """失败记账共享内核：五键失败状态（含退避 next_run）写库并回写内存 task。
+
+    计数已由调用方经 `_next_consecutive` 归一；circuit 判定与离线语义因失败类别
+    而异，各自算好传入，这里只负责一次性写齐（库与内存 task 同值，不出半写）。
+    """
+    task_id = task.get("id") or 0
     next_run = _compute_backoff_next_run(task.get("cron") or "", consecutive, now)
     state = {
         "consecutive_failures": consecutive,
@@ -1912,6 +1911,26 @@ def _handle_environmental_failure(task: dict, exec_id: int, error_code: str, err
     _write_failure_state(task_id, consecutive, error_code, offline_since, next_run,
                          circuit_paused, now.isoformat())
     task.update(state)
+    return state
+
+
+def _handle_environmental_failure(task: dict, exec_id: int, error_code: str, error: str) -> dict:
+    task_id = task.get("id") or 0
+    now = _scheduler_now()
+    same_cause = (task.get("last_error_code") or "") == error_code
+    consecutive = _next_consecutive(task, error_code)
+    offline_since = (task.get("offline_since") or "") if same_cause else ""
+    offline_since = offline_since or now.isoformat()
+    _since = _parse_iso_aware(offline_since)
+    offline_seconds = max((now - _since).total_seconds(), 0.0) if _since else 0.0
+    was_paused = bool(task.get("circuit_paused"))
+    circuit_paused = was_paused or (
+        consecutive >= _CIRCUIT_THRESHOLD
+        and (error_code == ERROR_BINDING_STALE
+             or offline_seconds >= _CIRCUIT_MIN_OFFLINE_SECONDS))
+    state = _record_failure_state(task, error_code, consecutive, offline_since,
+                                  circuit_paused, now)
+    next_run = state["backoff_until"]
 
     # 告警恰好一次：悬空绑定首派即告警（等下 3 次太晚，用户需要重绑指引）；
     # 全离线则等到「跨越熔断门槛」那一刻，避免抖动刷屏。
@@ -1938,30 +1957,21 @@ def _handle_environmental_failure(task: dict, exec_id: int, error_code: str, err
 def _handle_normal_failure(task: dict, exec_id: int, error_code: str, error: str) -> dict:
     """Issue #6694：普通（非环境性）执行失败重试耗尽后的统一记账。
 
-    与 `_handle_environmental_failure` 同一套收敛（计数 / last_error_code / 退避 /
-    熔断 / 告警），差异只有两处：不追踪 offline_since 与离线时长——普通失败的
-    原因不在引擎在线性上，连续同因达 `_CIRCUIT_THRESHOLD` 即熔断；告警在熔断
-    跃迁那一刻恰好一次。`error_code` 由调用方兜底为 `EXEC_FAILED_UNCLASSIFIED`，
-    保证恒非空、可聚合。恢复与环境性共用 `_try_resume_task` 的绑定健康自愈。
+    与 `_handle_environmental_failure` 共享 `_next_consecutive` /
+    `_record_failure_state` 记账内核（计数 / last_error_code / 退避 / 熔断 / 告警
+    同构）。差异点：不追踪 offline_since 与离线时长（普通失败的原因不在引擎
+    在线性上，告警文案走非环境性口径）；熔断只看连续同因计数达
+    `_CIRCUIT_THRESHOLD`（无绑定悬空/离线时长条件）；告警在熔断跃迁那一刻恰好
+    一次。`error_code` 由调用方兜底为 `EXEC_FAILED_UNCLASSIFIED`，保证恒非空、
+    可聚合。恢复与环境性共用 `_try_resume_task` 的绑定健康自愈。
     """
     task_id = task.get("id") or 0
     now = _scheduler_now()
-    prev_code = task.get("last_error_code") or ""
-    prev_n = int(task.get("consecutive_failures") or 0)
-    consecutive = (prev_n + 1) if prev_code == error_code else 1
+    consecutive = _next_consecutive(task, error_code)
     was_paused = bool(task.get("circuit_paused"))
     circuit_paused = was_paused or consecutive >= _CIRCUIT_THRESHOLD
-    next_run = _compute_backoff_next_run(task.get("cron") or "", consecutive, now)
-    state = {
-        "consecutive_failures": consecutive,
-        "last_error_code": error_code,
-        "offline_since": "",
-        "backoff_until": next_run,
-        "circuit_paused": 1 if circuit_paused else 0,
-    }
-    _write_failure_state(task_id, consecutive, error_code, "", next_run,
-                         circuit_paused, now.isoformat())
-    task.update(state)
+    state = _record_failure_state(task, error_code, consecutive, "", circuit_paused, now)
+    next_run = state["backoff_until"]
     log.error(
         f"Autopilot task={task_id} exec={exec_id} status=failed error_code={error_code} "
         f"engine_ids={_task_binding_label(task)} consecutive_failures={consecutive} "
@@ -2001,7 +2011,7 @@ def _scan_task_once(task: dict, last_run: str) -> str:
         return "not-due"
     if _backoff_active(task):
         log.info(
-            f"Autopilot: task {task_id} in engine-offline backoff until "
+            f"Autopilot: task {task_id} in failure backoff until "
             f"{task.get('backoff_until')} (error_code={task.get('last_error_code')}, "
             f"consecutive_failures={task.get('consecutive_failures')}), skip this tick")
         return "backoff"
@@ -2405,7 +2415,7 @@ async def _execute_task(task: dict):
         # 交给退避/熔断状态机。`_env_failure` 为本次派发的分类结果（空=普通失败路径）。
         _env_failure = None
         # Issue #6694：普通失败重试耗尽的收口标记（exec_id, 兜底错误码, 原因）——
-        # 非空时走统一失败记账，不再落进「成功/跳过」清理通道把计数清回 0。
+        # 非空即走统一失败记账，计数不清零。
         _normal_failure = None
         # Issue #3963：repo-dispatch 租约争用走独立瞬态通道——`busy_deferred` 非空表示
         # 同 tick 内的瞬态预算已耗尽，本次不判 failed，requeue 到下一 tick 重投。
@@ -2517,8 +2527,7 @@ async def _execute_task(task: dict):
                 _update_execution_result(_b_exec_id, "skipped", error=_b_msg,
                                          error_code=ERROR_REPO_DISPATCH_BUSY)
             next_run = _compute_next_run(task["cron"])
-            # 本轮成功/跳过/取消/busy requeue → 清空退避与熔断状态。普通失败与环境性
-            # 失败各走记账分支（Issue #6694），不进本清理通道。
+            # 成功/跳过/取消/busy requeue → 清空退避与熔断状态。
             if task.get("circuit_paused") or int(task.get("consecutive_failures") or 0):
                 _clear_failure_state(task_id, next_run)
                 task.update({"consecutive_failures": 0, "last_error_code": "",
