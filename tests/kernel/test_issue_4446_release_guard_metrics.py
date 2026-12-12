@@ -100,8 +100,9 @@ def test_alert_fires_when_window_exceeds_threshold(monkeypatch):
     monkeypatch.setenv(rgm.ALERT_THRESHOLD_ENV, "2")
     assert rgm.alert_threshold() == 2
 
-    assert rgm.observe_blocked("target")["alert"] is False
-    assert rgm.observe_blocked("target")["alert"] is False
+    # Issue #6690：告警窗口按 (branch, operation) 分桶——同桶三次越阈。
+    assert rgm.observe_blocked("target", operation="issues comment #4447")["alert"] is False
+    assert rgm.observe_blocked("target", operation="issues comment #4447")["alert"] is False
     fired = rgm.observe_blocked("target", operation="issues comment #4447")
     assert fired["alert"] is True
     assert fired["window_count"] == 3
@@ -157,3 +158,66 @@ def test_insight_observability_registers_collector():
     src = inspect.getsource(observability)
     assert "release_guard_metrics" in src
     assert "_install_release_guard_metrics(registry)" in src
+
+
+# ---------- Issue #6690：告警按 (branch, operation) 窗口级去重 ----------
+
+def test_single_error_per_window_despite_repeated_blocks(monkeypatch):
+    """连续 N>threshold 次拦截，同窗口 ERROR 恒为 1 条，计数作字段。"""
+    spy = _LogSpy()
+    monkeypatch.setattr("src.kernel.config.log", spy)
+    monkeypatch.setenv(rgm.ALERT_THRESHOLD_ENV, "2")
+
+    results = [rgm.observe_blocked("target", operation="issues comment #999999",
+                                   operation_kind="issues_comment", target_ident="999999")
+               for _ in range(13)]
+    assert all(r["alert"] is False for r in results[3:])  # 只有首次越阈那次为 True
+    errors = [msg for level, msg in spy.messages
+              if level == "ERROR" and rgm._ALERT_LOG_TAG in msg]
+    assert len(errors) == 1
+    assert "window_count=3" in errors[0] and "issues_comment" in errors[0]
+    assert "target_ident=999999" in errors[0]
+    # 同窗口后续拦截仅以 INFO 采样更新计数字段，不再重复 ERROR。
+    infos = [msg for level, msg in spy.messages
+             if level == "INFO" and rgm._ALERT_LOG_TAG in msg]
+    assert infos and "window_count=13" in infos[-1]
+
+
+def test_operation_windows_are_isolated(monkeypatch):
+    """一处 operation 刷屏不再连带其他 operation 报警（进程级单窗口缺陷）。"""
+    spy = _LogSpy()
+    monkeypatch.setattr("src.kernel.config.log", spy)
+    monkeypatch.setenv(rgm.ALERT_THRESHOLD_ENV, "2")
+
+    for _ in range(5):
+        rgm.observe_blocked("target", operation="issues comment #999999",
+                            operation_kind="issues_comment")
+    assert rgm.observe_blocked("related", operation="pulls update #1053",
+                              operation_kind="pulls_update")["alert"] is False
+    errors = [msg for level, msg in spy.messages
+              if level == "ERROR" and rgm._ALERT_LOG_TAG in msg]
+    assert len(errors) == 1 and "issues_comment" in errors[0]
+
+
+def test_window_roll_reenables_alert(monkeypatch):
+    """窗口滚动（事件全部出窗）后分桶去重状态清零，可再次告警。"""
+    spy = _LogSpy()
+    monkeypatch.setattr("src.kernel.config.log", spy)
+    monkeypatch.setenv(rgm.ALERT_THRESHOLD_ENV, "1")
+    clock = [1000.0]
+    monkeypatch.setattr(rgm, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    for _ in range(3):
+        rgm.observe_blocked("target", operation_kind="issues_comment")
+    assert len([m for l, m in spy.messages if l == "ERROR"]) == 1
+    clock[0] += rgm.DEFAULT_WINDOW_SECONDS + 1
+    for _ in range(2):
+        rgm.observe_blocked("target", operation_kind="issues_comment")
+    assert len([m for l, m in spy.messages if l == "ERROR"]) == 2
+
+
+def test_operation_key_prefers_kind_over_free_text():
+    assert rgm._operation_key("pulls_update", "pulls update #1053") == "pulls_update"
+    assert rgm._operation_key("", "issues comment #4447") == "issues_comment"
+    assert rgm._operation_key("", "") == ""
+    assert rgm._operation_key("", "pulls create") == "pulls_create"
