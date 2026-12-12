@@ -1264,6 +1264,16 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     # 通用 runtime 文本，正是本 issue 要消灭的「认证失败被归因成别的东西」。
     if getattr(_ctx, "clone_identity_error", "") and getattr(_ctx, "repo_url", ""):
         _cu_msg = f"credential_clone_username: {_ctx.clone_identity_error}"
+        # Issue #6677：派生账号名时上游 401/403 也是真实使用失败，回流凭据健康
+        # （429/5xx/网络异常不写状态）。
+        try:
+            from src.domains.runtime.vcs.token_error import extract_http_status_from_exc
+            from src.domains.mgmt.public import record_repo_credential_failure_any
+            _cu_status = extract_http_status_from_exc(RuntimeError(_ctx.clone_identity_error))
+            if _cu_status in (401, 403):
+                record_repo_credential_failure_any(getattr(_ctx, "repo_key", ""), _cu_status)
+        except Exception as _cu_re:  # noqa: BLE001 - 回流失败不改变失败结论
+            log.warning(f"clone username credential reflow skipped: {_cu_re}")
         log.error(f"{_engine_tag}clone username unresolved, refusing to create sandbox: "
                   f"{_ctx.clone_identity_error}")
         await _log("clone_username_unresolved", _cu_msg[:400])

@@ -318,6 +318,11 @@ CREATE TABLE IF NOT EXISTS user_credentials (
     config_json MEDIUMTEXT NOT NULL,
     created_at VARCHAR(191) DEFAULT '',
     updated_at VARCHAR(191) DEFAULT '',
+    -- Issue #6677：凭据级健康（上游 401/403 回流）。空值=未知，存量行不回填；
+    -- 读取路径只读三列，不做上游探测。
+    health VARCHAR(32),
+    health_reason VARCHAR(255),
+    checked_at VARCHAR(40),
     PRIMARY KEY (user_id, provider, kind)   -- upsert 语义键：一用户一平台一类型一条
 )
 """
@@ -357,6 +362,13 @@ def set_credential(user_id: "int | str", provider: str, config: dict, kind: str 
                        ON CONFLICT(user_id, provider, kind) DO UPDATE
                        SET config_json=excluded.config_json, updated_at=excluded.updated_at""",
                     row)
+            if (kind or "") == "pat":
+                # Issue #6677：重新保存/绑定新的 PAT 就是一次「凭据已更换」，
+                # 旧的 401/403 结论不再适用；下次真实使用成功前按未知处理。
+                c.execute(
+                    "UPDATE user_credentials SET health='', health_reason='', checked_at='' "
+                    "WHERE user_id=? AND (provider=? OR provider=?)",
+                    (user_id, provider, legacy or f"{provider}_pat"))
             _mg_db.commit()
             if (kind or "") == "pat":
                 try:
@@ -2090,6 +2102,38 @@ def upsert_host_status(repo_key: str, status: str = "", step: str = "", error: s
         clear_host_failure(rk)
 
 
+def set_host_status_for_host_credential(host_uid: str, provider: str, status: str = "",
+                                        step: str = "", error: str = "",
+                                        only_from: tuple = ()) -> int:
+    """按托管人凭据批量写 ``managed_repos.host_status``，返回影响行数（Issue #6677）。
+
+    托管人凭据是「一份凭据服务多个仓」的单一状态源：失败/恢复只写当前仓会让
+    同凭据名下的其它仓停在旧结论（凭据已自愈、页面仍报失效）。``only_from`` 限定
+    只覆盖这些旧状态——恢复时不得清掉兄弟仓更具体的 webhook/bot 诊断。
+    """
+    uid = str(host_uid or "").strip()
+    if not uid or uid == "0" or not provider:
+        return 0
+    _status = status or ""
+    if not _status:
+        step, error = "", ""
+    _sql = ("UPDATE managed_repos SET host_status=?, host_step=?, host_error=?, "
+            "host_updated_at=datetime('now') WHERE host_user_id=? AND repo_key LIKE ?")
+    _args = [_status, step or "", error or "", uid, f"{provider}:%"]
+    if only_from:
+        _sql += f" AND COALESCE(host_status, '') IN ({','.join('?' * len(only_from))})"
+        _args.extend(list(only_from))
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(_sql, tuple(_args))
+            n = c.rowcount
+            _mg_db.commit()
+            return n
+    except Exception as e:
+        log.warning(f"Set host status for host credential failed: {e}")
+        return 0
+
 def get_host_status(repo_key: str) -> str:
     """读取仓库托管状态（managed_repos.host_status），无记录返回空串。"""
     from src.kernel.repo_key import to_repo_key
@@ -3145,7 +3189,10 @@ def reconcile_credential_host_status(repo_key: str) -> "dict | None":
     if not state["has_webhook"]:
         return state
     if state["complete"]:
-        if get_host_status(_rk) == "credential_missing":
+        # Issue #6677：重新绑定/补绑写入的是刚校验过的凭据——旧的失效投影随新凭据
+        # 清除（真实使用成功仍会再自愈一次，二者幂等）。
+        if get_host_status(_rk) in ("credential_missing", "credential_expired",
+                                    "credential_denied"):
             set_host_status(_rk, "")
     elif not state["has_push"]:
         set_host_status(

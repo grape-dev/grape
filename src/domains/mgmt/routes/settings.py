@@ -157,7 +157,8 @@ def _repo_credential_health(repo_key: str, bot_token_status: "str | None" = None
         except Exception:  # noqa: BLE001 - 无到期行即「平台不给信息」
             _exp = ""
     return repo_credential_health(
-        _exp, marked_expired=((_status or "") == "expired"), has_credential=_has)
+        _exp, marked_expired=((_status or "") == "expired"),
+        marked_denied=((_status or "") == "denied"), has_credential=_has)
 
 
 def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
@@ -724,9 +725,14 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
             #（凭据级能力三态显式声明；字符串形态向后兼容=未声明）
             _wf_declared = False
             _wf_write = False
+            # Issue #6677：对象形态额外接受可选的到期登记（manual=用户填的）。
+            _user_expires_at = ""
+            _user_expires_source = ""
             if isinstance(_raw_tok, dict):
                 _wf_declared = "workflows_write" in _raw_tok
                 _wf_write = bool(_raw_tok.get("workflows_write") or False)
+                _user_expires_at = str(_raw_tok.get("expires_at") or "").strip()
+                _user_expires_source = str(_raw_tok.get("expires_source") or "").strip()
                 _raw_tok = str(_raw_tok.get("token", "") or "")
             _tok = str(_raw_tok or "").strip()
             if not _p:
@@ -775,14 +781,20 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
                 # 凭据写进 B 账号」的半转移态，也就不再需要 409 与转移票据。
                 # 平台登录名来源 = 凭据域 config.login（list_platform_links 并集读）。
                 _pat_cfg = {"token": _tok, "login": _ext_login}
+                if _user_expires_at:
+                    # Issue #6677：用户显式填写的到期日只作提示，不参与失效判据。
+                    _pat_cfg["expires_at"] = _user_expires_at
+                    _pat_cfg["expires_source"] = _user_expires_source or "manual"
                 try:
                     _exp_meta = _provider.token_expiry(_tok) or {}
                 except Exception:  # noqa: BLE001 - 取不到到期信息不影响绑定
                     _exp_meta = {}
-                if _exp_meta.get("expires_at"):
+                if _exp_meta.get("expires_at") and not _user_expires_at:
                     # Issue #3580/PR#1854：PAT 到期时间落库（config_json，不加列）。
                     # 没有它只能等 401 才发现过期——那时智能体任务已经失败。
+                    # Issue #6677：上游返回的有效期来源记为 oauth（与 manual 区分）。
                     _pat_cfg["expires_at"] = str(_exp_meta["expires_at"])
+                    _pat_cfg["expires_source"] = "oauth"
                 if _wf_declared:
                     _pat_cfg["workflows_write"] = _wf_write  # 显式 False 也落库（三态）
                 if _p == "github":
@@ -1059,6 +1071,13 @@ def get_gitcode_repo_config(owner: str, repo: str,
     # R16.2.3: 返回仓库级 bot token 状态（Issue #4411：读口收敛到 _repo_credential_snapshot，
     # 健康状态与存在性必须同源，否则「有凭据」与「健康」两处会读出不同答案）
     _bot_token_status, _has_repo_bot_token = _repo_credential_snapshot(_rk)
+    # Issue #6677：推送凭据健康（valid/expiring_soon/expired/denied/unknown + 到期/校验时间）。
+    try:
+        from src.domains.mgmt.user.credential_health import push_credential_health_for_repo
+        _push_health = push_credential_health_for_repo(_rk)
+    except Exception as _phe:  # noqa: BLE001 - 投影失败按未知，不阻断设置页
+        log.warning(f"settings: push credential health failed ({_rk}): {_phe}")
+        _push_health = {}
 
     return {
         "devops_bot_token_exists": bool(bot_token),
@@ -1074,6 +1093,11 @@ def get_gitcode_repo_config(owner: str, repo: str,
         "bot_username": bot_username,
         # Issue #6425：托管凭据完整性（缺推送凭据时给出缺失项，前端据此展示补绑入口）
         **_credential_state_fields(_rk),
+        # Issue #6677：推送凭据健康投影（读取零上游调用）
+        "push_credential_health": _push_health.get("push_credential_health") or "",
+        "push_credential_source": _push_health.get("push_credential_source") or "",
+        "expires_at": _push_health.get("expires_at") or "",
+        "checked_at": _push_health.get("checked_at") or "",
     }
 
 class GitCodeRepoConfig(BaseModel):

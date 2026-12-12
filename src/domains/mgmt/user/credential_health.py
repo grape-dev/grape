@@ -1,0 +1,314 @@
+"""托管推送凭据的健康状态（Issue #6677）。
+
+上游 401/403 是「这份凭据还能不能用」的唯一权威证据。本模块把使用现场的失败
+写进凭据级状态（``user_credentials.health`` / ``managed_repos.bot_token_status``），
+并投影到仓库的托管状态；读取只读库、不做任何上游探测。
+
+状态口径：
+- ``expired``：上游 401（令牌过期/被吊销）——权威失效，需要重新绑定；
+- ``denied``：上游 403（令牌无权访问该仓）——需要重新授权/加回协作者；
+- ``valid``：最近一次真实使用成功（自愈证据）；
+- 空 / ``unknown``：没有权威结论，不猜测；
+- ``expiring_soon``：仅由登记的到期日推算（提示，不是失效判据）。
+
+429/5xx/超时/网络异常不写状态：未知信号不得把正常凭据翻成失效。
+"""
+from __future__ import annotations
+
+import time
+
+from src.kernel.config import log
+from src.kernel.repo_key import parse_repo_key
+
+HEALTH_VALID = "valid"
+HEALTH_EXPIRED = "expired"
+HEALTH_DENIED = "denied"
+HEALTH_EXPIRING = "expiring_soon"
+HEALTH_UNKNOWN = "unknown"
+
+#: 上游 HTTP 状态 → 凭据健康（只认识明确指向凭据的两类）。
+_HTTP_TO_HEALTH = {401: HEALTH_EXPIRED, 403: HEALTH_DENIED}
+
+_HOST_STATUS = {HEALTH_EXPIRED: "credential_expired", HEALTH_DENIED: "credential_denied"}
+
+#: 库内 ``bot_token_status`` 的既有词表归一：``invalid`` 是 repo_bot_status 写的
+#: 失效记忆，与上游 401 的 ``expired`` 同一件事——两模块共用本映射，避免同一失败
+#: 在两条读路径上得出相反结论（既有 invalid 被读成 unknown、新写 denied 被报 ok）。
+_BOT_STATUS_ALIAS = {"invalid": HEALTH_EXPIRED}
+
+#: 视为「凭据失效」的库内取值（既有 ``invalid`` 与新写 ``expired``/``denied``）。
+BOT_STATUS_INACTIVE = frozenset({HEALTH_EXPIRED, HEALTH_DENIED, "invalid"})
+
+
+def normalize_bot_status(raw) -> str:
+    """把库内 ``bot_token_status`` 归一到本模块词表（``invalid``→``expired``）。
+
+    空值/未知一律返回空串：没有权威结论，调用方不得据此判失效或有效。
+    """
+    _v = str(raw or "").strip().lower()
+    return _BOT_STATUS_ALIAS.get(_v, _v)
+
+_REASON = {
+    HEALTH_EXPIRED: "上游拒绝该凭据（401，令牌过期或被吊销）",
+    HEALTH_DENIED: "该凭据无权写入此仓库（403，缺少仓库写权限）",
+}
+
+
+def health_from_http_status(status) -> str:
+    """HTTP 401→expired / 403→denied；其余（429/5xx/超时）返回空串=不改状态。"""
+    try:
+        return _HTTP_TO_HEALTH.get(int(status or 0), "")
+    except (TypeError, ValueError):
+        return ""
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+
+def _target(repo_key: str):
+    """读托管仓的推送凭据归属；未托管返回 None。"""
+    from src.domains.mgmt.public import repo_credential_target_any
+
+    row = repo_credential_target_any(repo_key)
+    if not row:
+        return None
+    return str(row[0] or ""), str(row[1] or "")
+
+
+def _host_credential_in_use(host_uid: str, repo_key: str) -> bool:
+    if str(host_uid or "") in ("", "0"):
+        return False
+    try:
+        from src.domains.mgmt.user.db import repo_has_bot_credential
+        # 路径 B 以托管人凭据为推送凭据（路径 A 的仓库级 bot 凭据优先于托管人）。
+        return not repo_has_bot_credential(repo_key)
+    except Exception:  # noqa: BLE001 - 判定失败按路径 B 处理（host 非空即可）
+        return True
+
+
+def record_repo_use_failure(repo_key: str, http_status, reason: str = "") -> "dict | None":
+    """真实使用失败回流：401/403 落凭据状态并投影到仓库；其它状态不改。
+
+    按凭据维度落唯一状态（路径 B → 托管人 PAT；路径 A → 仓库级 bot 凭据），
+    再由仓库读出。返回写入后的快照，无法归因/无需变更时返回 None。
+    """
+    health = health_from_http_status(http_status)
+    if not health or not repo_key:
+        return None
+    target = _target(repo_key)
+    if not target:
+        return None
+    host_uid, bot_status = target
+    provider = parse_repo_key(repo_key)[0] or ""
+    checked_at = _now()
+    _reason = (reason or _REASON.get(health, ""))[:255]
+
+    from src.domains.mgmt.public import (
+        set_credential_health_any,
+        set_repo_bot_token_status_any,
+    )
+
+    _host_path = _host_credential_in_use(host_uid, repo_key)
+    if _host_path:
+        set_credential_health_any(host_uid, provider, "pat", health, _reason, checked_at)
+    elif bot_status or _repo_has_bot_credential(repo_key):
+        set_repo_bot_token_status_any(repo_key, health)
+    else:
+        # 既无托管人也无仓库级凭据：不是该仓的推送凭据失败，不制造状态。
+        return None
+
+    _project_host_status(repo_key, host_uid if _host_path else "", provider,
+                         _HOST_STATUS[health], _reason)
+    log.info(f"credential_health: {repo_key} push credential -> {health}")
+    return push_credential_health_for_repo(repo_key)
+
+
+def _project_host_status(repo_key: str, host_uid: str, provider: str, status: str,
+                         error: str = "") -> None:
+    """把凭据结论投影到仓库状态。
+
+    托管人凭据服务该账号名下的所有仓，投影必须整批同步——只写发生使用的那一个仓，
+    兄弟仓会停在旧结论（凭据已恢复、页面仍报失效）。仓库级凭据只影响本仓。
+    """
+    try:
+        from src.domains.mgmt.user.db import (
+            get_host_status, managed_repo_exists, set_host_status,
+            set_host_status_for_host_credential,
+        )
+        # 只接管「无结论」与「已是凭据态」的行：webhook/bot 等更具体的托管诊断
+        # 一旦被冲掉，成功自愈后无处恢复。
+        _takeover = ("", "credential_expired", "credential_denied")
+        if host_uid:
+            if status:
+                set_host_status_for_host_credential(
+                    host_uid, provider, status, "rebind", error, only_from=_takeover)
+            else:
+                set_host_status_for_host_credential(
+                    host_uid, provider, "", only_from=("credential_expired", "credential_denied"))
+            return
+        if not managed_repo_exists(repo_key):
+            return
+        if get_host_status(repo_key) not in _takeover:
+            return
+        if status:
+            set_host_status(repo_key, status, "rebind", error)
+        else:
+            set_host_status(repo_key, "")
+    except Exception as e:  # noqa: BLE001 - 状态投影失败不阻断回流主写
+        log.warning(f"credential_health: project host_status failed ({repo_key}): {e}")
+
+
+def _repo_has_bot_credential(repo_key: str) -> bool:
+    try:
+        from src.domains.mgmt.user.db import repo_has_bot_credential
+        return bool(repo_has_bot_credential(repo_key))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def record_repo_use_success(repo_key: str) -> "dict | None":
+    """真实使用成功即自愈：清除该凭据的失效状态并同步名下托管仓。
+
+    只有失效值（``expired``/``denied``/既有 ``invalid``）才需要清除；未知/已 valid
+    的写入不影响业务。
+    """
+    if not repo_key:
+        return None
+    target = _target(repo_key)
+    if not target:
+        return None
+    host_uid, bot_status = target
+    provider = parse_repo_key(repo_key)[0] or ""
+    checked_at = _now()
+    changed = False
+
+    from src.domains.mgmt.public import (
+        get_credential_health_any,
+        set_credential_health_any,
+        set_repo_bot_token_status_any,
+    )
+
+    _host_path = _host_credential_in_use(host_uid, repo_key)
+    if _host_path:
+        row = get_credential_health_any(host_uid, provider, "pat")
+        current = str((row or [""])[0] or "").strip().lower()
+        if current in (HEALTH_EXPIRED, HEALTH_DENIED, ""):
+            set_credential_health_any(host_uid, provider, "pat",
+                                      HEALTH_VALID, "", checked_at)
+            changed = True
+    elif normalize_bot_status(bot_status) in (HEALTH_EXPIRED, HEALTH_DENIED, ""):
+        set_repo_bot_token_status_any(repo_key, "")
+        changed = True
+
+    _project_host_status(repo_key, host_uid if _host_path else "", provider, "")
+    if changed:
+        log.info(f"credential_health: {repo_key} push credential self-healed")
+    return push_credential_health_for_repo(repo_key)
+
+
+def _expiry_hint(expires_at: str) -> str:
+    """登记的到期日只作提示：临期→expiring_soon；已过但无实测→unknown。"""
+    try:
+        from src.domains.mgmt.user.credential_expiry import (
+            STATE_SOON, CredentialExpiry,
+        )
+        snap = CredentialExpiry.parse(expires_at)
+        return HEALTH_EXPIRING if snap.state == STATE_SOON else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _host_pat_snapshot(host_uid: str, provider: str, cache: "dict | None" = None) -> dict:
+    """读托管人 PAT 的健康行与到期登记 ``{health, checked_at, expires_at}``。
+
+    凭据级读取按 ``(托管人, 平台)`` 去重：同一份 PAT 服务多个仓时只读一次，读失败
+    按未知（空值），不猜测有效。
+    """
+    key = (host_uid, provider)
+    if cache is not None and key in cache:
+        return cache[key]
+    snap = {"health": "", "checked_at": "", "expires_at": ""}
+    try:
+        from src.domains.mgmt.public import get_credential_health_any
+        row = get_credential_health_any(host_uid, provider, "pat")
+        if row:
+            snap["health"] = str(row[0] or "").strip().lower()
+            snap["checked_at"] = str(row[2] or "")
+    except Exception as e:  # noqa: BLE001 - 读失败按未知
+        log.warning(f"credential_health: read host health failed ({host_uid}/{provider}): {e}")
+    try:
+        from src.domains.mgmt.user.db import get_credential
+        cfg = get_credential(host_uid, provider, "pat") or {}
+        snap["expires_at"] = str(cfg.get("expires_at") or "")
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"credential_health: read host expires_at failed ({host_uid}/{provider}): {e}")
+    if cache is not None:
+        cache[key] = snap
+    return snap
+
+
+def push_credential_health_for_repo(repo_key: str, cache: "dict | None" = None) -> dict:
+    """仓库维度推送凭据健康投影（读取路径，零上游调用）。
+
+    返回 ``{push_credential_health, expires_at, checked_at, push_credential_source}``。
+    无托管/无推送凭据时全部为空，调用方保持既有 ``has_push``/``is_hosted`` 语义不变。
+    ``cache`` 由批量投影传入，同凭据多仓共用一次凭据读取。
+    """
+    out = {"push_credential_health": "", "expires_at": "",
+           "checked_at": "", "push_credential_source": ""}
+    if not repo_key:
+        return out
+    target = _target(repo_key)
+    if not target:
+        return out
+    host_uid, bot_status = target
+    provider = parse_repo_key(repo_key)[0] or ""
+
+    if _host_credential_in_use(host_uid, repo_key):
+        out["push_credential_source"] = "host_pat"
+        snap = _host_pat_snapshot(host_uid, provider, cache)
+        health = snap["health"]
+        expires_at = snap["expires_at"]
+        if health in (HEALTH_VALID, HEALTH_EXPIRED, HEALTH_DENIED):
+            out["push_credential_health"] = health
+        else:
+            out["push_credential_health"] = _expiry_hint(expires_at) or HEALTH_UNKNOWN
+        out["expires_at"] = expires_at
+        out["checked_at"] = snap["checked_at"]
+        return out
+
+    # 路径 A：仓库级 bot 凭据（状态沿用 managed_repos.bot_token_status）
+    out["push_credential_source"] = "repo_bot"
+    status = normalize_bot_status(bot_status)
+    if status in (HEALTH_EXPIRED, HEALTH_DENIED, HEALTH_VALID):
+        out["push_credential_health"] = status
+    else:
+        try:
+            from src.domains.insight.public import repo_credential_value
+            expires_at = str(repo_credential_value(repo_key, "expires_at") or "")
+        except Exception:  # noqa: BLE001
+            expires_at = ""
+        out["expires_at"] = expires_at
+        out["push_credential_health"] = _expiry_hint(expires_at) or HEALTH_UNKNOWN
+    return out
+
+
+def push_credential_health_bulk(repo_keys) -> dict:
+    """批量投影 ``{repo_key: push_credential_health_for_repo}``（列表接口用）。
+
+    逐仓读归属（每仓一行，无法跨仓共用）；托管人凭据本身按 ``(托管人, 平台)``
+    共读一次，同凭据名下多仓不重复读凭据行与到期登记。
+    """
+    out: dict = {}
+    cache: dict = {}
+    for rk in (repo_keys or []):
+        if not rk:
+            continue
+        try:
+            out[rk] = push_credential_health_for_repo(rk, cache)
+        except Exception as e:  # noqa: BLE001 - 单仓失败不阻断列表
+            log.warning(f"credential_health: bulk projection failed ({rk}): {e}")
+            out[rk] = {"push_credential_health": "", "expires_at": "",
+                       "checked_at": "", "push_credential_source": ""}
+    return out

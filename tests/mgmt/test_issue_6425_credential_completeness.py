@@ -332,9 +332,13 @@ class TestBindHostUserEndpoint:
     def test_success_binds_host_and_recomputes(self, monkeypatch):
         from src.domains.mgmt.routes import repos as repos_mod
         from src.domains.mgmt.user.db import get_host_user_id
+        import src.domains.mgmt.vcs as vcs_mod
         _insert(RK_HOST, webhook_id=123, webhook_secret="wh-secret")
         monkeypatch.setattr(repos_mod, "get_user_token_for",
                             lambda username, user_id="", provider="gitcode": "tok-6425")
+        # Issue #6677：补绑写库前调用 verify_token；用可用凭据桩替换上游。
+        monkeypatch.setattr(vcs_mod, "create_provider", lambda p: type(
+            "_P", (), {"verify_token": lambda self, t: {"login": "admin6425", "id": "1"}})())
         uid = "u-admin-6425"
         client, app = self._client(
             {"id": uid, "username": "admin6425", "role": "admin",

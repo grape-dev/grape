@@ -32,7 +32,10 @@
           <h3 class="sv__bot-title">{{ t('settings.credentials.devops_bot_title') }}</h3>
           <!-- Issue #4411：仓库维度凭据健康状态（state 由后端 credential_expiry 判定，
                前端只渲染——ok / soon / expired / unknown / none） -->
-          <div class="sv__health" :class="healthClass">{{ healthText }}</div>
+          <div class="sv__health" :class="healthClass">
+            {{ healthText }}
+            <span v-if="healthExpires" class="ts"> {{ healthExpires }}</span>
+          </div>
           <div class="srow">
             <label>{{ t('settings.credentials.bot_token') }}</label>
             <input v-model="botToken" type="password" :placeholder="botPlaceholder" />
@@ -201,22 +204,36 @@ const health = computed(() => {
     days: h.expires_in_days,
   }
 })
+// Issue #6677：推送凭据的实测结论先于到期推算——路径 B 用的是托管人 PAT，失效不体现
+// 在仓库级 bot token 上，只认 credential_health 会把「已失效」显示成「无到期信息」。
+const pushHealth = computed(() => String((data.value && data.value.push_credential_health) || ''))
 const healthClass = computed(() => {
+  const p = pushHealth.value
+  if (p === 'expired' || p === 'denied') return 'sv__health--danger'
   const s = health.value.state
-  if (s === 'expired') return 'sv__health--danger'
+  if (s === 'expired' || s === 'denied') return 'sv__health--danger'
   if (s === 'soon') return 'sv__health--warn'
   if (s === 'ok') return 'sv__health--ok'
   return 'sv__health--muted'
 })
 const healthText = computed(() => {
   const h = health.value
+  const p = pushHealth.value
+  if (p === 'expired') return '⚠️ ' + t('settings.credentials.health_expired')
+  if (p === 'denied') return '⚠️ ' + t('settings.credentials.health_denied')
   if (h.state === 'expired') return '⚠️ ' + t('settings.credentials.health_expired')
+  if (h.state === 'denied') return '⚠️ ' + t('settings.credentials.health_denied')
   if (h.state === 'soon')
     return '⚠️ ' + t('settings.credentials.health_soon', { days: h.days })
   if (h.state === 'ok') return t('settings.credentials.health_ok')
   if (h.state === 'unknown') return t('settings.credentials.health_unknown')
   if (!h.hasCredential) return t('settings.credentials.health_missing')
   return t('settings.credentials.health_none')
+})
+// 到期登记只作提示（上游实测过期才是失效判据），有登记日才有这一句。
+const healthExpires = computed(() => {
+  const at = String((data.value && data.value.expires_at) || '')
+  return at ? t('settings.credentials.health_expires_at', { date: at }) : ''
 })
 const verifyClass = computed(() => (verifyOk.value === false ? 'sv__verify--danger' : 'sv__verify--ok'))
 
