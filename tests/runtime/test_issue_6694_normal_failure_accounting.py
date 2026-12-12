@@ -187,8 +187,8 @@ def test_normal_failure_three_ticks_backoff_and_circuit(monkeypatch, caplog):
         assert _task_row(TID_MAIN)[0] == 2, _task_row(TID_MAIN)
         assert int(_task_row(TID_MAIN)[4]) == 0
 
-        # tick 3：第 3 次失败 → 熔断 + 告警恰好 1 次
-        clock.advance(60)
+        # tick 3：第 3 次失败 → 熔断 + 告警恰好 1 次（计数 2 的退避是 120s）
+        clock.advance(120)
         assert tick() == "dispatch"
         consecutive, code, offline_since, backoff_until, paused, next_run = _task_row(TID_MAIN)
         assert consecutive == 3, _task_row(TID_MAIN)
