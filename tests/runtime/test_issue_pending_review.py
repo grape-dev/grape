@@ -23,6 +23,9 @@ client = TestClient(app)
 
 _uid = None
 _BOT_TOKEN = "bot_review_test_token"
+# unified_user_mapping.user_id 是 INTEGER PRIMARY KEY（rowid 别名），无法承载 UUID 账号主键；
+# 飞书身份列按 D105 口径挂在一个非零整数哨兵行上，issue/token 侧仍用真实 UUID 账号 id。
+_MAPPING_UID = 999901
 
 
 def _swallow(coro, *a, **k):
@@ -57,7 +60,7 @@ def setup_module():
     with db_lock:
         c = db.cursor()
         c.execute("INSERT OR REPLACE INTO unified_user_mapping (user_id, gitcode_user, feishu_open_id, feishu_name, updated_at) "
-                  "VALUES (?,?,?,?,datetime('now'))", (_uid["id"], "review_eric", "ou_review", "Eric"))
+                  "VALUES (?,?,?,?,datetime('now'))", (_MAPPING_UID, "review_eric", "ou_review", "Eric"))
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, bot_gitcode_token) "
                   "VALUES ('gitcode:org/test','org','test','org/test',1,?)", (_BOT_TOKEN,))
         db.commit()
@@ -159,15 +162,21 @@ class TestPendingReview:
         assert r.status_code in (401, 403)
 
     def test_terminal_or_duplicate_changed_false(self):
-        cid = _seed(status="pending_review")
-        r = client.post(f"/api/issues/{cid}/pending-review",
-                        headers=_session_headers(agent_type="qa"), json={"review_points": "x"})
-        assert r.status_code == 200
-        assert r.json()["changed"] is False
+        for st in ("completed", "cancelled"):
+            cid = _seed(status=st)
+            r = client.post(f"/api/issues/{cid}/pending-review",
+                            headers=_session_headers(agent_type="qa"), json={"review_points": "x"})
+            assert r.status_code == 200
+            assert r.json()["changed"] is False
 
     def test_duplicate_pending_review_idempotent_200(self):
-        """Issue #725：已是 pending_review 的重复调用 → 200 幂等短路（idempotent:true，无副作用）。"""
+        """Issue #725：已是 pending_review 且内容相同 → 200 幂等短路（idempotent:true，无副作用）。"""
         cid = _seed(status="pending_review", issue_number=25)
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE issue SET review_points=?, review_refs=? WHERE id=?",
+                      ("再次提交", "", cid))
+            db.commit()
         with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow) as _ct:
             r = client.post(f"/api/issues/{cid}/pending-review",
                             headers=_session_headers(agent_type="qa"),
@@ -182,6 +191,32 @@ class TestPendingReview:
         assert conv and not conv[0]
         _ct.assert_not_called()
         assert _status(issue_number=25)[0] == "pending_review"
+
+    def test_pending_review_content_change_refreshes_snapshot(self):
+        """Issue #6361：已在位但内容变化时在位刷新快照，changed=true 且详情可回读。"""
+        cid = _seed(status="pending_review", issue_number=28)
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE issue SET review_points=?, review_refs=? WHERE id=?",
+                      ("旧审核点", "PR#1", cid))
+            db.commit()
+        with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
+            r = client.post(f"/api/issues/{cid}/pending-review",
+                            headers=_session_headers(agent_type="qa"),
+                            json={"review_points": "新审核点", "references": "PR#1"})
+        data = r.json()
+        assert data["changed"] is True and data["idempotent"] is False
+        assert "updated" not in data and "reason" not in data
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT review_points, review_refs FROM issue WHERE id=?", (cid,)).fetchone()
+        assert row == ("新审核点", "PR#1")
+
+        with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
+            r = client.post(f"/api/issues/{cid}/pending-review",
+                            headers=_session_headers(agent_type="qa"),
+                            json={"review_points": "新审核点", "references": "PR#1"})
+        assert r.json()["changed"] is False and r.json()["idempotent"] is True
 
     def test_terminal_idempotent_flag(self):
         """Issue #725：completed/cancelled 终态短路同样携带 idempotent:true。"""
@@ -267,7 +302,7 @@ class TestPendingReview:
     def test_feishu_open_id_by_user_id(self):
         # user_id 定位优先（assignee='' 时仍可触达）；_get_feishu_open_id('') 为空证明兜底必要
         from src.api.issues_center import _get_feishu_open_id, _get_feishu_open_id_by_user_id
-        assert _get_feishu_open_id_by_user_id(_uid["id"]) == "ou_review"
+        assert _get_feishu_open_id_by_user_id(_MAPPING_UID) == "ou_review"
         assert _get_feishu_open_id("") == ""
 
     def test_pending_review_with_empty_assignee_ok(self):

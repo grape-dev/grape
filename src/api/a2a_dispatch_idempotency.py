@@ -27,7 +27,10 @@ import os
 from datetime import datetime, timezone
 
 from src.kernel.config import log
-from src.api.pipeline_constants import HANDOFF_RESULT_PENDING_REVIEW
+from src.api.pipeline_constants import (
+    HANDOFF_RESULT_PENDING_REVIEW,
+    NO_CODE_CHANGE_RE,
+)
 
 # A13 观测接入（架构守护 S0a 整改 2026-11-30）：指纹幂等台账结果计数。
 # 注册失败降级 None 不阻断派发路径；重导入经 registry 锚点复用同一实例
@@ -125,6 +128,12 @@ __all__ = [
     # Issue #6521: closed Issue + reviewable associated PR review handoff.
     "A2A_REVIEW_AGENTS",
     "check_associated_pr_reviewable",
+    # Issue #6540: QA same-head re-review exemption for comment/registration-only fixes.
+    "A2A_COMMENT_ONLY_RECTIFICATION_MARKERS",
+    "A2A_RECTIFICATION_ONLY_QUALIFIERS",
+    "A2A_RECTIFICATION_SEMANTICS",
+    "A2A_NO_CODE_CHANGE_RE",
+    "detect_comment_only_rectification",
 ]
 
 from src.kernel.repo_key import (  # noqa: E402
@@ -1483,3 +1492,64 @@ def check_associated_pr_reviewable(repo_key: str, pr_number, pr_reader=None) -> 
     if not out["reviewable"]:
         out["reason"] = f"pr_{state}"
     return out
+
+
+# ---------------------------------------------------------------------------
+# Issue #6540：QA 同 head 复审的「仅评论/登记类整改」豁免与 force 指引
+# ---------------------------------------------------------------------------
+
+# 「仅评论/登记类整改」的显式复合标记（大小写不敏感，中英文）。命中即视为本次
+# 是 head 未变、无代码改动的回推复审，可豁免同 head 判重。只收「整改」语义的
+# 复合词，不收裸「评论类/登记类/仅评论」——否则「复审 PR 评论类问题」「检查
+# 登记类功能」这类普通复审会被误判成整改，整体削弱同 head 幂等。也不收
+# 「号码登记/号段预留/号段登记」等功能名词：它们是业务对象名称，不是整改声明。
+A2A_COMMENT_ONLY_RECTIFICATION_MARKERS = (
+    "comment-only", "comment only", "comments only", "comments-only",
+    "comment_only", "comment only rectification", "comment_only_rectification",
+    "registration-only", "registration only", "register-only", "register only",
+    "registration_only", "registration-only rectification",
+    "评论类整改", "评论性整改", "仅评论整改", "只评论整改", "纯评论整改",
+    "仅评论类整改", "登记类整改", "仅登记整改", "只登记整改", "纯登记整改",
+    "仅登记类整改",
+)
+# 裸「仅/只/纯 + 评论|登记」限定词：必须与整改语义同时出现才豁免，避免
+# 「评论类问题」「登记类功能」这类普通复审描述单独触发。
+A2A_RECTIFICATION_ONLY_QUALIFIERS = (
+    "仅评论", "只评论", "纯评论", "评论类",
+    "仅登记", "只登记", "纯登记", "登记类",
+)
+A2A_RECTIFICATION_SEMANTICS = (
+    "整改", "rectification",
+)
+# 「未改代码」语义与 qa_verdict_dispatch_guard 的工序判据共用同一正则
+# （src.api.pipeline_constants.NO_CODE_CHANGE_RE），避免字面量清单与正则漂移。
+A2A_NO_CODE_CHANGE_RE = NO_CODE_CHANGE_RE
+
+
+def detect_comment_only_rectification(payload=None) -> str:
+    """Issue #6540：识别「head 未变时仅评论/登记类整改」的回推复审意图。
+
+    返回非空来源串 = 命中豁免（仅评论/登记类整改、无代码改动）；空串 = 未命中。
+    普通「复审」语义不足以豁免：只有显式「仅评论/登记类整改」复合词、裸限定词
+    与整改语义同现、或「未改代码」与 followup 语义同现才生效，避免把真实重复
+    审查一并放行而整体削弱幂等。``force`` 走既有 force 旁路，不在此计入。
+
+    逐字段判定，不跨字段拼接：整改声明必须由同一字段内的语义组合而成，否则
+    ``context`` 的「登记类」与 ``message`` 的「整改」会拼出一条本不存在的整改
+    声明，把真实重复审查放行。
+    """
+    _payload = payload if isinstance(payload, dict) else {}
+    for key in ("context", "message", "summary", "description",
+                "rectification_kind"):
+        value = str(_payload.get(key) or "").strip().lower()
+        if not value:
+            continue
+        for marker in A2A_COMMENT_ONLY_RECTIFICATION_MARKERS:
+            if marker in value:
+                return f"{key}:{marker}"
+        if (any(m in value for m in A2A_RECTIFICATION_ONLY_QUALIFIERS)
+                and any(m in value for m in A2A_RECTIFICATION_SEMANTICS)):
+            return f"{key}:qualifier+rectify"
+        if A2A_NO_CODE_CHANGE_RE.search(value) and has_followup_semantics(value):
+            return f"{key}:no_code_change+followup"
+    return ""

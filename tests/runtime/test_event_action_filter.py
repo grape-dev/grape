@@ -187,7 +187,7 @@ class TestResolveIssueStageAgent:
         assert self._resolve("pull_request_opened", "done") == ""
 
     def test_pr_merged_route(self):
-        assert self._resolve("pull_request_merged", "coding") == "coding"
+        assert self._resolve("pull_request_merged", "coding") == "sre"
         # S86/D62 特征更新：qa→sre 为 #544 有意设计（merged 后 SRE 收口），
         # 旧期望 qa→qa 写于 #544 之前且因 fixture 损坏从未真正运行
         assert self._resolve("pull_request_merged", "qa") == "sre"

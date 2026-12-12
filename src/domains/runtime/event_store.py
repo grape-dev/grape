@@ -38,6 +38,65 @@ def is_replayable_status(status: str) -> bool:
     return str(status or "").strip() in REPLAYABLE_EVENT_STATUSES
 
 
+_LIKE_ESCAPE = "|"
+
+
+def escape_like_literal(value: str) -> str:
+    """LIKE 模式字面量转义：`|`/`%`/`_` 前置 `|`，配合 `ESCAPE '|'`（mysql_compat 规则 3）。
+
+    仅用于把**用户输入**当字面量拼进 LIKE 模式；`=` 等值匹配无需转义。
+    """
+    out = []
+    for ch in str(value or ""):
+        if ch in (_LIKE_ESCAPE, "%", "_"):
+            out.append(_LIKE_ESCAPE)
+        out.append(ch)
+    return "".join(out)
+
+
+def canonical_engine_type(engine_name: str | None) -> str:
+    """引擎类型名 → descriptor canonical（atomcode/codearts/codearts-acp/...）。
+
+    ``agent_runtimes.name`` 有线上一段名（本地 worker 上报的 canonical/alias）与云引擎
+    四段名 ``engine:template:provider:provider_id``（cloud_worker）两种形态，后者整名
+    查 descriptor 恒 miss。一律取首段做 canonical/alias 精确查表：首段相同才归一，仍
+    区分 ``codearts`` 与 ``codearts-acp``（不做前缀推断）；空名返回空串，未注册名返回
+    首段原名（保留未知实例的真实引擎名，不 fallback 成 opencode 误归类）。
+    """
+    name = (engine_name or "").strip().lower()
+    if not name:
+        return ""
+    head = name.split(":", 1)[0]
+    try:
+        from src.domains.runtime.engine.descriptor import get_registry
+        d = get_registry().get(head)
+        if d:
+            return d.get("canonical") or head
+    except Exception as e:  # noqa: BLE001 - 归一失败按首段降级，不阻断读取
+        log.debug(f"canonical_engine_type resolve failed name={name}: {e}")
+    return head
+
+
+def engine_type_query_names(value: str | None) -> list[str]:
+    """engine_type 过滤值 → 需匹配的 ``agent_runtimes.name`` 集合（canonical + aliases）。
+
+    存储侧是内部引擎名（如 hwcloud），调用方可传展示别名（aishell）——展开到同名
+    族的全部名字再 IN 匹配；未注册值原样小写匹配（不猜）。
+    """
+    name = (value or "").strip().lower()
+    if not name:
+        return []
+    try:
+        from src.domains.runtime.engine.descriptor import get_registry
+        d = get_registry().get(name)
+        if d:
+            names = {d.get("canonical") or name, *(d.get("aliases") or [])}
+            return sorted(n for n in names if n)
+    except Exception as e:  # noqa: BLE001 - 展开失败按原名过滤
+        log.debug(f"engine_type_query_names expand failed value={name}: {e}")
+    return [name]
+
+
 def _events_columns(c) -> set:
     """events 表的列清单（SQLite 走 PRAGMA，MySQL 走 information_schema）。
 

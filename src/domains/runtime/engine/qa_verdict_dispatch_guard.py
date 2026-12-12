@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from src.api.pipeline_constants import (
+    NO_CODE_CHANGE_RE as _NO_CODE_CHANGE_RE,
     QA_INFRA_ERROR_RETRY_REASON,
     QA_VERDICT_INFRA_ERROR,
 )
@@ -29,16 +30,6 @@ _PROCEDURE_INTENT_VALUES = frozenset({
 })
 _PROCEDURE_TEXT_FIELDS = (
     "context", "message", "summary", "description", "intent_text",
-)
-_NO_CODE_CHANGE_RE = re.compile(
-    r"(未[^。\n；;]{0,16}?代码[^。\n；;]{0,6}(?:改动|变更|修改|change)"
-    r"|未[^。\n；;]{0,6}(?:改动|修改|变更)[^。\n；;]{0,8}?代码"
-    r"|不[^。\n；;]{0,6}(?:改|修改|改动)[^。\n；;]{0,6}代码"
-    r"|无[^。\n；;]{0,6}代码[^。\n；;]{0,6}(?:改动|变更|修改)"
-    r"|no[ _-]?code[ _-]?changes?"
-    r"|without[ _-]?(?:any[ _-]?)?code[ _-]?changes?"
-    r"|docs?[ _-]?only)",
-    re.IGNORECASE,
 )
 _PROCEDURE_OP_RE = re.compile(
     r"\b(?:rebase|squash|baseline[ _-]?sync|merge[ _-]?baseline|housekeeping)\b"

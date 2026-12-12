@@ -1999,6 +1999,12 @@ const agentStatusCardHtml = computed(() => {
     running: { color: '#3b82f6', bg: '#3b82f6', icon: '●', label: t('agent_status.running') },
     completed: { color: 'var(--g)', bg: 'var(--g)', icon: '✓', label: t('agent_status.completed') },
     failed: { color: '#ef4444', bg: '#ef4444', icon: '✕', label: t('agent_status.failed') },
+    failed_passed: {
+      color: '#d97706',
+      bg: '#d97706',
+      icon: '!',
+      label: t('agent_status.failed_passed'),
+    },
     cancelled: {
       color: 'var(--t3)',
       bg: 'var(--chip-bg)',
@@ -2020,13 +2026,14 @@ const agentStatusCardHtml = computed(() => {
     const isRunningS = s.status === 'running'
     const isCompletedS = s.status === 'completed'
     const isFailedS = s.status === 'failed'
+    const isPassedFailS = s.status === 'failed_passed'
     // Pulse via a class: Vue renames @keyframes inside a scoped style block
     // (iskPulse-<hash>) and never rewrites an inline animation name, so an
     // inline `animation:iskPulse ...` silently stops matching and the dot
     // stops breathing.
     const pulseCls = isRunningS ? ' isk-pulse' : ''
     const seq = s.latest_seq
-    const clickable = (isRunningS || isCompletedS || isFailedS) && seq
+    const clickable = (isRunningS || isCompletedS || isFailedS || isPassedFailS) && seq
     const clickAttr = clickable ? ` data-isk-jump="${seq}" style="cursor:pointer"` : ''
     html += `<div class="isk-node"${clickAttr}>`
     html += `<div class="isk-node-dot${pulseCls}" style="background:${si.bg}">${si.icon}</div>`
@@ -2139,6 +2146,8 @@ const pipelineCardHtml = computed(() => {
       const isCompleted = ns === 'completed' || ns === 2
       const isCurrent = ns === 'current' || ns === 1
       const isFailed = ns === 'failed' || ns === 3
+      // Issue #6539: failed earlier, later stages already advanced.
+      const isPassedFail = ns === 'failed_passed' || ns === 6
       const isCancelledN = ns === 'cancelled' || ns === 4
       const isSkipped = ns === 'skipped' || ns === 5
       const col = isCompleted
@@ -2147,37 +2156,55 @@ const pipelineCardHtml = computed(() => {
           ? 'var(--a-text)'
           : isFailed
             ? 'var(--r)'
-            : isCancelledN
-              ? 'var(--t3)'
-              : isSkipped
+            : isPassedFail
+              ? '#d97706'
+              : isCancelledN
                 ? 'var(--t3)'
-                : 'var(--t3)'
+                : isSkipped
+                  ? 'var(--t3)'
+                  : 'var(--t3)'
       const bg = isCompleted
         ? 'var(--g)'
         : isCurrent
           ? 'var(--a-text)'
           : isFailed
             ? 'var(--r)'
-            : isCancelledN
-              ? 'var(--t3)'
-              : isSkipped
+            : isPassedFail
+              ? '#d97706'
+              : isCancelledN
                 ? 'var(--t3)'
-                : 'var(--chip-bg)'
+                : isSkipped
+                  ? 'var(--t3)'
+                  : 'var(--chip-bg)'
       // Pulse via a class, for the same reason as the agent-status dots above.
       const pulseCls = isCurrent ? ' isk-pulse' : ''
       const nodeSeq = (n.latest_event && n.latest_event.seq) || ''
       // Issue #566：failed/cancelled 终态节点也可点进事件详情执行重新派发
-      const clickable = isCurrent || isCompleted || isFailed || isCancelledN
+      const clickable = isCurrent || isCompleted || isFailed || isPassedFail || isCancelledN
       const clickAttr = clickable
         ? nodeSeq
           ? ` data-isk-jump="${nodeSeq}"`
           : ' data-isk-act="pipepage"'
         : ''
       const cursor = clickable ? ';cursor:pointer' : ''
-      const icon = isCompleted ? '✓' : isFailed ? '✕' : isCancelledN ? '⊘' : isSkipped ? '–' : i + 1
+      const icon = isCompleted
+        ? '✓'
+        : isFailed
+          ? '✕'
+          : isPassedFail
+            ? '!'
+            : isCancelledN
+              ? '⊘'
+              : isSkipped
+                ? '–'
+                : i + 1
       html += `<div class="isk-fnode"${clickAttr} style="cursor:${clickable ? 'pointer' : 'default'}">`
       html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
-      html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}</span>`
+      html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
+      if (isPassedFail) {
+        html += `<span style="font-size:10px;color:#d97706;margin-left:4px">${esc(tp('status_failed_passed'))}</span>`
+      }
+      html += '</span>'
       html += '</div>'
       if (i < nodes.length - 1) {
         const nextNs = nodes[i + 1].node_status
@@ -2812,6 +2839,19 @@ const isRepoAdmin = computed(function () {
     return false
   }
 })
+// 后端 confirm-done 对不可确认项返回 reason（row_missing/not_owner/already_done/
+// cancelled/failed），据此给出可操作提示；withTaskLoading 已在失败分支刷新列表，
+// 陈旧卡片随之消失或按可见口径纠正。
+function confirmDoneError(e) {
+  const det = (e && e.detail) || {}
+  const reason = det.reason || ''
+  if (reason) {
+    const key = 'confirm_done_failed_' + reason
+    const msg = t(key)
+    if (msg && msg !== key) return msg
+  }
+  return t('operation_failed', { msg: det.message || (e && e.message) })
+}
 function confirmTaskDone(tk, event) {
   grapeConfirm(
     {
@@ -2826,9 +2866,7 @@ function confirmTaskDone(tk, event) {
             })
           },
           t('task_done_toast'),
-          function (e) {
-            return t('operation_failed', { msg: (e.detail && e.detail.message) || e.message })
-          }
+          confirmDoneError
         )
       },
     },

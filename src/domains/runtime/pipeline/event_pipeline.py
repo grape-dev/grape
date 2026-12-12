@@ -3319,6 +3319,7 @@ _STAGE_EVENT_AGENT_MAP = {
     "pull_request_opened": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
     "pull_request_updated": {"vod": "issue", "issue": "issue", "coding": "qa", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
     "pull_request_merged": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "sre", "sre": "sre", "pending_review": "", "done": ""},
+    # note_hook_pr 在 pending_review 由审核点 owner 路由（owner 缺省 qa），映射留空。
     "note_hook_pr":        {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
     "pull_request_review": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
 }
@@ -3387,19 +3388,33 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
 
     # pending_review → 审核点 owner（issue-comment-stage-owner-routing-design.md §3.1）：
     # 评论应回给「设审核点/当前 stage owner」的 agent（如 QA 设待审核则由 QA 收口 review-pass/reject）
-    if stage == "pending_review" and _agent:
+    if stage == "pending_review":
         _owner = (st.get("owner_agent") or "")
-        if _owner in ("vod", "issue", "coding", "qa", "sre"):
+        if event_type == "note_hook_pr":
+            # 人工验收点的 PR 评论回给 review point owner；owner 未设置时缺省 qa。
+            # 哨兵 owner（issue_closed / pipeline / bot_takeover 等非 agent 值）保持不分发，
+            # 避免把已自动关单 Issue 的 QA 重新唤醒。
+            if _owner in ("vod", "issue", "coding", "qa", "sre"):
+                _agent = _owner
+            elif not _owner:
+                _agent = "qa"
+        elif _agent and _owner in ("vod", "issue", "coding", "qa", "sre"):
             _agent = _owner
 
-    # Issue #6141：PR 合入触发自动关单后，close 侧可能先把阶段收口到
-    # pending_review（owner_agent=issue_closed）。此类「阶段未到 sre 且未发布」的形态
-    # 仍需路由到 sre 完成发布；普通 pending_review（人工审核点）维持原路由不变。
-    if event_type == "pull_request_merged" and not _agent and stage == "pending_review" \
-            and _merged_release_pending(repo_key, issue_id, st):
-        _agent = "sre"
-        log.info(f"Pipeline: PR merged + auto-closed issue still pending release "
-                 f"→ route sre (issue={issue_id})")
+    # Issue #6141/#6543：PR 合入时「阶段未到 sre 且未发布」需推进 sre。
+    # - 自动关单收口成 pending_review（owner_agent=issue_closed）→ 补路由 sre；
+    # - 合入发生在 coding 阶段（阶段矩阵默认回派 coding）→ 直接推进 sre，
+    #   否则 sre 永不派发、后续再被自动关单收口成终态形成静默断链。
+    # 已到 sre/done 或已发布时 _merged_release_pending=False，维持原路由不变。
+    if event_type == "pull_request_merged" and _merged_release_pending(repo_key, issue_id, st):
+        if stage == "coding" and _agent == "coding":
+            _agent = "sre"
+            log.info(f"Pipeline: PR merged at coding stage + release pending "
+                     f"→ route sre (issue={issue_id})")
+        elif not _agent and stage == "pending_review":
+            _agent = "sre"
+            log.info(f"Pipeline: PR merged + auto-closed issue still pending release "
+                     f"→ route sre (issue={issue_id})")
 
     # 特例已由 _STAGE_EVENT_AGENT_MAP 表驱动处理：
     # pull_request_updated + coding → qa（weekly-02 修复 Issue #46：QA↔coding 回流闭环）
@@ -3409,14 +3424,16 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
 
 
 def _merged_release_pending(repo_key: str, issue_id: str, stage_info: dict | None) -> bool:
-    """Issue #6141：PR merged 时该 Issue 是否仍待 sre 发布。
+    """Issue #6141/#6543：PR merged 时该 Issue 是否仍待 sre 发布。
 
     放宽 merged→sre 的推进：结单侧先把 Issue「合入自动关单」（收口成
     ``pending_review`` 且 ``owner_agent=issue_closed``，或已 ``completed/issue_closed``）
     后，发布侧仍可继续推进。判定统一由 ``issues_center.issue_pending_release`` 承载
     「阶段未到 sre 且未被标记为已发布」，已到 sre/done 或已完成发布则幂等跳过。
 
-    普通 ``pending_review``（人工审核点、非自动关单）不在此放宽，维持原路由/推进逻辑。
+    ``qa`` 与 ``coding`` 阶段均按待发布判定放宽（#6543 补齐 coding 阶段：合入发生在
+    coding 时必须推进 sre 而非回派 coding）。普通 ``pending_review``（人工审核点、
+    非自动关单）不在此放宽，维持原路由/推进逻辑。
     """
     _stage = str((stage_info or {}).get("stage") or "").strip().lower()
     _owner = str((stage_info or {}).get("owner_agent") or "").strip().lower()
@@ -3426,8 +3443,8 @@ def _merged_release_pending(repo_key: str, issue_id: str, stage_info: dict | Non
         # 仅自动关单收口（owner=issue_closed）放宽；普通审核点维持原逻辑。
         if _owner != "issue_closed":
             return False
-    elif _stage != "qa":
-        # 保持 vod/issue/coding 等原有路由/推进行为不变（其目标由阶段矩阵决定）。
+    elif _stage not in ("qa", "coding"):
+        # 保持 vod/issue 等原有路由/推进行为不变（其目标由阶段矩阵决定）。
         return False
     try:
         from src.domains.runtime.issues_center import issue_pending_release
@@ -6865,11 +6882,26 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
         from datetime import datetime, timezone
         from src.api.event_store import update_event_complete
         from src.domains.runtime.agents.failure_info import build_failure_info
+        # Issue #6586：带结构化 diag 的失败路径补齐目标节点/建议动作，空原因兜底可读文案；
+        # diag-less 旧调用方保持错误类推断与原 result 载荷不变，避免非 A2A 渠道载荷漂移。
+        if not str(reason or "").strip():
+            reason = "任务异常中断，未捕获到原始报错"
+        diag = dict(diag or {})
+        _has_diag = bool(diag)
+        _phase = str(diag.get("phase") or "dispatch")
+        _code = str(diag.get("code") or "").strip()
+        if _has_diag:
+            diag["phase"] = _phase
+            if _code:
+                diag["code"] = _code
+            diag.setdefault("target_node", str(diag.get("target_stage") or ""))
+            if not diag.get("suggested_action"):
+                diag["suggested_action"] = (
+                    "确认目标节点/引擎可用后使用同一 payload 重试；"
+                    "持续失败请按 suggested_command 人工重派")
         _result = reason
-        _code = (diag or {}).get("code") or ""
         if _code:
             _result = f"[{_code}] {reason}"
-        _phase = str((diag or {}).get("phase") or "dispatch")
         # Issue #6003：仅「已尝试补偿且仍失败」才渲染「自动补偿已用尽」；
         # 未尝试补偿的路径（blocked/unknown/入口异常）保留人工重派标记但不谎称耗尽。
         _manual_redispatch = bool((diag or {}).get("manual_redispatch_required"))
@@ -6897,6 +6929,9 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             module=str((diag or {}).get("module") or ""),
             port=str((diag or {}).get("port") or ""),
             first_frame=str((diag or {}).get("first_frame") or ""),
+            # Issue #6586：可重试性与建议动作随结构化失败原因落库，前端/巡检可直接分流。
+            retryable=diag.get("retryable"),
+            suggested_action=str(diag.get("suggested_action") or ""),
             # Issue #6048：机器可读失败码落 failure_info.error_code，前端/巡检可直接分流
             # CREATE_TASK_FAILED / NO_TASK_ROW，不再只能靠 error_type=DispatchError 猜。
             error_code=_code,
@@ -6905,6 +6940,10 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             compensation_exhausted=_comp_exhausted,
             suggested_command=_suggested_command,
             failure_category=str((diag or {}).get("root_cause") or ""))
+        # Issue #6586：diag 未显式给可重试性时沿用 build_failure_info 的按错误类/消息
+        # 推断结果回填，供 payload._fail_diag 与 failure_info 单一口径暴露，不盲目标可重试。
+        if _has_diag and diag.get("retryable") is None and "retryable" in _fi:
+            diag["retryable"] = _fi["retryable"]
         _now = datetime.now(timezone.utc).isoformat()
         # Issue #6048：终态写库自身失败是第二层 fail-open——重试后仍失败必须补偿直写
         # 最小终态 + ERROR + 指标，绝不让事件停在 running 等 sweeper 用无归因文案判死。
@@ -7376,6 +7415,8 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
             # Issue #4360：排队 drain 不加 hold 窗口（事件已被抢占为 running，
             # hold 会留下无人补派的占位）；接管窗口只走显式 /api/a2a 请求。
             allow_queue=False,
+            # Issue #6586：排队行由本 drain 负责续投/退避/TTL，不在派发入口二次排队。
+            from_queue_drain=True,
             admit=_admit_dispatch,
         )
         if isinstance(result, dict) and result.get("status") == "queued":

@@ -4380,7 +4380,7 @@ _ANY_QUERIES: dict[str, str] = {
     # 区分真实审查失败；*_full 为优先语句，缺列时按 mid/structured/text 逐级回退。
     "qa_gate_latest_event_by_scene_full": (
         "SELECT seq, status, result, summary, structured_output, exit_code, duration,"
-        " failure_info FROM events "
+        " failure_info, payload FROM events "
         "WHERE repo_key=? AND issue_id IN (?, ?) AND agent_type='qa' "
         "AND scene_id=? ORDER BY seq DESC LIMIT 1"),
     "qa_gate_latest_event_by_scene_mid": (
@@ -4398,7 +4398,7 @@ _ANY_QUERIES: dict[str, str] = {
         "AND scene_id=? ORDER BY seq DESC LIMIT 1"),
     "qa_gate_latest_event_default_scene_full": (
         "SELECT seq, status, result, summary, structured_output, exit_code, duration,"
-        " failure_info FROM events "
+        " failure_info, payload FROM events "
         "WHERE repo_key=? AND issue_id IN (?, ?) AND agent_type='qa' "
         "AND (scene_id=? OR scene_id='' OR scene_id IS NULL) "
         "ORDER BY seq DESC LIMIT 1"),
@@ -4570,8 +4570,9 @@ def qa_gate_latest_event_any(repo_key: str, issue_tags, scene_id: str,
                             default_scene: bool = False) -> tuple[Any, ...] | None:
     """该 Issue 同一流水线最新一条 qa 事件元组，无记录/异常回 None。
 
-    首选列序（8 列）：``seq, status, result, summary, structured_output,
-    exit_code, duration, failure_info``（Issue #6133 补结构化证据）。
+    首选列序（9 列）：``seq, status, result, summary, structured_output,
+    exit_code, duration, failure_info, payload``（Issue #6133 补结构化证据，
+    Issue #6585 追加 payload 供合入门禁取被审 head）。
     ``default_scene=True`` 用于仓库默认/未绑定场景：scene_id 为空串或 NULL 的历史
     事件同样命中（判定口径属调用方的流水线解析，本函数只按布尔选择语句）。
     旧库缺列时逐级回退：先 7 列（缺 failure_info，保留 structured/exit/duration），

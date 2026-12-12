@@ -30,6 +30,7 @@ REPO = "gitcode:org/issue6228"
 NUM = 6228
 _ALL_COMPLETED = {"vod": "completed", "issue": "completed", "coding": "completed",
                   "qa": "completed", "sre": "completed"}
+_MERGE_HEAD = "a" * 40
 
 
 def setup_module():
@@ -65,15 +66,17 @@ def _seed(status="processing", stage="sre"):
     set_issue_stage(REPO, f"#{NUM}", stage, stage)
 
 
-def _seed_events(statuses=None, qa_result=""):
+def _seed_events(statuses=None, qa_result="", qa_head=""):
     with db_lock:
         c = db.cursor()
         for _ag, _st in (statuses or _ALL_COMPLETED).items():
+            _payload = (json.dumps({"delivery_sha": qa_head})
+                        if (_ag == "qa" and qa_head) else None)
             c.execute(
                 "INSERT INTO events (repo_key, issue_id, event_type, agent_type, "
-                "status, result, scene_id) VALUES (?,?,?,?,?,?,?)",
+                "status, result, scene_id, payload) VALUES (?,?,?,?,?,?,?,?)",
                 (REPO, f"#{NUM}", "a2a_event", _ag, _st,
-                 qa_result if _ag == "qa" else "", ""))
+                 qa_result if _ag == "qa" else "", "", _payload))
         db.commit()
 
 
@@ -172,6 +175,7 @@ def _merge_detail():
             "merge_request_switch": {"approval_required_reviewers_count": 0},
         },
         "issues": [{"number": NUM}],
+        "head": {"ref": "feat/issue-%d" % NUM, "sha": _MERGE_HEAD},
         "base": {"ref": "weekly-mys", "sha": "b"},
     }
 
@@ -216,7 +220,7 @@ def test_merge_still_blocked_for_real_quality_fail():
     from fastapi import HTTPException
     _clear_annotation_cache()
     _seed(status="processing")
-    _seed_events(qa_result="审查完成：不通过（1 项阻塞）")
+    _seed_events(qa_result="审查完成：不通过（1 项阻塞）", qa_head=_MERGE_HEAD)
     with pytest.raises(HTTPException) as _exc:
         _run_merge()
     assert _exc.value.status_code == 409

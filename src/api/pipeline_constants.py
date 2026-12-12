@@ -7,8 +7,24 @@
 """
 from __future__ import annotations
 
+import re
+
 # 断链确认窗默认值（meta patrol:confirm_minutes 的代码默认；单位：分钟）
 DEFAULT_CONFIRM_MINUTES = 10
+
+# Issue #6540：「未改代码」语义单源判据。QA 同 head 整改豁免
+# （a2a_dispatch_idempotency）与工序类派发放行（qa_verdict_dispatch_guard）
+# 共用同一正则，同义文本判据一致。
+NO_CODE_CHANGE_RE = re.compile(
+    r"(未[^。\n；;]{0,16}?代码[^。\n；;]{0,6}(?:改动|变更|修改|change)"
+    r"|未[^。\n；;]{0,6}(?:改动|修改|变更)[^。\n；;]{0,8}?代码"
+    r"|不[^。\n；;]{0,6}(?:改|修改|改动)[^。\n；;]{0,6}代码"
+    r"|无[^。\n；;]{0,6}代码[^。\n；;]{0,6}(?:改动|变更|修改)"
+    r"|no[ _-]?code[ _-]?changes?"
+    r"|without[ _-]?(?:any[ _-]?)?code[ _-]?changes?"
+    r"|docs?[ _-]?only)",
+    re.IGNORECASE,
+)
 
 # issue 生命周期终态（issue.stage / issue.status 口径）
 TERMINAL_ISSUE_STAGES = ("done", "pending_review", "cancelled")

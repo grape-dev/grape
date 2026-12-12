@@ -39,6 +39,7 @@ from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
 from src.kernel.config import log
 from src.kernel.issue_ident import (
     native_issue_number, normalize_issue_ident, is_actionable_issue_number,
+    is_synthetic_card_ident, synthetic_card_kind,
 )  # Issue #3055
 
 
@@ -1390,6 +1391,24 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
                 stalled=ev.get("stalled"))
         seg.update(_terms)
         seg["output"].update(_terms)
+        # Issue #6586：失败事件透出结构化诊断（failure_info），无下游日志时用派发侧
+        # 失败摘要补位；无关联任务时以事件 result/failure_info 生成 result_ref，
+        # 不再只呈现 finish_reason=failed + result_ref=unavailable + 空 logs。
+        _fi = ev.get("failure_info") or {}
+        if not isinstance(_fi, dict):
+            _fi = {}
+        if _fi:
+            seg["output"]["failure_info"] = _fi
+        if not seg.get("logs") and _fi.get("message"):
+            _err_label = _fi.get("error_code") or _fi.get("error_type") or "failed"
+            seg["logs"] = [f"[{_err_label}] {_fi.get('message')}"]
+        if str(ev.get("status") or "").lower() in ("failed", "timeout", "cancelled"):
+            from src.api.pipeline_status import build_result_ref as _build_result_ref
+            _rr = _build_result_ref(
+                ev.get("status"), ev.get("result") or _fi.get("message") or "",
+                exit_code=ev.get("exit_code"))
+            if _rr.get("status") != "unavailable":
+                seg["output"]["result_ref"] = _rr
         # Issue #1938：补偿记录不得伪装成 Agent 答复——
         # ① 结构化补偿归因随 segment 下发；② 合成补偿的 conclusion 显式标注「系统补偿，原始回报丢失」
         _cm = ev.get("cascade") or {}
@@ -2232,24 +2251,41 @@ def _find_github_mirror_repo_key(repo_key: str) -> str:
 def confirm_issue_done(issue_id: int, body: _IssueConfirmBody, user: dict = Depends(require_no_session_token)):
     """开发者确认需求完成：status→completed、stage→done（任意阶段可确认，终态幂等）。"""
     from src.api.session_store import set_issue_stage
+    from src.api.issues_center import _get_gitcode_user_by_user_id
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = _rt_db.cursor()
-        c.execute("SELECT repo_key, issue_number, status FROM issue WHERE id=? AND (user_id=? OR user_id=0)",
-                  (issue_id, user["id"]))
+        # 归属口径与「我的需求」列表（/mine）对齐：user_id 命中 OR created_by/assignee
+        # 命中当前账号平台登录名。列表可见的卡片据此必然可确认，避免「卡片仍在、确认
+        # 却报需求不存在」。不可确认时用 reason 区分行缺失/非归属/已终态，不再一律 404。
+        c.execute("SELECT user_id, created_by, assignee, repo_key, issue_number, status "
+                  "FROM issue WHERE id=?", (issue_id,))
         row = c.fetchone()
         if not row:
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
-        _repo_key, _issue_num, _status = row[0], row[1], row[2]
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "message": "需求不存在", "reason": "row_missing"})
+        _owner_id, _created_by, _assignee = row[0], row[1], row[2]
+        _repo_key, _issue_num, _status = row[3], row[4], row[5]
+        _is_owner = str(_owner_id) in (str(user["id"]), "0")
+        if not _is_owner:
+            # 仅直接归属未命中时才反查登录名，避免常见路径多一次身份查询。
+            _login = _get_gitcode_user_by_user_id(user["id"])
+            _is_owner = bool(_login and _login in (_created_by, _assignee))
+        if not _is_owner:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "reason": "not_owner",
+                "message": "无权操作该需求：仅需求本人、创建人或负责人可确认完成"})
         if _status == 'completed' or _status == 'done':
             # 幂等：已关闭的 Issue 再次 confirm-done 不重复调用关闭 API
-            return {"ok": True, "already_done": True,
+            return {"ok": True, "already_done": True, "reason": "already_done",
                     "issue_closed": {"gitcode": "skipped", "github": "skipped"}}
         if _status == 'cancelled':
-            raise HTTPException(status_code=400, detail={"code": 400, "message": "已取消需求不可确认完成"})
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "reason": "cancelled", "message": "已取消需求不可确认完成"})
         if _status == 'failed':
             raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "失败待处置需求不可直接确认完成，请先重派或取消"})
+                "code": 400, "reason": "failed",
+                "message": "失败待处置需求不可直接确认完成，请先重派或取消"})
         c.execute(
             "UPDATE issue SET status='completed', completed_reason=?, completed_at=datetime('now') WHERE id=?",
             (body.confirmation, issue_id))
@@ -3399,7 +3435,7 @@ def _set_pr_pseudo_pending_review(pr_info: dict, body: TaskPendingReviewBody, us
 @router.post("/{issue_id}/pending-review", operation_id="issues_pending-review",
              summary="Agent declares issue pending_review (阶段审核点)",
 
-             description="任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063）：已在位且 review_points/references 未变时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；审核点**内容变更**时 changed:true 并刷新快照。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。Issue #3593：PR 维度仅对 PR 订阅任务 token 启用（归属同一 PR）——可用 PR 票据 id，或用纯数字 `$PR_NUMBER`（CLI 0.3.4 只收纯数字，回执 resolved_as=pr_number），或用 body.pr_number 显式声明（须与路径数字一致，否则 400）；body.scene_id 可消歧多场景。跨 PR / 真实 Issue 任务使用 PR 维度 → 403；无法承载 → 404 降级体 detail{reason,pr_ticket_ids,fallback} + 官方降级指引（PR 评论记录 + references）。")
+             description="任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063/#6361）：已在位时按内容判断——仅当 review_points/references 等价（含都为空）才短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；库内快照为空或内容变化时 changed:true 并刷新快照，状态保持 pending_review。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。Issue #3593：PR 维度仅对 PR 订阅任务 token 启用（归属同一 PR）——可用 PR 票据 id，或用纯数字 `$PR_NUMBER`（CLI 0.3.4 只收纯数字，回执 resolved_as=pr_number），或用 body.pr_number 显式声明（须与路径数字一致，否则 400）；body.scene_id 可消歧多场景。跨 PR / 真实 Issue 任务使用 PR 维度 → 403；无法承载 → 404 降级体 detail{reason,pr_ticket_ids,fallback} + 官方降级指引（PR 评论记录 + references）。")
 async def issue_pending_review(issue_id: str, body: TaskPendingReviewBody,
                                _issue_id_check: None = Depends(_require_numeric_issue_id),
                                user: dict = Depends(get_current_user_or_api_key)):
@@ -4349,7 +4385,7 @@ def _cached_repo_list(ttl: float = 5.0):
     return deco
 
 
-@router.get("/{owner}/{repo}", operation_id="issues_list", summary="Repo issue list (stage/status enriched)", description="Repo issue list (unified all view) enriched with stage/status/events. Issue #2082 paging (semantics unified with issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), clamped to max 100 (over-limit clamped, not rejected), 0 means explicit full list; `per_page>0` enables true server-side paging (LIMIT/OFFSET, response carries total/page/per_page/has_more); default `per_page=0` returns the full list with terminal statuses (completed/cancelled) capped to the `recent_terminal` (default 30) most recent (pass `recent_terminal=0` or an explicit `status` filter for the full set). Issue #926: PR pseudo-cards merge into the same LIMIT/OFFSET paging window (counted in total); `q` (title/number substring) and `statuses` (comma-separated multi-status) add server-side filtering; paged responses slim attachments to `attachments_count`. Issue #4923: `status` is an exact match on issue.status with no terminal bucket (completed/failed/cancelled are not merged), and the same single-status filter applies to PR pseudo-cards; `statuses` takes precedence when both `status` and `statuses` are given, so `status=<x>` and `statuses=<x>` return the same set.")
+@router.get("/{owner}/{repo}", operation_id="issues_list", summary="Repo issue list (stage/status enriched)", description="Repo issue list (unified all view) enriched with stage/status/events. Issue #2082 paging (semantics unified with issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), clamped to max 100 (over-limit clamped, not rejected), 0 means explicit full list; `per_page>0` enables true server-side paging (LIMIT/OFFSET, response carries total/page/per_page/has_more); default `per_page=0` returns the full list with terminal statuses (completed/cancelled) capped to the `recent_terminal` (default 30) most recent (pass `recent_terminal=0` or an explicit `status` filter for the full set). Issue #926: PR pseudo-cards merge into the same LIMIT/OFFSET paging window (counted in total); `q` (title/number substring) and `statuses` (comma-separated multi-status) add server-side filtering; paged responses slim attachments to `attachments_count`. Issue #4923: `status` is an exact match on issue.status with no terminal bucket (completed/failed/cancelled are not merged), and the same single-status filter applies to PR pseudo-cards; `statuses` takes precedence when both `status` and `statuses` are given, so `status=<x>` and `statuses=<x>` return the same set. Issue #6550: synthetic subscription cards (`is_synthetic=true`, empty/zero issue_number) are excluded by default; pass `include_synthetic=1` to return them with `is_synthetic`/`synthetic_kind` marked; PR subscription pseudo-cards (`is_pr_event`) are unaffected.")
 @_cached_repo_list(5.0)
 def list_repo_issues(owner: str, repo: str,
                      status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)$"),
@@ -4364,6 +4400,7 @@ def list_repo_issues(owner: str, repo: str,
                      per_page: int | None = Query(None, ge=0, description="每页条数；缺省=默认 20（ISSUES_DEFAULT_PER_PAGE 可调，置 0 回退 legacy 全量）；0=显式全量（终态不再截断）；上限 100，超限夹取"),
                      recent_terminal: int | None = Query(None, ge=0, description="全量模式下终态(completed/cancelled)保留的最近条数；缺省=30（显式 per_page=0 的全量逃生口缺省=0 不截断）；0=全量"),
                      include_deleted: int = Query(0, ge=0, le=1, description="Issue #995：默认过滤 VCS 侧已确认删除的卡片（回写 vcs_exists=0 且已核验）；1=审计模式返回并标记。未核验卡片按存在处理（fail-open 不隐藏）。"),
+                     include_synthetic: int = Query(0, ge=0, le=1, description="Issue #6550：默认过滤合成订阅卡（is_synthetic=true，如 issue_number 为 0/空的 assignee 订阅卡）；1=审计模式返回并标记 is_synthetic/synthetic_kind。默认 0 只返回真实 Issue。"),
                      user: dict = Depends(require_org_member)):
     """仓库 Issue 列表（归一：收编原 repo/{owner}/{repo}，复用 _query_tasks 富化 + 事件聚合）。
 
@@ -4385,6 +4422,9 @@ def list_repo_issues(owner: str, repo: str,
       PR 伪卡片同口径过滤（statuses 匹配映射后的 task_status）。
     - Issue #4923：单 status 亦为精确过滤（不并入终态桶），且同样压到 PR 伪卡片；
       statuses 优先于 status，故 status=<x> 与 statuses=<x> 返回集合一致。
+    - Issue #6550：默认过滤合成订阅卡（is_synthetic=true，issue_number 为 0/空），
+      过滤进同一 WHERE，分页 total/has_more 与过滤后集合同口径；include_synthetic=1
+      审计旁路返回并标记 is_synthetic/synthetic_kind。PR 订阅伪卡片（is_pr_event）不受影响。
     """
     from src.api.issues_center import _query_tasks, _build_assignee_filter, _build_creator_filter, resolve_issues_page_params
     from src.domains.mgmt.public import is_org_personal
@@ -4421,6 +4461,11 @@ def list_repo_issues(owner: str, repo: str,
     # 旁路。未核验（vcs_checked_at 空）不进过滤——fail-open 不隐藏。
     if not include_deleted:
         clauses.append("NOT (vcs_exists=0 AND vcs_checked_at IS NOT NULL AND vcs_checked_at!='')")
+    # Issue #6550：默认只返回真实 Issue，压掉合成订阅卡（issue_number 为 0/空的
+    # assignee 订阅卡；`pr_*` 载体行已在上方排除）。过滤进同一 WHERE，
+    # 分页 COUNT / 窗口与过滤后集合同口径。include_synthetic=1 审计旁路。
+    if not include_synthetic:
+        clauses.append("COALESCE(CAST(issue_number AS TEXT), '') NOT IN ('', '0')")
     # Issue #926：多状态服务端过滤（白名单校验，防注入）
     # M-1 整改（PR #2871）：互斥判定在构造期完成——statuses 合法则只压 IN 子句、忽略单
     # status，否则只压单 status。此前两条条件按 SQL AND 叠加，双参数同给时取交集
@@ -4551,6 +4596,10 @@ def list_repo_issues(owner: str, repo: str,
         # Issue #6514：保留 _query_tasks 已回填的 number（合成卡为稳定引用）；仅在缺失时兜底。
         it["number"] = it.get("number") or _num
         it["task_status"] = it["task_status"] if "task_status" in it else it.get("status", "")
+        # Issue #6550：合成订阅卡标识（与 issues_center /mine 同源），
+        # 便于 include_synthetic=1 时显式识别；真实 Issue 为 false/空串。
+        it["is_synthetic"] = is_synthetic_card_ident(_num)
+        it["synthetic_kind"] = synthetic_card_kind(_num)
         _st = stage_map.get(str(_num or "")) or {}
         it["owner_agent"] = it.get("owner_agent") or _st.get("owner_agent", "vod")
         it.setdefault("assignee", _st.get("assignee", ""))
@@ -4605,6 +4654,14 @@ def list_repo_issues(owner: str, repo: str,
     else:
         issues.extend(pr_items)
         _merge_sort_items(issues, mode, sort_order)
+
+    # Issue #6550：PR 订阅伪卡片（is_pr_event）不是合成订阅卡，补默认标识后
+    # 按 is_synthetic 统一过滤——默认口径与 SQL WHERE 同源，双保险防误混入。
+    for it in issues:
+        it.setdefault("is_synthetic", False)
+        it.setdefault("synthetic_kind", "")
+    if not include_synthetic:
+        issues = [it for it in issues if not it.get("is_synthetic")]
 
     # Issue #542：分页模式返回服务端分页元数据；非分页模式 total 维持 len(issues)（兼容旧语义）
     if _total is not None:

@@ -194,11 +194,12 @@ def test_pending_review_content_change_changed_true():
     assert st[0] == "pending_review" and st[2] == "审核点B" and st[3] == "refB"
 
 
-def test_legacy_pending_review_without_snapshot_stays_idempotent():
-    """存量在位行无内容快照 → 无法证明变更，保持 #725 幂等语义。"""
+def test_legacy_pending_review_without_snapshot_refreshes():
+    """Issue #6361（reland #4828）：存量在位行无快照时，新内容照样落库并返回 changed=True。"""
     _seed(status="pending_review", stage="pending_review", owner_agent="qa")
-    assert ic._set_issue_pending_review(RK, NUM, "任意内容", "") is False
-    assert _row()[0] == "pending_review"
+    assert ic._set_issue_pending_review(RK, NUM, "任意内容", "") is True
+    st = _row()
+    assert st[0] == "pending_review" and st[2] == "任意内容"
 
 
 # ---------- AC4/AC5：只读投影与权威源一致 ----------

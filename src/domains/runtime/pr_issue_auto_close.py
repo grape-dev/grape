@@ -183,6 +183,31 @@ def _pending_rows(repo_key: str, pr_num: int) -> list[str]:
         return []
 
 
+def _defer_close_for_downstream_sre(repo_key: str, ident: str) -> bool:
+    """合入关闭前的下游 sre 守门（Issue #6543）。
+
+    当 Issue 所在场景仍有 ``sre`` 下游节点、且该 Issue 尚未完成发布时，返回 True：
+    本次不关闭 Issue，让合并事件先把 sre 派发出来，避免「sre 未派发即关单 → 交付终态
+    抑制后续评论」的静默断链。场景无 sre 下游、已进入 sre/done 或已发布时返回 False，
+    保持原关闭行为。判定异常按「无下游」处理，不阻断既有合法关单。
+    """
+    try:
+        from src.api.session_store import get_issue_scene
+        scene_id, _ = get_issue_scene(repo_key, f"#{str(ident).lstrip('#')}")
+        if not scene_id:
+            return False
+        from src.domains.runtime.task_type_routing import scene_nodes
+        nodes = scene_nodes(scene_id, repo_key)
+        if not any(str(n.get("id") or n.get("tag") or "").strip() == "sre"
+                   and n.get("enabled", True) for n in nodes):
+            return False
+        from src.domains.runtime.issues_center import issue_pending_release
+        return issue_pending_release(repo_key, ident)
+    except Exception as e:  # noqa: BLE001 - 守门失败保持原关闭行为
+        log.warning(f"pr auto-close: downstream sre gate failed {repo_key}/#{ident}: {e}")
+        return False
+
+
 def close_pending_on_merge(repo_key: str, pr_number) -> dict:
     result = {"closed": [], "failed": [], "skipped": []}
     try:
@@ -211,6 +236,13 @@ def close_pending_on_merge(repo_key: str, pr_number) -> dict:
         if state == "closed":
             _mark(repo_key, pr_num, ident, _CLOSED, "already_closed")
             result["closed"].append(ident)
+            continue
+        if _defer_close_for_downstream_sre(repo_key, ident):
+            # 仍待 sre 发布：保留待关闭登记，等 sre 派发/发布后再由后续合入事件收口。
+            _mark(repo_key, pr_num, ident, _PENDING, "downstream_sre_pending")
+            result["skipped"].append(ident)
+            log.info(f"pr auto-close: defer close repo={repo_key} issue=#{ident} "
+                     f"reason=downstream_sre_pending")
             continue
         try:
             resp = client.close_issue(ident)

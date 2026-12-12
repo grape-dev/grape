@@ -171,6 +171,15 @@ class TestMergedRouting:
         _seed_issue(stage="qa", owner="qa", status="processing", completed_reason="")
         assert self._route("qa", "qa") == "sre"
 
+    def test_coding_stage_unreleased_routes_sre(self):
+        _seed_issue(stage="coding", owner="coding", status="processing", completed_reason="")
+        assert self._route("coding", "coding") == "sre"
+
+    def test_coding_stage_released_keeps_coding(self):
+        _seed_issue(stage="coding", owner="coding", status="processing", completed_reason="")
+        _seed_sre_completed_event()
+        assert self._route("coding", "coding") == "coding"
+
 
 def _run(monkeypatch):
     import src.domains.runtime.pipeline.event_pipeline as ep
@@ -222,6 +231,23 @@ class TestMergedAfterAutoclose:
         _run(monkeypatch)
         assert _sre_events(), "qa 阶段合入仍应派发 sre（回归）"
         assert _stage() == "sre"
+
+    def test_merged_at_coding_dispatches_sre(self, monkeypatch):
+        _seed_sre_scene()
+        _seed_issue(stage="coding", owner="coding", status="processing", completed_reason="")
+        _run(monkeypatch)
+        assert _sre_events(), "coding 阶段合入且未发布应派发 sre"
+        assert _stage() == "sre", f"阶段应推进到 sre，实际 {_stage()}"
+
+    def test_merged_at_coding_released_does_not_redispatch(self, monkeypatch):
+        _seed_sre_scene()
+        _seed_issue(stage="coding", owner="coding", status="processing", completed_reason="")
+        _seed_sre_completed_event()
+        before = len(_sre_events())
+        _run(monkeypatch)
+        after = len(_sre_events())
+        assert after == before, "已完成发布的 coding 阶段不得重复派发 sre"
+        assert _stage() == "coding", "已发布时不应改写阶段"
 
 
 class TestA2AGate:
