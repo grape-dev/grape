@@ -11,6 +11,7 @@ from src.kernel.ports import vcs_cards as _vcs_cards
 from src.kernel.ports import plugins as _plugins
 from src.kernel.ports import repos as _repos
 from src.kernel import business_api_probe_metrics as _probe_metrics
+from src.kernel.log_dedupe import WindowDeduper  # Issue #6672：guard 日志窗口采样
 
 # 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
 _DEPLOY_ROOT = os.path.dirname(os.path.dirname(DB_PATH))
@@ -2380,13 +2381,53 @@ def _http_json_status(url: str, timeout: float) -> tuple[int, dict | None]:
     return status, payload
 
 
-def _probe_health(base_url: str, timeout: float) -> bool:
-    """`/api/health` 探测：业务 API 返回 server=ok；runtime 网关无此端点即 404。"""
-    payload = _http_get_json(base_url.rstrip("/") + "/api/health", timeout)
-    return isinstance(payload, dict) and payload.get("server") == "ok"
+class _StageOutcome:
+    """单阶段探测结论：ok + 失败归因（Issue #6672）。
+
+    ``__bool__`` 映射 ok，保持既有 bool 断言/patch 口径；``attribution``
+    区分 403 规则拒绝（``denied``）与前端接管（``frontend_takeover``）。
+    """
+
+    __slots__ = ("ok", "attribution")
+
+    def __init__(self, ok: bool, attribution: str = ""):
+        self.ok = bool(ok)
+        self.attribution = attribution or ""
+
+    def __bool__(self) -> bool:
+        return self.ok
 
 
-def _probe_business_issues(base_url: str, timeout: float) -> bool:
+def _classify_stage_rejection(status: int, payload) -> str:
+    """把非 ok 的阶段响应归类：denied（403 规则拒绝）/ frontend_takeover / 空串。
+
+    Issue #6672：边缘 403 `access forbidden by rule` 的响应体是 HTML 规则页，
+    与 #3766 的 admin 前端 301→404 是两种故障、两种修法（放行规则 vs 改基址），
+    必须在探测明细里可区分。
+    """
+    if status == 403:
+        return "denied"
+    if status in (301, 302, 307, 308, 404, 405) or status >= 500:
+        return "frontend_takeover"
+    if status and not isinstance(payload, dict):
+        return "frontend_takeover"
+    return ""
+
+
+def _probe_health(base_url: str, timeout: float) -> _StageOutcome:
+    """`/api/health` 探测：业务 API 返回 server=ok；runtime 网关无此端点即 404。
+
+    Issue #6672：改用 `_http_json_status`，非 200 的状态码保留下来做归因
+    （403 规则拒绝页此前在 `_http_get_json` 里被折叠成 None，不可归因）。
+    """
+    status, payload = _http_json_status(
+        base_url.rstrip("/") + "/api/health", timeout)
+    if isinstance(payload, dict) and payload.get("server") == "ok":
+        return _StageOutcome(True)
+    return _StageOutcome(False, _classify_stage_rejection(status, payload))
+
+
+def _probe_business_issues(base_url: str, timeout: float) -> _StageOutcome:
     """`/api/issues/mine` 探测：直接验证 Skill 实际调用的业务端点族（Issue #3766）。
 
     探测端点必须是业务 router 真实注册的路由：`/api/issues` 裸路径未注册（业务
@@ -2398,25 +2439,28 @@ def _probe_business_issues(base_url: str, timeout: float) -> bool:
     - 2xx + JSON → 业务 API 可达；
     - 401/403 + JSON 鉴权/错误结构（`auth_code`/`error_code`/`detail`）→ 端点存在，
       仅缺 token，属业务 API；
-    - 301/302/307/308/404/405、5xx 或 HTML → 视为被网关/前端接管（典型 admin
+    - 403 + 非 JSON（HTML 规则页）→ `denied`（Issue #6672：边缘规则拒绝）；
+    - 301/302/307/308/404/405、5xx 或 HTML → `frontend_takeover`（典型 admin
       前端 301→404），不是业务 API。
     """
     status, payload = _http_json_status(
         base_url.rstrip("/") + _BUSINESS_ISSUES_PROBE_PATH, timeout)
     if status == 0 or status >= 500 or status in (301, 302, 307, 308, 404, 405):
-        return False
+        return _StageOutcome(False, "frontend_takeover")
     if not isinstance(payload, dict):
-        return False
+        return _StageOutcome(False, _classify_stage_rejection(status, payload))
     if 200 <= status < 300:
-        return True
+        return _StageOutcome(True)
     if status in (401, 403):
         detail = payload.get("detail")
         if isinstance(detail, dict) and ("auth_code" in detail or "error_code" in detail):
-            return True
+            return _StageOutcome(True)
         if isinstance(detail, str) and detail.strip():
-            return True
-        return any(k in payload for k in ("auth_code", "error_code", "detail"))
-    return False
+            return _StageOutcome(True)
+        if any(k in payload for k in ("auth_code", "error_code", "detail")):
+            return _StageOutcome(True)
+        return _StageOutcome(False, _classify_stage_rejection(status, payload))
+    return _StageOutcome(False, _classify_stage_rejection(status, payload))
 
 def _probe_openapi_family(base_url: str, timeout: float) -> bool:
     """`/openapi.json` 端点族探测：含业务路由前缀才视为业务 API。
@@ -2501,6 +2545,9 @@ def _probe_business_api(base_url: str) -> bool:
     端点确认（未授权 401 视为业务 API，301/404/HTML 视为前端接管）。
     Issue #6023：默认链路移除 `/openapi.json`（公网返回 403 HTML，误判不可达）；
     `/api/health` 2xx 即短路判可达，整体预算默认 3s 以覆盖慢 TLS/网关往返。
+    Issue #6672：失败归因写入 stage 明细与候选级 detail（403 → `denied`、
+    404/3xx/HTML → `frontend_takeover`），`_resolve_business_base` 据此决定
+    回退与 degraded。
     结果按基址进程内缓存（TTL 默认 60s），同一任务/多次派发不重复探测；
     每次真实失败累计连续失败次数，驱动日志分级。
     """
@@ -2520,20 +2567,25 @@ def _probe_business_api(base_url: str) -> bool:
         remaining = deadline - time.monotonic()
         if remaining < 0.05:
             stages.append({"stage": stage_name, "ok": False, "skipped": True,
-                           "elapsed_ms": 0.0, "error_type": "budget_exhausted"})
+                           "elapsed_ms": 0.0, "error_type": "budget_exhausted",
+                           "attribution": ""})
             continue
         started = time.monotonic()
         try:
-            ok = bool(stage_fn(base, remaining))
+            result = stage_fn(base, remaining)
+            ok = bool(result)
+            attribution = getattr(result, "attribution", "")
             error_type = "" if ok else _classify_probe_error(
                 time.monotonic() - started, remaining)
         except Exception as exc:  # noqa: BLE001 - 单阶段异常降级为不可达
             ok = False
+            attribution = ""
             error_type = type(exc).__name__
         stages.append({
             "stage": stage_name, "ok": ok, "skipped": False,
             "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
             "error_type": error_type,
+            "attribution": attribution,
         })
         if ok:
             break
@@ -2542,6 +2594,18 @@ def _probe_business_api(base_url: str) -> bool:
         "stages": stages,
         "elapsed_ms": round((time.monotonic() - now) * 1000, 1),
     }
+    # 候选级归因（仅在整体失败时落 detail，供 _resolve_business_base 的回退去重
+    # 与日志归因消费）：denied 优先于 frontend_takeover（Issue #6672 的区分信号）。
+    attribution = ""
+    for stage in stages:
+        stage_attr = stage.get("attribution") or ""
+        if stage_attr == "denied":
+            attribution = "denied"
+            break
+        if stage_attr:
+            attribution = stage_attr
+    if attribution and not ok:
+        detail["attribution"] = attribution
     _remember_probe_result(base, ok, detail)
     with _business_probe_lock:
         if ok:
@@ -2551,22 +2615,20 @@ def _probe_business_api(base_url: str) -> bool:
     return ok
 
 def _should_log_probe_failure(base: str, trace_key: object) -> bool:
-    """同一 trace + 同一基址在 TTL 内只输出一次失败日志（Issue #6023 去重）。"""
-    now = time.monotonic()
-    ttl = _business_probe_ttl()
-    key = (trace_key, base)
-    with _business_probe_lock:
-        last = _business_probe_fail_log_cache.get(key)
-        if last is not None and now - last < ttl:
-            return False
-        _business_probe_fail_log_cache[key] = now
-        stale = [k for k, ts in _business_probe_fail_log_cache.items() if now - ts >= ttl]
-        for k in stale:
-            _business_probe_fail_log_cache.pop(k, None)
-    return True
+    """guard 失败日志按基址 60s 固定窗口采样（Issue #6672）。
+
+    复用 ``log_dedupe.WindowDeduper``：键只有基址（不含 trace_key/runtime），
+    多 runtime 对同一坏基址的重复告警在同一窗口内折叠，跨 runtime 的
+    ERROR 刷屏被压成每基址每窗口至多一条。窗口滚动由 deduper 自带语义保证。
+    """
+    return _guard_log_deduper.note(f"guard-failed:{base}").emit_full
 
 def _format_probe_stages(detail: dict) -> str:
-    """把单候选探测明细压成 `stage=result(elapsed,error)` 串，供结构化日志。"""
+    """把单候选探测明细压成 `stage=result(elapsed)` 串，供结构化日志。
+
+    归因存在时以归因替代泛化 result（如 `health=denied(12ms)`），让日志
+    直接可读出 403 规则拒绝 vs 前端接管（Issue #6672）。
+    """
     stages = detail.get("stages") or []
     if not stages:
         return "stage_detail=unavailable"
@@ -2575,15 +2637,17 @@ def _format_probe_stages(detail: dict) -> str:
         result = "ok" if stage.get("ok") else (stage.get("error_type") or "fail")
         if stage.get("skipped"):
             result = f"skipped:{stage.get('error_type') or 'budget_exhausted'}"
+        if stage.get("attribution"):
+            result = stage["attribution"]
         parts.append(f"{stage.get('stage')}={result}({stage.get('elapsed_ms', 0)}ms)")
     return "stages=[" + ", ".join(parts) + f"], total={detail.get('elapsed_ms', '?')}ms"
 
 def _clear_business_probe_cache() -> None:
     """清空探测缓存与失败计数/去重状态（测试与配置热更新场景用）。"""
+    _guard_log_deduper.reset()
     with _business_probe_lock:
         _business_probe_cache.clear()
         _business_probe_fail_streak.clear()
-        _business_probe_fail_log_cache.clear()
 
 def startup_sample_business_probe(runtime_id: int = 0) -> int:
     """启动期对业务 API 候选链采样一次，可达结果按长 TTL 缓存供任务期复用。
@@ -2775,6 +2839,7 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
             return chosen, chosen_source
         failed: list[tuple[str, str, dict]] = []
         max_streak = 0
+        denied: set[str] = set()
         for idx, (url, source) in enumerate(candidates):
             ok = _probe_business_api(url)
             _probe_metrics.observe_probe(
@@ -2784,13 +2849,18 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
                 for _u, _s in candidates[idx + 1:]:
                     _probe_metrics.observe_probe(_probe_metrics.OUTCOME_SKIPPED, _s)
                 return url, source
-            failed.append((url, source, _probe_detail(url)))
+            detail = _probe_detail(url)
+            failed.append((url, source, detail))
+            if detail.get("attribution") == "denied":
+                denied.add(url)
             max_streak = max(max_streak, _probe_fail_streak(url))
-        # 没有任何候选通过探测：优先保留显式配置/server_base_url（运维声明的意图）。
+        # 回退目标不得是被拒候选（Issue #6672）：403 规则拒绝是确定性不可用，
+        # 回选它等于把注入继续指向已知被拒的基址——no-op 回退掩盖故障。
+        eligible = [(url, source) for url, source in candidates if url not in denied]
         preferred = next(
-            ((url, source) for url, source in candidates
+            ((url, source) for url, source in eligible
              if source in ("explicit_config", "server_base_url")),
-            candidates[0] if candidates else ("", ""),
+            eligible[0] if eligible else ("", ""),
         )
         if preferred[0]:
             stage_detail = " | ".join(
@@ -2800,12 +2870,13 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
             message = (
                 "prompt_builder: business API injection guard failed — no reachable "
                 "business API candidate (checked: "
-                + ", ".join(f"{_redact_url(u)}({s})" for u, s, _ in failed)
+                + ", ".join(f"{_redact_url(u)}({s}{', ' + d['attribution'] if d.get('attribution') else ''})"
+                            for u, s, d in failed)
                 + f"; {stage_detail}; fail_streak={max_streak}/"
                 f"{_business_probe_fail_threshold()}). "
                 f"Falling back to {_redact_url(preferred[0])} ({preferred[1]}). "
                 "Fix task_business_api_url / gateway routing so /api/issues/mine no longer "
-                "returns 301→404 (Issue #3766)."
+                "returns 301→404 (Issue #3766) or 403 access forbidden by rule (Issue #6672)."
             )
             if mode == "strict":
                 _probe_metrics.observe_fallback(_probe_metrics.REASON_STRICT_BLOCKED)
@@ -2818,6 +2889,28 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
                 _log_safe(level, message)
             _probe_metrics.observe_fallback(_probe_metrics.REASON_UNREACHABLE_FALLBACK)
             return preferred[0], "unreachable_fallback"
+        # 全部候选被 403 规则拒绝：不再回退到被拒基址（那是 no-op），
+        # 返回 degraded 标记、不注入基址，让故障显式暴露（Issue #6672）。
+        if candidates:
+            message = (
+                "prompt_builder: business API injection guard failed — every business API "
+                "candidate denied by rule (checked: "
+                + ", ".join(f"{_redact_url(u)}({s}{', ' + d['attribution'] if d.get('attribution') else ''})"
+                            for u, s, d in failed)
+                + f"; fail_streak={max_streak}/{_business_probe_fail_threshold()}). "
+                "Returning degraded marker without injecting a denied base. "
+                "Fix gateway access rules so the worker egress is allowed on "
+                "/api/health and /api/issues/mine (Issue #6672)."
+            )
+            if mode == "strict":
+                _probe_metrics.observe_fallback(_probe_metrics.REASON_STRICT_BLOCKED)
+                raise BusinessApiGuardError(message)
+            level = ("error" if max_streak >= _business_probe_fail_threshold()
+                     else "warning")
+            if _should_log_probe_failure(candidates[0][0], runtime_id):
+                _log_safe(level, message)
+            _probe_metrics.observe_fallback(_probe_metrics.REASON_DENIED_DEGRADED)
+            return "", "degraded"
         # 无任何候选（极端配置缺失）：远程 runtime 不得注入本机回环。
         if local is False:
             _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
@@ -3056,7 +3149,8 @@ _business_probe_cache: dict = {}        # base -> (ts, ok, detail, ttl)
 
 _business_probe_fail_streak: dict = {}  # base -> 连续真实探测失败次数
 
-_business_probe_fail_log_cache: dict = {}  # (trace_key, base) -> 最近失败日志时间
+# Issue #6672：guard 失败日志按基址 60s 固定窗口采样（复用 log_dedupe.WindowDeduper）。
+_guard_log_deduper = WindowDeduper(window_seconds=60.0)
 
 _business_probe_lock = threading.Lock()
 

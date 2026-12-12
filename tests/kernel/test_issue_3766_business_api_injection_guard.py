@@ -23,16 +23,16 @@ class TestBusinessIssuesProbe:
         from src import prompt_builder
         with patch.object(prompt_builder, "_http_json_status",
                           return_value=(401, {"detail": {"auth_code": "MISSING_TOKEN"}})):
-            assert prompt_builder._probe_business_issues(BIZ, 0.2) is True
+            assert prompt_builder._probe_business_issues(BIZ, 0.2)
         with patch.object(prompt_builder, "_http_json_status",
                           return_value=(403, {"error_code": "FORBIDDEN"})):
-            assert prompt_builder._probe_business_issues(BIZ, 0.2) is True
+            assert prompt_builder._probe_business_issues(BIZ, 0.2)
 
     def test_accepts_2xx_json(self):
         from src import prompt_builder
         with patch.object(prompt_builder, "_http_json_status",
                           return_value=(200, {"data": []})):
-            assert prompt_builder._probe_business_issues(BIZ, 0.2) is True
+            assert prompt_builder._probe_business_issues(BIZ, 0.2)
 
     def test_rejects_admin_frontend_redirect_and_404(self):
         from src import prompt_builder
@@ -40,7 +40,7 @@ class TestBusinessIssuesProbe:
                                 (405, None), (500, None), (200, None)):
             with patch.object(prompt_builder, "_http_json_status",
                               return_value=(status, payload)):
-                assert prompt_builder._probe_business_issues(ADMIN_FRONT, 0.2) is False, status
+                assert not prompt_builder._probe_business_issues(ADMIN_FRONT, 0.2), status
 
     def test_probe_business_api_uses_issues_as_last_resort(self):
         from src import prompt_builder
@@ -60,7 +60,7 @@ class TestBusinessIssuesProbe:
         from src import prompt_builder
         with patch.object(prompt_builder, "_http_json_status",
                           return_value=(401, {"detail": "missing token"})) as status:
-            assert prompt_builder._probe_business_issues(BIZ, 0.2) is True
+            assert prompt_builder._probe_business_issues(BIZ, 0.2)
         assert status.call_args.args[0] == BIZ + "/api/issues/mine"
 
     def test_probe_path_is_registered_by_business_router(self):

@@ -278,12 +278,12 @@ class TestBusinessApiProbe:
 
     def test_health_payload_requires_business_marker(self):
         from src import prompt_builder
-        with patch.object(prompt_builder, "_http_get_json",
-                          return_value={"detail": "Not Found"}):
-            assert prompt_builder._probe_health("http://127.0.0.1:8083", 0.2) is False
-        with patch.object(prompt_builder, "_http_get_json",
-                          return_value={"server": "ok"}):
-            assert prompt_builder._probe_health("http://127.0.0.1:8081", 0.2) is True
+        with patch.object(prompt_builder, "_http_json_status",
+                          return_value=(404, {"detail": "Not Found"})):
+            assert not prompt_builder._probe_health("http://127.0.0.1:8083", 0.2)
+        with patch.object(prompt_builder, "_http_json_status",
+                          return_value=(200, {"server": "ok"})):
+            assert prompt_builder._probe_health("http://127.0.0.1:8081", 0.2)
 
     def test_openapi_family_detects_issues_and_git_repo(self):
         from src import prompt_builder

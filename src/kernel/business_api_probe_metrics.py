@@ -13,6 +13,7 @@
         reason = no_candidate          候选链为空（配置缺失）
         reason = strict_blocked         strict 模式无可用候选，阻断注入
         reason = exception_fallback     求值异常，走本机端口兜底
+        reason = denied_degraded        全部候选被 403 规则拒绝，不注入基址（#6672）
 
 标签基数有界：`outcome` / `source` / `reason` 均取自固定枚举，`source` 的运行时值
 来自 `_business_candidate_chain` / `_select_local_business_base`，越界值折叠为 `unknown`。
@@ -44,9 +45,10 @@ REASON_UNREACHABLE_FALLBACK = "unreachable_fallback"
 REASON_NO_CANDIDATE = "no_candidate"
 REASON_STRICT_BLOCKED = "strict_blocked"
 REASON_EXCEPTION_FALLBACK = "exception_fallback"
+REASON_DENIED_DEGRADED = "denied_degraded"
 _REASONS = frozenset({
     REASON_UNREACHABLE_FALLBACK, REASON_NO_CANDIDATE,
-    REASON_STRICT_BLOCKED, REASON_EXCEPTION_FALLBACK,
+    REASON_STRICT_BLOCKED, REASON_EXCEPTION_FALLBACK, REASON_DENIED_DEGRADED,
 })
 
 # source 枚举（与 `_business_candidate_chain` / `_select_local_business_base` 来源标签
