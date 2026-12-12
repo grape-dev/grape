@@ -1,0 +1,24 @@
+# 必载 alertname 清单（Issue #6686）——「缺了必须立刻知道」的名字集合。
+#
+# 消费方：`bash deploy/grafana/import-dashboards.sh --check`。脚本取
+# Prometheus /api/v1/rules（已加载的告警规则 alertname）与 Grafana
+# /api/v1/provisioning/alert-rules（规则 title）两侧的并集，与本清单求差：
+# 缺失逐条打印并以非 0 退出；任一 API 不可达同样非 0（fail-closed，
+# 无法证明完整不得算通过）。
+#
+# 维护口径：
+#   · 只登记「缺失即必须报警」的名字，不要把 deploy/alerts.yml 全量塞进来
+#     —— 生产有意只加载一部分时，全量清单会常报、变成告警疲劳。
+#   · Prometheus 侧名字必须与 alerts.yml 的 `alert:` 完全一致；
+#     Grafana 侧名字必须与 provisioning 规则 title 完全一致（Grafana 的
+#     alertname 即 title，两边拼错一个字母自检就永远红）。
+#   · 每个 Prometheus 侧名字背后是一条「生产必须通过 rule_files 加载
+#     alerts.yml」的要求，见 deploy/README.md「生产启用 alerts.yml」。
+#   · 退出条件：GrapeWorkerTmpUsageHigh 是 provisioning 兜底（alerts.yml
+#     在生产未走 rule_files 时的过渡位），alerts.yml 进入生产加载路径后，
+#     连同 alerts-grape-sre.json 里的兜底规则一起删除。
+GrapeWorkerTmpUsageWarning
+GrapeWorkerTmpUsageCritical
+GrapeWorkerOOMKilled
+GrapeWorkerTmpUsageHigh
+GrapeAlertRuleSetIncomplete

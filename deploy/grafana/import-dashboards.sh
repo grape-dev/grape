@@ -10,7 +10,10 @@
 #   bash deploy/grafana/import-dashboards.sh                      # 默认 127.0.0.1:3000, admin:admin
 #   GRAFANA_URL=http://<sibling-host>:3000 GRAFANA_AUTH=admin:pw \
 #     bash deploy/grafana/import-dashboards.sh
-#   GRAFANA_URL=... bash deploy/grafana/import-dashboards.sh --check   # 只查差异不写
+#   GRAFANA_URL=... bash deploy/grafana/import-dashboards.sh --check   # 只查差异不写；
+#     并做必载 alertname 自检：Prometheus /api/v1/rules ∪ Grafana provisioning 的
+#     alertname 并集与 alerts/expected-alertnames.txt 求差，缺失非 0 退出（fail-closed）。
+#     Prometheus 地址用 PROM_URL 覆盖（默认 127.0.0.1:9090）。
 #
 # 设计取舍：
 #   · 数据源按 uid 固定（prometheus / loki / tempo / pyroscope / grape-mysql），
@@ -23,6 +26,7 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 DASH_DIR="$REPO/deploy/grafana/dashboards"
 GRAFANA_URL="${GRAFANA_URL:-http://127.0.0.1:3000}"
 GRAFANA_AUTH="${GRAFANA_AUTH:-admin:admin}"
+PROM_URL="${PROM_URL:-http://127.0.0.1:9090}"
 CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
 _failed=0
@@ -212,6 +216,69 @@ PY
   [ "$rc" -ne 0 ] && _failed=$((_failed + 1))
 }
 
+# 5) 必载 alertname 清单自检（--check 时执行，fail-closed）：
+#    Prometheus /api/v1/rules ∪ Grafana provisioning alert-rules 的 alertname 并集
+#    与 alerts/expected-alertnames.txt 求差，缺失逐条打印、非 0 退出；
+#    任一 API 不可达 = 无法证明清单完整，同样按失败处理。
+_manifest_check() {
+  local manifest="$REPO/deploy/grafana/alerts/expected-alertnames.txt"
+  [ -f "$manifest" ] || { echo "  清单自检 SKIP: $manifest 不存在"; return 0; }
+  python3 - "$manifest" "$GRAFANA_URL" "$GRAFANA_AUTH" "$PROM_URL" <<'PYCHECK'
+import base64, json, sys, urllib.request, urllib.error
+
+manifest, gurl, gauth, purl = sys.argv[1:5]
+hdrs = {"Authorization": "Basic " + base64.b64encode(gauth.encode()).decode()}
+
+
+def die(msg):
+    print(f"  清单自检 FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def fetch(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read() or b"{}")
+
+
+expected = []
+for line in open(manifest, encoding="utf-8"):
+    name = line.strip()
+    if name and not name.startswith("#"):
+        expected.append(name)
+
+have = set()
+try:
+    rules = fetch(purl + "/api/v1/rules")
+    for g in rules.get("data", {}).get("groups", []):
+        for r in g.get("rules", []):
+            if r.get("type") == "alert" and r.get("name"):
+                have.add(r["name"])
+except Exception as e:
+    die(f"Prometheus {purl}/api/v1/rules 不可达（{e}）——无法证明清单完整")
+try:
+    grafana_rules = fetch(gurl + "/api/v1/provisioning/alert-rules", hdrs)
+    if not isinstance(grafana_rules, list):
+        die("Grafana /api/v1/provisioning/alert-rules 返回非数组")
+    for r in grafana_rules:
+        if r.get("title"):
+            have.add(r["title"])
+except Exception as e:
+    die(f"Grafana {gurl} provisioning alert-rules 不可达（{e}）——无法证明清单完整")
+
+missing = [n for n in expected if n not in have]
+if missing:
+    print(f"  清单自检 FAIL: {len(missing)}/{len(expected)} 个必载 alertname 两侧均未见：")
+    for n in missing:
+        print(f"  清单 {n}: 缺失（Prometheus /api/v1/rules 与 Grafana provisioning 均未见）")
+    sys.exit(1)
+print(f"  清单自检 OK: 必载 {len(expected)} 个 alertname 两侧并集全部可见")
+PYCHECK
+  local rc=$?
+  [ "$rc" -ne 0 ] && _failed=$((_failed + 1))
+  return 0
+}
+
 if [ -d "$REPO/deploy/grafana/alerts" ]; then
   GRAFANA_FOLDER="${GRAFANA_FOLDER:-Grape}"
   _fuid="$(_ensure_folder "$GRAFANA_FOLDER")"
@@ -223,6 +290,10 @@ if [ -d "$REPO/deploy/grafana/alerts" ]; then
     [ -f "$f" ] || continue
     _sync_alerts "$f" "${_fuid:-}"
   done
+fi
+
+if [ "$CHECK_ONLY" = "1" ]; then
+  _manifest_check
 fi
 
 if [ "$_failed" -ne 0 ]; then
