@@ -100,7 +100,7 @@ def verify_user_attribution_pending_thin() -> None:
 
 
 MIGRATION = {
-    "version": "202612100002",
+    "version": "202612120001",
     "name": "user-attribution-pending-ledger",
     "kind": "safe",
     "fn": ensure_user_attribution_pending_thin,
