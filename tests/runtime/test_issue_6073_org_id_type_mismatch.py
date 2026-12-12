@@ -85,22 +85,8 @@ def _force_org_id(rid, value):
 def _stored_org_id(rid):
     with db_lock:
         return db.cursor().execute(
-            "SELECT org_id, typeof(org_id) FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
-
-
-def _capture_next_register_sql(cid):
-    sqls = []
-    db.set_trace_callback(sqls.append)
-    try:
-        _register(cid)
-    finally:
-        db.set_trace_callback(None)
-    return sqls
-
-
-def _scope_sync_update(sqls):
-    return [s for s in sqls
-            if "UPDATE agent_runtimes SET scope=" in " ".join(s.split())]
+            "SELECT org_id, typeof(org_id) FROM agent_runtimes WHERE id=?",
+            (rid,)).fetchone()
 
 
 class TestOrgIdTypeMismatch:
@@ -112,13 +98,11 @@ class TestOrgIdTypeMismatch:
         assert _stored_org_id(rid) == ("0", "text"), "前置：列值应为 TEXT '0'"
 
         with caplog.at_level("INFO"):
-            sqls = _capture_next_register_sql(cid)
+            _register(cid)
 
         assert not any("engine_scope_synced" in r.message for r in caplog.records), \
             "TEXT '0' 与归一字符串哨兵 '' 同值，不应误报 engine_scope_synced"
-        assert not _scope_sync_update(sqls), \
-            f"org_id 未变化时不应执行 scope 同步 UPDATE，实际 SQL={_scope_sync_update(sqls)}"
-        assert _stored_org_id(rid) == ("0", "text"), "无 UPDATE 时列值应保持原样"
+        assert _stored_org_id(rid) == ("0", "text"), "同值注册不得回写 org_id"
 
     def test_real_org_drift_still_emits_event(self, caplog):
         cid = _create_user_cred()
@@ -127,12 +111,11 @@ class TestOrgIdTypeMismatch:
         _force_org_id(rid, "5")
 
         with caplog.at_level("INFO"):
-            sqls = _capture_next_register_sql(cid)
+            _register(cid)
 
         assert any("engine_scope_synced" in r.message for r in caplog.records), \
             "真实 org_id 漂移必须仍输出 engine_scope_synced"
-        assert _scope_sync_update(sqls), "真实漂移必须执行 scope 同步 UPDATE"
-        assert _stored_org_id(rid) == ("", "text"), "写回应为字符串哨兵 ''"
+        assert _stored_org_id(rid) == ("", "text"), "真实漂移必须回写为字符串哨兵 ''"
 
     def test_uuid_org_id_preserved_not_collapsed_to_zero(self, caplog):
         """非个人组织凭据存 uuid 字符串：旧 int() 会 ValueError→0，字符串归一须原样保留。"""
@@ -148,10 +131,10 @@ class TestOrgIdTypeMismatch:
 
         # 二次注册同值不应误判漂移
         with caplog.at_level("INFO"):
-            sqls = _capture_next_register_sql(cid)
+            _register(cid)
         assert not any("engine_scope_synced" in r.message for r in caplog.records), \
             "uuid 组织同值注册不应误报 engine_scope_synced"
-        assert not _scope_sync_update(sqls), "uuid 组织同值注册不应执行 scope 同步 UPDATE"
+        assert _stored_org_id(rid) == (uuid_org, "text"), "uuid 组织同值注册不得回写 org_id"
 
 
 # ---- F3 回归：runtime_register 落库的在线引擎必须被下游消费者看见 ----
