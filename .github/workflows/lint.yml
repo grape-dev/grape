@@ -1925,3 +1925,10 @@ jobs:
         # 用例同时锁「解析到别的账号仍拒绝」与「owner_name 解析不到仍 fail-closed」。
         run: |
           python -m pytest -q tests/runtime/test_issue_6828_engine_scope_uid_type.py
+
+      - name: "Binding health edge-trigger suppression regression (issue #6683)"
+        # QA 复审 REQ-D15：本单新增的边沿触发/24h 静默/淘汰重建继承基线/恢复边沿/
+        # 跨副本轮换继承共享抑制状态用例此前只本地跑过。本 workflow 是显式文件清单、
+        # 无目录兜底，未登记即 CI 零命中。与 PR 描述「测试」段同一命令，可直接复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5512_binding_health.py

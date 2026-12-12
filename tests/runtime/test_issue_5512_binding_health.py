@@ -417,6 +417,8 @@ _UNBOUND_STATE = {
 
 def _reset_bh_state(monkeypatch):
     from src.domains.runtime.engine import binding_health as bh
+    from src.domains.runtime import public as rt
+    rt.set_meta_values_any([(bh._SHARED_STATE_META_KEY, "")])
     monkeypatch.setattr(bh, "_sweep_state", {}, raising=False)
     monkeypatch.setattr(bh, "_sweep_evicted", {}, raising=False)
     monkeypatch.setattr(bh, "_sweep_last_at", 0.0, raising=False)
@@ -474,8 +476,34 @@ def test_recovered_edge_and_reentry(monkeypatch):
     assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
 
 
+def test_sweep_recovered_edge_when_key_stays_in_rows(monkeypatch, caplog):
+    """节点恢复绑定后仍留在 rows：巡检必须识别为恢复并输出 `-`，不能因 seen 漏判。"""
+    import logging
+    import src.domains.mgmt.public as mp
+    bh = _reset_bh_state(monkeypatch)
+    nodes = json.dumps([{"id": "qa", "tag": "qa", "enabled": True,
+                         "engine_runtime_uids": ["u1"]}])
+    monkeypatch.setattr(mp, "list_active_scene_bindings",
+                        lambda: [(1, "gitcode:x/5512", SCENE, nodes)], raising=True)
+    status = {"v": bh.UNBOUND}
+    monkeypatch.setattr(bh, "scene_binding_state",
+                        lambda *a, **kw: dict(_UNBOUND_STATE, status=status["v"]),
+                        raising=True)
+    caplog.set_level(logging.WARNING, logger="devops-bot")
+
+    first = bh.sweep_scene_binding_health(force=True)
+    assert first["unbound"] == 1 and first["alerts"] == 1
+    status["v"] = bh.BOUND
+    second = bh.sweep_scene_binding_health(force=True)
+    assert second["unbound"] == 0 and second["recovered"] == 1, (
+        "仍留在 rows 但已恢复的键必须输出恢复边沿")
+    rec = [r.getMessage() for r in caplog.records
+           if r.levelno == logging.WARNING and "recovered -" in r.getMessage()]
+    assert len(rec) == 1, f"恢复边沿应恰好 1 行，实际 {len(rec)}"
+
+
 def test_evicted_key_stays_silent_within_silence(monkeypatch):
-    """容量淘汰后重建的键沿用影子 last_emit 续算静默，不按首见重发。"""
+    """容量淘汰后重建的键沿用影子 last_emit 续算静默，连续两轮均不重发。"""
     bh = _reset_bh_state(monkeypatch)
     clock = _FakeClock(1_000_000.0)
     monkeypatch.setattr(bh, "time", clock, raising=False)
@@ -485,14 +513,21 @@ def test_evicted_key_stays_silent_within_silence(monkeypatch):
     assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
     t0 = clock.now
     # 以更“新”的 last_emit 填满容量，使目标键成为最旧而被淘汰
-    clock.now = t0 + 100
-    for i in range(64):
-        bh._sweep_state[(f"repo-{i}", f"scene-{i}", "qa")] = {
+    from src.domains.runtime import public as rt
+    seeded = {("gitcode:x/5512", SCENE, "qa"): {
+        "phase": "unbound", "first_seen": t0, "last_emit": t0,
+        "count": 1, "suppressed": 0}}
+    for i in range(40):
+        seeded[(f"repo-{i}", f"scene-{i}", "qa")] = {
             "phase": "unbound", "first_seen": t0 + 100, "last_emit": t0 + 100,
             "count": 1, "suppressed": 0}
+    rt.set_meta_values_any([(bh._SHARED_STATE_META_KEY, json.dumps(bh._encode_state(seeded, {})))])
     clock.now = t0 + 120
     res = bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)
     assert res["emitted"] is False, "淘汰重建仍处于静默期内，不得按首见重发"
+    clock.now = t0 + 240
+    res = bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)
+    assert res["emitted"] is False, "淘汰重建后的下一轮也不得因影子被判 stale 而重发"
 
 
 def test_cross_replica_single_emit_4x6_rounds(monkeypatch, caplog):
@@ -540,3 +575,46 @@ def test_cross_replica_single_emit_4x6_rounds(monkeypatch, caplog):
     assert len(summary) == 6, f"每轮恰好 1 行汇总（仅持锁副本），实际 {len(summary)}"
     assert any("stable=1" in m and "suppressed=1" in m for m in summary), (
         "稳态轮次汇总行必须可观察到 suppressed>0")
+
+
+def test_suppression_survives_replica_rotation(monkeypatch):
+    """持锁副本轮换/重启：新副本读回 meta 里的 last_emit，不得按「首见」重发。"""
+    bh = _reset_bh_state(monkeypatch)
+    clock = _FakeClock(1_000_000.0)
+    monkeypatch.setattr(bh, "time", clock, raising=False)
+    st = dict(_UNBOUND_STATE)
+
+    assert bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)["emitted"]
+    # 模拟新副本进程：清空进程内状态，共享存储保留
+    monkeypatch.setattr(bh, "_sweep_state", {}, raising=False)
+    monkeypatch.setattr(bh, "_sweep_evicted", {}, raising=False)
+    clock.now += 60
+    res = bh.alert_binding_unbound("gitcode:x/5512", SCENE, "qa", st)
+    assert res["emitted"] is False, "新持有者必须继承共享存储中的 24h 静默基线"
+
+
+def test_replica_lock_legacy_and_own_modes(monkeypatch):
+    """legacy 恒放行；own 模式下被他人持有时 acquire=False（跨副本互斥生效前提）。"""
+    from src.domains.runtime.engine import cleanup
+
+    monkeypatch.setattr(cleanup, "_use_own_sweeper_conn", lambda: False, raising=True)
+    assert cleanup.replica_lock("k").acquire() is True
+
+    class _Cur:
+        def execute(self, *a, **kw):
+            return self
+
+        def fetchone(self):
+            return (0,)
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cleanup, "_use_own_sweeper_conn", lambda: True, raising=True)
+    monkeypatch.setattr(cleanup.db_registry, "new_connection",
+                        lambda *a, **kw: _Conn(), raising=True)
+    assert cleanup.replica_lock("k").acquire() is False

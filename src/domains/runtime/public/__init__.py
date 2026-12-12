@@ -5962,6 +5962,35 @@ def merge_meta_json_any(key: str, patch: dict, base: dict | None = None,
     return merged
 
 
+def mutate_meta_json_any(key: str, mutator) -> dict:
+    """读-改-写 meta 里的 JSON 对象（任意拓扑，**同一事务**）。
+
+    `mutator` 收到当前 JSON 对象（缺失/脏值降级为 `{}`），返回要落库的新对象。
+    与 `merge_meta_json_any` 的区别是调用方可以按业务条件修改嵌套结构，而不是
+    只做一层浅覆盖；读写在同一事务里，供跨进程状态机（如告警抑制基线）使用。
+    """
+    with _any_tx() as c:
+        c.execute(_any_sql("meta_value"), (key,))
+        row = c.fetchone()
+        raw = (row[0] or "") if row else ""
+        loaded = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except Exception as exc:  # noqa: BLE001 - 存量脏值按「无存量」处理
+                log.debug(f"meta json parse failed: {key}: {exc}")
+                parsed = None
+            if isinstance(parsed, dict):
+                loaded = parsed
+        result = mutator(loaded)
+        if not isinstance(result, dict):
+            result = {}
+        payload = json.dumps(result, ensure_ascii=False)
+        c.execute(_any_sql("meta_insert_absent"), (key, payload))
+        c.execute(_any_sql("meta_upsert_update"), (payload, key))
+    return result
+
+
 _FEATURED_SKILL_COLS = ("id", "skill_name", "display_name", "description", "agent_type",
                         "is_featured", "like_count", "category_id",
                         "cat_l1_id", "cat_l2_id", "tags", "summary")
