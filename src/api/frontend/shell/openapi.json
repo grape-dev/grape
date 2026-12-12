@@ -25465,7 +25465,7 @@
           "knowledge"
         ],
         "summary": "Create knowledge entry",
-        "description": "Creates a knowledge entry from plain text (source=manual).",
+        "description": "Creates a knowledge entry from plain text. Credentials: user JWT / grape_ API Key / internal (user_scope, source=manual, repo membership checked), or a task session (tk_) holding the knowledge:write scope (source=agent, limited to the session's bound repo; out-of-scope repo/scene returns 403 with capability=repo_scope/scene_scope, missing scope returns 403 capability=knowledge:write).",
         "operationId": "knowledge_entry_create",
         "requestBody": {
           "content": {
@@ -25508,7 +25508,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/knowledge/{knowledge_id}": {
@@ -25629,7 +25629,7 @@
           "knowledge"
         ],
         "summary": "Delete knowledge entry",
-        "description": "Deletes a source=manual knowledge entry.",
+        "description": "Deletes a source=manual knowledge entry (creator only) or a source=agent entry (repository admin).",
         "operationId": "knowledge_delete",
         "parameters": [
           {
@@ -41992,6 +41992,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "1b259832b9",
-  "x-generated-at": "2026-12-11T21:30:06.299766+00:00"
+  "x-source-commit": "c8a72555d",
+  "x-generated-at": "2026-12-12T00:09:54.838043+00:00"
 }
