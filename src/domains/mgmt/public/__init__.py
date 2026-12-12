@@ -2960,6 +2960,45 @@ _ANY_QUERIES: dict[str, str] = {
     # 停用的分类不应再把新同步的技能挂上去。列序 `(slug, id)` 与原语句一致。
     "skill_category_active_ids": (
         "SELECT slug, id FROM skill_category WHERE is_active=1"),
+    # ── 待认领归属台账（Issue #6125；grape_t_user_attribution_pending 归本域）──────
+    # 归因两跳全 miss 时 UPSERT 累计（唯一键 provider+platform_login+repo_key），
+    # 认领 / 回填按 (provider, platform_login) 前缀扫主键。时间一律库内 datetime('now')
+    # （VARCHAR 台账口径，MySQL 侧由 mysql_compat 翻译为 CAST(NOW() AS CHAR)）。
+    # 写路径全部经本域自动提交原语 —— 调用方（runtime 进程）不需要也不应该持有 db_lock。
+    "attribution_pending_upsert": (
+        "INSERT INTO grape_t_user_attribution_pending "
+        "(provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, updated_at) "
+        "VALUES (?,?,?,1,datetime('now'),datetime('now'),datetime('now')) "
+        "ON CONFLICT(provider, platform_login, repo_key) DO UPDATE SET "
+        "miss_count=miss_count+1, last_seen_at=excluded.last_seen_at, "
+        "updated_at=excluded.updated_at, "
+        "claimed_user_id='', claimed_at=''"),
+    # 待认领行：按登录名收敛，只取未认领的（新 miss UPSERT 会把 claimed_* 清空重新武装）。
+    "attribution_pending_rows_by_login": (
+        "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
+        "claimed_user_id, backfilled_count FROM grape_t_user_attribution_pending "
+        "WHERE provider=? AND platform_login=? AND claimed_user_id='' "
+        "ORDER BY repo_key LIMIT ?"),
+    # 解析成功时的一次性存在性探针（命中才做回填，避免热路径每事件都跑回填）。
+    # 只看「未认领」行：认领/回填之后探针即失效，不会每次命中都重复扫台账。
+    "attribution_pending_exists": (
+        "SELECT 1 FROM grape_t_user_attribution_pending "
+        "WHERE provider=? AND platform_login=? AND claimed_user_id='' LIMIT 1"),
+    "attribution_pending_claim": (
+        "UPDATE grape_t_user_attribution_pending "
+        "SET claimed_user_id=?, claimed_at=datetime('now'), updated_at=datetime('now') "
+        "WHERE provider=? AND platform_login=? AND claimed_user_id=''"),
+    "attribution_pending_mark_backfilled": (
+        "UPDATE grape_t_user_attribution_pending "
+        "SET backfilled_count=backfilled_count+?, claimed_user_id=?, "
+        "claimed_at=datetime('now'), updated_at=datetime('now') "
+        "WHERE provider=? AND platform_login=? AND repo_key=?"),
+    # 运维 / 用例可见面（台账行可见 = 验收项之一；provider 作值绑定，不拼 SQL）
+    "attribution_pending_list": (
+        "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
+        "claimed_user_id, claimed_at, backfilled_count "
+        "FROM grape_t_user_attribution_pending "
+        "WHERE (?='' OR provider=?) ORDER BY last_seen_at DESC, provider, platform_login LIMIT ?"),
 }
 
 #: unified_user_mapping 的平台列白名单（列名 → 具名查询）。未知列直接抛错，
@@ -4879,6 +4918,60 @@ def repo_key_exists_any(repo_key: str) -> str:
         return ""
     row = read_one_any("repo_key_row", (repo_key,))
     return str(row[0] or "") if row else ""
+
+
+# ---------- 待认领归属台账（Issue #6125）----------
+#
+# 归因两跳（身份域 → um provider 列）全 miss 时不再只留日志：台账留一行（累计 miss 次数 +
+# 首末次时间），该登录名后续解析成功时认领并回填历史 `issue` 归属。实现在
+# `src/domains/mgmt/user/attribution_pending.py`（SQL 登记在上方 `_ANY_QUERIES`，任意拓扑同一份）。
+# 三个动作对 runtime 暴露为 public 原语；调用点（issues_center）在 db_lock 之外调用。
+
+
+def upsert_attribution_pending(provider: str, platform_login: str, repo_key: str = "") -> None:
+    """记一次归属 miss（唯一键 UPSERT 累计；台账不可用时静默降级）。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        upsert_pending as _impl_upsert,
+    )
+
+    _impl_upsert(provider, platform_login, repo_key)
+
+
+def claim_pending_by_login(provider: str, platform_login: str, user_id: Any) -> int:
+    """该登录名解析成功后认领其未认领的 miss 行，返回影响行数。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        claim_by_login as _impl_claim,
+    )
+
+    return _impl_claim(provider, platform_login, user_id)
+
+
+def backfill_from_pending(user_id: Any, provider: str, platform_login: str,
+                          limit: int = 100) -> int:
+    """认领并回填该登录名的历史归属（每仓每批 ≤limit 行），返回回填的 issue 行数。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        backfill_from_pending as _impl_backfill,
+    )
+
+    return _impl_backfill(user_id, provider, platform_login, limit)
+
+
+def has_pending_attribution_any(provider: str, platform_login: str) -> bool:
+    """该登录名是否还有未认领的 miss 行（解析成功后的回填开关）。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        has_pending as _impl_has_pending,
+    )
+
+    return bool(_impl_has_pending(provider, platform_login))
+
+
+def list_attribution_pending(provider: str = "", limit: int = 100) -> list[dict]:
+    """台账可见面：按最后 miss 时间倒序列出（provider 为空 = 全量）。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        list_pending as _impl_list,
+    )
+
+    return _impl_list(provider, limit)
 
 
 def repo_registered_any(repo_key: str) -> bool:

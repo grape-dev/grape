@@ -215,6 +215,13 @@ _install_provider_empty_metrics(registry)
 from src.kernel.webhook_metrics import install as _install_webhook_metrics
 
 _install_webhook_metrics(registry)
+# Issue #6125：需求归属解析指标（grape_user_attribution_total{outcome,provider,repo}）——
+# 「归因两跳全 miss → user_id 永久落 0」此前只有一行进程 WARNING，没有命中/未命中比例
+# 就没有告警；用户名不进 label（无界基数），明细落日志与待认领台账
+# `grape_t_user_attribution_pending`。deploy/alerts.yml 的两条归属告警以此为源。
+from src.kernel.user_attribution_metrics import install as _install_user_attribution_metrics
+
+_install_user_attribution_metrics(registry)
 # Issue #3740：RepoBotToken 历史列回落 counter。降噪后日志不再承担全量计数，
 # 回落规模与仓库分布由 grape_repo_bot_legacy_fallback_total{provider,repo} 兜底。
 from src.kernel.repo_bot_observability import install as _install_repo_bot_observability

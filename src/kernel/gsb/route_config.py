@@ -267,7 +267,10 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "upsert_scene_content_any", "upsert_task_proxy_token",
         "user_account_username_by_id_any", "user_llm_credential_row",
         "user_mapping_row_by_open_id", "user_repo_keys_by_username",
-        "usernames_by_ids", "write_back_feishu_identity"
+        "usernames_by_ids", "write_back_feishu_identity",
+        # Issue #6125：待认领归属台账（runtime/issues_center 归因 miss → 台账 → 认领/回填）
+        "upsert_attribution_pending", "claim_pending_by_login", "backfill_from_pending",
+        "has_pending_attribution_any", "list_attribution_pending",
     ),
     "runtime": (
         "list_runtimes", "list_runtimes_rows", "get_runtime", "task_stats",
@@ -445,7 +448,9 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "validate_selector_tags", "vod_agent_session_ensure_any",
         "vod_conversation_delete_by_session_any", "vod_conversations_delete",
         "vod_conversations_delete_by_repo", "vod_session_id_by_repo_any",
-        "zip_cache_get", "zip_cache_get_with_hash", "zip_cache_put"
+        "zip_cache_get", "zip_cache_get_with_hash", "zip_cache_put",
+        # Issue #6125：归因 miss 的历史归属回填（mgmt 台账 → 本域 issue 行）
+        "backfill_issue_user_id_by_login",
     ),
     "insight": (
         # W3 派生写（指标/日志落库）

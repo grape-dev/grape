@@ -140,6 +140,24 @@ def _reset_db_path():
     os.environ["DEVOPS_DB_PATH"] = _test_db
     yield
 
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_user_attribution_cache():
+    """每个测试前后清空归属解析的进程内正/负缓存（Issue #6125）。
+
+    `issues_center._get_user_id_by_gitcode` 自带 TTL 缓存（负 60s / 正 300s）。同一
+    pytest 进程里不同用例会对同一 (provider, login) 先 miss 后命中（或反之），
+    缓存不复位会让「种子写入后应命中」的用例读到上一个用例的 miss —— 表现为随机红。
+    """
+    try:
+        from src.domains.runtime.issues_center import clear_attribution_cache
+    except Exception:  # noqa: BLE001 - import 失败的用例不需要缓存隔离
+        yield
+        return
+    clear_attribution_cache()
+    yield
+    clear_attribution_cache()
+
 @pytest.fixture(autouse=True)
 def _isolate_src_modules_and_env():
     """逐用例隔离 sys.modules 中的 src.* 与数据库环境变量。

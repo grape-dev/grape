@@ -97,6 +97,7 @@
     "grape_t_schema_migrations": "mgmt",
     "grape_t_system_credentials": "runtime",
     "grape_t_user_repo_platform_link": "mgmt",
+    "grape_t_user_attribution_pending": "mgmt",
     "gsb_service_registry": "mgmt",
     "issue": "runtime",
     "issue_agent_session": "runtime",

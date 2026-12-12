@@ -345,6 +345,42 @@ groups:
           summary: "Webhook reject ratio > 5% (provider={{ $labels.provider }})"
           description: "{{ $value | humanizePercentage }} of {{ $labels.provider }} webhook deliveries were rejected over the last 15 minutes — events are being dropped for some repo. Compare grape_webhook_rejected_total by reason, then read grape-event logs 'Webhook rejected: token mismatch for repo=...' to find the repo and hook; delete or unify the stale duplicate hook on the platform side (keep the one whose id equals managed_hook). See Issue #3906."
 
+      # Issue #6125：归属解析 miss 比率（15m，provider 维度）。
+      # 现场（2026-12-06 生产 1h）：12 条 miss —— 普通用户 + 7 个 `gcw_*` 机器人账号 +
+      # 触发机器人自身；miss 前该函数只打一行进程 WARNING，没有分母就没有比率。
+      # 口径：分子 = `outcome="miss"` 的归因次数；分母 = 该 provider 全部归因次数
+      # （identity_hit / um_hit / bot_hit / miss / pending_claim 全计），与 #3906
+      # `GrapeWebhookRejectRatioHigh` 同构（increase 计窗口内条数，clamp_min(…,1) 防除零；
+      # 分母 ≥10 才判比率，低样本仓不放大）。`pending_claim` 说明台账回填在生效，
+      # 比率短期不降但归属已可追溯 —— 先看台账行再判断是否异常。
+      # 排查：`grape_user_attribution_total{outcome="miss"}` 看 provider/仓库分布 →
+      # grape-event 日志 `_get_user_id_by_gitcode: ... not found in unified_user_mapping`
+      # → 台账 `grape_t_user_attribution_pending`（provider/platform_login/repo_key/miss_count）。
+      - alert: GrapeUserAttributionMissRatioHigh
+        expr: |
+          sum by (provider) (increase(grape_user_attribution_total{outcome="miss"}[15m]))
+          / clamp_min(sum by (provider) (increase(grape_user_attribution_total[15m])), 1) > 0.05
+          and sum by (provider) (increase(grape_user_attribution_total[15m])) >= 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "User attribution miss ratio > 5% (provider={{ $labels.provider }})"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.provider }} issue/event attributions fell through both identity-domain and unified_user_mapping lookups over the last 15 minutes. Those issues carry user_id=0 (personal dashboards and scope=user dispatch lose the owner). Check grape_user_attribution_total{outcome=\"miss\"} by repo, then grape-event logs '_get_user_id_by_gitcode: ... not found in unified_user_mapping' and the pending ledger grape_t_user_attribution_pending (provider/platform_login/repo_key/miss_count). A login is claimed and back-filled automatically once it resolves. See Issue #6125."
+
+      # Issue #6125：单仓 miss burst（1m，repo 维度升级）。
+      # 与 #3750 `GrapeWebhookTokenMismatch` 同构：provider 维度比率看「整体口径是否变差」，
+      # 本规则看「某个仓在连续丢号」（例如某个 webhook 一直以未映射推送方身份投递）。
+      # repo 只在这里作为聚合维度出现，**用户名不进任何 label**（无界基数），明细落台账。
+      - alert: GrapeUserAttributionMissBurst
+        expr: sum by (repo) (increase(grape_user_attribution_total{outcome="miss"}[1m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "User attribution miss burst for {{ $labels.repo }} (>10/min)"
+          description: "More than 10 issue/event attributions per minute for repo {{ $labels.repo }} missed both the identity domain and unified_user_mapping for 5 minutes. Events are still processed but land with user_id=0. Look up the pending ledger rows for this repo (grape_t_user_attribution_pending, repo_key={{ $labels.repo }}) and the 'gcw_*' / bot actor names in grape-event logs; confirm the bot account is registered in grape_accounts (bot_hit path) and that platform logins are bound in external_identities. See Issue #6125."
+
       # Issue #4082：worker 标签探活连续失败（runtime 在线但拿不到标签 → 派发依据为空）
       # 语义：worker 以 host+reason 上报连续 N 次探活失败（N=RUNTIME_TAGS_PROBE_ALERT_AFTER，
       # 默认 3）；每条上报本身已代表「≥3 次连续失败」（之后每 3 次再报），故 15m 内出现
