@@ -9,7 +9,9 @@
   1. 门禁按注册源重拉后放行（不再拒执行）；
   2. 重拉未落地 → 拒执行文案带可重试原因码，失败归类为可重派；
   3. 注册源没有该技能（绑定非法）→ 不带原因码，保持 #887 拒执行终态；
-  4. 重拉限速：窗口内超限即跳过，不再读注册源。
+  4. 重拉限速：窗口内超限即跳过，不再读注册源；
+  5. direct 侧存量行（skill_id=0，仅带 OBS 键）取包失败同样落可重派；
+  6. 重拉落地后不留可重派原因码。
 """
 import asyncio
 import os
@@ -89,9 +91,11 @@ def test_gate_repulls_bound_skill_from_registry(tmp_path):
 
 
 def test_repull_failure_is_retryable_dispatch_error(tmp_path):
-    # 注册源有它（skill_id）+ 本轮没有取包通道 → 重拉未落地，但归类为可重派
+    # 本地缓存持有异名技能 → 门禁判 ok=False（缓存不得覆盖绑定），此时才进拒执行分支
     skill_dir = str(tmp_path / ".skills")
     os.makedirs(skill_dir, exist_ok=True)
+    _mk_skill(skill_dir, "casegen-prep")
+    # 注册源有它（skill_id）+ 本轮没有取包通道 → 重拉未落地，但归类为可重派
     task = {"id": "t-6695-retry", "skill": "registry-only-skill",
             "skill_id": 42, "skill_scope": "repo"}
     err, _client, res = _run_gate(task, skill_dir)
@@ -144,3 +148,36 @@ def test_repull_is_rate_limited(tmp_path):
     assert second["status"] == "skipped"
     assert second["rate_limited"] is True
     assert len(calls) == 1
+
+
+def test_successful_repull_carries_no_dispatch_cause(tmp_path):
+    # 落了地就不该留可重派原因码：否则复检若仍不通过，会被当瞬时错误反复重派
+    skill_dir = str(tmp_path / ".skills")
+    os.makedirs(skill_dir, exist_ok=True)
+    registry = _mk_skill(str(tmp_path / "registry"), "registry-only-skill")
+    out = sm.repull_registered_skill(skill_dir, "registry-only-skill", skill_id=42,
+                                     source_dir=registry, stage="test")
+    assert out["status"] == "ok"
+    assert out["cause"] == ""
+
+
+def test_direct_repull_uses_obs_key_as_registry_evidence(tmp_path, monkeypatch):
+    # direct 侧存量行（skill_id=0，只带 _skill_obs_key）：OBS 键即注册源证据。
+    # 本次代拉失败属瞬时取包失败，必须落可重派，而不是 binding_invalid 判死。
+    from src.domains.runtime.pipeline import event_pipeline as ep
+    skill_dir = str(tmp_path / ".skills")
+    os.makedirs(skill_dir, exist_ok=True)
+    fetched = []
+
+    def _fake_zip(key, task_id=""):
+        fetched.append(key)
+        return None
+
+    monkeypatch.setattr("src.domains.runtime.storage.get_skill_zip_bytes", _fake_zip)
+    out = ep._direct_repull_skill(
+        skill_dir, "obs-only-skill",
+        lambda: ("none", "skill zip unavailable: skill/obs/only.zip"),
+        {"obs_key": "skill/obs/only.zip"}, {})
+    assert fetched == ["skill/obs/only.zip"]
+    assert out["status"] == "failed"
+    assert out["cause"] == sm.SKILL_REPULL_CAUSE
