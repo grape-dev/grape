@@ -42556,8 +42556,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "a127333867",
-  "x-generated-at": "2026-12-12T16:13:47.499240+00:00",
-  "change_reason": "#6609 register a2a base-sha resolve endpoint and rebase integrity baseline",
-  "updated_at": "2026-12-12T16:13:47.504625+00:00"
+  "x-source-commit": "76015ba84c",
+  "x-generated-at": "2026-12-12T16:48:07.715872+00:00",
+  "change_reason": "#3671 rebaseline artifacts after final rebase (footer + #6615 docstring convergence)",
+  "updated_at": "2026-12-12T16:48:07.720323+00:00"
 }

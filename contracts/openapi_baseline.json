@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "#6609 register a2a base-sha resolve endpoint and rebase integrity baseline",
-  "source_commit": "a127333867"
+  "change_reason": "#3671 rebaseline artifacts after final rebase (footer + #6615 docstring convergence)",
+  "source_commit": "76015ba84c"
 }
