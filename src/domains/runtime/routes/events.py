@@ -4704,8 +4704,12 @@ def list_events(owner: str, repo: str,
         params.append(seq)
 
     # Issue #6537：事件执行引擎归属——取该事件最新一次带 runtime_id 的任务
-    # （agent_tasks.runtime_id>0，广播/未认领的 0 不算），与 detail 的解析链首段同源。
+    # （agent_tasks.runtime_id>0，广播/未认领的 0 不算）。与 detail 一致，只认
+    # 与事件同仓库/同角色的任务（Issue #6573）：seq 借号时不会把他引擎的
+    # runtime 回填到本事件。事件 agent_type 为空时不限角色。
     _rt_id_sub = ("(SELECT t.runtime_id FROM agent_tasks t WHERE t.event_seq=e.seq "
+                  "AND t.repo_key=e.repo_key "
+                  "AND (e.agent_type IS NULL OR e.agent_type='' OR t.agent_type=e.agent_type) "
                   "AND t.runtime_id IS NOT NULL AND t.runtime_id>0 "
                   "ORDER BY t.created_at DESC, t.id DESC LIMIT 1)")
     # Issue #6537：引擎维度过滤。engine_type 展开成 canonical+aliases，匹配
