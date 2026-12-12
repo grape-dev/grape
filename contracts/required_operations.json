@@ -936,6 +936,36 @@
         "migration": "判断托管成功改看 is_hosted/host_status，不要仅凭 HTTP 200",
         "since": "2.3.1rc1",
         "pr": "#3572"
+      },
+      {
+        "operationId": "issues_awaiting-input",
+        "field": "non-transitionable state response",
+        "was": "非可迁移状态（completed/cancelled/failed）的失败行为未标准化——调用方无法区分终态与中间态",
+        "now": "409 ok:false + reason=terminal_status（completed/cancelled）/ reason=not_transitionable（failed 等，须先 reactivate）；detail 回带 current_status，无副作用（状态不变、不写会话、不发卡片）",
+        "reason": "#6583 派发链路闭环——awaiting-input 对终态/非可迁移态的失败须可区分，否则 agent 反复重试终态 issue 产生无效事件",
+        "migration": "调用方遇 409 检查 reason：terminal_status → 停止重试（issue 已完结）；not_transitionable → 先调 reactivate 再重试",
+        "since": "2.3.1rc1",
+        "pr": "#3671"
+      },
+      {
+        "operationId": "gitrepo_issues_comments_create",
+        "field": "comment_id 形态校验",
+        "was": "comment_id 接受任意字符串形态，非法值静默透传上游后返回不可读的 400/500",
+        "now": "comment_id 仅接受数字 note_id（推荐）或 create 响应返回的 32 位 hex id（兼容形态，服务端解析为 note_id）；其余形态返回 422 + 可读错误信息",
+        "reason": "#6583 评论回写链路——非法 comment_id 透传上游的 400/500 不可区分调用方错误与上游故障，422 显式标注调用方问题",
+        "migration": "调用方传 comment_id 时确保为数字 note_id 或 create 响应的 hex id；遇 422 检查 id 格式",
+        "since": "2.3.1rc1",
+        "pr": "#3671"
+      },
+      {
+        "operationId": "gitrepo_issues_comments_create",
+        "field": "评论持久化校验",
+        "was": "上游返回 2xx 即视为评论创建成功，不验证评论是否真正落库",
+        "now": "上游 2xx 后按返回的 comment_id 回读验证；回读不到返回 502 + error_code=comment_not_persisted（含 upstream 响应摘要供诊断）",
+        "reason": "#6584 上游 2xx 但评论未落库的静默成功——agent 误判评论已发送，后续操作基于错误前提",
+        "migration": "调用方遇 502 comment_not_persisted → 评论未落库，须重试；不可将 502 视为上游临时故障忽略",
+        "since": "2.3.1rc1",
+        "pr": "#3671"
       }
     ]
   }
