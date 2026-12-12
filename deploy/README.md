@@ -296,13 +296,16 @@ promtool check rules deploy/alerts.yml
 
 | 拓扑 | 配置 | 应用日志来源 | Loki 标签口径 |
 |---|---|---|---|
-| compose（beta，master-005-x） | `alloy-config.compose.alloy`（栈内 alloy 容器） | `discovery.docker` + `loki.source.docker` 经 docker socket 直读五容器 json-file | `env`/`job` 由 `GRAPE_ENV`/`GRAPE_JOB` 注入（默认 beta/grape-beta），`service_name` 按容器名映射 |
+| compose（beta，master-005-x） | `alloy-config.compose.alloy`（栈内 alloy 容器） | `discovery.docker` + `loki.source.docker` 经 docker socket 直读五容器 json-file | `env`/`job` 由 `GRAPE_ENV`/`GRAPE_JOB` 注入（默认 beta/grape-beta，未设时配置内 coalesce 回落），`service_name` 按容器名映射 |
 | 四进程（宿主机 systemd） | `alloy-config.alloy` | `/tmp/grape-{mgmt,event,worker,insight}.log` + `/var/log/nginx/*.log`（`local.file_match` + `loki.source.file`） | `job`/`host`；断流告警依赖部署侧注入的 `env`/`service_name` |
 | cluster | 同四进程（端口整体 +1） | 同上 | 同上 |
 
 - compose 拓扑的 alloy 服务在 `docker-compose.yml` 内（挂 docker socket 与
-  `/var/lib/docker/containers` 均 `:ro`），Loki 写入地址由 `GRAPE_LOKI_URL` 注入
-  （默认 `http://172.16.12.78:3100/loki/api/v1/push`，beta 网段；prod 网段经 `.env` 覆盖）。
+  `/var/lib/docker/containers` 均 `:ro`）。`GRAPE_ENV`/`GRAPE_JOB`/`GRAPE_LOKI_URL`
+  经栈级 `../.env` 注入（与四个应用服务同一 `env_file` 口径；beta 网段默认
+  `http://172.16.12.78:3100/loki/api/v1/push`，在 alloy 配置内 coalesce 回落）——
+  prod 网段等覆盖值写在栈级 `../.env`，不要写 compose 文件旁的 `deploy/.env`：
+  后者只参与 compose 插值，alloy 的覆盖路径是前者。
 - 两份 alloy 配置互不通用：compose 版不要挂到宿主机、宿主机版不要挂进容器栈。
 - json-file 轮转（`max-size 50m × 3`）对 socket 直读无影响（Docker API 跟随容器生命周期），
   采集延迟为秒级。
@@ -341,6 +344,16 @@ curl -sG "$LOKI/loki/api/v1/query" --data-urlencode \
 - 全部正常流动 → 查询无序列 → `noDataState=OK`（无数据 ≠ 断流，两者显式区分）；
 - 查询失败（Loki 不可达等）→ `execErrState=Alerting`，不允许静默成 OK；
 - `for: 2m` 抑抖动，实际检测时延约 12 分钟。
+
+前置条件与覆盖范围：
+
+- **prod 标签注入是前置条件**：beta/prod 组合中的 `env`/`service_name` 标签由采集侧
+  （compose：alloy 容器；四进程：部署侧）注入，本仓只钉死 beta。prod 上线前必须先确认
+  prod 标签已在流上——注入缺失时 `absent_over_time({env="prod", …})` 恒为 1，四条 prod
+  组合会**永久误报**（把「没有 prod 流」当成断流）。自检命令把 `env="beta"` 换成
+  `env="prod"` 逐条跑过再开告警。
+- **网关不纳入断流告警**（有意取舍）：`nginx-gateway` 已有独立的入口 5xx /
+  `nginx_upstream_502_total` 等指标告警覆盖健康面，日志断流只盯四个应用服务。
 
 验证步骤：
 
