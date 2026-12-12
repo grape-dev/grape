@@ -230,7 +230,10 @@ class TaskCloseBody(BaseModel):
 _ATTRIBUTION_NEG_TTL_SEC = 60.0
 _ATTRIBUTION_POS_TTL_SEC = 300.0
 #: 缓存条目上限（防御：随机登录名噪声打满内存；超限整表清空，语义等价于全过期）
-_ATTRIBUTION_CACHE_MAX = 4096
+#: 数值来源：限额类数值，当前仅有防御性经验默认值；实测（进程常驻内存增量 vs
+#: 登录名基数峰值）未定，故按 env 可覆盖，并在 docs/issue-6125/pending-values.md
+#: 登记为 <undecided>——未测前不把它当"最终值"。
+_ATTRIBUTION_CACHE_MAX = max(1, int(os.environ.get("GRAPE_ATTRIBUTION_CACHE_MAX", "4096")))
 _ATTRIBUTION_CACHE_LOCK = threading.Lock()
 _ATTRIBUTION_POS: dict[tuple, tuple] = {}   # key -> (expire_at, uid, outcome)
 _ATTRIBUTION_NEG: dict[tuple, float] = {}   # key -> expire_at

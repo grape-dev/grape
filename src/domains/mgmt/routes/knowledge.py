@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from src.api.deps import (get_current_user_or_api_key, require_knowledge_entry_writer,
                           require_no_session_token)
 from src.api.knowledge import read_entry_content
+from src.domains.mgmt.auth.audit import log_audit
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.localfs import write_text as _atomic_write
 from src.api.time_utils import normalize_event_time
@@ -660,6 +661,13 @@ def create_knowledge_entry(body: KnowledgeEntryBody,
         log.warning(f"[knowledge] entry create failed, cleaned up {file_path}: {e}")
         raise
 
+    log_audit("knowledge_entry_create",
+              user_id=str(user.get("id") or ""),
+              operator_id=str(user.get("id") or ""),
+              detail={"knowledge_id": kid, "repo_key": repo_key,
+                      "source": source, "created_by": created_by,
+                      "session_key": str(user.get("session_key") or "")})
+
     return {"ok": True, "message": "知识已创建", "file_path": rel, "id": kid}
 
 
@@ -789,6 +797,11 @@ def delete_knowledge_by_id(knowledge_id: int, user: dict = Depends(require_no_se
         raise HTTPException(status_code=403, detail={"code": 403, "message": "系统生成的知识不可删除"})
 
     _delete_knowledge_full(knowledge_id, row)
+    log_audit("knowledge_entry_delete",
+              user_id=str(user.get("id") or ""),
+              operator_id=str(user.get("id") or ""),
+              detail={"knowledge_id": knowledge_id, "repo_key": row.get("repo_key", ""),
+                      "source": row.get("source", ""), "name": row.get("name", "")})
     return {"ok": True, "message": "知识已删除"}
 
 
