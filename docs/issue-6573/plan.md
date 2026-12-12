@@ -29,7 +29,7 @@
 
 ## 数据模型
 
-`agent_tasks.event_seq_unmapped INTEGER NOT NULL DEFAULT 0`（迁移 `202612100001`，
+`agent_tasks.event_seq_unmapped INTEGER NOT NULL DEFAULT 0`（迁移 `202612100002`，
 新装库由 `schema_ddl` 直接带列）。
 
 ## 测试

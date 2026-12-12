@@ -14943,18 +14943,18 @@ register_migration(
     fn=_fn_issue_external_sync_table,
     post_check=_post_issue_external_sync_table,)
 
-# ===== Issue #6573：agent_tasks.event_seq_unmapped 借号拦截标记（202612100001）=====
+# ===== Issue #6573：agent_tasks.event_seq_unmapped 借号拦截标记（202612100002）=====
 # 派发/回收写入 agent_tasks.event_seq 前校验该 seq 的 task 归属：若已被其它逻辑任务
 # （repo_key/issue_id/agent_type 之一不符）占用，不落库借号，清空 event_seq 并置本列，
 # 使错位可被显式检索，而不是把一台引擎的失败归因到另一台引擎。新装库由
 # runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条登记式迁移补列。
-# 取号：基线末号为 202612090002，顺延取 202612100001。
+# 取号：202612100001 已被 credential-multi-repo-bindings 占用，顺延取 202612100002。
 from src.domains.runtime.migrations.agent_tasks_event_seq_unmapped import (  # noqa: E402
     add_agent_tasks_event_seq_unmapped as _fn_agent_tasks_event_seq_unmapped,
     verify_agent_tasks_event_seq_unmapped as _post_agent_tasks_event_seq_unmapped,
 )
 register_migration(
-    version="202612100001",
+    version="202612100002",
     name="agent-tasks-event-seq-unmapped",
     kind="safe",
     domains=("runtime",),

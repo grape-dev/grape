@@ -15,7 +15,7 @@ def add_agent_tasks_event_seq_unmapped(conn=None) -> None:
     with lock:
         c = conn.cursor()
         if not ds._table_present(c, TABLE):
-            raise RuntimeError(f"202612100001: 表 {TABLE} 不在本库（runtime 域补齐）")
+            raise RuntimeError(f"202612100002: 表 {TABLE} 不在本库（runtime 域补齐）")
         ds._ensure_column(c, TABLE, COLUMN, COLUMN_DDL, strict=True)
         conn.commit()
 
@@ -31,12 +31,12 @@ def verify_agent_tasks_event_seq_unmapped(conn=None) -> None:
     cols = table_columns(conn.cursor(), TABLE) or []
     if COLUMN not in cols:
         raise RuntimeError(
-            f"202612100001 post_check 未收敛：缺列 {TABLE}.{COLUMN}（不盖章，下次启动重试）")
-    log.info(f"202612100001 post_check 通过：{TABLE}.{COLUMN} 在列")
+            f"202612100002 post_check 未收敛：缺列 {TABLE}.{COLUMN}（不盖章，下次启动重试）")
+    log.info(f"202612100002 post_check 通过：{TABLE}.{COLUMN} 在列")
 
 
 MIGRATION = {
-    "version": "202612100001",
+    "version": "202612100002",
     "name": "agent-tasks-event-seq-unmapped",
     "kind": "safe",
     "fn": add_agent_tasks_event_seq_unmapped,
