@@ -829,12 +829,12 @@ def _dispatch_park_seconds(attempt: int) -> tuple[str, int]:
     退避梯度与重试上限的唯一来源是 ``dispatch_closure`` 的常量，事件回执、停放列
     与重试记录共用同一份数值，不再各存一套。
     """
+    from src.domains.runtime.pipeline.dispatch_closure import (
+        DEFAULT_RETRY_DELAYS, retry_delay_seconds)
     try:
-        from src.domains.runtime.pipeline.dispatch_closure import (
-            DEFAULT_RETRY_DELAYS, retry_delay_seconds)
         _secs = int(retry_delay_seconds(attempt, DEFAULT_RETRY_DELAYS))
     except Exception:
-        _secs = 30
+        _secs = DEFAULT_RETRY_DELAYS[0]  # 消歧：引用常量首段，不硬编码 30
     _until = (datetime.now(timezone.utc) + timedelta(seconds=_secs)).isoformat()
     return _until, _secs
 
@@ -5800,8 +5800,15 @@ def _has_active_sibling_task(cursor, event_seq: int, task_id: str = "") -> bool:
 
 
 #: 发布校验窗口与单轮扫描上限（Issue #6669）。
-CASCADE_AUDIT_WINDOW_HOURS = 24
-CASCADE_AUDIT_SCAN_LIMIT = 500
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批无源补偿巡检新增（Issue #6669），非既有配置迁移
+#   2. 上游约束：无——本服务自管巡检参数
+#   3. 影响面：巡检回看窗口（24h）与单轮扫描行数上限（500），过大拖慢巡检、过小漏检
+#   4. 回退路径：函数参数 window_hours / limit 可覆盖（见调用方）
+#   5. 定案证据：<undecided: 需要无源补偿命中频率与巡检耗时实测来收敛
+#      （窗口过大重复扫描旧数据，过小漏掉跨窗口补偿；扫描上限同理）>
+CASCADE_AUDIT_WINDOW_HOURS = 24  # <undecided: pending-values>
+CASCADE_AUDIT_SCAN_LIMIT = 500  # <undecided: pending-values>
 
 #: 已告警的无源补偿 seq（Issue #6669）。巡检每轮重复扫描同一 24h 窗口，
 #: 按 seq 集合变化告警：只对新命中 seq 打 ERROR，避免同一批 seq 每轮重复刷屏

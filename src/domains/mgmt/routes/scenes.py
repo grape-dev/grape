@@ -1609,6 +1609,14 @@ def create_scene_wish(payload: SceneWishRequest,
         raise _scene_bad_request("想要的场景不能为空", "WISH_SCENE_NAME_REQUIRED")
     if not problem:
         raise _scene_bad_request("请说明要解决什么问题", "WISH_PROBLEM_REQUIRED")
+    # QA B2（Issue #6583）：场景市场留言字段上限——当前为临时工作值，定案需实测收敛。
+    # 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+    #   1. 取值来源：本批场景市场新增（Issue #6577），非既有配置迁移
+    #   2. 上游约束：无——本服务自管校验参数
+    #   3. 影响面：用户留言各字段长度上限（scene_name 60 / problem 2000 / expected_flow 2000 / contact 120）
+    #   4. 回退路径：无 env 覆盖——改值须发版（校验在请求入口，非运行期可调）
+    #   5. 定案证据：<undecided: 需要用户留言字段长度分布实测来收敛
+    #      （上限过大库表膨胀/前端渲染慢，过小截断有效描述）>
     if len(scene_name) > 60 or len(problem) > 2000 or len(expected_flow) > 2000 \
             or len(contact) > 120:
         raise _scene_bad_request("内容过长", "WISH_TOO_LONG")
@@ -1630,7 +1638,9 @@ def create_scene_wish(payload: SceneWishRequest,
             summary="List scene practices",
             description="Approved practice stories plus the caller's own pending ones.")
 def list_scene_practices(market_id: str, page: int = Query(default=1, ge=1),
-                         page_size: int = Query(default=10, ge=1, le=50),
+                         # QA B2（Issue #6583）：分页 page_size 上限 50——临时工作值，定案需实测。
+                         # 五源注释见 docs/issue-6583/pending-values.md。
+                         page_size: int = Query(default=10, ge=1, le=50),  # <undecided: pending-values>
                          user: dict = Depends(get_current_user_or_api_key)):
     from src.domains.mgmt.user.db import list_scene_practices as _list
     mid = _scene_id_or_4xx(market_id)

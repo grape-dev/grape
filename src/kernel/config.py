@@ -1099,6 +1099,14 @@ GRAPE_TRANSIENT_RETRY_MAX_DELAY = max(1, int(os.environ.get("GRAPE_TRANSIENT_RET
 GRAPE_TRANSIENT_RETRY_BUDGET = max(0, int(os.environ.get("GRAPE_TRANSIENT_RETRY_BUDGET", "900") or 900))
 
 
+# QA B2（Issue #6583）：派发期瞬时重试上限——当前为临时工作值，定案需实测收敛。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批派发链路闭环新增（Issue #5098），非既有配置迁移
+#   2. 上游约束：无——本服务自管，不透传上游参数
+#   3. 影响面：派发期瞬时不可达（离线/心跳过期/后端降级）的重试次数（max 2 次）
+#   4. 回退路径：env GRAPE_DISPATCH_TRANSIENT_RETRY_MAX 可覆盖（0=关闭）
+#   5. 定案证据：<undecided: 需要派发期瞬时失败恢复时间分布实测来收敛
+#      （次数过多放大无效重派负载，过少漏掉瞬时恢复）>
 def dispatch_transient_retry_max() -> int:
     """Issue #5098：派发期瞬时不可达（离线/心跳过期/后端降级）的最大重试次数。
 
