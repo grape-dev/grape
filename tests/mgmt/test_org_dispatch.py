@@ -367,6 +367,7 @@ def test_invalid_target_rejected(client):
 
 
 def test_non_admin_forbidden(client):
+    """#3832：矩阵 create=allow(own_org)——成员可建批次，非成员仍不得建。"""
     api, state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -374,7 +375,9 @@ def test_non_admin_forbidden(client):
 
     assert add_org_member(org_id, MEMBER_UID, "member")
     state["role_uid"] = MEMBER_UID
+    assert _create(api, org_id, [TARGET_A]).status_code == 201
 
+    state["role_uid"] = OTHER_UID
     resp = _create(api, org_id, [TARGET_A])
     assert resp.status_code == 403, resp.text
     assert resp.json()["detail"]["error_code"] == "PERMISSION_DENIED"
