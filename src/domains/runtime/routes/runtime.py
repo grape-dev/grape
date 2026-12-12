@@ -1193,16 +1193,15 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
         cred_scope = (cred_row[0] if cred_row and cred_row[0] else "global").strip().lower()
         owner_id = (cred_row[2] or "") if cred_row else ""
         cred_repo_key = (cred_row[3] or "") if cred_row else ""
-        # org_id 在 agent_runtimes / runtime_credentials 里是 int 列（NULL 默认为 0），
-        # 而凭据可能在未归属组织时落空串。MySQL STRICT_TRANS_TABLES 下把 '' 写进 int 列
-        # 直接 1366，引擎注册整条失败（表现为「添加设备生成凭据」报 Incorrect integer
-        # value: '' for column 'org_id'）。这里统一归一为 int，空/非数字 → 0（未归属）。
+        # org_id 在 agent_runtimes / runtime_credentials 里均已 D105 TEXT 化
+        # （varchar(36)：未归属哨兵 ''，非个人组织存组织 uuid 字符串，见
+        # settings.py:2405）。旧 int() 口径对 uuid7 组织恒 ValueError→0，会把
+        # 非个人组织引擎误落未归属 '0'，与可见性判定的 _org_key 口径分叉。这里复用
+        # settings._org_key 统一归一为可比较字符串（哨兵族 ''/'0'/'None'/0/None
+        # 折叠 ''，其余去空白原样保留）。
+        from src.domains.mgmt.routes.settings import _org_key
         _raw_org = cred_row[4] if cred_row else None
-        try:
-            _org_txt = "" if _raw_org is None else str(_raw_org).strip()
-            cred_org_id = int(_org_txt) if _org_txt not in ("", "None") else 0
-        except (TypeError, ValueError):
-            cred_org_id = 0
+        cred_org_id = _org_key(_raw_org)
         if cred_scope == "user" and cred_row and cred_row[1]:
             # D32-补丁：owner_id 与 grape_accounts.id 对齐（按用户名）
             # 账号表归 mgmt：走 owner 域薄原语（任意拓扑同一份语句）。原实现是
@@ -1396,13 +1395,13 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 # 漏改，注册也会把引擎行拉回与凭据一致），变化时输出结构化事件。
                 if ((row[1] or "") != cred_scope or (row[2] or "") != owner_id
                         or (row[3] or "") != (cred_repo_key or "")
-                        or (row[4] or 0) != cred_org_id):
+                        or _org_key(row[4]) != _org_key(cred_org_id)):
                     c.execute("UPDATE agent_runtimes SET scope=?, owner_id=?, repo_key=?, org_id=? WHERE id=?",
-                              (cred_scope, owner_id, cred_repo_key, cred_org_id, rid))
+                              (cred_scope, owner_id, cred_repo_key, str(cred_org_id), rid))
                     _ev = {"event": "engine_scope_synced", "credential_id": credential_id,
                            "runtime_id": rid, "engine": name,
                            "old": {"scope": row[1] or "", "owner_id": row[2] or "",
-                                   "repo_key": row[3] or "", "org_id": row[4] or 0},
+                                   "repo_key": row[3] or "", "org_id": _org_key(row[4])},
                            "new": {"scope": cred_scope, "owner_id": owner_id,
                                    "repo_key": cred_repo_key, "org_id": cred_org_id}}
                     log.info("engine_change_event: " + json.dumps(_ev, ensure_ascii=False))
@@ -4559,7 +4558,8 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
       （`query_failed` / `runtime_domain_unavailable`）；此时 needs_worker 语义不变，
       由前端依据 degraded 区分「确实无引擎」与「查询失败」，不做误引导。
     """
-    from src.domains.mgmt.public import get_server_base_url
+    from src.domains.mgmt.public import get_server_base_url  # 跨域走 owner public
+    from src.domains.mgmt.routes.settings import _org_key  # 同源 org 归一（Issue #6073 F3）
     from src.domains.runtime.engine.executor import discover_backends
     from src.kernel.repo_key import from_repo_key
 
@@ -4570,6 +4570,13 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
     _user = user.get("username") or ""
     _uid = str(user.get("id") or "")
     _org_id = user.get("org_id", 0) or 0
+    # Issue #6073 F3：org 可见性比较统一 settings._org_key 字符串口径（哨兵族
+    # ''/'0'/'None'/0/None 折叠 ''，uuid 组织原样），与写侧 runtime_register 同源。
+    # 旧 SQL `ar.org_id=0` 在 SQLite 是 TEXT 比较（'' ≠ 0）、MySQL 却把 '' 转 0，
+    # 经 runtime_register 落库 '' 的在线引擎在 SQLite 侧恒被过滤 → needs_worker 误报。
+    _org_self_key = _org_key(_org_id)
+    # repo 匹配值：单一真源等值匹配（engine_onboarding_repo_key）——带前缀原样、
+    # 裸形态查 managed_repos 定唯一前缀。不做多形态撒网 IN（跨平台同名仓库泄漏）。
     _rk = engine_onboarding_repo_key(repo or "")
     # Issue #3857：agent_runtimes / runtime_credentials 属 runtime 域，此前用进程主库
     # （持进程锁的 session_manager 连接）读取——三库拓扑下 mgmt 进程主库没有这两张表，必 1146；
@@ -4596,17 +4603,21 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
             c.execute(
                 "SELECT ar.id, ar.name, ar.status, "
                 "COALESCE(NULLIF(ar.host_name,''), ar.display_name, ar.name) AS device_name, "
-                "ar.scope, ar.repo_key "
+                "ar.scope, ar.repo_key, ar.org_id "
                 "FROM agent_runtimes ar "
                 "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                 "WHERE ar.status='online' "
-                "AND (ar.org_id=0 OR ar.org_id=?) "
                 "AND (ar.scope='global' OR ar.owner_id=? OR LOWER(rc.owner_name)=LOWER(?)) "
                 "ORDER BY ar.id",
-                (_org_id, _uid, _user),
+                (_uid, _user),
             )
             _cols = [d[0] for d in (c.description or [])]
             _all = [{k: row[i] for i, k in enumerate(_cols)} for row in (c.fetchall() or [])]
+            # Issue #6073 F3：org 隔离判定移入 Python 侧 _org_key 过滤（不再让
+            # SQLite TEXT '' / MySQL ''→0 的转换差异决定可见性）。语义不变：
+            # 未归属哨兵族（''）与本人组织可见；他组织引擎不计数、不展示。
+            _all = [e for e in _all if _org_key(e) in ("", _org_self_key)]
+            # needs_worker 判定：用户视角全部（global + 本人一切 scope）
             _user_visible = _all
             if _rk:
                 remote = [e for e in _all if e.get("scope") != "repo" or e.get("repo_key") == _rk]

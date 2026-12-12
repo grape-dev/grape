@@ -1570,6 +1570,29 @@ def _normalize_task_event_seq_for_write(repo_key, seq, evt, runtime_id,
         log.warning(f"task write: event_seq domain check failed repo={repo_key}: {e}")
         return seq, None, ""
 
+def _select_online_engine_for_org(rows, repo_org_id, is_personal_org):
+    """Issue #6073 F3：从按引擎优先级排好序的在线行里按 org 隔离选第一条。
+
+    org_id 列 D105 后为 TEXT（未归属哨兵族 ''/'0'/None/整数 0，非个人组织存
+    uuid 字符串）。SQL 侧 `org_id=0` 字面量在 SQLite 是 TEXT 比较（'' ≠ 0）、
+    MySQL 却把 '' 转 0——经 runtime_register 落库 '' 的引擎在 SQLite 侧恒选不中，
+    自动选机退化为「无可用引擎」失败任务。这里统一走 settings._org_key 口径：
+    - 非个人组织：严格匹配本组织（不含未归属全局引擎）；
+    - 个人组织/无组织：允许未归属哨兵族与本组织引擎（兼容全局）。
+    rows 元素为 (id, name, org_id) 三元组，保持传入顺序即优先级。
+    """
+    from src.domains.mgmt.routes.settings import _org_key
+    self_key = _org_key(repo_org_id)
+    strict = bool(repo_org_id) and not is_personal_org
+    for row in rows or []:
+        row_key = _org_key(row[2] if len(row) > 2 else None)
+        if strict:
+            if row_key == self_key:
+                return row
+        elif row_key in ("", self_key):
+            return row
+    return None
+
 
 def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
                         skill_path, engine_id, evt, issue_id="", skill_id=0,
@@ -6485,13 +6508,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _mr = (_mr_org,) if _mr_org else None
                     _mr_org_id = (_mr[0] if _mr and _mr[0] else 0)
                     _is_personal = is_org_personal(_mr_org_id) if _mr_org_id else True
-                    if _mr_org_id and not _is_personal:
-                        # 非个人组织：只选 org_id 匹配的引擎（不含 global org_id=0）
-                        _c.execute(f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} AND org_id=? ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
-                    else:
-                        # 个人组织/无组织：选 org_id=0 的本机引擎（兼容全局）
-                        _c.execute(f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} AND (org_id=0 OR org_id=?) ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
-                    _row = _c.fetchone()
+                    # Issue #6073 F3：org 隔离比较不再写 SQL 字面量 org_id=0/org_id=?，
+                    # 改 Python 侧 _org_key 同源归一（SQLite TEXT '' vs MySQL ''→0 分叉）。
+                    _c.execute(f"SELECT id, name, org_id FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END")
+                    _row = _select_online_engine_for_org(_c.fetchall(), _mr_org_id, _is_personal)
                 log.info(f"Pipeline: engine query done, row={_row}, seq={seq}")
                 if _row:
                     engine_id = _row[0]

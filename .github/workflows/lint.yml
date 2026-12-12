@@ -1423,6 +1423,15 @@ jobs:
         # 探测明细区分 301/403/404 与 connect_error：未登记则注入守护退化在 CI 不红。
         run: |
           python -m pytest -q tests/kernel/test_issue_6700_business_api_guard_semantics.py
+      - name: "Runtime register org_id type mismatch regression (issue #6073)"
+        # PR #3045 QA 复审 Required F1：本单新增回归
+        # tests/runtime/test_issue_6073_org_id_type_mismatch.py 此前只在本地跑过，
+        # lint.yml 为逐文件白名单、无全量 pytest 兜底，合入后 org_id TEXT '0' 与
+        # 凭据归一值同值不误报 scope_synced、真实漂移仍回写这两条不变量被改坏不会变红。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6073_org_id_type_mismatch.py
+
       - name: "Hermes ACP probe session reuse + probe interval single-source (issue #6187, PR #3140)"
         # PR #3140（QA 复审 F1 / REQ-D15）：A+B+D 的探针会话复用、降级链、固定 cwd
         # 不被删、状态文件并发写、以及探活间隔三面同源（worker 周期 / server 新鲜窗口 /
