@@ -3882,6 +3882,69 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
         return prompt
 
 
+def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
+                        engine_name: str = "") -> dict:
+    """绑定技能未落地时按注册源重拉（Issue #6695，worker 侧取包通道）。
+
+    只复用本次 claim 已下发的通道（预签名 URL / ``__obs_key__`` 服务端代拉 /
+    注册目录），不新增取包路径；限速与失败归类在 ``repull_registered_skill``
+    内收口。重拉轨迹一并落进任务 errors——换引擎或换 worker 之后，逐轮的
+    尝试次数与结果仍需可反查。
+    """
+    from src.domains.runtime.engine.skill_materialize import repull_registered_skill
+    _name = (task.get("skill") or "").strip()
+    _obs_url = str(task.get("skill_obs_url") or "")
+    _obs_key = ""
+    try:
+        for _sn, _f in (json.loads(task.get("skill_files") or "{}") or {}).items():
+            if isinstance(_f, dict) and _f.get("__obs_key__"):
+                _obs_key = str(_f["__obs_key__"])
+                break
+    except Exception as _fe:
+        log.warning(f"[skill] task {tid}: skill_files parse failed: {_fe}")
+    _task_id = str(task.get("id") or tid or "")
+    _path = str(task.get("skill_path") or "")
+    if _path and os.path.isfile(_path):
+        _path = os.path.dirname(_path)
+    if _path and not os.path.isdir(_path):
+        _path = ""
+
+    def _fetch():
+        if _obs_url:
+            _raw = _fetch_skill_zip(_obs_url, task_id=_task_id)
+            if _raw:
+                return _raw
+        if _obs_key:
+            return _fetch_skill_zip_by_key(_obs_key, task_id=_task_id)
+        return None
+
+    _out = repull_registered_skill(
+        skill_dir, _name, skill_id=int(task.get("skill_id") or 0),
+        scope=str(task.get("skill_scope") or task.get("scope") or ""),
+        fetch_zip=_fetch if (_obs_url or _obs_key) else None,
+        source_dir=_path, meta=task.get("_skill_materialize_meta") or {},
+        stage="consistency_gate")
+    try:
+        from src.domains.runtime.engine.transient_retry import _append_task_error
+        _append_task_error(_task_id, {
+            "error_code": "SKILL_REPULL",
+            "ts": _datetime.datetime.utcnow().isoformat(),
+            "skill": _name,
+            "skill_id": int(_out.get("skill_id") or 0),
+            "scope": _out.get("scope") or "",
+            "engine": engine_name or "",
+            "source": _out.get("source") or "",
+            "attempt": int(_out.get("attempts") or 0),
+            "result": _out.get("status") or "",
+            "cause": _out.get("cause") or "",
+            "rate_limited": bool(_out.get("rate_limited")),
+            "detail": (_out.get("detail") or "")[:200],
+        })
+    except Exception as _te:
+        log.warning(f"[skill] task {tid}: repull trail write failed: {_te}")
+    return _out
+
+
 async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, _res,
                                   env: dict | None = None,
                                   engine_name: str = "") -> dict | None:
@@ -3958,8 +4021,15 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
                             log.warning(f"[skill] task {tid}: self-heal failed for '{_b}': {_hr}")
                 except Exception as _he:  # noqa: BLE001
                     log.warning(f"[skill] task {tid}: self-heal attempt raised: {_he}")
-            if _healed:
-                # Issue #6862：自愈后重判定——来源以重物化后的事实为准，不让失败判定
+            # Issue #6695：自愈 ②——官方源没有这个技能（repo/user 绑定的技能只在注册源
+            # 里），上一步无从下手，按注册源重拉一次并原子物化。重拉失败按
+            # 「注册源在、本轮没落地」归类成可重试派发错误：换引擎或换 worker 重派，
+            # 新一轮 claim 会重新下发取包通道；绑定非法则维持 Issue #887 拒执行。
+            _repull: dict = {}
+            if not _healed and _b and skill_dir:
+                _repull = _repull_bound_skill(task, skill_dir, tid, engine_name)
+            if _healed or _repull.get("status") == "ok":
+                # Issue #6862：自愈/重拉后重判定——来源以重物化后的事实为准，不让失败判定
                 # （ok=False）留在任务日志与拒跑诊断里。retries 仍是首次判定的等待重探
                 # 次数（自愈不是重探），不被重判覆盖。
                 _wait_retries = int(_sv.get("retries") or 0)
@@ -3970,6 +4040,9 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
                     skill_origin=str((env or {}).get("GRAPE_SKILL_ORIGIN") or ""))
                 _sv["source"] = "rematerialized"
                 _sv["retries"] = _wait_retries
+                log.warning(f"[skill] task {tid}: bound skill '{_b}' re-materialised "
+                            f"(source={_repull.get('source') or 'official'}); consistency "
+                            f"re-checked -> ok={_sv.get('ok')}")
                 try:
                     await client.report_messages(tid, [build_skill_source_message(
                         _sv.get("bound", ""), _sv.get("actual", ""), _sv.get("source", ""),
@@ -3979,7 +4052,15 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
                 except Exception as _rme2:
                     log.warning(f"task {tid}: skill source log report failed: {_rme2}")
             if not _sv.get("ok"):
-                _err = skill_mismatch_error(_sv)
+                from src.domains.runtime.engine.skill_materialize import (
+                    SKILL_REPULL_CAUSE as _REPULL_CAUSE)
+                _sv_deny = dict(_sv)
+                if str(_repull.get("cause") or "") == _REPULL_CAUSE:
+                    _sv_deny["cause"] = _REPULL_CAUSE
+                    _sv_deny["reason"] = (f"{_sv.get('reason') or ''} | re-pull: "
+                                          f"{_repull.get('detail') or _repull.get('status')} "
+                                          f"(attempts={_repull.get('attempts') or 0})")
+                _err = skill_mismatch_error(_sv_deny)
                 log.error(f"[skill] task {tid} refused to execute: {_err}")
                 try:
                     _res.dispose()

@@ -10,6 +10,8 @@ import re
 
 import shutil
 
+import threading
+
 import time
 
 import uuid
@@ -327,6 +329,135 @@ def write_skill_fallback(skills_root: str, skill_name: str,
 
 # Issue #6523/#6722：职责 CLI 命令卡。soul-only 任务必发；外部 skill
 # 未自带 CLI 指导文件时也发——官方技能自带 references/，重复注入只会扩大上下文。
+# ── Issue #6695：绑定技能未物化 → 按注册源重拉自愈 ──────────────────────────
+# 失败原因码按「注册源里有没有这个技能」二分，调用方据此决定重派还是拒执行：
+#   * 注册源有它（skill_id / scope / 取包通道任一在手）而本地快照没落下 →
+#     可重试派发错误：换引擎或换 worker 重派，新一轮 claim 会重新下发包通道。
+#   * 注册源没有它（绑定名非法，没有任何可拉取的东西）→ 永久，保持 Issue #887
+#     拒执行语义（fail-closed，不重试、不静默换源）。
+SKILL_REPULL_CAUSE = "skill_materialize_transient"
+SKILL_BINDING_CAUSE = "skill_binding_invalid"
+
+#: 重拉限速：注册源与 OBS 是共享读资源，无上限重拉会把「单工位缺技能」放大成
+#: 注册源读风暴。计数在取包之前扣减——取包失败同样算一次。
+REPULL_MAX_ENV = "GRAPE_SKILL_REPULL_MAX"
+REPULL_WINDOW_ENV = "GRAPE_SKILL_REPULL_WINDOW"
+_REPULL_MAX_DEFAULT = 3
+_REPULL_WINDOW_DEFAULT = 3600
+
+_repull_guard = threading.Lock()
+_repull_history: dict = {}
+
+def _repull_int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, "") or default))
+    except (TypeError, ValueError):
+        return default
+
+def _repull_take_window(skill_name: str, now: float) -> tuple:
+    """占用一次窗口配额，返回 ``(allowed, used, cap)``（used 含本次）。"""
+    cap = _repull_int_env(REPULL_MAX_ENV, _REPULL_MAX_DEFAULT)
+    window = _repull_int_env(REPULL_WINDOW_ENV, _REPULL_WINDOW_DEFAULT)
+    with _repull_guard:
+        stamps = [t for t in (_repull_history.get(skill_name) or [])
+                  if now - t < window]
+        used = len(stamps) + 1
+        if used <= cap:
+            stamps.append(now)
+        _repull_history[skill_name] = stamps
+    return used <= cap, used, cap
+
+def reset_skill_repull_window() -> None:
+    """清空限速窗口（仅测试与运维手工复位使用）。"""
+    with _repull_guard:
+        _repull_history.clear()
+
+def repull_registered_skill(skills_root: str, skill_name: str, *,
+                            skill_id=0, scope: str = "", fetch_zip=None,
+                            source_dir: str = "", meta: dict | None = None,
+                            stage: str = "") -> dict:
+    """绑定技能未物化时按注册源重拉并二次物化（Issue #6695）。
+
+    只处理「注册源里有、本地没落下」这一事实。取包通道由调用方注入——worker 侧
+    是 claim 载荷里的预签名 URL / ``__obs_key__`` 代拉，direct 侧是服务端
+    ``get_skill_zip_bytes``——本函数不新增通道，只收口限速、原子物化与失败归类。
+
+    返回 ``status`` / ``cause`` / ``attempts`` / ``rate_limited`` / ``source`` /
+    ``detail``（外加 ``skill`` / ``skill_id`` / ``scope`` / ``stage`` 供轨迹留痕）：
+    ``cause == SKILL_REPULL_CAUSE`` 表示应归为可重试派发错误；
+    ``cause == SKILL_BINDING_CAUSE`` 表示应保持拒执行终态。
+    """
+    name = (skill_name or "").strip()
+    out = {"status": "failed", "cause": SKILL_BINDING_CAUSE, "attempts": 0,
+           "rate_limited": False, "source": "", "detail": "",
+           "skill": name, "skill_id": int(skill_id or 0),
+           "scope": str(scope or ""), "stage": stage or ""}
+    if not name or not skills_root:
+        out["detail"] = "no bound skill name or skills root; nothing to re-pull"
+        return out
+    # 注册源有无该技能的证据全部来自调用方载荷：skill_id / scope / 已下发的取包
+    # 通道。三者皆无说明绑定名在注册源里根本不存在，重拉无从下手。
+    if not (int(skill_id or 0) or str(scope or "").strip() or fetch_zip or source_dir):
+        out["detail"] = f"no registry record backs bound skill '{name}'; binding invalid"
+        return out
+    out["cause"] = SKILL_REPULL_CAUSE
+    allowed, used, cap = _repull_take_window(name, time.monotonic())
+    out["attempts"] = used
+    if not allowed:
+        out["status"] = "skipped"
+        out["rate_limited"] = True
+        out["detail"] = (f"re-pull throttled: {used}/{cap} attempts within "
+                         f"{_repull_int_env(REPULL_WINDOW_ENV, _REPULL_WINDOW_DEFAULT)}s "
+                         f"window; defer to next dispatch")
+        _log_fallback.warning(f"[skill] re-pull throttled: skill={name} "
+                              f"skill_id={out['skill_id']} scope={out['scope'] or '-'} "
+                              f"attempts={used}/{cap} stage={stage or '-'}")
+        return out
+    _meta = meta if isinstance(meta, dict) else {}
+    try:
+        if callable(fetch_zip):
+            raw = fetch_zip()
+            if raw:
+                ok, installed, reason = materialize_skill_zip_atomic(
+                    skills_root, raw, scope=out["scope"], meta=_meta)
+                out["source"] = "obs_zip"
+                if not ok:
+                    out["detail"] = (f"zip materialize failed: {reason}")[:300]
+                elif name not in installed:
+                    out["detail"] = (f"registry package lacks bound skill '{name}' "
+                                     f"(installed: {', '.join(installed[:5])})")[:300]
+                else:
+                    ok = True
+            else:
+                ok = False
+                out["detail"] = "registry zip fetch returned no content"
+        else:
+            ok = False
+            out["detail"] = ("dispatch carried no fetch channel for the bound skill; "
+                             "the next dispatch re-issues it")
+        if not ok and source_dir:
+            ok2, reason2 = materialize_skill_dir_atomic(
+                skills_root, name, source_dir, scope=out["scope"], meta=_meta)
+            out["source"] = out["source"] or "registry_dir"
+            if ok2:
+                ok = True
+                out["detail"] = ""
+            elif not out["detail"]:
+                out["detail"] = (f"registry dir materialize failed: {reason2}")[:300]
+        if ok and not os.path.isfile(os.path.join(skills_root, name, "SKILL.md")):
+            ok = False
+            out["detail"] = f"bound skill '{name}' still absent after re-pull"
+    except Exception as e:  # noqa: BLE001 - 重拉是自愈通道，不得逃逸成未捕获异常
+        ok = False
+        out["detail"] = f"re-pull raised: {e}"[:300]
+    out["status"] = "ok" if ok else "failed"
+    _log_fallback.warning(
+        f"[skill] re-pull {'ok' if ok else 'failed'}: skill={name} "
+        f"skill_id={out['skill_id']} scope={out['scope'] or '-'} "
+        f"source={out['source'] or '-'} attempts={used}/{cap} "
+        f"stage={stage or '-'} detail={(out['detail'] or '-')[:200]}")
+    return out
+
 CLI_REFERENCE_DIRNAME = "_cli-reference"
 CLI_REFERENCE_ROLES = frozenset(("vod", "issue", "coding", "qa", "sre", "chat"))
 CLI_REFERENCE_SHIPPED_FILES = ("grape-cli-reference.md", "grape-cli-installation.md")
@@ -749,20 +880,27 @@ def _with_skill_diagnostics(sv: dict, skill_dir: str, bound: str,
     return sv
 
 def skill_mismatch_error(sv: dict) -> str:
-    _reason = (sv or {}).get("reason") or "skill consistency check failed"
-    msg = f"[skill_mismatch] {_reason}"
+    sv = sv or {}
+    _reason = sv.get("reason") or "skill consistency check failed"
+    # Issue #6695：只有「注册源在、本轮没落地」才带原因码——它让失败归类走可重试派发错误
+    # （换引擎/worker 重派），而非落永久判死。绑定非法保持原文案不变。
+    _cause = str(sv.get("cause") or "").strip()
+    if _cause == SKILL_REPULL_CAUSE:
+        msg = f"[skill_mismatch] {SKILL_REPULL_CAUSE}: {_reason}"
+    else:
+        msg = f"[skill_mismatch] {_reason}"
     # Issue #6862：拒跑现场自重述 reason 的对象名升级为可定位事实——期望目录（绝对路径）
     # /实际目录内容/失败类别/判定时刻/等待重探次数；缺字段时保持原样，不虚构。
     _diag: list = []
-    if (sv or {}).get("expected_dir"):
+    if sv.get("expected_dir"):
         _diag.append(f"expected_dir={sv['expected_dir']}")
-    if "contents" in (sv or {}):
+    if "contents" in sv:
         _diag.append(f"actual_contents=[{', '.join(sv.get('contents') or [])}]")
-    if (sv or {}).get("category"):
+    if sv.get("category"):
         _diag.append(f"category={sv['category']}")
-    if (sv or {}).get("checked_at"):
+    if sv.get("checked_at"):
         _diag.append(f"checked_at={sv['checked_at']}")
-    if "retries" in (sv or {}):
+    if "retries" in sv:
         _diag.append(f"retries={sv['retries']}")
     if not _diag:
         return msg

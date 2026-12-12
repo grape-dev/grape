@@ -10462,6 +10462,35 @@ def get_prompt_context(repo_key: str) -> str:
     return f"\n\n[Event History]\n{summary}\n"
 
 
+def _direct_repull_skill(skill_dir: str, skill_name: str, primary, meta: dict,
+                         mat: dict) -> dict:
+    """direct 侧按注册源重拉绑定技能（Issue #6695）。
+
+    取包通道就是本函数已在用的同一来源解析（``primary``：OBS zip / 注册目录 /
+    官方目录），不新增通道。拉到即重新物化；拉不到则返回可重试原因码，供失败
+    归类判为派发错误（换引擎/worker 重派）而非任务内容错误。
+    """
+    from src.domains.runtime.engine.skill_materialize import repull_registered_skill
+    meta = meta or {}
+    kind, payload = ("", "")
+    try:
+        kind, payload = primary()
+    except Exception as _e:
+        log.warning(f"direct skill re-pull source resolve failed for {skill_name}: {_e}")
+    _out = repull_registered_skill(
+        skill_dir, skill_name,
+        skill_id=int(meta.get("skill_id") or 0),
+        scope=str(meta.get("scope") or ""),
+        fetch_zip=(lambda: payload) if kind == "zip" and payload else None,
+        source_dir=payload if kind == "dir" and payload else "",
+        meta=mat if isinstance(mat, dict) else {}, stage="direct")
+    log.warning(f"direct skill re-pull {skill_name}: status={_out.get('status')} "
+                f"source={_out.get('source') or '-'} attempts={_out.get('attempts')} "
+                f"cause={_out.get('cause') or '-'} "
+                f"detail={(_out.get('detail') or '-')[:200]}")
+    return _out
+
+
 def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_name: str,
                                 evt: dict, issue_id: str, prompt: str,
                                 engine_name: str = "") -> str:
@@ -10654,6 +10683,20 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 skill_type=agent_type, skill_id=lambda: _primary_meta.get("skill_id") or 0)
             # 降级标注写入 evt（_execute_agent_inner 落事件 agent_logs）
             evt["_skill_materialize"] = _mat
+            # Issue #6695：官方包回退也失败 → 按注册源再拉一次（限速）。拉到即重新
+            # 物化，缺失结论不再成立；拉不到则原因码留给一致性门禁与失败归类，
+            # 由派发侧换引擎/worker 重派，而不是记一次任务内容错误。
+            if _mat.get("status") == "degraded":
+                _rp = _direct_repull_skill(skill_dir, skill_name, _skill_primary,
+                                           _primary_meta, _mat)
+                evt["_skill_repull"] = _rp
+                if _rp.get("status") == "ok":
+                    _mat = dict(_mat)
+                    _mat.update({"status": "recovered",
+                                 "detail": f"re-pulled from registry ({_rp.get('source')})",
+                                 "repull": {k: _rp.get(k) for k in
+                                            ("source", "attempts", "cause")}})
+                    evt["_skill_materialize"] = _mat
             if _mat.get("status") in ("fallback", "degraded"):
                 _id_hint = ""
                 if _mat.get("skill_id"):
@@ -10701,7 +10744,8 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                         f"failed for engine '{engine_name}': {_ede}")
         try:
             from src.domains.runtime.engine.skill_materialize import (
-                verify_skill_execution_consistency, SKILL_CONSISTENCY_KEY)
+                verify_skill_execution_consistency, SKILL_CONSISTENCY_KEY,
+                SKILL_REPULL_CAUSE as _REPULL_CAUSE)
             # Issue #3914 D：与 worker 侧同口径——本次物化走了明示回退（#617 官方检查器）
             # 时把替身技能名传给门禁（declared_fallback），否则门禁会按「本地缓存残留」拒绝，
             # 而 worker 侧同样场景是靠 task["skill_fallback"] 放行的（口径不一致 → QA 断链）。
@@ -10715,20 +10759,29 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                     and _mat.get("skill_name")):
                 _mat_fb = {"skill_name": _mat["skill_name"],
                            "skill_id": _mat.get("skill_id") or 0}
-            evt[SKILL_CONSISTENCY_KEY] = verify_skill_execution_consistency(
+            _sv = verify_skill_execution_consistency(
                 skill_name or "", skill_dir, skill_fallback=_mat_fb,
                 extra_scan_dirs=_extra_dirs,
                 skill_origin=str(evt.get("_skill_origin") or ""))
+            # Issue #6695：注册源在、本轮没落地 → 判定带上可重试原因码，拒执行文案
+            # 才能被失败归类认成派发错误（换引擎/worker 重派）；绑定非法不带码。
+            _rp = evt.get("_skill_repull") or {}
+            if _sv.get("ok") is False and str(_rp.get("cause") or "") == _REPULL_CAUSE:
+                _sv = dict(_sv)
+                _sv["cause"] = _REPULL_CAUSE
+                _sv["reason"] = (f"{_sv.get('reason') or ''} | re-pull: "
+                                 f"{_rp.get('detail') or _rp.get('status')} "
+                                 f"(attempts={_rp.get('attempts') or 0})")
+            evt[SKILL_CONSISTENCY_KEY] = _sv
             # Issue #6862：判定事实按 worker 门禁同一条日志行留痕（来源含
             # materialized/rematerialized 与等待重试次数），双路径对外只此一口径。
-            _verdict = evt.get(SKILL_CONSISTENCY_KEY) or {}
             from src.domains.runtime.engine.task_log_stream import (
                 build_skill_source_message)
             log.info(f"direct skill consistency [Agent:{agent_type}|repo:{repo_key}]: "
                      + str((build_skill_source_message(
-                         _verdict.get("bound", ""), _verdict.get("actual", ""),
-                         _verdict.get("source", ""), ok=_verdict.get("ok", True),
-                         reason=_verdict.get("reason", ""),
+                         _sv.get("bound", ""), _sv.get("actual", ""),
+                         _sv.get("source", ""), ok=_sv.get("ok", True),
+                         reason=_sv.get("reason", ""),
                          source_info=(_mat or {}).get("source") or None,
                          drift=(_mat or {}).get("drift") or None).get("data") or {}
                      ).get("text") or ""))

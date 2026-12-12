@@ -71,6 +71,10 @@ AUTH_CONFIG = "auth_config"
 CONFIG_ERROR = "config_error"
 QUOTA_EXHAUSTED = "quota_exhausted"
 TASK_FAILURE = "task_failure"
+#: Issue #6695：绑定技能未物化且注册源重拉未落地——技能在注册源里、只是本轮工位
+#: 没落下，换引擎或换 worker 重派会重新下发取包通道并重新物化，属派发途中的错误
+#: 而非任务内容错误（注册源根本没有该技能才落 TASK_FAILURE 终态）。
+SKILL_MATERIALIZE = "skill_materialize_transient"
 
 MODEL_CONFIG_ALERT = "MODEL_CONFIG_ALERT"
 #: 累计窗口（秒）：24h 内反复命中同一配置错位才算「配置故障」，跨窗重置
@@ -80,7 +84,8 @@ MODEL_CONFIG_ALERT_ESCALATE_AT = 2
 #: 日志签名（Loki/值班可 `|= "[MODEL_CONFIG_ALERT]"` 检索，与 #1985 引擎离线熔断区分）
 MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
-_RETRYABLE = (TRANSIENT, INFRA, EMPTY_OUTPUT, DISPATCH_UNREACHABLE)
+_RETRYABLE = (TRANSIENT, INFRA, EMPTY_OUTPUT, DISPATCH_UNREACHABLE,
+              SKILL_MATERIALIZE)
 
 #: 失败摘要读取的 errors 记录码（fail_task / complete_task / direct_executor 共用
 #: 单一事实源）。终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
@@ -191,6 +196,11 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
                     "category": "config_error"}
     except Exception:
         pass
+    # Issue #6695：技能物化失败的原因码优先于文本永久特征——拒执行文案含
+    # "not materialized" 一类措辞，会被下面的 _PERMANENT_CAUSE_RE 误判成永久。
+    if _txt and SKILL_MATERIALIZE in _txt:
+        return {"error_class": SKILL_MATERIALIZE, "transient": True, "reason": _txt[:300],
+                "category": "skill_materialize"}
     # Issue #3820：模型名不存在（404 + Model not found）→ config_error，不可重试
     if _txt:
         try:
