@@ -455,7 +455,7 @@ function dotColor(i) {
           : sc === 5
             ? '#8e8e93'
             : sc === 6
-              ? '#d97706'
+              ? 'var(--chart-warn)'
               : '#9a9aa0'
 }
 function failedNodeName(i) {

@@ -2000,8 +2000,8 @@ const agentStatusCardHtml = computed(() => {
     completed: { color: 'var(--g)', bg: 'var(--g)', icon: '✓', label: t('agent_status.completed') },
     failed: { color: '#ef4444', bg: '#ef4444', icon: '✕', label: t('agent_status.failed') },
     failed_passed: {
-      color: '#d97706',
-      bg: '#d97706',
+      color: 'var(--chart-warn)',
+      bg: 'var(--chart-warn)',
       icon: '!',
       label: t('agent_status.failed_passed'),
     },
@@ -2157,7 +2157,7 @@ const pipelineCardHtml = computed(() => {
           : isFailed
             ? 'var(--r)'
             : isPassedFail
-              ? '#d97706'
+              ? 'var(--chart-warn)'
               : isCancelledN
                 ? 'var(--t3)'
                 : isSkipped
@@ -2170,7 +2170,7 @@ const pipelineCardHtml = computed(() => {
           : isFailed
             ? 'var(--r)'
             : isPassedFail
-              ? '#d97706'
+              ? 'var(--chart-warn)'
               : isCancelledN
                 ? 'var(--t3)'
                 : isSkipped
@@ -2202,7 +2202,7 @@ const pipelineCardHtml = computed(() => {
       html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
       html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
       if (isPassedFail) {
-        html += `<span style="font-size:10px;color:#d97706;margin-left:4px">${esc(tp('status_failed_passed'))}</span>`
+        html += `<span style="font-size:10px;color:var(--chart-warn);margin-left:4px">${esc(tp('status_failed_passed'))}</span>`
       }
       html += '</span>'
       html += '</div>'
