@@ -223,6 +223,73 @@ def _read_task_issue_id(session_key: str) -> str | None:
     return None if not row else str(row[0] or "")
 
 
+def _task_issue_card_exists(session_key: str, repo_key: str, issue_id: int) -> bool | None:
+    """任务 Issue 号存在性探测（Issue #6690）：本地 issue 卡表按 repo+编号查。
+
+    只读路由与 `_read_task_issue_id` 同源（sqlite 快路径 / runtime 域路由），保证
+    探测读到的是同一个库。返回 None 表示探测通道不可达（最小快照库无 issue 表、
+    库不可用）——维持旧口径按可解析处理；False 表示该库确实没有此 Issue 的卡片。
+    """
+    try:
+        from src.kernel import session_manager as sm
+    except Exception as e:
+        log.warning(f"release guard: session_manager unavailable: {e}")
+        return None
+
+    def _query(conn, card_sql, repo_sql):
+        rk = str(repo_key or "").strip()
+        if not rk:
+            row = conn.execute(repo_sql, (session_key,)).fetchone()
+            rk = str((row[0] if row else "") or "").strip()
+        if not rk:
+            return None
+        return bool(conn.execute(card_sql, (rk, issue_id)).fetchone())
+
+    mysql_backend = False
+    try:
+        mysql_backend = bool(sm._is_mysql_backend())
+    except Exception as e:
+        log.warning(f"release guard: db backend probe failed, assume sqlite: {e}")
+    db_path = "" if mysql_backend else str(getattr(sm, "_db_path", "") or "")
+    if db_path and os.path.exists(db_path):
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+            try:
+                return _query(conn, "SELECT 1 FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
+                              "SELECT repo_key FROM agent_tasks WHERE id=?")
+            finally:
+                conn.close()
+        except Exception as e:  # noqa: BLE001 - 快照库无 issue 表等不可达 → 探测不可用
+            log.debug(f"release guard: card probe fastpath unavailable "
+                      f"({session_key}): {e}")
+            return None
+    try:
+        from src.kernel import db_registry
+        from src.kernel.db import t_runtime
+
+        own_dsn = db_registry.uses_own_dsn("runtime")
+        domain_conn = db_registry.domain_db("runtime")
+        own = own_dsn and domain_conn is not None
+        if own:
+            db = domain_conn
+            lock = db_registry.domain_lock("runtime")
+            card_sql = "SELECT 1 FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1"
+            repo_sql = "SELECT repo_key FROM agent_tasks WHERE id=?"
+        else:
+            db = domain_conn or sm.db
+            db_registry.warn_if_cross_domain_fallback("runtime")
+            lock = sm.db_lock
+            card_sql = (f"SELECT 1 FROM {t_runtime('issue')} "
+                        f"WHERE repo_key=? AND issue_number=? LIMIT 1")
+            repo_sql = f"SELECT repo_key FROM {t_runtime('agent_tasks')} WHERE id=?"
+        with lock:
+            return _query(db.cursor(), card_sql, repo_sql)
+    except Exception as e:  # noqa: BLE001 - 探测失败按不可用处理（fail-open，不改旧口径）
+        log.warning(f"release guard: task issue existence probe skipped "
+                    f"({session_key}): {e}")
+        return None
+
+
 def resolve_session_task_issue(user: dict) -> int | None:
     if not user or not is_worker_session(user):
         return None
@@ -234,13 +301,37 @@ def resolve_session_task_issue(user: dict) -> int | None:
     raw = str(_read_task_issue_id(session_key) or "").strip()
     if not raw or raw.startswith("#pr_") or raw.startswith("autopilot-") or "pr_" in raw:
         return None
-    m = re.search(r"(\d+)", raw)
-    if not m:
+    # Issue #6690：编号判据复用 kernel 唯一口径（issue_ident），不再 re.search 抠数字——
+    # 形态非法或本地无卡片的号（如路由串号落到的 #999999）解析阶段 fail-fast：按
+    # originating task 落结构化告警后判为「无任务上下文」，不再冒充任务 Issue 参与断言。
+    from src.kernel.issue_ident import normalize_issue_ident
+
+    norm = normalize_issue_ident(raw)
+    if not norm:
+        log.warning(
+            f"release guard: invalid task issue ident fail-fast "
+            f"reason=invalid_task_issue session_key={session_key or '-'} "
+            f"target_ident={raw}"
+        )
         return None
-    issue_id = int(m.group(1))
+    if not norm.isdigit():
+        # 平台字符串 ident（gitee IK*）无数字编号可比，维持无法解析口径。
+        return None
+    issue_id = int(norm)
     # QA 复审 R2：`#0`/`0` 是「无 Issue 上下文」的缺省占位，必须按 None（不校验）处理；
     # 若当作 0 参与断言，该会话所有正文写入/PR 标题引用都会被 409 拦死。
-    return issue_id if issue_id > 0 else None
+    if issue_id <= 0:
+        return None
+    exists = _task_issue_card_exists(
+        session_key, str((user or {}).get("repo_key") or ""), issue_id)
+    if exists is False:
+        log.warning(
+            f"release guard: task issue not found fail-fast "
+            f"reason=invalid_task_issue session_key={session_key or '-'} "
+            f"target_ident={norm} repo_key={str((user or {}).get('repo_key') or '-')}"
+        )
+        return None
+    return issue_id
 
 
 _AUDIT_TABLE = "grape_t_release_guard_cross_issue_audit"
