@@ -6018,7 +6018,7 @@
           "git-repo"
         ],
         "summary": "Create PR comment",
-        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) falls back to the PR's linked Issue comments channel. Issue #6615: the fallback resolves the unique linked Issue (issues/inner_issue_nums/issue-N source branch, plus title #N minus the PR's own number) and never uses the PR number or body #N references; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
+        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) falls back to the PR's linked Issue comments channel. Issue #6615: the fallback resolves the unique linked Issue from the structured signals the provider returns (issues/inner_issue_nums when present) and the issue-N source branch, plus title #N minus the PR's own number, and never uses the PR number or body #N references; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
         "operationId": "gitrepo_pulls_comments_create",
         "parameters": [
           {
@@ -42496,9 +42496,9 @@
         "operationId": "gitrepo_pulls_comments_create",
         "field": "405 回退语义",
         "was": "405 (PR merged) 回退到同号 Issue 评论端点，PR 号当 Issue 号用",
-        "now": "405 回退先解析唯一关联 Issue（结构信号并集 + title #N，排除自号），无关联/歧义返回 422 + error_code=pr_comment_no_linked_issue",
+        "now": "405 回退先解析唯一关联 Issue（结构信号并集 + title #N，排除自号），无关联/歧义返回 422 + error_code=pr_comment_no_linked_issue；PR 详情拉取失败无法解析关联 Issue 时返回 422 + error_code=pr_comment_linked_issue_unresolved",
         "reason": "#6615 PR 与 Issue 号段独立，同号回退可能写到无关 Issue——fail-closed",
-        "migration": "调用方遇 422 pr_comment_no_linked_issue → PR 无可回退的关联 Issue，须直接到 Issue 评论",
+        "migration": "调用方遇 422 pr_comment_no_linked_issue → PR 无可回退的关联 Issue，须直接到 Issue 评论；遇 422 pr_comment_linked_issue_unresolved → PR 详情拉取失败，可稍后重试或直接到 Issue 评论",
         "since": "2.3.1rc1",
         "pr": "#3671"
       },
@@ -42556,6 +42556,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "a127333867",
-  "x-generated-at": "2026-12-12T16:13:56.886579+00:00"
+  "x-source-commit": "76015ba84c",
+  "x-generated-at": "2026-12-12T16:47:33.424891+00:00"
 }
