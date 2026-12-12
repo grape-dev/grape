@@ -949,16 +949,6 @@
       },
       {
         "operationId": "gitrepo_issues_comments_create",
-        "field": "comment_id 形态校验",
-        "was": "comment_id 接受任意字符串形态，非法值静默透传上游后返回不可读的 400/500",
-        "now": "comment_id 仅接受数字 note_id（推荐）或 create 响应返回的 32 位 hex id（兼容形态，服务端解析为 note_id）；其余形态返回 422 + 可读错误信息",
-        "reason": "#6583 评论回写链路——非法 comment_id 透传上游的 400/500 不可区分调用方错误与上游故障，422 显式标注调用方问题",
-        "migration": "调用方传 comment_id 时确保为数字 note_id 或 create 响应的 hex id；遇 422 检查 id 格式",
-        "since": "2.3.1rc1",
-        "pr": "#3671"
-      },
-      {
-        "operationId": "gitrepo_issues_comments_create",
         "field": "评论持久化校验",
         "was": "上游返回 2xx 即视为评论创建成功，不验证评论是否真正落库",
         "now": "上游 2xx 后按返回的 comment_id 回读验证；回读不到返回 502 + error_code=comment_not_persisted（含 upstream 响应摘要供诊断）",
