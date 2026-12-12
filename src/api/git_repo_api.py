@@ -5698,18 +5698,15 @@ def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
                     "reason": "verdict_comment_create_failed",
                     "message": str(getattr(exc, "detail", exc))[:400],
                     "fallback": fallback}
-        try:
-            _pr_detail = _vcs_req(
-                p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
-        except HTTPException as _lookup_err:
+        _linked, _lookup_status, _lookup_err = _resolve_pull_linked_issue(
+            p, owner, repo, number, token)
+        if _lookup_err is not None:
             return {"ok": False, "stage": "fallback_lookup", "http_status": status,
-                    "lookup_status": getattr(_lookup_err, "status_code", None),
+                    "lookup_status": _lookup_status,
                     "reason": "verdict_comment_linked_issue_unresolved",
                     "message": ("PR detail fetch failed; fail-closed, no verdict "
                                 "comment written"),
                     "fallback": fallback}
-        from src.domains.runtime.vcs.issue_ref_filter import unique_linked_issue
-        _linked = unique_linked_issue(_pr_detail)
         if _linked is None:
             return {"ok": False, "stage": "fallback_lookup", "http_status": status,
                     "reason": "verdict_comment_no_linked_issue",
@@ -5957,8 +5954,10 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
                          "commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. "
                          "Issue #754: GitCode 405 (PR already merged, not reviewable) falls back to the "
                          "PR's linked Issue comments channel. Issue #6615: the fallback resolves the "
-                         "unique linked Issue (issues/inner_issue_nums/issue-N source branch, plus title #N "
-                         "minus the PR's own number) and never uses the PR number or body #N references; "
+                         "unique linked Issue from the structured signals the provider returns "
+                         "(issues/inner_issue_nums when present) and the issue-N source branch, "
+                         "plus title #N minus the PR's own number, and never uses the PR number or "
+                         "body #N references; "
                          "unresolved/ambiguous link returns 422 "
                          "pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail "
                          "lookup itself fails) without writing to a same-number Issue. "
@@ -6009,11 +6008,9 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
             # self number, same口径 as pending-merge scan), then write to the unique linked
             # Issue; no link or ambiguous -> fail-closed, never use PR number as Issue number.
             # Issue #6584: track cross-object fallback in _target_scope + _fallback_info.
-            try:
-                _pr_detail = _vcs_req(
-                    p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
-            except HTTPException as _lookup_err:
-                _lookup_status = getattr(_lookup_err, "status_code", None)
+            _linked_number, _lookup_status, _lookup_err = _resolve_pull_linked_issue(
+                p, owner, repo, number, _token)
+            if _lookup_err is not None:
                 log.warning(f"PR comment 405 fallback aborted: pulls get failed "
                             f"pr={number} lookup_status={_lookup_status}")
                 raise HTTPException(status_code=422, detail={
@@ -6027,10 +6024,6 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
                                 f"fail-closed, no comment written. "
                                 f"Please comment on the linked Issue directly."),
                 }) from _lookup_err
-            from src.domains.runtime.vcs.issue_ref_filter import (
-                unique_linked_issue,
-            )
-            _linked_number = unique_linked_issue(_pr_detail)
             if _linked_number is None:
                 log.warning(f"PR comment 405 fallback aborted: no unambiguous "
                             f"linked issue pr={number}")
@@ -6201,6 +6194,23 @@ def _comment_scope_paths(p: str, scope: str, number: int | str) -> tuple[str, st
 def _pull_comment_primary_scope(p: str) -> str:
     """PR 评论创建同源通道：github=issues（issue 评论端点），其余=pulls。"""
     return "issues" if _pr_comment_endpoint(p) == "issues" else "pulls"
+
+
+def _resolve_pull_linked_issue(p: str, owner: str, repo: str, number: int,
+                               token: str) -> tuple[int | None, int | None, Exception | None]:
+    """解析 PR 评论 404/405 回退的唯一关联 Issue，供终裁与创建两入口复用。
+
+    取 PR 原始详情后交给 ``unique_linked_issue`` 统一关联口径，避免任一处自行实现
+    导致口径分叉。返回 ``(linked, lookup_status, lookup_error)``：``lookup_error``
+    非空表示详情读取失败；``linked`` 为空且无错误表示无唯一关联 Issue（fail-closed）。
+    """
+    try:
+        _pr_detail = _vcs_req(
+            p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
+    except HTTPException as exc:
+        return None, getattr(exc, "status_code", None), exc
+    from src.domains.runtime.vcs.issue_ref_filter import unique_linked_issue
+    return unique_linked_issue(_pr_detail), None, None
 
 
 def _normalize_comment_id_or_422(comment_id: str) -> str:
