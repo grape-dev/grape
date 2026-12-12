@@ -6018,7 +6018,7 @@
           "git-repo"
         ],
         "summary": "Create PR comment",
-        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) automatically falls back to POST /issues/{number}/comments (equivalent trace channel, PR-is-issue semantics). Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
+        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) falls back to the PR's linked Issue comments channel. Issue #6615: the fallback resolves the unique linked Issue (issues/inner_issue_nums/issue-N source branch, plus title #N minus the PR's own number) and never uses the PR number or body #N references; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
         "operationId": "gitrepo_pulls_comments_create",
         "parameters": [
           {
@@ -7714,6 +7714,16 @@
             "schema": {
               "type": "integer",
               "title": "Seq"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Task Id"
             }
           }
         ],
@@ -17019,6 +17029,59 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/a2a/base-sha/resolve": {
+      "post": {
+        "tags": [
+          "webhook",
+          "a2a"
+        ],
+        "summary": "Resolve target base sha for a dispatch card (Issue #6609)",
+        "description": "Resolves the target base sha for a build-PR dispatch card (pr_number=0): PR base.sha -> target branch tip -> existing snapshot. A hit is written back to the latest a2a_event of the issue/pr anchor (clearing target_base_sha_unresolved); a miss returns an explicit error code and never falls back to the repo default branch. Accepts JWT/session token/API key (public).",
+        "operationId": "a2a_base_sha_resolve",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2ABaseShaResolveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/a2a": {
       "post": {
         "tags": [
@@ -21818,7 +21881,7 @@
           "issues"
         ],
         "summary": "Agent declares issue awaiting-input (待澄清)",
-        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history).",
+        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed) which must be reactivated first; the failing branch echoes current_status and has no side effects (status unchanged, no conversation write, no card).",
         "operationId": "issues_awaiting-input",
         "parameters": [
           {
@@ -21843,10 +21906,51 @@
         },
         "responses": {
           "200": {
-            "description": "Successful Response",
+            "description": "ok:true; changed:true status=awaiting_input on real transition, or changed:false reason=already_awaiting_input when idempotently already waiting.",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "409": {
+            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; message asks to reactivate the task first; no side effects (status unchanged, no conversation write, no card).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "detail": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "integer",
+                          "example": 409
+                        },
+                        "ok": {
+                          "type": "boolean",
+                          "example": false
+                        },
+                        "reason": {
+                          "type": "string",
+                          "enum": [
+                            "terminal_status",
+                            "not_transitionable"
+                          ]
+                        },
+                        "current_status": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "suggestion": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           },
@@ -34551,6 +34655,61 @@
   },
   "components": {
     "schemas": {
+      "A2ABaseShaResolveBody": {
+        "properties": {
+          "repository": {
+            "type": "string",
+            "title": "Repository",
+            "description": "Repository in 'owner/repo' format.",
+            "default": ""
+          },
+          "issue_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue Number",
+            "description": "Issue anchor. When event_seq is omitted the latest a2a_event of this Issue is backfilled with the resolved snapshot."
+          },
+          "pr_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Number",
+            "description": "Optional PR anchor; its base.sha is the first resolution source."
+          },
+          "target_branch": {
+            "type": "string",
+            "title": "Target Branch",
+            "description": "Target branch; its remote tip is used when PR base.sha is absent.",
+            "default": ""
+          },
+          "event_seq": {
+            "type": "integer",
+            "title": "Event Seq",
+            "description": "Optional exact event seq to backfill; takes precedence over the issue/pr anchor lookup.",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "A2ABaseShaResolveBody",
+        "description": "Issue #6609：目标 base sha 重新解析请求（pr_number=0 的建 PR 卡闭环入口）。"
+      },
       "A2AHandoffBody": {
         "properties": {
           "agent": {
@@ -42154,6 +42313,7 @@
   "x-changelog": {
     "version": "2.3.1rc1",
     "added": [
+      "/api/a2a/base-sha/resolve",
       "/api/chat/file/{conv_id}/{filename}",
       "/api/devbox/credentials",
       "/api/devbox/credentials/install-status",
@@ -42311,11 +42471,51 @@
         "migration": "判断托管成功改看 is_hosted/host_status，不要仅凭 HTTP 200",
         "since": "2.3.1rc1",
         "pr": "#3572"
+      },
+      {
+        "operationId": "issues_awaiting-input",
+        "field": "non-transitionable state response",
+        "was": "非可迁移状态（completed/cancelled/failed）的失败行为未标准化——调用方无法区分终态与中间态",
+        "now": "409 ok:false + reason=terminal_status（completed/cancelled）/ reason=not_transitionable（failed 等，须先 reactivate）；detail 回带 current_status，无副作用（状态不变、不写会话、不发卡片）",
+        "reason": "#6583 派发链路闭环——awaiting-input 对终态/非可迁移态的失败须可区分，否则 agent 反复重试终态 issue 产生无效事件",
+        "migration": "调用方遇 409 检查 reason：terminal_status → 停止重试（issue 已完结）；not_transitionable → 先调 reactivate 再重试",
+        "since": "2.3.1rc1",
+        "pr": "#3671"
+      },
+      {
+        "operationId": "gitrepo_issues_comments_create",
+        "field": "评论持久化校验",
+        "was": "上游返回 2xx 即视为评论创建成功，不验证评论是否真正落库",
+        "now": "上游 2xx 后按返回的 comment_id 回读验证；回读不到返回 502 + error_code=comment_not_persisted（含 upstream 响应摘要供诊断）",
+        "reason": "#6584 上游 2xx 但评论未落库的静默成功——agent 误判评论已发送，后续操作基于错误前提",
+        "migration": "调用方遇 502 comment_not_persisted → 评论未落库，须重试；不可将 502 视为上游临时故障忽略",
+        "since": "2.3.1rc1",
+        "pr": "#3671"
+      },
+      {
+        "operationId": "gitrepo_pulls_comments_create",
+        "field": "405 回退语义",
+        "was": "405 (PR merged) 回退到同号 Issue 评论端点，PR 号当 Issue 号用",
+        "now": "405 回退先解析唯一关联 Issue（结构信号并集 + title #N，排除自号），无关联/歧义返回 422 + error_code=pr_comment_no_linked_issue",
+        "reason": "#6615 PR 与 Issue 号段独立，同号回退可能写到无关 Issue——fail-closed",
+        "migration": "调用方遇 422 pr_comment_no_linked_issue → PR 无可回退的关联 Issue，须直接到 Issue 评论",
+        "since": "2.3.1rc1",
+        "pr": "#3671"
+      },
+      {
+        "operationId": "gitrepo_pulls_comments_create",
+        "field": "评论持久化校验",
+        "was": "上游 2xx 即视为评论创建成功，不验证评论是否真正落库",
+        "now": "上游 2xx 后按返回的 comment_id 回读验证；回读不到返回 502 + error_code=comment_not_persisted（含 upstream 响应摘要供诊断）",
+        "reason": "#3608/#6584 上游 2xx 但评论未落库的静默成功——agent 误判评论已发送",
+        "migration": "调用方遇 502 comment_not_persisted → 评论未落库，须重试",
+        "since": "2.3.1rc1",
+        "pr": "#3671"
       }
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 452,
+  "x-endpoint-count": 453,
   "x-groups": [
     "a2a",
     "agents",
@@ -42356,8 +42556,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "9c5bc6cc6c",
-  "x-generated-at": "2026-12-12T13:36:12.488170+00:00",
-  "change_reason": "新增场景市场 reaction/practices/wishes 端点",
-  "updated_at": "2026-12-12T13:36:12.493465+00:00"
+  "x-source-commit": "a127333867",
+  "x-generated-at": "2026-12-12T16:13:47.499240+00:00",
+  "change_reason": "#6609 register a2a base-sha resolve endpoint and rebase integrity baseline",
+  "updated_at": "2026-12-12T16:13:47.504625+00:00"
 }
