@@ -18,6 +18,16 @@ FAILURE_CATEGORY = "sandbox_resource"
 REASON_THROTTLED = "throttled"
 REASON_NO_MORE_RESOURCE = "no_more_resource"
 REASON_PLATFORM_RESOURCE = "platform_resource"
+# Issue #6587：沙箱驱逐 / 宿主 OOM / 外部 SIGKILL 属基础设施故障，有限次回队，
+# 不直接计入单据 failed。
+REASON_SANDBOX_EVICT = "sandbox_evict"
+
+
+def _evict_retry_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("SANDBOX_EVICT_RETRY_LIMIT", "2")))
+    except (TypeError, ValueError):
+        return 2
 
 _KILLED_ERROR_TYPES = ("ProcessKilled", "SandboxEvicted")
 
@@ -76,6 +86,17 @@ def classify_failure(failure_info: Optional[dict] = None, *,
     _msg = str(info.get("message") or "")
     _reason = _marker(_msg) or _marker(error)
     if not _reason:
+        # Issue #6587：资源码不在场时识别沙箱驱逐/宿主 OOM/外部 SIGKILL。判定复用
+        # watchdog_redispatch_guard 单源，避免与巡检侧各写一套归因口径。
+        try:
+            from src.api.watchdog_redispatch_guard import classify_infra_failure
+            _ev = classify_infra_failure(info, exit_code=exit_code, result=str(error or ""))
+        except Exception:  # noqa: BLE001 - 归因失败回落既有「非 infra」口径
+            _ev = {"infra": False}
+        if _ev.get("infra"):
+            return {"infra": True, "reason": REASON_SANDBOX_EVICT,
+                    "matched": _ev.get("cause") or REASON_SANDBOX_EVICT, "error_type": _et,
+                    "evict_evidence": _ev.get("evidence") or ""}
         return {"infra": False, "reason": "", "matched": "", "error_type": _et}
     try:
         _code = int(exit_code) if exit_code is not None else None
@@ -104,7 +125,8 @@ def _append_stats(task_id: str, *, reason: str, provider: str, error: str = "",
     from src.kernel.db_registry import transaction_for
 
     now = _now_iso()
-    out = {"throttled_count": 0, "resource_count": 0, "requeue_count": 0}
+    out = {"throttled_count": 0, "resource_count": 0, "requeue_count": 0,
+           "evict_count": 0}
     try:
         import contextlib
         with (contextlib.nullcontext(cursor) if cursor is not None
@@ -132,9 +154,12 @@ def _append_stats(task_id: str, *, reason: str, provider: str, error: str = "",
                     "throttled_count": int(prior.get("throttled_count") or 0),
                     "resource_count": int(prior.get("resource_count") or 0),
                     "requeue_count": int(prior.get("requeue_count") or 0),
+                    "evict_count": int(prior.get("evict_count") or 0),
                 }
                 if reason == REASON_THROTTLED:
                     out["throttled_count"] += 1
+                elif reason == REASON_SANDBOX_EVICT:
+                    out["evict_count"] += 1
                 else:
                     out["resource_count"] += 1
                 if requeued:
@@ -146,6 +171,7 @@ def _append_stats(task_id: str, *, reason: str, provider: str, error: str = "",
                     "throttled_count": out["throttled_count"],
                     "resource_count": out["resource_count"],
                     "requeue_count": out["requeue_count"],
+                    "evict_count": out["evict_count"],
                     "first_seen_at": prior.get("first_seen_at") or now,
                     "last_seen_at": now,
                     "last_error": str(error or "")[:300],
@@ -241,6 +267,20 @@ def _requeue_for_infra(task_id: str, *, reason: str, provider: str, error: str =
     return ok
 
 
+def _evict_attempts(task_id: str) -> int:
+    """读取本任务已发生的基础设施驱逐回队次数（用于有限重派预算）。"""
+    try:
+        from src.kernel.db_registry import cursor_for
+        with cursor_for("runtime") as c:
+            row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        for entry in parse_errors(row[0] if row else None):
+            if isinstance(entry, dict) and entry.get("error_code") == STATS_CODE:
+                return int(entry.get("evict_count") or 0)
+    except Exception as e:  # noqa: BLE001 - 读取失败按 0 次处理
+        log.debug(f"sandbox_resource: read evict attempts failed for {task_id}: {e}")
+    return 0
+
+
 def handle_task_failure(task_id: str, task: Optional[dict], *, failure_info: Optional[dict] = None,
                         error: Any = "", exit_code: Any = None) -> Optional[str]:
     cls = classify_failure(failure_info, error=error, exit_code=exit_code)
@@ -256,6 +296,15 @@ def handle_task_failure(task_id: str, task: Optional[dict], *, failure_info: Opt
         log.info(f"sandbox_resource: task {task_id} already queued, skip late failed "
                  f"(reason={cls['reason']})")
         return "already_requeued"
+    if cls["reason"] == REASON_SANDBOX_EVICT:
+        # Issue #6587：驱逐/OOM 只在有限预算内回队，耗尽后回落判死（并由失败回执告警）。
+        _limit = _evict_retry_limit()
+        if _evict_attempts(task_id) >= _limit:
+            _append_stats(task_id, reason=cls["reason"], provider=provider, error=error,
+                          requeued=False)
+            log.warning(f"sandbox_resource: task {task_id} evict retry exhausted "
+                        f"(attempts>={_limit}), continue fail path")
+            return "exhausted"
     ok = _requeue_for_infra(task_id, reason=cls["reason"], provider=provider, error=error)
     if ok:
         log.info(f"sandbox_resource: task {task_id} requeued (reason={cls['reason']}, "

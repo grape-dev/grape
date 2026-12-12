@@ -5,6 +5,12 @@ from typing import Iterable
 
 from src.kernel.config import log
 
+from src.domains.runtime.pipeline.dispatch_closure import (
+    decision_fail,
+    decision_from_scene_check,
+    decision_proceed,
+)
+
 TASK_TYPE_REQUIRED_NODES: dict[str, tuple[str, ...]] = {
     "deploy-verify": ("sre",),
     "fix": ("coding",),
@@ -71,10 +77,12 @@ def check_scene_for_task(title: str, scene_id: str, repo_key: str = "") -> dict:
     nodes = scene_nodes(scene_id, repo_key)
     out["scene_found"] = bool(nodes)
     if not nodes:
+        out["decision"] = decision_from_scene_check(out)
         return out
     missing = _missing_nodes(nodes, required)
     out["missing"] = missing
     out["ok"] = not missing
+    out["decision"] = decision_from_scene_check(out)
     return out
 
 
@@ -132,6 +140,11 @@ def select_scene_for_task(title: str, repo_key: str,
         out["scene_id"] = candidates[0]["id"]
     else:
         out["mode"] = "no_match"
+    out["decision"] = (
+        decision_proceed("scene_routing") if out["mode"] != "no_match"
+        else decision_fail(
+            f"任务类型 [{prefix}] 未找到包含节点 {', '.join(required)} 的场景",
+            "scene_routing"))
     return out
 
 

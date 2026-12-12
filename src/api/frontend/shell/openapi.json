@@ -17903,6 +17903,258 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/scenes/market/wishes": {
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Submit scene market wish",
+        "description": "Records a user request for a new generic scene.",
+        "operationId": "scenes_market_wish_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SceneWishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/scenes/market/{market_id}/practices": {
+      "get": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "List scene practices",
+        "description": "Approved practice stories plus the caller's own pending ones.",
+        "operationId": "scenes_market_practices",
+        "parameters": [
+          {
+            "name": "market_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Market Id"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 10,
+              "title": "Page Size"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Share a scene practice",
+        "description": "Creates a pending practice story for the scene.",
+        "operationId": "scenes_market_practice_create",
+        "parameters": [
+          {
+            "name": "market_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Market Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScenePracticeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/scenes/market/{market_id}/reaction": {
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Set scene reaction",
+        "description": "One vote per user, up/down mutually exclusive; same vote cancels.",
+        "operationId": "scenes_market_reaction",
+        "parameters": [
+          {
+            "name": "market_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Market Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SceneReactionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/scenes/market/{market_id}": {
       "get": {
         "tags": [
@@ -34915,7 +35167,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34930,7 +35181,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34945,7 +35195,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34965,7 +35214,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35010,7 +35258,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35061,7 +35308,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35076,7 +35322,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35137,7 +35382,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35219,7 +35463,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35234,7 +35477,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -39963,6 +40205,47 @@
         "title": "SceneNodeSkillBody",
         "description": "节点级换技能：只改一个节点的 skill_id/skill，其余节点与字段原样保留。"
       },
+      "ScenePracticeRequest": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "description": {
+            "type": "string",
+            "title": "Description",
+            "default": ""
+          },
+          "how": {
+            "type": "string",
+            "title": "How",
+            "default": ""
+          },
+          "result": {
+            "type": "string",
+            "title": "Result",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "ScenePracticeRequest",
+        "description": "分享实践入参（Issue #6577，仅四项）。"
+      },
+      "SceneReactionRequest": {
+        "properties": {
+          "value": {
+            "type": "integer",
+            "title": "Value"
+          }
+        },
+        "type": "object",
+        "required": [
+          "value"
+        ],
+        "title": "SceneReactionRequest",
+        "description": "场景赞/踩入参（Issue #6577）：1=赞 / -1=踩 / 0=取消。"
+      },
       "SceneRecommendConfigBody": {
         "properties": {
           "fallback_scene": {
@@ -39995,6 +40278,33 @@
         },
         "type": "object",
         "title": "SceneTagsBody"
+      },
+      "SceneWishRequest": {
+        "properties": {
+          "scene_name": {
+            "type": "string",
+            "title": "Scene Name",
+            "default": ""
+          },
+          "problem": {
+            "type": "string",
+            "title": "Problem",
+            "default": ""
+          },
+          "expected_flow": {
+            "type": "string",
+            "title": "Expected Flow",
+            "default": ""
+          },
+          "contact": {
+            "type": "string",
+            "title": "Contact",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "SceneWishRequest",
+        "description": "市场留言入参（Issue #6577）。"
       },
       "SetDefaultSceneBody": {
         "properties": {
@@ -41868,6 +42178,9 @@
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
       "/api/runtime/runtimes/{runtime_id}/broadcast",
       "/api/runtime/sandbox-lifecycle-events",
+      "/api/scenes/market/wishes",
+      "/api/scenes/market/{market_id}/practices",
+      "/api/scenes/market/{market_id}/reaction",
       "/api/scenes/plugins/{agent_type}",
       "/api/scenes/skill-scope-repair",
       "/api/scenes/{scene_id}/custom-env/detect",
@@ -42002,7 +42315,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 449,
+  "x-endpoint-count": 452,
   "x-groups": [
     "a2a",
     "agents",
@@ -42043,6 +42356,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "1b259832b9",
-  "x-generated-at": "2026-12-12T12:19:33.843884+00:00"
+  "x-source-commit": "9c5bc6cc6c",
+  "x-generated-at": "2026-12-12T13:35:56.532258+00:00"
 }

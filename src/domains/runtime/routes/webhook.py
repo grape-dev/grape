@@ -2321,6 +2321,13 @@ def _enqueue_a2a_queued(repo_key: str, issue_number, agent_name: str, *,
         if _existing_v > 0:
             _blocking = [_existing_v]
     _blocking.sort()
+    # Issue #6675：同 fingerprint 恒落成同一条幂等键，避免同一派发语义
+    # 因显式键不同而各落一行、空键（NULL）绕过 events(repo_key, idempotency_key)
+    # 唯一约束。派发 fingerprint 存在时即为该键；只有缺失时才用显式键兜底。
+    _evt_payload = evt.get("payload") if isinstance(evt, dict) else {}
+    _dispatch_fp = (str(_evt_payload.get("dispatch_fingerprint") or "").strip()
+                    if isinstance(_evt_payload, dict) else "")
+    _queue_idem = _dispatch_fp or str(idem_key or "").strip()
     _payload = {
         "repository": repository, "account": account,
         "issue_number": issue_number, "pr_number": pr_number,
@@ -2329,8 +2336,9 @@ def _enqueue_a2a_queued(repo_key: str, issue_number, agent_name: str, *,
         "engine_config": engine_config if (target_scene_id or engine_config) else None,
         "ref_seq": ref_seq,
         "source_seq": ref_seq,
-        "idempotency_key": idem_key,
+        "idempotency_key": _queue_idem,
         "fingerprint": fingerprint,
+        "dispatch_fingerprint": _dispatch_fp,
         "queued": True,
         "_a2a_queue": {
             # existing_seq 保留兼容（取最早阻塞前序）；blocking_seqs 为全量约束。
@@ -2363,7 +2371,7 @@ def _enqueue_a2a_queued(repo_key: str, issue_number, agent_name: str, *,
     return append_queued_a2a_event(
         repo_key, issue_id=f"#{issue_number}", agent_type=agent_name,
         title=_title, summary=summary, payload=_payload,
-        context_key=context_key, idempotency_key=idem_key)
+        context_key=context_key, idempotency_key=_queue_idem)
 
 
 # Issue #514：非 POST 方法显式拒绝（405），防止落入 SPA catch-all 兜底返回 200 HTML，
@@ -3008,6 +3016,26 @@ class A2AHandoffBody(BaseModel):
                     "优先级：请求 > worker 进程 GRAPE_WORKSPACE_STRICT > 默认 1；非法值保持默认。"
                     "传 0 表示基线分叉无法自愈时降级为告警并继续复用工作区。")
 
+
+
+class A2ABaseShaResolveBody(BaseModel):
+    """Issue #6609：目标 base sha 重新解析请求（pr_number=0 的建 PR 卡闭环入口）。"""
+    repository: str = Field(
+        default="", description="Repository in 'owner/repo' format.")
+    issue_number: int | str | None = Field(
+        default=None,
+        description="Issue anchor. When event_seq is omitted the latest a2a_event "
+                    "of this Issue is backfilled with the resolved snapshot.")
+    pr_number: int | str | None = Field(
+        default=None,
+        description="Optional PR anchor; its base.sha is the first resolution source.")
+    target_branch: str = Field(
+        default="",
+        description="Target branch; its remote tip is used when PR base.sha is absent.")
+    event_seq: int = Field(
+        default=0,
+        description="Optional exact event seq to backfill; takes precedence over "
+                    "the issue/pr anchor lookup.")
 
 
 def _scene_node_order(repo_key: str, issue_number, default_scene_id: str = "default") -> dict:
@@ -3986,6 +4014,203 @@ def a2a_status_endpoint(request: Request,
             "suggested_idempotency_key": _suggested_key,
             "reason": _replay_reason,
             "queued": _queued, "queued_count": len(_queued)}
+
+
+def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
+                               pr_query: str = "", event_seq: int = 0) -> dict:
+    """Issue #6609：定位需要回写 base 快照的最近 a2a 事件。"""
+    from src.kernel.issue_ident import issue_id_candidates
+    from src.kernel.session_manager import db_lock
+    try:
+        with db_lock:
+            c = _runtime_db().cursor()
+            if event_seq > 0:
+                c.execute("SELECT seq, payload FROM events WHERE repo_key=? AND seq=?",
+                          (repo_key, int(event_seq)))
+                row = c.fetchone()
+            elif issue_query:
+                cands = issue_id_candidates(issue_query)
+                if not cands:
+                    return {}
+                marks = ",".join(["?"] * len(cands))
+                c.execute(
+                    "SELECT seq, payload FROM events WHERE repo_key=? "
+                    f"AND issue_id IN ({marks}) AND event_type='a2a_event' "
+                    "ORDER BY seq DESC LIMIT 1",
+                    (repo_key, *cands))
+                row = c.fetchone()
+            elif pr_query:
+                # 主流 PR 订阅伪 id 为 `#pr_<n>_<scene>`，PR 锚点为 `#pr_<n>`；统一走
+                # `_pr_number_from_pr_sub_issue_id` 同源口径，避免 `#pr_1_%` 误命中
+                # `#pr_10_<scene>` 这类前缀相同的兄弟 PR。
+                from src.domains.runtime.pipeline.event_pipeline import (
+                    _pr_number_from_pr_sub_issue_id,
+                )
+                c.execute(
+                    "SELECT seq, payload, issue_id FROM events WHERE repo_key=? "
+                    "AND event_type='a2a_event' "
+                    "AND (issue_id=? OR issue_id LIKE ? ESCAPE '\\') "
+                    "ORDER BY seq DESC",
+                    (repo_key, f"#pr_{pr_query}", f"#pr_{pr_query}\\_%"))
+                row = next(
+                    ((_seq, _payload)
+                     for _seq, _payload, _iid in c.fetchall()
+                     if _pr_number_from_pr_sub_issue_id(_iid) == str(pr_query)),
+                    None)
+            else:
+                return {}
+    except Exception as e:  # noqa: BLE001 - 回写定位失败不影响解析结果返回
+        log.warning(f"A2A base-sha resolve: locate event failed repo={repo_key}: {e}")
+        return {}
+    if not row:
+        return {}
+    try:
+        payload = json.loads(row[1] or "{}")
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    return {"seq": int(row[0] or 0), "payload": payload}
+
+
+@router.post("/api/a2a/base-sha/resolve",
+             operation_id="a2a_base_sha_resolve", tags=["a2a"],
+             summary="Resolve target base sha for a dispatch card (Issue #6609)",
+             description="Resolves the target base sha for a build-PR dispatch card "
+                         "(pr_number=0): PR base.sha -> target branch tip -> existing "
+                         "snapshot. A hit is written back to the latest a2a_event of the "
+                         "issue/pr anchor (clearing target_base_sha_unresolved); a miss "
+                         "returns an explicit error code and never falls back to the repo "
+                         "default branch. Accepts JWT/session token/API key (public).")
+def a2a_base_sha_resolve_endpoint(request: Request,
+                                  body: A2ABaseShaResolveBody,
+                                  user: dict | None = Depends(get_user_or_none)):
+    from src.domains.runtime.engine.a2a_sha_authority import resolve_target_base_sha
+    from src.kernel.sha_snapshot import (
+        SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD,
+        SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+        target_base_ref_from_payload, target_base_sha_from_payload,
+    )
+
+    repository = str(body.repository or "").strip()
+    if not repository or repository.count("/") != 1:
+        raise _a2a_http_error(
+            400, reason_code="invalid_repository", retryable=True,
+            message="repository is required in 'owner/repo' format")
+    _issue_query = str(body.issue_number or "").strip().lstrip("#")
+    if _issue_query and not _is_valid_issue_number(_issue_query):
+        raise _a2a_http_error(
+            400, reason_code="invalid_issue", retryable=True,
+            message="issue_number must be a plain number (e.g. '1') or a platform "
+                    "issue ident (alnum, no '#', no spaces, <= 32 chars)")
+    _pr_query = str(body.pr_number or "").strip().lstrip("#")
+    if _pr_query and (not _pr_query.isdigit() or int(_pr_query) <= 0):
+        raise _a2a_http_error(
+            400, reason_code="invalid_pr", retryable=True,
+            message="pr_number must be a positive PR number (e.g. '123')")
+    try:
+        _event_seq = int(body.event_seq or 0)
+    except (TypeError, ValueError):
+        raise _a2a_http_error(
+            400, reason_code="invalid_event", retryable=True,
+            message="event_seq must be a positive integer event seq")
+    if _event_seq < 0:
+        raise _a2a_http_error(
+            400, reason_code="invalid_event", retryable=True,
+            message="event_seq must be a positive integer event seq")
+
+    _a2a_resolution = _resolve_a2a_repo_scope(repository)
+    repo_key = _a2a_resolution.repo_key if _a2a_resolution.resolved else ""
+    if not repo_key:
+        _res_err = _a2a_resolution.error()
+        _res_code = _res_err.code if _res_err else A2A_TARGET_NOT_MANAGED
+        raise _a2a_http_error(
+            400, reason_code=_res_code, error_code=_res_code, retryable=False,
+            message=((_res_err.message() if _res_err else "")
+                     or "目标仓库不在本平台已注册仓库内，无法解析其目标 base sha；"
+                        "请先在平台上托管该仓库或校正 owner/repo 拼写"),
+            detail={"repo_key": _a2a_resolution.probe_key,
+                    "attempted_keys": list(_a2a_resolution.attempted_keys),
+                    "resolution_source": _a2a_resolution.resolution_source})
+    # 与 GET /api/a2a/status 同口径的仓库归属校验（Issue #5193）。
+    if user and is_jwt_or_api_key(user):
+        from src.domains.mgmt.public import get_managed_repos
+        managed = {r.get("repo_key") for r in get_managed_repos(user.get("id") or 0)}
+        if repo_key not in managed:
+            raise _a2a_http_error(
+                403, reason_code="repo_forbidden", retryable=False,
+                message="无权解析该仓库的 A2A 目标 base sha")
+    else:
+        _authorize_a2a(request, repo_key)
+
+    _target = _a2a_base_sha_latest_event(repo_key, _issue_query, _pr_query, _event_seq)
+    _target_payload = (_target or {}).get("payload") or {}
+    _existing_sha = target_base_sha_from_payload(_target_payload)
+    _existing_ref = target_base_ref_from_payload(_target_payload)
+
+    _pr_base_sha = ""
+    _pr_base_ref = ""
+    _pr_error = ""
+    if _pr_query:
+        try:
+            from src.domains.runtime.engine.repogit import resolve_pr_head_from_api
+            _pr_info = resolve_pr_head_from_api(
+                repo_key, _pr_query, with_base=True) or {}
+            _pr_base_sha = str(_pr_info.get("base_sha") or "").strip()
+            _pr_base_ref = str(_pr_info.get("base_ref") or "").strip()
+            _pr_error = str(_pr_info.get("reason") or "").strip()
+        except Exception as e:  # noqa: BLE001 - PR 查询失败仍可按分支 tip 解析
+            _pr_error = f"pr_query_failed: {e}"
+
+    _target_branch = str(body.target_branch or "").strip()
+    if not _target_branch:
+        _target_branch = _pr_base_ref
+    if not _target_branch and _issue_query:
+        try:
+            from src.api.session_store import get_scene_work_branch
+            _target_branch = str(get_scene_work_branch(
+                repo_key, issue_id=f"#{_issue_query}") or "").strip()
+        except Exception as e:  # noqa: BLE001 - 场景基线读取失败按未解析处理
+            log.debug(f"A2A base-sha resolve: scene work branch lookup failed "
+                      f"repo={repo_key}: {e}")
+
+    resolved = resolve_target_base_sha(
+        repo_key, pr_base_sha=_pr_base_sha, pr_base_ref=_pr_base_ref,
+        target_branch=_target_branch, existing_base_sha=_existing_sha,
+        existing_base_ref=_existing_ref)
+    if not resolved.get(SNAPSHOT_FIELD) and _pr_error and not resolved.get(
+            SNAPSHOT_ERROR_FIELD):
+        resolved[SNAPSHOT_ERROR_FIELD] = _pr_error
+
+    _backfilled = False
+    _backfill_seq = 0
+    if resolved.get(SNAPSHOT_FIELD) and _target:
+        _fields = {key: resolved.get(key) for key in (
+            SNAPSHOT_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD,
+            SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD, SNAPSHOT_UNRESOLVED_FIELD)}
+        try:
+            from src.api.event_store import merge_event_payload
+            _backfilled = bool(merge_event_payload(
+                int(_target.get("seq") or 0), _fields))
+            _backfill_seq = int(_target.get("seq") or 0) if _backfilled else 0
+        except Exception as e:  # noqa: BLE001 - 回写失败不改变解析结论
+            log.warning(f"A2A base-sha resolve: backfill failed seq="
+                        f"{_target.get('seq')}: {e}")
+
+    _sha = str(resolved.get(SNAPSHOT_FIELD) or "").strip()
+    _error = str(resolved.get(SNAPSHOT_ERROR_FIELD) or "").strip()
+    return {"ok": bool(_sha), "repository": repository, "repo_key": repo_key,
+            "issue_number": _issue_query, "pr_number": _pr_query,
+            "target_branch": _target_branch or _existing_ref,
+            SNAPSHOT_FIELD: _sha,
+            SNAPSHOT_REF_FIELD: str(resolved.get(SNAPSHOT_REF_FIELD) or ""),
+            SNAPSHOT_SOURCE_FIELD: str(resolved.get(SNAPSHOT_SOURCE_FIELD) or ""),
+            SNAPSHOT_AT_FIELD: str(resolved.get(SNAPSHOT_AT_FIELD) or ""),
+            SNAPSHOT_ERROR_FIELD: _error, "error": _error,
+            SNAPSHOT_UNRESOLVED_FIELD: bool(
+                resolved.get(SNAPSHOT_UNRESOLVED_FIELD)),
+            "event_seq": _backfill_seq, "backfilled": _backfilled,
+            "pr_base_sha_error": _pr_error}
 
 
 def _a2a_repo_fallback_check(repo_key: str, user_hint: dict | None = None) -> str:
@@ -6134,6 +6359,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             # Issue #329: pass through cross-pipeline fields for downstream agents
             "carried_context": carried_context if (target_scene_id or carried_context) else {},
             "engine_config": engine_config if (target_scene_id or engine_config) else None,
+            # Issue #6675：派发 fingerprint 随事件下传，队列入队以它兜底 idempotency_key。
+            "dispatch_fingerprint": _dispatch_fp,
             # Issue #627: production release binding context pass-through
         }, payload)
         # Issue #3789：仅在确有降级/权威来源结论时写入，避免无条件空串（与 event_pipeline 同写法）

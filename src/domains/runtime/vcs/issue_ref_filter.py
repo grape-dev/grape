@@ -51,3 +51,71 @@ def extract_declarative_issue_nums(text: str) -> list:
         if n != 0 and n not in nums:
             nums.append(n)
     return nums
+
+
+_BRANCH_ISSUE_RE = re.compile(r"issue[-_](\d+)", re.IGNORECASE)
+
+
+def extract_structured_pr_issue_nums(pr_detail: dict) -> list:
+    """从 PR 结构化字段解析关联 Issue 号（不读正文/标题）。
+
+    结构化信号取并集，而非按来源短路：``issues``（平台原生 PR↔Issue 关联）、
+    ``inner_issue_nums``（GitCode 关联编码）、PR 源分支名 ``issue-N``（结构化 head.ref，
+    开发分支即闭环目标）。并集交给唯一性判定：任一来源指向不同 Issue 即歧义，不猜。
+
+    正文里的 `#N` 只是引用文本：会混入被巡检关闭的旧 PR 号与同号 PR/Issue，不能作为
+    对账派发依据。
+    """
+    numbers = []
+    if isinstance(pr_detail, dict):
+        linked = pr_detail.get("issues")
+        if isinstance(linked, list):
+            for item in linked:
+                number = item.get("number") if isinstance(item, dict) else None
+                try:
+                    number = int(number)
+                except (TypeError, ValueError):
+                    number = 0
+                if number > 0:
+                    numbers.append(number)
+        inner = pr_detail.get("inner_issue_nums")
+        if isinstance(inner, list):
+            inner = ",".join(str(x) for x in inner)
+        if isinstance(inner, str):
+            for match in re.finditer(r"#(\d+)", inner):
+                number = int(match.group(1))
+                if number > 0:
+                    numbers.append(number)
+        branch = pr_detail.get("source_branch") or ""
+        if not branch and isinstance(pr_detail.get("head"), dict):
+            branch = (pr_detail.get("head") or {}).get("ref") or ""
+        match = _BRANCH_ISSUE_RE.search(str(branch))
+        if match and int(match.group(1)) > 0:
+            numbers.append(int(match.group(1)))
+    return list(dict.fromkeys(numbers))
+
+
+def extract_pr_issue_nums(pr_detail: dict) -> list:
+    """PR ↔ Issue 关联全集：结构化信号并集 + PR 标题 `#N`，排除 PR 自身编号。
+
+    标题经 `extract_related_issue_nums` 的 Issue #728 上下文过滤（代码块内不算）。
+    排除自身编号是防「同号 PR/Issue」碰撞：标题写 `#<本 PR 号>` 不得把 PR 关联到
+    同号 Issue。PR 正文不参与。待合入扫描与 405 回退共用本函数，避免口径分叉。
+    """
+    nums = extract_structured_pr_issue_nums(pr_detail)
+    if not isinstance(pr_detail, dict):
+        return nums
+    for number in extract_related_issue_nums(str(pr_detail.get("title") or "")):
+        if number not in nums:
+            nums.append(number)
+    try:
+        own = int(pr_detail.get("number") or 0)
+    except (TypeError, ValueError):
+        own = 0
+    return [number for number in nums if number != own]
+
+
+def unique_linked_issue(pr_detail: dict) -> int | None:
+    """唯一可确定的关联 Issue 号；零或多个候选 → None（歧义一律 fail-closed）。"""
+    numbers = extract_pr_issue_nums(pr_detail)
+    return numbers[0] if len(numbers) == 1 else None

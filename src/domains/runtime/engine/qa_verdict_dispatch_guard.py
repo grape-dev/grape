@@ -86,9 +86,17 @@ _SHA_TEXT_RE = re.compile(
     r"\b(?:commit|head(?:\s*sha)?|sha|被审\s*head)\s*[:=]?\s*([0-9a-f]{7,64})\b",
     re.IGNORECASE,
 )
+# Issue #6675：``reviewed_head_sha`` 是事件完成时回写的「实际已审 head」，恒优于
+# 派发锚点（``delivery_sha``）——锚点在运行中可能已被 head 推进覆盖。
+_REVIEWED_HEAD_FIELDS = ("reviewed_head_sha", "_reviewed_head_sha")
 _HEAD_FIELDS = ("delivery_sha", "_review_head_sha", "review_head_sha",
-                "head_sha", "_pr_sub_head_sha", "reviewed_head_sha",
-                "_reviewed_head_sha")
+                "head_sha", "_pr_sub_head_sha")
+# 执行侧锚点观测（review_anchor）：``actual_sha`` 是漂移切换后的最终被审 head。
+_REVIEWED_OBS_KEYS = ("_anchor_drift", "_anchor_redispatch")
+# 「被审 head」专用文本提取，避免把结论里的其它提交号误当被审 head。
+_REVIEWED_HEAD_TEXT_RE = re.compile(
+    r"被审\s*head(?:\s*sha)?\s*[:=]?\s*([0-9a-f]{7,64})",
+    re.IGNORECASE)
 # Issue #5034 R2：复用 #4842 的有界重试，避免一次抖动即 fail-open 放行重复派发。
 _LIVE_HEAD_ATTEMPTS = 3
 
@@ -134,17 +142,86 @@ def _extract_sha_from_text(*texts) -> str:
     return ""
 
 
+def _valid_sha(value) -> str:
+    val = str(value or "").strip().lower()
+    return val if len(val) >= _MIN_SHA_LEN else ""
+
+
+def _head_field_sha(payload: dict) -> str:
+    """payload 中的派发 head 锚点：按 ``_HEAD_FIELDS`` 优先序取首个合法 sha。"""
+    if not isinstance(payload, dict):
+        return ""
+    for key in _HEAD_FIELDS:
+        val = _valid_sha(payload.get(key))
+        if val:
+            return val
+    return ""
+
+
+def recorded_reviewed_head_sha(payload: dict) -> str:
+    """已完成事件回写/观测的「实际已审 head」（Issue #6675）。
+
+    只读一等字段与执行侧锚点观测：前者是完成时回写的最终 head，后者是运行中
+    head 推进切换后的实际检出提交。派发锚点（``delivery_sha``）不在本函数内，
+    它可能早于实际审查的 head。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    for key in _REVIEWED_HEAD_FIELDS:
+        val = _valid_sha(payload.get(key))
+        if val:
+            return val
+    for key in _REVIEWED_OBS_KEYS:
+        obs = payload.get(key)
+        if isinstance(obs, dict):
+            val = _valid_sha(obs.get("actual_sha"))
+            if val:
+                return val
+    return ""
+
+
+def _reviewed_head_from_text(*texts) -> str:
+    for text in texts:
+        if not text:
+            continue
+        try:
+            m = _REVIEWED_HEAD_TEXT_RE.search(str(text))
+        except Exception:
+            m = None
+        if m:
+            return _valid_sha(m.group(1))
+    return ""
+
+
+def derive_reviewed_head_sha(payload: dict, result: str = "",
+                             summary: str = "") -> str:
+    """推导事件实际审查的 head：回写字段/锚点观测 → 结论文本 → 派发锚点。
+
+    Issue #6675：结论文本优先于 ``delivery_sha``，覆盖「运行中漂移但未落观测」
+    的兜底；两者都不可用时才退到派发锚点，保持旧事件可读。
+    """
+    recorded = recorded_reviewed_head_sha(payload)
+    if recorded:
+        return recorded
+    text_sha = _reviewed_head_from_text(result, summary)
+    if text_sha:
+        return text_sha
+    return _head_field_sha(payload)
+
+
 def _event_head_sha(payload: dict, result: str = "", summary: str = "") -> str:
     if isinstance(payload, dict):
-        for key in _HEAD_FIELDS:
-            val = str(payload.get(key) or "").strip().lower()
-            if len(val) >= _MIN_SHA_LEN:
-                return val
+        recorded = recorded_reviewed_head_sha(payload)
+        if recorded:
+            return recorded
+        field_head = _head_field_sha(payload)
+        if field_head:
+            return field_head
         pr_obj = payload.get("pull_request") or payload.get("merge_request") or {}
         if isinstance(pr_obj, dict):
             head = pr_obj.get("head") if isinstance(pr_obj.get("head"), dict) else {}
-            val = str(head.get("sha") or pr_obj.get("sha") or "").strip().lower()
-            if len(val) >= _MIN_SHA_LEN:
+            val = _valid_sha(head.get("sha") or pr_obj.get("sha"))
+            if val:
                 return val
         ctx = str(payload.get("context") or "")
         sha = _extract_sha_from_text(ctx)

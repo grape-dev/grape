@@ -73,6 +73,11 @@ def _mk_client(token: str) -> TestClient:
     return TestClient(app, headers={"Authorization": f"Bearer {token}"})
 
 
+def _writes(calls: list) -> list:
+    """仅上游写调用（评论 create 落点以 /comments 结尾；回读 GET 不计入）。"""
+    return [u for u in calls if u.split("?")[0].endswith("/comments")]
+
+
 def _fake_upstream_ok():
     """Mock 上游：返回可判定的评论对象。"""
     return lambda m, u, token="", body=None: {"ok": True, "id": 4242, "body": body}
@@ -98,7 +103,7 @@ def test_same_key_replays_first_response(monkeypatch, tk, _cleanup_idem_rows):
     assert r2.status_code == 200, r2.text
     assert r2.json() == r1.json(), "第二次必须回放首次响应"
     assert r2.headers.get("x-idempotency-replayed") == "true"
-    assert len(calls) == 1, "上游写操作只允许执行一次"
+    assert len(_writes(calls)) == 1, "上游写操作只允许执行一次"
 
 
 def test_same_key_different_body_422(monkeypatch, tk, _cleanup_idem_rows):
@@ -118,7 +123,7 @@ def test_same_key_different_body_422(monkeypatch, tk, _cleanup_idem_rows):
     d = r2.json()["detail"]
     assert d["code"] == 422
     assert d["reason"] == "idempotency_key_conflict"
-    assert len(calls) == 1, "冲突请求不得触达上游"
+    assert len(_writes(calls)) == 1, "冲突请求不得触达上游"
 
 
 def test_concurrent_same_key_409_single_execution(monkeypatch, tk, _cleanup_idem_rows):
@@ -156,7 +161,7 @@ def test_concurrent_same_key_409_single_execution(monkeypatch, tk, _cleanup_idem
     release.set()
     t.join(timeout=15)
     assert first_result["r"].status_code == 200, first_result["r"].text
-    assert len(calls) == 1, "并发窗口内上游只允许执行一次"
+    assert len(_writes(calls)) == 1, "并发窗口内上游只允许执行一次"
 
 
 # ===================== Slice B：504 uncertain 与接管窗口 =====================
@@ -187,21 +192,21 @@ def test_504_keeps_in_flight_blind_retry_409_then_takeover_after_stale(monkeypat
     r2 = c.post(COMMENTS_PATH, headers={"Idempotency-Key": "k-2084-504"}, json={"body": "x"})
     assert r2.status_code == 409, r2.text
     assert r2.json()["detail"]["reason"] == "idempotency_in_flight"
-    assert len(calls) == 1
+    assert len(_writes(calls)) == 1
 
     # 回读确认未落地后，超过接管窗口（默认 120s）的原键重试 → 重执行
     _age_rows(idempotency._IN_FLIGHT_STALE_SECONDS + 5)
     phase["timeout"] = False
     r3 = c.post(COMMENTS_PATH, headers={"Idempotency-Key": "k-2084-504"}, json={"body": "x"})
     assert r3.status_code == 200, r3.text
-    assert len(calls) == 2, "接管窗口外的重试允许重执行一次"
+    assert len(_writes(calls)) == 2, "接管窗口外的重试允许重执行一次"
 
     # 重执行成功 → done；后续同键 → 回放，不再执行
     r4 = c.post(COMMENTS_PATH, headers={"Idempotency-Key": "k-2084-504"}, json={"body": "x"})
     assert r4.status_code == 200, r4.text
     assert r4.json() == r3.json()
     assert r4.headers.get("x-idempotency-replayed") == "true"
-    assert len(calls) == 2
+    assert len(_writes(calls)) == 2
 
 
 def test_upstream_4xx_releases_key_for_safe_retry(monkeypatch, tk, _cleanup_idem_rows):
@@ -219,7 +224,7 @@ def test_upstream_4xx_releases_key_for_safe_retry(monkeypatch, tk, _cleanup_idem
     assert r1.status_code == 404, r1.text
     r2 = c.post(COMMENTS_PATH, headers={"Idempotency-Key": "k-2084-404"}, json={"body": "x"})
     assert r2.status_code == 404, r2.text
-    assert len(calls) == 2, "确定性 4xx 后键可复用（重试重新执行上游）"
+    assert len(_writes(calls)) == 2, "确定性 4xx 后键可复用（重试重新执行上游）"
 
 
 def test_local_validation_422_releases_key_for_safe_retry(monkeypatch, tk, _cleanup_idem_rows):
@@ -233,17 +238,17 @@ def test_local_validation_422_releases_key_for_safe_retry(monkeypatch, tk, _clea
 
     def _fake(method, url, token="", body=None):
         calls.append(url)
-        return {"ok": True, "id": len(calls)}
+        return {"ok": True, "id": len(_writes(calls)) or 1}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake)
     c = _mk_client(tk)
     r1 = c.post(COMMENTS_PATH, headers={"Idempotency-Key": "k-2084-local422"}, json={"body": 123})
     assert r1.status_code == 422, r1.text  # FastAPI 本地校验（body 非 str），未触达上游
-    assert len(calls) == 0, "本地校验失败不得触达上游"
+    assert len(_writes(calls)) == 0, "本地校验失败不得触达上游"
     r2 = c.post(COMMENTS_PATH, headers={"Idempotency-Key": "k-2084-local422"},
                 json={"body": "fixed"})
     assert r2.status_code == 200, r2.text
-    assert len(calls) == 1, "键释放后同键修正 body 重试应重新执行（不得 422 conflict 键毒化）"
+    assert len(_writes(calls)) == 1, "键释放后同键修正 body 重试应重新执行（不得 422 conflict 键毒化）"
 
 
 def test_done_record_ttl_24h_expiry(monkeypatch, tk, _cleanup_idem_rows):
@@ -252,18 +257,18 @@ def test_done_record_ttl_24h_expiry(monkeypatch, tk, _cleanup_idem_rows):
 
     def _fake(method, url, token="", body=None):
         calls.append(url)
-        return {"ok": True, "id": len(calls)}
+        return {"ok": True, "id": len(_writes(calls)) or 1}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake)
     c = _mk_client(tk)
     r1 = c.post(COMMENTS_PATH, headers={"Idempotency-Key": "k-2084-ttl"}, json={"body": "x"})
     assert r1.status_code == 200, r1.text
     r2 = c.post(COMMENTS_PATH, headers={"Idempotency-Key": "k-2084-ttl"}, json={"body": "x"})
-    assert r2.json() == r1.json() and len(calls) == 1
+    assert r2.json() == r1.json() and len(_writes(calls)) == 1
     _age_rows(24 * 3600 + 60)  # 超过 TTL 24h
     r3 = c.post(COMMENTS_PATH, headers={"Idempotency-Key": "k-2084-ttl"}, json={"body": "x"})
     assert r3.status_code == 200, r3.text
-    assert len(calls) == 2, "TTL 过期后同键按新请求执行"
+    assert len(_writes(calls)) == 2, "TTL 过期后同键按新请求执行"
     assert r3.json()["id"] == 2
 
 
@@ -275,14 +280,14 @@ def test_no_key_passthrough_unchanged(monkeypatch, tk, _cleanup_idem_rows):
 
     def _fake(method, url, token="", body=None):
         calls.append(url)
-        return {"ok": True, "id": len(calls)}
+        return {"ok": True, "id": len(_writes(calls)) or 1}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake)
     c = _mk_client(tk)
     r1 = c.post(COMMENTS_PATH, json={"body": "x"})
     r2 = c.post(COMMENTS_PATH, json={"body": "x"})
     assert r1.status_code == 200 and r2.status_code == 200
-    assert len(calls) == 2, "无键请求不受幂等层影响"
+    assert len(_writes(calls)) == 2, "无键请求不受幂等层影响"
     assert "x-idempotency-replayed" not in {k.lower() for k in r2.headers}
 
 
@@ -332,7 +337,7 @@ def test_non_session_token_skips_idempotency(monkeypatch, _cleanup_idem_rows):
         r2 = c.post(COMMENTS_PATH, headers={"Idempotency-Key": "k-2084-api"}, json={"body": "x"})
         assert r1.status_code == 403 and r2.status_code == 403, \
             "非会话 token 走既有 403 语义（幂等层不改变判定路径）"
-        assert len(calls) == 0
+        assert len(_writes(calls)) == 0
     finally:
         app.dependency_overrides.clear()
 
@@ -352,7 +357,7 @@ def test_key_scoped_per_repo_path(monkeypatch, tk, _cleanup_idem_rows):
 
     def _fake(method, url, token="", body=None):
         calls.append(url)
-        return {"ok": True, "id": len(calls)}
+        return {"ok": True, "id": len(_writes(calls)) or 1}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake)
     c = _mk_client(tk)
@@ -362,7 +367,7 @@ def test_key_scoped_per_repo_path(monkeypatch, tk, _cleanup_idem_rows):
                 headers={"Idempotency-Key": "k-2084-scope"}, json={"body": "x"})
     assert r1.status_code == 200 and r2.status_code == 200
     assert r2.json()["id"] == 2, "不同路径同键 = 两个独立逻辑操作，各自执行"
-    assert len(calls) == 2
+    assert len(_writes(calls)) == 2
 
 
 # ===================== QA Round 2 判断级残余处置（R1/R2） =====================

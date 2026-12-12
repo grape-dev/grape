@@ -46,6 +46,11 @@ def gitee_client(monkeypatch):
         # gitcode/gitee PATCH issues 必填 title 回取（#640）——回取给 title 防 502
         if method == "GET" and "/issues/" in url and "/comments" not in url:
             return {"ok": True, "title": "t", "number": url.rstrip("/").rsplit("/", 1)[-1]}
+        # Issue #6584：评论 create + 按 id 单条回读
+        if method == "POST" and "/comments" in url:
+            return {"id": 4242, "body": (body or {}).get("body", "")}
+        if method == "GET" and "/comments/" in url:
+            return {"id": 4242}
         return {"ok": True, "echo": {"method": method, "url": url, "body": body}}
 
     monkeypatch.setattr("src.domains.runtime.vcs.providers.gitee.request", _fake_req)
@@ -64,6 +69,11 @@ def gitcode_client(monkeypatch):
         recorded.append({"method": method, "url": url, "token": token, "body": body})
         if method == "GET" and "/issues/" in url and "/comments" not in url:
             return {"ok": True, "title": "t"}
+        # Issue #6584：评论 create + 按 id 单条回读
+        if method == "POST" and "/comments" in url:
+            return {"id": 4242, "body": (body or {}).get("body", "")}
+        if method == "GET" and "/comments/" in url:
+            return {"id": 4242}
         return {"ok": True, "echo": {"method": method, "url": url, "body": body}}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
@@ -77,7 +87,7 @@ def test_gitee_string_ident_comment_not_422(gitee_client):
     r = client.post(f"/api/git-repo/{OWNER}/{REPO}/issues/{STR_IDENT}/comments",
                     json={"body": "分析结论：已实现，建议关闭"})
     assert r.status_code == 200, r.text
-    assert f"/issues/{STR_IDENT}/comments" in calls[-1]["url"]
+    assert f"/issues/{STR_IDENT}/comments" in [c["url"] for c in calls if c["method"] == "POST"][-1]
 
 
 def test_gitee_string_ident_get_issue(gitee_client):
@@ -121,6 +131,6 @@ def test_gitcode_numeric_ident_regression(gitcode_client):
     r = client.post(f"/api/git-repo/{OWNER}/{REPO}/issues/123/comments",
                     json={"body": "numeric"})
     assert r.status_code == 200, r.text
-    assert "/issues/123/comments" in calls[-1]["url"]
+    assert "/issues/123/comments" in [c["url"] for c in calls if c["method"] == "POST"][-1]
     r2 = client.get(f"/api/git-repo/{OWNER}/{REPO}/issues/123")
     assert r2.status_code == 200

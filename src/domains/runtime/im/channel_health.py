@@ -15,11 +15,13 @@ PAUSE_ALERT_CONSECUTIVE = 2
 PAUSE_REPEAT_WINDOW_SECONDS = 7200.0
 # 全实例判定窗口（Spec：全实例 1h 内均暂停 → 立即告警）。
 PAUSE_ALERT_WINDOW_SECONDS = 3600.0
-# 暂停态有效期：超过该时长没有任何恢复记录（进程崩溃遗留）不再当作暂停，
-# 否则通知会被永久降级。
+# 暂停态过期阈值：只标记「该行超过该时长没有新写入」（stale），不代表渠道已恢复。
+# 暂停与可用解耦：只要没有成功路径写入 last_ok_at 并 record_resume，就仍判为 paused。
 PAUSE_STATE_TTL_SECONDS = 7200.0
 # 失败日志聚合窗口（Spec：每实例每小时 ≤1 条汇总）。
 LOG_WINDOW_SECONDS = 3600.0
+# 成功轮询/投递刷新 last_ok_at 的最小间隔：轮询秒级执行，每一次都写库会放大写压力。
+LAST_OK_REFRESH_SECONDS = 300.0
 # 多主控下 peer 暂停态的刷新周期（PR #1983 审查 Required）：「全实例 1h 内均暂停」
 # 判定按该 TTL 重读 store——长跑进程的内存快照只到启动那一刻，跨主控 peer 之后
 # 写入的暂停行看不到会漏告警。单实例阈值仍走内存（本进程写侧，真源）。
@@ -46,6 +48,7 @@ class ChannelHealthState:
     installation_id: str = ""
     channel_type: str = ""
     instance_id: str = ""
+    owner_id: str = ""
     paused: bool = False
     last_pause_at: float = 0.0
     next_retry_at: float = 0.0
@@ -53,6 +56,7 @@ class ChannelHealthState:
     consecutive_pauses: int = 0
     last_pause_reason: str = ""
     last_resume_at: float = 0.0
+    last_ok_at: float = 0.0
     alert_state: str = ""
     alerted_at: float = 0.0
     alert_reason: str = ""
@@ -69,12 +73,18 @@ class ChannelHealthState:
         now = float(now if now is not None else time.time())
         stale = bool(self.paused and self.last_pause_at
                      and now - self.last_pause_at > PAUSE_STATE_TTL_SECONDS)
+        # 可用性以最近一次成功为准，不再由「暂停态是否过期」反推：
+        # stale 只表示没有新写入，渠道仍可能不可用。
+        available = bool(not self.paused and self.last_ok_at
+                         and now - self.last_ok_at <= PAUSE_ALERT_WINDOW_SECONDS)
         out = {
             "installation_id": self.installation_id,
             "channel_type": self.channel_type,
             "instance_id": self.instance_id,
-            "paused": bool(self.paused and not stale),
+            "owner_id": self.owner_id,
+            "paused": bool(self.paused),
             "stale": stale,
+            "available": available,
             "last_pause_at": _iso(self.last_pause_at),
             "last_pause_at_ts": float(self.last_pause_at or 0.0),
             "next_retry_at": _iso(self.next_retry_at),
@@ -83,6 +93,8 @@ class ChannelHealthState:
             "consecutive_pauses": int(self.consecutive_pauses or 0),
             "last_pause_reason": self.last_pause_reason,
             "last_resume_at": _iso(self.last_resume_at),
+            "last_ok_at": _iso(self.last_ok_at),
+            "last_ok_at_ts": float(self.last_ok_at or 0.0),
             "alert_state": self.alert_state,
             "alerted_at": _iso(self.alerted_at),
             "alert_reason": self.alert_reason,
@@ -101,16 +113,37 @@ class ChannelHealthState:
 
 
 _COLUMNS = (
-    "installation_id", "channel_type", "instance_id", "paused",
+    "installation_id", "channel_type", "instance_id", "owner_id", "paused",
     "last_pause_at", "next_retry_at", "pause_count", "consecutive_pauses",
-    "last_pause_reason", "last_resume_at", "alert_state", "alerted_at",
+    "last_pause_reason", "last_resume_at", "last_ok_at", "alert_state", "alerted_at",
     "alert_reason", "degraded_count", "last_degraded_at", "last_degraded_to",
     "last_degraded_ok", "last_recover_action", "last_recover_at", "updated_at",
 )
 
 _INSERT = (
-    "INSERT OR REPLACE INTO " + TABLE + " (" + ", ".join(_COLUMNS) + ") VALUES ("
+    "INSERT INTO " + TABLE + " (" + ", ".join(_COLUMNS) + ") VALUES ("
     + ", ".join(["?"] * len(_COLUMNS)) + ")"
+    " ON CONFLICT(installation_id) DO UPDATE SET "
+    + ", ".join(
+        col + "=" + (
+            # 已被某实例认领的 firing 是跨实例共享的强状态：仍在暂停的实例回写认领前的
+            # 旧快照（pending/空态）不得把它降级，否则窗口内会被再次认领。恢复（paused=0）
+            # 或写入 firing 本身不受此保护，正常 resolved 转换照常落库。
+            "CASE WHEN " + TABLE + ".alert_state='firing' AND excluded.paused=1"
+            " AND excluded.alert_state<>'firing' THEN " + TABLE + ".alert_state"
+            " ELSE excluded.alert_state END"
+            if col == "alert_state" else
+            "CASE WHEN " + TABLE + ".alert_state='firing' AND excluded.paused=1"
+            " AND excluded.alerted_at<" + TABLE + ".alerted_at THEN " + TABLE + ".alerted_at"
+            " ELSE excluded.alerted_at END"
+            if col == "alerted_at" else
+            "CASE WHEN " + TABLE + ".alert_state='firing' AND excluded.paused=1"
+            " AND excluded.alert_state<>'firing' THEN " + TABLE + ".alert_reason"
+            " ELSE excluded.alert_reason END"
+            if col == "alert_reason" else
+            "excluded." + col
+        )
+        for col in _COLUMNS if col != "installation_id")
 )
 
 
@@ -185,14 +218,72 @@ class ChannelHealthStore:
                         state.installation_id, e)
             return False
 
+    def ensure_row(self, installation_id: str, channel_type: str = "",
+                   instance_id: str = "", now: float = 0.0) -> bool:
+        """确保该安装有状态行；认领式 firing 的条件 UPDATE 需要行已存在。"""
+        inst = str(installation_id or "")
+        if not inst:
+            return False
+        try:
+            conn = self._conn()
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO " + TABLE +
+                    " (installation_id, channel_type, instance_id, updated_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (inst, str(channel_type or ""), str(instance_id or ""),
+                     float(now or 0.0)))
+                conn.commit()
+            finally:
+                try:
+                    conn.close()
+                except Exception as e:
+                    log.debug("[im-channel-health] close skipped: %s", e)
+            return True
+        except Exception as e:
+            log.warning("[im-channel-health] ensure row failed inst=%s: %s", inst, e)
+            return False
+
+    def try_claim_alert(self, installation_id: str, window_seconds: float,
+                        now: float) -> bool:
+        """条件 UPDATE 认领 firing：rowcount=1 才表示本实例是窗口内唯一产出告警者。
+
+        `alert_state<>'firing'` 覆盖 resolved/pending/空态；`alerted_at` 越过窗口
+        后允许再次 firing，持续不可用仍可被感知。多实例并发时数据库行锁保证互斥。
+        """
+        inst = str(installation_id or "")
+        if not inst:
+            return False
+        try:
+            conn = self._conn()
+            try:
+                cur = conn.execute(
+                    "UPDATE " + TABLE + " SET alert_state='firing', alerted_at=? "
+                    "WHERE installation_id=? "
+                    "AND (alert_state<>'firing' OR alerted_at<=?)",
+                    (float(now), inst, float(now) - float(window_seconds)))
+                conn.commit()
+                claimed = int(cur.rowcount or 0) == 1
+            finally:
+                try:
+                    conn.close()
+                except Exception as e:
+                    log.debug("[im-channel-health] close skipped: %s", e)
+            return claimed
+        except Exception as e:
+            log.warning("[im-channel-health] claim alert failed inst=%s: %s", inst, e)
+            return False
+
 
 def _state_to_row(state: ChannelHealthState) -> list:
     return [
         state.installation_id, state.channel_type, state.instance_id,
+        state.owner_id,
         1 if state.paused else 0,
         float(state.last_pause_at or 0.0), float(state.next_retry_at or 0.0),
         int(state.pause_count or 0), int(state.consecutive_pauses or 0),
         state.last_pause_reason, float(state.last_resume_at or 0.0),
+        float(state.last_ok_at or 0.0),
         state.alert_state, float(state.alerted_at or 0.0), state.alert_reason,
         int(state.degraded_count or 0), float(state.last_degraded_at or 0.0),
         state.last_degraded_to, 1 if state.last_degraded_ok else 0,
@@ -207,6 +298,7 @@ def _row_to_state(row) -> ChannelHealthState:
         installation_id=str(data.get("installation_id") or ""),
         channel_type=str(data.get("channel_type") or ""),
         instance_id=str(data.get("instance_id") or ""),
+        owner_id=str(data.get("owner_id") or ""),
         paused=bool(int(data.get("paused") or 0)),
         last_pause_at=float(data.get("last_pause_at") or 0.0),
         next_retry_at=float(data.get("next_retry_at") or 0.0),
@@ -214,6 +306,7 @@ def _row_to_state(row) -> ChannelHealthState:
         consecutive_pauses=int(data.get("consecutive_pauses") or 0),
         last_pause_reason=str(data.get("last_pause_reason") or ""),
         last_resume_at=float(data.get("last_resume_at") or 0.0),
+        last_ok_at=float(data.get("last_ok_at") or 0.0),
         alert_state=str(data.get("alert_state") or ""),
         alerted_at=float(data.get("alerted_at") or 0.0),
         alert_reason=str(data.get("alert_reason") or ""),
@@ -350,13 +443,9 @@ class ChannelHealthTracker:
         key = str(installation_id or "")
         if not key:
             return False
-        now = float(now if now is not None else self._clock())
-        state = self._state(key)
-        if not state.paused:
-            return False
-        if state.last_pause_at and now - state.last_pause_at > PAUSE_STATE_TTL_SECONDS:
-            return False
-        return True
+        # 过期（stale）不等于可用：暂停态在无新写入时仍保持暂停，是否恢复由成功路径
+        # 记录 last_ok_at 并调用 record_resume 决定。
+        return bool(self._state(key).paused)
 
     def paused_ids(self, now: Optional[float] = None) -> set[str]:
         self._load()
@@ -383,27 +472,35 @@ class ChannelHealthTracker:
         state.last_pause_reason = str(reason or "")[:200]
         state.instance_id = self._instance_id or state.instance_id
         state.updated_at = now
+        if not state.owner_id:
+            state.owner_id = self._lookup_owner(state.installation_id)
 
         alert, alert_reason = self._should_alert(state, channel_type, now)
-        if alert:
-            state.alert_state = "firing"
-            state.alerted_at = now
-            state.alert_reason = alert_reason
-            log.error(
-                "[im-channel-health] alert=%s inst=%s type=%s instance=%s reason=%s "
-                "consecutive=%d next_retry_at=%s —— 微信渠道不可用（会话失效 ret=-14），"
-                "需归属人重新扫码绑定；通知已按渠道健康降级",
-                ALERT_RULE, state.installation_id, state.channel_type or channel_type,
-                state.instance_id, alert_reason, state.consecutive_pauses,
-                _iso(state.next_retry_at))
-            self._count_alert()
-            if self._alert_sink is not None:
-                try:
-                    self._alert_sink(state.to_dict(now), alert_reason)
-                except Exception as e:
-                    log.warning("[im-channel-health] alert sink failed: %s", e)
+        if alert and self._store is not None:
+            # 先确保状态行存在（认领靠条件 UPDATE 命中已有行），再向 DB 认领 firing：
+            # 多 worker 实例并发写同一安装时，只有 rowcount=1 的那次产出告警。
+            row_ready = self._store.ensure_row(
+                state.installation_id, state.channel_type or channel_type,
+                self._instance_id or state.instance_id, now)
+            if row_ready and self._store.try_claim_alert(
+                    state.installation_id, PAUSE_ALERT_WINDOW_SECONDS, now):
+                self._emit_alert(state, channel_type, alert_reason, now)
+            elif row_ready:
+                self._adopt_alert(state, alert_reason)
+                log.info(
+                    "[im-channel-health] alert=%s suppressed inst=%s type=%s "
+                    "instance=%s reason=%s alerted_at=%s —— 同安装在告警窗口内已 firing，"
+                    "本实例不重复告警",
+                    ALERT_RULE, state.installation_id,
+                    state.channel_type or channel_type, state.instance_id,
+                    alert_reason, _iso(state.alerted_at))
+            else:
+                # 状态行不可用（库故障）：降级为进程内判定，宁可重复也不静默丢告警。
+                self._emit_alert(state, channel_type, alert_reason, now)
+        elif alert:
+            self._emit_alert(state, channel_type, alert_reason, now)
         else:
-            state.alert_state = "pending"
+            self._settle_pending(state)
             log.warning(
                 "[im-channel-health] channel paused inst=%s type=%s instance=%s "
                 "reason=%s consecutive=%d next_retry_at=%s alert=pending",
@@ -415,19 +512,88 @@ class ChannelHealthTracker:
         self._persist(state)
         return state.to_dict(now)
 
+    def _emit_alert(self, state: ChannelHealthState, channel_type: str,
+                    alert_reason: str, now: float) -> None:
+        state.alert_state = "firing"
+        state.alerted_at = now
+        state.alert_reason = alert_reason
+        log.error(
+            "[im-channel-health] alert=%s inst=%s type=%s instance=%s reason=%s "
+            "consecutive=%d next_retry_at=%s —— 微信渠道不可用（会话失效 ret=-14），"
+            "需归属人重新扫码绑定；通知已按渠道健康降级",
+            ALERT_RULE, state.installation_id, state.channel_type or channel_type,
+            state.instance_id, alert_reason, state.consecutive_pauses,
+            _iso(state.next_retry_at))
+        self._count_alert()
+        if self._alert_sink is not None:
+            try:
+                self._alert_sink(state.to_dict(now), alert_reason)
+            except Exception as e:
+                log.warning("[im-channel-health] alert sink failed: %s", e)
+
+    def _adopt_alert(self, state: ChannelHealthState, fallback_reason: str) -> None:
+        """认领失败：不产出告警，但把库里 firing 的告警时间/归属人带回本地状态。"""
+        peer = None
+        if self._store is not None:
+            try:
+                peer = self._store.get(state.installation_id)
+            except Exception as e:
+                log.warning("[im-channel-health] alert owner read failed: %s", e)
+        state.alert_state = "firing"
+        if peer is not None and peer.alert_state == "firing":
+            state.alerted_at = float(peer.alerted_at or 0.0)
+            state.alert_reason = peer.alert_reason or fallback_reason
+            if peer.owner_id and not state.owner_id:
+                state.owner_id = peer.owner_id
+        else:
+            state.alert_reason = state.alert_reason or fallback_reason
+
+    def _settle_pending(self, state: ChannelHealthState) -> None:
+        """未达告警阈值：保留库里其它实例的 firing，避免本实例 pending 覆盖掉告警。"""
+        peer = None
+        if self._store is not None:
+            try:
+                peer = self._store.get(state.installation_id)
+            except Exception as e:
+                log.warning("[im-channel-health] peer alert read failed: %s", e)
+        if peer is not None and peer.alert_state == "firing":
+            state.alert_state = "firing"
+            state.alerted_at = float(peer.alerted_at or 0.0)
+            state.alert_reason = peer.alert_reason
+        else:
+            state.alert_state = "pending"
+
     def record_resume(self, installation_id: str, channel_type: str = "") -> Optional[dict]:
         state = self._state(installation_id, channel_type)
-        if not state.paused:
-            return None
         now = self._clock()
+        if not state.paused:
+            # 成功轮询同样刷新可用性真源 last_ok_at；按刷新周期节流，避免每次轮询写库。
+            if state.last_ok_at and now - state.last_ok_at < LAST_OK_REFRESH_SECONDS:
+                return None
+            state.last_ok_at = now
+            state.updated_at = now
+            self._persist(state)
+            return None
         paused_for = max(0.0, now - state.last_pause_at) if state.last_pause_at else 0.0
         state.paused = False
         state.last_resume_at = now
+        state.last_ok_at = now
         if state.alert_state in ("firing", "pending"):
             state.alert_state = "resolved"
             log.info("[im-channel-health] alert=%s resolved inst=%s type=%s "
                      "paused_for=%.0fs", ALERT_RULE, state.installation_id,
                      state.channel_type or channel_type, paused_for)
+        state.updated_at = now
+        self._persist(state)
+        return state.to_dict(now)
+
+    def record_ok(self, installation_id: str, channel_type: str = "") -> Optional[dict]:
+        """成功投递/轮询登记 last_ok_at（节流）；可用性由此派生。"""
+        state = self._state(installation_id, channel_type)
+        now = self._clock()
+        if state.last_ok_at and now - state.last_ok_at < LAST_OK_REFRESH_SECONDS:
+            return None
+        state.last_ok_at = now
         state.updated_at = now
         self._persist(state)
         return state.to_dict(now)
@@ -518,6 +684,24 @@ class ChannelHealthTracker:
                 return True, (f"all_instances_paused={recent}/{len(population)} "
                               f"within={int(PAUSE_ALERT_WINDOW_SECONDS)}s")
         return False, ""
+
+    def _lookup_owner(self, installation_id: str) -> str:
+        """从安装快照取归属人，供 firing 闭环通知与看板展示。"""
+        if self._installations_provider is None:
+            return ""
+        inst = str(installation_id or "")
+        try:
+            rows = self._installations_provider() or []
+        except Exception as e:
+            log.warning("[im-channel-health] owner lookup failed inst=%s: %s", inst, e)
+            return ""
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("installation_id") or row.get("id") or "") != inst:
+                continue
+            return str(row.get("owner_user_id") or row.get("owner_id") or "")
+        return ""
 
     def _population(self, channel_type: str) -> list[str]:
         if self._installations_provider is None:
@@ -672,7 +856,7 @@ def recover_channel(installation_id: str, action: str,
 __all__ = [
     "TABLE", "ALERT_RULE", "PAUSE_ALERT_CONSECUTIVE", "PAUSE_REPEAT_WINDOW_SECONDS",
     "PAUSE_ALERT_WINDOW_SECONDS", "PAUSE_STATE_TTL_SECONDS", "LOG_WINDOW_SECONDS",
-    "PEER_STATE_REFRESH_SECONDS",
+    "PEER_STATE_REFRESH_SECONDS", "LAST_OK_REFRESH_SECONDS",
     "RECOVER_ACTIONS", "ChannelHealthState", "ChannelHealthStore",
     "ChannelHealthTracker", "HourlyLogAggregator", "log_summary",
     "default_store", "health_rows", "recover_channel", "recent_successful_channels",

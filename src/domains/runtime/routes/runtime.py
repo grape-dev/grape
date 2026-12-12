@@ -3873,6 +3873,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
     _cwd = _cwd_or_derived(task.get("cwd") or "", task.get("repo_key") or "",
                            task.get("agent_type") or "", task.get("issue_id") or "", task_id,
                            _pr_cwd)
+    from src.kernel.issue_ident import event_seq_domain_fields
     return {
         "id": task["id"],
         "status": task["status"],
@@ -3886,6 +3887,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
         "issue_id": task.get("issue_id") or "",
         "runtime_id": task.get("runtime_id") or 0,
         "event_seq": task.get("event_seq") or 0,
+        **event_seq_domain_fields(task.get("event_seq")),
         "server_url": task.get("server_url") or "",
     }
 
@@ -4050,11 +4052,13 @@ def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_no_session_
             params.extend(_rk_list)
         c.execute(f"SELECT id, repo_key, agent_type, skill, status, exit_code, result_text, created_at, started_at, completed_at, issue_id, event_seq FROM agent_tasks WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
                   params + [limit])
+        from src.kernel.issue_ident import event_seq_domain_fields
         return {"tasks": [
             {"id": r[0], "repo_key": r[1], "agent_type": r[2], "skill": r[3],
              "status": r[4], "exit_code": r[5], "result_text": (r[6] or "")[:200],
              "created_at": normalize_event_time(r[7]), "started_at": normalize_event_time(r[8]), "completed_at": normalize_event_time(r[9]),
-             "issue_id": r[10] or "", "event_seq": r[11] or 0}
+             "issue_id": r[10] or "", "event_seq": r[11] or 0,
+             **event_seq_domain_fields(r[11])}
             for r in c.fetchall()
         ]}
 

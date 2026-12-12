@@ -951,6 +951,7 @@ def _recover_one_stuck_event(cursor, seq, now_iso: str, *, has_task_row: bool) -
 
 
 def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> int:
+    from src.domains.runtime.engine import cascade as _cascade
     from src.domains.runtime.engine.service import CASCADE_SKIPPED, _cascade_event_terminal
     fixed = 0
     failed_seqs: list = []
@@ -968,14 +969,15 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                 if s in terminal_by_seq:
                     # 任务已终态 → 级联到任务终态（探活收敛，幂等）
                     _st, _ec, _tid = terminal_by_seq[s]
-                    _out = _cascade_event_terminal(_c2, s, _st, exit_code=_ec,
-                                                   task_id=_tid)
+                    _out = _cascade_event_terminal(
+                        _c2, s, _st, exit_code=_ec, task_id=_tid,
+                        triggered_by=_cascade.TRIGGER_SWEEPER)
                     if _out is CASCADE_SKIPPED:
-                        # Issue #4350 复审 R1：退避跳过 ≠ 写失败。只打 debug 且不进
-                        # failed_seqs——否则每轮固定 warning+error 两行，恒定失败场景
-                        # 净日志量反而高于修复前；退避中也不再触发同轮降级重试。
-                        log.debug(f"sweeper: seq={s} in cascade failure backoff window, "
-                                  f"skip retry this round")
+                        # Issue #4350 复审 R1 / #6669：退避跳过或让位活跃主控 ≠ 写失败。
+                        # 只打 debug 且不进 failed_seqs——否则每轮固定 warning+error 两行，
+                        # 恒定失败场景净日志量反而高于修复前；也不触发同轮降级重试。
+                        log.debug(f"sweeper: seq={s} cascade skipped (backoff or active "
+                                  f"controller still owns convergence), retry next round")
                         continue
                     if _out:
                         fixed += 1
@@ -1016,7 +1018,8 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                     # 连接/游标级瞬时故障无法同轮恢复，恢复设计实际失效。
                     _retry = _cascade_event_terminal(
                         _fc, s, _rows[-1][0], exit_code=_rows[-1][1],
-                        task_id=_rows[-1][2], ignore_backoff=True)
+                        task_id=_rows[-1][2], ignore_backoff=True,
+                        triggered_by=_cascade.TRIGGER_SWEEPER)
                     if _retry:
                         fixed += 1
                     else:
@@ -2352,6 +2355,15 @@ async def sweep_events_loop() -> None:
                 cleaned += await _aio.to_thread(sweep_stuck_events_once)
             except Exception as e:
                 log.warning(f"Event sweeper stuck-event sweep failed: {e}")
+            # Issue #6669：发布校验——无原始错误的合成补偿仍出现即告警（不再只靠
+            # 人工 grep 日志判断修复是否生效）。被审计的是窗口内已存在记录，不是本轮
+            # 清理项，只度量/告警，不并入 cleaned（否则 cleaned 口径失真）。
+            try:
+                from src.domains.runtime.engine.service import (
+                    audit_sourceless_cascade_compensations as _audit_cascade)
+                await _aio.to_thread(_audit_cascade)
+            except Exception as e:
+                log.warning(f"Event sweeper cascade release check failed: {e}")
             # Issue #5087：失败终态存量自愈——把「最新流水线事件已 failed、无在跑节点、
             # 但 issue.status 仍 active/processing」的卡片回填为 failed，使列表/详情同源。
             try:

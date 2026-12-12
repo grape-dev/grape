@@ -111,6 +111,34 @@ def is_autopilot_event_seq(value) -> bool:
         return False
 
 
+def _event_seq_int(value) -> int:
+    """安全 int 化：None/空串/非法形态一律归 0。"""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _seq_domain_of(seq: int) -> str:
+    if is_autopilot_event_seq(seq):
+        return "autopilot"
+    return "live" if seq > 0 else "none"
+
+
+def event_seq_domain(value) -> str:
+    """事件序号所属域：`autopilot`（高位合成域）/ `live`（正数 live 域）/ `none`。
+
+    只描述域归属，不改 seq 数值；判据复用 is_autopilot_event_seq，避免阈值散落。
+    """
+    return _seq_domain_of(_event_seq_int(value))
+
+
+def event_seq_domain_fields(value) -> dict:
+    """任务视图的 seq 域投影：`seq_domain` + 仅 seq 缺省(0) 时为 true 的 `no_seq_mapping`。"""
+    seq = _event_seq_int(value)
+    return {"seq_domain": _seq_domain_of(seq), "no_seq_mapping": seq == 0}
+
+
 def is_autopilot_issue_ref(value) -> bool:
     """是否为 autopilot 合成 issue 回链键 `autopilot-<纯字母>`（Issue #3908）。"""
     if value is None:

@@ -990,6 +990,15 @@ def _inbound_to_parsed(msg: InboundMessage) -> dict:
     return parsed
 
 
+def _channel_alert_sink(state: dict, reason: str) -> None:
+    """渠道 firing 的外发出口：通知归属人重新绑定，渠道降级由通知层自行处理。"""
+    try:
+        from src.domains.runtime.im.notify import notify_channel_unavailable
+        notify_channel_unavailable(state, reason)
+    except Exception as e:  # noqa: BLE001 - 通知失败不得阻断渠道主链路
+        log.warning("[im-engine] channel alert notify failed: %s", e)
+
+
 class ImEngine:
 
     def __init__(
@@ -1053,6 +1062,7 @@ class ImEngine:
             metrics=self._metrics,
             instance_id=self.instance_id,
             installations_provider=self._channel_installations,
+            alert_sink=_channel_alert_sink,
         )
 
     def _channel_installations(self) -> list:

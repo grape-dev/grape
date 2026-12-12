@@ -1532,14 +1532,46 @@ def _skip_dispatch_for_takeover(repo_key, seq, issue_id, agent_type) -> dict | N
     return sess
 
 
+def _normalize_task_event_seq_for_write(repo_key, seq, evt, runtime_id,
+                                        pool_engine_ids="") -> tuple:
+    """Issue #6617：建任务写入口统一 event_seq 域校验（与 ``enqueue_task`` 同口径）。
+
+    目标判定复用 ``_enqueue_target_is_sandbox``（``runtime_id`` 与池集合
+    ``pool_engine_ids`` 任一表达沙箱目标即命中）；仅目标运行时为平台托管沙箱且事件
+    非 autopilot 时校验，其余入口沿用既有 seq 语义。返回 ``(存储值, 原值, 拒绝原因)``，
+    探测/校验异常不阻断建任务。
+    """
+    if seq in (None, ""):
+        return seq, None, ""
+    _event_type = str((evt or {}).get("type", "") or (evt or {}).get("event_type", "") or "")
+    if _event_type == "autopilot_event":
+        return seq, None, ""
+    try:
+        from src.domains.runtime.engine.service import _enqueue_target_is_sandbox
+        if not _enqueue_target_is_sandbox(runtime_id, pool_engine_ids):
+            return seq, None, ""
+        from src.domains.runtime.event_store import normalize_task_event_seq
+        stored, original, reason = normalize_task_event_seq(repo_key, seq)
+        if reason:
+            log.warning(f"task write: non-live event_seq rejected task_seq={original} "
+                        f"repo={repo_key or '-'} reason={reason}")
+        return stored, original, reason
+    except Exception as e:  # noqa: BLE001 - 校验异常不阻断建任务
+        log.warning(f"task write: event_seq domain check failed repo={repo_key}: {e}")
+        return seq, None, ""
+
+
 def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
                         skill_path, engine_id, evt, issue_id="", skill_id=0,
-                        skip_event_config=False, pool_engine_source=""):
+                        skip_event_config=False, pool_engine_source="",
+                        pool_engine_ids=""):
     """direct 执行前创建 agent_tasks + 设 started_at，防 sweeper 误杀。
 
     skip_event_config=True 时跳过 update_event_config（autopilot 场景：不写 events 表）。
     Issue #3790：direct 分支同样落 `pool_engine_source`（scene_missing 行可筛），
     未传保持历史空串语义。
+    Issue #6617：`pool_engine_ids` 与入队透传同口径，供 event_seq 域校验判定沙箱目标
+    （direct 只要池集合表达沙箱即命中，即使 engine_id 为占位 0）。
     """
     from src.domains.runtime.engine.service import _TASK_COLUMNS_LIST
     from src.api.session_store import get_or_create_agent_session
@@ -1548,6 +1580,9 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
 
     if not issue_id:
         issue_id = evt.get("issue_id", "") or evt.get("payload", {}).get("issue_number", "") or ""
+
+    _event_seq, _seq_original, _seq_mismatch = _normalize_task_event_seq_for_write(
+        repo_key, seq, evt, engine_id, pool_engine_ids)
 
     # Issue #3201：建 task 的唯一出口统一守门（webhook / A2A / 重派 / autopilot）。
     if _skip_dispatch_for_takeover(repo_key, seq, issue_id, agent_type):
@@ -1661,7 +1696,9 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     try:
         row = _task_insert_row(_TASK_COLUMNS_LIST,
             id=task_id, agent_session_id=agent_session_id, runtime_id=engine_id,
-            event_seq=seq, issue_id=issue_id, repo_key=repo_key or "",
+            event_seq=_event_seq, issue_id=issue_id, repo_key=repo_key or "",
+            sandbox_local_seq=_seq_original, seq_domain_mismatch=_seq_mismatch,
+            event_seq_unmapped=0,
             agent_type=agent_type or "", skill=skill_name or "", skill_id=skill_id or 0,
             skill_allow_user=0,
             prompt="", cwd="", runtime_session_id="",
@@ -1694,6 +1731,14 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
                 f"({','.join(['?'] * len(_TASK_COLUMNS_LIST))})", row)
             _rt_db.commit()
         log.info(f"Direct task created: {task_id} seq={seq} engine={engine_id}({inst_name}) skill={skill_name}")
+        if seq and not skip_event_config:
+            try:
+                from src.api.event_store import record_dispatch_receipt
+                from src.domains.runtime.pipeline.dispatch_closure import (
+                    RECEIPT_DISPATCHED)
+                record_dispatch_receipt(seq, RECEIPT_DISPATCHED)
+            except Exception as _re:  # noqa: BLE001 - 回执失败不阻断派发
+                log.warning(f"create_direct_task: dispatch receipt failed seq={seq}: {_re}")
     except Exception as e:
         # 排障关键：这里是"任务行没落库"的唯一出口，必须 ERROR 级别带栈（2026-10-19 事故：
         # 缺 pool_engine_source 列值 → ValueError 被 warning 吞掉 → 排障断链）
@@ -1790,7 +1835,8 @@ def _build_failed_snapshot_errors(repo_key, scene_id, agent_type,
 
 def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
                         skill_path, skill_id, evt, issue_id="", runtime_id=0,
-                        pool_engine_source="", scene_id="", failure_detail=None):
+                        pool_engine_source="", scene_id="", failure_detail=None,
+                        pool_engine_ids=""):
     """引擎不可用时创建 failed 状态的 task 快照（供重派复用参数）。
 
     重派逻辑查 agent_tasks WHERE event_seq=?，无记录则报"无关联任务"。
@@ -1800,6 +1846,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
     硬编码空串，scene_missing 的失败快照行无法按来源筛选（运营只能看到「引擎离线」）。
     Issue #6475：`scene_id` / `failure_detail` 供 errors 列落候选判定明细；缺省时
     维持历史单行文案（存量调用方与契约测试零改动）。
+    Issue #6617：`pool_engine_ids` 与入队透传同口径——场景池只由池集合表达沙箱目标
+    （runtime_id 可能为 0）时，event_seq 域校验仍须命中。
     """
     from src.domains.runtime.engine.service import _TASK_COLUMNS_LIST
     from src.api.session_store import get_or_create_agent_session
@@ -1817,6 +1865,9 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
     task_id = new_unique_task_id()
     if not issue_id:
         issue_id = evt.get("issue_id", "") or evt.get("payload", {}).get("issue_number", "") or ""
+
+    _event_seq, _seq_original, _seq_mismatch = _normalize_task_event_seq_for_write(
+        repo_key, seq, evt, runtime_id, pool_engine_ids)
 
     # 构建 prompt（重派复用）
     prompt = ""
@@ -1929,7 +1980,9 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
     try:
         row = _task_insert_row(_TASK_COLUMNS_LIST,
             id=task_id, agent_session_id=agent_session_id, runtime_id=runtime_id,
-            event_seq=seq, issue_id=issue_id, repo_key=repo_key or "",
+            event_seq=_event_seq, issue_id=issue_id, repo_key=repo_key or "",
+            sandbox_local_seq=_seq_original, seq_domain_mismatch=_seq_mismatch,
+            event_seq_unmapped=0,
             agent_type=agent_type or "", skill=skill_name or "", skill_id=skill_id or 0,
             skill_allow_user=0,
             prompt=prompt, cwd=cwd, runtime_session_id="",
@@ -5023,12 +5076,18 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             if _d["decision"] == "skip":
                 log.info(f"Pipeline skip: {_d['reason']} (event_action_filter, actor={_d['actor_type']})")
                 from src.api.event_store import append_skipped_event
+                from src.domains.runtime.pipeline.dispatch_closure import (
+                    PHASE_PRECHECK, decision_skip)
+                _skip_decision = decision_skip(_d["reason"], PHASE_PRECHECK)
                 _skip_detail = ""
                 if _d.get("self_generated"):
                     _skip_detail = (f"self_generated=true "
                                     f"role={_d.get('self_generated_role', '')}")
-                append_skipped_event(repo_key, event_type, _d["reason"],
-                                     detail=_skip_detail, issue_id=_pre_issue_id)
+                append_skipped_event(
+                    repo_key, event_type, _d["reason"],
+                    detail=(f"phase={_skip_decision['phase']} "
+                            f"reason={_skip_decision['reason']} {_skip_detail}").strip(),
+                    issue_id=_pre_issue_id)
                 return result
             if _d["decision"] == "side_effect":
                 # 执行副作用后短路：close → close_issue_tasks
@@ -6135,7 +6194,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     f"skip enqueue (Issue #1208): {_gate_fail}")
         _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
-                            pool_engine_source=_pool_source, scene_id=_issue_scene or "")
+                            pool_engine_source=_pool_source, scene_id=_issue_scene or "",
+                            pool_engine_ids=_pool_engine_ids or "")
         _fail_event(seq, _gate_fail)
         return result
     else:
@@ -6167,7 +6227,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 创建 failed 状态的 task 快照（供重派复用参数，否则重派报"无关联任务"）
         _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
-                            pool_engine_source=_pool_source, scene_id=_issue_scene or "")
+                            pool_engine_source=_pool_source, scene_id=_issue_scene or "",
+                            pool_engine_ids=_pool_engine_ids or "")
         # Issue #3790：场景未登记必须先报「仓内不存在（scene_missing）」，不能笼统报
         # 「无可用引擎」——否则运营只能看到「引擎离线」，丢失真实原因
         if _scene_missing:
@@ -6193,7 +6254,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         log.warning(f"Pipeline: scene={_issue_scene} agent={agent_type} engines all offline, skip (Issue #259)")
         _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
-                            pool_engine_source=_pool_source, scene_id=_issue_scene or "")
+                            pool_engine_source=_pool_source, scene_id=_issue_scene or "",
+                            pool_engine_ids=_pool_engine_ids or "")
 # Issue #5938：绑定场景池解析为空时输出阶段化原因（deregistered/tag_filtered/
         # heartbeat/all_offline）；诊断函数异常时降级为通用文案（catch 真正兜住异常）。
         try:
@@ -6286,7 +6348,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _rec_no_claimant_5294:
             _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                 skill_path, skill_id, evt, issue_id, runtime_id or 0,
-                                pool_engine_source=_pool_source)
+                                pool_engine_source=_pool_source,
+                                pool_engine_ids=_pool_engine_ids or "")
             _fail_event(seq, "无可用引擎（engine_unavailable）：智能推荐任务无远端引擎可认领"
                              "（本机引擎识别已关闭 disable_recognize_local_engine，"
                              "本机直连引擎不参与派发），请配置 worker 引擎后重派")
@@ -6367,7 +6430,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                     pool_engine_source=_pool_source,
-                                    scene_id=_issue_scene or "")
+                                    scene_id=_issue_scene or "",
+                                    pool_engine_ids=_pool_engine_ids or "")
                 _fail_event(seq, f"场景绑定的引擎（{', '.join(sorted(set(_bind_names_253)))}）"
                                  f"全部不可用，direct 模式无法选机（grape#253）"
                                  + ("；本机引擎识别已关闭（disable_recognize_local_engine），"
@@ -6409,7 +6473,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                         skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                         pool_engine_source=_pool_source,
-                                        scene_id=_issue_scene or "")
+                                        scene_id=_issue_scene or "",
+                                        pool_engine_ids=_pool_engine_ids or "")
                     _fail_event(seq, _no_engine_msg_5294)
                     return result
             except Exception as _e:
@@ -6417,7 +6482,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                     pool_engine_source=_pool_source,
-                                    scene_id=_issue_scene or "")
+                                    scene_id=_issue_scene or "",
+                                    pool_engine_ids=_pool_engine_ids or "")
                 _fail_event(seq, _no_engine_msg_5294)
                 return result
     try:
@@ -7042,10 +7108,11 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             )
             with _es_lock:
                 _fk = _es_db.cursor()
-                _fk.execute("SELECT repo_key, issue_id FROM events WHERE seq=?", (seq,))
+                _fk.execute("SELECT repo_key, issue_id, agent_type FROM events WHERE seq=?", (seq,))
                 _fr = _fk.fetchone()
             if _fr:
-                mark_issue_failed_after_event(_fr[0] or "", _fr[1] or "", int(seq))
+                mark_issue_failed_after_event(
+                    _fr[0] or "", _fr[1] or "", int(seq), (_fr[2] or "") if _fr else "")
                 # Issue #5206：skill_mismatch 守卫拦截后统一失败收敛
                 # （失败评论含缺失文件清单 + 状态收敛 awaiting_input/failed + seq 留痕）。
                 from src.domains.runtime.engine.skill_mismatch_converge import (
@@ -7390,6 +7457,12 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
         _evt_payload = dict(_evt_payload) if isinstance(_evt_payload, dict) else {}
         _merged = False
         for _hint_key in ("pr_number", "carrier_pr"):
+            if not _evt_payload.get(_hint_key) and payload.get(_hint_key):
+                _evt_payload[_hint_key] = payload.get(_hint_key)
+                _merged = True
+        # Issue #6675：drain 侧 QA 复审去重需要轮次/指纹维度——队列行顶层字段
+        # （显式 idempotency_key / dispatch_fingerprint）透传进派发 evt payload。
+        for _hint_key in ("idempotency_key", "dispatch_fingerprint", "fingerprint"):
             if not _evt_payload.get(_hint_key) and payload.get(_hint_key):
                 _evt_payload[_hint_key] = payload.get(_hint_key)
                 _merged = True
@@ -8550,6 +8623,13 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     except Exception:
         pass
     log.info(f"Pipeline: enqueued task={tid} seq={seq} repo={repo_key} agent={agent_type} engine={runtime_id} issue_session={issue_session_id or '-'} mode={get_execution_mode()} dispatch={_mode_tag} pool_tag={_pool_tag or '-'}")
+    if seq:
+        try:
+            from src.api.event_store import record_dispatch_receipt
+            from src.domains.runtime.pipeline.dispatch_closure import RECEIPT_DISPATCHED
+            record_dispatch_receipt(seq, RECEIPT_DISPATCHED)
+        except Exception as _re:  # noqa: BLE001 - 回执失败不阻断派发
+            log.warning(f"Pipeline enqueue: dispatch receipt failed seq={seq}: {_re}")
 
     # 方案 B self-run 兜底已移除（local-claimer 设计第二个 PR，2026-10-14 issue #6 复发后）：
     # 本机 direct 引擎现由 local_claimer_loop 以一等认领者身份参与广播（与远端 worker 同一条
@@ -10324,24 +10404,37 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
         log.info(f"PR-sub: posted result comment to {repository}/pulls/{pr_number}")
     except Exception as e:
         # Issue #754：GitCode 已 merged PR 评论 405（not allowed to be reviewed after being
-        # merged）→ 等价留痕通道回写兜底：PR=issue 语义，改走 /issues/{n}/comments。
+        # merged）→ 等价留痕通道回写兜底：按关联解析（结构化信号并集 + 标题 #N、排除自身
+        # 编号，与待合入扫描同口径）取唯一 Issue，写 /issues/{linked}/comments；无关联/多义
+        # fail-closed，不写同号 Issue（Issue #6615）。
         _code754 = getattr(e, "code", None)
         _eurl754 = getattr(e, "url", "") or str(e)
         if _code754 == 405 and "/pulls/" in _eurl754 and "gitcode.com" in _eurl754:
             try:
                 from src.domains.runtime.vcs.api_client import create_client as _cc754
+                from src.domains.runtime.vcs.issue_ref_filter import (
+                    unique_linked_issue,
+                )
                 _c754 = _cc754(repo_key or repository, bot_token)
+                _detail754 = _c754.get_pr(int(pr_number))
+                _linked754 = unique_linked_issue(
+                    _detail754 if isinstance(_detail754, dict) else {})
+                if _linked754 is None:
+                    log.warning(f"PR-sub: 405 fallback aborted — PR #{pr_number} has no "
+                                f"unambiguous linked Issue; refusing to write to "
+                                f"the same-number Issue")
+                    return
                 _resp = _c754._request("POST",
-                    f"/repos/{_c754.owner}/{_c754.repo}/issues/{pr_number}/comments",
+                    f"/repos/{_c754.owner}/{_c754.repo}/issues/{_linked754}/comments",
                     {"body": _comment})
                 try:
                     _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
-                                           repo_key, repository, pr_number, _comment,
+                                           repo_key, repository, _linked754, _comment,
                                            _resp if isinstance(_resp, dict) else {})
                 except Exception as _le:
                     log.warning(f"outbound_ledger record (_post_result_to_pr 405-fallback) failed: {_le}")
                 log.info(f"PR-sub: posted result comment via issue-channel fallback to "
-                         f"{repository}/pulls/{pr_number} (Issue #754)")
+                         f"{repository}/issues/{_linked754} (pr={pr_number}, Issue #6615)")
                 return
             except Exception as e2:
                 log.warning(f"PR-sub: post result comment failed (405 fallback also failed): {e2}")

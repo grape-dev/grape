@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from src.api.a2a_dispatch_idempotency import detect_comment_only_rectification
 from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
-    _event_head_sha, _sha_aligned, event_idempotency_key, event_round,
-    normalize_round, resolve_live_pr_head,
+    _event_head_sha, _sha_aligned, derive_reviewed_head_sha,
+    event_idempotency_key, event_round, normalize_round, resolve_live_pr_head,
 )
 from src.kernel.config import log
 
@@ -22,6 +22,8 @@ REASON_NO_PRIOR_REVIEW = "qa_review_no_prior_review"
 REASON_NO_PR = "qa_review_no_pr"
 REASON_LIVE_HEAD_UNRESOLVED = "live_head_unresolved_fail_open"
 REASON_READ_FAIL_OPEN = "state_read_fail_open"
+# Issue #6675：队列 drain 时按已完成事件的「实际已审 head」去重。
+REASON_DEDUP_BY_REVIEWED_HEAD = "dedup_by_reviewed_head"
 
 # 只有已完成的 QA 事件才算「该 head 已处理」；failed/cancelled 允许重试。
 _QA_COMPLETED_STATUS = ("completed",)
@@ -63,6 +65,68 @@ def _candidate_dedupe(candidate: dict, cur_key: str, live_sha: str,
     if cur_key and cand_key and cur_key == cand_key:
         return True, seq, head, cand_round, cand_key
     return False, seq, head, cand_round, cand_key
+
+
+def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
+                                  exclude_seq: int = 0,
+                                  repo_dir: str = "",
+                                  round_number: int = 0) -> dict:
+    """队列 drain 前的「实际已审 head」覆盖判定（Issue #6675）。
+
+    锚点（本次派发的 ``delivery_sha``）已被某个 completed QA 事件的实际已审
+    head 覆盖时折叠本次派发：锚点与实审 head 同一提交，或锚点是其实审 head 的
+    祖先（head 已前移并在更晚提交上完成审查）。
+
+    ``repo_dir`` 为空或对象不在本地库时无法证明祖先关系 → 不放行折叠（fail-open），
+    只有等值命中才折叠，保证确定性去重不依赖工作区/本地标记文件。
+
+    ``round_number`` 为本次排队事件的轮次：同 head 但更高轮（r5→r6）是合法新轮，
+    即便 head 已审也不折叠（与 ``evaluate_qa_review_dispatch`` 的轮次语义一致）。
+    """
+    out = {"fold": False, "reason": "", "anchor_sha": "",
+           "reviewed_head_sha": "", "covered_by_seq": 0}
+    _pr = _normalize_pr(pr_number)
+    _anchor = (anchor_sha or "").strip().lower()
+    if not (repo_key and _pr and _anchor):
+        return out
+    out["anchor_sha"] = _anchor
+    try:
+        _exclude = int(exclude_seq or 0)
+    except (TypeError, ValueError):
+        _exclude = 0
+    _cur_round = normalize_round(round_number)
+    try:
+        from src.domains.runtime.event_store import find_completed_qa_events_by_pr
+        events = find_completed_qa_events_by_pr(
+            repo_key, _pr, exclude_seq=_exclude)
+    except Exception as e:
+        log.warning(f"qa review dedupe: completed event read failed "
+                    f"(repo={repo_key} pr=#{_pr}): {e}")
+        return out
+    from src.domains.runtime.engine.branch_guard import _ancestor_relation
+    for evt in events or []:
+        head = derive_reviewed_head_sha(
+            evt.get("payload") or {}, evt.get("result") or "",
+            evt.get("summary") or "")
+        if not head:
+            continue
+        _evt_round = normalize_round(evt.get("round")) or event_round(
+            evt.get("payload") or {}, str(evt.get("idempotency_key") or ""),
+            evt.get("result") or "", evt.get("summary") or "")
+        if _cur_round and _evt_round and _cur_round > _evt_round:
+            # 同 head 的更高轮是合法新轮（r5→r6），不按「已审 head」折叠。
+            continue
+        if _sha_aligned(_anchor, head):
+            out.update(fold=True, reason=REASON_DEDUP_BY_REVIEWED_HEAD,
+                       reviewed_head_sha=head,
+                       covered_by_seq=int(evt.get("seq") or 0))
+            return out
+        if repo_dir and _ancestor_relation(_anchor, head, repo_dir) is True:
+            out.update(fold=True, reason=REASON_DEDUP_BY_REVIEWED_HEAD,
+                       reviewed_head_sha=head,
+                       covered_by_seq=int(evt.get("seq") or 0))
+            return out
+    return out
 
 
 def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,

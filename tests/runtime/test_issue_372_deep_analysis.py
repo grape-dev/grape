@@ -197,7 +197,8 @@ class TestGrapeAPICommentMarker:
                                json={"title": "t", "body": "test comment"},
                                headers={"Authorization": "Bearer test"})
             assert resp.status_code == 200
-            sent_body = m_req.call_args[0][4] if len(m_req.call_args[0]) > 4 else m_req.call_args.kwargs.get("body", {})
+            _post = [c for c in m_req.call_args_list if c.args[1] == "POST"][-1]
+            sent_body = _post.args[4]
             assert "<!-- grape-auto-comment -->" in sent_body["body"]
         app.dependency_overrides.clear()
 
@@ -214,7 +215,8 @@ class TestGrapeAPICommentMarker:
                                json={"body": "comment with <!-- grape-auto-comment --> already"},
                                headers={"Authorization": "Bearer test"})
             assert resp.status_code == 200
-            sent_body = m_req.call_args[0][4] if len(m_req.call_args[0]) > 4 else m_req.call_args.kwargs.get("body", {})
+            _post = [c for c in m_req.call_args_list if c.args[1] == "POST"][-1]
+            sent_body = _post.args[4]
             assert sent_body["body"].count("<!-- grape-auto-comment -->") == 1
         app.dependency_overrides.clear()
 
@@ -231,7 +233,8 @@ class TestGrapeAPICommentMarker:
                                json={"body": "pr review comment"},
                                headers={"Authorization": "Bearer test"})
             assert resp.status_code == 200
-            sent_body = m_req.call_args[0][4] if len(m_req.call_args[0]) > 4 else m_req.call_args.kwargs.get("body", {})
+            _post = [c for c in m_req.call_args_list if c.args[1] == "POST"][-1]
+            sent_body = _post.args[4]
             assert "<!-- grape-auto-comment -->" in sent_body["body"]
         app.dependency_overrides.clear()
 

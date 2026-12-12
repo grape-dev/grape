@@ -69,6 +69,8 @@ _KIND_META = {
     "stalled": ("⏳ 流水线停滞", None),
     "runtime_stalled": ("⏳ 流水线停滞", None),
     "runtime_blocked": ("⛔ 流水线阻塞", None),
+    # Issue #6662：渠道持续不可用时通知归属人重新绑定，避免告警只落日志。
+    "channel_unavailable": ("📵 渠道不可用，需重新绑定", None),
 }
 
 # Issue #5453：渠道 MRU 优选与「降级注明」只服务停滞类通知，避免扩散到全 kind。
@@ -270,7 +272,8 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
     tone = {"awaiting": Tone.WARNING, "pending_review": Tone.WARNING,
             "done": Tone.SUCCESS, "error": Tone.DANGER, "handoff_alert": Tone.DANGER,
             "pipeline_failed": Tone.DANGER, "stalled": Tone.WARNING,
-            "runtime_stalled": Tone.WARNING, "runtime_blocked": Tone.WARNING}.get(
+            "runtime_stalled": Tone.WARNING, "runtime_blocked": Tone.WARNING,
+            "channel_unavailable": Tone.DANGER}.get(
                 kind, Tone.INFO)
     return Card(title=title, tone=tone, blocks=tuple(blocks), hint=note or "")
 
@@ -735,15 +738,13 @@ def _store_paused_types(targets: list[dict]) -> tuple[list[str], set[str]]:
     paused_insts: set[str] = set()
     try:
         from src.domains.runtime.im.channel_health import (
-            PAUSE_STATE_TTL_SECONDS, default_store)
-        states = default_store().load()
-        now = time.time()
+            ChannelHealthTracker, default_store)
+        # 与异步路径 health.is_paused 同口径：暂停态过期（stale）不等于可用，
+        # 只有成功恢复才清除 paused，避免同步入队把 stale 渠道当可用。
+        tracker = ChannelHealthTracker(store=default_store())
         for target in targets:
             inst = str(target.get("installation_id") or "")
-            st = states.get(inst)
-            if not st or not st.paused:
-                continue
-            if st.last_pause_at and now - st.last_pause_at > PAUSE_STATE_TTL_SECONDS:
+            if not inst or not tracker.is_paused(inst):
                 continue
             paused_insts.add(inst)
             ct = str(target.get("channel_type") or "")
@@ -898,6 +899,16 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
     for t in pick:
         skipped.update(t.pop("_skipped", {}))
 
+    # Issue #6662：成功投递刷新 last_ok_at（可用性真源；节流由 tracker 内部负责）。
+    if health is not None:
+        for _inst, _ctype in ok_by_inst.items():
+            if not _inst:
+                continue
+            try:
+                await asyncio.to_thread(health.record_ok, _inst, _ctype)
+            except Exception as e:
+                log.debug("[im-notify] record ok skipped inst=%s: %s", _inst, e)
+
     # Issue #3799：暂停渠道的降级记录——本次扇出里已成功的其它安装即「改用 X 且成功」；
     # 一个都没有 → no_fallback（内容留在 outbox pending，恢复后补投）。
     health = getattr(eng, "health_tracker", None) if eng is not None else None
@@ -1039,6 +1050,43 @@ def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
 
     task.add_done_callback(_done)
     return True
+
+
+_CHANNEL_LABELS = {"wechat": "微信", "wecom": "企业微信", "feishu": "飞书",
+                   "dingtalk": "钉钉", "qq": "QQ"}
+
+
+def notify_channel_unavailable(state: dict, reason: str) -> bool:
+    """渠道持续不可用（firing）时通知归属人重新绑定，避免只落 ERROR 日志。
+
+    走 `schedule_notify`：事件循环内异步扇出、无循环时同步入队，渠道降级由既有
+    notify_user 口径处理——失效渠道被跳过，内容经其它健康渠道送达或排队补投。
+    """
+    owner = norm_uid((state or {}).get("owner_id") or 0)
+    if not owner:
+        return False
+    inst = str((state or {}).get("installation_id") or "")
+    ctype = str((state or {}).get("channel_type") or "wechat")
+    label = _CHANNEL_LABELS.get(ctype, ctype)
+    text = (f"{label}渠道已持续不可用（安装 {inst}），会话可能已失效：{reason or '连续暂停'}。\n"
+            f"请在管理台重新扫码或执行 relogin 恢复；恢复前该渠道的通知会改由其它可用渠道"
+            f"送达或排队补投。")
+    retry_url = ""
+    try:
+        from src.domains.runtime.handoff_guard import _public_base
+
+        base = _public_base()
+        if base:
+            retry_url = f"{base}/#im-channel"
+    except Exception:  # noqa: BLE001 - 链接缺失不影响通知本身
+        retry_url = ""
+    fields = [("🔌 渠道", label)]
+    if inst:
+        fields.append(("🆔 安装", inst))
+    return schedule_notify(
+        owner, "channel_unavailable", text,
+        event_key=f"channel_unavailable:{inst}",
+        reason=str(reason or ""), card_fields=fields, retry_url=retry_url)
 
 
 # Issue #6139：三族通知（task / awaiting / pending_review）的会话模板唯一实现。

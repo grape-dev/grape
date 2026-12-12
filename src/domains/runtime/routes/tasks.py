@@ -1056,9 +1056,11 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
     except (ValueError, TypeError):
         _parsed_errors = [_raw_errors]
 
+    from src.kernel.issue_ident import event_seq_domain_fields
     task = {
         "id": row[0], "status": row[6], "agent_type": row[2] or "",
         "skill": row[3] or "", "event_seq": row[4],
+        **event_seq_domain_fields(row[4]),
         "result_text": row[7] or "", "errors": _parsed_errors[:5],
         "exit_code": row[9],
         "started_at": row[10], "completed_at": row[11], "created_at": row[12],

@@ -86,6 +86,15 @@
       ]
     },
     {
+      "operationId": "a2a_base_sha_resolve",
+      "method": "post",
+      "path": "/api/a2a/base-sha/resolve",
+      "command": "grape a2a base-sha resolve",
+      "sources": [
+        "issue:#6609 target_base_sha unresolved Agent-side resolution entry"
+      ]
+    },
+    {
       "operationId": "events_detail",
       "method": "get",
       "path": "/api/events/detail/{seq}",

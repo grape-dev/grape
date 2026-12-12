@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import random
 from typing import Any, Dict, Optional, Tuple
@@ -15,6 +16,14 @@ REASON_BACKFILLED = "report_missing_backfilled"
 CASCADE_REASONS = (REASON_SYNTHESIZED, REASON_BACKFILLED)
 
 CASCADE_NOTICE = "系统补偿，原始回报丢失"
+
+#: 有原始错误可透传时的补偿前缀。此时不再冠以「原始回报丢失」——
+#: 原始证据在 agent_tasks 里，把它据实写进 result 才能让失败计数与排障看到根因。
+CASCADE_CAUSE_NOTICE = "系统补偿"
+
+#: 补偿 result 里原始错误的可读长度上限。result 是事件列表/详情的摘要位，
+#: 堆栈正文留在 failure_info.stack_summary，这里只保留足以定位根因的首段。
+MAX_ORIGINAL_ERROR_CHARS = 320
 
 # ===== 同事务收敛失败归因（Issue #5166）=====
 #: 任务终态写与事件终态写同事务收敛，退避重试用尽后写入的 failure_phase。
@@ -68,7 +77,8 @@ def atomic_retry_delay(attempt: int) -> float:
     except (TypeError, ValueError, OverflowError):
         return CASCADE_ATOMIC_RETRY_MAX_SECONDS
 
-_EVENT_TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+#: events 终态枚举（Issue #6669 发布校验按此扫描全部终态，不只 failed）。
+EVENT_TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 
 #: 任务终态 → (事件终态, exit_code 兜底)。
 #: `timeout_failed` 不是 events.status 的枚举值（新增枚举会波及状态机/去重/展示），
@@ -109,23 +119,122 @@ _STATUS_NOTES = {
 }
 
 
+def _error_entries(errors: Any) -> list:
+    """把 agent_tasks.errors 的多种形态归一为可读文本列表。
+
+    errors 可能是 JSON 列表 / 单个对象 / 纯文本（旧 worker），也可能是嵌套的结构化
+    条目（error_type/message/traceback）。补偿文案只取 message/error/error_code/reason
+    这类一行可读字段，堆栈与结构化字段仍由 failure_info 承载。
+    """
+    if errors is None:
+        return []
+    data = errors
+    if isinstance(errors, str):
+        text = errors.strip()
+        if not text:
+            return []
+        try:
+            data = json.loads(text)
+        except Exception:
+            return [text]
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, (list, tuple)):
+        return [str(data)]
+    out: list = []
+    for entry in data:
+        if isinstance(entry, dict):
+            text = (entry.get("message") or entry.get("error")
+                    or entry.get("error_code") or entry.get("reason") or "")
+        else:
+            text = entry
+        text = str(text or "").strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def summarize_original_error(errors: Any) -> str:
+    """原始错误的单行摘要（无证据返回空串）。"""
+    parts = _error_entries(errors)
+    if not parts:
+        return ""
+    text = "；".join(dict.fromkeys(parts))
+    if len(text) > MAX_ORIGINAL_ERROR_CHARS:
+        text = text[:MAX_ORIGINAL_ERROR_CHARS - 1] + "…"
+    return text
+
+
 def build_cascade_result(*, task_status: str, prev_event_status: str,
-                         triggered_by: str) -> str:
+                         triggered_by: str, original_error: str = "",
+                         original_reason: str = "") -> str:
+    """合成补偿文案：始终保留任务终态/最后已知事件，有原始证据时同时透传。
+
+    原始错误与原始任务终态是判断「真正的失败原因」的两个必需事实；只有两者都缺失
+    才使用 ``CASCADE_NOTICE``（原始回报丢失）语义，使命中该文案的计数只统计真正
+    无源的补偿。
+    """
     _st = (task_status or "").strip()
-    _text = (f"{CASCADE_NOTICE}｜补偿路径={triggered_by or 'unknown'}"
-             f"｜原始任务终态={_st or 'unknown'}"
-             f"｜最后已知事件状态={prev_event_status or 'unknown'}")
+    _err = (original_error or "").strip()
+    _reason = (original_reason or "").strip()
+    _head = CASCADE_CAUSE_NOTICE if (_err or _reason) else CASCADE_NOTICE
+    _parts = [
+        _head,
+        f"补偿路径={triggered_by or 'unknown'}",
+        f"原始任务终态={_st or 'unknown'}",
+        f"最后已知事件状态={prev_event_status or 'unknown'}",
+    ]
+    if _err:
+        _parts.append(f"原始错误={_err}")
+    elif not _reason:
+        _parts.append("原始错误=缺失")
+    if _reason and _reason != _err:
+        _parts.append(f"未收敛原因={_reason}")
+    _text = "｜".join(_parts)
     _note = _STATUS_NOTES.get(_st)
     if _note:
         _text += f"｜说明={_note}"
     return _text
 
 
+def converge_terminal(*, task_status: str, prev_event_status: str,
+                      triggered_by: str, real_result: str = "",
+                      original_errors: Any = None,
+                      original_reason: str = "") -> Dict[str, Any]:
+    """成功/失败/超时/取消四类终态的统一收敛结论。
+
+    所有终态路径都经同一入口决定「事件终态 + 归因 + result」：
+    - 有真实结论 → 回填真实结论（``report_missing_backfilled``），不让补偿文案覆盖；
+    - 无真实结论 → 合成补偿文案，并优先透传 agent_tasks.errors 里的原始错误。
+    """
+    _event_status, _exit_code = cascade_event_terminal_state(task_status)
+    _real = (real_result or "").strip()
+    if _real and not is_cascade_result_text(_real):
+        return {
+            "event_status": _event_status,
+            "exit_code": _exit_code,
+            "cascade_reason": REASON_BACKFILLED,
+            "result": _real,
+            "structured_output": (_real if is_structured_agent_output(_real) else None),
+        }
+    return {
+        "event_status": _event_status,
+        "exit_code": _exit_code,
+        "cascade_reason": REASON_SYNTHESIZED,
+        "result": build_cascade_result(
+            task_status=task_status, prev_event_status=prev_event_status,
+            triggered_by=triggered_by,
+            original_error=summarize_original_error(original_errors),
+            original_reason=(original_reason or "").strip()),
+        "structured_output": None,
+    }
+
+
 def is_cascade_result_text(text: str) -> bool:
     _t = (text or "").strip()
     if not _t:
         return False
-    if _t.startswith(CASCADE_NOTICE):
+    if _t.startswith(CASCADE_NOTICE) or _t.startswith(CASCADE_CAUSE_NOTICE):
         return True
     # 历史固定文案：「任务已完成：级联收敛（回报丢失补偿）」/「级联收敛：任务{status}」/
     # 「任务已取消：级联收敛（…）」——#1938 前只有这几类以「级联收敛」自述的补写措辞。
@@ -141,6 +250,28 @@ def is_compensation_state(*, event_status: str = "", result_text: str = "",
     if (cascade_reason or "").strip() == REASON_SYNTHESIZED:
         return True
     return is_cascade_result_text(result_text)
+
+
+def is_sourceless_compensation(*, result_text: str = "", cascade_reason: str = "",
+                               failure_info: Any = None) -> bool:
+    """是否为「无原始错误」的补偿终态（发布校验判据）。
+
+    只有合成补偿且原始证据缺失才算命中：已回填真实结论、或 failure_info 带
+    ``original_report_missing=False`` 且含原始错误，都不属于修复未生效。
+    """
+    if (cascade_reason or "").strip() != REASON_SYNTHESIZED:
+        return False
+    _info = failure_info if isinstance(failure_info, dict) else {}
+    if _info:
+        if _info.get("original_report_missing") is True:
+            return True
+        if (_info.get("error_type") or _info.get("message")
+                or _info.get("stack_summary")):
+            return False
+    _t = (result_text or "").strip()
+    if "｜原始错误=" in _t and "｜原始错误=缺失" not in _t:
+        return False
+    return _t.startswith(CASCADE_NOTICE) or _t.startswith(CASCADE_CAUSE_NOTICE)
 
 
 def is_structured_agent_output(text: str) -> bool:

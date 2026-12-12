@@ -176,12 +176,11 @@ def test_record_resume_clears_pause_and_resolves_alert(health_db):
     assert tracker.record_resume("inst-1", "wechat") is None
 
 
-def test_stale_pause_row_not_treated_as_paused(health_db):
-    """进程崩溃留下的 paused 行超过 TTL 后不再当成暂停（否则通知永远被降级）。
+def test_stale_pause_row_stays_unavailable_until_success(health_db):
+    """Issue #6662：暂停态过期（stale）只表示没有新写入，不等于渠道可用。
 
-    Nit（PR #1983 R2 复审）：对外快照口径也要与 `is_paused()` 一致——过期暂停行
-    `paused=False`（保留 `stale=True` 标记），否则管理台 `/channels/health` 的
-    paused 计数与渠道卡片长期显示「暂停」（崩溃进程遗留行永不消散）。
+    旧的「TTL 过期即 paused=False」会让看板/通知把仍不可用的渠道当成健康；
+    现口径：stale 与可用解耦，可用性由 last_ok_at 派生，恢复成功才重新可用。
     """
     from src.domains.runtime.im.channel_health import (
         PAUSE_STATE_TTL_SECONDS, ChannelHealthTracker, health_rows)
@@ -192,17 +191,25 @@ def test_stale_pause_row_not_treated_as_paused(health_db):
                                    clock=clock)
     tracker.record_pause("inst-1", "wechat", reason="ret=-14")
     clock.advance(PAUSE_STATE_TTL_SECONDS + 1)      # 引擎侧也越过 TTL
-    assert tracker.is_paused("inst-1") is False
-    assert "inst-1" not in tracker.paused_ids()
+    assert tracker.is_paused("inst-1") is True, "过期暂停被当作可用（通知会继续投递）"
+    assert "inst-1" in tracker.paused_ids()
 
     snap = tracker.state("inst-1")
-    assert snap["paused"] is False, "过期暂停行对外仍报 paused=True（看板与引擎分叉）"
+    assert snap["paused"] is True, "过期不改变显式暂停态"
     assert snap["stale"] is True, "过期标识丢失：无法区分「暂停」与「状态过期」"
+    assert snap["available"] is False, "过期暂停行被显示为可用（可用性未由 last_ok_at 派生）"
     assert snap["last_pause_at"], "过期行仍需保留上次暂停时间供人工核对"
 
     rows = [r for r in health_rows() if r.get("installation_id") == "inst-1"]
-    assert rows and rows[0]["paused"] is False and rows[0]["stale"] is True, \
-        "健康面板把过期暂停行仍计为暂停"
+    assert rows and rows[0]["stale"] is True and rows[0]["available"] is False, \
+        "健康面板把过期暂停行显示为可用"
+
+    # 成功轮询（getupdates 恢复）→ 清暂停并刷新 last_ok_at → 重新可用
+    clock.advance(60)
+    resumed = tracker.record_resume("inst-1", "wechat")
+    assert resumed["paused"] is False and resumed["stale"] is False
+    assert resumed["available"] is True and resumed["last_ok_at"]
+    assert tracker.is_paused("inst-1") is False
 
 
 def test_clear_pause_keeps_connection_but_resets_state(health_db):
@@ -1175,3 +1182,170 @@ def test_recover_action_wakes_deferred_paused_rows(outbox_db):
     assert res["ok"] is True
     assert [r["out_track_id"] for r in OB.claim_batch("owner-A")] == tids, \
         "人工恢复后 pending 行仍被 next_retry_at 挡在暂停窗口里（补投最长延迟 1h）"
+
+
+# ---------------------------------------------------------------- 10. Issue #6662（跨实例去重 / 归属人 / 可用性）
+
+def test_alert_claimed_once_across_instances_within_window(health_db, caplog):
+    """同一安装在告警窗口内跨 worker 实例只 firing 一次：第二个实例不产出 ERROR、
+    不再调用 alert_sink，库里 alert_state 保持 firing。"""
+    from src.domains.runtime.im.channel_health import (
+        ALERT_RULE, ChannelHealthTracker)
+
+    clock = FakeClock()
+    alerts = []
+    host1 = ChannelHealthTracker(
+        store=_store(health_db), instance_id="master-002", clock=clock,
+        alert_sink=lambda s, r: alerts.append(("master-002", s["installation_id"])))
+    host2 = ChannelHealthTracker(
+        store=_store(health_db), instance_id="master-003", clock=clock,
+        alert_sink=lambda s, r: alerts.append(("master-003", s["installation_id"])))
+
+    with caplog.at_level("INFO"):
+        host1.record_pause("inst-1", "wechat", reason="ret=-14")
+        clock.advance(3600)
+        host1.record_pause("inst-1", "wechat", reason="ret=-14")
+
+        # 另一 worker 实例在窗口内再次观察到同一安装的连续暂停
+        clock.advance(120)
+        host2.record_pause("inst-1", "wechat", reason="ret=-14")
+        clock.advance(60)
+        loser = host2.record_pause("inst-1", "wechat", reason="ret=-14")
+
+    errors = [r for r in caplog.records if r.levelname == "ERROR"
+              and f"alert={ALERT_RULE}" in r.getMessage()]
+    assert len(errors) == 1, f"同一安装跨实例重复产出告警 ERROR: {len(errors)}"
+    assert alerts == [("master-002", "inst-1")], \
+        f"告警通知被重复扇出（跨实例未认领）: {alerts}"
+    assert loser["alert_state"] == "firing", "从实例未反映库中 firing 归所属实例"
+    assert _store(health_db).get("inst-1").alert_state == "firing"
+
+
+def test_alert_claim_rearms_after_window(health_db, caplog):
+    """认领窗口（1h）之后持续不可用可再次 firing，不会被永久静音。"""
+    from src.domains.runtime.im.channel_health import (
+        ALERT_RULE, PAUSE_ALERT_WINDOW_SECONDS, ChannelHealthTracker)
+
+    clock = FakeClock()
+    tracker = ChannelHealthTracker(store=_store(health_db), instance_id="host-1",
+                                   clock=clock)
+    with caplog.at_level("INFO"):
+        tracker.record_pause("inst-1", "wechat", reason="ret=-14")
+        clock.advance(3600)
+        tracker.record_pause("inst-1", "wechat", reason="ret=-14")
+        clock.advance(int(PAUSE_ALERT_WINDOW_SECONDS) + 60)
+        tracker.record_pause("inst-1", "wechat", reason="ret=-14")
+    errors = [r for r in caplog.records if r.levelname == "ERROR"
+              and f"alert={ALERT_RULE}" in r.getMessage()]
+    assert len(errors) == 2, "窗口外持续不可用未再次告警（渠道被永久静音）"
+
+
+def test_owner_and_last_ok_persist_and_surface(health_db):
+    """owner_id / last_ok_at 落库并经 to_dict/health_rows 暴露给管理台。"""
+    from src.domains.runtime.im.channel_health import (
+        ChannelHealthState, ChannelHealthTracker, health_rows)
+
+    clock = FakeClock()
+    tracker = ChannelHealthTracker(store=_store(health_db), instance_id="host-1",
+                                   clock=clock)
+    tracker.record_pause("inst-1", "wechat", reason="ret=-14")
+    state = tracker._state("inst-1", "wechat")
+    state.owner_id = "user-42"
+    tracker._persist(state)
+
+    reloaded = _store(health_db).get("inst-1")
+    assert reloaded.owner_id == "user-42"
+
+    clock.advance(60)
+    ok = tracker.record_resume("inst-1", "wechat")
+    assert ok["owner_id"] == "user-42"
+    assert ok["last_ok_at"]
+
+    rows = [r for r in health_rows() if r.get("installation_id") == "inst-1"]
+    assert rows and rows[0]["owner_id"] == "user-42"
+    assert rows[0]["available"] is True
+
+
+def test_stale_snapshot_persist_cannot_clear_claimed_firing(health_db):
+    """跨 worker 交错：A 读到 pending 快照，B 认领 firing 落库后，A 回写旧快照
+    不得把 firing/alerted_at 覆盖回 pending——否则窗口内容被再次认领，去重失效。"""
+    from src.domains.runtime.im.channel_health import ChannelHealthTracker
+
+    clock = FakeClock()
+    store = _store(health_db)
+    ChannelHealthTracker(store=store, instance_id="worker-a", clock=clock).record_pause(
+        "inst-1", "wechat", reason="ret=-14")
+
+    stale = store.get("inst-1")
+    assert stale is not None and stale.alert_state == "pending"
+    assert store.try_claim_alert("inst-1", 3600, clock.now) is True
+    claimed = store.get("inst-1")
+    assert claimed.alert_state == "firing"
+
+    assert store.upsert(stale) is True
+    row = store.get("inst-1")
+    assert row.alert_state == "firing", "认领前的旧快照把 firing 覆盖回 pending"
+    assert row.alerted_at == claimed.alerted_at, "旧快照覆盖了 alerted_at"
+
+    resumed = store.get("inst-1")
+    resumed.paused = False
+    resumed.alert_state = "resolved"
+    store.upsert(resumed)
+    assert store.get("inst-1").alert_state == "resolved", "正常恢复必须能清除 firing"
+
+
+def test_concurrent_claim_only_one_fires(health_db):
+    """两个 worker 进程并发对同一安装触发告警：只能一个产出通知、库里保持 firing。"""
+    import threading
+
+    from src.domains.runtime.im.channel_health import ChannelHealthTracker
+
+    clock = FakeClock()
+    seeded = _store(health_db)
+    tracker0 = ChannelHealthTracker(store=seeded, instance_id="seed", clock=clock)
+    tracker0.record_pause("inst-1", "wechat", reason="ret=-14")
+    state = seeded.get("inst-1")
+    state.consecutive_pauses = 1
+    state.last_pause_at = clock.now
+    state.alert_state = "pending"
+    seeded.upsert(state)
+
+    alerts = []
+    trackers = [
+        ChannelHealthTracker(
+            store=_store(health_db), instance_id=f"worker-{i}", clock=clock,
+            alert_sink=lambda s, r, i=i: alerts.append((f"worker-{i}", s["installation_id"])))
+        for i in range(2)
+    ]
+    for t in trackers:
+        t._load()                      # 两个实例在告警前都先载入 consecutive=1 的快照
+    barrier = threading.Barrier(len(trackers))
+
+    def _run(t):
+        barrier.wait()
+        t.record_pause("inst-1", "wechat", reason="ret=-14")
+
+    threads = [threading.Thread(target=_run, args=(t,)) for t in trackers]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+
+    assert len(alerts) == 1, f"并发下同一安装产出多次告警通知: {alerts}"
+    assert _store(health_db).get("inst-1").alert_state == "firing"
+
+
+def test_sync_paused_types_treats_stale_pause_as_unavailable(health_db):
+    """同步入队路径与异步 health.is_paused 同口径：暂停行过期仍算不可用。"""
+    from src.domains.runtime.im.channel_health import (
+        PAUSE_STATE_TTL_SECONDS, ChannelHealthTracker)
+    from src.domains.runtime.im.notify import _store_paused_types
+
+    clock = FakeClock(time.time() - PAUSE_STATE_TTL_SECONDS - 60)
+    ChannelHealthTracker(store=_store(health_db), instance_id="h",
+                         clock=clock).record_pause("inst-1", "wechat", reason="ret=-14")
+
+    paused_types, paused_insts = _store_paused_types(
+        [{"installation_id": "inst-1", "channel_type": "wechat"}])
+    assert "inst-1" in paused_insts, "同步入队把过期暂停行当成可用（漏降级）"
+    assert "wechat" in paused_types

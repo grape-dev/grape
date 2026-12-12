@@ -79,6 +79,11 @@ from src.domains.mgmt.schema_ddl import (
     _INSTALL_RECORDS_IDX_DDL,
     _INSTALL_RECORDS_STATUS_IDX_DDL,
 )
+# Issue #6577：场景市场改版新表 DDL（单一来源，迁移与 new-install 共用）
+from src.domains.mgmt.scene_market_detail_schema import (
+    _SCENE_PRACTICE_DDL,
+    _SCENE_WISH_DDL,
+)
 from src.domains.runtime.schema_ddl import (
     _EVENTS_TABLE_DDL,
     _EVENT_SKIPPED_DDL,
@@ -464,6 +469,9 @@ CREATE TABLE IF NOT EXISTS bot_seen_messages (
     ("grape_t_category_dict", _CATEGORY_DICT_DDL),
     ("scene_market", _SCENE_MARKET_DDL),
     ("scene_likes", _SCENE_LIKES_DDL),
+    # Issue #6577：场景实践 / 市场留言（新装库首跑；存量库由 202612100003 建表）
+    ("grape_t_scene_practice", _SCENE_PRACTICE_DDL),
+    ("grape_t_scene_wish", _SCENE_WISH_DDL),
     ("scene_skill_ref", _SCENE_SKILL_REF_DDL),
     # 引擎绑定真实性同步：场景引擎解绑审计表
     ("scene_engine_detach_log", _SCENE_ENGINE_DETACH_LOG_DDL),
@@ -13148,6 +13156,23 @@ register_migration(
     post_check=_post_scene_skill_pending_repair,
 )
 
+# ===== Issue #6577：场景市场改版（202612100003）=====
+# 存量库补 scene_market.intro_override / dislike_count、scene_likes.value，
+# 建 grape_t_scene_practice / grape_t_scene_wish。新装库 DDL 已直接带列/表，
+# 本条幂等兜底存量库；post_check 列/表在位才盖章。
+from src.domains.mgmt.migrations.scene_market_detail_v2 import (
+    migrate_scene_market_detail as _fn_scene_market_detail_v2,
+    verify_scene_market_detail as _post_scene_market_detail_v2,
+)
+register_migration(
+    version="202612100003",
+    name="scene-market-intro-practice-reactions",
+    kind="safe",
+    fn=_fn_scene_market_detail_v2,
+    domains=("mgmt",),
+    post_check=_post_scene_market_detail_v2,
+)
+
 # ===== Issue #4040：agent_tasks.skill_allow_user 补列 =====
 # 入队时的 allow_user 口径必须随任务落库：claim 物化（_attach_skill_obs /
 # runtime_task_skill_zip）与物化门禁只能从任务行判断是否允许 user 档；缺列时
@@ -14715,6 +14740,21 @@ register_migration(
     post_check=_post_agent_tasks_sandbox_server_url,
 )
 
+# ===== [任务 event_seq 域混用审计 2026-12-11] agent_tasks 两列 =====
+# Issue #6617：沙箱路径写入非 live 序号时置 event_seq=0，原值与拒绝原因另存留痕。
+from src.domains.runtime.migrations.agent_tasks_event_seq_domain import (  # noqa: E402
+    add_agent_tasks_event_seq_domain as _fn_agent_tasks_event_seq_domain,
+    verify_agent_tasks_event_seq_domain as _post_agent_tasks_event_seq_domain,
+)
+register_migration(
+    version="202612110001",
+    name="agent-tasks-event-seq-domain",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_event_seq_domain,
+    post_check=_post_agent_tasks_event_seq_domain,
+)
+
 # ===== [安装机自报地址 2026-12-07] grape_t_install_hosts.last_server_url =====
 # 机器 claim 时自报其 bootstrap 用的 controller origin（白名单校验后落列），派单时
 # 优先使用它——内网机与外网机各自拿到可达地址。版本号 rebase 到 dev 后改号 202612070006
@@ -14960,3 +15000,19 @@ register_migration(
     domains=("runtime",),
     fn=_fn_agent_tasks_event_seq_unmapped,
     post_check=_post_agent_tasks_event_seq_unmapped,)
+# ===== Issue #6662：渠道健康表归属人与可用性列（202612110002）=====
+# 新增 owner_id / last_ok_at：告警按 installation_id 跨实例认领并带归属人，
+# 可用性由 last_ok_at 派生（暂停态过期 stale 不再被当作可用）。
+# 新装库由 runtime/schema_ddl._CHANNEL_HEALTH_DDL 直接带列；存量库靠本条登记式迁移补列。
+# 取号：紧接本树既有最大号 202612100001，且 > 已发布基线 max 202612060001。
+from src.domains.runtime.migrations.channel_health_owner_last_ok import (  # noqa: E402
+    add_owner_last_ok_columns as _fn_channel_health_owner_last_ok,
+    verify_owner_last_ok_columns as _post_channel_health_owner_last_ok,
+)
+register_migration(
+    version="202612110002",
+    name="issue6662-channel-health-owner-last-ok-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_channel_health_owner_last_ok,
+    post_check=_post_channel_health_owner_last_ok,)
