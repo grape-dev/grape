@@ -3247,12 +3247,6 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
         return []
     from src.kernel.id_gen import uuid7_str
     with _any_cursor(write=True) as c:
-        if scope == "repo":
-            c.execute("SELECT COALESCE(repo_key,''), COALESCE(owner_id,'') "
-                      "FROM runtime_credentials WHERE id=?", (cid,))
-            row = c.fetchone()
-        else:
-            row = None
         c.execute("DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?", (cid,))
         if scope == "repo":
             for _seq, key in enumerate(keys):
@@ -3261,14 +3255,37 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
                           (uuid7_str(), cid, key, _seq))
             if keys:
                 primary = keys[0]
-                if not row or (row[0] or "", row[1] or "") != (primary, primary):
-                    c.execute("UPDATE runtime_credentials SET repo_key=?, owner_id=? WHERE id=?",
-                              (primary, primary, cid))
-                    # Issue #6713：主仓变更同步引擎注册行（agent_runtimes.repo_key/owner_id），
-                    # 否则删/换主仓后引擎仍指向已解绑仓库，派发与场景同步读到旧归属。
-                    c.execute("UPDATE agent_runtimes SET repo_key=?, owner_id=? "
-                              "WHERE credential_id=?", (primary, primary, cid))
+                c.execute("UPDATE runtime_credentials SET repo_key=?, owner_id=? WHERE id=? "
+                          "AND (COALESCE(repo_key,'')<>? OR COALESCE(owner_id,'')<>?)",
+                          (primary, primary, cid, primary, primary))
+                # Issue #6713：主仓变更同步引擎注册行（agent_runtimes.repo_key/owner_id），
+                # 否则删/换主仓后引擎仍指向已解绑仓库，派发与场景同步读到旧归属。
+                # 按引擎行自身值判断漂移：凭据行已对齐而引擎行指旧仓的存量行同样要被拉回。
+                c.execute("UPDATE agent_runtimes SET repo_key=?, owner_id=? "
+                          "WHERE credential_id=? "
+                          "AND (COALESCE(repo_key,'')<>? OR COALESCE(owner_id,'')<>?)",
+                          (primary, primary, cid, primary, primary))
     return keys if scope == "repo" else []
+
+
+def set_credential_org_id(credential_id: int, org_id: str) -> int:
+    """只更新凭据行与其引擎行的兼容列 `org_id`（不改 scope / 主仓 / 绑定集合）。
+
+    `org_id` 只是默认仓所属组织的展示沿用值，不参与授权；改绑定把它带到新组织时
+    不应借 scope 切换原语——那会改写 scope/主仓并对同凭据重名引擎行做合并删除。
+    返回被更新的凭据行数。
+    """
+    cid = int(credential_id or 0)
+    if cid <= 0:
+        return 0
+    _org = str(org_id or "")
+    with _any_cursor(write=True) as c:
+        c.execute("UPDATE runtime_credentials SET org_id=? WHERE id=? "
+                  "AND COALESCE(org_id,'')<>?", (_org, cid, _org))
+        changed = int(c.rowcount or 0)
+        c.execute("UPDATE agent_runtimes SET org_id=? WHERE credential_id=? "
+                  "AND COALESCE(org_id,'')<>?", (_org, cid, _org))
+    return changed
 
 
 def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> list[dict[str, Any]]:

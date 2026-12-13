@@ -21,6 +21,7 @@ from src.domains.mgmt.routes.settings import (
     change_credential_scope,
     create_runtime_credential,
     update_credential_repos,
+    list_runtime_credentials as list_credentials,
     CredReposBody,
     CredScopeBody,
     RuntimeCredBody,
@@ -38,7 +39,8 @@ def _clean_rows():
                       "(SELECT id FROM runtime_credentials WHERE name LIKE ?)", (_PREFIX + "%",))
             c.execute("DELETE FROM agent_runtimes WHERE name LIKE ?", (_PREFIX + "%",))
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE ?", (_PREFIX + "%",))
-            c.execute("DELETE FROM managed_repos WHERE repo_key LIKE ?", ("gitcode:" + _PREFIX + "%",))
+            # 平台前缀不固定：本套件同时登记 gitcode 与 github 的同名仓
+            c.execute("DELETE FROM managed_repos WHERE repo_key LIKE ?", ("%" + _PREFIX + "%",))
             c.execute("DELETE FROM organization WHERE id LIKE ?", (_PREFIX + "%",))
             c.execute("DELETE FROM user_repos WHERE user_id IN "
                       "(SELECT id FROM grape_accounts WHERE username LIKE ?)", (_PREFIX + "%",))
@@ -284,7 +286,7 @@ def test_update_repos_primary_change_syncs_engine_row():
     out = update_credential_repos(
         str(cid), CredReposBody(repo_keys=[_PREFIX + "e/a", _PREFIX + "e/b"],
                                 primary_repo_key=_PREFIX + "e/b"), user=user)
-    assert out["repo_key"] == _PREFIX + "e/b"
+    assert out["repo_key"] == "gitcode:" + _PREFIX + "e/b"
     assert _cred_row(cid)[0] == "gitcode:" + _PREFIX + "e/b"
     assert _engine_repo(cid) == ("gitcode:" + _PREFIX + "e/b", "gitcode:" + _PREFIX + "e/b")
 
@@ -296,7 +298,7 @@ def test_update_repos_removed_primary_falls_back_to_sorted():
     rtp.set_credential_repos(cid, [_PREFIX + "r/a"], scope="repo")
     out = update_credential_repos(
         str(cid), CredReposBody(repo_keys=[_PREFIX + "r/c", _PREFIX + "r/b"]), user=user)
-    assert out["repo_key"] == _PREFIX + "r/b"
+    assert out["repo_key"] == "gitcode:" + _PREFIX + "r/b"
 
 
 def test_update_repos_allows_cross_project():
@@ -310,7 +312,7 @@ def test_update_repos_allows_cross_project():
     rtp.set_credential_repos(cid, [_PREFIX + "x/a"], scope="repo")
     out = update_credential_repos(
         str(cid), CredReposBody(repo_keys=[_PREFIX + "x/a", _PREFIX + "y/a"]), user=user)
-    assert set(out["repo_keys"]) == {_PREFIX + "x/a", _PREFIX + "y/a"}
+    assert set(out["repo_keys"]) == {"gitcode:" + _PREFIX + "x/a", "gitcode:" + _PREFIX + "y/a"}
 
 
 def test_create_allows_cross_project(monkeypatch):
@@ -334,7 +336,7 @@ def test_legacy_single_repo_primary_stays_stable():
                    repo_key="gitcode:" + _PREFIX + "l/a", owner_name=user["username"])
     out = update_credential_repos(
         str(cid), CredReposBody(repo_keys=[_PREFIX + "l/a"]), user=user)
-    assert out["repo_keys"] == [_PREFIX + "l/a"]
+    assert out["repo_keys"] == ["gitcode:" + _PREFIX + "l/a"]
     assert _cred_row(cid)[0] == "gitcode:" + _PREFIX + "l/a"
 
 
@@ -420,7 +422,7 @@ def test_update_repos_allows_repo_outside_credential_org():
     out = update_credential_repos(
         str(cid), CredReposBody(repo_keys=[_PREFIX + "mv/a"],
                                 primary_repo_key=_PREFIX + "mv/a"), user=user)
-    assert out["repo_keys"] == [_PREFIX + "mv/a"]
+    assert out["repo_keys"] == ["gitcode:" + _PREFIX + "mv/a"]
     # 默认仓变更后兼容列 org_id 跟随默认仓所属组织
     assert _cred_org(cid) == _PREFIX + "org-move"
 
@@ -504,3 +506,25 @@ def test_repo_scope_visibility_stable_across_personal_and_team_view(monkeypatch)
     team_view = {c["id"] for c in rtp.list_runtime_credentials(team, personal_org=False)}
     assert cid in personal_view
     assert cid in team_view
+
+
+def test_credential_read_path_keeps_platform_prefix_for_same_name_repos():
+    """同名仓跨平台并存：写响应与列表读口都必须带平台前缀。
+
+    选择器/解绑以 repo_key 作标识；读口把前缀剥成裸名后，两行同名仓在 UI 上
+    无法区分，提交裸名会被 `_resolve_repo_key` 按默认前缀解析到另一个平台。
+    """
+    gitcode_key = "gitcode:" + _PREFIX + "dup/r"
+    github_key = "github:" + _PREFIX + "dup/r"
+    user = _seed_user("dup", [gitcode_key, github_key])
+    cid = _mk_cred("dup", scope="repo", owner_id=gitcode_key,
+                   repo_key=gitcode_key, owner_name=user["username"])
+    rtp.set_credential_repos(cid, [gitcode_key], scope="repo")
+
+    out = update_credential_repos(
+        str(cid), CredReposBody(repo_keys=[github_key, gitcode_key]), user=user)
+    assert set(out["repo_keys"]) == {gitcode_key, github_key}
+
+    listed = [c for c in list_credentials(user)["credentials"] if c["id"] == cid][0]
+    assert set(listed["repo_keys"]) == {gitcode_key, github_key}
+    assert listed["repo_key"] == gitcode_key

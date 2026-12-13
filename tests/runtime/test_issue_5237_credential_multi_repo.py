@@ -420,8 +420,8 @@ def test_update_credential_repos_auth_matrix():
 
     # 成功：全量替换；未显式指定主仓时保留原主仓（仍在集合），不依赖输入顺序
     out = _call(owner, ["acme/b", "acme/a"])
-    assert out["repo_key"] == "acme/a"
-    assert out["repo_keys"] == ["acme/a", "acme/b"]
+    assert out["repo_key"] == "gitcode:acme/a"
+    assert out["repo_keys"] == ["gitcode:acme/a", "gitcode:acme/b"]
     assert _cred_row(cid)[0] == "gitcode:acme/a"
 
 

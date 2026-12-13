@@ -110,6 +110,12 @@ def _order_repo_keys_by_primary(repo_keys, primary_repo_key: str = "",
         _t = (target or "").strip()
         if not _t:
             return ""
+        # 显式值带平台前缀 → 精确命中同平台仓；裸名才退到跨平台比较，
+        # 否则同名仓命名另一平台时会挂到集合里的另一行。
+        if ":" in _t:
+            for k in keys:
+                if k == _t:
+                    return k
         for k in keys:
             if bare_matches(k, from_repo_key(_t)) or from_repo_key(k) == from_repo_key(_t):
                 return k
@@ -1615,7 +1621,7 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
         else:
             rt["owner"] = cred["owner_name"]
             rt["scope"] = cred["scope"]          # 引擎 scope 随 worker（凭据）一致
-            rt["repo_key"] = from_repo_key(cred.get("repo_key", ""))
+            rt["repo_key"] = cred.get("repo_key", "")
         rt["is_local"] = (cid == 0)          # 本机直连（credential_id=0，恒 direct），前端分组/标签用
         rt["spec"] = cred.get("spec") or ""
         # Issue #4349：engine_uid 比对结果——DB 行 engine_uid vs 引擎上报 uid。
@@ -2127,7 +2133,10 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                         "cred_type": cred.get("cred_type", "worker"), "platform": cred.get("platform", ""),
                         "provider_id": cred.get("provider_id", "") or "",
                         "platform_enabled": cred.get("platform_enabled", None),
-                        "repo_key": from_repo_key(cred.get("repo_key", "")),
+                        "repo_key": cred.get("repo_key", ""),
+                        # Issue #6713：卡片上的绑定集合（带平台前缀）——只下发主仓时
+                        # 多仓凭据在卡片上只显示一个 chip，增删仓库入口永远不出现。
+                        "repo_keys": list(cred.get("repo_keys") or ()),
                         "health": _device_health(cred.get("status", "active"), cred.get("last_seen_at"), now),
                         "worker_version": _dev_wv,
                         "worker_version_stale": _dev_wv_stale,
@@ -2655,14 +2664,12 @@ class RuntimeCredBody(BaseModel):
     max_sandboxes: int = 10
 
 def _apply_credential_repo_keys(cid, repo_keys, scope: str = "") -> list[str]:
-    """把绑定集合落到 runtime 域（Issue #5237），返回生效后的集合（已剥平台前缀）。
+    """把绑定集合落到 runtime 域（Issue #5237），返回生效后的集合（带平台前缀）。
 
     绑定集合是授权与派发判定的事实源，写失败必须上抛（不静默丢集合）。
+    返回带前缀 key：写响应与列表读口同格式，调用方回填不用再猜平台。
     """
-    from src.kernel.repo_key import from_repo_key as _frk
-
-    keys = _rt.set_credential_repos(int(cid), list(repo_keys or []), scope=scope or "")
-    return [_frk(k) for k in keys]
+    return _rt.set_credential_repos(int(cid), list(repo_keys or []), scope=scope or "")
 
 
 def _normalize_scope(scope: str) -> str:
@@ -2767,7 +2774,7 @@ def create_runtime_credential(body: RuntimeCredBody,
         if scope == "repo":
             # Issue #6713：显式主仓库（未传则排序首个），主仓落到绑定集合首位。
             _repo_keys = _order_repo_keys_by_primary(
-                _repo_keys, getattr(body, "primary_repo_key", ""))
+                _repo_keys, body.primary_repo_key)
         repo_key = _repo_keys[0] if _repo_keys else ""
     # [架构守护 3.0 · N1 整改] org_id 列实为 varchar(36)（D105 后新建 uuid7 组织
     # 可直存）。创建与「切 scope」共用 `_resolve_cred_org_id`：repo scope 取绑定
@@ -3012,11 +3019,11 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
     if scope == "repo":
         # Issue #6713：主仓显式化——保留原主仓（仍在集合）或按排序首个，不依赖输入顺序。
         try:
-            _old_primary = from_repo_key((_rt.credential_repo_keys(int(cid)) or [""])[0])
+            _old_primary = (_rt.credential_repo_keys(int(cid)) or [""])[0]
         except Exception:  # noqa: BLE001 - 读不到旧集合时交给显式值/排序兜底
             _old_primary = ""
         _scope_keys = _order_repo_keys_by_primary(
-            _scope_keys, getattr(body, "primary_repo_key", ""), _old_primary)
+            _scope_keys, body.primary_repo_key, _old_primary)
     repo_key = _scope_keys[0] if _scope_keys else ""
     # Issue #371/6713：切换 scope 同步 org_id，与创建走同一个 resolver，杜绝
     # 「创建写 ''、切 scope 写团队 org」的入口分叉。repo scope 取仓库所属组织
@@ -3050,7 +3057,7 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
         _new_owner_id = repo_key if (scope == "repo" and repo_key) else ""
         # Issue #5237 C3：切换 scope 会全量重写绑定集合（授权/派发边界随之改变），
         # 审计需要旧集合做对比，必须在覆写前取。
-        _old_scope_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(int(cid)) or []]
+        _old_scope_keys = list(_rt.credential_repo_keys(int(cid)) or [])
         # P3-5f-2：凭据行 + 引擎行 + 重名合并全在 runtime 域 → 一个组合原语（同步直连，切 scope 要立刻生效）
         from src.kernel.domain_read import runtime_lib as _rt_lib_csc
         _rt_csc = _rt_lib_csc(foreign_only=True)
@@ -3126,19 +3133,19 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可修改绑定仓库"})
     # Issue #6713：显式主仓库优先，否则保留原主仓（仍在集合）→ 排序首个。
     try:
-        _old_primary = from_repo_key((_rt.credential_repo_keys(_cid) or [""])[0])
+        _old_primary = (_rt.credential_repo_keys(_cid) or [""])[0]
     except Exception:  # noqa: BLE001 - 读不到旧集合时交给显式值/排序兜底
         _old_primary = ""
     _keys = _order_repo_keys_by_primary(
-        _keys, getattr(body, "primary_repo_key", ""), _old_primary)
+        _keys, body.primary_repo_key, _old_primary)
     # Issue #5237/6713 授权边界：可见仓库 + 已托管；仓库可跨项目/跨组织（Spec v3）。
     # org_id 只作兼容展示 = 默认仓所属组织，主仓变更时同步（与创建/切 scope 同一
     # resolver）；它不参与授权判定。
     _anchor_org = _resolve_cred_org_id("repo", _keys, "")
     _assert_caller_owns_repos(user, _keys)
-    _old_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(_cid)]
+    _old_keys = list(_rt.credential_repo_keys(_cid))
     if _anchor_org != _corg:
-        _rt.change_credential_scope(str(_cid), "repo", _keys[0], _keys[0], _anchor_org)
+        _rt.set_credential_org_id(_cid, _anchor_org)
     _applied = _apply_credential_repo_keys(_cid, _keys, "repo")
     log.info(f"Credential repo bindings updated: cid={_cid} repo_keys={_applied} "
              f"by={user.get('username') or ''}")
@@ -3239,9 +3246,10 @@ def list_runtime_credentials(user: dict = Depends(require_org_member)):
         return {"credentials": [
             {**row, "last_seen_at": normalize_event_time(row["last_seen_at"]),
              "created_at": normalize_event_time(row["created_at"]),
-             "repo_key": from_repo_key(row["repo_key"] or ""),
-             # Issue #5237：完整绑定集合（剥平台前缀，前端展示/增删用）
-             "repo_keys": [from_repo_key(k) for k in (row.get("repo_keys") or [])]}
+             "repo_key": row["repo_key"] or "",
+             # Issue #5237/#6713：完整绑定集合，repo_key 带平台前缀——同名仓跨平台
+             # 并存时裸名不可区分，调用方（仓库选择器/解绑）需要前缀才能精确定位。
+             "repo_keys": list(row.get("repo_keys") or [])}
             for row in _rc_lib.list_runtime_credentials(org_id or "", _is_personal)
         ]}
     with db_lock:
@@ -3267,8 +3275,8 @@ def list_runtime_credentials(user: dict = Depends(require_org_member)):
                  "owner_id": r[4], "owner": r[5] or "", "status": r[6],
                  "last_seen_at": normalize_event_time(r[7]),
                  "created_at": normalize_event_time(r[8]),
-                 "repo_key": from_repo_key(r[9] or ""),
-                 "repo_keys": [from_repo_key(k) for k in _keys]})
+                 "repo_key": r[9] or "",
+                 "repo_keys": _keys})
         return {"credentials": _rc_out}
 
 def _cleanup_scene_engine_runtime_ids(rid_list: list):
