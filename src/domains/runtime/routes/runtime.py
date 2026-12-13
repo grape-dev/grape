@@ -68,7 +68,19 @@ from src.kernel import db_registry as _dbreg
 
 
 _ENV_VIS_MAX_KEYS = 40
+# 上报里键序不可控：截断前必须先保住判据字段（否则垃圾键会把 verdict 挤出 JSON）
+_ENV_VIS_KEEP_KEYS = ("verdict", "backend", "channel", "channel_ok", "ready", "at", "missing", "extra")
 _ENV_VIS_MAX_STR = 200
+
+
+def _coerce_env_vis_value(v):
+    if isinstance(v, (bool, int, float)) or v is None:
+        return v
+    if isinstance(v, str):
+        return v[:_ENV_VIS_MAX_STR]
+    if isinstance(v, (list, tuple)):
+        return [str(i)[:60] for i in list(v)[:20]]
+    return str(v)[:_ENV_VIS_MAX_STR]
 
 
 def _shrink_env_visibility(ev: dict) -> dict:
@@ -76,19 +88,23 @@ def _shrink_env_visibility(ev: dict) -> dict:
 
     直接对 ``json.dumps(...)`` 切片会切出非法 JSON（落库后解析失败 → 门禁读到
     垃圾值）。这里保留标量字段、限制键数与字符串长度，序列化永远合法。
+
+    先保关键字段（``verdict``/``backend``/``channel``/``ready``/``at`` 等），再按
+    原顺序补其余键：worker 上报里键的顺序不受控，若只按插入顺序截断，前 40 个
+    垃圾键就能把 ``verdict`` 挤出 JSON——闸门读的是独立列不受影响，但人工排查、
+    消费者脚本和后续基于 JSON 的判据会看到“没有结论”。
     """
+    ev = ev or {}
     out: dict = {}
-    for k, v in (ev or {}).items():
-        if k not in out and len(out) >= _ENV_VIS_MAX_KEYS:
+    for _k in _ENV_VIS_KEEP_KEYS:
+        if _k in ev:
+            out[_k] = _coerce_env_vis_value(ev[_k])
+    for k, v in ev.items():
+        if k in out:
+            continue
+        if len(out) >= _ENV_VIS_MAX_KEYS:
             break
-        if isinstance(v, (bool, int, float)) or v is None:
-            out[k] = v
-        elif isinstance(v, str):
-            out[k] = v[:_ENV_VIS_MAX_STR]
-        elif isinstance(v, (list, tuple)):
-            out[k] = [str(i)[:60] for i in list(v)[:20]]
-        else:
-            out[k] = str(v)[:_ENV_VIS_MAX_STR]
+        out[k] = _coerce_env_vis_value(v)
     return out
 
 
