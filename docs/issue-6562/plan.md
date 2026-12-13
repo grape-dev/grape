@@ -62,18 +62,27 @@
 ## 令牌生命周期（与本方案同版，构成能力边界）
 
 - 续期：`extend_session_token` 只推 `expires_at`、不轮换值；scheduler 每 10 分钟一轮
-  （分布式锁 900s），取数用 `session_token_list_expiring`（按到期时间）**再与运行中任务取交集**，
-  已结束任务不续命；`GRAPE_SESSION_TOKEN_TTL_SECONDS` 默认仍 6h。
-- 泄漏：`leak_guard.scan_task_output` 在 worker `complete_task` 与自报完成两条终态路径都扫；
+  （分布式锁 900s）。**取数先取 `running/dispatched` 任务集合，再按这批 key 问
+  `session_token_list_expiring_for_keys` 哪些即将到期**（分块 200）；不再用全局
+  `list_expiring` 排序后截断——那样已结束未 purge 的令牌会占住队首。续期只延长
+  `revoked_at=0` **且未过期**的行：被 revoke 或轮换缩短到 now 的行一律不复活。
+  `GRAPE_SESSION_TOKEN_TTL_SECONDS` 默认仍 6h。
+- 轮换：`session_token_rotate` 作废旧行时**同时打 `revoked_at`**（只缩短 `expires_at`
+  会被续期推回未来）；唯一键降级覆盖与 `session_token_insert` 降级都把 `revoked_at`
+  归零，避免重派后的新令牌永久不进续期集合。
+- 泄漏：`leak_guard.scan_task_output` 在**四条终态落库路径**都扫——worker `complete_task`、
+  自报完成、late self-report、冲正覆盖（`overwrite_task_result`，扫描在提交并释放锁之后）；
   命中即按 sha 删单枚 token，并按名脱敏后写审计。
 - 审计：`audit_session_token_event` 写通用 `audit_logs`（event_type + detail + 哈希链），
-  只记 issue / extend / revoke / leak；不落明文。
+  记 issue / extend / revoke / rotate / leak；不落明文。
 
 ## 消费者侧（另一个仓）
 
 官方技能按三态判断（`GRAPE_AUTH_READY=1` / token 非空 / `GRAPE_AUTH_FILE` 可读且非空），
-token 为空不算失败。交付面有三处必须同批：`grape-skills` 源仓、平台仓 `.grape/skills/`
-随包快照、OBS 重打包（`skill` 行版本 + 场景节点 `skill_id`）。
+token 为空不算失败。**镜像技能只在 `grape-skills` 源仓改**（平台仓 `.grape/skills/**`
+是 `sync_skills.sh` 整目录覆盖的同步快照，改它活不过一次同步）；平台仓独有技能
+（全部分支都搜不到，如 `production-architecture-guardian`）才在本仓改。
+发布仍需 OBS 重打包（`skill` 行版本 + 场景节点 `skill_id`）。
 
 ## 测试
 

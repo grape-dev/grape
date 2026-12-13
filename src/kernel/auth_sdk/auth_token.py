@@ -113,7 +113,8 @@ def extend_session_token(session_key: str, *, ttl: int | None = None) -> int:
     try:
         # 只续未撤销的行：revoke 用缩短 expires_at 表达宽限撤销，若无此判定，
         # 被作废的令牌会在下一轮滑动续期里被推回 now+TTL（QA O-1）。
-        _n = int(_tokens.session_token_extend_active(session_key, _now() + int(_ttl)) or 0)
+        _n = int(_tokens.session_token_extend_active(
+            session_key, _now() + int(_ttl), now=_now()) or 0)
         if _n:
             try:
                 from src.kernel.auth_sdk.audit import audit_session_token_event

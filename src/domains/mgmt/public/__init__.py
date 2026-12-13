@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -5522,8 +5523,11 @@ def session_token_insert(session_key: str, repo_key: str, agent_type: str, user_
     _cols = "session_key, repo_key, agent_type, user_id, token_sha256, expires_at"
     _vals = "?,?,?,?,?,?"
     _params = [session_key, repo_key, agent_type, user_id, token_sha256, int(expires_at)]
-    _sets = "repo_key=?, agent_type=?, user_id=?, token_sha256=?, expires_at=?"
-    _set_params = [repo_key, agent_type, user_id, token_sha256, int(expires_at)]
+    # 降级覆盖必须把 revoked_at 归零：否则上一枚被撤销/轮换作废的行会被继承成
+    # 「新凭据仍带撤销标记」—— 能鉴权但永远不进滑动续期（QA 规则外 F-1）。
+    _sets = ("repo_key=?, agent_type=?, user_id=?, token_sha256=?, expires_at=?, "
+             "revoked_at=?")
+    _set_params = [repo_key, agent_type, user_id, token_sha256, int(expires_at), 0]
     if kind:
         _cols += ", kind"
         _vals += ",?"
@@ -5633,17 +5637,25 @@ def session_token_mark_revoked(session_key: str, revoked_at: int) -> int:
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
-def session_token_extend_active(session_key: str, expires_at: int) -> int:
-    """滑动续期：只延长**未被撤销**的行（revoked_at=0/NULL）；返回影响行数。"""
+def session_token_extend_active(session_key: str, expires_at: int,
+                                now: int | None = None) -> int:
+    """滑动续期：只延长**未撤销且尚未过期**的行；返回影响行数。
+
+    Issue #6562 QA F1：续期不是复活手段。已过期（或轮换时被缩短到 now）的行
+    即使 revoked_at=0 也不能被推回未来，否则「旧值立即失效」的语义会被续期撤销。
+    """
+    _now = int(now) if now is not None else int(time.time())
     with _any_cursor(write=True) as c:
         cur = c.execute(
             "UPDATE session_api_tokens SET expires_at=? "
-            "WHERE session_key=? AND COALESCE(revoked_at, 0)=0",
-            (int(expires_at), session_key))
+            "WHERE session_key=? AND COALESCE(revoked_at, 0)=0 "
+            "AND CAST(expires_at AS INTEGER) > ?",
+            (int(expires_at), session_key, _now))
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
-def session_token_list_expiring_for_keys(keys, threshold: int) -> list[tuple]:
+def session_token_list_expiring_for_keys(keys, threshold: int,
+                                         now: int | None = None) -> list[tuple]:
     """按给定 session_key 集合取即将到期的会话 token（滑动续期用）。
 
     Issue #6562 QA O-2：全局按 expires_at 排序 + LIMIT 会被「已结束但未 purge」的
@@ -5658,9 +5670,10 @@ def session_token_list_expiring_for_keys(keys, threshold: int) -> list[tuple]:
         cur = c.execute(
             "SELECT session_key, expires_at FROM session_api_tokens "
             "WHERE kind='session' AND session_key IN (" + _ph + ") "
-            "AND CAST(expires_at AS INTEGER) <= ? AND COALESCE(revoked_at, 0)=0 "
+            "AND CAST(expires_at AS INTEGER) <= ? AND CAST(expires_at AS INTEGER) > ? "
+            "AND COALESCE(revoked_at, 0)=0 "
             "ORDER BY CAST(expires_at AS INTEGER) ASC",
-            tuple(_keys) + (int(threshold),))
+            tuple(_keys) + (int(threshold), int(now) if now is not None else int(time.time())))
         return list(cur.fetchall() or [])
 
 
@@ -5761,13 +5774,17 @@ def session_token_rotate(session_key: str, repo_key: str, agent_type: str, user_
     那一步已不在本事务内 —— 顺序上必须先完成本原语（新 token 已落库）再回写快照，
     并由调用方自己的实例锁串行化，失败重试即可收敛。
     """
-    _sets = ("repo_key=?, agent_type=?, user_id=?, token_sha256=?, expires_at=?")
-    _set_params = [repo_key, agent_type, user_id, token_sha256, int(expires_at)]
+    # 同 insert 降级：覆盖到的新凭据必须 revoked_at=0，否则重派后的令牌永不续期。
+    _sets = ("repo_key=?, agent_type=?, user_id=?, token_sha256=?, expires_at=?, "
+             "revoked_at=?")
+    _set_params = [repo_key, agent_type, user_id, token_sha256, int(expires_at), 0]
     with _any_tx() as c:
+        # 作废旧行必须同时打撤销标记：只缩短 expires_at 的话，10 分钟一轮的滑动续期
+        # 会把旧的、已轮换掉的令牌重新推到 now+TTL（QA F1）。
         c.execute(
-            "UPDATE session_api_tokens SET expires_at=? "
+            "UPDATE session_api_tokens SET expires_at=?, revoked_at=? "
             "WHERE session_key=? AND CAST(expires_at AS INTEGER) > ?",
-            (int(now), session_key, int(now)))
+            (int(now), int(now), session_key, int(now)))
         try:
             c.execute(
                 "INSERT INTO session_api_tokens "

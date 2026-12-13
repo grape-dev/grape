@@ -843,7 +843,7 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
-    # Issue #6562：发布后立即自检认证契约（通道 + READY + 别名），不满足只告警不阻断。
+    # Issue #6562：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
     _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
                              backend_name=(getattr(backend, "name", "") or ""))
 
@@ -1859,7 +1859,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
-    # Issue #6562：发布后立即自检认证契约（通道 + READY + 别名），不满足只告警不阻断。
+    # Issue #6562：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
     _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
                              backend_name=(getattr(backend, "name", "") or ""))
 

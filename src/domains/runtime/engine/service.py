@@ -2458,7 +2458,8 @@ def sweep_extend_running_session_tokens(*, ttl: int | None = None,
 
     _ = limit  # 兼容旧签名；候选改由运行集合驱动
     _ttl = SESSION_TOKEN_TTL if ttl is None else int(ttl)
-    threshold = int(time.time()) + _ttl * int(window_factor)
+    _now0 = int(time.time())
+    threshold = _now0 + _ttl * int(window_factor)
     try:
         with runtime_agent_tasks_write() as db:
             cur = db.cursor()
@@ -2476,7 +2477,7 @@ def sweep_extend_running_session_tokens(*, ttl: int | None = None,
     try:
         for _i in range(0, len(running), 200):
             _part = running[_i:_i + 200]
-            for _row in _tokens.session_token_list_expiring_for_keys(_part, threshold):
+            for _row in _tokens.session_token_list_expiring_for_keys(_part, threshold, now=_now0):
                 _k = str(_row[0])
                 if _k not in _seen:
                     _seen.add(_k)
@@ -10060,20 +10061,20 @@ def overwrite_task_result(task_id: str, result_text: str, expected_result_text: 
             "AND status IN ('completed','failed') AND result_text=?",
             (result_text or "", task_id, expected_result_text or ""))
         _ok = c.rowcount > 0
-        if _ok:
-            # QA O-3：冲正覆盖同样是终态产出落库路径
-            try:
-                from src.kernel.auth_sdk.leak_guard import scan_task_output
-                scan_task_output(result_text, session_key=str(task_id),
-                                 source="result overwrite")
-            except Exception as _lko:  # noqa: BLE001 - 检查失败不阻断冲正
-                log.warning(f"overwrite_task_result: leak scan failed task={task_id}: {_lko}")
         if _ok and _event_seq:
             c.execute(
                 "UPDATE events SET structured_output=?, result=? WHERE seq=?",
                 (result_text or "", result_text or "", _event_seq))
         _rt_db.commit()
     if _ok:
+        # QA O-3/F3：终态产出落库后过泄漏扫描。必须放在提交并释放 db_lock 之后 ——
+        # 扫描内部会经 mgmt 原语提交同一连接，持锁期间调用会把尚未提交的 CAS 提前落库。
+        try:
+            from src.kernel.auth_sdk.leak_guard import scan_task_output
+            scan_task_output(result_text, session_key=str(task_id),
+                             source="result overwrite")
+        except Exception as _lko:  # noqa: BLE001 - 检查失败不阻断冲正
+            log.warning(f"overwrite_task_result: leak scan failed task={task_id}: {_lko}")
         log.info(f"task {task_id} self-report result overwritten via CAS (storage-only, no side effects)")
     else:
         log.info(f"task {task_id} self-report overwrite conflict (status or expected_result_text mismatch)")

@@ -106,9 +106,9 @@
 | 能力位 | `scrubs_parent_env` / `auth_file_channel`（dsh、aishell-dsh），云沙箱 fail-closed | 单测 |
 | 观测 | `grape_runtime_auth_ready_total{backend,channel,reason}` | 单测 |
 | 派发闸门 | `202612120001` 三列 + **生产者**（契约结论落盘 → 注册上报）+ `claim` 判定 | 单测（可达，默认只拦显式 fail） |
-| 泄漏/审计 | `auth_sdk/leak_guard.py`（命中即吊销 + 写审计）、`audit.py`；扫描入口 `scan_task_output` 在 **worker `complete_task` 与自报完成两条终态路径**都调用；mgmt 原语（`delete_by_sha` / `audit_append` / `list_expiring`）已登记 GSB | 单测 |
-| 续期 | `scheduler.py` 滑动续期（10min 一轮，只改 `expires_at` 不轮换值）；取数按 **token 到期时间**（`session_token_list_expiring`）再与运行中任务取交集——按 task id 取会在并发超上限时饿死后面的任务；**默认 TTL 仍 6h 不变**，建议线上配 `GRAPE_SESSION_TOKEN_TTL_SECONDS=3600`（依据 p99=45min、max=240min） | 单测 |
-| 技能改造 | `qa-cli` 两行门禁三态；`org-repo-analyzer` 三处直连改 `curl -K -` | 脚本自测 |
+| 泄漏/审计 | `auth_sdk/leak_guard.py`（命中即吊销 + 写审计）、`audit.py`；`scan_task_output` 在 **worker `complete_task` / 自报完成 / late self-report / 冲正覆盖** 四条终态落库路径都调用（冲正路径在提交并释放锁之后扫描）；审计事件含 issue / extend / revoke / rotate / leak；mgmt 原语（`delete_by_sha` / `audit_append` / `list_expiring_for_keys`）已登记 GSB | 单测 |
+| 续期 | `scheduler.py` 滑动续期（10min 一轮，只改 `expires_at` 不轮换值）；**取数先取 running/dispatched 集合，再按这批 key 问 `session_token_list_expiring_for_keys` 谁将到期**（分块 200）；只延长 `revoked_at=0` 且**未过期**的行；轮换同时打 `revoked_at`，唯一键降级覆盖/插入把 `revoked_at` 归零；**默认 TTL 仍 6h 不变**，建议线上配 `GRAPE_SESSION_TOKEN_TTL_SECONDS=3600`（依据见下方 `<undecided>`） | 单测 |
+| 技能改造 | `qa-cli` 两行门禁三态、`org-repo-analyzer` 直连改 `curl -K -`：均在 **grape-skills 源仓（MR #2265）**交付，本 PR 不含镜像技能快照；平台仓只改独有技能 `production-architecture-guardian` | 脚本自测 |
 | 已删除 | 别名桥 / dsh 插件 / aishell 接线 / pwsh 壳 / 探针（不再绕过引擎 scrub） | — |
 
 ### 发布验收（worker 包上线后按序做）

@@ -72,7 +72,113 @@ def test_revoke_marks_then_extend_cannot_resurrect(tok):
     assert int(exp2) == int(expires_at)
 
 
-def test_extend_active_port_skips_revoked_row(tok):
+def test_rotate_marks_old_rows_and_sweep_cannot_revive_them():
+    """QA F1：轮换只缩短 expires_at 时，续期会把旧值推回未来；必须同时打 revoked_at。"""
+    import sqlite3
+    from contextlib import contextmanager
+    from src.domains.mgmt import public as pub
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE session_api_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "session_key TEXT, repo_key TEXT, agent_type TEXT, user_id TEXT, "
+        "token_sha256 TEXT, expires_at INTEGER, kind TEXT, revoked_at INTEGER DEFAULT 0)")
+
+    @contextmanager
+    def _cur(write=False):
+        c = conn.cursor()
+        try:
+            yield c
+            conn.commit()
+        finally:
+            c.close()
+
+    @contextmanager
+    def _tx():
+        c = conn.cursor()
+        try:
+            yield c
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            c.close()
+
+    import unittest.mock as um
+    with um.patch.object(pub, "_any_cursor", _cur), um.patch.object(pub, "_any_tx", _tx):
+        now = 1_800_000_000
+        pub.session_token_insert("k1", "r", "a", "0", "sha-old", now + 600)
+        pub.session_token_insert("k1", "r", "a", "0", "sha-old2", now + 600)
+        pub.session_token_rotate("k1", "r", "a", "0", "sha-new", now + 21600, now)
+        rows = conn.execute(
+            "SELECT token_sha256, expires_at, COALESCE(revoked_at,0) FROM session_api_tokens "
+            "WHERE session_key='k1' ORDER BY id").fetchall()
+        assert rows[0][2] == now and rows[1][2] == now, rows
+        assert rows[2][0] == "sha-new" and rows[2][2] == 0, rows
+        # 续期不得复活任何已作废行，只延长新行
+        n = pub.session_token_extend_active("k1", now + 30000, now=now)
+        assert n == 1
+        after = dict(conn.execute(
+            "SELECT token_sha256, expires_at FROM session_api_tokens WHERE session_key='k1'"
+        ).fetchall())
+        assert after["sha-old"] == now and after["sha-old2"] == now
+        assert after["sha-new"] == now + 30000
+
+    conn.close()
+
+
+def test_unique_key_downgrade_resets_revoked_at_then_renewable():
+    """QA 规则外 F-1：撤销量后再签发同 key，唯一键降级覆盖必须把 revoked_at 归零。"""
+    import sqlite3
+    from contextlib import contextmanager
+    from src.domains.mgmt import public as pub
+    import unittest.mock as um
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE session_api_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "session_key TEXT UNIQUE, repo_key TEXT, agent_type TEXT, user_id TEXT, "
+        "token_sha256 TEXT, expires_at INTEGER, kind TEXT, revoked_at INTEGER DEFAULT 0)")
+
+    @contextmanager
+    def _cur(write=False):
+        c = conn.cursor()
+        try:
+            yield c
+            conn.commit()
+        finally:
+            c.close()
+
+    @contextmanager
+    def _tx():
+        c = conn.cursor()
+        try:
+            yield c
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            c.close()
+
+    with um.patch.object(pub, "_any_cursor", _cur), um.patch.object(pub, "_any_tx", _tx):
+        now = 1_800_000_000
+        pub.session_token_insert("k2", "r", "a", "0", "sha-1", now + 600)
+        pub.session_token_mark_revoked("k2", now)
+        pub.session_token_set_expiry("k2", now + 180)
+        # 同 key 再签发：撞唯一键 → 降级覆盖
+        pub.session_token_rotate("k2", "r", "a", "0", "sha-2", now + 21600, now)
+        row = conn.execute(
+            "SELECT token_sha256, revoked_at, expires_at FROM session_api_tokens "
+            "WHERE session_key='k2'").fetchone()
+        assert row[0] == "sha-2" and (row[1] or 0) == 0, row
+        assert pub.session_token_extend_active("k2", now + 30000, now=now) == 1
+
+    conn.close()
+
+
+def test_extend_active_skips_revoked_rows(tok):
     key, _now = tok
     assert _ports.session_token_extend_active(key, int(time.time()) + 3600) == 1
     with db_lock:

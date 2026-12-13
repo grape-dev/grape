@@ -5,7 +5,7 @@
 真正的事实只能由执行侧实测后上报，服务端据此做派发准入。
 
 本迁移补三列（新装库由 schema_ddl._AGENT_RUNTIMES_DDL 直接带列，本迁移只服务存量库）：
-- ``env_visibility``：探针结果 JSON（键名清单 + 通道/别名是否生效），不存任何令牌值；
+- ``env_visibility``：探针结果 JSON（键名清单 + 凭据通道是否生效），不存任何令牌值；
 - ``env_probe_verdict``：ok / fail / unknown（**只有显式 fail 才拦派发**，缺省空串=未上报，不拦）；
 - ``env_probed_at``：探测时间（UTC ISO）；超过 TTL 视为 unknown。
 

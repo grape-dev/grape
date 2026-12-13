@@ -179,7 +179,7 @@ def test_sweep_extends_candidates_in_token_order(monkeypatch):
     monkeypatch.setattr(ees, "runtime_agent_tasks_write", lambda **kw: _DB())
     from src.kernel.ports import tokens as _ports
     monkeypatch.setattr(_ports, "session_token_list_expiring_for_keys",
-                        lambda keys, threshold: [("7", 1)], raising=False)
+                        lambda keys, threshold, now=None: [("7", 1)], raising=False)
     extended = []
     monkeypatch.setattr(_at, "extend_session_token",
                         lambda key, ttl=None: extended.append(key) or 1)

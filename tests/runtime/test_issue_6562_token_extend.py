@@ -18,7 +18,7 @@ from src.kernel.auth_sdk import auth_token as at
 def test_extend_session_token_sets_expiry_without_rotating(monkeypatch):
     seen = {}
 
-    def _fake_extend_active(session_key, expires_at):
+    def _fake_extend_active(session_key, expires_at, now=None):
         seen["key"], seen["exp"] = session_key, expires_at
         return 1
 
@@ -81,7 +81,7 @@ def test_sweep_extends_only_running_tasks(monkeypatch):
     from src.kernel.ports import tokens as _ports
     # 端口只按「运行集合里的 key」返回即将到期行；t_c 已结束，根本不会出现在候选里
     monkeypatch.setattr(_ports, "session_token_list_expiring_for_keys",
-                        lambda keys, threshold: [(k, 1) for k in keys],
+                        lambda keys, threshold, now=None: [(k, 1) for k in keys],
                         raising=False)
     calls = []
 
@@ -121,7 +121,7 @@ def test_sweep_judges_candidates_beyond_running_limit(monkeypatch):
     monkeypatch.setattr(ees, "runtime_agent_tasks_write", lambda **kw: _DB())
     from src.kernel.ports import tokens as _ports
     monkeypatch.setattr(_ports, "session_token_list_expiring_for_keys",
-                        lambda keys, threshold: [(k, 100) for k in keys], raising=False)
+                        lambda keys, threshold, now=None: [(k, 100) for k in keys], raising=False)
     extended = []
     monkeypatch.setattr(at, "extend_session_token",
                         lambda key, ttl=None: extended.append(key) or 1)
@@ -154,7 +154,7 @@ def test_sweep_membership_against_real_sqlite(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ees, "runtime_agent_tasks_write", _rt_db)
     monkeypatch.setattr(_ports, "session_token_list_expiring_for_keys",
-                        lambda keys, threshold: [(k, 100) for k in keys],
+                        lambda keys, threshold, now=None: [(k, 100) for k in keys],
                         raising=False)
     extended = []
     monkeypatch.setattr(at, "extend_session_token",
