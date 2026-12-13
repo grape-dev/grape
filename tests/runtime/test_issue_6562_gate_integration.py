@@ -63,6 +63,9 @@ def _mk_cred() -> int:
     会把本用例刚造的凭据连行一起删掉（实测 credential=None）。用 7000000+ 段避开
     共享数据库里所有固定 id（9731/9761/900001…）与按名字前缀清理的集合。
     """
+    import sqlite3
+    import time as _t
+    _attempts = []
     for _ in range(20):
         cid = 7_000_000 + int(uuid.uuid4().int % 900_000)
         with db_lock:
@@ -75,9 +78,15 @@ def _mk_cred() -> int:
                      f"dev-6562-{cid}", now_iso()))
                 db.commit()
                 return cid
-            except Exception:
+            except sqlite3.IntegrityError as exc:  # 只可能撞主键/唯一键
                 db.rollback()
-    raise RuntimeError("could not allocate test credential id")
+                _attempts.append(str(exc))
+            except sqlite3.OperationalError as exc:  # 库忙/表被重命名：短暂退避后重试
+                db.rollback()
+                _attempts.append(str(exc))
+                _t.sleep(0.05)
+    raise RuntimeError(
+        f"could not allocate test credential id after 20 attempts: {_attempts[-3:]}")
 
 
 def _schema_ready() -> bool:
@@ -99,13 +108,13 @@ def rt(monkeypatch):
     name = f"dsh-6562-{uuid.uuid4().hex[:6]}"
     # 不预插 runtime：注册写入的行才是被测对象；预插行会被注册的合并逻辑当作重复行清掉
     try:
-        yield cid, None, name
+        yield cid, name
     finally:
         cleanup(cid)
 
 
 def test_register_fail_blocks_broadcast_claim_but_not_bound(rt):
-    cid, rid, name = rt
+    cid, name = rt
     _register(cid, name, verdict="fail", at=time.time())
     rid = _rid_for(cid, name)
 
@@ -120,7 +129,7 @@ def test_register_fail_blocks_broadcast_claim_but_not_bound(rt):
 
 
 def test_register_ok_clears_block(rt):
-    cid, rid, name = rt
+    cid, name = rt
     _register(cid, name, verdict="fail", at=time.time())
     assert svc._env_visibility_allows(_rid_for(cid, name)) is False
     _register(cid, name, verdict="ok", at=time.time())
@@ -129,13 +138,13 @@ def test_register_ok_clears_block(rt):
 
 def test_stale_probe_does_not_keep_blocking(rt):
     """超过 24h 的 fail 结论必须放行——否则被隔离的机器永远等不到恢复。"""
-    cid, rid, name = rt
+    cid, name = rt
     _register(cid, name, verdict="fail", at=time.time() - 48 * 3600)
     assert svc._env_visibility_allows(_rid_for(cid, name)) is True
 
 
 def test_missing_at_falls_back_to_now_and_blocks(rt):
-    cid, rid, name = rt
+    cid, name = rt
     _register(cid, name, verdict="fail", at=None)
     # 没有探针时间 → 服务端按当前时间记账，仍应拦（不能因为缺字段就放行）
     assert svc._env_visibility_allows(_rid_for(cid, name)) is False
