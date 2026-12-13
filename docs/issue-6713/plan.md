@@ -21,7 +21,11 @@
 ## 前端
 
 - `RepoPicker.vue`：项目下拉（视图筛选）、搜索、全选/清空、checkbox 多选、显式默认仓库 radio、
-  chips 增删；数据来自 repo-options。
+  chips 增删；数据来自 repo-options。选中/去重/默认仓/回显/解绑一律以 `repo_key`
+  （含平台前缀）为标识，展示用 `full_name`；候选内同名仓跨平台并存时展示退到 `repo_key`，
+  否则两行无法区分、提交的裸名会被 `_resolve_repo_key` 解析到另一个平台。
+- 凭据列表、`/agents` 卡片读口、`PUT /scope`、`PUT /repos` 统一返回带前缀的
+  `repo_key`/`repo_keys`——同一字段在读写两侧格式一致，前端回填不用再猜平台。
 - 接入创建凭据、scope 切换、沙箱凭据表单、凭据卡片「添加绑定仓库」四个入口；
   提交 payload 增加 `primary_repo_key`，不再有自由文本。
 - 项目下拉默认「全部项目」，仓库按组织分组跨项目同列；切换项目只改变视图，不丢弃已选仓库。
@@ -31,3 +35,5 @@
 
 `grape_t_runtime_credential_repos` 仍是授权/派发事实源；`runtime_credentials.repo_key/owner_id`
 保留为兼容主仓列。存量单仓凭据无绑定行时，`credential_repo_keys` 仍按主仓返回单元素集合。
+存量绑定可能只有裸名：选择器在候选唯一命中时归一为带前缀 key，命中多个平台时保持原值，
+不替用户猜平台。
