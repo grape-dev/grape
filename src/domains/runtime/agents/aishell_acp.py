@@ -44,6 +44,13 @@ class AishellDshACPBackend:
 
     task_env_file_channel = True
 
+    # Issue #6562：aishell+dsh 的 bash 工具 spawn 时 scrub 掉 env 里的 token，凭据只能经
+    # GRAPE_AUTH_FILE 到达子进程 → executor 以此判据在落盘成功后发布 GRAPE_AUTH_READY
+    # （落盘失败不发布）。能力位与 engine/dsh.py 一致；注册表守卫要求 scrub 引擎必须
+    # 声明 auth_file_channel。
+    scrubs_parent_env = True
+    auth_file_channel = True
+
     # [P0a A3] 本机路径 ACP 能力钩子：executor.stream_agent 按 callable(acp_backend)
     # 分派统一 _stream_acp（不再按引擎名）。本 backend 自身就是 ACP 后端 → 返回 self。
     def acp_backend(self):
@@ -88,7 +95,7 @@ class AishellDshACPBackend:
                 from src.domains.runtime.engine.task_env_file import register_git_exclude
                 register_git_exclude(cwd, [".grape-sess-*.tok"])
             else:
-                fd, auth_path = tempfile.mkstemp(prefix="grape-sess-", suffix=".tok")
+                fd, auth_path = tempfile.mkstemp(prefix=".grape-sess-", suffix=".tok")
                 os.write(fd, sess_tok.encode("utf-8"))
                 os.close(fd)
                 os.chmod(auth_path, 0o600)

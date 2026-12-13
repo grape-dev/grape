@@ -4,9 +4,11 @@
 # 用法: bash scripts/pre_commit_guard.sh [触达文件...]
 # 不带参数则检查 git status 的已修改 src/tests 文件
 set -u
-# skill 位置：默认仓库内副本（.grape/skills/qa/production-architecture-guardian），
+# skill 位置：默认仓库内副本（.grape/skills/org/production-architecture-guardian）。
+# 放 org/ 是因为 sync_skills.sh 会整目录清空 qa/ 等 agent 目录、只保留 org/；
+# 放在 qa/ 下的仓库独有技能活不过一次同步（QA I-1）。
 # 可用 GRAPE_GUARD_SKILL_DIR 环境变量覆盖为本地技能目录。
-SKILL="${GRAPE_GUARD_SKILL_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.grape/skills/qa/production-architecture-guardian}"
+SKILL="${GRAPE_GUARD_SKILL_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.grape/skills/org/production-architecture-guardian}"
 # Python 解释器：默认 python3（PATH），可用 GRAPE_GUARD_PY 覆盖（如虚拟环境）。
 PY="${GRAPE_GUARD_PY:-$HOME/tmp/testenv1/bin/python}"
 [ -x "$PY" ] || PY=python3

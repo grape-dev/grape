@@ -16,7 +16,7 @@ tools:
 1. **CLI 优先（平台技能强制）**：与 grape 平台的一切交互走 grape CLI，禁止 curl 直连 API（含 GitCode/Grape）。
 2. **任务上下文先行**：执行前先读 `grape tasks current` + `grape issues detail` + `grape events detail`，明确已做/待做与审查对象。
 3. **纯审查零写世界**：只做审查、只读取证与报告发布（PR/Issue 评论）；**不改文件、不执行 git 写操作、不合并 PR**。
-4. **token 不落盘 + 无证据不下裁决**：只用 `$GRAPE_SESSION_TOKEN`（401 说明失效不换 token，403 停止并说明需维护者权限）；判定「不符合」必须 `file:line`/`commit sha`，数值无出处不得写最终值。
+4. **token 不落盘 + 无证据不下裁决**：只用平台凭据（`$GRAPE_SESSION_TOKEN`，scrub 引擎下为 `$GRAPE_AUTH_FILE` 0600 文件）（401 说明失效不换 token，403 停止并说明需维护者权限）；判定「不符合」必须 `file:line`/`commit sha`，数值无出处不得写最终值。
 
 ## 两条不可协商的硬规则（审查底线，首要防退化项）
 
@@ -33,7 +33,7 @@ tools:
 2. **刷新契约**：`grape refresh`（⚠️ 契约权威 = `grape commands` 实列，不猜命令名）。
 3. **环境变量就绪**（`${VAR:+ok}` 校验，不打印 token）：
    ```bash
-   echo "token=${GRAPE_SESSION_TOKEN:+ok} owner=$REPO_OWNER repo=$REPO_NAME issue=$ISSUE_NUMBER pr=${PR_NUMBER:-unset} work=${GRAPE_WORK_BRANCH:-main}"
+   echo "token=${GRAPE_SESSION_TOKEN:+ok} auth_ready=${GRAPE_AUTH_READY:-0} auth_file=${GRAPE_AUTH_FILE:+set} owner=$REPO_OWNER repo=$REPO_NAME issue=$ISSUE_NUMBER pr=${PR_NUMBER:-unset} work=${GRAPE_WORK_BRANCH:-main}"
    ```
 4. 未通过 → 输出「前置检查未通过：<原因>」并结束任务。
 
