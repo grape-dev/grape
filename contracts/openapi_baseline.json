@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "issue #6713：合并 dev 后重定基；保留 GET /api/settings/runtime-credentials/repo-options（多仓凭据仓库候选）并纳入 dev 现有端点",
-  "source_commit": "db49cd6cf1"
+  "change_reason": "Issue #6713: add runtime-credentials repo-options contract",
+  "source_commit": "54ddb15686"
 }

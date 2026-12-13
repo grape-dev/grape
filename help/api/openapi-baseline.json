@@ -35400,6 +35400,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35414,6 +35415,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35428,6 +35430,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35447,6 +35450,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35491,6 +35495,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35541,6 +35546,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35555,6 +35561,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35615,6 +35622,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35696,6 +35704,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35710,6 +35719,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42646,8 +42656,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "db49cd6cf1",
-  "x-generated-at": "2026-12-13T13:35:20.697789+00:00",
-  "change_reason": "issue #6713：合并 dev 后重定基；保留 GET /api/settings/runtime-credentials/repo-options（多仓凭据仓库候选）并纳入 dev 现有端点",
-  "updated_at": "2026-12-13T13:35:20.701785+00:00"
+  "x-source-commit": "54ddb15686",
+  "x-generated-at": "2026-12-13T14:23:56.604328+00:00",
+  "change_reason": "Issue #6713: add runtime-credentials repo-options contract",
+  "updated_at": "2026-12-13T14:23:56.607640+00:00"
 }
