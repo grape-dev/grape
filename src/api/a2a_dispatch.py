@@ -730,23 +730,79 @@ def _record_takeover(repo_key: str, issue_number, agent_name: str,
         log.warning(f"A2A #4360: record takeover window failed: {_ae}")
 
 
+def _target_branch_for_base_sha(repo_key: str, payload: dict,
+                                persisted: dict, evt: dict) -> str:
+    """Issue #6609：为 pr_number=0 的建 PR 卡解析目标分支（仅取显式/场景权威值）。
+
+    来源优先级：payload/persisted 的显式分支字段 → 场景 work_branch。两者都没有时
+    返回空串，由解析器显式标 ``target_branch_unresolved``，不回落仓库默认分支。
+    """
+    keys = ("target_base_ref", "target_branch", "base_branch", "work_branch")
+    for source in (payload, persisted):
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            val = str(source.get(key) or "").strip()
+            if val:
+                return val
+    issue_ref = str(payload.get("issue_number")
+                    or persisted.get("issue_number")
+                    or (evt or {}).get("issue_id") or "").strip()
+    try:
+        from src.api.session_store import get_scene_work_branch
+        scene_id = str(payload.get("target_scene_id")
+                       or payload.get("scene_id")
+                       or persisted.get("target_scene_id")
+                       or "").strip()
+        return str(get_scene_work_branch(
+            repo_key, scene_id=scene_id, issue_id=issue_ref) or "").strip()
+    except Exception as exc:  # noqa: BLE001 - 场景基线读取失败按未解析处理
+        log.debug(f"A2A base sha: scene work branch lookup failed "
+                  f"repo={repo_key}: {exc}")
+        return ""
+
+
+def _needs_base_sha_resolution(payload: dict, persisted: dict, evt: dict,
+                               target_branch: str, agent_name: str = "") -> bool:
+    """pr_number=0 时是否需要解析 base：建 PR 卡或已带快照的卡片才进入。"""
+    from src.kernel.sha_snapshot import (
+        SNAPSHOT_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+    )
+    for source in (payload, persisted):
+        if not isinstance(source, dict):
+            continue
+        if source.get(SNAPSHOT_FIELD) or source.get(SNAPSHOT_UNRESOLVED_FIELD):
+            return True
+    # 只有建 PR 卡（coding）有 base 需求；非建 PR 卡（如 QA 审查）的 issue 锚点不写
+    # 快照/unresolved，否则会给与建 PR 缺口无关的卡片产生告警（Issue #6609 QA 复审）。
+    if str(agent_name or "").strip().lower() != "coding":
+        return False
+    return bool(target_branch
+                or payload.get("issue_number") or persisted.get("issue_number")
+                or (evt or {}).get("issue_id"))
+
+
 def _apply_base_snapshot(payload: dict, persisted: dict, fields: dict,
                          *, seq: int, agent_name: str) -> None:
-    """Issue #5514：目标 base 快照 / 失配标记 / 对齐清空（从 apply 主函数抽离）。
+    """Issue #5514/#6609：目标 base 快照 / 失配标记 / 对齐清空（从 apply 主函数抽离）。
 
     - 上次快照与实时 tip 不一致 → 写失配标记并用实时 tip 重派；
     - 一致 → 显式清空失配/重派标记（保留 ``base_sha_snapshot`` 审计）；
     - 本次解析失败 → 保留既有快照并显式标 unresolved；首次即失败 → 显式
-      unresolved 卡片态，不再派发「空快照且无标记」的卡片。
+      unresolved 卡片态，不再派发「空快照且无标记」的卡片；
+    - Issue #6609：历史卡片 unresolved、本次解析命中 → 以新快照重派并清空错误码。
     """
     from src.kernel.sha_snapshot import (
-        SNAPSHOT_FIELD, SNAPSHOT_SOURCE_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+        REDISPATCH_FIELD, SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD,
+        SNAPSHOT_SOURCE_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
         clear_base_sha_mismatch, detect_mismatch, mark_base_sha_mismatch,
     )
     from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
 
     prev_base = str(payload.get(SNAPSHOT_FIELD)
                     or persisted.get(SNAPSHOT_FIELD) or "").strip()
+    prev_unresolved = bool(payload.get(SNAPSHOT_UNRESOLVED_FIELD)
+                           or persisted.get(SNAPSHOT_UNRESOLVED_FIELD))
     new_base = str(fields.get(SNAPSHOT_FIELD) or "").strip()
     unresolved = bool(fields.get(SNAPSHOT_UNRESOLVED_FIELD))
     if prev_base and new_base:
@@ -776,6 +832,13 @@ def _apply_base_snapshot(payload: dict, persisted: dict, fields: dict,
         # 首次派发即解析失败：显式 unresolved 卡片态（下游按缺快照告警/重派）。
         payload[SNAPSHOT_UNRESOLVED_FIELD] = True
         _metrics_sha_inc("apply", "base_sha_unresolved")
+    if new_base and prev_unresolved:
+        # Issue #6609：unresolved 卡片刷新命中 → 当前派发即用新快照，显式标记
+        # 重派并清除历史错误码，Agent 侧读新卡片即可继续。
+        fields[REDISPATCH_FIELD] = True
+        fields[SNAPSHOT_UNRESOLVED_FIELD] = False
+        fields[SNAPSHOT_ERROR_FIELD] = ""
+        _metrics_sha_inc("apply", "base_sha_unresolved_refreshed")
 
 
 def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
@@ -798,10 +861,6 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         return {}
     context = str(payload.get("context") or "")
     pr_number = payload.get("pr_number")
-    if not str(pr_number or "").strip():
-        from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
-        _metrics_sha_inc("apply", "skipped")
-        return {}
     _persisted: dict = {}
     if int(seq or 0) > 0:
         try:
@@ -809,8 +868,22 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             _persisted = _rt_public.event_payload(int(seq)) or {}
         except Exception as exc:  # noqa: BLE001 - 读不到历史 payload 不影响对齐
             log.debug(f"A2A sha authority: load persisted payload failed seq={seq}: {exc}")
+    _target_branch = _target_branch_for_base_sha(repo_key, payload, _persisted, evt)
+    if not str(pr_number or "").strip():
+        # Issue #6609：pr_number=0 的建 PR 类卡片不再短路；仅在带锚点/快照/权威
+        # 分支时进入 branch-tip / 已有快照解析，纯空载荷保持 skipped。
+        if not _needs_base_sha_resolution(
+                payload, _persisted, evt, _target_branch, agent_name):
+            from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+            _metrics_sha_inc("apply", "skipped")
+            return {}
     context_generated_at = (str(payload.get("context_generated_at") or "")
                             or str(_persisted.get("context_generated_at") or ""))
+    from src.kernel.sha_snapshot import SNAPSHOT_FIELD, SNAPSHOT_REF_FIELD
+    _existing_base_sha = str(payload.get(SNAPSHOT_FIELD)
+                             or _persisted.get(SNAPSHOT_FIELD) or "").strip()
+    _existing_base_ref = str(payload.get(SNAPSHOT_REF_FIELD)
+                             or _persisted.get(SNAPSHOT_REF_FIELD) or "").strip()
     try:
         from src.domains.runtime.engine.a2a_sha_authority import (
             build_sha_authority_payload,
@@ -818,7 +891,10 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         info = build_sha_authority_payload(
             context, pr_number, repo_key, agent_name,
             context_generated_at=context_generated_at,
-            capture_base=True)
+            capture_base=True,
+            target_branch=_target_branch,
+            existing_base_sha=_existing_base_sha,
+            existing_base_ref=_existing_base_ref)
     except Exception as exc:  # noqa: BLE001 - 对齐失败降级，不阻断派发
         log.warning(f"A2A sha authority: build failed seq={seq} agent={agent_name}: {exc}")
         from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
@@ -870,11 +946,12 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             if fields.get("delivery_ref"):
                 ext["GRAPE_REVIEW_HEAD_REF"] = fields["delivery_ref"]
             evt["_env_extra"] = ext
-        # Issue #5514：目标 base sha 快照进任务 env，下游 non_ff/conflict 以它为准。
+        # Issue #5514/#6609：目标 base sha 快照进任务 env，下游 non_ff/conflict 以它为准。
+        # Issue #6609：unresolved 刷新命中时必须覆盖旧 env 值，不得沿用陈旧快照。
         if fields.get("target_base_sha"):
-            ext.setdefault("GRAPE_TARGET_BASE_SHA", fields["target_base_sha"])
+            ext["GRAPE_TARGET_BASE_SHA"] = fields["target_base_sha"]
             if fields.get("target_base_ref"):
-                ext.setdefault("GRAPE_TARGET_BASE_REF", fields["target_base_ref"])
+                ext["GRAPE_TARGET_BASE_REF"] = fields["target_base_ref"]
             evt["_env_extra"] = ext
     if int(seq or 0) > 0:
         try:
@@ -1228,6 +1305,64 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         return _hold
     # Issue #5108：派发瞬间按最新 PR head 对齐 context 基准 sha，并把双 sha 落库回显。
     apply_a2a_sha_authority(repo_key, seq, agent_name, evt, _evt_payload)
+    # Issue #6675：QA 复审派发前按「实际已审 head」去重——比较本次锚点
+    # （apply 后解析的 delivery_sha）与已完成 QA 事件回写的 reviewed_head_sha。
+    # 锚点已被覆盖（等值或祖先）→ 折叠为 no-op，不新派任务、不追加 PR 审查评论。
+    # force / 人工重派保持越过语义。
+    if (int(seq or 0) > 0 and not _manual_replay and not force
+            and str(agent_name or "").strip().lower() == "qa"):
+        _rd_pr = str(_evt_payload.get("pr_number") or "").strip().lstrip("#")
+        # 只认 apply 后解析的 delivery_sha：解析失败时不拿队列里的旧锚点判覆盖，
+        # 避免「当前 head 已继续前移」被过期锚点误折叠。
+        _rd_anchor = str(_evt_payload.get("delivery_sha") or "").strip()
+        if _rd_pr and _rd_anchor:
+            try:
+                from src.domains.runtime.engine.qa_review_dispatch_guard import (
+                    REASON_DEDUP_BY_REVIEWED_HEAD, evaluate_reviewed_head_dedupe,
+                )
+                from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+                    event_round as _qa_event_round,
+                )
+                _rd_round = _qa_event_round(
+                    _evt_payload, str(_evt_payload.get("idempotency_key") or ""))
+                from src.domains.runtime.engine.repogit import repo_base_dir
+                _rd_repo_dir = repo_base_dir(repo_key) or ""
+                _rd = evaluate_reviewed_head_dedupe(
+                    repo_key, _rd_pr, _rd_anchor, exclude_seq=int(seq),
+                    repo_dir=_rd_repo_dir, round_number=_rd_round)
+            except Exception:  # noqa: BLE001 - 去重失败 fail-open 派发，但保留堆栈
+                log.exception(f"A2A #6675: reviewed-head dedupe failed (fail-open) "
+                              f"seq={seq} pr=#{_rd_pr}")
+                _rd = {}
+            if isinstance(_rd, dict) and _rd.get("fold"):
+                _rd_head = str(_rd.get("reviewed_head_sha") or "")
+                _rd_covered = int(_rd.get("covered_by_seq") or 0)
+                try:
+                    from src.api.event_store import update_event_complete
+                    update_event_complete(
+                        int(seq), "cancelled", exit_code=0,
+                        result=(f"{REASON_DEDUP_BY_REVIEWED_HEAD}: anchor={_rd_anchor[:12]} "
+                                f"covered_by_seq={_rd_covered} "
+                                f"reviewed_head={_rd_head[:12]}"))
+                except Exception as _rd_ue:
+                    log.warning(f"A2A #6675: mark folded event cancelled failed "
+                                f"seq={seq}: {_rd_ue}")
+                log.info(f"A2A #6675: reviewed-head dedupe folded seq={seq} "
+                         f"pr=#{_rd_pr} anchor={_rd_anchor[:12]} "
+                         f"reviewed_head={_rd_head[:12] or '-'} "
+                         f"covered_by_seq={_rd_covered}")
+                return {
+                    "status": "skipped", "seq": int(seq or 0), "agent": agent_name,
+                    "skipped": REASON_DEDUP_BY_REVIEWED_HEAD,
+                    "reason": f"{REASON_DEDUP_BY_REVIEWED_HEAD}:{_rd_covered}",
+                    "dedup_by_reviewed_head": True,
+                    "reviewed_head_sha": _rd_head,
+                    "covered_by_seq": _rd_covered,
+                    "handoff_result": "rejected",
+                    "message": ("the PR head was already reviewed by a completed "
+                                "qa event (reviewed_head_sha covers this anchor); "
+                                "dispatch folded without a second review"),
+                }
     # Issue #6407：出站派发准入。人工处置（force/reissue）不占窗口；排队补派
     # （admit=True）重新过准入，未获准入者原地回 queued 延后，不整批绕过窗口上限。
     if admit and not force and not _manual_replay:
@@ -1730,7 +1865,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         _a2a_task_id = _create_direct_task(repo_key, seq, agent_name, _be,
                             _a2a_effective_skill, skill_path or "",
                             engine_id, evt, _issue_id, skill_id=skill_id,
-                            pool_engine_source=_direct_src)
+                            pool_engine_source=_direct_src,
+                            pool_engine_ids=_a2a_pool_eids)
         # Issue #3201：守门命中时 _create_direct_task 返回空串——不得继续 start_direct_agent
         # （task_id="" 会让 _execute_agent_inner 无 task 行照常 build prompt / 跑 agent，
         # 与本地接管双写 worktree），按 skipped 如实返回，交给 drain 视作「已跳过」而非失败。

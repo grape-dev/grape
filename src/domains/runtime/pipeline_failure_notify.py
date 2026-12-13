@@ -113,6 +113,58 @@ def build_failure_text(issue_number: int, title: str, node_name: str,
     return "\n".join(lines)
 
 
+def build_hold_text(issue_number: int, title: str, node_name: str,
+                    reason: str = "", detail: str = "") -> str:
+    """挂起（不终态化 failed）回执文案：说明为何未判死、需要人工/下游消费产出。"""
+    lines = ["流水线节点失败但存在未消费产出，已挂起待处理，未置 failed。", ""]
+    if issue_number:
+        lines.append(f"Issue：#{issue_number}")
+    if title:
+        lines.append(f"标题：{title}")
+    lines.append(f"失败节点：{node_name or '—'}")
+    if reason:
+        lines.append(f"挂起原因：{reason}")
+    if detail:
+        lines.append(f"判据：{detail[:400]}")
+    return "\n".join(lines)
+
+
+def record_terminal_receipt(repo_key: str, issue_id: str, agent_type: str,
+                            seq: int = 0, *, kind: str = "failed",
+                            reason: str = "", detail: str = "") -> int:
+    """failed/挂起终态前的**事件侧可见回执**（Issue #6587 验收③）。
+
+    与 IM 推送并列的兜底通道：即使仓库未绑定 IM 群（``notify_node_failure`` 返回
+    未排队），失败/挂起也必须在事件时间线留一条可见回执，消除「只能靠外部巡检
+    发现」的静默失败。回执是系统留痕（``runtime_blocked``），不充当执行载体；
+    以 ``receipt:<kind>:<issue>:<seq>`` 幂等键去重，重复触发不产生第二条。挂起回执
+    的 ``seq`` 固定为 0，故键必须带 issue——否则同仓第二条挂起会撞
+    ``(repo_key, idempotency_key)`` 唯一约束而无回执。
+    """
+    if not repo_key:
+        return 0
+    issue_number = _issue_number(issue_id)
+    node_name = _node_name(agent_type)
+    title = _issue_title(repo_key, issue_number)
+    if kind == "failed":
+        text = build_failure_text(issue_number, title, node_name, reason=reason)
+    else:
+        text = build_hold_text(issue_number, title, node_name, reason=reason, detail=detail)
+    payload = {"receipt_kind": kind, "failed_event_seq": int(seq or 0),
+               "reason": str(reason or "")[:300], "detail": str(detail or "")[:300]}
+    _idem = f"receipt:{kind}:{issue_number or issue_id or '-'}:{int(seq or 0)}"
+    try:
+        from src.domains.runtime.engine.stall_observe import record_observability_timeline
+        return int(record_observability_timeline(
+            repo_key=repo_key, issue_id=issue_id or "", agent_type=agent_type or "",
+            event_type="runtime_blocked", summary=text[:500], result=text,
+            payload=payload, idempotency_key=_idem,
+            status="completed") or 0)
+    except Exception as e:  # noqa: BLE001 - 回执失败不阻断终态主链路
+        log.warning(f"[6587] terminal receipt failed repo={repo_key} seq={seq}: {e}")
+        return 0
+
+
 def notify_node_failure(repo_key: str, issue_id: str, agent_type: str, seq: int = 0,
                         reason: str = "") -> dict:
     if not repo_key or not agent_type:

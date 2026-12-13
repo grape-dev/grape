@@ -26,7 +26,13 @@
         "head_sha": {"type": "string", "description": "Issue #6406: explicit worktree HEAD / confirmed delivery head. When it aligns with pulls.get(head).sha the qa_verdict guard re-anchors and dispatches instead of rejecting with qa_verdict_head_aligned."},
         "worktree_head_sha": {"type": "string", "description": "Issue #6406: alias of payload.head_sha for the re-anchor head."},
         "pushed_commit": {"type": "string", "description": "Issue #6406: transfer diagnostic sha; alongside adopted_tip it is diagnostic-only and never drives the alignment decision."},
-        "delivery_sha": {"type": "string", "description": "Issue #6406: alias of payload.head_sha for the re-anchor head."}
+        "delivery_sha": {"type": "string", "description": "Issue #6406: alias of payload.head_sha for the re-anchor head."},
+        "target_branch": {"type": "string", "description": "Issue #6609: target base branch for a build-PR dispatch card without a PR. The server resolves its remote tip when PR base.sha is absent; it never falls back to the repository default branch."},
+        "target_base_sha": {"type": "string", "description": "Issue #6609: resolved target base commit snapshot written back to the dispatch card."},
+        "target_base_ref": {"type": "string", "description": "Issue #6609: target base branch used for the snapshot (display/audit only)."},
+        "target_base_sha_source": {"type": "string", "description": "Issue #6609: snapshot source: pulls.get:base.sha / api:branch_tip / existing_snapshot / unresolved."},
+        "target_base_sha_error": {"type": "string", "description": "Issue #6609: explicit resolution error code (no_base_sha / target_branch_unresolved / target_branch_not_found / vcs_unreachable / repo_not_found)."},
+        "target_base_sha_unresolved": {"type": "boolean", "description": "Issue #6609: true when no deterministic base sha could be resolved; false after a successful backfill."}
       }
     },
     "idempotency_key": {"type": "string", "maxLength": 128, "description": "Idempotency key, e.g. handoff:{task_id}:{target_agent}. Same (repo_key, key) returns the existing event. Issue #2248: fix rounds SHOULD use a round/head-sha based key, e.g. issue-<N>-a2a-qa-r<round>-<sha7>."},

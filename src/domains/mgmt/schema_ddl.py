@@ -274,6 +274,8 @@ CREATE TABLE IF NOT EXISTS scene_market (
     cat_l2_id   INTEGER DEFAULT 0,     -- Issue #2761：统一分类字典二级子类
     is_featured INTEGER DEFAULT 0,
     like_count  INTEGER DEFAULT 0,
+    dislike_count INTEGER NOT NULL DEFAULT 0,  -- Issue #6577：踩计数（赞沿用 like_count）
+    intro_override TEXT,  -- Issue #6577：场景介绍 JSON {scope,steps,review,depends,products}
     source      TEXT DEFAULT 'official',
     source_user_id TEXT DEFAULT 0,
     recommended_template VARCHAR(191) DEFAULT '',
@@ -300,6 +302,7 @@ CREATE TABLE IF NOT EXISTS scene_likes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id     TEXT NOT NULL,
     scene_id    INTEGER NOT NULL,
+    value       INTEGER NOT NULL DEFAULT 1,  -- Issue #6577：1=赞 / -1=踩
     created_at  TEXT DEFAULT (datetime('now')),
     UNIQUE (user_id, scene_id)
 )

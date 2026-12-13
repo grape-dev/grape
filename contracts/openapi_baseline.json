@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 449,
-  "min_endpoint_count": 404,
+  "endpoint_count": 453,
+  "min_endpoint_count": 407,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "realign after dev-side merge overwrite (#3656)",
-  "source_commit": "d87444c1a"
+  "change_reason": "#3671 rebaseline artifacts after final rebase (footer + #6615 docstring convergence)",
+  "source_commit": "76015ba84c"
 }

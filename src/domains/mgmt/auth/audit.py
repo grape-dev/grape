@@ -55,6 +55,9 @@ EVENT_TYPES = frozenset({
     "repo_bot_credential_invalidated",  # 仓库级 bot 凭据失效清理（Issue #5472：只剩令牌不再等于有权限；detail 只记 repo/provider/reason/deleted，不落 token）
     "repo_default_scene_set",       # 仓库默认场景绑定（grape-kit 报告 P3/P5：应用场景 ≠ 切换默认场景，需可审计）
     "scene_node_skill_set",         # 节点级换技能（QA round-13 C3）：scenes.py PATCH 端点的审计事件类型此前未登记，调用点写了但永不落库
+    "scene_wish_create",           # 场景市场留言创建（QA C3/Issue #6577）：create_scene_wish 写操作须留痕，detail 含 scene_name/problem 摘要，contact 不落明文
+    "scene_practice_create",       # 场景实践分享创建（QA C3/Issue #6577）：create_scene_practice 写操作须留痕，detail 含 scene_id/title
+    "scene_reaction",              # 场景赞踩投票（QA C3/Issue #6577）：set_scene_reaction 写操作须留痕，detail 含 scene_id/value
     "a2a_force_handoff",            # force 越过 A2A 派发门禁（E1：宿主可用 CLI 带 force，必须服务端留痕）
     "repo_archive_observed",        # 运行中任务所绑仓库被归档的观测告警留痕（Issue #6045）
     "repos_issue_closed_autoclose_set",  # issue 关闭自动收口开关写入留痕（QA C3：PUT 落库后补审计）

@@ -66,7 +66,7 @@ FROZEN = {
     "event-view.js": ("81", '86', "1af3524eb4f858d6", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/pollGuard.js", "lib/repo-key.js", "lib/stage-meta.js", "styles/bridge.css", "views/EventView.vue", "views/entries/event-view.js"]),
     "feedback-dialog.js": ("50", None, "6ab1db5105a856d4", ["views/FeedbackDialog.vue", "views/entries/feedback-dialog.js"]),
     "forgot-view.js": ("5", None, "127d7af7aacb43f7", ["views/ForgotView.vue", "views/entries/forgot-view.js"]),
-    "im-channel.js": ("58", None, "88954371061241cf", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/onboard.js", "views/ImChannel.vue", "views/entries/im-channel.js"]),
+    "im-channel.js": ("58", None, "f408311b5a6083dc", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/onboard.js", "views/ImChannel.vue", "views/entries/im-channel.js"]),
     "issues-view.js": ("114", None, "c4b465cd97437061", ["lib/agentStatusCard.js", "lib/boardRound.js", "lib/personalOrg.js", "lib/pollGuard.js", "lib/repo-key.js", "views/IssuesView.vue", "views/entries/issues-view.js"]),
     "knowledge-view.js": ("49", None, "9e67a352975c636e", ["views/KnowledgeView.vue", "views/entries/knowledge-view.js"]),
     "login-view.js": ("2", '3', "21d5c2e1f3330338", ["views/LoginView.vue", "views/entries/login-view.js"]),
@@ -81,7 +81,7 @@ FROZEN = {
     "repos-view.js": ("89", None, "ad07ef486ea58794", ["lib/repo-order.js", "lib/repo-provider.js", "views/LlmCredManager.vue", "views/ReposView.vue", "views/SettingsView.vue", "views/TemplatesView.vue", "views/entries/repos-view.js"]),
     "runtimes-view.js": ("121", '99', "5f002f4f4a1a5860", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/engineMeta.js", "lib/features.js", "styles/bridge.css", "views/RuntimesView.vue", "views/entries/runtimes-view.js", "views/runtime-plugin-scope.js", "views/runtime-tag-link.js"]),
     "sandbox-view.js": ("20", '11', "642fe0de10970eeb", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/repo-provider.js", "styles/bridge.css", "views/SandboxView.vue", "views/entries/sandbox-view.js"]),
-    "scene-market.js": ("71", None, "84a36295b9d81e29", ["components/ui/AGButton.vue", "components/ui/AGInput.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "lib/plainTextSummary.js", "lib/scene-name.js", "views/SceneApplyGuideDialog.vue", "views/SceneCard.vue", "views/SceneMarket.vue", "views/entries/scene-market.js", "views/scene-apply-guide.js"]),
+    "scene-market.js": ("76", None, "3d803a36b60aa43b", ["components/ui/AGButton.vue", "components/ui/AGInput.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "lib/plainTextSummary.js", "lib/scene-name.js", "views/SceneApplyGuideDialog.vue", "views/SceneCard.vue", "views/SceneMarket.vue", "views/entries/scene-market.js", "views/scene-apply-guide.js"]),
     "skills-view.js": ("110", None, "1f2046ec5159ace1", ["components/ui/AGButton.vue", "components/ui/AGDrawer.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/SkillsView.vue", "views/entries/skills-view.js"]),
 }
 
@@ -98,7 +98,7 @@ SHIPPED = {
     "event-view.js": ("81", '86', "1af3524eb4f858d6", '6c9205ef0a4d47f7'),
     "feedback-dialog.js": ("50", None, "6ab1db5105a856d4", None),
     "forgot-view.js": ("5", None, "127d7af7aacb43f7", None),
-    "im-channel.js": ("58", None, "88954371061241cf", None),
+    "im-channel.js": ("58", None, "f408311b5a6083dc", None),
     "issues-view.js": ("114", None, "c4b465cd97437061", None),
     "knowledge-view.js": ("49", None, "9e67a352975c636e", None),
     "login-view.js": ("2", '3', "21d5c2e1f3330338", '9e38c73d758a8d02'),
@@ -113,7 +113,7 @@ SHIPPED = {
     "repos-view.js": ("89", None, "ad07ef486ea58794", None),
     "runtimes-view.js": ("121", '99', "5f002f4f4a1a5860", 'de2d89e55e0ed102'),
     "sandbox-view.js": ("20", '11', "642fe0de10970eeb", '473d8a4f4fae2364'),
-    "scene-market.js": ("71", None, "84a36295b9d81e29", None),
+    "scene-market.js": ("76", None, "3d803a36b60aa43b", None),
     "skills-view.js": ("110", None, "1f2046ec5159ace1", None),
 }
 

@@ -930,6 +930,9 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
     逐行按自己的 repo_key 归组——**不得**再跨 repo_keys 合并同号（老实现把 Gitee
     `IKXR3A/B/C` 全并进 `"3"`，并与纯数字 `#3` 撞桶）。取值一律走
     `_issue_group_events(group_map, repo_keys, ident)`。
+
+    Issue #6621 的任务状态投影不在此聚合：只有需要它的出口（issues detail）另行调用
+    `_attach_event_task_status`，避免列表/标题/存在性判定等出口也去查 agent_tasks。
     """
     from src.kernel.session_manager import db, db_lock
     import json as _json
@@ -962,6 +965,8 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
             # 不加载整份执行日志）。
             # Issue #4902 复审：failure_info 为后加列，存量库可能缺失——与事件写入
             # 路径同口径做列存在性探测，缺失时以 NULL 占位保持列序稳定。
+            # started_at 追加在末尾（列序 17），供 Issue #6621 的 status_updated_at 取
+            # running 状态的写回时点，不改动既有列位。
             from src.domains.runtime.event_store import _events_column_exists
             _fi_select = ("failure_info"
                           if _events_column_exists(c, "failure_info")
@@ -969,7 +974,7 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
             c.execute(
                 f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, "
                 f"created_at, entity_type, runtime, skill, result, completed_at, repo_key, "
-                f"exit_code, {_fi_select} "
+                f"exit_code, {_fi_select}, started_at "
                 f"FROM events WHERE repo_key IN ({placeholders}) AND issue_id!=''{_num_clause} ORDER BY seq ASC",
                 repo_keys + _num_params)
             rows = c.fetchall()
@@ -1011,6 +1016,8 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
             # Issue #4909：created_at / completed_at 与 detail、events、派发台账
             # 共用 normalize_event_time 单一时间口径，禁止一处归一另一处原样。
             "completed_at": normalize_event_time(r[13]) if len(r) > 13 and r[13] else "",
+            # Issue #6621：running 事件的 status_updated_at 取 started_at，须随条目带出。
+            "started_at": normalize_event_time(r[17]) if len(r) > 17 and r[17] else "",
             # Issue #4902 复审（规则 7）：保留原始 result，供终态推导使用；
             # summary 是展示标题，不能代替 result 判定 timeout/stalled。
             "result": (r[12] or "") if len(r) > 12 else "",
@@ -1041,6 +1048,43 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
     out.read_failed = _read_failed
     return out
 
+
+def _attach_event_task_status(group_map) -> None:
+    """为聚合出的事件条目补 `task_status`/溯源字段（Issue #6621）。
+
+    只有 issues detail 出口消费这些字段，故由它显式调用：按 seq 批量取 agent_tasks
+    最近一条并就地更新，无任务行的 seq 保持 `task_status=null`。任务状态是增强读，
+    读失败/历史库无表时跳过（只保留 events 行口径），不得让事件聚合失败。
+    """
+    seqs = []
+    for evs in group_map.values():
+        if isinstance(evs, list):
+            seqs.extend(ev.get("seq") for ev in evs if isinstance(ev, dict))
+    seqs = [s for s in seqs if s is not None]
+    if not seqs:
+        return
+    from src.domains.runtime.event_status import latest_task_status_map, compose_status_fields
+    try:
+        with runtime_read(_rt_db) as c:
+            task_map = latest_task_status_map(c, seqs)
+    except Exception as _task_err:
+        try:
+            log.warning(f"events detail task status read failed: {_task_err}")
+        except Exception:
+            pass
+        return
+    for evs in group_map.values():
+        if not isinstance(evs, list):
+            continue
+        for ev in evs:
+            if isinstance(ev, dict):
+                ev.update(compose_status_fields(
+                    ev.get("status"), task_map.get(ev.get("seq")),
+                    event_created_at=ev.get("created_at") or "",
+                    event_started_at=ev.get("started_at") or "",
+                    event_completed_at=ev.get("completed_at") or ""))
+
+
 def _issue_title_map(repo_keys: list[str], numbers: list[str] | None = None) -> dict:
     """仓库内 issue_number → 标题（从 events 首条带 title 的事件取）。
 
@@ -1051,6 +1095,7 @@ def _issue_title_map(repo_keys: list[str], numbers: list[str] | None = None) -> 
     """
     # 合并两侧语义（r21）：base 的 numbers 收窄（详情页不全仓重扫）+
     # 本 PR 的读失败留痕（#4162：不得静默成空标题表）。
+    # 标题只需事件行，Issue #6621 任务状态投影由 detail 出口单独补，不在此重查。
     g = _group_events_by_issue(repo_keys, numbers)
     if _group_read_failed(g):
         # Issue #4162（QA round-14 N2②）：读失败必须留痕，不得静默成空标题表
@@ -3081,7 +3126,23 @@ def get_issue_clarifications(issue_id: int, user: dict = Depends(require_no_sess
 
 @router.post("/{issue_id}/awaiting-input", operation_id="issues_awaiting-input",
              summary="Agent declares issue awaiting-input (待澄清)",
-             description="vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history).")
+             description="vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed) which must be reactivated first; the failing branch echoes current_status and has no side effects (status unchanged, no conversation write, no card).",
+             responses={
+                 200: {"description": "ok:true; changed:true status=awaiting_input on real transition, or changed:false reason=already_awaiting_input when idempotently already waiting."},
+                 409: {"description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; message asks to reactivate the task first; no side effects (status unchanged, no conversation write, no card).",
+                       "content": {"application/json": {"schema": {
+                           "type": "object",
+                           "properties": {"detail": {
+                               "type": "object",
+                               "properties": {
+                                   "code": {"type": "integer", "example": 409},
+                                   "ok": {"type": "boolean", "example": False},
+                                   "reason": {"type": "string",
+                                              "enum": ["terminal_status", "not_transitionable"]},
+                                   "current_status": {"type": "string"},
+                                   "message": {"type": "string"},
+                                   "suggestion": {"type": "string"}}}}}}}},
+             })
 async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
                                user: dict = Depends(get_current_user_or_api_key)):
     """vod/issue agent 显式声明「待澄清」（澄清三件套之 Agent 发起）。
@@ -3155,19 +3216,32 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
     from src.kernel.repo_key import to_repo_key
     if to_repo_key(repo_key) != to_repo_key(session_repo):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配"})
-    if cur_status in ("completed", "cancelled"):
-        return {"ok": True, "issue_id": issue_card_id, "status": cur_status, "changed": False}
 
     # Issue #5454 复审：等待态迁移只保留一份实现，路由与流水线失败收口
     # 共用 issues_center.declare_issue_awaiting_input（含会话 id 补齐与卡片通知）。
     result = declare_issue_awaiting_input(repo_key, issue_number, questions, notify=True,
                                           issue_id=issue_card_id)
+    reason = result.get("reason") or ""
+    current_status = result.get("current_status") or (result.get("status") or cur_status)
+    if reason in ("terminal_status", "not_transitionable"):
+        # 不可迁移态：无副作用（状态不变、未写会话、未发卡片），显式 409 供调用方判别。
+        raise HTTPException(status_code=409, detail={
+            "code": 409,
+            "ok": False,
+            "reason": reason,
+            "current_status": current_status,
+            "message": (f"当前状态 {current_status or '未知'} 不可置 awaiting-input；"
+                        "需先重新激活任务后再声明待澄清"),
+            "suggestion": ("completed/cancelled 需重开单据；failed 等可先经 "
+                           "`grape issues status` 或流水线重派重新激活任务"),
+        })
     log.info(f"Issue awaiting-input: {repo_key}/#{issue_number} -> {result.get('status') or 'awaiting_input'} "
-             f"issue={issue_card_id} changed={result.get('changed')} "
+             f"issue={issue_card_id} changed={result.get('changed')} reason={reason or 'ok'} "
              f"(agent={session_agent}, questions={questions[:60]})")
     return {"ok": True, "issue_id": issue_card_id,
             "status": result.get("status") or "awaiting_input",
-            "changed": bool(result.get("changed"))}
+            "changed": bool(result.get("changed")),
+            "reason": reason}
 
 
 def _takeover_review_context(user: dict, cursor) -> dict:
@@ -4868,6 +4942,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
             if _group_read_failed(_fb_group_map):
                 _fb_group_map = IssueEventGroups()
                 _fb_read_error = True
+        # Issue #6621：detail 出口才补任务状态投影（其余聚合出口不查 agent_tasks）。
+        _attach_event_task_status(_fb_group_map)
         _fb_events = _issue_group_events(_fb_group_map, repo_keys, num) or []
         # Issue #5378：兜底 events 条目与主出口同口径标注 live 域。
         for _ev in _fb_events:
@@ -4989,6 +5065,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
         base["synced_by_fallback"] = True
     # Issue #4063：只读审核点投影，与 task_status / status get.status 同源（issue.status）。
     base["review_point"] = _review_point_readonly(repo_keys, num)
+    # Issue #6621：detail 出口补任务状态投影（与 events detail 同一取值口径）。
+    _attach_event_task_status(group_map)
     events = _issue_group_events(group_map, repo_keys, num)
     # Issue #5378：detail 与 /pipeline 共用读数域组装——不再 archive 短路覆盖 live。
     pipeline = _pipeline_readout(repo_keys, num, events, seq_domain=seq_domain)

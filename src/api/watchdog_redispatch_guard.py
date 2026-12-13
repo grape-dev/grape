@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
@@ -363,6 +364,139 @@ def evaluate_pipeline_terminal(status: str = "", stage: str = "",
                 "matched_marker": f"qa:{last_status}"}
     return {"terminal": False, "reason": "", "criteria_source": "",
             "external_block": False, "qa_passed": False, "matched_marker": ""}
+
+
+# ── Issue #6587：failed 终态化前的未消费产物守卫与基础设施失败识别 ──
+
+# 未消费产物：任务节点有可被下游/用户消费的产出但尚未消费。命中时收割只挂起，
+# 不把单据终态化 failed（#1090：QA 复审被 sandbox_evict 杀掉后 coding 已出的新 head
+# 无人复审，整单落 failed）。
+UNCONSUMED_ARTIFACT_REASON = "unconsumed_artifacts"
+UNREVIEWED_HEAD_REASON = "unreviewed_new_head"
+UNPROCESSED_REVIEW_REASON = "unprocessed_review"
+
+# 基础设施失败：与引擎业务失败区分——沙箱驱逐/宿主 OOM/外部 SIGKILL 属环境故障，
+# 可有限重派，不得直接计入单据 failed。
+INFRA_EVICT_CAUSE = "sandbox_evict"
+_INFRA_EVICTION_ERROR_TYPES = frozenset(
+    {"sandboxevicted", "unknowntermination", "daemonshutdown"})
+# 归因文本证据（error_type/结构化 cause 缺失时按 message/cause/result 文本兜底）。
+_INFRA_EVICTION_MARKS = (
+    "sandbox_evict", "sandbox evict", "sandboxevicted", "sandbox evicted",
+    "suspected oom", "oom-killer", "oom_reaper", "oom_killed", "oom killed",
+    "out of memory", "killed by sigkill", "cause=sandbox_evict",
+    "cause=unknown_termination", "host shutdown", "host_shutdown",
+)
+# 独立成词的 OOM：不把 room/boom/zoom 等业务文本误判为宿主 OOM。
+_OOM_WORD_RE = re.compile(r"(?<![a-z])oom(?![a-z])")
+
+
+def classify_infra_failure(failure_info=None, exit_code=None, result="") -> dict:
+    """判定失败是否为 sandbox_evict / OOM 类基础设施故障。
+
+    返回 ``{"infra": bool, "cause": str, "evidence": str}``。证据优先级：
+    结构化 ``error_type``（SandboxEvicted 等）与 OOM 文本 > 其余驱逐文本标记 >
+    裸 ``exit_code=-9``（外部 SIGKILL；执行器自超时杀自带 ``cause=task_timeout``，
+    不会落到终态化路径的裸 -9 判定）。
+    """
+    info = failure_info if isinstance(failure_info, dict) else {}
+    error_type = str(info.get("error_type") or "").strip().lower()
+    message = str(info.get("message") or "")
+    cause_text = str(info.get("cause") or "")
+    text = " ".join((message, cause_text, str(result or ""))).lower()
+
+    # 执行器自身的超时杀（自带 cause=task_timeout）是业务超时，不是沙箱驱逐。
+    if "cause=task_timeout" in text or error_type == "timeouterror":
+        return {"infra": False, "cause": "", "evidence": ""}
+    if error_type in _INFRA_EVICTION_ERROR_TYPES or _OOM_WORD_RE.search(text) \
+            or "out of memory" in text:
+        # OOM 证据优先于通用驱逐归类（同一次驱逐常同时带 SandboxEvicted 与 OOM 线索）。
+        if _OOM_WORD_RE.search(text) or "out of memory" in text:
+            return {"infra": True, "cause": "oom", "evidence": "text:oom"}
+        return {"infra": True, "cause": INFRA_EVICT_CAUSE,
+                "evidence": f"error_type={info.get('error_type')}"}
+    for mark in _INFRA_EVICTION_MARKS:
+        if mark in text:
+            cause = "oom" if "oom" in mark or "out of memory" in mark else INFRA_EVICT_CAUSE
+            return {"infra": True, "cause": cause, "evidence": f"text:{mark}"}
+
+    code = exit_code
+    if code is None:
+        try:
+            code = int(info.get("exit_code"))
+        except (TypeError, ValueError):
+            code = None
+    if code == -9:
+        return {"infra": True, "cause": "sigkill", "evidence": "exit_code=-9"}
+    return {"infra": False, "cause": "", "evidence": ""}
+
+
+def _qa_segment_verdict(row) -> str:
+    """对一条 QA 流水线段做结论归一（pass / 其它），复用 qa_gate 单源判定。"""
+    try:
+        from src.api.qa_gate import evaluate_qa_conclusion
+        structured = _payload_dict(row[4]) if len(row) > 4 and row[4] else None
+        exit_code = row[6] if len(row) > 6 else None
+        failure_info = _payload_dict(row[7]) if len(row) > 7 and row[7] else {}
+        duration = row[8] if len(row) > 8 else None
+        return str(evaluate_qa_conclusion(
+            row[2], row[3] if len(row) > 3 else "", structured=structured,
+            failure_info=failure_info, exit_code=exit_code,
+            duration=duration).get("verdict") or "")
+    except Exception as exc:  # noqa: BLE001 - 判定失败按非 pass（保守不放行终态）
+        log.warning(f"[watchdog-redispatch] qa verdict classify failed seq={row[0]}: {exc}")
+        return ""
+
+
+def detect_unconsumed_artifacts(repo_key: str, issue_number,
+                                status: str = "", stage: str = "") -> dict:
+    """收割前校验：单据是否仍有未被消费的产出。
+
+    命中两类：
+    - ``unprocessed_review``：单据停在 ``pending_review``（有已交付 PR 待人工/QA 处理）；
+    - ``unreviewed_new_head``：最近一次 coding 完成产出的 head 晚于最近一次**通过**的
+      QA 复审（QA 失败/打断不算消费）。#1090 的 QA 被 sandbox_evict 杀掉即属此类。
+      仅在线路本就含 QA 段时判定（无 QA 节点的场景不因缺少复审而永久挂起）。
+
+    纯 DB 读、best-effort：场景解析失败/查询异常一律按未命中放行（保守，不误挂起）。
+    返回 ``{"hit": bool, "reason": str, "detail": str}``。
+    """
+    num = normalize_issue_ident(issue_number)
+    if not repo_key or not num:
+        return {"hit": False, "reason": "", "detail": ""}
+    status = str(status or "").strip()
+    stage = str(stage or "").strip()
+    if status == "pending_review" or stage == "pending_review":
+        return {"hit": True, "reason": UNPROCESSED_REVIEW_REASON,
+                "detail": f"status={status or '-'} stage={stage or '-'}"}
+    scene_key = _resolve_scene_key(repo_key, num)
+    if scene_key is None:
+        return {"hit": False, "reason": "", "detail": ""}
+    segments = _query_segment_rows(
+        repo_key, num, scene_key,
+        default_scene=(scene_key in ("", "default")))
+    last_coding = 0
+    last_qa_pass = 0
+    saw_qa = False
+    for row in segments:
+        if not row:
+            continue
+        agent = str(row[1] or "").strip().lower()
+        seg_status = str(row[2] or "").strip()
+        try:
+            seq = int(row[0] or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        if agent == "coding" and seg_status == "completed":
+            last_coding = max(last_coding, seq)
+        elif agent == "qa":
+            saw_qa = True
+            if seg_status == "completed" and _qa_segment_verdict(row) == "pass":
+                last_qa_pass = max(last_qa_pass, seq)
+    if saw_qa and last_coding and last_coding > last_qa_pass:
+        return {"hit": True, "reason": UNREVIEWED_HEAD_REASON,
+                "detail": f"coding_seq={last_coding} last_qa_pass_seq={last_qa_pass}"}
+    return {"hit": False, "reason": "", "detail": ""}
 
 
 def resolve_pipeline_terminal_state(repo_key: str, issue_number, payload=None,

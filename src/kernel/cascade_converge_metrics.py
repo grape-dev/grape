@@ -29,6 +29,10 @@ DEGRADED_METRIC = "grape_event_cascade_converge_degraded_total"
 #: Issue #4350 复审：写入点收到「无 ?→%s 方言层」的裸 pymysql 游标次数。
 #: 进程内告警按游标类型只打一次，跨副本/跨重启的调用方漂移只能靠本计数聚合观测。
 RAW_CURSOR_METRIC = "grape_event_cascade_raw_cursor_total"
+#: Issue #6669 发布校验：窗口内命中「无原始错误」的合成补偿终态存量。
+#: 用 Gauge 而非 Counter：巡检每轮重复扫描同一 24h 窗口，Counter 只增不减无法
+#: 表征「修复生效后回落」；存量覆盖写归零即修复生效，持续 >0 说明仍漏路径或未部署。
+SOURCELESS_METRIC = "grape_event_cascade_sourceless_compensation"
 
 #: 收敛失败原因（枚举）：未知列 / 无可写列 / 其它 DB 错误 / 未知
 FAIL_REASONS = ("unknown_column", "no_writable_columns", "db_error", "unknown")
@@ -38,7 +42,7 @@ FAIL_STAGES = ("prepare", "update", "guard")
 RAW_CURSOR_TYPES = ("Cursor", "DictCursor", "SSCursor", "SSDictCursor", "other")
 
 _LOCK = threading.Lock()
-#: 已注册的 registry 及其收集器：[{"registry", "failed", "degraded", "raw_cursor"}]
+#: 已注册的 registry 及其收集器：[{"registry", "failed", "degraded", "raw_cursor", "sourceless"}]
 _INSTALLS: list[dict] = []
 
 
@@ -52,7 +56,7 @@ def install(registry: Any) -> bool:
         if any(inst["registry"] is registry for inst in _INSTALLS):
             return False
         try:
-            from prometheus_client import Counter
+            from prometheus_client import Counter, Gauge
 
             _inst = {
                 "registry": registry,
@@ -74,6 +78,12 @@ def install(registry: Any) -> bool:
                     "Event cascade terminal write point received a raw pymysql cursor "
                     "without the ?->%s dialect layer (Issue #4350).",
                     ["cursor_type"],
+                    registry=registry,
+                ),
+                "sourceless": Gauge(
+                    SOURCELESS_METRIC,
+                    "Synthetic cascade compensation terminals without original error "
+                    "evidence currently in the release-check window (Issue #6669).",
                     registry=registry,
                 ),
             }
@@ -162,6 +172,24 @@ def observe_raw_cursor(cursor_type) -> str:
                 # inc 失败即交还标签值（调用方日志照常输出），旁路不阻断主流程。
                 return label
     return label
+
+
+def set_sourceless(count: int = 0) -> int:
+    """把发布校验窗口内的无源补偿存量写入 Gauge（Issue #6669）。
+
+    覆盖写当前存量：同一批 seq 反复命中不累加，修复生效后归零。返回写入值。
+    """
+    try:
+        _n = max(0, int(count))
+    except (TypeError, ValueError):
+        _n = 0
+    with _LOCK:
+        for inst in _INSTALLS:
+            try:
+                inst["sourceless"].set(_n)
+            except Exception:  # pragma: no cover - prometheus 版本差异
+                pass
+    return _n
 
 
 def reset() -> None:

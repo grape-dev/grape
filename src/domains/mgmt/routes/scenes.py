@@ -1547,6 +1547,167 @@ def suggest_scene_tags(name: str = "", description: str = "",
     return {"tags": _scene_tag_suggestions(name, description)}
 
 
+class SceneReactionRequest(BaseModel):
+    """场景赞/踩入参（Issue #6577）：1=赞 / -1=踩 / 0=取消。"""
+
+    value: int
+
+
+class ScenePracticeRequest(BaseModel):
+    """分享实践入参（Issue #6577，仅四项）。"""
+
+    title: str = ""
+    description: str = ""
+    how: str = ""
+    result: str = ""
+
+
+class SceneWishRequest(BaseModel):
+    """市场留言入参（Issue #6577）。"""
+
+    scene_name: str = ""
+    problem: str = ""
+    expected_flow: str = ""
+    contact: str = ""
+
+
+def _scene_id_or_4xx(raw) -> int:
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "SCENE_ID_INVALID", "message": "场景标识无效"})
+
+
+def _scene_bad_request(message: str, error_code: str) -> HTTPException:
+    return HTTPException(status_code=400, detail={
+        "code": 400, "error_code": error_code, "message": message})
+
+
+def _load_scene_or_404(market_id: int):
+    """Return the market scene row, raising the shared 404 when it is absent."""
+    from src.domains.mgmt.user.db import get_scene_market_by_id
+    scene = get_scene_market_by_id(market_id)
+    if not scene:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "SCENE_NOT_FOUND", "message": "场景不存在"})
+    return scene
+
+
+@router.post("/market/wishes", operation_id="scenes_market_wish_create",
+             summary="Submit scene market wish",
+             description="Records a user request for a new generic scene.")
+def create_scene_wish(payload: SceneWishRequest,
+                      user: dict = Depends(require_no_session_token)):
+    """市场留言：两条必填校验，落库 status=submitted。"""
+    from src.domains.mgmt.user.db import create_scene_wish as _create
+    scene_name = (payload.scene_name or "").strip()
+    problem = (payload.problem or "").strip()
+    expected_flow = (payload.expected_flow or "").strip()
+    contact = (payload.contact or "").strip()
+    if not scene_name:
+        raise _scene_bad_request("想要的场景不能为空", "WISH_SCENE_NAME_REQUIRED")
+    if not problem:
+        raise _scene_bad_request("请说明要解决什么问题", "WISH_PROBLEM_REQUIRED")
+    # QA B2（Issue #6583）：场景市场留言字段上限——当前为临时工作值，定案需实测收敛。
+    # 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+    #   1. 取值来源：本批场景市场新增（Issue #6577），非既有配置迁移
+    #   2. 上游约束：无——本服务自管校验参数
+    #   3. 影响面：用户留言各字段长度上限（scene_name 60 / problem 2000 / expected_flow 2000 / contact 120）
+    #   4. 回退路径：无 env 覆盖——改值须发版（校验在请求入口，非运行期可调）
+    #   5. 定案证据：<undecided: 需要用户留言字段长度分布实测来收敛
+    #      （上限过大库表膨胀/前端渲染慢，过小截断有效描述）>
+    if len(scene_name) > 60 or len(problem) > 2000 or len(expected_flow) > 2000 \
+            or len(contact) > 120:
+        raise _scene_bad_request("内容过长", "WISH_TOO_LONG")
+    wish = _create(user.get("id", 0), user.get("username") or "", scene_name,
+                   problem, expected_flow, contact)
+    # QA C3（Issue #6577）：场景市场留言是用户写操作——补审计（谁在何时提交了什么留言）。
+    # contact 不落明文（只记是否提供），审计失败只告警不回滚（与 scene_node_skill_set 同口径）。
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit("scene_wish_create", operator_id=user.get("id") or 0,
+            detail={"scene_name": scene_name[:60], "problem": problem[:80],
+                    "has_contact": bool(contact)})
+    except Exception as _ae:
+        log.warning(f"scene_wish_create audit failed (write kept): {_ae}")
+    return {"wish": wish}
+
+
+@router.get("/market/{market_id}/practices", operation_id="scenes_market_practices",
+            summary="List scene practices",
+            description="Approved practice stories plus the caller's own pending ones.")
+def list_scene_practices(market_id: str, page: int = Query(default=1, ge=1),
+                         # QA B2（Issue #6583）：分页 page_size 上限 50——临时工作值，定案需实测。
+                         # 五源注释见 docs/issue-6583/pending-values.md。
+                         page_size: int = Query(default=10, ge=1, le=50),  # <undecided: pending-values>
+                         user: dict = Depends(get_current_user_or_api_key)):
+    from src.domains.mgmt.user.db import list_scene_practices as _list
+    mid = _scene_id_or_4xx(market_id)
+    _load_scene_or_404(mid)
+    practices, total = _list(mid, user.get("id", 0), page, page_size)
+    return {"practices": practices, "total": total, "page": page,
+            "page_size": page_size}
+
+
+@router.post("/market/{market_id}/practices", operation_id="scenes_market_practice_create",
+             summary="Share a scene practice",
+             description="Creates a pending practice story for the scene.")
+def create_scene_practice(market_id: str, payload: ScenePracticeRequest,
+                          user: dict = Depends(require_no_session_token)):
+    from src.domains.mgmt.user.db import create_scene_practice as _create
+    mid = _scene_id_or_4xx(market_id)
+    _load_scene_or_404(mid)
+    title = (payload.title or "").strip()
+    description = (payload.description or "").strip()
+    how = (payload.how or "").strip()
+    result = (payload.result or "").strip()
+    if not title:
+        raise _scene_bad_request("标题不能为空", "PRACTICE_TITLE_REQUIRED")
+    if not how:
+        raise _scene_bad_request("做法不能为空", "PRACTICE_HOW_REQUIRED")
+    if len(title) > 60:
+        raise _scene_bad_request("标题最多 60 字", "PRACTICE_TITLE_TOO_LONG")
+    if len(description) > 2000 or len(how) > 2000 or len(result) > 2000:
+        raise _scene_bad_request("描述|做法|结果最多 2000 字", "PRACTICE_TEXT_TOO_LONG")
+    practice = _create(mid, user.get("id", 0),
+                       user.get("username") or user.get("display_name") or "",
+                       title, description, how, result,
+                       repo_key=bound_repo_key(user))
+    # QA C3（Issue #6577）：场景实践分享是用户写操作——补审计（谁在何时为哪个场景分享了实践）。
+    # 审计失败只告警不回滚（与 scene_node_skill_set 同口径）。
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit("scene_practice_create", operator_id=user.get("id") or 0,
+            detail={"scene_id": mid, "title": title[:60],
+                    "repo_key": bound_repo_key(user)})
+    except Exception as _ae:
+        log.warning(f"scene_practice_create audit failed (write kept): {_ae}")
+    return {"practice": practice}
+
+
+@router.post("/market/{market_id}/reaction", operation_id="scenes_market_reaction",
+             summary="Set scene reaction",
+             description="One vote per user, up/down mutually exclusive; same vote cancels.")
+def set_scene_reaction(market_id: str, payload: SceneReactionRequest,
+                       user: dict = Depends(require_no_session_token)):
+    from src.domains.mgmt.user.db import set_scene_reaction as _set
+    mid = _scene_id_or_4xx(market_id)
+    _load_scene_or_404(mid)
+    if payload.value not in (1, -1, 0):
+        raise _scene_bad_request("value 必须是 1 / -1 / 0", "REACTION_VALUE_INVALID")
+    result = _set(mid, user.get("id", 0), payload.value)
+    # QA C3（Issue #6577）：场景赞踩是用户写操作——补审计（谁在何时对哪个场景投了什么票）。
+    # 审计失败只告警不回滚（与 scene_node_skill_set 同口径）。
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit("scene_reaction", operator_id=user.get("id") or 0,
+            detail={"scene_id": mid, "value": payload.value})
+    except Exception as _ae:
+        log.warning(f"scene_reaction audit failed (write kept): {_ae}")
+    return result
+
+
 @router.get("/market/{market_id}", operation_id="scenes_market_detail", summary="Get market scene detail", description="Scene market detail: full intro + skill chain + recommended template + used repo list.")
 def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_user_or_api_key)):
     """场景详情：完整介绍 + 技能链路详解 + 推荐模板 + 在用仓库列表
@@ -1554,8 +1715,10 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
     Issue #5002：market_id 改由字符串自行解析——非法标识返回 400「场景标识无效」，
     合法但不存在返回 404，不再向用户暴露 Pydantic 422 校验明细。
     """
-    from src.domains.mgmt.user.db import (get_scene_market_by_id, is_scene_liked,
-                             get_scene_repos, get_scene_category)
+    from src.domains.mgmt.user.db import (is_scene_liked,
+                             get_scene_repos, get_scene_category,
+                             get_scene_reaction, get_scene_practice_count,
+                             get_scene_repo_count)
     from src.kernel.session_manager import db, db_lock
 
     try:
@@ -1565,10 +1728,7 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
             "code": 400, "error_code": "SCENE_ID_INVALID", "message": "场景标识无效"})
     market_id = market_id_int
 
-    scene = get_scene_market_by_id(market_id)
-    if not scene:
-        raise HTTPException(status_code=404, detail={
-            "code": 404, "error_code": "SCENE_NOT_FOUND", "message": "场景不存在"})
+    scene = _load_scene_or_404(market_id)
 
     # 解析 nodes_json，批量查 scene_skill_ref + skill 表（避免 N+1）
     skills_detail = []
@@ -1665,6 +1825,18 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
     cat = get_scene_category(scene["category_id"])
     category_name = cat["name"] if cat else ""
 
+    # Issue #6577：场景介绍坏 JSON / 空串一律回空对象，前端据此不渲染介绍卡。
+    intro = {}
+    try:
+        _intro_raw = scene.get("intro_override")
+        if _intro_raw:
+            _parsed = json.loads(_intro_raw) if isinstance(_intro_raw, str) else _intro_raw
+            if isinstance(_parsed, dict):
+                intro = {k: v for k, v in _parsed.items() if v}
+    except Exception as _ie:
+        log.warning(f"get_scene_market_detail: intro parse failed scene={market_id}: {_ie}")
+        intro = {}
+
     return {
         "id": scene["id"],
         "name": scene["name"],
@@ -1680,6 +1852,11 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
         "tags": (scene.get("tags") or [])[:MAX_TAGS],
         "is_featured": scene["is_featured"],
         "like_count": scene["like_count"],
+        "dislike_count": scene.get("dislike_count", 0),
+        "intro": intro,
+        "reaction": get_scene_reaction(market_id, user.get("id", 0)),
+        "practice_count": get_scene_practice_count(market_id, user.get("id", 0)),
+        "repo_count": get_scene_repo_count(market_id),
         "liked_by_me": is_scene_liked(user.get("id", 0), market_id),
         "skills": skills_detail,
         "template": template_info,

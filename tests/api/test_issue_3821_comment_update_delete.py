@@ -36,6 +36,12 @@ def _mock_req(monkeypatch):
 
     def _fake_req(method, url, token="", body=None):
         recorded.append({"method": method, "url": url, "body": body})
+        path = url.split("?")[0]
+        # Issue #6584：评论 create 需返回 id，并支持按 id 同通道回读
+        if method == "POST" and path.endswith("/comments"):
+            return {"id": 202860901, "body": (body or {}).get("body", "")}
+        if method == "GET" and "/comments/" in path:
+            return {"id": 202860901}
         return {"ok": True, "echo": {"method": method, "url": url, "body": body}}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
@@ -52,8 +58,9 @@ def test_issues_comments_numeric_create_update_delete(monkeypatch, _client):
 
     r = _client.post(f"{BASE}/issues/5/comments", json={"body": "first"})
     assert r.status_code == 200
-    assert recorded[-1]["method"] == "POST"
-    assert _path(recorded[-1]).endswith("/issues/5/comments")
+    post = [c for c in recorded if c["method"] == "POST"][-1]
+    assert post["method"] == "POST"
+    assert _path(post).endswith("/issues/5/comments")
 
     r = _client.patch(f"{BASE}/issues/5/comments/202860901", json={"body": "corrected"})
     assert r.status_code == 200

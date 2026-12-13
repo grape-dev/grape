@@ -61,6 +61,7 @@ _TRANSIENT_RE = re.compile("|".join(TRANSIENT_PATTERNS), re.I)
 # Issue #5098：派发/认领期绑定引擎瞬时不可达（离线/心跳过期/后端降级）→ 可重试；
 # 无对应标签能力 / scope 不匹配 / 引擎行缺失属配置性永久错误 → 不重试。
 TRANSIENT = "upstream_transient"
+INFRA = "infra_transient"
 EMPTY_OUTPUT = "empty_output"
 DISPATCH_UNREACHABLE = "dispatch_unreachable"
 DISPATCH_PERMANENT = "dispatch_unreachable_permanent"
@@ -79,7 +80,7 @@ MODEL_CONFIG_ALERT_ESCALATE_AT = 2
 #: 日志签名（Loki/值班可 `|= "[MODEL_CONFIG_ALERT]"` 检索，与 #1985 引擎离线熔断区分）
 MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
-_RETRYABLE = (TRANSIENT, EMPTY_OUTPUT, DISPATCH_UNREACHABLE)
+_RETRYABLE = (TRANSIENT, INFRA, EMPTY_OUTPUT, DISPATCH_UNREACHABLE)
 
 #: 失败摘要读取的 errors 记录码（fail_task / complete_task / direct_executor 共用
 #: 单一事实源）。终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
@@ -215,6 +216,24 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
     if _txt and _PERMANENT_CAUSE_RE.search(_txt):
         return {"error_class": TASK_FAILURE, "transient": False, "reason": _txt[:300],
                 "category": _category}
+    # Issue #6583：基础设施失败（sandbox_evict / SIGKILL / exit=-9 / OOM / 执行器不可达）
+    # 归入可重试的 infra 层，走退避重派 + 告警，不在首跳直接终态 failed。
+    # Issue #6009：配额与永久原因先于 infra 判定，带 infra 特征文本的配额/永久失败
+    # 不得被误重试；infra 判定只在两者都不命中后生效。
+    try:
+        from src.domains.runtime.pipeline.dispatch_closure import (
+            classify_dispatch_failure_layer, is_infra_failure)
+        _layer = classify_dispatch_failure_layer(
+            exit_code=exit_code, error_text=_txt, error_class="")
+        if is_infra_failure(_layer):
+            return {"error_class": INFRA, "transient": True,
+                    "reason": (f"基础设施失败（{_layer.get('detail') or 'infra'}）："
+                               f"{_txt[:240]}") if _txt else
+                              f"基础设施失败（{_layer.get('detail') or 'infra'}，"
+                              f"exit_code={exit_code}）",
+                    "category": _category}
+    except Exception as _le:
+        log.warning(f"transient_retry: infra classification failed: {_le}")
     if _txt and _TRANSIENT_RE.search(_txt):
         return {"error_class": TRANSIENT, "transient": True, "reason": _txt[:300],
                 "category": _category}
@@ -365,6 +384,7 @@ def _retry_budget_exhausted(attempts_before: int, planned_delay: int) -> bool:
 
 _CLASS_LABELS = {
     TRANSIENT: "上游瞬时抖动",
+    INFRA: "基础设施中断（沙箱驱逐/信号终止/执行器不可达）",
     EMPTY_OUTPUT: "exit 0 空输出（模型流静默中断）",
     DISPATCH_UNREACHABLE: "派发期引擎瞬时不可达",
     DISPATCH_PERMANENT: "派发期引擎配置性不可用",

@@ -3,7 +3,13 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from src.kernel.sha_snapshot import same_commit as _same_commit
+from src.kernel.sha_snapshot import (
+    ERROR_NO_BASE_SHA, ERROR_TARGET_BRANCH_UNRESOLVED,
+    SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD, SNAPSHOT_REF_FIELD,
+    SNAPSHOT_SOURCE_FIELD, SOURCE_API, SOURCE_BRANCH_TIP,
+    SOURCE_EXISTING_SNAPSHOT, SOURCE_UNRESOLVED,
+    resolved_snapshot_fields, same_commit as _same_commit, snapshot_fields,
+)
 
 CONTEXT_SHA_SOURCE = "a2a.context"
 DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
@@ -97,16 +103,84 @@ def reconcile_context_sha(context: str, delivery_sha: str) -> dict:
             "context_sha_original": original}
 
 
+def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
+                            pr_base_ref: str = "", target_branch: str = "",
+                            existing_base_sha: str = "",
+                            existing_base_ref: str = "",
+                            resolved_at: str = "",
+                            branch_resolver=None) -> dict:
+    """按确定性优先级解析目标 base sha（Issue #6609）。
+
+    优先级：PR ``base.sha`` → 目标分支 tip → 已有快照。命中返回
+    ``resolved_snapshot_fields``（已清除 unresolved/error）；全部失败返回显式错误码
+    （``target_branch_unresolved`` / ``target_branch_not_found`` / ``vcs_unreachable``
+    / ``repo_not_found``），**不回落到仓库默认分支**。
+
+    ``branch_resolver(repo_key, branch) -> {sha, ref, source, error}`` 可注入，
+    默认 ``repogit.resolve_branch_tip_sha``；纯逻辑便于测试。
+    """
+    stamp = str(resolved_at or "").strip() or datetime.now(timezone.utc).isoformat()
+    ref = str(target_branch or pr_base_ref or "").strip()
+    pr_sha = str(pr_base_sha or "").strip()
+    if pr_sha:
+        return resolved_snapshot_fields(
+            pr_sha, str(pr_base_ref or ref).strip(), SOURCE_API, stamp)
+    branch_error = ""
+    if ref:
+        _resolver = branch_resolver
+        if _resolver is None:
+            try:
+                from src.domains.runtime.engine.repogit import (
+                    resolve_branch_tip_sha as _resolver,
+                )
+            except Exception:  # noqa: BLE001 - 导入失败按不可达显式返回
+                _resolver = None
+                branch_error = "vcs_unreachable"
+        if _resolver is not None:
+            try:
+                tip = _resolver(repo_key, ref) or {}
+            except Exception as exc:  # noqa: BLE001 - 解析异常不抛给派发链
+                tip = {"sha": "", "error": "vcs_unreachable", "detail": str(exc)}
+            if str(tip.get("sha") or "").strip():
+                return resolved_snapshot_fields(
+                    tip["sha"], str(tip.get("ref") or ref).strip(),
+                    str(tip.get("source") or SOURCE_BRANCH_TIP), stamp)
+            branch_error = str(tip.get("error") or "target_branch_not_found")
+    else:
+        branch_error = ERROR_TARGET_BRANCH_UNRESOLVED
+    existing = str(existing_base_sha or "").strip()
+    if existing:
+        return resolved_snapshot_fields(
+            existing, str(existing_base_ref or ref).strip(),
+            SOURCE_EXISTING_SNAPSHOT, stamp)
+    out = snapshot_fields("", ref, source=SOURCE_UNRESOLVED, resolved_at=stamp)
+    out[SNAPSHOT_ERROR_FIELD] = branch_error or ERROR_NO_BASE_SHA
+    return out
+
+
 def build_sha_authority_payload(context: str, pr_number, repo_key: str,
                                 agent_name: str, *,
                                 context_generated_at: str = "",
                                 resolved_at: str = "",
                                 resolver=None,
-                                capture_base: bool = False) -> dict:
+                                capture_base: bool = False,
+                                target_branch: str = "",
+                                existing_base_sha: str = "",
+                                existing_base_ref: str = "",
+                                branch_resolver=None) -> dict:
     text = str(context or "")
     pr = str(pr_number or "").strip()
     if not pr:
-        return {}
+        # Issue #6609：建 PR 类派发卡片（pr_number=0）不再短路；按目标分支 tip /
+        # 已有快照解析 base，失败显式标错误码供 Agent 侧闭环。
+        if not capture_base:
+            return {}
+        resolved = resolve_target_base_sha(
+            repo_key, target_branch=target_branch,
+            existing_base_sha=existing_base_sha,
+            existing_base_ref=existing_base_ref,
+            resolved_at=resolved_at, branch_resolver=branch_resolver)
+        return {"context": text, **resolved}
     context_sha = extract_reference_sha(text)
     try:
         from src.domains.runtime.engine.repogit import is_inspector_agent
@@ -146,6 +220,30 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
         error = f"pr_query_failed: {exc}"
         base_sha, base_ref = "", ""
 
+    base_source = SOURCE_API
+    base_error = ""
+    if capture_base and not base_sha:
+        # Issue #6609：PR base.sha 缺失时按目标分支 tip 解析。仅显式 target_branch
+        # 或调用方注入 branch_resolver 时启用（避免普通 PR 派发多打一次网络）。
+        _fallback_branch = str(target_branch or "").strip()
+        if not _fallback_branch and base_ref and branch_resolver is not None:
+            _fallback_branch = base_ref
+        if _fallback_branch:
+            _resolved = resolve_target_base_sha(
+                repo_key, target_branch=_fallback_branch, resolved_at=resolved,
+                branch_resolver=branch_resolver)
+            _resolved_sha = str(_resolved.get(SNAPSHOT_FIELD) or "").strip()
+            if _resolved_sha:
+                base_sha = _resolved_sha
+                base_ref = str(_resolved.get(SNAPSHOT_REF_FIELD) or _fallback_branch)
+                base_source = str(_resolved.get(SNAPSHOT_SOURCE_FIELD)
+                                  or SOURCE_BRANCH_TIP)
+            else:
+                base_error = str(_resolved.get(SNAPSHOT_ERROR_FIELD)
+                                 or ERROR_NO_BASE_SHA)
+        else:
+            base_error = ERROR_NO_BASE_SHA
+
     reconciled = reconcile_context_sha(text, delivery_sha)
     new_context = reconciled["context"]
     final_context_sha = reconciled["context_sha"]
@@ -165,8 +263,12 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
     # Issue #5514：仅派发路径（capture_base=True）写目标 base 快照；默认 False
     # 严格保持存量返回结构不变（不额外产出 target_base_sha="" / source=unresolved）。
     if capture_base:
-        from src.kernel.sha_snapshot import snapshot_fields
-        fields.update(snapshot_fields(base_sha, base_ref, resolved_at=resolved))
+        if base_sha:
+            fields.update(resolved_snapshot_fields(
+                base_sha, base_ref, base_source, resolved_at=resolved))
+        else:
+            fields.update(snapshot_fields(base_sha, base_ref, resolved_at=resolved))
+            fields[SNAPSHOT_ERROR_FIELD] = base_error or ERROR_NO_BASE_SHA
     if delivery_ref:
         fields["delivery_ref"] = delivery_ref
     if original_sha:
@@ -188,7 +290,9 @@ def build_event_sha_echo(payload: dict) -> dict | None:
         return None
     keys = ("context_sha", "delivery_sha", "sha_authority_note",
             "context_sha_original", "delivery_sha_error",
-            "target_base_sha", "base_sha_mismatch")
+            "target_base_sha", "target_base_sha_error",
+            "target_base_sha_unresolved", "base_sha_mismatch",
+            "reviewed_head_sha")
     if not any(str(payload.get(k) or "").strip() for k in keys):
         return None
     delivery_sha = str(payload.get("delivery_sha") or "").strip()
@@ -206,12 +310,16 @@ def build_event_sha_echo(payload: dict) -> dict | None:
         "authoritative_sha": ("delivery_sha" if delivery_sha
                               else ("context_sha" if context_sha else "")),
         "authority_note": str(payload.get("sha_authority_note") or ""),
+        # Issue #6675：完成时回写的实际被审 head（含漂移切换后的最终 head）。
+        "reviewed_head_sha": str(payload.get("reviewed_head_sha")
+                                 or payload.get("_reviewed_head_sha") or ""),
         # Issue #5514：目标 base sha 快照与失配标记。
         "target_base_sha": str(payload.get("target_base_sha") or ""),
         "target_base_ref": str(payload.get("target_base_ref") or ""),
         "target_base_sha_source": str(payload.get("target_base_sha_source") or ""),
         "target_base_sha_at": str(payload.get("target_base_sha_at") or ""),
         "target_base_sha_error": str(payload.get("target_base_sha_error") or ""),
+        "target_base_sha_unresolved": bool(payload.get("target_base_sha_unresolved")),
         "base_sha_mismatch": bool(payload.get("base_sha_mismatch")),
         "base_sha_snapshot": str(payload.get("base_sha_snapshot") or ""),
         "base_sha_live": str(payload.get("base_sha_live") or ""),

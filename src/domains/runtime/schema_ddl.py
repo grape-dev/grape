@@ -371,7 +371,9 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     no_session_redispatch_count INTEGER DEFAULT 0,  -- Issue #3635：无会话自动重派专用计数（与通用 attempts 解耦）
     queue_throttle_streak INTEGER DEFAULT 0,  -- Issue #5400：连续容量预检 throttle 次数（≥3 进入停放退避）
     queue_parked_until  TEXT DEFAULT NULL,    -- Issue #5400：停放至（容量预检回池退避截止时刻；到期或槽位释放唤醒后清空）
-    queue_long_alerted_at TEXT DEFAULT NULL   -- Issue #5400：长排队（>900s）告警幂等键（每排队轮次最多 1 条）
+    queue_long_alerted_at TEXT DEFAULT NULL,  -- Issue #5400：长排队（>900s）告警幂等键（每排队轮次最多 1 条）
+    sandbox_local_seq INTEGER DEFAULT NULL,  -- Issue #6617：沙箱侧回写的非 live 原始序号（event_seq 不可解析时留审计）
+    seq_domain_mismatch TEXT DEFAULT ''      -- Issue #6617：event_seq 域校验拒绝原因（空=通过）
 )
 """
 
@@ -639,6 +641,7 @@ CREATE TABLE IF NOT EXISTS grape_t_channel_health (
     installation_id     VARCHAR(191) PRIMARY KEY,
     channel_type        VARCHAR(32) NOT NULL DEFAULT '',
     instance_id         VARCHAR(128) NOT NULL DEFAULT '',
+    owner_id            VARCHAR(36) NOT NULL DEFAULT '',
     paused              INTEGER NOT NULL DEFAULT 0,
     last_pause_at       DOUBLE NOT NULL DEFAULT 0,
     next_retry_at       DOUBLE NOT NULL DEFAULT 0,
@@ -646,6 +649,7 @@ CREATE TABLE IF NOT EXISTS grape_t_channel_health (
     consecutive_pauses  INTEGER NOT NULL DEFAULT 0,
     last_pause_reason   VARCHAR(200) NOT NULL DEFAULT '',
     last_resume_at      DOUBLE NOT NULL DEFAULT 0,
+    last_ok_at          DOUBLE NOT NULL DEFAULT 0,
     alert_state         VARCHAR(16) NOT NULL DEFAULT '',
     alerted_at          DOUBLE NOT NULL DEFAULT 0,
     alert_reason        VARCHAR(200) NOT NULL DEFAULT '',

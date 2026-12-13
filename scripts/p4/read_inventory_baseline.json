@@ -1,5 +1,5 @@
 {
-  "files_scanned": 1001,
+  "files_scanned": 995,
   "stats": {
     "total": 64,
     "bare": 64,
@@ -141,7 +141,7 @@
   "sites": [
     {
       "file": "src/api/a2a_dispatch.py",
-      "line": 921,
+      "line": 998,
       "func": "_read_event_status",
       "host": "api",
       "status": "bare",
@@ -154,7 +154,7 @@
     },
     {
       "file": "src/api/a2a_dispatch.py",
-      "line": 2009,
+      "line": 2086,
       "func": "_clarify_task_id_for_event",
       "host": "api",
       "status": "bare",

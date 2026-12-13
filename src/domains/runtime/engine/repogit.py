@@ -13,7 +13,10 @@ import base64, errno, glob, inspect, json, os, re, shutil, subprocess, sys, temp
 from datetime import datetime, timezone
 
 from src.kernel import config
-from src.kernel.baseline_naming import is_local_baseline_sentinel
+from src.kernel.baseline_naming import (
+    expected_baseline_source,
+    is_local_baseline_sentinel,
+)
 
 from src.kernel.config import log
 
@@ -150,7 +153,8 @@ class WorkspaceBaselineError(Exception):
     def __init__(self, issue_number, path, expected_baseline, actual_head,
                  ahead, behind, reason="diverged", requested_baseline="",
                  expected_baseline_tip="", expected_baseline_tip_at="",
-                 anchor: dict | None = None):
+                 anchor: dict | None = None,
+                 expected_baseline_source: str = ""):
         self.issue_number = issue_number
         self.path = path
         self.expected_baseline = expected_baseline
@@ -159,6 +163,8 @@ class WorkspaceBaselineError(Exception):
         self.behind = behind
         self.reason = reason
         self.requested_baseline = requested_baseline or ""
+        # 期望基线取自场景注入还是仓库默认分支；空串表示调用方未提供来源。
+        self.expected_baseline_source = expected_baseline_source or ""
         # Issue #5981：审查锚点漂移兜底信息（执行时 pulls head 与实际工作区 sha）。
         # 无该信息时保持原字段/文案不变（向后兼容既有基线错误语义）。
         self.anchor = dict(anchor or {})
@@ -174,6 +180,8 @@ class WorkspaceBaselineError(Exception):
                f"ahead={ahead_s} behind={behind_s} reason={reason}")
         if self.requested_baseline and self.requested_baseline != expected_baseline:
             msg += f" requested_baseline={self.requested_baseline}"
+        if self.expected_baseline_source:
+            msg += f" expected_baseline_source={self.expected_baseline_source}"
         if self.expected_baseline_tip:
             msg += f" expected_baseline_tip={self.expected_baseline_tip}"
         if self.expected_baseline_tip_at:
@@ -218,6 +226,8 @@ class WorkspaceBaselineError(Exception):
         }
         # Issue #5981：审查锚点漂移兜底字段——仅在带锚点信息时追加，且全部为扁平键，
         # 与 __str__ / parse_baseline_error_text() 严格同构（#4023 对象/字符串往返）。
+        if self.expected_baseline_source:
+            d["expected_baseline_source"] = self.expected_baseline_source
         if self.anchor:
             d.update({
                 "anchor_expected_sha": str(self.anchor.get("anchor_expected_sha") or ""),
@@ -259,6 +269,9 @@ class WorkspaceBaselineError(Exception):
         rb = d.get("requested_baseline") or ""
         if rb and rb != (d.get("expected_baseline") or ""):
             line += f" requested_baseline={rb}"
+        src = d.get("expected_baseline_source") or ""
+        if src:
+            line += f" expected_baseline_source={src}"
 # Issue #4410：顺序必须与 __init__ 的消息拼装一致（format_one_line == str(err)）
         tip = d.get("expected_baseline_tip") or ""
         if tip:
@@ -342,6 +355,7 @@ _GIT_TIMEOUT_SECONDS = _git_timeout_seconds()
 
 _BASELINE_ERROR_FIELDS = ("issue", "path", "expected_baseline", "actual_head",
                           "ahead", "behind", "reason", "requested_baseline",
+                          "expected_baseline_source",
                           "expected_baseline_tip", "expected_baseline_tip_at",
                           # Issue #5981：锚点漂移兜底字段（仅在带锚点信息时出现）。
                           "anchor_expected_sha", "anchor_actual_sha",
@@ -891,7 +905,8 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                             pr_head_ref: str = "", pr_head_sha: str = "",
                             pr_head_available=None, pr_head_head_check: str = "",
                             pr_head_hint: str = "",
-                            workspace_identity: dict | None = None) -> None:
+                            workspace_identity: dict | None = None,
+                            baseline_source: str = "") -> None:
     """写入/刷新归属标记（issue_number/agent/baseline/task_id/created_at）。
 
     Issue #5139：``branch_delivered`` 非 None 时落 ``branch_delivered`` 元数据；
@@ -921,6 +936,7 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
             "issue_number": str(issue_num),
             "agent": agent_type,
             "baseline": baseline or "",
+            "baseline_source": baseline_source or marker.get("baseline_source", ""),
             "task_id": task_id or marker.get("task_id", ""),
             "created_at": marker.get("created_at") or datetime.now(timezone.utc).isoformat(),
         })
@@ -1757,7 +1773,8 @@ def _rebuild_reused_worktree_after_checkout_conflict(
 
 
 def _resolve_base_branch(base: str, token: str = "", repo_key: str = "",
-                         env_work_branch: str = "") -> tuple:
+                         env_work_branch: str = "",
+                         issue_id: str = "", scene_id: str = "") -> tuple:
     """解析并**锁定**本次工作区基线：#2514 / #2449 的核心口径。
 
     返回 (resolved, requested, fallback_reason)：
@@ -1769,13 +1786,18 @@ def _resolve_base_branch(base: str, token: str = "", repo_key: str = "",
       不再回退未校验的 `main`；
     - fallback_reason 非空即说明发生过回退，闸门与错误文本据此可溯源。
 
+    ``issue_id`` / ``scene_id`` 仅在 env 未注入基线时用于回退读场景配置：前者按仓库
+    Issue 编号解析其绑定场景，后者用于跨流水线承接的显式目标场景，避免无上下文时
+    误读仓库默认场景基线。
+
     PR #1176 的 Critical（expected 被注入值直接覆盖、回退结果不参与判定）由此消除：
     调用方一律用 resolved 建树、写标记、做基线校验。
     """
     requested = (env_work_branch or "").strip()
     if not requested and repo_key:
         try:
-            requested = (_read_scene_work_branch(repo_key) or "").strip()
+            requested = (_read_scene_work_branch(
+                repo_key, issue_id, scene_id=scene_id) or "").strip()
         except Exception:
             requested = ""
     # Issue #5325：local-* 是设备级工作区哨兵，按「非基线」处理并回落真实基线。
@@ -1874,7 +1896,7 @@ def _baseline_tip_info(issue_dir, expected: str, token: str = "") -> tuple:
 def _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
                            ahead, behind, reason, strict_override,
                            requested: str = "", token: str = "",
-                           tip_info=None) -> None:
+                           tip_info=None, baseline_source: str = "") -> None:
     """STRICT=on → 抛 WorkspaceBaselineError 阻断；off → 降级 warning 继续复用（错误仍可见）。
 
     #4410：错误文本补 expected 基线 tip sha 与生成时间；阻断前记 `workspace.gate_blocked`
@@ -1884,11 +1906,13 @@ def _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
     err = WorkspaceBaselineError(issue_num, issue_dir, expected, head, ahead, behind,
                                  reason, requested_baseline=requested,
                                  expected_baseline_tip=tip_sha,
-                                 expected_baseline_tip_at=tip_at)
+                                 expected_baseline_tip_at=tip_at,
+                                 expected_baseline_source=baseline_source)
     if _workspace_strict(strict_override):
         _metric_bump("gate_blocked")
         log.error(f"workspace.gate_blocked issue={issue_num} agent={agent_type} "
                   f"reason={reason} path={issue_dir} expected_baseline={expected} "
+                  f"expected_baseline_source={baseline_source or '-'} "
                   f"expected_baseline_tip={tip_sha or '-'} "
                   f"expected_baseline_tip_at={tip_at or '-'} actual_head={head} "
                   f"ahead={ahead if ahead is not None else 'unknown'} "
@@ -2167,7 +2191,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                              skip_for_author_pr: bool = False,
                              baseline_refreshed: bool = False,
                              task_id: str = "",
-                             event_seq=None) -> None:
+                             event_seq=None,
+                             baseline_source: str = "") -> None:
     """#2514 闸门三：HEAD 与 origin/<expected> 的一致性显式校验（#4410 改「先自愈」）。
 
     `expected` 必须是 `_resolve_base_branch` 返回的 resolved 基线（已在远端核实）。
@@ -2188,6 +2213,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
         return
     if not expected:
         return
+    if not baseline_source:
+        baseline_source = expected_baseline_source(expected, requested)
     # Issue #5325：即使绕过 _resolve_base_branch 直接传 local-* 哨兵，也绝不做
     # ahead/behind 与 SHA 比对——只校验归属标记/设备一致性并留痕。
     if is_local_baseline_sentinel(expected):
@@ -2236,7 +2263,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
     if r is None or r.returncode != 0:
         _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
                                None, None, "head_unreachable", strict_override, requested,
-                               token=token, tip_info=tip_info)
+                               token=token, tip_info=tip_info,
+                               baseline_source=baseline_source)
         return
     try:
         counts = (r.stdout or "").split()
@@ -2244,7 +2272,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
     except Exception:
         _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
                                None, None, "count_parse_failed", strict_override, requested,
-                               token=token, tip_info=tip_info)
+                               token=token, tip_info=tip_info,
+                               baseline_source=baseline_source)
         return
     if ahead == 0 and behind == 0:
         return
@@ -2254,7 +2283,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
         if ff is None or ff.returncode != 0:
             _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
                                    ahead, behind, "ff_failed", strict_override, requested,
-                                   token=token, tip_info=tip_info)
+                                   token=token, tip_info=tip_info,
+                                   baseline_source=baseline_source)
             return
         log.info(f"workspace.baseline_fast_forward issue={issue_num} agent={agent_type} "
                  f"path={issue_dir} baseline={expected} head={head} behind={behind}")
@@ -2283,7 +2313,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                         f"(skip duplicate rebase)")
             _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
                                    ahead, behind, _reason, strict_override, requested,
-                                   token=token, tip_info=tip_info)
+                                   token=token, tip_info=tip_info,
+                                   baseline_source=baseline_source)
             return
         _align = align_diverged_worktree(issue_dir, issue_num, agent_type, expected,
                                          token=token, repo_key=repo_key, source="gate",
@@ -2310,7 +2341,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
             "no_branch") else "diverged"
         _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
                                ahead, behind, _reason, strict_override, requested,
-                               token=token, tip_info=tip_info)
+                               token=token, tip_info=tip_info,
+                               baseline_source=baseline_source)
 
 _lock_guard = threading.Lock()
 
@@ -3836,7 +3868,8 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
             # Issue #5056：与 ensure_issue_worktree 共用同一解析入口，双缺失显式失败。
             try:
                 _resolved, _req, _reason = _resolve_base_branch(
-                    base, token, repo_key, env_work_branch=work_branch)
+                    base, token, repo_key, env_work_branch=work_branch,
+                    issue_id=str(issue_num or ""))
             except WorkspaceBaselineUnavailableError as _bu:
                 _mark_baseline_unavailable(repo_key, issue_num=issue_num,
                                            agent_type=agent_type, err=_bu)
@@ -4946,6 +4979,61 @@ def resolve_delivery_baseline(repo_key: str, token: str = "",
         return {"ok": False, "baseline": baseline, "sha": "",
                 "reason": "baseline_sha_unavailable"}
     return {"ok": True, "baseline": baseline, "sha": sha, "reason": ""}
+
+
+def resolve_branch_tip_sha(repo_key: str, branch: str, token: str = "") -> dict:
+    """解析远端目标分支 tip sha（Issue #6609，复用于派发 base 快照）。
+
+    `pr_number=0` 的建 PR 类派发卡片没有 PR 可作为 base 来源，只能按目标分支 tip
+    解析。只读 ``git ls-remote``，返回 ``{sha, ref, source, error}``：
+    - 分支名为空 → ``target_branch_unresolved``；
+    - 平台卡缺失/URL 派生失败 → ``repo_not_found``；
+    - 网络/鉴权/进程失败 → ``vcs_unreachable``；
+    - 远端无该分支 → ``target_branch_not_found``。
+    失败不抛异常、不回落仓库默认分支，由调用方显式落错误码。
+    """
+    from src.kernel.sha_snapshot import (
+        ERROR_REPO_NOT_FOUND, ERROR_TARGET_BRANCH_NOT_FOUND,
+        ERROR_TARGET_BRANCH_UNRESOLVED, ERROR_VCS_UNREACHABLE, SOURCE_BRANCH_TIP,
+    )
+
+    ref = str(branch or "").strip()
+    out = {"sha": "", "ref": ref, "source": SOURCE_BRANCH_TIP, "error": ""}
+    if not ref:
+        out["error"] = ERROR_TARGET_BRANCH_UNRESOLVED
+        return out
+    try:
+        url = clone_url_for(repo_key)
+    except Exception as _e:  # noqa: BLE001 - 平台卡缺失按仓库不可解析返回
+        log.warning(f"repogit: branch tip url derive failed repo={repo_key} "
+                    f"branch={ref}: {_e}")
+        out["error"] = ERROR_REPO_NOT_FOUND
+        return out
+    tok = token or _branch_lookup_token(repo_key)
+    try:
+        r = _run_git(["ls-remote", url, f"refs/heads/{ref}"], token=tok,
+                     timeout=30, repo_key=repo_key)
+    except Exception as _e:  # noqa: BLE001 - 调用失败归为不可达，不抛给派发链
+        log.warning(f"repogit: branch tip ls-remote failed repo={repo_key} "
+                    f"branch={ref}: {_e}")
+        out["error"] = ERROR_VCS_UNREACHABLE
+        return out
+    if r is None or r.returncode != 0:
+        log.warning(f"repogit: branch tip ls-remote failed repo={repo_key} "
+                    f"branch={ref} rc={getattr(r, 'returncode', None)}")
+        out["error"] = ERROR_VCS_UNREACHABLE
+        return out
+    target_ref = f"refs/heads/{ref}"
+    for line in (r.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == target_ref:
+            sha = str(parts[0] or "").strip()
+            if sha:
+                out["sha"] = sha
+                out["error"] = ""
+                return out
+    out["error"] = ERROR_TARGET_BRANCH_NOT_FOUND
+    return out
 
 
 def _remote_head_names(repo_key: str, token: str = "", run_git=None,
@@ -9928,11 +10016,19 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
     else:
         try:
             base_branch, requested_branch, _fb_reason = _resolve_base_branch(
-                base, token, repo_key, env_work_branch=work_branch)
+                base, token, repo_key, env_work_branch=work_branch,
+                issue_id=str(issue_num or ""))
         except WorkspaceBaselineUnavailableError as _bu:
             _mark_baseline_unavailable(repo_key, issue_num=issue_num,
                                        agent_type=agent_type, err=_bu)
             return None
+    _baseline_source = expected_baseline_source(
+        base_branch, requested_branch, _fb_reason)
+    log.info(f"workspace.baseline_resolved issue={issue_num} agent={agent_type} "
+             f"expected_baseline={base_branch or '-'} "
+             f"expected_baseline_source={_baseline_source} "
+             f"requested_baseline={requested_branch or '-'} "
+             f"fallback_reason={_fb_reason or '-'}")
     _branch_delivered_hint = ""
     if _baseline_checkout:
         # 远端交付分支缺失：改检出基线分支，绝不创建同名本地占位分支（Issue #5139）。
@@ -10747,6 +10843,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     issue_dir, base_branch=base_branch, token=token, submodule=_ws_sub)
                 _write_workspace_marker(issue_dir, issue_num, agent_type,
                                         baseline=base_branch, task_id=task_id,
+                                        baseline_source=_baseline_source,
                                         branch_delivered=_branch_delivered,
                                         branch_delivered_hint=_branch_delivered_hint,
                                         branch_delivered_aligned=_branch_delivered_aligned,
@@ -10772,6 +10869,7 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                          pre_align_failed=_align_failed,
                                          skip_for_author_pr=_author_pr,
                                          baseline_refreshed=_bs_refreshed,
+                                         baseline_source=_baseline_source,
                                          task_id=task_id, event_seq=event_seq)
             # Issue #5221：工位准备阶段校验场景绑定仓库 vs origin；不一致输出显式
             # 信号（report-only，不阻断），避免同名分支被静默解析到被审仓。

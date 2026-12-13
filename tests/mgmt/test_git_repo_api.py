@@ -83,6 +83,11 @@ def gitcode_calls(monkeypatch):
         # Issue #3608：PR 评论 create 真实性契约——mock 上游 2xx 必须带数字 note_id
         if method == "POST" and "/comments" in url:
             return {"id": 20261126, "note_id": 20261126, "body": (body or {}).get("body", "")}
+        # Issue #6584：create 后的按 id 单条回读（同通道）
+        _cm = re.search(r"/comments/([^/?]+)$", url)
+        if method == "GET" and _cm:
+            _cid = _cm.group(1)
+            return {"id": int(_cid) if _cid.isdigit() else _cid, "body": ""}
         # Issue #4092：评论 list 分页形状契约——GET /comments 上游必须是数组
         if method == "GET" and "/comments" in url:
             return []
@@ -121,6 +126,10 @@ def github_calls(monkeypatch):
         # Issue #3608：PR 评论 create 真实性契约——mock 上游 2xx 必须带数字 note_id
         if method == "POST" and "/comments" in url:
             return {"id": 20261127, "note_id": 20261127, "body": (body or {}).get("body", "")}
+        _cm = re.search(r"/comments/([^/?]+)$", url)
+        if method == "GET" and _cm:
+            _cid = _cm.group(1)
+            return {"id": int(_cid) if _cid.isdigit() else _cid, "body": ""}
         return {"ok": True, "echo": {"method": method, "url": url, "body": body}}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _fake_gh_req)
@@ -310,7 +319,7 @@ def test_create_pull_comment_github_uses_issue_comments_endpoint(_client, github
     r = _client.post(f"/api/git-repo/{OWNER}/{REPO}/pulls/9/comments",
                      json={"body": "LGTM"})
     assert r.status_code == 200
-    last = github_calls[-1]
+    last = [c for c in github_calls if c["method"] == "POST"][-1]
     assert last["method"] == "POST"
     assert last["url"].split("?")[0].endswith(f"/repos/{OWNER}/{REPO}/issues/9/comments")
     assert "/pulls/9/comments" not in last["url"]
@@ -322,7 +331,7 @@ def test_create_pull_comment_gitcode_keeps_pulls_endpoint(gitcode_calls, _client
     base = f"/api/git-repo/{OWNER}/{REPO}"
     r = client.post(f"{base}/pulls/9/comments", json={"body": "LGTM"})
     assert r.status_code == 200
-    last = gitcode_calls[-1]
+    last = [c for c in gitcode_calls if c["method"] == "POST"][-1]
     assert last["method"] == "POST"
     assert last["url"].split("?")[0].endswith("/pulls/9/comments")
     assert last["body"]["body"].endswith("\n<!-- grape-auto-comment -->")

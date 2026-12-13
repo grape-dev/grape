@@ -152,6 +152,8 @@
     "scene_knowledge_ref": "mgmt",
     "scene_likes": "mgmt",
     "scene_market": "mgmt",
+    "grape_t_scene_practice": "mgmt",
+    "grape_t_scene_wish": "mgmt",
     "scene_skill_ref": "mgmt",
     "session_api_tokens": "mgmt",
     "signup_whitelist": "mgmt",

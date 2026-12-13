@@ -74,26 +74,33 @@
               {{ tt('sort_hot') }}
             </button>
           </div>
-          <div class="sm__catfilters">
-            <select class="sm__pgsize" :value="activeL1" @change="onL1Change($event.target.value)">
-              <option value="0">{{ tt('filter_all_l1') }}</option>
-              <option v-for="c in catTree" :key="'l1-' + c.id" :value="c.id">
-                {{ c.icon ? c.icon + ' ' : '' }}{{ c.name }}
-              </option>
-            </select>
-            <select class="sm__pgsize" :value="activeL2" @change="onL2Change($event.target.value)">
-              <option value="0">{{ tt('filter_all_l2') }}</option>
-              <option v-for="c in l2Options" :key="'l2-' + c.id" :value="c.id">
-                {{ c.icon ? c.icon + ' ' : '' }}{{ c.name }}
-              </option>
-            </select>
-          </div>
-          <div class="stabs">
+          <div class="sm__axis">
+            <span class="sm__axis-lbl">{{ tt('axis_l1') }}</span>
             <a
-              v-for="c in catList"
-              :key="c.id"
-              :class="{ ac: c.id === activeCat }"
-              @click="setCat(c.id)"
+              :class="['sm__pill', { ac: !activeL1 }]"
+              @click="setL1(0)"
+              >{{ tt('all_categories') }}</a
+            >
+            <a
+              v-for="c in catTree"
+              :key="'l1-' + c.id"
+              :class="['sm__pill', { ac: String(activeL1) === String(c.id) }]"
+              @click="setL1(c.id)"
+              >{{ c.icon ? c.icon + ' ' : '' }}{{ c.name }}</a
+            >
+          </div>
+          <div v-if="activeL1 && l2Options.length" class="sm__axis">
+            <span class="sm__axis-lbl">{{ tt('axis_l2') }}</span>
+            <a
+              :class="['sm__pill', { ac: !activeL2 }]"
+              @click="setL2(0)"
+              >{{ tt('all_categories') }}</a
+            >
+            <a
+              v-for="c in l2Options"
+              :key="'l2-' + c.id"
+              :class="['sm__pill', { ac: String(activeL2) === String(c.id) }]"
+              @click="setL2(c.id)"
               >{{ c.icon ? c.icon + ' ' : '' }}{{ c.name }}</a
             >
           </div>
@@ -133,6 +140,14 @@
               </select>
             </div>
           </div>
+        </div>
+        <div v-if="activeScope === 'official'" class="sm__cta">
+          <span class="sm__cta-ic">✦</span>
+          <div class="sm__cta-body">
+            <div class="sm__cta-title">{{ tt('wish_cta_title') }}</div>
+            <div class="sm__cta-desc">{{ tt('wish_cta_desc') }}</div>
+          </div>
+          <AGButton size="sm" @click="openWish">✎ {{ tt('wish_cta_btn') }}</AGButton>
         </div>
       </div>
     </template>
@@ -181,16 +196,23 @@
                 >
                 <span v-if="detail.version" class="tg tg-d sm__tg9">v{{ detail.version }}</span>
               </div>
-              <div class="sm__ddesc">
-                {{ detail.market_description || detail.description || '' }}
+              <div class="sm__ddesc" :title="detail.market_description || detail.description || ''">
+                {{ bannerSummary }}
               </div>
             </div>
           </div>
           <div class="sm__dfoot">
             <template v-if="isOfficial">
-              <span class="sm__dlike" @click="onLike(detail)">
-                {{ detail.liked_by_me ? '❤️' : '🤍' }} {{ detail.like_count || 0 }}
-              </span>
+              <span
+                :class="['sm__vote', { ac: reaction.mine === 1 }]"
+                @click="onReaction(detail, 1)"
+                >👍 {{ detail.like_count || 0 }}</span
+              >
+              <span
+                :class="['sm__vote', { ac: reaction.mine === -1 }]"
+                @click="onReaction(detail, -1)"
+                >👎 {{ detail.dislike_count || 0 }}</span
+              >
               <span class="sm__drepos">{{ detail.repo_count || 0 }} {{ tt('repos_in_use') }}</span>
             </template>
             <div class="sm__dactions">
@@ -207,6 +229,39 @@
             </div>
           </div>
         </div>
+
+        <!-- 详情页签 -->
+        <div class="sm__tabs">
+          <a :class="['sm__tab', { ac: detailTab === 'ov' }]" @click="setDetailTab('ov')">{{
+            tt('tab_overview')
+          }}</a>
+          <a :class="['sm__tab', { ac: detailTab === 'suite' }]" @click="setDetailTab('suite')"
+            >{{ tt('tab_suite') }}
+            <span v-if="detailSkills.length" class="sm__tab-badge">{{ detailSkills.length }}</span></a
+          >
+          <a :class="['sm__tab', { ac: detailTab === 'prac' }]" @click="setDetailTab('prac')"
+            >{{ tt('tab_practice') }}
+            <span v-if="detail.practice_count" class="sm__tab-badge">{{
+              detail.practice_count
+            }}</span></a
+          >
+        </div>
+
+        <template v-if="detailTab === 'ov'">
+          <!-- 场景介绍 -->
+          <template v-if="introSlots.length">
+            <div class="cd-h sm__sech">
+              <h2>{{ tt('scene_intro') }}</h2>
+            </div>
+            <div class="sm__flow-wrap">
+              <div class="sm__intro-block">
+                <div v-for="slot in introSlots" :key="slot.key" class="sm__intro-sec">
+                  <div class="sm__intro-h">{{ slot.title }}</div>
+                  <div class="sm__intro-text">{{ slot.text }}</div>
+                </div>
+              </div>
+            </div>
+          </template>
 
         <!-- 执行流程 -->
         <template v-if="detailSkills.length">
@@ -253,13 +308,19 @@
           </div>
         </template>
 
+        </template>
+
         <!-- 技能套件 -->
-        <template v-if="detailSkills.length">
+        <template v-else-if="detailTab === 'suite'">
           <div class="cd-h sm__sech2">
-            <h2>{{ tt('skill_suite') }}</h2>
+            <h2>{{ tt('tab_suite') }}</h2>
+            <span class="sm__suite-hint">{{ tt('suite_hint') }}</span>
           </div>
           <div class="sm__flow-wrap">
-            <div class="sm__suite-grid">
+            <div v-if="!detailSkills.length" class="sm__prac-empty">
+              {{ tt('suite_empty') }}
+            </div>
+            <div v-else class="sm__suite-grid">
               <div
                 v-for="(sk, i) in detailSkills"
                 :key="'s' + i"
@@ -287,61 +348,33 @@
           </div>
         </template>
 
-        <!-- 场景参数 -->
-        <template v-if="presetFields.length">
+        <!-- 场景实践 -->
+        <template v-else>
           <div class="cd-h sm__sech2">
-            <h2>{{ tt('scene_params') }}</h2>
-            <span class="sm__param-hint">{{ tt('scene_params_hint') }}</span>
+            <h2>{{ tt('tab_practice') }}</h2>
+            <span class="sm__prac-hint">{{ tt('practice_hint') }}</span>
+            <AGButton size="sm" @click="openShare">＋ {{ tt('share_my_practice') }}</AGButton>
           </div>
           <div class="sm__flow-wrap">
-            <div class="sm__param-list">
-              <div v-for="p in presetFields" :key="p.name" class="sm__param-row">
-                <div class="sm__param-info">
-                  <div class="sm__param-name-row">
-                    <code class="sm__param-name">{{ p.name }}</code>
-                    <span v-if="p.is_secret" class="sm__pill sm__pill--sec"
-                      >🔒 {{ td('secret') }}</span
-                    >
-                    <span class="sm__pill">{{ scopeText(p) }}</span>
-                    <span v-if="p.default_value" class="sm__param-dv"
-                      >{{ td('default') }}: {{ p.default_value }}</span
-                    >
-                  </div>
-                  <div v-if="p.description" class="sm__param-desc">{{ p.description }}</div>
-                </div>
-              </div>
+            <div v-if="practiceLoading" class="loading">{{ tc('loading') }}</div>
+            <div v-else-if="!practices.length" class="sm__prac-empty">
+              {{ tt('practice_empty') }}
             </div>
-          </div>
-        </template>
-
-        <!-- 样例项目模板 -->
-        <template v-if="detail.recommended_template && isOfficial">
-          <div class="cd-h sm__sech2">
-            <h2>{{ tt('sample_template') }}</h2>
-          </div>
-          <div
-            :class="['sm__flow-wrap', { 'sm__tpl--remote': tplIsRemote }]"
-            @click="tplIsRemote && openTpl()"
-          >
-            <div class="sm__tpl-row">
-              <span class="sm__tpl-ic">{{ tpl.icon || '📦' }}</span>
-              <div class="sm__tpl-info">
-                <div class="sm__tpl-name-row">
-                  <span class="sm__tpl-name">{{
-                    tpl.name || detail.recommended_template_name || detail.recommended_template
-                  }}</span>
-                  <span v-if="tplIsRemote" class="sm__pill sm__pill--ok">{{
-                    tt('gitcode_remote')
-                  }}</span>
-                  <span v-else class="sm__pill">{{ tt('local_template') }}</span>
-                  <span v-if="tpl.language" class="sm__pill sm__pill--lang">{{
-                    tpl.language
-                  }}</span>
-                  <span v-if="tpl.stars" class="sm__tpl-stars">⭐ {{ tpl.stars }}</span>
+            <div v-else class="sm__stories">
+              <div v-for="p in practices" :key="p.id" class="sm__story">
+                <div class="sm__story-title">{{ p.title }}</div>
+                <div class="sm__story-meta">@{{ p.author }} · {{ p.created_at }}</div>
+                <div class="sm__story-sec">
+                  <b>{{ tt('slot_describe') }}</b><span>{{ p.description || '—' }}</span>
                 </div>
-                <div class="sm__tpl-desc">{{ tpl.description || tt('template_desc') }}</div>
+                <div class="sm__story-sec">
+                  <b>{{ tt('slot_how') }}</b><span>{{ p.how || '—' }}</span>
+                </div>
+                <div class="sm__story-sec">
+                  <b>{{ tt('slot_result') }}</b><span>{{ p.result || '—' }}</span>
+                </div>
+                <div class="sm__story-useful">👍 {{ p.useful || 0 }} {{ tt('useful') }}</div>
               </div>
-              <span v-if="tplIsRemote" class="sm__tpl-view">{{ tt('view_project') }} ↗</span>
             </div>
           </div>
         </template>
@@ -514,6 +547,74 @@
       </template>
     </AGModal>
 
+    <!-- ═══ 分享我的实践 ═══ -->
+    <AGModal
+      :open="shareCtx.open"
+      :title="tt('share_my_practice')"
+      @close="shareCtx.open = false"
+    >
+      <div class="sm__form">
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('share_title') }} *</label>
+          <input v-model="shareCtx.title" class="sm__scenename" maxlength="60" />
+        </div>
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('slot_describe') }}</label>
+          <textarea v-model="shareCtx.description" class="sm__ta" maxlength="2000"></textarea>
+        </div>
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('slot_how') }} *</label>
+          <textarea v-model="shareCtx.how" class="sm__ta" maxlength="2000"></textarea>
+        </div>
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('slot_result') }}</label>
+          <textarea v-model="shareCtx.result" class="sm__ta" maxlength="2000"></textarea>
+        </div>
+      </div>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="shareCtx.open = false">{{
+          td2('common.cancel')
+        }}</AGButton>
+        <AGButton size="sm" :disabled="shareCtx.busy" @click="submitShare">{{
+          tt('share_submit')
+        }}</AGButton>
+      </template>
+    </AGModal>
+
+    <!-- ═══ 想要更多通用场景：留言弹窗 ═══ -->
+    <AGModal
+      :open="wishCtx.open"
+      :title="tt('wish_cta_title')"
+      @close="wishCtx.open = false"
+    >
+      <div class="sm__form">
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('wish_scene_name') }} *</label>
+          <input v-model="wishCtx.scene_name" class="sm__scenename" maxlength="60" />
+        </div>
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('wish_problem') }} *</label>
+          <textarea v-model="wishCtx.problem" class="sm__ta" maxlength="2000"></textarea>
+        </div>
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('wish_expected_flow') }}</label>
+          <textarea v-model="wishCtx.expected_flow" class="sm__ta" maxlength="2000"></textarea>
+        </div>
+        <div class="sm__fld">
+          <label class="sm__lbl">{{ tt('wish_contact') }}</label>
+          <input v-model="wishCtx.contact" class="sm__scenename" maxlength="120" />
+        </div>
+      </div>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="wishCtx.open = false">{{
+          td2('common.cancel')
+        }}</AGButton>
+        <AGButton size="sm" :disabled="wishCtx.busy" @click="submitWish">{{
+          tt('wish_submit')
+        }}</AGButton>
+      </template>
+    </AGModal>
+
     <!-- ═══ 应用后凭据/缺件引导（Issue #5515）═══ -->
     <SceneApplyGuideDialog
       :open="applyGuide.open"
@@ -535,6 +636,7 @@ import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
 import { buildGuide } from './scene-apply-guide'
 import { pluginsEnabled } from '@/lib/features'
 import { nextSceneName as pickSceneName } from '@/lib/scene-name'
+import { plainTextSummary } from '../lib/plainTextSummary.js'
 
 const G = globalThis
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
@@ -557,8 +659,6 @@ const keyDefaults = {
   scene_scope_repo: '仓库场景',
   featured_scenes: '精选场景',
   all_scenes: '全部场景',
-  filter_all_l1: '全部一级分类',
-  filter_all_l2: '全部二级分类',
   search_placeholder: '搜索场景名称或描述',
   query: '查询',
   sort_latest: '最新',
@@ -574,17 +674,8 @@ const keyDefaults = {
   error_param_missing: '场景参数缺失，已返回场景列表',
   error_scene_not_found: '场景不存在',
   execution_flow: '执行流程',
-  skill_suite: '技能套件',
-  scene_params: '场景参数',
-  scene_params_hint: '应用场景时需配置，Agent 将通过环境变量读取',
-  sample_template: '样例项目模板',
-  template_desc: '点击体验可基于此模板创建项目',
-  gitcode_remote: 'GitCode 远程',
-  local_template: '本地模板',
-  view_project: '查看项目',
   featured_tag: '精选',
   repos_in_use: '仓库在用',
-  skills_suffix: '技能',
   apply_confirm_title: '确认覆盖应用',
   apply_confirm_desc: '当前仓库已应用过此场景',
   apply_confirm_warning: '再次应用将覆盖更新已有的场景配置。',
@@ -701,7 +792,6 @@ const l2Options = computed(function () {
 const featured = ref([])
 const scenes = ref([])
 const total = ref(0)
-const activeCat = ref(0)
 const qDraft = ref('')
 const q = ref('')
 const sort = ref('latest')
@@ -711,7 +801,6 @@ const listLoading = ref(false)
 // Issue #6092 C：场景市场增加「仓库场景」作用域，让已应用（scope=repo）场景及其
 // health.all_offline 徽标真正进入列表；官方模板无引擎绑定，仍按 official 读取。
 const activeScope = ref('official')
-const catList = computed(() => [{ id: 0, name: tt('all_categories') }].concat(cats.value))
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
 function loadList() {
@@ -736,7 +825,6 @@ function loadList() {
     scope
   if (scope === 'repo') qs += '&repo=' + encodeURIComponent(repo)
   if (q.value) qs += '&q=' + encodeURIComponent(q.value)
-  if (activeCat.value) qs += '&category_id=' + activeCat.value
   if (activeL1.value) qs += '&cat_l1_id=' + activeL1.value
   if (activeL2.value) qs += '&cat_l2_id=' + activeL2.value
   G.API.get('/scenes/market' + qs)
@@ -800,7 +888,6 @@ function setMarketScope(scope) {
   page.value = 1
   activeL1.value = 0
   activeL2.value = 0
-  activeCat.value = 0
   featured.value = []
   G.window._currentView = 'scene-market:' + scope
   if (scope === 'repo' && !currentRepoFullName()) {
@@ -823,19 +910,14 @@ function setSort(s) {
   page.value = 1
   loadList()
 }
-function setCat(c) {
-  activeCat.value = c
-  page.value = 1
-  loadList()
-}
-function onL1Change(v) {
-  activeL1.value = parseInt(v, 10) || 0
+function setL1(id) {
+  activeL1.value = parseInt(id, 10) || 0
   activeL2.value = 0
   page.value = 1
   loadList()
 }
-function onL2Change(v) {
-  activeL2.value = parseInt(v, 10) || 0
+function setL2(id) {
+  activeL2.value = parseInt(id, 10) || 0
   page.value = 1
   loadList()
 }
@@ -875,38 +957,154 @@ const isOfficial = computed(
   () => (detail.value && detail.value.scope) === 'official' || !detail.value
 )
 const detailSkills = computed(() => (detail.value && detail.value.skills) || [])
-const tpl = computed(() => (detail.value && detail.value.template) || {})
-const tplIsRemote = computed(() => tpl.value.source === 'git' && tpl.value.source_repo)
-const presetFields = computed(function () {
-  var raw = detail.value && detail.value.preset_custom_fields
-  if (!raw) return []
-  if (typeof raw === 'string') {
-    try {
-      return JSON.parse(raw || '[]') || []
-    } catch (e) {
-      return []
-    }
+
+// ── Issue #6577：详情页签 / 场景介绍 / 赞踩 / 实践 / 留言 ──
+const detailTab = ref('ov')
+const INTRO_SLOTS = [
+  ['scope', 'slot_scope'],
+  ['steps', 'slot_steps'],
+  ['review', 'slot_review'],
+  ['depends', 'slot_depends'],
+  ['products', 'slot_products'],
+]
+const introSlots = computed(function () {
+  var intro = (detail.value && detail.value.intro) || {}
+  var out = []
+  for (var i = 0; i < INTRO_SLOTS.length; i++) {
+    var key = INTRO_SLOTS[i][0]
+    var text = intro[key]
+    if (text) out.push({ key: key, title: tt(INTRO_SLOTS[i][1]), text: text })
   }
-  return Array.isArray(raw) ? raw : []
+  return out
 })
-const SCOPE_LABELS = {
-  vod: 'VOD',
-  issue: 'Issue',
-  coding: 'Coding',
-  qa: 'QA',
-  sre: 'SRE',
-  all: '全部',
+const bannerSummary = computed(function () {
+  var raw = (detail.value && (detail.value.market_description || detail.value.description)) || ''
+  return plainTextSummary(raw, 90)
+})
+const reaction = computed(function () {
+  return (detail.value && detail.value.reaction) || { mine: 0, up: 0, down: 0 }
+})
+const practices = ref([])
+const practiceLoading = ref(false)
+const practiceLoaded = ref(false)
+const shareCtx = reactive({
+  open: false,
+  busy: false,
+  title: '',
+  description: '',
+  how: '',
+  result: '',
+})
+const wishCtx = reactive({
+  open: false,
+  busy: false,
+  scene_name: '',
+  problem: '',
+  expected_flow: '',
+  contact: '',
+})
+
+function setDetailTab(tab) {
+  detailTab.value = tab
+  if (tab === 'prac' && !practiceLoaded.value) loadPractices(detailId.value)
 }
-function scopeText(p) {
-  var sc = Array.isArray(p.scope) ? p.scope : [p.scope || 'all']
-  return sc
-    .map(function (x) {
-      return SCOPE_LABELS[x] || x
+function loadPractices(id) {
+  if (!id) return
+  practiceLoading.value = true
+  G.API.get('/scenes/market/' + id + '/practices?page=1&page_size=20')
+    .then(function (d) {
+      if (String(detailId.value) !== String(id)) return
+      practices.value = d.practices || []
+      practiceLoading.value = false
+      practiceLoaded.value = true
     })
-    .join(' / ')
+    .catch(function () {
+      if (String(detailId.value) !== String(id)) return
+      practices.value = []
+      practiceLoading.value = false
+      practiceLoaded.value = true
+    })
 }
-function openTpl() {
-  if (tplIsRemote.value) G.window.open('https://gitcode.com/' + tpl.value.source_repo, '_blank')
+function onReaction(s, value) {
+  G.API.post('/scenes/market/' + s.id + '/reaction', { value: value })
+    .then(function (r) {
+      s.reaction = r
+      s.like_count = r.up || 0
+      s.dislike_count = r.down || 0
+    })
+    .catch(function () {
+      G.app.showToast(tf('toast.like_failed', '操作失败'))
+    })
+}
+function openShare() {
+  shareCtx.title = ''
+  shareCtx.description = ''
+  shareCtx.how = ''
+  shareCtx.result = ''
+  shareCtx.open = true
+}
+function submitShare() {
+  if (!detailId.value || shareCtx.busy) return
+  var title = (shareCtx.title || '').trim()
+  var how = (shareCtx.how || '').trim()
+  if (!title) {
+    G.app.showToast(tt('share_title_required'))
+    return
+  }
+  if (!how) {
+    G.app.showToast(tt('share_how_required'))
+    return
+  }
+  shareCtx.busy = true
+  G.API.post('/scenes/market/' + detailId.value + '/practices', {
+    title: title,
+    description: (shareCtx.description || '').trim(),
+    how: how,
+    result: (shareCtx.result || '').trim(),
+  })
+    .then(function (r) {
+      shareCtx.busy = false
+      shareCtx.open = false
+      if (r && r.practice) practices.value.unshift(r.practice)
+      if (detail.value) detail.value.practice_count = (detail.value.practice_count || 0) + 1
+      G.app.showToast(tt('share_submitted'))
+    })
+    .catch(function () {
+      shareCtx.busy = false
+      G.app.showToast(tt('share_failed'))
+    })
+}
+function openWish() {
+  wishCtx.scene_name = ''
+  wishCtx.problem = ''
+  wishCtx.expected_flow = ''
+  wishCtx.contact = ''
+  wishCtx.open = true
+}
+function submitWish() {
+  if (wishCtx.busy) return
+  var sceneName = (wishCtx.scene_name || '').trim()
+  var problem = (wishCtx.problem || '').trim()
+  if (!sceneName || !problem) {
+    G.app.showToast(tt('wish_required'))
+    return
+  }
+  wishCtx.busy = true
+  G.API.post('/scenes/market/wishes', {
+    scene_name: sceneName,
+    problem: problem,
+    expected_flow: (wishCtx.expected_flow || '').trim(),
+    contact: (wishCtx.contact || '').trim(),
+  })
+    .then(function () {
+      wishCtx.busy = false
+      wishCtx.open = false
+      G.app.showToast(tt('wish_submitted'))
+    })
+    .catch(function () {
+      wishCtx.busy = false
+      G.app.showToast(tt('wish_failed'))
+    })
 }
 
 function openDetail(id) {
@@ -917,6 +1115,9 @@ function openDetail(id) {
   detailLoading.value = true
   detailError.value = ''
   detailErrorStatus.value = 0
+  detailTab.value = 'ov'
+  practices.value = []
+  practiceLoaded.value = false
   loadDetailData(detailId.value)
 }
 // Issue #5002：卡片点击先校验场景对象，对齐 SkillsView.openScene 的 !s || !s.id 守卫。
@@ -926,6 +1127,9 @@ function onCardOpen(s) {
 }
 function loadDetailData(id) {
   detail.value = null
+  detailTab.value = 'ov'
+  practices.value = []
+  practiceLoaded.value = false
   G.API.get('/scenes/market/' + id)
     .then(function (d) {
       if (G.window._currentView !== 'scene-detail') return
@@ -959,12 +1163,15 @@ function backToMarket() {
 // renderSceneDetail 全局契约由入口 entries/scene-market.js 持有（fresh mount + initialDetailId），
 // 组件内不再覆盖——旧实例闭包在 unmount 后不会更新 DOM
 
-// ── 点赞 ──
+// ── 点赞（与详情共用三态 reaction，保持一人一票/互斥）──
 function onLike(s) {
-  G.API.post('/scenes/market/' + s.id + '/like', {})
+  var value = s.liked_by_me ? 0 : 1
+  G.API.post('/scenes/market/' + s.id + '/reaction', { value: value })
     .then(function (r) {
-      s.liked_by_me = !!r.liked
-      s.like_count = r.like_count || 0
+      s.reaction = r
+      s.liked_by_me = r.mine === 1
+      s.like_count = r.up || 0
+      s.dislike_count = r.down || 0
     })
     .catch(function () {
       G.app.showToast(tf('toast.like_failed', '操作失败'))
@@ -2237,5 +2444,198 @@ onMounted(function () {
   display: flex;
   gap: 8px;
   margin-top: 10px;
+}
+/* ── Issue #6577：二轴分类 / 页签 / 赞踩 / 介绍 / 实践 / 留言 ── */
+.sm__axis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px 0;
+}
+.sm__axis-lbl {
+  font-size: 11px;
+  color: var(--t3);
+  margin-right: 4px;
+}
+.sm__pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline, #e5e7eb);
+  background: var(--c, #fff);
+  color: var(--t2);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.sm__pill.ac {
+  background: color-mix(in srgb, var(--a) 12%, transparent);
+  border-color: color-mix(in srgb, var(--a) 45%, transparent);
+  color: var(--a);
+}
+.sm__tabs {
+  display: flex;
+  gap: 4px;
+  margin: 16px 0 12px;
+  border-bottom: 1px solid var(--hairline, #e5e7eb);
+}
+.sm__tab {
+  position: relative;
+  padding: 8px 14px;
+  font-size: 12px;
+  color: var(--t2);
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+.sm__tab.ac {
+  color: var(--a);
+  border-bottom-color: var(--a);
+  font-weight: 600;
+}
+.sm__tab-badge {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--a) 14%, transparent);
+  color: var(--a);
+  font-size: 10px;
+}
+.sm__vote {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  color: var(--t2);
+  font-size: 11px;
+  cursor: pointer;
+}
+.sm__vote:hover,
+.sm__vote.ac {
+  background: color-mix(in srgb, var(--a) 12%, transparent);
+  color: var(--a);
+}
+.sm__intro-block {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--hairline, #e5e7eb);
+  border-radius: 12px;
+  background: var(--c, #fff);
+}
+.sm__intro-h {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--t1, #111827);
+  margin-bottom: 4px;
+}
+.sm__intro-text {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--t2);
+  white-space: pre-line;
+}
+.sm__suite-hint,
+.sm__prac-hint {
+  font-size: 11px;
+  color: var(--t3);
+  margin-left: 8px;
+}
+.sm__prac-hint {
+  margin-right: auto;
+}
+.sm__stories {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sm__story {
+  padding: 14px 16px;
+  border: 1px solid var(--hairline, #e5e7eb);
+  border-radius: 12px;
+  background: var(--c, #fff);
+}
+.sm__story-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--t1, #111827);
+}
+.sm__story-meta {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--t3);
+}
+.sm__story-sec {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--t2);
+}
+.sm__story-sec b {
+  flex: none;
+  color: var(--t3);
+  font-weight: 500;
+}
+.sm__story-useful {
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--t3);
+}
+.sm__prac-empty {
+  padding: 24px 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--t3);
+}
+.sm__cta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 16px;
+  padding: 20px 24px;
+  border-radius: 16px;
+  border: 1px solid var(--hairline, #e5e7eb);
+  background: linear-gradient(135deg, #eef3fd 0%, #f6f7fa 50%, #faf9f6 100%);
+}
+.sm__cta-ic {
+  font-size: 22px;
+  color: var(--a);
+}
+.sm__cta-body {
+  flex: 1;
+}
+.sm__cta-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--t1, #111827);
+}
+.sm__cta-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--t2);
+}
+.sm__ta {
+  width: 100%;
+  min-height: 72px;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline, #e5e7eb);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--t1, #111827);
+  background: var(--bg, #f5f5f7);
+  outline: none;
+  resize: vertical;
+  box-sizing: border-box;
+}
+.sm__ta:focus {
+  border-color: var(--a-text);
+  background: var(--c);
 }
 </style>

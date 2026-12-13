@@ -881,8 +881,101 @@ def _redact_upstream_snippet(resp, limit: int = 400) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _pull_comment_unverified_detail(resp) -> dict:
-    """create 未取得合法数字 note_id 的错误详情（判定原因 + 脱敏响应摘要）。"""
+def _comment_matches_id(comment, comment_id) -> bool:
+    """评论对象是否就是目标 id（note_id/id/comment_id 任一字段同值）。"""
+    if not isinstance(comment, dict):
+        return False
+    cid = str(comment_id or "").strip()
+    if not cid:
+        return False
+    return any(str(comment.get(k)).strip() == cid
+               for k in ("note_id", "id", "comment_id")
+               if comment.get(k) is not None)
+
+
+def _comment_readback_id(resp) -> str:
+    """create 响应里可用于回读的 id（优先数字 note_id，其次 id/comment_id）。"""
+    if not isinstance(resp, dict):
+        return ""
+    for key in ("note_id", "id", "comment_id"):
+        value = resp.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return ""
+
+
+def _readback_comment_by_id(p: str, owner: str, repo: str, number, scope: str,
+                            comment_id, token: str) -> dict | None:
+    """按 id 在**写入同通道**回读单条评论；回读不到返回 None。
+
+    Issue #6584：上游 2xx 只证明请求被接受，不证明评论已落库。单条端点不可用
+    （404/405/501）时回退同通道**列表**匹配；列表走 `_vcs_url` 的 params 参数
+    （查询串不能塞进 subpath，否则会被逐段 percent-encode 成 `comments%3Fpage%3D1`）。
+    PR 通道复用 `_fetch_pull_comments`（从尾部取最新窗口，长评论流也能取到新评论），
+    Issue 通道复用 `_fetch_all_issue_comments`。401/403 属权限问题，原样上抛。
+    """
+    cid = str(comment_id or "").strip()
+    if not cid:
+        return None
+    single_base, _ = _comment_scope_paths(p, scope, number)
+    try:
+        resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"{single_base}/{cid}", None, p), token)
+    except HTTPException as exc:
+        if getattr(exc, "status_code", None) in (401, 403):
+            raise
+        resp = None
+    if _comment_matches_id(resp, cid):
+        return resp
+    try:
+        if scope == "pulls":
+            items = _fetch_pull_comments(p, owner, repo, int(number), token)
+        else:
+            items, _ = _fetch_all_issue_comments(owner, repo, number, token, p)
+    except HTTPException as exc:
+        if getattr(exc, "status_code", None) in (401, 403):
+            raise
+        return None
+    if isinstance(items, list):
+        for item in items:
+            if _comment_matches_id(item, cid):
+                return item
+    return None
+
+
+def _comment_not_persisted_detail(target_object: str, number, comment_id,
+                                  fallback: dict | None = None,
+                                  upstream=None, http_status: int = 200) -> dict:
+    """create 回读不到评论的错误详情（目标对象/编号/回退分支/HTTP 状态显式可判别）。"""
+    detail = {
+        "code": 502,
+        "error_code": "comment_not_persisted",
+        "verified": False,
+        "target_object": target_object,
+        "number": number,
+        "comment_id": str(comment_id or ""),
+        "readback": "failed",
+        "http_status": http_status,
+        "fallback": fallback or {"used": False},
+        "reason": ("上游返回评论 id 但按 id 在写入通道回读不到该评论；"
+                   "不能视为发布成功"),
+        "message": (f"评论创建未确认落库：{target_object} #{number} 的 comment id="
+                    f"{comment_id} 回读不存在。请用评论列表核对后重发。"),
+    }
+    if upstream is not None:
+        detail["upstream_response"] = _redact_upstream_snippet(upstream)
+    return detail
+
+
+def _pull_comment_unverified_detail(resp, target_object: str = "pull_request",
+                                    number=None, http_status: int = 200) -> dict:
+    """create 未取得合法数字 note_id 的错误详情（判定原因 + 脱敏响应摘要）。
+
+    ``target_object`` 决定文案指向 PR 还是 Issue 通道——Issue 评论无 id 分支不得
+    写成「PR/pulls comments list」，否则调用方按错误对象去核对。
+    """
     if isinstance(resp, dict):
         _seen = "、".join(f"{k}={str(resp.get(k))[:60]!r}"
                          for k in ("note_id", "id") if k in resp)
@@ -891,12 +984,21 @@ def _pull_comment_unverified_detail(resp) -> dict:
     else:
         _reason = (f"上游 2xx 响应不是 JSON 对象（{type(resp).__name__}），"
                    f"无法取得 note_id")
+    _is_issue = target_object == "issue"
+    _label = "Issue" if _is_issue else "PR"
+    _list_hint = "issues comments list" if _is_issue else "pulls comments list"
     return {
         "code": 502,
+        "error_code": "comment_not_persisted",
         "verified": False,
+        "target_object": target_object,
+        "number": number,
+        "comment_id": "",
+        "readback": "not_attempted",
+        "http_status": http_status,
         "reason": _reason,
-        "message": "PR 评论创建未确认落库：需 note_id 数字，或 id 为数字/纯数字串；"
-                   "请用 pulls comments list 回读核对，确认未落库后再重发",
+        "message": (f"{_label} 评论创建未确认落库：需 note_id 数字，或 id 为数字/纯数字串；"
+                    f"请用 {_list_hint} 回读核对，确认未落库后再重发"),
         "upstream_response": _redact_upstream_snippet(resp),
     }
 
@@ -4625,9 +4727,10 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
                                        source_issue=body.source_issue,
                                        cross_link=body.cross_link)
     _comment_body = _with_cross_repo_source(body.body or "", _guard_ctx)
+    _token = _repo_token(owner, repo, user, p)
     try:
         resp = _vcs_req(p, "POST", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
-                        _repo_token(owner, repo, user, p), {"body": _comment_body})
+                        _token, {"body": _comment_body})
     except HTTPException as _exc:
         # Issue #6086：平台台账有、VCS 侧缺号 → 可机读 404；显式开启降级时把评论
         # 落到平台事件流（内容不丢，返回 degraded=true），不伪造 VCS 写入成功。
@@ -4661,6 +4764,21 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
                     }
                 raise _vcs_issue_missing_exception(_exc, _gap, number)
         raise
+    # Issue #6584：Issue 评论通道同样要求「返回 id 后按 id 回读得到」才算成功；
+    # 回读不到即 502，禁止把上游 2xx 当成已落库。
+    _comment_id = _comment_readback_id(resp)
+    if not _comment_id:
+        raise HTTPException(status_code=502,
+                            detail=_pull_comment_unverified_detail(resp, "issue", number))
+    _readback = _readback_comment_by_id(p, owner, repo, number, "issues",
+                                        _comment_id, _token)
+    if _readback is None:
+        log.warning(f"Issue #6584 issue comment create readback failed on "
+                    f"{owner}/{repo}#{number} id={_comment_id}")
+        raise HTTPException(status_code=502, detail=_comment_not_persisted_detail(
+            "issue", number, _comment_id, fallback={"used": False,
+                                                    "target_object": "issue"},
+            upstream=resp))
     # Issue #453 代发台账（S12 写入点1）：评论入账，webhook 回流按评论 ID 对账。
     # 写侧语义净化（issue-comment-resume-outbound-ledger-fix-design.md §2.2）：台账本质是「系统自回帖
     # 回声抑制」。讨论区经 chat agent 会话（agent_type=chat，_repo_token 解析为**用户 token**）代发的评论
@@ -5515,6 +5633,122 @@ def _rebase_merge_failure(exc: HTTPException, owner: str, repo: str,
     })
 
 
+def _merge_terminal_verdict(p: str, owner: str, repo: str, number: int,
+                            pr_detail) -> str:
+    """合入回执终裁词：关联 Issue 的 QA 结论全 pass → 通过；否则按合入事实记已合入。
+
+    合入路径只保证「没有 QA fail」（``_pre_merge_qa_gate`` 在此前已放行），不保证
+    确实存在一条 pass——没有 QA 结论的纯人工合入不能写成「通过」。
+    """
+    from src.domains.runtime.pipeline.verdict_comment import (
+        VERDICT_MERGED, VERDICT_PASS, verdict_from_qa)
+    try:
+        from src.api.qa_gate import latest_qa_event
+        _rk = _repo_key_for(p, owner, repo)
+        _seen = False
+        for _issue in _pr_linked_issue_nums(pr_detail):
+            _info = latest_qa_event(_rk, _issue)
+            if not _info:
+                continue
+            _seen = True
+            if verdict_from_qa(_info.get("status", ""), _info.get("result", ""),
+                               _info.get("structured")) != VERDICT_PASS:
+                return VERDICT_MERGED
+        if _seen:
+            return VERDICT_PASS
+    except Exception as _e:  # noqa: BLE001 - 结论读取失败按合入事实记已合入
+        log.warning(f"Issue #6584 merge terminal verdict lookup failed "
+                    f"{owner}/{repo}#{number}: {_e}")
+    return VERDICT_MERGED
+
+
+def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
+                                reviewed_head: str, merge_head: str, token: str,
+                                verdict: str | None = None) -> dict:
+    """合入后补发终裁评论（Issue #6584）；失败返回结构化原因，不抛错吞掉。
+
+    正文由 ``pipeline.verdict_comment`` 统一构造（verdict/reviewed_head/merge_head
+    与幂等标记）。``reviewed_head``/``merge_head`` 为空时不发送——缺 head 的终裁
+    评论无法取证，宁可结构化报告失败也不落一条空凭据。PR 评论通道 404/405 时先解析
+    唯一关联 Issue 再回退（Issue #6615：PR 与 Issue 号段独立，同号回退会写错对象），
+    并显式标注 ``target_object=issue`` / ``cross_issue=true``；无关联或歧义 fail-closed。
+    """
+    from src.domains.runtime.pipeline.verdict_comment import (
+        VERDICT_PASS, build_verdict_body)
+    _reviewed = str(reviewed_head or "").strip()
+    _merged = str(merge_head or "").strip()
+    if not _reviewed or not _merged:
+        return {"ok": False, "stage": "identity",
+                "reason": "missing_verdict_heads",
+                "message": "reviewed_head/merge_head 为空，未发送终裁评论（须含可取证 head）",
+                "reviewed_head": _reviewed, "merge_head": _merged}
+    body = build_verdict_body(number, str(verdict or "").strip() or VERDICT_PASS,
+                              _reviewed, _merged)
+    primary_scope = _pull_comment_primary_scope(p)
+    comments_path = f"/{_pr_comment_endpoint(p)}/{number}/comments"
+    can_fallback = _pr_comment_endpoint(p) != "issues"
+    target_scope = primary_scope
+    target_number = number
+    fallback = {"used": False, "target_object": "pull_request", "number": number}
+    try:
+        resp = _vcs_req(p, "POST", _vcs_url(owner, repo, comments_path, None, p),
+                        token, {"body": body})
+    except HTTPException as exc:
+        status = getattr(exc, "status_code", None)
+        if not (can_fallback and status in (404, 405)):
+            return {"ok": False, "stage": "create", "http_status": status,
+                    "reason": "verdict_comment_create_failed",
+                    "message": str(getattr(exc, "detail", exc))[:400],
+                    "fallback": fallback}
+        _linked, _lookup_status, _lookup_err = _resolve_pull_linked_issue(
+            p, owner, repo, number, token)
+        if _lookup_err is not None:
+            return {"ok": False, "stage": "fallback_lookup", "http_status": status,
+                    "lookup_status": _lookup_status,
+                    "reason": "verdict_comment_linked_issue_unresolved",
+                    "message": ("PR detail fetch failed; fail-closed, no verdict "
+                                "comment written"),
+                    "fallback": fallback}
+        if _linked is None:
+            return {"ok": False, "stage": "fallback_lookup", "http_status": status,
+                    "reason": "verdict_comment_no_linked_issue",
+                    "message": ("no unambiguous linked Issue; fallback to "
+                                "/issues/{PR number}/comments forbidden"),
+                    "fallback": fallback}
+        target_scope = "issues"
+        target_number = _linked
+        fallback_path = f"/issues/{_linked}/comments"
+        fallback = {"used": True, "from": "pull_request", "to": "issue",
+                    "target_object": "issue", "number": _linked,
+                    "http_status": status, "cross_issue": True}
+        log.warning(f"Issue #6584/#6615 merge verdict comment {status} on {comments_path} "
+                    f"→ explicit cross-object fallback to {fallback_path}")
+        try:
+            resp = _vcs_req(p, "POST", _vcs_url(owner, repo, fallback_path, None, p),
+                            token, {"body": body})
+        except HTTPException as exc2:
+            return {"ok": False, "stage": "create_fallback",
+                    "http_status": getattr(exc2, "status_code", None),
+                    "reason": "verdict_comment_fallback_failed",
+                    "message": str(getattr(exc2, "detail", exc2))[:400],
+                    "fallback": fallback}
+    comment_id = _pull_comment_numeric_id(resp)
+    if comment_id is None:
+        return {"ok": False, "stage": "identity", "reason": "unverified_comment_id",
+                "message": "上游合并后评论创建未返回数字 note_id",
+                "upstream_response": _redact_upstream_snippet(resp),
+                "fallback": fallback}
+    readback = _readback_comment_by_id(p, owner, repo, target_number, target_scope,
+                                       comment_id, token)
+    if readback is None:
+        return {"ok": False, "stage": "readback", "reason": "verdict_comment_not_persisted",
+                "comment_id": str(comment_id),
+                "message": "终裁评论返回 id 但按 id 回读不到",
+                "fallback": fallback}
+    return {"ok": True, "comment_id": str(comment_id),
+            "target_scope": target_scope, "fallback": fallback}
+
+
 @router.put("/{owner}/{repo}/pulls/{number}/merge", operation_id="gitrepo_pulls_merge",
             summary="Merge pull request",
             description="Merges a pull request; returns {merged, sha}. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.")
@@ -5633,6 +5867,25 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     # 复扫永远与 pre_merge 同结果，检不出旁路）；命中告警+日志（合入已完成无法回滚，
     # 人工裁决），未命中记录 passed。fail-open 不影响返回。
     _merge_sha = resp.get("sha") or "" if isinstance(resp, dict) else ""
+    # Issue #6584：合入回执必须落一条可回读的终裁评论；落评论失败不得静默，
+    # 在响应 verdict_comment 里带出失败阶段与原因（合入本身已成功，不回滚）。
+    _reviewed_head = ""
+    _detail_head = (_pr_detail or {}).get("head") if isinstance(_pr_detail, dict) else None
+    if isinstance(_detail_head, dict):
+        _reviewed_head = str(_detail_head.get("sha") or "")
+    try:
+        _verdict_comment = _post_merge_verdict_comment(
+            p, owner, repo, number, _reviewed_head, str(_merge_sha or ""), _token,
+            verdict=_merge_terminal_verdict(p, owner, repo, number, _pr_detail))
+    except Exception as _vc_e:  # noqa: BLE001 - 合入已完成，评论异常不得回滚/遮蔽回执
+        _verdict_comment = {"ok": False, "stage": "exception",
+                            "reason": "verdict_comment_exception",
+                            "message": str(_vc_e)[:400]}
+    if not _verdict_comment.get("ok"):
+        log.warning(f"Issue #6584 merge verdict comment failed {owner}/{repo}#{number}: "
+                    f"{_verdict_comment}")
+        if isinstance(resp, dict):
+            resp = {**resp, "verdict_comment": _verdict_comment}
     _post = run_post_merge_gate(owner, repo, number, p, _token,
                                 _base_info.get("ref", ""), _base_info.get("sha", ""),
                                 _merge_sha)
@@ -5701,8 +5954,15 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
                          "POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because "
                          "GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires "
                          "commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. "
-                         "Issue #754: GitCode 405 (PR already merged, not reviewable) automatically falls back to "
-                         "POST /issues/{number}/comments (equivalent trace channel, PR-is-issue semantics). "
+                         "Issue #754: GitCode 405 (PR already merged, not reviewable) falls back to the "
+                         "PR's linked Issue comments channel. Issue #6615: the fallback resolves the "
+                         "unique linked Issue from the structured signals the provider returns "
+                         "(issues/inner_issue_nums when present) and the issue-N source branch, "
+                         "plus title #N minus the PR's own number, and never uses the PR number or "
+                         "body #N references; "
+                         "unresolved/ambiguous link returns 422 "
+                         "pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail "
+                         "lookup itself fails) without writing to a same-number Issue. "
                          "Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id "
                          "(note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of "
                          "persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted "
@@ -5726,18 +5986,71 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     # （必填 commit_id/path/line），仅传 body 必然 422；PR 本身是 issue，改用
     # /issues/{n}/comments 发普通 PR 评论（仅需 body），与 GitCode 行为对齐。
     _comments_path = f"/{_pr_comment_endpoint(p)}/{number}/comments"
-    # Issue #754：GitCode 已 merged PR 上 POST /pulls/{n}/comments 返回 405
-    # （not allowed to be reviewed after being merged）→ 等价留痕通道回写兜底：
-    # PR=issue 语义（同 #585 方案），改走 /issues/{n}/comments，闭环说明不再散落 Issue。
-    _fallback_path = None if _pr_comment_endpoint(p) == "issues" else f"/issues/{number}/comments"
+    _can_fallback = _pr_comment_endpoint(p) != "issues"
     _token = _repo_token(owner, repo, user, p)
+    _primary_scope = _pull_comment_primary_scope(p)
+    _target_scope = _primary_scope
+    # Issue #6584：回退写的是唯一关联 Issue 线程，目标对象已不是 PR；必须显式标注，
+    # 不得把跨对象写入伪装成 PR 评论成功。
+    _fallback_info = {"used": False, "target_object": "pull_request", "number": number}
+    # 台账落点：正常写入 PR；405 回退改写到关联 Issue，两者号段不同须分别记账。
+    _ledger_issue = str(number)
+    # 回读目标号：正常为 PR 号；405 回退写入关联 Issue 后改用该 Issue 号（否则会拿
+    # PR 号去 /issues/{PR}/comments 回读，把已落库的评论判成假 502）。
+    _readback_number = number
     try:
         resp = _vcs_req(p, "POST", _vcs_url(owner, repo, _comments_path, None, p),
                         _token, {"body": _body})
     except HTTPException as _e:
-        if _fallback_path and getattr(_e, "status_code", None) == 405:
-            log.warning(f"Issue #754 PR comment 405 on {_comments_path} (merged PR?) "
-                        f"→ fallback to {_fallback_path}")
+        _status = getattr(_e, "status_code", None)
+        if _can_fallback and _status == 405:
+            # Issue #754: GitCode merged/closed PR POST /pulls/{n}/comments returns 405.
+            # Issue #6615: PR and Issue number spaces are independent; 405 fallback must
+            # first resolve the linked Issue (structured signal union + title #N, exclude
+            # self number, same口径 as pending-merge scan), then write to the unique linked
+            # Issue; no link or ambiguous -> fail-closed, never use PR number as Issue number.
+            # Issue #6584: track cross-object fallback in _target_scope + _fallback_info.
+            _linked_number, _lookup_status, _lookup_err = _resolve_pull_linked_issue(
+                p, owner, repo, number, _token)
+            if _lookup_err is not None:
+                log.warning(f"PR comment 405 fallback aborted: pulls get failed "
+                            f"pr={number} lookup_status={_lookup_status}")
+                raise HTTPException(status_code=422, detail={
+                    "code": 422,
+                    "error_code": "pr_comment_linked_issue_unresolved",
+                    "reason": "pr_comment_linked_issue_unresolved",
+                    "upstream_status": 405,
+                    "lookup_status": _lookup_status,
+                    "message": (f"PR #{number} comment returned 405 (likely merged, "
+                                f"not reviewable), and PR detail fetch failed; "
+                                f"fail-closed, no comment written. "
+                                f"Please comment on the linked Issue directly."),
+                }) from _lookup_err
+            if _linked_number is None:
+                log.warning(f"PR comment 405 fallback aborted: no unambiguous "
+                            f"linked issue pr={number}")
+                raise HTTPException(status_code=422, detail={
+                    "code": 422,
+                    "error_code": "pr_comment_no_linked_issue",
+                    "reason": "pr_comment_no_linked_issue",
+                    "upstream_status": 405,
+                    "message": (f"PR #{number} comment returned 405 (likely merged, "
+                                f"not reviewable), and no unambiguous linked Issue "
+                                f"found; body #N is reference text only, fallback to "
+                                f"/issues/{{number}}/comments forbidden (PR and Issue "
+                                f"number spaces are independent, may write to unrelated "
+                                f"Issue). Please comment on the linked Issue directly."),
+                })
+            _fallback_path = f"/issues/{_linked_number}/comments"
+            _ledger_issue = str(_linked_number)
+            _readback_number = _linked_number
+            _target_scope = "issues"
+            _fallback_info = {"used": True, "from": "pull_request", "to": "issue",
+                              "target_object": "issue", "number": _linked_number,
+                              "http_status": 405, "cross_issue": True}
+            log.warning(f"Issue #754/#6584 PR comment 405 on {_comments_path} "
+                        f"-> fallback to {_fallback_path} "
+                        f"(pr={number} linked_issue={_linked_number})")
             resp = _vcs_req(p, "POST", _vcs_url(owner, repo, _fallback_path, None, p),
                             _token, {"body": _body})
         else:
@@ -5745,10 +6058,28 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     # Issue #3608：上游 2xx 不等于评论落库——必须取得合法数字 note_id 才算成功。
     # 「仅有十六进制 id」是已知假成功形态（用户实测拿该 hex id 调 update 返回 422），
     # 此时返回 502 + 判定原因 + 脱敏响应摘要，杜绝 rc=0 的静默失败。
-    if _pull_comment_numeric_id(resp) is None:
+    _comment_id = _pull_comment_numeric_id(resp)
+    _target_object = "pull_request" if _target_scope == "pulls" else "issue"
+    if _comment_id is None:
         log.warning(f"Issue #3608 PR comment create unverified on {owner}/{repo}#{number}: "
                     f"no numeric note_id in upstream response")
-        raise HTTPException(status_code=502, detail=_pull_comment_unverified_detail(resp))
+        raise HTTPException(status_code=502,
+                            detail=_pull_comment_unverified_detail(
+                                resp, _target_object, _readback_number))
+    # Issue #6584：拿到 id 后还要在写入同通道按 id 单条回读；回读不到即失败。
+    # 单条通道不可用时由 `_readback_comment_by_id` 回退同通道列表确认。
+    # 回读目标号必须与写入落点同号：405 回退写到关联 Issue 时用 _readback_number，
+    # 否则按 PR 号回读会把已成功写入关联 Issue 的评论判为未落库（假 502）。
+    _readback = _readback_comment_by_id(p, owner, repo, _readback_number, _target_scope,
+                                        _comment_id, _token)
+    if _readback is None:
+        log.warning(f"Issue #6584 PR comment create readback failed on "
+                    f"{owner}/{repo}#{_readback_number} id={_comment_id} scope={_target_scope}")
+        raise HTTPException(status_code=502, detail=_comment_not_persisted_detail(
+            _target_object, _readback_number, _comment_id,
+            fallback=_fallback_info, upstream=resp))
+    if _fallback_info.get("used"):
+        resp = {**resp, "comment_target": _fallback_info}
     # Issue #453 台账（S29-G1，网关 PR 端点族补全）：PR 评论入账——系统内部发 PR 评论
     # 走 event_pipeline 裸 urllib 路径（已入账），此网关端点原先漏账，仅剩外部 API 调用者
     # 的理论路径无台账防线。回流按 note_hook_pr 评论 ID 对账；系统内部 QA 回帖 PR 的
@@ -5757,7 +6088,7 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
         record_outbound(p, _repo_key_for(p, owner, repo), "issue_comment",
                         extract_content_id(resp, "issue_comment"),
-                        issue_number=str(number), content_hash=content_hash_md5(_body))
+                        issue_number=_ledger_issue, content_hash=content_hash_md5(_body))
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_pull_comment) failed: {_e}")
     return resp
@@ -5865,6 +6196,24 @@ def _comment_scope_paths(p: str, scope: str, number: int | str) -> tuple[str, st
 def _pull_comment_primary_scope(p: str) -> str:
     """PR 评论创建同源通道：github=issues（issue 评论端点），其余=pulls。"""
     return "issues" if _pr_comment_endpoint(p) == "issues" else "pulls"
+
+
+def _resolve_pull_linked_issue(p: str, owner: str, repo: str, number: int,
+                               token: str) -> tuple[int | None, int | None, Exception | None]:
+    """解析 PR 评论回退的唯一关联 Issue，供终裁与创建两入口复用。
+
+    终裁在评论写入返回 404/405 时调用，创建在返回 405 时调用；取 PR 原始详情后交给
+    ``unique_linked_issue`` 统一关联口径，避免任一处自行实现导致口径分叉。返回
+    ``(linked, lookup_status, lookup_error)``：``lookup_error`` 非空表示详情读取失败；
+    ``linked`` 为空且无错误表示无唯一关联 Issue（fail-closed）。
+    """
+    try:
+        _pr_detail = _vcs_req(
+            p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
+    except HTTPException as exc:
+        return None, getattr(exc, "status_code", None), exc
+    from src.domains.runtime.vcs.issue_ref_filter import unique_linked_issue
+    return unique_linked_issue(_pr_detail), None, None
 
 
 def _normalize_comment_id_or_422(comment_id: str) -> str:

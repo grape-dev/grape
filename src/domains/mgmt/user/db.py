@@ -6258,7 +6258,8 @@ def get_scene_market_by_id(market_id: int) -> dict | None:
             "SELECT id, name, display_name, version, description, market_description, "
             "icon, obs_icon_key, category_id, is_featured, like_count, source, source_user_id, "
             "recommended_template, nodes_json, onboarding, is_active, created_at, updated_at, "
-            "scope, repo_key, preset_custom_fields, cat_l1_id, cat_l2_id, tags "
+            "scope, repo_key, preset_custom_fields, cat_l1_id, cat_l2_id, tags, "
+            "intro_override, dislike_count "
             "FROM scene_market WHERE id=?",
             (market_id,),
         )
@@ -6279,6 +6280,7 @@ def get_scene_market_by_id(market_id: int) -> dict | None:
         "preset_custom_fields": row[21] or "[]",
         "cat_l1_id": row[22] or 0, "cat_l2_id": row[23] or 0,
         "tags": parse_tags(row[24] if len(row) > 24 else "", limit=MAX_TAGS),
+        "intro_override": row[25] or "", "dislike_count": row[26] or 0,
     }
 
 def create_scene_market(name: str, display_name: str = "", description: str = "",
@@ -6579,33 +6581,27 @@ def hard_delete_uploaded_file(file_id: int) -> str:
         return row[0] or ""
 
 def is_scene_liked(user_id: int, scene_id: int) -> bool:
-    """检查用户是否已点赞某场景"""
+    """检查用户是否已点赞某场景（value=-1 的踩不算赞）"""
     with db_lock:
         c = _mg_db.cursor()
-        c.execute("SELECT 1 FROM scene_likes WHERE user_id=? AND scene_id=?", (user_id, scene_id))
+        c.execute(
+            "SELECT 1 FROM scene_likes WHERE user_id=? AND scene_id=? AND value=1",
+            (user_id, scene_id))
         return c.fetchone() is not None
 
 def toggle_scene_like(user_id: int, scene_id: int) -> tuple[bool, int]:
-    """场景点赞 toggle：已赞→取消，未赞→点赞。
-    返回 (liked, like_count)。在 db_lock 事务内原子执行。
+    """兼容旧点赞接口的 toggle：已赞→取消，否则投赞。
+
+    与 ``set_scene_reaction`` 共用同一套三态写入，踩票存在时改投赞会先撤销踩，
+    保证 one-vote/mutually-exclusive 语义与两计数一致。
+    返回 (liked, like_count)。
     """
-    with db_lock:
-        c = _mg_db.cursor()
-        c.execute("SELECT 1 FROM scene_likes WHERE user_id=? AND scene_id=?", (user_id, scene_id))
-        if c.fetchone():
-            c.execute("DELETE FROM scene_likes WHERE user_id=? AND scene_id=?", (user_id, scene_id))
-            c.execute("UPDATE scene_market SET like_count=like_count-1 WHERE id=?", (scene_id,))
-            _mg_db.commit()
-            c.execute("SELECT like_count FROM scene_market WHERE id=?", (scene_id,))
-            row = c.fetchone()
-            return (False, row[0] if row else 0)
-        else:
-            c.execute("INSERT INTO scene_likes (user_id, scene_id) VALUES (?, ?)", (user_id, scene_id))
-            c.execute("UPDATE scene_market SET like_count=like_count+1 WHERE id=?", (scene_id,))
-            _mg_db.commit()
-            c.execute("SELECT like_count FROM scene_market WHERE id=?", (scene_id,))
-            row = c.fetchone()
-            return (True, row[0] if row else 0)
+    uid = str(user_id or "")
+    if not uid:
+        return (False, get_scene_reaction(scene_id, 0)["up"])
+    # set_scene_reaction 对同一票再提交即撤销，正好是点赞 toggle 的语义。
+    result = set_scene_reaction(scene_id, uid, 1)
+    return (result["mine"] == 1, result["up"])
 
 def batch_scene_liked(user_id: int, scene_ids: list[int]) -> dict[int, bool]:
     """批量查询用户对多个场景的点赞状态，返回 {scene_id: bool}"""
@@ -6615,7 +6611,7 @@ def batch_scene_liked(user_id: int, scene_ids: list[int]) -> dict[int, bool]:
     with db_lock:
         c = _mg_db.cursor()
         c.execute(
-            f"SELECT scene_id FROM scene_likes WHERE user_id=? AND scene_id IN ({placeholders})",
+            f"SELECT scene_id FROM scene_likes WHERE user_id=? AND scene_id IN ({placeholders}) AND value=1",
             [user_id] + scene_ids,
         )
         liked_ids = {r[0] for r in c.fetchall()}
@@ -6749,25 +6745,27 @@ def batch_skill_scenes(skill_ids: list[int]) -> dict[int, list[dict]]:
     return result
 
 def get_scene_repo_count(market_scene_id: int) -> int:
-    """统计某场景的在用仓库数（devops_pipeline_scene WHERE market_scene_id=?）"""
+    """统计某场景的在用仓库数（Issue #6577：按 DISTINCT repo_key 口径）"""
     with db_lock:
         c = _mg_db.cursor()
         c.execute(
-            "SELECT COUNT(*) FROM devops_pipeline_scene WHERE market_scene_id=? AND is_active=1",
+            "SELECT COUNT(DISTINCT repo_key) FROM devops_pipeline_scene "
+            "WHERE market_scene_id=? AND is_active=1",
             (market_scene_id,),
         )
         row = c.fetchone()
     return row[0] if row else 0
 
 def batch_scene_repo_count(market_scene_ids: list[int]) -> dict[int, int]:
-    """批量统计多个场景的在用仓库数"""
+    """批量统计多个场景的在用仓库数（DISTINCT repo_key，Issue #6577）"""
     if not market_scene_ids:
         return {}
     with db_lock:
         c = _mg_db.cursor()
         placeholders = ",".join(["?"] * len(market_scene_ids))
         c.execute(
-            f"SELECT market_scene_id, COUNT(*) FROM devops_pipeline_scene "
+            f"SELECT market_scene_id, COUNT(DISTINCT repo_key) "
+            f"FROM devops_pipeline_scene "
             f"WHERE market_scene_id IN ({placeholders}) AND is_active=1 "
             f"GROUP BY market_scene_id",
             market_scene_ids,
@@ -6776,17 +6774,187 @@ def batch_scene_repo_count(market_scene_ids: list[int]) -> dict[int, int]:
     return {mid: rows.get(mid, 0) for mid in market_scene_ids}
 
 def get_scene_repos(market_scene_id: int) -> list[dict]:
-    """返回某场景的在用仓库列表 [{repo_key, full_name}]"""
+    """返回某场景的在用仓库列表 [{repo_key, full_name}]（按仓库去重，Issue #6577）"""
     from src.kernel.repo_key import from_repo_key
     with db_lock:
         c = _mg_db.cursor()
         c.execute(
-            "SELECT repo_key FROM devops_pipeline_scene "
+            "SELECT DISTINCT repo_key FROM devops_pipeline_scene "
             "WHERE market_scene_id=? AND is_active=1",
             (market_scene_id,),
         )
         rows = c.fetchall()
     return [{"repo_key": r[0], "full_name": from_repo_key(r[0])} for r in rows if r[0]]
+
+# ── 场景赞/踩（Issue #6577：一人一票、互相排斥、再次同票即撤销）──
+
+def get_scene_reaction(scene_id: int, user_id) -> dict:
+    """当前用户对场景的投票：{mine, up, down}（up/down 来自 scene_market 聚合计数）。"""
+    uid = str(user_id or "")
+    with db_lock:
+        c = _mg_db.cursor()
+        mine = 0
+        if uid:
+            c.execute(
+                "SELECT value FROM scene_likes WHERE user_id=? AND scene_id=?",
+                (uid, scene_id),
+            )
+            row = c.fetchone()
+            mine = int(row[0] or 0) if row else 0
+        c.execute(
+            "SELECT like_count, dislike_count FROM scene_market WHERE id=?",
+            (scene_id,),
+        )
+        counts = c.fetchone()
+    up = int(counts[0] or 0) if counts else 0
+    down = int(counts[1] or 0) if counts else 0
+    return {"mine": mine, "up": up, "down": down}
+
+
+def set_scene_reaction(scene_id: int, user_id, value: int) -> dict:
+    """写入赞/踩并返回 {mine, up, down}。
+
+    同一票再次提交视为撤销（value 与已存值相同 → mine=0）；计数只按差量更新。
+    """
+    uid = str(user_id or "")
+    if not uid:
+        raise ValueError("user_id required")
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "SELECT value FROM scene_likes WHERE user_id=? AND scene_id=?",
+            (uid, scene_id),
+        )
+        row = c.fetchone()
+        old = int(row[0] or 0) if row else 0
+        new = 0 if value == old else value
+        d_up = (1 if new == 1 else 0) - (1 if old == 1 else 0)
+        d_down = (1 if new == -1 else 0) - (1 if old == -1 else 0)
+        if new == 0:
+            c.execute(
+                "DELETE FROM scene_likes WHERE user_id=? AND scene_id=?",
+                (uid, scene_id),
+            )
+        elif old == 0:
+            c.execute(
+                "INSERT INTO scene_likes (user_id, scene_id, value) VALUES (?,?,?)",
+                (uid, scene_id, new),
+            )
+        else:
+            c.execute(
+                "UPDATE scene_likes SET value=? WHERE user_id=? AND scene_id=?",
+                (new, uid, scene_id),
+            )
+        if d_up or d_down:
+            c.execute(
+                "UPDATE scene_market SET like_count=like_count+?, "
+                "dislike_count=dislike_count+? WHERE id=?",
+                (d_up, d_down, scene_id),
+            )
+        _mg_db.commit()
+        c.execute(
+            "SELECT like_count, dislike_count FROM scene_market WHERE id=?",
+            (scene_id,),
+        )
+        counts = c.fetchone()
+    return {
+        "mine": new,
+        "up": int(counts[0] or 0) if counts else 0,
+        "down": int(counts[1] or 0) if counts else 0,
+    }
+
+
+# ── 场景实践 / 市场留言（Issue #6577）──
+
+def get_scene_practice_count(scene_id: int, user_id=0) -> int:
+    """场景实践数：已审核 + 本人待审（服务端过滤，非前端隐藏）。"""
+    uid = str(user_id or "")
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "SELECT COUNT(*) FROM grape_t_scene_practice "
+            "WHERE scene_id=? AND (status='approved' "
+            "OR (author_id=? AND status='pending'))",
+            (scene_id, uid),
+        )
+        row = c.fetchone()
+    return row[0] if row else 0
+
+
+def list_scene_practices(scene_id: int, user_id=0, page: int = 1,
+                         page_size: int = 10) -> tuple[list[dict], int]:
+    """场景实践列表（最新在前）；可见性 = approved 或本人 pending。"""
+    uid = str(user_id or "")
+    page = max(1, int(page or 1))
+    page_size = max(1, min(50, int(page_size or 10)))
+    where = ("scene_id=? AND (status='approved' "
+             "OR (author_id=? AND status='pending'))")
+    params = (scene_id, uid)
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            f"SELECT COUNT(*) FROM grape_t_scene_practice WHERE {where}", params)
+        total = c.fetchone()[0]
+        c.execute(
+            "SELECT id, title, description, how_text, result_text, author_name, "
+            "useful_count, status, created_at FROM grape_t_scene_practice "
+            f"WHERE {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            params + (page_size, (page - 1) * page_size),
+        )
+        rows = c.fetchall()
+    practices = [{
+        "id": r[0], "title": r[1] or "", "description": r[2] or "",
+        "how": r[3] or "", "result": r[4] or "", "author": r[5] or "",
+        "useful": r[6] or 0, "status": r[7] or "pending",
+        "created_at": str(r[8] or ""),
+    } for r in rows]
+    return practices, total
+
+
+def create_scene_practice(scene_id: int, author_id, author_name: str, title: str,
+                          description: str = "", how: str = "", result: str = "",
+                          repo_key: str = "") -> dict:
+    """写入一条待审核实践（status=pending），返回列表项形状。"""
+    from src.kernel.id_gen import uuid7_str
+
+    pid = uuid7_str()
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "INSERT INTO grape_t_scene_practice "
+            "(id, scene_id, repo_key, author_id, author_name, title, description, "
+            "how_text, result_text, status, useful_count, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?, 'pending', 0, ?, ?)",
+            (pid, scene_id, repo_key or "", str(author_id or ""), author_name or "",
+             title, description or "", how or "", result or "", now, now),
+        )
+        _mg_db.commit()
+    return {
+        "id": pid, "title": title, "description": description or "",
+        "how": how or "", "result": result or "", "author": author_name or "",
+        "useful": 0, "status": "pending", "created_at": now,
+    }
+
+
+def create_scene_wish(user_id, user_name: str, scene_name: str, problem: str,
+                      expected_flow: str = "", contact: str = "") -> dict:
+    """写入一条市场留言（status=submitted），返回 {id, created_at}。"""
+    from src.kernel.id_gen import uuid7_str
+
+    wid = uuid7_str()
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "INSERT INTO grape_t_scene_wish "
+            "(id, user_id, user_name, scene_name, problem, expected_flow, contact, "
+            "status, created_at) VALUES (?,?,?,?,?,?,?, 'submitted', ?)",
+            (wid, str(user_id or ""), user_name or "", scene_name, problem,
+             expected_flow or "", contact or "", now),
+        )
+        _mg_db.commit()
+    return {"id": wid, "created_at": now}
 
 def get_featured_skills(limit: int = 5) -> list[dict]:
     """精选技能列表：is_featured=1 的 official 技能。

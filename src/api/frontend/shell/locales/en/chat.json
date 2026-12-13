@@ -219,7 +219,8 @@
     "recover_failed": "Recovery failed, please retry later",
     "recover_no_installation": "Installation record not found for this channel",
     "recover_rescan": "Rescan QR",
-    "cfg_scan_only_hint": "Credentials come from the QR scan; no save needed"
+    "cfg_scan_only_hint": "Credentials come from the QR scan; no save needed",
+    "paused_owner": "Owner"
   },
   "current_engine": "Current",
   "recall": {

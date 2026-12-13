@@ -581,7 +581,8 @@ def _finalize_self_loop_clear(seq: int, user: dict, reason: str) -> dict:
 
 
 @router.get("/detail/{seq}", operation_id="events_detail", summary="Event detail (result/log)", description="Event detail with payload/agent_logs/result for a seq.")
-def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)):
+def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key),
+                     task_id: str = ""):
     from src.kernel.session_manager import db_lock
     db = _rt_db
     with db_lock:
@@ -600,10 +601,56 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         row = c.fetchone()
         _col_names = [d[0] for d in (c.description or [])]
 
-    if not row:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "事件未找到"})
-
+    # Issue #6617：任务行可能保留了非 live 域的 event_seq（历史脏数据），按该 seq
+    # 定位恒 404。请求带 task_id 时按其实际 event_seq 反查 live 事件，闭合审计链；
+    # 仍查不到则在 404 里回带 task_id_fallback 结构化提示，不静默丢失定位线索。
+    # 回退数据与成功分支同口径：写入 detail 前先按任务所属仓库校验访问权，未授权
+    # 随 403 收口，不把 repo_key/resolved_seq 暴露给无权用户。
     from src.api.deps import check_repo_access
+    _task_id_fallback = None
+    if not row and task_id:
+        _task_id_fallback = {"requested_seq": seq, "task_id": task_id,
+                             "status": "task_not_found"}
+        try:
+            with db_lock:
+                c = db.cursor()
+                _tr = c.execute("SELECT repo_key, event_seq FROM agent_tasks WHERE id=?",
+                                (task_id,)).fetchone()
+                if _tr:
+                    _fb_repo = _tr[0] or ""
+                    _fb_seq = int(_tr[1] or 0)
+                    check_repo_access(user, _fb_repo)
+                    _task_id_fallback.update({"repo_key": _fb_repo, "resolved_seq": _fb_seq})
+                    if _fb_seq > 0:
+                        c.execute(f"SELECT {_select_cols} FROM events WHERE seq=?", (_fb_seq,))
+                        row = c.fetchone()
+                        _col_names = [d[0] for d in (c.description or [])]
+                        _task_id_fallback["status"] = (
+                            "resolved" if row else "event_not_found")
+                    else:
+                        _task_id_fallback["status"] = "task_event_seq_missing"
+        except HTTPException:
+            raise
+        except Exception as _fb_e:  # noqa: BLE001 - 回退查询失败按未找到处理
+            log.warning(f"events: detail task_id fallback failed seq={seq} task={task_id}: {_fb_e}")
+            _task_id_fallback["status"] = "lookup_failed"
+
+    if not row:
+        # 本端点只读 live events 表；autopilot 序号属独立域，在此表恒无行。
+        from src.kernel.issue_ident import event_seq_domain
+        _seq_domain = event_seq_domain(seq)
+        _not_live = _seq_domain != "live"
+        _reasons = ({"autopilot": ["autopilot_seq_not_in_live_domain"],
+                     "none": ["seq_not_a_live_event_seq"]}
+                    .get(_seq_domain, []))
+        _detail = {"code": 404, "message": "事件未找到",
+                   "seq_domain": _seq_domain,
+                   "seq_domain_not_live": _not_live,
+                   "seq_domain_not_live_reasons": _reasons}
+        if _task_id_fallback is not None:
+            _detail["task_id_fallback"] = _task_id_fallback
+        raise HTTPException(status_code=404, detail=_detail)
+
     check_repo_access(user, row[1] or "")
 
     import json
@@ -662,6 +709,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     }
     if _a2a_sha_echo:
         result["a2a_sha_authority"] = _a2a_sha_echo
+    if _task_id_fallback is not None:
+        result["task_id_fallback"] = _task_id_fallback
     # Issue #3433：结构化失败原因（历史事件/未迁移库缺列时降级为 null）。
     # 用 cursor.description 列名定位，避免 SELECT 列序变动导致静默取空/取错列。
     _failure_info = None
@@ -947,7 +996,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
 
     task_info = {"task_id": "", "task_status": "", "runtime_id": 0,
                  "runtime_session_id": "", "task_created_at": "", "task_started_at": "",
-                 "task_errors": []}
+                 "task_completed_at": "", "task_errors": []}
     try:
         with db_lock:
             c4 = db.cursor()
@@ -962,8 +1011,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                 _task_where.append("agent_type=?")
                 _task_params.append(row[5])
             c4.execute(
-                "SELECT id, status, runtime_id, runtime_session_id, created_at, started_at, errors "
-                "FROM agent_tasks WHERE " + " AND ".join(_task_where)
+                "SELECT id, status, runtime_id, runtime_session_id, created_at, started_at, errors, "
+                "completed_at FROM agent_tasks WHERE " + " AND ".join(_task_where)
                 + " ORDER BY created_at DESC, id DESC LIMIT 1",
                 tuple(_task_params))
             tr3 = c4.fetchone()
@@ -976,6 +1025,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                     "task_id": tr3[0], "task_status": tr3[1], "runtime_id": tr3[2] or 0,
                     "runtime_session_id": tr3[3] or "", "task_created_at": tr3[4] or "",
                     "task_started_at": tr3[5] or "",
+                    "task_completed_at": tr3[7] or "",
                     "task_errors": _task_errors,
                 }
     except Exception:
@@ -983,6 +1033,26 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["task"] = task_info
     # Issue #6537：detail 顶层 task_id 回填，与 events list 行字段一致（seq ↔ task 双向可查）。
     result["task_id"] = task_info.get("task_id") or ""
+    # Issue #6621：事件详情与 issues detail.events[] 共用状态投影——顶层 status 仍是本行
+    # events.status（权威），task_status/status_source/status_updated_at/status_conflict
+    # 由同一取值函数产出，两个出口口径不再各自实现。
+    from src.domains.runtime.event_status import compose_status_fields
+    _task_projection = None
+    if task_info.get("task_id"):
+        _task_projection = {
+            "status": task_info.get("task_status") or "",
+            "created_at": task_info.get("task_created_at") or "",
+            "started_at": task_info.get("task_started_at") or "",
+            "completed_at": task_info.get("task_completed_at") or "",
+        }
+    _status_projection = compose_status_fields(
+        row[10], _task_projection,
+        event_created_at=result.get("created_at") or "",
+        event_started_at=result.get("started_at") or "",
+        event_completed_at=result.get("completed_at") or "")
+    result.update(_status_projection)
+    # 与 events[] 同语义：无任务行时为 null，不再以空串冒充。
+    task_info["task_status"] = _status_projection["task_status"]
 
     # Issue #1255：执行模型展示（用量优先、配置模型回落，与 task-logs info 同一取值函数）
     try:

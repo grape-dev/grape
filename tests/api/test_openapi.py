@@ -67,6 +67,7 @@ EXPECTED_PUBLIC = {
     "runtime_task_detail": ("get", "/api/runtime/tasks/{task_id}/detail"),
     "a2a_handoff": ("post", "/api/a2a"),
     "a2a_status": ("get", "/api/a2a/status"),
+    "a2a_base_sha_resolve": ("post", "/api/a2a/base-sha/resolve"),
     # [基线漂移修复 2026-11-16] arch-weekly-11 基线新增的对外端点（takeover 会话/
     # IM 出站回执/平台账号绑定链接）——基线加端点时未同步本表，E2E E-07 复跑实红
     # （origin/arch-weekly-11 同样红，非移植引入）。补录对齐 live OpenAPI。
@@ -434,6 +435,11 @@ EXPECTED_PUBLIC = {
     "scenes_market_experience_check": ("get", "/api/scenes/market/{market_id}/experience-check"),
     "scenes_market_icon_upload": ("post", "/api/scenes/market/icon-upload"),
     "scenes_market_like_toggle": ("post", "/api/scenes/market/{market_id}/like"),
+    # Issue #6577：场景市场赞踩三态、实践列表与分享。
+    "scenes_market_reaction": ("post", "/api/scenes/market/{market_id}/reaction"),
+    "scenes_market_practices": ("get", "/api/scenes/market/{market_id}/practices"),
+    "scenes_market_practice_create": ("post", "/api/scenes/market/{market_id}/practices"),
+    "scenes_market_wish_create": ("post", "/api/scenes/market/wishes"),
     "scenes_market_list": ("get", "/api/scenes/market"),
     "scenes_market_update": ("put", "/api/scenes/market/{market_id}"),
     "scenes_skills_for_agent": ("get", "/api/scenes/skills/{agent_type}"),
