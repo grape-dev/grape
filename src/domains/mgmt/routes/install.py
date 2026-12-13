@@ -308,6 +308,18 @@ def _primary_base(cfg: dict) -> str:
     return ""
 
 
+def _explicit_base_configured(cfg: dict) -> bool:
+    """四个 install 键任一有非空白值 = 显式配置（与 `_primary_base` 同口径：
+    纯空白不算，否则会抑制 meta 回落）。"""
+    lst = cfg.get("install_host_base_urls")
+    if isinstance(lst, str) and lst.strip():
+        return True
+    if isinstance(lst, (list, tuple)) and any(str(p).strip() for p in lst):
+        return True
+    return any((cfg.get(k) or "").strip() for k in
+               ("install_host_base_url", "browser_callback_url", "server_base_url"))
+
+
 def _fallback_base() -> str:
     """server-config.json 四个 install 键都未显式配置时的回落基址。
 
@@ -318,7 +330,9 @@ def _fallback_base() -> str:
     try:
         from src.domains.mgmt.user.db import get_server_base_url
         raw = (get_server_base_url() or "").strip()
-    except Exception:  # noqa: BLE001 - meta 不可读：回落空，决策走 unset
+    except Exception as e:  # noqa: BLE001 - meta 不可读：回落空，决策走 unset
+        log.warning(f"install: meta server_base_url unreadable, fallback empty: "
+                    f"{type(e).__name__}: {e}")
         return ""
     if not raw:
         return ""
@@ -377,11 +391,9 @@ def _install_base_decision() -> "tuple[list, str]":
     global _LAST_DECISION
     cfg = _server_config()
     primary_raw = _primary_base(cfg)
-    # 显式配置优先：四个键任一有值就不回落（不把 meta 值合并进白名单，
+    # 显式配置优先：四个键任一有非空白值就不回落（不把 meta 值合并进白名单，
     # 否则等于为同一事实维护第二配置源，显式覆盖语义被稀释）。
-    explicit = any(cfg.get(k) for k in
-                   ("install_host_base_urls", "install_host_base_url",
-                    "browser_callback_url", "server_base_url"))
+    explicit = _explicit_base_configured(cfg)
     fallback = "" if explicit else _fallback_base()
     if not primary_raw and fallback:
         primary_raw = fallback
@@ -420,8 +432,8 @@ def _install_base_decision() -> "tuple[list, str]":
         # 不等变化。其余按变化打一条。
         log.warning(f"install: base decision primary={primary_raw!r} kind=unset "
                     f"allowlist={allow} -> default={default!r}; no external base "
-                    f"configured (install_host_base_urls / server_base_url / "
-                    f"meta.server_base_url)")
+                    f"configured (install_host_base_urls / browser_callback_url / "
+                    f"server_base_url / meta.server_base_url)")
     elif sig != _LAST_DECISION:
         log.info(f"install: base decision primary={primary_raw!r} kind={kind} "
                  f"allowlist={allow} probes={probes} -> default={default!r}")
@@ -945,6 +957,8 @@ def delete_install_host(hid: str, user: dict = Depends(require_admin)):
         c = db.cursor()
         c.execute("DELETE FROM grape_t_install_hosts WHERE id=?", (hid,))
         db.commit()
+    # 自报被拒告警的去噪状态按 host 键控：host 删除后条目回收，不留残键
+    _LAST_REJECT_WARN.pop(hid, None)
     # historical audit rows keep host_id; records stay for traceability
     log.info(f"install: host removed id={hid} name={row[1]} credential_revoked={revoked}")
     # C3 审计（架构守护第 8 轮）：机器凭据吊销（随 host 删除联动）必须可归因——
