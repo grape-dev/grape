@@ -101,14 +101,10 @@ def upgrade_marker_path() -> str:
 
 
 def upgrade_marker_ttl_seconds() -> float:
-    # QA B2（Issue #6583）：升级标记 TTL——当前为临时工作值，定案需实测收敛。
-    # 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
-    #   1. 取值来源：本批新增（Issue #6696 升级标记 TTL），非既有配置迁移
-    #   2. 上游约束：无——本服务自管，不透传上游参数
-    #   3. 影响面：升级标记有效期（标记期内抑制「非升级重启」误判与重派）
-    #   4. 回退路径：env GRAPE_UPGRADE_MARKER_TTL_SECONDS 可覆盖（下限 60s）
-    #   5. 定案证据：<undecided: 需要升级窗口持续时间分布实测来收敛 TTL
-    #      （过短→升级未完成标记已失效导致误判非升级重启，过长→升级后标记残留抑制重派）>
+    # 升级标记有效期是暂定值：过短则升级尚未完成标记已失效，进程重启会被误判成
+    # 非升级重启并触发重派；过长则升级结束后残留标记继续抑制重派。
+    # 可用 GRAPE_UPGRADE_MARKER_TTL_SECONDS 覆盖，下限 60s。
+    # <undecided: 需升级窗口持续时间分布实测来收敛默认值>
     try:
         return max(60.0, float(os.environ.get("GRAPE_UPGRADE_MARKER_TTL_SECONDS", "3600")))
     except (TypeError, ValueError):
@@ -133,8 +129,11 @@ def begin_upgrade_window() -> str:
 def end_upgrade_window() -> None:
     try:
         os.unlink(upgrade_marker_path())
-    except OSError:
-        pass
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        # 删除失败时标记按 TTL 继续生效并抑制重派，必须留痕，与写入侧口径一致。
+        _log_marker_failure(exc, action="delete")
 
 
 def _now_iso() -> str:
@@ -142,11 +141,11 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _log_marker_failure(exc) -> None:
+def _log_marker_failure(exc, action: str = "write") -> None:
     try:
         import logging
         logging.getLogger("devops-bot").warning(
-            "upgrade marker write failed: %s", exc)
+            "upgrade marker %s failed: %s", action, exc)
     except Exception:  # noqa: BLE001 - 日志不可用不影响归因
         pass
 
@@ -225,14 +224,10 @@ def classify_termination_source(returncode, *, context: "dict | None" = None,
         return "upgrade_restart"
     threshold = silent_timeout_seconds
     if threshold is None:
-        # QA B2（Issue #6583）：静默终止阈值——当前为临时工作值，定案需实测收敛。
-        # 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
-        #   1. 取值来源：本批新增（Issue #6696 静默终止判定），非既有配置迁移
-        #   2. 上游约束：无——本服务自管
-        #   3. 影响面：worker 无输出被判 silent_timeout_sigterm 的耗时阈值
-        #   4. 回退路径：env GRAPE_SILENT_TERM_SECONDS 可覆盖
-        #   5. 定案证据：<undecided: 需要 worker 无输出静默终止的耗时分布实测来收敛阈值
-        #      （过短→正常慢启动被误判静默超时，过长→真正卡死任务拖延收敛）>
+        # worker 无输出被判 silent_timeout_sigterm 的耗时阈值是暂定值：过短则正常
+        # 慢启动被误判静默超时，过长则真正卡死的任务拖延收敛。
+        # 可用 GRAPE_SILENT_TERM_SECONDS 覆盖。
+        # <undecided: 需 worker 无输出静默终止的耗时分布实测来收敛默认值>
         try:
             threshold = float(os.environ.get("GRAPE_SILENT_TERM_SECONDS", "600"))
         except (TypeError, ValueError):
