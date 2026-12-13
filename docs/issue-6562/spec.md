@@ -52,10 +52,13 @@
 最终做法是平台自己改官方技能包（`GRAPE_AUTH_READY` / `GRAPE_SESSION_TOKEN` / `GRAPE_AUTH_FILE`
 三态，任一成立即已认证），`grape` CLI 本来就优先读 `GRAPE_AUTH_FILE`（`grape_cli/config.py`）。
 
-实测改造面（以 grape-skills 仓 dev 分支全量 102 个 SKILL.md 为准）：**硬门禁 3 处**，
-分别落在 `qa-cli`、`article-qa`（SKILL.md + runbook）；`vod-cli` 本就三通道；
-另有 `org-repo-analyzer` 三处 `Bearer $GRAPE_SESSION_TOKEN` 直连需改为
-`curl -K -`（token 不进 argv）。其余 16 个包只是文档提及“CLI 自动读取”，无需改动。
+实测改造面（以 grape-skills 仓 dev 分支全量 102 个 SKILL.md 为准）：**硬门禁 8 处 /
+7 个文件**——`qa-cli`（SKILL.md 的 bash + pwsh 两段、`scripts/post_pr_report.sh` 发布前判据）、
+`article-qa`（SKILL.md + `references/article-qa-runbook.md`）、`pr`、`cloud-deploy`、
+`domain-deploy` 的表格门；`implementation` 的“通过标准/失败动作”同步为三态；
+`vod-cli` 本就三通道。另有 `org-repo-analyzer` 三处 `Bearer $GRAPE_SESSION_TOKEN` 直连
+改为 `curl -K -`（token 不进 argv）。其余包只有文档措辞与自检 echo 行需要统一
+（14 个 echo-only 包、41 个 md 措辞），不涉及门禁逻辑。
 
 生产 14 天佐证：`qa-cli`/`org-repo-analyzer` 在 scrub 引擎（aishell-dsh 413 / dsh 8）
 上共 ~421 单受影响；opencode/hermes 3,625 单本不受影响；全库“前置检查未通过”103 条里
