@@ -15045,16 +15045,16 @@ from src.domains.runtime.migrations.agent_tasks_event_seq_unmapped import (  # n
     add_agent_tasks_event_seq_unmapped as _fn_agent_tasks_event_seq_unmapped,
     verify_agent_tasks_event_seq_unmapped as _post_agent_tasks_event_seq_unmapped,
 )
-# ===== Issue #6125：归属待认领台账建表（202612120001）=====
+# ===== Issue #6125：归属待认领台账建表（202612140001）=====
 # 归属两跳全 miss 时把 (provider, platform_login, repo_key) 落台账，供认领/回填使用；
 # 新表只加进 _NEW_TABLES 对存量库无效，故必须登记本条迁移建表。
-# 取号：202612100002 已被 dev 批 agent-tasks-event-seq-unmapped 占用，本号顺延。
+# 取号：202612120001 已被 dev 的 issue6562-env-visibility-columns 占用（同号异名），顺延 202612140001。
 from src.domains.mgmt.migrations.user_attribution_pending import (  # noqa: E402
     ensure_user_attribution_pending_thin as _fn_user_attribution_pending,
     verify_user_attribution_pending_thin as _post_user_attribution_pending,
 )
 register_migration(
-    version="202612120001",
+    version="202612140001",
     name="user-attribution-pending-ledger",
     kind="safe",
     domains=("mgmt",),
