@@ -130,6 +130,41 @@ def test_sweep_judges_candidates_beyond_running_limit(monkeypatch):
     assert res["extended"] == len(running)
 
 
+def test_sweep_membership_against_real_sqlite(tmp_path, monkeypatch):
+    """真 SQL 验证：候选按 session_key 分块 IN 判定，LIMIT/ORDER BY 不再截断运行集合。"""
+    import sqlite3
+    from contextlib import contextmanager
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import env_extra_security as ees
+    from src.kernel.ports import tokens as _ports
+
+    db_path = tmp_path / "rt.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE agent_tasks (id TEXT PRIMARY KEY, status TEXT)")
+    rows = [(f"t_{i}", "done") for i in range(700)]
+    rows[650] = ("t_650", "running")
+    rows[699] = ("t_699", "dispatched")
+    conn.executemany("INSERT INTO agent_tasks VALUES (?,?)", rows)
+    conn.commit()
+
+    @contextmanager
+    def _rt_db(**kw):
+        yield conn
+
+    monkeypatch.setattr(ees, "runtime_agent_tasks_write", _rt_db)
+    monkeypatch.setattr(_ports, "session_token_list_expiring",
+                        lambda threshold, limit=2000: [(f"t_{i}", 100 + i) for i in range(700)],
+                        raising=False)
+    extended = []
+    monkeypatch.setattr(at, "extend_session_token",
+                        lambda key, ttl=None: extended.append(key) or 1)
+
+    res = svc.sweep_extend_running_session_tokens(ttl=2700, limit=500)
+    assert sorted(extended) == ["t_650", "t_699"]
+    assert res["extended"] == 2
+    conn.close()
+
+
 def test_scheduler_throttles_token_extend():
     from src.domains.runtime.engine import scheduler as sch
 
