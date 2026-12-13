@@ -1,18 +1,16 @@
-"""Issue #6711：全局 session 锁 ↔ runtime 域锁 ABBA 死锁修复与锁序护栏。
+"""Issue #6711：全局 session 锁 ↔ runtime 域锁跨族嵌套（ABBA 死锁）回归与锁序护栏。
 
-事故（prod，2026-12-13，master-002）：``bg:webhook_inbox_consume`` 持 runtime
-域锁后在 ``_insert_event_row → get_org_id_by_repo_key`` 里取全局 session 锁；
-``/api/a2a`` 持全局锁后在 ``append_guarded_a2a_event → claim_stage_guard`` 里取
-runtime 锁——成环互等 4.7h 不自愈，看门狗把两个等待者各自报成「持有者」
-（held 逐秒完全相等）。
+锁序规则：runtime 域锁内不得再取全局 session 锁（mgmt 读须在锁外预取），反向
+亦然；``DB_LOCK_ORDER_STRICT=1`` 把任何跨族嵌套 acquire 变成 ``LockOrderViolation``，
+供下方行为断言（覆盖直接与间接调用路径）。
 
 覆盖：
-1. 并发复现两路持锁方向（append_event 与「先持 session 锁再取 runtime 锁」门禁
-   方向），修复后两线程限时完成，不得死锁；
-2. 锁序断言（``DB_LOCK_ORDER_STRICT=1``）：append_event 全程不得出现跨族嵌套
-   acquire；正反两个方向的手工嵌套必须被断言命中；
-3. 看门狗归因校正：等待者不再被报成其等待锁的持有者、wait-for 环报
-   ``db_lock deadlock``、线程已死的残留持有记录被清理。
+1. 并发两路持锁方向（append_event 与「先持 session 锁再取 runtime 锁」门禁
+   方向）限时完成，不得死锁；
+2. 全部事件写入口（append_event / append_queued_a2a_event / append_comment_dedup_event）
+   在 STRICT 下全程无跨族嵌套；正反两个方向的手工嵌套必须被断言命中；
+3. 看门狗归因：等待者带 ``waiting_on`` 标注、wait-for 环报 ``db_lock deadlock``、
+   线程已死的残留持有记录被清理。
 """
 from __future__ import annotations
 
@@ -88,12 +86,22 @@ def _seed_repo_row() -> None:
         db.commit()
 
 
+def _wait_until(predicate, timeout: float = 10.0, interval: float = 0.01) -> bool:
+    """限时轮询直到 predicate 成立（替代裸 sleep 的时序敏感等待）。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False
+
+
 def test_append_event_concurrent_with_session_then_runtime_holder():
     """两路持锁方向并发：append_event 与「持 session 锁→取 runtime 锁」不得死锁。
 
-    门禁线程先持全局 session 锁（模拟 append_guarded_a2a_event 原方向），消费
-    线程跑完整 append_event（bg 消费路径）。修复前 append_event 在 runtime 锁内
-    取 session 锁 → 与门禁方向成环（ABBA），两线程永久互等。
+    门禁线程先持全局 session 锁（模拟 append_guarded_a2a_event 的锁段方向），消费
+    线程跑完整 append_event（bg 消费路径）。append_event 若在锁内等 session 锁，
+    与门禁方向成环，两线程永久互等。
     """
     from src.kernel.session_manager import db_lock as session_lock
     from src.domains.runtime.event_store import db_lock as rt_lock
@@ -105,7 +113,7 @@ def test_append_event_concurrent_with_session_then_runtime_holder():
     gate_done = threading.Event()
 
     def gate_thread():
-        with session_lock:  # 先持全局锁（门禁原方向）
+        with session_lock:  # 先持全局锁（门禁锁段方向）
             gate_held.set()
             gate_release.wait(30)
             with rt_lock:  # 再取 runtime 锁（claim_stage_guard 方向）
@@ -127,7 +135,8 @@ def test_append_event_concurrent_with_session_then_runtime_holder():
     gate.start()
     consumer.start()
     assert gate_held.wait(5), "门禁线程应先持全局锁"
-    time.sleep(0.3)  # 让消费线程推进到等锁点（无论修复前后它都会先撞全局锁持有者）
+    # 等消费线程推进到等锁点（无论锁序如何它都会先撞全局锁持有者）
+    assert _wait_until(lambda: consumer.ident in dlm._WAITING), "消费线程未到达等锁点"
     gate_release.set()
     consumer.join(20)
     gate.join(20)
@@ -178,8 +187,8 @@ def test_append_guarded_event_runs_entirely_on_runtime_lock():
 def test_strict_mode_append_event_never_nests_session_lock(monkeypatch):
     """锁序断言：STRICT=1 下 append_event 全程不得出现跨族嵌套 acquire。
 
-    修复前 append_event 在 runtime 锁内经 get_org_id_by_repo_key 取 session 锁，
-    该 acquire 会抛 LockOrderViolation；修复后 org 预取在锁外完成，无嵌套。
+    org 预取若在 runtime 锁内进行（经 get_org_id_by_repo_key 取 session 锁），
+    该 acquire 会当场抛 LockOrderViolation——行为断言，间接调用同样命中。
     """
     from src.domains.runtime.event_store import append_event
     _seed_repo_row()
@@ -191,6 +200,25 @@ def test_strict_mode_append_event_never_nests_session_lock(monkeypatch):
     assert seq > 0
 
 
+def test_strict_mode_queue_and_comment_dedup_entries_never_nest_session_lock(monkeypatch):
+    """锁序断言：STRICT=1 下排队与评论去重两个写入口同样全程无跨族嵌套。"""
+    from src.domains.runtime.event_store import (
+        append_comment_dedup_event, append_queued_a2a_event)
+    _seed_repo_row()
+    monkeypatch.setenv(dlm.ORDER_STRICT_ENV, "1")
+    queued_seq = append_queued_a2a_event(
+        REPO_KEY, issue_id="#5", agent_type="coding",
+        title="A2A: coding", summary="排队写入口断言",
+        payload={"issue_number": "5"}, context_key="ctx-6711-strict-q")
+    dedup_seq = append_comment_dedup_event(
+        REPO_KEY, event_type="issue_comment", title="#6711 去重断言",
+        issue_id="#5", source="gitcode", agent_type="issue", actor="tester",
+        dedup={"comment_id": "c-6711", "content_hash": "h-6711",
+               "ts": time.time(), "window_seconds": 60})
+    assert queued_seq > 0, "排队写入口应在锁外预取 org 并成功落库"
+    assert dedup_seq > 0, "评论去重写入口应在锁外预取 org 并成功落库"
+
+
 def test_order_guard_flags_both_directions(monkeypatch):
     """正反两个方向的手工嵌套都必须被断言命中（global→domain 与 domain→global）。"""
     from src.kernel.owner_db import owner_lock
@@ -198,11 +226,11 @@ def test_order_guard_flags_both_directions(monkeypatch):
     rt = owner_lock("runtime")
     monkeypatch.setenv(dlm.ORDER_STRICT_ENV, "1")
 
-    with rt:  # 持 domain:runtime 再取 session 锁（事故方向 A）
+    with rt:  # 持 domain:runtime 再取 session 锁（方向 A：域锁内取全局锁）
         with pytest.raises(dlm.LockOrderViolation):
             with session_lock:
                 pass  # pragma: no cover - 不应到达
-    with session_lock:  # 持 session 再取 domain:runtime（事故方向 B）
+    with session_lock:  # 持 session 再取 domain:runtime（方向 B：全局锁内取域锁）
         with pytest.raises(dlm.LockOrderViolation):
             with rt:
                 pass  # pragma: no cover - 不应到达
@@ -222,7 +250,11 @@ def test_lock_order_violation_logged_with_dedup(monkeypatch):
 
 
 def test_insert_event_row_keeps_org_resolution_outside_lock():
-    """静态校验：_insert_event_row 体内不再出现 mgmt/org 解析（组织归属由锁外预取传入）。"""
+    """静态校验：_insert_event_row 体内不出现 mgmt/org 解析，org 由锁外预取传入。
+
+    行为层由 STRICT 模式三个写入口的断言承担（含间接调用路径）；本断言补锁内
+    不留解析余地的结构面。
+    """
     from src.domains.runtime import event_store as es
     body = inspect.getsource(es._insert_event_row)
     assert "get_org_id_by_repo_key" not in body
@@ -259,7 +291,19 @@ def test_watchdog_annotates_waiter_and_detects_deadlock(monkeypatch, quiesced_wa
     assert t1_acquired.wait(5)
     t2.start()
     assert t2_acquired.wait(5)
-    time.sleep(0.2)
+    # 两线程都已进入各自的 acquire 等待点、持有时长超过看门狗阈值后再扫描
+    assert _wait_until(
+        lambda: t1.ident in dlm._WAITING and t2.ident in dlm._WAITING), \
+        "两线程应互相等待"
+    threshold = dlm.watchdog_hold_s()
+
+    def _held_s(tid):
+        return next((time.perf_counter() - float(s.get("since") or 0)
+                     for s in dlm.snapshot() if s.get("tid") == tid), 0.0)
+
+    assert _wait_until(lambda: _held_s(t1.ident) >= threshold
+                       and _held_s(t2.ident) >= threshold), \
+        "两线程持有时长应超过看门狗阈值"
     try:
         hits = dlm.watchdog_scan()
     finally:
@@ -280,7 +324,7 @@ def test_watchdog_annotates_waiter_and_detects_deadlock(monkeypatch, quiesced_wa
 
 
 def test_waiter_is_not_reported_as_holder_of_the_lock_it_waits():
-    """等待者不再被报成其等待锁的持有者（事故里的 holder 归因失真形态）。"""
+    """等待者不得被报成其等待锁的持有者（holder 归因失真形态）。"""
     from src.kernel.owner_db import owner_lock
     from src.kernel.session_manager import db_lock as session_lock
     rt = owner_lock("runtime")
@@ -292,7 +336,9 @@ def test_waiter_is_not_reported_as_holder_of_the_lock_it_waits():
 
     t = threading.Thread(target=waiter_thread, name="bg:waiter", daemon=True)
     t.start()
-    time.sleep(0.2)
+    assert _wait_until(
+        lambda: any(s.get("tid") == t.ident for s in dlm.snapshot())), \
+        "等待者应先持有 runtime 锁"
     try:
         # rt 被 waiter 持有；主线程等 rt → 它不是 session 锁的持有者，
         # session 锁的 holder 描述不得把主线程（等待者）算进去。
