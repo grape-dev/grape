@@ -38,6 +38,11 @@ _AGENT_NAME_MAP = {
     "qa": "QA", "sre": "SRE", "chat": "Chat",
 }
 
+# 死链哨兵（Issue #6702）：本地文件已不存在的 knowledge 行在 sync 时把 obs_key
+# 置为该值，行随之移出 obs_key 为空的扫描集。所有读取 obs_key 的代码都必须把
+# 该值当作「无 OBS 对象」处理，不得当作真实 key 去读/删 OBS。
+OBS_KEY_NOT_FOUND = "__not_found__"
+
 def derive_knowledge_name(scope: str, agent_type: str = "",
                           issue_num: int = 0, file_path: str = "") -> str:
     """按 scope 规则推导知识 name。
@@ -192,8 +197,6 @@ _knowledge_cache_lock = threading.Lock()
 
 KNOWLEDGE_CACHE_MAX = int(os.environ.get("KNOWLEDGE_CACHE_MAX", "1000"))  # 最大缓存条数，可配置
 
-_sync_not_found: set[int] = set()  # sync_loop 文件不存在的记录 ID（跳过重复处理）
-
 def read_with_cache(storage_key: str, db_hash: str) -> str | None:
     """从内存缓存或 OBS 存储读取知识正文（hash 比对保证一致性）。
 
@@ -240,6 +243,8 @@ def read_entry_content(repo_key: str, obs_key: str, file_path: str, content_hash
     obs_key 非空走 OBS（优先 hash 缓存），否则走本地文件。失败返回空串。
     routes 层和 prompt_builder 都应调用此函数，不应跨层依赖 routes。
     """
+    if obs_key == OBS_KEY_NOT_FOUND:
+        obs_key = ""
     if obs_key:
         try:
             if content_hash:
@@ -337,6 +342,9 @@ def _query_knowledge_obs(repo_key: str, scope: str, agent_type: str, issue_num: 
         with db_lock:
             row = db.cursor().execute(sql, params).fetchone()
         if row:
+            # 死链哨兵行（Issue #6702）视同无 OBS 记录，调用方走本地文件兜底
+            if (row[0] or "") == OBS_KEY_NOT_FOUND:
+                return "", ""
             return (row[0] or "", row[1] or "")
     except Exception:
         pass
@@ -962,16 +970,15 @@ def _knowledge_sync_pass(storage):
             c = db.cursor()
             rows = c.execute(
                 "SELECT id, file_path, scope, repo_key, agent_type, issue_num "
-                "FROM agent_shared_knowledge WHERE (obs_key='' OR obs_key IS NULL) AND id>? ORDER BY id LIMIT 500",
-                (cursor,)
+                "FROM agent_shared_knowledge WHERE (obs_key='' OR obs_key IS NULL) "
+                "AND (obs_key IS NULL OR obs_key<>?) AND id>? ORDER BY id LIMIT 500",
+                (OBS_KEY_NOT_FOUND, cursor,)
             ).fetchall()
             _scanned += len(rows)
         if not rows:
             break
         for row in rows:
             rid, file_path, scope, repo_key, agent_type, issue_num = row
-            if rid in _sync_not_found:
-                continue
             try:
                 # 兼容 file_path 格式：write_knowledge/builder 用 WORKSPACE_DIR 相对（含 provider 前缀），
                 # member 文档：用 file_path 生成
@@ -983,8 +990,20 @@ def _knowledge_sync_pass(storage):
                 else:
                     full_path = os.path.join(_ws_repo, file_path)
                 if not os.path.isfile(full_path):
-                    _sync_not_found.add(rid)
-                    log.error(f"[knowledge] sync skip id={rid}: file not found {full_path} (repo may be deleted)")
+                    # 死链持久标记（Issue #6702）：obs_key 置哨兵后该行移出
+                    # obs_key 为空的扫描集，重启/多实例不再重放；写库失败才记 ERROR，
+                    # 成功只发一次 WARNING（下一轮扫描不再取回该行）。
+                    try:
+                        with db_lock:
+                            db.cursor().execute(
+                                "UPDATE agent_shared_knowledge SET obs_key=?, "
+                                "updated_at=datetime('now') WHERE id=?",
+                                (OBS_KEY_NOT_FOUND, rid))
+                            db.commit()
+                    except Exception as e:
+                        log.error(f"[knowledge] sync mark dead link failed id={rid}: {e}")
+                    else:
+                        log.warning(f"[knowledge] sync skip id={rid}: file not found {full_path} (repo may be deleted)")
                     continue
                 content = ""
                 with open(full_path, encoding="utf-8") as f:
@@ -1043,7 +1062,10 @@ def _knowledge_sync_pass(storage):
     with db_lock:
         c3 = db.cursor()
         remaining = c3.execute(
-            "SELECT COUNT(*) FROM agent_shared_knowledge WHERE obs_key='' OR obs_key IS NULL"
+            "SELECT COUNT(*) FROM agent_shared_knowledge "
+            "WHERE (obs_key='' OR obs_key IS NULL) "
+            "AND (obs_key IS NULL OR obs_key<>?)",
+            (OBS_KEY_NOT_FOUND,)
         ).fetchone()[0]
     if remaining == 0:
         log.info("[knowledge] sync complete, all data migrated to OBS")

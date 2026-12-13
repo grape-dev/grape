@@ -26,6 +26,10 @@ from src.domains.mgmt.autopilot_state import (  # noqa: F401
     reason_for_state,
 )
 
+# 死链哨兵（Issue #6702）：与 src.domains.mgmt.knowledge.OBS_KEY_NOT_FOUND 同一值，
+# 在此导入以避免字符串重复定义漂移。
+from src.domains.mgmt.knowledge import OBS_KEY_NOT_FOUND  # noqa: E402
+
 from typing import Any
 
 from src.kernel import db_registry
@@ -676,23 +680,30 @@ def list_all_user_ids() -> list[str]:
 
 
 def list_baseline_knowledge_files(repo_key: str) -> list[tuple]:
-    """基线知识（scope='baseline'）的 (file_path, obs_key)，按 id 倒序。"""
+    """基线知识（scope='baseline'）的 (file_path, obs_key)，按 id 倒序。
+
+    死链哨兵行（Issue #6702）无真实 OBS 对象，不随文件返回。
+    """
     return fetch_rows(
         "agent_shared_knowledge", ["file_path", "obs_key"],
-        "repo_key=%s AND scope='baseline' AND obs_key<>'' AND obs_key IS NOT NULL AND archived=0",
-        (repo_key,), "id DESC",
+        "repo_key=%s AND scope='baseline' AND obs_key<>'' AND obs_key IS NOT NULL "
+        "AND obs_key<>%s AND archived=0",
+        (repo_key, OBS_KEY_NOT_FOUND), "id DESC",
     )
 
 
 def list_knowledge_obs_keys(repo_key: str, scope: str, agent_type: str, issue_num: int) -> list[str]:
-    """按（仓库/scope/agent/issue）取非空 obs_key（事件清理时删对象用）。"""
+    """按（仓库/scope/agent/issue）取非空 obs_key（事件清理时删对象用）。
+
+    死链哨兵不是 OBS 对象键（Issue #6702），不得进入删除清单。
+    """
     rows = fetch_rows(
         "agent_shared_knowledge", ["obs_key"],
         "repo_key=%s AND scope=%s AND agent_type=%s AND issue_num=%s "
-        "AND obs_key<>'' AND obs_key IS NOT NULL",
-        (repo_key, scope, agent_type, issue_num), "id DESC",
+        "AND obs_key<>'' AND obs_key IS NOT NULL AND obs_key<>%s",
+        (repo_key, scope, agent_type, issue_num, OBS_KEY_NOT_FOUND), "id DESC",
     )
-    return [r[0] for r in rows if r[0]]
+    return [r[0] for r in rows if r[0] and r[0] != OBS_KEY_NOT_FOUND]
 
 
 def get_autopilot_task_brief(task_id: int) -> tuple | None:
@@ -2699,10 +2710,11 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id FROM grape_accounts WHERE LOWER(username)=LOWER(?) LIMIT 1"),
     # baseline 知识文件行（project-info 的 OBS 分支）：原 `list_baseline_knowledge_files` 是
     # 只对自有 DSN 可用的 `%s` 查法，单库拓扑走调用方本地兜底 SQL（跨域引用来源）；
-    # 列序 / 谓词 / ORDER BY id DESC 与原语句逐字一致。
+    # 列序 / 谓词 / ORDER BY id DESC 与原语句逐字一致，并同样排除死链哨兵（Issue #6702）。
     "knowledge_baseline_files": (
         "SELECT file_path, obs_key FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope='baseline' AND obs_key!='' AND obs_key IS NOT NULL "
+        f"AND obs_key<>'{OBS_KEY_NOT_FOUND}' "
         "AND archived=0 ORDER BY id DESC"),
     # ── 仓库级 bot token 与登录名（kernel/token_resolver 第 2 级策略）──
     # 原实现在 kernel 里直连进程主库：三库拓扑下进程库没有 managed_repos（无视图 → 1146，
