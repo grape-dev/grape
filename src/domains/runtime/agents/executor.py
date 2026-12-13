@@ -1459,7 +1459,7 @@ def _env_vis_file_lock(d: str, name: str):
         return
     fh = None
     try:
-        fh = open(os.path.join(d, f".{name}.lock"), "a+")
+        fh = open(os.path.join(d, f".{name}.lock"), "a+", encoding="utf-8")
         fcntl.flock(fh, fcntl.LOCK_EX)
     except Exception:
         if fh:

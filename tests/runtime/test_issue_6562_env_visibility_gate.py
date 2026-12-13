@@ -9,6 +9,8 @@ import time
 
 import pytest
 
+import pytest
+
 from src.domains.runtime.engine import service as svc
 from src.domains.runtime.migrations.env_visibility_columns import MIGRATION
 
@@ -63,6 +65,13 @@ def test_unparsable_time_allows():
 
 def test_runtime_id_zero_allows():
     assert svc._env_visibility_allows(0) is True
+
+
+@pytest.fixture(autouse=True)
+def _reset_gate_latch(monkeypatch):
+    """闸门闭锁标记是模块级状态，全量跑时会被别的用例/真实库置位；用例内固定为未闭锁。"""
+    from src.domains.runtime.engine import service as _svc
+    monkeypatch.setattr(_svc, "_env_vis_columns_missing", False, raising=False)
 
 
 def test_contract_fail_blocks(monkeypatch):
