@@ -193,17 +193,15 @@ class LockOrderViolation(RuntimeError):
 # ===== 锁序护栏（Issue #6711）=====
 #
 # 全局 session_manager.db_lock 与域 owner_lock(*) 互相嵌套即 ABBA 潜在死锁：
-# 一路「runtime 锁内取全局锁」（事故：append_event → get_org_id_by_repo_key），
-# 另一路「全局锁内取 runtime 锁」（append_guarded_a2a_event → claim_stage_guard），
-# 两线程的 held 逐秒相等、永久互等。锁序固定为两者**不嵌套**：新代码要么把
-# 跨域读移出域锁（预取），要么把全局锁段拆开。护栏只区分 global/domain 两族，
-# 域间（runtime↔mgmt）互嵌不在本护栏范围。
+# 两线程各持一族锁再等另一族，永久互等。锁序固定为两者**不嵌套**：跨域读须
+# 移出域锁（预取），全局锁段须拆开。护栏只区分 global/domain 两族，域间
+# （runtime↔mgmt）互嵌不在本护栏范围。
 ORDER_STRICT_ENV = "DB_LOCK_ORDER_STRICT"
 ORDER_DEDUP_ENV = "DB_LOCK_ORDER_DEDUP_S"
 _ORDER_REPORTED: dict[str, float] = {}
 _ORDER_REPORTED_LOCK = threading.Lock()
 
-# 等待者登记（Issue #6711 归因校正）：tid -> {lock, lock_name, owner, since}。
+# 等待者登记（Issue #6711）：tid -> {lock, lock_name, owner, since}。
 # 一线程同一时刻至多阻塞在一个 acquire 上，故按 tid 单值即可；配合 _STATE 的
 # 持有信息构成 wait-for 图，看门狗据此区分「持有者 / 等待者 / 死锁对」。
 _WAITING: dict[int, dict] = {}
@@ -388,7 +386,7 @@ def complete_lock_retry(seconds: float | None = None):
 # locks/owners 与 depth 同步维护：locks 是本线程未释放的 TrackedRLock 实例栈
 # （含同锁重入，每 acquire 一项），owners 为对应 acquire 时刻的 owner 标签。
 # 看门狗据此知道每条持有记录属于**哪把锁**——「runtime 锁内等全局锁」的线程
-# 不再被归因为全局锁的持有者（Issue #6711 归因校正）。
+# 不会被归因为全局锁的持有者（Issue #6711）。
 _STATE: dict[int, dict] = {}
 _STATE_GUARD = threading.Lock()
 # owner -> (holder_child, holds_child)：避免每次 acquire 都走 prometheus 的 label 查找
@@ -1137,29 +1135,11 @@ def _holder_stack(tid: Any, limit: int = _WATCHDOG_STACK_FRAMES) -> list[str]:
         return [f"<stack-dump-failed: {_e}>"]
 
 
-def _purge_residual_holder_entries() -> int:
-    """清掉持有者线程已退出的残留记录（Issue #6711 归因校正）。
-
-    线程对象随 acquire 存入持有记录：线程已死而记录仍在（tid 复用前的窗口），
-    看门狗会把幽灵报成持有者。只清 thread 存在且 !is_alive() 的记录——缺
-    thread 键的旧形态记录（fork 残留/外部构造）交给 reset_after_fork。返回条数。
-    """
-    removed = 0
-    with _STATE_GUARD:
-        for tid in [k for k, v in _STATE.items() if v.get("depth", 0) > 0]:
-            thread = _STATE[tid].get("thread")
-            if thread is not None and not thread.is_alive():
-                _STATE.pop(tid, None)
-                removed += 1
-    return removed
-
-
 def _detect_deadlock_cycles(now: float) -> list[dict]:
     """wait-for 图找环：持有者互相等待即真死锁，显式报出参与方（Issue #6711）。
 
-    事故形态：两线程各持一把锁又在等对方的锁，看门狗只能把它们各自报成
-    「持有者」且 held 逐秒相等，归因失真。等待侧来自 ``_WAITING``（acquire
-    阻塞中的线程），持有侧来自 ``_STATE.locks``；环按参与方 tid 集合去重。
+    等待侧来自 ``_WAITING``（acquire 阻塞中的线程），持有侧来自
+    ``_STATE.locks``；环按参与方 tid 集合去重。
     """
     waiting = _waiting_snapshot()
     if not waiting:
@@ -1239,86 +1219,119 @@ def _report_deadlock(cycle_participants: list[int]) -> None:
         _dbg.debug("db_lock deadlock log failed: %s", _le)
 
 
+def _purge_residual_holders_with_log() -> None:
+    """清掉持有者线程已退出的残留记录并对条数留 WARNING（Issue #6711）。
+
+    线程对象随 acquire 存入持有记录：线程已死而记录仍在（tid 复用前的窗口），
+    看门狗会把幽灵报成持有者。只清 thread 存在且 !is_alive() 的记录——缺
+    thread 键的旧形态记录（fork 残留/外部构造）交给 reset_after_fork。
+    """
+    removed = 0
+    with _STATE_GUARD:
+        for tid in [k for k, v in _STATE.items() if v.get("depth", 0) > 0]:
+            thread = _STATE[tid].get("thread")
+            if thread is not None and not thread.is_alive():
+                _STATE.pop(tid, None)
+                removed += 1
+    if not removed:
+        return
+    try:
+        _log().warning(
+            "db_lock watchdog: %d residual holder entry(s) removed "
+            "(holder thread exited without release, Issue #6711)", removed,
+            extra={"db_lock_residual_cleaned": removed},
+        )
+    except Exception as _le:  # pragma: no cover
+        _dbg.debug("db_lock residual log failed: %s", _le)
+
+
+def _lock_names_of(st: dict) -> list[str]:
+    """持有记录 ``locks`` 里的锁名集合（去重，无名锁不列出）。"""
+    names: list[str] = []
+    for lk in (st.get("locks") or []):
+        nm = getattr(lk, "_name", "") or ""
+        if nm and nm not in names:
+            names.append(nm)
+    return names
+
+
+def _report_overhold(st: dict, held: float, now: float, dedup_s: float,
+                     waiting: dict) -> dict | None:
+    """单条超阈值持有上报：owner 去重后打 ERROR（含持锁栈与等待标注），返回 hit。
+
+    ``waiting`` 为 ``_WAITING`` 快照；命中线程同时在等锁时 hit 带 ``waiting_on``
+    ——持有者同时是等待者即死锁参与方，不会被平铺报成单纯的持有者
+    （Issue #6711）。窗口内已上报过的 owner 返回 None。
+    """
+    owner = str(st.get("owner") or "-")
+    with _WATCHDOG_REPORTED_LOCK:
+        last = _WATCHDOG_REPORTED.get(owner)
+        if last is not None and (now - last) < dedup_s:
+            return None
+        _WATCHDOG_REPORTED[owner] = now
+    stack = _holder_stack(st.get("tid"))
+    wait = waiting.get(st.get("tid")) or {}
+    lock_names = _lock_names_of(st)
+    hit = {"owner": owner, "rid": st.get("rid") or "-", "held_s": round(held, 3),
+           "depth": st.get("depth", 1), "tid": st.get("tid"), "stack": stack,
+           "locks": lock_names, "waiting_on": str(wait.get("lock_name") or ""),
+           "waiting_owner": str(wait.get("owner") or "")}
+    if _WATCHDOG_HITS_METRIC is not None:
+        try:
+            _WATCHDOG_HITS_METRIC.labels(owner=owner).inc()
+        except Exception as _me:  # pragma: no cover
+            _dbg.debug("db_lock watchdog metric failed: %s", _me)
+    try:
+        _log().error(
+            "db_lock watchdog: held=%.2fs owner=%s#%s depth=%s locks=%s "
+            "waiting_on=%s holder_stack=\n%s",
+            held, owner, st.get("rid") or "-", st.get("depth", 1),
+            ",".join(lock_names) or "-", hit["waiting_on"] or "-",
+            "\n".join(stack),
+            extra={"db_lock_held_s": round(held, 3), "db_lock_owner": owner,
+                   "db_lock_holder_tid": st.get("tid"),
+                   "db_lock_holder_locks": lock_names,
+                   "db_lock_waiting_on": hit["waiting_on"]},
+        )
+    except Exception as _le:  # pragma: no cover
+        _dbg.debug("db_lock watchdog log failed: %s", _le)
+    return hit
+
+
+def _prune_dedup_table(table: dict, guard: threading.Lock, now: float,
+                       dedup_s: float) -> None:
+    """裁剪去重表：窗口取 ``max(dedup_s, 60s)``（Issue #6711 与超时日志路径同口径）。
+
+    恒定裁剪而非仅 ``dedup_s > 0`` 时裁剪：``DB_LOCK_WATCHDOG_DEDUP_S=0``（关闭
+    去重）下表只增不减；owner 基数有界，影响小，但各去重路径口径必须一致。
+    """
+    with guard:
+        for key in [k for k, ts in table.items()
+                    if (now - ts) >= max(dedup_s, 60.0)]:
+            table.pop(key, None)
+
+
 def watchdog_scan(now: float | None = None) -> list[dict]:
     """单次扫描：对持有超阈值的 owner 打 ERROR + 持锁栈，返回本次上报记录（测试用）。
 
-    Issue #6711 归因校正后，每条上报额外携带 ``locks``（该线程持有哪些锁）与
-    ``waiting_on``（它此刻在等谁——持有者同时是等待者即死锁参与方，不再被
-    平铺报成单纯的持有者）；扫描同时清掉线程已死的残留持有记录并做 wait-for
-    环检测（``db_lock deadlock`` ERROR）。
+    每条上报携带 ``locks``（该线程持有哪些锁）与 ``waiting_on``（它此刻在等
+    谁）；扫描同时清掉线程已死的残留持有记录并做 wait-for 环检测
+    （``db_lock deadlock`` ERROR）。
     """
     hold_s = watchdog_hold_s()
     dedup_s = watchdog_dedup_s()
     if hold_s <= 0:  # 0/负数 = 看门狗关闭
         return []
     now = time.perf_counter() if now is None else float(now)
-    residual = _purge_residual_holder_entries()
-    if residual:
-        try:
-            _log().warning(
-                "db_lock watchdog: %d residual holder entry(s) removed "
-                "(holder thread exited without release, Issue #6711)", residual,
-                extra={"db_lock_residual_cleaned": residual},
-            )
-        except Exception as _le:  # pragma: no cover
-            _dbg.debug("db_lock residual log failed: %s", _le)
-    hits: list[dict] = []
+    _purge_residual_holders_with_log()
     waiting = _waiting_snapshot()
-    for st in snapshot():
-        held = now - float(st.get("since") or now)
-        if held < hold_s:
-            continue
-        owner = str(st.get("owner") or "-")
-        with _WATCHDOG_REPORTED_LOCK:
-            last = _WATCHDOG_REPORTED.get(owner)
-            if last is not None and (now - last) < dedup_s:
-                continue
-            _WATCHDOG_REPORTED[owner] = now
-        stack = _holder_stack(st.get("tid"))
-        wait = waiting.get(st.get("tid")) or {}
-        lock_names = []
-        for lk in (st.get("locks") or []):
-            nm = getattr(lk, "_name", "") or ""
-            if nm and nm not in lock_names:
-                lock_names.append(nm)
-        hit = {"owner": owner, "rid": st.get("rid") or "-", "held_s": round(held, 3),
-               "depth": st.get("depth", 1), "tid": st.get("tid"), "stack": stack,
-               "locks": lock_names, "waiting_on": str(wait.get("lock_name") or ""),
-               "waiting_owner": str(wait.get("owner") or "")}
-        hits.append(hit)
-        if _WATCHDOG_HITS_METRIC is not None:
-            try:
-                _WATCHDOG_HITS_METRIC.labels(owner=owner).inc()
-            except Exception as _me:  # pragma: no cover
-                _dbg.debug("db_lock watchdog metric failed: %s", _me)
-        try:
-            _log().error(
-                "db_lock watchdog: held=%.2fs owner=%s#%s depth=%s locks=%s "
-                "waiting_on=%s holder_stack=\n%s",
-                held, owner, st.get("rid") or "-", st.get("depth", 1),
-                ",".join(lock_names) or "-", hit["waiting_on"] or "-",
-                "\n".join(stack),
-                extra={"db_lock_held_s": round(held, 3), "db_lock_owner": owner,
-                       "db_lock_holder_tid": st.get("tid"),
-                       "db_lock_holder_locks": lock_names,
-                       "db_lock_waiting_on": hit["waiting_on"]},
-            )
-        except Exception as _le:  # pragma: no cover
-            _dbg.debug("db_lock watchdog log failed: %s", _le)
+    hits = [hit for st in snapshot()
+            if (held := now - float(st.get("since") or now)) >= hold_s
+            and (hit := _report_overhold(st, held, now, dedup_s, waiting))]
     for cyc in _detect_deadlock_cycles(now):
         _report_deadlock(cyc["participants"])
-    # 去重表裁剪：与超时日志路径（``_on_budget_exhausted``）同口径恒定裁剪。
-    # 只在 ``dedup_s > 0`` 时才裁剪的话，``DB_LOCK_WATCHDOG_DEDUP_S=0``（关闭去重）
-    # 下这张表只增不减（owner 基数有界，影响小，但两条路径口径必须一致）。
-    with _WATCHDOG_REPORTED_LOCK:
-        stale = [k for k, ts in _WATCHDOG_REPORTED.items() if (now - ts) >= max(dedup_s, 60.0)]
-        for key in stale:
-            _WATCHDOG_REPORTED.pop(key, None)
-    with _DEADLOCK_REPORTED_LOCK:
-        stale = [k for k, ts in _DEADLOCK_REPORTED.items()
-                 if (now - ts) >= max(dedup_s, 60.0)]
-        for key in stale:
-            _DEADLOCK_REPORTED.pop(key, None)
+    _prune_dedup_table(_WATCHDOG_REPORTED, _WATCHDOG_REPORTED_LOCK, now, dedup_s)
+    _prune_dedup_table(_DEADLOCK_REPORTED, _DEADLOCK_REPORTED_LOCK, now, dedup_s)
     return hits
 
 

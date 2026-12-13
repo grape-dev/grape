@@ -413,9 +413,8 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
 
     门禁复查、阶段守卫（``claim_stage_guard``）、fingerprint 台账与事件落库全部
     落在 runtime 域，原子段由 **runtime 域锁**串起——门禁查询与事件插入分属不同
-    锁段会导致并发同键双落库。原实现持进程级 session db_lock 包整段，在锁内再取
-    runtime 锁（全局→域），与 ``append_event`` 侧「域→全局」方向成环（Issue #6711
-    线上 ABBA 死锁）；域锁在 runtime 域上语义等价且不再跨锁族嵌套。
+    锁段会导致并发同键双落库。整段嵌套进程级 session 锁即跨锁族嵌套（Issue #6711
+    锁序护栏禁止的形态），跨域读一律在锁段外预取。
     ``exclude_seq`` 透传到三次复查，确保手动补发（a2a-redo）在原子阶段仍能
     排除源事件自身（Issue #1962）。
     返回 ``(kind, value)``：
@@ -435,8 +434,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
     from src.domains.runtime.event_store import db_lock as _rt_lock
     from src.domains.runtime.event_store import _repo_org_id
     from src.api.event_store import append_event
-    # Issue #6711：org 预取必须在 runtime 锁段外——append_event 的 mgmt 归属读走
-    # 进程级 session 锁，锁内调用即「域→全局」嵌套（与门禁原「全局→域」方向成环）。
+    # org 预取在锁段外：mgmt 归属读持进程级 session 锁，锁内调用即跨族嵌套（#6711）。
     _org_id = _repo_org_id(repo_key)
     with _rt_lock:
         _dup = find_window_duplicate(

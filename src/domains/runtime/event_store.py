@@ -221,11 +221,11 @@ def payload_size_guard(payload_bytes: int, event_type: str, repo_key: str,
 
 
 def _repo_org_id(repo_key: str) -> str:
-    """事件落库的 org 归属（Issue #6711 锁序：必须在 runtime 锁外预取）。
+    """事件落库的 org 归属；必须在 runtime 域锁外调用（Issue #6711 锁序）。
 
-    managed_repos 读在 mgmt 侧持进程级 session db_lock；若在 ``db_pair("runtime")``
-    锁内取，与 a2a 派发门禁「session 锁→runtime 锁」的取锁方向构成环（ABBA，
-    #6711 线上 4.7h 死锁）。读取失败按未归属处理——事件写入不因 mgmt 读抖动失败。
+    managed_repos 读在 mgmt 侧持进程级 session db_lock，在 runtime 域锁内取即
+    跨锁族嵌套（锁序护栏禁止的形态）。读取失败按未归属处理——事件写入不因
+    mgmt 读抖动失败。
     """
     try:
         from src.domains.mgmt.public import get_org_id_by_repo_key
@@ -640,8 +640,6 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     # Issue #1497：终态 INSERT 同事务写 completed_at（已有非空值由调用方显式传入保留）
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:
         completed_at = utc_now_iso()
-    # Issue #6711：org 归属在 runtime 锁外预取——锁内的 mgmt 读会与 a2a 门禁
-    # 的「session 锁→runtime 锁」方向成环（ABBA 死锁）。
     if org_id is None:
         org_id = _repo_org_id(repo_key)
     _org_id = str(org_id or "")
@@ -726,7 +724,6 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
         _qmeta = {}
     _qmeta["context_key"] = context_key
     _payload["_a2a_queue"] = _qmeta
-    # Issue #6711：org 归属在 runtime 锁外预取（锁内 mgmt 读即 ABBA 边）。
     _org_id = _repo_org_id(repo_key)
     with db_lock:
         _replay_round = 0
@@ -2058,7 +2055,6 @@ def append_comment_dedup_event(repo_key: str, *, event_type: str, title: str, is
         }
     }
     _seq = 0
-    # Issue #6711：org 归属在 runtime 锁外预取（锁内 mgmt 读即 ABBA 边）。
     _org_id = _repo_org_id(repo_key)
     with db_lock:
         try:
