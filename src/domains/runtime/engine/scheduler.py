@@ -235,6 +235,11 @@ ZOMBIE_OFFLINE_GRACE_SECONDS = int(os.environ.get("ZOMBIE_OFFLINE_GRACE_SECONDS"
 _NO_PROGRESS_SCAN_FAILURE_STREAK = 0
 _NO_PROGRESS_SCAN_FAILURE_ALERT_THRESHOLD = 5
 
+# Issue #6705：服务端任务超时巡检模式。enforce（默认）按 started_at + total_budget 收口；
+# shadow 只写观测诊断、不改状态（上线首轮影子观察）；off 关闭巡检。
+TASK_TIMEOUT_SWEEP_MODE_ENV = "RUNTIME_TASK_TIMEOUT_SWEEP_MODE"
+_TASK_TIMEOUT_SWEEP_MODES = ("enforce", "shadow", "off")
+
 # Issue #1546：派发协程尚未 enqueue_task 落库时回收器已开跑，年轻执行（<120s）本轮跳过回收，
 # 避免「回收器抢在真任务落库前判定终态」的竞态；时区解析规则同 _get_exec_agent_task。
 # 窗口来源：Issue #1546 中派发链路（pick_engine → enqueue_task → 回写 execution）的落库时延，
@@ -3436,15 +3441,21 @@ def _fail_exec_for_agent_task(task_id, error: str, error_code: str = "") -> int:
     return marked
 
 
-def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
+def _finalize_running_task(task_id, started_at, diagnostic, *, status,
+                           failure_phase, log_tag):
+    """乐观 started_at 收口公共核：读 running 行→追加诊断→CAS 写终态→落库后二次确认。
+
+    返回 ``(runtime_id, errs)`` 表示本次确为终态写者；返回 ``None`` 表示该执行
+    已被并发收口（或读/写失败），调用方不得再做后续 exec/指标副作用。
+    """
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, parse_task_errors,
     )
     try:
         from src.domains.runtime.engine.service import update_task_status
     except Exception as e:
-        log.warning(f"no_progress: import update_task_status failed: {e}")
-        return False
+        log.warning(f"{log_tag}: import update_task_status failed: {e}")
+        return None
     try:
         with db_lock:
             row = db.cursor().execute(
@@ -3453,25 +3464,19 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
                 "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
                 (task_id, started_at, started_at)).fetchone()
             if not row:
-                return False
+                return None
             _raw_errors, _runtime_id = row
             errs = parse_task_errors(_raw_errors)
             errs.append(dict(diagnostic))
-            # Issue #4846：收口归属 = 当前 runtime_id（仍在引擎上执行时）优先，
-            # 否则回退重派时保留在 errors 诊断槽的 last_runtime_id——重派归零后
-            # 未被再认领的任务据此回填，凭据/设备两聚合视图可见、失败指标归因非 0。
-            _last_rid = int(_runtime_id or 0) or _last_runtime_id_from_errors(errs)
     except Exception as e:
-        log.warning(f"no_progress: finalize task {task_id} read failed: {e}")
-        return False
+        log.warning(f"{log_tag}: finalize task {task_id} read failed: {e}")
+        return None
     try:
-        # Issue #4902：无进展收口落 stalled 终态语义；若 errors 含确定性写权限
-        # 阻断证据，finish_reason 由终端推导归入 blocked_permission。
         update_task_status(
-            task_id, "failed", exit_code=-1,
+            task_id, status, exit_code=-1,
             completed_at=datetime.now(timezone.utc).isoformat(),
             errors=json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False),
-            failure_phase="stalled",
+            failure_phase=failure_phase,
             cascade_trigger="sweeper",
             # 与扫描条件同源的乐观条件：本轮观察到的执行（started_at）仍是当前执行才收口
             # [ghost-running] started_at 缺失的幽灵态用 IS NULL 语义匹配，传
@@ -3479,8 +3484,8 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
             expect_started_at=(None if not str(started_at or "").strip() else started_at),
             expect_started_at_is_null=(not str(started_at or "").strip()))
     except Exception as e:
-        log.warning(f"no_progress: finalize task {task_id} failed: {e}")
-        return False
+        log.warning(f"{log_tag}: finalize task {task_id} failed: {e}")
+        return None
     # 并发确认：worker 在「读到 running」与「写终态」之间完成时，update_task_status
     # 的终态幂等会跳过 → 不得再把对应的 success exec 误改为 failed。
     try:
@@ -3488,9 +3493,25 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
             _after = db.cursor().execute(
                 "SELECT status FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
     except Exception:
+        return None
+    if not _after or (_after[0] or "") != status:
+        return None
+    return _runtime_id, errs
+
+
+def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
+    # Issue #4902：无进展收口落 stalled 终态语义；若 errors 含确定性写权限
+    # 阻断证据，finish_reason 由终端推导归入 blocked_permission。
+    _final = _finalize_running_task(
+        task_id, started_at, diagnostic,
+        status="failed", failure_phase="stalled", log_tag="no_progress")
+    if _final is None:
         return False
-    if not _after or (_after[0] or "") != "failed":
-        return False
+    _runtime_id, errs = _final
+    # Issue #4846：收口归属 = 当前 runtime_id（仍在引擎上执行时）优先，
+    # 否则回退重派时保留在 errors 诊断槽的 last_runtime_id——重派归零后
+    # 未被再认领的任务据此回填，凭据/设备两聚合视图可见、失败指标归因非 0。
+    _last_rid = int(_runtime_id or 0) or _last_runtime_id_from_errors(errs)
     if diagnostic.get("repeats"):
         _err_text = (f"NO_PROGRESS(repeated_step): tool={diagnostic.get('tool', '')} "
                      f"fingerprint={diagnostic.get('step_fingerprint', '')} "
@@ -3643,6 +3664,7 @@ def _no_progress_reason(repeated, no_activity, stall) -> str:
 def _sweep_no_progress_tasks(now_epoch=None) -> int:
     from src.domains.runtime.engine import task_timeout as tt
     from src.domains.runtime.engine import liveness as lv
+    from src.domains.runtime.engine import timeout_policy as _tpol
     from src.domains.runtime.engine.task_activity import (
         progress_timestamps, repeated_tool_steps, last_heartbeat_epoch,
     )
@@ -3656,13 +3678,10 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         cfg = {}
     # Issue #5165 复审：开关与策略模块提到任务循环外；心跳间隔按任务配置缓存，
     # 避免每行任务重复 resolve_policy（触发配置加载/解密）。
-    _tpol = None
     _enforce_heartbeat = False
     try:
-        from src.domains.runtime.engine import timeout_policy as _tpol
         _enforce_heartbeat = _tpol.heartbeat_enforce_after()
     except Exception:
-        _tpol = None
         _enforce_heartbeat = False
     # Issue #5165（QA 五轮 S1）：缓存的是整份 policy dict（含 stale_window），
     # 不是单纯的心跳间隔；命名随之更正，避免误导。
@@ -3740,7 +3759,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 _eff_threshold = float(threshold)
                 _heartbeat_alive = False
                 try:
-                    if _tpol is not None and _task_hb_epoch is not None:
+                    if _task_hb_epoch is not None:
                         _hb_key = (skill or "", repo_key or "", env_extra or "{}")
                         _hb_pol = _hb_policy_cache.get(_hb_key)
                         if _hb_pol is None:
@@ -3833,9 +3852,24 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         # 「缺心跳字段」误当 stalled，与 AC4 冲突；现改由开关控制、默认关闭。
         _legacy_heartbeat_stall = bool(
             _enforce_heartbeat and _task_hb_epoch is None and _stall.get("stalled"))
+        # Issue #6705：心跳只证明执行流活着，不证明有产出。心跳存活且有效进展 age
+        # 超过 exemption_max 时进入有界升级——先留诊断，达到上限再收口；仍在产出
+        # 有效进展的任务不受影响（#5165 双轨语义）。
+        # exemption 基数取 no_progress 阈值而非被心跳收紧的 stale 窗口，否则静默
+        # 构建（只发心跳的长工具）会在 ~5min 内被误杀，回退 #5165 的合法长任务语义。
+        _eff_progress_age = progress.get("last_effective_progress_sec")
+        _exemption_cap = lv.reasoning_exemption_max(threshold)
+        try:
+            _heartbeat_escalation = bool(
+                repeated is None and no_activity and _heartbeat_alive
+                and _eff_progress_age is not None
+                and float(_eff_progress_age) >= _exemption_cap)
+        except (TypeError, ValueError):
+            _heartbeat_escalation = False
         if (repeated is None
                 and not (no_activity and not _heartbeat_alive)
-                and not _legacy_heartbeat_stall):
+                and not _legacy_heartbeat_stall
+                and not _heartbeat_escalation):
             continue
         errs = parse_task_errors(errors)
         if not enabled:
@@ -3851,23 +3885,64 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 except Exception as _de:
                     log.warning(f"no_progress: disabled diagnostic failed for {tid}: {_de}")
             continue
-        prior = [e for e in errs if isinstance(e, dict)
-                 and e.get("error_code") == "NO_PROGRESS_REQUEUE"]
         # 重派计数存于 errors 槽位：上限按槽位数截断（超配上限后计数会被截断丢失 → 无限重派）
         limit = min(limit, TASK_ERROR_SLOTS)
-        if len(prior) >= limit:
+        if _heartbeat_escalation:
+            # Issue #6705：有界升级——先逐轮留诊断，达到上限后走下方收口；不重派
+            # 仍在心跳的执行，避免把合法长任务当成死任务回炉。
+            _esc_code = "NO_PROGRESS_HEARTBEAT_ALIVE"
+            _esc_prior = [e for e in errs if isinstance(e, dict)
+                          and e.get("error_code") == _esc_code]
+            _esc_limit = max(1, limit)
+            if len(_esc_prior) < _esc_limit:
+                try:
+                    _append_task_error(tid, {
+                        "error_code": _esc_code,
+                        "root_cause": _tpol.ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE,
+                        "task_id": tid,
+                        "silent_sec": round(silent_sec),
+                        "threshold": threshold,
+                        "effective_progress_sec": _eff_progress_age,
+                        "exemption_max_sec": round(_exemption_cap),
+                        "attempt": len(_esc_prior) + 1,
+                        "limit": _esc_limit,
+                        "note": "heartbeat alive but no effective progress beyond exemption; "
+                                "bounded escalation (diagnostic only this round)",
+                        **lv.diagnostic_fields(progress)})
+                except Exception as _he:
+                    log.warning(f"no_progress: heartbeat-alive diagnostic failed for {tid}: {_he}")
+                log.info(f"no_progress: task {tid} heartbeat alive, effective progress "
+                         f"{_eff_progress_age}s >= exemption {_exemption_cap:.0f}s -> "
+                         f"escalation {len(_esc_prior) + 1}/{_esc_limit} (diagnostic only)")
+                continue
+        prior = [e for e in errs if isinstance(e, dict)
+                 and e.get("error_code") == "NO_PROGRESS_REQUEUE"]
+        if len(prior) >= limit or _heartbeat_escalation:
+            _final_reason = ("heartbeat_alive_no_progress" if _heartbeat_escalation
+                             else _no_progress_reason(repeated, no_activity, _stall))
+            _final_root_cause = (
+                _tpol.ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE if _heartbeat_escalation
+                else _tpol.root_cause_for_no_progress(
+                    heartbeat_alive=_heartbeat_alive,
+                    runtime_heartbeat_age=_stall.get("heartbeat_age"),
+                    heartbeat_window=_eff_threshold))
             if not any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_EXHAUSTED"
                        for e in errs):
                 try:
                     _append_task_error(tid, {
                         "error_code": "NO_PROGRESS_EXHAUSTED",
+                        "root_cause": _final_root_cause,
                         "task_id": tid,
                         "silent_sec": round(silent_sec),
                         "threshold": threshold,
+                        "effective_progress_sec": _eff_progress_age,
                         "requeues": len(prior),
                         "limit": limit,
-                        "note": "no-progress requeue limit reached; no further requeue, "
-                                "finalizing as failed(reason=no_progress)",
+                        "note": ("heartbeat-alive no-progress escalation limit reached; "
+                                 "finalizing as failed(reason=no_progress)"
+                                 if _heartbeat_escalation else
+                                 "no-progress requeue limit reached; no further requeue, "
+                                 "finalizing as failed(reason=no_progress)"),
                         **lv.diagnostic_fields(progress)})
                 except Exception as _ae:
                     log.warning(f"no_progress: exhausted diagnostic failed for {tid}: {_ae}")
@@ -3875,8 +3950,9 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             # 期间空转任务继续占用独占引擎。此处直接收口 failed(reason=no_progress)。
             _final_diag = {
                 "error_code": "NO_PROGRESS_FAILED",
+                "root_cause": _final_root_cause,
                 "task_id": tid,
-                "reason": _no_progress_reason(repeated, no_activity, _stall),
+                "reason": _final_reason,
                 "silent_sec": round(silent_sec),
                 "threshold": threshold,
                 "requeues": len(prior),
@@ -3885,8 +3961,11 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 "stall_reason": _stall.get("stall_reason", ""),
                 "heartbeat_age": _stall.get("heartbeat_age"),
                 "progress_age": _stall.get("progress_age"),
-                "note": "no-progress requeue limit reached; "
-                        "task finalized as failed(reason=no_progress)",
+                "note": ("heartbeat-alive no-progress escalation exhausted; "
+                         "task finalized as failed(reason=no_progress)"
+                         if _heartbeat_escalation else
+                         "no-progress requeue limit reached; "
+                         "task finalized as failed(reason=no_progress)"),
                 **lv.diagnostic_fields(progress),
             }
             if repeated:
@@ -3912,6 +3991,10 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             continue
         diagnostic = {
             "error_code": "NO_PROGRESS_REQUEUE",
+            "root_cause": _tpol.root_cause_for_no_progress(
+                heartbeat_alive=_heartbeat_alive,
+                runtime_heartbeat_age=_stall.get("heartbeat_age"),
+                heartbeat_window=_eff_threshold),
             "task_id": tid,
             "reason": _no_progress_reason(repeated, no_activity, _stall),
             "silent_sec": round(silent_sec),
@@ -3943,6 +4026,122 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             log.info(f"no_progress: task {tid} silent {silent_sec:.0f}s >= {threshold:.0f}s "
                      f"-> requeued (attempt {len(prior) + 1}/{limit})")
     return requeued
+
+
+def _finalize_task_timeout(task_id, started_at, diagnostic) -> bool:
+    """服务端超时巡检收口：与 no-progress 同用乐观 started_at 条件，避免互踩。"""
+    _final = _finalize_running_task(
+        task_id, started_at, diagnostic,
+        status="timeout_failed", failure_phase="timeout", log_tag="timeout sweep")
+    if _final is None:
+        return False
+    _runtime_id, _ = _final
+    _err_text = (f"TASK_TIMEOUT: elapsed {diagnostic.get('elapsed_sec')}s >= "
+                 f"total_budget {diagnostic.get('total_budget')}s "
+                 f"(task_timeout={diagnostic.get('task_timeout')}s, "
+                 f"source={diagnostic.get('total_budget_source') or '-'})")
+    _fail_exec_for_agent_task(task_id, _err_text, error_code="TASK_TIMEOUT")
+    try:
+        from src.domains.insight.public import record_task_failed
+        record_task_failed(str(task_id), "autopilot", int(_runtime_id or 0), "timeout")
+    except Exception as _me:
+        log.debug(f"timeout sweep: record_task_failed metric failed: {_me}")
+    return True
+
+
+def _sweep_task_timeout(now_epoch=None) -> int:
+    """Issue #6705：按 started_at + total_budget 独立收口 running 任务。
+
+    不依赖引擎事件循环——引擎在 yield 处挂起或 worker 进程死亡时，本巡检仍按
+    墙上时间判死。与 no-progress 巡检共用乐观 started_at 条件，后到者收口返回 False。
+    """
+    from src.domains.runtime.engine import task_timeout as tt
+    from src.domains.runtime.engine import timeout_policy as _tp
+    from src.domains.runtime.engine.transient_retry import (
+        _append_task_error, parse_task_errors,
+    )
+    # Issue #6705 Spec AC 要求服务端巡检开箱独立收口，故默认 enforce；shadow/off 由运维
+    # 显式设置。未知取值按 enforce 处理，避免拼写错误让巡检静默停摆、超时任务无人收口。
+    _mode = str(os.environ.get(TASK_TIMEOUT_SWEEP_MODE_ENV, "enforce") or "enforce").strip().lower()
+    if _mode not in _TASK_TIMEOUT_SWEEP_MODES:
+        _mode = "enforce"
+    if _mode == "off":
+        return 0
+    now = time.time() if now_epoch is None else float(now_epoch)
+    try:
+        cfg = tt.load_timeout_config()
+    except Exception:
+        cfg = {}
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT id, event_seq, runtime_id, started_at, created_at, "
+                "skill, repo_key, env_extra, agent_type, errors "
+                "FROM agent_tasks WHERE status='running'")
+            rows = c.fetchall()
+    except Exception as e:
+        log.warning(f"timeout sweep: scan running tasks failed: {e}")
+        return 0
+    finalized = 0
+    for row in rows or []:
+        (tid, _evt_seq, _rt_id, started_at, created_at, skill, repo_key,
+         env_extra, agent_type, errors) = tuple(row)[:10]
+        task = {"id": tid, "skill": skill or "", "repo_key": repo_key or "",
+                "env_extra": env_extra or "{}", "agent_type": agent_type or ""}
+        _started = _parse_iso_aware(started_at)
+        _started_missing = False
+        if _started is None:
+            # [ghost-running] 与 no-progress 同口径：缺开始时间用 created_at 兜底，
+            # 否则既无计时起点又无引擎归属的行永远无人回收。
+            _started = _parse_iso_aware(created_at)
+            if _started is None:
+                continue
+            _started_missing = True
+        try:
+            policy = _tp.resolve_policy(task=task, cfg=cfg)
+        except Exception as _pe:
+            log.warning(f"timeout sweep: resolve policy task {tid} failed: {_pe}")
+            continue
+        try:
+            _budget = float(policy.get("total_budget") or 0)
+        except (TypeError, ValueError):
+            _budget = 0.0
+        if _budget <= 0:
+            continue
+        elapsed = now - _started.timestamp()
+        if elapsed < _budget:
+            continue
+        diagnostic = {
+            "error_code": "TASK_TIMEOUT",
+            "root_cause": _tp.ROOT_CAUSE_TIMEOUT,
+            "task_id": tid,
+            "elapsed_sec": round(elapsed),
+            "total_budget": round(_budget),
+            "total_budget_source": policy.get("total_budget_source", ""),
+            "task_timeout": round(float(policy.get("task_timeout") or 0)),
+            "started_at_missing": _started_missing,
+            "note": "server sweep: elapsed >= total_budget; finalize timeout_failed",
+        }
+        if _mode == "shadow":
+            try:
+                _errs = parse_task_errors(errors)
+                if not any(isinstance(e, dict) and e.get("error_code") == "TASK_TIMEOUT_SHADOW"
+                           for e in _errs):
+                    _append_task_error(tid, {
+                        **diagnostic,
+                        "error_code": "TASK_TIMEOUT_SHADOW",
+                        "note": "shadow mode: observed only, task left running"})
+            except Exception as _de:
+                log.warning(f"timeout sweep: shadow diagnostic failed for {tid}: {_de}")
+            log.warning(f"timeout sweep (shadow): task {tid} elapsed {elapsed:.0f}s >= "
+                        f"total_budget {_budget:.0f}s; not finalized")
+            continue
+        if _finalize_task_timeout(tid, started_at, diagnostic):
+            finalized += 1
+            log.warning(f"timeout sweep: task {tid} elapsed {elapsed:.0f}s >= "
+                        f"total_budget {_budget:.0f}s -> timeout_failed")
+    return finalized
 
 
 def _reap_zombie_executions() -> None:
@@ -4039,13 +4238,26 @@ def _reap_zombie_executions() -> None:
                         if _offline_secs is None or _offline_secs <= ZOMBIE_OFFLINE_GRACE_SECONDS:
                             # 重启窗口内短暂离线 / last_seen 信息缺失 → 不判死，等下一轮
                             continue
+                        # Issue #6705：离线判死同样落结构化 root_cause，供事件视图区分
+                        # worker 死亡与执行流停止；runtime 行显式 offline 记 worker_death，
+                        # 其它非 online 状态（引擎侧异常）记 engine_death。
+                        from src.domains.runtime.engine import timeout_policy as _tpo
+                        _death_cause = (_tpo.ROOT_CAUSE_WORKER_DEATH if _rt_status == "offline"
+                                        else _tpo.ROOT_CAUSE_ENGINE_DEATH)
+                        _offline_msg = (f"worker 引擎离线超过 {_offline_secs:.0f}s，任务无法完成")
                         _update_execution_result(_exec_id, "failed",
                             error=f"worker 引擎离线 (runtime={_rt_id}) 超过 {_offline_secs:.0f}s，任务无法完成")
                         try:
                             from src.domains.runtime.engine.service import update_task_status
                             update_task_status(_at_id, "failed", exit_code=-1,
-                                errors=json.dumps([f"worker 引擎离线超过 {_offline_secs:.0f}s，任务无法完成"],
-                                                  ensure_ascii=False),
+                                errors=json.dumps([{
+                                    "error_code": "WORKER_OFFLINE",
+                                    "root_cause": _death_cause,
+                                    "task_id": _at_id,
+                                    "runtime_id": _rt_id,
+                                    "offline_sec": round(_offline_secs),
+                                    "message": _offline_msg,
+                                }], ensure_ascii=False),
                                 cascade_trigger="sweeper")
                         except Exception as _tk:
                             log.warning(f"Autopilot zombie recovery: task {_at_id} mark failed failed: {_tk}")
@@ -4229,6 +4441,12 @@ async def scheduler_loop():
             await asyncio.to_thread(_sweep_pending_self_report_timeouts)
         except Exception as _se2:
             log.warning(f"Autopilot pending timeout sweep error: {_se2}")
+        # Issue #6705：running 任务超过生效超时 → 服务端独立收口（不依赖引擎事件循环）。
+        # 先于 no-progress 巡检：超预算任务直接 timeout 归因，不再等待假死判据。
+        try:
+            await asyncio.to_thread(_sweep_task_timeout)
+        except Exception as _tts:
+            log.warning(f"Autopilot task-timeout sweep error: {_tts}")
         # Issue #2793：running 无新日志/无进展假死 → 超时自愈重派（有上限，可开关回滚）
         try:
             await asyncio.to_thread(_sweep_no_progress_tasks)

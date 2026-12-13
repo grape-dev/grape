@@ -97,7 +97,8 @@ class TestChatSessionEnvRepoInjection:
 
     def test_real_repo_injects_repo_vars_and_server_url(self):
         """真仓库 → REPO_FULL_NAME/OWNER/NAME（无前缀）+ GRAPE_SERVER_URL 非空。"""
-        env = chat_session_env_extra(99991, "test-conv", "gitcode:owner/repo", runtime_id=0)
+        with patch("src.kernel.prompt_builder._probe_business_api", return_value=True):
+            env = chat_session_env_extra(99991, "test-conv", "gitcode:owner/repo", runtime_id=0)
         assert env["REPO_OWNER"] == "owner"
         assert env["REPO_NAME"] == "repo"
         assert env["REPO_FULL_NAME"] == "owner/repo"
@@ -112,13 +113,14 @@ class TestChatSessionEnvRepoInjection:
 
     def test_pseudo_or_empty_repo_no_repo_keys(self):
         """伪仓库/空/None → REPO_* 与 ISSUE_NUMBER 键不出现，其余保留。"""
-        for rk in ("", None, "chat:1"):
-            env = chat_session_env_extra(99991, "conv-x", rk, issue_number=1735)
-            for key in ("REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME", "ISSUE_NUMBER"):
-                assert key not in env, (rk, key)
-            assert env["USER_ID"] == "99991"
-            assert env["CONVERSATION_ID"] == "conv-x"
-            assert env["GRAPE_SERVER_URL"].startswith("http")
+        with patch("src.kernel.prompt_builder._probe_business_api", return_value=True):
+            for rk in ("", None, "chat:1"):
+                env = chat_session_env_extra(99991, "conv-x", rk, issue_number=1735)
+                for key in ("REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME", "ISSUE_NUMBER"):
+                    assert key not in env, (rk, key)
+                assert env["USER_ID"] == "99991"
+                assert env["CONVERSATION_ID"] == "conv-x"
+                assert env["GRAPE_SERVER_URL"].startswith("http")
 
     def test_issue_number_numeric_task_conversation(self):
         """task 会话纯数字 Issue 编号 → ISSUE_NUMBER 注入（含 # 前缀剥离）。"""
@@ -147,11 +149,30 @@ class TestChatSessionEnvRepoInjection:
 
     def test_resolve_server_url_failure_degrades(self):
         """业务基址解析抛异常 → helper 不抛，仅缺 GRAPE_SERVER_URL，其余键仍在。"""
-        with patch("src.kernel.prompt_builder._resolve_business_server_url", side_effect=Exception("x")):
+        with patch("src.kernel.prompt_builder._resolve_business_base", side_effect=Exception("x")):
             env = chat_session_env_extra(99991, "test-conv", "gitcode:owner/repo", runtime_id=0)
         assert "GRAPE_SERVER_URL" not in env
         assert env["REPO_OWNER"] == "owner"
         assert env["REPO_NAME"] == "repo"
+
+    def test_degraded_source_marks_env_and_fails_closed(self):
+        """degraded 来源 → chat env 写标记，执行侧不 fallback 回填并返回 degraded 错误码。"""
+        from src.kernel.prompt_builder import (
+            ensure_task_business_base_env, SERVER_URL_DEGRADED_CODE,
+            SERVER_URL_DEGRADED_ENV,
+        )
+        with patch("src.kernel.prompt_builder._resolve_business_base",
+                   return_value=("", "degraded")), \
+             patch("src.kernel.prompt_builder.resolve_service_base_env",
+                   return_value={}):
+            env = chat_session_env_extra(99991, "test-conv", "gitcode:owner/repo", runtime_id=0)
+        assert env["GRAPE_SERVER_URL"] == ""
+        assert env[SERVER_URL_DEGRADED_ENV] == "1"
+        ok, message = ensure_task_business_base_env(
+            env, fallback="http://127.0.0.1:8083", where="chat")
+        assert ok is False
+        assert SERVER_URL_DEGRADED_CODE in message
+        assert env["GRAPE_SERVER_URL"] == ""
 
     def test_skill_declared_keys_present(self):
         """输出键集合 ⊇ chat SKILL 声明的五个变量。"""

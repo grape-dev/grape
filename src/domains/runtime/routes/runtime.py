@@ -38,7 +38,8 @@ from src.domains.runtime.engine.role_caps import _DEFAULT_MAX_CONCURRENT
 # Issue #4422（A 档止血）：worker 端点按 task_id 取数的对象级归属校验
 # （凭据 ↔ 任务 runtime/owner 双锚，fail-closed；详见 task_access.py 模块注释）。
 from src.domains.runtime.task_access import (
-    ensure_task_access, ensure_task_user_access,
+    engine_visible, ensure_task_access, ensure_task_user_access, load_user_visibility,
+    task_visible,
 )
 # Issue #1982 复审：spawn_failed 独立计数兜底阈值——连续 N 次 spawn_failed（资源类
 # 环境故障长期不恢复）后心跳降级 healthy=0 并在 probe_error 附修复指引；
@@ -3820,7 +3821,12 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
 
 @router.get("/tasks/{task_id}/status", operation_id="runtime_task_status", summary="Task status polling", description="Task status polling (chat front-end D5 typewriter fallback). Issue #539: also the authorized query path referenced by pipeline segment output.task_ref.query_path — returns full result_text for authorized callers; pipeline summaries only carry a redacted result_ref summary.")
 def get_task_status(task_id: str, user: dict = Depends(require_no_session_token)):
-    """任务状态轮询（chat 前端用，D5 打字机降级）。"""
+    """任务状态轮询（chat 前端用，D5 打字机降级）。
+
+    [Issue #6698] 与 /tasks/{task_id}/detail 同口径归属校验：先判可见性再读
+    result_text，越权与任务不存在同形 404，不再向非归属调用方回他人执行结果。
+    """
+    ensure_task_user_access(task_id, user)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
@@ -4089,6 +4095,17 @@ def _terminal_task_ids_by_event_engine(cursor, rids, status: str = "") -> set:
     return out
 
 
+def _runtime_scope_visible(runtime_row, vis: dict) -> bool:
+    """Whether the caller owns the requested device, making every task on it readable.
+
+    Delegates to `task_access.engine_visible` so the whole-device view check and
+    the per-task engine anchor stay on one predicate.
+    """
+    if not runtime_row:
+        return bool(vis.get("admin"))
+    return engine_visible(runtime_row[0], runtime_row[1], vis)
+
+
 @router.get("/runtimes/{runtime_id}/tasks", operation_id="runtime_tasks_list", summary="List runtime tasks", description="Tasks of a device (front-end device view).")
 def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_no_session_token),
                              status: str = "",
@@ -4101,34 +4118,51 @@ def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_no_session_
     """
     clauses: list = []
     params: list = []
+    vis = load_user_visibility(user)
     with _domain_cursor("runtime") as c:
+        c.execute("SELECT credential_id, host_name FROM agent_runtimes WHERE id=?",
+                  (runtime_id,))
+        scope_visible = _runtime_scope_visible(c.fetchone(), vis)
         fallback_ids = _terminal_task_ids_by_event_engine(c, [runtime_id], status)
         if fallback_ids:
-            clauses.append(f"(runtime_id=? OR id IN ({','.join('?' * len(fallback_ids))}))")
+            clauses.append(f"(t.runtime_id=? OR t.id IN ({','.join('?' * len(fallback_ids))}))")
             params.extend([runtime_id] + sorted(fallback_ids))
         else:
-            clauses.append("runtime_id=?")
+            clauses.append("t.runtime_id=?")
             params.append(runtime_id)
         if status:
-            clauses.append("status=?")
+            clauses.append("t.status=?")
             params.append(status)
         if repo:
             _base = repo.split(":", 1)[1] if ":" in repo else repo
             repo_key = f"gitcode:{_base}"
             _rk_list = [f"gitcode:{_base}", f"github:{_base}"]
-            clauses.append(f"repo_key IN ({','.join('?' * len(_rk_list))})")
+            clauses.append(f"t.repo_key IN ({','.join('?' * len(_rk_list))})")
             params.extend(_rk_list)
-        c.execute(f"SELECT id, repo_key, agent_type, skill, status, exit_code, result_text, created_at, started_at, completed_at, issue_id, event_seq FROM agent_tasks WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
-                  params + [limit])
+        c.execute(
+            "SELECT t.id, t.repo_key, t.agent_type, t.skill, t.status, t.exit_code, "
+            "t.result_text, t.created_at, t.started_at, t.completed_at, t.issue_id, "
+            "t.event_seq, t.user_id, t.account, r.credential_id, r.host_name, r.id "
+            "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
+            f"WHERE {' AND '.join(clauses)} ORDER BY t.created_at DESC LIMIT ?",
+            params + [limit])
         from src.kernel.issue_ident import event_seq_domain_fields
-        return {"tasks": [
-            {"id": r[0], "repo_key": r[1], "agent_type": r[2], "skill": r[3],
-             "status": r[4], "exit_code": r[5], "result_text": (r[6] or "")[:200],
-             "created_at": normalize_event_time(r[7]), "started_at": normalize_event_time(r[8]), "completed_at": normalize_event_time(r[9]),
-             "issue_id": r[10] or "", "event_seq": r[11] or 0,
-             **event_seq_domain_fields(r[11])}
-            for r in c.fetchall()
-        ]}
+        tasks = []
+        for r in c.fetchall():
+            if not scope_visible and not task_visible({
+                "user_id": r[12], "account": r[13], "repo_key": r[1],
+                "has_runtime": r[16] is not None,
+                "runtime_credential_id": r[14], "host_name": r[15],
+            }, vis):
+                continue
+            tasks.append(
+                {"id": r[0], "repo_key": r[1], "agent_type": r[2], "skill": r[3],
+                 "status": r[4], "exit_code": r[5], "result_text": (r[6] or "")[:200],
+                 "created_at": normalize_event_time(r[7]), "started_at": normalize_event_time(r[8]),
+                 "completed_at": normalize_event_time(r[9]),
+                 "issue_id": r[10] or "", "event_seq": r[11] or 0,
+                 **event_seq_domain_fields(r[11])})
+        return {"tasks": tasks}
 
 
 @router.get("/runtimes/{runtime_id}/sessions", operation_id="runtime_sessions_list", summary="List runtime sessions", description="Engine sessions filtered by agent_tasks.runtime_id; only sessions with matching tasks are returned.")
@@ -4239,28 +4273,43 @@ def list_credential_tasks(cid: int, user: dict = Depends(require_no_session_toke
     if not rids:
         return {"tasks": []}
     ph = ",".join("?" for _ in rids)
+    vis = load_user_visibility(user)
+    scope_visible = bool(vis.get("admin")) or cid in vis["credential_ids"]
     with _domain_cursor("runtime") as c:
         # Issue #4846：runtime_id=0 的终态任务按事件侧引擎归属兜底计入
         # （与设备视图同一归属函数，单一来源），--status 过滤口径一致。
         fallback_ids = _terminal_task_ids_by_event_engine(c, rids, status)
         if fallback_ids:
-            clauses = [f"(runtime_id IN ({ph}) OR id IN ({','.join('?' * len(fallback_ids))}))"]
+            clauses = [f"(t.runtime_id IN ({ph}) OR t.id IN ({','.join('?' * len(fallback_ids))}))"]
             params = list(rids) + sorted(fallback_ids)
         else:
-            clauses = [f"runtime_id IN ({ph})"]
+            clauses = [f"t.runtime_id IN ({ph})"]
             params = list(rids)
         if status:
-            clauses.append("status=?")
+            clauses.append("t.status=?")
             params.append(status)
         params.append(limit)
-        c.execute(f"SELECT id, repo_key, agent_type, skill, status, exit_code, result_text, created_at, started_at, completed_at FROM agent_tasks WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
-                  params)
-        return {"tasks": [
-            {"id": r[0], "repo_key": r[1], "agent_type": r[2], "skill": r[3],
-             "status": r[4], "exit_code": r[5], "result_text": (r[6] or "")[:200],
-             "created_at": normalize_event_time(r[7]), "started_at": normalize_event_time(r[8]), "completed_at": normalize_event_time(r[9])}
-            for r in c.fetchall()
-        ]}
+        c.execute(
+            "SELECT t.id, t.repo_key, t.agent_type, t.skill, t.status, t.exit_code, "
+            "t.result_text, t.created_at, t.started_at, t.completed_at, "
+            "t.user_id, t.account, r.credential_id, r.host_name, r.id "
+            "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
+            f"WHERE {' AND '.join(clauses)} ORDER BY t.created_at DESC LIMIT ?",
+            params)
+        tasks = []
+        for r in c.fetchall():
+            if not scope_visible and not task_visible({
+                "user_id": r[10], "account": r[11], "repo_key": r[1],
+                "has_runtime": r[14] is not None,
+                "runtime_credential_id": r[12], "host_name": r[13],
+            }, vis):
+                continue
+            tasks.append(
+                {"id": r[0], "repo_key": r[1], "agent_type": r[2], "skill": r[3],
+                 "status": r[4], "exit_code": r[5], "result_text": (r[6] or "")[:200],
+                 "created_at": normalize_event_time(r[7]), "started_at": normalize_event_time(r[8]),
+                 "completed_at": normalize_event_time(r[9])})
+        return {"tasks": tasks}
 
 
 def _server_url() -> str:

@@ -84,6 +84,8 @@ jobs:
           node tests/js/test_beta_apply_inline_handlers.js
           # Issue #5415：事件页阶段徽标/迷你进度条 + 流水线阶段入口
           node tests/js/test_issue_5415_event_stage_badge.js
+          # Issue #6693：事件返回需求详情——PR/#0 不得解析为 Issue 号，回列表前给提示
+          node tests/js/test_issue_6693_event_back_issue_detail.js
           # System trace events (runtime_retry/stalled/blocked) are not execution
           # carriers: the issue timeline must fold them into the originating event.
           node tests/js/test_issue_timeline_trace_fold.js
@@ -1384,3 +1386,30 @@ jobs:
         # 重新判成 SandboxEvicted 或删掉事件采集都不会变红。与 PR 描述「测试」段同一命令。
         run: |
           python -m pytest -q tests/runtime/test_issue_5432_unknown_termination_lifecycle.py
+
+      - name: "Delegated write identity binding regression (issue #6648)"
+        # QA Required：本单新增的代执行写回身份用例此前只在本地跑。lint.yml 是逐文件
+        # 清单式 pytest、无目录兜底，未登记即 CI 零命中——identity="bot" 回退到执行链
+        # （路径 B 落到归属者 PAT）或守卫放行 user 来源时都不会变红。
+        run: |
+          python -m pytest -q tests/api/test_issue_6648_delegated_identity.py
+      - name: "Weekly-mys batch regression (issues #6685 / #6696 / #6698 / #6705)"
+        # 本 workflow 是逐文件白名单、无目录兜底，未登记即 CI 零命中：临时产物
+        # 过期清理、终止归因、任务读取可见性、超时收口任一退化都不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6685_tmp_stale.py \
+                            tests/runtime/test_issue_6696_termination_attribution.py \
+                            tests/runtime/test_issue_6698_task_read_visibility.py \
+                            tests/runtime/test_issue_6705_task_timeout_enforcement.py
+
+      - name: "Repo pin dropdown / in-item toggle regression (issue #6687, tests/js)"
+        # 置顶区与分组区互斥、跨组织跨平台按 favorite_at 排序、项内置顶不切仓、
+        # 置顶数量前端拦截：逐文件白名单未登记则这些行为退化在 CI 不红。
+        run: |
+          node tests/js/test_issue_6687_repo_pin.js
+
+      - name: "Business API probe guard semantics regression (issue #6700)"
+        # 失败日志去重键跨 runtime_id 收敛、全候选失败回落 degraded 而非被拒候选、
+        # 探测明细区分 301/403/404 与 connect_error：未登记则注入守护退化在 CI 不红。
+        run: |
+          python -m pytest -q tests/kernel/test_issue_6700_business_api_guard_semantics.py

@@ -897,6 +897,8 @@
 import {
   ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
+// Issue #6693：事件返回落点判定（有真实 Issue 号且带仓库才直达详情）
+import { resolveBackTarget } from '../lib/event-issue-nav.js'
 import { buildPersonalOrgMap, isPersonalOrg } from '../lib/personalOrg.js'
 import { rowsFromNodes, rowsFromStatuses } from '../lib/agentStatusCard.js'
 import {
@@ -3945,17 +3947,25 @@ G.window._startScenePoll = startPoll
 
 // ═══════════ 跨模块桥接（window 契约） ═══════════
 // 批8 EventView「返回需求详情」按钮引用（legacy 从未定义——本批补齐）
-G.window._backToTaskDetail = function (taskId) {
+// Issue 事件返回：按事件携带的 Issue 号直达该需求详情（列表命中或 API 深链）。
+// 无 Issue 号 / 无仓库 / 任务不在列表时给出可见提示再回列表，不静默回落。
+G.window._backToTaskDetail = function (taskId, issueNum, repoKey) {
   G.window._eventFromTask = null
-  const tk = tasksById.value[taskId]
-  if (!tk) {
-    // 任务不在当前列表：nav 回列表
-    app().nav('tasks')
+  G.window._eventNavFromTask = false
+  const target = resolveBackTarget(issueNum, repoKey, !!tasksById.value[taskId])
+  if (target.action === 'issue') {
+    setRepoFromKey(repoKey)
+    app().nav('tasks', target.num)
     return
   }
-  G.window._pendingTaskDetailId = taskId
-  if (G.window._currentView !== 'tasks') app().nav('tasks')
-  else loadTasks()
+  if (target.action === 'task') {
+    G.window._pendingTaskDetailId = taskId
+    if (G.window._currentView !== 'tasks') app().nav('tasks')
+    else loadTasks()
+    return
+  }
+  app().showToast(t('back_target_unavailable'))
+  app().nav('tasks')
 }
 // 事件页跳流水线节点（老代码 _jumpToNodeEvent/_jumpToPipeline 全局契约）
 G.window._jumpToNodeEvent = jumpToNodeEvent

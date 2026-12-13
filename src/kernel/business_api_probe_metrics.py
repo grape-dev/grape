@@ -9,7 +9,8 @@
         outcome = skipped     已命中可达候选，后续候选未探测
         outcome = guard_off   守护关闭（GRAPE_BUSINESS_API_GUARD=off）直接采用
     grape_business_api_guard_fallback_total{reason}          Counter
-        reason = unreachable_fallback  全部候选失败后回退到运维声明的基址
+        reason = degraded               全部候选失败，显式 degraded、不再回退注入
+        reason = unreachable_fallback  本机选择兜底到运维声明基址（guard=off 旧路径）
         reason = no_candidate          候选链为空（配置缺失）
         reason = strict_blocked         strict 模式无可用候选，阻断注入
         reason = exception_fallback     求值异常，走本机端口兜底
@@ -40,12 +41,13 @@ _OUTCOMES = frozenset({
 })
 
 # fallback reason 枚举（控基数）
+REASON_DEGRADED = "degraded"
 REASON_UNREACHABLE_FALLBACK = "unreachable_fallback"
 REASON_NO_CANDIDATE = "no_candidate"
 REASON_STRICT_BLOCKED = "strict_blocked"
 REASON_EXCEPTION_FALLBACK = "exception_fallback"
 _REASONS = frozenset({
-    REASON_UNREACHABLE_FALLBACK, REASON_NO_CANDIDATE,
+    REASON_DEGRADED, REASON_UNREACHABLE_FALLBACK, REASON_NO_CANDIDATE,
     REASON_STRICT_BLOCKED, REASON_EXCEPTION_FALLBACK,
 })
 
@@ -103,7 +105,7 @@ def observe_probe(outcome: str, source: str) -> None:
 
 
 def observe_fallback(reason: str) -> None:
-    """记一次守护回退（unreachable_fallback / no_candidate / strict_blocked / exception_fallback）。"""
+    """记一次守护回退（degraded / unreachable_fallback / no_candidate / strict_blocked / exception_fallback）。"""
     if _FALLBACK is None:
         return
     try:

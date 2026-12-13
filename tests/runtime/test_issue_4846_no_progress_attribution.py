@@ -81,8 +81,9 @@ def _seed_runtime(rid=RT, cid=CID, device="worker-4846", busy=1, name="opencode"
         c.execute("DELETE FROM agent_runtimes WHERE id=?", (rid,))
         c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))
         c.execute(
-            "INSERT INTO runtime_credentials (id, name, device_name, status, scope, token_hash) "
-            "VALUES (?,? ,?, 'active','global',?)", (cid, f"cred-{cid}", device, f"th-{cid}"))
+            "INSERT INTO runtime_credentials (id, name, device_name, status, scope, "
+            "owner_name, token_hash) VALUES (?,? ,?, 'active','global','t',?)",
+            (cid, f"cred-{cid}", device, f"th-{cid}"))
         c.execute(
             "INSERT INTO agent_runtimes (id, name, credential_id, status, healthy, "
             "installed, busy_slots, max_concurrent, last_seen_at, worker_version) "

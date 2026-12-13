@@ -2443,13 +2443,17 @@ def _same_url_host(a: str, b: str) -> bool:
 
 
 def _apply_local_worker_base_override(env: dict, task: dict, local_base: str):
+    from src.kernel.prompt_builder import is_task_business_base_degraded as _is_degraded
     _business_base = env.get("GRAPE_SERVER_URL") or ""
     _runtime_base = task.get("server_url") or env.get("RUNTIME_SERVER_URL") or ""
+    # Issue #6700：degraded 是「候选全部探测失败、已显式判定不可用」，并非单地址部署的
+    # 缺失；覆盖成 local_base 会把刚被拒的本机候选重新注入，等于抹掉 degraded 信号。
+    _degraded = _is_degraded(env)
     # 回环业务基址不是"显式业务基址"：远端 worker 的 pipeline 拿不到 worker 侧地址时
     # 会写 http://127.0.0.1（沙箱内 127.0.0.1 是沙箱自己 → 全 301/拒绝连接，实测
     # 2026-11-23 GitLab #9）。出现回环基址且本 worker 有非回环地址时必须覆盖。
     _loopback_business = ("127.0.0.1" in _business_base) or ("localhost" in _business_base)
-    _single_address = (_loopback_business or (not _business_base)
+    _single_address = (not _degraded) and (_loopback_business or (not _business_base)
                        or _same_url_host(_business_base, _runtime_base))
     env["RUNTIME_SERVER_URL"] = local_base
     task["server_url"] = local_base
@@ -4309,7 +4313,10 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     # Issue #1577 / 架构审查 M3：worker 端残留占位符按同一语义兜底——
     # {{SERVER_URL}}=业务 API（env GRAPE_SERVER_URL）、{{RUNTIME_SERVER_URL}}=回连基址，
     # 不再把业务占位符填成 A2A 地址（先替换长占位符，避免子串误命中）。
-    _prompt_biz_url = env.get("GRAPE_SERVER_URL") or task.get("server_url") or ""
+    # Issue #6700：degraded 时不得用 task.server_url 兜底业务占位符，否则回填刚被拒的地址。
+    from src.kernel.prompt_builder import is_task_business_base_degraded as _is_biz_degraded
+    _prompt_biz_url = ("" if _is_biz_degraded(env)
+                       else (env.get("GRAPE_SERVER_URL") or task.get("server_url") or ""))
     _prompt_runtime_url = env.get("RUNTIME_SERVER_URL") or task.get("server_url") or ""
     prompt = (prompt.replace("{{RUNTIME_SERVER_URL}}", _prompt_runtime_url)
                     .replace("{{SERVER_URL}}", _prompt_biz_url))
@@ -4396,14 +4403,17 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     try:
         from src.kernel.prompt_builder import (
             ensure_task_business_base_env as _ensure_biz_env,
+            is_task_business_base_degraded as _is_biz_degraded,
             SERVER_URL_MISSING_CODE as _SRV_MISSING,
+            SERVER_URL_DEGRADED_CODE as _SRV_DEGRADED,
         )
         _svc_ok, _svc_msg = _ensure_biz_env(env, where="worker")
         if not _svc_ok:
             log.error(f"task {tid} {_svc_msg}")
             _res.dispose()
             return {"_error": _svc_msg, "_started": False,
-                    "error_code": _SRV_MISSING}
+                    "error_code": (_SRV_DEGRADED if _is_biz_degraded(env)
+                                   else _SRV_MISSING)}
     except Exception as _sbe:
         log.warning(f"task {tid}: server base env guard skipped: {_sbe}")
     # Issue #607：技能物化块提取为 _materialize_worker_skill（可单测）；物化失败分支
@@ -5575,13 +5585,25 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _text = _result.get("text", "")
                             _errs = _result.get("errors") or []
                             _self_reported_error = bool(_result.get("self_reported_error"))
+                            # Issue #6696：信号终止归因随 fail/complete 上报为结构化帧，
+                            # 服务端 failure_info 与重派判定都以它为准。
+                            _term_attr = _result.get("termination_attribution")
+                            _task_errors_report = list(_result.get("error_frames") or _errs or [])
+                            _term_summary = ""
+                            if isinstance(_term_attr, dict) and _term_attr:
+                                from src.domains.runtime.agents.termination_attribution import (
+                                    attribution_entry, attribution_summary)
+                                _attr_entry = attribution_entry(_term_attr)
+                                if _attr_entry:
+                                    _task_errors_report = [_attr_entry] + _task_errors_report
+                                _term_summary = attribution_summary(_term_attr)
                             # exit_code=0 + 有文本 → 成功（含中间 error 告警）
                             # exit_code=0 + 无文本 + 有 error → 失败（引擎吞错如 IAM 报错）
                             # exit_code!=0 + 无文本 → 失败（崩溃/超时/启动失败）
                             # exit_code!=0 + 有文本 → 交服务端 complete_task 判断（有结构化输出覆盖逻辑）
                             if _exit == 0 and not _text and _errs:
                                 await _do_report("failed", f"engine errors: {'; '.join(_errs[:3])}", _exit,
-                                                 task_errors=_result.get("error_frames") or _errs)
+                                                 task_errors=_task_errors_report)
                             elif _exit != 0 and not _text:
                                 # seq#559 排障盲点：errors 空时 fail 消息只剩空壳
                                 # （"engine exit_code=-1, errors: "），真实原因不可见。
@@ -5607,11 +5629,13 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                         _tid, _exit, _msg, _errs)
                                 else:
                                     _msg = apply_term_cause_to_report(_tid, _exit, _msg, _errs)
+                                if _term_summary:
+                                    _msg = f"{_msg} | {_term_summary}"
                                 await _do_report("failed", _msg, _exit,
                                                  # 无 assistant 文本：文案可能只有快照错误
                                                  # （无 ProviderError 标记），分类码随帧送达
                                                  # 服务端，空响应恢复才不依赖文本判据。
-                                                 task_errors=_result.get("error_frames") or _errs)
+                                                 task_errors=_task_errors_report)
                             else:
                                 # Issue #4448：exit!=0 有文本（引擎被 SIGTERM 后产出 done）
                                 # → 文本前置 cause 标签；服务端 parse_agent_output_json 为
@@ -5622,6 +5646,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                         _tid, _exit, _text, _errs)
                                 else:
                                     _text = apply_term_cause_to_report(_tid, _exit, _text, _errs)
+                                # Issue #6696：归因只经 error_frames 结构化帧与
+                                # failure_info 承载，不追加到 result_text——尾部散文会让
+                                # parse_agent_output_json 解析失败，结构化结论随之被
+                                # _revive_to_success 丢弃并重跑（违反 #4448）。
                                 # Issue #5281：exit!=0 但产出文本时，error 帧此前只进
                                 # cause 前缀、随即丢弃 → 服务端 failure_info 只能拿到进度
                                 # 叙述。此处把一手错误帧随 complete 上报，收口据此写失败原因。
@@ -5658,7 +5686,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 await _do_report("completed", _text, _exit,
                                                  session_id=_result.get("oc_session_id", ""),
                                                  work_dir=t.get("cwd") or ".", engine=e,
-                                                 task_errors=_result.get("error_frames") or _errs,
+                                                 task_errors=_task_errors_report,
                                                  write_denied=_write_denied)
                         else:
                             # Issue #4802：兜底消息附 result.keys()/sandbox_id 上下文，
@@ -6047,6 +6075,10 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
         install_script_url = f"{server.rstrip('/')}/api/runtime/install"
         suffix = ".sh"
 
+    # Issue #6696：升级窗口标记（读取侧按 TTL 失效，避免重启后永久抑制重派）。
+    from src.domains.runtime.agents.termination_attribution import (
+        begin_upgrade_window, end_upgrade_window)
+    begin_upgrade_window()
     fd, tmp_script = tempfile.mkstemp(suffix=suffix)
     try:
         os.close(fd)
@@ -6123,6 +6155,7 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
                 os.unlink(tmp_script)
         except Exception:
             pass
+        end_upgrade_window()
 
 
 def _check_opencode_api_keys():
