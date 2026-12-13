@@ -143,6 +143,15 @@ def _diag(raw, code):
 
 
 class TestServerTimeoutSweep:
+    def test_default_mode_enforces_timeout(self):
+        tid, seq = "t_i6705_default", SEQ_BASE + 6
+        _seed_runtime()
+        _seed_task(tid, seq, started_secs_ago=8000)
+        assert scheduler._sweep_task_timeout(now_epoch=time.time()) >= 1
+        row = _row(tid)
+        assert row[0] == "timeout_failed"
+        assert _diag(row[2], "TASK_TIMEOUT")["root_cause"] == tp.ROOT_CAUSE_TIMEOUT
+
     def test_over_budget_running_task_finalized_as_timeout(self, monkeypatch):
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT_SWEEP_MODE", "enforce")
         tid, seq = "t_i6705_timeout", SEQ_BASE + 1

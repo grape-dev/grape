@@ -4060,11 +4060,11 @@ def _sweep_task_timeout(now_epoch=None) -> int:
     from src.domains.runtime.engine.transient_retry import (
         _append_task_error, parse_task_errors,
     )
-    # Issue #6705 复审：全局 running 收口 blast radius 高，默认先 shadow 观测一轮，
-    # 运维确认误杀率后显式置 enforce；未知取值同样退到 shadow（fail-safe）。
-    _mode = str(os.environ.get(TASK_TIMEOUT_SWEEP_MODE_ENV, "shadow") or "shadow").strip().lower()
+    # Issue #6705 Spec AC 要求服务端巡检开箱独立收口，故默认 enforce；shadow/off 由运维
+    # 显式设置。未知取值按 enforce 处理，避免拼写错误让巡检静默停摆、超时任务无人收口。
+    _mode = str(os.environ.get(TASK_TIMEOUT_SWEEP_MODE_ENV, "enforce") or "enforce").strip().lower()
     if _mode not in _TASK_TIMEOUT_SWEEP_MODES:
-        _mode = "shadow"
+        _mode = "enforce"
     if _mode == "off":
         return 0
     now = time.time() if now_epoch is None else float(now_epoch)
