@@ -1,9 +1,9 @@
-"""Issue #6690：无效任务 Issue 号解析阶段 fail-fast + 拦截日志归属 originating task。
+"""Issue #6690：无效任务 Issue 号解析阶段 keep asserting + 拦截日志归属 originating task。
 
 锁定三件事：
 1. `agent_tasks.issue_id` 形态非法（re.search 抠数字的历史缺陷）→ 判「无任务上下文」，
    并按 originating task（session_key）落 reason=invalid_task_issue 结构化告警；
-2. 形态合法但本地无卡片（如路由串号落到的 #999999）→ 同样 fail-fast；
+2. 形态合法但本地无卡片（如路由串号落到的 #999999）→ 同样 keep asserting；
 3. 探测通道不可用时维持旧口径（fail-open），既有放行/拦截行为不回归。
 """
 import logging
@@ -90,3 +90,78 @@ def test_cross_issue_allow_path_not_regressed(monkeypatch):
         task_issue=3800, target_issue=3557, body="跨单协同正文", operation="issues comment",
         allow_cross_issue=True)
     assert ok, msg
+
+
+def _make_probe_db(tmp_path):
+    """临时库：agent_tasks + issue 卡表，贴近真实 schema 关键列。"""
+    import sqlite3
+    p = tmp_path / "probe_sessions.db"
+    conn = sqlite3.connect(str(p))
+    conn.execute("CREATE TABLE agent_tasks (id TEXT PRIMARY KEY, repo_key TEXT DEFAULT '')")
+    conn.execute("CREATE TABLE issue (repo_key TEXT, issue_number INTEGER)")
+    conn.execute("INSERT INTO agent_tasks (id, repo_key) VALUES ('t_probe', 'gitcode/grape-dev/grape')")
+    conn.execute("INSERT INTO issue (repo_key, issue_number) VALUES ('gitcode/grape-dev/grape', 6690)")
+    conn.commit()
+    conn.close()
+    return str(p)
+
+
+def test_card_probe_real_route_sqlite_fastpath(tmp_path, monkeypatch):
+    """CS8-03：真实 _task_issue_card_exists 走 sqlite 快路径（无 stub 探测函数）。"""
+    import src.domains.runtime.vcs.release_guard as rg
+    from src.kernel import session_manager as sm
+
+    db_path = _make_probe_db(tmp_path)
+    monkeypatch.setattr(sm, "_is_mysql_backend", lambda: False)
+    monkeypatch.setattr(sm, "_db_path", db_path, raising=False)
+    # repo_key 已知 → 不需要反查 agent_tasks
+    assert rg._task_issue_card_exists(
+        "t_probe", "gitcode/grape-dev/grape", 6690) is True
+    assert rg._task_issue_card_exists(
+        "t_probe", "gitcode/grape-dev/grape", 999999) is False
+    # repo_key 未知 → 反查 agent_tasks 补齐
+    assert rg._task_issue_card_exists("t_probe", "", 6690) is True
+
+
+def test_card_probe_real_route_domain_table_not_agent_tasks(tmp_path, monkeypatch):
+    """B1 回归：域路由分支卡表查询不得复用 agent_tasks 表名
+    （旧缺陷：SELECT 1 FROM agent_tasks WHERE issue_number=? → no such column）。"""
+    import threading
+    import sqlite3
+    import src.domains.runtime.vcs.release_guard as rg
+    from src.kernel import session_manager as sm
+    from src.kernel import db_registry
+
+    db_path = _make_probe_db(tmp_path)
+    monkeypatch.setattr(sm, "_is_mysql_backend", lambda: False)
+    monkeypatch.setattr(sm, "_db_path", "", raising=False)  # 强制走非 sqlite 路由
+    monkeypatch.setattr(db_registry, "uses_own_dsn", lambda d: True)
+
+    captured = []
+
+    class FakeConn:
+        """记录 execute 的 SQL，并转发到真实临时库（含 issue 卡表）。"""
+        def execute(self, sql, params=()):
+            captured.append(sql)
+            if not hasattr(self, "_db"):
+                self._db = sqlite3.connect(db_path)
+            return self._db.execute(sql, params)
+        def cursor(self):
+            real = sqlite3.connect(db_path).cursor()
+            class Cur:
+                def execute(self, sql, params=()):
+                    captured.append(sql)
+                    return real.execute(sql, params)
+                def fetchone(self):
+                    return real.fetchone()
+            return Cur()
+    monkeypatch.setattr(db_registry, "domain_db", lambda d: FakeConn())
+    monkeypatch.setattr(db_registry, "domain_lock", lambda d: threading.Lock())
+
+    assert rg._task_issue_card_exists(
+        "t_probe", "gitcode/grape-dev/grape", 6690) is True
+    card_sqls = [s for s in captured if "issue_number" in s]
+    assert card_sqls, f"no card query captured: {captured}"
+    for s in card_sqls:
+        tbl = s.split("FROM")[1].split("WHERE")[0].strip()
+        assert tbl == "issue", f"card probe queried wrong table: {s}"

@@ -162,6 +162,15 @@ def first_issue_anchor(text: str) -> int | None:
     return hit[0] if hit else None
 
 
+def _probe_mysql_backend() -> bool:
+    """fail-open 日志取真实库型（CS2-04）：探测失败时复用 session_manager 判定。"""
+    try:
+        from src.kernel import session_manager as sm
+        return bool(sm._is_mysql_backend())
+    except Exception:
+        return False
+
+
 _PROBE_TIMEOUT = 5.0  # 与 session_manager busy_timeout 同口径；单点常量防两处漂移（评审 CS1-14）
 
 
@@ -169,8 +178,12 @@ def _runtime_read(session_key: str, fn):
     """只读探测统一路由（评审 CS1-14）：sqlite 快路径 → runtime 域路由 → 进程库回落。
 
     `fn(conn)` 在选定连接上执行查询并返回结果；返回 `(result, backend)`，
-    backend ∈ {"sqlite", "runtime", "process"}。探测通道不可达时抛异常由调用方
-    按 fail-open 口径处理（保持与 `_record_fail_open` 的既有行为一致）。
+    backend ∈ {"sqlite", "runtime", "process"}。单一路由不可达不抛错——sqlite
+    快路径失败会记 WARNING 后继续尝试域路由（发现2：保持旧实现的多路由回落），
+    仅全部路由失败才抛异常，由调用方按 fail-open 口径处理。
+    fn 接收 (conn) 或 (conn, table)；table 仅在非 sqlite 路由传入，为 runtime
+    域的 agent_tasks 表名——需要查其它表的调用方应自行解析表名，不得复用该值
+    （发现1：agent_tasks 专用表名与 issue 卡表语义不同）。
     """
     try:
         from src.kernel import session_manager as sm
@@ -184,11 +197,15 @@ def _runtime_read(session_key: str, fn):
         log.warning(f"release guard: db backend probe failed, assume sqlite: {e}")
     db_path = "" if mysql_backend else str(getattr(sm, "_db_path", "") or "")
     if db_path and os.path.exists(db_path):
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=_PROBE_TIMEOUT)
         try:
-            return fn(conn), "sqlite"
-        finally:
-            conn.close()
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=_PROBE_TIMEOUT)
+            try:
+                return fn(conn), "sqlite"
+            finally:
+                conn.close()
+        except Exception as e:  # noqa: BLE001 - 快路径不可达 → 换下一条路由
+            log.warning(f"release guard: sqlite fastpath unavailable, "
+                        f"fall through to domain route ({session_key}): {e}")
     from src.kernel import db_registry
     from src.kernel.db import t_runtime
 
@@ -227,7 +244,7 @@ def _read_task_issue_id(session_key: str) -> str | None:
     try:
         result, _backend = _runtime_read(session_key, _query)
     except Exception as e:
-        _record_fail_open(session_key, e, False)
+        _record_fail_open(session_key, e, _probe_mysql_backend())
         return None
     row = result
     return None if not row else str(row[0] or "")
@@ -237,35 +254,62 @@ def _task_issue_card_exists(session_key: str, repo_key: str, issue_id: int) -> b
     """任务 Issue 号存在性探测（Issue #6690）：本地 issue 卡表按 repo+编号查。
 
     只读路由统一走 `_runtime_read`（与 `_read_task_issue_id` 同源），保证探测读到
-    同一个库。返回 None 表示探测通道不可达（最小快照库无 issue 表、库不可用）——
-    调用方按 fail-open 计数处理；False 表示该库确实没有此 Issue 的卡片。
+    同一个库。issue 卡表名独立解析（B1 修复：`_runtime_read` 传入的 table 是
+    agent_tasks 专用表名，与卡表语义不同，不得复用）：sqlite 快路径与 own 域路由
+    查 `issue` 表，进程回落查 `t_runtime("issue")`。返回 None 表示探测通道不可达
+    （最小快照库无 issue 表、库不可用）——调用方按 fail-open 计数处理；False 表示
+    该库确实没有此 Issue 的卡片。
     """
-    def _query(conn, table=None):
-        rk = str(repo_key or "").strip()
-        if not rk:
-            agent_table = "agent_tasks" if table is None else table
+    rk = str(repo_key or "").strip()
+
+    def _card_query(conn, table=None):
+        nonlocal rk
+        probe_rk = rk
+        if not probe_rk:
+            # repo_key 未随 payload 传入：从 agent_tasks 反查（表名按路由解析）
+            agent_table = "agent_tasks" if table is None else (table or "agent_tasks")
             row = conn.execute(
-                f"SELECT repo_key FROM {agent_table} WHERE id=?", (session_key,)).fetchone()
-            rk = str((row[0] if row else "") or "").strip()
-        if not rk:
+                f"SELECT repo_key FROM {agent_table} WHERE id=?", (session_key,)
+            ).fetchone()
+            probe_rk = str((row[0] if row else "") or "").strip()
+        if not probe_rk:
             return None
-        if table is None:
-            return bool(conn.execute(
-                "SELECT 1 FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
-                (rk, issue_id)).fetchone())
+        # 卡表查询：sqlite 快路径/own 域路由用 issue 表；table 非 None 表示
+        # 进程回落路由，需带 t_runtime 前缀的卡表名（由 _card_fallback 提供）
         return bool(conn.execute(
-            f"SELECT 1 FROM {table} WHERE repo_key=? AND issue_number=? LIMIT 1",
-            (rk, issue_id)).fetchone())
+            "SELECT 1 FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
+            (probe_rk, issue_id)).fetchone())
+
+    def _card_fallback(conn, table=None):
+        # 进程回落路由：agent_tasks 与 issue 卡表同库，共用 t_runtime 前缀
+        agent_table = table or "agent_tasks"
+        prefix = agent_table[: -len("agent_tasks")] if agent_table.endswith("agent_tasks") else ""
+        row = conn.execute(
+            f"SELECT repo_key FROM {agent_table} WHERE id=?", (session_key,)).fetchone()
+        probe_rk = str((row[0] if row else "") or "").strip()
+        if not probe_rk:
+            return None
+        return bool(conn.execute(
+            f"SELECT 1 FROM {prefix}issue WHERE repo_key=? AND issue_number=? LIMIT 1",
+            (probe_rk, issue_id)).fetchone())
 
     try:
-        result, _backend = _runtime_read(session_key, _query)
+        from src.kernel import db_registry
+        uses_fallback_prefix = False
+        try:
+            own_dsn = db_registry.uses_own_dsn("runtime")
+            uses_fallback_prefix = bool(own_dsn) and db_registry.domain_db("runtime") is None
+        except Exception:
+            uses_fallback_prefix = False
+        query_fn = _card_fallback if uses_fallback_prefix else _card_query
+        result, backend = _runtime_read(session_key, query_fn)
+        _LAST_PROBE_BACKEND = backend  # 供诊断与 fail-open 日志取真实库型
         return result
     except Exception as e:  # noqa: BLE001 - 探测失败按不可用处理（fail-open，不改旧口径）
-        _record_fail_open(session_key, e, False)
+        _record_fail_open(session_key, e, _probe_mysql_backend())
         log.warning(f"release guard: task issue existence probe skipped "
                     f"({session_key}): {e}")
         return None
-
 
 
 def resolve_session_task_issue(user: dict) -> int | None:
