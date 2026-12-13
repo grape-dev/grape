@@ -1,6 +1,8 @@
 <!-- 项目/仓库多选器（Issue #6713）：替代凭据绑定仓库的自由文本输入。
      数据来自后端 repo-options（当前用户已加入的全部托管仓库，按所属组织跨项目分组）。
-     仓库可跨项目/跨组织绑定；项目下拉只作视图筛选，切换项目不丢弃已选仓库。 -->
+     仓库可跨项目/跨组织绑定；项目下拉只作视图筛选，切换项目不丢弃已选仓库。
+     选中标识一律用 repo_key（含平台前缀）：同名仓在两个平台各有一行时裸名无法区分
+     平台，提交裸名会让后端按默认前缀落到另一个平台的同名仓。 -->
 <template>
   <div class="repo-picker">
     <div class="rp-toolbar">
@@ -29,7 +31,7 @@
         :class="{ on: isSelected(r) }"
       >
         <input type="checkbox" :checked="isSelected(r)" @change="toggle(r)" />
-        <span class="rp-name">{{ r.full_name }}</span>
+        <span class="rp-name" :title="r.repo_key">{{ repoName(r) }}</span>
         <span v-if="r.bound" class="rp-badge">{{ tp('repo_picker_bound') }}</span>
         <span v-if="isSelected(r)" class="rp-primary">
           <input
@@ -44,13 +46,14 @@
     </div>
     <div v-if="selected.length" class="rp-chips">
       <span
-        v-for="r in selected"
-        :key="r"
+        v-for="k in selected"
+        :key="k"
         class="rp-chip"
-        :class="{ primary: r === primaryValue }"
+        :class="{ primary: k === primaryValue }"
+        :title="k"
       >
-        {{ r }}
-        <b class="rp-chip-x" @click="remove(r)">×</b>
+        {{ chipLabel(k) }}
+        <b class="rp-chip-x" @click="remove(k)">×</b>
       </span>
     </div>
   </div>
@@ -62,10 +65,9 @@ import { computed, onMounted, ref, useId, watch } from 'vue'
 const props = defineProps({
   modelValue: { type: Array, default: () => [] },
   primary: { type: String, default: '' },
-  orgId: { type: String, default: '' },
   cid: { type: [String, Number], default: '' },
 })
-const emit = defineEmits(['update:modelValue', 'update:primary', 'update:available'])
+const emit = defineEmits(['update:modelValue', 'update:primary'])
 
 // 默认仓单选组按实例隔离：卡片编辑与新建表单可能同时挂载两个 picker，
 // 同名 name 会让浏览器把它们并成一组，选中一处会清掉另一处的选中态。
@@ -80,28 +82,11 @@ function projectName(p) {
   const n = (p && p.project_name) || ''
   return n || tp('repo_picker_personal_space')
 }
-function bare(k) {
-  const s = String(k || '')
-  return s.indexOf(':') >= 0 ? s.slice(s.indexOf(':') + 1) : s
-}
 
 const loading = ref(false)
 const projects = ref([])
 const projectFilter = ref('')
 const search = ref('')
-
-const selected = computed(() => {
-  const out = []
-  ;(props.modelValue || []).forEach((k) => {
-    const b = bare(k).trim()
-    if (b && out.indexOf(b) < 0) out.push(b)
-  })
-  return out
-})
-const primaryValue = computed(() => {
-  const p = bare(props.primary).trim()
-  return p && selected.value.indexOf(p) >= 0 ? p : selected.value[0] || ''
-})
 
 const allRepos = computed(() => {
   const out = []
@@ -110,6 +95,46 @@ const allRepos = computed(() => {
   })
   return out
 })
+// 候选里出现同名仓（不同平台）时裸名无法区分，展示退到带前缀的 repo_key。
+const sameNameCount = computed(() => {
+  const counts = {}
+  allRepos.value.forEach((r) => {
+    const n = String(r.full_name || '')
+    counts[n] = (counts[n] || 0) + 1
+  })
+  return counts
+})
+function repoName(r) {
+  const name = String((r && r.full_name) || '')
+  return sameNameCount.value[name] > 1 ? r.repo_key : name
+}
+function chipLabel(k) {
+  const hit = allRepos.value.filter((r) => r.repo_key === k)[0]
+  return hit ? repoName(hit) : k
+}
+
+// 存量绑定的裸名（单仓时代写入）在候选唯一命中时归一为带前缀 key；
+// 命中多个平台时保持原值——不替用户猜平台。
+function normalize(v) {
+  const s = String(v || '').trim()
+  if (!s) return ''
+  if (s.indexOf(':') >= 0) return s
+  const hit = allRepos.value.filter((r) => String(r.full_name || '') === s)
+  return hit.length === 1 ? hit[0].repo_key : s
+}
+const selected = computed(() => {
+  const out = []
+  ;(props.modelValue || []).forEach((v) => {
+    const k = normalize(v)
+    if (k && out.indexOf(k) < 0) out.push(k)
+  })
+  return out
+})
+const primaryValue = computed(() => {
+  const p = normalize(props.primary)
+  return p && selected.value.indexOf(p) >= 0 ? p : selected.value[0] || ''
+})
+
 const visibleRepos = computed(() => {
   const pid = projectFilter.value
   const q = search.value.trim().toLowerCase()
@@ -118,21 +143,22 @@ const visibleRepos = computed(() => {
     if (!q) return true
     return (
       String(r.full_name || '').toLowerCase().indexOf(q) >= 0 ||
+      String(r.repo_key || '').toLowerCase().indexOf(q) >= 0 ||
       String(r._project_name || '').toLowerCase().indexOf(q) >= 0
     )
   })
 })
 
 function isSelected(r) {
-  return selected.value.indexOf(r.full_name) >= 0
+  return selected.value.indexOf(r.repo_key) >= 0
 }
 function isPrimary(r) {
-  return primaryValue.value === r.full_name
+  return primaryValue.value === r.repo_key
 }
-function emitSelection(names, primary) {
+function emitSelection(keys, primary) {
   const list = []
-  names.forEach((n) => {
-    if (n && list.indexOf(n) < 0) list.push(n)
+  keys.forEach((k) => {
+    if (k && list.indexOf(k) < 0) list.push(k)
   })
   const p = primary && list.indexOf(primary) >= 0 ? primary : list[0] || ''
   emit('update:modelValue', list)
@@ -140,26 +166,26 @@ function emitSelection(names, primary) {
 }
 function toggle(r) {
   const next = selected.value.slice()
-  const i = next.indexOf(r.full_name)
+  const i = next.indexOf(r.repo_key)
   if (i >= 0) next.splice(i, 1)
-  else next.push(r.full_name)
+  else next.push(r.repo_key)
   emitSelection(next, primaryValue.value)
 }
-function remove(name) {
+function remove(key) {
   emitSelection(
-    selected.value.filter((n) => n !== name),
+    selected.value.filter((k) => k !== key),
     primaryValue.value
   )
 }
 function makePrimary(r) {
   const next = selected.value.slice()
-  if (next.indexOf(r.full_name) < 0) next.push(r.full_name)
-  emitSelection(next, r.full_name)
+  if (next.indexOf(r.repo_key) < 0) next.push(r.repo_key)
+  emitSelection(next, r.repo_key)
 }
 function selectAll() {
   const next = selected.value.slice()
   visibleRepos.value.forEach((r) => {
-    if (next.indexOf(r.full_name) < 0) next.push(r.full_name)
+    if (next.indexOf(r.repo_key) < 0) next.push(r.repo_key)
   })
   emitSelection(next, primaryValue.value)
 }
@@ -167,12 +193,18 @@ function clearAll() {
   emitSelection([], '')
 }
 
+// 候选到位后把外部传入的裸名补齐成带前缀 key，父组件持有的即最终提交值。
+function canonicalize() {
+  const raw = (props.modelValue || []).map((v) => String(v || '').trim()).filter(Boolean)
+  const norm = selected.value
+  const changed = norm.length !== raw.length || norm.some((k, i) => k !== raw[i])
+  if (changed && norm.length) emitSelection(norm, normalize(props.primary) || norm[0])
+}
+
 function load() {
   loading.value = true
   // 不按当前组织收窄：仓库可跨项目/跨组织绑定，项目下拉只在前端做视图筛选。
-  const qs =
-    '?org_id=&project_id=&cid=' +
-    encodeURIComponent(props.cid || '')
+  const qs = '?org_id=&project_id=&cid=' + encodeURIComponent(props.cid || '')
   G.API.get('/settings/runtime-credentials/repo-options' + qs)
     .then((d) => {
       projects.value = (d && d.projects) || []
@@ -182,18 +214,17 @@ function load() {
           r._project_name = p.project_name
         })
       })
-      emit('update:available', allRepos.value.length > 0)
+      canonicalize()
     })
     .catch(() => {
       projects.value = []
-      emit('update:available', false)
     })
     .finally(() => {
       loading.value = false
     })
 }
 
-watch(() => [props.orgId, props.cid], load)
+watch(() => props.cid, load)
 onMounted(load)
 </script>
 

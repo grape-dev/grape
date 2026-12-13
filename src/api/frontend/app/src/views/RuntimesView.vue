@@ -394,8 +394,9 @@
                       :key="rk"
                       class="rtv-repo-chip"
                       :class="{ primary: rk === (d.repo_key || repoKeysOf(d)[0]) }"
+                      :title="rk"
                     >
-                      {{ rk }}
+                      {{ repoLabel(d, rk) }}
                       <b
                         v-if="d.credential_id && isOwner(d) && repoKeysOf(d).length > 1"
                         class="rtv-repo-chip-x"
@@ -413,7 +414,6 @@
                     <RepoPicker
                       v-model="repoEditSel[d.credential_id]"
                       v-model:primary="repoEditPrimary[d.credential_id]"
-                      :org-id="currentOrgId"
                       :cid="d.credential_id"
                     />
                     <button class="bt bt-p bt-s rtv-repo-add-btn" @click="saveRepos(d)">
@@ -994,7 +994,6 @@
           <RepoPicker
             v-model="scopeSwitcher.repoKeys"
             v-model:primary="scopeSwitcher.primaryRepoKey"
-            :org-id="currentOrgId"
             :cid="scopeSwitcher.cid"
           />
         </div>
@@ -1098,7 +1097,6 @@
                     <RepoPicker
                       v-model="credForm.repoKeys"
                       v-model:primary="credForm.primaryRepoKey"
-                      :org-id="currentOrgId"
                     />
                   </div>
                   <div class="rtv-cred-btns">
@@ -1232,7 +1230,6 @@
                     <RepoPicker
                       v-model="sbCredForm.repoKeys"
                       v-model:primary="sbCredForm.primaryRepoKey"
-                      :org-id="currentOrgId"
                     />
                   </div>
                   <!-- 沙箱平台（后台注册表驱动，不硬编码） -->
@@ -2026,13 +2023,6 @@ function doDevboxAutoCreate() {
     })
 }
 const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeys: [], primaryRepoKey: '' })
-const currentOrgId = computed(() => {
-  try {
-    return String((typeof localStorage !== 'undefined' && localStorage.getItem('current_org_id')) || '')
-  } catch (e) {
-    return ''
-  }
-})
 // Issue #6713：无可用仓库时 repo scope 置灰，只保留个人 scope（不允许保存空集合）。
 // null=未知（未加载/加载失败，保持可用，后端仍以 400 兜底）。
 const repoAvailable = ref(null)
@@ -3248,6 +3238,13 @@ function bareRepo(k) {
   const s = String(k || '')
   return s.indexOf(':') >= 0 ? s.slice(s.indexOf(':') + 1) : s
 }
+// 绑定集合标识带平台前缀（同名仓跨平台可区分），展示回到裸名；
+// 只有同一凭据绑定集合里裸名重复时才把前缀露出来。
+function repoLabel(d, key) {
+  const keys = repoKeysOf(d)
+  const b = bareRepo(key)
+  return keys.filter((k) => bareRepo(k) === b).length > 1 ? key : b
+}
 function repoKeysOf(d) {
   const keys = (d && d.repo_keys) || []
   if (keys.length) return keys
@@ -3267,8 +3264,8 @@ function toggleRepoPicker(d) {
   const cid = d.credential_id
   repoEditOpen[cid] = !repoEditOpen[cid]
   if (repoEditOpen[cid]) {
-    repoEditSel[cid] = repoKeysOf(d).map(bareRepo)
-    repoEditPrimary[cid] = bareRepo(d.repo_key || repoKeysOf(d)[0] || '')
+    repoEditSel[cid] = repoKeysOf(d).slice()
+    repoEditPrimary[cid] = d.repo_key || repoKeysOf(d)[0] || ''
   }
 }
 function saveRepos(d) {
@@ -3278,7 +3275,10 @@ function saveRepos(d) {
     app().showToast(t('toast.repo_bindings_need_one'))
     return
   }
-  bindRepos(d, keys, repoEditPrimary[cid])
+  const primary = (repoEditPrimary[cid] && keys.indexOf(repoEditPrimary[cid]) >= 0)
+    ? repoEditPrimary[cid]
+    : keys[0]
+  bindRepos(d, keys, primary)
     .then(function () {
       repoEditOpen[cid] = false
       app().showToast(t('toast.repo_bindings_updated'))
@@ -3287,12 +3287,12 @@ function saveRepos(d) {
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
 function unbindRepo(d, repoKey) {
-  const keys = repoKeysOf(d).filter((k) => bareRepo(k) !== bareRepo(repoKey))
+  const keys = repoKeysOf(d).filter((k) => k !== repoKey)
   if (!keys.length) {
     app().showToast(t('toast.repo_bindings_need_one'))
     return
   }
-  bindRepos(d, keys, d.repo_key)
+  bindRepos(d, keys, d.repo_key !== repoKey ? d.repo_key : '')
     .then(function () {
       app().showToast(t('toast.repo_bindings_updated'))
       refreshRepos()
@@ -3304,10 +3304,10 @@ function openScopeSwitcher(d) {
   scopeSwitcher.cid = d.credential_id
   scopeSwitcher.scope = d.scope || 'global'
   const keys = repoKeysOf(d)
-  const fallback = (currentRepo() || {}).fullName || ''
+  const fallback = repoKeyValue()
   scopeSwitcher.repoKey = keys[0] || fallback
-  scopeSwitcher.repoKeys = (keys.length ? keys : fallback ? [fallback] : []).map(bareRepo)
-  scopeSwitcher.primaryRepoKey = bareRepo(scopeSwitcher.repoKey)
+  scopeSwitcher.repoKeys = keys.length ? keys.slice() : fallback ? [fallback] : []
+  scopeSwitcher.primaryRepoKey = scopeSwitcher.repoKey
 }
 function confirmScopeSwitch() {
   const scope = scopeSwitcher.scope
@@ -3325,7 +3325,7 @@ function confirmScopeSwitch() {
   API()
     .put('/settings/runtime-credentials/' + scopeSwitcher.cid + '/scope', {
       scope: scope,
-      repo_key: repoKeys[0] || '',
+      repo_key: primary || repoKeys[0] || '',
       repo_keys: repoKeys,
       primary_repo_key: primary,
     })
@@ -3469,7 +3469,7 @@ watch(
   function (v) {
     // 切到 repo 时用当前仓库预选（仅空值时，不覆盖用户已选）
     if (v === 'repo' && !(sbCredForm.repoKeys || []).length) {
-      const f = (currentRepo() || {}).fullName || ''
+      const f = repoKeyValue()
       sbCredForm.repoKeys = f ? [f] : []
       sbCredForm.primaryRepoKey = f
     }
@@ -3609,9 +3609,9 @@ function openAddDevicePanel() {
   credResult.value = null
   credForm.name = ''
   credForm.scope = 'user'
-  credForm.repoKey = (currentRepo() || {}).fullName || ''
-  credForm.repoKeys = credForm.repoKey ? [bareRepo(credForm.repoKey)] : []
-  credForm.primaryRepoKey = bareRepo(credForm.repoKey)
+  credForm.repoKey = repoKeyValue()
+  credForm.repoKeys = credForm.repoKey ? [credForm.repoKey] : []
+  credForm.primaryRepoKey = credForm.repoKey
   sbCredResult.value = null
   sbCredForm.name = ''
   sbCredForm.scope = 'user'
@@ -3619,9 +3619,9 @@ function openAddDevicePanel() {
   sbCredForm.endpoint = ''
   sbCredForm.apiKey = ''
   sbCredForm.extra = {}
-  sbCredForm.repoKey = (currentRepo() || {}).fullName || ''
-  sbCredForm.repoKeys = sbCredForm.repoKey ? [bareRepo(sbCredForm.repoKey)] : []
-  sbCredForm.primaryRepoKey = bareRepo(sbCredForm.repoKey)
+  sbCredForm.repoKey = repoKeyValue()
+  sbCredForm.repoKeys = sbCredForm.repoKey ? [sbCredForm.repoKey] : []
+  sbCredForm.primaryRepoKey = sbCredForm.repoKey
 }
 function closeAddDevicePanel() {
   stopDevspaceAuto()
@@ -5469,16 +5469,6 @@ onBeforeUnmount(function () {
 .rtv-repo-picker {
   flex-basis: 100%;
   margin-top: 6px;
-}
-.rtv-repo-add-input {
-  width: 180px;
-  padding: 3px 8px;
-  border: 1px solid var(--b);
-  border-radius: 6px;
-  font-size: 11px;
-  background: var(--bg);
-  color: var(--t);
-  outline: none;
 }
 .rtv-repo-add-btn {
   font-size: 11px;
