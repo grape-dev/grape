@@ -333,7 +333,8 @@ def test_prepare_env_without_cwd_falls_back_to_temp_and_warns(rt, caplog):
     with caplog.at_level(logging.WARNING):
         auth_file = rt.prepare_env(env)
     assert auth_file and env["GRAPE_AUTH_FILE"] == auth_file
-    assert re.fullmatch(r"grape-sess-[a-z0-9_]+\.tok", os.path.basename(auth_file))
+    # #6562 起规范名为带前导点的 .grape-sess-<hex>.tok（legacy 无点命名仍兼容）
+    assert re.fullmatch(r"\.?grape-sess-[a-z0-9_]+\.tok", os.path.basename(auth_file))
     assert "cwd" in caplog.text.lower()
 
 
@@ -503,11 +504,14 @@ def test_executor_supports_legacy_prepare_env_signature(tmp_path):
 
 
 class _PrepareAuthFileBackend:
-    """在 cwd 下创建真实 token 文件的假后端。"""
+    """在 cwd 下创建真实 token 文件的假后端（dsh 系文件通道）。"""
 
     name = "fake"
     binary = "true"
     prompt_via_stdin = False
+    # 与 dsh/aishell 同属文件通道后端：漏声明会让 _publish_auth_ready 按直连模式
+    # 撤销 GRAPE_AUTH_FILE，本类用例的断言因此失败。
+    auth_file_channel = True
 
     def __init__(self):
         self.auth_file = ""

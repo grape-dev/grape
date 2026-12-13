@@ -67,6 +67,31 @@ except (TypeError, ValueError):
 from src.kernel import db_registry as _dbreg
 
 
+_ENV_VIS_MAX_KEYS = 40
+_ENV_VIS_MAX_STR = 200
+
+
+def _shrink_env_visibility(ev: dict) -> dict:
+    """Issue #6562：把上报的 env_visibility 裁剪成可控大小再序列化。
+
+    直接对 ``json.dumps(...)`` 切片会切出非法 JSON（落库后解析失败 → 门禁读到
+    垃圾值）。这里保留标量字段、限制键数与字符串长度，序列化永远合法。
+    """
+    out: dict = {}
+    for k, v in (ev or {}).items():
+        if k not in out and len(out) >= _ENV_VIS_MAX_KEYS:
+            break
+        if isinstance(v, (bool, int, float)) or v is None:
+            out[k] = v
+        elif isinstance(v, str):
+            out[k] = v[:_ENV_VIS_MAX_STR]
+        elif isinstance(v, (list, tuple)):
+            out[k] = [str(i)[:60] for i in list(v)[:20]]
+        else:
+            out[k] = str(v)[:_ENV_VIS_MAX_STR]
+    return out
+
+
 @contextlib.contextmanager
 def _runtime_cursor():
     """runtime 域独立连接（三库拓扑）；单库/测试拓扑回落进程主库 + db_lock。
@@ -1449,6 +1474,31 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                      _anchor[3] or "", _anchor[4] or "", rid))
             except Exception:
                 pass
+            # Issue #6562：执行侧 env 可见性上报（可选字段 env_visibility，见 worker 探针）。
+            # 只存键清单与判定，不落任何令牌值；verdict 仅 ok/fail，其它归一 unknown。
+            _ev = rt.get("env_visibility") if isinstance(rt, dict) else None
+            if isinstance(_ev, dict):
+                try:
+                    _ev_json = json.dumps(_shrink_env_visibility(_ev), ensure_ascii=False)
+                    _ev_verdict = str(_ev.get("verdict") or "").strip().lower()
+                    if _ev_verdict not in ("ok", "fail"):
+                        _ev_verdict = "unknown"
+                    # 探测时间取**探针自己的时间戳**，不是本次注册时间：否则每轮注册都把
+                    # 「结论新鲜度」刷新，被隔离的 worker 永远等不到 TTL 过期（领不到任务→
+                    # 无法产生新结论→心跳续期→永久隔离）。探针没带时间才退回当前时间。
+                    _ev_at = ""
+                    try:
+                        _at_raw = _ev.get("at")
+                        _at_num = float(_at_raw)
+                        _ev_at = datetime.fromtimestamp(_at_num, timezone.utc).isoformat()
+                    except (TypeError, ValueError, OSError, OverflowError):
+                        _ev_at = datetime.now(timezone.utc).isoformat()
+                    c.execute(
+                        "UPDATE agent_runtimes SET env_visibility=?, env_probe_verdict=?, "
+                        "env_probed_at=? WHERE id=?",
+                        (_ev_json, _ev_verdict, _ev_at, rid))
+                except Exception as _ev_e:
+                    log.warning(f"runtime_register: env_visibility store failed rid={rid}: {_ev_e}")
             # Issue #3396 A8b：声明即收窄——worker 上报的 role_tags 播种为角色能力行，
             # 特殊场景机器（如 only-sre）升级后仍只认领声明角色；
             # 未声明维持存量口径：自动补 'all'（任意角色可认领）；

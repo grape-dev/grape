@@ -4147,6 +4147,28 @@ def _env_extra_reenencrypt_due(now: float | None = None) -> bool:
     return True
 
 
+# Issue #6562：运行中会话 token 的滑动续期（10 分钟一轮）。把 TTL 收短后仍能覆盖
+# 长任务：只推后 expires_at、不轮换值，运行中的 shell 继续可用。
+_TOKEN_EXTEND_INTERVAL_SEC = 600
+_last_token_extend_at = 0.0
+
+
+def _token_extend_due(now: float | None = None) -> bool:
+    """到点判断只读不写：真正跑完（拿到分布式锁）后再调 ``_mark_token_extend``。
+
+    旧写法在判断时就把时间戳推后：多主控竞争时没拿到锁的那些也会把窗口占掉，
+    等于把「10 分钟一轮」稀释成「20 分钟一轮」。
+    """
+    ts = time.time() if now is None else now
+    return not (_last_token_extend_at
+                and ts - _last_token_extend_at < _TOKEN_EXTEND_INTERVAL_SEC)
+
+
+def _mark_token_extend(now: float | None = None) -> None:
+    global _last_token_extend_at
+    _last_token_extend_at = time.time() if now is None else now
+
+
 async def scheduler_loop():
     from src.domains.runtime.engine.task_lock import run_with_distributed_lock
     log.info("Autopilot scheduler loop started (60s interval)")
@@ -4220,6 +4242,21 @@ async def scheduler_loop():
                             log.info("env_extra re-encrypt sweep: %s", _env_res)
         except Exception as _ee:
             log.warning(f"Autopilot env_extra re-encrypt sweep error: {_ee}")
+        # Issue #6562：运行中会话 token 滑动续期（只延长期限，不轮换值）
+        try:
+            if _token_extend_due():
+                # 锁 15 分钟：最多 500 条逐条 UPDATE 也留足余量；锁态超时会让两台主控
+                # 同时续期（幂等但浪费，且日志无法归因）。
+                async with run_with_distributed_lock("session_token_extend", ttl=900) as _tk_acq:
+                    if _tk_acq:
+                        _mark_token_extend()
+                        from src.domains.runtime.engine.service import (
+                            sweep_extend_running_session_tokens as _sweep_tk)
+                        _tk_res = await asyncio.to_thread(_sweep_tk)
+                        if _tk_res.get("extended") or _tk_res.get("failed"):
+                            log.info("session token extend sweep: %s", _tk_res)
+        except Exception as _tke:
+            log.warning(f"session token extend sweep error: {_tke}")
         # Issue #4412：静默停摆可观测性巡检——按有效进展信号判 stalled 并留痕/通知，
         # 不重派（重派由上面的 #2793 巡检负责，两者职责分离）。
         try:

@@ -1,6 +1,6 @@
 """Agent 执行器：流式子进程调度 (NDJSON)，不绑定具体后端。"""
 from src.kernel.user_ids import has_user_id
-import os, subprocess, json, time, signal, contextlib, shutil, threading
+import os, subprocess, json, time, signal, contextlib, shutil, threading, tempfile
 from typing import Generator, AsyncGenerator
 from src.kernel.config import log
 from .base import AgentBackend
@@ -788,7 +788,12 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     _task_env_items: dict = {}
     # 只有"自报通道 + 真有 prepare_env 落盘钩子"同时成立才分离：否则值既不进 agent env
     # 也不落文件 → 静默丢失（#3424 审查 Medium）。当前仅 aishell 自报且自带 prepare_env。
-    if getattr(acp, "task_env_file_channel", False) and callable(getattr(acp, "prepare_env", None)):
+    _file_channel = bool(getattr(acp, "task_env_file_channel", False)
+                         and callable(getattr(acp, "prepare_env", None)))
+    # 子进程凭据通道：自报 auth_file_channel 的后端（dsh 系）把 token 落成文件、父 env 的
+    # GRAPE_SESSION_TOKEN 会被 scrub → 就绪只能在该文件落盘之后发布。
+    _auth_file_channel = _backend_auth_file_channel(acp)
+    if _file_channel:
         env_extra, _task_env_items = split_task_env(env_extra)
     if env_extra:
         env.update(env_extra)
@@ -832,6 +837,15 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                     # 静默 except 会越过 tests/silent_except_baseline.json 的 ratchet
                     #（executor.py 基线 18），且排查「env 文件没删掉」时看不到这一跳。
                     log.debug(f"task env file mtime probe skipped: {type(_mtime_err).__name__}: {_mtime_err}")
+
+    # Issue #6562：唯一发布点——只认 prepare_env 的返回值（不回读 env），
+    # 避免 prepare_env 失败时把 ambient/上一任务残留的合规文件当凭据。
+    _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
+                        auth_file=_auth_file, label=label,
+                        backend_name=(getattr(backend, "name", "") or ""))
+    # Issue #6562：发布后立即自检认证契约（通道 + READY + 别名），不满足只告警不阻断。
+    _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
+                             backend_name=(getattr(backend, "name", "") or ""))
 
     # 技能路径占位符替换（direct 模式：按 skills/<agent_type>/<skill>/ 的结构解析）
     try:
@@ -1296,6 +1310,8 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
       后者是 issue 表主键，命中恒错键会让场景回退恒空；
     - REPO_FULL_NAME/REPO_OWNER/REPO_NAME 逐变量 setdefault 补齐（derive_repo_identity
       同源派生，不再以 REPO_OWNER 存在性为整块闸门）。
+    - GRAPE_AUTH_READY 不在本函数推导：就绪标记统一由装配入口在凭据就绪后发布
+      （``_publish_auth_ready``），避免同一判据多处实现、语义分叉（#6562）。
     任一必需变量仍缺失 → WARNING（只列变量名 + 引擎/agent 标签，不打印值），不阻断；
     Issue #3905：非 Issue 域任务（autopilot / chat）只校验 DEVOPS_EVENT_TYPE + ACCOUNT
     （见 ``_runtime_contract_scope``），缺失同时进结构化指标，连续三变量全缺升级 ERROR。
@@ -1398,7 +1414,231 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         # 连续计数只统计 Issue 域任务（autopilot/chat 无 ISSUE 变量，不得稀释告警）。
         _record_contract_missing(missing, backend_name, label,
                                  issue_scoped=(_scope == _RUNTIME_CONTRACT_ENV), dims=_alert_dims)
+    # Issue #6562：认证就绪记号由装配入口在凭据真正就绪后统一发布（见 _publish_auth_ready）；
+    # 契约层不再自行推导——避免同一判据在三处实现、语义相反。
     return env
+
+
+_AUTH_FILE_PREFIX = ".grape-sess-"
+_AUTH_FILE_LEGACY_PREFIX = "grape-sess-"   # 旧 fallback 产物（无前导点），过渡期兼容
+# Issue #6562：同一个 backend 连续多少次契约失败才升级为上报 fail（整机隔离）。
+# 单次要降级 unknown，免得一次落盘抖动把整台 worker 隔离 24h。
+_ENV_VIS_FAIL_STREAK = 3
+
+_AUTH_FILE_SUFFIX = ".tok"
+
+
+# 权限位校验是否按 POSIX 语义执行（Windows 无 POSIX mode，见 _auth_file_usable）。
+_POSIX_MODE_CHECK = (os.name != "nt")
+
+
+def _persist_env_visibility(state: dict, backend_name: str = "") -> dict:
+    """把认证契约结论按 backend 落盘（Issue #6562 生产者，best-effort）。
+
+    - **按 backend 分文件**：一台 worker 上有多个引擎（dsh / aishell / opencode…），
+      单文件"最后写入胜出"会让一个后端的瞬时失败盖掉其它后端的结论；
+    - **连续失败计数**：同一个 backend 连续 ``_ENV_VIS_FAIL_STREAK`` 次 fail 才上报
+      ``verdict=fail``（整机会被派发准入隔离）；首次/偶发失败降级为 ``unknown``，
+      避免一次落盘抖动把整机隔离 24h；
+    - 只存键名与判定，不存任何令牌值。
+
+    返回实际上报的字典（调用方据此记指标/日志）。
+    """
+    reported = {"channel": state.get("channel", ""),
+                "channel_ok": bool(state.get("channel_ok")),
+                "ready": bool(state.get("ready")),
+                "verdict": state.get("verdict", "unknown"),
+                "backend": backend_name or "",
+                "at": int(time.time())}
+    try:
+        import re as _re
+        base = os.environ.get("GRAPE_WORKER_CONFIG_DIR") or os.path.expanduser("~/.grape")
+        d = os.path.join(base, "env_visibility")
+        os.makedirs(d, exist_ok=True)
+        name = _re.sub(r"[^A-Za-z0-9_.-]", "_", backend_name or "default") or "default"
+        path = os.path.join(d, f"{name}.json")
+        prev: dict = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                prev = json.load(f) or {}
+        except Exception:
+            prev = {}
+        fails = int(prev.get("consecutive_fails") or 0)
+        fails = fails + 1 if reported["verdict"] == "fail" else 0
+        reported["consecutive_fails"] = fails
+        if reported["verdict"] == "fail" and fails < _ENV_VIS_FAIL_STREAK:
+            # 单次失败不足以隔离整机：降级 unknown，累积到阈值才升级
+            reported["verdict"] = "unknown"
+            reported["pending_fail"] = True
+        tmp = os.path.join(d, f".{name}.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(reported, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        tmp2 = os.path.join(d, ".latest.json.tmp")
+        with open(tmp2, "w", encoding="utf-8") as f:
+            json.dump(reported, f, ensure_ascii=False)
+        os.replace(tmp2, os.path.join(d, "latest.json"))
+    except Exception as exc:  # noqa: BLE001 - 诊断落盘失败不阻断任务
+        log.debug(f"env_visibility persist skipped: {type(exc).__name__}")
+    return reported
+
+
+def _check_auth_env_contract(env: dict, *, file_channel: bool = False,
+                             label: str = "", backend_name: str = "") -> dict:
+    """Issue #6562：认证就绪的对外契约自检（诊断，不阻断任务）。
+
+    - 通道按后端形态判定：file 通道必须有 ``GRAPE_AUTH_FILE``；env 通道必须有
+      ``GRAPE_SESSION_TOKEN``（两者任一为空即"消费者读不到凭据"）；
+    - ``GRAPE_AUTH_READY`` 必须为 ``1``（由唯一发布点 ``_publish_auth_ready`` 保证）。
+    - 结论写盘供注册上报（``env_visibility`` 生产者），把派发准入从"休眠"变可达。
+
+    返回诊断字典（供指标/探针消费）；不满足时 WARNING（只列变量名与引擎，不打印值）。
+    """
+    channel_var = "GRAPE_AUTH_FILE" if file_channel else "GRAPE_SESSION_TOKEN"
+    channel_ok = bool((env.get(channel_var) or "").strip())
+    # 本任务到底有没有被签发凭据：父 env 里的 token 是签发结果（dsh 只在子进程里被 scrub）。
+    # 没有签发 → 无凭据任务（chat/静态分析/离线任务），必须 unknown；否则连续 3 次无凭据
+    # 任务会累积成 fail，把整台 worker 隔离 24h——正是 #6562 要修的反向故障。
+    has_credential = bool((env.get("GRAPE_SESSION_TOKEN") or "").strip())
+    ready = (env.get("GRAPE_AUTH_READY") or "").strip() == "1"
+    # 先定最终 verdict，再一次性落盘——否则"先写 fail 再改 unknown"会把无凭据任务
+    # （chat / 无会话）的 fail 留在盘上，经注册上报后被派发准入当成整机不可用。
+    if channel_ok and ready:
+        verdict = "ok"
+    elif not file_channel:
+        # env 通道缺失：无凭据任务本来就不该有通道，形态上无法区分"任务不需要"
+        # 与"平台没发"，按 unknown 处理（只有声明了 file 通道却拿不到文件才是 fail）。
+        verdict = "unknown"
+    elif not channel_ok and not has_credential:
+        verdict = "unknown"   # 本任务没有签发凭据：无凭据任务不构成整机不可用证据
+    elif not channel_ok:
+        verdict = "fail"      # 声明了 file 通道、凭据也签发了却没文件 = 消费者确实读不到凭据
+    else:
+        verdict = "unknown"   # 有文件但 READY 未发布 = 发布点异常，不据此隔离整机
+    state = {"channel": channel_var, "channel_ok": channel_ok, "ready": ready,
+             "verdict": verdict}
+    state = _persist_env_visibility(state, backend_name)
+    if state.get("verdict") == "ok":
+        return state
+    _log = log.warning if state.get("verdict") == "fail" else log.debug
+    _log(f"{label}auth env contract not ok (backend={backend_name or '-'}, "
+         f"channel={channel_var}, channel_ok={channel_ok}, ready={ready}, "
+         f"verdict={state.get('verdict')}) — consumers may misread auth state")
+    return state
+
+
+def _auth_file_usable(path: str, cwd: str = "") -> bool:
+    """本任务落盘的会话凭据文件是否可信（Issue #6562）。
+
+    只认 ``prepare_env`` 的产物：命名 ``.grape-sess-*.tok``（兼容旧 fallback 的
+    ``grape-sess-*.tok``）、权限 0600（无组/其他位、owner 可读）、非空、且位于
+    本任务 cwd 或系统临时目录下（cwd 不可写时 prepare_env 落 /tmp）。
+    任意存在的路径（/etc/passwd）、组可读、owner 不可读、零字节均不算凭据。
+    """
+    if not path or not os.path.isfile(path):
+        return False
+    base = os.path.basename(path)
+    if not (path.endswith(_AUTH_FILE_SUFFIX)
+            and (base.startswith(_AUTH_FILE_PREFIX) or base.startswith(_AUTH_FILE_LEGACY_PREFIX))):
+        return False
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        log.debug(f"auth file stat skipped: {type(e).__name__}")
+        return False
+    if _POSIX_MODE_CHECK:
+        # Windows 的 os.stat().st_mode 不呈现 POSIX 0600（普通可写文件是 0o666），
+        # 按 0o077 判定会把已由 ACL 收紧的凭据文件一律判不可用 → READY 永不发布，
+        # 正好回到 #6562 要修的「worker 模式被误判未认证」。ACL 收紧由落盘侧保证，
+        # Windows 只校验存在/命名/非空/范围。
+        if st.st_mode & 0o077:          # 组/其他任何权限
+            return False
+        if not (st.st_mode & 0o400):    # owner 不可读 → CLI 读不出
+            return False
+    if st.st_size <= 0:             # 空文件不是凭据
+        return False
+    if cwd:
+        try:
+            _p = os.path.realpath(path)
+            _roots = [os.path.realpath(cwd), os.path.realpath(tempfile.gettempdir())]
+            if not any(os.path.commonpath([_r, _p]) == _r for _r in _roots):
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _publish_auth_ready(env: dict, *, cwd: str = "", file_channel: bool = False,
+                        auth_file: str | None = None, label: str = "",
+                        backend_name: str = "") -> bool:
+    """唯一发布点：先撤销外部预置值，再按本任务凭据推导 ``GRAPE_AUTH_READY``。
+
+    - ``file_channel``（dsh 系）：只认 ``prepare_env`` 的**返回值**（``auth_file``），
+      不回读 env——否则 prepare_env 失败时会把 ambient/上一任务残留的合规文件当凭据；
+    - 直连/env 注入模式：只认本任务 ``GRAPE_SESSION_TOKEN``，并撤销 ambient
+      ``GRAPE_AUTH_FILE``（CLI 先读文件后回落 token，残留文件会盖掉有效 token）；
+    - 父进程/任务 env 预置的 ``GRAPE_AUTH_READY`` 一律不保留；
+    - 无凭据时不设置、不输出 ``0``/``false``；语义是「凭据已注入」，不保证可用，
+      消费者仍需以 CLI 调用结果兜底。
+    """
+    env.pop("GRAPE_AUTH_READY", None)
+    env.pop("GRAPE_AUTH_FILE", None)
+    if file_channel:
+        _candidate = (auth_file or "").strip()
+        if not _candidate:
+            ready, reason = False, "file_not_returned"
+        elif _auth_file_usable(_candidate, cwd):
+            ready, reason = True, "ok"
+            env["GRAPE_AUTH_FILE"] = _candidate
+        else:
+            ready, reason = False, "file_unusable"
+        _channel = "file"
+    else:
+        ready = bool((env.get("GRAPE_SESSION_TOKEN") or "").strip())
+        reason, _channel = ("ok" if ready else "no_token"), "env"
+    if ready:
+        env["GRAPE_AUTH_READY"] = "1"
+    log.debug(f"{label}auth-ready channel={_channel} ready={ready} reason={reason}")
+    try:
+        from src.domains.insight.observability import record_runtime_auth_ready
+        record_runtime_auth_ready(backend_name, _runtime_agent_type(label), _channel, reason)
+    except Exception as _obs_e:  # noqa: BLE001 - 指标失败只降级 debug
+        log.debug(f"auth-ready metric forward failed: {_obs_e}")
+    return ready
+
+
+def _backend_auth_file_channel(backend) -> bool:
+    """后端凭据通道：会 scrub 父 env 的后端必然只能走文件通道（#6562）。
+
+    能力位自洽守卫：自报 ``scrubs_parent_env`` 却漏声明 ``auth_file_channel`` 时按文件
+    通道处理并告警——否则会被当成直连模式，凭据已被 scrub 却仍发布 READY（假就绪）。
+    """
+    _declared = bool(getattr(backend, "auth_file_channel", False))
+    if not _declared and getattr(backend, "scrubs_parent_env", False):
+        log.warning(f"backend {getattr(backend, 'name', '') or '?'} scrubs parent env but "
+                    f"does not declare auth_file_channel; treating it as a file channel")
+        _declared = True
+    return _declared
+
+
+def _publish_cloud_auth_ready(env: dict, *, backend, cwd: str = "", label: str = "") -> bool:
+    """云沙箱路径的就绪发布入口（#6562）。
+
+    通道由**后端能力位**派生，不硬编码 env：云沙箱不调 ``prepare_env``、不会产生
+    ``GRAPE_AUTH_FILE``；若某条会 scrub 父 env 的后端（dsh 系）出现在云路径，按 file
+    通道交给 ``_publish_auth_ready`` fail-closed（``file_not_returned``），绝不据箱内
+    ``GRAPE_SESSION_TOKEN`` 置位——否则消费者读到「已认证」却拿不到凭据，正是 #6562
+    要修的故障反向复发。
+    """
+    _file_channel = _backend_auth_file_channel(backend)
+    if _file_channel and getattr(backend, "scrubs_parent_env", False):
+        # 可见化：此路径不落盘，scrub 后端在本路径必然拿不到凭据文件
+        log.warning(f"{label}cloud sandbox with scrubbing backend "
+                    f"{getattr(backend, 'name', '') or '?'}: prepare_env is not on this path "
+                    f"→ GRAPE_AUTH_READY stays unset")
+    return _publish_auth_ready(env, cwd=cwd, file_channel=_file_channel,
+                               auth_file=None, label=label,
+                               backend_name=(getattr(backend, "name", "") or ""))
 
 
 def stream_chat_agent(prompt: str, cwd: str, session_id: str = "",
@@ -1546,6 +1786,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     # Issue #4479：引擎子进程 env 剥离 PYTHONHOME/PYTHONPATH（同 aishell 路径口径）。
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
     sanitize_engine_env(env)
+    _auth_file_channel = _backend_auth_file_channel(backend)
     _apply_runtime_env_contract(env, event_type=event_type, account=account,
                                 repo_key=repo_key, label=label,
                                 backend_name=(getattr(backend, "name", "") or ""))
@@ -1566,6 +1807,14 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 _auth_state["auth_file"] = _auth_file
     except Exception as _pe:
         log.warning(f"{label}prepare_env failed: {_pe}")
+
+    # Issue #6562：唯一发布点（同 _stream_acp）；只认 prepare_env 返回值。
+    _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
+                        auth_file=_auth_file, label=label,
+                        backend_name=(getattr(backend, "name", "") or ""))
+    # Issue #6562：发布后立即自检认证契约（通道 + READY + 别名），不满足只告警不阻断。
+    _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
+                             backend_name=(getattr(backend, "name", "") or ""))
 
     # 技能路径占位符：worker 侧已在物化时把 {{SKILL_DIR}} 替换为随任务下发的目录；
     # direct（服务端本地）执行在此按 skills/<agent_type>/<skill>/ 结构解析，使 read tool 能找到技能文件。
@@ -2605,6 +2854,9 @@ _ACP_CONTEXT_ENV_KEYS = (
     # Issue #3593：PR 订阅任务的审核点载体标识（PR 无关联 Issue 时替代 GRAPE_ISSUE_ID）。
     # 前缀谓词已覆盖 GRAPE_*，此处显式枚举供源级守卫锁定该键不被裁剪。
     "GRAPE_PR_TICKET_ID",
+    # Issue #6562：认证就绪标记（非敏感、不含 token 值）。前缀谓词已覆盖（GRAPE_
+    # 且无敏感后缀），显式枚举供源级守卫锁定该键不被后续白名单裁剪。
+    "GRAPE_AUTH_READY",
 )
 
 _ACP_PLAIN_ENV_KEYS = ("NO_COLOR", "TERM", "HERMES_YOLO_MODE", "PYTHONUNBUFFERED")
@@ -2896,6 +3148,9 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
 
         # 构建 hermes acp 进程环境变量：沙箱基础 env + 上下文变量 + 任意平台 VCS 凭据
         _acp_envs = _build_acp_envs(_sandbox_envs, proc_env, label)
+        # Issue #6562：云沙箱 ACP 路径同样发布就绪信号，通道按后端能力位派生，
+        # 见 `_publish_cloud_auth_ready`。
+        _publish_cloud_auth_ready(_acp_envs, backend=backend, cwd=cwd, label=label)
 
         # [USP] Transport 分派收编——adapter.build_transport 注册表分派，
         # supports_pty() if-else 分叉消失（平台自决 PTY vs 文件轮询）
@@ -3018,6 +3273,8 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
     _sandbox_envs = getattr(sandbox, '_init_envs', None) or {}
     _safe_env.update(_sandbox_creds)
     _safe_env.update(_sandbox_envs)
+    # Issue #6562：云沙箱 NDJSON 路径同样发布，通道按后端能力位派生。
+    _publish_cloud_auth_ready(_safe_env, backend=backend, cwd=cwd, label=label)
 
     # PTY 分派——isinstance 检查能力，零引擎名 if-else
     # PTYAware 引擎声明 wrapper 文件名 + 公共模块依赖 + stdin_payload 需求 + env 注入

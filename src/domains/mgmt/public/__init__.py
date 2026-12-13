@@ -5562,6 +5562,39 @@ def session_token_by_sha(token_sha256: str, kind: str | None = None) -> tuple | 
         return c.fetchone()
 
 
+def session_token_delete_by_sha(token_sha256: str) -> int:
+    """按 sha256 删除单枚会话 token（泄漏即吊销，Issue #6562）；返回影响行数。
+
+    与 ``session_token_delete_by_session`` 的区别：只作废被泄漏的那一枚，不连带
+    同会话其它仍在使用的 token（例如并发执行的兄弟实例）。
+    """
+    with _any_cursor(write=True) as c:
+        cur = c.execute("DELETE FROM session_api_tokens WHERE token_sha256=?",
+                        (str(token_sha256 or ""),))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def session_token_audit_append(event: str, session_key: str, *,
+                               token_sha_prefix: str = "",
+                               actor: str = "",
+                               detail: str = "") -> None:
+    """会话令牌生命周期审计 → 通用 `audit_logs`（哈希链，Issue #6562）。
+
+    不另建专表：平台已有「event_type + detail + 哈希链」的通用审计流水，令牌事件
+    只是其中一类。同一张表的好处是安全审计一个入口检索全部动作、且天然带防篡改链。
+    best-effort：异常由调用方兜，不反噬签发/续期/吊销。
+    """
+    log_audit(
+        f"session_token_{str(event or 'unknown')[:16]}",
+        detail={
+            "session_key": str(session_key or "")[:191],
+            "token_sha_prefix": str(token_sha_prefix or "")[:24],
+            "actor": str(actor or "")[:64],
+            "note": str(detail or "")[:2000],
+        },
+    )
+
+
 def session_token_repo_by_session(session_key: str, kind: str = "session") -> str:
     """按 session_key 取该会话绑定的仓库键；查无此行返回空串。
 
@@ -5586,6 +5619,22 @@ def session_token_set_expiry(session_key: str, expires_at: int) -> int:
         cur = c.execute("UPDATE session_api_tokens SET expires_at=? WHERE session_key=?",
                         (int(expires_at), session_key))
         return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def session_token_list_expiring(threshold: int, limit: int = 2000) -> list[tuple]:
+    """列出即将到期的会话 token：``[(session_key, expires_at)]``，按到期时间升序。
+
+    只服务滑动续期（Issue #6562）：按 task id 取运行中任务再逐条续期，在并发任务
+    超过 limit 时永远只续最老的 500 条、后面的会自然过期；按到期时间取则天然轮转
+    （续过的会跳到队尾）。
+    """
+    with _any_cursor() as c:
+        cur = c.execute(
+            "SELECT session_key, expires_at FROM session_api_tokens "
+            "WHERE kind='session' AND CAST(expires_at AS INTEGER) <= ? "
+            "ORDER BY CAST(expires_at AS INTEGER) ASC LIMIT ?",
+            (int(threshold), int(limit)))
+        return list(cur.fetchall() or [])
 
 
 def session_token_set_expiry_by_prefix(prefix: str, expires_at: int) -> int:
@@ -5636,7 +5685,14 @@ def session_token_delete_by_session(session_key: str, kind: str | None = None) -
                             (session_key, kind))
         else:
             cur = c.execute("DELETE FROM session_api_tokens WHERE session_key=?", (session_key,))
-        return int(getattr(cur, "rowcount", 0) or 0)
+        _n = int(getattr(cur, "rowcount", 0) or 0)
+    if _n:
+        try:
+            session_token_audit_append("revoke", session_key,
+                                       detail=f"rows={_n} kind={kind or 'all'} source=delete_by_session")
+        except Exception:
+            pass  # 审计不得反噬吊销
+    return _n
 
 
 def session_token_renew(session_key: str, kind: str, expires_at: int) -> int:

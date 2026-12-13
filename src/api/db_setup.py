@@ -14574,6 +14574,22 @@ register_migration(
     post_check=_post_broadcast_enabled_column,
 )
 
+# ===== Issue #6562：agent_runtimes 环境可见性探针列（202612120001）=====
+# 执行侧实测「子进程 env 能不能看到契约变量」并上报；服务端只对显式 fail 的
+# file 通道引擎收起派发（unknown/未上报不拦，向后兼容老 worker）。
+from src.domains.runtime.migrations.env_visibility_columns import (  # noqa: E402
+    add_env_visibility_columns as _fn_env_visibility_columns,
+    verify_env_visibility_columns as _post_env_visibility_columns,
+)
+register_migration(
+    version="202612120001",
+    name="issue6562-env-visibility-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_env_visibility_columns,
+    post_check=_post_env_visibility_columns,
+)
+
 # ===== Issue #5462：Chat 会话插件持久化/消息溯源列（202612040001）=====
 # chat_agent_session.plugins（会话默认插件）+ chat_messages.plugins（消息实际携带插件），
 # JSON 字符串数组、默认空。补列 SQL 住属主域 runtime/migrations，这里只做登记接线。

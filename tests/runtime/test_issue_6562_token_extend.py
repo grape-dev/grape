@@ -1,0 +1,106 @@
+"""Issue #6562：会话 token 滑动续期（不轮换值）与调度接线。
+
+验证点：
+  · extend_session_token 只改写 expires_at（经 tokens 端口），不生成新值；
+  · sweep_extend_running_session_tokens 只扫 running/dispatched，按 task_id（=session_key）续期；
+  · 单条失败不影响其它任务，返回计数；
+  · 调度节流：10 分钟窗口内不重复触发。
+"""
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from src.kernel.auth_sdk import auth_token as at
+
+
+def test_extend_session_token_sets_expiry_without_rotating(monkeypatch):
+    seen = {}
+
+    def _fake_set_expiry(session_key, expires_at):
+        seen["key"], seen["exp"] = session_key, expires_at
+        return 1
+
+    monkeypatch.setattr(at._tokens, "session_token_set_expiry", _fake_set_expiry)
+    n = at.extend_session_token("t_task1", ttl=2700)
+    assert n == 1
+    assert seen["key"] == "t_task1"
+    assert abs(seen["exp"] - (int(time.time()) + 2700)) <= 5
+
+
+def test_extend_session_token_noop_without_key(monkeypatch):
+    called = []
+    monkeypatch.setattr(at._tokens, "session_token_set_expiry",
+                        lambda *a: called.append(a) or 1)
+    assert at.extend_session_token("") == 0
+    assert called == []
+
+
+def test_extend_session_token_swallows_port_error(monkeypatch):
+    monkeypatch.setattr(at._tokens, "session_token_set_expiry",
+                        lambda *a: (_ for _ in ()).throw(RuntimeError("db down")))
+    assert at.extend_session_token("t_x", ttl=60) == 0
+
+
+class _FakeCursor:
+    def __init__(self, ids):
+        self._ids = ids
+
+    def execute(self, sql, params=()):
+        assert "status IN ('running','dispatched')" in sql
+        return self
+
+    def fetchall(self):
+        return [(i,) for i in self._ids]
+
+
+class _FakeDB:
+    def __init__(self, ids):
+        self._ids = ids
+
+    def cursor(self):
+        return _FakeCursor(self._ids)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_sweep_extends_only_running_tasks(monkeypatch):
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import env_extra_security as ees
+
+    monkeypatch.setattr(ees, "runtime_agent_tasks_write",
+                        lambda **kw: _FakeDB(["t_a", "t_b"]))
+    from src.kernel.ports import tokens as _ports
+    # 即将到期的 token 有三个，但 t_c 的任务不在运行集合 → 不续期（不给残留 token 续命）
+    monkeypatch.setattr(_ports, "session_token_list_expiring",
+                        lambda threshold, limit=2000: [("t_a", 1), ("t_b", 2), ("t_c", 3)],
+                        raising=False)
+    calls = []
+
+    def _fake_extend(key, ttl=None):
+        calls.append((key, ttl))
+        if key == "t_b":
+            raise RuntimeError("boom")
+        return 1
+
+    monkeypatch.setattr(at, "extend_session_token", _fake_extend)
+    res = svc.sweep_extend_running_session_tokens(ttl=2700)
+    assert res == {"tasks": 2, "extended": 1, "failed": 1, "ttl": 2700}
+    assert calls == [("t_a", 2700), ("t_b", 2700)]
+
+
+def test_scheduler_throttles_token_extend():
+    from src.domains.runtime.engine import scheduler as sch
+
+    sch._last_token_extend_at = 0.0
+    # 判断本身不占窗口：没拿到锁（未 mark）时下轮仍应到点
+    assert sch._token_extend_due(now=1000.0) is True
+    assert sch._token_extend_due(now=1000.0) is True
+    sch._mark_token_extend(now=1000.0)
+    assert sch._token_extend_due(now=1000.0 + 300) is False
+    assert sch._token_extend_due(now=1000.0 + sch._TOKEN_EXTEND_INTERVAL_SEC + 1) is True

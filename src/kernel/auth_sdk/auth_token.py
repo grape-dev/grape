@@ -9,6 +9,7 @@
 - 传输/查询时按 token 前缀分流（auth_type=session_token / api_key）。
 """
 import hashlib
+import os
 import secrets
 import time
 
@@ -20,7 +21,10 @@ SESSION_TOKEN_PREFIX = "tk_"
 API_KEY_PREFIX = "grape_"
 TAKEOVER_TOKEN_PREFIX = "tko_"
 TAKEOVER_SESSION_KEY_PREFIX = "takeover:"
-SESSION_TOKEN_TTL = 6 * 3600       # 会话级临时 token 默认 TTL（秒）——执行超时兜底
+# Issue #6562：会话 token TTL（秒）。默认保持 6h 不变（行为零变化）；
+# 设为 2700（45min）时由 scheduler 的滑动续期（extend_session_token）在任务存活期间
+# 不断把到期时间推后——值不轮换，已运行的 shell/CLI 不受影响。
+SESSION_TOKEN_TTL = int(os.environ.get("GRAPE_SESSION_TOKEN_TTL_SECONDS", str(6 * 3600)))
 TAKEOVER_TOKEN_TTL = 3600           # 接管 token 默认 TTL（1h）
 TAKEOVER_TOKEN_MAX_TTL = 4 * 3600   # 续期上限（从首次签发起算，4h）
 TAKEOVER_RENEW_WINDOW = 15 * 60     # 剩余不足该值时允许续期（5min 心跳下滚动续满 1h）
@@ -70,12 +74,46 @@ def issue_session_token(*, session_key: str, repo_key: str, agent_type: str,
     token = SESSION_TOKEN_PREFIX + secrets.token_urlsafe(32)
     try:
         # P2-7: 过期时间直接存整数（避免类型转换与 MySQL 索引问题）
+        _digest = _sha256(token)
         _tokens.session_token_insert(session_key, repo_key, agent_type, user_id,
-                                     _sha256(token), _now() + ttl, kind="session")
+                                     _digest, _now() + ttl, kind="session")
+        try:
+            from src.kernel.auth_sdk.audit import audit_session_token_event
+            audit_session_token_event("issue", session_key,
+                                      token_sha_prefix=_digest[:16],
+                                      actor=agent_type,
+                                      detail=f"ttl={ttl} repo={repo_key}")
+        except Exception:
+            pass  # 审计不得反噬签发
         return token
     except Exception as e:
         log.warning(f"Issue session token failed: {e}")
         raise
+
+
+def extend_session_token(session_key: str, *, ttl: int | None = None) -> int:
+    """滑动续期：把该会话全部 token 的到期时间推到 ``now+ttl``（**不轮换值**）。
+
+    与 ``renew``（轮换，旧值立即作废）的区别：正在运行的 shell 持有的是旧值，
+    轮换会让它立刻 401；滑动续期只改 ``expires_at``，旧值继续可用。用于把 TTL 收短
+    到分钟级而长任务不被截断（Issue #6562）。返回影响行数。
+    """
+    if not session_key:
+        return 0
+    _ttl = SESSION_TOKEN_TTL if ttl is None else int(ttl)
+    try:
+        _n = int(_tokens.session_token_set_expiry(session_key, _now() + int(_ttl)) or 0)
+        if _n:
+            try:
+                from src.kernel.auth_sdk.audit import audit_session_token_event
+                audit_session_token_event("extend", session_key,
+                                          detail=f"ttl={int(_ttl)} rows={_n}")
+            except Exception:
+                pass  # 审计不得反噬续期
+        return _n
+    except Exception as e:
+        log.warning(f"extend_session_token failed for session_key={session_key}: {e}")
+        return 0
 
 
 def verify_session_token(token: str) -> dict | None:

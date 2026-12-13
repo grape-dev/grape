@@ -16,7 +16,12 @@ class DshRuntime(AgentRuntime):
     # 对齐 codex / issue #351：prompt 经 stdin 传入（dsh headless "-" 从 stdin 读任务），
     # 规避 Windows cmd 壳把 argv 中的换行当作命令分隔符截断多行提示词。
     prompt_via_stdin = True
-
+    # Issue #6562：dsh 子进程 scrub 掉 env 里的 token，凭据只能经 GRAPE_AUTH_FILE 到达
+    # → executor 以此为判据，在 prepare_env 落盘成功后发布 GRAPE_AUTH_READY。
+    # scrubs_parent_env 是能力位契约：会 scrub 的引擎必须自报 auth_file_channel，
+    # 由 tests/runtime/test_issue_6562_auth_ready.py 的注册表守卫静态钉住。
+    scrubs_parent_env = True
+    auth_file_channel = True
 
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:
         args = ["headless", "--json"]
@@ -145,28 +150,14 @@ class DshRuntime(AgentRuntime):
         try:
             if cwd:
                 os.makedirs(cwd, exist_ok=True)
+                # Issue #6562（评审 F6）：.git/info/exclude 注册复用 task_env_file 的
+                # 单一实现，别再在引擎里内联一份——否则下次新增敏感临时文件会漏改一处。
                 try:
-                    _excl = subprocess.run(
-                        ["git", "-C", cwd, "rev-parse", "--git-path", "info/exclude"],
-                        capture_output=True, text=True, timeout=5,
-                    )
-                    _excl_path = (_excl.stdout or "").strip()
-                    if _excl_path:
-                        if not os.path.isabs(_excl_path):
-                            _excl_path = os.path.join(cwd, _excl_path)
-                        os.makedirs(os.path.dirname(_excl_path), exist_ok=True)
-                        _pat = ".grape-sess-*.tok"
-                        _exists = False
-                        if os.path.isfile(_excl_path):
-                            with open(_excl_path, encoding="utf-8") as _ef:
-                                _exists = _pat in _ef.read().splitlines()
-                        if not _exists:
-                            with open(_excl_path, "a", encoding="utf-8") as _ef:
-                                _ef.write(f"\n{_pat}\n")
-                    else:
+                    from src.domains.runtime.engine.task_env_file import register_git_exclude
+                    if not register_git_exclude(cwd, [".grape-sess-*.tok"]):
                         log.warning(
-                            "prepare_env: git-path info/exclude returned empty for cwd=%s "
-                            "(exclude not registered, token residue risk on crash)", cwd)
+                            "prepare_env: .git/info/exclude not registered for cwd=%s "
+                            "(token residue risk on crash)", cwd)
                 except Exception as _exc:
                     log.warning(
                         "prepare_env: failed to register .git/info/exclude for cwd=%s: %s "
@@ -183,7 +174,7 @@ class DshRuntime(AgentRuntime):
                 log.warning(
                     "prepare_env: cwd is empty; falling back to host temp file "
                     "(may be invisible inside bwrap sandbox)")
-                fd, auth_path = tempfile.mkstemp(prefix="grape-sess-", suffix=".tok")
+                fd, auth_path = tempfile.mkstemp(prefix=".grape-sess-", suffix=".tok")
                 auth_file_created = True
                 try:
                     os.write(fd, sess_tok.encode("utf-8"))
