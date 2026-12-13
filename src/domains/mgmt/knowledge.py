@@ -197,6 +197,12 @@ _knowledge_cache_lock = threading.Lock()
 
 KNOWLEDGE_CACHE_MAX = int(os.environ.get("KNOWLEDGE_CACHE_MAX", "1000"))  # 最大缓存条数，可配置
 
+def _obs_key_or_empty(obs_key: str | None) -> str:
+    """哨兵不是可用的 OBS 对象键（Issue #6702），对外一律归空。"""
+    obs_key = obs_key or ""
+    return "" if obs_key == OBS_KEY_NOT_FOUND else obs_key
+
+
 def read_with_cache(storage_key: str, db_hash: str) -> str | None:
     """从内存缓存或 OBS 存储读取知识正文（hash 比对保证一致性）。
 
@@ -834,7 +840,7 @@ def agent_knowledge_files(repo_key: str, agent_type: str = "", issue_num: int = 
                 continue
             content = read_entry_content(repo_key, obs_key or "", file_path or "", content_hash or "")
             if content:
-                files[file_path or ""] = {"content": content, "obs_key": obs_key or ""}
+                files[file_path or ""] = {"content": content, "obs_key": _obs_key_or_empty(obs_key)}
         files = truncate_entries(files, repo_key)
     except Exception:
         # 向后兼容：ref 表不存在时回退到 read_knowledge 三级 scope（只查 agent 知识）
@@ -942,7 +948,7 @@ def member_files_pi(repo_key: str, agent_type: str = "", issue_num: int = 0, sce
                 rel = rel.replace("\\", "/")
                 if rel.startswith("agent/"):
                     rel = "member/" + rel[len("agent/"):]
-                files[rel] = {"content": content, "obs_key": obs_key or ""}
+                files[rel] = {"content": content, "obs_key": _obs_key_or_empty(obs_key)}
         files = truncate_entries(files, repo_key)
     except Exception:
         pass  # ref 表异常时 member 不注入（符合"没关联不注入"设计）
