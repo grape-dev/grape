@@ -1393,3 +1393,13 @@ jobs:
         # （路径 B 落到归属者 PAT）或守卫放行 user 来源时都不会变红。
         run: |
           python -m pytest -q tests/api/test_issue_6648_delegated_identity.py
+      - name: "Weekly-mys batch regression (issues #6685 / #6696 / #6698 / #6705)"
+        # C-1 fix: these regression suites were added in the weekly-mys batch
+        # (issues #6648-#6705) but never registered in lint.yml — the workflow
+        # is a per-file allowlist with no directory fallback, so CI had zero
+        # hits and the guarded invariants could silently regress after merge.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6685_tmp_stale.py \
+                            tests/runtime/test_issue_6696_termination_attribution.py \
+                            tests/runtime/test_issue_6698_task_read_visibility.py \
+                            tests/runtime/test_issue_6705_task_timeout_enforcement.py
