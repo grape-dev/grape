@@ -34,11 +34,15 @@
 #
 # 环境变量：
 #   CODEARTS_WRAPPER                wrapper 路径（默认 ~/.codeartsdoer/installers/codearts）
+#   CODEARTS_INSTALL_DIR            codearts 安装根（默认 $HOME/.codeartsdoer；Issue #6728，
+#                                   路径来源统一 $HOME 或显式配置，不写死用户 home）
 #   CODEARTS_DEFAULT_CLI_DATA       wrapper 默认数据目录（默认 $HOME/.codeartsdoer/cli-data）
 #   CODEARTS_PER_TASK_DATA          =0 时跳过本补丁（回滚开关）
 #
 # 退出码：0 = 已合规 / 已改写 / wrapper 不存在或无需处理；1 = 改写后自检仍未合规。
 #   systemd 侧用 `ExecStartPre=-...` 忽略失败（第三方文件问题不得阻断 worker 启动）。
+# Issue #6728：wrapper target 存在性自检只告警不改变退出码（回滚态同样告警），
+#   与 ExecStartPre=- 的「不阻断」语义一致。
 
 CODEARTS_PER_TASK_DATA_ENV="CODEARTS_PER_TASK_DATA"
 
@@ -49,6 +53,8 @@ _codearts_provision_log() {
 _codearts_wrapper_path() {
   if [ -n "${CODEARTS_WRAPPER:-}" ]; then
     printf '%s\n' "$CODEARTS_WRAPPER"
+  elif [ -n "${CODEARTS_INSTALL_DIR:-}" ]; then
+    printf '%s\n' "$CODEARTS_INSTALL_DIR/installers/codearts"
   else
     printf '%s\n' "$HOME/.codeartsdoer/installers/codearts"
   fi
@@ -107,12 +113,48 @@ _codearts_wrapper_state() {
   echo "$_cws_state"
 }
 
+# wrapper 的可执行引用行（首条 exec 行；shebang 不匹配该模式）：去引号、
+# 展开 $HOME 字面量后判 target 可执行。与 src/domains/runtime/engine/
+# codearts.py::probe_wrapper_target 同口径（ok / missing_target /
+# no_target_line / missing）。输出 "state [target]"。
+_codearts_wrapper_target_state() {
+  local _cwt_path="$1"
+  local _cwt_line="" _cwt_tok=""
+  if [ ! -f "$_cwt_path" ]; then
+    echo "missing"
+    return 0
+  fi
+  while IFS= read -r _cwt_line || [ -n "$_cwt_line" ]; do
+    if [[ "$_cwt_line" =~ ^[[:space:]]*exec[[:space:]]+(\"[^\"]+\"|\'[^\']+\'|[^[:space:]]+) ]]; then
+      _cwt_tok="${BASH_REMATCH[1]}"
+      _cwt_tok="${_cwt_tok%\"}"; _cwt_tok="${_cwt_tok#\"}"
+      _cwt_tok="${_cwt_tok%\'}"; _cwt_tok="${_cwt_tok#\'}"
+      _cwt_tok="${_cwt_tok/\$\{HOME\}/$HOME}"
+      _cwt_tok="${_cwt_tok/\$HOME/$HOME}"
+      if [ -n "$_cwt_tok" ] && [ -x "$_cwt_tok" ]; then
+        echo "ok $_cwt_tok"
+      else
+        echo "missing_target $_cwt_tok"
+      fi
+      return 0
+    fi
+  done < "$_cwt_path"
+  echo "no_target_line"
+  return 0
+}
+
 # 幂等 provisioning：无条件 export → 默认值语义（保留缩进与 export 前缀）。
 provision_codearts_cli_data_default() {
-  local _pcpd_wrapper _pcpd_default_dir _pcpd_literal _pcpd_state _pcpd_tmp _pcpd_changed _pcpd_line _pcpd_after
+  local _pcpd_wrapper _pcpd_default_dir _pcpd_literal _pcpd_state _pcpd_tmp _pcpd_changed _pcpd_line _pcpd_after _pcpd_target_state
   _pcpd_wrapper="$(_codearts_wrapper_path)"
   _pcpd_default_dir="$(_codearts_default_cli_data)"
   _pcpd_literal="$(_codearts_default_cli_data_literal)"
+  # Issue #6728：wrapper target 存在性自检——只告警不改变退出码，回滚开关下
+  # 同样执行（安装完整性与 KERNEL_DATA_DIR 改写无关，告警面不随灰度收窄）。
+  _pcpd_target_state="$(_codearts_wrapper_target_state "$_pcpd_wrapper")"
+  if [[ "$_pcpd_target_state" == missing_target* ]]; then
+    _codearts_provision_log "warning: ENGINE_WRAPPER_TARGET_MISSING wrapper=$_pcpd_wrapper target=${_pcpd_target_state#missing_target }"
+  fi
   if ! _codearts_per_task_enabled; then
     _codearts_provision_log "skip: ${CODEARTS_PER_TASK_DATA_ENV}=${CODEARTS_PER_TASK_DATA:-} (rollback switch on, host cli-data unchanged)"
     return 0
