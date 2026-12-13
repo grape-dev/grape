@@ -31,9 +31,10 @@ LOCALE_FINGERPRINT = 'b36059a223b8dd1e'
 # 2026-12-11：#3467 组织升级轮询到期文案 detail.upgrade_pending 入库（179 / 20261211-1 / 139×2）。
 # 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
 # 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
+# 2026-12-13：#6713 多仓凭据选择器词条入库（runtimes.repo_picker.*，四页同步抬档）。
 CACHE_VER = {
     'index.html': ('194', '53'),
-    'admin.html': ('20261213-3', '20261114-23'),
+    'admin.html': ('20261213-4', '20261114-23'),
     'register.html': ('147', '45'),
     'forgot.html': ('147', '45'),
 }
