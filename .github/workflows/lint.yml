@@ -1441,3 +1441,25 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6187_probe_session_reuse.py \
                             tests/runtime/test_issue_700_healthy_oscillation.py
+      - name: "Usage model name unknown-sentinel regression (issue #6456)"
+        # 本 workflow 是逐文件清单式 pytest、无目录兜底，未登记即 CI 零命中：
+        # 登记 #6456 的回归套件，把写侧缺模型名归一 MODEL_UNKNOWN 哨兵、turn 幂等
+        # 键、总览/Top N 归一、aishell/atomcode 账本解析、opencode modelID 回落、
+        # atomcode_session 分派、配置回落层可达、atomcode 3.10 无 tomllib 兜底
+        # 与 hwcloud host 日志基线纪律全部纳入 CI 守护。
+        # test_obs_llm_usage 只跑本单新增的 -k 子集（全套件含 hermes 台账 8 例
+        # 存量基线红，与本单无关）；其余文件全量跑——-k 仅选子集时未选中用例
+        # CI 零覆盖，全量实测全绿的文件不保留 -k 过滤。
+        # probe_deep 失败原因按流各取尾部（stdout 较长时不得裁掉 stderr 根因）
+        # 的守卫在 tests/runtime/test_probe_dispatch.py；该文件同样逐文件登记，
+        # 漏登记则这些守卫只在开发者本机可跑，变红无人得知。
+        run: |
+          python -m pytest -q tests/insight/test_obs_llm_usage.py \
+                            -k "sentinel_single_source or empty_model or missing_model or distinct_turns or hwcloud_adapter_missing or opencode_model_id_falls_back"
+          python -m pytest -q tests/insight/test_obs_overview_api.py
+          python -m pytest -q tests/runtime/test_engine_model_issue865.py
+          python -m pytest -q tests/runtime/test_issue_6456_usage_sentinel.py
+          python -m pytest -q tests/runtime/test_issue_1255_engine_model.py
+          python -m pytest -q tests/runtime/test_usage_dispatch.py
+          python -m pytest -q tests/runtime/test_usage_collect_acp_feed.py
+          python -m pytest -q tests/runtime/test_probe_dispatch.py

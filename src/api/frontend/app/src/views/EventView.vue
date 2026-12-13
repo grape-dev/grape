@@ -886,7 +886,8 @@ const engineText = computed(() => {
   }
   return '<span style="color:var(--t3)">Engine:</span> ' + inner
 })
-// Issue #1255：引擎模型段——后端 engine_model 由 obs_llm_usage 聚合优先，缺失时给统一占位
+// Issue #1255 / #6456：引擎模型段——用量聚合优先；缺失时按后端 engine_model_state
+// 区分「还没采集」与「真的没有」，不再一律「模型未知」。
 function modelSegment(d) {
   if (!d || !d.engine_instance) return ''
   if (d.engine_model)
@@ -897,7 +898,29 @@ function modelSegment(d) {
       esc(d.engine_model) +
       '</b>'
     )
-  return ' · <span class="ts t3">' + esc(t('model_unknown') || '模型未知') + '</span>'
+  const st = d.engine_model_state || ''
+  const label = ' <span style="color:var(--t3)">' + esc(modelText('model', '模型')) + '</span> '
+  const kv = MODEL_STATE_KEYS[st] || MODEL_STATE_KEYS.unknown
+  // unknown 词条本身已含「模型」语义（模型未知/Model unknown），再拼前缀会渲染成「模型 模型未知」。
+  // 空串同样走拼接分支会得到同一结果：滚动升级窗口里后端尚未附 engine_model_state。
+  if (!st || st === 'unknown')
+    return ' ·<span class="ts t3">' + esc(modelText(kv[0], kv[1])) + '</span>'
+  return ' ·' + label + '<span class="ts t3">' + esc(modelText(kv[0], kv[1])) + '</span>'
+}
+// 模型段状态 -> (i18n key, 中文兜底) 的单源映射（与后端 model_state.py 的状态集对齐）
+const MODEL_STATE_KEYS = {
+  pending: ['model_pending', '待采集（任务结束后）'],
+  unsupported: ['model_unsupported', '不采集（该引擎无用量）'],
+  interrupted: ['model_interrupted', '未采集（任务未正常结束）'],
+  missing: ['model_missing', '未采集（用量缺失）'],
+  no_model: ['model_no_model', '已采集（缺模型名）'],
+  unknown: ['model_unknown', '未知']
+}
+
+// t() 缺键时回显键名（truthy），`t(k) || 中文` 兜不住——这里把回显当缺失
+function modelText(key, fallback) {
+  const v = t(key)
+  return v && v !== key ? v : fallback
 }
 const durationText = computed(() => {
   const d = data.value
@@ -2135,8 +2158,24 @@ function fmtTok(v) {
 // Issue #1255：执行模型 + 该任务真实 token 明细（主模型内联 ↑in ↓out，其余模型收成 +N 悬浮）。
 // 与老页 events.js 的 _tlLoadInfo 同口径；Vue 移植时整段丢失，实时日志只剩 CPU/MEM。
 function logModelSegment(info) {
-  if (!info.model)
-    return '🧠 <span style="color:var(--t3)">' + esc(t('model_unknown')) + '</span>'
+  if (!info.model) {
+    // Issue #6456：与事件详情同一状态机——running 是「待采集」，不是「未知」
+    const st = info.model_state || ''
+    const kv = MODEL_STATE_KEYS[st] || MODEL_STATE_KEYS.unknown
+    // unknown 词条本身已含「模型」语义，再拼前缀会渲染成「模型 模型未知」；
+    // 空串（后端未附 model_state）同属缺省，不得拼接。
+    if (!st || st === 'unknown')
+      return (
+        '🧠 <span class="ts t3">' + esc(modelText(kv[0], kv[1])) + '</span>'
+      )
+    return (
+      '🧠 <span style="color:var(--t3)">' +
+      esc(modelText('model', '模型')) +
+      ' ' +
+      esc(modelText(kv[0], kv[1])) +
+      '</span>'
+    )
+  }
   const ms = Array.isArray(info.models) ? info.models : []
   const top = ms.find(function (m) {
     return m && m.model === info.model

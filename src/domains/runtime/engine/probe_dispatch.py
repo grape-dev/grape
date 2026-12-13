@@ -7,6 +7,12 @@ from src.kernel.config import log
 
 _PROBE_TIMEOUT = 30
 
+# 探活文本窗口（字符）：成功输出、异常文本取首段；失败原因按流各取尾部再合并。
+# 取 200 是因为单条根因行及其上下文实测落在该长度内（atomcode 5.2.8 模型不存在
+# 整段 stderr 220 字符、opencode 同场景 166 字符，本机实测），更长只会把前段进度
+# 噪声带进 probe_error。
+_PROBE_TEXT_CHARS = 200
+
 # Issue #5371：探测**总预算**语义单源。注册后首轮探测（串行多引擎）必须在有限
 # 时间内收口，否则主流程（_run_loop / 在线态心跳）会被拖住。
 #
@@ -198,9 +204,15 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
         )
         latency = round(time.time() - start, 1)
         if result.returncode == 0:
-            output = (result.stdout or "").strip()[:200]
+            output = (result.stdout or "").strip()[:_PROBE_TEXT_CHARS]
             return {"status": "ok", "latency": latency, "error": "", "output": output}
-        err = (result.stderr or result.stdout or "").strip()[:200]
+        # codex 这类 CLI 先往 stderr 打一行进度（"Reading additional input from
+        # stdin..."），真正的失败原因在 stdout 的 JSON 或 stderr 后续行。两路各自
+        # 取尾部再合并——只取合并文本的尾部，stdout 较长时会把 stderr 的根因整段
+        # 裁掉。
+        _parts = [(result.stderr or "").strip()[-_PROBE_TEXT_CHARS:],
+                  (result.stdout or "").strip()[-_PROBE_TEXT_CHARS:]]
+        err = "\n".join(p for p in _parts if p)
         return {"status": "fail", "latency": latency, "error": f"exit={result.returncode}: {err}"}
     except subprocess.TimeoutExpired:
         return {"status": "fail", "latency": round(time.time() - start, 1),
@@ -213,13 +225,13 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
         # （与 ACP 分支 agent.py:585/767/956 同口径，判定统一走 acp_bootstrap）。
         from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
         latency = round(time.time() - start, 1)
-        _msg = f"{type(e).__name__}: {e}"[:200]
+        _msg = f"{type(e).__name__}: {e}"[:_PROBE_TEXT_CHARS]
         if _is_spawn_failure(e):
             return {"status": "spawn_failed", "latency": latency,
                     "error": f"spawn failed: {_msg}"}
         return {"status": "fail", "latency": latency, "error": _msg}
     except Exception as e:
-        return {"status": "fail", "latency": round(time.time() - start, 1), "error": str(e)[:200]}
+        return {"status": "fail", "latency": round(time.time() - start, 1), "error": str(e)[:_PROBE_TEXT_CHARS]}
 
 def _opencode_model_probe_error() -> str:
     try:

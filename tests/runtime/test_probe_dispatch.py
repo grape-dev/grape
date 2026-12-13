@@ -206,6 +206,42 @@ class TestSpawnFailedThreeState:
             "engine service 须消费 spawn_failed 态（认领闸门拦截派单）"
 
 
+class TestProbeErrorTwoStreamTail:
+    """cli_run 失败原因按流各取尾部：stdout 较长时不得把 stderr 的根因裁掉。"""
+
+    def _probe_fail(self, monkeypatch, stderr, stdout):
+        from src.domains.runtime.engine import probe_dispatch
+
+        class _Res:
+            returncode = 1
+            stderr = ""
+            stdout = ""
+
+        res = _Res()
+        res.stderr, res.stdout = stderr, stdout
+        monkeypatch.setattr(probe_dispatch.subprocess, "run", lambda cmd, **kw: res)
+        return probe_dispatch.probe_deep("codex", cli_path="/usr/local/bin/codex")
+
+    def test_stderr_root_cause_survives_long_stdout(self, monkeypatch):
+        r = self._probe_fail(
+            monkeypatch,
+            stderr="[error] Missing environment variable: OPENAI_API_KEY",
+            stdout="reading additional input from stdin... " * 40,
+        )
+        assert r["status"] == "fail"
+        assert "Missing environment variable: OPENAI_API_KEY" in r["error"], r["error"]
+
+    def test_stdout_root_cause_kept_when_stderr_is_progress_only(self, monkeypatch):
+        """codex 形态：stderr 只有进度噪声，根因在 stdout 的 JSON 尾部。"""
+        r = self._probe_fail(
+            monkeypatch,
+            stderr="Reading additional input from stdin...",
+            stdout="x" * 600 + '{"error":"model not in allowlist"}',
+        )
+        assert r["status"] == "fail"
+        assert "model not in allowlist" in r["error"], r["error"]
+
+
 class TestAtomcodeArgsHook:
     """R3：可选参数按 CLI help 能力追加（5.0.4 等旧版盲传会 exit=2 误报 fail）。"""
 

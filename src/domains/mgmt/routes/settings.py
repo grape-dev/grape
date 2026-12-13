@@ -4284,6 +4284,7 @@ def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
         return {}
     from src.kernel.session_manager import db, db_lock
     out: dict[int, list[dict]] = {}
+    merged: dict[int, dict[str, dict]] = {}
     try:
         # obs_llm_usage 归 insight：聚合走该域原语（任意拓扑；只取模型名字段）
         from src.domains.insight import public as _insight_public  # noqa: PLC0415
@@ -4296,17 +4297,31 @@ def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
             _lg.debug(f"settings: provider aggregate_llm_usage failed, fallback: {_ge}")
             _rows = _insight_public.aggregate_llm_usage(ids)
         for eng_id, m_key, m_raw, cnt, last_used in _rows:
-                model = str(m_key or m_raw or "").strip()
-                if not model:
+                # 归一名（空/unknown 回落 raw，仍无效归一哨兵）与总览同一口径
+                # （insight.effective_model，Issue #6456）。
+                model = _insight_public.effective_model(m_key, m_raw)[:120]
+                if model == _insight_public.model_unknown():
+                    # 哨兵行不进「最近使用模型」：面板拿不到真名交前端
+                    # recent_models_empty 占位（zh/en i18n），后端不放展示文案。
                     continue
-                out.setdefault(int(eng_id or 0), []).append(
-                    {"model": model[:120], "count": int(cnt or 0), "last_used_at": last_used or ""})
+                # 归一名相同的分组行（SQL 按 model_key/model_raw 分组，('unknown','unknown')
+                # 与 ('','') 归一后同为哨兵）按归一名作 dict 键合并计数，避免 Top N 出现
+                # 重复模型名；合并键与存储值同为截断后的名字，同名超长名不会因截断拆出多行。
+                by_model = merged.setdefault(int(eng_id or 0), {})
+                row = by_model.get(model)
+                if row is None:
+                    by_model[model] = {"model": model, "count": int(cnt or 0),
+                                       "last_used_at": last_used or ""}
+                else:
+                    row["count"] += int(cnt or 0)
+                    if (last_used or "") > row["last_used_at"]:
+                        row["last_used_at"] = last_used or ""
     except Exception as e:
         log.warning(f"recent_models aggregation failed: {e}")
         return {}
-    for rows in out.values():
-        rows.sort(key=lambda r: (-r["count"], r["last_used_at"]))
-        del rows[_RECENT_MODELS_TOP_N:]
+    for eng_id, by_model in merged.items():
+        rows = sorted(by_model.values(), key=lambda r: (-r["count"], r["last_used_at"]))
+        out[eng_id] = rows[:_RECENT_MODELS_TOP_N]
     return out
 
 def _attach_engine_models(runtimes: list[dict]) -> None:

@@ -2438,10 +2438,22 @@ def _discover_local_runtimes() -> list[dict]:
         except Exception as _ce:
             _cap = {"status": "unknown", "reason": f"probe failed: {_ce}",
                     "engine": r["name"], "command": "", "executable": ""}
+        # 注册载荷带顶层 model（register API 落 agent_runtimes.model_name，事件详情
+        # 「配置回落」的唯一注册期来源）：本机配置探测；探测不到为空串——
+        # 服务端按「未上报」处理，不覆盖既有值。
+        _model = ""
+        try:
+            from src.domains.runtime.engine.engine_model import detect_engine_model
+            _model = detect_engine_model(r["name"])
+        except Exception as _e:
+            _logging_mod.getLogger("engine.agent").debug(
+                "model detect failed for %s: %s", r["name"], _e)
+            _model = ""
         out.append({"name": r["name"], "display_name": (_dn.capitalize() if _dn else r["name"]),
                     "version": version, "healthy": healthy, "cli_path": cli,
                     "installed": r.get("installed", False), "backend_capability": _cap,
-                    "llm_provider": _llm_state, "model_alignment": _model_alignment})
+                    "llm_provider": _llm_state, "model_alignment": _model_alignment,
+                    "model": _model})
     return out
 
 
@@ -5004,6 +5016,8 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
 
 
 def _usage_payload(u: dict, engine: str = "") -> dict:
+    from src.domains.runtime.engine.usage_collect import model_unknown
+
     def _n(v):
         try:
             return int(v or 0)
@@ -5018,7 +5032,9 @@ def _usage_payload(u: dict, engine: str = "") -> dict:
         src = eng
     return {
         "provider": str(u.get("provider") or ""),
-        "model": str(u.get("model") or ""),
+        # 取不到模型名归一哨兵（Issue #6456）：atomcode 事件流 usage 不带 model
+        # 字段、hermes 直报缺 model 时都会走到这里；记录自带真实模型名时以记录为准。
+        "model": str(u.get("model") or "") or model_unknown(),
         "input": _n(u.get("input")),
         "output": _n(u.get("output")),
         "cache_read": _n(u.get("cache_read")),
