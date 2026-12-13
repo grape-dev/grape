@@ -203,3 +203,65 @@ def test_task_payload_prefers_self_reported_server():
     text = open(src, encoding="utf-8").read()
     assert "server = host_server or _server_base()" in text
     assert "last_server_url" in text
+
+
+# ---------------------------------------------------------------------------
+# Issue #6667：无 server-config.json 时回落 meta.server_base_url（统一口径）
+# ---------------------------------------------------------------------------
+
+def test_allowlist_falls_back_to_meta_server_base_url(monkeypatch):
+    """server-config 四键全缺 + meta.server_base_url → 白名单/默认基址非空。"""
+    from src.kernel import config as kcfg
+    from src.domains.mgmt.user import db as user_db
+    monkeypatch.setattr(kcfg, "read_server_config", lambda: {}, raising=False)
+    monkeypatch.setattr(user_db, "get_server_base_url",
+                        lambda: "https://www.grapedev.cn", raising=False)
+    monkeypatch.setattr(install, "_DETECT_LOCAL_IPS", False)
+    urls = install._install_base_urls()
+    assert urls == ["https://www.grapedev.cn:443"]
+    assert install._install_default_base() == "https://www.grapedev.cn"
+    # 自报 origin（归一化补 :443）落在白名单里 → 接受
+    value, warn = install._resolve_reported("https://www.grapedev.cn:443", urls)
+    assert value == "https://www.grapedev.cn:443" and warn == ""
+
+
+def test_fallback_loopback_means_unconfigured(monkeypatch):
+    """回环回落（localhost）= 未配置对外基址：白名单/默认为空，decision 走 unset。"""
+    from src.kernel import config as kcfg
+    from src.domains.mgmt.user import db as user_db
+    monkeypatch.setattr(kcfg, "read_server_config", lambda: {}, raising=False)
+    monkeypatch.setattr(user_db, "get_server_base_url",
+                        lambda: "http://localhost:3000", raising=False)
+    monkeypatch.setattr(install, "_LAST_DECISION", ())
+    assert install._install_base_urls() == []
+    assert install._install_default_base() == ""
+
+
+def test_explicit_config_wins_over_meta_fallback(monkeypatch):
+    """显式 install_host_base_url(s)/browser_callback_url 时不再回落 meta。"""
+    from src.kernel import config as kcfg
+    from src.domains.mgmt.user import db as user_db
+    monkeypatch.setattr(kcfg, "read_server_config", lambda: {
+        "install_host_base_urls": ["http://192.0.2.85:8080"],
+        "browser_callback_url": "http://192.0.2.85:8080",
+    }, raising=False)
+    monkeypatch.setattr(user_db, "get_server_base_url",
+                        lambda: "https://meta-only.example.com", raising=False)
+    monkeypatch.setattr(install, "_DETECT_LOCAL_IPS", False)
+    urls = install._install_base_urls()
+    assert urls == ["http://192.0.2.85:8080"]
+    assert "https://meta-only.example.com:443" not in urls
+
+
+def test_self_reported_origin_outside_fallback_is_rejected(monkeypatch):
+    """回落白名单外自报 origin：落库空 + 可检索 warn（既有拒绝路径不回归）。"""
+    from src.kernel import config as kcfg
+    from src.domains.mgmt.user import db as user_db
+    monkeypatch.setattr(kcfg, "read_server_config", lambda: {}, raising=False)
+    monkeypatch.setattr(user_db, "get_server_base_url",
+                        lambda: "https://www.grapedev.cn", raising=False)
+    monkeypatch.setattr(install, "_DETECT_LOCAL_IPS", False)
+    urls = install._install_base_urls()
+    value, warn = install._resolve_reported("https://evil.example.com:443", urls)
+    assert value == ""
+    assert "outside the allowlist" in warn and "evil.example.com" in warn

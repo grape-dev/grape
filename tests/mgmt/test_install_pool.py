@@ -159,9 +159,28 @@ class TestInstallHostCrud:
         r = client.post("/api/admin/install-hosts", json={"max_instances": 0})
         assert r.status_code == 400
 
+    def test_create_without_external_base_returns_400(self, client, monkeypatch):
+        """Issue #6667：未配置对外基址 → 明确 400，不再返回空 bootstrap 命令。"""
+        from src.domains.mgmt.routes import install as _ir
+        from src.domains.mgmt.user import db as user_db
+        _cleanup_tables()
+        monkeypatch.setattr(_ir, "_server_config", lambda: {})
+        monkeypatch.setattr(user_db, "get_server_base_url",
+                            lambda: "http://localhost:3000")
+        r = client.post("/api/admin/install-hosts", json={"name": "no-base-host"})
+        assert r.status_code == 400, r.text
+        assert "base URL" in r.json()["detail"]["message"]
+        # 铸凭据前拒绝：不留孤儿 host / 凭据
+        from src.domains.runtime import public as rt_pub
+        assert rt_pub.read_one_any("credential_id_by_name", ("no-base-host",)) is None
+
     def test_create_rolls_back_minted_credential_when_uid_lookup_fails(self, client, monkeypatch):
         """REQ-D01/D08: 铸凭据后 uid 反查失败 → 已铸凭据必须被吊销（半注册态不留孤儿）。"""
         from src.domains.runtime import public as rt_pub
+        from src.domains.mgmt.routes import install as _ir
+        monkeypatch.setattr(_ir, "_server_config", lambda: {
+            "server_base_url": "https://grape.example.com",
+        })
         _cleanup_tables()
         monkeypatch.setattr(rt_pub, "credential_id_by_uid_any", lambda uid: None)
         r = client.post("/api/admin/install-hosts", json={"name": "rollback-host-1"})
@@ -173,6 +192,10 @@ class TestInstallHostCrud:
         """REQ-D01/D08: host 行插入失败（主键冲突）→ 凭据吊销 + 不残留 host 行。"""
         from src.domains.runtime import public as rt_pub
         import src.kernel.id_gen as id_gen
+        from src.domains.mgmt.routes import install as _ir
+        monkeypatch.setattr(_ir, "_server_config", lambda: {
+            "server_base_url": "https://grape.example.com",
+        })
         _cleanup_tables()
         hid = _insert_host("existing-host", 0)
         before = len(rt_pub.read_all_any("runtime_credential_id_uid_pairs") or [])
@@ -184,7 +207,11 @@ class TestInstallHostCrud:
             "host 行插入失败后已铸机器凭据仍在（孤儿凭据，注册回滚缺失）")
         assert len(rt_pub.read_all_any("runtime_credential_id_uid_pairs") or []) == before
 
-    def test_list_update_delete(self, client):
+    def test_list_update_delete(self, client, monkeypatch):
+        from src.domains.mgmt.routes import install as _ir
+        monkeypatch.setattr(_ir, "_server_config", lambda: {
+            "server_base_url": "https://grape.example.com",
+        })
         _cleanup_tables()
         r = client.post("/api/admin/install-hosts", json={"name": "crud-host"})
         hid = r.json()["id"]
@@ -208,6 +235,10 @@ class TestInstallHostCrud:
 
     def test_update_host_writes_audit_log(self, client, monkeypatch):
         """C3（QA 2026-12-08 Critical）：容量/启停改动必须留痕操作者与旧→新值。"""
+        from src.domains.mgmt.routes import install as _ir
+        monkeypatch.setattr(_ir, "_server_config", lambda: {
+            "server_base_url": "https://grape.example.com",
+        })
         _cleanup_tables()
         r = client.post("/api/admin/install-hosts", json={"name": "audit-host"})
         hid = r.json()["id"]
