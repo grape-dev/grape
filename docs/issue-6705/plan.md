@@ -35,9 +35,18 @@
 | 硬上限口径 | `total_budget` | 与 #5471 预算口径一致，含档位倍率 |
 | 心跳存活无进展 | 有界升级 | 保住 #5165 合法长任务不被误杀 |
 | 竞态 | 共用 `status='running' AND started_at=?` | 与 no-progress 巡检/重派互不踩踏 |
+| 巡检默认模式 | `enforce`；`shadow`/`off` 显式 opt-in | Spec AC 要求巡检开箱即独立收口，默认 shadow 会让终态永不到达 |
+
+## 根因覆盖范围
+
+`root_cause` 覆盖服务端可判定的四类执行期终态：超时巡检写 `timeout`，no-progress
+巡检写 `no_progress_heartbeat_alive`/`engine_death`/`worker_death`，离线判死写
+`worker_death`/`engine_death`，事件 `failure_info` 原样透传这些结构化证据。派发/排队
+阶段的收口（引擎池不可达、未认领超时、绑定缺失等）不属这四类，`_fail_task_with_reason`
+不写 `root_cause`：这些路径没有超时或死亡证据，强行写入会把派发失败误标为执行期根因。
 
 ## 风险
 
-- 服务端巡检误杀合法长任务 → 硬上限取 `total_budget`；提供
-  `RUNTIME_TASK_TIMEOUT_SWEEP_MODE=shadow` 只观测不落终态。
+- 服务端巡检误杀合法长任务 → 硬上限取 `total_budget`；需要先观测可显式设置
+  `RUNTIME_TASK_TIMEOUT_SWEEP_MODE=shadow`，只写诊断不落终态。
 - 双巡检竞态 → 乐观 started_at 条件，后到者返回 False。
