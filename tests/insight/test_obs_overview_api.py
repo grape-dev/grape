@@ -209,6 +209,40 @@ def test_tokens_and_model_share_follow_range_window():
     assert round(sum(m["share"] for m in ms_7d), 1) == 100.0, ms_7d
     _reset(uid)
 
+
+def test_model_share_normalizes_rows_without_effective_model():
+    """Issue #6456 口径调整：空 model_key 行折算到 unknown 行进模型占比（空值在页面上
+    不显示内容、感知不到缺数据）；model_key 空而 model_raw 有真名时回落 raw（同
+    task_model_summary/引擎面板口径）。"""
+    uid = 4242
+    _reset(uid)
+    _grant_repo(uid, "gitcode:org/mine")
+    _make_usage("t_obsov_known", "gitcode:org/mine", "glm-5.3", 100, 10)
+    _make_usage("t_obsov_blank", "gitcode:org/mine", "", 400, 40)
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO obs_llm_usage (dedup_key, task_id, seq, turn, source, repo_key,"
+            " model_key, model_raw, input_tokens, output_tokens, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("t_obsov_raw:1", "t_obsov_raw", 1, 0, "hermes", "gitcode:org/mine",
+             "", "deepseek-v4", 200, 20,
+             _iso(datetime.now(timezone.utc)), _iso(datetime.now(timezone.utc))))
+        db.commit()
+
+    got = ov.build_overview({"id": uid, "username": "u4242", "org_id": 0}, range_str="24h")
+    assert got["kpis"]["tokens"] == 770, got["kpis"]
+    ms = got["charts"]["model_share"]
+    # 空键行归一 unknown 进占比（440），raw 有真名的回落 raw（220），真名行 110
+    assert {m["model"]: m["tokens"] for m in ms} == {
+        "unknown": 440, "deepseek-v4": 220, "glm-5.3": 110}, ms
+    assert round(sum(m["share"] for m in ms), 1) == 100.0
+    tt = got["charts"]["token_trend"]
+    assert sum(tt["input"]) == 700 and sum(tt["output"]) == 70
+    _reset(uid)
+
+
 # ------------------------------------------------------------------ 路由层
 
 def test_route_maps_out_of_scope_to_404_and_returns_json():

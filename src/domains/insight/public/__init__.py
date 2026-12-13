@@ -656,6 +656,18 @@ def task_model_summary(task_id: str, runtime_id: int = 0) -> dict:
     return _impl(task_id, runtime_id)
 
 
+def effective_model(m_key: Any, m_raw: Any = "") -> str:
+    """读取侧统一模型名口径：model_key 无效（空/unknown）回落 model_raw，仍无效归一 unknown。"""
+    from src.domains.insight.observability.llm_usage import effective_model as _impl
+    return _impl(m_key, m_raw)
+
+
+def model_unknown() -> str:
+    """模型名缺失/无效的哨兵值（写侧归一与 effective_model 共用，Issue #6456）。"""
+    from src.domains.insight.observability.llm_usage import MODEL_UNKNOWN as _impl
+    return _impl
+
+
 def master_usage_for_task(task_id: str, engine: str, cwd: str = "", session_id: str = "",
                           **kwargs) -> Any:
     """取「通常有 agent_tasks 行」的一次运行用量采集器（透传 master_usage.for_task）。
@@ -687,7 +699,7 @@ __all__ += ["redact_issue_text", "normalize_tokens", "pipeline_trace_id",
             "record_task_failed", "record_no_progress_scan_failure",
             "record_llm_usage", "record_usage",
             "record_repo_dispatch_lease_wait", "record_repo_dispatch_busy",
-            "task_model_summary", "master_usage_for_task", "master_run", "new_run_id"]
+            "task_model_summary", "effective_model", "model_unknown", "master_usage_for_task", "master_run", "new_run_id"]
 
 
 # ===== observability 观测面（告警/循环/缺口/事件视图/指标序列/SLO/日志/注册表）=====

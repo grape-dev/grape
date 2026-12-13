@@ -1075,9 +1075,26 @@ RUNTIME_ENV_CONTRACT_MISSING = Counter(
 )
 
 
-def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
-                                        var: str = ""):
-    """记一次契约变量缺失（维度缺省归 unknown；名字不在契约内也照记，不丢数）。"""
+# Issue #5030（PR 架构复审 F1）：「不适用」与「真缺失」必须可区分。分级后
+# GRAPE_ISSUE_ID / GRAPE_WORK_BRANCH 的「结构性不适用」只打 debug、退出 missing 计数；
+# 若没有等价计数，生产日志等级 ≥ INFO 时 debug 不入 Loki，真缺失被误降级时监控上与
+# 不适用完全同形。独立 Counter 让「不适用」可聚合、可与 missing 对比观测。
+RUNTIME_ENV_CONTRACT_NOT_APPLICABLE_METRIC = "grape_runtime_env_contract_not_applicable_total"
+
+RUNTIME_ENV_CONTRACT_NOT_APPLICABLE = Counter(
+    RUNTIME_ENV_CONTRACT_NOT_APPLICABLE_METRIC,
+    "Runtime env contract variables judged structurally not applicable (PR pseudo card / "
+    "repo without scene branch), by backend / agent_type / variable name. Compare with "
+    "grape_runtime_env_contract_missing_total: a sudden rise here can indicate a real "
+    "lookup failure being graded as not applicable.",
+    ["backend", "agent_type", "var"],
+    registry=registry,
+)
+
+
+def _runtime_env_contract_labels(backend: str = "", agent_type: str = "",
+                                 var: str = "") -> tuple:
+    """契约指标三元组的标签规范化（缺失/不适用两个 Counter 共用，防口径漂移）。"""
     # 标签值截断（B2 五源 = 规范/契约）：Prometheus 标签值无长度上限，但每个唯一值都是
     # 一条独立时间序列；这里取「够放已知取值 + 留前缀余量」的长度——
     # · 40：backend / agent_type 为短枚举（backend ≤10、agent_type ≤12，实测见
@@ -1088,7 +1105,21 @@ def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
     b = (backend or "").strip().lower()[:40] or "unknown"
     a = (agent_type or "").strip().lower()[:40] or "unknown"
     v = (var or "").strip().upper()[:48] or "UNKNOWN"
-    RUNTIME_ENV_CONTRACT_MISSING.labels(backend=b, agent_type=a, var=v).inc()
+    return b, a, v
+
+
+def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
+                                        var: str = ""):
+    """记一次契约变量缺失（维度缺省归 unknown；名字不在契约内也照记，不丢数）。"""
+    RUNTIME_ENV_CONTRACT_MISSING.labels(
+        *(_runtime_env_contract_labels(backend, agent_type, var))).inc()
+
+
+def record_runtime_env_contract_not_applicable(backend: str = "", agent_type: str = "",
+                                               var: str = ""):
+    """记一次契约变量「结构性不适用」（与 missing 同标签口径，便于对比观测）。"""
+    RUNTIME_ENV_CONTRACT_NOT_APPLICABLE.labels(
+        *(_runtime_env_contract_labels(backend, agent_type, var))).inc()
 
 
 # ===== 认证就绪标记发布（Issue #6562）=====

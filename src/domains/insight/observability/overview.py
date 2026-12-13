@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.api.time_utils import normalize_event_time
+from src.domains.insight.observability.llm_usage import effective_model
 
 # range → (窗口秒数, 分桶秒数)。桶数上限约 60，避免柱条细如发丝（见总览设计 §5「点数上限」）
 RANGE_SPECS: Dict[str, Tuple[int, int]] = {
@@ -183,7 +184,7 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
     db, db_lock = db_pair("insight")
     ph = ",".join("?" * len(repo_keys))
     sql = (
-        "SELECT model_key, source, created_at,"
+        "SELECT model_key, model_raw, source, created_at,"
         " input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens"
         f" FROM obs_llm_usage WHERE repo_key IN ({ph})"
     )
@@ -320,7 +321,8 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
             continue
         tot = i_in + i_out + i_c + i_r
         tokens_total += tot
-        mk = u.get("model_key") or "unknown"
+        mk = effective_model(u.get("model_key"), u.get("model_raw"))
+        # 无有效模型的 token 折算到哨兵行（Issue #6456）——占比可见即可观测缺模型名的量级。
         model_agg[mk] = model_agg.get(mk, 0) + tot
         t_in[_i] += i_in
         t_out[_i] += i_out + i_r          # reasoning 并入 output（多数厂商按 output 计价）

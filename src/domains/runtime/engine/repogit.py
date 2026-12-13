@@ -4119,7 +4119,7 @@ def ensure_linked_repo_worktrees(linked_repos: list, agent_type: str, issue_num,
             log.warning(f"repogit: linked repo worktree failed for {rk} issue={issue_num}")
     return worktrees
 
-def _read_scene_work_branch(repo_key: str, issue_id: str = "", *,
+def _read_scene_work_branch(repo_key: str, issue_id: str = "",
                             scene_id: str = "") -> str:
     """读场景高级选项的 work_branch。
 

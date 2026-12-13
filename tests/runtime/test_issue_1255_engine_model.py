@@ -116,7 +116,8 @@ def test_no_usage_falls_back_to_config_model():
     _make_task(tid, runtime_id=1255001)
     _make_runtime(1255001, "rt-1255-config", model_name="claude-sonnet-4-5")
     s = lu.task_model_summary(tid, runtime_id=1255001)
-    assert s == {"model": "claude-sonnet-4-5", "source": "config", "models": []}
+    assert s == {"model": "claude-sonnet-4-5", "source": "config", "models": [],
+                 "usage_present": False}
     _cleanup(tid)
 
 
@@ -125,12 +126,13 @@ def test_missing_model_name_column_degrades_gracefully():
     tid = "t_1255_nocol"
     _make_task(tid, runtime_id=1255002)
     _make_runtime(1255002, "rt-1255-nocol", model_name="claude-sonnet-4-5")
-    orig = lu._agent_runtimes_has_model_name
+    from src.domains.runtime import public as runtime_public
+    orig = runtime_public.runtime_model_name_any
     try:
-        lu._agent_runtimes_has_model_name = lambda cursor: False
+        runtime_public.runtime_model_name_any = lambda rid: ""
         s = lu.task_model_summary(tid, runtime_id=1255002)
     finally:
-        lu._agent_runtimes_has_model_name = orig
+        runtime_public.runtime_model_name_any = orig
     assert s["model"] == "" and s["source"] == "unknown" and s["models"] == []
     _cleanup(tid)
 
@@ -146,12 +148,12 @@ def test_both_empty_returns_unknown():
 
 
 def test_summary_never_leaks_credentials():
-    """安全约束：返回结构只含 model/source/models，无 base_url/api_key 等敏感键。"""
+    """安全约束：返回结构只含 model/source/models/usage_present，无凭据类敏感键。"""
     tid = "t_1255_sec"
     _make_task(tid)
     lu.record_usage(tid, [{"model": "glm-5.3", "input": 1, "output": 1, "turn": 0}])
     s = lu.task_model_summary(tid)
-    assert set(s.keys()) == {"model", "source", "models"}
+    assert set(s.keys()) == {"model", "source", "models", "usage_present"}
     assert all(set(m.keys()) == {"model", "tokens", "input", "output"} for m in s["models"])
     blob = repr(s)
     assert "base_url" not in blob and "api_key" not in blob
