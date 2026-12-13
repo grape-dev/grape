@@ -293,6 +293,7 @@ def revoke_session_token(session_key: str) -> bool:
     """
     now = _now()
     ok = False
+    _n_grant = 0
     try:
         ok = _tokens.session_token_set_expiry(
             session_key, now + SESSION_TOKEN_REVOKE_GRACE) > 0
@@ -305,6 +306,14 @@ def revoke_session_token(session_key: str) -> bool:
             log.debug(f"Revoked {_n_grant} git credential grant(s) for {session_key}")
     except Exception as e:  # noqa: BLE001 - 券吊销失败不得阻断会话主路径（TTL 兜底）
         log.warning(f"Revoke git credential grants failed for {session_key}: {e}")
+    if ok:
+        try:
+            from src.kernel.auth_sdk.audit import audit_session_token_event
+            audit_session_token_event(
+                "revoke", session_key, actor="service",
+                detail=f"grace={SESSION_TOKEN_REVOKE_GRACE}s git_grants={_n_grant}")
+        except Exception:  # noqa: BLE001 - 审计不得反噬吊销
+            pass
     return ok
 
 
@@ -316,10 +325,18 @@ def revoke_session_token_immediate(session_key: str) -> bool:
     正常终态后的 A2A 收尾，不适用于「被取代的旧写者」）。
     """
     try:
-        return _tokens.session_token_delete_by_session(session_key) > 0
+        ok = _tokens.session_token_delete_by_session(session_key) > 0
     except Exception as e:
         log.warning(f"Revoke session token (immediate) failed: {e}")
         return False
+    if ok:
+        try:
+            from src.kernel.auth_sdk.audit import audit_session_token_event
+            audit_session_token_event("revoke", session_key, actor="service",
+                                      detail="immediate delete")
+        except Exception:  # noqa: BLE001 - 审计不得反噬吊销
+            pass
+    return ok
 
 
 def purge_expired_session_tokens() -> int:
@@ -368,6 +385,12 @@ def rotate_session_token(*, session_key: str, repo_key: str, agent_type: str,
         log.warning(f"Rotate session token failed for {session_key}: {e}")
         raise
     _ = commit  # 参数保留以兼容既有调用方（跨库后不再控制事务边界）
+    try:
+        from src.kernel.auth_sdk.audit import audit_session_token_event
+        audit_session_token_event("rotate", session_key, token_sha_prefix=_sha256(token)[:16],
+                                  actor=agent_type, detail=f"ttl={ttl} repo={repo_key}")
+    except Exception:  # noqa: BLE001 - 审计不得反噬轮换
+        pass
     return token
 
 

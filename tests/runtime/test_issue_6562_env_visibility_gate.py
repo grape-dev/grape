@@ -118,6 +118,18 @@ def test_missing_columns_disable_gate(monkeypatch):
     assert svc._env_visibility_allows(32, cursor=_Boom()) is True
 
 
+def test_transient_error_does_not_latch_gate_off(monkeypatch):
+    """连接抖动 → fail-open 但不得永久闭锁（只有列缺失才闭锁）。"""
+    monkeypatch.setattr(svc, "_env_vis_columns_missing", False, raising=False)
+
+    class _Boom:
+        def execute(self, *a, **k):
+            raise RuntimeError("database is locked")
+
+    assert svc._env_visibility_allows(41, cursor=_Boom()) is True
+    assert svc._env_vis_columns_missing is False
+
+
 def test_bound_claim_ignores_gate():
     """显式定向认领（许可链/交棒链）不被闸门拦——拦它只会让链路卡 24h。"""
     assert _allow(("fail", "2099-01-01T00:00:00+00:00"), now=time.time()) is False
