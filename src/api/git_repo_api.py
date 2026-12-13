@@ -1630,6 +1630,65 @@ def _bot_fallback_enabled() -> bool:
         "0", "false", "off", "no")
 
 
+def _is_delegated_agent_caller(user: dict | None) -> bool:
+    """平台 agent 会话（代执行主体）：非人、非接管、非 chat。
+
+    代执行写回（打标/设负责人）必须挂在机器人身份下；chat 与接管都用本人凭据，
+    不属于这里要约束的对象（凭据来源即操作者本人）。
+    """
+    if not _is_agent_caller(user or {}):
+        return False
+    if is_takeover_session(user or {}):
+        return False
+    return str((user or {}).get("agent_type") or "") != "chat"
+
+
+def _guard_delegated_write_identity(token, user: dict, *, owner: str, repo: str,
+                                    provider: str, fields: "list[str]") -> None:
+    """代执行写回前校验：解析到的凭据来源不能是成员个人身份。
+
+    ``identity="bot"`` 解析在机器人不可用时会直接失败，正常不会走到这里；本守卫是
+    对「解析层再次引入跨身份回退」的兜底（Issue #6648）——凭据来源为 ``user`` 即
+    代表本次代执行会以成员账号落库，必须在写上游之前拒绝并留审计。
+    """
+    if not _is_delegated_agent_caller(user):
+        return
+    if getattr(token, "source", "") != "user":
+        return
+    _rk = _repo_key_for(provider, owner, repo)
+    _sk = str((user or {}).get("session_key") or "")
+    log.warning(f"delegated_write.identity_mismatch repo={_rk} "
+                f"fields={','.join(fields)} session={_sk}")
+    try:
+        from src.domains.mgmt import public as _mgmt_public
+        _mgmt_public.log_audit(
+            "git_repo_delegated_identity_mismatch",
+            user_id=(user or {}).get("id") or 0,
+            operator_id=(user or {}).get("id") or 0,
+            detail={"repo_key": _rk, "provider": provider, "fields": list(fields),
+                    "credential_source": "user", "session_key": _sk})
+    except Exception as e:  # noqa: BLE001 - 审计失败不得掩盖拒绝
+        log.warning(f"delegated_write identity audit failed: {e}")
+    raise _agent_write_error(
+        "DELEGATED_IDENTITY_MISMATCH",
+        "代执行写回（标签/负责人）必须使用绑定的机器人身份；"
+        "本次解析到成员个人凭据，已拒绝写回。",
+        required_credential="bot",
+        next_step="检查该仓库 bot 凭据（仓库 bot 行 / 全局 bot）的配置与有效期后重试；"
+                  "不要以成员账号代执行写回。")
+
+
+def _delegated_write_token(user: dict, owner: str, repo: str, provider: str,
+                           fields: "list[str]") -> str:
+    """代执行写回取凭据：写回字段非空即按机器人身份解析，并校验来源。"""
+    token = _repo_token(owner, repo, user, provider,
+                        identity="bot" if fields else "")
+    if fields:
+        _guard_delegated_write_identity(token, user, owner=owner, repo=repo,
+                                        provider=provider, fields=fields)
+    return token
+
+
 def _audit_bot_credential(user: dict, repo_key: str, provider: str) -> None:
     """平台任务使用 bot PAT 时留审计（不记录 token，只记录来源与作用域）。"""
     try:
@@ -1761,8 +1820,39 @@ def _repo_token_identity(provider: str, owner: str, repo: str) -> "tuple[str, st
     return _owner, _ident, rk
 
 
-def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
+def _repo_credential_unavailable_exc(provider: str, repo_key: str,
+                                     resolve_errors: list) -> HTTPException:
+    """凭据链耗尽时的结构化失败（解析异常 502 / 过期 401 / 未配置 424）。
+
+    解析异常与「根本没有可用凭据」分开渲染，均带 provider/repo_key，便于按仓聚合告警。
+    """
+    if resolve_errors:
+        _err = resolve_errors[0]
+        log.warning(f"git-repo token resolve failed ({repo_key}, provider={provider}): "
+                    f"{type(_err).__name__}: {_err}")
+        _detail = _classify_credential_failure(provider, repo_key, "", resolve_errors)
+        return HTTPException(status_code=_detail["code"], detail=_detail)
+    _source = "none"
+    try:
+        from src.domains.mgmt.public import global_bot_token_source as _gb_source
+        _source = _gb_source(provider) or "none"
+    except Exception as _e:  # noqa: BLE001 - 归因失败不影响失败语义，降级为 none
+        log.debug(f"git-repo credential source probe failed ({repo_key}): {_e}")
+    # 424 = 可判定、可自助修复的凭据问题（与 GET /api/repos/{owner}/{repo}/git-credential
+    # 的 424 同口径：两端的符号码同名同值，都落在 `error_code` 字段——客户端只认这一个
+    # 字段判档位，不必再区分一端是 int `code`、一端是语法码。
+    _detail = _classify_credential_failure(provider, repo_key, _source, [])
+    return HTTPException(status_code=_detail["code"], detail=_detail)
+
+
+def _repo_token(owner: str, repo: str, user: dict, provider: str = "",
+                *, identity: str = "") -> str:
     """解析仓库平台 token（git-repo 透传端点共用）。
+
+    ``identity="bot"``：平台 agent 代执行写回（打标/设负责人）专用——只认回帖
+    身份链（仓库 bot → 全局 bot；路径 B 仅仓库级 rc 行），机器人不可用即失败，
+    **禁止跨身份回退到成员个人 token**（Issue #6648：执行链对路径 B 会落到归属者
+    PAT，取它会把写回以成员账号落库）。其它调用方保持原优先级链。
 
     ⚠️ 无 provider 默认（默认空串），未注册/未传 provider 直接 fail-fast（不静默 gitcode）。
     ⚠️ 只接受**任务内 agent 身份**：worker 会话 token（tk_）或用户接管 token（tko_）。
@@ -1830,13 +1920,14 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         # Inert unless GRAPE_SESSION_REPO_SCOPE=shadow|enforce (default off).
         check_session_repo_scope(user, rk)
 
+    _require_bot = str(identity or "").strip().lower() == "bot"
     _resolve_errors = []
 
     def _bot():
         # agent 的评论/操作必须来自机器人账号：先按「回帖身份」解析（仓库级 bot 行；
         # 路径 B 只认仓库级 rc 行，不再回落全局 bot —— Issue #6006：全局 bot 不是用户
-        # 私仓成员，旁路取到它会让该会话 git-repo 全端点 403），再退回执行链口径
-        # mod.bot_token(rk)（路径 B 由执行链落到归属者 PAT）。
+        # 私仓成员，旁路取到它会让该会话 git-repo 全端点 403）；非代执行再退回
+        # 执行链口径 mod.bot_token(rk)（路径 B 由执行链落到归属者 PAT）。
         try:
             from src.kernel.token_service import get_bot_identity_token
             _t = get_bot_identity_token(rk) or ""
@@ -1845,6 +1936,11 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         except Exception as _e:  # noqa: BLE001
             _resolve_errors.append(_e)
             log.debug(f"git-repo bot identity token failed ({rk}): {_e}")
+        if _require_bot:
+            # 代执行写回只认回帖身份链（仓库 bot → 全局 bot；路径 B 仅仓库级 rc 行）。
+            # 执行链 mod.bot_token(rk) 对路径 B 会落到归属者 PAT，取它等于以成员账号
+            # 写回，故代执行在此失败关闭（Issue #6648）。
+            return ""
         try:
             return mod.bot_token(rk) or ""
         except Exception as _e:  # noqa: BLE001
@@ -1900,6 +1996,10 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         if tok:
             _audit_bot_credential(user, rk, provider)
             return _IdentToken(tok, _ident, "bot")
+        if _require_bot:
+            # 代执行写回只认机器人身份：机器人不可用（缓存过期/轮换窗口/解析失败）
+            # 时宁可显式失败，也不把写回以成员个人 token 落库（Issue #6648）。
+            raise _repo_credential_unavailable_exc(provider, rk, _resolve_errors)
         if not _bot_fallback_enabled():
             raise HTTPException(status_code=424, detail={
                 "code": 424, "error_code": "PLATFORM_BOT_FALLBACK_DISABLED",
@@ -1910,23 +2010,7 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     # Issue #4351：写失败必须可归因——原实现把「链上异常」与「根本没有任何凭据」
     # 折叠成同一句 502，Agent 无法判断是「该配凭据」还是「该查服务端故障」。
     # 两档分开渲染，均带 provider/repo_key（便于按仓聚合告警）。
-    if _resolve_errors:
-        _err = _resolve_errors[0]
-        log.warning(f"git-repo token resolve failed ({rk}, provider={provider}): "
-                    f"{type(_err).__name__}: {_err}")
-        _detail = _classify_credential_failure(provider, rk, "", _resolve_errors)
-        raise HTTPException(status_code=_detail["code"], detail=_detail)
-    _source = "none"
-    try:
-        from src.domains.mgmt.public import global_bot_token_source as _gb_source
-        _source = _gb_source(provider) or "none"
-    except Exception as _e:  # noqa: BLE001 - 归因失败不影响失败语义，降级为 none
-        log.debug(f"git-repo credential source probe failed ({rk}): {_e}")
-    # 424 = 可判定、可自助修复的凭据问题（与 GET /api/repos/{owner}/{repo}/git-credential
-    # 的 424 同口径：两端的符号码同名同值，都落在 `error_code` 字段——客户端只认这一个
-    # 字段判档位，不必再区分一端是 int `code`、一端是语法码。
-    _detail = _classify_credential_failure(provider, rk, _source, [])
-    raise HTTPException(status_code=_detail["code"], detail=_detail)
+    raise _repo_credential_unavailable_exc(provider, rk, _resolve_errors)
 
 
 def _vcs_url(owner: str, repo: str, subpath: str, params: dict | None = None,
@@ -4079,7 +4163,11 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
         _url = _issue_write_url(owner, repo, None, p)
     else:
         _url = _vcs_url(owner, repo, "/issues", None, p)
-    resp = _vcs_req(p, "POST", _url, _repo_token(owner, repo, user, p), payload)
+    # 设负责人属代执行写回：平台 agent 必须绑定机器人身份写回（Issue #6648）。
+    _delegated_fields = (["assignee"]
+                         if (_is_delegated_agent_caller(user) and body.assignee) else [])
+    _write_token = _delegated_write_token(user, owner, repo, p, _delegated_fields)
+    resp = _vcs_req(p, "POST", _url, _write_token, payload)
     # Issue #453 代发台账（S12 写入点1）：建 Issue 入账，webhook 回流按编号对账
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
@@ -4239,6 +4327,11 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     _is_agent = _is_agent_caller(user)
     if _is_agent and str(body.state or "").strip():
         raise _agent_issue_state_denied(number)
+    # 代执行写回字段（打标/设负责人）：平台 agent 必须绑定机器人身份写回。
+    _delegated = _is_delegated_agent_caller(user)
+    _delegated_fields = [name for name, val in (("labels", body.labels),
+                                                ("assignee", body.assignee))
+                         if _delegated and val]
     # Issue #4318：更新前读回当前 body——回填原文（与现值一致）时跳过 body 字段，
     # 只提交元数据，避免整体覆盖语义下水印 `<!-- grape-auto-comment -->` 逐次叠加。
     _pre_issue = None
@@ -4356,8 +4449,10 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
             _before_ms_num = int(_before_raw) if _before_raw is not None else None
         except (TypeError, ValueError):
             _before_ms_num = None
+    # 代执行写回只认机器人凭据：机器人不可用即失败，不回退到成员个人 token。
+    _write_token = _delegated_write_token(user, owner, repo, p, _delegated_fields)
     resp = _vcs_req(p, "PATCH", _issue_write_url(owner, repo, number, p),
-                    _repo_token(owner, repo, user, p), payload)
+                    _write_token, payload)
     # Issue #453 代发台账（S14 编辑回声）：代编辑正文无 comment_id，按 (repo+指纹) 记账；
     # S19：非 body 修改（assignee/labels/state）记 issue_meta（编号键）——元数据回声对账
     try:

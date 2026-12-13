@@ -84,7 +84,8 @@ class TestCallSitesWiredToSharedGuard:
         src = inspect.getsource(cw._cloud_execute_task)
         assert "ensure_task_business_base_env" in src
         assert 'where="cloud_worker"' in src
-        assert 'error_code="SERVER_URL_MISSING"' in src
+        # Issue #6700：缺失回 server_url_missing，degraded 回 server_url_degraded，均显式失败。
+        assert "SERVER_URL_MISSING" in src and "SERVER_URL_DEGRADED" in src
         assert "_svc_msg" in src and '"_error": _svc_msg' in src
 
     def test_worker_fail_closed_on_missing(self):

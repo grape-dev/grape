@@ -37,6 +37,7 @@ from src.kernel.repo_archive import (
     extract_request_id,
     recovery_guidance,
 )
+from src.domains.runtime.engine.timeout_policy import normalize_root_cause as _normalize_root_cause
 
 
 def _env_int(name: str, default: int) -> int:
@@ -69,6 +70,12 @@ MAX_MODULE = _env_int("GRAPE_FAILURE_INFO_MAX_MODULE", 300)
 MAX_ENGINES = _env_int("GRAPE_FAILURE_INFO_MAX_ENGINES", 50)
 
 _ATTRIBUTION_KEYS = ("module", "port", "first_frame")
+
+# Issue #6705：只有收口诊断（写终态）的 root_cause 才算根因证据。shadow / 重派等
+# 非终态诊断也会带 root_cause，若一并采信，任务随后真实失败会被误归因。
+_ROOT_CAUSE_SETTLE_CODES = frozenset({
+    "TASK_TIMEOUT", "NO_PROGRESS_FAILED", "WORKER_OFFLINE",
+})
 
 # Issue #5068：结构化重试建议（retryable / suggested_action / action_label）。
 # 与 worker/引擎 transient_retry 的失败分类同口径（#4949 复用），前端按 retryable
@@ -329,8 +336,19 @@ def classify_root_cause(info) -> str:
     data = info if isinstance(info, dict) else parse_failure_info(info)
     if not data:
         return ""
+    # Issue #6705：调度侧显式写入的根因优先——它带一手判据（elapsed/预算/心跳），
+    # 不从 message 反推；只有已知枚举值才采信。
+    _explicit = _normalize_root_cause(data.get("root_cause"))
+    if _explicit:
+        return _explicit
     error_type = str(data.get("error_type") or "")
     phase = str(data.get("phase") or "")
+    # 超时终态已有独立结论标记（#6573 completion_reason=timeout / finish_reason /
+    # phase=timeout），统一归为 timeout，不让它落进笼统的 engine 桶。
+    if (str(data.get("completion_reason") or "") == "timeout"
+            or str(data.get("finish_reason") or "") == "timeout"
+            or phase == "timeout"):
+        return "timeout"
     if error_type == REPO_ARCHIVED_ERROR_TYPE or data.get("repo_state_fault"):
         return "repo_state"
     if error_type == WORKSPACE_SETUP_ERROR or phase == WORKSPACE_PHASE:
@@ -404,6 +422,14 @@ def _error_entry_text(entry) -> str:
     被当成空条目丢掉——用分类码本身充当证据文本（它是机器可读的一手陈述）。
     """
     if isinstance(entry, dict):
+        # Issue #6696：归因元数据帧不是失败叙述，不得进入 message 候选。
+        try:
+            from src.domains.runtime.agents.termination_attribution import (
+                ATTRIBUTION_ERROR_CODE)
+            if str(entry.get("error_code") or "") == ATTRIBUTION_ERROR_CODE:
+                return ""
+        except Exception:  # noqa: BLE001 - 归因模块不可用时保持既有口径
+            pass
         for key in ("message", "reason", "error", "detail"):
             val = entry.get(key)
             if val is not None and str(val).strip():
@@ -712,7 +738,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        suggested_command: str = "",
                        task_complete_calls=None, last_agent_message: str = "",
                        upstream_message: str = "",
-                       sandbox_id=None, engines=None) -> dict:
+                       sandbox_id=None, engines=None,
+                       termination_signal: str = "", termination_source: str = "",
+                       worker_context=None, recoverable=None,
+                       root_cause: str = "") -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -835,6 +864,40 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _engines = _sanitize_engines(engines)
     if _engines:
         info["engines"] = _engines
+    # Issue #6696：信号终止归因（来源/信号/worker 上下文）随 failure_info 落库，
+    # 事件详情与 CLI 可直接按 termination_source 查询。
+    _sig = _clip(termination_signal, MAX_ERROR_TYPE)
+    if _sig:
+        info["termination_signal"] = _sig
+    _src = _clip(termination_source, MAX_PHASE)
+    if _src:
+        info["termination_source"] = _src
+    if isinstance(worker_context, dict) and worker_context:
+        ctx = {}
+        _ver = _clip(worker_context.get("worker_version"), MAX_ACTOR)
+        if _ver:
+            ctx["worker_version"] = _ver
+        if worker_context.get("upgrade_window") is not None:
+            ctx["upgrade_window"] = bool(worker_context.get("upgrade_window"))
+        if worker_context.get("oom_score") is not None:
+            try:
+                ctx["oom_score"] = int(worker_context.get("oom_score"))
+            except (TypeError, ValueError):
+                pass
+        chain = worker_context.get("parent_chain")
+        if isinstance(chain, list):
+            from src.domains.runtime.agents.termination_attribution import (
+                PARENT_CHAIN_DEPTH,
+            )
+            ctx["parent_chain"] = [_clip(c, MAX_ACTOR) for c in chain[:PARENT_CHAIN_DEPTH] if str(c or "").strip()]
+        if ctx:
+            info["worker_context"] = ctx
+    if recoverable is not None:
+        info["recoverable"] = bool(recoverable)
+    # Issue #6705：根因枚举仅接受已知值，未知值不落库（读侧不被脏串误导）。
+    _rc = _normalize_root_cause(root_cause)
+    if _rc:
+        info["root_cause"] = _rc
     return info
 
 
@@ -858,13 +921,23 @@ def parse_failure_info(raw) -> dict:
                 "error_code", "error_kind", "error_source", "upstream_error_type", "cause",
                 # Issue #6045：仓库归档失败的结构化证据字段随失败原因一并保留。
                 "failure_category", "failure_layer", "request_id", "failed_at",
-                "recovery", "reason"):
+                "recovery", "reason",
+                # Issue #6696：信号终止归因随失败原因一并保留。
+                "termination_signal", "termination_source",
+                # Issue #6705：调度侧收口根因（timeout/engine_death/worker_death/
+                # no_progress_heartbeat_alive）随 failure_info 一并保留。
+                "root_cause"):
         val = data.get(key)
         if val is not None and str(val).strip():
             out[key] = _clip(
                 val, MAX_MESSAGE if key in ("message", "cause", "recovery") else MAX_ACTOR)
     if data.get("progress") is not None and str(data.get("progress")).strip():
         out["progress"] = _clip(data.get("progress"), MAX_PROGRESS)
+    # Issue #6696：worker 上下文与可恢复标记随 failure_info 读取保留。
+    if isinstance(data.get("worker_context"), dict) and data.get("worker_context"):
+        out["worker_context"] = data.get("worker_context")
+    if "recoverable" in data and data.get("recoverable") is not None:
+        out["recoverable"] = bool(data.get("recoverable"))
     if data.get("repo_state_fault") is not None:
         out["repo_state_fault"] = bool(data.get("repo_state_fault"))
     _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
@@ -1174,6 +1247,18 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                 or bool(_ev.get("repo_state_fault"))):
             _structured = _ev
             break
+    # Issue #6705：根因枚举只采信收口诊断（写终态）与已选定的结构化条目，避免
+    # shadow / 重派等中间诊断把任务随后真实失败的归因误标为 timeout。
+    _root_cause = _normalize_root_cause(_structured.get("root_cause"))
+    if not _root_cause:
+        for _ev in (errors or []):
+            if not isinstance(_ev, dict):
+                continue
+            if str(_ev.get("error_code") or "").upper() not in _ROOT_CAUSE_SETTLE_CODES:
+                continue
+            _root_cause = _normalize_root_cause(_ev.get("root_cause"))
+            if _root_cause:
+                break
     if fake_completion:
         # Issue #5068：假完成 = exit 0 但无可信产出（empty_output），未显式给出
         # 分类时按该口径落可重试建议，避免默认 task_failure/需人工介入与 Spec 相反。
@@ -1187,7 +1272,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         return build_failure_info(
             error_type="FakeCompletion", phase="completion_gate",
             message=(str(result or "").strip() or "引擎正常退出但无可信产出，判定为未完成"),
-            exit_code=exit_code, error_class=_ec)
+            exit_code=exit_code, error_class=_ec, root_cause=_root_cause)
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
     stage_text = _workspace_stage_text([result] + list(errors or []))
     # Issue #6045：展示文本可能被截断掉 request-id，从完整 errors 兜底提取。
@@ -1207,6 +1292,17 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         # Issue #5432：终止摘要附 sandbox_id（缺值显式 null），供跨仓对账。
         if sandbox_id and "sandbox_id=" not in message:
             message = f"{message} sandbox_id={sandbox_id}"
+    _term_attr = None
+    try:
+        from src.domains.runtime.agents.termination_attribution import (
+            attribution_summary, extract_attribution)
+        _term_attr = extract_attribution(error_frames, errors)
+        if _term_attr:
+            _summ = attribution_summary(_term_attr)
+            if _summ and "termination_source=" not in message:
+                message = f"{message} | {_summ}" if message else _summ
+    except Exception:  # noqa: BLE001 - 归因提取失败不得阻断失败落库
+        _term_attr = None
     return build_failure_info(
         error_type=error_type,
         phase=phase,
@@ -1224,7 +1320,12 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         failure_layer=str(_structured.get("failure_layer") or ""),
         recovery=str(_structured.get("recovery") or ""),
         reason=str(_structured.get("reason") or ""),
-        error_class=error_class, retryable=_frame_retriable)
+        root_cause=_root_cause,
+        error_class=error_class, retryable=_frame_retriable,
+        termination_signal=str((_term_attr or {}).get("termination_signal") or ""),
+        termination_source=str((_term_attr or {}).get("termination_source") or ""),
+        worker_context=(_term_attr or {}).get("worker_context"),
+        recoverable=(_term_attr or {}).get("recoverable"))
 
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",
@@ -1383,6 +1484,11 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
                     _extra["error_type"] = str(entry.get(key))
             if entry.get("error_code") and "error_code" not in _extra:
                 _extra["error_code"] = str(entry.get("error_code"))
+            # Issue #6705：调度侧诊断的根因枚举必须随补偿归因透传，否则终态只剩
+            # message，无法区分 timeout / engine_death / worker_death。
+            _rc = _normalize_root_cause(entry.get("root_cause"))
+            if _rc and "root_cause" not in _extra:
+                _extra["root_cause"] = _rc
             _stack = entry.get("traceback") or entry.get("stack") or entry.get("stack_trace")
             if _stack and "stack_summary" not in _extra:
                 _extra["stack_summary"] = _clip(_stack, MAX_MESSAGE)
