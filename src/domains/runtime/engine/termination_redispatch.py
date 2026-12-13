@@ -39,9 +39,14 @@ def _now_iso() -> str:
 
 
 def retry_limit() -> int:
-    # 来源=五源登记：<undecided: 需要 silent_timeout_sigterm 重派后二次成功率实测来收敛上限
-    # （过高→无效重派放大负载，过低→瞬时恢复机会被浪费）>。
-    # 当前 1 为临时工作值。env TERMINATION_REDISPATCH_LIMIT 可覆盖（下限 1）。
+    # QA B2（Issue #6583）：信号终止重派上限——当前为临时工作值，定案需实测收敛。
+    # 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+    #   1. 取值来源：本批新增（Issue #6696 信号终止重派），非既有配置迁移
+    #   2. 上游约束：无——本服务自管，不透传上游参数
+    #   3. 影响面：silent_timeout_sigterm 后的最大重派次数
+    #   4. 回退路径：env TERMINATION_REDISPATCH_LIMIT 可覆盖（下限 1）
+    #   5. 定案证据：<undecided: 需要 silent_timeout_sigterm 重派后二次成功率实测来收敛上限
+    #      （过高→无效重派放大负载，过低→瞬时恢复机会被浪费）>
     try:
         return max(1, int(os.environ.get("TERMINATION_REDISPATCH_LIMIT", "1")))
     except (TypeError, ValueError):

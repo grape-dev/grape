@@ -3234,9 +3234,16 @@ _business_probe_cache: dict = {}        # base -> (ts, ok, detail, ttl)
 _business_probe_fail_streak: dict = {}  # base -> 连续真实探测失败次数
 
 # Issue #6700：guard 失败日志按基址 60s 固定窗口采样（复用 log_dedupe.WindowDeduper）。
-# 来源=五源登记：<undecided: 需要 guard 失败按基址的触发频率分布测量来收敛窗口
-# （过短→同一基址重复采样丢失降噪收益，过长→新基址失败被误去重）>。当前 60.0 为临时工作值。
-_guard_log_deduper = WindowDeduper(window_seconds=60.0)
+# QA B2（Issue #6583）：当前为临时工作值，定案需实测收敛。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批新增（Issue #6700 guard 失败日志去重），非既有配置迁移
+#   2. 上游约束：无——本服务自管；不复用 _business_probe_ttl()（其 TTL 可被
+#      GRAPE_BUSINESS_PROBE_TTL 覆盖，独立成源，避免去重窗口随探测配置漂移）
+#   3. 影响面：guard 失败日志按基址的去重窗口（窗口内同基址重复失败只采样一次）
+#   4. 回退路径：无 env 覆盖——模块导入期构造，改值须发版
+#   5. 定案证据：<undecided: 需要 guard 失败按基址的触发频率分布测量来收敛窗口
+#      （过短→同一基址重复采样丢失降噪收益，过长→新基址失败被误去重）>
+_guard_log_deduper = WindowDeduper(window_seconds=60.0)  # <undecided: pending-values>
 
 # Issue #6700：升级告警只在跨过阈值时发一次；归因变化也算状态跃迁。
 _business_probe_error_announced: set = set()

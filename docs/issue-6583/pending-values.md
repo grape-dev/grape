@@ -42,7 +42,7 @@
   <undecided: 需要实践列表查询负载与用户翻页习惯实测来收敛
   （上限过大单次查询慢，过小翻页频繁）>。当前 50 为临时工作值。
 
-## MR !3686 B2 新增数值（issues #6685/#6696/#6700）
+## MR !3686 B2 新增数值（issues #6685/#6687/#6696/#6700）
 
 - `WindowDeduper(window_seconds=60.0)`（`src/kernel/prompt_builder.py`，
   Issue #6700 guard 失败日志去重，无 env 覆盖，改值须发版）：
@@ -79,6 +79,12 @@
   <undecided: 需要 silent_timeout_sigterm 重派后二次成功率实测来收敛上限
   （过高→无效重派放大负载，过低→瞬时恢复机会被浪费）>。
   当前 1 为临时工作值。
+
+- `_REPO_PIN_LIMIT = 10`（`src/api/frontend/shell/js/app.js`，
+  Issue #6687 仓库置顶数量上限，仅前端限流提示，后端无该限制，无 env 覆盖，改值须发版）：
+  <undecided: 需要置顶数量与用户使用分布实测来收敛上限
+  （上限过大侧栏列表拥挤/存储压力，过小限制正常使用）>。
+  当前 10 为临时工作值。
 
 ## 五源注释对照
 

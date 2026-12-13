@@ -1073,12 +1073,24 @@ def _tmp_reading_is_stale(last_seen_at) -> bool:
 
 # Issue #6685：同一 runtime + 同因 WARNING 限频。原实现每个候选每次派发各打一条，
 # 一台失联节点实测 177 条/小时。300s 窗口内仅首条输出，后续计数，窗口结束后合并。
-# 来源=五源登记：<undecided: 需要 runtime WARNING 限频窗口的告警量/时效测量
-# （过短→同一失联节点重复告警，过长→新告警被误去重）>。当前 300.0 为临时工作值。
-_TMP_WARN_WINDOW_SECONDS = 300.0
-# 来源=五源登记：<undecided: 需要 tmp warn 状态表容量与内存测量
-# （单进程 (runtime,cause) 去重键基数峰值）>。当前 4096 为临时工作值（2^12 常规档位）。
-_TMP_WARN_STATE_MAX = 4096
+# QA B2（Issue #6583）：当前为临时工作值，定案需实测收敛。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批新增（Issue #6685 runtime WARNING 限频），非既有配置迁移
+#   2. 上游约束：无——本服务自管，不透传上游参数
+#   3. 影响面：同一 (runtime, cause) WARNING 的限频窗口（窗口内后续告警只计数）
+#   4. 回退路径：无 env 覆盖——改值须发版
+#   5. 定案证据：<undecided: 需要 runtime WARNING 限频窗口的告警量/时效测量
+#      （过短→同一失联节点重复告警，过长→新告警被误去重）>
+_TMP_WARN_WINDOW_SECONDS = 300.0  # <undecided: pending-values>
+# QA B2（Issue #6583）：tmp warn 状态表上限——当前为临时工作值，定案需实测收敛。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批新增（Issue #6685 tmp warn 状态表），非既有配置迁移
+#   2. 上游约束：无——本服务自管
+#   3. 影响面：单进程 (runtime,cause) 去重状态表容量上限（超出后淘汰旧键）
+#   4. 回退路径：无 env 覆盖——改值须发版
+#   5. 定案证据：<undecided: 需要 tmp warn 状态表容量与内存测量
+#      （单进程 (runtime,cause) 去重键基数峰值）>
+_TMP_WARN_STATE_MAX = 4096  # <undecided: pending-values>
 _tmp_warn_lock = threading.Lock()
 _tmp_warn_state: dict[tuple, tuple[float, int]] = {}  # key -> (last_emit, 未输出事件数)
 

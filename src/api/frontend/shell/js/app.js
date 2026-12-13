@@ -542,7 +542,15 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   // DashboardView 已验收的做法：select 之上放一个输入框，按名称子串过滤选项。
   var _sidebarReposAll = [];
   // Issue #6687：置顶数量上限（前端限流提示，不改存储/端点；后端无该限制）。
-  var _REPO_PIN_LIMIT = 10;
+  // QA B2（Issue #6583）：当前为临时工作值，定案需产品/实测收敛。
+  // 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+  //   1. 取值来源：本批新增（Issue #6687 仓库置顶数量上限），非既有配置迁移
+  //   2. 上游约束：无——仅前端限流提示，后端无该限制，API 写入可绕过
+  //   3. 影响面：单账号置顶仓库数量的前端上限与 app.repo.pin_limit toast 文案
+  //   4. 回退路径：无 env 覆盖——改值须发版
+  //   5. 定案证据：<undecided: 需要置顶数量与用户使用分布实测来收敛上限
+  //      （上限过大侧栏列表拥挤/存储压力，过小限制正常使用）>
+  var _REPO_PIN_LIMIT = 10;  // <undecided: pending-values>
   var _sidebarReposQuery = '';
   var _sidebarProviders = [];       // Issue #5269：来源（gitcode/github/gitee...）多选筛选
   var _repoPickerOpen = false;
