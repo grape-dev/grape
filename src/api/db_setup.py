@@ -495,7 +495,10 @@ CREATE TABLE IF NOT EXISTS session_api_tokens (
     token_sha256 TEXT NOT NULL,
     expires_at INTEGER NOT NULL DEFAULT 0,
     -- 统一会话凭据 kind=session；tko_/tk_ 由前缀 + session_key 命名空间区分。
-    kind VARCHAR(16) NOT NULL DEFAULT 'session'
+    kind VARCHAR(16) NOT NULL DEFAULT 'session',
+    -- 显式撤销标记（epoch 秒，0=未撤销）。revoke 用缩短 expires_at 表达宽限撤销，
+    -- 若无此列，滑动续期会把已撤销的令牌推回 now+TTL（Issue #6562 QA O-1）。
+    revoked_at INTEGER NOT NULL DEFAULT 0
 )"""),
     # ===== 事件活跃守卫（duplicate-issue-opened-event-fix-design.md 方案 A/C）=====
     # 同一 (repo, issue, agent) 同一时刻只允许一条活跃事件；跨进程原子（PK 唯一约束，
@@ -14572,6 +14575,37 @@ register_migration(
     domains=("runtime",),
     fn=_fn_broadcast_enabled_column,
     post_check=_post_broadcast_enabled_column,
+)
+
+# ===== Issue #6562：agent_runtimes 环境可见性探针列（202612120001）=====
+# 执行侧实测「子进程 env 能不能看到契约变量」并上报；服务端只对显式 fail 的
+# file 通道引擎收起派发（unknown/未上报不拦，向后兼容老 worker）。
+from src.domains.runtime.migrations.env_visibility_columns import (  # noqa: E402
+    add_env_visibility_columns as _fn_env_visibility_columns,
+    verify_env_visibility_columns as _post_env_visibility_columns,
+)
+register_migration(
+    version="202612120001",
+    name="issue6562-env-visibility-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_env_visibility_columns,
+    post_check=_post_env_visibility_columns,
+)
+
+# ===== Issue #6562 QA O-1：session_api_tokens 显式撤销标记（202612130001）=====
+# revoke 用缩短 expires_at 表达撤销；无标记时滑动续期会把它推回 now+TTL。
+from src.domains.mgmt.migrations.session_token_revoked_at import (  # noqa: E402
+    add_session_token_revoked_at as _fn_session_token_revoked_at,
+    verify_session_token_revoked_at as _post_session_token_revoked_at,
+)
+register_migration(
+    version="202612130001",
+    name="issue6562-session-token-revoked-at",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_session_token_revoked_at,
+    post_check=_post_session_token_revoked_at,
 )
 
 # ===== Issue #5462：Chat 会话插件持久化/消息溯源列（202612040001）=====

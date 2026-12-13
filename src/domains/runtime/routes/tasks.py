@@ -8,6 +8,7 @@
 """
 from src.kernel.user_ids import has_user_id
 import asyncio
+import json
 import os
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -849,6 +850,32 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
     # 详情页「处理记录与答复结论」为空）。组装口径与外部结论上报共用 `_compose_structured_result`。
     result_text = _compose_structured_result(
         body, f"任务自报完成{(' / ' + body.next_step) if body.next_step else ''}")
+    # Issue #6562：泄漏检测——产出里出现本会话的 tk_ 明文即吊销（泄漏即作废）。
+    # 只删被泄漏的那一枚，不连带同会话其它在跑实例；扫描失败留痕但不阻断完成。
+    try:
+        from src.kernel.auth_sdk.leak_guard import scan_task_output
+        # 扫描面：结构化结果 + 叙述字段（actions/artifacts 里也可能贴日志片段）。
+        _extra = ""
+        try:
+            _extra = json.dumps(
+                {"actions": getattr(body, "actions", None),
+                 "artifacts": getattr(body, "artifacts", None),
+                 "conclusion": getattr(body, "conclusion", ""),
+                 "issue_summary": getattr(body, "issue_summary", "")},
+                ensure_ascii=False, default=str)
+        except Exception:
+            pass
+        _leak_out = scan_task_output(result_text, session_key=str(task_id),
+                                     source="self-complete", extra_text=_extra)
+        if _leak_out.get("hits"):
+            try:
+                # QA O-4：指标调用下沉到域适配层，路由不再跨域直连 insight.observability
+                from src.domains.runtime.engine.auth_metrics import record_token_leak
+                record_token_leak("revoked" if _leak_out.get("revoked") else "unverified")
+            except Exception:  # noqa: BLE001 - 指标失败不影响自报
+                pass
+    except Exception as _lk:  # noqa: BLE001 - 泄漏检查失败不阻断自报
+        log.warning(f"tasks complete: leak scan failed task={task_id}: {_lk}")
     from src.domains.runtime.engine import service as _svc
     # Issue #3604：显式冲正——CAS 覆盖终态 result_text（expected_result_text 必须
     # 与当前存储值一致，冲突 409）；只改 agent_tasks/events 结果存储，不重放副作用。

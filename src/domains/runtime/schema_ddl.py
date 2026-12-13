@@ -183,6 +183,10 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     backend_status VARCHAR(32) DEFAULT '',      -- available/degraded/unavailable/unknown
     backend_reason TEXT DEFAULT '',             -- 最近一次探测原因（缺 CLI / spawn 失败）
     backend_checked_at VARCHAR(64) DEFAULT '',  -- 最近一次能力探测时间（UTC ISO）
+    -- Issue #6562：执行侧实测的子进程 env 可见性（worker 上报，不含任何令牌值）
+    env_visibility TEXT DEFAULT '',             -- 探针结果 JSON（键清单 + 凭据通道是否生效）
+    env_probe_verdict VARCHAR(16) DEFAULT '',   -- ok/fail/unknown（仅 fail 拦派发）
+    env_probed_at VARCHAR(64) DEFAULT '',       -- 最近一次探测时间（UTC ISO）
     circuit_open_until VARCHAR(64) DEFAULT '',  -- 熔断截止（空=未熔断；到期后半开试探）
     circuit_fail_count INTEGER DEFAULT 0,       -- 连续 spawn 失败次数（冷却指数退避用）
     circuit_half_open INTEGER DEFAULT 0,        -- 半开试探占位（0=无在飞试探）

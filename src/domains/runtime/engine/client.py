@@ -1,4 +1,4 @@
-import asyncio, json, logging, os, random, time
+import asyncio, json, logging, os, random, re, time
 
 from src.domains.runtime.engine.runtime_id_guard import (
     RUNTIME_ID_MISSING,
@@ -129,6 +129,60 @@ def clip_task_errors(task_errors) -> list:
 # 后者只是本轮查不到。历史上 404 被当成网络错误无限重试，导致外部 worker 上的
 # 幽灵会话每 0.5s 对已不归自己的任务刷日志（2026-12-03 404 风暴：峰值 200+ QPS）。
 TASK_NOT_FOUND = "not_found"
+
+
+def load_env_visibility(backend_name: str = "") -> dict | None:
+    """读取本机认证契约结论（Issue #6562 生产者产物，缺失返回 None）。
+
+    优先按 backend 读（``env_visibility/<backend>.json``，多引擎互不覆盖）。
+    回落 ``latest.json`` 时**必须校验 backend 字段**：latest 是「最近一次任何 backend」
+    的结论，把它挂到另一个 runtime 上会把 A 引擎的 fail 报成 B 引擎的结论——闸门据此
+    隔离一台其实好的机器。字段为空（老版本产物）才当作兼容口径放行。
+    """
+    try:
+        base = os.environ.get("GRAPE_WORKER_CONFIG_DIR") or os.path.expanduser("~/.grape")
+        d = os.path.join(base, "env_visibility")
+        path = ""
+        if backend_name:
+            name = re.sub(r"[^A-Za-z0-9_.-]", "_", backend_name) or "default"
+            path = os.path.join(d, f"{name}.json")
+        if not path or not os.path.isfile(path):
+            path = os.path.join(d, "latest.json")
+        if not os.path.isfile(path):
+            return None
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        _ev_backend = str(data.get("backend") or "").strip()
+        if backend_name and _ev_backend and _ev_backend != str(backend_name).strip():
+            # latest.json 属于别的引擎：宁可报「无结论」（闸门放行），也不串结论
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def attach_env_visibility(runtimes: list[dict]) -> list[dict]:
+    """把本机最近一次认证契约结论挂到注册载荷的每个引擎上（返回副本）。
+
+    Issue #6562：服务端据此置 env_probe_verdict，否则派发准入没有生产者、永远不可达。
+    QA I-4：就地改写调用方的 dict 会污染复用同一批对象的调用方，这里一律复制。
+    """
+    out: list[dict] = []
+    for _r in runtimes or []:
+        if not isinstance(_r, dict):
+            out.append(_r)
+            continue
+        if _r.get("env_visibility"):
+            out.append(_r)
+            continue
+        _copy = dict(_r)
+        _ev = load_env_visibility(str(_r.get("name") or _r.get("backend") or ""))
+        if _ev:
+            _copy["env_visibility"] = _ev
+        out.append(_copy)
+    return out
 
 
 class RuntimeClient:
@@ -428,7 +482,8 @@ class RuntimeClient:
     async def register(self, runtimes: list[dict], device_name: str = "",
                        cli_version: str = "", local_skills: list[dict] | None = None,
                        provider: str = "") -> tuple[list[int], str]:
-        payload = {"device_name": device_name, "cli_version": cli_version, "runtimes": runtimes}
+        payload = {"device_name": device_name, "cli_version": cli_version,
+                   "runtimes": attach_env_visibility(runtimes)}
         if local_skills is not None:
             payload["local_skills"] = local_skills
         if provider:

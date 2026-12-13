@@ -2435,6 +2435,74 @@ def _count_env_extra_plaintext_rows() -> int:
     return int(row[0] or 0) if row else 0
 
 
+def sweep_extend_running_session_tokens(*, ttl: int | None = None,
+                                         limit: int = 500,
+                                         window_factor: int = 2) -> dict:
+    """Issue #6562：运行中任务的会话 token 滑动续期（**不轮换值**）。
+
+    取数口径（QA O-2 后定稿）：**先取运行集合，再问这些 session_key 里哪些即将到期**
+    （``expires_at <= now + window_factor×调度间隔``，且 ``revoked_at=0``、未过期）。
+    不再先按全局 expires_at 排序截断再求交——那样「已结束但未 purge」的令牌会占住队首，
+    每轮取到又被跳过、不推进队尾，运行中的长任务会被饿死（与原 F3 同形）。
+    这样：
+    - 已结束任务的 token 根本不进候选，不占窗口、也不会被续命；
+    - 运行集合无 LIMIT，并发多大都能轮到；
+    - 续期只改未撤销行（QA O-1），被 revoke 的令牌不会被复活。
+
+    ``limit`` 参数保留兼容（旧调用方仍在传），当前实现按运行集合分块取数，不再用它截断。
+    不需要读 token 明文；正在运行的 shell 持有旧值也继续可用（与 ``renew`` 轮换相反）。
+    """
+    from src.kernel.auth_sdk.auth_token import SESSION_TOKEN_TTL, extend_session_token
+    from src.kernel.ports import tokens as _tokens
+    from src.domains.runtime.engine.env_extra_security import runtime_agent_tasks_write
+
+    _ = limit  # 兼容旧签名；候选改由运行集合驱动
+    _ttl = SESSION_TOKEN_TTL if ttl is None else int(ttl)
+    _now0 = int(time.time())
+    # 窗口 = window_factor × 调度间隔（默认 2×600s = 20min），不是 TTL 的倍数：
+    # 按 TTL 倍数取会让所有运行中会话每轮都命中，续期 UPDATE 与 extend 审计被放大
+    # （6h 任务约 36 行/会话；QA I-2）。按间隔取只在到期前两轮才延长。
+    _interval = _env_int("GRAPE_TOKEN_EXTEND_INTERVAL_SECONDS", 600,
+                         why="运行中会话 token 的续期轮询间隔")
+    threshold = _now0 + max(60, int(window_factor) * _interval)
+    try:
+        with runtime_agent_tasks_write() as db:
+            cur = db.cursor()
+            cur.execute(
+                "SELECT id FROM agent_tasks WHERE status IN ('running','dispatched')")
+            running = [str(r[0]) for r in cur.fetchall() if r and r[0] is not None]
+    except Exception as _re:  # 运行集合读不到 → 不误伤，只留痕
+        log.warning(f"session token extend sweep: running set read failed: {_re}")
+        return {"tasks": 0, "extended": 0, "failed": 0, "ttl": _ttl}
+    if not running:
+        return {"tasks": 0, "extended": 0, "failed": 0, "ttl": _ttl}
+    # 只对运行集合里「即将到期且未撤销」的会话取候选（分块，避开 SQL 变量上限）
+    targets: list[str] = []
+    _seen: set[str] = set()
+    try:
+        for _i in range(0, len(running), 200):
+            _part = running[_i:_i + 200]
+            for _row in _tokens.session_token_list_expiring_for_keys(_part, threshold, now=_now0):
+                _k = str(_row[0])
+                if _k not in _seen:
+                    _seen.add(_k)
+                    targets.append(_k)
+    except Exception as _le:  # 端口不可用 → 只留痕，不误伤
+        log.warning(f"session token extend sweep: list expiring for keys failed: {_le}")
+        return {"tasks": 0, "extended": 0, "failed": 0, "ttl": _ttl}
+    extended = failed = 0
+    for _key in targets:
+        try:
+            if extend_session_token(_key, ttl=_ttl):
+                extended += 1
+            else:
+                failed += 1
+        except Exception as _e:  # 单条失败不影响其它任务；留痕便于排查
+            failed += 1
+            log.warning(f"session token extend failed for session {_key}: {_e}")
+    return {"tasks": len(targets), "extended": extended, "failed": failed, "ttl": _ttl}
+
+
 def sweep_env_extra_plaintext_rows(
         *, batch_size: int = ENV_EXTRA_REENCRYPT_BATCH_SIZE,
         max_batches: int = ENV_EXTRA_REENCRYPT_MAX_BATCHES) -> dict:
@@ -3764,6 +3832,92 @@ def _runtime_broadcast_enabled(cursor, runtime_id) -> bool:
     return _broadcast_enabled_value(row[0])
 
 
+# Issue #6562：执行侧上报的 env 可见性闸门。判定口径刻意保守：
+#   未上报（空 verdict）/ ok / unknown / 结论过期 → 放行（老 worker 零回归）；
+#   显式 fail 且在 24h 内 → 拦截（消费者在 shell 里读不到凭据，派了也是白跑）。
+from src.kernel.config import env_int as _env_int  # 与全仓共用同一套 env 解析（S-12 收敛）
+
+
+# 新鲜度窗口 24h：取值依据见 docs/issue-6562/spec.md「运行参数」表（待实测项已标注）。
+# 旧注释称「与 runtime 隔离时长同口径」是自指（仓库并无该 24h 隔离常量），已删除以免误导出。
+_ENV_VIS_FAIL_TTL_SEC = _env_int("GRAPE_ENV_VIS_FAIL_TTL_SECONDS", 24 * 3600)
+# 被拦 runtime 的告警节流（worker 每 15s 轮询，不节流会一天刷几千条）
+_ENV_VIS_BLOCK_LOG_INTERVAL = _env_int("GRAPE_ENV_VIS_BLOCK_LOG_SECONDS", 600,
+                                      why="被闸门拦下的 runtime 告警节流窗口")
+_ENV_VIS_BLOCK_THROTTLE_MAX_ENTRIES = 2048   # 节流表条目上限（超出先清过期项）
+_ENV_VIS_BLOCK_THROTTLE_TTL_FACTOR = 10      # 过期判定 = 节流窗口 × 10
+_env_vis_block_log_at: dict = {}
+# 存量库未迁移（无 env_* 列）时置一：闸门休眠，避免每个 claim 都抛一次异常并刷告警
+_env_vis_columns_missing = False
+
+
+def _env_visibility_allows(runtime_id, *, cursor=None, now: float | None = None,
+                           bound: bool = False) -> bool:
+    """``bound``（显式定向认领，许可链对号入座）不受闸门影响。
+
+    与 #5326 广播开关同口径：定向任务不是「随机派给一台读不到凭据的机器」，而是
+    已经绑定到这台机器的许可链/交棒链。拦掉它只会让链路卡住等 24h，不会省一次失败。
+    """
+    if not runtime_id or bound:
+        return True
+    # 回滚开关：GRAPE_ENV_VIS_GATE=off 时闸门整体失效（列留着无害），供灰度/事故回退。
+    if (os.environ.get("GRAPE_ENV_VIS_GATE") or "").strip().lower() == "off":
+        return True
+    global _env_vis_columns_missing
+    if _env_vis_columns_missing:
+        return True   # 存量库未迁移：闸门休眠，不再每单查一次/刷一次告警
+    _sql = ("SELECT env_probe_verdict, env_probed_at, env_visibility "
+            "FROM agent_runtimes WHERE id=?")
+    try:
+        if cursor is not None:
+            row = cursor.execute(_sql, (int(runtime_id),)).fetchone()
+        else:
+            with db_lock:
+                row = _rt_db.cursor().execute(_sql, (int(runtime_id),)).fetchone()
+    except Exception as _ce:
+        # 只有「列不存在」才闭锁整张闸门；连接抖动/超时等瞬时异常不能把闸门永久关掉
+        _msg = str(_ce).lower()
+        if any(_k in _msg for _k in ("no such column", "unknown column", "does not exist")):
+            _env_vis_columns_missing = True
+            log.warning(f"env visibility gate disabled (columns unavailable: {_ce})")
+        else:
+            log.debug(f"env visibility gate skipped on transient error: {_ce}")
+        return True
+    if not row:
+        return True
+    verdict = str(row[0] or "").strip().lower()
+    if verdict != "fail":
+        return True
+    probed_at = str(row[1] or "").strip()
+    try:
+        from datetime import datetime as _dt
+        ts = _dt.fromisoformat(probed_at.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return True  # 时间不可解析 ≠ 失败证据
+    if (now if now is not None else time.time()) - ts > _ENV_VIS_FAIL_TTL_SEC:
+        return True  # 过期结论不拦，等下一轮探测
+
+    _now = now if now is not None else time.time()
+    _last = _env_vis_block_log_at.get(int(runtime_id), 0.0)
+    if _now - _last >= _ENV_VIS_BLOCK_LOG_INTERVAL:
+        _env_vis_block_log_at[int(runtime_id)] = _now
+        # 只增不减的节流表会在长期运行的主控上无限增长：超过阈值时清掉早已过期的项
+        if len(_env_vis_block_log_at) > _ENV_VIS_BLOCK_THROTTLE_MAX_ENTRIES:
+            _cut = _now - _ENV_VIS_BLOCK_LOG_INTERVAL * _ENV_VIS_BLOCK_THROTTLE_TTL_FACTOR
+            for _rk, _ts in list(_env_vis_block_log_at.items()):
+                if _ts < _cut:
+                    del _env_vis_block_log_at[_rk]
+        log.warning(f"claim: runtime {runtime_id} blocked by env visibility fail "
+                    f"(probed_at={probed_at}, suppressed repeats for "
+                    f"{int(_ENV_VIS_BLOCK_LOG_INTERVAL)}s)")
+    try:
+        from src.domains.insight.observability import record_env_visibility_block
+        record_env_visibility_block("contract_fail")
+    except Exception as _m:
+        log.debug(f"env visibility metric skipped: {_m}")
+    return False
+
+
 def claim(runtime_id, expected_task_id=None, expected_event_seq=None, deterministic_only: bool = False) -> dict | None:
     """原子抢单 + 串行槽（见 multi-issue-isolation-design.md §3.3 / concurrency-design.md §2.3）。
 
@@ -3792,6 +3946,17 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     return None
             except Exception as _bhe:
                 log.warning(f"claim: backend health gate failed for {runtime_id}: {_bhe}")
+            # Issue #6562：env 可见性闸门（复用本连接游标，只对显式 fail 生效）
+            try:
+                # 显式定向（许可链对号入座）/ 指定事件序号 / 本机确定性认领都算 bound：
+                # 只放行其中一种形态会让另外两条链路（事件派发、local_claimer）照旧被隔离 24h。
+                _bound = (expected_task_id is not None
+                          or expected_event_seq is not None
+                          or bool(deterministic_only))
+                if not _env_visibility_allows(runtime_id, cursor=c, bound=_bound):
+                    return None
+            except Exception as _eve:
+                log.warning(f"claim: env visibility gate failed for {runtime_id}: {_eve}")
             # Issue #5326：引擎级广播开关（fail-open）。关闭时只认领定向/绑定任务，
             # 池分支（runtime_id=0）一律跳过，定向任务不受影响。显式 bound claim
             # （expected_task_id）是许可链对号入座、不是广播抢单，仍按池骨架匹配
@@ -8716,6 +8881,19 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     MR-2（2026-11-05）：task.finish span——从任务行 trace_context 恢复同一 trace；
     覆盖 complete 与 fail 两个终态（fail_task 单独埋同款）。未启用/坏数据 → 零影响。
     """
+    # Issue #6562：终态产出泄漏检查（所有 worker 完成路径都经过这里；只吊销泄漏的那枚）
+    try:
+        from src.kernel.auth_sdk.leak_guard import scan_task_output
+        _leak_out = scan_task_output(result_text, session_key=str(task_id),
+                                     source="task completion")
+        if _leak_out.get("hits"):
+            try:
+                from src.domains.runtime.engine.auth_metrics import record_token_leak
+                record_token_leak("revoked" if _leak_out.get("revoked") else "unverified")
+            except Exception:  # noqa: BLE001 - 指标失败不影响收尾
+                pass
+    except Exception as _lk:  # noqa: BLE001 - 泄漏检查失败不阻断收尾
+        log.warning(f"complete_task: leak scan failed task={task_id}: {_lk}")
     try:
         from src.kernel.otel import start_task_span
         _fin_span, _ = start_task_span(f"task {task_id} finish", {
@@ -9850,6 +10028,19 @@ def _set_task_late_result(task_id: str, task: dict, result_text: str, status: st
                 "UPDATE events SET status=?, structured_output=?, result=?, completed_at=? WHERE seq=?",
                 (status, result_text, result_text, _now_iso, _event_seq))
         _rt_db.commit()
+    # QA O-3：补挂/提升也是终态产出落库路径，必须过泄漏检查（与 complete 同口径）
+    try:
+        from src.kernel.auth_sdk.leak_guard import scan_task_output
+        _lk = scan_task_output(result_text, session_key=str(task_id),
+                               source="late self-report")
+        if _lk.get("hits"):
+            try:
+                from src.domains.runtime.engine.auth_metrics import record_token_leak
+                record_token_leak("revoked" if _lk.get("revoked") else "unverified")
+            except Exception:  # noqa: BLE001 - 指标失败不影响收尾
+                pass
+    except Exception as _lke:  # noqa: BLE001 - 检查失败不阻断收尾
+        log.warning(f"late self-report: leak scan failed task={task_id}: {_lke}")
     log.info(f"task {task_id} late self-report: {status} + structured attached (enrich)")
 
 
@@ -9878,6 +10069,14 @@ def overwrite_task_result(task_id: str, result_text: str, expected_result_text: 
                 (result_text or "", result_text or "", _event_seq))
         _rt_db.commit()
     if _ok:
+        # QA O-3/F3：终态产出落库后过泄漏扫描。必须放在提交并释放 db_lock 之后 ——
+        # 扫描内部会经 mgmt 原语提交同一连接，持锁期间调用会把尚未提交的 CAS 提前落库。
+        try:
+            from src.kernel.auth_sdk.leak_guard import scan_task_output
+            scan_task_output(result_text, session_key=str(task_id),
+                             source="result overwrite")
+        except Exception as _lko:  # noqa: BLE001 - 检查失败不阻断冲正
+            log.warning(f"overwrite_task_result: leak scan failed task={task_id}: {_lko}")
         log.info(f"task {task_id} self-report result overwritten via CAS (storage-only, no side effects)")
     else:
         log.info(f"task {task_id} self-report overwrite conflict (status or expected_result_text mismatch)")

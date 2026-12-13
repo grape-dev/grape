@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import time
 
@@ -435,17 +434,16 @@ def test_executor_does_not_split_without_prepare_env(monkeypatch, tmp_path):
 
 # ── 机制级验证：模拟 dsh 的 scrubbedParentEnv() 后仍可取值（验收第 1 条机制）──
 
-_DHS_SCRUB_RE = re.compile(r"KEY|PASSWORD|SECRET|TOKEN", re.IGNORECASE)
-
-
 def _dsh_scrubbed_parent_env(env: dict) -> dict:
-    """复刻 dsh 的 `scrubbedParentEnv()`：删名字命中正则 + 所有 `DSH_*` 的变量。
+    """复刻 dsh 的 `scrubbedParentEnv()`：删名字命中敏感模式的键 + 所有 `DSH_*`。
 
+    判据不在此处另写正则：统一消费 ``task_env_file.is_sensitive_name``（生产侧对
+    dsh scrub 正则的唯一镜像），避免「测试自己一份、线上另一份」两处漂移。
     刻意不做"平台侧放宽"——模拟的就是清洗方的行为，用来证明文件通道是唯一
     能让技能 bash 读到这些值的路径。
     """
     return {k: v for k, v in env.items()
-            if not _DHS_SCRUB_RE.search(k) and not k.upper().startswith("DSH_")}
+            if not tef.is_sensitive_name(k) and not k.upper().startswith("DSH_")}
 
 
 def test_scrubbed_parent_env_loses_token_without_file_channel():

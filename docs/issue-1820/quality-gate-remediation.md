@@ -34,6 +34,6 @@
 python3 scripts/check-arch.py
 pytest tests/arch tests/mgmt tests/runtime/test_issue_2118_org_pipeline_flow.py -q
 scripts/check-i18n-keys.py
-python3 .grape/skills/qa/production-architecture-guardian/scripts/magic_number_audit.py . --json
+python3 .grape/skills/org/production-architecture-guardian/scripts/magic_number_audit.py . --json
 node tests/js/test_org_pipeline_page.js
 ```

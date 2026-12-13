@@ -853,6 +853,38 @@ def record_llm_usage(provider: str, model: str, input_tokens: int, output_tokens
 
 CONTRACT_GUARD_FAILURES_METRIC = "grape_contract_guard_failures_total"
 
+# Issue #6562：env 可见性闸门拦截与令牌泄漏计数（不落令牌值，只计次数）。
+ENV_VISIBILITY_BLOCKS = Counter(
+    "grape_env_visibility_blocks_total",
+    "Task claims refused by the env-visibility gate (worker-measured contract mismatch).",
+    ["reason"],
+    registry=registry,
+)
+
+SESSION_TOKEN_LEAKS = Counter(
+    "grape_session_token_leaks_total",
+    "Session token plaintext detected in task output (outcome=revoked|unverified).",
+    ["outcome"],
+    registry=registry,
+)
+
+
+def record_env_visibility_block(reason: str = "fail"):
+    """env 可见性闸门拦截计数；reason 只取有限枚举，防高基数。"""
+    r = (reason or "fail").strip().lower()
+    if r not in ("fail", "contract_fail"):
+        r = "fail"
+    ENV_VISIBILITY_BLOCKS.labels(reason=r).inc()
+
+
+def record_session_token_leak(outcome: str = "revoked"):
+    """令牌泄漏检测计数；outcome 只区分是否已吊销。"""
+    o = (outcome or "revoked").strip().lower()
+    if o not in ("revoked", "unverified"):
+        o = "unverified"
+    SESSION_TOKEN_LEAKS.labels(outcome=o).inc()
+
+
 CONTRACT_GUARD_OUTCOMES = ("degraded", "rebuild_failed")
 
 CONTRACT_GUARD_FAILURES = Counter(
@@ -1057,6 +1089,32 @@ def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
     a = (agent_type or "").strip().lower()[:40] or "unknown"
     v = (var or "").strip().upper()[:48] or "UNKNOWN"
     RUNTIME_ENV_CONTRACT_MISSING.labels(backend=b, agent_type=a, var=v).inc()
+
+
+# ===== 认证就绪标记发布（Issue #6562）=====
+# 只记「发布结果」，不记凭据值：channel=file/env，reason=ok/no_token/file_not_returned/
+# file_unusable。低基数字典值，repo/issue 号不进标签。
+
+RUNTIME_AUTH_READY_METRIC = "grape_runtime_auth_ready_total"
+
+RUNTIME_AUTH_READY = Counter(
+    RUNTIME_AUTH_READY_METRIC,
+    "Runtime GRAPE_AUTH_READY publication outcomes, by backend / agent_type / "
+    "credential channel / reason. Increase with reason!=ok => tasks run without a "
+    "usable credential channel (Issue #6562).",
+    ["backend", "agent_type", "channel", "reason"],
+    registry=registry,
+)
+
+
+def record_runtime_auth_ready(backend: str = "", agent_type: str = "",
+                              channel: str = "", reason: str = "") -> None:
+    """记一次就绪标记发布（维度截断；未知归 unknown，不丢数、不打印凭据）。"""
+    b = (backend or "").strip().lower()[:40] or "unknown"
+    a = (agent_type or "").strip().lower()[:40] or "unknown"
+    c = (channel or "").strip().lower()[:16] or "unknown"
+    r = (reason or "").strip().lower()[:32] or "unknown"
+    RUNTIME_AUTH_READY.labels(backend=b, agent_type=a, channel=c, reason=r).inc()
 
 
 # ===== QA 交付环境装配失败（Issue #4423）=====

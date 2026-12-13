@@ -68,6 +68,15 @@ EVENT_TYPES = frozenset({
     # 运维类破坏性 DDL 留痕（QA C3，2026-11-21）：启动期删副本表 / 列宽 MODIFY
     "table_copy_cleanup",           # 别域副本表清理（detail: table/owner/rows/db/role/migration/phase）
     "session_token_key_widen",      # session_api_tokens.session_key 列宽对齐（同一 detail 形状）
+    # Issue #6562：会话令牌生命周期（issue/extend/revoke/leak/rotate）——明细只含
+    # session_key / sha 前缀 / actor / 说明，明文令牌写出前已脱敏。未登记的类型会被
+    # log_audit 直接 return（见上方 warning 分支），审计会静默为零，故必须在此枚举。
+    "session_token_issue",
+    "session_token_extend",
+    "session_token_revoke",
+    "session_token_leak",
+    "session_token_rotate",
+    "session_token_unknown",
     "issue_admin_confirmed",        # 仓库 admin 确认需求完成（Issue #393：人工终审留痕）
     "issue_reverted_to_pending_review",  # 需求属主撤销已完成需求回待审核（Issue #1408）
     "task_result_overwritten",        # 自报冲正 CAS 覆盖终态 result_text（Issue #3604 / PR !2663 QA C3：系统态写须留痕，detail 只放 task_id/旧值摘要）
