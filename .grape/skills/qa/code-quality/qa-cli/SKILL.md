@@ -43,21 +43,19 @@ tools:
    - ⚠️ 空段形态（`owner/`、`/repo`）**含 `/` 但派生结果为空**：由第 3 项 ③ 的非空门禁拦下（只告警就继续属缺陷）。
 3. **凭据必检 + `REPO_*` 允许为空 → 派生 → 派生结果非空门禁**：`$GRAPE_SESSION_TOKEN`、`$REPO_FULL_NAME` 必检；`$REPO_OWNER`/`$REPO_NAME` 服务端注入**可能为空或与仓库实际归属不符**（实测注入 `REPO_OWNER=<actor>`、`REPO_NAME` 为空），缺失或与 `$REPO_FULL_NAME` 不自洽时按派生值覆盖并 `export`（自洽值不覆盖），最后校验派生结果非空（全程不打印 token）：
    ```bash
-   # ① 凭据/派生源必检（三态：READY=1 / token 非空 / AUTH_FILE 可读且非空，任一成立即已认证；
-   #    dsh/aishell 等 scrub 引擎下 token 恒为空，只看 token 会误判未认证）
-   [ "${GRAPE_AUTH_READY:-}" = "1" ] || [ -n "${GRAPE_SESSION_TOKEN:-}" ] || { [ -n "${GRAPE_AUTH_FILE:-}" ] && [ -r "$GRAPE_AUTH_FILE" ] && [ -s "$GRAPE_AUTH_FILE" ]; } || { echo "前置检查未通过：GRAPE_AUTH_READY / GRAPE_SESSION_TOKEN / GRAPE_AUTH_FILE 均不可用" >&2; exit 1; }
+   # ① 凭据/派生源必检
+   [ -n "${GRAPE_SESSION_TOKEN:-}" ] || { echo "前置检查未通过：GRAPE_SESSION_TOKEN 缺失" >&2; exit 1; }
    [[ "${REPO_FULL_NAME:-}" == */* ]] || { echo "前置检查未通过：REPO_FULL_NAME 缺失或非 owner/repo（缺 \"/\"）" >&2; exit 1; }
    # ② REPO_* 缺失/不自洽 → 按 REPO_FULL_NAME 派生覆盖并告警
    { [ -n "${REPO_OWNER:-}" ] && [ "$REPO_OWNER" = "${REPO_FULL_NAME%/*}" ]; } || { echo "WARN: REPO_OWNER=${REPO_OWNER:-<空>} 与 REPO_FULL_NAME 不自洽 → 派生覆盖" >&2; export REPO_OWNER="${REPO_FULL_NAME%/*}"; }
    { [ -n "${REPO_NAME:-}" ] && [ "$REPO_NAME" = "${REPO_FULL_NAME#*/}" ]; } || { echo "WARN: REPO_NAME=${REPO_NAME:-<空>} 与 REPO_FULL_NAME 不自洽 → 派生覆盖" >&2; export REPO_NAME="${REPO_FULL_NAME#*/}"; }
    # ③ 派生结果非空门禁
    [ -n "$REPO_OWNER" ] && [ -n "$REPO_NAME" ] || { echo "前置检查未通过：REPO_OWNER/REPO_NAME 派生结果为空" >&2; exit 1; }
-   echo "token=${GRAPE_SESSION_TOKEN:+ok} auth_ready=${GRAPE_AUTH_READY:-0} auth_file=${GRAPE_AUTH_FILE:+set} owner=$REPO_OWNER repo=$REPO_NAME full=$REPO_FULL_NAME pr=${PR_NUMBER:-<空>} issue=${ISSUE_NUMBER:-<空>} scene=${GRAPE_SCENE_ID:+set}"
+   echo "token=${GRAPE_SESSION_TOKEN:+ok} owner=$REPO_OWNER repo=$REPO_NAME full=$REPO_FULL_NAME pr=${PR_NUMBER:-<空>} issue=${ISSUE_NUMBER:-<空>} scene=${GRAPE_SCENE_ID:+set}"
    ```
    ```powershell
    # PowerShell 等价片段（Windows 运行时）：派生覆盖 + 结果非空门禁
-   $authOk = ($env:GRAPE_AUTH_READY -eq '1') -or [bool]$env:GRAPE_SESSION_TOKEN -or ($env:GRAPE_AUTH_FILE -and (Test-Path -LiteralPath $env:GRAPE_AUTH_FILE) -and (Get-Item -LiteralPath $env:GRAPE_AUTH_FILE).Length -gt 0)
-   if (-not $authOk) { Write-Error "前置检查未通过：GRAPE_AUTH_READY / GRAPE_SESSION_TOKEN / GRAPE_AUTH_FILE 均不可用"; exit 1 }
+   if (-not $env:GRAPE_SESSION_TOKEN) { Write-Error "前置检查未通过：GRAPE_SESSION_TOKEN 缺失"; exit 1 }
    if ($env:REPO_FULL_NAME -notmatch '/') { Write-Error "前置检查未通过：REPO_FULL_NAME 缺失或非 owner/repo（缺 '/'）"; exit 1 }
    $p = $env:REPO_FULL_NAME -split '/', 2
    if (-not $env:REPO_OWNER -or $env:REPO_OWNER -ne $p[0]) { Write-Warning "REPO_OWNER 派生覆盖 → $($p[0])"; $env:REPO_OWNER = $p[0] }
@@ -128,7 +126,7 @@ PR body / commit message 里的 `fixes #N`、`tests pass`、`small fix` 都是 c
 ### 证据优先
 所有发现必须绑定证据，区分**已观察（observed）** 与 **未观察（unobserved）**：
 - 未观察行为**显式标注**，不得用推断补齐、不得虚构证据。
-- **没有证据就不评分**。证据不足的维度标注 `unobserved` 并说明原因；工作区无目标仓库 worktree（只剩注入目录 / 会话 git 只读）时先按 `references/worktree-absent-fallback.md` 物化 PR head 后复跑门禁，复跑不了即标 `unobserved`，不得判通过或跳过。
+- **没有证据就不评分**。证据不足的维度标注 `unobserved` 并说明原因；工作区无目标仓库 worktree（只剩注入目录 / 会话 git 只读）时先按 `references/worktree-absent-fallback.md` 物化 PR head 做静态取证；仓库门禁不由本技能复跑（全量套件跑不完命令窗口，超时会被当成失败），门禁结论只取 CI 检查，取不到即标 `unobserved(ci-unavailable)`，不得判通过或跳过。
 
 ### Consult freely, decide carefully
 可以自主拉取上下文做评估/review，但 merge/close/roadmap 等硬决策需人工确认。

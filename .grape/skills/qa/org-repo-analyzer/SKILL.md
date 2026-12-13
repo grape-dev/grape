@@ -38,23 +38,15 @@ tools:
 环境变量：
 
 - `GRAPE_SERVER_URL`：平台业务 API 基址
-- 凭据三态：`GRAPE_AUTH_READY=1` / `GRAPE_SESSION_TOKEN` / `GRAPE_AUTH_FILE`（0600 文件，scrub 引擎只有它）——**禁止打印/写盘**
-
-  取值助手（token 不进 argv/进程列表，走 `curl -K -` 配置流）：
-
-  ```bash
-  _auth() { if [ -r "${GRAPE_AUTH_FILE:-}" ]; then tr -d '\r\n' < "$GRAPE_AUTH_FILE"; else printf %s "${GRAPE_SESSION_TOKEN:-}"; fi; }
-  _hdr() { printf '%s: %s %s' "Authorization" "Bearer" "$(_auth)"; }
-  _get() { { printf 'silent\nshow-error\nheader = "%s"\nurl = "%s"\n' "$(_hdr)" "$1"; } | curl -K -; }
-  _post() { _b="$(mktemp "${TMPDIR:-/tmp}/grape-post.XXXXXX")" || return 1; printf '%s' "$2" > "$_b"; { printf 'silent\nshow-error\nheader = "%s"\nheader = "Content-Type: application/json"\nurl = "%s"\n' "$(_hdr)" "$1"; } | curl -K - --data-binary "@$_b"; _rc=$?; rm -f "$_b"; return $_rc; }
-  ```
+- `GRAPE_SESSION_TOKEN`：当前任务会话 token（禁止打印/写盘）
 
 ## 执行流程
 
 1. **取目标仓库**
 
    ```bash
-   _get "$GRAPE_SERVER_URL/api/orgs/<org_id>/repo-analysis/targets?mode=<mode>&repo_key=<repo_key>"
+   curl -s -H "Authorization: Bearer $GRAPE_SESSION_TOKEN" \
+     "$GRAPE_SERVER_URL/api/orgs/<org_id>/repo-analysis/targets?mode=<mode>&repo_key=<repo_key>"
    ```
 
    - `mode=single` 只返回指定仓库；
@@ -64,7 +56,8 @@ tools:
 2. **逐仓取上下文**
 
    ```bash
-   _get "$GRAPE_SERVER_URL/api/orgs/<org_id>/repo-analysis/context/<repo_key>"
+   curl -s -H "Authorization: Bearer $GRAPE_SESSION_TOKEN" \
+     "$GRAPE_SERVER_URL/api/orgs/<org_id>/repo-analysis/context/<repo_key>"
    ```
 
    上下文包含：`description`、`readme`、`repo_map_doc`、`capabilities`、`graph`、
@@ -156,8 +149,10 @@ tools:
 4. **回传结果**
 
    ```bash
-   _post "$GRAPE_SERVER_URL/api/orgs/<org_id>/repo-map/<repo_key>/ai-result" \
-     '{"result": { ...上一步 JSON... }, "source_commit": "<source_commit>"}' 
+   curl -s -X POST -H "Authorization: Bearer $GRAPE_SESSION_TOKEN" \
+     -H "Content-Type: application/json" \
+     "$GRAPE_SERVER_URL/api/orgs/<org_id>/repo-map/<repo_key>/ai-result" \
+     -d '{"result": { ...上一步 JSON... }, "source_commit": "<source_commit>"}'
    ```
 
    - 同一仓库重复分析会覆盖旧结果（后端负责）；
