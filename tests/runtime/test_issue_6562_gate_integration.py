@@ -23,7 +23,8 @@ def _register(cid: int, name: str, *, verdict: str, at: float | None = None) -> 
           "channel_ok": verdict == "ok", "ready": verdict == "ok"}
     if at is not None:
         ev["at"] = at
-    body = RuntimeRegBody(device_name="dev-6562", runtimes=[{
+    # 每调用一台独立设备名：全量跑时若共用 device_name，注册会顶掉别的用例的 runtime 行
+    body = RuntimeRegBody(device_name=f"dev-6562-{uuid.uuid4().hex[:6]}", runtimes=[{
         "name": name, "version": "w-test", "healthy": True, "installed": True,
         "env_visibility": ev,
     }])
@@ -35,6 +36,16 @@ def _env_cols(rid: int):
         return db.cursor().execute(
             "SELECT env_probe_verdict, env_probed_at, env_visibility "
             "FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
+
+
+def _rid_for(name: str) -> int:
+    """注册会按设备重建 runtime 行，行 id 可能变；以 runtime name 定位当前行。"""
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT id FROM agent_runtimes WHERE name=? ORDER BY id DESC LIMIT 1",
+            (name,)).fetchone()
+    assert row, f"runtime {name} not registered"
+    return int(row[0])
 
 
 @pytest.fixture()
@@ -52,6 +63,7 @@ def rt(monkeypatch):
 def test_register_fail_blocks_broadcast_claim_but_not_bound(rt):
     cid, rid, name = rt
     _register(cid, name, verdict="fail", at=time.time())
+    rid = _rid_for(name)
 
     verdict, probed_at, ev_json = _env_cols(rid)
     assert verdict == "fail"
@@ -66,20 +78,20 @@ def test_register_fail_blocks_broadcast_claim_but_not_bound(rt):
 def test_register_ok_clears_block(rt):
     cid, rid, name = rt
     _register(cid, name, verdict="fail", at=time.time())
-    assert svc._env_visibility_allows(rid) is False
+    assert svc._env_visibility_allows(_rid_for(name)) is False
     _register(cid, name, verdict="ok", at=time.time())
-    assert svc._env_visibility_allows(rid) is True
+    assert svc._env_visibility_allows(_rid_for(name)) is True
 
 
 def test_stale_probe_does_not_keep_blocking(rt):
     """超过 24h 的 fail 结论必须放行——否则被隔离的机器永远等不到恢复。"""
     cid, rid, name = rt
     _register(cid, name, verdict="fail", at=time.time() - 48 * 3600)
-    assert svc._env_visibility_allows(rid) is True
+    assert svc._env_visibility_allows(_rid_for(name)) is True
 
 
 def test_missing_at_falls_back_to_now_and_blocks(rt):
     cid, rid, name = rt
     _register(cid, name, verdict="fail", at=None)
     # 没有探针时间 → 服务端按当前时间记账，仍应拦（不能因为缺字段就放行）
-    assert svc._env_visibility_allows(rid) is False
+    assert svc._env_visibility_allows(_rid_for(name)) is False
