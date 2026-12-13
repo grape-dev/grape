@@ -3517,6 +3517,40 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
         pass
 
 
+def resolve_event_type_for_seq(seq, *, context: str = "") -> tuple[str, bool]:
+    """按事件序号回查 events.event_type，返回 ``(value, hit)``（Issue #5030 统一入口）。
+
+    存量任务行 `event_type` 为空（直派落库硬编码空串的历史缺陷）时，入队
+    （``service.enqueue_task``）、claim 下发（``service._backfill_claim_event_type``）
+    与远端 worker（``agent._backfill_task_event_type``）都按 ``event_seq`` 回查权威
+    事件类型，保证 ``DEVOPS_EVENT_TYPE`` 契约有来源。返回 ``hit=False`` 覆盖序号缺失、
+    解析失败、无 events 行或查询异常——补偿逻辑不得把契约缺失升级为任务失败；
+    查询异常只记日志，``context`` 由调用方拼装定位信息。
+    """
+    try:
+        _seq = int(seq or 0)
+    except (TypeError, ValueError):
+        return "", False
+    if not _seq:
+        return "", False
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT event_type FROM events WHERE seq=?", (_seq,))
+            row = c.fetchone()
+    except Exception as e:  # noqa: BLE001 - 兜底查询失败不阻断调用方
+        log.warning(f"{context or 'event_type_for_seq'}: lookup failed seq={_seq}: {e}")
+        return "", False
+    value = str(row[0] or "") if row else ""
+    return value, bool(value)
+
+
+def event_type_for_seq(seq) -> str:
+    """按事件序号回查 events.event_type（写侧落库兼容包装，见
+    ``resolve_event_type_for_seq``）。"""
+    return resolve_event_type_for_seq(seq)[0]
+
+
 def get_events(repo_key: str, agent_type: str = "", issue_id: str = "",
                status: str = "", limit: int = 50, offset: int = 0,
                include_payload: bool = False, event_types=(),

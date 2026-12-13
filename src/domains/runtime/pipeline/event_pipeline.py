@@ -1436,17 +1436,27 @@ def resolve_scene_node_skill_id(repo_key: str, agent_type: str,
     return 0
 
 
+_TASK_INSERT_NULLABLE_DEFAULTS = {
+    # 口径随各补列迁移的 DDL（attachments_json_column.py: TEXT DEFAULT '[]'）；
+    # 仅登记表侧可空且有空默认的列，未登记列缺值仍抛错。
+    "attachments": "[]",
+}
+
+
 def _task_insert_row(_cols, **kw):
     """按 agent_tasks 列清单顺序组装 INSERT 值。
 
-    以列清单为唯一来源，缺列即抛错——防止列/值数目漂移
+    以列清单为唯一来源，缺列先取 _TASK_INSERT_NULLABLE_DEFAULTS 登记的默认值，
+    仍缺即抛错——防止列/值数目漂移
     （历史事故：_TASK_COLUMNS_LIST 扩到 39 列后，两处字面量仍 37/36 值导致 INSERT 失败，
     事件卡 running 被 sweeper 置 failed，见 docs/new-version3/agent-tasks-direct-create-binding-fix-design.md）。
     """
-    missing = [c for c in _cols if c not in kw]
+    missing = [c for c in _cols
+               if c not in kw and c not in _TASK_INSERT_NULLABLE_DEFAULTS]
     if missing:
         raise ValueError(f"agent_tasks INSERT 缺少列值: {missing}")
-    return tuple(kw[c] for c in _cols)
+    return tuple(kw[c] if c in kw else _TASK_INSERT_NULLABLE_DEFAULTS[c]
+                 for c in _cols)
 
 
 def _dispatch_ident(evt, repo_key: str) -> "tuple[str, str, str]":
@@ -1559,6 +1569,29 @@ def _normalize_task_event_seq_for_write(repo_key, seq, evt, runtime_id,
     except Exception as e:  # noqa: BLE001 - 校验异常不阻断建任务
         log.warning(f"task write: event_seq domain check failed repo={repo_key}: {e}")
         return seq, None, ""
+
+def _select_online_engine_for_org(rows, repo_org_id, is_personal_org):
+    """Issue #6073 F3：从按引擎优先级排好序的在线行里按 org 隔离选第一条。
+
+    org_id 列 D105 后为 TEXT（未归属哨兵族 ''/'0'/None/整数 0，非个人组织存
+    uuid 字符串）。SQL 侧 `org_id=0` 字面量在 SQLite 是 TEXT 比较（'' ≠ 0）、
+    MySQL 却把 '' 转 0——经 runtime_register 落库 '' 的引擎在 SQLite 侧恒选不中，
+    自动选机退化为「无可用引擎」失败任务。这里统一走 settings._org_key 口径：
+    - 非个人组织：严格匹配本组织（不含未归属全局引擎）；
+    - 个人组织/无组织：允许未归属哨兵族与本组织引擎（兼容全局）。
+    rows 元素为 (id, name, org_id) 三元组，保持传入顺序即优先级。
+    """
+    from src.kernel.org_scope import normalize_org_id as _org_key  # kernel 叶子单源（替代 mgmt 路由层薄包装，QA A8）
+    self_key = _org_key(repo_org_id)
+    strict = bool(repo_org_id) and not is_personal_org
+    for row in rows or []:
+        row_key = _org_key(row[2] if len(row) > 2 else None)
+        if strict:
+            if row_key == self_key:
+                return row
+        elif row_key in ("", self_key):
+            return row
+    return None
 
 
 def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
@@ -1694,6 +1727,13 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             log.debug(f"create_direct_task: 计数 write_refused 失败 task={task_id}: {_cnt_e}")
         log.error(f"create_direct_task: env_extra 加密失败，回退空串 task={task_id}: {_enc_e}")
     try:
+        # Issue #5030：直派落库写入真实 event_type（原先硬编码空串 → task.event_type 恒空
+        # → worker 注入 DEVOPS_EVENT_TYPE="" → #2395 契约校验判「缺失」24h 86 条 WARNING）。
+        # evt 取键口径统一 type / event_type 两路；两者皆空时按 seq 回查 events，不得退化空串。
+        _direct_event_type = str(evt.get("type") or evt.get("event_type") or "").strip()
+        if not _direct_event_type and seq:
+            from src.domains.runtime.event_store import event_type_for_seq
+            _direct_event_type = event_type_for_seq(seq)
         row = _task_insert_row(_TASK_COLUMNS_LIST,
             id=task_id, agent_session_id=agent_session_id, runtime_id=engine_id,
             event_seq=_event_seq, issue_id=issue_id, repo_key=repo_key or "",
@@ -1701,8 +1741,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             event_seq_unmapped=0,
             agent_type=agent_type or "", skill=skill_name or "", skill_id=skill_id or 0,
             skill_allow_user=0,
-            prompt="", cwd="", runtime_session_id="",
-            event_type=(evt.get("type", "") or evt.get("event_type", "") or ""),
+            prompt="", cwd="", runtime_session_id="", event_type=_direct_event_type,
             user_id=(_dispatch_uid or 0),  # Issue #21 第 2 步：on 模式写派发人 id，其它模式仍 0
             account=(_dispatch_acct if _dispatch_uid else ""),
             repo_gitcode_token="",  # D101: 行值退役恒空，claim 现取,
@@ -1730,7 +1769,8 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
                 f"INSERT INTO agent_tasks ({','.join(_TASK_COLUMNS_LIST)}) VALUES "
                 f"({','.join(['?'] * len(_TASK_COLUMNS_LIST))})", row)
             _rt_db.commit()
-        log.info(f"Direct task created: {task_id} seq={seq} engine={engine_id}({inst_name}) skill={skill_name}")
+        log.info(f"Direct task created: {task_id} seq={seq} engine={engine_id}({inst_name}) "
+                 f"skill={skill_name} event_type={_direct_event_type or '-'}")
         if seq and not skip_event_config:
             try:
                 from src.api.event_store import record_dispatch_receipt
@@ -1978,6 +2018,12 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
         log.error(f"create_failed_task: env_extra 加密失败，回退空串（快照 env 丢失，"
                   f"重派将重建 env） task={task_id}: {_enc_e}")
     try:
+        # Issue #5030：失败快照/重派复用同样不得落空 event_type。取键统一 type/event_type
+        # （events 表重建的 evt 只有 event_type 键），两者皆空时按 seq 回查 events。
+        _failed_event_type = str(evt.get("type") or evt.get("event_type") or "").strip()
+        if not _failed_event_type and seq:
+            from src.domains.runtime.event_store import event_type_for_seq
+            _failed_event_type = event_type_for_seq(seq)
         row = _task_insert_row(_TASK_COLUMNS_LIST,
             id=task_id, agent_session_id=agent_session_id, runtime_id=runtime_id,
             event_seq=_event_seq, issue_id=issue_id, repo_key=repo_key or "",
@@ -1986,7 +2032,7 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             agent_type=agent_type or "", skill=skill_name or "", skill_id=skill_id or 0,
             skill_allow_user=0,
             prompt=prompt, cwd=cwd, runtime_session_id="",
-            event_type=evt.get("type", "") or "",
+            event_type=_failed_event_type,
             account=_resolved_account, user_id=0,
             repo_gitcode_token="",  # D101: 行值退役恒空，claim 现取
             env_extra=_env_sealed, skill_files="{}", server_url="", sandbox_server_url="", issue_session_id="",
@@ -2164,8 +2210,12 @@ def _is_pr_payload(payload: dict) -> bool:
     return False
 
 
-def resolve_issue_card_id(repo_key: str, issue_number) -> str:
-    """需求卡片 id（issue 表主键）：awaiting-input 等 --issue_id 用（≠ Issue number）。查无返回空串。"""
+def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False) -> str:
+    """需求卡片 id（issue 表主键）：awaiting-input 等 --issue_id 用（≠ Issue number）。查无返回空串。
+
+    Issue #5030：``strict=True`` 时查询失败向上抛出，供运行时契约区分「确无卡片」
+    与「查询故障」；默认 ``False`` 保持既有吞异常返回空串语义。
+    """
     try:
         from src.kernel.session_manager import db as _db, db_lock as _dl
         _n = str(issue_number or "").lstrip("#")
@@ -2179,6 +2229,8 @@ def resolve_issue_card_id(repo_key: str, issue_number) -> str:
                 (repo_key, _native_issue_number(_n))).fetchone()
         return str(_r[0]) if _r else ""
     except Exception:
+        if strict:
+            raise
         return ""
 
 
@@ -6456,13 +6508,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _mr = (_mr_org,) if _mr_org else None
                     _mr_org_id = (_mr[0] if _mr and _mr[0] else 0)
                     _is_personal = is_org_personal(_mr_org_id) if _mr_org_id else True
-                    if _mr_org_id and not _is_personal:
-                        # 非个人组织：只选 org_id 匹配的引擎（不含 global org_id=0）
-                        _c.execute(f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} AND org_id=? ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
-                    else:
-                        # 个人组织/无组织：选 org_id=0 的本机引擎（兼容全局）
-                        _c.execute(f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} AND (org_id=0 OR org_id=?) ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
-                    _row = _c.fetchone()
+                    # Issue #6073 F3：org 隔离比较不再写 SQL 字面量 org_id=0/org_id=?，
+                    # 改 Python 侧 _org_key 同源归一（SQLite TEXT '' vs MySQL ''→0 分叉）。
+                    _c.execute(f"SELECT id, name, org_id FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END")
+                    _row = _select_online_engine_for_org(_c.fetchall(), _mr_org_id, _is_personal)
                 log.info(f"Pipeline: engine query done, row={_row}, seq={seq}")
                 if _row:
                     engine_id = _row[0]
@@ -8542,7 +8591,10 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
 
     try:
         _pool_tag = agent_type if is_plugin_mode() else ""
-        _task_event_type = evt.get("type", "")
+        # Issue #5030：取键口径统一 type / event_type——从 events 表重建的 evt 只有
+        # event_type 键，单读 type 会把直派/重派事件类型落成空串（enqueue_task 内部
+        # 另有按 event_seq 兜底，两者互补）。
+        _task_event_type = str(evt.get("type") or evt.get("event_type") or "")
         if takeover_placeholder:
             # Issue #4360：接管占位 task——绑定本机引擎的 queued 占位。
             # 占位创建本身就是「显式 allow_queue 请求」的落点（调用方已校验），

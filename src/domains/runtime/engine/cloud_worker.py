@@ -692,7 +692,15 @@ def _remember_engine_model(engine_type: str, model: str) -> None:
 
 
 def _template_model(engine_type: str) -> str:
-    return _engine_model_snapshot.get((engine_type or "").strip().lower(), "")
+    """该引擎类型当前已知的真实模型（未知返回空串——注册侧不写，不编造）。
+
+    只认任务 env 快照（服务端按引擎 LLM 凭据解析的 `_LLM_MODEL`）——
+    worker 进程所在主机（本地注册）与云沙箱实例共用这份快照；云沙箱内
+    引擎的配置不在 worker 主机上，**绝不读主机 ~/.dsh、~/.atomcode 冒充
+    沙箱引擎模型**。没有真实来源就不写。
+    """
+    _et = (engine_type or "").strip().lower()
+    return _engine_model_snapshot.get(_et, "")
 
 
 def _ri_template_name(task: dict) -> str:
@@ -738,11 +746,14 @@ class _CloudUsageReporter:
 
     def payload(self, rec: dict) -> dict:
         from src.domains.runtime.engine.agent import _usage_payload
+        from src.domains.runtime.engine.usage_collect import model_unknown
         payload = _usage_payload(rec, self.engine)
         # 引擎（如 hermes 的部分版本）没在 usage 记录里带 model 时，用服务端为本次任务
         # 解析下发的真实模型快照（_LLM_MODEL）补齐 —— 该值就是沙箱内引擎实际配置的模型，
         # 属于真实来源，不是编造；usage 记录自带 model 时以记录为准（用量优先）。
-        if not payload.get("model") and self.task_model:
+        # _usage_payload 已把取不到的 model 归一哨兵（Issue #6456），快照可补
+        # 真名时优先真名，两者皆缺时保持哨兵。
+        if (not payload.get("model") or payload.get("model") == model_unknown()) and self.task_model:
             payload["model"] = self.task_model
         return payload
 

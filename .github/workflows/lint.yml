@@ -876,6 +876,16 @@ jobs:
         run: |
           python -m pytest -q tests/api/test_issue_4992_labels_write_403_reasons.py \
                             tests/api/test_issue_4351_comment_credential_receipt.py
+      - name: "Task event_type backfill + env contract grading regression (issue #5030)"
+        # PR #2751 增量复审 🔴 告警 F1（REQ-D15）：本单新增/改写的三个测试文件此前只在
+        # 本地跑过——`make lint` 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，
+        # 于是「写侧权威值 / 读侧兜底 / claim 与 claim_by_tag 下发回填 / 契约告警分级」
+        # 这几族不变量被改坏都不会变红（与 #4203/#4295/#3878 同一复审判据）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5030_event_type_backfill.py \
+                            tests/runtime/test_issue_3905_env_contract_completion.py \
+                            tests/runtime/test_issue_2395_runtime_env_contract.py
 
 
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
@@ -1413,3 +1423,43 @@ jobs:
         # 探测明细区分 301/403/404 与 connect_error：未登记则注入守护退化在 CI 不红。
         run: |
           python -m pytest -q tests/kernel/test_issue_6700_business_api_guard_semantics.py
+      - name: "Runtime register org_id type mismatch regression (issue #6073)"
+        # PR #3045 QA 复审 Required F1：本单新增回归
+        # tests/runtime/test_issue_6073_org_id_type_mismatch.py 此前只在本地跑过，
+        # lint.yml 为逐文件白名单、无全量 pytest 兜底，合入后 org_id TEXT '0' 与
+        # 凭据归一值同值不误报 scope_synced、真实漂移仍回写这两条不变量被改坏不会变红。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6073_org_id_type_mismatch.py
+
+      - name: "Hermes ACP probe session reuse + probe interval single-source (issue #6187, PR #3140)"
+        # PR #3140（QA 复审 F1 / REQ-D15）：A+B+D 的探针会话复用、降级链、固定 cwd
+        # 不被删、状态文件并发写、以及探活间隔三面同源（worker 周期 / server 新鲜窗口 /
+        # insight 循环）此前只在本地跑。lint.yml 是逐套件显式清单，未登记即 CI 零命中：
+        # resume 回落、固定目录误删、env 非法值解析分叉任一回归都会静默。本步骤同时钉住
+        # #700 healthy 抖动的新鲜窗口断言（缺省窗口 1200→3600s）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6187_probe_session_reuse.py \
+                            tests/runtime/test_issue_700_healthy_oscillation.py
+      - name: "Usage model name unknown-sentinel regression (issue #6456)"
+        # 本 workflow 是逐文件清单式 pytest、无目录兜底，未登记即 CI 零命中：
+        # 登记 #6456 的回归套件，把写侧缺模型名归一 MODEL_UNKNOWN 哨兵、turn 幂等
+        # 键、总览/Top N 归一、aishell/atomcode 账本解析、opencode modelID 回落、
+        # atomcode_session 分派、配置回落层可达、atomcode 3.10 无 tomllib 兜底
+        # 与 hwcloud host 日志基线纪律全部纳入 CI 守护。
+        # test_obs_llm_usage 只跑本单新增的 -k 子集（全套件含 hermes 台账 8 例
+        # 存量基线红，与本单无关）；其余文件全量跑——-k 仅选子集时未选中用例
+        # CI 零覆盖，全量实测全绿的文件不保留 -k 过滤。
+        # probe_deep 失败原因按流各取尾部（stdout 较长时不得裁掉 stderr 根因）
+        # 的守卫在 tests/runtime/test_probe_dispatch.py；该文件同样逐文件登记，
+        # 漏登记则这些守卫只在开发者本机可跑，变红无人得知。
+        run: |
+          python -m pytest -q tests/insight/test_obs_llm_usage.py \
+                            -k "sentinel_single_source or empty_model or missing_model or distinct_turns or hwcloud_adapter_missing or opencode_model_id_falls_back"
+          python -m pytest -q tests/insight/test_obs_overview_api.py
+          python -m pytest -q tests/runtime/test_engine_model_issue865.py
+          python -m pytest -q tests/runtime/test_issue_6456_usage_sentinel.py
+          python -m pytest -q tests/runtime/test_issue_1255_engine_model.py
+          python -m pytest -q tests/runtime/test_usage_dispatch.py
+          python -m pytest -q tests/runtime/test_usage_collect_acp_feed.py
+          python -m pytest -q tests/runtime/test_probe_dispatch.py

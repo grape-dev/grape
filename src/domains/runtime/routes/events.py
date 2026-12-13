@@ -1064,6 +1064,32 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["engine_model"] = _ms.get("model", "")
     result["engine_model_source"] = _ms.get("source", "unknown")
     result["engine_models"] = _ms.get("models", [])
+    # Issue #6456：区分「还没收尾采集」与「真的没有模型名」。前者不是未知，
+    # 渲染成「模型未知」会把采集时延误报成缺陷（示例：hwcloud 任务 running 时）。
+    _engine_name = ""
+    _rid_raw = task_info.get("runtime_id") or 0
+    try:
+        _rid = int(str(_rid_raw))
+    except (TypeError, ValueError):
+        _rid = 0
+    try:
+        with db_lock:
+            c5 = db.cursor()
+            c5.execute("SELECT name FROM agent_runtimes WHERE id=?", (_rid,))
+            r5 = c5.fetchone()
+            _engine_name = (r5[0] if r5 else "") or ""
+    except Exception as e:
+        # 引擎名查询失败回落空值（engine_model_state 按 unknown 呈现），但须留痕可定位
+        log.warning(f"event detail: runtime name query failed id={_rid}: {e}")
+    _models = _ms.get("models") or []
+    from src.domains.runtime.engine.model_state import engine_model_state as _engine_model_state
+    result["engine_model_state"] = _engine_model_state(
+        str(task_info.get("task_status") or ""),
+        str(task_info.get("task_id") or ""),
+        _models if isinstance(_models, list) else [],
+        _engine_name,
+        bool(_ms.get("usage_present")),
+    )
 
     try:
         _ss_evt = {
