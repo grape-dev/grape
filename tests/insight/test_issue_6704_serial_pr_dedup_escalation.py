@@ -255,3 +255,76 @@ def test_manual_release_excludes_pr_and_resolves_events(monkeypatch):
         n2 = db.cursor().execute("SELECT COUNT(*) FROM grape_t_serial_pr_releases"
                                  " WHERE repo_key=? AND pr_number=206", (RK,)).fetchone()[0]
     assert int(n2) == 1
+
+
+def test_manual_release_rejects_unblocked_pr(monkeypatch):
+    """放行只接受当前被阻塞的 PR：未阻塞的 PR 拒绝且不落审计行（防审计表被污染）。"""
+    monkeypatch.delenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", raising=False)
+    res = rt.serial_pr_manual_release(RK, 299, released_by="tester")
+    assert res["ok"] is False
+    assert res["reason"] == "pr_not_blocked"
+    with db_lock:
+        n = db.cursor().execute("SELECT COUNT(*) FROM grape_t_serial_pr_releases"
+                                " WHERE repo_key=? AND pr_number=299", (RK,)).fetchone()[0]
+    assert int(n) == 0
+
+
+def test_release_ttl_expiry_reblocks_and_reinserts(monkeypatch):
+    """TTL 过期回归：过期后重新计阻塞、重新插行；幂等仅对 TTL 内的放行生效。"""
+    monkeypatch.delenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", raising=False)
+    _insert_opened(207, _iso(time.time() - 30 * 3600), issue_id="#907")
+    res = rt.serial_pr_manual_release(RK, 207)
+    assert res["ok"] is True and res["blocked_after"] == 0
+    assert al._repo_metrics()[RK]["serial_pr_blocked"] == 0.0
+
+    # 放行行 created_at 回拨到 TTL（默认 30 天）之外 → PR 重新计阻塞
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE grape_t_serial_pr_releases SET created_at=?"
+                  " WHERE repo_key=? AND pr_number=207",
+                  (_iso(time.time() - 31 * 86400), RK))
+        db.commit()
+    assert al._repo_metrics()[RK]["serial_pr_blocked"] == 1.0
+
+    # 重新放行：插入新审计行（幂等只对 TTL 内生效）
+    res2 = rt.serial_pr_manual_release(RK, 207)
+    assert res2["ok"] is True and res2["already_released"] is False
+    with db_lock:
+        n = db.cursor().execute("SELECT COUNT(*) FROM grape_t_serial_pr_releases"
+                                " WHERE repo_key=? AND pr_number=207", (RK,)).fetchone()[0]
+    assert int(n) == 2
+
+
+def test_release_route_status_mapping(monkeypatch):
+    """路由状态码：未阻塞 → 404；非法参数 → 400；写库失败 → 5xx（非 404）。"""
+    from fastapi.testclient import TestClient
+    from src.api.deps import require_org_member
+    from src.api.main import app
+
+    uid = 6704
+    owner, _, name = RK.split(":", 1)[1].partition("/")
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM user_repos WHERE user_id=?", (uid,))
+        c.execute("INSERT INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join)"
+                  " VALUES (?,?,?,?,1,1)", (uid, RK, owner, name))
+        db.commit()
+    user = {"id": uid, "username": "u6704", "org_id": 0, "org_role": "owner"}
+    app.dependency_overrides[require_org_member] = lambda: user
+    try:
+        with TestClient(app) as cli:
+            url = "/api/obs/alerts/serial-pr/release"
+            r = cli.post(url, json={"repo": "org/alert6704", "pr_number": 299})
+            assert r.status_code == 404, r.text
+            r = cli.post(url, json={"repo": "org/alert6704", "pr_number": 0})
+            assert r.status_code == 400, r.text
+            monkeypatch.setattr(rt, "serial_pr_manual_release",
+                                lambda *a, **k: {"ok": False, "reason": "write_failed"})
+            r = cli.post(url, json={"repo": "org/alert6704", "pr_number": 1})
+            assert r.status_code == 500, r.text
+    finally:
+        app.dependency_overrides.pop(require_org_member, None)
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM user_repos WHERE user_id=?", (uid,))
+            db.commit()
