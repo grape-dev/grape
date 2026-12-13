@@ -47,8 +47,9 @@ class TestResolveBusinessServerUrl:
              patch("src.domains.mgmt.user.db.get_business_api_url",
                    return_value="https://api.grape.example.com"), \
              patch("src.domains.mgmt.user.db.get_server_base_url",
-                   return_value="https://api.grape.example.com"), \
-             patch.object(prompt_builder, "_runtime_is_local", return_value=False):
+                    return_value="https://api.grape.example.com"), \
+             patch.object(prompt_builder, "_runtime_is_local", return_value=False), \
+             patch.object(prompt_builder, "_probe_business_api", return_value=True):
             assert prompt_builder._resolve_business_server_url(7) == "https://api.grape.example.com"
 
     def test_local_runtime_uses_localhost(self):
@@ -68,7 +69,8 @@ class TestResolveBusinessServerUrl:
         with patch("src.domains.mgmt.user.db.get_business_api_url_explicit",
                    return_value="https://api.grape.example.com"), \
              patch.object(prompt_builder, "_runtime_is_local", return_value=True), \
-             patch.object(prompt_builder, "_local_port", return_value="3456"):
+             patch.object(prompt_builder, "_local_port", return_value="3456"), \
+             patch.object(prompt_builder, "_probe_business_api", return_value=True):
             assert prompt_builder._resolve_business_server_url(3) == "https://api.grape.example.com"
 
     def test_runtime_lookup_error_keeps_localhost_fallback(self):
@@ -111,7 +113,8 @@ class TestResolveBusinessServerUrl:
         with patch("src.kernel.config.read_server_config", return_value={}), \
              patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
              patch("src.domains.mgmt.user.db.get_server_base_url", return_value="https://grape.example.com"), \
-             patch.object(prompt_builder, "_runtime_is_local", return_value=False):
+             patch.object(prompt_builder, "_runtime_is_local", return_value=False), \
+             patch.object(prompt_builder, "_probe_business_api", return_value=True):
             assert prompt_builder._resolve_business_server_url(9) == "https://grape.example.com"
             assert prompt_builder._resolve_server_url(9) == "https://grape.example.com"
 

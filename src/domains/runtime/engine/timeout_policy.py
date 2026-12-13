@@ -61,6 +61,46 @@ DEFAULT_TOTAL_BUDGET_CAP_MULTIPLIER = 4.0
 #: Issue #5471：进度轮询间隔上限（秒）——分段等待期间检查 progress_snapshot/心跳的粒度。
 DEFAULT_PROGRESS_POLL_INTERVAL_SECONDS = 30.0
 
+# ── Issue #6705：终态根因枚举 ──────────────────────────────────────────────
+#: 收口诊断与事件 failure_info 共用一份口径，供事件视图区分「超时」「心跳存活但无
+#: 有效进展」「引擎死亡」「worker 死亡」。与 #6696 的 termination_source 衔接：
+#: 本单先覆盖调度侧可判定的两类，另外两类由显式证据写入，读侧按值原样透传。
+ROOT_CAUSE_TIMEOUT = "timeout"
+ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE = "no_progress_heartbeat_alive"
+ROOT_CAUSE_ENGINE_DEATH = "engine_death"
+ROOT_CAUSE_WORKER_DEATH = "worker_death"
+
+ROOT_CAUSES = frozenset({
+    ROOT_CAUSE_TIMEOUT,
+    ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE,
+    ROOT_CAUSE_ENGINE_DEATH,
+    ROOT_CAUSE_WORKER_DEATH,
+})
+
+
+def normalize_root_cause(value: Any) -> str:
+    """把诊断/归因里的 root_cause 收敛到枚举值；未知值返回空串（不污染读侧）。"""
+    v = str(value or "").strip().lower()
+    return v if v in ROOT_CAUSES else ""
+
+
+def root_cause_for_no_progress(*, heartbeat_alive: bool,
+                               runtime_heartbeat_age: Optional[float] = None,
+                               heartbeat_window: Optional[float] = None) -> str:
+    """无进展收口的根因：心跳存活证明执行流仍在，否则按运行时心跳证据拆 death 两类。
+
+    只有拿到 runtime 心跳且已过期才断言 worker_death（#5432：无证据不断言）；
+    心跳证据不可用时按执行流停止归 engine_death。
+    """
+    if heartbeat_alive:
+        return ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE
+    if runtime_heartbeat_age is None:
+        return ROOT_CAUSE_ENGINE_DEATH
+    _win = _positive_float(heartbeat_window) or DEFAULT_SILENT_WINDOW_SECONDS
+    if float(runtime_heartbeat_age) >= float(_win):
+        return ROOT_CAUSE_WORKER_DEATH
+    return ROOT_CAUSE_ENGINE_DEATH
+
 #: 单一来源的两个视图：skill 名命中 / 自定义 skill 未命中时的 agent_type 兜底。
 #: 用只读视图暴露，防止外部 import 后就地改写导致两张语义同时漂移（QA I-2）。
 SKILL_TIERS: Mapping[str, str] = MappingProxyType(_NAME_TIER_DEFAULTS)
@@ -378,6 +418,9 @@ def apply_policy_env(env: Dict[str, str],
         env.setdefault("HERMES_SILENT_TIMEOUT", str(silent))
         env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(silent))
         env.setdefault("RUNTIME_TASK_TIMEOUT", str(int(round(p["task_timeout"]))))
+        # Issue #6705：外层预算同步注入——worker 环内检查与服务端超时巡检同源，
+        # 避免环内先于/晚于外部执法产生口径分叉。
+        env.setdefault(_ENV_TOTAL_BUDGET_TASK, str(int(round(p["total_budget"]))))
         env.setdefault("RUNTIME_HEARTBEAT_INTERVAL",
                        str(int(round(p["heartbeat_interval"]))))
         env.setdefault("RUNTIME_STALE_WINDOW", str(int(round(p["stale_window"]))))

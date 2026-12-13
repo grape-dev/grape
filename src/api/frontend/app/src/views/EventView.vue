@@ -484,6 +484,8 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } 
 import { createSessionPoller } from '../lib/pollGuard.js'
 // Issue #5415：repo_key 前缀剥离统一走前端唯一入口（与 Pipeline 同口径）
 import { stripRepoPrefix } from '../lib/repo-key.js'
+// Issue #6693：事件所属需求号解析（PR 订阅伪 id / #0 不当作 Issue）
+import { eventIssueNumber, parseIssueNumber } from '../lib/event-issue-nav.js'
 // Issue #5415：阶段顺序/配色/节点状态与流水线页共用同一常量，避免双维护
 import {
   STAGE_ORDER,
@@ -692,8 +694,16 @@ const agentName = computed(() => {
   )
 })
 const backToTask = computed(() => G.window._eventFromTask && G.window._eventFromTask.taskId)
+// 「返回需求详情」打开事件所属 Issue 的具体详情，而不是回落需求列表。
+// PR 等非 Issue 事件解析为空号，保留原返回任务详情行为。
+const eventIssueNum = computed(() => eventIssueNumber(data.value))
 function goBackToTask() {
   const taskId = G.window._eventFromTask && G.window._eventFromTask.taskId
+  const issueNum = eventIssueNum.value
+  if (issueNum && G.window._backToTaskDetail) {
+    G.window._backToTaskDetail(taskId, issueNum, String(data.value.repo_key || ''))
+    return
+  }
   if (taskId && G.window._backToTaskDetail) G.window._backToTaskDetail(taskId)
 }
 
@@ -735,14 +745,7 @@ const issueUrl = computed(() => {
 
 // ── Issue #5415：阶段徽标 / 迷你进度条 / 流水线入口 ──
 const pipelineStage = computed(() => normalizeStage(data.value.agent_type))
-const pipelineIssueNum = computed(() => {
-  const raw = String(data.value.issue_id || '')
-  if (!raw || raw.startsWith('#pr_')) return ''
-  const m = raw.match(/(\d+)/)
-  if (!m) return ''
-  const num = Number(m[1])
-  return num > 0 ? m[1] : ''
-})
+const pipelineIssueNum = computed(() => parseIssueNumber(data.value.issue_id))
 const isPipelineEvent = computed(() => !!pipelineStage.value && !!pipelineIssueNum.value)
 const stageBadgeColor = computed(() => stageColor(pipelineStage.value))
 const stageBadgeLabel = computed(
