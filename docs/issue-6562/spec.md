@@ -124,6 +124,22 @@
    `env_visibility/<backend>.json` 出现且 `verdict=ok`。
 6. 全量：`grape_runtime_auth_ready_total{channel="file"}` 覆盖正常，无 `file_not_returned` 突增。
 
+## 运行参数（都有默认值，部署按需覆盖）
+
+| 环境变量 | 默认 | 作用 | 代码位置 |
+|---|---|---|---|
+| `GRAPE_SESSION_TOKEN_TTL_SECONDS` | 21600（6h） | 会话 token TTL；建议部署配 3600 | `src/kernel/auth_sdk/auth_token.py` |
+| `GRAPE_ENV_VIS_FAIL_STREAK` | 3 | 连续 fail 达到几次才升级为隔离 | `src/domains/runtime/agents/executor.py` |
+| `GRAPE_ENV_VIS_FAIL_TTL_SECONDS` | 86400（24h） | 隔离保持窗口，超时自动放行 | `src/domains/runtime/engine/service.py` |
+| `GRAPE_ENV_VIS_BLOCK_LOG_SECONDS` | 600 | 被拦 runtime 告警节流 | `src/domains/runtime/engine/service.py` |
+| `GRAPE_TOKEN_EXTEND_INTERVAL_SECONDS` | 600 | 运行中任务续期间隔（只改 expires_at，不轮换） | `src/domains/runtime/engine/scheduler.py` |
+| `GRAPE_ENV_VIS_GATE` | 未设置（开） | 置 `off` 整体关闭闸门（应急开关） | `src/domains/runtime/engine/service.py` |
+
+闸门语义：只有**显式 `fail` 且 24h 内**、且认领是**广播派发**时才拦；`unknown`、探针过期、
+查无行、`runtime_id=0`、定向/bound（`expected_task_id` / `expected_event_seq` /
+`deterministic_only`）一律放行；列缺失（未迁移旧库）一次失败即休眠 fail-open，瞬时数据库
+异常只放行不闭锁。
+
 ## 范围外
 
 - **接管（takeover）会话**：接管脚本按白名单生成 env 并自行设置 `GRAPE_AUTH_FILE`，不走上述四条装配入口，因此本发布点覆盖不到；该场景的消费者须以 CLI 实际结果兜底。

@@ -1367,7 +1367,7 @@ jobs:
         # Issue #6562：GRAPE_AUTH_READY 只在子进程真能拿到凭据后发布——文件通道后端
         # （dsh scrub token）的落盘失败不得报就绪。未登记则「假就绪」退化不会变红。
         run: |
-          python -m pytest -q tests/runtime/test_issue_6562_auth_ready.py tests/runtime/test_issue_6562_env_visibility_gate.py tests/runtime/test_issue_6562_token_extend.py tests/runtime/test_issue_6562_leak_guard.py tests/runtime/test_issue_6562_token_audit.py tests/runtime/test_issue_6562_producer_audit.py tests/runtime/test_issue_6562_gate_integration.py tests/runtime/test_issue_6562_mgmt_token_queries.py tests/runtime/test_issue_6562_env_visibility_payload.py
+          python -m pytest -q tests/runtime/test_issue_6562_auth_ready.py tests/runtime/test_issue_6562_env_visibility_gate.py tests/runtime/test_issue_6562_token_extend.py tests/runtime/test_issue_6562_leak_guard.py tests/runtime/test_issue_6562_token_audit.py tests/runtime/test_issue_6562_producer_audit.py tests/runtime/test_issue_6562_gate_integration.py tests/runtime/test_issue_6562_mgmt_token_queries.py tests/runtime/test_issue_6562_env_visibility_payload.py tests/runtime/test_issue_6562_http_e2e.py
 
       - name: "Sandbox provider health-check failure reason regression (issue #5009)"
         # 上游单复审 Required：health=false 的 reason 必须区分平台不可达/平台异常/检查侧异常，
