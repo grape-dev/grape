@@ -2441,9 +2441,12 @@ def sweep_extend_running_session_tokens(*, ttl: int | None = None,
     """Issue #6562：运行中任务的会话 token 滑动续期（**不轮换值**）。
 
     取数口径：先按 token 自己的到期时间取「即将到期」的会话（``expires_at <= now +
-    window_factor×ttl``），再与运行中任务取交集。这样：
+    window_factor×ttl``），**再按候选 session_key 直接查运行状态**（分块 IN），不取
+    「前 N 个运行中任务」。这样：
     - 续过的 token 会跳到队尾，下一轮自然轮转到别的任务，不会因为「永远最老的 500 条」
       把并发超出上限的任务饿死；
+    - 运行集合没有 LIMIT，候选里每个 session_key 都会被判定一次（并发 >limit 时
+      排在后面也不会漏）；
     - 已结束任务的 token 不在运行集合里，不会被续期（避免给残留 token 续命）。
 
     不需要读 token 明文；正在运行的 shell 持有旧值也继续可用（与 ``renew`` 轮换相反）。
@@ -2462,13 +2465,19 @@ def sweep_extend_running_session_tokens(*, ttl: int | None = None,
     if not _keys:
         return {"tasks": 0, "extended": 0, "failed": 0, "ttl": _ttl}
     from src.domains.runtime.engine.env_extra_security import runtime_agent_tasks_write
+    # 按候选 session_key 直接判定运行状态（分块 IN）：之前取「前 limit 个运行中任务」
+    # 再求交集，并发超过 limit 时候选会被静默丢掉，等于把 F3 的饿死问题换了个位置。
+    targets: list[str] = []
     with runtime_agent_tasks_write() as db:
         cur = db.cursor()
-        cur.execute(
-            "SELECT id FROM agent_tasks WHERE status IN ('running','dispatched') "
-            "ORDER BY id ASC LIMIT ?", (int(limit),))
-        running = {str(r[0]) for r in cur.fetchall()}
-    targets = [k for k in _keys if k in running]
+        _chunk = 200
+        for _i in range(0, len(_keys), _chunk):
+            _part = _keys[_i:_i + _chunk]
+            _ph = ",".join("?" * len(_part))
+            cur.execute(
+                f"SELECT id FROM agent_tasks WHERE status IN ('running','dispatched') "
+                f"AND id IN ({_ph})", tuple(_part))
+            targets.extend(str(r[0]) for r in cur.fetchall())
     extended = failed = 0
     for _key in targets:
         try:
@@ -3814,9 +3823,19 @@ def _runtime_broadcast_enabled(cursor, runtime_id) -> bool:
 # Issue #6562：执行侧上报的 env 可见性闸门。判定口径刻意保守：
 #   未上报（空 verdict）/ ok / unknown / 结论过期 → 放行（老 worker 零回归）；
 #   显式 fail 且在 24h 内 → 拦截（消费者在 shell 里读不到凭据，派了也是白跑）。
-_ENV_VIS_FAIL_TTL_SEC = 24 * 3600
+def _env_int(name: str, default: int, *, lo: int = 1) -> int:
+    """读环境变量整数；缺省/脏值/越界回退默认（阈值可运维、不硬编码）。"""
+    try:
+        v = int(str(os.environ.get(name, default)).strip())
+        return v if v >= lo else default
+    except (TypeError, ValueError):
+        return default
+
+
+# 来源：env_probed_at 新鲜度窗口按「漏续期多久算过期」定，24h 与 runtime 隔离时长同口径。
+_ENV_VIS_FAIL_TTL_SEC = _env_int("GRAPE_ENV_VIS_FAIL_TTL_SECONDS", 24 * 3600)
 # 被拦 runtime 的告警节流（worker 每 15s 轮询，不节流会一天刷几千条）
-_ENV_VIS_BLOCK_LOG_INTERVAL = 600
+_ENV_VIS_BLOCK_LOG_INTERVAL = _env_int("GRAPE_ENV_VIS_BLOCK_LOG_SECONDS", 600)
 _env_vis_block_log_at: dict = {}
 # 存量库未迁移（无 env_* 列）时置一：闸门休眠，避免每个 claim 都抛一次异常并刷告警
 _env_vis_columns_missing = False
@@ -3846,9 +3865,13 @@ def _env_visibility_allows(runtime_id, *, cursor=None, now: float | None = None,
             with db_lock:
                 row = _rt_db.cursor().execute(_sql, (int(runtime_id),)).fetchone()
     except Exception as _ce:
-        # 列缺失（未迁移旧库/只读视图）→ 闸门整体休眠（fail-open），只记一次
-        _env_vis_columns_missing = True
-        log.warning(f"env visibility gate disabled (columns unavailable: {_ce})")
+        # 只有「列不存在」才闭锁整张闸门；连接抖动/超时等瞬时异常不能把闸门永久关掉
+        _msg = str(_ce).lower()
+        if any(_k in _msg for _k in ("no such column", "unknown column", "does not exist")):
+            _env_vis_columns_missing = True
+            log.warning(f"env visibility gate disabled (columns unavailable: {_ce})")
+        else:
+            log.debug(f"env visibility gate skipped on transient error: {_ce}")
         return True
     if not row:
         return True
@@ -3868,6 +3891,12 @@ def _env_visibility_allows(runtime_id, *, cursor=None, now: float | None = None,
     _last = _env_vis_block_log_at.get(int(runtime_id), 0.0)
     if _now - _last >= _ENV_VIS_BLOCK_LOG_INTERVAL:
         _env_vis_block_log_at[int(runtime_id)] = _now
+        # 只增不减的节流表会在长期运行的主控上无限增长：超过阈值时清掉早已过期的项
+        if len(_env_vis_block_log_at) > 2048:
+            _cut = _now - _ENV_VIS_BLOCK_LOG_INTERVAL * 10
+            for _rk, _ts in list(_env_vis_block_log_at.items()):
+                if _ts < _cut:
+                    del _env_vis_block_log_at[_rk]
         log.warning(f"claim: runtime {runtime_id} blocked by env visibility fail "
                     f"(probed_at={probed_at}, suppressed repeats for "
                     f"{int(_ENV_VIS_BLOCK_LOG_INTERVAL)}s)")
@@ -3909,8 +3938,12 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 log.warning(f"claim: backend health gate failed for {runtime_id}: {_bhe}")
             # Issue #6562：env 可见性闸门（复用本连接游标，只对显式 fail 生效）
             try:
-                if not _env_visibility_allows(runtime_id, cursor=c,
-                                              bound=expected_task_id is not None):
+                # 显式定向（许可链对号入座）/ 指定事件序号 / 本机确定性认领都算 bound：
+                # 只放行其中一种形态会让另外两条链路（事件派发、local_claimer）照旧被隔离 24h。
+                _bound = (expected_task_id is not None
+                          or expected_event_seq is not None
+                          or bool(deterministic_only))
+                if not _env_visibility_allows(runtime_id, cursor=c, bound=_bound):
                     return None
             except Exception as _eve:
                 log.warning(f"claim: env visibility gate failed for {runtime_id}: {_eve}")

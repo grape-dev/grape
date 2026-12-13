@@ -6,6 +6,7 @@ worker 注册载荷里的 `env_visibility` 经 `runtime_register` 写进 `agent_
 """
 from __future__ import annotations
 
+import json
 import time
 import uuid
 
@@ -55,7 +56,7 @@ def test_register_fail_blocks_broadcast_claim_but_not_bound(rt):
     verdict, probed_at, ev_json = _env_cols(rid)
     assert verdict == "fail"
     assert probed_at and "T" in probed_at
-    assert '"verdict": "fail"' in (ev_json or "")
+    assert json.loads(ev_json)["verdict"] == "fail"
 
     assert svc._env_visibility_allows(rid) is False
     # 定向/许可链认领不受闸门影响

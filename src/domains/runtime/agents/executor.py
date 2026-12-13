@@ -1,6 +1,6 @@
 """Agent 执行器：流式子进程调度 (NDJSON)，不绑定具体后端。"""
 from src.kernel.user_ids import has_user_id
-import os, subprocess, json, time, signal, contextlib, shutil, threading, tempfile
+import os, subprocess, json, time, signal, contextlib, shutil, threading, tempfile, uuid
 from typing import Generator, AsyncGenerator
 from src.kernel.config import log
 from .base import AgentBackend
@@ -1423,13 +1423,56 @@ _AUTH_FILE_PREFIX = ".grape-sess-"
 _AUTH_FILE_LEGACY_PREFIX = "grape-sess-"   # 旧 fallback 产物（无前导点），过渡期兼容
 # Issue #6562：同一个 backend 连续多少次契约失败才升级为上报 fail（整机隔离）。
 # 单次要降级 unknown，免得一次落盘抖动把整台 worker 隔离 24h。
-_ENV_VIS_FAIL_STREAK = 3
+def _env_positive_int(name: str, default: int) -> int:
+    try:
+        _v = int(str(os.environ.get(name, default)).strip())
+        return _v if _v >= 1 else default
+    except (TypeError, ValueError):
+        return default
+
+
+# 连续多少次 fail 才升级为整机隔离；可运维覆盖（来源：单次落盘抖动不应隔离整机，
+# 3 次≈3 个任务窗口，与 claim 轮询节奏同量级）。
+_ENV_VIS_FAIL_STREAK = _env_positive_int("GRAPE_ENV_VIS_FAIL_STREAK", 3)
 
 _AUTH_FILE_SUFFIX = ".tok"
 
 
 # 权限位校验是否按 POSIX 语义执行（Windows 无 POSIX mode，见 _auth_file_usable）。
 _POSIX_MODE_CHECK = (os.name != "nt")
+
+
+@contextlib.contextmanager
+def _env_vis_file_lock(d: str, name: str):
+    """同一 backend 的结论文件读-改-写互斥（多任务并发同机时防丢计数）。
+
+    POSIX 用 flock；Windows 没有 fcntl，退化为无锁（单 worker 并发写窗口极小，
+    这里只防计数丢失，不影响判定本身）。
+    """
+    if os.name == "nt":
+        yield
+        return
+    try:  # pragma: no cover - 仅平台差异
+        import fcntl
+    except Exception:  # pragma: no cover
+        yield
+        return
+    fh = None
+    try:
+        fh = open(os.path.join(d, f".{name}.lock"), "a+")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+    except Exception:
+        if fh:
+            fh.close()
+        fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            finally:
+                fh.close()
 
 
 def _persist_env_visibility(state: dict, backend_name: str = "") -> dict:
@@ -1457,27 +1500,31 @@ def _persist_env_visibility(state: dict, backend_name: str = "") -> dict:
         os.makedirs(d, exist_ok=True)
         name = _re.sub(r"[^A-Za-z0-9_.-]", "_", backend_name or "default") or "default"
         path = os.path.join(d, f"{name}.json")
-        prev: dict = {}
-        try:
-            with open(path, encoding="utf-8") as f:
-                prev = json.load(f) or {}
-        except Exception:
-            prev = {}
-        fails = int(prev.get("consecutive_fails") or 0)
-        fails = fails + 1 if reported["verdict"] == "fail" else 0
-        reported["consecutive_fails"] = fails
-        if reported["verdict"] == "fail" and fails < _ENV_VIS_FAIL_STREAK:
-            # 单次失败不足以隔离整机：降级 unknown，累积到阈值才升级
-            reported["verdict"] = "unknown"
-            reported["pending_fail"] = True
-        tmp = os.path.join(d, f".{name}.json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(reported, f, ensure_ascii=False)
-        os.replace(tmp, path)
-        tmp2 = os.path.join(d, ".latest.json.tmp")
-        with open(tmp2, "w", encoding="utf-8") as f:
-            json.dump(reported, f, ensure_ascii=False)
-        os.replace(tmp2, os.path.join(d, "latest.json"))
+        _tmp_tag = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        # 读-改-写整段加锁：并发任务同 backend 时，两个进程各自读到旧计数会互相覆盖，
+        # 连续失败永远到不了阈值（隔离失效）。临时文件名带 pid+随机，杜绝互相踩写。
+        with _env_vis_file_lock(d, name):
+            prev: dict = {}
+            try:
+                with open(path, encoding="utf-8") as f:
+                    prev = json.load(f) or {}
+            except Exception:
+                prev = {}
+            fails = int(prev.get("consecutive_fails") or 0)
+            fails = fails + 1 if reported["verdict"] == "fail" else 0
+            reported["consecutive_fails"] = fails
+            if reported["verdict"] == "fail" and fails < _ENV_VIS_FAIL_STREAK:
+                # 单次失败不足以隔离整机：降级 unknown，累积到阈值才升级
+                reported["verdict"] = "unknown"
+                reported["pending_fail"] = True
+            tmp = os.path.join(d, f".{name}.{_tmp_tag}.json.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(reported, f, ensure_ascii=False)
+            os.replace(tmp, path)
+            tmp2 = os.path.join(d, f".latest.{_tmp_tag}.json.tmp")
+            with open(tmp2, "w", encoding="utf-8") as f:
+                json.dump(reported, f, ensure_ascii=False)
+            os.replace(tmp2, os.path.join(d, "latest.json"))
     except Exception as exc:  # noqa: BLE001 - 诊断落盘失败不阻断任务
         log.debug(f"env_visibility persist skipped: {type(exc).__name__}")
     return reported

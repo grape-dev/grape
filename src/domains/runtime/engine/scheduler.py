@@ -4149,7 +4149,16 @@ def _env_extra_reenencrypt_due(now: float | None = None) -> bool:
 
 # Issue #6562：运行中会话 token 的滑动续期（10 分钟一轮）。把 TTL 收短后仍能覆盖
 # 长任务：只推后 expires_at、不轮换值，运行中的 shell 继续可用。
-_TOKEN_EXTEND_INTERVAL_SEC = 600
+def _env_int(name: str, default: int) -> int:
+    try:
+        _v = int(str(os.environ.get(name, default)).strip())
+        return _v if _v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+# 续期轮询间隔；10min 对应 TTL≥60min 时每轮把到期时间推后 60min，可运维覆盖。
+_TOKEN_EXTEND_INTERVAL_SEC = _env_int("GRAPE_TOKEN_EXTEND_INTERVAL_SECONDS", 600)
 _last_token_extend_at = 0.0
 
 

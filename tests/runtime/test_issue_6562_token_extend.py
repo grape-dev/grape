@@ -94,6 +94,42 @@ def test_sweep_extends_only_running_tasks(monkeypatch):
     assert calls == [("t_a", 2700), ("t_b", 2700)]
 
 
+def test_sweep_judges_candidates_beyond_running_limit(monkeypatch):
+    """并发 > limit 时候选不能被丢掉：按候选 session_key 逐个判定，而不是只取前 N 个运行任务。"""
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import env_extra_security as ees
+
+    candidates = [(f"t_{i}", 100 + i) for i in range(700)]
+    running = {f"t_{i}" for i in range(0, 700, 50)}          # 14 个，最后一个是 t_650
+    running.add("t_699")                                     # 排在候选队尾也必须判定到
+
+    class _Cur:
+        def execute(self, sql, params=()):
+            assert "LIMIT" not in sql, "候选判定不得再用 LIMIT 截断运行集合"
+            self._params = [str(x) for x in params]
+            return self
+
+        def fetchall(self):
+            return [(k,) for k in self._params if k in running]
+
+    class _DB:
+        def cursor(self): return _Cur()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(ees, "runtime_agent_tasks_write", lambda **kw: _DB())
+    from src.kernel.ports import tokens as _ports
+    monkeypatch.setattr(_ports, "session_token_list_expiring",
+                        lambda threshold, limit=2000: candidates, raising=False)
+    extended = []
+    monkeypatch.setattr(at, "extend_session_token",
+                        lambda key, ttl=None: extended.append(key) or 1)
+    res = svc.sweep_extend_running_session_tokens(ttl=2700, limit=500)
+    assert res["tasks"] == len(running)
+    assert "t_699" in extended and "t_650" in extended
+    assert res["extended"] == len(running)
+
+
 def test_scheduler_throttles_token_extend():
     from src.domains.runtime.engine import scheduler as sch
 

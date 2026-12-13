@@ -46,7 +46,7 @@ tools:
   _auth() { if [ -r "${GRAPE_AUTH_FILE:-}" ]; then tr -d '\r\n' < "$GRAPE_AUTH_FILE"; else printf %s "${GRAPE_SESSION_TOKEN:-}"; fi; }
   _hdr() { printf '%s: %s %s' "Authorization" "Bearer" "$(_auth)"; }
   _get() { { printf 'silent\nshow-error\nheader = "%s"\nurl = "%s"\n' "$(_hdr)" "$1"; } | curl -K -; }
-  _post() { { printf 'silent\nshow-error\nheader = "%s"\nheader = "Content-Type: application/json"\nurl = "%s"\ndata = "%s"\n' "$(_hdr)" "$1" "$2"; } | curl -K -; }
+  _post() { _b="$(mktemp "${TMPDIR:-/tmp}/grape-post.XXXXXX")" || return 1; printf '%s' "$2" > "$_b"; { printf 'silent\nshow-error\nheader = "%s"\nheader = "Content-Type: application/json"\nurl = "%s"\n' "$(_hdr)" "$1"; } | curl -K - --data-binary "@$_b"; _rc=$?; rm -f "$_b"; return $_rc; }
   ```
 
 ## 执行流程

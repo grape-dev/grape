@@ -130,20 +130,22 @@ def test_gate_kill_switch_disables_blocking(monkeypatch):
     assert _allow(("fail", "2099-01-01T00:00:00+00:00"), now=time.time()) is True
 
 
-def test_sweep_extends_oldest_first(monkeypatch):
-    """任务数超过 limit 时必须先续最老的（剩余 TTL 最短），不能按 id DESC 排。"""
+def test_sweep_extends_candidates_in_token_order(monkeypatch):
+    """续期候选顺序由 token 到期时间保证；运行集合不能再按 id 排序/截断。"""
     from src.domains.runtime.engine import service as svc2
     from src.domains.runtime.engine import env_extra_security as ees
+    from src.kernel.auth_sdk import auth_token as _at
 
     captured = {}
 
     class _C:
         def execute(self, sql, params=()):
             captured["sql"] = sql
+            captured["params"] = [str(x) for x in params]
             return self
 
         def fetchall(self):
-            return []
+            return [(k,) for k in captured["params"] if k == "7"]
 
     class _DB:
         def cursor(self):
@@ -158,9 +160,14 @@ def test_sweep_extends_oldest_first(monkeypatch):
     monkeypatch.setattr(ees, "runtime_agent_tasks_write", lambda **kw: _DB())
     from src.kernel.ports import tokens as _ports
     monkeypatch.setattr(_ports, "session_token_list_expiring",
-                        lambda threshold, limit=2000: [("7", 1)], raising=False)
-    svc2.sweep_extend_running_session_tokens(ttl=2700)
-    assert "ORDER BY id ASC" in captured["sql"]
+                        lambda threshold, limit=2000: [("7", 1), ("8", 2)], raising=False)
+    extended = []
+    monkeypatch.setattr(_at, "extend_session_token",
+                        lambda key, ttl=None: extended.append(key) or 1)
+    res = svc2.sweep_extend_running_session_tokens(ttl=2700)
+    assert extended == ["7"] and res["extended"] == 1
+    assert "ORDER BY" not in captured["sql"] and "LIMIT" not in captured["sql"]
+    assert "id IN (" in captured["sql"]
 
 
 def test_migration_declares_expected_columns():

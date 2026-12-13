@@ -62,6 +62,25 @@ def test_mgmt_writer_uses_generic_audit_logs(monkeypatch):
     assert captured["detail"]["actor"] == "worker"
 
 
+def test_event_lands_in_audit_logs_with_redaction():
+    """行为断言：事件真的写进 audit_logs（EVENT_TYPES 未登记时 log_audit 会直接 return）。"""
+    import json as _json
+    from src.kernel.auth_sdk import audit as A
+    from src.kernel.session_manager import db, db_lock
+
+    A.audit_session_token_event("issue", "task-db-1", token_sha_prefix="deadbeef",
+                                actor="worker", detail="tk_abcdefghijkl")
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT event_type, detail FROM audit_logs "
+            "WHERE event_type='session_token_issue' ORDER BY seq DESC LIMIT 1").fetchone()
+    assert row, "audit_logs 里没有 session_token_issue（EVENT_TYPES 白名单缺项）"
+    detail = row[1] if isinstance(row[1], str) else _json.dumps(row[1], ensure_ascii=False)
+    assert "tk_abcdefghijkl" not in detail
+    assert "tk_***" in detail
+    assert "task-db-1" in detail
+
+
 def test_port_failure_does_not_raise(monkeypatch):
     cap = _PortCapture(raise_exc=True)
     monkeypatch.setattr(A, "_tokens", cap)

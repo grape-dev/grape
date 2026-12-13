@@ -24,7 +24,16 @@ TAKEOVER_SESSION_KEY_PREFIX = "takeover:"
 # Issue #6562：会话 token TTL（秒）。默认保持 6h 不变（行为零变化）；
 # 设为 2700（45min）时由 scheduler 的滑动续期（extend_session_token）在任务存活期间
 # 不断把到期时间推后——值不轮换，已运行的 shell/CLI 不受影响。
-SESSION_TOKEN_TTL = int(os.environ.get("GRAPE_SESSION_TOKEN_TTL_SECONDS", str(6 * 3600)))
+def _env_ttl_seconds(default: int = 6 * 3600) -> int:
+    """解析 TTL 环境变量；脏值回退默认（导入期 int() 抛错会让整个模块 import 失败）。"""
+    try:
+        v = int(str(os.environ.get("GRAPE_SESSION_TOKEN_TTL_SECONDS", default)).strip())
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+SESSION_TOKEN_TTL = _env_ttl_seconds()
 TAKEOVER_TOKEN_TTL = 3600           # 接管 token 默认 TTL（1h）
 TAKEOVER_TOKEN_MAX_TTL = 4 * 3600   # 续期上限（从首次签发起算，4h）
 TAKEOVER_RENEW_WINDOW = 15 * 60     # 剩余不足该值时允许续期（5min 心跳下滚动续满 1h）

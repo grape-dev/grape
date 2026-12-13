@@ -43,19 +43,21 @@ tools:
    - ⚠️ 空段形态（`owner/`、`/repo`）**含 `/` 但派生结果为空**：由第 3 项 ③ 的非空门禁拦下（只告警就继续属缺陷）。
 3. **凭据必检 + `REPO_*` 允许为空 → 派生 → 派生结果非空门禁**：`$GRAPE_SESSION_TOKEN`、`$REPO_FULL_NAME` 必检；`$REPO_OWNER`/`$REPO_NAME` 服务端注入**可能为空或与仓库实际归属不符**（实测注入 `REPO_OWNER=<actor>`、`REPO_NAME` 为空），缺失或与 `$REPO_FULL_NAME` 不自洽时按派生值覆盖并 `export`（自洽值不覆盖），最后校验派生结果非空（全程不打印 token）：
    ```bash
-   # ① 凭据/派生源必检
-   [ -n "${GRAPE_SESSION_TOKEN:-}" ] || { echo "前置检查未通过：GRAPE_SESSION_TOKEN 缺失" >&2; exit 1; }
+   # ① 凭据/派生源必检（三态：READY=1 / token 非空 / AUTH_FILE 可读且非空，任一成立即已认证；
+   #    dsh/aishell 等 scrub 引擎下 token 恒为空，只看 token 会误判未认证）
+   [ "${GRAPE_AUTH_READY:-}" = "1" ] || [ -n "${GRAPE_SESSION_TOKEN:-}" ] || { [ -n "${GRAPE_AUTH_FILE:-}" ] && [ -r "$GRAPE_AUTH_FILE" ] && [ -s "$GRAPE_AUTH_FILE" ]; } || { echo "前置检查未通过：GRAPE_AUTH_READY / GRAPE_SESSION_TOKEN / GRAPE_AUTH_FILE 均不可用" >&2; exit 1; }
    [[ "${REPO_FULL_NAME:-}" == */* ]] || { echo "前置检查未通过：REPO_FULL_NAME 缺失或非 owner/repo（缺 \"/\"）" >&2; exit 1; }
    # ② REPO_* 缺失/不自洽 → 按 REPO_FULL_NAME 派生覆盖并告警
    { [ -n "${REPO_OWNER:-}" ] && [ "$REPO_OWNER" = "${REPO_FULL_NAME%/*}" ]; } || { echo "WARN: REPO_OWNER=${REPO_OWNER:-<空>} 与 REPO_FULL_NAME 不自洽 → 派生覆盖" >&2; export REPO_OWNER="${REPO_FULL_NAME%/*}"; }
    { [ -n "${REPO_NAME:-}" ] && [ "$REPO_NAME" = "${REPO_FULL_NAME#*/}" ]; } || { echo "WARN: REPO_NAME=${REPO_NAME:-<空>} 与 REPO_FULL_NAME 不自洽 → 派生覆盖" >&2; export REPO_NAME="${REPO_FULL_NAME#*/}"; }
    # ③ 派生结果非空门禁
    [ -n "$REPO_OWNER" ] && [ -n "$REPO_NAME" ] || { echo "前置检查未通过：REPO_OWNER/REPO_NAME 派生结果为空" >&2; exit 1; }
-   echo "token=${GRAPE_SESSION_TOKEN:+ok} owner=$REPO_OWNER repo=$REPO_NAME full=$REPO_FULL_NAME pr=${PR_NUMBER:-<空>} issue=${ISSUE_NUMBER:-<空>} scene=${GRAPE_SCENE_ID:+set}"
+   echo "token=${GRAPE_SESSION_TOKEN:+ok} auth_ready=${GRAPE_AUTH_READY:-0} auth_file=${GRAPE_AUTH_FILE:+set} owner=$REPO_OWNER repo=$REPO_NAME full=$REPO_FULL_NAME pr=${PR_NUMBER:-<空>} issue=${ISSUE_NUMBER:-<空>} scene=${GRAPE_SCENE_ID:+set}"
    ```
    ```powershell
    # PowerShell 等价片段（Windows 运行时）：派生覆盖 + 结果非空门禁
-   if (-not $env:GRAPE_SESSION_TOKEN) { Write-Error "前置检查未通过：GRAPE_SESSION_TOKEN 缺失"; exit 1 }
+   $authOk = ($env:GRAPE_AUTH_READY -eq '1') -or [bool]$env:GRAPE_SESSION_TOKEN -or ($env:GRAPE_AUTH_FILE -and (Test-Path -LiteralPath $env:GRAPE_AUTH_FILE) -and (Get-Item -LiteralPath $env:GRAPE_AUTH_FILE).Length -gt 0)
+   if (-not $authOk) { Write-Error "前置检查未通过：GRAPE_AUTH_READY / GRAPE_SESSION_TOKEN / GRAPE_AUTH_FILE 均不可用"; exit 1 }
    if ($env:REPO_FULL_NAME -notmatch '/') { Write-Error "前置检查未通过：REPO_FULL_NAME 缺失或非 owner/repo（缺 '/'）"; exit 1 }
    $p = $env:REPO_FULL_NAME -split '/', 2
    if (-not $env:REPO_OWNER -or $env:REPO_OWNER -ne $p[0]) { Write-Warning "REPO_OWNER 派生覆盖 → $($p[0])"; $env:REPO_OWNER = $p[0] }

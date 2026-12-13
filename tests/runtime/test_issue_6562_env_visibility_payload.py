@@ -26,7 +26,14 @@ def test_verdict_survives_key_flood():
     for k in ("verdict", "backend", "channel", "channel_ok", "ready", "at"):
         assert out.get(k) == ev[k], k
     assert json.loads(json.dumps(out, ensure_ascii=False))["verdict"] == "fail"
-    assert all(len(str(v)) <= _ENV_VIS_MAX_STR + 60 for v in out.values())
+    # 尺寸断言必须卡在真实上限：垃圾值 250 字符，若只写 MAX+60 的宽口径，
+    # 删掉字符串截断也照样通过（守卫失效）。
+    assert len(out["junk_0"]) == _ENV_VIS_MAX_STR
+    for v in out.values():
+        if isinstance(v, str):
+            assert len(v) <= _ENV_VIS_MAX_STR
+        elif isinstance(v, list):
+            assert len(v) <= 20 and all(len(str(i)) <= 60 for i in v)
 
 
 def test_small_payload_untouched():

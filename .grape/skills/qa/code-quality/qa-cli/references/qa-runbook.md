@@ -252,12 +252,16 @@ grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path spec --
 grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path tests --raw                                    # 变更验证
 grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path .github/workflows --json-out                   # CI 门禁
 grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out                     # 审查/合并记录
-# CI 状态取证：先探测通道是否上线，不得静默跳过（0.3.4 实测无 pulls checks 子命令，grape-dev/grape#3329 待上线；无独立 commit status 通道，不输出 absent 假象）
+# CI 状态取证：先探测可用通道，不得静默跳过。顺序 = git-repo checks list --ref <head sha>（有则用，
+# 按 commit 取数，不依赖 PR 号）→ pulls checks list（有则用）→ 两通道都没有才记 absent（原因码）。
 HEAD_SHA="$(grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out | jq -r '.head.sha // empty')"
-CI_CHECKS="$(grape commands git-repo | grep -cE '^git-repo pulls checks( |$)' || true)"   # 0=未上线
-echo "ci_channel: checks=$CI_CHECKS"
+CI_REF_CHECKS="$(grape commands git-repo | grep -cE '^git-repo checks( |$)' || true)"        # 0=未上线
+CI_PR_CHECKS="$(grape commands git-repo | grep -cE '^git-repo pulls checks( |$)' || true)"    # 0=未上线
+echo "ci_channel: ref_checks=$CI_REF_CHECKS pr_checks=$CI_PR_CHECKS"
 if [ -z "$HEAD_SHA" ]; then echo "CI_CHANNEL_CHECKS=absent"   # head.sha 空 → 不探测，走降级②（原因码 empty）
-elif [ "$CI_CHECKS" -gt 0 ]; then grape git-repo pulls checks list --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out; else echo "CI_CHANNEL_CHECKS=absent（grape-dev/grape#3329 通道待上线）"; fi
+elif [ "$CI_REF_CHECKS" -gt 0 ]; then grape git-repo checks list --owner "$REPO_OWNER" --repo "$REPO_NAME" --ref "$HEAD_SHA" --json-out;
+elif [ "$CI_PR_CHECKS" -gt 0 ]; then grape git-repo pulls checks list --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out;
+else echo "CI_CHANNEL_CHECKS=absent（git-repo checks / git-repo pulls checks 两通道均未上线）"; fi
 grape git-repo pulls files --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out
 # ↑ 同为信封 {_pagination, files}，取值与两态写法见 Step 1「pulls files 出参口径」；勿按平铺数组取 .filename
 ```
@@ -467,7 +471,7 @@ grape tasks complete --json '{
 | `pulls merge` 成功 | **必须跟随 A2A 交办 sre agent**（`a2a handoff agent=sre`），否则 SRE Agent 收不到后续部署/发布任务 |
 | `pulls merge` 失败（409 冲突） | 评论说明不可合入原因，不强行合并；**不 A2A sre** |
 | `pulls comments create` 405 | **GitCode v5 API 端点方法级拒绝（open/merged PR 均可触发，非 PR 状态问题）** → 降级 `issues comments create` 发关联 Issue 评论（body 注明 PR 编号 + 降级原因）；无关联 Issue → 结论写入 tasks complete result_text（见 Step 6 降级块） |
-| `grape git-repo pulls checks` 报 `No such command` | 0.3.4 实测无该子命令（#3329 待上线），属现状非命令抄错，按 Step 4 降级执行，不换写法、不重复试错 |
+| `grape git-repo checks` / `grape git-repo pulls checks` 报 `No such command` | 先按上块探测两条通道：`checks list --ref <head sha>` 存在则优先用它；两者都不存在才记 `absent`（原因码 `no_such_subcommand`），属现状非命令抄错，不换写法、不重复试错 |
 
 ## 明确禁止
 
