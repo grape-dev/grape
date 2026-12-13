@@ -32,10 +32,10 @@ LOCALE_FINGERPRINT = '6644848699c83838'
 # 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
 # 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
 CACHE_VER = {
-    'index.html': ('195', '53'),
-    'admin.html': ('20261212-6', '20261114-23'),
-    'register.html': ('148', '45'),
-    'forgot.html': ('148', '45'),
+    'index.html': ('196', '53'),
+    'admin.html': ('20261212-7', '20261114-23'),
+    'register.html': ('149', '45'),
+    'forgot.html': ('149', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
