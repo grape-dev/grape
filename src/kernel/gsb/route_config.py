@@ -43,6 +43,7 @@ CONTRACT_METHODS: dict[str, tuple[str, ...]] = {
         "get_repo_bundle", "get_account", "get_knowledge", "get_user_mapping_batch",
         # Issue #3632：平台卡跨域只读（worker/engine 取卡契约的数据源）
         "get_repo_platform_cards",
+
     ),
     "runtime": (
         "get_events", "get_event_detail", "get_tasks", "get_task_messages",
@@ -271,6 +272,21 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         # Issue #6125：待认领归属台账（runtime/issues_center 归因 miss → 台账 → 认领/回填）
         "upsert_attribution_pending", "claim_pending_by_login", "backfill_from_pending",
         "has_pending_attribution_any", "list_attribution_pending",
+        # Issue #6125/#6126/#6598/#6677 及 dev 批新增 public 原语（守卫 test_gsb_route 要求静态面与实现一致）
+        "bot_token_status", "create_provider", "create_provider_from_repo_key", "create_repo_kwargs",
+        "credential_workflows_write", "delete_outbound_ledger_by_cid", "dispatch_identity", "dispatch_user_id_mode",
+        "feedback_issue_quota_acquire", "feedback_issue_quota_count", "feedback_issue_quota_purge", "feedback_issue_quota_ready",
+        "feedback_issue_quota_release", "feedback_mark_throttled", "feedback_set_defect_fingerprint", "get_credential_health_any",
+        "get_global_bot_account_identity", "get_host_failure", "github_token_scopes", "global_bot_token_source",
+        "installation_id_by_user_app_any", "list_owned_managed_repos", "nicknames_by_usernames", "node_role",
+        "node_waits_for_dispatch", "normalize_org_scene_node_names", "patrol_findings_known_episodes", "pipeline_transition",
+        "purge_repo_credentials", "push_credential_health_any", "record_repo_credential_failure_any", "record_repo_credential_success_any",
+        "repo_credential_target_any", "repo_requires_workflow_write", "resolve_actor_user_id", "sandbox_provider_uid",
+        "scene_created_by_any", "scene_owner_uid_any", "sender_identities_by_installation", "session_token_set_expiry_by_prefix",
+        "set_autopilot_dispatch_state_any", "set_credential_health_any", "upsert_host_failure", "user_can_access_repo",
+        "user_can_manage_repo", "webhook_state", "workflow_probe_token", "workflow_token_scopes",
+        "workflows_capability_for_credential",
+
     ),
     "runtime": (
         "list_runtimes", "list_runtimes_rows", "get_runtime", "task_stats",
@@ -451,6 +467,31 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "zip_cache_get", "zip_cache_get_with_hash", "zip_cache_put",
         # Issue #6125：归因 miss 的历史归属回填（mgmt 台账 → 本域 issue 行）
         "backfill_issue_user_id_by_login",
+        # runtime 域 dev 批/本 PR 新增 public 原语（守卫 test_gsb_route 静态面同步）
+        "a2a_events_by_issues", "active_sandbox_credential_ids", "alerts_completed_no_handoff_split", "alerts_sandbox_setup_metrics",
+        "alerts_task_model_config_alert", "autopilot_skill_candidates", "base_platform_card", "blocked_error_codes",
+        "card_field_overrides", "channel_health_rows", "channel_recover_channel", "clone_auth",
+        "clone_auth_header", "clone_params", "clone_url", "completion_mismatch",
+        "compute_card_overrides", "count_online_engines_by_credential", "credential_ids_any", "credential_repo_keys",
+        "credential_repo_map", "disk_sampler_snapshot_any", "dispatch_observability_notification", "distributed_lock",
+        "engine_cap_tag_exists", "engine_health_ok", "event_routing_payload", "event_seq_page",
+        "explain_named_query", "finalize_org_issue_aggregation", "get_issue_skip_terminal_sre", "get_issue_task_digests",
+        "get_latest_task_digest", "has_completed_task", "invalidate_clone_identity", "issue_brief_many",
+        "issue_card_batch", "issue_statuses_by_numbers", "latest_task_messages", "latest_task_meta",
+        "latest_task_progress_rows_any", "latest_task_result", "machine_health_capacity_reader", "named_query_sql",
+        "platform_card_overrides_meta_key", "platform_gates_workflow_write", "plugin_coverage_engine_rows_any", "pool_capability_snapshot",
+        "precheck_scene", "probe_blocks_backend", "proxy_clone_url", "query_engines_status",
+        "reconcile_pipeline_progress", "reconcile_stale_cloud_sandboxes", "reject_pull_credential", "removing_leaves_no_role",
+        "resolve_skills_by_names", "resolve_target_repo_any", "result_looks_like_question", "role_caps_inventory",
+        "role_tag_domain", "runtime_credential_owner_name", "runtime_health_row", "runtime_org_id",
+        "runtime_snapshot", "sanitize_storage_error_text", "serial_pr_block_metrics", "serial_pr_release_allowed",
+        "set_credential_repos", "set_issue_skip_terminal_sre", "sibling_issues_recent", "skill_created_by_map",
+        "skill_ids_by_names", "skill_names_active_scoped", "skills_by_names_scoped", "stall_compute_progress_snapshot",
+        "stall_effective_threshold", "stall_evaluate", "stall_observe_enabled", "stall_threshold_sec",
+        "storage_error_diagnostics", "takeover_finish_requested_any", "task_event_seqs", "task_workspace_brief",
+        "tasks_created_at_by_repos", "terminal_fields", "terminal_text_of", "trigger_org_aggregate",
+        "update_event_status", "username_for_token",
+
     ),
     "insight": (
         # W3 派生写（指标/日志落库）

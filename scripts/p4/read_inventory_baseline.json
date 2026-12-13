@@ -937,7 +937,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 541,
+      "line": 582,
       "func": "_load_all",
       "host": "kernel",
       "status": "bare",
@@ -950,7 +950,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 627,
+      "line": 668,
       "func": "set_route",
       "host": "kernel",
       "status": "bare",
