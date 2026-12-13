@@ -153,6 +153,9 @@
   但该分布尚无签发→终态测量出处，属 `<undecided: 需要生产会话时长分布>`。
 - 续期轮次耗时与分布式锁 ttl=900：需要「500/轮逐条 UPDATE」的实测延迟，
   以及并发会话峰值，属 `<undecided: 需要单轮耗时与并发峰值测量>`。
+- `GRAPE_ENV_VIS_FAIL_TTL_SECONDS` 24h：需要 env 探针失败恢复时间分布；
+  代码注释已删除「与 runtime 隔离时长同口径」的自指说法，但仍无实测出处，
+  属 `<undecided: 需要探针失败恢复时间分布>`。
 
 闸门语义：只有**显式 `fail` 且 24h 内**、且认领是**广播派发**时才拦；`unknown`、探针过期、
 查无行、`runtime_id=0`、定向/bound（`expected_task_id` / `expected_event_seq` /

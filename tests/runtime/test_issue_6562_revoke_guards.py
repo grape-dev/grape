@@ -27,7 +27,14 @@ def _schema_ok() -> bool:
 @pytest.fixture()
 def tok(monkeypatch):
     if not _schema_ok():
-        pytest.skip("session_api_tokens 缺 revoked_at（未跑迁移 202612130001）")
+        try:
+            from src.domains.mgmt.migrations.session_token_revoked_at import (
+                add_session_token_revoked_at as _migrate)
+            _migrate()
+        except Exception as _e:  # noqa: BLE001
+            pytest.fail(f"session_api_tokens 缺 revoked_at 且迁移 202612130001 失败: {_e}")
+        if not _schema_ok():
+            pytest.fail("session_api_tokens 缺 revoked_at（迁移后仍未收敛）")
     key = "t6562g-" + uuid.uuid4().hex[:8]
     now = int(time.time())
     with db_lock:
@@ -105,3 +112,42 @@ def test_sweep_ignores_finished_sessions_even_if_they_expire_first(monkeypatch, 
     res = svc.sweep_extend_running_session_tokens(ttl=2700, limit=1)
     assert extended == [key]
     assert res["extended"] == 1
+
+def test_sweep_limit_one_does_not_pick_earlier_finished_token(monkeypatch, tok):
+    """R-2：旧实现按全局 expires_at 取 limit=1 会先拿结束会话，运行中的 key 被饿死。"""
+    key, now = tok
+    ended = "t6562x-" + uuid.uuid4().hex[:8]
+    with db_lock:
+        db.cursor().execute(
+            "INSERT INTO session_api_tokens "
+            "(session_key, repo_key, agent_type, user_id, token_sha256, expires_at, kind, revoked_at) "
+            "VALUES (?,?,?,?,?,?,?,0)",
+            (ended, "r", "a", "0", "sha-" + ended, now + 5, "session"))
+        db.cursor().execute(
+            "UPDATE session_api_tokens SET expires_at=? WHERE session_key=?", (now + 30, key))
+        db.commit()
+
+    class _Cur:
+        def execute(self, sql, params=()):
+            return self
+
+        def fetchall(self):
+            return [(key,)]  # ended 不在 running/dispatched
+
+    class _DB:
+        def cursor(self): return _Cur()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(ees, "runtime_agent_tasks_write", lambda **kw: _DB())
+    extended = []
+    monkeypatch.setattr(at, "extend_session_token",
+                        lambda k, ttl=None: extended.append(k) or 1)
+    try:
+        res = svc.sweep_extend_running_session_tokens(ttl=2700, limit=1)
+        assert extended == [key], "结束会话的 token 不得占住 limit=1 的窗口"
+        assert res["extended"] == 1
+    finally:
+        with db_lock:
+            db.cursor().execute("DELETE FROM session_api_tokens WHERE session_key=?", (ended,))
+            db.commit()

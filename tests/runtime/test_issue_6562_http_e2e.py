@@ -34,7 +34,7 @@ def _schema_ready() -> bool:
 @pytest.fixture()
 def env(monkeypatch):
     if not _schema_ready():
-        pytest.skip("共享 session DB 被其它用例重建/缺表；本用例需要干净库")
+        pytest.fail("共享 session DB 被其它用例重建/缺表；安全 HTTP 回归不允许 skip")
     monkeypatch.setattr(svc, "_env_vis_columns_missing", False, raising=False)
 
     cid, token = 0, ""
@@ -55,7 +55,7 @@ def env(monkeypatch):
             except Exception:
                 db.rollback()
     else:
-        pytest.skip("无法分配测试凭据 id")
+        pytest.fail("无法分配测试凭据 id；HTTP 回归不允许 skip")
 
     name = f"dsh-6562h-{uuid.uuid4().hex[:6]}"
     tid = f"t_6562http_{uuid.uuid4().hex[:8]}"

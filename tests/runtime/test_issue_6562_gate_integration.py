@@ -92,7 +92,7 @@ def _schema_ready() -> bool:
 @pytest.fixture()
 def rt(monkeypatch):
     if not _schema_ready():
-        pytest.skip("共享 session DB 被其它用例重建/缺表（managed_repos 等）；"
+        pytest.fail("共享 session DB 被其它用例重建/缺表（managed_repos 等）；"
                     "本用例需要干净库，CI 的 #6562 套件串行执行时不受影响")
     monkeypatch.setattr(svc, "_env_vis_columns_missing", False, raising=False)
     cid = _mk_cred()
