@@ -1,4 +1,4 @@
-"""user_credentials 凭据健康列（迁移 202612110001，Issue #6677）。
+"""user_credentials 凭据健康列（迁移 202612120002，Issue #6677）。
 
 上游 401/403 是「这份推送凭据还能不能用」的唯一权威证据，但此前只写进当次任务
 的错误文本，没有落库，也没有字段承载。本迁移给存量库补三列（新装库由
@@ -53,12 +53,12 @@ def verify_credential_health_columns(conn: Any = None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in cols]
     if missing:
         raise RuntimeError(
-            f"202612110001 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
-    log.info(f"202612110001 post_check 通过：{TABLE} 凭据健康列在位")
+            f"202612120002 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
+    log.info(f"202612120002 post_check 通过：{TABLE} 凭据健康列在位")
 
 
 MIGRATION = {
-    "version": "202612110001",
+    "version": "202612120002",
     "name": "issue6677-user-credential-health-columns",
     "kind": "safe",
     "fn": add_credential_health_columns,

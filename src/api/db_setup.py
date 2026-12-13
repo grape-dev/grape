@@ -14949,17 +14949,17 @@ register_migration(
     post_check=_post_credential_repo_bindings,
 )
 
-# ===== Issue #6677：user_credentials 凭据健康列（202612110001）=====
+# ===== Issue #6677：user_credentials 凭据健康列（202612120002）=====
 # 上游 401/403 回流需要「凭据级」状态承载（health / health_reason / checked_at）；
 # 列可空、存量不回填，新装库由 user/db.py::_CREDENTIALS_DDL 带列。已盖 legacy-stamp
 # 的存量库只跑注册式迁移，因此必须在本处登记。取号：本树既有最大号 202612100001，
-# 且 > 已发布基线 max 202612060001，顺延 202612110001。
+# 原取 202612110001，与 dev 批 agent-tasks-event-seq-domain 同号异名 → 顺延 202612120002。
 from src.domains.mgmt.migrations.user_credentials_health_columns import (  # noqa: E402
     add_credential_health_columns as _fn_credential_health_columns,
     verify_credential_health_columns as _post_credential_health_columns,
 )
 register_migration(
-    version="202612110001",
+    version="202612120002",
     name="issue6677-user-credential-health-columns",
     kind="safe",
     domains=("mgmt",),
@@ -15011,6 +15011,22 @@ from src.domains.runtime.migrations.agent_tasks_event_seq_unmapped import (  # n
     add_agent_tasks_event_seq_unmapped as _fn_agent_tasks_event_seq_unmapped,
     verify_agent_tasks_event_seq_unmapped as _post_agent_tasks_event_seq_unmapped,
 )
+# ===== Issue #6125：归属待认领台账建表（202612120001）=====
+# 归属两跳全 miss 时把 (provider, platform_login, repo_key) 落台账，供认领/回填使用；
+# 新表只加进 _NEW_TABLES 对存量库无效，故必须登记本条迁移建表。
+# 取号：202612100002 已被 dev 批 agent-tasks-event-seq-unmapped 占用，本号顺延。
+from src.domains.mgmt.migrations.user_attribution_pending import (  # noqa: E402
+    ensure_user_attribution_pending_thin as _fn_user_attribution_pending,
+    verify_user_attribution_pending_thin as _post_user_attribution_pending,
+)
+register_migration(
+    version="202612120001",
+    name="user-attribution-pending-ledger",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_user_attribution_pending,
+    post_check=_post_user_attribution_pending,)
+
 register_migration(
     version="202612100002",
     name="agent-tasks-event-seq-unmapped",
