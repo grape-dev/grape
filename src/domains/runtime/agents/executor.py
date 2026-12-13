@@ -1543,11 +1543,15 @@ def _check_auth_env_contract(env: dict, *, file_channel: bool = False,
     """
     channel_var = "GRAPE_AUTH_FILE" if file_channel else "GRAPE_SESSION_TOKEN"
     channel_ok = bool((env.get(channel_var) or "").strip())
-    # 本任务到底有没有被签发凭据：父 env 里的 token 是签发结果（dsh 只在子进程里被 scrub）。
+    # 本任务到底有没有被签发凭据。父 env 的三样东西都算「签发了」的证据：
+    #   · env 通道：GRAPE_SESSION_TOKEN（dsh 只在子进程里 scrub，父进程仍可见）；
+    #   · file 通道：GRAPE_AUTH_FILE（0600 文件路径）+ GRAPE_AUTH_READY=1。
+    # 判据写成显式三通道，别再依赖「父 env 一定留着 token」这条隐式契约（QA HR-1）。
+    ready = (env.get("GRAPE_AUTH_READY") or "").strip() == "1"
+    has_credential = bool((env.get("GRAPE_SESSION_TOKEN") or "").strip()) or (
+        bool(file_channel) and (bool((env.get("GRAPE_AUTH_FILE") or "").strip()) or ready))
     # 没有签发 → 无凭据任务（chat/静态分析/离线任务），必须 unknown；否则连续 3 次无凭据
     # 任务会累积成 fail，把整台 worker 隔离 24h——正是 #6562 要修的反向故障。
-    has_credential = bool((env.get("GRAPE_SESSION_TOKEN") or "").strip())
-    ready = (env.get("GRAPE_AUTH_READY") or "").strip() == "1"
     # 先定最终 verdict，再一次性落盘——否则"先写 fail 再改 unknown"会把无凭据任务
     # （chat / 无会话）的 fail 留在盘上，经注册上报后被派发准入当成整机不可用。
     if channel_ok and ready:

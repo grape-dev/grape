@@ -2441,7 +2441,7 @@ def sweep_extend_running_session_tokens(*, ttl: int | None = None,
     """Issue #6562：运行中任务的会话 token 滑动续期（**不轮换值**）。
 
     取数口径（QA O-2 后定稿）：**先取运行集合，再问这些 session_key 里哪些即将到期**
-    （``expires_at <= now + window_factor×ttl``，且 ``revoked_at=0``）。
+    （``expires_at <= now + window_factor×调度间隔``，且 ``revoked_at=0``、未过期）。
     不再先按全局 expires_at 排序截断再求交——那样「已结束但未 purge」的令牌会占住队首，
     每轮取到又被跳过、不推进队尾，运行中的长任务会被饿死（与原 F3 同形）。
     这样：
@@ -2459,7 +2459,12 @@ def sweep_extend_running_session_tokens(*, ttl: int | None = None,
     _ = limit  # 兼容旧签名；候选改由运行集合驱动
     _ttl = SESSION_TOKEN_TTL if ttl is None else int(ttl)
     _now0 = int(time.time())
-    threshold = _now0 + _ttl * int(window_factor)
+    # 窗口 = window_factor × 调度间隔（默认 2×600s = 20min），不是 TTL 的倍数：
+    # 按 TTL 倍数取会让所有运行中会话每轮都命中，续期 UPDATE 与 extend 审计被放大
+    # （6h 任务约 36 行/会话；QA I-2）。按间隔取只在到期前两轮才延长。
+    _interval = _env_int("GRAPE_TOKEN_EXTEND_INTERVAL_SECONDS", 600,
+                         why="运行中会话 token 的续期轮询间隔")
+    threshold = _now0 + max(60, int(window_factor) * _interval)
     try:
         with runtime_agent_tasks_write() as db:
             cur = db.cursor()
@@ -3830,20 +3835,17 @@ def _runtime_broadcast_enabled(cursor, runtime_id) -> bool:
 # Issue #6562：执行侧上报的 env 可见性闸门。判定口径刻意保守：
 #   未上报（空 verdict）/ ok / unknown / 结论过期 → 放行（老 worker 零回归）；
 #   显式 fail 且在 24h 内 → 拦截（消费者在 shell 里读不到凭据，派了也是白跑）。
-def _env_int(name: str, default: int, *, lo: int = 1) -> int:
-    """读环境变量整数；缺省/脏值/越界回退默认（阈值可运维、不硬编码）。"""
-    try:
-        v = int(str(os.environ.get(name, default)).strip())
-        return v if v >= lo else default
-    except (TypeError, ValueError):
-        return default
+from src.kernel.config import env_int as _env_int  # 与全仓共用同一套 env 解析（S-12 收敛）
 
 
 # 新鲜度窗口 24h：取值依据见 docs/issue-6562/spec.md「运行参数」表（待实测项已标注）。
 # 旧注释称「与 runtime 隔离时长同口径」是自指（仓库并无该 24h 隔离常量），已删除以免误导出。
 _ENV_VIS_FAIL_TTL_SEC = _env_int("GRAPE_ENV_VIS_FAIL_TTL_SECONDS", 24 * 3600)
 # 被拦 runtime 的告警节流（worker 每 15s 轮询，不节流会一天刷几千条）
-_ENV_VIS_BLOCK_LOG_INTERVAL = _env_int("GRAPE_ENV_VIS_BLOCK_LOG_SECONDS", 600)
+_ENV_VIS_BLOCK_LOG_INTERVAL = _env_int("GRAPE_ENV_VIS_BLOCK_LOG_SECONDS", 600,
+                                      why="被闸门拦下的 runtime 告警节流窗口")
+_ENV_VIS_BLOCK_THROTTLE_MAX_ENTRIES = 2048   # 节流表条目上限（超出先清过期项）
+_ENV_VIS_BLOCK_THROTTLE_TTL_FACTOR = 10      # 过期判定 = 节流窗口 × 10
 _env_vis_block_log_at: dict = {}
 # 存量库未迁移（无 env_* 列）时置一：闸门休眠，避免每个 claim 都抛一次异常并刷告警
 _env_vis_columns_missing = False
@@ -3900,8 +3902,8 @@ def _env_visibility_allows(runtime_id, *, cursor=None, now: float | None = None,
     if _now - _last >= _ENV_VIS_BLOCK_LOG_INTERVAL:
         _env_vis_block_log_at[int(runtime_id)] = _now
         # 只增不减的节流表会在长期运行的主控上无限增长：超过阈值时清掉早已过期的项
-        if len(_env_vis_block_log_at) > 2048:
-            _cut = _now - _ENV_VIS_BLOCK_LOG_INTERVAL * 10
+        if len(_env_vis_block_log_at) > _ENV_VIS_BLOCK_THROTTLE_MAX_ENTRIES:
+            _cut = _now - _ENV_VIS_BLOCK_LOG_INTERVAL * _ENV_VIS_BLOCK_THROTTLE_TTL_FACTOR
             for _rk, _ts in list(_env_vis_block_log_at.items()):
                 if _ts < _cut:
                     del _env_vis_block_log_at[_rk]

@@ -72,20 +72,20 @@ def test_revoke_marks_then_extend_cannot_resurrect(tok):
     assert int(exp2) == int(expires_at)
 
 
-def test_rotate_marks_old_rows_and_sweep_cannot_revive_them():
-    """QA F1：轮换只缩短 expires_at 时，续期会把旧值推回未来；必须同时打 revoked_at。"""
+def _mem_session_api_tokens(unique_key: bool = False):
+    """内存库 + 交给 mgmt public 用的 cursor/tx 上下文管理器（CS1-03：只写一份脚手架）。"""
     import sqlite3
     from contextlib import contextmanager
-    from src.domains.mgmt import public as pub
 
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE session_api_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "session_key TEXT, repo_key TEXT, agent_type TEXT, user_id TEXT, "
-        "token_sha256 TEXT, expires_at INTEGER, kind TEXT, revoked_at INTEGER DEFAULT 0)")
+        "session_key TEXT" + (" UNIQUE" if unique_key else "") + ", repo_key TEXT, "
+        "agent_type TEXT, user_id TEXT, token_sha256 TEXT, expires_at INTEGER, "
+        "kind TEXT, revoked_at INTEGER DEFAULT 0)")
 
     @contextmanager
-    def _cur(write=False):
+    def _cur(write: bool = False):
         c = conn.cursor()
         try:
             yield c
@@ -105,7 +105,15 @@ def test_rotate_marks_old_rows_and_sweep_cannot_revive_them():
         finally:
             c.close()
 
+    return conn, _cur, _tx
+
+
+def test_rotate_marks_old_rows_and_sweep_cannot_revive_them():
+    """QA F1：轮换只缩短 expires_at 时，续期会把旧值推回未来；必须同时打 revoked_at。"""
+    from src.domains.mgmt import public as pub
     import unittest.mock as um
+
+    conn, _cur, _tx = _mem_session_api_tokens()
     with um.patch.object(pub, "_any_cursor", _cur), um.patch.object(pub, "_any_tx", _tx):
         now = 1_800_000_000
         pub.session_token_insert("k1", "r", "a", "0", "sha-old", now + 600)
@@ -130,38 +138,10 @@ def test_rotate_marks_old_rows_and_sweep_cannot_revive_them():
 
 def test_unique_key_downgrade_resets_revoked_at_then_renewable():
     """QA 规则外 F-1：撤销量后再签发同 key，唯一键降级覆盖必须把 revoked_at 归零。"""
-    import sqlite3
-    from contextlib import contextmanager
     from src.domains.mgmt import public as pub
     import unittest.mock as um
 
-    conn = sqlite3.connect(":memory:")
-    conn.execute(
-        "CREATE TABLE session_api_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "session_key TEXT UNIQUE, repo_key TEXT, agent_type TEXT, user_id TEXT, "
-        "token_sha256 TEXT, expires_at INTEGER, kind TEXT, revoked_at INTEGER DEFAULT 0)")
-
-    @contextmanager
-    def _cur(write=False):
-        c = conn.cursor()
-        try:
-            yield c
-            conn.commit()
-        finally:
-            c.close()
-
-    @contextmanager
-    def _tx():
-        c = conn.cursor()
-        try:
-            yield c
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            c.close()
-
+    conn, _cur, _tx = _mem_session_api_tokens(unique_key=True)
     with um.patch.object(pub, "_any_cursor", _cur), um.patch.object(pub, "_any_tx", _tx):
         now = 1_800_000_000
         pub.session_token_insert("k2", "r", "a", "0", "sha-1", now + 600)

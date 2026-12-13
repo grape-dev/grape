@@ -71,6 +71,8 @@ _ENV_VIS_MAX_KEYS = 40
 # 上报里键序不可控：截断前必须先保住判据字段（否则垃圾键会把 verdict 挤出 JSON）
 _ENV_VIS_KEEP_KEYS = ("verdict", "backend", "channel", "channel_ok", "ready", "at", "missing", "extra")
 _ENV_VIS_MAX_STR = 200
+_ENV_VIS_MAX_LIST_ITEMS = 20   # 内层列表 clamp（与 MAX_KEYS 同族防御）
+_ENV_VIS_MAX_ITEM_LEN = 60     # 内层单项字符串 clamp
 
 
 def _coerce_env_vis_value(v):
@@ -79,7 +81,7 @@ def _coerce_env_vis_value(v):
     if isinstance(v, str):
         return v[:_ENV_VIS_MAX_STR]
     if isinstance(v, (list, tuple)):
-        return [str(i)[:60] for i in list(v)[:20]]
+        return [str(i)[:_ENV_VIS_MAX_ITEM_LEN] for i in list(v)[:_ENV_VIS_MAX_LIST_ITEMS]]
     return str(v)[:_ENV_VIS_MAX_STR]
 
 

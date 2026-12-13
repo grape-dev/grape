@@ -132,7 +132,7 @@
 | `GRAPE_ENV_VIS_FAIL_STREAK` | 3 | 连续 fail 达到几次才升级为隔离 | `src/domains/runtime/agents/executor.py` |
 | `GRAPE_ENV_VIS_FAIL_TTL_SECONDS` | 86400（24h） | 隔离保持窗口，超时自动放行 | `src/domains/runtime/engine/service.py` |
 | `GRAPE_ENV_VIS_BLOCK_LOG_SECONDS` | 600 | 被拦 runtime 告警节流 | `src/domains/runtime/engine/service.py` |
-| `GRAPE_TOKEN_EXTEND_INTERVAL_SECONDS` | 600 | 运行中任务续期间隔（只改 expires_at，不轮换） | `src/domains/runtime/engine/scheduler.py` |
+| `GRAPE_TOKEN_EXTEND_INTERVAL_SECONDS` | 600 | 运行中任务续期间隔（只改 expires_at，不轮换）；同时是续期窗口的基准（窗口 = 2×该值） | `scheduler.py` / `service.py` |
 | `GRAPE_ENV_VIS_GATE` | 未设置（开） | 置 `off` 整体关闭闸门（应急开关） | `src/domains/runtime/engine/service.py` |
 
 防御性上限/内部常量（**非性能调优值**，取值理由见右列）：
@@ -141,9 +141,10 @@
 |---|---|---|---|
 | `_ENV_VIS_MAX_KEYS` | 40 | 探针只上报「判据字段 + 少量候选键名」，40 足够覆盖；超出属异常载荷 | `routes/runtime.py` |
 | `_ENV_VIS_MAX_STR` | 200 | 单键名/URL 量级；防止伪造上报把一行 JSON 撑爆 | `routes/runtime.py` |
+| `_ENV_VIS_MAX_ITEMS`=20 / `_ENV_VIS_MAX_ITEM_LEN`=60 | 20 / 60 | 列表型值的条目数与单条长度 clamp（同族内层防御，主闸门仍是 `_ENV_VIS_MAX_KEYS`/`_ENV_VIS_MAX_STR`） | `routes/runtime.py` |
 | 节流表上限 | 2048 | 被拦 runtime 的内存表防御上限（每台一条，2048 远超机器总量）；超出按最旧淘汰 | `engine/service.py` |
 | 续期运行集合分块 | 200 | SQL 变量上限 999 的安全分块；与并发量无关 | `engine/service.py` |
-| 续期窗口倍数 | 2 | 覆盖「两轮调度间隔内会过期的会话」；一轮 10min、TTL≥30min 时必然命中 | `engine/service.py` |
+| 续期窗口倍数 | 2 | **窗口 = 2×调度间隔（默认 20min）**，不是 TTL 倍数：按 TTL 倍数会让所有运行中会话每轮都命中，把续期 UPDATE 与 extend 审计放大（6h 会话约 36 行/会话/任务） | `engine/service.py` |
 | 旧 `list_expiring` limit | 2000 | 旧全局排序接口的遗留上限，新续期路径不再使用（已改为运行集合驱动） | `mgmt/public` |
 | 续期窗口取数 limit=500 | 500 | 旧签名兼容参数，当前实现不再用它截断 | `engine/service.py` |
 | 撤销宽限 `SESSION_TOKEN_REVOKE_GRACE` | 180s | A2A 收尾所需上限（完成回调通常在秒级）；同时是「短于正常 TTL」的撤销判据 | `kernel/auth_sdk/auth_token.py` |

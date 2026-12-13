@@ -13,7 +13,7 @@ import os
 import secrets
 import time
 
-from src.kernel.config import log
+from src.kernel.config import env_int, log
 from src.kernel.ports import tokens as _tokens
 
 # ---- 常量 ----
@@ -25,12 +25,9 @@ TAKEOVER_SESSION_KEY_PREFIX = "takeover:"
 # 设为 2700（45min）时由 scheduler 的滑动续期（extend_session_token）在任务存活期间
 # 不断把到期时间推后——值不轮换，已运行的 shell/CLI 不受影响。
 def _env_ttl_seconds(default: int = 6 * 3600) -> int:
-    """解析 TTL 环境变量；脏值回退默认（导入期 int() 抛错会让整个模块 import 失败）。"""
-    try:
-        v = int(str(os.environ.get("GRAPE_SESSION_TOKEN_TTL_SECONDS", default)).strip())
-        return v if v > 0 else default
-    except (TypeError, ValueError):
-        return default
+    """解析 TTL 环境变量；脏值/越界回退默认（导入期 int() 抛错会让整个模块 import 失败）。"""
+    return env_int("GRAPE_SESSION_TOKEN_TTL_SECONDS", default,
+                   why="会话 token 默认 TTL")
 
 
 SESSION_TOKEN_TTL = _env_ttl_seconds()
