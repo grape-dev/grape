@@ -2568,7 +2568,8 @@ async def chat_task_stream(task_id: str, user: dict = Depends(require_no_session
                 if _t.time() - last_heartbeat >= _hb_interval:
                     yield f"data: {json.dumps({'type': '思考中', 'text': '仍在处理，请稍候…'})}\n\n"
                     last_heartbeat = _t.time()
-                await asyncio.sleep(2)  # F-1: poll every 2s (was 1s) to halve cross-domain DB reads
+                # 轮询间隔须在 deadline 前收敛到终态；拉长间隔以降低跨域 DB 读取频次
+                await asyncio.sleep(2)
             # 超时（时长动态取配置）
             yield f"data: {json.dumps({'type': 'error', 'text': f'查询超时（{timeout_s}s），请重试', 'conversation_id': conv_id, 'task_id': task_id})}\n\n"
 
