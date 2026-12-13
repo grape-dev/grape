@@ -3918,6 +3918,36 @@ def _env_visibility_allows(runtime_id, *, cursor=None, now: float | None = None,
     return False
 
 
+def lookup_task_by_event_seq(runtime_id: int, event_seq) -> dict | None:
+    """Issue #520 许可对号 lookup：按 event_seq 找本引擎可认领的 queued 任务身份。
+
+    只读，不抢单：命中返回 {task_id, issue_id, event_seq, agent_type, created_at}，
+    未命中返回 None（许可保留，等待目标入队）。候选骨架与 claim 的定向/共享池
+    口径一致（runtime_id=本引擎，或共享池 runtime_id=0 且 pool_agent_type 非空）；
+    非 queued（已被领走/失败）即未命中——许可已消费。event_seq 全局唯一入队
+    （#6573 借号拦截），created_at+id 排序仅为同 seq 旧库残留行的确定性。
+    读取走 ``_rt_db``（三库拓扑路由 runtime 域；单库回落进程主库）。
+    """
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute(
+            "SELECT id, issue_id, event_seq, agent_type, created_at FROM agent_tasks "
+            "WHERE event_seq=? AND status='queued' "
+            "AND (runtime_id=? OR (runtime_id=0 AND pool_agent_type != '')) "
+            "ORDER BY created_at ASC, id ASC LIMIT 1",
+            (event_seq, runtime_id))
+        row = c.fetchone()
+    if not row:
+        return None
+    return {
+        "task_id": row[0],
+        "issue_id": row[1] or "",
+        "event_seq": row[2],
+        "agent_type": row[3] or "",
+        "created_at": row[4] or "",
+    }
+
+
 def claim(runtime_id, expected_task_id=None, expected_event_seq=None, deterministic_only: bool = False) -> dict | None:
     """原子抢单 + 串行槽（见 multi-issue-isolation-design.md §3.3 / concurrency-design.md §2.3）。
 
