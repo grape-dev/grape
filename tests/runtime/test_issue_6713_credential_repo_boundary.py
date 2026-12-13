@@ -528,3 +528,26 @@ def test_credential_read_path_keeps_platform_prefix_for_same_name_repos():
     listed = [c for c in list_credentials(user)["credentials"] if c["id"] == cid][0]
     assert set(listed["repo_keys"]) == {gitcode_key, github_key}
     assert listed["repo_key"] == gitcode_key
+
+
+def test_device_card_carries_bound_set_with_platform_prefix():
+    """设备卡片必须下发完整绑定集合（带前缀），否则多仓凭据在卡片上只剩主仓 chip。
+
+    卡片是增删仓库的唯一入口：只给主仓时选择器无从回显集合，绑定过的仓永远不可见。
+    """
+    key_a = "gitcode:" + _PREFIX + "card/a"
+    key_b = "gitcode:" + _PREFIX + "card/b"
+    for k in (key_a, key_b):
+        _seed_managed(k, "")
+    user = _seed_user("card", [key_a, key_b])
+    cid = _mk_cred("card", scope="repo", owner_id=key_a, repo_key=key_a,
+                   owner_name=user["username"])
+    rtp.set_credential_repos(cid, [key_a, key_b], scope="repo")
+    _mk_engine("card", cid)
+
+    from src.domains.mgmt.routes.settings import get_runtime_devices
+
+    payload = get_runtime_devices(user=user, page=1, page_size=100)
+    card = next(d for d in payload["devices"] if str(d.get("credential_id")) == str(cid))
+    assert card["repo_key"] == key_a
+    assert set(card["repo_keys"]) == {key_a, key_b}
