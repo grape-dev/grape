@@ -1219,7 +1219,11 @@ if (_delivery_ctx or _pr_num) else "",
 
     try:
         for evt_type, data in stream_devops_agent(
-            prompt, ws, session_id=oc_session_id, event_type=evt.get("type", ""),
+            prompt, ws, session_id=oc_session_id,
+            # Issue #5030：取键口径统一 type / event_type，空值会传导成 worker env 的
+            # DEVOPS_EVENT_TYPE 缺失（stream_devops_agent 自身另有 issue_opened 兜底）。
+            event_type=str(evt.get("type") or evt.get("event_type") or ""),
+            event_seq=seq,
             backend_name=backend, account=exec_account, bot_token=repo_gitcode_token,
             agent_name=agent_name,
             agent_label=f"[Agent:{agent_type}|repo:{repo_name}|engine:{inst_name}]",

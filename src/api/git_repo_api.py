@@ -2653,7 +2653,8 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
                           allow_cross_issue: bool = False,
                           owner: str = "", repo: str = "", provider: str = "",
                           source_repo: str = "", source_issue: str = "",
-                          cross_link: bool = False):
+                          cross_link: bool = False,
+                          operation_kind: str = "", target_ident: str = ""):
     """Issue #2225：写操作落上游前校验 Issue 号一致性，不一致中止（无线上写入）。
 
     Issue #4446：`allow_cross_issue=True` 不再是无条件旁路——同仓跨单写入需同时满足
@@ -2666,6 +2667,10 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
     repo_key 核验来源仓、在目标仓探测目标 Issue 存在性；未授权跨仓返回
     403 `CROSS_REPO_DENIED`（独立错误码），与跨单一致性冲突的 409 `ISSUE_ASSERT_MISMATCH`
     区分。放行后审计落 source/target repo_key。
+
+    Issue #6690：`operation_kind`（结构化操作类型，不带编号）+ `target_ident`（目标编号）
+    传给告警指标做 (branch, operation) 分桶去重；拦截日志补 originating task
+    （session_key/任务 Issue）与目标号，跨单误写来源可复盘。
 
     返回值：跨仓授权成立时返回上下文（供调用方回填来源链接），否则 None。
     """
@@ -2792,10 +2797,17 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
         log.warning(f"release guard skipped ({operation}): {_e}")
         return None
     if not ok:
-        log.warning(f"release guard blocked {operation}: {message}")
+        # Issue #6690：拦截日志补 originating task（session_key/任务 Issue）与目标号——
+        # pulls update 等跨单拦截的重试循环靠这行回溯来源会话与 PR 号。
+        log.warning(f"release guard blocked {operation}: {message} "
+                    f"(session_key={str((user or {}).get('session_key') or '-')}"
+                    f" task_issue={task_issue if task_issue else '-'}"
+                    f" target_ident={target_ident or target_issue or '-'})")
         try:
             from src.kernel.release_guard_metrics import observe_blocked as _obs
-            _obs(reason, operation=operation)
+            _obs(reason, operation=operation, operation_kind=operation_kind,
+                 target_ident=target_ident or ("" if target_issue is None
+                                               else str(target_issue)))
         except Exception as _me:  # noqa: BLE001 - 指标不可用不得改变 409 契约
             log.debug(f"release guard metrics observe skipped: {_me}")
         if reason == "cross_repo":
@@ -4143,6 +4155,7 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
     # Issue #4844：归并/转交建单（cross_link / source_repo+source_issue）时由服务端回填
     # 来源链接 `owner/repo#N`——来源仓身份取会话 token 的 repo_key，不采信客户端自称。
     _guard_ctx = _release_guard_reject(user, operation="issues create", body=_body,
+                                       operation_kind="issues_create",
                                        allow_cross_issue=body.allow_cross_issue,
                                        owner=owner, repo=repo, provider=p,
                                        source_repo=body.source_repo,
@@ -4320,6 +4333,7 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     _body = body.body or ""
     # Issue #2225：发布前一致性断言——目标 Issue / 正文主语与当前会话任务不一致 → 409。
     _release_guard_reject(user, operation=f"issues update #{number}", target_issue=number,
+                          operation_kind="issues_update", target_ident=str(number),
                           body=_body, allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
     # 端到端全 AI：agent 只能改元数据 + 追加正文；state 变更与正文改写在本端点拒绝
@@ -4561,6 +4575,7 @@ def close_issue(owner: str, repo: str, number: int | str, user: dict = Depends(g
     # 绑定复用 release_guard（Issue #2225/#4933 同一口径：同链/跨单显式授权仍可放行），
     # 与 PATCH 的 state 通道分开——agent 没有改 state=reopen 的能力。
     _release_guard_reject(user, operation=f"issues close #{number}", target_issue=number,
+                          operation_kind="issues_close", target_ident=str(number),
                           owner=owner, repo=repo, provider=p)
     if _is_agent_caller(user):
         log.info(
@@ -4815,6 +4830,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT)
     _guard_ctx = _release_guard_reject(user, operation=f"issues comment #{number}",
                                        target_issue=number,
+                                       operation_kind="issues_comment", target_ident=str(number),
                                        body=body.body or "",
                                        allow_cross_issue=body.allow_cross_issue,
                                        owner=owner, repo=repo, provider=p,
@@ -4901,6 +4917,7 @@ def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: s
     _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT_EDIT)
     _guard_ctx = _release_guard_reject(user, operation=f"issues comment #{number}",
                                        target_issue=number,
+                                       operation_kind="issues_comment", target_ident=str(number),
                                        body=body.body or "",
                                        allow_cross_issue=body.allow_cross_issue,
                                        owner=owner, repo=repo, provider=p,
@@ -4953,7 +4970,8 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     related = list(body.related_issue_nums or [])
     # Issue #2225：发布前一致性断言——PR 标题/正文主语/关联 Issue 与当前会话任务不一致 → 409。
     _release_guard_reject(user, operation="pulls create", title=body.title or "",
-                         body=_body, related_issue_nums=related,
+                          operation_kind="pulls_create",
+                          body=_body, related_issue_nums=related,
                           allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
     # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。
@@ -5431,7 +5449,8 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # Issue #2225：发布前一致性断言（PR 标题/正文主语与当前会话任务一致）。
     # 会话通道不传 allow_cross_issue：该开关会让断言整体短路（#6383 起上面已 403）。
     _release_guard_reject(user, operation=f"pulls update #{number}", title=body.title or "",
-                         body=_body, related_issue_nums=_pr_linked_issue_nums(_pr_detail),
+                          operation_kind="pulls_update", target_ident=str(number),
+                          body=_body, related_issue_nums=_pr_linked_issue_nums(_pr_detail),
                           allow_cross_issue=False if _is_agent else body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
     # Issue #6383：归属判定——断言只拦「声明了他号」的 PR，未声明关联 Issue 且台账无
@@ -5868,6 +5887,7 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     # （QA 结论 / merge readiness / 冲突标记扫描对人机一致生效，不因放开权限而放宽）。
     if _is_agent_caller(user):
         _release_guard_reject(user, operation=f"pulls merge #{number}",
+                              operation_kind="pulls_merge", target_ident=str(number),
                               related_issue_nums=_pr_linked_issue_nums(_pr_detail),
                               owner=owner, repo=repo, provider=p)
         _origin = _pr_origin_task(p, owner, repo, number)
@@ -6073,6 +6093,7 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     # 不做 target 比对：PR 号恒不等于任务 Issue 号，比对无判别力且会误杀全部正常 PR 评论；
     # 伪造跨 Issue 正文由 body 主语锚点拦（与 pulls create/update 同口径）。
     _release_guard_reject(user, operation=f"pulls comment #{number}", body=body.body or "",
+                          operation_kind="pulls_comment", target_ident=str(number),
                           allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
     if "<!-- grape-auto-comment -->" not in _body:

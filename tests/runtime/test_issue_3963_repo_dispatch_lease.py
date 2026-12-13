@@ -405,7 +405,10 @@ def test_permanent_failure_still_fails_with_max_retry_zero(monkeypatch, caplog):
         asyncio.run(S._execute_task(task))
     rows = _exec_rows(TID_BASE + 2)
     assert len(rows) == 1 and rows[0][1] == "failed", rows
-    assert "failed after 0 retries" in caplog.text
+    # 该行恒带 cause/attempts/retry_skip（#3897）；空错误码打
+    # EXEC_FAILED_UNCLASSIFIED 占位（#6694）——失败留痕可归因。
+    assert "status=failed" in caplog.text, caplog.text
+    assert "EXEC_FAILED_UNCLASSIFIED" in caplog.text, caplog.text
     _drop_task(TID_BASE + 2)
 
 

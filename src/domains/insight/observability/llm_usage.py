@@ -58,6 +58,10 @@ _TOKEN_FIELDS: Dict[str, Sequence[str]] = {
 
 _MODEL_SEP_RE = re.compile(r"[\s_]+")
 
+# 模型名缺失/无效的哨兵值（Issue #6456）：写侧归一与读取侧 effective_model
+# 共用——空串在页面上不显示内容、感知不到缺数据，归一后各表面口径一致且可显示。
+MODEL_UNKNOWN = "unknown"
+
 def _to_int(v: Any) -> int:
     if isinstance(v, bool) or v is None:
         return 0
@@ -98,6 +102,17 @@ def normalize_model(name: str) -> str:
 
 def normalize_provider(name: str) -> str:
     return (name or "").strip().lower()
+
+def effective_model(m_key: Any, m_raw: Any = "") -> str:
+    """读取侧统一口径（Issue #6456）：model_key 无效（空/unknown）时回落 model_raw，
+    仍无效返回 ``MODEL_UNKNOWN`` 哨兵。总览占比/引擎面板用它把缺模型名的量级
+    归一成可显示的哨兵行；``task_model_summary`` 不折算哨兵行（哨兵短路配置
+    回落，见其 docstring），两个消费面口径刻意不同。
+    """
+    m = str(m_key or "").strip()
+    if not m or m.lower() == MODEL_UNKNOWN:
+        m = str(m_raw or "").strip()
+    return m or MODEL_UNKNOWN
 
 def stable_seq(source: str, model_key: str, turn: int = 0) -> int:
     """确定性 seq:同一 (source, model, turn) 永远得到同一个值。
@@ -290,7 +305,9 @@ def record_usage(task_id: str, usages: Iterable[Dict[str, Any]], source: str = "
             c = db.cursor()
             for u in items:
                 model_raw = str(u.get("model") or u.get("model_raw") or "")
-                model_key = normalize_model(model_raw) or "unknown"
+                # 取不到模型名归一 MODEL_UNKNOWN 哨兵（Issue #6456）：stable_seq
+                # 只要求 model_key 确定性，哨兵同样稳定，幂等不受影响。
+                model_key = normalize_model(model_raw) or MODEL_UNKNOWN
                 turn = _to_int(u.get("turn"))
                 seq = stable_seq(source, model_key, turn)
                 tok = normalize_tokens(u)
@@ -333,24 +350,31 @@ def task_model_summary(task_id: str, runtime_id: int = 0) -> Dict[str, Any]:
     取值优先级：
     1. 实际使用模型：obs_llm_usage WHERE task_id=? AND run_kind='task'，按 model_key 聚合
        SUM(input_tokens+output_tokens) 降序取主模型；并列时按 model_key 字典序升序兜底，
-       同一任务重复请求结果稳定不抖动。model_key 为空或 unknown 时用 model_raw，两者皆空的行跳过。
+       同一任务重复请求结果稳定不抖动。model_key 无效（空/unknown）回落 model_raw，
+       key 与 raw 皆无效的行**跳过**（不折算哨兵——折算会让第 2 层恒不可达）。
        source='usage'。
     2. 配置模型回落：runtime_id 关联 agent_runtimes.model_name（缺列/空值跳过），source='config'。
     3. 皆空：model=''、source='unknown'，前端统一占位。
 
-    返回 {"model": str, "source": 'usage'|'config'|'unknown', "models": [{model, tokens, input, output}](top3)}。
+    返回 {"model": str, "source": 'usage'|'config'|'unknown',
+    "models": [{model, tokens, input, output}](top3), "usage_present": bool}。
+    ``usage_present``：该任务在台账里是否落过用量行（与模型名有效与否无关）——
+    落过行但全部缺名的任务由它区分「已采集缺名」与「一行都没落」。
     安全：只返回模型名字符串与 token 数，SELECT 不触及 base_url/api_key/provider 凭据。
     token 占比口径固定为 input+output（不含 cache/reasoning），与 #1229 看板一致。
     """
     agg: Dict[str, int] = {}
     agg_in: Dict[str, int] = {}
     agg_out: Dict[str, int] = {}
+    usage_present = False
     try:
         for r in task_usage(task_id):
-            mk = (r.get("model_key") or "").strip()
-            if not mk or mk.lower() == "unknown":
-                mk = (r.get("model_raw") or "").strip()
-            if not mk:
+            usage_present = True
+            mk = effective_model(r.get("model_key"), r.get("model_raw"))
+            if mk == MODEL_UNKNOWN:
+                # 取不到真实模型名的行不折算进聚合：折算会让下面 `if agg` 恒命中，
+                # 「配置模型回落」层在任何一条缺模型名行面前成为死代码。
+                # 占位交给终端的 source='unknown' 分支 + 前端 i18n。
                 continue
             in_toks = int(r.get("input_tokens") or 0)
             out_toks = int(r.get("output_tokens") or 0)
@@ -362,7 +386,7 @@ def task_model_summary(task_id: str, runtime_id: int = 0) -> Dict[str, Any]:
         log.warning(f"llm_usage: task_model_summary usage agg failed task={task_id}: {e}")
     if agg:
         ranked = sorted(agg.items(), key=lambda kv: (-kv[1], kv[0]))
-        return {"model": ranked[0][0], "source": "usage",
+        return {"model": ranked[0][0], "source": "usage", "usage_present": True,
                 "models": [{"model": m, "tokens": _plain(t),
                             "input": _plain(agg_in.get(m, 0)),
                             "output": _plain(agg_out.get(m, 0))}
@@ -375,10 +399,12 @@ def task_model_summary(task_id: str, runtime_id: int = 0) -> Dict[str, Any]:
             from src.domains.runtime import public as runtime_public
             name = runtime_public.runtime_model_name_any(int(runtime_id))
             if name:
-                return {"model": name, "source": "config", "models": []}
+                return {"model": name, "source": "config", "models": [],
+                        "usage_present": usage_present}
     except Exception as e:
         log.warning(f"llm_usage: task_model_summary config fallback failed task={task_id}: {e}")
-    return {"model": "", "source": "unknown", "models": []}
+    return {"model": "", "source": "unknown", "models": [],
+            "usage_present": usage_present}
 
 def _plain(v: Any) -> Any:
     """pymysql 会把 SUM/REAL 列返回成 Decimal——转成 JSON 可序列化的原始类型。"""

@@ -1,8 +1,8 @@
-"""引擎健康探测：每 10 分钟对各 runtime 引擎发起 CLI/ACP 测试对话。
+"""引擎健康探测：每 30 分钟对各 runtime 引擎发起 CLI/ACP 测试对话。
 
-[P0b B5 探活合一] 探活分派单点化：本模块只保留循环策略（10 分钟防抖、
+[P0b B5 探活合一] 探活分派单点化：本模块只保留循环策略（周期防抖、
 结果内存表、ops/overview 读取），探活知识全部在 descriptor
-（probe.mode/impl/command）+ probe_dispatch 单点——worker 侧 10 分钟循环
+（probe.mode/impl/command）+ probe_dispatch 单点——worker 侧周期循环
 走同一分派器，双表/双名字分支漂移（worker 缺 atomcode、insight 缺
 dsh/cursor/hwcloud，互补缺口实证）自此不可能发生。
 
@@ -24,8 +24,14 @@ log = logging.getLogger("devops-bot")
 # 属循环策略，留本模块。
 
 from src.domains.runtime.engine import probe_dispatch as _probe_dispatch
+from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
 
-_PROBE_INTERVAL = 600  # 10 分钟
+# Issue #6187（D）：循环周期与 worker 侧 `_PROBE_INTERVAL` 走同一解析函数——
+# 两个驱动跑同一探活实现，频率不同源会互相抵消降噪收益（且 server 侧旧值 600s
+# 与 worker 新值 1800s 并存时，Hermes 会话噪声仍按 600s 节奏产生一次 prompt）。
+# 复审 F2：此前只取共享缺省常量、不读 RUNTIME_PROBE_INTERVAL，运维调频只作用于
+# worker 与新鲜窗口（2/3）；改为同一函数后 env 覆盖对 insight 驱动同样生效。
+_PROBE_INTERVAL = resolve_probe_interval_seconds()
 
 # 探测结果：{engine_name: {"status": "ok"/"fail"/"pending", "latency": 秒, "last_probe": ISO, "error": str}}
 _probe_results: dict = {}
@@ -47,7 +53,7 @@ def _probe_engine(engine_name: str, cli_path: str) -> dict:
 
 
 def _probe_loop():
-    """后台探测循环：每 10 分钟对所有本机引擎发起测试对话。"""
+    """后台探测循环：每 _PROBE_INTERVAL（缺省 30 分钟）对所有本机引擎发起测试对话。"""
     global _last_probe_time, _probing
     while True:
         if _probing:
@@ -90,7 +96,7 @@ def start_probe():
     _probe_started = True
     _probe_thread = threading.Thread(target=_probe_loop, daemon=True, name="engine-probe")
     _probe_thread.start()
-    log.info("Engine probe thread started (10min interval)")
+    log.info(f"Engine probe thread started ({_PROBE_INTERVAL}s interval)")
 
 
 def get_probe_results() -> dict:

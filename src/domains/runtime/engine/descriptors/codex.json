@@ -24,7 +24,7 @@
       "hello"
     ]
   },
-  "model_config_path": "~/.codex/config.toml",
+  
   "usage_retry": false,
   "device_known": true,
   "capabilities": {

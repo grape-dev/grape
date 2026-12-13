@@ -15,6 +15,9 @@ blocked ...")`——四种因由（target/anchor/title/related）混在同一行
   收集器同步计数，互不影响；
 - 突增告警不依赖 Prometheus：worker 进程不暴露 /metrics，因此达阈值时同时打一条
   ERROR 结构化日志 `RELEASE_GUARD_ALERT`（Loki 可检索），两条通道都不断。
+- Issue #6690：告警按 `(branch, operation_key)` 分桶去重——同一分桶一个窗口内最多
+  一条 ERROR（计数作字段），窗口不区分 operation 的全局单窗口会让一处噪音操作
+  污染全局、其他 operation 连带报警。
 
 branch 限枚举（控制标签基数）：target / anchor / title / related，未知一律 other。
 """
@@ -53,10 +56,24 @@ _ALERT_LOG_TAG = "RELEASE_GUARD_ALERT"
 _LOCK = threading.Lock()
 # 已注册的 registry 及其收集器：[{"registry", "blocked"}]
 _INSTALLS: list[dict] = []
-# 滑动窗口：进程内最近 WINDOW 秒的拦截时间戳（monotonic），用于突增告警
+# 滑动窗口：进程内最近 WINDOW 秒的拦截时间戳（monotonic），用于 window_count 汇总
 _WINDOW: deque = deque()
 # 每个 branch 的窗口内计数（便于日志/测试直接读取，不依赖 Prometheus 抓取）
 _BRANCH_WINDOW: dict[str, int] = {}
+# 告警去重状态（Issue #6690）：键 (branch, operation_key) → {"events": deque, "alerted": bool}。
+# 同一窗口内首次越阈发一条 ERROR，后续拦截每次以 INFO 记一条（仅降级、不采样）；
+# 键的事件全部出窗后状态随之清除，窗口滚动后可再次告警。
+_KEY_WINDOWS: dict[tuple[str, str], dict] = {}
+
+
+def _operation_key(operation_kind: str, operation: str) -> str:
+    """告警分桶键（Issue #6690）：优先结构化 operation_kind，缺省由 operation 前缀归一。"""
+    kind = (operation_kind or "").strip()
+    if kind:
+        return kind
+    text = (operation or "").strip()
+    head = text.split("#", 1)[0].strip() if text else ""
+    return "_".join(head.split()) if head else ""
 
 
 def install(registry: Any) -> bool:
@@ -110,31 +127,62 @@ def _prune(now: float) -> None:
         _WINDOW.popleft()
 
 
-def observe_blocked(branch, operation: str = "", threshold: int | None = None) -> dict:
-    """记录一次拦截，返回 {branch, window_count, threshold, alert}。
+def observe_blocked(branch, operation: str = "", operation_kind: str = "",
+                    target_ident: str = "", threshold: int | None = None) -> dict:
+    """记录一次拦截，返回 {branch, operation_key, window_count, threshold, alert}。
 
-    计数写所有已安装 registry；滑动窗口按进程维度累加，达阈值时 alert=True，
-    调用方据此打一条 `RELEASE_GUARD_ALERT` ERROR 行。
+    计数写所有已安装 registry；滑动窗口按 (branch, operation_key) 分桶（Issue #6690：
+    进程级单窗口会让一处噪音操作污染全局，其他 operation 连带报警）。同桶首次越阈
+    打一条 `RELEASE_GUARD_ALERT` ERROR（计数作字段），同窗口后续拦截仅以 INFO 采样
+    更新计数，不再重复 ERROR；窗口滚动后分桶状态清零、可再次告警。
     """
     b = _norm_branch(branch)
+    op_key = _operation_key(operation_kind, operation)
     thr = alert_threshold() if threshold is None else max(1, int(threshold))
     now = time.monotonic()
+    emitted = False
     with _LOCK:
         for inst in _INSTALLS:
             inst["blocked"].labels(branch=b).inc()
         _prune(now)
         _WINDOW.append(now)
         _BRANCH_WINDOW[b] = _BRANCH_WINDOW.get(b, 0) + 1
-        n = len(_WINDOW)
-    result = {"branch": b, "window_count": n, "threshold": thr, "alert": n > thr}
-    if result["alert"]:
+        bucket = _KEY_WINDOWS.setdefault((b, op_key), {"events": deque(), "alerted": False})
+        events = bucket["events"]
+        while events and now - events[0] > DEFAULT_WINDOW_SECONDS:
+            events.popleft()
+        if not events and bucket["alerted"]:
+            bucket["alerted"] = False  # 分桶事件已全部出窗：窗口滚动，去重状态清零
+        events.append(now)
+        n = len(events)
+        emitted = n > thr and not bucket["alerted"]
+        if emitted:
+            bucket["alerted"] = True
+    result = {"branch": b, "operation_key": op_key, "window_count": n,
+              "threshold": thr, "alert": emitted}
+    if emitted:
         try:
             from src.kernel.config import log
 
             log.error(
                 f"{_ALERT_LOG_TAG} release guard blocked {n} times in "
                 f"{DEFAULT_WINDOW_SECONDS}s (threshold>{thr}) "
-                f"branch={b} operation={operation or '-'}"
+                f"branch={b} operation_key={op_key or '-'} "
+                f"operation={operation or '-'} target_ident={target_ident or '-'} "
+                f"window_count={n}"
+            )
+        except Exception:  # pragma: no cover - 日志不可用不得影响主流程
+            pass
+    elif n > thr:
+        try:
+            from src.kernel.config import log
+
+            log.info(
+                f"{_ALERT_LOG_TAG} release guard blocked {n} times in "
+                f"{DEFAULT_WINDOW_SECONDS}s (threshold>{thr}) "
+                f"branch={b} operation_key={op_key or '-'} "
+                f"operation={operation or '-'} target_ident={target_ident or '-'} "
+                f"window_count={n} (deduped: alert already raised this window)"
             )
         except Exception:  # pragma: no cover - 日志不可用不得影响主流程
             pass
@@ -152,10 +200,11 @@ def window_count(branch=None) -> int:
 
 
 def reset_window() -> None:
-    """清空滑动窗口与分 branch 计数（测试与运维复位用）。"""
+    """清空滑动窗口与分 branch/operation 计数（测试与运维复位用）。"""
     with _LOCK:
         _WINDOW.clear()
         _BRANCH_WINDOW.clear()
+        _KEY_WINDOWS.clear()
 
 
 def reset_installs() -> None:

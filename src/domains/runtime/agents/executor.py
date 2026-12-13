@@ -749,7 +749,7 @@ def _oom_kill_evidence() -> bool:
 def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 account, user_id, env_extra, bot_token, user_token,
                 agent_name, agent_label, max_exec_seconds,
-                repo_key: str = "") -> Generator:
+                repo_key: str = "", event_seq: int = 0) -> Generator:
     """ACP 引擎统一入口（P0a A3，2026-11-13 spec：三份同构 _stream_*_acp 收敛）。
 
     分派判定 = backend 自报 acp_backend() 能力钩子（与引擎名解耦，duck-typed；
@@ -803,7 +803,8 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     sanitize_engine_env(env)
     _apply_runtime_env_contract(env, event_type=event_type, account=account,
                                 repo_key=repo_key, label=label,
-                                backend_name=(getattr(backend, "name", "") or ""))
+                                backend_name=(getattr(backend, "name", "") or ""),
+                                event_seq=event_seq)
 
     # 任务级 env 合并完成后的收尾钩子（aishell 形态；同原通用 CLI 路径语义）：
     # aishell（dsh 框架）会 scrub env 里 /TOKEN/i 变量，prepare_env 把
@@ -1070,6 +1071,11 @@ _RUNTIME_CONTRACT_ENV = (
 # Issue #3905：issue 任务的三变量（DEVOPS_EVENT_TYPE 恒有值，不参与「全缺」判定）
 _RUNTIME_CONTRACT_ISSUE_VARS = ("ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH")
 
+# Issue #5030：按适用性降级的条件变量——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域任务、
+# 事件无 issue 行）/ 卡片未建时确无卡片 id 可取。GRAPE_WORK_BRANCH 的「无场景基线」
+# 已由 Issue #6419 的声明一致性告警接管（显式告警、以声明为准补齐），不再降级。
+_RUNTIME_CONTRACT_NOT_APPLICABLE_ENV = ("GRAPE_ISSUE_ID",)
+
 # 连续「三变量全缺」的告警阈值：单条任务缺变量只是 WARNING（24h 949 条淹没在噪声里），
 # 连续 N 次全缺说明派发侧整条链路丢 env（正是 #3905 的生产形态），必须升级为 ERROR。
 RUNTIME_CONTRACT_STREAK_ALERT = int(os.environ.get("GRAPE_ENV_CONTRACT_STREAK_ALERT", "10") or 10)
@@ -1145,6 +1151,10 @@ def _record_contract_missing(missing: list, backend_name: str, label: str,
     ``full_missing=false`` 就把进程级单计数清零、且跨 backend/agent_type 混合累计，
     混合流量下「连续 N 次三变量全缺」可能永不触发。改为按 ``(backend, agent_type)``
     分桶、非 issue 域直接跳过。
+
+    Issue #5030（PR 审查 Optional）：全缺判定只用 ``missing``（真缺失）。按适用性降级的
+    条件变量已由调用方从 ``missing`` 排除，不能再以「所有空值变量」凑 full_missing，
+    否则 PR 伪卡片/无场景任务的「结构性不适用」会误触连续全缺 ERROR。
     """
     agent_type = _runtime_agent_type(label)
     try:
@@ -1180,6 +1190,26 @@ def _runtime_label_kind(label: str) -> str:
     autopilot 标签内层是 issue，单看 ``_runtime_agent_type`` 会误判为 Issue 域。
     """
     return _runtime_label_head(label)[0]
+
+
+def _record_contract_not_applicable(skipped: list, backend_name: str, label: str) -> None:
+    """Issue #5030（PR 架构复审 F1）：不适用变量独立结构化计数。
+
+    分级把「结构性不适用」降到 debug 后，它与「真缺失被误降级」在生产日志上不可区分
+    （日志等级 ≥ INFO 时 debug 不入 Loki）。这里按与 missing 相同的
+    (backend, agent_type, var) 维度计数，让两类分布可对比观测；指标失败只降级 debug。
+    """
+    if not skipped:
+        return
+    agent_type = _runtime_agent_type(label)
+    try:
+        from src.domains.insight.observability import (
+            record_runtime_env_contract_not_applicable,
+        )
+        for _name in skipped:
+            record_runtime_env_contract_not_applicable(backend_name, agent_type, _name)
+    except Exception as _obs_e:  # noqa: BLE001 - 指标失败只降级 debug
+        log.debug(f"runtime env contract not-applicable metric forward failed: {_obs_e}")
 
 
 def _runtime_contract_scope(env: dict, event_type: str, agent_type: str = "",
@@ -1296,25 +1326,59 @@ def _fill_repo_identity_env(env: dict, *, repo_key: str = "", label: str = "",
             env[key] = value
 
 
+def _grade_contract_vars(env: dict, scope, not_applicable,
+                        *, repo_key: str = "") -> tuple[list[str], list[str]]:
+    """按适用性对契约变量分级，返回 ``(missing, skipped)``。
+
+    - ``missing``：真正缺失、须 WARNING 并计入缺失指标；
+    - ``skipped``：条件不适用（PR 伪卡片 / 卡片未建的 GRAPE_ISSUE_ID），只打
+      debug 并计入独立「不适用」计数；
+    无仓库上下文的通用 chat 任务不把仓库三变量视为必需；仓库三变量在有仓库上下文时
+    仍属必需，缺失进 ``missing``。
+    """
+    _has_repo_context = bool(
+        any((env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV)
+        or ((repo_key or "").strip()
+            and not (repo_key or "").strip().startswith("chat:"))
+    )
+    absent = []
+    missing = []
+    for name in scope:
+        if (env.get(name) or "").strip():
+            continue
+        if name in _REPO_IDENTITY_ENV and not _has_repo_context:
+            continue
+        absent.append(name)
+        if name in _RUNTIME_CONTRACT_NOT_APPLICABLE_ENV and name in not_applicable:
+            continue
+        missing.append(name)
+    skipped = [n for n in absent if n not in missing]
+    return missing, skipped
+
+
 def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str = "",
                                 repo_key: str = "", label: str = "",
-                                backend_name: str = "") -> dict:
-    """任务级 env 合并后统一补齐运行时契约变量（Issue #2395 / #4363）。
+                                backend_name: str = "", event_seq: int = 0) -> dict:
+    """任务级 env 合并后统一补齐运行时契约变量（Issue #2395 / #4363 / #5030）。
 
     - DEVOPS_EVENT_TYPE 以本次真实 event_type 为权威值（覆盖 env_extra 中的空串/旧值）；
     - ACCOUNT 缺失时回退调用方 account，但拒绝把仓库标识（含 `/`/`:`）误当账号；
     - GRAPE_ISSUE_ID 缺失时按 ISSUE_NUMBER（仓库 Issue 编号）解析内部卡片 id，
       语义与 ISSUE_NUMBER 区分：前者是 issue 表主键，后者是仓库 Issue 编号；
-    - GRAPE_WORK_BRANCH 缺失时回退场景配置（与 event_pipeline 同源）：回退查询按
-      **仓库 Issue 编号**（ISSUE_NUMBER）索引 issue 表，不得用内部卡片 id（GRAPE_ISSUE_ID）——
-      后者是 issue 表主键，命中恒错键会让场景回退恒空；
+    - GRAPE_WORK_BRANCH 缺失/不一致时以场景声明为准补齐并显式告警（Issue #6419，
+      见 ``_injected_wb``/``_declared_wb`` 一致性校验；查询故障经 strict=True 上抛）；
     - REPO_FULL_NAME/REPO_OWNER/REPO_NAME 逐变量 setdefault 补齐（derive_repo_identity
       同源派生，不再以 REPO_OWNER 存在性为整块闸门）。
     - GRAPE_AUTH_READY 不在本函数推导：就绪标记统一由装配入口在凭据就绪后发布
       （``_publish_auth_ready``），避免同一判据多处实现、语义分叉（#6562）。
     任一必需变量仍缺失 → WARNING（只列变量名 + 引擎/agent 标签，不打印值），不阻断；
-    Issue #3905：非 Issue 域任务（autopilot / chat）只校验 DEVOPS_EVENT_TYPE + ACCOUNT
-    （见 ``_runtime_contract_scope``），缺失同时进结构化指标，连续三变量全缺升级 ERROR。
+    Issue #3905 / #6299：非 Issue 域任务（autopilot / chat）只校验 DEVOPS_EVENT_TYPE +
+    ACCOUNT（见 ``_runtime_contract_scope`` 显式 agent_type/label_kind 分级），缺失同时
+    进结构化指标，连续三变量全缺升级 ERROR。
+    Issue #5030：**告警按适用性分级**——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域任务、事件
+    无 issue 行）/卡片未建时视为「不适用」，只打 debug、不计缺失，另记独立结构化计数；
+    其余变量（DEVOPS_EVENT_TYPE / ACCOUNT / 仓库三元组 / GRAPE_WORK_BRANCH）缺失仍打
+    WARNING，文案带 seq / task_id / issue / backend 便于定位。
     """
     if event_type:
         env["DEVOPS_EVENT_TYPE"] = event_type
@@ -1322,17 +1386,29 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         candidate = (account or "").strip()
         if candidate and "/" not in candidate and ":" not in candidate:
             env["ACCOUNT"] = candidate
+    # Issue #5030：两个「条件适用」变量的不适用标记——只有确实无从取值时才置位，
+    # 解析异常（真故障）保持 applicable，继续按缺失告警。
+    _not_applicable = set()
     if not (env.get("GRAPE_ISSUE_ID") or "").strip():
         issue_number = str(env.get("ISSUE_NUMBER") or "").lstrip("#").strip()
         if issue_number and repo_key:
             try:
                 from src.domains.runtime.pipeline.event_pipeline import resolve_issue_card_id
-                card_id = resolve_issue_card_id(repo_key, issue_number)
+                # Issue #5030（PR 审查 Required）：strict=True 让查询故障抛到外层 except
+                # 走 WARNING；仅「查无卡片」返回空串才置 not_applicable，不得把真故障
+                # 静默成 debug。
+                card_id = resolve_issue_card_id(repo_key, issue_number, strict=True)
                 if card_id:
                     env["GRAPE_ISSUE_ID"] = card_id
+                else:
+                    # 事件无 issue 行（PR 伪卡片 / 卡片未建）→ 卡片 id 不适用
+                    _not_applicable.add("GRAPE_ISSUE_ID")
             except Exception as exc:
                 log.warning(f"{label}runtime env contract: GRAPE_ISSUE_ID resolve failed "
                             f"(backend={backend_name or '-'}): {exc}")
+        elif str(env.get("PR_NUMBER") or "").strip():
+            # PR 域任务（PR 伪卡片）：事件本身没有 issue 行，卡片 id 不适用
+            _not_applicable.add("GRAPE_ISSUE_ID")
     # Issue #6419：GRAPE_WORK_BRANCH 与派发声明（场景配置 work_branch）的一致性校验。
     # 派发侧已按场景配置注入；这里以同一份场景声明复核，缺失/不一致时显式告警并以
     # 声明为准补齐——绝不静默回退仓库默认分支，也不让注入值与声明口径漂移。
@@ -1385,35 +1461,38 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     _agent_type = _runtime_agent_type(label)
     _scope = _runtime_contract_scope(env, event_type, agent_type=_agent_type,
                                      label_kind=_runtime_label_kind(label))
-    # 仓库三变量只在存在仓库上下文时视为必需：无仓库的通用 chat 任务不注入仓库身份
-    # 属正常，不能刷 contract missing 噪声（「补齐失败才告警」）。
-    _has_repo_context = bool(
-        any((env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV)
-        or ((repo_key or "").strip() and not (repo_key or "").strip().startswith("chat:"))
-    )
-    missing = [
-        name for name in _scope
-        if not (env.get(name) or "").strip()
-        and not (name in _REPO_IDENTITY_ENV and not _has_repo_context)
-    ]
+    _missing, _skipped = _grade_contract_vars(env, _scope, _not_applicable,
+                                              repo_key=repo_key)
     # Issue #6299：告警行携带 task_id / issue_id / repo / backend / agent_type / event_type，
     # 让「哪个任务、哪条 Issue、哪个后端」可按结构化字段回溯（此前只能靠日志文本 grep）。
     # 仍不进 Prometheus 标签（repo/issue 高基数，指标维度只放 backend/agent_type/var）。
+    # Issue #5030：另带 event_seq，与 worker 侧回填日志同键可对账。
     _alert_task_id = str(env.get("GRAPE_TASK_ID") or "").strip()
     _alert_issue_id = str(env.get("GRAPE_ISSUE_ID") or "").strip()
     _alert_repo = str(env.get("REPO_FULL_NAME") or repo_key or "").strip()
     _alert_event_type = str(event_type or env.get("DEVOPS_EVENT_TYPE") or "").strip()
-    _alert_dims = (f"task_id={_alert_task_id or '-'} issue_id={_alert_issue_id or '-'} "
-                   f"repo={_alert_repo or '-'} backend={backend_name or '-'} "
-                   f"agent_type={_agent_type} event_type={_alert_event_type or '-'}")
-    if missing:
-        log.warning(f"{label}runtime env contract missing: missing={','.join(missing)} "
+    _alert_dims = (f"seq={event_seq or '-'} task_id={_alert_task_id or '-'} "
+                   f"issue_id={_alert_issue_id or '-'} repo={_alert_repo or '-'} "
+                   f"backend={backend_name or '-'} agent_type={_agent_type} "
+                   f"event_type={_alert_event_type or '-'}")
+    if _skipped:
+        # Issue #5030：不适用变量只留 debug（不参与 WARNING / 缺失计数）；
+        # F1：另记独立结构化计数，保证「不适用」与「真缺失」在监控上可区分。
+        log.debug(f"{label}runtime env contract not applicable: {','.join(_skipped)} "
+                  f"({_alert_dims})")
+        _record_contract_not_applicable(_skipped, backend_name, label)
+    if _missing:
+        log.warning(f"{label}runtime env contract missing: missing={','.join(_missing)} "
                     f"({_alert_dims}); task continues with degraded env")
         # Issue #3905：单行 WARNING 无法聚合/告警 → 结构化计数（backend/agent_type/var）
         # + 连续三变量全缺升级 ERROR（派发侧整链丢 env 的确定性信号）。
         # 连续计数只统计 Issue 域任务（autopilot/chat 无 ISSUE 变量，不得稀释告警）。
-        _record_contract_missing(missing, backend_name, label,
-                                 issue_scoped=(_scope == _RUNTIME_CONTRACT_ENV), dims=_alert_dims)
+        # Issue #5030（PR 审查 Optional）：全缺判定只用 missing（真缺失），条件不适用
+        # 变量已从 missing 排除——若用 absent，PR 伪卡片任务会凑出误报 ERROR，
+        # 稀释「派发整链丢 env」主信号。
+        _record_contract_missing(_missing, backend_name, label,
+                                 issue_scoped=(_scope == _RUNTIME_CONTRACT_ENV),
+                                 dims=_alert_dims)
     # Issue #6562：认证就绪记号由装配入口在凭据真正就绪后统一发布（见 _publish_auth_ready）；
     # 契约层不再自行推导——避免同一判据在三处实现、语义相反。
     return env
@@ -1727,7 +1806,8 @@ def stream_devops_agent(prompt: str, cwd: str, session_id: str = "",
                         agent_label: str = "",
                         backend_name: str = "",
                         repo_key: str = "",
-                        max_exec_seconds: int = 600) -> Generator:
+                        max_exec_seconds: int = 600,
+                        event_seq: int = 0) -> Generator:
     """devops 事件语义专用执行器：以仓库身份运行（P2：不注入 VCS 平台 token）。
 
     repo_user_id 为仓库归属用户（仅用于注入云凭据），与 chat 用户 token 严格分离——
@@ -1740,6 +1820,7 @@ def stream_devops_agent(prompt: str, cwd: str, session_id: str = "",
         agent_name=agent_name, agent_label=agent_label,
         repo_key=repo_key,
         max_exec_seconds=max_exec_seconds,
+        event_seq=event_seq,
     )
 
 
@@ -1752,7 +1833,8 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
                  agent_label: str = "",
                  repo_key: str = "",
                  max_exec_seconds: int = 600,
-                 model_retry_max: int = 0) -> Generator:
+                 model_retry_max: int = 0,
+                 event_seq: int = 0) -> Generator:
     """流式执行 Agent（public wrapper）。
 
     dsh 在通用 CLI 分支创建的 token 文件必须在整个生成器生命周期结束后清理，
@@ -1774,7 +1856,7 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
             agent_name=agent_name, agent_label=agent_label,
             repo_key=repo_key, max_exec_seconds=max_exec_seconds,
             model_retry_max=model_retry_max,
-            _auth_state=_auth_state,
+            _auth_state=_auth_state, event_seq=event_seq,
         )
     finally:
         if _auth_state.get("prepare_env_attempted"):
@@ -1793,7 +1875,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                        repo_key: str = "",
                        max_exec_seconds: int = 600,
                        model_retry_max: int = 0,
-                       _auth_state: dict | None = None) -> Generator:
+                       _auth_state: dict | None = None,
+                       event_seq: int = 0) -> Generator:
     """流式执行 Agent，yield 事件。agent_label 用于日志区分（如 [Agent:issue|repo:owner/repo]）。
 
     **会话失效自动重建**：当 opencode 会话在服务端已不存在（如被清理/误删）时，
@@ -1818,7 +1901,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             prompt, cwd, session_id, event_type, backend,
             account, user_id, env_extra, bot_token, user_token,
             agent_name, agent_label, max_exec_seconds,
-            repo_key=repo_key,
+            repo_key=repo_key, event_seq=event_seq,
         )
         return
 
@@ -1840,7 +1923,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     _auth_file_channel = _backend_auth_file_channel(backend)
     _apply_runtime_env_contract(env, event_type=event_type, account=account,
                                 repo_key=repo_key, label=label,
-                                backend_name=(getattr(backend, "name", "") or ""))
+                                backend_name=(getattr(backend, "name", "") or ""),
+                                event_seq=event_seq)
 
     # 任务级 env 合并完成后的收尾钩子（可选，backend 自行实现）。
     # dsh 在这里把 GRAPE_SESSION_TOKEN 落成 0600 临时文件 + GRAPE_AUTH_FILE，

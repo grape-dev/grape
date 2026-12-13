@@ -3305,6 +3305,17 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
             log.warning(f"enqueue: event_seq domain check failed repo={repo_key}: {_seq_e}")
     from src.domains.runtime.engine.run_identity import new_unique_task_id
     task_id = new_unique_task_id()
+    # Issue #5030：调用方未传 event_type 时按 event_seq 从 events 回查兜底（与直派
+    # _create_direct_task / _create_failed_task 的落库口径一致）。历史调用方（重派、
+    # 订阅、chat 复用）里存在 event_type 缺省或空串的路径，空值会传导成 worker env 的
+    # DEVOPS_EVENT_TYPE 缺失。兜底查询失败只记日志并按空值继续，不阻断入队。
+    if not (event_type or "").strip() and event_seq:
+        from src.domains.runtime.event_store import resolve_event_type_for_seq
+        event_type, _event_type_hit = resolve_event_type_for_seq(
+            event_seq, context=f"enqueue_task task={task_id}: event_type backfill")
+        if _event_type_hit:
+            log.info(f"enqueue_task: event_type backfilled from events "
+                     f"seq={event_seq} -> {event_type} (task {task_id})")
     # 双池互斥（Issue #1208 补漏，2026-11-18）：selector 与 id/uid 池三列语义互斥，但重派
     # 终态重建路径会「重读场景 id 池 + 原样透传旧任务的 pool_selector」，使同一行同时挂两套
     # 圈池语义 —— claim 第③级 selector 守卫排除池内引擎、池过滤又排除池外引擎，任务永远
@@ -3918,6 +3929,32 @@ def _env_visibility_allows(runtime_id, *, cursor=None, now: float | None = None,
     return False
 
 
+def _backfill_claim_event_type(task: dict | None, source: str) -> dict | None:
+    """Issue #5030（PR 架构复审 F2）：claim 响应下发权威 event_type。
+
+    原有读侧兜底 `agent._backfill_task_event_type` 在 **worker 进程内**按 event_seq 查
+    events——远端 worker 无 MySQL、本地 sqlite 的 managed_repos/events 为空表形态，
+    存量空值任务行被远端 worker 领取时回填可能恒不命中。claim/claim_by_tag 由控制面
+    执行（持有 runtime 库读权限），在这里把事件真实类型注入响应 task dict（不落库），
+    让远端 worker 的 `task.event_type` 直接有值，无需依赖本地 events 可读性。
+
+    仅在 task.event_type 为空时触发单条主键点查；查询失败只记日志，不影响认领。
+    """
+    if not task or (task.get("event_type") or "").strip():
+        return task
+    seq = task.get("event_seq") or 0
+    if not seq:
+        return task
+    from src.domains.runtime.event_store import resolve_event_type_for_seq
+    _value, _hit = resolve_event_type_for_seq(
+        seq, context=f"{source} task={task.get('id') or ''}: event_type backfill")
+    if _hit:
+        task["event_type"] = _value
+        log.info(f"{source}: event_type backfilled from events seq={seq} -> {_value} "
+                 f"(task {task.get('id') or ''}, was empty; dispatched to worker)")
+    return task
+
+
 def claim(runtime_id, expected_task_id=None, expected_event_seq=None, deterministic_only: bool = False) -> dict | None:
     """原子抢单 + 串行槽（见 multi-issue-isolation-design.md §3.3 / concurrency-design.md §2.3）。
 
@@ -4325,7 +4362,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 record_dispatch_receipt(_ev[0], [RECEIPT_PICKED, RECEIPT_STARTED])
             except Exception as _re:
                 log.warning(f"claim: dispatch receipt failed seq={_ev[0]}: {_re}")
-        task = get_task(task_id)
+        task = _backfill_claim_event_type(get_task(task_id), "claim")
         if task:
             task["status"] = "running"
             # session 引擎守卫（worker 兜底层）：任务带的续接指针若由异构引擎产出（如
@@ -5622,7 +5659,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             record_dispatch_receipt(_ev[0], [RECEIPT_PICKED, RECEIPT_STARTED])
         except Exception as _re:
             log.warning(f"claim_by_tag: dispatch receipt failed seq={_ev[0]}: {_re}")
-    task = get_task(task_id)
+    task = _backfill_claim_event_type(get_task(task_id), "claim_by_tag")
     if task:
         task["status"] = "running"
         # session 引擎守卫（worker 兜底层，与 claim() 同款）：广播任务 claim 时才确定

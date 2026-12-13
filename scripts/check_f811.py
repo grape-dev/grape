@@ -24,6 +24,9 @@ rc=1、stderr=`No module named ruff`）也不得解析成「0 处命中」，一
     python3 scripts/check_f811.py --list           # 打印全部命中明细
     python3 scripts/check_f811.py --update-baseline  # 收紧基线（仅在命中数下降时）
     python3 scripts/check_f811.py tests            # 指定扫描根（默认 src）
+
+退出码契约（Issue #6518，check-all.sh 按此分类）：
+    0 = 通过；1 = F811 超基线（代码违规，或执行类错误 fail-closed）；2 = ruff 环境缺失。
 """
 from __future__ import annotations
 
@@ -41,12 +44,21 @@ BASELINE = REPO / "configs" / "f811_baseline.json"
 # 缺 ruff 时的统一提示：既给「本解释器装依赖」也给「换/注入带 ruff 的 PATH」两条修复路径
 # （Issue #5329：QA 工位解释器缺 ruff，make lint 恒红且报错不可操作）。
 _MISSING_RUFF_MSG = (
-    "ruff 不可用（当前解释器未安装，且 PATH 上找不到 ruff）→ 门禁显式失败，不跳过；"
+    "ruff 不可用（当前解释器未安装，且 PATH 上找不到 ruff）→ 环境缺失（退出码 2，"
+    "不判为代码违规）；"
     f"修复一：{sys.executable} -m pip install -e '.[dev]'"
     "（或 pip install 'ruff>=0.6,<0.18'）装到当前解释器；"
     "修复二：换用已装 ruff 的解释器/venv 运行本脚本，或把其 bin 目录加入 PATH"
     '（如 export PATH="/path/to/venv/bin:$PATH"）走 PATH 注入。'
 )
+
+
+class RuffMissing(RuntimeError):
+    """ruff 环境缺失（解释器未装且 PATH 上无 ruff）。
+
+    与执行类错误（ruff 崩溃 / 输出不可解析 / 0 个 Python 文件）分开：前者是环境问题，
+    main() 以退出码 2 报告，调用方（check-all.sh）据此 SKIP；后者按 1 处理，fail-closed。
+    """
 
 
 def _rel(filename: str) -> str:
@@ -94,7 +106,7 @@ def _ruff_cmd(target: str) -> list[str]:
     exe = _ruff_executable()
     if exe:
         return [exe, *args]
-    raise RuntimeError(_MISSING_RUFF_MSG)
+    raise RuffMissing(_MISSING_RUFF_MSG)
 
 
 def _count_py_files(target: str) -> int:
@@ -108,7 +120,7 @@ def _count_py_files(target: str) -> int:
 def collect(target: str) -> list[dict]:
     """调用 ruff 收集 F811 命中；执行失败/输出不可解析一律抛错（显式失败）。"""
     if not _ruff_available():
-        raise RuntimeError(_MISSING_RUFF_MSG)
+        raise RuffMissing(_MISSING_RUFF_MSG)
     # 修法②（fail-closed）：扫描到 0 个 Python 文件说明扫描根错了（拼错路径/空目录），
     # 0 命中会被棘轮判成「未超基线 → OK」，把门禁静默短路——必须显式报错。
     if _count_py_files(target) == 0:
@@ -188,6 +200,9 @@ def main() -> int:
 
     try:
         hits = collect(args.target)
+    except RuffMissing as exc:
+        print(f"SKIP F811 gate: ruff 环境缺失（退出码 2，非代码违规）→ {exc}", file=sys.stderr)
+        return 2
     except RuntimeError as exc:
         print(f"✗ F811 gate: {exc}", file=sys.stderr)
         return 1

@@ -1,3 +1,10 @@
+"""引擎 descriptor 注册表：canonical/别名、发现命令、探活、用量模式、能力声明。
+
+模型配置的**位置**不在 descriptor 里声明：各引擎配置格式与定位方式不同
+（yaml/json/toml、单文件/多 profile glob、`*_HOME` 环境变量覆盖），解析与
+文件指纹都由 `engine_model` 的解析器与 `_config_signature` 承担。descriptor
+再写一份路径只会与实现分叉——改声明不改代码时探测静默返回空串。
+"""
 from __future__ import annotations
 
 import json
@@ -12,7 +19,9 @@ _PROTOCOLS = ("acp", "ndjson", "uhp", "ghost")
 _PROBE_MODES = ("cli_run", "acp_handshake", "none")
 _USAGE_MODES = ("none", "event_stream", "hermes_cumulative",
                 "hwcloud_offset", "opencode_watermark",
-                "aishell_dsh_watermark")
+                "aishell_dsh_watermark",   # arch 基线二期解析轨（M1 记录水位），融合保留
+                "atomcode_session",        # Issue #6456：会话 .events 账本（账本优先、直报兜底）
+                "dsh_session")             # Issue #6456：dsh 会话账本（~/.dsh/sessions，账本优先）
 
 _singleton: "EngineDescriptorRegistry | None" = None
 

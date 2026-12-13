@@ -282,6 +282,9 @@ class CodeArtsACPBackend:
         env = os.environ.copy()
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
+        # 技能目录与 legacy engine/codearts.py get_env 对齐（ACP 子进程同要挂技能）
+        from src.kernel.config import SKILLS_DIR
+        env.setdefault("DEVOPS_SKILLS_DIR", SKILLS_DIR)
         # quirk 1：ACP 进程级 AK/SK 存在性门禁（真值由凭据注入链覆盖，dummy 保底过闸）
         env.setdefault("CODEARTS_CLI_AK", "dummy")
         env.setdefault("CODEARTS_CLI_SK", "dummy")
