@@ -9227,6 +9227,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
         cli_reference_pointer_line,
         is_soul_only_task,
         materialize_cli_reference_card,
+        needs_cli_card,
         verify_skill_execution_consistency,
     )
     if is_soul_only_task(skill_name, evt=evt):
@@ -9351,6 +9352,18 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                                          _mat.get("detail", ""), stage="direct")
             else:
                 log.info(f"direct skill materialize {skill_name}: ok")
+            # Issue #6722：技能物化成功的外部 skill（未自带 CLI 指导文件）补发职责
+            # 命令卡，与 worker 链同判据、同留痕口径。
+            if _mat.get("status") in ("ok", "fallback"):
+                _need = needs_cli_card(skill_name, skill_dir, agent_type, evt=evt)
+                if _need.get("needs"):
+                    _card = materialize_cli_reference_card(skill_dir, agent_type)
+                    if _card.get("status") == "ok":
+                        prompt += cli_reference_pointer_line(_card["path"])
+                    else:
+                        log.warning(
+                            f"cli_reference_card_missing agent_type={agent_type or '-'} "
+                            f"status={_card.get('status')} detail={_card.get('detail')}")
         elif str(evt.get("_soul") or "").strip():
             # Issue #5999：soul-only 节点显式跳过技能物化，且不触发 #617 agent_type 回退
             # （agent_type_fallback 仅在 `if skill_name:` 分支内安装）。

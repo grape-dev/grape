@@ -3406,6 +3406,7 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         cli_reference_pointer_line,
         is_soul_only_task,
         materialize_cli_reference_card,
+        needs_cli_card,
         write_skill_fallback,
     )
     # Issue #5999 × #6523：soul-only 节点跳过技能物化与 #617 agent_type 回退（skill
@@ -3675,6 +3676,20 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         # Issue #607：物化异常分支同样写 FALLBACK.md 降级指引 + 留痕
         write_skill_fallback(skill_dir, task.get("skill") or "",
                              f"materialize exception: {e}", stage="exception")
+    # Issue #6722：技能物化成功的外部 skill（未自带 CLI 指导文件）补发职责命令卡，
+    # 与 direct 链同判据、同留痕口径。
+    if env.get("DEVOPS_SKILLS_DIR") == skill_dir:
+        _need = needs_cli_card(task.get("skill") or "", skill_dir,
+                               task.get("agent_type") or "", env=env)
+        if _need.get("needs"):
+            _card = materialize_cli_reference_card(
+                skill_dir, task.get("agent_type") or "")
+            if _card.get("status") == "ok":
+                prompt += cli_reference_pointer_line(_card["path"])
+            else:
+                log.warning(
+                    f"cli_reference_card_missing agent_type={task.get('agent_type') or '-'} "
+                    f"status={_card.get('status')} detail={_card.get('detail')}")
     return prompt
 
 

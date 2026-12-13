@@ -273,10 +273,11 @@ def write_skill_fallback(skills_root: str, skill_name: str,
             f"stage={stage}: {e}")
         return False
 
-# Issue #6523：职责 CLI 命令卡。仅 soul-only 任务物化——skill 节点自带
-# references/grape-cli-reference.md，重复注入只会无端扩大上下文。
+# Issue #6523/#6722：职责 CLI 命令卡。soul-only 任务必发；外部 skill
+# 未自带 CLI 指导文件时也发——官方技能自带 references/，重复注入只会扩大上下文。
 CLI_REFERENCE_DIRNAME = "_cli-reference"
 CLI_REFERENCE_ROLES = frozenset(("vod", "issue", "coding", "qa", "sre", "chat"))
+CLI_REFERENCE_SHIPPED_FILES = ("grape-cli-reference.md", "grape-cli-installation.md")
 
 def is_soul_only_task(skill_name: str, env: dict | None = None,
                       evt: dict | None = None) -> bool:
@@ -292,6 +293,51 @@ def is_soul_only_task(skill_name: str, env: dict | None = None,
     if str((evt or {}).get("GRAPE_SOUL_NODE") or "") == "1":
         return True
     return bool(str((evt or {}).get("_soul") or "").strip())
+
+def skill_pack_has_cli_reference(skill_dir: str, skill_name: str) -> tuple:
+    """技能包是否自带 CLI 指导文件；返回 ``(has, detail)``。
+
+    检查 ``<skill_dir>/<skill_name>/references/`` 下 ``CLI_REFERENCE_SHIPPED_FILES``
+    任一存在即视为自带。目录缺失/读取异常按无自带处理（fail-open 发卡），detail
+    记录判定依据供调用方留痕。
+    """
+    name = str(skill_name or "").strip()
+    if not name:
+        return False, "no skill name"
+    refs = os.path.join(str(skill_dir or ""), name, "references")
+    if not os.path.isdir(refs):
+        return False, f"references directory missing: {refs}"
+    try:
+        entries = set(os.listdir(refs))
+    except OSError as e:
+        return False, f"references directory unreadable: {e}"
+    found = [fn for fn in CLI_REFERENCE_SHIPPED_FILES if fn in entries]
+    if found:
+        return True, f"skill pack ships {', '.join(found)}"
+    return False, f"skill pack references lacks {', '.join(CLI_REFERENCE_SHIPPED_FILES)}"
+
+def needs_cli_card(skill_name: str, skill_dir: str, agent_type: str = "",
+                   env: dict | None = None, evt: dict | None = None) -> dict:
+    """判定是否物化职责命令卡；返回 ``{"needs", "branch", "detail"}``。
+
+    分支 A：soul-only（skill 空 + Soul 标记）保持 #6523 口径。
+    分支 B：skill 非空且技能包未自带 CLI 指导文件。
+    官方技能（自带任一文件）不命中，prompt 保持逐字节不变。
+    """
+    result = {"needs": False, "branch": "", "detail": ""}
+    if is_soul_only_task(skill_name, env=env, evt=evt):
+        result.update(needs=True, branch="soul_only",
+                      detail="soul-only node without skill")
+        return result
+    name = str(skill_name or "").strip()
+    if not name:
+        result["detail"] = "no skill bound"
+        return result
+    has_reference, detail = skill_pack_has_cli_reference(skill_dir, name)
+    result["detail"] = detail
+    if not has_reference:
+        result.update(needs=True, branch="external_skill")
+    return result
 
 def _cli_reference_assets_dir() -> str:
     """命令卡入库目录（``assets/cli-reference``）；允许环境变量覆盖便于部署/测试。"""
@@ -357,9 +403,10 @@ def materialize_cli_reference_card(skills_root: str, agent_type: str) -> dict:
     return result
 
 def cli_reference_pointer_line(path: str) -> str:
-    """soul-only prompt 的唯一 CLI 卡指针（一行指向可读文件，不内联命令）。"""
+    """prompt 的唯一 CLI 卡指针（指向可读文件，不内联命令）。"""
     return (f"\n\ngrape CLI 命令全集（本职责）: {path}\n"
-            "——动手前用 read 工具按需查阅；认证与安装说明在文件头部。")
+            "——动手前用 read 工具按需查阅；认证与安装说明在文件头部。"
+            "技能中提到的平台操作(建 PR/评论/查任务/收尾等)一律用本卡中的 grape 命令执行。")
 
 def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
                                      agent_type: str = "",
