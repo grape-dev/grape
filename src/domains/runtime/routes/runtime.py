@@ -2178,9 +2178,11 @@ def _require_runtime_owned(runtime_id: int, credential_id: int) -> None:
     """Issue #520：校验 runtime 归属当前 rta_ 凭据（agent_runtimes.credential_id）。
 
     他人 runtime_id → 403（fail-closed，不泄露任务信息）。
+
+    agent_runtimes 归 runtime 域：mgmt 进程主库没有这张表（三库拓扑 1146），
+    校验走域游标——单库拓扑回落分支仍持 db_lock，锁序与同文件其它 runtime 域查询一致。
     """
-    with db_lock:
-        c = db.cursor()
+    with _domain_cursor("runtime") as c:
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=? AND credential_id=?",
                   (runtime_id, credential_id))
         if not c.fetchone():
@@ -3097,10 +3099,11 @@ def _require_runtime_owned_uid(engine_uid: str, credential_id: int) -> int:
     """v2 归属校验（claim-bound 系）：上报 engine_uid 必须属于该 rta_ 凭据，否则 403。
 
     对应 v1 的 _require_runtime_owned（runtime_id 口径）；返回解析出的 runtime_id。
+
+    agent_runtimes 归 runtime 域（同 _require_runtime_owned：mgmt 进程主库 1146），走域游标。
     """
     uid = (engine_uid or "").strip().lower()
-    with db_lock:
-        c = db.cursor()
+    with _domain_cursor("runtime") as c:
         row = c.execute(
             "SELECT id FROM agent_runtimes WHERE engine_uid=? AND credential_id=? LIMIT 1",
             (uid, credential_id)).fetchone()
