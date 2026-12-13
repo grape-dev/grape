@@ -5621,6 +5621,49 @@ def session_token_set_expiry(session_key: str, expires_at: int) -> int:
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
+def session_token_mark_revoked(session_key: str, revoked_at: int) -> int:
+    """显式打撤销标记（epoch 秒），配合 set_expiry 缩短到期时间；返回影响行数。
+
+    Issue #6562 QA O-1：只有 expires_at 时，滑动续期无法区分「快过期」和「已撤销」。
+    """
+    with _any_cursor(write=True) as c:
+        cur = c.execute(
+            "UPDATE session_api_tokens SET revoked_at=? WHERE session_key=?",
+            (int(revoked_at), session_key))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def session_token_extend_active(session_key: str, expires_at: int) -> int:
+    """滑动续期：只延长**未被撤销**的行（revoked_at=0/NULL）；返回影响行数。"""
+    with _any_cursor(write=True) as c:
+        cur = c.execute(
+            "UPDATE session_api_tokens SET expires_at=? "
+            "WHERE session_key=? AND COALESCE(revoked_at, 0)=0",
+            (int(expires_at), session_key))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def session_token_list_expiring_for_keys(keys, threshold: int) -> list[tuple]:
+    """按给定 session_key 集合取即将到期的会话 token（滑动续期用）。
+
+    Issue #6562 QA O-2：全局按 expires_at 排序 + LIMIT 会被「已结束但未 purge」的
+    令牌占住队首；先与运行集合求交再截断，才不会把运行中的长任务饿死。
+    调用方负责分块（每块 ≤200，避开 SQL 变量上限）。
+    """
+    _keys = [str(k) for k in (keys or []) if k]
+    if not _keys:
+        return []
+    _ph = ",".join("?" * len(_keys))
+    with _any_cursor() as c:
+        cur = c.execute(
+            "SELECT session_key, expires_at FROM session_api_tokens "
+            "WHERE kind='session' AND session_key IN (" + _ph + ") "
+            "AND CAST(expires_at AS INTEGER) <= ? AND COALESCE(revoked_at, 0)=0 "
+            "ORDER BY CAST(expires_at AS INTEGER) ASC",
+            tuple(_keys) + (int(threshold),))
+        return list(cur.fetchall() or [])
+
+
 def session_token_list_expiring(threshold: int, limit: int = 2000) -> list[tuple]:
     """列出即将到期的会话 token：``[(session_key, expires_at)]``，按到期时间升序。
 

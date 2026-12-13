@@ -111,7 +111,9 @@ def extend_session_token(session_key: str, *, ttl: int | None = None) -> int:
         return 0
     _ttl = SESSION_TOKEN_TTL if ttl is None else int(ttl)
     try:
-        _n = int(_tokens.session_token_set_expiry(session_key, _now() + int(_ttl)) or 0)
+        # 只续未撤销的行：revoke 用缩短 expires_at 表达宽限撤销，若无此判定，
+        # 被作废的令牌会在下一轮滑动续期里被推回 now+TTL（QA O-1）。
+        _n = int(_tokens.session_token_extend_active(session_key, _now() + int(_ttl)) or 0)
         if _n:
             try:
                 from src.kernel.auth_sdk.audit import audit_session_token_event
@@ -295,6 +297,11 @@ def revoke_session_token(session_key: str) -> bool:
     ok = False
     _n_grant = 0
     try:
+        # 先打撤销标记再缩短到期时间：反序若在两步之间崩溃/异常，令牌会被续期复活。
+        _tokens.session_token_mark_revoked(session_key, now)
+    except Exception as e:  # noqa: BLE001 - 旧库缺列时降级为仅缩短（审计留痕）
+        log.warning(f"Mark session token revoked failed (fallback to shrink only): {e}")
+    try:
         ok = _tokens.session_token_set_expiry(
             session_key, now + SESSION_TOKEN_REVOKE_GRACE) > 0
     except Exception as e:
@@ -329,13 +336,8 @@ def revoke_session_token_immediate(session_key: str) -> bool:
     except Exception as e:
         log.warning(f"Revoke session token (immediate) failed: {e}")
         return False
-    if ok:
-        try:
-            from src.kernel.auth_sdk.audit import audit_session_token_event
-            audit_session_token_event("revoke", session_key, actor="service",
-                                      detail="immediate delete")
-        except Exception:  # noqa: BLE001 - 审计不得反噬吊销
-            pass
+    # 审计留痕点只有一个：session_token_delete_by_session 成功后自行写 revoke 事件，
+    # 这里不再重复写（QA I-1：同一动作两行审计会把吊销次数算重）。
     return ok
 
 

@@ -163,6 +163,28 @@ def load_env_visibility(backend_name: str = "") -> dict | None:
         return None
 
 
+def attach_env_visibility(runtimes: list[dict]) -> list[dict]:
+    """把本机最近一次认证契约结论挂到注册载荷的每个引擎上（返回副本）。
+
+    Issue #6562：服务端据此置 env_probe_verdict，否则派发准入没有生产者、永远不可达。
+    QA I-4：就地改写调用方的 dict 会污染复用同一批对象的调用方，这里一律复制。
+    """
+    out: list[dict] = []
+    for _r in runtimes or []:
+        if not isinstance(_r, dict):
+            out.append(_r)
+            continue
+        if _r.get("env_visibility"):
+            out.append(_r)
+            continue
+        _copy = dict(_r)
+        _ev = load_env_visibility(str(_r.get("name") or _r.get("backend") or ""))
+        if _ev:
+            _copy["env_visibility"] = _ev
+        out.append(_copy)
+    return out
+
+
 class RuntimeClient:
     def __init__(self, server: str, token: str, max_connections: int | None = None,
                  timeout: float = 30.0):
@@ -460,15 +482,8 @@ class RuntimeClient:
     async def register(self, runtimes: list[dict], device_name: str = "",
                        cli_version: str = "", local_skills: list[dict] | None = None,
                        provider: str = "") -> tuple[list[int], str]:
-        payload = {"device_name": device_name, "cli_version": cli_version, "runtimes": runtimes}
-        # Issue #6562：把本机最近一次认证契约结论随注册上报（服务端据此置
-        # env_probe_verdict；否则派发准入没有生产者、永远不可达）。
-        for _r in runtimes:
-            if not isinstance(_r, dict) or _r.get("env_visibility"):
-                continue
-            _ev = load_env_visibility(str(_r.get("name") or _r.get("backend") or ""))
-            if _ev:
-                _r["env_visibility"] = _ev
+        payload = {"device_name": device_name, "cli_version": cli_version,
+                   "runtimes": attach_env_visibility(runtimes)}
         if local_skills is not None:
             payload["local_skills"] = local_skills
         if provider:

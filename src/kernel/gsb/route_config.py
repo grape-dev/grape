@@ -253,7 +253,8 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "session_token_delete_by_session", "session_token_delete_expired",
         "session_token_insert", "session_token_renew", "session_token_repo_by_session",
         "session_token_rotate", "session_token_delete_by_sha",
-        "session_token_list_expiring",
+        "session_token_list_expiring", "session_token_list_expiring_for_keys",
+        "session_token_mark_revoked", "session_token_extend_active",
         # Issue #6562：令牌生命周期审计（泄漏吊销/轮换留痕，走通用 audit_logs）
         "session_token_audit_append",
         "session_token_set_expiry", "session_token_shrink_active",

@@ -56,15 +56,14 @@ def test_register_attaches_env_visibility(tmp_path, monkeypatch):
         json.dumps({"verdict": "fail", "channel": "GRAPE_AUTH_FILE", "channel_ok": False}),
         encoding="utf-8")
 
-    from src.domains.runtime.engine.client import load_env_visibility
+    from src.domains.runtime.engine.client import attach_env_visibility
     runtimes = [{"name": "dsh", "env_visibility": {"verdict": "ok"}}, {"name": "hermes"}]
-    ev = load_env_visibility()
-    for r in runtimes:
-        if isinstance(r, dict):
-            r.setdefault("env_visibility", ev)
+    out = attach_env_visibility(runtimes)   # 直接测实现（QA I-2）
 
-    assert runtimes[0]["env_visibility"]["verdict"] == "ok"   # 已有值不覆盖
-    assert runtimes[1]["env_visibility"]["verdict"] == "fail"
+    assert out[0]["env_visibility"]["verdict"] == "ok"   # 已有值不覆盖
+    assert out[1]["env_visibility"]["verdict"] == "fail"
+    # QA I-4：调用方对象不得被就地改写
+    assert "env_visibility" not in runtimes[1]
 
 
 def test_no_credential_task_is_unknown_not_fail(tmp_path, monkeypatch):

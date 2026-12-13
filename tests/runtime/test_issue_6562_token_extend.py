@@ -18,11 +18,14 @@ from src.kernel.auth_sdk import auth_token as at
 def test_extend_session_token_sets_expiry_without_rotating(monkeypatch):
     seen = {}
 
-    def _fake_set_expiry(session_key, expires_at):
+    def _fake_extend_active(session_key, expires_at):
         seen["key"], seen["exp"] = session_key, expires_at
         return 1
 
-    monkeypatch.setattr(at._tokens, "session_token_set_expiry", _fake_set_expiry)
+    # 续期只走「未撤销行」的端口（QA O-1）；用 set_expiry 会把 revoke 过的行复活
+    monkeypatch.setattr(at._tokens, "session_token_extend_active", _fake_extend_active)
+    monkeypatch.setattr(at._tokens, "session_token_set_expiry",
+                        lambda *a: pytest.fail("续期不得调用 set_expiry（会复活已撤销令牌）"))
     n = at.extend_session_token("t_task1", ttl=2700)
     assert n == 1
     assert seen["key"] == "t_task1"
@@ -31,14 +34,14 @@ def test_extend_session_token_sets_expiry_without_rotating(monkeypatch):
 
 def test_extend_session_token_noop_without_key(monkeypatch):
     called = []
-    monkeypatch.setattr(at._tokens, "session_token_set_expiry",
+    monkeypatch.setattr(at._tokens, "session_token_extend_active",
                         lambda *a: called.append(a) or 1)
     assert at.extend_session_token("") == 0
     assert called == []
 
 
 def test_extend_session_token_swallows_port_error(monkeypatch):
-    monkeypatch.setattr(at._tokens, "session_token_set_expiry",
+    monkeypatch.setattr(at._tokens, "session_token_extend_active",
                         lambda *a: (_ for _ in ()).throw(RuntimeError("db down")))
     assert at.extend_session_token("t_x", ttl=60) == 0
 
@@ -76,9 +79,9 @@ def test_sweep_extends_only_running_tasks(monkeypatch):
     monkeypatch.setattr(ees, "runtime_agent_tasks_write",
                         lambda **kw: _FakeDB(["t_a", "t_b"]))
     from src.kernel.ports import tokens as _ports
-    # 即将到期的 token 有三个，但 t_c 的任务不在运行集合 → 不续期（不给残留 token 续命）
-    monkeypatch.setattr(_ports, "session_token_list_expiring",
-                        lambda threshold, limit=2000: [("t_a", 1), ("t_b", 2), ("t_c", 3)],
+    # 端口只按「运行集合里的 key」返回即将到期行；t_c 已结束，根本不会出现在候选里
+    monkeypatch.setattr(_ports, "session_token_list_expiring_for_keys",
+                        lambda keys, threshold: [(k, 1) for k in keys],
                         raising=False)
     calls = []
 
@@ -99,18 +102,16 @@ def test_sweep_judges_candidates_beyond_running_limit(monkeypatch):
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import env_extra_security as ees
 
-    candidates = [(f"t_{i}", 100 + i) for i in range(700)]
     running = {f"t_{i}" for i in range(0, 700, 50)}          # 14 个，最后一个是 t_650
-    running.add("t_699")                                     # 排在候选队尾也必须判定到
+    running.add("t_699")                                     # 并发再大也必须轮到
 
     class _Cur:
         def execute(self, sql, params=()):
-            assert "LIMIT" not in sql, "候选判定不得再用 LIMIT 截断运行集合"
-            self._params = [str(x) for x in params]
+            assert "LIMIT" not in sql, "运行集合不得再用 LIMIT 截断"
             return self
 
         def fetchall(self):
-            return [(k,) for k in self._params if k in running]
+            return [(k,) for k in running]
 
     class _DB:
         def cursor(self): return _Cur()
@@ -119,8 +120,8 @@ def test_sweep_judges_candidates_beyond_running_limit(monkeypatch):
 
     monkeypatch.setattr(ees, "runtime_agent_tasks_write", lambda **kw: _DB())
     from src.kernel.ports import tokens as _ports
-    monkeypatch.setattr(_ports, "session_token_list_expiring",
-                        lambda threshold, limit=2000: candidates, raising=False)
+    monkeypatch.setattr(_ports, "session_token_list_expiring_for_keys",
+                        lambda keys, threshold: [(k, 100) for k in keys], raising=False)
     extended = []
     monkeypatch.setattr(at, "extend_session_token",
                         lambda key, ttl=None: extended.append(key) or 1)
@@ -131,7 +132,7 @@ def test_sweep_judges_candidates_beyond_running_limit(monkeypatch):
 
 
 def test_sweep_membership_against_real_sqlite(tmp_path, monkeypatch):
-    """真 SQL 验证：候选按 session_key 分块 IN 判定，LIMIT/ORDER BY 不再截断运行集合。"""
+    """真 SQL 验证：先取运行集合，再按 key 集合取到期候选（结束的会不占窗口）。"""
     import sqlite3
     from contextlib import contextmanager
     from src.domains.runtime.engine import service as svc
@@ -152,8 +153,8 @@ def test_sweep_membership_against_real_sqlite(tmp_path, monkeypatch):
         yield conn
 
     monkeypatch.setattr(ees, "runtime_agent_tasks_write", _rt_db)
-    monkeypatch.setattr(_ports, "session_token_list_expiring",
-                        lambda threshold, limit=2000: [(f"t_{i}", 100 + i) for i in range(700)],
+    monkeypatch.setattr(_ports, "session_token_list_expiring_for_keys",
+                        lambda keys, threshold: [(k, 100) for k in keys],
                         raising=False)
     extended = []
     monkeypatch.setattr(at, "extend_session_token",

@@ -869,8 +869,9 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
                                      source="self-complete", extra_text=_extra)
         if _leak_out.get("hits"):
             try:
-                from src.domains.insight.observability import record_session_token_leak
-                record_session_token_leak("revoked" if _leak_out.get("revoked") else "unverified")
+                # QA O-4：指标调用下沉到域适配层，路由不再跨域直连 insight.observability
+                from src.domains.runtime.engine.auth_metrics import record_token_leak
+                record_token_leak("revoked" if _leak_out.get("revoked") else "unverified")
             except Exception:  # noqa: BLE001 - 指标失败不影响自报
                 pass
     except Exception as _lk:  # noqa: BLE001 - 泄漏检查失败不阻断自报

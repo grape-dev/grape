@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import time
 import uuid
@@ -110,7 +111,7 @@ def test_http_register_fail_blocks_claim_then_ok_allows(env):
     cid, token, name, tid, client = env
     rid, verdict, ev_json = _register(client, token, cid, name, "fail", at=time.time())
     assert verdict == "fail"
-    assert '"verdict": "fail"' in (ev_json or "")
+    assert json.loads(ev_json)["verdict"] == "fail"
 
     _enqueue_bound(rid, tid)
     assert svc.claim(rid) is None, "前置已登记 fail，认领必须先被拦"

@@ -9,8 +9,6 @@ import time
 
 import pytest
 
-import pytest
-
 from src.domains.runtime.engine import service as svc
 from src.domains.runtime.migrations.env_visibility_columns import MIGRATION
 
@@ -152,7 +150,7 @@ def test_gate_kill_switch_disables_blocking(monkeypatch):
 
 
 def test_sweep_extends_candidates_in_token_order(monkeypatch):
-    """续期候选顺序由 token 到期时间保证；运行集合不能再按 id 排序/截断。"""
+    """续期候选由运行集合驱动：先取 running/dispatched，再问这些 key 谁将到期。"""
     from src.domains.runtime.engine import service as svc2
     from src.domains.runtime.engine import env_extra_security as ees
     from src.kernel.auth_sdk import auth_token as _at
@@ -166,7 +164,7 @@ def test_sweep_extends_candidates_in_token_order(monkeypatch):
             return self
 
         def fetchall(self):
-            return [(k,) for k in captured["params"] if k == "7"]
+            return [("7",), ("8",)]
 
     class _DB:
         def cursor(self):
@@ -180,15 +178,15 @@ def test_sweep_extends_candidates_in_token_order(monkeypatch):
 
     monkeypatch.setattr(ees, "runtime_agent_tasks_write", lambda **kw: _DB())
     from src.kernel.ports import tokens as _ports
-    monkeypatch.setattr(_ports, "session_token_list_expiring",
-                        lambda threshold, limit=2000: [("7", 1), ("8", 2)], raising=False)
+    monkeypatch.setattr(_ports, "session_token_list_expiring_for_keys",
+                        lambda keys, threshold: [("7", 1)], raising=False)
     extended = []
     monkeypatch.setattr(_at, "extend_session_token",
                         lambda key, ttl=None: extended.append(key) or 1)
     res = svc2.sweep_extend_running_session_tokens(ttl=2700)
     assert extended == ["7"] and res["extended"] == 1
     assert "ORDER BY" not in captured["sql"] and "LIMIT" not in captured["sql"]
-    assert "id IN (" in captured["sql"]
+    assert "status IN ('running','dispatched')" in captured["sql"]
 
 
 def test_migration_declares_expected_columns():

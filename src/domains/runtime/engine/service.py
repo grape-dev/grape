@@ -2440,44 +2440,50 @@ def sweep_extend_running_session_tokens(*, ttl: int | None = None,
                                          window_factor: int = 2) -> dict:
     """Issue #6562：运行中任务的会话 token 滑动续期（**不轮换值**）。
 
-    取数口径：先按 token 自己的到期时间取「即将到期」的会话（``expires_at <= now +
-    window_factor×ttl``），**再按候选 session_key 直接查运行状态**（分块 IN），不取
-    「前 N 个运行中任务」。这样：
-    - 续过的 token 会跳到队尾，下一轮自然轮转到别的任务，不会因为「永远最老的 500 条」
-      把并发超出上限的任务饿死；
-    - 运行集合没有 LIMIT，候选里每个 session_key 都会被判定一次（并发 >limit 时
-      排在后面也不会漏）；
-    - 已结束任务的 token 不在运行集合里，不会被续期（避免给残留 token 续命）。
+    取数口径（QA O-2 后定稿）：**先取运行集合，再问这些 session_key 里哪些即将到期**
+    （``expires_at <= now + window_factor×ttl``，且 ``revoked_at=0``）。
+    不再先按全局 expires_at 排序截断再求交——那样「已结束但未 purge」的令牌会占住队首，
+    每轮取到又被跳过、不推进队尾，运行中的长任务会被饿死（与原 F3 同形）。
+    这样：
+    - 已结束任务的 token 根本不进候选，不占窗口、也不会被续命；
+    - 运行集合无 LIMIT，并发多大都能轮到；
+    - 续期只改未撤销行（QA O-1），被 revoke 的令牌不会被复活。
 
+    ``limit`` 参数保留兼容（旧调用方仍在传），当前实现按运行集合分块取数，不再用它截断。
     不需要读 token 明文；正在运行的 shell 持有旧值也继续可用（与 ``renew`` 轮换相反）。
     """
     from src.kernel.auth_sdk.auth_token import SESSION_TOKEN_TTL, extend_session_token
     from src.kernel.ports import tokens as _tokens
+    from src.domains.runtime.engine.env_extra_security import runtime_agent_tasks_write
 
+    _ = limit  # 兼容旧签名；候选改由运行集合驱动
     _ttl = SESSION_TOKEN_TTL if ttl is None else int(ttl)
     threshold = int(time.time()) + _ttl * int(window_factor)
     try:
-        _expiring = _tokens.session_token_list_expiring(threshold, limit=int(limit))
-    except Exception as _le:  # 端口不可用 → 只留痕，不误伤
-        log.warning(f"session token extend sweep: list expiring failed: {_le}")
-        return {"tasks": 0, "extended": 0, "failed": 0, "ttl": _ttl}
-    _keys = [str(r[0]) for r in _expiring if r and r[0] is not None]
-    if not _keys:
-        return {"tasks": 0, "extended": 0, "failed": 0, "ttl": _ttl}
-    from src.domains.runtime.engine.env_extra_security import runtime_agent_tasks_write
-    # 按候选 session_key 直接判定运行状态（分块 IN）：之前取「前 limit 个运行中任务」
-    # 再求交集，并发超过 limit 时候选会被静默丢掉，等于把 F3 的饿死问题换了个位置。
-    targets: list[str] = []
-    with runtime_agent_tasks_write() as db:
-        cur = db.cursor()
-        _chunk = 200
-        for _i in range(0, len(_keys), _chunk):
-            _part = _keys[_i:_i + _chunk]
-            _ph = ",".join("?" * len(_part))
+        with runtime_agent_tasks_write() as db:
+            cur = db.cursor()
             cur.execute(
-                f"SELECT id FROM agent_tasks WHERE status IN ('running','dispatched') "
-                f"AND id IN ({_ph})", tuple(_part))
-            targets.extend(str(r[0]) for r in cur.fetchall())
+                "SELECT id FROM agent_tasks WHERE status IN ('running','dispatched')")
+            running = [str(r[0]) for r in cur.fetchall() if r and r[0] is not None]
+    except Exception as _re:  # 运行集合读不到 → 不误伤，只留痕
+        log.warning(f"session token extend sweep: running set read failed: {_re}")
+        return {"tasks": 0, "extended": 0, "failed": 0, "ttl": _ttl}
+    if not running:
+        return {"tasks": 0, "extended": 0, "failed": 0, "ttl": _ttl}
+    # 只对运行集合里「即将到期且未撤销」的会话取候选（分块，避开 SQL 变量上限）
+    targets: list[str] = []
+    _seen: set[str] = set()
+    try:
+        for _i in range(0, len(running), 200):
+            _part = running[_i:_i + 200]
+            for _row in _tokens.session_token_list_expiring_for_keys(_part, threshold):
+                _k = str(_row[0])
+                if _k not in _seen:
+                    _seen.add(_k)
+                    targets.append(_k)
+    except Exception as _le:  # 端口不可用 → 只留痕，不误伤
+        log.warning(f"session token extend sweep: list expiring for keys failed: {_le}")
+        return {"tasks": 0, "extended": 0, "failed": 0, "ttl": _ttl}
     extended = failed = 0
     for _key in targets:
         try:
@@ -3832,7 +3838,8 @@ def _env_int(name: str, default: int, *, lo: int = 1) -> int:
         return default
 
 
-# 来源：env_probed_at 新鲜度窗口按「漏续期多久算过期」定，24h 与 runtime 隔离时长同口径。
+# 新鲜度窗口 24h：取值依据见 docs/issue-6562/spec.md「运行参数」表（待实测项已标注）。
+# 旧注释称「与 runtime 隔离时长同口径」是自指（仓库并无该 24h 隔离常量），已删除以免误导出。
 _ENV_VIS_FAIL_TTL_SEC = _env_int("GRAPE_ENV_VIS_FAIL_TTL_SECONDS", 24 * 3600)
 # 被拦 runtime 的告警节流（worker 每 15s 轮询，不节流会一天刷几千条）
 _ENV_VIS_BLOCK_LOG_INTERVAL = _env_int("GRAPE_ENV_VIS_BLOCK_LOG_SECONDS", 600)
@@ -8878,8 +8885,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                                      source="task completion")
         if _leak_out.get("hits"):
             try:
-                from src.domains.insight.observability import record_session_token_leak
-                record_session_token_leak("revoked" if _leak_out.get("revoked") else "unverified")
+                from src.domains.runtime.engine.auth_metrics import record_token_leak
+                record_token_leak("revoked" if _leak_out.get("revoked") else "unverified")
             except Exception:  # noqa: BLE001 - 指标失败不影响收尾
                 pass
     except Exception as _lk:  # noqa: BLE001 - 泄漏检查失败不阻断收尾
@@ -10018,6 +10025,19 @@ def _set_task_late_result(task_id: str, task: dict, result_text: str, status: st
                 "UPDATE events SET status=?, structured_output=?, result=?, completed_at=? WHERE seq=?",
                 (status, result_text, result_text, _now_iso, _event_seq))
         _rt_db.commit()
+    # QA O-3：补挂/提升也是终态产出落库路径，必须过泄漏检查（与 complete 同口径）
+    try:
+        from src.kernel.auth_sdk.leak_guard import scan_task_output
+        _lk = scan_task_output(result_text, session_key=str(task_id),
+                               source="late self-report")
+        if _lk.get("hits"):
+            try:
+                from src.domains.runtime.engine.auth_metrics import record_token_leak
+                record_token_leak("revoked" if _lk.get("revoked") else "unverified")
+            except Exception:  # noqa: BLE001 - 指标失败不影响收尾
+                pass
+    except Exception as _lke:  # noqa: BLE001 - 检查失败不阻断收尾
+        log.warning(f"late self-report: leak scan failed task={task_id}: {_lke}")
     log.info(f"task {task_id} late self-report: {status} + structured attached (enrich)")
 
 
@@ -10040,6 +10060,14 @@ def overwrite_task_result(task_id: str, result_text: str, expected_result_text: 
             "AND status IN ('completed','failed') AND result_text=?",
             (result_text or "", task_id, expected_result_text or ""))
         _ok = c.rowcount > 0
+        if _ok:
+            # QA O-3：冲正覆盖同样是终态产出落库路径
+            try:
+                from src.kernel.auth_sdk.leak_guard import scan_task_output
+                scan_task_output(result_text, session_key=str(task_id),
+                                 source="result overwrite")
+            except Exception as _lko:  # noqa: BLE001 - 检查失败不阻断冲正
+                log.warning(f"overwrite_task_result: leak scan failed task={task_id}: {_lko}")
         if _ok and _event_seq:
             c.execute(
                 "UPDATE events SET structured_output=?, result=? WHERE seq=?",

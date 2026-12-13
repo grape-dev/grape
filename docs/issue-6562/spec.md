@@ -135,10 +135,42 @@
 | `GRAPE_TOKEN_EXTEND_INTERVAL_SECONDS` | 600 | 运行中任务续期间隔（只改 expires_at，不轮换） | `src/domains/runtime/engine/scheduler.py` |
 | `GRAPE_ENV_VIS_GATE` | 未设置（开） | 置 `off` 整体关闭闸门（应急开关） | `src/domains/runtime/engine/service.py` |
 
+防御性上限/内部常量（**非性能调优值**，取值理由见右列）：
+
+| 常量 | 值 | 理由 | 位置 |
+|---|---|---|---|
+| `_ENV_VIS_MAX_KEYS` | 40 | 探针只上报「判据字段 + 少量候选键名」，40 足够覆盖；超出属异常载荷 | `routes/runtime.py` |
+| `_ENV_VIS_MAX_STR` | 200 | 单键名/URL 量级；防止伪造上报把一行 JSON 撑爆 | `routes/runtime.py` |
+| 节流表上限 | 2048 | 被拦 runtime 的内存表防御上限（每台一条，2048 远超机器总量）；超出按最旧淘汰 | `engine/service.py` |
+| 续期运行集合分块 | 200 | SQL 变量上限 999 的安全分块；与并发量无关 | `engine/service.py` |
+| 续期窗口倍数 | 2 | 覆盖「两轮调度间隔内会过期的会话」；一轮 10min、TTL≥30min 时必然命中 | `engine/service.py` |
+| 旧 `list_expiring` limit | 2000 | 旧全局排序接口的遗留上限，新续期路径不再使用（已改为运行集合驱动） | `mgmt/public` |
+| 续期窗口取数 limit=500 | 500 | 旧签名兼容参数，当前实现不再用它截断 | `engine/service.py` |
+| 撤销宽限 `SESSION_TOKEN_REVOKE_GRACE` | 180s | A2A 收尾所需上限（完成回调通常在秒级）；同时是「短于正常 TTL」的撤销判据 | `kernel/auth_sdk/auth_token.py` |
+
+**待实测（`<undecided>`，上线前用生产数据定值）**：
+- `GRAPE_SESSION_TOKEN_TTL_SECONDS` 线上取值：spec 建议 3600 依据「p99=45min、max=240min」，
+  但该分布尚无签发→终态测量出处，属 `<undecided: 需要生产会话时长分布>`。
+- 续期轮次耗时与分布式锁 ttl=900：需要「500/轮逐条 UPDATE」的实测延迟，
+  以及并发会话峰值，属 `<undecided: 需要单轮耗时与并发峰值测量>`。
+
 闸门语义：只有**显式 `fail` 且 24h 内**、且认领是**广播派发**时才拦；`unknown`、探针过期、
 查无行、`runtime_id=0`、定向/bound（`expected_task_id` / `expected_event_seq` /
 `deterministic_only`）一律放行；列缺失（未迁移旧库）一次失败即休眠 fail-open，瞬时数据库
 异常只放行不闭锁。
+
+## 观测覆盖（A13 口径）
+
+- **Metrics**：`grape_runtime_auth_ready_total`、`grape_session_token_leaks_total`
+  两条 Counter 已登记（`domains/insight/observability`）；闸门拦截只打结构化 WARNING，
+  没新增 Counter。
+- **Logs**：注册/闸门/续期/吊销均有结构化日志（`log_audit` + WARNING 节流）。
+- **Traces**：`task.finish` span 由 `complete_task` 起（既有 `start_task_span`），覆盖任务终态；
+  **claim / 续期 sweep 未新增 span**，沿用既有 Tempo 初始化，不在本方案新增埋点。
+- **Profile**：无新增。
+
+因此 A13 的结论是「已覆盖 Metrics/Logs，Traces 复用既有终态 span，claim/sweep 明确不埋点」，
+不是「全链路可观测」。需要 claim/sweep 级 trace 时应另立观测任务。
 
 ## 范围外
 

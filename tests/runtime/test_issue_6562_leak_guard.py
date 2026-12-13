@@ -57,6 +57,34 @@ def test_duplicate_occurrence_revoked_once(monkeypatch):
     assert deleted == [sha]
 
 
+def test_terminal_result_paths_are_scanned(monkeypatch):
+    """QA O-3：late self-report 与冲正覆盖两条终态落库路径也必须过泄漏扫描。"""
+    import uuid
+    import src.domains.runtime.engine.service as svc
+    from src.kernel.session_manager import db, db_lock
+    import src.kernel.auth_sdk.leak_guard as _lg
+
+    calls = []
+    monkeypatch.setattr(_lg, "scan_task_output",
+                        lambda text, session_key="", source="", extra_text="":
+                        calls.append(source) or {"hits": 0, "revoked": 0})
+
+    tid = f"t_6562o3_{uuid.uuid4().hex[:8]}"
+    with db_lock:
+        db.cursor().execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, status, prompt, result_text, event_seq) "
+            "VALUES (?,?,0,?,?,?,0)", (tid, "s", "completed", "p", "old"))
+        db.commit()
+    try:
+        assert svc.overwrite_task_result(tid, "new tk_abcdef", "old") == "overwritten"
+        assert svc._set_task_late_result(tid, {"event_seq": 0}, "late tk_abc", "completed") is None
+    finally:
+        with db_lock:
+            db.cursor().execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
+            db.commit()
+    assert calls == ["result overwrite", "late self-report"]
+
+
 def test_port_error_is_traced_not_swallowed_silently(monkeypatch, caplog):
     monkeypatch.setattr(lg._tokens, "session_token_by_sha",
                         lambda sha, kind=None: (_ for _ in ()).throw(RuntimeError("db down")))

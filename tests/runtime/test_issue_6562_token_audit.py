@@ -81,6 +81,33 @@ def test_event_lands_in_audit_logs_with_redaction():
     assert "task-db-1" in detail
 
 
+def test_immediate_revoke_writes_exactly_one_audit_row():
+    """QA I-1：立即吊销只留一行审计（delete_by_session 自己写，调用侧不再重复写）。"""
+    import uuid
+    from src.kernel.auth_sdk import auth_token as at
+    from src.kernel.session_manager import db, db_lock
+
+    key = "t6562i1-" + uuid.uuid4().hex[:8]
+    with db_lock:
+        db.cursor().execute(
+            "INSERT INTO session_api_tokens"
+            "(session_key, repo_key, agent_type, user_id, token_sha256, expires_at, kind) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (key, "r", "a", "0", "sha-" + key, int(at._now()) + 600, "session"))
+        db.commit()
+    try:
+        assert at.revoke_session_token_immediate(key) is True
+        with db_lock:
+            n = db.cursor().execute(
+                "SELECT COUNT(*) FROM audit_logs WHERE event_type='session_token_revoke' "
+                "AND detail LIKE ?", ("%" + key + "%",)).fetchone()[0]
+    finally:
+        with db_lock:
+            db.cursor().execute("DELETE FROM session_api_tokens WHERE session_key=?", (key,))
+            db.commit()
+    assert int(n) == 1
+
+
 def test_revoke_and_rotate_emit_events():
     """吊销/轮换也必须留痕（此前只有 issue/extend/leak 调审计）。"""
     import json as _json
