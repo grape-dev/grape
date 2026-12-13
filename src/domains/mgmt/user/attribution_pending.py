@@ -34,8 +34,10 @@ from __future__ import annotations
 from typing import Any
 
 #: 每批回填上限（Spec：分页 ≤100/批，锁内只做短 UPDATE）
+#: 数值来源见 docs/issue-6125/pending-values.md（<undecided>：缺积压规模 × 单批持锁时长实测）。
 BATCH_LIMIT = 100
 #: 单次回填最多扫多少个仓（防御：极端场景同一登录名在几百个仓 miss）
+#: 数值来源见 docs/issue-6125/pending-values.md（<undecided>：缺跨仓 miss 数分布实测）。
 MAX_REPOS_PER_CALL = 100
 
 

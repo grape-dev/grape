@@ -227,6 +227,8 @@ class TaskCloseBody(BaseModel):
 # 缓存键是 (provider, login.lower(), repo_key)，不进任何 label（用户名无界基数）。
 # 缓存键必须带 repo_key：bot actor 归属与待认领台账都按仓判定，只用 (provider, login)
 # 会让某仓的 miss 在 TTL 内压掉另一仓的 bot 命中、并漏写该仓台账。
+#: TTL 数值来源见 docs/issue-6125/pending-values.md（<undecided>：缺 miss/hit 率与
+#: 「映射变更到必须收敛」的最长可接受时间实测，未测前仅作经验默认值）。
 _ATTRIBUTION_NEG_TTL_SEC = 60.0
 _ATTRIBUTION_POS_TTL_SEC = 300.0
 #: 缓存条目上限（防御：随机登录名噪声打满内存；超限整表清空，语义等价于全过期）

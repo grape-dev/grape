@@ -5150,6 +5150,7 @@ def apply_issue_vcs_existence_any(deleted_ids: list, restored_ids: list,
 
 def backfill_issue_user_id_by_login(repo_key: str, login: str, user_id: Any,
                                     limit: int = 100, max_pages: int = 10) -> int:
+    #: limit / max_pages 数值来源见 docs/issue-6125/pending-values.md（<undecided>：缺积压规模实测）。
     """回填该仓库下「assignee/created_by = login 且 user_id 为空/0」的需求行归属。
 
     Issue #6125：归因 miss 期间建卡的 `issue` 行 user_id 落 0（个人看板与 scope=user 派发
