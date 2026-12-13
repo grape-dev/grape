@@ -425,8 +425,11 @@ def _merge_failure_errors(*, task_id, done_errors=None, term_attr=None,
         merged.append(verdict)
     if not merged:
         return None
-    if len(merged) > 5:
-        merged = merged[:1] + merged[-4:]
+    # 截断策略：首条（最早归因）+ 最近 (TASK_ERROR_SLOTS - 1) 条（最新演化），
+    # 与 transient_retry.TASK_ERROR_SLOTS 对齐，避免不同截断口径导致槽位不一致。
+    from src.domains.runtime.engine.transient_retry import TASK_ERROR_SLOTS
+    if len(merged) > TASK_ERROR_SLOTS:
+        merged = merged[:1] + merged[-(TASK_ERROR_SLOTS - 1):]
     return json.dumps(merged, ensure_ascii=False)
 
 

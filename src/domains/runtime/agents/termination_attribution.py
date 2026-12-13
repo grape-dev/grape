@@ -16,6 +16,14 @@ import time
 
 ATTRIBUTION_ERROR_CODE = "TERMINATION_ATTRIBUTION"
 
+#: 父进程链采集深度（parent_chain / failure_info.worker_context 共用同一口径）。
+#: <undecided: 需要 worker 父进程链长度分布与归因诊断需要实测来收敛
+#: （过深采集开销增大且高层进程名无归因价值，过浅漏掉升级/调度层信号）>
+#: 当前 8 为临时工作值。定案所需证据：生产环境 worker 父进程链长度分布统计 +
+#: 归因诊断需要实测；定案后本注释移除 <undecided> 占位，
+#: 见 docs/issue-6583/pending-values.md。
+PARENT_CHAIN_DEPTH = 8
+
 #: 可自动恢复并允许重派一次的来源。``upgrade_restart`` 只在升级窗口内产出，而收口链路
 #: 在升级窗口内一律抑制重派（由升级流程自身恢复窗口内任务），故不列入此处；
 #: ``external_kill`` 是外部/人工介入，同样不自动重派。
@@ -71,7 +79,7 @@ def _parent_pid(pid: int) -> int:
         return 0
 
 
-def parent_chain(pid: "int | None" = None, limit: int = 8) -> list[str]:
+def parent_chain(pid: "int | None" = None, limit: int = PARENT_CHAIN_DEPTH) -> list[str]:
     """从当前进程向上收集最多 ``limit`` 个父进程名（采集失败返回已收集部分）。"""
     cur = int(pid or os.getpid())
     chain: list[str] = []

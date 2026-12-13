@@ -886,7 +886,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                 pass
         chain = worker_context.get("parent_chain")
         if isinstance(chain, list):
-            ctx["parent_chain"] = [_clip(c, MAX_ACTOR) for c in chain[:8] if str(c or "").strip()]
+            from src.domains.runtime.agents.termination_attribution import (
+                PARENT_CHAIN_DEPTH,
+            )
+            ctx["parent_chain"] = [_clip(c, MAX_ACTOR) for c in chain[:PARENT_CHAIN_DEPTH] if str(c or "").strip()]
         if ctx:
             info["worker_context"] = ctx
     if recoverable is not None:

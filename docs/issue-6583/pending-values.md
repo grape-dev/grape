@@ -86,6 +86,13 @@
   （上限过大侧栏列表拥挤/存储压力，过小限制正常使用）>。
   当前 10 为临时工作值。
 
+- `PARENT_CHAIN_DEPTH = 8`（`src/domains/runtime/agents/termination_attribution.py`，
+  Issue #6696 父进程链采集深度，`parent_chain` 默认参数与 `failure_info.worker_context`
+  截断共用同一常量，无 env 覆盖，改值须发版）：
+  <undecided: 需要 worker 父进程链长度分布与归因诊断需要实测来收敛
+  （过深采集开销增大且高层进程名无归因价值，过浅漏掉升级/调度层信号）>。
+  当前 8 为临时工作值。
+
 ## 五源注释对照
 
 每条待决策数值在代码定义处均带五源注释块，结构为：
