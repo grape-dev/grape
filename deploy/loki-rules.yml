@@ -84,3 +84,27 @@ groups:
         annotations:
           summary: "Background db_lock slow/hold-max hold observed"
           description: "A bg:<job>#<slot> holder exceeded the hold budget or was reported by the watchdog. Inspect owner_kind/holder_stack fields; long batch tasks should switch to segmented locking (segmented_hold). See Issue #4458."
+
+      # Issue #6711：wait-for 环即真死锁（不会自愈），必须受控重启。
+      # 参与方、各自持有/等待的锁名都在 ERROR 行内，直接检索即可定位。
+      - alert: GrapeDbLockDeadlockDetected
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |= "db_lock deadlock detected" [5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "db_lock deadlock detected (threads mutually blocked)"
+          description: "The db_lock watchdog found a wait-for cycle: holders waiting on each other's locks. This does NOT self-heal — schedule a controlled restart of the affected process (the log line names each participant: tid, owner, holds, waiting_on). See Issue #6711."
+
+      # Issue #6711：全局 session 锁与域 owner 锁互相嵌套（ABBA 前置形态）。
+      # 修复后的代码不应出现；出现即锁序回退，先于死锁发生。
+      - alert: GrapeDbLockOrderViolationLogs
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |= "db_lock order violation" [10m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "db_lock global/domain nesting observed (lock-order hazard)"
+          description: "Some thread acquired the global session db_lock while holding a domain owner lock (or the reverse). This is the ABBA precondition behind Issue #6711; find the nesting pair in the log (from/to) and move the cross-domain read out of the lock section. See Issue #6711."

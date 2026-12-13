@@ -60,7 +60,8 @@ from src.kernel.db_lock_metrics import (  # noqa: E402
 )
 
 # bound_in_request=True：前台请求等它超预算即失败（→ 503），后台线程保持无界（#4295）
-db_lock = TrackedRLock(bound_in_request=True)
+# name="session"：锁族身份（Issue #6711 锁序护栏——全局锁与域 owner_lock 禁止互相嵌套）。
+db_lock = TrackedRLock(bound_in_request=True, name="session")
 
 # Issue #4295：持有看门狗随锁实体一起就位（守护线程，幂等）。慢持有日志只在 release
 # 之后出现，100s 级持有事后无法还原现场；看门狗在持有期间 dump 持锁线程栈。

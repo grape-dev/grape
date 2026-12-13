@@ -748,6 +748,18 @@ groups:
           summary: "Background db_lock hold exceeded budget (owner={{ $labels.owner }})"
           description: "A background task has exceeded DB_LOCK_HOLD_MAX_S in the last 10 minutes. The owner label is now bg:<job>#<slot> (Issue #4458); correlate the `db_lock hold max exceeded` / `db_lock watchdog` ERROR logs for owner_kind/holder_stack, and check whether the task should use segmented locking (segmented_hold). See Issue #4458."
 
+      # Issue #6711：持锁 > 5 分钟 SLO 告警。看门狗按 owner 60s 去重上报
+      # （grape_db_lock_watchdog_events_total），持续持有 10 分钟 ≈ 10 次命中；
+      # 6 次 ≈ 持有超过约 5 分钟。#6711 现场（2.7h 持锁）零告警，此条补上缺口。
+      - alert: GrapeDbLockHeldOverSLO
+        expr: sum by (owner) (increase(grape_db_lock_watchdog_events_total[10m])) >= 6
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "db_lock held beyond the 5-minute SLO (owner={{ $labels.owner }})"
+          description: "The db_lock watchdog has reported owner={{ $labels.owner }} for roughly 6+ minutes (dedup window 60s per owner). Correlate `db_lock watchdog` ERROR logs — the report carries locks/waiting_on so a holder that is also a waiter means a likely deadlock participant; deadlocks require a controlled process restart (they do not self-heal). See Issue #6711."
+
       # Issue #4458 C 组：/webhook/gitcode 5xx 率（重启窗口 20 次 500 的入口）。
       # 5xx 现在必带 exc_type/repr/request_id/截断堆栈，并写 inbox last_error/attempts。
       - alert: GrapeWebhookGitcode5xx

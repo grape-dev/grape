@@ -411,8 +411,11 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                              exclude_seq: int = 0, entity_type: str = ""):
     """原子「门禁复查 + 事件落库」（Issue #1770 审查 P4）。
 
-    在同一 ``db_lock``（RLock）内先复查时间窗/活跃重复，再调用 ``append_event``
-    落库，消除「门禁查询」与「事件插入」分属不同锁段导致的并发同键双落库。
+    门禁复查、阶段守卫（``claim_stage_guard``）、fingerprint 台账与事件落库全部
+    落在 runtime 域，原子段由 **runtime 域锁**串起——门禁查询与事件插入分属不同
+    锁段会导致并发同键双落库。原实现持进程级 session db_lock 包整段，在锁内再取
+    runtime 锁（全局→域），与 ``append_event`` 侧「域→全局」方向成环（Issue #6711
+    线上 ABBA 死锁）；域锁在 runtime 域上语义等价且不再跨锁族嵌套。
     ``exclude_seq`` 透传到三次复查，确保手动补发（a2a-redo）在原子阶段仍能
     排除源事件自身（Issue #1962）。
     返回 ``(kind, value)``：
@@ -429,9 +432,13 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
     （``UNIQUE(repo_key, fingerprint)``），成功后绑定本次事件 seq；落库失败释放
     占位，避免空占位在窗口内阻塞后续派发。
     """
-    from src.kernel.session_manager import db_lock
+    from src.domains.runtime.event_store import db_lock as _rt_lock
+    from src.domains.runtime.event_store import _repo_org_id
     from src.api.event_store import append_event
-    with db_lock:
+    # Issue #6711：org 预取必须在 runtime 锁段外——append_event 的 mgmt 归属读走
+    # 进程级 session 锁，锁内调用即「域→全局」嵌套（与门禁原「全局→域」方向成环）。
+    _org_id = _repo_org_id(repo_key)
+    with _rt_lock:
         _dup = find_window_duplicate(
             repo_key, issue_number, target_agent, scene_id, window_seconds,
             exclude_seq=exclude_seq, idempotency_key=idempotency_key)
@@ -487,6 +494,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                 scene_id=scene_id,
                 entity_type=entity_type,
                 idempotency_key=idempotency_key,
+                org_id=_org_id,
             )
         except Exception:
             if fingerprint:

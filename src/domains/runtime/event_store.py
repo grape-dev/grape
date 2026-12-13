@@ -220,18 +220,33 @@ def payload_size_guard(payload_bytes: int, event_type: str, repo_key: str,
     return True
 
 
+def _repo_org_id(repo_key: str) -> str:
+    """事件落库的 org 归属（Issue #6711 锁序：必须在 runtime 锁外预取）。
+
+    managed_repos 读在 mgmt 侧持进程级 session db_lock；若在 ``db_pair("runtime")``
+    锁内取，与 a2a 派发门禁「session 锁→runtime 锁」的取锁方向构成环（ABBA，
+    #6711 线上 4.7h 死锁）。读取失败按未归属处理——事件写入不因 mgmt 读抖动失败。
+    """
+    try:
+        from src.domains.mgmt.public import get_org_id_by_repo_key
+        return str(get_org_id_by_repo_key(repo_key) or "")
+    except Exception as e:
+        log.warning(f"event org prefetch failed repo={repo_key}: {e}")
+        return ""
+
+
 def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: str,
                       agent_type: str, source: str, actor: str, summary: str,
                       payload: dict, status: str, result: str, scene_id: str,
                       entity_type: str, idempotency_key: str,
-                      completed_at: str) -> int:
+                      completed_at: str, *, org_id: str = "") -> int:
     """在调用方已持 db_lock/事务内 INSERT 一条事件，返回 seq（失败返回 0）。
 
     不 commit：由调用方统一提交，便于排队幂等「查重 + 插入」在同一事务内原子完成
-    （Issue #1667 审查修复②）。
+    （Issue #1667 审查修复②）。org 归属由调用方在进入 runtime 锁**之前**预取
+    （``_repo_org_id``）传入——锁内不得再触碰 mgmt 域/进程级 session 锁（#6711）。
     """
-    from src.domains.mgmt.public import get_org_id_by_repo_key
-    _org_id = get_org_id_by_repo_key(repo_key)
+    _org_id = org_id
     _payload_json = json.dumps(payload or {})
     # Issue #4339：超 MEDIUMTEXT 上限直接拒绝（返回 0 = 既有写入失败语义），绝不截断落库。
     if not payload_size_guard(len(_payload_json.encode("utf-8")),
@@ -575,7 +590,7 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                  payload: dict = None, status: str = "completed",
                  result: str = "", scene_id: str = "",
                  entity_type: str = "", idempotency_key: str = "",
-                 completed_at: str = "") -> int:
+                 completed_at: str = "", org_id: str | None = None) -> int:
     """写入事件到 events 表，返回 seq。result 为 Agent 答复结论（纯文本）。
 
     Issue #1497：终态 status（completed/failed/cancelled/timeout）INSERT 时
@@ -590,6 +605,9 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     idempotency_key: A2A 幂等键（Issue #544 L2）。非空时写入列并受
     (repo_key, idempotency_key) 唯一索引约束；撞键时返回已存在事件 seq 的负值
     （调用方据此走"返回已有事件"分支），异常仍返回 0。
+    org_id: 调用方已在 runtime 锁外预取的 org 归属（Issue #6711 锁序）。None =
+    本函数在进锁前自行预取；已持 runtime 锁的调用方（如 a2a 门禁的原子段）必须
+    传入预取值，不得在锁内回退到 mgmt 读（进程级 session 锁）。
     """
     # 兜底解析 issue_id
     if not issue_id:
@@ -622,6 +640,11 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     # Issue #1497：终态 INSERT 同事务写 completed_at（已有非空值由调用方显式传入保留）
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:
         completed_at = utc_now_iso()
+    # Issue #6711：org 归属在 runtime 锁外预取——锁内的 mgmt 读会与 a2a 门禁
+    # 的「session 锁→runtime 锁」方向成环（ABBA 死锁）。
+    if org_id is None:
+        org_id = _repo_org_id(repo_key)
+    _org_id = str(org_id or "")
     with db_lock:
         _replay_round = 0
         while True:
@@ -630,7 +653,7 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                 _seq = _insert_event_row(
                     c, repo_key, event_type, title, issue_id, agent_type, source, actor,
                     summary, payload, status, result, scene_id, entity_type,
-                    idempotency_key, completed_at)
+                    idempotency_key, completed_at, org_id=_org_id)
                 if _seq:
                     # Issue #6583：回执幂等键必须用真实 event seq，落盘后同事务补写。
                     if (event_type in ("a2a_event", "cross_scene_handoff")
@@ -703,6 +726,8 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
         _qmeta = {}
     _qmeta["context_key"] = context_key
     _payload["_a2a_queue"] = _qmeta
+    # Issue #6711：org 归属在 runtime 锁外预取（锁内 mgmt 读即 ABBA 边）。
+    _org_id = _repo_org_id(repo_key)
     with db_lock:
         _replay_round = 0
         while True:
@@ -729,7 +754,8 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
                         return -int(_seq)
                 _seq = _insert_event_row(
                     c, repo_key, "a2a_event", title, issue_id, agent_type, "a2a", "",
-                    summary, _payload, "queued", "", "", "", idempotency_key, "")
+                    summary, _payload, "queued", "", "", "", idempotency_key, "",
+                    org_id=_org_id)
                 if _seq:
                     # Issue #6583：排队事件 accepted 回执带真实 seq 落盘。
                     from src.domains.runtime.pipeline.dispatch_closure import (
@@ -2032,13 +2058,15 @@ def append_comment_dedup_event(repo_key: str, *, event_type: str, title: str, is
         }
     }
     _seq = 0
+    # Issue #6711：org 归属在 runtime 锁外预取（锁内 mgmt 读即 ABBA 边）。
+    _org_id = _repo_org_id(repo_key)
     with db_lock:
         try:
             c = db.cursor()
             _seq = _insert_event_row(
                 c, repo_key, event_type, title, issue_id, agent_type, source, actor,
                 evidence, payload, "skipped", DUPLICATE_COMMENT_CONTENT_REASON, scene_id,
-                entity_type, "", "")
+                entity_type, "", "", org_id=_org_id)
             db.commit()
         except Exception as e:
             log.warning(f"append_comment_dedup_event failed: {e}")
