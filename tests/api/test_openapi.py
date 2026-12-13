@@ -481,6 +481,7 @@ EXPECTED_PUBLIC = {
     "settings_pipeline_mode_set": ("put", "/api/settings/pipeline-mode"),
     "settings_runtime_credential_create": ("post", "/api/settings/runtime-credentials"),
     "settings_runtime_credential_rename": ("put", "/api/settings/runtime-credentials/{cid}"),
+    "settings_runtime_credential_repo_options": ("get", "/api/settings/runtime-credentials/repo-options"),
     "settings_runtime_credential_revoke": ("post", "/api/settings/runtime-credentials/{cid}/revoke"),
     "settings_runtime_credential_scope": ("put", "/api/settings/runtime-credentials/{cid}/scope"),
     "settings_runtime_credentials": ("get", "/api/settings/runtime-credentials"),

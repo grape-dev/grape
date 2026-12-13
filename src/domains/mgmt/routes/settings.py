@@ -94,6 +94,33 @@ def _norm_repo_key_list(raw_items) -> list[str]:
     return out
 
 
+def _order_repo_keys_by_primary(repo_keys, primary_repo_key: str = "",
+                                old_primary_repo_key: str = "") -> list[str]:
+    """把显式 ``primary_repo_key`` 排到集合首位（主仓语义显式化，Issue #6713）。
+
+    归一优先序：显式值 → 原主仓（仍在集合时保留，不静默换主仓）→ 按 repo_key
+    排序的首个。不依赖输入集合顺序——调用方集合来自多选，顺序无业务含义。
+    """
+    keys = list(repo_keys or [])
+    if not keys:
+        return []
+    from src.kernel.repo_key import bare_matches
+
+    def _match(target: str) -> str:
+        _t = (target or "").strip()
+        if not _t:
+            return ""
+        for k in keys:
+            if bare_matches(k, from_repo_key(_t)) or from_repo_key(k) == from_repo_key(_t):
+                return k
+        return ""
+
+    _primary = _match(primary_repo_key) or _match(old_primary_repo_key)
+    if not _primary:
+        _primary = sorted(keys, key=lambda k: from_repo_key(k))[0]
+    return [_primary, *[k for k in keys if k != _primary]]
+
+
 def _repo_credential_snapshot(repo_key: str) -> "tuple[str, bool]":
     """仓库级 bot 凭据快照 `(bot_token_status, has_credential)`（Issue #4411 单一读口）。
 
@@ -160,14 +187,47 @@ def _repo_credential_health(repo_key: str, bot_token_status: "str | None" = None
         _exp, marked_expired=((_status or "") == "expired"), has_credential=_has)
 
 
-def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
-    """Issue #5237 授权边界：绑定仓库必须都在调用方可见仓库集合内。
+def _org_sentinel(org_id) -> str:
+    """组织归属归一：``""`` / ``"0"`` / ``None`` 都是「未归属」，不参与同项目比对。"""
+    _v = str(org_id if org_id is not None else "").strip()
+    return "" if _v in ("", "0", "None") else _v
 
-    复用 `mgmt.public.user_repo_keys_by_username` + `repo_key.bare_matches`（与
-    提交审查意见同口径，不新增第二套成员判据）：任一目标仓不在调用方已加入的仓库
-    集合内即 403。跨项目/跨组织共享为 Issue 范围外。
+
+def _resolve_cred_org_id(scope: str, repo_keys, current_org_id="") -> str:
+    """凭据归属组织 resolver：创建 / 切 scope / 改绑定共用，杜绝入口间 org 口径漂移。
+
+    - repo scope：取绑定主仓所属组织（``get_org_id_by_repo_key`` 权威单一来源）；
+      个人空间与未归属仓库同为 ``''`` 哨兵——即使当前视图是个人组织，也以仓库
+      实际归属为准，不再一律写 ``''``。
+    - user/global：保留当前组织语义——个人组织归 ``''``，团队组织直存 org_id。
+
+    该值只作兼容/展示（默认仓所属组织），不参与授权——绑定集合可跨项目/跨组织，
+    授权只看 `_assert_caller_owns_repos` 的可见与托管校验（Spec v3）。
+    """
+    if scope == "repo":
+        _keys = list(repo_keys or ())
+        if not _keys:
+            return ""
+        from src.domains.mgmt.user.org_db import get_org_id_by_repo_key
+        return _org_sentinel(get_org_id_by_repo_key(_keys[0]))
+    _cur = str(current_org_id or "").strip()
+    if not _cur:
+        return ""
+    from src.domains.mgmt.user.org_db import is_org_personal
+    return "" if is_org_personal(_cur) else _cur
+
+
+def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
+    """授权边界：绑定仓库必须都在调用方可见仓库集合内，且已托管（managed_repos）。
+
+    可见集合复用 `mgmt.public.user_repo_keys_by_username` + `repo_key.bare_matches`
+    （与提交审查意见同口径，不新增第二套成员判据）。仓库可跨项目/跨组织：校验只看
+    可见与托管，不看凭据或仓库所属项目/组织（Spec v3：org_id 不是授权来源）。
+    403 只保留「调用方对该仓无权限」与「仓库不在 managed_repos」两条。三入口
+    （创建/切换 scope/全量替换）共用本函数。
     """
     from src.kernel.repo_key import bare_matches
+    from src.domains.mgmt.public import repo_registered_any
 
     username = (user.get("username") or "").strip()
     visible_bare: list[str] = []
@@ -178,10 +238,19 @@ def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
         except Exception as _e_vis:  # noqa: BLE001 - 读不到可见集合时 fail-closed（下面 403）
             log.warning(f"_assert_caller_owns_repos: resolve visible repos failed user={username}: {_e_vis}")
             visible_bare = []
-    for rk in repo_keys or ():
+    _keys = list(repo_keys or ())
+    for rk in _keys:
         if not any(bare_matches(rk, vb) for vb in visible_bare):
             raise HTTPException(status_code=403, detail={
                 "code": 403, "message": f"无权绑定仓库: {from_repo_key(rk)}"})
+        try:
+            if not repo_registered_any(rk):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "message": f"仓库不在托管范围: {from_repo_key(rk)}"})
+        except HTTPException:
+            raise
+        except Exception as _e_mgd:  # noqa: BLE001 - 托管读失败不制造误拒
+            log.warning(f"_assert_caller_owns_repos: resolve managed repo failed: {_e_mgd}")
 
 
 @router.get("/credentials", operation_id="settings_credentials_get", summary="Get third-party credential status", description="Returns the status of third-party credentials (VCS platform PATs from the platform-card catalog, plus huawei-cloud/codearts) for the current user. Credential secrets (AK/SK/tokens) are never returned in plaintext; only existence flags are exposed.")
@@ -1405,7 +1474,7 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
 
     uid = str(user.get("id") or "")
     uname = user.get("username") or ""
-    user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else [])}
+    user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else []) if r.get("is_join")}
 
     # Issue #4917：角色标签修改权限（读能力位）与写鉴权共用同一纯判定。
     # 同一凭据 org 的成员角色在本次列表内只查一次，避免逐引擎重复访问 org_db。
@@ -1930,9 +1999,13 @@ def _make_visible_credential_fn(uname: str, user_repos: set, repo_filter: str = 
             _crepo_set = {from_repo_key(k) for k in (crepo_keys or ()) if k}
             if _rk:
                 _crepo_set.add(_rk)
-            # repo_filter 非空（Issue #277 数据隔离）：仅允许当前仓库的设备/引擎
+            # repo_filter 非空（Issue #277 数据隔离）：仅允许当前仓库的设备/引擎。
+            # 先要求调用方属于该仓库——只判断「仓库在绑定集合内」会让非成员凭一个
+            # repo 参数看到绑定到该仓的凭据/引擎（越权，Issue #6713 P0-3）。
             if repo_filter:
-                return repo_filter in _crepo_set
+                if repo_filter not in _crepo_set:
+                    return False
+                return cowner_name == uname or repo_filter in (user_repos or set())
             if cowner_name == uname:
                 return True
             # repo_key 存储为 gitcode:owner/repo（带前缀），user_repos 无前缀
@@ -2173,7 +2246,7 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
 
     uid = str(user.get("id") or "")
     uname = user.get("username") or ""
-    user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else [])}
+    user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else []) if r.get("is_join")}
     now = _time.time()
 
     # 凭据映射 + 可见性过滤（共享 helper，Issue #185 审查修复）
@@ -2560,9 +2633,10 @@ class RuntimeCredBody(BaseModel):
     name: str
     scope: str = "user"       # user(个人)/repo(仓库)/global(全局)，默认个人
     repo_key: str = ""        # scope=repo 时必填（目标仓库全名，如 owner/repo）
-    # Issue #5237：scope=repo 时可一次绑定多个仓库（与 repo_key 并存，取并集，
-    # 集合首个为主仓库）；空列表等价于只绑 repo_key。
+    # Issue #5237：scope=repo 时可一次绑定多个仓库（与 repo_key 并存，取并集）；
+    # Issue #6713：主仓库改为显式 primary_repo_key（未传时保留原主仓，否则排序首个）。
     repo_keys: list[str] = []
+    primary_repo_key: str = ""
     cred_type: str = "worker" # worker(普通设备)/sandbox(沙箱 worker)——[沙箱迁移] i7 移植
     platform: str = ""        # cred_type=sandbox 时必填（沙箱平台，如 cubesandbox/devbox）
     # [endpoint 直接入库] 平台连接信息——生成时直接写入 Provider（endpoint/api_key 加密），
@@ -2606,7 +2680,6 @@ def create_runtime_credential(body: RuntimeCredBody,
     """
     import hashlib, secrets
     from src.kernel.session_manager import db, db_lock
-    from src.domains.mgmt.user.org_db import is_org_personal
     name = (body.name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "凭据名称不能为空"})
@@ -2680,27 +2753,32 @@ def create_runtime_credential(body: RuntimeCredBody,
     if _is_admin_ctx:
         owner = f"admin:{owner}" if owner else "admin:console"
     repo_key = ""
-    # Issue #5237：scope=repo 的多仓绑定集合（归一/去空/去重，集合首个为主仓库）。
+    # 解析当前组织 org_id（repo 凭据只把默认仓组织写进 org_id 作兼容展示，
+    # 不限制绑定仓库的项目/组织——Spec v3）
+    _org_id = user.get("org_id", "")
+    # Issue #5237：scope=repo 的多仓绑定集合（归一/去空/去重）。
     # repo_keys 与 repo_key 并存时取并集，兼容旧客户端只传单值。
     _repo_keys: list[str] = []
     if scope in ("repo", "user"):
         _repo_keys = _norm_repo_key_list(
-            [*(body.repo_keys or []), (body.repo_key or "")])
+            [*(getattr(body, "repo_keys", []) or []), (body.repo_key or "")])
         if scope == "repo" and not _repo_keys:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库范围凭据必须指定 repo_key"})
-        repo_key = _repo_keys[0] if _repo_keys else ""
-        # Issue #5237 授权边界：绑定仓库必须都在调用方可见仓库集合内（跨组织/越权 403）
         if scope == "repo":
-            _assert_caller_owns_repos(user, _repo_keys)
-    # 解析当前组织 org_id
-    _org_id = user.get("org_id", "")
-    _is_personal = is_org_personal(_org_id) if _org_id else True
+            # Issue #6713：显式主仓库（未传则排序首个），主仓落到绑定集合首位。
+            _repo_keys = _order_repo_keys_by_primary(
+                _repo_keys, getattr(body, "primary_repo_key", ""))
+        repo_key = _repo_keys[0] if _repo_keys else ""
     # [架构守护 3.0 · N1 整改] org_id 列实为 varchar(36)（D105 后新建 uuid7 组织
-    # 可直存），原 int() 强转对 uuid 组织恒 ValueError→0 是过时口径。个人组织归
-    # ''（D105 ''哨兵口径），非个人组织直存字符串 org_id——多组织用户在组织 A
-    # 工作区建凭据不再丢组织上下文。存量回填（migrations_ddl org_id='' 回填轨）
-    # 覆盖 '' 行，口径自洽。
-    _cred_org_id = "" if _is_personal else str(_org_id or "")
+    # 可直存）。创建与「切 scope」共用 `_resolve_cred_org_id`：repo scope 取绑定
+    # 主仓所属组织（个人空间/未归属为 ``''``），user/global 保留当前组织语义
+    # （个人组织归 ``''``）。旧实现 repo scope 在个人视图一律写 ``''``，与
+    # change_credential_scope 的「取仓库组织」分叉——同一凭据因入口不同归属漂移。
+    _cred_org_id = _resolve_cred_org_id(scope, _repo_keys, _org_id)
+    if scope == "repo":
+        # Issue #5237/6713 授权边界：可见仓库 + 已托管；仓库可跨项目/跨组织
+        # （Spec v3），org_id 只作兼容展示。
+        _assert_caller_owns_repos(user, _repo_keys)
     token = "rta_" + secrets.token_urlsafe(32)
     # P3-5f-3：runtime_credentials 在 runtime 域；重名判定由原语以返回值上报
     # （若让唯一约束异常冒泡，意图会被判为可重试失败而无限重放）
@@ -2906,8 +2984,10 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
 class CredScopeBody(BaseModel):
     scope: str = "user"
     repo_key: str = ""
-    # Issue #5237：切换为 repo 时可一次给出完整绑定集合（全量替换，集合首个为主仓库）
+    # Issue #5237：切换为 repo 时可一次给出完整绑定集合（全量替换）
     repo_keys: list[str] = []
+    # Issue #6713：显式主仓库（未传时保留原主仓，否则按排序首个）
+    primary_repo_key: str = ""
 
 @router.put("/runtime-credentials/{cid}/scope", operation_id="settings_runtime_credential_scope", summary="Change credential scope", description="Switches a credential scope (repo/personal). Owner-only, active-only; global is not allowed.")
 def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(require_org_member)):
@@ -2924,30 +3004,28 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "repo_key_not_allowed",
             "message": "非仓库作用域不允许指定 repo_key/repo_keys"})
-    # Issue #5237：全量替换绑定集合（repo_keys 与 repo_key 并存时取并集，集合首个为主仓库）
+    # Issue #5237：全量替换绑定集合（repo_keys 与 repo_key 并存时取并集）。
     _scope_keys: list[str] = _norm_repo_key_list(
         [*(body.repo_keys or []), raw_key])
     if scope == "repo" and not _scope_keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库 scope 需填写 repo_key"})
-    # Issue #5237 授权边界：切换 scope 时绑定集合同样必须都在调用方可见仓库内
     if scope == "repo":
-        _assert_caller_owns_repos(user, _scope_keys)
-    repo_key = _scope_keys[0] if _scope_keys else ""
-    # Issue #371：切换 scope 时同步 org_id，消除「scope 已改但 org_id 仍是旧归属」的脏数据。
-    # - repo scope：org_id 对齐到仓库所属组织（managed_repos.org_id 权威单一来源），无组织归属时置 ''；
-    #   这样非个人组织视图按 org_id 过滤时 repo scope 引擎不会被错误滤除。
-    # - user scope：org_id 对齐到当前操作者所在组织（用户在该组织下操作，设备应在该组织下可见）；
-    #   个人组织操作时 org_id=个人组织 ID，非个人组织操作时 org_id=该组织 ID。
-    _new_org_id = ""
-    if scope == "repo" and repo_key:
+        # Issue #6713：主仓显式化——保留原主仓（仍在集合）或按排序首个，不依赖输入顺序。
         try:
-            from src.domains.mgmt.user.org_db import get_org_id_by_repo_key
-            _new_org_id = get_org_id_by_repo_key(repo_key)
-        except Exception as _e:
-            log.warning(f"change_credential_scope: resolve org_id for repo_key={repo_key} failed: {_e}")
-            _new_org_id = ""
-    elif scope == "user":
-        _new_org_id = user.get("org_id") or ""
+            _old_primary = from_repo_key((_rt.credential_repo_keys(int(cid)) or [""])[0])
+        except Exception:  # noqa: BLE001 - 读不到旧集合时交给显式值/排序兜底
+            _old_primary = ""
+        _scope_keys = _order_repo_keys_by_primary(
+            _scope_keys, getattr(body, "primary_repo_key", ""), _old_primary)
+    repo_key = _scope_keys[0] if _scope_keys else ""
+    # Issue #371/6713：切换 scope 同步 org_id，与创建走同一个 resolver，杜绝
+    # 「创建写 ''、切 scope 写团队 org」的入口分叉。repo scope 取仓库所属组织
+    # （个人空间/未归属为 ``''``），user scope 取当前组织语义（个人组织归 ``''``）。
+    _new_org_id = _resolve_cred_org_id(scope, _scope_keys, user.get("org_id"))
+    if scope == "repo":
+        # Issue #5237/6713 授权边界：可见仓库 + 已托管；仓库可跨项目/跨组织
+        # （Spec v3），org_id 只作兼容展示。
+        _assert_caller_owns_repos(user, _scope_keys)
     with db_lock:
         c = db.cursor()
         from src.kernel.domain_read import runtime_lib as _ru_lib_ff9c0b_f
@@ -3011,8 +3089,10 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
     return {"scope": scope, "repo_key": repo_key, "repo_keys": _applied}
 
 class CredReposBody(BaseModel):
-    # Issue #5237：全量替换绑定集合（集合首个为主仓库；空列表拒绝——repo 凭据至少绑一仓）
+    # Issue #5237：全量替换绑定集合；空列表拒绝——repo 凭据至少绑一仓。
+    # Issue #6713：显式主仓库（未传时保留原主仓，否则按排序首个）。
     repo_keys: list[str] = []
+    primary_repo_key: str = ""
 
 @router.put("/runtime-credentials/{cid}/repos",
             operation_id="settings_runtime_credential_repo_bindings",
@@ -3032,12 +3112,11 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
     _keys: list[str] = _norm_repo_key_list(body.repo_keys or [])
     if not _keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "至少需要绑定一个仓库"})
-    # Issue #5237 授权边界：全量替换后的绑定集合同样必须都在调用方可见仓库内
-    _assert_caller_owns_repos(user, _keys)
     row = _rt.read_one_any("runtime_credential_scope_owner_status", (_cid,))
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
     _cscope, _cowner, _cstatus = (row[0] or ""), (row[1] or ""), (row[2] or "")
+    _corg = _org_sentinel(row[3] if len(row) > 3 else "")
     if _cstatus != "active":
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可修改绑定仓库"})
     if _cscope != "repo":
@@ -3045,7 +3124,21 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
                           "message": "仅仓库作用域凭据支持绑定仓库（个人/全局作用域不适用）"})
     if _cowner != (user.get("username") or ""):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可修改绑定仓库"})
+    # Issue #6713：显式主仓库优先，否则保留原主仓（仍在集合）→ 排序首个。
+    try:
+        _old_primary = from_repo_key((_rt.credential_repo_keys(_cid) or [""])[0])
+    except Exception:  # noqa: BLE001 - 读不到旧集合时交给显式值/排序兜底
+        _old_primary = ""
+    _keys = _order_repo_keys_by_primary(
+        _keys, getattr(body, "primary_repo_key", ""), _old_primary)
+    # Issue #5237/6713 授权边界：可见仓库 + 已托管；仓库可跨项目/跨组织（Spec v3）。
+    # org_id 只作兼容展示 = 默认仓所属组织，主仓变更时同步（与创建/切 scope 同一
+    # resolver）；它不参与授权判定。
+    _anchor_org = _resolve_cred_org_id("repo", _keys, "")
+    _assert_caller_owns_repos(user, _keys)
     _old_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(_cid)]
+    if _anchor_org != _corg:
+        _rt.change_credential_scope(str(_cid), "repo", _keys[0], _keys[0], _anchor_org)
     _applied = _apply_credential_repo_keys(_cid, _keys, "repo")
     log.info(f"Credential repo bindings updated: cid={_cid} repo_keys={_applied} "
              f"by={user.get('username') or ''}")
@@ -3065,6 +3158,70 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
         log.warning("runtime credential repos audit log failed: %s", _ae)
     return {"id": _cid, "repo_key": _applied[0] if _applied else "",
             "repo_keys": _applied}
+
+@router.get("/runtime-credentials/repo-options",
+            operation_id="settings_runtime_credential_repo_options",
+            summary="List selectable repos for credential binding",
+            description="Returns the current user's visible managed repos grouped by project/org, optionally filtered to one project and annotated with the bound state of a credential.")
+def runtime_credential_repo_options(org_id: str = "", project_id: str = "",
+                                    cid: str = "",
+                                    user: dict = Depends(require_org_member)):
+    """凭据绑定仓库选择器的数据源（Issue #6713）。
+
+    返回当前用户已加入（user_repos.is_join=1）的全部托管仓库，按各仓所属组织
+    跨项目分组——个人空间按 ``org_id=''`` 归组。`org_id`/`project_id` 只作视图
+    过滤，不影响授权：写入口只校验可见与托管，不要求同项目/同组织（Spec v3）。
+    `cid` 非空时标注该凭据已绑定的仓库，供编辑态回显。
+    """
+    from src.domains.mgmt.user.org_db import is_org_personal
+    from src.domains.mgmt.public import get_managed_repos
+
+    _view_org = _org_sentinel(org_id)
+    if _view_org:
+        try:
+            # 个人组织只是一个选择入口，其仓库归 ``''`` 组；个人视图不按 org 收窄。
+            if is_org_personal(_view_org):
+                _view_org = ""
+        except Exception as _e_personal:  # noqa: BLE001 - 组织判定失败按非个人处理
+            log.warning(f"repo-options: personal org check failed org={_view_org}: {_e_personal}")
+    _project = _org_sentinel(project_id)
+    _bound: set[str] = set()
+    if cid:
+        # 只对本人凭据标注已绑定，避免借 cid 探测他人绑定集合。
+        try:
+            _owner_row = _rt.read_one_any("runtime_credential_owner_status", (cid,))
+            if _owner_row and (_owner_row[0] or "") == (user.get("username") or ""):
+                _bound = set(_rt.credential_repo_keys(int(cid)))
+        except Exception as _e_bound:  # noqa: BLE001 - 绑定集合读失败按未绑定展示
+            log.warning(f"repo-options: credential bindings failed cid={cid}: {_e_bound}")
+    # personal_org=True 返回该用户全部托管仓库（含已关联团队组织），跨项目候选同列。
+    _repos = get_managed_repos(user.get("id") or 0, "", True) or []
+    _groups: dict[str, dict] = {}
+    for _r in _repos:
+        _r_org = _org_sentinel(_r.get("org_id"))
+        # 与写入口的成员判据（user_repos.is_join=1）对齐：只列用户已加入的仓库，
+        # 避免选择器给出一个提交时才 403 的候选。
+        if not _r.get("is_join"):
+            continue
+        if _view_org and _r_org != _view_org:
+            continue
+        if _project and _r_org != _project:
+            continue
+        _g = _groups.setdefault(_r_org, {
+            "project_id": _r_org,
+            "project_name": (_r.get("org_name") or "").strip(),
+            "repos": [],
+        })
+        _key = str(_r.get("repo_key") or "")
+        _g["repos"].append({
+            "repo_key": _key,
+            "full_name": _r.get("full_name") or from_repo_key(_key),
+            "bound": _key in _bound,
+        })
+    for _g in _groups.values():
+        _g["repos"].sort(key=lambda x: x["full_name"])
+    return {"projects": sorted(_groups.values(), key=lambda x: x["project_name"])}
+
 
 @router.get("/runtime-credentials", operation_id="settings_runtime_credentials", summary="List runtime credentials", description="Lists runtime credentials without token_hash/plaintext.")
 def list_runtime_credentials(user: dict = Depends(require_org_member)):

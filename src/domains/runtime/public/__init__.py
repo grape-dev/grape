@@ -3264,6 +3264,10 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
                 if not row or (row[0] or "", row[1] or "") != (primary, primary):
                     c.execute("UPDATE runtime_credentials SET repo_key=?, owner_id=? WHERE id=?",
                               (primary, primary, cid))
+                    # Issue #6713：主仓变更同步引擎注册行（agent_runtimes.repo_key/owner_id），
+                    # 否则删/换主仓后引擎仍指向已解绑仓库，派发与场景同步读到旧归属。
+                    c.execute("UPDATE agent_runtimes SET repo_key=?, owner_id=? "
+                              "WHERE credential_id=?", (primary, primary, cid))
     return keys if scope == "repo" else []
 
 
@@ -3752,7 +3756,7 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT owner_name, status FROM runtime_credentials WHERE id=?"),
     # Issue #5237：绑定集合变更端点需要 scope/归属/状态一次取（mgmt 不直连 runtime 表）
     "runtime_credential_scope_owner_status": (
-        "SELECT scope, owner_name, status FROM runtime_credentials WHERE id=?"),
+        "SELECT scope, owner_name, status, COALESCE(org_id,'') FROM runtime_credentials WHERE id=?"),
     "runtime_credential_owner_name": "SELECT owner_name FROM runtime_credentials WHERE id=?",
     "runtimes_by_credential_full": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
@@ -7918,7 +7922,8 @@ def _cred_visibility_where(org_id: str = "", personal_org: bool = True,
         # （多仓集合）。三路并集保证回填未跑、或旧行只写 owner_id 时仍等价可见。
         return (
             " AND (scope='global' OR (scope='user' AND owner_name=?)"
-            f" OR repo_key IN ({ph}) OR owner_id IN ({ph})"
+            f" OR (scope='repo' AND repo_key IN ({ph}))"
+            f" OR (scope='repo' AND owner_id IN ({ph}))"
             " OR id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
             f" WHERE repo_key IN ({ph}) AND runtime_credentials.scope='repo'))",
             [uname, *_expanded, *_expanded, *_expanded])

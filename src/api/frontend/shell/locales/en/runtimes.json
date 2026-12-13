@@ -156,7 +156,16 @@
     "engine_uid_stale_tip": "The engine-reported engine_uid has no platform record (recent stale reports: {{uids}}). Re-register the engine to obtain a fresh uid.",
     "plugin_global_badge": "Global",
     "plugin_global_hint": "Install registry is global; enable/disable affects all engines",
-    "plugin_global_confirm": "Plugin {name} is global; enable/disable affects all engines. Continue?"
+    "plugin_global_confirm": "Plugin {name} is global; enable/disable affects all engines. Continue?",
+    "repo_picker_all_projects": "All projects",
+    "repo_picker_search": "Search repos",
+    "repo_picker_select_all": "Select all",
+    "repo_picker_clear": "Clear",
+    "repo_picker_loading": "Loading repos…",
+    "repo_picker_empty": "No selectable repos",
+    "repo_picker_bound": "Bound",
+    "repo_picker_default": "Default repo",
+    "repo_picker_personal_space": "Personal space"
   },
   "empty": {
     "no_engines": "No engines",

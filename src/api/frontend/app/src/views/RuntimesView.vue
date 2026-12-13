@@ -405,15 +405,21 @@
                     </span>
                   </span>
                   <span v-if="d.credential_id && isOwner(d)" class="rtv-repo-add">
-                    <input
-                      v-model="repoEditInput[d.credential_id]"
-                      class="rtv-repo-add-input"
-                      :placeholder="t('label.repo_keys_prompt')"
-                    />
-                    <button class="bt bt-o rtv-repo-add-btn" @click="addRepos(d)">
+                    <button class="bt bt-o rtv-repo-add-btn" @click="toggleRepoPicker(d)">
                       {{ t('label.repo_keys_add') }}
                     </button>
                   </span>
+                  <div v-if="repoEditOpen[d.credential_id]" class="rtv-repo-picker">
+                    <RepoPicker
+                      v-model="repoEditSel[d.credential_id]"
+                      v-model:primary="repoEditPrimary[d.credential_id]"
+                      :org-id="currentOrgId"
+                      :cid="d.credential_id"
+                    />
+                    <button class="bt bt-p bt-s rtv-repo-add-btn" @click="saveRepos(d)">
+                      {{ tc('confirm') }}
+                    </button>
+                  </div>
                 </div>
               </div>
               <button
@@ -979,18 +985,18 @@
             type="radio"
             :value="sc"
             name="scopeRadio"
+            :disabled="sc === 'repo' && repoAvailable === false"
             :style="{ accentColor: 'var(--a)', width: '16px', height: '16px' }"
           />
           <span>{{ scopeShort(sc) }}</span>
         </label>
         <div v-if="scopeSwitcher.scope === 'repo'" class="rtv-sm-repo">
-          <!-- Issue #5237：仓库作用域支持绑定多个仓库（逗号/换行分隔，首个为主仓库） -->
-          <textarea
-            v-model="scopeSwitcher.repoKeysText"
-            class="rtv-sm-input rtv-sm-textarea"
-            rows="3"
-            :placeholder="t('label.repo_keys_prompt')"
-          ></textarea>
+          <RepoPicker
+            v-model="scopeSwitcher.repoKeys"
+            v-model:primary="scopeSwitcher.primaryRepoKey"
+            :org-id="currentOrgId"
+            :cid="scopeSwitcher.cid"
+          />
         </div>
         <div class="rtv-sm-btns">
           <button class="bt bt-o" @click="scopeSwitcher.open = false">
@@ -1084,17 +1090,16 @@
                     <label>{{ t('label.scope') }}</label>
                     <select v-model="credForm.scope" class="rtv-cred-input">
                       <option value="user">{{ t('scope.user') }}</option>
-                      <option value="repo">{{ t('scope.repo') }}</option>
+                      <option value="repo" :disabled="repoAvailable === false">{{ t('scope.repo') }}</option>
                     </select>
                   </div>
                   <div v-if="credForm.scope === 'repo'" class="rtv-cred-fld">
                     <label>{{ t('label.repo_keys') }}</label>
-                    <textarea
-                      v-model="credForm.repoKeysText"
-                      class="rtv-cred-input"
-                      rows="3"
-                      :placeholder="t('label.repo_keys_prompt')"
-                    ></textarea>
+                    <RepoPicker
+                      v-model="credForm.repoKeys"
+                      v-model:primary="credForm.primaryRepoKey"
+                      :org-id="currentOrgId"
+                    />
                   </div>
                   <div class="rtv-cred-btns">
                     <button class="bt bt-p rtv-cred-gen" @click="doCreateCredential()">
@@ -1219,15 +1224,15 @@
                     <label>{{ t('label.scope') }}</label>
                     <select v-model="sbCredForm.scope" class="rtv-cred-input">
                       <option value="user">{{ t('scope.user') }}</option>
-                      <option value="repo">{{ t('scope.repo') }}</option>
+                      <option value="repo" :disabled="repoAvailable === false">{{ t('scope.repo') }}</option>
                     </select>
                   </div>
                   <div v-if="sbCredForm.scope === 'repo'" class="rtv-cred-fld">
-                    <label>{{ t('label.repo_key') }}</label>
-                    <input
-                      v-model="sbCredForm.repoKey"
-                      class="rtv-cred-input"
-                      placeholder="owner/repo"
+                    <label>{{ t('label.repo_keys') }}</label>
+                    <RepoPicker
+                      v-model="sbCredForm.repoKeys"
+                      v-model:primary="sbCredForm.primaryRepoKey"
+                      :org-id="currentOrgId"
                     />
                   </div>
                   <!-- 沙箱平台（后台注册表驱动，不硬编码） -->
@@ -1659,6 +1664,7 @@ import {
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { pluginsEnabled, isFeatureEnabled } from '@/lib/features'
 import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
+import RepoPicker from '@/components/RepoPicker.vue'
 
 const G = globalThis
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
@@ -1844,7 +1850,7 @@ const skillScanning = ref(false)
 const skillDetail = ref(null)
 let skillScanDirty = false
 // scope 切换
-const scopeSwitcher = reactive({ open: false, cid: 0, scope: 'repo', repoKey: '', repoKeysText: '' })
+const scopeSwitcher = reactive({ open: false, cid: 0, scope: 'repo', repoKey: '', repoKeys: [], primaryRepoKey: '' })
 // 添加设备侧边栏
 const addPanel = reactive({ open: false })
 const credExpanded = ref(false)
@@ -2019,7 +2025,37 @@ function doDevboxAutoCreate() {
       dbxBusy.value = false
     })
 }
-const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '' })
+const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeys: [], primaryRepoKey: '' })
+const currentOrgId = computed(() => {
+  try {
+    return String((typeof localStorage !== 'undefined' && localStorage.getItem('current_org_id')) || '')
+  } catch (e) {
+    return ''
+  }
+})
+// Issue #6713：无可用仓库时 repo scope 置灰，只保留个人 scope（不允许保存空集合）。
+// null=未知（未加载/加载失败，保持可用，后端仍以 400 兜底）。
+const repoAvailable = ref(null)
+function loadRepoAvailability() {
+  try {
+    // 候选口径与 RepoPicker 一致：不传 org_id/project_id（仓库可跨项目/跨组织绑定，
+    // 两者只作选择器内的视图过滤）。带当前组织收窄会把「当前团队项目下未加入任何
+    // 仓库、但可见其它项目仓库」的用户误置灰，阻断合法绑定。
+    API()
+      .get('/settings/runtime-credentials/repo-options?org_id=&project_id=')
+      .then(function (d) {
+        const projects = (d && d.projects) || []
+        repoAvailable.value = projects.some(function (p) {
+          return (p.repos || []).length > 0
+        })
+      })
+      .catch(function () {
+        repoAvailable.value = null
+      })
+  } catch (e) {
+    repoAvailable.value = null
+  }
+}
 const credResult = ref(null)
 // AI Devspace
 const devspaces = ref([])
@@ -3204,54 +3240,59 @@ function pollSkillScan(runtimeId, attempt, isFirst) {
 }
 
 // ═══ scope 切换 ═══
-// Issue #5237：仓库作用域凭证可绑定多个仓库（逗号/换行分隔，首个为主仓库）
-const repoEditInput = reactive({})
-function parseRepoKeys(text) {
-  const out = []
-  String(text || '')
-    .split(/[\n,;]+/)
-    .forEach(function (s) {
-      const k = s.trim()
-      if (k && out.indexOf(k) < 0) out.push(k)
-    })
-  return out
+// Issue #6713：仓库绑定改由 RepoPicker 提供（项目→仓库多选 + 显式默认仓库）。
+const repoEditOpen = reactive({})
+const repoEditSel = reactive({})
+const repoEditPrimary = reactive({})
+function bareRepo(k) {
+  const s = String(k || '')
+  return s.indexOf(':') >= 0 ? s.slice(s.indexOf(':') + 1) : s
 }
 function repoKeysOf(d) {
   const keys = (d && d.repo_keys) || []
   if (keys.length) return keys
   return d && d.repo_key ? [d.repo_key] : []
 }
-function bindRepos(d, keys) {
+function bindRepos(d, keys, primary) {
   return API().put('/settings/runtime-credentials/' + d.credential_id + '/repos', {
     repo_keys: keys,
+    primary_repo_key: primary || '',
   })
 }
 function refreshRepos() {
   loadRuntimesData()
   if (tab.value === 'workers') loadRuntimeDevices()
 }
-function addRepos(d) {
-  const extra = parseRepoKeys(repoEditInput[d.credential_id])
-  if (!extra.length) {
-    app().showToast(t('label.repo_keys_prompt'))
+function toggleRepoPicker(d) {
+  const cid = d.credential_id
+  repoEditOpen[cid] = !repoEditOpen[cid]
+  if (repoEditOpen[cid]) {
+    repoEditSel[cid] = repoKeysOf(d).map(bareRepo)
+    repoEditPrimary[cid] = bareRepo(d.repo_key || repoKeysOf(d)[0] || '')
+  }
+}
+function saveRepos(d) {
+  const cid = d.credential_id
+  const keys = (repoEditSel[cid] || []).slice()
+  if (!keys.length) {
+    app().showToast(t('toast.repo_bindings_need_one'))
     return
   }
-  const keys = repoKeysOf(d).concat(extra.filter((k) => repoKeysOf(d).indexOf(k) < 0))
-  bindRepos(d, keys)
+  bindRepos(d, keys, repoEditPrimary[cid])
     .then(function () {
-      repoEditInput[d.credential_id] = ''
+      repoEditOpen[cid] = false
       app().showToast(t('toast.repo_bindings_updated'))
       refreshRepos()
     })
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
 function unbindRepo(d, repoKey) {
-  const keys = repoKeysOf(d).filter((k) => k !== repoKey)
+  const keys = repoKeysOf(d).filter((k) => bareRepo(k) !== bareRepo(repoKey))
   if (!keys.length) {
     app().showToast(t('toast.repo_bindings_need_one'))
     return
   }
-  bindRepos(d, keys)
+  bindRepos(d, keys, d.repo_key)
     .then(function () {
       app().showToast(t('toast.repo_bindings_updated'))
       refreshRepos()
@@ -3265,13 +3306,16 @@ function openScopeSwitcher(d) {
   const keys = repoKeysOf(d)
   const fallback = (currentRepo() || {}).fullName || ''
   scopeSwitcher.repoKey = keys[0] || fallback
-  scopeSwitcher.repoKeysText = (keys.length ? keys : fallback ? [fallback] : []).join(', ')
+  scopeSwitcher.repoKeys = (keys.length ? keys : fallback ? [fallback] : []).map(bareRepo)
+  scopeSwitcher.primaryRepoKey = bareRepo(scopeSwitcher.repoKey)
 }
 function confirmScopeSwitch() {
   const scope = scopeSwitcher.scope
   let repoKeys = []
+  let primary = ''
   if (scope === 'repo') {
-    repoKeys = parseRepoKeys(scopeSwitcher.repoKeysText)
+    repoKeys = (scopeSwitcher.repoKeys || []).slice()
+    primary = scopeSwitcher.primaryRepoKey || ''
     if (!repoKeys.length) {
       app().showToast(t('toast.scope_repo_required'))
       return
@@ -3283,6 +3327,7 @@ function confirmScopeSwitch() {
       scope: scope,
       repo_key: repoKeys[0] || '',
       repo_keys: repoKeys,
+      primary_repo_key: primary,
     })
     .then(function (d) {
       app().showToast(t('toast.scope_changed', { scope: scopeShort(d.scope) }))
@@ -3382,7 +3427,7 @@ function toggleDevSection() {
 }
 // ═══ 生成沙箱凭据（选项二，B1 移植自 legacy runtimes.js toggleAddDeviceSandbox 族）═══
 const sbExpanded = ref(false)
-const sbCredForm = reactive({ name: '', scope: 'user', repoKey: '', platform: '', endpoint: '', apiKey: '', extra: {} })
+const sbCredForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeys: [], primaryRepoKey: '', platform: '', endpoint: '', apiKey: '', extra: {} })
 const sbPlatforms = ref([])
 const sbPlatformsLoaded = ref(false)
 const sbCredResult = ref(null)
@@ -3422,9 +3467,11 @@ function loadSbPlatforms() {
 watch(
   () => sbCredForm.scope,
   function (v) {
-    // [F12 同款修复] 切到 repo 时实时回填当前仓库（仅空值时，不覆盖用户手输）
-    if (v === 'repo' && !sbCredForm.repoKey.trim()) {
-      sbCredForm.repoKey = (currentRepo() || {}).fullName || ''
+    // 切到 repo 时用当前仓库预选（仅空值时，不覆盖用户已选）
+    if (v === 'repo' && !(sbCredForm.repoKeys || []).length) {
+      const f = (currentRepo() || {}).fullName || ''
+      sbCredForm.repoKeys = f ? [f] : []
+      sbCredForm.primaryRepoKey = f
     }
   }
 )
@@ -3480,7 +3527,8 @@ function doCreateSandboxCredential() {
       }
     }
   }
-  const repoKey = scope === 'repo' ? (sbCredForm.repoKey || '').trim() : ''
+  const repoKeys = scope === 'repo' ? (sbCredForm.repoKeys || []).slice() : []
+  const repoKey = scope === 'repo' ? (sbCredForm.primaryRepoKey || repoKeys[0] || '') : ''
   if (scope === 'repo' && !repoKey) {
     app().showToast(t('credential.toast_repo_required'))
     return
@@ -3494,6 +3542,8 @@ function doCreateSandboxCredential() {
       name: name,
       scope: scope,
       repo_key: repoKey,
+      repo_keys: repoKeys,
+      primary_repo_key: repoKey,
       cred_type: 'sandbox',
       platform: platform,
       platform_endpoint: endpoint,
@@ -3560,6 +3610,8 @@ function openAddDevicePanel() {
   credForm.name = ''
   credForm.scope = 'user'
   credForm.repoKey = (currentRepo() || {}).fullName || ''
+  credForm.repoKeys = credForm.repoKey ? [bareRepo(credForm.repoKey)] : []
+  credForm.primaryRepoKey = bareRepo(credForm.repoKey)
   sbCredResult.value = null
   sbCredForm.name = ''
   sbCredForm.scope = 'user'
@@ -3568,6 +3620,8 @@ function openAddDevicePanel() {
   sbCredForm.apiKey = ''
   sbCredForm.extra = {}
   sbCredForm.repoKey = (currentRepo() || {}).fullName || ''
+  sbCredForm.repoKeys = sbCredForm.repoKey ? [bareRepo(sbCredForm.repoKey)] : []
+  sbCredForm.primaryRepoKey = bareRepo(sbCredForm.repoKey)
 }
 function closeAddDevicePanel() {
   stopDevspaceAuto()
@@ -3580,20 +3634,21 @@ function doCreateCredential() {
     return
   }
   const scope = credForm.scope
-  const repoKeys = scope === 'repo' ? parseRepoKeys(credForm.repoKeysText) : []
-  const repoKey = repoKeys[0] || ''
+  const repoKeys = scope === 'repo' ? (credForm.repoKeys || []).slice() : []
+  const repoKey = credForm.primaryRepoKey || repoKeys[0] || ''
   if (scope === 'repo' && !repoKey) {
     app().showToast(t('credential.toast_repo_required'))
     return
   }
-  const userRepoKey = scope === 'user' ? parseRepoKeys(credForm.repoKeysText)[0] || '' : ''
   credResult.value = { loading: true }
   API()
     .post('/settings/runtime-credentials', {
       name: name,
       scope: scope,
-      repo_key: scope === 'repo' ? repoKey : userRepoKey,
+      // 个人凭据不写仓库列：仓库绑定只属于 repo scope（Spec v3「user scope 仅 owner」）。
+      repo_key: scope === 'repo' ? repoKey : '',
       repo_keys: repoKeys,
+      primary_repo_key: scope === 'repo' ? repoKey : '',
     })
     .then((d) => {
       const token = d.token || ''
@@ -3899,6 +3954,8 @@ onMounted(function () {
   }
   // Engines 端 avail_scopes 从返回数据取
   loadRuntimesData()
+  // Issue #6713：探测可用仓库，决定 repo scope 是否可选。
+  loadRepoAvailability()
   // 异步拉一次 scene-tags（与老代码一致：先渲染骨架再补 display_name）
   ensureSceneTags()
 })
@@ -5408,6 +5465,10 @@ onBeforeUnmount(function () {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+.rtv-repo-picker {
+  flex-basis: 100%;
+  margin-top: 6px;
 }
 .rtv-repo-add-input {
   width: 180px;
