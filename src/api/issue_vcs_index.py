@@ -38,9 +38,6 @@ _BACKFILL_SLEEP_SECONDS = 0.2
 _cache: dict[str, tuple[float, Optional[frozenset]]] = {}
 # 刷新结果缓存（status/unresolved），使列表请求只在缓存 miss 时回写台账。
 _refresh_cache: dict[str, tuple[float, dict]] = {}
-# Issue #6238：Issue 原生 state 缓存（number → open/closed…），与编号索引同 TTL，
-# 列表批量取态复用该缓存，避免逐卡远端 get 造成 N+1。
-_state_cache: dict[str, tuple[float, Optional[dict[int, str]]]] = {}
 _cache_lock = threading.Lock()
 
 
@@ -49,7 +46,6 @@ def clear_cache() -> None:
     with _cache_lock:
         _cache.clear()
         _refresh_cache.clear()
-        _state_cache.clear()
 
 
 def _cached(repo_key: str) -> tuple[bool, Optional[frozenset]]:
@@ -75,25 +71,6 @@ def _store_refresh(repo_key: str, info: dict) -> None:
     ttl = VCS_INDEX_TTL_SECONDS if info.get("status") == "ok" else VCS_INDEX_FAILURE_TTL_SECONDS
     with _cache_lock:
         _refresh_cache[repo_key] = (time.monotonic() + ttl, info)
-
-
-def _cached_states(repo_key: str) -> tuple[bool, Optional[dict[int, str]]]:
-    with _cache_lock:
-        entry = _state_cache.get(repo_key)
-    if not entry:
-        return False, None
-    expires_at, value = entry
-    if time.monotonic() >= expires_at:
-        with _cache_lock:
-            _state_cache.pop(repo_key, None)
-        return False, None
-    return True, value
-
-
-def _store_states(repo_key: str, value: Optional[dict[int, str]]) -> None:
-    ttl = VCS_INDEX_TTL_SECONDS if value is not None else VCS_INDEX_FAILURE_TTL_SECONDS
-    with _cache_lock:
-        _state_cache[repo_key] = (time.monotonic() + ttl, value)
 
 
 def _fetch_gitcode_numbers(owner: str, repo: str, token: str) -> Optional[set[int]]:
@@ -165,7 +142,6 @@ def _iter_issue_items_via_port(provider: str, owner: str, repo: str, token: str)
     + ``request``（按卡 api_auth 取 query_token/private_token/Bearer）。分页到空页
     为止（短页不代表末页，防索引截断误删）。端口不可用 → ValueError；
     超页上限 / 上游返回非列表 → ``_IndexPagingFailed``（调用方 fail-open）。
-    ``state=all`` 的分页结果同时带 ``state``，编号索引与状态缓存复用同一拉取口径。
     """
     from src.domains.runtime.vcs.providers import module_for
 
@@ -216,24 +192,6 @@ def _fetch_numbers_via_port(provider: str, owner: str, repo: str,
     return numbers or None
 
 
-def _fetch_states_via_port(provider: str, owner: str, repo: str,
-                           token: str) -> Optional[dict[int, str]]:
-    """基于同一分页拉取收集 ``number → 原生 state``（小写）；分页失败 → ``None``。"""
-    states: dict[int, str] = {}
-    try:
-        for item in _iter_issue_items_via_port(provider, owner, repo, token):
-            try:
-                num = int(item.get("number"))
-            except (TypeError, ValueError):
-                continue
-            _st = str(item.get("state") or "").strip().lower()
-            if _st:
-                states[num] = _st
-    except _IndexPagingFailed:
-        return None
-    return states or None
-
-
 def vcs_issue_numbers(repo_key: str) -> Optional[frozenset[int]]:
     """返回 repo_key 对应 VCS 的 issue 编号集合；无法核实时返回 ``None``。
 
@@ -265,35 +223,6 @@ def vcs_issue_numbers(repo_key: str) -> Optional[frozenset[int]]:
         result = None
 
     _store(repo_key, result)
-    return result
-
-
-def vcs_issue_states(repo_key: str) -> Optional[dict[int, str]]:
-    """返回 repo_key 对应 VCS 的 ``number → 原生 state``（小写）映射。
-
-    列表批量展示 Issue 原生状态时复用该 TTL 缓存（与编号索引同窗口），避免逐卡
-    远端 ``get`` 造成 N+1。``None`` = unknown（无 token / 网络异常 / 端口不可用），
-    调用方 fail-open（前端展示为未知态，不阻断页面）。
-    """
-    hit, cached = _cached_states(repo_key)
-    if hit:
-        return cached
-
-    provider, owner, repo = parse_repo_key(repo_key)
-    result: Optional[dict[int, str]] = None
-    try:
-        from src.domains.mgmt.user.db import get_repo_token_for
-        token = get_repo_token_for(repo_key) or ""
-        if token:
-            result = _fetch_states_via_port(provider, owner, repo, token)
-        else:
-            log.warning(
-                f"issue_vcs_index: {repo_key} 无可用 token，issue 状态索引 fail-open（unknown）")
-    except Exception as exc:
-        log.warning(f"issue_vcs_index: {repo_key} state fetch failed: {exc}, fail-open")
-        result = None
-
-    _store_states(repo_key, result)
     return result
 
 

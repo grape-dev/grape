@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 from src.kernel.config import log
 
@@ -109,11 +110,32 @@ def sync_env_anchor(env_extra: dict, delivery_info: dict) -> dict:
     if not live:
         return {}
     prev = (env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+    # Issue #6513：只有执行时 pulls.get 真正解析成功（``live_verified``）才把该 head
+    # 标为权威来源并刷新取值时点。pulls get 失败但沿用注入锚点时该标记为 False，
+    # 此时必须保留旧值/旧来源/旧时点，不得把未核验锚点伪标成执行时权威；非 PR
+    # inspector 的 sha 来自 origin/<branch>，按 ``sha_source`` 如实标注。
+    verified = delivery_info.get("live_verified", True)
+    sha_source = (delivery_info.get("sha_source") or "").strip()
+    if not verified and not sha_source:
+        return {}
+    try:
+        from src.domains.runtime.engine.a2a_sha_authority import DELIVERY_SHA_SOURCE_API
+    except Exception:  # noqa: BLE001 - 常量不可用时保持同值，不阻断 env 同步
+        DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
+    unchanged = bool(prev and same_commit(prev, live))
     env_extra["GRAPE_REVIEW_HEAD_SHA"] = live
+    if verified:
+        if (not unchanged
+                or env_extra.get("GRAPE_REVIEW_HEAD_SHA_SOURCE") != DELIVERY_SHA_SOURCE_API):
+            env_extra["GRAPE_REVIEW_HEAD_SHA_SOURCE"] = DELIVERY_SHA_SOURCE_API
+        if not unchanged or not env_extra.get("GRAPE_REVIEW_HEAD_SHA_RESOLVED_AT"):
+            env_extra["GRAPE_REVIEW_HEAD_SHA_RESOLVED_AT"] = datetime.now(timezone.utc).isoformat()
+    else:
+        env_extra["GRAPE_REVIEW_HEAD_SHA_SOURCE"] = sha_source
     ref = (delivery_info.get("ref") or "").strip()
     if ref:
         env_extra["GRAPE_REVIEW_HEAD_REF"] = ref
-    if prev and same_commit(prev, live):
+    if unchanged:
         return {}
     return {"previous": prev, "live": live}
 

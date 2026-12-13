@@ -637,3 +637,12 @@ def test_bind_identity_rejected_for_repo_scope(db_path):
     n = conn.execute("SELECT COUNT(*) FROM grape_t_channel_sender_identity").fetchone()[0]
     conn.close()
     assert n == 0
+
+
+def test_channel_health_tracker_wires_alert_sink(db_path):
+    """引擎构造的渠道健康 tracker 必须带 alert_sink，否则 firing 只落日志不通知归属人。"""
+    from src.domains.runtime.im.channel_health import ChannelHealthTracker
+
+    engine = _build_engine(db_path, FakeApi(), Recorder())
+    assert isinstance(engine.health_tracker, ChannelHealthTracker)
+    assert engine.health_tracker._alert_sink is not None, "引擎未注入 alert_sink"

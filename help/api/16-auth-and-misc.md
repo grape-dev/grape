@@ -336,6 +336,13 @@
 
 > scope：`dual`
 
+`join_policy` 取以下值：
+
+- `qa_all_success`（默认）：全部目标 `completed` 才收口；
+- `all_success`：`qa_all_success` 的别名，单目标口径由 `done_when` 决定；
+- `none_failed_min_one_success`：至少一个目标成功且无终态失败即收口；
+- `all_terminal`：全部目标终态即收口（全 failed/cancelled → failed，部分失败 → partial_failed，其余 → needs_review）。
+
 参数与响应字段以 `/openapi.json` 为准；组织类错误返回 `detail.error_code`。
 
 ### GET /api/orgs/{org_id}/dispatches/{dispatch_id} — org_dispatches_detail

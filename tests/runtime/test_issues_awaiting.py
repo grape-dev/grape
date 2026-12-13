@@ -49,8 +49,13 @@ def setup_module():
         _uid = grape_account_db.get_grape_account_by_username("await_user")
     with db_lock:
         c = db.cursor()
-        c.execute("INSERT OR REPLACE INTO unified_user_mapping (user_id, gitcode_user, feishu_open_id, feishu_name, updated_at) "
-                  "VALUES (?,?,?,?,datetime('now'))", (_uid["id"], "await_eric", "ou_await", "Eric"))
+        try:
+            # unified_user_mapping.user_id 为 INTEGER（历史 schema），账号 id 为 UUID；SQLite
+            # 严格类型下该行写不进。本组用例不依赖该映射（飞书通知路径已打桩/手动执行）。
+            c.execute("INSERT OR REPLACE INTO unified_user_mapping (user_id, gitcode_user, feishu_open_id, feishu_name, updated_at) "
+                      "VALUES (?,?,?,?,datetime('now'))", (_uid["id"], "await_eric", "ou_await", "Eric"))
+        except Exception:
+            pass
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, bot_gitcode_token) "
                   "VALUES ('gitcode:org/test','org','test','org/test',1,?)", (_BOT_TOKEN,))
         db.commit()
@@ -150,14 +155,47 @@ class TestIssuesAwaitingInput:
                         headers={"Authorization": f"Bearer {_BOT_TOKEN}"}, json={"questions": "q"})
         assert r.status_code in (401, 403)
 
-    def test_terminal_issue_changed_false(self):
+    def test_terminal_issue_returns_409(self):
         card_id = _seed_issue(status="completed")
         with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
             r = client.post(f"/api/issues/{card_id}/awaiting-input",
                             headers=_session_headers(), json={"questions": "q"})
-        assert r.status_code == 200
-        assert r.json()["changed"] is False
-        assert _status("gitcode:org/test", 9)[0] == "completed"
+        assert r.status_code == 409
+        detail = r.json()["detail"]
+        assert detail["ok"] is False
+        assert detail["reason"] == "terminal_status"
+        assert detail["current_status"] == "completed"
+        assert "重新激活" in detail["message"]
+        # 无副作用：状态不变、不写会话
+        row = _status("gitcode:org/test", 9)
+        assert row[0] == "completed"
+        assert not row[1]
+
+    def test_cancelled_issue_returns_409(self):
+        card_id = _seed_issue(status="cancelled")
+        with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
+            r = client.post(f"/api/issues/{card_id}/awaiting-input",
+                            headers=_session_headers(), json={"questions": "q"})
+        assert r.status_code == 409
+        detail = r.json()["detail"]
+        assert detail["reason"] == "terminal_status"
+        assert detail["current_status"] == "cancelled"
+        assert _status("gitcode:org/test", 9)[0] == "cancelled"
+
+    def test_failed_issue_returns_409_no_side_effect(self):
+        card_id = _seed_issue(status="failed")
+        with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
+            r = client.post(f"/api/issues/{card_id}/awaiting-input",
+                            headers=_session_headers(), json={"questions": "q"})
+        assert r.status_code == 409
+        detail = r.json()["detail"]
+        assert detail["ok"] is False
+        assert detail["reason"] == "not_transitionable"
+        assert detail["current_status"] == "failed"
+        assert "重新激活" in detail["message"]
+        row = _status("gitcode:org/test", 9)
+        assert row[0] == "failed"
+        assert not row[1]
 
     def test_already_awaiting_changed_false(self):
         card_id = _seed_issue(status="awaiting_input")
@@ -165,7 +203,10 @@ class TestIssuesAwaitingInput:
             r = client.post(f"/api/issues/{card_id}/awaiting-input",
                             headers=_session_headers(), json={"questions": "q"})
         assert r.status_code == 200
-        assert r.json()["changed"] is False
+        data = r.json()
+        assert data["changed"] is False
+        assert data["reason"] == "already_awaiting_input"
+        assert data["status"] == "awaiting_input"
         assert _status("gitcode:org/test", 9)[0] == "awaiting_input"
 
     def test_questions_written_to_conversation(self):

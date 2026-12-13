@@ -74,6 +74,7 @@ def test_create_hex_only_id_is_not_success(monkeypatch, _client):
     assert r.status_code >= 400
     detail = r.json()["detail"]
     assert detail["code"] == r.status_code
+    assert detail["error_code"] == "comment_not_persisted"
     assert "note_id" in detail["message"]
     assert detail["reason"]
     assert HEX_ID in detail["upstream_response"]

@@ -55,10 +55,15 @@ EVENT_TYPES = frozenset({
     "repo_bot_credential_invalidated",  # 仓库级 bot 凭据失效清理（Issue #5472：只剩令牌不再等于有权限；detail 只记 repo/provider/reason/deleted，不落 token）
     "repo_default_scene_set",       # 仓库默认场景绑定（grape-kit 报告 P3/P5：应用场景 ≠ 切换默认场景，需可审计）
     "scene_node_skill_set",         # 节点级换技能（QA round-13 C3）：scenes.py PATCH 端点的审计事件类型此前未登记，调用点写了但永不落库
+    "scene_wish_create",           # 场景市场留言创建（QA C3/Issue #6577）：create_scene_wish 写操作须留痕，detail 含 scene_name/problem 摘要，contact 不落明文
+    "scene_practice_create",       # 场景实践分享创建（QA C3/Issue #6577）：create_scene_practice 写操作须留痕，detail 含 scene_id/title
+    "scene_reaction",              # 场景赞踩投票（QA C3/Issue #6577）：set_scene_reaction 写操作须留痕，detail 含 scene_id/value
     "a2a_force_handoff",            # force 越过 A2A 派发门禁（E1：宿主可用 CLI 带 force，必须服务端留痕）
     "repo_archive_observed",        # 运行中任务所绑仓库被归档的观测告警留痕（Issue #6045）
     "repos_issue_closed_autoclose_set",  # issue 关闭自动收口开关写入留痕（QA C3：PUT 落库后补审计）
     "repos_sre_merge_exempt_set",  # sre 合入豁免开关写入留痕（C3：非查询写操作必须可审计）
+    "scene_skill_scope_repair",   # 场景技能 scope 批量修复（C3/Issue #6499：批量 unbind/copy 写操作须留痕，detail 含 repo/mode/scene_id/actions 摘要）
+    "skill_copied_to_repo",       # 个人技能复制为仓库技能（C3/Issue #6499：copy_skill_to_repo 写新技能须留痕，detail 含 source/target skill_id/repo）
     "a2a_qa_verdict_force_bypass",  # Issue #5270：force 越过 qa_verdict coding 去重门禁（detail 含 verdict/head 证据）
     # 运维类破坏性 DDL 留痕（QA C3，2026-11-21）：启动期删副本表 / 列宽 MODIFY
     "table_copy_cleanup",           # 别域副本表清理（detail: table/owner/rows/db/role/migration/phase）
@@ -110,6 +115,7 @@ EVENT_TYPES = frozenset({
     "dispatch_partial_failed",      # 下派存在失败目标（含全部失败）
     "dispatch_cancelled",           # 下派被取消
     "target_retried",               # 单目标重试（复用既有子 Issue）
+    "target_transition",            # 单目标证据驱动状态迁移（收口/重开；detail 含 from/to/outcome/failure_class/evidence 摘要）
     "dispatch_needs_review",        # 下派批次等待人工复核
     # 插件市场写操作（QA #1847 C3：未登记会被静默丢弃，等于没有审计）
     "plugin_upload",                # 插件上传（detail: plugin/version/scope）
@@ -313,6 +319,7 @@ _DISPATCH_EVENT_TYPES = frozenset({
     "dispatch_partial_failed",
     "dispatch_cancelled",
     "target_retried",
+    "target_transition",
     "dispatch_needs_review",
 })
 

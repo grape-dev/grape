@@ -77,6 +77,12 @@ def managed_task_name(_org: dict | None = None) -> str:
     return "组织仓库地图构建分析"
 
 
+# 关联仓库/托管进组织后的自动分析去抖窗口（秒）。所有 trigger="link" 调用点
+# 共用这一个值，避免出现两套窗口（QA #3116 F-2）。取值依据见
+# docs/org-pipeline/org-runtime-budget.md §3（当前 <undecided>）。
+ANALYSIS_LINK_DEBOUNCE_SECONDS = 1.0
+
+
 def _next_run(cron_expr: str) -> str:
     try:
         from croniter import croniter

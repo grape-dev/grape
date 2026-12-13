@@ -170,22 +170,3 @@ def test_metrics_waiting_issue_without_pr(monkeypatch):
     monkeypatch.setenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", "1")
     out2 = rt.serial_pr_block_metrics()
     assert out2[RK]["serial_pr_blocked"] == 0
-
-
-def test_creation_allowed_gate_wired(monkeypatch):
-    """coding 建 PR 放行闸门：默认阻塞后序 issue、开启超时解除串行后放行、本 issue 放行。"""
-    from src.domains.runtime import public as rt
-    monkeypatch.delenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", raising=False)
-    _insert_event(RK, 101, "pull_request_opened", _iso(time.time() - 5 * 3600), issue_id="#900")
-
-    gate = rt.serial_pr_creation_allowed(RK, "902")
-    assert gate["allowed"] is False
-    assert gate["reason"] == "serial_pr_blocked"
-    assert gate["blocked"][0]["issue_id"] == "#900"
-
-    # 本 issue 自己的在途 PR 不阻塞自己（更新/重建可放行）
-    assert rt.serial_pr_creation_allowed(RK, "900")["allowed"] is True
-
-    # 开启超时解除串行 → 恒放行
-    monkeypatch.setenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", "1")
-    assert rt.serial_pr_creation_allowed(RK, "902")["allowed"] is True

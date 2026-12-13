@@ -223,28 +223,6 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
                 })
         except Exception:
             pass
-        # Issue #6209 W3：任务书仓内基线比对结论（对齐/分叉/不可用）落 agent_logs，
-        # 消费 evt["_skill_version_fork"]（分叉结构化明细）——不再是无读侧的死键。
-        try:
-            _tb_fork = evt.get("_skill_version_fork") or {}
-            _tb_meta = _sk_mat.get("taskbook") or {}
-            if _tb_fork.get("fork"):
-                agent_logs.append({
-                    "time": datetime.utcnow().isoformat(),
-                    "type": "skill_version_fork",
-                    "msg": str(_tb_fork.get("summary") or ""),
-                })
-            elif _tb_meta:
-                # 对齐/不可用同样带两处版本与来源，保证 AC3 追溯完整（不再仅 reason/kind）。
-                from src.domains.runtime.engine.dispatch_decision import (
-                    format_skill_version_fork_detail)
-                agent_logs.append({
-                    "time": datetime.utcnow().isoformat(),
-                    "type": "skill_version_check",
-                    "msg": format_skill_version_fork_detail(_tb_meta),
-                })
-        except Exception:
-            pass
     # Issue #887：direct 端执行前一致性硬校验——绑定 skill 未物化而工位本地缓存
     # 存在其它技能时拒绝执行（fail-fast，显式报错，不静默跑错流程）。
     # 契约键缺失（物化异常降级）→ 显式告警后放行，不静默当作通过。
@@ -431,7 +409,6 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # pipeline 侧 helper 在此函数级延迟 import（模块级会成环）。
     from src.domains.runtime.pipeline.event_pipeline import (
         _fail_event, _inject_bot_agent_env, _inject_issue_pr_env, _inject_linked_repo_tokens,
-        _inject_qa_gate_script_probe,
         _inject_scene_env, _inject_task_python_env, _issue_num_from, _post_all_subtasks_done,
         _post_result_to_issue, _post_result_to_pr, _post_subtask_completion_to_parent,
         _read_scene_linked_repos, _redispatch_vod_after_recommend, _submit_direct_linked_prs,
@@ -564,8 +541,6 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             prompt = _reused_prompt
             log.info(f"Exec agent: reuse enqueued task prompt ({len(prompt)} chars, task={task_id}), skip rebuild")
         else:
-            # Issue #5276：重建 prompt 前按 repo_key 探测真实 QA 门禁脚本。
-            _inject_qa_gate_script_probe(evt, repo_key, agent_type)
             # Issue #5999：soul-only 任务不把 agent_type 当技能名，也不产出 Skill 段。
             _soul_text = str(evt.get("_soul") or "").strip()
             _soul_name = str(evt.get("_soul_name") or "").strip()

@@ -261,7 +261,10 @@ class DevBoxSandbox(CloudSandboxBase):
         )
         branch_arg = f"-b {_shlex.quote(self._work_branch)}" if self._work_branch else ""
         _clone_ec, _clone_out = self.run_cmd(
-            f"GIT_ASKPASS=/tmp/_git_askpass.sh git clone --depth 1 {branch_arg} {_shlex.quote(self._repo_url)} {self._REPO_DIR}",
+            # 2>&1 必须留：run_cmd 只回 stdout，而 git 的错误（DNS/TLS/401/
+            # 不可达）全部写 stderr。缺了它，现场只剩 `exit=128 output=`，
+            # 无法归因（event #267 复盘：沙箱内 clone 失败无人能判 DNS 还是网络）。
+            f"GIT_ASKPASS=/tmp/_git_askpass.sh git clone --depth 1 {branch_arg} {_shlex.quote(self._repo_url)} {self._REPO_DIR} 2>&1",
             timeout=120,
             envs={"GIT_BOT_TOKEN": self._bot_token,
                   "GIT_BOT_USERNAME": getattr(self, "_clone_username", "") or "bot"},
@@ -716,7 +719,7 @@ class DevBoxAdapter(E2BAdapterBase):
     priority = 100
     is_cloud = True
     # Issue #5398：建箱期 configure_repo → _clone_repo 真会 git clone，工作目录存在
-    # `.git`，PR 订阅 QA 可在该 head 上复跑门禁——不得按「无 worktree」降级。
+    # `.git`，PR 订阅 QA 可在该 head 上检出并只读取证——不得按「无 worktree」降级。
     materializes_repo = True
 
     # [USP] 能力声明（docs/sandbox/usp-sandbox-protocol-spec.md §4）。

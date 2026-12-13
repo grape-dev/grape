@@ -486,7 +486,7 @@ approval_reviewers_required_passed`；仅当
 > CLI：`grape git-repo pulls comments list --owner {owner} --repo {repo} --number {number}` / `pulls comments create ... --json '{"body":"LGTM"}'`（operation_id=`gitrepo_pulls_comments_list` / `gitrepo_pulls_comments_create`；create 仅接受 `body`，不支持 `path`/`line` 等行内定位字段）。
 
 - **GET**：返回 PR 行内评论数组 `[{"id":1,"body":"LGTM","path":"a.py","line":5,"user":{"username":"x"},"created_at":"..."}]`
-- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。
+- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。Issue #6615：PR 已合并时上游返回 405，本接口回退到关联 Issue 评论端点；无唯一关联 Issue 时返回 **422** + `error_code=pr_comment_no_linked_issue`；PR 详情拉取失败、无法解析关联 Issue 时返回 **422** + `error_code=pr_comment_linked_issue_unresolved`（PR 与 Issue 号段独立，不回退到同号 Issue）。Issue #3608/#6584：上游 2xx 后按 `comment_id` 回读验证，回读不到返回 **502** + `error_code=comment_not_persisted`（含脱敏 upstream 响应摘要供诊断）。
 - **PUT /pulls/{number}/comments/{discussion_id}**：标记 resolved → 更新后的评论对象。
 
 > **发布前一致性断言（Issue #2225 P1）**：PR 评论正文首个 `Issue #N` 主语锚点与当前会话

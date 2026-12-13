@@ -2809,28 +2809,55 @@ def _sweep_pending_self_report_timeouts() -> int:
                                    # Issue #1938：补偿归因（sweeper 超时兜底）
                                    cascade_trigger="sweeper")
                 if evt_seq:
+                    # Issue #6573：事件终态写不得复用他任务 seq。任务自身（同仓库/同 Issue/
+                    # 同角色）才可写；历史错位行在 update_task_status 已跳过级联，此处同样
+                    # 跳过，避免把本任务的 timeout 写进另一台引擎的事件。
+                    _owns_evt = True
                     try:
-                        from src.domains.runtime.agents.failure_info import build_failure_info
-                        from src.domains.runtime.engine.finish_reason import (
-                            FINISH_TIMEOUT,
+                        from src.domains.runtime.engine.service import (
+                            get_task as _gt,
+                            event_seq_owned_by_other_task as _own_chk,
                         )
-                        _fi = build_failure_info(
-                            error_type="TimeoutError", phase="timeout",
-                            message=_why, exit_code=-1)
-                        # Issue #4902：超时截断必须显式落终态语义，不得靠
-                        # exit_code/-1 之外的字段缺失让读取侧误判为 completed。
-                        _fi.update({"finish_reason": FINISH_TIMEOUT, "terminal": True,
-                                    "stalled": False})
-                        update_event_complete(
-                            evt_seq, "failed", exit_code=-1,
-                            completed_at=_now, result=_why[:200],
-                            failure_info=_fi)
-                    except Exception as _ee:
-                        log.warning(f"pending timeout: event sync failed seq={evt_seq}: {_ee}")
-                    try:
-                        _update_execution_result(evt_seq, "failed", error=_reason)
-                    except Exception as _ee2:
-                        log.warning(f"pending timeout: autopilot sync failed exec={evt_seq}: {_ee2}")
+                        _t = _gt(tid) or {}
+                        with db_lock:
+                            _occ = _own_chk(
+                                db.cursor(), evt_seq,
+                                repo_key=_t.get("repo_key") or "",
+                                issue_id=_t.get("issue_id") or "",
+                                agent_type=_t.get("agent_type") or "",
+                                exclude_task_id=tid)
+                        if _occ:
+                            _owns_evt = False
+                            log.warning(
+                                "pending timeout: event_seq unmapped, skip event sync "
+                                f"task_id={tid} event_seq={evt_seq} "
+                                f"occupied_task_id={_occ.get('task_id') or '-'} "
+                                "(seq owned by another task; not reusing it, Issue #6573)")
+                    except Exception as _owe:
+                        log.warning(f"pending timeout: ownership guard skipped seq={evt_seq}: {_owe}")
+                    if _owns_evt:
+                        try:
+                            from src.domains.runtime.agents.failure_info import build_failure_info
+                            from src.domains.runtime.engine.finish_reason import (
+                                FINISH_TIMEOUT,
+                            )
+                            _fi = build_failure_info(
+                                error_type="TimeoutError", phase="timeout",
+                                message=_why, exit_code=-1)
+                            # Issue #4902：超时截断必须显式落终态语义，不得靠
+                            # exit_code/-1 之外的字段缺失让读取侧误判为 completed。
+                            _fi.update({"finish_reason": FINISH_TIMEOUT, "terminal": True,
+                                        "stalled": False, "completion_reason": "timeout"})
+                            update_event_complete(
+                                evt_seq, "failed", exit_code=-1,
+                                completed_at=_now, result=_why[:200],
+                                failure_info=_fi)
+                        except Exception as _ee:
+                            log.warning(f"pending timeout: event sync failed seq={evt_seq}: {_ee}")
+                        try:
+                            _update_execution_result(evt_seq, "failed", error=_reason)
+                        except Exception as _ee2:
+                            log.warning(f"pending timeout: autopilot sync failed exec={evt_seq}: {_ee2}")
                 log.info(f"pending_self_report timeout: task {tid} -> timeout_failed")
                 marked += 1
             except Exception as e:
@@ -3102,7 +3129,6 @@ delivery_info=_delivery_info if _delivery_ctx else None,
                 _sv = verify_skill_execution_consistency(
                     skill, skill_root,
                     skill_fallback=({"skill_name": _fallback_name} if _fallback_name else None),
-                    taskbook_check=(_mat.get("taskbook") or None),
                     skill_origin=str((evt or {}).get("_skill_origin") or ""))
                 out["skill_source"] = _sv.get("source") or ""
                 if not _sv.get("ok"):

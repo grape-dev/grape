@@ -83,15 +83,42 @@ _TRUNCATED_MARK = "…[truncated]"
 
 
 def clip_task_errors(task_errors) -> list:
-    """收敛待上报的一手错误帧：保留原顺序，截断/超限都留可见标记（复审 F5）。"""
-    items = [str(e) for e in (task_errors or []) if str(e or "").strip()]
-    kept = [e if len(e) <= MAX_TASK_ERROR_CHARS else e[:MAX_TASK_ERROR_CHARS] + _TRUNCATED_MARK
-            for e in items[:MAX_TASK_ERROR_FRAMES]]
+    """收敛待上报的一手错误帧：保留原顺序，截断/超限都留可见标记（复审 F5）。
+
+    dict 帧保留结构化分类码（``error_kind`` / ``retriable``），只截断其 message
+    文本；整条 ``str()`` 会把分类码扁平成文本，收口拿不到结构化判据（Issue #6445）。
+    """
+    items = []
+    for entry in (task_errors or []):
+        if isinstance(entry, dict):
+            text = str(entry.get("message") or entry.get("error") or "").strip()
+            if not text:
+                continue
+            item = dict(entry)
+            item["message"] = text
+            items.append(item)
+        else:
+            text = str(entry or "").strip()
+            if text:
+                items.append(text)
+    kept = []
+    for item in items[:MAX_TASK_ERROR_FRAMES]:
+        if isinstance(item, dict):
+            text = item["message"]
+            if len(text) > MAX_TASK_ERROR_CHARS:
+                item["message"] = text[:MAX_TASK_ERROR_CHARS] + _TRUNCATED_MARK
+        elif len(item) > MAX_TASK_ERROR_CHARS:
+            item = item[:MAX_TASK_ERROR_CHARS] + _TRUNCATED_MARK
+        kept.append(item)
     dropped = len(items) - len(kept)
     if dropped > 0:
         tail = f"…[{dropped} more error frames dropped]"
         if kept:
-            kept[-1] = f"{kept[-1]} {tail}"
+            last = kept[-1]
+            if isinstance(last, dict):
+                last["message"] = f"{last['message']} {tail}"
+            else:
+                kept[-1] = f"{last} {tail}"
         else:
             kept = [tail]
     return kept
@@ -899,25 +926,30 @@ class RuntimeClient:
 
     async def fail(self, task_id: str, error: str, exit_code: int = -1, run_token: str = "",
                    engine_uid: str = "", error_sink: dict | None = None,
-                   error_code: str = ""):
+                   error_code: str = "", task_errors=None):
         # 同上：fail 是补报队列最常用分支，漏 return 必现「无限重放 + 旧失败原因污染重派后事件」。
         # [发现5 2026-11-27] error_sink：None 语义有歧义（404/410 终态 vs 重试耗尽网络错误），
         # 补报队列需要可靠区分——终态应丢弃条目，网络错误应保留重放（复用 #975 的 sink 机制）。
         # Issue #4767：error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_*）随失败上报透传，
         # 服务端回填 task_errors / failure_info；旧服务端忽略未知字段，兼容。
+        # Issue #6445：无 assistant 文本的失败没有可读文案承载分类，error 帧随之透传
+        # 结构化 error_kind，服务端据此判 provider 空响应恢复。
+        _errs = clip_task_errors(task_errors)
         _uid = (engine_uid or "").strip().lower()
         if _uid and self._v2_enabled:
             status, data, text = await self._request_raw(
                 "POST", f"/api/runtime/tasks/{task_id}/fail-v2",
                 {"error": error, "exit_code": exit_code, "run_token": run_token,
-                 "engine_uid": _uid, "error_code": error_code or ""}, retries=1)
+                 "engine_uid": _uid, "error_code": error_code or "",
+                 "task_errors": _errs}, retries=1)
             if status == 200:
                 return data or {}
             if self._is_blank_not_found(status, data, text):
                 self._v2_enabled = False
         return await self._request("POST", f"/api/runtime/tasks/{task_id}/fail",
                                    {"error": error, "exit_code": exit_code, "run_token": run_token,
-                                    "error_code": error_code or ""}, retries=4,
+                                    "error_code": error_code or "",
+                                    "task_errors": _errs}, retries=4,
                                    error_sink=error_sink)
 
     async def requeue(self, task_id: str, force: bool = False, run_token: str = "",

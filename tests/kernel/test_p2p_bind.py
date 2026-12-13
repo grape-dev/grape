@@ -156,6 +156,26 @@ def test_wechat_p2p_confirm_uses_channel_and_skips_feishu_identity():
     assert sid and str(sid[0]) == str(uid)
 
 
+def test_wechat_p2p_confirm_failure_reports_reason(monkeypatch):
+    """Issue #6574 P1：微信 p2p 确认绑定失败须按原因回显，而非通用「稍后重试」。"""
+    import asyncio
+    from src.domains.runtime.im import engine_wiring
+    _seed_user_and_bot("wxuser3", "cli_wx3", 71003, channel_type="wechat")
+    monkeypatch.setattr(engine_wiring, "_bind_identity_sync", lambda *a, **kw: "")
+    asyncio.run(_send({
+        "type": "message", "text": "hi", "chat_id": "wx_chat3",
+        "chat_type": "p2p", "sender_open_id": "wx_sender_3", "message_id": "m1",
+    }, app_id="cli_wx3", channel_type="wechat"))
+    api2 = asyncio.run(_send({
+        "type": "message", "text": "是", "chat_id": "wx_chat3",
+        "chat_type": "p2p", "sender_open_id": "wx_sender_3", "message_id": "m2",
+    }, app_id="cli_wx3", channel_type="wechat"))
+    replies = [c.args[2] for c in api2.reply_text.call_args_list if len(c.args) > 2]
+    fail = next(t for t in replies if "绑定失败" in t)
+    assert "稍后重试" not in fail, "不得回通用文案"
+    assert "微信" in fail and "写入绑定关系失败" in fail
+
+
 def test_wechat_unbound_hint_points_to_channel_not_feishu():
     """Issue #3475：非飞书渠道未绑定提示不得硬编码飞书。"""
     import asyncio

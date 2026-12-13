@@ -3,20 +3,73 @@ import os
 import threading
 import time
 
+import logging
+
 from src.kernel.config import log
+
+_log = logging.getLogger(__name__)
 
 _TTL_SECONDS = int(os.environ.get("GRAPE_WORKER_REPORT_TTL", str(24 * 3600)))
 _CAP = int(os.environ.get("GRAPE_WORKER_REPORT_CAP", "10000"))
 
 
+_QUEUE_FILENAME = "worker-report-queue.jsonl"
+
+
 def _default_path() -> str:
-    return os.path.join(os.path.expanduser("~"), ".grape", "worker-report-queue.jsonl")
+    # PR #3546（M-2）：补报队列随实例配置目录走（config_dir 口径——
+    # GRAPE_WORKER_CONFIG_DIR override > 自定义安装根 <install>/etc > 共享 ~/.grape），
+    # 不再机器级共享（同机多实例互不覆盖）。
+    from src.domains.runtime.engine.os_adapter import config_dir
+    return os.path.join(config_dir(), _QUEUE_FILENAME)
+
+
+def _adopt_legacy_shared_queue(new_path: str) -> None:
+    """一次性收编旧共享队列（PR #3546 F3 迁移收尾）。
+
+    自定义目录实例升级后队列位置从共享 ~/.grape 切到 <install>/etc：旧共享
+    文件里的未上报条目不再被加载重放。实例队列文件尚不存在（首次切换）且
+    旧共享文件存在时，把旧文件改名搬过来（rename 原子、失败回落 copy+unlink，
+    都失败仅告警——条目留旧文件不丢，运维可手工搬）。
+
+    R2（第 10 轮）：共享 runtime.env 同机在场 = 有默认目录实例共用该共享目录
+    （其队列仍在原位置读写）→ 跳过搬移，仅告警（把共享队列整个 rename 会删掉
+    在用实例的待重放条目）。只有共享 runtime.env 不存在（纯自定义实例机器）
+    才整体收编。条目归属过滤（runtime_id）在共享消费者在场时不可判定，保守不搬。
+    """
+    legacy = os.path.join(os.path.expanduser("~"), ".grape", _QUEUE_FILENAME)
+    try:
+        if os.path.exists(new_path) or not os.path.exists(legacy):
+            return
+        legacy_env = os.path.join(os.path.dirname(legacy), "runtime.env")
+        if os.path.exists(legacy_env):
+            _log.warning(
+                "legacy shared report queue %s left in place: a default-dir "
+                "instance shares the host (shared runtime.env present); moving "
+                "the file would drop its pending entries. Copy entries manually "
+                "if this instance needs them.", legacy)
+            return
+        os.makedirs(os.path.dirname(new_path), exist_ok=True)
+        try:
+            os.rename(legacy, new_path)
+        except OSError:
+            import shutil
+            shutil.copy2(legacy, new_path)
+            os.unlink(legacy)
+    except OSError as e:
+        _log.warning("report queue legacy adoption failed (%s); entries remain in %s", e, legacy)
+
+
+
 
 
 class WorkerReportQueue:
 
     def __init__(self, path: str = "", ttl: int = _TTL_SECONDS, cap: int = _CAP):
         self.path = path or _default_path()
+        if not path:
+            # 显式 path 注入（测试）不收编；默认路径形态才做旧共享队列一次性收编。
+            _adopt_legacy_shared_queue(self.path)
         self.ttl = ttl
         self.cap = cap
         self._lock = threading.Lock()
@@ -149,7 +202,10 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
                 # 否则「首次上报网络失败 → 入队重放」的失败在服务端只剩文本归因。
                 resp = await client.fail(task_id, entry.get("result_text") or "", entry.get("exit_code") or -1,
                                          run_token=run_token, engine_uid=_euid, error_sink=_sink,
-                                         error_code=str(entry.get("error_code") or ""))
+                                         error_code=str(entry.get("error_code") or ""),
+                                         # Issue #6445：重放同样透传 error 帧，否则首报
+                                         # 网络失败后的空响应在服务端只剩文本、判据失效。
+                                         task_errors=entry.get("task_errors") or [])
             else:
                 resp = await client.complete(task_id, entry.get("result_text") or "", entry.get("exit_code") or 0,
                                              session_id=entry.get("session_id") or "",

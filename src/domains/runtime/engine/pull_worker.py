@@ -14,7 +14,7 @@ from src.domains.runtime.engine.pull_worker_state import (
     read_whoami_cache as _read_whoami_cache,
     write_whoami_cache as _write_whoami_cache,
 )
-from src.domains.runtime.engine.pull_worker_retire import retire_unit
+from src.domains.runtime.engine.worker_retire import retire_unit
 
 log = logging.getLogger("devops-bot")
 

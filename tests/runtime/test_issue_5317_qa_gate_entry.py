@@ -1,7 +1,7 @@
 """Issue #5317：QA 任务模板门禁入口/解释器口径对齐。
 
 覆盖：
-- prompt 模板不再引用不存在的 `scripts/run-checks.sh`，统一为 `scripts/check-all.sh`；
+- prompt 不再下发任何仓库门禁命令（门禁结论由 CI 承担）；
 - 入口缺失 / 解释器不可用必须给可区分的显式环境报错，不误判为代码回归；
 - 派发 qa 任务注入 `GRAPE_PYTHON`（默认 `/opt/grape/.venv/bin/python`，可被环境覆盖）；
 - `scripts/check-all.sh` 解释器候选补入部署 venv。
@@ -29,37 +29,25 @@ def _qa_review_evt() -> dict:
     }
 
 
-def test_prompt_uses_check_all_and_not_run_checks(monkeypatch):
-    import src.kernel.prompt_builder as pb
+def test_prompt_has_no_gate_command():
+    """门禁段已从 QA prompt 移除：prompt 不下发任何仓库门禁命令。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
-    # #5409 复审后门禁段为单一入口（_resolve_review_gate_plan → render_gate_section）；
-    # 探测命中 check-all.sh 时复跑指令锚定 check-all.sh，run-checks 仅出现在
-    # 降级分支的「不得执行」措辞里，不再作为复跑入口。
-    monkeypatch.setattr(pb, "_probe_review_gate", lambda *a, **k: {
-        "found": True, "path": "scripts/check-all.sh",
-        "command": "bash scripts/check-all.sh",
-        "commands": ["bash scripts/check-all.sh"], "detail": "candidate",
-        "pr_commands": []})
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
-    assert "门禁 `bash scripts/check-all.sh` 在该 head 上复跑" in prompt
-    assert "- 门禁 `bash scripts/run-checks.sh` 在该 head 上复跑" not in prompt
+    assert "## PR 审查门禁" not in prompt
+    assert "在该 head 上复跑" not in prompt
+    assert "scripts/check-all.sh" not in prompt
+    assert "scripts/run-checks.sh" not in prompt
 
 
-def test_prompt_distinguishes_entry_and_interpreter_errors(monkeypatch):
-    import src.kernel.prompt_builder as pb
+def test_prompt_injects_no_gate_and_keeps_python_env_contract(monkeypatch):
     from src.kernel.prompt_builder import build_devops_agent_prompt
     from src.domains.runtime.pipeline import event_pipeline as epl
 
-    # 门禁入口缺失：prompt 侧显式标注「探测未命中 + 结论标注降级原因」，
-    # 不得声称门禁通过（与代码回归 finding 可区分的降级留痕）。
-    monkeypatch.setattr(pb, "_probe_review_gate", lambda *a, **k: {
-        "found": False, "path": "", "command": "", "commands": [],
-        "detail": "not_found", "pr_commands": []})
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
-    assert "门禁入口探测未命中" in prompt
-    assert "gate_probe_missing" in prompt
-    assert "不得声称门禁通过" in prompt
+    assert "门禁入口探测未命中" not in prompt
+    assert "gate_probe_missing" not in prompt
+    assert "不得声称门禁通过" not in prompt
 
     # 解释器口径：#5409 复审后 prompt 不再内联 export 段，GRAPE_PYTHON 注入收敛到
     # 任务 env（环境段）——默认部署 venv，可被 GRAPE_TASK_PYTHON/GRAPE_PYTHON 覆盖。

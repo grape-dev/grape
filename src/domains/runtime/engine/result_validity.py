@@ -250,6 +250,14 @@ def assess_result_validity(result_text, *, issue_id="", pr_number=None, branch="
         # 无目标身份可核对（如内部任务）→ 无法判相关，放行由其他判据兜底。
         return _result(OUTCOME_VALID, "", "", True)
 
+    # Issue #6583：仅开场白/计划句（尚未开始实际工作）不得算有效交付。
+    # 只对「应交付」角色生效，路由类 agent 的短结论保持放行。
+    if (agent_type or "").strip().lower() in DELIVERY_AGENT_TYPES:
+        from src.domains.runtime.pipeline.dispatch_closure import is_opening_only
+        if is_opening_only(text):
+            return _result(OUTCOME_EMPTY, CODE_EMPTY_DELIVERY,
+                           "任务结果仅为开场白/计划句，无实际产出", False)
+
     # 纯文本结论：无法机械判定相关性，按合法通过（避免误杀正常样本）。
     return _result(OUTCOME_VALID, "", "", True)
 

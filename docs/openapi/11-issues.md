@@ -58,7 +58,7 @@
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` 仓库 |
-| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995） |
+| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995）、`include_synthetic`（可选，默认 false/0；默认过滤合成订阅卡 `is_synthetic=true`（`issue_number` 为 0/空），传 `1`/`true` 返回并标记 `is_synthetic`/`synthetic_kind`，见 Issue #6550） |
 | 出参 | `{issues: Issue[], total: int}`（不限 user_id；默认不含 VCS 侧已删除卡片） |
 | 返回 | 200；401 未认证 |
 
@@ -73,12 +73,18 @@
 > （进程内 TTL 缓存 300s）并回写 `issue.vcs_exists`，默认隐藏 `vcs_exists=0`（VCS 侧 404）的卡片；
 > 分页模式 `total`/`has_more` 与过滤后集合一致。VCS 校验失败时 fail-open：卡片照常返回并标
 > `vcs_check=unavailable`。传 `include_deleted=1` 可返回被隐藏卡片并标 `is_vcs_deleted=true`。
+> **Issue #6550：合成订阅卡过滤**——默认排除 `is_synthetic=true` 的合成卡（如 `issue_number` 为 0/空的 assignee 订阅卡；`pr_*` 载体行本就不在列表）；过滤进同一 WHERE，分页 `total`/`has_more` 与过滤后集合同口径。传 `include_synthetic=1` 返回并标记 `is_synthetic`/`synthetic_kind`。PR 订阅伪卡片（`is_pr_event`）不受影响。
 
 Issue 对象字段：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `number` | int | VCS Issue 编号（等同 `issue_number`） |
+| `number` | int/string | 可用标识（恒非 null）：真实卡为 VCS Issue 编号（等同 `issue_number`）；合成卡为稳定引用 `synthetic:<kind>:<card_id>` |
+
+> **契约版本 2.3.1rc1（Issue #6514 A14，2026-12-11）**：`number` 字段类型由 `int` 拓宽为 `int|string`（合成卡透出 `synthetic:<kind>:<card_id>` 而非 null）。属既有对外响应字段类型/语义变更，已按契约版本策略递进 2.3.1b1 → 2.3.1rc1 并在 `x-changelog.breaking` 登记。调用方迁移：严格按 int 断言的消费者需容忍 string（`synthetic:` 前缀与真实编号不相交）；真实卡路径行为不变。
+
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
+| `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
 | `vcs_exists` | bool | VCS 侧是否仍存在该编号（`false`=已删除） |
@@ -95,6 +101,8 @@ Issue 对象字段：
 | `parent_issue_id` / `parent_issue_number` | string/int | 父任务 |
 | `events_count` | int | 该 Issue 事件数 |
 | `latest_event` | object? | 最新事件（seq 升序末条） |
+| `is_synthetic` | bool | 是否为合成订阅卡（默认列表已过滤；`include_synthetic=1` 时可见） |
+| `synthetic_kind` | string | 合成类型：`assignee_subscription`=0 号 assignee 订阅卡 / `pr_subscription`=PR 订阅伪 id 载体卡 / 空串=真实 Issue（见 Issue #6550） |
 
 > 空仓库返回 `{"issues": [], "total": 0}`。
 
@@ -642,7 +650,7 @@ s）
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` 仓库 |
-| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled/failed；**精确匹配 issue.status，不并入终态桶**）、`statuses`（可选，逗号分隔多状态；与 `status` 同时给出时以 `statuses` 为准，`status` 被忽略——不是取交集）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995） |
+| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled/failed；**精确匹配 issue.status，不并入终态桶**）、`statuses`（可选，逗号分隔多状态；与 `status` 同时给出时以 `statuses` 为准，`status` 被忽略——不是取交集）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995）、`include_synthetic`（可选，默认 false/0；默认过滤合成订阅卡 `is_synthetic=true`（`issue_number` 为 0/空），传 `1`/`true` 返回并标记 `is_synthetic`/`synthetic_kind`，见 Issue #6550） |
 | 出参 | `{issues: Issue[], total: int}`（不限 user_id；默认不含 VCS 侧已删除卡片） |
 | 返回 | 200；401 未认证 |
 
@@ -663,12 +671,18 @@ s）
 > （进程内 TTL 缓存 300s）并回写 `issue.vcs_exists`，默认隐藏 `vcs_exists=0`（VCS 侧 404）的卡片；
 > 分页模式 `total`/`has_more` 与过滤后集合一致。VCS 校验失败时 fail-open：卡片照常返回并标
 > `vcs_check=unavailable`。传 `include_deleted=1` 可返回被隐藏卡片并标 `is_vcs_deleted=true`。
+> **Issue #6550：合成订阅卡过滤**——默认排除 `is_synthetic=true` 的合成卡（如 `issue_number` 为 0/空的 assignee 订阅卡；`pr_*` 载体行本就不在列表）；过滤进同一 WHERE，分页 `total`/`has_more` 与过滤后集合同口径。传 `include_synthetic=1` 返回并标记 `is_synthetic`/`synthetic_kind`。PR 订阅伪卡片（`is_pr_event`）不受影响。
 
 Issue 对象字段：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `number` | int | VCS Issue 编号（等同 `issue_number`） |
+| `number` | int/string | 可用标识（恒非 null）：真实卡为 VCS Issue 编号（等同 `issue_number`）；合成卡为稳定引用 `synthetic:<kind>:<card_id>` |
+
+> **契约版本 2.3.1rc1（Issue #6514 A14，2026-12-11）**：`number` 字段类型由 `int` 拓宽为 `int|string`（合成卡透出 `synthetic:<kind>:<card_id>` 而非 null）。属既有对外响应字段类型/语义变更，已按契约版本策略递进 2.3.1b1 → 2.3.1rc1 并在 `x-changelog.breaking` 登记。调用方迁移：严格按 int 断言的消费者需容忍 string（`synthetic:` 前缀与真实编号不相交）；真实卡路径行为不变。
+
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
+| `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
 | `vcs_exists` | bool | VCS 侧是否仍存在该编号（`false`=已删除） |
@@ -685,6 +699,8 @@ Issue 对象字段：
 | `parent_issue_id` / `parent_issue_number` | string/int | 父任务 |
 | `events_count` | int | 该 Issue 事件数 |
 | `latest_event` | object? | 最新事件（seq 升序末条） |
+| `is_synthetic` | bool | 是否为合成订阅卡（默认列表已过滤；`include_synthetic=1` 时可见） |
+| `synthetic_kind` | string | 合成类型：`assignee_subscription`=0 号 assignee 订阅卡 / `pr_subscription`=PR 订阅伪 id 载体卡 / 空串=真实 Issue（见 Issue #6550） |
 
 > 空仓库返回 `{"issues": [], "total": 0}`。
 
@@ -997,6 +1013,22 @@ Issue 对象字段：
 
 > 删除前先由归档守卫保留未推送提交/补丁；拒绝删除时如实返回非 2xx（不会把恢复失败伪装成成功）。
 > 每次调用写 `admin_action` 审计事件（action=workspace_reset，含操作者/actor_id/auth_type/issue/workdir/result）。
+
+### POST /api/issues/{issue_id}/workspace/rebuild — 重建 Issue 工作区（幂等）
+
+> Issue #6472：误删工作区后经任务内入口重建目录与凭据，使任务可重跑失败用例，无需降级只读取件。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| 鉴权 | 需仓库访问权（真实 repo 成员；API Key 按 managed_repos 复核归属），否则 403 |
+| Path | `{issue_id}` int（需求中心 `issue.id`，非 VCS 编号） |
+| Body | `{"agent": "coding", "pr_number": "", "task_id": ""}`（可选；`agent` ∈ coding/qa/sre；`task_id` 非空时重建后重挂执行态租约） |
+| 出参 | `{"status": "ok", "issue": "#N", "agent", "workdir", "created", "restored", "git_session", "idempotent"}` |
+| 返回 | 200（`created` 表示本次是否新建；`idempotent` = 目录已存在复用）；409 重建受阻（基线不可用/凭据 gitdir 未恢复）；500 重建异常；400 非法 agent；403 无仓库访问权；404 需求不存在 |
+
+> 重建成功以目录与凭据 gitdir 均就位为准（`git_session=true`），仅目录存在不算恢复成功。
+> 每次调用写 `admin_action` 审计事件（action=workspace_rebuild，含操作者/actor_id/auth_type/issue/workdir/task_id/结果）。
 
 ### GET /api/issues/{issue_id}/pipeline — 流水线路线图
 

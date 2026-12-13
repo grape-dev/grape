@@ -23,7 +23,7 @@ FROZEN = {
         '.min.js': '1',
         'account-view.js': '75',
         'agent-view.js': '56',
-        'all-views.css': '199',
+        'all-views.css': '210',
         'api.js': '46',
         'app.css': '13',
         'app.js': '353',
@@ -32,7 +32,7 @@ FROZEN = {
         'autopilot-view.js': '87',
         'browser-check.js': '1',
         'chat-view.js': '75',
-        'dashboard-view.js': '166',
+        'dashboard-view.js': '169',
         'deeplink.js': '1',
         'echarts.min.js': '1',
         'event-view.js': '81',
@@ -41,7 +41,7 @@ FROZEN = {
         'feedback-dialog.js': '50',
         'host-status.js': '1',
         'im-channel.js': '58',
-    'issues-view.js': '112',        'jquery.min.js': '1',
+    'issues-view.js': '114',        'jquery.min.js': '1',
         'knowledge-view.js': '49',
         'login-view.js': '2',
         'marked.min.js': '1',
@@ -50,18 +50,18 @@ FROZEN = {
         'oauth-buttons.js': '2',
         'observability-view.js': '70',
         'onboarding-view.js': '14',
-        'organizations.js': '93',
-        'pipeline.js': '63',
+        'organizations.js': '95',
+        'pipeline.js': '64',
         'platform-icons.js': '2',
         'plugins.js': '73',
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'repos-view.js': '86',
-        'runtimes-view.js': '120',
+        'repos-view.js': '88',
+        'runtimes-view.js': '121',
         'sandbox-view.js': '20',
-        'scene-market.js': '71',
-        'skills-view.js': '109',
+        'scene-market.js': '76',
+        'skills-view.js': '110',
         'tokens.css': '3',        'vue.global.prod.min.js': '1',
         'worker-name.js': '2',
     },
@@ -173,7 +173,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('199', '6a1b79b1fa37a664')# admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
+ALL_VIEWS = ('210', '18d4f8bb07eaa02c')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

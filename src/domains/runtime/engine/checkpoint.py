@@ -23,7 +23,20 @@ _ACTIVITY_TS: Dict[str, float] = {}
 #: 超时终态此前恒写 phase=timeout，看不出卡在哪个阶段；这里记录 step_start /
 #: tool_use / text 等事件类型，作为 phase 透出（timeout 语义另由 timeout_reason 承载）。
 _ACTIVITY_PHASE: Dict[str, str] = {}
+#: Issue #6445：任务已完成 tool 调用数（provider 空响应/失败前登记）。续跑时随
+#: progress_snapshot 透出，避免整单失败把已完成的工具工作一并丢弃。
+#: 值带执行代次（task + 尝试序号）：登记与读取只在同代次内可见，回队后的新 attempt
+#: 在尚未产生 tool 调用时不会被上一轮的落盘计数回填成本轮进度。
+_ACTIVITY_TOOL_COUNT: Dict[str, Tuple[int, int]] = {}
 _ACTIVITY_LOCK = threading.Lock()
+
+
+def _attempt_of(value) -> int:
+    """归一尝试序号（``agent_tasks.attempts``）；无法解析按 0。"""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def record_activity(task_id: str, ts: Optional[float] = None,
@@ -64,6 +77,75 @@ def clear_activity(task_id: str) -> None:
     with _ACTIVITY_LOCK:
         _ACTIVITY_TS.pop(tid, None)
         _ACTIVITY_PHASE.pop(tid, None)
+        _ACTIVITY_TOOL_COUNT.pop(tid, None)
+
+
+def record_tool_progress(task_id: str, tool_count: int, attempt: int = 0) -> None:
+    """登记任务本轮已完成的 tool 调用数（Issue #6445）。
+
+    provider 返回空内容时整轮失败，但先前 tool 调用已产生副作用；这里把计数留在
+    进程内活跃度表，flush 时并入 progress_snapshot，续跑上下文据此保留完成工作。
+    ``attempt`` 为该计数所属的执行代次；跨代次不继承。
+    """
+    tid = str(task_id or "")
+    if not tid:
+        return
+    try:
+        count = max(0, int(tool_count or 0))
+    except (TypeError, ValueError):
+        return
+    with _ACTIVITY_LOCK:
+        _ACTIVITY_TOOL_COUNT[tid] = (_attempt_of(attempt), count)
+
+
+def clear_tool_progress(task_id: str) -> None:
+    """清除本进程的任务 tool 进度登记（新 attempt 认领时调用）。
+
+    认领点在服务端进程，执行计数登记在 worker 进程，本函数只清调用进程可见的登记；
+    跨进程/重派场景的不继承由 ``attempt`` 代次比对承担，不依赖本函数。
+    """
+    tid = str(task_id or "")
+    if not tid:
+        return
+    with _ACTIVITY_LOCK:
+        _ACTIVITY_TOOL_COUNT.pop(tid, None)
+
+
+def last_tool_count(task_id: str, attempt: Optional[int] = None) -> int:
+    """任务本轮已完成 tool 调用数（进程内登记优先，回退落盘快照）。
+
+    跨进程/重派场景（失败上报在服务端进程、执行在原 worker）进程内登记不可见，
+    回读 checkpoint 文件 ``progress_snapshot.tool_count``，续跑时仍能保留完成工作。
+    进程内登记为 0 是「本轮没有已完成 tool 调用」，不得回读落盘快照——那份快照可能是
+    上一轮留下的计数，回读会把旧进度当成本轮工作。
+    ``attempt`` 给出时按代次隔离：登记值只在其登记代次内可见；落盘快照只在
+    快照代次与该 attempt 一致时才回退。未登记/代次不符/文件缺失/损坏 → 0。
+    """
+    tid = str(task_id or "")
+    if not tid:
+        return 0
+    with _ACTIVITY_LOCK:
+        registered = _ACTIVITY_TOOL_COUNT.get(tid)
+    if registered is not None:
+        reg_attempt, inproc = registered
+        if attempt is None or reg_attempt == _attempt_of(attempt):
+            return int(inproc or 0)
+        return 0
+    try:
+        with open(checkpoint_path(tid), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return 0
+    snap = data.get("progress_snapshot") if isinstance(data, dict) else None
+    if not isinstance(snap, dict):
+        return 0
+    if attempt is not None and \
+            _attempt_of(snap.get("attempt")) != _attempt_of(attempt):
+        return 0
+    try:
+        return max(0, int(snap.get("tool_count") or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def checkpoint_progress_phase(task_id: str) -> str:
@@ -242,8 +324,10 @@ def _clip(data: Any) -> str:
 class TaskCheckpoint:
 
     def __init__(self, task_id: str, interval: float = DEFAULT_FLUSH_INTERVAL,
-                 tail: int = DEFAULT_TAIL, base_dir: Optional[str] = None):
+                 tail: int = DEFAULT_TAIL, base_dir: Optional[str] = None,
+                 attempt: int = 0):
         self.task_id = str(task_id or "")
+        self.attempt = _attempt_of(attempt)
         self.interval = float(interval) if interval and interval > 0 else DEFAULT_FLUSH_INTERVAL
         self.path = checkpoint_path(task_id, base_dir)
         self._events: Deque[Dict[str, Any]] = deque(maxlen=max(1, int(tail)))
@@ -277,8 +361,21 @@ class TaskCheckpoint:
         self._snapshot_provider = provider if callable(provider) else None
 
     def record_snapshot(self, snapshot: Any) -> None:
+        """登记 executor/上层产出的权威工作快照（dict 才生效）。
+
+        executor 快照只含本 attempt 的计数；代次一律归一为本检查点代次，tool 计数
+        按该代次登记，回队后的新 attempt 不会读到上一轮的计数。
+        """
         if isinstance(snapshot, dict) and snapshot:
-            self._latest_snapshot = snapshot
+            snap = dict(snapshot)
+            # 代次以本检查点为准：executor 产出的快照只有本 attempt 的计数，
+            # 缺省或外来代次都归一成本实例的代次，回队后的新实例据此隔离。
+            snap["attempt"] = self.attempt
+            self._latest_snapshot = snap
+            if "tool_count" in snap:
+                record_tool_progress(
+                    self.task_id, snap.get("tool_count") or 0,
+                    attempt=self.attempt)
 
     def recent_events(self) -> List[Dict[str, Any]]:
         return [e for e in list(self._events) if isinstance(e, dict)]
@@ -302,6 +399,14 @@ class TaskCheckpoint:
             _ph = last_activity_phase(self.task_id)
             if _ph:
                 snap["phase"] = _ph
+        # Issue #6445：快照缺失 tool_count 时从同代次的活跃度登记补齐，续跑时保留
+        # 已完成工作。只看本检查点代次的登记——上一轮的落盘快照不是本轮进度。
+        if not snap.get("tool_count"):
+            _tc = last_tool_count(self.task_id, attempt=self.attempt)
+            if _tc:
+                snap["tool_count"] = _tc
+        if snap:
+            snap.setdefault("attempt", self.attempt)
         return snap or None
 
 

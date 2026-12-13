@@ -296,7 +296,9 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
     # `_backfill_window_titles`（有界并发 + 负缓存），此处不再逐条串行外呼
     # （Issue #2925：原实现 97 条 → 22~37s，且写回口径失配导致永不收敛）。
     # 统一计算节点状态（与任务详情页共享同一套逻辑）
-    from src.api.pipeline_status import compute_node_statuses, STATUS_COMPLETED
+    from src.api.pipeline_status import (
+        compute_node_statuses, STATUS_COMPLETED, STATUS_FAILED, STATUS_FAILED_PASSED,
+        STATUS_RUNNING)
 
     # 优先从批量 stage_map 取（消除 get_issue_stage/get_issue_scene N+1）
     _st = (stage_map or {}).get(issue_id) or {}
@@ -333,11 +335,18 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
             }
         else:
             _latest_event = None
-        stages.append({"agent": n.get("id", ""), "latest_event": _latest_event})
+        # Issue #6539：失败节点展示名随阶段下发（已越过（曾失败）仍保留曾失败节点名，
+        # 与 STATUS_FAILED 共用同一解析链，避免前端回退到原始节点 id）。
+        stages.append({"agent": n.get("id", ""),
+                       "failed_node": n.get("failed_node", "") or "",
+                       "failed_node_name": n.get("failed_node_name", "") or "",
+                       "latest_event": _latest_event})
 
-    all_done = all(s == STATUS_COMPLETED for s in stage_statuses)
-    any_failed = any(s == 3 for s in stage_statuses)
-    any_running = any(s == 1 for s in stage_statuses)
+    # Issue #6539：已越过（STATUS_FAILED_PASSED）的失败不阻断整体完成判定；
+    # 仅未被后续阶段越过的 STATUS_FAILED 才把整条流水线判为 Failed。
+    all_done = all(s in (STATUS_COMPLETED, STATUS_FAILED_PASSED) for s in stage_statuses)
+    any_failed = any(s == STATUS_FAILED for s in stage_statuses)
+    any_running = any(s == STATUS_RUNNING for s in stage_statuses)
 
     if all_done:
         result = "Released"
@@ -510,17 +519,53 @@ def _running_issue_ids(repo_keys) -> set[str]:
         return set()
 
 
+def _pipeline_event_pred(alias: str):
+    """参与流水线状态聚合的事件判据（与 compute_node_statuses 同口径）。
+
+    PIPELINE_SEGMENT_EVENT_TYPES 是真正的执行段；历史 archive 段没有 event_type，
+    同样参与聚合。审计/元数据（NON_PIPELINE_EVENT_TYPES）与系统留痕
+    （SYSTEM_TRACE_EVENT_TYPES）不是执行载体，去重留痕
+    （DEDUP_LEFTOVER_STATUSES）与接管守门忽略的 skipped_takeover 不代表节点进度，
+    都不能作为「最新一条」参与判定。返回 (sql, params)。
+    """
+    from src.api.pipeline_constants import NON_PIPELINE_EVENT_TYPES
+    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES, SYSTEM_TRACE_EVENT_TYPES
+
+    skip_types = tuple(NON_PIPELINE_EVENT_TYPES) + tuple(SYSTEM_TRACE_EVENT_TYPES)
+    # Issue #3201：skipped_takeover 是被 active 接管守门忽略的事件，不参与节点状态
+    # 聚合；这里与 compute_node_statuses / agent_statuses 同口径排除，否则它会作为
+    # 「最新一条」把真实失败覆盖成未越过（菜单 failed_count 与流水线结论分叉）。
+    skip_statuses = tuple(DEDUP_LEFTOVER_STATUSES) + ("skipped_takeover",)
+    _ph_types = ",".join("?" * len(skip_types))
+    _ph_statuses = ",".join("?" * len(skip_statuses))
+    sql = (
+        f"COALESCE({alias}.event_type, '') NOT IN ({_ph_types})"
+        f" AND COALESCE({alias}.status, '') NOT IN ({_ph_statuses})"
+    )
+    return sql, (*skip_types, *skip_statuses)
+
+
+def _agent_rank_case(alias: str) -> str:
+    """阶段先后序号 = `AGENT_ORDER` 位置（与 compute_node_statuses 的节点顺序同源）。
+
+    只用执行段 tag；未知 agent 落 NULL，使「更靠后」比较为假——宁可保留失败，
+    也不凭无法确定的顺序把真实失败清零。
+    """
+    whens = " ".join(f"WHEN '{a}' THEN {i}" for i, a in enumerate(AGENT_ORDER))
+    return f"CASE {alias}.agent_type {whens} ELSE NULL END"
+
+
 def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
     """Issue #1077-P：把「要构建哪几条流水线」下推到 SQL。
-
-    原实现先为整仓所有有事件的 issue 构建流水线（每条约 2ms），再切片/过滤：
-    6k issue 就要 12.9s，且与 history_limit/scene_id 传什么无关。
 
     返回 (ordered_ids, total, failed_ids)：
       ordered_ids : 按最新事件倒序的 issue（已按场景过滤），只取前 need 条
       total       : 该范围（全仓/单场景）的 issue 总数（用于 history_total）
-      failed_ids  : 其中有失败节点的 issue 集合（某 agent 最新事件 status='failed'，
-                    与 compute_node_statuses 的状态码 3 同口径）
+      failed_ids  : 其中「整条流水线失败」的 issue 集合：存在一条 status='failed' 的
+                    参与聚合事件，它既是该阶段的最新事件，又没有被更靠后阶段节点的
+                    「最新」进入事件越过（与 compute_node_statuses 的 STATUS_FAILED /
+                    passed_failure_indices 同口径：按各 agent 的最新事件判进入态，
+                    而不是任一历史事件）。
 
     场景判定用 SQL LEFT JOIN：issue.scene_id 权威、events.scene_id 兜底，
     走 idx_tasks_repo_issue(repo_key, issue_number) 等值查找，不扫全表。
@@ -581,19 +626,51 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
 
             (*repo_keys, *_scene_params))
         total = c.fetchone()[0]
-        # ③ 失败集合：每个 (issue, agent) 取最新事件后判 failed
+        # ③ 失败集合：存在一条 status='failed' 的参与聚合事件，它既是该阶段的最新
+        # 事件，又没有被「更靠后阶段」节点的「最新」进入事件越过。阶段先后按
+        # AGENT_ORDER 判定，与 compute_node_statuses/passed_failure_indices 同口径：
+        # - 仅凭 seq 全局比较会把「后段失败后回退前置阶段重跑」（qa failed 之后
+        #   coding running）误判为已越过；
+        # - e2 必须同时是该 agent 的最新参与聚合事件，否则后段节点被更晚的
+        #   cancelled/pending 覆盖时，历史 running 会冒充「已进入」而在
+        #   passed_failure_indices 里判成未越过，导致菜单 failed_count 与流水线
+        #   Failed 结论分叉（coding failed / sre running / sre cancelled）。
+        # 审计/元数据、系统留痕、去重留痕都不算推进证据。
         # 不用窗口函数：ROW_NUMBER 是 MySQL 8.0 才有的，5.7 直接 1064，
         # 而这整块一旦抛错就退化成「全仓构建」的 fallback（见调用方 except），
-        # 场景页会静默显示所有场景的流水线。NOT EXISTS 语义等价（不存在更新 seq
-        # 的同 (issue, agent) 事件 → 本条即最新），且 SQLite/MySQL 5.7 都能跑。
+        # 场景页会静默显示所有场景的流水线。NOT EXISTS 语义等价，SQLite/MySQL 5.7 都能跑。
+        _pred_e, _pred_e_params = _pipeline_event_pred("e")
+        _pred_e2, _pred_e2_params = _pipeline_event_pred("e2")
+        _pred_e3, _pred_e3_params = _pipeline_event_pred("e3")
+        _pred_e4, _pred_e4_params = _pipeline_event_pred("e4")
+        _rank_e = _agent_rank_case("e")
+        _rank_e2 = _agent_rank_case("e2")
+        # 「新进入」= running/completed/failed/takeover（takeover 映射为 running）。
+        _entered = "'running','completed','failed','takeover'"
         c.execute(
             f"SELECT DISTINCT e.issue_id FROM events e {_join} "
             f"WHERE e.repo_key IN ({_ph}){_exclude_clause} AND e.agent_type != ''"
-            f"{_scene_clause} AND e.status = 'failed'"
+            f"{_scene_clause} AND e.status = 'failed' AND {_pred_e}"
+            # 本条失败仍是该阶段的最新参与聚合事件：同阶段重跑的新事件会覆盖失败，
+            # 被覆盖的旧失败不再代表该阶段状态。
+            f" AND NOT EXISTS (SELECT 1 FROM events e3"
+            f"                 WHERE e3.repo_key = e.repo_key AND e3.issue_id = e.issue_id"
+            f"                   AND e3.agent_type = e.agent_type AND e3.seq > e.seq"
+            f"                   AND {_pred_e3})"
+            # 只有更靠后阶段的「最新」进入事件才越过前置失败，且回退前置阶段的重跑不算。
             f" AND NOT EXISTS (SELECT 1 FROM events e2"
             f"                 WHERE e2.repo_key = e.repo_key AND e2.issue_id = e.issue_id"
-            f"                   AND e2.agent_type = e.agent_type AND e2.seq > e.seq)",
-            (*repo_keys, *_scene_params))
+            f"                   AND e2.seq > e.seq AND e2.status IN ({_entered})"
+            f"                   AND {_rank_e2} > {_rank_e} AND {_pred_e2}"
+            # e2 必须是该后段 agent 的最新参与聚合事件：被更晚的 cancelled/pending
+            # 覆盖后，历史 running 不再是该节点的当前状态，不能当作越过证据。
+            f"                   AND NOT EXISTS (SELECT 1 FROM events e4"
+            f"                                   WHERE e4.repo_key = e2.repo_key"
+            f"                                     AND e4.issue_id = e2.issue_id"
+            f"                                     AND e4.agent_type = e2.agent_type"
+            f"                                     AND e4.seq > e2.seq AND {_pred_e4}))",
+            (*repo_keys, *_scene_params, *_pred_e_params, *_pred_e3_params,
+             *_pred_e2_params, *_pred_e4_params))
         failed = {r[0] for r in c.fetchall()}
     return ordered, total, failed
 

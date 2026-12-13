@@ -37,7 +37,8 @@ _MGMT_DDL = [
     " host_status TEXT DEFAULT '', org_id TEXT DEFAULT '', is_org_repo INTEGER DEFAULT 0,"
     " webhook_url TEXT DEFAULT '', vcs_status TEXT DEFAULT '',"
     " vcs_missing_since TEXT DEFAULT '', vcs_last_error_code TEXT DEFAULT '',"
-    " vcs_next_probe_at TEXT DEFAULT '')",
+    " vcs_next_probe_at TEXT DEFAULT '', host_user_id TEXT DEFAULT '',"
+    " webhook_secret TEXT DEFAULT '')",
     "CREATE TABLE organization (id TEXT PRIMARY KEY, name TEXT)",
     "CREATE TABLE org_member (org_id TEXT, user_id TEXT)",
     "CREATE TABLE user_repos (user_id TEXT, repo_key TEXT, owner TEXT, name TEXT,"
@@ -48,7 +49,7 @@ _MGMT_DDL = [
     "INSERT INTO organization VALUES ('org-1','team-a')",
     "INSERT INTO org_member VALUES ('org-1','42')",
     "INSERT INTO managed_repos VALUES ('gitcode:o/r','o','r','o/r',7,'','','',"
-    "'2026-12-10','','org-1',0,'','','','','')",
+    "'2026-12-10','','org-1',0,'','','','','','','')",
     "INSERT INTO user_repos VALUES ('42','gitcode:o/r','o','r','','Admin',1,1,'','')",
 ]
 

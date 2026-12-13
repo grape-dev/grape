@@ -700,7 +700,8 @@ class TestA2ANonBroadcastSourcePropagation:
         monkeypatch.setattr(ep, "_land_scene_missing_payload",
                             lambda seq, repo_key, scene_id, agent: landed.append(scene_id) or True)
         monkeypatch.setattr(ep, "_fail_event",
-                            lambda seq, reason: captured.update(seq=seq, reason=reason))
+                            lambda seq, reason, **kw: captured.update(
+                                seq=seq, reason=reason, diag=kw.get("diag")))
 
         out = ad.run_a2a_dispatch(
             "gitcode:test3790/r3790-none", 0, "sre", {"payload": {}},

@@ -74,6 +74,19 @@ async def lifespan(app: FastAPI):
     if _gsb is not None:
         await _gsb.startup()
 
+    # Issue #6536：启动期对业务 API 候选链采样一次并写长 TTL 缓存，任务期命中缓存不再
+    # 逐任务重探；daemon 线程执行，不阻塞启动，单候选探测受 _business_probe_timeout 约束。
+    try:
+        import threading
+        from src.kernel.prompt_builder import startup_sample_business_probe
+        threading.Thread(
+            target=startup_sample_business_probe,
+            name="business-api-probe-sample",
+            daemon=True,
+        ).start()
+    except Exception as _probe_sample_err:
+        log.warning(f"[business-api-probe] startup sample skipped: {_probe_sample_err}")
+
     # Worker 进程定时任务（设计 §5.3）
     _worker_h = await server_tasks.start_worker_tasks(app)
     log.info("Grape Worker Server lifespan started")
@@ -102,6 +115,13 @@ app.include_router(runs.router)
 
 # tasks：Agent 自报完成（POST /complete）、通知（POST /notify）、当前任务自省（GET /current）
 app.include_router(tasks.router)
+
+# commit-binding（POST/GET /api/tasks/commit-binding）：此前只注册在 legacy 单进程
+# src/api/main.py，四进程拆分后 worker 未挂 → 端点在生产裸 404，合并契约缺这族、
+# 恒降级（ContractDegradedError）。与 runs（Issue #5182）同族：端点属 runtime 域，
+# worker 是唯一该挂它的活进程，这里补挂。
+from src.domains.runtime.routes import commit_binding as commit_binding_routes
+app.include_router(commit_binding_routes.router)
 
 # chat 执行端点（POST 系：send / send/stream / submit / send/async 等，设计 §5.5）
 server_common.include_selected(app, chat.router, methods={"POST"})

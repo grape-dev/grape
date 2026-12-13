@@ -1,3 +1,26 @@
+"""引擎侧 LLM 用量账本采集(worker 侧)。
+
+设计文档:docs/weekly-07/observability-llm-usage-design.md §3.1
+
+**为什么不是"解析 ACP 事件流"**:实测两个 ACP 引擎的 `usage_update` 都不带计费 token——
+hermes 只给 {size, used}(上下文压力),hwcloud 给 {cost, used, size}(有成本、无 input/output 拆分)。
+所以只能读各引擎自己的账本:
+
+| 引擎 | 账本 | 语义 | 归属键 |
+|---|---|---|---|
+| codex | 事件流 `turn.completed.usage` | 每轮**增量** | 进程内 |
+| opencode | SQLite `session_message.data.tokens`（旧库回退 `message`） | 每消息**增量** | session_id |
+| hermes | SQLite `session_model_usage` | **累计值** | cwd-hash 隔离目录 |
+| hwcloud | `<iso>/logs/hwcloud.log` | 每 run**增量** | cwd-hash 隔离目录 |
+
+**增量 vs 累计**:增量源直接 SUM;累计源(hermes)必须在任务开始时记基线、结束时取差值,
+否则续接会话会把历史任务的用量重复计入。hwcloud 日志同理——按字节偏移只读本次新增部分。
+
+**读取纪律**:引擎 SQLite 是 WAL 模式(现场有 `-wal`/`-shm` 三件套),进程退出后未 checkpoint
+时只读连接可能读不到最新数据 ⇒ 一律**先拷三件套到临时目录再读**,不对现场库开连接。
+
+**失败纪律**:任何异常都降级为"本次无用量",绝不抛给调用方——用量采集不能拖垮任务主链路。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -400,33 +423,89 @@ class UsageCollector:
         return self._tmpdir
 
 
+    @staticmethod
+    def _opencode_message_tables(conn: sqlite3.Connection) -> List[str]:
+        """opencode 实际存在的消息账本表。
+
+        opencode 2.x 的 V1Migration 把新消息写入 `session_message`，旧库/升级中的
+        库仍可能有数据只在 `message` —— 两张表都读，缺表时自动跳过。
+        """
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+            " AND name IN ('session_message', 'message')").fetchall()
+        present = {r[0] for r in rows}
+        return [t for t in ("session_message", "message") if t in present]
+
     def _opencode_watermark(self) -> int:
+        """基线 = 全库当前最大 time_created(毫秒)。
+
+        不按 session 取:新会话的 session_id 要跑完才知道,start() 时拿不到。
+        用全库水位即可精确圈出"本任务新写入的消息"(opencode 的 time_created 单调递增)。
+        Returns:
+            最大时间戳；0 表示账本无数据（尚未跑过）；-1 表示查询/结构错误，
+            基线不可知——采集必须放弃，否则 0 会被当成"全库都是新消息"。
+        """
         conn = _open_sqlite_readonly(self.opencode_db, self._workdir())
         if conn is None:
             return 0
         try:
-            row = conn.execute("SELECT MAX(time_created) FROM message").fetchone()
-            return int(row[0] or 0) if row else 0
+            watermark = 0
+            for table in self._opencode_message_tables(conn):
+                row = conn.execute(f"SELECT MAX(time_created) FROM {table}").fetchone()
+                watermark = max(watermark, int(row[0] or 0) if row else 0)
+            return watermark
         except Exception as e:
-            log.warning(f"usage_collect: opencode watermark failed: {e}")
-            return 0
+            # 表不存在已在 _opencode_message_tables 排除；走到这里是 schema/锁差异，
+            # 归零会把迁移来的历史消息全算成本次用量（过量计数），改为声明基线不可知。
+            log.error(f"usage_collect: opencode watermark unavailable: {e}")
+            return -1
         finally:
             conn.close()
 
     def _opencode_usage(self) -> List[Dict[str, Any]]:
+        """按 session 聚合 assistant / compaction 消息的 tokens(只取基线之后的新消息)。"""
         if not self.session_id:
             return []
         watermark = int((self._baseline or {}).get("opencode") or 0)
+        if watermark < 0:
+            log.warning("usage_collect: opencode watermark unknown at start; skipping usage"
+                        " instead of counting the whole ledger")
+            return []
         conn = _open_sqlite_readonly(self.opencode_db, self._workdir())
         if conn is None:
             return []
         try:
-            cur = conn.execute(
-                "SELECT data, time_created FROM message"
-                " WHERE session_id=? AND time_created > ? ORDER BY time_created",
-                (self.session_id, watermark))
+            rows: List[tuple] = []
+            # 逐表隔离：某张表 schema 缺列时只丢该表，另一张表的消息仍计入。
+            for table in self._opencode_message_tables(conn):
+                try:
+                    if table == "session_message":
+                        cur = conn.execute(
+                            "SELECT id, data, time_created FROM session_message"
+                            " WHERE session_id=? AND type IN ('assistant','compaction')"
+                            " AND time_created > ?",
+                            (self.session_id, watermark))
+                    else:
+                        cur = conn.execute(
+                            "SELECT id, data, time_created FROM message"
+                            " WHERE session_id=? AND time_created > ?",
+                            (self.session_id, watermark))
+                    rows.extend(cur.fetchall())
+                except Exception as e:
+                    log.warning(f"usage_collect: opencode read {table} failed: {e}")
+            # V1Migration 可能把同一消息复制进两张表，按 id 去重后再按写入时间排序。
+            seen = set()
+            deduped = []
+            for mid, data, ts in rows:
+                if mid is not None:
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                deduped.append((ts, data))
+            deduped.sort(key=lambda r: r[0])
+
             agg: Dict[str, Dict[str, Any]] = {}
-            for data, _ts in cur.fetchall():
+            for _ts, data in deduped:
                 try:
                     obj = json.loads(data)
                 except (TypeError, ValueError):
@@ -434,10 +513,18 @@ class UsageCollector:
                 tk = obj.get("tokens") or {}
                 if not tk:
                     continue
-                model = str(obj.get("modelID") or "")
+                # 2.x 把模型信息收进 data.model.{id,providerID}；1.x 是顶层 modelID。
+                model_info = obj.get("model")
+                if isinstance(model_info, dict):
+                    model = str(model_info.get("id") or model_info.get("modelID") or "")
+                    provider = str(model_info.get("providerID") or model_info.get("provider")
+                                   or obj.get("providerID") or "")
+                else:
+                    model = str(obj.get("modelID") or "")
+                    provider = str(obj.get("providerID") or "")
                 key = model or "unknown"
                 a = agg.setdefault(key, {
-                    "model": model, "provider": str(obj.get("providerID") or ""),
+                    "model": model, "provider": provider,
                     "input": 0, "output": 0, "reasoning": 0,
                     "cache_read": 0, "cache_write": 0, "turn": 0,
                 })

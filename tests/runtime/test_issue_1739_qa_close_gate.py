@@ -25,6 +25,7 @@ _REPO = "gitcode:org/issue1739"
 _NUM = 1739
 _ALL_COMPLETED = {"vod": "completed", "issue": "completed", "coding": "completed",
                   "qa": "completed", "sre": "completed"}
+_MERGE_HEAD = "a" * 40
 
 
 def setup_module():
@@ -61,15 +62,17 @@ def _seed(status="processing", stage="sre", scene_id=""):
     set_issue_stage(_REPO, f"#{_NUM}", stage, stage)
 
 
-def _seed_events(statuses: dict, qa_result="", scene_id=""):
+def _seed_events(statuses: dict, qa_result="", scene_id="", qa_head=""):
     with db_lock:
         c = db.cursor()
         for _ag, _st in statuses.items():
             _res = qa_result if _ag == "qa" else ""
+            _payload = (json.dumps({"delivery_sha": qa_head})
+                        if (_ag == "qa" and qa_head) else None)
             c.execute(
-                "INSERT INTO events (repo_key, issue_id, event_type, agent_type, status, result, scene_id) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (_REPO, f"#{_NUM}", "a2a_event", _ag, _st, _res, scene_id))
+                "INSERT INTO events (repo_key, issue_id, event_type, agent_type, status, result, scene_id, payload) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (_REPO, f"#{_NUM}", "a2a_event", _ag, _st, _res, scene_id, _payload))
         db.commit()
 
 
@@ -364,7 +367,7 @@ def test_create_pull_keeps_auto_close_true_when_qa_passed():
 def test_merge_blocked_when_qa_failed():
     _clear_annotation_cache()
     _seed()
-    _seed_events(_ALL_COMPLETED, qa_result="审查完成：不通过")
+    _seed_events(_ALL_COMPLETED, qa_result="审查完成：不通过", qa_head=_MERGE_HEAD)
     from fastapi import HTTPException
 
     from src.api import git_repo_api
@@ -372,7 +375,8 @@ def test_merge_blocked_when_qa_failed():
 
     def _fake_vcs_req(provider, method, url, token, body=None):
         if method == "GET" and "/pulls/9" in url:
-            return {"number": 9, "body": "关闭 Issue #1739", "state": "open"}
+            return {"number": 9, "body": "关闭 Issue #1739", "state": "open",
+                    "head": {"ref": "feat/issue-%d" % _NUM, "sha": _MERGE_HEAD}}
         return {"merged": True, "sha": "abc"}
 
     with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
@@ -397,7 +401,7 @@ def test_merge_blocked_by_pr_issue_association_without_body_ref():
     """PR body 不含 #N，但 PR 详情 issues 关联 Issue 时仍须门禁（inner_issue_nums 旁路）。"""
     _clear_annotation_cache()
     _seed()
-    _seed_events(_ALL_COMPLETED, qa_result="审查完成：不通过")
+    _seed_events(_ALL_COMPLETED, qa_result="审查完成：不通过", qa_head=_MERGE_HEAD)
     from fastapi import HTTPException
 
     from src.api import git_repo_api
@@ -406,7 +410,8 @@ def test_merge_blocked_by_pr_issue_association_without_body_ref():
     def _fake_vcs_req(provider, method, url, token, body=None):
         if method == "GET" and "/pulls/9" in url:
             return {"number": 9, "body": "仅描述改动，无 Issue 引用",
-                    "issues": [{"number": _NUM}], "state": "open"}
+                    "issues": [{"number": _NUM}], "state": "open",
+                    "head": {"ref": "feat/issue-%d" % _NUM, "sha": _MERGE_HEAD}}
         return {"merged": True, "sha": "abc"}
 
     with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
@@ -495,14 +500,15 @@ def test_github_create_pull_uses_related_when_auto_close_off():
     assert "Closes #1739" in payload2["body"]
 
 
-def _seed_failed_issue(issue_number: int):
+def _seed_failed_issue(issue_number: int, qa_head=""):
     with db_lock:
         c = db.cursor()
+        _payload = json.dumps({"delivery_sha": qa_head}) if qa_head else None
         c.execute(
-            "INSERT INTO events (repo_key, issue_id, event_type, agent_type, status, result, scene_id) "
-            "VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO events (repo_key, issue_id, event_type, agent_type, status, result, scene_id, payload) "
+            "VALUES (?,?,?,?,?,?,?,?)",
             (_REPO, f"#{issue_number}", "a2a_event", "qa", "completed",
-             "审查完成：不通过", ""))
+             "审查完成：不通过", "", _payload))
         db.commit()
 
 
@@ -536,8 +542,8 @@ def test_merge_annotates_all_failed_issues():
     """多 Issue PR 合入阻断：所有 qa 失败 Issue 都标注，409 列出全部。"""
     _clear_annotation_cache()
     _seed()
-    _seed_events(_ALL_COMPLETED, qa_result="审查完成：不通过")
-    _seed_failed_issue(1740)
+    _seed_events(_ALL_COMPLETED, qa_result="审查完成：不通过", qa_head=_MERGE_HEAD)
+    _seed_failed_issue(1740, qa_head=_MERGE_HEAD)
     from fastapi import HTTPException
 
     from src.api import git_repo_api
@@ -545,7 +551,9 @@ def test_merge_annotates_all_failed_issues():
 
     def _fake_vcs_req(provider, method, url, token, body=None):
         if method == "GET" and "/pulls/9" in url:
-            return {"number": 9, "body": "close #1739 #1740", "state": "open"}
+            return {"number": 9, "body": "close #1739, close #1740", "state": "open",
+                    "issues": [{"number": _NUM}, {"number": 1740}],
+                    "head": {"ref": "feat/issue-%d" % _NUM, "sha": _MERGE_HEAD}}
         return {"merged": True, "sha": "abc"}
 
     with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \

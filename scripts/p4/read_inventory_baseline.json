@@ -1,11 +1,11 @@
 {
-  "files_scanned": 988,
+  "files_scanned": 995,
   "stats": {
-    "total": 62,
-    "bare": 62,
+    "total": 64,
+    "bare": 64,
     "converted": 0,
     "bare_by_host": {
-      "api": 43,
+      "api": 45,
       "insight": 7,
       "kernel": 3,
       "mgmt": 3,
@@ -92,10 +92,10 @@
       }
     },
     "shared_scope": {
-      "total": 46,
-      "bare": 46,
+      "total": 48,
+      "bare": 48,
       "by_host": {
-        "api": 43,
+        "api": 45,
         "kernel": 3
       }
     },
@@ -112,11 +112,11 @@
       "external_identities": 1,
       "grape_t_a2a_dispatch_fingerprint": 1,
       "grape_t_external_identity_tombstones": 1,
-      "grape_t_org_dispatch": 2,
+      "grape_t_org_dispatch": 3,
       "grape_t_org_dispatch_aggregate": 1,
       "grape_t_org_dispatch_closure": 1,
       "grape_t_org_dispatch_comment_outbox": 1,
-      "grape_t_org_dispatch_target": 1,
+      "grape_t_org_dispatch_target": 2,
       "grape_t_plugin": 3,
       "grape_t_plugin_call_logs": 6,
       "grape_t_plugin_category": 1,
@@ -135,13 +135,13 @@
       "auto": 8,
       "manual_dynamic_in": 1,
       "manual_dynamic_other": 8,
-      "manual_non_fetch": 45
+      "manual_non_fetch": 47
     }
   },
   "sites": [
     {
       "file": "src/api/a2a_dispatch.py",
-      "line": 873,
+      "line": 998,
       "func": "_read_event_status",
       "host": "api",
       "status": "bare",
@@ -154,7 +154,7 @@
     },
     {
       "file": "src/api/a2a_dispatch.py",
-      "line": 1928,
+      "line": 2086,
       "func": "_clarify_task_id_for_event",
       "host": "api",
       "status": "bare",
@@ -167,7 +167,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 464,
+      "line": 476,
       "func": "_find_fingerprint_duplicate_impl",
       "host": "api",
       "status": "bare",
@@ -180,7 +180,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 581,
+      "line": 593,
       "func": "_claim_dispatch_fingerprint_impl",
       "host": "api",
       "status": "bare",
@@ -193,7 +193,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 603,
+      "line": 615,
       "func": "_claim_dispatch_fingerprint_impl",
       "host": "api",
       "status": "bare",
@@ -206,7 +206,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 950,
+      "line": 962,
       "func": "check_issue_closed",
       "host": "api",
       "status": "bare",
@@ -219,7 +219,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 977,
+      "line": 989,
       "func": "_read_issue_lifecycle_status",
       "host": "api",
       "status": "bare",
@@ -677,7 +677,33 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 12285,
+      "line": 11880,
+      "func": "_post_org_dispatch_attempt_evidence",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_org_dispatch"
+      ],
+      "dynamic": false,
+      "sql": "SELECT join_policy FROM grape_t_org_dispatch LIMIT 1"
+    },
+    {
+      "file": "src/api/db_setup.py",
+      "line": 11882,
+      "func": "_post_org_dispatch_attempt_evidence",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_org_dispatch_target"
+      ],
+      "dynamic": false,
+      "sql": "SELECT attempt_no, attempt_started_seq, outcome, failure_class, evidence_json, retry_count, last_progress_at FROM grape_"
+    },
+    {
+      "file": "src/api/db_setup.py",
+      "line": 12343,
       "func": "_postcheck_skill_custom_vars_column",
       "host": "api",
       "status": "bare",
@@ -820,7 +846,7 @@
     },
     {
       "file": "src/domains/mgmt/routes/settings.py",
-      "line": 2332,
+      "line": 2358,
       "func": "_runtime_console_desired_plugins",
       "host": "mgmt",
       "status": "bare",

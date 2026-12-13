@@ -39,6 +39,11 @@
   "task_reopened_toast": "Requirement returned to in progress",
   "task_resumed_toast": "Requirement resumed",
   "operation_failed": "Operation failed: {{msg}}",
+  "confirm_done_failed_row_missing": "This requirement is no longer confirmable by the current account (deleted or sync delayed); the list has been refreshed",
+  "confirm_done_failed_not_owner": "This requirement does not belong to the current account and cannot be confirmed; the list has been refreshed",
+  "confirm_done_failed_already_done": "This requirement is already done; no repeated confirmation needed. The list has been refreshed",
+  "confirm_done_failed_cancelled": "This requirement was cancelled and cannot be confirmed; the list has been refreshed",
+  "confirm_done_failed_failed": "This requirement is in failed state; reassign or cancel it first. The list has been refreshed",
   "processing": "Processing…",
   "confirm": "Confirm",
   "cancel": "Cancel",
@@ -63,10 +68,7 @@
     "reason_issue_closed": "Issue closed",
     "reason_reassigned": "Reassigned",
     "reason_bot_takeover": "Bot takeover",
-    "tag_failed": "Failed",
-    "issue_state_open": "Open",
-    "issue_state_closed": "Closed",
-    "issue_state_unknown": "Unknown"
+    "tag_failed": "Failed"
   },
   "section": {
     "pending": "Pending",
@@ -157,6 +159,7 @@
     "running": "Running",
     "completed": "Completed",
     "failed": "Failed",
+    "failed_passed": "Passed (failed earlier)",
     "cancelled": "Cancelled",
     "skipped": "Skipped"
   },

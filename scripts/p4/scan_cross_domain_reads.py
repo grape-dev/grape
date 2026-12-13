@@ -641,9 +641,9 @@ def scan_repo(paths: list[Path], ownership: dict[str, str] | None = None) -> Inv
         except (OSError, UnicodeDecodeError):
             continue
         try:
-            rel = str(path.relative_to(REPO_ROOT))
+            rel = path.relative_to(REPO_ROOT).as_posix()
         except ValueError:
-            rel = str(path)
+            rel = path.as_posix()
         inv.sites.extend(scan_source(source, rel, ownership))
     inv.sites.sort(key=lambda s: (s.file, s.line))
     return inv

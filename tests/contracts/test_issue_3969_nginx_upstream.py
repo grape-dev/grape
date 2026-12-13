@@ -77,10 +77,13 @@ def test_runtime_location_has_next_upstream_and_keepalive(path):
 
 
 def test_four_process_tasks_location_has_next_upstream():
+    """PR !3572 起 four-process 的 /api/tasks 由枚举正则改为前缀整段反代 worker
+    （commit-binding / preflight 等新增端点不再落兜底 → 裸 404）；故障切换契约不变。"""
     conf = _conf(_FOUR)
-    block = _block(conf, "location ~ ^/api/tasks/(notify|complete|current|awaiting-input)($|/)")
+    block = _block(conf, "location /api/tasks/")
     assert _NEXT_UPSTREAM in block
     assert "proxy_http_version 1.1;" in block
+    assert 'proxy_set_header Connection "";' in block
 
 
 def test_cluster_tasks_location_has_next_upstream():

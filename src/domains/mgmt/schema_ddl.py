@@ -274,6 +274,8 @@ CREATE TABLE IF NOT EXISTS scene_market (
     cat_l2_id   INTEGER DEFAULT 0,     -- Issue #2761：统一分类字典二级子类
     is_featured INTEGER DEFAULT 0,
     like_count  INTEGER DEFAULT 0,
+    dislike_count INTEGER NOT NULL DEFAULT 0,  -- Issue #6577：踩计数（赞沿用 like_count）
+    intro_override TEXT,  -- Issue #6577：场景介绍 JSON {scope,steps,review,depends,products}
     source      TEXT DEFAULT 'official',
     source_user_id TEXT DEFAULT 0,
     recommended_template VARCHAR(191) DEFAULT '',
@@ -300,6 +302,7 @@ CREATE TABLE IF NOT EXISTS scene_likes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id     TEXT NOT NULL,
     scene_id    INTEGER NOT NULL,
+    value       INTEGER NOT NULL DEFAULT 1,  -- Issue #6577：1=赞 / -1=踩
     created_at  TEXT DEFAULT (datetime('now')),
     UNIQUE (user_id, scene_id)
 )
@@ -879,6 +882,7 @@ CREATE TABLE IF NOT EXISTS grape_t_org_dispatch (
     idempotency_key   TEXT DEFAULT NULL,
     revision          INTEGER NOT NULL DEFAULT 1,
     created_by        TEXT NOT NULL DEFAULT '',
+    join_policy       TEXT NOT NULL DEFAULT 'qa_all_success',
     created_at        TEXT DEFAULT (datetime('now')),
     updated_at        TEXT DEFAULT (datetime('now'))
 )
@@ -899,6 +903,13 @@ CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_target (
     error             TEXT DEFAULT '',
     -- 组织下派默认跳过末尾 SRE/部署节点：1=该 target 命中组织级 no-deploy 策略
     sre_skipped       INTEGER NOT NULL DEFAULT 0,
+    attempt_no        INTEGER NOT NULL DEFAULT 1,
+    attempt_started_seq INTEGER NOT NULL DEFAULT 0,
+    outcome           TEXT DEFAULT '',
+    failure_class     TEXT DEFAULT '',
+    evidence_json     TEXT DEFAULT '',
+    retry_count       INTEGER NOT NULL DEFAULT 0,
+    last_progress_at  TEXT DEFAULT NULL,
     revision          INTEGER NOT NULL DEFAULT 1,
     started_at        TEXT DEFAULT NULL,
     finished_at       TEXT DEFAULT NULL,

@@ -1,0 +1,106 @@
+"""events 与 agent_tasks 状态读链的同源口径（Issue #6621）。
+
+`issues detail.events[]` 与 `events detail` 读同一 `events` 行；`agent_tasks` 行可能晚于
+事件行写回终态，两处若各自取值就会出现「一个 running、一个 completed」。这里集中定义
+取值与溯源口径，两个出口都从这里组装，避免再次分叉。
+
+`events.status` 是权威：任务行与它不一致时只通过 `status_conflict` 暴露，不覆盖展示状态。
+"""
+from __future__ import annotations
+
+from src.kernel.time_utils import normalize_event_time
+
+EVENT_STATUS_SOURCE = "events.status"
+TASK_STATUS_SOURCE = "agent_tasks.status"
+
+_TERMINAL_EVENT_STATUSES = frozenset({"completed", "failed", "cancelled", "superseded"})
+_TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "timeout_failed", "cancelled"})
+_ACTIVE_TASK_STATUSES = frozenset({"running", "dispatched", "pending_self_report"})
+
+# SQLite 单语句绑定变量上限默认 999：超长 seq 集合分片查询，避免一次 IN 撑爆；
+# 分片仍按批一次查询，不是逐条 loop。
+_SEQ_QUERY_BATCH = 500
+
+
+def latest_task_status_map(cursor, seqs) -> dict:
+    """按 event_seq 批量取最近一条 agent_tasks 的状态读时投影。
+
+    返回 ``{seq: {"status", "created_at", "started_at", "completed_at"}}``。没有任务行的 seq
+    不出现在结果里，调用方据此输出 ``task_status=null``——空串会被误当成无任务。
+    """
+    seq_list = list(dict.fromkeys(int(s) for s in seqs if s is not None))
+    out: dict = {}
+    for start in range(0, len(seq_list), _SEQ_QUERY_BATCH):
+        batch = seq_list[start:start + _SEQ_QUERY_BATCH]
+        placeholders = ",".join("?" * len(batch))
+        cursor.execute(
+            "SELECT event_seq, status, created_at, started_at, completed_at "
+            f"FROM agent_tasks WHERE event_seq IN ({placeholders}) "
+            "ORDER BY created_at DESC",
+            tuple(batch))
+        for row in cursor.fetchall() or []:
+            _seq = row[0]
+            if _seq in out:
+                continue
+            out[_seq] = {
+                "status": row[1] or "",
+                "created_at": row[2] or "",
+                "started_at": row[3] or "",
+                "completed_at": row[4] or "",
+            }
+    return out
+
+
+def _event_status_updated_at(status, created_at, started_at, completed_at) -> str:
+    if status in _TERMINAL_EVENT_STATUSES:
+        return completed_at or started_at or created_at or ""
+    if status == "running":
+        return started_at or created_at or completed_at or ""
+    return created_at or started_at or completed_at or ""
+
+
+def _task_status_updated_at(status, created_at, started_at, completed_at) -> str:
+    if status in _TERMINAL_TASK_STATUSES:
+        return completed_at or started_at or created_at or ""
+    if status in _ACTIVE_TASK_STATUSES:
+        return started_at or created_at or completed_at or ""
+    return created_at or started_at or completed_at or ""
+
+
+def compose_status_fields(event_status, task, *,
+                          event_created_at="", event_started_at="",
+                          event_completed_at="") -> dict:
+    """组装单条事件的 status 投影，供两个出口共用。
+
+    ``task`` 为 `latest_task_status_map` 的任务行（None = 无任务行）。返回
+    ``status/task_status/status_source/status_updated_at/status_conflict``：
+
+    - events 行有 status 时一律采用它；任务行不同只置 ``status_conflict=True``；
+    - events.status 为空才回退任务行（此时无冲突可言）；
+    - 无任何状态时 ``status_source`` 为空串，不伪造来源。
+    """
+    task = task or {}
+    task_status = task.get("status") if task else None
+    conflict = bool(event_status and task_status and event_status != task_status)
+    if event_status:
+        status = event_status
+        source = EVENT_STATUS_SOURCE
+        updated = _event_status_updated_at(
+            event_status, event_created_at, event_started_at, event_completed_at)
+    elif task_status:
+        status = task_status
+        source = TASK_STATUS_SOURCE
+        updated = _task_status_updated_at(
+            task_status, task.get("created_at", ""),
+            task.get("started_at", ""), task.get("completed_at", ""))
+    else:
+        status = ""
+        source = ""
+        updated = ""
+    return {
+        "status": status,
+        "task_status": task_status,
+        "status_source": source,
+        "status_updated_at": normalize_event_time(updated),
+        "status_conflict": conflict,
+    }

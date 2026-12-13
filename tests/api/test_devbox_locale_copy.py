@@ -22,7 +22,7 @@ VUE = REPO / "src" / "api" / "frontend" / "app" / "src" / "views" / "RuntimesVie
 BACKEND = REPO / "src" / "domains" / "mgmt" / "routes" / "devbox.py"
 
 LLM_HINT_KEYS = ("llm_from", "llm_src_user", "llm_not_ready",
-                 "llm_missing_short", "go_config", "llm_route_hint")
+                 "go_config", "llm_route_hint")
 
 
 def _devbox_block(lang):
@@ -46,6 +46,17 @@ def test_llm_hint_keys_exist_both_locales():
         for key in LLM_HINT_KEYS:
             assert isinstance(block.get(key), str) and block[key], \
                 f"{lang} runtimes.json devbox.{key} 缺失或非字符串"
+
+
+def test_llm_missing_short_retired():
+    """devbox 卡只留一处未配置提示（llm_from 行）；llm_missing_short 文案
+    与词条一并退役，防折叠态/表单内两处警示回潮。"""
+    vue = VUE.read_text(encoding="utf-8")
+    assert "llm_missing_short" not in vue, \
+        "RuntimesView 又用了 devbox.llm_missing_short（裁定只留 llm_from 一处提示）"
+    for lang in ("zh", "en"):
+        assert "llm_missing_short" not in _devbox_block(lang), \
+            f"{lang} runtimes.json devbox.llm_missing_short 词条应随 UI 退役删除"
 
 
 def test_console_label_lockstep_with_backend_13002_message():

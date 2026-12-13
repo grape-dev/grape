@@ -5,8 +5,8 @@
 
 1. **补授权**：任务所属场景配置了关联仓库（`devops_pipeline_scene.linked_repos` /
    `advanced_options.linked_repos`）时，该任务的会话 token 自动获得在这些关联仓
-   「建单 / 评论 / 读」的权限，agent 直接 `grape git-repo issues create` 即可，
-   不需要另外发放用户级 API Key。
+   「建单 / 评论 / 读」以及「更新本任务 PR 的 title/body」的权限，agent 直接
+   `grape git-repo issues create` / `pulls update` 即可，不需要另外发放用户级 API Key。
 2. **收口**：会话 token 对**非**会话仓、**非**关联仓的 git-repo 调用一律拒绝。
    改造前 `_repo_token` 对 worker 会话 token 完全没有仓库比对（只派生 provider），
    任何一张 tk_ 都能打任意托管仓。
@@ -88,6 +88,9 @@ CAP_ISSUES_COMMENT_EDIT = "issues:comment:edit"
 CAP_LABELS_WRITE = "labels:write"
 CAP_MILESTONES_WRITE = "milestones:write"
 CAP_PULLS_WRITE = "pulls:write"
+# PR 元数据受限更新（仅 title/body，且端点再校验是本任务 PR）。与整体放行 pulls:write
+# （建 PR / 合并等）分开登记，放权面按字段级收敛而不是按通道放开。
+CAP_PULLS_UPDATE = "pulls:update"
 CAP_PULLS_COMMENT = "pulls:comment"
 CAP_PULLS_UNLINK = "pulls:unlink"
 CAP_ARTIFACTS_CLEAN = "artifacts:clean"
@@ -95,9 +98,25 @@ CAP_ARTIFACTS_CLEAN = "artifacts:clean"
 # 只做 deny 用，不属于 LINKED_ALLOWED_CAPABILITIES。
 CAP_REPO_PUSH = "git:push"
 
-# 「只开建单+评论+读」：关联仓上唯一被放行的能力集合。
+# 关联仓的放行面：建单、评论、读，以及更新本任务 PR 的 title/body。
 # 其余能力（改单、开/合 PR、label/milestone 写、clean artifacts）在关联仓一律 403。
-LINKED_ALLOWED_CAPABILITIES = frozenset({CAP_READ, CAP_ISSUES_CREATE, CAP_ISSUES_COMMENT})
+LINKED_ALLOWED_CAPABILITIES = frozenset({
+    CAP_READ, CAP_ISSUES_CREATE, CAP_ISSUES_COMMENT, CAP_PULLS_UPDATE})
+
+# 放行面在 403 文案里的说法。文案从 _LINKED_ALLOWED_LABELS 派生，避免放行面与报错
+# 各写一份而漂移。
+_LINKED_ALLOWED_LABELS: tuple[tuple[str, str], ...] = (
+    (CAP_READ, "读取"),
+    (CAP_ISSUES_CREATE, "建单"),
+    (CAP_ISSUES_COMMENT, "评论"),
+    (CAP_PULLS_UPDATE, "更新本任务 PR 的 title/body"),
+)
+
+
+def _linked_allowed_summary() -> str:
+    """403 文案里「关联仓允许什么」的一句话，与 LINKED_ALLOWED_CAPABILITIES 同源。"""
+    return "、".join(label for cap, label in _LINKED_ALLOWED_LABELS
+                     if cap in LINKED_ALLOWED_CAPABILITIES)
 
 ERROR_CODE = "REPO_OUT_OF_SESSION_SCOPE"
 REASON_REPO_OUT_OF_SCOPE = "repo_not_in_session_scope"
@@ -355,7 +374,8 @@ def _deny_detail(user: dict, target: str, capability: str, scope: dict, reason: 
     session_repo = scope.get("session_repo") or ""
     allowed = [session_repo] + list(scope.get("linked") or []) if session_repo else list(scope.get("linked") or [])
     if reason == REASON_CAPABILITY_NOT_ALLOWED:
-        message = (f"关联仓库 {target} 只允许建单/评论/读取（当前操作能力 {capability} 不在授权内）；"
+        message = (f"关联仓库 {target} 只允许{_linked_allowed_summary()}"
+                   f"（当前操作能力 {capability} 不在授权内）；"
                    f"关联仓来自当前任务场景 {scope.get('scene_id') or '-'} 的 linked_repos 配置")
     else:
         message = (f"会话 token 仅限其任务仓库 {session_repo} 及该任务场景的关联仓库"
@@ -419,7 +439,7 @@ def check_session_repo_scope(user: dict, target_repo_key: str) -> None:
 
 
 def check_session_capability(user: dict, target_repo_key: str, capability: str) -> None:
-    """细判：关联仓上只放行 LINKED_ALLOWED_CAPABILITIES（建单/评论/读）。
+    """细判：关联仓上只放行 LINKED_ALLOWED_CAPABILITIES（建单/评论/读、本任务 PR 的 title/body）。
 
     供写端点显式调用；会话仓不受影响（保持既有全能力）。
     """

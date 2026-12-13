@@ -8,10 +8,17 @@
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 | Path | `{owner}` `{repo}` |
-| Query | `page`、`limit`、`event_type`、`issue_id`、`status`（可选中） |
+| Query | `page`、`limit`、`event_type`、`issue_id`、`status`、`engine_type`、`runtime_id`（均可选；组合为 AND） |
 | 出参 | `{items: Event[], total}` |
 
 Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / title / status / created_at / started_at / completed_at / duration / summary / result / actor / runtime / skill`
+
+Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
+- `runtime_id`：该事件最新一次带 `runtime_id>0` 且与事件同仓库/同角色（Issue #6573）的任务（`agent_tasks.runtime_id`）对应的真实引擎实例 id。
+- `engine_type`：上述实例 `agent_runtimes.name` 归一到 descriptor canonical（如 `atomcode` / `codearts` / `codearts-acp`）；云引擎四段 `engine:template:provider:provider_id` 取**首段**归一（如 `hermes:hermes-git-acp:s2:4` → `hermes`）。
+- 历史事件（补齐前产生）或未派发事件：`runtime_id` 为 `null`、`engine_type` 为空串，不报错。
+
+**`engine_type` / `runtime_id` 过滤（Issue #6537）**：`engine_type` 接受 descriptor canonical 或展示别名（如 `aishell` → `hwcloud`），按该引擎 canonical+aliases 匹配 `agent_runtimes.name`：一段名等值命中，云四段名按首段（`name:%`）命中，`codearts` 不会吞 `codearts-acp`；未注册值按**字面量**匹配（`%`/`_` 不作通配符，SQL 侧 `ESCAPE '|'`）；`runtime_id` 按真实实例 id 精确匹配；二者与既有过滤条件 AND 组合，无引擎记录的事件被排除。
 
 ---
 

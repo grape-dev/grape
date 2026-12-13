@@ -79,6 +79,11 @@ from src.domains.mgmt.schema_ddl import (
     _INSTALL_RECORDS_IDX_DDL,
     _INSTALL_RECORDS_STATUS_IDX_DDL,
 )
+# Issue #6577：场景市场改版新表 DDL（单一来源，迁移与 new-install 共用）
+from src.domains.mgmt.scene_market_detail_schema import (
+    _SCENE_PRACTICE_DDL,
+    _SCENE_WISH_DDL,
+)
 from src.domains.runtime.schema_ddl import (
     _EVENTS_TABLE_DDL,
     _EVENT_SKIPPED_DDL,
@@ -464,6 +469,9 @@ CREATE TABLE IF NOT EXISTS bot_seen_messages (
     ("grape_t_category_dict", _CATEGORY_DICT_DDL),
     ("scene_market", _SCENE_MARKET_DDL),
     ("scene_likes", _SCENE_LIKES_DDL),
+    # Issue #6577：场景实践 / 市场留言（新装库首跑；存量库由 202612100003 建表）
+    ("grape_t_scene_practice", _SCENE_PRACTICE_DDL),
+    ("grape_t_scene_wish", _SCENE_WISH_DDL),
     ("scene_skill_ref", _SCENE_SKILL_REF_DDL),
     # 引擎绑定真实性同步：场景引擎解绑审计表
     ("scene_engine_detach_log", _SCENE_ENGINE_DETACH_LOG_DDL),
@@ -11845,6 +11853,64 @@ register_migration(
 
 
 
+def _fn_org_dispatch_attempt_evidence() -> None:
+    """组织下派收口：attempt/证据/join policy 字段（org-only 表）。"""
+    cols = (
+        ("join_policy", "TEXT NOT NULL DEFAULT 'qa_all_success'"),
+        ("attempt_no", "INTEGER NOT NULL DEFAULT 1"),
+        ("attempt_started_seq", "INTEGER NOT NULL DEFAULT 0"),
+        ("outcome", "TEXT DEFAULT ''"),
+        ("failure_class", "TEXT DEFAULT ''"),
+        ("evidence_json", "TEXT DEFAULT ''"),
+        ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_progress_at", "TEXT DEFAULT NULL"),
+    )
+    with db_lock:
+        c = db.cursor()
+        for _tbl, _col, _typ in (
+            [("grape_t_org_dispatch", "join_policy", "TEXT NOT NULL DEFAULT 'qa_all_success'")]
+            + [("grape_t_org_dispatch_target", col, typ) for col, typ in cols if col != "join_policy"]
+        ):
+            _ensure_column(c, _tbl, _col, _typ, allow_copy=True, strict=True)
+        # 历史失败行补齐 failure_class，使新 sweeper 能重新评估旧 A2A/超时目标
+        c.execute("UPDATE grape_t_org_dispatch_target SET failure_class='transient' "
+                  "WHERE COALESCE(failure_class,'')='' AND status='failed' "
+                  "AND error LIKE 'A2A_DISPATCH_FAILED%'")
+        c.execute("UPDATE grape_t_org_dispatch_target SET failure_class='timeout' "
+                  "WHERE COALESCE(failure_class,'')='' AND status='failed' "
+                  "AND error LIKE 'timeout:%'")
+        db.commit()
+
+
+def _post_org_dispatch_attempt_evidence() -> None:
+    if _owned_skip("grape_t_org_dispatch", "check attempt evidence"):
+        return
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute(
+                "SELECT join_policy FROM grape_t_org_dispatch LIMIT 1").fetchone()
+            c.execute(
+                "SELECT attempt_no, attempt_started_seq, outcome, failure_class, "
+                "evidence_json, retry_count, last_progress_at "
+                "FROM grape_t_org_dispatch_target LIMIT 1").fetchone()
+        except Exception as exc:
+            raise RuntimeError(
+                f"org dispatch attempt/evidence schema missing after migration: {exc}"
+            ) from exc
+
+
+register_migration(
+    # 取号：基线已占用 202612090001..003（nickname_override / attachments_json /
+    # sandbox-lifecycle-events），顺延取 004，避免同号被判「已执行」而跳过。
+    version="202612090004",
+    name="org-dispatch-attempt-evidence-join",
+    kind="safe",
+    fn=_fn_org_dispatch_attempt_evidence,
+    post_check=_post_org_dispatch_attempt_evidence,
+)
+
+
 def _fn_add_managed_repo_analysis_branch() -> None:
     """组织关联仓库的仓库地图分析分支（默认 main → dev，需用户显式选择）。"""
     if _owned_skip("managed_repos", "add analysis_branch"):
@@ -13091,6 +13157,23 @@ register_migration(
     fn=_fn_scene_skill_pending_repair,
     domains=("mgmt",),
     post_check=_post_scene_skill_pending_repair,
+)
+
+# ===== Issue #6577：场景市场改版（202612100003）=====
+# 存量库补 scene_market.intro_override / dislike_count、scene_likes.value，
+# 建 grape_t_scene_practice / grape_t_scene_wish。新装库 DDL 已直接带列/表，
+# 本条幂等兜底存量库；post_check 列/表在位才盖章。
+from src.domains.mgmt.migrations.scene_market_detail_v2 import (
+    migrate_scene_market_detail as _fn_scene_market_detail_v2,
+    verify_scene_market_detail as _post_scene_market_detail_v2,
+)
+register_migration(
+    version="202612100003",
+    name="scene-market-intro-practice-reactions",
+    kind="safe",
+    fn=_fn_scene_market_detail_v2,
+    domains=("mgmt",),
+    post_check=_post_scene_market_detail_v2,
 )
 
 # ===== Issue #4040：agent_tasks.skill_allow_user 补列 =====
@@ -14660,6 +14743,21 @@ register_migration(
     post_check=_post_agent_tasks_sandbox_server_url,
 )
 
+# ===== [任务 event_seq 域混用审计 2026-12-11] agent_tasks 两列 =====
+# Issue #6617：沙箱路径写入非 live 序号时置 event_seq=0，原值与拒绝原因另存留痕。
+from src.domains.runtime.migrations.agent_tasks_event_seq_domain import (  # noqa: E402
+    add_agent_tasks_event_seq_domain as _fn_agent_tasks_event_seq_domain,
+    verify_agent_tasks_event_seq_domain as _post_agent_tasks_event_seq_domain,
+)
+register_migration(
+    version="202612110001",
+    name="agent-tasks-event-seq-domain",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_event_seq_domain,
+    post_check=_post_agent_tasks_event_seq_domain,
+)
+
 # ===== [安装机自报地址 2026-12-07] grape_t_install_hosts.last_server_url =====
 # 机器 claim 时自报其 bootstrap 用的 controller origin（白名单校验后落列），派单时
 # 优先使用它——内网机与外网机各自拿到可达地址。版本号 rebase 到 dev 后改号 202612070006
@@ -14887,3 +14985,37 @@ register_migration(
     domains=("runtime",),
     fn=_fn_issue_external_sync_table,
     post_check=_post_issue_external_sync_table,)
+
+# ===== Issue #6573：agent_tasks.event_seq_unmapped 借号拦截标记（202612100002）=====
+# 派发/回收写入 agent_tasks.event_seq 前校验该 seq 的 task 归属：若已被其它逻辑任务
+# （repo_key/issue_id/agent_type 之一不符）占用，不落库借号，清空 event_seq 并置本列，
+# 使错位可被显式检索，而不是把一台引擎的失败归因到另一台引擎。新装库由
+# runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条登记式迁移补列。
+# 取号：202612100001 已被 credential-multi-repo-bindings 占用，顺延取 202612100002。
+from src.domains.runtime.migrations.agent_tasks_event_seq_unmapped import (  # noqa: E402
+    add_agent_tasks_event_seq_unmapped as _fn_agent_tasks_event_seq_unmapped,
+    verify_agent_tasks_event_seq_unmapped as _post_agent_tasks_event_seq_unmapped,
+)
+register_migration(
+    version="202612100002",
+    name="agent-tasks-event-seq-unmapped",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_event_seq_unmapped,
+    post_check=_post_agent_tasks_event_seq_unmapped,)
+# ===== Issue #6662：渠道健康表归属人与可用性列（202612110002）=====
+# 新增 owner_id / last_ok_at：告警按 installation_id 跨实例认领并带归属人，
+# 可用性由 last_ok_at 派生（暂停态过期 stale 不再被当作可用）。
+# 新装库由 runtime/schema_ddl._CHANNEL_HEALTH_DDL 直接带列；存量库靠本条登记式迁移补列。
+# 取号：紧接本树既有最大号 202612100001，且 > 已发布基线 max 202612060001。
+from src.domains.runtime.migrations.channel_health_owner_last_ok import (  # noqa: E402
+    add_owner_last_ok_columns as _fn_channel_health_owner_last_ok,
+    verify_owner_last_ok_columns as _post_channel_health_owner_last_ok,
+)
+register_migration(
+    version="202612110002",
+    name="issue6662-channel-health-owner-last-ok-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_channel_health_owner_last_ok,
+    post_check=_post_channel_health_owner_last_ok,)

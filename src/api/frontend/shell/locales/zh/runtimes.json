@@ -383,7 +383,6 @@
     "llm_src_user": "用户设置（个人级沙箱）",
     "llm_not_ready": " —— ⚠ 未配置，任务将无法执行",
     "go_config": "前往配置",
-    "llm_missing_short": "尚未配置模型凭据，沙箱内引擎将无法执行任务",
     "auto_install_btn": "一键安装",
     "manual_install_hint": "安装机池暂不可用，仍可生成凭据后手动安装",
     "install_queued": "已排队：安装机 {host} 已领任务，正在安装…",

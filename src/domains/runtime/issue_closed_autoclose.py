@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 
 from src.kernel.config import log
@@ -380,3 +381,203 @@ def handle_issue_closed_event(repo_key: str, issue_number, evt=None) -> dict:
     # 并发下已被别的路径收口 → 同样短路既有 close_issue_tasks。
     return {"enabled": True, "applied": False,
             "skip_existing_close": True, "reason": "no_change"}
+
+
+# ===================== 交付判定（已合入基线祖先）=====================
+# 「已交付」判定：命中该 Issue 的 merged PR，且其 merge commit 已是目标基线的祖先。
+# 查询按 Issue 单次拉取全状态 PR（有界），供 patrol 与 watchdog 复用。
+
+DELIVERY_STATUS_DELIVERED = "delivered"
+DELIVERY_STATUS_PENDING_LANDING = "pending_landing"
+DELIVERY_STATUS_NOT_DELIVERED = "not_delivered"
+DELIVERY_STATUS_UNKNOWN = "unknown"
+
+_MERGE_COMMIT_KEYS = ("merge_commit_sha", "merge_commit", "merge_sha", "merged_sha")
+
+
+def resolve_delivery_baseline_branch(repo_key: str, issue_number,
+                                     explicit: str = "", payload=None) -> str:
+    """交付基线分支：显式值 / payload 字段优先，回退场景工作分支，再回退环境变量。
+
+    ``payload`` 为 dict 时识别 ``baseline_branch`` / ``work_branch`` /
+    ``base_branch``；场景/环境读取失败按空串回退，不阻断调用方的交付判定。
+    """
+    baseline = str(explicit or "").strip()
+    if not baseline and isinstance(payload, dict):
+        for key in ("baseline_branch", "work_branch", "base_branch"):
+            baseline = str(payload.get(key) or "").strip()
+            if baseline:
+                break
+    if baseline:
+        return baseline
+    try:
+        from src.api.session_store import get_scene_work_branch
+        raw = get_scene_work_branch(repo_key, issue_id=str(issue_number))
+        if raw:
+            return raw
+    except Exception as e:  # noqa: BLE001 - 读取失败回退环境变量
+        log.debug(f"issue-closed-autoclose: resolve baseline branch failed "
+                  f"repo={repo_key} issue=#{issue_number}: {e}")
+    return str(os.environ.get("GRAPE_WORK_BRANCH") or "").strip()
+
+
+def _pr_state(pr) -> str:
+    """PR 状态归一：merged / closed / open / 其它（兼容各平台字段形态）。"""
+    if not isinstance(pr, dict):
+        return ""
+    raw = str(pr.get("state") or "").strip().lower()
+    if pr.get("merged") or pr.get("merged_at") or raw in ("merged", "merge"):
+        return "merged"
+    if raw in ("closed", "close"):
+        return "closed"
+    if raw in ("open", "opened"):
+        return "open"
+    return raw
+
+
+def _pr_merge_commit(pr) -> str:
+    """取 PR 的 merge commit sha；缺失时依次回退 diff_refs.head_sha、head.sha。"""
+    if not isinstance(pr, dict):
+        return ""
+    for key in _MERGE_COMMIT_KEYS:
+        raw = pr.get(key)
+        if isinstance(raw, dict):
+            raw = raw.get("sha") or raw.get("id") or ""
+        sha = str(raw or "").strip()
+        if sha:
+            return sha
+    diff_refs = pr.get("diff_refs")
+    if isinstance(diff_refs, dict):
+        sha = str(diff_refs.get("head_sha") or "").strip()
+        if sha:
+            return sha
+    head = pr.get("head")
+    if isinstance(head, dict):
+        sha = str(head.get("sha") or "").strip()
+        if sha:
+            return sha
+    return ""
+
+
+def _pr_title(pr) -> str:
+    if not isinstance(pr, dict):
+        return ""
+    return str(pr.get("title") or pr.get("name") or "")
+
+
+def _is_merge_commit_ancestor_of_baseline(merge_sha: str, baseline_branch: str,
+                                          repo_key: str = "",
+                                          repo_dir: str = "") -> bool | None:
+    """merge commit 是否为基线祖先（``git merge-base --is-ancestor``）。
+
+    True/False/None 三态：None = 无法判定（无基线/非 git 仓库/对象缺失），
+    调用方按「待落地」保守处理，不误判为已交付也不误判未交付。
+    """
+    merge_sha = str(merge_sha or "").strip()
+    baseline = str(baseline_branch or "").strip()
+    if not merge_sha or not baseline:
+        return None
+    if not repo_dir:
+        from src.kernel.repo_key import workspace_repo_dir
+        repo_dir = workspace_repo_dir(repo_key)
+    if not repo_dir:
+        return None
+    try:
+        from src.domains.runtime.engine.branch_guard import _ancestor_relation
+    except Exception as e:  # noqa: BLE001 - 依赖不可用按无法判定
+        log.warning(f"issue-closed-autoclose: ancestor helper unavailable: {e}")
+        return None
+    candidates = [baseline]
+    if not baseline.startswith("refs/"):
+        candidates.append(f"origin/{baseline}")
+        candidates.append(f"refs/remotes/origin/{baseline}")
+    for ref in candidates:
+        try:
+            res = _ancestor_relation(merge_sha, ref, repo_dir)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"issue-closed-autoclose: merge-base check failed "
+                        f"{merge_sha[:12]}..{ref}: {e}")
+            continue
+        if res is True:
+            return True
+        if res is False and ref == candidates[-1]:
+            return False
+    return None
+
+
+def classify_issue_delivery(repo_key: str, issue_number, baseline_branch: str = "",
+                            repo_dir: str = "", prs: list | None = None) -> dict:
+    """判定 Issue 关联 PR 的交付状态。
+
+    返回 ``{"status": ..., "reason": ..., "prs": [...]}``：
+
+    - ``delivered``：命中 merged PR 且 merge commit 在基线祖先链；
+    - ``pending_landing``：命中 merged PR 但未落地基线（含祖先无法判定）；
+    - ``not_delivered``：仅 open / closed 未合入（照常补）；
+    - ``unknown``：查询失败 / 无客户端 / 编号非法（保守不据此判未交付）。
+
+    匹配口径：分支名 ``<前缀>/issue-{N}`` 为强信号，标题引用 ``issue-{N}`` 为弱
+    信号；一次 ``list_prs(state="all")`` 拉全，避免逐状态枚举造成 N+1。
+    """
+    _num = str(native_issue_number(issue_number) or "").strip()
+    if not _num:
+        return {"status": DELIVERY_STATUS_UNKNOWN, "reason": "invalid_issue", "prs": []}
+    if not repo_dir:
+        from src.kernel.repo_key import workspace_repo_dir
+        repo_dir = workspace_repo_dir(repo_key)
+    if prs is None:
+        try:
+            from src.domains.runtime.issues_center import _pr_vcs_client
+            client = _pr_vcs_client(repo_key)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"issue-closed-autoclose: delivery client failed "
+                        f"{repo_key}/#{_num}: {e}")
+            return {"status": DELIVERY_STATUS_UNKNOWN, "reason": "client_error", "prs": []}
+        if client is None:
+            return {"status": DELIVERY_STATUS_UNKNOWN, "reason": "no_client", "prs": []}
+        try:
+            prs = client.list_prs(state="all")
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"issue-closed-autoclose: delivery pr query failed "
+                        f"{repo_key}/#{_num}: {e}")
+            return {"status": DELIVERY_STATUS_UNKNOWN, "reason": "query_error", "prs": []}
+        if isinstance(prs, dict) and prs.get("error"):
+            return {"status": DELIVERY_STATUS_UNKNOWN, "reason": "query_error", "prs": []}
+    if isinstance(prs, dict) and prs.get("error"):
+        return {"status": DELIVERY_STATUS_UNKNOWN, "reason": "query_error", "prs": []}
+
+    matched = []
+    for pr in prs or []:
+        if not isinstance(pr, dict):
+            continue
+        if (_branch_matches_issue(_pr_source_branch(pr), _num)
+                or _text_mentions_issue_ref(_pr_title(pr), _num)):
+            matched.append(pr)
+    if not matched:
+        return {"status": DELIVERY_STATUS_NOT_DELIVERED, "reason": "no_pr", "prs": []}
+
+    merged = [p for p in matched if _pr_state(p) == "merged"]
+    if not merged:
+        return {"status": DELIVERY_STATUS_NOT_DELIVERED, "reason": "no_merged_pr",
+                "prs": matched}
+
+    landed = False
+    pending = False
+    unverifiable = False
+    for pr in merged:
+        anc = _is_merge_commit_ancestor_of_baseline(
+            _pr_merge_commit(pr), baseline_branch, repo_key, repo_dir)
+        if anc is True:
+            landed = True
+        elif anc is False:
+            pending = True
+        else:
+            unverifiable = True
+    if landed:
+        return {"status": DELIVERY_STATUS_DELIVERED, "reason": "merged_in_baseline",
+                "prs": merged}
+    if pending or unverifiable:
+        return {"status": DELIVERY_STATUS_PENDING_LANDING,
+                "reason": "merged_not_in_baseline", "prs": merged}
+    return {"status": DELIVERY_STATUS_NOT_DELIVERED, "reason": "no_merged_pr",
+            "prs": matched}

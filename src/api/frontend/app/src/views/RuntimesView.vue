@@ -1475,17 +1475,6 @@
               <div class="rtv-sb-opt-body">
                 <div class="rtv-sb-opt-t">{{ t('devbox.card_title') }}</div>
                 <div class="rtv-sb-opt-d">{{ t('devbox.card_hint') }}</div>
-                <!-- [LLM 凭据缺失 12-04] 折叠态也提醒（无需展开即看到去配置入口） -->
-                <div
-                  v-if="dbxLlmReady === false"
-                  class="rtv-llm-hint rtv-llm-hint--warn"
-                  style="margin-top: 4px"
-                  :title="t('devbox.llm_route_hint')"
-                >⚠ {{ t('devbox.llm_missing_short') }}<a
-                    href="#account/llm"
-                    style="color: var(--a); margin-left: 6px"
-                    :title="t('devbox.go_config')"
-                  >{{ t('devbox.go_config') }} ↗</a></div>
               </div>
               <svg class="rtv-sb-chev" :class="{ open: dbxExpanded }" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--t3)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
             </div>
@@ -1588,19 +1577,6 @@
                     />
                     <div class="rtv-cred-desc">{{ t('devbox.max_sandboxes_desc') }}</div>
                     <div class="rtv-cred-desc">{{ t('devbox.form_desc') }}</div>
-                    <!-- [LLM 凭据缺失 12-04] 创建前就提醒（沙箱引擎无模型凭据任务必失败），给出深链 -->
-                    <div v-if="dbxLlmReady === false" class="rtv-cred-warn" style="margin-top: 10px">
-                      <svg
-                        width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--rtv-warn)"
-                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
-                        style="flex-shrink: 0; margin-top: 1px"
-                      ><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" /><line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" /></svg>
-                      <span>{{ t('devbox.llm_missing_short') }}<a
-                        href="#account/llm"
-                        style="color: var(--a); margin-left: 6px"
-                        :title="t('devbox.go_config')"
-                      >{{ t('devbox.go_config') }} ↗</a></span>
-                    </div>
                     <div class="rtv-cred-btns" style="margin-top: 12px">
                       <!-- [二期 12-05] 池有健康安装机 → 主按钮即「一键安装」（凭据签发+自动排队装 worker）；
                            无机 → 维持原「生成」+ 手动装命令形态（spec §三-4）。 -->

@@ -861,6 +861,13 @@
               <button class="ap-btn" @click="openSceneRecommendModal()">
                 {{ t('scene_recommend_rules') }}
               </button>
+              <button
+                class="ap-btn"
+                :disabled="!(dashOwner && dashName)"
+                @click="auditAndRepairSceneSkillScope()"
+              >
+                {{ t('dv2.skill_scope_audit') }}
+              </button>
               <button class="ap-btn" @click="enterCreateMode()">＋ {{ t('add_scene') }}</button>
             </div>
           </div>
@@ -3106,6 +3113,62 @@ function engineHealthEntriesFor(node) {
 }
 // Issue #3508：原因码集合（后端 health_reason 结构化字段，不按中文文案反推）
 const REASON_CODES = ['low_score', 'consecutive_failures', 'heartbeat_lost']
+// Issue #6501：引擎侧接活原因码（后端 dispatch_block_reason，与认领链同尺子）。
+// 异常类用「拒派中」，容量/并发与执行器未就绪用「暂不可派」。
+const DISPATCH_BLOCK_ANOMALY = ['low_score', 'consecutive_failures', 'heartbeat_lost']
+const DISPATCH_BLOCK_UNAVAILABLE = ['health_unavailable', 'engine_missing']
+const DISPATCH_BLOCK_EXECUTOR = ['executor_unverified']
+const DISPATCH_BLOCK_CAPACITY = ['engine_saturated', 'provider_at_capacity']
+function dispatchBlockCategory(h) {
+  if (!h || h.dispatch_blocked !== true) return ''
+  const r = h.dispatch_block_reason || ''
+  if (DISPATCH_BLOCK_EXECUTOR.indexOf(r) >= 0) return 'executor'
+  if (DISPATCH_BLOCK_CAPACITY.indexOf(r) >= 0) return 'capacity'
+  if (DISPATCH_BLOCK_UNAVAILABLE.indexOf(r) >= 0) return 'unavailable'
+  if (DISPATCH_BLOCK_ANOMALY.indexOf(r) >= 0) return 'anomaly'
+  return 'anomaly'
+}
+function dispatchBlockLabel(h) {
+  const cat = dispatchBlockCategory(h)
+  if (cat === 'executor') return t('engine_blocked_executor')
+  if (cat === 'capacity') return t('engine_blocked_capacity')
+  if (cat === 'unavailable') return t('engine_blocked_unavailable')
+  return t('engine_blocked_anomaly')
+}
+function dispatchBlockDetailText(h) {
+  const d = (h && h.dispatch_block_detail) || {}
+  const r = (h && h.dispatch_block_reason) || ''
+  if (r === 'engine_saturated')
+    return t('engine_block_detail_concurrency', {
+      active: d.active != null ? d.active : '-',
+      max: d.max_concurrent != null ? d.max_concurrent : '-',
+    })
+  if (r === 'provider_at_capacity')
+    return t('engine_block_detail_capacity', {
+      active: d.active != null ? d.active : '-',
+      max: d.max_sandboxes != null ? d.max_sandboxes : '-',
+    })
+  if (r === 'heartbeat_lost') {
+    const hb = d.heartbeat || {}
+    return t('engine_block_detail_heartbeat', {
+      age: hb.age_seconds != null ? hb.age_seconds : '-',
+      timeout: hb.timeout_seconds != null ? hb.timeout_seconds : '-',
+    })
+  }
+  if (r === 'low_score')
+    return t('engine_block_detail_low_score', {
+      score: d.health_score != null ? d.health_score : '-',
+      threshold: d.threshold != null ? d.threshold : '-',
+    })
+  if (r === 'consecutive_failures')
+    return t('engine_block_detail_consecutive', {
+      count: d.consecutive_failures != null ? d.consecutive_failures : '-',
+      threshold: d.threshold != null ? d.threshold : '-',
+    })
+  if (r === 'executor_unverified')
+    return t('engine_block_detail_executor', { probe: d.probe_status || '-' })
+  return ''
+}
 function engineReasonText(h) {
   // Issue #5208：优先展示后端同口径门槛差距文案（含实际值/阈值/gap），
   // 回退到结构化 reason_code 的本地词条。
@@ -3115,13 +3178,19 @@ function engineReasonText(h) {
 }
 // Issue #3508：健康分类单一函数（徽章/弹窗共用，避免两处重复判定）
 function classifyEngineHealth(h) {
-  if (!h) return { unreachable: false, lowScore: false, cls: 'green' }
+  if (!h) return { unreachable: false, lowScore: false, blocked: false, cls: 'green' }
   const unreachable = h.reachability === 'unreachable'
+  const blocked = h.dispatch_blocked === true
   const lowScore =
     !unreachable &&
     h.reachability === 'reachable' &&
     (h.health_abnormal === true || REASON_CODES.indexOf(h.health_reason) >= 0)
-  return { unreachable, lowScore, cls: unreachable ? 'red' : lowScore ? 'yellow' : 'green' }
+  return {
+    unreachable,
+    lowScore,
+    blocked,
+    cls: unreachable ? 'red' : blocked || lowScore ? 'yellow' : 'green',
+  }
 }
 const engineHealthMap = computed(function () {
   const m = {}
@@ -3148,6 +3217,9 @@ function candidateEngineHealth(e) {
     health_abnormal: !!(mh && mh.health_abnormal),
     reachability: reachable ? 'reachable' : 'unreachable',
     reason: reason,
+    dispatch_blocked: !!(mh && mh.dispatch_blocked),
+    dispatch_block_reason: (mh && mh.dispatch_block_reason) || '',
+    dispatch_block_detail: (mh && mh.dispatch_block_detail) || {},
   }
 }
 function engineHealthChipHtml(node) {
@@ -3157,11 +3229,14 @@ function engineHealthChipHtml(node) {
     const c = classifyEngineHealth(e)
     const label = c.unreachable
       ? t('engine_unreachable')
-      : c.lowScore
-        ? t('engine_low_score') + (e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : '')
-        : t('engine_ok') + (e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : '')
+      : c.blocked
+        ? dispatchBlockLabel(e)
+        : c.lowScore
+          ? t('engine_low_score') + (e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : '')
+          : t('engine_ok') + (e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : '')
     const _rt = engineReasonText(e)
-    const tip = esc((e.name || '') + (_rt ? ': ' + _rt : ''))
+    const _bd = c.blocked ? dispatchBlockDetailText(e) : ''
+    const tip = esc((e.name || '') + (_rt ? ': ' + _rt : '') + (_bd ? ' · ' + _bd : ''))
     return `<span class="dbv-engbadge ${c.cls}" title="${tip}">${esc(e.name || '')} · ${esc(label)}</span>`
   })
   return `<div class="dbv-enghealth">${chips.join(' ')}</div>`
@@ -3171,8 +3246,16 @@ function engineModalHealthChip(e) {
   const h = engineHealthMap.value[e.id] || candidateEngineHealth(e)
   if (!h) return ''
   const c = classifyEngineHealth(h)
-  const label = c.unreachable ? t('engine_unreachable') : c.lowScore ? t('engine_low_score') : t('engine_ok')
-  return `<span class="dbv-engbadge ${c.cls}" title="${esc(engineReasonText(h))}">${esc(label)}${h.health_score != null ? ' ' + t('engine_score', { score: h.health_score }) : ''}</span>`
+  const label = c.unreachable
+    ? t('engine_unreachable')
+    : c.blocked
+      ? dispatchBlockLabel(h)
+      : c.lowScore
+        ? t('engine_low_score')
+        : t('engine_ok')
+  const _bd = c.blocked ? dispatchBlockDetailText(h) : ''
+  const _tip = (engineReasonText(h) || '') + (_bd ? ' · ' + _bd : '')
+  return `<span class="dbv-engbadge ${c.cls}" title="${esc(_tip)}">${esc(label)}${h.health_score != null ? ' ' + t('engine_score', { score: h.health_score }) : ''}</span>`
 }
 
 // ═══ 场景链（卡片上的技能链展示） ═══
@@ -3192,6 +3275,37 @@ function sceneUserSkillBadge(s) {
   })
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
+}
+// Issue #6499：存量场景技能 scope 体检 + 一键修复（个人技能复制为仓库技能）。
+function auditAndRepairSceneSkillScope() {
+  if (!dashOwner.value || !dashName.value) {
+    app().showToast(t('dv2.pick_repo_first'))
+    return
+  }
+  const repo = encodeURIComponent(dashOwner.value + '/' + dashName.value)
+  API()
+    .get('/scenes/skill-scope-audit?repo=' + repo)
+    .then(function (d) {
+      const count = (d && d.total_conflicts) || 0
+      if (!count) {
+        app().showToast(t('dv2.skill_scope_audit_ok'))
+        return null
+      }
+      if (!G.confirm(t('dv2.skill_scope_repair_confirm', { count: count }))) return null
+      return API()
+        .post('/scenes/skill-scope-repair?repo=' + repo + '&mode=copy', {})
+        .then(function (r) {
+          const fixed = (r && r.total_actions) || 0
+          app().showToast(t('dv2.skill_scope_repair_done', { count: fixed }))
+          G.window.location.reload()
+        })
+    })
+    .catch(function (e) {
+      app().showToast(
+        t('dv2.skill_scope_audit_failed') +
+          ((e && e.detail && e.detail.message) || (e && e.message) || '')
+      )
+    })
 }
 function chainTagLabel(n) {
   const tag = n.tag || n.id || ''

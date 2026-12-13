@@ -26,6 +26,11 @@ COMPATIBLE_SCOPES = ("repo", "official")
 DEFAULT_ERROR_POLICY = "deny"
 ERROR_POLICIES = ("deny", "allow")
 
+#: 派发侧 scope 不匹配的处置策略（Issue #6499）。
+#: ``deny`` 默认仍阻断派发；``warn`` 降级为一次性告警后放行；``allow`` 直接放行。
+SCOPE_MISMATCH_POLICIES = ("deny", "warn", "allow")
+DEFAULT_SCOPE_MISMATCH_POLICY = "deny"
+
 
 def _env_error_policy() -> str:
     """入口未显式传 on_error 时的默认策略（Issue #1758 复审：给运维留一个降级开关）。
@@ -36,6 +41,19 @@ def _env_error_policy() -> str:
     import os
     value = (os.environ.get("GRAPE_SCENE_SCOPE_ON_ERROR") or "").strip().lower()
     return value if value in ERROR_POLICIES else DEFAULT_ERROR_POLICY
+
+
+def scope_mismatch_policy() -> str:
+    """派发侧 scope 不匹配的处置策略（Issue #6499）。
+
+    ``GRAPE_SKILL_SCOPE_ON_MISMATCH=warn|allow`` 时由平台运维（进程级开关）显式
+    降级，未配置时保持 ``deny``（硬阻断），与保存侧的默认口径一致。该开关作用于
+    本进程内的全部仓库/场景，是平台侧授权而非单场景 owner 授权；A2A 显式引用
+    user 技能还须随单携带 owner id（见 a2a_skill_selection）。
+    """
+    import os
+    value = (os.environ.get("GRAPE_SKILL_SCOPE_ON_MISMATCH") or "").strip().lower()
+    return value if value in SCOPE_MISMATCH_POLICIES else DEFAULT_SCOPE_MISMATCH_POLICY
 
 
 def _node_skill_name(node: dict) -> str:
@@ -59,7 +77,7 @@ def _node_role(node: dict) -> str:
 
 def _result(node: dict, expected_scope: str, *, ok: bool, skill: str = "",
             skill_id: int = 0, actual_scope: str = "", reason: str = "",
-            source: str = "", owner_id: str = "",
+            source: str = "", owner_id: str = "", repo_key: str = "",
             rebind_candidates: list | None = None) -> dict:
     node = node if isinstance(node, dict) else {}
     _actual = actual_scope or ""
@@ -69,6 +87,8 @@ def _result(node: dict, expected_scope: str, *, ok: bool, skill: str = "",
         "skill": skill or "",
         "skill_id": int(skill_id or 0),
         "actual_scope": _actual,
+        # Issue #6499：反查仓库供一键修复提示拼出可执行的 convert 调用。
+        "repo_key": repo_key or "",
         # Issue #4041：detail/scope_check 统一投影，供前端渲染「个人技能·所有者」徽标。
         "skill_scope": _actual,
         "owner": _owner,
@@ -238,6 +258,17 @@ ROOT_CAUSE_UNRESOLVED = "skill_unresolved"
 ROOT_CAUSE_DENIED = "skill_scope_denied"
 
 
+def should_degrade_skill_scope_mismatch(result: dict | None) -> bool:
+    """派发侧 scope 不匹配是否降级放行（Issue #6499）。
+
+    仅当策略为 ``warn``/``allow`` 且根因确为 ``scope_mismatch`` 时返回 True；
+    环境类失败（db_error 等）不受该开关影响，仍按 fail-closed 阻断。
+    """
+    if scope_mismatch_policy() == "deny":
+        return False
+    return failure_root_cause(result) == ROOT_CAUSE_SCOPE_MISMATCH
+
+
 def failure_root_cause(result: dict | None) -> str:
     """把判官结论归一为 failed 留痕的根因标记（Issue #6249）。
 
@@ -266,11 +297,20 @@ def repair_paths(result: dict | None) -> list:
     expected = str(result.get("expected_scope") or SCENE_SCOPE_REPO).strip()
     candidates = list(result.get("rebind_candidates") or [])
     source = str(result.get("source") or "")
+    skill_id = int(result.get("skill_id") or 0)
+    repo_key = str(result.get("repo_key") or "").strip()
     paths = []
     if source == "db_error":
         # 查询类失败：技能表本身查不到，给出改绑/上传建议会误导运维。
         return [f"检查数据库连接与技能 scope 查询是否可用后重试"
                 f"（node={node or '-'}，skill={skill or '-'}）"]
+    if actual == "user" and skill_id:
+        # Issue #6499：一键修复——把个人技能复制为同名仓库级技能（生成新 skill_id，
+        # 源个人技能保留），供保存侧拦截与存量体检复用同一修复动作。
+        _repo_hint = repo_key or "<当前仓库>"
+        paths.append(
+            f"一键修复：调用 POST /api/skills/by-id/{skill_id}/copy-to-repo"
+            f"（repo={_repo_hint}）将个人技能复制为仓库级技能后重试")
     if candidates:
         paths.append(f"将节点 {node or '-'} 的引用{format_rebind_hint(candidates)}")
     if skill:
@@ -358,7 +398,7 @@ def _mismatch(node: dict, expected_scope: str, skill: str, actual_scope: str,
     return _result(
         node, expected_scope, ok=False, skill=skill, skill_id=skill_id,
         actual_scope=actual_scope, reason=reason, source=source,
-        owner_id=owner_id, rebind_candidates=candidates)
+        owner_id=owner_id, repo_key=repo_key, rebind_candidates=candidates)
 
 
 def _scope_mismatch_reason(skill: str, actual_scope: str,

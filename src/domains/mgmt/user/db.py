@@ -2404,13 +2404,22 @@ def get_managed_repo_bot_username(repo_key: str) -> str:
         return ""
 
 
-def resolve_managed_repo_key(repo_owner: str, repo_name: str) -> str:
-    """owner/repo → 带前缀 repo_key（按 managed_repos 候选集探针解析真实前缀）。
+def resolve_managed_repo_key(repo_owner: str, repo_name: str,
+                             provider: str = "", repo_key: str = "") -> str:
+    """owner/repo → 带前缀 repo_key（同名仓跨平台时按调用方平台线索精确解析）。
 
     P9 抽取自 get_bot_token_by_repo 的探针段——单仓 bot-token 端点与
     token 读取链共用同一解析，避免两处前缀口径漂移。
+
+    ``provider`` / ``repo_key`` 由写端点显式给出时直取该平台键，不做候选集探针：
+    同名仓跨平台（如 github:acme/x 与 gitcode:acme/x）并存时，靠 LIMIT 1 会落到
+    另一平台行，把凭据/托管人写错仓。两者都不给时保持历史候选集探针语义。
     """
     from src.kernel.repo_key import to_repo_key, repo_key_candidates
+    if repo_key:
+        return repo_key
+    if provider:
+        return to_repo_key(f"{repo_owner}/{repo_name}", provider=provider)
     repo_key = to_repo_key(f"{repo_owner}/{repo_name}")
     # 实弹验证 2026-11-10：裸 to_repo_key 默认 gitcode: 前缀，gitee/github 仓查错行。
     # 候选集探针按 managed_repos 解析真实前缀（幂等）。
@@ -2974,6 +2983,176 @@ def get_host_user_id(repo_key: str) -> "str | int":
     except Exception as e:
         log.warning(f"get_host_user_id: query managed_repos failed: {e}")
     return 0
+
+def _credential_state_from_row(repo_key: str, webhook_id, host_user_id,
+                               has_secret_flag, bot_keys: set, webhook_keys: set) -> dict:
+    """凭据完整性判定（单一实现，批量/单条共用）。
+
+    webhook、验签密钥、推送凭据三者齐备才视为完整托管：
+      - 验签密钥：``managed_repos.webhook_secret`` 非空（SQL 侧只投影布尔，密文本体
+        不进内存）∨ rc ``webhook`` 行 ∨ 仓库级 bot 凭据——路径 A 以 bot token 作
+        webhook 口令，bot 凭据存在即验签密钥齐备；
+      - 推送凭据：rc ``bot`` 行 ∨ ``host_user_id``（路径 B 托管人；写入口
+        ``PUT /host-user`` 已在绑定时校验该账号凭据可用）。
+    缺推送凭据是「半截托管」的核心形态（webhook 已建但 clone/push 无凭据可用）。
+    """
+    has_webhook = int(webhook_id or 0) > 0
+    has_push = (repo_key in bot_keys) or (str(host_user_id or "") not in ("", "0"))
+    has_secret = bool(has_secret_flag) or (repo_key in webhook_keys) or (repo_key in bot_keys)
+    missing = []
+    if not has_webhook:
+        missing.append("webhook")
+    if not has_secret:
+        missing.append("webhook_secret")
+    if not has_push:
+        missing.append("push_credential")
+    return {
+        "repo_key": repo_key,
+        "webhook_id": int(webhook_id or 0),
+        "has_webhook": has_webhook,
+        "has_secret": has_secret,
+        "has_push": has_push,
+        "complete": not missing,
+        "missing": missing,
+    }
+
+
+def managed_repo_credential_states(repo_keys=None) -> dict:
+    """批量凭据完整性判定：``{repo_key: state}``（state 见 ``_credential_state_from_row``）。
+
+    列表接口一次读 rc 非空 ``bot``/``webhook`` key 集合，避免逐仓多查询。
+    ``repo_keys`` 为空时判定全部托管行；只返回查到的行。
+    """
+    from src.kernel.repo_key import to_repo_key
+    _keys = []
+    for _k in (repo_keys or []):
+        _rk = to_repo_key(_k) if _k else ""
+        if _rk:
+            _keys.append(_rk)
+    _keys = sorted(set(_keys))
+
+    bot_keys: set = set()
+    webhook_keys: set = set()
+    try:
+        from src.domains.insight import public as _insight_public
+        bot_keys = set(_insight_public.repo_keys_with_nonempty_credential("bot") or [])
+        webhook_keys = set(_insight_public.repo_keys_with_nonempty_credential("webhook") or [])
+    except Exception as e:  # noqa: BLE001 - rc 不可读时返回空，调用方回退为原 webhook 口径（勿误判全员缺凭据）
+        log.warning(f"managed_repo_credential_states: read rc keys failed, "
+                    f"falling back to legacy hosting state: {e}")
+        return {}
+
+    rows = []
+    try:
+        # 列表整表扫描走免锁读通道（Issue #6425 / QA A7）：持 db_lock 的全表 SELECT
+        # 会让心跳、claim 与请求一同排队。managed_repos 归 mgmt 域。
+        from src.kernel.bulk_read import reader
+        with reader("mgmt") as c:
+            # 验签密钥只取「有没有」，密文本体不出库（列表接口不为判定把全部密钥拉进内存）。
+            _sql = ("SELECT repo_key, webhook_id, host_user_id, "
+                    "CASE WHEN COALESCE(webhook_secret, '') <> '' THEN 1 ELSE 0 END "
+                    "FROM managed_repos")
+            if _keys:
+                _ph = ",".join("?" * len(_keys))
+                c.execute(_sql + f" WHERE repo_key IN ({_ph})", tuple(_keys))
+            else:
+                c.execute(_sql)
+            rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"managed_repo_credential_states: query managed_repos failed: {e}")
+        return {}
+
+    states = {}
+    for r in rows:
+        _rk = r[0]
+        if not _rk:
+            continue
+        states[_rk] = _credential_state_from_row(
+            _rk, r[1], r[2], r[3], bot_keys, webhook_keys)
+    return states
+
+
+def managed_repo_credential_state(repo_key: str) -> "dict | None":
+    """单仓凭据完整性判定；未托管返回 None。"""
+    from src.kernel.repo_key import to_repo_key
+    _rk = to_repo_key(repo_key) if repo_key else ""
+    if not _rk:
+        return None
+    return managed_repo_credential_states([_rk]).get(_rk)
+
+
+def credential_state_fields(state: dict) -> dict:
+    """托管完整性 → 出参字段（单一映射实现，列表/托管列表/设置页共用）。
+
+    ``/repos/member``、``/repos/managed``、``/settings/{provider}-repo`` 都必须用这一份，
+    否则同一仓库在三个接口上给出互相矛盾的「缺哪几项」。
+
+    「半截托管」= webhook 已建而凭据不全（webhook 存在是前提，见 Issue #6425 spec）；
+    此时才下发 ``credential_missing_fields`` —— 连 webhook 都没有的仓库不是「缺项」，
+    而是未托管，由 ``is_hosted=False`` 与托管入口承接，报缺项会误导补绑引导。
+    """
+    complete = bool((state or {}).get("complete"))
+    credential_missing = bool((state or {}).get("has_webhook")) and not complete
+    return {
+        "is_hosted": complete,
+        "credential_missing": credential_missing,
+        "credential_missing_fields": (list(state.get("missing") or [])
+                                      if credential_missing else []),
+    }
+
+
+def set_managed_repo_host_user(repo_key: str, host_user_id) -> bool:
+    """写入仓库托管人（路径 B）。``''``/``'0'`` 视为清除。返回是否命中托管行。"""
+    from src.kernel.repo_key import to_repo_key
+    _rk = to_repo_key(repo_key) if repo_key else ""
+    if not _rk:
+        return False
+    _hid = "" if str(host_user_id or "") in ("", "0") else str(host_user_id)
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            # Issue #6425 复审 N1：命中判定不得依赖 rowcount——MySQL 的 rowcount 是
+            # **实际改变行数**（pymysql 未开 CLIENT.FOUND_ROWS），对已登记同一托管人的
+            # 仓库重复提交会得到 0，从而被误判成「仓库不存在」并返回 404。
+            # 与 clear_managed_repo_webhook_secret 同法：写前先读存在性，写完返回该判定。
+            _hit = bool(c.execute(
+                "SELECT 1 FROM managed_repos WHERE repo_key=? LIMIT 1", (_rk,)
+            ).fetchone())
+            if _hit:
+                c.execute("UPDATE managed_repos SET host_user_id=? WHERE repo_key=?",
+                          (_hid, _rk))
+            _mg_db.commit()
+            return _hit
+    except Exception as e:
+        try:
+            _mg_db.rollback()
+        except Exception:
+            pass
+        log.warning(f"set_managed_repo_host_user failed repo={_rk}: {e}")
+        return False
+
+
+def reconcile_credential_host_status(repo_key: str) -> "dict | None":
+    """凭据写入后重算托管状态：完整则清除 ``credential_missing``，缺推送凭据则标记。
+
+    只接管 ``credential_missing`` 这一态：webhook 缺失/其它失败诊断保留原值，
+    避免把已有的更具体失败原因（webhook_missing / bot_missing / partial）冲掉。
+    """
+    state = managed_repo_credential_state(repo_key)
+    if not state:
+        return None
+    _rk = state["repo_key"]
+    if not state["has_webhook"]:
+        return state
+    if state["complete"]:
+        if get_host_status(_rk) == "credential_missing":
+            set_host_status(_rk, "")
+    elif not state["has_push"]:
+        set_host_status(
+            _rk, "credential_missing", "bind_credential",
+            "仓库托管缺推送凭据（仓库级 Token 或托管人），写仓任务不可用")
+    return state
+
 
 def clear_managed_repo_webhook_token(repo_key: str, provider: str = "") -> bool:
     """Issue #4787(A8)：清空平台 webhook 令牌列（保留 webhook_secret）。
@@ -4829,7 +5008,8 @@ def init_user_repo_favorites_table():
         _mg_db.commit()
     _ensure_favorites_user_id_text()
 
-def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None = None):
+def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None = None,
+                    declared_providers: set[str] | None = None):
     """批量写入用户仓库缓存（repos 元素含 full_name/owner/name/...，full_name 无前缀）
 
     is_join 从用户自己的主动托管记录（mark_user_repo_join 写入的 is_join=1 AND is_admin=1）继承，
@@ -4838,8 +5018,12 @@ def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None
     providers：本次**真正刷新成功**的平台集合。给定时只替换这些平台的行，其余平台的旧缓存
     原样保留——否则某平台拉取失败（401/网络）时，先删后写会把它的整段缓存抹掉
     （2026-11-14 实锤：gitee 7 行刷新后 gitcode 58 + github 16 行一起消失）。None = 全量覆盖。
+
+    declared_providers（Issue #6560）：用户有身份或有 PAT 的平台集合。给定时先删掉
+    「前缀不在该集合」的全部缓存行——从未绑定平台的残留行（历史 K4 兜底错位数据）
+    在本次同步落库时自愈清除。None = 不做该清理（直接调用方保持旧语义）。
     """
-    from src.kernel.repo_key import to_repo_key
+    from src.kernel.repo_key import to_repo_key, parse_repo_key
     with db_lock:
         c = _mg_db.cursor()
         c.execute("SELECT repo_key FROM user_repos WHERE user_id=? AND is_join=1 AND is_admin=1", (user_id,))
@@ -4855,6 +5039,17 @@ def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None
                 c.execute(
                     "DELETE FROM user_repos WHERE user_id=? AND substr(repo_key, 1, ?) = ?",
                     (user_id, len(_prefix), _prefix))
+        # declared_providers 为空集 = 「读不出来」或「确实一个都没声明」：
+        # 两种情况都不能当作「全部平台都已解绑」去清空缓存（成员列表读路径
+        # `_save_member_repos` 同一口径：空集直接跳过，避免一次身份域读失败
+        # 就把用户的整个仓库缓存抹掉）。
+        if declared_providers:
+            _declared = {str(p) for p in declared_providers}
+            c.execute("SELECT DISTINCT repo_key FROM user_repos WHERE user_id=?", (user_id,))
+            for (rk,) in c.fetchall():
+                if parse_repo_key(rk or "")[0] not in _declared:
+                    c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?",
+                              (user_id, rk))
         for r in repos:
             full_name = r.get("full_name", "") or r.get("repo_key", "")
             # 优先使用 repos 中已有的 repo_key（含 provider 前缀），否则用 full_name 生成
@@ -4884,6 +5079,31 @@ def get_user_repos(user_id: int, org_id: str = "") -> list[dict]:
              "created_at": r[7] or ""}
             for r in c.fetchall()
         ]
+
+def list_user_repo_rows() -> list[tuple[str, str]]:
+    """全量读取 ``(user_id, repo_key)``，供存量前缀错位清理脚本使用（Issue #6560）。"""
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT user_id, repo_key FROM user_repos")
+        return [(str(r[0]), str(r[1] or "")) for r in c.fetchall()]
+
+
+def delete_user_repo_keys(keys: list[tuple[str, str]]) -> int:
+    """按 ``(user_id, repo_key)`` 精确删除缓存行，返回实际删除数（Issue #6560）。
+
+    只认精确主键，不做 owner 判断——避免误删「仓 owner 不是本人」的协作者仓。
+    """
+    if not keys:
+        return 0
+    removed = 0
+    with db_lock:
+        c = _mg_db.cursor()
+        for uid, rk in keys:
+            c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?", (uid, rk))
+            removed += c.rowcount if c.rowcount and c.rowcount > 0 else 0
+        _mg_db.commit()
+    return removed
+
 
 def has_user_repo_row(user_id: "int | str", repo_key: str) -> bool:
     """该用户的仓库列表里是否有这条仓库（Issue #4962：关注写入的存在性判据）。
@@ -5991,7 +6211,8 @@ def get_scene_market_by_id(market_id: int) -> dict | None:
             "SELECT id, name, display_name, version, description, market_description, "
             "icon, obs_icon_key, category_id, is_featured, like_count, source, source_user_id, "
             "recommended_template, nodes_json, onboarding, is_active, created_at, updated_at, "
-            "scope, repo_key, preset_custom_fields, cat_l1_id, cat_l2_id, tags "
+            "scope, repo_key, preset_custom_fields, cat_l1_id, cat_l2_id, tags, "
+            "intro_override, dislike_count "
             "FROM scene_market WHERE id=?",
             (market_id,),
         )
@@ -6012,6 +6233,7 @@ def get_scene_market_by_id(market_id: int) -> dict | None:
         "preset_custom_fields": row[21] or "[]",
         "cat_l1_id": row[22] or 0, "cat_l2_id": row[23] or 0,
         "tags": parse_tags(row[24] if len(row) > 24 else "", limit=MAX_TAGS),
+        "intro_override": row[25] or "", "dislike_count": row[26] or 0,
     }
 
 def create_scene_market(name: str, display_name: str = "", description: str = "",
@@ -6312,33 +6534,27 @@ def hard_delete_uploaded_file(file_id: int) -> str:
         return row[0] or ""
 
 def is_scene_liked(user_id: int, scene_id: int) -> bool:
-    """检查用户是否已点赞某场景"""
+    """检查用户是否已点赞某场景（value=-1 的踩不算赞）"""
     with db_lock:
         c = _mg_db.cursor()
-        c.execute("SELECT 1 FROM scene_likes WHERE user_id=? AND scene_id=?", (user_id, scene_id))
+        c.execute(
+            "SELECT 1 FROM scene_likes WHERE user_id=? AND scene_id=? AND value=1",
+            (user_id, scene_id))
         return c.fetchone() is not None
 
 def toggle_scene_like(user_id: int, scene_id: int) -> tuple[bool, int]:
-    """场景点赞 toggle：已赞→取消，未赞→点赞。
-    返回 (liked, like_count)。在 db_lock 事务内原子执行。
+    """兼容旧点赞接口的 toggle：已赞→取消，否则投赞。
+
+    与 ``set_scene_reaction`` 共用同一套三态写入，踩票存在时改投赞会先撤销踩，
+    保证 one-vote/mutually-exclusive 语义与两计数一致。
+    返回 (liked, like_count)。
     """
-    with db_lock:
-        c = _mg_db.cursor()
-        c.execute("SELECT 1 FROM scene_likes WHERE user_id=? AND scene_id=?", (user_id, scene_id))
-        if c.fetchone():
-            c.execute("DELETE FROM scene_likes WHERE user_id=? AND scene_id=?", (user_id, scene_id))
-            c.execute("UPDATE scene_market SET like_count=like_count-1 WHERE id=?", (scene_id,))
-            _mg_db.commit()
-            c.execute("SELECT like_count FROM scene_market WHERE id=?", (scene_id,))
-            row = c.fetchone()
-            return (False, row[0] if row else 0)
-        else:
-            c.execute("INSERT INTO scene_likes (user_id, scene_id) VALUES (?, ?)", (user_id, scene_id))
-            c.execute("UPDATE scene_market SET like_count=like_count+1 WHERE id=?", (scene_id,))
-            _mg_db.commit()
-            c.execute("SELECT like_count FROM scene_market WHERE id=?", (scene_id,))
-            row = c.fetchone()
-            return (True, row[0] if row else 0)
+    uid = str(user_id or "")
+    if not uid:
+        return (False, get_scene_reaction(scene_id, 0)["up"])
+    # set_scene_reaction 对同一票再提交即撤销，正好是点赞 toggle 的语义。
+    result = set_scene_reaction(scene_id, uid, 1)
+    return (result["mine"] == 1, result["up"])
 
 def batch_scene_liked(user_id: int, scene_ids: list[int]) -> dict[int, bool]:
     """批量查询用户对多个场景的点赞状态，返回 {scene_id: bool}"""
@@ -6348,7 +6564,7 @@ def batch_scene_liked(user_id: int, scene_ids: list[int]) -> dict[int, bool]:
     with db_lock:
         c = _mg_db.cursor()
         c.execute(
-            f"SELECT scene_id FROM scene_likes WHERE user_id=? AND scene_id IN ({placeholders})",
+            f"SELECT scene_id FROM scene_likes WHERE user_id=? AND scene_id IN ({placeholders}) AND value=1",
             [user_id] + scene_ids,
         )
         liked_ids = {r[0] for r in c.fetchall()}
@@ -6482,25 +6698,27 @@ def batch_skill_scenes(skill_ids: list[int]) -> dict[int, list[dict]]:
     return result
 
 def get_scene_repo_count(market_scene_id: int) -> int:
-    """统计某场景的在用仓库数（devops_pipeline_scene WHERE market_scene_id=?）"""
+    """统计某场景的在用仓库数（Issue #6577：按 DISTINCT repo_key 口径）"""
     with db_lock:
         c = _mg_db.cursor()
         c.execute(
-            "SELECT COUNT(*) FROM devops_pipeline_scene WHERE market_scene_id=? AND is_active=1",
+            "SELECT COUNT(DISTINCT repo_key) FROM devops_pipeline_scene "
+            "WHERE market_scene_id=? AND is_active=1",
             (market_scene_id,),
         )
         row = c.fetchone()
     return row[0] if row else 0
 
 def batch_scene_repo_count(market_scene_ids: list[int]) -> dict[int, int]:
-    """批量统计多个场景的在用仓库数"""
+    """批量统计多个场景的在用仓库数（DISTINCT repo_key，Issue #6577）"""
     if not market_scene_ids:
         return {}
     with db_lock:
         c = _mg_db.cursor()
         placeholders = ",".join(["?"] * len(market_scene_ids))
         c.execute(
-            f"SELECT market_scene_id, COUNT(*) FROM devops_pipeline_scene "
+            f"SELECT market_scene_id, COUNT(DISTINCT repo_key) "
+            f"FROM devops_pipeline_scene "
             f"WHERE market_scene_id IN ({placeholders}) AND is_active=1 "
             f"GROUP BY market_scene_id",
             market_scene_ids,
@@ -6509,17 +6727,187 @@ def batch_scene_repo_count(market_scene_ids: list[int]) -> dict[int, int]:
     return {mid: rows.get(mid, 0) for mid in market_scene_ids}
 
 def get_scene_repos(market_scene_id: int) -> list[dict]:
-    """返回某场景的在用仓库列表 [{repo_key, full_name}]"""
+    """返回某场景的在用仓库列表 [{repo_key, full_name}]（按仓库去重，Issue #6577）"""
     from src.kernel.repo_key import from_repo_key
     with db_lock:
         c = _mg_db.cursor()
         c.execute(
-            "SELECT repo_key FROM devops_pipeline_scene "
+            "SELECT DISTINCT repo_key FROM devops_pipeline_scene "
             "WHERE market_scene_id=? AND is_active=1",
             (market_scene_id,),
         )
         rows = c.fetchall()
     return [{"repo_key": r[0], "full_name": from_repo_key(r[0])} for r in rows if r[0]]
+
+# ── 场景赞/踩（Issue #6577：一人一票、互相排斥、再次同票即撤销）──
+
+def get_scene_reaction(scene_id: int, user_id) -> dict:
+    """当前用户对场景的投票：{mine, up, down}（up/down 来自 scene_market 聚合计数）。"""
+    uid = str(user_id or "")
+    with db_lock:
+        c = _mg_db.cursor()
+        mine = 0
+        if uid:
+            c.execute(
+                "SELECT value FROM scene_likes WHERE user_id=? AND scene_id=?",
+                (uid, scene_id),
+            )
+            row = c.fetchone()
+            mine = int(row[0] or 0) if row else 0
+        c.execute(
+            "SELECT like_count, dislike_count FROM scene_market WHERE id=?",
+            (scene_id,),
+        )
+        counts = c.fetchone()
+    up = int(counts[0] or 0) if counts else 0
+    down = int(counts[1] or 0) if counts else 0
+    return {"mine": mine, "up": up, "down": down}
+
+
+def set_scene_reaction(scene_id: int, user_id, value: int) -> dict:
+    """写入赞/踩并返回 {mine, up, down}。
+
+    同一票再次提交视为撤销（value 与已存值相同 → mine=0）；计数只按差量更新。
+    """
+    uid = str(user_id or "")
+    if not uid:
+        raise ValueError("user_id required")
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "SELECT value FROM scene_likes WHERE user_id=? AND scene_id=?",
+            (uid, scene_id),
+        )
+        row = c.fetchone()
+        old = int(row[0] or 0) if row else 0
+        new = 0 if value == old else value
+        d_up = (1 if new == 1 else 0) - (1 if old == 1 else 0)
+        d_down = (1 if new == -1 else 0) - (1 if old == -1 else 0)
+        if new == 0:
+            c.execute(
+                "DELETE FROM scene_likes WHERE user_id=? AND scene_id=?",
+                (uid, scene_id),
+            )
+        elif old == 0:
+            c.execute(
+                "INSERT INTO scene_likes (user_id, scene_id, value) VALUES (?,?,?)",
+                (uid, scene_id, new),
+            )
+        else:
+            c.execute(
+                "UPDATE scene_likes SET value=? WHERE user_id=? AND scene_id=?",
+                (new, uid, scene_id),
+            )
+        if d_up or d_down:
+            c.execute(
+                "UPDATE scene_market SET like_count=like_count+?, "
+                "dislike_count=dislike_count+? WHERE id=?",
+                (d_up, d_down, scene_id),
+            )
+        _mg_db.commit()
+        c.execute(
+            "SELECT like_count, dislike_count FROM scene_market WHERE id=?",
+            (scene_id,),
+        )
+        counts = c.fetchone()
+    return {
+        "mine": new,
+        "up": int(counts[0] or 0) if counts else 0,
+        "down": int(counts[1] or 0) if counts else 0,
+    }
+
+
+# ── 场景实践 / 市场留言（Issue #6577）──
+
+def get_scene_practice_count(scene_id: int, user_id=0) -> int:
+    """场景实践数：已审核 + 本人待审（服务端过滤，非前端隐藏）。"""
+    uid = str(user_id or "")
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "SELECT COUNT(*) FROM grape_t_scene_practice "
+            "WHERE scene_id=? AND (status='approved' "
+            "OR (author_id=? AND status='pending'))",
+            (scene_id, uid),
+        )
+        row = c.fetchone()
+    return row[0] if row else 0
+
+
+def list_scene_practices(scene_id: int, user_id=0, page: int = 1,
+                         page_size: int = 10) -> tuple[list[dict], int]:
+    """场景实践列表（最新在前）；可见性 = approved 或本人 pending。"""
+    uid = str(user_id or "")
+    page = max(1, int(page or 1))
+    page_size = max(1, min(50, int(page_size or 10)))
+    where = ("scene_id=? AND (status='approved' "
+             "OR (author_id=? AND status='pending'))")
+    params = (scene_id, uid)
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            f"SELECT COUNT(*) FROM grape_t_scene_practice WHERE {where}", params)
+        total = c.fetchone()[0]
+        c.execute(
+            "SELECT id, title, description, how_text, result_text, author_name, "
+            "useful_count, status, created_at FROM grape_t_scene_practice "
+            f"WHERE {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            params + (page_size, (page - 1) * page_size),
+        )
+        rows = c.fetchall()
+    practices = [{
+        "id": r[0], "title": r[1] or "", "description": r[2] or "",
+        "how": r[3] or "", "result": r[4] or "", "author": r[5] or "",
+        "useful": r[6] or 0, "status": r[7] or "pending",
+        "created_at": str(r[8] or ""),
+    } for r in rows]
+    return practices, total
+
+
+def create_scene_practice(scene_id: int, author_id, author_name: str, title: str,
+                          description: str = "", how: str = "", result: str = "",
+                          repo_key: str = "") -> dict:
+    """写入一条待审核实践（status=pending），返回列表项形状。"""
+    from src.kernel.id_gen import uuid7_str
+
+    pid = uuid7_str()
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "INSERT INTO grape_t_scene_practice "
+            "(id, scene_id, repo_key, author_id, author_name, title, description, "
+            "how_text, result_text, status, useful_count, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?, 'pending', 0, ?, ?)",
+            (pid, scene_id, repo_key or "", str(author_id or ""), author_name or "",
+             title, description or "", how or "", result or "", now, now),
+        )
+        _mg_db.commit()
+    return {
+        "id": pid, "title": title, "description": description or "",
+        "how": how or "", "result": result or "", "author": author_name or "",
+        "useful": 0, "status": "pending", "created_at": now,
+    }
+
+
+def create_scene_wish(user_id, user_name: str, scene_name: str, problem: str,
+                      expected_flow: str = "", contact: str = "") -> dict:
+    """写入一条市场留言（status=submitted），返回 {id, created_at}。"""
+    from src.kernel.id_gen import uuid7_str
+
+    wid = uuid7_str()
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            "INSERT INTO grape_t_scene_wish "
+            "(id, user_id, user_name, scene_name, problem, expected_flow, contact, "
+            "status, created_at) VALUES (?,?,?,?,?,?,?, 'submitted', ?)",
+            (wid, str(user_id or ""), user_name or "", scene_name, problem,
+             expected_flow or "", contact or "", now),
+        )
+        _mg_db.commit()
+    return {"id": wid, "created_at": now}
 
 def get_featured_skills(limit: int = 5) -> list[dict]:
     """精选技能列表：is_featured=1 的 official 技能。

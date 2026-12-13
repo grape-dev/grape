@@ -25,6 +25,25 @@ def _norm(value) -> str:
     return str(value or "").strip()
 
 
+def _mismatch_policy_allows_user() -> bool:
+    """Issue #6499：scope 不匹配经平台 owner 显式降级后才允许显式引用 user 技能。"""
+    try:
+        from src.api.scene_skill_scope import scope_mismatch_policy
+        return scope_mismatch_policy() in ("warn", "allow")
+    except Exception:
+        return False
+
+
+def _explicit_user_id(payload) -> str:
+    """随单显式 owner id（user 档技能 owner 授权依据），缺省空串。"""
+    payload = payload if isinstance(payload, dict) else {}
+    for key in ("user_id", "target_user_id"):
+        val = _norm(payload.get(key))
+        if val:
+            return val
+    return ""
+
+
 def parse_explicit_skill(payload) -> tuple[str, int]:
     payload = payload if isinstance(payload, dict) else {}
     skill_id = 0
@@ -130,10 +149,15 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
              "origin": "", "reason": ""}
     name, skill_id = parse_explicit_skill(payload)
     if name or skill_id:
+        # Issue #6499：显式携带 owner id 且平台已降级放行时，user 档技能按 owner 授权解析；
+        # 默认 deny 时 allow_user=False，维持 repo→official 口径。
+        _uid = _explicit_user_id(payload)
+        _allow_user = bool(_uid) and _mismatch_policy_allows_user()
         try:
             from src.domains.mgmt.public import resolve_skill_dispatch
             res = resolve_skill_dispatch(
-                name, skill_id, repo_key=repo_key, allow_user=False)
+                name, skill_id, repo_key=repo_key, user_id=_uid,
+                allow_user=_allow_user)
         except Exception:
             res = {}
         out_name = _norm(res.get("skill_name")) or name

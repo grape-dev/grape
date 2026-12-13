@@ -38,7 +38,23 @@ if (Test-Path $localBin) { $envPath = "$localBin;$envPath" }
 if (Test-Path $npmBin) { $envPath = "$npmBin;$envPath" }
 $env:PATH = $envPath
 
-$envFile = Join-Path $HOME ".grape\runtime.env"
+# runtime.env 位置三口径（写侧事实键优先 → 脚本位置派生 → 共享家目录回落）：
+# ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
+#    不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。
+# ② 脚本位置派生：本脚本随安装目录下发（<install>\start-worker.ps1），干净会话
+#    手工启动时无事实键——从脚本父目录推断实例配置目录 <install>\etc，
+#    存在即用（自定义 -Dir 实例）。start-worker.ps1 从服务端下载亦然（落地在
+#    安装目录内）。
+# ③ 共享家目录：默认目录/裸跑形态。与 Linux start-worker.sh 同口径。
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$scriptRootEtc = Join-Path $scriptDir "etc"
+$envFile = if ($env:GRAPE_WORKER_CONFIG_DIR) {
+    Join-Path $env:GRAPE_WORKER_CONFIG_DIR "runtime.env"
+} elseif (Test-Path (Join-Path $scriptRootEtc "runtime.env")) {
+    Join-Path $scriptRootEtc "runtime.env"
+} else {
+    Join-Path $HOME ".grape\runtime.env"
+}
 if (Test-Path $envFile) {
     Get-Content $envFile | ForEach-Object {
         if ($_ -match '^([A-Z_]+)=(.*)$') {

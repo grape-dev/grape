@@ -51,8 +51,12 @@ class _StubVcsClient:
         return list(self._prs)
 
 
-def _pr(num, body=""):
-    return {"number": num, "title": f"pr #{num}", "body": body or "fixes #4440"}
+def _pr(num, issue=4440):
+    """结构化关联 fixture：`issues` 是 PR↔Issue 的权威关联信号（正文 #N 不参与）。"""
+    pr = {"number": num, "title": f"pr #{num}"}
+    if issue is not None:
+        pr["issues"] = [{"number": issue}]
+    return pr
 
 
 @pytest.fixture(autouse=True)
@@ -159,7 +163,7 @@ class TestVerifyCodingDelivery:
         assert "bot token" in r["reason"]
 
     def test_delivered_with_linked_pr(self, _vcs):
-        _vcs(REPO, prs=[_pr(101, "fixes #4440"), _pr(102, "unrelated")])
+        _vcs(REPO, prs=[_pr(101), _pr(102, issue=None)])
         r = self._verify()
         assert r["delivered"] is True and r["prs"] == [101]
 
@@ -270,7 +274,7 @@ class TestWorkerCompleteTaskPath:
         assert not _worker_hooks["notes"]
 
     def test_delivered_with_pr_records_success(self, _vcs, _worker_hooks):
-        _vcs(REPO, prs=[_pr(101, "fixes #4440")])
+        _vcs(REPO, prs=[_pr(101)])
         _complete()
         row = _task_row()
         assert row[0] == "completed" and row[1] == 0
@@ -318,7 +322,7 @@ class TestWorkerCompleteTaskPath:
         assert not _worker_hooks["notes"]
 
     def test_structured_output_revival_with_pr_succeeds(self, _vcs, _worker_hooks):
-        _vcs(REPO, prs=[_pr(101, "fixes #4440")])
+        _vcs(REPO, prs=[_pr(101)])
         _complete(exit_code=-15)
         row = _task_row()
         assert row[0] == "completed" and row[1] == 0
@@ -355,7 +359,7 @@ class TestTransientDegradeDeliveryGate:
                    for e in errs), f"结构化错误码缺失: {errs}"
 
     def test_transient_degrade_allowed_with_pr(self, _vcs):
-        _vcs(REPO, prs=[_pr(101, "fixes #4440")])
+        _vcs(REPO, prs=[_pr(101)])
         r = self._degrade()
         assert r is True
         assert _task_row()[0] == "completed", "有可核实 PR 才允许降级完成"
@@ -414,7 +418,7 @@ class TestLateReportPromotionGate:
                    for e in errs), errs
 
     def test_promotion_allowed_with_pr(self, _vcs):
-        _vcs(REPO, prs=[_pr(101, "fixes #4440")])
+        _vcs(REPO, prs=[_pr(101)])
         self._seed_failed_placeholder()
         structured = json.dumps({"actions": ["x"], "conclusion": "done"})
         from src.domains.runtime.engine.service import enrich_task_on_late_report
@@ -567,7 +571,7 @@ class TestDirectExecPath:
         assert not _direct_env["advances"]
 
     def test_delivered_with_pr_records_success(self, _vcs, _direct_env):
-        _vcs(REPO, prs=[_pr(201, "fixes #4440")])
+        _vcs(REPO, prs=[_pr(201)])
         _run_direct()
         assert _direct_env["statuses"][-1][1] == "completed"
         assert _direct_env["statuses"][-1][2].get("exit_code") == 0
@@ -673,8 +677,22 @@ class TestA2AEnteredZeroDelivery:
         assert r["code"] == "zero_delivery"
         assert r["next_step"], "零交付必须携带可操作下一步"
 
+    def test_unit_dispatch_skill_skips_zero_delivery(self, _vcs):
+        """组织派发节点（org-dispatch-cli）交付物是子 Issue/派发记录，不要求 PR。"""
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        r = verify_coding_delivery(REPO, "#5", "coding", "org-dispatch-cli",
+                                   entered_via_a2a=True)
+        assert r["applies"] is False and r["delivered"] is True, r
+
+    def test_worker_a2a_dispatch_skill_completes_without_pr(self, _vcs, _worker_hooks):
+        """A2A 派发节点无 PR 也应按成功收尾（#6390 零交付不适用于 org-dispatch-cli）。"""
+        _vcs(REPO, prs=[])
+        _complete(skill="org-dispatch-cli", issue_id="#5", event_type="a2a_event")
+        assert _task_row()[0] == "completed" and _task_row()[1] == 0
+        assert _worker_hooks["advances"]
+
     def test_unit_a2a_delivered_with_pr_keeps_success(self, _vcs):
-        _vcs(REPO, prs=[_pr(301, "fixes #6390")])
+        _vcs(REPO, prs=[_pr(301, issue=6390)])
         r = self._verify(entered_via_a2a=True)
         assert r["delivered"] is True and r["prs"] == [301]
 
@@ -698,7 +716,7 @@ class TestA2AEnteredZeroDelivery:
         assert not _worker_hooks["notes"]
 
     def test_worker_a2a_delivered_with_pr_succeeds(self, _vcs, _worker_hooks):
-        _vcs(REPO, prs=[_pr(302, "fixes #6390")])
+        _vcs(REPO, prs=[_pr(302, issue=6390)])
         _complete(skill="coding-cli-1", issue_id=A2A_ISSUE, event_type="a2a_event")
         assert _task_row()[0] == "completed" and _task_row()[1] == 0
         assert _worker_hooks["advances"]
@@ -715,7 +733,7 @@ class TestA2AEnteredZeroDelivery:
         assert not _direct_env["idles"]
 
     def test_direct_a2a_delivered_with_pr_succeeds(self, _vcs, _direct_env):
-        _vcs(REPO, prs=[_pr(303, "fixes #6390")])
+        _vcs(REPO, prs=[_pr(303, issue=6390)])
         _run_direct(skill="coding-cli-1", issue_id=A2A_ISSUE, event_type="a2a_event")
         assert _direct_env["statuses"][-1][1] == "completed"
         assert _direct_env["statuses"][-1][2].get("exit_code") == 0

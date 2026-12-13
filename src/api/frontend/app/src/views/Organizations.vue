@@ -69,10 +69,6 @@
           </div>
           <div class="org__dmeta">
             {{ t('detail.role_label') }}: {{ detail.role || '' }}
-            <template v-if="!detail.is_personal">
-              · {{ t('detail.member_limit') }}: {{ detail.max_members || 50 }} ·
-              {{ t('detail.worker_limit') }}: {{ detail.max_workers || 10 }}
-            </template>
           </div>
           <div v-if="detail.org_mode === 'legacy' && !detail.is_personal" class="org-upgrade">
             <div class="org-upgrade__copy">
@@ -91,6 +87,28 @@
             <span v-else class="org__meta">{{ t('detail.upgrade_admin_hint') }}</span>
           </div>
         </AGCard>
+
+        <div
+          v-if="!detail.is_personal && detail.provision_status === 'failed'"
+          class="org__hint org__hint--err"
+        >
+          <strong>{{ t('detail.provision_failed_title') }}</strong>
+          <p>{{ detail.provision_error || t('detail.provision_failed_fallback') }}</p>
+          <AGButton
+            v-if="detail.role === 'owner' || detail.role === 'admin'"
+            size="sm"
+            :disabled="retryingProvision"
+            @click="retryProvision"
+          >
+            {{ retryingProvision ? t('detail.provision_retrying') : t('detail.provision_retry') }}
+          </AGButton>
+        </div>
+        <div
+          v-else-if="!detail.is_personal && detail.provision_status === 'branches_pending'"
+          class="org__hint"
+        >
+          {{ t('detail.provision_branches_pending') }}
+        </div>
 
         <!-- 仓库地图 + 关联仓库：一个卡片内完成查看能力、进入工作台、跳转平台仓库 -->
         <AGCard v-if="!detail.is_personal" class="org__dcard">
@@ -125,6 +143,15 @@
             </div>
           </div>
           <p class="org-repo-map__hint">{{ t('detail.repo_map_subtitle') }}</p>
+          <p
+            v-if="mapProgress.analyzing || mapProgress.queued"
+            class="org-repo-map__hint"
+          >
+            {{ t('detail.repo_map_progress', {
+              analyzing: mapProgress.analyzing,
+              queued: mapProgress.queued,
+            }) }}
+          </p>
           <p v-if="!canUseOrgHub" class="org-repo-map__hint org-repo-map__hint--legacy">
             {{ t('detail.upgrade_map_hint') }}
           </p>
@@ -629,11 +656,6 @@
         </div>
         <div v-if="!editForm.isPersonal" class="org__form-row">
           <AGInput
-            v-model="editForm.max_members"
-            :label="t('detail.member_limit') || '成员上限'"
-            type="number"
-          />
-          <AGInput
             v-model="editForm.max_repos"
             :label="t('detail.repo_limit') || '仓库上限'"
             type="number"
@@ -1010,6 +1032,18 @@ const mapRunning = computed(
       return st === 'queued' || st === 'analyzing'
     })
 )
+// 进度摘要：把"分析中/排队中"从逐仓库状态汇总出来，用户不用逐行找。
+const mapProgress = computed(() => {
+  var analyzing = 0
+  var queued = 0
+  ;(repoMap.value || []).forEach(function (x) {
+    var st = repoMapStatus(x)
+    if (st === 'analyzing') analyzing++
+    else if (st === 'queued') queued++
+  })
+  return { analyzing: analyzing, queued: queued }
+})
+const retryingProvision = ref(false)
 const showBindProvider = ref(false)
 const bindProviderTarget = ref('')
 const authProviders = ref([])
@@ -1073,7 +1107,6 @@ const addMemberForm = reactive({ username: '', role: 'member' })
 const editForm = reactive({
   name: '',
   description: '',
-  max_members: 50,
   max_repos: 20,
   isPersonal: false,
 })
@@ -1542,7 +1575,7 @@ function _waitProvision(orgId, cb) {
         }
         if (++tries >= 60) {
           _provTimer = null
-          cb(p || {})
+          cb(Object.assign({}, p || {}, { _poll_exhausted: true }))
           return
         }
         _provTimer = setTimeout(tick, 1000)
@@ -1550,7 +1583,7 @@ function _waitProvision(orgId, cb) {
       .catch(function () {
         if (++tries >= 60) {
           _provTimer = null
-          cb({})
+          cb({ _poll_exhausted: true })
           return
         }
         _provTimer = setTimeout(tick, 1500)
@@ -1562,6 +1595,24 @@ function _waitProvision(orgId, cb) {
 function _upgradeErrText(msg) {
   if (msg) return t('detail.upgrade_failed', { msg: msg })
   return t('detail.upgrade_failed_fallback')
+}
+
+function retryProvision() {
+  var id = String((detail.value && detail.value.id) || '')
+  if (!id || retryingProvision.value) return
+  retryingProvision.value = true
+  G.API.post('/orgs/' + id + '/provision/retry')
+    .then(function () {
+      G.app.showToast(t('detail.provision_retry_started'))
+      _waitProvision(id, function () {
+        retryingProvision.value = false
+        loadDetail(id)
+      })
+    })
+    .catch(function (e) {
+      retryingProvision.value = false
+      G.app.showToast((e && e.message) || String(e))
+    })
 }
 
 function upgradeOrg() {
@@ -1587,6 +1638,12 @@ function upgradeOrg() {
         if (String((res && res.provision_status) || '') === 'failed') {
           upgradeOrgError.value = _upgradeErrText(res.provision_error)
           G.app.showToast(upgradeOrgError.value)
+          return
+        }
+        if (res && res._poll_exhausted) {
+          // 60s 轮询到期仍在 provisioning：不能当升级成功（仓库可能还没建出来）
+          G.app.showToast(t('detail.upgrade_pending'))
+          loadDetail(detailId.value)
           return
         }
         G.app.showToast(t('detail.upgrade_success'))
@@ -1689,9 +1746,10 @@ function summaryResponsibilityText(item) {
   return parts.join('；')
 }
 let _mapPollTimer = null
-// 关联仓库后的自动分析有 10s 去抖；轮询必须覆盖去抖窗口，不能 4s 没看到
-// queued/analyzing 就停止。AI 分析可能持续数分钟，也不能在 60s 硬停。
-const MAP_POLL_GRACE_MS = 15000
+// 关联仓库后的自动分析去抖见后端 ANALYSIS_LINK_DEBOUNCE_SECONDS（当前 1s）；
+// 轮询宽限 3s 用于覆盖 queued 状态可见延迟，但分析可能持续数分钟，不能在 60s 硬停。
+// 两个取值均为未实测假设，登记于 docs/org-pipeline/org-runtime-budget.md §3。
+const MAP_POLL_GRACE_MS = 3000
 const MAP_POLL_MAX_MS = 30 * 60 * 1000
 function _stopMapPoll() {
   if (_mapPollTimer) {
@@ -2220,11 +2278,15 @@ function createOrg() {
       var st = String((org && org.provision_status) || '')
       var finish = function (p) {
         creating.value = false
-        var failed = String((p && p.provision_status) || '') === 'failed'
-        if (failed) {
+        var pst = String((p && p.provision_status) || '')
+        var exhausted = !!(p && p._poll_exhausted)
+        if (pst === 'failed') {
           G.app.showToast(t('create.repo_provision_failed', {
             msg: (p && p.provision_error) || '',
           }))
+        } else if (exhausted || (pst && pst !== 'ready' && pst !== 'none')) {
+          // 60s 轮询到期仍在 creating/hosting：不能当成功（否则就是"组织建成了但没有仓库"）
+          G.app.showToast(t('create.repo_provision_pending'))
         } else {
           G.app.showToast(t('create.success'))
         }
@@ -2377,7 +2439,6 @@ function openEdit() {
   editForm.name = detail.value.name || ''
   editForm.description = detail.value.description || ''
   // 保留历史 0（不限）语义：只有字段缺失/为 null 时才回退默认值。
-  editForm.max_members = detail.value.max_members ?? 50
   editForm.max_repos = detail.value.max_repos ?? 20
   editForm.isPersonal = !!detail.value.is_personal
   showEdit.value = true
@@ -2392,11 +2453,9 @@ function saveEdit() {
     payload.clear_description = true
   }
   if (!editForm.isPersonal) {
-    // Worker 上限暂不在编辑组织弹窗中开放（后端仍保留字段，其他入口可继续使用）。
-    // 0 保留历史“不限”语义，后端把 0 视为不修改；空值回退默认 50/20。
-    const maxMembers = parseInt(editForm.max_members)
+    // Worker 上限不在编辑弹窗开放（后端保留字段）；0 保留历史“不限”语义，
+    // 后端把 0 视为不修改；空值回退默认 20。
     const maxRepos = parseInt(editForm.max_repos)
-    payload.max_members = Number.isFinite(maxMembers) && maxMembers >= 0 ? maxMembers : 50
     payload.max_repos = Number.isFinite(maxRepos) && maxRepos >= 0 ? maxRepos : 20
   }
   G.API.put('/orgs/' + detailId.value, payload)

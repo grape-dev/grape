@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-from src.kernel.config import log
+from src.api.a2a_dispatch_idempotency import detect_comment_only_rectification
 from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
-    _event_head_sha, _sha_aligned, event_idempotency_key, event_round,
-    normalize_round, resolve_live_pr_head,
+    _event_head_sha, _sha_aligned, derive_reviewed_head_sha,
+    event_idempotency_key, event_round, normalize_round, resolve_live_pr_head,
 )
+from src.kernel.config import log
 
 REASON_FORCE_BYPASS = "force_bypass"
 REASON_SAME_HEAD_DEDUPE = "qa_review_same_head_duplicate"
+# Issue #6540：同 head 但本次为「仅评论/登记类整改、未改代码」的回推复审 →
+# 放行（区分于真实重复审查），并落 ``rectification_source`` 供审计。
+REASON_COMMENT_ONLY_RECTIFICATION = "qa_review_comment_only_rectification"
 REASON_DOWNSTREAM_ACTIVE = "qa_review_downstream_coding_active"
 REASON_HEAD_CHANGED = "qa_review_head_changed"
 # Issue #5202：同 head 但上游幂等键轮次不同（r5→r6）→ 合法新轮回放行。
@@ -18,6 +22,8 @@ REASON_NO_PRIOR_REVIEW = "qa_review_no_prior_review"
 REASON_NO_PR = "qa_review_no_pr"
 REASON_LIVE_HEAD_UNRESOLVED = "live_head_unresolved_fail_open"
 REASON_READ_FAIL_OPEN = "state_read_fail_open"
+# Issue #6675：队列 drain 时按已完成事件的「实际已审 head」去重。
+REASON_DEDUP_BY_REVIEWED_HEAD = "dedup_by_reviewed_head"
 
 # 只有已完成的 QA 事件才算「该 head 已处理」；failed/cancelled 允许重试。
 _QA_COMPLETED_STATUS = ("completed",)
@@ -61,16 +67,94 @@ def _candidate_dedupe(candidate: dict, cur_key: str, live_sha: str,
     return False, seq, head, cand_round, cand_key
 
 
+def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
+                                  exclude_seq: int = 0,
+                                  repo_dir: str = "",
+                                  round_number: int = 0) -> dict:
+    """队列 drain 前的「实际已审 head」覆盖判定（Issue #6675）。
+
+    锚点（本次派发的 ``delivery_sha``）已被某个 completed QA 事件的实际已审
+    head 覆盖时折叠本次派发：锚点与实审 head 同一提交，或锚点是其实审 head 的
+    祖先（head 已前移并在更晚提交上完成审查）。
+
+    ``repo_dir`` 为空或对象不在本地库时无法证明祖先关系 → 不放行折叠（fail-open），
+    只有等值命中才折叠，保证确定性去重不依赖工作区/本地标记文件。
+
+    ``round_number`` 为本次排队事件的轮次：同 head 但更高轮（r5→r6）是合法新轮，
+    即便 head 已审也不折叠（与 ``evaluate_qa_review_dispatch`` 的轮次语义一致）。
+    """
+    out = {"fold": False, "reason": "", "anchor_sha": "",
+           "reviewed_head_sha": "", "covered_by_seq": 0}
+    _pr = _normalize_pr(pr_number)
+    _anchor = (anchor_sha or "").strip().lower()
+    if not (repo_key and _pr and _anchor):
+        return out
+    out["anchor_sha"] = _anchor
+    try:
+        _exclude = int(exclude_seq or 0)
+    except (TypeError, ValueError):
+        _exclude = 0
+    _cur_round = normalize_round(round_number)
+    try:
+        from src.domains.runtime.event_store import find_completed_qa_events_by_pr
+        events = find_completed_qa_events_by_pr(
+            repo_key, _pr, exclude_seq=_exclude)
+    except Exception as e:
+        log.warning(f"qa review dedupe: completed event read failed "
+                    f"(repo={repo_key} pr=#{_pr}): {e}")
+        return out
+    from src.domains.runtime.engine.branch_guard import _ancestor_relation
+    for evt in events or []:
+        head = derive_reviewed_head_sha(
+            evt.get("payload") or {}, evt.get("result") or "",
+            evt.get("summary") or "")
+        if not head:
+            continue
+        _evt_round = normalize_round(evt.get("round")) or event_round(
+            evt.get("payload") or {}, str(evt.get("idempotency_key") or ""),
+            evt.get("result") or "", evt.get("summary") or "")
+        if _cur_round and _evt_round and _cur_round > _evt_round:
+            # 同 head 的更高轮是合法新轮（r5→r6），不按「已审 head」折叠。
+            continue
+        if _sha_aligned(_anchor, head):
+            out.update(fold=True, reason=REASON_DEDUP_BY_REVIEWED_HEAD,
+                       reviewed_head_sha=head,
+                       covered_by_seq=int(evt.get("seq") or 0))
+            return out
+        if repo_dir and _ancestor_relation(_anchor, head, repo_dir) is True:
+            out.update(fold=True, reason=REASON_DEDUP_BY_REVIEWED_HEAD,
+                       reviewed_head_sha=head,
+                       covered_by_seq=int(evt.get("seq") or 0))
+            return out
+    return out
+
+
 def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
                                 exclude_seq: int = 0, force: bool = False,
                                 idempotency_key: str = "",
                                 dispatch_payload: dict | None = None) -> dict:
+    """QA 复审派发前门禁判定（Issue #5202：幂等键显式加入 round 维度）。
+
+    返回 ``{action, reason, head_sha, round, last_qa_seq, last_qa_head_sha,
+    last_qa_round, idempotency_key, last_qa_idempotency_key, idempotency_key_hit,
+    last_qa_status, downstream_seq, downstream_status, blocking_seqs,
+    rectification_source}``；``action`` ∈ allow/dedupe/delay。
+
+    幂等四元组 ``(repo, pr_number, head_sha, round)``：同四元组已有已完成 QA
+    结论 → ``dedupe``；同 head 但上游幂等键轮次不同（r5→r6）→ 放行，无需
+    ``force=true``。下游 coding running/queued 且本轮未命中同轮结论 → ``delay``，
+    返回全部阻塞 seq 供排队/重试。状态读取/解析异常均 fail-open 并告警。
+
+    Issue #6540：同 head 命中已完成结论时，若交办上下文显式声明「仅评论/登记类
+    整改、未改代码」（``rectification_source`` 非空）→ 放行并留痕，避免合法回推
+    复审被真实重复判重误拦；无该声明时仍按真实重复审查 ``dedupe``。
+    """
     out = {"action": "allow", "reason": "", "head_sha": "", "round": 0,
            "last_qa_seq": 0, "last_qa_head_sha": "", "last_qa_round": 0,
            "idempotency_key": "", "last_qa_idempotency_key": "",
            "idempotency_key_hit": False, "last_qa_status": "",
            "downstream_seq": 0, "downstream_status": "",
-           "blocking_seqs": []}
+           "blocking_seqs": [], "rectification_source": ""}
     _pr = _normalize_pr(pr_number)
     if not (repo_key and _pr):
         out["reason"] = REASON_NO_PR
@@ -148,6 +232,7 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
                 _hit_round = out["last_qa_round"]
                 _hit_key = _latest_key
                 _hit_head = _latest_head
+        _stale_low_round = False
         if (not _hit and _cur_round and _last_round
                 and _cur_round < _last_round and latest
                 and _is_completed(latest.get("status"))
@@ -157,21 +242,33 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
             # 陈旧低轮次键：同 head 已存在更高轮次完成结论 → 收敛为重复，禁止
             # 低轮新任务以更大 seq 覆盖下游「最新轮」结论（Issue #5202 QA 复审）。
             _hit = True
+            _stale_low_round = True
             _hit_seq = int(latest.get("seq") or 0)
             _hit_round = _last_round
             _hit_key = out["last_qa_idempotency_key"]
             _hit_head = out["last_qa_head_sha"]
+        _rect_source = ""
         if _hit:
-            out["action"] = "dedupe"
-            out["reason"] = REASON_SAME_HEAD_DEDUPE
-            out["idempotency_key_hit"] = bool(
-                _cur_key and _hit_key and _cur_key == _hit_key)
             out["last_qa_seq"] = _hit_seq
             out["last_qa_round"] = _hit_round
             out["last_qa_idempotency_key"] = _hit_key
             if _hit_head:
                 out["last_qa_head_sha"] = _hit_head
-            return out
+            _idem_hit = bool(_cur_key and _hit_key and _cur_key == _hit_key)
+            # 豁免只作用于正常同轮命中：同幂等键回带整改文本仍是同一请求的重放，
+            # 低轮收敛命中也不能被整改文本翻成 allow（否则低轮会覆盖高轮结论）。
+            if not _stale_low_round and not _idem_hit:
+                _rect_source = detect_comment_only_rectification(_payload)
+            if not _rect_source:
+                out["action"] = "dedupe"
+                out["reason"] = REASON_SAME_HEAD_DEDUPE
+                out["idempotency_key_hit"] = _idem_hit
+                return out
+            # Issue #6540：head 未变但显式声明仅评论/登记类整改、未改代码 →
+            # 放行回推复审并留痕；真实重复审查（无该声明）走 dedupe。
+            out["rectification_source"] = _rect_source
+            log.info(f"qa review guard: comment-only rectification allowed "
+                     f"(repo={repo_key} pr=#{_pr} source={_rect_source})")
 
         if _cur_key and out["last_qa_idempotency_key"] == _cur_key:
             out["idempotency_key_hit"] = True
@@ -208,7 +305,9 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
             out["reason"] = REASON_LIVE_HEAD_UNRESOLVED
             return out
 
-        if _round_conflict:
+        if _rect_source:
+            out["reason"] = REASON_COMMENT_ONLY_RECTIFICATION
+        elif _round_conflict:
             out["reason"] = REASON_ROUND_CHANGED
         elif latest and not _is_completed(out["last_qa_status"]) \
                 and out["last_qa_head_sha"] and _sha_aligned(out["last_qa_head_sha"], live_sha):
@@ -233,6 +332,9 @@ def qa_review_gate_markers(gate: dict) -> dict:
     markers = {"_qa_review_gate_action": action,
                "_qa_review_gate_reason": str(gate.get("reason") or ""),
                "_qa_review_head_sha": str(gate.get("head_sha") or "")}
+    _rect = str(gate.get("rectification_source") or "").strip()
+    if _rect:
+        markers["_qa_review_rectification_source"] = _rect
     if int(gate.get("round") or 0):
         markers["_qa_review_round"] = int(gate.get("round") or 0)
     if int(gate.get("last_qa_round") or 0):

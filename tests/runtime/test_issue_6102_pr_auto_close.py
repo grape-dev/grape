@@ -277,3 +277,117 @@ class TestA2APrematureClosedEndpoint:
             assert base._events_for("coding") == [], "误关不得创建新任务"
         finally:
             base._clean()
+
+
+GATE_RK = "gitcode:test/i6543-gate"
+GATE_PR = 20
+
+
+def _clean_gate():
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        for t in ("issue", "managed_repos", "devops_pipeline_scene"):
+            c.execute(f"DELETE FROM {t} WHERE repo_key=?", (GATE_RK,))
+        db.commit()
+    with pac.db_lock:
+        c = pac.db.cursor()
+        c.execute("DELETE FROM grape_t_pr_issue_auto_close WHERE repo_key=?", (GATE_RK,))
+        pac.db.commit()
+
+
+def _seed_gate_scene(scene_id: str, nodes: list) -> None:
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
+            "webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username) "
+            "VALUES (?, 'test', 'i6543-gate', 'test/i6543-gate', 0, ?, '', 'wt-6543', 'grape_bot')",
+            (GATE_RK, scene_id))
+        c.execute(
+            "INSERT OR REPLACE INTO devops_pipeline_scene "
+            "(scene_id, name, repo_key, nodes_json, is_active, pr_subscription_enabled, advanced_options) "
+            "VALUES (?,?,?,?,1,0,?)",
+            (scene_id, scene_id, GATE_RK, json.dumps(nodes),
+             json.dumps({"work_branch": "weekly-mys"})))
+        db.commit()
+
+
+def _seed_gate_issue(issue_number: int, stage: str = "coding",
+                     status: str = "processing") -> None:
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO issue (user_id, assignee, repo_key, issue_number, title, "
+            "status, completed_reason, stage, owner_agent, release_result) "
+            "VALUES (0, 'tester', ?, ?, 'gate', ?, NULL, ?, ?, NULL)",
+            (GATE_RK, issue_number, status, stage, stage or "coding"))
+        db.commit()
+
+
+def _gate_row(issue_number: int):
+    with pac.db_lock:
+        row = pac.db.cursor().execute(
+            "SELECT status, reason FROM grape_t_pr_issue_auto_close "
+            "WHERE repo_key=? AND pr_number=? AND issue_number=?",
+            (GATE_RK, GATE_PR, str(issue_number))).fetchone()
+    return row
+
+
+class TestDownstreamSreCloseGate:
+    """Issue #6543：下游 sre 未派发/待发布时不得提前关闭关联 Issue。"""
+
+    def setup_method(self, method):
+        _clean_gate()
+
+    def teardown_method(self):
+        _clean_gate()
+
+    def test_defer_close_when_sre_downstream_pending(self, monkeypatch):
+        fake = _FakeClient()
+        monkeypatch.setattr(pac, "_client_for", lambda repo_key: fake)
+        _seed_gate_scene("scene-gate-sre", [
+            {"tag": "coding", "id": "coding", "skill": "coding-cli", "enabled": True},
+            {"tag": "sre", "id": "sre", "skill": "sre-cli", "enabled": True},
+        ])
+        _seed_gate_issue(55, stage="coding")
+        assert pac.register_pending_close(GATE_RK, GATE_PR, [55]) == 1
+
+        result = pac.close_pending_on_merge(GATE_RK, GATE_PR)
+
+        assert result["closed"] == [], result
+        assert result["skipped"] == ["55"], result
+        assert fake.closed == [], "sre 未派发前不得关闭 Issue"
+        assert _gate_row(55) == ("pending", "downstream_sre_pending")
+
+    def test_close_proceeds_without_sre_downstream(self, monkeypatch):
+        fake = _FakeClient()
+        monkeypatch.setattr(pac, "_client_for", lambda repo_key: fake)
+        _seed_gate_scene("scene-gate-no-sre", [
+            {"tag": "coding", "id": "coding", "skill": "coding-cli", "enabled": True},
+        ])
+        _seed_gate_issue(56, stage="coding")
+        assert pac.register_pending_close(GATE_RK, GATE_PR, [56]) == 1
+
+        result = pac.close_pending_on_merge(GATE_RK, GATE_PR)
+
+        assert result["closed"] == ["56"], result
+        assert fake.closed == ["56"], "无 sre 下游场景维持原关闭行为"
+        assert _gate_row(56) == ("closed", "merged")
+
+    def test_close_proceeds_after_release(self, monkeypatch):
+        fake = _FakeClient()
+        monkeypatch.setattr(pac, "_client_for", lambda repo_key: fake)
+        _seed_gate_scene("scene-gate-released", [
+            {"tag": "sre", "id": "sre", "skill": "sre-cli", "enabled": True},
+        ])
+        _seed_gate_issue(57, stage="sre")
+        assert pac.register_pending_close(GATE_RK, GATE_PR, [57]) == 1
+
+        result = pac.close_pending_on_merge(GATE_RK, GATE_PR)
+
+        assert result["closed"] == ["57"], result
+        assert fake.closed == ["57"], "已进入 sre 阶段（已派发）允许收口"
+        assert _gate_row(57) == ("closed", "merged")

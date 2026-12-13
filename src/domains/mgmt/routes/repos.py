@@ -273,11 +273,13 @@ def _hosting_implemented_providers() -> frozenset:
 # ?provider=gitee 被静默忽略（前端 Gitee Tab 恒空）。拉取走 token_resolver 端口
 # create_provider(p).fetch_repos_with_role（S62 契约），新增平台零 routes 改动。
 def _repo_listable_providers() -> set:
-    """可列仓平台集合 = 在册平台卡目录。"""
+    """可列仓平台集合 = 在册平台卡目录（读失败按空集，供只读判定使用）。"""
+    from src.domains.mgmt.user.repo_platform_binding import (
+        PlatformScanError, listable_repo_providers,
+    )
     try:
-        from src.domains.runtime.public import list_vcs_platforms
-        return set(list_vcs_platforms())
-    except Exception as e:
+        return set(listable_repo_providers())
+    except PlatformScanError as e:
         log.warning(f"repo platform directory unavailable: {e}")
         return set()
 
@@ -321,23 +323,31 @@ def _credential_broken_notice(broken_providers, broken_reason) -> dict:
     return {"hint": _hint, "_credential_broken": providers, "_reauth_provider": providers[0]}
 
 
-def _drop_broken_platform_rows(rows, broken_providers) -> list:
-    """剔除凭据失效或用户面不可见平台的仓库行（含缓存行）。
+def _drop_broken_platform_rows(rows, broken_providers, bound_providers=None) -> list:
+    """剔除凭据失效、未绑定或用户面不可见平台的仓库行（含缓存行）。
 
     Issue #3943 复审：``/repos/member`` 与 ``operable_repo_keys`` 必须同口径——
     平台被禁用后缓存行若仍返回，会出现「下拉可见但保存 403」。因此这里统一
     按 ``is_platform_visible``（真源=平台行 enabled）过滤，并按 provider 缓存
     判定结果，避免逐行查库。
+
+    Issue #6560：缓存行前缀必须属于用户当前绑定集合。``bound_providers`` 给定时
+    逐行按前缀收口——从未绑定平台的残留行（历史 K4 兜底错位数据）不再返回；
+    为 None 时保持旧口径（只剔 broken + 不可见），供未声明平台不受影响的
+    ``operable_repo_keys`` 历史语义使用。
     """
     if not rows:
         return list(rows or [])
     _broken = {str(p) for p in (broken_providers or [])}
+    _bound = None if bound_providers is None else {str(p) for p in bound_providers}
     from src.domains.platform.public import is_platform_visible
     from src.kernel.repo_key import parse_repo_key
     _visible_cache: dict[str, bool] = {}
     result = []
     for r in rows:
         provider = parse_repo_key(r.get("repo_key") or "")[0]
+        if _bound is not None and provider not in _bound:
+            continue
         if provider in _broken:
             continue
         if provider not in _visible_cache:
@@ -478,12 +488,47 @@ def _merge_member_repos(cached: list[dict], all_repos: list[dict],
     return deduped
 
 
+def _save_repos_with_self_heal(user: dict, repos: list[dict], providers: list[str],
+                               failed_providers: list[str], entry: str) -> None:
+    """两个清缓存入口的单一落库实现（CS1-14）：按刷新成功的平台替换 + strict 声明集合自愈。
+
+    - 全部平台失败（``ok_providers`` 空）→ 保持旧缓存，不写库（避免把 synced_at 提前）；
+    - 声明集合读不出来（``PlatformScanError``）→ 只做本次成功平台的行替换，不清缓存；
+    - 声明集合为空 → 同上（空集不等于「全部解绑」）；
+    - 否则按声明集合删除从未绑定平台的残留行（Issue #6560 自愈）。
+    """
+    ok_providers = [p for p in providers if p not in failed_providers]
+    if not ok_providers:
+        log.info(f"{entry}: no provider refreshed, keep cache "
+                 f"(user={user.get('username')})")
+        return
+    from src.domains.mgmt.user.repo_platform_binding import (
+        PlatformScanError, declared_platform_providers)
+
+    try:
+        declared = set(declared_platform_providers(user["id"]))
+    except PlatformScanError as e:
+        log.warning(f"{entry}: declared platform scan unavailable, skip self-heal "
+                    f"(user={user.get('username')}): {e}")
+        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
+        return
+    if not declared:
+        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
+        return
+    user_db.save_user_repos(user["id"], repos, providers=ok_providers,
+                            declared_providers=declared)
+
+
 def _save_member_repos(user: dict, providers: list[str], repos: list[dict],
                        failed_providers: list[str]) -> None:
-    """只替换本次刷新成功的平台，失败平台旧缓存保留（save_user_repos providers 语义）。"""
-    ok_providers = [p for p in providers if p not in failed_providers]
-    if ok_providers:
-        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
+    """`/repos/member` 落库入口（口径见 ``_save_repos_with_self_heal``）。"""
+    _save_repos_with_self_heal(user, repos, providers, failed_providers, "member repos")
+
+
+def _save_synced_repos(user: dict, repos: list[dict], providers: list[str],
+                       failed_providers: list[str]) -> None:
+    """`/repos/sync` 落库入口（同一实现，避免两入口对同一输入产生不同缓存）。"""
+    _save_repos_with_self_heal(user, repos, providers, failed_providers, "sync repos")
 
 
 def _refresh_member_repos_cache(user: dict, providers: list[str]) -> None:
@@ -566,6 +611,9 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
     try:
         with cursor_for("mgmt") as _c:
             _c.execute(
+                # Issue #6425 复审 N2：此处只做列表投影，托管人/密钥列由
+                # managed_repo_credential_states 统一判定；不要 SELECT 未消费的
+                # host_user_id / webhook_secret（后者是密钥列，读入内存即风险）。
                 "SELECT m.repo_key, m.webhook_id, m.org_id, m.host_status, COALESCE(o.name,''), "
                 # Issue #4241：实际注册 hook 地址（三态判定基线）
                 "COALESCE(m.webhook_url,'') "
@@ -603,6 +651,13 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             managed_webhook_url[r["repo_key"]] = r.get("webhook_url", "") or ""
         managed_org_display = {}
         managed_org_name_display = {}
+    # Issue #6425：托管凭据完整性批量判定（webhook + 验签密钥 + 推送凭据）。
+    # 读 rc 非空 key 集合一次，逐仓只做集合命中，避免列表路径逐仓多查询。
+    _cred_states = {}
+    try:
+        _cred_states = user_db.managed_repo_credential_states(list(managed.keys()))
+    except Exception as e:  # noqa: BLE001 - 判定失败回退为原 webhook 口径（不阻断列表）
+        log.warning(f"_filter_repos credential state failed: {e}")
     # Issue #4241：权威地址取一次，逐仓只做前缀比对（零远程调用）
     _wh_authority = user_db.get_webhook_url()
     result = []
@@ -611,7 +666,17 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
         repo_key = to_repo_key(r.get("repo_key", "") or full_name)
         is_admin = r.get("is_admin", False)
         in_managed = repo_key in managed
-        hosted = in_managed and bool(managed.get(repo_key))
+        _cred = _cred_states.get(repo_key) if in_managed else None
+        if _cred is not None:
+            # 完整性口径覆盖 webhook-only 的旧判定：缺推送凭据不再显示为已托管。
+            # 出参映射走 user_db.credential_state_fields（三接口单一实现）。
+            _cred_out = user_db.credential_state_fields(_cred)
+            hosted = _cred_out["is_hosted"]
+            cred_missing = _cred_out["credential_missing"]
+        else:
+            _cred_out = None
+            hosted = in_managed and bool(managed.get(repo_key))
+            cred_missing = False
         repo_org_id = managed_org.get(repo_key, "")
 
         # fail-closed：托管表不可读时无法判定组织归属 → 一律隐藏（宁可少显示不越权）
@@ -637,7 +702,12 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "in_managed": in_managed,
             "is_joined": in_managed,
             "is_hosted": hosted,
-            "host_status": managed_status.get(repo_key, "") if in_managed else "",
+            # Issue #6425：webhook 已建但缺推送凭据 → 半截托管，前端显示「缺推送凭据」并给补绑入口
+            "credential_missing": cred_missing,
+            "credential_missing_fields": (_cred_out["credential_missing_fields"]
+                                          if _cred_out else []),
+            "host_status": ("credential_missing" if cred_missing
+                            else (managed_status.get(repo_key, "") if in_managed else "")),
             # Issue #4241：托管仓库的 webhook 三态（ReposView 徽标/修复入口消费）
             "webhook_state": (user_db.webhook_state_for_row(
                 managed.get(repo_key) or 0,
@@ -1212,7 +1282,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
     if cached:
         expired = _is_expired()
         if not refresh and not expired:
-            return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers), org_id=_filter_org_id, q=q),
+            return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q),
                     "_cached": True, **_notice}
         # stale-while-revalidate：缓存过期时立即返回旧缓存，后台异步刷新
         # （singleflight 保证并发请求只回源一次），用户侧不等 VCS。
@@ -1234,7 +1304,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
                     f"returning cached rows")
             cached = user_db.get_user_repos(user["id"]) or cached
             expired = _is_expired()
-        result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers), org_id=_filter_org_id, q=q),
+        result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q),
                   "_cached": not _waited, **_notice}
         if expired:
             result["_stale"] = True
@@ -1259,7 +1329,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         _deduped = _merge_member_repos([], all_repos, failed_providers)
         # 部分成功也落库（只替换取到数据的平台，失败平台旧缓存保留）
         _save_member_repos(user, _providers, _deduped, failed_providers)
-        return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(_deduped), _broken_providers), org_id=_filter_org_id, q=q),
+        return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(_deduped), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q),
                 **_notice, "_partial": True, "_reauth_provider": _reauth_provider}
     # 有平台需要重新授权且无任何结果：
     # - 显式 ?provider=<p>（定向请求）→ 仍抛 401，调用方明确要该平台数据；
@@ -1300,7 +1370,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         log.warning(f"member: stale probe start failed (non-fatal): {e}")
 
     # 部分平台失败时附加提示
-    result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(repos), _broken_providers), org_id=_filter_org_id, q=q), "_cached": False}
+    result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(repos), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q), "_cached": False}
     if failed_providers:
         result["_partial"] = True
         result["_failed_providers"] = failed_providers
@@ -1395,9 +1465,9 @@ def sync_repos(user: dict = Depends(require_org_member)):
             seen_keys.add(rk)
             deduped.append(r)
     repos = deduped
-    # 只替换刷新成功的平台，失败平台旧缓存保留（与 member 同口径）
-    user_db.save_user_repos(user["id"], repos,
-                            providers=[p for p in _providers if p not in failed_providers])
+    # 只替换刷新成功的平台，失败平台旧缓存保留（与 member 同口径）；
+    # 同时清掉用户从未绑定平台的残留缓存行（Issue #6560 写侧自愈）。
+    _save_synced_repos(user, repos, _providers, failed_providers)
 
     org_id = user.get("org_id", "")
     # 个人组织不隔离（显示全量用户仓库），非个人组织才隔离
@@ -2533,6 +2603,37 @@ def _host_http_error_code(detail) -> str:
     return "host_failed"
 
 
+def _apply_credential_gate(_repo_key: str, _payload: dict, *,
+                           _mark_fn=None, _finalize=None) -> dict:
+    """托管写成功的唯一出口：完整性门禁 + 收尾（标记加入 / 建会话 / 失效缓存）。
+
+    webhook 已建但缺推送凭据（仓库级 Token / 托管人都没有）不得写成功态：改标
+    ``credential_missing`` 并回传缺失项，让前端显示缺凭据与补绑入口。完整性判定
+    失败时按原行为收尾，不阻断已完成的托管写。
+    """
+    _gated = None
+    try:
+        from src.domains.mgmt.user.db import reconcile_credential_host_status as _recon
+        _st = _recon(_repo_key)
+    except Exception as _ce:  # noqa: BLE001
+        log.warning(f"host_repo credential gate failed repo={_repo_key}: {_ce}")
+        _st = None
+    if _st is not None and not _st.get("complete"):
+        _gated = dict(_payload or {})
+        _gated.update({
+            "hosted": False,
+            "host_status": "credential_missing",
+            "missing": _st.get("missing", []),
+            "message": "仓库 webhook 已建立，但缺推送凭据：请补绑仓库级 Token 或指定托管人",
+        })
+    if _gated is not None:
+        # 无 finalize（判定单测/只读调用）返回改判后的 payload；有则走统一收尾出口。
+        return _finalize(_repo_key, _gated) if _finalize else _gated
+    if _mark_fn:
+        _mark_fn("")
+    return _finalize(_repo_key, _payload) if _finalize else None
+
+
 @router.post("/host", operation_id="repos_host", summary="Host repository", description="Registers an existing repository for hosting: creates the webhook and sets up the repo bot.")
 def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), request: Request = None,
               provider: str = ""):
@@ -2739,7 +2840,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
 
                             org_analysis.ensure_analysis_automation(_org_id, actor_id=user["id"])
                             org_analysis.schedule_all_analysis(
-                                _org_id, trigger="link", delay=10.0,
+                                _org_id, trigger="link",
+                                delay=org_analysis.ANALYSIS_LINK_DEBOUNCE_SECONDS,
                                 fallback_repo_key=_repo_key, actor_id=user["id"])
                         except Exception as _ae:  # noqa: BLE001
                             log.warning(f"host repo analysis trigger failed org={_org_id} repo={_repo_key}: {_ae}")
@@ -2963,9 +3065,11 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     if _gh_owner_webhook:
                         # add_managed_repo 对空值是「保留已存值」，清平台令牌列必须显式做
                         _clear_gh_webhook_token(repo_key, provider)
-                    _gh_mark("")
-                    return _finalize_host_write(
-                        repo_key, {"message": "仓库已托管（复用已有 webhook）", "webhook_id": existing_id, **_bot_result})
+                    return _apply_credential_gate(
+                        repo_key,
+                        {"message": "仓库已托管（复用已有 webhook）",
+                         "webhook_id": existing_id, **_bot_result},
+                        _mark_fn=_gh_mark, _finalize=_finalize_host_write)
 
             # Issue #372 §16.3a: 先检查 bot 协作者状态再建 webhook + 写 DB
             _bot_result = {"bot_collaborator_needed": False}
@@ -3004,9 +3108,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             if _gh_owner_webhook:
                 # 同上：清掉平台 webhook 令牌列，验签只走 webhook_secret
                 _clear_gh_webhook_token(repo_key, provider)
-            _gh_mark("")
-            return _finalize_host_write(
-                repo_key, {"message": "仓库托管成功", "webhook_id": hook_id, **_bot_result})
+            return _apply_credential_gate(
+                repo_key, {"message": "仓库托管成功", "webhook_id": hook_id, **_bot_result},
+                _mark_fn=_gh_mark, _finalize=_finalize_host_write)
         except HTTPException as _he:
             # 失败阶段沿用 detail.step（如 owner_token / token_missing），避免所有 HTTP 类
             # 失败都被误标成 precheck_permission，掩盖真实卡点（前端「修复」入口据 stage 引导）。
@@ -3271,9 +3375,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     _mark("webhook_mismatch", "clear_webhook_secret",
                           _host_error_text("webhook_mismatch"))
                     raise _secret_clear_failed_http()
-            _mark("")
-            return _finalize_host_write(
-                repo_key, {"message": "仓库已托管（复用已有 webhook）", "webhook_id": existing_id})
+            return _apply_credential_gate(
+                repo_key, {"message": "仓库已托管（复用已有 webhook）",
+                           "webhook_id": existing_id},
+                _mark_fn=_mark, _finalize=_finalize_host_write)
 
         # 路径 B: webhook_password 用随机密钥；路径 A: 用 bot token
         try:
@@ -3315,9 +3420,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 _mark("webhook_mismatch", "clear_webhook_secret",
                       _host_error_text("webhook_mismatch"))
                 raise _secret_clear_failed_http()
-        _mark("")
-        return _finalize_host_write(
-            repo_key, {"message": "仓库托管成功", "webhook_id": hook_id})
+        return _apply_credential_gate(
+            repo_key, {"message": "仓库托管成功", "webhook_id": hook_id},
+            _mark_fn=_mark, _finalize=_finalize_host_write)
     except HTTPException:
         raise
     except Exception as e:
@@ -3837,14 +3942,43 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         for r in repos
     }
     _favorites = user_db.get_user_repo_favorites(user["id"])
+    # Issue #6425：凭据完整性批量判定（缺推送凭据 → 半截托管，列表标「缺推送凭据」）
+    try:
+        _cred_states = user_db.managed_repo_credential_states([r["repo_key"] for r in repos])
+    except Exception as _cse:  # noqa: BLE001
+        log.warning(f"list_managed_repos credential state failed: {_cse}")
+        _cred_states = {}
     # Issue #4962 联调：只透出本人是成员的组织归属（详见 _member_org_ids）。
     _my_orgs = _member_org_ids(user["id"])
+    # Issue #6425：托管完整性标志。判定不可用（rc 读失败）时回退原 webhook 口径，
+    # 避免把一条真实托管记录误判成缺凭据。
+    _cred_flags = {}
+    for r in repos:
+        _st = _cred_states.get(r["repo_key"])
+        if _st is not None:
+            # 出参映射走 user_db.credential_state_fields（三接口单一实现）
+            _flags = user_db.credential_state_fields(_st)
+            _flags["host_status"] = ("credential_missing" if _flags["credential_missing"]
+                                     else (r.get("host_status", "") or ""))
+            _cred_flags[r["repo_key"]] = _flags
+        else:
+            _cred_flags[r["repo_key"]] = {
+                "is_hosted": bool(r.get("webhook_id")),
+                "credential_missing": False,
+                "credential_missing_fields": [],
+                "host_status": r.get("host_status", "") or "",
+            }
     _rows = [{
         "repo_key": r["repo_key"],
         "full_name": r["full_name"],
         # Issue #4962：补齐 name 使 /managed 的 q 过滤与 /member 同构（name 为 full_name 子串）
         "name": r.get("repo_name", "") or r["full_name"].rpartition("/")[2],
         "role": "Admin" if r["is_admin"] else "Member",
+        # Issue #6425：托管完整性（webhook + 验签密钥 + 推送凭据）决定 is_hosted。
+        # webhook 已建但缺推送凭据 → credential_missing=true，前端标「缺推送凭据」。
+        "is_hosted": _cred_flags[r["repo_key"]]["is_hosted"],
+        "credential_missing": _cred_flags[r["repo_key"]]["credential_missing"],
+        "credential_missing_fields": _cred_flags[r["repo_key"]]["credential_missing_fields"],
         # webhook_ok 保留 bool 兼容语义：仅「地址一致(ok)」与「无判据(unknown)」为 true，
         # 地址漂移(stale) 与未建立(absent) 为 false；新增 stale/state 供前端三态渲染。
         "webhook_ok": _wh_states[r["repo_key"]] in ("ok", "unknown"),
@@ -3855,7 +3989,7 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         # P9：卡派生两路径判定（gitee 无列平台查 rc 单表；gitcode/github 查列），
         # 与 /repos/bot-token 单仓接口同一口径——修复 gitee 仓凭据有值恒 false。
         "has_bot_token": user_db.repo_has_bot_credential(r["repo_key"]),
-        "host_status": r.get("host_status", "") or "",
+        "host_status": _cred_flags[r["repo_key"]]["host_status"],
         # Issue #2264：个人空间下拉也要能标出仓库所属组织
         # Issue #4962：非成员组织不透出（否则前端当组织上下文 → 403）
         "org_id": (r.get("org_id", "") or "") if str(r.get("org_id", "") or "") in _my_orgs else "",
@@ -4432,6 +4566,8 @@ class BotTokenBindBody(BaseModel):
                         "against the upstream platform (GET /user) first, then stores it "
                         "encrypted in grape_t_repo_credentials (cred_type=bot).")
 def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
+                        provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                        repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
                         user: dict = Depends(require_no_session_token)):
     """Issue #3427：仓库级 bot token 显式绑定（写入即校验）。
 
@@ -4450,7 +4586,11 @@ def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
     owner = _strip_provider_prefix(owner or "")
     if not owner or not repo_name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
-    repo_key = resolve_managed_repo_key(owner, repo_name)
+    if provider or repo_key:
+        repo_key = resolve_managed_repo_key(owner, repo_name,
+                                            provider=provider, repo_key=repo_key)
+    else:
+        repo_key = resolve_managed_repo_key(owner, repo_name)
     # resolve_managed_repo_key 对未注册仓也返回构造 key——必须显式判存在
     if not managed_repo_exists(repo_key):
         raise HTTPException(status_code=404, detail={
@@ -4519,12 +4659,105 @@ def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
     log_audit("repos_bot_token_bind", user_id=user["id"], operator_id=user["id"],
               detail={"repo_key": repo_key, "bot_username": repo_bot_username,
                       "source": "explicit_bind", "verified": True})
+    # Issue #6425：补绑后重算托管状态，credential_missing → 完整时清除标记。
+    _bind_state = {}
+    try:
+        from src.domains.mgmt.user.db import reconcile_credential_host_status as _recon
+        _bind_state = _recon(repo_key) or {}
+    except Exception as _re:
+        log.warning(f"bind_repo_bot_token: reconcile host status failed: {_re}")
     return {
         "message": "Bot Token 绑定成功（已通过上游校验）",
         "bot_username": repo_bot_username,
         "repo_key": repo_key,
         "verified": True,
+        "is_hosted": bool(_bind_state.get("complete")),
+        "missing": _bind_state.get("missing", []),
         "pat_no_refresh_hint": "此 Token 为 PAT 类型，不会自动续期，过期后需手动重新绑定",
+    }
+
+
+class HostUserBindBody(BaseModel):
+    """Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"""
+    host_user_id: str = ""
+
+
+@router.put("/{owner}/{repo_name}/host-user",
+            operation_id="repos_host_user_bind",
+            summary="Bind repository host user (credential repair)",
+            description="Binds a user (default: current account) as the repository host after "
+                        "verifying the account has a usable user credential for the platform. "
+                        "Repairs a credential_missing (half-hosted) repo without re-hosting.")
+def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | None = None,
+                        provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                        repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
+                        user: dict = Depends(require_no_session_token)):
+    """Issue #6425：为半截托管仓库指定托管人（补绑入口）。
+
+    校验当前账号在该平台有可用用户凭据后写 ``managed_repos.host_user_id``：
+    路径 B 的推送凭据来自托管人的用户凭据，写之前必须确认凭据可用，否则
+    解析器会跳过仓库级 bot token，任务仍无凭据。
+    """
+    from src.domains.mgmt.user.db import (
+        resolve_managed_repo_key, managed_repo_exists,
+        set_managed_repo_host_user, reconcile_credential_host_status,
+        get_host_status,
+    )
+    from src.kernel.repo_key import parse_repo_key
+
+    owner = _strip_provider_prefix(owner or "")
+    if not owner or not repo_name:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+    if provider or repo_key:
+        repo_key = resolve_managed_repo_key(owner, repo_name,
+                                            provider=provider, repo_key=repo_key)
+    else:
+        repo_key = resolve_managed_repo_key(owner, repo_name)
+    if not managed_repo_exists(repo_key):
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "REPO_NOT_FOUND",
+            "message": f"仓库 {owner}/{repo_name} 未在平台托管，请先托管后再补绑托管人"})
+    _require_repo_bot_token_owner(user, repo_key, "补绑")
+    _provider, _, _ = parse_repo_key(repo_key)
+    _me = str(user.get("id") or "")
+    _target = (body.host_user_id.strip() if body and body.host_user_id else _me) or _me
+    if _target != _me and str(user.get("role") or "") != "admin":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "只有管理员可指定他人为托管人；普通成员只能把当前账号设为托管人"})
+    if _target == _me:
+        _target_username = str(user.get("username") or "")
+    else:
+        # 管理员指定他人：凭据必须按目标账号身份查。若沿用发起者用户名，
+        # get_user_token_for 的 OAuth 兜底会命中发起者令牌 → 目标无凭据也判「可用」。
+        from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+        _target_acc = get_grape_account_by_id(_target) or {}
+        _target_username = str(_target_acc.get("username") or "")
+        if not _target_username:
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "error_code": "USER_NOT_FOUND",
+                "message": "指定的托管人账号不存在"})
+    _tok = get_user_token_for(_target_username,
+                              user_id=_target, provider=_provider)
+    if not _tok:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "TOKEN_NOT_BOUND",
+            "message": "当前账号缺少该平台的用户凭据，请先在设置中绑定 PAT 后再补绑托管人"})
+    if not set_managed_repo_host_user(repo_key, _target):
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "REPO_NOT_FOUND", "message": "仓库未找到"})
+    state = reconcile_credential_host_status(repo_key) or {}
+    log_audit("repos_host_user_bind", user_id=user["id"], operator_id=user["id"],
+              detail={"repo_key": repo_key, "host_user_id": _target,
+                      "verified_credential": True})
+    return {
+        "message": "托管人已补绑",
+        "repo_key": repo_key,
+        "host_user_id": _target,
+        "is_hosted": bool(state.get("complete")),
+        "missing": state.get("missing", []),
+        # F3：help/api/02-repos.md 出参声明 host_status，补绑后回读托管状态，消除文档-实现漂移
+        "host_status": get_host_status(repo_key) or "",
     }
 
 

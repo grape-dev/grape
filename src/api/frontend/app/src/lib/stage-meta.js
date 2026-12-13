@@ -48,6 +48,8 @@ export const STATUS_KIND = {
   3: 'failed',
   4: 'cancelled',
   5: 'skipped',
+  // Issue #6539: previous stage failed but later stages already advanced.
+  6: 'failed_passed',
 }
 
 export function normalizeStage(value) {
@@ -87,7 +89,8 @@ export function stageLabel(stage, translate) {
 }
 
 // statuses[i] follows the backend node status codes (0 pending, 1 running,
-// 2 done, 3 failed, 4 cancelled, 5 skipped), same source as Pipeline.nodeStatus.
+// 2 done, 3 failed, 4 cancelled, 5 skipped, 6 failed but passed), same source
+// as Pipeline.nodeStatus.
 export function nodeStatusKind(statuses, index) {
   const status = (statuses || [])[index] || 0
   return STATUS_KIND[status] || 'dim'
