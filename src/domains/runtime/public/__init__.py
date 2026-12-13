@@ -8807,6 +8807,37 @@ def failed_event_gap_samples_any(repo_keys, legacy_prefix: str = "[legacy]",
     return rows
 
 
+# ── Issue #6727：错误族 PR 滞留巡检的生命周期行（insight/observability/pr_family）──
+# events 归 runtime 域；巡检在 insight 侧，取数统一走本原语，不在 insight 留 SQL。
+# since_day 只到天精度（created_at 存在 ISO 与空格两种写法，天前缀的字典序比较对两者等价）。
+_PR_LIFECYCLE_KEY_CHUNK = 400
+
+
+def pr_lifecycle_rows_any(repo_keys, since_day: str, limit: int = 20000) -> list[tuple]:
+    """PR 生命周期事件行（任意拓扑）：``(repo_key, event_type, created_at, payload, issue_id)``。
+
+    按 seq 倒序取，调用方按 ``(repo_key, pr_number)`` 归并出每 PR 的最新末态与首见时间。
+    repo_key 候选集为空返回空；分块 IN 与一次 IN 等价。
+    """
+    keys = [str(k or "").strip() for k in (repo_keys or []) if str(k or "").strip()]
+    if not keys:
+        return []
+    rows: list[tuple] = []
+    for start in range(0, len(keys), _PR_LIFECYCLE_KEY_CHUNK):
+        part = keys[start:start + _PR_LIFECYCLE_KEY_CHUNK]
+        n = len(part)
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT repo_key, event_type, created_at, payload, issue_id FROM events "
+                "WHERE event_type IN ('pull_request_opened','pull_request_updated',"
+                "'pull_request_merged','pull_request_closed') "
+                "AND repo_key IN (" + ",".join("?" * n) + ") "
+                "AND created_at >= ? ORDER BY seq DESC LIMIT ?",
+                tuple(part) + (str(since_day or ""), max(1, int(limit))))
+            rows.extend(tuple(r) for r in (c.fetchall() or []))
+    return rows
+
+
 # ── 账号注销前置检查：某批仓库的在制任务数（src/domains/mgmt/routes/grape_auth.py）──
 # 背景：注销端点要回答「这些仓库上还有没有跑着的 Agent 任务」，原实现拿 kernel 进程主库
 # 句柄（`session_manager.db` + `db_lock`）直发一条 COUNT。`agent_tasks` 归本域，三库

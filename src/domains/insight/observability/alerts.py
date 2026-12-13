@@ -370,6 +370,41 @@ def _serial_pr_detail_text(repo_m: Dict[str, Dict], repo_key: str) -> str:
     return "阻塞明细: " + "; ".join(parts) + more
 
 
+def pr_family_alert_rows(rows: List[Dict[str, Any]], age_threshold_hours: float,
+                         promotion_threshold_hours: float) -> List[Dict[str, Any]]:
+    """Issue #6727：错误族巡检的告警分类（纯函数，不落库、不发通知）。
+
+    规则：被父 PR 阻塞的子 PR 不独立告警；父（晋升）PR 聚合一条升级告警（超阈值
+    或带阻塞码即报）；无父关系（base 分支没有在途出口 PR）的在途 PR 回退逐 PR 告警
+    （需超年龄阈值且带非年龄阻塞码）。
+    """
+    from src.domains.insight.observability import pr_family as _pf
+    alerts: List[Dict[str, Any]] = []
+    rows = list(rows or [])
+    for r in rows:
+        codes = list(r.get("blocking_codes") or [])
+        non_age = [c for c in codes if c != _pf.BLOCK_AGE]
+        age = float(r.get("age") or 0.0)
+        if r.get("parent_pr"):
+            continue                     # 阻塞于父 PR：不独立告警
+        base = {
+            "repo_key": r.get("repo_key") or "", "pr": int(r.get("pr") or 0),
+            "issue": r.get("issue") or "", "base": r.get("base") or "",
+            "head": r.get("head") or "", "age": r.get("age"),
+            "blocking_codes": codes, "needs_action_by": r.get("needs_action_by") or "",
+        }
+        if r.get("is_parent"):
+            if age > float(promotion_threshold_hours) or non_age:
+                blocked = sorted(int(x.get("pr") or 0) for x in rows
+                                  if x.get("parent_pr") == r.get("pr")
+                                  and x.get("repo_key") == r.get("repo_key"))
+                alerts.append({**base, "kind": "escalate", "blocked_children": blocked})
+        elif age > float(age_threshold_hours) and non_age:
+            alerts.append({**base, "kind": "pr_blocked"})
+    alerts.sort(key=lambda a: (-float(a.get("age") or 0.0), a["pr"], a["repo_key"]))
+    return alerts
+
+
 # ---------------------------------------------------------------- 工具
 
 def _now() -> datetime:
