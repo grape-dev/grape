@@ -162,12 +162,21 @@ def first_issue_anchor(text: str) -> int | None:
     return hit[0] if hit else None
 
 
-def _read_task_issue_id(session_key: str) -> str | None:
+_PROBE_TIMEOUT = 5.0  # 与 session_manager busy_timeout 同口径；单点常量防两处漂移（评审 CS1-14）
+
+
+def _runtime_read(session_key: str, fn):
+    """只读探测统一路由（评审 CS1-14）：sqlite 快路径 → runtime 域路由 → 进程库回落。
+
+    `fn(conn)` 在选定连接上执行查询并返回结果；返回 `(result, backend)`，
+    backend ∈ {"sqlite", "runtime", "process"}。探测通道不可达时抛异常由调用方
+    按 fail-open 口径处理（保持与 `_record_fail_open` 的既有行为一致）。
+    """
     try:
         from src.kernel import session_manager as sm
     except Exception as e:
         log.warning(f"release guard: session_manager unavailable: {e}")
-        return None
+        raise
     mysql_backend = False
     try:
         mysql_backend = bool(sm._is_mysql_backend())
@@ -175,119 +184,88 @@ def _read_task_issue_id(session_key: str) -> str | None:
         log.warning(f"release guard: db backend probe failed, assume sqlite: {e}")
     db_path = "" if mysql_backend else str(getattr(sm, "_db_path", "") or "")
     if db_path and os.path.exists(db_path):
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=_PROBE_TIMEOUT)
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-            try:
-                row = conn.execute(
-                    "SELECT issue_id FROM agent_tasks WHERE id=?", (session_key,)
-                ).fetchone()
-            finally:
-                conn.close()
-            return None if not row else str(row[0] or "")
-        except Exception as e:
-            log.warning(f"release guard: read-only issue lookup failed ({session_key}): {e}")
-    try:
-        from src.kernel import db_registry
-        from src.kernel.db import t_runtime
+            return fn(conn), "sqlite"
+        finally:
+            conn.close()
+    from src.kernel import db_registry
+    from src.kernel.db import t_runtime
 
-        own_dsn = db_registry.uses_own_dsn("runtime")
-        # 二次探测与 own 联合判定：`uses_own_dsn()` 内部已探过一次 `domain_db()`，
-        # 此处再取连接可能命中瞬时不可用窗口（探活失败/退避重试）返回 None。
-        # 若此时仍按 own=True 走裸表名，会拿进程库 `sm.db` 读 runtime 表（1146），
-        # 且回落告警与跨域告警都不触发。二次探测失败即视为回落，显式告警并改用
-        # 进程库限定表名。
-        domain_conn = db_registry.domain_db("runtime")
-        own = own_dsn and domain_conn is not None
-        if own:
-            db = domain_conn
-            lock = db_registry.domain_lock("runtime")
-            table = "agent_tasks"
-        else:
-            if own_dsn:
-                log.warning(
-                    f"release guard: runtime domain dsn configured but "
-                    f"domain_db() unavailable, fall back to process db "
-                    f"(session_key={session_key})"
-                )
-            db = domain_conn or sm.db
-            db_registry.warn_if_cross_domain_fallback("runtime")
-            lock = sm.db_lock
-            table = t_runtime("agent_tasks")
-        with lock:
-            row = db.cursor().execute(
-                f"SELECT issue_id FROM {table} WHERE id=?", (session_key,)
-            ).fetchone()
+    own_dsn = db_registry.uses_own_dsn("runtime")
+    # 二次探测与 own 联合判定（#5056 复审）：domain_db() 可能命中瞬时不可用窗口。
+    domain_conn = db_registry.domain_db("runtime")
+    own = own_dsn and domain_conn is not None
+    if own:
+        db = domain_conn
+        lock = db_registry.domain_lock("runtime")
+        table = "agent_tasks"
+    else:
+        if own_dsn:
+            log.warning(
+                f"release guard: runtime domain dsn configured but "
+                f"domain_db() unavailable, fall back to process db "
+                f"(session_key={session_key})"
+            )
+        db = domain_conn or sm.db
+        db_registry.warn_if_cross_domain_fallback("runtime")
+        lock = sm.db_lock
+        table = t_runtime("agent_tasks")
+    with lock:
+        return fn(db, table), ("runtime" if own else "process")
+
+
+def _read_task_issue_id(session_key: str) -> str | None:
+    def _query(conn, table=None):
+        return conn.execute(
+            ("SELECT issue_id FROM agent_tasks WHERE id=?"
+             if table is None else
+             f"SELECT issue_id FROM {table} WHERE id=?"),
+            (session_key,),
+        ).fetchone()
+
+    try:
+        result, _backend = _runtime_read(session_key, _query)
     except Exception as e:
-        _record_fail_open(session_key, e, mysql_backend)
+        _record_fail_open(session_key, e, False)
         return None
+    row = result
     return None if not row else str(row[0] or "")
 
 
 def _task_issue_card_exists(session_key: str, repo_key: str, issue_id: int) -> bool | None:
     """任务 Issue 号存在性探测（Issue #6690）：本地 issue 卡表按 repo+编号查。
 
-    只读路由与 `_read_task_issue_id` 同源（sqlite 快路径 / runtime 域路由），保证
-    探测读到的是同一个库。返回 None 表示探测通道不可达（最小快照库无 issue 表、
-    库不可用）——维持旧口径按可解析处理；False 表示该库确实没有此 Issue 的卡片。
+    只读路由统一走 `_runtime_read`（与 `_read_task_issue_id` 同源），保证探测读到
+    同一个库。返回 None 表示探测通道不可达（最小快照库无 issue 表、库不可用）——
+    调用方按 fail-open 计数处理；False 表示该库确实没有此 Issue 的卡片。
     """
-    try:
-        from src.kernel import session_manager as sm
-    except Exception as e:
-        log.warning(f"release guard: session_manager unavailable: {e}")
-        return None
-
-    def _query(conn, card_sql, repo_sql):
+    def _query(conn, table=None):
         rk = str(repo_key or "").strip()
         if not rk:
-            row = conn.execute(repo_sql, (session_key,)).fetchone()
+            agent_table = "agent_tasks" if table is None else table
+            row = conn.execute(
+                f"SELECT repo_key FROM {agent_table} WHERE id=?", (session_key,)).fetchone()
             rk = str((row[0] if row else "") or "").strip()
         if not rk:
             return None
-        return bool(conn.execute(card_sql, (rk, issue_id)).fetchone())
+        if table is None:
+            return bool(conn.execute(
+                "SELECT 1 FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
+                (rk, issue_id)).fetchone())
+        return bool(conn.execute(
+            f"SELECT 1 FROM {table} WHERE repo_key=? AND issue_number=? LIMIT 1",
+            (rk, issue_id)).fetchone())
 
-    mysql_backend = False
     try:
-        mysql_backend = bool(sm._is_mysql_backend())
-    except Exception as e:
-        log.warning(f"release guard: db backend probe failed, assume sqlite: {e}")
-    db_path = "" if mysql_backend else str(getattr(sm, "_db_path", "") or "")
-    if db_path and os.path.exists(db_path):
-        try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-            try:
-                return _query(conn, "SELECT 1 FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
-                              "SELECT repo_key FROM agent_tasks WHERE id=?")
-            finally:
-                conn.close()
-        except Exception as e:  # noqa: BLE001 - 快照库无 issue 表等不可达 → 探测不可用
-            log.debug(f"release guard: card probe fastpath unavailable "
-                      f"({session_key}): {e}")
-            return None
-    try:
-        from src.kernel import db_registry
-        from src.kernel.db import t_runtime
-
-        own_dsn = db_registry.uses_own_dsn("runtime")
-        domain_conn = db_registry.domain_db("runtime")
-        own = own_dsn and domain_conn is not None
-        if own:
-            db = domain_conn
-            lock = db_registry.domain_lock("runtime")
-            card_sql = "SELECT 1 FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1"
-            repo_sql = "SELECT repo_key FROM agent_tasks WHERE id=?"
-        else:
-            db = domain_conn or sm.db
-            db_registry.warn_if_cross_domain_fallback("runtime")
-            lock = sm.db_lock
-            card_sql = (f"SELECT 1 FROM {t_runtime('issue')} "
-                        f"WHERE repo_key=? AND issue_number=? LIMIT 1")
-            repo_sql = f"SELECT repo_key FROM {t_runtime('agent_tasks')} WHERE id=?"
-        with lock:
-            return _query(db.cursor(), card_sql, repo_sql)
+        result, _backend = _runtime_read(session_key, _query)
+        return result
     except Exception as e:  # noqa: BLE001 - 探测失败按不可用处理（fail-open，不改旧口径）
+        _record_fail_open(session_key, e, False)
         log.warning(f"release guard: task issue existence probe skipped "
                     f"({session_key}): {e}")
         return None
+
 
 
 def resolve_session_task_issue(user: dict) -> int | None:
@@ -325,12 +303,17 @@ def resolve_session_task_issue(user: dict) -> int | None:
     exists = _task_issue_card_exists(
         session_key, str((user or {}).get("repo_key") or ""), issue_id)
     if exists is False:
+        # 评审 CS3-08：本地无卡片≠无断言义务——保留数字号继续参与一致性断言，
+        # 串号写入会被 target≠expected 的 409 拦下，而不是整体跳过（fail-open）。
+        # 探测不可达（None）维持旧口径放行，但计 fail-open 可观测。
         log.warning(
-            f"release guard: task issue not found fail-fast "
+            f"release guard: task issue not found in local cards, keep asserting "
             f"reason=invalid_task_issue session_key={session_key or '-'} "
             f"target_ident={norm} repo_key={str((user or {}).get('repo_key') or '-')}"
         )
-        return None
+        return issue_id
+    if exists is None:
+        _record_fail_open(session_key, "card probe unreachable", None)
     return issue_id
 
 

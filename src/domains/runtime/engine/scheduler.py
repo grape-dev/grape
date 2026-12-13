@@ -2497,7 +2497,9 @@ async def _execute_task(task: dict):
                 # last_error_code 同一兜底口径），并标记普通失败交统一记账收口。
                 _n_code = exec_error_code or EXEC_FAILED_UNCLASSIFIED
                 _normal_failure = (exec_id, _n_code, exec_error)
-                log.error(
+                # 评审 CS3-05：统一记账在 _handle_normal_failure 内打汇总 ERROR，
+                # 循环内此处只保留 WARNING 级明细，避免同次失败双 ERROR。
+                log.warning(
                     f"Autopilot task={task_id} exec={exec_id} status={exec_status} "
                     f"error_code={_n_code} engine_ids={_task_binding_label(task)} "
                     f"consecutive_failures={int(task.get('consecutive_failures') or 0)} "

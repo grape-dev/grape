@@ -61,7 +61,7 @@ _WINDOW: deque = deque()
 # 每个 branch 的窗口内计数（便于日志/测试直接读取，不依赖 Prometheus 抓取）
 _BRANCH_WINDOW: dict[str, int] = {}
 # 告警去重状态（Issue #6690）：键 (branch, operation_key) → {"events": deque, "alerted": bool}。
-# 同一窗口内首次越阈发一条 ERROR，后续拦截只累加计数并以 INFO 采样更新；
+# 同一窗口内首次越阈发一条 ERROR，后续拦截每次以 INFO 记一条（仅降级、不采样）；
 # 键的事件全部出窗后状态随之清除，窗口滚动后可再次告警。
 _KEY_WINDOWS: dict[tuple[str, str], dict] = {}
 

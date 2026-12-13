@@ -36,14 +36,15 @@ def test_invalid_form_fail_fast_with_originating_task(monkeypatch, caplog):
         caplog.clear()
 
 
-def test_nonexistent_number_fail_fast(monkeypatch, caplog):
-    # #999999 形态合法但本地无卡片：解析阶段 fail-fast，归属 originating task。
+def test_nonexistent_number_keeps_asserting(monkeypatch, caplog):
+    # 评审 CS3-08：#999999 形态合法但本地无卡片——保留数字号继续参与一致性断言
+    # （串号写入被 target≠expected 的 409 拦下），不再整体跳过断言（fail-open）。
     monkeypatch.setattr(release_guard, "_read_task_issue_id", lambda key: "#999999")
     monkeypatch.setattr(release_guard, "_task_issue_card_exists",
                         lambda key, rk, n: False)
     with caplog.at_level(logging.WARNING):
-        assert release_guard.resolve_session_task_issue(_user()) is None
-    msgs = [r.getMessage() for r in caplog.records if "fail-fast" in r.getMessage()]
+        assert release_guard.resolve_session_task_issue(_user()) == 999999
+    msgs = [r.getMessage() for r in caplog.records if "keep asserting" in r.getMessage()]
     assert msgs and "session_key=t_6690" in msgs[0] and "999999" in msgs[0]
 
 
