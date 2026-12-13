@@ -95,7 +95,7 @@ SHIPPED = {
     "autopilot-view.js": ("87", '83', "5f8341f35f0a8020", '48020fa8d005447f'),
     "chat-view.js": ("75", None, "a359f8deeca00ef3", None),
     "dashboard-view.js": ("176", '124', "03160606bdb2fcfe", 'faefe5dfab75aa8d'),
-    "event-view.js": ("82", '89', "e3b60c618b4aa1eb", 'b3fce6dbd019b522'),
+"event-view.js": ("83", '90', "03f0cc45ba333789", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/event-issue-nav.js", "lib/pollGuard.js", "lib/repo-key.js", "lib/stage-meta.js", "styles/bridge.css", "views/EventView.vue", "views/entries/event-view.js"]),
     "feedback-dialog.js": ("50", None, "6ab1db5105a856d4", None),
     "forgot-view.js": ("5", None, "127d7af7aacb43f7", None),
     "im-channel.js": ("58", None, "f408311b5a6083dc", None),
