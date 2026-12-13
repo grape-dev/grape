@@ -7,6 +7,9 @@ DEFAULT_BLOCK_HOURS = 4.0
 #: 维度存在期（天）。必须显著长于阻塞阈值：超期后维度消失会让已 firing 告警误 resolved。
 #: Issue #6274 复审：原 7 天会让「打开超 7 天的最顽固 PR」掉出窗口，收敛为 30 天。
 DEFAULT_PRESENCE_DAYS = 30.0
+#: 人工放行记录的有效期（天，Issue #6704）。超期后该 PR 仍 opened 超阈值会重新计阻塞，
+#: 防止「放行一次、永久豁免」的口径漂移；与维度存在期同值，环境变量可覆盖。
+DEFAULT_RELEASE_TTL_DAYS = 30.0
 #: 单轮 events 扫描上界（有界扫描，防 db_lock 长扫）。
 DEFAULT_SCAN_LIMIT = 20000
 
@@ -48,6 +51,14 @@ def serial_pr_presence_days() -> float:
 
 def serial_pr_presence_seconds() -> float:
     return serial_pr_presence_days() * 86400.0
+
+
+def serial_pr_release_ttl_days() -> float:
+    return _env_float("GRAPE_SERIAL_PR_RELEASE_TTL_DAYS", DEFAULT_RELEASE_TTL_DAYS)
+
+
+def serial_pr_release_ttl_seconds() -> float:
+    return serial_pr_release_ttl_days() * 86400.0
 
 
 def serial_pr_scan_limit() -> int:
@@ -121,10 +132,12 @@ def _append_blocked(m: dict, issue_id: str, pr_number, reason: str, age_hours: f
 
 def evaluate_serial_pr_blocks(lifecycle, now_ts: float, threshold_sec: float,
                               release_enabled: bool = False,
-                              waiting_issues=None) -> dict:
+                              waiting_issues=None, released=None) -> dict:
     out: dict = {}
     blocked_issue_refs: set = set()
     threshold = float(threshold_sec)
+    # 人工放行集合（Issue #6704）：TTL 内的 (repo, pr_number) 不计阻塞、不阻塞后序建 PR。
+    _released = released or set()
 
     for row in list(lifecycle or []):
         if not isinstance(row, (list, tuple)) or len(row) < 4:
@@ -140,6 +153,8 @@ def evaluate_serial_pr_blocks(lifecycle, now_ts: float, threshold_sec: float,
         if str(latest_type or "").strip().lower() != _OPEN_STATE:
             continue
         if opened_ts is None:
+            continue
+        if (repo, _to_int(pr_number)) in _released:
             continue
         age = float(now_ts) - float(opened_ts)
         if age < threshold:

@@ -116,13 +116,44 @@ SEED_RULES: List[Dict[str, Any]] = [
     # 开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 后超时不再计阻塞（指标归 0 → 自动 resolved）。
     # 维度 = 仓库；去重/静默走既有 obs_alert_events 生命周期。排查日志关键字
     # "serial_pr_blocked:"（含 repo / pr 列表 / oldest_age_hours）。
+    # Issue #6704：明细日志按 (repo, pr, reason) 指纹 + 年龄档位去重（见 _SERIAL_PR_LOG_STATE），
+    # 巡检摘要走 "serial_pr_blocked_summary:"（每轮一条，按仓聚合）。
     {
         "name": "serial_pr_blocked", "kind": "metric", "level": "user",
         "metric": "serial_pr_blocked",
         "comparator": "gt", "threshold": 0, "window_sec": 1800, "for_sec": 1800,
         "severity": "warning", "seed_source": "GrapeSerialPRBlocked",
         "description": "同仓库存在超过阈值（默认 4h）仍未合入/关闭的在途 PR，后序 issue 被串行阻塞；"
-                       "可开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 超时解除串行",
+                       "可开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 超时解除串行，或调人工放行端点"
+                       "（POST /api/obs/alerts/serial-pr/release）",
+    },
+    # Issue #6704：阻塞年龄分级升级——派生指标 serial_pr_max_age_hours（每仓最大阻塞年龄）
+    # 配 24h/72h/7d 三档规则，severity 逐档递增。阻塞年龄在 PR 仍 opened 时单调递增（无抖动），
+    # for_sec=0 即跨界即触发；合入/关闭/人工放行后指标归 0 → 自动 resolved。
+    # 阈值与 SERIAL_PR_AGE_TIERS 一一对应，改一处必须同步另一处。
+    {
+        "name": "serial_pr_max_age_24h", "kind": "metric", "level": "user",
+        "metric": "serial_pr_max_age_hours",
+        "comparator": "gte", "threshold": 24, "window_sec": 1800, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeSerialPRMaxAge24h",
+        "description": "串行 PR 最长阻塞超过 24 小时（分级第一档）——待 review 的在途 PR 已拖过一天，"
+                       "需仓库责任人跟进",
+    },
+    {
+        "name": "serial_pr_max_age_72h", "kind": "metric", "level": "user",
+        "metric": "serial_pr_max_age_hours",
+        "comparator": "gte", "threshold": 72, "window_sec": 1800, "for_sec": 0,
+        "severity": "severe", "seed_source": "GrapeSerialPRMaxAge72h",
+        "description": "串行 PR 最长阻塞超过 72 小时（分级第二档）——后序 issue 已被串行卡住三天，"
+                       "需责任人升级处理",
+    },
+    {
+        "name": "serial_pr_max_age_168h", "kind": "metric", "level": "user",
+        "metric": "serial_pr_max_age_hours",
+        "comparator": "gte", "threshold": 168, "window_sec": 1800, "for_sec": 0,
+        "severity": "critical", "seed_source": "GrapeSerialPRMaxAge168h",
+        "description": "串行 PR 最长阻塞超过 7 天（分级第三档）——串行发布门形同卡死，"
+                       "需人工放行或关闭该 PR",
     },
     {
         "name": "task_queue_backlog", "kind": "metric", "level": "user", "metric": "task_queued",
@@ -354,6 +385,31 @@ def _event_source(rule: Dict[str, Any]) -> str:
     if (rule.get("kind") or "metric") == "gap":
         return "gap"
     return "mutation" if str(rule.get("metric") or "").endswith("_mutation") else "monitor"
+
+
+#: Issue #6704：串行 PR 阻塞的年龄分级阈值（小时）——24h/72h/7d 三档，与种子规则
+#: serial_pr_max_age_24h/72h/168h 的 threshold 一一对应；改一处必须同步另一处。
+SERIAL_PR_AGE_TIERS = (24.0, 72.0, 168.0)
+#: Issue #6704：serial_pr_blocked 明细日志去重状态（进程内）：{repo: (阻塞指纹, 年龄档位)}。
+#: 指纹 = (pr_number, reason) 集合；档位 = max_age_hours 落入的年龄分级。指纹与档位都未变的
+#: 轮次不再打印明细（治每 42s 重复刷屏）。求值循环在单一 API 进程内跑；多实例部署时各
+#: 求值进程各打一份（按实例聚合口径），跨进程去重需把指纹落库，见 Spec 开放问题。
+_SERIAL_PR_LOG_STATE: Dict[str, Tuple[frozenset, int]] = {}
+
+
+def _serial_pr_age_tier(max_age_hours: float) -> int:
+    """Issue #6704：阻塞年龄落入的分级档位（0=未过 24h；1/2/3=24h/72h/7d）。"""
+    tier = 0
+    for t in SERIAL_PR_AGE_TIERS:
+        if float(max_age_hours or 0) >= t:
+            tier += 1
+    return tier
+
+
+#: Issue #6704：串行 PR 家族规则（明细 + 年龄分级三档）——人工放行时一并收口 firing 事件。
+SERIAL_PR_RULE_NAMES = frozenset({
+    "serial_pr_blocked", "serial_pr_max_age_24h", "serial_pr_max_age_72h",
+    "serial_pr_max_age_168h"})
 
 
 def _serial_pr_detail_text(repo_m: Dict[str, Dict], repo_key: str) -> str:
@@ -711,28 +767,69 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
     try:
         _serial_metrics = _rt_alerts.serial_pr_block_metrics()
         if _serial_metrics is not None:
+            # Issue #6704：聚合摘要口径——blocked 仓库数 / blocked PR 数 / 最老仓库与其年龄。
+            _sum_repos = 0
+            _sum_prs = 0
+            _oldest_repo = ""
+            _oldest_age = 0.0
             for _rk, _sm in _serial_metrics.items():
                 m = out.setdefault(_rk, {"task_stuck": 0.0, "task_queued": 0.0,
                                          "_done": 0.0, "_bad": 0.0,
                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
                 m["serial_pr_blocked"] = float(_sm.get("serial_pr_blocked") or 0)
+                # Issue #6704：年龄派生指标（每仓最大阻塞年龄，供 24h/72h/7d 分级规则求值）。
+                m["serial_pr_max_age_hours"] = float(_sm.get("max_age_hours") or 0)
                 # Issue #6274：告警明细含 issue 号 / 前序 PR 号 / 阻塞原因 / 时长。
                 m["_serial_pr_detail"] = _sm.get("blocked_items") or []
                 if m["serial_pr_blocked"] > 0:
                     _items = m["_serial_pr_detail"]
-                    log.info(
-                        f"serial_pr_blocked: repo={_rk} count={int(m['serial_pr_blocked'])} "
-                        f"prs={_sm.get('pr_numbers') or []} "
-                        f"issues={[it.get('issue_id') for it in _items if it.get('issue_id')]} "
-                        f"reasons={sorted({it.get('reason') for it in _items if it.get('reason')})} "
-                        f"oldest_pr={_sm.get('oldest_pr') or 0} "
-                        f"oldest_age_hours={_sm.get('max_age_hours') or 0} "
-                        f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+                    _age = float(_sm.get("max_age_hours") or 0)
+                    _sum_repos += 1
+                    _sum_prs += int(m["serial_pr_blocked"])
+                    if _age > _oldest_age:
+                        _oldest_age = _age
+                        _oldest_repo = _rk
+                    # Issue #6704：明细去重——指纹 = (pr, reason) 集合 + 年龄档位。状态未变
+                    # 的轮次静默；指纹变化打 info（新阻塞/解除阻塞），档位跨越打 warning。
+                    _fp = frozenset(
+                        (it.get("pr_number"), it.get("reason")) for it in _items)
+                    _tier = _serial_pr_age_tier(_age)
+                    _prev = _SERIAL_PR_LOG_STATE.get(_rk)
+                    _line = (f"serial_pr_blocked: repo={_rk} "
+                             f"count={int(m['serial_pr_blocked'])} "
+                             f"prs={_sm.get('pr_numbers') or []} "
+                             f"issues={[it.get('issue_id') for it in _items if it.get('issue_id')]} "
+                             f"reasons={sorted({it.get('reason') for it in _items if it.get('reason')})} "
+                             f"oldest_pr={_sm.get('oldest_pr') or 0} "
+                             f"oldest_age_hours={_age} "
+                             f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+                    if _prev is not None and _tier > _prev[1]:
+                        log.warning(_line)
+                    elif _prev is None or _fp != _prev[0]:
+                        log.info(_line)
+                    _SERIAL_PR_LOG_STATE[_rk] = (_fp, _tier)
+                else:
+                    # 解除阻塞：指纹清掉，之后再次阻塞会重新打一条明细。
+                    _SERIAL_PR_LOG_STATE.pop(_rk, None)
+            # Issue #6704：每轮一条按仓聚合摘要，替代逐仓 WARN 刷屏（保持 Loki 可检索：
+            # LogQL 关键字 serial_pr_blocked_summary）。
+            if _sum_repos:
+                log.info(
+                    f"serial_pr_blocked_summary: blocked_repos={_sum_repos} "
+                    f"blocked_prs={_sum_prs} oldest_repo={_oldest_repo} "
+                    f"oldest_age_hours={_oldest_age} "
+                    f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+            # 指纹清理：滑出存在期（30 天）的仓库不再出现在 _serial_metrics 里，
+            # 留着的陈旧指纹会让它下次重新出现时静默漏打明细。
+            _seen = set(_serial_metrics.keys())
+            for _stale_rk in [k for k in _SERIAL_PR_LOG_STATE if k not in _seen]:
+                _SERIAL_PR_LOG_STATE.pop(_stale_rk, None)
             # 查询成功：本轮未命中的仓库显式补 0，让已 firing 事件走 resolved 收口
             # （查询失败返回 None 时不做兜底，避免瞬时故障误 resolved，见 #3750）。
             for _m in out.values():
                 _m.setdefault("serial_pr_blocked", 0.0)
+                _m.setdefault("serial_pr_max_age_hours", 0.0)
                 _m.setdefault("_serial_pr_detail", [])
     except Exception as _e:
         log.warning(f"obs serial pr block metric skipped: {_e}")
@@ -1874,6 +1971,33 @@ def list_events_all(status: str = "", limit: int = 100, repo: str = "",
     except Exception as e:
         log.warning(f"obs list_events_all failed: {e}")
     return out
+
+
+def resolve_serial_pr_events(repo_key: str) -> int:
+    """人工放行后收口该仓库的串行 PR firing 事件（Issue #6704）。返回收口条数。
+
+    覆盖 SERIAL_PR_RULE_NAMES 家族规则（明细 + 年龄分级三档）。下一轮求值指标归 0
+    也会自然 resolved，这里显式收口让放行动作立即生效（接口返回值可回显）。
+    """
+    from src.kernel.owner_db import db_pair
+    db, db_lock = db_pair("insight")
+    now_iso = _iso(_now())
+    try:
+        with db_lock:
+            c = db.cursor()
+            ph = ",".join("?" * len(SERIAL_PR_RULE_NAMES))
+            c.execute(
+                "UPDATE obs_alert_events SET status='resolved', resolved_at=?, last_seen_at=?,"
+                f" updated_at=? WHERE status='firing' AND rule_name IN ({ph}) AND repo_key=?",
+                (now_iso, now_iso, now_iso, *sorted(SERIAL_PR_RULE_NAMES), str(repo_key or "")))
+            n = int(getattr(c, "rowcount", 0) or 0)
+            db.commit()
+        if n:
+            log.info(f"serial pr release: resolved {n} firing events repo={repo_key}")
+        return n
+    except Exception as e:
+        log.warning(f"serial pr release: resolve events failed repo={repo_key}: {e}")
+        return 0
 
 
 def silence_event(event_id: int, minutes: int, user: Dict[str, Any]) -> bool:

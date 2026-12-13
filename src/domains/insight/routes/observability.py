@@ -189,6 +189,48 @@ async def obs_alert_test_notify(user: dict = Depends(require_org_member)):
         log.warning(f"obs/alerts/test-notify failed user={user.get('id')}: {e}")
         return {"ok": False, "reason": "exception", "message": str(e)}
 
+class SerialPRReleaseBody(BaseModel):
+    repo: str
+    pr_number: int
+    reason: str = ""
+
+@router.post(
+    "/alerts/serial-pr/release",
+    operation_id="obs_alert_serial_pr_release",
+    summary="Manually release a blocked serial PR",
+    description=(
+        "Issue #6704: manually release a PR stuck in the serial-PR blocked state. The PR is "
+        "excluded from the blocked metrics for the release TTL "
+        "(GRAPE_SERIAL_PR_RELEASE_TTL_DAYS, default 30d), its firing serial-PR alert events "
+        "are resolved immediately, and the release is audited (who/when/why). Only repositories "
+        "visible to the caller can be released; anything else returns 404. Returns the "
+        "repository's blocked count before and after the release."
+    ),
+)
+def obs_alert_serial_pr_release(body: SerialPRReleaseBody,
+                                user: dict = Depends(require_org_member)):
+    from src.domains.insight.observability import alerts as alerts_mod
+    from src.domains.insight.observability.overview import visible_repo_keys
+    from src.domains.runtime import public as runtime_public
+    from src.kernel.repo_key import to_repo_key
+
+    rk = to_repo_key(str(body.repo or ""))
+    if rk not in set(visible_repo_keys(user)):
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    res = runtime_public.serial_pr_manual_release(
+        rk, int(body.pr_number or 0),
+        released_by=str(user.get("username") or ""), reason=str(body.reason or ""))
+    if not res.get("ok"):
+        raise HTTPException(status_code=404,
+                            detail={"code": 404, "message": "pr not found or bad request"})
+    resolved_n = alerts_mod.resolve_serial_pr_events(rk)
+    return {"ok": True, "repo": rk, "pr_number": int(body.pr_number or 0),
+            "blocked_before": res.get("blocked_before"),
+            "blocked_after": res.get("blocked_after"),
+            "already_released": bool(res.get("already_released")),
+            "resolved_events": resolved_n}
+
+
 class LogRecordBody(BaseModel):
     ts: str = ""
     level: str = ""
