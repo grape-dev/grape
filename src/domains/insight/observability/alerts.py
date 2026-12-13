@@ -43,6 +43,14 @@ _TIMEOUT_FAIL_SIGNATURE = _rt_timeout.timeout_fail_signature()
 #: 阈值默认 2 次（同窗口同仓库），可由 `obs_alert_rules.threshold` 调整。
 SANDBOX_SETUP_WINDOW_SEC = 300
 
+#: Issue #6704：串行 PR 阻塞的年龄分级阈值（小时）——单源常量：种子规则
+#: serial_pr_max_age_24h/72h/168h 的 threshold 与 SERIAL_PR_AGE_TIERS 均由此派生。
+SERIAL_PR_AGE_WARNING_HOURS = 24.0
+SERIAL_PR_AGE_SEVERE_HOURS = 72.0
+SERIAL_PR_AGE_CRITICAL_HOURS = 168.0
+SERIAL_PR_AGE_TIERS = (SERIAL_PR_AGE_WARNING_HOURS,
+                       SERIAL_PR_AGE_SEVERE_HOURS, SERIAL_PR_AGE_CRITICAL_HOURS)
+
 SEED_RULES: List[Dict[str, Any]] = [
     {
         "name": "task_stuck", "kind": "metric", "level": "user", "metric": "task_stuck",
@@ -130,11 +138,12 @@ SEED_RULES: List[Dict[str, Any]] = [
     # Issue #6704：阻塞年龄分级升级——派生指标 serial_pr_max_age_hours（每仓最大阻塞年龄）
     # 配 24h/72h/7d 三档规则，severity 逐档递增。阻塞年龄在 PR 仍 opened 时单调递增（无抖动），
     # for_sec=0 即跨界即触发；合入/关闭/人工放行后指标归 0 → 自动 resolved。
-    # 阈值与 SERIAL_PR_AGE_TIERS 一一对应，改一处必须同步另一处。
+    # threshold 由 SERIAL_PR_AGE_*_HOURS 常量派生，与 SERIAL_PR_AGE_TIERS 单源。
     {
         "name": "serial_pr_max_age_24h", "kind": "metric", "level": "user",
         "metric": "serial_pr_max_age_hours",
-        "comparator": "gte", "threshold": 24, "window_sec": 1800, "for_sec": 0,
+        "comparator": "gte", "threshold": SERIAL_PR_AGE_WARNING_HOURS,
+        "window_sec": 1800, "for_sec": 0,
         "severity": "warning", "seed_source": "GrapeSerialPRMaxAge24h",
         "description": "串行 PR 最长阻塞超过 24 小时（分级第一档）——待 review 的在途 PR 已拖过一天，"
                        "需仓库责任人跟进",
@@ -142,7 +151,8 @@ SEED_RULES: List[Dict[str, Any]] = [
     {
         "name": "serial_pr_max_age_72h", "kind": "metric", "level": "user",
         "metric": "serial_pr_max_age_hours",
-        "comparator": "gte", "threshold": 72, "window_sec": 1800, "for_sec": 0,
+        "comparator": "gte", "threshold": SERIAL_PR_AGE_SEVERE_HOURS,
+        "window_sec": 1800, "for_sec": 0,
         "severity": "severe", "seed_source": "GrapeSerialPRMaxAge72h",
         "description": "串行 PR 最长阻塞超过 72 小时（分级第二档）——后序 issue 已被串行卡住三天，"
                        "需责任人升级处理",
@@ -150,7 +160,8 @@ SEED_RULES: List[Dict[str, Any]] = [
     {
         "name": "serial_pr_max_age_168h", "kind": "metric", "level": "user",
         "metric": "serial_pr_max_age_hours",
-        "comparator": "gte", "threshold": 168, "window_sec": 1800, "for_sec": 0,
+        "comparator": "gte", "threshold": SERIAL_PR_AGE_CRITICAL_HOURS,
+        "window_sec": 1800, "for_sec": 0,
         "severity": "critical", "seed_source": "GrapeSerialPRMaxAge168h",
         "description": "串行 PR 最长阻塞超过 7 天（分级第三档）——串行发布门形同卡死，"
                        "需人工放行或关闭该 PR",
@@ -387,9 +398,6 @@ def _event_source(rule: Dict[str, Any]) -> str:
     return "mutation" if str(rule.get("metric") or "").endswith("_mutation") else "monitor"
 
 
-#: Issue #6704：串行 PR 阻塞的年龄分级阈值（小时）——24h/72h/7d 三档，与种子规则
-#: serial_pr_max_age_24h/72h/168h 的 threshold 一一对应；改一处必须同步另一处。
-SERIAL_PR_AGE_TIERS = (24.0, 72.0, 168.0)
 #: Issue #6704：serial_pr_blocked 明细日志去重状态（进程内）：{repo: (阻塞指纹, 年龄档位)}。
 #: 指纹 = (pr_number, reason) 集合；档位 = max_age_hours 落入的年龄分级。指纹与档位都未变的
 #: 轮次不再打印明细（治每 42s 重复刷屏）。求值循环在单一 API 进程内跑；多实例部署时各
