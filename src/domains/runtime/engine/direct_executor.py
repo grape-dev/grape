@@ -401,6 +401,35 @@ def _resolve_failure_retry_info(task_id: str, result_text: str, exit_code,
     return result_text, _retry_info
 
 
+def _merge_failure_errors(*, task_id, done_errors=None, term_attr=None,
+                          verdict=None):
+    """把已落库诊断、信号归因条目与重派判定合并成 errors JSON（去重、同一截断口径）。
+
+    归因/判定是结构化 dict，`str()` 去重会失真，只对已转成文本的 ``done_errors``
+    截断去重；条数超上限时保留首条与最近几条，避免把最新归因挤出。
+    """
+    merged = []
+    if task_id:
+        from src.domains.runtime.engine.service import _task_errors_json
+        merged = [e for e in (_task_errors_json(task_id) or []) if str(e).strip()]
+    if isinstance(term_attr, dict) and term_attr:
+        from src.domains.runtime.agents.termination_attribution import attribution_entry
+        entry = attribution_entry(term_attr)
+        if entry and entry not in merged:
+            merged.insert(0, entry)
+    for e in done_errors or []:
+        s = str(e).strip()[:500]
+        if s and s not in merged:
+            merged.append(s)
+    if isinstance(verdict, dict) and verdict and verdict not in merged:
+        merged.append(verdict)
+    if not merged:
+        return None
+    if len(merged) > 5:
+        merged = merged[:1] + merged[-4:]
+    return json.dumps(merged, ensure_ascii=False)
+
+
 def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                          backend: str, skill_name: str, evt: dict, runtime_id: int = 0,
                          task_id: str = ""):
@@ -574,6 +603,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     _exec_done_errors = []  # R20.8a.1: done 事件 errors 用于 401 标记
     # Issue #5281: done 事件的 turn/stream 级 error 帧（一手失败证据），收口归因用
     _exec_done_error_frames = []
+    _exec_term_attr = None
     _exec_done_stderr = ""
     tool_uses = []
     agent_logs = []
@@ -1061,11 +1091,15 @@ if (_delivery_ctx or _pr_num) else "",
         try:
             from src.kernel.prompt_builder import (
                 ensure_task_business_base_env as _ensure_biz_env,
+                is_task_business_base_degraded as _is_biz_degraded,
                 SERVER_URL_MISSING_CODE as _SRV_MISSING,
+                SERVER_URL_DEGRADED_CODE as _SRV_DEGRADED,
             )
             _svc_ok, _svc_msg = _ensure_biz_env(env_extra, where="direct")
             if not _svc_ok:
                 log.error(f"Exec agent: {_svc_msg}")
+                _svc_code = (_SRV_DEGRADED if _is_biz_degraded(env_extra)
+                             else _SRV_MISSING)
                 if task_id:
                     try:
                         from src.domains.runtime.engine.service import fail_task as _fail_svc
@@ -1073,7 +1107,7 @@ if (_delivery_ctx or _pr_num) else "",
                     except Exception as _fse:
                         log.warning(f"Exec agent: fail_task for server url missing failed: {_fse}")
                 _fail_event(seq, _svc_msg, diag={
-                    "code": _SRV_MISSING, "agent_type": agent_type,
+                    "code": _svc_code, "agent_type": agent_type,
                     "repo_key": repo_key, "issue_number": str(issue_id)})
                 return
         except Exception as _sbe:
@@ -1235,6 +1269,17 @@ if (_delivery_ctx or _pr_num) else "",
                 # Issue #5281：turn/stream 级 error 帧（一手证据）单列保存，收口按它
                 # 写 failure_info.message，优先于任务自述的进度叙述。
                 _exec_done_error_frames = d.get("error_frames") or []
+                # Issue #6696：信号终止归因作为结构化帧随收口落库，failure_info/重派共用。
+                _exec_term_attr = d.get("termination_attribution")
+                if isinstance(_exec_term_attr, dict) and _exec_term_attr:
+                    # Issue #6696：归因只经结构化帧与 failure_info 承载，不追加到
+                    # final_text——尾部散文会破坏 parse_agent_output_json，使已产出
+                    # 结构化结论的信号终任务被判失败并重跑（违反 #4448）。
+                    from src.domains.runtime.agents.termination_attribution import (
+                        attribution_entry)
+                    _attr_entry = attribution_entry(_exec_term_attr)
+                    if _attr_entry:
+                        _exec_done_error_frames = [_attr_entry] + list(_exec_done_error_frames)
                 _exec_done_stderr = d.get("stderr") or ""
                 log.info(f"Agent done: [Agent:{agent_type}|repo:{repo_name}] exit={exit_code}, text_len={len(final_text)}, new_oc_session={new_oc_session_id[:20] if new_oc_session_id else 'none'}")
                 # 智能推荐完成处理：解析 scene_id → 持久化 → 重派 VOD
@@ -1523,6 +1568,26 @@ if (_delivery_ctx or _pr_num) else "",
     # 未交付仍重置会话成功态会误导 session 兜底判定（#4440 Spec）。
     if new_status == "completed":
         _mark_session_idle(repo_key)
+    # Issue #6696：信号终止归因在场时由专链判定可恢复性并幂等重派一次；回队成功后
+    # 事件已由标准回队入口置回 pending，跳过本次终态写入。结构化失败（交付未核实/
+    # 拒绝写/账号安全）已把 exit_code 抬到非负，专链内部据此跳过；退出码符号由专链
+    # 判定，此处不前置复检，与 complete_task/fail_task 保持同一守卫集合。
+    _term_rd_direct = None
+    if new_status == "failed" and task_id:
+        try:
+            from src.domains.runtime.engine import termination_redispatch as _trd
+            from src.domains.runtime.engine.service import get_task as _gt_task
+            _term_rd_direct = _trd.handle_task_failure(
+                task_id, _gt_task(task_id) or {}, exit_code=exit_code,
+                task_errors=_exec_done_error_frames)
+            if _term_rd_direct and _term_rd_direct.get("action") in (
+                    _trd.ACTION_REQUEUED, _trd.ACTION_ALREADY):
+                log.info(f"Exec agent: seq={seq} termination redispatch "
+                         f"{_term_rd_direct.get('action')}, skip terminal write")
+                return
+        except Exception as _tre:  # noqa: BLE001 - 判定失败退回既有恢复链
+            log.warning(f"Exec agent: seq={seq} termination redispatch check failed: {_tre}")
+            _term_rd_direct = None
     # Issue #403：瞬时上游抖动自动重试（判定层收口，direct 执行路径）。
     # new_status 判定完成后、终态写入（任务+事件）之前拦截：可重试（瞬时分类
     # ∧ 无写操作证据 ∧ attempts 未耗尽）则退避 requeue 并跳过终态写入。
@@ -1604,21 +1669,31 @@ if (_delivery_ctx or _pr_num) else "",
             log.warning(f"Exec agent: failure attribution summary failed for seq={seq}: {_e}")
             if not (result_text or "").strip():
                 result_text = f"任务失败（exit_code={exit_code}）"
-        # 合并而非覆盖：保留 #403 transient retry 等已写入的诊断记录
+        # 合并而非覆盖：保留 #403 transient retry 等已写入的诊断记录。
         try:
-            _merged = []
-            if task_id:
-                from src.domains.runtime.engine.service import _task_errors_json
-                _merged = [e for e in (_task_errors_json(task_id) or [])
-                           if str(e).strip()]
-            for _e in _exec_done_errors:
-                _s = str(_e).strip()[:500]
-                if _s and _s not in _merged:
-                    _merged.append(_s)
-            if _merged:
-                _fail_errors_json = json.dumps(_merged)
+            _fail_errors_json = _merge_failure_errors(
+                task_id=task_id, done_errors=_exec_done_errors,
+                term_attr=_exec_term_attr,
+                verdict=_term_rd_direct.get("entry")
+                if isinstance(_term_rd_direct, dict) else None)
         except Exception as _e:
             log.warning(f"Exec agent: errors merge for seq={seq} failed: {_e}")
+    elif (new_status == "failed" and isinstance(_exec_term_attr, dict)
+            and _exec_term_attr):
+        # Issue #6696：干净信号终止（无 done errors）也必须把归因落 agent_tasks.errors，
+        # 否则失败条目无 termination_source、事件详情无从查询；result_text 为空时给
+        # 事件 result 一个可读摘要（取自归因，不污染结构化输出）。
+        try:
+            from src.domains.runtime.agents.termination_attribution import (
+                attribution_summary)
+            if not (result_text or "").strip():
+                result_text = attribution_summary(_exec_term_attr) or result_text
+            _fail_errors_json = _merge_failure_errors(
+                task_id=task_id, term_attr=_exec_term_attr,
+                verdict=_term_rd_direct.get("entry")
+                if isinstance(_term_rd_direct, dict) else None)
+        except Exception as _e:
+            log.warning(f"Exec agent: attribution-only errors for seq={seq} failed: {_e}")
     if _asb_reason:
         # 结构化 errors（error_code 可聚合）合并既有诊断，首条保护式保留原有归因。
         try:

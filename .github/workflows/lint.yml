@@ -84,6 +84,8 @@ jobs:
           node tests/js/test_beta_apply_inline_handlers.js
           # Issue #5415：事件页阶段徽标/迷你进度条 + 流水线阶段入口
           node tests/js/test_issue_5415_event_stage_badge.js
+          # Issue #6693：事件返回需求详情——PR/#0 不得解析为 Issue 号，回列表前给提示
+          node tests/js/test_issue_6693_event_back_issue_detail.js
           # System trace events (runtime_retry/stalled/blocked) are not execution
           # carriers: the issue timeline must fold them into the originating event.
           node tests/js/test_issue_timeline_trace_fold.js
@@ -1384,3 +1386,10 @@ jobs:
         # 重新判成 SandboxEvicted 或删掉事件采集都不会变红。与 PR 描述「测试」段同一命令。
         run: |
           python -m pytest -q tests/runtime/test_issue_5432_unknown_termination_lifecycle.py
+
+      - name: "Delegated write identity binding regression (issue #6648)"
+        # QA Required：本单新增的代执行写回身份用例此前只在本地跑。lint.yml 是逐文件
+        # 清单式 pytest、无目录兜底，未登记即 CI 零命中——identity="bot" 回退到执行链
+        # （路径 B 落到归属者 PAT）或守卫放行 user 来源时都不会变红。
+        run: |
+          python -m pytest -q tests/api/test_issue_6648_delegated_identity.py

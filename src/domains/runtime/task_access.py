@@ -92,18 +92,84 @@ def _owner_matches(task_user_id: str, task_account: str,
     return False
 
 
-def _load_task_owner_row(task_id: str):
+def _event_engine_anchor(cursor, event_seq: int):
+    """Resolve the runtime behind a runtime_id=0 task's event-side engine.
+
+    The device and credential list views attribute runtime_id=0 terminal tasks by
+    the engine name recorded on their event (`_terminal_task_ids_by_event_engine`).
+    Detail guards must resolve that same engine via `resolve_instance_id`, so a
+    device/credential owner can read every task the list attributes to them.
+    Returns (credential_id, host_name) of that runtime, or None when the event
+    carries no resolvable engine.
+    """
+    if not event_seq:
+        return None
+    try:
+        row = cursor.execute(
+            "SELECT runtime FROM events WHERE seq=?", (int(event_seq),)).fetchone()
+    except Exception:
+        return None
+    name = (row[0] or "").strip() if row else ""
+    if not name:
+        return None
+    try:
+        from src.domains.runtime.engine.instances import resolve_instance_id
+        runtime_id = int(resolve_instance_id(name) or 0)
+    except Exception:
+        return None
+    if not runtime_id:
+        return None
+    try:
+        row = cursor.execute(
+            "SELECT credential_id, host_name FROM agent_runtimes WHERE id=?",
+            (runtime_id,)).fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    return row[0], row[1] or ""
+
+
+def _load_task_read_anchors(task_id: str):
+    """Load a task's read anchors, resolving the event-side engine for the
+    runtime_id=0 terminal subset so detail/status agree with the list views.
+    """
     from src.kernel import db_registry as _dbreg
+    from src.kernel.task_states import TERMINAL_TASK_STATUSES
     if _dbreg.db_lock_held():
         _ctx = _dbreg.cursor_for("runtime")
     else:
         _ctx = _dbreg.read_cursor_for("runtime")
     with _ctx as c:
         c.execute(
-            "SELECT user_id, account, repo_key FROM agent_tasks WHERE id=?",
+            "SELECT t.user_id, t.account, t.repo_key, r.credential_id, r.host_name, "
+            "r.id, t.event_seq, t.status, t.runtime_id "
+            "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
+            "WHERE t.id=?",
             (task_id,),
         )
-        return c.fetchone()
+        row = c.fetchone()
+        if not row:
+            return None
+        task = {
+            "user_id": row[0] or "",
+            "account": row[1] or "",
+            "repo_key": row[2] or "",
+            "has_runtime": row[5] is not None,
+            "runtime_credential_id": row[3],
+            "host_name": row[4] or "",
+        }
+        # Mirror the list fallback subset exactly (`COALESCE(runtime_id,0)=0`,
+        # terminal, event_seq>0) so detail never grants more than the list shows.
+        if (not task["has_runtime"] and int(row[8] or 0) == 0
+                and int(row[6] or 0) > 0
+                and (row[7] or "") in TERMINAL_TASK_STATUSES):
+            anchor = _event_engine_anchor(c, row[6])
+            if anchor:
+                task["has_runtime"] = True
+                task["runtime_credential_id"] = anchor[0]
+                task["host_name"] = anchor[1]
+        return task
 
 
 def _is_platform_admin(user: dict) -> bool:
@@ -111,40 +177,122 @@ def _is_platform_admin(user: dict) -> bool:
             or bool(user.get("is_platform_admin")))
 
 
-def _is_repo_member(user_id: str, repo_key: str) -> bool:
-    if not user_id or not repo_key:
-        return False
+def _member_repo_keys(user_id: str) -> set[str]:
+    """Candidate repo keys of the repos the user manages, casefolded for matching."""
+    if not user_id:
+        return set()
     try:
         from src.domains.mgmt import public as _mgmt_pub
-        from src.kernel.repo_key import (
-            to_repo_key, repo_key_candidates, repo_key_casefold,
-        )
-        _rk = to_repo_key(repo_key)
-        _candidates = {repo_key_casefold(c) for c in repo_key_candidates(_rk)}
-        repos = _mgmt_pub.get_managed_repos(user_id) or []
-        return any(repo_key_casefold(r.get("repo_key") or "") in _candidates
-                   for r in repos)
+        from src.kernel.repo_key import repo_key_candidates, repo_key_casefold
+        keys: set[str] = set()
+        for repo in (_mgmt_pub.get_managed_repos(user_id) or []):
+            for cand in repo_key_candidates(repo.get("repo_key") or ""):
+                keys.add(repo_key_casefold(cand))
+        return keys
     except Exception:
+        return set()
+
+
+def _load_owned_credentials(vis: dict) -> None:
+    """Collect the caller's credential ids and device names for the engine anchor."""
+    from src.kernel import db_registry as _dbreg
+    if _dbreg.db_lock_held():
+        _ctx = _dbreg.cursor_for("runtime")
+    else:
+        _ctx = _dbreg.read_cursor_for("runtime")
+    with _ctx as c:
+        c.execute("SELECT id, owner_id, owner_name, device_name FROM runtime_credentials")
+        rows = c.fetchall()
+    for cred_id, owner_id, owner_name, device_name in rows:
+        if not _owner_matches(vis["user_id"], vis["username"],
+                              owner_id or "", owner_name or ""):
+            continue
+        try:
+            vis["credential_ids"].add(int(cred_id))
+        except (TypeError, ValueError):
+            continue
+        device = str(device_name or "").strip()
+        if device:
+            vis["device_names"].add(device)
+
+
+def load_user_visibility(user: dict) -> dict:
+    """Precompute the caller's task-read anchors once per request.
+
+    Detail guards and list filtering share this context so they evaluate the same
+    four anchors: platform admin, task owner, task-repo member, and owning engine
+    credential / device.
+    """
+    user = user or {}
+    vis = {
+        "admin": _is_platform_admin(user),
+        "user_id": str(user.get("id") or "").strip(),
+        "username": str(user.get("username") or "").strip(),
+        "credential_ids": set(),
+        "device_names": set(),
+        "repo_keys": set(),
+    }
+    if vis["admin"] or not (vis["user_id"] or vis["username"]):
+        return vis
+    _load_owned_credentials(vis)
+    vis["repo_keys"] = _member_repo_keys(vis["user_id"])
+    return vis
+
+
+def engine_visible(credential_id, host_name, vis: dict) -> bool:
+    """Engine anchor: the caller owns the credential or the local-engine device.
+
+    Single source for both per-task visibility and the whole-device view check.
+    """
+    if vis.get("admin"):
+        return True
+    try:
+        cid = int(credential_id or 0)
+    except (TypeError, ValueError):
+        cid = 0
+    if cid:
+        return cid in vis["credential_ids"]
+    if not vis["device_names"]:
         return False
+    from src.domains.runtime.engine.instances import local_engine_device_name
+    return local_engine_device_name(host_name or "") in vis["device_names"]
+
+
+def task_visible(task: dict, vis: dict) -> bool:
+    """Task-read predicate shared by detail guards and list filtering.
+
+    `task` carries user_id / account / repo_key / runtime_credential_id / host_name.
+    Keeping list filtering and detail guarding on this predicate guarantees
+    list visible ⇒ detail readable.
+    """
+    if vis.get("admin"):
+        return True
+    if _owner_matches(str(task.get("user_id") or ""), str(task.get("account") or ""),
+                      vis["user_id"], vis["username"]):
+        return True
+    repo_key = str(task.get("repo_key") or "")
+    if repo_key and vis["repo_keys"]:
+        from src.kernel.repo_key import repo_key_candidates, repo_key_casefold
+        if any(repo_key_casefold(c) in vis["repo_keys"]
+               for c in repo_key_candidates(repo_key)):
+            return True
+    if not task.get("has_runtime"):
+        return False
+    return engine_visible(task.get("runtime_credential_id"), task.get("host_name"), vis)
 
 
 def _deny_user_access(task_id: str, reason: str) -> NoReturn:
+    _ensure_install()
+    _inc_denied(reason)
     log.warning(f"runtime task user access denied: task={task_id} reason={reason}")
     raise HTTPException(status_code=404, detail="not found")
 
 
 def ensure_task_user_access(task_id: str, user: dict) -> None:
-    row = _load_task_owner_row(task_id)
-    if not row:
+    task = _load_task_read_anchors(task_id)
+    if not task:
         _deny_user_access(task_id, "task_not_found")
-    task_user_id, task_account, task_repo_key = row[0] or "", row[1] or "", row[2] or ""
-    user = user or {}
-    if _is_platform_admin(user):
-        return
-    if _owner_matches(task_user_id, task_account,
-                      user.get("id") or "", user.get("username") or ""):
-        return
-    if _is_repo_member(str(user.get("id") or ""), task_repo_key):
+    if task_visible(task, load_user_visibility(user)):
         return
     _deny_user_access(task_id, "cross_account")
 

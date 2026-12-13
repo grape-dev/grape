@@ -6,6 +6,7 @@
   "searching": "搜索中...",
   "load_failed": "加载失败: {{msg}}",
   "deeplink_not_found": "未找到需求 #{{n}}，已返回任务列表",
+  "back_target_unavailable": "未找到该事件对应的需求，已返回需求列表",
   "detail_not_in_results": "该需求不在当前筛选结果中",
   "view_list": "列表",
   "view_board": "看板",

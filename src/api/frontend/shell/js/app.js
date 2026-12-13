@@ -541,6 +541,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   // 主题不一致），且每次重渲染 destroy+init 会把正在输入的搜索打断。这里沿用在
   // DashboardView 已验收的做法：select 之上放一个输入框，按名称子串过滤选项。
   var _sidebarReposAll = [];
+  // Issue #6687：置顶数量上限（前端限流提示，不改存储/端点；后端无该限制）。
+  var _REPO_PIN_LIMIT = 10;
   var _sidebarReposQuery = '';
   var _sidebarProviders = [];       // Issue #5269：来源（gitcode/github/gitee...）多选筛选
   var _repoPickerOpen = false;
@@ -661,10 +663,27 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     return _scopedRepoList(repos, ctx);
   }
 
-  // 仓库下拉统一渲染：关注组置顶 → 组织仓库 → 普通仓库按平台分组。
+  // 仓库下拉统一渲染：置顶区 → 组织仓库 → 普通仓库按平台分组。
   function _renderSidebarRepoOptions(repos) {
     _sidebarReposAll = (repos || []).slice();
     return _paintSidebarRepoOptions();
+  }
+
+  // Issue #6687：可见仓库拆成顶部置顶区（收藏项按 favorite_at 倒序）与分组区，两者互斥，
+  // 保证同一仓库只渲染一次（option value 唯一，sel.value 不歧义）。
+  function _partitionSidebarPinned(repos) {
+    var pinned = [];
+    var grouped = [];
+    (repos || []).forEach(function(r) {
+      if (r.is_favorite) pinned.push(r);
+      else grouped.push(r);
+    });
+    pinned.sort(function(a, b) {
+      var ta = String(a.favorite_at || ''), tb = String(b.favorite_at || '');
+      if (ta !== tb) return ta < tb ? 1 : -1;
+      return 0;
+    });
+    return { pinned: pinned, grouped: grouped };
   }
 
   function _paintSidebarRepoOptions(skipSelfHeal) {
@@ -689,28 +708,46 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     repos = _visible;
     var current = currentRepo();
+    // Issue #6687：收藏项独立成顶部「置顶」区（跨组织跨平台），按 favorite_at 倒序；
+    // 分组渲染只取非收藏项，保证同一仓库只出现一次（option value 唯一，sel.value 不歧义）。
+    var _splitPinned = _partitionSidebarPinned(repos);
+    var pinned = _splitPinned.pinned;
+    var grouped = _splitPinned.grouped;
     var orgRepos = [];
     var normal = [];
-    (repos || []).forEach(function(r) {
+    grouped.forEach(function(r) {
       var isOrg = !!(r.is_org_repo || (window._managedRepoFlags && window._managedRepoFlags[r.full_name]));
       if (isOrg) orgRepos.push(r);
       else normal.push(r);
     });
-    // Issue #4962：关注项**不单独成组**（否则丢了 gitcode/github 的平台分组信息），
-    // 而是在各自分组内置顶：组内关注优先，关注组内按 favorite_at 倒序，其余保持默认顺序
-    //（Array.sort 稳定，所以非关注项相对顺序不变）。
-    var _favFirst = function(a, b) {
-      var fa = !!a.is_favorite, fb = !!b.is_favorite;
-      if (fa !== fb) return fa ? -1 : 1;
-      if (fa && fb) {
-        var ta = String(a.favorite_at || ''), tb = String(b.favorite_at || '');
-        if (ta !== tb) return ta < tb ? 1 : -1;
-      }
-      return 0;
-    };
-    orgRepos.sort(_favFirst);
-    normal.sort(_favFirst);
     var html = '';
+    if (pinned.length) {
+      html += '<optgroup label="' + _escOpt(I18N.t('app.repo.pinned_group') || '置顶') + '">';
+      pinned.forEach(function(r) {
+        var _rkPin = r.repo_key || '';
+        var _valPin = _rkPin || r.full_name;
+        var selected = current &&
+          (String(current.repoKey || '') ? String(current.repoKey) === _rkPin
+                                         : current.fullName === r.full_name) ? ' selected' : '';
+        // 组织项目沿用分组内的匿名口径（组织名 / 组织项目），不暴露具体仓库名。
+        var _isOrgPin = !!(r.is_org_repo || (window._managedRepoFlags && window._managedRepoFlags[r.full_name]));
+        var _labelPin;
+        if (_isOrgPin) {
+          var _ownerPin = String(r.full_name || '').split('/')[0] || '';
+          var _orgNamePin = String(r.org_name || '').trim();
+          var _prefixPin = _orgNamePin || _ownerPin;
+          _labelPin = _prefixPin
+            ? _prefixPin + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
+            : (I18N.t('app.repo.org_project') || '组织项目');
+        } else {
+          _labelPin = r.full_name;
+        }
+        html += '<option value="' + _escOpt(_valPin) + '"'
+          + (_rkPin ? ' data-rk="' + _escOpt(_rkPin) + '"' : '') + selected + '>'
+          + _escOpt('★ ' + _labelPin) + '</option>';
+      });
+      html += '</optgroup>';
+    }
     if (orgRepos.length) {
       html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织仓库') + '">';
       orgRepos.forEach(function(r) {
@@ -723,7 +760,6 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         var _orgLabel = _prefix
           ? _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
           : (I18N.t('app.repo.org_project') || '组织项目');
-        if (r.is_favorite) _orgLabel = '★ ' + _orgLabel;
         html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
           + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
           + _escOpt(_orgLabel) + '</option>';
@@ -755,7 +791,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
                                          : current.fullName === r.full_name) ? ' selected' : '';
         html += '<option value="' + _escOpt(_valOpt) + '"'
           + (_rkOpt ? ' data-rk="' + _escOpt(_rkOpt) + '"' : '') + selected + '>'
-          + _escOpt((r.is_favorite ? '★ ' : '') + r.full_name) + '</option>';
+          + _escOpt(r.full_name) + '</option>';
       });
       html += '</optgroup>';
     });
@@ -852,6 +888,19 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     return (typeof window.platformIcon === 'function') ? window.platformIcon(p, 13) : '';
   }
 
+  // Issue #6687：下拉项右侧置顶开关按 repo_key 回查仓库对象（含 is_favorite/favorite_at）。
+  function _repoOfOptionValue(val) {
+    var v = String(val || '');
+    if (!v) return null;
+    var all = _sidebarReposAll || [];
+    for (var i = 0; i < all.length; i++) {
+      var r = all[i];
+      if (!r) continue;
+      if (String(r.repo_key || '') === v || String(r.full_name || '') === v) return r;
+    }
+    return null;
+  }
+
   function _renderRepoPickerList(sel) {
     var list = $('repoPickerList');
     if (!list || !sel) return;
@@ -865,10 +914,26 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       var isAdd = v === '__add__';
       var icon = isAdd ? '' : _repoIconOfValue(v);
       var cls = 'sb-repoopt' + (isAdd ? ' sb-repoopt-add' : '') + (o.selected ? ' is-selected' : '');
-      return '<button type="button" class="' + cls + '" data-val="' + _escOpt(v)
+      // Issue #6687：项内置顶/取消入口——独立按钮，onclick 阻断冒泡，不触发 pickSidebarRepo 切仓。
+      var rec = isAdd ? null : _repoOfOptionValue(v);
+      var pinHtml = '';
+      if (rec && rec.repo_key) {
+        var fav = !!rec.is_favorite;
+        var pinTitle = fav ? (I18N.t('app.repo.unpin') || '取消置顶')
+                           : (I18N.t('app.repo.pin') || '置顶');
+        pinHtml = '<button type="button" class="sb-repoopt-pin' + (fav ? ' on' : '')
+          + '" data-rk="' + _escOpt(rec.repo_key) + '"'
+          + ' title="' + _escOpt(pinTitle) + '" aria-label="' + _escOpt(pinTitle) + '"'
+          + ' aria-pressed="' + (fav ? 'true' : 'false') + '"'
+          + ' onclick="app.toggleRepoPin(this.dataset.rk, event)">'
+          + (fav ? '★' : '☆') + '</button>';
+      }
+      return '<div class="sb-repoopt-row">'
+        + '<button type="button" class="' + cls + '" data-val="' + _escOpt(v)
         + '" title="' + _escOpt(text) + '" onclick="app.pickSidebarRepo(this.dataset.val)">'
         + (icon ? '<span class="sb-repoopt-icon">' + icon + '</span>' : '')
-        + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>';
+        + '<span class="sb-repoopt-text">' + _escOpt(text) + '</span></button>'
+        + pinHtml + '</div>';
     }
     Array.prototype.forEach.call(sel.children || [], function(child) {
       if (child.tagName === 'OPTGROUP') {
@@ -1039,6 +1104,41 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (!_sidebarProviders.length) return;
     _sidebarProviders = [];
     _paintSidebarRepoOptions();
+  }
+
+  // Issue #6687：下拉项内置顶/取消。复用既有 PUT/DELETE /repos/favorite，
+  // 成功后就地同步仓库的 is_favorite/favorite_at 并重绘；失败提示且不回滚本地状态。
+  function toggleRepoPin(rk, ev) {
+    if (ev) ev.stopPropagation();
+    rk = String(rk || '');
+    if (!rk) return;
+    var repo = null;
+    var all = _sidebarReposAll || [];
+    for (var i = 0; i < all.length; i++) {
+      if (all[i] && String(all[i].repo_key || '') === rk) { repo = all[i]; break; }
+    }
+    if (!repo) return;
+    var next = !repo.is_favorite;
+    if (next) {
+      var favCount = 0;
+      for (var j = 0; j < all.length; j++) {
+        if (all[j] && all[j].is_favorite) favCount += 1;
+      }
+      if (favCount >= _REPO_PIN_LIMIT) {
+        showToast(I18N.t('app.repo.pin_limit', { limit: _REPO_PIN_LIMIT })
+          || ('置顶已达上限 ' + _REPO_PIN_LIMIT + ' 个'));
+        return;
+      }
+    }
+    var url = '/repos/favorite?repo_key=' + encodeURIComponent(rk);
+    var req = next ? API.put(url) : API.del(url);
+    req.then(function (d) {
+      repo.is_favorite = (d && typeof d.is_favorite !== 'undefined') ? !!d.is_favorite : next;
+      repo.favorite_at = (repo.is_favorite && d && d.favorite_at) || '';
+      _paintSidebarRepoOptions();
+    }).catch(function (e) {
+      showToast((I18N.t('app.repo.pin_failed') || '置顶操作失败') + ': ' + errMsg(e));
+    });
   }
 
   // ── 需求详情深链：/app/<owner>/<repo>/#tasks/<N>（区分仓库）──
@@ -5920,7 +6020,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
+  return {nav, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */
