@@ -7441,7 +7441,11 @@ def cancel_task(task_id):
 def requeue_task(task_id, force: bool = False, expect_started_at: str | None = None,
                  resume_prompt: str | None = None,
                  resume_session_id: str | None = None,
-                 queue_wait: str = ""):
+                 queue_wait: str = "",
+                 bump_attempts: bool = False,
+                 clear_execution: bool = False,
+                 errors_extra: "list | None" = None,
+                 event_result: str | None = None):
     """将 dispatched/running 任务重置回 queued（客户端并发冲突跳过时回滚，避免任务悬空卡死）。
 
     见 seq#622 教训：客户端 _run_loop 因并发槽冲突 skip 任务后，服务端任务仍停留 dispatched，
@@ -7471,6 +7475,11 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     worker 可在两次提交之间 claim 任务并读到旧 prompt（旧会话结束语），续跑退化成
     原任务重跑；同事务写死后，claim 只能看到已换好的 guidance。同时复位
     stream_ended/self_reported，让续跑轮按「新执行」重新自报与定案。
+
+    `bump_attempts` / `clear_execution`（Issue #6696 信号终止重派）：重派视作新一次
+    执行，`attempts+1` 并清空上一轮 exit_code/result_text/stream_ended/self_reported，
+    否则重派轮沿用旧结果且 attempts 不推进、重试上限失效。`errors_extra` 与回队同事务
+    追加结构化条目（归因/判定），`event_result` 同步写入事件 result 说明重派原因。
     """
     _queue_wait = str(queue_wait or "").strip()
     with db_lock:
@@ -7532,22 +7541,29 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                 _resume_sql += ", runtime_session_id=?"
                 _resume_param_list.append(resume_session_id)
             _resume_param = tuple(_resume_param_list)
+        # Issue #6696：重派轮按新执行重置上一轮终态字段（attempts 推进由 bump_attempts 控制）。
+        _reset_sql = ""
+        if bump_attempts:
+            _reset_sql += ", attempts=attempts+1"
+        if clear_execution:
+            _reset_sql += (", exit_code=NULL, result_text='', stream_ended=0, "
+                           "self_reported=0")
         if force:
             if _queue_wait:
                 # Issue #5400：排队回池保留原始 created_at（FIFO/唤醒序），900s 硬窗口
                 # 基线由 serial_wait_since（_qbs_sql）刷新，不再借用 created_at。
                 # 续跑载荷（resume_prompt/session_id，#2979）与回队同事务，排队路径同样保留。
                 c.execute("UPDATE agent_tasks SET status='queued', started_at=NULL"
-                          + _qbs_sql + _resume_sql + f" WHERE {_where}",
+                          + _reset_sql + _qbs_sql + _resume_sql + f" WHERE {_where}",
                           (*_qbs_param, *_resume_param, *_params))
             else:
                 c.execute(f"UPDATE agent_tasks SET status='queued', started_at=NULL, created_at=?"
-                          + _qbs_sql + _resume_sql + f" WHERE {_where}",
+                          + _reset_sql + _qbs_sql + _resume_sql + f" WHERE {_where}",
                           (datetime.now(timezone.utc).isoformat(), *_qbs_param,
                            *_resume_param, *_params))
         else:
             c.execute(f"UPDATE agent_tasks SET status='queued', started_at=NULL"
-                      + _qbs_sql + _resume_sql + f" WHERE {_where}",
+                      + _reset_sql + _qbs_sql + _resume_sql + f" WHERE {_where}",
                       (*_qbs_param, *_resume_param, *_params))
         ret = c.rowcount > 0
         if ret and _rt_row and _rt_row[0]:
@@ -7558,9 +7574,15 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                 c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
                 _evt_seq = c.fetchone()
                 if _evt_seq and _evt_seq[0]:
-                    c.execute(
-                        "UPDATE events SET status='pending' WHERE seq=? AND status IN ('running','pending')",
-                        (_evt_seq[0],))
+                    if event_result:
+                        c.execute(
+                            "UPDATE events SET status='pending', result=? "
+                            "WHERE seq=? AND status IN ('running','pending')",
+                            (event_result, _evt_seq[0]))
+                    else:
+                        c.execute(
+                            "UPDATE events SET status='pending' WHERE seq=? AND status IN ('running','pending')",
+                            (_evt_seq[0],))
             except Exception as _e:
                 log.warning(f"requeue_task: sync event pending failed for task {task_id}: {_e}")
         # Issue #4449 竞态修复（PR !2367 E2E 发现）：force 回队成功 → errors 落短 TTL
@@ -7592,6 +7614,23 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                 _mark_requeue_guard(c, task_id)
             except Exception as _ge:
                 log.warning(f"requeue_task: mark requeue guard failed for {task_id}: {_ge}")
+        # Issue #6696：归因/判定条目与回队同事务落库（在守卫标记之后追加，保证不被守卫
+        # 裁剪挤出——它们是按来源统计与幂等键的证据）。
+        if ret and errors_extra:
+            try:
+                from src.domains.runtime.engine.transient_retry import (
+                    parse_task_errors, _prune_task_errors)
+                _row = c.execute("SELECT errors FROM agent_tasks WHERE id=?",
+                                 (task_id,)).fetchone()
+                _entries = parse_task_errors(_row[0] if _row else None)
+                for _e in errors_extra:
+                    if _e not in _entries:
+                        _entries.append(_e)
+                c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                          (json.dumps(_prune_task_errors(_entries), ensure_ascii=False),
+                           task_id))
+            except Exception as _ee:
+                log.warning(f"requeue_task: merge errors_extra failed for {task_id}: {_ee}")
         _rt_db.commit()
         return ret
 
@@ -9065,6 +9104,26 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     _rv_result = None
     _rv_outcome = ""
     _rv_failed = False
+    # Issue #6696：信号终止归因在场时由专链判定可恢复性并幂等重派一次；
+    # 升级窗口/不可恢复/重派耗尽则不重派，继续带原因判死。结构化失败（账号安全/
+    # 未交付/拒绝写）已把 exit_code 抬到非负，专链内部据此自然跳过；只保留
+    # `_revive_to_success`（结构化成功结论）这条语义排除。
+    _term_rd = None
+    if task and not _revive_to_success:
+        try:
+            from src.domains.runtime.engine import termination_redispatch as _trd
+            _term_rd = _trd.handle_task_failure(
+                task_id, task, exit_code=exit_code,
+                task_errors=task_errors)
+            if _term_rd and _term_rd.get("action") in (
+                    _trd.ACTION_REQUEUED, _trd.ACTION_ALREADY):
+                log.info(f"Task {task_id}: termination redispatch "
+                         f"{_term_rd.get('action')}, skip terminal write (exit={exit_code})")
+                return
+        except Exception as _tre:  # noqa: BLE001 - 判定失败退回既有判死链路
+            log.warning(f"complete_task: termination redispatch check failed "
+                        f"for {task_id}: {_tre}")
+            _term_rd = None
     # Issue #6445 F2：provider 空响应若带 assistant 文本会走 complete（exit!=0 有文本），
     # 此前不经 failover 直接判死。这里接入与 fail 分支同一恢复决策（回队/续跑），
     # 预算耗尽才继续判死。放在账号安全（#6026）/ codearts 写拒绝（#5370）/ 交付核实
@@ -9311,6 +9370,22 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         _err_items.insert(0, build_term_cause_text(
             _sig_cause, exit_code, sandbox_id=_sig_sandbox_id,
             include_sandbox_id=True))
+    # Issue #6696：信号终止归因 + 重派判定落 errors（结构化、按 termination_source 可查）。
+    _term_extra = []
+    try:
+        from src.domains.runtime.agents.termination_attribution import (
+            attribution_entry, extract_attribution)
+        _term_attr = extract_attribution(task_errors)
+        if _term_attr:
+            _te = attribution_entry(_term_attr)
+            if _te:
+                _term_extra.append(_te)
+    except Exception:  # noqa: BLE001 - 归因落库失败不阻断收尾
+        pass
+    if isinstance(_term_rd, dict) and _term_rd.get("entry"):
+        _term_extra.append(_term_rd["entry"])
+    if _term_extra:
+        _err_items = _term_extra + _err_items
     # Issue #4440：交付核实未通过 → 结构化错误码 + 原因落 agent_tasks.errors，
     # 任务详情可见且机器可判（不与瞬时重试码混淆）。
     if _dv_failed:
@@ -11162,6 +11237,26 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = "", task_errors=No
                 return
         except Exception as e:
             log.warning(f"fail_task stale-report check failed: {e}")
+    # Issue #6696：信号终止归因在场时由专链判定可恢复性并幂等重派一次；
+    # 回队或已在队列则跳过本次判死写入；升级窗口/不可恢复/重派耗尽只是不在此处拦截，
+    # 继续走下方通用恢复链（backend/session/transient/spawn）后再判死。退出码符号由
+    # 专链内部判定，此处不前置复检，避免与 complete/direct 两侧守卫集合分叉。
+    _term_rd = None
+    if task:
+        try:
+            from src.domains.runtime.engine import termination_redispatch as _trd
+            _term_rd = _trd.handle_task_failure(
+                task_id, task, exit_code=exit_code, task_errors=task_errors)
+            if _term_rd and _term_rd.get("action") in (
+                    _trd.ACTION_REQUEUED, _trd.ACTION_ALREADY):
+                log.info(f"Task {task_id}: termination redispatch "
+                         f"{_term_rd.get('action')} (source="
+                         f"{_term_rd.get('entry', {}).get('termination_source')}), "
+                         f"skip fail_task")
+                return
+        except Exception as _tre:  # noqa: BLE001 - 判定失败退回既有恢复链
+            log.warning(f"fail_task: termination redispatch check failed {task_id}: {_tre}")
+            _term_rd = None
     # Issue #3928：spawn 期后端不可用（缺 CLI / 启动器不存在）→ 熔断故障 runtime 并
     # requeue 到健康同类型实例；超上限才继续走判死。必须先于通用瞬时重试判定。
     try:
@@ -11492,12 +11587,26 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = "", task_errors=No
         # Issue #4767：无结构化异常对象时，worker 显式上报的 error_code 升级为
         # 结构化 errors 条目（与 TRANSIENT_RETRY_* 同构，可按 error_code 检索）。
         _new_err = {"error_code": str(error_code), "message": _err_log}
-    _fail_errors = json.dumps([_new_err] if _new_err else [])
+    # Issue #6696：信号终止归因与重派判定落 agent_tasks.errors（只新增结构化条目）。
+    _term_extra = []
+    try:
+        from src.domains.runtime.agents.termination_attribution import (
+            attribution_entry, extract_attribution)
+        _term_attr = extract_attribution(task_errors)
+        if _term_attr:
+            _entry = attribution_entry(_term_attr)
+            if _entry:
+                _term_extra.append(_entry)
+    except Exception:  # noqa: BLE001 - 归因落库失败不阻断判死
+        pass
+    if isinstance(_term_rd, dict) and _term_rd.get("entry"):
+        _term_extra.append(_term_rd["entry"])
+    _fail_errors = json.dumps((_term_extra + ([_new_err] if _new_err else [])))
     try:
         _prior = _task_errors_json(task_id)
         if _prior:
             # 保留既有结构化记录（dict 的 TRANSIENT_RETRY_* 诊断），原文去重合并
-            _merged = ([_new_err] if _new_err else []) + [
+            _merged = _term_extra + ([_new_err] if _new_err else []) + [
                 e for e in _prior if e != _new_err and e != str(error)][:4]
             _fail_errors = json.dumps(_merged[:5])
     except Exception:

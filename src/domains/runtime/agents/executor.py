@@ -2033,6 +2033,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         _log_tail = []
         step_count = 0
         _last_output = time.time()
+        _run_started_at = time.time()
         _reader_total = 0
         _text_count = 0      # 本次执行 text 事件数（假完成判定用，issue-P5）
         _tool_count = 0      # 本次执行 tool_use 事件数（假完成判定用，issue-P5）
@@ -2466,6 +2467,18 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 log.warning(
                     f"{label}{backend.name} progress snapshot skipped on failure "
                     f"exit={_exit_code} (cwd={cwd}, tool_count={_tool_count}): {e}")
+        _termination_attr = None
+        if isinstance(_exit_code, int) and _exit_code < 0:
+            from src.domains.runtime.agents.termination_attribution import (
+                build_termination_attribution)
+            _termination_attr = build_termination_attribution(
+                _exit_code,
+                had_output=bool(full_text.strip()),
+                elapsed_seconds=time.time() - _run_started_at)
+            log.info(f"{label}{backend.name} termination attribution: "
+                     f"signal={_termination_attr.get('termination_signal')} "
+                     f"source={_termination_attr.get('termination_source')}")
+
         yield ("done", {
             "exit_code": _exit_code, "text": _redact(full_text, _tokens),
             "oc_session_id": new_session_id,
@@ -2474,6 +2487,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             # Issue #5281：turn/stream 级 error 帧（引擎 JSONL 解析产出）单列上报，
             # 收口据此写 failure_info.message，优先于任务自述进度叙述。
             "error_frames": list(error_frames),
+            # Issue #6696：信号终止归因随 done 上报，收口据此判定是否可恢复重派。
+            "termination_attribution": _termination_attr,
             "backend": backend.name, "reader_total": _reader_total, "parsed_count": _parsed_count,
             "text_count": _text_count, "tool_count": _tool_count,
         })

@@ -42,6 +42,57 @@
   <undecided: 需要实践列表查询负载与用户翻页习惯实测来收敛
   （上限过大单次查询慢，过小翻页频繁）>。当前 50 为临时工作值。
 
+## MR !3686 B2 新增数值（issues #6685/#6687/#6696/#6700）
+
+- `WindowDeduper(window_seconds=60.0)`（`src/kernel/prompt_builder.py`，
+  Issue #6700 guard 失败日志去重，无 env 覆盖，改值须发版）：
+  <undecided: 需要 guard 失败按基址的触发频率分布测量来收敛窗口
+  （过短→同一基址重复采样丢失降噪收益，过长→新基址失败被误去重）>。
+  当前 60.0 为临时工作值。
+
+- `_TMP_WARN_WINDOW_SECONDS = 300.0`（`src/domains/runtime/engine/engine_select.py`，
+  Issue #6685 runtime WARNING 限频窗口，无 env 覆盖，改值须发版）：
+  <undecided: 需要 runtime WARNING 限频窗口的告警量/时效测量
+  （过短→同一失联节点重复告警，过长→新告警被误去重）>。
+  当前 300.0 为临时工作值。
+
+- `_TMP_WARN_STATE_MAX = 4096`（同上文件，Issue #6685 tmp warn 状态表上限，
+  无 env 覆盖，改值须发版）：
+  <undecided: 需要 tmp warn 状态表容量与内存测量
+  （单进程 (runtime,cause) 去重键基数峰值）>。
+  当前 4096 为临时工作值（2^12 常规档位）。
+
+- `upgrade_marker_ttl_seconds() → 3600.0`（`src/domains/runtime/agents/termination_attribution.py`，
+  Issue #6696 升级标记 TTL，env `GRAPE_UPGRADE_MARKER_TTL_SECONDS` 可覆盖，下限 60s）：
+  <undecided: 需要升级窗口持续时间分布实测来收敛 TTL
+  （过短→升级未完成标记已失效导致误判非升级重启，过长→升级后标记残留抑制重派）>。
+  当前 3600.0 为临时工作值。
+
+- `GRAPE_SILENT_TERM_SECONDS → 600.0`（同上文件，Issue #6696 静默终止阈值，
+  env `GRAPE_SILENT_TERM_SECONDS` 可覆盖）：
+  <undecided: 需要 worker 无输出静默终止的耗时分布实测来收敛阈值
+  （过短→正常慢启动被误判静默超时，过长→真正卡死任务拖延收敛）>。
+  当前 600.0 为临时工作值。
+
+- `retry_limit() → 1`（`src/domains/runtime/engine/termination_redispatch.py`，
+  Issue #6696 信号终止重派上限，env `TERMINATION_REDISPATCH_LIMIT` 可覆盖，下限 1）：
+  <undecided: 需要 silent_timeout_sigterm 重派后二次成功率实测来收敛上限
+  （过高→无效重派放大负载，过低→瞬时恢复机会被浪费）>。
+  当前 1 为临时工作值。
+
+- `_REPO_PIN_LIMIT = 10`（`src/api/frontend/shell/js/app.js`，
+  Issue #6687 仓库置顶数量上限，仅前端限流提示，后端无该限制，无 env 覆盖，改值须发版）：
+  <undecided: 需要置顶数量与用户使用分布实测来收敛上限
+  （上限过大侧栏列表拥挤/存储压力，过小限制正常使用）>。
+  当前 10 为临时工作值。
+
+- `PARENT_CHAIN_DEPTH = 8`（`src/domains/runtime/agents/termination_attribution.py`，
+  Issue #6696 父进程链采集深度，`parent_chain` 默认参数与 `failure_info.worker_context`
+  截断共用同一常量，无 env 覆盖，改值须发版）：
+  <undecided: 需要 worker 父进程链长度分布与归因诊断需要实测来收敛
+  （过深采集开销增大且高层进程名无归因价值，过浅漏掉升级/调度层信号）>。
+  当前 8 为临时工作值。
+
 ## 五源注释对照
 
 每条待决策数值在代码定义处均带五源注释块，结构为：

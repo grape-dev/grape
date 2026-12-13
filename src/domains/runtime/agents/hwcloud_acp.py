@@ -193,7 +193,13 @@ def _format_tail_section(snapshot: dict, result: dict, lines: int,
 
 
 def _global_timeout_for(max_exec_seconds: float, env: dict | None = None) -> float:
-    _src = (env or {}).get("RUNTIME_TASK_TIMEOUT") or os.environ.get("RUNTIME_TASK_TIMEOUT")
+    # Issue #6705：环内全局超时只是快速路径——服务端 scheduler 巡检按同一
+    # total_budget 独立收口，生成器在 yield 处挂起时仍能判死。这里优先读注入的
+    # RUNTIME_TASK_TOTAL_BUDGET（含续跑额度），缺失时回退基础 task_timeout。
+    _src = ((env or {}).get("RUNTIME_TASK_TOTAL_BUDGET")
+            or os.environ.get("RUNTIME_TASK_TOTAL_BUDGET")
+            or (env or {}).get("RUNTIME_TASK_TIMEOUT")
+            or os.environ.get("RUNTIME_TASK_TIMEOUT"))
     try:
         _v = float(_src) if _src not in (None, "") else 3600.0
     except Exception:
