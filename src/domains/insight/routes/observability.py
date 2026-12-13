@@ -199,11 +199,13 @@ class SerialPRReleaseBody(BaseModel):
     operation_id="obs_alert_serial_pr_release",
     summary="Manually release a blocked serial PR",
     description=(
-        "Issue #6704: manually release a PR stuck in the serial-PR blocked state. The PR is "
+        "Issue #6704: manually release a PR stuck in the serial-PR blocked state. Only "
+        "repositories visible to the caller can be released (404 otherwise), and only "
+        "PRs currently in the blocked state are accepted (404); invalid arguments return "
+        "400 and a failed release write returns 5xx. The PR is "
         "excluded from the blocked metrics for the release TTL "
         "(GRAPE_SERIAL_PR_RELEASE_TTL_DAYS, default 30d), its firing serial-PR alert events "
-        "are resolved immediately, and the release is audited (who/when/why). Only repositories "
-        "visible to the caller can be released; anything else returns 404. Returns the "
+        "are resolved immediately, and the release is audited (who/when/why). Returns the "
         "repository's blocked count before and after the release."
     ),
 )
@@ -221,8 +223,14 @@ def obs_alert_serial_pr_release(body: SerialPRReleaseBody,
         rk, int(body.pr_number or 0),
         released_by=str(user.get("username") or ""), reason=str(body.reason or ""))
     if not res.get("ok"):
-        raise HTTPException(status_code=404,
-                            detail={"code": 404, "message": "pr not found or bad request"})
+        reason = str(res.get("reason") or "")
+        if reason == "bad_request":
+            raise HTTPException(status_code=400, detail={"code": 400, "message": "bad request"})
+        if reason == "pr_not_blocked":
+            raise HTTPException(status_code=404,
+                                detail={"code": 404, "message": "pr not found or not blocked"})
+        # write_failed / metrics_unavailable 属服务端故障，不是「PR 不存在」
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "release failed"})
     resolved_n = alerts_mod.resolve_serial_pr_events(rk)
     return {"ok": True, "repo": rk, "pr_number": int(body.pr_number or 0),
             "blocked_before": res.get("blocked_before"),
