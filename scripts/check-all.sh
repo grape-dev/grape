@@ -1,16 +1,27 @@
 #!/bin/bash
+# >>> pick-python:begin
 # 解释器选择（QA #1272 I2）：守卫脚本 import 运行期依赖（fastapi 等），
 # 系统 python3 缺依赖时会 ModuleNotFoundError 崩溃；旧版脚本无 `|| exit 1`，
-# check-all 仍然 EXIT=0 → 门禁空转。这里按「能否 import fastapi」挑选，
-# 全都不可用就直接 fail-loud，而不是让守卫崩在中间。
+# check-all 仍然 EXIT=0 → 门禁空转。探测面 = fastapi + ruff（Issue #6518：部署
+# venv 常有 fastapi 无 ruff，只按 fastapi 选会把 F811 判成代码违规）：
+# 齐备者优先，无齐备者退回 fastapi-only（其余守卫只需 fastapi；F811 步骤对
+# 缺 ruff 以退出码 2 记 SKIP）。全不可用输出为空，由调用方 fail-loud。
+_gr_pick() {
+  _any=""
+  for _cand in "$@"; do
+    [ -n "$_cand" ] || continue
+    "$_cand" -c "import fastapi" >/dev/null 2>&1 || continue
+    [ -z "$_any" ] && _any="$_cand"
+    if "$_cand" -m ruff --version >/dev/null 2>&1; then echo "$_cand"; return 0; fi
+  done
+  [ -n "$_any" ] && echo "$_any"
+  return 0
+}
+# <<< pick-python:end
 if [ -z "${PY:-}" ]; then
   _repo="$(cd "$(dirname "$0")/.." && pwd)"
-  # Issue #5317：补入部署 venv（/opt/grape/.venv），避免依赖模板/派发注入即可在部署态
-  # 找到可 import fastapi 的解释器；不存在的候选会被下面的 import 探测自动跳过。
-  for _cand in "${GRAPE_PYTHON:-}" "/opt/grape/.venv/bin/python" "$_repo/.venv/bin/python" "$HOME/grape/.venv/bin/python" "python3"; do
-    [ -n "$_cand" ] || continue
-    if "$_cand" -c "import fastapi" >/dev/null 2>&1; then PY="$_cand"; break; fi
-  done
+  # Issue #5317：候选含部署 venv（/opt/grape/.venv）；不存在的候选会被探测自动跳过。
+  PY="$(_gr_pick "${GRAPE_PYTHON:-}" "/opt/grape/.venv/bin/python" "$_repo/.venv/bin/python" "$HOME/grape/.venv/bin/python" "python3")"
 fi
 if [ -z "${PY:-}" ]; then
   echo "[FATAL] 找不到可 import fastapi 的 Python；请设 GRAPE_PYTHON=/path/to/python" >&2
@@ -132,7 +143,21 @@ fi
 "$PY" scripts/check_duplicate_defs.py || exit 1
 # Issue #4158（PR #2077 复审 Optional）：F811 重定义棘轮——顶层同名门禁看不见 import
 # 别名/局部重定义，全仓 72 处存量此前无任何门禁调用。基线入库，新增即失败。
-"$PY" scripts/check_f811.py || exit 1
+# 退出码分类（Issue #6518）：2 = ruff 环境缺失 → 醒目 SKIP 并继续后续检查组
+# （部署 venv 有 fastapi 无 ruff 时，环境缺失不得判成代码违规，也不得中断
+# tests/js；SKIP 仍显式可见，不伪装通过）；1 = 代码违规 → 失败中断（fail-closed）。
+# >>> f811-classify:begin
+_gr_f811_classify() {
+  case "$1" in
+    0) return 0 ;;
+    2) echo "[SKIP] F811 gate: ruff 环境缺失（退出码 2，非代码违规）——跳过 F811 检查，继续后续检查组" ;;
+    *) echo "[FAIL] F811 gate 退出码 $1（代码违规或执行错误）" >&2; return 1 ;;
+  esac
+}
+# <<< f811-classify:end
+"$PY" scripts/check_f811.py
+_f811_rc=$?
+_gr_f811_classify "$_f811_rc" || exit 1
 if command -v node >/dev/null 2>&1; then
   _rc=0
   for _f in tests/js/test_*.js; do

@@ -3716,8 +3716,11 @@ def _fn_add_agent_runtimes_role_tags() -> None:
         is_mysql = _is_mysql_backend()
     except Exception:
         pass
-    with db_lock:
-        c = db.cursor()
+    # agent_runtimes 归 runtime 域：三库模式下 mgmt 连接里没有该表（1146），
+    # 列存在性检查与 ALTER 都须在 owner 连接上做，否则每次启动重试永不盖章。
+    conn = _migration_conn("runtime", default=db)
+    with (db_lock if conn is db else nullcontext()):
+        c = conn.cursor()
         if is_mysql:
             c.execute(
                 "SELECT COUNT(*) FROM information_schema.columns "
@@ -3726,14 +3729,14 @@ def _fn_add_agent_runtimes_role_tags() -> None:
             if c.fetchone()[0]:
                 return
             c.execute(runtime_mig.ALTER_AGENT_RUNTIMES)
-            db.commit()
+            conn.commit()
         else:
             c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_runtimes'")
             row = c.fetchone()
             if not row or "role_tags" in (row[0] or ""):
                 return
-            db.execute(runtime_mig.ALTER_AGENT_RUNTIMES__FN_ADD_AGENT_RUNTIMES_ROLE_T)
-            db.commit()
+            conn.execute(runtime_mig.ALTER_AGENT_RUNTIMES__FN_ADD_AGENT_RUNTIMES_ROLE_T)
+            conn.commit()
 
 
 register_migration(

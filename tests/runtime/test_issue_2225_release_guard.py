@@ -88,6 +88,9 @@ def test_resolve_treats_placeholder_issue_zero_as_none(monkeypatch):
         monkeypatch.setattr(release_guard, "_read_task_issue_id", lambda key, _r=raw: _r)
         assert release_guard.resolve_session_task_issue(_user()) is None
     monkeypatch.setattr(release_guard, "_read_task_issue_id", lambda key: "#2225")
+    # Issue #6690 存在性探测：真实卡片存在 → 任务 Issue 可解析。
+    monkeypatch.setattr(release_guard, "_task_issue_card_exists",
+                        lambda key, rk, n: True)
     assert release_guard.resolve_session_task_issue(_user()) == 2225
 
 

@@ -149,6 +149,9 @@ def test_fail_open_is_counted_and_logged(monkeypatch, caplog):
 def test_guard_still_blocks_mismatched_issue(monkeypatch):
     """回归：域路由修好后，任务 Issue 可解析，跨 Issue 正文写入仍返回 409。"""
     monkeypatch.setattr(release_guard, "_read_task_issue_id", lambda key: "#3811")
+    # Issue #6690 存在性探测：卡片存在，任务 Issue 维持可解析。
+    monkeypatch.setattr(release_guard, "_task_issue_card_exists",
+                        lambda key, rk, n: True)
     user = {"auth_type": "session_token", "agent_type": "coding", "session_key": "t_3811"}
     assert release_guard.resolve_session_task_issue(user) == 3811
     ok, msg = release_guard.check_issue_consistency(
