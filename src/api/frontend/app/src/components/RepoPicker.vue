@@ -8,7 +8,7 @@
     <div class="rp-toolbar">
       <select v-if="projects.length > 1" v-model="projectFilter" class="rp-input rp-project">
         <option value="">{{ tp('repo_picker_all_projects') }}</option>
-        <option v-for="p in projects" :key="p.project_id" :value="p.project_id">
+        <option v-for="p in projects" :key="optionValue(p)" :value="optionValue(p)">
           {{ projectName(p) }}
         </option>
       </select>
@@ -83,6 +83,13 @@ function projectName(p) {
   return n || tp('repo_picker_personal_space')
 }
 
+// 个人空间分组的 project_id 是空串，与「全部项目」的 option value 撞车——
+// 选「个人空间」等同不过滤。给个人空间独立哨兵：下拉取值与筛选都认它。
+const PERSONAL = '__personal__'
+function optionValue(p) {
+  return p.is_personal || !p.project_id ? PERSONAL : p.project_id
+}
+
 const loading = ref(false)
 const projects = ref([])
 const projectFilter = ref('')
@@ -139,7 +146,12 @@ const visibleRepos = computed(() => {
   const pid = projectFilter.value
   const q = search.value.trim().toLowerCase()
   return allRepos.value.filter((r) => {
-    if (pid && r._project_id !== pid) return false
+    if (pid === PERSONAL) {
+      // 个人空间 = 不属于任何项目的仓库（分组 project_id 为空串）。
+      if (r._project_id) return false
+    } else if (pid && r._project_id !== pid) {
+      return false
+    }
     if (!q) return true
     return (
       String(r.full_name || '').toLowerCase().indexOf(q) >= 0 ||

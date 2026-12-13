@@ -253,6 +253,22 @@ def test_create_primary_unknown_falls_back_to_sorted_first(monkeypatch):
     assert _cred_row(cid)[0] == "gitcode:" + _PREFIX + "pf/a"
 
 
+def test_prefixed_primary_exact_miss_keeps_platform_line():
+    """带前缀的显式主仓精确未命中时不得退到裸名比较（审查 Consider）。
+
+    集合里只有另一平台的同名仓时，裸名回退会把主仓挂到错的平台行；
+    精确未命中即交回排序兜底。
+    """
+    from src.domains.mgmt.routes.settings import _order_repo_keys_by_primary
+    keys = ["github:" + _PREFIX + "same/repo", "gitcode:" + _PREFIX + "other/repo"]
+    out = _order_repo_keys_by_primary(keys, primary_repo_key="gitlab:" + _PREFIX + "same/repo")
+    assert out[0] == "gitcode:" + _PREFIX + "other/repo", (
+        "带前缀主仓未精确命中集合时必须落排序兜底，"
+        "而不是借裸名同源命中另一平台的同名仓")
+    out_hit = _order_repo_keys_by_primary(keys, primary_repo_key="github:" + _PREFIX + "same/repo")
+    assert out_hit[0] == "github:" + _PREFIX + "same/repo", "精确命中时主仓语义保持"
+
+
 def test_scope_change_preserves_old_primary():
     user = _seed_user("scope-keep", [_PREFIX + "s1/a", _PREFIX + "s1/b"])
     cid = _mk_cred("scope-keep", scope="repo", owner_id=_PREFIX + "s1/a",
@@ -389,6 +405,27 @@ def test_repo_options_groups_personal_space_with_empty_org():
     assert projects[""]["project_name"] == ""
     assert [r["repo_key"] for r in projects[""]["repos"]] == ["gitcode:" + _PREFIX + "optp/a"]
     assert team in projects
+
+
+def test_repo_options_personal_group_carries_sentinel_flag():
+    """个人空间分组必须带 is_personal=True（项目侧 False）。
+
+    个人空间分组的 project_id 是空串，与前端「全部项目」选项的 value 撞车；
+    没有该标志时前端无法把「个人空间」映射成独立哨兵，选它等同不过滤。
+    """
+    porg = _PREFIX + "porg-sent"
+    team = _PREFIX + "org-sent"
+    _seed_personal_org(porg, "P-SENT")
+    _seed_org(team, "TeamSent")
+    _seed_managed("gitcode:" + _PREFIX + "sentp/a", "")
+    _seed_managed("gitcode:" + _PREFIX + "sentt/a", team)
+    user = _seed_user("options-sentinel", [_PREFIX + "sentp/a", _PREFIX + "sentt/a"])
+    user["org_id"] = porg
+    out = runtime_credential_repo_options(org_id=porg, project_id="", cid="", user=user)
+    projects = {p["project_id"]: p for p in out["projects"]}
+    assert projects[""]["is_personal"] is True
+    assert projects[""]["repos"], "个人空间分组必须真实列出无项目仓库"
+    assert projects[team]["is_personal"] is False
 
 def test_create_team_org_allows_repo_from_other_project_as_primary(monkeypatch):
     _seed_org(_PREFIX + "org-team", "Team")

@@ -110,12 +110,13 @@ def _order_repo_keys_by_primary(repo_keys, primary_repo_key: str = "",
         _t = (target or "").strip()
         if not _t:
             return ""
-        # 显式值带平台前缀 → 精确命中同平台仓；裸名才退到跨平台比较，
-        # 否则同名仓命名另一平台时会挂到集合里的另一行。
+        # 显式值带平台前缀 → 精确命中同平台仓；未命中即返回空（交给原主仓/
+        # 排序兜底），不再退到裸名比较——否则同名仓在另一平台时会挂错主仓。
         if ":" in _t:
             for k in keys:
                 if k == _t:
                     return k
+            return ""
         for k in keys:
             if bare_matches(k, from_repo_key(_t)) or from_repo_key(k) == from_repo_key(_t):
                 return k
@@ -3217,6 +3218,9 @@ def runtime_credential_repo_options(org_id: str = "", project_id: str = "",
         _g = _groups.setdefault(_r_org, {
             "project_id": _r_org,
             "project_name": (_r.get("org_name") or "").strip(),
+            # 个人空间分组 project_id 为空，与「全部项目」选项撞 value——
+            # 显式标注 is_personal，前端据此映射独立哨兵做筛选。
+            "is_personal": not _r_org,
             "repos": [],
         })
         _key = str(_r.get("repo_key") or "")
