@@ -1198,7 +1198,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
         # 口径对 uuid7 组织恒 ValueError→0，会把非个人组织引擎误落未归属 '0'，
         # 与可见性判定的 _org_key 口径分叉。这里复用 settings._org_key 统一归一为
         # 可比较字符串（哨兵族 ''/'0'/'None'/0/None 折叠 ''，其余去空白原样保留）。
-        from src.domains.mgmt.routes.settings import _org_key
+        from src.kernel.org_scope import normalize_org_id as _org_key  # kernel 叶子单源（替代 mgmt 路由层薄包装，QA A8）
         _raw_org = cred_row[4] if cred_row else None
         cred_org_id = _org_key(_raw_org)
         if cred_scope == "user" and cred_row and cred_row[1]:
@@ -4558,7 +4558,7 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
       由前端依据 degraded 区分「确实无引擎」与「查询失败」，不做误引导。
     """
     from src.domains.mgmt.public import get_server_base_url  # 跨域走 owner public
-    from src.domains.mgmt.routes.settings import _org_key  # 同源 org 归一（Issue #6073 F3）
+    from src.kernel.org_scope import normalize_org_id as _org_key  # kernel 叶子单源（Issue #6073 F3，QA A8）
     from src.domains.runtime.engine.executor import discover_backends
     from src.kernel.repo_key import from_repo_key
 

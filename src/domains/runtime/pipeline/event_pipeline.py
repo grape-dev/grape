@@ -1581,7 +1581,7 @@ def _select_online_engine_for_org(rows, repo_org_id, is_personal_org):
     - 个人组织/无组织：允许未归属哨兵族与本组织引擎（兼容全局）。
     rows 元素为 (id, name, org_id) 三元组，保持传入顺序即优先级。
     """
-    from src.domains.mgmt.routes.settings import _org_key
+    from src.kernel.org_scope import normalize_org_id as _org_key  # kernel 叶子单源（替代 mgmt 路由层薄包装，QA A8）
     self_key = _org_key(repo_org_id)
     strict = bool(repo_org_id) and not is_personal_org
     for row in rows or []:
