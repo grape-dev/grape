@@ -3234,6 +3234,8 @@ _business_probe_cache: dict = {}        # base -> (ts, ok, detail, ttl)
 _business_probe_fail_streak: dict = {}  # base -> 连续真实探测失败次数
 
 # Issue #6700：guard 失败日志按基址 60s 固定窗口采样（复用 log_dedupe.WindowDeduper）。
+# 来源=五源登记：<undecided: 需要 guard 失败按基址的触发频率分布测量来收敛窗口
+# （过短→同一基址重复采样丢失降噪收益，过长→新基址失败被误去重）>。当前 60.0 为临时工作值。
 _guard_log_deduper = WindowDeduper(window_seconds=60.0)
 
 # Issue #6700：升级告警只在跨过阈值时发一次；归因变化也算状态跃迁。

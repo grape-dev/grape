@@ -39,6 +39,9 @@ def _now_iso() -> str:
 
 
 def retry_limit() -> int:
+    # 来源=五源登记：<undecided: 需要 silent_timeout_sigterm 重派后二次成功率实测来收敛上限
+    # （过高→无效重派放大负载，过低→瞬时恢复机会被浪费）>。
+    # 当前 1 为临时工作值。env TERMINATION_REDISPATCH_LIMIT 可覆盖（下限 1）。
     try:
         return max(1, int(os.environ.get("TERMINATION_REDISPATCH_LIMIT", "1")))
     except (TypeError, ValueError):
