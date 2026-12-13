@@ -7,6 +7,7 @@ worker 注册载荷里的 `env_visibility` 经 `runtime_register` 写进 `agent_
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 import uuid
 
@@ -63,10 +64,13 @@ def _mk_cred() -> int:
     会把本用例刚造的凭据连行一起删掉（实测 credential=None）。用 7000000+ 段避开
     共享数据库里所有固定 id（9731/9761/900001…）与按名字前缀清理的集合。
     """
-    import sqlite3
-    import time as _t
     _attempts = []
+    _retry_after = 0.0
     for _ in range(20):
+        if _retry_after:
+            # 退避必须在 db_lock 之外：持锁 sleep 会阻塞同进程其它线程/用例的落库。
+            time.sleep(_retry_after)
+            _retry_after = 0.0
         cid = 7_000_000 + int(uuid.uuid4().int % 900_000)
         with db_lock:
             try:
@@ -81,10 +85,10 @@ def _mk_cred() -> int:
             except sqlite3.IntegrityError as exc:  # 只可能撞主键/唯一键
                 db.rollback()
                 _attempts.append(str(exc))
-            except sqlite3.OperationalError as exc:  # 库忙/表被重命名：短暂退避后重试
+            except sqlite3.OperationalError as exc:  # 库忙/表被重命名：出锁后短暂退避
                 db.rollback()
                 _attempts.append(str(exc))
-                _t.sleep(0.05)
+                _retry_after = 0.05
     raise RuntimeError(
         f"could not allocate test credential id after 20 attempts: {_attempts[-3:]}")
 
