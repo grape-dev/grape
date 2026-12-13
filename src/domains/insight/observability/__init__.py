@@ -222,6 +222,12 @@ _install_webhook_metrics(registry)
 from src.kernel.user_attribution_metrics import install as _install_user_attribution_metrics
 
 _install_user_attribution_metrics(registry)
+# Issue #6677：推送凭据健康状态指标（grape_credential_health_total{provider,health}）——
+# 「凭据过期/撤权」此前只有逐仓 UI 徽标与 INFO 日志，无法聚合与告警；用户名与令牌
+# 不进 label。deploy/alerts.yml 的 GrapeCredentialHealthDegraded 以此为源。
+from src.kernel.credential_health_metrics import install as _install_credential_health_metrics
+
+_install_credential_health_metrics(registry)
 # Issue #3740：RepoBotToken 历史列回落 counter。降噪后日志不再承担全量计数，
 # 回落规模与仓库分布由 grape_repo_bot_legacy_fallback_total{provider,repo} 兜底。
 from src.kernel.repo_bot_observability import install as _install_repo_bot_observability

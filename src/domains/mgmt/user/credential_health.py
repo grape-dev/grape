@@ -40,6 +40,15 @@ _BOT_STATUS_ALIAS = {"invalid": HEALTH_EXPIRED}
 BOT_STATUS_INACTIVE = frozenset({HEALTH_EXPIRED, HEALTH_DENIED, "invalid"})
 
 
+
+def _record_health_metric(provider: str, health: str) -> None:
+    """观测计数（Issue #6677）：指标缺失/异常绝不影响凭据回流。"""
+    try:
+        from src.kernel.credential_health_metrics import record as _record
+        _record(provider, health)
+    except Exception:  # noqa: BLE001
+        pass
+
 def normalize_bot_status(raw) -> str:
     """把库内 ``bot_token_status`` 归一到本模块词表（``invalid``→``expired``）。
 
@@ -121,6 +130,7 @@ def record_repo_use_failure(repo_key: str, http_status, reason: str = "") -> "di
     _project_host_status(repo_key, host_uid if _host_path else "", provider,
                          _HOST_STATUS[health], _reason)
     log.info(f"credential_health: {repo_key} push credential -> {health}")
+    _record_health_metric(provider, health)
     return push_credential_health_for_repo(repo_key)
 
 
@@ -276,6 +286,7 @@ def push_credential_health_for_repo(repo_key: str, cache: "dict | None" = None) 
             out["push_credential_health"] = _expiry_hint(expires_at) or HEALTH_UNKNOWN
         out["expires_at"] = expires_at
         out["checked_at"] = snap["checked_at"]
+        _record_health_metric(provider, out["push_credential_health"])
         return out
 
     # 路径 A：仓库级 bot 凭据（状态沿用 managed_repos.bot_token_status）

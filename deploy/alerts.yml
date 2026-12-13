@@ -936,3 +936,15 @@ groups:
         annotations:
           summary: "Runtime credential rejections (reason={{ $labels.reason }}, >5/10m)"
           description: "More than 5 runtime API requests were rejected in 10 minutes because the provided rta_ credential was invalid or inactive (reason={{ $labels.reason }}), sustained for 5 minutes. Usually an unregistered / decommissioned worker keeps retrying with a revoked credential. Look up `grape_t_obs_runtime_credential_rejects` by (token_fp, ip, path) to identify the host and endpoint, then stop that worker and revoke/clean the stale credential. See Issue #3751."
+
+      # Issue #6677：推送凭据健康状态聚集（过期/撤权）。阈值
+      # <undecided: 缺凭据失效分布与告警信噪比实测>，先按「10 分钟内 >=3 次观测」占位；
+      # 维度 provider+health，用户名/令牌不进 label。
+      - alert: GrapeCredentialHealthDegraded
+        expr: sum by (provider, health) (increase(grape_credential_health_total{health=~"expired|denied"}[10m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Push credential health degraded ({{ $labels.provider }} / {{ $labels.health }})"
+          description: "{{ $value }} degraded push-credential observations in the last 10 minutes. Check managed_repos.host_status and user_credentials.health, then ask hosts to rebind the PAT."
