@@ -4435,6 +4435,29 @@ def _sb_cred_brief_map() -> dict:
         return {}
 
 
+def _sb_provider_ids_by_name(name: str) -> list[str]:
+    """provider 名 → grape_t_sandbox_provider_config.id 列表（id 为 UUIDv4 TEXT）。
+
+    provider 名的两种历史语义都兼容（与 GET /sandbox-providers 的 name 同源）：
+      · 凭据 brief 名（runtime_credentials.name，经 _sb_cred_brief_map）
+      · platform 字符串（老 key_file 时代的 provider 标识）
+    无匹配返回空列表——调用方按 WHERE 1=0 处理（GT-STT-03 空集互等语义）。
+    该表按 platform 标识、无 provider 列（grape#6666）；id 一律以字符串原样
+    传出，provider_id 列同为 TEXT，禁止对 UUID 主键做 int() 强转。
+    """
+    from src.kernel.bulk_read import reader
+    _sb_brief = _sb_cred_brief_map()
+    out: list[str] = []
+    with reader() as c:
+        c.execute("SELECT id, platform, runtime_credential_id FROM grape_t_sandbox_provider_config")
+        for r in c.fetchall():
+            b = _sb_brief.get(int(r[2] or 0)) if r[2] else None
+            nm = (b[0] if b else "") or ""
+            if nm == name or (r[1] or "") == name:
+                out.append(str(r[0]))
+    return out
+
+
 def _sb_cred_report_owner(cred_id: int, user) -> bool:
     """[沙箱凭据] 判定当前用户是否为「沙箱凭据上报 Provider」的管理者（i7 移植）：
 
@@ -4551,8 +4574,15 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
         else:
             # 前端用户：返回全部模板（管理界面需展示所有模板）
             if provider:
-                base_where = "WHERE provider=?"
-                base_params = [provider]
+                # [删 provider 列] 字符串筛选改 provider_id 解析（grape#6666）
+                _pids = _sb_provider_ids_by_name(provider)
+                if _pids:
+                    _ph = ",".join("?" * len(_pids))
+                    base_where = f"WHERE provider_id IN ({_ph})"
+                    base_params = _pids
+                else:
+                    base_where = "WHERE 1=0"
+                    base_params = []
             else:
                 base_where = ""
                 base_params = []
@@ -4650,7 +4680,7 @@ def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(requ
             "engines, preinstalled, disk_size_mb, enabled, created_at, updated_at, created_by, updated_by) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             # 新建模板默认 enabled=1（用户显式创建即生效；启用/禁用走操作栏 toggle）
-            (tpl_id, body.name, _provider_name, body.provider_id, body.template_id, body.alias, body.description,
+            (tpl_id, body.name, body.provider_id, body.template_id, body.alias, body.description,
              "[]", body.preinstalled, body.disk_size_mb, 1,
              _now, _now, user.get("username", ""), user.get("username", "")))
         db.commit()
@@ -5371,7 +5401,8 @@ def update_provider_config(provider: str, body: dict, user: dict = Depends(requi
 
     with db_lock:
         c = db.cursor()
-        c.execute("SELECT id, api_key_enc FROM grape_t_sandbox_provider_config WHERE provider=?", (provider,))
+        # [2026-12-12 修复] provider 参数是 platform 名；该表无 provider 列（grape#6666）
+        c.execute("SELECT id, api_key_enc FROM grape_t_sandbox_provider_config WHERE platform=?", (provider,))
         row = c.fetchone()
         # enabled 处理：传了值 → 覆盖；没传 → 保留 DB 旧值（UPDATE）/ 默认 1（INSERT）
         enabled_val = body.get("enabled")
@@ -5393,15 +5424,12 @@ def update_provider_config(provider: str, body: dict, user: dict = Depends(requi
                     (endpoint, api_key_enc, extra_json, user["username"], row[0]),
                 )
         else:
-            # 新增行
-            api_key_plain = body.get("api_key") or ""
-            api_key_enc = encrypt(api_key_plain) if api_key_plain else ""
-            from src.kernel.sandbox_uid import new_row_uid as _nru_pc
-            c.execute(
-                "INSERT INTO grape_t_sandbox_provider_config (id, endpoint, api_key_enc, extra_config, enabled, updated_by) "
-                "VALUES (?,?,?,?,?,?)",
-                (_nru_pc(), endpoint, api_key_enc, extra_json, 1 if enabled_val is None or enabled_val else 0, user["username"]),
-            )
+            # 新增行：runtime_credential_id 为 NOT NULL 且无默认，此处 body 无凭据可写。
+            # Provider 只能由平台凭据上报创建，故拒绝而不是落一行无凭据配置。
+            raise HTTPException(status_code=404, detail={
+                "code": 404,
+                "message": f"provider 配置不存在: {provider}；请先通过平台凭据创建 Provider 后再更新",
+            })
         db.commit()
     log.info(f"provider config updated: user={user['username']} provider={provider}")
     return {"provider": provider, "message": "配置已更新"}
