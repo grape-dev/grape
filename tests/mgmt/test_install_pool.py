@@ -324,6 +324,50 @@ class TestPendingClaim:
         assert r.json()["task"] is None
         assert _host_row(hid) == before  # zero host-table writes on idle poll
 
+    def test_rejected_report_warn_dedupes_by_value(self, client, monkeypatch):
+        """Issue #6667 验收 4：claim 每 30s 一轮，同一被拒自报值只 warn 一次，
+        取值变化再 warn（定位够用、不刷屏）。"""
+        from src.domains.mgmt.routes import install as _ir
+        monkeypatch.setattr(_ir, "_server_config", lambda: {
+            "server_base_url": "https://grape.example.com",
+        })
+        _cleanup_tables()
+        machine_tok = "rta_machine_reject_1"
+        cred = _insert_user_credential(machine_tok, "machine-reject-1", cred_type="pull")
+        hid = _insert_host("reject-host", cred)
+        monkeypatch.setattr(_ir, "_LAST_REJECT_WARN", {})
+        monkeypatch.setattr(_ir, "_LAST_DECISION", ())
+        warns = []
+
+        class _Rec:
+            def warning(self, msg, *a, **k):
+                warns.append(msg)
+
+            def info(self, msg, *a, **k):
+                pass
+
+            def error(self, msg, *a, **k):
+                pass
+
+        monkeypatch.setattr(_ir, "log", _Rec())
+        headers = {"Authorization": f"Bearer {machine_tok}"}
+
+        def _poll(server_url):
+            r = client.get("/api/install/pending", headers=headers,
+                           params={"server_url": server_url})
+            assert r.status_code == 200, r.text
+
+        _poll("http://evil1.example.com:8080")
+        _poll("http://evil1.example.com:8080")
+        assert len(warns) == 1, warns
+        assert "outside the allowlist" in warns[0] and "evil1.example.com" in warns[0]
+        _poll("http://evil2.example.com:8080")
+        assert len(warns) == 2, warns
+        assert "evil2.example.com" in warns[1]
+        # 去噪状态按 host 键控；落回白名单内自报清掉条目（值合法时不再残留）
+        _poll("https://grape.example.com")
+        assert _ir._LAST_REJECT_WARN == {}
+
     def test_host_cred_alive_accepts_iso_tz_timestamp(self, client):
         """e2e 2026-12-05 (MySQL backend): last_seen_at comes back tz-aware ISO
         ('2026-12-05T04:11:52.341926+00:00'); the alive check must parse it,

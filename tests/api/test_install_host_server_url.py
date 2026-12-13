@@ -265,3 +265,69 @@ def test_self_reported_origin_outside_fallback_is_rejected(monkeypatch):
     value, warn = install._resolve_reported("https://evil.example.com:443", urls)
     assert value == ""
     assert "outside the allowlist" in warn and "evil.example.com" in warn
+
+
+def _log_recorder():
+    warns, infos = [], []
+
+    class _Rec:
+        def warning(self, msg, *a, **k):
+            warns.append(msg)
+
+        def info(self, msg, *a, **k):
+            infos.append(msg)
+
+    return _Rec(), warns, infos
+
+
+# ---------------------------------------------------------------------------
+# QA 复审（PR #3715）：验收 4 去噪断言补齐 + 显式口径/告警文案/降级可观测
+# ---------------------------------------------------------------------------
+
+def test_unset_decision_warns_on_every_poll(monkeypatch):
+    """kind=unset 是配置缺陷：常态每轮 claim 都打 warning（不走变化去噪）。"""
+    from src.kernel import config as kcfg
+    from src.domains.mgmt.user import db as user_db
+    monkeypatch.setattr(kcfg, "read_server_config", lambda: {}, raising=False)
+    monkeypatch.setattr(user_db, "get_server_base_url", lambda: "", raising=False)
+    monkeypatch.setattr(install, "_LAST_DECISION", ())
+    rec, warns, _infos = _log_recorder()
+    monkeypatch.setattr(install, "log", rec)
+    install._install_base_urls()
+    install._install_base_urls()
+    assert len(warns) == 2, warns
+    for msg in warns:
+        assert "kind=unset" in msg
+        # 告警文案列全可回落键（含 browser_callback_url）
+        assert "browser_callback_url" in msg
+
+
+def test_explicit_whitespace_only_values_do_not_suppress_fallback(monkeypatch):
+    """纯空白键值不算显式配置（与 _primary_base 同口径）：仍回落 meta.server_base_url。"""
+    from src.kernel import config as kcfg
+    from src.domains.mgmt.user import db as user_db
+    monkeypatch.setattr(kcfg, "read_server_config", lambda: {
+        "install_host_base_urls": ["  "],
+        "install_host_base_url": "  ",
+        "browser_callback_url": " ",
+        "server_base_url": "",
+    }, raising=False)
+    monkeypatch.setattr(user_db, "get_server_base_url",
+                        lambda: "https://meta-only.example.com", raising=False)
+    monkeypatch.setattr(install, "_DETECT_LOCAL_IPS", False)
+    urls = install._install_base_urls()
+    assert urls == ["https://meta-only.example.com:443"]
+
+
+def test_fallback_base_meta_unreadable_leaves_a_traceable_log(monkeypatch):
+    """meta 读取异常不得静默吞掉：至少一条可检索日志 + 回落空。"""
+    from src.domains.mgmt.user import db as user_db
+
+    def _boom():
+        raise RuntimeError("meta store down")
+
+    monkeypatch.setattr(user_db, "get_server_base_url", _boom, raising=False)
+    rec, warns, _infos = _log_recorder()
+    monkeypatch.setattr(install, "log", rec)
+    assert install._fallback_base() == ""
+    assert any("server_base_url unreadable" in m for m in warns), warns
