@@ -1,4 +1,4 @@
-# auth 能力覆盖：复盘与规则
+﻿# auth 能力覆盖：复盘与规则
 
 ## 现象
 
@@ -71,4 +71,4 @@ python scripts/authz_demo.py --api-key-demo
 - **部署后**：`deploy3db.sh` 跑 `scripts/authz_reconcile.py --only-add --apply`，只补不删，失败只告警；
 - **每日兜底**：`grape-authz-reconcile.timer` 每天 04:10 跑同一命令；
 - **全量清理**：`--apply`（含撤销、个人空间非 owner 清理）只人工执行，跑前 dump；
-- 业务钩子（组织/成员变更即时同步）仍是第二阶段，未实现。
+- **业务钩子**：建组织、加成员、改角色、移除成员时 best-effort 同步（失败不阻断，日对账兜底）。

@@ -120,6 +120,16 @@ _mg_db = _MgmtDbProxy()
 db = _mg_db
 
 
+def _authz_sync():
+    """authz 是可选内嵌能力；导入/执行失败都不能影响组织业务。"""
+    try:
+        from src.domains.authz import membership_sync
+        return membership_sync
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"authz membership_sync unavailable: {_e}")
+        return None
+
+
 def create_org(name: str, slug: str, owner_id: str, description: str = "",
                is_personal: int = 0, extra_fields: dict | None = None) -> dict | None:
     """创建组织并添加创建者为 owner。D105 第三批：org.id 用 uuid7_str 显式生成
@@ -155,6 +165,9 @@ def create_org(name: str, slug: str, owner_id: str, description: str = "",
                 (org_id, owner_id)
             )
             db.commit()
+        _sync = _authz_sync()
+        if _sync:
+            _sync.sync_owner(org_id, owner_id)
         org = get_org(org_id)
         if org and not is_personal:
             _seed_org_overview_basic(org)
@@ -310,7 +323,12 @@ def add_org_member(org_id: str, user_id: str, role: str = "member",
                 (org_id, user_id, role, invited_by)
             )
             db.commit()
-            return c.rowcount > 0
+            ok = c.rowcount > 0
+            if ok:
+                _sync = _authz_sync()
+                if _sync:
+                    _sync.sync_member(org_id, user_id, role)
+            return ok
     except Exception as e:
         log.warning(f"add_org_member failed: {e}")
         return False
@@ -325,7 +343,12 @@ def update_member_role(org_id: str, user_id: str, role: str) -> bool:
             (role, org_id, user_id)
         )
         db.commit()
-        return c.rowcount > 0
+        ok = c.rowcount > 0
+        if ok:
+            _sync = _authz_sync()
+            if _sync:
+                _sync.sync_member(org_id, user_id, role)
+        return ok
 
 
 def remove_org_member(org_id: str, user_id: str) -> bool:
@@ -347,6 +370,9 @@ def remove_org_member(org_id: str, user_id: str) -> bool:
             (org_id, user_id)
         )
         db.commit()
+        _sync = _authz_sync()
+        if _sync:
+            _sync.remove_member(org_id, user_id)
         return True
 
 
