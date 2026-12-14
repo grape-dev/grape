@@ -354,6 +354,13 @@ jobs:
         # 本步骤与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_6063_platform_assets_no_pr.py
+      - name: Cloud sandbox asset decoupling + idempotent repo ensure regression (issue #5452)
+        # Issue #5452 复审 REQ-D15：平台资产（skill/project-info/knowledge）迁出 repo 根、
+        # 幂等 ensure_repo 的失败传染语义（REQ-D08：分支切换/迁移失败必须显式失败）、
+        # 遗留资产原子迁移与 bootstrap 结构化日志，此前只在本地跑；纳入门禁后改坏即变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5452_asset_decoupling.py \
+                            tests/runtime/test_cubesandbox.py
       - name: Claim health gate lock discipline regression
         # 认领健康闸的口径（锁外判定、每轮一次、按引擎 TTL 缓存、异常 fail-closed）只靠
         # 行为用例守护：没有 CI 入口时，把判定重新放回 db_lock 内也照样全绿。

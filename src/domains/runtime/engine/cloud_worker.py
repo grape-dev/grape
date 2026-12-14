@@ -129,6 +129,49 @@ def _forward_event_message(evt_type, data):
         return {"type": evt_type, "data": data}
     return None
 
+
+def _bootstrap_log_detail(*, elapsed_ms, repo_state: str, repo_dir: str,
+                          asset_root: str = "") -> str:
+    """Issue #5452：bootstrap 耗时结构化日志字段（key=value，可检索）。
+
+    ``repo_state`` ∈ ``empty``（repo 为空、可直接 clone）/ ``cloned``（复用已有
+    ``.git`` 工作树）。字段顺序稳定，便于日志检索与 AC4 样本核对。
+    """
+    fields = [
+        f"bootstrap_ms={int(elapsed_ms)}",
+        f"bootstrap_repo_state={repo_state or 'unknown'}",
+        f"bootstrap_repo_dir={repo_dir or '-'}",
+    ]
+    if asset_root:
+        fields.append(f"bootstrap_asset_root={asset_root}")
+    return " ".join(fields)
+
+
+async def _cloud_repo_state(sandbox) -> str:
+    """Issue #5452 AC4：repo 就绪状态探针（``cloned`` / ``empty`` / ``unknown``）。
+
+    优先走 adapter 公共 ``repo_state()``；旧实现仅暴露私有 ``_is_repo_cloned``
+    时兼容回退。探针缺席（DevBox / bwrap / NullSandbox）记 ``unknown``，不把
+    「无法探测」写成「空目录可直接 clone」的伪事实（复审 F4）。
+    """
+    _public = getattr(sandbox, "repo_state", None)
+    if callable(_public):
+        try:
+            return await asyncio.to_thread(_public)
+        except Exception as _e:  # noqa: BLE001
+            log.warning(f"bootstrap repo probe failed: {_e}")
+            return "unknown"
+    _probe = getattr(sandbox, "_is_repo_cloned", None)
+    if not callable(_probe):
+        return "unknown"
+    try:
+        return "cloned" if await asyncio.to_thread(_probe) else "empty"
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"bootstrap repo probe failed: {_e}")
+        return "unknown"
+
+
+# Python 版本守卫（和 agent.py 一致）
 if sys.version_info < (3, 10):
     print(f"cloud_worker requires Python >= 3.10 (got {sys.version.split()[0]}).", file=sys.stderr)
     sys.exit(1)
@@ -1296,6 +1339,8 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         return {"_error": _cu_msg, "_error_code": "credential_username_mismatch",
                 "_started": False, "detail": _ctx.clone_identity_error[:400]}
 
+    # 5. 走 prepare()——统一安全策略（不再直接调 provider.create_sandbox）
+    _bootstrap_t0 = time.monotonic()  # Issue #5452：bootstrap 耗时起点（建箱前）
     from src.domains.runtime.agents.sandbox import sandbox_manager
     _sandbox = None
     try:
@@ -1547,6 +1592,21 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         except SkillMaterializeError as e:
             await _log("skill_fail", f"err={e}")
             return {"_error": f"skill materialize failed: {e}"}
+        finally:
+            # Issue #5452 AC4：bootstrap 耗时结构化日志（建箱 → repo/资产就绪）。
+            # 挂在 finally 上——物化失败样本同样带 bootstrap_ms（复审 F4）；
+            # 探针缺席（DevBox/bwrap/NullSandbox 无 _is_repo_cloned）记 unknown，
+            # 不再把「无法探测」写成「空目录可直接 clone」的伪事实。
+            _repo_state = await _cloud_repo_state(_sandbox)
+            try:
+                await _log("bootstrap", _bootstrap_log_detail(
+                    elapsed_ms=(time.monotonic() - _bootstrap_t0) * 1000,
+                    repo_state=_repo_state,
+                    repo_dir=getattr(_sandbox, "repo_dir", "") or "",
+                    asset_root=getattr(_sandbox, "asset_dir", "") or "",
+                ))
+            except Exception as _ble:  # noqa: BLE001
+                log.warning(f"{_engine_tag}bootstrap log failed: {_ble}")
 
         # [看门狗 2026-11-12] #378 差异化静默超时注入——cloud_worker 走独立执行路径
         # (_cloud_execute_task)，agent.py _execute_task_impl 的注入块不经过这里，
