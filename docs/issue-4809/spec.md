@@ -18,7 +18,7 @@
 - 异常收尾顺序解耦：先 kill sandbox + 上报 `sandbox-status(killed)`，再上报任务 failed，二者独立重试。
 - 双向对账 sweeper：修复两类孤儿（sandbox 异常终态但 task 非终态；sandbox 台账 live（creating/running）但 task 终态/缺失且 last_activity 超阈值），判终态 + kill sandbox + 归还槽位。状态词表单源：任务态由 `kernel/task_states.py` 派生，沙箱态在 `kernel/sandbox_states.py` 单点定义、worker 账本与 sweeper 共用。
 - **主控直连平台杀箱的显式例外（REQ-D12 裁决登记）**：孤儿箱的属主 worker 按定义已失联（对账触发条件即「无人续租/无人上报」），「写操作委托在线 worker」的下发链对孤儿场景无对端可走——sweeper 在主控进程内经 provider 配置直连平台执行 kill 是本设计明示的兜底写路径，不是越权。约束与代价：①仅限已判死的孤儿行（逐箱复核台账最新态后才 kill，活行不动）；②失败不得静默——kill 失败归因进 `sandbox_slot_leaked` 的 reason 标签（`provider_config_error:*` 与平台不可达可分），下轮重试；③走 `mgmt.public.sandbox_provider_kill_config` 公共缝取配置，api_key 仅进程内解密、不落日志。人工强杀端点（`DELETE /cloud-sandboxes/{id}`）为既有同形态先例。
-- 可观测：`orphan_sandbox_running` / `task_state_desync` / `sandbox_slot_leaked` 三个计数指标（告警窗口覆盖 sweeper 扫描周期，20m 窗口为下限、待实测定标）。
+- 可观测：`orphan_sandbox_running` / `task_state_desync` / `sandbox_slot_leaked` 三个计数指标（告警窗口 ≥1.3× sweeper 扫描周期，默认 900s 周期下取 20m；待实测定标）。
 
 ## 验收标准
 - [ ] 注入 silent timeout：≤5 分钟内 task/event=failed、sandbox=killed、provider active 归零（终态上报重试路径）。

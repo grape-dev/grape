@@ -149,12 +149,15 @@ def _refresh_stale(last_refresh_at, now_iso, window_s) -> bool:
 
 
 def sandbox_orphan_reason(*, state, task_status, last_refresh_at, now_iso,
-                          window_s: int = DEFAULT_ORPHAN_WINDOW_S) -> str:
+                          window_s: int | None = None) -> str:
     """返回孤儿原因字符串；非孤儿返回空串。
 
     双条件（缺一不判，防 #4371 误杀）：
     1. 状态错位：沙箱台账仍 open（creating/running），但对应任务**已终态或不存在**；
     2. last_activity 超阈值：``last_refresh_at`` 距 now 超过 ``window_s``。
+
+    ``window_s`` 缺省走 ``orphan_window_s()``（与扫描周期同源派生）；显式传参
+    （sweeper 每轮读一次后传入、测试钉住 1800）优先。
 
     真实在跑任务（task 非终态，含 queued/pending_self_report）**直接豁免**——即使
     last_refresh 陈旧也不在此处杀箱，须先由 task 侧 sweeper 收敛任务状态，下一轮再按
@@ -168,13 +171,14 @@ def sandbox_orphan_reason(*, state, task_status, last_refresh_at, now_iso,
     missing = task == ""
     if not (terminal or missing):
         return ""  # 真实在跑（含未知活跃态）→ 豁免
-    if not _refresh_stale(last_refresh_at, now_iso, window_s):
+    if not _refresh_stale(last_refresh_at, now_iso,
+                          window_s if window_s is not None else orphan_window_s()):
         return ""  # 刚续租，给 worker 自己收尾的窗口
     return f"task_{'terminal' if terminal else 'missing'}+stale_refresh"
 
 
 def stale_running_orphan_reason(*, task_status, last_refresh_at, last_activity_at,
-                                now_iso, window_s: int = DEFAULT_ORPHAN_WINDOW_S) -> str:
+                                now_iso, window_s: int | None = None) -> str:
     """「任务仍 dispatched/running 但 worker 已死」孤儿判据（silent timeout 卡死兜底）。
 
     Task #4809 现场：worker 已判失败但终态回报丢失，task 一直 running 且
@@ -185,6 +189,8 @@ def stale_running_orphan_reason(*, task_status, last_refresh_at, last_activity_a
        ``CloudSandboxBase.refresh`` 每轮把续租时刻回写主控台账，这是活跃信号的生产者；
     2. 任务**最近一次执行消息**（``task_messages``）超窗口（心跳/产出都已停）。
 
+    ``window_s`` 缺省走 ``orphan_window_s()``（与扫描周期同源派生）；显式传参优先。
+
     真实在跑任务会持续续租沙箱 + 写执行消息，两条都不会超窗，因此豁免。
     判定集合只有 dispatched/running：``pending_self_report`` 等自报态由任务侧
     ``_sweep_pending_self_report_timeouts`` 收口，不在此杀箱。
@@ -192,8 +198,9 @@ def stale_running_orphan_reason(*, task_status, last_refresh_at, last_activity_a
     task = str(task_status or "").strip().lower()
     if task not in LIVE_TASK_STATES:
         return ""
-    if not _refresh_stale(last_refresh_at, now_iso, window_s):
+    _w = window_s if window_s is not None else orphan_window_s()
+    if not _refresh_stale(last_refresh_at, now_iso, _w):
         return ""
-    if not _refresh_stale(last_activity_at, now_iso, window_s):
+    if not _refresh_stale(last_activity_at, now_iso, _w):
         return ""
     return "task_running+stale_refresh+stale_activity"

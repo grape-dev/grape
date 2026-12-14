@@ -1090,7 +1090,6 @@ def test_state_refresh_index_migration_creates_and_verifies(monkeypatch):
     mig.verify_cloud_sandboxes_state_refresh_index()  # post_check 通过不抛
 
 
-
 def test_orphan_window_defaults_from_sweep_interval(monkeypatch):
     """REQ-D14：孤儿窗口缺省与扫描周期同源派生（2 × SWEEPER_INTERVAL_SECONDS）。
 
@@ -1116,3 +1115,36 @@ def test_orphan_window_defaults_from_sweep_interval(monkeypatch):
         if wv is not None:
             monkeypatch.setenv("CLOUD_SANDBOX_ORPHAN_WINDOW_S", wv)
         assert so.orphan_window_s() == expected, (iv, wv, so.orphan_window_s())
+
+
+def test_orphan_reason_window_default_derives_from_interval(monkeypatch):
+    """F2：reason 函数的 window_s 缺省走 orphan_window_s()（与扫描周期同源派生）。
+
+    旧形态缺省是固定 1800：调大周期后 reason 函数仍按 1800 判死。派生口径下
+    SWEEPER_INTERVAL_SECONDS=3600 的窗口是 7200s——2h 陈旧不判死、默认口径判死，
+    两条对照证明缺省真的走了派生链。
+    """
+    from src.kernel import sandbox_orphan as so
+
+    now = "2026-11-27T10:00:00+00:00"
+    three_hours_ago = "2026-11-27T07:00:00+00:00"
+    monkeypatch.delenv("CLOUD_SANDBOX_ORPHAN_WINDOW_S", raising=False)
+
+    monkeypatch.setenv("SWEEPER_INTERVAL_SECONDS", "7200")  # 派生窗口 14400s
+    assert so.sandbox_orphan_reason(
+        state="running", task_status="completed",
+        last_refresh_at=three_hours_ago, now_iso=now) == ""  # 3h < 14400s：不判死
+
+    monkeypatch.delenv("SWEEPER_INTERVAL_SECONDS", raising=False)  # 缺省 1800
+    assert so.sandbox_orphan_reason(
+        state="running", task_status="completed",
+        last_refresh_at=three_hours_ago, now_iso=now) != ""  # 3h > 1800s：判死
+
+    monkeypatch.setenv("SWEEPER_INTERVAL_SECONDS", "7200")
+    assert so.stale_running_orphan_reason(
+        task_status="running", last_refresh_at=three_hours_ago,
+        last_activity_at=three_hours_ago, now_iso=now) == ""
+    monkeypatch.delenv("SWEEPER_INTERVAL_SECONDS", raising=False)
+    assert so.stale_running_orphan_reason(
+        task_status="running", last_refresh_at=three_hours_ago,
+        last_activity_at=three_hours_ago, now_iso=now) != ""
