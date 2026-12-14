@@ -133,6 +133,41 @@ def main() -> int:
     for org in orgs:
         org_id = str(org["id"])
         scope = f"org:{org_id}"
+
+        # 个人空间：只保留 owner 的 org-owner；member/admin（含 API Key 主体）一律撤销
+        if int(org.get("is_personal") or 0) == 1:
+            owner_ref = f"grape:{org.get('owner_id') or ''}"
+            rows = db.conn().execute(
+                "SELECT b.id, s.external_ref, u.code FROM grape_t_auth_binding b"
+                " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+                " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
+                " WHERE b.scope_ref=? AND b.status='active'"
+                " AND u.code IN ('org-owner','org-admin','org-member')",
+                (scope,),
+            ).fetchall()
+            keep_owner = any(str(r["external_ref"]) == owner_ref and r["code"] == "org-owner"
+                             for r in rows)
+            if not keep_owner:
+                # 先补新 owner，再撤旧 owner：避免触发 LAST_OWNER_PROTECTED
+                actions["grant"] += 1
+                if args.apply:
+                    try:
+                        service.grant(owner_ref, "org-owner", scope, granted_by="system")
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"  WARN grant {owner_ref} org-owner {scope}: {exc}")
+            for r in rows:
+                if str(r["external_ref"]) == owner_ref and r["code"] == "org-owner":
+                    continue
+                affected.append({"scope": scope, "subject": str(r["external_ref"]),
+                                 "want": "org-owner", "have": [r["code"]]})
+                actions["revoke"] += 1
+                if args.apply:
+                    try:
+                        service.revoke(str(r["external_ref"]), r["code"], scope)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"  WARN revoke {r['external_ref']} {r['code']} {scope}: {exc}")
+            continue
+
         cur = db.conn().execute(
             "SELECT b.id, b.subject_id, u.code FROM grape_t_auth_binding b"
             " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
