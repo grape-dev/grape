@@ -1767,10 +1767,7 @@ def sweep_disk_retention_once() -> dict:
         cleaned += int(_oc.get("cleaned") or 0)
     except Exception as e:  # noqa: BLE001
         log.warning(f"sweeper opencode state.db retention failed: {e}")
-    try:
-        _sweep_worker_logs()
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"sweeper worker log rotation failed: {e}")
+    _sweep_worker_logs()
     state = "cleanup_failed" if failed else ""
     try:
         _mark_local_disk_pressure(state)
