@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -94,31 +94,37 @@
   body{background:#f5f5f7}
   .topbar{height:52px}
   section > h1{font-size:17px}
+  html,body{height:100%}\n  body{display:flex;flex-direction:column}\n  .mn{flex:1;min-height:0}\n  .ac__back{margin-left:auto;font-size:12px;padding:4px 12px}
+  .org-select{min-width:180px;border:0.5px solid var(--b);border-radius:10px;background:var(--c);color:var(--t);font-size:13px;font-weight:500;padding:5px 10px;min-height:32px}
 </style>
+<link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=3">
+<link rel="stylesheet" href="/static-vue/assets/css/app.css?v=12">
 </head>
 <body>
 
-<div class="topbar">
-  <button class="icon-btn" type="button" title="菜单" aria-label="菜单">☰</button>
-  <div class="page-title">权限设置</div>
-  <div class="grow"></div>
-  <a class="back-link" href="/">← 返回仓库大厅</a>
-  <div class="lang-toggle" id="langToggle">
-    <button class="lang-btn ac" type="button" data-lang="zh">中</button>
-    <button class="lang-btn" type="button" data-lang="en">EN</button>
+<div class="mn" id="mainView">
+<div class="tb" id="tb">
+  <a class="sb-toggle" id="sbToggle" onclick="return false" title="收起/展开侧边栏"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></a>
+  <div class="bc"><b>权限设置</b></div>
+  <div class="sp"></div>
+  <a id="tbBackHome" href="/" style="color:var(--t2);font-size:13px;text-decoration:none;cursor:pointer">← 返回仓库大厅</a>
+  <div class="lang-toggle" id="tbLangToggle" style="display:flex;align-items:center;gap:2px;padding:3px;border-radius:8px;border:1px solid var(--b);background:var(--c)">
+    <button class="lang-btn ac" type="button" style="padding:3px 12px;border-radius:999px;font-size:12px;font-weight:500;border:none;cursor:pointer;background:var(--a);color:#fff">中</button>
+    <button class="lang-btn" type="button" style="padding:3px 12px;border-radius:999px;font-size:12px;font-weight:500;border:none;cursor:pointer;background:none;color:var(--t2)">EN</button>
   </div>
-  <label class="org-pill" for="orgSel">🏢</label>
-  <select id="orgSel" class="org-select"></select>
-  <div class="user-pill" title="当前用户">
-    <span id="tbUserAvatar" class="user-avatar">U</span>
-    <span id="tbUserName">用户</span>
-    <span class="caret">▾</span>
-  </div>
+  <span style="font-size:14px">🏢</span>
+  <select id="orgSel" class="org-select" title="切换组织"></select>
+  <a id="tbUserBtn" style="display:flex;align-items:center;gap:6px;padding:5px 12px;border:0.5px solid var(--b);border-radius:10px;background:var(--c);color:var(--t);font-size:13px;font-weight:500;white-space:nowrap;max-width:180px" title="用户设置">
+    <span id="tbUserAvatar" style="width:20px;height:20px;border-radius:50%;background:var(--a);color:#fff;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;flex-shrink:0">U</span>
+    <span id="tbUserName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">用户</span>
+    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><polyline points="6 9 12 15 18 9"/></svg>
+  </a>
 </div>
+<div class="ct" id="pageContent">
+<div class="ac">
 
-<main class="ac">
   <div class="cd">
-    <div class="cd-h"><h2>权限设置</h2><a class="back-btn" href="/">← 返回工作台</a></div>
+    <div class="cd-h"><h2>权限设置</h2><button class="bt bt-o ac__back" type="button" onclick="location.href='/'">← 返回工作台</button></div>
     <div class="stabs">
       <a data-tab="org" class="ac">组织</a>
       <a data-tab="personal">个人</a>
@@ -276,7 +282,7 @@
     </div>
   </div>
 <datalist id="repoList"></datalist>
-  </main>
+  </div></div></div>
 
 <script>
 (function () {
