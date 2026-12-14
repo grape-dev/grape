@@ -33,12 +33,17 @@ from __future__ import annotations
 
 from typing import Any
 
+from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
+
 #: 每批回填上限（Spec：分页 ≤100/批，锁内只做短 UPDATE）
 #: 数值来源见 docs/issue-6125/pending-values.md（<undecided>：缺积压规模 × 单批持锁时长实测）。
 BATCH_LIMIT = 100
 #: 单次回填最多扫多少个仓（防御：极端场景同一登录名在几百个仓 miss）
 #: 数值来源见 docs/issue-6125/pending-values.md（<undecided>：缺跨仓 miss 数分布实测）。
 MAX_REPOS_PER_CALL = 100
+#: 台账可见面单次最多返回多少行（运营列表分页上限，独立于回填批量）。
+LIST_LIMIT_MAX = 500
 
 
 def _pub() -> Any:
@@ -75,7 +80,7 @@ def _norm_repo_key(repo_key: Any) -> str:
         from src.kernel.repo_key import to_repo_key
 
         return to_repo_key(raw) or raw
-    except Exception:  # pragma: no cover - repo_key 解析失败不阻断归属
+    except (ImportError, AttributeError, ValueError):  # pragma: no cover - repo_key 解析失败不阻断归属
         return raw
 
 
@@ -110,8 +115,7 @@ def upsert_pending(provider: Any, platform_login: Any, repo_key: Any = "") -> No
     try:
         _pub().exec_any("attribution_pending_upsert",
                         (_norm_provider(provider), login, _norm_repo_key(repo_key)))
-    except Exception as exc:  # noqa: BLE001 - 台账写失败不阻断事件处理
-        from src.kernel.config import log
+    except DB_ERRORS + (ImportError, AttributeError) as exc:  # 台账写失败不阻断事件处理
 
         log.warning(f"attribution_pending upsert failed (provider={provider!r}, login={login!r}): {exc}")
 
@@ -127,8 +131,7 @@ def has_pending(provider: Any, platform_login: Any) -> bool:
     try:
         row = _pub().read_one_any("attribution_pending_exists",
                                   (_norm_provider(provider), login))
-    except Exception as exc:  # noqa: BLE001
-        from src.kernel.config import log
+    except DB_ERRORS + (ImportError, AttributeError) as exc:
 
         log.warning(f"attribution_pending exists probe failed (login={login!r}): {exc}")
         return False
@@ -144,8 +147,7 @@ def unclaimed_rows(provider: Any, platform_login: Any, limit: int = BATCH_LIMIT)
     try:
         rows = _pub().read_all_any("attribution_pending_rows_by_login",
                                    (_norm_provider(provider), login, size))
-    except Exception as exc:  # noqa: BLE001
-        from src.kernel.config import log
+    except DB_ERRORS + (ImportError, AttributeError) as exc:
 
         log.warning(f"attribution_pending read failed (login={login!r}): {exc}")
         return []
@@ -154,12 +156,14 @@ def unclaimed_rows(provider: Any, platform_login: Any, limit: int = BATCH_LIMIT)
 
 def list_pending(provider: Any = "", limit: int = BATCH_LIMIT) -> list[dict]:
     """台账可见面：按最后 miss 时间倒序列出（provider 为空 = 全量）。"""
-    size = max(1, min(int(limit or BATCH_LIMIT), 500))
+    size = max(1, min(int(limit or BATCH_LIMIT), LIST_LIMIT_MAX))
     prov = _norm_provider(provider) if provider else ""
     try:
-        rows = _pub().read_all_any("attribution_pending_list", (prov, prov, size))
-    except Exception as exc:  # noqa: BLE001
-        from src.kernel.config import log
+        if prov:
+            rows = _pub().read_all_any("attribution_pending_list", (prov, size))
+        else:
+            rows = _pub().read_all_any("attribution_pending_list_all", (size,))
+    except DB_ERRORS + (ImportError, AttributeError) as exc:
 
         log.warning(f"attribution_pending list failed: {exc}")
         return []
@@ -180,8 +184,7 @@ def claim_by_login(provider: Any, platform_login: Any, user_id: Any) -> int:
     try:
         return int(_pub().exec_any("attribution_pending_claim",
                                    (uid, _norm_provider(provider), login)) or 0)
-    except Exception as exc:  # noqa: BLE001
-        from src.kernel.config import log
+    except DB_ERRORS + (ImportError, AttributeError) as exc:
 
         log.warning(f"attribution_pending claim failed (login={login!r}): {exc}")
         return 0
@@ -191,8 +194,7 @@ def _mark_backfilled(provider: str, login: str, repo_key: str, user_id: str, cou
     try:
         _pub().exec_any("attribution_pending_mark_backfilled",
                         (int(count or 0), user_id, provider, login, repo_key))
-    except Exception as exc:  # noqa: BLE001
-        from src.kernel.config import log
+    except DB_ERRORS + (ImportError, AttributeError) as exc:
 
         log.warning(f"attribution_pending mark failed (login={login!r}, repo={repo_key!r}): {exc}")
 
@@ -217,8 +219,7 @@ def backfill_from_pending(user_id: Any, provider: Any, platform_login: Any,
         return 0
     try:
         from src.domains.runtime import public as _rt
-    except Exception as exc:  # noqa: BLE001 - 无 runtime 域（worker 精简包）时静默降级
-        from src.kernel.config import log
+    except ImportError as exc:  # 无 runtime 域（worker 精简包）时静默降级
 
         log.warning(f"attribution backfill skipped (runtime public unavailable): {exc}")
         return 0
@@ -232,8 +233,7 @@ def backfill_from_pending(user_id: Any, provider: Any, platform_login: Any,
         filled = 0
         try:
             filled = int(_rt.backfill_issue_user_id_by_login(repo_key, login, uid, limit) or 0)
-        except Exception as exc:  # noqa: BLE001 - 单仓失败不影响其它仓
-            from src.kernel.config import log
+        except DB_ERRORS + (ImportError, AttributeError, ValueError) as exc:  # 单仓失败不影响其它仓
 
             log.warning(f"attribution backfill failed (repo={repo_key!r}, login={login!r}): {exc}")
         total += filled

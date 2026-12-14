@@ -19,8 +19,11 @@ install 前全部 no-op（worker 包不带 prometheus_client 也能 import），
 """
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 METRIC = "grape_credential_health_total"
 
@@ -33,6 +36,10 @@ HEALTH_OTHER = "other"
 
 HEALTHS = (HEALTH_OK, HEALTH_EXPIRED, HEALTH_DENIED, HEALTH_EXPIRING,
            HEALTH_UNKNOWN, HEALTH_OTHER)
+
+#: provider / repo label 的长度上界（与库列宽同口径：provider VARCHAR(32)，repo 191）
+_LABEL_MAX_LEN = 32
+_REPO_LABEL_MAX_LEN = 191
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
@@ -49,7 +56,7 @@ def install(registry: Any) -> bool:
                 continue
         try:
             from prometheus_client import Counter
-        except Exception:  # pragma: no cover - 依赖缺失时降级 no-op
+        except ImportError:  # pragma: no cover - 依赖缺失时降级 no-op
             return False
         try:
             counter = Counter(
@@ -76,7 +83,7 @@ def _norm_health(health: Any) -> str:
 
 def _norm_provider(provider: Any) -> str:
     p = str(provider or "").strip().lower()
-    if not p or len(p) > 32 or not p.isascii():
+    if not p or len(p) > _LABEL_MAX_LEN or not p.isascii():
         return "other"
     return p
 
@@ -90,5 +97,5 @@ def record(provider: Any = "", health: Any = "") -> None:
     for inst in insts:
         try:
             inst["counter"].labels(provider=p, health=h).inc()
-        except Exception:  # pragma: no cover
-            pass
+        except (ValueError, TypeError, AttributeError, RuntimeError) as e:  # pragma: no cover
+            log.debug(f"credential_health metric inc skipped: {e}")

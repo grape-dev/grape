@@ -111,6 +111,7 @@ import { repoKeyOf, providerFromRepoKey } from '../lib/repo-provider.js'
 // initialTab prop: 'gitcode'(默认) | 'llm'（仓库级 LLM 凭据子页签，#settings/llm 深链入口）。
 import { computed, onMounted, ref } from 'vue'
 import LlmCredManager from './LlmCredManager.vue'
+import { BROKEN_PUSH_HEALTH, PUSH_HEALTH } from '../lib/credential-health.js'
 
 const G = globalThis
 
@@ -209,9 +210,9 @@ const health = computed(() => {
 const pushHealth = computed(() => String((data.value && data.value.push_credential_health) || ''))
 const healthClass = computed(() => {
   const p = pushHealth.value
-  if (p === 'expired' || p === 'denied') return 'sv__health--danger'
+  if (BROKEN_PUSH_HEALTH.includes(p)) return 'sv__health--danger'
   const s = health.value.state
-  if (s === 'expired' || s === 'denied') return 'sv__health--danger'
+  if (s === PUSH_HEALTH.EXPIRED || s === PUSH_HEALTH.DENIED) return 'sv__health--danger'
   if (s === 'soon') return 'sv__health--warn'
   if (s === 'ok') return 'sv__health--ok'
   return 'sv__health--muted'
@@ -219,10 +220,10 @@ const healthClass = computed(() => {
 const healthText = computed(() => {
   const h = health.value
   const p = pushHealth.value
-  if (p === 'expired') return '⚠️ ' + t('settings.credentials.health_expired')
-  if (p === 'denied') return '⚠️ ' + t('settings.credentials.health_denied')
-  if (h.state === 'expired') return '⚠️ ' + t('settings.credentials.health_expired')
-  if (h.state === 'denied') return '⚠️ ' + t('settings.credentials.health_denied')
+  if (p === PUSH_HEALTH.EXPIRED) return '⚠️ ' + t('settings.credentials.health_expired')
+  if (p === PUSH_HEALTH.DENIED) return '⚠️ ' + t('settings.credentials.health_denied')
+  if (h.state === PUSH_HEALTH.EXPIRED) return '⚠️ ' + t('settings.credentials.health_expired')
+  if (h.state === PUSH_HEALTH.DENIED) return '⚠️ ' + t('settings.credentials.health_denied')
   if (h.state === 'soon')
     return '⚠️ ' + t('settings.credentials.health_soon', { days: h.days })
   if (h.state === 'ok') return t('settings.credentials.health_ok')

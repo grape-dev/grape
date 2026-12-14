@@ -408,6 +408,84 @@ def _attribution_hit(key: tuple, uid, outcome: str, provider: str,
     return uid
 
 
+def _attribution_identity_lookup(provider: str, norm: str, login: str):
+    """S51 身份优先归属：``external_identities`` 命中即权威（锁外读）。
+
+    #6126：先归一值后原样值（同一归一值口径，空白/大小写 miss 在此消解）。
+    返回命中 user_id；未命中返回 None；resolver 自身失败只留痕（回退 um 兜底行为不变）。
+    """
+    try:
+        from src.domains.mgmt.public import resolve_user_id_by_platform_login
+        for _probe in (norm, login) if norm != login else (norm,):
+            _uid = resolve_user_id_by_platform_login(provider, _probe)
+            if _uid:
+                return _uid
+    except Exception as _e:  # noqa: BLE001 - 回退 um 兜底行为不变
+        # D33/S53：不吞——resolver 自身 SQL 失败有内部 log，但 import 级失败
+        # 原先永久静默回退；留痕供排查
+        log.warning(f"_get_user_id_by_gitcode: identity-first resolution failed "
+                    f"(user={norm!r}, provider={provider!r}), falling back to um: {_e}")
+    return None
+
+
+def _attribution_um_lookup(provider: str, norm: str, login: str, repo_key: str):
+    """um 两跳（D32 优先链）：返回 ``(user_id | None, failed)``。
+
+    **锁外读**（#6125 根因之一是锁内往返；mgmt public 原语按拓扑自适应取连接，
+    单库拓扑内部自带短锁，写路径不受影响）。
+
+    ``failed=True`` 表示查询本身失败（#6126：真失败 ≠ 未映射）：调用方不落台账、
+    不进负缓存，只记 other 指标。
+    """
+    try:
+        from src.kernel.repo_key import um_column_for_provider
+        from src.domains.mgmt import public as _mgmt_public_um
+        # #6126：列由归一 provider 推导（provider 名大小写不再让 um 兜底被跳过）
+        _col = um_column_for_provider(provider)
+        # D39/S59：无 um 列平台（gitee 等）跳过兜底（不折叠查 gitcode_user，
+        # 跨平台同名误命中消除；身份优先已在前，此处兜底 miss）
+        if not _col:
+            log.warning(f"_get_user_id_by_gitcode: provider has no um column, skip um fallback "
+                        f"(user={norm!r}, provider={provider!r}, repo={repo_key!r})")
+            return None, False
+        # 优先链两跳都由 mgmt 域执行（列名经 owner 侧白名单校验）：
+        # ① 登录账号存在且启用 ② 任意映射行；谓词/列序与原 SQL 逐字一致。
+        # #6126：先归一值后原样值（两跳同值，身份域与 um 兜底口径一致）。
+        for _probe in (norm, login) if norm != login else (norm,):
+            _uid = _mgmt_public_um.mapping_user_id_preferring_account(_col, _probe)
+            if _uid is None:
+                _uid = _mgmt_public_um.mapping_user_id_by_column(_col, _probe)
+            if _uid is not None:
+                return _uid, False
+        return None, False
+    except Exception as e:  # noqa: BLE001 - 真失败要显式区分，不能当未映射
+        # issue #6126：um 查询异常按失败收口：不落待认领台账、不进负缓存
+        # （失败可能瞬时，重试语义保留），指标记 other（见 OUTCOMES 注释）。
+        _record_attribution("other", provider, repo_key)
+        log.warning(f"_get_user_id_by_gitcode: attribution query failed "
+                    f"(true failure, NOT recorded as unmapped): login='{norm}', "
+                    f"provider={provider!r}, repo={repo_key!r}: {e}")
+        return None, True
+
+
+def _attribution_record_miss(key: tuple, provider: str, norm: str, repo_key: str) -> None:
+    """全 miss 收尾：负缓存 + miss 指标 + 待认领台账 + 显式 unknown 日志。
+
+    返回值调用方仍落 ``None``（``user_id=0`` 兼容语义不变），这里只留痕/累计。
+    """
+    _attribution_cache_store_miss(key)
+    _record_attribution("miss", provider, repo_key)
+    try:
+        from src.domains.mgmt.public import upsert_attribution_pending
+        upsert_attribution_pending(provider, norm, repo_key)
+    except Exception as _e:  # noqa: BLE001 - 台账写失败不阻断事件
+        log.warning(f"_get_user_id_by_gitcode: pending ledger write failed "
+                    f"(user={norm!r}, repo={repo_key!r}): {_e}")
+    log.warning(f"_get_user_id_by_gitcode: gitcode_user='{norm}' not found in unified_user_mapping "
+                f"— explicit unknown (unmapped login, not a query failure; provider={provider!r}, "
+                f"repo={repo_key!r}); user_id will be 0, recorded in attribution_pending")
+
+
 def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None:
     """按平台用户名查 user_id（unified_user_mapping.user_id）。
 
@@ -436,6 +514,9 @@ def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None
       归一化登录名 + repo_key——与「未映射」的显式 unknown（台账 + miss 指标）分开；
     - `gcw_*` 内部自动登录名解析到宿主主体（同名有效 grape 账号），解析不到落显式 unknown；
     - miss 日志含 provider + 归一化登录名 + repo_key；历史数据回填属另立单范围（本单不做）。
+
+    实现拆成三步（原 115 行长函数，CS1-01）：身份一跳 / um 两跳 / miss 收尾，
+    均以模块级 helper 承载，主函数只保留顺序与提前返回。
     """
     if not gitcode_user:
         return None
@@ -458,50 +539,16 @@ def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None
         _record_attribution("miss", _provider, repo_key)
         return None
 
-    # ② S51 身份优先归属：external_identities 命中即权威（锁外读）。
-    # #6126：先归一值后原样值（同一归一值口径，空白/大小写 miss 在此消解）。
-    try:
-        from src.domains.mgmt.public import resolve_user_id_by_platform_login
-        for _probe in (_norm, _login) if _norm != _login else (_norm,):
-            _uid = resolve_user_id_by_platform_login(_provider, _probe)
-            if _uid:
-                return _attribution_hit(_key, _uid, "identity_hit", _provider, repo_key, _norm)
-    except Exception as _e:
-        # D33/S53：不吞——resolver 自身 SQL 失败有内部 log，但 import 级失败
-        # 原先永久静默回退；留痕供排查（回退 um 兜底行为不变）
-        log.warning(f"_get_user_id_by_gitcode: identity-first resolution failed "
-                    f"(user={_norm!r}, provider={_provider!r}, repo={repo_key!r}), "
-                    f"falling back to um: {_e}")
+    # ② S51 身份优先归属：external_identities 命中即权威（锁外读）
+    _uid = _attribution_identity_lookup(_provider, _norm, _login)
+    if _uid:
+        return _attribution_hit(_key, _uid, "identity_hit", _provider, repo_key, _norm)
 
-    # ③ um 两跳（D32 优先链）：**移出 db_lock**（#6125 根因之一是锁内往返；
-    #    mgmt public 原语按拓扑自适应取连接，单库拓扑内部自带短锁，写路径不受影响）
-    try:
-        from src.kernel.repo_key import um_column_for_provider
-        from src.domains.mgmt import public as _mgmt_public_um
-        # #6126：列由归一 provider 推导（provider 名大小写不再让 um 兜底被跳过）
-        _col = um_column_for_provider(_provider)
-        # D39/S59：无 um 列平台（gitee 等）跳过兜底（不折叠查 gitcode_user，
-        # 跨平台同名误命中消除；身份优先已在前，此处兜底 miss）
-        if not _col:
-            log.warning(f"_get_user_id_by_gitcode: provider has no um column, skip um fallback "
-                        f"(user={_norm!r}, provider={_provider!r}, repo={repo_key!r})")
-        else:
-            # 优先链两跳都由 mgmt 域执行（列名经 owner 侧白名单校验）：
-            # ① 登录账号存在且启用 ② 任意映射行；谓词/列序与原 SQL 逐字一致。
-            # #6126：先归一值后原样值（两跳同值，身份域与 um 兜底口径一致）。
-            for _probe in (_norm, _login) if _norm != _login else (_norm,):
-                _uid = _mgmt_public_um.mapping_user_id_preferring_account(_col, _probe)
-                if _uid is None:
-                    _uid = _mgmt_public_um.mapping_user_id_by_column(_col, _probe)
-                if _uid is not None:
-                    return _attribution_hit(_key, _uid, "um_hit", _provider, repo_key, _norm)
-    except Exception as e:
-        # Issue #6126：真失败 ≠ 未映射——um 查询异常按失败收口：不落待认领台账、
-        # 不进负缓存（失败可能瞬时，重试语义保留），指标记 other（见 OUTCOMES 注释）。
-        _record_attribution("other", _provider, repo_key)
-        log.warning(f"_get_user_id_by_gitcode: attribution query failed "
-                    f"(true failure, NOT recorded as unmapped): login='{_norm}', "
-                    f"provider={_provider!r}, repo={repo_key!r}: {e}")
+    # ③ um 两跳（D32 优先链，锁外读）；真失败直接收口，不当「未映射」
+    _uid, _failed = _attribution_um_lookup(_provider, _norm, _login, repo_key)
+    if _uid is not None:
+        return _attribution_hit(_key, _uid, "um_hit", _provider, repo_key, _norm)
+    if _failed:
         return None
 
     # ④ bot actor：仓库/平台 bot 名单或 gcw_* 内部账号命中 → 宿主主体归属（不硬编码用户名）
@@ -509,20 +556,10 @@ def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None
     if _bot_uid is not None:
         return _attribution_hit(_key, _bot_uid, "bot_hit", _provider, repo_key, _norm)
 
-    # ⑤ 全 miss：显式 unknown（Issue #6126——未映射 ≠ 真失败，不静默 0）：负缓存（TTL 60s）
-    #    + 待认领台账 + 指标；返回值仍是 None（调用方落 0，mine 兼容语义不变，留痕可追溯）
-    _attribution_cache_store_miss(_key)
-    _record_attribution("miss", _provider, repo_key)
-    try:
-        from src.domains.mgmt.public import upsert_attribution_pending
-        upsert_attribution_pending(_provider, _norm, repo_key)
-    except Exception as _e:  # noqa: BLE001 - 台账写失败不阻断事件
-        log.warning(f"_get_user_id_by_gitcode: pending ledger write failed "
-                    f"(user={_norm!r}, repo={repo_key!r}): {_e}")
-    log.warning(f"_get_user_id_by_gitcode: gitcode_user='{_norm}' not found in unified_user_mapping "
-                f"— explicit unknown (unmapped login, not a query failure; provider={_provider!r}, "
-                f"repo={repo_key!r}); user_id will be 0, recorded in attribution_pending")
+    # ⑤ 全 miss：显式 unknown（Issue #6126——未映射 ≠ 真失败，不静默 0）
+    _attribution_record_miss(_key, _provider, _norm, repo_key)
     return None
+
 
 def _get_feishu_open_id(gitcode_user: str, repo_key: str = "") -> str:
     """按平台用户名查飞书 open_id。

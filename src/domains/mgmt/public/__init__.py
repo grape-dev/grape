@@ -3011,11 +3011,18 @@ _ANY_QUERIES: dict[str, str] = {
         "claimed_at=datetime('now'), updated_at=datetime('now') "
         "WHERE provider=? AND platform_login=? AND repo_key=?"),
     # 运维 / 用例可见面（台账行可见 = 验收项之一；provider 作值绑定，不拼 SQL）
+    # 两条具名查询而不是 `(?='' OR provider=?)` 万能语句（CS4-14）：空 provider 是全量，
+    # 有 provider 是过滤，两种意图各自一条，执行计划也各自稳定。
     "attribution_pending_list": (
         "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
         "claimed_user_id, claimed_at, backfilled_count "
         "FROM grape_t_user_attribution_pending "
-        "WHERE (?='' OR provider=?) ORDER BY last_seen_at DESC, provider, platform_login LIMIT ?"),
+        "WHERE provider=? ORDER BY last_seen_at DESC, provider, platform_login LIMIT ?"),
+    "attribution_pending_list_all": (
+        "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
+        "claimed_user_id, claimed_at, backfilled_count "
+        "FROM grape_t_user_attribution_pending "
+        "ORDER BY last_seen_at DESC, provider, platform_login LIMIT ?"),
 }
 
 #: unified_user_mapping 的平台列白名单（列名 → 具名查询）。未知列直接抛错，

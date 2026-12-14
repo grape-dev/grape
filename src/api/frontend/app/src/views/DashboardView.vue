@@ -1639,6 +1639,7 @@ import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
 import { pluginsEnabled } from '../lib/features.js'
+import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import {
   linkedRepoDisplayName,
   linkedRepoOptionFor as findLinkedRepoOption,
@@ -3415,14 +3416,14 @@ const hostBanner = computed(() => {
   if (!hs && !ph) return null
   const err = d.host_error ? '：' + d.host_error : ''
   const stage = d.host_step ? ' [' + d.host_step + ']' : ''
-  if (ph === 'expired' || hs === 'credential_expired')
+  if (ph === PUSH_HEALTH.EXPIRED || hs === CREDENTIAL_HOST_STATUS.EXPIRED)
     return {
       error: true,
       text: t('dv2.host_credential_expired'),
       btn: t('dv2.host_rebind'),
       action: 'rebind',
     }
-  if (ph === 'denied' || hs === 'credential_denied')
+  if (ph === PUSH_HEALTH.DENIED || hs === CREDENTIAL_HOST_STATUS.DENIED)
     return {
       error: true,
       text: t('dv2.host_credential_denied'),
@@ -3495,7 +3496,9 @@ function rebindCredential() {
     /* ignore */
   }
   try {
-    G.window._reposOpenBind = rk
+    // Issue #6677：跨视图交接走 sessionStorage，不用 window 全局（CS5-16）；
+    // 键与 ReposView 的 REPOS_BIND_KEY 同值。
+    if (rk) sessionStorage.setItem('grape.repos.bind', rk)
   } catch (e) {
     /* ignore */
   }

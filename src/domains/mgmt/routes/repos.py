@@ -81,6 +81,21 @@ _MEMBER_REFRESH_WAIT_GRACE = 5.0
 # 失效托管探活的最小间隔（秒）：同用户短时间不重复全量探活（0 = 不节流）
 REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
 
+
+# ── 凭据健康 → 列表卡片宿主状态（Issue #6677；CS1-14 收敛两个列表端点的重复实现）──
+def _compose_host_status(cred_missing: bool, raw_status: str) -> str:
+    """凭据缺失优先，其余沿用托管诊断（缺字段按空串）。"""
+    return "credential_missing" if cred_missing else (raw_status or "")
+
+
+def _apply_push_credential_health(host_status: str, health_val: str) -> str:
+    """真实使用失败的两态（expired/denied）优先于旧托管诊断。"""
+    if health_val == "expired":
+        return "credential_expired"
+    if health_val == "denied":
+        return "credential_denied"
+    return host_status
+
 # 探活节流守卫（进程内；多实例各自节流，可接受）
 _probe_guard = threading.Lock()
 _last_probe_ts: dict[int, float] = {}
@@ -689,12 +704,10 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "push_credential_health": "", "expires_at": "",
             "checked_at": "", "push_credential_source": ""}
         _health_val = _health.get("push_credential_health") or ""
-        _host_status = ("credential_missing" if cred_missing
-                        else (managed_status.get(repo_key, "") if in_managed else ""))
-        if _health_val == "expired":
-            _host_status = "credential_expired"
-        elif _health_val == "denied":
-            _host_status = "credential_denied"
+        _host_status = _apply_push_credential_health(
+            _compose_host_status(cred_missing,
+                                 managed_status.get(repo_key, "") if in_managed else ""),
+            _health_val)
         repo_org_id = managed_org.get(repo_key, "")
 
         # fail-closed：托管表不可读时无法判定组织归属 → 一律隐藏（宁可少显示不越权）
@@ -3987,8 +4000,8 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         if _st is not None:
             # 出参映射走 user_db.credential_state_fields（三接口单一实现）
             _flags = user_db.credential_state_fields(_st)
-            _flags["host_status"] = ("credential_missing" if _flags["credential_missing"]
-                                     else (r.get("host_status", "") or ""))
+            _flags["host_status"] = _compose_host_status(
+                _flags["credential_missing"], r.get("host_status", ""))
             _cred_flags[r["repo_key"]] = _flags
         else:
             _cred_flags[r["repo_key"]] = {
@@ -4002,10 +4015,7 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         _flags = _cred_flags[r["repo_key"]]
         _h = _health_states.get(r["repo_key"]) or {}
         _hv = _h.get("push_credential_health") or ""
-        if _hv == "expired":
-            _flags["host_status"] = "credential_expired"
-        elif _hv == "denied":
-            _flags["host_status"] = "credential_denied"
+        _flags["host_status"] = _apply_push_credential_health(_flags["host_status"], _hv)
         _flags["push_credential_health"] = _hv
         _flags["expires_at"] = _h.get("expires_at") or ""
         _flags["checked_at"] = _h.get("checked_at") or ""
@@ -4801,12 +4811,11 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         if _code in (401, 403):
             try:
                 from src.domains.mgmt.public import set_credential_health_any
-                import time as _time
+                from src.domains.mgmt.user.credential_health import health_from_http_status
                 set_credential_health_any(
-                    _target, _provider, "pat",
-                    "expired" if _code == 401 else "denied",
+                    _target, _provider, "pat", health_from_http_status(_code),
                     "绑定校验上游拒绝该凭据",
-                    _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime()))
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()))
             except Exception as _he:  # noqa: BLE001 - 健康落库失败不改变拒绝结论
                 log.warning(f"bind_repo_host_user: mark credential health failed: {_he}")
         if _code == 401:
@@ -4829,10 +4838,9 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
     # 诊断不被冲掉。
     try:
         from src.domains.mgmt.public import set_credential_health_any
-        import time as _time
         set_credential_health_any(
             _target, _provider, "pat", "valid", "",
-            _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime()))
+            time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()))
         from src.domains.mgmt.user.db import set_host_status_for_host_credential
         set_host_status_for_host_credential(
             _target, _provider, "",

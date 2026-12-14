@@ -30,8 +30,11 @@ install 前全部 no-op（worker 包不带 prometheus_client 也能 import），
 """
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 METRIC = "grape_user_attribution_total"
 
@@ -41,6 +44,10 @@ OUTCOME_BOT_HIT = "bot_hit"
 OUTCOME_MISS = "miss"
 OUTCOME_PENDING_CLAIM = "pending_claim"
 OUTCOME_OTHER = "other"
+
+#: provider / repo label 的长度上界（与库列宽同口径：provider VARCHAR(32)，repo 191）
+_LABEL_MAX_LEN = 32
+_REPO_LABEL_MAX_LEN = 191
 
 #: 固定枚举（label 基数靠它守住；枚举外一律折到 other）
 OUTCOMES = (OUTCOME_IDENTITY_HIT, OUTCOME_UM_HIT, OUTCOME_BOT_HIT,
@@ -90,7 +97,7 @@ def _norm_outcome(outcome: Any) -> str:
 def _norm_provider(provider: Any) -> str:
     """provider 归一（label 限枚举形态）：空值/超长/非 ASCII 折到 other。"""
     p = str(provider or "").strip().lower()
-    if not p or len(p) > 32 or not p.isascii():
+    if not p or len(p) > _LABEL_MAX_LEN or not p.isascii():
         return "other"
     return p
 
@@ -98,7 +105,7 @@ def _norm_provider(provider: Any) -> str:
 def _norm_repo(repo: Any) -> str:
     """repo label 归一：空串表示「无仓库上下文」；超长截断（列宽 191 口径）。"""
     r = str(repo or "").strip()
-    return r[:191]
+    return r[:_REPO_LABEL_MAX_LEN]
 
 
 def record(outcome: str, provider: Any = "", repo: Any = "") -> None:
@@ -111,5 +118,5 @@ def record(outcome: str, provider: Any = "", repo: Any = "") -> None:
     for inst in insts:
         try:
             inst["counter"].labels(outcome=o, provider=p, repo=r).inc()
-        except Exception:  # pragma: no cover - 指标绝不影响归属判定
-            pass
+        except (ValueError, TypeError, AttributeError, RuntimeError) as e:  # pragma: no cover
+            log.debug(f"user_attribution metric inc skipped: {e}")

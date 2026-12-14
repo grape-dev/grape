@@ -1934,14 +1934,16 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         from src.domains.mgmt.public import get_host_detail
         _host_detail = get_host_detail(_actual_repo_key)
         _host_missing = _host_missing_items(host_status, _host_detail.get("step", ""))
-    except Exception:
+    except Exception as _e:  # 降级：缺详情时只回原始诊断，但必须留痕（CS3-01）
+        log.warning(f"dashboard: host detail unavailable ({_actual_repo_key}): {_e}")
         _host_detail = {"step": "", "error": "", "updated_at": ""}
         _host_missing = _host_missing_items(host_status)
     # Issue #6677：推送凭据健康投影（读库，零上游调用；失败按未知）
     try:
         from src.domains.mgmt.public import push_credential_health_any
         _push_health = push_credential_health_any(_actual_repo_key)
-    except Exception:
+    except Exception as _e:  # 降级：按未知，但必须留痕（CS3-01）
+        log.warning(f"dashboard: push credential health unavailable ({_actual_repo_key}): {_e}")
         _push_health = {}
 
     # 读取当前场景的高级选项（工作分支 + 自定义 key:value）

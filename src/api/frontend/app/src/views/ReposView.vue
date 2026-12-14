@@ -513,6 +513,7 @@
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { BROKEN_PUSH_HEALTH, PUSH_HEALTH } from '../lib/credential-health.js'
 import TemplatesView from './TemplatesView.vue'
 
 const G = globalThis
@@ -1112,21 +1113,20 @@ function hostAndSelect(r, event) {
 function needsCredentialRepair(r) {
   if (!r) return false
   return !!r.credential_missing ||
-    r.push_credential_health === 'expired' ||
-    r.push_credential_health === 'denied'
+    BROKEN_PUSH_HEALTH.includes(r.push_credential_health)
 }
 function repoStatusClass(r) {
   if (!r || (!r.is_hosted && !needsCredentialRepair(r))) return 'project-card-status-none'
-  if (needsCredentialRepair(r) || r.push_credential_health === 'expiring_soon') return 'project-card-status-stale'
+  if (needsCredentialRepair(r) || r.push_credential_health === PUSH_HEALTH.EXPIRING_SOON) return 'project-card-status-stale'
   if (r.webhook_state === 'stale') return 'project-card-status-stale'
   return 'project-card-status-hosted'
 }
 function repoStatusText(r) {
   if (!r || (!r.is_hosted && !needsCredentialRepair(r))) return t('repos.card.status_not_joined')
-  if (r.push_credential_health === 'expired') return t('repos.card.status_credential_expired')
-  if (r.push_credential_health === 'denied') return t('repos.card.status_credential_denied')
+  if (r.push_credential_health === PUSH_HEALTH.EXPIRED) return t('repos.card.status_credential_expired')
+  if (r.push_credential_health === PUSH_HEALTH.DENIED) return t('repos.card.status_credential_denied')
   if (r.credential_missing) return t('repos.card.status_credential_missing')
-  if (r.push_credential_health === 'expiring_soon') return t('repos.card.status_credential_expiring')
+  if (r.push_credential_health === PUSH_HEALTH.EXPIRING_SOON) return t('repos.card.status_credential_expiring')
   if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')
   return t('repos.card.status_hosted')
 }
@@ -1166,18 +1166,20 @@ function closeBindModal() {
   bindModal.open = false
   bindModal.submitting = false
 }
-// Issue #6677：详情页「重新绑定」切到本页时置 _reposOpenBind（repo_key）。行数据到齐
-// 才拿得到 owner/name/健康口径，故在此消费；标记即刻清空，刷新列表不重复弹窗。
+// Issue #6677：详情页「重新绑定」切到本页时把 repo_key 写进 sessionStorage
+// （键 REPOS_BIND_KEY）——不再走 window 全局跨视图传递（CS5-16）。行数据到齐才拿得到
+// owner/name/健康口径，故在此消费；标记即刻清空，刷新列表不重复弹窗。
+const REPOS_BIND_KEY = 'grape.repos.bind'
 function _openPendingBind() {
   let rk = ''
   try {
-    rk = String(G.window._reposOpenBind || '')
+    rk = String(sessionStorage.getItem(REPOS_BIND_KEY) || '')
   } catch (e) {
     return
   }
   if (!rk) return
   try {
-    G.window._reposOpenBind = ''
+    sessionStorage.removeItem(REPOS_BIND_KEY)
   } catch (e) {
     /* ignore */
   }
@@ -1188,9 +1190,9 @@ function _openPendingBind() {
 // 不把两个来源混成同一句话。
 function bindModalHint() {
   const h = (bindModal.repo && bindModal.repo.push_credential_health) || ''
-  if (h === 'expired') return t('repos.bind.desc_expired')
-  if (h === 'denied') return t('repos.bind.desc_denied')
-  if (h === 'expiring_soon') {
+  if (h === PUSH_HEALTH.EXPIRED) return t('repos.bind.desc_expired')
+  if (h === PUSH_HEALTH.DENIED) return t('repos.bind.desc_denied')
+  if (h === PUSH_HEALTH.EXPIRING_SOON) {
     const at = (bindModal.repo && bindModal.repo.expires_at) || ''
     return t('repos.bind.desc_expiring', { date: at })
   }

@@ -12,7 +12,7 @@
 - 归因链：`resolve_user_id_by_platform_login(provider, login)` →（miss）`with db_lock:`
   `mapping_user_id_preferring_account` → `mapping_user_id_by_column` → 仍 miss 仅一行
   WARNING 返回 `None`；调用方 `ensure_issue_task` 把 `None` 写成 `user_id=0`。
-- 生产 1 小时 12 条 miss：普通用户（xorgs / qinerzqwe / AEchihiro / w3282568281）、
+- 生产 1 小时 12 条 miss：4 个普通登录名（<redacted: 真实账号>）、
   7 个 `gcw_*` 机器人账号、以及触发机器人自身。
 - 该查询整段在全局 `db_lock` 内（与 #5164 根因同源）。
 

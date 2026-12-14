@@ -15062,7 +15062,8 @@ register_migration(
     kind="safe",
     domains=("mgmt",),
     fn=_fn_user_attribution_pending,
-    post_check=_post_user_attribution_pending,)
+    post_check=_post_user_attribution_pending,
+)
 
 register_migration(
     version="202612100002",
