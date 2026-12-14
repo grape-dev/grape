@@ -1411,6 +1411,15 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_5371_probe_budget.py
 
+      - name: "Per-engine CLI probe timeout budget + failure reasons (issue #6758)"
+        # Issue #6758：cli_run 深探预算此前写死 30s，慢响应但可用的模型被截断误判
+        # fail。本单新增的套件覆盖预算来源优先级与 clamp 边界、180s 下 115.9s 返回
+        # ok 的误判回归、失败原因结构化分类（退出码/errno/带边界正则）以及
+        # probe_reason 心跳落库。lint.yml 为逐文件清单式 pytest，未登记即 CI 零
+        # 命中：预算被改回常量、分类退回无边界子串匹配都不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6758_probe_budget.py
+
       - name: "Task-level env file channel regression (issue #3424)"
         # Issue #3424：dsh 父环境清洗的通用旁路——任务级 env 文件的写入/解析/合并优先级/
         # git exclude 注册/多行值 round-trip/截断丢弃全在本套件内。lint.yml 是逐文件白名单
