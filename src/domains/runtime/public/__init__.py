@@ -5086,11 +5086,16 @@ def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:
 # Issue #5271：失败留痕按 task_id 时间窗限频。pipeline_status / stall_observe 会秒级
 # 重复观测同一失败，未限频时 WARNING 淹没真实告警。限频只压缩「同一 task 同一窗口」的
 # 重复噪声：不同 task 仍各自留痕，成功一次即清空该 task 的节流项。
-# 默认值尚无生产测量（同 task 失败速率、并发失败 task 基数、节流表内存占用），仅作保守
-# 起点；值班可用 GRAPE_LATEST_MSG_WARN_WINDOW（秒）收窄观察，高基数部署用
-# GRAPE_LATEST_MSG_WARN_MAX_KEYS 放大节流表。
-_LATEST_MSG_WARN_WINDOW_DEFAULT = 600.0
-_LATEST_MSG_WARN_MAX_KEYS_DEFAULT = 1024
+#
+# 数值来源（五源闸门；登记与定案证据见 docs/issue-5271/pending-values.md）：
+#   窗口 600.0：业务要求来自 #5271「失败留痕保留 + task_id 维度限频」；窗口长度本身无
+#     实测 → <undecided: 需要生产同 task 失败速率与可接受告警延迟测量来收敛>
+#   上限 1024：节流表内存有界的工作值 → <undecided: 需要并发失败 task 基数与单进程
+#     内存预算测量来收敛>
+# 二者均可由 GRAPE_LATEST_MSG_WARN_WINDOW（秒）/ GRAPE_LATEST_MSG_WARN_MAX_KEYS 覆盖，
+# 测量到位后按实测收敛默认值。
+_LATEST_MSG_WARN_WINDOW_DEFAULT = 600.0  # <undecided: pending-values>
+_LATEST_MSG_WARN_MAX_KEYS_DEFAULT = 1024  # <undecided: pending-values>
 _latest_msg_warn_at: dict[str, float] = {}
 _latest_msg_warn_lock = threading.Lock()
 _now = time.monotonic
