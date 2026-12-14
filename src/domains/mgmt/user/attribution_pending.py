@@ -240,4 +240,22 @@ def backfill_from_pending(user_id: Any, provider: Any, platform_login: Any,
         _mark_backfilled(prov, login, repo_key, uid, filled)
     # 未处理到的行（超出本批 limit / 单次仓数上限）保持「未认领」，下一次解析成功再扫——
     # 不能在这里无差别 claim：那会把还没回填的仓永久标成已认领（历史归属再也回填不了）。
+    if total:
+        try:
+            from src.domains.mgmt.public import log_audit as _log_audit
+            _log_audit(
+                "issue_user_id_backfill",
+                user_id=uid,
+                detail={
+                    "provider": prov,
+                    "login": login,
+                    "user_id": str(uid),
+                    "repos": [str(r.get("repo_key") or "") for r in rows[:MAX_REPOS_PER_CALL]],
+                    "updated": int(total),
+                    "batch_limit": int(limit),
+                    "source": "mgmt_backfill_from_pending",
+                },
+            )
+        except Exception as _au:  # noqa: BLE001 - 审计失败必须可见（不再吞成 warning）
+            log.error(f"attribution backfill audit failed (login={login!r}): {_au}")
     return total

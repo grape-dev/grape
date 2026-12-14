@@ -5190,7 +5190,29 @@ def backfill_issue_user_id_by_login(repo_key: str, login: str, user_id: Any,
                    "AND (user_id IS NULL OR user_id='' OR user_id='0')")
             with _any_tx() as c:
                 cur = c.execute(sql, (uid, *ids))
-                total += int(getattr(cur, "rowcount", 0) or 0)
+                _changed = int(getattr(cur, "rowcount", 0) or 0)
+                total += _changed
+            # C3（平台复审惯例同 issue_status_failed_backfill）：批量改写需求归属是
+            # 系统态写操作，必须可从审计链路回溯「何时、依据哪次解析、把哪些需求判给
+            # 该用户」；审计失败显式 ERROR，不再静默降级为 warning。
+            if _changed:
+                try:
+                    from src.domains.mgmt.public import log_audit
+                    log_audit(
+                        "issue_user_id_backfill",
+                        user_id=uid,
+                        detail={
+                            "repo_key": str(rk or ""),
+                            "login": str(login_s or ""),
+                            "user_id": str(uid),
+                            "updated": int(_changed),
+                            "source": "runtime_public_backfill_issue_user_id_by_login",
+                        },
+                    )
+                except Exception as _au:  # noqa: BLE001 - 审计失败必须可见
+                    log.error(
+                        f"attribution backfill audit failed (repo={rk!r}, login={login_s!r}): {_au}"
+                    )
         except Exception as exc:  # noqa: BLE001
             log.warning(f"attribution backfill write failed (repo={rk!r}, login={login_s!r}): {exc}")
             return total
