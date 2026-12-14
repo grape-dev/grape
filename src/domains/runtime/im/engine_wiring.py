@@ -106,6 +106,10 @@ _MIGRATION_005_PATH = os.path.join(
     _repo_root(__file__), "scripts", "migrations", "005_outbox_purge_index.py",
 )
 
+_MIGRATION_011_PATH = os.path.join(
+    _repo_root(__file__), "scripts", "migrations", "011_channel_health_owner_last_ok.py",
+)
+
 _CURRENT_ENGINE: "Optional[object]" = None
 
 
@@ -189,6 +193,16 @@ def _load_migration_005():
     return module
 
 
+def _load_migration_011():
+    spec = importlib.util.spec_from_file_location("migrations_011", _MIGRATION_011_PATH)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("migrations_011", module)
+    spec.loader.exec_module(module)
+    return module
+
+
 def run_startup_migration(db_path: str) -> dict:
     migrations = _load_migration_module()
     conn = _connect(db_path)
@@ -218,8 +232,20 @@ def run_startup_migration(db_path: str) -> dict:
                 mig005.ensure_purge_index(conn)
         except Exception as e:
             log.warning("[startup-migration] 005 purge index failed: %s", e)
+        # 011（Issue #6816）：grape_t_channel_health 存量库补 owner_id/last_ok_at。
+        # 必须跑在本连接上：MySQL 分库（GRAPE_IM_DB_NAME）时平台迁移 202612110002
+        # 跑的是平台库，永远补不到 IM 引擎读写的库；也不走 should_skip——本进程
+        # 就是该表读写方，跳过即回到「列缺恒 1054」。
+        try:
+            mig011 = _load_migration_011()
+            if mig011 is not None:
+                added = mig011.ensure_owner_last_ok_columns(conn)
+                if added:
+                    log.info("[startup-migration] 011 channel health columns added: %s", added)
+        except Exception as e:
+            log.warning("[startup-migration] 011 channel health columns failed: %s", e)
         # （已移除）conn.execute(_MESSAGE_TABLE) —— 见文件头说明：渠道入站消息表归 mgmt，
-        # 本进程不再建表；此处 commit 保留，用于上面 004/005 两个本域迁移的落库。
+        # 本进程不再建表；此处 commit 保留，用于上面 004/005/011 三个本域迁移的落库。
         conn.commit()
         return {"user": 0, "repo": 0, "installations": [],
                 "backfill": "moved-to-002_drop_legacy_im"}

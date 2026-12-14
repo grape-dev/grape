@@ -10,8 +10,13 @@
 （legacy 轨道已盖 stamp，不会执行）。归属 runtime（configs/table_ownership.json），
 注册由 src/api/db_setup.py 引导器做。
 
-失败语义（对齐 202612090002）：非 owner 库（表缺失/跨库只读视图）→ 跳过不盖章，
-由 runtime 库收敛后下次启动重试；post_check 探列齐全才盖章。
+失败语义（对齐 202612090002）：非 owner 库（表缺失/跨库只读视图）→ 抛
+``NonOwnerObject``，执行器跳过且不盖章，由 owner 库收敛后下次启动重试；
+域守卫跳过同样拒绝静默（``raise_on_guard=True``）；post_check 探列齐全才盖章。
+
+IM 引擎实际读写的库（MySQL 下 ``GRAPE_IM_DB_NAME`` 独立库）由
+scripts/migrations/011_channel_health_owner_last_ok.py 在引擎连接上补列，
+不依赖本迁移。
 """
 from __future__ import annotations
 
@@ -26,17 +31,25 @@ def add_owner_last_ok_columns(conn=None) -> None:
     """幂等补 ``owner_id`` / ``last_ok_at``（owner 域=runtime）。"""
     from src.api import db_setup as ds
     from src.kernel.config import log
+    from src.kernel.ddl_safety import NonOwnerObject
     from src.kernel.session_manager import db, db_lock
 
     if conn is None:
         conn = db
     with db_lock:
         c = conn.cursor()
-        if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
-            log.info(f"202612110002: {TABLE} 在本库非基表，列由 runtime owner 库补齐")
-            return
+        if not ds._table_present(c, TABLE):
+            raise NonOwnerObject(
+                f"{TABLE} 不在本库（非 owner 域），owner_id/last_ok_at "
+                f"由 runtime owner 库补齐后本域才会出现")
+        if not ds._is_base_table(c, TABLE):
+            raise NonOwnerObject(
+                f"{TABLE} 在本库非基表（视图），owner_id/last_ok_at "
+                f"由 runtime owner 库补列并重建视图")
         for col, ddl in COLUMNS:
-            ds._ensure_column(c, TABLE, col, ddl, strict=True)
+            # raise_on_guard=True：本进程非属主时拒绝静默跳过——列没补却盖章，
+            # 该号此后永久跳过（Issue #6816 收口口径）。
+            ds._ensure_column(c, TABLE, col, ddl, strict=True, raise_on_guard=True)
         conn.commit()
 
 
@@ -44,14 +57,20 @@ def verify_owner_last_ok_columns(conn=None) -> None:
     """后置校验：两列齐全才盖章（Issue #3648 口径）。"""
     from src.api import db_setup as ds
     from src.kernel.config import log
+    from src.kernel.ddl_safety import NonOwnerObject
     from src.kernel.session_manager import db, db_lock
 
     if conn is None:
         conn = db
     with db_lock:
         c = conn.cursor()
-        if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
-            return
+        if not ds._table_present(c, TABLE):
+            raise NonOwnerObject(
+                f"{TABLE} 不在本库（非 owner 域），列由 owner 库补齐，"
+                f"本库不盖章")
+        if not ds._is_base_table(c, TABLE):
+            raise NonOwnerObject(
+                f"{TABLE} 在本库非基表（视图），列由 owner 库补齐，本库不盖章")
         missing = [col for col, _ddl in COLUMNS
                    if not ds._uc_has_column(c, TABLE, col)]
         if missing:
