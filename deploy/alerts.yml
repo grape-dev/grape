@@ -32,8 +32,11 @@ groups:
 
       # Issue #4809：云沙箱孤儿（台账 open 但任务终态/缺失 + last_activity 超阈值）。
       # silent timeout 后终态回报丢失 → 僵尸沙箱占死 provider 唯一并发槽，拖垮后续任务。
-      # 扫描周期 SWEEPER_INTERVAL_SECONDS=900s，窗口必须覆盖一轮以上才有机会看到单次增量；
-      # 20m 为覆盖周期的下限，最终值待扫描周期/评估间隔测量后定标。
+      # 窗口取值推导：必须覆盖至少 2 个扫描周期（SWEEPER_INTERVAL_SECONDS，默认 900s）
+      # ——孤儿窗口本身 = 2 × 周期（kernel/sandbox_orphan.orphan_window_s 与周期同源派生），
+      # 一轮增量从判死到计数要跨一个完整窗口，20m（≈1.3 倍默认 2×900）是能稳见单次增量的
+      # 下限；运维改周期后窗口应同步抬高（2 × 周期 × 1.5 向上取整到分钟）。
+      # <undecided: 最终值待扫描周期/评估间隔实测后定标>（登记于 docs/issue-4809/plan.md）。
       - alert: GrapeOrphanSandboxRunning
         expr: sum(increase(grape_orphan_sandbox_running_total[20m])) > 0
         for: 5m

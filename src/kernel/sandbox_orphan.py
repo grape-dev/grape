@@ -35,14 +35,48 @@ LIVE_TASK_STATES = DESYNC_TASK_STATES
 _ACK_STATUSES = frozenset({"ok", "completed", "failed"})
 
 # 孤儿窗口单一来源：kernel 判据与 sweeper 都读这里，避免 1800 在两处漂移。
-# 来源：明确业务要求（`docs/issue-4809/spec.md` 验收「无存活 >30 分钟无进展的 running 行」），
-# 取值 = 扫描周期的 2 倍（`cleanup._SWEEP_INTERVAL` 900s），保证连续两轮无续租才判孤儿。
-DEFAULT_ORPHAN_WINDOW_S = 1800
+# 来源：明确业务要求（`docs/issue-4809/spec.md` 验收「无存活 >30 分钟无进展的 running 行」，
+# 30 分钟即默认 900s 周期的 2 倍，保证连续两轮无续租才判孤儿）。
+# 缺省值与扫描周期同源派生：读同一个 ``SWEEPER_INTERVAL_SECONDS`` env（``cleanup._SWEEP_INTERVAL``
+# 的注入源，kernel 不 import domains），窗口 = 2 × 周期。运维把周期调大（如 ≥1800）时窗口
+# 跟着抬高，续租间隔不会反超判死窗口——否则真实在跑的箱会被误回收（#4371 反向误判，
+# REQ-D14：两处独立常量无派生/校验即是该事故形态）。显式 ``CLOUD_SANDBOX_ORPHAN_WINDOW_S``
+# 仍最高优先；它与派生值都小于下限时取下限。
 
 # 窗口下限：只挡住「窗口配到分钟级以下」的误配，真实阈值由 ``DEFAULT_ORPHAN_WINDOW_S`` 承担。
 # <undecided: 需要沙箱续租间隔与抖动分布实测>（INSUFFICIENT DATA TO VERIFY，登记于
 # docs/issue-4809/plan.md 待决策清单）。
 ORPHAN_WINDOW_MIN_S = 60
+
+_SWEEPER_INTERVAL_ENV = "SWEEPER_INTERVAL_SECONDS"
+_DEFAULT_SWEEPER_INTERVAL_S = 900
+DEFAULT_ORPHAN_WINDOW_S = 2 * _DEFAULT_SWEEPER_INTERVAL_S
+
+
+def _derived_orphan_window_s() -> int:
+    """由扫描周期 env 派生的窗口缺省（2 × 周期）；env 缺失/非法回退 1800。"""
+    try:
+        _iv = int(os.environ.get(_SWEEPER_INTERVAL_ENV, "")
+                  or _DEFAULT_SWEEPER_INTERVAL_S)
+    except (TypeError, ValueError):
+        _iv = _DEFAULT_SWEEPER_INTERVAL_S
+    return max(_DEFAULT_SWEEPER_INTERVAL_S, 2 * _iv)
+
+
+def orphan_window_s() -> int:
+    """孤儿时序窗口（秒）。
+
+    优先级：``CLOUD_SANDBOX_ORPHAN_WINDOW_S`` 显式覆盖 > 由 ``SWEEPER_INTERVAL_SECONDS``
+    派生（2 × 周期，与扫描节拍同源）> 固定 1800；三者都不低于 ``ORPHAN_WINDOW_MIN_S``。
+    """
+    _default = _derived_orphan_window_s()
+    try:
+        return max(ORPHAN_WINDOW_MIN_S,
+                   int(os.environ.get("CLOUD_SANDBOX_ORPHAN_WINDOW_S",
+                                      str(_default))))
+    except (TypeError, ValueError):
+        return max(ORPHAN_WINDOW_MIN_S, _default)
+
 
 # 终态行（killed/lost/kill_failed）的扫描时间下界：这些行无删除路径、随任务量单调累积，
 # 不加下界时 LIMIT 窗口会被历史行占满（最老的目标行被挤出窗口）。
@@ -54,16 +88,6 @@ DEFAULT_TERMINAL_LOOKBACK_S = 86400
 
 # 下界自身的下限：<undecided: 需要终态行扫描耗时与新鲜行入窗延迟实测>（同上待决策清单）。
 TERMINAL_LOOKBACK_MIN_S = 600
-
-
-def orphan_window_s() -> int:
-    """孤儿时序窗口（秒）：env ``CLOUD_SANDBOX_ORPHAN_WINDOW_S`` 覆盖，不低于 ``ORPHAN_WINDOW_MIN_S``。"""
-    try:
-        return max(ORPHAN_WINDOW_MIN_S,
-                   int(os.environ.get("CLOUD_SANDBOX_ORPHAN_WINDOW_S",
-                                      str(DEFAULT_ORPHAN_WINDOW_S))))
-    except (TypeError, ValueError):
-        return DEFAULT_ORPHAN_WINDOW_S
 
 
 def terminal_lookback_s() -> int:

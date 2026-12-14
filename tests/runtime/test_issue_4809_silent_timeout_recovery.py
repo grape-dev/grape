@@ -963,7 +963,10 @@ def test_orphan_metrics_install_and_record():
     m.record_task_state_desync("sandbox_terminal_task_running")
     m.record_sandbox_slot_leaked("kill_failed")
     # 段级失败计数：空白轮次与对账失效必须能分开告警（CS3-02）。
-    m.record_sweep_failure("sandbox_read")# ── QA CS3-01 / CS4-15 整改的回归缺口：配置面故障归因与复合索引迁移 ──
+    m.record_sweep_failure("sandbox_read")
+
+
+# ── QA CS3-01 / CS4-15 整改的回归缺口：配置面故障归因与复合索引迁移 ──
 
 def test_default_kill_fn_config_errors_become_kill_reason(monkeypatch):
     """kill_config 的配置面降级（config_errors）必须成为 kill 失败原因（QA CS3-01）。"""
@@ -1086,3 +1089,30 @@ def test_state_refresh_index_migration_creates_and_verifies(monkeypatch):
     assert idx, "复合索引 (state, last_refresh_at) 必须建出"
     mig.verify_cloud_sandboxes_state_refresh_index()  # post_check 通过不抛
 
+
+
+def test_orphan_window_defaults_from_sweep_interval(monkeypatch):
+    """REQ-D14：孤儿窗口缺省与扫描周期同源派生（2 × SWEEPER_INTERVAL_SECONDS）。
+
+    旧形态两处独立常量：运维把周期调到 >=1800 后续租间隔 >= 判死窗口，真实在跑的箱
+    被误回收（#4371 反向误判）。显式 CLOUD_SANDBOX_ORPHAN_WINDOW_S 仍最高优先。
+    """
+    from src.kernel import sandbox_orphan as so
+
+    cases = [
+        # (interval env, window env, expected)
+        (None, None, 1800),                       # 默认 900 周期 -> 1800
+        ("3600", None, 7200),                     # 周期调大 -> 窗口跟着抬高
+        ("60", None, 900),                         # 小周期不缩窗（2×周期 < 900 时取 900 下限防误杀）
+        ("bad", None, 1800),                       # 非法周期回退默认
+        (None, "999", 999),                        # 显式窗口优先
+        ("3600", "900", 900),                      # 显式窗口盖过派生值
+    ]
+    for iv, wv, expected in cases:
+        monkeypatch.delenv("SWEEPER_INTERVAL_SECONDS", raising=False)
+        monkeypatch.delenv("CLOUD_SANDBOX_ORPHAN_WINDOW_S", raising=False)
+        if iv is not None:
+            monkeypatch.setenv("SWEEPER_INTERVAL_SECONDS", iv)
+        if wv is not None:
+            monkeypatch.setenv("CLOUD_SANDBOX_ORPHAN_WINDOW_S", wv)
+        assert so.orphan_window_s() == expected, (iv, wv, so.orphan_window_s())

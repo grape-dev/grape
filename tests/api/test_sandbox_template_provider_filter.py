@@ -105,7 +105,10 @@ def sandbox():
            "pid_a": pid_a, "pid_b": pid_b}
     with db_lock:
         c = db.cursor()
-        c.execute("DELETE FROM grape_t_sandbox_templates WHERE created_by=?", (MARK,))
+        # 模板行的 created_by 是登录用户名（POST 落库语义），provider 表无 created_by 列
+        # （只有 updated_by 安装标记）：按各自归属形态清理，先模板后 provider（防孤儿模板行）。
+        c.execute("DELETE FROM grape_t_sandbox_templates WHERE created_by IN (?, ?)",
+                  (MARK, f"{MARK}_owner"))
         c.execute("DELETE FROM grape_t_sandbox_provider_config WHERE updated_by=?", (MARK,))
         c.execute("DELETE FROM runtime_credentials WHERE name=?", (f"{MARK}-cred",))
         db.commit()

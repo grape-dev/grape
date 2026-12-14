@@ -131,9 +131,9 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4848_sandbox_health_selfheal.py
       - name: "Issue #6666 sandbox template provider filter regression (pytest)"
-        # PR #3646 QA F1/REQ-D15：回归套件未登记 CI 清单，合入后 INSERT 实参
-        # 对齐与 ?provider= 归一过滤的回归不在 CI 变红。修复本体已由 PR #3684
-        # 落 dev，本套件是仓内守卫；#6783 记录同族残留消费面。
+        # 守卫不变式：模板 INSERT 的列/占位符/实参三者同序对齐，`?provider=` 查询参数
+        # 归一为 provider_id 过滤。任一退化（列错位、实参对不上、provider 维度被
+        # 凭据名/平台名顶替）时本 step 变红。
         run: |
           python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
       - name: Issue timeline trace-event fold (pytest)
