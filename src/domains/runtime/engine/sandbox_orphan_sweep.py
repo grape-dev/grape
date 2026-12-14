@@ -227,7 +227,10 @@ def _collect_rows(cursor_factory, max_rows: int, now_iso: str,
         "FROM grape_t_cloud_sandboxes "
         "WHERE task_id IS NOT NULL AND task_id <> '' "
         f"AND state IN ({_placeholders(len(_ACTIONABLE_TERMINAL_STATES))}) "
-        "AND COALESCE(last_refresh_at, '') >= ? "
+        # 裸比较列：任何包裹（COALESCE(...) >= ?）都会让 (state, last_refresh_at) 复合索引
+        # 失效并退化成整表排序。去掉包裹是等价改写——写路径都带值，历史 NULL 行经
+        # COALESCE 变 '' 也小于任何 ISO 下界，两种写法同样不入窗。
+        "AND last_refresh_at >= ? "
         "ORDER BY last_refresh_at DESC LIMIT " + str(int(max_rows)),
         _ACTIONABLE_TERMINAL_STATES + (_cutoff_iso(now_iso, lookback_s),)))
     # 两条查询状态不相交、各自按 id 唯一，但台账 id 可能因两轮重叠出现同 id 两次时

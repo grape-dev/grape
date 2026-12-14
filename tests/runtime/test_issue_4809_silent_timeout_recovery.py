@@ -394,7 +394,10 @@ def test_sweep_scan_splits_live_and_terminal_windows():
     assert "ORDER BY CREATED_AT ASC" in live_sql
     assert "COALESCE(LAST_REFRESH_AT" not in live_sql
     assert set(term_args[:-1]) == {"kill_failed", "killed", "lost"}
-    assert "COALESCE(LAST_REFRESH_AT" in term_sql
+    # 终态窗口比较列必须裸写：任何包裹（COALESCE/函数）都会让
+    # (state, last_refresh_at) 复合索引失效、退化成整表排序（CS4-15）。
+    assert "COALESCE(LAST_REFRESH_AT" not in term_sql
+    assert "AND LAST_REFRESH_AT >= ?" in term_sql
     assert "ORDER BY LAST_REFRESH_AT DESC" in term_sql
     assert "<=" not in term_sql  # 下界只往回看，不放宽到未来
     assert term_args[-1] == "2026-11-26T10:00:00+00:00"  # now - 24h 默认下界

@@ -70,7 +70,9 @@
 - **扫描窗口**（QA F4）：live 态（creating/running）与终态（kill_failed/killed/lost）分两条
   查询——live 按 `created_at` 升序（最老孤儿优先，行数受并发箱数约束），终态按
   `last_refresh_at` 时间下界 + 降序（只回看最近进入终态的行）。终态行无删除路径、随任务量
-  累积，分窗后不会再占满窗口把最老 open 孤儿挤出去。
+  累积，分窗后不会再占满窗口把最老 open 孤儿挤出去。终态查询直接比较
+  `last_refresh_at`（不包裹比较列）并配 `(state, last_refresh_at)` 复合索引
+  （迁移 202612160003）：包裹列会让索引失效、下界与排序双双退化成整表扫描（CS4-15）。
 
 ### task 侧扫描修正
 `sweep_stuck_agent_tasks_once`：`running/dispatched` **有会话**（`runtime_session_id`）且
