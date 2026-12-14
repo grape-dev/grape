@@ -90,6 +90,7 @@ CAP_LABELS_ZH: dict[str, str] = {
     "org.member.read": "查看组织成员",
     "org.member.grant": "添加或邀请成员",
     "org.member.remove": "移除组织成员",
+    "org.role.read": "查看组织角色",
     "org.role.grant": "授予组织角色",
     "org.settings.write": "修改组织设置",
     "org.settings.delete": "删除组织",
@@ -1058,6 +1059,7 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("org.member.read", "org", "member", "read", 0, "any"),
     ("org.member.grant", "org", "member", "grant", 1, "jwt|key"),
     ("org.member.remove", "org", "member", "delete", 1, "jwt|key"),
+    ("org.role.read", "org", "role", "read", 0, "any"),
     ("org.role.grant", "org", "role", "grant", 1, "jwt|key"),
     ("org.settings.write", "org", "settings", "write", 1, "jwt|key"),
     ("org.repo.create", "org", "repo", "create", 1, "jwt|key"),
@@ -1128,15 +1130,12 @@ def seed_min() -> None:
     for code, actions, exclude in (
         ("repo-viewer", ["repo.*.read"], []),
         ("repo-admin", ["repo.*"], []),
-        ("repo-writer", ["repo.code.*", "repo.issue.*"], ["*.delete"]),
-        ("repo-owner", ["repo.*"], []),
         ("org-member", ["org.member.read"], []),
         ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.create"], []),
         ("org-owner", ["org.*"], []),
         ("platform-admin", ["platform.*"], []),
         ("platform-operator", ["platform.audit.read", "platform.patrol.invoke"], []),
         ("platform-auditor", ["platform.audit.read"], []),
-        ("blocked", [], []),
     ):
         sel = {"actions": actions, "exclude": exclude} if code != "blocked" else None
         row = c.execute(

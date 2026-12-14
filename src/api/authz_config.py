@@ -1,4 +1,4 @@
-﻿"""BFF · 权限配置面路由（浏览器 → grape → auth）。
+"""BFF · 权限配置面路由（浏览器 → grape → auth）。
 
 边界：
 - 浏览器不直连 auth；本层用登录态 + 服务身份转发；
@@ -149,7 +149,16 @@ def capabilities(domain: str = "", user: dict = Depends(get_current_user_or_api_
 def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", _org(org_id))
-        return {"items": authz_bff.list_roles(org_id)}
+        keep = {"org-owner", "org-admin", "org-member", "repo-admin", "repo-viewer"}
+        items = []
+        for r in authz_bff.list_roles(org_id):
+            code = str(r.get("code") or "")
+            if code.startswith("key-") or code == "blocked" or code.startswith("platform-"):
+                continue
+            if r.get("is_system") and code not in keep:
+                continue
+            items.append(r)
+        return {"items": items}
 
     return _run(run)
 
