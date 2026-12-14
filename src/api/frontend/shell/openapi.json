@@ -35442,7 +35442,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35457,7 +35456,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35472,7 +35470,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35492,7 +35489,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35537,7 +35533,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35588,7 +35583,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35603,7 +35597,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35664,7 +35657,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35746,7 +35738,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35761,7 +35752,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42775,6 +42765,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "0ad15dfe1",
-  "x-generated-at": "2026-12-14T08:08:19.177668+00:00"
+  "x-source-commit": "4408789388",
+  "x-generated-at": "2026-12-14T14:14:53.578135+00:00"
 }

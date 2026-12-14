@@ -949,6 +949,14 @@ jobs:
                             tests/runtime/test_sandbox_manifest_drift.py \
                             tests/runtime/test_sandbox_endpoint_capability_gate.py \
                             tests/runtime/test_sandbox_write_route_invariants.py
+      - name: "Sandbox template provider_id consumer regression (issue #6783)"
+        # PR #3770 复审 F2（REQ-D15）：新增的消费方回归用例此前只在本地跑过。本 job
+        # 逐文件列举 pytest step、无全量 `pytest tests/` 兜底，未登记即 CI 零命中，
+        # 「candidates 第二列是 provider_id、调用方须解析回 platform」被改坏不会变红。
+        # tests/sandbox_contract 守卫已由上方 #5124 step 的目录入口覆盖，这里只补
+        # 该运行时文件入口；命令与 PR 描述「测试」段同一，用例数可复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6783_sandbox_template_provider_id.py
       - name: "Sandbox platform buttons manifest regression (issue #5124)"
         # 同上：前端平台按钮从 MANIFEST 派生，回到硬编码即红；此前无 CI 入口。
         run: node tests/js/test_sandbox_platform_buttons_manifest.js

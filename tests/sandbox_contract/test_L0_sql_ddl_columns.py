@@ -1,9 +1,10 @@
-"""L0：沙箱模板表 SQL 引用列 ↔ canonical DDL 一致性守卫（Issue #6783）。
+"""L0：沙箱控制面表 SQL 引用列 ↔ canonical DDL 一致性守卫（Issue #6783）。
 
 ``grape_t_sandbox_templates`` 切换到 ``provider_id`` 后，mgmt/public 两条常量
 SELECT 与 schema_ddl 的 CREATE TABLE 曾各自残留已删的 ``provider`` 列：SQL 在执行期
-抛 ``no such column``，DDL 则让空库建出与运行时预期不一致的表。两条路径都在
-「删列后消费面残留」上复发过，本守卫把两处收敛为同一份列集事实。
+抛 ``no such column``，DDL 则让空库建出与运行时预期不一致的表。同形态残留在
+``grape_t_engine_sandbox_config.sandbox_provider`` 上也存在过，故守卫按
+``_SANDBOX_CONTROL_TABLES`` 全表覆盖，而非只看模板表。
 
 纯文件/纯内存，不 import 业务模块、不碰数据库文件，CI 恒跑。
 """
@@ -72,6 +73,7 @@ def _drift(canon: dict[str, str], schema: dict[str, str]) -> list[str]:
     for name, schema_ddl in schema.items():
         canon_ddl = canon.get(name)
         if canon_ddl is None:
+            problems.append(f"{name}: schema_ddl 有表、canonical 无表")
             continue
         if _columns(canon_ddl) != _columns(schema_ddl):
             problems.append(
@@ -88,8 +90,23 @@ def _schema_ddl_tables() -> dict[str, str]:
     return _table_ddls(SCHEMA_DDL, "SANDBOX_CONFIG_DDL")
 
 
-def _template_sqls() -> list[str]:
-    """mgmt/public 里所有以常量字面量书写、命中模板表的 execute/executemany SQL。"""
+def _sql_literal(node) -> str | None:
+    """取 SQL 字面量：纯常量原样返回；f-string 拼接常量片段，动态段折成 ``?``。"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            else:
+                parts.append("?")
+        return "".join(parts)
+    return None
+
+
+def _control_sqls(tables) -> list[str]:
+    """mgmt/public 里所有命中控制面表的 execute/executemany SQL（含 f-string 形态）。"""
     sqls: list[str] = []
     for node in ast.walk(_parse(MGMT_PUBLIC)):
         if not isinstance(node, ast.Call):
@@ -99,17 +116,18 @@ def _template_sqls() -> list[str]:
             continue
         if not node.args:
             continue
-        sql = _const_str(node.args[0])
-        if sql and TEMPLATES_TABLE in sql:
+        sql = _sql_literal(node.args[0])
+        if sql and any(table in sql for table in tables):
             sqls.append(sql)
     return sqls
 
 
-def _compile_against_canonical(sql: str) -> None:
+def _compile_against_canonical(sql: str, tables: dict[str, str]) -> None:
     """在 canonical 建出的内存库上编译 SQL；引用已删列时 SQLite 抛 OperationalError。"""
     conn = sqlite3.connect(":memory:")
     try:
-        conn.execute(_canonical_tables()[TEMPLATES_TABLE])
+        for ddl in tables.values():
+            conn.execute(ddl)
         probe = sql.replace("%s", "?")
         conn.execute("EXPLAIN " + probe, tuple([None] * probe.count("?")))
     finally:
@@ -135,15 +153,18 @@ def test_template_table_has_provider_id_not_provider():
     assert "template_uid" in cols
 
 
-def test_public_template_sql_compiles_against_canonical():
-    """mgmt/public 所有引用模板表的常量 SQL 都能在 canonical 表上编译通过。"""
-    sqls = _template_sqls()
-    assert sqls, "未在 mgmt/public 找到引用模板表的常量 SQL——发现链异常"
+def test_public_control_table_sql_compiles_against_canonical():
+    """mgmt/public 所有引用控制面表的 SQL 都能在 canonical 表上编译通过。"""
+    tables = _canonical_tables()
+    sqls = _control_sqls(tables)
+    assert sqls, "未在 mgmt/public 找到引用控制面表的 SQL——发现链异常"
+    problems = []
     for sql in sqls:
         try:
-            _compile_against_canonical(sql)
+            _compile_against_canonical(sql, tables)
         except sqlite3.OperationalError as e:
-            raise AssertionError(f"SQL 引用了 canonical 表不存在的列: {e}\nSQL: {sql}")
+            problems.append(f"{e}\nSQL: {sql}")
+    assert problems == [], "SQL 引用了 canonical 表不存在的列:\n" + "\n".join(problems)
 
 
 def test_guard_detects_artificial_column_drift():
@@ -151,3 +172,17 @@ def test_guard_detects_artificial_column_drift():
     canon = {TEMPLATES_TABLE: "CREATE TABLE t (\n id TEXT PRIMARY KEY,\n provider_id TEXT NOT NULL\n)"}
     schema = {TEMPLATES_TABLE: "CREATE TABLE t (\n id TEXT PRIMARY KEY,\n provider TEXT NOT NULL\n)"}
     assert _drift(canon, schema)
+
+
+def test_guard_reads_fstring_sql_and_flags_missing_column():
+    """f-string 拼接的动态 SQL 也要被收集并可在 canonical 上证伪（守卫盲区回归）。"""
+    node = ast.parse(
+        'c.execute(f"SELECT gone FROM grape_t_engine_sandbox_config WHERE id IN ({ph})", (1,))'
+    ).body[0].value
+    sql = _sql_literal(node.args[0])
+    assert sql == "SELECT gone FROM grape_t_engine_sandbox_config WHERE id IN (?)"
+    try:
+        _compile_against_canonical(sql, _canonical_tables())
+    except sqlite3.OperationalError:
+        return
+    raise AssertionError("引用不存在列的 f-string SQL 未被检出")

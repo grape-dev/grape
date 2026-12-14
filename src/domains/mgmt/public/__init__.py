@@ -4308,28 +4308,34 @@ def engine_sandbox_mode(runtime_id, engine_name: str) -> tuple:
 
 
 def engine_sandbox_provider_of(runtime_id, engine_name: str, allowed_providers) -> str:
-    """该 (runtime, engine) 的 sandbox_provider，仅当它在 allowed_providers 内。"""
+    """该 engine 绑定的 provider 平台，仅当平台在 allowed_providers 内。
+
+    引擎级归属在 ``grape_t_engine_template_binding``（engine_type → provider_id），
+    平台名由 ``grape_t_sandbox_provider_config`` 解析。runtime_id 保留形参稳住调用
+    方契约——引擎级绑定本身无 runtime 维度。
+    """
     keys = [str(x) for x in (allowed_providers or []) if x]
     if not keys:
         return ""
     ph = ",".join(["%s"] * len(keys))
     with db_registry.cursor("mgmt") as c:
-        c.execute(f"SELECT sandbox_provider FROM grape_t_engine_sandbox_config "
-                  f"WHERE runtime_id=%s AND engine_name=%s AND sandbox_provider IN ({ph})",
-                  (runtime_id, engine_name, *keys))
+        c.execute(f"SELECT pc.platform FROM grape_t_engine_template_binding b "
+                  f"JOIN grape_t_sandbox_provider_config pc ON pc.id = b.provider_id "
+                  f"WHERE b.engine_type=%s AND pc.enabled=1 AND pc.platform IN ({ph}) LIMIT 1",
+                  (engine_name, *keys))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
 
 def any_engine_sandbox_provider(allowed_providers) -> str:
-    """任意一行落在 allowed_providers 内的 sandbox_provider（无 runtime 上下文时的 fallback）。"""
+    """任意启用 Provider 的 platform，仅当平台在 allowed_providers 内（无 runtime 上下文时兜底）。"""
     keys = [str(x) for x in (allowed_providers or []) if x]
     if not keys:
         return ""
     ph = ",".join(["%s"] * len(keys))
     with db_registry.cursor("mgmt") as c:
-        c.execute(f"SELECT sandbox_provider FROM grape_t_engine_sandbox_config "
-                  f"WHERE sandbox_provider IN ({ph}) LIMIT 2", tuple(keys))
+        c.execute(f"SELECT platform FROM grape_t_sandbox_provider_config "
+                  f"WHERE enabled=1 AND platform IN ({ph}) LIMIT 2", tuple(keys))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
