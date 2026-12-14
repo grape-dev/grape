@@ -100,13 +100,16 @@ def test_startup_migration_backfills_legacy_columns(tmp_path):
     conn.close()
     assert "owner_id" not in _table_columns(path)
 
-    engine_wiring.run_startup_migration(path)
+    stats = engine_wiring.run_startup_migration(path)
 
     cols = _table_columns(path)
     assert {"owner_id", "last_ok_at"} <= cols
-    # 幂等：重复启动不重复 ALTER、不抛错
-    engine_wiring.run_startup_migration(path)
+    assert stats["migration_011"]["added"] == ["owner_id", "last_ok_at"]
+    assert stats["migration_011"]["error"] is None
+    # 幂等：重复启动不重复 ALTER、不抛错，011 结果如实回空
+    stats2 = engine_wiring.run_startup_migration(path)
     assert _table_columns(path) == cols
+    assert stats2["migration_011"]["added"] == []
 
 
 def test_startup_migration_failure_is_logged_not_raised(tmp_path, monkeypatch):
@@ -285,3 +288,39 @@ def test_platform_post_check_missing_column_no_stamp(tmp_path):
             plat.verify_owner_last_ok_columns(conn)
     finally:
         conn.close()
+
+
+def _stamped_versions(conn) -> set:
+    return {r[0] for r in conn.execute(
+        "SELECT version FROM grape_t_schema_migrations").fetchall()}
+
+
+def test_migration_202612110002_guard_skip_no_stamp_then_retry_stamps(tmp_path, monkeypatch):
+    """真实执行器路径：fn 被域守卫拦下不盖章 → 守卫解除后下次执行补列并盖章。"""
+    import src.kernel.session_manager as sm
+    from src.api import db_setup
+    from src.domains.mgmt import schema_ddl as mgmt_schema
+
+    path = str(tmp_path / "plat.db")
+    conn = sqlite3.connect(path)
+    conn.execute(mgmt_schema._SCHEMA_MIGRATIONS_DDL)
+    conn.execute(_legacy_health_ddl())
+    conn.commit()
+    # 迁移 fn 经 session_manager.db 取连接：把进程库指到本测试库
+    monkeypatch.setattr(sm, "db", conn)
+    mig = next(m for m in db_setup._MIGRATIONS
+               if m.version == "202612110002")
+
+    # 域守卫跳过 → fn raise → 执行器不盖章（下次启动重试）
+    monkeypatch.setattr(db_setup, "_owned_skip", lambda tbl, what="": True)
+    db_setup._run_migrations_with_conn(conn, registry=[mig], allow_legacy=False)
+    assert _stamped_versions(conn) == set()
+
+    # 重试：守卫解除 → fn 补列、post_check 通过 → 盖章
+    monkeypatch.setattr(db_setup, "_owned_skip", lambda tbl, what="": False)
+    db_setup._run_migrations_with_conn(conn, registry=[mig], allow_legacy=False)
+    assert _stamped_versions(conn) == {"202612110002"}
+    cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(grape_t_channel_health)").fetchall()}
+    assert {"owner_id", "last_ok_at"} <= cols
+    conn.close()
