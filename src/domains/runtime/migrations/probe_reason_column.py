@@ -69,11 +69,11 @@ def verify_probe_reason_column(conn=None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in _columns_of(c)]
     if missing:
         raise RuntimeError(
-            f"202612140001 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
+            f"202612140002 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
 
 
 MIGRATION = {
-    "version": "202612140001",
+    "version": "202612140002",
     "name": "issue6758-probe-reason-column",
     "kind": "safe",
     "fn": add_probe_reason_column,

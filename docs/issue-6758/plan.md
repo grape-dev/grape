@@ -68,7 +68,7 @@ deadline 链路承担，声明不生效。
 
 ### 2.4 失败原因落库与看板
 
-- 注册式迁移 `202612140001` 给 `agent_runtimes` 补 `probe_reason VARCHAR(32)`；
+- 注册式迁移 `202612140002` 给 `agent_runtimes` 补 `probe_reason VARCHAR(32)`；
 - `routes/runtime.py` 心跳消费把上报的 `reason` 写入该列（五个 UPDATE 分支同口径，
   幂等重放分支同样刷新）；
 - `public.dashboard_runtime_rows` 补选该列，`insight/routes/dashboard.py` 在

@@ -14666,7 +14666,7 @@ register_migration(
     post_check=_post_session_token_revoked_at,
 )
 
-# ===== Issue #6758：agent_runtimes 探活失败原因列（202612140001）=====
+# ===== Issue #6758：agent_runtimes 探活失败原因列（202612140002）=====
 # probe_deep 产出的 reason（startup/auth/network/model_timeout/budget_exhausted/
 # cli_error）此前在心跳消费处被丢弃，失败原因对运维不可见；本列让分类可查。
 from src.domains.runtime.migrations.probe_reason_column import (  # noqa: E402
@@ -14674,7 +14674,7 @@ from src.domains.runtime.migrations.probe_reason_column import (  # noqa: E402
     verify_probe_reason_column as _post_probe_reason_column,
 )
 register_migration(
-    version="202612140001",
+    version="202612140002",
     name="issue6758-probe-reason-column",
     kind="safe",
     domains=("runtime",),
