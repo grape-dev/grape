@@ -9224,21 +9224,14 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
     # 自带 references、老场景无 Soul，均不进入本分支，保持既有行为逐字节不变。
     from src.domains.runtime.engine.skill_materialize import (
         SKILL_CONSISTENCY_KEY,
-        cli_reference_pointer_line,
+        emit_cli_card_pointer,
         is_soul_only_task,
-        materialize_cli_reference_card,
-        needs_cli_card,
         verify_skill_execution_consistency,
     )
     if is_soul_only_task(skill_name, evt=evt):
         try:
-            _card = materialize_cli_reference_card(skill_dir, agent_type)
-            if _card.get("status") == "ok":
-                prompt += cli_reference_pointer_line(_card["path"])
-            else:
-                log.warning(
-                    f"cli_reference_card_missing agent_type={agent_type or '-'} "
-                    f"status={_card.get('status')} detail={_card.get('detail')}")
+            # Issue #6722（CS1-14 四点收口）：soul-only 无条件发卡，单一出口共用。
+            prompt = emit_cli_card_pointer(prompt, skill_dir, agent_type)
             prompt = prompt.replace("{{SKILL_DIR}}", skill_dir)
             # 绑定技能为空：无技能可跑偏，仅落 unbound 结论供执行前门禁消费。
             evt[SKILL_CONSISTENCY_KEY] = verify_skill_execution_consistency(
@@ -9353,17 +9346,12 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
             else:
                 log.info(f"direct skill materialize {skill_name}: ok")
             # Issue #6722：技能物化成功的外部 skill（未自带 CLI 指导文件）补发职责
-            # 命令卡，与 worker 链同判据、同留痕口径。
+            # 命令卡，与 worker 链同判据、同留痕口径。CS5-16：判定入参用实际落盘的
+            # 有效技能名（#617 异名回退时 _mat["skill_name"] ≠ 请求名）。
             if _mat.get("status") in ("ok", "fallback"):
-                _need = needs_cli_card(skill_name, skill_dir, agent_type, evt=evt)
-                if _need.get("needs"):
-                    _card = materialize_cli_reference_card(skill_dir, agent_type)
-                    if _card.get("status") == "ok":
-                        prompt += cli_reference_pointer_line(_card["path"])
-                    else:
-                        log.warning(
-                            f"cli_reference_card_missing agent_type={agent_type or '-'} "
-                            f"status={_card.get('status')} detail={_card.get('detail')}")
+                prompt = emit_cli_card_pointer(
+                    prompt, skill_dir, agent_type,
+                    skill_name=_mat.get("skill_name") or skill_name)
         elif str(evt.get("_soul") or "").strip():
             # Issue #5999：soul-only 节点显式跳过技能物化，且不触发 #617 agent_type 回退
             # （agent_type_fallback 仅在 `if skill_name:` 分支内安装）。

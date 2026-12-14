@@ -3403,10 +3403,8 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
     物化成功路径不受影响。
     """
     from src.domains.runtime.engine.skill_materialize import (
-        cli_reference_pointer_line,
+        emit_cli_card_pointer,
         is_soul_only_task,
-        materialize_cli_reference_card,
-        needs_cli_card,
         write_skill_fallback,
     )
     # Issue #5999 × #6523：soul-only 节点跳过技能物化与 #617 agent_type 回退（skill
@@ -3417,14 +3415,10 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
                  f"agent={task.get('agent_type') or '-'} "
                  f"soul_hash={env.get('GRAPE_SOUL_HASH') or '-'} "
                  f"reason=node has soul but no skill")
-        _card = materialize_cli_reference_card(skill_dir, task.get("agent_type") or "")
-        if _card.get("status") == "ok":
-            env["DEVOPS_SKILLS_DIR"] = skill_dir
-            prompt += cli_reference_pointer_line(_card["path"])
-        else:
-            log.warning(
-                f"cli_reference_card_missing agent_type={task.get('agent_type') or '-'} "
-                f"status={_card.get('status')} detail={_card.get('detail')}")
+        env["DEVOPS_SKILLS_DIR"] = skill_dir
+        # Issue #6722（CS1-14 四点收口）：soul-only 无条件发卡，单一出口共用。
+        prompt = emit_cli_card_pointer(prompt, skill_dir,
+                                       task.get("agent_type") or "")
         task["_skill_materialize_meta"] = {}
         return prompt
     try:
@@ -3677,19 +3671,13 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         write_skill_fallback(skill_dir, task.get("skill") or "",
                              f"materialize exception: {e}", stage="exception")
     # Issue #6722：技能物化成功的外部 skill（未自带 CLI 指导文件）补发职责命令卡，
-    # 与 direct 链同判据、同留痕口径。
-    if env.get("DEVOPS_SKILLS_DIR") == skill_dir:
-        _need = needs_cli_card(task.get("skill") or "", skill_dir,
-                               task.get("agent_type") or "", env=env)
-        if _need.get("needs"):
-            _card = materialize_cli_reference_card(
-                skill_dir, task.get("agent_type") or "")
-            if _card.get("status") == "ok":
-                prompt += cli_reference_pointer_line(_card["path"])
-            else:
-                log.warning(
-                    f"cli_reference_card_missing agent_type={task.get('agent_type') or '-'} "
-                    f"status={_card.get('status')} detail={_card.get('detail')}")
+    # 与 direct 链同判据、同留痕口径。CS5-16：判定入参用实际落盘的有效技能名
+    # （#617 异名回退时 _final_skill ≠ 请求名），保证官方回退场景 prompt 逐字节不变。
+    # 守卫 _final_skill 非空：老场景（无 skill 无 Soul）不得落入 soul-only 无条件发卡。
+    if env.get("DEVOPS_SKILLS_DIR") == skill_dir and _final_skill:
+        prompt = emit_cli_card_pointer(prompt, skill_dir,
+                                       task.get("agent_type") or "",
+                                       skill_name=_final_skill)
     return prompt
 
 

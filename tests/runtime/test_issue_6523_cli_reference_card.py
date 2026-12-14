@@ -22,7 +22,7 @@ from src.domains.runtime.pipeline.event_pipeline import _materialize_direct_work
 
 CARD = "# grape CLI 命令全集（coding）\n\ngrape tasks complete --json '{}'\n"
 POINTER_HEAD = "grape CLI 命令全集（本职责）"
-POINTER_TAIL = ("技能中提到的平台操作(建 PR/评论/查任务/收尾等)"
+POINTER_TAIL = ("涉及平台操作（建 PR / 评论 / 查任务 / 收尾等）时，"
                 "一律用本卡中的 grape 命令执行。")
 
 

@@ -22,7 +22,7 @@ from src.domains.runtime.pipeline.event_pipeline import _materialize_direct_work
 
 CARD = "# grape CLI 命令全集（coding）\n\ngrape tasks complete --json '{}'\n"
 POINTER_HEAD = "grape CLI 命令全集（本职责）"
-POINTER_TAIL = ("技能中提到的平台操作(建 PR/评论/查任务/收尾等)"
+POINTER_TAIL = ("涉及平台操作（建 PR / 评论 / 查任务 / 收尾等）时，"
                 "一律用本卡中的 grape 命令执行。")
 
 
@@ -178,3 +178,64 @@ def test_direct_and_worker_external_skill_consistent(tmp_path, monkeypatch):
     assert POINTER_TAIL in direct_prompt
     assert POINTER_TAIL in worker_prompt
     assert direct_prompt.count(POINTER_HEAD) == worker_prompt.count(POINTER_HEAD) == 1
+
+
+def test_worker_fallback_official_checker_no_card(tmp_path, monkeypatch):
+    """CS5-16：#617 异名回退物化**自带 CLI references** 的官方检查器（qa-cli）后，
+    判定必须用实际落盘名——不因请求名 references 缺失而 fail-open 多发卡。"""
+    monkeypatch.setenv("GRAPE_CLI_REFERENCE_ASSETS_DIR", _assets(tmp_path))
+    skill_dir = str(tmp_path / ".skills")
+    env = {}
+    # 主物化失败（请求名 missing-name 无 skill_files）→ #617 回退到异名官方检查器
+    import src.domains.mgmt.public as mgmt_public
+    checker_dir = tmp_path / "official" / "qa-cli"
+    (checker_dir / "references").mkdir(parents=True)
+    (checker_dir / "SKILL.md").write_text("# qa-cli", encoding="utf-8")
+    (checker_dir / "references" / "grape-cli-reference.md").write_text("# cli",
+                                                                     encoding="utf-8")
+    monkeypatch.setattr(mgmt_public, "resolve_official_checker_skill",
+                        lambda at: {"skill_name": "qa-cli", "id": 42})
+    monkeypatch.setattr(mgmt_public, "get_skill_path",
+                        lambda sid: str(checker_dir / "SKILL.md"))
+    prompt = _materialize_worker_skill(
+        _task(skill="missing-name", skill_files="{}"), env, "BASE", skill_dir)
+
+    assert not os.path.isdir(os.path.join(skill_dir, "_cli-reference"))
+    assert POINTER_HEAD not in prompt
+    # 回退说明（fallback Notice）仍在，功能语义不变
+    assert "Skill Materialization Notice" in prompt
+
+
+def test_direct_fallback_official_checker_no_card(tmp_path, monkeypatch):
+    """CS5-16 direct 链同口径：异名回退后判定用落盘名，不发卡。"""
+    monkeypatch.setenv("GRAPE_CLI_REFERENCE_ASSETS_DIR", _assets(tmp_path))
+    ws = str(tmp_path / "ws")
+    import src.domains.mgmt.public as mgmt_public
+    checker_dir = tmp_path / "official" / "qa-cli"
+    (checker_dir / "references").mkdir(parents=True)
+    (checker_dir / "SKILL.md").write_text("# qa-cli", encoding="utf-8")
+    (checker_dir / "references" / "grape-cli-reference.md").write_text("# cli",
+                                                                     encoding="utf-8")
+    monkeypatch.setattr(mgmt_public, "resolve_official_checker_skill",
+                        lambda at: {"skill_name": "qa-cli", "id": 42})
+    monkeypatch.setattr(mgmt_public, "get_skill_path",
+                        lambda sid: str(checker_dir / "SKILL.md"))
+    evt = {"_skill_path": ""}
+    prompt = _materialize_direct_workdir(
+        ws, "gitcode:o/r", "coding", "missing-name", evt, "", "BASE {{SKILL_DIR}}")
+
+    assert not os.path.isdir(os.path.join(ws, ".skills", "_cli-reference"))
+    assert POINTER_HEAD not in prompt
+    assert "{{SKILL_DIR}}" not in prompt
+
+
+def test_pointer_lines_separated_and_neutral(tmp_path, monkeypatch):
+    """CS2-07：指针追加半句独立成行；措辞不绑定「技能中」（soul-only 无技能）。"""
+    monkeypatch.setenv("GRAPE_CLI_REFERENCE_ASSETS_DIR", _assets(tmp_path))
+    skill_dir = str(tmp_path / ".skills")
+    env = {}
+    prompt = _materialize_worker_skill(
+        _task(skill="ext-skill", skill_files=_skill_files()), env, "BASE", skill_dir)
+
+    assert "在文件头部。\n涉及平台操作" in prompt
+    assert "技能中提到的平台操作" not in prompt

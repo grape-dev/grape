@@ -403,10 +403,36 @@ def materialize_cli_reference_card(skills_root: str, agent_type: str) -> dict:
     return result
 
 def cli_reference_pointer_line(path: str) -> str:
-    """prompt 的唯一 CLI 卡指针（指向可读文件，不内联命令）。"""
+    """prompt 的唯一 CLI 卡指针（指向可读文件，不内联命令）。
+
+    CS2-07：追加半句独立成行；soul-only 无技能场景不提「技能中」，措辞通用化。
+    """
     return (f"\n\ngrape CLI 命令全集（本职责）: {path}\n"
-            "——动手前用 read 工具按需查阅；认证与安装说明在文件头部。"
-            "技能中提到的平台操作(建 PR/评论/查任务/收尾等)一律用本卡中的 grape 命令执行。")
+            "——动手前用 read 工具按需查阅；认证与安装说明在文件头部。\n"
+            "涉及平台操作（建 PR / 评论 / 查任务 / 收尾等）时，一律用本卡中的 grape 命令执行。")
+
+
+def emit_cli_card_pointer(prompt: str, skills_root: str, agent_type: str,
+                          skill_name: str = "") -> str:
+    """Issue #6722（扩展 #6523）：物化职责命令卡并追加唯一指针（四调用点共用单一出口，CS1-14）。
+
+    - skill_name 为空（soul-only，#6523 口径）→ 无条件发卡；
+    - skill_name 非空 → needs_cli_card 判定；入参必须是**实际落盘的有效技能名**
+      （#617 异名回退场景由调用方传 _final_skill / _mat["skill_name"]，CS5-16——
+      按请求名探测会把官方回退误判为「未自带」而多发卡）；
+    - 卡缺失/降级 → cli_reference_card_missing 留痕，prompt 原样返回。
+    """
+    if skill_name:
+        _need = needs_cli_card(skill_name, skills_root, agent_type)
+        if not _need.get("needs"):
+            return prompt
+    _card = materialize_cli_reference_card(skills_root, agent_type)
+    if _card.get("status") != "ok":
+        _log.warning(
+            f"cli_reference_card_missing agent_type={agent_type or '-'} "
+            f"status={_card.get('status')} detail={_card.get('detail')}")
+        return prompt
+    return prompt + cli_reference_pointer_line(_card["path"])
 
 def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
                                      agent_type: str = "",
