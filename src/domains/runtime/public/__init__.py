@@ -5096,6 +5096,9 @@ def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:
 # 测量到位后按实测收敛默认值。
 _LATEST_MSG_WARN_WINDOW_DEFAULT = 600.0  # <undecided: pending-values>
 _LATEST_MSG_WARN_MAX_KEYS_DEFAULT = 1024  # <undecided: pending-values>
+# 节流表必须有界的硬顶：env 给出有限但巨大的值（如 1e308）时按硬顶收敛，
+# 否则「运维误配不关闭限频」会退化为近乎无界增长。
+_LATEST_MSG_WARN_MAX_KEYS_CEILING = 65536
 # 按 task_id 固定窗口去重复用 kernel 单源 `WindowDeduper`（窗口滚动 + reset + 有界淘汰）。
 # 单例随环境覆盖的窗口/上限变化重建；`clock` 动态读 `_now`，测试可替换时钟。
 _now = time.monotonic
@@ -5121,9 +5124,10 @@ def _latest_msg_warn_window_s() -> float:
 
 
 def _latest_msg_warn_max_keys() -> int:
-    return _positive_env("GRAPE_LATEST_MSG_WARN_MAX_KEYS",
-                         _LATEST_MSG_WARN_MAX_KEYS_DEFAULT,
-                         lambda s: int(float(s)))
+    max_keys = _positive_env("GRAPE_LATEST_MSG_WARN_MAX_KEYS",
+                             _LATEST_MSG_WARN_MAX_KEYS_DEFAULT,
+                             lambda s: int(float(s)))
+    return min(max_keys, _LATEST_MSG_WARN_MAX_KEYS_CEILING)
 
 
 def _latest_msg_warn_deduper_for(window: float, max_keys: int) -> WindowDeduper:

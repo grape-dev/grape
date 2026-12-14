@@ -307,3 +307,9 @@ def test_warn_limits_fallback_on_non_finite_and_overflow(monkeypatch, raw):
     assert rt._latest_msg_warn_window_s() == rt._LATEST_MSG_WARN_WINDOW_DEFAULT
     monkeypatch.setenv("GRAPE_LATEST_MSG_WARN_MAX_KEYS", raw)
     assert rt._latest_msg_warn_max_keys() == rt._LATEST_MSG_WARN_MAX_KEYS_DEFAULT
+
+
+def test_warn_max_keys_clamped_to_ceiling(monkeypatch):
+    """有限但巨大的 env 值必须收敛到硬顶，否则节流表退化为近乎无界。"""
+    monkeypatch.setenv("GRAPE_LATEST_MSG_WARN_MAX_KEYS", "1e308")
+    assert rt._latest_msg_warn_max_keys() == rt._LATEST_MSG_WARN_MAX_KEYS_CEILING
