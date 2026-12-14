@@ -1709,12 +1709,13 @@ def _sweep_opencode_state_db() -> dict:
 
 
 def _worker_log_files() -> list[str]:
-    files: list[str] = []
-    try:
-        from src.kernel.config import LOG_DIR
-        files.append(os.path.join(os.path.dirname(LOG_DIR), "worker.log"))
-    except Exception:  # noqa: BLE001 - 配置不可用时只扫 ~/grape-logs
-        pass
+    """待 copytruncate 的重定向日志（无进程内 handler 持有）。
+
+    两类重定向目标：安装脚本写入的 ``<repo>/data/worker.log`` 与 nohup 托管写入的
+    ``~/grape-logs/*.log``。``LOG_DIR`` 内的文件由进程内 handler 持有滚动（滚动
+    offset 在进程手里），copytruncate 会与 handler 冲突 → 一律排除。
+    """
+    files: list[str] = [os.path.join(os.path.dirname(config.LOG_DIR), "worker.log")]
     gl = os.path.expanduser("~/grape-logs")
     try:
         if os.path.isdir(gl):
@@ -1728,22 +1729,18 @@ def _worker_log_files() -> list[str]:
         if key in seen:
             continue
         seen.add(key)
+        if os.path.dirname(os.path.abspath(f)) == os.path.abspath(config.LOG_DIR):
+            continue
         out.append(f)
     return out
 
 
-def _sweep_worker_logs() -> dict:
+def _sweep_worker_logs() -> None:
     """Issue #6708：重定向写入的 worker 日志按 maxBytes/backupCount copytruncate 轮转。"""
     from src.kernel.worker_log_rotation import rotate_copytruncate
-    rotated = 0
     for path in _worker_log_files():
-        try:
-            if rotate_copytruncate(path):
-                rotated += 1
-                log.info(f"sweeper rotated oversized worker log: {path}")
-        except Exception as e:  # noqa: BLE001 - 单个日志失败不影响其它
-            log.warning(f"sweeper worker log rotation failed {path}: {e}")
-    return {"rotated": rotated}
+        if rotate_copytruncate(path):
+            log.info(f"sweeper rotated oversized worker log: {path}")
 
 
 def sweep_disk_retention_once() -> dict:
