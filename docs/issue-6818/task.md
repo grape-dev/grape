@@ -1,12 +1,6 @@
-# Issue #6818 — 任务拆解
+# Task — Issue #6818
 
-1. [测试·红] `tests/insight/test_issue_6818_obs_health_readonly.py`
-   - get_ops_overview 调 runtime public `get_health_score` 必带
-     `allow_compute=False`（spy 断言，当前红：现实现不带该参）。
-   - 无档返回 None → `runtimes.list[].health_score` 为 None（回退展示）。
-   - 后台 scorer：`_refresh_all_loop` 逐引擎调用 `_compute_and_persist`。
-2. [实现·绿] `src/domains/insight/routes/dashboard.py`：健康分取值改
-   `allow_compute=False`，None 分支置 `health_score=None`。
-3. 回归：tests/insight（dashboard/obs 相关）+ tests/runtime/test_health_scorer*
-   + test_3927_lock_scope.py 全过。
-4. 文档：spec/plan/task（本目录）；PR body 带实测 `Ran N tests`。
+1. [x] 切片1：runtime/public `read_health_score` 只读入口 + dashboard get_ops_overview 只读消费（红→绿）
+2. [x] 切片2：`_snapshot_task_rows` 分页取行（锁粒度页化，口径不变）
+3. [x] 切片3：契约测试（无档 None / GET 不写表 / 分页聚合等价）
+4. [x] 全量回归（目标域测试集跑过；全仓 collect 因缺 cubesandbox 依赖的环境性收集错误跳过）

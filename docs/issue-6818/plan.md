@@ -1,37 +1,25 @@
-# Issue #6818 — 方案设计
+# Plan — Issue #6818
 
-## 改动点
+## 切片 1：runtime public 只读入口 + insight 读路径改只读
+- `src/domains/runtime/public/__init__.py`：新增 `read_health_score(runtime_id)`
+  （内部 `get_health_score(rid, allow_compute=False)`），作为跨域只读契约入口。
+- `src/domains/insight/routes/dashboard.py`：`get_ops_overview` 引擎健康分段改调
+  `read_health_score`；无档（None）时 health_score=None 空值回退，其余健康字段不发。
+  obs_events / unified_events 经 get_ops_overview 传递获得同一行为，本身无需改动
+  （其唯一健康分触点就是 get_ops_overview，栈内帧被日志折叠）。
 
-单一改动点：`src/domains/insight/routes/dashboard.py` `get_ops_overview`
-的引擎健康分取值。
+## 切片 2：health_scorer 统计取值分页化（短锁）
+- `_snapshot_task_rows`：窗口终态行改为按页（500 行/页）循环取全量，
+  每页独立进入快照锁后释放（SQLite 单连接串行段被页粒度截断；MySQL 本就无进程锁）。
+  聚合口径不变（仍取全量行，`_aggregate_task_rows` 纯函数不动）。
+- `_persist_score` 维持现有二级短锁（lock_owner + _lock）不扩大。
 
-```python
-_hd = get_health_score(rid, allow_compute=False)
-```
+## 切片 3：测试
+- 只读入口契约：无档返回 None、无 INSERT（GET 不写表）、读档失败不落 compute。
+- get_ops_overview：无档引擎 health_score=None 且不触发 compute/persist。
+- 分页快照：行数 > 页大小时聚合计数与未分页口径一致。
+- is_healthy 语义回归（既有用例保持通过）。
 
-- 读档成功：与现状同构，透出 health_score / consecutive_failures /
-  heartbeat_alive。
-- 读档无记录 / #6808 读档抛错（allow_compute=False → 返回 None）：
-  `health_score` 置 None，前端沿用既有空值占位（现状 except 分支已允许
-  health_score=None，前端非新面）。
-- 异常：维持现状 except 置 None（口径不回退）。
-
-runtime 侧零代码改动：`allow_compute` 参数、后台 scorer（`_refresh_all_loop`
-60s 周期 + `record_task_completion` 终态触发）、`_persist_score` 短锁 upsert
-均为存量能力，本 Issue 只是把 insight 读路径从「现算落表」切到「读现值」。
-
-## 测试 seam（公开接口）
-
-- `get_ops_overview(user)` 响应 `runtimes.list[].health_score`——用户可见
-  行为。
-- `runtime/public.get_health_score` —— monkeypatch spy 断言调用带
-  `allow_compute=False`（读写分离契约）。
-- `health_scorer._refresh_all_loop` —— 后台 scorer 逐引擎
-  `_compute_and_persist` 覆盖。
-
-## 风险与对策
-
-- 无档引擎分数显示为空 → 与现状 except 路径一致的前端空值占位；#6808 合入
-  补列后后台 scorer 周期落档自动恢复数值（60s 一轮）。
-- `_task_events` 复用 `get_ops_overview`，同一改动点同时覆盖
-  obs_events / ops overview 两条 GET 读路径。
+## 明确不做
+owner 维度面板（二期）、runtime_health_scores DDL（#6808）、mgmt/settings、
+mgmt/feedback 的 get_health_score 调用（不在本 Issue 读路径范围）。
