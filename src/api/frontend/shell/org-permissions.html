@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -97,7 +97,7 @@
       <h1>角色与权限</h1>
       <div class="page-sub">系统角色只读；自定义角色只能从已有权限点中勾选。</div>
 
-      <div class="card">
+      <div class="card cd">
         <h2>新建 / 更新自定义角色</h2>
         <div class="desc">角色编码在组织内唯一。保存后可在「成员管理」中授给成员。</div>
         <div class="row">
@@ -114,7 +114,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card cd">
         <h2>角色列表</h2>
         <table>
           <thead><tr><th>角色</th><th style="width:90px">类型</th><th style="width:80px">版本</th><th style="width:80px">引用</th><th style="width:130px">操作</th></tr></thead>
@@ -135,7 +135,7 @@
       <h1>成员管理</h1>
       <div class="page-sub" id="orgDesc">—</div>
 
-      <div class="card">
+      <div class="card cd">
         <div class="toolbar">
           <div><h2>成员列表</h2><div class="desc">显示本组织成员及其在本组织内的授权。</div></div>
           <span class="muted" id="memberCount"></span>
@@ -162,7 +162,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card cd">
         <h2>生效验证</h2>
         <div class="desc">只做判定解释，不改变任何权限。</div>
         <div class="row">
@@ -185,7 +185,7 @@
       <h1>API Key</h1>
       <div class="page-sub">API Key 在 auth 中是 service 主体（<code>key:&lt;token_id&gt;</code>），不吃默认档，必须显式授权。</div>
 
-      <div class="card">
+      <div class="card cd">
         <h2>API Key 列表</h2>
         <div class="desc">当前用户的 API Key；点「查看」展开已勾选能力，点「编辑」回填到下方。</div>
         <table>
@@ -194,7 +194,7 @@
         </table>
       </div>
 
-      <div class="card">
+      <div class="card cd">
         <h2>授权 API Key</h2>
         <div class="desc">直接勾选能力项，系统合成内部能力包后绑定到 Key；不出现角色。</div>
         <div class="row">
@@ -212,7 +212,7 @@
         <div class="hint" id="keyHint" style="margin-top:8px">勾选能力项；清空后保存 = 撤销该作用域授权。</div>
       </div>
 
-      <div class="card">
+      <div class="card cd">
         <h2>API Key 生效验证</h2>
         <div class="row">
           <div><label class="fld">API Key</label><select id="keyVerifyToken"></select></div>
