@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import threading
 from collections import OrderedDict
@@ -52,6 +53,10 @@ _PROBE_REASON_LOCK = threading.Lock()
 _PROBE_REASON_COUNTS: dict[str, int] = {}
 _PROBE_REASON_SUPPRESSED = 0
 
+# ``eio`` 只按独立 token 匹配：裸子串会命中文案里恰好含 e/i/o 连写的无关片段
+# （引擎名、路径段等），误归 disk_io_error。
+_EIO_TOKEN_RE = re.compile(r"(^|[^a-z0-9])eio([^a-z0-9]|$)")
+
 
 def _host_id() -> str:
     try:
@@ -71,7 +76,8 @@ def classify_probe_failure_reason(reason: str) -> str:
     if ("disk quota" in text or "edquot" in text or "errno 122" in text):
         return "edquot"
     if ("disk i/o error" in text or "input/output error" in text
-            or "errno 5 " in text or "errno 5:" in text or "eio" in text):
+            or "errno 5 " in text or "errno 5:" in text
+            or _EIO_TOKEN_RE.search(text)):
         return "disk_io_error"
     return "other"
 
