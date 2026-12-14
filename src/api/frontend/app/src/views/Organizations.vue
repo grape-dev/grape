@@ -334,7 +334,7 @@
               <div class="org__mname">{{ m.nickname || m.username || '' }}</div>
               <div class="org__meta">{{ m.username || '' }}</div>
             </div>
-            <span :class="['org__role', `role-${m.role}`]">{{ m.role || '' }}</span>
+            <span :class="['org__role', `role-${m.role}`]">{{ bundleRole(m.role) }}</span>
             <AGButton
               v-if="detail.role === 'owner' && m.role !== 'owner'"
               variant="danger"
@@ -1055,6 +1055,13 @@ const roleOpts = [
   { value: 'member', label: t('add_member.role_member') },
   { value: 'admin', label: t('add_member.role_admin') },
 ]
+// 成员表 role 与权限 bundle 一一对应，列表展示权限侧编码
+function bundleRole(role) {
+  if (role === 'owner') return 'org-owner'
+  if (role === 'admin') return 'org-admin'
+  if (role === 'member') return 'org-member'
+  return role || ''
+}
 const createForm = reactive({
   name: '',
   slug: '',
