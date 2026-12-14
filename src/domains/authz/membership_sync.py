@@ -62,17 +62,21 @@ def sync_member(org_id: str, user_id: str, role: str) -> None:
         if not sub:
             return
         codes = _active_codes(sub["id"], scope)
-        if codes == [bundle]:
-            return
-        service.grant(ref, bundle, scope, granted_by="system")
+        if bundle not in codes:
+            service.grant(ref, bundle, scope, granted_by="system")
+        # 撤销其余组织角色，循环到没有 active 残留（历史重复绑定可能不止一条）
         for code in _ORG_BUNDLES:
             if code == bundle:
                 continue
-            if code in codes:
-                try:
-                    service.revoke(ref, code, scope)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning(f"authz sync_member revoke {code} org={org_id} user={user_id}: {exc}")
+            guard = 0
+            while code in _active_codes(sub["id"], scope) and guard < 20:
+                service.revoke(ref, code, scope)
+                guard += 1
+        # 目标角色也去重：保留一条 active
+        guard = 0
+        while _active_codes(sub["id"], scope).count(bundle) > 1 and guard < 20:
+            service.revoke(ref, bundle, scope)
+            guard += 1
     except Exception as exc:  # noqa: BLE001
         log.warning(f"authz sync_member failed org={org_id} user={user_id} role={role}: {exc}")
 
