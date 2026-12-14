@@ -49,7 +49,7 @@ GitCode 事件（Issue/PR/评论）
 | `USER_GITCODE_TOKEN` | 当前用户 GitCode token（用户身份） | **Chat 专用** | `_assemble_env`（互斥） |
 | `USER_GITHUB_TOKEN` | 当前用户 GitHub token | Chat（GitHub 关联） | `_assemble_env`（互斥） |
 | `DEVOPS_SKILLS_DIR` | 技能目录 | 全部 | 各引擎 get_env |
-| `DEVOPS_EVENT_TYPE` | **触发事件类型**（`issue_opened` / `issue_comment` / `push` / `pr_merge` / `vod_signal` 等）——「在响应什么事件」 | 全部 | 引擎 get_env 默认空，`stream_agent` 覆写为 event_type |
+| `DEVOPS_EVENT_TYPE` | **触发事件类型**（`issue_opened` / `issue_comment` / `a2a_event` / `push` / `pr_merge` / `vod_signal` 等）——「在响应什么事件」 | 全部 | 正常入队由 `_enqueue_pipeline_task` 落任务行 event_type，执行侧以任务行覆写该变量；直连 / 复派发 / 失败快照 / 对话入队由 `build_task_env(event_type=)` 写入。缺失时技能走 `issues detail` events 反推（见下「DEVOPS_EVENT_TYPE 缺失降级」） |
 | `AGENT_NAME` | **Agent 角色显示名**（`Issue Agent` / `QA Agent` / `Coding Agent` / `VOD Agent`…）——「我是谁」，skill 评论前缀 `[$AGENT_NAME]` 用；**它不是账号，禁止当评论作者过滤依据**（作者过滤用 `BOT_USERNAME`） | 全部 | `_inject_bot_agent_env` → `get_agent_display_name(agent_type)` |
 | `GIT_ASKPASS` | git 凭据辅助脚本（BOT_GITCODE_TOKEN） | Coding/QA/SRE（git workflow） | `repogit.askpass_path` |
 | `MAVEN_OPTS` / `MAVEN_USER_HOME` | Maven 本地仓库与 wrapper home 指向**会话工作区** `<cwd>/.m2`（`-Dmaven.repo.local=<cwd>/.m2/repository`），可写且跨命令复用；从种子缓存预热常用依赖（如 h2）。**Issue #5176**：消除 `/root/.m2` 只读导致的 `Read-only file system` / `h2 not cached` | Coding（Maven 项目） | `workspace_cache_env.maybe_inject_maven_env` → env_extra |
@@ -77,6 +77,26 @@ GitCode 事件（Issue/PR/评论）
 > `AGENT_NAME` = **身份**（谁在执行，按 agent_type 的角色显示名，如 `QA Agent`，用于 `[$AGENT_NAME]` 评论前缀）；
 > `DEVOPS_EVENT_TYPE` = **时机**（在响应什么触发事件，如 `issue_comment`/`push`，技能据此分派分支）。
 > 例：同一 `QA Agent`（名字恒为 `QA Agent`）可以在 `pr_opened`、`issue_comment` 等不同事件类型下被触发。
+
+### DEVOPS_EVENT_TYPE 缺失降级（Issue #6190）
+
+服务端以任务行 event_type 为主口径：正常入队由 `_enqueue_pipeline_task` 落任务行
+event_type，执行侧以任务行覆写 `DEVOPS_EVENT_TYPE`；直连、复派发、失败快照与对话入队
+由 `build_task_env(event_type=)` 写入。技能无需额外反查。仍遇到变量为空
+（旧任务快照 / 事件行 event_type 缺失 / 手工重放）时，技能入口按当前 Issue 的最近事件反推：
+
+```bash
+EVENT_TYPE="${DEVOPS_EVENT_TYPE:-}"
+if [ -z "$EVENT_TYPE" ]; then
+  EVENT_TYPE="$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" \
+    --number "$ISSUE_NUMBER" --json-out | jq -r '.latest_event.event_type // empty')"
+fi
+```
+
+边界：
+- 反推只认 `issues detail.latest_event.event_type`（或 `grape git-repo issues comments list` 之外的事件接口），不按评论内容猜类型；
+- `a2a_event` 复派发本身就是一次 A2A 事件，反推结果应为 `a2a_event`；反推为空说明事件链不可查，按「入口类型未知」显式记录，不默认成 `issue_opened`；
+- 反推结果是降级路径，变量存在时一律以注入值为准。
 
 ## 会话级暂存目录（Issue #2225 / #6017 / #6285）
 

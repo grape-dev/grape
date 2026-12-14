@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 453,
-  "min_endpoint_count": 407,
+  "endpoint_count": 454,
+  "min_endpoint_count": 408,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "#3671 rebaseline artifacts after final rebase (footer + #6615 docstring convergence)",
-  "source_commit": "76015ba84c"
+  "change_reason": "issue-6530: add GET /api/issues/{issue_id}/qa-conclusion QA verdict authority endpoint",
+  "source_commit": "6c048b0abd"
 }

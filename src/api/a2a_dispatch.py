@@ -1044,7 +1044,32 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     Issue #2816 复审（判断项）：入口 guard 已在 async 端点经 ``to_thread`` 计算过，
     同步调用方无需再次做阻塞 VCS 读。``guard_state`` 为「已预判结果」透传：
     ``None`` = 未预判（drain 等线程内自行判定），``{}`` = 已预判放行，非空 = 命中。
+
+    Issue #2075：折叠承载 PR 已合入的 Issue 在任何投递入口都短路（排队补发/重放
+    不经 webhook 门禁，此处复查同一标记），事件落 ``skipped`` 并留 skip 原因。
     """
+    if issue_number:
+        try:
+            from src.domains.runtime.pr_issue_auto_close import (
+                check_fold_terminal, fold_terminal_skip_result)
+            _fold = check_fold_terminal(repo_key, issue_number, agent_name,
+                                        detail_prefix="run_a2a_dispatch")
+            if _fold:
+                _fold_pr = str(_fold.get("carrier_pr") or "")
+                if seq:
+                    try:
+                        from src.api.event_store import update_event_status
+                        update_event_status(
+                            int(seq), "skipped",
+                            result=f"folded_terminal: carrier PR #{_fold_pr} merged")
+                    except Exception as _ue:  # noqa: BLE001 - 留痕失败不阻断短路
+                        log.warning(f"A2A #2075: mark skipped event failed seq={seq}: {_ue}")
+                log.info(f"A2A #2075: folded-terminal skip dispatch issue=#{issue_number} "
+                         f"agent={agent_name} carrier_pr={_fold_pr}")
+                return fold_terminal_skip_result(_fold, agent_name, seq=seq)
+        except Exception as _fold_e:  # noqa: BLE001 - 守卫失败按未命中放行
+            log.warning(f"A2A #2075: folded-terminal guard failed repo={repo_key} "
+                        f"issue=#{issue_number}: {_fold_e}")
     # 组织下派默认跳过末尾 SRE/部署节点：不复制场景，只在派发入口短路。
     # 子 Issue 仍使用源场景（可见/可审计），到 SRE 时直接完成，部署由组织级负责。
     if str(agent_name or "") == "sre" and issue_number:

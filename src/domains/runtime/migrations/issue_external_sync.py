@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS {_TABLE} (
     creator            TEXT DEFAULT '',
     scene_id           TEXT DEFAULT '',
     scene_name         TEXT DEFAULT '',
+    trigger_pipeline   INTEGER NOT NULL DEFAULT 1,
     status             TEXT NOT NULL DEFAULT 'pending',
     attempts           INTEGER DEFAULT 0,
     next_retry_at      REAL DEFAULT 0,

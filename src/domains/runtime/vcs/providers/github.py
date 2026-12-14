@@ -61,6 +61,11 @@ def _assignee_list(v, neutral, native, ctx):
 
 def _gh_close_body(nums, neutral, native, ctx):
     body = neutral.get("body") or ""
+    # Issue #4951：关闭只采纳显式关闭集合（调用方显式 related_issue_nums / 正文声明式
+    # 引用），正文顺带提及的 #N 仅作关联背景，不得追加 Closes 造成合入误关。
+    close_nums = ctx.get("close_issue_nums")
+    if close_nums is None:
+        close_nums = nums
     # Issue #1739：qa 失败时调用方会置 auto_close_issues=false，但 GitHub 无原生
     # 关闭开关、Closes #N 即自动关闭。此时必须降级为 Related 语义（仅关联不关闭），
     # 并清除调用方 body 自带的 Closes/Fixes/Resolves #N，否则经 VCS UI 合入仍会
@@ -70,7 +75,7 @@ def _gh_close_body(nums, neutral, native, ctx):
         line = " ".join(f"Related to #{n}" for n in nums)
     else:
         _existing = {str(n) for n in _CLOSING_REF_RE.findall(body)}
-        line = " ".join(f"Closes #{n}" for n in nums if str(n) not in _existing)
+        line = " ".join(f"Closes #{n}" for n in close_nums if str(n) not in _existing)
     native["body"] = (body.rstrip() + "\n\n" + line).strip() if line else body
 
 

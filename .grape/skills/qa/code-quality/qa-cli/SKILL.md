@@ -81,14 +81,17 @@ tools:
 | `REPO_NAME` | 仓库名；服务端注入**可能为空**，缺失或与 `REPO_FULL_NAME` 不自洽时按 `${REPO_FULL_NAME#*/}` 派生覆盖并告警 | `grape ... --repo "$REPO_NAME"` |
 | `ACCOUNT` | **个人账号（webhook 触发人 `actor`，与仓库属主解耦，可能是机器人账号）** | **仅作 actor 用途**：A2A payload `account` 字段、评论署名说明；**禁止用作 `--owner`**（它是「谁触发了事件」，不是「仓库属主」，误用会打到错误仓库） |
 | `ISSUE_NUMBER` | Issue 编号（数字，无 # 前缀） | A2A `issue_number` |
-| `GRAPE_ISSUE_ID` | 需求卡片内部 id（issue 表主键，int） | `pending-review`/`review-pass`/`review-reject` 的 `--issue_id` 用此值（非 ISSUE_NUMBER）；未注入时降级用 `issues detail` 解析 |
-| `PR_NUMBER` | PR 编号 | `--number "$PR_NUMBER"` / A2A `pr_number` |
+| `GRAPE_ISSUE_ID` | 需求卡片内部 id（issue 表主键，int） | `pending-review`/`review-pass`/`review-reject` 的 `--issue_id` 用此值（非 ISSUE_NUMBER）；未注入时降级用 `issues detail` 解析。**PR 无关联 Issue 场景不注入** |
+| `GRAPE_PR_TICKET_ID` | PR 订阅审核点载体标识 `pr_<PR号>_<场景id>`（PR 无关联 Issue 时替代 `GRAPE_ISSUE_ID`；API 亦可传 `#pr_` 前缀形式） | `status get` 的 `--issue_id`（伪 id）；非 CLI 可直接作 `pending-review --issue_id` |
+| `PR_NUMBER` | PR 编号（纯数字） | `--number "$PR_NUMBER"` / A2A `pr_number`；PR 无关联 Issue 时作 `pending-review --issue_id`（CLI 0.3.4 收纯数字，服务端解析为 PR 票据） |
 | `GRAPE_SCENE_ID` | 当前 Issue 绑定的场景 ID（未选定=空串） | `grape scenes detail --scene_id "$GRAPE_SCENE_ID"` 取场景节点，判断 A2A 目标 |
 | `GRAPE_WORK_BRANCH` | 目标合入分支（PR 的 base；缺省取仓库默认分支，如 main/master） | 变更检视/工作流审查判断基准；runbook Step A1 解析为 `$WORK_BRANCH` |
 | `AGENT_NAME` | Agent 显示名 | 评论 body 前缀 `[$AGENT_NAME]`（构造 `--json` 时用双引号展开） |
 | `DEVOPS_EVENT_TYPE` | 事件类型（如 `pull_request_opened`） | 判断入口/是否执行配置检查 |
 | `GRAPE_LINKED_REPOS` | 关联仓库列表 JSON（场景高级选项配置） | 关联仓库联合审查（见 §4.9） | 场景配置了关联仓库时 |
 | `GRAPE_LINKED_WORKTREES` | 关联仓库 worktree 路径列表 JSON（平台自动初始化） | 读取关联仓库代码 | qa 任务且有 linked_repos 时 |
+
+> `DEVOPS_EVENT_TYPE` 为空（旧快照/手工重放）时，按 `grape issues detail ... --json-out | jq -r '.latest_event.event_type'` 反推当前 Issue 最近事件类型；反推仍为空按「入口类型未知」显式记录，不默认成某类型（Issue #6190）。
 
 > ⚠️ **`REPO_OWNER`/`REPO_NAME` 以派生值为准（任何 `git-repo`/`issues` 命令之前先派生）**：注入值缺失或与 `REPO_FULL_NAME` 不自洽时覆盖并告警，`export` 后才对后续命令生效（带 token/非空门禁的完整版见 Prerequisites 第 3 项，可直接照抄）：
 > ```bash

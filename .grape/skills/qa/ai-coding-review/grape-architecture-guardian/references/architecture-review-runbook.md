@@ -1,8 +1,8 @@
 # grape-architecture-guardian 执行走查表（runbook）
 
 > 目的：把 PR 架构守护门禁审查的每一步 + 确切命令固化，Agent 照着执行、不查 `--help` 探索。
-> 环境变量直接使用：`$REPO_OWNER` / `$REPO_NAME` / `$REPO_FULL_NAME` / `$ISSUE_NUMBER` / `$PR_NUMBER` / `$GRAPE_ISSUE_ID` / `$GRAPE_SCENE_ID` / `$BOT_USERNAME`。
-> ⚠️ Issue #528：PR 订阅场景（PR 无关联 Issue）`$ISSUE_NUMBER` **不注入**（服务端只注入纯数字编号），`$PR_NUMBER` 为纯数字 PR 号——按 Issue number 的步骤（`issues detail` 等）跳过，结论改走 PR 评论回帖。**Medium 级置审核点例外**：`$GRAPE_ISSUE_ID` 为伪 id `#pr_<pr_num>_<scene>`，`issues pending-review --issue_id "$GRAPE_ISSUE_ID"` 已支持伪 id 落库（Issue #5246/#6197），Step 4b 不得跳过；服务端不支持时的替代入口见 Step 4b。
+> 环境变量直接使用：`$REPO_OWNER` / `$REPO_NAME` / `$REPO_FULL_NAME` / `$ISSUE_NUMBER` / `$PR_NUMBER` / `$GRAPE_ISSUE_ID` / `$GRAPE_PR_TICKET_ID` / `$GRAPE_SCENE_ID` / `$BOT_USERNAME`（`$GRAPE_PR_TICKET_ID` 仅 PR 无关联 Issue 场景注入）。
+> ⚠️ Issue #528：PR 订阅场景（PR 无关联 Issue）`$ISSUE_NUMBER` 与 `$GRAPE_ISSUE_ID` 均**不注入**，只注入 `$GRAPE_PR_TICKET_ID`（形如 `pr_<pr_num>_<scene>`，API 亦可传 `#pr_` 前缀形式）与纯数字 `$PR_NUMBER`——按 Issue number 的步骤（`issues detail` 等）跳过，结论改走 PR 评论回帖。**Medium 级置审核点例外**：`issues pending-review` 用 `--issue_id "$PR_NUMBER"`（CLI 0.3.4 收纯数字，服务端按会话任务解析为 PR 票据落库；非 CLI 可用 `$GRAPE_PR_TICKET_ID`，Issue #3593/#5246/#6197），Step 4b 不得跳过；服务端不支持时的替代入口见 Step 4b。
 > **评论前缀硬规**：审查报告 body 一律以 `[QA Agent]` 开头。
 > ⚠️ **纯审查**：全程只读（拉取材料 + 3 脚本）+ PR 评论发布；禁 git 写操作 / 合并 / 改文件。
 
@@ -82,12 +82,35 @@ python3 "$SKILL_DIR/scripts/grape_constraint_check.py" "$REPO_PATH" --json    # 
 > flow_nodes: pending-review 落地步骤。Medium 级不遵从需人工判断是否合入 PR。
 
 ```bash
-grape issues pending-review --issue_id "${GRAPE_ISSUE_ID}" \
-  --json '{"review_points":"{N} 项 Medium 级不遵从（{规则 ID 清单}），需人工判断是否合入 PR #{PR_NUMBER}","references":"PR #{PR_NUMBER} + 审查报告评论 id=XXXX"}' --json-out
+# 载体按 $GRAPE_PR_TICKET_ID 是否存在分派：PR 无关联 Issue → $PR_NUMBER；真实 Issue → 卡片 id
+# 真实 Issue 的 $GRAPE_ISSUE_ID 解析失败时只读回查，勿回落 $PR_NUMBER（会误打 PR 票据）
+if [ -n "${GRAPE_PR_TICKET_ID:-}" ]; then
+  REVIEW_ISSUE_ID="$PR_NUMBER"
+else
+  REVIEW_ISSUE_ID="${GRAPE_ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.issue_id // .id' 2>/dev/null)}"
+fi
+PLACED_ISSUE_ID="$(grape issues pending-review --issue_id "$REVIEW_ISSUE_ID" \
+  --json '{"review_points":"{N} 项 Medium 级不遵从（{规则 ID 清单}），需人工判断是否合入 PR #{PR_NUMBER}","references":"PR #{PR_NUMBER} + 审查报告评论 id=XXXX"}' --json-out \
+  | jq -r '.issue_id // empty')"
 ```
 
-- 审核点置入后，报告结论标注「Medium 待人工判断」；用户回复后 `grape issues review-pass --json '{"target":"done/processing","evidence":"..."}'` / `grape issues review-reject --json '{"reason":"..."}'` 续接（幂等，`changed:false` 忽略）。
-- **PR 订阅伪 id（PR 无关联 Issue）**：`--issue_id` 直接用 `$GRAPE_ISSUE_ID`（形如 `#pr_<pr_num>_<scene>`，Issue #5246/#6197 已支持伪 id 置位落库），不得因 PR 无关联 Issue 跳过本步。服务端返回 404 降级体 `reason=pr_ticket_not_found`（#6197 存在性判定在前：无对应订阅任务、无法唯一映射，`hint` 含 `pr_subscription_not_found` 语义）或 400 `invalid issue_id`（旧版本不支持伪 id）→ **替代入口**：报告仍以 PR 评论承载「待人工判断」结论（`pulls comments create`）并注明限制。
+- 审核点置入后，报告结论标注「Medium 待人工判断」；置点响应返回数字 `issue_id`（`PLACED_ISSUE_ID`，PR-only 亦然）。**`PLACED_ISSUE_ID` 仅作同轮快捷值**——用户回复后的下一轮任务不继承它，续接前须按载体重新解析 id，再传给 `review-pass`/`review-reject`：
+
+```bash
+# 续接 id：同轮直接用 PLACED_ISSUE_ID；下一轮按载体解析
+if [ -n "${PLACED_ISSUE_ID:-}" ]; then
+  CONTINUE_ISSUE_ID="$PLACED_ISSUE_ID"
+elif [ -n "${GRAPE_PR_TICKET_ID:-}" ]; then
+  CONTINUE_ISSUE_ID="$(grape issues status get --issue_id "$GRAPE_PR_TICKET_ID" --json-out | jq -r '.id // empty')"
+else
+  CONTINUE_ISSUE_ID="${GRAPE_ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.issue_id // .id' 2>/dev/null)}"
+fi
+grape issues review-pass --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"done/processing","evidence":"..."}' --json-out
+# 驳回改用：grape issues review-reject --issue_id "$CONTINUE_ISSUE_ID" --json '{"reason":"..."}' --json-out
+```
+
+- `review-pass`/`review-reject` 必带 `--issue_id`（缺参报 `Missing required parameter --issue_id`），且不得传空值（400 `invalid issue_id`）；幂等，`changed:false` 忽略。
+- **PR 订阅场景（PR 无关联 Issue）**：该场景**只注入** `$GRAPE_PR_TICKET_ID`（形如 `pr_<pr_num>_<scene>`，API 亦可传 `#pr_` 前缀形式）与 `$PR_NUMBER`，`$GRAPE_ISSUE_ID`/`$ISSUE_NUMBER` 均不注入。置点用 `--issue_id "$PR_NUMBER"`（纯数字，服务端按会话任务归属解析为 PR 票据）；续接 id 由 `grape issues status get --issue_id "$GRAPE_PR_TICKET_ID"` 返回的数字 `id` 解析。不要用空的 `$GRAPE_ISSUE_ID`（400 `invalid issue_id`），不得因 PR 无关联 Issue 跳过本步。服务端返回 404 降级体 `reason=pr_subscription_not_found`（无对应订阅任务、无法唯一映射，`hint` 含替代入口）或 400 `invalid issue_id`（id 为空/畸形）→ **替代入口**：报告仍以 PR 评论承载「待人工判断」结论（`pulls comments create`）并注明限制。
 - 无 Medium 级不符合 → 跳过本步。
 
 ### Step 5 · 发布 PR 评论（必做）
@@ -110,11 +133,11 @@ grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" -
    echo "$SCENE_NODES" | jq -r '[.nodes[]?.tag // .nodes[]?.skill] | unique | join(",")' 2>/dev/null
    ```
    - 命中目标 agent 节点 → 可 A2A；未命中 → **评论说明「当前场景未配置 {agent} 环节」+ 不 A2A**，直接收尾（next_step=reply_comment/done）。
-   - **ISSUE_NUMBER 降级（Issue #528）**：`$ISSUE_NUMBER` 为空或非数字（PR 订阅无关联 Issue 场景，此时 `$PR_NUMBER` 为纯数字 PR 号）→ **不调用 A2A 交办**（A2A 的 `issue_number` 必须为数字，占位值会被拒），改为向 PR 评论回帖输出结论/整改建议（`pulls comments create`，报告正文含各项问题与修复建议），`next_step=reply_comment`，由 PR 作者/维护者依据回帖处理。Medium 级审核点不受此降级影响：Step 4b 仍用 `$GRAPE_ISSUE_ID` 伪 id 置 pending-review。
+   - **ISSUE_NUMBER 降级（Issue #528）**：`$ISSUE_NUMBER` 为空或非数字（PR 订阅无关联 Issue 场景，此时 `$PR_NUMBER` 为纯数字 PR 号）→ **不调用 A2A 交办**（A2A 的 `issue_number` 必须为数字，占位值会被拒），改为向 PR 评论回帖输出结论/整改建议（`pulls comments create`，报告正文含各项问题与修复建议），`next_step=reply_comment`，由 PR 作者/维护者依据回帖处理。Medium 级审核点不受此降级影响：Step 4b 仍置 pending-review（有真实关联 Issue 用 `$GRAPE_ISSUE_ID`，PR 无关联 Issue 用 `$PR_NUMBER`）。
 3. `grape tasks complete`（见 SKILL.md 任务完成流程模板；结构化字段必填）。
    - `APPROVED` 且流程需要 → `a2a handoff --json '{"agent":"sre","payload":{"repository":"...","account":"...","issue_number":N,"pr_number":P,"context":"架构守护审查通过，请继续"}}'`（交办 agent 名 sre）。
    - `BLOCKED` / 需整改 → `a2a handoff --json '{"agent":"coding","payload":{"repository":"...","account":"...","issue_number":N,"pr_number":P,"context":"架构审查发现 N 项问题，请按报告整改"}}'`（交办 agent 名 coding）。
-   - ⚠️ Issue #528：`issue_number` 必须为纯数字（`$ISSUE_NUMBER`）；为空/非数字（PR 订阅无关联 Issue）→ 不发起 A2A，走上方「ISSUE_NUMBER 降级」PR 评论回帖路径（Medium 审核点仍按 Step 4b 用伪 id 置位）。
+   - ⚠️ Issue #528：`issue_number` 必须为纯数字（`$ISSUE_NUMBER`）；为空/非数字（PR 订阅无关联 Issue）→ 不发起 A2A，走上方「ISSUE_NUMBER 降级」PR 评论回帖路径（Medium 审核点仍按 Step 4b 置位，PR 无关联 Issue 用 `$PR_NUMBER`）。
    - Medium 待人工判断（已置 pending-review）→ 不 A2A，`next_step=reply_comment`，等待用户审阅。
    - 通过且无需交办 → `next_step=done`。
 4. 调完即结束任务，不继续等待。

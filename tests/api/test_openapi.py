@@ -63,6 +63,7 @@ EXPECTED_PUBLIC = {
     "issues_pending-review": ("post", "/api/issues/{issue_id}/pending-review"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
+    "issues_qa-conclusion": ("post", "/api/issues/{issue_id}/qa-conclusion"),
     "runtime_takeover_context": ("get", "/api/runtime/issues/takeover-context"),
     "runtime_task_detail": ("get", "/api/runtime/tasks/{task_id}/detail"),
     "a2a_handoff": ("post", "/api/a2a"),

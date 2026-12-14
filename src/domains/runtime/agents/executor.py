@@ -3,6 +3,11 @@ from src.kernel.user_ids import has_user_id
 import os, subprocess, json, time, signal, contextlib, shutil, threading, tempfile, uuid
 from typing import Generator, AsyncGenerator
 from src.kernel.config import log
+# 仓库身份三元组的键集合与写回入口由 kernel（repo_key）单一维护。
+from src.kernel.repo_key import (
+    REPO_IDENTITY_ENV_KEYS as _REPO_IDENTITY_ENV,
+    write_repo_identity_env,
+)
 from .base import AgentBackend
 from .opencode import OpencodeBackend
 from .codearts import CodeArtsBackend
@@ -887,7 +892,7 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                     data["text"] = _redact_text(data.get("text", ""))
                     data["tool"] = _redact_text(data.get("tool", ""))
                     # Issue #5054：长命令尾部回显字段同源脱敏（stdout/stderr 可能含 token）。
-                    for _k in ("stdout_tail", "stderr_tail"):
+                    for _k in ("stdout_tail", "stderr_tail", "summary"):
                         if _k in data:
                             data[_k] = _redact_text(data.get(_k, ""))
                 else:
@@ -902,6 +907,8 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                         if isinstance(_pr, dict):
                             _pr["stdout_tail"] = _redact_text(_pr.get("stdout_tail", ""))
                             _pr["stderr_tail"] = _redact_text(_pr.get("stderr_tail", ""))
+                            if "summary" in _pr:
+                                _pr["summary"] = _redact_text(_pr.get("summary", ""))
                 yield ("done", data)
             else:
                 yield (evt_type, _redact_text(data) if isinstance(data, str) else data)
@@ -990,7 +997,8 @@ def _assemble_env(env: dict, *, kind: str, label: str = "",
         # Issue #4363：逐变量 setdefault 补齐，不再以「REPO_OWNER 是否存在」为整块闸门
         # （OWNER 有值、NAME 缺失时旧闸门整块跳过，runbook 的 --repo "$REPO_NAME" 全空）。
         if repo_key and not repo_key.startswith("chat:"):
-            _fill_repo_identity_env(env, repo_key=repo_key, label=label)
+            # #4363：chat 的 env_extra 是用户显式值，只补缺失、不收敛（不覆盖显式 REPO_NAME）。
+            _fill_repo_identity_env(env, repo_key=repo_key, label=label, converge=False)
         if "GRAPE_SERVER_URL" not in env:
             try:
                 from src.kernel.prompt_builder import _local_port
@@ -1241,10 +1249,6 @@ def _runtime_contract_scope(env: dict, event_type: str, agent_type: str = "",
         return ("DEVOPS_EVENT_TYPE", "ACCOUNT")
     return _RUNTIME_CONTRACT_ENV
 
-# 仓库身份三元组：唯一事实源是 REPO_FULL_NAME（缺失回退 repo_key），三者同源派生。
-_REPO_IDENTITY_ENV = ("REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME")
-
-
 def _canonicalize_repo_identity_env(env: dict, *, repo_key: str = "") -> list:
     """仓库改名后把 REPO_* 三元组改写为上游规范名（Issue #5407）。
 
@@ -1281,11 +1285,7 @@ def _canonicalize_repo_identity_env(env: dict, *, repo_key: str = "") -> list:
     except Exception as e:  # noqa: BLE001 - 改名映射不可用时保持原值（零回归）
         log.debug(f"runtime env contract: repo rename canonicalize skipped: {e}")
         return []
-    changed = []
-    for key, value in zip(_REPO_IDENTITY_ENV, (canonical, owner, name)):
-        if str(env.get(key) or "").strip() != value:
-            env[key] = value
-            changed.append(key)
+    changed = write_repo_identity_env(env, canonical, owner, name)
     if changed:
         # 只打变量名与新值（仓库名本身不是敏感信息），便于排查改名同步是否生效
         log.info(f"runtime env contract: REPO_* canonicalized to {canonical} "
@@ -1294,36 +1294,57 @@ def _canonicalize_repo_identity_env(env: dict, *, repo_key: str = "") -> list:
 
 
 def _fill_repo_identity_env(env: dict, *, repo_key: str = "", label: str = "",
-                            backend_name: str = "") -> None:
-    """逐变量补齐仓库身份三元组（Issue #4363）。
+                            backend_name: str = "", converge: bool = True) -> list:
+    """逐变量补齐仓库身份三元组，按需收敛到同一仓库（Issue #4363 / #4819）。
 
-    旧实现（chat 兜底块）以「REPO_OWNER 是否存在」作为整块闸门：OWNER 已注入而
-    REPO_NAME 缺失时整块直接跳过，三变量一次都不补，导致 runbook 的
-    `--repo "$REPO_NAME"` 全为空。此处改为**逐变量**判据：任一缺失即由
-    derive_repo_identity 派生（REPO_FULL_NAME 优先，缺失回退 repo_key），仅补
-    缺失键、不覆盖 env_extra 的显式值，保证 REPO_FULL_NAME == REPO_OWNER/REPO_NAME。
+    以 ``REPO_FULL_NAME``（缺失回退 ``repo_key``）经 ``derive_repo_identity`` 派生
+    三元组：补齐步骤只填**缺失**的键；``converge=True`` 时补齐后做一致性收敛，把
+    指向其它仓库的键改写为派生值。改名回写（``_canonicalize_repo_identity_env``）
+    先于收敛，按规范名覆盖三元组。
+
+    chat 兜底块传 ``converge=False``：不做一致性收敛，保留 env_extra 显式值
+    （chat 的显式 REPO_NAME 视为用户意图）。返回被收敛改写的键名；被改写时写
+    ``REPO_IDENTITY_CORRECTED`` 标记并输出结构化告警。
     """
     rk = (repo_key or "").strip()
     if rk.startswith("chat:"):
-        return
-    # Issue #5407：改名后三元组可能「齐但旧」——补齐判据之前先按规范名回写，
-    # 否则「已齐」的旧名会原样进任务环境。
+        return []
+    # Issue #5407：改名后三元组可能「齐但旧」——补齐判据之前先按规范名回写。
     _canonicalize_repo_identity_env(env, repo_key=rk)
-    if all((env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV):
-        return
-    repository = (env.get("REPO_FULL_NAME") or "").strip()
-    if not repository and not rk:
-        return
+    if not all((env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV):
+        repository = (env.get("REPO_FULL_NAME") or "").strip()
+        if repository or rk:
+            try:
+                from src.kernel.repo_key import derive_repo_identity
+                full_name, owner, name = derive_repo_identity(repository, rk)
+            except Exception as e:
+                log.warning(f"{label}runtime env contract: repo identity derive failed "
+                            f"(backend={backend_name or '-'}): {e}")
+            else:
+                for key, value in zip(_REPO_IDENTITY_ENV, (full_name, owner, name)):
+                    if value and not (env.get(key) or "").strip():
+                        env[key] = value
+    if not converge:
+        return []
+    # Issue #4819：三键各自有值却指向不同仓库时按 REPO_FULL_NAME 收敛，否则技能用
+    # --owner/--repo 拼出的命令会命中错误仓库（403/404）。
+    _identity_before = {k: (env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV}
     try:
-        from src.kernel.repo_key import derive_repo_identity
-        full_name, owner, name = derive_repo_identity(repository, rk)
-    except Exception as e:
-        log.warning(f"{label}runtime env contract: repo identity derive failed "
+        from src.kernel.repo_key import enforce_repo_identity_env
+        changed = enforce_repo_identity_env(env, rk) or []
+    except Exception as e:  # noqa: BLE001 - 收敛失败保持原值（零回归）
+        log.warning(f"{label}runtime env contract: repo identity enforce skipped "
                     f"(backend={backend_name or '-'}): {e}")
-        return
-    for key, value in zip(_REPO_IDENTITY_ENV, (full_name, owner, name)):
-        if value and not (env.get(key) or "").strip():
-            env[key] = value
+        return []
+    if changed:
+        env["REPO_IDENTITY_CORRECTED"] = "1"
+        _identity_after = {k: (env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV}
+        log.warning(
+            f"{label}runtime env contract: REPO_IDENTITY_INCONSISTENT "
+            f"(changed={','.join(changed)} from={_identity_before} "
+            f"to={_identity_after} repo_key={rk or '-'} "
+            f"backend={backend_name or '-'}); converged to REPO_FULL_NAME")
+    return changed
 
 
 def _grade_contract_vars(env: dict, scope, not_applicable,
@@ -1393,14 +1414,15 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         issue_number = str(env.get("ISSUE_NUMBER") or "").lstrip("#").strip()
         if issue_number and repo_key:
             try:
-                from src.domains.runtime.pipeline.event_pipeline import resolve_issue_card_id
+                from src.domains.runtime.pipeline.event_pipeline import fill_issue_id_env
+                # Issue #6534：只写按编号解析出的内部主键；解析失败落标记 + WARNING，
+                # 绝不把 ISSUE_NUMBER 当 GRAPE_ISSUE_ID 兜底写入。
                 # Issue #5030（PR 审查 Required）：strict=True 让查询故障抛到外层 except
-                # 走 WARNING；仅「查无卡片」返回空串才置 not_applicable，不得把真故障
+                # 走 WARNING；仅「查无卡片」返回 False 才置 not_applicable，不得把真故障
                 # 静默成 debug。
-                card_id = resolve_issue_card_id(repo_key, issue_number, strict=True)
-                if card_id:
-                    env["GRAPE_ISSUE_ID"] = card_id
-                else:
+                if not fill_issue_id_env(
+                        env, repo_key, issue_number,
+                        where=f"{label}runtime env contract", strict=True):
                     # 事件无 issue 行（PR 伪卡片 / 卡片未建）→ 卡片 id 不适用
                     _not_applicable.add("GRAPE_ISSUE_ID")
             except Exception as exc:
@@ -1454,11 +1476,16 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     elif _declared_wb and not _injected_wb:
         # 非 Issue 域任务（autopilot/chat）沿用原场景回退，缺失不告警噪声。
         env["GRAPE_WORK_BRANCH"] = _declared_wb
-    # Issue #4363：仓库身份三变量逐变量补齐（同源 derive_repo_identity），
-    # 不覆盖 env_extra 显式值——修「OWNER 有值、NAME 缺失时整块跳过」的闸门漏洞。
-    _fill_repo_identity_env(env, repo_key=repo_key, label=label,
-                            backend_name=backend_name)
+    # Issue #4363 / #4819：仓库身份三变量逐变量补齐（同源 derive_repo_identity），
+    # 不覆盖 env_extra 显式值；补齐后由同一入口做一致性收敛并留告警/标记。
+    # chat 的显式 REPO_* 视为用户意图（#4363），不参与收敛。
     _agent_type = _runtime_agent_type(label)
+    _is_chat_context = ((event_type or "").strip().lower() == "chat"
+                        or _agent_type == "chat"
+                        or _runtime_label_kind(label) == "chat")
+    _fill_repo_identity_env(env, repo_key=repo_key, label=label,
+                            backend_name=backend_name,
+                            converge=not _is_chat_context)
     _scope = _runtime_contract_scope(env, event_type, agent_type=_agent_type,
                                      label_kind=_runtime_label_kind(label))
     _missing, _skipped = _grade_contract_vars(env, _scope, _not_applicable,

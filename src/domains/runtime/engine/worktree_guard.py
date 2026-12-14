@@ -1106,6 +1106,121 @@ def reset_record_path(repo_key: str, issue_num, agent_type: str) -> str:
                        f"{agent_type or 'agent'}-reset.json")
 
 
+TRIGGER_SUCCESSOR_SESSION_TERMINAL = "successor_session_terminal"
+TRIGGER_CHILD_PROCESS_EXIT = "child_process_exit"
+TRIGGER_LEASE_EXPIRY = "lease_expiry"
+TRIGGER_PATROL_TTL = "patrol_ttl"
+
+_DEFERRED_RECORD_SUFFIX = "-reset-deferred.json"
+
+
+def deferred_reset_record_path(repo_key: str, issue_num, agent_type: str,
+                               pr_number="") -> str:
+    """推迟重置记录：`{archive}/{issue}/<agent>[-pr-<p>]-reset-deferred.json`。
+
+    Issue #6508：同一 Issue 的不同 PR 是不同工位，文件名带 PR 维度，避免 A 工位的
+    推迟事实被 B 工位的终态清理覆盖或误清。
+    """
+    from src.kernel.pr_scope import normalize_pr_number
+    pr = normalize_pr_number(pr_number)
+    name = (f"{agent_type or 'agent'}-pr-{pr}-reset-deferred.json"
+            if pr else f"{agent_type or 'agent'}-reset-deferred.json")
+    return os.path.join(reset_archive_root(repo_key), str(issue_num or "0"), name)
+
+
+def record_deferred_reset(worktree: str, repo_key: str, issue_num, agent_type: str,
+                          *, reason: str, active_sessions, pr_number="",
+                          task_id: str = "",
+                          trigger: str = TRIGGER_SUCCESSOR_SESSION_TERMINAL) -> dict:
+    """登记一次因活跃会话而推迟的 worktree 重置（机器可读、可追溯）。
+
+    Issue #6508：终态清理命中同工位在飞任务/有效租约时保留现场，只登记「推迟」事实。
+    真正的重置由触发者终态清理或巡检 TTL 兜底执行，因此记录给出确定的触发口径，
+    不另建重置队列。
+
+    `scheduled_reset_trigger` 是触发口径（谁将执行重置）；`deferred_until` 只承载
+    可观测上界——触发口径为租约到期时取租约到期 ISO 时间，否则为 null。
+    """
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    rec = {
+        "reset_deferred": True,
+        "worktree_reset": False,
+        "issue_number": str(issue_num or ""),
+        "agent": agent_type or "",
+        "worktree": worktree,
+        "pr_number": str(pr_number or ""),
+        "reason": reason or "task_terminal",
+        "active_sessions": sorted(str(s) for s in (active_sessions or [])),
+        "deferred_at": now.isoformat(),
+        "scheduled_reset_trigger": trigger or TRIGGER_PATROL_TTL,
+        "deferred_until": None,
+        "task_id": task_id or "",
+    }
+    if rec["scheduled_reset_trigger"] == TRIGGER_LEASE_EXPIRY:
+        try:
+            from src.domains.runtime.engine.repogit import _read_workspace_lease
+            lease = _read_workspace_lease(worktree) or {}
+            expires = float(lease.get("expires_at") or 0)
+            if expires > now.timestamp():
+                rec["deferred_until"] = datetime.fromtimestamp(
+                    expires, timezone.utc).isoformat()
+        except Exception as e:  # noqa: BLE001 - 租约读取失败不影响推迟登记
+            log.debug(f"worktree reset guard: deferred lease probe skipped {worktree}: {e}")
+    path = deferred_reset_record_path(repo_key, issue_num, agent_type,
+                                      pr_number=pr_number)
+    rec["ok"] = _atomic_json_write(path, rec)
+    rec["record_path"] = path
+    return rec
+
+
+def clear_deferred_reset_record(repo_key: str, issue_num, agent_type: str,
+                                pr_number="") -> bool:
+    """重置真正执行后清掉推迟记录（幂等）；记录不存在返回 False。"""
+    path = deferred_reset_record_path(repo_key, issue_num, agent_type,
+                                      pr_number=pr_number)
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+            return True
+    except Exception as e:  # noqa: BLE001 - 清理失败不影响重置结论
+        log.warning(f"worktree reset guard: deferred record clear failed {path}: {e}")
+    return False
+
+
+def clear_deferred_reset_for_workdir(path: str, workspace_dir: str = "") -> bool:
+    """按工作树路径清除对应工位的推迟记录；路径解析不出工位 → False。
+
+    Issue #6508：回收路径先删除工作树再清记录，只能从路径还原 Issue/agent/PR 维度；
+    PR 维度缺失会把同 Issue 其它工位的记录一并清掉。
+    """
+    rk, num, ag = parse_issue_workdir(path, workspace_dir=workspace_dir)
+    if not (rk and num and ag):
+        return False
+    return clear_deferred_reset_record(
+        rk, num, ag, pr_number=parse_workdir_pr(path, workspace_dir=workspace_dir))
+
+
+def clear_deferred_reset_records_for_issue(repo_key: str, issue_num) -> int:
+    """清除某 Issue 全部工位的推迟记录；工作树已全部回收时记录必然陈旧。"""
+    issue_dir = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
+    try:
+        names = os.listdir(issue_dir)
+    except Exception:  # noqa: BLE001 - 归档目录不存在即无记录可清
+        return 0
+    removed = 0
+    for name in names:
+        if not name.endswith(_DEFERRED_RECORD_SUFFIX):
+            continue
+        try:
+            os.remove(os.path.join(issue_dir, name))
+            removed += 1
+        except Exception as e:  # noqa: BLE001 - 单条清理失败不阻断其余
+            log.warning(f"worktree reset guard: deferred record clear failed "
+                        f"{os.path.join(issue_dir, name)}: {e}")
+    return removed
+
+
 def _ensure_private_dir(path: str) -> None:
     """归档树目录 0700（含凭据类未跟踪文件时，同机其它任务不可读）。
 
@@ -1691,6 +1806,27 @@ def parse_issue_workdir(path: str, workspace_dir: str = "") -> tuple:
 
 # Issue #3441：合成 Issue 标识前缀（autopilot 远端派发用仓库级 cwd，无 issues 段）
 _SYNTHETIC_ISSUE_PREFIXES = ("autopilot-",)
+
+
+def parse_workdir_pr(path: str, workspace_dir: str = "") -> str:
+    """workdir 路径中的 PR 号：`issues/<n>/pr-<p>/<agent>` → `<p>`，其余空串。
+
+    Issue #6508：推迟记录按「Issue+PR」工位分文件。僵尸 TTL 直接删目录后需据此定位
+    并清除对应记录；不取路径上的 PR 维度会清错同 Issue 其它 PR 工位的记录。
+    """
+    try:
+        from src.kernel.config import WORKSPACE_DIR
+        from src.kernel.pr_scope import normalize_pr_number
+        ws = os.path.abspath(workspace_dir or WORKSPACE_DIR)
+        rel = os.path.relpath(os.path.abspath(path), ws)
+        if rel.startswith(".."):
+            return ""
+        parts = rel.split(os.sep)
+        if len(parts) >= 5 and parts[-2].startswith("pr-"):
+            return normalize_pr_number(parts[-2][3:])
+    except Exception:
+        return ""
+    return ""
 
 
 def extract_workdir_issue_num(path: str) -> str:

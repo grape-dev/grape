@@ -1451,6 +1451,65 @@ def _active_workspace_sessions():
         return None
 
 
+def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_type: str,
+                               active=_ACTIVE_UNSET, now: float | None = None,
+                               exclude_task_id: str = "", pr_number="",
+                               collect_successors: bool = False) -> dict:
+    """``workspace_in_flight`` 的单次探测详情：在飞原因与同工位 successor 任务。
+
+    Issue #6508：保留现场时需要同时记录「为何推迟、由谁终态后重置」，布尔谓词无法
+    承载。返回 ``reasons``（命中的判据）、``successor_tasks``（带 ``exclude_task_id``
+    时的同工位兄弟任务）、``db_unknown``（DB 探测失败，fail-closed）。
+
+    ``collect_successors=False`` 命中任一在飞判据即返回；守卫需要完整原因时才置
+    True，避免同一工位重复 DB 探测。
+    """
+    state = {"in_flight": False, "reasons": [], "successor_tasks": [],
+             "db_unknown": False}
+    tid = str(exclude_task_id or "")
+    # 任务派生的后台子进程未退出 → 工作区仍在被使用，任何回收路径保留。
+    # workspace_children_live 内部已兜底异常（返回 False），此处不再重复 try。
+    if workspace_children_live(agent_dir, now=now):
+        state["reasons"].append("child_process")
+    try:
+        if tid:
+            live, holder = _lease_live_holder(agent_dir, now=now)
+            if live and (not holder or holder != tid):
+                state["reasons"].append("lease")
+        elif workspace_lease_live(agent_dir, now=now):
+            state["reasons"].append("lease")
+    except Exception:
+        state["reasons"].append("probe_error")
+    if state["reasons"] and not collect_successors:
+        state["in_flight"] = True
+        return state
+    if tid:
+        try:
+            from src.domains.runtime.engine.cleanup import _active_issue_sibling_tasks
+            siblings = _active_issue_sibling_tasks(
+                repo_key, agent_type, issue_num, tid, pr_number=pr_number)
+        except Exception:
+            siblings = None
+        if siblings is None:
+            state["db_unknown"] = True
+            state["reasons"].append("db_unknown")
+        else:
+            state["successor_tasks"] = sorted(str(s) for s in siblings)
+            if siblings:
+                state["reasons"].append("successor_task")
+    else:
+        if active is _ACTIVE_UNSET:
+            active = _active_workspace_sessions()
+        if active is None:
+            state["db_unknown"] = True
+            state["reasons"].append("db_unknown")
+        elif (str(repo_key or ""), str(agent_type or ""),
+              str(issue_num or "").lstrip("#")) in active:
+            state["reasons"].append("active_session")
+    state["in_flight"] = bool(state["reasons"])
+    return state
+
+
 def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: str,
                         active=_ACTIVE_UNSET, now: float | None = None,
                         exclude_task_id: str = "", pr_number="") -> bool:
@@ -1466,36 +1525,9 @@ def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: st
       当前工位的 ``pr_number`` 过滤（同 Issue 不同 PR 是不同工位，不能互相判忙）；
     - 未传 exclude_task_id 时保持原语义（patrol/cleanup 用，不排除任何任务）。
     """
-    tid = str(exclude_task_id or "")
-    # 任务派生的后台子进程未退出 → 工作区仍在被使用，任何回收路径保留。
-    # workspace_children_live 内部已兜底异常（返回 False），此处不再重复 try。
-    if workspace_children_live(agent_dir, now=now):
-        return True
-    try:
-        if tid:
-            live, holder = _lease_live_holder(agent_dir, now=now)
-            if live and (not holder or holder != tid):
-                return True
-        elif workspace_lease_live(agent_dir, now=now):
-            return True
-    except Exception:
-        return True
-    if tid:
-        try:
-            from src.domains.runtime.engine.cleanup import _active_issue_sibling_tasks
-            siblings = _active_issue_sibling_tasks(
-                repo_key, agent_type, issue_num, tid, pr_number=pr_number)
-        except Exception:
-            return True
-        if siblings is None:
-            return True
-        return bool(siblings)
-    if active is _ACTIVE_UNSET:
-        active = _active_workspace_sessions()
-    if active is None:
-        return True
-    return (str(repo_key or ""), str(agent_type or ""),
-            str(issue_num or "").lstrip("#")) in active
+    return _workspace_in_flight_state(
+        agent_dir, repo_key, issue_num, agent_type, active=active, now=now,
+        exclude_task_id=exclude_task_id, pr_number=pr_number)["in_flight"]
 
 
 def _untracked_files(issue_dir: str, token: str = "", expand_dirs: bool = False) -> list:
@@ -5330,23 +5362,13 @@ def _local_head_sha(worktree_dir: str, token: str = "", run_git=None) -> str:
     return ""
 
 
-def _write_askpass(issue_dir: str, repo_key: str = "") -> str:
-    """写 GIT_ASKPASS 辅助脚本：从环境变量读 token，token 不落盘。
+def _askpass_script_text(repo_key: str = "") -> str:
+    """askpass 脚本内容：按 repo_key 选择 token 环境变量 fallback 链，仅从 env 读。
 
-    根据 repo_key 前缀选择正确的 token 环境变量 fallback 链：
-    - github: BOT_GITHUB_TOKEN → USER_GITHUB_TOKEN → BOT_TOKEN → BOT_GITCODE_TOKEN
-    - gitcode: BOT_GITCODE_TOKEN → USER_GITCODE_TOKEN → BOT_TOKEN → BOT_GITHUB_TOKEN
-
-    R20.24.3: 路径 B 仓库 BOT_*_TOKEN 为空时 fallback 到 USER_*_TOKEN（用户 token），
-    保证 git clone/push 在路径 B 仓库可用。
-    R20.24.4: agent 同时收到 bot_token + user_token 两参数，分别注入 BOT_*_TOKEN / USER_*_TOKEN。
-
-    chmod 后检查执行权限，失败则用 sh wrapper 兜底（不依赖 +x）。
-    返回实际可执行的脚本路径（原脚本或 wrapper）。
+    R20.24.3: fallback 链加入 USER_*_TOKEN（路径 B 仓库用户 token）。
+    D4/G3：新平台（gitee 等）按平台卡 token_env 派生；存量 github/gitcode
+    二分硬编码保持原样（S8 回归锁）。
     """
-    # R20.24.3: fallback 链加入 USER_*_TOKEN（路径 B 仓库用户 token）
-    # D4/G3：新平台（gitee 等）按平台卡 token_env 派生；存量 github/gitcode
-    # 二分硬编码保持原样（S8 回归锁）。
     from src.kernel.repo_key import parse_repo_key
     _provider, _, _ = parse_repo_key(repo_key) if ":" in (repo_key or "") else ("gitcode", "", "")
     if repo_key.startswith("github:"):
@@ -5358,30 +5380,58 @@ def _write_askpass(issue_dir: str, repo_key: str = "") -> str:
         _bot = f"BOT_{_provider.upper()}_TOKEN"
         _user = f"USER_{_provider.upper()}_TOKEN"
         token_var = "${" + _bot + ":-${" + _user + ":-${BOT_TOKEN:-$BOT_GITCODE_TOKEN}}}"
-    script = os.path.join(issue_dir, ".git-askpass.sh")
-    # Issue #6063：askpass 是平台自产物，落盘即登记 info/exclude，从源头让 add -A 看不见。
-    _exclude_in_git(issue_dir, ".git-askpass.sh", ".git-askpass-wrapper.sh")
+    return f'#!/bin/sh\necho "{token_var}"\n'
+
+
+def _write_askpass_script(directory: str, repo_key: str = "") -> str:
+    """写 askpass 脚本到 directory，返回实际可执行路径（原脚本或 sh wrapper）。
+
+    chmod 后确认 ``os.access(X_OK)``：noexec 挂载/权限受限时脚本不可执行，改用
+    ``sh <script>`` wrapper 兜底（wrapper 依赖 ``sh`` 读取脚本，不依赖 +x）。
+    wrapper 自身也不可执行时返回空串，显式告警，不留到 push 才失败。
+    """
+    script = os.path.join(directory, ".git-askpass.sh")
     try:
         with open(script, "w", encoding="utf-8") as f:
-            f.write(f'#!/bin/sh\necho "{token_var}"\n')
+            f.write(_askpass_script_text(repo_key))
         try:
             os.chmod(script, 0o700)
         except Exception:
             pass
-        # chmod 后检查执行权限，失败则写 sh wrapper 兜底
         if os.access(script, os.X_OK):
             return script
-        wrapper = os.path.join(issue_dir, ".git-askpass-wrapper.sh")
+        wrapper = os.path.join(directory, ".git-askpass-wrapper.sh")
         with open(wrapper, "w", encoding="utf-8") as f:
             f.write(f'#!/bin/sh\nsh "{script}"\n')
         try:
             os.chmod(wrapper, 0o700)
         except Exception:
             pass
-        log.warning(f"_write_askpass: chmod failed, using sh wrapper: {wrapper}")
-        return wrapper
-    except Exception:
+        if os.access(wrapper, os.X_OK):
+            log.warning(f"_write_askpass_script: script not executable, "
+                        f"using sh wrapper: {wrapper}")
+            return wrapper
+        log.warning(f"_write_askpass_script: neither script nor wrapper executable: "
+                    f"{script}")
         return ""
+    except Exception as e:
+        log.warning(f"_write_askpass_script: write failed {directory}: {e}")
+        return ""
+
+
+def _write_askpass(issue_dir: str, repo_key: str = "") -> str:
+    """写 GIT_ASKPASS 辅助脚本：从环境变量读 token，token 不落盘。
+
+    根据 repo_key 前缀选择正确的 token 环境变量 fallback 链（见
+    ``_askpass_script_text``）。
+
+    R20.24.4: agent 同时收到 bot_token + user_token 两参数，分别注入 BOT_*_TOKEN / USER_*_TOKEN。
+
+    返回实际可执行的脚本路径（原脚本或 wrapper，见 ``_write_askpass_script``）。
+    """
+    # Issue #6063：askpass 是平台自产物，落盘即登记 info/exclude，从源头让 add -A 看不见。
+    _exclude_in_git(issue_dir, ".git-askpass.sh", ".git-askpass-wrapper.sh")
+    return _write_askpass_script(issue_dir, repo_key)
 
 def askpass_path(issue_dir: str) -> str:
     """返回实际可执行的 askpass 脚本路径（wrapper 优先，否则原脚本）。"""
@@ -5389,6 +5439,57 @@ def askpass_path(issue_dir: str) -> str:
     if os.path.isfile(wrapper):
         return wrapper
     return os.path.join(issue_dir, ".git-askpass.sh")
+
+
+def _configure_worktree_askpass(issue_dir: str, repo_key: str = "") -> str:
+    """让 worktree 的 git 使用 askpass 脚本：写共享 git 目录脚本并写 core.askpass。
+
+    Issue #6549：脚本落盘不等于 git 会调用它——缺 `core.askpass` 时 linked
+    worktree 内仅凭注入的 `BOT_GITCODE_TOKEN` 执行 `git push` 会报
+    `could not read Username`。
+
+    脚本写到 worktree 的 common git dir（linked worktree 即 bare 基线；会话
+    gitdir 迁移场景即会话目录），`git -C <worktree> config` 写入同一 common
+    config。两份都是仓库级、非宿主全局；脚本只从 env 读 token，一份即可服务该仓
+    所有工位。
+
+    不用 per-worktree 配置（`extensions.worktreeConfig`）：它会让 common 的
+    `core.bare=true` 重新作用到 bare 基线的 linked worktree，报
+    `must be run in a work tree`。
+
+    回读缺失/不匹配时显式告警（初始化健康检查），不留到 push 时才失败。
+    返回最终可执行路径（原脚本或 wrapper），失败返回空串。
+    """
+    if not issue_dir or not os.path.exists(os.path.join(issue_dir, ".git")):
+        log.warning(f"issue6549: not a git worktree, skip core.askpass "
+                    f"{repo_key}:{issue_dir}")
+        return ""
+    _common = _run_git(["-C", issue_dir, "rev-parse", "--git-common-dir"], timeout=15)
+    common_dir = ((_common.stdout or "").strip()
+                  if _common is not None and _common.returncode == 0 else "")
+    if not common_dir:
+        log.warning(f"issue6549: git common dir unresolved, skip core.askpass "
+                    f"{repo_key}:{issue_dir}")
+        return ""
+    if not os.path.isabs(common_dir):
+        common_dir = os.path.normpath(os.path.join(issue_dir, common_dir))
+    script = _write_askpass_script(common_dir, repo_key)
+    if not script:
+        log.warning(f"issue6549: shared askpass not executable {repo_key}:{common_dir}")
+        return ""
+    _set = _run_git(["-C", issue_dir, "config", "core.askpass", script], timeout=15)
+    if _set is None or _set.returncode != 0:
+        _err = ((_set.stderr if _set is not None else "git exec failed") or "")[:200]
+        log.warning(f"issue6549: core.askpass write failed {repo_key}:{issue_dir}: {_err}")
+        return ""
+    _chk = _run_git(["-C", issue_dir, "config", "--get", "core.askpass"], timeout=15)
+    _val = ((_chk.stdout or "").strip()
+            if _chk is not None and _chk.returncode == 0 else "")
+    if _val != script:
+        log.warning(f"issue6549: core.askpass readback mismatch "
+                    f"{repo_key}:{issue_dir} expected={script} got={_val or '-'}")
+        return ""
+    return script
 
 def _install_branch_guard_hook(issue_dir: str, repo_key: str, branch: str) -> None:
     """Issue #993：安装 worktree 级 pre-push 钩子（失败仅告警，不阻断建树）。"""
@@ -10519,6 +10620,9 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 if _guard.get("branch_delivered_hint"):
                     _branch_delivered_hint = _guard["branch_delivered_hint"]
             _write_askpass(issue_dir, repo_key)
+            # Issue #6549：把 worktree 的 core.askpass 指向共享 git 目录内脚本，
+            # 使仅注入 BOT_GITCODE_TOKEN 的 linked worktree `git push` 也能自动鉴权。
+            _configure_worktree_askpass(issue_dir, repo_key)
             _archive_stale = False
             if not reuse and _branch_reused and not _pr_head_mode:
                 # Issue #2281：分支 ref 仍在 → 上一轮 commit 随分支保留，标记
@@ -11407,6 +11511,13 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
                  f"issue={issue_num} agent={agent_type} path={issue_dir} "
                  f"reason={reason or 'unspecified'}")
         return False
+    # Issue #6508：带 task_id 的清理（终态/交付恢复）同样以同工位在飞 successor
+    # 会话为前置，覆盖「守卫检查 → 删除」之间新派发任务的竞态。巡检/人工路径无
+    # task_id（活跃判定在上游 issue 级集合），force=人工显式重置，二者不在此拦截。
+    if not force and task_id and defer_workspace_reset_if_in_flight(
+            repo_key, agent_type, issue_num, task_id=task_id,
+            pr_number=pr_number, reason=reason or "cleanup"):
+        return False
     _git_marker = os.path.join(issue_dir, ".git")
     _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
     if os.path.isdir(issue_dir) and not _has_git and is_git_agent(agent_type):
@@ -11451,6 +11562,15 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
     if not removed:
         log.warning(f"workspace.cleanup dir kept (remove failed, #1891 read-only gitdir?): "
                     f"issue={issue_num} agent={agent_type} path={issue_dir}")
+    else:
+        # Issue #6508：重置已真正执行，清掉此前因活跃会话留下的推迟记录。
+        try:
+            from src.domains.runtime.engine.worktree_guard import (
+                clear_deferred_reset_record)
+            clear_deferred_reset_record(repo_key, issue_num, agent_type,
+                                        pr_number=pr_number)
+        except Exception as _ce:  # noqa: BLE001 - 记录清理失败不影响重置结论
+            log.debug(f"workspace deferred reset record clear skipped: {_ce}")
     return removed
 
 
@@ -11551,6 +11671,76 @@ def _unpushed_archive_start(issue_dir: str, token: str = "") -> str:
     return ""
 
 
+def _deferred_reset_trigger(state: dict) -> str:
+    """由在飞原因推导推迟重置的实际触发口径。
+
+    Issue #6508：记录必须说清「谁来执行这次推迟的重置」。存在 successor 任务时由
+    其终态清理执行；仅当前任务自身子进程存活或他人租约未过期时没有 successor，
+    实际由子进程退出/租约到期后的巡检 TTL 兜底执行；DB 未知同样只能等巡检。
+    """
+    from src.domains.runtime.engine.worktree_guard import (
+        TRIGGER_CHILD_PROCESS_EXIT,
+        TRIGGER_LEASE_EXPIRY,
+        TRIGGER_PATROL_TTL,
+        TRIGGER_SUCCESSOR_SESSION_TERMINAL,
+    )
+    if state.get("successor_tasks"):
+        return TRIGGER_SUCCESSOR_SESSION_TERMINAL
+    reasons = state.get("reasons") or []
+    # DB/租约探测异常时无法确认存在 successor，也不存在可依赖的清理触发者，只能等巡检。
+    if "db_unknown" in reasons or "probe_error" in reasons:
+        return TRIGGER_PATROL_TTL
+    if "child_process" in reasons:
+        return TRIGGER_CHILD_PROCESS_EXIT
+    if "lease" in reasons:
+        return TRIGGER_LEASE_EXPIRY
+    return TRIGGER_PATROL_TTL
+
+
+def defer_workspace_reset_if_in_flight(repo_key: str, agent_type: str, issue_num,
+                                       task_id: str = "", pr_number="",
+                                       reason: str = "") -> bool:
+    """终态重置前置守卫：同工位仍有活跃 successor 会话 → 登记推迟并拒绝删除。
+
+    Issue #6508：task_terminal 重置若直接删除 worktree，同 Issue 同 PR 工位上运行中
+    的 successor 会话（dispatched/running）正在此目录编辑/跑测试，目录整体删除会让
+    未提交改动只剩 dirty.patch 手工恢复一条路。复用统一在飞谓词（排除当前任务
+    自身），命中即保留现场，并把推迟事实写入归档记录。
+
+    返回 True=已推迟（调用方不得删除该 worktree）；False=无在飞会话，可继续原重置
+    语义。DB 探测失败同样推迟（宁可残留，不可误删）。
+    """
+    issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
+    if not os.path.isdir(issue_dir):
+        return False
+    state = _workspace_in_flight_state(
+        issue_dir, repo_key, issue_num, agent_type, exclude_task_id=task_id,
+        pr_number=pr_number, collect_successors=True)
+    if not state["in_flight"]:
+        return False
+    sessions = state["successor_tasks"]
+    trigger = _deferred_reset_trigger(state)
+    try:
+        from src.domains.runtime.engine.worktree_guard import record_deferred_reset
+        rec = record_deferred_reset(
+            issue_dir, repo_key, issue_num, agent_type,
+            reason=reason or "task_terminal", active_sessions=sessions,
+            pr_number=pr_number, task_id=task_id, trigger=trigger)
+    except Exception as e:  # noqa: BLE001 - 登记失败不得放行删除
+        rec = {"ok": False, "error": str(e)}
+        log.warning(f"workspace reset defer record failed issue={issue_num}: {e}")
+    _sessions_display = ",".join(sessions) if sessions else "-"
+    log.warning(
+        f"workspace.reset deferred (in-flight workspace) "
+        f"issue={issue_num} agent={agent_type} pr=#{pr_number or '-'} "
+        f"path={issue_dir} reason={reason or 'unspecified'} "
+        f"reasons={','.join(state['reasons'])} "
+        f"active_sessions={_sessions_display} trigger={trigger} "
+        f"deferred_until={rec.get('deferred_until') or '-'} "
+        f"record={rec.get('record_path') or '-'}")
+    return True
+
+
 def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, token: str = "",
                                     task_id: str = "", pr_number="",
                                     base_branch: str = "") -> bool:
@@ -11574,6 +11764,11 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
     try:
         issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
         if not os.path.isdir(issue_dir):
+            return False
+        # Issue #6508：活跃 successor 会话仍在写此工位 → 推迟重置，保留现场与未提交改动
+        if defer_workspace_reset_if_in_flight(
+                repo_key, agent_type, issue_num, task_id=task_id,
+                pr_number=pr_number, reason="task_terminal"):
             return False
         branch = _issue_branch(issue_num, pr_number)
         archive_label = _archive_workspace_label(issue_num, agent_type, task_id)
@@ -11620,6 +11815,29 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
     except Exception as e:
         log.warning(f"repogit remove_issue_worktree_if_pushed failed {repo_key}: {e}")
         return False
+
+
+def _clear_deferred_reset_for_removed_workdir(path: str) -> None:
+    """巡检删除工作树后清掉该工位的推迟记录；路径解析不出工位则跳过。"""
+    try:
+        from src.domains.runtime.engine.worktree_guard import (
+            clear_deferred_reset_for_workdir,
+        )
+        clear_deferred_reset_for_workdir(path)
+    except Exception as e:  # noqa: BLE001 - 记录清理失败不影响巡检回收结论
+        log.debug(f"workspace patrol deferred reset record clear skipped {path}: {e}")
+
+
+def _clear_deferred_reset_for_removed_issue(repo_key: str, issue_num) -> None:
+    """巡检回收 Issue 目录壳后清掉该 Issue 全部工位的推迟记录。"""
+    try:
+        from src.domains.runtime.engine.worktree_guard import (
+            clear_deferred_reset_records_for_issue,
+        )
+        clear_deferred_reset_records_for_issue(repo_key, issue_num)
+    except Exception as e:  # noqa: BLE001 - 记录清理失败不影响巡检回收结论
+        log.debug(f"workspace patrol deferred reset issue clear skipped "
+                  f"{repo_key} issue={issue_num}: {e}")
 
 
 def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
@@ -11724,10 +11942,13 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                         stats["kept"] += 1  # 移除失败（#1891 只读卷）→ 保留计数
                     else:
                         stats["removed"] += 1
+                        _clear_deferred_reset_for_removed_workdir(agent_dir)
                 elif not has_git and not os.listdir(agent_dir):
                     # 跨 Issue 空目录残留（无 .git、无内容、超 TTL）→ orphan 回收
                     shutil.rmtree(agent_dir, ignore_errors=True)
                     stats["orphan"] += 1
+                    if not os.path.isdir(agent_dir):
+                        _clear_deferred_reset_for_removed_workdir(agent_dir)
                 else:
                     stats["orphan"] += 1  # 无标记非空目录：计 orphan、保留（人工 worktree 防误删）
         # 清理空的 issue 目录壳（worktree 回收后的空壳，避免目录树无限增长）
@@ -11736,6 +11957,8 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 issue_dir = os.path.join(issues_root, num)
                 if os.path.isdir(issue_dir) and not os.listdir(issue_dir):
                     shutil.rmtree(issue_dir, ignore_errors=True)
+                    if not os.path.isdir(issue_dir):
+                        _clear_deferred_reset_for_removed_issue(repo_key, num)
         except Exception as e:
             log.warning(f"workspace patrol issue-dir sweep failed {issues_root}: {e}")
 

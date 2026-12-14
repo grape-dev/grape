@@ -681,6 +681,31 @@ def _health_ok(m: dict) -> bool:
     )
 
 
+def _broadcast_on_member(m: dict) -> bool:
+    """引擎是否参与广播（委托认领侧唯一真源 ``service._broadcast_enabled_value``）。
+
+    派发侧只用它决定是否把引擎放入显式池，避免把「关闭广播」的引擎塞进池；
+    口径必须与认领/归因侧同尺，不在此复制判定。
+    """
+    from src.domains.runtime.engine.service import _broadcast_enabled_value
+    return _broadcast_enabled_value(m.get("broadcast_enabled"))
+
+
+def _split_broadcast_members(members: list) -> tuple[list, list]:
+    """把健康成员按广播开关拆成 (参与广播, 关闭广播) 两组。
+
+    Issue #6719：仅剩关闭广播引擎时取**最小 runtime_id** 作单元素定向，保证每次派发
+    选取结果确定。
+    """
+    _on = [m for m in members if _broadcast_on_member(m)]
+    _off = [m for m in members if not _broadcast_on_member(m)]
+    return _on, _off
+
+
+def _directed_broadcast_off_id(off: list) -> int:
+    return int(min(off, key=lambda m: int(m["runtime_id"]))["runtime_id"])
+
+
 def _backend_claimable_map(runtime_ids: list) -> dict | None:
     """Issue #3928 R2：派发候选与认领闸门同尺（backend_status + circuit_*）。
 
@@ -908,27 +933,43 @@ def _default_priority(runtime_id: int, repo: str, cfg: dict) -> int:
         return _PRIO_REPO
     return int(cfg.get("local_priority", _PRIO_LOCAL)) if scope == "local" else _PRIO_GLOBAL
 
+def _fetch_engine_rows(select_template: str, params: tuple, caller: str) -> list:
+    """执行引擎详情查询，``{bc}`` 占位由本函数填入广播开关表达式。
+
+    Issue #6719：旧 schema 缺 ``broadcast_enabled`` 列时回退常量 ``1``（fail-open 视为参与
+    广播）。两次尝试复用同一模板，schema 回退只在此处维护。WHERE 占位符由调用方拼入选型，
+    本函数不感知列集差异。
+    """
+    db, lock = _db()
+    with lock:
+        c = db.cursor()
+        try:
+            c.execute(select_template.format(bc="COALESCE(r.broadcast_enabled, 1)"), params)
+            return c.fetchall()
+        except Exception:
+            try:
+                c.execute(select_template.format(bc="1"), params)
+                return c.fetchall()
+            except Exception as e:
+                log.warning(f"{caller} failed: {e}")
+                return []
+
+
 def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
     """按 runtime_id 列表查引擎详情（含 scope/priority），供 pick_engine 多引擎选择。"""
     if not engine_ids:
         return []
-    db, lock = _db()
+    placeholders = ",".join("?" * len(engine_ids))
+    rows = _fetch_engine_rows(
+        "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
+        " r.scope, r.owner_id, "
+        " COALESCE(rc.device_name, ''), COALESCE(rc.owner_name, ''), "
+        " {bc} "
+        "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
+        f"WHERE r.id IN ({placeholders})",
+        tuple(engine_ids),
+        "_engines_by_ids")
     members = []
-    with lock:
-        c = db.cursor()
-        try:
-            placeholders = ",".join("?" * len(engine_ids))
-            c.execute(
-                "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
-                " r.scope, r.owner_id, "
-                " COALESCE(rc.device_name, ''), COALESCE(rc.owner_name, '') "
-                "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
-                f"WHERE r.id IN ({placeholders})",
-                tuple(engine_ids))
-            rows = c.fetchall()
-        except Exception as e:
-            log.warning(f"_engines_by_ids failed: {e}")
-            return []
     # 开关判定复用调用方已加载的 cfg（热路径不重复读配置文件）
     _hide_local = disable_recognize_local_engine(cfg)
     for r in rows:
@@ -942,6 +983,7 @@ def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
             "installed": bool(r[4]), "credential_id": r[5] or 0, "last_seen_at": r[6] or "",
             "scope": r[7] or "global", "owner_id": r[8] or "", "device_name": r[9] or "",
             "owner_name": r[10] or "", "priority": _default_priority(rid, repo, cfg),
+            "broadcast_enabled": r[11] if len(r) > 11 else 1,
         })
     return members
 
@@ -959,23 +1001,17 @@ def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> l
     norm = [str(u or "").strip().lower() for u in engine_uids if str(u or "").strip()]
     if not norm:
         return []
-    db, lock = _db()
+    placeholders = ",".join("?" * len(norm))
+    rows = _fetch_engine_rows(
+        "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
+        " r.scope, r.owner_id, LOWER(r.engine_uid), "
+        " COALESCE(rc.device_name, ''), COALESCE(rc.owner_name, ''), COALESCE(r.role_tags, ''), "
+        " {bc} "
+        "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
+        f"WHERE LOWER(r.engine_uid) IN ({placeholders})",
+        tuple(norm),
+        "_engines_by_uids")
     members = []
-    with lock:
-        c = db.cursor()
-        try:
-            placeholders = ",".join("?" * len(norm))
-            c.execute(
-                "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
-                " r.scope, r.owner_id, LOWER(r.engine_uid), "
-                " COALESCE(rc.device_name, ''), COALESCE(rc.owner_name, ''), COALESCE(r.role_tags, '') "
-                "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
-                f"WHERE LOWER(r.engine_uid) IN ({placeholders})",
-                tuple(norm))
-            rows = c.fetchall()
-        except Exception as e:
-            log.warning(f"_engines_by_uids failed: {e}")
-            return []
     _hide_local = disable_recognize_local_engine(cfg)
     for r in rows:
         if _hide_local and is_local_direct_credential(r[5]):
@@ -986,6 +1022,7 @@ def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> l
             "scope": r[7] or "global", "owner_id": r[8] or "", "engine_uid": r[9] or "",
             "device_name": r[10] or "",
             "owner_name": r[11] or "", "priority": 0, "role_tags": r[12] or "",
+            "broadcast_enabled": r[13] if len(r) > 13 else 1,
         })
     return members
 
@@ -2044,9 +2081,20 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
             _claimable = _backend_claimable(members)
             if _claimable is not None:
                 members = [m for m in members if not _backend_blocked(m, _claimable)]
-            healthy_ids = [m["runtime_id"] for m in members if _health_ok(m)]
+            _healthy = [m for m in members if _health_ok(m)]
+            # Issue #6719：显式池排除广播关闭引擎（它们不参与广播派发）；仅剩关闭广播
+            # 引擎时按任务级定向（单元素集合）下发，不再整池 None 全灭。
+            _on, _off = _split_broadcast_members(_healthy)
+            healthy_ids = [m["runtime_id"] for m in _on]
             if healthy_ids:
                 return json.dumps(healthy_ids)
+            if _off:
+                _directed = _directed_broadcast_off_id(_off)
+                _decision_log("pool_engine_uids", repo_key=repo_key, agent_type=agent_type,
+                              scene_id=scene_id, bound_engine_uids=_bound_uids,
+                              healthy_ids=[_directed],
+                              result="directed_single_broadcast_off")
+                return json.dumps([_directed])
             _decision_log("pool_engine_uids", repo_key=repo_key, agent_type=agent_type,
                           scene_id=scene_id, bound_engine_uids=_bound_uids, healthy_ids=[],
                           result="all_offline")
@@ -2091,16 +2139,30 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                     else:
                         _why = f"stale_heartbeat>{_RUNTIME_STALE_SECONDS}s"
                     _dropped.append({"rid": m.get("runtime_id"), "name": m.get("name") or "", "reason": _why})
-            healthy_ids = [
-                m["runtime_id"] for m in members
+            _healthy = [
+                m for m in members
                 if not _backend_blocked(m, _claimable) and _health_ok(m)
             ]
+            # Issue #6719：显式池排除广播关闭引擎（它们不参与广播派发）；仅剩关闭广播
+            # 引擎时按任务级定向（单元素集合）下发，任务仍可被该引擎认领。
+            _on, _off = _split_broadcast_members(_healthy)
+            for m in _off:
+                _dropped.append({"rid": m.get("runtime_id"), "name": m.get("name") or "",
+                                 "reason": "broadcast_disabled"})
+            healthy_ids = [m["runtime_id"] for m in _on]
             if healthy_ids:
                 _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
                               scene_id=scene_id, bound_engine_ids=ids,
                               healthy_ids=healthy_ids, dropped=_dropped,
                               result="healthy_pool")
                 return json.dumps(healthy_ids)
+            if _off:
+                _directed = _directed_broadcast_off_id(_off)
+                _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
+                              scene_id=scene_id, bound_engine_ids=ids,
+                              healthy_ids=[_directed],
+                              result="directed_single_broadcast_off")
+                return json.dumps([_directed])
             # 配了引擎但全灭 → None（方案A：调用方报错，不放开广播）
             _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
                           scene_id=scene_id, bound_engine_ids=ids,
