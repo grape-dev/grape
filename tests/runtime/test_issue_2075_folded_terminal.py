@@ -102,6 +102,22 @@ def test_merge_finalizes_folded_issue_idempotently():
     assert fake.comments and fake.closed == [4001]
     assert pac.is_fold_terminal(RK, 4001) is True
 
+    # C3 审计：终结成功应写 folded_issue_finalize 审计行
+    from src.domains.mgmt.auth.audit import EVENT_TYPES, db as audit_db, db_lock as audit_lock
+    assert "folded_issue_finalize" in EVENT_TYPES
+    with audit_lock:
+        rows = audit_db.cursor().execute(
+            "SELECT event_type, detail FROM audit_logs "
+            "WHERE event_type='folded_issue_finalize' "
+            "ORDER BY seq DESC LIMIT 1").fetchone()
+    assert rows is not None, "folded_issue_finalize audit row not written"
+    import json
+    detail = json.loads(rows[1])
+    assert detail["repo_key"] == RK
+    assert detail["issue_number"] == "4001"
+    assert detail["carrier_pr"] == "999"
+    assert detail["status"] == "done"
+
     replay = pac.finalize_folded_on_merge(RK, 999, client=fake)
     # 已终结的 Issue 不再进入候选，重放不产生二次变更/评论/关闭。
     assert replay["finalized"] == []

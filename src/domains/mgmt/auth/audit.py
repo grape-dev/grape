@@ -192,6 +192,7 @@ EVENT_TYPES = frozenset({
     "repo_migrate",                 # 仓库账本迁移（kernel/repo_migrate.py）
     "scene_copy",                   # 场景复制（mgmt/routes/scenes.py）
     "runtime_credential_force_revoke",  # 强制吊销沙箱凭据（Issue #4453 S-C7/C3：confirm=true 带活跃箱吊销，detail 只含凭据 id 与活跃数）
+    "folded_issue_finalize",         # 折叠 Issue 终结留痕（Issue #2075 / 架构闸 C3：承载 PR 合入后终结被折叠 Issue；detail 含 repo_key/issue_number/carrier_pr/source/status，不含凭据）
 })
 
 

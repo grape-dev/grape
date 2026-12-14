@@ -730,6 +730,14 @@ def finalize_folded_issue(repo_key: str, issue_number, carrier_pr: str,
     _mark_fold(repo_key, carrier, num, _CLOSED, source)
     log.info(f"fold-terminal: finalized {repo_key}/#{num} by PR #{carrier} "
              f"(source={source})")
+    try:
+        from src.domains.mgmt.public import log_audit as _log_audit
+        _log_audit("folded_issue_finalize",
+                   detail={"repo_key": repo_key, "issue_number": num,
+                           "carrier_pr": carrier, "source": source,
+                           "status": "done"})
+    except Exception:  # noqa: BLE001 - 审计失败不阻断终结
+        log.warning(f"fold-terminal: audit log failed for {repo_key}/#{num}")
     out["status"] = "done"
     return out
 
