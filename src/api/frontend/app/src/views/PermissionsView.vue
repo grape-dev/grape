@@ -6,8 +6,8 @@
         <button class="bt bt-o ac__back" @click="goBack">← 返回工作台</button>
       </div>
       <div class="stabs">
-        <a :class="{ active: tab === 'org' }" @click="setTab('org')">组织</a>
-        <a :class="{ active: tab === 'personal' }" @click="setTab('personal')">个人</a>
+        <a :class="{ ac: tab === 'org' }" @click="setTab('org')">组织</a>
+        <a :class="{ ac: tab === 'personal' }" @click="setTab('personal')">个人</a>
       </div>
 
       <div v-if="error" class="perm-err">{{ error }}</div>
@@ -248,8 +248,12 @@ function memberGrants(uid) {
 }
 function setTab(name) {
   tab.value = name
-  const hash = '#permissions/' + name
-  history.replaceState(null, '', location.pathname + location.search + hash)
+  if (location.pathname.indexOf('/app/permissions/') >= 0) {
+    const path = location.pathname.replace(/\/permissions\/(org|personal)$/, '/permissions/' + name)
+    history.replaceState(null, '', path + location.search)
+  } else {
+    history.replaceState(null, '', location.pathname + location.search + '#permissions/' + name)
+  }
 }
 function goBack() {
   if (G.app && G.app._accountGoBack) G.app._accountGoBack()
@@ -388,6 +392,7 @@ onMounted(async () => {
 
 <style scoped>
 .ac { min-height: 100%; }
+.stabs a.ac { flex: 0 0 auto; }
 .ac__back { margin-left: auto; font-size: 12px; padding: 4px 12px; }
 .perm-err { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; background: rgba(220,40,40,.08); color: var(--r); font-size: 12px; }
 .perm-caps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 2px 16px; max-height: 320px; overflow: auto; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }

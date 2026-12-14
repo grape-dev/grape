@@ -760,20 +760,35 @@ def _serve_org_permissions_preview():
     return resp
 
 
+@app.get("/app/permissions/{tab}", include_in_schema=False)
+@app.get("/en/app/permissions/{tab}", include_in_schema=False)
+def _serve_permissions_shell(tab: str):
+    """权限页 path 路由：/app/permissions/<org|personal>（无 #）。"""
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+
+    page = os.path.join(os.path.dirname(__file__), "frontend", "shell", "index.html")
+    if not os.path.isfile(page):
+        raise HTTPException(status_code=404, detail="index.html not found")
+    resp = FileResponse(page)
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return resp
+
+
 @app.get("/org-permissions", include_in_schema=False)
 def _serve_org_permissions_shell():
-    """旧独立地址跳转到公共壳：/app/#permissions/org。"""
+    """旧独立地址跳转到公共壳：/app/permissions/org。"""
     from fastapi.responses import RedirectResponse
 
-    return RedirectResponse("/app/#permissions/org", status_code=307)
+    return RedirectResponse("/app/permissions/org", status_code=307)
 
 
 @app.get("/en/org-permissions", include_in_schema=False)
 def _serve_org_permissions_shell_en():
-    """英文旧地址跳转到公共壳：/en/app/#permissions/org。"""
+    """英文旧地址跳转到公共壳：/en/app/permissions/org。"""
     from fastapi.responses import RedirectResponse
 
-    return RedirectResponse("/en/app/#permissions/org", status_code=307)
+    return RedirectResponse("/en/app/permissions/org", status_code=307)
 
 
 # 演示页（临时）：验证后删除本行与 authz_demo_page.py / authz-demo.html

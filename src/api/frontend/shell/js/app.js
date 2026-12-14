@@ -1020,6 +1020,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   // hash 路由只带视图与参数（#tasks/12），仓库维度放在路径里；解析器见 js/deeplink.js。
   function _appPathCtx() {
     try {
+      // 权限页是 no-repo 视图，路径 /app/permissions/<tab> 不按仓库深链解析
+      if (/^\/(?:en\/)?app\/permissions\/(?:org|personal)\/?$/.test(window.location.pathname || '')) return null;
       const dl = window.GrapeDeepLink;
       return (dl && dl.parseAppPath) ? dl.parseAppPath(window.location.pathname || '') : null;
     } catch (e) { return null; }
@@ -1386,6 +1388,12 @@ function loadEngineMeta() {
   // 统一路由恢复：密码登录 / OAuth 登录 / 页面刷新共用
   // 优先级：hash 路由 > 有绑定→loadRepos > 无绑定→引导页
   function _restoreNavAfterLogin() {
+    // 权限页 path 路由优先，不依赖 hash
+    if (window.__PERM_TAB) {
+      nav('permissions', window.__PERM_TAB);
+      try { window.history.replaceState(null, '', window.location.pathname + (window.location.search || '')); } catch (_) {}
+      return;
+    }
     // 已有视图（如 loadRepos 同步缓存路径已渲染）→ 不覆盖。
     // 例外：视图标记有值但主区只剩 loading 占位（登录流程 showApp 刚把它盖掉），
     // 那是"未渲染"而非"已渲染"——放行按 hash 重绘，否则深链永久卡在加载中。
@@ -5638,6 +5646,14 @@ function openBetaApply() {
 
   function init() {
     try { _watchSidebarFill(); } catch (_) {}
+    // 权限页 path 路由：/app/permissions/<tab>，不写 hash
+    try {
+      var _pm = (window.location.pathname || '').match(/^\/(?:en\/)?app\/permissions\/(org|personal)\/?$/);
+      if (_pm) {
+        window.__PERM_TAB = _pm[1];
+        sessionStorage.removeItem('currentRepo');
+      }
+    } catch (_) {}
     // Issue #231: 最先执行 currentRepo 迁移（localStorage → sessionStorage），
     // 必须在 cache 版本检查之前，避免 localStorage.clear() 抹掉待迁移值，保证已有用户无感知。
     _migrateCurrentRepo();
