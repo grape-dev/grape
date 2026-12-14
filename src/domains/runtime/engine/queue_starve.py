@@ -141,12 +141,16 @@ def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
 
 def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
                            user_id: int | str = 0,
-                           engine_ids: list | None = None) -> CandidateProbe:
+                           engine_ids: list | None = None,
+                           capacity_cache: dict | None = None) -> CandidateProbe:
     """探测某标签/仓库下能否产出可认领候选。
 
     Issue #6719：``engine_ids`` 非空时只探测显式引擎集合成员（任务级绑定），
     使 900s 安全网 / queued sweeper / 入队闸门对同一集合使用同一事实源；
     池外引擎的广播状态不得把「集合成员全关广播」伪装成有候选。
+
+    ``capacity_cache`` 在 queued sweeper 的一轮扫描内共享，容量事实按引擎批量取
+    一次、后续任务命中缓存，避免逐任务逐引擎探测容量。
     """
     tag = (pool_tag or "").strip().lower()
     if not tag:
@@ -250,9 +254,19 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
 
     def _any_free_slot(rows: list) -> bool:
         # Issue #6719：容量事实读失败 fail-open 到「有空槽」，不把可认领引擎提前判满载。
+        # 一轮扫描内按引擎批量取一次容量事实并缓存，避免逐任务逐引擎的 SQL 扇出。
         try:
-            from src.domains.runtime.engine.service import _engine_has_free_slot as _free_slot
-            return any(_free_slot(cursor, int(r[0])) for r in rows)
+            from src.domains.runtime.engine.service import _engines_free_slot_map as _slot_map
+            _ids = [int(r[0]) for r in rows]
+            if capacity_cache is None:
+                facts = _slot_map(cursor, _ids)
+                return any(facts.get(eid, True) for eid in _ids)
+            missing = [eid for eid in _ids if eid not in capacity_cache]
+            if missing:
+                facts = _slot_map(cursor, missing)
+                for eid in missing:
+                    capacity_cache[eid] = facts.get(eid, True)
+            return any(capacity_cache.get(eid, True) for eid in _ids)
         except Exception as _ce:  # noqa: BLE001
             log.debug(f"queue_starve: capacity probe fail-open tag={tag}: {_ce}")
             return True
@@ -547,6 +561,8 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
             except Exception as e:  # noqa: BLE001
                 log.warning(f"queue_starve: queued task scan failed: {e}")
                 return 0
+            # 一轮扫描共享的容量事实缓存（引擎 id -> 是否有空槽）。
+            _capacity_cache: dict = {}
             for (tid, pool_tag, pool_agent_type, repo_key, uid, created_at, errors,
                  _peids) in (rows or []):
                 # 与入队闸门同一路由标签来源（pool_tag 优先，退 pool_agent_type），
@@ -567,7 +583,7 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
                         continue
                     probe = probe_claim_candidates(
                         c, pool_tag=_tag, repo_key=repo_key or "", user_id=uid or 0,
-                        engine_ids=_engine_ids)
+                        engine_ids=_engine_ids, capacity_cache=_capacity_cache)
                     if probe.structural:
                         if apply_structural_gate(c, task_id=tid, probe=probe,
                                                  waited_seconds=age, commit=commit):

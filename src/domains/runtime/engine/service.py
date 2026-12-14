@@ -1229,8 +1229,47 @@ def _engine_has_free_slot(c, eid, *, fail_open: bool = True) -> bool:
         if _r and _r[0] and _real_active_count(c, int(eid)) >= _r[0]:
             return False
         return True
-    except Exception:
+    except Exception as e:  # noqa: BLE001 - 容量读失败按 fail_open 取向，留痕可排障
+        log.warning(f"engine_has_free_slot: capacity read failed eid={eid} "
+                    f"fail_open={fail_open}: {e}")
         return fail_open
+
+
+def _engines_free_slot_map(c, engine_ids, *, fail_open: bool = True) -> dict:
+    """批量取一轮扫描所需的容量事实：``{eid: 是否有空槽}``。
+
+    与 ``_engine_has_free_slot`` 同一把尺子（``agent_runtimes.max_concurrent`` vs
+    ``_real_active_count`` 的状态集合），但用两条 ``IN`` + 聚合查询覆盖全部候选
+    引擎，调用方按轮缓存结果，避免「任务数 × 引擎数」次 SQL 扇出。读失败返回
+    ``{}``，调用方按 ``fail_open`` 取向处理而不是断言满载。
+    Lock contract：调用方已持有 db_lock。
+    """
+    ids: list[int] = []
+    for eid in engine_ids or []:
+        try:
+            v = int(eid)
+        except (TypeError, ValueError):
+            continue
+        if v > 0 and v not in ids:
+            ids.append(v)
+    if not ids:
+        return {}
+    ph = ",".join("?" for _ in ids)
+    try:
+        c.execute(f"SELECT id, max_concurrent FROM agent_runtimes WHERE id IN ({ph})",
+                  tuple(ids))
+        _cfg = {int(r[0]): r[1] for r in c.fetchall()}
+        c.execute(
+            "SELECT runtime_id, COUNT(*) FROM agent_tasks WHERE runtime_id IN ("
+            f"{ph}) AND status IN ('running','dispatched','pending_self_report') "
+            "GROUP BY runtime_id", tuple(ids))
+        _active = {int(r[0]): int(r[1] or 0) for r in c.fetchall()}
+    except Exception as e:  # noqa: BLE001 - 读失败交调用方 fail_open
+        log.warning(f"engines_free_slot_map: capacity batch read failed ids={ids} "
+                    f"fail_open={fail_open}: {e}")
+        return {}
+    return {eid: not (_cfg.get(eid) and _active.get(eid, 0) >= _cfg[eid])
+            for eid in ids}
 
 
 def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
