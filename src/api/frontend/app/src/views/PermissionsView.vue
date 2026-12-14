@@ -13,7 +13,7 @@
       <div v-if="error" class="perm-err">{{ error }}</div>
 
       <template v-if="tab === 'org'">
-        <div class="cd">
+        <div class="cd" v-if="canRole">
           <div class="cd-h"><h2>角色与权限</h2></div>
           <p class="tx t2">系统角色只读；自定义角色只能从已有权限点中勾选。</p>
 
@@ -84,19 +84,19 @@
                   <td>
                     <span v-for="b in memberGrants(m.user_id)" :key="b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}
-                      <a @click="revoke(m.user_id, b.bundle_code)">移除</a>
+                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code)">移除</a>
                     </span>
                     <span v-if="!memberGrants(m.user_id).length" class="tx t2">无</span>
                   </td>
                   <td>
-                    <button class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">清空已授</button>
+                    <button v-if="canMember" class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">清空已授</button>
                   </td>
                 </tr>
               </tbody>
             </table>
           </div>
 
-          <div class="cd">
+          <div class="cd" v-if="canMember">
             <div class="cd-h"><h2>授权角色</h2></div>
             <div class="srow">
               <label>成员</label>
@@ -173,7 +173,7 @@
                   <td class="tx t2">{{ k.created_at || '—' }}</td>
                   <td>
                     <button class="bt bt-s bt-o" @click="toggleKey(k.id)">查看</button>
-                    <button class="bt bt-s bt-o" @click="editKey(k.id)">编辑</button>
+                    <button v-if="canMember" class="bt bt-s bt-o" @click="editKey(k.id)">编辑</button>
                   </td>
                 </tr>
               </tbody>
@@ -186,7 +186,7 @@
             </div>
           </div>
 
-          <div class="cd" v-if="keyEditorOpen">
+          <div class="cd" v-if="keyEditorOpen && canMember">
             <div class="cd-h"><h2>授权 API Key</h2></div>
             <div class="srow">
               <label>API Key</label>
@@ -267,6 +267,8 @@ const bindings = ref([])
 const tokens = ref([])
 const repos = ref([])
 const error = ref('')
+const canRole = ref(true)
+const canMember = ref(true)
 const roleCode = ref('')
 const roleDomain = ref('org')
 const picked = ref([])
@@ -350,28 +352,54 @@ async function call(method, url, body) {
     throw e
   }
 }
+function currentUid() {
+  try {
+    const token = localStorage.getItem('token') || ''
+    const part = token.split('.')[1]
+    if (!part) return ''
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
+    return String(JSON.parse(decodeURIComponent(escape(atob(b64)))).sub || '')
+  } catch (e) { return '' }
+}
+async function loadAccess() {
+  try {
+    const uid = currentUid()
+    if (!uid || !orgId.value) { canRole.value = false; canMember.value = false; return }
+    const scope = encodeURIComponent('org:' + orgId.value)
+    const subj = encodeURIComponent('grape:' + uid)
+    const [r, m] = await Promise.all([
+      API.get(`/authz/effective?subject=${subj}&capability=org.role.grant&scope=${scope}`),
+      API.get(`/authz/effective?subject=${subj}&capability=org.member.grant&scope=${scope}`),
+    ])
+    canRole.value = !!r.allow
+    canMember.value = !!m.allow
+  } catch (e) {
+    canRole.value = false
+    canMember.value = false
+  }
+}
 async function loadOrg() {
   error.value = ''
   if (!orgId.value) return
   const q = '?org_id=' + encodeURIComponent(orgId.value)
-  const [m, r, c, b, rp, tk] = await Promise.all([
+  const [m, c, rp, tk] = await Promise.all([
     call('GET', '/authz/members' + q),
-    call('GET', '/authz/roles' + q),
     call('GET', '/authz/capabilities'),
-    call('GET', '/authz/bindings?scope_ref=' + encodeURIComponent('org:' + orgId.value)),
     call('GET', '/authz/repos' + q),
     call('GET', '/authz/api-tokens'),
   ])
   members.value = m.items || []
-  roles.value = r.items || []
   caps.value = c.items || []
   if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
-  bindings.value = b.items || []
   repos.value = (rp.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
   tokens.value = tk.items || []
   if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
   if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
   if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
+  if (canRole.value) roles.value = (await call('GET', '/authz/roles' + q)).items || []
+  if (canRole.value || canMember.value) {
+    bindings.value = (await call('GET', '/authz/bindings?scope_ref=' + encodeURIComponent('org:' + orgId.value))).items || []
+  }
 }
 async function saveRole() {
   const url = '/authz/roles/' + encodeURIComponent(roleCode.value)
@@ -488,6 +516,7 @@ onMounted(async () => {
     const r = await call('GET', '/orgs')
     orgs.value = r.orgs || r.items || (Array.isArray(r) ? r : [])
     if (!orgId.value || !orgs.value.some((o) => o.id === orgId.value)) orgId.value = (orgs.value[0] || {}).id || ''
+    await loadAccess()
     await loadOrg()
   } catch (e) { /* error already set */ }
 })
