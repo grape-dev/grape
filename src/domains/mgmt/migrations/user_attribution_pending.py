@@ -1,4 +1,4 @@
-"""待认领归属台账（迁移 202612140001，Issue #6125）。
+"""待认领归属台账（迁移 202612160001，Issue #6125）。
 
 要解决的问题
 ------------
@@ -85,8 +85,8 @@ def verify_user_attribution_pending(conn=None) -> None:
     c = conn.cursor()
     if relation_kind(c, TABLE) is None:
         raise RuntimeError(
-            f"202612140001 post_check 未收敛：{TABLE} 不存在（不盖章，下次启动重试）")
-    log.info(f"202612140001 post_check 通过：{TABLE} 在位")
+            f"202612160001 post_check 未收敛：{TABLE} 不存在（不盖章，下次启动重试）")
+    log.info(f"202612160001 post_check 通过：{TABLE} 在位")
 
 
 def ensure_user_attribution_pending_thin() -> None:
@@ -100,7 +100,7 @@ def verify_user_attribution_pending_thin() -> None:
 
 
 MIGRATION = {
-    "version": "202612140001",
+    "version": "202612160001",
     "name": "user-attribution-pending-ledger",
     "kind": "safe",
     "fn": ensure_user_attribution_pending_thin,

@@ -35389,6 +35389,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35403,6 +35404,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35417,6 +35419,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35436,6 +35439,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35480,6 +35484,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35530,6 +35535,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35544,6 +35550,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35604,6 +35611,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -35685,6 +35693,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -35699,6 +35708,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42641,8 +42651,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "6c048b0abd",
-  "x-generated-at": "2026-12-13T16:51:16.158089+00:00",
-  "change_reason": "issue-6530: add GET /api/issues/{issue_id}/qa-conclusion QA verdict authority endpoint",
-  "updated_at": "2026-12-13T16:51:16.169635+00:00"
+  "x-source-commit": "0ad15dfe1",
+  "x-generated-at": "2026-12-14T08:09:55.049708+00:00",
+  "change_reason": "dev sync brought folded-terminal and issue-2075 contract changes; regenerate baseline artifacts to one generation",
+  "updated_at": "2026-12-14T08:09:55.051578+00:00"
 }

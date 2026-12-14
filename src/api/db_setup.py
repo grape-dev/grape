@@ -15089,7 +15089,7 @@ from src.domains.mgmt.migrations.user_attribution_pending import (  # noqa: E402
     verify_user_attribution_pending_thin as _post_user_attribution_pending,
 )
 register_migration(
-    version="202612140001",
+    version="202612160001",
     name="user-attribution-pending-ledger",
     kind="safe",
     domains=("mgmt",),
