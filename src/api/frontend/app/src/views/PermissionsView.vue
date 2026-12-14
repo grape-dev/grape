@@ -128,23 +128,24 @@
               </select>
             </div>
             <div class="srow">
-              <label>权限点</label>
-              <select v-model="orgVerifyCap" class="ipt">
-                <option v-for="c in caps" :key="c.code" :value="c.code">{{ c.name_zh || c.code }}（{{ c.code }}）</option>
-              </select>
-            </div>
-            <div class="srow">
               <label>作用范围</label>
-              <select v-model="orgVerifyKind" class="ipt">
+              <select v-model="orgVerifyKind" class="ipt" @change="onOrgVerifyKindChange">
                 <option value="org">本组织</option>
                 <option value="repo">指定仓库</option>
               </select>
-              <input v-if="orgVerifyKind === 'repo'" v-model.trim="orgVerifyRepo" class="ipt" placeholder="仓库名" />
+              <input v-if="orgVerifyKind === 'repo'" v-model.trim="orgVerifyRepo" class="ipt" list="orgRepoList" placeholder="仓库名" />
+            </div>
+            <div class="srow">
+              <label>权限点</label>
+              <select v-model="orgVerifyCap" class="ipt">
+                <option v-for="c in orgVerifyCaps" :key="c.code" :value="c.code">{{ c.name_zh || c.code }}（{{ c.code }}）</option>
+              </select>
             </div>
             <div class="perm-actions">
               <button class="bt bt-p" :disabled="!orgVerifyMember || !orgVerifyCap" @click="verifyOrg">验证</button>
             </div>
             <div v-if="orgVerifyResult" class="perm-result">{{ orgVerifyResult }}</div>
+            <datalist id="orgRepoList"><option v-for="r in repos" :key="r" :value="r" /></datalist>
           </div>
         </div>
       </template>
@@ -215,18 +216,24 @@
               <select v-model="verifyKey" class="ipt"><option v-for="k in tokens" :key="k.id" :value="String(k.id)">#{{ k.id }}</option></select>
             </div>
             <div class="srow">
-              <label>权限点</label>
-              <select v-model="verifyCap" class="ipt"><option v-for="c in caps" :key="c.code" :value="c.code">{{ c.name_zh || c.code }}</option></select>
+              <label>作用范围</label>
+              <select v-model="verifyKind" class="ipt" @change="onVerifyKindChange">
+                <option value="org">本组织</option>
+                <option value="repo">指定仓库</option>
+              </select>
+              <input v-if="verifyKind === 'repo'" v-model.trim="verifyRepo" class="ipt" list="keyVerifyRepoList" placeholder="仓库名" />
             </div>
             <div class="srow">
-              <label>作用范围</label>
-              <select v-model="verifyKind" class="ipt"><option value="org">本组织</option><option value="repo">指定仓库</option></select>
-              <input v-if="verifyKind === 'repo'" v-model.trim="verifyRepo" class="ipt" placeholder="仓库名" />
+              <label>权限点</label>
+              <select v-model="verifyCap" class="ipt">
+                <option v-for="c in keyVerifyCaps" :key="c.code" :value="c.code">{{ c.name_zh || c.code }}（{{ c.code }}）</option>
+              </select>
             </div>
             <div class="perm-actions">
               <button class="bt bt-p" @click="verify">验证</button>
             </div>
             <div v-if="verifyResult" class="perm-result">{{ verifyResult }}</div>
+            <datalist id="keyVerifyRepoList"><option v-for="r in repos" :key="r" :value="r" /></datalist>
           </div>
           <datalist id="permRepoList"><option v-for="r in repos" :key="r" :value="r" /></datalist>
         </div>
@@ -282,6 +289,14 @@ const isPersonal = computed(() => !!currentOrg.value.is_personal)
 const orgDesc = computed(() => (currentOrg.value.name || currentOrg.value.slug || orgId.value) + (isPersonal.value ? ' · 个人空间' : ''))
 const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
 const keyCaps = computed(() => caps.value.filter((c) => c.domain === keyScopeKind.value))
+const orgVerifyCaps = computed(() => caps.value.filter((c) => c.domain === orgVerifyKind.value))
+const keyVerifyCaps = computed(() => caps.value.filter((c) => c.domain === verifyKind.value))
+
+function pickCap(list, current) {
+  return list.some((c) => c.code === current) ? current : (list[0] ? list[0].code : '')
+}
+function onOrgVerifyKindChange() { orgVerifyCap.value = pickCap(orgVerifyCaps.value, orgVerifyCap.value) }
+function onVerifyKindChange() { verifyCap.value = pickCap(keyVerifyCaps.value, verifyCap.value) }
 
 function grouped(list) {
   const out = []
@@ -339,13 +354,13 @@ async function loadOrg() {
   members.value = m.items || []
   roles.value = r.items || []
   caps.value = c.items || []
-  if (!orgVerifyCap.value && caps.value.length) orgVerifyCap.value = caps.value[0].code
+  if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
   bindings.value = b.items || []
   repos.value = (rp.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
   tokens.value = tk.items || []
   if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
   if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
-  if (!verifyCap.value && caps.value.length) verifyCap.value = caps.value[0].code
+  if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
 }
 async function saveRole() {
   const url = '/authz/roles/' + encodeURIComponent(roleCode.value)
