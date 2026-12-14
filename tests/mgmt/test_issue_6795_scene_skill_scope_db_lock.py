@@ -211,8 +211,8 @@ class TestDbErrorMetric:
         evaluate({"skill": "b"}, _repo_key(), "repo", on_transient="allow")
 
         deny = registry.get_sample_value(
-            "grape_scene_skill_scope_db_error_total_count", {"policy": "deny"})
+            "grape_scene_skill_scope_db_error_total", {"policy": "deny"})
         allow = registry.get_sample_value(
-            "grape_scene_skill_scope_db_error_total_count", {"policy": "allow"})
+            "grape_scene_skill_scope_db_error_total", {"policy": "allow"})
         assert deny == 1.0
         assert allow == 1.0

@@ -168,6 +168,9 @@ from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metri
 # prometheus_client 时每次启动刷一条 "counter unavailable" WARNING。收集器下沉 kernel
 # （kernel 不依赖 domains），在这里注册进本模块 registry，主控 /metrics 口径不变。
 from src.kernel.codearts_metrics import install as _install_codearts_metrics
+# Issue #6795：scene_skill_scope 查询异常计数（grape_scene_skill_scope_db_error_total{policy}）。
+# db_lock 超时期间该状态此前约 167 条/小时只能 grep 日志，派发批量 fail-closed 无指标可循。
+from src.kernel.scene_skill_scope_metrics import install as _install_scene_skill_scope_metrics
 
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)
@@ -266,6 +269,8 @@ _install_claim_disk_metrics(registry)
 
 # Issue #6090：codearts data-dir-overridden 计数器（未安装前 record 是 no-op）。
 _install_codearts_metrics(registry)
+# Issue #6795：scene_skill_scope db_error 计数（deny/allow 生效策略），未安装前 no-op。
+_install_scene_skill_scope_metrics(registry)
 
 HTTP_IN_FLIGHT = Gauge(
     "grape_http_in_flight_requests",
