@@ -285,6 +285,15 @@ _FOLD_ACTIVE_STATUSES = (_PENDING, _CLOSING, _NOTIFIED, _CLOSED)
 _FOLD_MUTABLE_STATUSES = ("active", "processing")
 _FOLD_BLOCKED_STAGES = ("done", "pending_review", "cancelled", "awaiting_input")
 # Issue 侧本地反查的上限：折叠单是 PR 侧显式声明的有限集合，不随 issue 表全量增长。
+#
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批新增（Issue #2075 折叠终结），非既有配置迁移
+#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
+#   3. 影响面：本地反查折叠候选的扫描上限；过小漏掉靠后的 folded-into 候选，
+#      过大把 merge 事件放大成对 issue 表的深扫
+#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
+#   5. 定案证据：<undecided: 需要每仓折叠候选基数与反查耗时实测来收敛上限
+#      （过小→候选漏检，过大→merge 事件扫描放大）>
 _FOLD_LOCAL_SCAN_LIMIT = 200
 
 _FOLDED_INTO_RE = re.compile(r"folded-into[ \t]*:[ \t]*#?(\d+)", re.IGNORECASE)
@@ -478,8 +487,9 @@ def _local_folded_candidates(repo_key: str, carrier_pr: str,
     """本地反查声明了 ``folded-into:<carrier_pr>`` 的 Issue 号（不读 VCS）。
 
     Issue 侧标记可能写在描述或评论里；本地只掌握描述（``task_description``），
-    因此本地扫描只覆盖描述形态，PR 侧 ``folded-in:`` 仍是主来源。查询限定
-    ``active/processing`` 且带 folded 字样，行数有界，不做全表逐条 VCS 拉取。
+    因此本地扫描只覆盖描述形态，PR 侧 ``folded-in:`` 仍是主来源。查询按
+    ``repo_key`` + ``active/processing`` 取有界行后再在内存解析 ``folded-into``，
+    不使用前导通配 LIKE（其谓词无法走索引），也不做逐条 VCS 拉取。
     """
     found: set = set()
     carrier = _strip_num(carrier_pr)
@@ -490,7 +500,7 @@ def _local_folded_candidates(repo_key: str, carrier_pr: str,
             rows = db.cursor().execute(
                 "SELECT issue_number, task_description FROM issue "
                 "WHERE repo_key=? AND status IN ('active','processing') "
-                "AND task_description LIKE '%folded-into%' LIMIT ?",
+                "LIMIT ?",
                 (repo_key, _FOLD_LOCAL_SCAN_LIMIT)).fetchall() or []
     except Exception as e:  # noqa: BLE001
         log.warning(f"fold-terminal: local candidate scan failed {repo_key}: {e}")
@@ -556,11 +566,12 @@ def resolve_folded_issues(repo_key: str, carrier_pr: str, pr_text: str = "",
 
 
 def _mark_fold(repo_key: str, carrier_pr: str, issue_number, status: str,
-               source: str = "") -> None:
+               source: str = "") -> bool:
+    """推进终结行状态；返回是否已落库（调用方按需在成功后补审计）。"""
     carrier = _strip_num(carrier_pr)
     num = native_issue_number(issue_number)
     if not repo_key or not carrier or not str(num or "").strip():
-        return
+        return False
     try:
         with db_lock:
             c = db.cursor()
@@ -569,9 +580,33 @@ def _mark_fold(repo_key: str, carrier_pr: str, issue_number, status: str,
                 "WHERE repo_key=? AND carrier_pr=? AND issue_number=?",
                 (status, source, _now(), repo_key, int(carrier), str(num)))
             db.commit()
+        return True
     except Exception as e:  # noqa: BLE001
         log.warning(f"fold-terminal: mark {status} failed {repo_key}/#{num} "
                     f"PR#{carrier}: {e}")
+        return False
+
+
+def _audit_fold(event_type: str, repo_key: str, issue_number, carrier_pr: str,
+                source: str, *, status_from: str, status_to: str) -> None:
+    """把折叠终结的状态迁移写入审计链。
+
+    自动关闭与人工关闭在事后必须可区分，且要能定位是哪一轮 merge 重放触发；
+    ``log`` 文本会随日志轮转丢失，因此状态迁移与终态各落一条审计。
+    """
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit(event_type, detail={
+            "repo_key": repo_key or "",
+            "issue_number": native_issue_number(issue_number),
+            "carrier_pr": _strip_num(carrier_pr),
+            "source": source or "",
+            "status_from": status_from or "",
+            "status_to": status_to or "",
+        })
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断已落地的终结
+        log.warning(f"fold-terminal: audit {event_type} failed "
+                    f"{repo_key}/#{issue_number} PR#{carrier_pr}: {e}")
 
 
 def _claim_fold(repo_key: str, carrier_pr: str, issue_number, source: str) -> bool:
@@ -718,6 +753,9 @@ def finalize_folded_issue(repo_key: str, issue_number, carrier_pr: str,
                             f"PR#{carrier}, marker left retryable")
                 out["status"] = "noop:state_update_failed"
                 return out
+            _audit_fold("issue_folded_terminal_state", repo_key, num, carrier,
+                        source, status_from=row.get("status") or "",
+                        status_to="completed")
         if not _fold_terminal_comment(client, num, carrier):
             _mark_fold(repo_key, carrier, num, _FAILED, source)
             out["status"] = "partial:comment_failed"
@@ -727,7 +765,9 @@ def finalize_folded_issue(repo_key: str, issue_number, carrier_pr: str,
         # 保持 notified：本地与评论已完成，后续事件只重试关闭，不重复评论。
         out["status"] = "partial:close_failed"
         return out
-    _mark_fold(repo_key, carrier, num, _CLOSED, source)
+    if _mark_fold(repo_key, carrier, num, _CLOSED, source):
+        _audit_fold("issue_folded_terminal_closed", repo_key, num, carrier,
+                    source, status_from=_NOTIFIED, status_to=_CLOSED)
     log.info(f"fold-terminal: finalized {repo_key}/#{num} by PR #{carrier} "
              f"(source={source})")
     try:
