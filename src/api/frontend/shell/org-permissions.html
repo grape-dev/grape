@@ -94,8 +94,9 @@
     <div id="errBox" class="err hide"></div>
     <div id="pane-org">
 <section id="tab-roles">
-      <h1>角色与权限</h1>
-      <div class="page-sub">系统角色只读；自定义角色只能从已有权限点中勾选。</div>
+      <div class="cd">
+        <div class="cd-h"><h2>角色与权限</h2></div>
+        <div class="tx t2">系统角色只读；自定义角色只能从已有权限点中勾选。</div>
 
       <div class="card cd">
         <h2>新建 / 更新自定义角色</h2>
@@ -130,10 +131,12 @@
           <button id="closeRoleDetailBtn">关闭</button>
         </div>
       </div>
+        </div>
     </section>
 <section id="tab-members">
-      <h1>成员管理</h1>
-      <div class="page-sub" id="orgDesc">—</div>
+      <div class="cd">
+        <div class="cd-h"><h2>成员管理</h2></div>
+        <div class="tx t2" id="orgDesc">—</div>
 
       <div class="card cd">
         <div class="toolbar">
@@ -178,12 +181,14 @@
         </div>
         <div id="verifyResult" class="result hide"></div>
       </div>
+        </div>
     </section>
     </div>
     <div id="pane-personal" class="hide">
 <section id="tab-apikey">
-      <h1>API Key</h1>
-      <div class="page-sub">API Key 在 auth 中是 service 主体（<code>key:&lt;token_id&gt;</code>），不吃默认档，必须显式授权。</div>
+      <div class="cd">
+        <div class="cd-h"><h2>API Key</h2></div>
+        <div class="tx t2">API Key 在 auth 中是 service 主体（<code>key:&lt;token_id&gt;</code>），不吃默认档，必须显式授权。</div>
 
       <div class="card cd">
         <h2>API Key 列表</h2>
@@ -227,6 +232,7 @@
         </div>
         <div id="keyResult" class="result hide"></div>
       </div>
+        </div>
     </section>
     </div>
   </div>
