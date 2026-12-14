@@ -1,5 +1,5 @@
 """Bot 配置：全局常量、事件路由、多账户配置"""
-import os, json, logging, logging.handlers, urllib.request, socket, sys
+import os, json, logging, urllib.request, socket, sys
 import ssl
 
 # 能力端口：kernel 不 import src.domains；域实现在装配层 src/api/contracts_wiring.py 绑定。
@@ -179,10 +179,12 @@ if _log_dir_error:
     _log_init_stage = f"日志目录不可写({LOG_DIR})"
 else:
     try:
-        _file_handler = logging.handlers.TimedRotatingFileHandler(
-            os.path.join(LOG_DIR, "devops-bot.log"),
-            when="midnight", interval=1, backupCount=30, encoding="utf-8",
-        )
+        # Issue #6708：单日日志可无界增长（worker 曾出现 1.5GB 单文件把根盘推满），
+        # 改为按大小的 RotatingFileHandler：超 maxBytes 滚动、保留 backupCount 份，
+        # 旧备份按轮转自动清理。阈值/份数经 WORKER_LOG_MAX_BYTES/BACKUP_COUNT 可调。
+        from src.kernel.worker_log_rotation import build_rotating_handler
+        _file_handler = build_rotating_handler(
+            os.path.join(LOG_DIR, "devops-bot.log"))
         _file_handler.setLevel(_LOG_LEVEL)
         _file_handler.setFormatter(_JsonFormatter())
         _file_handler.addFilter(_RequestIdFilter())

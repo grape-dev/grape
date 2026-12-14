@@ -51,13 +51,13 @@ def test_import_survives_readonly_log_dir():
 
 
 def test_import_survives_file_handler_construction_failure():
-    """TimedRotatingFileHandler 构造抛 OSError：同样降级，不阻断导入。"""
+    """RotatingFileHandler 构造抛 OSError：同样降级，不阻断导入。"""
     r = _run_py(
         "import logging, logging.handlers\n"
         "class _Boom(logging.Handler):\n"
         "    def __init__(self, *a, **k):\n"
         "        raise OSError(30, 'Read-only file system')\n"
-        "logging.handlers.TimedRotatingFileHandler = _Boom\n"
+        "logging.handlers.RotatingFileHandler = _Boom\n"
         "import src.kernel.config as config\n"
         "print('DEGRADED=%s' % config.LOG_FILE_DEGRADED)\n"
         "config.log.warning('probe-warning')\n"
