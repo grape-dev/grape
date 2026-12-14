@@ -875,6 +875,51 @@ WATCHDOG_PERIOD_ENV = "DB_LOCK_WATCHDOG_S"
 WATCHDOG_DEDUP_ENV = "DB_LOCK_WATCHDOG_DEDUP_S"
 _WATCHDOG_STACK_FRAMES = 15
 
+# ===== 采样 sink（Issue #6809）=====
+# 看门狗命中本身已是「持锁超过 DB_LOCK_WATCHDOG_HOLD_S 的结构性事实」，但过去只进
+# 日志（Loki 事后检索）。采样 sink 把每次命中以结构化 dict 交给注册方（insight 侧
+# 聚成 10min 窗口桶），单测注入内存 sink。emit 全程 try/except：sink 写库失败丢弃
+# 该条采样，绝不把看门狗线程拖死或把异常带回持锁路径。
+
+#: 采样回调列表；元素为 callable(dict)。
+_SAMPLE_SINKS: list = []
+
+
+def register_sample_sink(fn) -> None:
+    """注册采样回调（幂等：同一函数只注册一次）。"""
+    if fn not in _SAMPLE_SINKS:
+        _SAMPLE_SINKS.append(fn)
+
+
+def clear_sample_sinks() -> None:
+    """清空采样回调（测试用）。"""
+    _SAMPLE_SINKS.clear()
+
+
+def _sample_service() -> str:
+    """采样归属的进程标签（``GRAPE_PROCESS_ROLE``，缺省 mgmt）。"""
+    return (os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower() or "mgmt"
+
+
+def _emit_hold_sample(owner: str, rid: str, held: float, depth: int) -> None:
+    if not _SAMPLE_SINKS:
+        return
+    from datetime import datetime, timezone
+    sample = {
+        "owner": str(owner or "-"),
+        "rid": str(rid or "-"),
+        "held_s": round(float(held), 3),
+        "depth": int(depth or 1),
+        "service": _sample_service(),
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+    for fn in list(_SAMPLE_SINKS):
+        try:
+            fn(sample)
+        except Exception as _se:  # pragma: no cover - sink 失败绝不影响看门狗
+            _dbg.debug("db_lock hold sample sink failed: %s", _se)
+
+
 _WATCHDOG_THREAD: threading.Thread | None = None
 _WATCHDOG_STOP = threading.Event()
 _WATCHDOG_START_LOCK = threading.Lock()
@@ -967,6 +1012,7 @@ def watchdog_scan(now: float | None = None) -> list[dict]:
         hit = {"owner": owner, "rid": st.get("rid") or "-", "held_s": round(held, 3),
                "depth": st.get("depth", 1), "tid": st.get("tid"), "stack": stack}
         hits.append(hit)
+        _emit_hold_sample(owner, st.get("rid") or "-", held, st.get("depth", 1))
         if _WATCHDOG_HITS_METRIC is not None:
             try:
                 _WATCHDOG_HITS_METRIC.labels(owner=owner).inc()

@@ -22,6 +22,8 @@ from src.domains.insight.schema_ddl import (
     _OBS_LOG_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
+    _OBS_INCIDENT_WINDOWS_DDL,
+    _OBS_INCIDENT_ISSUES_DDL,
 )
 
 # 埋点域（insight）：DDL 常量放在 track 子模块，归属本域
@@ -757,6 +759,13 @@ _NEW_TABLES.extend([
 # 埋点收数表（grape-track）：8 张（7 张业务表 + 1 张域内审计表），全部归属 insight 域
 # 表名/主键口径见 src/domains/insight/track/ddl.py（A6 grape_t_ 前缀 + A12 UUID 主键）
 _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
+
+# 事故观测两张表（Issue #6809）：窗口桶聚合 + 事故台账，归 insight 域；
+# 存量库由注册式迁移 202612150001 补建（同批 DDL 常量）。
+_NEW_TABLES.extend([
+    ("grape_t_obs_incident_windows", _OBS_INCIDENT_WINDOWS_DDL),
+    ("grape_t_obs_incident_issues", _OBS_INCIDENT_ISSUES_DDL),
+])
 
 # 需要 org_id 列的核心表
 _ORG_ID_TABLES = [
@@ -15345,4 +15354,23 @@ register_migration(
     domains=("runtime",),
     fn=_fn_pr_note_dispatch_dedupe,
     post_check=_post_pr_note_dispatch_dedupe,
+)
+
+# ===== [Issue #6809] 事故观测两张表（窗口桶聚合 + 事故台账）=====
+# db_lock 长持有采样与网关 5xx 计数只落 10min 窗口桶聚合值；台账以
+# 「窗口桶 + 首个命中上游」去重，同一事故二次命中只累计不新建。
+# 表归 insight（写路径 metric_rollup.py / alerts.py 同域读写），新装库由
+# _NEW_TABLES 登记同一批 DDL 常量；存量库靠本条 safe 迁移补建。
+# 取号 202612170003：202612150001/0002 与 202612170001/0002 均已被占用，顺延取空闲号。
+from src.domains.insight.migrations.incident_windows import (  # noqa: E402
+    ensure_incident_tables as _fn_ensure_incident_tables,
+    verify_incident_tables as _postcheck_incident_tables,
+)
+register_migration(
+    version="202612170003",
+    name="issue6809-incident-obs-tables",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_ensure_incident_tables,
+    post_check=_postcheck_incident_tables,
 )

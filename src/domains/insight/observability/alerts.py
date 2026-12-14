@@ -43,6 +43,13 @@ _TIMEOUT_FAIL_SIGNATURE = _rt_timeout.timeout_fail_signature()
 #: 阈值默认 2 次（同窗口同仓库），可由 `obs_alert_rules.threshold` 调整。
 SANDBOX_SETUP_WINDOW_SEC = 300
 
+#: Issue #6809：db_lock 长持有 × 网关 5xx 联合事故规则名（kind='joint'，专用段求值）
+JOINT_RULE_NAME = "db_lock_5xx_joint"
+#: 事故台账表（去重键唯一）：同窗口同上游的事故只建一条，二次命中累计 replay_count
+JOINT_LEDGER_TABLE = "grape_t_obs_incident_issues"
+#: 兜底扫描的节拍（小时桶键 → 上次扫描时刻，跨轮持久于进程内）
+_joint_fallback_last_hour: str = ""
+
 SEED_RULES: List[Dict[str, Any]] = [
     {
         "name": "task_stuck", "kind": "metric", "level": "user", "metric": "task_stuck",
@@ -280,6 +287,17 @@ SEED_RULES: List[Dict[str, Any]] = [
         "comparator": "gt", "threshold": 1, "window_sec": 600, "for_sec": 300,
         "severity": "important", "seed_source": "GrapeGsbWriteAmbiguousBrownout",
         "description": "写歧义发生在 ≥2 个 GSB 实例（跨实例 brownout，非单实例劣化）",
+    },
+    # Issue #6809：db_lock 长持有 × 网关 5xx 联合事故告警。kind='joint' 不走通用
+    # 指标求值（AND 条件跨两个指标源），由 evaluate_joint_incident 专用段求值；
+    # 去重键 = 10min 窗口桶 + 首个命中上游，同桶二次命中只累计不新建。
+    {
+        "name": JOINT_RULE_NAME, "kind": "joint", "level": "platform",
+        "metric": "db_lock_5xx_joint",
+        "comparator": "gt", "threshold": 0, "window_sec": 600, "for_sec": 0,
+        "severity": "critical", "seed_source": "GrapeDbLock5xxJoint",
+        "description": "10 分钟窗口内网关 5xx 超 1,000 条且 db_lock 长持有（≥120s）采样 ≥3 次"
+                       "（联合事故：全局锁长持有把多上游一起拖成 5xx，需按事故建档处理）",
     },
 ]
 
@@ -1210,6 +1228,245 @@ def _resolve_open(c, rule_id: int, dim_key: str, now: datetime,
     return True
 
 
+# ---------------------------------------------------------------- 联合事故段（Issue #6809）
+
+def _joint_rule_row() -> Optional[Dict[str, Any]]:
+    """联合规则的启用行（未 seed / 被停用 → None，本段整体跳过）。"""
+    try:
+        for r in list_rules():
+            if r.get("name") == JOINT_RULE_NAME and int(r.get("enabled") or 0) == 1:
+                return r
+    except Exception as e:
+        log.warning(f"obs joint rule load failed: {e}")
+    return None
+
+
+#: 采样 sink 是否已装（看门狗 → metric_rollup 进程内累加器）
+_joint_sink_installed: bool = False
+
+
+def _flush_joint_windows() -> int:
+    """告警轮驱动：观测本桶 5xx 计数 + 落库已闭合窗口桶（IO 只发生在这里，
+    绝不在看门狗/持锁线程上）。首轮顺带把默认采样 sink 接到看门狗。"""
+    global _joint_sink_installed
+    from src.domains.insight.observability import metric_rollup as _mr
+    if not _joint_sink_installed:
+        try:
+            from src.kernel import db_lock_metrics as _dlm
+            _dlm.register_sample_sink(_mr.record_lock_hold_sample)
+            _joint_sink_installed = True
+        except Exception as e:
+            log.warning(f"obs joint sample sink install failed: {e}")
+    try:
+        total = _mr.http_5xx_totals_now()
+        if total is not None:
+            _mr.observe_http_5xx_total(total)
+        return _mr.flush_closed_windows()
+    except Exception as e:
+        log.warning(f"obs joint windows flush failed: {e}")
+        return 0
+
+
+def _joint_firing_events(c, rule_id: int) -> List[Dict[str, Any]]:
+    c.execute("SELECT id, dim_key, value FROM obs_alert_events WHERE rule_id=? AND status='firing'",
+              (int(rule_id),))
+    return [{"id": int(r[0]), "dim_key": str(r[1] or ""), "value": r[2]} for r in c.fetchall()]
+
+
+def _joint_ledger_row(c, dedup_key: str) -> Optional[Dict[str, Any]]:
+    c.execute(f"SELECT id, replay_count, event_id FROM {JOINT_LEDGER_TABLE} WHERE dedup_key=?",
+              (str(dedup_key),))
+    row = c.fetchone()
+    if not row:
+        return None
+    return {"id": row[0], "replay_count": int(row[1] or 0), "event_id": int(row[2] or 0)}
+
+
+def _joint_dim_key(bucket_start: str, first_upstream: str) -> str:
+    return f"joint:{_policy.joint_dedup_key(bucket_start, first_upstream)}"
+
+
+def _joint_bucket_stats(bucket_dt) -> Dict[str, Any]:
+    """一个已闭合 10min 桶的联合判定输入：{http_5xx, lock_over, first_upstream, lock_p99}。
+
+    查询窗口取 [bucket, bucket]（闭区间等值匹配）：桶起点都是 10min 对齐串，
+    按区间查会把相邻桶的行一起卷进来。
+    """
+    from src.domains.insight.observability import metric_rollup as _mr
+    http_rows = _mr.http_5xx_windows(bucket_dt, bucket_dt)
+    lock_rows = _mr.lock_hold_windows(bucket_dt, bucket_dt)
+    http_5xx = sum(int(r.get("cnt") or 0) for r in http_rows)
+    lock_over = sum(int(r.get("holds_over_threshold") or 0) for r in lock_rows)
+    lock_p99 = max((float(r.get("lock_hold_p99") or 0) for r in lock_rows), default=0.0)
+    first_upstream = ""
+    for r in sorted(http_rows, key=lambda x: (-int(x.get("cnt") or 0), x.get("service") or "")):
+        first_upstream = str(r.get("service") or "")
+        break
+    return {"http_5xx": http_5xx, "lock_over": lock_over, "lock_p99": round(lock_p99, 3),
+            "first_upstream": first_upstream}
+
+
+def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """联合事故求值：读最近一个已闭合 10min 窗口桶，AND 判定后按去重键落台账。
+
+    返回 (stats, new_events)。同桶二次命中：台账 replay_count+1、事件只刷新
+    value/last_seen，不新建事件、不新建台账行。窗口桶推进后，旧桶的 firing 事件
+    本轮收口（桶是事实快照，不存在「恢复」语义）。
+    """
+    now = now or _now()
+    stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
+                             "alert_new": 0, "ledger_new": 0, "replay": 0}
+    new_events: List[Dict[str, Any]] = []
+    rule = _joint_rule_row()
+    if not rule:
+        return stats, new_events
+    from src.domains.insight.observability import metric_rollup as _mr
+    from src.kernel.owner_db import db_pair
+    try:
+        db, db_lock = db_pair("insight")
+    except Exception as e:
+        log.warning(f"obs joint evaluate unavailable: {e}")
+        return stats, new_events
+    bucket_dt = _mr.floor_ten_min(now) - timedelta(seconds=_mr.WINDOW_TEN_MIN_SEC)
+    bucket_iso = _mr._iso(bucket_dt)
+    stats["bucket"] = bucket_iso
+    inputs = _joint_bucket_stats(bucket_dt)
+    stats["http_5xx"] = inputs["http_5xx"]
+    stats["lock_over"] = inputs["lock_over"]
+    hit = _policy.joint_incident_hit(inputs["http_5xx"], inputs["lock_over"])
+    stats["hit"] = hit
+    cur_dim = _joint_dim_key(bucket_iso, inputs["first_upstream"]) if hit else ""
+    now_iso = _iso(now)
+    try:
+        with db_lock:
+            c = db.cursor()
+            for ev in _joint_firing_events(c, int(rule["id"])):
+                if hit and ev["dim_key"] == cur_dim:
+                    c.execute("UPDATE obs_alert_events SET value=?, last_seen_at=?, updated_at=?"
+                              " WHERE id=?", (float(inputs["http_5xx"]), now_iso, now_iso, ev["id"]))
+                    continue
+                c.execute("UPDATE obs_alert_events SET status='resolved', resolved_at=?,"
+                          " last_seen_at=?, updated_at=? WHERE id=?",
+                          (now_iso, now_iso, now_iso, ev["id"]))
+            if not hit:
+                db.commit()
+                return stats, new_events
+            dedup = _policy.joint_dedup_key(bucket_iso, inputs["first_upstream"])
+            import uuid as _uuid
+            ledger = _joint_ledger_row(c, dedup)
+            if ledger:
+                c.execute(f"UPDATE {JOINT_LEDGER_TABLE} SET replay_count=replay_count+1,"
+                          " updated_at=? WHERE id=?", (now_iso, ledger["id"]))
+                stats["replay"] += 1
+                db.commit()
+                return stats, new_events
+            c.execute(
+                "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity, status,"
+                " source, metric, value, threshold, dim_key, repo_key, first_fired_at,"
+                " last_seen_at) VALUES (?,?,?,?,'firing',?,?,?,?,?,?,?,?)",
+                (int(rule["id"]), JOINT_RULE_NAME, rule.get("level") or "platform",
+                 rule.get("severity") or "critical", "monitor", "db_lock_5xx_joint",
+                 float(inputs["http_5xx"]), float(_policy.JOINT_HTTP_5XX_THRESHOLD),
+                 cur_dim, "", now_iso, now_iso))
+            ev_id = c.lastrowid
+            c.execute(
+                f"INSERT INTO {JOINT_LEDGER_TABLE} (id, dedup_key, bucket_start, first_upstream,"
+                " http_5xx, lock_over, lock_p99, event_id, linked_issue, replay_count, source,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'',0,'joint',?,?)",
+                (_uuid.uuid4().hex, dedup, bucket_iso, inputs["first_upstream"],
+                 int(inputs["http_5xx"]), int(inputs["lock_over"]), float(inputs["lock_p99"]),
+                 int(ev_id or 0), now_iso, now_iso))
+            db.commit()
+            stats["alert_new"] += 1
+            stats["ledger_new"] += 1
+            if ev_id:
+                new_events.append({
+                    "id": ev_id, "rule_name": JOINT_RULE_NAME, "level": rule.get("level") or "platform",
+                    "severity": rule.get("severity") or "critical", "metric": "db_lock_5xx_joint",
+                    "value": float(inputs["http_5xx"]), "threshold": float(_policy.JOINT_HTTP_5XX_THRESHOLD),
+                    "dim_key": cur_dim, "repo_key": "", "metric_name": "db_lock_5xx_joint",
+                    "detail": (f"10min 5xx={inputs['http_5xx']}（首个上游 {inputs['first_upstream']}），"
+                               f"锁长持有(≥120s) {inputs['lock_over']} 次、p99={inputs['lock_p99']}s；"
+                               f"事故台账 {dedup}（同窗口二次命中只累计不新建）"),
+                    "first_fired_at": now_iso, "silenced_until": "",
+                })
+    except Exception as e:
+        log.warning(f"obs joint evaluate failed: {e}")
+    return stats, new_events
+
+
+def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """6h 兜底回扫：把「峰值 > 1k/10min 且台账无事故记录」的窗口补建档。
+
+    只在本小时无新告警族时被调用方执行；同事故（同去重键）台账已存在则跳过。
+    """
+    now = now or _now()
+    out: Dict[str, Any] = {"window_start": "", "peak_bucket": "",
+                            "lock_over_total": 0, "hits": 0, "created": 0, "skipped": 0}
+    from src.domains.insight.observability import metric_rollup as _mr
+    from src.kernel.owner_db import db_pair
+    out["window_start"] = _mr._iso(now - timedelta(seconds=_mr.FALLBACK_LOOKBACK_SEC))
+    rule = _joint_rule_row()
+    try:
+        db, db_lock = db_pair("insight")
+    except Exception as e:
+        log.warning(f"obs joint fallback unavailable: {e}")
+        return out
+    try:
+        with db_lock:
+            c = db.cursor()
+            http_rows = _mr.http_5xx_windows(now - timedelta(seconds=_mr.FALLBACK_LOOKBACK_SEC), now)
+            peaks = [r for r in http_rows if int(r.get("cnt") or 0) > _policy.JOINT_HTTP_5XX_THRESHOLD]
+            out["hits"] = len(peaks)
+            if peaks:
+                best = max(peaks, key=lambda r: int(r.get("cnt") or 0))
+                out["peak_bucket"] = best.get("bucket") or ""
+            now_iso = _iso(now)
+            import uuid as _uuid
+            for r in peaks:
+                bucket = str(r.get("bucket") or "")
+                service = str(r.get("service") or "")
+                dedup = _policy.joint_dedup_key(bucket, service)
+                if _joint_ledger_row(c, dedup):
+                    out["skipped"] += 1
+                    continue
+                dt = _dt(bucket)
+                lock_rows = _mr.lock_hold_windows(dt, dt) if dt else []
+                lock_over = sum(int(x.get("holds_over_threshold") or 0) for x in lock_rows)
+                out["lock_over_total"] += lock_over
+                dim = _joint_dim_key(bucket, service)
+                c.execute("SELECT id FROM obs_alert_events WHERE rule_id=? AND dim_key=?"
+                          " AND status='firing' ORDER BY id DESC LIMIT 1",
+                          (int(rule["id"]) if rule else 0, dim))
+                row = c.fetchone()
+                ev_id = 0
+                if not row and rule:
+                    c.execute(
+                        "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity,"
+                        " status, source, metric, value, threshold, dim_key, repo_key,"
+                        " first_fired_at, last_seen_at) VALUES (?,?,?,?,'firing','monitor',"
+                        "?,?,?,?,?,?,?)",
+                        (int(rule["id"]), JOINT_RULE_NAME, rule.get("level") or "platform",
+                         rule.get("severity") or "critical", "db_lock_5xx_joint",
+                         float(r.get("cnt") or 0), float(_policy.JOINT_HTTP_5XX_THRESHOLD),
+                         dim, "", now_iso, now_iso))
+                    ev_id = int(c.lastrowid or 0)
+                else:
+                    ev_id = int(row[0]) if row else 0
+                c.execute(
+                    f"INSERT OR IGNORE INTO {JOINT_LEDGER_TABLE} (id, dedup_key, bucket_start,"
+                    " first_upstream, http_5xx, lock_over, lock_p99, event_id, linked_issue,"
+                    " replay_count, source, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,'',0,'fallback',?,?)",
+                    (_uuid.uuid4().hex, dedup, bucket, service, int(r.get("cnt") or 0),
+                     int(lock_over), 0.0, int(ev_id or 0), now_iso, now_iso))
+                out["created"] += 1
+            db.commit()
+    except Exception as e:
+        log.warning(f"obs joint fallback failed: {e}")
+    return out
+
+
 def evaluate_rules() -> Dict[str, Any]:
     """求值一轮：返回 {fired, resolved, evaluated, skipped}。由进程内定时器每 30s 调用。"""
     from src.kernel.owner_db import db_pair
@@ -1242,8 +1499,8 @@ def evaluate_rules() -> Dict[str, Any]:
     with db_lock:
         c = db.cursor()
         for r in rules:
-            if (r.get("kind") or "metric") == "gap":
-                continue                     # 数据缺失规则由 gap.probe_all() 探测
+            if (r.get("kind") or "metric") not in ("metric",):
+                continue                     # gap → gap.probe_all()；joint → 专用段求值
             name = r["name"]
             rule_id = int(r["id"])
             metric = r["metric"]
@@ -1432,13 +1689,39 @@ def evaluate_rules() -> Dict[str, Any]:
     except Exception as e:
         log.warning(f"obs gap probe failed: {e}")
 
+    # Issue #6809：联合事故段（窗口桶 flush + AND 判定 + 台账去重）与 6h 兜底回扫。
+    # 兜底只在「本小时无新族」（本轮零新事件）时执行，且每小时至多一次。
+    joint_stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
+                                    "alert_new": 0, "ledger_new": 0, "replay": 0}
+    fallback_stats: Dict[str, Any] = {}
+    try:
+        _flush_joint_windows()
+        joint_stats, joint_new = evaluate_joint_incident(now)
+        new_events.extend(joint_new)
+        _hour_key = now.strftime("%Y%m%d%H")
+        if (not joint_new and fired == 0 and not gap_stats.get("gap_fired")
+                and _joint_fallback_last_hour != _hour_key):
+            _joint_fallback_last_hour = _hour_key
+            fallback_stats = fallback_scan_6h(now)
+    except Exception as e:
+        log.warning(f"obs joint incident stage failed: {e}")
+    if joint_stats:
+        log.info("obs joint incident: bucket={bucket} http_5xx={http_5xx} lock_over={lock_over} "
+                 "hit={hit} alert_new={alert_new} ledger_new={ledger_new} replay={replay}"
+                 .format(**joint_stats))
+    if fallback_stats:
+        log.info("obs joint fallback6h: window={window_start} peak_bucket={peak_bucket} "
+                 "lock_over={lock_over_total} hits={hits} created={created} skipped={skipped}"
+                 .format(**fallback_stats))
+
     return {"fired": fired + gap_stats.get("gap_fired", 0),
             "resolved": resolved + gap_stats.get("gap_resolved", 0),
             "evaluated": evaluated + gap_stats.get("gap_evaluated", 0),
             "skipped": skipped, "new_events": new_events,
             "metric_fired": fired, "metric_resolved": resolved,
             "gap_fired": gap_stats.get("gap_fired", 0),
-            "gap_resolved": gap_stats.get("gap_resolved", 0)}
+            "gap_resolved": gap_stats.get("gap_resolved", 0),
+            "joint": joint_stats, "fallback_6h": fallback_stats}
 
 
 # ---------------------------------------------------------------- 通知

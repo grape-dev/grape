@@ -418,6 +418,41 @@ def obs_runtime_history(
     return data
 
 @router.get(
+    "/lock-hold",
+    operation_id="obs_lock_hold",
+    summary="db lock hold windows (10min buckets, p95/p99/over-threshold)",
+    description=(
+        "Lock-hold window buckets aggregated from db_lock watchdog samples (Issue #6809): "
+        "per 10-minute bucket and owner/service, sample count, hold p95/p99 (seconds) and "
+        "holds_over_threshold (samples held >= 120s). Filters: owner, service, hours. "
+        "Series is regression-consistent with the watchdog log samples of the same owner."
+    ),
+)
+def obs_lock_hold(
+    owner: str = "",
+    service: str = "",
+    hours: int = 6,
+    user: dict = Depends(require_org_member),
+):
+    from datetime import datetime, timedelta, timezone
+    from src.domains.insight.observability import metric_rollup
+    from src.domains.insight.observability.alert_policy import (
+        JOINT_LOCK_OVER_S,
+    )
+    try:
+        span = max(1, min(int(hours or 6), 24 * 40))
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=span)
+        rows = metric_rollup.lock_hold_windows(start, end, owner=owner, service=service)
+        return {"window_hours": span, "owner": owner, "service": service,
+                "threshold_hold_s": JOINT_LOCK_OVER_S,
+                "rows": rows, "total": len(rows)}
+    except Exception as e:
+        log.warning(f"obs/lock-hold failed user={user.get('id')}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "lock-hold failed"})
+
+
+@router.get(
     "/events",
     operation_id="obs_events",
     summary="Unified event view (multi-source)",
