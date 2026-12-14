@@ -1,9 +1,7 @@
 """迁移登记守卫：`src/**/migrations/*.py` 的 MIGRATION 必须被 `db_setup` 引用。
 
-复现背景（PR #3656 / QA F2）：`user_attribution_pending` 的迁移模块留在树里，但合并
-把 `db_setup.register_migration(...)` 登记丢了 —— 模块成死代码，新装库与升级库都不建表，
-写路径 try/except 吞成 WARNING，端到端用例直接 `no such table`。既有守卫只查「同号异名」，
-不查「登记缺失」，因此 8 passed 仍全绿。
+不变式：登记缺失的迁移模块是死代码 —— 新装库与升级库都不建表，写路径把失败吞成 WARNING，
+端到端表现为 `no such table`；既有「同号异名」检查拦不住这类缺失，因此单列此守卫。
 
 纪律：新增迁移模块必须同时登记；确属历史遗留（已废弃且不入库）的模块进 LEGACY_ALLOWLIST 并写明原因。
 """

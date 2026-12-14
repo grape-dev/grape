@@ -24,15 +24,9 @@ provider 列）全 miss 时只打一行 WARNING 就返回 None，调用方把 `i
 
 归属：本表归 mgmt（configs/table_ownership.json）。非 owner 域只经 mgmt public 原语访问。
 
-隐私口径（架构守卫 C1：明文登录名与明文认领人）
-- 本表是**内部定位索引**，不是用户资料存储：不对外暴露接口、不参与任何页面展示，
-  读写只发生在归属解析与回填两条内部路径。
-- `platform_login` 必须明文：它是认领/回填的主键前缀，加密后无法按登录名定位，
-  回填能力即失效。同一登录名在 `external_identities` / `grape_user_mapping` 等存量
-  表本就明文存放，本表没有引入新的敏感面，只是把「曾经 miss 过的键」留存下来。
-- `claimed_user_id` 是平台内部整数用户 id，不是登录凭据/口令/令牌，明文即可定位。
-- 保留期：行只增不删，清理窗口与触发条件见 `docs/issue-6125/privacy.md`（待运维按
-  生产积压规模定，写入 `<undecided>`，不在此拍数）。
+隐私口径：本表是内部定位索引（无对外接口、无页面展示），`platform_login` 是认领/回填的
+主键前缀故必须明文，`claimed_user_id` 是平台内部整数 id。豁免依据与保留期见
+`docs/issue-6125/privacy.md`。
 
 失败语义：DDL 失败一律抛出（执行器约定「抛错=不盖章，下次启动重试」）；post_check 断言表
 在位才盖章。幂等：CREATE TABLE IF NOT EXISTS，存量库重跑安全。

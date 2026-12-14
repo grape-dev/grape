@@ -8,7 +8,7 @@
 | 项 | 现状 | 依据 |
 |---|---|---|
 | `platform_login` 明文 | 认领/回填按 `(provider, platform_login)` 前缀扫描，加密后无法定位 | `src/domains/mgmt/user/attribution_pending.py` 的 `unclaimed_rows` / `_mark_backfilled` |
-| 同名字段在其他表 | `external_identities`、`grape_user_mapping` 等存量表亦明文存放同名登录名 | 存量基线，本表未新增敏感面 |
+| 同名字段在其他表 | `external_identities`、`unified_user_mapping`（`gitcode_user` / `github_login` 列）等存量表亦明文存放同名登录名 | 存量基线，本表未新增敏感面 |
 | `claimed_user_id` | 平台内部整数用户 id，非口令/令牌/凭据 | `issue.user_id` 同域语义 |
 | 暴露面 | 无对外接口、无页面展示；仅归属解析与回填两条内部路径读写 | `src/domains/mgmt/public/__init__.py` public 原语 |
 
