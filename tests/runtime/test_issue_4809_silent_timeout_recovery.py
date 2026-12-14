@@ -963,4 +963,126 @@ def test_orphan_metrics_install_and_record():
     m.record_task_state_desync("sandbox_terminal_task_running")
     m.record_sandbox_slot_leaked("kill_failed")
     # 段级失败计数：空白轮次与对账失效必须能分开告警（CS3-02）。
-    m.record_sweep_failure("sandbox_read")
+    m.record_sweep_failure("sandbox_read")# ── QA CS3-01 / CS4-15 整改的回归缺口：配置面故障归因与复合索引迁移 ──
+
+def test_default_kill_fn_config_errors_become_kill_reason(monkeypatch):
+    """kill_config 的配置面降级（config_errors）必须成为 kill 失败原因（QA CS3-01）。"""
+    from src.domains.mgmt import public as mg
+    from src.domains.runtime.agents.sandbox import backends
+    from src.domains.runtime.engine import sandbox_orphan_sweep as sw
+
+    ad = _FakeAdapter(result=False)
+    monkeypatch.setattr(mg, "sandbox_provider_kill_config", lambda pid: {
+        "platform": "cubesandbox", "endpoint": "https://cube.example",
+        "api_key": "", "provider_id": pid, "max_sandboxes": 4,
+        "extra_config": {}, "config_errors": ["api_key_decrypt_failed"]})
+    monkeypatch.setattr(backends, "get_adapter",
+                        lambda p: ad if p == "cubesandbox" else None)
+    rv = sw._default_kill_fn({"provider_id": "p1", "sandbox_id": "sbx1"})
+    assert rv == (False, "api_key_decrypt_failed")
+    assert ad.provider.killed == ["sbx1"], "配置降级不阻断 kill 尝试（可能仍可用）"
+
+    # 成功路径不消费原因
+    ad2 = _FakeAdapter(result=True)
+    monkeypatch.setattr(backends, "get_adapter",
+                        lambda p: ad2 if p == "cubesandbox" else None)
+    assert sw._default_kill_fn({"provider_id": "p1", "sandbox_id": "sbx2"}) == (True, "")
+
+
+def test_sweep_slot_leaked_label_carries_kill_reason(monkeypatch):
+    """slot_leaked 的 reason 标签承载 kill 失败归因（QA CS3-01）。"""
+    from src.kernel import sandbox_orphan_metrics as metrics
+
+    labels = []
+    monkeypatch.setattr(metrics, "record_sandbox_slot_leaked",
+                        lambda reason="": labels.append(reason))
+    sandbox_rows = [("row_k", "sbx_k", "t_k", "running",
+                     "2026-11-27T08:00:00+00:00", "p1", "")]
+    db = _mk(sandbox_rows, [("t_k", "running", 0)])
+    out, _ = _run_sweep(
+        db, kill_fn=lambda r: (False, "provider_config_error:extra_config_parse_failed"))
+    assert out["slot_leaked"] == 1
+    assert labels == ["provider_config_error:extra_config_parse_failed"]
+
+
+def test_kill_config_flags_and_logs_provider_faults(monkeypatch, caplog):
+    """kill_config 两处降级必须出声并带出 config_errors（QA CS3-01）。"""
+    import logging
+    import sqlite3 as _sqlite3
+
+    caplog.set_level(logging.WARNING, logger="devops-bot")
+    from src.domains.mgmt import public as mg
+
+    conn = _sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE grape_t_sandbox_provider_config (platform TEXT, "
+                  "endpoint TEXT, api_key_enc TEXT, extra_config TEXT, id TEXT, "
+                  "max_sandboxes INTEGER)")
+    conn.execute("INSERT INTO grape_t_sandbox_provider_config VALUES "
+                 "('cubesandbox', 'https://e', 'not!a!token', '{bad json', 'p1', 4)")
+
+    class _Cur:
+        def __init__(self, c):
+            self._c = c
+
+        def execute(self, sql, args=None):
+            sql = sql.replace("%s", "?")  # kill_config 用 pyformat 占位
+            self._rows = self._c.execute(sql, args or ()).fetchall()
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+    class _Registry:
+        def cursor(self, domain):
+            class _Ctx:
+                def __enter__(self):
+                    return _Cur(conn)
+
+                def __exit__(self, *a):
+                    return False
+            return _Ctx()
+
+    monkeypatch.setattr(mg, "db_registry", _Registry())
+    out = mg.sandbox_provider_kill_config("p1")
+    assert out["config_errors"] == ["api_key_decrypt_failed",
+                                    "extra_config_parse_failed"]
+    assert out["api_key"] == "" and out["extra_config"] == {}
+    warnings = " | ".join(r.getMessage() for r in caplog.records)
+    assert "decrypt api_key failed" in warnings
+    assert "parse extra_config failed" in warnings
+
+
+def test_state_refresh_index_migration_creates_and_verifies(monkeypatch):
+    """复合索引迁移 202612160003：建索引幂等 + post_check 在位校验（QA CS4-15）。"""
+    import sqlite3 as _sqlite3
+
+    from src.domains.runtime.migrations import cloud_sandboxes_state_refresh_index as mig
+
+    conn = _sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE grape_t_cloud_sandboxes (id TEXT, state TEXT, "
+                  "last_refresh_at TEXT)")
+
+    class _Lock:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *a):
+            return False
+
+    class _Db:
+        def cursor(self):
+            return conn.cursor()
+
+        def commit(self):
+            conn.commit()
+
+    monkeypatch.setattr("src.kernel.owner_db.db_pair", lambda domain: (_Db(), _Lock()))
+    monkeypatch.setattr("src.kernel.table_ownership.should_skip", lambda t: False)
+
+    mig.ensure_cloud_sandboxes_state_refresh_index()
+    mig.ensure_cloud_sandboxes_state_refresh_index()  # 幂等：二次执行不抛
+    idx = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' "
+        "AND name='idx_cloud_sandboxes_state_refresh'").fetchone()
+    assert idx, "复合索引 (state, last_refresh_at) 必须建出"
+    mig.verify_cloud_sandboxes_state_refresh_index()  # post_check 通过不抛
+
