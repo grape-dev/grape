@@ -39,7 +39,8 @@
 - **续租回写活性信号**（REQ-D03）：`CloudSandboxBase.refresh` 每次续租同上报
   `running`，主控 `/sandbox-status` 端点据此推进台账 `last_refresh_at`——该字段此前只在
   创建/状态迁移时写一次，双条件会退化成「执行消息静默」单条件。上报端点带
-  `state != 'killed'` 守卫，已被判死的行不会被续租线程复活。
+  `state != 'killed'` 守卫，已被判死的行不会被续租线程复活。上报同带
+  `agent_installed=1`：端点无条件覆盖该列，缺省值会每轮把建箱后的安装态抹成 0（CS3-08）。
 - kill 失败 → `sandbox_slot_leaked` + 行留 `kill_failed` 下轮重试（不静默放手）；
   `last_error` 追加走应用层读-改-写，SQL 不用 `||`（MySQL 下是逻辑 OR，会把原因写成
   0/1；QA B1）。孤儿窗口/扫描上限/告警窗口收敛为单一来源并 env 可覆盖（QA B2）。
@@ -52,8 +53,9 @@
 - **执行分段**（QA F3）：读+决策 → **锁外杀箱** → 写入，各段短事务。持锁时长只随
   「本轮条目数 ≤ 扫描上限」的 SQL 次数增长，不随远程杀箱耗时增长（#3726 事故形态）。
 - **杀箱前复核续租**（QA CS7-10）：决策与杀箱之间隔着别的箱的远程调用，期间 worker 续租的
-  箱子仍是活的。杀箱前重读待杀行的 `state` / `last_refresh_at`，与决策快照不一致即放弃本轮
-  杀箱与台账写（续租行计入 `renewed_skipped`）；复核本身读不到就整轮不动手，宁可漏收不误杀。
+  箱子仍是活的。**每个箱 kill 前单独回读** `state` / `last_refresh_at`，与决策快照不一致即
+  放弃该箱的杀箱与台账写（续租行计入 `renewed_skipped`）；逐箱复核而非批量预筛，避免结论
+  被前面箱的 kill 耗时拖旧；复核本身读不到就整轮不动手，宁可漏收不误杀。
 - **审计留痕**（QA C3）：`task_state_desync_converged` / `sandbox_orphan_reclaimed` /
   `sandbox_slot_leaked` 三个事件在提交后 best-effort 写 `mgmt.public.log_audit`，detail 含
   task_id、沙箱行 id/sandbox_id、reason、from/to 状态；事件名登记进 `EVENT_TYPES` 白名单

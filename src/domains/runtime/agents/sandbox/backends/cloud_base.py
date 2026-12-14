@@ -425,7 +425,9 @@ class CloudSandboxBase:
         # 创建/状态迁移时写一次——不在这里回写，双条件会退化成「执行消息静默」单条件，
         # 长静默的真实在跑任务被误回收（REQ-D03）。上报端点按 sandbox_id 更新且
         # ``state != 'killed'`` 才生效，已被判死的行不会被续租线程复活。
-        self._report_state(state="running")
+        # ``agent_installed=1`` 不可省：上报端点无条件覆盖该列，缺省经
+        # ``agent_installed or 0`` 会每轮把建箱后写下的 1 抹成 0（CS3-08）。
+        self._report_state(state="running", agent_installed=1)
 
     def kill(self) -> bool:
         result = self._do_kill()

@@ -213,13 +213,13 @@ class _SweepDb:
         self.rowcount = 1
         if s.startswith("select last_error from grape_t_cloud_sandboxes"):
             self._rows = [(self.last_error,)]
-        elif s.startswith("select id, state, last_refresh_at from grape_t_cloud_sandboxes"):
-            # 杀箱前复核：先给钩子机会改动台账（模拟决策之后 worker 续租），再返回当前值。
+        elif s.startswith("select state, last_refresh_at from grape_t_cloud_sandboxes"):
+            # 单箱杀箱前复核：先给钩子机会改动台账（模拟复核之前 worker 续租），再返回当前值。
             if self.on_recheck:
                 self.on_recheck(self)
-            ids = set(args or ())
-            self._rows = [(r["id"], r["state"], r["last_refresh_at"])
-                          for r in self.sandbox if r["id"] in ids]
+            rid = args[0] if args else None
+            self._rows = [(r["state"], r["last_refresh_at"])
+                          for r in self.sandbox if r["id"] == rid]
         elif s.startswith("select") and "from grape_t_cloud_sandboxes" in s:
             self._rows = self._scan(sql, args or ())
         elif "from task_messages" in s:
@@ -607,6 +607,33 @@ def test_sweep_skips_kill_when_box_was_renewed_after_decision():
     assert db.sandbox[0]["state"] == "running"
 
 
+def test_sweep_rechecks_each_box_right_before_killing():
+    """CS7-10 残余：逐箱复核，杀前面箱的耗时期间后面箱续租也要放弃。
+
+    批量复核在 kill 前一次性读完全部行时，第二箱的结论会在第一箱的远程 kill 期间过期，
+    刚续租的活箱仍被销毁；只有把回读放在每个箱的 kill 之前才覆盖这段间隔。
+    """
+    sandbox_rows = [
+        ("row_a", "sbx_a", "t_a", "running", "2026-11-27T06:00:00+00:00", "p1", ""),
+        ("row_b", "sbx_b", "t_b", "running", "2026-11-27T06:00:00+00:00", "p1", ""),
+    ]
+    killed = []
+    db = _mk(sandbox_rows, [("t_a", "failed", 0), ("t_b", "failed", 0)])
+
+    def _kill(row):
+        killed.append(row.get("sandbox_id"))
+        if row.get("id") == "row_a":
+            # 杀第一箱的远程耗时期间，第二箱的 worker 完成续租
+            db.sandbox[1]["last_refresh_at"] = "2026-11-27T09:58:00+00:00"
+        return True
+
+    out, log = _run_sweep(db, kill_fn=_kill)
+    assert killed == ["sbx_a"], "第二箱在复核时已续租，不得杀"
+    assert out["renewed_skipped"] == 1
+    assert out["orphan_sandbox"] == 1
+    assert db.sandbox[1]["state"] == "running"
+
+
 def test_sweep_segment_failure_differs_from_empty_round():
     """CS3-02：读段失败必须留下失败计数，不能与「本轮无孤儿」同形（全零）。"""
     from src.domains.runtime.engine import sandbox_orphan_sweep as sw
@@ -795,7 +822,11 @@ def test_default_kill_fn_missing_config_or_adapter_is_false(monkeypatch):
 # ── 续租回写台账（REQ-D03 活性信号写侧生产者） ──────────────────────────
 
 def test_sandbox_refresh_reports_lease_to_control_plane():
-    """续租必须回写主控台账：孤儿判据的 ``last_refresh_at`` 此前无写侧生产者。"""
+    """续租必须回写主控台账：孤儿判据的 ``last_refresh_at`` 此前无写侧生产者。
+
+    同时断言携带 ``agent_installed=1``：上报端点无条件覆盖该列，缺省值会把建箱后写下的
+    安装态每轮抹成 0（CS3-08）。
+    """
     from src.domains.runtime.agents.sandbox.backends.cloud_base import CloudSandboxBase
 
     seen = []
@@ -805,11 +836,13 @@ def test_sandbox_refresh_reports_lease_to_control_plane():
             seen.append(("refresh", duration))
 
     sb = _Sandbox(issue_id="4809", repo_key="grape-dev/grape", provider_name="cube",
-                  state_reporter=lambda **kw: seen.append(("report", kw["state"])))
+                  state_reporter=lambda **kw: seen.append(
+                      ("report", kw["state"], kw.get("agent_installed"))))
     sb._sandbox_id = "sbx_lease"
     sb.refresh(600)
     assert seen[0] == ("refresh", 600)
-    assert ("report", "running") in seen, "续租后必须上报 running 以推进 last_refresh_at"
+    assert ("report", "running", 1) in seen, \
+        "续租上报须带 running 与已安装态，否则会覆盖 agent_installed"
 
 
 # ── cleanup：started_at=null 回退 created_at 计龄 ───────────────────────

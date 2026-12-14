@@ -27,11 +27,11 @@ B. **孤儿沙箱（orphan_sandbox_running）**
 执行分段，远程调用只在锁外：
 
 1. **读 + 决策**（只读游标）；
-2. **杀箱前复核**（只读游标）：重读待杀行的 ``state`` / ``last_refresh_at``，与决策快照
-   不一致即放弃本轮动作——决策到杀箱之间 worker 可能已续租，刚续租的活箱被 kill 会销毁
-   正在执行的任务环境（CS7-10）；
-3. **杀箱**（``kill_fn``，无游标、无 db_lock —— 平台 HTTP 时长不进入持锁窗口）；
-4. **写入**（任务收敛 / 事件收敛 / 台账状态，单游标短事务，无远程调用）。
+2. **杀箱**（``kill_fn``，无游标、无 db_lock —— 平台 HTTP 时长不进入持锁窗口）：每个待杀
+   箱在 kill 前单独回读 ``state`` / ``last_refresh_at``，与决策快照不一致即放弃该箱——
+   决策与本次 kill 之间 worker 可能已续租，刚续租的活箱被 kill 会销毁正在执行的任务环境
+   （CS7-10）。逐箱复核而非批量预筛：批量结论会被前面箱的远程 kill 耗时拖旧；
+3. **写入**（任务收敛 / 事件收敛 / 台账状态，单游标短事务，无远程调用）。
 
 持锁上限：任一次持锁的时长只随该段执行的 SQL 次数增长，不随远程杀箱耗时增长。非独立
 DSN 部署（``SWEEPER_LOCK_MODE`` 默认 ``legacy``）下读段按查询逐次取 ``db_lock``、写段
@@ -266,9 +266,34 @@ def _decide(rows: list[dict], tasks: dict, now_iso: str, window_s: int) -> list[
     return plan
 
 
-def _kill_plan(plan: list[dict], kill_fn) -> dict[int, bool]:
-    """锁外杀箱：返回 ``{plan 下标: 是否真的销毁}``。desync 不杀箱（任务收敛即可）。"""
-    out: dict[int, bool] = {}
+def _still_current(row: dict, cursor_factory) -> bool:
+    """读回台账当前 ``state`` / ``last_refresh_at``，与决策快照是否一致。
+
+    单行查询放在每个待杀箱的 kill 之前：批量复核的结论会在后续逐箱远程 kill 期间过期
+    （排在后面的箱，「复核→杀箱」间隔 = 前面所有箱的 kill 耗时），刚续租的活箱仍会被
+    销毁（CS7-10）。台账行已不存在（归档/删除）同样按快照过期处理。
+    """
+    raw = _fetch_rows(cursor_factory,
+                      "SELECT state, last_refresh_at FROM grape_t_cloud_sandboxes "
+                      "WHERE id=?", (row.get("id"),))
+    if not raw:
+        return False
+    latest = (str(raw[0][0] or "").strip().lower(), str(raw[0][1] or ""))
+    snapshot = (str(row.get("state") or "").strip().lower(),
+                str(row.get("last_refresh_at") or ""))
+    return latest == snapshot
+
+
+def _kill_plan(plan: list[dict], kill_fn, cursor_factory) -> tuple[dict[int, bool | None], int]:
+    """锁外杀箱：返回 ``({plan 下标: 是否真的销毁}, 复核放弃数)``。
+
+    desync 不杀箱（任务收敛即可）。每箱 kill 前重读台账快照，已续租/已推进的行放弃
+    本轮动作，记 ``None``（写段据此跳过台账写与计数，不计假回收）。
+
+    复核读取失败向上抛给调用方：拿不到最新租约就不动手，宁可本轮漏收也不误杀。
+    """
+    out: dict[int, bool | None] = {}
+    skipped = 0
     for idx, item in enumerate(plan):
         if item["kind"] == "desync":
             continue
@@ -276,49 +301,16 @@ def _kill_plan(plan: list[dict], kill_fn) -> dict[int, bool]:
         if not str(row.get("sandbox_id") or ""):
             out[idx] = False
             continue
+        if not _still_current(row, cursor_factory):
+            out[idx] = None
+            skipped += 1
+            continue
         try:
             out[idx] = bool(kill_fn(row))
         except Exception as _ke:  # noqa: BLE001
             log.warning(f"orphan sweep: kill_fn raised for {row.get('sandbox_id')}: {_ke}")
             out[idx] = False
-    return out
-
-
-def _drop_renewed(plan: list[dict], cursor_factory) -> tuple[list[dict], int]:
-    """杀箱前即时复核 ``state`` / ``last_refresh_at``：快照过期或已续租的行放弃本轮动作。
-
-    只复核要杀箱的行（orphan / orphan_task）。决策与杀箱之间隔着别的箱的远程调用（秒级到
-    分钟级），worker 在这段时间里续租的箱子仍是活的——``state`` 仍 live、``last_refresh_at``
-    前进，kill 会销毁正在执行的任务环境（CS7-10）。台账行已不存在（归档/删除）同样按快照
-    过期处理：拿不到当前租约就不复用旧结论。
-
-    复核读取失败向上抛给调用方：拿不到最新租约就不动手，宁可本轮漏收也不误杀。
-    """
-    def _is_kill_candidate(item: dict) -> bool:
-        return (item["kind"] in ("orphan", "orphan_task")
-                and bool(str(item["row"].get("sandbox_id") or "")))
-
-    ids = [item["row"].get("id") for item in plan if _is_kill_candidate(item)]
-    if not ids:
-        return plan, 0
-    raw = _fetch_rows(cursor_factory,
-                      "SELECT id, state, last_refresh_at FROM grape_t_cloud_sandboxes "
-                      f"WHERE id IN ({_placeholders(len(ids))})", tuple(ids))
-    current = {str(r[0]): (str(r[1] or "").strip().lower(), str(r[2] or ""))
-               for r in raw}
-    keep: list[dict] = []
-    skipped = 0
-    for item in plan:
-        if _is_kill_candidate(item):
-            row = item["row"]
-            latest = current.get(str(row.get("id")))
-            snapshot = (str(row.get("state") or "").strip().lower(),
-                        str(row.get("last_refresh_at") or ""))
-            if latest != snapshot:
-                skipped += 1
-                continue
-        keep.append(item)
-    return keep, skipped
+    return out, skipped
 
 
 def _write_audits(entries: list[tuple[str, dict]]) -> None:
@@ -408,18 +400,13 @@ def sweep_sandbox_orphans_once(*, cursor_factory, commit, kill_fn=None,
     if not plan:
         return _finish()
 
-    # ── 段 2：杀箱前复核续租（只读；拿不到最新租约就不动手） ────────────
+    # ── 段 2：杀箱（逐箱先复核续租，再远程 kill；无游标、不持 db_lock） ──
     try:
-        plan, stats["renewed_skipped"] = _drop_renewed(plan, cursor_factory)
-    except Exception as _e:  # noqa: BLE001
+        kills, stats["renewed_skipped"] = _kill_plan(plan, kill_fn, cursor_factory)
+    except Exception as _e:  # noqa: BLE001 - 拿不到最新租约就不动手
         return _fail("recheck", _e)
-    if not plan:
-        return _finish()
 
-    # ── 段 3：杀箱（无游标、不持 db_lock；平台 HTTP 耗时不计入持锁窗口） ──
-    kills = _kill_plan(plan, kill_fn)
-
-    # ── 段 4：写入（单游标短事务，无远程调用） ─────────────────────────
+    # ── 段 3：写入（单游标短事务，无远程调用） ─────────────────────────
     _reclaim_states = tuple(sorted(RECLAIMABLE_SANDBOX_STATES))
     _ph_state = _placeholders(len(_reclaim_states))
     try:
@@ -485,10 +472,10 @@ def sweep_sandbox_orphans_once(*, cursor_factory, commit, kill_fn=None,
                         continue
                     # orphan_task 继续走下方台账写（事件/任务与沙箱都要回收）
 
-                _ok = bool(kills.get(idx))
-                if kind in ("orphan", "orphan_task"):
-                    stats["orphan_sandbox"] += 1
-                    _metrics.record_orphan_sandbox_running(reason)
+                _ok = kills.get(idx)
+                if _ok is None:
+                    # 单箱复核发现续租/状态推进：放弃本轮动作，不写台账、不计回收。
+                    continue
 
                 _state_args = _reclaim_states
                 _detail_base = {
@@ -507,6 +494,11 @@ def sweep_sandbox_orphans_once(*, cursor_factory, commit, kill_fn=None,
                         (now_iso, f"reclaimed by orphan sweep ({reason})",
                          row.get("id")) + _state_args)
                     if int(getattr(c, "rowcount", 0) or 0) > 0:
+                        # 命中行才计回收：台账行被 worker 并发改状态时 UPDATE 命中 0 行，
+                        # 计数与告警保持与 desync 同一门控（CS3-06）。
+                        if kind in ("orphan", "orphan_task"):
+                            stats["orphan_sandbox"] += 1
+                            _metrics.record_orphan_sandbox_running(reason)
                         audits.append((AUDIT_SANDBOX_ORPHAN_RECLAIMED,
                                        {**_detail_base, "to": "killed"}))
                 else:
@@ -525,13 +517,19 @@ def sweep_sandbox_orphans_once(*, cursor_factory, commit, kill_fn=None,
                         "kill_attempts=COALESCE(kill_attempts,0)+1 WHERE id=? "
                         f"AND state IN ({_ph_state})",
                         (now_iso, _new_err, row.get("id")) + _state_args)
-                    stats["slot_leaked"] += 1
-                    _metrics.record_sandbox_slot_leaked("kill_failed")
-                    # 只在「live → kill_failed」的跃迁留审计：kill_retry 行每轮重试同一
-                    # 失败会按轮次重复落行，审计链会被单行刷屏（计数已单独暴露重试）。
-                    if kind != "kill_retry" and int(getattr(c, "rowcount", 0) or 0) > 0:
-                        audits.append((AUDIT_SANDBOX_SLOT_LEAKED,
-                                       {**_detail_base, "to": "kill_failed"}))
+                    if int(getattr(c, "rowcount", 0) or 0) > 0:
+                        # 计数门控只看台账写是否命中（回收动作已落到该行）：
+                        # 杀箱失败也把行推进到 kill_failed，同样是一次回收动作。
+                        if kind in ("orphan", "orphan_task"):
+                            stats["orphan_sandbox"] += 1
+                            _metrics.record_orphan_sandbox_running(reason)
+                        stats["slot_leaked"] += 1
+                        _metrics.record_sandbox_slot_leaked("kill_failed")
+                        # 只在「live → kill_failed」的跃迁留审计：kill_retry 行每轮重试同一
+                        # 失败会按轮次重复落行，审计链会被单行刷屏（计数已单独暴露重试）。
+                        if kind != "kill_retry":
+                            audits.append((AUDIT_SANDBOX_SLOT_LEAKED,
+                                           {**_detail_base, "to": "kill_failed"}))
             commit()
     except Exception as _e:  # noqa: BLE001 - 单轮失败不阻断循环
         return _fail("write", _e)
