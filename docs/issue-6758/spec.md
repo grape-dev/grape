@@ -19,7 +19,7 @@
   `cli_run` 分支。
 - cli_run 探活结果携带实际生效超时 `budget`、配置预算 `configured_budget` 与耗时
   `latency`；失败附加 `reason`：`startup` / `auth` / `network` / `model_timeout`
-  （超时即模型响应慢），附带 `budget_exhausted` / `cli_error` 兜底。
+  （超时即模型响应慢），附带 `budget_exhausted` / `acp_error` / `cli_error` 兜底。
 - 失败分类按结构化信号判定：退出码 401/403 或带边界的 `\b401\b`/`\b403\b` 归 `auth`；
   CLI 自报 `timed out`/`timeout` 归 `model_timeout`；`OSError` 按 `ENOENT/EACCES/ENOEXEC`
   归 `startup`；文本匹配只在无结构化信号时兜底。

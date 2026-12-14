@@ -48,8 +48,13 @@ deadline 链路承担，声明不生效。
 
 - 所有 cli_run 结果携带 `budget`（实际生效超时，deadline 已压窄）与
   `configured_budget`（配置预算）与 `latency`（耗时）：同一个键不承载两种语义，
-  下游按 `budget` 判断实际等了多久；
-- 失败附加 `reason`，判据按结构化信号优先：
+  下游按 `budget` 判断实际等了多久；本引擎未被探就返回（预检/钩子未注册/总预算
+  在它之前耗尽）时 `budget=0.0` 表示没为等待开出窗口，`configured_budget` 仍是
+  该引擎的配置预算；
+- **每个 fail 出口都带 `reason`**（不只跑完子进程的那几个）：`probe_deep` 自身返回
+  的出口、ACP 实现回传的失败（补 `acp_error`，实现侧只报 error/retryable）、worker
+  级预算耗尽出口都不留空——空串在 `probe_reason` 列上等于「本机未上报」，运维读到的
+  失败会没有原因。判据按结构化信号优先：
   - `model_timeout`：`subprocess.TimeoutExpired`，或 CLI 自报 `timed out`/`timeout`
     ——模型响应慢，指向网络/鉴权会把排查引向死路；
   - `startup`：`FileNotFoundError`、`OSError` 的 `ENOENT/EACCES/ENOEXEC`、spawn 失败、
@@ -57,7 +62,8 @@ deadline 链路承担，声明不生效。
   - `auth`：退出码 401/403 或带边界的 `\b401\b`/`\b403\b`，或 API Key/未登录类文本；
   - `network`：连接/DNS/TLS 类标记（含 `connection timed out`、`ETIMEDOUT`）；
   - `budget_exhausted`：总预算在本次引擎前已耗尽（此时 `budget=0`）；
-  - `cli_error`：其余非零退出兜底。
+  - `acp_error`：ACP 握手/会话步失败，细分原因见 `probe_error`；
+  - `cli_error`：预检与钩子未注册（未进到跑命令那一步），以及其余非零退出兜底。
 - 超时错误文本：`timeout (budget=Xs, elapsed=Ys): model response exceeded budget`。
 
 ### 2.4 失败原因落库与看板
