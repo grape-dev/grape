@@ -438,8 +438,48 @@ def _broadcast_enabled_value(raw) -> bool:
         return True
 
 
+# 单轮扫描内的引擎事实缓存（threading.local，只在 _stale_sweep_facts_cache() 上下文内生效）。
+# 扫描按任务逐个判定，每个任务对池内每台引擎重跑同一批 SELECT + claim_allowed；积压数百时
+# 这些查询全落在同一次 db_lock 持有期内，把锁持有推到分钟级，claim 侧线程池被等锁请求占满
+# → 领取停摆 → 积压继续涨。同一轮里 (引擎, 池标签, 仓, 用户, 广播口径) 的判定结果不变：
+# 扫描只写 agent_tasks 行，不写 agent_runtimes/engine_capabilities，故轮内不失效，轮末丢弃。
+_engine_facts_cache = threading.local()
+
+
+@contextlib.contextmanager
+def _stale_sweep_facts_cache():
+    _prev = getattr(_engine_facts_cache, "store", None)
+    _engine_facts_cache.store = {}
+    try:
+        yield
+    finally:
+        _engine_facts_cache.store = _prev
+
+
 def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0,
                   *, require_broadcast: bool = True):
+    """``_engine_facts_uncached`` 的轮内缓存入口；不在扫描上下文里的调用方原样直算。"""
+    _cache = getattr(_engine_facts_cache, "store", None)
+    if _cache is None:
+        return _engine_facts_uncached(c, eid, pool_tag, repo_key, task_user_id,
+                                      require_broadcast=require_broadcast)
+    try:
+        _key = (int(eid), pool_tag or "", repo_key or "", int(task_user_id or 0),
+                bool(require_broadcast))
+    except (TypeError, ValueError):
+        return _engine_facts_uncached(c, eid, pool_tag, repo_key, task_user_id,
+                                      require_broadcast=require_broadcast)
+    if _key in _cache:
+        _hit = _cache[_key]
+        return dict(_hit) if _hit is not None else None
+    _facts = _engine_facts_uncached(c, eid, pool_tag, repo_key, task_user_id,
+                                    require_broadcast=require_broadcast)
+    _cache[_key] = dict(_facts) if _facts is not None else None
+    return _facts
+
+
+def _engine_facts_uncached(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0,
+                           *, require_broadcast: bool = True):
     """Issue #3635：引擎判定的单一真源（健康 / probe / 后端 / tag / scope / 广播）。
 
     原先可达性、不可达归因、无人认领归因各复制一份判定，scope 口径已漂移成
@@ -12446,6 +12486,16 @@ _STALE_QUEUED_THRESHOLD = int(os.environ.get("HEALTH_STALE_QUEUED_THRESHOLD", "1
 _STALE_QUEUED_HARD_THRESHOLD = int(
     os.environ.get("HEALTH_STALE_QUEUED_HARD_THRESHOLD", "900"))
 
+# 单轮扫描上限：逐任务的判定（可达性 / 归因 / 宽限）全部在持住的 db_lock 内跑，成本按
+# 「任务数 × 池内引擎数」增长；积压数百时一次扫描能把锁持有推到分钟级，claim 侧线程池
+# 全被等锁请求占满 → 领取停摆 → 积压继续涨（自锁放大）。每轮只判最老的一批，其余留给
+# 下一轮（扫描周期见 chat_queue_metrics.STALE_SCAN_INTERVAL_S），锁持有时间不随队列深度增长。
+# 默认 8：实测单任务判定约 0.4~0.8s（含若干 SELECT 与归因落表），8 个 ≈ 4s，卡在 db_lock
+# 看门狗 5s 阈值以内；轮内每引擎事实已缓存，故不再随池内引擎数放大。队列更深也不必调大——
+# 判死窗口按任务年龄算，分摊到多轮不影响语义，只是收敛慢一点（4 进程 × 8 个/分钟）。
+_STALE_SWEEP_MAX_TASKS = int(
+    os.environ.get("GRAPE_STALE_SWEEP_MAX_TASKS", "8") or 8)
+
 # ===== Issue #5360：unclaimed 硬窗口判死前复查 + 一次宽限 =====
 # 900s 硬窗口命中 unclaimed（池内引擎空闲但 claimer 暂未拉取/租约未生效）时，判死前
 # 先复查同会话占槽（上方 _session_serial_holder 已做）与 claimer 可认领性；存在空闲
@@ -13146,6 +13196,22 @@ def _release_stuck_binding_to_global(c, task_id: str, streak: int, threshold: in
         return False
 
 
+def _iter_locked_rows(ids, fetch_row):
+    """每拿一次 db_lock 只产出一行，产完立刻释放。
+
+    调用方的循环体（= 一个任务的判定：可达性 / 归因 / 宽限 / 降级落表）在 `yield` 处执行，
+    也就是「持锁时长 ≈ 单任务成本」，不再随候选数量或队列深度线性增长。判定逻辑与
+    `for (...) in c.fetchall()` 时期逐字一致，只是取行改成进锁后按 id 重取（状态可能已变，
+    取不到就跳过——比旧版拿着可能过期的快照判定更安全）。
+    """
+    for _tid in ids:
+        with db_lock:
+            _row = fetch_row(_tid)
+            if _row is None:
+                continue
+            yield _row
+
+
 def _check_stale_queued_tasks():
     """Issue #253 改动3 / Issue #3635：queued 任务超时 → 限时等待收敛（宁失败，不跑飞）。
 
@@ -13173,45 +13239,83 @@ def _check_stale_queued_tasks():
     # Issue #5512：原 120s 门槛的 epoch——非 unbound 分支仍按原窗口放行。
     _stale_cutoff_epoch = _now.timestamp() - _STALE_QUEUED_THRESHOLD
     try:
-        with db_lock:
-            c = _rt_db.cursor()
-            # 旧库/精简测试 schema 可能尚无 serial_wait_since：缺列时按空串取，基线回退
-            # created_at（生产库由迁移 202611260017 补列后走专用列）。
-            # Issue #5978 复审 Optional：列集合取一次复用（_table_columns 有进程内缓存，
-            # 但两次调用仍是两次字典/锁路径）。
-            _tasks_cols = _table_columns("agent_tasks")
-            _serial_sel = ("serial_wait_since"
-                           if "serial_wait_since" in _tasks_cols else "''")
-            # Issue #5978：显式集合标记（列缺失的旧库按 0=广播处理，保持 #5326 文案）
-            _exp_sel = ("pool_explicit" if "pool_explicit" in _tasks_cols else "0")
-            # Issue #5935：定向任务（runtime_id>0 / source=directed）认领不受广播开关影响，
-            # 判死归因必须传 require_broadcast=False，故查询补取定向标记列。
-            _source_sel = ("pool_engine_source"
-                           if "pool_engine_source" in _tasks_cols else "''")
-            # Issue #5512：事件 seq 用于回查场景，再解析绑定实例是否 unbound。
-            _evseq_sel = ("event_seq"
-                          if "event_seq" in _tasks_cols else "0")
-            # Issue #5512：快速失败窗口接线——unbound 分支的判龄门槛取该配置
-            # （60..900s），而非固定复用 _STALE_QUEUED_THRESHOLD。扫描下界取两者
-            # 较小值，使小于 120s 的窗口配置也能让年轻任务进入 unbound 判定；
-            # 其余分支仍只处理越过原 120s 门槛的任务（下方 _stale_eligible 守卫）。
-            try:
-                from src.domains.runtime.engine.binding_health import (
-                    fast_fail_seconds as _ff_seconds_fn)
-                _ff_seconds = max(1, int(_ff_seconds_fn()))
-            except Exception:
-                _ff_seconds = _STALE_QUEUED_THRESHOLD
-            _ff_cutoff_epoch = _now.timestamp() - _ff_seconds
-            _scan_cutoff = (_now - timedelta(
-                seconds=min(_STALE_QUEUED_THRESHOLD, _ff_seconds))).isoformat()
-            # 查询超时的 queued 任务（带 pool_engine_ids 限定）
-            c.execute(
-                "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
-                f"{_serial_sel}, {_exp_sel}, runtime_id, {_source_sel}, {_evseq_sel} FROM agent_tasks "
-                "WHERE status='queued' AND pool_engine_ids!='' AND pool_engine_ids IS NOT NULL "
-                "AND created_at <= ?",
-                (_scan_cutoff,))
-            stale_tasks = c.fetchall()
+        with _stale_sweep_facts_cache():
+            # 阶段一（短锁）：只取扫描参数与三条轨道的候选 ID。逐任务判定挪到阶段二，
+            # 每次锁内只判 1 个任务（见 _iter_locked_rows），单次持锁与队列深度解耦。
+            with db_lock:
+                c = _rt_db.cursor()
+                # 旧库/精简测试 schema 可能尚无 serial_wait_since：缺列时按空串取，基线回退
+                # created_at（生产库由迁移 202611260017 补列后走专用列）。
+                # Issue #5978 复审 Optional：列集合取一次复用（_table_columns 有进程内缓存，
+                # 但两次调用仍是两次字典/锁路径）。
+                _tasks_cols = _table_columns("agent_tasks")
+                _serial_sel = ("serial_wait_since"
+                               if "serial_wait_since" in _tasks_cols else "''")
+                # Issue #5978：显式集合标记（列缺失的旧库按 0=广播处理，保持 #5326 文案）
+                _exp_sel = ("pool_explicit" if "pool_explicit" in _tasks_cols else "0")
+                # Issue #5935：定向任务（runtime_id>0 / source=directed）认领不受广播开关影响，
+                # 判死归因必须传 require_broadcast=False，故查询补取定向标记列。
+                _source_sel = ("pool_engine_source"
+                               if "pool_engine_source" in _tasks_cols else "''")
+                # Issue #5512：事件 seq 用于回查场景，再解析绑定实例是否 unbound。
+                _evseq_sel = ("event_seq"
+                              if "event_seq" in _tasks_cols else "0")
+                # Issue #5512：快速失败窗口接线——unbound 分支的判龄门槛取该配置
+                # （60..900s），而非固定复用 _STALE_QUEUED_THRESHOLD。扫描下界取两者
+                # 较小值，使小于 120s 的窗口配置也能让年轻任务进入 unbound 判定；
+                # 其余分支仍只处理越过原 120s 门槛的任务（下方 _stale_eligible 守卫）。
+                try:
+                    from src.domains.runtime.engine.binding_health import (
+                        fast_fail_seconds as _ff_seconds_fn)
+                    _ff_seconds = max(1, int(_ff_seconds_fn()))
+                except Exception:
+                    _ff_seconds = _STALE_QUEUED_THRESHOLD
+                _ff_cutoff_epoch = _now.timestamp() - _ff_seconds
+                _scan_cutoff = (_now - timedelta(
+                    seconds=min(_STALE_QUEUED_THRESHOLD, _ff_seconds))).isoformat()
+                # 查询超时的 queued 任务（带 pool_engine_ids 限定）
+                c.execute(
+                    "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
+                    f"{_serial_sel}, {_exp_sel}, runtime_id, {_source_sel}, {_evseq_sel} FROM agent_tasks "
+                    "WHERE status='queued' AND pool_engine_ids!='' AND pool_engine_ids IS NOT NULL "
+                    "AND created_at <= ? ORDER BY created_at ASC LIMIT ?",
+                    (_scan_cutoff, _STALE_SWEEP_MAX_TASKS))
+                # 三条轨道在这里只取 id；下面的判定在各自短锁内按 id 重取整行。
+                _ids_bound = [_r[0] for _r in c.fetchall()]
+                c.execute(
+                    "SELECT id FROM agent_tasks "
+                    "WHERE status='queued' AND pool_selector IS NOT NULL AND pool_selector!='' "
+                    "AND created_at <= ? ORDER BY created_at ASC LIMIT ?",
+                    (cutoff, _STALE_SWEEP_MAX_TASKS))
+                _ids_selector = [_r[0] for _r in c.fetchall()]
+                c.execute(
+                    "SELECT id FROM agent_tasks "
+                    "WHERE status='queued' AND (pool_engine_ids='' OR pool_engine_ids IS NULL) "
+                    "AND (pool_selector IS NULL OR pool_selector='') "
+                    "AND event_type='chat' AND created_at <= ? "
+                    "ORDER BY created_at ASC LIMIT ?",
+                    (cutoff, _STALE_SWEEP_MAX_TASKS))
+                _ids_chat = [_r[0] for _r in c.fetchall()]
+                # 按 id 重取单行的取行器（阶段二在锁内调用）。列集合与旧版一致。
+                def _fetch_bound_row(_tid):
+                    c.execute(
+                        "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
+                        f"{_serial_sel}, {_exp_sel}, runtime_id, {_source_sel}, {_evseq_sel} FROM agent_tasks "
+                        "WHERE id=? AND status='queued'", (_tid,))
+                    return c.fetchone()
+
+                def _fetch_selector_row(_tid):
+                    c.execute(
+                        "SELECT id, pool_selector, pool_tag, repo_key, user_id, created_at, "
+                        f"{_serial_sel} FROM agent_tasks "
+                        "WHERE id=? AND status='queued'", (_tid,))
+                    return c.fetchone()
+
+                def _fetch_chat_row(_tid):
+                    c.execute(
+                        "SELECT id, runtime_id, user_id FROM agent_tasks "
+                        "WHERE id=? AND status='queued'", (_tid,))
+                    return c.fetchone()
             import json as _json
             from src.domains.runtime.engine.health import parse_dt as _parse_dt
 
@@ -13245,14 +13349,9 @@ def _check_stale_queued_tasks():
             # Issue #1208：selector 任务超时降级段（两池列为空，按 pool_selector 圈池判定；
             # 文案分流走单函数现算——重派/重判不信旧结论）
             try:
-                c.execute(
-                    "SELECT id, pool_selector, pool_tag, repo_key, user_id, created_at, "
-                    f"{_serial_sel} FROM agent_tasks "
-                    "WHERE status='queued' AND pool_selector IS NOT NULL AND pool_selector!='' "
-                    "AND created_at <= ?",
-                    (cutoff,))
-                for (tid, psel, task_tag, task_repo, task_uid,
-                     _t_created, _t_serial) in c.fetchall():
+                for _row_sel in _iter_locked_rows(_ids_selector, _fetch_selector_row):
+                    (tid, psel, task_tag, task_repo, task_uid,
+                     _t_created, _t_serial) = _row_sel
                     try:
                         _sel = json.loads(psel)
                     except Exception:
@@ -13346,14 +13445,9 @@ def _check_stale_queued_tasks():
             # + stale_failed 计数。新入队 chat 任务已带 pool_engine_ids 绑定，走上方
             # #253 段收敛；本段覆盖存量空绑定行。
             try:
-                c.execute(
-                    "SELECT id, runtime_id, user_id FROM agent_tasks "
-                    "WHERE status='queued' AND (pool_engine_ids='' OR pool_engine_ids IS NULL) "
-                    "AND (pool_selector IS NULL OR pool_selector='') "
-                    "AND event_type='chat' AND created_at <= ?",
-                    (cutoff,))
                 from src.kernel import chat_queue_metrics as _cq_metrics_4742
-                for tid, rid, tuid in c.fetchall():
+                for _row_chat in _iter_locked_rows(_ids_chat, _fetch_chat_row):
+                    tid, rid, tuid = _row_chat
                     _reason_4742 = ""
                     try:
                         _reason_4742 = _runtime_claimable_reason_locked(c, rid)
@@ -13368,11 +13462,12 @@ def _check_stale_queued_tasks():
                     _cq_metrics_4742.record_unclaimed_once("stale_failed", tid)
             except Exception as _se4742:
                 log.warning(f"_check_stale_queued_tasks: chat empty-binding sweep failed: {_se4742}")
-            if not stale_tasks:
+            if not _ids_bound:
                 return
-            for (tid, peids, task_tag, task_repo, task_uid,
+            for _row_bound in _iter_locked_rows(_ids_bound, _fetch_bound_row):
+                (tid, peids, task_tag, task_repo, task_uid,
                  task_created, task_serial, task_exp,
-                 task_runtime_id, task_source, task_evseq) in stale_tasks:
+                 task_runtime_id, task_source, task_evseq) = _row_bound
                 # Issue #3635：判死前先核查同会话串行占槽。同 issue_session 已有
                 # dispatched/running 兄弟 → 排队合法，本轮跳过并重置计时基线。
                 # 查询异常（None）→ 本轮跳过判死（fail-closed 于误杀）。
