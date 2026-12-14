@@ -116,6 +116,36 @@
               <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode" @click="grantSelected">授权</button>
             </div>
           </div>
+
+          <div class="cd">
+            <div class="cd-h"><h2>生效验证</h2></div>
+            <p class="tx t2">只做判定解释，不改变任何权限。</p>
+            <div class="srow">
+              <label>成员</label>
+              <select v-model="orgVerifyMember" class="ipt">
+                <option value="">选择成员</option>
+                <option v-for="m in members" :key="m.user_id" :value="m.user_id">{{ m.username || m.user_id }}</option>
+              </select>
+            </div>
+            <div class="srow">
+              <label>权限点</label>
+              <select v-model="orgVerifyCap" class="ipt">
+                <option v-for="c in caps" :key="c.code" :value="c.code">{{ c.name_zh || c.code }}（{{ c.code }}）</option>
+              </select>
+            </div>
+            <div class="srow">
+              <label>作用范围</label>
+              <select v-model="orgVerifyKind" class="ipt">
+                <option value="org">本组织</option>
+                <option value="repo">指定仓库</option>
+              </select>
+              <input v-if="orgVerifyKind === 'repo'" v-model.trim="orgVerifyRepo" class="ipt" placeholder="仓库名" />
+            </div>
+            <div class="perm-actions">
+              <button class="bt bt-p" :disabled="!orgVerifyMember || !orgVerifyCap" @click="verifyOrg">验证</button>
+            </div>
+            <div v-if="orgVerifyResult" class="perm-result">{{ orgVerifyResult }}</div>
+          </div>
         </div>
       </template>
 
@@ -229,6 +259,11 @@ const roleDetail = ref(null)
 const grantRoleCode = ref('')
 const grantMember = ref('')
 const keyEditorOpen = ref(false)
+const orgVerifyMember = ref('')
+const orgVerifyCap = ref('')
+const orgVerifyKind = ref('org')
+const orgVerifyRepo = ref('')
+const orgVerifyResult = ref('')
 
 const keyId = ref('')
 const keyScopeKind = ref('org')
@@ -304,6 +339,7 @@ async function loadOrg() {
   members.value = m.items || []
   roles.value = r.items || []
   caps.value = c.items || []
+  if (!orgVerifyCap.value && caps.value.length) orgVerifyCap.value = caps.value[0].code
   bindings.value = b.items || []
   repos.value = (rp.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
   tokens.value = tk.items || []
@@ -350,6 +386,14 @@ async function removeMemberGrants(uid) {
     })
   }
   await loadOrg()
+}
+async function verifyOrg() {
+  if (!orgVerifyMember.value || !orgVerifyCap.value) return
+  const scope = scopeOf(orgVerifyKind.value, orgVerifyRepo.value)
+  const r = await call('GET', '/authz/effective?subject=' + encodeURIComponent('grape:' + orgVerifyMember.value)
+    + '&capability=' + encodeURIComponent(orgVerifyCap.value) + '&scope=' + encodeURIComponent(scope))
+  orgVerifyResult.value = (r.allow ? '允许' : '拒绝') + ' · ' + (r.reason_zh || r.reason || '')
+    + (r.matched ? ' · 命中：' + r.matched : '')
 }
 async function revoke(uid, code) {
   await call('POST', '/authz/bindings', {
