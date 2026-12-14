@@ -65,6 +65,8 @@ def _facts(dsn: str) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--only-add", action="store_true",
+                    help="只补缺失的 subject/绑定；不撤销、不改状态（部署/定时兜底用）")
     ap.add_argument("--backup-out", default="")
     ap.add_argument("--with-personal-repo-admin", action="store_true",
                     help="给个人空间 owner 在其个人仓上授 repo-admin")
@@ -119,6 +121,8 @@ def main() -> int:
             actions["subject_create"] += 1
             if args.apply:
                 service.upsert_subject(ref, "human")
+        if args.only_add:
+            continue
         if active and sub and sub.get("status") != "active":
             actions["subject_create"] += 1
             if args.apply:
@@ -147,6 +151,15 @@ def main() -> int:
             ).fetchall()
             keep_owner = any(str(r["external_ref"]) == owner_ref and r["code"] == "org-owner"
                              for r in rows)
+            if args.only_add:
+                if not keep_owner:
+                    actions["grant"] += 1
+                    if args.apply:
+                        try:
+                            service.grant(owner_ref, "org-owner", scope, granted_by="system")
+                        except Exception as exc:  # noqa: BLE001
+                            print(f"  WARN grant {owner_ref} org-owner {scope}: {exc}")
+                continue
             if not keep_owner:
                 # 先补新 owner，再撤旧 owner：避免触发 LAST_OWNER_PROTECTED
                 actions["grant"] += 1
@@ -190,6 +203,17 @@ def main() -> int:
             want_code = want
             have_codes = [h["code"] for h in have]
             if len(have) == 1 and have_codes == [want_code]:
+                continue
+            if args.only_add:
+                if want_code not in have_codes:
+                    affected.append({"scope": scope, "subject": ref, "want": want_code,
+                                     "have": have_codes})
+                    actions["grant"] += 1
+                    if args.apply:
+                        try:
+                            service.grant(ref, want_code, scope, granted_by="system")
+                        except Exception as exc:  # noqa: BLE001
+                            print(f"  WARN grant {ref} {want_code} {scope}: {exc}")
                 continue
             affected.append({"scope": scope, "subject": ref, "want": want_code,
                              "have": have_codes})

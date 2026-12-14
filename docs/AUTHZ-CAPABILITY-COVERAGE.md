@@ -1,4 +1,4 @@
-﻿# auth 能力覆盖：复盘与规则
+# auth 能力覆盖：复盘与规则
 
 ## 现象
 
@@ -65,3 +65,10 @@ python scripts/authz_demo.py --api-key-demo
 - 只扫有 guard 的路由当全量；
 - 手写 seed 当唯一真源；
 - 跨进程（pipeline/runtime/obs）默认可被 mgmt 判定——必须先明确调用路径。
+
+## 对账自动化
+
+- **部署后**：`deploy3db.sh` 跑 `scripts/authz_reconcile.py --only-add --apply`，只补不删，失败只告警；
+- **每日兜底**：`grape-authz-reconcile.timer` 每天 04:10 跑同一命令；
+- **全量清理**：`--apply`（含撤销、个人空间非 owner 清理）只人工执行，跑前 dump；
+- 业务钩子（组织/成员变更即时同步）仍是第二阶段，未实现。
