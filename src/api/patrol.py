@@ -490,7 +490,7 @@ class _ScanEvidence:
         return self.downstream.get((repo_key, issue_id, agent_type)) or []
 
 
-_EVIDENCE = None   # 当前轮的 _ScanEvidence（仅 detect_broken_chains 轮内有效）
+_EVIDENCE = None   # 当前轮的 _ScanEvidence（detect_broken_chains / detect_no_handoff_tasks 轮内各自挂载，Issue #6815 起两检测共享同一份）
 
 
 def _evidence():
@@ -1342,30 +1342,25 @@ def _iter_completed_tasks(cutoff: str, chunk: int = 500):
             # 复合游标次级键：同 completed_at 的跨页行靠 id 继续推进
             last_completed_at = rows[-1][4] or ""
 
-def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
-                         timings: dict = None, known_episodes: dict | None = None) -> list[dict]:
-    """三层判定断链（Phase 1 只读）。返回 finding 描述列表（不落库，由调用方聚合）。
+def _prefilter_completed_tasks(lookback_cutoff_iso: str, known: set,
+                               known_episodes: dict | None = None,
+                               timings: dict | None = None,
+                               timing_key: str = "broken.prefilter") -> list:
+    """纯谓词预过滤（Issue #6815：窗口快照一次构建，断链/交接缺失双检测共享）。
 
-    known：S31 已知集共享参数（S51/R22——轮内一次拉取、双检测共享引用；
-    None=自行拉取，兼容独立调用/旧签名）。语义等价：落库发生在两检测之后
-    （run_patrol_once 批量落库），轮内两检测看到同一快照恒成立。
-
-    timings（Issue #4355，可选）：传入 dict 时写入本检测的分段耗时
-    （page/prefilter/evidence/prefetch 各毫秒），供 run_patrol_once 汇总成
-    单行 `[patrol] scan timing` 日志——实测归因的事实源。
+    谓词与两检测原先各自内联的纯谓词逐字等价（已知 episode → PR 订阅 → 缺键 →
+    未超窗，S47/R19 谓词顺序不变）；数据库谓词留在各检测的批量预取之后。
+    返回 6 元组幸存候选 (tid, repo_key, issue_id, agent_type, completed_at,
+    age_min)。纯谓词零候选时，两检测的行级反查整段跳过——这是空候选轮
+    no_handoff 相位的短路条件。
     """
     t_phase = time.time()
-    confirm_minutes = patrol_runtime_config()["confirm_minutes"]
-    findings = []
-    if known is None:
-        known = _known_task_ids()   # S31：已落库 finding 短路逐任务反查
-    # S49/R20-C：keyset 分页流式（每页独立查询、锁内取页锁外处理）——
-    # P1/S45 的轻量列语义不变（result_text 不随候选拉取，阶段 2 幸存者回捞）
-    rows = _iter_completed_tasks(lookback_cutoff_iso)
-    # 阶段 1 预过滤（全部为不依赖 result_text 的纯谓词）：已知→PR 订阅→缺键→未超窗
-    # （S47/R19 谓词顺序：缺键/超窗是零成本纯谓词，数据库谓词放在批量预取之后）
+    # 与 no_handoff 原读取同款兜底：patch 掉部分键的配置面（单测环境）不炸
+    confirm_minutes = int(patrol_runtime_config().get("confirm_minutes")
+                          or _DEFAULTS["confirm_minutes"])
     prefiltered = []
-    for (tid, repo_key, issue_id, agent_type, completed_at) in rows:
+    for (tid, repo_key, issue_id, agent_type, completed_at) in _iter_completed_tasks(
+            lookback_cutoff_iso):
         try:
             if ("broken_chain", tid) in known and _episode_already_known(
                     "broken_chain", tid, completed_at or tid, known_episodes):
@@ -1383,15 +1378,55 @@ def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
         except Exception as e:
             log.warning(f"[patrol] broken-chain prefilter failed task={tid}: {e}")
     if timings is not None:
-        timings["broken.prefilter"] = int((time.time() - t_phase) * 1000)
+        timings[timing_key] = int((time.time() - t_phase) * 1000)
+    return prefiltered
+
+def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
+                          timings: dict = None, known_episodes: dict | None = None,
+                          prefiltered: list | None = None,
+                          evidence: _ScanEvidence | None = None) -> list[dict]:
+    """三层判定断链（Phase 1 只读）。返回 finding 描述列表（不落库，由调用方聚合）。
+
+    known：S31 已知集共享参数（S51/R22——轮内一次拉取、双检测共享引用；
+    None=自行拉取，兼容独立调用/旧签名）。语义等价：落库发生在两检测之后
+    （run_patrol_once 批量落库），轮内两检测看到同一快照恒成立。
+
+    timings（Issue #4355，可选）：传入 dict 时写入本检测的分段耗时
+    （page/prefilter/evidence/prefetch 各毫秒），供 run_patrol_once 汇总成
+    单行 `[patrol] scan timing` 日志——实测归因的事实源。
+
+    prefiltered / evidence（Issue #6815，可选）：run_patrol_once 轮内共享的
+    窗口快照（纯谓词幸存候选）与批量证据；None=自行预过滤/预取（独立调用/
+    旧签名兼容，语义不变）。共享时 broken.prefilter / broken.prefetch 计时
+    由调用方写入。
+    """
+    findings = []
+    if known is None:
+        known = _known_task_ids()   # S31：已落库 finding 短路逐任务反查
+    # S49/R20-C：keyset 分页流式（每页独立查询、锁内取页锁外处理）——
+    # P1/S45 的轻量列语义不变（result_text 不随候选拉取，阶段 2 幸存者回捞）
+    # 阶段 1 预过滤（全部为不依赖 result_text 的纯谓词）：已知→PR 订阅→缺键→未超窗
+    # （S47/R19 谓词顺序：缺键/超窗是零成本纯谓词，数据库谓词放在批量预取之后）
+    if prefiltered is None:
+        prefiltered = _prefilter_completed_tasks(
+            lookback_cutoff_iso, known, known_episodes, timings)
+    if not prefiltered:
+        # 无候选分支提前退出（Issue #6815）：预过滤为空 → 批量预取/终态短路/
+        # 文本回捞/逐条判定全部跳过（共享快照轮次由 run_patrol_once 注入，
+        # 预取本也为零查询，此处省去空阶段循环）。
+        if timings is not None:
+            timings["broken.candidates"] = 0
+        return findings
     # ===== Issue #4355：轮内批量证据预取（逐候选 N+1 → 常量级分块查询）=====
     # issue 终态 / a2a 事件证据 / 源任务 event_seq / L2 下游 created_at 各批量拉一次；
     # 判定循环仍调 issue_terminal / structured_handoff_exists / l1 / l2 等原函数
     # 入口（可 patch、可单测），命中缓存即零查询，未命中（预取失败）自动回退单行查询。
-    t_phase = time.time()
-    evidence = _build_evidence(prefiltered)
+    if evidence is None:
+        t_phase = time.time()
+        evidence = _build_evidence(prefiltered)
+        if timings is not None:
+            timings["broken.prefetch"] = int((time.time() - t_phase) * 1000)
     if timings is not None:
-        timings["broken.prefetch"] = int((time.time() - t_phase) * 1000)
         timings["broken.candidates"] = len(prefiltered)
     # 阶段 1（续）：issue 终态短路（评审五轮修正①：issue 已被人收敛，链已处置）
     t_phase = time.time()
@@ -1525,7 +1560,9 @@ def _scene_missing(repo_key: str, issue_id: str) -> bool:
 
 def detect_no_handoff_tasks(lookback_cutoff_iso: str = "", known: set | None = None,
                             timings: dict | None = None,
-                            known_episodes: dict | None = None) -> list[dict]:
+                            known_episodes: dict | None = None,
+                            prefiltered: list | None = None,
+                            evidence: _ScanEvidence | None = None) -> list[dict]:
     """交接缺失（弱信号）：任务完成超确认窗后，整条链彻底停住。
 
     与 detect_broken_chains 的分工：后者靠 `next_step`/场景序推导目标 agent 再做
@@ -1540,71 +1577,88 @@ def detect_no_handoff_tasks(lookback_cutoff_iso: str = "", known: set | None = N
       4. 任务完成之后没有新的流水线段事件（有=链在推进，可能只是换人接手）。
 
     只读：落库/去重/通知由 run_patrol_once 统一处理。
+
+    prefiltered / evidence（Issue #6815，可选）：run_patrol_once 轮内共享的
+    窗口快照与批量证据（与 detect_broken_chains 同一份——本检测原先的纯谓词
+    与断链预过滤逐字等价）；None=自行预过滤/预取。纯谓词零候选时**相位级
+    短路**：不进入任何行级反查（原空候选轮 240s+ 的根因正是无候选仍逐任务
+    单行查询）。有候选时在共享证据下判定，批量命中即零查询、未命中回退
+    单行（fail-open 口径与断链检测一致）。
     """
     findings: list[dict] = []
     if known is None:
         known = _known_task_ids()
-    confirm_minutes = int(patrol_runtime_config().get("confirm_minutes")
-                          or _DEFAULTS["confirm_minutes"])
-    for (tid, repo_key, issue_id, agent_type, completed_at) in _iter_completed_tasks(
-            lookback_cutoff_iso):
-        try:
-            if ("broken_chain", tid) in known and _episode_already_known(
-                    "broken_chain", tid, completed_at or tid, known_episodes):
-                continue  # 同一 episode 已有一条断链 finding，不重复；新 episode 重新判
-            if _is_pr_subscription_chain(issue_id or "") or not repo_key or not issue_id:
-                continue
-            age_min = _minutes_since(_parse_dt(completed_at or ""))
-            if age_min < 0 or age_min < confirm_minutes:
-                continue
-            if issue_terminal(repo_key, issue_id):
-                continue  # 已挂待审核/待澄清/收口：属于正常出口
-            _row = _rt_patrol.read_one_any(
-                "issue_status_by_repo_number",
-                (repo_key, _native_issue_number(str(issue_id).lstrip("#"))))
-            _st = (str(_row[0]).strip() if _row and _row[0] else "")
-            if not _st:
-                continue  # 无 issue 行（子任务/已清理）：无从判定，不报
-            if structured_handoff_exists(repo_key, issue_id or "", tid):
-                continue  # 结构化交棒已发生
-            if has_newer_issue_event(repo_key, issue_id or "", completed_at or ""):
-                continue  # 完成之后有新段事件：链在推进（换人/重派），不判停摆
-            # Issue #5453 形态②：结果文本含「向用户提问」但 issue 未进 awaiting_input
-            # → 归因 question_unanswered，卡片附问题原文（截断 200 字）。
-            _reason = "no_handoff_evidence"
-            _question = ""
+    if prefiltered is None:
+        prefiltered = _prefilter_completed_tasks(
+            lookback_cutoff_iso, known, known_episodes, timings,
+            timing_key="no_handoff.prefilter")
+    if not prefiltered:
+        # 相位级短路（Issue #6815）：纯谓词零候选 → 无行级反查，直接返回。
+        if timings is not None:
+            timings["no_handoff.candidates"] = 0
+        return findings
+    global _EVIDENCE
+    _prev_evidence = _EVIDENCE
+    if evidence is None:
+        evidence = _build_evidence(prefiltered)
+    _EVIDENCE = evidence
+    try:
+        for (tid, repo_key, issue_id, agent_type, completed_at, age_min) in prefiltered:
             try:
-                _rt = _fetch_result_texts([tid]).get(tid, "") or ""
-            except Exception:
-                _rt = ""
-            if _rt:
+                if issue_terminal(repo_key, issue_id):
+                    continue  # 已挂待审核/待澄清/收口：属于正常出口
+                _native = _native_issue_number(str(issue_id).lstrip("#"))
+                _cached = evidence.terminal_status(repo_key, str(_native))
+                if _cached is not _MISS:
+                    _st = str(_cached or "").strip()
+                else:
+                    _row = _rt_patrol.read_one_any(
+                        "issue_status_by_repo_number", (repo_key, _native))
+                    _st = (str(_row[0]).strip() if _row and _row[0] else "")
+                if not _st:
+                    continue  # 无 issue 行（子任务/已清理）：无从判定，不报
+                if structured_handoff_exists(repo_key, issue_id or "", tid):
+                    continue  # 结构化交棒已发生
+                if has_newer_issue_event(repo_key, issue_id or "", completed_at or ""):
+                    continue  # 完成之后有新段事件：链在推进（换人/重派），不判停摆
+                # Issue #5453 形态②：结果文本含「向用户提问」但 issue 未进 awaiting_input
+                # → 归因 question_unanswered，卡片附问题原文（截断 200 字）。
+                _reason = "no_handoff_evidence"
+                _question = ""
                 try:
-                    _is_question = bool(_rt_patrol.result_looks_like_question(_rt))
-                except Exception:      # 启发式不可用 → 保守按未交接归因
-                    _is_question = False
-                if _is_question:
-                    _reason = "question_unanswered"
-                    _question = _rt.strip()[:200]
-            _detail = {
-                "reason": _reason,
-                "agent_type": agent_type or "",
-                "completed_at": completed_at or "",
-                "age_minutes": round(max(age_min, 0), 1),
-            }
-            if _question:
-                _detail["question_text"] = _question
-            findings.append({
-                "kind": "broken_chain",
-                "task_id": tid,
-                "event_seq": 0,
-                "repo_key": repo_key,
-                "issue_id": issue_id,
-                "detail": json.dumps(_detail, ensure_ascii=False),
-                "suggestion": ("任务已结束且完成后再无任何流水线事件：agent 既没交下一棒、"
-                               "也没挂待审核/待澄清。核对是否漏交接；确需人处置则挂 pending-review"),
-            })
-        except Exception as e:  # noqa: BLE001 - 单个任务判定失败不中断整轮巡检
-            log.warning(f"[patrol] no-handoff judge failed task={tid}: {e}")
+                    _rt = _fetch_result_texts([tid]).get(tid, "") or ""
+                except Exception:
+                    _rt = ""
+                if _rt:
+                    try:
+                        _is_question = bool(_rt_patrol.result_looks_like_question(_rt))
+                    except Exception:      # 启发式不可用 → 保守按未交接归因
+                        _is_question = False
+                    if _is_question:
+                        _reason = "question_unanswered"
+                        _question = _rt.strip()[:200]
+                _detail = {
+                    "reason": _reason,
+                    "agent_type": agent_type or "",
+                    "completed_at": completed_at or "",
+                    "age_minutes": round(max(age_min, 0), 1),
+                }
+                if _question:
+                    _detail["question_text"] = _question
+                findings.append({
+                    "kind": "broken_chain",
+                    "task_id": tid,
+                    "event_seq": 0,
+                    "repo_key": repo_key,
+                    "issue_id": issue_id,
+                    "detail": json.dumps(_detail, ensure_ascii=False),
+                    "suggestion": ("任务已结束且完成后再无任何流水线事件：agent 既没交下一棒、"
+                                   "也没挂待审核/待澄清。核对是否漏交接；确需人处置则挂 pending-review"),
+                })
+            except Exception as e:  # noqa: BLE001 - 单个任务判定失败不中断整轮巡检
+                log.warning(f"[patrol] no-handoff judge failed task={tid}: {e}")
+    finally:
+        _EVIDENCE = _prev_evidence
     if timings is not None:
         timings["no_handoff.candidates"] = len(findings)
     return findings
@@ -2138,13 +2192,21 @@ def _run_patrol_once_inner(mode: str) -> dict:
 
     known = _timed("known_set", _known_task_ids)   # S51/R22：轮内一次拉取，双检测共享引用（原两检测各自全表拉同一集合）
     known_episodes = _timed("known_episodes", _known_episodes)   # Issue #5453：episode 维度去重
+    # Issue #6815：窗口快照一次构建，断链/交接缺失双检测共享——纯谓词预过滤只
+    # 分页一遍（原两检测各拉一遍）、批量证据只预取一遍（原仅断链可用）；计时键
+    # 沿用 broken.prefilter / broken.prefetch，零候选与 N 候选轮均可断言。
+    prefiltered = _timed("broken.prefilter", _prefilter_completed_tasks,
+                         cutoff, known, known_episodes)
+    evidence = _timed("broken.prefetch", _build_evidence, prefiltered)
     broken = _timed("broken_chain", lambda: detect_broken_chains(
-        cutoff, known, timings=phase_timings, known_episodes=known_episodes))
+        cutoff, known, timings=phase_timings, known_episodes=known_episodes,
+        prefiltered=prefiltered, evidence=evidence))
     zombies = _timed("zombie", detect_zombies, known)
     dispatch_stalled = _timed("dispatch_stalled", detect_dispatch_stalled, cutoff, known)   # Issue #2327
     # 交接缺失（弱信号）：完成后再无任何事件=彻底停摆；与断链检测同 kind 共用去重。
     no_handoff = _timed("no_handoff", lambda: detect_no_handoff_tasks(
-        cutoff, known, timings=phase_timings, known_episodes=known_episodes))
+        cutoff, known, timings=phase_timings, known_episodes=known_episodes,
+        prefiltered=prefiltered, evidence=evidence))
     # Issue #6483：已合入基线的 Issue 不再产生停滞/断链 finding，避免重复补派唤醒。
     _delivery_cache: dict = {}
     broken = filter_delivered_findings(broken, cache=_delivery_cache)
