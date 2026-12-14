@@ -22,8 +22,10 @@ import time
 
 MAX_BYTES_ENV = "WORKER_LOG_MAX_BYTES"
 BACKUP_COUNT_ENV = "WORKER_LOG_BACKUP_COUNT"
+BOT_BACKUP_COUNT_ENV = "DEVOPS_BOT_LOG_BACKUP_COUNT"
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 DEFAULT_BACKUP_COUNT = 5
+DEFAULT_BOT_BACKUP_COUNT = 30
 
 
 def max_bytes_default() -> int:
@@ -40,6 +42,16 @@ def backup_count_default() -> int:
         val = int(raw) if raw else DEFAULT_BACKUP_COUNT
     except (TypeError, ValueError):
         val = DEFAULT_BACKUP_COUNT
+    return max(1, val)
+
+
+def bot_backup_count_default() -> int:
+    """``devops-bot.log`` 备份份数（默认比 worker.log 的 5 份多，独立 env 可调）。"""
+    try:
+        raw = (os.environ.get(BOT_BACKUP_COUNT_ENV) or "").strip()
+        val = int(raw) if raw else DEFAULT_BOT_BACKUP_COUNT
+    except (TypeError, ValueError):
+        val = DEFAULT_BOT_BACKUP_COUNT
     return max(1, val)
 
 

@@ -180,10 +180,13 @@ if _log_dir_error:
 else:
     try:
         # Issue #6708：按日滚动 + 大小上限双触发（单日日志无界增长受 maxBytes 约束，
-        # 备份名保留日期时间，backupCount=30 份总量）。阈值经 WORKER_LOG_MAX_BYTES 可调。
-        from src.kernel.worker_log_rotation import build_daily_rotating_handler
+        # 备份名保留日期时间）。大小经 WORKER_LOG_MAX_BYTES、份数经
+        # DEVOPS_BOT_LOG_BACKUP_COUNT 可调（默认 256MB / 30 份）。
+        from src.kernel.worker_log_rotation import (
+            build_daily_rotating_handler, bot_backup_count_default)
         _file_handler = build_daily_rotating_handler(
-            os.path.join(LOG_DIR, "devops-bot.log"), backup_count=30)
+            os.path.join(LOG_DIR, "devops-bot.log"),
+            backup_count=bot_backup_count_default())
         _file_handler.setLevel(_LOG_LEVEL)
         _file_handler.setFormatter(_JsonFormatter())
         _file_handler.addFilter(_RequestIdFilter())
