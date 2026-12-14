@@ -58,14 +58,17 @@ def _normalize_skill_dir_bom(skill_dir: str) -> int:
     return changed
 
 
-def _compute_skill_hash(skill_dir: str) -> str:
+def _compute_skill_hash(skill_dir: str, skip_refs=()) -> str:
     if not os.path.isdir(skill_dir):
         return ""
+    _skip = {_norm_rel(r) for r in (skip_refs or ())}
     h = hashlib.sha256()
     for root, dirs, files in os.walk(skill_dir):
         dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", "__MACOSX", ".git"))
         for f in sorted(files):
             rel = os.path.relpath(os.path.join(root, f), skill_dir)
+            if _norm_rel(rel) in _skip:
+                continue
             h.update(rel.encode())
             try:
                 with open(os.path.join(root, f), "rb") as fp:
@@ -76,6 +79,106 @@ def _compute_skill_hash(skill_dir: str) -> str:
             except Exception:
                 pass
     return h.hexdigest()
+
+
+def _norm_rel(rel: str) -> str:
+    """相对路径归一：分隔符统一为 `/`，去掉单个前导 `./`（不能用 lstrip：那是字符集剥离）。"""
+    rel = str(rel or "").replace("\\", "/")
+    return rel[2:] if rel.startswith("./") else rel
+
+
+def _inside(root: str, path: str) -> bool:
+    """path 是否仍在 root 之内（防引用穿越把文件写出技能目录/读出仓库根）。"""
+    try:
+        return os.path.commonpath([os.path.abspath(root), os.path.abspath(path)]) == os.path.abspath(root)
+    except ValueError:
+        return False
+
+
+def _safe_ref(ref: str) -> str:
+    """归一并校验 SKILL.md 里引用的相对路径；非法（`..`/绝对路径/不在 references/ 下）返回空串。
+
+    物化层对同一份引用是 fail-closed（`_normalize_rel_path` 拒绝 `..`），回填层是写盘动作，
+    必须复用同一标准，不能把 SKILL.md 的字符当可信路径。
+    """
+    try:
+        from src.domains.runtime.engine.skill_materialize import _normalize_rel_path
+        norm = _norm_rel(_normalize_rel_path(_norm_rel(ref)))
+    except Exception:
+        return ""
+    return norm if norm.startswith("references/") else ""
+
+
+def _cited_refs(skill_dir: str) -> list:
+    """SKILL.md 正文里引用到的 references/ 相对路径（已归一；非法引用直接丢弃）。"""
+    from src.domains.runtime.engine.skill_materialize import parse_skill_md_references
+    md = os.path.join(skill_dir, "SKILL.md")
+    if not os.path.isfile(md):
+        return []
+    refs = []
+    for ref in parse_skill_md_references(md):
+        norm = _safe_ref(ref)
+        if norm and norm not in refs:
+            refs.append(norm)
+    return refs
+
+
+def _backfilled_refs(skill_dir: str, repo_root: str, baseline_dir: str = "") -> frozenset:
+    """本轮回填产物：本地存在、基线目录没有、且与仓库根同路径文件字节一致。
+
+    三个条件缺一不可——`baseline_dir`（目录同步的远端源）也有该文件，说明它是技能自带的
+    合法副本，必须继续参与哈希；否则两侧哈希口径不对称（远端计入、本地剔除），该技能每轮
+    都被判内容有变而整目录重拷。仓库根片段更新后本地副本不再一致，也自动退出该集合。
+    """
+    if not (repo_root and os.path.isdir(skill_dir)):
+        return frozenset()
+    out = set()
+    for ref in _cited_refs(skill_dir):
+        local = os.path.join(skill_dir, ref)
+        canon = os.path.join(repo_root, ref)
+        if baseline_dir and os.path.exists(os.path.join(baseline_dir, ref)):
+            continue
+        if not (os.path.isfile(local) and os.path.isfile(canon)):
+            continue
+        try:
+            if os.path.getsize(local) != os.path.getsize(canon):
+                continue
+            with open(local, "rb") as a, open(canon, "rb") as b:
+                if a.read() == b.read():
+                    out.add(ref)
+        except OSError as exc:  # 读失败按“非回填产物”处理，继续比对其它引用
+            logger.debug(f"skill sync: compare repo ref {ref} for {skill_dir} failed: {exc}")
+    return frozenset(out)
+
+
+def _backfill_refs_into(skill_dir: str, repo_root: str) -> int:
+    """把 SKILL.md 引用、仓库根存在、技能目录缺失的共享片段回填进技能目录。
+
+    grape-skills 允许技能的 SKILL.md 直接引用仓库根 `references/<name>` 的公共片段
+    （临时目录 snippet、公共 runbook 等）。这种引用不属于任何技能目录，目录同步与
+    OBS 打包都不会带上它；而物化校验要求被引用的文件必须在包内，缺一个就整包回滚、
+    技能等于没注入。判定按「SKILL.md 引用清单 + 仓库根是否存在」进行，不在代码里维护
+    文件名名单：仓库新增共享片段不需要改平台代码。
+    """
+    if not (repo_root and os.path.isdir(skill_dir)):
+        return 0
+    filled = 0
+    for ref in _cited_refs(skill_dir):
+        src = os.path.join(repo_root, ref)
+        dst = os.path.join(skill_dir, ref)
+        if not _inside(repo_root, src) or not _inside(skill_dir, dst):
+            logger.warning(f"skill sync: out-of-tree repo ref skipped: {ref}")
+            continue
+        if os.path.exists(dst) or not os.path.isfile(src):
+            continue
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+            filled += 1
+            logger.info(f"skill sync: backfilled repo ref {ref} into {os.path.basename(skill_dir)}")
+        except OSError as exc:
+            logger.warning(f"skill sync: backfill {ref} into {skill_dir} failed: {exc}")
+    return filled
 
 
 def _pack_skill_zip(skill_dir: str) -> bytes:
@@ -241,7 +344,7 @@ def _sync_skills_to_db(data: dict) -> int:
     return count
 
 
-async def sync_official_skills_to_obs() -> dict:
+async def sync_official_skills_to_obs(repo_root: str = "") -> dict:
     from src.domains.runtime.storage import get_storage, skill_key, zip_cache_put, mem_cache_invalidate
     from src.domains.mgmt.public import get_skill_content_hash, update_skill_content_hash
 
@@ -267,6 +370,11 @@ async def sync_official_skills_to_obs() -> dict:
             if not os.path.isdir(skill_dir):
                 logger.debug(f"skill dir not found: {skill_name}, skip")
                 continue
+
+        # 打包前回填仓库根被引用的共享片段（与打包同一目录/同一键集，缺文件即整包回滚）
+        if repo_root:
+            result["shared_refs_filled"] = result.get("shared_refs_filled", 0) + \
+                _backfill_refs_into(skill_dir, repo_root)
 
         loop = asyncio.get_running_loop()
         # Issue #3229：先做 BOM 归一化，确保 OBS zip 打包的是无 BOM 的字节流；
@@ -501,7 +609,7 @@ async def sync_official_skills() -> dict:
 
     result = {"json_merged": 0, "dirs_synced": 0, "dirs_skipped": 0, "db_synced": 0,
               "obs_added": 0, "obs_updated": 0, "obs_skipped": 0, "stale_skill": 0,
-              "version_refreshed": 0}
+              "version_refreshed": 0, "shared_refs_filled": 0}
     _cycle_start = _time.monotonic()
 
     # §3.5 whole-body try/finally：唯一清理点，覆盖所有退出路径
@@ -573,7 +681,11 @@ async def sync_official_skills() -> dict:
                                 remote_hash = _compute_skill_hash(remote_skill_dir)
                                 if not remote_hash:
                                     continue
-                                local_hash = _compute_skill_hash(local_skill_dir)
+                                # 已按仓库根回填的片段不参与目录比对：远端天然没有它，
+                                # 本地回填后也不该被判为“内容有变”而反复重拷。
+                                _skip_refs = _backfilled_refs(local_skill_dir, repo_root, remote_skill_dir)
+                                remote_hash = _compute_skill_hash(remote_skill_dir, _skip_refs)
+                                local_hash = _compute_skill_hash(local_skill_dir, _skip_refs)
                                 if remote_hash == local_hash:
                                     if _normalize_skill_dir_bom(local_skill_dir):
                                         logger.info(f"skill sync: normalized BOM in local dir {skill_name}")
@@ -634,9 +746,10 @@ async def sync_official_skills() -> dict:
             outer_lock_held = await _renew_stage_lock("OBS step")
         if outer_lock_held:
             try:
-                obs_result = await sync_official_skills_to_obs()
+                obs_result = await sync_official_skills_to_obs(repo_root or "")
                 result["obs_added"] = obs_result.get("added", 0)
                 result["obs_updated"] = obs_result.get("updated", 0)
+                result["shared_refs_filled"] = obs_result.get("shared_refs_filled", 0)
                 result["obs_skipped"] = obs_result.get("skipped", 0)
             except Exception as e:
                 logger.exception(f"skill sync: OBS sync failed: {e}")
