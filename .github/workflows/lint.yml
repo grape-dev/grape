@@ -692,6 +692,14 @@ jobs:
                             tests/api/test_runtime_write_primitive.py::test_credential_usage_log_prune_two_step_per_page \
                             tests/api/test_runtime_write_primitive.py::test_credential_usage_log_prune_no_rows_is_noop
 
+      - name: "latest_task_messages warn throttle regression (issue #5271)"
+        # Issue #5271：失败留痕按 task_id 时间窗限频 + 节流表有界淘汰 + env 解析回退。
+        # 本 job 逐文件列举且无全量 pytest 兜底——未登记则「限频 / 有界 / 成功重置 /
+        # 非有限回退」被改坏都不会变红。与 PR 描述「测试」段同一命令，可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5271_latest_task_messages_routing.py \
+                            tests/kernel/test_issue_3759_log_dedupe.py
+
       - name: Redispatch plugin event emit regression (issue #4442)
         # Issue #4442：重派（sync 路由 / AnyIO 线程池线程）里 get_event_loop() 抛 RuntimeError
         # 被整体吞掉 → plugin 模式 pipeline/node/requeued 零 emit 且无指标（生产 24h 4 次）。
