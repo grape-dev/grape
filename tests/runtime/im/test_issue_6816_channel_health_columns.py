@@ -73,8 +73,6 @@ class _FakeMyConn:
         self.committed = 0
 
     def execute(self, sql, params=None):
-        if sql.strip().upper().startswith("PRAGMA"):
-            raise RuntimeError("PRAGMA is not valid MySQL syntax")
         return self._cursor.execute(sql, params)
 
     def cursor(self):
@@ -87,8 +85,9 @@ class _FakeMyConn:
         pass
 
 
-def _load_migration_011():
-    return engine_wiring._load_migration_011()
+def _mig_011():
+    return engine_wiring._load_migration_script(
+        engine_wiring._MIGRATION_011_PATH, "migrations_011")
 
 
 # ---------------------------------------------------------------- 011 · IM 引擎启动链
@@ -117,7 +116,7 @@ def test_startup_migration_failure_is_logged_not_raised(tmp_path, monkeypatch):
     conn.commit()
     conn.close()
 
-    mig = _load_migration_011()
+    mig = _mig_011()
     calls = {"n": 0}
 
     def _boom(conn):
@@ -125,10 +124,16 @@ def test_startup_migration_failure_is_logged_not_raised(tmp_path, monkeypatch):
         raise RuntimeError("simulated ALTER failure")
 
     monkeypatch.setattr(mig, "ensure_owner_last_ok_columns", _boom)
-    monkeypatch.setattr(engine_wiring, "_load_migration_011", lambda: mig)
-    # 失败只告警，不阻断启动链其余迁移
+    orig = engine_wiring._load_migration_script
+
+    def _fake_load(path_, name_):
+        return mig if name_ == "migrations_011" else orig(path_, name_)
+
+    monkeypatch.setattr(engine_wiring, "_load_migration_script", _fake_load)
+    # 失败只告警，不阻断启动链其余迁移；stats 可感知 011 失败
     stats = engine_wiring.run_startup_migration(path)
     assert stats["backfill"] == "moved-to-002_drop_legacy_im"
+    assert "simulated ALTER failure" in stats["migration_011"]["error"]
     assert calls["n"] == 1
 
 
@@ -136,9 +141,22 @@ def test_011_table_absent_is_noop(tmp_path):
     path = str(tmp_path / "fresh.db")
     conn = sqlite3.connect(path)   # 无表：新库由建表 DDL 直带列，011 不建表
     try:
-        assert _load_migration_011().ensure_owner_last_ok_columns(conn) == []
+        assert _mig_011().ensure_owner_last_ok_columns(conn) == []
     finally:
         conn.close()
+
+
+class _FailingProbeConn:
+    """探列本身炸掉（连接级故障）；非 sqlite → 走 information_schema 分支并传播。"""
+
+    def execute(self, sql, params=None):
+        raise RuntimeError("connection broken")
+
+
+def test_011_probe_failure_raises_not_silent():
+    # 探列失败必须 raise（可区分/可观测），不得吞错成「表不在本库」静默跳过补列
+    with pytest.raises(RuntimeError):
+        _mig_011().ensure_owner_last_ok_columns(_FailingProbeConn())
 
 
 # ---------------------------------------------------------------- 011 · 落库读回（1054 消失）
@@ -157,11 +175,10 @@ def test_health_state_persists_after_backfill(tmp_path):
     states = store.load()                     # 补列前此处恒 1054 → {}
     assert states == {}
 
-    tracker_store = store
     from src.domains.runtime.im.channel_health import ChannelHealthTracker
 
     clock = {"now": 1_000_000.0}
-    tracker = ChannelHealthTracker(store=tracker_store, instance_id="host-1",
+    tracker = ChannelHealthTracker(store=store, instance_id="host-1",
                                    clock=lambda: clock["now"])
     tracker.record_pause("inst-1", "wechat", reason="ret=-14",
                          next_retry_at=clock["now"] + 3600)
@@ -177,7 +194,7 @@ def test_health_state_persists_after_backfill(tmp_path):
 # ---------------------------------------------------------------- 011 · MySQL 探列分支
 
 def test_011_mysql_probe_and_alter():
-    mig = _load_migration_011()
+    mig = _mig_011()
     cursor = _FakeMyCursor(columns=["installation_id", "channel_type"])
     conn = _FakeMyConn(cursor)
 
@@ -192,7 +209,7 @@ def test_011_mysql_probe_and_alter():
 
 
 def test_011_mysql_idempotent_when_columns_present():
-    mig = _load_migration_011()
+    mig = _mig_011()
     cursor = _FakeMyCursor(columns=["installation_id", "owner_id", "last_ok_at"])
     conn = _FakeMyConn(cursor)
 

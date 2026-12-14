@@ -33,22 +33,23 @@ if _REPO_ROOT not in sys.path:
 
 # 列定义单一来源：平台迁移 202612110002（勿在本文件复制 DDL 片段，防漂移）。
 from src.domains.runtime.migrations.channel_health_owner_last_ok import COLUMNS, TABLE  # noqa: E402
+from src.kernel.db_health import is_sqlite_conn  # noqa: E402
 
 
 def _columns(conn, table: str) -> list:
-    """列名列表（sqlite PRAGMA / MySQL 走 information_schema 探测）。"""
-    try:
+    """列名列表；表不在本库返回空列表，探列本身失败 raise（不吞错）。
+
+    后端判别走 ``is_sqlite_conn``（含 SelfHealingSQLiteDB 代理），SQLite 走
+    PRAGMA table_info、其余走 information_schema；探列异常向上传播，由调用方
+    区分「表不在本库」（空列表）与「探列失败」（异常），不静默混同。
+    """
+    if is_sqlite_conn(conn):
         return [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
-    except Exception:
-        pass
-    try:
-        rows = conn.execute(
-            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", (table,)
-        ).fetchall()
-        return [r[0] for r in rows]
-    except Exception:
-        return []
+    rows = conn.execute(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", (table,)
+    ).fetchall()
+    return [r[0] for r in rows]
 
 
 def ensure_owner_last_ok_columns(conn) -> list:
@@ -60,7 +61,7 @@ def ensure_owner_last_ok_columns(conn) -> list:
     """
     existing = _columns(conn, TABLE)
     if not existing:
-        _log.info("[011] %s 不在本库或无列可探（新库由建表 DDL 直带列）", TABLE)
+        _log.info("[011] %s 不在本库（新库由建表 DDL 直带列）", TABLE)
         return []
     added: list = []
     for name, ddl in COLUMNS:
@@ -97,10 +98,7 @@ def main() -> int:
         print(f"backend={backend} table={TABLE} added={added or 'nothing (idempotent)'}")
         return 0
     finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        conn.close()
 
 
 if __name__ == "__main__":

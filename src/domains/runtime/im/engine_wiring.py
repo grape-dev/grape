@@ -165,42 +165,19 @@ def engine_mode() -> str:
 
 
 
+def _load_migration_script(path: str, module_name: str):
+    """按路径加载 scripts/migrations/ 下的迁移模块（spec/loader 缺失返回 None）。"""
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(module_name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _load_migration_module():
-    spec = importlib.util.spec_from_file_location("migrations_001", _MIGRATION_PATH)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("migrations_001", module)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_migration_004():
-    spec = importlib.util.spec_from_file_location("migrations_004", _MIGRATION_004_PATH)
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("migrations_004", module)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_migration_005():
-    spec = importlib.util.spec_from_file_location("migrations_005", _MIGRATION_005_PATH)
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("migrations_005", module)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_migration_011():
-    spec = importlib.util.spec_from_file_location("migrations_011", _MIGRATION_011_PATH)
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("migrations_011", module)
-    spec.loader.exec_module(module)
-    return module
+    return _load_migration_script(_MIGRATION_PATH, "migrations_001")
 
 
 def run_startup_migration(db_path: str) -> dict:
@@ -221,13 +198,13 @@ def run_startup_migration(db_path: str) -> dict:
             from src.domains.runtime.schema_ddl import _CHANNEL_HEALTH_DDL
             conn.execute(_CHANNEL_HEALTH_DDL)
         try:
-            mig004 = _load_migration_004()
+            mig004 = _load_migration_script(_MIGRATION_004_PATH, "migrations_004")
             if mig004 is not None:
                 mig004.ensure_notify_outbox_columns(conn)
         except Exception as e:
             log.warning("[startup-migration] 004 notify outbox columns failed: %s", e)
         try:
-            mig005 = _load_migration_005()
+            mig005 = _load_migration_script(_MIGRATION_005_PATH, "migrations_005")
             if mig005 is not None:
                 mig005.ensure_purge_index(conn)
         except Exception as e:
@@ -236,19 +213,23 @@ def run_startup_migration(db_path: str) -> dict:
         # 必须跑在本连接上：MySQL 分库（GRAPE_IM_DB_NAME）时平台迁移 202612110002
         # 跑的是平台库，永远补不到 IM 引擎读写的库；也不走 should_skip——本进程
         # 就是该表读写方，跳过即回到「列缺恒 1054」。
+        mig_011 = {"added": [], "error": None}
         try:
-            mig011 = _load_migration_011()
+            mig011 = _load_migration_script(_MIGRATION_011_PATH, "migrations_011")
             if mig011 is not None:
                 added = mig011.ensure_owner_last_ok_columns(conn)
+                mig_011["added"] = added
                 if added:
                     log.info("[startup-migration] 011 channel health columns added: %s", added)
         except Exception as e:
+            mig_011["error"] = str(e)
             log.warning("[startup-migration] 011 channel health columns failed: %s", e)
         # （已移除）conn.execute(_MESSAGE_TABLE) —— 见文件头说明：渠道入站消息表归 mgmt，
-        # 本进程不再建表；此处 commit 保留，用于上面 004/005/011 三个本域迁移的落库。
+        # 本进程不再建表；此处 commit 保留，用于上列 004/005/011 迁移的落库。
         conn.commit()
         return {"user": 0, "repo": 0, "installations": [],
-                "backfill": "moved-to-002_drop_legacy_im"}
+                "backfill": "moved-to-002_drop_legacy_im",
+                "migration_011": mig_011}
     finally:
         try:
             conn.close()
@@ -377,11 +358,11 @@ def ensure_channel_schema(conn) -> None:
 
 
 def ensure_notify_outbox_schema(conn) -> list:
-    mig004 = _load_migration_004()
+    mig004 = _load_migration_script(_MIGRATION_004_PATH, "migrations_004")
     added = mig004.ensure_notify_outbox_columns(conn) if mig004 is not None else []
     # 005：保留期清理/未送达查询所需的 (status, updated_at) 索引（幂等，失败只告警）
     try:
-        mig005 = _load_migration_005()
+        mig005 = _load_migration_script(_MIGRATION_005_PATH, "migrations_005")
         if mig005 is not None:
             mig005.ensure_purge_index(conn)
     except Exception as e:
