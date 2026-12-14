@@ -486,16 +486,13 @@ touch {marker_done}
         """平台资产根目录（repo 外，Issue #5452）。"""
         return getattr(self, "_ASSET_DIR", "")
 
-
     @property
     def project_info_dir(self):
         return getattr(self, "_PROJECT_INFO_DIR", "")
 
-
     @property
     def knowledge_dir(self):
         return getattr(self, "_KNOWLEDGE_DIR", "")
-
 
     def upload_skill(self, obs_url: str) -> None:
         """下载并解压 skill zip 到沙箱内 repo 外资产目录。

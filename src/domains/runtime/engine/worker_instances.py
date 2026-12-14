@@ -249,8 +249,7 @@ def _describe(instance: dict) -> str:
 
 
 def build_conflict(credential_uid: str, credential_name: str,
-                   credential_id: int, instances: list[dict],
-                   current_key: str) -> dict | None:
+                   instances: list[dict], current_key: str) -> dict | None:
     """Return the diagnostic payload when more than one instance is active.
 
     ``current_key`` lets the message name the caller's own instance separately from
@@ -280,8 +279,7 @@ def build_conflict(credential_uid: str, credential_name: str,
 
 
 def record_registration(c, credential_uid: str, credential_name: str, *,
-                        credential_id: int = 0, instance_id: str = "",
-                        device_name: str = "", host_name: str = "",
+                        instance_id: str = "", device_name: str = "", host_name: str = "",
                         workdir: str = "", pid: int = 0,
                         now_epoch: int | None = None) -> dict:
     """Record a register as this instance's lease and report same-credential conflicts."""
@@ -295,7 +293,7 @@ def record_registration(c, credential_uid: str, credential_name: str, *,
         metrics_instance("ledger_failed")
         raise
     metrics_instance("registered")
-    conflict = build_conflict(credential_uid, credential_name, credential_id,
+    conflict = build_conflict(credential_uid, credential_name,
                               instances, key)
     if conflict:
         metrics_instance("conflict")
