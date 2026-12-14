@@ -130,6 +130,12 @@ jobs:
         # CI 无入口，自愈五条件与 dispatch_blocked 两向断言静默回归不可见。
         run: |
           python -m pytest -q tests/runtime/test_issue_4848_sandbox_health_selfheal.py
+      - name: "Issue #6666 sandbox template provider filter regression (pytest)"
+        # PR #3646 QA F1/REQ-D15：回归套件未登记 CI 清单，合入后 INSERT 实参
+        # 对齐与 ?provider= 归一过滤的回归不在 CI 变红。修复本体已由 PR #3684
+        # 落 dev，本套件是仓内守卫；#6783 记录同族残留消费面。
+        run: |
+          python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.
