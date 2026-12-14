@@ -126,3 +126,14 @@ SQL 会打到错误的库，得到 `ERROR 1146 (table doesn't exist)`，而这�
 3. 本文件是 `table_ownership.json` 里 `_comment` 指名的裁决记录，缺失时归属争议无从追溯。
 4. 本文件只写**代码口径**（表名、域、模块路径、规则）：不写环境拓扑、主机地址、部署路径、
    备份文件名与数据行数；运维台账留在私有运维仓。
+
+## 登记：插件调用审计表跨域只读视图（2026-12-15，insight，Issue #6817）
+
+| 表 | 归属 | 代码消费域实测 | SQL 落点 | DDL 落点 |
+|---|---|---|---|---|
+| `grape_t_plugin_call_logs` | **mgmt**（不变） | insight（`src/domains/insight/observability/plugin_audit.py`，经 `db_registry` 的 mgmt 域路由连接读/写） | mgmt | `src/api/db_setup.py` `_NEW_TABLES`（mgmt 进程建表） |
+
+依据：审计行由 mgmt 的 `plugin_exec.py::_audit` 产出（数据产出方优先，归属保持 mgmt）；
+insight 观测模块分库后进程库里无此表（读/写恒 1146 被吞成空结果）。views 段声明
+insight 只读视图是部署侧同步视图（`sync_domain_views.py`）的依据；代码侧统一走
+`db_registry.cursor_for("mgmt")` 域路由连接，mgmt 连接不可用时告警短路、不回落进程库。
