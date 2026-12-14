@@ -45,6 +45,7 @@ export default defineConfig({
           'skills-view': /^skills-[vV]iew-.*\.css$/,
           'chat-view': /^chat-[vV]iew-.*\.css$/,
           'account-view': /^account-[vV]iew-.*\.css$/,
+          'permissions-view': /^[pP]ermissions-[vV]iew-.*\.css$/,
           'onboarding-view': /^[oO]nboarding-[vV]iew-.*\.css$/,
           // 共享组件（跨两个 entry 使用 → Vite 拆成独立 CSS chunk，必须给稳定名让 entry 引）
           'bind-dialog': /^BindDialog-.*\.css$/,

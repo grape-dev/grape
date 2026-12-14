@@ -31,10 +31,13 @@
               </select>
             </div>
             <div class="perm-caps">
-              <label v-for="c in roleCaps" :key="c.code" class="perm-cap">
-                <input type="checkbox" :value="c.code" v-model="picked" />
-                <span>{{ c.name_zh || c.code }}<small>{{ c.code }} · {{ c.mutating ? '写' : '读' }}</small></span>
-              </label>
+              <template v-for="g in grouped(roleCaps)" :key="g.name">
+                <div class="perm-cat">{{ g.name }}</div>
+                <label v-for="c in g.items" :key="c.code" class="perm-cap">
+                  <input type="checkbox" :value="c.code" v-model="picked" />
+                  <span>{{ c.name_zh || c.code }}<small>{{ c.code }} · {{ c.mutating ? '写' : '读' }}</small></span>
+                </label>
+              </template>
             </div>
             <div class="perm-actions">
               <button class="bt bt-p" :disabled="!roleCode || !picked.length" @click="saveRole">保存角色</button>
@@ -144,10 +147,13 @@
               <input v-if="keyScopeKind === 'repo'" v-model.trim="keyRepo" class="ipt" list="permRepoList" placeholder="仓库名" />
             </div>
             <div class="perm-caps">
-              <label v-for="c in keyCaps" :key="c.code" class="perm-cap">
-                <input type="checkbox" :value="c.code" v-model="keyPicked" />
-                <span>{{ c.name_zh || c.code }}<small>{{ c.code }} · {{ c.mutating ? '写' : '读' }}</small></span>
-              </label>
+              <template v-for="g in grouped(keyCaps)" :key="g.name">
+                <div class="perm-cat">{{ g.name }}</div>
+                <label v-for="c in g.items" :key="c.code" class="perm-cap">
+                  <input type="checkbox" :value="c.code" v-model="keyPicked" />
+                  <span>{{ c.name_zh || c.code }}<small>{{ c.code }} · {{ c.mutating ? '写' : '读' }}</small></span>
+                </label>
+              </template>
             </div>
             <div class="perm-actions">
               <button class="bt bt-p" @click="saveKey">保存授权</button>
@@ -222,6 +228,17 @@ const isPersonal = computed(() => !!currentOrg.value.is_personal)
 const orgDesc = computed(() => (currentOrg.value.name || currentOrg.value.slug || orgId.value) + (isPersonal.value ? ' · 个人空间' : ''))
 const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
 const keyCaps = computed(() => caps.value.filter((c) => c.domain === keyScopeKind.value))
+
+function grouped(list) {
+  const out = []
+  const by = new Map()
+  for (const c of list) {
+    const name = c.category || c.resource || '其他'
+    if (!by.has(name)) { by.set(name, []); out.push({ name, items: by.get(name) }) }
+    by.get(name).push(c)
+  }
+  return out
+}
 
 function scopeOf(kind, repo) {
   return kind === 'repo' ? `org:${orgId.value}/repo:${repo}` : `org:${orgId.value}`
@@ -359,6 +376,8 @@ async function verify() {
 }
 onMounted(async () => {
   try {
+    const el = document.getElementById('pageTitle')
+    if (el) el.textContent = '权限设置'
     const r = await call('GET', '/orgs')
     orgs.value = r.orgs || r.items || (Array.isArray(r) ? r : [])
     if (!orgId.value || !orgs.value.some((o) => o.id === orgId.value)) orgId.value = (orgs.value[0] || {}).id || ''
@@ -374,6 +393,7 @@ onMounted(async () => {
 .perm-caps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 2px 16px; max-height: 320px; overflow: auto; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }
 .perm-cap { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; padding: 5px 2px; color: var(--t); }
 .perm-cap small { display: block; color: var(--t2); font-size: 11px; }
+.perm-cat { grid-column: 1 / -1; padding: 8px 0 2px; border-bottom: 1px solid var(--b); color: var(--t2); font-size: 12px; font-weight: 600; }
 .perm-actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
 .perm-detail { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--bg); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .perm-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: rgba(0,113,227,.08); color: var(--a); font-size: 12px; }
