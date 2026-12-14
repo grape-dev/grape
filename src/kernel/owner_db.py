@@ -19,8 +19,10 @@
   2) 当前进程域 == 目标域（或单库拓扑无 DSN）→ 回落 session_manager.db（零回归）；
   3) 其它 → 同样回落进程库（宁可保持旧行为，也不抛错阻断调用方）。
 
-锁：每个域一把进程级 RLock（与 session_manager.db_lock 的用法对齐），
-用于保护「多语句 + commit」这类需要串行化的段落；单条读写不需要它。
+锁：用于保护「多语句 + commit」这类需要串行化的段落；单条读写不需要它。
+连接落到进程主库时（单库/共库、跨域缺 DSN、连接失败回落）与全仓直持
+`session_manager.db_lock` 的调用方共用同一对象；只有走该域自有连接时才是
+该域独立的进程级 RLock。
 """
 from __future__ import annotations
 
@@ -213,9 +215,36 @@ def owner_lock(domain: str) -> "TrackedRLock":
         return _locks[dom]
 
 
+def _resolves_to_process_db(domain: str) -> bool:
+    """该域的连接是否最终落到进程主库（与 ``_OwnerDB._conn`` 同一解析结果）。
+
+    ``db_registry.domain_db`` 在单库/共库拓扑、跨域缺 DSN、DSN 配置但连接失败、
+    以及目标域就是当前进程域时都可能回落 ``session_manager.db``；这些情形都必须
+    与全仓直接持 ``session_manager.db_lock`` 的调用方共用同一把锁，否则同一连接上
+    仍有了一对互不互斥的影子锁。
+    """
+    from src.kernel import db_registry
+    try:
+        conn = db_registry.domain_db(domain)
+    except Exception:  # noqa: BLE001 - 解析失败一律回落进程库，与 _conn 同语义
+        return True
+    if conn is None:
+        return True
+    from src.kernel.session_manager import db as _process_db
+    return conn is _process_db
+
+
 def db_pair(domain: str) -> tuple[_OwnerDB, "TrackedRLock"]:
-    """便捷组合：`db, db_lock = db_pair("insight")`。"""
-    return owner_db(domain), owner_lock(domain)
+    """便捷组合：`db, db_lock = db_pair("insight")`。
+
+    锁选择与连接解析同源：连接回落进程库时返回 ``session_manager.db_lock``
+    （与直持该锁的调用方互斥），走该域自有连接时返回域级 ``owner_lock``。
+    """
+    db = owner_db(domain)
+    if _resolves_to_process_db(domain):
+        from src.kernel.session_manager import db_lock
+        return db, db_lock
+    return db, owner_lock(domain)
 
 
 __all__ = ["owner_db", "owner_lock", "db_pair", "require_owner", "db_pair_strict",

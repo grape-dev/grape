@@ -108,8 +108,8 @@ def _resolve_repo_key(repo: str) -> str:
                             _rks).fetchone()
             if row:
                 return row[0]
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning(f"_resolve_repo_key failed repo={repo}: {type(exc).__name__}: {exc}")
     return rk
 
 
