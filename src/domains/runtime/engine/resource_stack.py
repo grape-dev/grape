@@ -23,7 +23,23 @@ PROCESS_STATUS_UNKNOWN = "unknown"
 
 # Issue #6260：摘要只在输出足够大（尾部 N 行可能漏掉关键行）时生成，避免每轮回读
 # 都扫大文件。只读尾部有限字节——关键行（refs 更新、错误、守卫阻断）总在末尾附近。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：既有常量（Issue #6260 后台化命令回读摘要阈值），非本批新增
+#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
+#   3. 影响面：摘要生成的最小输出大小；输出小于此值不生成摘要，避免每轮回读
+#      都扫大文件；过大→小输出也漏掉关键行，过小→频繁扫描开销
+#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
+#   5. 定案证据：<undecided: 需要后台命令输出大小分布与关键行位置实测来收敛
+#      阈值（过小→频繁摘要扫描开销，过大→小输出漏掉关键行）>
 _SUMMARY_MIN_BYTES = 64 * 1024
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：既有常量（Issue #6260 摘要扫描窗口上限），非本批新增
+#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
+#   3. 影响面：摘要扫描的最大字节数；只读尾部此范围内寻找关键行
+#      （refs 更新、错误、守卫阻断）；过大→扫描开销增大，过小→漏掉末尾关键行
+#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
+#   5. 定案证据：<undecided: 需要后台命令输出尾部关键行分布实测来收敛窗口
+#      （过小→关键行在扫描窗口外被漏掉，过大→单次扫描 IO 开销增大）>
 _SUMMARY_SCAN_BYTES = 256 * 1024
 _BRANCH_GUARD_RE = re.compile(
     r"branch-guard|push blocked|blocked push|pre-push.*(?:block|reject)", re.IGNORECASE)
