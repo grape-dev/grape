@@ -225,8 +225,8 @@ PENDING_NO_SESSION_TIMEOUT_SECONDS = int(
 # recover-orphans 同一口径（CLAIM_NO_SESSION_FAIL_SECONDS，默认 90s）。此前这里用的是
 # 600s 的 PENDING_NO_SESSION_TIMEOUT，比认领侧晚 6 倍才重派，同一坏引擎在长窗口内可反复
 # 认领卡住。无会话即引擎根本没起来，90s 足够定论。
-CLAIM_NO_SESSION_FAIL_SECONDS = int(
-    os.environ.get("CLAIM_NO_SESSION_FAIL_SECONDS", "90"))
+# 统一通过 failure_info.claim_no_session_fail_seconds() 读取（调用时读 env，
+# 避免 import 固化后与 runtime.py / failure_info.py 分叉）。
 
 # 自报已到、引擎流结束信号丢失时的收敛：没有额外宽限数值，判据就是「执行流已静默超过活跃窗」。
 # 设计上任务终态由 stream_end 定案、self_report 只记结论（tasks.py /tasks/complete 返回
@@ -2665,6 +2665,8 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
                                 pool_type: str, agent_type: str, errs: list,
                                 original_reason: str) -> bool:
     from src.domains.runtime.engine.transient_retry import TASK_ERROR_SLOTS
+    from src.domains.runtime.agents.failure_info import claim_no_session_fail_seconds
+    _CLAIM_NO_SESSION_FAIL_SECONDS = claim_no_session_fail_seconds()
     _now = datetime.now(timezone.utc).isoformat()
     _tag = (pool_tag or agent_type or "").strip()
     _ptype = (pool_type or agent_type or "").strip()
@@ -2694,7 +2696,7 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
             note_no_session_blacklist(
                 c, int(rid),
                 detail=f"task {tid} no engine session for "
-                       f">{CLAIM_NO_SESSION_FAIL_SECONDS}s (pending_self_report)")
+                       f">{_CLAIM_NO_SESSION_FAIL_SECONDS}s (pending_self_report)")
         except Exception as _be:
             log.debug(f"sweeper: no-session blacklist runtime {rid} failed: {_be}")
     _pool_reset = []
@@ -2737,7 +2739,7 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
         except Exception:
             pass
         log.info(f"sweeper: task {tid} no engine session after "
-                 f"{CLAIM_NO_SESSION_FAIL_SECONDS}s -> redispatched once "
+                 f"{_CLAIM_NO_SESSION_FAIL_SECONDS}s -> redispatched once "
                  f"(pool_tag={_tag or '-'}, pool_type={_ptype or '-'}, Issue #3635)")
         return True
     except Exception as _e:
@@ -2752,25 +2754,27 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
 def _sweep_pending_self_report_timeouts() -> int:
     from src.domains.runtime.engine.service import update_task_status
     from src.api.event_store import update_event_complete
+    from src.domains.runtime.agents.failure_info import claim_no_session_fail_seconds
+    _CLAIM_NO_SESSION_FAIL_SECONDS = claim_no_session_fail_seconds()
     _cutoff_ts = datetime.now(timezone.utc).timestamp() - PENDING_SELF_REPORT_TIMEOUT_SECONDS
     # 「从未真正执行」的短阈值：pending_self_report + runtime_session_id 为空
     # （引擎会话从没建起来）说明任务被认领后根本没跑，不必等 90 分钟自报窗口。
     # 实测：116 上残留的旧代码 agent 抢到任务后既不建会话也不产出消息，事件层 sweeper
     # 30 分钟就判 failed，而任务要挂 90 分钟 —— 需求在「处理中」白白多躺一小时。
-    _cutoff_short = datetime.now(timezone.utc).timestamp() - CLAIM_NO_SESSION_FAIL_SECONDS
+    _cutoff_short = datetime.now(timezone.utc).timestamp() - _CLAIM_NO_SESSION_FAIL_SECONDS
     _now = datetime.now(timezone.utc).isoformat()
     _reason = (f"[PENDING_SELF_REPORT_TIMEOUT] worker 在 {PENDING_SELF_REPORT_TIMEOUT_SECONDS}s 内未自报完成/失败"
                f"且执行流静默超 {_PENDING_STREAM_ACTIVE_WINDOW_SECONDS}s"
                f"（pending_self_report 超时），判 timeout_failed")
     _reason_no_session = (f"[PENDING_NO_SESSION_TIMEOUT] 任务认领后没有留下任何执行痕迹"
                           f"（runtime_session_id/issue 会话指针为空、task_messages 无记录），"
-                          f"{CLAIM_NO_SESSION_FAIL_SECONDS}s 内无任何进展，判 timeout_failed"
+                          f"{_CLAIM_NO_SESSION_FAIL_SECONDS}s 内无任何进展，判 timeout_failed"
                           f" —— 通常意味着认领方跑的是旧代码或引擎 spawn 失败")
     # Issue #3635：已自动重派一次仍无会话 → 终态（不再重派，审计可追溯）。
     _reason_no_session_after_redispatch = (
         f"[PENDING_NO_SESSION_TIMEOUT] 任务认领后无执行痕迹，已按 Issue #3635 自动重派 "
         f"{NO_SESSION_REDISPATCH_MAX} 次仍无任何进展（再次超过 "
-        f"{CLAIM_NO_SESSION_FAIL_SECONDS}s），判 timeout_failed")
+        f"{_CLAIM_NO_SESSION_FAIL_SECONDS}s），判 timeout_failed")
     _reason_self_reported = (f"[SELF_REPORTED_STREAM_LOST] agent 已自报结构化结论，但引擎流结束"
                              f"信号（stream_end）未送达且执行流已静默超 "
                              f"{_PENDING_STREAM_ACTIVE_WINDOW_SECONDS}s，按自报结论收敛为 completed"

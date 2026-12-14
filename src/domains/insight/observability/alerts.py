@@ -277,7 +277,7 @@ SEED_RULES: List[Dict[str, Any]] = [
     {
         "name": "gsb_write_ambiguous_brownout", "kind": "metric", "level": "platform",
         "metric": "gsb_write_ambiguous_instances",
-        "comparator": "gt", "threshold": 1, "window_sec": 600, "for_sec": 0,
+        "comparator": "gt", "threshold": 1, "window_sec": 600, "for_sec": 300,
         "severity": "important", "seed_source": "GrapeGsbWriteAmbiguousBrownout",
         "description": "写歧义发生在 ≥2 个 GSB 实例（跨实例 brownout，非单实例劣化）",
     },
