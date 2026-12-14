@@ -292,6 +292,9 @@ def delete_org(org_id: str) -> bool:
         c.execute("DELETE FROM org_member WHERE org_id=?", (org_id,))
         c.execute("DELETE FROM organization WHERE id=?", (org_id,))
         db.commit()
+        _sync = _authz_sync()
+        if _sync:
+            _sync.purge_org(org_id)
         return True
 
 

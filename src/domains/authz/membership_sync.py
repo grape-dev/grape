@@ -93,3 +93,28 @@ def remove_member(org_id: str, user_id: str) -> None:
                 log.warning(f"authz remove_member revoke {code} org={org_id} user={user_id}: {exc}")
     except Exception as exc:  # noqa: BLE001
         log.warning(f"authz remove_member failed org={org_id} user={user_id}: {exc}")
+
+
+def purge_org(org_id: str) -> None:
+    """删除组织后撤销该 org 及其仓库 scope 的所有 active 绑定。"""
+    if not enabled() or not org_id:
+        return
+    try:
+        c = db.conn()
+        t = service.now()
+        cur = c.execute(
+            "UPDATE grape_t_auth_binding SET status='revoked', revoked_at=?, valid_until=?,"
+            " active_flag=NULL WHERE status='active' AND (scope_ref=? OR scope_ref LIKE ?)",
+            (t, t, f"org:{org_id}", f"org:{org_id}/repo:%"),
+        )
+        # 版本水位 +1：撤销后下一次判定立即失效
+        row = c.execute("SELECT v FROM grape_t_auth_meta WHERE k='binding_version'").fetchone()
+        try:
+            version = int(row["v"]) + 1 if row else 1
+        except (TypeError, ValueError):
+            version = 1
+        c.execute("REPLACE INTO grape_t_auth_meta(k,v) VALUES('binding_version',?)", (str(version),))
+        c.commit()
+        log.info(f"authz purge_org org={org_id} revoked={cur.rowcount}")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"authz purge_org failed org={org_id}: {exc}")

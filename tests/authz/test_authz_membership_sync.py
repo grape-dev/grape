@@ -1,4 +1,4 @@
-﻿"""组织/成员变更钩子：authz 即时同步（best-effort）。"""
+"""组织/成员变更钩子：authz 即时同步（best-effort）。"""
 
 import pytest
 
@@ -29,5 +29,13 @@ def test_membership_sync_owner_and_roles(tmp_path, monkeypatch):
         membership_sync.remove_member("org-1", "u-2")
         codes4 = [b["bundle_code"] for b in service.list_bindings("org:org-1", "grape:u-2") if b.get("status") == "active"]
         assert codes4 == []
+
+        service.grant("grape:u-1", "repo-admin", "org:org-1/repo:R", granted_by="system")
+        assert service.list_bindings("org:org-1/repo:R", "grape:u-1")
+        membership_sync.purge_org("org-1")
+        assert not [b for b in service.list_bindings("org:org-1", "grape:u-1")
+                    if b.get("status") == "active"]
+        assert not [b for b in service.list_bindings("org:org-1/repo:R", "grape:u-1")
+                    if b.get("status") == "active"]
     finally:
         db.reset()
