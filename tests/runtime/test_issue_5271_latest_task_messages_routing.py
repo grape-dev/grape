@@ -82,9 +82,14 @@ class _FakeConn:
 @pytest.fixture(autouse=True)
 def _reset_warn_throttle():
     """告警节流表是进程级状态：逐用例重置，避免跨用例互相吞日志。"""
-    rt._latest_msg_warn_at.clear()
+    _reset_warn_state()
     yield
-    rt._latest_msg_warn_at.clear()
+    _reset_warn_state()
+
+
+def _reset_warn_state():
+    if rt._latest_msg_warn_deduper is not None:
+        rt._latest_msg_warn_deduper.reset()
 
 
 @pytest.fixture
@@ -270,17 +275,15 @@ def test_latest_task_messages_does_not_reimplement_routing():
         "路由判定只应留在 _any_cursor 一处")
 
 
-def test_warn_throttle_table_is_bounded():
+def test_warn_throttle_table_is_bounded(monkeypatch):
     """节流表有上限（task 无限增长时淘汰最早项），不得成为内存泄漏源。"""
-    rt._latest_msg_warn_at.clear()
-    try:
-        for i in range(rt._LATEST_MSG_WARN_MAX_KEYS_DEFAULT + 5):
-            rt._latest_msg_warn_at[f"t_{i}"] = float(i)
-        rt._warn_latest_task_messages("t_new", RuntimeError("x"))
-        assert len(rt._latest_msg_warn_at) <= rt._LATEST_MSG_WARN_MAX_KEYS_DEFAULT
-        assert "t_new" in rt._latest_msg_warn_at
-    finally:
-        rt._latest_msg_warn_at.clear()
+    monkeypatch.setenv("GRAPE_LATEST_MSG_WARN_MAX_KEYS", "8")
+    _reset_warn_state()
+    for i in range(13):
+        rt._warn_latest_task_messages(f"t_{i}", RuntimeError("x"))
+    keys = rt._latest_msg_warn_deduper.active_keys()
+    assert len(keys) <= 8
+    assert "t_12" in keys
 
 
 def test_warn_window_default_and_env_override(monkeypatch):
@@ -295,3 +298,12 @@ def test_warn_window_default_and_env_override(monkeypatch):
     # 非法值回退默认，避免运维误配把限频关掉
     monkeypatch.setenv("GRAPE_LATEST_MSG_WARN_WINDOW", "0")
     assert rt._latest_msg_warn_window_s() == rt._LATEST_MSG_WARN_WINDOW_DEFAULT
+
+
+@pytest.mark.parametrize("raw", ["inf", "-inf", "1e999", "nan"])
+def test_warn_limits_fallback_on_non_finite_and_overflow(monkeypatch, raw):
+    """非有限值/溢出必须回退默认，不得把 ValueError/OverflowError 冒出降级块。"""
+    monkeypatch.setenv("GRAPE_LATEST_MSG_WARN_WINDOW", raw)
+    assert rt._latest_msg_warn_window_s() == rt._LATEST_MSG_WARN_WINDOW_DEFAULT
+    monkeypatch.setenv("GRAPE_LATEST_MSG_WARN_MAX_KEYS", raw)
+    assert rt._latest_msg_warn_max_keys() == rt._LATEST_MSG_WARN_MAX_KEYS_DEFAULT

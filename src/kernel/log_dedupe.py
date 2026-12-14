@@ -52,7 +52,8 @@ class WindowDeduper:
     """
 
     def __init__(self, window_seconds: float = DEFAULT_WINDOW_SECONDS,
-                 clock: Optional[Callable[[], float]] = None):
+                 clock: Optional[Callable[[], float]] = None,
+                 max_keys: Optional[int] = None):
         try:
             win = float(window_seconds)
         except (TypeError, ValueError):
@@ -61,7 +62,17 @@ class WindowDeduper:
         self._clock = clock or time.monotonic
         # key -> (window_start, 本窗口事件数, 本窗口已折叠数)
         self._state: dict[str, tuple[float, int, int]] = {}
+        # 有界淘汰：None 表示不限；常驻进程按 key 无界增长时必须给上界。
+        self.max_keys = max_keys if (isinstance(max_keys, int) and max_keys > 0) else None
         self._lock = threading.Lock()
+
+    def _evict_oldest(self) -> None:
+        """超过 ``max_keys`` 时淘汰窗口起点最早的 key（只丢状态，不触碰调用方数据）。"""
+        if self.max_keys is None:
+            return
+        while len(self._state) > self.max_keys:
+            oldest = min(self._state, key=lambda k: self._state[k][0])
+            self._state.pop(oldest, None)
 
     def note(self, key: str, now: Optional[float] = None) -> DedupeDecision:
         """记录一次事件并给出是否输出完整日志的判定。"""
@@ -70,6 +81,7 @@ class WindowDeduper:
             entry = self._state.get(key)
             if entry is None:
                 self._state[key] = (_now, 1, 0)
+                self._evict_oldest()
                 return DedupeDecision(key, True, 0, _now)
             start, count, folded = entry
             if _now - start >= self.window_seconds:

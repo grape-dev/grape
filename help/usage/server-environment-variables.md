@@ -182,6 +182,8 @@
 | `GRAPE_REPO_404_STATE_MAX` | 仓库身份 404 状态表条目上界，超限清理窗口外且未熔断条目（防无界增长） | `4096` | `api/git_repo_api.py` |
 | `GRAPE_REPO_BOT_NAMES_CACHE_TTL_S` | bot 账号名单进程内缓存 TTL（秒） | `60` | `api/git_repo_api.py` |
 | `GRAPE_BOT_IDENTITY_CACHE_MAX` | bot 账号身份事实缓存条目上限（防无界增长；峰值规模与 /user 时延待测） | `1024` | `api/git_repo_api.py` |
+| `GRAPE_LATEST_MSG_WARN_WINDOW` | `latest_task_messages` 失败留痕节流窗口秒（同 task 窗口内最多一条 WARNING） | `600`（`<undecided: pending-values>`） | `domains/runtime/public/__init__.py` |
+| `GRAPE_LATEST_MSG_WARN_MAX_KEYS` | `latest_task_messages` 告警节流表条目上界（超限淘汰最早，防无界增长） | `1024`（`<undecided: pending-values>`） | `domains/runtime/public/__init__.py` |
 | `CLAIM_REJECT_LOG_WINDOW_S` | claim 拒绝日志窗口聚合：同 (runtime_id, reason) 每窗口只发首条 WARNING，到期摘要 `suppressed=N` | `600` | `domains/runtime/engine/service.py` |
 | `RUNTIME_PROBE_FAIL_TRIP` | 本机直连引擎探活软失败降级阈值（连续 N 次 → `healthy=0`），与远端心跳同尺 | `2` | `domains/runtime/public/__init__.py` |
 | `GRAPE_RELEASE_GUARD_ALERT_THRESHOLD` | 发布前一致性拦截突增告警阈值（窗口内拦截次数） | `20` | `kernel/release_guard_metrics.py` |

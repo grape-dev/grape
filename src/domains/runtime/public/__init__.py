@@ -9,7 +9,6 @@ from __future__ import annotations
 from src.kernel.config import log
 
 import json
-import threading
 import time
 from contextlib import contextmanager
 from typing import Any
@@ -28,6 +27,7 @@ except ImportError:  # pragma: no cover - worker 无 web 框架
 
 from src.kernel import db_registry
 from src.kernel.issue_ident import card_stage_for_new_issue
+from src.kernel.log_dedupe import WindowDeduper
 from src.kernel.task_states import TERMINAL_TASK_STATUSES
 
 
@@ -5096,51 +5096,60 @@ def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:
 # 测量到位后按实测收敛默认值。
 _LATEST_MSG_WARN_WINDOW_DEFAULT = 600.0  # <undecided: pending-values>
 _LATEST_MSG_WARN_MAX_KEYS_DEFAULT = 1024  # <undecided: pending-values>
-_latest_msg_warn_at: dict[str, float] = {}
-_latest_msg_warn_lock = threading.Lock()
+# 按 task_id 固定窗口去重复用 kernel 单源 `WindowDeduper`（窗口滚动 + reset + 有界淘汰）。
+# 单例随环境覆盖的窗口/上限变化重建；`clock` 动态读 `_now`，测试可替换时钟。
 _now = time.monotonic
+_latest_msg_warn_deduper: WindowDeduper | None = None
+_latest_msg_warn_deduper_limits: tuple[float, int] | None = None
+
+
+def _positive_env(name: str, default, convert):
+    """读取正数 env 覆盖；非数值/非有限/溢出/非正一律回退默认（运维误配不关闭限频）。"""
+    import math
+    import os as _os
+    try:
+        v = convert(_os.environ.get(name, ""))
+        finite = math.isfinite(float(v))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return v if finite and v > 0 else default
 
 
 def _latest_msg_warn_window_s() -> float:
-    import os as _os
-    try:
-        v = float(_os.environ.get("GRAPE_LATEST_MSG_WARN_WINDOW", ""))
-        return v if v > 0 else _LATEST_MSG_WARN_WINDOW_DEFAULT
-    except (TypeError, ValueError):
-        return _LATEST_MSG_WARN_WINDOW_DEFAULT
+    return _positive_env("GRAPE_LATEST_MSG_WARN_WINDOW",
+                         _LATEST_MSG_WARN_WINDOW_DEFAULT, float)
 
 
 def _latest_msg_warn_max_keys() -> int:
-    import os as _os
-    try:
-        v = int(float(_os.environ.get("GRAPE_LATEST_MSG_WARN_MAX_KEYS", "")))
-        return v if v > 0 else _LATEST_MSG_WARN_MAX_KEYS_DEFAULT
-    except (TypeError, ValueError):
-        return _LATEST_MSG_WARN_MAX_KEYS_DEFAULT
+    return _positive_env("GRAPE_LATEST_MSG_WARN_MAX_KEYS",
+                         _LATEST_MSG_WARN_MAX_KEYS_DEFAULT,
+                         lambda s: int(float(s)))
+
+
+def _latest_msg_warn_deduper_for(window: float, max_keys: int) -> WindowDeduper:
+    global _latest_msg_warn_deduper, _latest_msg_warn_deduper_limits
+    limits = (window, max_keys)
+    if _latest_msg_warn_deduper is None or _latest_msg_warn_deduper_limits != limits:
+        _latest_msg_warn_deduper = WindowDeduper(
+            window_seconds=window, clock=lambda: _now(), max_keys=max_keys)
+        _latest_msg_warn_deduper_limits = limits
+    return _latest_msg_warn_deduper
 
 
 def _warn_latest_task_messages(task_id: str, exc: BaseException) -> None:
     """按 task_id 限频的失败留痕（Issue #5271；异常文本保留原样便于定位）。"""
-    now = _now()
-    window = _latest_msg_warn_window_s()
-    max_keys = _latest_msg_warn_max_keys()
-    with _latest_msg_warn_lock:
-        last = _latest_msg_warn_at.get(task_id)
-        if last is not None and (now - last) < window:
-            return
-        _latest_msg_warn_at[task_id] = now
-        while len(_latest_msg_warn_at) > max_keys:
-            # 节流表上限：淘汰最早一条（只丢留痕节流项，不影响任何数据路径）
-            oldest = min(_latest_msg_warn_at, key=_latest_msg_warn_at.get)
-            _latest_msg_warn_at.pop(oldest, None)
+    deduper = _latest_msg_warn_deduper_for(
+        _latest_msg_warn_window_s(), _latest_msg_warn_max_keys())
+    if not deduper.note(task_id).emit_full:
+        return
     log.warning(f"latest_task_messages: query failed task={task_id}: {exc} "
                 f"{db_registry.conn_facts('runtime')}")
 
 
 def _clear_latest_task_messages_warn(task_id: str) -> None:
     """读取成功后清空该 task 的告警节流项（下一次故障立即留痕）。"""
-    with _latest_msg_warn_lock:
-        _latest_msg_warn_at.pop(task_id, None)
+    if _latest_msg_warn_deduper is not None:
+        _latest_msg_warn_deduper.reset(task_id)
 
 
 def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
