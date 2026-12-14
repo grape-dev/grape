@@ -31,7 +31,9 @@ B. **孤儿沙箱（orphan_sandbox_running）**
    箱在 kill 前单独回读 ``state`` / ``last_refresh_at``，与决策快照不一致即放弃该箱——
    决策与本次 kill 之间 worker 可能已续租，刚续租的活箱被 kill 会销毁正在执行的任务环境
    （CS7-10）。逐箱复核而非批量预筛：批量结论会被前面箱的远程 kill 耗时拖旧；
-3. **写入**（任务收敛 / 事件收敛 / 台账状态，单游标短事务，无远程调用）。
+3. **写入**（任务收敛 / 事件收敛 / 台账状态，单游标短事务，无远程调用）。续租放弃是
+   **整项**跳过：同一决策项的任务/事件收敛与台账写共用复核结论，不能只门控台账写，
+   否则已续租（worker 存活）的任务仍按过期快照被判 ``failed``（F1）。
 
 持锁上限：任一次持锁的时长只随该段执行的 SQL 次数增长，不随远程杀箱耗时增长。非独立
 DSN 部署（``SWEEPER_LOCK_MODE`` 默认 ``legacy``）下读段按查询逐次取 ``db_lock``、写段
@@ -284,16 +286,20 @@ def _still_current(row: dict, cursor_factory) -> bool:
     return latest == snapshot
 
 
-def _kill_plan(plan: list[dict], kill_fn, cursor_factory) -> tuple[dict[int, bool | None], int]:
-    """锁外杀箱：返回 ``({plan 下标: 是否真的销毁}, 复核放弃数)``。
+def _kill_plan(plan: list[dict], kill_fn,
+               cursor_factory) -> tuple[dict[int, bool | None], int, int]:
+    """锁外杀箱：返回 ``({plan 下标: 是否真的销毁}, 复核放弃数, 复核读失败数)``。
 
     desync 不杀箱（任务收敛即可）。每箱 kill 前重读台账快照，已续租/已推进的行放弃
-    本轮动作，记 ``None``（写段据此跳过台账写与计数，不计假回收）。
+    本轮动作，记 ``None``（写段据此跳过整项的收敛与台账写，不计假回收）。
 
-    复核读取失败向上抛给调用方：拿不到最新租约就不动手，宁可本轮漏收也不误杀。
+    复核读取失败只让**该箱**本轮不动（拿不到最新租约就不动手，宁可本轮漏收也不误杀），
+    不中止整段：此前已杀成功的箱结果仍需进入写段落账，否则已销毁箱的台账停在 running，
+    下一轮对已销毁箱重复杀箱会伪报 ``kill_failed`` + ``slot_leaked``（F2）。
     """
     out: dict[int, bool | None] = {}
     skipped = 0
+    recheck_failures = 0
     for idx, item in enumerate(plan):
         if item["kind"] == "desync":
             continue
@@ -301,7 +307,14 @@ def _kill_plan(plan: list[dict], kill_fn, cursor_factory) -> tuple[dict[int, boo
         if not str(row.get("sandbox_id") or ""):
             out[idx] = False
             continue
-        if not _still_current(row, cursor_factory):
+        try:
+            current = _still_current(row, cursor_factory)
+        except Exception as _re:  # noqa: BLE001 - 单箱复核失败不中止整段
+            log.warning(f"orphan sweep: recheck {row.get('sandbox_id')} failed: {_re}")
+            out[idx] = None
+            recheck_failures += 1
+            continue
+        if not current:
             out[idx] = None
             skipped += 1
             continue
@@ -310,7 +323,7 @@ def _kill_plan(plan: list[dict], kill_fn, cursor_factory) -> tuple[dict[int, boo
         except Exception as _ke:  # noqa: BLE001
             log.warning(f"orphan sweep: kill_fn raised for {row.get('sandbox_id')}: {_ke}")
             out[idx] = False
-    return out, skipped
+    return out, skipped, recheck_failures
 
 
 def _write_audits(entries: list[tuple[str, dict]]) -> None:
@@ -402,9 +415,15 @@ def sweep_sandbox_orphans_once(*, cursor_factory, commit, kill_fn=None,
 
     # ── 段 2：杀箱（逐箱先复核续租，再远程 kill；无游标、不持 db_lock） ──
     try:
-        kills, stats["renewed_skipped"] = _kill_plan(plan, kill_fn, cursor_factory)
-    except Exception as _e:  # noqa: BLE001 - 拿不到最新租约就不动手
+        kills, stats["renewed_skipped"], _recheck_failures = _kill_plan(
+            plan, kill_fn, cursor_factory)
+    except Exception as _e:  # noqa: BLE001 - 段级异常兜底，逐箱复核失败已在段内吸收
         return _fail("recheck", _e)
+    if _recheck_failures:
+        # 逐箱复核读失败：该箱不动，但已杀箱结果照常进入写段；失败仍需可见（CS3-02）。
+        stats["failed"]["recheck"] = stats["failed"].get("recheck", 0) + _recheck_failures
+        for _ in range(_recheck_failures):
+            _metrics.record_sweep_failure("recheck")
 
     # ── 段 3：写入（单游标短事务，无远程调用） ─────────────────────────
     _reclaim_states = tuple(sorted(RECLAIMABLE_SANDBOX_STATES))
@@ -415,6 +434,12 @@ def sweep_sandbox_orphans_once(*, cursor_factory, commit, kill_fn=None,
                 kind = item["kind"]
                 row = item["row"]
                 reason = item["reason"]
+                _ok = kills.get(idx)
+                if kind == "orphan_task" and _ok is None:
+                    # 逐箱复核发现已续租/状态推进：worker 仍存活，任务收敛的前提（沙箱与
+                    # 消息双双超窗）已不成立。整项跳过任务/事件收敛与台账写，否则按过期
+                    # 快照把活任务判 failed（F1）。desync 无杀箱（kills 无此项），不门控。
+                    continue
                 if kind in ("desync", "orphan_task"):
                     tid = str(row.get("task_id") or "")
                     _txt = _DESYNC_TXT if kind == "desync" else _IDLE_ORPHAN_TXT
@@ -472,9 +497,8 @@ def sweep_sandbox_orphans_once(*, cursor_factory, commit, kill_fn=None,
                         continue
                     # orphan_task 继续走下方台账写（事件/任务与沙箱都要回收）
 
-                _ok = kills.get(idx)
                 if _ok is None:
-                    # 单箱复核发现续租/状态推进：放弃本轮动作，不写台账、不计回收。
+                    # orphan / kill_retry 的单箱复核发现续租/状态推进：放弃本轮台账写。
                     continue
 
                 _state_args = _reclaim_states

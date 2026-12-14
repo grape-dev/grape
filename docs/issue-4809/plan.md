@@ -55,7 +55,9 @@
 - **杀箱前复核续租**（QA CS7-10）：决策与杀箱之间隔着别的箱的远程调用，期间 worker 续租的
   箱子仍是活的。**每个箱 kill 前单独回读** `state` / `last_refresh_at`，与决策快照不一致即
   放弃该箱的杀箱与台账写（续租行计入 `renewed_skipped`）；逐箱复核而非批量预筛，避免结论
-  被前面箱的 kill 耗时拖旧；复核本身读不到就整轮不动手，宁可漏收不误杀。
+  被前面箱的 kill 耗时拖旧。续租放弃是**整项**跳过——同一决策项的任务/事件收敛与台账写
+  共用同一复核结论，避免活任务被单侧判 failed（QA F1）。复核本身读不到的**那个箱**本轮
+  不动，但不中止整段：已杀成功箱的台账照常落账，避免下轮对已销毁箱重杀伪报泄漏（QA F2）。
 - **审计留痕**（QA C3）：`task_state_desync_converged` / `sandbox_orphan_reclaimed` /
   `sandbox_slot_leaked` 三个事件在提交后 best-effort 写 `mgmt.public.log_audit`，detail 含
   task_id、沙箱行 id/sandbox_id、reason、from/to 状态；事件名登记进 `EVENT_TYPES` 白名单

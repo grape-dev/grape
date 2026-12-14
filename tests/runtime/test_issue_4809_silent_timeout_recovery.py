@@ -634,6 +634,61 @@ def test_sweep_rechecks_each_box_right_before_killing():
     assert db.sandbox[1]["state"] == "running"
 
 
+def test_sweep_orphan_task_renewal_keeps_task_running():
+    """QA F1：orphan_task 的续租放弃必须门控任务/事件收敛，不只是台账写。
+
+    沙箱与执行消息双双超窗 → 判 orphan_task；复核时 worker 续租（last_refresh_at 推进）
+    → 任务仍存活，整项跳过：不得写 agent_tasks / events，也不得计入 desync。
+    """
+    sandbox_rows = [("row_ot", "sbx_ot", "t_ot", "running",
+                     "2026-11-27T06:00:00+00:00", "p1", "")]
+    activity_rows = [("t_ot", "2026-11-27T06:00:00+00:00")]
+    killed = []
+    db = _mk(sandbox_rows, [("t_ot", "running", 0)], activity_rows)
+
+    def _renew(state):
+        state.sandbox[0]["last_refresh_at"] = "2026-11-27T09:58:00+00:00"
+
+    db.on_recheck = _renew
+    out, log = _run_sweep(db, kill_fn=lambda r: killed.append(r.get("sandbox_id")) or True)
+    assert killed == []
+    assert out["renewed_skipped"] == 1
+    assert out["task_desync"] == 0
+    assert db.tasks["t_ot"]["status"] == "running", "已续租的活任务不得被判 failed"
+    assert not _task_updates(log), "续租放弃时不得写 agent_tasks"
+    assert not db.event_updates
+
+
+def test_sweep_persists_killed_ledger_when_recheck_read_fails():
+    """QA F2：单箱复核读失败只让该箱本轮不动，已杀成功箱的台账仍须落账。
+
+    否则段级中止让已销毁箱台账停在 running，下轮对已销毁箱重杀 → kill_failed +
+    slot_leaked 假阳性。
+    """
+    sandbox_rows = [
+        ("row_a", "sbx_a", "t_a", "running", "2026-11-27T06:00:00+00:00", "p1",
+         "2026-11-27T05:00:00+00:00"),
+        ("row_b", "sbx_b", "t_b", "running", "2026-11-27T06:00:00+00:00", "p1",
+         "2026-11-27T06:00:00+00:00"),
+    ]
+    killed = []
+    db = _mk(sandbox_rows, [("t_a", "failed", 0), ("t_b", "failed", 0)])
+    calls = {"n": 0}
+
+    def _fail_on_second(state):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("recheck read down")
+
+    db.on_recheck = _fail_on_second
+    out, _ = _run_sweep(db, kill_fn=lambda r: killed.append(r.get("sandbox_id")) or True)
+    assert killed == ["sbx_a"], "第一箱复核通过后被杀；第二箱复核读失败不得动手"
+    assert db.sandbox[0]["state"] == "killed", "已杀箱的台账必须落账"
+    assert db.sandbox[1]["state"] == "running", "复核读失败的第二箱本轮不动"
+    assert out["orphan_sandbox"] == 1
+    assert out["failed"].get("recheck") == 1
+
+
 def test_sweep_segment_failure_differs_from_empty_round():
     """CS3-02：读段失败必须留下失败计数，不能与「本轮无孤儿」同形（全零）。"""
     from src.domains.runtime.engine import sandbox_orphan_sweep as sw
