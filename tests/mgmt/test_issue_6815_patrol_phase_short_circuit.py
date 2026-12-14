@@ -275,9 +275,10 @@ def test_evidence_cache_eliminates_single_row_reads():
 
 
 def test_zero_findings_round_with_candidates_hits_no_single_row_reads():
-    # 观测到的慢轮形态：no_handoff.candidates=0（findings 为零）但窗内候选存在、
-    # 全部被行级证据豁免（终态 issue）——原实现每候选单行反查（240s+ 相位），
-    # 共享证据下必须零单行查询（批量 IN 一次预取即覆盖全部候选）。
+    # 零 findings 轮（no_handoff.candidates=0）与有候选轮共用同一批量预取：
+    # 终态候选由行级证据豁免而不产生 findings；除 meta_value（分页批间让步的
+    # 配置读）外，单行读口（issue 终态/源 seq 等）必须全部命中批量证据，
+    # 不得逐候选单行反查。
     con = _connect()
     try:
         _wipe(con)
