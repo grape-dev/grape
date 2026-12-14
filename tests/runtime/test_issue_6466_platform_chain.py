@@ -151,6 +151,31 @@ class TestSemanticRouting:
                 "gitcode:o/r", "issue_comment", payload, "") == ""
 
 
+    def test_done_terminal_not_rerouted_by_semantic(self, monkeypatch):
+        """done 已终态：语义分类不得把评论重新派给下游节点。"""
+        import src.api.session_store as store
+        import src.domains.runtime.pipeline.event_pipeline as ep
+
+        class _Cursor:
+            def execute(self, *_a, **_k):
+                return self
+
+            def fetchone(self):
+                return None
+
+        class _Db:
+            def cursor(self):
+                return _Cursor()
+
+        monkeypatch.setattr(ep, "_rt_db", _Db())
+        monkeypatch.setattr(store, "get_issue_stage_read",
+                            lambda *_a, **_k: ({"stage": "done", "owner_agent": ""}, False))
+        payload = {"issue": {"number": 6466},
+                   "object_attributes": {"note": "部署环境证书过期，流水线无法发布"}}
+        assert ep._resolve_issue_stage_agent(
+            "gitcode:o/r", "issue_comment", payload, "") == ""
+
+
 class TestFormatOnlyReview:
     def test_prettier_only(self):
         text = ("Review: needs_changes. Required 1 项：prettier 格式，"

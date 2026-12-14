@@ -41,7 +41,9 @@
      未实际变更 → 补偿删除登记并返回 `noop:state_update_failed`；
    - `set_issue_stage(..., "done", "issue")`：推进方写 agent 名，不污染 `owner_agent`；
    - `[Issue Agent]` 一条终结评论 + 关闭 VCS Issue（均 fail-open）；
-   - 登记置 `closed`。
+   - 登记置 `closed`；
+   - 每次状态迁移经 `_audit_fold` 落 `folded_issue_finalize` 审计（`detail.outcome`
+     取 `ok`/`failed`/`partial`），状态更新失败、评论失败、关闭失败均留痕。
 4. `consume_coding_fold_report`：解析结构化字段或肯定式文本 → `get_pr` 复核 merged →
    复用 `finalize_folded_issue`；否定语义、未合入、Issue 不存在均不落标记并留痕。
 

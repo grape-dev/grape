@@ -588,11 +588,14 @@ def _mark_fold(repo_key: str, carrier_pr: str, issue_number, status: str,
 
 
 def _audit_fold(repo_key: str, issue_number, carrier_pr: str, source: str,
-                *, status: str, status_from: str, status_to: str) -> None:
+                *, status: str, status_from: str, status_to: str,
+                outcome: str = "ok") -> None:
     """把折叠终结的状态迁移写入审计链（事件类型须在 ``EVENT_TYPES`` 登记）。
 
     自动关闭与人工关闭在事后必须可区分，且要能定位是哪一轮 merge 重放触发；
-    ``log`` 文本会随日志轮转丢失，因此状态迁移与终态各落一条审计。
+    ``log`` 文本会随日志轮转丢失，因此状态迁移与终态各落一条审计。``outcome``
+    区分本次迁移是全部落地（``ok``）、失败回退（``failed``）还是部分完成待重试
+    （``partial``），使失败路径也能从审计链还原，不只在日志里一闪而过。
     """
     try:
         from src.domains.mgmt.public import log_audit
@@ -604,6 +607,7 @@ def _audit_fold(repo_key: str, issue_number, carrier_pr: str, source: str,
             "status": status or "",
             "status_from": status_from or "",
             "status_to": status_to or "",
+            "outcome": outcome or "ok",
         })
     except Exception as e:  # noqa: BLE001 - 审计失败不阻断已落地的终结
         log.warning(f"fold-terminal: audit {status_to} failed "
@@ -750,6 +754,9 @@ def finalize_folded_issue(repo_key: str, issue_number, carrier_pr: str,
                 affected = 0
             if affected <= 0:
                 _mark_fold(repo_key, carrier, num, _FAILED, source)
+                _audit_fold(repo_key, num, carrier, source, status="failed",
+                            status_from=row.get("status") or "",
+                            status_to=_FAILED, outcome="failed")
                 log.warning(f"fold-terminal: state update failed {repo_key}/#{num} "
                             f"PR#{carrier}, marker left retryable")
                 out["status"] = "noop:state_update_failed"
@@ -759,11 +766,17 @@ def finalize_folded_issue(repo_key: str, issue_number, carrier_pr: str,
                         status_to="completed")
         if not _fold_terminal_comment(client, num, carrier):
             _mark_fold(repo_key, carrier, num, _FAILED, source)
+            _audit_fold(repo_key, num, carrier, source, status="failed",
+                        status_from="completed", status_to=_FAILED,
+                        outcome="partial")
             out["status"] = "partial:comment_failed"
             return out
         _mark_fold(repo_key, carrier, num, _NOTIFIED, source)
     if not _close_vcs_issue(client, num):
         # 保持 notified：本地与评论已完成，后续事件只重试关闭，不重复评论。
+        _audit_fold(repo_key, num, carrier, source, status=_NOTIFIED,
+                    status_from=_NOTIFIED, status_to=_NOTIFIED,
+                    outcome="partial")
         out["status"] = "partial:close_failed"
         return out
     if _mark_fold(repo_key, carrier, num, _CLOSED, source):

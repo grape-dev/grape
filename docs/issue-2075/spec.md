@@ -53,6 +53,9 @@ A2A 派单；merge 事件缺失时由 coding 5b.4「已折叠终结」回报落�
 - [x] 幂等：merge 重放、一 PR 折叠多单均不产生二次状态变更或重复评论。
 - [x] 无 folded 关联的普通 PR 合入行为不变。
 - [x] 终结不可由 agent 否定式自由文本触发（必须 merged 复核）。
+- [x] 审计：终结状态迁移落 `folded_issue_finalize` 审计行，`detail` 带
+      `outcome`（`ok` 全部落地 / `failed` 失败回退 / `partial` 部分完成待重试），
+      失败路径（状态更新、评论、VCS 关闭）同样留痕，可事后还原自动终结过程。
 
 ## Risks & Mitigations
 
