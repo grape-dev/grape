@@ -116,6 +116,10 @@ class EngineDescriptorRegistry:
         if probe.get("light_args") is not None:
             if not (isinstance(probe["light_args"], list) and probe["light_args"]):
                 _err("probe.light_args 须为非空列表")
+        if probe.get("timeout") is not None:
+            _t = probe["timeout"]
+            if isinstance(_t, bool) or not isinstance(_t, (int, float)) or _t <= 0:
+                _err("probe.timeout 须为正数（秒）")
         if not isinstance(d.get("capabilities", {}).get("sandbox_installable"), bool):
             _err("capabilities.sandbox_installable 必备布尔")
         if "session_resume" in d.get("capabilities", {}) \

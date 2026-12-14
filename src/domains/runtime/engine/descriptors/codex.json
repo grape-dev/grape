@@ -14,6 +14,7 @@
   },
   "probe": {
     "mode": "cli_run",
+    "timeout": 180,
     "command": [
       "codex",
       "exec",
