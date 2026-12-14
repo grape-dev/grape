@@ -93,6 +93,20 @@
   （过深采集开销增大且高层进程名无归因价值，过浅漏掉升级/调度层信号）>。
   当前 8 为临时工作值。
 
+## MR !3729 B2 新增数值（Issue #6466）
+
+- `_SAMPLE_TTL_SECONDS = 900`（`src/domains/runtime/engine/child_activity.py`，
+  子进程活动采样缓存 TTL，无 env 覆盖，改值须发版）：
+  <undecided: 需要任务子进程活动采样结果在任务期内的有效时长实测来收敛 TTL
+  （过短→频繁全量 /proc 扫描开销，过长→陈旧快照误判活跃）>。
+  当前 900 为临时工作值。
+
+- `_SAMPLE_INTERVAL_SECONDS = 0.2`（同上文件，首次观测短间隔重采样等待，
+  env `CHILD_ACTIVITY_SAMPLE_SECONDS` 可覆盖）：
+  <undecided: 需要子进程 CPU tick 在短间隔内的增量分布实测来收敛采样间隔
+  （过短→tick 增量低于时钟分辨率误判无活动，过长→阻塞停摆判定线程）>。
+  当前 0.2 为临时工作值。
+
 ## 五源注释对照
 
 每条待决策数值在代码定义处均带五源注释块，结构为：

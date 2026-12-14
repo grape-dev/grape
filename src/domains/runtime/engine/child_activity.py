@@ -17,7 +17,27 @@ import time
 from src.kernel.config import log
 
 _TASK_ENV_KEY = b"GRAPE_TASK_ID="
+
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批新增（Issue #6466 子进程活动探针），非既有配置迁移
+#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
+#   3. 影响面：子进程活动采样的缓存有效期；窗口内复用上次 tick 快照判定
+#      活跃，过期后重新全量扫描 /proc
+#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
+#   5. 定案证据：<undecided: 需要任务子进程活动采样结果在任务期内的有效
+#      时长实测来收敛 TTL（过短→频繁全量 /proc 扫描开销，
+#      过长→陈旧快照误判活跃）>
 _SAMPLE_TTL_SECONDS = 900
+
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批新增（Issue #6466 子进程活动探针），非既有配置迁移
+#   2. 上游约束：无——本服务自管
+#   3. 影响面：首次观测时的短间隔重采样等待时长；过短 tick 增量不可区分
+#      噪声，过长阻塞停摆扫描线程
+#   4. 回退路径：env `CHILD_ACTIVITY_SAMPLE_SECONDS` 可覆盖
+#   5. 定案证据：<undecided: 需要子进程 CPU tick 在短间隔内的增量分布实测
+#      来收敛采样间隔（过短→tick 增量低于时钟分辨率误判无活动，
+#      过长→阻塞停摆判定线程）>
 _SAMPLE_INTERVAL_SECONDS = float(os.environ.get("CHILD_ACTIVITY_SAMPLE_SECONDS", "0.2"))
 _CACHE: dict[str, tuple[float, int]] = {}
 _CACHE_LOCK = threading.Lock()
