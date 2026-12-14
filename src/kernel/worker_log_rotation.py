@@ -1,10 +1,10 @@
 """日志轮转原语（Issue #6708）。
 
-worker 宿主 ``grape-logs/worker.log`` 由启动脚本的 stdout/stderr 重定向写入（``>>``），
-无轮转地涨到 GB 级并参与把根盘推到 92%。进程内写盘与重定向写盘的轮转方式不同：
+worker 宿主的 ``worker.log`` 由启动脚本以 ``>>`` 重定向写入，无法交给进程内 handler
+滚动；``devops-bot.log`` 由进程内 handler 直写。两类写盘的轮转方式不同：
 
-- **进程内 ``RotatingFileHandler``**：日志经 logger 直写文件时按 ``maxBytes`` 滚动、
-  保留 ``backupCount`` 份（``build_rotating_handler``）；
+- **进程内 handler**：``DailySizeRotatingFileHandler``——按日（midnight）+ 按大小
+  双触发滚动，备份名带日期时间，``backupCount`` 限制总量（时间维度与大小上限并存）；
 - **copytruncate**：重定向到文件的 stdout/stderr fd 无法被 handler 重新打开，按
   ``maxBytes`` 截断需先复制到 ``.1`` 再原地清零（``rotate_copytruncate``）——与
   logrotate 的 ``copytruncate`` 同算法，进程无 fs 句柄可重开时是标准做法。
@@ -18,6 +18,7 @@ import logging
 import logging.handlers
 import os
 import shutil
+import time
 
 MAX_BYTES_ENV = "WORKER_LOG_MAX_BYTES"
 BACKUP_COUNT_ENV = "WORKER_LOG_BACKUP_COUNT"
@@ -42,17 +43,78 @@ def backup_count_default() -> int:
     return max(1, val)
 
 
-def build_rotating_handler(path: str, *, max_bytes: int | None = None,
-                           backup_count: int | None = None,
-                           encoding: str = "utf-8") -> logging.handlers.RotatingFileHandler:
-    """按大小轮转的进程内文件 handler（超限即滚动并清理最旧备份）。"""
-    handler = logging.handlers.RotatingFileHandler(
-        path,
-        maxBytes=max_bytes if max_bytes is not None else max_bytes_default(),
-        backupCount=backup_count if backup_count is not None else backup_count_default(),
-        encoding=encoding,
-    )
-    return handler
+class DailySizeRotatingFileHandler(logging.handlers.BaseRotatingHandler):
+    """按日（midnight）+ 按大小滚动；备份名带日期时间，超 ``backupCount`` 删最旧。
+
+    单日多轮大小滚动时备份名仍唯一（时间戳含秒）；按名排序即按时间序。
+    """
+
+    def __init__(self, filename: str, *, backup_count: int | None = None,
+                 max_bytes: int | None = None, encoding: str = "utf-8"):
+        super().__init__(filename, mode="a", encoding=encoding, delay=False)
+        self.backupCount = max(1, backup_count if backup_count is not None
+                                else backup_count_default())
+        self.maxBytes = max_bytes if max_bytes is not None else max_bytes_default()
+        self.nextRolloverAt = self._next_midnight(time.time())
+
+    @staticmethod
+    def _next_midnight(now: float) -> float:
+        t = time.localtime(now)
+        return time.mktime((t.tm_year, t.tm_mon, t.tm_mday + 1, 0, 0, 0, 0, 0, -1))
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:
+        if time.time() >= self.nextRolloverAt:
+            return True
+        if self.maxBytes > 0:
+            if self.stream is None:
+                self.stream = self._open()
+            msg = f"{self.format(record)}\n"
+            return self.stream.tell() + len(msg) >= self.maxBytes
+        return False
+
+    def doRollover(self) -> None:
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        now = time.time()
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(now))
+        candidate = f"{self.baseFilename}.{stamp}"
+        seq = 0
+        while os.path.exists(candidate):
+            seq += 1
+            candidate = f"{self.baseFilename}.{stamp}.{seq}"
+        try:
+            os.rename(self.baseFilename, candidate)
+        except OSError:
+            pass
+        self._prune_backups()
+        if not os.path.exists(self.baseFilename):
+            self.mode = "a"
+        self.stream = self._open()
+        self.nextRolloverAt = self._next_midnight(now)
+
+    def _prune_backups(self) -> None:
+        if self.backupCount <= 0:
+            return
+        prefix = os.path.basename(self.baseFilename) + "."
+        dirn = os.path.dirname(self.baseFilename) or "."
+        try:
+            names = sorted(n for n in os.listdir(dirn) if n.startswith(prefix))
+        except OSError:
+            return
+        for name in names[:max(0, len(names) - self.backupCount)]:
+            try:
+                os.remove(os.path.join(dirn, name))
+            except OSError:
+                pass
+
+
+def build_daily_rotating_handler(path: str, *, backup_count: int | None = None,
+                                 max_bytes: int | None = None,
+                                 encoding: str = "utf-8") -> DailySizeRotatingFileHandler:
+    """进程内日志文件 handler：midnight + maxBytes 双触发滚动（时间维度不丢）。"""
+    return DailySizeRotatingFileHandler(
+        path, backup_count=backup_count, max_bytes=max_bytes, encoding=encoding)
 
 
 def rotate_copytruncate(path: str, *, max_bytes: int | None = None,

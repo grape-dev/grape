@@ -179,12 +179,11 @@ if _log_dir_error:
     _log_init_stage = f"日志目录不可写({LOG_DIR})"
 else:
     try:
-        # Issue #6708：单日日志可无界增长（worker 曾出现 1.5GB 单文件把根盘推满），
-        # 改为按大小的 RotatingFileHandler：超 maxBytes 滚动、保留 backupCount 份，
-        # 旧备份按轮转自动清理。阈值/份数经 WORKER_LOG_MAX_BYTES/BACKUP_COUNT 可调。
-        from src.kernel.worker_log_rotation import build_rotating_handler
-        _file_handler = build_rotating_handler(
-            os.path.join(LOG_DIR, "devops-bot.log"))
+        # Issue #6708：按日滚动 + 大小上限双触发（单日日志无界增长受 maxBytes 约束，
+        # 备份名保留日期时间，backupCount=30 份总量）。阈值经 WORKER_LOG_MAX_BYTES 可调。
+        from src.kernel.worker_log_rotation import build_daily_rotating_handler
+        _file_handler = build_daily_rotating_handler(
+            os.path.join(LOG_DIR, "devops-bot.log"), backup_count=30)
         _file_handler.setLevel(_LOG_LEVEL)
         _file_handler.setFormatter(_JsonFormatter())
         _file_handler.addFilter(_RequestIdFilter())
