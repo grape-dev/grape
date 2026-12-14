@@ -27,15 +27,22 @@ A2A 派单；merge 事件缺失时由 coding 5b.4「已折叠终结」回报落�
 
 ## Technical Approach
 
-复用 Issue #6102 的 `grape_t_pr_issue_auto_close` 登记表（owner 域 runtime），
-以 `reason=folded_merged` 区分折叠终结行，不新增表、不改 schema 注册表与 worker
-MANIFEST；终结/抑制/兜底逻辑集中在 `src/domains/runtime/pr_issue_auto_close.py`。
+新增独立终结登记表 `grape_t_folded_terminal`（runtime 域，主键
+`(repo_key, carrier_pr, issue_number)`）；DDL 定义在
+`src/domains/runtime/schema_ddl.py`，随 `src/api/db_setup.py` 的建表迁移在启动期
+幂等创建，并在 `configs/table_ownership.json` 登记归属 runtime。终结/抑制/兜底
+逻辑集中在 `src/domains/runtime/pr_issue_auto_close.py`。
+
+与 Issue #6102 的 `grape_t_pr_issue_auto_close` 分表：同一 `(repo, pr, issue)`
+可能同时存在普通「合入后自动关闭」登记，共用一张表会让 `reason`/`status` 两种
+语义互相覆盖。终结表 `status` 覆盖 `pending` / `closing` / `notified` /
+`closed` / `failed`，`source` 区分 `merge_event` / `coding_report`。
 
 | 组件 | 行为 |
 |------|------|
 | merge hook | `run_pipeline` 在 `pull_request_merged` 处理关联 Issue 自动关闭之前，调用 `finalize_folded_on_merge`；一次 PR 查询确认 merged |
 | 反查 | `resolve_folded_issues` 解析 PR 正文单行 `folded-in:` + 本地 active/processing Issue 的 `task_description` |
-| 终结 | `finalize_folded_issue` 先判可变 → 登记 `pending/folded_merged` → 状态置 completed + stage=done（owner_agent=issue）→ 评论 + 关闭；状态更新失败补偿删除标记 |
+| 终结 | `finalize_folded_issue` 先判可变 → 登记终结行 `pending` → 状态置 completed + completed_reason=folded_merged + stage=done（推进方 issue）→ 评论 + 关闭；状态更新失败补偿删除标记 |
 | 派发守卫 | `check_fold_terminal` 命中原标记即 `record_skip`；webhook、`run_a2a_dispatch`、redispatch 共用 |
 | 兜底 | `complete_task` 的 coding 完成回报经 `consume_coding_fold_report` 复核 merged 后终结；否定语义与非 merged 只留痕 |
 

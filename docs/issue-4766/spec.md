@@ -25,8 +25,15 @@ qa-cli runbook 完全没有 PR-only 分支。
 - 明确 `$GRAPE_ISSUE_ID` 在 PR-only 场景不注入，禁止传空值。
 - 保留无法承载时的 404/400 降级路径：PR 评论承载审核结论。
 
+## 范围记录
+- runbook 正文：`qa-cli/references/qa-runbook.md`、
+  `grape-architecture-guardian/references/architecture-review-runbook.md`、
+  `grape-architecture-guardian-v3/references/architecture-guardian-3-runbook.md`。
+- 契约与入口说明同步：两份 guardian `SKILL.md`、`validator-runbook.md`、
+  两处 `grape-cli-reference.md`（均为变量口径与入口指引，非改审核流程）。
+
 ## 验收
-- 三份 runbook 的 PR-only 审核点指引引用上述变量，不再把 `$GRAPE_ISSUE_ID` 当伪 id。
+- 上述 runbook / 入口说明的 PR-only 审核点指引引用上述变量，不再把 `$GRAPE_ISSUE_ID` 当伪 id。
 - 置点后的 `review-pass`/`review-reject` 必须带 `--issue_id`；`PLACED_ISSUE_ID` 仅作同轮快捷值，
   下一轮任务按 `$GRAPE_PR_TICKET_ID` 是否存在重新解析：PR-only 取
   `grape issues status get --issue_id "$GRAPE_PR_TICKET_ID"` 的 `id`，真实 Issue 取

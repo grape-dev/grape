@@ -50,9 +50,9 @@ running/success/failure/unknown，并对「exit.code 未落盘 / 输出为空」
 
 ## 验收
 
-- [ ] 后台化命令在等待上限内结束且 exit.code 已落盘时，回读结果 `status` 为
+- [x] 后台化命令在等待上限内结束且 exit.code 已落盘时，回读结果 `status` 为
       `success`（exit 0 且有输出）或 `failure`（非 0），并带可判读尾部/摘要；
-- [ ] 超过等待上限仍在运行时 `status=running`，带进程标识与日志路径，不误判成功；
-- [ ] `exit 0` 但 stdout/stderr 均为空时 `status=unknown`，绝不显示为成功；
-- [ ] 超大输出回传摘要，优先级 branch-guard 原因 > 失败错误行 > 成功 refs 行；
-- [ ] 帮助文档说明后台化后如何判读；现有测试全部通过，新增用例覆盖上述语义。
+- [x] 超过等待上限仍在运行时 `status=running`，带进程标识与日志路径，不误判成功；
+- [x] `exit 0` 但 stdout/stderr 均为空时 `status=unknown`，绝不显示为成功；
+- [x] 超大输出回传摘要，优先级 branch-guard 原因 > 失败错误行 > 成功 refs 行；
+- [x] 帮助文档说明后台化后如何判读；现有测试全部通过，新增用例覆盖上述语义。

@@ -55,12 +55,12 @@ artifact）同一接入边界。
 | 复用粒度 | 按 stage / 按 run | stage + run 标识 | 避免旧 run 进程被误复用 |
 
 ## Acceptance Criteria
-- [ ] API 重启后，正在运行的 stage 子进程不被杀死并继续完成。
-- [ ] 子进程异常退出时 `run.json` 状态被更新为终态（非残留 running），可从 meta/目录判断失败。
-- [ ] `step/run` 对已死 pid 自动重发一次，对存活 pid 复用，不重复拉起。
-- [ ] 响应包含可轮询的 meta 路径与当前状态。
-- [ ] 旧 `run.json` 格式向后兼容，历史数据可读。
-- [ ] 现有测试通过，新增测试覆盖上述场景。
+- [x] API 重启后，正在运行的 stage 子进程不被杀死并继续完成。
+- [x] 子进程异常退出时 `run.json` 状态被更新为终态（非残留 running），可从 meta/目录判断失败。
+- [x] `step/run` 对已死 pid 自动重发一次，对存活 pid 复用，不重复拉起。
+- [x] 响应包含可轮询的 meta 路径与当前状态。
+- [x] 旧 `run.json` 格式向后兼容，历史数据可读。
+- [x] 现有测试通过，新增测试覆盖上述场景。
 
 ## Risks & Mitigations
 | Risk | Impact | Mitigation |

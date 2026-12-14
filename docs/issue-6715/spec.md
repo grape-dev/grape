@@ -17,9 +17,9 @@ finalize 拉起。
   的既有建单/派发行为。
 
 ## Acceptance Criteria
-- [ ] AC-1：`trigger_pipeline=false` 建单后 60 秒内 `stage=created`、`events_count=0`、无 agent/runtime。
-- [ ] AC-2：`trigger_pipeline=true` 仍正常建单并派发。
-- [ ] AC-3：无需调用 `POST /api/issues/{id}/cancel`，不会出现 `agents_cancelled`。
-- [ ] AC-4：显式触发挂单后正常入链，且后续 issue_opened 不再被标记拦截。
-- [ ] AC-5：新增回归测试覆盖上述路径；外部建单超时降级 + `trigger_pipeline=false` 补挂完成后
+- [x] AC-1：`trigger_pipeline=false` 建单后 60 秒内 `stage=created`、`events_count=0`、无 agent/runtime。
+- [x] AC-2：`trigger_pipeline=true` 仍正常建单并派发。
+- [x] AC-3：无需调用 `POST /api/issues/{id}/cancel`，不会出现 `agents_cancelled`。
+- [x] AC-4：显式触发挂单后正常入链，且后续 issue_opened 不再被标记拦截。
+- [x] AC-5：新增回归测试覆盖上述路径；外部建单超时降级 + `trigger_pipeline=false` 补挂完成后
   仍保持 `stage=created`、不派发。

@@ -1,6 +1,6 @@
 # Task Breakdown: Issue #2075
 
-- [x] T1 复用 `grape_t_pr_issue_auto_close` 作为折叠终结登记（reason=folded_merged）。
+- [x] T1 新增独立终结表 `grape_t_folded_terminal`（DDL + 启动建表迁移 + table_ownership 登记），与 `grape_t_pr_issue_auto_close` 分表。
 - [x] T2 实现折叠反查、merged 复核、幂等终结与干跑。
 - [x] T3 merge 事件接线：`pull_request_merged` 先终结折叠单，再走关联 Issue 自动关闭。
 - [x] T4 A2A 派发守卫：webhook / `run_a2a_dispatch` / redispatch。

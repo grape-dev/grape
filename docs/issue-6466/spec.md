@@ -22,12 +22,14 @@
 
 ## Acceptance Criteria
 
-- [ ] S1：终态阶段 Issue 收到需求类评论落到 issue，缺陷类落到 qa，环境类落到 sre。
-- [ ] S2：格式类 Required 的复审 A2A 不被 needing-human 终态折叠。
-- [ ] S3/S5/S6/S8：基线既有实现覆盖，回归用例保持全绿。
-- [ ] S4：子进程活跃时跳过本轮停摆回炉；无子进程活动时语义不变。
-- [ ] S7：仅格式类 Required 的 QA 结论按 Consider 放行；含功能/断言失败仍判 fail。
-- [ ] 新增用例覆盖 S1/S2/S4/S7，现有测试全绿。
+- [x] S1：活跃阶段 Issue 的评论按语义分流（需求→issue / 缺陷→qa / 环境→sre）；
+      `done` 与 `pending_review` 显式不改派——`done` 已终态，`pending_review` 由
+      审核点 owner（哨兵 owner 保持不分发）收口复审，避免把评论硬派给已终态节点。
+- [x] S2：格式类 Required 的复审 A2A 不被 needing-human 终态折叠。
+- [x] S3/S5/S6/S8：基线既有实现覆盖，回归用例保持全绿。
+- [x] S4：子进程活跃时跳过本轮停摆回炉；无子进程活动时语义不变。
+- [x] S7：仅格式类 Required 的 QA 结论判 pass（等价 Consider 放行）；含功能/断言失败仍判 fail。
+- [x] 新增用例覆盖 S1/S2/S4/S7，现有测试全绿。
 
 ## Out of Scope
 

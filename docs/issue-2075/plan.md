@@ -1,15 +1,26 @@
 # Plan: Issue #2075
 
-## 1. 数据模型（复用，不新增表）
+## 1. 数据模型（独立终结表，新增 DDL 与迁移）
 
-`grape_t_pr_issue_auto_close`（Issue #6102，runtime 域）已有列：
+新增 `grape_t_folded_terminal`（runtime 域，主键
+`(repo_key, carrier_pr, issue_number)`）：
 
-- `repo_key` / `pr_number` / `issue_number`：定位折叠关系；
-- `status`：`pending` / `closing` / `closed` / `failed`，作为幂等与抑制依据；
-- `reason`：折叠终结行固定 `folded_merged`，与关联 Issue 自动关闭（`merged`/`already_closed`）区分。
+- `repo_key` / `carrier_pr` / `issue_number`：定位折叠关系，兼作幂等键；
+- `status`：`pending`（已登记待终结）/ `closing`（认领执行中）/ `notified`
+  （本地已终结、评论已发，只剩 VCS 关闭）/ `closed`（终态）/ `failed`（可重试）；
+- `source`：`merge_event` / `coding_report`，区分 merge 事件触发与 coding 回报兜底；
+- `created_at` / `updated_at`：认领与陈旧 `closing` 重试依据。
 
-无需新增 DDL、迁移、`TABLE_REGISTRY` 或 worker MANIFEST 条目；`src/domains/` 已在
-worker 包清单内，worker 侧兜底路径无需额外打包。
+与 Issue #6102 的 `grape_t_pr_issue_auto_close` 分表，原因见
+`src/domains/runtime/pr_issue_auto_close.py` 模块注释：同一 `(repo, pr, issue)`
+可能同时存在普通「合入后自动关闭」登记，共用一张表会让两种语义互覆 `reason`/`status`。
+
+落库配套：
+
+- DDL 定义在 `src/domains/runtime/schema_ddl.py`，`src/api/db_setup.py` 的
+  `TABLE_REGISTRY` 注册并按启动迁移幂等建表（建表失败不盖章、下次启动重试）；
+- `configs/table_ownership.json` 登记归属 `runtime`；
+- `src/domains/` 已在 worker 包清单内，worker 侧兜底路径无需额外打包。
 
 ## 2. 终结链路（`src/domains/runtime/pr_issue_auto_close.py`）
 
@@ -20,24 +31,24 @@ worker 包清单内，worker 侧兜底路径无需额外打包。
    - 对每个候选 `finalize_folded_issue`。
 2. `resolve_folded_issues`：
    - PR 侧 `folded-in:` 单行解析（遇换行终止，防跨行吞数字）；
-   - Issue 侧本地 `task_description LIKE '%folded-into%'`（active/processing，LIMIT 有界）；
+   - Issue 侧本地 `task_description`（active/processing，LIMIT 有界，Python 侧解析 `folded-into`）；
    - 仅返回本地存在且仍可变（active/processing）的 Issue。
 3. `finalize_folded_issue`：
-   - 已有 `folded_merged` 登记 → `noop:already_terminal`；
+   - 已有 `closed` 终结行 → `noop:already_terminal`；
    - 干跑 `GRAPE_FOLD_TERMINAL_DRY_RUN=1` → 只记日志；
    - 非可变 Issue → `noop:not_mutable`，不落标记；
-   - 登记 `pending/folded_merged` → 状态置 `completed` + `completed_reason=folded_merged`；
+   - 认领为 `pending`/`closing` → 状态置 `completed` + `completed_reason=folded_merged`；
      未实际变更 → 补偿删除登记并返回 `noop:state_update_failed`；
    - `set_issue_stage(..., "done", "issue")`：推进方写 agent 名，不污染 `owner_agent`；
    - `[Issue Agent]` 一条终结评论 + 关闭 VCS Issue（均 fail-open）；
-   - 登记置 `closed/folded_merged`。
+   - 登记置 `closed`。
 4. `consume_coding_fold_report`：解析结构化字段或肯定式文本 → `get_pr` 复核 merged →
    复用 `finalize_folded_issue`；否定语义、未合入、Issue 不存在均不落标记并留痕。
 
 ## 3. 派发抑制
 
-- `check_fold_terminal`：命中 `reason=folded_merged` 且 status 属
-  pending/closing/closed 的登记行即返回标记，并 `record_skip(folded_terminal)`。
+- `check_fold_terminal`：命中 status 属 `pending`/`closing`/`notified`/`closed`
+  的终结行即返回标记，并 `record_skip(folded_terminal)`。
 - `src/domains/runtime/routes/webhook.py` A2A 入口：在 #1770 门禁前短路，即使
   `force=true` 也拦截。
 - `src/api/a2a_dispatch.py` `run_a2a_dispatch`：覆盖排队补发/重放；事件落 `skipped`。

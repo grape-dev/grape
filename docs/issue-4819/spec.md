@@ -51,11 +51,11 @@
 
 ## 验收
 
-- [ ] `REPO_FULL_NAME` 与 `REPO_OWNER`/`REPO_NAME` 不一致时，执行装配后三键指向同一仓库，且留有 `REPO_IDENTITY_CORRECTED=1` 与结构化告警。
-- [ ] 三键本就一致时不改写、不告警（零回归）。
-- [ ] `REPO_NAME` 缺失（`REPO_FULL_NAME` 有值）仍被补齐（#4363 行为保持）。
-- [ ] Issue 锚点事件派发快照中 `ISSUE_NUMBER` 缺失时产生可检索的派发阶段告警与标记。
-- [ ] 既有相关测试通过。
+- [x] `REPO_FULL_NAME` 与 `REPO_OWNER`/`REPO_NAME` 不一致时，执行装配后三键指向同一仓库，且留有 `REPO_IDENTITY_CORRECTED=1` 与结构化告警。
+- [x] 三键本就一致时不改写、不告警（零回归）。
+- [x] `REPO_NAME` 缺失（`REPO_FULL_NAME` 有值）仍被补齐（#4363 行为保持）。
+- [x] Issue 锚点事件派发快照中 `ISSUE_NUMBER` 缺失时产生可检索的派发阶段告警与标记。
+- [x] 既有相关测试通过。
 
 ## 范围外
 
