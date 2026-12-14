@@ -94,7 +94,7 @@
   body{background:#f5f5f7}
   .topbar{height:52px}
   section > h1{font-size:17px}
-  html,body{height:100%}\n  body{display:flex;flex-direction:column}\n  .mn{flex:1;min-height:0}\n  .ac__back{margin-left:auto;font-size:12px;padding:4px 12px}
+  html,body{height:100%}\n  body{display:flex;flex-direction:column}\n  .mn{flex:1;min-height:0}\n  .stabs a.active{color:var(--a);background:rgba(0,113,227,.08);border-bottom-color:var(--a);font-weight:600}\n  .ac__back{margin-left:auto;font-size:12px;padding:4px 12px}
   .org-select{min-width:180px;border:0.5px solid var(--b);border-radius:10px;background:var(--c);color:var(--t);font-size:13px;font-weight:500;padding:5px 10px;min-height:32px}
 </style>
 <link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=3">
@@ -103,7 +103,7 @@
 <body>
 
 <div class="mn" id="mainView">
-<div class="tb" id="tb">
+<div class="tb" id="tb" style="background:#fff;border-bottom:1px solid var(--b);height:52px">
   <a class="sb-toggle" id="sbToggle" onclick="return false" title="收起/展开侧边栏"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></a>
   <div class="bc"><b>权限设置</b></div>
   <div class="sp"></div>
@@ -112,8 +112,13 @@
     <button class="lang-btn ac" type="button" style="padding:3px 12px;border-radius:999px;font-size:12px;font-weight:500;border:none;cursor:pointer;background:var(--a);color:#fff">中</button>
     <button class="lang-btn" type="button" style="padding:3px 12px;border-radius:999px;font-size:12px;font-weight:500;border:none;cursor:pointer;background:none;color:var(--t2)">EN</button>
   </div>
-  <span style="font-size:14px">🏢</span>
-  <select id="orgSel" class="org-select" title="切换组织"></select>
+  <a id="tbOrgBtn" style="display:flex;align-items:center;gap:6px;padding:5px 12px;border:0.5px solid var(--b);border-radius:10px;background:var(--c);color:var(--t);font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap;max-width:200px" title="切换组织">
+    <span style="font-size:14px">🏢</span>
+    <span id="tbOrgName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">我的组织</span>
+    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><polyline points="6 9 12 15 18 9"/></svg>
+  </a>
+  <select id="orgSel" style="display:none"></select>
+  <div id="tbOrgMenu" style="display:none;position:fixed;top:56px;right:110px;min-width:240px;max-height:420px;overflow-y:auto;background:var(--c);border:0.5px solid var(--b);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.12);z-index:10001;padding:4px"></div>
   <a id="tbUserBtn" style="display:flex;align-items:center;gap:6px;padding:5px 12px;border:0.5px solid var(--b);border-radius:10px;background:var(--c);color:var(--t);font-size:13px;font-weight:500;white-space:nowrap;max-width:180px" title="用户设置">
     <span id="tbUserAvatar" style="width:20px;height:20px;border-radius:50%;background:var(--a);color:#fff;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;flex-shrink:0">U</span>
     <span id="tbUserName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">用户</span>
@@ -126,7 +131,7 @@
   <div class="cd">
     <div class="cd-h"><h2>权限设置</h2><button class="bt bt-o ac__back" type="button" onclick="location.href='/'">← 返回工作台</button></div>
     <div class="stabs">
-      <a data-tab="org" class="ac">组织</a>
+      <a data-tab="org" class="active">组织</a>
       <a data-tab="personal">个人</a>
     </div>
     <div id="needLogin" class="card hide">
@@ -634,6 +639,7 @@
     var current = orgs.filter(function (o) { return o.id === orgId; })[0] || {};
     isPersonal = !!current.is_personal;
     $('grantCard').classList.toggle('hide', isPersonal);
+    $('tbOrgName').textContent = (current.name || current.slug || orgId) + (isPersonal ? '（个人）' : '');
     $('orgDesc').textContent = (current.name || current.slug || orgId) + (isPersonal ? ' · 个人空间（默认全部权限）' : ' · 组织设置 / 权限');
     $('membersBody').innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
 
@@ -676,6 +682,27 @@
     loadOrg();
   }).catch(showErr);
 
+  function renderOrgMenu() {
+    var menu = $('tbOrgMenu');
+    menu.innerHTML = orgs.map(function (o) {
+      var name = (o.name || o.slug || o.id) + (o.is_personal ? '（个人）' : '');
+      return '<a data-org="' + esc(o.id) + '" style="display:block;padding:8px 12px;border-radius:8px;font-size:13px;color:var(--t);cursor:pointer">' + esc(name) + '</a>';
+    }).join('') || '<div style="padding:8px 12px" class="muted">暂无组织</div>';
+    Array.prototype.forEach.call(menu.querySelectorAll('a[data-org]'), function (a) {
+      a.onclick = function () {
+        $('orgSel').value = a.dataset.org;
+        menu.style.display = 'none';
+        loadOrg();
+      };
+    });
+  }
+  $('tbOrgBtn').onclick = function (e) {
+    e.stopPropagation();
+    renderOrgMenu();
+    var m = $('tbOrgMenu');
+    m.style.display = m.style.display === 'block' ? 'none' : 'block';
+  };
+  document.addEventListener('click', function () { $('tbOrgMenu').style.display = 'none'; });
   $('orgSel').addEventListener('change', loadOrg);
   $('copyRoleBtn').onclick = copyRole;
   $('closeRoleDetailBtn').onclick = function () { $('roleDetailCard').classList.add('hide'); };
@@ -758,7 +785,7 @@
   function showTab(name, updateUrl) {
     var tab = name === 'personal' ? 'personal' : 'org';
     Array.prototype.forEach.call(document.querySelectorAll('.stabs a'), function (a) {
-      a.classList.toggle('ac', a.dataset.tab === tab);
+      a.classList.toggle('active', a.dataset.tab === tab);
     });
     $('pane-org').classList.toggle('hide', tab !== 'org');
     $('pane-personal').classList.toggle('hide', tab !== 'personal');
