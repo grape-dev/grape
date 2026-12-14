@@ -945,12 +945,12 @@ def _probe_stale_repos(user_id):
     # 第一步：并发查仓库是否存在（404 = 已删除）
     def _check_exists(item):
         r = item
-        owner = r.get("repo_owner", "")
-        repo_name = r.get("repo_name", "")
+        repo_key = r["repo_key"]
+        # repo_key carries the address the repository answers on; repo_name is a
+        # display field that can drift from it, so the probe resolves the slug here.
+        provider, owner, repo_name = parse_repo_key(repo_key)
         if not owner or not repo_name:
             return None
-        repo_key = r["repo_key"]
-        provider, _, _ = parse_repo_key(repo_key)
         if provider not in _listable:
             return None  # 未在册平台，不做判定
         token = _token_for(provider)
@@ -993,12 +993,10 @@ def _probe_stale_repos(user_id):
         expected_wh = r.get("webhook_id", 0) or 0
         if not expected_wh:
             continue
-        owner = r.get("repo_owner", "")
-        repo_name = r.get("repo_name", "")
+        repo_key = r["repo_key"]
+        provider, owner, repo_name = parse_repo_key(repo_key)
         if not owner or not repo_name:
             continue
-        repo_key = r["repo_key"]
-        provider, _, _ = parse_repo_key(repo_key)
         if provider not in _listable:
             continue
         _tok = _token_for(provider)

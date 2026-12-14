@@ -142,12 +142,15 @@ def refresh(user: dict, repos: list[dict]) -> None:
         new_full = str(info.get("full_name") or "").strip()
         if not new_full:
             new_full = str(info.get("path_with_namespace") or "").strip()
-        new_name = str(info.get("name") or "").strip()
+        # The VCS display name is not a URL slug: a project renamed after it was
+        # registered keeps a name that no longer matches its path, and every
+        # /repos/{owner}/{repo} call built from it misses the repository.
+        new_name = ""
         if not new_full:
             _mark_refreshed(repo_key, now)
             continue
         new_owner, _, new_repo = new_full.rpartition("/")
-        new_name = new_name or new_repo
+        new_name = new_repo
         if not new_owner or not new_repo:
             _mark_refreshed(repo_key, now)
             continue

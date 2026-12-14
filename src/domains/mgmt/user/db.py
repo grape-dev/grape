@@ -1599,6 +1599,12 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
     from src.kernel.repo_key import to_repo_key, from_repo_key
     repo_key = to_repo_key(repo_key)
     full_name = from_repo_key(repo_key)
+    # repo_name is the repository URL slug, so it follows repo_key rather than
+    # whatever display name the caller carries: the probe, the hook calls and the
+    # push paths all address the repository through it.
+    _path_slug = full_name.rpartition("/")[2]
+    if _path_slug:
+        repo_name = _path_slug
     # D105 第三批：org_id 统一 str，哨兵 0/None → ''（''=全局/未归属）
     org_id = "" if org_id in (None, "", 0, "0") else str(org_id)
     # D44/S64：动态平台列（config-only 平台卡派生列，如 bot_gitee_token）
