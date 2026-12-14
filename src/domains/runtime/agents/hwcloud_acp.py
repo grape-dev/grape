@@ -22,7 +22,14 @@ from typing import Generator
 from src.kernel.config import log
 from src.domains.runtime.engine.session_guard import format_session_error as _format_session_error
 # Issue #5054：尾部行数默认值单一来源（resource_stack），避免两处定义漂移。
-from src.domains.runtime.engine.resource_stack import DEFAULT_OUTPUT_TAIL_LINES
+from src.domains.runtime.engine.resource_stack import (
+    DEFAULT_OUTPUT_TAIL_LINES,
+    PROCESS_STATUS_FAILURE,
+    PROCESS_STATUS_RUNNING,
+    PROCESS_STATUS_SUCCESS,
+    PROCESS_STATUS_UNKNOWN,
+    classify_process_status,
+)
 
 _bwrap_fail_notified = False
 
@@ -75,7 +82,7 @@ def _is_retry_unsafe_command(command: str) -> bool:
     return bool(_RETRY_UNSAFE_RE.search(command or ""))
 
 
-_WAIT_KWARGS = ("wait", "wait_timeout", "poll_interval")
+_WAIT_KWARGS = ("wait", "wait_timeout", "poll_interval", "process_status")
 
 
 def _reader_accepted_wait_kwargs(reader) -> set:
@@ -96,14 +103,17 @@ def _call_process_reader(reader, snapshot: dict, lines: int,
         "exit_code_path": snapshot.get("exit_code_path", ""),
         "lines": lines,
     }
+    accepted = _reader_accepted_wait_kwargs(reader)
     if wait:
-        accepted = _reader_accepted_wait_kwargs(reader)
         if "wait" in accepted:
             kwargs["wait"] = True
         if "wait_timeout" in accepted:
             kwargs["wait_timeout"] = wait_timeout
         if "poll_interval" in accepted:
             kwargs["poll_interval"] = _PROCESS_POLL_INTERVAL
+    # Issue #6260：快照 banner 的 status 传给回读器，回读侧据此区分 running/unknown。
+    if "process_status" in accepted:
+        kwargs["process_status"] = snapshot.get("status", "")
     return reader(**kwargs)
 
 
@@ -170,6 +180,33 @@ def _parse_process_snapshot(output_text: str) -> dict:
     return info
 
 
+def _process_alive(pid) -> bool:
+    """探测后台化进程是否仍存活；无法判定时按存活处理，避免误降级 running。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read().decode("utf-8", "replace")
+    except OSError:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
+    # stat: `pid (comm) state ...`，comm 可含空格与括号，取最后一个 ')' 后的状态位。
+    try:
+        state = stat[stat.rindex(")") + 2]
+    except (ValueError, IndexError):
+        return True
+    return state not in ("Z", "X")
+
+
 def _format_tail_section(snapshot: dict, result: dict, lines: int,
                          warning: str = "") -> str:
     chunks = []
@@ -179,6 +216,12 @@ def _format_tail_section(snapshot: dict, result: dict, lines: int,
         chunks.append(f"── stdout tail (last {lines} lines) ──\n{stdout_tail}")
     if stderr_tail:
         chunks.append(f"── stderr tail (last {lines} lines) ──\n{stderr_tail}")
+    status = result.get("status")
+    if status:
+        chunks.append(f"[status: {status}]")
+    summary = (result.get("summary") or "").strip()
+    if summary:
+        chunks.append(f"── summary ──\n{summary}")
     exit_code = result.get("exit_code")
     if exit_code is not None:
         chunks.append(f"[exit code: {exit_code}]")
@@ -901,10 +944,43 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
         if completed is None:
             completed = result.get("exit_code") is not None
         completed = bool(completed)
+        # Issue #6260：一次回读给到 running/success/failure/unknown，空输出不算成功。
+        status = result.get("status") or classify_process_status(
+            result.get("exit_code"), completed,
+            int(result.get("output_bytes") or 0), snapshot.get("status", ""))
+        # 等待预算耗尽仍未拿到 exit.code：快照可能停留在 running banner，但进程已
+        # 异常退出（本次复现的「空 exit.code」形态）。探测 PID，已死则降级 unknown，
+        # 避免调用方被长期引导「稍后回读」而拿不到终态。
+        if should_wait and not completed and status == PROCESS_STATUS_RUNNING \
+                and not _process_alive(snapshot.get("pid")):
+            status = PROCESS_STATUS_UNKNOWN
+        resolved = status in (PROCESS_STATUS_SUCCESS, PROCESS_STATUS_FAILURE)
+        has_output = bool(
+            (result.get("stdout_tail") or "").strip()
+            or (result.get("stderr_tail") or "").strip()
+            or int(result.get("output_bytes") or 0) > 0)
         retry_unsafe = _is_retry_unsafe_command(_command)
         warning = ""
-        if not completed:
-            if retry_unsafe:
+        if not resolved:
+            if status == PROCESS_STATUS_RUNNING:
+                # 运行中不与「unknown（无法判读）」同口径：状态行已给出 [status: running]，
+                # 这里只说明还需回读及重试风险。
+                warning = (
+                    f"进程仍在运行（等待上限 {wait_seconds:g}s 内未拿到 exit.code），"
+                    "请稍后用 process_id 回读结果"
+                    + ("；该命令重试有副作用（如 git push 可能已成功），"
+                       "请先核对远端 ref / PR 状态（git ls-remote、git-repo pulls get）"
+                       "再决定，勿盲目重试。"
+                       if retry_unsafe else "，勿重复执行。")
+                )
+            elif completed and not has_output:
+                warning = (
+                    "[result unknown] 进程已结束但输出为空"
+                    f"（exit code {result.get('exit_code')}），无法据此判读结果。"
+                    + ("该命令重试有副作用，请先核对远端 ref/PR 状态，勿盲目重试。"
+                       if retry_unsafe else "请查看日志确认后再决定是否重试。")
+                )
+            elif retry_unsafe:
                 warning = (
                     "[result unknown] 该命令重试有副作用（如 git push 可能已成功），"
                     "请先核对远端 ref / PR 状态（git ls-remote、git-repo pulls get）"
@@ -912,7 +988,7 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
                 )
             else:
                 warning = (
-                    "[result unknown] 进程仍未结束或 exit.code 未落盘，"
+                    "[result unknown] 未拿到终态（exit.code 未落盘），"
                     f"请查看日志确认后再决定是否重试（等待上限 {wait_seconds:g}s）。"
                 )
         structured = {
@@ -921,19 +997,29 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
             "stderr_tail": result.get("stderr_tail", ""),
             "log_path": result.get("log_path", "") or snapshot.get("stdout_path", ""),
             "completed": completed,
+            "status": status,
         }
-        if not completed:
+        summary = (result.get("summary") or "").strip()
+        if summary:
+            structured["summary"] = summary
+        if status == PROCESS_STATUS_RUNNING or status == PROCESS_STATUS_UNKNOWN:
+            process_id = snapshot.get("process_id", "")
+            if process_id:
+                structured["process_id"] = process_id
+        if not resolved:
             structured["retry_unsafe"] = retry_unsafe
-        _seen = getattr(self, "_process_result_ids", None)
-        if _seen is None:
-            _seen = set()
-            self._process_result_ids = _seen
+        _idx = getattr(self, "_process_result_index", None)
+        if _idx is None:
+            _idx = {}
+            self._process_result_index = _idx
         _tool_call_id = str(update.get("toolCallId") or "")
         try:
-            if not _tool_call_id or _tool_call_id not in _seen:
-                self.process_results.append(structured)
+            if _tool_call_id and _tool_call_id in _idx:
+                self.process_results[_idx[_tool_call_id]] = structured
+            else:
                 if _tool_call_id:
-                    _seen.add(_tool_call_id)
+                    _idx[_tool_call_id] = len(self.process_results)
+                self.process_results.append(structured)
         except Exception as _append_e:
             log.warning(f"{self.label}append process_result failed: {_append_e}")
         return output_text + _format_tail_section(snapshot, structured, lines,

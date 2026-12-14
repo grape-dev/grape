@@ -3276,13 +3276,18 @@ def _takeover_review_context(user: dict, cursor) -> dict:
             "issue_id": _r[3] or "", "agent_type": _r[4] or ""}
 
 
-def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool = False) -> dict:
+def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool = False,
+                          owner_gate_exempt_agents: tuple = ()) -> dict:
     """待审核系列端点通用鉴权：仅 tk_ 会话；agent_type∈(devops 白名单 ∪ issue 绑定场景节点集)（Issue #655）；
     issue.repo_key==token.repo_key；返回 issue 行。
 
     Issue #672：双路径解析——内部主键 miss（404）或 scope 不匹配（403，GitCode number 撞上
     其它仓库的内部 id）时，把 issue_id 视作 GitCode number 在会话仓库作用域内二次解析；
     本地亦无行但远端（number+owner/repo）存在时建最小行（同步修复，覆盖存量缺行）。
+
+    ``owner_gate_exempt_agents``：这些 agent_type 不受 owner_agent 门禁约束。QA 打回后
+    流水线把 owner 推进为下游 coding，而重登记/解除 QA 结论的调用方是 qa/sre，二者
+    天然不等于 owner，故该端点显式豁免。
     """
     from src.kernel.session_manager import db as _db, db_lock as _dl
     from src.kernel.repo_key import to_repo_key, parse_repo_key
@@ -3368,7 +3373,9 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
     if _r[1] and to_repo_key(_r[1]) != to_repo_key(_repo):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配"})
     _owner = str(_r[8] or "").strip().lower()
-    if _owner in _DEV_OPS_AGENTS and _owner != "vod" and _owner != str(_agent).lower():
+    _agent_l = str(_agent).strip().lower()
+    if (_owner in _DEV_OPS_AGENTS and _owner != "vod"
+            and _owner != _agent_l and _agent_l not in owner_gate_exempt_agents):
         raise HTTPException(status_code=403, detail={
             "code": 403,
             "message": f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_agent}"})
@@ -3618,6 +3625,12 @@ class _ReviewRejectBody(BaseModel):
     target: str = "processing"   # processing | awaiting_input
     reason: str = ""
 
+class _QaConclusionOverrideBody(BaseModel):
+    # Issue #6530：pass/fail 重登记结论，clear 解除 QA 结论（解除后合入不再被 QA 门禁拦截）。
+    verdict: str = ""
+    reason: str = ""
+    pr_number: int = 0
+
 
 def _review_outcome(_out: str) -> tuple:
     """拆分内部审核结果码为 (result, reason)。
@@ -3702,6 +3715,51 @@ async def issue_review_reject(issue_id: int, body: _ReviewRejectBody,
     _st = _read_issue_status(it["repo_key"], it["issue_number"]) or it["status"]
     return {"ok": True, "issue_id": it["id"], "status": _st,
             "changed": _result != "noop", "result": _result, "reason": _reason}
+
+@router.post("/{issue_id}/qa-conclusion", operation_id="issues_qa-conclusion",
+             summary="QA/maintainer re-register or clear QA verdict",
+             description="Issue #6530：QA/SRE 对某个 Issue 重登记（pass/fail）或解除（clear）QA 结论，写入一条人工 QA 结论事件（含 actor/理由留痕），解除后 `pulls merge` 不再因旧 QA 结论返回 409。Session-only (tk_)，repo 匹配，agent_type ∈ {qa, sre}。")
+async def issue_qa_conclusion_override(issue_id: int,
+                                        body: _QaConclusionOverrideBody,
+                                        user: dict = Depends(get_current_user_or_api_key)):
+    it = _session_devops_issue(issue_id, user,
+                               owner_gate_exempt_agents=("qa", "sre"))
+    _agent = str(user.get("agent_type") or "").strip().lower()
+    if _agent not in ("qa", "sre"):
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "message": f"agent_type={_agent} 不能重登记/解除 QA 结论（仅 qa/sre）"})
+    _verdict = str(body.verdict or "").strip().lower()
+    _reason = str(body.reason or "").strip()
+    from src.api.qa_gate import MANUAL_QA_VERDICTS, override_qa_conclusion
+    if _verdict not in MANUAL_QA_VERDICTS:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "verdict 须为 pass / fail / clear"})
+    if not _reason:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "reason 必填（重登记/解除需留痕）"})
+    _out = override_qa_conclusion(
+        it["repo_key"], it["issue_number"], _verdict, reason=_reason,
+        actor=_agent, pr_number=int(body.pr_number or 0))
+    if not _out.get("ok"):
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "message": "QA 结论重登记失败", "reason": _out.get("reason") or ""})
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit("issue_qa_conclusion_override",
+                  user_id=user.get("id", 0) or 0,
+                  operator_id=user.get("id", 0) or 0,
+                  detail={"repo_key": it.get("repo_key") or "",
+                          "issue_number": it.get("issue_number"),
+                          "verdict": _verdict, "reason": _reason,
+                          "actor": _agent, "pr_number": _out.get("pr_number") or 0,
+                          "event_seq": _out.get("seq")})
+    except Exception as _e:  # noqa: BLE001 - 审计失败不阻断已落地的重登记
+        log.warning(f"[qa-conclusion] audit failed #{it.get('issue_number')}: {_e}")
+    return {"ok": True, "issue_number": it.get("issue_number"),
+            "verdict": _verdict, "event_seq": _out.get("seq"),
+            "pr_number": _out.get("pr_number") or 0,
+            "blocked": _verdict == "fail"}
 
 class _IssueClarifyBody(BaseModel):
     message: str = ""

@@ -153,6 +153,52 @@ def persist_webhook_event(repo_key: str, provider: str, event_header: str,
                            event_header=event_header, body=body, headers=headers)
 
 
+def _issue_opened_number(payload: dict) -> str:
+    payload = payload if isinstance(payload, dict) else {}
+    _obj = payload.get("object_attributes")
+    _obj = _obj if isinstance(_obj, dict) else {}
+    _issue = payload.get("issue")
+    _issue = _issue if isinstance(_issue, dict) else {}
+    _num = _obj.get("iid") or _obj.get("number") or _issue.get("number") or _issue.get("iid")
+    return str(_num or "").lstrip("#").strip()
+
+
+def _skip_no_dispatch_issue_opened(repo_key: str, provider: str, event_header: str,
+                                   body: bytes) -> bool:
+    """Issue #6715：接入侧拦截 trigger_pipeline=false 建单的 issue_opened 回声。
+
+    与 event_pipeline 派发入口共用同一标记读取；命中即不落 events，只写一条
+    event_skipped 审计，避免默认场景在回声到达时被拉起。
+    """
+    try:
+        from src.domains.runtime.vcs.adapter import normalize_event
+        evt = normalize_event(body, event_header, provider or "gitcode")
+        if evt.get("type") != "issue_opened":
+            return False
+        _num = _issue_opened_number(evt.get("payload") or {})
+        if not _num:
+            return False
+        from src.domains.runtime.issues_center import is_issue_dispatch_suppressed
+        if not is_issue_dispatch_suppressed(repo_key, f"#{_num}"):
+            return False
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(repo_key, "issue_opened", "trigger_pipeline_false",
+                             detail=f"phase=ingress reason=trigger_pipeline_false issue=#{_num}",
+                             issue_id=f"#{_num}")
+        log.info(f"Webhook: issue_opened #{_num} suppressed — trigger_pipeline=false "
+                 f"no-dispatch marker, repo={repo_key}")
+        return True
+    except Exception as _e:  # noqa: BLE001 - 判定失败不得阻断正常接入
+        log.warning(f"Webhook: no-dispatch ingress check failed (allow-through): {_e}")
+        return False
+
+
+def _no_dispatch_skip_response(event_header: str, repo_key: str) -> dict:
+    return {"status": "ok", "seq": 0, "inbox_id": "", "duplicate": False,
+            "event_type": event_header, "skipped": "trigger_pipeline_false",
+            "repo_key": repo_key, "message": "issue_opened suppressed (trigger_pipeline=false)"}
+
+
 def _token_fingerprint(value: str) -> str:
     """验签日志用 token 指纹：sha256 前 12 位（不可逆），空值 → ``absent``。
 
@@ -2583,6 +2629,9 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
     # 5. 处理事件 — 异步执行，立即返回 200 避免 GitCode webhook 超时 (503)
     import asyncio as _aio
     loop = _aio.get_event_loop()
+    # Issue #6715：trigger_pipeline=false 的建单回声在接入侧直接跳过
+    if _skip_no_dispatch_issue_opened(f"gitcode:{repo}", "gitcode", event_header, body):
+        return _no_dispatch_skip_response(event_header, f"gitcode:{repo}")
     # Issue #3580/P3：先持久化再 200（入队失败 → 500 让上游重投）
     try:
         _enq = persist_webhook_event(f"gitcode:{repo}", "gitcode", event_header,
@@ -2728,6 +2777,9 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
         log.info(f"GitHub Webhook repo-renamed: repo={repo} status={_rn_result.get('status')}")
         return JSONResponse(status_code=200, content=_rn_result)
 
+    # Issue #6715：trigger_pipeline=false 的建单回声在接入侧直接跳过
+    if _skip_no_dispatch_issue_opened(f"github:{repo}", "github", event_header, body):
+        return _no_dispatch_skip_response(event_header, f"github:{repo}")
     # Issue #3580/P3：与 gitcode 端点和通用路由同口径——先持久化再 200
     try:
         _enq = persist_webhook_event(f"github:{repo}", "github", event_header,
@@ -6460,6 +6512,36 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #1962：手动补发的源事件自排除（0 = 不过滤），预检与原子复查共用。
         _exclude_seq = 0
 
+        # Issue #2075：折叠承载 PR 已合入的 Issue 统一短路，优先于其它门禁且不受
+        # force 放宽——终结单不应再被任何路径唤醒（重放/补发/人工强制同口径）。
+        if issue_number:
+            try:
+                from src.domains.runtime.pr_issue_auto_close import (
+                    check_fold_terminal, fold_terminal_skip_result)
+                _fold = check_fold_terminal(repo_key, issue_number, agent_name,
+                                            detail_prefix="webhook_a2a")
+                if _fold:
+                    _fold_pr = str(_fold.get("carrier_pr") or "")
+                    try:
+                        from src.api.a2a_dispatch_guard import detect_dispatch_storm
+                        detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
+                    except Exception as _fse:  # noqa: BLE001 - 观测失败不阻断短路
+                        log.warning(f"A2A #2075: storm detection failed: {_fse}")
+                    log.info(f"A2A #2075: folded-terminal skip issue=#{issue_number} "
+                             f"agent={agent_name} carrier_pr={_fold_pr}")
+                    _fold_body = fold_terminal_skip_result(
+                        _fold, agent_name, status="ok", extra={
+                            "handoff_result": HANDOFF_RESULT_REJECTED,
+                            "message": "issue is folded-terminal (carrier PR merged); "
+                                       "A2A dispatch is suppressed",
+                        })
+                    return _a2a_stamp_degraded(
+                        JSONResponse(status_code=200, content=_fold_body), _a2a_degraded)
+            except Exception as _fold_e:  # noqa: BLE001 - 守卫失败按未命中放行
+                _a2a_degraded["fold_terminal_guard"] = f"skipped_fail_open: {_fold_e}"
+                log.warning(f"A2A #2075: folded-terminal guard failed "
+                            f"repo={repo_key} issue=#{issue_number}: {_fold_e}")
+
 
         # Issue #1770：A2A 派发门禁——下游 running 时不再派发上游 + 时间窗去重
         # + 短窗活跃重复拦截 + 短窗告警。
@@ -7333,6 +7415,10 @@ async def generic_vcs_webhook(provider: str, request: Request):
         return JSONResponse(status_code=403, content={
             "code": 403, "message": "web_url does not belong to this platform instance"})
 
+    # Issue #6715：trigger_pipeline=false 的建单回声在接入侧直接跳过
+    if _skip_no_dispatch_issue_opened(_repo_key, str(provider or "").lower(),
+                                      event_header, body):
+        return _no_dispatch_skip_response(event_header, _repo_key)
     # Issue #3580/P3：验签通过后先持久化再 200；Event 进程 worker 幂等消费/重放
     try:
         _enq = persist_webhook_event(_repo_key, str(provider or "").lower(),

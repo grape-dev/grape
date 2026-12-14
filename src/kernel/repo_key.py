@@ -459,6 +459,47 @@ def derive_repo_identity(repository: str = "", repo_key: str = "") -> tuple[str,
     return res["full_name"], res["owner"], res["name"]
 
 
+REPO_IDENTITY_ENV_KEYS = ("REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME")
+
+
+def write_repo_identity_env(env: dict, full_name: str, owner: str, name: str) -> list:
+    """把仓库身份三元组写为给定派生值，返回被改写的键名（仅不一致时改写）。
+
+    改名回写与一致性收敛都经此落 env，键序与写回循环只在 kernel 维护一份。
+    """
+    changed = []
+    for key, value in zip(REPO_IDENTITY_ENV_KEYS, (full_name, owner, name)):
+        if str(env.get(key) or "").strip() != value:
+            env[key] = value
+            changed.append(key)
+    return changed
+
+
+def enforce_repo_identity_env(env: dict, repo_key: str = "") -> list:
+    """让任务 env 的仓库身份三元组收敛到同一仓库（Issue #4819）。
+
+    ``REPO_FULL_NAME`` 是唯一事实源（缺失回退 ``repo_key``）；``derive_repo_identity``
+    判据失败或无仓库上下文时原样返回（不改写、不猜测）。三键各自有值但指向不同仓库时，
+    按派生值改写不一致的键——技能用 ``--owner "$REPO_OWNER" --repo "$REPO_NAME"``
+    拼出的命令才不会命中错误仓库（403/404）。
+
+    返回被改写的键名列表；调用方据此决定是否写告警/快照标记（本函数不做 I/O）。
+    """
+    if not isinstance(env, dict):
+        return []
+    full = (env.get("REPO_FULL_NAME") or "").strip()
+    rk = (repo_key or env.get("REPO_KEY") or "").strip()
+    if not full and (not rk or rk.startswith("chat:")):
+        return []
+    try:
+        canonical_full, owner, name = derive_repo_identity(full, rk)
+    except Exception:  # noqa: BLE001 - 派生不可用时保持原值（零回归）
+        return []
+    if not canonical_full or not owner or not name:
+        return []
+    return write_repo_identity_env(env, canonical_full, owner, name)
+
+
 # bot 账号类型取值（结构化 bot 身份）；之外的显式类型（user/human/…）视为普通账号。
 _BOT_ACCOUNT_TYPES = frozenset({"bot", "robot", "service", "app"})
 

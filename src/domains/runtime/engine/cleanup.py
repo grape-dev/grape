@@ -479,6 +479,22 @@ def _resolve_repo_git_token(repo_key: str) -> str:
         return ""
 
 
+def _clear_deferred_reset_for_removed_workdir(path: str) -> None:
+    """僵尸 TTL 真正删除工作树后，清掉该工位的推迟记录（Issue #6508）。
+
+    推迟记录声称「重置将在占用者终态后执行」；若 successor 崩溃未走终态清理、Issue
+    未 done，TTL 兜底直接删目录却不清理记录，会留下一条永不兑现的待执行重置，误导
+    运维/agent 判断。只在目录确已移除后调用，删除失败保留记录以待下轮。
+    """
+    try:
+        from src.domains.runtime.engine.worktree_guard import (
+            clear_deferred_reset_for_workdir,
+        )
+        clear_deferred_reset_for_workdir(path)
+    except Exception as e:
+        log.debug(f"sweeper deferred reset record clear skipped {path}: {e}")
+
+
 def _zombie_issue_dirs(ttl: float) -> list[str]:
     out = []
     now = time.time()
@@ -1849,6 +1865,8 @@ def sweep_once() -> int:
                     continue
                 shutil.rmtree(p, ignore_errors=True)
                 cleaned += 1
+                if not os.path.exists(p):
+                    _clear_deferred_reset_for_removed_workdir(p)
             except Exception as e:
                 log.warning(f"sweeper zombie cleanup failed {p}: {e}")
         # chat / feishu / vod / history 目录 TTL 清理
@@ -2660,6 +2678,8 @@ def sweep_events_once() -> int:
                     continue
                 shutil.rmtree(p, ignore_errors=True)
                 cleaned += 1
+                if not os.path.exists(p):
+                    _clear_deferred_reset_for_removed_workdir(p)
             except Exception as e:
                 log.warning(f"sweeper zombie cleanup failed {p}: {e}")
         # chat / feishu / vod / history 目录 TTL 清理

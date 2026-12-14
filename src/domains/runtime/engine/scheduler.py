@@ -3916,6 +3916,36 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                      f"exemption {progress.get('reasoning_exemption_max_sec')}s) "
                      f"-> diagnostic only")
             continue
+        # Issue #6466：无有效进展但任务仍有子进程活动（npm install 等长命令）
+        # 时不回炉。任务总超时仍由 timeout sweep 收口，本豁免不延长寿命。
+        if no_activity:
+            try:
+                from src.domains.runtime.engine.child_activity import (
+                    child_activity_active,
+                )
+
+                if child_activity_active(tid, now):
+                    _ca_errs = parse_task_errors(errors)
+                    if not any(isinstance(e, dict)
+                               and e.get("error_code") == "NO_PROGRESS_CHILD_ACTIVE"
+                               for e in _ca_errs):
+                        try:
+                            _append_task_error(tid, {
+                                "error_code": "NO_PROGRESS_CHILD_ACTIVE",
+                                "task_id": tid,
+                                "silent_sec": round(silent_sec),
+                                "threshold": threshold,
+                                "note": "child process active; stall requeue skipped "
+                                        "this round (bounded by task timeout)"})
+                        except Exception as _ca_e:
+                            log.warning(f"no_progress: child-active diagnostic failed "
+                                        f"for {tid}: {_ca_e}")
+                    log.info(f"no_progress: task {tid} has child process activity "
+                             f"(silent {round(silent_sec)}s) -> skip requeue")
+                    continue
+            except Exception as _ca_probe_e:  # noqa: BLE001 - 探测失败保持旧判据
+                log.debug(f"no_progress: child activity probe failed for {tid}: "
+                          f"{_ca_probe_e}")
         # Issue #5165 双轨判活：仅「无有效进展」且「无新心跳」才判无进展回炉。
         # 心跳字段缺失（旧 worker，_task_hb_epoch None）时 _heartbeat_alive=False，
         # 兼容窗口（HEARTBEAT_ENFORCE_AFTER 默认关闭）退化为旧 stdout 口径。

@@ -2066,7 +2066,8 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
 def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
                           issue_session_id: str, plugin: bool,
                           pool_agent_type=None, pool_engine_ids: str = "",
-                          pool_selector: str = "", pool_explicit=None) -> dict:
+                          pool_selector: str = "", pool_explicit=None,
+                          event_type: str = "") -> dict:
     """Issue #2547（QA 复审判断项）：local_only 同机重试与终态重建两处
     _enqueue_task_verified 调用点共享的快照入队字段组装（约 15 字段 Data Clump
     收敛为单一来源）。语义与源线一致：pool_tag 绑定 plugin 模式；pool_agent_type
@@ -2074,8 +2075,11 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
     [Issue #1208 补漏 2026-11-18] pool_selector/pool_engine_source 随旧任务快照
     透传——selector/uid 池场景重派后退化为广播抢单会失去圈池语义（见调用点注释）。
     Issue #5978：pool_explicit 默认沿用旧任务标记（重派不回落为广播）；终态重建按场景
-    重读出新池时由调用方显式传 1（场景绑定 = 显式集合）。"""
+    重读出新池时由调用方显式传 1（场景绑定 = 显式集合）。
+     Issue #6190：event_type 优先取调用方从事件行解析出的真实值——旧任务行 event_type
+    为空（历史 a2a 复派发）时不得把空串继续带给 DEVOPS_EVENT_TYPE。"""
     _pool_tag = (old.get("agent_type") or "") if plugin else ""
+    _event_type = (event_type or old.get("event_type") or "").strip()
     _pool_exp = pool_explicit if pool_explicit is not None else old.get("pool_explicit")
     if _pool_exp is None:
         # 未迁移旧库无该列 → 按来源推导（scene/directed → 1），不猜「非空即显式」
@@ -2106,7 +2110,7 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
         prompt=old.get("prompt") or "",
         cwd=cwd,
         runtime_session_id=old.get("runtime_session_id") or "",
-        event_type=old.get("event_type") or "",
+        event_type=_event_type,
         account=old.get("account") or "",
         user_id=old.get("user_id") or 0,
         repo_gitcode_token=old.get("repo_gitcode_token") or "",
@@ -2485,8 +2489,37 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
 
     evt = _load_event(seq)
 
+    # Issue #6190：事件行 event_type 是复派发快照的真值；旧任务行在历史 a2a 复派发中可能为空，
+    # 不可用空串覆盖事件行，否则 DEVOPS_EVENT_TYPE 随本机直连/快照重建丢失。
+    from src.domains.runtime.pipeline.event_pipeline import event_type_from_evt as _event_type_from_evt
+    _evt_row_type = _event_type_from_evt(evt)
+
     from src.api.deps import check_repo_access
     check_repo_access(user, evt.get("repo_key", "") or "")
+
+    # Issue #2075：已折叠终结的 Issue 拒绝重派/重放（覆盖人工补发路径）。守卫放在
+    # 鉴权之后——未授权请求不得先拿到 409 与承载 PR 信息，也不得先写 skip 审计。
+    try:
+        from src.domains.runtime.pr_issue_auto_close import (
+            check_fold_terminal, fold_terminal_skip_result)
+        from src.kernel.issue_ident import native_issue_number
+        _fold_num = native_issue_number(evt.get("issue_id"))
+        if _fold_num:
+            _fold = check_fold_terminal(evt.get("repo_key", "") or "", _fold_num,
+                                        evt.get("agent_type", "") or "",
+                                        detail_prefix=f"redispatch seq={seq}")
+            if _fold:
+                _fold_detail = fold_terminal_skip_result(
+                    _fold, evt.get("agent_type", "") or "", seq=seq, status="rejected")
+                _fold_detail.update({
+                    "code": 409,
+                    "message": "该 Issue 已折叠终结（承载 PR 已合入），拒绝重派",
+                })
+                raise HTTPException(status_code=409, detail=_fold_detail)
+    except HTTPException:
+        raise
+    except Exception as _fold_e:  # noqa: BLE001 - 守卫失败按未命中放行
+        log.warning(f"[redispatch] folded-terminal check failed: {_fold_e}")
 
     # Issue #5207：无关联任务的路径也带默认绑定信息（有任务时下面按快照刷新）。
     _, _binding_info = _refresh_task_binding(None, evt, refresh_binding)
@@ -2658,6 +2691,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             raise HTTPException(status_code=404, detail={"code": 404,
                 "message": "关联任务不存在，无法本机重试"})
         old, _binding_info = _refresh_task_binding(old, evt, refresh_binding)
+        # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
+        _evt_type = _evt_row_type or old.get("event_type") or ""
         _orig_rid = old.get("runtime_id") or 0
         if not _orig_rid:
             raise HTTPException(status_code=409, detail={"code": 409,
@@ -2707,8 +2742,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             "source": (_rk.split(":", 1)[0] if ":" in _rk else "gitcode"),
                             "issue_id": old.get("issue_id") or "",
                             "agent_type": old.get("agent_type") or "",
-                            "event_type": old.get("event_type") or "",
-                            "type": old.get("event_type") or "",
+                            "event_type": _evt_type,
+                            "type": _evt_type,
                             "payload": {},
                         }
                         start_direct_agent(_execute_agent, (
@@ -2748,13 +2783,15 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         # Issue #427：PR 订阅事件的 scene_id 列即订阅场景，作为 override 传入防止
         # 重派 env 被重新解析回 Issue 场景；普通事件 scene_id 与 issue_id 解析同值
         from src.domains.runtime.pipeline.event_pipeline import build_task_env as _bte
+        # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
         _rebuild_env = _bte(repo_key=old.get("repo_key") or "",
                             agent_type=old.get("agent_type") or "",
                             issue_id=old.get("issue_id") or "",
                             runtime_id=_orig_rid,
                             account=old.get("account") or "",
                             issue_number=old.get("issue_id") or "",
-                            scene_id_override=_redispatch_scene_override(evt))
+                            scene_id_override=_redispatch_scene_override(evt),
+                            event_type=_evt_type)
         # [Issue #1208 补漏 2026-11-18] 本分支是 local_only「本机重试」，语义就是钉住原引擎、
         # 不换机器，因此池列仍取旧任务快照（按场景改写圈池会与钉住的 runtime_id 打架：
         # 场景切 selector 后原引擎不在标签命中集，bound claim 会被 selector 守卫 fail-closed）。
@@ -2768,7 +2805,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 old, runtime_id=_orig_rid, cwd=_cwd, env_extra=_rebuild_env,
                 issue_session_id=_sid, plugin=_is_plugin_mode(),
                 pool_agent_type="", pool_engine_ids=_pool_ids_l,
-                pool_selector=_pool_sel_l))
+                pool_selector=_pool_sel_l, event_type=_evt_type))
         if _is_local_direct and _new_task_id:
             try:
                 from src.domains.runtime.engine.direct_executor import _execute_agent, start_direct_agent
@@ -2783,8 +2820,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     "source": (_rk.split(":", 1)[0] if ":" in _rk else "gitcode"),
                     "issue_id": old.get("issue_id") or "",
                     "agent_type": old.get("agent_type") or "",
-                    "event_type": old.get("event_type") or "",
-                    "type": old.get("event_type") or "",
+                    "event_type": _evt_type,
+                    "type": _evt_type,
                     "payload": {},
                 }
                 start_direct_agent(_execute_agent, (
@@ -2995,6 +3032,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         if not old:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "关联任务不存在，无法重派"})
         old, _binding_info = _refresh_task_binding(old, evt, refresh_binding)
+        # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
+        _evt_type = _evt_row_type or old.get("event_type") or ""
         try:
             from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
             _q_is_plugin = is_plugin_mode()
@@ -3118,8 +3157,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         "source": (_q_rk.split(":", 1)[0] if ":" in _q_rk else "gitcode"),
                         "issue_id": old.get("issue_id") or "",
                         "agent_type": old.get("agent_type") or "",
-                        "event_type": old.get("event_type") or "",
-                        "type": old.get("event_type") or "",
+                        "event_type": _evt_type,
+                        "type": _evt_type,
                         "payload": {},
                     }
                     start_direct_agent(_execute_agent, (
@@ -3333,13 +3372,16 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 # Issue #427：PR 订阅事件的 scene_id 列即订阅场景，作为 override 传入防止
                 # 重派 env 被重新解析回 Issue 场景；普通事件 scene_id 与 issue_id 解析同值
                 from src.domains.runtime.pipeline.event_pipeline import build_task_env as _bte
+                # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
+                _evt_type = _evt_row_type or old.get("event_type") or ""
                 _rebuild_env = _bte(repo_key=old.get("repo_key") or "",
                                     agent_type=old.get("agent_type") or "",
                                     issue_id=old.get("issue_id") or "",
                                     runtime_id=_rid,
                                     account=old.get("account") or "",
                                     issue_number=old.get("issue_id") or "",
-                                    scene_id_override=_redispatch_scene_override(evt))
+                                    scene_id_override=_redispatch_scene_override(evt),
+                                    event_type=_evt_type)
                 # Issue #5934：把 prompt 来源/兜底失败原因随任务下发，依赖校验在
                 # BLOCKED_CONFIG 时据此输出 prompt_source / fallback_missed_reason
                 # 诊断（env_extra 值必须是字符串，故用 JSON 文本）。
@@ -3362,7 +3404,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         issue_session_id=_sid, plugin=is_plugin_mode(),
                         pool_engine_ids=_pool_ids_253,
                         pool_selector=_rp_sel_253,
-                        pool_explicit=(1 if (_pool_253_authoritative and _pool_ids_253) else None)))
+                        pool_explicit=(1 if (_pool_253_authoritative and _pool_ids_253) else None),
+                        event_type=_evt_type))
                 # Issue #2547 QA Spec-2：出口防御守卫——收口被旁路/契约破坏（返回空）
                 # 直落出口时，先于 reset_event_terminal 与幂等时间戳触发 500，事件保持
                 # 原终态语义，不再产生「悬挂 running + 500」。
@@ -3405,8 +3448,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             "source": (_rk.split(":", 1)[0] if ":" in _rk else "gitcode"),
                             "issue_id": old.get("issue_id") or "",
                             "agent_type": old.get("agent_type") or "",
-                            "event_type": old.get("event_type") or "",
-                            "type": old.get("event_type") or "",
+                            "event_type": _evt_type,
+                            "type": _evt_type,
                             "payload": {},
                         }
                         start_direct_agent(_execute_agent, (
@@ -3952,7 +3995,8 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
                 _conv_env = _bte(repo_key=repo_key, agent_type=agent_type,
                                  issue_id=issue_id or "", runtime_id=runtime_id or 0,
                                  account=account,
-                                 issue_number=issue_id or "")
+                                 issue_number=issue_id or "",
+                                 event_type="event_conversation")
                 tid = enqueue_task(
                     agent_session_id=agent_sid, runtime_id=runtime_id, prompt=prompt, cwd=ws,
                     runtime_session_id=oc_session_id,

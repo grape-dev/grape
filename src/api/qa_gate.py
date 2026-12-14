@@ -435,6 +435,31 @@ def _qa_event_reviewed_head(payload) -> str:
     return ""
 
 
+def _qa_event_pr_number(payload) -> int:
+    """qa 事件载荷里的被审 PR 号（顶层 pr_number → PR/MR 对象 → object_attributes）。
+
+    Issue #6530：门禁评论只关联该 QA 事件实际审查的 PR，因此取值只来自本事件
+    载荷，不跨事件回溯。
+    """
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (TypeError, ValueError):
+            return 0
+    if not isinstance(payload, dict):
+        return 0
+    _candidates = [payload.get("pr_number")]
+    for _key in ("pull_request", "merge_request", "object_attributes"):
+        _obj = payload.get(_key)
+        if isinstance(_obj, dict):
+            _candidates.extend((_obj.get("number"), _obj.get("iid")))
+    for _v in _candidates:
+        _s = str(_v or "").strip().lstrip("#")
+        if _s.isdigit() and int(_s) > 0:
+            return int(_s)
+    return 0
+
+
 def latest_qa_event(repo_key: str, issue_number) -> dict | None:
     """该 Issue 同一流水线最新一条 qa 事件（按 seq 最大）。无记录/异常返回 None。"""
     _tags = _issue_tags(issue_number)
@@ -467,15 +492,18 @@ def latest_qa_event(repo_key: str, issue_number) -> dict | None:
         # Issue #6585：完整查询在末尾追加 payload，用于取被审 head；旧库回退查询
         # 无该列时留空，由合入门禁按 stale-unknown 放行。
         _reviewed_head = ""
+        _pr_number = 0
         if len(_row) > 8 and _row[8]:
             _reviewed_head = _qa_event_reviewed_head(_row[8])
+            _pr_number = _qa_event_pr_number(_row[8])
         return {"seq": int(_row[0] or 0), "status": (_row[1] or "").strip(),
                 "result": _row[2] or "", "summary": _row[3] or "",
                 "structured": _structured,
                 "exit_code": _row[5] if len(_row) > 5 else None,
                 "duration": _row[6] if len(_row) > 6 else None,
                 "failure_info": _failure_info,
-                "reviewed_head": _reviewed_head}
+                "reviewed_head": _reviewed_head,
+                "pr_number": _pr_number}
     except Exception as _e:
         log.warning(f"qa gate: latest qa event query failed {repo_key}/#{issue_number}: {_e}")
         return None
@@ -546,6 +574,16 @@ def _classify_qa_text(blob: str) -> str:
     blob = (blob or "").translate(_FULLWIDTH_DIGIT_MAP)
     # Issue #6228：先剥离「未合入/未合并」——自动合入跳过形态不是质量 fail。
     blob = _QA_NOT_MERGED_RE.sub("", blob)
+    # Issue #6466：仅格式类 Required（prettier/printWidth/缩进等）不阻断整链，
+    # 降级为 Consider；含功能/断言失败项时不降级，仍按原规则判 fail。
+    try:
+        from src.api.review_format_gate import is_format_only_review
+
+        if is_format_only_review(blob):
+            log.info("qa gate: format-only Required downgraded to Consider")
+            return "pass"
+    except Exception as _fmt_e:  # noqa: BLE001 - 判定失败走原规则
+        log.warning(f"qa gate: format-only review check failed: {_fmt_e}")
     # 规则 1：真实 qa 失败结论多为项数汇总，不能依赖“失败/不通过”字面；
     # 但“仅建议/低判断项 + 显式通过”不应拦截正常关闭链路。
     _summary_verdict = _qa_summary_verdict(blob)
@@ -602,6 +640,31 @@ _VERDICT_PASS_TOKENS = ("pass", "passed", "ok", "approve", "approved",
                         "success", "succeeded", "通过", "已通过")
 _VERDICT_FAIL_TOKENS = ("fail", "failed", "failure", "reject", "rejected",
                         "block", "blocked", "不通过", "未通过", "失败", "驳回")
+_VERDICT_SKIPPED_TOKENS = ("skipped", "skip", "cleared", "clear")
+
+# Issue #6530：QA 结论正文里的显式 `verdict=PASS/FAIL` 是登记权威判据。
+# 允许 `QA verdict=PASS` / `结论：verdict=PASS` 等前置修饰，且不因正文同时出现
+# 「兼容/不支持/失败」等业务词而被文本否定词扫描推翻。
+_QA_EXPLICIT_VERDICT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])verdict\s*[=:：]\s*"
+    r"(?P<v>pass(?:ed)?|fail(?:ed)?|skipped|cleared|clear)(?![A-Za-z0-9_])",
+    re.IGNORECASE)
+
+
+def _explicit_text_verdict(text: str) -> tuple[str | None, str]:
+    """取结论文本中第一处显式 ``verdict=...`` 标记，返回 ``(verdict, token)``。
+
+    ``verdict`` ∈ ``pass`` / ``fail`` / ``skipped_degraded``；无标记返回 ``(None, "")``。
+    """
+    _m = _QA_EXPLICIT_VERDICT_RE.search(text or "")
+    if not _m:
+        return None, ""
+    _tok = (_m.group("v") or "").strip().lower()
+    if _tok.startswith("pass"):
+        return "pass", _tok
+    if _tok.startswith("fail"):
+        return "fail", _tok
+    return SKIPPED_DEGRADED, _tok
 
 
 def _normalize_verdict_token(value) -> str | None:
@@ -613,33 +676,38 @@ def _normalize_verdict_token(value) -> str | None:
         return "pass"
     if _s in _VERDICT_FAIL_TOKENS:
         return "fail"
+    if _s in _VERDICT_SKIPPED_TOKENS:
+        return SKIPPED_DEGRADED
     return None
 
 
-def _qa_verdict_source(status: str, text: str,
-                       structured: dict | None = None) -> tuple[str, str]:
-    """单一取值入口：返回 ``(verdict, conclusion_text)``。
+def _qa_verdict_with_source(status: str, text: str,
+                            structured: dict | None = None) -> tuple[str, str, str]:
+    """单一取值入口：返回 ``(verdict, conclusion_text, source)``。
 
-    事实源优先级（Issue #5442）：
+    事实源优先级（Issue #5442 + #6530）：
     1. 事件终态 status（failed/cancelled 等直接 fail；running 类 unknown）；
-    2. 结构化显式 verdict（``verdict``/``qa_verdict``/``result_verdict``）；
-    3. 结构化 conclusion 文本（缺失时回退 result 文本）的分类结果；
-    4. 仅当 verdict 仍不可判定时，``next_step`` 才作兜底（a2a_coding → fail）。
+    2. 结论正文里的显式 ``verdict=PASS/FAIL/skipped`` 标记（Issue #6530：QA 自身
+       给出的显式结论，优先于任何文本否定词扫描；允许 ``QA verdict=PASS`` 前置修饰）；
+    3. 结构化显式 verdict（``verdict``/``qa_verdict``/``result_verdict``）；
+    4. 结构化 conclusion 文本（缺失时回退 result 文本）的分类结果；
+    5. 仅当 verdict 仍不可判定时，``next_step`` 才作兜底（a2a_coding → fail）。
 
     ``next_step`` 缺失/截断或与已判定的 verdict 语义冲突时一律以 verdict 为准，
     只记录告警，不改变结论。``conclusion_text`` 与 verdict 同源，供门评论正文引用，
-    避免头体分别取值造成矛盾。
+    避免头体分别取值造成矛盾。``source`` 标记判定来源（status/explicit/structured/
+    text/skipped/next_step/unknown），供门禁文案与审计对账。
     """
     _st = (status or "").strip().lower()
     _raw = (text or "").strip()
     if _st in ("failed", "failure", "error", "cancelled", "canceled"):
-        return "fail", _raw
+        return "fail", _raw, "status"
     if _st in _SKIPPED_STATUSES:
-        return SKIPPED_DEGRADED, _raw
+        return SKIPPED_DEGRADED, _raw, "status"
     if _st in ("running", "dispatched", "pending", "queued"):
-        return "unknown", _raw
+        return "unknown", _raw, "status"
     if _st not in ("", "completed", "success", "succeeded"):
-        return "unknown", _raw
+        return "unknown", _raw, "status"
 
     _structured_conclusion = ""
     _next_step = ""
@@ -653,26 +721,53 @@ def _qa_verdict_source(status: str, text: str,
                 break
 
     _blob = _structured_conclusion or _raw
+    _explicit_text = _raw
+    _text_explicit, _text_token = _explicit_text_verdict(_raw)
+    if not _text_explicit and _structured_conclusion:
+        _text_explicit, _text_token = _explicit_text_verdict(_structured_conclusion)
+        if _text_explicit:
+            _explicit_text = _structured_conclusion
+
+    if _text_explicit:
+        _verdict = _text_explicit
+        _source = "explicit"
+        if _explicit and _explicit != _text_explicit:
+            log.warning(f"qa gate: text verdict={_text_token} conflicts with "
+                        f"structured verdict {_explicit}; explicit text wins")
+        return _verdict, _explicit_text, _source
+
     _text_verdict = _classify_qa_text(_blob) if _blob else "unknown"
 
     if _explicit:
         _verdict = _explicit
+        _source = "structured"
         if _text_verdict in ("pass", "fail") and _text_verdict != _explicit:
             log.warning(f"qa gate: structured verdict {_explicit} conflicts with "
                         f"conclusion text ({_text_verdict}); verdict wins")
     elif _text_verdict != "unknown":
         _verdict = _text_verdict
+        _source = "text"
     elif _qa_skipped_degraded(_blob, structured):
         _verdict = SKIPPED_DEGRADED
+        _source = "skipped"
     elif _next_step.startswith("a2a_coding"):
         _verdict = "fail"
+        _source = "next_step"
     else:
         _verdict = "unknown"
+        _source = "unknown"
 
     if (_verdict in ("pass", "fail") and _next_step.startswith("a2a_coding")
             and _verdict == "pass"):
         log.warning("qa gate: next_step suggests a2a_coding but verdict is pass; "
                     "verdict wins (next_step ignored)")
+    return _verdict, _blob, _source
+
+
+def _qa_verdict_source(status: str, text: str,
+                       structured: dict | None = None) -> tuple[str, str]:
+    """兼容入口：返回 ``(verdict, conclusion_text)``（来源见 ``_qa_verdict_with_source``）。"""
+    _verdict, _blob, _source = _qa_verdict_with_source(status, text, structured)
     return _verdict, _blob
 
 
@@ -786,8 +881,7 @@ def detect_qa_infra_termination(status: str, text: str = "",
         return out
     _struct = structured if isinstance(structured, dict) else {}
     info = _fail_info(failure_info)
-    # QA 复审：structured 形参此前未使用。结构化产出携带的失败归因/信号可作为
-    # 顶层入参缺省时的补充来源（下游调用点不再需要各自二次探测）。
+    # 结构化产出携带的失败归因/信号作为顶层入参缺省时的补充来源。
     _struct_info = _fail_info(_struct.get("failure_info"))
     for _k, _v in _struct_info.items():
         info.setdefault(_k, _v)
@@ -879,11 +973,12 @@ def evaluate_qa_conclusion(status: str, text: str,
             status, text, structured=structured, failure_info=failure_info,
             exit_code=exit_code, duration=duration)
         if _infra.get("infra") and not _qa_has_review_finding(structured, text):
-            return {"verdict": QA_VERDICT_INFRA_ERROR, "infra": _infra}
-        return {"verdict": "fail", "infra": None}
-    return {"verdict": _qa_verdict_source(status, text,
-                                          structured=structured)[0],
-            "infra": None}
+            return {"verdict": QA_VERDICT_INFRA_ERROR, "infra": _infra,
+                    "source": "infra"}
+        return {"verdict": "fail", "infra": None, "source": "status"}
+    _verdict, _blob, _source = _qa_verdict_with_source(
+        status, text, structured=structured)
+    return {"verdict": _verdict, "infra": None, "source": _source}
 
 
 def _verdict_consistent_reason(verdict: str, text: str) -> str:
@@ -899,7 +994,11 @@ def _verdict_consistent_reason(verdict: str, text: str) -> str:
     if not _t:
         return "通过" if verdict == "pass" else "未通过"
     _excerpt = _t[:300]
-    _text_verdict = _classify_qa_text(_excerpt)
+    # Issue #6530：正文含显式 verdict 标记时以其为准，跳过文本否定词扫描。
+    _explicit, _ = _explicit_text_verdict(_excerpt)
+    _text_verdict = _explicit or _classify_qa_text(_excerpt)
+    if _explicit and _explicit == verdict:
+        return _excerpt
     if _text_verdict in ("pass", "fail") and _text_verdict != verdict:
         log.warning(f"qa gate: body/verdict mismatch (verdict={verdict}, "
                     f"text={_text_verdict}); fall back to verdict authoritative value")
@@ -924,7 +1023,8 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
     """关闭/完成前置校验。
 
     返回 ``{blocked, qa_present, event_seq, status, conclusion, conclusion_text,
-    verdict, reason, reason_code, infra_cause, duration, terminal, skip_reason}``。
+    verdict, verdict_source, reason, reason_code, infra_cause, duration, terminal,
+    skip_reason, reviewed_head, pr_number}``。
 
     三态语义（Issue #6228）：``fail`` 才 ``blocked=True``；
     ``skipped_degraded``（自动合入跳过/降级）与 ``skipped_terminal``（已终态
@@ -934,9 +1034,9 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
     """
     _result = {"blocked": False, "qa_present": False, "event_seq": 0,
                "status": "", "conclusion": "", "conclusion_text": "",
-               "verdict": "", "reason": "", "reason_code": "",
+               "verdict": "", "verdict_source": "", "reason": "", "reason_code": "",
                "infra_cause": "", "duration": None, "terminal": False,
-               "skip_reason": "", "reviewed_head": ""}
+               "skip_reason": "", "reviewed_head": "", "pr_number": 0}
     try:
         if not _issue_tags(issue_number):
             return _result
@@ -957,7 +1057,8 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
         if not _evt:
             return _result
         _result.update(event_seq=_evt.get("seq") or 0, status=_evt.get("status") or "",
-                       reviewed_head=_evt.get("reviewed_head") or "")
+                       reviewed_head=_evt.get("reviewed_head") or "",
+                       pr_number=_evt.get("pr_number") or 0)
         # Issue #6133：一次检测同时拿到 verdict 与 infra 明细，结构化列
         # exit_code/duration/failure_info 一并参与归一，避免只靠 result 文本；
         # Issue #5442：正文引用仍与 verdict 同源单次取值，保证头体一致。
@@ -972,6 +1073,7 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
             structured=_evt.get("structured"))[1]
         _result["conclusion"] = _verdict
         _result["conclusion_text"] = _conclusion_text
+        _result["verdict_source"] = _eval.get("source") or ""
         if _verdict == QA_VERDICT_INFRA_ERROR:
             _infra = _eval.get("infra") or {}
             _result.update(reason_code=_infra.get("reason_code") or "",
@@ -1074,27 +1176,63 @@ def annotate_qa_failures(repo_key: str, failures, pr_number: int = 0) -> None:
                         f"{repo_key}/#{_f.get('issue')}: {_e}")
 
 
-def _latest_pr_number(repo_key: str, issue_number) -> int:
-    """best-effort：从该 Issue 最近 PR 事件中取关联 PR 编号，取不到返回 0。"""
-    _tags = _issue_tags(issue_number)
-    if not _tags:
+def _pr_head_sha(pr: dict) -> str:
+    """PR 的 head sha（兼容顶层 head_sha / head.sha）。"""
+    if not isinstance(pr, dict):
+        return ""
+    _head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    return str(_head.get("sha") or pr.get("head_sha") or "").strip().lower()
+
+
+def _issue_inflight_pr(repo_key: str, issue_number, head_sha: str = "") -> int:
+    """当前 Issue 唯一在途（open）PR 编号；无法唯一确定返回 0（调用方标注未关联）。
+
+    Issue #6530：门禁评论只认 open PR 的结构化关联（``issues`` 数组 /
+    ``inner_issue_nums`` / 源分支 ``issue-N``），并用 QA 事件的被审 head 交叉
+    校验；多个候选且无法用 head 收敛 → 0，不任取一个。
+    """
+    _num = _issue_number_int(issue_number)
+    if not _num:
         return 0
     try:
-        from src.domains.runtime import public as _runtime_public
+        from src.kernel.repo_key import parse_repo_key
+        from src.domains.runtime.vcs.api_client import VcsApiClient
+        from src.domains.runtime.vcs.issue_ref_filter import extract_pr_issue_nums
+        from src.domains.mgmt.user.db import get_repo_token_for
 
-        _payload = _runtime_public.qa_gate_latest_pr_payload_any(repo_key, _tags)
-        if not _payload:
+        _provider, _owner, _repo = parse_repo_key(repo_key)
+        if not _owner or not _repo:
             return 0
-        _p = json.loads(_payload) if isinstance(_payload, str) else (_payload or {})
-        _oa = (_p.get("object_attributes") or {}) if isinstance(_p, dict) else {}
-        _pr = _p.get("pull_request") or {} if isinstance(_p, dict) else {}
-        for _v in (_oa.get("iid"), _oa.get("number"), _pr.get("number"), _pr.get("iid")):
-            _s = str(_v or "").strip()
+        _token = get_repo_token_for(repo_key=repo_key) or ""
+        if not _token:
+            return 0
+        _prs = VcsApiClient(_provider, _token, _owner, _repo).list_prs(state="open")
+        if isinstance(_prs, dict) or not isinstance(_prs, list):
+            return 0
+        _matches = []
+        for _p in _prs:
+            if isinstance(_p, dict) and _num in extract_pr_issue_nums(_p):
+                _matches.append(_p)
+        if not _matches:
+            return 0
+        if head_sha:
+            _head = str(head_sha or "").strip().lower()
+            _by_head = [_p for _p in _matches
+                        if _pr_head_sha(_p) and (
+                            _pr_head_sha(_p).startswith(_head)
+                            or _head.startswith(_pr_head_sha(_p)))]
+            if len(_by_head) == 1:
+                _matches = _by_head
+        if len(_matches) != 1:
+            return 0
+        for _v in (_matches[0].get("number"), _matches[0].get("iid")):
+            _s = str(_v or "").strip().lstrip("#")
             if _s.isdigit() and int(_s) > 0:
                 return int(_s)
-    except Exception:
         return 0
-    return 0
+    except (TypeError, ValueError, KeyError, IndexError) as _e:
+        log.warning(f"qa gate: inflight pr resolve skipped {repo_key}/#{issue_number}: {_e}")
+        return 0
 
 
 # PR/MR 网页路径段：provider 模块能力位 PR_WEB_PATH（gitcode=merge_requests /
@@ -1151,6 +1289,62 @@ def _annotation_exists(client, issue_number: int, token: str) -> bool:
     return False
 
 
+_MANUAL_OVERRIDE_ACTIONS = {
+    "pass": ("completed", "verdict=PASS"),
+    "fail": ("completed", "verdict=FAIL"),
+    "clear": ("completed", "verdict=SKIPPED"),
+}
+# 人工 QA 裁决合法值单一来源：路由校验与事件写入共用同一集合。
+MANUAL_QA_VERDICTS = frozenset(_MANUAL_OVERRIDE_ACTIONS)
+
+
+def override_qa_conclusion(repo_key: str, issue_number, verdict: str,
+                           reason: str = "", actor: str = "",
+                           pr_number: int = 0) -> dict:
+    """QA/maintainer 重登记或解除某 Issue 的 QA 结论（Issue #6530）。
+
+    写入一条 ``agent_type=qa`` 的终态事件，使同一流水线的最新 QA 结论更新为本次
+    人工裁决；``verdict=SKIPPED``（``action=clear``）表示解除结论，门禁不再据此
+    阻断合入。事件本身即审计留痕（actor / 理由 / 被审 PR）。返回 ``{ok, seq, ...}``。
+    """
+    _tags = _issue_tags(issue_number)
+    _action = (verdict or "").strip().lower()
+    if not _tags or _action not in _MANUAL_OVERRIDE_ACTIONS:
+        return {"ok": False, "seq": 0, "reason": "invalid_argument"}
+    _reason = (reason or "").strip()
+    if not _reason:
+        return {"ok": False, "seq": 0, "reason": "reason_required"}
+    _status, _marker = _MANUAL_OVERRIDE_ACTIONS[_action]
+    _scene = _issue_scene_key(repo_key, issue_number) or ""
+    _actor = (actor or "manual").strip()
+    _pr = int(pr_number or 0)
+    _text = (f"{_marker}（人工{_action} QA 结论）actor={_actor} "
+             f"reason={_reason}")
+    _payload = {"issue_number": _tags[1], "manual_qa_override": True,
+                "override_action": _action, "actor": _actor, "reason": _reason}
+    if _pr:
+        _payload["pr_number"] = _pr
+    try:
+        from src.domains.runtime.event_store import append_event
+        _seq = append_event(
+            repo_key=repo_key, event_type="a2a_event",
+            title=f"manual qa verdict {_action}",
+            issue_id=_tags[0], agent_type="qa", source="manual", actor=_actor,
+            summary=f"QA 结论人工{_action}", payload=_payload, status=_status,
+            result=_text, scene_id=_scene, entity_type="issue")
+    except Exception as _e:
+        log.warning(f"qa gate: override persist failed {repo_key}/#{issue_number}: {_e}")
+        return {"ok": False, "seq": 0, "reason": "persist_failed"}
+    _seq = abs(int(_seq or 0))
+    if _seq <= 0:
+        return {"ok": False, "seq": 0, "reason": "persist_failed"}
+    # 同一人工裁决可纠正后再次登记；每次登记写入独立事件，渲染按最新事件取值。
+    log.info(f"qa gate: manual override {_action} {repo_key}/#{issue_number} "
+             f"seq={_seq} actor={_actor}")
+    return {"ok": True, "seq": _seq, "action": _action, "actor": _actor,
+            "issue_number": _tags[1], "pr_number": _pr}
+
+
 def annotate_qa_failure(repo_key: str, issue_number, qa_info: dict,
                         pr_number: int = 0) -> str:
     """在 Issue 上标注 QA 失败原因与关联 PR（best-effort，返回 success/skipped/failed）。"""
@@ -1174,7 +1368,12 @@ def annotate_qa_failure(repo_key: str, issue_number, qa_info: dict,
         _key = (repo_key, _num, _token)
         if _is_annotated(_key):
             return "skipped"
-        _pr = int(pr_number or 0) or _latest_pr_number(repo_key, _num)
+        # Issue #6530：优先用调用方显式 PR / QA 事件实际被审 PR；都缺失时才解析
+        # 当前 Issue 的唯一在途 PR，解析不到唯一值则标注「未关联」，不任取最近 PR。
+        _pr = int(pr_number or 0) or int((qa_info or {}).get("pr_number") or 0)
+        if not _pr:
+            _pr = _issue_inflight_pr(repo_key, _num,
+                                     (qa_info or {}).get("reviewed_head") or "")
         if _verdict == "pass":
             _header = "[Grape QA Gate] ✅ QA 已通过，Issue 可按原逻辑自动关闭。"
         else:
@@ -1188,6 +1387,8 @@ def annotate_qa_failure(repo_key: str, issue_number, qa_info: dict,
         if _pr:
             _link = _pr_link(repo_key, _pr)
             _lines.append(f"- 关联 PR：#{_pr}" + (f"（{_link}）" if _link else ""))
+        else:
+            _lines.append("- 关联 PR：未关联（当前 Issue 无唯一在途 PR）")
         _lines.append("")
         if _verdict == "pass":
             _lines.append("QA 已通过，按原逻辑自动关闭。")

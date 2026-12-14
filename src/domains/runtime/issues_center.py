@@ -511,7 +511,8 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                       sender: str = "",
                       org_id: str = "",
                       owner_user_id: str = "",
-                      creator: str = "") -> int | None:
+                      creator: str = "",
+                      no_dispatch: bool | None = None) -> int | None:
     """Issue 事件幂等建档（任务中心全覆盖，task-center-issue-coverage-design.md §3-A）。
 
     - assignee 优先 → 对应平台 user_id
@@ -646,6 +647,10 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                 c.execute(
                     "UPDATE issue SET created_by=? WHERE id=? AND (created_by IS NULL OR created_by='')",
                     (_creator_val, task_id))
+            # Issue #6715：挂单/直发意图以本次建档为准写回，防复用旧卡残留标记。
+            if no_dispatch is not None:
+                c.execute("UPDATE issue SET no_dispatch=? WHERE id=?",
+                          (1 if no_dispatch else 0, task_id))
             _rt_db.commit()
         else:
             if not title:
@@ -658,13 +663,13 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
             # 不回退 assignee/target（责任人 ≠ 创建人），与 #805 创建人口径一致。
             _created_by_insert = (creator or "").strip() or (sender or "").strip()
             c.execute(
-                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by) "
-                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?)",
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by, no_dispatch) "
+                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?,?)",
                 (user_id, target, repo_key, issue_number, title, description,
                  _stage_for_new_card(repo_key, issue_number,
                                      str((_stage_info or {}).get("stage") or "").strip()),
                  _subtask_val, _parent_val, _get_issue_parent_id(repo_key, issue_number), org_id,
-                 _created_by_insert)
+                 _created_by_insert, 1 if no_dispatch else 0)
             )
             _rt_db.commit()
             task_id = c.lastrowid
@@ -3661,6 +3666,58 @@ def _resolve_user_chat_bot(bm, user_id: str):
 # 避免 UI/生命周期消费方把 "created" 误当归属节点展示（stage 与 owner 不复用同名值）。
 _STAGE_CREATED_OWNER = "pending_trigger"
 
+def persist_issue_no_dispatch(repo_key: str, issue_number, assignee: str = "") -> None:
+    """Issue #6715：上游建单号一落地就写 no-dispatch 标记，缩小回声抢先派发的窗口。
+
+    卡片行尚未建档时先建最小行再写标记；后续 ensure_issue_task 幂等复用该行。
+    失败仅告警——建档路径会再次写入，派发入口仍以标记读取结果为准。
+    """
+    from src.kernel.repo_key import to_repo_key, um_column_for_repo
+    repo_key = to_repo_key(repo_key)
+    _num = str(issue_number or "").lstrip("#").strip()
+    if not _num:
+        return
+
+    def _mark() -> int:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("UPDATE issue SET no_dispatch=1 WHERE repo_key=? AND issue_number=?",
+                      (repo_key, _num))
+            _n = c.rowcount
+            _rt_db.commit()
+        return int(_n or 0)
+
+    try:
+        if _mark():
+            return
+        from src.domains.runtime.public import ensure_issue_card
+        ensure_issue_card(repo_key, _num, assignee or "", um_column_for_repo(repo_key))
+        _mark()
+    except Exception as _e:  # noqa: BLE001 - 标记早写失败由建档/派发路径兜底
+        log.warning(f"persist no_dispatch failed for {repo_key}#{_num}: {_e}")
+
+
+def is_issue_dispatch_suppressed(repo_key: str, issue_id) -> bool:
+    """Issue #6715：读建单持久化的 no-dispatch 标记（issue_opened 派发前判定）。
+
+    旧库缺列时按未抑制处理（False），不阻断派发——补列由注册式迁移收敛。
+    """
+    from src.kernel.repo_key import to_repo_key
+    _num = str(issue_id or "").lstrip("#").strip()
+    if not _num:
+        return False
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT no_dispatch FROM issue WHERE repo_key=? AND issue_number=? "
+                      "ORDER BY id LIMIT 1", (to_repo_key(repo_key), _num))
+            row = c.fetchone()
+        return bool(row and int(row[0] or 0))
+    except Exception as _e:
+        log.debug(f"no_dispatch read skipped ({repo_key}#{_num}): {_e}")
+        return False
+
+
 class TaskCreateBody(BaseModel):
     repo_key: str = ""
     title: str = ""
@@ -3743,27 +3800,32 @@ def _cleanup_issue_attachments(repo_key: str, issue_number):
         log.warning(f"Attachment cleanup failed: {_e}")
 
 def confirm_issue_done(repo_key: str, issue_number: "int | str", confirmed_by: str = "issue_comment",
-                       extra_statuses: tuple = (), skip_stage_if_no_change: bool = False):
+                       extra_statuses: tuple = (), skip_stage_if_no_change: bool = False,
+                       completed_reason: "str | None" = None, stage_agent: str = "user"):
     """Issue 评论确认完成 → 关闭该 issue 所有 active 任务 + stage=done
 
     ``extra_statuses``：在主路径状态（active/processing）之外额外允许收敛的状态，
     供终态载体单处置复用（awaiting_input/pending_review）。
     ``skip_stage_if_no_change``：无真实状态变更时不推进 stage，避免落成
     「status=awaiting_input + stage=done」的不一致（Issue #2816 审查）。
+    ``completed_reason``：结单原因；缺省沿用 ``confirmed_by``，供折叠终结等
+    非人工路径写入自己的终态语义。
+    ``stage_agent``：推进 stage 的 agent 名，沿用调用方身份而不固定写 ``user``。
     """
     statuses = ("active", "processing") + tuple(extra_statuses or ())
+    reason = confirmed_by if completed_reason is None else completed_reason
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
             "UPDATE issue SET status='completed', completed_reason=?, completed_at=datetime('now') "
             "WHERE repo_key=? AND issue_number=? AND status IN ("
             + ",".join("?" for _ in statuses) + ")",
-            (confirmed_by, repo_key, issue_number, *statuses))
+            (reason, repo_key, issue_number, *statuses))
         affected = c.rowcount
         _rt_db.commit()
     if affected or not skip_stage_if_no_change:
         from src.api.session_store import set_issue_stage
-        set_issue_stage(repo_key, f"#{issue_number}", "done", "user")
+        set_issue_stage(repo_key, f"#{issue_number}", "done", stage_agent)
     log.info(f"Issue #{issue_number} confirmed done by {confirmed_by} ({affected} tasks closed)")
     # done 通知已按用户裁定移除（2026-12-07）：结单回执不再发 IM 推送。
     # Issue #1748 补充：关闭后回收平台自动转存的评论媒体/编辑器图片（保留用户手工附件）
@@ -4969,7 +5031,7 @@ def _allocate_preassigned_issue_number(repo_key: str) -> int:
 def _insert_external_sync_row(*, repo_key: str, owner: str, repo: str, provider: str,
                               preassigned_number: int, title: str, body_text: str,
                               assignee: str, creator: str, scene_id: str,
-                              scene_name: str) -> str:
+                              scene_name: str, trigger_pipeline: bool = True) -> str:
     """落 pending 补挂行，返回补挂 id（请求周期唯一本地副作用）。"""
     _ensure_external_sync_table()
     import uuid as _uuid
@@ -4980,11 +5042,12 @@ def _insert_external_sync_row(*, repo_key: str, owner: str, repo: str, provider:
         c.execute(
             f"INSERT INTO {_ISSUE_EXTERNAL_SYNC_TABLE} "
             "(id, repo_key, owner, repo, provider, preassigned_number, issue_number, "
-            " title, body, assignee, creator, scene_id, scene_name, status, attempts, "
-            " next_retry_at, last_error, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'',?,?)",
+            " title, body, assignee, creator, scene_id, scene_name, trigger_pipeline, "
+            " status, attempts, next_retry_at, last_error, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'',?,?)",
             (_id, repo_key, owner, repo, provider, preassigned_number, "",
              title, body_text, assignee, creator, scene_id, scene_name,
+             1 if trigger_pipeline else 0,
              _external_sync_stamp(_now), _external_sync_stamp(_now)),
         )
         _rt_db.commit()
@@ -5057,6 +5120,9 @@ def _finish_external_sync_row(row: dict, actual_number, now: float | None = None
     _actual = _nnum(actual_number)
     _now = _external_sync_now() if now is None else now
     _repo_key = row["repo_key"]
+    # Issue #6715：补挂行携带建单派发意图；false → 建档写 no_dispatch=1、保持 stage=created、
+    # 跳过 run_pipeline，与请求周期建单的「不派发」语义一致。旧行缺列按派发处理。
+    _no_dispatch = not bool(int(row.get("trigger_pipeline", 1)))
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
@@ -5069,7 +5135,8 @@ def _finish_external_sync_row(row: dict, actual_number, now: float | None = None
         ensure_issue_task(
             _repo_key, _actual, row.get("title") or "", row.get("body") or "",
             assignee=row.get("assignee") or "",
-            creator=row.get("creator") or "")
+            creator=row.get("creator") or "",
+            no_dispatch=_no_dispatch)
     except Exception as _e:
         log.warning(f"issue_external_sync: ensure_issue_task failed #{_actual}: {_e}")
     try:
@@ -5086,6 +5153,17 @@ def _finish_external_sync_row(row: dict, actual_number, now: float | None = None
             set_issue_scene(_repo_key, f"#{_actual}", _scene)
         except Exception as _e:
             log.warning(f"issue_external_sync: set_issue_scene failed #{_actual}: {_e}")
+    if _no_dispatch:
+        # 建档默认落 vod，挂单必须显式钉在 created，等价于请求周期 trigger_pipeline=false。
+        try:
+            from src.api.session_store import set_issue_stage
+            set_issue_stage(_repo_key, f"#{_actual}", "created", _STAGE_CREATED_OWNER,
+                            assignee=row.get("assignee") or "")
+        except Exception as _e:
+            log.debug(f"issue_external_sync: set created stage failed #{_actual}: {_e}")
+        log.info(f"issue_external_sync: synced #{row.get('preassigned_number')} -> #{_actual} "
+                 f"repo={_repo_key} (trigger_pipeline=false, held at created)")
+        return
     try:
         from src.api.session_store import set_issue_stage
         set_issue_stage(_repo_key, f"#{_actual}", "vod", "vod",
@@ -5247,7 +5325,8 @@ def _begin_external_sync_degrade(*, repo_key: str, provider: str, owner: str,
     _sync_id = _insert_external_sync_row(
         repo_key=repo_key, owner=owner, repo=repo, provider=provider,
         preassigned_number=_pre, title=title, body_text=body_text,
-        assignee=assignee, creator=creator, scene_id=scene_id, scene_name=scene_name)
+        assignee=assignee, creator=creator, scene_id=scene_id, scene_name=scene_name,
+        trigger_pipeline=trigger_pipeline)
     _schedule_external_sync_tick(2.0)
     return {
         "ok": True,
@@ -5685,7 +5764,7 @@ def _rollback_pending_issue_trigger(repo_key: str, issue_num) -> bool:
         if _pending_trigger_event_count(repo_key, issue_num):
             return False
         c.execute(
-            "UPDATE issue SET stage='created', owner_agent=?, "
+            "UPDATE issue SET stage='created', owner_agent=?, no_dispatch=1, "
             f"status=CASE WHEN status IN ('cancelled','completed','{FAILED_ISSUE_STATUS}') "
             "THEN status ELSE 'active' END, "
             "updated_at=datetime('now') "
@@ -5730,7 +5809,8 @@ def _claim_pending_issue_created(repo_key: str, issue_num, issue_id: str):
                                                          "message": f"Issue #{issue_num} 已有流水线事件，不重复入链"})
         # 条件 UPDATE 认领：并发下仅一个请求能把 created 切到 vod；
         # status 并发取消窗口由 CAS 条件兜底（取消只改 status 不改 stage）
-        c.execute("UPDATE issue SET stage='vod', owner_agent='vod', updated_at=datetime('now') "
+        c.execute("UPDATE issue SET stage='vod', owner_agent='vod', no_dispatch=0, "
+                  "updated_at=datetime('now') "
                   "WHERE repo_key=? AND issue_number=? AND stage='created' "
                   "AND status NOT IN ('cancelled','completed')",
                   (repo_key, str(issue_num)))
@@ -6654,6 +6734,10 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         except Exception as _le:
             log.warning(f"outbound_ledger record (create issue) failed: {_le}")
         created = True
+        # Issue #6715：号一落地先写 no-dispatch，避免 VCS 回声在后续建档/附件处理前抢跑。
+        _no_dispatch = not bool(getattr(body, "trigger_pipeline", True))
+        if _no_dispatch:
+            persist_issue_no_dispatch(repo_key, issue_num, assignee=assignee)
         # Issue #3250：把新标题写回查重索引，批量造单后续不必再翻页
         try:
             from src.domains.runtime.vcs.api_client import remember_open_issue_title
@@ -6807,11 +6891,14 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             log.warning(f"Auto multi-task detection failed: {_e}")
 
     # 4) 按既有流程幂等建档（同 issue 任务 id 复用）；org 归属由 ensure_issue_task 统一以仓库为准
+    # Issue #6715：建单即持久化「不派发」意图，issue_opened 回声/派发入口据此跳过默认场景。
+    _no_dispatch = not bool(getattr(body, "trigger_pipeline", True))
     task_id = ensure_issue_task(repo_key, issue_num, body.title.strip(), body.description or "", assignee=assignee,
                                 subtask_mode=_auto_subtask_mode,
                                 owner_user_id=str(user.get("id") or ""),
                                 # Issue #3621：创建人身份落 created_by，供挂单后续首次触发复用
-                                creator=_creator_login)
+                                creator=_creator_login,
+                                no_dispatch=_no_dispatch)
     if not task_id:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "任务建档失败"})
     _snap_id = str(getattr(body, "org_context_snapshot_id", "") or "")

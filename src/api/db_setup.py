@@ -128,6 +128,7 @@ from src.domains.runtime.schema_ddl import (
     _WEBHOOK_INBOX_DDL,
     # Issue #6102：pulls create 的「合入后自动关闭」待关闭登记表
     _PR_ISSUE_AUTO_CLOSE_DDL,
+    _FOLDED_TERMINAL_DDL,
     # Issue #6158：任务提交绑定（workspace_id + task_sha + head_ref/base_ref）权威读回表
     _AGENT_TASK_COMMIT_BINDINGS_DDL,
 )
@@ -624,6 +625,7 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("autopilot_subscriptions", _AUTOPILOT_SUBSCRIPTIONS_DDL),
     # Issue #6102：PR 合入后自动关闭关联 Issue 的待关闭登记表
     ("grape_t_pr_issue_auto_close", _PR_ISSUE_AUTO_CLOSE_DDL),
+    ("grape_t_folded_terminal", _FOLDED_TERMINAL_DDL),
     # Issue #6158：任务提交绑定权威读回表
     ("grape_t_task_commit_bindings", _AGENT_TASK_COMMIT_BINDINGS_DDL),
 ]
@@ -14716,6 +14718,36 @@ register_migration(
     domains=("runtime",),
     fn=_fn_create_pr_issue_auto_close_table,
     post_check=_postcheck_create_pr_issue_auto_close_table,)
+
+# ===== Issue #2075：折叠承载 PR 合入后的终结登记表 =====
+def _fn_create_folded_terminal_table() -> None:
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    c = conn.cursor()
+    c.execute(_FOLDED_TERMINAL_DDL)
+    conn.commit()
+    log.info("Ensured table grape_t_folded_terminal (Issue #2075)")
+
+
+def _postcheck_create_folded_terminal_table() -> None:
+    """post_check：终结登记表在 runtime owner 库在位才盖章。"""
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    cursor = conn.cursor()
+    if not _table_present(cursor, "grape_t_folded_terminal"):
+        raise RuntimeError(
+            "grape_t_folded_terminal 缺失（建表迁移未生效，不盖章，下次启动重试）")
+
+
+register_migration(
+    version="202612140001",
+    name="issue2075-folded-terminal-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_create_folded_terminal_table,
+    post_check=_postcheck_create_folded_terminal_table,)
 # ===== Issue #5231：组织仓库清单枚举同步台账表（202612070002）=====
 # 组织关联后需按分页枚举组织命名空间下全部仓库并落 org_repo_map，同步状态
 # （拉取数/截断/失败原因/同步时间）要有落点，否则工作台只能给无原因空列表。
@@ -15053,3 +15085,32 @@ register_migration(
     domains=("runtime",),
     fn=_fn_channel_health_owner_last_ok,
     post_check=_post_channel_health_owner_last_ok,)
+# ===== Issue #6715：建单 trigger_pipeline=false 持久化 no-dispatch 标记（202612130002）=====
+# issue_opened 回声/派发入口读取 issue.no_dispatch，命中即跳过默认场景派发；
+# 挂单显式触发时清除。新装库由 runtime/schema_ddl._ISSUE_DDL 带列，存量库靠本条补列。
+from src.domains.runtime.migrations.issue_no_dispatch import (  # noqa: E402
+    add_issue_no_dispatch as _fn_issue_no_dispatch,
+    verify_issue_no_dispatch as _post_issue_no_dispatch,
+)
+register_migration(
+    version="202612130002",
+    name="issue6715-issue-no-dispatch-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_issue_no_dispatch,
+    post_check=_post_issue_no_dispatch,)
+# ===== Issue #6715：补挂行持久化建单派发意图（202612130003）=====
+# 外部建单超时降级落的 pending 行携带 trigger_pipeline；补挂 finalize 读回该意图，
+# false → 建档写 no_dispatch=1、保持 stage=created、跳过 run_pipeline。新装库由
+# runtime/migrations/issue_external_sync._DDL 带列，存量库靠本条补列。
+from src.domains.runtime.migrations.issue_external_sync_no_dispatch import (  # noqa: E402
+    add_external_sync_trigger_pipeline as _fn_external_sync_trigger_pipeline,
+    verify_external_sync_trigger_pipeline as _post_external_sync_trigger_pipeline,
+)
+register_migration(
+    version="202612130003",
+    name="issue6715-external-sync-trigger-pipeline-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_external_sync_trigger_pipeline,
+    post_check=_post_external_sync_trigger_pipeline,)

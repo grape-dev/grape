@@ -4968,6 +4968,7 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
     _body = body.body or ""
     related = list(body.related_issue_nums or [])
+    _explicit_related = list(related)
     # Issue #2225：发布前一致性断言——PR 标题/正文主语/关联 Issue 与当前会话任务不一致 → 409。
     _release_guard_reject(user, operation="pulls create", title=body.title or "",
                           operation_kind="pulls_create",
@@ -4990,6 +4991,11 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     if not related and _body:
         from src.domains.runtime.vcs.issue_ref_filter import extract_related_issue_nums
         related = extract_related_issue_nums(_body)
+    # Issue #4951：关闭集合只采纳调用方的显式意愿——显式 related_issue_nums，或正文里
+    # 声明式引用（Closes/Fixes/关联 #N）。正文顺带提及的 #N 只是关联背景，不进入关闭
+    # 集合，避免「正文提一句 → 合入误关」。
+    from src.domains.runtime.vcs.issue_ref_filter import extract_declarative_issue_nums
+    _close_issues = _explicit_related or extract_declarative_issue_nums(_body)
     # Issue #1739：关联 Issue 的同一流水线 qa 最新结论为 fail 时，不得因建 PR 自动关闭
     # Issue（GitCode close_related_issue 会在合入时关闭关联 Issue）——强制关闭开关为 false，
     # 并在 Issue 上标注 QA 失败原因与 PR，便于回流修复；门禁异常 fail-open 保持原行为。
@@ -5041,7 +5047,9 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
         # 上游 payload 的唯一来源，漏了这行字段到不了 VCS 且不报错。
         "prune_source_branch": body.prune_source_branch,
     }
-    payload = translate_inbound(p, "pulls", "create", neutral, {"owner_repo": f"{owner}/{repo}"})
+    payload = translate_inbound(p, "pulls", "create", neutral,
+                                {"owner_repo": f"{owner}/{repo}",
+                                 "close_issue_nums": _close_issues})
     _pull_url = _vcs_url(owner, repo, "/pulls", None, p)
     _pull_tok = _repo_token(owner, repo, user, p)
     try:
@@ -5071,6 +5079,20 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
             raise
         log.warning(f"create_pull: bot token 403 for {owner}/{repo}, retrying as task initiator identity")
         resp = _vcs_req(p, "POST", _pull_url, _ut, payload)
+    # Issue #4951：平台会独立扫描 PR 正文把 `#N` 纳入 e2e_issues，显式关联场景下这些
+    # 越界条目必须让调用方可见——响应加 `unexpected_related_issues`，不做静默剔除，
+    # 以免改变上游已落库的关联语义。
+    if isinstance(resp, dict) and isinstance(resp.get("e2e_issues"), list):
+        from src.domains.runtime.vcs.issue_ref_filter import extract_e2e_issue_nums
+
+        _expected = {int(n) for n in (_explicit_related or related)
+                     if str(n).lstrip("#").isdigit()}
+        _unexpected = [n for n in extract_e2e_issue_nums(resp.get("e2e_issues"))
+                       if n not in _expected]
+        if _unexpected:
+            resp["unexpected_related_issues"] = _unexpected
+            log.warning(f"pulls create {owner}/{repo}: platform linked unexpected "
+                        f"issues {_unexpected} beyond request scope {sorted(_expected)}")
     # Issue #1739：QA 失败被门禁拦截时，在建 PR 成功后补充 Issue 标注（关联本次 PR）。
     # 多 Issue PR：每个 qa 失败的关联 Issue 都要标注，不能只标首个。
     if _qa_failures and _qa_rk:
@@ -5106,7 +5128,7 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
 
             _pr_s = str(_ecid(resp, "issue") or "").strip()
             if _pr_s.isdigit():
-                register_pending_close(_to_rk(f"{owner}/{repo}", p), int(_pr_s), related)
+                register_pending_close(_to_rk(f"{owner}/{repo}", p), int(_pr_s), _close_issues)
             else:
                 log.warning(f"pr auto-close: create_pull response missing PR number "
                             f"{owner}/{repo}, defer registration skipped")
@@ -5647,10 +5669,12 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
     annotate_qa_failures(_qa_rk, _failures, pr_number=number)
     _first = _failures[0]
     _reviewed_head = str((_first.get("info") or {}).get("reviewed_head") or "").strip()
+    _verdict_source = str((_first.get("info") or {}).get("verdict_source") or "")
     record_gate_log(repo_key, number, "pre_merge_qa", "blocked",
                     {"qa_failed": {"issue": _first["issue"],
                                    "event_seq": _first["info"].get("event_seq"),
                                    "status": _first["info"].get("status"),
+                                   "verdict_source": _verdict_source,
                                    "reviewed_head": _reviewed_head,
                                    "current_head": _current_head},
                      "qa_failed_issues": [f["issue"] for f in _failures]})
@@ -5661,12 +5685,14 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
         "code": 409,
         "message": (f"merge blocked by QA gate (Issue #1739): latest qa conclusion "
                     f"is fail for issue(s) {_all_ids} "
-                    f"(seq={_first['info'].get('event_seq')}); {_sha_text}; "
+                    f"(seq={_first['info'].get('event_seq')}, "
+                    f"source={_verdict_source or '-'}); {_sha_text}; "
                     f"fix and re-run qa before merge. reason: "
                     f"{(_first['info'].get('reason') or '')[:200]}"),
         "reason": "qa_gate_fail",
         "issue_number": _first["issue"],
         "seq": _first["info"].get("event_seq"),
+        "verdict_source": _verdict_source,
         "reviewed_head": _reviewed_head,
         "current_head": _current_head,
         "stale": False,
@@ -5675,6 +5701,7 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
                  "issues": [f["issue"] for f in _failures],
                  "event_seq": _first["info"].get("event_seq"),
                  "status": _first["info"].get("status"),
+                 "verdict_source": _verdict_source,
                  "reviewed_head": _reviewed_head,
                  "current_head": _current_head}})
 

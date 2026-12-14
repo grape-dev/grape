@@ -3,7 +3,8 @@
 覆盖 Spec 验收项：
 - AC1/AC2：broadcast_enabled=0 的引擎 + 显式单实例/多实例集合（pool_explicit=1，
   本引擎 ∈ pool_engine_ids）→ claim / claim_by_tag 均可认领；
-- AC3：纯广播任务（pool_explicit=0 / pool_engine_ids 为空）→ 关闭广播的引擎仍不认领
+- AC3：无集合任务（pool_engine_ids 为空）→ 关闭广播的引擎仍不认领；Issue #6719 起
+  非空集合不再依赖 pool_explicit 标记，集合内引擎可认领
   （#5326 零回归）；
 - AC4：broadcast_enabled=1 → 显式集合与纯广播三类任务均可认领；
 - 派发侧标记：场景绑定（source=scene，单选/多选）→ pool_explicit=1；无绑定广播 /
@@ -166,17 +167,20 @@ def test_claim_skips_explicit_set_not_containing_engine(env, monkeypatch):
     assert _task_status(tid) == "queued"
 
 
-def test_claim_skips_pure_broadcast_when_disabled(env, monkeypatch):
-    """AC3（#5326 零回归）：纯广播任务（explicit=0）不被关闭广播的引擎认领。"""
+def test_claim_skips_empty_pool_when_disabled(env, monkeypatch):
+    """AC3（#5326 零回归）：无集合任务不被关闭广播的引擎认领。
+
+    Issue #6719：认领放行判据改为 `pool_engine_ids` 非空（不再依赖 pool_explicit 标记），
+    非空集合即便标记为 0 也可被集合内引擎认领；空集合仍是无约束广播，不得认领。
+    """
     rid_a, _ = env
     _enable_legacy_claim(monkeypatch)
     _set_broadcast(rid_a, False)
-    # 即便 pool_engine_ids 非空但标记为 0（如自动选择/标签广播），也不得认领
-    tid = _mk_task(pool_engine_ids=json.dumps([rid_a]), pool_explicit=0, seq=1031)
+    nonempty_tid = _mk_task(pool_engine_ids=json.dumps([rid_a]), pool_explicit=0, seq=1031)
     empty_tid = _mk_task(pool_agent_type="issue", pool_engine_ids="", pool_explicit=0, seq=1032)
 
-    assert service.claim(rid_a) is None
-    assert _task_status(tid) == "queued"
+    got = service.claim(rid_a)
+    assert got and got["id"] == nonempty_tid, "集合非空时（含 explicit=0）应可认领（Issue #6719）"
     assert _task_status(empty_tid) == "queued"
 
 

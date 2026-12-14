@@ -143,6 +143,9 @@ _SESSION_ONLY_OPERATIONS = frozenset({
     # review-pass / review-reject（Issue #4359）：session 族 = tk_ ∪ 接管 tko_（仅本仓+本 issue、
     # 仅 pass/reject），与 git-repo 传输端点同口径（#3620 先例）；用户级 grape_/JWT 仍 403。
     "issues_awaiting-input", "issues_pending-review", "issues_review-pass", "issues_review-reject",
+    # QA 结论重登记/解除（Issue #6530）：体内 _session_devops_issue 强制 session（qa/sre），
+    # 用户级 grape_/JWT 403——与 review-pass/reject 同口径，未登记会被 token_scope 误标 dual。
+    "issues_qa-conclusion",
 })
 
 # session_only 的路径前缀规则（覆盖表补充；新增 git-repo 端点只要进此命名空间即自动标注）
