@@ -1703,6 +1703,25 @@ def _mark_probe_fingerprint_sent(sent: dict) -> None:
                 _last_sent_probe_fingerprint[eng] = lp
 
 
+def _merge_state_db_and_probe_metrics(metrics: dict) -> None:
+    """心跳附带的维护快照：状态库水位与探活失败归因计数。
+
+    两类快照均只做增量合并、失败静默跳过（心跳主体字段不受影响）；失败面由各自的
+    维护循环显式告警。本地 claimer 在 worker 进程内探活，故探活归因也随心跳上报
+    （Issue #6708）。
+    """
+    try:
+        from src.domains.runtime.engine.state_db_maintenance import worker_metrics_snapshot
+        metrics.update(worker_metrics_snapshot())
+    except Exception:
+        pass
+    try:
+        from src.domains.runtime.engine.backend_health import probe_failure_metrics_snapshot
+        metrics.update(probe_failure_metrics_snapshot())
+    except Exception:
+        pass
+
+
 def _collect_worker_metrics() -> dict:
     from src.domains.runtime.engine.os_adapter import is_windows, temp_dir as _os_temp
     metrics = {"cpu_percent": 0.0, "memory_percent": 0.0, "disk_percent": 0.0, "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0, "load_avg": "", "spec": ""}
@@ -1778,17 +1797,7 @@ def _collect_worker_metrics() -> dict:
         # 这里按 psutil → PowerShell CIM 兜底，只填仍然为 0 的字段。
         _windows_metrics_fallback(metrics)
 
-        try:
-            from src.domains.runtime.engine.state_db_maintenance import worker_metrics_snapshot
-            metrics.update(worker_metrics_snapshot())
-        except Exception:
-            pass
-        # Issue #6708：探活失败归因计数随心跳上报（本地 claimer 在 worker 进程内探活）。
-        try:
-            from src.domains.runtime.engine.backend_health import probe_failure_metrics_snapshot
-            metrics.update(probe_failure_metrics_snapshot())
-        except Exception:
-            pass
+        _merge_state_db_and_probe_metrics(metrics)
         try:
             metrics.update(disk_capacity_snapshot())
         except Exception:
@@ -1905,17 +1914,7 @@ def _collect_worker_metrics() -> dict:
     except Exception:
         pass
 
-    try:
-        from src.domains.runtime.engine.state_db_maintenance import worker_metrics_snapshot
-        metrics.update(worker_metrics_snapshot())
-    except Exception:
-        pass
-    # Issue #6708：探活失败归因计数随心跳上报（本地 claimer 在 worker 进程内探活）。
-    try:
-        from src.domains.runtime.engine.backend_health import probe_failure_metrics_snapshot
-        metrics.update(probe_failure_metrics_snapshot())
-    except Exception:
-        pass
+    _merge_state_db_and_probe_metrics(metrics)
     # /proc 读取失败兜底：心跳正常但 memory/disk 恒为 0.0 的 Linux worker（内存占用不可能
     # 真的是 0），用 psutil 补同一口径的数字；已有值的字段不动。
     if not metrics.get("memory_percent") or not metrics.get("disk_percent"):
