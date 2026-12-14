@@ -827,6 +827,8 @@ def registry_sync(module: str, capabilities: list[dict]) -> dict:
         )
         applied.append(code)
     c.commit()
+    if applied:
+        _bump()
     return {"applied": applied, "retired": retired, "rejected": rejected}
 
 
@@ -1136,13 +1138,32 @@ def seed_min() -> None:
         ("platform-auditor", ["platform.audit.read"], []),
         ("blocked", [], []),
     ):
+        sel = {"actions": actions, "exclude": exclude} if code != "blocked" else None
         row = c.execute(
             "SELECT id FROM grape_t_auth_bundle WHERE code=? AND org_id=''", (code,)
         ).fetchone()
         if row:
+            # 已存在的系统角色：重写选择器并重建静态展开，保证部署/重启后自动吸收新能力
+            if sel:
+                bid = row["id"] if isinstance(row, dict) else row[0]
+                c.execute(
+                    "UPDATE grape_t_auth_bundle SET selector=?, version=version+1 WHERE id=?",
+                    (json.dumps(sel, ensure_ascii=False), bid),
+                )
+                caps = sorted(expand_selector(sel))
+                c.execute(
+                    "DELETE FROM grape_t_auth_bundle_capability WHERE bundle_id=?", (bid,)
+                )
+                for cap in caps:
+                    c.execute(
+                        "INSERT INTO grape_t_auth_bundle_capability(bundle_id,capability_code)"
+                        " VALUES(?,?)",
+                        (bid, cap),
+                    )
             continue
         create_bundle(
             code,
-            selector={"actions": actions, "exclude": exclude} if code != "blocked" else None,
+            selector=sel,
             is_system=True,
         )
+    c.commit()
