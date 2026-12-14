@@ -189,6 +189,28 @@ def test_shared_snapshot_findings_equal_standalone_path():
         f"共享快照改变了判定: shared={_norm(shared)} standalone={_norm(standalone)}")
 
 
+def test_broken_chains_shared_snapshot_findings_equal_standalone_path():
+    # 断链检测同一口径：共享快照注入（run_patrol_once 形态）与独立预过滤
+    # （旧签名形态）的 findings 必须逐字段一致——共享只许改成本。
+    con = _connect()
+    try:
+        _seed_fixture(con)
+    finally:
+        con.close()
+    cutoff = _iso(7 * 1440)
+    with _cfg():
+        pre = patrol_mod._prefilter_completed_tasks(cutoff, known=set())
+        ev = patrol_mod._build_evidence(pre)
+        shared = patrol_mod.detect_broken_chains(
+            cutoff, known=set(), prefiltered=pre, evidence=ev)
+        standalone = patrol_mod.detect_broken_chains(cutoff, known=set())
+    # 防「两边一样返回空集」假绿：fixture 至少须产出一条断链 finding。
+    assert shared, "fixture 未产出断链 finding，等价断言为假绿"
+    assert _norm(shared) == _norm(standalone), (
+        f"共享快照改变了断链判定: shared={_norm(shared)} "
+        f"standalone={_norm(standalone)}")
+
+
 def test_evidence_cache_findings_equal_single_row_fallback():
     # 批量证据命中路径与「空证据=逐行回退」路径 findings 一致（fail-open 口径：
     # 缓存 _MISS 回退单行查询，判定不得翻转）。

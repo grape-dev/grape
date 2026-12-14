@@ -490,7 +490,7 @@ class _ScanEvidence:
         return self.downstream.get((repo_key, issue_id, agent_type)) or []
 
 
-_EVIDENCE = None   # 当前轮的 _ScanEvidence（detect_broken_chains / detect_no_handoff_tasks 轮内各自挂载，Issue #6815 起两检测共享同一份）
+_EVIDENCE = None   # 判定循环读的 _ScanEvidence；detect_broken_chains / detect_no_handoff_tasks 挂载，None=无缓存走单行查询
 
 
 def _evidence():
@@ -1348,14 +1348,14 @@ def _prefilter_completed_tasks(lookback_cutoff_iso: str, known: set,
                                timing_key: str = "broken.prefilter") -> list:
     """纯谓词预过滤（Issue #6815：窗口快照一次构建，断链/交接缺失双检测共享）。
 
-    谓词与两检测原先各自内联的纯谓词逐字等价（已知 episode → PR 订阅 → 缺键 →
-    未超窗，S47/R19 谓词顺序不变）；数据库谓词留在各检测的批量预取之后。
+    谓词顺序（S47/R19）：已知 episode → PR 订阅 → 缺键 → 未超窗，全部为
+    不依赖 result_text 的纯谓词；数据库谓词留在各检测的批量预取之后。
     返回 6 元组幸存候选 (tid, repo_key, issue_id, agent_type, completed_at,
     age_min)。纯谓词零候选时，两检测的行级反查整段跳过——这是空候选轮
     no_handoff 相位的短路条件。
     """
     t_phase = time.time()
-    # 与 no_handoff 原读取同款兜底：patch 掉部分键的配置面（单测环境）不炸
+    # confirm_minutes 缺键回退默认：单测环境可能 patch 掉部分键，读取必须容错
     confirm_minutes = int(patrol_runtime_config().get("confirm_minutes")
                           or _DEFAULTS["confirm_minutes"])
     prefiltered = []
@@ -1413,7 +1413,7 @@ def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
     if not prefiltered:
         # 无候选分支提前退出（Issue #6815）：预过滤为空 → 批量预取/终态短路/
         # 文本回捞/逐条判定全部跳过（共享快照轮次由 run_patrol_once 注入，
-        # 预取本也为零查询，此处省去空阶段循环）。
+        # 预取本也为零查询，空阶段循环不执行）。
         if timings is not None:
             timings["broken.candidates"] = 0
         return findings
@@ -1579,11 +1579,11 @@ def detect_no_handoff_tasks(lookback_cutoff_iso: str = "", known: set | None = N
     只读：落库/去重/通知由 run_patrol_once 统一处理。
 
     prefiltered / evidence（Issue #6815，可选）：run_patrol_once 轮内共享的
-    窗口快照与批量证据（与 detect_broken_chains 同一份——本检测原先的纯谓词
-    与断链预过滤逐字等价）；None=自行预过滤/预取。纯谓词零候选时**相位级
-    短路**：不进入任何行级反查（原空候选轮 240s+ 的根因正是无候选仍逐任务
-    单行查询）。有候选时在共享证据下判定，批量命中即零查询、未命中回退
-    单行（fail-open 口径与断链检测一致）。
+    窗口快照与批量证据（与 detect_broken_chains 共用同一预过滤与同一证据）；
+    None=自行预过滤/预取。纯谓词零候选时**相位级短路**：不进入任何行级反查
+    （空候选轮若仍逐任务单行查询，整轮耗时被行级反查支配）。有候选时在
+    共享证据下判定，批量命中即零查询、未命中回退单行（fail-open 口径与
+    断链检测一致）。
     """
     findings: list[dict] = []
     if known is None:
@@ -2190,11 +2190,11 @@ def _run_patrol_once_inner(mode: str) -> dict:
         finally:
             phase_timings[label] = int((time.time() - started) * 1000)
 
-    known = _timed("known_set", _known_task_ids)   # S51/R22：轮内一次拉取，双检测共享引用（原两检测各自全表拉同一集合）
+    known = _timed("known_set", _known_task_ids)   # S51/R22：轮内一次拉取，双检测共享引用
     known_episodes = _timed("known_episodes", _known_episodes)   # Issue #5453：episode 维度去重
     # Issue #6815：窗口快照一次构建，断链/交接缺失双检测共享——纯谓词预过滤只
-    # 分页一遍（原两检测各拉一遍）、批量证据只预取一遍（原仅断链可用）；计时键
-    # 沿用 broken.prefilter / broken.prefetch，零候选与 N 候选轮均可断言。
+    # 分页一遍、批量证据只预取一遍；计时键沿用 broken.prefilter /
+    # broken.prefetch，零候选与 N 候选轮均可断言。
     prefiltered = _timed("broken.prefilter", _prefilter_completed_tasks,
                          cutoff, known, known_episodes)
     evidence = _timed("broken.prefetch", _build_evidence, prefiltered)
