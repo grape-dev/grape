@@ -452,6 +452,37 @@ def obs_lock_hold(
         raise HTTPException(status_code=500, detail={"code": 500, "message": "lock-hold failed"})
 
 
+class IncidentIssueBody(BaseModel):
+    dedup_key: str
+    issue_url: str
+
+
+@router.post(
+    "/incident-issue",
+    operation_id="obs_incident_issue_register",
+    summary="Register the issue covering an incident",
+    description=(
+        "Attach the link of the issue that already covers this incident to the incident "
+        "ledger row (Issue #6809). The link is also backfilled onto same-upstream ledger rows "
+        "inside the 6h family window, so subsequent joint alerts and fallback filing reuse it "
+        "instead of prompting a duplicate issue. Unknown dedup_key returns 404."
+    ),
+)
+def obs_incident_issue_register(
+    payload: IncidentIssueBody,
+    user: dict = Depends(require_org_member),
+):
+    from src.domains.insight.observability import alerts as alerts_mod
+    try:
+        updated = alerts_mod.register_incident_issue(payload.dedup_key, payload.issue_url)
+    except Exception as e:
+        log.warning(f"obs/incident-issue failed user={user.get('id')}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "incident-issue failed"})
+    if not updated:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "incident not found"})
+    return {"ok": True, "dedup_key": payload.dedup_key, "updated": updated}
+
+
 @router.get(
     "/events",
     operation_id="obs_events",

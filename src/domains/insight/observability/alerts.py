@@ -47,6 +47,8 @@ SANDBOX_SETUP_WINDOW_SEC = 300
 JOINT_RULE_NAME = "db_lock_5xx_joint"
 #: 事故台账表（去重键唯一）：同窗口同上游的事故只建一条，二次命中累计 replay_count
 JOINT_LEDGER_TABLE = "grape_t_obs_incident_issues"
+#: 同事故族（同上游）的覆盖 issue 回查窗口：与 6h 兜底回扫同口径
+JOINT_FAMILY_LOOKBACK_SEC = 6 * 3600
 #: 兜底扫描的节拍（小时桶键 → 上次扫描时刻，跨轮持久于进程内）
 _joint_fallback_last_hour: str = ""
 
@@ -1274,12 +1276,80 @@ def _joint_firing_events(c, rule_id: int) -> List[Dict[str, Any]]:
 
 
 def _joint_ledger_row(c, dedup_key: str) -> Optional[Dict[str, Any]]:
-    c.execute(f"SELECT id, replay_count, event_id FROM {JOINT_LEDGER_TABLE} WHERE dedup_key=?",
-              (str(dedup_key),))
+    c.execute(f"SELECT id, replay_count, event_id, linked_issue FROM {JOINT_LEDGER_TABLE}"
+              " WHERE dedup_key=?", (str(dedup_key),))
     row = c.fetchone()
     if not row:
         return None
-    return {"id": row[0], "replay_count": int(row[1] or 0), "event_id": int(row[2] or 0)}
+    return {"id": row[0], "replay_count": int(row[1] or 0), "event_id": int(row[2] or 0),
+            "linked_issue": str(row[3] or "")}
+
+
+def _covering_issue_link(c, bucket_start: str, first_upstream: str) -> str:
+    """同事故族已登记的「已覆盖该事故的 issue」链接（spec：避免重复建单）。
+
+    族 = 同 first_upstream 且桶起点落在回查窗口内；链接来源是 oncall 建单后的
+    回写（register_incident_issue），后续同族窗口的台账/告警沿用同一链接。
+    无登记返回 ''（不得伪造链接）。
+    """
+    try:
+        dt = _dt(bucket_start)
+        if not dt:
+            return ""
+        cutoff = _iso(dt - timedelta(seconds=JOINT_FAMILY_LOOKBACK_SEC))
+        c.execute(f"SELECT linked_issue FROM {JOINT_LEDGER_TABLE} "
+                  "WHERE first_upstream=? AND linked_issue<>'' AND bucket_start>=? "
+                  "ORDER BY bucket_start DESC LIMIT 1",
+                  (str(first_upstream), cutoff))
+        row = c.fetchone()
+        return str(row[0]) if row and row[0] else ""
+    except Exception as e:
+        log.warning(f"obs joint covering issue lookup failed: {e}")
+        return ""
+
+
+def _joint_detail_text(inputs: Dict[str, Any], dedup: str, link: str) -> str:
+    """联合告警体：本窗口统计 + 台账去重键 + 已覆盖 issue 链接（有登记才附）。"""
+    text = (f"10min 5xx={inputs['http_5xx']}（首个上游 {inputs['first_upstream']}），"
+            f"锁长持有(≥120s) {inputs['lock_over']} 次、p99={inputs['lock_p99']}s；"
+            f"事故台账 {dedup}（同窗口二次命中只累计不新建）")
+    if link:
+        text += f"；已覆盖 issue：{link}"
+    return text
+
+
+def register_incident_issue(dedup_key: str, issue_url: str) -> int:
+    """回写「已覆盖该事故的 issue」链接：oncall 建单后登记到台账。
+
+    命中 dedup_key 的台账行与同族（同上游、回查窗口内）的其它空链接行一并回填，
+    让后续联合告警/兜底建档沿用同一链接（避免重复建单）。返回更新行数。
+    """
+    from src.kernel.owner_db import db_pair
+    url = str(issue_url or "").strip()
+    if not url:
+        return 0
+    n = 0
+    try:
+        db, db_lock = db_pair("insight")
+        with db_lock:
+            c = db.cursor()
+            c.execute(f"SELECT bucket_start, first_upstream FROM {JOINT_LEDGER_TABLE} "
+                      "WHERE dedup_key=?", (str(dedup_key),))
+            row = c.fetchone()
+            if not row:
+                return 0
+            dt = _dt(row[0])
+            cutoff = _iso(dt - timedelta(seconds=JOINT_FAMILY_LOOKBACK_SEC)) if dt else ""
+            c.execute(f"UPDATE {JOINT_LEDGER_TABLE} SET linked_issue=?, updated_at=? "
+                      "WHERE linked_issue='' AND (dedup_key=? OR (first_upstream=? "
+                      "AND bucket_start>=?))",
+                      (url, _iso(_now()), str(dedup_key), str(row[1] or ""), cutoff))
+            n = c.rowcount
+            db.commit()
+    except Exception as e:
+        log.warning(f"obs incident issue register failed: {e}")
+        return 0
+    return int(n or 0)
 
 
 def _joint_dim_key(bucket_start: str, first_upstream: str) -> str:
@@ -1355,11 +1425,18 @@ def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, A
             import uuid as _uuid
             ledger = _joint_ledger_row(c, dedup)
             if ledger:
+                if not ledger["linked_issue"]:
+                    _link = _covering_issue_link(c, bucket_iso, inputs["first_upstream"])
+                    if _link:
+                        c.execute(f"UPDATE {JOINT_LEDGER_TABLE} SET linked_issue=?,"
+                                  " updated_at=? WHERE id=? AND linked_issue=''",
+                                  (_link, now_iso, ledger["id"]))
                 c.execute(f"UPDATE {JOINT_LEDGER_TABLE} SET replay_count=replay_count+1,"
                           " updated_at=? WHERE id=?", (now_iso, ledger["id"]))
                 stats["replay"] += 1
                 db.commit()
                 return stats, new_events
+            link = _covering_issue_link(c, bucket_iso, inputs["first_upstream"])
             c.execute(
                 "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity, status,"
                 " source, metric, value, threshold, dim_key, repo_key, first_fired_at,"
@@ -1372,10 +1449,10 @@ def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, A
             c.execute(
                 f"INSERT INTO {JOINT_LEDGER_TABLE} (id, dedup_key, bucket_start, first_upstream,"
                 " http_5xx, lock_over, lock_p99, event_id, linked_issue, replay_count, source,"
-                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'',0,'joint',?,?)",
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,0,'joint',?,?)",
                 (_uuid.uuid4().hex, dedup, bucket_iso, inputs["first_upstream"],
                  int(inputs["http_5xx"]), int(inputs["lock_over"]), float(inputs["lock_p99"]),
-                 int(ev_id or 0), now_iso, now_iso))
+                 int(ev_id or 0), link, now_iso, now_iso))
             db.commit()
             stats["alert_new"] += 1
             stats["ledger_new"] += 1
@@ -1385,9 +1462,7 @@ def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, A
                     "severity": rule.get("severity") or "critical", "metric": "db_lock_5xx_joint",
                     "value": float(inputs["http_5xx"]), "threshold": float(_policy.JOINT_HTTP_5XX_THRESHOLD),
                     "dim_key": cur_dim, "repo_key": "", "metric_name": "db_lock_5xx_joint",
-                    "detail": (f"10min 5xx={inputs['http_5xx']}（首个上游 {inputs['first_upstream']}），"
-                               f"锁长持有(≥120s) {inputs['lock_over']} 次、p99={inputs['lock_p99']}s；"
-                               f"事故台账 {dedup}（同窗口二次命中只累计不新建）"),
+                    "detail": _joint_detail_text(inputs, dedup, link),
                     "first_fired_at": now_iso, "silenced_until": "",
                 })
     except Exception as e:
@@ -1427,9 +1502,18 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
                 bucket = str(r.get("bucket") or "")
                 service = str(r.get("service") or "")
                 dedup = _policy.joint_dedup_key(bucket, service)
-                if _joint_ledger_row(c, dedup):
+                _led = _joint_ledger_row(c, dedup)
+                if _led:
+                    # 同事故已建档：跳过建档；族内覆盖 issue 若后登记仍回填空链接行
+                    if not _led["linked_issue"]:
+                        _link = _covering_issue_link(c, bucket, service)
+                        if _link:
+                            c.execute(f"UPDATE {JOINT_LEDGER_TABLE} SET linked_issue=?,"
+                                      " updated_at=? WHERE dedup_key=? AND linked_issue=''",
+                                      (_link, now_iso, dedup))
                     out["skipped"] += 1
                     continue
+                link = _covering_issue_link(c, bucket, service)
                 dt = _dt(bucket)
                 lock_rows = _mr.lock_hold_windows(dt, dt) if dt else []
                 lock_over = sum(int(x.get("holds_over_threshold") or 0) for x in lock_rows)
@@ -1457,9 +1541,9 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
                     f"INSERT OR IGNORE INTO {JOINT_LEDGER_TABLE} (id, dedup_key, bucket_start,"
                     " first_upstream, http_5xx, lock_over, lock_p99, event_id, linked_issue,"
                     " replay_count, source, created_at, updated_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,'',0,'fallback',?,?)",
+                    " VALUES (?,?,?,?,?,?,?,?,?,0,'fallback',?,?)",
                     (_uuid.uuid4().hex, dedup, bucket, service, int(r.get("cnt") or 0),
-                     int(lock_over), 0.0, int(ev_id or 0), now_iso, now_iso))
+                     int(lock_over), 0.0, int(ev_id or 0), link, now_iso, now_iso))
                 out["created"] += 1
             db.commit()
     except Exception as e:
