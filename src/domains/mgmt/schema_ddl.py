@@ -822,8 +822,8 @@ SANDBOX_CONFIG_DDL: tuple[tuple[str, str], ...] = (
     UNIQUE(user_id, engine_type))"""),
     ("grape_t_sandbox_templates", """CREATE TABLE IF NOT EXISTS grape_t_sandbox_templates (
     id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL DEFAULT '', -- uid-guard: allow established provider slug column (pre-existing naming, 466 refs repo-wide), not a numeric row id
     name VARCHAR(255) NOT NULL,
-    provider VARCHAR(64) NOT NULL,
     template_id VARCHAR(255) NOT NULL,
     alias VARCHAR(255) DEFAULT '',
     description VARCHAR(512) DEFAULT '',
@@ -833,6 +833,7 @@ SANDBOX_CONFIG_DDL: tuple[tuple[str, str], ...] = (
     enabled INTEGER DEFAULT 1,
     last_check_at VARCHAR(64) DEFAULT '',
     last_check_status VARCHAR(32) DEFAULT '',
+    template_uid VARCHAR(36) DEFAULT NULL,
     last_check_error VARCHAR(512) DEFAULT '',
     created_at VARCHAR(64) NOT NULL,
     updated_at VARCHAR(64) NOT NULL,

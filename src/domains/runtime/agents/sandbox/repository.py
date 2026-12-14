@@ -98,14 +98,21 @@ class SandboxRepository:
                         _cands = _mg_tpl.sandbox_template_candidates(f'%"{engine_name}"%')
                         if _cands:
                             _exact = f'["{engine_name}"]'
+                            _platform_cache: dict[str, str] = {}
+
+                            def _platform(x):
+                                _pid = x[1]
+                                if _pid not in _platform_cache:
+                                    _platform_cache[_pid] = _mg_tpl.sandbox_provider_platform(_pid) or ""
+                                return _platform_cache[_pid]
 
                             def _rank(x):
-                                return (_prio.get(x[1], 999), 0 if x[2] == _exact else 1)
+                                return (_prio.get(_platform(x), 999), 0 if x[2] == _exact else 1)
 
                             _best_rank = min(_rank(x) for x in _cands)
                             _tied = [x for x in _cands if _rank(x) == _best_rank]
                             _top = max(_tied, key=lambda x: str(x[3] or ""))
-                            return _top[0] or "", _top[1] or ""
+                            return _top[0] or "", _platform(_top) or ""
                 from src.domains.runtime.agents.sandbox.backends import get_cloud_platforms as _get_cp
                 _cloud_list = _get_cp()
                 if not _cloud_list:

@@ -4276,22 +4276,23 @@ def sandbox_provider_capacity_rows(provider_ids=None) -> list[tuple]:
 
 
 def sandbox_template_candidates(engine_like: str) -> list[tuple]:
-    """(template_id, provider, engines, updated_at) —— engines LIKE 且启用且探测通过的行。
+    """(template_id, provider_id, engines, updated_at) —— engines LIKE 且启用且探测通过的行。
 
     原 SQL 在库里用 ORDER BY CASE provider ... 做优先级排序（依赖调用方传入的
     platform 顺序）。跨库后排序挪到调用方 Python 侧做，这里只取候选集。
+    平台名由调用方经 ``sandbox_provider_platform(provider_id)`` 解析。
     """
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT template_id, provider, engines, updated_at FROM grape_t_sandbox_templates "
+        c.execute("SELECT template_id, provider_id, engines, updated_at FROM grape_t_sandbox_templates "
                   "WHERE engines LIKE %s AND enabled=1 AND last_check_status='ok'",
                   (engine_like,))
         return [tuple(r) for r in c.fetchall()]
 
 
 def sandbox_template_provider_of(template_id: str) -> tuple:
-    """template_id → (template_id, provider)，执行链解析模板归属用。"""
+    """template_id → (template_id, provider_id)，执行链解析模板归属用。"""
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT template_id, provider FROM grape_t_sandbox_templates WHERE template_id=%s",
+        c.execute("SELECT template_id, provider_id FROM grape_t_sandbox_templates WHERE template_id=%s",
                   (template_id,))
         row = c.fetchone()
         return tuple(row) if row else ()
