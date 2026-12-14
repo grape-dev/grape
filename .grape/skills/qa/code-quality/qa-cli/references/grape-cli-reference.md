@@ -126,24 +126,13 @@ grape a2a handoff --json '{"agent":"coding","payload":{...}}'
 grape events list --owner {owner} --repo {repo} --page_size 20 --json-out
 grape events detail --seq {seq} --json-out   # seq 取自 a2a status --repository/--issue_number 的 events[].seq
 
-# 审核点（pending_review）：审查通过需合入确认/用户拍板时；session_only；changed:true=成功
-# --issue_id=需求卡片内部 id：PR 无关联 Issue（$GRAPE_PR_TICKET_ID 有值，$GRAPE_ISSUE_ID 不注入）用 $PR_NUMBER；
-# 真实 Issue 用 $GRAPE_ISSUE_ID（为空时降级 issues detail 的 id，勿回落 PR 号）
-REVIEW_ISSUE_ID="${GRAPE_PR_TICKET_ID:+$PR_NUMBER}"; REVIEW_ISSUE_ID="${REVIEW_ISSUE_ID:-${GRAPE_ISSUE_ID:-{id}}}"
-PLACED_ISSUE_ID="$(grape issues pending-review --issue_id "$REVIEW_ISSUE_ID" \
-  --json '{"review_points":"PR #N 审查通过，请确认是否合入","references":"PR #N"}' --json-out | jq -r '.issue_id // empty')"
+# 审核点（pending_review）：审查通过需合入确认/用户拍板时；session_only；--issue_id=需求卡片内部 id（优先 $GRAPE_ISSUE_ID，未注入降级 issues detail 的 id）；changed:true=成功
+grape issues pending-review --issue_id ${GRAPE_ISSUE_ID:-{id}} \
+  --json '{"review_points":"PR #N 审查通过，请确认是否合入","references":"PR #N"}'
 # 审核通过（用户确认后）：target=done（最终合入）/ processing（继续）
-# 续接 id：同轮直接用置点响应的数字 issue_id；下一轮任务不继承它，按载体重新解析
-if [ -n "${PLACED_ISSUE_ID:-}" ]; then
-  CONTINUE_ISSUE_ID="$PLACED_ISSUE_ID"
-elif [ -n "${GRAPE_PR_TICKET_ID:-}" ]; then
-  CONTINUE_ISSUE_ID="$(grape issues status get --issue_id "$GRAPE_PR_TICKET_ID" --json-out | jq -r '.id // empty')"
-else
-  CONTINUE_ISSUE_ID="${GRAPE_ISSUE_ID:-{id}}"
-fi
-grape issues review-pass --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"done","evidence":"用户确认合入（评论 id）"}'
+grape issues review-pass --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"target":"done","evidence":"用户确认合入（评论 id）"}'
 # 审核打回（用户要求修改）：target=processing / awaiting_input
-grape issues review-reject --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"processing","reason":"用户要求修改：{要点}"}'
+grape issues review-reject --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"target":"processing","reason":"用户要求修改：{要点}"}'
 
 # 任务自报完成（收尾必做，见 runbook Step 7；会话 token 自动定位任务，无需 --task_id；⚠️ 结构化字段必填，服务端据此组装 archive）
 grape tasks complete --json '{

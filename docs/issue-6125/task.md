@@ -2,7 +2,7 @@
 
 | # | 任务 | 落点 | 状态 |
 |---|------|------|------|
-| 1 | 台账表迁移（DDL + post_check + 版本登记 + 表归属） | `src/domains/mgmt/migrations/user_attribution_pending.py`、`src/api/db_setup.py`（`202612140002`）、`configs/table_ownership.json` | ✅ |
+| 1 | 台账表迁移（DDL + post_check + 版本登记 + 表归属） | `src/domains/mgmt/migrations/user_attribution_pending.py`、`src/api/db_setup.py`（`202612160001`）、`configs/table_ownership.json` | ✅ |
 | 2 | 台账读写实现（UPSERT / 认领 / 回填 / 可见面） | `src/domains/mgmt/user/attribution_pending.py` | ✅ |
 | 3 | 台账 SQL 登记 + public 三函数导出 | `src/domains/mgmt/public/__init__.py`（`_ANY_QUERIES` + 5 个 public 原语） | ✅ |
 | 4 | 历史归属回填原语（runtime public） | `src/domains/runtime/public/__init__.py::backfill_issue_user_id_by_login` | ✅ |

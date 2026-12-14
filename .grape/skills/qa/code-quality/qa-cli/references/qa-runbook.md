@@ -106,17 +106,9 @@ echo "work_branch=$WORK_BRANCH"   # 缺省仓库默认分支，不要写死 main
 # 需求卡片内部 id（pending-review / review-pass / review-reject 的 --issue_id 用，非 issue 编号）
 # ⚠️ 口径：status get / pending-review / review-pass / review-reject / awaiting-input 仅收 --issue_id，不接受 --owner/--repo（口径表见 references/grape-cli-reference.md「issues 子命令参数口径（三套）」）
 # ⚠️ 优先用已注入的环境变量 $GRAPE_ISSUE_ID；未注入时才降级用 issues detail 解析（兜底）
-# ⚠️ PR 订阅场景（PR 无关联 Issue）：$GRAPE_ISSUE_ID / $ISSUE_NUMBER 均不注入，审核点载体改用 $PR_NUMBER（非 CLI 可用 $GRAPE_PR_TICKET_ID，伪 id 形如 pr_N_scene，API 亦可传 #pr_ 形式），不要传空 $ISSUE_ID（400 invalid issue_id）
 # issues detail 返回顶层 issue_id（旧版可能仅 id），故用 .issue_id // .id 双兜底；解析为空 → 不得把空值传给 --issue_id，不得用 ISSUE_NUMBER 编号兜底（issue 编号 ≠ 内部 id）
 ISSUE_ID="${GRAPE_ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.issue_id // .id' 2>/dev/null)}"
-# 审核点载体按 $GRAPE_PR_TICKET_ID 是否存在分派：PR 无关联 Issue → $PR_NUMBER（CLI 0.3.4 收纯数字）；
-# 真实 Issue → 已解析的 $ISSUE_ID，勿回落 $PR_NUMBER（GRAPE_ISSUE_ID 解析失败时会误打 PR 票据）
-if [ -n "${GRAPE_PR_TICKET_ID:-}" ]; then
-  REVIEW_ISSUE_ID="$PR_NUMBER"
-else
-  REVIEW_ISSUE_ID="$ISSUE_ID"
-fi
-echo "issue_id=$ISSUE_ID review_issue_id=$REVIEW_ISSUE_ID"   # 解析为空 → 说明无法确定 issue_id，与 issue 编号不混用
+echo "issue_id=$ISSUE_ID"   # 解析为空 → 说明无法确定 issue_id，与 issue 编号不混用
 ```
 - ⚠️ **`$GRAPE_WORK_BRANCH` 语义（重要，避免误判）**：它是**整个仓库/场景的开发基线分支**，可能叫长期分支（`dev`/`weekly-xx`）**或 `feat/issue-N`（N 不一定等于当前 Issue/PR 编号，是场景配置的基线名）**——不是"当前 Issue 的专属分支"。
   - **默认采用 `$GRAPE_WORK_BRANCH` 作为 PR 审查的基准确认**；若该变量未注入，则以 PR 的 `base.ref`（>= 仓库默认分支）为 `$WORK_BRANCH`。
@@ -377,42 +369,21 @@ grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" -
 ```bash
 # ⚠️ 下面三条（pending-review / review-pass / review-reject）仅收 --issue_id，不接受 --owner/--repo（口径表见 references/grape-cli-reference.md「issues 子命令参数口径（三套）」）
 # ① 置审核点（review_points=审查结论，references=PR#；changed:true=成功）
-#    载体按 $GRAPE_PR_TICKET_ID 是否存在分派：PR 无关联 Issue → $PR_NUMBER；真实 Issue → $ISSUE_ID
-if [ -n "${GRAPE_PR_TICKET_ID:-}" ]; then
-  REVIEW_ISSUE_ID="$PR_NUMBER"
-else
-  REVIEW_ISSUE_ID="$ISSUE_ID"
-fi
-# 置点响应返回数字 issue_id（PR-only 亦然），续接 review-pass/reject 用它
-PLACED_ISSUE_ID="$(grape issues pending-review --issue_id "$REVIEW_ISSUE_ID" \
-  --json '{"review_points":"PR #'"$PR_NUMBER"' 审查通过（{结论摘要}），请确认是否合入","references":"PR #'"$PR_NUMBER"'"}' --json-out \
-  | jq -r '.issue_id // empty')"
+grape issues pending-review --issue_id "$ISSUE_ID" \
+  --json '{"review_points":"PR #'"$PR_NUMBER"' 审查通过（{结论摘要}），请确认是否合入","references":"PR #'"$PR_NUMBER"'"}' --json-out
 # ② 回读核验（只读，置点后必做；不得用「重复 pending-review 看 changed」替代回读）
-#    status get 优先用置点响应的数字 issue_id；PR-only 亦可传伪 id $GRAPE_PR_TICKET_ID（CLI 版本不支持非数字时以置点响应 status/review_status 为准）
-STATUS_ISSUE_ID="${PLACED_ISSUE_ID:-${GRAPE_PR_TICKET_ID:-$ISSUE_ID}}"
-grape issues status get --issue_id "$STATUS_ISSUE_ID" --json-out
+grape issues status get --issue_id "$ISSUE_ID" --json-out
 # 期望 200：{"id":19008,"status":"pending_review","repo_key":"...","issue_number":4410,...}
 ```
 - **参数面边界（与其余 issues 子命令不同）**：本命令**仅接受 `--issue_id`（+可选 `--json-out`）**，**不接受** `--owner` / `--repo`（issue_id 全局唯一，无仓库参数）。混传即报 `Error: No such option '--owner'`——属**参数错误**，不是权限不足也不是网络问题，**不要**改试 `--repo` / `--number`，也不要转 curl。
 - **`$ISSUE_ID` 来源**：Step A1 已解析（优先 `$GRAPE_ISSUE_ID`；未注入时 `grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.issue_id'`）。它是**需求卡片内部 id**（如 19008），**不是** `$ISSUE_NUMBER`（如 4410）；两者混用直接 404。
-- **PR 无关联 Issue（PR 订阅场景）**：`$GRAPE_ISSUE_ID`/`$ISSUE_NUMBER` 都不注入，`$ISSUE_ID` 解析为空——**不得传空值**（400 `invalid issue_id`）。置审核点用 `$PR_NUMBER`（纯数字，服务端解析为 PR 票据）；置点响应返回数字卡片 `issue_id`（`PLACED_ISSUE_ID`），`review-pass`/`review-reject` 用它续接，PR-only 同样可拍板收口。新一轮任务无 `PLACED_ISSUE_ID` 时，用 `grape issues status get --issue_id "$GRAPE_PR_TICKET_ID"` 返回的 `id` 作续接 id。
 - **命令存在性判定（防空判，硬约束）**：凡得出「无该读命令 / No such command」结论前，**必须先 `grape refresh`**，再以实列为准——`grape issues status get --help` 或 `grape commands issues`（应出现 `issues status get`，接口 `GET /api/issues/{issue_id}/status`）。契约缓存过期造成的缺席**不得**作为命令不存在的证据，**不得**据此改走「重复 `pending-review` 反推 changed」。
 - **回读字段口径**：实测 grape 0.3.4 / 契约 v2.3.0a1 返回 `id / status / repo_key / issue_number / title / completed_reason / completed_at`——**含 `status`，不含 `task_status`**。需要 `task_status` / `review_status` 时取 `grape issues detail`，不因该接口缺字段误判为调用失败。
 - **用户评论续接**（平台恢复 processing 后，下一轮 qa 事件按用户回复判定）：
-  ```bash
-  # 续接 id：同轮直接用 PLACED_ISSUE_ID；下一轮任务不继承它，按载体重新解析
-  if [ -n "${PLACED_ISSUE_ID:-}" ]; then
-    CONTINUE_ISSUE_ID="$PLACED_ISSUE_ID"
-  elif [ -n "${GRAPE_PR_TICKET_ID:-}" ]; then
-    CONTINUE_ISSUE_ID="$(grape issues status get --issue_id "$GRAPE_PR_TICKET_ID" --json-out | jq -r '.id // empty')"
-  else
-    CONTINUE_ISSUE_ID="${GRAPE_ISSUE_ID:-$ISSUE_ID}"
-  fi
-  ```
   - 用户同意合入/完成 → `review-pass target=done` **并处理 PR 合入 + A2A 通知 sre**（仅最终合入决策；⚠️ **合入成功后必须 A2A 交办 sre，否则 SRE Agent 收不到后续部署/发布任务**）：
     ```bash
     # ① 标记审核通过（仅 pending_review 态有效）
-    grape issues review-pass --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"done","evidence":"用户确认合入（评论 {id}）"}' --json-out
+    grape issues review-pass --issue_id "$ISSUE_ID" --json '{"target":"done","evidence":"用户确认合入（评论 {id}）"}' --json-out
     # ② 合入 PR（走 grape git-repo 合入流程；合并后在 Issue/PR 评论告知）
     grape git-repo pulls merge --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out
     # ③ 合入成功 → A2A 通知 sre agent（否则 SRE 收不到后续部署/发布任务）
@@ -430,11 +401,11 @@ grape issues status get --issue_id "$STATUS_ISSUE_ID" --json-out
     - 若 `pulls merge` 失败（如 409 不可合并/冲突）→ 评论说明不可合入原因，不强行合并，**不 A2A sre**。
   - 用户同意继续下一环节（非最终合入）→ `review-pass target=processing`：
     ```bash
-    grape issues review-pass --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"processing","evidence":"用户确认（评论 {id}）"}' --json-out
+    grape issues review-pass --issue_id "$ISSUE_ID" --json '{"target":"processing","evidence":"用户确认（评论 {id}）"}' --json-out
     ```
   - 用户要求修改/打回 → `review-reject`（打回重做或转澄清）：
     ```bash
-    grape issues review-reject --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"processing","reason":"用户要求修改：{要点}"}' --json-out
+    grape issues review-reject --issue_id "$ISSUE_ID" --json '{"target":"processing","reason":"用户要求修改：{要点}"}' --json-out
     ```
 - ⚠️ `pending-review` 不终态化（与任务周期正交）——**本轮仍走 Step 7 `tasks complete` 收尾**；`review-pass target=done` 才置 completed，**且需显式执行 `grape git-repo pulls merge` 合入 PR + A2A 通知 sre agent**（合入成功 + A2A sre 才算最终交付闭环）。
 - ⚠️ 用户 `confirm-done`/`cancel` 是最高权威，Agent 判定不覆盖；`review-pass`/`review-reject` 仅在 `pending_review` 态有效（幂等，`changed:false` 则已终态/已退出，忽略）。
