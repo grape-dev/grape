@@ -747,18 +747,19 @@ server_common.attach_health(app, service_name="server", readiness=True)
 # 组织权限页：必须注册在 attach_frontend 的 SPA catch-all 之前，
 # 否则会被兜底成 index.html（实测踩过）。
 @app.get("/org-permissions", include_in_schema=False)
-@app.get("/en/org-permissions", include_in_schema=False)
 def _serve_org_permissions_shell():
-    """权限页由公共壳加载：/org-permissions → #permissions/org（中/英前缀同壳）。"""
-    from fastapi import HTTPException
-    from fastapi.responses import FileResponse
+    """旧独立地址跳转到公共壳：/app/#permissions/org。"""
+    from fastapi.responses import RedirectResponse
 
-    page = os.path.join(os.path.dirname(__file__), "frontend", "shell", "index.html")
-    if not os.path.isfile(page):
-        raise HTTPException(status_code=404, detail="index.html not found")
-    resp = FileResponse(page)
-    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    return resp
+    return RedirectResponse("/app/#permissions/org", status_code=307)
+
+
+@app.get("/en/org-permissions", include_in_schema=False)
+def _serve_org_permissions_shell_en():
+    """英文旧地址跳转到公共壳：/en/app/#permissions/org。"""
+    from fastapi.responses import RedirectResponse
+
+    return RedirectResponse("/en/app/#permissions/org", status_code=307)
 
 
 # 演示页（临时）：验证后删除本行与 authz_demo_page.py / authz-demo.html

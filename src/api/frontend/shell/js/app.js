@@ -5638,14 +5638,6 @@ function openBetaApply() {
 
   function init() {
     try { _watchSidebarFill(); } catch (_) {}
-    // 独立入口 /org-permissions → 壳内 #permissions/<tab>（保留公共页头与语言前缀）
-    try {
-      var _permPath = window.location.pathname.replace(/^\/en/, '');
-      if (_permPath === '/org-permissions' && !window.location.hash) {
-        var _permTab = new URLSearchParams(window.location.search).get('tab') === 'personal' ? 'personal' : 'org';
-        window.history.replaceState(null, '', window.location.pathname + window.location.search + '#permissions/' + _permTab);
-      }
-    } catch (_) {}
     // Issue #231: 最先执行 currentRepo 迁移（localStorage → sessionStorage），
     // 必须在 cache 版本检查之前，避免 localStorage.clear() 抹掉待迁移值，保证已有用户无感知。
     _migrateCurrentRepo();
