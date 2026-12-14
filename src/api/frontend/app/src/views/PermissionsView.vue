@@ -269,6 +269,7 @@ const repos = ref([])
 const error = ref('')
 const canRole = ref(true)
 const canMember = ref(true)
+const canRead = ref(true)
 const roleCode = ref('')
 const roleDomain = ref('org')
 const picked = ref([])
@@ -367,15 +368,18 @@ async function loadAccess() {
     if (!uid || !orgId.value) { canRole.value = false; canMember.value = false; return }
     const scope = encodeURIComponent('org:' + orgId.value)
     const subj = encodeURIComponent('grape:' + uid)
-    const [r, m] = await Promise.all([
+    const [r, m, v] = await Promise.all([
       API.get(`/authz/effective?subject=${subj}&capability=org.role.grant&scope=${scope}`),
       API.get(`/authz/effective?subject=${subj}&capability=org.member.grant&scope=${scope}`),
+      API.get(`/authz/effective?subject=${subj}&capability=org.member.read&scope=${scope}`),
     ])
     canRole.value = !!r.allow
     canMember.value = !!m.allow
+    canRead.value = !!v.allow
   } catch (e) {
     canRole.value = false
     canMember.value = false
+    canRead.value = false
   }
 }
 async function loadOrg() {
@@ -517,6 +521,7 @@ onMounted(async () => {
     orgs.value = r.orgs || r.items || (Array.isArray(r) ? r : [])
     if (!orgId.value || !orgs.value.some((o) => o.id === orgId.value)) orgId.value = (orgs.value[0] || {}).id || ''
     await loadAccess()
+    if (!canRead.value) { error.value = '你没有访问该组织权限的权限'; return }
     await loadOrg()
   } catch (e) { /* error already set */ }
 })
