@@ -1300,6 +1300,10 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                     if age is not None and age >= q_stale:
                         dead.append((tid, event_seq, _QUEUED_STALE_TXT, rid, False))
                 elif status in ("dispatched", "running"):
+                    # Issue #4809：started_at=null 且**无会话**的 general 任务仍保守跳过
+                    # （不误杀本机 direct 自执行）；云沙箱「started_at=null + 沙箱陈旧」的
+                    # 卡死另由 sandbox_orphan_sweep 的沙箱侧双条件对账兜底。有会话的任务
+                    # 在下方 idle 分支回退 created_at 计龄（见 #4809 修复）。
                     age = _dt_age_minutes(started_at, now)
                     if age is not None and age >= l_stale:
                         dead.append((tid, event_seq, _LONG_RUNNING_TXT, rid, False))
@@ -1309,12 +1313,18 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                             dead_runtime_candidates.append((tid, event_seq, rid, age))
                         # 命中 dead-runtime 候选即保留原优先级：护栏窗口/待复查期间不再走
                         # idle 分支，避免同一任务被另一条判据在本轮直接置终态。
-                    elif str(rt_session or "").strip() and age is not None:
-                        _idle = _task_idle_minutes(c, tid, now)
-                        if _idle is None:
-                            _idle = age
-                        if _idle >= i_stale:
-                            dead.append((tid, event_seq, _IDLE_RUNNING_TXT, rid, False))
+                    elif str(rt_session or "").strip():
+                        # Issue #3352：有会话但长时间没有执行消息 —— 引擎在跑却不再产出，
+                        # 典型是 complete/fail 回报丢了（网关 504/断网），必须回收槽位。
+                        # Issue #4809：started_at=null（建箱后未回填）时回退 created_at 计龄，
+                        # 否则 age=None 恒跳过 → 任务卡 running 超 1h（silent timeout 现场）。
+                        _age = age if age is not None else _dt_age_minutes(created_at, now)
+                        if _age is not None:
+                            _idle = _task_idle_minutes(c, tid, now)
+                            if _idle is None:
+                                _idle = _age   # 建会话后一条消息都没有 → 用任务年龄保守兜底
+                            if _idle >= i_stale:
+                                dead.append((tid, event_seq, _IDLE_RUNNING_TXT, rid, False))
     except Exception as e:
         log.warning(f"sweeper agent_tasks scan failed: {e}")
         return 0
@@ -2466,6 +2476,21 @@ async def sweep_tasks_loop() -> None:
             cleaned = await _aio.to_thread(sweep_stuck_agent_tasks_once)
             if cleaned:
                 log.info(f"Task sweeper: cleaned {cleaned} stuck tasks")
+            # Issue #4809：云沙箱双向对账——任务状态错位收敛 + 孤儿沙箱回收（杀箱+归还槽位）。
+            # 兜住 worker 崩溃/网络分区导致终态上报层自身失效的场景（silent timeout 现场）。
+            try:
+                from src.domains.runtime.engine.sandbox_orphan_sweep import (
+                    sweep_sandbox_orphans_once,
+                )
+                _orphan = await _aio.to_thread(
+                    sweep_sandbox_orphans_once,
+                    cursor_factory=_sweep_cursor, commit=_commit)
+                if any(_orphan.values()):
+                    log.info(f"Task sweeper: orphan reconcile {_orphan}")
+                    cleaned += (_orphan.get("task_desync", 0)
+                                + _orphan.get("orphan_sandbox", 0))
+            except Exception as e:
+                log.warning(f"Task sweeper orphan reconcile failed: {e}")
             # Issue #4443：排队饿死收敛——queued ∧ runtime_id=0 的任务超软阈值告警一次
             # （WARN + 指标）、超硬阈值自动 cancelled，结构性空候选立即 failed；
             # 否则「无引擎可认领」的池任务只会在队列里静默堆积（生产实测 2h53m 零日志）。

@@ -3971,6 +3971,39 @@ def sandbox_provider_endpoint(provider_id: str) -> str:
         return str(row[0] or "") if row else ""
 
 
+def sandbox_provider_kill_config(provider_id: str) -> dict:
+    """provider 的解密 kill 配置（对账 sweeper 杀僵尸箱用）。
+
+    返回 ``{platform, endpoint, api_key, extra_config, provider_id, max_sandboxes}``；
+    provider 不存在返回 ``{}``。api_key 在此解密为明文（与 ``runtime_provider_configs``
+    同口径），仅进程内使用，不落日志/评论。extra_config 解析失败按空 dict，不影响 kill。
+    """
+    import json as _json
+
+    with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT platform, endpoint, api_key_enc, extra_config, id, max_sandboxes "
+                  "FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        row = c.fetchone()
+    if not row:
+        return {}
+    platform, endpoint, api_key_enc, extra_json, pid, max_sandboxes = row
+    api_key = ""
+    if api_key_enc:
+        try:
+            from src.kernel.crypto import decrypt
+            api_key = decrypt(api_key_enc)
+        except Exception:  # noqa: BLE001 - 解密失败按空 key（kill 可能仍可用）
+            api_key = ""
+    try:
+        extra = _json.loads(extra_json) if extra_json else {}
+    except Exception:  # noqa: BLE001
+        extra = {}
+    return {"platform": str(platform or ""), "endpoint": str(endpoint or ""),
+            "api_key": api_key, "extra_config": extra if isinstance(extra, dict) else {},
+            "provider_id": str(pid or provider_id),
+            "max_sandboxes": max_sandboxes}
+
+
 def update_sandbox_provider(provider_id: str, endpoint: str, api_key_enc: str,
                             extra_config: str, updated_by: str) -> int:
     with db_registry.cursor("mgmt") as c:

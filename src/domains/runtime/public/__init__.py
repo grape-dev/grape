@@ -27,6 +27,7 @@ except ImportError:  # pragma: no cover - worker 无 web 框架
 
 from src.kernel import db_registry
 from src.kernel.issue_ident import card_stage_for_new_issue
+from src.kernel.task_states import TERMINAL_TASK_STATUSES
 
 
 # PR #2865 QA round-8 O3（常量下沉）：用户面共享文案从 routes/chat.py 下沉到
@@ -416,7 +417,8 @@ def _active_window_s() -> int:
         return 1800
 
 
-_SANDBOX_TERMINAL_TASK_STATES = ("completed", "failed", "cancelled", "timeout_failed")
+# 任务终态词表由 kernel 单一来源派生（与 kernel 判据同源，含 blocked）
+_SANDBOX_TERMINAL_TASK_STATES = frozenset(TERMINAL_TASK_STATUSES)
 
 
 def _cloud_sandbox_open_rows(provider_ids) -> tuple[list[dict[str, Any]], str]:

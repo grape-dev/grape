@@ -421,6 +421,11 @@ class CloudSandboxBase:
 
     def refresh(self, duration: int = 300) -> None:
         self._do_refresh(duration)
+        # 续租即活性信号：孤儿判据的第一条腿是台账 ``last_refresh_at``，而它此前只在
+        # 创建/状态迁移时写一次——不在这里回写，双条件会退化成「执行消息静默」单条件，
+        # 长静默的真实在跑任务被误回收（REQ-D03）。上报端点按 sandbox_id 更新且
+        # ``state != 'killed'`` 才生效，已被判死的行不会被续租线程复活。
+        self._report_state(state="running")
 
     def kill(self) -> bool:
         result = self._do_kill()

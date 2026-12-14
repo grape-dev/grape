@@ -84,6 +84,11 @@ EVENT_TYPES = frozenset({
     "task_token_renewed",             # 任务会话 token 轮换（MR !3138 R7 C3：tk_ 续签是凭据生命周期写操作，必须可审计；detail 只放 task_id/agent_type/expires_at，不落 token 值）
     "task_commit_binding_set",        # 任务提交绑定写入/覆盖（Issue #6158：任务↔工作区↔提交三元组写操作须留痕；detail 只放 task_id/repo_key/task_sha，不落凭据）
     "task_commit_binding_conflict",   # 任务提交绑定 CAS 冲突被拒（Issue #6158：并发丢失更新拦截须可归因；detail 只放 task_id/expected_old_sha/current_task_sha/reason）
+    # Issue #4809 C3：云沙箱对账 sweeper 的系统自动写操作，与人工终态操作同口径留痕。
+    # detail 只放 task_id / sandbox 行 id / sandbox_id / reason / from-to 状态。
+    "task_state_desync_converged",    # 沙箱已异常终态而任务仍 dispatched/running → 系统收敛任务 failed
+    "sandbox_orphan_reclaimed",       # 台账 live 但任务终态/缺失且停止续租 → 杀箱并置 killed 归还槽位
+    "sandbox_slot_leaked",            # 回收后杀箱失败，槽位仍泄漏（行置 kill_failed，下轮重试）
     "credential_reveal",            # 凭据明文按需取回（Issue #474 方案A：二次确认后当次返回，detail 含 provider/field，不落明文）
     "runtime_credential_issued",     # worker 凭据发放留痕
     "runtime_credential_repos_updated",  # 凭据绑定仓库集合全量替换（Issue #5237 C3：直接改变授权/派发边界，必须可归因；detail 只记 cred_id/旧新集合/operator，不落密钥）

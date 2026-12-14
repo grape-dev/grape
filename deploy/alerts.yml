@@ -30,6 +30,50 @@ groups:
           summary: "Task failure rate > 50%"
           description: "More than half of terminal tasks are failing in the last 5 minutes."
 
+      # Issue #4809：云沙箱孤儿（台账 open 但任务终态/缺失 + last_activity 超阈值）。
+      # silent timeout 后终态回报丢失 → 僵尸沙箱占死 provider 唯一并发槽，拖垮后续任务。
+      # 扫描周期 SWEEPER_INTERVAL_SECONDS=900s，窗口必须覆盖一轮以上才有机会看到单次增量；
+      # 20m 为覆盖周期的下限，最终值待扫描周期/评估间隔测量后定标。
+      - alert: GrapeOrphanSandboxRunning
+        expr: sum(increase(grape_orphan_sandbox_running_total[20m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orphan cloud sandbox detected"
+          description: "{{ $value }} orphan sandbox row(s) reclaimed in the last 20 minutes; provider slots were leaked until reclaim."
+
+      # Issue #4809：任务状态错位（沙箱已终态但任务仍非终态）——终态回报丢失证据。
+      - alert: GrapeTaskStateDesync
+        expr: sum(increase(grape_task_state_desync_total[20m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Task state desynced from sandbox terminal state"
+          description: "{{ $value }} task(s) converged by the reconcile sweeper in the last 20 minutes (terminal report was lost)."
+
+      # Issue #4809：回收后仍泄漏的 provider 槽位（杀箱失败，下轮重试）。
+      - alert: GrapeSandboxSlotLeaked
+        expr: sum(increase(grape_sandbox_slot_leaked_total[20m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cloud sandbox slot leaked after reclaim"
+          description: "{{ $value }} sandbox slot(s) still leaked after reclaim in the last 20 minutes; provider capacity may stay exhausted."
+
+      # Issue #4809 C3：对账 sweeper 自身失效（读/任务读/复核/写 任一段失败）。
+      # 与「本轮无孤儿」同形的静默失效会让僵尸箱一直占槽：动作计数不增长，只有这条能看见。
+      - alert: GrapeOrphanSweepSegmentFailing
+        expr: sum by (segment) (increase(grape_orphan_sweep_failure_total[20m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Orphan reconcile sweeper segment failing ({{ $labels.segment }})"
+          description: "{{ $labels.segment }} segment of the orphan sweeper failed {{ $value }} time(s) in the last 20 minutes; the reconcile loop is not converging orphan sandboxes."
+
       # 全部 runtime 离线
       - alert: GrapeAllRuntimesOffline
         expr: grape_runtime_online{mode="local"} + grape_runtime_online{mode="remote"} == 0

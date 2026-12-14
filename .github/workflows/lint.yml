@@ -1469,3 +1469,10 @@ jobs:
           python -m pytest -q tests/runtime/test_usage_dispatch.py
           python -m pytest -q tests/runtime/test_usage_collect_acp_feed.py
           python -m pytest -q tests/runtime/test_probe_dispatch.py
+      - name: "Silent timeout recovery / sandbox orphan sweep (issue #4809, PR #2446)"
+        # PR #2446：#4809 终态回执核验 + 双向对账 sweeper 套件此前只在本地跑，
+        # 无 CI 入口——desync 误杀豁免（stale/kill_failed/同 task 新 open 箱）、
+        # 扫描 SQL state 过滤 + created_at DESC 窗口、真实配置杀箱链路任一回归
+        # 都会静默（误杀真实在跑任务/漏扫最新孤儿）。与 PR 描述「测试」段同一组命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4809_silent_timeout_recovery.py

@@ -142,6 +142,9 @@ from src.kernel.business_api_probe_metrics import install as _install_business_a
 # 此前 sandbox-status 422 只被吞成 WARNING，一个窗口无人发现；收集器定义在 kernel，
 # 这里注册进本模块 registry。
 from src.kernel.sandbox_status_metrics import install as _install_sandbox_status_metrics
+# Issue #4809：云沙箱孤儿 / 任务状态错位 / 槽位泄漏三计数器。silent timeout 后终态
+# 上报丢失导致僵尸沙箱占死唯一并发槽，#metrics 需可查；收集器定义在 kernel，这里注册。
+from src.kernel.sandbox_orphan_metrics import install as _install_sandbox_orphan_metrics
 # db_lock 的等待/持锁直方图与持有者 gauge（owner = 归一化请求路径）。
 # 与 lock_instrument 的慢锁计数器互补：这里看「等了多久、谁在持」，那里看「临界区在哪」。
 from src.kernel.db_lock_metrics import install as _install_db_lock_metrics
@@ -197,6 +200,7 @@ _install_issue_create_metrics(registry)
 _install_issue_entry_metrics(registry)
 _install_business_api_probe_metrics(registry)
 _install_sandbox_status_metrics(registry)
+_install_sandbox_orphan_metrics(registry)
 _install_issue_card_metrics(registry)
 # 交接校验（handoff guard）：自报完成的判定结果 + 巡检告警投递结果——
 # 两段能力都是「静默兜底」，不接指标就只能翻日志才知道是否真的在生效。
