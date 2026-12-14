@@ -1,6 +1,6 @@
 # Issue #6759 任务拆解
 
-- [x] 新增 `grape_t_worker_instances` 迁移（202612140002）并登记表归属 runtime。
+- [x] 新增 `grape_t_worker_instances` 迁移（202612160002，原取号 202612140002 与 dev 侧 #6670 撞号后重编）并登记表归属 runtime。
 - [x] 新增 `engine/worker_instances.py`：实例键/登记/续租/过期清理/冲突描述。
 - [x] 注册路由接入实例登记与冲突诊断，回包附 `instance_conflicts`；设备名冲突不静默覆盖。
 - [x] 心跳路由接入实例租约续期。

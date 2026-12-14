@@ -25,8 +25,10 @@
    - 既有设备名与本次不同且存在冲突时保留既有设备名，记录
      `worker_device_name_conflict`，不静默切换执行环境；单实例改名仍照常更新。
 4. 客户端：注册/心跳自动附带实例身份；收到冲突回包时在本机日志打印冲突提示。
-5. 迁移：`202612140002 issue6759-worker-instances-table`（注册式建表，幂等，带
-   post_check）；表归属登记 runtime 域。版本号避开 base 已占用的 202612140001。
+5. 迁移：`202612160002 issue6759-worker-instances-table`（注册式建表，幂等，带
+   post_check）；表归属登记 runtime 域。原取号 202612140002 与 dev 侧 #6670
+   `issue6670-agent-tasks-recovery-attempts` 撞号，rebase 到 dev 后重编为
+   202612160002（同一 version 两条异名迁移会让台账判「已执行」而永久跳过）。
 6. 平台侧查询面 `GET /api/runtime/credentials/{cid}/worker-instances`：按凭据返回
    仍持租约的实例列表（设备/主机/工作目录/pid/租约），运维与派发无需翻日志；仅
    服务控制台/派发 HTTP 消费，不纳入 grape CLI 开放能力，契约文档见
