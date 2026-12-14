@@ -3974,9 +3974,11 @@ def sandbox_provider_endpoint(provider_id: str) -> str:
 def sandbox_provider_kill_config(provider_id: str) -> dict:
     """provider 的解密 kill 配置（对账 sweeper 杀僵尸箱用）。
 
-    返回 ``{platform, endpoint, api_key, extra_config, provider_id, max_sandboxes}``；
-    provider 不存在返回 ``{}``。api_key 在此解密为明文（与 ``runtime_provider_configs``
-    同口径），仅进程内使用，不落日志/评论。extra_config 解析失败按空 dict，不影响 kill。
+    返回 ``{platform, endpoint, api_key, extra_config, provider_id, max_sandboxes,
+    config_errors}``；provider 不存在返回 ``{}``。api_key 在此解密为明文（与
+    ``runtime_provider_configs`` 同口径），仅进程内使用，不落日志/评论。api_key 解密失败
+    或 extra_config 解析失败按空值降级（kill 可能仍可用），失败类型进 ``config_errors``
+    交给 sweeper 记进槽位泄漏归因——此处同时告警，降级不再静默。
     """
     import json as _json
 
@@ -3987,21 +3989,29 @@ def sandbox_provider_kill_config(provider_id: str) -> dict:
     if not row:
         return {}
     platform, endpoint, api_key_enc, extra_json, pid, max_sandboxes = row
+    config_errors: list[str] = []
     api_key = ""
     if api_key_enc:
         try:
             from src.kernel.crypto import decrypt
             api_key = decrypt(api_key_enc)
-        except Exception:  # noqa: BLE001 - 解密失败按空 key（kill 可能仍可用）
+        except Exception as _de:  # noqa: BLE001 - 解密失败按空 key（kill 可能仍可用）
             api_key = ""
+            config_errors.append("api_key_decrypt_failed")
+            log.warning(f"sandbox_provider_kill_config: decrypt api_key failed for "
+                        f"provider_id={provider_id}: {type(_de).__name__}")
     try:
         extra = _json.loads(extra_json) if extra_json else {}
-    except Exception:  # noqa: BLE001
+    except Exception as _je:  # noqa: BLE001
         extra = {}
+        config_errors.append("extra_config_parse_failed")
+        log.warning(f"sandbox_provider_kill_config: parse extra_config failed for "
+                    f"provider_id={provider_id}: {type(_je).__name__}")
     return {"platform": str(platform or ""), "endpoint": str(endpoint or ""),
             "api_key": api_key, "extra_config": extra if isinstance(extra, dict) else {},
             "provider_id": str(pid or provider_id),
-            "max_sandboxes": max_sandboxes}
+            "max_sandboxes": max_sandboxes,
+            "config_errors": config_errors}
 
 
 def update_sandbox_provider(provider_id: str, endpoint: str, api_key_enc: str,
