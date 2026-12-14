@@ -193,3 +193,28 @@ class TestFailureClassification:
         monkeypatch.setattr(pd.subprocess, "run", _raise)
         r = pd.probe_deep("codex", cli_path="codex")
         assert r["reason"] == pd._PROBE_FAIL_STARTUP
+
+
+class TestProbeReasonPersisted:
+    """失败分类落库：心跳上报的 reason 必须能从 agent_runtimes 读回。
+
+    只到 worker 内存层等于对运维不可见（reason 是本单核心交付），故断言走公开
+    心跳端点（与线上 ingest 同一路径）后的库值。
+    """
+
+    def test_heartbeat_persists_reason(self):
+        sys.path.insert(0, os.path.dirname(__file__) + "/..")
+        import probe_state_support as ps
+
+        cid = ps.insert_credential("cred6758")
+        try:
+            rid = ps.insert_runtime(cid, "codex")
+            ps.heartbeat(
+                {"codex": {"status": "fail", "latency": 0.4,
+                           "last_probe": "2026-12-14T00:00:01+00:00",
+                           "error": "400 invalid api key", "reason": "auth"}},
+                [rid], cid)
+            assert ps.state("codex", cid, columns=("probe_status", "probe_reason")) \
+                == ("fail", "auth")
+        finally:
+            ps.cleanup(cid)

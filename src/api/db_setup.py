@@ -14666,6 +14666,22 @@ register_migration(
     post_check=_post_session_token_revoked_at,
 )
 
+# ===== Issue #6758：agent_runtimes 探活失败原因列（202612140001）=====
+# probe_deep 产出的 reason（startup/auth/network/model_timeout/budget_exhausted/
+# cli_error）此前在心跳消费处被丢弃，失败原因对运维不可见；本列让分类可查。
+from src.domains.runtime.migrations.probe_reason_column import (  # noqa: E402
+    add_probe_reason_column as _fn_probe_reason_column,
+    verify_probe_reason_column as _post_probe_reason_column,
+)
+register_migration(
+    version="202612140001",
+    name="issue6758-probe-reason-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_probe_reason_column,
+    post_check=_post_probe_reason_column,
+)
+
 # ===== Issue #6864：runtime_health_scores 零交付列补齐（202612150001）=====
 # zero_delivery_tasks 原先只登记在冻结老轨 ALTERS_SKILL_ENGINE_COLUMNS（Issue #6405），
 # 存量库永不执行 → 读侧每次 1054 + 现算风暴（40 分钟 69 次）。撤出老轨、改注册式迁移

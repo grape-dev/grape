@@ -1769,6 +1769,10 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     _platency = (_pdata.get("latency") or 0) if isinstance(_pdata, dict) else 0
                     _plast = (_pdata.get("last_probe") or now) if isinstance(_pdata, dict) else now
                     _perror = (_pdata.get("error") or "") if isinstance(_pdata, dict) else ""
+                    # probe_deep 的失败分类（Issue #6758）：与 probe_error 分开落库，
+                    # 运维据此区分鉴权过期/网络/模型响应慢，不必读被截断的错误串。
+                    _preason = ((str(_pdata.get("reason") or "")
+                                if isinstance(_pdata, dict) else ""))[:32]
                     _prid_row = c.execute(
                         "SELECT id FROM agent_runtimes WHERE name=? AND credential_id=?",
                         (_pname, credential_id)).fetchone()
@@ -1781,9 +1785,11 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     if _plast and _plast == _existing_last:
                         # 相同观测重放：只刷新 probe_* 字段（值相同，幂等），不触碰 probe_fail_count / healthy
                         c.execute(
-                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, probe_error=? "
+                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
+                            "probe_error=?, probe_reason=? "
                             "WHERE name=? AND credential_id=?",
-                            (_pstatus, _platency, _plast, _perror, _pname, credential_id)
+                            (_pstatus, _platency, _plast, _perror, _preason,
+                             _pname, credential_id)
                         )
                         continue
                     # Issue #3928：新观测落后端能力态（缺 CLI 立即 healthy=0 + 熔断；
@@ -1807,10 +1813,12 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     # skip/pending/refused 不动 healthy，保留 --version 的结果
                     if _pstatus == "ok":
                         c.execute(
-                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, probe_error=?, "
+                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
+                            "probe_error=?, probe_reason=?, "
                             "probe_fail_count=0, probe_spawn_fail_count=0, healthy=1 "
                             "WHERE name=? AND credential_id=?",
-                            (_pstatus, _platency, _plast, _perror, _pname, credential_id)
+                            (_pstatus, _platency, _plast, _perror, _preason,
+                             _pname, credential_id)
                         )
                         # Issue #2133：连续 ok 计数 + 达 M 次且此前有告警/降级/解绑事实 → 自动加回场景 + 对账
                         if _prid:
@@ -1821,11 +1829,13 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                 log.warning(f"runtime probe ok recovery hook failed (runtime={_prid}): {_rce}")
                     elif _pstatus in ("fail", "model_unreachable"):
                         c.execute(
-                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, probe_error=?, "
+                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
+                            "probe_error=?, probe_reason=?, "
                             "probe_fail_count=probe_fail_count+1, probe_spawn_fail_count=0, "
                             "healthy=CASE WHEN probe_fail_count+1>=2 THEN 0 ELSE healthy END "
                             "WHERE name=? AND credential_id=?",
-                            (_pstatus, _platency, _plast, _perror, _pname, credential_id)
+                            (_pstatus, _platency, _plast, _perror, _preason,
+                             _pname, credential_id)
                         )
                         if _pstatus == "model_unreachable":
                             log.warning(f"runtime probe model_unreachable: engine={_pname} "
@@ -1845,12 +1855,13 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                         # probe_error 附修复指引；下次 ok 探活清零计数并恢复 healthy=1。
                         # fail/model_unreachable 说明进程已成功 spawn，连败链断开 → 同步清零。
                         c.execute(
-                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, probe_error=?, "
+                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
+                            "probe_error=?, probe_reason=?, "
                             "probe_spawn_fail_count=probe_spawn_fail_count+1, "
                             "healthy=CASE WHEN probe_spawn_fail_count+1>=? THEN 0 ELSE healthy END "
                             "WHERE name=? AND credential_id=?",
-                            (_pstatus, _platency, _plast, _perror, _PROBE_SPAWN_FAIL_TRIP,
-                             _pname, credential_id)
+                            (_pstatus, _platency, _plast, _perror, _preason,
+                             _PROBE_SPAWN_FAIL_TRIP, _pname, credential_id)
                         )
                         _sf = c.execute(
                             "SELECT probe_spawn_fail_count FROM agent_runtimes WHERE name=? AND credential_id=?",
@@ -1878,9 +1889,11 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                 log.warning(f"runtime spawn_failed window hook failed (runtime={_prid}): {_rce}")
                     else:
                         c.execute(
-                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, probe_error=? "
+                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
+                            "probe_error=?, probe_reason=? "
                             "WHERE name=? AND credential_id=?",
-                            (_pstatus, _platency, _plast, _perror, _pname, credential_id)
+                            (_pstatus, _platency, _plast, _perror, _preason,
+                             _pname, credential_id)
                         )
                         if _prid:
                             try:

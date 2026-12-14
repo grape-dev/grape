@@ -7073,12 +7073,15 @@ def dashboard_runtime_rows(org_id=None) -> list[tuple]:
     末列 `installed`（Issue #4228）：本机直连引擎的可用性判据以
     ``installed && healthy`` 表达（见 ``engine_health_ok``），面板汇总与明细
     同源派生需要该列；远端行该列无意义，取值不参与远端判定。
+
+    其后的 `probe_reason`（Issue #6758）：最近一次探活失败分类，由心跳落库；
+    本机直连引擎的探活结果走内存，该列对其无意义。
     """
     sql = ("SELECT ar.id, ar.name, ar.credential_id, ar.status, ar.last_seen_at, ar.provider, "
            "ar.healthy, ar.busy_slots, ar.max_concurrent, ar.version, rc.name AS rc_name, "
            "rc.device_name, rc.status AS cred_status, rc.id AS cred_pk, ar.host_name, "
            "ar.probe_status, ar.probe_latency, ar.probe_last, ar.probe_error, ar.org_id, "
-           "ar.installed "
+           "ar.installed, ar.probe_reason "
            "FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON ar.credential_id = rc.id")
     params: list = []
     if org_id:
