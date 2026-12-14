@@ -472,9 +472,9 @@ def _no_scene_result(node: dict, repo_key: str, cache: dict | None) -> dict:
 
 
 def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
-              *, scene_id: str = "", on_error: str = "",
-              on_transient: str = "", operator_id: str | int = "",
-              cache: dict | None = None) -> dict:
+             *, scene_id: str = "", on_error: str = "",
+             on_transient: str = "", operator_id: str | int = "",
+             cache: dict | None = None) -> dict:
     """Judge whether a scene node may reference its skill under scene scope.
 
     Returns ``{ok, skill, skill_id, actual_scope, skill_scope, owner,
