@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -69,31 +69,61 @@
   .key-grant:last-child{border-bottom:0}
   .key-grant .scope{min-width:180px;color:var(--muted);font-size:12px}
   .key-grant .caps{display:flex;flex-wrap:wrap;gap:4px}
+  .icon-btn{width:32px;height:32px;padding:0;border:0;background:none;font-size:18px;color:var(--text);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;border-radius:6px}
+  .icon-btn:hover{background:#f3f4f6}
+  .page-title{font-size:15px;font-weight:600}
+  .back-link{font-size:12px;color:var(--muted);text-decoration:none;margin-right:4px}
+  .back-link:hover{color:var(--blue)}
+  .lang-toggle{display:flex;align-items:center;gap:2px;padding:3px;border-radius:8px;border:1px solid var(--line);background:#fff}
+  .lang-btn{padding:3px 11px;border-radius:999px;font-size:12px;border:none;background:none;color:var(--muted);cursor:pointer;min-height:0}
+  .lang-btn.ac{background:var(--blue);color:#fff}
+  .org-pill{font-size:14px;margin-left:2px}
+  .org-select{min-width:180px;border-radius:10px;padding:5px 12px;font-weight:500}
+  .user-pill{display:flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid var(--line);border-radius:10px;font-size:13px;font-weight:500;white-space:nowrap}
+  .user-avatar{width:20px;height:20px;border-radius:50%;background:var(--blue);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:10px;font-weight:600}
+  .caret{font-size:10px;color:var(--muted)}
+  .ac{max-width:1900px;margin:16px auto;padding:0 40px}
+  .cd{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin-bottom:16px}
+  .cd-h{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+  .cd-h h2{font-size:16px;margin:0;font-weight:600}
+  .back-btn{border:1px solid #bfdbfe;color:var(--blue);background:#fff;border-radius:999px;padding:5px 14px;font-size:12px;text-decoration:none}
+  .back-btn:hover{background:var(--blue-bg)}
+  .stabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:0 0 16px}
+  .stabs a{padding:8px 14px;font-size:13px;color:var(--muted);cursor:pointer;border-radius:8px 8px 0 0;margin-bottom:-1px;border-bottom:2px solid transparent}
+  .stabs a.ac{color:var(--blue);background:var(--blue-bg);border-bottom-color:var(--blue);font-weight:600}
+  body{background:#f5f5f7}
+  .topbar{height:52px}
+  section > h1{font-size:17px}
 </style>
 </head>
 <body>
 
 <div class="topbar">
   <button class="icon-btn" type="button" title="菜单" aria-label="菜单">☰</button>
-  <div class="brand">Grape</div>
-  <div class="divider"></div>
   <div class="page-title">权限设置</div>
   <div class="grow"></div>
-  <a class="back-link" href="/">← 返回工作台</a>
-  <label class="muted" for="orgSel">组织</label>
-  <select id="orgSel"></select>
-  <button class="primary" id="reloadBtn">加载</button>
+  <a class="back-link" href="/">← 返回仓库大厅</a>
+  <div class="lang-toggle" id="langToggle">
+    <button class="lang-btn ac" type="button" data-lang="zh">中</button>
+    <button class="lang-btn" type="button" data-lang="en">EN</button>
+  </div>
+  <label class="org-pill" for="orgSel">🏢</label>
+  <select id="orgSel" class="org-select"></select>
+  <div class="user-pill" title="当前用户">
+    <span id="tbUserAvatar" class="user-avatar">U</span>
+    <span id="tbUserName">用户</span>
+    <span class="caret">▾</span>
+  </div>
 </div>
 
-<div class="layout">
-  <aside>
-    <div class="grp">权限</div>
-    <div class="nav-item on" data-tab="members">成员与角色</div>
-    <div class="nav-item" data-tab="roles">角色与权限</div>
-    <div class="nav-item" data-tab="apikey">API Key</div>
-  </aside>
-
-  <main>
+<main class="ac">
+  <div class="cd">
+    <div class="cd-h"><h2>权限设置</h2><a class="back-btn" href="/">← 返回工作台</a></div>
+    <div class="stabs">
+      <a data-tab="org" class="ac">组织</a>
+      <a data-tab="personal">个人</a>
+    </div>
+    <div id="pane-org">
     <div id="needLogin" class="card hide">
       <h2>未登录</h2>
       <p class="muted">请先在 grape 登录后打开本页。</p>
@@ -101,8 +131,52 @@
 
     <div id="errBox" class="err hide"></div>
 
-    <section id="tab-members">
-      <h1>成员与角色</h1>
+    
+
+    
+
+    
+
+    <section id="tab-roles">
+      <h1>角色与权限</h1>
+      <div class="page-sub">系统角色只读；自定义角色只能从已有权限点中勾选。</div>
+
+      <div class="card">
+        <h2>新建 / 更新自定义角色</h2>
+        <div class="desc">角色编码在组织内唯一。保存后可在「成员管理」中授给成员。</div>
+        <div class="row">
+          <div><label class="fld">角色编码</label><input type="text" id="roleCode" placeholder="例如 frontend-reader"></div>
+          <div><label class="fld">权限点域</label>
+            <select id="roleDomain"><option value="org">组织</option><option value="repo">仓库</option></select>
+          </div>
+        </div>
+        <div class="cap-grid" id="capList"></div>
+        <div class="row" style="margin-top:14px">
+          <button class="primary" id="saveRoleBtn">保存角色</button>
+          <button id="clearRoleBtn">清空勾选</button>
+          <span class="muted" id="pickedCount"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>角色列表</h2>
+        <table>
+          <thead><tr><th>角色</th><th style="width:90px">类型</th><th style="width:80px">版本</th><th style="width:80px">引用</th><th style="width:130px">操作</th></tr></thead>
+          <tbody id="rolesBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card hide" id="roleDetailCard">
+        <h2>角色详情 <span class="muted" id="roleDetailName"></span></h2>
+        <div class="cap-grid" id="roleDetailCaps"></div>
+        <div class="row" style="margin-top:12px">
+          <button class="primary" id="copyRoleBtn">复制为新角色</button>
+          <button id="closeRoleDetailBtn">关闭</button>
+        </div>
+      </div>
+    </section>
+<section id="tab-members">
+      <h1>成员管理</h1>
       <div class="page-sub" id="orgDesc">—</div>
 
       <div class="card">
@@ -149,47 +223,9 @@
         <div id="verifyResult" class="result hide"></div>
       </div>
     </section>
-
-    <section id="tab-roles" class="hide">
-      <h1>角色与权限</h1>
-      <div class="page-sub">系统角色只读；自定义角色只能从已有权限点中勾选。</div>
-
-      <div class="card">
-        <h2>新建 / 更新自定义角色</h2>
-        <div class="desc">角色编码在组织内唯一。保存后可在「成员与角色」中授给成员。</div>
-        <div class="row">
-          <div><label class="fld">角色编码</label><input type="text" id="roleCode" placeholder="例如 frontend-reader"></div>
-          <div><label class="fld">权限点域</label>
-            <select id="roleDomain"><option value="org">组织</option><option value="repo">仓库</option></select>
-          </div>
-        </div>
-        <div class="cap-grid" id="capList"></div>
-        <div class="row" style="margin-top:14px">
-          <button class="primary" id="saveRoleBtn">保存角色</button>
-          <button id="clearRoleBtn">清空勾选</button>
-          <span class="muted" id="pickedCount"></span>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>角色列表</h2>
-        <table>
-          <thead><tr><th>角色</th><th style="width:90px">类型</th><th style="width:80px">版本</th><th style="width:80px">引用</th><th style="width:130px">操作</th></tr></thead>
-          <tbody id="rolesBody"></tbody>
-        </table>
-      </div>
-
-      <div class="card hide" id="roleDetailCard">
-        <h2>角色详情 <span class="muted" id="roleDetailName"></span></h2>
-        <div class="cap-grid" id="roleDetailCaps"></div>
-        <div class="row" style="margin-top:12px">
-          <button class="primary" id="copyRoleBtn">复制为新角色</button>
-          <button id="closeRoleDetailBtn">关闭</button>
-        </div>
-      </div>
-    </section>
-
-    <section id="tab-apikey" class="hide">
+    </div>
+    <div id="pane-personal" class="hide">
+<section id="tab-apikey">
       <h1>API Key</h1>
       <div class="page-sub">API Key 在 auth 中是 service 主体（<code>key:&lt;token_id&gt;</code>），不吃默认档，必须显式授权。</div>
 
@@ -236,10 +272,10 @@
         <div id="keyResult" class="result hide"></div>
       </div>
     </section>
-
-    <datalist id="repoList"></datalist>
+    </div>
+  </div>
+<datalist id="repoList"></datalist>
   </main>
-</div>
 
 <script>
 (function () {
@@ -591,8 +627,6 @@
     var current = orgs.filter(function (o) { return o.id === orgId; })[0] || {};
     isPersonal = !!current.is_personal;
     $('grantCard').classList.toggle('hide', isPersonal);
-    var roleNav = document.querySelector('.nav-item[data-tab="roles"]');
-    if (roleNav) roleNav.classList.toggle('hide', isPersonal);
     $('orgDesc').textContent = (current.name || current.slug || orgId) + (isPersonal ? ' · 个人空间（默认全部权限）' : ' · 组织设置 / 权限');
     $('membersBody').innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
 
@@ -635,7 +669,7 @@
     loadOrg();
   }).catch(showErr);
 
-  $('reloadBtn').onclick = loadOrg;
+  $('orgSel').addEventListener('change', loadOrg);
   $('copyRoleBtn').onclick = copyRole;
   $('closeRoleDetailBtn').onclick = function () { $('roleDetailCard').classList.add('hide'); };
   $('roleDomain').onchange = renderCaps;
@@ -714,13 +748,34 @@
       }).catch(showErr);
   };
 
-  Array.prototype.forEach.call(document.querySelectorAll('.nav-item'), function (item) {
-    item.onclick = function () {
-      Array.prototype.forEach.call(document.querySelectorAll('.nav-item'), function (x) { x.classList.remove('on'); });
-      item.classList.add('on');
-      ['members', 'roles', 'apikey'].forEach(function (t) {
-        $('tab-' + t).classList.toggle('hide', t !== item.dataset.tab);
-      });
+  function showTab(name, updateUrl) {
+    var tab = name === 'personal' ? 'personal' : 'org';
+    Array.prototype.forEach.call(document.querySelectorAll('.stabs a'), function (a) {
+      a.classList.toggle('ac', a.dataset.tab === tab);
+    });
+    $('pane-org').classList.toggle('hide', tab !== 'org');
+    $('pane-personal').classList.toggle('hide', tab !== 'personal');
+    if (updateUrl) {
+      var url = new URL(location.href);
+      url.searchParams.set('tab', tab);
+      history.replaceState(null, '', url.toString());
+    }
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('.stabs a'), function (a) {
+    a.onclick = function () { showTab(a.dataset.tab, true); };
+  });
+  showTab(new URLSearchParams(location.search).get('tab'), false);
+
+  api('/api/auth/profile').then(function (p) {
+    var name = p.nickname || p.username || '用户';
+    $('tbUserName').textContent = name;
+    $('tbUserAvatar').textContent = String(name).slice(0, 1).toUpperCase();
+  }).catch(function () {});
+
+  Array.prototype.forEach.call(document.querySelectorAll('.lang-btn'), function (b) {
+    b.onclick = function () {
+      Array.prototype.forEach.call(document.querySelectorAll('.lang-btn'), function (x) { x.classList.remove('ac'); });
+      b.classList.add('ac');
     };
   });
 })();
