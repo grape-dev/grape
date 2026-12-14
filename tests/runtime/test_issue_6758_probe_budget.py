@@ -76,6 +76,7 @@ class TestCliRunBudgetReported:
         deadline = time.monotonic() + 5.0
         r = pd.probe_deep("codex", cli_path="codex", deadline=deadline)
         assert r["budget"] <= 5.0
+        assert r["configured_budget"] == 180.0
         assert seen["timeout"] == r["budget"]
 
 
@@ -157,3 +158,38 @@ class TestFailureClassification:
     def test_unknown_exit_stays_cli_error(self, monkeypatch):
         r = self._fail_with(monkeypatch, stderr="weird internal failure")
         assert r["reason"] == pd._PROBE_FAIL_CLI
+
+    def test_auth_codes_use_returncode(self, monkeypatch):
+        """退出码 401/403 是鉴权确证，与文本无关。"""
+        class _Res:
+            returncode = 401
+            stdout = ""
+            stderr = "unexpected response body"
+
+        monkeypatch.setattr(pd.subprocess, "run", lambda cmd, **kw: _Res())
+        assert pd.probe_deep("codex", cli_path="codex")["reason"] == pd._PROBE_FAIL_AUTH
+
+    def test_numeric_code_in_text_needs_boundary(self, monkeypatch):
+        """文本里的裸数字不算鉴权证据：exit=4013 只是这个数出现过。"""
+        r = self._fail_with(monkeypatch, stderr="probe exited with exit=4013")
+        assert r["reason"] == pd._PROBE_FAIL_CLI
+
+    def test_cli_reported_timeout_is_model_timeout(self, monkeypatch):
+        """CLI 自报超时是模型响应慢，指向网络/鉴权会把排查引向死路。"""
+        r = self._fail_with(monkeypatch, stderr="request timed out after 900s")
+        assert r["reason"] == pd._PROBE_FAIL_MODEL_TIMEOUT
+
+    def test_connection_timeout_stays_network(self, monkeypatch):
+        r = self._fail_with(monkeypatch, stderr="connection timed out to api host")
+        assert r["reason"] == pd._PROBE_FAIL_NETWORK
+
+    def test_oserror_errno_is_startup(self, monkeypatch):
+        """OSError 的 errno 是启动失败的结构化判据，不靠文本。"""
+        import errno as _errno
+
+        def _raise(cmd, **kw):
+            raise OSError(_errno.EACCES, "Permission denied")
+
+        monkeypatch.setattr(pd.subprocess, "run", _raise)
+        r = pd.probe_deep("codex", cli_path="codex")
+        assert r["reason"] == pd._PROBE_FAIL_STARTUP

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 
@@ -116,10 +117,15 @@ class EngineDescriptorRegistry:
         if probe.get("light_args") is not None:
             if not (isinstance(probe["light_args"], list) and probe["light_args"]):
                 _err("probe.light_args 须为非空列表")
+        # probe.timeout 只被 cli_run 分支消费（probe_dispatch.probe_timeout_budget）；
+        # acp_handshake 引擎的超时由 ACP deadline 链路承担，在此声明不生效。
         if probe.get("timeout") is not None:
             _t = probe["timeout"]
-            if isinstance(_t, bool) or not isinstance(_t, (int, float)) or _t <= 0:
-                _err("probe.timeout 须为正数（秒）")
+            # JSON 的 1e999 解析为 inf，只查 int/float 与 >0 会让它过校验、再被
+            # 消费侧 isfinite 静默回退缺省——声明值被忽略而无人得知。
+            if (isinstance(_t, bool) or not isinstance(_t, (int, float))
+                    or not math.isfinite(_t) or _t <= 0):
+                _err("probe.timeout 须为正的有限数（秒）")
         if not isinstance(d.get("capabilities", {}).get("sandbox_installable"), bool):
             _err("capabilities.sandbox_installable 必备布尔")
         if "session_resume" in d.get("capabilities", {}) \
