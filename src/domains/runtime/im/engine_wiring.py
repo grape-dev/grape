@@ -224,8 +224,8 @@ def run_startup_migration(db_path: str) -> dict:
         except Exception as e:
             mig_011["error"] = str(e)
             log.warning("[startup-migration] 011 channel health columns failed: %s", e)
-        # （已移除）conn.execute(_MESSAGE_TABLE) —— 见文件头说明：渠道入站消息表归 mgmt，
-        # 本进程不再建表；此处 commit 保留，用于上列 004/005/011 迁移的落库。
+        # 渠道入站消息表归 mgmt（table_ownership），本进程不建表；此处 commit
+        # 使 004/005/011 各迁移的补列落库生效。
         conn.commit()
         return {"user": 0, "repo": 0, "installations": [],
                 "backfill": "moved-to-002_drop_legacy_im",
