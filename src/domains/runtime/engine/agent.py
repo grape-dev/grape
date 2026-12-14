@@ -1783,6 +1783,12 @@ def _collect_worker_metrics() -> dict:
             metrics.update(worker_metrics_snapshot())
         except Exception:
             pass
+        # Issue #6708：探活失败归因计数随心跳上报（本地 claimer 在 worker 进程内探活）。
+        try:
+            from src.domains.runtime.engine.backend_health import probe_failure_metrics_snapshot
+            metrics.update(probe_failure_metrics_snapshot())
+        except Exception:
+            pass
         try:
             metrics.update(disk_capacity_snapshot())
         except Exception:
@@ -1902,6 +1908,12 @@ def _collect_worker_metrics() -> dict:
     try:
         from src.domains.runtime.engine.state_db_maintenance import worker_metrics_snapshot
         metrics.update(worker_metrics_snapshot())
+    except Exception:
+        pass
+    # Issue #6708：探活失败归因计数随心跳上报（本地 claimer 在 worker 进程内探活）。
+    try:
+        from src.domains.runtime.engine.backend_health import probe_failure_metrics_snapshot
+        metrics.update(probe_failure_metrics_snapshot())
     except Exception:
         pass
     # /proc 读取失败兜底：心跳正常但 memory/disk 恒为 0.0 的 Linux worker（内存占用不可能
