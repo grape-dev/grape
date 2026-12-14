@@ -42765,8 +42765,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "04db6c1c6b",
-  "x-generated-at": "2026-12-14T14:13:38.612227+00:00",
-  "change_reason": "dev-zj sync: #6783 sandbox provider, #6759 worker instance lease (migration renumbered to 202612160002 after cross-line collision with dev #6670), #5452 sandbox asset decoupling, #4809 orphan sweep; regenerate artifacts to one generation",
-  "updated_at": "2026-12-14T14:13:38.617315+00:00"
+  "x-source-commit": "66e013b3f3",
+  "x-generated-at": "2026-12-14T16:17:31.724332+00:00",
+  "change_reason": "re-stamp footer generation on the dev-zj sync line: two baselines were left on an unresolvable sha (04db6c1c) by the rebase, align all three artifacts to generation source 66e013b3 (no endpoint changes, footer-only)",
+  "updated_at": "2026-12-14T16:17:31.727987+00:00"
 }
