@@ -895,6 +895,10 @@ def _append_stall_diagnostic(task_id: str, snapshot: Dict[str, Any], stall: Dict
         "error_code": "STALL_DETECTED",
         "episode": episode_key,
         "task_id": task_id,
+        # Issue #6745：挂起证据带阶段三元组，终态补偿不必再从文案推断。
+        "phase": "stalled",
+        "stalled": True,
+        "retryable": True,
         "effective_silent_sec": stall.get("effective_silent_sec"),
         "threshold_sec": stall.get("threshold_sec"),
         "last_effective_at": (snapshot.get("effective_progress") or {}).get("last_at"),

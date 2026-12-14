@@ -86,8 +86,10 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         # oracle: platform A14 (MR !2638) - duplicate_key keeps HTTP 200.
         assert dup.status_code == 200, dup.text
         data = dup.json()
-        assert data["skipped"] == "duplicate_key", data
-        assert data["reason"] == f"duplicate_key:{first_seq}"
+        # Issue #6531：窗口内重复派发按幂等成功返回（已派发、勿重试）。
+        assert data["dedup_kind"] == "duplicate_key", data
+        assert data["already_dispatched"] is True, data
+        assert data["handoff_result"] == "ok", data
         assert data["existing_seq"] == first_seq
         assert len(self._events_for("coding")) == 1, "时间窗内重复派发不应创建新事件"
         assert any(r[0] == f"duplicate_key:{first_seq}" for r in self._skips_for())
@@ -170,10 +172,11 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
             "/api/a2a", json=self._body(agent="coding", context="不同上下文的再次派发"))
         assert second.status_code == 200, second.text
         data = second.json()
-        assert data["skipped"] == "active_dispatch", data
-        assert data["reason"] == f"active_dispatch:{first_seq}"
+        # Issue #6531：活跃期同上下文按幂等成功返回，回带原事件 seq。
+        assert data["dedup_kind"] == "active_dispatch", data
+        assert data["already_dispatched"] is True, data
         assert data["existing_seq"] == first_seq
-        assert data["seq"] == 0
+        assert data["seq"] == first_seq
         assert len(self._events_for("coding")) == 1, "活跃期不同 context 不应创建第二个事件"
         assert any(r[0] == f"active_dispatch:{first_seq}" for r in self._skips_for())
 
@@ -271,7 +274,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         self._complete(first_seq)
 
         dup = client.post("/api/a2a", json=self._body(agent="coding")).json()
-        assert dup["skipped"] == "duplicate_key", dup
+        assert dup["dedup_kind"] == "duplicate_key", dup
 
         forced = client.post("/api/a2a", json=self._body(agent="coding", force=True))
         assert forced.status_code == 200, forced.text
@@ -287,7 +290,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         self._complete(first_seq)
 
         dup = client.post("/api/a2a", json=self._body(agent="coding")).json()
-        assert dup["skipped"] == "duplicate_key", dup
+        assert dup["dedup_kind"] == "duplicate_key", dup
 
         body = self._body(agent="coding")
         body.pop("force", None)
@@ -312,9 +315,9 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         resp = client.post("/api/a2a", json=second)
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        assert data["skipped"] == "duplicate_key", data
-        assert data["reason"] == f"duplicate_key:{first_seq}"
-        assert data["seq"] == 0
+        assert data["dedup_kind"] == "duplicate_key", data
+        assert data["already_dispatched"] is True, data
+        assert data["seq"] == first_seq
         assert len(self._events_for("coding")) == 1
 
     def test_guard_message_documents_force_position(self):
@@ -337,7 +340,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         first_seq = client.post("/api/a2a", json=self._body(agent="coding")).json()["seq"]
         self._complete(first_seq)
         data = client.post("/api/a2a", json=self._body(agent="coding")).json()
-        assert data["skipped"] == "duplicate_key", data
+        assert data["dedup_kind"] == "duplicate_key", data
         msg = data["message"]
         assert "force=true to dispatch immediately" in msg
         assert "payload.force=true" in msg

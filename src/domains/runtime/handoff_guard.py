@@ -670,6 +670,13 @@ def resume_missing_handoff(task: dict, report: dict, *, source: str = "complete"
             if not _session_free(svc, task_id, db):
                 _mark_resume_skipped(task_id, "session_busy")
                 return {"started": False, "reason": "session_busy"}
+            # Issue #6720：判定与回队之间存在竞态——交棒事件可能在 check 之后才落库，
+            # 此时回队会把已 handoff 成功的任务打回重跑。锁内再核一次，已 ok 直接短路。
+            _recheck = check_task_handoff(task)
+            if str(_recheck.get("status") or "") == STATUS_OK:
+                log.info(f"[handoff-guard] resume skipped task={task_id}: handoff ok "
+                         f"(reason={_recheck.get('reason') or 'ok'})")
+                return {"started": False, "reason": "handoff_ok"}
             requeued = svc.requeue_task(
                 task_id, force=True, expect_started_at=started_at or None,
                 resume_prompt=guidance, resume_session_id=pointer or None)

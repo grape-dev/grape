@@ -1276,6 +1276,9 @@ if (_delivery_ctx or _pr_num) else "",
                 # Issue #5281：turn/stream 级 error 帧（一手证据）单列保存，收口按它
                 # 写 failure_info.message，优先于任务自述的进度叙述。
                 _exec_done_error_frames = d.get("error_frames") or []
+                # 合成诊断（退出码标注 / OOM / 尾部采集等）以 synthetic 标记保留，
+                # 仅作失败原因兜底，不作为一手错误证据。
+                _exec_done_diagnostics = d.get("diagnostics") or []
                 # Issue #6696：信号终止归因作为结构化帧随收口落库，failure_info/重派共用。
                 _exec_term_attr = d.get("termination_attribution")
                 if isinstance(_exec_term_attr, dict) and _exec_term_attr:
@@ -1287,6 +1290,9 @@ if (_delivery_ctx or _pr_num) else "",
                     _attr_entry = attribution_entry(_exec_term_attr)
                     if _attr_entry:
                         _exec_done_error_frames = [_attr_entry] + list(_exec_done_error_frames)
+                if _exec_done_diagnostics:
+                    _exec_done_error_frames = (list(_exec_done_error_frames)
+                                               + list(_exec_done_diagnostics))
                 _exec_done_stderr = d.get("stderr") or ""
                 log.info(f"Agent done: [Agent:{agent_type}|repo:{repo_name}] exit={exit_code}, text_len={len(final_text)}, new_oc_session={new_oc_session_id[:20] if new_oc_session_id else 'none'}")
                 # 智能推荐完成处理：解析 scene_id → 持久化 → 重派 VOD
@@ -1433,6 +1439,7 @@ if (_delivery_ctx or _pr_num) else "",
     # 但 has_output=True 说明 Agent 已完成业务产出（PR/测试/评论/结构化 conclusion），
     # 信号终止常发生在引擎完成输出后的进程清理阶段，不应判为失败。
     _fake_completion = False
+    _completion_verdict = None
     if exit_code == 0 or (has_output and exit_code < 0):
         new_status = "completed"
         if exit_code < 0:
@@ -1476,7 +1483,41 @@ if (_delivery_ctx or _pr_num) else "",
                 # 载荷累计失败达阈值即进 dead-letter，调度侧下一 tick 直接拒派。
                 _record_autopilot_payload_rejection(seq, repo_key, prompt)
     else:
-        new_status = "failed"
+        # 正向非零退出先按完成证据判定，命中则与退出码平权收敛 completed。
+        # 负数退出是信号终止，归 termination_redispatch 专链，不在此覆盖。
+        if exit_code > 0:
+            from src.api.event_store import parse_agent_output_json as _parse_ce
+            from src.domains.runtime.engine.completion_evidence import (
+                evaluate_completion_evidence, COMPLETE, PENDING_VERIFY)
+            from src.domains.runtime.engine.service import (
+                _has_termination_attribution, get_task as _gt_ce)
+            from src.domains.runtime.handoff_guard import (
+                check_task_handoff, STATUS_OK as _HG_OK)
+            if not _has_termination_attribution(_exec_done_error_frames):
+                try:
+                    _ce_handoff = ""
+                    if task_id:
+                        _h = check_task_handoff(_gt_ce(task_id) or {}) or {}
+                        if str(_h.get("status") or "") == _HG_OK:
+                            _ce_handoff = _HG_OK
+                    _completion_verdict = evaluate_completion_evidence(
+                        structured_output=_parse_ce(result_text or "") or {},
+                        result_text=result_text or "",
+                        error_frames=_exec_done_error_frames,
+                        handoff_status=_ce_handoff, agent_type=agent_type)
+                except Exception as _ce_err:  # noqa: BLE001 - 判定失败退回退出码口径
+                    log.warning(f"Exec agent: seq={seq} completion evidence check "
+                                f"failed: {_ce_err}")
+                    _completion_verdict = None
+        if _completion_verdict and _completion_verdict.get("state") in (
+                COMPLETE, PENDING_VERIFY):
+            new_status = "completed"
+            exit_code = 0
+            log.info(f"Exec agent: seq={seq} exit_code overridden by completion "
+                     f"evidence state={_completion_verdict['state']} "
+                     f"evidence={_completion_verdict.get('evidence')}")
+        else:
+            new_status = "failed"
     # R20.8a.1: direct 模式 401 标记——不经过 fail_task，需在此补充标记
     # 基于 done 事件的 errors/stderr 字段判断，不扫 final_text
     if exit_code != 0 and repo_key:
@@ -1720,6 +1761,26 @@ if (_delivery_ctx or _pr_num) else "",
         new_status, _exec_done_errors, result_text, exit_code,
         fake_completion=_fake_completion, error_frames=_exec_done_error_frames,
         error_class=_retry_info.get("error_class", ""))
+    # 完成证据覆盖：completed 终态落完成证据标记（failure_info + errors），
+    # status 沿用 completed，不阻断下游。
+    if (_completion_verdict and new_status == "completed"
+            and int(exit_code or 0) == 0):
+        from src.domains.runtime.engine.completion_evidence import (
+            completion_error_entry, completion_failure_info)
+        _failure_info_arg = completion_failure_info(_completion_verdict)
+        _ce_entry = completion_error_entry(_completion_verdict)
+        if _ce_entry:
+            try:
+                from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
+                from src.domains.runtime.engine.service import _task_errors_json
+                _ce_items = [e for e in parse_task_errors(
+                    _task_errors_json(task_id) if task_id else None)
+                    if e not in (None, "", [])]
+                if _ce_entry not in _ce_items:
+                    _ce_items.append(_ce_entry)
+                _fail_errors_json = json.dumps(_ce_items, ensure_ascii=False)
+            except Exception as _ce_err:  # noqa: BLE001 - 标记落库失败不阻断收尾
+                log.warning(f"Exec agent: seq={seq} completion mark record failed: {_ce_err}")
     if _asb_reason:
         from src.kernel.account_security import block_failure_info
         _failure_info_arg = block_failure_info(_asb_reason, exit_code)

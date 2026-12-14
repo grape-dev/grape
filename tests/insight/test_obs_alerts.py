@@ -146,8 +146,8 @@ def test_seed_rules_idempotent_and_levels():
                           "completed_no_handoff",
                           # dev #6102 合并带入：沙箱建箱排队时长（用户面）
                           "sandbox_setup_queued_long"}
-    assert len(al.list_rules()) == 25, \
-        "种子规则应为 25 条（#6274 新增 serial_pr_blocked）"
+    assert len(al.list_rules()) == 27, \
+        "种子规则应为 27 条（#6274 serial_pr_blocked + #6742 写歧义两条）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",

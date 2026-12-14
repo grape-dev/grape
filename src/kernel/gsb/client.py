@@ -385,12 +385,19 @@ class GsbClient:
 
     # ---------- 请求 ----------
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+    def _request(self, method: str, path: str, *, idempotent: bool | None = None,
+                 **kwargs: Any) -> Any:
         """按候选地址依次尝试；仅传输层错误切换，HTTP 错误原样抛出。
 
         per-request 超时（Issue #2479）：路由配置表 timeout_ms 经
         ``with_timeout()`` 线程本地覆盖逐请求下发，未覆盖时用客户端默认 10s；
         共享 httpx.Client.timeout 从不被改写（无粘滞）。
+
+        Issue #6742：幂等语义决定读超时后能否安全重放。
+        - ``idempotent=True``：调用方声明本次请求无副作用（如用 POST 承载读 RPC，
+          查询参数走 body）——读超时/协议错误可逐个候选重放；
+        - 其余非幂等写读超时 = 结果不可判定：落写歧义计数、在异常上挂回读对账线索
+          后原样抛出（不再静默）。
         """
         if not self._http:
             raise RuntimeError("httpx not available")
@@ -400,11 +407,15 @@ class GsbClient:
             kwargs.setdefault("timeout", req_timeout)
         candidates = self._candidates()
         last_exc: Exception | None = None
-        for idx, base in enumerate(candidates):
+        # 幂等读：按全部候选重放；非幂等写读超时不可重放（可能已落库）
+        safe_to_replay = method in _IDEMPOTENT_METHODS or idempotent is True
+        attempt_limit = len(candidates)
+        for idx, base in enumerate(candidates[:attempt_limit]):
             started = time.time()
             self._enter_inflight(base)
             try:
-                resp = self._http.request(method, f"{base}{path}", headers=self._headers(), **kwargs)
+                headers = self._headers()
+                resp = self._http.request(method, f"{base}{path}", headers=headers, **kwargs)
                 _annotate_gsb_span(**{
                     "gsb.instance": _instance_of(base),
                     "gsb.status": getattr(resp, "status_code", "unknown"),
@@ -440,16 +451,31 @@ class GsbClient:
                     instance=_instance_of(base),
                 )
                 if _TRANSPORT_ERRORS and isinstance(exc, _TRANSPORT_ERRORS):
-                    # 非幂等请求只在“连接期失败”时切换候选：
-                    # 读超时/协议错误意味着请求可能已被服务端执行（update_issue_state、
-                    # log_obs 等都是写），换地址重放会重复写。
-                    if method not in _IDEMPOTENT_METHODS and not isinstance(
-                        exc, _CONNECT_ERRORS
-                    ):
+                    # 连接期失败 = 请求肯定没到服务端，任何方法都可安全切换候选。
+                    # 其余传输错误（读超时/协议错）意味着写请求可能已落库：
+                    #   - 幂等读 → 重放安全；
+                    #   - 非幂等写 → 结果不可判定，计写歧义后原样抛出。
+                    connect_phase = isinstance(exc, _CONNECT_ERRORS)
+                    if not connect_phase and not safe_to_replay:
+                        _gsb_metrics.observe_write_ambiguous(
+                            service=self.service_name, path=path,
+                            instance=_instance_of(base), err=type(exc).__name__,
+                            method=method)
                         log.warning(
-                            f"GSB no failover for {method} {path}: "
-                            f"url={base} err={type(exc).__name__} (request may have been applied)"
+                            f"GSB write ambiguous for {method} {path}: "
+                            f"url={base} err={type(exc).__name__} "
+                            f"(request may have been applied)"
                         )
+                        # 调用方据此回读目标行对账：异常对象上携带定位线索，不改异常类型。
+                        try:
+                            setattr(exc, "gsb_write_ambiguous", True)
+                            setattr(exc, "gsb_service", self.service_name)
+                            setattr(exc, "gsb_path", path)
+                            setattr(exc, "gsb_method", method)
+                            setattr(exc, "gsb_instance", _instance_of(base))
+                            setattr(exc, "gsb_write_ambiguous_at", time.time())
+                        except Exception:  # noqa: BLE001 - 附件失败不影响抛出语义
+                            pass
                         raise
                     self._mark_failure(base)
                     last_exc = exc
@@ -486,9 +512,15 @@ class GsbClient:
         """GET 请求。"""
         return self._request("GET", path, params=params).json()
 
-    def post(self, path: str, json_data: dict | None = None) -> Any:
-        """POST 请求。"""
-        return self._request("POST", path, json=json_data).json()
+    def post(self, path: str, json_data: dict | None = None, *,
+             idempotent: bool | None = None) -> Any:
+        """POST 请求。
+
+        Issue #6742：``idempotent=True`` 用于「POST 承载的只读 RPC」——读超时可安全
+        切换候选重放；不给时，读超时按非幂等写处理：计写歧义并抛出。
+        """
+        return self._request(
+            "POST", path, json=json_data, idempotent=idempotent).json()
 
     def stream_sse(self, path: str):
         """SSE 流式读取——使用首个可用候选地址。"""

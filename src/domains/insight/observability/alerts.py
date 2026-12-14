@@ -263,6 +263,24 @@ SEED_RULES: List[Dict[str, Any]] = [
         "description": "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清"
                        "（平台默认已自动补派下游；计数持续升高说明补派失败或无托管身份，需人工核查）",
     },
+    # Issue #6742：GSB 非幂等写读相位超时 → 写结果不可判定，窗口累积即告警。
+    # 与 remote_timeout 区分：后者只说明没读到响应，本指标说明请求可能已落库。
+    {
+        "name": "gsb_write_ambiguous_repeat", "kind": "metric", "level": "platform",
+        "metric": "gsb_write_ambiguous",
+        "comparator": "gt", "threshold": 10, "window_sec": 600, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeGsbWriteAmbiguous",
+        "description": "10 分钟窗口内 GSB 写歧义（非幂等写读超时）超过 10 次"
+                       "（写结果不可判定，需回读目标表对账/补偿）",
+    },
+    # Issue #6742：写歧义横跨 ≥2 实例 = 跨实例 brownout，与单实例劣化分开告警。
+    {
+        "name": "gsb_write_ambiguous_brownout", "kind": "metric", "level": "platform",
+        "metric": "gsb_write_ambiguous_instances",
+        "comparator": "gt", "threshold": 1, "window_sec": 600, "for_sec": 0,
+        "severity": "important", "seed_source": "GrapeGsbWriteAmbiguousBrownout",
+        "description": "写歧义发生在 ≥2 个 GSB 实例（跨实例 brownout，非单实例劣化）",
+    },
 ]
 
 _COMPARATORS = {
@@ -887,6 +905,17 @@ def _platform_metrics() -> Dict[str, float]:
             vals["agent_tasks_mb"] = round((pc or 0) * (ps or 0) / 1024 / 1024, 2)
     except Exception as e:
         log.warning(f"obs platform agent_tasks metrics failed: {e}")
+
+    # Issue #6742：GSB 写歧义（非幂等写读相位超时、结果不可判定）。
+    # GSB 客户端与告警同进程时可直接读数；跨进程部署下该值为 0（已知局限，见
+    # docs/issue-6742/plan.md），不虚构计数。
+    try:
+        from src.kernel.gsb import metrics as _gsb_metrics
+        snapshot = _gsb_metrics.write_ambiguous_snapshot()
+        vals["gsb_write_ambiguous"] = float(snapshot.get("total") or 0)
+        vals["gsb_write_ambiguous_instances"] = float(snapshot.get("instances") or 0)
+    except Exception as e:
+        log.debug(f"obs platform gsb write ambiguity metrics skipped: {e}")
 
     return vals
 

@@ -879,6 +879,28 @@ groups:
           summary: "Task completed without handoff (compensation failed or disabled)"
           description: "At least one task in the last hour completed without handing off and the automatic compensation did not succeed (result=failed), found no managed identity (no_identity), or was switched off (disabled, meta handoff:auto_compensate=0). Successful compensation/idempotent hits are not counted here; use the in-app completed_no_handoff rule for repo-level attribution. See Issue #5484."
 
+      # Issue #6742：非幂等写读相位超时 → 写结果不可判定（不是普通读超时）。
+      # remote_timeout 只说明没读到响应；本指标说明请求可能已落库，需回读目标表对账。
+      - alert: GrapeGsbWriteAmbiguous
+        expr: sum(increase(gsb_write_ambiguous_total[10m])) > 10
+        labels:
+          severity: warning
+        annotations:
+          summary: "GSB non-idempotent write result undeterminable"
+          description: "{{ $value }} non-idempotent GSB write(s) timed out in the read phase in the last 10 minutes; the request may already have been applied. Reconcile by reading the target row back. See Issue #6742."
+
+      # Issue #6742：写歧义跨 ≥2 实例 = 跨实例 brownout（区别于单实例劣化）。
+      - alert: GrapeGsbWriteAmbiguousBrownout
+        # 用 `gsb_instance` 而非 `instance`：默认 honor_labels:false 时应用侧 `instance`
+        # 会被重命名为 exported_instance，按 instance 分组就落到抓取目标而非 GSB 实例。
+        expr: count(count by (gsb_instance) (increase(gsb_write_ambiguous_total[10m])) > 0) > 1
+        for: 5m
+        labels:
+          severity: important
+        annotations:
+          summary: "GSB write ambiguity across multiple instances (brownout)"
+          description: "Ambiguous GSB writes hit at least two GSB instances in the last 10 minutes, indicating a cross-instance brownout rather than a single degraded instance. See Issue #6742."
+
 
   - name: grape-gateway
     rules:

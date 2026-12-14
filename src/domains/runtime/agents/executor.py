@@ -28,6 +28,26 @@ _SESSION_AUTH_FILE_GLOB = ".grape-sess-*.tok"
 _SESSION_AUTH_FILE_STALE_SECONDS = 6 * 60 * 60
 
 
+def _has_completion_self_report(text: str, agent_type: str = "") -> bool:
+    """自述是否构成完成证据（与服务收口共用 ``completion_evidence`` 判定器）。
+
+    命中时本仓合成的失败诊断不写入 error_frames，避免把已交付任务标记为失败。
+    解析失败按「无完成证据」处理，保留诊断。
+    """
+    try:
+        from src.domains.runtime.event_store import parse_agent_output_json
+        from src.domains.runtime.engine.completion_evidence import (
+            evaluate_completion_evidence, COMPLETE)
+        output = parse_agent_output_json(text or "")
+        if not output:
+            return False
+        return evaluate_completion_evidence(
+            structured_output=output, result_text=text or "",
+            agent_type=agent_type)["state"] == COMPLETE
+    except Exception:  # noqa: BLE001 - 解析失败不得阻断收尾
+        return False
+
+
 def _note_bwrap_fail_once(message: str) -> None:
     """issue #500：bwrap 包装失败告警只发一次（后续降 DEBUG），防逐命令刷屏。
 
@@ -2116,12 +2136,16 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         # Issue #6445：turn/stream 级 error 帧与 errors 分列——帧保留引擎分类码
         # （error_kind/retriable），errors 只存文本，供日志与任务诊断展示。
         error_frames = []
+        # 本仓合成的诊断条目（terminate failed / 退出码标注 / OOM 推断 / 尾部采集）
+        # 与引擎一手错误帧结构分列，收口不等同于一手失败证据。
+        diagnostics = []
 
-        def _record_error(entry) -> None:
-            """登记一条错误帧：文本进 errors，结构化分类码留在 error_frames。
+        def _record_error(entry, synthetic: bool = False) -> None:
+            """登记一条错误条目：文本进 errors，引擎一手帧进 error_frames。
 
             ``entry`` 为引擎 parse_output 产出的 error 帧 dict 时保留其分类码；
-            其余来源的文本帧原样登记，收口按 #5281 一手证据口径消费。
+            本仓合成的收尾诊断以 ``synthetic=True`` 标记后进 diagnostics，不进
+            error_frames（否则收口会把诊断误当一手失败证据）。
             """
             if isinstance(entry, dict):
                 text = _redact(str(entry.get("message") or ""), _tokens)
@@ -2130,11 +2154,17 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     frame["error_kind"] = str(entry["error_kind"])
                 if entry.get("retriable"):
                     frame["retriable"] = True
-                error_frames.append(frame)
             else:
                 text = _redact(str(entry or ""), _tokens)
-                error_frames.append(text)
+                frame = text
             error_events.append(text)
+            if synthetic:
+                if not isinstance(frame, dict):
+                    frame = {"message": frame}
+                frame["synthetic"] = True
+                diagnostics.append(frame)
+            else:
+                error_frames.append(frame)
         _terminal_seen = False
         # atomcode 用量兜底：正常路径每轮 usage 事件直报；若进程被提前终止导致
         # usage 事件缺失，退回 turn.completed 的整轮汇总（同一口径，不重复计入）。
@@ -2353,7 +2383,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     # 先 SIGTERM 给 agent 收尾窗口（_terminate_proc 内部 grace_seconds=10 等待优雅退出）
                     # 终止失败不吞掉 done 事件：收尾窗口照常走，失败原因进 errors
                     if not _safe_terminate(proc, f"{label}{backend.name}"):
-                        _record_error(f"{backend.name} terminate failed")
+                        _record_error(f"{backend.name} terminate failed", synthetic=True)
                     # 收尾窗口内尝试读取 SIGTERM 后 opencode 冲刷的最终输出（避免把已产出的收尾当卡死）
                     _grace_tail = ""
                     try:
@@ -2391,7 +2421,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     _grace_exit = -9 if not _grace_tail.strip() else (proc.returncode if proc.returncode is not None else -1)
                     if backend.name == "atomcode":
                         if not _terminal_seen:
-                            _record_error("AtomCode JSONL ended without a terminal event")
+                            _record_error("AtomCode JSONL ended without a terminal event", synthetic=True)
                         if error_events and _grace_exit == 0:
                             _grace_exit = 1
                     log.info(f"{label}{backend.name} hang fallback: tail_chars={len(_grace_tail)} outcome={_killed}")
@@ -2413,15 +2443,21 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                         f"heartbeat={_heartbeat_interval:.0f}s）")
                     if backend.name == "atomcode" and not _usage_seen and _usage_fallback:
                         yield ("usage", _usage_fallback)
+                    _timeout_txt = (timeout_error_text(
+                        _silent_window, _timeout_detail)
+                        if _grace_tail.strip() == "" else "")
                     yield ("done", {
                         "exit_code": _grace_exit,
                         "text": _redact(_text_sep.join(collected_text), _tokens),
                         "oc_session_id": new_session_id,
-                        "errors": error_events + ([timeout_error_text(
-                            _silent_window, _timeout_detail)] if _grace_tail.strip() == "" else []),
+                        "errors": error_events + ([_timeout_txt] if _timeout_txt else []),
                         # Issue #5281：turn/stream 级 error 帧单列上报，收口按一手证据
                         # 写 failure_info.message（与合成/超时条目分开，避免证据被稀释）。
                         "error_frames": list(error_frames),
+                        # 超时文案是本仓合成诊断，不并入一手错误帧。
+                        "diagnostics": list(diagnostics) + (
+                            [{"message": _timeout_txt, "synthetic": True}]
+                            if _timeout_txt else []),
                         "stderr": _redact(_stderr_tail.text(), _tokens),
                         "backend": backend.name, "parsed_count": _parsed_count,
                         "text_count": _text_count, "tool_count": _tool_count,
@@ -2452,7 +2488,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         except subprocess.TimeoutExpired:
             log.warning(f"{label}{backend.name} did not exit after stdout EOF, terminating")
             if not _safe_terminate(proc, f"{label}{backend.name}"):
-                _record_error(f"{backend.name} terminate failed")
+                _record_error(f"{backend.name} terminate failed", synthetic=True)
             _reader_thread.join(timeout=5)
             # Issue #1982 复审：terminate+close 已产生 EOF，stderr reader 同步 join 回收
             _stderr_thread.join(timeout=2)
@@ -2470,6 +2506,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 "errors": [f"{backend.name} timed out"], "stderr": "",
                 # Issue #5281：进程超时无引擎 error 帧可采 → 收口走 process_exit 兜底口径。
                 "error_frames": [],
+                "diagnostics": [{"message": f"{backend.name} timed out",
+                                 "synthetic": True}],
             })
             return
 
@@ -2531,35 +2569,53 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         # 结合系统日志启发式判定 OOM。
         _exit_code = proc.returncode
         _final_errors = list(error_events)
+        # 只有正向非零退出可被完成证据覆盖。负数退出是信号终止，其终态归属由
+        # termination_redispatch 专链按归因判定；此处不抑制其诊断（OOM/SIGKILL/尾部），
+        # 保证失败归因不被清空。
+        _completion_self_report = bool(
+            _exit_code > 0 and not error_frames
+            and _has_completion_self_report(full_text, _runtime_agent_type(label)))
+
+        def _diag(text: str) -> None:
+            """合成诊断：进展示 errors 与结构化 diagnostics。"""
+            _final_errors.append(text)
+            diagnostics.append({"message": text, "synthetic": True})
+
         if backend.name == "atomcode":
             if not _terminal_seen:
-                _final_errors.append("AtomCode JSONL ended without a terminal event")
+                _diag("AtomCode JSONL ended without a terminal event")
             if _final_errors and _exit_code == 0:
                 _exit_code = 1
         # Issue #494：超时类死亡显式归因——returncode=124（timeout 命令）/ -15（SIGTERM）
         # 时 stderr 常为空，尾采拿不到原因，直接构造「执行超时」文案进 errors。
-        from src.domains.runtime.agents.failure_attribution import process_exit_attribution
-        _exit_attr = process_exit_attribution(_exit_code)
-        if _exit_attr:
-            _final_errors.append(_exit_attr)
-        # issue #416（E7）：进程退出码非 0 且无文本 → errors 写明 `<引擎> exited rc=N`，
-        # 不再让失败任务 errors 为空（旧形态：exit_code=-1、errors 空、stderr 截断）
-        if _exit_code != 0 and not full_text.strip():
-            _final_errors.append(f"{backend.name} exited rc={_exit_code}")
-        if _exit_code != 0:
-            if _exit_code == -9:
-                if _oom_kill_evidence():
-                    _final_errors.append(
-                        "suspected OOM (SIGKILL, kernel oom-killer evidence in system logs)")
-                else:
-                    _final_errors.append(
-                        "killed by SIGKILL (no oom-killer evidence in system logs)")
-            if not stderr_output.strip() and _log_tail:
-                _final_errors.append(
-                    "agent_logs tail (last 50 lines/4KB):\n"
-                    + _redact("\n".join(_log_tail), _tokens))
-                log.warning(f"{label}{backend.name} abnormal exit={_exit_code} with empty stderr, "
-                            f"supplemented errors from stdout tail ({len(_log_tail)} lines)")
+        if not _completion_self_report:
+            from src.domains.runtime.agents.failure_attribution import process_exit_attribution
+            _exit_attr = process_exit_attribution(_exit_code)
+            if _exit_attr:
+                _diag(_exit_attr)
+            # issue #416（E7）：进程退出码非 0 且无文本 → errors 写明 `<引擎> exited rc=N`，
+            # 不再让失败任务 errors 为空（旧形态：exit_code=-1、errors 空、stderr 截断）
+            if _exit_code != 0 and not full_text.strip():
+                _diag(f"{backend.name} exited rc={_exit_code}")
+            if _exit_code != 0:
+                if _exit_code == -9:
+                    if _oom_kill_evidence():
+                        _diag(
+                            "suspected OOM (SIGKILL, kernel oom-killer evidence in system logs)")
+                    else:
+                        _diag(
+                            "killed by SIGKILL (no oom-killer evidence in system logs)")
+                if not stderr_output.strip() and _log_tail:
+                    _diag(
+                        "agent_logs tail (last 50 lines/4KB):\n"
+                        + _redact("\n".join(_log_tail), _tokens))
+                    log.warning(f"{label}{backend.name} abnormal exit={_exit_code} with empty stderr, "
+                                f"supplemented errors from stdout tail ({len(_log_tail)} lines)")
+        if _completion_self_report:
+            # 自述已给出完成结论且无一手错误帧：合成诊断（rc/OOM/尾部）不成立，
+            # 清空以免与完成证据冲突。
+            _final_errors = []
+            diagnostics.clear()
 
         if backend.name == "atomcode" and not _usage_seen and _usage_fallback:
             yield ("usage", _usage_fallback)
@@ -2598,6 +2654,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             # Issue #5281：turn/stream 级 error 帧（引擎 JSONL 解析产出）单列上报，
             # 收口据此写 failure_info.message，优先于任务自述进度叙述。
             "error_frames": list(error_frames),
+            # 本仓合成的诊断条目与一手错误帧分列，收口不把诊断当一手失败证据。
+            "diagnostics": list(diagnostics),
             # Issue #6696：信号终止归因随 done 上报，收口据此判定是否可恢复重派。
             "termination_attribution": _termination_attr,
             "backend": backend.name, "reader_total": _reader_total, "parsed_count": _parsed_count,

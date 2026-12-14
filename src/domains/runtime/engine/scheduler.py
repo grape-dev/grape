@@ -221,6 +221,12 @@ PENDING_SELF_REPORT_TIMEOUT_SECONDS = int(os.environ.get("PENDING_SELF_REPORT_TI
 # 挂满 90 分钟，需求在「处理中」多躺一小时，且覆盖 sweeper 的终态归因。
 PENDING_NO_SESSION_TIMEOUT_SECONDS = int(
     os.environ.get("PENDING_NO_SESSION_TIMEOUT_SECONDS", "600"))
+# Issue #6670：无会话（runtime_session_id 为空）的判活阈值与 claim 侧 sweep_no_session /
+# recover-orphans 同一口径（CLAIM_NO_SESSION_FAIL_SECONDS，默认 90s）。此前这里用的是
+# 600s 的 PENDING_NO_SESSION_TIMEOUT，比认领侧晚 6 倍才重派，同一坏引擎在长窗口内可反复
+# 认领卡住。无会话即引擎根本没起来，90s 足够定论。
+CLAIM_NO_SESSION_FAIL_SECONDS = int(
+    os.environ.get("CLAIM_NO_SESSION_FAIL_SECONDS", "90"))
 
 # 自报已到、引擎流结束信号丢失时的收敛：没有额外宽限数值，判据就是「执行流已静默超过活跃窗」。
 # 设计上任务终态由 stream_end 定案、self_report 只记结论（tasks.py /tasks/complete 返回
@@ -2677,6 +2683,20 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
     _rc_assign = ("no_session_redispatch_count=COALESCE(no_session_redispatch_count,0)+1"
                   if (not _cols or "no_session_redispatch_count" in _cols)
                   else "attempts=COALESCE(attempts,0)+1")
+    # Issue #6670：pending_self_report 无会话重派同样并入统一恢复预算，并拉黑上次
+    # 认领引擎——否则该路径既不吃共享预算，回池后同一坏引擎还能再认领。
+    from src.domains.runtime.engine.recovery_budget import recovery_increment_sql
+    _recovery_inc = recovery_increment_sql(_cols)
+    if rid and int(rid) > 0:
+        try:
+            from src.domains.runtime.engine.backend_health import (
+                note_no_session_blacklist)
+            note_no_session_blacklist(
+                c, int(rid),
+                detail=f"task {tid} no engine session for "
+                       f">{CLAIM_NO_SESSION_FAIL_SECONDS}s (pending_self_report)")
+        except Exception as _be:
+            log.debug(f"sweeper: no-session blacklist runtime {rid} failed: {_be}")
     _pool_reset = []
     if not _cols or "pool_engine_ids" in _cols:
         _pool_reset.append("pool_engine_ids=''")
@@ -2690,7 +2710,7 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
     try:
         cur = c.execute(
             "UPDATE agent_tasks SET status='queued', started_at=NULL, pending_since=NULL, "
-            f"runtime_id=0, {_rc_assign}, stream_ended=0, self_reported=0, "
+            f"runtime_id=0, {_rc_assign}{_recovery_inc}, stream_ended=0, self_reported=0, "
             "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, created_at=?"
             f"{_pool_reset_sql}, "
             "errors=?"
@@ -2717,7 +2737,7 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
         except Exception:
             pass
         log.info(f"sweeper: task {tid} no engine session after "
-                 f"{PENDING_NO_SESSION_TIMEOUT_SECONDS}s -> redispatched once "
+                 f"{CLAIM_NO_SESSION_FAIL_SECONDS}s -> redispatched once "
                  f"(pool_tag={_tag or '-'}, pool_type={_ptype or '-'}, Issue #3635)")
         return True
     except Exception as _e:
@@ -2737,20 +2757,20 @@ def _sweep_pending_self_report_timeouts() -> int:
     # （引擎会话从没建起来）说明任务被认领后根本没跑，不必等 90 分钟自报窗口。
     # 实测：116 上残留的旧代码 agent 抢到任务后既不建会话也不产出消息，事件层 sweeper
     # 30 分钟就判 failed，而任务要挂 90 分钟 —— 需求在「处理中」白白多躺一小时。
-    _cutoff_short = datetime.now(timezone.utc).timestamp() - PENDING_NO_SESSION_TIMEOUT_SECONDS
+    _cutoff_short = datetime.now(timezone.utc).timestamp() - CLAIM_NO_SESSION_FAIL_SECONDS
     _now = datetime.now(timezone.utc).isoformat()
     _reason = (f"[PENDING_SELF_REPORT_TIMEOUT] worker 在 {PENDING_SELF_REPORT_TIMEOUT_SECONDS}s 内未自报完成/失败"
                f"且执行流静默超 {_PENDING_STREAM_ACTIVE_WINDOW_SECONDS}s"
                f"（pending_self_report 超时），判 timeout_failed")
     _reason_no_session = (f"[PENDING_NO_SESSION_TIMEOUT] 任务认领后没有留下任何执行痕迹"
                           f"（runtime_session_id/issue 会话指针为空、task_messages 无记录），"
-                          f"{PENDING_NO_SESSION_TIMEOUT_SECONDS}s 内无任何进展，判 timeout_failed"
+                          f"{CLAIM_NO_SESSION_FAIL_SECONDS}s 内无任何进展，判 timeout_failed"
                           f" —— 通常意味着认领方跑的是旧代码或引擎 spawn 失败")
     # Issue #3635：已自动重派一次仍无会话 → 终态（不再重派，审计可追溯）。
     _reason_no_session_after_redispatch = (
         f"[PENDING_NO_SESSION_TIMEOUT] 任务认领后无执行痕迹，已按 Issue #3635 自动重派 "
         f"{NO_SESSION_REDISPATCH_MAX} 次仍无任何进展（再次超过 "
-        f"{PENDING_NO_SESSION_TIMEOUT_SECONDS}s），判 timeout_failed")
+        f"{CLAIM_NO_SESSION_FAIL_SECONDS}s），判 timeout_failed")
     _reason_self_reported = (f"[SELF_REPORTED_STREAM_LOST] agent 已自报结构化结论，但引擎流结束"
                              f"信号（stream_end）未送达且执行流已静默超 "
                              f"{_PENDING_STREAM_ACTIVE_WINDOW_SECONDS}s，按自报结论收敛为 completed"
@@ -2769,10 +2789,14 @@ def _sweep_pending_self_report_timeouts() -> int:
             _cols = _scheduler_agent_task_columns()
             _rc_sel = ("no_session_redispatch_count"
                        if (not _cols or "no_session_redispatch_count" in _cols) else "attempts")
+            from src.domains.runtime.engine.recovery_budget import (
+                has_recovery_budget, max_recovery_attempts, recovery_select_expr)
+            _recovery_available = has_recovery_budget(_cols)
+            _recovery_sel = recovery_select_expr(_cols)
             c.execute(
                 "SELECT id, event_seq, runtime_id, pending_since, runtime_session_id, "
                 "self_reported, issue_session_id, errors, pool_tag, pool_agent_type, agent_type, "
-                f"{_rc_sel} "
+                f"{_rc_sel}, {_recovery_sel} "
                 "FROM agent_tasks "
                 "WHERE status='pending_self_report' AND pending_since IS NOT NULL "
                 "AND pending_since != ''"
@@ -2810,7 +2834,9 @@ def _sweep_pending_self_report_timeouts() -> int:
                 if (_r[5] or 0) == 1:
                     _self_reported_only.append(_r[0])
                     continue
-                _limit = _cutoff_ts if _has_session else max(_cutoff_ts, _cutoff_short)
+                # 无会话任务按短阈值（90s）先重派，不等完整 600s 自报窗口；有会话
+                # 才用长窗口（执行流可能仍在跑，早判死会误杀）。
+                _limit = _cutoff_ts if _has_session else _cutoff_short
                 if float(_ts) > _limit:
                     continue
                 _errs = parse_task_errors(_r[7])
@@ -2818,15 +2844,22 @@ def _sweep_pending_self_report_timeouts() -> int:
                     _redispatch_count = int(_r[11] or 0)
                 except (TypeError, ValueError):
                     _redispatch_count = 0
+                try:
+                    _recovery_used = int(_r[12] or 0)
+                except (TypeError, ValueError):
+                    _recovery_used = 0
                 _already_redispatched = (
                     _has_no_session_redispatch(_errs)
                     or _redispatch_count >= NO_SESSION_REDISPATCH_MAX)
+                # 统一恢复预算：no-progress 已消耗的额度同样限制本路径重派。
+                _budget_ok = (not _recovery_available
+                              or _recovery_used < max_recovery_attempts())
                 # Issue #3635：600s 无会话先自动重派一次；重派仍无会话才终态。
                 # 仅当尚在完整自报窗口（< PENDING_SELF_REPORT_TIMEOUT）内才重派——
                 # 已挂满 90 分钟的任务重派也无意义，直接按原逻辑判死。
                 # 只对带 issue_session_id 的流水线任务重派：无会话标识的历史/直连任务
                 # 无法按会话语义重建执行，保持既有判死语义。
-                if (not _has_session and not _already_redispatched
+                if (not _has_session and not _already_redispatched and _budget_ok
                         and _redispatch_count < NO_SESSION_REDISPATCH_MAX
                         and float(_ts) > _cutoff_ts
                         and str(_r[6] or "").strip()):
@@ -3317,6 +3350,27 @@ def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "") -
         _snapshot = _peek_requeue_row(task_id, started_at)
         if not _snapshot:
             return False
+        # Issue #6720：已产出交棒（handoff status=ok）的任务跳过回炉——交棒落库后
+        # 进程可能仍在收尾，回炉会打断已完成的执行并重复派发下游。判据走结构化
+        # 交接事件，不匹配文案。
+        try:
+            from src.domains.runtime.handoff_guard import (
+                check_task_handoff, STATUS_OK as _HG_STATUS_OK)
+            _handoff_task = {
+                "id": task_id,
+                "event_seq": _snapshot[0],
+                "agent_type": _snapshot[5],
+                "repo_key": _snapshot[6],
+                "issue_id": _snapshot[7],
+                "skill": _snapshot[8],
+                "started_at": started_at,
+            }
+            if str(check_task_handoff(_handoff_task).get("status") or "") == _HG_STATUS_OK:
+                log.info(f"no_progress: task {task_id} already produced handoff, "
+                         f"skip requeue (Issue #6720)")
+                return False
+        except Exception as _he:  # noqa: BLE001 - 判定失败退回既有回炉口径
+            log.debug(f"no_progress: handoff check skipped task={task_id}: {_he}")
         # Issue #5273：回炉闸门（CAS 复核：仍是同一 running 执行代次）先于终止——回炉被
         # 跳过时不得 abort active 接管 / bump generation / 广播 terminated。确认后终止旧实例，
         # 仍必须早于 #5161 工作区预检/回炉事务（保持「终止 → 重建 → 回炉」顺序），
@@ -3365,12 +3419,17 @@ def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "") -
             _pool_type = _pool_agent_type or (_agent_type or "")
             # Issue #3635：回炉到 queued 同步刷新 900s 硬窗口计时基线。
             _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
+            # Issue #6670：no-progress 重派同样消耗统一恢复预算（no-session 共用）。
+            _rq_cols = _scheduler_agent_task_columns()
+            from src.domains.runtime.engine.recovery_budget import (
+                recovery_increment_sql)
+            _recovery_sql = recovery_increment_sql(_rq_cols)
             c.execute(
                 "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0, "
                 "attempts=COALESCE(attempts,0)+1, stream_ended=0, self_reported=0, "
                 "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, "
                 "created_at=?, errors=?"
-                f"{_qbs_sql} "
+                f"{_recovery_sql}{_qbs_sql} "
                 "WHERE id=? AND status='running' "
                 "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
                 (_tag, _pool_type, datetime.now(timezone.utc).isoformat(),
@@ -3733,6 +3792,23 @@ def _no_progress_reason(repeated, no_activity, stall) -> str:
     return stall_reason.split("+", 1)[0] if stall_reason else "no_activity"
 
 
+def _append_disabled_diagnostic(tid, silent_sec, threshold, errs) -> None:
+    """no_progress_enabled=false：每个任务只留一条 DISABLED 诊断，不重派不动状态。"""
+    if any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_DISABLED"
+           for e in errs):
+        return
+    from src.domains.runtime.engine.transient_retry import _append_task_error
+    try:
+        _append_task_error(tid, {
+            "error_code": "NO_PROGRESS_DISABLED",
+            "task_id": tid,
+            "silent_sec": round(silent_sec),
+            "threshold": threshold,
+            "note": "no_progress_enabled=false: diagnostic only, no requeue"})
+    except Exception as _de:
+        log.warning(f"no_progress: disabled diagnostic failed for {tid}: {_de}")
+
+
 def _sweep_no_progress_tasks(now_epoch=None) -> int:
     from src.domains.runtime.engine import task_timeout as tt
     from src.domains.runtime.engine import liveness as lv
@@ -3764,10 +3840,13 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             # 仅按 status 过滤，时间比较全部在 Python 侧（不在 SQL 内对时间列做函数运算）。
             # 显式 fetchall（不依赖 cursor 隐式迭代协议）：MySQLCompatCursor 曾缺
             # __iter__ → list(cursor) 在 MySQL 后端必抛 TypeError，扫描整体失效（Issue #3772）。
+            _np_cols = _scheduler_agent_task_columns()
+            from src.domains.runtime.engine.recovery_budget import recovery_select_expr
+            _np_recovery = recovery_select_expr(_np_cols)
             c.execute(
                 "SELECT id, event_seq, runtime_id, started_at, created_at, "
-                "skill, repo_key, env_extra, errors, agent_type "
-                "FROM agent_tasks WHERE status='running'")
+                "skill, repo_key, env_extra, errors, agent_type, "
+                f"{_np_recovery} FROM agent_tasks WHERE status='running'")
             rows = c.fetchall()
     except Exception as e:
         log.warning(f"no_progress: scan running tasks failed: {e}")
@@ -3781,6 +3860,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         (tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key,
          env_extra, errors) = tuple(row)[:9]
         agent_type = row[9] if len(row) > 9 else ""
+        recovery_used = int(row[10] or 0) if len(row) > 10 else 0
         task = {"skill": skill or "", "repo_key": repo_key or "",
                 "env_extra": env_extra or "{}", "agent_type": agent_type or ""}
         try:
@@ -3880,41 +3960,39 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         _verdict = (progress or {}).get("progress_verdict")
         if _verdict == lv.PROGRESS_VERDICT_PROGRESS and repeated is None:
             continue
-        if _verdict == lv.PROGRESS_VERDICT_REASONING_IDLE and repeated is None:
-            # Issue #5222：执行流仍在输出 reasoning 但长时间无工具调用/无产出 → 只诊断、
-            # 不判死（reasoning 空转的诊断信号）。豁免有上限（见 liveness.reasoning_exemption_max），
-            # 超上限后 verdict 转 stalled 走原重派/收口路径，不会无限推迟判死。
+        # Issue #6726：reasoning 持续流式（reasoning_active=true）是唯一豁免——不重派 /
+        # 不耗尽 / 不判死。「无 reasoning 流」是判死三条件之一，指纹重复步（#3741）在
+        # reasoning 仍流式时让位于任务总时长预算，否则会把长推理流误杀成 NO_PROGRESS_FAILED。
+        # 豁免上限只决定诊断口径（reasoning_idle：窗内；reasoning_held：已超上限），
+        # 收口交给 task_timeout。
+        if bool((progress or {}).get("reasoning_active")):
+            _reasoning_code = ("NO_PROGRESS_REASONING_HELD"
+                               if _verdict == lv.PROGRESS_VERDICT_STALLED
+                               else "NO_PROGRESS_REASONING_IDLE")
             errs = parse_task_errors(errors)
             if not enabled:
-                if not any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_DISABLED"
-                           for e in errs):
-                    try:
-                        _append_task_error(tid, {
-                            "error_code": "NO_PROGRESS_DISABLED",
-                            "task_id": tid,
-                            "silent_sec": round(silent_sec),
-                            "threshold": threshold,
-                            "note": "no_progress_enabled=false: diagnostic only, no requeue"})
-                    except Exception as _de:
-                        log.warning(f"no_progress: disabled diagnostic failed for {tid}: {_de}")
+                _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
                 continue
-            if not any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_REASONING_IDLE"
+            if not any(isinstance(e, dict) and e.get("error_code") == _reasoning_code
                        for e in errs):
                 try:
                     _append_task_error(tid, {
-                        "error_code": "NO_PROGRESS_REASONING_IDLE",
+                        "error_code": _reasoning_code,
                         "task_id": tid,
                         "silent_sec": round(silent_sec),
                         "threshold": threshold,
-                        "note": "reasoning keeps streaming without effective progress; "
-                                "diagnostic only (bounded exemption, no requeue)",
+                        "note": ("reasoning keeps streaming beyond exemption; held without "
+                                 "requeue (kill requires no reasoning stream)"
+                                 if _reasoning_code == "NO_PROGRESS_REASONING_HELD" else
+                                 "reasoning keeps streaming without effective progress; "
+                                 "diagnostic only (within exemption window, no requeue)"),
                         **lv.diagnostic_fields(progress)})
                 except Exception as _re:
-                    log.warning(f"no_progress: reasoning-idle diagnostic failed for {tid}: {_re}")
-            log.info(f"no_progress: task {tid} reasoning-idle (no effective progress "
-                     f"{progress.get('last_effective_progress_sec')}s / "
+                    log.warning(f"no_progress: reasoning diagnostic failed for {tid}: {_re}")
+            log.info(f"no_progress: task {tid} reasoning-active "
+                     f"(no effective progress {progress.get('last_effective_progress_sec')}s / "
                      f"exemption {progress.get('reasoning_exemption_max_sec')}s) "
-                     f"-> diagnostic only")
+                     f"-> {_reasoning_code} (no requeue)")
             continue
         # Issue #6466：无有效进展但任务仍有子进程活动（npm install 等长命令）
         # 时不回炉。任务总超时仍由 timeout sweep 收口，本豁免不延长寿命。
@@ -3975,17 +4053,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             continue
         errs = parse_task_errors(errors)
         if not enabled:
-            if not any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_DISABLED"
-                       for e in errs):
-                try:
-                    _append_task_error(tid, {
-                        "error_code": "NO_PROGRESS_DISABLED",
-                        "task_id": tid,
-                        "silent_sec": round(silent_sec),
-                        "threshold": threshold,
-                        "note": "no_progress_enabled=false: diagnostic only, no requeue"})
-                except Exception as _de:
-                    log.warning(f"no_progress: disabled diagnostic failed for {tid}: {_de}")
+            _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
             continue
         # 重派计数存于 errors 槽位：上限按槽位数截断（超配上限后计数会被截断丢失 → 无限重派）
         limit = min(limit, TASK_ERROR_SLOTS)
@@ -4019,7 +4087,9 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 continue
         prior = [e for e in errs if isinstance(e, dict)
                  and e.get("error_code") == "NO_PROGRESS_REQUEUE"]
-        if len(prior) >= limit or _heartbeat_escalation:
+        from src.domains.runtime.engine.recovery_budget import max_recovery_attempts
+        _recovery_exhausted = bool(recovery_used) and recovery_used >= max_recovery_attempts()
+        if len(prior) >= limit or _recovery_exhausted or _heartbeat_escalation:
             _final_reason = ("heartbeat_alive_no_progress" if _heartbeat_escalation
                              else _no_progress_reason(repeated, no_activity, _stall))
             _final_root_cause = (
@@ -4054,11 +4124,16 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 "error_code": "NO_PROGRESS_FAILED",
                 "root_cause": _final_root_cause,
                 "task_id": tid,
+                # Issue #6745：终态诊断自带结构化三元组，补偿路径无需再从文案猜阶段。
+                "phase": tt.NO_PROGRESS_FAILURE_PHASE,
+                "stalled": True,
+                "retryable": True,
                 "reason": _final_reason,
                 "silent_sec": round(silent_sec),
                 "threshold": threshold,
                 "requeues": len(prior),
                 "limit": limit,
+                "recovery_attempts": recovery_used,
                 "started_at_missing": _started_missing,
                 "stall_reason": _stall.get("stall_reason", ""),
                 "heartbeat_age": _stall.get("heartbeat_age"),
@@ -4218,6 +4293,9 @@ def _sweep_task_timeout(now_epoch=None) -> int:
             "error_code": "TASK_TIMEOUT",
             "root_cause": _tp.ROOT_CAUSE_TIMEOUT,
             "task_id": tid,
+            # Issue #6745：超时终态自带阶段三元组，补偿归因可直接读。
+            "phase": tt.TIMEOUT_FAILURE_PHASE,
+            "stalled": False,
             "elapsed_sec": round(elapsed),
             "total_budget": round(_budget),
             "total_budget_source": policy.get("total_budget_source", ""),

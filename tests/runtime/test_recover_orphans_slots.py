@@ -94,10 +94,13 @@ def _seed(c, tid, status, runtime_id, attempts=0, agent_type="coding",
         started_val = started_at
     else:
         started_val = (now - dt.timedelta(seconds=started_seconds_ago)).isoformat()
+    # runtime_session_id 非空：本文件测的是「会话建立后变孤儿」的回炉/封顶回收，
+    # 与 Issue #6507 的「认领后从未建会话→引擎启动失败」是两条不同路径。
     c.execute("INSERT INTO agent_tasks (id, status, runtime_id, attempts, agent_type, "
-              "pool_agent_type, agent_session_id, created_at, started_at) "
-              "VALUES (?,?,?,?,?,'',?, ?, ?)",
-              (tid, status, runtime_id, attempts, agent_type, "s-" + tid, created, started_val))
+              "pool_agent_type, agent_session_id, runtime_session_id, created_at, started_at) "
+              "VALUES (?,?,?,?,?,'',?, ?, ?, ?)",
+              (tid, status, runtime_id, attempts, agent_type, "s-" + tid, "sess-" + tid,
+               created, started_val))
     if messages_ago is not None:
         ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=messages_ago)).isoformat()
         c.execute("INSERT INTO task_messages (task_id, created_at, content) VALUES (?,?,?)",
@@ -109,7 +112,7 @@ def test_ut1_force_fail_releases_busy_slots(setup_db):
     c = setup_db
     c.execute("INSERT INTO agent_runtimes (id, name, status, healthy, busy_slots, max_concurrent) "
               "VALUES (501, 'codex', 'online', 1, 2, 4)")
-    _seed(c, "t_orp1", "dispatched", 501, attempts=2)   # +1 = 3 → 封顶 force-fail
+    _seed(c, "t_orp1", "dispatched", 501, attempts=3)   # 已到封顶 → force-fail
     setup_db.commit()
 
     runtime_recover_orphans(501, credential_id=0)

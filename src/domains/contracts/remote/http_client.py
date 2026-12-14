@@ -46,9 +46,14 @@ class ServiceHttpClient:
         """GET 请求。"""
         return self._client.get(path, params=params)
 
-    def post(self, path: str, json_data: dict | None = None) -> Any:
-        """POST 请求。"""
-        return self._client.post(path, json_data=json_data)
+    def post(self, path: str, json_data: dict | None = None, *,
+             idempotent: bool | None = None) -> Any:
+        """POST 请求。
+
+        ``idempotent=True`` 声明本次请求无副作用（POST 承载的读 RPC），读超时可安全重放
+        （Issue #6742）。
+        """
+        return self._client.post(path, json_data=json_data, idempotent=idempotent)
 
     def stream_sse(self, path: str):
         """SSE 流式读取——yield dict per event。"""

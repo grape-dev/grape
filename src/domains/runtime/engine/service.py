@@ -6188,6 +6188,8 @@ def _cascade_event_terminal(cursor, event_seq: int, status: str, exit_code: int 
                             task_status: str = "", task_result_text: str = None,
                             task_id: str = "", failure_phase: str = "",
                             finish_reason: str = "", stalled=None,
+                            failure_error_type: str = "",
+                            failure_message: str = "",
                             ignore_backoff: bool = False):
     """Issue #3927 审查 R1 复审：级联终态写纳入 event_lock(seq)。
 
@@ -6205,6 +6207,7 @@ def _cascade_event_terminal(cursor, event_seq: int, status: str, exit_code: int 
             triggered_by=triggered_by, task_status=task_status,
             task_result_text=task_result_text, task_id=task_id,
             failure_phase=failure_phase, finish_reason=finish_reason,
+            failure_error_type=failure_error_type, failure_message=failure_message,
             stalled=stalled, ignore_backoff=ignore_backoff)
 
 
@@ -6582,6 +6585,8 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                                  task_status: str = "", task_result_text: str = None,
                                  task_id: str = "", failure_phase: str = "",
                                  finish_reason: str = "", stalled=None,
+                                 failure_error_type: str = "",
+                                 failure_message: str = "",
                                  ignore_backoff: bool = False):
     """Issue #587/#1938: 任务终态级联事件收敛（事务内，幂等，终态保护）。
 
@@ -6632,6 +6637,14 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
         _task_status = (task_status or status or "").strip()
         _real = _cascade_real_result(cursor, event_seq, task_result_text, task_id=task_id)
         _orig = _fetch_original_task_failure(cursor, event_seq, task_id)
+        # Issue #6745：原任务终态诊断含无进展挂起证据时，补偿据此归因并随
+        # failure_info 落库；过程诊断不参与终态判定。
+        from src.domains.runtime.agents.failure_info import (
+            ACTIVE_EVENT_STATUSES, ERROR_KIND_NO_PROGRESS_HANG,
+            normalize_task_errors, stall_evidence, terminal_task_errors)
+        _orig_errors = normalize_task_errors(_orig.get("errors"))
+        _orig_terminal_errors = terminal_task_errors(_orig_errors)
+        _orig_stall = stall_evidence(_orig_errors)
         # Issue #6669：sweeper 只做最后兜底——事件仍活跃、任务终态已持久化之外，
         # 还必须没有活跃主控（同事件仍有 queued/dispatched/running/pending_self_report
         # 的执行行）。否则把收敛留给仍在执行的主控，避免两方同时写。
@@ -6640,11 +6653,22 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
             log.info(f"_cascade_event_terminal: event {event_seq} still has an active "
                      f"controller task, sweeper leaves convergence to it")
             return CASCADE_SKIPPED
+        _orig_missing = (not _orig_terminal_errors
+                         and not str(_orig.get("result_text") or "").strip())
+        _comp_reason = failure_phase or (
+            str(_orig_stall.get("reason") or ERROR_KIND_NO_PROGRESS_HANG)
+            if _orig_stall.get("stalled") else "")
+        if (not _comp_reason and not _real and _orig_missing
+                and _task_status == "failed"
+                and (_prev_event_status or "") in ACTIVE_EVENT_STATUSES):
+            # 原任务无任何终态 errors/result、事件仍在活跃态：判为无进展挂起，
+            # 事件 result 据 _comp_reason 写明失败原因。
+            _comp_reason = ERROR_KIND_NO_PROGRESS_HANG
         _outcome = _cascade.converge_terminal(
             task_status=_task_status, prev_event_status=_prev_event_status,
             triggered_by=triggered_by, real_result=_real,
-            original_errors=_orig.get("errors"),
-            original_reason=failure_phase)
+            original_errors=_orig_terminal_errors,
+            original_reason=_comp_reason)
         _event_status = _outcome["event_status"]
         _event_exit = _outcome["exit_code"]
         _reason = _outcome["cascade_reason"]
@@ -6696,6 +6720,9 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                             _phase_hint = _prev_phase
                     except Exception:  # noqa: BLE001 - 归因补读失败不阻断收敛
                         pass
+                if not _phase_hint and _orig_stall.get("stalled"):
+                    # Issue #6745：原任务诊断明确是无进展挂起时，失败阶段落 stalled。
+                    _phase_hint = "stalled"
                 _pre_fi = None
                 if _explicit_reason or _phase_hint:
                     _pre_fi = {}
@@ -6737,12 +6764,21 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                         last_known_event={"status": _prev_event_status,
                                           "seq": event_seq},
                         original_task_id=_orig_id,
-                        original_event_seq=event_seq)
+                        original_event_seq=event_seq,
+                        original_stalled=(_orig_stall.get("stalled") or None),
+                        original_finish_reason=_explicit_reason or "",
+                        original_terminal=True)
                     # Issue #4902：终态语义随失败归因落库（读取侧无需再猜测）。
                     _terms = terminal_fields(
                         status=_task_status, exit_code=_event_exit, result=_result,
                         failure_info=_fi, stalled=stalled)
                     _fi.update(_terms)
+                    # Issue #6507：调度侧显式归因（如引擎启动失败）优先于按文案推导，
+                    # 避免「引擎没起来」被补偿归因落成 UnclassifiedFailure。
+                    if failure_error_type:
+                        _fi["error_type"] = failure_error_type
+                    if failure_message:
+                        _fi["message"] = failure_message
                     # Issue #6573：超时终态的独立结论标记——事件视图可按本 seq 查到
                     # completion_reason=timeout，与普通 failed 区分，无需再从文案推断。
                     if _task_status == TASK_TIMEOUT_FAILED:
@@ -9071,6 +9107,15 @@ def _consume_fold_terminal_report(task: dict | None, status: str,
         result_text or "", structured)
 
 
+def _has_termination_attribution(task_errors) -> bool:
+    """task_errors 是否带信号终止归因（有则交给 termination_redispatch 专链）。"""
+    try:
+        from src.domains.runtime.agents.termination_attribution import extract_attribution
+        return bool(extract_attribution(task_errors))
+    except Exception:  # noqa: BLE001 - 归因解析失败按无归因处理，走完成证据
+        return False
+
+
 def complete_task(task_id, result_text, exit_code=0, usage=None,
                   revive_from_timeout_failed: bool = False, task_errors=None):
     """完成：解析结构化 output → 业务失败检测 → finalize_event_archive → update_event_complete → 终态。
@@ -9203,9 +9248,9 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         _pre_output = _parse_out(result_text or "")
     except Exception:
         _pre_output = None
-    _revive_to_success = bool(
-        exit_code != 0 and _pre_output and _pre_output.get("actions")
-        and _pre_output.get("conclusion"))
+    from src.domains.runtime.engine.completion_evidence import (
+        has_structured_delivery as _has_structured_delivery)
+    _revive_to_success = bool(exit_code != 0 and _has_structured_delivery(_pre_output))
     # Issue #6026：账号安全策略拦截回帖——Agent 已产出结论但评论被上游 400 拒绝，
     # 进程仍可能 exit 0 / 自报 completed。命中即强制非成功，任务终态为「需人工处理」
     # （blocked），并落结构化 errors（error_code 可聚合、含原因/动作/受影响账号）。
@@ -9227,6 +9272,39 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     except Exception as _asbe:  # noqa: BLE001 - 分类失败保持既有收尾语义
         _asb_reason = None
         log.debug(f"complete_task: account security detect skipped task={task_id}: {_asbe}")
+    # Issue #6720：exit!=0 且无一手错误帧时，用结构化完成证据（next_step 推进 /
+    # handoff status=ok）与退出码平权。命中后继续走交付核实与结果有效性校验，
+    # 自述不绕过既有成功闸门；判不了完成（pending_verify）时留待复核。信号终止
+    # 由 termination_redispatch 专链处理，这里不抢它的判定。
+    _completion_verdict = None
+    _completion_override = False
+    # 只对正向非零退出码生效：负数是信号终止 / 超时，归 termination_redispatch 专链，
+    # 不被自述完成结论覆盖。
+    if (exit_code > 0 and not _revive_to_success and not _asb_reason
+            and not _has_termination_attribution(task_errors)):
+        _handoff_status = ""
+        if task:
+            try:
+                from src.domains.runtime.handoff_guard import (
+                    check_task_handoff, STATUS_OK as _HG_OK)
+                _handoff = check_task_handoff(task) or {}
+                if str(_handoff.get("status") or "") == _HG_OK:
+                    _handoff_status = _HG_OK
+            except Exception as _hge:  # noqa: BLE001 - 判定失败退回退出码口径
+                log.debug(f"complete_task: handoff evidence check failed task={task_id}: {_hge}")
+        from src.domains.runtime.engine.completion_evidence import (
+            evaluate_completion_evidence, COMPLETE, PENDING_VERIFY)
+        _completion_verdict = evaluate_completion_evidence(
+            structured_output=_pre_output, result_text=result_text or "",
+            error_frames=task_errors,
+            handoff_status=_handoff_status,
+            agent_type=(task or {}).get("agent_type") or "")
+        if _completion_verdict["state"] in (COMPLETE, PENDING_VERIFY):
+            _completion_override = True
+            exit_code = 0
+            log.info(f"Task {task_id}: exit_code overridden by completion evidence "
+                     f"state={_completion_verdict['state']} "
+                     f"evidence={_completion_verdict.get('evidence')}")
     if (task and (task.get("agent_type") or "") == "coding"
             and (exit_code == 0 or (_revive_to_success and not _asb_reason))):
         from src.domains.runtime.engine.delivery_verify import (
@@ -9350,7 +9428,9 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                         f"overriding exit_code to 1")
     # Issue #3928：任务成功 = 后端实际可执行 → 释放熔断/半开；须在交付核实通过后
     # 执行（#4440 Spec：成功副作用不得先于核实）。
-    if task and exit_code == 0:
+    # Issue #6720：完成证据覆盖的收尾进程仍以非零码退出，不据此释放后端健康态，
+    # 避免一次自述复活把崩溃引擎记为健康。
+    if task and exit_code == 0 and not _completion_override:
         try:
             from src.domains.runtime.engine import backend_health as _bh_done
             _bh_done.note_task_success(int(task.get("runtime_id") or 0))
@@ -9471,6 +9551,12 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                                     if (_result_show or "").strip()
                                     else f"sandbox_id={_sid_show}")
             _failure_info = None
+            if _completion_override and status == "completed":
+                # Issue #6720：完成证据标记落 failure_info（status 沿用 completed），
+                # 让「退出码被忽略的理由」可统计、可复核。
+                from src.domains.runtime.engine.completion_evidence import (
+                    completion_failure_info)
+                _failure_info = completion_failure_info(_completion_verdict)
             if status == "failed":
                 # Issue #5068：耗尽判死时把分类透传给 failure_info，保证
                 # retryable / suggested_action 与 result 摘要同口径。
@@ -9544,6 +9630,15 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # 疑似提前结束：标记落到 agent_tasks.errors（任务详情可见）；状态仍是 completed。
     # 非疑似场景不传 errors，避免覆盖 fail 路径写下的真实错误信息。
     _err_items = []
+    if _completion_override and exit_code == 0:
+        # Issue #6720：完成证据条目追加到既有 errors，保留重试/交接标记，不整列重建。
+        from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
+        _err_items = [e for e in parse_task_errors(_task_errors_json(task_id))
+                      if e not in (None, "", [])]
+        from src.domains.runtime.engine.completion_evidence import completion_error_entry
+        _ce_entry = completion_error_entry(_completion_verdict)
+        if _ce_entry and _ce_entry not in _err_items:
+            _err_items.append(_ce_entry)
     if _asb_reason:
         _err_items.append(_asb_reason)
     if _premature:

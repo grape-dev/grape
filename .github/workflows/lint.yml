@@ -330,6 +330,12 @@ jobs:
         # 与 PR 描述「测试」段同一命令（27 例），PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_5222_progress_signal.py
+      - name: Reasoning-stream no-progress hold regression (issue #6726)
+        # Issue #6726：reasoning 持续流式不得走 REQUEUE → EXHAUSTED → FAILED。本 job 是逐文件
+        # 白名单、无目录级兜底，未登记即 CI 零命中——改坏 `reasoning_active` 唯一豁免
+        # （含指纹重复步让位于 reasoning 流式）不会变红。与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6726_reasoning_hold.py
       - name: Atomcode repeated-step semantic-empty-input regression (issue #5970)
         # Issue #5970：独立 step，避免与承载基线既有红用例的 #3741 step 混跑而淹没守护；
         # atomcode「截断标签 + input_json={}」31 步误杀形态在此单独复算。

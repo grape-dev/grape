@@ -374,6 +374,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     created_at        TEXT DEFAULT (datetime('now')),
     serial_wait_since TEXT DEFAULT NULL,     -- Issue #3635：最近一次进入 queued 的 900s 硬窗口计时基线（占槽/回收/回炉/重派刷新，claim→running 清空；不改写 created_at 的 FIFO/年龄语义）
     no_session_redispatch_count INTEGER DEFAULT 0,  -- Issue #3635：无会话自动重派专用计数（与通用 attempts 解耦）
+    recovery_attempts INTEGER DEFAULT 0,  -- Issue #6670：no-session 与 no-progress 共享的恢复预算（两路重派共用，避免各自上限叠加提前判死）
     queue_throttle_streak INTEGER DEFAULT 0,  -- Issue #5400：连续容量预检 throttle 次数（≥3 进入停放退避）
     queue_parked_until  TEXT DEFAULT NULL,    -- Issue #5400：停放至（容量预检回池退避截止时刻；到期或槽位释放唤醒后清空）
     queue_long_alerted_at TEXT DEFAULT NULL,  -- Issue #5400：长排队（>900s）告警幂等键（每排队轮次最多 1 条）

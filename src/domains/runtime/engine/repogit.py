@@ -5433,6 +5433,7 @@ def _write_askpass(issue_dir: str, repo_key: str = "") -> str:
     _exclude_in_git(issue_dir, ".git-askpass.sh", ".git-askpass-wrapper.sh")
     return _write_askpass_script(issue_dir, repo_key)
 
+
 def askpass_path(issue_dir: str) -> str:
     """返回实际可执行的 askpass 脚本路径（wrapper 优先，否则原脚本）。"""
     wrapper = os.path.join(issue_dir, ".git-askpass-wrapper.sh")

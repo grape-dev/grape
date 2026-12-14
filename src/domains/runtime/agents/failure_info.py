@@ -37,7 +37,10 @@ from src.kernel.repo_archive import (
     extract_request_id,
     recovery_guidance,
 )
-from src.domains.runtime.engine.timeout_policy import normalize_root_cause as _normalize_root_cause
+from src.domains.runtime.engine.timeout_policy import (
+    ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE as _ROOT_CAUSE_NO_PROGRESS,
+    normalize_root_cause as _normalize_root_cause,
+)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -101,6 +104,58 @@ PHASE_LABELS = {
 
 DEFAULT_ERROR_TYPE = "UnclassifiedFailure"
 DEFAULT_MESSAGE = "任务异常中断，未捕获到原始报错"
+
+# 引擎启动失败：claim 后超过阈值 runtime_session_id 仍为空（引擎进程从未拉起）。
+# 与重试耗尽的 AttemptsExhausted 区分，调度侧据此判定引擎启动故障而非任务失败。
+ENGINE_START_FAILURE_ERROR_TYPE = "EngineStartFailure"
+ENGINE_START_FAILURE_MESSAGE = (
+    "claimed but the engine session never started "
+    "(runtime_session_id empty; the worker never spawned the engine process)"
+)
+
+
+def engine_start_failure_text(waited_seconds=None, threshold_seconds=None) -> str:
+    """引擎启动失败归因文案：两条回收路径共用，超阈值证据带已等待时长。"""
+    text = ENGINE_START_FAILURE_MESSAGE
+    if waited_seconds is not None and threshold_seconds is not None:
+        text += f"; waited {int(max(waited_seconds, 0))}s >= {int(threshold_seconds)}s"
+    return text
+
+
+def claim_no_session_fail_seconds() -> int:
+    """无会话判死阈值：两条回收路径共用，调用时读 env，避免 import 固化后彼此分叉。"""
+    return int(os.environ.get("CLAIM_NO_SESSION_FAIL_SECONDS", "90"))
+# Issue #6745：无进展挂起是独立失败形态——original task 无错误证据、事件仍在活跃时
+# 被判死，不能笼统归 ProcessExitError；error_kind 提供与 error_type 并行的机器可读码。
+NO_PROGRESS_HANG = "NoProgressHang"
+ERROR_KIND_NO_PROGRESS_HANG = "no_progress_hang"
+ERROR_KIND_PROCESS_EXIT = "process_exit"
+ERROR_KIND_MISSING_TASKS_COMPLETE = "missing_tasks_complete"
+
+# 只有任务真正收口时写入的诊断码才代表最终死因；重派/升级/关闭诊断只描述过程，
+# 不参与终态归因，否则历史重派记录会覆盖后续真实终态。
+_TERMINAL_STALL_CODES = frozenset({
+    "NO_PROGRESS", "NO_PROGRESS_FAILED", "NO_PROGRESS_EXHAUSTED", "STALL_DETECTED",
+})
+_STALL_DIAGNOSTIC_CODES = frozenset({
+    "NO_PROGRESS_REQUEUE", "NO_PROGRESS_HEARTBEAT_ALIVE", "NO_PROGRESS_DISABLED",
+    "NO_PROGRESS_REASONING_IDLE", "NO_PROGRESS_CHILD_ACTIVE",
+})
+_NO_PROGRESS_HINTS = (
+    "no_progress", "no progress", "无进展", "stalled", "stall detected",
+    "heartbeat alive",
+)
+# 无进展/超时诊断里可复用的结构化证据键（原样搬进 failure_info 的替代证据）。
+_STALL_EVIDENCE_KEYS = (
+    "silent_sec", "effective_silent_sec", "effective_progress_sec",
+    "threshold", "threshold_sec", "last_effective_at", "heartbeat_at",
+    "phase_chain", "reason", "stall_reason", "heartbeat_age", "progress_age",
+    "requeues", "limit", "repeats", "tool", "step_fingerprint", "root_cause",
+)
+# 事件仍处于这些状态时，原始任务却已终态且无任何错误/结论 → 视为回报丢失的挂起。
+ACTIVE_EVENT_STATUSES = (
+    "pending", "queued", "dispatched", "running", "pending_self_report",
+)
 
 # Issue #4448：信号终止原因标签体系（worker 终止点登记 → 上报文本 → 服务端落库全链路统一）。
 # Issue #5432：exit<0 且无任何登记/线索时不再兜底冒充 ``sandbox_evict``（“驱逐”是断言，
@@ -554,7 +609,7 @@ def select_failure_evidence(error_frames=None, errors=None) -> dict:
 
 
 def process_exit_message(exit_code=None) -> str:
-    """无一手证据时的通用进程退出口径（明确标注「未捕获到错误帧」）。"""
+    """进程退出口径：无一手失败证据时说明未捕获到错误帧。"""
     if exit_code is None:
         return "任务失败：未捕获到错误帧，任务自述仅为进度叙述（已移入 progress 字段）"
     return (f"任务失败（exit_code={exit_code}）：未捕获到错误帧，"
@@ -563,7 +618,7 @@ def process_exit_message(exit_code=None) -> str:
 
 def resolve_failure_message(*, error_frames=None, errors=None, result: str = "",
                             exit_code=None) -> dict:
-    """失败原因的单一选择器：一手证据 > 失败原因文本 > 通用进程退出口径。
+    """失败原因的单一选择器：一手证据 > 失败原因文本 > 进程退出口径。
 
     返回 ``{"message", "error_source", "progress"}``。进度叙述只在「不是失败原因」
     的前提下被移入 ``progress``，绝不与 message 同源复用（复审 F4：本身在陈述失败原因
@@ -970,6 +1025,17 @@ def parse_failure_info(raw) -> dict:
     # 落库，读取侧原样保留，事件详情/列表可直接区分超时终态与普通失败。
     if data.get("completion_reason"):
         out["completion_reason"] = _clip(data.get("completion_reason"), MAX_PHASE)
+    # Issue #6720：完成证据标记随 completed 终态落库，读取侧必须原样保留，
+    # 否则「退出码被完成证据覆盖」在事件详情/统计里不可见。
+    if data.get("completion_evidence"):
+        out["completion_evidence"] = _clip(data.get("completion_evidence"), MAX_PHASE)
+    if isinstance(data.get("evidence"), list):
+        out["evidence"] = [str(e) for e in data.get("evidence")][:16]
+    for _flag in ("exit_code_ignored_with_completion_evidence", "awaiting_verify"):
+        if _flag in data:
+            _v = _coerce_bool(data.get(_flag))
+            if _v is not None:
+                out[_flag] = _v
     if "terminal" in data:
         _terminal = _coerce_bool(data.get("terminal"))
         if _terminal is not None:
@@ -1005,6 +1071,12 @@ def parse_failure_info(raw) -> dict:
         out["stack_summary"] = _clip(data.get("stack_summary"), MAX_MESSAGE)
     if "original_report_missing" in data:
         out["original_report_missing"] = bool(data.get("original_report_missing"))
+    # Issue #6745：补偿在原始证据缺失时组装的替代证据与挂起诊断字段必须原样回读，
+    # 否则事件详情/审计只看到「原始回报丢失」，无法定位失败阶段。
+    if isinstance(data.get("alternative_evidence"), dict) and data.get("alternative_evidence"):
+        out["alternative_evidence"] = data.get("alternative_evidence")
+    if isinstance(data.get("stall_evidence"), dict) and data.get("stall_evidence"):
+        out["stall_evidence"] = data.get("stall_evidence")
     # MissingTasksComplete 归因的次级字段随失败原因读回，事件详情可直接判定。
     if "task_complete_calls" in data and data.get("task_complete_calls") is not None:
         try:
@@ -1098,6 +1170,13 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
     if info.get("stack_summary"):
         finalized["stack_summary"] = _clip(info.get("stack_summary"), MAX_MESSAGE)
+    # Issue #6745：替代证据与终态三元组不能在收尾重建时被洗掉（补偿事件需要可诊断）。
+    for _key in ("alternative_evidence", "stall_evidence"):
+        if isinstance(info.get(_key), dict) and info.get(_key):
+            finalized[_key] = info[_key]
+    for _key in ("stalled", "terminal", "finish_reason", "completion_reason"):
+        if _key in info and info.get(_key) is not None:
+            finalized[_key] = info[_key]
     return attach_failure_context(
         finalized, last_known_event=info.get("last_known_event"),
         original_task_id=info.get("original_task_id") or "",
@@ -1428,6 +1507,130 @@ def _original_error_evidence(errors, result: str) -> str:
     return ""
 
 
+def stall_evidence(errors=None) -> dict:
+    """从原任务诊断里提取无进展挂起终态证据（无证据返回空 dict）。
+
+    只采信最近一条非过程诊断：``NO_PROGRESS_FAILED`` / ``NO_PROGRESS_EXHAUSTED`` /
+    ``STALL_DETECTED`` 等终态码表示任务以挂起收口；重派、心跳升级、reasoning 空转
+    等诊断只记录过程，不参与归因。挂起证据的结构化字段随 ``stall_evidence`` 落库。
+    """
+    latest = None
+    for entry in reversed(list(errors or [])):
+        if isinstance(entry, dict):
+            _code = str(entry.get("error_code") or "").upper()
+            if _code in _STALL_DIAGNOSTIC_CODES:
+                continue
+            latest = entry
+            break
+        _text = str(entry or "").strip()
+        if _text:
+            latest = _text
+            break
+    if latest is None:
+        return {}
+    if isinstance(latest, dict):
+        _code = str(latest.get("error_code") or "").upper()
+        _root = _normalize_root_cause(latest.get("root_cause"))
+        _hit = _code in _TERMINAL_STALL_CODES or _root == _ROOT_CAUSE_NO_PROGRESS
+        if not _hit:
+            _blob = " ".join(
+                str(latest.get(_k) or "") for _k in ("message", "error", "reason", "note")
+            ).lower()
+            _hit = any(_h in _blob for _h in _NO_PROGRESS_HINTS)
+        if not _hit:
+            return {}
+        out = {"stalled": True}
+        for _key in _STALL_EVIDENCE_KEYS:
+            if latest.get(_key) is not None:
+                out[_key] = latest.get(_key)
+        return out
+    _text = str(latest).lower()
+    if any(_h in _text for _h in _NO_PROGRESS_HINTS):
+        return {"stalled": True}
+    return {}
+
+
+def terminal_task_errors(errors=None) -> list:
+    """只保留可作为终态证据的 task errors（过程诊断不进入终态结论）。
+
+    重派、心跳升级、reasoning 空转等诊断描述的是过程中的中间状态；终态归因与
+    补偿文案只采信其之后写入的终态记录。
+    """
+    return [
+        e for e in normalize_task_errors(errors)
+        if not (isinstance(e, dict)
+                and str(e.get("error_code") or "").upper() in _STALL_DIAGNOSTIC_CODES)
+    ]
+
+
+def _error_kind_for_type(error_type: str) -> str:
+    """error_type → 机器可读 error_kind（#6745 三态：挂起/缺收尾/进程退出）。"""
+    _type = str(error_type or "")
+    if _type == NO_PROGRESS_HANG:
+        return ERROR_KIND_NO_PROGRESS_HANG
+    if _type == "MissingTasksComplete":
+        return ERROR_KIND_MISSING_TASKS_COMPLETE
+    if _type in ("ProcessExitError", "ProcessKilled", "UnknownTermination"):
+        return ERROR_KIND_PROCESS_EXIT
+    return ""
+
+
+def _alternative_evidence(*, last_known_event=None, phase: str = "",
+                          stalled=None, finish_reason: str = "",
+                          terminal=None, exit_code=None,
+                          stall: dict | None = None) -> dict:
+    """原始证据缺失时可由「最后已知事件 + 阶段 + 终态三元组」组成的替代证据。"""
+    ev: dict = {}
+    if isinstance(last_known_event, dict):
+        _lke = {}
+        if last_known_event.get("status"):
+            _lke["status"] = _clip(last_known_event.get("status"), MAX_PHASE)
+        if last_known_event.get("seq") is not None:
+            _lke["seq"] = last_known_event.get("seq")
+        if _lke:
+            ev["last_known_event"] = _lke
+    if phase:
+        ev["phase"] = _clip(phase, MAX_PHASE)
+        ev["phase_label"] = PHASE_LABELS.get(phase, phase)
+    if stalled is not None:
+        ev["stalled"] = bool(stalled)
+    if finish_reason:
+        ev["finish_reason"] = _clip(finish_reason, MAX_PHASE)
+    if terminal is not None:
+        ev["terminal"] = bool(terminal)
+    if exit_code is not None:
+        ev["exit_code"] = exit_code
+    if isinstance(stall, dict) and stall:
+        _detail = {k: v for k, v in stall.items() if k != "stalled" and v is not None}
+        if _detail:
+            ev["stall"] = _detail
+    return ev
+
+
+def _alternative_evidence_message(info: dict, evidence: dict) -> str:
+    """把替代证据写进 message：保留「原始回报丢失」标记并附可诊断字段。"""
+    parts: list = []
+    _lke = evidence.get("last_known_event") or {}
+    if _lke.get("status"):
+        _seq = f"(seq={_lke['seq']})" if _lke.get("seq") is not None else ""
+        parts.append(f"最后已知事件状态={_lke['status']}{_seq}")
+    if evidence.get("phase"):
+        parts.append(f"失败阶段={evidence.get('phase_label') or evidence['phase']}")
+    if "stalled" in evidence:
+        parts.append(f"stalled={'true' if evidence['stalled'] else 'false'}")
+    if evidence.get("finish_reason"):
+        parts.append(f"finish_reason={evidence['finish_reason']}")
+    if evidence.get("exit_code") is not None:
+        parts.append(f"exit_code={evidence['exit_code']}")
+    head = "系统补偿，原始回报丢失：原始错误缺失，已按替代证据归因"
+    if parts:
+        head += "（" + "｜".join(parts) + "）"
+    _base = str(info.get("message") or "").strip()
+    if _base and _base != DEFAULT_MESSAGE and _base not in head:
+        head += f"｜{_base}"
+    return head
+
+
 def attach_failure_context(info: dict, *, last_known_event=None,
                            original_task_id: str = "", original_event_seq=None,
                            original_report_missing: bool = False) -> dict:
@@ -1462,22 +1665,39 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
                                   runtime: str = "", error_class: str = "",
                                   last_known_event=None,
                                   original_task_id: str = "",
-                                  original_event_seq=None) -> dict:
-    """Issue #6511：系统补偿时优先透传原始任务的失败证据。
+                                  original_event_seq=None,
+                                  original_stalled=None,
+                                  original_finish_reason: str = "",
+                                  original_terminal=None) -> dict:
+    """系统补偿时优先透传原任务证据，缺失时用替代证据归因（Issue #6511 / #6745）。
 
-    sweeper 级联看到的只是「任务已终态、事件仍活跃」，原实现用补偿文案反推归因，
-    于是原始 ProcessExitError 等根因被「系统补偿，原始回报丢失」覆盖。这里：
+    sweeper 级联只知道「任务已终态、事件仍活跃」。归因规则：
     - 原始任务留有 errors/result 证据 → 用原始证据构造归因（保留异常类型/摘要/exit_code）；
-    - 原始证据缺失 → 仍按级联兜底归因，但显式标记 ``original_report_missing``；
+      最近一条终态诊断是 ``NO_PROGRESS_*`` / ``STALL_DETECTED`` 时归 ``NoProgressHang``
+      并标记可重试，过程诊断（重派/心跳升级）不改写终态归因；
+    - 原始证据缺失 → 用 ``last_known_event`` + 阶段 + 终态三元组组成 ``alternative_evidence``，
+      message 保留「原始回报丢失」标记并附带替代证据；任务已终态而事件仍活跃且无证据时
+      判为无进展挂起（``NoProgressHang``）；
     - 两种情况都附加 ``last_known_event`` 与 ``original_task_id`` / ``original_event_seq``。
     """
     _errs = normalize_task_errors(errors)
     _task_result = str(result or "").strip()
     # 结构化 errors 条目（dict）需转成可读文本再归因，否则 str(dict) 会把
     # 异常类型/堆栈摘要压成 Python repr；同时保留其结构化字段。
+    # 过程诊断（重派/心跳升级/关闭）只记录历史，不作为终态证据参与归因。
+    _errs_attrib = terminal_task_errors(_errs)
     _err_texts: list = []
     _extra: dict = {}
-    for entry in _errs:
+    for entry in _errs_attrib:
+        if isinstance(entry, dict):
+            _text = str(entry.get("message") or entry.get("error") or "").strip()
+            if _text:
+                _err_texts.append(_text)
+        else:
+            _text = str(entry or "").strip()
+            if _text:
+                _err_texts.append(_text)
+    for entry in reversed(_errs_attrib):
         if isinstance(entry, dict):
             for key in ("error_type", "exception_type", "type"):
                 if entry.get(key) and "error_type" not in _extra:
@@ -1492,15 +1712,19 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
             _stack = entry.get("traceback") or entry.get("stack") or entry.get("stack_trace")
             if _stack and "stack_summary" not in _extra:
                 _extra["stack_summary"] = _clip(_stack, MAX_MESSAGE)
-            _text = str(entry.get("message") or entry.get("error") or "").strip()
-            if _text:
-                _err_texts.append(_text)
-        else:
-            _text = str(entry or "").strip()
-            if _text:
-                _err_texts.append(_text)
-    _evidence = _original_error_evidence(_errs, _task_result)
+    _stall = stall_evidence(_errs)
+    _stalled = bool(original_stalled) if original_stalled is not None else bool(_stall.get("stalled"))
+    _lke_status = ""
+    if isinstance(last_known_event, dict):
+        _lke_status = str(last_known_event.get("status") or "").strip()
+    _evidence = _original_error_evidence(_errs_attrib, _task_result)
     _missing = not _evidence
+    if _missing and original_stalled is None and not _stalled:
+        # 原任务已终态、事件却仍在活跃态且无任何错误/结论：没有任何回报，只能按
+        # 无进展挂起（回报丢失）归因，而不是猜成某类进程退出。
+        if (_lke_status in ACTIVE_EVENT_STATUSES
+                and str(task_status or "").strip() == "failed"):
+            _stalled = True
     if _evidence:
         # 原始 errors 才是根因原文；result_text 在失败任务里可能只是可读摘要或真实结论，
         # 有 errors 时不让它抢占 message，避免又回到「结论覆盖原始错误」。
@@ -1517,13 +1741,65 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
             info["agent"] = _clip(agent, MAX_ACTOR)
         if not info.get("runtime"):
             info["runtime"] = _clip(runtime, MAX_ACTOR)
+        if _stalled or str(info.get("phase") or "") == "stalled":
+            _real_type = str(info.get("error_type") or "")
+            if _real_type and _real_type != NO_PROGRESS_HANG \
+                    and not str(info.get("upstream_error_type") or "").strip():
+                info["upstream_error_type"] = _real_type
+            info["error_type"] = NO_PROGRESS_HANG
+            info["error_kind"] = ERROR_KIND_NO_PROGRESS_HANG
+            info["phase"] = "stalled"
+            info["phase_label"] = PHASE_LABELS["stalled"]
+            info["stalled"] = True
+            # #3353：无进展挂起是「可恢复故障先回队重派」的形态，标记可重试；
+            # 重派次数上限仍由调度侧计数器把关，这里只表达处置建议。
+            info["retryable"] = True
+            if isinstance(_stall, dict) and _stall:
+                _detail = {k: v for k, v in _stall.items()
+                           if k != "stalled" and v is not None}
+                if _detail:
+                    info["stall_evidence"] = _detail
+        elif not str(info.get("error_kind") or "").strip():
+            # 非挂起的原始证据同样补齐机器可读码（process_exit 三态之一）。
+            _kind = _error_kind_for_type(str(info.get("error_type") or ""))
+            if _kind:
+                info["error_kind"] = _kind
     else:
+        _alt_phase = phase or (
+            "stalled" if _stalled
+            else ("timeout" if str(task_status or "").strip() == "timeout_failed"
+                  else "recover"))
         info = failure_info_for_cascade(
             task_status=task_status, result=_task_result, exit_code=exit_code,
-            phase=phase, agent=agent, runtime=runtime)
-        _base = str(info.get("message") or "").strip()
-        info["message"] = f"{DEFAULT_MESSAGE}（原始回报丢失）" if not _base \
-            else f"原始回报丢失：{_base}"
+            phase=_alt_phase, agent=agent, runtime=runtime)
+        if _stalled:
+            info["error_type"] = NO_PROGRESS_HANG
+            info["error_kind"] = ERROR_KIND_NO_PROGRESS_HANG
+            info["phase"] = "stalled"
+            info["phase_label"] = PHASE_LABELS["stalled"]
+            info["stalled"] = True
+            info["retryable"] = True
+        else:
+            _etype = str(info.get("error_type") or "")
+            if not str(info.get("error_kind") or "").strip():
+                _kind = _error_kind_for_type(_etype)
+                if _kind:
+                    info["error_kind"] = _kind
+            if exit_code is not None and _etype in (
+                    "ProcessKilled", "UnknownTermination", DEFAULT_ERROR_TYPE):
+                info["error_type"] = "ProcessExitError"
+                info["error_kind"] = ERROR_KIND_PROCESS_EXIT
+        _evidence_map = _alternative_evidence(
+            last_known_event=last_known_event, phase=_alt_phase,
+            stalled=_stalled, finish_reason=original_finish_reason,
+            terminal=original_terminal, exit_code=exit_code, stall=_stall)
+        info["alternative_evidence"] = _evidence_map
+        info["message"] = _alternative_evidence_message(info, _evidence_map)
+        if _stalled and isinstance(_stall, dict) and _stall:
+            _detail = {k: v for k, v in _stall.items()
+                       if k != "stalled" and v is not None}
+            if _detail:
+                info["stall_evidence"] = _detail
     return attach_failure_context(
         info, last_known_event=last_known_event,
         original_task_id=original_task_id, original_event_seq=original_event_seq,

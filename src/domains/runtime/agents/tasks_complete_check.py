@@ -13,6 +13,9 @@ import json
 import logging
 import re
 
+from src.domains.runtime.agents.failure_info import (
+    ERROR_KIND_MISSING_TASKS_COMPLETE)
+
 _log = logging.getLogger("devops-bot")
 
 MISSING_TASKS_COMPLETE = "MissingTasksComplete"
@@ -197,6 +200,8 @@ def apply_missing_tasks_complete(info, *, messages, exit_code, agent_type) -> di
     original_message = str(info.get("message") or "")
     enriched = dict(info)
     enriched["error_type"] = MISSING_TASKS_COMPLETE
+    # Issue #6745：与挂起 / 进程退出并行的机器可读三态之一，下游按 error_kind 归因。
+    enriched["error_kind"] = ERROR_KIND_MISSING_TASKS_COMPLETE
     enriched["task_complete_calls"] = 0
     if summary:
         enriched["last_agent_message"] = summary

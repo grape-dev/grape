@@ -15150,3 +15150,20 @@ register_migration(
     domains=("runtime",),
     fn=_fn_external_sync_trigger_pipeline,
     post_check=_post_external_sync_trigger_pipeline,)
+
+# ===== Issue #6670：agent_tasks.recovery_attempts 统一恢复预算（202612140002）=====
+# no-session 与 no-progress 两条重派路径共用同一计数，避免一方上限被另一方悄悄消耗。
+# 新装库由 runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条登记式迁移补列。
+# 取号：202612130001 已被 issue6562-session-token-revoked-at 占用，202612140001 亦已占用，
+# 顺延取 202612140002，避免同号异名被台账判已执行而永久跳过。
+from src.domains.runtime.migrations.agent_tasks_recovery_attempts import (  # noqa: E402
+    add_recovery_attempts_column as _fn_agent_tasks_recovery_attempts,
+    verify_recovery_attempts_column as _post_agent_tasks_recovery_attempts,
+)
+register_migration(
+    version="202612140002",
+    name="issue6670-agent-tasks-recovery-attempts",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_recovery_attempts,
+    post_check=_post_agent_tasks_recovery_attempts,)

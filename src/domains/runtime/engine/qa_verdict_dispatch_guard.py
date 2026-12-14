@@ -8,6 +8,8 @@ from src.api.pipeline_constants import (
     QA_VERDICT_INFRA_ERROR,
 )
 from src.kernel.config import log
+from src.kernel.issue_ident import normalize_issue_ident
+from src.kernel.pr_scope import normalize_pr_number
 from src.kernel.sha_snapshot import MIN_SHA_LEN as _MIN_SHA_LEN
 
 REASON_VERDICT_ALIGNED = "qa_verdict_head_aligned"
@@ -121,7 +123,19 @@ REANCHOR_FIELD = "head_sha"
 
 
 def _normalize_pr(pr_number) -> str:
-    return str(pr_number or "").strip().lstrip("#")
+    """PR 号按数值归一：""/"0"/0/None/非数字都表示「无 PR」（Issue #6749）。
+
+    issue 级交办的 payload 用字符串 "0" 占位，若不归一会让门禁误把整仓
+    issue 级 QA 事件当成同一个 PR 的历史结论。
+    """
+    return normalize_pr_number(pr_number)
+
+
+def _payload_issue_number(payload) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    from src.domains.runtime.event_store import _payload_issue_number as _extract
+    return _extract(payload)
 
 
 def _sha_aligned(a: str, b: str) -> bool:
@@ -357,14 +371,21 @@ def ensure_pr_review_meta(payload: dict) -> dict:
     return out
 
 
-def latest_qa_verdict(repo_key: str, pr_number) -> dict:
+def latest_qa_verdict(repo_key: str, pr_number, issue_number=None) -> dict:
     _pr = _normalize_pr(pr_number)
-    if not (repo_key and _pr):
+    if not _pr:
+        _issue = normalize_issue_ident(issue_number) or "-"
+        log.info(f"qa verdict guard: skipped=no_pr (repo={repo_key or '-'} "
+                 f"issue=#{_issue}); no PR to align")
+        return {}
+    if not repo_key:
+        log.info("qa verdict guard: skipped=no_repo; no repo to look up verdict")
         return {}
     try:
         from src.domains.runtime.event_store import find_latest_qa_event_by_pr
 
-        evt = find_latest_qa_event_by_pr(repo_key, _pr)
+        evt = find_latest_qa_event_by_pr(
+            repo_key, _pr, issue_number=issue_number)
         if not evt:
             return {}
         from src.api.qa_gate import evaluate_qa_conclusion
@@ -392,6 +413,8 @@ def latest_qa_verdict(repo_key: str, pr_number) -> dict:
             "conclusion": conclusion,
             "head_sha": _event_head_sha(payload, result, summary),
             "pr_number": _pr,
+            "issue_number": _payload_issue_number(payload),
+            "created_at": str(evt.get("created_at") or ""),
             "round": event_round(payload, _idem_key, result, summary),
             "idempotency_key": _idem_key,
         }
@@ -474,6 +497,7 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
     out = {"action": "allow", "verdict": "", "verdict_seq": 0,
            "verdict_head_sha": "", "live_head_sha": "", "existing_seq": 0,
            "fresh_context": "", "procedure_intent": "", "reason": "",
+           "skipped": "", "verdict_issue_number": "", "verdict_created_at": "",
            "infra_cause": "", "infra_signal": "", "infra_duration": None,
            "infra_reason_code": "",
            "head_anchor_sha": "", "head_anchor_source": "",
@@ -481,15 +505,28 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
            "adopted_tip_sha": "", "pushed_commit_sha": "",
            "reanchor_field": ""}
     _pr = _normalize_pr(pr_number)
-    if not (repo_key and _pr):
+    _payload = dispatch_payload or {}
+    _issue = _payload_issue_number(_payload)
+    if not _pr:
+        out["skipped"] = "no_pr"
+        log.info(f"qa verdict guard: skipped=no_pr (repo={repo_key or '-'} "
+                 f"issue=#{_issue or '-'} pr={str(pr_number or '') or '-'}); "
+                 f"issue-level dispatch bypasses QA verdict alignment")
+        return out
+    if not repo_key:
+        out["skipped"] = "no_repo"
+        log.info(f"qa verdict guard: skipped=no_repo (issue=#{_issue or '-'} "
+                 f"pr=#{_pr}); no repo to look up verdict")
         return out
     try:
-        info = latest_qa_verdict(repo_key, _pr)
+        info = latest_qa_verdict(repo_key, _pr, issue_number=_issue)
         if not info:
             return out
         out.update(verdict=info.get("verdict") or "",
                    verdict_seq=int(info.get("seq") or 0),
                    verdict_head_sha=info.get("head_sha") or "",
+                   verdict_issue_number=info.get("issue_number") or _issue,
+                   verdict_created_at=info.get("created_at") or "",
                    infra_cause=info.get("infra_cause") or "",
                    infra_signal=info.get("infra_signal") or "",
                    infra_duration=info.get("infra_duration"),
@@ -499,6 +536,8 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
             # Issue #6133：infra 中断不是审查结论，不触发 coding 整改式重派；
             # 明确区分后交回重试 QA（可重试，非 fail）。
             log.info(f"qa verdict guard: infra_error seq={out['verdict_seq']} "
+                     f"issue=#{out['verdict_issue_number'] or '-'} "
+                     f"verdict_at={out['verdict_created_at'] or '-'} "
                      f"reason_code={out['infra_reason_code'] or '-'} "
                      f"(repo={repo_key} pr=#{_pr}); block coding remediation, retry qa")
             out["action"] = "block"

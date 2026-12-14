@@ -31,6 +31,11 @@ DEFAULT_NO_PROGRESS_RETRIES = 1
 
 DEFAULT_NO_PROGRESS_ENABLED = True
 
+#: Issue #6745：终态诊断随 errors 落库时使用的失败阶段标签——补偿路径据此把
+#: 无进展挂起与超时同进程退出区分开，无需再从文案反推。
+NO_PROGRESS_FAILURE_PHASE = "stalled"
+TIMEOUT_FAILURE_PHASE = "timeout"
+
 #: Issue #3741：连续相同 tool+input 指纹的步数阈值（0 = 关闭指纹判据）。
 #: 实测死循环表现为同一条 `sleep 115; tail ...; pgrep ...` 重复 43 次（约 115s/次），
 #: 8 步（约 15 分钟内）足以识别空转，又不至于把「正常重试同一命令两三次」误判。

@@ -641,6 +641,22 @@ def _failure_stderr_hint(result) -> str:
     return (_redact(_text) if _redact is not None else _text)[-2000:]
 
 
+def _report_error_evidence(result) -> list:
+    """失败/完成上报的错误证据：一手错误帧在前，合成诊断以 synthetic 标记在后。
+
+    旧 payload 只有文本 errors 时按合成诊断上报——没有结构化帧的文本不能冒充
+    一手失败证据，收口因此只按结构判断完成证据。
+    """
+    if not isinstance(result, dict):
+        return []
+    frames = list(result.get("error_frames") or [])
+    diagnostics = list(result.get("diagnostics") or [])
+    if not frames and not diagnostics:
+        diagnostics = [{"message": str(e), "synthetic": True}
+                       for e in (result.get("errors") or []) if str(e or "").strip()]
+    return frames + diagnostics
+
+
 def _probe_hermes_acp(cli_path: str, deadline=None) -> dict:
     if deadline is None:
         result = _probe_hermes_acp_once(cli_path)
@@ -5810,8 +5826,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 # 服务端回填 failure_info，可枚举归因而非仅靠文本匹配。
                                 await _do_report("failed", _err_msg, -1,
                                                  error_code=_result.get("_error_code"),
-                                                 task_errors=(_result.get("error_frames")
-                                                              or _result.get("errors") or []))
+                                                 task_errors=_report_error_evidence(_result))
                         elif _result is _TIMED_OUT:
                             # 超时：透传负数 exit_code，服务端死 session 检测（连续3次负数）才能触发。
                             # Issue #516 M2：保留 "timed out after" 签名（M3 观测聚合依赖），
@@ -5876,7 +5891,9 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # Issue #6696：信号终止归因随 fail/complete 上报为结构化帧，
                             # 服务端 failure_info 与重派判定都以它为准。
                             _term_attr = _result.get("termination_attribution")
-                            _task_errors_report = list(_result.get("error_frames") or _errs or [])
+                            # 一手错误帧与合成诊断结构化分列上报：收口据结构判断
+                            # 完成证据，不对诊断文本做匹配。
+                            _task_errors_report = _report_error_evidence(_result)
                             _term_summary = ""
                             if isinstance(_term_attr, dict) and _term_attr:
                                 from src.domains.runtime.agents.termination_attribution import (

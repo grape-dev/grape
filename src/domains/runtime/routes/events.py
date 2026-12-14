@@ -1,5 +1,6 @@
 """Events 路由：事件列表、详情、Event 对话（event-conversation-design.md）"""
 import asyncio
+import json
 import os
 from typing import Annotated
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
@@ -680,6 +681,11 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     from src.domains.runtime.event_store import get_agent_logs
     agent_logs, _agent_logs_truncated = get_agent_logs(seq)
 
+    _a2a_source_agent, _a2a_target_agent = "", ""
+    if row[3] in ("a2a_event", "cross_scene_handoff"):
+        from src.domains.runtime.a2a_event_identity import read_a2a_identity
+        _a2a_source_agent, _a2a_target_agent = read_a2a_identity(payload, row[5])
+
     result = {
         "seq": row[0],
         # Issue #4162：seq 作用域标注——本视图 seq 为本部署 events 表全局单调序号
@@ -693,6 +699,10 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         "title": row[6] or row[3],
         "actor": row[7] or "",
         "summary": row[8] or row[6] or row[3],
+        # Issue #6563：a2a_event/cross_scene_handoff 透出「移交来源 → 交办目标」，
+        # 历史事件缺字段时以 agent_type 作为目标兜底（来源不可判定返回空串）。
+        "source_agent": _a2a_source_agent,
+        "target_agent": _a2a_target_agent,
         "payload": payload,
         "status": row[10],
         "created_at": normalize_event_time(row[11]),
@@ -4891,18 +4901,30 @@ def list_events(owner: str, repo: str,
                 f"e.result, e.issue_id, "
                 f"(SELECT t.id FROM agent_tasks t WHERE t.event_seq=e.seq ORDER BY t.created_at DESC, t.id DESC LIMIT 1) AS task_id, "
                 f"{_rt_id_sub} AS runtime_id, "
-                f"(SELECT ar.name FROM agent_runtimes ar WHERE ar.id={_rt_id_sub}) AS runtime_name "
+                f"(SELECT ar.name FROM agent_runtimes ar WHERE ar.id={_rt_id_sub}) AS runtime_name, "
+                f"CASE WHEN e.event_type IN ('a2a_event','cross_scene_handoff') "
+                f"THEN e.payload ELSE NULL END AS a2a_payload "
                 f"FROM events e WHERE {where_sql} ORDER BY e.seq DESC LIMIT ? OFFSET ?",
                 params + [page_size, offset]
             )
             from src.domains.runtime.event_store import canonical_engine_type
-            events = [
-                {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "", "title": r[3] or r[1],
-                 "summary": r[4] or r[3] or r[1], "status": r[5], "created_at": normalize_event_time(r[6]),
-                 "result": r[7] or "", "issue_id": r[8] or "", "task_id": r[9] or "",
-                 "runtime_id": r[10] or None, "engine_type": canonical_engine_type(r[11])}
-                for r in c.fetchall()
-            ]
+            from src.domains.runtime.a2a_event_identity import read_a2a_identity
+            events = []
+            for r in c.fetchall():
+                _p = {}
+                _source_agent, _target_agent = "", ""
+                if r[1] in ("a2a_event", "cross_scene_handoff"):
+                    try:
+                        _p = json.loads(r[12] or "{}")
+                    except Exception:
+                        _p = {}
+                    _source_agent, _target_agent = read_a2a_identity(_p, r[2])
+                events.append(
+                    {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "", "title": r[3] or r[1],
+                     "summary": r[4] or r[3] or r[1], "status": r[5], "created_at": normalize_event_time(r[6]),
+                     "result": r[7] or "", "issue_id": r[8] or "", "task_id": r[9] or "",
+                     "runtime_id": r[10] or None, "engine_type": canonical_engine_type(r[11]),
+                     "source_agent": _source_agent, "target_agent": _target_agent})
         except Exception:
             return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
 

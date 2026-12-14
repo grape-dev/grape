@@ -3630,11 +3630,15 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
     # 却始终没有写 runtime_session_id（引擎进程压根没起来），此时回炉 queued 只会被同一个
     # worker 再 claim 一次再卡一遍 —— 用户看到的就是永久 running 且 agent 没有任何输出。
     # 用比 300s 宽限期更短的阈值单独判死，让故障更早暴露（引擎冷启动上界 90s 足够）。
-    CLAIM_NO_SESSION_FAIL_SECONDS = int(os.environ.get("CLAIM_NO_SESSION_FAIL_SECONDS", "90"))
+    from src.domains.runtime.agents.failure_info import (
+        ENGINE_START_FAILURE_ERROR_TYPE, claim_no_session_fail_seconds,
+        engine_start_failure_text)
+    CLAIM_NO_SESSION_FAIL_SECONDS = claim_no_session_fail_seconds()
     # 近期仍在上报消息的任务视为活跃，不参与孤儿回收（窗口需大于回收判定的静默容忍度）
     RECENT_MESSAGE_ACTIVE_SECONDS = int(os.environ.get("RUNTIME_RECENT_MESSAGE_ACTIVE_SECONDS", "180"))
     recovered, skipped_active, force_failed, skipped_young = [], [], [], []
     _fail_reason_by_tid: dict[str, str] = {}
+    _fail_error_type_by_tid: dict[str, str] = {}
     skipped_active_reason = {}
     with db_lock:
         c = db.cursor()
@@ -3642,17 +3646,25 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
         # 缺这一条时，长任务在两步之间静默超过回收窗口就被判孤儿、回炉重认领，
         # 再卡再回炉，循环里每轮都去抢同一行 events（实测 1205 lock wait timeout），
         # 事件因此永远停在 running，前端表现为「处理中」但没有任何产出。
+        from src.domains.runtime.engine.recovery_budget import (
+            has_recovery_budget, recovery_select_expr, table_columns)
+        _orphan_cols = table_columns(c)
+        _has_recovery = has_recovery_budget(_orphan_cols)
+        _recovery_expr = recovery_select_expr(_orphan_cols, "t")
         c.execute(
             "SELECT t.id, t.attempts, t.runtime_id, t.event_seq, t.started_at, t.created_at, "
             "COALESCE(t.runtime_session_id,''), "
-            "(SELECT MAX(m.created_at) FROM task_messages m WHERE m.task_id=t.id) "
+            "(SELECT MAX(m.created_at) FROM task_messages m WHERE m.task_id=t.id), "
+            "COALESCE(t.pool_tag,''), COALESCE(t.pool_agent_type,''), "
+            f"COALESCE(t.agent_type,''), {_recovery_expr} "
             "FROM agent_tasks t WHERE t.runtime_id=? AND t.status IN ('dispatched','running')",
             (runtime_id,))
         rows = c.fetchall()
         _seq_by_tid = {}
-        for tid, attempts, rid, ev_seq, _sa, _ca, _rs, _lm in rows:
+        for tid, attempts, rid, ev_seq, _sa, _ca, _rs, _lm, _pt, _pat, _at, _rec in rows:
             _seq_by_tid[tid] = ev_seq
-        for tid, attempts, rid, _ev_seq, started_at, created_at, _rsid, _last_msg in rows:
+        for (tid, attempts, rid, _ev_seq, started_at, created_at, _rsid, _last_msg,
+             _pool_tag, _pool_type, _agent_type, _recovery) in rows:
             # Issue #1750 P1-A：白名单命中 → worker 自报仍在跑，直接 skipped_active。
             # 位置在年龄闸门与活跃窗口之前（白名单优先级最高）：静默型长任务即使
             # 超龄且窗口内无消息，也绝不会被回炉。
@@ -3681,25 +3693,30 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
             # 「认领但从未启动会话」→ 直接判死，不进无限回炉（事件 #9733 实锤：
             # worker 认领后引擎进程没起来，runtime_session_id 恒空、task_messages 恒 0，
             # 回炉后同一 worker 再次认领再次卡住，用户侧表现为永久 running 且无任何输出）。
-            # 只在「已经回炉过一次（attempts>=1）仍无会话」时判死：首次无会话保留原有
-            # 孤儿回收语义（回炉 + attempts+1），避免改变 Issue #1750 基线锁定的行为。
-            if (not (_rsid or "").strip()) and (attempts or 0) >= 1 \
-                    and _age_seconds is not None \
+            # Issue #6507：超阈值首轮即判死——回队只会被同一引擎再认领再次卡住，
+            # 最终耗尽尝试；与 sweeper 的 sweep_no_session 同阈值、同文案、同归因。
+            if (not (_rsid or "").strip()) and _age_seconds is not None \
                     and _age_seconds >= CLAIM_NO_SESSION_FAIL_SECONDS:
-                c.execute(
+                _fail_txt = engine_start_failure_text(
+                    _age_seconds, CLAIM_NO_SESSION_FAIL_SECONDS)
+                # 代次守卫（started_at 快照）：sweeper 走独立连接并发处理同一行时，
+                # 本事务 SELECT 之后可能该行已被 sweeper 判死（status 变更）或被新 worker
+                # 重新 claim（started_at 变更）。rowcount=0 即放弃，避免重复判死与重复
+                # 归还 busy_slot（重复递减会让并发槽跌破真实占用）。
+                _upd = c.execute(
                     "UPDATE agent_tasks SET status='failed', attempts=?, "
-                    "result_text=?, completed_at=? WHERE id=? AND status IN ('dispatched','running')",
-                    ((attempts or 0) + 1,
-                     "claimed but the engine session never started "
-                     "(runtime_session_id empty; the worker never spawned the engine process)",
-                     _now.isoformat(), tid))
+                    "result_text=?, completed_at=? WHERE id=? "
+                    "AND status IN ('dispatched','running') AND COALESCE(started_at,'')=?",
+                    ((attempts or 0) + 1, _fail_txt, _now.isoformat(), tid,
+                     started_at or ""))
+                if not (getattr(_upd, "rowcount", 0) or 0):
+                    continue
                 if rid and rid > 0:
                     from src.domains.runtime.engine.service import release_busy_slot
                     release_busy_slot(rid, cursor=c)
                 force_failed.append(tid)
-                _fail_reason_by_tid[tid] = (
-                    "claimed but the engine session never started "
-                    "(runtime_session_id empty)")
+                _fail_reason_by_tid[tid] = _fail_txt
+                _fail_error_type_by_tid[tid] = ENGINE_START_FAILURE_ERROR_TYPE
                 continue
             # 年龄闸门（Issue #370）：started_at（NULL 兜底 created_at）距 now 不足
             # 宽限期 → 直接 skipped，防止刚派发的新任务被误判孤儿反复回炉。
@@ -3799,7 +3816,8 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
                 completed_at=datetime.now(timezone.utc).isoformat(),
                 result=f"{_reason}, 任务判死",
                 failure_info=build_failure_info(
-                    error_type="AttemptsExhausted", phase="recover",
+                    error_type=_fail_error_type_by_tid.get(tid, "AttemptsExhausted"),
+                    phase="recover",
                     message=_reason, exit_code=1))
         except Exception as e:
             log.warning(f"recover-orphans event writeback failed tid={tid}: {e}")
