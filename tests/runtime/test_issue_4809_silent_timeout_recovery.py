@@ -838,7 +838,8 @@ def test_default_kill_fn_normalizes_db_config_and_honors_provider_false(monkeypa
     ad = _FakeAdapter(result=False)
     _patch_kill_env(monkeypatch, ad)
 
-    assert sw._default_kill_fn({"provider_id": "p1", "sandbox_id": "sbx1"}) is False
+    assert sw._default_kill_fn({"provider_id": "p1", "sandbox_id": "sbx1"}) == (
+        False, "provider_returned_false")
     assert ad.normalized["endpoint"] == "https://cube.example"
     assert "name" not in ad.normalized, "生产侧不返回 name，不得伪造空串覆盖 adapter 默认"
     assert ad.provider.config["api_url"] == "https://cube.example"
@@ -856,7 +857,7 @@ def test_default_kill_fn_returns_true_only_when_provider_kill_succeeds(monkeypat
 
     ad = _FakeAdapter(result=True)
     _patch_kill_env(monkeypatch, ad)
-    assert sw._default_kill_fn({"provider_id": "p1", "sandbox_id": "sbx2"}) is True
+    assert sw._default_kill_fn({"provider_id": "p1", "sandbox_id": "sbx2"}) == (True, "")
     assert ad.provider.config["api_url"] == "https://cube.example"
 
 
@@ -866,12 +867,14 @@ def test_default_kill_fn_missing_config_or_adapter_is_false(monkeypatch):
     from src.domains.runtime.engine import sandbox_orphan_sweep as sw
 
     monkeypatch.setattr(mg, "sandbox_provider_kill_config", lambda pid: {})
-    assert sw._default_kill_fn({"provider_id": "p1", "sandbox_id": "sbx3"}) is False
+    assert sw._default_kill_fn({"provider_id": "p1", "sandbox_id": "sbx3"}) == (
+        False, "provider_config_missing")
 
     monkeypatch.setattr(mg, "sandbox_provider_kill_config", lambda pid: {
         "platform": "unknown", "endpoint": "x", "api_key": "k", "extra_config": {}})
     monkeypatch.setattr(backends, "get_adapter", lambda p: None)
-    assert sw._default_kill_fn({"provider_id": "p1", "sandbox_id": "sbx3"}) is False
+    assert sw._default_kill_fn({"provider_id": "p1", "sandbox_id": "sbx3"}) == (
+        False, "adapter_unavailable")
 
 
 # ── 续租回写台账（REQ-D03 活性信号写侧生产者） ──────────────────────────
