@@ -4445,9 +4445,6 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE repo_key=? AND (user_id IS NULL OR user_id='' OR user_id='0') "
         "AND (LOWER(assignee)=LOWER(?) OR LOWER(created_by)=LOWER(?)) "
         "ORDER BY id LIMIT ?"),
-    "issue_claim_user_id": (
-        "UPDATE issue SET user_id=? "
-        "WHERE id=? AND (user_id IS NULL OR user_id='' OR user_id='0')"),
 }
 
 
@@ -5145,7 +5142,8 @@ def apply_issue_vcs_existence_any(deleted_ids: list, restored_ids: list,
 # `issue.user_id` 在归因 miss 时落 0；该登录名后续解析成功时由 mgmt 台账
 # （`grape_t_user_attribution_pending`）驱动本原语回填历史归属。写留在本域（issue 归
 # runtime），调用方只传 (repo_key, login, user_id, limit) —— 三库拓扑不会 1146。
-# SQL 登记在上方 `_ANY_QUERIES`（`issue_unattributed_by_login` / `issue_claim_user_id`）。
+# 读候选用上方 `_ANY_QUERIES` 的 `issue_unattributed_by_login`；写语句是随批大小生成
+# 占位符的单条 `UPDATE ... WHERE id IN (...)`（无法静态登记），谓词与旧逐行语句逐字一致。
 
 
 def backfill_issue_user_id_by_login(repo_key: str, login: str, user_id: Any,

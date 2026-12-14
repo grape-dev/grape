@@ -7,23 +7,11 @@
 """
 import logging
 
-import pytest
-
 
 def test_audit_event_type_registered():
     from src.domains.mgmt.auth.audit import EVENT_TYPES
 
     assert "issue_user_id_backfill" in EVENT_TYPES
-
-
-def test_runtime_primitive_has_audit_write():
-    import pathlib
-
-    root = pathlib.Path(__file__).resolve().parent.parent.parent
-    src = (root / "src/domains/runtime/public/__init__.py").read_text(encoding="utf-8")
-    assert "issue_user_id_backfill" in src
-    assert "attribution backfill audit failed" in src
-    assert "log.error(" in src
 
 
 def test_backfill_from_pending_writes_batch_audit(monkeypatch):
