@@ -31,7 +31,7 @@
    - 对每个候选 `finalize_folded_issue`。
 2. `resolve_folded_issues`：
    - PR 侧 `folded-in:` 单行解析（遇换行终止，防跨行吞数字）；
-   - Issue 侧本地 `task_description`（active/processing，LIMIT 有界，Python 侧解析 `folded-into`）；
+   - Issue 侧本地 `task_description`（active/processing 且描述含 `folded-into`，SQL 内先过滤后 `ORDER BY issue_number LIMIT` 有界，Python 侧解析承载 PR）；
    - 仅返回本地存在且仍可变（active/processing）的 Issue。
 3. `finalize_folded_issue`：
    - 已有 `closed` 终结行 → `noop:already_terminal`；

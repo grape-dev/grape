@@ -135,6 +135,8 @@
 
 - `_FOLD_LOCAL_SCAN_LIMIT = 200`（`src/domains/runtime/pr_issue_auto_close.py`，
   Issue #2075 折叠候选本地反查上限，无 env 覆盖，改值须发版）：
+  窗口口径：SQL 内先按 `folded-into` 过滤再 `ORDER BY issue_number LIMIT`，上限只
+  作用于已命中行，非折叠行不挤占窗口；仅在单仓折叠候选本身超上限时截断并记 warning。
   <undecided: 需要每仓折叠候选基数与反查耗时实测来收敛上限
   （过小→候选漏检，过大→merge 事件扫描放大）>。
   当前 200 为临时工作值。

@@ -260,13 +260,17 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
             _ids = [int(r[0]) for r in rows]
             if capacity_cache is None:
                 facts = _slot_map(cursor, _ids)
-                return any(facts.get(eid, True) for eid in _ids)
-            missing = [eid for eid in _ids if eid not in capacity_cache]
-            if missing:
-                facts = _slot_map(cursor, missing)
-                for eid in missing:
-                    capacity_cache[eid] = facts.get(eid, True)
-            return any(capacity_cache.get(eid, True) for eid in _ids)
+            else:
+                missing = [eid for eid in _ids if eid not in capacity_cache]
+                if missing:
+                    fetched = _slot_map(cursor, missing)
+                    # 读失败返回空：不写本轮缓存，留给下一任务重试，避免一次瞬时
+                    # 失败把该引擎整轮固化为 fail-open。
+                    if fetched:
+                        for eid in missing:
+                            capacity_cache[eid] = fetched.get(eid, True)
+                facts = capacity_cache
+            return any(facts.get(eid, True) for eid in _ids)
         except Exception as _ce:  # noqa: BLE001
             log.debug(f"queue_starve: capacity probe fail-open tag={tag}: {_ce}")
             return True

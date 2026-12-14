@@ -134,6 +134,16 @@ def test_issue_side_only_marker_is_resolved_locally():
     assert _issue_row(4002)[0] == "completed"
 
 
+def test_folded_marker_survives_full_active_window():
+    # 非折叠行先塞满扫描窗口、折叠标记排在最后：若 SQL 先 LIMIT 再过滤，
+    # 该候选会被截断漏检 —— 正是 #2075 要消除的被折叠 Issue 静默漏关。
+    for n in range(4100, 4100 + pac._FOLD_LOCAL_SCAN_LIMIT + 5):
+        _insert_issue(n, description=f"ordinary issue {n}")
+    _insert_issue(9999, description="folded-into: 611")
+
+    assert pac._local_folded_candidates(RK, 611) == {"9999"}
+
+
 def test_unmerged_pr_leaves_issue_untouched():
     _insert_issue(4003, description="folded-into: 777")
     fake = _FakeClient(merged=False, body="folded-in: #4003")

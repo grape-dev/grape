@@ -285,11 +285,13 @@ _FOLD_ACTIVE_STATUSES = (_PENDING, _CLOSING, _NOTIFIED, _CLOSED)
 _FOLD_MUTABLE_STATUSES = ("active", "processing")
 _FOLD_BLOCKED_STAGES = ("done", "pending_review", "cancelled", "awaiting_input")
 # Issue 侧本地反查的上限：折叠单是 PR 侧显式声明的有限集合，不随 issue 表全量增长。
+# 窗口口径：SQL 内先按 folded-into 过滤再 LIMIT，非折叠行不挤占窗口（折叠标记落在
+# 任意位置都能进入）；仅在单仓折叠候选本身超过上限时截断，并记 warning 留痕。
 #
 # 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
 #   1. 取值来源：本批新增（Issue #2075 折叠终结），非既有配置迁移
 #   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
-#   3. 影响面：本地反查折叠候选的扫描上限；过小漏掉靠后的 folded-into 候选，
+#   3. 影响面：单仓 folded-into 候选的扫描上限；过小漏掉靠后的折叠候选，
 #      过大把 merge 事件放大成对 issue 表的深扫
 #   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
 #   5. 定案证据：<undecided: 需要每仓折叠候选基数与反查耗时实测来收敛上限
@@ -487,9 +489,10 @@ def _local_folded_candidates(repo_key: str, carrier_pr: str,
     """本地反查声明了 ``folded-into:<carrier_pr>`` 的 Issue 号（不读 VCS）。
 
     Issue 侧标记可能写在描述或评论里；本地只掌握描述（``task_description``），
-    因此本地扫描只覆盖描述形态，PR 侧 ``folded-in:`` 仍是主来源。查询按
-    ``repo_key`` + ``active/processing`` 取有界行后再在内存解析 ``folded-into``，
-    不使用前导通配 LIKE（其谓词无法走索引），也不做逐条 VCS 拉取。
+    因此本地扫描只覆盖描述形态，PR 侧 ``folded-in:`` 仍是主来源。查询在 SQL 内先按
+    ``folded-into`` 过滤再取有界行，``LIMIT`` 只作用于已命中行，非折叠行不挤占窗口；
+    ``ORDER BY issue_number`` 让窗口内候选确定，再在内存按承载 PR 精确解析。不做
+    逐条 VCS 拉取。
     """
     found: set = set()
     carrier = _strip_num(carrier_pr)
@@ -500,11 +503,15 @@ def _local_folded_candidates(repo_key: str, carrier_pr: str,
             rows = db.cursor().execute(
                 "SELECT issue_number, task_description FROM issue "
                 "WHERE repo_key=? AND status IN ('active','processing') "
-                "LIMIT ?",
+                "AND LOWER(task_description) LIKE '%folded-into%' "
+                "ORDER BY issue_number LIMIT ?",
                 (repo_key, _FOLD_LOCAL_SCAN_LIMIT)).fetchall() or []
     except Exception as e:  # noqa: BLE001
         log.warning(f"fold-terminal: local candidate scan failed {repo_key}: {e}")
         rows = []
+    if len(rows) >= _FOLD_LOCAL_SCAN_LIMIT:
+        log.warning(f"fold-terminal: local folded-into candidates hit scan limit "
+                    f"{_FOLD_LOCAL_SCAN_LIMIT} for {repo_key}; later rows may be missed")
     for row in rows:
         if carrier in parse_folded_into(row[1]):
             num = _strip_num(native_issue_number(row[0]))
@@ -588,14 +595,16 @@ def _mark_fold(repo_key: str, carrier_pr: str, issue_number, status: str,
 
 
 def _audit_fold(repo_key: str, issue_number, carrier_pr: str, source: str,
-                *, status: str, status_from: str, status_to: str,
+                *, transition: str, status_from: str, status_to: str,
                 outcome: str = "ok") -> None:
     """把折叠终结的状态迁移写入审计链（事件类型须在 ``EVENT_TYPES`` 登记）。
 
     自动关闭与人工关闭在事后必须可区分，且要能定位是哪一轮 merge 重放触发；
-    ``log`` 文本会随日志轮转丢失，因此状态迁移与终态各落一条审计。``outcome``
-    区分本次迁移是全部落地（``ok``）、失败回退（``failed``）还是部分完成待重试
-    （``partial``），使失败路径也能从审计链还原，不只在日志里一闪而过。
+    ``log`` 文本会随日志轮转丢失，因此状态迁移与终态各落一条审计。``transition``
+    是本次审计的语义标签（``completed``/``done``/``failed``/``notified``），与
+    ``status_to``（终结行落库状态）可不同；``outcome`` 区分本次迁移是全部落地
+    （``ok``）、失败回退（``failed``）还是部分完成待重试（``partial``），使失败
+    路径也能从审计链还原，不只在日志里一闪而过。
     """
     try:
         from src.domains.mgmt.public import log_audit
@@ -604,7 +613,7 @@ def _audit_fold(repo_key: str, issue_number, carrier_pr: str, source: str,
             "issue_number": str(issue_number or ""),
             "carrier_pr": _strip_num(carrier_pr),
             "source": source or "",
-            "status": status or "",
+            "status": transition or "",
             "status_from": status_from or "",
             "status_to": status_to or "",
             "outcome": outcome or "ok",
@@ -754,19 +763,19 @@ def finalize_folded_issue(repo_key: str, issue_number, carrier_pr: str,
                 affected = 0
             if affected <= 0:
                 _mark_fold(repo_key, carrier, num, _FAILED, source)
-                _audit_fold(repo_key, num, carrier, source, status="failed",
+                _audit_fold(repo_key, num, carrier, source, transition="failed",
                             status_from=row.get("status") or "",
                             status_to=_FAILED, outcome="failed")
                 log.warning(f"fold-terminal: state update failed {repo_key}/#{num} "
                             f"PR#{carrier}, marker left retryable")
                 out["status"] = "noop:state_update_failed"
                 return out
-            _audit_fold(repo_key, num, carrier, source, status="completed",
+            _audit_fold(repo_key, num, carrier, source, transition="completed",
                         status_from=row.get("status") or "",
                         status_to="completed")
         if not _fold_terminal_comment(client, num, carrier):
             _mark_fold(repo_key, carrier, num, _FAILED, source)
-            _audit_fold(repo_key, num, carrier, source, status="failed",
+            _audit_fold(repo_key, num, carrier, source, transition="failed",
                         status_from="completed", status_to=_FAILED,
                         outcome="partial")
             out["status"] = "partial:comment_failed"
@@ -774,13 +783,13 @@ def finalize_folded_issue(repo_key: str, issue_number, carrier_pr: str,
         _mark_fold(repo_key, carrier, num, _NOTIFIED, source)
     if not _close_vcs_issue(client, num):
         # 保持 notified：本地与评论已完成，后续事件只重试关闭，不重复评论。
-        _audit_fold(repo_key, num, carrier, source, status=_NOTIFIED,
+        _audit_fold(repo_key, num, carrier, source, transition=_NOTIFIED,
                     status_from=_NOTIFIED, status_to=_NOTIFIED,
                     outcome="partial")
         out["status"] = "partial:close_failed"
         return out
     if _mark_fold(repo_key, carrier, num, _CLOSED, source):
-        _audit_fold(repo_key, num, carrier, source, status="done",
+        _audit_fold(repo_key, num, carrier, source, transition="done",
                     status_from=_NOTIFIED, status_to=_CLOSED)
     log.info(f"fold-terminal: finalized {repo_key}/#{num} by PR #{carrier} "
              f"(source={source})")
