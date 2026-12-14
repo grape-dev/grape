@@ -587,25 +587,26 @@ def _mark_fold(repo_key: str, carrier_pr: str, issue_number, status: str,
         return False
 
 
-def _audit_fold(event_type: str, repo_key: str, issue_number, carrier_pr: str,
-                source: str, *, status_from: str, status_to: str) -> None:
-    """把折叠终结的状态迁移写入审计链。
+def _audit_fold(repo_key: str, issue_number, carrier_pr: str, source: str,
+                *, status: str, status_from: str, status_to: str) -> None:
+    """把折叠终结的状态迁移写入审计链（事件类型须在 ``EVENT_TYPES`` 登记）。
 
     自动关闭与人工关闭在事后必须可区分，且要能定位是哪一轮 merge 重放触发；
     ``log`` 文本会随日志轮转丢失，因此状态迁移与终态各落一条审计。
     """
     try:
         from src.domains.mgmt.public import log_audit
-        log_audit(event_type, detail={
+        log_audit("folded_issue_finalize", detail={
             "repo_key": repo_key or "",
-            "issue_number": native_issue_number(issue_number),
+            "issue_number": str(issue_number or ""),
             "carrier_pr": _strip_num(carrier_pr),
             "source": source or "",
+            "status": status or "",
             "status_from": status_from or "",
             "status_to": status_to or "",
         })
     except Exception as e:  # noqa: BLE001 - 审计失败不阻断已落地的终结
-        log.warning(f"fold-terminal: audit {event_type} failed "
+        log.warning(f"fold-terminal: audit {status_to} failed "
                     f"{repo_key}/#{issue_number} PR#{carrier_pr}: {e}")
 
 
@@ -753,8 +754,8 @@ def finalize_folded_issue(repo_key: str, issue_number, carrier_pr: str,
                             f"PR#{carrier}, marker left retryable")
                 out["status"] = "noop:state_update_failed"
                 return out
-            _audit_fold("issue_folded_terminal_state", repo_key, num, carrier,
-                        source, status_from=row.get("status") or "",
+            _audit_fold(repo_key, num, carrier, source, status="completed",
+                        status_from=row.get("status") or "",
                         status_to="completed")
         if not _fold_terminal_comment(client, num, carrier):
             _mark_fold(repo_key, carrier, num, _FAILED, source)
@@ -766,18 +767,10 @@ def finalize_folded_issue(repo_key: str, issue_number, carrier_pr: str,
         out["status"] = "partial:close_failed"
         return out
     if _mark_fold(repo_key, carrier, num, _CLOSED, source):
-        _audit_fold("issue_folded_terminal_closed", repo_key, num, carrier,
-                    source, status_from=_NOTIFIED, status_to=_CLOSED)
+        _audit_fold(repo_key, num, carrier, source, status="done",
+                    status_from=_NOTIFIED, status_to=_CLOSED)
     log.info(f"fold-terminal: finalized {repo_key}/#{num} by PR #{carrier} "
              f"(source={source})")
-    try:
-        from src.domains.mgmt.public import log_audit as _log_audit
-        _log_audit("folded_issue_finalize",
-                   detail={"repo_key": repo_key, "issue_number": num,
-                           "carrier_pr": carrier, "source": source,
-                           "status": "done"})
-    except Exception:  # noqa: BLE001 - 审计失败不阻断终结
-        log.warning(f"fold-terminal: audit log failed for {repo_key}/#{num}")
     out["status"] = "done"
     return out
 
