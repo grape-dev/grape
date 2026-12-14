@@ -87,11 +87,11 @@ def _first_sentence(context: str) -> str:
     return text[:cut][:300]
 
 
-_TIER_ORDER = ("explicit", "directive", "weak")
+_TIER_ORDER = ("explicit", "directive")
 
 
 def _candidate_tiers(context: str) -> dict[str, list[str]]:
-    tiers: dict[str, list[str]] = {"explicit": [], "directive": [], "weak": []}
+    tiers: dict[str, list[str]] = {"explicit": [], "directive": []}
 
     def _add(tier: str, name: str) -> None:
         _n = _norm(name).strip(".-")
@@ -105,16 +105,12 @@ def _candidate_tiers(context: str) -> dict[str, list[str]]:
     for m in _NAMED_MARKER_RE.finditer(text):
         _add("explicit", m.group(1))
     head = _first_sentence(text)
-    head_lstripped = head.lstrip()
     lowered = head.lower()
     for m in _SKILL_TOKEN_RE.finditer(head):
         token = m.group(0)
         tail = lowered[m.end():m.end() + 12]
         if any(tail.lstrip().startswith(w) for w in _DIRECTIVE_WORDS):
             _add("directive", token)
-        # 弱候选只在首句句首出现时兜底，避免正文顺带提及（如「沿用 xxx」）被误当点名。
-        if ("-" in token or "_" in token) and head_lstripped.startswith(token):
-            _add("weak", token)
     return tiers
 
 
