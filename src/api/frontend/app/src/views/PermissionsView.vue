@@ -112,8 +112,16 @@
                 <option v-for="r in roles" :key="r.code" :value="r.code">{{ r.name_zh || r.code }}</option>
               </select>
             </div>
+            <div class="srow">
+              <label>作用范围</label>
+              <select v-model="grantKind" class="ipt">
+                <option value="org">本组织</option>
+                <option value="repo">指定仓库</option>
+              </select>
+              <input v-if="grantKind === 'repo'" v-model.trim="grantRepo" class="ipt" list="orgRepoList" placeholder="仓库名" />
+            </div>
             <div class="perm-actions">
-              <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode" @click="grantSelected">授权</button>
+              <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo)" @click="grantSelected">授权</button>
             </div>
           </div>
 
@@ -265,6 +273,8 @@ const picked = ref([])
 const roleDetail = ref(null)
 const grantRoleCode = ref('')
 const grantMember = ref('')
+const grantKind = ref('org')
+const grantRepo = ref('')
 const keyEditorOpen = ref(false)
 const orgVerifyMember = ref('')
 const orgVerifyCap = ref('')
@@ -310,7 +320,8 @@ function grouped(list) {
 }
 
 function scopeOf(kind, repo) {
-  return kind === 'repo' ? `org:${orgId.value}/repo:${repo}` : `org:${orgId.value}`
+  if (kind === 'repo') return repo ? `org:${orgId.value}/repo:${repo}` : ''
+  return `org:${orgId.value}`
 }
 function memberGrants(uid) {
   return bindings.value.filter((b) => b.subject_ref === `grape:${uid}` && b.status === 'active')
@@ -385,9 +396,11 @@ function copyRole(code) {
 }
 async function grantSelected() {
   if (!grantMember.value || !grantRoleCode.value) return
+  const scope = scopeOf(grantKind.value, grantRepo.value)
+  if (!scope) return
   await call('POST', '/authz/bindings', {
     op: 'grant', subject: `grape:${grantMember.value}`, bundle: grantRoleCode.value,
-    scope: `org:${orgId.value}`, org_id: orgId.value,
+    scope, org_id: orgId.value,
   })
   grantRoleCode.value = ''
   await loadOrg()
