@@ -37,6 +37,10 @@ HEALTH_OTHER = "other"
 HEALTHS = (HEALTH_OK, HEALTH_EXPIRED, HEALTH_DENIED, HEALTH_EXPIRING,
            HEALTH_UNKNOWN, HEALTH_OTHER)
 
+#: 域侧 (credential_health.py) 用 "valid"，指标侧统一收口到 "ok"——同一健康态
+#: 不能落到 other，否则健康序列缺失、告警无法按 health 聚合。
+_ALIASES = {"valid": HEALTH_OK}
+
 #: provider / repo label 的长度上界（与库列宽同口径：provider VARCHAR(32)，repo 191）
 _LABEL_MAX_LEN = 32
 _REPO_LABEL_MAX_LEN = 191
@@ -78,6 +82,7 @@ def reset_for_tests() -> None:
 
 def _norm_health(health: Any) -> str:
     h = str(health or "").strip().lower()
+    h = _ALIASES.get(h, h)
     return h if h in HEALTHS else HEALTH_OTHER
 
 

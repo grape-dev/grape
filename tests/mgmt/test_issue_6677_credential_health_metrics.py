@@ -87,3 +87,21 @@ def test_alert_rule_parses_and_targets_metric():
     # 启动期确实注册了收集器
     obs = (ROOT / "src/domains/insight/observability/__init__.py").read_text(encoding="utf-8")
     assert "_install_credential_health_metrics(registry)" in obs
+
+def test_domain_valid_is_folded_to_ok():
+    """域侧 push_credential_health 用 "valid"；指标 must 收口到 ok（架构 C1）。"""
+    from prometheus_client import CollectorRegistry
+    from src.kernel import credential_health_metrics as m
+
+    m.reset_for_tests()
+    reg = CollectorRegistry()
+    assert m.install(reg)
+    m.record("gitcode", "valid")
+    samples = {}
+    for metric in reg.collect():
+        if metric.name == "grape_credential_health":
+            for s in metric.samples:
+                if s.name.endswith("_total"):
+                    samples.update(s.labels)
+                    assert s.labels.get("health") != "other", f"valid 落到 other: {s.labels}"
+    assert any(k == "health" for k in (samples or {}))
