@@ -739,6 +739,17 @@ def compute_skill_drift(skill_dir: str, baseline_dir: str) -> dict:
                             "kind": "baseline_unavailable"}}
     base_manifest = collect_manifest(baseline_dir)
     extra = sorted(set(pkg_manifest) - set(base_manifest))
+    # 平台同步链回填的仓库根共享片段（如 references/temp-dir-snippet.md）：
+    # 被本包 SKILL.md 引用、包内实际存在，但基线副本尚未回填 → 属平台补齐，不是技能
+    # 自造内容，不计入漂移新增（否则跨机物化会被 content_mismatch 拦下）。
+    if extra:
+        cited = set()
+        for ref in parse_skill_md_references(os.path.join(skill_dir, "SKILL.md")):
+            try:
+                cited.add(_normalize_rel_path(ref))
+            except ValueError:
+                continue
+        extra = [e for e in extra if not (e.startswith("references/") and e in cited)]
     missing = sorted(set(base_manifest) - set(pkg_manifest))
     base_version = read_skill_version(baseline_dir)
     kind = _version_kind(pkg_version, base_version, bool(extra or missing))
