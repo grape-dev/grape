@@ -24056,6 +24056,59 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/runtime/credentials/{cid}/worker-instances": {
+      "get": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Active worker instances by credential",
+        "description": "Worker instances currently holding a lease under one credential (Issue #6759). Operators and dispatch read which hosts/workdirs/pids share the credential, so a same-credential identity conflict is visible without scanning Worker or server logs.",
+        "operationId": "runtime_credential_worker_instances",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/runtime/engine-onboarding": {
       "get": {
         "tags": [
@@ -37948,6 +38001,31 @@
             "type": "object",
             "title": "Probe Results",
             "default": {}
+          },
+          "instance_id": {
+            "type": "string",
+            "title": "Instance Id",
+            "default": ""
+          },
+          "device_name": {
+            "type": "string",
+            "title": "Device Name",
+            "default": ""
+          },
+          "host_name": {
+            "type": "string",
+            "title": "Host Name",
+            "default": ""
+          },
+          "workdir": {
+            "type": "string",
+            "title": "Workdir",
+            "default": ""
+          },
+          "pid": {
+            "type": "integer",
+            "title": "Pid",
+            "default": 0
           }
         },
         "type": "object",
@@ -38167,6 +38245,31 @@
             "type": "object",
             "title": "Probe Results",
             "default": {}
+          },
+          "instance_id": {
+            "type": "string",
+            "title": "Instance Id",
+            "default": ""
+          },
+          "device_name": {
+            "type": "string",
+            "title": "Device Name",
+            "default": ""
+          },
+          "host_name": {
+            "type": "string",
+            "title": "Host Name",
+            "default": ""
+          },
+          "workdir": {
+            "type": "string",
+            "title": "Workdir",
+            "default": ""
+          },
+          "pid": {
+            "type": "integer",
+            "title": "Pid",
+            "default": 0
           },
           "engine_uids": {
             "items": {
@@ -39979,6 +40082,26 @@
             "type": "array",
             "title": "Local Skills",
             "default": []
+          },
+          "instance_id": {
+            "type": "string",
+            "title": "Instance Id",
+            "default": ""
+          },
+          "host_name": {
+            "type": "string",
+            "title": "Host Name",
+            "default": ""
+          },
+          "workdir": {
+            "type": "string",
+            "title": "Workdir",
+            "default": ""
+          },
+          "pid": {
+            "type": "integer",
+            "title": "Pid",
+            "default": 0
           }
         },
         "type": "object",
@@ -42431,6 +42554,7 @@
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
+      "/api/runtime/credentials/{cid}/worker-instances",
       "/api/runtime/runtimes/{runtime_id}/broadcast",
       "/api/runtime/sandbox-lifecycle-events",
       "/api/scenes/market/wishes",
@@ -42610,7 +42734,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 454,
+  "x-endpoint-count": 455,
   "x-groups": [
     "a2a",
     "agents",

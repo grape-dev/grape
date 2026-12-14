@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 454,
-  "min_endpoint_count": 408,
+  "endpoint_count": 455,
+  "min_endpoint_count": 409,
   "groups": [
     "a2a",
     "agents",

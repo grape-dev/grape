@@ -9894,6 +9894,12 @@ register_migration(
     fn=_fn_run_id_registry,
     post_check=_postcheck_run_id_registry,
 )
+# Issue #6759：同一凭据下活跃 Worker 实例与租约台账。register 逐实例登记并检测
+# 身份冲突，heartbeat 续租；注册式建表（同 #4385/#4913 判例，只进冻结老轨对存量库无效）。
+from src.domains.runtime.migrations.worker_instances_table import (
+    MIGRATION as _M_WORKER_INSTANCES,
+)
+register_migration(**_M_WORKER_INSTANCES)
 def _fn_platform_webhook_declaration_columns() -> None:
     """F-C（Issue #5302）：webhook 五个声明位落平台行（唯一可写事实）。
 

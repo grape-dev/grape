@@ -480,16 +480,39 @@ class RuntimeClient:
                 delay = min(delay * 2, 64)
                 attempt += 1
 
+    def _worker_instance_identity(self) -> dict:
+        """Identity this Worker process reports to the server (Issue #6759).
+
+        A credential is shared by every Worker started with the same token; the
+        host + working-directory key lets the server tell those instances apart and
+        name them when they overwrite each other's device/engine registration.
+        """
+        cached = getattr(self, "_worker_instance_identity_cache", None)
+        if cached:
+            return cached
+        try:
+            from src.domains.runtime.engine.worker_instances import local_instance_identity
+            identity = local_instance_identity()
+        except Exception as _e:
+            log.debug(f"worker instance identity unavailable: {_e}")
+            return {}
+        self._worker_instance_identity_cache = identity
+        return identity
+
     async def register(self, runtimes: list[dict], device_name: str = "",
                        cli_version: str = "", local_skills: list[dict] | None = None,
                        provider: str = "") -> tuple[list[int], str]:
         payload = {"device_name": device_name, "cli_version": cli_version,
                    "runtimes": attach_env_visibility(runtimes)}
+        payload.update(self._worker_instance_identity())
         if local_skills is not None:
             payload["local_skills"] = local_skills
         if provider:
             payload["provider"] = provider
         data = await self._request("POST", "/api/runtime/register", payload)
+        for _conflict in ((data or {}).get("instance_conflicts") or []):
+            if isinstance(_conflict, dict) and _conflict.get("message"):
+                log.warning("worker_identity_conflict: " + str(_conflict["message"]))
         if not data:
             return [], ""
         _detail = [r for r in (data.get("runtimes") or []) if isinstance(r, dict)]
@@ -755,6 +778,7 @@ class RuntimeClient:
             return None
         runtime_ids = _valid_ids
         payload = {"runtime_ids": runtime_ids}
+        payload.update(self._worker_instance_identity())
         if log_lines:
             payload["log_lines"] = log_lines
         if metrics:

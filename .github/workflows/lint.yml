@@ -1483,3 +1483,9 @@ jobs:
         # 都会静默（误杀真实在跑任务/漏扫最新孤儿）。与 PR 描述「测试」段同一组命令。
         run: |
           python -m pytest -q tests/runtime/test_issue_4809_silent_timeout_recovery.py
+      - name: "Same-credential worker identity conflict / lease regression (issue #6759)"
+        # Issue #6759：同凭据多 Worker 身份冲突诊断与实例租约台账套件此前只在本地跑，
+        # 本 job 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中——实例键派生、
+        # 注册冲突回包、租约续期/过期清理与活跃实例查询面任一回归都无人发现。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6759_worker_identity_conflict.py
