@@ -1,14 +1,14 @@
 /*
- * Issue #6161 — 已托管项目补齐「解除托管」入口、影响说明与帮助文档（源码级断言）
+ * Issue #6768 — 移除「我的项目」列表页「解除托管」入口，能力收敛到项目设置页并加二次确认
  *
  * 运行：node tests/js/test_issue_6161_unhost_entry.js
  *
  * 锁 5 件事：
- *   1. 仓库列表已托管卡片渲染「解除托管」按钮（danger 样式、@click.stop 接线 unhostRepo）；
- *   2. 解除托管复用 /repos/remove，且带 repo_key/provider 做同名仓跨平台隔离；
- *   3. 确认文案说明解除 webhook/授权 + 数据清理且不可恢复，zh/en 键集合一致；
- *   4. #repos 提供可跳转的帮助说明入口，指向 FAQ 取消托管步骤；
- *   5. FAQ 源文件与生成的 help.html 均包含 GitHub/GitCode 取消托管步骤与入口说明。
+ *   1. #repos 列表页不再渲染「解除托管」按钮与帮助入口，也不再接线解除托管；
+ *   2. zh/en repos.json 不再保留 unhost_btn / unhost_help_link，且键集合一致；
+ *   3. 项目设置页解除托管仍复用 /repos/remove，并带 repo_key/provider 做同名仓跨平台隔离；
+ *   4. 项目设置页改为输入完整仓库名（repo.fullName）的二次确认，不符时无法确认；
+ *   5. FAQ 源文件与生成的 help.html 均只声明「项目设置」入口。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -41,69 +41,76 @@ function check(name, fn) {
   passed++;
   console.log('  ✓ ' + name);
 }
+function q14Section(text) {
+  const start = text.indexOf('### Q14');
+  if (start < 0) return '';
+  const next = text.indexOf('\n### ', start + 1);
+  return next < 0 ? text.slice(start) : text.slice(start, next);
+}
+function collectKeys(obj, prefix) {
+  const out = [];
+  Object.keys(obj).forEach(function (k) {
+    const p = prefix ? prefix + '.' + k : k;
+    out.push(p);
+    if (obj[k] && typeof obj[k] === 'object' && !Array.isArray(obj[k])) {
+      out.push.apply(out, collectKeys(obj[k], p));
+    }
+  });
+  return out.sort();
+}
 
-check('已托管卡片渲染「解除托管」按钮（danger 样式 + unhostRepo 接线）', function () {
+check('列表页不再渲染解除托管按钮与帮助入口', function () {
+  assert.ok(!/project-card-btn-danger/.test(VIEW), '列表页不应残留 danger 解除托管按钮样式');
+  assert.ok(!/unhostRepo/.test(VIEW), '列表页不应残留 unhostRepo 接线');
+  assert.ok(!/unhostingRepo/.test(VIEW), '列表页不应残留 unhostingRepo 状态');
+  assert.ok(!/unhostHelpUrl/.test(VIEW), '列表页不应残留 unhostHelpUrl 常量');
+  assert.ok(!/unhost_help_link/.test(VIEW), '列表页不应残留帮助入口文案');
+  assert.ok(!/repos\.managed\.unhost_btn/.test(VIEW), '列表页不应残留解除托管按钮文案');
+});
+
+check('zh/en repos.json 删除列表入口词条且键集合一致', function () {
+  assert.ok(!('unhost_btn' in ZH.managed), 'zh managed 不应保留 unhost_btn');
+  assert.ok(!('unhost_btn' in EN.managed), 'en managed 不应保留 unhost_btn');
+  assert.ok(!('unhost_help_link' in ZH.lobby), 'zh lobby 不应保留 unhost_help_link');
+  assert.ok(!('unhost_help_link' in EN.lobby), 'en lobby 不应保留 unhost_help_link');
+  assert.deepStrictEqual(collectKeys(ZH, ''), collectKeys(EN, ''), 'zh/en repos 键集合应一致');
+});
+
+check('项目设置解除托管复用 /repos/remove，带 repo_key/provider 做同名仓隔离', function () {
   assert.ok(
-    /<button\s+v-if="r\.is_hosted"\s+class="project-card-btn project-card-btn-danger"[\s\S]{0,260}@click\.stop="unhostRepo\(r, \$event\)"[\s\S]{0,80}t\('repos\.managed\.unhost_btn'\)/.test(
-      VIEW
+    /G\.API\.post\('\/repos\/remove',\s*\{[^}]*full_name:\s*fullName,[^}]*repo_key:\s*_repoKey\(\),[^}]*provider:\s*_repoProvider\(\)/.test(
+      SETTINGS
     ),
-    '已托管卡片应有 danger「解除托管」按钮并接线 unhostRepo(r, $event)'
-  );
-  assert.ok(/unhostingRepo === repoIdentity\(r\)/.test(VIEW),
-    '解除托管按钮应在在途请求期间禁用（unhostingRepo 守卫）');
-});
-
-check('解除托管复用 /repos/remove，带 repo_key/provider 做同名仓隔离', function () {
-  assert.ok(/G\.API\.post\('\/repos\/remove',\s*\{[\s\S]{0,120}full_name: fullName,[\s\S]{0,120}repo_key: _rk,[\s\S]{0,120}provider: providerFromRepoKey\(_rk\)/.test(VIEW),
-    'unhostRepo 应以 full_name + repo_key + provider 调用 /repos/remove');
-});
-
-check('确认文案说明解除 webhook/授权 + 数据清理不可恢复', function () {
-  const zh = ZH.unhost.confirm;
-  const en = EN.unhost.confirm;
-  assert.ok(/Webhook|授权/.test(zh), 'zh 确认文案应提及解除 webhook/授权');
-  assert.ok(/不可恢复/.test(zh), 'zh 确认文案应标注不可恢复');
-  assert.ok(/任务|流水线/.test(zh), 'zh 确认文案应说明任务/流水线数据清理');
-  assert.ok(/webhook|authorization/i.test(en), 'en 确认文案应提及 webhook/authorization');
-  assert.ok(/cannot be undone|not be recovered/i.test(en), 'en 确认文案应标注不可恢复');
-  assert.ok(/tasks|pipeline/i.test(en), 'en 确认文案应说明任务/流水线数据清理');
-});
-
-check('zh/en unhost 文案块键集合一致', function () {
-  assert.deepStrictEqual(
-    Object.keys(ZH.unhost).sort(),
-    Object.keys(EN.unhost).sort(),
-    'zh/en unhost 键应一一对应'
+    'unhost 应以 full_name + repo_key + provider 调用 /repos/remove'
   );
 });
 
-check('#repos 提供可跳转的取消托管帮助入口', function () {
-  assert.ok(/unhostHelpUrl/.test(VIEW) && /\/static\/help\.html#\/usage\/faq#faq-q14-unhost/.test(VIEW),
-    '应有指向 FAQ 取消托管步骤的帮助链接常量');
-  assert.ok(/t\('repos\.lobby\.unhost_help_link'\)/.test(VIEW), '帮助入口应有 i18n 文案');
+check('项目设置解除托管改为输入完整仓库名的二次确认', function () {
+  const m = SETTINGS.match(/function unhost\(\)\s*\{[\s\S]*?\n\}/);
+  const body = m ? m[0] : '';
+  assert.ok(body, '项目设置应保留 unhost 函数');
+  assert.ok(/G\.app\.showPrompt\(\{/.test(body), 'unhost 应使用 showPrompt 做输入确认');
+  assert.ok(/const fullName = repo\.value\.fullName/.test(body), '确认对象应为完整仓库名');
   assert.ok(
-    typeof ZH.lobby.unhost_help_link === 'string' && ZH.lobby.unhost_help_link.length > 0,
-    'zh lobby 应有 unhost_help_link 词条'
+    /validate:\s*function\s*\(val\)\s*\{[\s\S]{0,160}val !== fullName[\s\S]{0,120}return false/.test(
+      body
+    ),
+    '输入与仓库名不一致时应拒绝确认'
   );
-  assert.ok(
-    typeof EN.lobby.unhost_help_link === 'string' && EN.lobby.unhost_help_link.length > 0,
-    'en lobby 应有 unhost_help_link 词条'
-  );
-  assert.ok(/:href="unhostHelpUrl"/.test(VIEW), '帮助入口应绑定 help.html 跳转地址');
+  assert.ok(!/G\.app\.showConfirm\(/.test(body), 'unhost 不应再走无输入的 showConfirm');
 });
 
-check('FAQ 源文件与生成物均含 GitHub/GitCode 取消托管步骤', function () {
-  assert.ok(/Q14[\s\S]{0,40}unhost/.test(FAQ), 'FAQ 应有取消托管小节（锚点 q14-unhost）');
-  assert.ok(/GitHub/.test(FAQ) && /GitCode/.test(FAQ), 'FAQ 应覆盖 GitHub 与 GitCode');
-  assert.ok(/项目设置[\s\S]{0,20}解除托管/.test(FAQ), 'FAQ 应说明项目设置入口');
-  assert.ok(/不可恢复/.test(FAQ), 'FAQ 应说明不可恢复影响');
+check('FAQ 与 help.html 仅保留项目设置入口', function () {
+  const q14 = q14Section(FAQ);
+  assert.ok(/Q14[\s\S]{0,40}unhost/.test(q14), 'FAQ 应有取消托管小节（锚点 q14-unhost）');
+  assert.ok(/GitHub/.test(q14) && /GitCode/.test(q14), 'FAQ 应覆盖 GitHub 与 GitCode');
+  assert.ok(/项目设置[\s\S]{0,20}解除托管/.test(q14), 'FAQ 应说明项目设置入口');
+  assert.ok(/完整仓库名/.test(q14), 'FAQ 应说明输入完整仓库名的二次确认');
+  assert.ok(!/仓库列表卡片/.test(q14), 'FAQ 不应再声明仓库列表卡片入口');
+  assert.ok(/不可恢复/.test(q14), 'FAQ 应说明不可恢复影响');
   assert.ok(/faq-q14-unhost/.test(HELP_HTML), 'help.html 生成物应包含该小节锚点');
   assert.ok(/取消（解除）托管/.test(HELP_HTML), 'help.html 生成物应包含取消托管步骤正文');
+  assert.ok(/完整仓库名/.test(HELP_HTML), 'help.html 生成物应包含输入完整仓库名的确认说明');
 });
 
-check('项目设置入口保留并与列表入口口径一致（均调用 /repos/remove）', function () {
-  assert.ok(/function unhost\(\)/.test(SETTINGS), '项目设置应保留 unhost 函数');
-  assert.ok(/G\.API\.post\('\/repos\/remove'/.test(SETTINGS), '项目设置入口应复用 /repos/remove');
-});
-
-console.log('\nIssue #6161 unhost entry 源码断言全部通过 (' + passed + '/7)');
+console.log('\nIssue #6768 unhost entry 源码断言全部通过 (' + passed + '/5)');

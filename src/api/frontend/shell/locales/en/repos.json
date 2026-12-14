@@ -30,7 +30,6 @@
     "friend": "Friend",
     "welcome_back": "Welcome back, {{name}}",
     "welcome_tip": "Let's get going! Grape builds a super team for you!",
-    "unhost_help_link": "How to unhost?",
     "welcome_to_grape": "WELCOME TO GRAPE",
     "ws_empty_title": "No hosted project yet",
     "ws_empty_desc": "Host a repository to Grape and the workspace will automatically aggregate your Agent automations and project activity.",
@@ -92,7 +91,6 @@
   "managed": {
     "no_hosted": "No hosted repositories",
     "no_available": "No repositories available to join",
-    "unhost_btn": "Unhost",
     "th_repository": "Repository",
     "th_role": "Role",
     "th_description": "Description"

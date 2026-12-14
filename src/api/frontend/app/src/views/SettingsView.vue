@@ -303,9 +303,19 @@ function save() {
 
 function unhost() {
   const fullName = repo.value.fullName
-  G.app.showConfirm(
-    t('settings.host.confirm_remove', { name: fullName }),
-    function () {
+  // 解除托管不可恢复：要求输入完整仓库名，阻断误触；输入不符时留在弹窗内并提示
+  G.app.showPrompt({
+    title: t('settings.host.unhost_prompt_title'),
+    placeholder: t('settings.host.unhost_prompt_placeholder', { name: fullName }),
+    confirmText: t('settings.host.unhost_title'),
+    validate: function (val) {
+      if (val !== fullName) {
+        G.app.showToast(t('settings.host.unhost_name_mismatch', { name: fullName }), 'warning')
+        return false
+      }
+      return true
+    },
+    onConfirm: function () {
       G.API.post('/repos/remove', { full_name: fullName, repo_key: _repoKey(), provider: _repoProvider() })
         .then(() => {
           G.app.showToast(t('settings.host.unhost_done'))
@@ -345,8 +355,7 @@ function unhost() {
         })
         .catch((e) => G.app.showToast(t('settings.host.unhost_failed', { msg: e.message })))
     },
-    { danger: true }
-  )
+  })
 }
 
 // ── Issue #543：仓库迁移到其他组织 ──

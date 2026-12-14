@@ -30,7 +30,6 @@
     "friend": "朋友",
     "welcome_back": "欢迎回来，{{name}}",
     "welcome_tip": "今天也要加油哟！Grape帮你打造超级团队!",
-    "unhost_help_link": "如何取消托管？",
     "welcome_to_grape": "欢迎使用 Grape",
     "ws_empty_title": "还没有已托管项目",
     "ws_empty_desc": "将仓库托管到 Grape，工作台会自动汇总你的 Agent 自动化和项目动态。",
@@ -92,7 +91,6 @@
   "managed": {
     "no_hosted": "暂无已托管的仓库",
     "no_available": "没有可加入的仓库",
-    "unhost_btn": "解除托管",
     "th_repository": "仓库",
     "th_role": "角色",
     "th_description": "描述"
