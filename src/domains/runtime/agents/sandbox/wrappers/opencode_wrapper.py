@@ -18,15 +18,16 @@ def main():
     cmd = ["opencode", "run", "--format", "json", "--dangerously-skip-permissions"]
     if session_id:
         cmd.extend(["--session", session_id])
-    cmd.append(prompt)
 
-    _exit, _stderr, _sid = run_once(cmd, timeout, cwd, "opencode")
+    # prompt 走 stdin：作为位置参数时，以 "-" 开头的 Markdown 列表会被
+    # opencode CLI 当作选项解析后打印 usage 退出。
+    _exit, _stderr, _sid = run_once(cmd, timeout, cwd, "opencode", stdin_text=prompt)
 
     # session not found 降级重试——opencode 专属逻辑，不进入公共模块
     if _exit != 0 and session_id and "session not found" in (_stderr or "").lower():
         emit({"type": "text", "content": "[opencode_wrapper] Session not found, retrying..."})
-        cmd_retry = ["opencode", "run", "--format", "json", "--dangerously-skip-permissions", prompt]
-        _exit, _stderr, _sid = run_once(cmd_retry, timeout, cwd, "opencode")
+        cmd_retry = ["opencode", "run", "--format", "json", "--dangerously-skip-permissions"]
+        _exit, _stderr, _sid = run_once(cmd_retry, timeout, cwd, "opencode", stdin_text=prompt)
 
     emit_done("opencode", _exit, _stderr, _sid)
 
