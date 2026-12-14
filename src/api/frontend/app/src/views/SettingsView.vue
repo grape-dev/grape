@@ -308,9 +308,10 @@ function unhost() {
     title: t('settings.host.unhost_prompt_title'),
     placeholder: t('settings.host.unhost_prompt_placeholder', { name: fullName }),
     confirmText: t('settings.host.unhost_title'),
+    danger: true,
     validate: function (val) {
       if (val !== fullName) {
-        G.app.showToast(t('settings.host.unhost_name_mismatch', { name: fullName }), 'warning')
+        G.app.showToast(t('settings.host.unhost_name_mismatch', { name: fullName }))
         return false
       }
       return true

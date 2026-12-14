@@ -5660,7 +5660,7 @@ function openBetaApply() {
       (o.placeholder || '') + '" value="' + (o.value || '') + '"></div>' +
       '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">' +
       '<button class="bt bt-o" id="grapePromptCancel">' + (o.cancelText || I18N.t('common.cancel') || '取消') + '</button>' +
-      '<button class="bt bt-p" id="grapePromptOk">' + (o.confirmText || I18N.t('common.confirm') || '确认') + '</button>' +
+      '<button class="bt ' + (o.danger ? 'bt-r' : 'bt-p') + '" id="grapePromptOk">' + (o.confirmText || I18N.t('common.confirm') || '确认') + '</button>' +
       '</div>',
       { closeOnOutside: true }
     );

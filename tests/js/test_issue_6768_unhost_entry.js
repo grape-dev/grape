@@ -1,7 +1,7 @@
 /*
  * Issue #6768 — 移除「我的项目」列表页「解除托管」入口，能力收敛到项目设置页并加二次确认
  *
- * 运行：node tests/js/test_issue_6161_unhost_entry.js
+ * 运行：node tests/js/test_issue_6768_unhost_entry.js
  *
  * 锁 5 件事：
  *   1. #repos 列表页不再渲染「解除托管」按钮与帮助入口，也不再接线解除托管；
@@ -98,6 +98,12 @@ check('项目设置解除托管改为输入完整仓库名的二次确认', func
     '输入与仓库名不一致时应拒绝确认'
   );
   assert.ok(!/G\.app\.showConfirm\(/.test(body), 'unhost 不应再走无输入的 showConfirm');
+  // D1（#3777 首轮）：警示级别不是 showToast 的合法位置，第二参会被当成描述文本渲染
+  assert.ok(
+    !/showToast\(t\('settings\.host\.unhost_name_mismatch'[^)]*\)\s*,/.test(body),
+    '不匹配提示不应给 showToast 传第二参（会被渲染成描述行）'
+  );
+  assert.ok(/danger:\s*true/.test(body), '不可恢复动作应保留危险色强调（showPrompt danger）');
 });
 
 check('FAQ 与 help.html 仅保留项目设置入口', function () {
