@@ -1528,7 +1528,9 @@ def _probe_engines_first_window(engines, reason: str = "install", window: float 
                 try:
                     _res = dict(_probe(pending[_name]) or {})
                 except Exception as _pe:
-                    _res = {"status": "fail", "latency": 0, "error": str(_pe)[:200]}
+                    _res = {"status": "fail", "latency": 0,
+                            "reason": _probe_dispatch._classify_probe_failure(str(_pe)),
+                            "error": str(_pe)[:200]}
                 _attach_backend_capability(_res, _name)
                 _res["last_probe"] = _iso()
                 results[_name] = _res
@@ -1811,9 +1813,15 @@ def _worker_probe_once(deadline=None):
                 continue
             _remaining = _probe_remaining(deadline)
             if _remaining is not None and _remaining <= 0:
+                # 预算是 worker 级的（跨引擎总预算），耗尽时这台引擎一次都没探：
+                # budget=0 表示没为它开出等待窗口，configured_budget 仍是它自己的配置值。
                 _budget_fail = {"status": "fail", "latency": 0,
                                 "last_probe": _datetime.datetime.now(
                                     _datetime.timezone.utc).isoformat() + "Z",
+                                "budget": 0.0,
+                                "configured_budget": _probe_dispatch.probe_timeout_budget(
+                                    eng["name"]),
+                                "reason": _probe_dispatch._PROBE_FAIL_BUDGET,
                                 "error": "probe budget exhausted before this engine was probed"}
                 log.warning(f"worker engine probe: {eng['name']} -> fail (probe budget exhausted)")
                 _attach_backend_capability(_budget_fail, eng["name"])
@@ -1894,6 +1902,9 @@ def _mark_unprobed_engines_failed(installed, round_started_iso: str) -> None:
             if _fresh:
                 continue
             _result = {"status": "fail", "latency": 0, "last_probe": _now,
+                       "budget": 0.0,
+                       "configured_budget": _probe_dispatch.probe_timeout_budget(_name),
+                       "reason": _probe_dispatch._PROBE_FAIL_BUDGET,
                        "error": "probe budget exhausted before this engine was probed"}
             _worker_probe_results[_name] = _result
         log.warning(f"worker engine probe: {_name} -> fail (probe budget exhausted, "

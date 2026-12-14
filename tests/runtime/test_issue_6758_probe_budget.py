@@ -195,6 +195,103 @@ class TestFailureClassification:
         assert r["reason"] == pd._PROBE_FAIL_STARTUP
 
 
+class TestBudgetExhaustedExit:
+    """总预算在引擎前已耗尽：不探、不 spawn，仍要报出原因与两个预算。"""
+
+    def test_cli_run_deadline_exhausted(self, monkeypatch):
+        import time
+        monkeypatch.delenv("RUNTIME_PROBE_TIMEOUT_CODEX", raising=False)
+        spawned = []
+        monkeypatch.setattr(pd.subprocess, "run", lambda *a, **kw: spawned.append(1))
+        r = pd.probe_deep("codex", cli_path="codex", deadline=time.monotonic() - 1)
+        assert r["status"] == "fail"
+        assert r["budget"] == 0.0
+        assert r["configured_budget"] == 180.0
+        assert r["reason"] == pd._PROBE_FAIL_BUDGET
+        assert spawned == []
+
+    def test_acp_handshake_deadline_exhausted(self):
+        import time
+        r = pd.probe_deep("hermes", cli_path="hermes", deadline=time.monotonic() - 1)
+        assert r["status"] == "fail"
+        assert r["budget"] == 0.0
+        assert r["reason"] == pd._PROBE_FAIL_BUDGET
+
+    def test_worker_budget_exhausted_reports_reason(self, monkeypatch):
+        """worker 级预算耗尽（跨引擎总预算）同样是「失败但有原因」的出口。"""
+        import time
+        import src.domains.runtime.engine.agent as ag
+
+        monkeypatch.delenv("RUNTIME_PROBE_TIMEOUT_CODEX", raising=False)
+        monkeypatch.setattr(ag, "_discover_local_runtimes",
+                            lambda: [{"name": "codex", "installed": True, "cli_path": ""}])
+        try:
+            ag._worker_probe_once(deadline=time.monotonic() - 1)
+            r = ag._worker_probe_results["codex"]
+            assert r["status"] == "fail"
+            assert r["budget"] == 0.0
+            assert r["configured_budget"] == 180.0
+            assert r["reason"] == pd._PROBE_FAIL_BUDGET
+        finally:
+            ag._worker_probe_results.pop("codex", None)
+
+
+class TestDispatchExitReason:
+    """预检/钩子/ACP 出口也要带 reason：空串落库与「本机未上报」不可区分。"""
+
+    def _engine(self, monkeypatch, probe, name="fake-engine"):
+        import src.domains.runtime.engine.descriptor as desc
+
+        class _Reg:
+            def get(self, _name):
+                return {"canonical": name, "probe": probe} if _name == name else None
+
+        monkeypatch.setattr(desc, "get_registry", lambda: _Reg())
+        return name
+
+    def test_opencode_model_precheck(self, monkeypatch):
+        monkeypatch.setattr(pd, "_opencode_model_probe_error",
+                            lambda: "400 model not in allowlist")
+        name = self._engine(monkeypatch, {"mode": "cli_run", "command": ["opencode", "run"]},
+                            name="opencode-fake")
+        r = pd.probe_deep(name, cli_path="opencode")
+        assert r["status"] == "fail"
+        assert r["reason"] == pd._PROBE_FAIL_CLI
+        assert r["budget"] == 0.0
+        assert r["configured_budget"] == pd._PROBE_TIMEOUT
+
+    def test_args_hook_unregistered(self, monkeypatch):
+        name = self._engine(monkeypatch, {"mode": "cli_run",
+                                          "command": ["x", "--version"],
+                                          "args_hook": "hook_that_is_not_registered"})
+        r = pd.probe_deep(name, cli_path="x")
+        assert r["status"] == "fail"
+        assert r["reason"] == pd._PROBE_FAIL_CLI
+        assert r["configured_budget"] == pd._PROBE_TIMEOUT
+
+    def test_env_hook_unregistered(self, monkeypatch):
+        name = self._engine(monkeypatch, {"mode": "cli_run",
+                                          "command": ["x", "--version"],
+                                          "env_hook": "hook_that_is_not_registered"})
+        r = pd.probe_deep(name, cli_path="x")
+        assert r["status"] == "fail"
+        assert r["reason"] == pd._PROBE_FAIL_CLI
+        assert r["configured_budget"] == pd._PROBE_TIMEOUT
+
+    def test_acp_impl_failure_gets_reason(self, monkeypatch):
+        import src.domains.runtime.engine.agent as ag
+
+        monkeypatch.setattr(ag, "_probe_hermes_acp",
+                            lambda cli_path, deadline=None: {
+                                "status": "fail", "latency": 0.2,
+                                "error": "ACP prompt no response", "retryable": False})
+        name = self._engine(monkeypatch, {"mode": "acp_handshake", "impl": "hermes_acp"},
+                            name="hermes-fake")
+        r = pd.probe_deep(name, cli_path="hermes")
+        assert r["status"] == "fail"
+        assert r["reason"] == pd._PROBE_FAIL_ACP
+
+
 class TestProbeReasonPersisted:
     """失败分类落库：心跳上报的 reason 必须能从 agent_runtimes 读回。
 
@@ -216,5 +313,23 @@ class TestProbeReasonPersisted:
                 [rid], cid)
             assert ps.state("codex", cid, columns=("probe_status", "probe_reason")) \
                 == ("fail", "auth")
+        finally:
+            ps.cleanup(cid)
+
+    def test_heartbeat_persists_budget_exhausted(self):
+        """预算耗尽出口的 reason 走同一心跳路径可读回（不是只活在 worker 内存）。"""
+        import time
+
+        sys.path.insert(0, os.path.dirname(__file__) + "/..")
+        import probe_state_support as ps
+
+        cid = ps.insert_credential("cred6758b")
+        try:
+            rid = ps.insert_runtime(cid, "codex")
+            res = pd.probe_deep("codex", cli_path="codex", deadline=time.monotonic() - 1)
+            res["last_probe"] = "2026-12-14T00:00:02+00:00"
+            ps.heartbeat({"codex": res}, [rid], cid)
+            assert ps.state("codex", cid, columns=("probe_status", "probe_reason")) \
+                == ("fail", pd._PROBE_FAIL_BUDGET)
         finally:
             ps.cleanup(cid)

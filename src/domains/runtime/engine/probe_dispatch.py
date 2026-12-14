@@ -33,6 +33,9 @@ _PROBE_FAIL_NETWORK = "network"
 _PROBE_FAIL_MODEL_TIMEOUT = "model_timeout"
 _PROBE_FAIL_BUDGET = "budget_exhausted"
 _PROBE_FAIL_CLI = "cli_error"
+# ACP 握手实现侧失败：协议步没走通，原因在 error（实现侧只报文案与 retryable）。
+# 单独成态是为了让心跳的 probe_reason 能区分「已分类但实现侧不可细分」与「本机未上报」。
+_PROBE_FAIL_ACP = "acp_error"
 
 # 鉴权/超时的结构化信号优先于文本：HTTP 语义状态码 401/403 是鉴权失败的确证，
 # 文本里的裸数字只说明「出现过这个数」（exit=4013、端口、耗时都会命中子串）。
@@ -258,17 +261,27 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     if mode == "acp_handshake":
         token = probe.get("impl")
         if not token or token not in _ACP_IMPLS:
-            return {"status": "fail", "latency": 0,
+            return {"status": "fail", "latency": 0, "reason": _PROBE_FAIL_CLI,
                     "error": f"probe.mode=acp_handshake 但 impl 未注册: {token!r}"}
         _remaining = probe_remaining(deadline)
         if _remaining is not None and _remaining <= 0:
-            return {"status": "fail", "latency": 0,
+            return {"status": "fail", "latency": 0, "budget": 0.0,
+                    "reason": _PROBE_FAIL_BUDGET,
                     "error": "probe budget exhausted before acp handshake"}
         fn = _load_hook(_ACP_IMPLS, token)
-        return _call_acp_impl(fn, cli_path, deadline)
+        result = _call_acp_impl(fn, cli_path, deadline)
+        # ACP 实现只报 error/retryable：reason 缺失时在本层补，否则心跳落库把它写成
+        # 空串——与「本机未上报」不可区分，运维看到的失败等于没有原因。
+        if isinstance(result, dict) and result.get("status") == "fail" and not result.get("reason"):
+            result["reason"] = _PROBE_FAIL_ACP
+        return result
 
     if mode == "none":
         return {"status": "skip", "latency": 0, "error": "probe.mode=none"}
+
+    # 预算在开跑前解析：预检/钩子出口也要报 configured_budget（此时 budget=0，
+    # 表示没有为等待开出时间窗）。
+    _budget = probe_timeout_budget(engine_name, d)
 
     # Issue #3820: opencode deep-probe precheck - minimal model call
     # (max_tokens=1). Non-empty model_err means the configured model name is
@@ -283,7 +296,9 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     if engine_name.startswith("opencode"):
         model_err = _opencode_model_probe_error()
         if model_err:
-            return {"status": "fail", "latency": 0, "error": model_err}
+            return {"status": "fail", "latency": 0, "budget": 0.0,
+                    "configured_budget": _budget,
+                    "reason": _PROBE_FAIL_CLI, "error": model_err}
 
     cmd = list(probe["command"])
     if cli_path:
@@ -291,7 +306,9 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     args_hook = probe.get("args_hook")
     if args_hook:
         if args_hook not in _ARGS_HOOKS:
-            return {"status": "fail", "latency": 0,
+            return {"status": "fail", "latency": 0, "budget": 0.0,
+                    "configured_budget": _budget,
+                    "reason": _PROBE_FAIL_CLI,
                     "error": f"probe.args_hook 未注册: {args_hook!r}"}
         try:
             hook = _load_hook(_ARGS_HOOKS, args_hook)
@@ -302,7 +319,9 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     hook_token = probe.get("env_hook")
     if hook_token:
         if hook_token not in _ENV_HOOKS:
-            return {"status": "fail", "latency": 0,
+            return {"status": "fail", "latency": 0, "budget": 0.0,
+                    "configured_budget": _budget,
+                    "reason": _PROBE_FAIL_CLI,
                     "error": f"probe.env_hook 未注册: {hook_token!r}"}
         import os
         try:
@@ -311,7 +330,6 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
         except Exception as e:
             log.warning(f"{engine_name} probe env hook failed: {e}")
     start = time.time()
-    _budget = probe_timeout_budget(engine_name, d)
     _remaining = probe_remaining(deadline)
     # budget = 本次实际生效的超时（deadline 会把配置预算压窄），配置值另报
     # configured_budget：下游按 budget 判断实际等了多久，两种语义不能共用一键。
