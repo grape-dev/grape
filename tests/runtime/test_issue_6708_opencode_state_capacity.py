@@ -124,14 +124,51 @@ class TestThresholdAndFailure:
         assert len(_ids(str(db), "session")) == 6
         assert m.metrics_snapshot(str(db))["opencode_state_db_cleanup_failed_total"] == 0
 
-    def test_corrupt_db_reports_structured_failure(self, tmp_path):
+    def test_corrupt_db_reports_structured_failure(self, tmp_path, caplog):
+        import logging
         db = tmp_path / "opencode.db"
         db.write_bytes(b"not a sqlite database" * 64)
         m.reset_metrics()
-        out = m.check_state_db_size(
-            str(db), threshold_mb=0.0001, force=True, now=NOW,
-            backup_dir=str(tmp_path / "backups"))
+        with caplog.at_level(logging.WARNING, logger="devops-bot"):
+            out = m.check_state_db_size(
+                str(db), threshold_mb=0.0001, force=True, now=NOW,
+                backup_dir=str(tmp_path / "backups"))
         assert out.result == m._RESULT_FAILED
         assert out.reason in ("integrity_before_failed", "open_failed")
         assert out.error
         assert m.metrics_snapshot(str(db))["opencode_state_db_cleanup_failed_total"] >= 1
+        # Spec「不静默」：失败必须落告警行本身（含结构化 metric 标签），不能只测返回值。
+        warning = [r for r in caplog.records if "OPENCODE_STATE_DB_CLEANUP_FAILED" in r.getMessage()]
+        assert warning, "回收失败必须输出 OPENCODE_STATE_DB_CLEANUP_FAILED 告警行"
+        assert "metric=grape_opencode_state_db_cleanup_failed_total" in warning[0].getMessage()
+
+    def test_forced_reclaim_still_over_threshold_reports_warning(self, tmp_path, caplog):
+        import logging
+        db = tmp_path / "opencode.db"
+        # 6 个近期会话全部活跃：强制轮也删不动 → 回收成功但体积仍超阈值。
+        sessions = [(f"s{i}", NOW - 3600) for i in range(6)]
+        _make_db(db, sessions)
+        m.reset_metrics()
+        with caplog.at_level(logging.WARNING, logger="devops-bot"):
+            out = m.check_state_db_size(
+                str(db), threshold_mb=0.0001, force=True, now=NOW,
+                backup_dir=str(tmp_path / "backups"))
+        assert out.result == m._RESULT_OK
+        assert out.reason == "still_over_threshold"
+        warning = [r for r in caplog.records
+                   if "OPENCODE_STATE_DB_STILL_OVER_THRESHOLD" in r.getMessage()]
+        assert warning, "回收后仍超阈值必须显式告警，不得伪装成已恢复"
+        assert "metric=grape_opencode_state_db_total_bytes" in warning[0].getMessage()
+
+    def test_metrics_snapshot_db_vs_total_naming(self, tmp_path):
+        db = tmp_path / "opencode.db"
+        _make_db(db, _six_sessions())
+        fake_wal = db.parent / "opencode.db-wal"
+        fake_wal.write_bytes(b"w" * 4096)
+        db_bytes = os.path.getsize(db)
+        m.reset_metrics()
+        snap = m.metrics_snapshot(str(db))
+        # *_bytes = 主库文件；*_total_bytes = 主库 + WAL 合计。
+        assert snap["opencode_state_db_bytes"] == db_bytes
+        assert snap["opencode_state_db_wal_bytes"] == 4096
+        assert snap["opencode_state_db_total_bytes"] == db_bytes + 4096

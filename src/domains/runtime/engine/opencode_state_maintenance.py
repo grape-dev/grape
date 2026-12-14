@@ -1,14 +1,11 @@
 """opencode 共享状态库体积治理（Issue #6708）。
 
-背景：worker 宿主的 ``~/.local/share/opencode/opencode.db``（会话/消息/part 全量留存）
-无保留上限，实测膨胀到 8GB，叠加无轮转的 ``worker.log`` 把根盘推到 92%，引擎探活
-因此报 ``disk I/O error`` / ``ENOSPC`` 并整轮摘流（``ENGINE_BACKEND_DEGRADED``）。
-
-本模块与 ``state_db_maintenance``（Issue #3773，hermes ACP state.db）同型：按保留窗口
-删除过期会话及其子表数据，先 ``wal_checkpoint(TRUNCATE)`` 再按水位 ``VACUUM``；体积超
-阈值时先备份再追加一轮「只留最近会话」的强制回收。失败返回结构化
-``reason``/``error`` 并由调用方显式上报，不静默。与 ACP 不同：opencode 删库后不会自动
-重建 schema，因此**不做 archive-and-recreate**，只在原库上增量回收 + VACUUM。
+``worker`` 宿主的 ``~/.local/share/opencode/opencode.db``（会话/消息/part 全量留存）
+无保留上限，需要按保留窗口控制体积：删除过期会话及其子表数据，先
+``wal_checkpoint(TRUNCATE)`` 再按水位 ``VACUUM``；体积超阈值时先备份再追加一轮
+「只留最近会话」的强制回收。失败返回结构化 ``reason``/``error`` 并由调用方显式
+上报，不静默。与 ACP 不同：opencode 删库后不会自动重建 schema，因此**不做
+archive-and-recreate**，只在原库上增量回收 + VACUUM。
 
 指标：worker 进程不暴露 ``/metrics``（最小依赖无 prometheus_client），沿用
 ``note_cross_engine`` 的 ``metric=...`` 结构化日志口径（Loki 可采集），并把最近一轮
@@ -31,6 +28,8 @@ from src.domains.runtime.engine.state_db_maintenance import (
     _batches,
     _checkpoint,
     _connect,
+    _env_float,
+    _env_int,
     _integrity_check,
     _vacuum,
     db_size_bytes as _size_with_wal,
@@ -73,31 +72,29 @@ _snapshot: dict[str, Any] = {
     "opencode_state_db_total_bytes": 0, "opencode_state_db_growth_bytes": 0,
     "opencode_state_db_cleanup_failed_total": 0,
 }
-#: 上一次扫描体积/时间，用于估算增长率（进程内，跨轮差分）。
-_growth_state: dict[str, float] = {"bytes": 0.0, "at": 0.0}
 
-_SCAN_CACHE: dict[str, Any] = {"taken_at": 0.0, "data": {}}
+
+@dataclass
+class _GrowthState:
+    """跨轮差分基准（进程内）：上一轮总体积与采样时刻。"""
+    bytes: float = 0.0
+    at: float = 0.0
+
+
+@dataclass
+class _ScanCache:
+    """默认库（db_path=None）最近一轮扫描结果与采样时刻（TTL 内直接复用）。"""
+    taken_at: float = 0.0
+    data: dict = None
+
+    def __post_init__(self) -> None:
+        if self.data is None:
+            self.data = {}
+
+
+_growth_state = _GrowthState()
+_SCAN_CACHE = _ScanCache()
 _SCAN_TTL = 60.0
-
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        raw = os.environ.get(name, "")
-        if str(raw).strip() == "":
-            return default
-        return float(raw)
-    except (TypeError, ValueError):
-        return default
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        raw = os.environ.get(name, "")
-        if str(raw).strip() == "":
-            return default
-        return int(float(raw))
-    except (TypeError, ValueError):
-        return default
 
 
 def max_bytes_default() -> int:
@@ -309,6 +306,32 @@ def reset_metrics() -> None:
         _snapshot["opencode_state_db_cleanup_failed_total"] = 0
 
 
+def _apply_prune_plan(conn: sqlite3.Connection, db_path: str,
+                      plan: list[tuple[str, list[tuple[str, float, float]]]],
+                      target_bytes: int, force_idle_days: float,
+                      result: MaintenanceResult) -> None:
+    """逐轮删除（每轮独立事务 + VACUUM）；体积降到低水位即停止后续轮次。"""
+    for round_name, batch in plan:
+        ids = [sid for sid, _, _ in batch]
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            deleted = _delete_sessions(conn, ids)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        result.pruned_sessions += len(ids)
+        result.pruned_messages += deleted
+        if round_name == "forced":
+            result.forced_pruned_sessions += len(ids)
+            _record_cleanup(_RESULT_FORCED)
+            log.info("opencode state.db forced prune: db=%s pruned=%s idle_days=%s",
+                     db_path, len(ids), force_idle_days)
+        _vacuum(conn)
+        if db_size_bytes(db_path) <= target_bytes:
+            break
+
+
 def prune_and_vacuum(db_path: str, retention_days: Optional[float] = None,
                      min_sessions: Optional[int] = None,
                      backup_dir: Optional[str] = None,
@@ -382,25 +405,7 @@ def prune_and_vacuum(db_path: str, retention_days: Optional[float] = None,
                 return result
 
             try:
-                for round_name, batch in plan:
-                    ids = [sid for sid, _, _ in batch]
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        deleted = _delete_sessions(conn, ids)
-                        conn.commit()
-                    except Exception:
-                        conn.rollback()
-                        raise
-                    result.pruned_sessions += len(ids)
-                    result.pruned_messages += deleted
-                    if round_name == "forced":
-                        result.forced_pruned_sessions += len(ids)
-                        _record_cleanup(_RESULT_FORCED)
-                        log.info("opencode state.db forced prune: db=%s pruned=%s idle_days=%s",
-                                 db_path, len(ids), force_idle_days)
-                    _vacuum(conn)
-                    if db_size_bytes(db_path) <= target:
-                        break
+                _apply_prune_plan(conn, db_path, plan, target, force_idle_days, result)
                 result.integrity_after = _integrity_check(conn)
                 _checkpoint(conn)
                 result.after_bytes = db_size_bytes(db_path)
@@ -425,24 +430,21 @@ def scan_state_db_size(db_path: Optional[str] = None, now: Optional[float] = Non
     current = time.time() if now is None else float(now)
     target = db_path or opencode_db_path()
     if db_path is None:
-        cached = _SCAN_CACHE["data"]
-        if cached and current - _SCAN_CACHE["taken_at"] < _SCAN_TTL:
-            return dict(cached)
+        if _SCAN_CACHE.data and current - _SCAN_CACHE.taken_at < _SCAN_TTL:
+            return dict(_SCAN_CACHE.data)
     total = db_size_bytes(target)
     wal = _wal_bytes(target)
-    prev_bytes = float(_growth_state.get("bytes") or 0.0)
-    prev_at = float(_growth_state.get("at") or 0.0)
-    growth = max(0, total - int(prev_bytes)) if prev_at and total >= prev_bytes else 0
-    window = int(current - prev_at) if prev_at else 0
-    _growth_state["bytes"] = float(total)
-    _growth_state["at"] = current
+    growth = max(0, total - int(_growth_state.bytes)) if _growth_state.at and total >= _growth_state.bytes else 0
+    window = int(current - _growth_state.at) if _growth_state.at else 0
+    _growth_state.bytes = float(total)
+    _growth_state.at = current
     data = {
         "bytes": total, "wal_bytes": wal, "db_bytes": max(0, total - wal),
         "growth_bytes": growth, "growth_window_s": window,
     }
     if db_path is None:
-        _SCAN_CACHE["data"] = data
-        _SCAN_CACHE["taken_at"] = current
+        _SCAN_CACHE.data = data
+        _SCAN_CACHE.taken_at = current
     return dict(data)
 
 
@@ -454,9 +456,10 @@ def metrics_snapshot(db_path: Optional[str] = None) -> dict[str, Any]:
         freed = int(_bytes_freed_total)
         failures = int(_failure_total)
     _snapshot.update({
-        "opencode_state_db_bytes": float(scanned.get("bytes", 0)),
+        # 命名口径：*_bytes = 主库文件；*_total_bytes = 主库 + WAL 合计。
+        "opencode_state_db_bytes": float(scanned.get("db_bytes", 0)),
         "opencode_state_db_wal_bytes": float(scanned.get("wal_bytes", 0)),
-        "opencode_state_db_total_bytes": float(scanned.get("db_bytes", 0)),
+        "opencode_state_db_total_bytes": float(scanned.get("bytes", 0)),
         "opencode_state_db_growth_bytes": float(scanned.get("growth_bytes", 0)),
         "opencode_state_db_cleanup_counts": json.dumps(counts, ensure_ascii=False, sort_keys=True),
         "opencode_state_db_bytes_freed_total": float(freed),
@@ -523,10 +526,20 @@ def check_state_db_size(db_path: Optional[str] = None,
         log.info(
             "OPENCODE_STATE_DB_CLEANUP: db=%s before=%s after=%s freed=%s "
             "pruned_sessions=%s pruned_messages=%s forced=%s backup=%s "
-            "metric=grape_opencode_state_db_bytes value=%s "
+            "metric=grape_opencode_state_db_total_bytes value=%s "
             "metric=grape_opencode_state_db_bytes_freed_total value=%s",
             target, cleanup.before_bytes, cleanup.after_bytes, cleanup.freed_bytes,
             cleanup.pruned_sessions, cleanup.pruned_messages,
             cleanup.forced_pruned_sessions, cleanup.backup_path, cleanup.after_bytes,
             snap.get("opencode_state_db_bytes_freed_total", 0))
+        if cleanup.after_bytes > max_size:
+            # 强制回收后仍超阈值：保留/活跃会话撑住体积，只减不清——显式上报水位，
+            # 不把「仍在阈值上」伪装成「已恢复」。
+            out.reason = "still_over_threshold"
+            log.warning(
+                "OPENCODE_STATE_DB_STILL_OVER_THRESHOLD: db=%s after=%s max=%s "
+                "freed=%s pruned_sessions=%s "
+                "metric=grape_opencode_state_db_total_bytes value=%s",
+                target, cleanup.after_bytes, max_size, cleanup.freed_bytes,
+                cleanup.pruned_sessions, cleanup.after_bytes)
     return out
