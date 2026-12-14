@@ -213,7 +213,9 @@ def _read_tail_text(path: str, max_bytes: int) -> str:
                 return ""
             f.seek(max(0, size - max_bytes))
             return f.read().decode("utf-8", errors="replace")
-    except Exception:
+    except Exception as e:  # noqa: BLE001 - 尾读失败按无输出，留痕区分读故障与空文件
+        log.debug(f"resource_stack: tail read failed path={path!r} "
+                  f"max_bytes={max_bytes}: {e}")
         return ""
 
 
