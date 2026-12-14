@@ -29,6 +29,7 @@ kernel watchdog（watchdog_scan 命中）
 - **聚合粒度**：窗口桶聚合，不落原始采样（持锁风暴期写入自放大）。
 - **去重键**：`{bucket_start}|{first_upstream}`；台账表 UNIQUE 兜底 + 事件 (rule, dim) firing 唯一。
 - **二次回放**：同桶再命中 → 台账 `replay_count` +1、事件只刷新 value/last_seen，不新建。
+- **覆盖 issue 回填**：oncall 建单后 `register_incident_issue`（POST /api/obs/incident-issue）把链接写入台账并传播到同族（同上游、6h 窗口内）空链接行；联合告警/兜底建档时族内回查回填 `linked_issue`，告警 detail 附链接——避免重复建单。
 - **阈值**：常量默认值（1k/10min、120s、3 次、6h），后续迭代再配置化。
 
 ## 提交切分（TDD 红绿）

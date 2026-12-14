@@ -7,7 +7,9 @@
 3. AND 语义：单侧条件（仅 5xx 高 / 仅锁长持有）不触发联合告警；
 4. p95/p99 与注入样本序列回归一致（同 owner 序列）；
 5. 6h 兜底：无台账的 5xx 峰值窗口补建档 1 条，重复轮次跳过；
-6. 看门狗采样 sink：结构化样本含 owner/held_s/depth/service，sink 异常不外抛。
+6. 看门狗采样 sink：结构化样本含 owner/held_s/depth/service，sink 异常不外抛；
+7. 覆盖 issue 回填：登记链接后同族窗口的台账 linked_issue 回填、告警 detail 附链接，
+   兜底建档同口径；未登记不伪造链接。
 """
 import os
 import sys
@@ -126,12 +128,14 @@ def test_replay_incident_single_alert_and_ledger():
     assert len(evs) == 1 and evs[0]["status"] == "firing"
     detail = new_events[0]["detail"]
     assert "#6256" not in detail and "#6724" not in detail
+    assert "已覆盖 issue" not in detail          # 未登记覆盖 issue → 不伪造链接
     rows = _ledger_rows()
     assert len(rows) == 1
     assert rows[0]["http_5xx"] == 4755 and rows[0]["lock_over"] == 5
     assert rows[0]["dedup_key"] == policy.joint_dedup_key(
         mr._iso(bucket), rows[0]["first_upstream"])
     assert rows[0]["replay_count"] == 0
+    assert rows[0]["linked_issue"] == ""
 
 
 def test_replay_second_round_accumulates_only():
@@ -258,3 +262,71 @@ def test_joint_policy_pure_functions():
     assert policy.joint_incident_hit(1000, 3) is False   # 5xx 须「>」1k
     assert policy.joint_incident_hit(2000, 2) is False    # 锁采样须 ≥3
     assert policy.joint_dedup_key("B", "up:8081") == "B|up:8081"
+
+
+# ---------------------------------------------------------------- 覆盖 issue 回填（QA 复审补齐）
+
+ISSUE_LINK = "https://gitcode.com/grape-dev/grape/issue/6809"
+
+
+def test_covering_issue_backfilled_for_family_windows():
+    """登记覆盖 issue 后：同族新窗口台账回填 linked_issue、告警 detail 附链接。"""
+    _setup()
+    now = _now_utc()
+    base = _ten_min(now) - timedelta(seconds=600)
+    _fabricate_bucket(base, http_5xx=4755, lock_samples=[365.0, 200.0, 150.0])
+    stats, _ = al.evaluate_joint_incident(now=base + timedelta(minutes=15))
+    assert stats["ledger_new"] == 1
+    dedup = _ledger_rows()[0]["dedup_key"]
+    assert al.register_incident_issue(dedup, ISSUE_LINK) == 1
+    # 同上游下一桶（同事故族）：新台账行沿用链接，告警体附链接
+    nxt = base + timedelta(seconds=600)
+    _fabricate_bucket(nxt, http_5xx=1200, lock_samples=[365.0, 130.0, 122.0])
+    stats2, new_events = al.evaluate_joint_incident(now=nxt + timedelta(minutes=15))
+    assert stats2["ledger_new"] == 1 and stats2["alert_new"] == 1
+    linked = {r["dedup_key"]: r["linked_issue"] for r in _ledger_rows()}
+    assert set(linked.values()) == {ISSUE_LINK}
+    detail = new_events[0]["detail"]
+    assert "已覆盖 issue" in detail and ISSUE_LINK in detail
+
+
+def test_replay_backfills_linked_issue_when_registered():
+    """同窗口二次回放前登记链接：既有台账行回填 linked_issue。"""
+    _setup()
+    now = _now_utc()
+    bucket = _ten_min(now) - timedelta(seconds=600)
+    _fabricate_bucket(bucket, http_5xx=7100, lock_samples=[365.0, 200.0, 150.0])
+    evaluate_at = bucket + timedelta(minutes=15)
+    stats1, _ = al.evaluate_joint_incident(now=evaluate_at)
+    assert stats1["ledger_new"] == 1
+    dedup = _ledger_rows()[0]["dedup_key"]
+    assert al.register_incident_issue(dedup, ISSUE_LINK) == 1
+    stats2, _ = al.evaluate_joint_incident(now=evaluate_at)
+    assert stats2["replay"] == 1 and stats2["ledger_new"] == 0
+    row = _ledger_rows()[0]
+    assert row["replay_count"] == 1 and row["linked_issue"] == ISSUE_LINK
+
+
+def test_fallback_backfills_family_issue_link():
+    """6h 兜底建档同口径：族内已有覆盖 issue 时 linked_issue 回填。"""
+    _setup()
+    now = _now_utc()
+    past = _ten_min(now) - timedelta(hours=3)
+    _fabricate_bucket(past, http_5xx=1500, lock_samples=[365.0, 200.0])
+    stats = al.fallback_scan_6h(now=now)
+    assert stats["created"] == 1
+    dedup = _ledger_rows()[0]["dedup_key"]
+    assert al.register_incident_issue(dedup, ISSUE_LINK) == 1
+    # 同上游更早一个峰值桶：兜底补建档时沿用族内链接
+    earlier = past - timedelta(seconds=600)
+    _fabricate_bucket(earlier, http_5xx=1600, lock_samples=[365.0, 200.0])
+    stats2 = al.fallback_scan_6h(now=now)
+    assert stats2["created"] == 1 and stats2["skipped"] == 1
+    linked = {r["dedup_key"]: r["linked_issue"] for r in _ledger_rows()}
+    assert set(linked.values()) == {ISSUE_LINK}
+
+
+def test_register_incident_issue_unknown_dedup():
+    _setup()
+    assert al.register_incident_issue("no-such-bucket|no-such-upstream", ISSUE_LINK) == 0
+    assert al.register_incident_issue("", ISSUE_LINK) == 0
