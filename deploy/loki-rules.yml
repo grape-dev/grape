@@ -48,6 +48,49 @@ groups:
           summary: "Gateway 502 rate > 2% (nginx access log)"
           description: "More than 2% of nginx access-log requests are 502 in the last 5m; roll back the release and check upstream drain/keepalive."
 
+      # Issue #6709：网关 OTLP trace 导出失败（日志侧口径，与 Prometheus 指标互补）。
+      # 验收口径：连续 1h `{job="nginx-error"} |~ "OTLP.*(ERROR|request send failed)"` 为 0。
+      # 三类原因分开告警：连接重置 / 请求体不可重放 / collector 不可达。
+      - alert: GrapeNginxGatewayOtlpExportErrorLogs
+        expr: |
+          sum(count_over_time({job="nginx-error"} |~ "OTLP.*(ERROR|request send failed)" [5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginx gateway OTLP export errors keep appearing in error.log"
+          description: "The gateway error.log keeps logging OTLP trace export failures for 5m; spans are being dropped. Check nginx-grape-otel.conf (endpoint must be the local Alloy :4318) and whether Alloy is running. See Issue #6709."
+
+      - alert: GrapeNginxGatewayOtlpBodyNotReplayableLogs
+        expr: |
+          sum(count_over_time({job="nginx-error"} |~ "OTLP.*(necessary data rewind|rewind.{0,40}not possible)" [5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginx gateway OTLP request body could not be replayed"
+          description: "The OTel HTTP client could not rewind a trace export body after the collector closed the connection. Export to the local Alloy receiver so retries happen inside Alloy instead of the gateway. See Issue #6709."
+
+      - alert: GrapeNginxGatewayOtlpConnectionResetLogs
+        expr: |
+          sum(count_over_time({job="nginx-error"} |~ "OTLP.*Connection reset" [5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginx gateway OTLP export connection reset by peer"
+          description: "Established OTLP export connections are being reset. Check the path between the gateway and Alloy, keepalive/timeouts, and that the exporter endpoint no longer points at a remote collector. See Issue #6709."
+
+      - alert: GrapeNginxGatewayOtlpCollectorUnreachableLogs
+        expr: |
+          sum(count_over_time({job="nginx-error"} |~ "OTLP.*(Connection refused|Could not connect|Failed to connect|No route to host|timed out)" [5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "nginx gateway cannot connect to the OTLP collector"
+          description: "The gateway exporter cannot establish a connection to the collector. Confirm Alloy is listening on :4318 and Tempo :4317 is reachable from Alloy. See Issue #6709."
+
   # Issue #4458：进程退出归因 / webhook 5xx / bg 慢持有的日志口径（可与 #3847 网关规则并存）。
   - name: grape-lifecycle
     rules:

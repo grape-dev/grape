@@ -900,3 +900,34 @@ groups:
         annotations:
           summary: "Runtime credential rejections (reason={{ $labels.reason }}, >5/10m)"
           description: "More than 5 runtime API requests were rejected in 10 minutes because the provided rta_ credential was invalid or inactive (reason={{ $labels.reason }}), sustained for 5 minutes. Usually an unregistered / decommissioned worker keeps retrying with a revoked credential. Look up `grape_t_obs_runtime_credential_rejects` by (token_fp, ip, path) to identify the host and endpoint, then stop that worker and revoke/clean the stale credential. See Issue #3751."
+
+      # Issue #6709：网关 OTLP trace 导出失败（reason 固定三值枚举）。
+      # 指标由 deploy/alloy-config.alloy 从 nginx error.log 派生；异常时先确认 Alloy
+      # 在跑、4318 在听，再确认 nginx-grape-otel.conf 的 exporter endpoint 指向本机。
+      # 恢复判定：连续 1h 本组 expr 为 0，且 dropped spans 增量回落到 0。
+      - alert: GrapeNginxGatewayOtlpExportErrors
+        expr: sum by (reason) (increase(nginx_gateway_otlp_export_errors_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginx gateway OTLP export failures (reason={{ $labels.reason }})"
+          description: "In the last 5m the nginx gateway failed to export trace spans to the local Alloy OTLP receiver (reason={{ $labels.reason }}). connection_reset = peer reset an established connection; body_not_replayable = OTel HTTP client could not rewind the request body after a reset; collector_unreachable = Alloy/Tempo endpoint refused or timed out. Check the Alloy :4318 listener and the exporter endpoint in nginx-grape-otel.conf. See Issue #6709."
+
+      - alert: GrapeNginxGatewayOtlpDroppedSpans
+        expr: sum(increase(nginx_gateway_otlp_dropped_spans_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginx gateway dropped OTLP trace spans"
+          description: "{{ $value }} gateway entry spans were dropped because their OTLP export failed in the last 5m. Tempo entry traces are incomplete until the exporter path recovers. Recover = no OTLP ERROR for 1h and the dropped-span rate returns to 0. See Issue #6709."
+
+      - alert: GrapeNginxGatewayOtlpCollectorUnreachable
+        expr: sum(increase(nginx_gateway_otlp_export_errors_total{reason="collector_unreachable"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "nginx gateway cannot reach the local Alloy OTLP collector"
+          description: "The gateway exporter has been unable to reach the local Alloy OTLP receiver for 5m. Verify Alloy is running and listening on :4318, and that Tempo :4317 is reachable from Alloy. Spans are dropped until connectivity returns. See Issue #6709."

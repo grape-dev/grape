@@ -465,3 +465,77 @@ sum by (path) (count_over_time({job="nginx-access", status="429"}[5m]))
 20 次/60s 封 1h）与 `grape-gateway-ratelimit`（读 `access.log`，200 次/60s 封 10min），
 `ignoreip` 放行回环与内网段（worker/主控经内网访问网关，误封会断派发链路）。
 完整步骤见 `deploy/fail2ban/README.md`。
+
+## 网关 OTLP TRACE 导出治理（Issue #6709）
+
+现象：nginx-gateway 的 OTel exporter 直连远端 collector，网络闪断时成对刷 ERROR
+（约 38 次/小时，详见 `{job="nginx-error"}`）：
+
+```text
+[OTLP TRACE HTTP Exporter] ERROR: Export N trace span(s) error: 1
+[OTLP HTTP Client] Session state: request send failed.necessary data rewind wasn't possible
+[OTLP HTTP Client] Session state: request send failed.Recv failure: Connection reset by peer
+```
+
+根因是「请求体已发送、连接被重置后 HTTP client 无法 rewind」，网关侧重试不可能成功；
+span 被丢弃 → Tempo 入口链路断链，且除 ERROR 日志外没有任何指标/告警。
+
+### 落点
+
+| 文件 | 作用 |
+|---|---|
+| `deploy/nginx-grape-otel.conf` | exporter 改指本机 Alloy（`127.0.0.1:4318`），短间隔 5s、小批量 256/2，只做轻量重试 |
+| `deploy/alloy-config.alloy` | `loki.process "nginx_otlp_errors"` 从 error.log 派生失败/丢弃 span 指标；Alloy 统一批处理、重试、有界队列转 Tempo |
+| `deploy/alerts.yml` | `GrapeNginxGatewayOtlp*` 三条规则（失败/丢弃/collector 不可达） |
+| `deploy/loki-rules.yml` | 三类原因各自的日志告警（Loki ruler） |
+| `deploy/grafana/dashboards/grape-nginx-otlp.json` | 失败速率、丢弃 span、错误日志看板 |
+| `deploy/install-nginx-grape-gateway.sh` | 幂等下发 `nginx-grape-otel.conf`，`nginx -t` 失败随其它片段一起回滚 |
+
+> ⚠️ Compose 用的 `nginx:1.27-alpine` 未内置 `ngx_otel_module`，因此该片段不挂进
+> compose 容器；容器化拓扑若需要网关 trace，需构建带模块的镜像后自行挂载该 conf。
+
+### 下发与验证
+
+前置：nginx 构建已加载 `ngx_otel_module`。脚本会自动探测
+（`nginx -V` / 主配置 `load_module ...otel`）；未检测到则跳过该片段，避免未知指令让
+`nginx -t` 失败。可用 `NGINX_OTEL_MODULE=1` 强制下发、`=0` 跳过。
+
+```bash
+# 1) 预演 / 下发（含 upstream、shutdown、otel 四个片段；失败自动回滚）
+sudo bash deploy/install-nginx-grape-gateway.sh --dry-run
+sudo bash deploy/install-nginx-grape-gateway.sh
+
+# 2) 确认 exporter 已指向本机 Alloy
+nginx -T | grep -E 'otel_(exporter|trace|service_name)|4318'
+ss -ltnp | grep -E ':4317|:4318'          # Alloy OTLP receiver
+
+# 3) 指标已创建（Alloy 自身 /metrics 由 alloy_self 抓取）
+curl -s http://127.0.0.1:12345/metrics \
+  | grep -E 'nginx_gateway_otlp_(export_errors_total|dropped_spans_total)'
+
+# 4) Prometheus / Loki 规则语法
+promtool check rules deploy/alerts.yml
+# LogQL 无 promtool，可在 Grafana Explore 手工跑 expr 验证
+
+# 5) 验收：连续 1h 无导出错误（应为 0）
+#    Loki: sum(count_over_time({job="nginx-error"} |~ "OTLP.*(ERROR|request send failed)" [1h]))
+```
+
+### 三类失败判定（reason 固定枚举，禁止高基数 label）
+
+| reason | 日志特征 | 处置 |
+|---|---|---|
+| `connection_reset` | `Recv failure: Connection reset by peer` | 已建连后被对端 RST；确认链路/keepalive，优先由本机 Alloy 承接 |
+| `body_not_replayable` | `necessary data rewind wasn't possible` | 请求体不可重放，网关侧重试无意义；改本机 Alloy 短批量 + 重试下沉 |
+| `collector_unreachable` | `Connection refused` / `Could not connect` / `timed out` | Alloy/Tempo 不可达；检查 :4318 在听、Alloy→Tempo :4317 网络 |
+
+### 降级与恢复
+
+- **降级（上游 Tempo 短期不可用）**：网关只向本机 Alloy 发送（小 body、短间隔），
+  Alloy 用有界内存队列按退避重试；队列满时丢弃最旧批次并计入
+  `nginx_gateway_otlp_dropped_spans_total`，网关侧不再逐条刷 ERROR。
+- **恢复判定**：连续 1 小时 `{job="nginx-error"} |~ "OTLP.*(ERROR|request send failed)"`
+  计数为 0，且 `nginx_gateway_otlp_dropped_spans_total` 增量回落到 0；此时 Tempo 中
+  `service.name=grape-nginx-gateway` 的入口 span 恢复可见、日志 `trace_id` 可跳转。
+- **回滚**：`nginx-grape-otel.conf` 由安装脚本与其它片段一并备份；`nginx -t` 失败会自动
+  恢复旧文件并删除本次新拷入的片段。手工回滚删除该文件后 `nginx -t && nginx -s reload`。
