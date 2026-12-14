@@ -747,13 +747,15 @@ server_common.attach_health(app, service_name="server", readiness=True)
 # 组织权限页：必须注册在 attach_frontend 的 SPA catch-all 之前，
 # 否则会被兜底成 index.html（实测踩过）。
 @app.get("/org-permissions", include_in_schema=False)
-def _serve_org_permissions_page():
+@app.get("/en/org-permissions", include_in_schema=False)
+def _serve_org_permissions_shell():
+    """权限页由公共壳加载：/org-permissions → #permissions/org（中/英前缀同壳）。"""
     from fastapi import HTTPException
     from fastapi.responses import FileResponse
 
-    page = os.path.join(os.path.dirname(__file__), "frontend", "shell", "org-permissions.html")
+    page = os.path.join(os.path.dirname(__file__), "frontend", "shell", "index.html")
     if not os.path.isfile(page):
-        raise HTTPException(status_code=404, detail="org-permissions.html not found")
+        raise HTTPException(status_code=404, detail="index.html not found")
     resp = FileResponse(page)
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return resp

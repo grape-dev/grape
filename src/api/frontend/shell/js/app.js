@@ -170,7 +170,7 @@ const app = (() => {
   // window.__FEATURES__（默认开；见 src/api/frontend_flags.py）。
   const PLUGINS_ENABLED = !(window.__FEATURES__ && window.__FEATURES__.plugins === false);
   // flag=0：从路由表过滤 'plugins'，刷新/hash 恢复不再进入插件市场。
-  const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','plugins','sandbox'].filter(function (view) {
+  const VIEWS = ['dash','pipe','vod','issue','coding','qa','sre','chat','im-channel','settings','skills','knowledge','runtimes','event','repos','skill','tasks','observability','scene-market','scene-detail','my-feedback','my-feedback-detail','account','permissions','plugins','sandbox'].filter(function (view) {
     return view !== 'plugins' || PLUGINS_ENABLED;
   });
 
@@ -180,7 +180,7 @@ const app = (() => {
   // 收敛为一份并集常量：合法 VIEWS 之外的历史遗留视图（scene-detail-local /
   // autopilot / autopilot-detail / organizations）一并纳入，多排无害（它们都不
   // 依赖仓库上下文，横幅/守卫跳过它们语义正确）。
-const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene-market', 'scene-detail', 'scene-detail-local', 'my-feedback', 'my-feedback-detail', 'autopilot', 'autopilot-detail', 'observability', 'organizations', 'org-pipeline', 'account', 'plugins', 'sandbox'];
+const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene-market', 'scene-detail', 'scene-detail-local', 'my-feedback', 'my-feedback-detail', 'autopilot', 'autopilot-detail', 'observability', 'organizations', 'org-pipeline', 'account', 'permissions', 'plugins', 'sandbox'];
 
 // Issue #4931：仅这些入口需要「无 currentRepo 时补一个默认仓库」。
 // NO_REPO_VIEWS 是「不依赖仓库即可渲染」的全集（含 #repos 大厅、settings/tasks 等），
@@ -3774,6 +3774,11 @@ function loadEngineMeta() {
       // 用户设置：只隐藏侧边栏，保留顶栏，mainView 保持正常布局
       var _accSb = $('sidebar'); if (_accSb) _accSb.style.display = 'none';
       _ensureViewFn('renderAccount', function () { renderAccount(param || 'profile'); });
+    } else if (view === 'permissions') {
+      title.textContent = '权限设置';
+      repoTitle.textContent = '';
+      var _permSb = $('sidebar'); if (_permSb) _permSb.style.display = 'none';
+      _ensureViewFn('renderPermissions', function () { renderPermissions(param || 'org'); });
     } else if (view === 'organizations') {
       title.textContent = param
         ? (I18N.t('organizations.workbench.title') || '组织工作台')
@@ -5633,6 +5638,14 @@ function openBetaApply() {
 
   function init() {
     try { _watchSidebarFill(); } catch (_) {}
+    // 独立入口 /org-permissions → 壳内 #permissions/<tab>（保留公共页头与语言前缀）
+    try {
+      var _permPath = window.location.pathname.replace(/^\/en/, '');
+      if (_permPath === '/org-permissions' && !window.location.hash) {
+        var _permTab = new URLSearchParams(window.location.search).get('tab') === 'personal' ? 'personal' : 'org';
+        window.history.replaceState(null, '', window.location.pathname + window.location.search + '#permissions/' + _permTab);
+      }
+    } catch (_) {}
     // Issue #231: 最先执行 currentRepo 迁移（localStorage → sessionStorage），
     // 必须在 cache 版本检查之前，避免 localStorage.clear() 抹掉待迁移值，保证已有用户无感知。
     _migrateCurrentRepo();

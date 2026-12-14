@@ -150,6 +150,7 @@ export default defineConfig({
         'skills-view': fileURLToPath(new URL('./src/views/entries/skills-view.js', import.meta.url)),
         'chat-view': fileURLToPath(new URL('./src/views/entries/chat-view.js', import.meta.url)),
         'account-view': fileURLToPath(new URL('./src/views/entries/account-view.js', import.meta.url)),
+        'permissions-view': fileURLToPath(new URL('./src/views/entries/permissions-view.js', import.meta.url)),
         'onboarding-view': fileURLToPath(new URL('./src/views/entries/onboarding-view.js', import.meta.url)),
         'event-view': fileURLToPath(new URL('./src/views/entries/event-view.js', import.meta.url)),
         'issues-view': fileURLToPath(new URL('./src/views/entries/issues-view.js', import.meta.url)),

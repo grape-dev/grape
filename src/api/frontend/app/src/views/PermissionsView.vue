@@ -1,0 +1,387 @@
+<template>
+  <div class="ac">
+    <div class="cd">
+      <div class="cd-h">
+        <h2>权限设置</h2>
+        <button class="bt bt-o ac__back" @click="goBack">← 返回工作台</button>
+      </div>
+      <div class="stabs">
+        <a :class="{ active: tab === 'org' }" @click="setTab('org')">组织</a>
+        <a :class="{ active: tab === 'personal' }" @click="setTab('personal')">个人</a>
+      </div>
+
+      <div v-if="error" class="perm-err">{{ error }}</div>
+
+      <template v-if="tab === 'org'">
+        <div class="cd">
+          <div class="cd-h"><h2>角色与权限</h2></div>
+          <p class="tx t2">系统角色只读；自定义角色只能从已有权限点中勾选。</p>
+
+          <div class="cd">
+            <div class="cd-h"><h2>新建 / 更新自定义角色</h2></div>
+            <div class="srow">
+              <label>角色编码</label>
+              <input v-model.trim="roleCode" class="ipt" placeholder="例如 frontend-reader" />
+            </div>
+            <div class="srow">
+              <label>权限点域</label>
+              <select v-model="roleDomain" class="ipt">
+                <option value="org">组织</option>
+                <option value="repo">仓库</option>
+              </select>
+            </div>
+            <div class="perm-caps">
+              <label v-for="c in roleCaps" :key="c.code" class="perm-cap">
+                <input type="checkbox" :value="c.code" v-model="picked" />
+                <span>{{ c.name_zh || c.code }}<small>{{ c.code }} · {{ c.mutating ? '写' : '读' }}</small></span>
+              </label>
+            </div>
+            <div class="perm-actions">
+              <button class="bt bt-p" :disabled="!roleCode || !picked.length" @click="saveRole">保存角色</button>
+              <button class="bt bt-o" @click="picked = []">清空勾选</button>
+              <span class="tx t2">已选 {{ picked.length }}</span>
+            </div>
+          </div>
+
+          <div class="cd">
+            <div class="cd-h"><h2>角色列表</h2></div>
+            <table class="tbl">
+              <thead><tr><th>角色</th><th>类型</th><th>版本</th><th>操作</th></tr></thead>
+              <tbody>
+                <tr v-for="r in roles" :key="r.code">
+                  <td>{{ r.name_zh || r.code }} <code>{{ r.code }}</code></td>
+                  <td>{{ r.is_system ? '系统' : '自定义' }}</td>
+                  <td>{{ r.version }}</td>
+                  <td>
+                    <button class="bt bt-s bt-o" @click="showRole(r.code)">详情</button>
+                    <button v-if="!r.is_system" class="bt bt-s bt-o" @click="copyRole(r.code)">复制</button>
+                    <button v-if="!r.is_system" class="bt bt-s bt-o" @click="removeRole(r.code)">删除</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-if="roleDetail" class="perm-detail">
+              <b>{{ roleDetail.name_zh || roleDetail.code }}</b>
+              <span v-for="c in roleDetail.items" :key="c.code" class="perm-chip">{{ c.name_zh || c.code }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="cd">
+          <div class="cd-h"><h2>成员管理</h2></div>
+          <p class="tx t2">{{ orgDesc }}</p>
+          <div class="cd">
+            <div class="cd-h"><h2>成员列表</h2></div>
+            <table class="tbl">
+              <thead><tr><th>成员</th><th>组织角色</th><th>已授角色</th><th>操作</th></tr></thead>
+              <tbody>
+                <tr v-for="m in members" :key="m.user_id">
+                  <td>{{ m.username || m.user_id }}</td>
+                  <td>{{ m.role }}</td>
+                  <td>
+                    <span v-for="b in memberGrants(m.user_id)" :key="b.bundle_code" class="perm-chip">
+                      {{ b.bundle_code }}
+                      <a @click="revoke(m.user_id, b.bundle_code)">移除</a>
+                    </span>
+                    <span v-if="!memberGrants(m.user_id).length" class="tx t2">无</span>
+                  </td>
+                  <td>
+                    <select v-model="grantRoleCode" class="ipt">
+                      <option value="">选择角色</option>
+                      <option v-for="r in roles" :key="r.code" :value="r.code">{{ r.name_zh || r.code }}</option>
+                    </select>
+                    <button class="bt bt-s bt-p" @click="grant(m.user_id)">授权</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </template>
+
+      <template v-else>
+        <div class="cd">
+          <div class="cd-h"><h2>API Key</h2></div>
+          <p class="tx t2">API Key 在 auth 中是 service 主体（key:&lt;token_id&gt;），必须显式授权。</p>
+          <div class="cd">
+            <div class="cd-h"><h2>API Key 列表</h2></div>
+            <table class="tbl">
+              <thead><tr><th>Key</th><th>名称</th><th>创建时间</th><th>操作</th></tr></thead>
+              <tbody>
+                <tr v-for="k in tokens" :key="k.id">
+                  <td><code>#{{ k.id }}</code></td>
+                  <td>{{ k.name || '' }}</td>
+                  <td class="tx t2">{{ k.created_at || '—' }}</td>
+                  <td>
+                    <button class="bt bt-s bt-o" @click="toggleKey(k.id)">查看</button>
+                    <button class="bt bt-s bt-o" @click="editKey(k.id)">编辑</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-if="keyDetailId" class="perm-detail">
+              <div v-for="g in keyDetail" :key="g.scope_ref + g.bundle_code" class="perm-kv">
+                <span class="tx t2">{{ g.scope_ref }}</span>
+                <span v-for="c in g.caps" :key="c.code" class="perm-chip">{{ c.name_zh || c.code }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="cd">
+            <div class="cd-h"><h2>授权 API Key</h2></div>
+            <div class="srow">
+              <label>API Key</label>
+              <select v-model="keyId" class="ipt" @change="loadKeySelection">
+                <option v-for="k in tokens" :key="k.id" :value="String(k.id)">#{{ k.id }} {{ k.name || '' }}</option>
+              </select>
+            </div>
+            <div class="srow">
+              <label>作用范围</label>
+              <select v-model="keyScopeKind" class="ipt">
+                <option value="org">本组织</option>
+                <option value="repo">指定仓库</option>
+              </select>
+              <input v-if="keyScopeKind === 'repo'" v-model.trim="keyRepo" class="ipt" list="permRepoList" placeholder="仓库名" />
+            </div>
+            <div class="perm-caps">
+              <label v-for="c in keyCaps" :key="c.code" class="perm-cap">
+                <input type="checkbox" :value="c.code" v-model="keyPicked" />
+                <span>{{ c.name_zh || c.code }}<small>{{ c.code }} · {{ c.mutating ? '写' : '读' }}</small></span>
+              </label>
+            </div>
+            <div class="perm-actions">
+              <button class="bt bt-p" @click="saveKey">保存授权</button>
+              <span class="tx t2">清空后保存 = 撤销该作用域授权</span>
+            </div>
+          </div>
+
+          <div class="cd">
+            <div class="cd-h"><h2>API Key 生效验证</h2></div>
+            <div class="srow">
+              <label>API Key</label>
+              <select v-model="verifyKey" class="ipt"><option v-for="k in tokens" :key="k.id" :value="String(k.id)">#{{ k.id }}</option></select>
+            </div>
+            <div class="srow">
+              <label>权限点</label>
+              <select v-model="verifyCap" class="ipt"><option v-for="c in caps" :key="c.code" :value="c.code">{{ c.name_zh || c.code }}</option></select>
+            </div>
+            <div class="srow">
+              <label>作用范围</label>
+              <select v-model="verifyKind" class="ipt"><option value="org">本组织</option><option value="repo">指定仓库</option></select>
+              <input v-if="verifyKind === 'repo'" v-model.trim="verifyRepo" class="ipt" placeholder="仓库名" />
+            </div>
+            <div class="perm-actions">
+              <button class="bt bt-p" @click="verify">验证</button>
+            </div>
+            <div v-if="verifyResult" class="perm-result">{{ verifyResult }}</div>
+          </div>
+          <datalist id="permRepoList"><option v-for="r in repos" :key="r" :value="r" /></datalist>
+        </div>
+      </template>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, onMounted } from 'vue'
+
+const props = defineProps({ initialTab: { type: String, default: 'org' } })
+const G = globalThis
+const API = G.API
+
+const tab = ref(props.initialTab === 'personal' ? 'personal' : 'org')
+const orgs = ref([])
+const orgId = ref(localStorage.getItem('current_org_id') || '')
+const members = ref([])
+const roles = ref([])
+const caps = ref([])
+const bindings = ref([])
+const tokens = ref([])
+const repos = ref([])
+const error = ref('')
+const roleCode = ref('')
+const roleDomain = ref('org')
+const picked = ref([])
+const roleDetail = ref(null)
+const grantRoleCode = ref('')
+
+const keyId = ref('')
+const keyScopeKind = ref('org')
+const keyRepo = ref('')
+const keyPicked = ref([])
+const keyDetailId = ref('')
+const keyDetail = ref([])
+const verifyKey = ref('')
+const verifyCap = ref('')
+const verifyKind = ref('org')
+const verifyRepo = ref('')
+const verifyResult = ref('')
+
+const currentOrg = computed(() => orgs.value.find((o) => o.id === orgId.value) || {})
+const isPersonal = computed(() => !!currentOrg.value.is_personal)
+const orgDesc = computed(() => (currentOrg.value.name || currentOrg.value.slug || orgId.value) + (isPersonal.value ? ' · 个人空间' : ''))
+const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
+const keyCaps = computed(() => caps.value.filter((c) => c.domain === keyScopeKind.value))
+
+function scopeOf(kind, repo) {
+  return kind === 'repo' ? `org:${orgId.value}/repo:${repo}` : `org:${orgId.value}`
+}
+function memberGrants(uid) {
+  return bindings.value.filter((b) => b.subject_ref === `grape:${uid}` && b.status === 'active')
+}
+function setTab(name) {
+  tab.value = name
+  const hash = '#permissions/' + name
+  history.replaceState(null, '', location.pathname + location.search + hash)
+}
+function goBack() {
+  if (G.app && G.app._accountGoBack) G.app._accountGoBack()
+  else location.href = '/'
+}
+async function call(method, url, body) {
+  try {
+    if (method === 'GET') return await API.get(url)
+    if (method === 'POST') return await API.post(url, body)
+    if (method === 'PUT') return await API.put(url, body)
+    if (method === 'DEL') return await API.del(url)
+  } catch (e) {
+    error.value = (e && (e.error_code || e.message)) || '请求失败'
+    throw e
+  }
+}
+async function loadOrg() {
+  error.value = ''
+  if (!orgId.value) return
+  const q = '?org_id=' + encodeURIComponent(orgId.value)
+  const [m, r, c, b, rp, tk] = await Promise.all([
+    call('GET', '/authz/members' + q),
+    call('GET', '/authz/roles' + q),
+    call('GET', '/authz/capabilities'),
+    call('GET', '/authz/bindings?scope_ref=' + encodeURIComponent('org:' + orgId.value)),
+    call('GET', '/authz/repos' + q),
+    call('GET', '/authz/api-tokens'),
+  ])
+  members.value = m.items || []
+  roles.value = r.items || []
+  caps.value = c.items || []
+  bindings.value = b.items || []
+  repos.value = (rp.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
+  tokens.value = tk.items || []
+  if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
+  if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
+  if (!verifyCap.value && caps.value.length) verifyCap.value = caps.value[0].code
+}
+async function saveRole() {
+  const url = '/authz/roles/' + encodeURIComponent(roleCode.value)
+  await call('PUT', url, { code: roleCode.value, org_id: orgId.value, selector: null, capabilities: picked.value })
+  picked.value = []
+  await loadOrg()
+}
+async function removeRole(code) {
+  if (!confirm('删除角色 ' + code + '？')) return
+  await call('DEL', '/authz/roles/' + encodeURIComponent(code) + '?org_id=' + encodeURIComponent(orgId.value))
+  await loadOrg()
+}
+async function showRole(code) {
+  roleDetail.value = await call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
+}
+function copyRole(code) {
+  const r = roles.value.find((x) => x.code === code)
+  roleCode.value = code + '-copy'
+  roleDomain.value = 'org'
+  call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
+    .then((d) => { picked.value = (d.items || []).map((x) => x.code) })
+}
+async function grant(uid) {
+  if (!grantRoleCode.value) return
+  await call('POST', '/authz/bindings', {
+    op: 'grant', subject: `grape:${uid}`, bundle: grantRoleCode.value,
+    scope: `org:${orgId.value}`, org_id: orgId.value,
+  })
+  grantRoleCode.value = ''
+  await loadOrg()
+}
+async function revoke(uid, code) {
+  await call('POST', '/authz/bindings', {
+    op: 'revoke', subject: `grape:${uid}`, bundle: code,
+    scope: `org:${orgId.value}`, org_id: orgId.value,
+  })
+  await loadOrg()
+}
+function bundleCaps(code) {
+  const r = roles.value.find((x) => x.code === code)
+  return r
+}
+async function toggleKey(id) {
+  if (keyDetailId.value === id) { keyDetailId.value = ''; return }
+  keyDetailId.value = id
+  const r = await call('GET', '/authz/bindings?subject_ref=' + encodeURIComponent('key:' + id))
+  const active = (r.items || []).filter((b) => b.status === 'active')
+  const uniq = [...new Set(active.map((b) => b.bundle_code))]
+  const capMap = {}
+  await Promise.all(uniq.map(async (code) => {
+    try {
+      const d = await call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
+      capMap[code] = d.items || []
+    } catch (e) { capMap[code] = [] }
+  }))
+  keyDetail.value = active.map((b) => ({ ...b, caps: capMap[b.bundle_code] || [] }))
+}
+async function loadKeySelection() {
+  if (!keyId.value) return
+  const r = await call('GET', '/authz/bindings?subject_ref=' + encodeURIComponent('key:' + keyId.value))
+  const active = (r.items || []).filter((b) => b.status === 'active')
+  const internal = active.find((b) => b.bundle_code === 'key-' + keyId.value)
+  if (!internal) { keyPicked.value = []; return }
+  const d = await call('GET', '/authz/roles/' + encodeURIComponent(internal.bundle_code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
+  keyScopeKind.value = internal.scope_ref.includes('/repo:') ? 'repo' : 'org'
+  keyRepo.value = keyScopeKind.value === 'repo' ? internal.scope_ref.split('/repo:')[1] : ''
+  keyPicked.value = (d.items || []).map((x) => x.code)
+}
+function editKey(id) {
+  keyId.value = String(id)
+  setTab('personal')
+  loadKeySelection()
+}
+async function saveKey() {
+  if (!keyId.value) return
+  await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
+    org_id: orgId.value, scope: scopeOf(keyScopeKind.value, keyRepo.value), capabilities: keyPicked.value,
+  })
+  await loadOrg()
+}
+async function verify() {
+  const scope = scopeOf(verifyKind.value, verifyRepo.value)
+  const r = await call('GET', '/authz/effective?subject=' + encodeURIComponent('key:' + verifyKey.value)
+    + '&capability=' + encodeURIComponent(verifyCap.value) + '&scope=' + encodeURIComponent(scope)
+    + '&credential_kind=key')
+  verifyResult.value = (r.allow ? '允许' : '拒绝') + ' · ' + (r.reason_zh || r.reason || '')
+}
+onMounted(async () => {
+  try {
+    const r = await call('GET', '/orgs')
+    orgs.value = r.orgs || r.items || (Array.isArray(r) ? r : [])
+    if (!orgId.value || !orgs.value.some((o) => o.id === orgId.value)) orgId.value = (orgs.value[0] || {}).id || ''
+    await loadOrg()
+  } catch (e) { /* error already set */ }
+})
+</script>
+
+<style scoped>
+.ac { min-height: 100%; }
+.ac__back { margin-left: auto; font-size: 12px; padding: 4px 12px; }
+.perm-err { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; background: rgba(220,40,40,.08); color: var(--r); font-size: 12px; }
+.perm-caps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 2px 16px; max-height: 320px; overflow: auto; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }
+.perm-cap { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; padding: 5px 2px; color: var(--t); }
+.perm-cap small { display: block; color: var(--t2); font-size: 11px; }
+.perm-actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
+.perm-detail { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--bg); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.perm-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: rgba(0,113,227,.08); color: var(--a); font-size: 12px; }
+.perm-chip a { cursor: pointer; color: var(--r); }
+.perm-kv { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; padding: 4px 0; }
+.perm-result { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); font-size: 13px; }
+.ipt { min-height: 32px; padding: 6px 10px; border: 1px solid var(--b); border-radius: 8px; background: var(--c); color: var(--t); font-size: 13px; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+.tbl th, .tbl td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--b); }
+.tbl th { color: var(--t2); font-weight: 500; }
+</style>
