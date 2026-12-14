@@ -1,9 +1,9 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>组织设置 · 权限 · grape</title>
+<title>权限设置 · grape</title>
 <style>
   :root{--bg:#f7f8fa;--panel:#fff;--line:#e5e7eb;--line2:#eef0f2;--text:#1f2328;--muted:#6b7280;--blue:#0969da;--blue-bg:#eef4ff;--green:#1a7f37;--red:#cf222e;--amber:#9a6700}
   *{box-sizing:border-box}
@@ -58,13 +58,28 @@
   .empty{color:var(--muted);text-align:center;padding:24px 0;font-size:13px}
   .toolbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
   @media(max-width:860px){aside{display:none}main{padding:16px}}
+  .icon-btn{width:32px;height:32px;padding:0;border:0;background:none;font-size:18px;color:var(--text);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;border-radius:6px}
+  .icon-btn:hover{background:#f3f4f6}
+  .topbar .divider{width:1px;height:18px;background:var(--line)}
+  .page-title{font-size:15px;font-weight:600;margin-left:2px}
+  .back-link{font-size:12px;color:var(--muted);margin-right:8px;text-decoration:none}
+  .back-link:hover{color:var(--blue)}
+  .key-view-row td{background:#fbfcfd;padding:10px 14px}
+  .key-grant{display:flex;gap:12px;padding:7px 0;border-bottom:1px dashed var(--line2);align-items:flex-start}
+  .key-grant:last-child{border-bottom:0}
+  .key-grant .scope{min-width:180px;color:var(--muted);font-size:12px}
+  .key-grant .caps{display:flex;flex-wrap:wrap;gap:4px}
 </style>
 </head>
 <body>
 
 <div class="topbar">
-  <div class="brand">Grape <span>组织设置</span></div>
+  <button class="icon-btn" type="button" title="菜单" aria-label="菜单">☰</button>
+  <div class="brand">Grape</div>
+  <div class="divider"></div>
+  <div class="page-title">权限设置</div>
   <div class="grow"></div>
+  <a class="back-link" href="/">← 返回工作台</a>
   <label class="muted" for="orgSel">组织</label>
   <select id="orgSel"></select>
   <button class="primary" id="reloadBtn">加载</button>
@@ -180,10 +195,10 @@
 
       <div class="card">
         <h2>API Key 列表</h2>
-        <div class="desc">当前用户的 API Key 及其已授权作用域；点「编辑」回填到下方。</div>
+        <div class="desc">当前用户的 API Key；点「查看」展开已勾选能力，点「编辑」回填到下方。</div>
         <table>
-          <thead><tr><th>Key</th><th>名称</th><th style="width:150px">创建时间</th><th>已授权</th><th style="width:80px">操作</th></tr></thead>
-          <tbody id="tokenListBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+          <thead><tr><th>Key</th><th>名称</th><th style="width:150px">创建时间</th><th style="width:140px">操作</th></tr></thead>
+          <tbody id="tokenListBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
         </table>
       </div>
 
@@ -500,15 +515,18 @@
 
   function renderTokenList() {
     var body = $('tokenListBody');
-    if (!tokens.length) { body.innerHTML = '<tr><td colspan="5" class="empty">当前用户没有 API Key</td></tr>'; return; }
+    if (!tokens.length) { body.innerHTML = '<tr><td colspan="4" class="empty">当前用户没有 API Key</td></tr>'; return; }
     body.innerHTML = tokens.map(function (t) {
       var scopes = tokenScopes(t.id);
-      var chips = scopes.map(function (s) { return '<span class="badge blue">' + esc(scopeLabel(s)) + '</span>'; }).join(' ')
-        || '<span class="muted">无授权</span>';
       return '<tr><td><code>#' + esc(t.id) + '</code></td><td>' + esc(t.name || '') + '</td>' +
-        '<td class="muted">' + esc(t.created_at || '—') + '</td><td>' + chips + '</td>' +
-        '<td><button class="link" data-edit-token="' + esc(t.id) + '" data-scope="' + esc(scopes[0] || '') + '">编辑</button></td></tr>';
+        '<td class="muted">' + esc(t.created_at || '—') + '</td>' +
+        '<td><button class="link" data-view-token="' + esc(t.id) + '">查看</button> ' +
+        '<button class="link" data-edit-token="' + esc(t.id) + '" data-scope="' + esc(scopes[0] || '') + '">编辑</button></td></tr>';
     }).join('');
+
+    Array.prototype.forEach.call(body.querySelectorAll('button[data-view-token]'), function (b) {
+      b.onclick = function () { toggleKeyView(b.dataset.viewToken, b.closest('tr')); };
+    });
     Array.prototype.forEach.call(body.querySelectorAll('button[data-edit-token]'), function (b) {
       b.onclick = function () {
         $('tokenSel').value = b.dataset.editToken;
@@ -517,6 +535,42 @@
         if (chosen !== '__new__') applyKeyScope(chosen); else loadKeySelection();
         $('keyGrantBtn').scrollIntoView({ behavior: 'smooth' });
       };
+    });
+  }
+
+  function toggleKeyView(tid, row) {
+    var next = row.nextSibling;
+    if (next && next.classList && next.classList.contains('key-view-row')) {
+      next.parentNode.removeChild(next);
+      return;
+    }
+    Array.prototype.forEach.call(document.querySelectorAll('.key-view-row'), function (n) { n.parentNode.removeChild(n); });
+    var detail = document.createElement('tr');
+    detail.className = 'key-view-row';
+    detail.innerHTML = '<td colspan="4"><span class="muted">加载中…</span></td>';
+    row.parentNode.insertBefore(detail, row.nextSibling);
+
+    api('/api/authz/bindings?subject_ref=' + encodeURIComponent('key:' + tid)).then(function (r) {
+      var active = (r.items || []).filter(function (b) { return (b.status || 'active') === 'active'; });
+      if (!active.length) { detail.innerHTML = '<td colspan="4"><span class="muted">该 Key 暂无授权</span></td>'; return; }
+      var codes = {};
+      active.forEach(function (b) { codes[b.bundle_code] = 1; });
+      return Promise.all(Object.keys(codes).map(function (code) {
+        return api('/api/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId))
+          .then(function (r2) { codes[code] = r2.items || []; })
+          .catch(function () { codes[code] = []; });
+      })).then(function () {
+        var html = active.map(function (b) {
+          var caps = codes[b.bundle_code] || [];
+          var chips = caps.length ? caps.map(function (c) {
+            return '<span class="badge blue">' + esc(c.name_zh || c.code) + '</span>';
+          }).join(' ') : '<span class="muted">无能力项</span>';
+          return '<div class="key-grant"><div class="scope">' + esc(scopeLabel(b.scope_ref)) + '</div><div class="caps">' + chips + '</div></div>';
+        }).join('');
+        detail.innerHTML = '<td colspan="4">' + html + '</td>';
+      });
+    }).catch(function (e) {
+      detail.innerHTML = '<td colspan="4"><span class="no">查看失败：' + esc(e && (e.error_code || e.message) || 'UNKNOWN') + '</span></td>';
     });
   }
 
