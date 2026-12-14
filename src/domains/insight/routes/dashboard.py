@@ -1045,14 +1045,14 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     "probe_last": _probe.get("last_probe", ""),
                     "probe_error": _probe.get("error", ""),
                 })
-                # 引擎健康分（Issue #134 展示增强）
+                # 引擎健康分（Issue #134 展示增强）——Issue #6818：只读现值。
+                # 本段在全局 db_lock 临界区内，现算落表（全量任务快照 + upsert）
+                # 曾把单请求持锁推到 5.8–7.6s；计算收敛到 runtime 域后台 scorer。
+                # 无档（#6808 缺列读档失败同此兜底）→ health_score=None 空值回退，
+                # 前端占位展示，不现算不落表。
                 try:
-                    from src.domains.runtime.public import get_health_score
-                    # Issue #6818：读路径只读 runtime_health_scores 现值（表即缓存），
-                    # 不现算落表——计算+回写收敛到 runtime 后台 scorer（60s 周期
-                    # _refresh_all_loop / 任务终态触发）。无档（#6808 读档抛错同理）
-                    # 返回 None，health_score 置空由前端占位回退展示。
-                    _hd = get_health_score(rid, allow_compute=False)
+                    from src.domains.runtime.public import read_health_score
+                    _hd = read_health_score(rid)
                     if _hd:
                         runtime_list[-1]["health_score"] = _hd.get("health_score")
                         runtime_list[-1]["health_consecutive_failures"] = \

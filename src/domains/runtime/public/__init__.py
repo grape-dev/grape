@@ -9746,6 +9746,18 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     return _impl(runtime_id, force_refresh, allow_compute)
 
 
+def read_health_score(runtime_id: int) -> dict | None:
+    """runtime 健康分只读入口（Issue #6818）：读 runtime_health_scores 现值。
+
+    无档 / 读档失败返回 None，不触发现算落表——跨域 GET 消费（insight 可观测
+    读路径）一律走这里，保证请求锁内零计算零写入；现算落表只属于 runtime 域
+    的后台周期 scorer 与任务终态触发。
+    """
+    from src.domains.runtime.engine.health_scorer import get_health_score as _impl
+
+    return _impl(runtime_id, allow_compute=False)
+
+
 def reset_health(runtime_id: int) -> dict | None:
     """清空指定 runtime 的健康分累计。"""
     from src.domains.runtime.engine.health_scorer import reset_health as _impl
