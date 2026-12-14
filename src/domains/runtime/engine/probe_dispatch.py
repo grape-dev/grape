@@ -365,7 +365,7 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
         return {"status": "fail", "latency": latency, "budget": _timeout,
                 "configured_budget": _budget,
                 "reason": _PROBE_FAIL_MODEL_TIMEOUT,
-                "error": f"timeout (budget={_timeout:.0f}s, elapsed={latency:.1f}s): "
+                "error": f"timeout (budget={_timeout:.1f}s, elapsed={latency:.1f}s): "
                          f"model response exceeded budget"}
     except FileNotFoundError:
         return {"status": "fail", "latency": 0, "budget": _timeout,

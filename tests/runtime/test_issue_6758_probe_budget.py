@@ -122,7 +122,7 @@ class TestTimeoutReport:
         assert r["status"] == "fail"
         assert r["reason"] == pd._PROBE_FAIL_MODEL_TIMEOUT
         assert r["budget"] == 180.0
-        assert "budget=180s" in r["error"]
+        assert "budget=180.0s" in r["error"], "文案须与结果字段 budget 同口径（一位小数）"
         assert "elapsed=" in r["error"]
 
 
