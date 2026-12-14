@@ -37,9 +37,9 @@ def _migrations():
 def test_post_check_logs_use_the_registered_version():
     """`post_check` 日志里的迁移号必须与登记的 `version` 一致。
 
-    改号时最容易只改 `db_setup.register_migration` 一处，留下 post_check 日志里的旧号：
-    线上按日志排障会认错迁移（本轮 Required 的同类问题）。模块注释里引用历史号属正常，
-    因此只守 post_check 这层功能性字符串。
+    改号时只改 `db_setup.register_migration` 一处，会留下 post_check 日志里的旧号：
+    排障时按日志认错迁移。模块注释里引用历史号属正常，因此只守 post_check 这层
+    功能性字符串。
     """
     stale = []
     for rel, (ver, _name) in _migrations().items():
