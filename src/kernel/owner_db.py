@@ -37,6 +37,24 @@ _locks: dict[str, "TrackedRLock"] = {}
 _locks_guard = threading.Lock()
 
 
+def _resolve_conn(domain: str) -> Any:
+    """该域最终使用的连接（``_OwnerDB`` 与锁选择共用的唯一回落判定）。
+
+    ``db_registry.domain_db`` 在单库/共库拓扑、跨域缺 DSN、DSN 配置但连接失败、
+    以及目标域就是当前进程域时都可能返回 None；此时一律回落
+    ``session_manager.db``（与旧行为一致，不抛错阻断调用方）。
+    """
+    from src.kernel import db_registry
+    try:
+        conn = db_registry.domain_db(domain)
+    except Exception:  # noqa: BLE001 - 解析失败一律回落进程库
+        conn = None
+    if conn is not None:
+        return conn
+    from src.kernel.session_manager import db as _process_db
+    return _process_db
+
+
 class _OwnerDB:
     """db 兼容壳：cursor()/execute()/commit()/rollback() 转发到 owner 域连接。"""
 
@@ -47,15 +65,7 @@ class _OwnerDB:
 
     # ---- 连接解析 ----
     def _conn(self) -> Any:
-        from src.kernel import db_registry
-        try:
-            conn = db_registry.domain_db(self.domain)
-        except Exception:  # noqa: BLE001 - 解析失败一律回落进程库
-            conn = None
-        if conn is not None:
-            return conn
-        from src.kernel.session_manager import db as _process_db
-        return _process_db
+        return _resolve_conn(self.domain)
 
     # ---- db 接口 ----
     def cursor(self, *args, **kwargs):
@@ -218,20 +228,11 @@ def owner_lock(domain: str) -> "TrackedRLock":
 def _resolves_to_process_db(domain: str) -> bool:
     """该域的连接是否最终落到进程主库（与 ``_OwnerDB._conn`` 同一解析结果）。
 
-    ``db_registry.domain_db`` 在单库/共库拓扑、跨域缺 DSN、DSN 配置但连接失败、
-    以及目标域就是当前进程域时都可能回落 ``session_manager.db``；这些情形都必须
-    与全仓直接持 ``session_manager.db_lock`` 的调用方共用同一把锁，否则同一连接上
-    仍有了一对互不互斥的影子锁。
+    连接回落进程库的情形都必须与全仓直接持 ``session_manager.db_lock`` 的调用方
+    共用同一把锁，否则同一连接上仍有了一对互不互斥的影子锁。
     """
-    from src.kernel import db_registry
-    try:
-        conn = db_registry.domain_db(domain)
-    except Exception:  # noqa: BLE001 - 解析失败一律回落进程库，与 _conn 同语义
-        return True
-    if conn is None:
-        return True
     from src.kernel.session_manager import db as _process_db
-    return conn is _process_db
+    return _resolve_conn(domain) is _process_db
 
 
 def db_pair(domain: str) -> tuple[_OwnerDB, "TrackedRLock"]:
