@@ -42,12 +42,11 @@ CAPACITY_COOLDOWN_MAX_SECONDS = max(
 #: 打标记，不改签名；此处据此选独立冷却时长。
 CAPACITY_REASON_PREFIX = "capacity:"
 
-# Issue #6708：探活失败按 host+engine+reason 归因限流。现场 r900416/r900417 因
-# 根盘 92% 每约 10 分钟（冷却窗口到期）重复输出同一条 ENGINE_BACKEND_DEGRADED；
-# 冷却结束不等于需要再喊一次——同一条原因在一个更宽的观察窗口内只完整告警一次，
-# 其余只累计计数。窗口内仍照常刷新状态/递增 strikes，摘流行为不变。
+# Issue #6708：探活失败按 host+engine+reason 归因限流。冷却到期不等于需要再喊一次
+# ——同一原因在一个更宽的观察窗口内只完整告警一次，其余只累计计数；窗口内仍照常
+# 刷新状态/递增 strikes，摘流行为不变。
 PROBE_WARN_DEDUPE_SECONDS = max(
-    1.0, float(os.environ.get("RUNTIME_BACKEND_WARN_DEDUPE_SECONDS", "1800")))
+    1.0, float(os.environ.get("PROBE_WARN_DEDUPE_SECONDS", "1800")))
 _PROBE_WARN_DEDUPER = WindowDeduper(PROBE_WARN_DEDUPE_SECONDS)
 _PROBE_REASON_LOCK = threading.Lock()
 _PROBE_REASON_COUNTS: dict[str, int] = {}
