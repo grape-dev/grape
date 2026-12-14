@@ -41,7 +41,7 @@
     "user_url": "https://gitee.com/api/v5/user",
     "existence_url": "https://gitee.com/api/v5/users/{login}",
     "org_existence_url": "https://gitee.com/api/v5/orgs/{login}",
-    "scope": "user_info",
+    "scope": "user_info projects pull_requests issues notes hooks",
     "id_field": "id",
     "login_field": "login",
     "name_field": "name",
