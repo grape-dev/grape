@@ -1021,6 +1021,18 @@ def _delivery_head_check_degrade_line(head_sha: str) -> str:
             f"reason={_rg.DELIVERY_REASON_NO_WORKTREE}")
 
 
+def _warn_if_report_rejected(result, sandbox_id: str) -> None:
+    """sandbox-status 上报被台账拒绝时留痕（CS7-10）。
+
+    端点只推进 live 行：非 live（killed / kill_failed / lost / stale / orphaned）的续租
+    上报会返回 ``applied=false`` 并回带台账当前状态。客户端没有第二次读台账，结论就在
+    这次响应里——静默丢弃会让「续租被拒」只表现为台账时间不前进。
+    """
+    if isinstance(result, dict) and result.get("applied") is False:
+        log.warning(f"sandbox-status: renewal rejected for {sandbox_id or '-'}: "
+                    f"ledger state={result.get('state') or '-'}")
+
+
 async def _cloud_execute_task(client, task, engine_name: str = ""):
     import time as _time
     from src.domains.runtime.engine.agent import backend_for_engine
@@ -1292,7 +1304,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 )
                 def _on_future_done(f):
                     try:
-                        f.result()
+                        _warn_if_report_rejected(f.result(), sandbox_id)
                     except Exception as e:
                         log.warning(f"http_state_reporter (threadsafe) failed: {e}")
                 future.add_done_callback(_on_future_done)
@@ -1314,6 +1326,8 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             def _on_done(t):
                 if t.exception():
                     log.warning(f"http_state_reporter failed: {t.exception()}")
+                else:
+                    _warn_if_report_rejected(t.result(), sandbox_id)
             task_obj.add_done_callback(_on_done)
         except Exception as e:
             log.warning(f"http_state_reporter: {e}")

@@ -30,6 +30,7 @@ from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate
 
 from src.api.time_utils import normalize_event_time
 from src.kernel.session_manager import db, db_lock
+from src.kernel.sandbox_states import LIVE_SANDBOX_STATES
 from src.domains.runtime.engine import service
 # Issue #3396：角色标签值域唯一来源 = engine_select.KNOWN_AGENT_ROLES（Issue #955 角色全集）。
 # 本模块不再维护第二份字面量：两份不同步会让新角色被静默过滤/误折叠。
@@ -1209,7 +1210,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             try:
                 from src.domains.runtime.engine import worker_instances as _winst
                 _tracked = _winst.record_registration(
-                    c, _cred_uid, cred_ident[2] or "", credential_id=credential_id,
+                    c, _cred_uid, cred_ident[2] or "",
                     instance_id=body.instance_id, device_name=body.device_name,
                     host_name=body.host_name, workdir=body.workdir, pid=body.pid)
             except Exception as _wi_e:
@@ -5563,11 +5564,17 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
 
     - state=killed → UPDATE state='killed'（P2-14：不 DELETE，防 fire-and-forget 乱序复活）
     - 新沙箱创建 → 同 task_id 旧 running/creating 标 stale
-    - INSERT OR IGNORE + UPDATE（killed 保护）
+    - INSERT OR IGNORE + UPDATE（只推进 live 行）
     """
     _task_user_id = _check_task_access(task_id, cred)
     _now = datetime.now(timezone.utc).isoformat()
     _created = False
+    _applied = False
+    _ledger_state = ""
+    # live 词表取 kernel 单一来源：creating/running 之外的状态（killed/lost/stale/
+    # orphaned/kill_failed）都不由 status 上报推进。
+    _live_states = tuple(sorted(LIVE_SANDBOX_STATES))
+    _ph_live = ",".join("?" * len(_live_states))
     # 表 owner=runtime（configs/table_ownership.json）。本端点在 runtime 域进程内运行，
     # 写走进程主库即属主库，不做跨域写；读侧（列表/kill/计数）才需按域解析兜底历史落库。
     try:
@@ -5585,7 +5592,7 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
                 )
                 db.commit()
             _record_lifecycle_event_safely(task_id, body, _now, created=False)
-            return {"status": "ok"}
+            return {"status": "ok", "applied": True, "state": "killed"}
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -5605,24 +5612,36 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
             )
             _created = c.rowcount == 1
             # 模板/引擎快照列不随 UPDATE 覆盖（建箱时固化；老上报无值时补写）
+            # 状态保护：只允许推进 live 行（creating/running）。非 live 的 killed / lost /
+            # stale / orphaned / kill_failed 都是已终结或杀箱待重试，worker 的无条件续租会把
+            # 它们写回 running——强杀失败写下的 kill_failed 行被续租复活后，sweeper 的重试
+            # 杀箱失去对象（CS7-10）。词表取 kernel 单一来源，新增状态自动覆盖。
             c.execute(
                 "UPDATE grape_t_cloud_sandboxes SET provider=?, state=?, last_refresh_at=?, agent_installed=?, "
                 "template_id=CASE WHEN template_id='' THEN ? ELSE template_id END, "
                 "template_name=CASE WHEN template_name='' THEN ? ELSE template_name END, "
                 "engine_type=CASE WHEN engine_type='' THEN ? ELSE engine_type END, "
                 "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
-                "WHERE sandbox_id=? AND state != 'killed'",
+                f"WHERE sandbox_id=? AND state IN ({_ph_live})",
                 (body.provider, body.state, _now, body.agent_installed,
                  body.template_id, body.template_name, body.engine_type,
-                 body.error or "", body.error or "", body.sandbox_id),
-            )
+                 body.error or "", body.error or "", body.sandbox_id) + _live_states)
+            _applied = int(getattr(c, "rowcount", 0) or 0) > 0
+            # 回读生效状态交给调用方（续租侧据此判断本轮上报是否被台账拒绝）。
+            c.execute("SELECT state FROM grape_t_cloud_sandboxes WHERE sandbox_id=?",
+                      (body.sandbox_id,))
+            _row = c.fetchone()
+            _ledger_state = str((_row[0] if _row else "") or "")
             db.commit()
     except Exception as e:
         log.warning(f"sandbox-status write failed: {e}")
         return {"status": "error", "detail": str(e)}
+    if not _applied:
+        log.warning(f"sandbox-status: report not applied for {body.sandbox_id}: "
+                    f"ledger state={_ledger_state or '-'} (only live rows advance)")
     # Issue #5432：平台侧生命周期事件采集（在台账写成功后落，失败不阻断上报）。
     _record_lifecycle_event_safely(task_id, body, _now, created=_created)
-    return {"status": "ok"}
+    return {"status": "ok", "applied": _applied, "state": _ledger_state}
 
 
 def _record_lifecycle_event_safely(task_id: str, body, now: str, *, created: bool = False):

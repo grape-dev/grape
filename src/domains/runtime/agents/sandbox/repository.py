@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 from typing import Callable
 
+from src.kernel.sandbox_states import LIVE_SANDBOX_STATES
+
 log = logging.getLogger(__name__)
 
 
@@ -153,26 +155,47 @@ class SandboxRepository:
                                 (provider, state, _ts, sandbox_id),
                             )
                     else:
+                        # 活着声明只能推进 live 行：非 live 的 killed / kill_failed / lost /
+                        # stale / orphaned 是已终结或杀箱待重试，续租把它们写回 running 会让
+                        # sweeper 的重试杀箱失去对象（CS7-10）。killed 是终态声明、单调收敛，
+                        # 不受此限。先读一次台账拿出结论，再在 UPDATE 上重述同一条守卫——
+                        # 读与写是两条语句，跨进程的 sweeper 可能恰好落在两者之间。
+                        if state in LIVE_SANDBOX_STATES and sandbox_id:
+                            c.execute("SELECT state FROM grape_t_cloud_sandboxes "
+                                      "WHERE sandbox_id=?", (sandbox_id,))
+                            _row = c.fetchone()
+                            _cur = str((_row[0] if _row else "") or "")
+                            if _cur and _cur not in LIVE_SANDBOX_STATES:
+                                log.warning(f"db_state_reporter: {state} report skipped for "
+                                            f"{sandbox_id}: ledger state={_cur}")
+                                return {"skipped": True, "state": _cur}
+                        _live = tuple(sorted(LIVE_SANDBOX_STATES))
+                        _guard = ""
+                        _guard_args: tuple = ()
+                        if state in LIVE_SANDBOX_STATES:
+                            _guard = f" AND state IN ({','.join('?' * len(_live))})"
+                            _guard_args = _live
                         if last_refresh_at:
                             c.execute(
                                 "UPDATE grape_t_cloud_sandboxes SET state=?, last_refresh_at=? "
-                                "WHERE sandbox_id=?",
-                                (state, last_refresh_at, sandbox_id),
+                                "WHERE sandbox_id=?" + _guard,
+                                (state, last_refresh_at, sandbox_id) + _guard_args,
                             )
                         else:
                             c.execute(
                                 "UPDATE grape_t_cloud_sandboxes SET state=? "
-                                "WHERE sandbox_id=?",
-                                (state, sandbox_id),
+                                "WHERE sandbox_id=?" + _guard,
+                                (state, sandbox_id) + _guard_args,
                             )
                         if agent_installed is not None:
                             c.execute(
                                 "UPDATE grape_t_cloud_sandboxes SET agent_installed=? "
-                                "WHERE sandbox_id=?",
-                                (agent_installed, sandbox_id),
+                                "WHERE sandbox_id=?" + _guard,
+                                (agent_installed, sandbox_id) + _guard_args,
                             )
                     db.commit()
             except Exception as e:
                 log.error(f"db_state_reporter failed: {e}")
                 raise
+            return {"skipped": False, "state": state}
         return _reporter
