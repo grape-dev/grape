@@ -3365,6 +3365,14 @@ function loadEngineMeta() {
   }
 
   function nav(view, param, opts) {
+    // 离开权限页：先清掉 path 路由，避免 /app/permissions/... 残留到目标页
+    if (window.__PERM_TAB && view !== 'permissions') {
+      window.__PERM_TAB = '';
+      try {
+        var _pl = (typeof I18N !== 'undefined' && I18N.getLang && I18N.getLang() === 'en') ? '/en' : '';
+        window.history.replaceState(null, '', _pl + '/app/');
+      } catch (_) {}
+    }
     // Issue #3395：#plugins 深链（含 popstate 回放）在开关关闭时回退默认视图。
     if (view === 'plugins' && !PLUGINS_ENABLED) view = 'dash';
     // 组织流水线独立页面已下线：旧深链（#org-pipeline/<id>）回落到组织工作台详情。

@@ -57,7 +57,7 @@
                   <td>{{ r.version }}</td>
                   <td>
                     <button class="bt bt-s bt-o" @click="showRole(r.code)">详情</button>
-                    <button v-if="!r.is_system" class="bt bt-s bt-o" @click="copyRole(r.code)">复制</button>
+                    <button class="bt bt-s bt-o" @click="copyRole(r.code)">复制</button>
                     <button v-if="!r.is_system" class="bt bt-s bt-o" @click="removeRole(r.code)">删除</button>
                   </td>
                 </tr>
@@ -89,15 +89,32 @@
                     <span v-if="!memberGrants(m.user_id).length" class="tx t2">无</span>
                   </td>
                   <td>
-                    <select v-model="grantRoleCode" class="ipt">
-                      <option value="">选择角色</option>
-                      <option v-for="r in roles" :key="r.code" :value="r.code">{{ r.name_zh || r.code }}</option>
-                    </select>
-                    <button class="bt bt-s bt-p" @click="grant(m.user_id)">授权</button>
+                    <button class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">清空已授</button>
                   </td>
                 </tr>
               </tbody>
             </table>
+          </div>
+
+          <div class="cd">
+            <div class="cd-h"><h2>授权角色</h2></div>
+            <div class="srow">
+              <label>成员</label>
+              <select v-model="grantMember" class="ipt">
+                <option value="">选择成员</option>
+                <option v-for="m in members" :key="m.user_id" :value="m.user_id">{{ m.username || m.user_id }}</option>
+              </select>
+            </div>
+            <div class="srow">
+              <label>角色</label>
+              <select v-model="grantRoleCode" class="ipt">
+                <option value="">选择角色</option>
+                <option v-for="r in roles" :key="r.code" :value="r.code">{{ r.name_zh || r.code }}</option>
+              </select>
+            </div>
+            <div class="perm-actions">
+              <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode" @click="grantSelected">授权</button>
+            </div>
           </div>
         </div>
       </template>
@@ -130,7 +147,7 @@
             </div>
           </div>
 
-          <div class="cd">
+          <div class="cd" v-if="keyEditorOpen">
             <div class="cd-h"><h2>授权 API Key</h2></div>
             <div class="srow">
               <label>API Key</label>
@@ -210,6 +227,8 @@ const roleDomain = ref('org')
 const picked = ref([])
 const roleDetail = ref(null)
 const grantRoleCode = ref('')
+const grantMember = ref('')
+const keyEditorOpen = ref(false)
 
 const keyId = ref('')
 const keyScopeKind = ref('org')
@@ -256,7 +275,7 @@ function setTab(name) {
   }
 }
 function goBack() {
-  if (G.app && G.app._accountGoBack) G.app._accountGoBack()
+  if (G.app && G.app.nav) G.app.nav('repos')
   else location.href = '/'
 }
 async function call(method, url, body) {
@@ -313,13 +332,23 @@ function copyRole(code) {
   call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
     .then((d) => { picked.value = (d.items || []).map((x) => x.code) })
 }
-async function grant(uid) {
-  if (!grantRoleCode.value) return
+async function grantSelected() {
+  if (!grantMember.value || !grantRoleCode.value) return
   await call('POST', '/authz/bindings', {
-    op: 'grant', subject: `grape:${uid}`, bundle: grantRoleCode.value,
+    op: 'grant', subject: `grape:${grantMember.value}`, bundle: grantRoleCode.value,
     scope: `org:${orgId.value}`, org_id: orgId.value,
   })
   grantRoleCode.value = ''
+  await loadOrg()
+}
+async function removeMemberGrants(uid) {
+  const rows = memberGrants(uid)
+  for (const b of rows) {
+    await call('POST', '/authz/bindings', {
+      op: 'revoke', subject: `grape:${uid}`, bundle: b.bundle_code,
+      scope: b.scope_ref || `org:${orgId.value}`, org_id: orgId.value,
+    })
+  }
   await loadOrg()
 }
 async function revoke(uid, code) {
@@ -334,6 +363,7 @@ function bundleCaps(code) {
   return r
 }
 async function toggleKey(id) {
+  keyEditorOpen.value = false
   if (keyDetailId.value === id) { keyDetailId.value = ''; return }
   keyDetailId.value = id
   const r = await call('GET', '/authz/bindings?subject_ref=' + encodeURIComponent('key:' + id))
@@ -360,6 +390,7 @@ async function loadKeySelection() {
   keyPicked.value = (d.items || []).map((x) => x.code)
 }
 function editKey(id) {
+  keyEditorOpen.value = true
   keyId.value = String(id)
   setTab('personal')
   loadKeySelection()
