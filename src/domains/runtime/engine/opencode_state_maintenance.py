@@ -18,7 +18,7 @@ import os
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from src.kernel.config import log
@@ -85,11 +85,7 @@ class _GrowthState:
 class _ScanCache:
     """默认库（db_path=None）最近一轮扫描结果与采样时刻（TTL 内直接复用）。"""
     taken_at: float = 0.0
-    data: dict = None
-
-    def __post_init__(self) -> None:
-        if self.data is None:
-            self.data = {}
+    data: dict = field(default_factory=dict)
 
 
 _growth_state = _GrowthState()
