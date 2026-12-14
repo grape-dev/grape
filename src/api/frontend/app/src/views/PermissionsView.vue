@@ -106,19 +106,19 @@
               </select>
             </div>
             <div class="srow">
-              <label>角色</label>
-              <select v-model="grantRoleCode" class="ipt">
-                <option value="">选择角色</option>
-                <option v-for="r in roles" :key="r.code" :value="r.code">{{ r.name_zh || r.code }}</option>
-              </select>
-            </div>
-            <div class="srow">
               <label>作用范围</label>
-              <select v-model="grantKind" class="ipt">
+              <select v-model="grantKind" class="ipt" @change="onGrantKindChange">
                 <option value="org">本组织</option>
                 <option value="repo">指定仓库</option>
               </select>
               <input v-if="grantKind === 'repo'" v-model.trim="grantRepo" class="ipt" list="orgRepoList" placeholder="仓库名" />
+            </div>
+            <div class="srow">
+              <label>角色</label>
+              <select v-model="grantRoleCode" class="ipt">
+                <option value="">选择角色</option>
+                <option v-for="r in grantRoles" :key="r.code" :value="r.code">{{ r.name_zh || r.code }}</option>
+              </select>
             </div>
             <div class="perm-actions">
               <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo)" @click="grantSelected">授权</button>
@@ -301,6 +301,13 @@ const currentOrg = computed(() => orgs.value.find((o) => o.id === orgId.value) |
 const isPersonal = computed(() => !!currentOrg.value.is_personal)
 const orgDesc = computed(() => (currentOrg.value.name || currentOrg.value.slug || orgId.value) + (isPersonal.value ? ' · 个人空间' : ''))
 const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
+const grantRoles = computed(() => roles.value.filter((r) => {
+  if (!r.is_system) return true
+  return grantKind.value === 'org' ? r.code.startsWith('org-') : r.code.startsWith('repo-')
+}))
+function onGrantKindChange() {
+  if (!grantRoles.value.some((r) => r.code === grantRoleCode.value)) grantRoleCode.value = ''
+}
 const keyCaps = computed(() => caps.value.filter((c) => c.domain === keyScopeKind.value))
 const orgVerifyCaps = computed(() => caps.value.filter((c) => c.domain === orgVerifyKind.value))
 const keyVerifyCaps = computed(() => caps.value.filter((c) => c.domain === verifyKind.value))
