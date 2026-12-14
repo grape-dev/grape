@@ -822,7 +822,7 @@ SANDBOX_CONFIG_DDL: tuple[tuple[str, str], ...] = (
     UNIQUE(user_id, engine_type))"""),
     ("grape_t_sandbox_templates", """CREATE TABLE IF NOT EXISTS grape_t_sandbox_templates (
     id TEXT PRIMARY KEY,
-    provider_id TEXT NOT NULL DEFAULT '', -- uid-guard: allow established provider slug column (pre-existing naming, 466 refs repo-wide), not a numeric row id
+    provider_id TEXT NOT NULL DEFAULT '', -- uid-guard: allow FK to grape_t_sandbox_provider_config.id (mgmt.public resolves it with WHERE id=%s; settings JOINs t.provider_id = pc.id); the column name refers to the provider's id — not a platform slug, not the template row id
     name VARCHAR(255) NOT NULL,
     template_id VARCHAR(255) NOT NULL,
     alias VARCHAR(255) DEFAULT '',
