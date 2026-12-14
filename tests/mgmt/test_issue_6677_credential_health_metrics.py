@@ -88,6 +88,7 @@ def test_alert_rule_parses_and_targets_metric():
     obs = (ROOT / "src/domains/insight/observability/__init__.py").read_text(encoding="utf-8")
     assert "_install_credential_health_metrics(registry)" in obs
 
+
 def test_domain_valid_is_folded_to_ok():
     """域侧 push_credential_health 用 "valid"；指标 must 收口到 ok（架构 C1）。"""
     from prometheus_client import CollectorRegistry

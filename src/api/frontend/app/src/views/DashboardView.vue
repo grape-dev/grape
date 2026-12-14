@@ -1640,6 +1640,7 @@ import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
 import { pluginsEnabled } from '../lib/features.js'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
+import { stashReposBind } from '../lib/repos-bind-handoff.js'
 import {
   linkedRepoDisplayName,
   linkedRepoOptionFor as findLinkedRepoOption,
@@ -3495,13 +3496,8 @@ function rebindCredential() {
   } catch (e) {
     /* ignore */
   }
-  try {
-    // Issue #6677：跨视图交接走 sessionStorage，不用 window 全局（CS5-16）；
-    // 键与 ReposView 的 REPOS_BIND_KEY 同值。
-    if (rk) sessionStorage.setItem('grape.repos.bind', rk)
-  } catch (e) {
-    /* ignore */
-  }
+  // Issue #6677：跨视图交接走 lib/repos-bind-handoff（sessionStorage，键名单源，CS5-16）
+  stashReposBind(rk)
   try {
     if (G && G.app && typeof G.app.nav === 'function') {
       G.app.nav('repos')

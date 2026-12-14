@@ -5183,10 +5183,14 @@ def backfill_issue_user_id_by_login(repo_key: str, login: str, user_id: Any,
         if not ids:
             return total
         try:
+            # CS4-13：单批 UPDATE（IN 列表），不再逐行 execute —— 同批 ≤size 行，
+            # 占位符按行数生成、值全部参数绑定；谓词与原逐行语句一致（只认空/0 行）。
+            marks = ",".join("?" for _ in ids)
+            sql = ("UPDATE issue SET user_id=? WHERE id IN (" + marks + ") "
+                   "AND (user_id IS NULL OR user_id='' OR user_id='0')")
             with _any_tx() as c:
-                for issue_id in ids:
-                    cur = c.execute(_any_sql("issue_claim_user_id"), (uid, issue_id))
-                    total += int(getattr(cur, "rowcount", 0) or 0)
+                cur = c.execute(sql, (uid, *ids))
+                total += int(getattr(cur, "rowcount", 0) or 0)
         except Exception as exc:  # noqa: BLE001
             log.warning(f"attribution backfill write failed (repo={rk!r}, login={login_s!r}): {exc}")
             return total

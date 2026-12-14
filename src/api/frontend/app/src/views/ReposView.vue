@@ -514,6 +514,7 @@ import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { BROKEN_PUSH_HEALTH, PUSH_HEALTH } from '../lib/credential-health.js'
+import { consumeReposBind } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
 
 const G = globalThis
@@ -1166,23 +1167,12 @@ function closeBindModal() {
   bindModal.open = false
   bindModal.submitting = false
 }
-// Issue #6677：详情页「重新绑定」切到本页时把 repo_key 写进 sessionStorage
-// （键 REPOS_BIND_KEY）——不再走 window 全局跨视图传递（CS5-16）。行数据到齐才拿得到
-// owner/name/健康口径，故在此消费；标记即刻清空，刷新列表不重复弹窗。
-const REPOS_BIND_KEY = 'grape.repos.bind'
+// Issue #6677：详情页「重新绑定」切到本页时由 lib/repos-bind-handoff 交接 repo_key
+// （不再走 window 全局，键名单源，CS5-16）。行数据到齐才拿得到 owner/name/健康口径，
+// 故在此消费；交接即刻清空，刷新列表不重复弹窗。
 function _openPendingBind() {
-  let rk = ''
-  try {
-    rk = String(sessionStorage.getItem(REPOS_BIND_KEY) || '')
-  } catch (e) {
-    return
-  }
+  const rk = consumeReposBind()
   if (!rk) return
-  try {
-    sessionStorage.removeItem(REPOS_BIND_KEY)
-  } catch (e) {
-    /* ignore */
-  }
   const row = (repos.value || []).find((r) => r.repo_key === rk)
   if (row) openBindModal(row)
 }
