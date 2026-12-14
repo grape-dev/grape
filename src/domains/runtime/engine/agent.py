@@ -1591,9 +1591,12 @@ def _probe_after_reregister(prev_installed, installed):
 
 def _scan_installed_cheap() -> list:
     from src.domains.runtime.engine.registry import discover_runtimes
+    from src.domains.runtime.agents.executor import local_discovery_bypass
+    with local_discovery_bypass():
+        rows = discover_runtimes() or []
     return [{"name": r.get("name"), "installed": bool(r.get("installed")),
              "cli_path": r.get("cli_path") or ""}
-            for r in (discover_runtimes() or []) if r.get("name")]
+            for r in rows if r.get("name")]
 
 
 def _is_cloud_worker_mode() -> bool:
@@ -2418,9 +2421,14 @@ def _model_alignment_payload(status: str, message: str) -> dict:
 
 def _discover_local_runtimes() -> list[dict]:
     from src.domains.runtime.engine.registry import discover_runtimes
+    from src.domains.runtime.agents.executor import local_discovery_bypass
     from src.domains.runtime.engine.acp_bootstrap import _ensure_hermes_acp
     out = []
-    for r in discover_runtimes():
+    # Worker 的引擎发现由自身配置驱动，不接服务端 disable_recognize_local_engine
+    # （Issue #6736）。
+    with local_discovery_bypass():
+        rows = discover_runtimes() or []
+    for r in rows:
         version = ""
         healthy = False
         cli = r.get("cli_path") or ""

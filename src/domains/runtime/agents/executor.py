@@ -1,6 +1,6 @@
 """Agent 执行器：流式子进程调度 (NDJSON)，不绑定具体后端。"""
 from src.kernel.user_ids import has_user_id
-import os, subprocess, json, time, signal, contextlib, shutil, threading, tempfile, uuid
+import os, subprocess, json, time, signal, contextlib, contextvars, shutil, threading, tempfile, uuid
 from typing import Generator, AsyncGenerator
 from src.kernel.config import log
 # 仓库身份三元组的键集合与写回入口由 kernel（repo_key）单一维护。
@@ -513,6 +513,20 @@ def get_backend_or_none(name: str | None = "") -> AgentBackend | None:
     return _BACKENDS.get(name)
 
 
+_LOCAL_DISCOVERY_BYPASS = contextvars.ContextVar(
+    "local_engine_discovery_bypass", default=False)
+
+
+@contextlib.contextmanager
+def local_discovery_bypass():
+    """Worker 自身配置驱动的发现不受服务端开关约束（Issue #6736）。"""
+    token = _LOCAL_DISCOVERY_BYPASS.set(True)
+    try:
+        yield
+    finally:
+        _LOCAL_DISCOVERY_BYPASS.reset(token)
+
+
 def discover_backends() -> list[dict]:
     """动态发现本地已安装的 Agent 引擎（跨平台）。
 
@@ -520,7 +534,15 @@ def discover_backends() -> list[dict]:
     Windows: shutil.which() 查 PATH（含 PATHEXT）+ os_adapter 额外查找常见安装目录。
     [P0b B3] 引擎清单单源=engine/descriptors/*.json（discover_map 派生），
     drift 守卫 scripts/engine_descriptor_drift.py 对账——新增引擎只落 descriptor。
+
+    Issue #6736：``disable_recognize_local_engine`` 开启时在入口返回空集，候选
+    扫描与能力探测都不发生（能力探测会跑 ``acp --help``，GUI 宿主因此被拉起）。
+    Worker 注册走 ``local_discovery_bypass()``，按自身配置发现。
     """
+    if not _LOCAL_DISCOVERY_BYPASS.get():
+        from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+        if disable_recognize_local_engine():
+            return []
     from src.domains.runtime.engine.os_adapter import find_cli_candidates
     from src.domains.runtime.engine.descriptor import get_registry
     known = get_registry().discover_map()

@@ -128,6 +128,11 @@ def _custom_provider_keys() -> str:
 def codearts_acp_capable(cli_path: str) -> bool:
     if not cli_path:
         return False
+    from src.domains.runtime.engine.os_adapter import is_gui_desktop_host
+    if is_gui_desktop_host("codearts", cli_path):
+        # 桌面宿主执行 `acp --help` 只会拉起 GUI 窗口（Issue #6736），能力未知
+        # 即不可用；在 spawn 前返回，不进候选缓存。
+        return False
 
     def _judge(returncode: int, out: str, tail: str) -> tuple[bool, str]:
         if returncode != 0:

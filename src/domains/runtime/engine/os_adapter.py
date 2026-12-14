@@ -304,6 +304,39 @@ def engine_search_paths(engine_name: str) -> list[str]:
     return candidates
 
 
+def _codearts_desktop_install_dirs() -> list[str]:
+    """码道桌面端安装根（Windows）：GUI 宿主与 CLI 入口的唯一区分依据。"""
+    if not _IS_WINDOWS:
+        return []
+    dirs: list[str] = []
+    local = os.environ.get("LOCALAPPDATA", "")
+    program_files = os.environ.get("PROGRAMFILES", "")
+    if local:
+        dirs.append(os.path.join(local, "Programs", "codearts"))
+    if program_files:
+        dirs.append(os.path.join(program_files, "codearts"))
+    return dirs
+
+
+def is_gui_desktop_host(cli_name: str, cli_path: str) -> bool:
+    """是否为桌面 GUI 宿主（Issue #6736）：执行它只会拉起窗口，不是 CLI 入口。
+
+    仅 ``codearts`` 的 ``codearts.exe`` 落在桌面安装根时判真。pip 全局脚本
+    同样生成 ``codearts.exe``（在 Python Scripts 目录），属于可用 CLI，不能
+    按扩展名一律排除。候选扫描与能力探测前都要跳过 GUI 宿主。
+    """
+    if not cli_path or (cli_name or "").strip().lower() != "codearts":
+        return False
+    if os.path.normcase(os.path.basename(cli_path)) != "codearts.exe":
+        return False
+    target = os.path.normcase(os.path.abspath(cli_path))
+    return any(
+        target == os.path.normcase(os.path.abspath(
+            os.path.join(d, "codearts.exe")))
+        for d in _codearts_desktop_install_dirs()
+    )
+
+
 def find_cli_candidates(cli_name: str) -> list[str]:
     candidates: list[str] = []
     hit = which(cli_name)
@@ -312,7 +345,8 @@ def find_cli_candidates(cli_name: str) -> list[str]:
     for path in engine_search_paths(cli_name):
         if path and os.path.isfile(path) and path not in candidates:
             candidates.append(path)
-    return candidates
+    return [p for p in candidates
+            if not is_gui_desktop_host(cli_name, p)]
 
 
 def find_cli(cli_name: str) -> str:
