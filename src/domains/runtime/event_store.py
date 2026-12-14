@@ -11,6 +11,7 @@ from src.kernel.lock_instrument import task_lock, lock_owner, event_lock
 from src.kernel.config import log
 from src.kernel.issue_ident import (  # Issue #3055 / Issue #6409
     is_actionable_issue_number, normalize_issue_ident, owner_scope_key)
+from src.kernel.pr_scope import normalize_pr_number as _normalize_pr_number
 from src.kernel.time_utils import normalize_event_time, utc_now_iso
 from src.kernel.event_payload_view import payload_view_from_json
 from src.kernel.a2a_context import a2a_event_context_key
@@ -3690,6 +3691,22 @@ def _payload_pr_number(payload: dict) -> str:
     return ""
 
 
+def _normalize_issue_number(value) -> str:
+    """Issue 号归一唯一实现：复用 kernel 单源，容忍 ``#`` 前缀与空白。"""
+    return normalize_issue_ident(value)
+
+
+def _payload_issue_number(payload: dict) -> str:
+    """事件 payload 的 issue 号：``issue_number`` 优先，兼容 ``issue_id``（Issue #6749）。"""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("issue_number", "issue_id"):
+        val = _normalize_issue_number(payload.get(key))
+        if val:
+            return val
+    return ""
+
+
 def _load_event_payload(raw) -> dict:
     try:
         parsed = json.loads(raw or "{}")
@@ -3699,8 +3716,9 @@ def _load_event_payload(raw) -> dict:
 
 
 def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
+                               issue_number=None,
                                limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
-    """同 (repo, PR) 最新一条 qa a2a 事件（按 seq 倒序），无记录/异常返回 {}。
+    """同 (repo, PR[, issue]) 最新一条 qa a2a 事件（按 seq 倒序），无记录/异常返回 {}。
 
     返回 ``{seq, status, result, summary, payload, structured, idempotency_key,
     round, created_at, completed_at, exit_code, duration, failure_info}``。
@@ -3712,8 +3730,13 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
 
     Issue #5202：``round_number`` 非 0 时只取该轮次事件，供派发门禁判断「同 head
     同轮已有结论」而不同轮次（r5→r6）合法放行。形参名避开内置 ``round``。
+
+    Issue #6749：``pr_number`` 按数值归一，缺失/``"0"``/``0`` 表示 issue 级流程，
+    直接返回 {}；传 ``issue_number`` 时只匹配同单事件（payload 缺 issue 维度时
+    不收紧），避免"PR 0"把同仓所有 issue 级 QA 事件合成一个跨单合集。
     """
-    _pr = str(pr_number or "").strip().lstrip("#")
+    _pr = _normalize_pr_number(pr_number)
+    _issue = _normalize_issue_number(issue_number)
     if not (repo_key and _pr):
         return {}
     try:
@@ -3750,6 +3773,8 @@ f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
     for row in rows:
         payload = _load_event_payload(row[4])
         if _payload_pr_number(payload) != _pr:
+            continue
+        if (_issue and _payload_issue_number(payload) not in ("", _issue)):
             continue
         _idem_key = str(row[11] or "").strip() if len(row) > 11 else ""
         # Issue #5202：轮次读侧复用 event_round 单一实现，补读 DB 列幂等键与
@@ -3882,10 +3907,6 @@ def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: i
 _CODING_ACTIVE_STATUS = ("pending", "queued", "dispatched", "running")
 
 
-def _normalize_issue_number(value) -> str:
-    return str(value or "").strip().lstrip("#")
-
-
 def find_active_coding_event_by_pr(repo_key: str, pr_number,
                                    issue_number=None,
                                    exclude_seq: int = 0,
@@ -3932,7 +3953,7 @@ def find_active_coding_event_by_pr(repo_key: str, pr_number,
         payload = _load_event_payload(row[3])
         if _payload_pr_number(payload) != _pr:
             continue
-        if _issue and _normalize_issue_number(payload.get("issue_number")) not in ("", _issue):
+        if _issue and _payload_issue_number(payload) not in ("", _issue):
             continue
         _matches.append({"seq": int(row[0] or 0), "status": status,
                          "created_at": row[2] or "", "payload": payload})

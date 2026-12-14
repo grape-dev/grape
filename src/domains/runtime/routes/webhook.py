@@ -1027,6 +1027,10 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     verdict_seq = int((gate or {}).get("verdict_seq") or 0)
     verdict_head = str((gate or {}).get("verdict_head_sha") or "")
     live_head = str((gate or {}).get("live_head_sha") or "")
+    verdict_issue = str((gate or {}).get("verdict_issue_number") or "")
+    verdict_at = str((gate or {}).get("verdict_created_at") or "")
+    _origin_extra = {"verdict_issue_number": verdict_issue,
+                     "verdict_created_at": verdict_at}
     _force_guide = _qa_verdict_force_guidance()
     _procedure_hint = _qa_verdict_procedure_hint()
     response_detail = None
@@ -1054,7 +1058,8 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
         _existing = int((gate or {}).get("existing_seq") or 0)
         detail = (f"target={agent_name} pr=#{pr_number} verdict_seq={verdict_seq} "
                   f"verdict={gate.get('verdict') or ''} "
-                  f"head={verdict_head[:12]} existing_seq={_existing}")
+                  f"head={verdict_head[:12]} existing_seq={_existing} "
+                  f"verdict_issue=#{verdict_issue or '-'} verdict_at={verdict_at or '-'}")
         criterion = ("同一轮 QA fail verdict（按 verdict_seq + head_sha）已派发过 "
                      "coding 代码修复，幂等键 repo+pr+head_sha+verdict 命中；"
                      "重复派发会被丢弃")
@@ -1069,7 +1074,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "criterion": criterion,
                  "force": _force_guide,
                  "procedure_hint": _procedure_hint,
-                 **_anchor_extra}
+                 **_anchor_extra, **_origin_extra}
     elif gate_reason == QA_INFRA_ERROR_RETRY_REASON:
         reason = f"qa_verdict_infra_error_retry:{verdict_seq}"
         skipped = "qa_verdict_infra_error_retry"
@@ -1078,7 +1083,8 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                   f"verdict=infra_error "
                   f"cause={gate.get('infra_cause') or '-'} "
                   f"duration={gate.get('infra_duration') if gate.get('infra_duration') is not None else '-'} "
-                  f"reason_code={gate.get('infra_reason_code') or '-'}")
+                  f"reason_code={gate.get('infra_reason_code') or '-'} "
+                  f"verdict_issue=#{verdict_issue or '-'} verdict_at={verdict_at or '-'}")
         response_detail = {
             "verdict": QA_VERDICT_INFRA_ERROR,
             "reason_code": gate.get("infra_reason_code") or "",
@@ -1100,14 +1106,16 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "infra_cause": gate.get("infra_cause") or "",
                  "infra_signal": gate.get("infra_signal") or "",
                  "duration": gate.get("infra_duration"),
-                 "next_step": "retry_qa"}
+                 "next_step": "retry_qa",
+                 **_origin_extra}
     else:
         reason = f"qa_verdict_head_aligned:{verdict_seq}"
         skipped = "qa_verdict_head_aligned"
         error_code = "A2A_QA_VERDICT_ALIGNED"
         detail = (f"target={agent_name} pr=#{pr_number} verdict_seq={verdict_seq} "
                   f"verdict={gate.get('verdict') or ''} "
-                  f"head={verdict_head[:12]} live_head={live_head[:12]}")
+                  f"head={verdict_head[:12]} live_head={live_head[:12]} "
+                  f"verdict_issue=#{verdict_issue or '-'} verdict_at={verdict_at or '-'}")
         criterion = ("最新 QA 结论为 pass，且 verdict 依据的 head "
                      "(verdict_head) 与 PR 当前 live head 一致 → 该 head "
                      "已审完，默认不再派发 coding 代码修复（aligned=true）；"
@@ -1123,7 +1131,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "criterion": criterion,
                  "force": _force_guide,
                  "procedure_hint": _procedure_hint,
-                 **_anchor_extra}
+                 **_anchor_extra, **_origin_extra}
     if gate_reason == QA_INFRA_ERROR_RETRY_REASON:
         message = skip_message
     else:
@@ -1143,7 +1151,8 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     except Exception as _se:
         log.warning(f"A2A #5034: storm detection failed: {_se}")
     log.info(f"A2A #5034: coding dispatch gated — issue=#{issue_number} "
-             f"agent={agent_name} pr=#{pr_number} reason={reason}")
+             f"agent={agent_name} pr=#{pr_number} reason={reason} "
+             f"verdict_issue=#{verdict_issue or '-'} verdict_at={verdict_at or '-'}")
     return _a2a_skip_response(
         skipped, agent=agent_name, reason=reason, extra=extra,
         detail=response_detail, message=message,
@@ -5796,8 +5805,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # 一轮 verdict + 实时 PR head，命中「pass 且 head 一致」阻断，fail 同轮幂等。
         # Issue #5379：QA 复审被下游 coding 占用且显式 queue=true 时，延后到
         # 场景/技能解析完成后统一入队（阻塞前序=全部活跃 coding seq）。
+        # Issue #6749：coding 即使 pr 缺失/"0"/"" 也进入守卫，由守卫统一归一并
+        # 以 skipped=no_pr 留痕；issue 级派发因此不再触碰 PR 对齐门禁。
         _qa_review_delay_blockers = []
-        if pr_number and agent_name in ("qa", "coding"):
+        if agent_name == "coding" or (pr_number and agent_name == "qa"):
             from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
                 evaluate_coding_dispatch, persist_review_head,
             )
