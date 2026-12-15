@@ -993,7 +993,7 @@ def _knowledge_sync_pass(storage):
     from src.kernel.session_manager import db, db_lock
 
     _t0 = time.time()
-    _scanned = _synced = _failed = 0
+    _scanned = _synced = _failed = _dead_link = 0
     cursor = 0
     while True:
         with db_lock:
@@ -1036,6 +1036,7 @@ def _knowledge_sync_pass(storage):
                         log.error(f"[knowledge] sync mark dead link failed id={rid}: {e}")
                     else:
                         log.warning(f"[knowledge] sync skip id={rid}: file not found {full_path} (repo may be deleted)")
+                        _dead_link += 1
                     continue
                 content = ""
                 with open(full_path, encoding="utf-8") as f:
@@ -1105,7 +1106,8 @@ def _knowledge_sync_pass(storage):
     except Exception as e:
         log.error(f"[knowledge] sync baseline files error: {e}")
     log.info(f"[knowledge] sync pass done in {time.time() - _t0:.1f}s "
-             f"scanned={_scanned} synced={_synced} failed={_failed} remaining={remaining}")
+             f"scanned={_scanned} synced={_synced} failed={_failed} "
+             f"dead_link={_dead_link} remaining={remaining}")
     # Issue #103：清理 7 天前的 failed 队列记录
     try:
         _cutoff = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
