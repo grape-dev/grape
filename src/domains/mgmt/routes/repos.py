@@ -290,7 +290,6 @@ def _repo_address(row: dict) -> tuple:
     return provider, owner or "", slug or ""
 
 
-
 # 托管全流程（bot 合作者 + webhook 建/删/探 + 库回写）已实装的平台 =
 # provider 模块声明 HOSTING_FULL_FLOW 的集合（模块能力位驱动，routes 零平台字面量）。
 # 其余在册平台可用 /repair-host 的卡驱动兜底，但 host 全流程未接入——必须显式拒绝，
@@ -927,14 +926,14 @@ def _probe_stale_repos(user_id):
     两步检查，都不删除数据（Issue #6876）：
     1. 并发查仓库是否可达（404 = 不可判定：可能是已删除，也可能是该 token 看不见
        私有库 → 只留痕、保留托管行，等 owner 处理）；
-    2. 仓库可达的，串行查 webhook 是否还在（缺失 → 置「待修复」；hooks 404/空列表
-       = 不确定 → 跳过不判）。
+    2. 逐个托管行串行查 webhook（第一步判不可达的仓也会被探测，其 404 跳过不判）：
+       缺失 → 置「待修复」；hooks 403/404/空列表 = 不确定 → 跳过不判，并留 INFO 级记录
+       （repo_key + 状态码，本路径不再删除任何数据，日志是唯一可回溯证据）。
 
     删除的唯一入口是 owner/管理员显式解除托管，或上游权威 repo-deleted 事件。
     fail-safe：平台未在册 / 该平台无可用 token / 非 404 → 不做判定。
     """
     import concurrent.futures, urllib.request, urllib.error, json as _json
-    from src.kernel.repo_key import parse_repo_key
 
     all_repos = user_db.get_managed_repos(user_id)
     if not all_repos:
@@ -999,7 +998,8 @@ def _probe_stale_repos(user_id):
 
     existing_repos = list(all_repos)  # 托管关系一律保留，逐个查 webhook
 
-    # 第二步：串行查 webhook（只查仓库存在且有 webhook_id 的）
+    # 第二步：串行查 webhook。托管关系一律保留：第一步判不可达的仓也会被探测，
+    # 其 404 在这里跳过不判（只处理有 webhook_id 的行）。
     # FR-1.1: hooks 空列表判"不确定"跳过（可能是 token 权限不足，不是 webhook 丢失）
     webhook_lost_keys = []  # FR-2.1: webhook 丢失不删数据，与 deleted 分开处理
     for r in existing_repos:
@@ -1021,7 +1021,7 @@ def _probe_stale_repos(user_id):
             hook_ids = {h.get("id") for h in hooks if isinstance(h, dict)} if isinstance(hooks, list) else set()
             # FR-1.1: 空列表 = 不确定（token 权限不足或无 hooks），跳过不判
             if not hook_ids:
-                log.debug(f"managed repos: hooks list empty for {repo_key}, uncertain (skip)")
+                log.info(f"probe: {repo_key} hooks list empty (uncertain, keep row)")
                 continue
             if expected_wh not in hook_ids:
                 webhook_lost_keys.append((repo_key, owner, repo_name))
@@ -1030,8 +1030,8 @@ def _probe_stale_repos(user_id):
             # 403/404 都可能是权限问题：本分支能进来说明第一步用同一 token 查仓库
             # 本体是 200——仓库可达，紧接着 hooks 才 404，只可能是权限/不可见，
             # 不是仓库消失，跳过不判。
-            if e.code == 404:
-                log.debug(f"managed repos: hooks 404 for {repo_key}, uncertain (skip)")
+            if e.code in (403, 404):
+                log.info(f"probe: {repo_key} hooks probe returned {e.code} (uncertain, keep row)")
             # 其他错误跳过
         except Exception:
             pass  # 超时/网络抖动，不判定
