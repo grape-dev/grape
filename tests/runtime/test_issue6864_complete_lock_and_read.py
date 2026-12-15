@@ -141,3 +141,104 @@ def test_get_health_score_legacy_schema_no_compute_storm(legacy_scores_db, monke
     assert data["health_score"] == 88
     assert data["zero_delivery_tasks"] == 0
     assert not computed, "缺列触发 _compute_and_persist 现算风暴（Issue #6864 现场 69 次/40min）"
+
+
+# ===== QA 第 5 轮审查整改（CS1-14 / CS3-01 / CS3-02）回归 =====
+
+class _SchemaCursor:
+    """真实 sqlite 游标外面套一层：主列集查询按需抛缺列/DB busy，并记账查询次数。"""
+
+    def __init__(self, conn, fail_mode="missing_column"):
+        self._conn = conn
+        self._fail_mode = fail_mode
+        self.full_selects = 0
+        self.legacy_selects = 0
+        self._cur = None
+
+    def execute(self, sql, params=None):
+        s = " ".join(str(sql).split())
+        if s.startswith("SELECT") and "runtime_health_scores" in s:
+            if "zero_delivery_tasks" in s:
+                self.full_selects += 1
+                if self._fail_mode == "missing_column":
+                    raise sqlite3.OperationalError(
+                        "no such column: zero_delivery_tasks")
+                if self._fail_mode == "db_busy":
+                    raise sqlite3.OperationalError("database is locked")
+            else:
+                self.legacy_selects += 1
+        self._cur = self._conn.cursor()
+        self._cur.execute(sql, params or ())
+        return self._cur
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    def __getattr__(self, item):
+        return getattr(self._cur, item)
+
+
+class _SchemaConn:
+    def __init__(self, conn, fail_mode="missing_column"):
+        self._conn = conn
+        self.cursor_obj = None
+        self.fail_mode = fail_mode
+
+    def cursor(self):
+        # 保持同一个游标对象，便于跨调用累计查询次数（模拟长连接的降级窗口）
+        if self.cursor_obj is None:
+            self.cursor_obj = _SchemaCursor(self._conn, self.fail_mode)
+        return self.cursor_obj
+
+
+def _reset_legacy_window():
+    hs._legacy_read_until = 0.0
+
+
+def test_missing_column_degrade_only_once_per_window(legacy_scores_db, monkeypatch):
+    """CS3-01：缺列只探测一次，窗口内直读旧列集，不再每次都先打一条注定 1054 的 SELECT。"""
+    _reset_legacy_window()
+    conn = _SchemaConn(legacy_scores_db, "missing_column")
+    monkeypatch.setattr(hs, "_db", lambda: conn)
+    monkeypatch.setattr(hs, "_lock", contextlib.nullcontext)
+    monkeypatch.setattr(hs, "_compute_and_persist", lambda rid: None)
+
+    first = hs.get_health_score(7, allow_compute=True)
+    second = hs.get_health_score(7, allow_compute=True)
+    assert first and second, "缺列降级后两次读都必须返回已有档"
+    cur = conn.cursor_obj
+    assert cur.full_selects == 1, f"缺列探测应只发生一次，实际 {cur.full_selects} 次"
+    assert cur.legacy_selects == 2, "两次读都走旧列集（读放大消除后的正向计数）"
+    _reset_legacy_window()
+
+
+def test_non_missing_column_error_does_not_degrade(legacy_scores_db, monkeypatch):
+    """CS3-02：DB busy / 连接异常不得被降级读掩盖成「读到旧档」，须回落现算路径。"""
+    _reset_legacy_window()
+    conn = _SchemaConn(legacy_scores_db, "db_busy")
+    computed = []
+    monkeypatch.setattr(hs, "_db", lambda: conn)
+    monkeypatch.setattr(hs, "_lock", contextlib.nullcontext)
+    monkeypatch.setattr(hs, "_compute_and_persist",
+                        lambda rid: computed.append(rid) or {"runtime_id": rid})
+
+    data = hs.get_health_score(7, allow_compute=True)
+    assert conn.cursor_obj.legacy_selects == 0, "非缺列错误走了降级读（真实故障被掩盖）"
+    assert computed == [7], "非缺列错误必须维持原路径（记警告后现算）"
+    assert data == {"runtime_id": 7}
+    _reset_legacy_window()
+
+
+def test_score_row_mapping_is_single_source(legacy_scores_db, monkeypatch):
+    """CS1-14：主列集与旧列集共用同一份映射，缺的新列取默认值而非 KeyError。"""
+    full_row = (88, 10, 1, 9, 1, 0.1, "failed", 7, "2026-12-15", 1, "2026-12-15", 2)
+    legacy_row = full_row[:9]
+    full = hs._score_row_to_dict(7, full_row, hs._SCORE_READ_COLS)
+    legacy = hs._score_row_to_dict(7, legacy_row, hs._SCORE_READ_COLS_LEGACY)
+    assert set(full) == set(legacy), "两种列集的读档结构必须同键"
+    assert full["zero_delivery_tasks"] == 2 and legacy["zero_delivery_tasks"] == 0
+    assert full["failed_tasks_effective"] == 1 and legacy["failed_tasks_effective"] == 0
+    assert legacy["health_score"] == 88 and legacy["last_status"] == "failed"
