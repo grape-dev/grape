@@ -264,6 +264,26 @@ def _wheel_tag_key(whl_name: str):
     return (parts[0].lower(), parts[-3].lower(), parts[-2].lower(), parts[-1].lower())
 
 
+def _tag_group_wheels(whl_dir: str, key) -> list[str] | None:
+    """同 (dist, python, abi, 平台) 标签组的 wheel 目录项；列目录失败返回 None。"""
+    try:
+        names = os.listdir(whl_dir)
+    except OSError:
+        return None
+    return [f for f in names if f.endswith(".whl") and _wheel_tag_key(f) == key]
+
+
+def _highest_versioned(names: list[str], start_name: str,
+                       start_ver) -> tuple[str, tuple[int, ...] | None]:
+    """从 ``start_name``/``start_ver`` 起，取 ``names`` 中同组最高版本的目录项。"""
+    name, ver = start_name, start_ver
+    for other in names:
+        over = _wheel_version(other)
+        if over is not None and (ver is None or over > ver):
+            name, ver = other, over
+    return name, ver
+
+
 def _wheel_superseded(whl_dir: str, whl_name: str) -> bool:
     """``whl_name`` 是否已被同 (py, abi, 平台) 标签下更高版本的 wheel 取代。
 
@@ -274,21 +294,26 @@ def _wheel_superseded(whl_dir: str, whl_name: str) -> bool:
     ver = _wheel_version(whl_name)
     if key is None or ver is None:
         return False
-    try:
-        names = os.listdir(whl_dir)
-    except OSError:
+    names = _tag_group_wheels(whl_dir, key)
+    if not names:
         return False
-    for other in names:
-        if not other.endswith(".whl") or _wheel_tag_key(other) != key:
-            continue
-        over = _wheel_version(other)
-        if over is not None and over > ver:
-            return True
-    return False
+    _, highest = _highest_versioned(names, whl_name, ver)
+    return highest is not None and highest > ver
+
+
+#: ``_snapshot_superseding_wheel`` 的「重新列目录补链同标签最高版本」重试上限。
+# 五源（数值登记）：
+#   Spec=并发 promote 后旧目录项可能已被回收，补链需吸收「目标又被更高版本取代」的
+#        二次窗口，且必须封顶避免活锁把构建挂死；
+#   推导=该二次窗口短暂，留 3 次「重列目录 → 补链」循环收敛；
+#   默认=3（纯常量，无 env 覆盖）；
+#   覆盖=无（改此值需同步本注释与上一条推导）；
+#   实测=<undecided: 并发回收窗口实测冲突率>。
+_SNAPSHOT_BACKFILL_MAX_ATTEMPTS = 3
 
 
 def _snapshot_superseding_wheel(whl_dir: str, snap_dir: str, whl_name: str,
-                                attempts: int = 3) -> bool:
+                                attempts: int = _SNAPSHOT_BACKFILL_MAX_ATTEMPTS) -> bool:
     """把同标签组当前最高版本的 wheel 补链进快照，替代被并发回收的 ``whl_name``。
 
     并发 promote 先 ``os.replace`` 新版本再删旧版本，故旧目录项 ENOENT 时同组更高
@@ -300,19 +325,10 @@ def _snapshot_superseding_wheel(whl_dir: str, snap_dir: str, whl_name: str,
     if key is None:
         return False
     for _ in range(attempts):
-        try:
-            names = [f for f in os.listdir(whl_dir)
-                     if f.endswith(".whl") and _wheel_tag_key(f) == key]
-        except OSError:
-            return False
+        names = _tag_group_wheels(whl_dir, key)
         if not names:
             return False
-        name = whl_name
-        ver = _wheel_version(whl_name)
-        for other in names:
-            over = _wheel_version(other)
-            if over is not None and (ver is None or over > ver):
-                name, ver = other, over
+        name, _ver = _highest_versioned(names, whl_name, _wheel_version(whl_name))
         dst = os.path.join(snap_dir, name)
         if os.path.exists(dst):
             return True
