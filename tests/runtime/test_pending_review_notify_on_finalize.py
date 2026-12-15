@@ -235,3 +235,57 @@ def test_empty_conclusion_falls_back_to_fact_text():
     assert _res == "pending_review", _res
     assert len(calls) == 1, calls
     assert calls[0][2] == "本次结论未能读取", calls[0][2]
+
+
+def test_claim_failure_notifies_but_reports_stage_error():
+    """claim 未落地（异常）时仍要通知，但返回值只认真实写入，不能报「已落库」。"""
+    _seed()
+    calls = []
+
+    import src.domains.runtime.issues_center as _ic_core
+
+    class _PoisonClaim:
+        """只让 claim 的那条条件写抛异常，其它查询照常走真实连接。"""
+
+        class _Cur:
+            def __init__(self, cur):
+                self._cur = cur
+
+            def execute(self, sql, params=()):
+                if sql.lstrip().upper().startswith("UPDATE ISSUE"):
+                    raise RuntimeError("claim boom")
+                return self._cur.execute(sql, params)
+
+            def fetchone(self):
+                return self._cur.fetchone()
+
+            def fetchall(self):
+                return self._cur.fetchall()
+
+            @property
+            def rowcount(self):
+                return self._cur.rowcount
+
+        def __init__(self, real):
+            self._real = real
+
+        def cursor(self):
+            return self._Cur(self._real.cursor())
+
+        def commit(self):
+            return self._real.commit()
+
+    def _spy(repo_key, issue_number, review_points="", references=""):
+        calls.append((repo_key, issue_number, review_points, references))
+
+    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+            patch("src.api.qa_gate.gate_or_annotate",
+                  return_value={"blocked": True, "event_seq": 1}), \
+            patch.object(_ic_core, "_rt_db", _PoisonClaim(_ic_core._rt_db)), \
+            patch("src.api.session_store.set_issue_stage",
+                  side_effect=RuntimeError("setter down")), \
+            patch.object(_ic_core, "_schedule_pending_review_notify", _spy):
+        _res = _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
+
+    assert len(calls) == 1, calls
+    assert _res == "qa_failed_blocked_stage_error", _res

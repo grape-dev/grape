@@ -2727,12 +2727,17 @@ def _event_scope_sql(num_s: str, alias: str = "") -> tuple:
     return _sql, (f"#{num_s}", num_s, *_trace)
 
 
-def _claim_pending_review_stage(repo_key: str, issue_number, owner_agent: str) -> bool:
-    """把 stage 条件写成 ``pending_review``，返回本次是否真的翻转（首次触达判据）。
+def _claim_pending_review_stage(repo_key: str, issue_number, owner_agent: str) -> tuple:
+    """把 stage 条件写成 ``pending_review``，返回 ``(landed, notify)`` 两个判据。
+
+    ``landed``：本次是否真的把 stage 写成 ``pending_review``（返回值与补偿动作依赖它）。
+    ``notify``：本次是否应发待审核通知。
 
     判据与写入落在同一条语句里（``stage<>'pending_review'``），不先读后写，并发收口
-    不会各自读到旧 stage 各发一次。写入异常按「已翻转」处理：下一次收口因 stage 已
-    离开末棒角色而不会再走到这里，漏发无法补偿，重复投递则由通知侧去重兜住。
+    不会各自读到旧 stage 各发一次。写入异常时 ``landed=False`` 而 ``notify=True``：
+    下一次收口因 stage 已离开末棒角色不会再走到这里，漏发无法补偿；重复投递只会在
+    *同一进程、90 秒窗口内*被通知侧 ``_DEDUPE`` 吸收，跨进程或超窗口不兜底——宁可
+    重发也不漏发。
     """
     try:
         with db_lock:
@@ -2742,11 +2747,12 @@ def _claim_pending_review_stage(repo_key: str, issue_number, owner_agent: str) -
                 "WHERE repo_key=? AND issue_number=? AND COALESCE(stage,'')<>'pending_review'",
                 (owner_agent, repo_key, issue_number))
             _rt_db.commit()
-            return c.rowcount > 0
-    except Exception as _e:  # noqa: BLE001 - 判据不可用按已翻转处理，宁重发不漏发
+            _flipped = c.rowcount > 0
+            return _flipped, _flipped
+    except Exception as _e:  # noqa: BLE001 - 未落地但按已翻转处理，宁重发不漏发
         log.warning(f"[im-notify] pending_review stage claim failed, "
-                    f"treat as flipped {repo_key}/#{issue_number}: {_e}")
-        return True
+                    f"notify anyway {repo_key}/#{issue_number}: {_e}")
+        return False, True
 
 
 def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tuple:
@@ -2920,7 +2926,8 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
             if _qa_info.get("blocked"):
                 # 门禁只推进 stage、不改 status，「首次进入待审核」就是触达判据：
                 # 由 _claim_pending_review_stage 的条件写给出，不另做先读后写。
-                _first_pending = _claim_pending_review_stage(repo_key, _num, agent_type)
+                _claim_landed, _first_pending = _claim_pending_review_stage(
+                    repo_key, _num, agent_type)
                 _stage_ok = True
                 try:
                     from src.api.session_store import set_issue_stage
@@ -2953,9 +2960,9 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
                     except Exception as _ne:  # noqa: BLE001 - 通知失败不得影响门禁结论
                         log.warning(f"[im-notify] qa blocked notify failed "
                                     f"{repo_key}/{_tag}: {_ne}")
-                # claim 的条件写已经把 stage 落地，此时 setter 失败不代表「未落库」，
-                # 返回值按真实状态给（调用方的补偿动作依赖这一点）。
-                _stage_ok = _stage_ok or _first_pending
+                # 返回值只认真实写入：claim 命中（_claim_landed）时 setter 失败不代表
+                # 「未落库」；claim 异常时 stage 并未落地，仍按写入失败回报。
+                _stage_ok = _stage_ok or _claim_landed
                 log.info(f"Issue #1739: qa failed → pending_review "
                          f"{repo_key}/{_tag} (seq={_qa_info.get('event_seq')}, stage_ok={_stage_ok})")
                 return "qa_failed_blocked" if _stage_ok else "qa_failed_blocked_stage_error"
