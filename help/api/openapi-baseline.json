@@ -42765,8 +42765,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "66e013b3f3",
-  "x-generated-at": "2026-12-14T16:17:31.724332+00:00",
-  "change_reason": "re-stamp footer generation on the dev-zj sync line: two baselines were left on an unresolvable sha (04db6c1c) by the rebase, align all three artifacts to generation source 66e013b3 (no endpoint changes, footer-only)",
-  "updated_at": "2026-12-14T16:17:31.727987+00:00"
+  "x-source-commit": "e6cefdc078",
+  "x-generated-at": "2026-12-15T02:06:07.637741+00:00",
+  "change_reason": "rebase onto dev b270daab rewrote commit shas; restamp all three artifacts to the rebased generation source e6cefdc078 (first rebased business commit, footer-only, no endpoint changes)",
+  "updated_at": "2026-12-15T02:06:07.641541+00:00"
 }
