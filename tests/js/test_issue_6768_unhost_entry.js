@@ -12,7 +12,8 @@
  *   6. zh/en 的 unhost_warning 覆盖完整影响范围（与 FAQ 指向一致）；
  *   7. FAQ 源文件与生成的 help.html 均只声明「项目设置」入口，且不再要求输入仓库名；
  *   8. showPrompt 的全部插值（title/placeholder/value/取消与确认文案）均经 _esc；
- *   9. 本清单条数与 check() 个数一致（防「注释与代码脱节」复发）。
+ *   9. FAQ 与实现同口径：只说「在确认弹窗里核对」，不再指人去读被弹窗遮住的区块警告；
+ *  10. 本清单条数与 check() 个数一致（防「注释与代码脱节」复发）。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -162,8 +163,18 @@ check('FAQ 与 help.html 仅保留项目设置入口', function () {
   assert.ok(!/完整仓库名/.test(HELP_HTML), 'help.html 生成物不应再要求输入完整仓库名');
 });
 
+check('FAQ 指引与弹窗实现同口径（不指向被弹窗遮住的区块）', function () {
+  const m = FAQ.match(/2\. 在确认弹窗中核对[^\n]*/);
+  assert.ok(m, 'FAQ 步骤 2 应要求「在确认弹窗中核对」');
+  const line = m[0];
+  assert.ok(line.includes('移除 Webhook') && line.includes('仓库级凭据'),
+    'FAQ 步骤 2 应说明弹窗里能看到 Webhook/凭据影响');
+  assert.ok(!line.includes('操作前先核对'),
+    'FAQ 不应再让人去读「解除托管」区块的警告文案（该区块会被弹窗遮住）');
+});
+
 check('顶部清单与 check() 数量一致', function () {
-  const bullets = (SELF.match(/^ \* {3}\d+\. /gm) || []).length;
+  const bullets = (SELF.match(/^ \* +\d+\. /gm) || []).length; // 两位数序号只有一个空格
   const checks = (SELF.match(/^check\('/gm) || []).length;
   assert.strictEqual(bullets, checks, '顶部清单条数必须等于 check() 个数');
 });
