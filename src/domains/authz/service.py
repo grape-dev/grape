@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import uuid
 from typing import Any
 
@@ -759,6 +760,33 @@ def log_decision(req: dict, res: dict) -> None:
          1 if res["allow"] else 0, res["reason"], res.get("matched", "")),
     )
     db.conn().commit()
+
+
+# 判定流水留存窗口（天）：全接口 shadow 下每请求一行，必须按窗口回收
+DECISION_RETENTION_DAYS = 90
+
+
+def decision_retention_days() -> int:
+    raw = os.environ.get("GRAPE_AUTHZ_DECISION_RETENTION_DAYS", "").strip()
+    if not raw:
+        return DECISION_RETENTION_DAYS
+    try:
+        return int(raw)
+    except ValueError:
+        return DECISION_RETENTION_DAYS
+
+
+def prune_decisions(days: int | None = None) -> int:
+    """删除超过留存窗口的判定流水，返回删除行数；窗口 <= 0 表示不回收。"""
+    window = decision_retention_days() if days is None else int(days)
+    if window <= 0:
+        return 0
+    cursor = db.conn().execute(
+        "DELETE FROM grape_t_auth_decision_log WHERE ts < ?", (now() - window * 86400,)
+    )
+    deleted = cursor.rowcount
+    db.conn().commit()
+    return deleted
 
 
 # ------------------------------------------------------------------ 目录 / 包 / 绑定（配置面）

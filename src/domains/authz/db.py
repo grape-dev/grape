@@ -75,6 +75,11 @@ class _Cursor:
     def fetchall(self) -> list:
         return self._raw.fetchall()
 
+    @property
+    def rowcount(self) -> int:
+        """受影响行数（DELETE/UPDATE 用）；两方言的原始游标都提供该属性。"""
+        return int(getattr(self._raw, "rowcount", 0) or 0)
+
 
 class _Conn:
     """单进程单连接 + 锁（与既有域同款取舍；后续接连接池时只换本类）。"""

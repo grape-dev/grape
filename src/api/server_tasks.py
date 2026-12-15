@@ -456,6 +456,25 @@ async def start_mgmt_tasks(app) -> dict:
     except Exception as e:
         log.warning(f"GSB selftest start failed: {e}")
 
+    # authz 判定流水留存：全接口 shadow 下每请求一行，按窗口回收避免无界增长（Issue #6922）
+    try:
+        async def _authz_decision_retention_loop():
+            while True:
+                await asyncio.sleep(3600)
+                try:
+                    from src.domains.authz import service as _authz_service
+                    removed = await asyncio.to_thread(_authz_service.prune_decisions)
+                    if removed:
+                        log.info(f"[AUTHZ] decision log retention removed {removed} rows")
+                except Exception as e:
+                    log.warning(f"[AUTHZ] decision log retention failed: {e}")
+
+        h["authz_decision_retention_task"] = asyncio.create_task(
+            _authz_decision_retention_loop())
+        log.info("Authz decision log retention loop started (1h)")
+    except Exception as e:
+        log.warning(f"Authz decision log retention start failed: {e}")
+
     return h
 
 
@@ -511,6 +530,12 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
             await asyncio.wait_for(_active_tracker_task, timeout=5)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
+
+    _authz_retention_task = h.get("authz_decision_retention_task")
+    if _authz_retention_task:
+        _authz_retention_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+            await asyncio.wait_for(_authz_retention_task, timeout=5)
 
     _knowledge_write_task = h.get("knowledge_write_task")
     if _knowledge_write_task:

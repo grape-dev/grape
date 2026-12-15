@@ -239,3 +239,22 @@ def test_self_grant_owner_denied(svc):
     import pytest
     with pytest.raises(ValueError):
         svc.grant("grape:1", "org-owner", "org:acme", granted_by="grape:1")
+
+def test_prune_decisions_drops_only_expired_rows(svc):
+    """判定流水按留存窗口回收：窗口外的删，窗口内的留（影子观察期数据仍可查）。"""
+    import time
+
+    from src.domains.authz import db
+
+    payload = {"subject": "grape:1", "capability": "repo.code.read",
+               "scope": "org:acme/repo:A"}
+    svc.log_decision(payload, {"allow": True, "reason": "ALLOW"})
+    db.conn().execute("UPDATE grape_t_auth_decision_log SET ts=?", (time.time() - 40 * 86400,))
+    db.conn().commit()
+    svc.log_decision({**payload, "capability": "repo.code.push"},
+                     {"allow": True, "reason": "ALLOW"})
+
+    assert svc.prune_decisions(30) == 1
+    rows = db.conn().execute(
+        "SELECT capability FROM grape_t_auth_decision_log").fetchall()
+    assert [row[0] for row in rows] == ["repo.code.push"]
