@@ -1,0 +1,65 @@
+"""REQ-04/05：authz_doctor 与 owner 恢复 CLI 的退出码/写入语义。"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _env(db_path: Path) -> dict:
+    return dict(os.environ, GRAPE_AUTHZ_DB=str(db_path))
+
+
+def _seed(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
+    from src.domains.authz import db, service
+
+    db.reset()
+    db.init()
+    service.seed_min()
+    service.upsert_subject("grape:9", "human")
+    return service
+
+
+def _run(script: str, args: list[str], env: dict) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / script), *args],
+        cwd=str(ROOT), env=env, capture_output=True, text=True,
+    )
+
+
+def test_doctor_passes_on_healthy_db(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch)
+    res = _run("authz_doctor.py", ["--json"], _env(tmp_path / "authz.sqlite"))
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout)["result"] == "PASS"
+
+
+def test_owner_recovery_dry_run_does_not_write(tmp_path, monkeypatch):
+    service = _seed(tmp_path, monkeypatch)
+    res = _run("authz_recover_owner.py", [
+        "--org", "acme", "--user", "9", "--reason", "test recovery",
+    ], _env(tmp_path / "authz.sqlite"))
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout)["dry_run"] is True
+    assert not [r for r in service.list_bindings("org:acme") if r["bundle_code"] == "org-owner"]
+
+
+def test_owner_recovery_apply_and_refuse_when_owner_exists(tmp_path, monkeypatch):
+    service = _seed(tmp_path, monkeypatch)
+    env = _env(tmp_path / "authz.sqlite")
+    args = [
+        "--org", "acme", "--user", "9", "--reason", "test recovery",
+        "--apply", "--confirm", "acme", "--audit-out", str(tmp_path / "audit.log"),
+    ]
+    res = _run("authz_recover_owner.py", args, env)
+    assert res.returncode == 0, res.stderr
+    owners = [r for r in service.list_bindings("org:acme") if r["bundle_code"] == "org-owner"]
+    assert len(owners) == 1 and owners[0]["status"] == "active"
+    assert (tmp_path / "audit.log").exists()
+
+    again = _run("authz_recover_owner.py", args, env)
+    assert again.returncode == 2, again.stderr
