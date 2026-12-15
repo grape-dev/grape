@@ -427,8 +427,9 @@ def test_cli_budget_params_reach_runner_and_total_budget_registered_once(tmp_pat
 
 
 def test_cli_single_domain_timeout_recorded_as_executed(tmp_path, monkeypatch):
-    """单域超时：该批先计入已执行，再登记其后的未执行批——否则后续批的 pending
-    会重复包含这个已超时的批。"""
+    """单域超时：该批计入已执行；未执行清单只含收敛时仍未执行的批——登记时刻的
+    remaining 快照会随后续批执行而失真（QA 复审：同一批同时出现在已完成与
+    未执行两侧，11 条重叠）。"""
     calls = []
 
     def fake(command, timeout, mem_limit_mb):
@@ -445,9 +446,65 @@ def test_cli_single_domain_timeout_recorded_as_executed(tmp_path, monkeypatch):
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["executed"][0] == "make lint"
     assert data["resource_pending"][0]["batch"] == "make lint"
-    assert "make lint" not in data["resource_pending"][0]["pending"]
+    executed = set(data["executed"])
+    for entry in data["resource_pending"]:
+        assert not (set(entry["pending"]) & executed)
+        assert entry["batch"] not in entry["pending"]
     batches_registered = [p["batch"] for p in data["resource_pending"]]
     assert len(batches_registered) == len(set(batches_registered))
+
+
+def test_cli_timeout_pending_reflects_only_never_executed_batches(tmp_path, monkeypatch):
+    """QA 复审复现路径：单域超时后循环继续，其余批照常执行并通过——未执行清单
+    必须为空（登记时刻快照会把这批已执行命令错误地列为未执行）。"""
+    calls = []
+
+    def fake(command, timeout, mem_limit_mb):
+        calls.append(command)
+        if command == "make lint" or command.endswith(" tests/arch"):
+            raise subprocess.TimeoutExpired(command, timeout)
+        return 0, ""
+
+    monkeypatch.setattr(gate_cli, "_run_batch", fake)
+    out = tmp_path / "r.json"
+    rc = gate_cli.main(["--files-from", _files_arg(tmp_path, ["src/kernel/x.py"]),
+                        "--timeout-domain", "30", "--json-out", str(out)])
+    assert rc == gate_cli.EXIT_RESOURCE
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert len(calls) == len(data["commands"])        # 循环未被中断，全部批照常尝试
+    executed = set(data["executed"])
+    assert len(executed) == len(data["commands"])     # 含超时批（已尝试，计入已执行）
+    for entry in data["resource_pending"]:
+        assert entry["pending"] == []                 # 不含任何实际执行过的命令
+        assert not (set(entry["pending"]) & executed)
+    assert "未执行" in data["summary"]
+
+
+def test_cli_empty_changeset_rejected(tmp_path, monkeypatch):
+    """空变更集（--files-from 为空 / base 解析到与 head 同树）→ 显式失败退出，
+    不得只跑守卫集、无未覆盖标注、退 0（D6② 禁止的空 diff 静默通过；守卫
+    不能只拦 --base == --head 字面值）。"""
+    monkeypatch.setattr(gate_cli, "_run_batch", _fake_batches([], {}))
+    empty_files = tmp_path / "empty.txt"
+    empty_files.write_text("", encoding="utf-8")
+    for argv in (["--files-from", str(empty_files)],
+                 ["--files-from", _files_arg(tmp_path, [])],
+                 ["--base", "HEAD", "--head", "HEAD"]):
+        for extra in ([], ["--dry-run"]):
+            try:
+                gate_cli.main(argv + extra)
+                raised = False
+            except SystemExit as exc:
+                raised = exc.code != 0
+            assert raised, argv + extra
+
+
+def test_makefile_test_incremental_uses_test_python():
+    """test-incremental 与其余 pytest 入口同为 $(TEST_PYTHON) 约定（QA 复审：
+    曾用 $(PYTHON) 与 Makefile 自身约定不一致）。"""
+    recipe = _recipe(_makefile_text(), "test-incremental")
+    assert "$(TEST_PYTHON)" in recipe
+    assert "$(PYTHON) scripts/pr_incremental_gate" not in recipe
 
 
 def test_cli_pass_and_traceable_attribution(tmp_path, monkeypatch):
