@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, require_no_session_token
 from src.api.knowledge import read_entry_content
+from src.domains.mgmt.knowledge import OBS_KEY_NOT_FOUND
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.localfs import write_text as _atomic_write
 from src.api.time_utils import normalize_event_time
@@ -158,7 +159,7 @@ def list_knowledge(user: dict = Depends(get_current_user_or_api_key),
             "source_seq": r[7] or 0,
             "created_by": r[8] or "",
             "created_at": normalize_event_time(r[9] or ""),
-            "obs_key": r[10] or "",
+            "obs_key": (r[10] or "") if r[10] != OBS_KEY_NOT_FOUND else "",
             "source": r[13] or "",
             "description": r[15] or "",
             "name": r[16] or "",
@@ -351,7 +352,7 @@ def _get_knowledge_by_id(knowledge_id: int):
         "agent_type": row[3] or "", "issue_num": row[4] or 0,
         "file_path": row[5], "status": row[6] or "accepted",
         "source_seq": row[7] or 0, "created_by": row[8] or "",
-        "created_at": row[9] or "", "obs_key": row[10] or "",
+        "created_at": row[9] or "", "obs_key": (row[10] or "") if row[10] != OBS_KEY_NOT_FOUND else "",
         "content_hash": row[11] or "", "updated_at": row[12] or "",
         "source": row[13] or "", "archived": row[14] or 0,
         "description": row[15] or "",
