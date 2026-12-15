@@ -10,7 +10,7 @@
       <div class="beta__step-title">{{ t('step_basic') }}</div>
       <div class="beta__field">
         <label>{{ t('lbl_platform') }} <span class="beta__req">*</span></label>
-        <select v-model="form.fAccountType">
+        <select v-model="form.fAccountType" :disabled="verifyLocked">
           <option v-if="!platformOptions.length" value="" disabled>…</option>
           <option v-for="p in platformOptions" :key="p.provider" :value="p.provider">{{ p.name }}</option>
         </select>
@@ -627,7 +627,18 @@ onMounted(async () => {
   } catch (e) {
     /* ignore */
   }
-  const params = new URLSearchParams(window.location.search)
+  // B 档取已绑定身份：登录态走 shell 的 API 桥（ensureTokenValid 自动带
+// Bearer——裸 fetch 无鉴权头恒 401，B 档整条不可达，审查观察 1）；无桥或
+// 未登录（token 空 → 401）时静默走手填，语义不变。
+async function _verifiedIdentities() {
+  const api = (typeof window !== 'undefined' && window.API) || null
+  if (api && typeof api.get === 'function') {
+    // API.get(BASE='/api')：路径要相对形式
+    return api.get('/auth/beta-apply/verified-identities')
+  }
+  return fetch('/api/auth/beta-apply/verified-identities', { credentials: 'include' })
+}
+const params = new URLSearchParams(window.location.search)
   const platform = params.get('platform')
   // Issue #6300 A 档：OAuth verify 回调带核验凭据（verify_token + verify_login）
   const vTok = params.get('verify_token')
@@ -639,7 +650,7 @@ onMounted(async () => {
   // Issue #6300 B 档：浏览器已有平台登录态 → 取该账号已绑定身份自动带入
   // （只在有登录态时成功；匿名/未登录静默跳过=手填路径）。
   try {
-    const r = await fetch('/api/auth/beta-apply/verified-identities', { credentials: 'include' })
+    const r = await _verifiedIdentities()
     if (r.ok) {
       const d = await r.json()
       const items = (d && d.identities) || []
@@ -650,7 +661,6 @@ onMounted(async () => {
         verifyLocked.value = true
         // B 档无独立凭据：已登录事实即归属证据，提交按 prefill 标记走
         verifyToken.value = ''
-      } else if (items.length > 1) {
       }
     }
   } catch (e) { /* 未登录/接口异常：静默走手填 */ }
@@ -802,8 +812,7 @@ function startVerify() {
 function consumeVerifyToken(tok, provider) {
   verifyToken.value = tok
   if (provider) form.fAccountType = provider
-  // 账号名以凭据内容为准：调只读换取端点拿 login（不把第三方用户名进 URL 的
-  // #3054 口径由服务端凭据自证——这里用签发侧的附带回传）。
+    // #3054 口径由服务端凭据自证——这里用签发侧的附带回传）。
   form.fAccountName = pendingVerifyLogin.value || form.fAccountName
   verifyLocked.value = true
 }

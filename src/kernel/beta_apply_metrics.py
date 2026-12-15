@@ -72,7 +72,7 @@ VERIFY_RESULTS = (
     "reused",         # 凭据重放（单次性命中）
     "mismatch",       # 凭据与提交的渠道/账号名不一致
     "accepted",       # 验签+核对全通过
-    "present",        # 提交未携带凭据（未核验路径，仍放行）
+    "absent",         # 提交未携带凭据（未核验路径，仍放行）
 )
 
 # ===== 收集器（install 前为 None，调用点全部 no-op）=====

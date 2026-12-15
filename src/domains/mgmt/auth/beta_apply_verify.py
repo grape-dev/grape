@@ -50,7 +50,10 @@ def _sign(message: str) -> str:
 def issue_verify_credential(provider: str, external_login: str) -> str:
     """签发一次性短时核验凭据。返回给前端保存，提交时原样带回。"""
     now = time.time()
-    token_id = f"{int(now * 1000)}-{external_login}"
+    # token_id 用随机值（审查 CS4-22：旧的「毫秒-登录名」把第三方 login 明文
+    # 留在进程内存的作废表里，且同毫秒同 login 会撞 id（旧凭据被误判 reused）。
+    import secrets as _secrets
+    token_id = _secrets.token_urlsafe(12)
     payload = {
         "v": 1,                      # 版本：将来换签名域时递增
         "id": token_id,              # 单次性锚点
@@ -70,6 +73,18 @@ def verify_credential(token: str, provider: str, external_login: str) -> tuple[b
     返回 ``(ok, reason)``；reason 供日志/指标分类（expired / signature /
     mismatch / reused），不外泄给前端（统一 400）。
     """
+    # 密钥可用性先单独判定（审查 CS3-02）：签名依赖 GRAPE_DB_ENCRYPTION_KEY
+    # （kernel.crypto._get_key，密钥缺失抛 RuntimeError）。不能与「token 格式坏」
+    # 一起归 malformed——否则基础设施故障对用户表现为 400「请重新验证」，
+    # 运维在日志里看不到任何线索。reason=crypto_unavailable 由提交端点映射 503
+    # （CRYPTO_UNAVAILABLE，与 beta_apply_email 的既有口径一致）。
+    try:
+        from src.kernel.crypto import _get_key as _ck_key
+        _ck_key()
+    except Exception as e:
+        from src.kernel.config import log as _klog
+        _klog.error("beta-apply verify: crypto key unavailable: %s", e)
+        return False, "crypto_unavailable"
     try:
         body, sig = str(token or "").rsplit(".", 1)
         expect = _sign(body)

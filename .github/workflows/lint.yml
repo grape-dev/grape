@@ -109,6 +109,8 @@ jobs:
           node tests/js/test_issue_6825_half_hosted_card.js
           # Issue #6830: 删除确认弹窗隐藏态不得被点击穿透，居中定位与呼吸动画生效。
           node tests/js/test_issue_6830_del_pop_visibility.js
+          # Issue #6300：登录页申请内测弹窗「自动回填」链路（popup OAuth + postMessage 回填 + URLSearchParams 消费口径）
+          node tests/js/test_issue_6300_modal_verify_relay.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
