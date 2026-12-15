@@ -1,4 +1,4 @@
-﻿"""ADMIN-01：/admin 权限管理只读接口。
+"""ADMIN-01：/admin 权限管理只读接口。
 
 只做观测：不写 auth 表、不改 mode/enforce、不触发判定变更。
 """
@@ -89,6 +89,55 @@ def diagnostics(user: dict = Depends(require_admin)):
         " WHERE c.code IS NULL"
     )
     return {"duplicate_active_bindings": duplicates, "unknown_bundle_capabilities": unknown}
+
+
+@router.get("/metrics")
+def metrics(user: dict = Depends(require_admin)):
+    from src.api.authz_global import KNOWN_CODES, build_registry
+    from src.api.grape_server import app
+
+    entries = build_registry(app)
+    by_reason = _rows(
+        "SELECT reason, COUNT(*) AS n FROM grape_t_auth_decision_log"
+        " WHERE allow=0 GROUP BY reason ORDER BY n DESC LIMIT 20"
+    )
+    by_module = _rows(
+        "SELECT SUBSTR(capability, 1, INSTR(capability, '.') - 1) AS domain,"
+        " COUNT(*) AS n FROM grape_t_auth_decision_log GROUP BY domain"
+    )
+    return {
+        "decisions_total": sum(int(r.get("n") or 0) for r in _rows(
+            "SELECT COUNT(*) AS n FROM grape_t_auth_decision_log")),
+        "deny_by_reason": by_reason,
+        "by_domain": by_module,
+        "unmapped_routes": sum(1 for e in entries if e.capability not in KNOWN_CODES),
+        "enforce_modules": [m.strip() for m in
+                            os.environ.get("GRAPE_AUTHZ_ENFORCE_MODULES", "").split(",") if m.strip()],
+    }
+
+
+@router.get("/decisions")
+def decisions(since: float = 0, until: float = 0, scope: str = "", subject: str = "",
+              limit: int = 500, user: dict = Depends(require_admin)):
+    sql = ("SELECT ts, subject_id, capability, scope_ref, allow, reason, matched"
+           " FROM grape_t_auth_decision_log WHERE 1=1")
+    params: list = []
+    if since:
+        sql += " AND ts>=?"
+        params.append(float(since))
+    if until:
+        sql += " AND ts<=?"
+        params.append(float(until))
+    if scope:
+        sql += " AND scope_ref=?"
+        params.append(scope)
+    if subject:
+        sql += " AND subject_id=?"
+        params.append(subject)
+    sql += " ORDER BY ts DESC LIMIT ?"
+    params.append(max(1, min(int(limit), 5000)))
+    items = _rows(sql, tuple(params))
+    return {"items": items, "count": len(items), "note": "subject_id only; no names or credentials"}
 
 
 @router.get("/check")
