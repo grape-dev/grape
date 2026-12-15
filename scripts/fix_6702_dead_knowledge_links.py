@@ -9,7 +9,8 @@
   cd /opt/grape && python3 scripts/fix_6702_dead_knowledge_links.py [--dry-run]
 
 安全：逐行 stat 校验，仅对确认本地缺失的行置哨兵；文件仍存在的行不动（留给 sync 正常
-迁移）。幂等可重入：已是哨兵的行不在候选集内。
+迁移）；仓库根不在本机（本实例未物化）的行也不动——看不出文件是删了还是只是本机没有。
+幂等可重入：已是哨兵的行不在候选集内。
 """
 import argparse
 import os
@@ -17,19 +18,11 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from src.domains.mgmt.knowledge import OBS_KEY_NOT_FOUND  # noqa: E402
-from src.kernel.config import WORKSPACE_DIR, log  # noqa: E402
-from src.kernel.repo_key import workspace_repo_dir  # noqa: E402
+from src.domains.mgmt.knowledge import (  # noqa: E402
+    OBS_KEY_NOT_FOUND, knowledge_full_path, knowledge_repo_materialized,
+)
+from src.kernel.config import log  # noqa: E402
 from src.kernel.session_manager import db, db_lock  # noqa: E402
-
-
-def _full_path(repo_key: str, file_path: str) -> str:
-    """与 _knowledge_sync_pass 同一口径的 file_path 解析。"""
-    ws_repo = workspace_repo_dir(repo_key)
-    ws_repo_rel = os.path.relpath(ws_repo, WORKSPACE_DIR).replace(os.sep, "/")
-    if (file_path or "").startswith(ws_repo_rel + "/"):
-        return os.path.join(WORKSPACE_DIR, file_path)
-    return os.path.join(ws_repo, file_path)
 
 
 def main() -> int:
@@ -43,14 +36,15 @@ def main() -> int:
     with db_lock:
         rows = db.cursor().execute(
             "SELECT id, repo_key, file_path FROM agent_shared_knowledge "
-            "WHERE (obs_key='' OR obs_key IS NULL) "
-            "AND (obs_key IS NULL OR obs_key<>?)",
-            (OBS_KEY_NOT_FOUND,)
+            "WHERE (obs_key='' OR obs_key IS NULL)"
         ).fetchall()
 
-    marked = skipped = 0
+    marked = skipped = unmaterialized = 0
     for rid, repo_key, file_path in rows:
-        full = _full_path(repo_key or "", file_path or "")
+        if not knowledge_repo_materialized(repo_key or ""):
+            unmaterialized += 1
+            continue
+        full = knowledge_full_path(repo_key or "", file_path or "")
         if os.path.isfile(full):
             skipped += 1
             continue
@@ -65,7 +59,8 @@ def main() -> int:
         marked += 1
 
     mode = "dry-run" if args.dry_run else "applied"
-    print(f"total={len(rows)} dead_marked={marked} (mode={mode}) file_exists_left_for_sync={skipped}")
+    print(f"total={len(rows)} dead_marked={marked} (mode={mode}) "
+          f"file_exists_left_for_sync={skipped} repo_not_materialized={unmaterialized}")
     if not args.dry_run:
         log.info(f"[knowledge] #6702 backfill marked {marked} dead link rows")
     return 0
