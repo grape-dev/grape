@@ -4474,6 +4474,7 @@ function openBetaApply() {
     
     _baConsumeVerifyParams();
     _baRestoreVerifyInModal();
+    _baHookVerifyMessage();
     // 注入缺失（非常规入口）时用接口对账一次，回填仍在打开状态的弹窗
     if (!(Array.isArray(window.__OAUTH_PROVIDERS__) && window.__OAUTH_PROVIDERS__.length)) {
       API.get('/auth/providers').then(function(d) {
@@ -4854,12 +4855,35 @@ function openBetaApply() {
 var _baVerifyToken = '';
 var _baVerifyLocked = false;
 
+var _baVerifyMsgHooked = false;
+function _baHookVerifyMessage() {
+  // 只挂一次：监听 oauth-popup-callback.html 中继页的 postMessage（action=verify），
+  // 弹窗授权完成后凭据直达当前弹窗，登录页不跳转、不卸载。
+  if (_baVerifyMsgHooked) return;
+  _baVerifyMsgHooked = true;
+  window.addEventListener('message', function(ev) {
+    if (!ev.origin || ev.origin !== window.location.origin) return;
+    var d = ev.data;
+    if (!d || d.type !== 'oauth_result' || d.action !== 'verify') return;
+    if (!d.success || !d.verify_token) return;
+    try {
+      sessionStorage.setItem('ba_verify_token', d.verify_token);
+      if (d.provider) sessionStorage.setItem('ba_verify_provider', d.provider);
+      if (d.external_login) sessionStorage.setItem('ba_verify_login', d.external_login);
+    } catch (e) {}
+    _baRestoreVerifyInModal();
+  });
+}
+
 function baVerifyAccount() {
   var type = document.getElementById('betaPlatform').value;
   if (!type) { showToast(I18N.t('app.login.beta_verify_need_platform', '请先选择平台')); return; }
+  _baHookVerifyMessage();
   try { sessionStorage.setItem('ba_verify_pending', type); } catch (e) {}
-  API.get('/auth/login/' + encodeURIComponent(type) + '?mode=verify').then(function(d) {
-    if (d && d.redirect_url) window.location.href = d.redirect_url;
+  // 弹窗授权（popup=true）：回调走中继页 postMessage 回本窗，当前页不动
+  API.get('/auth/login/' + encodeURIComponent(type) + '?mode=verify&popup=true').then(function(d) {
+    if (d && d.redirect_url) window.open(d.redirect_url, 'baVerifyOAuth',
+      'width=520,height=640,noopener');
     else showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
   }).catch(function() {
     showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
@@ -4894,6 +4918,7 @@ function _baRestoreVerifyInModal() {
   _baVerifyLocked = true;
   var sel = document.getElementById('betaPlatform');
   var inp = document.getElementById('betaAccountName');
+  if (!sel || !inp) return;  // 弹窗未开：保留 stash，openBetaApply 时再消费
   if (prov && sel) { for (var i = 0; i < sel.options.length; i++) { if (sel.options[i].value === prov) { sel.selectedIndex = i; break; } } }
   if (inp && login) inp.value = login;
   if (inp) inp.disabled = true;
@@ -4902,6 +4927,11 @@ function _baRestoreVerifyInModal() {
   if (btn) btn.style.display = 'none';
   var hint = document.getElementById('betaAccountHint');
   if (hint) hint.innerHTML = I18N.t('app.login.beta_verify_locked', '已核验：账号已锁定') + (login ? '（' + _esc(login) + '）' : '');
+  try {
+    sessionStorage.removeItem('ba_verify_token');
+    sessionStorage.removeItem('ba_verify_provider');
+    sessionStorage.removeItem('ba_verify_login');
+  } catch (e) {}
 }
 
 function submitBetaApply() {
