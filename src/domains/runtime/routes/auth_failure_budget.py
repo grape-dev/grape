@@ -114,9 +114,9 @@ class FailureOutcome:
     __slots__ = ("action", "retry_after", "log_line")
 
     def __init__(self, action: str, retry_after: int = 0, log_line: str = ""):
-        self.action = action          # "reject"（401）| "throttle"（分钟超限 429）| "ban"（小时超限，进入短期封禁）
-        self.retry_after = retry_after  # >0 → 调用方应返回 429 + Retry-After 头
-        self.log_line = log_line        # 非空 → 调用方输出该条聚合摘要（每 IP 每窗口最多 1 条）
+        self.action = action
+        self.retry_after = retry_after
+        self.log_line = log_line
 
 
 class AuthFailureBudget:
@@ -128,7 +128,6 @@ class AuthFailureBudget:
         # 无来源 IP 的聚合账本（固定键 ip=unknown；只留痕，不计数不封禁）
         self._unknown_state = None
 
-    # ---- 读侧：封禁检查（请求入口快速路径） ----
     def check_banned(self, ip: str, now: float = None) -> int:
         """封禁期内返回剩余秒数（>0），未封禁返回 0。"""
         if not ip:
@@ -225,7 +224,6 @@ class AuthFailureBudget:
             f" prefixes={','.join(sorted(st.agg_prefixes))}"
             f" endpoints={','.join(sorted(st.agg_endpoints))}"
             f" minute={minute_n} hour={hour_n} action={action}")
-        # 摘要已发出，聚合账本清零（下一条摘要从新账本累计）
         st.agg_count = 0
         st.agg_first = 0.0
         st.agg_last = 0.0

@@ -1560,6 +1560,10 @@ def _check_host_status(owner: str, repo: str, repo_key: str,
         webhook_id = _get_managed_webhook_id(repo_key)
         detail = get_host_detail(repo_key)
         cur = detail.get("status", "")
+        # Issue #6677：推送凭据失效/无权限是本请求无法自动收敛的实测结论，
+        # 只能由重新绑定或下一次成功使用清除（此处保留，不得被"正常"分支冲掉）。
+        if cur in ("credential_expired", "credential_denied"):
+            return cur
         if not webhook_id:
             # webhook 从未建立 → webhook_missing
             if cur != "webhook_missing":
@@ -1930,9 +1934,17 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         from src.domains.mgmt.public import get_host_detail
         _host_detail = get_host_detail(_actual_repo_key)
         _host_missing = _host_missing_items(host_status, _host_detail.get("step", ""))
-    except Exception:
+    except Exception as _e:  # 降级：缺详情时只回原始诊断，但必须留痕（CS3-01）
+        log.warning(f"dashboard: host detail unavailable ({_actual_repo_key}): {_e}")
         _host_detail = {"step": "", "error": "", "updated_at": ""}
         _host_missing = _host_missing_items(host_status)
+    # Issue #6677：推送凭据健康投影（读库，零上游调用；失败按未知）
+    try:
+        from src.domains.mgmt.public import push_credential_health_any
+        _push_health = push_credential_health_any(_actual_repo_key)
+    except Exception as _e:  # 降级：按未知，但必须留痕（CS3-01）
+        log.warning(f"dashboard: push credential health unavailable ({_actual_repo_key}): {_e}")
+        _push_health = {}
 
     # 读取当前场景的高级选项（工作分支 + 自定义 key:value）
     advanced_options = {}
@@ -1957,7 +1969,11 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         "agent_engines": agent_engines,
         "scene_nodes": scene_nodes,
         "host_status": host_status,
-        # Issue #4241：ok / stale / absent / unknown（前端据此渲染「Webhook 正常/需修复」标签）
+        # Issue #6677：推送凭据健康与到期登记/最近校验（只读投影，零上游调用）
+        "push_credential_health": _push_health.get("push_credential_health") or "",
+        "expires_at": _push_health.get("expires_at") or "",
+        "checked_at": _push_health.get("checked_at") or "",
+        # Issue #4241: ok / stale / absent / unknown（前端据此渲染「Webhook 正常/需修复」标签）
         "webhook_state": _webhook_state_value,
         # Issue #3354: 透出失败步骤与可读原因，供前端「托管失败，点击重试」展示
         "host_step": _host_detail.get("step", ""),

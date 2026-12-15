@@ -454,28 +454,43 @@ function dotColor(i) {
           ? '#9a9aa0'
           : sc === 5
             ? '#8e8e93'
-            : '#9a9aa0'
+            : sc === 6
+              ? 'var(--chart-warn)'
+              : '#9a9aa0'
+}
+function failedNodeName(i) {
+  // Issue #2432: name the node that failed (no failure reason shown).
+  // Issue #6539: STATUS_FAILED and STATUS_FAILED_PASSED share this chain so a node
+  // never falls back to its raw id in one state but shows a display name in the other.
+  const st = (displayPipe.value.stages || [])[i] || {}
+  const ev = st.latest_event || {}
+  return (
+    st.failed_node_name ||
+    ev.failed_node_name ||
+    st.name ||
+    st.tag ||
+    st.id ||
+    displayPipe.value.failed_node_name ||
+    ''
+  )
 }
 function statusText(i) {
   const sc = nodeStatus(i)
   if (sc === 2) return t('pipeline.status_done')
   if (sc === 1) return t('pipeline.status_in_progress')
   if (sc === 3) {
-    // Issue #2432: name the node that failed (no failure reason shown)
-    const st = (displayPipe.value.stages || [])[i] || {}
-    const ev = st.latest_event || {}
-    const name =
-      st.failed_node_name ||
-      ev.failed_node_name ||
-      st.name ||
-      st.tag ||
-      st.id ||
-      displayPipe.value.failed_node_name ||
-      ''
+    const name = failedNodeName(i)
     return name ? t('pipeline.status_failed') + ' · ' + name : t('pipeline.status_failed')
   }
   if (sc === 4) return t('pipeline.status_cancelled') || '已取消'
   if (sc === 5) return t('pipeline.status_skipped') || '已跳过'
+  if (sc === 6) {
+    // Issue #6539: failed earlier but later stages already advanced.
+    const name = failedNodeName(i)
+    return name
+      ? t('pipeline.status_failed_passed') + ' · ' + name
+      : t('pipeline.status_failed_passed')
+  }
   return t('pipeline.status_pending')
 }
 function nodeClick(node, i) {

@@ -1,11 +1,3 @@
-"""Webhook 事件持久收件箱（Issue #3580/P3）。
-
-设计要点：
-- 入队与消费都在 Event 进程（同一 runtime 库），webhook 端点验签后**先持久化**再返回 200；
-- 幂等键 = (repo_key, delivery_id)：delivery_id 取平台投递 ID 头，缺失时用 body sha256；
-- claim_owner + lease_expires_at 提供租约；进程崩溃后租约过期，未完成投递可被重放消费；
-- finish 失败按指数退避写 next_attempt_at，超过 max_attempts 置 dead（保留现场供排查）。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -21,6 +13,25 @@ from src.kernel.session_manager import db, db_lock
 # 300s 来源见本文件顶部 CONSUMED_RETENTION_HOURS 处的实测（最大消费 5s，60 倍余量）
 DEFAULT_LEASE_SECONDS = 300
 DEFAULT_MAX_ATTEMPTS = 5
+# 限流延后重投：命中 bot 建单推荐限流时不判失败，把投递放回 pending 等窗口腾位。
+# 三个取值的来源（与上方 300s/24h/5 次同口径，均为生产实测推导）：
+#   · 窗口 5 条/60s/仓/进程（_BOT_OPEN_RECOMMEND_LIMIT/WINDOW_SECONDS）→ 单进程稳态
+#     排空速率 5 张/分钟。实测洪峰：37 秒 18 张（2026-12-15 单仓 agent 反馈），
+#     按该速率排空需 ~3.6 分钟；单仓单日峰值 189 张（2026-12-08），排空需 ~38 分钟。
+#   · RATE_LIMIT_DEFER_WINDOW_SECONDS=1800：取 30 分钟 = 实测洪峰（3.6 分钟）的 8 倍，
+#     覆盖单仓单进程 ≤150 张的洪水；更大的洪水有意在第 30 分钟按旧口径丢弃并落
+#     event_skipped 台账（分段止损，避免无界堆积）。
+#   · RATE_LIMIT_DEFER_MIN_SECONDS=0.5：消费循环 poll_interval=1.0s（下方
+#     webhook_inbox_loop），最小延后取半轮，保证「到点即被下一轮认领」而不会退化
+#     成 0（0 会在同一轮立刻重抓，空转）。
+#   · RATE_LIMIT_DEFER_MAX_SECONDS=300：单次延后上限。窗口推算出的等待上界是 60s
+#     （窗口长度），加 10% 抖动后 <66s；300s 只兜住异常等待（多进程同时洪水、最早
+#     槽位濒临过期），超出的按 300s 排队——延后是排队语义，不是精确调度。
+RATE_LIMIT_DEFER_WINDOW_SECONDS = 1800
+RATE_LIMIT_DEFER_MIN_SECONDS = 0.5
+RATE_LIMIT_DEFER_MAX_SECONDS = 300.0
+# 延后预算用尽后的终态：与 consumed（成功）区分开，监控与清理都能看出「这条是丢的」。
+DROP_STATUS = "dropped"
 # Issue #4458 复审（Required-3）：5xx 落库的**占位行**状态。它不参与 claim
 # （claim 只看 pending/failed/processing），只为在「enqueue 失败 / 仓删失败」这两条
 # 没有真实投递行的路径上留下 last_error/attempts；上游重投同一 delivery 时由
@@ -30,7 +41,7 @@ FAILURE_PLACEHOLDER_STATUS = "orphan_5xx"
 # 远超租约，不续期就会被第二个 worker 重复认领 → 同一投递双跑。
 LEASE_RENEW_INTERVAL = DEFAULT_LEASE_SECONDS / 6
 # 清理：只清 consumed（已完成）且超过 24h 的行；pending/failed 永不清（长故障期
-# 间投递必须保活）。dead 保留 7 天供排查后再清。
+# 间投递必须保活）。dead 与 dropped（延后预算用尽的丢弃终态）保留 7 天供排查后再清。
 # 数值来源（2026-11-23 本机生产库实测，复审 B2）：
 #   SELECT COUNT(*), SUM(status='consumed'), MAX(attempts) FROM grape_t_webhook_inbox;
 #   → 330 条投递 / 330 条 consumed / 最大 attempts = 0（即零重试）
@@ -66,7 +77,6 @@ _DELIVERY_HEADERS = (
     "x-request-id",
 )
 
-# 敏感头不落库：验签在入口已完成，worker 只需事件类型头。
 _SENSITIVE_HEADERS = frozenset({
     "x-gitlab-token", "x-gitcode-token", "x-hub-signature",
     "x-hub-signature-256", "authorization", "cookie",
@@ -82,7 +92,6 @@ def _redacted_headers(headers: dict) -> dict:
 
 
 def new_inbox_id() -> str:
-    """投递句柄（A12）：客户端生成、全局唯一、可跨库搬迁——不得用自增整数。"""
     import uuid
 
     return uuid.uuid4().hex
@@ -92,12 +101,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _future(seconds: int) -> str:
+def _future(seconds: float) -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
 
 
 def delivery_id_from(headers: dict, body: bytes) -> str:
-    """平台投递 ID 头优先；缺失/空值 → body sha256（同 body 视为同投递）。"""
     _h = {str(k).lower(): v for k, v in (headers or {}).items()}
     for name in _DELIVERY_HEADERS:
         v = str(_h.get(name) or "").strip()
@@ -110,7 +118,6 @@ def enqueue_webhook(*, repo_key: str, provider: str, event_header: str,
                     body: bytes, headers: dict,
                     delivery_id: str = "",
                     max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> dict:
-    """持久化一条投递（幂等）。返回 {"id", "status", "duplicate"}。"""
     if not repo_key:
         raise ValueError("repo_key required")
     did = (delivery_id or delivery_id_from(headers, body))[:128]
@@ -169,7 +176,6 @@ def enqueue_webhook(*, repo_key: str, provider: str, event_header: str,
 def _promote_placeholder(c, inbox_id: str, *, provider: str, event_header: str,
                          payload: str, headers_json: str, now: str,
                          max_attempts: int) -> dict:
-    """把 5xx 占位行升级成真正可消费的投递（Issue #4458 复审 Required-3）。"""
     c.execute(
         "UPDATE grape_t_webhook_inbox SET provider=?, event_header=?, payload=?, headers=?, "
         "status='pending', max_attempts=?, next_attempt_at=?, updated_at=? "
@@ -185,11 +191,6 @@ _FAILURE_LOCK = threading.Lock()
 
 
 def _open_failure_conn():
-    """为 5xx 落库开一条**独立**短连接（Issue #4458：全局 db_lock 之外）。
-
-    返回 ``(conn, owned)``；``owned=True`` 表示用完即关。拿不到独立连接时退回
-    进程共享 ``db``（``owned=False``），并用本模块私有小锁串行化，绝不取全局 db_lock。
-    """
     try:
         from src.kernel.mysql_compat import get_db_backend
         if get_db_backend() == "mysql":
@@ -207,15 +208,6 @@ def _open_failure_conn():
 def record_webhook_failure(*, repo_key: str, provider: str, headers: dict,
                            body: bytes, error: str,
                            delivery_id: str = "") -> dict:
-    """把投递失败写进 inbox 行（Issue #4458 C 组，复审 Required-3 改 upsert）。
-
-    语义：``last_error`` 非空（截断 2000）、``attempts+1``；对**已存在**的投递行
-    **不改变** ``status``，也不修改 ``consumed`` 的终态——调用方重试后仍走原有
-    claim/finish 流程。行不存在时（enqueue 失败已 rollback、仓删事件不入队）
-    插入 ``FAILURE_PLACEHOLDER_STATUS`` 占位行，让 last_error/attempts 一定落得下；
-    占位行不可被 claim，上游重投时由 ``enqueue_webhook`` 升级为 pending。
-    写入在全局 ``db_lock`` 之外（独立短事务），任何失败只吞掉，绝不放大 webhook 故障。
-    """
     if not repo_key:
         return {"updated": False, "reason": "missing repo_key"}
     try:
@@ -269,13 +261,12 @@ def record_webhook_failure(*, repo_key: str, provider: str, headers: dict,
 
 
 def claim_next(owner: str, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> "dict | None":
-    """抢占一条可消费投递（pending/failed 且 next_attempt_at 到期，或无有效租约）。"""
     now = _now()
     with db_lock:
         c = db.cursor()
         c.execute(
             "SELECT id, repo_key, provider, delivery_id, event_header, payload, headers, "
-            "attempts, max_attempts FROM grape_t_webhook_inbox "
+            "attempts, max_attempts, created_at FROM grape_t_webhook_inbox "
             "WHERE ((status IN ('pending','failed') AND next_attempt_at<=?) "
             "       OR (status='processing' AND lease_expires_at<? AND lease_expires_at!='')) "
             "AND (claim_owner='' OR lease_expires_at<?) "
@@ -309,11 +300,12 @@ def claim_next(owner: str, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> "dict 
             "headers": row[6],
             "attempts": row[7],
             "max_attempts": row[8],
+            # 延后预算按墙钟算（_defer_wait_seconds），认领就要把入队时间带出去。
+            "created_at": row[9],
         }
 
 
 def renew_claim(item_id: str, owner: str, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> bool:
-    """续租（长事件处理期间保活）。"""
     now = _now()
     with db_lock:
         c = db.cursor()
@@ -328,7 +320,6 @@ def renew_claim(item_id: str, owner: str, lease_seconds: int = DEFAULT_LEASE_SEC
 
 def finish_claim(item_id: str, owner: str, *, ok: bool, error: str = "",
                  base_backoff: int = 5, max_backoff: int = 900) -> dict:
-    """结束一次消费：成功→consumed；失败→退避重排/超限 dead。"""
     now = _now()
     with db_lock:
         c = db.cursor()
@@ -363,8 +354,67 @@ def finish_claim(item_id: str, owner: str, *, ok: bool, error: str = "",
         return {"id": str(item_id), "status": status, "attempts": attempts}
 
 
+def _defer_jitter(delay: float, item_id: str) -> float:
+    """给延后时长加 0~10% 抖动：同仓洪峰里被一起延后的投递错开唤醒。
+
+    没有抖动时，同一秒被延后的 N 条投递算出几乎相同的 retry_after，同刻被重新认领、
+    同刻再撞窗口，整批按同一节拍空转到预算耗尽。用投递 id 的哈希做确定性偏移
+    （同一条投递每次算出的值固定，便于复算与断言），不引入随机源。
+    """
+    _h = int(hashlib.sha256(str(item_id).encode("utf-8")).hexdigest()[:8], 16)
+    return max(0.0, float(delay or 0)) * (0.1 * ((_h % 1000) / 1000.0))
+
+
+def defer_claim(item_id: str, owner: str, *, delay: float, reason: str = "") -> dict:
+    """限流延后：把在租的投递放回 pending，delay 秒后再投，不判失败。
+
+    与 finish_claim(ok=False) 的分工：那条路径把投递算成失败并按指数退避、几次即
+    dead；而限流命中说明平台此刻只是不许立刻派发，不是这条投递有问题——按 dead
+    处理会把洪水期的单丢掉。所以这里只改状态与下一次尝试时间，**不动 attempts**：
+    attempts 始终是「真实尝试次数」，延后不消耗 max_attempts 的判死预算。
+    延后多久的预算由 created_at 推算的墙钟窗口（RATE_LIMIT_DEFER_WINDOW_SECONDS）
+    兜底，见 _consume_one。
+    """
+    now = _now()
+    _delay = float(delay or 0) + _defer_jitter(delay, item_id)
+    _delay = max(RATE_LIMIT_DEFER_MIN_SECONDS,
+                 min(_delay, RATE_LIMIT_DEFER_MAX_SECONDS))
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE grape_t_webhook_inbox SET status='pending', "
+            "next_attempt_at=?, claim_owner='', lease_expires_at='', last_error=?, "
+            "updated_at=? WHERE id=? AND claim_owner=? AND status='processing'",
+            (_future(_delay), (reason or "")[:2000], now, str(item_id), owner))
+        if not c.rowcount:
+            db.rollback()
+            return {"id": str(item_id), "status": "lost"}
+        db.commit()
+        return {"id": str(item_id), "status": "deferred", "retry_after": _delay}
+
+
+def drop_claim(item_id: str, owner: str, *, reason: str = "") -> dict:
+    """延后预算用尽：把投递置为可区分的终态 ``dropped``，而不是记成 consumed 成功。
+
+    落 consumed 会让丢单进「消费成功」口径（24h 后按成功清理、监控看不出），
+    所以单独一个终态：不参与 claim，按 dead 同口径归档保留，指标单列。
+    """
+    now = _now()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE grape_t_webhook_inbox SET status=?, finished_at=?, last_error=?, "
+            "claim_owner='', lease_expires_at='', updated_at=? "
+            "WHERE id=? AND claim_owner=? AND status='processing'",
+            (DROP_STATUS, now, (reason or "")[:2000], now, str(item_id), owner))
+        if not c.rowcount:
+            db.rollback()
+            return {"id": str(item_id), "status": "lost"}
+        db.commit()
+        return {"id": str(item_id), "status": DROP_STATUS}
+
+
 def inbox_stats() -> dict:
-    """按状态计数（运维/测试观测用）。"""
     with db_lock:
         c = db.cursor()
         c.execute("SELECT status, COUNT(*) FROM grape_t_webhook_inbox GROUP BY status")
@@ -372,7 +422,6 @@ def inbox_stats() -> dict:
 
 
 def _iso_to_epoch(value) -> float | None:
-    """created_at/updated_at 是 ISO 字符串（TEXT 列）；兼容历史 epoch 数字。"""
     if value is None or value == "":
         return None
     if isinstance(value, (int, float)):
@@ -380,8 +429,6 @@ def _iso_to_epoch(value) -> float | None:
     try:
         return float(value)
     except (TypeError, ValueError):
-        # 非数字形态 → 走 ISO 解析；两步都失败才算不可解析（不吞异常：由
-        # _epoch_from_iso_text 自己决定 None，避免 ratchet 把「换解析器」当吞噬点）
         return _epoch_from_iso_text(value)
 
 
@@ -396,15 +443,8 @@ def _epoch_from_iso_text(value) -> float | None:
 
 
 def inbox_metrics() -> dict:
-    """队列维度的可观测指标（A13）：积压深度、最老等待时长、租约过期、重试总量。
-
-    状态词表以生产者/消费者实际写入为准：pending / processing / failed / dead /
-    consumed。历史口径里的 `claimed` 在本实现中不存在（租约占用的行是
-    `processing`），照 `claimed` 查会恒为 0；`claimed` 仅作 processing 的别名保留，
-    便于既有看板过渡。
-    """
     out = {"pending": 0, "processing": 0, "claimed": 0, "failed": 0,
-           "dead": 0, "consumed": 0,
+           "dead": 0, "consumed": 0, DROP_STATUS: 0,
            "oldest_pending_age_s": 0.0, "lease_expired": 0, "retries_total": 0,
            "open_rows": 0}
     _OPEN = ("pending", "processing", "failed")
@@ -417,8 +457,8 @@ def inbox_metrics() -> dict:
                 if key in out:
                     out[key] = int(n)
                 elif key:
-                    out[key] = int(n)  # 未知状态也如实暴露，不静默丢弃
-            out["claimed"] = out["processing"]  # 别名（历史看板口径）
+                    out[key] = int(n)
+            out["claimed"] = out["processing"]
             c.execute("SELECT COUNT(*), COALESCE(SUM(attempts), 0) FROM grape_t_webhook_inbox "
                       "WHERE status IN ('pending','processing','failed')")
             row = c.fetchone() or (0, 0)
@@ -440,14 +480,13 @@ def inbox_metrics() -> dict:
 
 
 def emit_inbox_metrics() -> dict:
-    """把队列指标导出到 insight（obs_metric_rollup）；insight 不可用则静默跳过。"""
     stats = inbox_metrics()
     try:
         from src.domains.insight import public as _insight
         if not _insight.available():
             return stats
         # 状态口径与 inbox_metrics 一致（processing 是租约占用的真实状态）
-        for metric in ("pending", "processing", "failed", "dead", "consumed",
+        for metric in ("pending", "processing", "failed", "dead", "consumed", DROP_STATUS,
                        "open_rows", "retries_total", "lease_expired"):
             if metric in stats:
                 _insight.record_metric(f"webhook_inbox_{metric}", float(stats.get(metric) or 0),
@@ -464,7 +503,6 @@ def worker_owner() -> str:
 
 
 def ensure_webhook_inbox_archive_table() -> bool:
-    """幂等建归档表（与主表同源，Event 进程启动时建）。"""
     from src.domains.runtime.schema_ddl import _WEBHOOK_INBOX_ARCHIVE_DDL
 
     try:
@@ -486,12 +524,6 @@ _INBOX_COLUMNS = (
 
 
 def migrate_inbox_ids_to_uuid() -> bool:
-    """把历史自增整数主键改写成 UUID（A12）。幂等：已是字符型主键即返回 False。
-
-    存量表（本 PR 早期版本建出）主键是 INTEGER AUTOINCREMENT，而 id 是对外投递句柄：
-    搬迁/回绕后不再全局唯一。这里就地改写——SQLite 走整表重建（INTEGER 主键存不了
-    文本），MySQL 走 ALTER + 逐行 UPDATE。行数很少（个位到百位），一次性成本可接受。
-    """
     import uuid
 
     from src.kernel.mysql_compat import get_db_backend
@@ -511,7 +543,7 @@ def migrate_inbox_ids_to_uuid() -> bool:
                 row = [str(row[2])] if row else None
             col_type = str((row[0] if row else "") or "").lower()
             if not col_type or "int" not in col_type:
-                return False          # 已是字符主键（或表不存在）
+                return False
             log.warning(f"webhook inbox: migrating legacy autoincrement id -> uuid "
                         f"(current type {col_type})")
             c.execute("SELECT " + ", ".join(_INBOX_COLUMNS) + " FROM grape_t_webhook_inbox")
@@ -545,14 +577,6 @@ def migrate_inbox_ids_to_uuid() -> bool:
 
 
 def ensure_webhook_inbox_table() -> bool:
-    """幂等建表（Event 进程启动、worker 起跑前调用）。
-
-    为什么不能只靠迁移：本机多库拓扑下 runtime/insight 库的
-    `grape_t_schema_migrations` 是 mgmt 台账的**跨库视图**（迁移只在 mgmt 进程执行），
-    runtime 域的新表在 mgmt 侧盖章后，Event 进程永远判「已执行」→ 表建不出来
-    （#3527 的 grape_t_cloud_sandboxes 同现象，runtime 库里至今缺表）。
-    本表由 Event 进程独占读写，启动时 CREATE TABLE IF NOT EXISTS 自建最可靠。
-    """
     from src.domains.runtime.schema_ddl import _WEBHOOK_INBOX_DDL
 
     try:
@@ -560,7 +584,6 @@ def ensure_webhook_inbox_table() -> bool:
             c = db.cursor()
             c.execute(_WEBHOOK_INBOX_DDL)
             db.commit()
-        # 历史自增主键先改写成 UUID（A12），再建归档表与索引
         migrate_inbox_ids_to_uuid()
         # 归档表必须先建：索引遍历同时覆盖两张表，归档表缺失会让
         # idx_webhook_inbox_archived 报 "no such table" 被跳过（B1 同类静默缺口）。
@@ -595,13 +618,6 @@ def ensure_webhook_inbox_table() -> bool:
 
 
 def is_still_hosted(repo_key: str) -> bool:
-    """消费前复验托管状态（对齐 PR #1854 的 dispatch 复验 secret）。
-
-    为什么必须在**消费时**再问一次：投递入队后、消费前，仓库可能已被解除托管。
-    托管=授权；授权撤销后残留的 pending 投递若照跑，等于撤销不生效。
-    读法走 GSB mgmt 契约（跨域不直连对方表）；契约不可用时返回 True（fail-open）：
-    宁可让投递继续（与改动前行为一致），也不能因 mgmt 抖动把整批事件卡死丢单。
-    """
     try:
         from src.kernel.gsb.provider import get_service
 
@@ -612,8 +628,54 @@ def is_still_hosted(repo_key: str) -> bool:
         return True
 
 
+def _rate_limited_retry_after(exc: BaseException):
+    """限流命中异常 → 异常本身（带 retry_after/issue_id）；不是限流异常返回 None。"""
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import BotOpenRateLimited
+    except Exception:  # noqa: BLE001 - 导入失败按普通失败处理
+        return None
+    return exc if isinstance(exc, BotOpenRateLimited) else None
+
+
+def _rate_limit_drop_note(repo_key: str, item: dict, exc) -> str:
+    """延后预算用尽时补一条 event_skipped，保持与旧「限流丢弃」同一口径可查。"""
+    try:
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(repo_key, str(item.get("event_header") or ""),
+                             "bot_open_recommend_rate_limited", "",
+                             issue_id=getattr(exc, "issue_id", "") or "")
+    except Exception as e:  # noqa: BLE001 - 留痕失败不能改变丢弃语义
+        log.warning(f"webhook inbox rate-limit drop note failed id={item.get('id')}: {e}")
+    return "dropped: bot_open_recommend_rate_limited"
+
+
+def _defer_wait_seconds(item: dict) -> float:
+    """投递从入队到现在的墙钟秒数——延后预算按时间算，不占 attempts。"""
+    epoch = _iso_to_epoch(item.get("created_at"))
+    if epoch is None:
+        return 0.0
+    return max(0.0, time.time() - epoch)
+
+
+def _launch_pipeline(pipeline, body: bytes, headers: dict, account: str,
+                     repo_key: str) -> None:
+    """调用流水线；只有真实 run_pipeline 接受 ``defer_rate_limited``。"""
+    kwargs: dict = {"account": account, "repo_key_override": repo_key}
+    try:
+        import inspect
+        if "defer_rate_limited" in inspect.signature(pipeline).parameters:
+            kwargs["defer_rate_limited"] = True
+        else:
+            # 静默退化会正好复现本改动要修的丢单形态：至少留一条警告供排查。
+            log.warning("webhook pipeline rejects defer_rate_limited, rate-limited "
+                        f"deliveries fall back to dropping (pipeline={pipeline})")
+    except (TypeError, ValueError):
+        log.warning("webhook pipeline signature uninspectable, rate-limited deliveries "
+                    f"fall back to dropping (pipeline={pipeline})")
+    pipeline(body, headers, **kwargs)
+
+
 def _consume_one(item: dict, owner: str, *, pipeline=None) -> dict:
-    """消费一条投递：托管复验 → run_pipeline → finish。共三次 DB 写，均可重入。"""
     repo_key = item["repo_key"]
     if not is_still_hosted(repo_key):
         log.info(f"webhook inbox skip unhosted id={item['id']} repo={repo_key}")
@@ -629,8 +691,20 @@ def _consume_one(item: dict, owner: str, *, pipeline=None) -> dict:
     body = (item.get("payload") or "").encode("utf-8")
     account = repo_key.split(":", 1)[-1]
     try:
-        pipeline(body, headers, account=account, repo_key_override=repo_key)
+        _launch_pipeline(pipeline, body, headers, account, repo_key)
     except Exception as e:  # noqa: BLE001
+        _limited = _rate_limited_retry_after(e)
+        if _limited is not None:
+            waited = _defer_wait_seconds(item)
+            if waited >= RATE_LIMIT_DEFER_WINDOW_SECONDS:
+                log.warning(f"webhook inbox rate-limit defer budget exhausted "
+                            f"id={item['id']} repo={repo_key} waited={waited:.0f}s")
+                return drop_claim(item["id"], owner,
+                                  reason=_rate_limit_drop_note(repo_key, item, _limited))
+            log.info(f"webhook inbox deferred id={item['id']} repo={repo_key} "
+                     f"waited={waited:.0f}s retry_after={_limited.retry_after:.1f}s")
+            return defer_claim(item["id"], owner, delay=_limited.retry_after,
+                               reason=f"deferred: {_limited} (waited={waited:.0f}s)")
         log.warning(f"webhook inbox consume failed id={item['id']}: {e}")
         return finish_claim(item["id"], owner, ok=False, error=str(e))
     return finish_claim(item["id"], owner, ok=True)
@@ -638,7 +712,6 @@ def _consume_one(item: dict, owner: str, *, pipeline=None) -> dict:
 
 async def _run_with_lease(item: dict, owner: str, *, pipeline=None,
                           renew_interval: float = LEASE_RENEW_INTERVAL) -> dict:
-    """在线程里跑消费，同时续租：长流水线不会被第二个 worker 认领重跑。"""
     import asyncio
 
     task = asyncio.create_task(
@@ -672,11 +745,6 @@ PURGE_BATCH_SIZE = 500
 
 def _purge_segment(table: str, where: str, params: tuple, *,
                    archive: bool = False) -> int:
-    """按批清理 ``table`` 中满足 ``where`` 的行，每批单独持锁（段间释放）。
-
-    ``archive=True`` 时先把该批行搬进归档表再删（A7：dead/超期 pending 保留现场）。
-    返回删除行数。
-    """
     from src.kernel.db_lock_metrics import segmented_hold
 
     if table != "grape_t_webhook_inbox":
@@ -713,15 +781,6 @@ def _purge_segment(table: str, where: str, params: tuple, *,
 
 def purge_finished(retention_hours: int = CONSUMED_RETENTION_HOURS,
                    dead_days: int = DEAD_RETENTION_DAYS) -> dict:
-    """清理已完成/已判死的行；dead 与超期滞留的 pending 先归档再删（A7）。
-
-    pending/failed 在保留期内**不清**（长故障期间投递要保活）；超过
-    PENDING_ARCHIVE_DAYS 仍没消费成功的，说明上游已长期不可用或事件已失去
-    时效，搬进归档表而不是删除——排障时要能回看原始投递。
-
-    Issue #4458：全部改为**分段持锁**（每批 500 行，段间释放 db_lock），
-    避免一次 purge 独占锁 100s 级堵死前台 /webhook。
-    """
     consumed_before = (datetime.now(timezone.utc)
                        - timedelta(hours=retention_hours)).isoformat()
     dead_before = (datetime.now(timezone.utc) - timedelta(days=dead_days)).isoformat()
@@ -736,6 +795,11 @@ def purge_finished(retention_hours: int = CONSUMED_RETENTION_HOURS,
     dead = _purge_segment(
         "grape_t_webhook_inbox",
         "status='dead' AND updated_at<?", (dead_before,), archive=True)
+    # 延后预算用尽的丢弃行与 dead 同口径：先归档再删，保留期 = DEAD_RETENTION_DAYS，
+    # 否则新终态没有清理路径，等于把无界增长换了个行数（A7）。
+    dropped = _purge_segment(
+        "grape_t_webhook_inbox",
+        "status=? AND updated_at<?", (DROP_STATUS, dead_before), archive=True)
     stale = _purge_segment(
         "grape_t_webhook_inbox",
         "status IN ('pending','failed') AND created_at<?", (stale_before,), archive=True)
@@ -757,16 +821,16 @@ def purge_finished(retention_hours: int = CONSUMED_RETENTION_HOURS,
     except Exception as e:  # noqa: BLE001 - 归档表缺失时跳过
         log.debug(f"webhook inbox archive retention skipped: {e}")
 
-    if consumed or dead or stale or orphan or archive_deleted:
+    if consumed or dead or dropped or stale or orphan or archive_deleted:
         log.info(f"webhook inbox purged consumed={consumed} dead={dead} "
-                 f"stale_pending={stale} orphan_5xx={orphan} "
+                 f"dropped={dropped} stale_pending={stale} orphan_5xx={orphan} "
                  f"archive_deleted={archive_deleted}")
-    return {"consumed": consumed, "dead": dead, "stale_pending": stale,
-            "orphan_5xx": orphan, "archive_deleted": archive_deleted}
+    return {"consumed": consumed, "dead": dead, "dropped": dropped,
+            "stale_pending": stale, "orphan_5xx": orphan,
+            "archive_deleted": archive_deleted}
 
 
 async def webhook_inbox_loop(poll_interval: float = 1.0) -> None:
-    """Event 进程消费循环：claim → [托管复验] → run_pipeline（含续租）→ finish。"""
     import asyncio
 
     owner = worker_owner()

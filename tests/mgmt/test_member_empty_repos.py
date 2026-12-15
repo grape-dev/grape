@@ -54,7 +54,7 @@ def client():
     def _fake_get_synced_at(uid):
         return None
 
-    def _fake_save(uid, repos, providers=None):
+    def _fake_save(uid, repos, providers=None, **kwargs):
         # 2026-11-18：真实签名带 providers=（只替换本次刷新成功的平台），
         # 旧的 (uid, repos) 假桩会让调用方 TypeError → 500（QA 报告点名的存量脱钩）。
         _saved_repos["repos"] = list(repos)

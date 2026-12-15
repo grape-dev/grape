@@ -23,16 +23,16 @@ class TestBusinessIssuesProbe:
         from src import prompt_builder
         with patch.object(prompt_builder, "_http_json_status",
                           return_value=(401, {"detail": {"auth_code": "MISSING_TOKEN"}})):
-            assert prompt_builder._probe_business_issues(BIZ, 0.2) is True
+            assert prompt_builder._probe_business_issues(BIZ, 0.2)
         with patch.object(prompt_builder, "_http_json_status",
                           return_value=(403, {"error_code": "FORBIDDEN"})):
-            assert prompt_builder._probe_business_issues(BIZ, 0.2) is True
+            assert prompt_builder._probe_business_issues(BIZ, 0.2)
 
     def test_accepts_2xx_json(self):
         from src import prompt_builder
         with patch.object(prompt_builder, "_http_json_status",
                           return_value=(200, {"data": []})):
-            assert prompt_builder._probe_business_issues(BIZ, 0.2) is True
+            assert prompt_builder._probe_business_issues(BIZ, 0.2)
 
     def test_rejects_admin_frontend_redirect_and_404(self):
         from src import prompt_builder
@@ -40,7 +40,7 @@ class TestBusinessIssuesProbe:
                                 (405, None), (500, None), (200, None)):
             with patch.object(prompt_builder, "_http_json_status",
                               return_value=(status, payload)):
-                assert prompt_builder._probe_business_issues(ADMIN_FRONT, 0.2) is False, status
+                assert not prompt_builder._probe_business_issues(ADMIN_FRONT, 0.2), status
 
     def test_probe_business_api_uses_issues_as_last_resort(self):
         from src import prompt_builder
@@ -60,7 +60,7 @@ class TestBusinessIssuesProbe:
         from src import prompt_builder
         with patch.object(prompt_builder, "_http_json_status",
                           return_value=(401, {"detail": "missing token"})) as status:
-            assert prompt_builder._probe_business_issues(BIZ, 0.2) is True
+            assert prompt_builder._probe_business_issues(BIZ, 0.2)
         assert status.call_args.args[0] == BIZ + "/api/issues/mine"
 
     def test_probe_path_is_registered_by_business_router(self):
@@ -138,18 +138,20 @@ class TestResolveBusinessBaseGuard:
         assert (ADMIN_FRONT, "explicit_config") in chain
         assert (BIZ, "server_base_url") in chain
 
-    def test_all_candidates_unreachable_warns_and_keeps_explicit(self, caplog):
+    def test_all_candidates_unreachable_returns_degraded(self, caplog):
+        """Issue #6700：全候选失败不再回退被拒候选，返回空基址 + degraded。"""
         (url, source), _ = _resolve(lambda u: False, guard="warn")
-        assert url == ADMIN_FRONT
-        assert source == "unreachable_fallback"
+        assert url == ""
+        assert source == "degraded"
 
-    def test_all_candidates_unreachable_logs_error_alert(self, caplog):
-        from src import prompt_builder
-        with caplog.at_level(logging.ERROR, logger="devops-bot"):
-            (url, source), _ = _resolve(lambda u: False, guard="warn")
-        assert source == "unreachable_fallback"
+    def test_all_candidates_unreachable_logs_alert(self, caplog):
+        """Issue #6700：首次失败/升级为 ERROR，保留 #3766 告警信息。"""
+        with caplog.at_level(logging.WARNING, logger="devops-bot"):
+            (_url, source), _ = _resolve(lambda u: False, guard="warn")
+        assert source == "degraded"
         assert "business API injection guard failed" in caplog.text
         assert "Issue #3766" in caplog.text
+        assert any(r.levelno == logging.ERROR for r in caplog.records)
 
     def test_strict_mode_blocks_injection_without_reachable_candidate(self):
         from src import prompt_builder
@@ -171,13 +173,13 @@ class TestResolveBusinessBaseGuard:
         (url, source), probe = _resolve(only_loopback, public=ADMIN_FRONT,
                                         server=ADMIN_FRONT, worker=ADMIN_FRONT,
                                         local=False)
-        assert url == ADMIN_FRONT
-        assert source == "unreachable_fallback"
+        assert url == ""
+        assert source == "degraded"
         probed = [c.args[0] for c in probe.call_args_list]
         assert all(not u.startswith("http://127.0.0.1") for u in probed)
 
     def test_local_runtime_can_use_loopback_business_port(self):
-        (url, source), probe = _resolve(
+        (url, source), _probe = _resolve(
             lambda u: u == "http://127.0.0.1:8081", local=True)
         assert url == "http://127.0.0.1:8081"
         assert source == "local_business_port"

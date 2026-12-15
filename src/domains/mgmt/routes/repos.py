@@ -19,19 +19,31 @@ from src.domains.mgmt.user.repo_manager import (
 from src.api.deps import get_current_user_or_api_key, get_bot_token, get_user_token, get_user_token_with_refresh, get_user_token_for, get_user_github_token_with_refresh, require_no_session_token, require_org_member
 from src.api.oauth_token import with_oauth_token
 from src.kernel.auth_sdk.auth_token import is_takeover_session
+# 单一来源：TTL 常量与「秒 / expires_at<=now 即过期」语义由 grant 模块定义（Issue #4430 CS4）
+from src.domains.mgmt.git_credential_grant import GIT_CREDENTIAL_TTL as _CREDENTIAL_TTL
 from src.domains.mgmt.auth.audit import log_audit
 from src.domains.mgmt.user.org_db import transfer_managed_repo_to_org
 from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username, repo_has_bot_credential, resolve_managed_repo_key
 from src.domains.mgmt.user.repo_naming import validate_repo_name
 from src.domains.mgmt.routes import _vcs_error_map
 from src.domains.mgmt.routes import _host_identity
-from src.kernel.credential_errors import CREDENTIAL_ERROR_MESSAGES as _CREDENTIAL_ERROR_MESSAGES
+from src.kernel.credential_errors import (
+    CREDENTIAL_ERROR_MESSAGES as _CREDENTIAL_ERROR_MESSAGES,
+    WORKFLOW_CAPABILITY_KEY,
+    workflow_scope_required_detail as _workflow_scope_required_detail,
+)
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session, has_capability, CRITERIA_REPO_WRITE
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
 # 仓库列表缓存有效期（秒）：超过后自动从 GitCode 重新拉取
 REPOS_CACHE_TTL = 1800  # 30 分钟（避免频繁触发 GitCode N+1 权限查询）
+
+# 托管仓库元数据（name/full_name）刷新 TTL（秒）：进入托管列表页时按仓库
+# 从 GitCode 拉取最新仓库名并回写本地，避免每次请求全量拉取。
+# 托管仓库元数据刷新已拆到独立模块（PR #3462 审查 CS1-01）：
+# src/domains/mgmt/managed_repo_metadata.py；本文件只保留兼容入口。
+from src.domains.mgmt import managed_repo_metadata as _managed_meta_refresh_mod
 
 # 单轮多平台回源的整轮截止时间（秒）：超时平台按失败处理，避免单个 provider 挂起
 # 长期占用 singleflight key、拖住首次同步请求。
@@ -68,6 +80,21 @@ _MEMBER_REFRESH_WAIT_GRACE = 5.0
 
 # 失效托管探活的最小间隔（秒）：同用户短时间不重复全量探活（0 = 不节流）
 REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
+
+
+# ── 凭据健康 → 列表卡片宿主状态（Issue #6677；CS1-14 收敛两个列表端点的重复实现）──
+def _compose_host_status(cred_missing: bool, raw_status: str) -> str:
+    """凭据缺失优先，其余沿用托管诊断（缺字段按空串）。"""
+    return "credential_missing" if cred_missing else (raw_status or "")
+
+
+def _apply_push_credential_health(host_status: str, health_val: str) -> str:
+    """真实使用失败的两态（expired/denied）优先于旧托管诊断。"""
+    if health_val == "expired":
+        return "credential_expired"
+    if health_val == "denied":
+        return "credential_denied"
+    return host_status
 
 # 探活节流守卫（进程内；多实例各自节流，可接受）
 _probe_guard = threading.Lock()
@@ -261,11 +288,13 @@ def _hosting_implemented_providers() -> frozenset:
 # ?provider=gitee 被静默忽略（前端 Gitee Tab 恒空）。拉取走 token_resolver 端口
 # create_provider(p).fetch_repos_with_role（S62 契约），新增平台零 routes 改动。
 def _repo_listable_providers() -> set:
-    """可列仓平台集合 = 在册平台卡目录。"""
+    """可列仓平台集合 = 在册平台卡目录（读失败按空集，供只读判定使用）。"""
+    from src.domains.mgmt.user.repo_platform_binding import (
+        PlatformScanError, listable_repo_providers,
+    )
     try:
-        from src.domains.runtime.public import list_vcs_platforms
-        return set(list_vcs_platforms())
-    except Exception as e:
+        return set(listable_repo_providers())
+    except PlatformScanError as e:
         log.warning(f"repo platform directory unavailable: {e}")
         return set()
 
@@ -309,23 +338,31 @@ def _credential_broken_notice(broken_providers, broken_reason) -> dict:
     return {"hint": _hint, "_credential_broken": providers, "_reauth_provider": providers[0]}
 
 
-def _drop_broken_platform_rows(rows, broken_providers) -> list:
-    """剔除凭据失效或用户面不可见平台的仓库行（含缓存行）。
+def _drop_broken_platform_rows(rows, broken_providers, bound_providers=None) -> list:
+    """剔除凭据失效、未绑定或用户面不可见平台的仓库行（含缓存行）。
 
     Issue #3943 复审：``/repos/member`` 与 ``operable_repo_keys`` 必须同口径——
     平台被禁用后缓存行若仍返回，会出现「下拉可见但保存 403」。因此这里统一
     按 ``is_platform_visible``（真源=平台行 enabled）过滤，并按 provider 缓存
     判定结果，避免逐行查库。
+
+    Issue #6560：缓存行前缀必须属于用户当前绑定集合。``bound_providers`` 给定时
+    逐行按前缀收口——从未绑定平台的残留行（历史 K4 兜底错位数据）不再返回；
+    为 None 时保持旧口径（只剔 broken + 不可见），供未声明平台不受影响的
+    ``operable_repo_keys`` 历史语义使用。
     """
     if not rows:
         return list(rows or [])
     _broken = {str(p) for p in (broken_providers or [])}
+    _bound = None if bound_providers is None else {str(p) for p in bound_providers}
     from src.domains.platform.public import is_platform_visible
     from src.kernel.repo_key import parse_repo_key
     _visible_cache: dict[str, bool] = {}
     result = []
     for r in rows:
         provider = parse_repo_key(r.get("repo_key") or "")[0]
+        if _bound is not None and provider not in _bound:
+            continue
         if provider in _broken:
             continue
         if provider not in _visible_cache:
@@ -466,12 +503,47 @@ def _merge_member_repos(cached: list[dict], all_repos: list[dict],
     return deduped
 
 
+def _save_repos_with_self_heal(user: dict, repos: list[dict], providers: list[str],
+                               failed_providers: list[str], entry: str) -> None:
+    """两个清缓存入口的单一落库实现（CS1-14）：按刷新成功的平台替换 + strict 声明集合自愈。
+
+    - 全部平台失败（``ok_providers`` 空）→ 保持旧缓存，不写库（避免把 synced_at 提前）；
+    - 声明集合读不出来（``PlatformScanError``）→ 只做本次成功平台的行替换，不清缓存；
+    - 声明集合为空 → 同上（空集不等于「全部解绑」）；
+    - 否则按声明集合删除从未绑定平台的残留行（Issue #6560 自愈）。
+    """
+    ok_providers = [p for p in providers if p not in failed_providers]
+    if not ok_providers:
+        log.info(f"{entry}: no provider refreshed, keep cache "
+                 f"(user={user.get('username')})")
+        return
+    from src.domains.mgmt.user.repo_platform_binding import (
+        PlatformScanError, declared_platform_providers)
+
+    try:
+        declared = set(declared_platform_providers(user["id"]))
+    except PlatformScanError as e:
+        log.warning(f"{entry}: declared platform scan unavailable, skip self-heal "
+                    f"(user={user.get('username')}): {e}")
+        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
+        return
+    if not declared:
+        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
+        return
+    user_db.save_user_repos(user["id"], repos, providers=ok_providers,
+                            declared_providers=declared)
+
+
 def _save_member_repos(user: dict, providers: list[str], repos: list[dict],
                        failed_providers: list[str]) -> None:
-    """只替换本次刷新成功的平台，失败平台旧缓存保留（save_user_repos providers 语义）。"""
-    ok_providers = [p for p in providers if p not in failed_providers]
-    if ok_providers:
-        user_db.save_user_repos(user["id"], repos, providers=ok_providers)
+    """`/repos/member` 落库入口（口径见 ``_save_repos_with_self_heal``）。"""
+    _save_repos_with_self_heal(user, repos, providers, failed_providers, "member repos")
+
+
+def _save_synced_repos(user: dict, repos: list[dict], providers: list[str],
+                       failed_providers: list[str]) -> None:
+    """`/repos/sync` 落库入口（同一实现，避免两入口对同一输入产生不同缓存）。"""
+    _save_repos_with_self_heal(user, repos, providers, failed_providers, "sync repos")
 
 
 def _refresh_member_repos_cache(user: dict, providers: list[str]) -> None:
@@ -532,11 +604,17 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
 
     Issue #4962：附带关注字段（is_favorite/favorite_at），支持 q 名称子串过滤，
     并始终按「关注优先」排序（关注组内 favorite_at 倒序，未关注组保持默认顺序）。
+
+    Issue #5538（dev 实测复现）：managed_repos / organization 归 mgmt 域，必须走
+    mgmt 域连接（cursor_for("mgmt")），不能用 session_manager 本进程主库——
+    insight 进程主库是 insight RDS，无 organization 表，1146 被 except 吞掉后
+    走 fail-closed 把全部托管仓标 _UNKNOWN_ORG 隐藏，观测页带 repo 筛选即 404
+    （repo not found）。mgmt 进程里两者同库，行为不变。
     """
     from src.kernel.repo_key import to_repo_key
+    from src.kernel.db_registry import cursor_for
     favorites = user_db.get_user_repo_favorites(user_id) if user_id else {}
     # 获取所有托管仓库及其 org_id
-    from src.kernel.session_manager import db as _db, db_lock as _dbl
     managed = {}
     managed_org = {}
     managed_org_name = {}
@@ -545,10 +623,12 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
     # Issue #3943 复审：托管表读取失败时组织归属未知，禁止把 org_id 置 0
     # （那会让组织隔离退化为不过滤，跨组织仓库被放行）。用哨兵标记并 fail-closed。
     _UNKNOWN_ORG = object()
-    with _dbl:
-        _c = _db.cursor()
-        try:
+    try:
+        with cursor_for("mgmt") as _c:
             _c.execute(
+                # Issue #6425 复审 N2：此处只做列表投影，托管人/密钥列由
+                # managed_repo_credential_states 统一判定；不要 SELECT 未消费的
+                # host_user_id / webhook_secret（后者是密钥列，读入内存即风险）。
                 "SELECT m.repo_key, m.webhook_id, m.org_id, m.host_status, COALESCE(o.name,''), "
                 # Issue #4241：实际注册 hook 地址（三态判定基线）
                 "COALESCE(m.webhook_url,'') "
@@ -559,33 +639,47 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
                 managed_status[_r[0]] = _r[3] or ""
                 managed_org_name[_r[0]] = _r[4] or ""
                 managed_webhook_url[_r[0]] = _r[5] or ""
-            # Issue #4962 联调：仓库可能被「别的账号/别的组织」托管并带上对方 org_id，
-            # 当前用户不是该组织成员。此时若把该 org_id 透给前端，前端会把它当作当前
-            # 组织上下文（X-Org-ID）→ 整站 403「不是该组织的成员」，表现为「明明有仓库
-            # 却打不开工作台」。这里只对本人是成员的组织透出 org 归属，其余置空（前端
-            # 回落到个人组织）。
-            # 隔离用原始 org，展示用「成员校验后」的 org（非成员组织不下发，
-            # 但绝不能因此让组织隔离失效——隔离仍按原始 org_id 判定）。
-            _my_orgs = _member_org_ids(user_id)
-            managed_org_display = {}
-            managed_org_name_display = {}
-            for _rk0, _oid0 in list(managed_org.items()):
-                if _oid0 and str(_oid0) in _my_orgs:
-                    managed_org_display[_rk0] = _oid0
-                    managed_org_name_display[_rk0] = managed_org_name.get(_rk0, "")
-                else:
-                    managed_org_display[_rk0] = ""
-                    managed_org_name_display[_rk0] = ""
-        except Exception as e:  # noqa: BLE001 - 兜底分支必须显式 fail-closed
-            log.warning(f"_filter_repos managed lookup failed, failing closed: {e}")
-            for r in user_db.get_all_managed_repos():
-                managed[r["repo_key"]] = r["webhook_id"]
-                managed_org[r["repo_key"]] = _UNKNOWN_ORG
-                managed_org_name[r["repo_key"]] = ""
-                managed_status[r["repo_key"]] = r.get("host_status", "") or ""
-                managed_webhook_url[r["repo_key"]] = r.get("webhook_url", "") or ""
-            managed_org_display = {}
-            managed_org_name_display = {}
+        # Issue #4962 联调：仓库可能被「别的账号/别的组织」托管并带上对方 org_id，
+        # 当前用户不是该组织成员。此时若把该 org_id 透给前端，前端会把它当作当前
+        # 组织上下文（X-Org-ID）→ 整站 403「不是该组织的成员」，表现为「明明有仓库
+        # 却打不开工作台」。这里只对本人是成员的组织透出 org 归属，其余置空（前端
+        # 回落到个人组织）。
+        # 隔离用原始 org，展示用「成员校验后」的 org（非成员组织不下发，
+        # 但绝不能因此让组织隔离失效——隔离仍按原始 org_id 判定）。
+        _my_orgs = _member_org_ids(user_id)
+        managed_org_display = {}
+        managed_org_name_display = {}
+        for _rk0, _oid0 in list(managed_org.items()):
+            if _oid0 and str(_oid0) in _my_orgs:
+                managed_org_display[_rk0] = _oid0
+                managed_org_name_display[_rk0] = managed_org_name.get(_rk0, "")
+            else:
+                managed_org_display[_rk0] = ""
+                managed_org_name_display[_rk0] = ""
+    except Exception as e:  # noqa: BLE001 - 兜底分支必须显式 fail-closed
+        log.warning(f"_filter_repos managed lookup failed, failing closed: {e}")
+        for r in user_db.get_all_managed_repos():
+            managed[r["repo_key"]] = r["webhook_id"]
+            managed_org[r["repo_key"]] = _UNKNOWN_ORG
+            managed_org_name[r["repo_key"]] = ""
+            managed_status[r["repo_key"]] = r.get("host_status", "") or ""
+            managed_webhook_url[r["repo_key"]] = r.get("webhook_url", "") or ""
+        managed_org_display = {}
+        managed_org_name_display = {}
+    # Issue #6425：托管凭据完整性批量判定（webhook + 验签密钥 + 推送凭据）。
+    # 读 rc 非空 key 集合一次，逐仓只做集合命中，避免列表路径逐仓多查询。
+    _cred_states = {}
+    try:
+        _cred_states = user_db.managed_repo_credential_states(list(managed.keys()))
+    except Exception as e:  # noqa: BLE001 - 判定失败回退为原 webhook 口径（不阻断列表）
+        log.warning(f"_filter_repos credential state failed: {e}")
+    # Issue #6677：推送凭据健康投影（只读库；路径 A/B 各自取状态，零上游调用）。
+    _health_states = {}
+    try:
+        from src.domains.mgmt.user.credential_health import push_credential_health_bulk
+        _health_states = push_credential_health_bulk(list(managed.keys()))
+    except Exception as e:  # noqa: BLE001 - 健康投影失败按空值（未知）展示
+        log.warning(f"_filter_repos push credential health failed: {e}")
     # Issue #4241：权威地址取一次，逐仓只做前缀比对（零远程调用）
     _wh_authority = user_db.get_webhook_url()
     result = []
@@ -594,7 +688,26 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
         repo_key = to_repo_key(r.get("repo_key", "") or full_name)
         is_admin = r.get("is_admin", False)
         in_managed = repo_key in managed
-        hosted = in_managed and bool(managed.get(repo_key))
+        _cred = _cred_states.get(repo_key) if in_managed else None
+        if _cred is not None:
+            # 完整性口径覆盖 webhook-only 的旧判定：缺推送凭据不再显示为已托管。
+            # 出参映射走 user_db.credential_state_fields（三接口单一实现）。
+            _cred_out = user_db.credential_state_fields(_cred)
+            hosted = _cred_out["is_hosted"]
+            cred_missing = _cred_out["credential_missing"]
+        else:
+            _cred_out = None
+            hosted = in_managed and bool(managed.get(repo_key))
+            cred_missing = False
+        # Issue #6677：真实使用失败（401/403）投影为两态，优先于旧的托管诊断。
+        _health = _health_states.get(repo_key) or {
+            "push_credential_health": "", "expires_at": "",
+            "checked_at": "", "push_credential_source": ""}
+        _health_val = _health.get("push_credential_health") or ""
+        _host_status = _apply_push_credential_health(
+            _compose_host_status(cred_missing,
+                                 managed_status.get(repo_key, "") if in_managed else ""),
+            _health_val)
         repo_org_id = managed_org.get(repo_key, "")
 
         # fail-closed：托管表不可读时无法判定组织归属 → 一律隐藏（宁可少显示不越权）
@@ -620,7 +733,16 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "in_managed": in_managed,
             "is_joined": in_managed,
             "is_hosted": hosted,
-            "host_status": managed_status.get(repo_key, "") if in_managed else "",
+            # Issue #6425：webhook 已建但缺推送凭据 → 半截托管，前端显示「缺推送凭据」并给补绑入口
+            "credential_missing": cred_missing,
+            "credential_missing_fields": (_cred_out["credential_missing_fields"]
+                                          if _cred_out else []),
+            "host_status": _host_status,
+            # Issue #6677：推送凭据健康（valid/expiring_soon/expired/denied/unknown）
+            # 与到期登记/最近校验时间；读取只读库，零上游调用。
+            "push_credential_health": _health_val,
+            "expires_at": _health.get("expires_at") or "",
+            "checked_at": _health.get("checked_at") or "",
             # Issue #4241：托管仓库的 webhook 三态（ReposView 徽标/修复入口消费）
             "webhook_state": (user_db.webhook_state_for_row(
                 managed.get(repo_key) or 0,
@@ -643,11 +765,13 @@ def _member_org_ids(user_id) -> set:
     托管关系可能由别的账号写入（managed_repos.linked_by/org_id 指向对方组织）。
     只有本人是成员的组织才允许作为「仓库所属组织」透给前端，否则前端会把它当成
     当前组织上下文（X-Org-ID）→ 整站 403，表现为「仓库列表正常但工作台报错」。
+
+    org_member 归 mgmt 域：走 cursor_for("mgmt")，不能用本进程主库——
+    insight 进程主库无 org_member（Issue #5538，同 _filter_repos）。
     """
-    from src.kernel.session_manager import db as _db2, db_lock as _dbl2
+    from src.kernel.db_registry import cursor_for
     try:
-        with _dbl2:
-            _c2 = _db2.cursor()
+        with cursor_for("mgmt") as _c2:
             _c2.execute("SELECT org_id FROM org_member WHERE user_id=?", (str(user_id),))
             return {str(_row[0]) for _row in _c2.fetchall()}
     except Exception as exc:  # noqa: BLE001 - 组织成员查询失败只降级（不跨租户），但必须留痕
@@ -821,12 +945,12 @@ def _probe_stale_repos(user_id):
     # 第一步：并发查仓库是否存在（404 = 已删除）
     def _check_exists(item):
         r = item
-        owner = r.get("repo_owner", "")
-        repo_name = r.get("repo_name", "")
+        repo_key = r["repo_key"]
+        # repo_key carries the address the repository answers on; repo_name is a
+        # display field that can drift from it, so the probe resolves the slug here.
+        provider, owner, repo_name = parse_repo_key(repo_key)
         if not owner or not repo_name:
             return None
-        repo_key = r["repo_key"]
-        provider, _, _ = parse_repo_key(repo_key)
         if provider not in _listable:
             return None  # 未在册平台，不做判定
         token = _token_for(provider)
@@ -869,12 +993,10 @@ def _probe_stale_repos(user_id):
         expected_wh = r.get("webhook_id", 0) or 0
         if not expected_wh:
             continue
-        owner = r.get("repo_owner", "")
-        repo_name = r.get("repo_name", "")
+        repo_key = r["repo_key"]
+        provider, owner, repo_name = parse_repo_key(repo_key)
         if not owner or not repo_name:
             continue
-        repo_key = r["repo_key"]
-        provider, _, _ = parse_repo_key(repo_key)
         if provider not in _listable:
             continue
         _tok = _token_for(provider)
@@ -1193,7 +1315,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
     if cached:
         expired = _is_expired()
         if not refresh and not expired:
-            return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers), org_id=_filter_org_id, q=q),
+            return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q),
                     "_cached": True, **_notice}
         # stale-while-revalidate：缓存过期时立即返回旧缓存，后台异步刷新
         # （singleflight 保证并发请求只回源一次），用户侧不等 VCS。
@@ -1215,7 +1337,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
                     f"returning cached rows")
             cached = user_db.get_user_repos(user["id"]) or cached
             expired = _is_expired()
-        result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers), org_id=_filter_org_id, q=q),
+        result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q),
                   "_cached": not _waited, **_notice}
         if expired:
             result["_stale"] = True
@@ -1240,7 +1362,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         _deduped = _merge_member_repos([], all_repos, failed_providers)
         # 部分成功也落库（只替换取到数据的平台，失败平台旧缓存保留）
         _save_member_repos(user, _providers, _deduped, failed_providers)
-        return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(_deduped), _broken_providers), org_id=_filter_org_id, q=q),
+        return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(_deduped), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q),
                 **_notice, "_partial": True, "_reauth_provider": _reauth_provider}
     # 有平台需要重新授权且无任何结果：
     # - 显式 ?provider=<p>（定向请求）→ 仍抛 401，调用方明确要该平台数据；
@@ -1281,7 +1403,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         log.warning(f"member: stale probe start failed (non-fatal): {e}")
 
     # 部分平台失败时附加提示
-    result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(repos), _broken_providers), org_id=_filter_org_id, q=q), "_cached": False}
+    result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(repos), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q), "_cached": False}
     if failed_providers:
         result["_partial"] = True
         result["_failed_providers"] = failed_providers
@@ -1376,9 +1498,9 @@ def sync_repos(user: dict = Depends(require_org_member)):
             seen_keys.add(rk)
             deduped.append(r)
     repos = deduped
-    # 只替换刷新成功的平台，失败平台旧缓存保留（与 member 同口径）
-    user_db.save_user_repos(user["id"], repos,
-                            providers=[p for p in _providers if p not in failed_providers])
+    # 只替换刷新成功的平台，失败平台旧缓存保留（与 member 同口径）；
+    # 同时清掉用户从未绑定平台的残留缓存行（Issue #6560 写侧自愈）。
+    _save_synced_repos(user, repos, _providers, failed_providers)
 
     org_id = user.get("org_id", "")
     # 个人组织不隔离（显示全量用户仓库），非个人组织才隔离
@@ -2514,6 +2636,37 @@ def _host_http_error_code(detail) -> str:
     return "host_failed"
 
 
+def _apply_credential_gate(_repo_key: str, _payload: dict, *,
+                           _mark_fn=None, _finalize=None) -> dict:
+    """托管写成功的唯一出口：完整性门禁 + 收尾（标记加入 / 建会话 / 失效缓存）。
+
+    webhook 已建但缺推送凭据（仓库级 Token / 托管人都没有）不得写成功态：改标
+    ``credential_missing`` 并回传缺失项，让前端显示缺凭据与补绑入口。完整性判定
+    失败时按原行为收尾，不阻断已完成的托管写。
+    """
+    _gated = None
+    try:
+        from src.domains.mgmt.user.db import reconcile_credential_host_status as _recon
+        _st = _recon(_repo_key)
+    except Exception as _ce:  # noqa: BLE001
+        log.warning(f"host_repo credential gate failed repo={_repo_key}: {_ce}")
+        _st = None
+    if _st is not None and not _st.get("complete"):
+        _gated = dict(_payload or {})
+        _gated.update({
+            "hosted": False,
+            "host_status": "credential_missing",
+            "missing": _st.get("missing", []),
+            "message": "仓库 webhook 已建立，但缺推送凭据：请补绑仓库级 Token 或指定托管人",
+        })
+    if _gated is not None:
+        # 无 finalize（判定单测/只读调用）返回改判后的 payload；有则走统一收尾出口。
+        return _finalize(_repo_key, _gated) if _finalize else _gated
+    if _mark_fn:
+        _mark_fn("")
+    return _finalize(_repo_key, _payload) if _finalize else None
+
+
 @router.post("/host", operation_id="repos_host", summary="Host repository", description="Registers an existing repository for hosting: creates the webhook and sets up the repo bot.")
 def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), request: Request = None,
               provider: str = ""):
@@ -2720,7 +2873,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
 
                             org_analysis.ensure_analysis_automation(_org_id, actor_id=user["id"])
                             org_analysis.schedule_all_analysis(
-                                _org_id, trigger="link", delay=10.0,
+                                _org_id, trigger="link",
+                                delay=org_analysis.ANALYSIS_LINK_DEBOUNCE_SECONDS,
                                 fallback_repo_key=_repo_key, actor_id=user["id"])
                         except Exception as _ae:  # noqa: BLE001
                             log.warning(f"host repo analysis trigger failed org={_org_id} repo={_repo_key}: {_ae}")
@@ -2944,9 +3098,11 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     if _gh_owner_webhook:
                         # add_managed_repo 对空值是「保留已存值」，清平台令牌列必须显式做
                         _clear_gh_webhook_token(repo_key, provider)
-                    _gh_mark("")
-                    return _finalize_host_write(
-                        repo_key, {"message": "仓库已托管（复用已有 webhook）", "webhook_id": existing_id, **_bot_result})
+                    return _apply_credential_gate(
+                        repo_key,
+                        {"message": "仓库已托管（复用已有 webhook）",
+                         "webhook_id": existing_id, **_bot_result},
+                        _mark_fn=_gh_mark, _finalize=_finalize_host_write)
 
             # Issue #372 §16.3a: 先检查 bot 协作者状态再建 webhook + 写 DB
             _bot_result = {"bot_collaborator_needed": False}
@@ -2985,9 +3141,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             if _gh_owner_webhook:
                 # 同上：清掉平台 webhook 令牌列，验签只走 webhook_secret
                 _clear_gh_webhook_token(repo_key, provider)
-            _gh_mark("")
-            return _finalize_host_write(
-                repo_key, {"message": "仓库托管成功", "webhook_id": hook_id, **_bot_result})
+            return _apply_credential_gate(
+                repo_key, {"message": "仓库托管成功", "webhook_id": hook_id, **_bot_result},
+                _mark_fn=_gh_mark, _finalize=_finalize_host_write)
         except HTTPException as _he:
             # 失败阶段沿用 detail.step（如 owner_token / token_missing），避免所有 HTTP 类
             # 失败都被误标成 precheck_permission，掩盖真实卡点（前端「修复」入口据 stage 引导）。
@@ -3252,9 +3408,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     _mark("webhook_mismatch", "clear_webhook_secret",
                           _host_error_text("webhook_mismatch"))
                     raise _secret_clear_failed_http()
-            _mark("")
-            return _finalize_host_write(
-                repo_key, {"message": "仓库已托管（复用已有 webhook）", "webhook_id": existing_id})
+            return _apply_credential_gate(
+                repo_key, {"message": "仓库已托管（复用已有 webhook）",
+                           "webhook_id": existing_id},
+                _mark_fn=_mark, _finalize=_finalize_host_write)
 
         # 路径 B: webhook_password 用随机密钥；路径 A: 用 bot token
         try:
@@ -3296,9 +3453,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 _mark("webhook_mismatch", "clear_webhook_secret",
                       _host_error_text("webhook_mismatch"))
                 raise _secret_clear_failed_http()
-        _mark("")
-        return _finalize_host_write(
-            repo_key, {"message": "仓库托管成功", "webhook_id": hook_id})
+        return _apply_credential_gate(
+            repo_key, {"message": "仓库托管成功", "webhook_id": hook_id},
+            _mark_fn=_mark, _finalize=_finalize_host_write)
     except HTTPException:
         raise
     except Exception as e:
@@ -3780,6 +3937,18 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             "message": "托管已修复（webhook 已就绪）" if _use_path_b else "托管已修复（bot 已加入成员，webhook 已就绪）"}
 
 
+# 兼容入口：测试与既有调用方仍按原私有名访问（#6277 刷新链已拆出）。
+_managed_meta_refreshed_at = _managed_meta_refresh_mod.refreshed_at
+
+
+def _wait_managed_meta_refresh(timeout: float = 0) -> bool:
+    return _managed_meta_refresh_mod.wait(timeout)
+
+
+def _schedule_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> None:
+    _managed_meta_refresh_mod.schedule(user, repos)
+
+
 @router.get("/managed", operation_id="repos_managed", summary="List managed repositories", description="Lists repositories hosted by the platform for the current user. Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
 def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     org_id = user.get("org_id", "")
@@ -3793,6 +3962,9 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         except Exception:
             _personal_org = False
     repos = user_db.get_managed_repos(user["id"], org_id=org_id, personal_org=_personal_org)
+    # Issue #6277：进入托管列表页时按仓库最新元数据兜底刷新 name/full_name。
+    # 刷新已移出请求路径：这里只登记后台任务并立即返回，列表仍读本地缓存。
+    _schedule_managed_repo_metadata_refresh(user, repos)
     # Issue #4241：webhook 三态（ok/stale/absent/unknown）。权威地址取一次，
     # 逐行只做前缀比对（零远程调用，列表接口不做 VCS 查询）。
     _wh_authority = user_db.get_webhook_url()
@@ -3803,14 +3975,59 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         for r in repos
     }
     _favorites = user_db.get_user_repo_favorites(user["id"])
+    # Issue #6425：凭据完整性批量判定（缺推送凭据 → 半截托管，列表标「缺推送凭据」）
+    try:
+        _cred_states = user_db.managed_repo_credential_states([r["repo_key"] for r in repos])
+    except Exception as _cse:  # noqa: BLE001
+        log.warning(f"list_managed_repos credential state failed: {_cse}")
+        _cred_states = {}
+    # Issue #6677：推送凭据健康投影（读库，零上游调用）。
+    try:
+        from src.domains.mgmt.user.credential_health import push_credential_health_bulk
+        _health_states = push_credential_health_bulk([r["repo_key"] for r in repos])
+    except Exception as _hse:  # noqa: BLE001
+        log.warning(f"list_managed_repos credential health failed: {_hse}")
+        _health_states = {}
     # Issue #4962 联调：只透出本人是成员的组织归属（详见 _member_org_ids）。
     _my_orgs = _member_org_ids(user["id"])
+    # Issue #6425：托管完整性标志。判定不可用（rc 读失败）时回退原 webhook 口径，
+    # 避免把一条真实托管记录误判成缺凭据。
+    _cred_flags = {}
+    for r in repos:
+        _st = _cred_states.get(r["repo_key"])
+        if _st is not None:
+            # 出参映射走 user_db.credential_state_fields（三接口单一实现）
+            _flags = user_db.credential_state_fields(_st)
+            _flags["host_status"] = _compose_host_status(
+                _flags["credential_missing"], r.get("host_status", ""))
+            _cred_flags[r["repo_key"]] = _flags
+        else:
+            _cred_flags[r["repo_key"]] = {
+                "is_hosted": bool(r.get("webhook_id")),
+                "credential_missing": False,
+                "credential_missing_fields": [],
+                "host_status": r.get("host_status", "") or "",
+            }
+    # Issue #6677：真实使用失败的两态优先于原托管诊断；健康/到期字段一并透出。
+    for r in repos:
+        _flags = _cred_flags[r["repo_key"]]
+        _h = _health_states.get(r["repo_key"]) or {}
+        _hv = _h.get("push_credential_health") or ""
+        _flags["host_status"] = _apply_push_credential_health(_flags["host_status"], _hv)
+        _flags["push_credential_health"] = _hv
+        _flags["expires_at"] = _h.get("expires_at") or ""
+        _flags["checked_at"] = _h.get("checked_at") or ""
     _rows = [{
         "repo_key": r["repo_key"],
         "full_name": r["full_name"],
         # Issue #4962：补齐 name 使 /managed 的 q 过滤与 /member 同构（name 为 full_name 子串）
         "name": r.get("repo_name", "") or r["full_name"].rpartition("/")[2],
         "role": "Admin" if r["is_admin"] else "Member",
+        # Issue #6425：托管完整性（webhook + 验签密钥 + 推送凭据）决定 is_hosted。
+        # webhook 已建但缺推送凭据 → credential_missing=true，前端标「缺推送凭据」。
+        "is_hosted": _cred_flags[r["repo_key"]]["is_hosted"],
+        "credential_missing": _cred_flags[r["repo_key"]]["credential_missing"],
+        "credential_missing_fields": _cred_flags[r["repo_key"]]["credential_missing_fields"],
         # webhook_ok 保留 bool 兼容语义：仅「地址一致(ok)」与「无判据(unknown)」为 true，
         # 地址漂移(stale) 与未建立(absent) 为 false；新增 stale/state 供前端三态渲染。
         "webhook_ok": _wh_states[r["repo_key"]] in ("ok", "unknown"),
@@ -3821,7 +4038,11 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         # P9：卡派生两路径判定（gitee 无列平台查 rc 单表；gitcode/github 查列），
         # 与 /repos/bot-token 单仓接口同一口径——修复 gitee 仓凭据有值恒 false。
         "has_bot_token": user_db.repo_has_bot_credential(r["repo_key"]),
-        "host_status": r.get("host_status", "") or "",
+        "host_status": _cred_flags[r["repo_key"]]["host_status"],
+        # Issue #6677：推送凭据健康与到期登记/最近校验时间（只读投影）。
+        "push_credential_health": _cred_flags[r["repo_key"]].get("push_credential_health", ""),
+        "expires_at": _cred_flags[r["repo_key"]].get("expires_at", ""),
+        "checked_at": _cred_flags[r["repo_key"]].get("checked_at", ""),
         # Issue #2264：个人空间下拉也要能标出仓库所属组织
         # Issue #4962：非成员组织不透出（否则前端当组织上下文 → 403）
         "org_id": (r.get("org_id", "") or "") if str(r.get("org_id", "") or "") in _my_orgs else "",
@@ -3980,7 +4201,14 @@ class RepoConnectionBody(BaseModel):
 
 class BotTokenBody(BaseModel):
     full_name: str
-    bot_token: str = ""
+    # Issue #6174 复审 Required 3：``None`` = 字段未提供（只切开关时不得触发 R15.5
+    # 清除分支），显式 ``""`` 才表示「清除仓库 bot 令牌」——以此把开关写入与 bot
+    # 令牌生命周期解耦。
+    bot_token: "str | None" = None
+    # Issue #6174：仓库级「本仓任务需要推送 workflow 文件」开关（按需启用，默认不改动）。
+    # None = 不动；True = 打开（换券/推送预检对未知能力 fail-closed）；
+    # False = 关闭（删除该 rc 行，等价默认）。与 workflows_write 同门径，零 DDL。
+    requires_workflow_write: "bool | None" = None
 
 
 def _provider_card_or_404(provider: str):
@@ -4131,6 +4359,49 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
     if not __import__("re").match(r"^[A-Za-z0-9_]+$", _bot_col):
         raise HTTPException(status_code=500, detail={"code": 500, "message": "bot token 列名非法（平台卡配置）"})
 
+    # Issue #6174：仓库级 workflow 需求开关（按需启用）。与 bot 令牌生命周期解耦——
+    # 放在清除/绑定分支之前，两条路径都能改；未带（None）不动，默认关闭。
+    _wf_req = getattr(body, "requires_workflow_write", None)
+    _wf_req_ok = None
+    if _wf_req is not None:
+        try:
+            from src.domains.mgmt.user.repo_manager import (
+                set_repo_requires_workflow_write as _set_wf_req,
+            )
+            _wf_req_ok = _set_wf_req(repo_key, bool(_wf_req))
+            if _wf_req_ok:
+                # 开关改变「换券/推送是否确定性阻断」，属策略变更 → 独立审计行。
+                from src.domains.mgmt.auth.audit import log_audit as _log_audit2
+                _log_audit2("repo_workflow_write_requirement_set",
+                            user_id=str((user or {}).get("id") or ""),
+                            operator_id=str((user or {}).get("id") or ""),
+                            detail={"repo_key": repo_key,
+                                    "cred_type": "requires_workflow_write",
+                                    "required": bool(_wf_req),
+                                    "source": "repos_bot_token"})
+        except Exception as _wfqe:
+            _wf_req_ok = False
+            log.warning(f"set_repo_bot_token: persist requires_workflow_write failed: {_wfqe}")
+
+    # Issue #6174 复审：开关写入失败必须在两条路径同口径显式失败——绑定路径此前只
+    # log.warning 后继续，响应 200 且不回显开关状态，维护者以为「双保险」已落库而实际没有。
+    if _wf_req is not None and not _wf_req_ok:
+        raise HTTPException(status_code=500, detail={
+            "code": 500,
+            "error_code": "WORKFLOW_REQUIREMENT_PERSIST_FAILED",
+            "message": "workflow 需求开关写入失败；仓库 Bot Token 未被改动，请重试",
+        })
+
+    # Issue #6174 复审 Required 3：只提交开关（bot_token 字段未提供）时提前返回，
+    # 不得落入 R15.5 清除分支——否则维护者仅切换开关就会销毁仓库 bot 凭据。
+    # 显式传空串 "" 仍按 R15.5 清除（既有语义保持不变）。
+    if _wf_req is not None and body.bot_token is None:
+        return {
+            "message": "workflow 需求开关已更新，仓库 Bot Token 未改动",
+            "repo_key": repo_key,
+            "requires_workflow_write": bool(_wf_req),
+        }
+
     # R15.5: 传空串时清除仓库级 bot token
     if not body.bot_token:
         try:
@@ -4255,7 +4526,9 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
         _invite_token = ""
         from src.domains.mgmt.user.db import get_host_user_id
         _host_uid = get_host_user_id(repo_key)
-        if _host_uid > 0:
+        # D105 后 id 域为 uuid 字符串：get_host_user_id 返回 str|0（哨兵），
+        # 用统一口径判定（docstring 约定），不能拿 uuid 与 0 比大小
+        if str(_host_uid or "") not in ("", "0"):
             # 路径 B: 用 host 用户 token 邀请
             try:
                 from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
@@ -4321,12 +4594,17 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
             log.warning(f"set_repo_bot_token: persist workflows_write failed: {_wfe}")
 
     # R17.1.3: PAT 无续期提示
-    return {
+    _resp = {
         "message": "Bot Token 已更新",
         "bot_username": repo_bot_username,
         "scope_warnings": _wf_warnings,
         "pat_no_refresh_hint": "此 Token 为 PAT 类型，不会自动续期，过期后需手动重新配置",
     }
+    # Issue #6174 复审：绑定路径同请求带开关时回显落库结果，避免「以为开了实际没开」。
+    # 未带该字段（None）不改变既有响应形态（零回归）。
+    if _wf_req is not None:
+        _resp["requires_workflow_write"] = bool(_wf_req)
+    return _resp
 
 
 class BotTokenBindBody(BaseModel):
@@ -4341,6 +4619,8 @@ class BotTokenBindBody(BaseModel):
                         "against the upstream platform (GET /user) first, then stores it "
                         "encrypted in grape_t_repo_credentials (cred_type=bot).")
 def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
+                        provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                        repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
                         user: dict = Depends(require_no_session_token)):
     """Issue #3427：仓库级 bot token 显式绑定（写入即校验）。
 
@@ -4359,7 +4639,11 @@ def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
     owner = _strip_provider_prefix(owner or "")
     if not owner or not repo_name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
-    repo_key = resolve_managed_repo_key(owner, repo_name)
+    if provider or repo_key:
+        repo_key = resolve_managed_repo_key(owner, repo_name,
+                                            provider=provider, repo_key=repo_key)
+    else:
+        repo_key = resolve_managed_repo_key(owner, repo_name)
     # resolve_managed_repo_key 对未注册仓也返回构造 key——必须显式判存在
     if not managed_repo_exists(repo_key):
         raise HTTPException(status_code=404, detail={
@@ -4428,12 +4712,151 @@ def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
     log_audit("repos_bot_token_bind", user_id=user["id"], operator_id=user["id"],
               detail={"repo_key": repo_key, "bot_username": repo_bot_username,
                       "source": "explicit_bind", "verified": True})
+    # Issue #6425：补绑后重算托管状态，credential_missing → 完整时清除标记。
+    _bind_state = {}
+    try:
+        from src.domains.mgmt.user.db import reconcile_credential_host_status as _recon
+        _bind_state = _recon(repo_key) or {}
+    except Exception as _re:
+        log.warning(f"bind_repo_bot_token: reconcile host status failed: {_re}")
     return {
         "message": "Bot Token 绑定成功（已通过上游校验）",
         "bot_username": repo_bot_username,
         "repo_key": repo_key,
         "verified": True,
+        "is_hosted": bool(_bind_state.get("complete")),
+        "missing": _bind_state.get("missing", []),
         "pat_no_refresh_hint": "此 Token 为 PAT 类型，不会自动续期，过期后需手动重新绑定",
+    }
+
+
+class HostUserBindBody(BaseModel):
+    """Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"""
+    host_user_id: str = ""
+
+
+@router.put("/{owner}/{repo_name}/host-user",
+            operation_id="repos_host_user_bind",
+            summary="Bind repository host user (credential repair)",
+            description="Binds a user (default: current account) as the repository host after "
+                        "verifying the account has a usable user credential for the platform. "
+                        "Repairs a credential_missing (half-hosted) repo without re-hosting.")
+def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | None = None,
+                        provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                        repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
+                        user: dict = Depends(require_no_session_token)):
+    """Issue #6425：为半截托管仓库指定托管人（补绑入口）。
+
+    校验当前账号在该平台有可用用户凭据后写 ``managed_repos.host_user_id``：
+    路径 B 的推送凭据来自托管人的用户凭据，写之前必须确认凭据可用，否则
+    解析器会跳过仓库级 bot token，任务仍无凭据。
+    """
+    from src.domains.mgmt.user.db import (
+        resolve_managed_repo_key, managed_repo_exists,
+        set_managed_repo_host_user, reconcile_credential_host_status,
+        get_host_status,
+    )
+    from src.kernel.repo_key import parse_repo_key
+
+    owner = _strip_provider_prefix(owner or "")
+    if not owner or not repo_name:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+    if provider or repo_key:
+        repo_key = resolve_managed_repo_key(owner, repo_name,
+                                            provider=provider, repo_key=repo_key)
+    else:
+        repo_key = resolve_managed_repo_key(owner, repo_name)
+    if not managed_repo_exists(repo_key):
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "REPO_NOT_FOUND",
+            "message": f"仓库 {owner}/{repo_name} 未在平台托管，请先托管后再补绑托管人"})
+    _require_repo_bot_token_owner(user, repo_key, "补绑")
+    _provider, _, _ = parse_repo_key(repo_key)
+    _me = str(user.get("id") or "")
+    _target = (body.host_user_id.strip() if body and body.host_user_id else _me) or _me
+    if _target != _me and str(user.get("role") or "") != "admin":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "只有管理员可指定他人为托管人；普通成员只能把当前账号设为托管人"})
+    if _target == _me:
+        _target_username = str(user.get("username") or "")
+    else:
+        # 管理员指定他人：凭据必须按目标账号身份查。若沿用发起者用户名，
+        # get_user_token_for 的 OAuth 兜底会命中发起者令牌 → 目标无凭据也判「可用」。
+        from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+        _target_acc = get_grape_account_by_id(_target) or {}
+        _target_username = str(_target_acc.get("username") or "")
+        if not _target_username:
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "error_code": "USER_NOT_FOUND",
+                "message": "指定的托管人账号不存在"})
+    _tok = get_user_token_for(_target_username,
+                              user_id=_target, provider=_provider)
+    if not _tok:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "TOKEN_NOT_BOUND",
+            "message": "当前账号缺少该平台的用户凭据，请先在设置中绑定 PAT 后再补绑托管人"})
+    # Issue #6677 验收第 1 条：写库前用上游校验「这份 PAT 此刻可用」，过期/被撤销
+    # （401）或无该仓权限（403）直接拒绝——不写 host_user_id，不制造「已托管」假象。
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        create_provider(_provider).verify_token(_tok)
+    except HTTPException:
+        raise
+    except Exception as _ve:
+        from src.domains.runtime.vcs.token_error import extract_http_status_from_exc
+        _code = extract_http_status_from_exc(_ve)
+        if _code in (401, 403):
+            try:
+                from src.domains.mgmt.public import set_credential_health_any
+                from src.domains.mgmt.user.credential_health import health_from_http_status
+                set_credential_health_any(
+                    _target, _provider, "pat", health_from_http_status(_code),
+                    "绑定校验上游拒绝该凭据",
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()))
+            except Exception as _he:  # noqa: BLE001 - 健康落库失败不改变拒绝结论
+                log.warning(f"bind_repo_host_user: mark credential health failed: {_he}")
+        if _code == 401:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "CREDENTIAL_TOKEN_REJECTED_UPSTREAM",
+                "message": "该账号绑定的 PAT 已过期或被撤销，请先在设置中重新绑定有效 PAT"})
+        if _code == 403:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "CREDENTIAL_PERMISSION_DENIED",
+                "message": "该账号绑定的 PAT 无权访问此仓库，请重新授权或加回协作者后重试"})
+        raise HTTPException(status_code=502, detail={
+            "code": 502, "error_code": "CREDENTIAL_VERIFY_FAILED",
+            "message": "暂时无法校验该账号的凭据（上游不可达），请稍后重试"})
+    if not set_managed_repo_host_user(repo_key, _target):
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "REPO_NOT_FOUND", "message": "仓库未找到"})
+    # 补绑前已通过上游校验：该凭据恢复有效，清掉旧的失效投影（Issue #6677）。
+    # 托管人凭据是「一份凭据服务多个仓」的单一状态源，必须整批清——只清当前仓会把
+    # 同凭据名下的兄弟仓留在 credential_expired/denied。只接管凭据态，webhook/bot
+    # 诊断不被冲掉。
+    try:
+        from src.domains.mgmt.public import set_credential_health_any
+        set_credential_health_any(
+            _target, _provider, "pat", "valid", "",
+            time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()))
+        from src.domains.mgmt.user.db import set_host_status_for_host_credential
+        set_host_status_for_host_credential(
+            _target, _provider, "",
+            only_from=("credential_expired", "credential_denied"))
+    except Exception as _che:  # noqa: BLE001 - 清除投影失败不阻断补绑
+        log.warning(f"bind_repo_host_user: clear credential health failed: {_che}")
+    state = reconcile_credential_host_status(repo_key) or {}
+    log_audit("repos_host_user_bind", user_id=user["id"], operator_id=user["id"],
+              detail={"repo_key": repo_key, "host_user_id": _target,
+                      "verified_credential": True})
+    return {
+        "message": "托管人已补绑",
+        "repo_key": repo_key,
+        "host_user_id": _target,
+        "is_hosted": bool(state.get("complete")),
+        "missing": state.get("missing", []),
+        # F3：help/api/02-repos.md 出参声明 host_status，补绑后回读托管状态，消除文档-实现漂移
+        "host_status": get_host_status(repo_key) or "",
     }
 
 
@@ -5123,6 +5546,15 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     return {"message": "智能推荐规则已保存"}
 
 
+def _require_repo_access(user: dict, repo_key: str) -> None:
+    """仓库级读/写端点统一鉴权（A9 水平越权防护）。
+
+    任意已登录用户不得读改他人托管仓的开关；与 default-scene 等同类端点同口径。
+    """
+    from src.api.deps import check_repo_access
+    check_repo_access(user, repo_key)
+
+
 class IssueClosedAutocloseBody(BaseModel):
     """Issue #6020：源 Issue 关闭自动收口开关。
 
@@ -5140,17 +5572,12 @@ def get_issue_closed_autoclose(owner: str, repo: str,
                                provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                scene_id: str = Query("", description="场景级开关的场景 ID（可空=只看仓库级）"),
                                user: dict = Depends(require_no_session_token)):
-    from src.domains.runtime.issue_closed_autoclose import (
-        get_repo_switch, get_scene_switch, is_enabled)
+    from src.domains.runtime import meta_switch
+    from src.domains.runtime.issue_closed_autoclose import _SWITCH_PREFIX as _prefix
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
-    _scene = (scene_id or "").strip()
-    return {
-        "repo_key": repo_key,
-        "repo_enabled": get_repo_switch(repo_key),
-        "scene_id": _scene,
-        "scene_enabled": get_scene_switch(_scene) if _scene else None,
-        "effective_enabled": is_enabled(repo_key, _scene),
-    }
+    _require_repo_access(user, repo_key)
+    # 自动收口默认关闭：生效值与 issue_closed_autoclose.is_enabled 同口径。
+    return meta_switch.snapshot(_prefix, repo_key, scene_id, default=False)
 
 
 @router.put("/{owner}/{repo}/issue-closed-autoclose",
@@ -5160,44 +5587,68 @@ def get_issue_closed_autoclose(owner: str, repo: str,
 def set_issue_closed_autoclose(owner: str, repo: str, body: IssueClosedAutocloseBody,
                                provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                user: dict = Depends(require_no_session_token)):
-    from src.domains.runtime.issue_closed_autoclose import (
-        get_repo_switch, get_scene_switch, set_repo_switch, set_scene_switch)
+    from src.domains.runtime import meta_switch
+    from src.domains.runtime.issue_closed_autoclose import _SWITCH_PREFIX as _prefix
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
-    _scene = (body.scene_id or "").strip()
-    # 写后自检（#487 口径）：set_meta_value 内部吞异常只告警，不主动回读会「假成功」。
-    if _scene:
-        try:
-            set_scene_switch(_scene, body.enabled)
-            saved = get_scene_switch(_scene)
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": f"场景级自动收口开关保存失败：{e}"})
-        if saved != body.enabled:
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "场景级自动收口开关保存失败（落库值未改变），请稍后重试"})
-        log_audit(
-            "repos_issue_closed_autoclose_set",
-            user_id=user.get("id", 0),
-            operator_id=user.get("id", 0),
-            detail={"repo_key": repo_key, "scene_id": _scene, "enabled": saved},
-        )
-        return {"ok": True, "scope": "scene", "scene_id": _scene, "enabled": saved}
+    _require_repo_access(user, repo_key)
     try:
-        set_repo_switch(repo_key, body.enabled)
-        saved = get_repo_switch(repo_key)
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "message": f"仓库级自动收口开关保存失败：{e}"})
-    if saved != body.enabled:
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "message": "仓库级自动收口开关保存失败（落库值未改变），请稍后重试"})
+        out = meta_switch.save(_prefix, repo_key, body.scene_id, body.enabled, "自动收口")
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
     log_audit(
         "repos_issue_closed_autoclose_set",
         user_id=user.get("id", 0),
         operator_id=user.get("id", 0),
-        detail={"repo_key": repo_key, "scene_id": "", "enabled": saved},
+        detail={"repo_key": repo_key, "scene_id": out.get("scene_id", ""),
+                "enabled": out["enabled"]},
     )
-    return {"ok": True, "scope": "repo", "repo_key": repo_key, "enabled": saved}
+    return out
+
+
+class SreMergeExemptBody(BaseModel):
+    """合入后 sre 关闭态豁免开关：``scene_id`` 非空写场景级，为空写仓库级。默认开启。"""
+    enabled: bool = True
+    scene_id: str = ""
+
+
+@router.get("/{owner}/{repo}/sre-merge-exempt",
+            operation_id="repos_sre_merge_exempt_get",
+            summary="Get sre merge-exempt switch",
+            description="Reads the repo/scene level switch for allowing sre to start from a merge event even when the linked Issue is already closed (default on).")
+def get_sre_merge_exempt(owner: str, repo: str,
+                         provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                         scene_id: str = Query("", description="场景级开关的场景 ID（可空=只看仓库级）"),
+                         user: dict = Depends(require_no_session_token)):
+    from src.domains.runtime import meta_switch
+    from src.domains.runtime.sre_merge_exempt import SWITCH_PREFIX as _prefix
+    repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _require_repo_access(user, repo_key)
+    return meta_switch.snapshot(_prefix, repo_key, scene_id, default=True)
+
+
+@router.put("/{owner}/{repo}/sre-merge-exempt",
+            operation_id="repos_sre_merge_exempt_set",
+            summary="Set sre merge-exempt switch",
+            description="Sets the repo-level (scene_id empty) or scene-level (scene_id given) switch; default on keeps the exemption active, off restores the closed-issue gate for that repo or scene.")
+def set_sre_merge_exempt(owner: str, repo: str, body: SreMergeExemptBody,
+                         provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                         user: dict = Depends(require_no_session_token)):
+    from src.domains.runtime import meta_switch
+    from src.domains.runtime.sre_merge_exempt import SWITCH_PREFIX as _prefix
+    repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _require_repo_access(user, repo_key)
+    try:
+        out = meta_switch.save(_prefix, repo_key, body.scene_id, body.enabled, "sre 豁免")
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
+    log_audit(
+        "repos_sre_merge_exempt_set",
+        user_id=user.get("id", 0),
+        operator_id=user.get("id", 0),
+        detail={"repo_key": repo_key, "scene_id": out.get("scene_id", ""),
+                "enabled": out["enabled"]},
+    )
+    return out
 
 
 class SetDefaultSceneBody(BaseModel):
@@ -5276,7 +5727,6 @@ def set_default_scene(owner: str, repo: str, body: SetDefaultSceneBody,
 # 导致 gitee/gitlab 仓的 agent 会话一律 403「Git provider 未接入」，换不到 git 凭据）。
 _GITCODE_API_BASE = "https://gitcode.com/api/v5"
 _GITHUB_API_BASE = "https://api.github.com"
-_CREDENTIAL_TTL = 600
 
 
 def _transport_providers() -> frozenset:
@@ -5397,13 +5847,16 @@ def _issue_implementation_repo_key(user: dict) -> str:
 
 
 def _session_scene_linked_repo_keys(user: dict) -> frozenset:
-    """会话任务绑定场景的关联仓库 repo_key 集合（Issue #4393）。
+    """会话任务绑定场景的关联仓库 + 目标实现仓 repo_key 集合（Issue #4393/#6471）。
 
     链路：session_key → agent_tasks(issue_id, repo_key) → issue 绑定场景 →
-    devops_pipeline_scene.linked_repos（独立列优先，advanced_options 回退）。
+    devops_pipeline_scene.linked_repos（独立列优先，advanced_options 回退）+ 场景
+    声明的目标实现仓（``target_repo`` / role=target 的 linked_repos，Issue #6101）。
 
-    容错口径：任何一步缺失/异常都返回空集合——换券仍按原「仅本仓」作用域拒绝，
-    **绝不因解析失败而放宽**。takeover 会话 key 带 `takeover:` 前缀，先剥离再查任务。
+    容错口径：解析失败的放宽面仅限任务行的 Issue 归属仓——无会话/无任务行返回空集合
+    （换券按原「仅本仓」作用域拒绝）；有任务行即纳入其 ``repo_key``，``scene_id`` 缺失
+    或场景仓库读取异常时仍保留该归属仓，绝不因场景解析失败而丢弃它。takeover 会话 key
+    带 `takeover:` 前缀，先剥离再查任务。
     """
     try:
         session_key = str(user.get("session_key") or "").strip()
@@ -5419,32 +5872,43 @@ def _session_scene_linked_repo_keys(user: dict) -> frozenset:
         repo_key = str(user.get("repo_key") or row[1] or "")
         if not repo_key:
             return frozenset()
+        from src.kernel.repo_key import to_repo_key
+        keys = set()
+        # Issue #6471：任务行的 repo_key 是 Issue 实际归属仓（跨仓实现时会话仓 ≠ 归属仓）。
+        # 归属仓必须可换券，否则 agent 只能在会话仓开工、目标仓仅 patch 降级。
+        _task_repo = str(row[1] or "").strip()
+        if _task_repo:
+            keys.add(to_repo_key(_task_repo))
         from src.api.session_store import resolve_scene_id
         scene_id = resolve_scene_id(repo_key, issue_id)
         if not scene_id:
-            return frozenset()
+            return frozenset(keys)
         from src.domains.mgmt import public as _mgmt_public
         scene_row = _mgmt_public.scene_linked_repos_any(scene_id, repo_key)
-        if not scene_row:
-            return frozenset()
-        import json as _json
-        raw = scene_row[0]
-        if not raw and len(scene_row) > 1 and scene_row[1]:
+        if scene_row:
+            import json as _json
+            raw = scene_row[0]
+            if not raw and len(scene_row) > 1 and scene_row[1]:
+                try:
+                    raw = (_json.loads(scene_row[1]) or {}).get("linked_repos") or "[]"
+                except Exception:
+                    raw = "[]"
             try:
-                raw = (_json.loads(scene_row[1]) or {}).get("linked_repos") or "[]"
+                items = _json.loads(raw) if isinstance(raw, str) else (raw or [])
             except Exception:
-                raw = "[]"
-        try:
-            items = _json.loads(raw) if isinstance(raw, str) else (raw or [])
-        except Exception:
-            return frozenset()
-        from src.kernel.repo_key import to_repo_key
-        keys = set()
-        for item in items or []:
-            rk = (item.get("repo_key") if isinstance(item, dict) else item) or ""
-            rk = str(rk).strip()
-            if rk:
-                keys.add(to_repo_key(rk))
+                items = []
+            for item in items or []:
+                rk = (item.get("repo_key") if isinstance(item, dict) else item) or ""
+                rk = str(rk).strip()
+                if rk:
+                    keys.add(to_repo_key(rk))
+        # Issue #6471：场景声明的目标实现仓也在换券授权面内。此前只认 linked_repos，
+        # 跨仓任务（target_repo ≠ 会话仓）换券恒 403「仓库作用域不匹配」，目标仓只能
+        # 只读、无法 clone/push。目标仓与 linked 一样受限：仅按本仓凭据写，不越权。
+        _target = _rt_public.resolve_target_repo_any(repo_key, issue_id, scene_id) or {}
+        _trk = str(_target.get("repo_key") or "").strip()
+        if _trk:
+            keys.add(to_repo_key(_trk))
         return frozenset(keys)
     except Exception as e:
         log.debug(f"scene linked repos resolve skipped: {e}")
@@ -5818,7 +6282,9 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     _tok_from = ""
     if user.get("agent_type") == "chat":
         tok, stage, exc = _user(chat_first=True)
-        _tok_from = "user"
+        # Issue #6174 复审：透传选择器给出的细档位（session_user），不得压成粗档 ``user``
+        # ——下游能力位读取按档位选用户 id（会话用户 vs 归属者），压平会误读他人能力位。
+        _tok_from = stage or "user"
         if not tok:
             alt, alt_stage, alt_exc = _bot()
             tok = alt
@@ -5835,7 +6301,8 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
         if not tok:
             alt, alt_stage, alt_exc = _user()
             tok = alt
-            _tok_from = "user" if alt else _tok_from
+            # Issue #6174 复审：owner_user / session_user 细档位必须透传（见 chat 分支）。
+            _tok_from = (alt_stage or "user") if alt else _tok_from
             if not tok and not stage:
                 stage, exc = alt_stage, alt_exc
     if not tok and stage and exc is None:
@@ -5887,24 +6354,135 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     })
 
 
+# ---- Issue #6174：workflow 写能力的换券面回执与 fail-fast -------------------
+# 声明来源（枚举值，进回执不泄露任何凭据内容）：
+#   repo_switch  = 仓库级 rc 开关 requires_workflow_write=true
+#   task_header  = 任务级换券头 X-Grape-Requires-Workflow-Write=1
+_WORKFLOW_REQ_HEADER = "x-grape-requires-workflow-write"
+_WORKFLOW_TRUTHY = ("1", "true", "yes", "on")
+
+
+def _workflow_write_required(repo_key: str, request=None) -> str:
+    """本次换券是否声明「需要推送 workflow 文件」，返回声明来源（"" = 未声明）。"""
+    try:
+        from src.domains.mgmt.user.repo_manager import (
+            repo_requires_workflow_write as _rrw,
+        )
+        if _rrw(repo_key):
+            return "repo_switch"
+    except Exception as _e:  # noqa: BLE001 - 读失败按未声明（默认关）处理
+        log.debug(f"workflow requirement read failed {repo_key}: {_e}")
+    try:
+        raw = (request.headers.get(_WORKFLOW_REQ_HEADER) if request is not None else "") or ""
+        if str(raw).strip().lower() in _WORKFLOW_TRUTHY:
+            return "task_header"
+    except Exception:  # noqa: BLE001 - 无请求上下文/无该头 → 未声明
+        pass
+    return ""
+
+
+def _workflow_write_state(repo_key: str, provider: str, credential_source: str,
+                          user_id: str = "") -> dict:
+    """按本次换发的凭据档位读 workflow 写能力（三态）；读失败=未知，不阻断默认路径。
+
+    ``user_id`` 仅 session_user 档透传到能力读取侧（读会话用户自己的能力位），
+    避免归属者与会话用户不同档时 false-pass（#6174 复审）。
+    """
+    try:
+        from src.domains.mgmt.user.repo_manager import (
+            workflows_capability_for_credential as _wf_cap,
+        )
+        state = _wf_cap(repo_key, provider, credential_source, user_id=user_id) or {}
+    except Exception as _e:  # noqa: BLE001 - 能力读取失败→未知
+        log.debug(f"workflow capability read failed {repo_key}: {_e}")
+        state = {}
+    return {
+        "capability": state.get("capability"),
+        "source": state.get("source") or (credential_source or "unknown"),
+        "capability_key": state.get("capability_key") or WORKFLOW_CAPABILITY_KEY,
+    }
+
+
+def _workflow_gate_on(provider: str) -> bool:
+    """该平台的 workflow 文件写是否受凭据能力门禁（读平台卡，无平台名分支）。"""
+    try:
+        from src.domains.runtime.public import platform_gates_workflow_write
+        return bool(platform_gates_workflow_write(provider))
+    except Exception as _e:  # noqa: BLE001 - 读卡故障=不门禁（不误报阻断）
+        log.debug(f"workflow gate read failed {provider}: {_e}")
+        return False
+
+
+def _workflow_gate_exchange(repo_key: str, provider: str, credential_source: str,
+                            request=None, user_id: str = "") -> "tuple[str, dict, dict]":
+    """门禁平台才读「需求 + 能力」并生成回执字段。
+
+    未门禁平台（卡 workflows_write=True，如 gitcode/gitee）零额外读取、零新增回执字段
+    ——与既有换券响应完全一致（零回归）；门禁平台返回
+    ``(requirement, state, exchange_fields)``。
+    """
+    if not _workflow_gate_on(provider):
+        return "", {"capability": None, "source": "not_gated",
+                    "capability_key": WORKFLOW_CAPABILITY_KEY}, {}
+    requirement = _workflow_write_required(repo_key, request)
+    state = _workflow_write_state(repo_key, provider, credential_source, user_id=user_id)
+    return requirement, state, _workflow_exchange_fields(state, requirement)
+
+
+def _workflow_exchange_fields(state: dict, requirement: str) -> dict:
+    """换券回执里的 workflow 能力四件（CLI 判定档位；旧 CLI 忽略即零回归）。"""
+    return {
+        "workflow_write": state.get("capability"),
+        "workflow_write_source": state.get("source") or "unknown",
+        "workflow_write_required": bool(requirement),
+        "workflow_capability_key": state.get("capability_key") or WORKFLOW_CAPABILITY_KEY,
+    }
+
+
 @router.get("/{owner}/{repo}/git-credential", operation_id="repos_git_credential",
-            summary="One-shot git platform credential (CLI internal, TTL)",
-            description="One-shot short-lived platform credential for local git via CLI (in-process, never persisted). "
-                        "tko_ takeover returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT); "
-                        "tk_ worker keeps the existing platform credential path. "
-                        "Repo-session-only for platform tokens (tk_ worker / tko_ takeover); "
-                        "user API keys are accepted only for criteria repos registered in "
-                        "GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise.")
+            summary="Git platform credential for CLI local git (TTL advisory by default; fresh proxy grant per call with one_shot)",
+            description="Returns the credential the CLI injects into local git. Two modes, both described truthfully: "
+                        "(1) default/direct — the upstream platform token itself; `expires_in` is an advisory client refresh hint "
+                        "(600s), the upstream git host does NOT reject the value after expiry, so callers must re-issue before "
+                        "the window instead of treating it as a server-enforced TTL, and the value is stable within a session; "
+                        "(2) one_shot=true — a fresh random `gcred_` grant is issued on every call, valid only at "
+                        "/api/git-proxy with a server-enforced TTL and repo binding; requires GRAPE_GIT_PROXY_BASE and the "
+                        "caller must push/fetch against the returned clone_url (the upstream platform token is never exposed). "
+                        "`one_shot` means 'fresh grant per call', NOT 'consumed on first use': a single grant stays valid for "
+                        "the same repo for multiple git HTTP requests until its TTL expires (a push alone is info/refs + "
+                        "receive-pack), and the grant is revoked immediately when its session/task reaches a terminal state. "
+                        "tko_ takeover always returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT). "
+                        "Repo-session-only for platform tokens (tk_ worker / tko_ takeover); user API keys are accepted only for "
+                        "criteria repos registered in GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise. "
+                        "Issue #6331: resolution is cached per repo+identity (server-side session cache, TTL configurable); "
+                        "refresh=true bypasses the cache and forces a fresh resolution. one_shot grants are never cached: "
+                        "every one_shot call issues a fresh grant from the cached direct resolution.")
 def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key),
-                            p: str = Depends(_repo_provider)):
-    """返回 CLI 本地执行 git 所需的平台凭据（一次性/短期，进程内使用不落盘）。
+                            p: str = Depends(_repo_provider), refresh: bool = False,
+                            one_shot: bool = Query(False, description="每次调用签发一枚新的 gcred_ 代理券；单枚券在 TTL 内可复用于同一仓库的多次 git HTTP 请求（不是首次使用即作废），过期/任务终态后由代理拒绝。需 GRAPE_GIT_PROXY_BASE 且调用方使用返回的 clone_url"),
+                            request: Request = None):
+    """返回 CLI 本地执行 git 所需的平台凭据。
 
     gitcode：Basic 用 username=`x-access-token`、password=配置的 gitcode token。
     Issue #466：owner 段可带 provider 前缀（跨平台关联仓换券）；clone_url 用裸 owner/repo。
     Issue #1063：未预期异常记录 stage 后交给全局 handler（500 + request_id）。
+    Issue #4430：默认路径返回上游平台 token，`expires_in` 只是刷新提示（契约文案如实
+    标注）；`one_shot=true` 返回本服务签发的 `gcred_` 券，由 /api/git-proxy 在鉴权层
+    校验 TTL 与仓库绑定——这是本仓能真正落实「新券 + 超时拒绝」的唯一位置。
+    Issue #6331（reland #3504）：解析全链按「仓库 + 身份」会话级缓存（TTL 可配，
+    refresh=true 强制重取，同键并发 single-flight + 有界等待）；失效记忆（#3589）
+    与接管只读闸仍逐请求实时判定，不被缓存稀释。one_shot 的代理券每次调用重新签发，
+    不进入直取缓存。
 
     安全取舍：未预期异常同样只记录异常类名（不打 traceback），避免异常原文中的
     token/凭据 URL 落日志；现场由 request_id 关联全局 handler 的 500 记录。
+
+    Issue #6174：门禁平台（平台卡 workflows_write=False，如 GitHub）的响应额外回执
+    ``workflow_write`` / ``workflow_write_source`` / ``workflow_write_required`` /
+    ``workflow_capability_key``；若本次换券声明了 ``requires_workflow_write``
+    （仓库级开关或请求头 X-Grape-Requires-Workflow-Write），而推送凭据的能力**不是**
+    确定具备（False/未知），则直接 424 ``WORKFLOW_SCOPE_REQUIRED`` 且不下发凭据，
+    避免 CLI 推送后才拿到远端裸拒绝。未门禁平台与未声明任务的响应保持不变。
     """
     # P0-1：tko_ 不再换上游 bot PAT；直接返回代理地址 + tko_ 本身。
     # 代理在服务端换 bot PAT 并转发；未配置代理地址则 fail-closed，绝不回落旧 PAT。
@@ -5931,6 +6509,20 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
                 "message": "接管 token 只能走 Git 代理；未配置 GRAPE_GIT_PROXY_BASE，"
                            "已拒绝下发 bot PAT"})
         from src.domains.runtime import public as _rt_proxy
+        # Issue #6174：代理档在服务端换 bot PAT 转发，推送凭据始终是那一枚 bot 令牌，
+        # 因此能力位按 bot 档读取；声明必需且能力非 True → 424（不下发代理地址）。
+        _wf_req_tko, _wf_state_tko, _wf_extra_tko = _workflow_gate_exchange(
+            _rk_t, p, "bot", request)
+        if _wf_req_tko and _wf_state_tko.get("capability") is not True:
+            log.warning("git_credential_workflow_scope_required", extra={
+                "event": "git_credential_workflow_scope_required", "provider": p,
+                "repo_key": _rk_t, "auth_mode": "git_proxy",
+                "requirement": _wf_req_tko,
+                "capability_source": _wf_state_tko.get("source") or "unknown"})
+            raise HTTPException(status_code=424, detail=_workflow_scope_required_detail(
+                _provider_display(p),
+                capability_source=_wf_state_tko.get("source") or "git_proxy",
+                requirement=_wf_req_tko))
         return {
             "provider": p,
             "username": "tko",
@@ -5941,105 +6533,237 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             "has_bot_token": False,
             "bot_token_status": "not_used",
             "auth_mode": "git_proxy",
+            # tko_ 是带 TTL 的会话 token，代理逐次校验有效性；单券可在 TTL 内复用于多个
+            # git HTTP 请求，故 one_shot=False、ttl_enforced=True（如实标注）。
+            "one_shot": False,
+            "ttl_enforced": True,
+            # Issue #6174：workflow 写能力三态（仅门禁平台回执，未门禁平台为空）
+            **_wf_extra_tko,
         }
 
+    # Issue #4430 review：one_shot 的前置判定必须在解析上游 token / bot 探测之前。
+    # 无会话身份、受控判据仓（用户 API Key）、未配置代理的请求，本身就不可能签发
+    # 可被代理强制 TTL 的券；先解析上游 PAT 只会让失效 bot 仓以 401 冒充，
+    # 而这里应直接给出 400/503。判定只读 user/env，与 `_repo_platform_token` 无关。
+    _session_key = str(user.get("session_key") or "").strip()
+    _proxy_base = ""
+    if one_shot is True:
+        if has_capability(user, CRITERIA_REPO_WRITE):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "ONE_SHOT_NOT_APPLICABLE",
+                "message": "受控判据仓通道（用户 API Key）不支持一次性代理券；请使用会话 token"})
+        if not _session_key:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "ONE_SHOT_REQUIRES_SESSION",
+                "message": "一次性代理券需要会话 token（tk_），当前身份无 session_key"})
+        _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
+        if not _proxy_base:
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "GIT_PROXY_NOT_CONFIGURED",
+                "message": "一次性券只能由 Git 代理校验 TTL；未配置 GRAPE_GIT_PROXY_BASE，"
+                           "已拒绝签发无法在鉴权层失效的券"})
+
+    from src.domains.mgmt import git_credential_cache
     from src.domains.mgmt import repo_bot_status as _rbs
     # Issue #3589：失效记忆命中时直接拒绝——不返回死凭据，也避免 TokenResolver 误报 502
     from src.domains.mgmt.user.db import repo_has_bot_credential
     from src.kernel.repo_key import to_repo_key as _rk_ctor
     _rk_c = _rk_ctor(f"{p}:{_strip_provider_prefix(owner)}/{repo}")
     _has_bot = bool(repo_has_bot_credential(_rk_c))
+    _cache_key = git_credential_cache.cache_key(p, _rk_c, user)
     # Issue #5980：受控判据仓通道下发的是用户 PAT，与仓库 bot 健康状态无关——
     # 不能因为该仓 bot 失效就阻断用户写判据（bot 闸只对 bot 档有意义）。
     _criteria_user = has_capability(user, CRITERIA_REPO_WRITE)
     if user.get("agent_type") != "chat" and _has_bot and _rbs.is_invalid(_rk_c) and not _criteria_user:
         log.warning("git_credential_bot_token_invalid", extra={
             "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
+        # 缓存里若有「解析当时还活着」的好凭据，失效记忆存续期内不得继续外发
+        # （#3589 语义不因 #6331 缓存稀释）——作废后必须重新解析才能再次下发。
+        git_credential_cache.invalidate(_cache_key, provider=p, repo_key=_rk_c,
+                                        auth_type=user.get("auth_type", ""),
+                                        agent_type=user.get("agent_type", ""),
+                                        reason="bot_token_invalid")
         raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
             "仓库 Bot Token 已失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
             provider=p, has_bot_token=_has_bot))
-    token, _tok_source = _repo_platform_token(owner, repo, user, p, with_source=True)
-    # Issue #3589：只有实际使用仓库 bot token 时才套用失效记忆/主动探测；
-    # chat agent 使用用户 token 时仅回填仓库 bot 状态（不影响本次换券）。
-    if _tok_source == "bot":
-        _bt_status = _rbs.probe_bot_token(p, token, _rk_c)
-        if _bt_status == _rbs.STATUS_INVALID:
-            log.warning("git_credential_bot_token_invalid", extra={
-                "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
-            raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
-                "仓库 Bot Token 在线验证失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
-                provider=p, has_bot_token=_has_bot))
-    else:
-        _bt_status = _rbs.public_status(_rk_c, _has_bot)
-    _o = _strip_provider_prefix(owner)
-    # 用户名按平台卡 clone_auth 派生、地址同源——过去 username 恒 "x-access-token"，
-    # 与 gitee 卡的 clone_auth=basic_password（真实账号 + 令牌当密码）不符，clone 必被拒。
-    from src.kernel.repo_key import to_repo_key as _to_repo_key
-    from src.domains.runtime import public as _runtime_public
+    # Issue #6174：workflow 写能力回执 + 声明必需时 fail-fast（不外发凭据）。
+    # 默认（未声明）只回执不改行为——未声明任务与既有实现完全一致（零回归）。
+    # 能力位按本次直取解析的凭据档位读取；先于缓存签发完成判定，避免 424 路径落缓存。
+    _wf_req, _wf_state, _wf_extra = "", {}, {}
+    if _workflow_gate_on(p):
+        _wf_cred_source = _repo_platform_token(
+            owner, repo, user, p, with_source=True)[1]
+        _wf_req, _wf_state, _wf_extra = _workflow_gate_exchange(
+            _rk_c, p, _wf_cred_source, request,
+            user_id=str((user or {}).get("id") or ""))
+    if _wf_req and _wf_state.get("capability") is not True:
+        # 424 = 可自助修复的凭据能力缺失；换券点即阻断，避免 CLI 推送后拿到裸拒绝。
+        log.warning("git_credential_workflow_scope_required", extra={
+            "event": "git_credential_workflow_scope_required", "provider": p,
+            "repo_key": _rk_c, "requirement": _wf_req,
+            "capability_source": _wf_state.get("source") or "unknown"})
+        raise HTTPException(status_code=424, detail=_workflow_scope_required_detail(
+            _provider_display(p),
+            capability_source=_wf_state.get("source") or "unknown",
+            requirement=_wf_req))
 
-    CloneEndpointError = _runtime_public.CloneEndpointError
-    clone_params = _runtime_public.clone_params
+    def _resolve() -> dict:
+        """凭据解析全链（token 解析 + bot 探活 + clone 参数派生）——#6331 缓存单元。
 
-    _repo_key_obj = _to_repo_key(f"{p}:{_o}/{repo}")
-    # Issue #6100：basic_password 平台的用户名只能由本次令牌派生；失败显式拒绝换券，
-    # 不再回退卡 bot_username / owner（猜出来的用户名必然被上游拒）。
-    # Issue #5407：改名后登记/凭据在规范名下——clone 地址同步取新名，返回给 CLI 的
-    # 新旧 URL 行为一致（旧名 push 不再落到已失效的旧地址）。
-    try:
-        from src.kernel.repo_rename import canonical_repo_key as _canon_clone_key
+        作为一个整体缓存：同会话同身份复用，探活/派生在命中路径内不重复执行。
+        """
+        token, _tok_source = _repo_platform_token(owner, repo, user, p, with_source=True)
+        # Issue #3589：只有实际使用仓库 bot token 时才套用失效记忆/主动探测；
+        # chat agent 使用用户 token 时仅回填仓库 bot 状态（不影响本次换券）。
+        if _tok_source == "bot":
+            _bt_status = _rbs.probe_bot_token(p, token, _rk_c)
+            if _bt_status == _rbs.STATUS_INVALID:
+                log.warning("git_credential_bot_token_invalid", extra={
+                    "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
+                raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
+                    "仓库 Bot Token 在线验证失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
+                    provider=p, has_bot_token=_has_bot))
+        else:
+            _bt_status = _rbs.public_status(_rk_c, _has_bot)
+        _o = _strip_provider_prefix(owner)
+        # 用户名按平台卡 clone_auth 派生、地址同源——过去 username 恒 "x-access-token"，
+        # 与 gitee 卡的 clone_auth=basic_password（真实账号 + 令牌当密码）不符，clone 必被拒。
+        from src.kernel.repo_key import to_repo_key as _to_repo_key
+        from src.domains.runtime import public as _runtime_public
 
-        _repo_key_obj = _canon_clone_key(_repo_key_obj) or _repo_key_obj
-    except Exception as _cc_err:  # noqa: BLE001 - 映射不可用即沿用原键（零回归）
-        log.debug(f"git_credential rename clone key skipped: {_cc_err}")
-    try:
-        _cp = clone_params(_repo_key_obj, token)
-    except CloneEndpointError as e:
-        _code = getattr(e, "code", "") or "clone_endpoint_unavailable"
-        raise HTTPException(status_code=400 if _code == "clone_username_unresolved" else 503,
-                            detail={
-            "code": _code,
-            "error_code": _code,
-            "repo_key": _repo_key_obj,
-            "provider": p,
-            "username_source": "token_derived",
-            "message": f"{_provider_display(p)} clone 用户名无法派生（repo_key={_repo_key_obj}）: {e}",
-        })
-    _uname = _cp["username"]
-    _usrc = _cp.get("username_source") or ""
-    if _tok_source == "criteria_user":
-        # Issue #5980：受控判据仓下发的是用户 PAT，用户名按该 PAT 的登录名派生，
-        # 不用 gitcode 常量 x-access-token（否则审计无法对账到人）。
+        CloneEndpointError = _runtime_public.CloneEndpointError
+        clone_params = _runtime_public.clone_params
+
+        _repo_key_obj = _to_repo_key(f"{p}:{_o}/{repo}")
+        # Issue #6100：basic_password 平台的用户名只能由本次令牌派生；失败显式拒绝换券，
+        # 不再回退卡 bot_username / owner（猜出来的用户名必然被上游拒）。
+        # Issue #5407：改名后登记/凭据在规范名下——clone 地址同步取新名，返回给 CLI 的
+        # 新旧 URL 行为一致（旧名 push 不再落到已失效的旧地址）。
         try:
-            _u2, _s2 = _runtime_public.username_for_token(p, token, _repo_key_obj)
-            if _u2:
-                _uname, _usrc = _u2, (_s2 or "token_login")
-        except Exception as _uerr:  # noqa: BLE001 - 派生失败回落常量用户名，但必须留痕
-            # Issue #5980：受控判据仓的目标是「审计可对账到人」。派生失败静默回落
-            # gitcode 常量用户名会让审计署名失真且无从发现，故按 WARNING 留痕并把
-            # 来源标为 fallback_constant（不打印 token）。
-            _usrc = "fallback_constant"
-            log.warning(
-                f"criteria repo username derivation failed repo_key={_repo_key_obj} "
-                f"provider={p} stage=token_login error={_uerr}")
-    return {
-        "provider": p,
-        "username": _uname,
-        "username_source": _usrc,
-        "password": token,
-        "clone_url": _cp["clone_url"],
-        "expires_in": _CREDENTIAL_TTL,
-        "has_bot_token": _has_bot,
-        # Issue #3589：bot 凭据健康状态（ok / invalid / unknown）——死 token 不再静默 200
-        "bot_token_status": _bt_status,
-        # Issue #5980：受控判据仓通道回执（用户 PAT，供 CLI 区分档位与审计）
-        "criteria_repo": _tok_source == "criteria_user",
-    }
+            from src.kernel.repo_rename import canonical_repo_key as _canon_clone_key
+
+            _repo_key_obj = _canon_clone_key(_repo_key_obj) or _repo_key_obj
+        except Exception as _cc_err:  # noqa: BLE001 - 映射不可用即沿用原键（零回归）
+            log.debug(f"git_credential rename clone key skipped: {_cc_err}")
+        try:
+            _cp = clone_params(_repo_key_obj, token)
+        except CloneEndpointError as e:
+            _code = getattr(e, "code", "") or "clone_endpoint_unavailable"
+            raise HTTPException(status_code=400 if _code == "clone_username_unresolved" else 503,
+                                detail={
+                "code": _code,
+                "error_code": _code,
+                "repo_key": _repo_key_obj,
+                "provider": p,
+                "username_source": "token_derived",
+                "message": f"{_provider_display(p)} clone 用户名无法派生（repo_key={_repo_key_obj}）: {e}",
+            })
+        _uname = _cp["username"]
+        _usrc = _cp.get("username_source") or ""
+        if _tok_source == "criteria_user":
+            # Issue #5980：受控判据仓下发的是用户 PAT，用户名按该 PAT 的登录名派生，
+            # 不用 gitcode 常量 x-access-token（否则审计无法对账到人）。
+            try:
+                _u2, _s2 = _runtime_public.username_for_token(p, token, _repo_key_obj)
+                if _u2:
+                    _uname, _usrc = _u2, (_s2 or "token_login")
+            except Exception as _uerr:  # noqa: BLE001 - 派生失败回落常量用户名，但必须留痕
+                # Issue #5980：受控判据仓的目标是「审计可对账到人」。派生失败静默回落
+                # gitcode 常量用户名会让审计署名失真且无从发现，故按 WARNING 留痕并把
+                # 来源标为 fallback_constant（不打印 token）。
+                _usrc = "fallback_constant"
+                log.warning(
+                    f"criteria repo username derivation failed repo_key={_repo_key_obj} "
+                    f"provider={p} stage=token_login error={_uerr}")
+        return {
+            "provider": p,
+            "username": _uname,
+            "username_source": _usrc,
+            "password": token,
+            "clone_url": _cp["clone_url"],
+            # Issue #4430：默认模式返回的是上游平台 token 本身。`expires_in` 是客户端
+            # 刷新提示，不是服务端/上游强制的 TTL；契约文案与字段都如实标注。
+            "expires_in": _CREDENTIAL_TTL,
+            "has_bot_token": _has_bot,
+            # Issue #3589：bot 凭据健康状态（ok / invalid / unknown）——死 token 不再静默 200
+            "bot_token_status": _bt_status,
+            # Issue #5980：受控判据仓通道回执（用户 PAT，供 CLI 区分档位与审计）
+            "criteria_repo": _tok_source == "criteria_user",
+            # Issue #6174：workflow 写能力三态 + 来源 + 本次是否声明必需（CLI 判定档位用；
+            # 仅门禁平台下发，未门禁平台回执与既有实现完全一致）
+            **_wf_extra,
+            "auth_mode": "direct_upstream",
+            "one_shot": False,
+            "ttl_enforced": False,
+        }
+
+    _resp = git_credential_cache.resolve_credential(
+        _cache_key, _resolve, refresh=refresh, provider=p, repo_key=_rk_c,
+        auth_type=user.get("auth_type", ""), agent_type=user.get("agent_type", ""))
+    if one_shot is not True:
+        return _resp
+
+    # Issue #4430：一次性代理券。可签发条件已在上游 token 解析之前判定完毕
+    # （受控判据仓 / 会话身份 / 代理地址），此处只签发 + 拼 clone_url。
+    # 语义如实：每次调用签发**新值**；单枚券在 TTL 内可复用于同一仓库的多个
+    # git HTTP 请求（push 是 info/refs + receive-pack 多次请求，消费一次即废
+    # 会打断正常 push）——不是「用一次即作废」。
+    from src.domains.mgmt.git_credential_grant import issue_git_credential as _issue_gc
+    from src.domains.runtime import public as _rt_clone
+
+    try:
+        _grant = _issue_gc(
+            session_key=_session_key, repo_key=_rk_c,
+            agent_type=str(user.get("agent_type") or "worker"),
+            user_id=user.get("id") or 0, ttl=_CREDENTIAL_TTL)
+        _grant_url = _rt_clone.proxy_clone_url(_rk_c, _proxy_base)
+    except Exception as e:  # noqa: BLE001 - 签发失败必须显式 503，不退化成长期 PAT
+        log.warning(f"git_credential one_shot issue failed repo={_rk_c}: {type(e).__name__}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "GIT_CREDENTIAL_ISSUE_FAILED",
+            "message": f"一次性券签发失败（{type(e).__name__}）；已拒绝退回长期凭据"})
+    # 缓存返回的是直取响应对象，复制后再改，避免污染后续直取调用。
+    _resp = dict(_resp)
+    _resp.update({
+        "password": _grant,
+        "clone_url": _grant_url,
+        "auth_mode": "git_proxy",
+        "one_shot": True,
+        "ttl_enforced": True,
+    })
+    return _resp
 
 
-@router.get("/{owner}/{repo}/workspace", operation_id="repos_workspace", summary="Repository workspace path (local git via CLI)", description="Returns the grape-managed local workspace path for the repository (CLI local git on the server). Session-only.")
-def get_repo_workspace(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key),
+@router.get("/{owner}/{repo}/workspace", operation_id="repos_workspace", summary="Repository workspace path (local git via CLI)", description="Returns the grape-managed local workspace path for the repository (CLI local git on the server). Session-only. Issue #6158: optional task_id returns the task-isolated workspace + commit binding readback (workspace_id/task_sha/head_ref/base_ref).")
+def get_repo_workspace(owner: str, repo: str,
+                       task_id: str = Query("", description="Issue #6158: 任务维度过滤，回传该认领的隔离工作区与提交绑定"),
+                       user: dict = Depends(get_current_user_or_api_key),
                        p: str = Depends(_repo_provider)):
     _o = _strip_provider_prefix(owner)
     ws = os.path.join(WORKSPACE_DIR, _o, repo)
     _gh = _clone_host(p)
-    return {"workspace": ws, "clone_url": f"https://{_gh}/{_o}/{repo}.git"}
+    resp = {"workspace": ws, "clone_url": f"https://{_gh}/{_o}/{repo}.git"}
+    if task_id:
+        from src.domains.runtime import public as _rt_public
+        from src.kernel.repo_key import to_repo_key
+        from src.domains.runtime.routes.repo_access import require_repo_access
+
+        _rk = to_repo_key(f"{_o}/{repo}", p)
+        # 先鉴权再取任务数据：避免 403/404 差异泄露任务是否存在（QA 复审 repos.py:5487）。
+        require_repo_access(user, _rk)
+        task_view = _rt_public.task_workspace_brief(task_id, repo_key=_rk)
+        if not task_view:
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "message": "任务不存在或不属于该仓库（按 task 定位工作区失败）"})
+        resp.update({
+            "task_id": task_id,
+            "workspace_id": task_view.get("workspace_id") or "",
+            "task_workspace": task_view.get("workspace_id") or "",
+            "task_sha": task_view.get("task_sha") or "",
+            "head_ref": task_view.get("head_ref") or "",
+            "base_ref": task_view.get("base_ref") or "",
+            "runtime_binding": task_view.get("runtime_binding") or "unverified",
+            "runtime_binding_reason": task_view.get("runtime_binding_reason") or "",
+            "runtime_binding_recovery": task_view.get("runtime_binding_recovery") or "",
+        })
+    return resp

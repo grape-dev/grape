@@ -6,7 +6,8 @@
 
 本用例覆盖 Spec 的验收点：
 1. 判据单点（`liveness.classify_progress`）：有进展 / reasoning 空转（有界豁免）/
-   引擎流中断三态可区分，且豁免带上限（超上限仍判死）；
+   引擎流中断三态可区分；Issue #6726 起 reasoning 仍在流式即不重派/不判死（超豁免
+   上限转 `reasoning_held` 诊断，收口交给任务总时长预算）；
 2. 指标可观测：`task_activity.progress_timestamps` 四类时间戳 → `task_errors` 的
    `progress_verdict` / `stall_kind` / `last_*_sec`（追加式，不改既有键名）；
 3. 双向回归：持续 reasoning 不误判重派；真实静默仍按阈值检出；
@@ -277,14 +278,18 @@ class TestSweepJudge:
         scheduler._sweep_no_progress_tasks(now_epoch=time.time())
         assert _codes(_task_row(tid)[2]).count("NO_PROGRESS_REASONING_IDLE") == 1
 
-    def test_reasoning_beyond_exemption_is_requeued(self):
+    def test_reasoning_beyond_exemption_is_held_not_requeued(self):
+        """Issue #6726：reasoning 超豁免上限仍在流式 → 不重派/不耗尽/不判死，只留诊断。"""
         tid, seq = "t_i5222_reasoning_exhausted", SEQ_BASE + 3
         _seed_task(tid, seq, started_secs_ago=2400)
         _seed_messages(tid, [("text", 2400), ("reasoning", 20)])
-        assert scheduler._sweep_no_progress_tasks(now_epoch=time.time()) >= 1
+        assert scheduler._sweep_no_progress_tasks(now_epoch=time.time()) == 0
         row = _task_row(tid)
-        assert row[0] == "queued"
-        diag = _diag(row[2], "NO_PROGRESS_REQUEUE")
+        assert row[0] == "running" and row[1] is not None
+        codes = _codes(row[2])
+        assert "NO_PROGRESS_REQUEUE" not in codes
+        assert "NO_PROGRESS_FAILED" not in codes
+        diag = _diag(row[2], "NO_PROGRESS_REASONING_HELD")
         assert diag["stall_kind"] == lv.STALL_REASONING_EXHAUSTED
         assert diag["reasoning_exemption_max_sec"] == 1800
 

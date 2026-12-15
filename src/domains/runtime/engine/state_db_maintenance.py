@@ -1,21 +1,3 @@
-"""hermes ACP state.db 体积治理（Issue #3773）。
-
-超阈值时就地清理：完整性校验 → 备份 → 按保留窗口裁剪旧 session/message →
-VACUUM → 再次校验。清理后仍超阈值时归档重建空库，保留可回滚备份。
-
-默认参数（环境变量可覆盖）：
-    ACP_STATE_DB_MAX_MB=50
-    ACP_STATE_DB_LOW_WATER_MB=40
-    ACP_STATE_DB_RETENTION_DAYS=7
-    ACP_STATE_DB_MIN_SESSIONS=10
-    ACP_STATE_DB_CLEANUP_MIN_INTERVAL_S=3600
-    ACP_STATE_DB_FORCE_MIN_IDLE_DAYS=1
-    ACP_STATE_DB_BACKUP_DIR=~/.cache/hermes-acp-backups
-    ACP_STATE_DB_BACKUP_RETENTION_H=24
-
-共享 HERMES_HOME（单文件 state.db）与 per-issue 隔离（HERMES_HOME/*/state.db）
-两种模式共用同一实现；调用方通过 discover_state_dbs() 决定清理范围。
-"""
 from __future__ import annotations
 
 import json
@@ -186,7 +168,6 @@ class StateDbCheckResult:
 
 
 class _DbLock:
-    """state.db 清理互斥锁：POSIX flock，跨进程；不可用时退化为进程内锁。"""
 
     def __init__(self, db_path: str, timeout: float = 0.0):
         self.path = db_path + ".cleanup.lock"
@@ -249,11 +230,6 @@ class _DbLock:
 
 
 def db_size_bytes(db_path: str) -> int:
-    """state.db 实际占用：主文件 + WAL/SHM 边车文件。
-
-    只算主文件会低估 20%~30%（实测 756MB 主库 + 233MB WAL），导致阈值、
-    低水位、归档判定与上报指标同口径偏低。
-    """
     total = 0
     for suffix in ("", "-wal", "-shm"):
         try:
@@ -264,7 +240,6 @@ def db_size_bytes(db_path: str) -> int:
 
 
 def discover_state_dbs(root: str, include_children: bool = True) -> list[str]:
-    """收集 root 下待治理的 state.db（单文件 + 一层子目录隔离模式）。"""
     paths: list[str] = []
     if not root:
         return paths
@@ -363,7 +338,6 @@ def _has_table(conn: sqlite3.Connection, table: str) -> bool:
 
 
 def _session_activity(conn: sqlite3.Connection) -> Optional[list[tuple[str, float, float]]]:
-    """返回 (session_id, last_activity_ts, ended_ts)；ended_ts=0 表示会话未结束。"""
     if not _has_table(conn, "sessions"):
         return None
     cols = set(_table_columns(conn, "sessions"))
@@ -409,11 +383,6 @@ def _eligible_sessions(activity: list[tuple[str, float, float]], min_sessions: i
 
 
 def _forced_eligible(item: tuple[str, float, float], idle_cutoff_ts: float) -> bool:
-    """round2（forced）只清理已结束且空闲超过门槛的会话。
-
-    未置位 ``ended_at`` 的会话可能是活跃会话/即将 resume 的会话，绝不由强制轮删除；
-    这类情况交给“仍超阈值 → 归档重建”兜底，避免一次清掉数千个仍可复用的 context。
-    """
     _sid, last_ts, ended_ts = item
     return bool(ended_ts and ended_ts > 0 and last_ts < idle_cutoff_ts)
 
@@ -465,11 +434,6 @@ def _batches(items: list[str], size: int):
 
 
 def _checkpoint(conn: sqlite3.Connection, attempts: int = 3) -> bool:
-    """把 WAL 回写主库并截断，返回是否真正完成（busy=0）。
-
-    ``PRAGMA wal_checkpoint(TRUNCATE)`` 在还有其它读连接时返回 busy=1 且不回写，
-    因此重试数次；调用方据此决定是否接受测量结果。
-    """
     total = max(1, int(attempts))
     for attempt in range(total):
         try:
@@ -494,9 +458,6 @@ def _vacuum(conn: sqlite3.Connection) -> None:
     except Exception:
         pass
     conn.execute("VACUUM")
-    # WAL 模式下 VACUUM 把新镜像写进 WAL，主文件仍是旧尺寸。不在这里 checkpoint，
-    # 则 db_size_bytes()（主文件 + WAL）会「旧主库 + 新镜像」重复计数：after_bytes
-    # 虚高、freed_bytes 恒 0，且低水位停轮条件恒不成立 → forced 轮必然多删会话。
     _checkpoint(conn)
 
 
@@ -668,13 +629,6 @@ def prune_and_vacuum(db_path: str, retention_days: Optional[float] = None,
                      lock_timeout: float = 0.0,
                      protect_session_ids: Optional[list[str]] = None,
                      force_min_idle_days: Optional[float] = None) -> MaintenanceResult:
-    """就地清理单个 state.db：校验 → 备份 → 裁剪 → VACUUM → 校验。
-
-    裁剪分两轮：
-    - retention：删除活跃时间早于保留窗口的会话；
-    - forced：若仍高于低水位，仅删除「已结束且空闲超过 force_min_idle_days」的会话，
-      未结束会话绝不在此轮删除（避免误删仍可 resume 的 context），并单独打点 ``forced``。
-    """
     result = MaintenanceResult(db_path=db_path)
     if not os.path.isfile(db_path):
         result.reason = "not_found"
@@ -810,7 +764,6 @@ def prune_and_vacuum(db_path: str, retention_days: Optional[float] = None,
 
 def archive_and_recreate(db_path: str, backup_dir: Optional[str] = None,
                          lock_timeout: float = 0.0) -> MaintenanceResult:
-    """归档 state.db 到带时间戳备份并新建空库（清理后仍超阈值时兜底）。"""
     result = MaintenanceResult(db_path=db_path, archived=True)
     if not os.path.isfile(db_path):
         result.reason = "not_found"
@@ -864,13 +817,6 @@ def check_state_db_size(hermes_home: str, threshold_mb: Optional[float] = None,
                         now: Optional[float] = None,
                         protect_session_ids: Optional[list[str]] = None,
                         force_min_idle_days: Optional[float] = None) -> StateDbCheckResult:
-    """检测 state.db 体积并执行清理；返回是否跳过 resume 的结构化结果。
-
-    清理成功且回落到阈值内 → skip_resume=False（继续 resume）。
-    节流中/清理失败/清理后仍超阈值（已归档重建）→ skip_resume=True（session/new）。
-    ``protect_session_ids`` 用于把本次即将 resume 的会话并入保护集，避免被裁剪后
-    resume 失败回落 session/new 且不计 ACP_RESUME_SKIPPED。
-    """
     max_mb = _env_float(MAX_MB_ENV, DEFAULT_MAX_MB) if threshold_mb is None else float(threshold_mb)
     low_mb = _env_float(LOW_WATER_MB_ENV, DEFAULT_LOW_WATER_MB) if low_water_mb is None else float(low_water_mb)
     max_size = int(max_mb * 1024 * 1024)

@@ -118,7 +118,7 @@ def test_first_stream_end_requeues_with_same_guidance(monkeypatch):
     assert row[2] in (None, "")                   # started_at 复位（新代次）
     assert row[3] == 0 and row[4] == 0            # stream_ended/self_reported 复位
     assert row[6] == "oc-abc"                     # 会话指针保留（沿用原会话）
-    assert row[1] == hg._guidance(REPO, str(ISSUE_NUM), "qa", "coding")
+    assert row[1] == hg._guidance("coding")
     codes = [e.get("error_code") for e in _errors_of(row) if isinstance(e, dict)]
     assert "HANDOFF_MISSING" in codes and "HANDOFF_RESUME" in codes
     resume = next(e for e in _errors_of(row) if e.get("error_code") == "HANDOFF_RESUME")

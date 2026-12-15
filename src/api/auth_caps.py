@@ -65,6 +65,14 @@ REVIEW_ACTION: Final[str] = "review:decide"
 REPO_MERGE: Final[str] = "repo:merge"
 USER_MANAGE: Final[str] = "user:manage"
 REPO_CRITERIA_WRITE: Final[str] = "repo:criteria_write"   # 受控判据仓换券（Issue #5980）
+# 任务会话登记项目知识（Issue #5974）：只放开 knowledge entry create 的写入动作，
+# user_scope 仍为 False；端点再用本任务 repo/scene 绑定与 source=agent 溯源收口。
+KNOWLEDGE_WRITE: Final[str] = "knowledge:write"
+
+#: 会话 token 越出其动作级 scope 时的稳定错误码（Issue #6383）。
+#: 受限写通道（如 `pulls update` 的字段面）与路由级动作白名单共用同一个值，
+#: 调用方据此判定「该动作需要用户级凭据」并走降级路径，不必按端点拼码。
+SESSION_TOKEN_SCOPE_DENIED: Final[str] = "session_token_scope_denied"
 
 _DENY: Final[dict[str, bool]] = {
     REPO_SESSION: False,
@@ -91,7 +99,8 @@ SCOPES: Final[dict[str, frozenset[str]]] = {
     # 禁止同任务自合）」。角色分离与目标绑定在端点上实现，权限表只回答「该动作是否登记」。
     SESSION_TOKEN: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_UPDATE, PR_COMMENT,
                               ISSUE_COMMENT, REVIEW_ACTION,
-                              ISSUE_WRITE, ISSUE_CLOSE, REPO_MERGE}),
+                              ISSUE_WRITE, ISSUE_CLOSE, REPO_MERGE,
+                              KNOWLEDGE_WRITE}),
     TAKEOVER: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,
                          ISSUE_COMMENT, REVIEW_ACTION}),
     API_KEY: frozenset({USER_MANAGE, REPO_MERGE, REPO_CRITERIA_WRITE}),
@@ -263,7 +272,25 @@ _MESSAGES: Final[dict[str, str]] = {
     REPO_SESSION: "This endpoint requires a repo-scoped session credential",
     INTERACTIVE_ONLY: ("This endpoint requires interactive login (JWT). "
                        "API keys and session tokens are not allowed."),
+    KNOWLEDGE_WRITE: ("Session token (tk_) lacks the knowledge:write scope: knowledge entry "
+                      "create is only open to task sessions bound to the target repo, or to "
+                      "user credentials (JWT / grape_ API Key)."),
 }
+
+
+def capability_required_detail(capability: str, user: dict | None, message: str) -> dict:
+    """`CAPABILITY_REQUIRED` 403 拒绝体的唯一构造点（Issue #5974）。
+
+    依赖入口、仓库作用域、场景作用域三处此前各自拼装同一组字段；这里只固定
+    `code`/`error_code`/`capability`/`auth_type`，message 由调用方给出场景语义。
+    """
+    return {
+        "code": 403,
+        "error_code": "CAPABILITY_REQUIRED",
+        "capability": capability,
+        "auth_type": auth_type_of(user),
+        "message": message,
+    }
 
 
 def _forbidden(cap: str, auth_type: str) -> HTTPException:

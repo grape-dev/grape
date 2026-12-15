@@ -1,23 +1,14 @@
-"""飞书 lark_md / 卡片适配转换（2026-08-16）。
-
-lark_md 不支持的语法（按纯文本显示）：表格、代码块、标题、分割线。
-
-- `to_lark_md(text)`: 标准 Markdown → lark_md 文本子集（表格→加粗表头+列表，代码块/标题/分割线降级，按行截断）。
-- `to_lark_elements(text)`: 文本 → 卡片元素列表；表格(≤5 列) → `column_set` 真正多列对齐，>5 列回退文本；非表格 → `div`。
-"""
 import re
 
 _MAX_DATA_ROWS = 15
 
 
 def _split_table_row(line: str) -> list[str]:
-    """拆 markdown 表格行 cell（去首尾 |，还原转义 \\|）"""
     body = line.strip().strip("|")
     return [c.strip().replace("\\|", "|") for c in body.split("|")]
 
 
 def _row_is_sep(cells: list[str]) -> bool:
-    """`|---|:---|` 分隔行（cells 全为 --- 样式）"""
     return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "")) for c in cells)
 
 
@@ -27,7 +18,6 @@ def _table_rows(block: list[str]) -> list[list[str]]:
 
 
 def _table_fallback_lines(block: list[str]) -> list[str]:
-    """方案 A：表头加粗单行（无 bullet）+ 数据行 bullet"""
     rows = _table_rows(block)
     if not rows:
         return []
@@ -38,8 +28,6 @@ def _table_fallback_lines(block: list[str]) -> list[str]:
 
 
 def to_lark_md(text: str, max_len: int = 2000) -> str:
-    """标准 Markdown → 飞书 lark_md 子集，按行边界截断到 max_len。"""
-    # 清洗无效 <at> 标签：飞书卡片校验 ou_xxx 等占位符不是有效用户 → code=230099 卡片发送失败
     text = re.sub(r"<at\s+id=[^>]+>\s*</at>\s*", "", text or "")
     lines = text.split("\n")
     out: list[str] = []
@@ -88,7 +76,6 @@ def to_lark_md(text: str, max_len: int = 2000) -> str:
 
 
 def _build_column_set(block: list[str]) -> dict | None:
-    """表格 → 飞书 column_set 元素（真正多列对齐）。>5 列或空表返回 None（回退文本）。"""
     rows = _table_rows(block)
     if not rows:
         return None
@@ -129,9 +116,6 @@ def _flush_text(buf: list[str], elements: list, max_len: int):
 
 
 def to_lark_elements(text: str, max_len: int = 2000) -> list[dict]:
-    """文本 → 飞书卡片元素列表。表格(≤5列) → column_set；否则 → div 文本。"""
-    # 清理无效的空 <at> 标签（agent 输出中可能包含 <at id=></at>，
-    # 飞书卡片解析空 at 标签会出错，丢弃后续 elements 包括按钮）
     text = re.sub(r'<at\s+id=\s*></at>', '', text or '')
     lines = text.split("\n")
     elements: list[dict] = []

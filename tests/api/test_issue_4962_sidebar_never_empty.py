@@ -33,11 +33,19 @@ def _fn(src, name):
 
 def test_paint_filters_by_org_scope_without_fallback():
     body = _fn(_src(APP_JS), "_paintSidebarRepoOptions")
-    # Issue #5483：组织作用域过滤收敛到唯一入口 _scopedRepoList（内部调用 _repoInOrgScope），
-    # 仍不得出现「过滤后为空就换全量」的兜底分支。
-    assert "_scopedRepoList(repos)" in body, "组织作用域过滤是基线逻辑，必须保留"
+    # Issue #6376：过滤收口到 _scopeSidebarRepos（按显式组织就绪状态求可见集合），
+    # 就绪态内部仍经唯一作用域入口 _scopedRepoList（内部调用 _repoInOrgScope）。
+    assert "_scopeSidebarRepos(repos, _orgState)" in body, \
+        "渲染前必须按显式组织就绪状态求可见集合"
+    scope = _fn(_src(APP_JS), "_scopeSidebarRepos")
+    assert "_scopedRepoList(repos, ctx)" in scope, "组织作用域过滤是基线逻辑，必须保留"
+    # 未就绪（含请求失败）返回哨兵 null，不画未过滤全量；就绪后只过滤一次，
+    # 不得出现「过滤后为空就换全量」的回落分支。
+    assert "return null" in scope, "组织未就绪必须返回哨兵，不得画全量"
+    assert "repos.length" not in scope, "不得再引入「过滤后为空就换全量」的回落分支"
+    assert ".slice()" not in scope, "未就绪时不得回落为全量副本"
     assert "if (_scoped" not in body and "if (!_scoped" not in body, \
-        "不得引入「过滤后为空就换全量」的分支"
+        "渲染入口不得再保留「过滤后为空就换全量」的分支"
 
 
 def test_render_draws_once_and_never_refetches():

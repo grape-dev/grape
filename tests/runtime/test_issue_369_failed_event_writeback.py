@@ -103,7 +103,10 @@ def _mk_event(c, seq, status="running"):
 
 # ===== UT-A：认领判死 → 事件诊断字段完整 =====
 
-def test_ut_a_claim_pool_unreachable_writes_event_diagnostics(setup_db):
+def test_ut_a_claim_pool_unreachable_writes_event_diagnostics(setup_db, monkeypatch):
+    """认领期池引擎全不可达 → 判死并完整回写事件诊断字段。"""
+    # Issue #5098：离线属瞬时不可达，默认会先退避重试；本用例验证判死回写 → 关闭重试。
+    monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "0")
     from src.domains.runtime.engine import service as svc
     c = setup_db
     _mk_engine(c, 10907, "codex", status="offline", healthy=0)

@@ -485,3 +485,32 @@ def test_ai_fill_all_five_slots_and_does_not_persist(sdb, monkeypatch):
         "SELECT description, summary, content_hash, updated_at FROM skill WHERE id=?",
         (sid,)).fetchone()
     assert tuple(after) == tuple(before)
+
+
+# ===== AI 填写：实际模型 / 回退标记落 fill meta（Issue #6079） =====
+
+def test_ai_fill_meta_records_per_fill_model_and_model_used(sdb, monkeypatch):
+    from src.kernel.llm import LLMCallResult
+
+    sid = _seed(sdb, name="ai-fill-model", scope="user", owner="7", file_path="obs/ai9.zip")
+    rt = _patch_storage(monkeypatch, _MemStorage())
+    monkeypatch.setattr(rt, "skill_md_content", lambda k, n: "# body")
+    monkeypatch.setattr(skills_route, "_platform_llm_chat", lambda prompt, max_tokens=1200: (
+        LLMCallResult(
+            text='{"summary":"摘要","description":"描述","intro":{"scope":"范围"},'
+                 '"tags":["标签A"]}',
+            model_used="deepseek-v4.1-flash-1017",
+            requested_model="glm-5.3",
+            fallback=True,
+            fallback_from="glm-5.3",
+        )))
+
+    res = asyncio.run(skills_route.ai_fill_skill_meta(sid, user={"id": "7"}))
+
+    assert res["model_used"] == "deepseek-v4.1-flash-1017"
+    assert res["per_fill_model"] == {
+        "requested": "glm-5.3",
+        "actual": "deepseek-v4.1-flash-1017",
+        "fallback": True,
+        "fallback_from": "glm-5.3",
+    }

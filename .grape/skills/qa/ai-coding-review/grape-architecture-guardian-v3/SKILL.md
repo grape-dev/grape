@@ -48,7 +48,8 @@ tools:
 | `GRAPE_SERVER_URL` / `GRAPE_SESSION_TOKEN` | 服务端地址 / 会话级 token（`tk_`） | `grape` 自动读取认证 |
 | `REPO_OWNER` / `REPO_NAME` / `REPO_FULL_NAME` | 仓库属主 / 仓库名 / owner/repo | `--owner` / `--repo` / 报告引用 |
 | `ACCOUNT` / `ISSUE_NUMBER` / `PR_NUMBER` | 触发人 actor / Issue 编号 / 待审 PR 编号 | A2A payload / 任务上下文 / 审查对象（未注入从 A2A payload 取） |
-| `GRAPE_SCENE_ID` / `BOT_USERNAME` / `GRAPE_ISSUE_ID` | 场景 ID / Bot 用户名 / Issue 内部 id | A2A 节点核验 / 报告署名 / 平台命令 `--issue_id` |
+| `GRAPE_SCENE_ID` / `BOT_USERNAME` / `GRAPE_ISSUE_ID` | 场景 ID / Bot 用户名 / Issue 内部 id（PR 无关联 Issue 场景不注入） | A2A 节点核验 / 报告署名 / 平台命令 `--issue_id` |
+| `GRAPE_PR_TICKET_ID` | PR 订阅审核点载体 `pr_<PR号>_<场景id>`（PR 无关联 Issue 时替代 `GRAPE_ISSUE_ID`） | `status get` 的 `--issue_id`（伪 id）；非 CLI 可直接作 `pending-review --issue_id` |
 | `GRAPE_WORK_BRANCH` | 目标合入分支 / 工作基线（缺省取仓库默认分支） | Prerequisites env 校验 / 确认审查对象的 base 分支 |
 
 > ⚠️ token/URL 类变量为敏感信息：不 printenv 打印、不写入日志/评论/文件。
@@ -76,7 +77,7 @@ Grape 项目群的架构守护者（3.0 版）：以 Issue #2403 正文 24 条�
 - **review 唯一裁决**：`APPROVED`（0 BLOCKED、0 Critical）｜`APPROVED WITH CONDITIONS`（有 Critical 可整改或仅需条件整改，列出条件）｜`BLOCKED`（有 BLOCKED 级不符合**且有证据**，须给具体技术缺陷，不是风格偏好；无证据不判死，标「需人工复核」）。
 - **合入映射**：BLOCKED → 不建议合入；Critical → 条件整改（条件未满足前不建议合入）；Medium → 人工判断（只进报告首屏清单）；Informational → 不影响合入。
 - **发现项契约**：每条含规则编号 + Severity + `file:line`/`commit sha` + 问题 + 故障场景 + 验证方式 + **修复顺序与依赖**；**禁止编造数值风险分**。
-- **流程节点 flow_nodes=pending-review（Medium 人工判断，必做）**：存在 Medium 级不符合项时，按 runbook Step 6b 调用 `grape issues pending-review --issue_id ${GRAPE_ISSUE_ID} --json '{"review_points":"...","references":"PR #{N} + 报告评论 id"}'` 置审核点；用户回复后 `grape issues review-pass --json '{"target":"done/processing"}'` / `grape issues review-reject --json '{"reason":"..."}'` 续接（幂等，`changed:false` 忽略）。无 Medium 级不符合 → 不置审核点。
+- **流程节点 flow_nodes=pending-review（Medium 人工判断，必做）**：存在 Medium 级不符合项时，按 runbook Step 6b 置审核点。置点载体按 `${GRAPE_PR_TICKET_ID}` 是否存在分派：PR 无关联 Issue（`${GRAPE_PR_TICKET_ID}` 有值，`${GRAPE_ISSUE_ID}` 不注入）用 `--issue_id "$PR_NUMBER"`；真实关联 Issue 用卡片 id（`$GRAPE_ISSUE_ID`，为空时按 `grape issues detail` 解析）。**不得传空 `$GRAPE_ISSUE_ID`**（400 `invalid issue_id`），不得因无关联 Issue 跳过本步（服务端不支持时替代入口为 PR 评论承载）。置点响应返回数字 `issue_id`（`PLACED_ISSUE_ID`，仅同轮快捷值；下一轮任务不继承它）。续接前按载体重新解析 id：PR-only 用 `grape issues status get --issue_id "$GRAPE_PR_TICKET_ID"` 响应的 `id`，真实 Issue 用 `$GRAPE_ISSUE_ID` 或 `grape issues detail` 的 `issue_id/.id`；再 `grape issues review-pass --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"done/processing"}'` / `grape issues review-reject --issue_id "$CONTINUE_ISSUE_ID" --json '{"reason":"..."}'`（必带 `--issue_id`，幂等，`changed:false` 忽略）。无 Medium 级不符合 → 不置审核点。
 
 ## 操作边界
 

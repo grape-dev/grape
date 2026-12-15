@@ -115,6 +115,11 @@ def _status(issue_number=_NUM):
 class TestPendingReviewPriorStatus:
     def test_idempotent_returns_false_without_status_write(self):
         cid = _seed(status="pending_review")
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE issue SET review_points=?, review_refs=? WHERE id=?",
+                      ("再次提交", "", cid))
+            db.commit()
         with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow) as _ct:
             r = client.post(f"/api/issues/{cid}/pending-review",
                             headers=_headers(), json={"review_points": "再次提交"})

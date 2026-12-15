@@ -9,7 +9,7 @@
 - 本机 runtime + 非业务端口：探测通过则用业务端口，失败回退 server_base_url
 - 显式 task_business_api_url 校验后仍最高优先（Issue #3766 起不再免探测）
 - 远程 runtime 行为不变、单地址部署等价
-- 探测 health 优先 / openapi 兜底 / `/api/issues/mine` 末级兜底 / 进程内缓存
+- 探测 health 优先 / `/api/issues/mine` 兜底 / 进程内缓存（Issue #6023 起默认链路不探 openapi）
 - resolve_task_server_env 审计日志（地址 + 来源，不含 token）
 """
 import logging
@@ -90,11 +90,11 @@ class TestLocalRuntimeProbeAndFallback:
         assert url == "https://api.grape.example.com"
         assert probe.call_count == 2
 
-    def test_tail_fallback_keeps_server_base_url_when_all_probes_fail(self):
-        """本机与 server_base_url 均不可用：末尾兜底 server_base_url（有 warning 日志）。"""
+    def test_tail_returns_degraded_when_all_probes_fail(self):
+        """本机与 server_base_url 均不可用：返回空基址（degraded），不回退被拒候选。"""
         url, probe = self._resolve(lambda u: False,
                                    business_port="8081", local_port="8083")
-        assert url == "https://api.grape.example.com"
+        assert url == ""
         assert probe.call_count == 2
 
     def test_explicit_business_api_url_is_guarded_and_wins(self):
@@ -134,6 +134,7 @@ class TestLocalRuntimeProbeAndFallback:
              patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
              patch("src.domains.mgmt.user.db.get_server_base_url",
                    return_value="https://grape.example.com"), \
+             patch.object(prompt_builder, "_probe_business_api", return_value=True), \
              patch.object(prompt_builder, "_runtime_is_local", return_value=False):
             assert prompt_builder._resolve_business_server_url(9) == "https://grape.example.com"
             assert prompt_builder._resolve_server_url(9) == "https://grape.example.com"
@@ -173,8 +174,8 @@ class TestAuditSourceAccuracy:
              patch.object(prompt_builder, "_runtime_is_local", return_value=True), \
              patch.object(prompt_builder, "_probe_business_api", return_value=False):
             url, source = prompt_builder._resolve_business_base(3)
-        assert url == "http://127.0.0.1:8081"
-        assert source == "unreachable_fallback"
+        assert url == ""
+        assert source == "degraded"
 
     def test_unreachable_candidates_with_server_base_url_source(self):
         from src import prompt_builder
@@ -188,8 +189,8 @@ class TestAuditSourceAccuracy:
              patch.object(prompt_builder, "_runtime_is_local", return_value=True), \
              patch.object(prompt_builder, "_probe_business_api", return_value=False):
             url, source = prompt_builder._resolve_business_base(3)
-        assert url == "https://api.grape.example.com"
-        assert source == "unreachable_fallback"
+        assert url == ""
+        assert source == "degraded"
 
     def test_exception_path_probes_local_before_gateway_fallback(self):
         """求值异常时也不直接落 localhost:local_port，先探测本机业务端口。"""
@@ -218,7 +219,7 @@ class TestAuditSourceAccuracy:
              patch.object(prompt_builder, "_probe_business_api", return_value=False):
             with caplog.at_level(logging.INFO, logger="devops-bot"):
                 prompt_builder.resolve_task_server_env(3)
-        assert "source=unreachable_fallback" in caplog.text
+        assert "source=degraded" in caplog.text
 
 
 class TestProbeCacheBound:
@@ -250,15 +251,18 @@ class TestBusinessApiProbe:
         finally:
             prompt_builder._clear_business_probe_cache()
 
-    def test_health_failure_falls_back_to_openapi_family(self):
+    def test_health_failure_falls_back_to_issues_probe(self):
+        """Issue #6023：默认链路移除 /openapi.json，health 失败直接探 /api/issues/mine。"""
         from src import prompt_builder
         prompt_builder._clear_business_probe_cache()
         try:
             with patch.object(prompt_builder, "_probe_health", return_value=False), \
-                 patch.object(prompt_builder, "_probe_openapi_family",
-                              return_value=True) as openapi:
+                 patch.object(prompt_builder, "_probe_openapi_family") as openapi, \
+                 patch.object(prompt_builder, "_probe_business_issues",
+                              return_value=True) as issues:
                 assert prompt_builder._probe_business_api("http://127.0.0.1:8081")
-            openapi.assert_called_once()
+            openapi.assert_not_called()
+            issues.assert_called_once()
         finally:
             prompt_builder._clear_business_probe_cache()
 
@@ -275,12 +279,12 @@ class TestBusinessApiProbe:
 
     def test_health_payload_requires_business_marker(self):
         from src import prompt_builder
-        with patch.object(prompt_builder, "_http_get_json",
-                          return_value={"detail": "Not Found"}):
-            assert prompt_builder._probe_health("http://127.0.0.1:8083", 0.2) is False
-        with patch.object(prompt_builder, "_http_get_json",
-                          return_value={"server": "ok"}):
-            assert prompt_builder._probe_health("http://127.0.0.1:8081", 0.2) is True
+        with patch.object(prompt_builder, "_http_json_status",
+                          return_value=(404, {"detail": "Not Found"})):
+            assert not prompt_builder._probe_health("http://127.0.0.1:8083", 0.2)
+        with patch.object(prompt_builder, "_http_json_status",
+                          return_value=(200, {"server": "ok"})):
+            assert prompt_builder._probe_health("http://127.0.0.1:8081", 0.2)
 
     def test_openapi_family_detects_issues_and_git_repo(self):
         from src import prompt_builder
@@ -342,6 +346,7 @@ class TestTaskServerEnvAuditLog:
         from src import prompt_builder
         explicit = "https://user:secret@biz.example.com/api?token=tk_abc"
         with patch("src.domains.mgmt.user.db.get_business_api_url_explicit", return_value=explicit), \
+             patch.object(prompt_builder, "_probe_business_api", return_value=True), \
              patch.object(prompt_builder, "_resolve_server_url",
                           return_value="https://worker.grape.example.com"):
             with caplog.at_level(logging.INFO, logger="devops-bot"):
@@ -364,6 +369,7 @@ class TestTaskServerEnvAuditLog:
         from src import prompt_builder
         explicit = "user:secret@host/api?token=tk_abc"
         with patch("src.domains.mgmt.user.db.get_business_api_url_explicit", return_value=explicit), \
+             patch.object(prompt_builder, "_probe_business_api", return_value=True), \
              patch.object(prompt_builder, "_resolve_server_url",
                           return_value="https://worker.grape.example.com"):
             with caplog.at_level(logging.INFO, logger="devops-bot"):

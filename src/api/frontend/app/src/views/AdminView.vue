@@ -58,6 +58,10 @@
           <a :class="{ act: view === 'platforms' }" @click="view = 'platforms'"
             ><span class="ic">🧩</span><span>{{ t('nav.platforms') }}</span></a
           >
+          <!-- [机器池二期 12-05] 安装机池管理：添加/容量/启停/吊销（spec §三-4） -->
+          <a :class="{ act: view === 'ih' }" @click="showInstallHosts"
+            ><span class="ic">🖥</span><span>{{ t('nav.install_hosts') }}</span></a
+          >
           <a :class="{ act: view === 'gcred' }" @click="showGcred"
             ><span class="ic">🛡</span><span>{{ t('nav.gcred') }}</span></a
           >
@@ -98,6 +102,7 @@
         <div class="tb">
           <div class="bc">
             <b v-if="view === 'cfg'">{{ t('config.title') }}</b>
+            <b v-if="view === 'ih'">{{ t('ih.title') }}</b>
             <template v-else-if="view === 'users'"
               ><b>{{ t('users.title') }}</b>
               <span class="cnt">{{ t('users.total', { count: usersTotal }) }}</span></template
@@ -177,6 +182,89 @@
             <p v-else class="admv-gcred-empty">{{ t('gcred.list_empty') }}</p>
           </div>
         </div>
+        <!-- [机器池二期 12-05] 安装机池：表单 → 一次性 bootstrap 命令 → 池列表（在线 join 心跳链） -->
+        <div v-if="view === 'ih'" class="ct admv-gcred">
+          <p class="admv-gcred-tip">{{ t('ih.tip') }}</p>
+          <div class="admv-gcred-form admv-ih-form">
+            <input
+              v-model="ihName"
+              class="ipt"
+              :placeholder="t('ih.name_ph')"
+              @keydown.enter="addInstallHost"
+            />
+            <label class="admv-ih-lbl">
+              {{ t('ih.max_lbl') }}
+              <input
+                v-model.number="ihMax"
+                class="ipt"
+                type="number"
+                min="1"
+                max="2147483647"
+                :title="t('ih.max_title')"
+                @keydown.enter="addInstallHost"
+              />
+            </label>
+            <button class="btn" :disabled="ihBusy" @click="addInstallHost">
+              {{ t('ih.add') }}
+            </button>
+          </div>
+          <p v-if="ihErr" class="admv-gcred-err">{{ ihErr }}</p>
+          <!-- [机器池调度提示] 选择器算法口径（余量最多优先, 同容量 LRU 错峰, 满池确定性报错）-- admin 设容量前应看得见 -->
+          <p class="admv-ih-sched-tip">{{ t('ih.sched_hint') }}</p>
+          <div v-if="ihResult" class="admv-gcred-result">
+            <p class="lbl">{{ t('ih.cmd_lbl') }}</p>
+            <div class="admv-gcred-token-row">
+              <code class="admv-gcred-token">{{ ihResult.bootstrap_command || ihResult.token }}</code>
+              <button class="btn btn-o btn-sm" @click="copyIhCommand">{{ t('ih.copy') }}</button>
+            </div>
+            <p class="admv-gcred-once">{{ t('ih.once') }}</p>
+          </div>
+
+          <div class="admv-gcred-list">
+            <p class="admv-gcred-lt">{{ t('ih.list_title') }}</p>
+            <table v-if="ihRows.length" class="tbl admv-gcred-tbl">
+              <thead>
+                <tr>
+                  <th>{{ t('ih.col_name') }}</th>
+                  <th>{{ t('ih.col_online') }}</th>
+                  <th>{{ t('ih.col_usage') }}</th>
+                  <th>{{ t('ih.col_last_seen') }}</th>
+                  <th>{{ t('ih.col_last_error') }}</th>
+                  <th>{{ t('ih.col_enabled') }}</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in ihRows" :key="r.id">
+                  <td>{{ r.name }}</td>
+                  <td>
+                    <span :class="r.online ? 'admv-ih-on' : 'admv-ih-off'">
+                      {{ r.online ? t('ih.online') : t('ih.offline') }}
+                    </span>
+                  </td>
+                  <td>{{ r.current_instances }} / {{ r.max_instances }}</td>
+                  <td class="td-sub">{{ r.last_seen_at || '—' }}</td>
+                  <td class="td-sub" :title="r.last_error || ''">
+                    {{ (r.last_error || '').slice(0, 40) || '—' }}
+                  </td>
+                  <td>
+                    <a
+                      class="admv-ih-toggle"
+                      :class="{ off: !r.enabled }"
+                      @click="toggleInstallHost(r)"
+                    >{{ r.enabled ? t('ih.enabled') : t('ih.disabled') }}</a>
+                  </td>
+                  <td>
+                    <button class="btn btn-o btn-sm admv-gcred-revoke" @click="revokeInstallHost(r)">
+                      {{ t('ih.revoke') }}
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-else class="admv-gcred-empty">{{ t('ih.list_empty') }}</p>
+          </div>
+        </div>
         <AdminChannels v-if="view === 'channels'" :api="api" class="ct" />
         <AdminPlatforms v-if="view === 'platforms'" :api="api" class="ct" />
         <div v-if="view === 'cfg'" class="ct">
@@ -237,6 +325,18 @@
             <div v-if="cfgP.runtime_task_timeout_effective" class="hint">
               {{ t('config.runtime_effective') }}: {{ cfgP.runtime_task_timeout_effective }}s
             </div>
+            <!-- [DevBox 第四卡 12-02] 自动换发 relay 端点：admin 配置了才在用户侧渲染第四卡 -->
+            <div class="f-row">
+              <label>devbox_relay_url</label>
+              <input v-model="cfg.devbox_relay_url" placeholder="https://devstation.myhuaweicloud.com" />
+            </div>
+            <div class="hint">{{ t('config.devbox_relay_hint') }}</div>
+            <!-- DevBox 沙箱管理面端点（空=回落生产默认，回显 effective） -->
+            <div class="f-row">
+              <label>devbox_api_url</label>
+              <input v-model="cfg.devbox_api_url" placeholder="https://devbox.developer.myhuaweicloud.com" />
+            </div>
+            <div class="hint">{{ t('config.devbox_api_url_hint') }} {{ cfgP.devbox_api_url_effective }}</div>
           </div>
           <div class="save-bar">
             <button class="btn btn-p" :disabled="saving" @click="saveConfig">
@@ -487,7 +587,7 @@
     <div v-if="pwdModal.open" class="modal">
       <div class="mbox">
         <h3>{{ t('pwd_modal.title') }}</h3>
-        <div class="msub">{{ t('pwd_modal.desc') }}</div>
+        <div class="msub">{{ t(pwdModal.forced ? 'pwd_modal.desc_forced' : 'pwd_modal.desc') }}</div>
         <input
           v-model="pwdModal.old"
           class="ipt mbox-ipt"
@@ -507,7 +607,7 @@
           :placeholder="t('pwd_modal.confirm_password')"
         />
         <div class="m-actions">
-          <button class="m-btn-o" @click="pwdModal.open = false">{{ t('pwd_modal.skip') }}</button>
+          <button v-if="!pwdModal.forced" class="m-btn-o" @click="pwdModal.open = false">{{ t('pwd_modal.skip') }}</button>
           <button class="m-btn-p" @click="changePwd">{{ t('pwd_modal.confirm') }}</button>
         </div>
       </div>
@@ -605,6 +705,8 @@ const cfg = reactive({
   devstage_cores: '',
   devstage_memory: '',
   devstage_arch: '',
+  devbox_relay_url: '',
+  devbox_api_url: '',
 })
 const cfgP = reactive({}) // presence flags from server (placeholders only, never rendered value)
 const users = ref([])
@@ -629,7 +731,8 @@ const loginWl = ref([])
 // 新渠道注册即出现在下拉里——前端不再写死平台集合。
 const lwProviders = ref([])
 
-const pwdModal = reactive({ open: false, old: '', new_: '', confirm: '' })
+// Issue #4224：forced=服务端受限态（初始/默认口令未改密），弹窗不可跳过
+const pwdModal = reactive({ open: false, forced: false, old: '', new_: '', confirm: '' })
 const userModal = reactive({ open: false, mode: 'create', user: null })
 const um = reactive({ username: '', email: '', password: '', nickname: '' })
 const userModalTitle = computed(() =>
@@ -744,6 +847,8 @@ async function jsonFetch(url, opts) {
     const e = new Error((data && data.detail && data.detail.message) || 'UNKNOWN')
     e.status = r.status
     e.error_code = (data && data.detail && data.detail.error_code) || 'UNKNOWN'
+    // Issue #4224：受限管理员调管理接口 → 统一进强制改密弹窗，避免满屏“加载失败”
+    if (e.error_code === 'PASSWORD_CHANGE_REQUIRED') { pwdModal.forced = true; pwdModal.open = true }
     // 409 影响面预检要把统计读出来（关闭平台前弹窗展示），否则前端只能干瞪眼
     e.detail = (data && data.detail) || null
     e.payload = data
@@ -766,7 +871,8 @@ function doLogin() {
       setToken(d.token)
       adminUser.value = d.user.username
       loggedIn.value = true
-      if (d.pwd_initial) pwdModal.open = true
+      // Issue #4224：服务端在受限态下只签发 pwd_change 作用域 token，弹窗不可跳过
+      if (d.pwd_initial) openPwdModal(true)
       showCfg()
     })
     .catch((e) => {
@@ -805,7 +911,10 @@ function showCfg() {
           ? ''
           : String(c.devstage_memory)
       cfg.devstage_arch = c.devstage_arch || ''
+      cfg.devbox_relay_url = c.devbox_relay_url || ''
+      cfg.devbox_api_url = c.devbox_api_url || ''
       cfgP.runtime_task_timeout_effective = c.runtime_task_timeout_effective || ''
+      cfgP.devbox_api_url_effective = c.devbox_api_url_effective || ''
     })
     .catch((e) => {
       toast(t('config.load_failed') + ': ' + errMsg(e), false)
@@ -823,7 +932,7 @@ function saveConfig() {
     const n = parseInt(_rtTimeout, 10)
     if (n > 0) body.runtime_task_timeout = n
   }
-  ;['devstage_template_id', 'devstage_flavor_id', 'devstage_arch'].forEach(function (k) {
+  ;['devstage_template_id', 'devstage_flavor_id', 'devstage_arch', 'devbox_relay_url', 'devbox_api_url'].forEach(function (k) {
     const v = String(cfg[k] || '').trim()
     if (v) body[k] = v
   })
@@ -903,16 +1012,97 @@ function issueGcred() {
     .finally(() => { gcredBusy.value = false })
 }
 
+// ---------- install hosts (machine pool, phase-2 12-05) ----------
+const ihName = ref('')
+const ihMax = ref(10)
+const ihBusy = ref(false)
+const ihErr = ref('')
+const ihResult = ref(null)
+const ihRows = ref([])
+
+function showInstallHosts() {
+  view.value = 'ih'
+  ihResult.value = null
+  ihErr.value = ''
+  loadInstallHosts()
+}
+
+function loadInstallHosts() {
+  api('/install-hosts')
+    .then((d) => { ihRows.value = (d && d.hosts) || [] })
+    .catch((e) => { ihErr.value = errMsg(e) })
+}
+
+function addInstallHost() {
+  if (ihBusy.value) return
+  ihBusy.value = true
+  ihErr.value = ''
+  ihResult.value = null
+  api('/install-hosts', {
+    method: 'POST',
+    body: { name: ihName.value.trim(), max_instances: ihMax.value || 10 },
+  })
+    .then((d) => {
+      ihResult.value = d || {}
+      ihName.value = ''
+      toast(t('ih.add_ok'), true)
+      loadInstallHosts()
+    })
+    .catch((e) => { ihErr.value = errMsg(e) })
+    .finally(() => { ihBusy.value = false })
+}
+
+function toggleInstallHost(r) {
+  api('/install-hosts/' + r.id, { method: 'PUT', body: { enabled: r.enabled ? 0 : 1 } })
+    .then(() => {
+      toast(t(r.enabled ? 'ih.disabled_ok' : 'ih.enabled_ok', { name: r.name }), true)
+      loadInstallHosts()
+    })
+    .catch((e) => { ihErr.value = errMsg(e) })
+}
+
+function revokeInstallHost(r) {
+  if (!r || !r.id) return
+  if (!G.confirm(t('ih.revoke_confirm', { name: r.name }))) return
+  api('/install-hosts/' + r.id, { method: 'DELETE' })
+    .then(() => {
+      toast(t('ih.revoke_ok', { name: r.name }), true)
+      loadInstallHosts()
+    })
+    .catch((e) => { ihErr.value = errMsg(e) })
+}
+
+// 复制：clipboard API 失败（非安全上下文/无焦点）→ textarea execCommand 回退
+// （RuntimesView copyText 同款；admin 台裸 clipboard 只会回「手动复制」提示）
+function copyWithFallback(txt, okMsg, failMsg) {
+  const done = () => toast(okMsg, true)
+  const fail = () => {
+    // execCommand 兜底也失败才算真失败
+    const ta = document.createElement('textarea')
+    ta.value = txt
+    document.body.appendChild(ta)
+    ta.select()
+    let ok = false
+    try { ok = document.execCommand('copy') } catch (e) { ok = false }
+    document.body.removeChild(ta)
+    ok ? done() : toast(failMsg, false)
+  }
+  try {
+    G.navigator.clipboard.writeText(txt).then(done, fail)
+  } catch (e) {
+    fail()
+  }
+}
+
+function copyIhCommand() {
+  const cmd = ihResult.value && (ihResult.value.bootstrap_command || ihResult.value.token)
+  if (!cmd) return
+  copyWithFallback(cmd, t('ih.copied'), t('ih.copy_fail'))
+}
+
 function copyGcredToken() {
   if (!gcredToken.value) return
-  try {
-    G.navigator.clipboard.writeText(gcredToken.value).then(
-      () => toast(t('gcred.copied'), true),
-      () => toast(t('gcred.copy_fail'), false)
-    )
-  } catch (e) {
-    toast(t('gcred.copy_fail'), false)
-  }
+  copyWithFallback(gcredToken.value, t('gcred.copied'), t('gcred.copy_fail'))
 }
 
 function showUsers(page) {
@@ -1024,7 +1214,8 @@ function submitUserModal() {
 }
 
 // ---------- change password ----------
-function openPwdModal() {
+function openPwdModal(forced) {
+  pwdModal.forced = !!forced
   pwdModal.open = true
 }
 function changePwd() {
@@ -1052,6 +1243,7 @@ function changePwd() {
     .then(() => {
       toast(t('pwd_modal.changed'), true)
       setToken(null)
+      pwdModal.forced = false
       pwdModal.open = false
       loggedIn.value = false
       loginPass.value = ''
@@ -1205,8 +1397,16 @@ if (getToken()) {
   api('/config')
     .then(() => {
       loggedIn.value = true
-      showCfg()
+      // Issue #4224：已登录重载时先问 /status——仍是初始/默认口令就直接进强制改密弹窗，
+      // 否则首屏一串 403 会先刷成“加载失败” toast（原 admin.js init 同款处理）。
+      return api('/status')
+        .then((s) => {
+          if (s && s.pwd_initial) { openPwdModal(true); return false }
+          return true
+        })
+        .catch(() => true)
     })
+    .then((go) => { if (go !== false) showCfg() })
     .catch(() => {})
 }
 </script>
@@ -2064,5 +2264,14 @@ if (getToken()) {
 .admv-gcred-tbl { width: 100%; font-size: 13px; }
 .admv-gcred-tbl td { vertical-align: middle; }
 .admv-gcred-revoke { color: var(--r, #dc2828); border-color: var(--r, #dc2828); }
+/* [机器池二期 12-05] 安装机列表在线态/启停小件 */
+.admv-ih-form { align-items: center; }
+.admv-ih-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--t2, #374151); white-space: nowrap; }
+.admv-ih-lbl .ipt { width: 90px; }
+.admv-ih-sched-tip { color: var(--t3, #6b7280); font-size: 12px; margin: 6px 0 0; line-height: 1.5; }
+.admv-ih-on { color: var(--a, #16a34a); font-weight: 600; }
+.admv-ih-off { color: var(--t3, #9ca3af); }
+.admv-ih-toggle { cursor: pointer; text-decoration: underline dotted; }
+.admv-ih-toggle.off { color: var(--t3, #9ca3af); }
 .admv-gcred-empty { font-size: 13px; color: var(--t2, #86868b); margin: 0; }
 </style>

@@ -54,18 +54,21 @@ class RuntimeServiceRemote(RuntimeService):
 
     def get_agent_session_row(self, repo_keys: list, agent_type: str, token_field: str) -> list:
         r = self.client.post("/internal/agent-sessions/row",
+                             idempotent=True,
                              json_data={"repo_keys": list(repo_keys or []),
                                         "agent_type": agent_type, "token_field": token_field})
         return list((r or {}).get("row") or [])
 
     def get_event_status_counts(self, repo_keys: list, agent_type: str) -> list:
         r = self.client.post("/internal/events/status-counts",
+                             idempotent=True,
                              json_data={"repo_keys": list(repo_keys or []), "agent_type": agent_type})
         return list((r or {}).get("rows") or [])
 
     def search_events(self, repo_keys: list, agent_type: str, keyword: str = "",
                       page: int = 1, page_size: int = 10) -> dict:
         r = self.client.post("/internal/events/search",
+                             idempotent=True,
                              json_data={"repo_keys": list(repo_keys or []), "agent_type": agent_type,
                                         "keyword": keyword, "page": page, "page_size": page_size})
         return r or {"total": 0, "rows": []}
@@ -73,6 +76,7 @@ class RuntimeServiceRemote(RuntimeService):
     def event_seq_page(self, repo_keys: list, agent_type: str, seq: int,
                        keyword: str = "", page_size: int = 10) -> "int | None":
         r = self.client.post("/internal/events/seq-page",
+                             idempotent=True,
                              json_data={"repo_keys": list(repo_keys or []), "agent_type": agent_type,
                                         "seq": int(seq), "keyword": keyword, "page_size": page_size})
         page = (r or {}).get("page")
@@ -84,6 +88,7 @@ class RuntimeServiceRemote(RuntimeService):
     def get_inflight_task_count(self, repo_keys: list) -> int:
         # repo_keys 是一批 "gitcode:owner/repo"，只能走 query/body，不进路径
         r = self.client.post("/internal/tasks/inflight-count",
+                             idempotent=True,
                              json_data={"repo_keys": list(repo_keys or [])})
         return int((r or {}).get("count") or 0)
 
@@ -131,10 +136,11 @@ class RuntimeServiceRemote(RuntimeService):
         return self.client.get(f"/internal/meta/{namespace}")
 
     def get_tasks_batch(self, task_ids: list) -> list:
-        return self.client.post("/internal/tasks/batch", json_data={"task_ids": list(task_ids or [])})
+        return self.client.post("/internal/tasks/batch", idempotent=True,
+                                json_data={"task_ids": list(task_ids or [])})
 
     def get_task_stats(self, repo_key: str = "", since: str = "") -> dict:
-        return self.client.post("/internal/stats/tasks",
+        return self.client.post("/internal/stats/tasks", idempotent=True,
                                 json_data={"repo_key": repo_key, "since": since})
 
     # ---- Issue #3097：占位账号业务数据判定 / 引擎引用对账 ----

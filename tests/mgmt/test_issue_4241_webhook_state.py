@@ -187,6 +187,8 @@ def test_member_filter_repos_exposes_state_value_domain():
     QA R1：前端按 `webhook_state` 渲染徽标/修复入口，值域必须固定为
     ok/stale/absent/unknown（托管行）与 ""（未托管行），且 stale 行必须
     同时 is_hosted=true —— 否则「需修复托管」入口在列表路径不可达。
+    Issue #6425：托管行需凭据完整（webhook + 密钥 + 推送凭据）才 is_hosted；
+    这里给托管行补 host_user_id/webhook_secret，使断言聚焦 webhook 三态。
     """
     from src.domains.mgmt.routes.repos import _filter_repos
     from src.domains.mgmt.user.db import add_managed_repo
@@ -194,10 +196,13 @@ def test_member_filter_repos_exposes_state_value_domain():
         "gitcode:wh4241/ok", "gitcode:wh4241/stale",
         "gitcode:wh4241/legacy", "gitcode:wh4241/plain")
     add_managed_repo(ok_rk, "wh4241", "ok", webhook_id=424101,
-                     webhook_url=AUTHORITY + "/webhook/gitcode")
+                     webhook_url=AUTHORITY + "/webhook/gitcode",
+                     host_user_id="wh4241-user", webhook_secret="wh-secret")
     add_managed_repo(stale_rk, "wh4241", "stale", webhook_id=424102,
-                     webhook_url="https://old-tunnel.example.net/webhook/gitcode")
-    add_managed_repo(legacy_rk, "wh4241", "legacy", webhook_id=424103)
+                     webhook_url="https://old-tunnel.example.net/webhook/gitcode",
+                     host_user_id="wh4241-user", webhook_secret="wh-secret")
+    add_managed_repo(legacy_rk, "wh4241", "legacy", webhook_id=424103,
+                     host_user_id="wh4241-user", webhook_secret="wh-secret")
     repos = [
         {"repo_key": ok_rk, "full_name": "wh4241/ok", "is_admin": True},
         {"repo_key": stale_rk, "full_name": "wh4241/stale", "is_admin": True},

@@ -117,6 +117,11 @@ tools:
    grape org repos list --org_id "$ORG_ID" --json-out
    ```
 
+   若 `scenes detail` 返回 404（`error_code=scene_not_found`，场景重建后旧 id 失效）：
+   先读响应 `candidates`，或用 `grape scenes list --repo "$REPO_FULL_NAME" --json-out`
+   反查当前注册表场景，取有效 scene id 重新执行 `scenes detail` 后再校验节点；
+   只有注册表确实无可用组织场景时才 STOP 输出场景配置错误。
+
    场景必须包含组织接收/下派/聚合节点（或对应的简化链路）；组织仓库列表用于校验
    显式 targets 是否已关联。核对组织仓库与关联仓库后再继续，禁止跳过读取直接「规划」。
 3. **选择下派目标**（全自动优先）：

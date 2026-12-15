@@ -90,6 +90,11 @@ def _startup_security_check():
     if missing_redirect:
         errors.append(f"生产环境必须配置 redirect_uri，缺少: {', '.join(missing_redirect)}")
 
+    # 7. 默认管理员口令校验（Issue #4224）：四进程/容器部署的 mgmt 入口是本文件，
+    #    不能只在 legacy main.py 挂门禁——否则该拓扑下生产保留 admin123 也能启动。
+    from src.api.db_setup import append_default_admin_password_error
+    append_default_admin_password_error(errors)
+
     if errors:
         for e in errors:
             log.error(f"[SECURITY] {e}")
@@ -554,9 +559,9 @@ app = server_common.build_app(
 from src.api import authz_config
 from src.domains.mgmt.routes import (
     auth, grape_auth, repos, agents, settings, skills, scenes, templates,
-    feishu_onboard, feishu_card, devstage, feedback, autopilot, orgs, org_repos, org_dispatches, community,
+    feishu_onboard, feishu_card, devstage, devbox, feedback, autopilot, orgs, org_repos, org_dispatches, community,
     patrol, org_context_store, org_knowledge, org_audit, org_analysis,
-    categories as categories_routes, engines, version_gate,
+    categories as categories_routes, engines, install, version_gate,
 )
 from src.domains.mgmt.routes.plugins import router as plugins_router  # Issue #1084: 插件市场货架
 from src.domains.mgmt.routes.plugins_agent import router as plugins_agent_router  # Issue #1090: Agent 协商
@@ -596,6 +601,10 @@ app.include_router(feishu_onboard.router)
 app.include_router(feishu_card.router)
 
 app.include_router(devstage.router)
+
+app.include_router(devbox.router)
+
+app.include_router(install.router)
 
 app.include_router(feedback.router)
 
@@ -656,23 +665,19 @@ app.include_router(chat.router)          # 聊天对话、SSE 流式发送
 app.include_router(pipeline.router)      # 仓库流水线展示
 
 # Issue #4922：pipeline handoff 的权威实现是 event 进程的 webhook.router；本进程只有
-# /api/pipeline 的 GET 展示路由，POST 会落到 Starlette 的裸 405（无 detail，调用方
 # 误判为「a2a endpoint is not routed」）。显式兜底返回可执行替代提示，网关漏配 exact
-# location 时调用方也能一次定位（正确部署由 deploy/nginx-grape-*.conf 的
-# `location = /api/pipeline/handoff` 转 event 进程）。
+# Issue #4922 / #6438：pipeline handoff 的权威实现是 event 进程的 webhook.router；本进程
+# 只有 /api/pipeline 的 GET 展示路由，POST 会落到 Starlette 的裸 405（无 detail，调用方
+# 误判为「a2a endpoint is not routed」）。显式兜底返回结构化、可直接改道的 a2a 指引
+# （字段名 + 可复制样例，含 carried_context），网关漏配 exact location 时调用方也能一次
+# 定位（正确部署由 deploy/nginx-grape-*.conf 的 `location = /api/pipeline/handoff`
+# 转 event 进程）。
 @app.post("/api/pipeline/handoff", include_in_schema=False)
 async def _pipeline_handoff_mgmt_hint():
     from fastapi.responses import JSONResponse
-    return JSONResponse(status_code=405, content={
-        "code": 405,
-        "error_code": "A2A_PIPELINE_HANDOFF_NOT_ROUTED",
-        "error_message": ("跨流水线 handoff 在 event 进程处理，当前 mgmt 进程未路由该 POST "
-                          "（网关缺少 /api/pipeline/handoff 的 event 上游配置）"),
-        "message": "pipeline handoff is served by the event process, not mgmt",
-        "hint": ("改用 POST /api/a2a 并在 payload 同时提供 target_scene_id + target_node，"
-                 "或由运维把 /api/pipeline/handoff 的 nginx location 指向 event 进程"),
-        "alternative": "POST /api/a2a with payload.target_scene_id + payload.target_node",
-    })
+
+    from src.kernel.a2a_handoff_hint import build_mgmt_pipeline_handoff_redirect
+    return JSONResponse(status_code=405, content=build_mgmt_pipeline_handoff_redirect())
 
 app.include_router(task_logs.router)     # 任务日志查看 / SSE 流（TC-4.10）
 

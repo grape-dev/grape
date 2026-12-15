@@ -129,7 +129,11 @@ class TestSkipResponseHelper:
         assert data["status"] == "skipped"
         assert data["skipped"] == "not_in_scene"
         assert data["reason"] and data["reason"] != "x"
-        assert data["detail"] == {}
+        # Issue #6516：409 冲突信封把可读原因镜像进 detail；extra.detail 仍被拦截。
+        assert "leak" not in data["detail"]
+        assert data["detail"]["code"] == 409
+        assert data["detail"]["message"] == data["message"]
+        assert data["detail"]["reason_code"] == data["reason_code"]
         assert data["source_seq"] == 0
         assert data["scene"] == "s1"
         # Issue #4811：message 已进保留键，extra 不得覆盖；由构造器统一取 reason
@@ -260,9 +264,12 @@ class TestDedupAndGuardSkipResponses:
                 REPO, 2555, "coding", "scene-1", "duplicate_key",
                 {"seq": 42, "status": "completed"})
         data = json.loads(resp.body)
-        assert data["ok"] is False
-        assert data["skipped"] == "duplicate_key"
-        assert data["reason"] == "duplicate_key:42"
+        # Issue #6531：duplicate_key 已改判幂等成功（ok=true/已派发），
+        # 定位字段 existing_seq/status 保持不变，供旧消费方归因。
+        assert data["ok"] is True
+        assert data["handoff_result"] == "ok"
+        assert data["already_dispatched"] is True
+        assert data["dedup_kind"] == "duplicate_key"
         assert data["detail"]["existing_seq"] == 42
         assert data["detail"]["status"] == "completed"
 
@@ -331,7 +338,12 @@ class TestNotInSceneEndpoint:
         assert data["ok"] is False
         assert data["skipped"] == "not_in_scene"
         assert data["reason"] and "目标 Agent" in data["reason"]
-        assert data["detail"] == {"agent": "coding", "conflict_reason": "not_in_scene"}
+        assert data["detail"]["agent"] == "coding"
+        assert data["detail"]["conflict_reason"] == "not_in_scene"
+        # Issue #6516：409 detail 必须含非空 code/message/reason_code，且与顶层一致。
+        assert data["detail"]["code"] == 409
+        assert data["detail"]["message"] == data["message"] and data["detail"]["message"]
+        assert data["detail"]["reason_code"] == data["reason_code"]
         assert data["status"] == "skipped"
         assert data["handoff_result"] == "rejected"
         # Issue #2427：scene 与 message 同源携带 scene_id
@@ -359,7 +371,11 @@ class TestNotInSceneEndpoint:
         data = resp.json()
         assert data["ok"] is False
         assert data["skipped"] == "not_in_scene"
-        assert data["detail"] == {"agent": "coding", "conflict_reason": "not_in_scene"}
+        assert data["detail"]["agent"] == "coding"
+        assert data["detail"]["conflict_reason"] == "not_in_scene"
+        assert data["detail"]["code"] == 409
+        assert data["detail"]["message"] == data["message"] and data["detail"]["message"]
+        assert data["detail"]["reason_code"] == data["reason_code"]
         assert data["handoff_result"] == "rejected"
         assert "scene=scene-2427" in data["message"]
         assert "nodes=['vod', 'issue']" in data["message"]

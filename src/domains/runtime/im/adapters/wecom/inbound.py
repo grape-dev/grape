@@ -1,19 +1,3 @@
-"""企微入站翻译 —— 长连接 JSON 帧 → InboundMessage 信封（Issue #1254）。
-
-协议事实（官方文档 /document/path/101463，2026-10 版）：
-  - 信封：{cmd, headers:{req_id}, body}；**body 可能是 JSON 字符串**（钉钉 #1008 教训）；
-  - 消息回调 body：msgid / aibotid / chatid（仅群聊）/ chattype("single"|"group") /
-    from.userid / msgtype(text|image|mixed|voice|file|video) / 对应类型子结构；
-  - 事件回调 body：msgtype="event" + event.eventtype（enter_chat / template_card_event /
-    feedback_event / disconnected_event）；
-  - 媒体：image/file/video 子结构带 {url, aeskey}，url **5 分钟有效**、aeskey 每条唯一
-    （AES-256-CBC / PKCS#7 补至 32 字节 / IV=aeskey 前 16 字节）；
-  - 语音：企微侧已转文字，voice.content 直接是转写文本（不下载、不解密）。
-
-BindingKey（§5.2 企微行）= chatid（群聊）/ from.userid（单聊，企微单聊无 chatid）。
-附件两跳（P4）：本模块只产出 MediaItem 引用，下载在 channel 收帧时同步完成
-（URL 5 分钟过期，不能延后），理解仍在 worker 侧。
-"""
 from __future__ import annotations
 
 import json
@@ -46,7 +30,7 @@ EVENT_DISCONNECTED = "disconnected_event"
 
 _MSG_TYPE_MAP = {
     "text": MsgType.TEXT,
-    "voice": MsgType.TEXT,      # 企微转写文本 → 纯文本（不下载音频）
+    "voice": MsgType.TEXT,
     "image": MsgType.IMAGE,
     "mixed": MsgType.TEXT,
     "file": MsgType.FILE,
@@ -56,7 +40,6 @@ _MSG_TYPE_MAP = {
 
 @dataclass(frozen=True)
 class MediaItem:
-    """入站媒体引用（url + 独立 aeskey，5 分钟有效 → 必须收帧即下载）。"""
 
     type: MsgType
     url: str
@@ -64,10 +47,8 @@ class MediaItem:
     filename: str = ""
 
 
-# ---------------------------------------------------------------- 帧解析
 
 def parse_frame(raw: Any) -> dict:
-    """任意输入 → dict 帧（非法帧返回 {}，绝不抛异常给接收循环）。"""
     if isinstance(raw, dict):
         return raw
     if isinstance(raw, (bytes, bytearray)):
@@ -88,7 +69,6 @@ def parse_frame(raw: Any) -> dict:
 
 
 def _as_dict(value: Any) -> dict:
-    """body / 子结构容错：dict 直接用；JSON 字符串先 loads（字符串信封是真实形态）。"""
     if isinstance(value, dict):
         return value
     if isinstance(value, str):
@@ -112,17 +92,11 @@ def frame_cmd(payload: dict) -> str:
 
 
 def is_ack_frame(payload: dict) -> bool:
-    """ack（订阅/发送/上传的响应）：无 cmd、带 errcode、headers.req_id 透传。"""
     return (not frame_cmd(payload)) and ("errcode" in (payload or {}))
 
 
-# ---------------------------------------------------------------- 媒体
 
 def media_items(payload: dict) -> list[MediaItem]:
-    """帧 → 待下载媒体列表（图片/文件/视频；图文混排逐项；语音不是媒体）。
-
-    顺序即 inline_index 顺序：失败时不得移位（multica 陷阱 7）。
-    """
     body = frame_body(payload)
     msgtype = str(body.get("msgtype") or "")
     items: list[MediaItem] = []
@@ -152,10 +126,8 @@ def media_items(payload: dict) -> list[MediaItem]:
     return items
 
 
-# ---------------------------------------------------------------- 文本
 
 def _chat_type_of(value: Any) -> ChatType:
-    # 企微 chattype 是字符串 "single" / "group"（不是 1/2）
     return ChatType.GROUP if str(value or "").strip().lower() == "group" else ChatType.P2P
 
 
@@ -185,14 +157,6 @@ _MENTION_RE = re.compile(r"^@(?P<name>\S+?)(?:\s+(?P<rest>.*))?$", re.S)
 
 
 def strip_mention(text: str, bot_name: str = "") -> tuple[str, bool]:
-    """群内 @ 前缀剥离 → (正文, 是否 @ 了机器人)。
-
-    官方群聊正文形如 "@RobotA hello"（@ 后面紧跟机器人显示名，无独立 mention 字段）；
-    `bot_name` 可用时必须匹配该名字，否则「@其他人」会被误当成 @ 机器人派发。
-    `bot_name` 为空时无法校验身份（企微未下发机器人名），保持旧口径「首 token 是 @ 即
-    视为 @ 机器人」——官方仅在群内 @ 机器人时回调，兼容无名字配置的存量部署。
-    分隔符按 `\\s` 处理（全角空格/不间断空格同样适用），剥离后为空 → 视为「只 @ 没说话」。
-    """
     if not text.startswith("@"):
         return text, False
     match = _MENTION_RE.match(text)
@@ -218,7 +182,6 @@ def _chat_id(body: dict, chat_type: ChatType, sender: str) -> str:
     chatid = str(body.get("chatid") or "")
     if chatid:
         return chatid
-    # 单聊企微不下发 chatid → 用 sender userid 作为路由主体（§5.2）
     return sender if chat_type == ChatType.P2P else ""
 
 
@@ -228,7 +191,6 @@ def _media_refs(items: list[MediaItem], media_keys: list[str] | None) -> list[Me
     for idx, item in enumerate(items):
         key = keys[idx] if idx < len(keys) else ""
         if not key:
-            # 下载失败：记日志、跳过该附件，**不移位**后续索引
             log.warning("[wecom] media download missing (type=%s url=%s)",
                         item.type.value, item.url[:60])
             continue
@@ -236,15 +198,9 @@ def _media_refs(items: list[MediaItem], media_keys: list[str] | None) -> list[Me
     return refs
 
 
-# ---------------------------------------------------------------- 消息帧
 
 def event_to_inbound(payload: dict, *, media_keys: list[str] | None = None,
                      bot_name: str = "") -> InboundMessage | None:
-    """aibot_msg_callback → InboundMessage；其他帧（事件/ack）返回 None。
-
-    解析绝不抛异常：任何结构异常 → 记日志返回 None（channel 层计数
-    `parse_fail`，接收循环不能因单帧坏数据猝死）。
-    """
     try:
         if frame_cmd(payload) != CMD_MSG_CALLBACK:
             return None
@@ -270,7 +226,6 @@ def event_to_inbound(payload: dict, *, media_keys: list[str] | None = None,
         if chat_type == ChatType.GROUP:
             text, mentioned = strip_mention(raw_text, bot_name)
             items = media_items(payload)
-            # 群聊只认 @：@ 了（哪怕只 @ 不说话）或纯媒体消息（企微 @ 图片不带文本）才派发
             addressed = mentioned or (not raw_text and bool(items))
 
         msg_type = _MSG_TYPE_MAP.get(str(body.get("msgtype") or ""), MsgType.UNKNOWN)
@@ -284,7 +239,6 @@ def event_to_inbound(payload: dict, *, media_keys: list[str] | None = None,
         items = media_items(payload)
         refs = _media_refs(items, media_keys)
         if items and not refs:
-            # 有媒体但一个都没落地：不静默 —— 明确告知解析层缺失
             log.warning("[wecom] all media downloads failed (msgid=%s items=%d)",
                         msg_id, len(items))
 
@@ -305,21 +259,14 @@ def event_to_inbound(payload: dict, *, media_keys: list[str] | None = None,
             addressed_to_bot=addressed,
             raw=dict(payload),
         )
-    except Exception as e:  # 解析异常绝不穿透接收循环
+    except Exception as e:
         log.warning("[wecom] inbound parse failed: %r", e)
         return None
 
 
-# ---------------------------------------------------------------- 卡片事件
 
 def template_card_event_to_inbound(payload: dict,
                                    media_keys: list[str] | None = None) -> InboundMessage | None:
-    """template_card_event → InboundMessage(CARD_ACTION)。
-
-    event_key 是渲染期写入的 `action_payload` 序列化（{"cmd": "/bind 2"}），
-    这里解回成 `/xxx n` 命令串，走**同一份** `_handle_selection` 路径；
-    同时把结构化载荷放进 raw["action_value"]（wiring 的 _raw_card_context 直接读）。
-    """
     try:
         if frame_cmd(payload) != CMD_EVENT_CALLBACK:
             return None
@@ -343,7 +290,6 @@ def template_card_event_to_inbound(payload: dict,
         sender = _sender_id(body)
         chat_id = _chat_id(body, chat_type, sender)
         if not chat_id:
-            # 缺 chat 信息不猜测（无路由无法回卡）
             log.warning("[wecom] card event without route (msgid=%s)", msg_id)
             return None
 
@@ -373,7 +319,6 @@ def template_card_event_to_inbound(payload: dict,
         return None
 
 
-# ---------------------------------------------------------------- 出站帧
 
 def build_subscribe_frame(bot_id: str, secret: str, req_id: str) -> dict:
     return {"cmd": CMD_SUBSCRIBE, "headers": {"req_id": req_id},
@@ -385,7 +330,6 @@ def build_ping_frame(req_id: str) -> dict:
 
 
 def is_disconnect_event(payload: dict) -> bool:
-    """disconnected_event：同一机器人新连接订阅成功 → 服务端踢掉旧连接。"""
     if frame_cmd(payload) != CMD_EVENT_CALLBACK:
         return False
     body = frame_body(payload)

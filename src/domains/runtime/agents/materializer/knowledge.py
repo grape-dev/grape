@@ -151,13 +151,13 @@ class KnowledgeMaterializer:
     独立类，不依赖 SkillMaterializer。
     依赖 FileSink 接口（Bridge），不直接碰 sandbox。
 
-    物化目标：
-    - project_info_files → sink.repo_dir/.project-info/
-    - knowledge_files → sink.repo_dir/.knowledge/
+    物化目标（Issue #5452：repo 外资产目录优先，sink 未提供时回退 repo 根）：
+    - project_info_files → sink.project_info_dir/（= /home/user/.grape-assets/project-info）
+    - knowledge_files → sink.knowledge_dir/（= /home/user/.grape-assets/knowledge）
 
-    占位符替换在 materialize() 内部完成：
-    - {{PROJECT_INFO_DIR}} → repo_dir/.project-info
-    - {{KNOWLEDGE_DIR}} → repo_dir/.knowledge
+    占位符替换在 materialize() 内部完成，取值与物化目标同源：
+    - {{PROJECT_INFO_DIR}} → sink.project_info_dir
+    - {{KNOWLEDGE_DIR}} → sink.knowledge_dir
 
     无论物化是否成功，都替换占位符。
     永远不抛异常（best-effort）。
@@ -196,9 +196,9 @@ class KnowledgeMaterializer:
         from .skill import MaterializeStage
 
         repo_dir = self._sink.repo_dir
-
-        # project-info（baseline + member）
-        proj_dir = f"{repo_dir}/.project-info"
+        # Issue #5452：资产目录取 sink 暴露的 repo 外路径；未提供（DevBox 等旧
+        # sink）时回退 repo 根，保持既有行为不漂移。
+        proj_dir = getattr(self._sink, "project_info_dir", "") or f"{repo_dir}/.project-info"
         try:
             proj_files = json.loads(task.get("project_info_files") or "{}")
             proj_urls = json.loads(task.get("project_info_file_urls") or "{}")
@@ -210,7 +210,7 @@ class KnowledgeMaterializer:
         prompt = prompt.replace("{{PROJECT_INFO_DIR}}", proj_dir)
 
         # knowledge（agent 沉淀）
-        know_dir = f"{repo_dir}/.knowledge"
+        know_dir = getattr(self._sink, "knowledge_dir", "") or f"{repo_dir}/.knowledge"
         try:
             know_files = json.loads(task.get("knowledge_files") or "{}")
             know_urls = json.loads(task.get("knowledge_file_urls") or "{}")

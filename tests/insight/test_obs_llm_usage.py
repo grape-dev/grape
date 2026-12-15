@@ -320,6 +320,48 @@ def test_record_usage_skips_all_zero_records():
     _cleanup(tid)
 
 
+def test_record_usage_empty_model_normalized_to_unknown():
+    """Issue #6456 口径调整：空模型名归一 unknown 字面量（空串在页面上不显示内容、
+    感知不到缺数据）；幂等重试不翻倍。"""
+    tid = "t_test_empty_model"
+    _make_task(tid)
+    recs = [{"model": "", "input": 10, "output": 2, "turn": 0}]
+    assert lu.record_usage(tid, recs, source="aishell") == 1
+    rows = _rows(tid)
+    assert len(rows) == 1
+    assert rows[0]["model_key"] == "unknown" and rows[0]["model_raw"] == ""
+    # 幂等键稳定：重试命中同一行覆盖，不新增第二行
+    assert lu.record_usage(tid, recs, source="aishell") == 1
+    assert len(_rows(tid)) == 1
+    _cleanup(tid)
+
+
+def test_record_usage_missing_model_key_same_record_distinct_turns():
+    """缺模型名的多条记录靠 turn 区分幂等键——token 都落行，不互相覆盖（Issue #6456）。"""
+    tid = "t_test_empty_model_turns"
+    _make_task(tid)
+    recs = [{"model": "", "input": 10, "turn": 1}, {"model": "", "input": 30, "turn": 2}]
+    assert lu.record_usage(tid, recs, source="aishell") == 2
+    rows = _rows(tid)
+    assert len(rows) == 2
+    assert sum(r["input_tokens"] for r in rows) == 40
+    assert {r["model_key"] for r in rows} == {"unknown"}   # 统一归一 unknown
+    _cleanup(tid)
+
+
+def testmodel_unknown_sentinel_single_source():
+    """Issue #6456：哨兵单源——写侧归一、读取侧 effective_model、runtime 采集侧
+    共用同一常量，任一处漂移（拼写/大小写）会被本用例锁红。"""
+    assert lu.MODEL_UNKNOWN == "unknown"
+    assert lu.effective_model("", "") == lu.MODEL_UNKNOWN
+    from src.domains.insight.public import model_unknown as public_unknown
+    assert public_unknown() == lu.MODEL_UNKNOWN
+    from src.domains.runtime.engine.usage_collect import model_unknown
+    assert model_unknown() == lu.MODEL_UNKNOWN
+    from src.domains.runtime.engine.agent import _usage_payload
+    assert _usage_payload({"input": 1})["model"] == lu.MODEL_UNKNOWN
+
+
 def test_attribution_comes_from_task_not_from_caller():
     """归属维度由主控反查 agent_tasks，上报方伪造的 repo_key/user_id 一律被忽略。"""
     tid = "t_test_attr"
@@ -411,6 +453,116 @@ def test_opencode_adapter_aggregates_session_and_respects_watermark(tmp_path, mo
     assert sum(g["input"] for g in got2) == 1500
 
 
+def test_opencode_v2_adapter_reads_session_message_and_model_id(tmp_path):
+    """opencode 2.x 写 session_message(type=assistant, data.model.id)，旧 message 表同 id 不重复计入。"""
+    db_path = str(tmp_path / "opencode.db")
+    _tmp_sqlite([
+        "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)",
+        "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER,"
+        " time_created INTEGER, time_updated INTEGER, data TEXT)",
+    ], db_path)
+
+    def _sm(mid, sid, typ, ts, data):
+        return ("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                (mid, sid, typ, ts, ts, ts, json.dumps(data)))
+
+    v2 = {"model": {"id": "glm-5.3", "providerID": "zhipu"},
+          "tokens": {"input": 500, "output": 25, "reasoning": 5,
+                     "cache": {"read": 700, "write": 0}}, "cost": 0.02}
+    conn = sqlite3.connect(db_path)
+    for args in [
+        _sm("s_v2", "ses_new", "assistant", 150, v2),
+        _sm("s_user", "ses_new", "user", 160, {"tokens": {"input": 999}}),
+        _sm("s_old", "ses_new", "assistant", 50, v2),
+    ]:
+        conn.execute(args[0], args[1])
+    # 迁移残留：旧 message 表复制了同一条 2.x 消息（同 id），不应重复计入。
+    conn.execute("INSERT INTO message VALUES (?,?,?,?)",
+                 ("s_v2", "ses_new", 150, json.dumps(
+                     {"modelID": "glm-5.3", "providerID": "zhipu",
+                      "tokens": {"input": 5000, "output": 250}})))
+    conn.commit()
+    conn.close()
+
+    col = uc.UsageCollector("opencode", session_id="ses_new", opencode_db=db_path)
+    col.start()
+    assert col._baseline == {"opencode": 160}
+
+    col._baseline = {"opencode": 100}
+    got = col.finish()
+    assert len(got) == 1
+    assert got[0]["model"] == "glm-5.3" and got[0]["provider"] == "zhipu"
+    assert got[0]["input"] == 500 and got[0]["output"] == 25
+    assert got[0]["reasoning"] == 5 and got[0]["cache_read"] == 700
+    assert got[0]["cost_usd"] == 0.02
+
+
+def test_opencode_v2_adapter_counts_compaction_usage(tmp_path):
+    """opencode 2.x 的 compaction 行同样带 tokens/cost（上游 CompactionUsage），只取 assistant 会少计。"""
+    db_path = str(tmp_path / "opencode.db")
+    _tmp_sqlite([
+        "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER,"
+        " time_created INTEGER, time_updated INTEGER, data TEXT)",
+    ], db_path)
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                 ("s_asst", "ses_new", "assistant", 1, 150, 150, json.dumps(
+                     {"model": {"id": "glm-5.3", "providerID": "zhipu"},
+                      "tokens": {"input": 500, "output": 25}, "cost": 0.02})))
+    # 压缩请求自身的一次模型调用：压缩跑在独立上下文，data 无 model，但仍计 tokens/cost。
+    conn.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                 ("s_compact", "ses_new", "compaction", 2, 160, 160, json.dumps(
+                     {"tokens": {"input": 900, "output": 40}, "cost": 0.5})))
+    conn.commit()
+    conn.close()
+
+    col = uc.UsageCollector("opencode", session_id="ses_new", opencode_db=db_path)
+    col._baseline = {"opencode": 100}
+    got = {(g["model"] or "unknown"): g for g in col.finish()}
+    assert got["glm-5.3"]["input"] == 500 and got["glm-5.3"]["cost_usd"] == 0.02
+    assert got["unknown"]["input"] == 900 and got["unknown"]["output"] == 40
+    assert got["unknown"]["cost_usd"] == 0.5
+
+
+def test_opencode_adapter_skips_usage_when_watermark_unavailable(tmp_path):
+    """水位查询失败（schema 缺列）时不得归零：归零会把全库历史算成本次用量。"""
+    db_path = str(tmp_path / "opencode.db")
+    # 缺 time_created 列 → MAX(time_created) 抛 OperationalError。
+    _tmp_sqlite(["CREATE TABLE message (id TEXT, session_id TEXT, data TEXT)"], db_path)
+
+    col = uc.UsageCollector("opencode", session_id="ses_new", opencode_db=db_path)
+    col.start()
+    assert col._baseline == {"opencode": -1}
+    assert col.finish() == []
+
+def test_opencode_model_id_falls_back_to_model_field(tmp_path, monkeypatch):
+    """Issue #6456：modelID 缺失回落 model（对象 id / 裸串），都缺才归一 unknown。"""
+    db_path = str(tmp_path / "opencode.db")
+    _tmp_sqlite([
+        "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)",
+    ], db_path)
+    rows = [
+        {"model": {"id": "glm-5.3"}, "providerID": "p",
+         "tokens": {"input": 10, "output": 2}},          # 对象 id
+        {"model": "deepseek-v4", "providerID": "p",
+         "tokens": {"input": 20, "output": 4}},           # 裸串
+        {"providerID": "p", "tokens": {"input": 1, "output": 1}},  # 都缺
+    ]
+    conn = sqlite3.connect(db_path)
+    for i, obj in enumerate(rows):
+        conn.execute("INSERT INTO message VALUES (?,?,?,?)",
+                     (f"m{i}", "ses_fb", i + 1, json.dumps(obj)))
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(uc, "_opencode_db_path", lambda: db_path)
+    col = uc.UsageCollector("opencode", session_id="ses_fb", opencode_db=db_path)
+    got = {r["model"]: r for r in col.finish()}
+    assert got["glm-5.3"]["input"] == 10
+    assert got["deepseek-v4"]["input"] == 20
+    assert got["unknown"]["input"] == 1
+
+
 def test_hermes_adapter_takes_delta_not_sum(tmp_path, monkeypatch):
     """hermes 的 session_model_usage 是累计值：取差值，SUM 会把历史任务重复计入。"""
     db_path = str(tmp_path / "state.db")
@@ -479,6 +631,27 @@ def test_hwcloud_adapter_falls_back_when_log_rotated(tmp_path, monkeypatch):
                                "prompt_tokens": 10, "completion_tokens": 2}) + "\n")
     got = col.finish()
     assert len(got) == 1 and got[0]["input"] == 10
+
+
+def test_hwcloud_adapter_missing_model_normalized_to_unknown(tmp_path, monkeypatch):
+    """Issue #6456 口径调整：缺 model 字段的日志行聚合到 unknown 键，记录 model 归一 unknown。"""
+    cwd = "/tmp/fake-hw-no-model"
+    iso = tmp_path / uc._cwd_hash(cwd)
+    (iso / "logs").mkdir(parents=True)
+    log = iso / "logs" / "hwcloud.log"
+    log.write_text("x" * 100 + "\n")
+    monkeypatch.setattr(uc, "_hwcloud_iso_home", lambda c: str(iso))
+    col = uc.UsageCollector("hwcloud", cwd=cwd)
+    col.start()
+    with log.open("a") as f:
+        f.write(json.dumps({"msg": "agent end", "prompt_tokens": 40,
+                            "completion_tokens": 4}) + "\n")
+        f.write(json.dumps({"msg": "agent end", "prompt_tokens": 60,
+                            "completion_tokens": 6}) + "\n")
+    got = col.finish()
+    assert len(got) == 1, "缺模型的两行归到同一 unknown 键聚合"
+    assert got[0]["model"] == "unknown"
+    assert got[0]["input"] == 100 and got[0]["turn"] == 2
 
 
 def test_codex_usage_fed_from_event_stream():

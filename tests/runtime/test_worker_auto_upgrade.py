@@ -238,16 +238,56 @@ class TestWorkerAutoUpgrade:
         assert r2 is False
 
     def test_perform_upgrade_success_returns_true(self):
-        """_perform_upgrade install-worker.sh rc=0 时返回 True（等待重启）。"""
+        """_perform_upgrade install-worker.sh rc=0 时返回 True（等待重启）。
+
+        同时断言升级 argv 必须携带 --dir 且等于本实例安装目录（install 目录
+        不由 whoami 派生，不传则装进默认目录、旧 unit 指旧目录死掉）。
+        """
+        _calls = []
         async def _run():
-            with patch("asyncio.to_thread", new=AsyncMock(side_effect=[
-                MagicMock(returncode=0, stderr=""),  # curl download
-                MagicMock(returncode=0, stderr=""),  # bash install-worker.sh
-            ])), patch("tempfile.mkstemp", return_value=(999, "/tmp/fake_upgrade_test.sh")), \
-                 patch("os.close"), patch("os.unlink"), patch("os.path.exists", return_value=False):
+            def _capture(fn, *a, **k):
+                if a and isinstance(a[0], list):
+                    _calls.append(a[0])
+                return MagicMock(returncode=0, stderr="")
+            async def _to_thread(fn, *a, **k):
+                return _capture(fn, *a, **k)
+            # isfile(VERSION) 判安装形态（F4）：安装根带 VERSION → 传 --dir；
+            # 源码裸跑（无 VERSION）→ 不传（防止把包解进源码树）。
+            _exists = lambda p: p == "/opt/grape-upg-x/VERSION"
+            with patch("asyncio.to_thread", new=_to_thread), \
+                 patch("tempfile.mkstemp", return_value=(999, "/tmp/fake_upgrade_test.sh")), \
+                 patch("os.close"), patch("os.unlink"), patch("os.path.exists", new=_exists), \
+                 patch("os.path.isfile", new=_exists), \
+                 patch.dict("os.environ", {"RUNTIME_INSTALL_DIR": "/opt/grape-upg-x"}):
                 return await ra._perform_upgrade("http://server", "rta_test")
         result = asyncio.run(_run())
         assert result is True
+        cmd = _calls[-1] if _calls else []
+        assert "--dir" in cmd, f"upgrade argv missing --dir: {cmd}"
+        i = cmd.index("--dir")
+        assert cmd[i + 1] == "/opt/grape-upg-x", f"upgrade --dir != own install dir: {cmd}"
+
+    def test_perform_upgrade_bare_run_omits_dir(self):
+        """源码裸跑（安装根无 VERSION）不得补传 --dir——防止把包解进源码树。"""
+        _calls = []
+        async def _run():
+            def _capture(fn, *a, **k):
+                if a and isinstance(a[0], list):
+                    _calls.append(a[0])
+                return MagicMock(returncode=0, stderr="")
+            async def _to_thread(fn, *a, **k):
+                return _capture(fn, *a, **k)
+            with patch("asyncio.to_thread", new=_to_thread), \
+                 patch("tempfile.mkstemp", return_value=(999, "/tmp/fake_upgrade_test.sh")), \
+                 patch("os.close"), patch("os.unlink"), \
+                 patch("os.path.exists", return_value=False), \
+                 patch("os.path.isfile", return_value=False), \
+                 patch.dict("os.environ", {"RUNTIME_INSTALL_DIR": "/opt/grape-upg-x"}):
+                return await ra._perform_upgrade("http://server", "rta_test")
+        result = asyncio.run(_run())
+        assert result is True
+        cmd = _calls[-1] if _calls else []
+        assert "--dir" not in cmd, f"bare-run upgrade must not pass --dir (would extract into the source tree): {cmd}"
 
     def test_perform_upgrade_install_failure_returns_false(self):
         """_perform_upgrade install-worker.sh rc!=0 时返回 False。"""
@@ -488,9 +528,19 @@ class TestNormalizeWorkerVersion:
 class TestReadLocalWorkerVersion:
     """_read_local_worker_version 路径选择测试（与 install-worker.sh 一致）。"""
 
+    # 宿主环境可能带事实键（os_adapter.config_dir 的最高优先级 override）——
+    # 不清则 _read_local_worker_version 的路径断言随宿主漂移必红。
+    @pytest.fixture(autouse=True)
+    def _clear_config_dir_override(self, monkeypatch):
+        monkeypatch.delenv("GRAPE_WORKER_CONFIG_DIR", raising=False)
+        monkeypatch.delenv("GRAPE_CONFIG_DIR", raising=False)
+
     def test_root_reads_etc_grape(self):
         """root 模式读取 /etc/grape/worker.version。"""
-        with patch("src.domains.runtime.engine.agent.os.geteuid", return_value=0), \
+        # root 的共享路径口径只对「root 安装形态」生效（RUNTIME_INSTALL_DIR=默认目录
+        # /opt/grape）；root 源码裸跑（无 VERSION 的非默认目录）回落 ~/.grape。
+        with patch.dict("os.environ", {"RUNTIME_INSTALL_DIR": "/opt/grape"}), \
+             patch("src.domains.runtime.engine.agent.os.geteuid", return_value=0), \
              patch("builtins.open", create=True) as m_open:
             m_open.return_value.__enter__.return_value.read.return_value = "git-root-ver\n"
             result = ra._read_local_worker_version()
@@ -509,7 +559,8 @@ class TestReadLocalWorkerVersion:
 
     def test_root_mode_env_override(self):
         """RUNTIME_ROOT_MODE=1 时读取 /etc/grape/worker.version（即使非 root）。"""
-        with patch.dict("os.environ", {"RUNTIME_ROOT_MODE": "1"}), \
+        # 同上：root 共享路径口径要求 root 安装形态（默认目录）。
+        with patch.dict("os.environ", {"RUNTIME_ROOT_MODE": "1", "RUNTIME_INSTALL_DIR": "/opt/grape"}), \
              patch("src.domains.runtime.engine.agent.os.geteuid", return_value=1000), \
              patch("builtins.open", create=True) as m_open:
             m_open.return_value.__enter__.return_value.read.return_value = "git-root-ver\n"

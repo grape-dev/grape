@@ -1,11 +1,3 @@
-"""Telegram 适配器（Issue #1613，设计文档 docs/weekly-09/im-telegram-adapter-design.md）。
-
-依赖铁律（docstring 声明即契约）：
-  1. 只 import im_channel，永不 import im_engine 内部；
-  2. 平台语义（getUpdates / InlineKeyboardMarkup / callback_data 64B / HTML parse_mode）
-     只在本包出现；
-  3. 核心不读 raw——本包负责把 raw 翻译成强类型信封。
-"""
 from .cards import (
     MAX_BUTTONS,
     MAX_BUTTONS_PER_ROW,

@@ -1,22 +1,15 @@
-"""A2A 派发 context 基准 sha 与交付 sha（GRAPE_DELIVERY_SHA）对齐（Issue #5108）。
-
-背景：PR #39 在 A2A 排队期间 head 前进两次（477b9aa → 93e2800），交办 payload 的
-context 文本仍写「以 477b9aa 为基准」，而 QA 工位注入的 ``GRAPE_DELIVERY_SHA`` 已是
-93e2800。文本与字段分属两个提交且未标注以何者为准，QA 只能按 context 做锚点校对，
-前两轮锚点不一致显式失败、未产出 finding（空跑）。
-
-本模块在**真正派发时**（run_a2a_dispatch，覆盖正常与排队 drain 两条路径）解析当前
-PR head 作为交付 sha，并把 context 文本里的基准 sha 重写成它；解析失败时保留历史
-context，但写入权威标注。事件 payload 落库 ``context_sha`` / ``delivery_sha`` 及来源、
-时点，供事件详情回显与下游判定。
-"""
 from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
 
-# Issue #5981（Standards）：与 review_anchor.same_commit 去重，统一唯一实现。
-from src.domains.runtime.engine.review_anchor import same_commit as _same_commit
+from src.kernel.sha_snapshot import (
+    ERROR_NO_BASE_SHA, ERROR_TARGET_BRANCH_UNRESOLVED,
+    SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD, SNAPSHOT_REF_FIELD,
+    SNAPSHOT_SOURCE_FIELD, SOURCE_API, SOURCE_BRANCH_TIP,
+    SOURCE_EXISTING_SNAPSHOT, SOURCE_UNRESOLVED,
+    resolved_snapshot_fields, same_commit as _same_commit, snapshot_fields,
+)
 
 CONTEXT_SHA_SOURCE = "a2a.context"
 DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
@@ -62,7 +55,6 @@ except Exception as _e:  # noqa: BLE001
 
 
 def _metrics_sha_inc(operation: str, outcome: str) -> None:
-    """埋点失败不改变对齐判定（Metrics 不可用 = 降级观测）。"""
     if _a2a_sha_authority_total is not None:
         try:
             _a2a_sha_authority_total.labels(operation=operation, outcome=outcome).inc()
@@ -79,11 +71,6 @@ _BASIS_HINTS = ("为基准", "基准", "base", "head", "sha", "commit", "提交"
 
 
 def extract_reference_sha(context: str) -> str:
-    """从 context 文本提取被当作基准的 sha（无则空串）。
-
-    优先选择「<sha> ... 为基准/基准/base/head/sha/commit/提交」中的 token；找不到
-    语义线索时退回第一个 sha 样 token。返回原文形态（短 sha 保持短，不擅自补齐）。
-    """
     text = str(context or "")
     if not text:
         return ""
@@ -95,42 +82,80 @@ def extract_reference_sha(context: str) -> str:
         tail = lowered[match.end():match.end() + 12]
         if any(hint in tail for hint in _BASIS_HINTS):
             return match.group(0)
-    return matches[0].group(0)
+    return ""
 
 
-def _same_commit(left: str, right: str) -> bool:
-    """短/全 sha 判同一提交（Issue #5514 QA：统一委托 kernel.sha_snapshot）。"""
-    from src.kernel.sha_snapshot import same_commit
-    return same_commit(left, right)
 
 
 def reconcile_context_sha(context: str, delivery_sha: str) -> dict:
-    """把 context 基准 sha 对齐到 delivery sha。
-
-    - 上下文里没有 sha → 不重写；
-    - 基准 sha 已指向 delivery_sha（短 sha 前缀匹配）→ 不重写；
-    - 否则把该基准 sha 的全部出现替换为 delivery_sha（交付 sha 全长度，消除歧义）。
-
-    返回 ``{context, context_sha, context_sha_original, rewritten}``。
-    """
     text = str(context or "")
     original = extract_reference_sha(text)
     target = (delivery_sha or "").strip()
-    if not original or not target:
+    if not original:
         _metrics_sha_inc("reconcile", "no_reference")
-        return {"context": text, "context_sha": original,
-                "context_sha_original": "", "rewritten": False}
-    if _same_commit(original, target):
+        return {"context": text, "context_sha": "", "context_sha_original": ""}
+    if target and _same_commit(original, target):
         _metrics_sha_inc("reconcile", "aligned")
         return {"context": text, "context_sha": original,
-                "context_sha_original": "", "rewritten": False}
-    # 只替换被识别为基准的那个 token，不碰正文里的其它提交号。
-    new_text = re.sub(
-        r"(?<![0-9A-Za-z])" + re.escape(original) + r"(?![0-9A-Za-z])",
-        target, text)
-    _metrics_sha_inc("reconcile", "rewritten")
-    return {"context": new_text, "context_sha": target,
-            "context_sha_original": original, "rewritten": True}
+                "context_sha_original": ""}
+    _metrics_sha_inc("reconcile", "preserved")
+    return {"context": text, "context_sha": original,
+            "context_sha_original": original}
+
+
+def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
+                            pr_base_ref: str = "", target_branch: str = "",
+                            existing_base_sha: str = "",
+                            existing_base_ref: str = "",
+                            resolved_at: str = "",
+                            branch_resolver=None) -> dict:
+    """按确定性优先级解析目标 base sha（Issue #6609）。
+
+    优先级：PR ``base.sha`` → 目标分支 tip → 已有快照。命中返回
+    ``resolved_snapshot_fields``（已清除 unresolved/error）；全部失败返回显式错误码
+    （``target_branch_unresolved`` / ``target_branch_not_found`` / ``vcs_unreachable``
+    / ``repo_not_found``），**不回落到仓库默认分支**。
+
+    ``branch_resolver(repo_key, branch) -> {sha, ref, source, error}`` 可注入，
+    默认 ``repogit.resolve_branch_tip_sha``；纯逻辑便于测试。
+    """
+    stamp = str(resolved_at or "").strip() or datetime.now(timezone.utc).isoformat()
+    ref = str(target_branch or pr_base_ref or "").strip()
+    pr_sha = str(pr_base_sha or "").strip()
+    if pr_sha:
+        return resolved_snapshot_fields(
+            pr_sha, str(pr_base_ref or ref).strip(), SOURCE_API, stamp)
+    branch_error = ""
+    if ref:
+        _resolver = branch_resolver
+        if _resolver is None:
+            try:
+                from src.domains.runtime.engine.repogit import (
+                    resolve_branch_tip_sha as _resolver,
+                )
+            except Exception:  # noqa: BLE001 - 导入失败按不可达显式返回
+                _resolver = None
+                branch_error = "vcs_unreachable"
+        if _resolver is not None:
+            try:
+                tip = _resolver(repo_key, ref) or {}
+            except Exception as exc:  # noqa: BLE001 - 解析异常不抛给派发链
+                tip = {"sha": "", "error": "vcs_unreachable", "detail": str(exc)}
+            if str(tip.get("sha") or "").strip():
+                return resolved_snapshot_fields(
+                    tip["sha"], str(tip.get("ref") or ref).strip(),
+                    str(tip.get("source") or SOURCE_BRANCH_TIP), stamp)
+            branch_error = str(tip.get("error") or "target_branch_not_found")
+    else:
+        branch_error = ERROR_TARGET_BRANCH_UNRESOLVED
+    existing = str(existing_base_sha or "").strip()
+    if existing:
+        return resolved_snapshot_fields(
+            existing, str(existing_base_ref or ref).strip(),
+            SOURCE_EXISTING_SNAPSHOT, stamp)
+    out = snapshot_fields("", ref, source=SOURCE_UNRESOLVED, resolved_at=stamp)
+    out[SNAPSHOT_ERROR_FIELD] = branch_error or ERROR_NO_BASE_SHA
+    return out
 
 
 def build_sha_authority_payload(context: str, pr_number, repo_key: str,
@@ -138,23 +163,24 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
                                 context_generated_at: str = "",
                                 resolved_at: str = "",
                                 resolver=None,
-                                capture_base: bool = False) -> dict:
-    """构造 context/delivery 双 sha 的 payload 字段（含对齐后的 context）。
-
-    仅在「带 PR 号」且「目标是 inspector（qa）或 context 已带 sha」时解析交付 sha，
-    避免给所有 A2A 交办增加一次 PR 查询。解析失败不抛异常：保留历史 context 并
-    写权威标注，派发继续。
-
-    Issue #5514：``capture_base=True`` 时即使目标不是 inspector、context 也无 sha，
-    也解析同一 ``pulls get`` 响应里的目标分支 base sha 并写入 ``target_base_sha``
-    快照（派发卡片必须携带目标 base）。默认 False 保持存量调用行为不变。
-
-    返回：``{context, ...payload fields...}``；不适用时返回 ``{}``。
-    """
+                                capture_base: bool = False,
+                                target_branch: str = "",
+                                existing_base_sha: str = "",
+                                existing_base_ref: str = "",
+                                branch_resolver=None) -> dict:
     text = str(context or "")
     pr = str(pr_number or "").strip()
     if not pr:
-        return {}
+        # Issue #6609：建 PR 类派发卡片（pr_number=0）不再短路；按目标分支 tip /
+        # 已有快照解析 base，失败显式标错误码供 Agent 侧闭环。
+        if not capture_base:
+            return {}
+        resolved = resolve_target_base_sha(
+            repo_key, target_branch=target_branch,
+            existing_base_sha=existing_base_sha,
+            existing_base_ref=existing_base_ref,
+            resolved_at=resolved_at, branch_resolver=branch_resolver)
+        return {"context": text, **resolved}
     context_sha = extract_reference_sha(text)
     try:
         from src.domains.runtime.engine.repogit import is_inspector_agent
@@ -194,16 +220,38 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
         error = f"pr_query_failed: {exc}"
         base_sha, base_ref = "", ""
 
+    base_source = SOURCE_API
+    base_error = ""
+    if capture_base and not base_sha:
+        # Issue #6609：PR base.sha 缺失时按目标分支 tip 解析。仅显式 target_branch
+        # 或调用方注入 branch_resolver 时启用（避免普通 PR 派发多打一次网络）。
+        _fallback_branch = str(target_branch or "").strip()
+        if not _fallback_branch and base_ref and branch_resolver is not None:
+            _fallback_branch = base_ref
+        if _fallback_branch:
+            _resolved = resolve_target_base_sha(
+                repo_key, target_branch=_fallback_branch, resolved_at=resolved,
+                branch_resolver=branch_resolver)
+            _resolved_sha = str(_resolved.get(SNAPSHOT_FIELD) or "").strip()
+            if _resolved_sha:
+                base_sha = _resolved_sha
+                base_ref = str(_resolved.get(SNAPSHOT_REF_FIELD) or _fallback_branch)
+                base_source = str(_resolved.get(SNAPSHOT_SOURCE_FIELD)
+                                  or SOURCE_BRANCH_TIP)
+            else:
+                base_error = str(_resolved.get(SNAPSHOT_ERROR_FIELD)
+                                 or ERROR_NO_BASE_SHA)
+        else:
+            base_error = ERROR_NO_BASE_SHA
+
     reconciled = reconcile_context_sha(text, delivery_sha)
     new_context = reconciled["context"]
     final_context_sha = reconciled["context_sha"]
     original_sha = reconciled["context_sha_original"]
-    rewritten = bool(reconciled["rewritten"])
 
     fields = {
         "context_sha": final_context_sha,
-        "context_sha_source": (CONTEXT_SHA_SOURCE + ":rewritten_to_delivery"
-                               if rewritten else CONTEXT_SHA_SOURCE),
+        "context_sha_source": CONTEXT_SHA_SOURCE,
         "context_sha_generated_at": str(context_generated_at or ""),
         "delivery_sha": delivery_sha,
         "delivery_sha_source": (DELIVERY_SHA_SOURCE_API if delivery_sha
@@ -215,17 +263,18 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
     # Issue #5514：仅派发路径（capture_base=True）写目标 base 快照；默认 False
     # 严格保持存量返回结构不变（不额外产出 target_base_sha="" / source=unresolved）。
     if capture_base:
-        from src.kernel.sha_snapshot import snapshot_fields
-        fields.update(snapshot_fields(base_sha, base_ref, resolved_at=resolved))
+        if base_sha:
+            fields.update(resolved_snapshot_fields(
+                base_sha, base_ref, base_source, resolved_at=resolved))
+        else:
+            fields.update(snapshot_fields(base_sha, base_ref, resolved_at=resolved))
+            fields[SNAPSHOT_ERROR_FIELD] = base_error or ERROR_NO_BASE_SHA
     if delivery_ref:
         fields["delivery_ref"] = delivery_ref
     if original_sha:
         fields["context_sha_original"] = original_sha
     if delivery_sha:
-        if rewritten:
-            # 历史 context 的基准 sha 与交付 sha 不一致 → 已按最新 head 重写，并保留权威口径。
-            fields["sha_authority_note"] = AUTHORITY_NOTE + "（派发时已按最新 PR head 对齐）"
-        elif final_context_sha and _same_commit(final_context_sha, delivery_sha):
+        if final_context_sha and _same_commit(final_context_sha, delivery_sha):
             fields["sha_authority_note"] = ALIGNED_NOTE
         else:
             fields["sha_authority_note"] = AUTHORITY_NOTE
@@ -237,15 +286,13 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
 
 
 def build_event_sha_echo(payload: dict) -> dict | None:
-    """事件详情回显结构：context sha 与 delivery sha（含来源/生成时点）。
-
-    历史事件没有这些字段时返回 None（展示端兼容降级，不伪造）。
-    """
     if not isinstance(payload, dict):
         return None
     keys = ("context_sha", "delivery_sha", "sha_authority_note",
             "context_sha_original", "delivery_sha_error",
-            "target_base_sha", "base_sha_mismatch")
+            "target_base_sha", "target_base_sha_error",
+            "target_base_sha_unresolved", "base_sha_mismatch",
+            "reviewed_head_sha")
     if not any(str(payload.get(k) or "").strip() for k in keys):
         return None
     delivery_sha = str(payload.get("delivery_sha") or "").strip()
@@ -263,12 +310,16 @@ def build_event_sha_echo(payload: dict) -> dict | None:
         "authoritative_sha": ("delivery_sha" if delivery_sha
                               else ("context_sha" if context_sha else "")),
         "authority_note": str(payload.get("sha_authority_note") or ""),
+        # Issue #6675：完成时回写的实际被审 head（含漂移切换后的最终 head）。
+        "reviewed_head_sha": str(payload.get("reviewed_head_sha")
+                                 or payload.get("_reviewed_head_sha") or ""),
         # Issue #5514：目标 base sha 快照与失配标记。
         "target_base_sha": str(payload.get("target_base_sha") or ""),
         "target_base_ref": str(payload.get("target_base_ref") or ""),
         "target_base_sha_source": str(payload.get("target_base_sha_source") or ""),
         "target_base_sha_at": str(payload.get("target_base_sha_at") or ""),
         "target_base_sha_error": str(payload.get("target_base_sha_error") or ""),
+        "target_base_sha_unresolved": bool(payload.get("target_base_sha_unresolved")),
         "base_sha_mismatch": bool(payload.get("base_sha_mismatch")),
         "base_sha_snapshot": str(payload.get("base_sha_snapshot") or ""),
         "base_sha_live": str(payload.get("base_sha_live") or ""),

@@ -66,6 +66,8 @@ def _seed_managed_repo():
 
 
 def _a2a_body(agent="coding", issue_number="7"):
+    # Issue #6586：早退用例需保留即时失败语义，显式声明 queue=false，
+    # 否则未声明 queue 的直投遇引擎不可达会与原断言相反地转持久排队。
     return {
         "agent": agent,
         "payload": {
@@ -74,6 +76,7 @@ def _a2a_body(agent="coding", issue_number="7"):
             "issue_number": issue_number,
             "pr_number": "",
             "context": "issue418 测试 A2A 早退回写",
+            "queue": False,
         },
     }
 
@@ -185,8 +188,10 @@ class TestA2AEarlyExitFailEvent:
         assert status == "failed", f"status 应 failed，实际 {status}"
         assert exit_code == 1, f"exit_code 应 1，实际 {exit_code}"
         assert completed_at, f"completed_at 应非空，实际 {completed_at!r}"
-        assert result and "无可用引擎" in result and "pick_engine=None" in result, \
-            f"result 应含具体原因，实际 {result!r}"
+        # 仓内无 default 场景副本时派发侧以 scene_missing 覆盖无引擎文案，
+        # 两种具体原因都属 #418 要求的可诊断失败，不落裸 failed。
+        assert result and ("无可用引擎" in result or "原因码：scene_missing" in result), \
+            f"result 应含具体失败原因（无可用引擎 / scene_missing），实际 {result!r}"
 
     def test_auto_select_empty_writes_reason(self):
         """早退② auto-select 空集（无在线本机引擎）→ 三字段完整。"""

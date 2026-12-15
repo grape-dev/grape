@@ -8,6 +8,7 @@
 """
 from src.kernel.user_ids import has_user_id
 import asyncio
+import json
 import os
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -21,7 +22,6 @@ from src.kernel.session_manager import (
 )
 
 
-# ===== 需求中心领域逻辑已迁移至 src/api/issues_center（re-export 过渡，tasks-module-refactor）=====
 from src.api.issues_center import (  # noqa: F401
     TaskCloseBody,
     TaskConfirmBody,
@@ -77,7 +77,6 @@ from src.api.issues_center import (  # noqa: F401
     ensure_issue_task,
     resume_issue_task,
 )
-# ===================================================================
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
@@ -161,8 +160,6 @@ def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
                 c.execute("UPDATE issue SET title=? WHERE id=?", (title, task_id))
             if subtask_mode >= 0:
                 c.execute("UPDATE issue SET is_subtask_mode=? WHERE id=?", (subtask_mode, task_id))
-            # 如果传入的 assignee 与现有不同，更新 assignee 并关闭旧 assignee 的任务
-            # （#15 修复：复用已有任务时同步 assignee，防止 assignee 与新建 Issue 不匹配）
             _existing_assignee = ""
             _existing_user_id = 0
             try:
@@ -173,7 +170,6 @@ def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
                     _existing_user_id = _r2[1] or 0
             except Exception:
                 pass
-            # 归属校准：现有值为 0 或「默认/承载账号」且与解析值不一致 → 校准（issue-card-owner-attribution-fix-design.md）
             _DEFAULT_OWNER_UID = 1
             if (has_user_id(user_id) and str(_existing_user_id) in ("0", str(_DEFAULT_OWNER_UID))
                     and str(_existing_user_id) != str(user_id)):
@@ -204,7 +200,6 @@ def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
             db.commit()
             task_id = c.lastrowid
             linked = None
-    # 「去对话」配套：user_id>0 且未关联对话时创建/复用 Issue 会话
     if has_user_id(user_id) and not linked:
         try:
             conv_id = _ensure_task_conversation(user_id, repo_key, issue_number, title, description)
@@ -261,27 +256,22 @@ def _notify_sync(body: TaskNotifyBody, request: Request, user: dict) -> dict:
     _session = _require_session_repo_token(request, body.repo_key)
     _agent_type = _session.get("agent_type", "") or "issue"
 
-    # repo 已托管（repo_key 带前缀）
     from src.domains.mgmt.public import get_all_managed_repos
     managed = {r["repo_key"] for r in get_all_managed_repos()}
     if body.repo_key not in managed:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "仓库未托管"})
 
-    # 责任人若是 bot（grape_bot）→ 视为"接管"：关闭该 issue 用户 active/processing 任务（bot_takeover），
-    # 不建 bot 任务。见 task-lifecycle-design.md §2.3/§3.1。
-    from src.domains.mgmt.public import get_all_bot_usernames  # 跨域走 owner public
+    from src.domains.mgmt.public import get_all_bot_usernames
     if body.assignee in get_all_bot_usernames():
         closed = _close_issue_tasks_bot_takeover(body.repo_key, body.issue_number)
         log.info(f"Task notify: bot_takeover assignee={body.assignee} repo={body.repo_key} issue=#{body.issue_number} closed={closed} (task_id=0)")
         return {"ok": True, "issue_id": 0, "task_id": 0, "conversation_id": "",
                 "message": f"任务已由 {body.assignee} 接管" + (f"（关闭 {closed} 条待处理任务）" if closed else "（无待处理任务）")}
 
-    # 解析 user_id
     user_id = _get_user_id_by_gitcode(body.assignee, body.repo_key)
     if not user_id:
         return {"ok": False, "code": 400, "message": f"责任人 {body.assignee} 未注册平台，无法创建任务"}
 
-    # 换人刷新 + 创建/复用任务
     _close_other_assignee_tasks(body.repo_key, body.issue_number, body.assignee)
     title = _get_issue_title(body.repo_key, body.issue_number)
     task_id = _ensure_assignee_task_card(user_id, body.assignee, body.repo_key, body.issue_number,
@@ -300,7 +290,6 @@ def _notify_sync(body: TaskNotifyBody, request: Request, user: dict) -> dict:
             c.execute("UPDATE issue SET conversation_id=? WHERE id=?", (conv_id, task_id))
             db.commit()
 
-    # 后台仅静态通知（不触发 ChatAgent，§十；立即返回）
     open_id = _get_feishu_open_id(body.assignee, body.repo_key)
     if not open_id:
         log.warning(f"Task notify: assignee={body.assignee} 无飞书 open_id（unified_user_mapping.feishu_open_id 为空），跳过飞书通知 task_id={task_id} issue=#{body.issue_number}")
@@ -332,29 +321,22 @@ class TaskCreateBody(BaseModel):
     assignee: str = ""
     scene_id: str = ""
     is_subtask_mode: int = 0
-    attachments: list[str] = []  # pre-upload 返回的 safe_name 列表，创建时按名单精确关联 pending 附件
+    attachments: list[str] = []
 
 
-# 任务状态迁移规则（Issue #85: 增加 awaiting_input + pending_review）
 
 
-# Issue #51: 任务确认完成 / 取消 / 恢复
 
 
 class TaskSelfCompleteBody(BaseModel):
     task_id: str = ""
     result_text: str = ""
     next_step: str = ""
-    # Issue #5248：轻量交棒——自报完成时直接派发指定下游 agent（不重置/不重跑本节点）。
-    # 与 next_step（自由文本，仅归档）不同，next_hop 是机器可执行的下游意图。
     next_hop: str = ""
-    # 结构化产出（可选）：服务端据此组装结构化 result_text，供下游事件对话/结构化解析识别
     actions: list = []
     conclusion: str = ""
     artifacts: list = []
     issue_summary: str = ""
-    # Issue #2792（#2747 子单4）：外部执行者结论上报（用户态、无 task_id）。
-    # 三件套齐全时按「外部结论」写入对应节点事件，而非收尾执行实例。
     issue_number: int = 0
     node: str = ""
     repository: str = ""
@@ -513,8 +495,6 @@ def _resolve_issue_task_id(repo_key: str, issue_number: str | int,
     try:
         with db_lock:
             c = db.cursor()
-            # Issue #4328：ident 已是平台原生 str|int，禁止再 int() 强转
-            # （gitee 字符串 ident 会 ValueError；INTEGER 亲和对 str 数字等值命中）。
             c.execute("SELECT id FROM issue WHERE repo_key=? AND issue_number=? "
                       "ORDER BY id DESC LIMIT 1", (repo_key, issue_number))
             row = c.fetchone()
@@ -765,7 +745,6 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
     elif is_worker_session(user):
         task_id = user.get("session_key") or ""
     elif body.issue_number and str(body.node or "").strip():
-        # Issue #2792：外部执行者结论上报（用户态、无 task_id、无执行实例）
         return _complete_external_node_report(body, user)
     else:
         task_id = ""
@@ -782,8 +761,6 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
     _repo, _status, _self_reported = row[1], row[2], row[3] or 0
-    # Issue #4362：闸门需完整 task（source=deploy_evidence 校验依赖
-    # skill/prompt/result_text/env_extra/runtime_id，不能只喂 id/repo/status）
     _gate_task = {"id": task_id, "repo_key": _repo, "status": _status,
                   "agent_type": row[4] or "", "issue_id": row[5] or "",
                   "skill": row[6] or "", "prompt": row[7] or "",
@@ -838,7 +815,6 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
                 return {"ok": True, "task_id": task_id, "status": _status,
                         "already": True, "recoverable_from_cascade": False,
                         "lightweight_handoff": _hop}
-            # 取消不提升（单信号下唯不可补挂的终态）；仅回显可恢复线索。
             return {"ok": True, "task_id": task_id, "status": _status, "already": True,
                     "recoverable_from_cascade": False}
         _status = _resumed.get("status") or "queued"
@@ -874,6 +850,32 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
     # 详情页「处理记录与答复结论」为空）。组装口径与外部结论上报共用 `_compose_structured_result`。
     result_text = _compose_structured_result(
         body, f"任务自报完成{(' / ' + body.next_step) if body.next_step else ''}")
+    # Issue #6562：泄漏检测——产出里出现本会话的 tk_ 明文即吊销（泄漏即作废）。
+    # 只删被泄漏的那一枚，不连带同会话其它在跑实例；扫描失败留痕但不阻断完成。
+    try:
+        from src.kernel.auth_sdk.leak_guard import scan_task_output
+        # 扫描面：结构化结果 + 叙述字段（actions/artifacts 里也可能贴日志片段）。
+        _extra = ""
+        try:
+            _extra = json.dumps(
+                {"actions": getattr(body, "actions", None),
+                 "artifacts": getattr(body, "artifacts", None),
+                 "conclusion": getattr(body, "conclusion", ""),
+                 "issue_summary": getattr(body, "issue_summary", "")},
+                ensure_ascii=False, default=str)
+        except Exception:
+            pass
+        _leak_out = scan_task_output(result_text, session_key=str(task_id),
+                                     source="self-complete", extra_text=_extra)
+        if _leak_out.get("hits"):
+            try:
+                # QA O-4：指标调用下沉到域适配层，路由不再跨域直连 insight.observability
+                from src.domains.runtime.engine.auth_metrics import record_token_leak
+                record_token_leak("revoked" if _leak_out.get("revoked") else "unverified")
+            except Exception:  # noqa: BLE001 - 指标失败不影响自报
+                pass
+    except Exception as _lk:  # noqa: BLE001 - 泄漏检查失败不阻断自报
+        log.warning(f"tasks complete: leak scan failed task={task_id}: {_lk}")
     from src.domains.runtime.engine import service as _svc
     # Issue #3604：显式冲正——CAS 覆盖终态 result_text（expected_result_text 必须
     # 与当前存储值一致，冲突 409）；只改 agent_tasks/events 结果存储，不重放副作用。
@@ -915,7 +917,7 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
                         _gate_task, dict(_handoff, attempt=_miss.get("attempt") or 0)):
                     _hg.mark_alerted(_gate_task, _miss.get("attempt") or 0)
                     _miss["notified"] = True
-                try:  # 与流结束路径同口径（A13：升级告警也必须进指标）
+                try:
                     from src.kernel.handoff_metrics import observe_alert
 
                     observe_alert("sent" if _miss["notified"] else "deferred")
@@ -981,7 +983,6 @@ def renew_task_token(task_id: str, request: Request):
     task_id = (task_id or "").strip()
     if not task_id:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 task_id"})
-    # agent_tasks 归 runtime 域：走 owner 域连接（cursor_for），不再进程库直连（A11）。
     from src.kernel.db_registry import cursor_for
     with cursor_for("runtime") as c:
         row = c.execute(
@@ -1071,7 +1072,6 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
     if user.get("repo_key") != _repo:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该任务（仓库作用域不匹配）"})
 
-    # R16.2.2: errors 解析 + error_code 本地化文案映射
     import json as _json
     _raw_errors = row[8] or ""
     _parsed_errors = []
@@ -1083,21 +1083,49 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
     except (ValueError, TypeError):
         _parsed_errors = [_raw_errors]
 
+    from src.kernel.issue_ident import event_seq_domain_fields
     task = {
         "id": row[0], "status": row[6], "agent_type": row[2] or "",
         "skill": row[3] or "", "event_seq": row[4],
+        **event_seq_domain_fields(row[4]),
         "result_text": row[7] or "", "errors": _parsed_errors[:5],
         "exit_code": row[9],
         "started_at": row[10], "completed_at": row[11], "created_at": row[12],
         "repo_key": _repo,
     }
-    # R16.2.2: 映射 error_code 到本地化文案
     from src.domains.insight.public import resolve_error_messages
     task["errors"] = resolve_error_messages(task["errors"])
 
-    # 关联需求（repo_key + 完整 ident）
-    # Issue #4341：不得抠数字串（`#IKXR3B` 曾变 "3"，事件/链接全串号）；
-    # ident 归一转发内核唯一入口。
+    # Issue #6158：提交绑定权威自省（workspace_id + task_sha 三元组 + 可区分状态）。
+    # 绑定行缺失时按任务上下文反推已存在的工作区，并输出 unverified 根因/恢复路径，
+    # 不静默返回 null。
+    try:
+        from src.domains.runtime.engine.commit_binding import (
+            _RECOVERY, REASON_READ_ERROR, commit_binding_view,
+        )
+        _cb = commit_binding_view(
+            task_id, repo_key=_repo, issue_id=row[5] or "",
+            agent_type=row[2] or "")
+        _binding = _cb.get("binding") or {}
+        task["workspace_id"] = _binding.get("workspace_id") or ""
+        task["task_sha"] = _binding.get("task_sha") or ""
+        task["head_ref"] = _binding.get("head_ref") or ""
+        task["base_ref"] = _binding.get("base_ref") or ""
+        task["workspace_id_source"] = _cb.get("workspace_id_source") or ""
+        task["runtime_binding"] = _cb.get("runtime_binding") or "unverified"
+        task["runtime_binding_reason"] = _cb.get("runtime_binding_reason") or ""
+        task["runtime_binding_recovery"] = _cb.get("runtime_binding_recovery") or ""
+    except Exception as _cb_e:
+        log.warning(f"tasks/current: commit binding enrich failed for {task_id}: {_cb_e}")
+        task.setdefault("workspace_id", "")
+        task.setdefault("task_sha", "")
+        task.setdefault("head_ref", "")
+        task.setdefault("base_ref", "")
+        task.setdefault("workspace_id_source", "")
+        task["runtime_binding"] = "unverified"
+        task["runtime_binding_reason"] = REASON_READ_ERROR
+        task["runtime_binding_recovery"] = _RECOVERY.get(REASON_READ_ERROR, "")
+
     from src.kernel.issue_ident import normalize_issue_ident
     _num = normalize_issue_ident(row[5])
     task["issue"] = None
@@ -1128,7 +1156,7 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
             with db_lock:
                 c2 = db.cursor()
                 c2.execute("SELECT id, issue_number, title, assignee, status "
-                           "FROM issue WHERE repo_key=? AND issue_number=?", (_repo, _num))  # D105 字符串 ident 透传
+                           "FROM issue WHERE repo_key=? AND issue_number=?", (_repo, _num))
                 ir = c2.fetchone()
             task["issue"] = {
                 "id": ir[0] if ir else None,
@@ -1141,7 +1169,6 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
                 "url": issue_web_url(_repo, _num),
             }
         except Exception as _e:
-            from src.kernel.config import log
             log.warning(f"tasks/current: enrich issue failed for {task_id}: {_e}")
     return {"task": task}
 

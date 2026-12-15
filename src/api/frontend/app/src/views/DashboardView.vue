@@ -60,6 +60,10 @@
                   >{{ i + 1 }}</span
                 >
                 <span class="ap-nd-name">{{ agentIcon(node.id) }} {{ agentLabel(node.id) }}</span>
+                <span v-if="nodeSoulActive(node)" class="dbv-soul-badge soul-badge-btn"
+                  :title="nodeSoulTitle(node)" @click.stop="openSoulModal(node.id)"
+                  >Soul</span
+                >
                 <span
                   v-if="canToggle(node.id)"
                   class="ap-nd-toggle"
@@ -77,11 +81,12 @@
                   <button
                     type="button"
                     class="ap-nd-engbtn dbv-skillbtn"
-                    :class="{ 'is-unset': !(node.skill_display_name || node.skill) }"
+                    :class="{ 'is-unset': !(node.skill_display_name || node.skill) && !soulText(node) }"
+                    :title="nodeSoulTitle(node)"
                     @click.stop="openSkillModal(node.id)"
                   >
                     <span class="dbv-skillbtn-t">{{
-                      node.skill_display_name || node.skill || t('select_skill')
+                      nodeSkillDisplay(node)
                     }}</span>
                   </button>
                   <span v-if="node.is_user_skill" class="dbv-skill-badge">{{
@@ -263,6 +268,7 @@
               <span v-if="detailUserSkillBadge" class="dbv-skill-badge">{{
                 detailUserSkillBadge
               }}</span>
+              <span v-if="detailSoulBadge" class="dbv-soul-badge">{{ detailSoulBadge }}</span>
               <div v-if="!inlineEdit" class="dbv-name-display" @click="enterInlineEdit('name')">
                 {{ detail.display_name || detail.name }}
               </div>
@@ -382,6 +388,10 @@
                     >{{ agentIcon(node.tag || node.id) }}
                     {{ agentLabel(node.tag || node.id) }}</span
                   >
+                  <span v-if="nodeSoulActive(node)" class="dbv-soul-badge"
+                    :class="{ 'soul-badge-btn': flowEditing }" :title="nodeSoulTitle(node)"
+                    @click.stop="flowEditing && openSoulModal(node.id)">Soul</span
+                  >
                   <span
                     v-if="flowEditing && canToggle(node.id)"
                     class="ap-nd-toggle"
@@ -406,11 +416,12 @@
                       v-if="flowEditing"
                       type="button"
                       class="ap-nd-engbtn dbv-skillbtn"
-                      :class="{ 'is-unset': !(node.skill_display_name || node.skill) }"
+                      :class="{ 'is-unset': !(node.skill_display_name || node.skill) && !soulText(node) }"
+                      :title="nodeSoulTitle(node)"
                       @click.stop="openSkillModal(node.id)"
                     >
                       <span class="dbv-skillbtn-t">{{
-                        node.skill_display_name || node.skill || t('select_skill')
+                        nodeSkillDisplay(node)
                       }}</span>
                     </button>
                     <span v-else-if="nodeSkill(node)" class="dbv-skillname">{{
@@ -779,7 +790,9 @@
       <!-- host banner -->
       <div v-if="hostBanner" :class="['dbv-hostbanner', { error: hostBanner.error }]">
         ⚠️ {{ hostBanner.text }}
-        <button @click="repairHost()">{{ hostBanner.btn }}</button>
+        <button @click="hostBanner.action === 'rebind' ? rebindCredential() : repairHost()">
+          {{ hostBanner.btn }}
+        </button>
       </div>
       <!-- Hero -->
       <div class="ap-hero">
@@ -850,6 +863,13 @@
               <button class="ap-btn" @click="openSceneRecommendModal()">
                 {{ t('scene_recommend_rules') }}
               </button>
+              <button
+                class="ap-btn"
+                :disabled="!(dashOwner && dashName)"
+                @click="auditAndRepairSceneSkillScope()"
+              >
+                {{ t('dv2.skill_scope_audit') }}
+              </button>
               <button class="ap-btn" @click="enterCreateMode()">＋ {{ t('add_scene') }}</button>
             </div>
           </div>
@@ -876,6 +896,7 @@
                   <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
                     sceneUserSkillBadge(s)
                   }}</span>
+                  <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
                 </div>
                 <div class="dbv-scene-descrow">
                   <span class="scn-row-desc" :title="s.description">{{
@@ -979,13 +1000,15 @@
           <h3 class="skm-title">{{ t('select_skill') }}</h3>
           <div class="skm-sub">
             <span class="skm-agent">{{ agentLabel(skillPanel.agentType) }}</span>
-            <span class="skm-dash">—</span>
-            <span class="skm-count">{{ skillPanel.skills.length }}</span>
-            <span class="skm-unit">{{ t('skill_unit') }}</span>
+            <template v-if="skillPanel.mode === 'skills'">
+              <span class="skm-dash">—</span>
+              <span class="skm-count">{{ skillPanel.skills.length }}</span>
+              <span class="skm-unit">{{ t('skill_unit') }}</span>
+            </template>
           </div>
         </div>
 
-        <div class="skm-search">
+        <div v-if="skillPanel.mode === 'skills'" class="skm-search">
           <input
             v-model="skillPanel.q"
             class="skm-input"
@@ -994,17 +1017,35 @@
           <span v-if="skillPanel.q" class="skm-qclear" @click="skillPanel.q = ''">✕</span>
         </div>
 
-        <div class="skm-well">
+        <div v-if="skillPanel.mode === 'soul'" class="skm-soul-editor">
+          <div class="skm-soul-hint">{{ t('soul_edit_hint') }}</div>
+          <textarea
+            v-model="skillPanel.soulDraft"
+            class="skm-soul-input dbv-soul-input skm-soul-input--grow"
+            :placeholder="t('soul_placeholder')"
+          ></textarea>
+          <div class="dbv-soul-count" :class="{ over: skillPanel.soulDraft.length > SOUL_MAX_LEN }">
+            {{ skillPanel.soulDraft.length }} / {{ SOUL_MAX_LEN }}
+          </div>
+          <div v-if="skillPanel.soulDraft.length > SOUL_MAX_LEN" class="dbv-soul-error">
+            {{ t('soul_too_long') }}
+          </div>
+        </div>
+
+        <div v-if="skillPanel.mode === 'skills'" class="skm-well">
           <div class="skm-list">
+            <!-- Issue #6525 终版口径（2026-12-10）：「不绑定技能」与「自定义 Soul」
+                 合并为一个选项；点击后弹窗内容区原地变输入框（可编辑可拖高）。 -->
             <button
               type="button"
-              class="skm-row skm-row--none"
-              :class="{ on: !skillPanel.current && !skillPanel.currentKey }"
-              @click="selectSkill('', '')"
+              class="skm-row skm-row--soul"
+              :class="{ on: (!skillPanel.current && !skillPanel.currentKey) || !!skillPanel.soulDraft.trim() }"
+              @click="enterSoulMode()"
             >
-              <span class="skm-num">—</span>
+              <span class="skm-num">✦</span>
               <span class="skm-body">
-                <span class="skm-name">{{ t('skill_unbind') }}</span>
+                <span class="skm-name">{{ t('soul_unbind_option') }}</span>
+                <span class="skm-desc">{{ t('soul_option_desc') }}</span>
               </span>
               <span class="skm-tick"></span>
             </button>
@@ -1051,7 +1092,11 @@
           <button type="button" class="skm-ghost" @click="closeSkillModal()">
             {{ t('cancel') }}
           </button>
-          <button type="button" class="skm-cta" @click="confirmSkillPick()">
+          <button
+            type="button"
+            class="skm-cta"
+            @click="skillPanel.mode === 'soul' ? confirmSoulPick() : confirmSkillPick()"
+          >
             {{ t('confirm') }}
           </button>
         </div>
@@ -1594,6 +1639,8 @@ import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
 import { pluginsEnabled } from '../lib/features.js'
+import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
+import { stashReposBind } from '../lib/repos-bind-handoff.js'
 import {
   linkedRepoDisplayName,
   linkedRepoOptionFor as findLinkedRepoOption,
@@ -1602,7 +1649,7 @@ import {
   sceneCreatePayload,
   sceneCreateDoneTarget,
 } from '../lib/linked-repo.js'
-import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 
 const G = globalThis
 
@@ -1910,6 +1957,8 @@ function pickLinkedRepo(i, value) {
 const skillPanel = reactive({
   open: false,
   agentType: '',
+  mode: 'skills',
+  soulDraft: '',
   current: '',
   currentId: 0,
   currentKey: '',
@@ -2594,6 +2643,21 @@ const detailUserSkillBadge = computed(() => {
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 })
+// Issue #5999：场景详情卡「自定义 Soul」徽标
+const detailSoulBadge = computed(() => {
+  const nodes = (detail.value && detail.value.nodes) || []
+  return nodes.some(function (n) {
+    return n && !String(n.skill || '').trim() && String(n.soul || '').trim()
+  })
+    ? t('soul_mode_soul')
+    : ''
+})
+// Issue #5999：场景列表/详情技能列——存在自定义 Soul 节点时以「自定义 Soul」回显
+function sceneHasSoul(s) {
+  return sceneChain(s).some(function (n) {
+    return n && !String(n.skill || '').trim() && String(n.soul || '').trim()
+  })
+}
 // 配置项智能识别：读取场景各节点技能的 SKILL.md，提取自定义变量（{{VAR}} / ${VAR} / 环境变量表），
 // 按节点对应的 agent 生成配置行（值留空，作用域=该 agent），已存在的同名配置跳过。
 async function detectConfigItems() {
@@ -3053,6 +3117,62 @@ function engineHealthEntriesFor(node) {
 }
 // Issue #3508：原因码集合（后端 health_reason 结构化字段，不按中文文案反推）
 const REASON_CODES = ['low_score', 'consecutive_failures', 'heartbeat_lost']
+// Issue #6501：引擎侧接活原因码（后端 dispatch_block_reason，与认领链同尺子）。
+// 异常类用「拒派中」，容量/并发与执行器未就绪用「暂不可派」。
+const DISPATCH_BLOCK_ANOMALY = ['low_score', 'consecutive_failures', 'heartbeat_lost']
+const DISPATCH_BLOCK_UNAVAILABLE = ['health_unavailable', 'engine_missing']
+const DISPATCH_BLOCK_EXECUTOR = ['executor_unverified']
+const DISPATCH_BLOCK_CAPACITY = ['engine_saturated', 'provider_at_capacity']
+function dispatchBlockCategory(h) {
+  if (!h || h.dispatch_blocked !== true) return ''
+  const r = h.dispatch_block_reason || ''
+  if (DISPATCH_BLOCK_EXECUTOR.indexOf(r) >= 0) return 'executor'
+  if (DISPATCH_BLOCK_CAPACITY.indexOf(r) >= 0) return 'capacity'
+  if (DISPATCH_BLOCK_UNAVAILABLE.indexOf(r) >= 0) return 'unavailable'
+  if (DISPATCH_BLOCK_ANOMALY.indexOf(r) >= 0) return 'anomaly'
+  return 'anomaly'
+}
+function dispatchBlockLabel(h) {
+  const cat = dispatchBlockCategory(h)
+  if (cat === 'executor') return t('engine_blocked_executor')
+  if (cat === 'capacity') return t('engine_blocked_capacity')
+  if (cat === 'unavailable') return t('engine_blocked_unavailable')
+  return t('engine_blocked_anomaly')
+}
+function dispatchBlockDetailText(h) {
+  const d = (h && h.dispatch_block_detail) || {}
+  const r = (h && h.dispatch_block_reason) || ''
+  if (r === 'engine_saturated')
+    return t('engine_block_detail_concurrency', {
+      active: d.active != null ? d.active : '-',
+      max: d.max_concurrent != null ? d.max_concurrent : '-',
+    })
+  if (r === 'provider_at_capacity')
+    return t('engine_block_detail_capacity', {
+      active: d.active != null ? d.active : '-',
+      max: d.max_sandboxes != null ? d.max_sandboxes : '-',
+    })
+  if (r === 'heartbeat_lost') {
+    const hb = d.heartbeat || {}
+    return t('engine_block_detail_heartbeat', {
+      age: hb.age_seconds != null ? hb.age_seconds : '-',
+      timeout: hb.timeout_seconds != null ? hb.timeout_seconds : '-',
+    })
+  }
+  if (r === 'low_score')
+    return t('engine_block_detail_low_score', {
+      score: d.health_score != null ? d.health_score : '-',
+      threshold: d.threshold != null ? d.threshold : '-',
+    })
+  if (r === 'consecutive_failures')
+    return t('engine_block_detail_consecutive', {
+      count: d.consecutive_failures != null ? d.consecutive_failures : '-',
+      threshold: d.threshold != null ? d.threshold : '-',
+    })
+  if (r === 'executor_unverified')
+    return t('engine_block_detail_executor', { probe: d.probe_status || '-' })
+  return ''
+}
 function engineReasonText(h) {
   // Issue #5208：优先展示后端同口径门槛差距文案（含实际值/阈值/gap），
   // 回退到结构化 reason_code 的本地词条。
@@ -3062,13 +3182,19 @@ function engineReasonText(h) {
 }
 // Issue #3508：健康分类单一函数（徽章/弹窗共用，避免两处重复判定）
 function classifyEngineHealth(h) {
-  if (!h) return { unreachable: false, lowScore: false, cls: 'green' }
+  if (!h) return { unreachable: false, lowScore: false, blocked: false, cls: 'green' }
   const unreachable = h.reachability === 'unreachable'
+  const blocked = h.dispatch_blocked === true
   const lowScore =
     !unreachable &&
     h.reachability === 'reachable' &&
     (h.health_abnormal === true || REASON_CODES.indexOf(h.health_reason) >= 0)
-  return { unreachable, lowScore, cls: unreachable ? 'red' : lowScore ? 'yellow' : 'green' }
+  return {
+    unreachable,
+    lowScore,
+    blocked,
+    cls: unreachable ? 'red' : blocked || lowScore ? 'yellow' : 'green',
+  }
 }
 const engineHealthMap = computed(function () {
   const m = {}
@@ -3095,6 +3221,9 @@ function candidateEngineHealth(e) {
     health_abnormal: !!(mh && mh.health_abnormal),
     reachability: reachable ? 'reachable' : 'unreachable',
     reason: reason,
+    dispatch_blocked: !!(mh && mh.dispatch_blocked),
+    dispatch_block_reason: (mh && mh.dispatch_block_reason) || '',
+    dispatch_block_detail: (mh && mh.dispatch_block_detail) || {},
   }
 }
 function engineHealthChipHtml(node) {
@@ -3104,11 +3233,14 @@ function engineHealthChipHtml(node) {
     const c = classifyEngineHealth(e)
     const label = c.unreachable
       ? t('engine_unreachable')
-      : c.lowScore
-        ? t('engine_low_score') + (e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : '')
-        : t('engine_ok') + (e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : '')
+      : c.blocked
+        ? dispatchBlockLabel(e)
+        : c.lowScore
+          ? t('engine_low_score') + (e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : '')
+          : t('engine_ok') + (e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : '')
     const _rt = engineReasonText(e)
-    const tip = esc((e.name || '') + (_rt ? ': ' + _rt : ''))
+    const _bd = c.blocked ? dispatchBlockDetailText(e) : ''
+    const tip = esc((e.name || '') + (_rt ? ': ' + _rt : '') + (_bd ? ' · ' + _bd : ''))
     return `<span class="dbv-engbadge ${c.cls}" title="${tip}">${esc(e.name || '')} · ${esc(label)}</span>`
   })
   return `<div class="dbv-enghealth">${chips.join(' ')}</div>`
@@ -3118,8 +3250,16 @@ function engineModalHealthChip(e) {
   const h = engineHealthMap.value[e.id] || candidateEngineHealth(e)
   if (!h) return ''
   const c = classifyEngineHealth(h)
-  const label = c.unreachable ? t('engine_unreachable') : c.lowScore ? t('engine_low_score') : t('engine_ok')
-  return `<span class="dbv-engbadge ${c.cls}" title="${esc(engineReasonText(h))}">${esc(label)}${h.health_score != null ? ' ' + t('engine_score', { score: h.health_score }) : ''}</span>`
+  const label = c.unreachable
+    ? t('engine_unreachable')
+    : c.blocked
+      ? dispatchBlockLabel(h)
+      : c.lowScore
+        ? t('engine_low_score')
+        : t('engine_ok')
+  const _bd = c.blocked ? dispatchBlockDetailText(h) : ''
+  const _tip = (engineReasonText(h) || '') + (_bd ? ' · ' + _bd : '')
+  return `<span class="dbv-engbadge ${c.cls}" title="${esc(_tip)}">${esc(label)}${h.health_score != null ? ' ' + t('engine_score', { score: h.health_score }) : ''}</span>`
 }
 
 // ═══ 场景链（卡片上的技能链展示） ═══
@@ -3140,6 +3280,37 @@ function sceneUserSkillBadge(s) {
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 }
+// Issue #6499：存量场景技能 scope 体检 + 一键修复（个人技能复制为仓库技能）。
+function auditAndRepairSceneSkillScope() {
+  if (!dashOwner.value || !dashName.value) {
+    app().showToast(t('dv2.pick_repo_first'))
+    return
+  }
+  const repo = encodeURIComponent(dashOwner.value + '/' + dashName.value)
+  API()
+    .get('/scenes/skill-scope-audit?repo=' + repo)
+    .then(function (d) {
+      const count = (d && d.total_conflicts) || 0
+      if (!count) {
+        app().showToast(t('dv2.skill_scope_audit_ok'))
+        return null
+      }
+      if (!G.confirm(t('dv2.skill_scope_repair_confirm', { count: count }))) return null
+      return API()
+        .post('/scenes/skill-scope-repair?repo=' + repo + '&mode=copy', {})
+        .then(function (r) {
+          const fixed = (r && r.total_actions) || 0
+          app().showToast(t('dv2.skill_scope_repair_done', { count: fixed }))
+          G.window.location.reload()
+        })
+    })
+    .catch(function (e) {
+      app().showToast(
+        t('dv2.skill_scope_audit_failed') +
+          ((e && e.detail && e.detail.message) || (e && e.message) || '')
+      )
+    })
+}
 function chainTagLabel(n) {
   const tag = n.tag || n.id || ''
   return (AGENT_META[tag] || {}).label || tag
@@ -3149,10 +3320,44 @@ function chainTagStyle(n) {
   const c = tagColors[tag] || '#B0B0B0'
   return { background: c + '1A', color: c }
 }
+const SOUL_MAX_LEN = 20000
+function soulLen(node) {
+  return node && typeof node.soul === 'string' ? node.soul.length : 0
+}
+function soulText(node) {
+  return String((node && node.soul) || '').trim()
+}
+function nodeConfigured(node) {
+  return !!(String((node && node.skill) || '').trim() || soulText(node))
+}
+function nodeSoulActive(node) {
+  return !!soulText(node)
+}
+function nodeSoulTitle(node) {
+  const firstLine = soulText(node).split(/\r?\n/)[0] || ''
+  if (firstLine) return firstLine.length > 60 ? firstLine.slice(0, 60) + '…' : firstLine
+  return String((node && node.soul_name) || '').trim() || t('soul_mode_soul')
+}
+
+// Issue #6525：节点卡技能位显示——soul 节点显示 Soul 标识（非默认技能名/空占位）。
+function nodeSkillDisplay(node) {
+  if (soulText(node) && !String((node && node.skill) || '').trim()) {
+    return '✦ ' + t('soul_mode_soul')
+  }
+  return (node && (node.skill_display_name || node.skill)) || t('select_skill')
+}
+
 function nodeSkill(node) {
   const tag = node.tag || node.id
+  // Issue #6525：soul-only 节点（skill 空、soul 非空）优先显示 Soul 标识——
+  // 服务端回读的残留 skill_display_name / agents 默认技能名都不得覆盖它。
+  if (soulText(node) && !String((node && node.skill) || '').trim()) {
+    return '✦ ' + t('soul_mode_soul')
+  }
+  const explicit = node.skill_display_name || node.skill || ''
+  if (explicit) return explicit
   const ag = agents.value.find((a) => a.agent_type === tag) || {}
-  return node.skill_display_name || node.skill || ag.skill_display_name || ag.skill || ''
+  return ag.skill_display_name || ag.skill || ''
 }
 
 // ═══ #3355：场景节点插件标签（display_name 展示，缺失回落 name）═══
@@ -3204,9 +3409,30 @@ const webhookLabel = computed(() => {
 const hostBanner = computed(() => {
   const d = dashData.value || {}
   const hs = d.host_status || ''
-  if (!hs) return null
+  // Issue #6677：上游 401/403 的凭据结论只能靠重新绑定修复——「重检修复」不做上游校验，
+  // 按钮必须触达补绑（与列表页同一入口）。凭据投影优先于 host_status：托管拓扑诊断
+  // （webhook/bot）不会因为凭据失效而被改写，只看 host_status 会把失效藏起来。
+  // 原因文案不用 host_error：后端 detail 是中文原文，英文界面会中西混排。
+  const ph = d.push_credential_health || ''
+  if (!hs && !ph) return null
   const err = d.host_error ? '：' + d.host_error : ''
   const stage = d.host_step ? ' [' + d.host_step + ']' : ''
+  if (ph === PUSH_HEALTH.EXPIRED || hs === CREDENTIAL_HOST_STATUS.EXPIRED)
+    return {
+      error: true,
+      text: t('dv2.host_credential_expired'),
+      btn: t('dv2.host_rebind'),
+      action: 'rebind',
+    }
+  if (ph === PUSH_HEALTH.DENIED || hs === CREDENTIAL_HOST_STATUS.DENIED)
+    return {
+      error: true,
+      text: t('dv2.host_credential_denied'),
+      btn: t('dv2.host_rebind'),
+      action: 'rebind',
+    }
+  // 凭据健康非失效（valid/unknown/临期提示）不是托管失败：没有 host_status 时不出 banner。
+  if (!hs) return null
   if (hs === 'bot_missing')
     return {
       error: true,
@@ -3258,6 +3484,29 @@ function repairHost() {
     .catch(function (e) {
       app().showToast(t('dv2.host_fix_req_failed') + (e.detail?.message || e.message || t('dv2.unknown')))
     })
+}
+
+// Issue #6677：凭据失效/无权限的修复入口是「补绑」，不是 repair-host（后者只重查
+// webhook/bot）。补绑表单只在项目列表里有一份——这里置深链标记后切过去，由列表
+// 装载完成后按 repo_key 打开，避免第二份 token 表单与两套校验口径。
+function rebindCredential() {
+  let rk = ''
+  try {
+    rk = (currentRepo() || {}).repoKey || ''
+  } catch (e) {
+    /* ignore */
+  }
+  // Issue #6677：跨视图交接走 lib/repos-bind-handoff（sessionStorage，键名单源，CS5-16）
+  stashReposBind(rk)
+  try {
+    if (G && G.app && typeof G.app.nav === 'function') {
+      G.app.nav('repos')
+      return
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  window.location.hash = '#repos'
 }
 
 // ═══ 主入口：renderDashboard(data) ═══
@@ -3389,6 +3638,8 @@ function serializeNodes(nodes) {
       tag: n.tag,
       skill: n.skill,
       skill_id: n.skill_id || 0,
+      soul: n.soul || '',
+      soul_name: n.soul_name || '',
       skill_display_name: n.skill_display_name,
       is_user_skill: !!n.is_user_skill,
       skill_owner: n.skill_owner || '',
@@ -3418,6 +3669,8 @@ function applyDraftNodes(draft) {
       en.enabled = dn.enabled
       en.skill = dn.skill || ''
       en.skill_id = dn.skill_id || 0
+      en.soul = dn.soul || ''
+      en.soul_name = dn.soul_name || ''
       en.skill_display_name = dn.skill_display_name || ''
       en.is_user_skill = !!dn.is_user_skill
       en.skill_owner = dn.skill_owner || ''
@@ -3461,6 +3714,8 @@ function enterCreateMode() {
     tag: at,
     skill: '',
     skill_id: 0,
+    soul: '',
+    soul_name: '',
     skill_display_name: '',
     is_user_skill: false,
     skill_owner: '',
@@ -3518,6 +3773,27 @@ function resetNewBranchState() {
   newBranchName.value = ''
   newBranchRef.value = 'main'
 }
+function validateSoulNodes(nodes) {
+  ;(nodes || []).forEach(function (n) {
+    if (typeof n.soul === 'string') n.soul = n.soul.trim()
+    if (typeof n.soul_name === 'string') n.soul_name = n.soul_name.trim()
+  })
+  const over = (nodes || []).filter(function (n) {
+    return n.enabled && soulLen(n) > SOUL_MAX_LEN
+  })
+  if (over.length) {
+    const name = agentLabel(over[0].id)
+    return t('soul_too_long_warning', { agent: name, len: soulLen(over[0]), max: SOUL_MAX_LEN })
+  }
+  const empty = (nodes || []).filter(function (n) {
+    return n.enabled && !nodeConfigured(n)
+  })
+  if (empty.length) {
+    const names = empty.map(function (n) { return agentLabel(n.id) }).join('、')
+    return t('skill_or_soul_empty_warning', { agents: names })
+  }
+  return ''
+}
 function exitCreateMode() {
   G.window._dashboardEditing = false
   clearDashEditMode()
@@ -3529,11 +3805,10 @@ function saveCreateScene() {
     app().showToast(t('please_input_scene_name'))
     return
   }
-  // 校验：启用的 agent 必须有技能
-  const emptyAgents = editNodes.value.filter((n) => n.enabled && !n.skill)
-  if (emptyAgents.length) {
-    const names = emptyAgents.map((n) => agentLabel(n.id)).join('、')
-    app().showToast(t('skill_empty_warning', { agents: names }))
+  // Issue #5999：保存前 trim；启用节点必须 skill 或 Soul 至少其一
+  const soulErr = validateSoulNodes(editNodes.value)
+  if (soulErr) {
+    app().showToast(soulErr)
     return
   }
   const nodesPayload = buildNodesPayload(editNodes.value)
@@ -3613,6 +3888,44 @@ function resetScopeViolations(list) {
     if (k) scopeViolations[k] = v
   })
 }
+// Issue #6525：Soul 编辑入口收敛进技能选择弹窗（弹窗内容区原地切换，UI 单选语义）
+function enterSoulMode() {
+  skillPanel.mode = 'soul'
+  // 自动聚焦并给足初始高度（可继续向下拖高）
+  nextTick(function () {
+    const el = document.querySelector('.skm-soul-input--grow')
+    if (el) {
+      el.focus()
+      el.style.height = Math.max(240, Math.min(560, 26 * (String(skillPanel.soulDraft || '').split('\n').length + 5))) + 'px'
+    }
+  })
+}
+function openSoulModal(agentType) {
+  openSkillModal(agentType, 'soul')
+}
+function confirmSoulPick() {
+  const node = editNodes.value.find((n) => n.id === skillPanel.agentType)
+  if (!node) {
+    skillPanel.open = false
+    return
+  }
+  const text = String(skillPanel.soulDraft || '').trim()
+  if (text.length > SOUL_MAX_LEN) {
+    app().showToast(t('soul_too_long'))
+    return
+  }
+  node.soul = text
+  // UI 单选：选 Soul 即清技能；空文本确定等同解绑
+  node.skill = ''
+  node.skill_id = 0
+  node.skill_display_name = ''
+  node.is_user_skill = false
+  node.skill_owner = ''
+  if (scopeViolations[node.id || '']) delete scopeViolations[node.id]
+  skillPanel.open = false
+  if (mode.value === 'create') saveCreateDraft()
+  else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
+}
 function scopeViolationOf(node) {
   if (!node) return null
   return scopeViolations[node.id || ''] || scopeViolations[node.tag || ''] || null
@@ -3635,12 +3948,14 @@ function scopeViolationHint(v) {
 }
 function buildNodesPayload(nodes) {
   return nodes
-    .filter((n) => n.enabled)
+    .filter((n) => n.enabled && nodeConfigured(n))
     .map((n, i, arr) => ({
       id: n.id,
       tag: n.tag,
-      skill: n.skill || '',
+      skill: String(n.skill || '').trim(),
       skill_id: n.skill_id || 0,
+      soul: soulText(n),
+      soul_name: String(n.soul_name || '').trim(),
       mode: n.mode || 'emit',
       next: i < arr.length - 1 ? arr[i + 1].id : 'done',
       handoff: i < arr.length - 1 ? 'a2a' : 'complete',
@@ -3788,9 +4103,13 @@ function toggleAgent(agentType) {
 // ═══ 技能选择弹窗（Issue #292 分组+搜索） ═══
 // 2026-11-18：由「跟随点击定位的浮层下拉」改为与引擎选择同构的居中弹窗（用户口径），
 // 交互也随之对齐：点选只改高亮，确定才落库。
-function openSkillModal(agentType) {
+function openSkillModal(agentType, initialMode) {
   skillPanel.agentType = agentType
   const node = editNodes.value.find((n) => n.id === agentType)
+  // Issue #6525 AC2：soul-only 节点默认入口（无显式 initialMode）重开即落 Soul 编辑态。
+  const _soulOnly = !!(node && String(node.soul || '').trim() && !String(node.skill || '').trim())
+  skillPanel.mode = initialMode === 'soul' || (!initialMode && _soulOnly) ? 'soul' : 'skills'
+  skillPanel.soulDraft = node ? String(node.soul || '') : ''
   skillPanel.current = node ? node.skill || '' : ''
   // Issue #979/#2324-followup：节点自带 skill_id 是用户实际选中的档位，回显优先用它
   skillPanel.currentId = node ? node.skill_id || 0 : 0
@@ -3889,6 +4208,8 @@ function pickSkill(skillName, skillKey) {
     node.skill = skillName || ''
     // 清空时同步清 id，避免旧 id 残留指向已不存在的档位
     node.skill_id = 0
+    // Issue #6525：UI 单选——选技能即清 Soul
+    node.soul = ''
     if (scopeViolations[node.id || '']) delete scopeViolations[node.id]
     applySreLockForVodSkill(node, skillName)
     const cache = skillPickCache[skillPanel.agentType] || {}
@@ -4712,12 +5033,19 @@ function buildEditNodes(originalNodes, ags) {
         return x.agent_type === at
       }) || {}
     if (node) {
+      // Issue #5999：soul-only 节点不得被 agents 默认技能补成「两者」。
+      const _nodeHasSoul = !!(node.soul && String(node.soul).trim())
+      const _display = _nodeHasSoul
+        ? (node.skill_display_name || node.soul_name || t('soul_mode_soul'))
+        : (node.skill_display_name || a.skill_display_name || '')
       return {
         id: at,
         tag: at,
-        skill: node.skill || a.skill || a.skill_display_name || '',
+        skill: node.skill || (_nodeHasSoul ? '' : (a.skill || a.skill_display_name || '')),
         skill_id: node.skill_id || 0,
-        skill_display_name: node.skill_display_name || a.skill_display_name || '',
+        soul: node.soul || '',
+        soul_name: node.soul_name || '',
+        skill_display_name: _display,
         is_user_skill: !!node.is_user_skill,
         skill_owner: node.skill_owner || '',
         mode: node.mode || 'emit',
@@ -4739,6 +5067,8 @@ function buildEditNodes(originalNodes, ags) {
       tag: at,
       skill: '',
       skill_id: 0,
+      soul: '',
+      soul_name: '',
       skill_display_name: '',
       mode: 'emit',
       next: 'done',
@@ -4756,16 +5086,10 @@ function buildEditNodes(originalNodes, ags) {
   })
 }
 function saveSceneEdit() {
-  const emptyAgents = editNodes.value.filter(function (n) {
-    return n.enabled && !n.skill
-  })
-  if (emptyAgents.length) {
-    const names = emptyAgents
-      .map(function (n) {
-        return agentLabel(n.id)
-      })
-      .join('、')
-    app().showToast(t('skill_empty_warning', { agents: names }))
+  // Issue #5999：保存前 trim；启用节点必须 skill 或 Soul 至少其一
+  const soulErr = validateSoulNodes(editNodes.value)
+  if (soulErr) {
+    app().showToast(soulErr)
     return
   }
   API()
@@ -5947,6 +6271,104 @@ onBeforeUnmount(function () {
   white-space: nowrap;
   vertical-align: middle;
 }
+/* Issue #5999/#6525：场景节点 Soul —— 弹窗内编辑区、徽标 */
+
+/* ═══ Issue #6525 终版：合并「不绑定技能+自定义 Soul」选项 · 原地大输入框 ═══ */
+.skm-soul-input--grow {
+  width: 100%;
+  min-height: 220px;
+  max-height: 60vh;
+  resize: vertical;
+  font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, Consolas, monospace);
+  font-size: 13px;
+  line-height: 1.7;
+  padding: 14px 16px;
+  border: 1px solid var(--line, #ddd);
+  border-radius: 10px;
+  background: var(--bg, #fafafa);
+  color: var(--ink, #222);
+  outline: none;
+}
+.skm-soul-input--grow:focus {
+  border-color: var(--r, #b5654d);
+  box-shadow: 0 0 0 3px rgba(181, 101, 77, 0.08);
+}
+.skm-soul-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+}
+.skm-soul-editor .dbv-soul-count {
+  margin-top: 2px;
+}
+.skm-row--soul .skm-num {
+  color: var(--r, #b5654d);
+}
+
+.dbv-soul-input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--t);
+  font-size: 11px;
+  padding: 6px 8px;
+  min-height: 88px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  line-height: 1.45;
+}
+.dbv-soul-count {
+  font-size: 10px;
+  color: var(--t3);
+  text-align: right;
+}
+.dbv-soul-count.over,
+.dbv-soul-error {
+  color: var(--r);
+}
+.dbv-soul-error {
+  font-size: 10px;
+}
+.dbv-soul-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--a);
+  border: 1px solid var(--a);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.dbv-soul-badge.soul-badge-btn {
+  cursor: pointer;
+}
+.dbv-soul-badge.soul-badge-btn:hover {
+  background: color-mix(in srgb, var(--a) 12%, transparent);
+}
+.skm-soul-editor {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 14px 32px 0;
+}
+.skm-soul-hint {
+  font-size: 11.5px;
+  color: var(--t3);
+  line-height: 1.45;
+}
+.skm-soul-input {
+  flex: 1;
+  min-height: 180px;
+  max-height: 46vh;
+}
 .skm-badge {
   display: inline-block;
   margin-left: 8px;
@@ -6677,7 +7099,7 @@ onBeforeUnmount(function () {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 8px;
+  padding: 8px 8px 14px;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--t3) 45%, transparent) transparent;
 }
@@ -6698,7 +7120,7 @@ onBeforeUnmount(function () {
 .skm-row {
   width: 100%;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 14px;
   padding: 12px 14px;
   margin: 0 0 8px;
@@ -6783,9 +7205,11 @@ onBeforeUnmount(function () {
   font-size: 11.5px;
   color: var(--t3);
   line-height: 1.45;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 .skm-tick {
   flex-shrink: 0;

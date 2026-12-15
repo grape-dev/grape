@@ -65,7 +65,13 @@ def _patch_transport(monkeypatch, get_resp=None):
         if method == "GET":
             if url.endswith(f"/pulls/comments/{_HEX_ID}"):
                 return {"id": int(_NOTE_ID)}  # 单评论查询：hex id → 数字 note_id
+            # Issue #6584：create 后的按 id 单条回读
+            if "/comments/" in url:
+                _cid = url.rstrip("/").rsplit("/", 1)[-1].split("?")[0]
+                return {"id": _cid}
             return get_resp if get_resp is not None else {"title": "issue title"}
+        if method == "POST" and "/comments" in url:
+            return {"id": 4242, "body": (payload or {}).get("body", "")}
         if method == "DELETE":
             return {}
         return {"number": 640, "state": "open"}

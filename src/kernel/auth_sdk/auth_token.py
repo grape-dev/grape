@@ -9,10 +9,11 @@
 - 传输/查询时按 token 前缀分流（auth_type=session_token / api_key）。
 """
 import hashlib
+import os
 import secrets
 import time
 
-from src.kernel.config import log
+from src.kernel.config import env_int, log
 from src.kernel.ports import tokens as _tokens
 
 # ---- 常量 ----
@@ -20,10 +21,25 @@ SESSION_TOKEN_PREFIX = "tk_"
 API_KEY_PREFIX = "grape_"
 TAKEOVER_TOKEN_PREFIX = "tko_"
 TAKEOVER_SESSION_KEY_PREFIX = "takeover:"
-SESSION_TOKEN_TTL = 6 * 3600       # 会话级临时 token 默认 TTL（秒）——执行超时兜底
+# Issue #6562：会话 token TTL（秒）。默认保持 6h 不变（行为零变化）；
+# 设为 2700（45min）时由 scheduler 的滑动续期（extend_session_token）在任务存活期间
+# 不断把到期时间推后——值不轮换，已运行的 shell/CLI 不受影响。
+def _env_ttl_seconds(default: int = 6 * 3600) -> int:
+    """解析 TTL 环境变量；脏值/越界回退默认（导入期 int() 抛错会让整个模块 import 失败）。"""
+    return env_int("GRAPE_SESSION_TOKEN_TTL_SECONDS", default,
+                   why="会话 token 默认 TTL")
+
+
+SESSION_TOKEN_TTL = _env_ttl_seconds()
 TAKEOVER_TOKEN_TTL = 3600           # 接管 token 默认 TTL（1h）
 TAKEOVER_TOKEN_MAX_TTL = 4 * 3600   # 续期上限（从首次签发起算，4h）
 TAKEOVER_RENEW_WINDOW = 15 * 60     # 剩余不足该值时允许续期（5min 心跳下滚动续满 1h）
+
+#: 一次性 git 券行的 session_key 命名空间（Issue #4430）。
+#: 签发侧在 mgmt 域（`domains/mgmt/git_credential_grant.py`），本侧负责终态吊销；
+#: kernel 不能 import domains（check-arch R1），故前缀字面量单源放在这里，
+#: 由签发侧反向引用，避免两侧各写一份而漂移。
+GIT_CREDENTIAL_SESSION_PREFIX = "gitcredential:"
 
 # 预留 scopes（方式 B，未来 RBAC 扩展）
 _API_KEY_SCOPES = '["public"]'
@@ -64,12 +80,49 @@ def issue_session_token(*, session_key: str, repo_key: str, agent_type: str,
     token = SESSION_TOKEN_PREFIX + secrets.token_urlsafe(32)
     try:
         # P2-7: 过期时间直接存整数（避免类型转换与 MySQL 索引问题）
+        _digest = _sha256(token)
         _tokens.session_token_insert(session_key, repo_key, agent_type, user_id,
-                                     _sha256(token), _now() + ttl, kind="session")
+                                     _digest, _now() + ttl, kind="session")
+        try:
+            from src.kernel.auth_sdk.audit import audit_session_token_event
+            audit_session_token_event("issue", session_key,
+                                      token_sha_prefix=_digest[:16],
+                                      actor=agent_type,
+                                      detail=f"ttl={ttl} repo={repo_key}")
+        except Exception:
+            pass  # 审计不得反噬签发
         return token
     except Exception as e:
         log.warning(f"Issue session token failed: {e}")
         raise
+
+
+def extend_session_token(session_key: str, *, ttl: int | None = None) -> int:
+    """滑动续期：把该会话全部 token 的到期时间推到 ``now+ttl``（**不轮换值**）。
+
+    与 ``renew``（轮换，旧值立即作废）的区别：正在运行的 shell 持有的是旧值，
+    轮换会让它立刻 401；滑动续期只改 ``expires_at``，旧值继续可用。用于把 TTL 收短
+    到分钟级而长任务不被截断（Issue #6562）。返回影响行数。
+    """
+    if not session_key:
+        return 0
+    _ttl = SESSION_TOKEN_TTL if ttl is None else int(ttl)
+    try:
+        # 只续未撤销的行：revoke 用缩短 expires_at 表达宽限撤销，若无此判定，
+        # 被作废的令牌会在下一轮滑动续期里被推回 now+TTL（QA O-1）。
+        _n = int(_tokens.session_token_extend_active(
+            session_key, _now() + int(_ttl), now=_now()) or 0)
+        if _n:
+            try:
+                from src.kernel.auth_sdk.audit import audit_session_token_event
+                audit_session_token_event("extend", session_key,
+                                          detail=f"ttl={int(_ttl)} rows={_n}")
+            except Exception:
+                pass  # 审计不得反噬续期
+        return _n
+    except Exception as e:
+        log.warning(f"extend_session_token failed for session_key={session_key}: {e}")
+        return 0
 
 
 def verify_session_token(token: str) -> dict | None:
@@ -231,13 +284,42 @@ def classify_session_token_failure(token: str, task_status: str = "") -> str:
 def revoke_session_token(session_key: str) -> bool:
     """会话结束延迟失效：把 expires_at 缩短到 SESSION_TOKEN_REVOKE_GRACE 秒后过期，
     而非立即 DELETE。agent complete 后仍需调 A2A（token mismatch 根因，seq#5613），
-    宽限期内 verify_session_token 仍通过，过期后由 purge_expired_session_tokens 清理。"""
+    宽限期内 verify_session_token 仍通过，过期后由 purge_expired_session_tokens 清理。
+
+    Issue #4430：一次性 git 券行落在独立命名空间
+    （``gitcredential:<session_key>:<随机>``），按精确 session_key 吊销命中不了；
+    任务终态时同时按前缀把券作废（``expires_at=now``，无宽限）——否则任务结束后
+    券仍可在自身 TTL（≤600s）内触发远端 push，与「失效凭据不得产生远端写入」相悖。
+    """
+    now = _now()
+    ok = False
+    _n_grant = 0
     try:
-        return _tokens.session_token_set_expiry(
-            session_key, _now() + SESSION_TOKEN_REVOKE_GRACE) > 0
+        # 先打撤销标记再缩短到期时间：反序若在两步之间崩溃/异常，令牌会被续期复活。
+        _tokens.session_token_mark_revoked(session_key, now)
+    except Exception as e:  # noqa: BLE001 - 旧库缺列时降级为仅缩短（审计留痕）
+        log.warning(f"Mark session token revoked failed (fallback to shrink only): {e}")
+    try:
+        ok = _tokens.session_token_set_expiry(
+            session_key, now + SESSION_TOKEN_REVOKE_GRACE) > 0
     except Exception as e:
         log.warning(f"Revoke session token failed: {e}")
-        return False
+    try:
+        _n_grant = _tokens.session_token_set_expiry_by_prefix(
+            f"{GIT_CREDENTIAL_SESSION_PREFIX}{session_key}:", now)
+        if _n_grant:
+            log.debug(f"Revoked {_n_grant} git credential grant(s) for {session_key}")
+    except Exception as e:  # noqa: BLE001 - 券吊销失败不得阻断会话主路径（TTL 兜底）
+        log.warning(f"Revoke git credential grants failed for {session_key}: {e}")
+    if ok:
+        try:
+            from src.kernel.auth_sdk.audit import audit_session_token_event
+            audit_session_token_event(
+                "revoke", session_key, actor="service",
+                detail=f"grace={SESSION_TOKEN_REVOKE_GRACE}s git_grants={_n_grant}")
+        except Exception:  # noqa: BLE001 - 审计不得反噬吊销
+            pass
+    return ok
 
 
 def revoke_session_token_immediate(session_key: str) -> bool:
@@ -248,10 +330,13 @@ def revoke_session_token_immediate(session_key: str) -> bool:
     正常终态后的 A2A 收尾，不适用于「被取代的旧写者」）。
     """
     try:
-        return _tokens.session_token_delete_by_session(session_key) > 0
+        ok = _tokens.session_token_delete_by_session(session_key) > 0
     except Exception as e:
         log.warning(f"Revoke session token (immediate) failed: {e}")
         return False
+    # 审计留痕点只有一个：session_token_delete_by_session 成功后自行写 revoke 事件，
+    # 这里不再重复写（QA I-1：同一动作两行审计会把吊销次数算重）。
+    return ok
 
 
 def purge_expired_session_tokens() -> int:
@@ -300,6 +385,12 @@ def rotate_session_token(*, session_key: str, repo_key: str, agent_type: str,
         log.warning(f"Rotate session token failed for {session_key}: {e}")
         raise
     _ = commit  # 参数保留以兼容既有调用方（跨库后不再控制事务边界）
+    try:
+        from src.kernel.auth_sdk.audit import audit_session_token_event
+        audit_session_token_event("rotate", session_key, token_sha_prefix=_sha256(token)[:16],
+                                  actor=agent_type, detail=f"ttl={ttl} repo={repo_key}")
+    except Exception:  # noqa: BLE001 - 审计不得反噬轮换
+        pass
     return token
 
 

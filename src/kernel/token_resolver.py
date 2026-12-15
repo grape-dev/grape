@@ -204,6 +204,11 @@ def get_bot_identity_token(repo_key: str) -> str:
     songspace/flask-blog）下，执行链按设计跳过 repo/global bot → 落到用户 token，
     于是 agent 处理完的回帖都挂在用户账号名下。回帖语义要求「系统/agent 发言」，
     必须以机器人账号（如 grace_bot）出镜；执行链（clone/推送）仍保持原优先级不变。
+
+    Issue #6006：路径 B **不再回落全局 bot**——全局 bot 不是用户私仓成员，旁路取到它
+    会让该仓所有 git-repo 端点统一 403（``UN_KNOW 403 Forbidden - Unauthorized access``）。
+    路径 B 只认仓库级 bot 行（``grape_t_repo_credentials`` 的 rc 行，由人为该仓登记，
+    成员关系有据）；取不到即返回空串，由调用方按其既有回落处置（回执 token / 用户 PAT）。
     """
     from src.kernel.repo_key import to_repo_key
     rk = to_repo_key(repo_key or "")
@@ -214,8 +219,15 @@ def get_bot_identity_token(repo_key: str) -> str:
     except Exception as e:  # noqa: BLE001
         log.debug(f"get_bot_identity_token: provider 解析失败 ({repo_key}): {e}")
         return ""
-    for strat in (RepoBotToken(provider, bypass_path_b=True),
-                  GlobalBotToken(provider, bypass_path_b=True)):
+    _repo_strategy = RepoBotToken(provider, bypass_path_b=True)
+    try:
+        _path_b = bool(_repo_strategy._is_path_b(rk))
+    except Exception as e:  # noqa: BLE001 - 归属判定失败按历史行为（允许全局 bot）fail-open
+        log.debug(f"get_bot_identity_token: path-B 判定失败 ({rk}): {e}")
+        _path_b = False
+    strategies = ([_repo_strategy] if _path_b
+                  else [_repo_strategy, GlobalBotToken(provider, bypass_path_b=True)])
+    for strat in strategies:
         try:
             tok = strat.get_token(rk)
         except Exception as e:  # noqa: BLE001

@@ -12,7 +12,7 @@
 - 空值哨兵：未传 / `null` / `""` 等价「不更新」（`[]` 亦不更新，无法清空标签）
 - 机器契约：模型 schema 与落盘 openapi.json 的 labels 分支只含 array(string)/null，
   不含 string——与 docs/help 文档面的「仅字符串数组」一致（QA 复审硬违规 1）
-- pulls update 的 labels 仍接受 str|list（#581 存量行为，不在本 Issue 范围）
+- pulls update 的 labels 已划出会话写面（#6383），pulls update 会话通道 403；模型层类型放宽仅存于用户级凭据通道
 """
 import json
 import pathlib
@@ -203,8 +203,9 @@ def test_issues_update_labels_empty_array_omitted_from_payload(gitcode_calls, _c
     assert "labels" not in gitcode_calls[-1]["body"]
 
 
-def test_gitcode_pulls_update_labels_string_still_accepted(gitcode_calls, _client):
-    """pulls update 的 labels 不在本 Issue 范围——#581 str|list 存量行为保持。"""
+def test_gitcode_pulls_update_labels_denied_before_upstream(gitcode_calls, _client):
+    """#6383 起 labels 划出会话写面：#581 的 pulls str|list 透传不再对会话 token 开放。"""
     r = _client.patch(f"/api/git-repo/{OWNER}/{REPO}/pulls/9", json={"labels": "bug,P1"})
-    assert r.status_code == 200
-    assert gitcode_calls[-1]["body"]["labels"] == "bug,P1"
+    assert r.status_code == 403
+    assert r.json()["detail"]["error_code"] == "session_token_scope_denied"
+    assert gitcode_calls == []

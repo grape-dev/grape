@@ -95,6 +95,7 @@ class TestRepoBaseFailureCodes:
     def test_fetch_timeout_records_git_fetch_timeout(self, monkeypatch):
         real_run = repogit._run_git
         fetch_calls = []
+        monkeypatch.setattr(repogit.time, "sleep", lambda _s: None)
 
         def _run(args, **kw):
             if "fetch" in args:
@@ -104,6 +105,8 @@ class TestRepoBaseFailureCodes:
             return real_run(args, **kw)
 
         monkeypatch.setattr(repogit, "_run_git", _run)
+        # Enable retries for this integration test (default is 0 = disabled).
+        monkeypatch.setattr(repogit, "DEFAULT_GIT_CLONE_TIMEOUT_RETRIES", 2)
         repogit.clear_worktree_failure()
         assert repogit.ensure_repo_base("gitcode:owner/repo") is None
         scene = repogit.worktree_last_failure("gitcode:owner/repo")
@@ -113,7 +116,8 @@ class TestRepoBaseFailureCodes:
         err = repogit.worktree_failure_error("gitcode:owner/repo", token_result=_tok)
         assert f"error_code={repogit.GIT_FETCH_TIMEOUT}" in err
         assert "WORKSPACE_WORKTREE_CONFLICT" not in err
-        assert len(fetch_calls) == 1, "超时只尝试一次，抢在 no_progress 之前失败"
+        assert len(fetch_calls) == repogit.DEFAULT_GIT_CLONE_TIMEOUT_RETRIES + 1, \
+            "超时在总预算内按上限重试，耗尽后失败（Issue #6506）"
 
     def test_unreachable_remote_records_git_fetch_network(self, monkeypatch):
         monkeypatch.setattr(repogit, "clone_url_for",

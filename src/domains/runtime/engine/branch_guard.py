@@ -166,6 +166,8 @@ HOOK_DEP_MODULES = ("src.kernel.lock", "src.kernel.session_manager")
 # 校验通过则放行；真实校验失败（PR merged/closed、远端漂移、分支被占用）仍 fail-closed。
 ERR_CODE_DEPENDENCY_NOT_ASSEMBLED = "dependency-not-assembled"
 ERR_CODE_VERIFICATION_FAILED = "verification-failed"
+# Issue #6189：交付侧基线补推失败（远端缺基线且补推/解析失败）→ 显式阻断本次 push。
+ERR_CODE_BASELINE_PUSH_FAILED = "baseline-push-failed"
 
 # Issue #6075：恢复指引必须指向真实可执行入口，不能指向部署后不存在的
 # ``/opt/grape/scripts/install-worker.sh``。`scripts/install-worker.sh` 是仓库内的
@@ -1022,15 +1024,18 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
             "pending_prev_sha": state_row.get("pending_prev_sha", "")}
 
 
-# ===================== Issue #3386：GitHub workflow scope 推送预检 =====================
+# ===================== Issue #3386/#6174：workflow scope 推送预检 =====================
 #
-# 背景：GitHub 对「改动 .github/workflows/**」的 push 强制要求 token 具备 workflow
-# scope，否则远端直接 403/rejected。等推送失败再暴露成本高，因此在 pre-push 阶段
-# （真正传输之前）做一次本地能力判定：
-#   - 只拦 github 且本次 diff 命中 .github/workflows/**；
+# 背景：托管平台对「改动 .github/workflows/**」的 push 可能强制要求推送凭据具备
+# workflow 写能力，否则远端直接拒绝（裸拒绝无指引，Agent 只会反复试错）。等推送
+# 失败再暴露成本高，因此在 pre-push 阶段（真正传输之前）做一次本地能力判定：
+#   - 门禁平台由平台卡 workflows_write 决定（Issue #6174：不再有平台名字面量分支），
+#     且本次 diff 命中 .github/workflows/**；
 #   - 显式能力位 True → 放行；显式 False → 阻断并给修复指引；
-#   - scope 未知（无 X-OAuth-Scopes 头 / 探测失败）→ fail-open + 提示，不误判阻断；
-#   - 仅当 scope 明确缺少 workflow 时阻断。
+#   - scope 未知（无 X-OAuth-Scopes 头 / 探测失败）→ 默认 fail-open + 提示；
+#     但仓库显式声明 `requires_workflow_write` 时 fail-closed（未知按不具备处理）；
+#   - 仅当 scope 明确缺少 workflow 时阻断；
+#   - 阻断回执统一带 error_code=WORKFLOW_SCOPE_REQUIRED（与换券端点同一个码）。
 
 WORKFLOW_PREFIX = ".github/workflows/"
 
@@ -1059,50 +1064,99 @@ _WORKFLOW_GIT_LONG_TIMEOUT = _env_seconds("GRAPE_WORKFLOW_GIT_LONG_TIMEOUT", 30)
 _LEASE_FETCH_TIMEOUT = _env_seconds("GRAPE_LEASE_FETCH_TIMEOUT", 60)
 
 
+def _workflow_gate_active(provider: str) -> bool:
+    """Issue #6174：门禁判定改由平台卡驱动（无平台名字面量分支）。
+
+    卡 `workflows_write=False` = 该平台按凭据 scope 门禁 workflow 文件写。
+    取卡异常 → False（不误报阻断：坏卡由 Builder 侧告警承担）。
+    """
+    try:
+        from src.domains.runtime.vcs.platform_card import platform_gates_workflow_write
+        return bool(platform_gates_workflow_write(provider))
+    except Exception as e:  # noqa: BLE001 - 判定通道故障按「不门禁」处理
+        with contextlib.suppress(Exception):
+            log.debug(f"workflow gate read failed {provider}: {e}")
+        return False
+
+
+def _workflow_platform_name(provider: str) -> str:
+    """平台展示名（用于可行动文案；取卡失败回退 provider 键）。"""
+    try:
+        from src.domains.runtime.vcs.platform_card import get_platform_card
+        card = get_platform_card(provider)
+        if card is not None and card.name:
+            return str(card.name)
+    except Exception:  # noqa: BLE001 - 展示名取不到不影响判定
+        pass
+    return provider or "该平台"
+
+
+def _workflow_scope_denied(files: list, provider: str, *,
+                           explicit: bool, required: bool,
+                           capability_source: str = "") -> dict:
+    """构造阻断判定（统一带 error_code=WORKFLOW_SCOPE_REQUIRED）。"""
+    error_code = "WORKFLOW_SCOPE_REQUIRED"
+    try:
+        from src.kernel.credential_errors import workflow_scope_required_detail
+        message = workflow_scope_required_detail(
+            _workflow_platform_name(provider),
+            capability_source=capability_source or ("push_precheck" if not explicit else "declared_restricted"),
+            requirement="push_precheck" + ("+required" if required else ""),
+            workflow_files=files,
+        )["message"]
+    except Exception:  # noqa: BLE001 - 文案构造失败也要给出可读阻断
+        message = (
+            f"本次改动包含 {len(files)} 个 .github/workflows 文件，但当前推送凭据的 "
+            "workflow 写能力未被确认具备，推送会被远端拒绝；补齐对应 scope 后重新绑定，"
+            "不要重复重试同一推送。")
+    return {
+        "allowed": False,
+        "reason": "workflow_scope_required" if required else "workflow_scope_missing",
+        "error_code": error_code,
+        "message": message,
+        "workflow_files": files,
+    }
+
+
 def decide_workflow_scope_push(provider: str, workflow_files: list,
-                               capability, scopes) -> dict:
-    """纯判定：给定平台/变更文件/显式能力位/探测到的 scope，返回是否允许推送。"""
+                               capability, scopes, required: bool = False) -> dict:
+    """纯判定：给定平台/变更文件/显式能力位/探测到的 scope，返回是否允许推送。
+
+    Issue #6174：
+    - 门禁平台由平台卡决定（`provider != "<平台名>"` 已删除）；
+    - ``required=True``（仓库/任务声明必须推送 workflow 文件）时未知态 fail-closed，
+      回执带 ``error_code=WORKFLOW_SCOPE_REQUIRED``；
+    - ``required=False``（默认）保持 #3386 语义：未知放行 + 提示，不误判阻断。
+    """
     files = [
         str(f).replace("\\", "/")
         for f in (workflow_files or [])
         if str(f).replace("\\", "/").startswith(WORKFLOW_PREFIX)
     ]
-    if provider != "github" or not files:
+    if not files or not _workflow_gate_active(provider):
         return {"allowed": True, "reason": "ok", "message": ""}
     if capability is True:
         return {"allowed": True, "reason": "ok", "message": ""}
     if capability is False:
-        return {
-            "allowed": False,
-            "reason": "workflow_scope_missing",
-            "message": (
-                f"本次改动包含 {len(files)} 个 .github/workflows 文件，但当前 GitHub "
-                "凭据被标记为缺少 workflow 权限，推送会被远端拒绝。请重新创建 PAT 并勾选 "
-                "workflow（及 repo）权限后重新绑定；GitHub App token 需在 App 安装配置中"
-                "开启 Workflows 写权限。"
-            ),
-            "workflow_files": files,
-        }
-    if scopes is None:
-        return {
-            "allowed": True,
-            "reason": "workflow_scope_unknown",
-            "message": (
-                "无法确认 GitHub Token 是否具备 workflow scope（X-OAuth-Scopes 缺失，"
-                "常见于 fine-grained token / App token）；本次放行，若远端拒绝请改用"
-                "勾选 workflow 的 classic PAT。"
-            ),
-            "workflow_files": files,
-        }
-    if "workflow" in scopes:
-        return {"allowed": True, "reason": "ok", "message": ""}
+        return _workflow_scope_denied(files, provider, explicit=True, required=required,
+                                      capability_source="declared_restricted")
+    if scopes is not None:
+        if "workflow" in scopes:
+            return {"allowed": True, "reason": "ok", "message": ""}
+        return _workflow_scope_denied(files, provider, explicit=True, required=required,
+                                      capability_source="scope_probe")
+    # scope 未知（无 X-OAuth-Scopes 头 / 探测失败）
+    if required:
+        return _workflow_scope_denied(files, provider, explicit=False, required=True,
+                                      capability_source="unknown")
     return {
-        "allowed": False,
-        "reason": "workflow_scope_missing",
+        "allowed": True,
+        "reason": "workflow_scope_unknown",
         "message": (
-            f"本次改动包含 {len(files)} 个 .github/workflows 文件，但 GitHub Token 的 "
-            "X-OAuth-Scopes 不含 workflow，推送会被远端拒绝。请重新创建 PAT 并勾选 "
-            "workflow（及 repo）权限后重新绑定。"
+            f"无法确认 {_workflow_platform_name(provider)} Token 是否具备 workflow 写权限"
+            "（X-OAuth-Scopes 缺失，常见于 fine-grained token / App token）；本次放行，"
+            "若远端拒绝请改用勾选 workflow 权限的 classic PAT，或将该仓库声明为 "
+            "requires_workflow_write 以获得提交前的确定性阻断。"
         ),
         "workflow_files": files,
     }
@@ -1165,18 +1219,31 @@ def _workflow_files_changed(wt_dir: str, base_sha: str, local_sha: str) -> list[
 def check_workflow_scope_push(repo_key: str, wt_dir: str, local_sha: str,
                               remote_sha: str = "", token: str = "",
                               user_id: str = "") -> dict:
-    """推送前 workflow scope 预检（fail-open：判定所需信息缺失时不阻断）。"""
+    """推送前 workflow scope 预检。
+
+    Issue #6174：门禁平台由平台卡决定（不再 `provider != "<平台名>"`）；仓库显式声明
+    ``requires_workflow_write`` 时，未知能力 fail-closed（回执带 error_code），
+    默认（未声明）保持 #3386 的 fail-open 语义，判定所需信息缺失时不阻断。
+    """
     provider = ""
     try:
         from src.kernel.repo_key import parse_repo_key
         provider, _owner, _repo = parse_repo_key(repo_key)
     except Exception:
         provider = ""
-    if provider != "github":
+    if not _workflow_gate_active(provider):
         return {"allowed": True, "reason": "ok", "message": ""}
     files = _workflow_files_changed(wt_dir, remote_sha, local_sha)
     if not files:
         return {"allowed": True, "reason": "ok", "message": ""}
+
+    required = False
+    try:
+        from src.domains.mgmt.public import repo_requires_workflow_write
+        required = bool(repo_requires_workflow_write(repo_key))
+    except Exception as e:
+        with contextlib.suppress(Exception):
+            log.debug(f"workflow requirement read failed {repo_key}: {e}")
 
     capability = None
     try:
@@ -1197,16 +1264,20 @@ def check_workflow_scope_push(repo_key: str, wt_dir: str, local_sha: str,
     if capability is not False:  # 显式受限无需再探测
         try:
             if not token:
-                from src.domains.mgmt.public import get_github_token
-                token = get_github_token(repo_key=repo_key) or ""
+                from src.domains.mgmt.public import workflow_probe_token
+                token = workflow_probe_token(repo_key) or ""
             if token:
-                from src.domains.mgmt.public import github_token_scopes
-                scopes = github_token_scopes(token)
+                from src.domains.mgmt.public import workflow_token_scopes
+                scopes = workflow_token_scopes(provider, token)
         except Exception as e:
             with contextlib.suppress(Exception):
                 log.debug(f"workflow scope probe failed {repo_key}: {e}")
 
-    return decide_workflow_scope_push(provider, files, capability, scopes)
+    verdict = decide_workflow_scope_push(provider, files, capability, scopes,
+                                        required=required)
+    if required:
+        verdict["requirement"] = "repo_switch"
+    return verdict
 
 
 def preflight_push(repo_key: str, head_branch: str, token: str = "",
@@ -1258,7 +1329,7 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
 
 
 def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
-                 run_git=None) -> dict:
+                 run_git=None, requested_branch: str = "") -> dict:
     """自动推送路径统一入口：preflight → push --no-verify → 记录已推 local sha。
 
     调用方须已持有分支租约（写入窗口从 ``ensure_feature_branch`` 前开始，不能只包
@@ -1279,16 +1350,17 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
                 "message": pre.get("message", "")}
     if run_git is None:
         from src.domains.runtime.engine.repogit import _run_git as run_git
-    r = run_git(["-C", wt_dir, "push", "--no-verify", "origin",
-                 f"HEAD:refs/heads/{head_branch}"], token=token, timeout=120,
-              repo_key=repo_key)
-    if r is None or r.returncode != 0:
-        err = (r.stderr[:300] if r is not None and r.stderr else "git exec failed")
-        return {"ok": False, "stage": "push", "reason": "push_failed",
-                "message": f"git push failed: {err}"}
-    r_head = run_git(["-C", wt_dir, "rev-parse", "HEAD"], token=token, timeout=15)
-    sha = ((r_head.stdout or "").strip()
-           if r_head is not None and r_head.returncode == 0 else "")
+    # Issue #6189：交付时若远端缺基线候选（空仓播种后只剩 feat/*），同次补推基线，
+    # 保证第二个任务 fetch --prune 后仍能解析基线建树。补推失败显式失败。
+    from src.domains.runtime.engine.repogit import push_branch_with_baseline
+    push = push_branch_with_baseline(
+        repo_key, wt_dir, head_branch, token=token, run_git=run_git,
+        requested_branch=requested_branch, use_no_verify=True)
+    if not push.get("ok"):
+        return {"ok": False, "stage": push.get("stage", "push"),
+                "reason": push.get("reason", "push_failed"),
+                "message": push.get("message", "git push failed")}
+    sha = push.get("sha") or ""
     if sha:
         record_remote_sha(repo_key, head_branch, sha)
     return {"ok": True, "stage": "pushed", "reason": "ok", "message": "", "sha": sha}
@@ -2027,6 +2099,31 @@ def _initial_expected(repo_key: str, head_branch: str, remote_sha: str) -> str |
     return remote_sha or None
 
 
+def _hook_ensure_delivery_baseline(repo_key: str, repo_dir: str,
+                                   head_branch: str = "") -> dict:
+    """pre-push 阶段补推缺失基线（Issue #6189 真实交付入口）。
+
+    ``grape git push`` 是原生 passthrough，真实拦截点就是本钩子；在此以
+    ``--no-verify`` 子推基线（不再触发钩子，避免自锁/递归），使空仓首笔交付后
+    远端仍有可建树基线。守卫自身异常沿用 fail-open（不改既有放行语义）；但
+    「确需补推而解析/补推失败」返回 ``ok=False`` 由调用方显式阻断。
+    """
+    try:
+        from src.domains.runtime.engine import repogit
+        # 仅托管交付（存在可用 bare mirror）才尝试补推；单元测试/只读降级以
+        # 假 repo_key 调用时快速 fail-open，不产生远端探针。
+        _base = repogit.repo_base_dir(repo_key)
+        if not _base or not repogit._is_git_dir(_base):
+            return {"ok": True, "needed": False, "reason": "hook_no_base"}
+        requested = (os.environ.get("GRAPE_WORK_BRANCH") or "").strip()
+        return repogit.ensure_delivery_baseline(
+            repo_key, repo_dir, head_branch=head_branch, token="",
+            requested_branch=requested, use_no_verify=True)
+    except Exception as e:  # noqa: BLE001 - 守卫自身异常 fail-open（保持既有语义）
+        log.warning(f"branch guard delivery baseline backfill error {repo_key}: {e}")
+        return {"ok": True, "needed": False, "reason": "hook_error"}
+
+
 def _hook_main(argv: list | None = None) -> int:
     """pre-push 钩子主逻辑：stdin 为 ``<local_ref> <local_sha> <remote_ref> <remote_sha>``。
 
@@ -2119,10 +2216,15 @@ def _hook_main(argv: list | None = None) -> int:
                 _wf = check_workflow_scope_push(
                     repo_key, repo_dir or os.getcwd(), local_sha, remote_sha=remote_sha)
                 if not _wf.get("allowed"):
+                    # Issue #6174 复审 Required 2：判定已带稳定 error_code
+                    # （WORKFLOW_SCOPE_REQUIRED），必须原样透出到 stderr/CLI——
+                    # 固定 verification-failed 会让 Agent 无法区分「能力缺失可自助修复」
+                    # 与「普通守卫校验失败」，从而盲目重试同一推送。
                     _block(f"workflow scope blocked push {repo_key}:{pushed}: "
                            f"{_wf.get('reason')}",
                            _wf.get("message") or "workflow scope missing",
-                           code=ERR_CODE_VERIFICATION_FAILED)
+                           code=_wf.get("error_code") or _wf.get("code")
+                           or ERR_CODE_VERIFICATION_FAILED)
                     return 1
                 # Spec：未知 scope 仅 fail-open 放行不够——必须可见提示（不阻断）
                 _advise_workflow_scope_unknown(_wf, repo_key, pushed)
@@ -2154,6 +2256,21 @@ def _hook_main(argv: list | None = None) -> int:
                 return 1
             if verdict.get("refresh_expected"):
                 record_remote_sha(repo_key, pushed, verdict["refresh_expected"])
+        # Issue #6189：真实交付入口在放行前补推缺失基线（空仓播种后只剩 feat/*），
+        # 保证首笔交付后远端仍有可建树基线。确需补推但失败 → 显式阻断本次 push，
+        # 不静默留下「有 feat/* 无基线」的不可建树仓库（Spec §5）。
+        _delivery_refs = [p for p, _ls, _rs in refs if p.startswith("feat/")]
+        if _delivery_refs:
+            _bp = _hook_ensure_delivery_baseline(repo_key, repo_dir, _delivery_refs[0])
+            if not _bp.get("ok"):
+                _reason = _bp.get("reason") or "baseline_push_failed"
+                _block(f"branch guard baseline backfill failed "
+                       f"{repo_key}:{_delivery_refs[0]}: reason={_reason}",
+                       _bp.get("message") or
+                       f"[{ERR_CODE_BASELINE_PUSH_FAILED}] 交付基线补推失败（{_reason}），"
+                       f"本次 push 已阻断，避免远端只剩 feat/* 而后续任务无法建树",
+                       code=ERR_CODE_BASELINE_PUSH_FAILED)
+                return 1
         # pre-push 钩子退出后 git 才真正传输，无法在钩子内确认成功：这里只记录候选
         # sha + 推送前远端，下一次守卫用 reconcile_pending 按远端实际值收敛，避免
         # push 失败（网络/non-fast-forward）后留下未落地的 expected 导致误报漂移。

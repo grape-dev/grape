@@ -36,6 +36,19 @@ from jose import jwt, JWTError
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
 JWT_ALGORITHM = "HS256"
 
+# ===== 管理员 token 作用域（Issue #4224）=====
+# 管理员仍在使用初始/默认口令时只能拿受限 token：仅可调改密接口，
+# 其余管理接口由 require_admin 返回 403 PASSWORD_CHANGE_REQUIRED。
+# 语义：claim 缺省/空串 = 全权（旧 token 与已改密环境零回归）；
+#       pwd_change 或任何未知非空值 = 受限（fail-closed，防新增作用域被误当全权）。
+ADMIN_SCOPE_PWD_CHANGE = "pwd_change"
+
+
+def is_restricted_admin_scope(scope: str | None) -> bool:
+    """是否为受限管理员作用域：缺省/空串为全权，其余非空值一律按受限处理。"""
+    return bool(scope)
+
+
 # 兼容常量：历史默认文件名，现为空串，不再提供任何可预测回退密钥
 _DEFAULT_SECRET = ""
 
@@ -144,7 +157,7 @@ def _get_verify_secret(kid: str) -> str | None:
 
 
 def create_access_token(user_id: str, username: str, token_version: int = 0,
-                        login_provider: str = "", role: str = "") -> str:
+                        login_provider: str = "", role: str = "", scope: str = "") -> str:
     """签发 access token——短有效期（15 分钟），用于 API 请求。
 
     access_token 不带 max_exp——30 天上限只管控 refresh 长令牌。
@@ -167,11 +180,13 @@ def create_access_token(user_id: str, username: str, token_version: int = 0,
         payload["login_provider"] = login_provider
     if role:
         payload["role"] = role
+    if scope:
+        payload["scope"] = scope
     return jwt.encode(payload, secret, algorithm=JWT_ALGORITHM)
 
 
 def create_refresh_token(user_id: str, username: str, token_version: int = 0,
-                         max_exp: int = None, login_provider: str = "", role: str = "") -> str:
+                         max_exp: int = None, login_provider: str = "", role: str = "", scope: str = "") -> str:
     """签发 refresh token——长有效期（7 天滚动）+ 绝对上限（30 天）。
 
     max_exp：绝对过期时间戳（首次签发时 = now + 30 天）。
@@ -201,6 +216,8 @@ def create_refresh_token(user_id: str, username: str, token_version: int = 0,
         payload["login_provider"] = login_provider
     if role:
         payload["role"] = role
+    if scope:
+        payload["scope"] = scope
     return jwt.encode(payload, secret, algorithm=JWT_ALGORITHM)
 
 

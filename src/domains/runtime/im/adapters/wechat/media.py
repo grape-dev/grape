@@ -1,15 +1,3 @@
-"""微信 ilink 媒体加解密与 CDN 上传（Issue #1728 M2）。
-
-协议事实（`docs/protocol_zh_CN.md` §媒体）：
-  - 入站：CDN 密文 → **AES-128-ECB + PKCS#7** 解密；
-    key 双形态：`image_item.aeskey` 为 32 位 hex，`media.aes_key` 为 base64 16B；
-  - 出站：算 MD5/大小 → `getuploadurl` → 密文 POST 到 `upload_full_url`
-    → 响应头 `x-encrypted-param` 非空（缺失重试 ≤3）→ 把
-    `{encrypt_query_param, aes_key, encrypt_type:1}` 放进 media 引用发送。
-
-所有失败都收敛为基础异常/`WechatApiError`，由 sender 侧降级计
-`media_upload_failed` / `media_download_failed`，绝不静默丢内容。
-"""
 from __future__ import annotations
 
 import base64
@@ -45,10 +33,6 @@ _MEDIA_TYPE_TO_ITEM = {
 
 
 def normalize_aes_key(value) -> bytes | None:
-    """AES key 兼容 `hex32`（32 hex 字符）与 base64（16 字节）两种形态。
-
-    返回 16 字节 key；无法识别/长度不符返回 None（调用方跳过并计降级）。
-    """
     if isinstance(value, (bytes, bytearray)) and len(value) == KEY_BYTES:
         return bytes(value)
     raw = as_str(value).strip()
@@ -69,7 +53,6 @@ def normalize_aes_key(value) -> bytes | None:
 
 
 def normalize_aes_key_b64(value) -> str:
-    """把任意形态 key 归一为 base64（出站协议要求 aes_key 为 base64）。"""
     key = normalize_aes_key(value)
     if key is None:
         key = os.urandom(KEY_BYTES)
@@ -130,10 +113,6 @@ def media_type_for_name(filename: str = "", mime_type: str = "") -> str:
 
 
 class WechatMediaUploader:
-    """出站媒体上传：`getuploadurl` → 密文 POST → 返回 media 引用。
-
-    注入 `client`（protocol.WechatClient）后单测可用假 transport。
-    """
 
     def __init__(self, client, *, max_retries: int = UPLOAD_RETRIES) -> None:
         self._client = client

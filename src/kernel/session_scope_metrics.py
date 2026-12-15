@@ -42,6 +42,9 @@ CAPABILITIES = (
     "labels:write",
     "milestones:write",
     "pulls:write",
+    # 关联仓放行的字段受限 PR 更新（仅本任务 PR 的 title/body），与整体 pulls:write
+    # 分开计数，否则放行面变化在指标上看不出来。
+    "pulls:update",
     "pulls:comment",
     "pulls:unlink",
     "artifacts:clean",

@@ -21,6 +21,8 @@ import time as _time
 
 import threading
 
+from datetime import datetime, timezone
+
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
 from src.kernel.config import CONFIG_DIR, log
 from src.kernel.session_manager import db
@@ -679,6 +681,31 @@ def _health_ok(m: dict) -> bool:
     )
 
 
+def _broadcast_on_member(m: dict) -> bool:
+    """引擎是否参与广播（委托认领侧唯一真源 ``service._broadcast_enabled_value``）。
+
+    派发侧只用它决定是否把引擎放入显式池，避免把「关闭广播」的引擎塞进池；
+    口径必须与认领/归因侧同尺，不在此复制判定。
+    """
+    from src.domains.runtime.engine.service import _broadcast_enabled_value
+    return _broadcast_enabled_value(m.get("broadcast_enabled"))
+
+
+def _split_broadcast_members(members: list) -> tuple[list, list]:
+    """把健康成员按广播开关拆成 (参与广播, 关闭广播) 两组。
+
+    Issue #6719：仅剩关闭广播引擎时取**最小 runtime_id** 作单元素定向，保证每次派发
+    选取结果确定。
+    """
+    _on = [m for m in members if _broadcast_on_member(m)]
+    _off = [m for m in members if not _broadcast_on_member(m)]
+    return _on, _off
+
+
+def _directed_broadcast_off_id(off: list) -> int:
+    return int(min(off, key=lambda m: int(m["runtime_id"]))["runtime_id"])
+
+
 def _backend_claimable_map(runtime_ids: list) -> dict | None:
     """Issue #3928 R2：派发候选与认领闸门同尺（backend_status + circuit_*）。
 
@@ -906,27 +933,43 @@ def _default_priority(runtime_id: int, repo: str, cfg: dict) -> int:
         return _PRIO_REPO
     return int(cfg.get("local_priority", _PRIO_LOCAL)) if scope == "local" else _PRIO_GLOBAL
 
+def _fetch_engine_rows(select_template: str, params: tuple, caller: str) -> list:
+    """执行引擎详情查询，``{bc}`` 占位由本函数填入广播开关表达式。
+
+    Issue #6719：旧 schema 缺 ``broadcast_enabled`` 列时回退常量 ``1``（fail-open 视为参与
+    广播）。两次尝试复用同一模板，schema 回退只在此处维护。WHERE 占位符由调用方拼入选型，
+    本函数不感知列集差异。
+    """
+    db, lock = _db()
+    with lock:
+        c = db.cursor()
+        try:
+            c.execute(select_template.format(bc="COALESCE(r.broadcast_enabled, 1)"), params)
+            return c.fetchall()
+        except Exception:
+            try:
+                c.execute(select_template.format(bc="1"), params)
+                return c.fetchall()
+            except Exception as e:
+                log.warning(f"{caller} failed: {e}")
+                return []
+
+
 def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
     """按 runtime_id 列表查引擎详情（含 scope/priority），供 pick_engine 多引擎选择。"""
     if not engine_ids:
         return []
-    db, lock = _db()
+    placeholders = ",".join("?" * len(engine_ids))
+    rows = _fetch_engine_rows(
+        "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
+        " r.scope, r.owner_id, "
+        " COALESCE(rc.device_name, ''), COALESCE(rc.owner_name, ''), "
+        " {bc} "
+        "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
+        f"WHERE r.id IN ({placeholders})",
+        tuple(engine_ids),
+        "_engines_by_ids")
     members = []
-    with lock:
-        c = db.cursor()
-        try:
-            placeholders = ",".join("?" * len(engine_ids))
-            c.execute(
-                "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
-                " r.scope, r.owner_id, "
-                " COALESCE(rc.device_name, ''), COALESCE(rc.owner_name, '') "
-                "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
-                f"WHERE r.id IN ({placeholders})",
-                tuple(engine_ids))
-            rows = c.fetchall()
-        except Exception as e:
-            log.warning(f"_engines_by_ids failed: {e}")
-            return []
     # 开关判定复用调用方已加载的 cfg（热路径不重复读配置文件）
     _hide_local = disable_recognize_local_engine(cfg)
     for r in rows:
@@ -940,6 +983,7 @@ def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
             "installed": bool(r[4]), "credential_id": r[5] or 0, "last_seen_at": r[6] or "",
             "scope": r[7] or "global", "owner_id": r[8] or "", "device_name": r[9] or "",
             "owner_name": r[10] or "", "priority": _default_priority(rid, repo, cfg),
+            "broadcast_enabled": r[11] if len(r) > 11 else 1,
         })
     return members
 
@@ -957,23 +1001,17 @@ def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> l
     norm = [str(u or "").strip().lower() for u in engine_uids if str(u or "").strip()]
     if not norm:
         return []
-    db, lock = _db()
+    placeholders = ",".join("?" * len(norm))
+    rows = _fetch_engine_rows(
+        "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
+        " r.scope, r.owner_id, LOWER(r.engine_uid), "
+        " COALESCE(rc.device_name, ''), COALESCE(rc.owner_name, ''), COALESCE(r.role_tags, ''), "
+        " {bc} "
+        "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
+        f"WHERE LOWER(r.engine_uid) IN ({placeholders})",
+        tuple(norm),
+        "_engines_by_uids")
     members = []
-    with lock:
-        c = db.cursor()
-        try:
-            placeholders = ",".join("?" * len(norm))
-            c.execute(
-                "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
-                " r.scope, r.owner_id, LOWER(r.engine_uid), "
-                " COALESCE(rc.device_name, ''), COALESCE(rc.owner_name, ''), COALESCE(r.role_tags, '') "
-                "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
-                f"WHERE LOWER(r.engine_uid) IN ({placeholders})",
-                tuple(norm))
-            rows = c.fetchall()
-        except Exception as e:
-            log.warning(f"_engines_by_uids failed: {e}")
-            return []
     _hide_local = disable_recognize_local_engine(cfg)
     for r in rows:
         if _hide_local and is_local_direct_credential(r[5]):
@@ -984,6 +1022,7 @@ def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> l
             "scope": r[7] or "global", "owner_id": r[8] or "", "engine_uid": r[9] or "",
             "device_name": r[10] or "",
             "owner_name": r[11] or "", "priority": 0, "role_tags": r[12] or "",
+            "broadcast_enabled": r[13] if len(r) > 13 else 1,
         })
     return members
 
@@ -1034,10 +1073,111 @@ def _tmp_headroom_max_ratio() -> float:
         return 0.9
 
 
-def _tmp_used_ratios_by_credential(credential_ids: list[int]) -> dict | None:
-    """读取 runtime_credentials.tmp_percent → ``{credential_id: ratio(0~1)}``。
+# Issue #6685：/tmp 读数新鲜度窗口复用告警侧 GRAPE_NODE_TMP_STALE_SECONDS（默认 3600s）。
+# 陈旧心跳的读数不能证明当前水位，继续用于拉黑会让失联节点被永久拒绝派发。
+def _tmp_reading_stale_seconds() -> float:
+    try:
+        v = float(os.environ.get("GRAPE_NODE_TMP_STALE_SECONDS", "3600") or 3600)
+        return v if v > 0 else 3600.0
+    except (TypeError, ValueError):
+        return 3600.0
 
-    查询失败/缺列（存量库未迁移）→ ``None``：调用方 fail-open，不因水位查询异常挡住派发。
+
+def _tmp_reading_age(last_seen_at) -> float | None:
+    """``last_seen_at`` 距当前时刻的秒数；空值/无法解析返回 None。"""
+    raw = str(last_seen_at or "").strip().replace("Z", "+00:00")
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _tmp_reading_is_stale(last_seen_at) -> bool:
+    """读数是否已出时效窗。
+
+    空值/无法解析返回 True：派发侧无法证明读数新鲜，必须按无数据放行（fail-open），
+    否则一次坏值就会永久拉黑节点。这与告警侧「解析不出不判过期、保留最后值」的方向
+    相反——那边丢掉序列等于静默丢告警，这边拒绝派发等于静默丢任务。
+    """
+    age = _tmp_reading_age(last_seen_at)
+    return age is None or age > _tmp_reading_stale_seconds()
+
+
+# Issue #6685：同一 runtime + 同因 WARNING 限频。原实现每个候选每次派发各打一条，
+# 一台失联节点实测 177 条/小时。300s 窗口内仅首条输出，后续计数，窗口结束后合并。
+# QA B2（Issue #6583）：当前为临时工作值，定案需实测收敛。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批新增（Issue #6685 runtime WARNING 限频），非既有配置迁移
+#   2. 上游约束：无——本服务自管，不透传上游参数
+#   3. 影响面：同一 (runtime, cause) WARNING 的限频窗口（窗口内后续告警只计数）
+#   4. 回退路径：无 env 覆盖——改值须发版
+#   5. 定案证据：<undecided: 需要 runtime WARNING 限频窗口的告警量/时效测量
+#      （过短→同一失联节点重复告警，过长→新告警被误去重）>
+_TMP_WARN_WINDOW_SECONDS = 300.0  # <undecided: pending-values>
+# QA B2（Issue #6583）：tmp warn 状态表上限——当前为临时工作值，定案需实测收敛。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：本批新增（Issue #6685 tmp warn 状态表），非既有配置迁移
+#   2. 上游约束：无——本服务自管
+#   3. 影响面：单进程 (runtime,cause) 去重状态表容量上限（超出后淘汰旧键）
+#   4. 回退路径：无 env 覆盖——改值须发版
+#   5. 定案证据：<undecided: 需要 tmp warn 状态表容量与内存测量
+#      （单进程 (runtime,cause) 去重键基数峰值）>
+_TMP_WARN_STATE_MAX = 4096  # <undecided: pending-values>
+_tmp_warn_lock = threading.Lock()
+_tmp_warn_state: dict[tuple, tuple[float, int]] = {}  # key -> (last_emit, 未输出事件数)
+
+
+def _tmp_warn_should_emit(key: tuple) -> tuple[bool, int]:
+    """``(是否输出, 本次输出应带的事件数)``；窗口内静默并累计计数。"""
+    now = _time.monotonic()
+    with _tmp_warn_lock:
+        prev = _tmp_warn_state.get(key)
+        if prev is None or (now - prev[0]) >= _TMP_WARN_WINDOW_SECONDS:
+            count = (prev[1] if prev else 0) + 1
+            if prev is None and len(_tmp_warn_state) >= _TMP_WARN_STATE_MAX:
+                del _tmp_warn_state[next(iter(_tmp_warn_state))]
+            _tmp_warn_state[key] = (now, 0)
+            return True, count
+        _tmp_warn_state[key] = (prev[0], prev[1] + 1)
+        return False, prev[1] + 1
+
+
+def _tmp_warn(reason: str, member: dict, credential_id: int, ratio: float,
+              threshold: float, last_seen_at: str) -> None:
+    runtime_id = member.get("runtime_id")
+    emit, count = _tmp_warn_should_emit((runtime_id, reason))
+    if not emit:
+        return
+    suffix = f" (x{count})" if count > 1 else ""
+    if reason == "tmp_high":
+        log.warning(
+            f"engine_select: skip runtime {runtime_id} "
+            f"(tmp usage {ratio:.1%} >= {threshold:.0%}, "
+            f"available <{max(1 - threshold, 0.0):.0%}) "
+            f"for dispatch; reason=tmp_high credential_id={credential_id} "
+            f"last_seen_at={last_seen_at or '-'}{suffix} (Issue #4445/#6685)")
+    else:
+        log.warning(
+            f"engine_select: pass stale runtime {runtime_id} "
+            f"(tmp usage {ratio:.1%}, last_seen_at={last_seen_at or '-'} older than "
+            f"{_tmp_reading_stale_seconds():.0f}s), fail-open; reason=tmp_stale "
+            f"credential_id={credential_id}{suffix} (Issue #6685)")
+
+
+def _tmp_used_ratios_by_credential(credential_ids: list[int]) -> dict | None:
+    """读取 runtime_credentials 的 /tmp 读数快照 → ``{credential_id: row}``。
+
+    row = ``{"ratio": float, "last_seen_at": str, "stale": bool}``；``stale`` 由
+    ``last_seen_at`` 时效窗判定（复用 ``GRAPE_NODE_TMP_STALE_SECONDS``）。
+    - 查询失败/缺列（存量库未迁移）→ ``None``：调用方 fail-open，不因水位查询异常挡住派发；
+    - 读数缺失（tmp_percent 为 NULL）→ 该行不出现，等同无数据；
+    - 过期行仍返回并标记 ``stale``：由 ``_filter_by_tmp_headroom`` 放行并留 ``tmp_stale`` 日志，
+      不在读取层丢弃信息，便于定位是哪台 runtime 的心跳停了。
     """
     ids = sorted({int(c) for c in credential_ids if c and int(c) > 0})
     if not ids:
@@ -1047,14 +1187,21 @@ def _tmp_used_ratios_by_credential(credential_ids: list[int]) -> dict | None:
         with lock:
             c = db.cursor()
             ph = ",".join("?" * len(ids))
-            c.execute(f"SELECT id, tmp_percent FROM runtime_credentials WHERE id IN ({ph})", ids)
+            c.execute(
+                f"SELECT id, tmp_percent, last_seen_at FROM runtime_credentials "
+                f"WHERE id IN ({ph})", ids)
             rows = c.fetchall()
         out = {}
         for row in rows or []:
             try:
                 if row[1] is None:
                     continue
-                out[int(row[0])] = float(row[1]) / 100.0
+                last_seen = str(row[2] or "") if len(row) > 2 else ""
+                out[int(row[0])] = {
+                    "ratio": float(row[1]) / 100.0,
+                    "last_seen_at": last_seen,
+                    "stale": _tmp_reading_is_stale(last_seen),
+                }
             except (TypeError, ValueError, IndexError):
                 continue
         return out
@@ -1063,13 +1210,29 @@ def _tmp_used_ratios_by_credential(credential_ids: list[int]) -> dict | None:
         return None
 
 
+def _tmp_ratio_row(value) -> tuple[float | None, bool, str]:
+    """归一化水位快照值：兼容 ``{ratio,stale,last_seen_at}`` 与旧的裸 float。"""
+    if isinstance(value, dict):
+        try:
+            ratio = None if value.get("ratio") is None else float(value.get("ratio"))
+        except (TypeError, ValueError):
+            ratio = None
+        return ratio, bool(value.get("stale")), str(value.get("last_seen_at") or "")
+    try:
+        return (float(value) if value is not None else None), False, ""
+    except (TypeError, ValueError):
+        return None, False, ""
+
+
 def _filter_by_tmp_headroom(members: list[dict], ratios: dict | None = None,
                             blocked: list | None = None) -> list[dict]:
-    """Issue #4445：过滤 /tmp 水位 ≥ 阈值（默认 90%）的目标节点。
+    """Issue #4445/#6685：过滤 /tmp 水位 ≥ 阈值（默认 90%）的目标节点。
 
     - 本机直连（credential_id=0）不参与远端心跳水位，始终放行；
-    - 无该凭据水位行 → 放行（从未上报过 tmp_percent 的旧 worker 不因缺数据被挡）；
+    - 无该凭据水位行 / 读数缺失 → 放行（从未上报过 tmp_percent 的旧 worker 不因缺数据被挡）；
     - 查询失败 → 返回原成员（fail-open，绝不因水位查询异常挡住派发）；
+    - **读数过期（last_seen_at 超出时效窗）→ 按无数据放行**（Issue #6685：陈旧快照不等于
+      当前容量不足，拒即永久拉黑失联节点），并留可定位的 ``tmp_stale`` 日志；
     - 全部被挡 → 返回空列表，调用方按既有「全档位不可用」路径报错/降级。
 
     ``blocked`` 传入 list 时，被挡下的成员以 ``(runtime_id, ratio, threshold)`` 追加
@@ -1087,13 +1250,16 @@ def _filter_by_tmp_headroom(members: list[dict], ratios: dict | None = None,
     kept = []
     for m in members:
         cid = int(m.get("credential_id") or 0)
-        ratio = ratios.get(cid)
-        if ratio is not None and ratio >= threshold:
-            log.warning(
-                f"engine_select: skip runtime {m.get('runtime_id')} "
-                f"(tmp usage {ratio:.1%} >= {threshold:.0%}, "
-                f"available <{max(1 - threshold, 0.0):.0%}) "
-                f"for dispatch (Issue #4445)")
+        ratio, stale, last_seen = _tmp_ratio_row(ratios.get(cid))
+        if ratio is None:
+            kept.append(m)
+            continue
+        if stale:
+            _tmp_warn("tmp_stale", m, cid, ratio, threshold, last_seen)
+            kept.append(m)
+            continue
+        if ratio >= threshold:
+            _tmp_warn("tmp_high", m, cid, ratio, threshold, last_seen)
             if blocked is not None:
                 blocked.append((m.get("runtime_id"), float(ratio), float(threshold)))
             continue
@@ -1915,9 +2081,20 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
             _claimable = _backend_claimable(members)
             if _claimable is not None:
                 members = [m for m in members if not _backend_blocked(m, _claimable)]
-            healthy_ids = [m["runtime_id"] for m in members if _health_ok(m)]
+            _healthy = [m for m in members if _health_ok(m)]
+            # Issue #6719：显式池排除广播关闭引擎（它们不参与广播派发）；仅剩关闭广播
+            # 引擎时按任务级定向（单元素集合）下发，不再整池 None 全灭。
+            _on, _off = _split_broadcast_members(_healthy)
+            healthy_ids = [m["runtime_id"] for m in _on]
             if healthy_ids:
                 return json.dumps(healthy_ids)
+            if _off:
+                _directed = _directed_broadcast_off_id(_off)
+                _decision_log("pool_engine_uids", repo_key=repo_key, agent_type=agent_type,
+                              scene_id=scene_id, bound_engine_uids=_bound_uids,
+                              healthy_ids=[_directed],
+                              result="directed_single_broadcast_off")
+                return json.dumps([_directed])
             _decision_log("pool_engine_uids", repo_key=repo_key, agent_type=agent_type,
                           scene_id=scene_id, bound_engine_uids=_bound_uids, healthy_ids=[],
                           result="all_offline")
@@ -1962,16 +2139,30 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                     else:
                         _why = f"stale_heartbeat>{_RUNTIME_STALE_SECONDS}s"
                     _dropped.append({"rid": m.get("runtime_id"), "name": m.get("name") or "", "reason": _why})
-            healthy_ids = [
-                m["runtime_id"] for m in members
+            _healthy = [
+                m for m in members
                 if not _backend_blocked(m, _claimable) and _health_ok(m)
             ]
+            # Issue #6719：显式池排除广播关闭引擎（它们不参与广播派发）；仅剩关闭广播
+            # 引擎时按任务级定向（单元素集合）下发，任务仍可被该引擎认领。
+            _on, _off = _split_broadcast_members(_healthy)
+            for m in _off:
+                _dropped.append({"rid": m.get("runtime_id"), "name": m.get("name") or "",
+                                 "reason": "broadcast_disabled"})
+            healthy_ids = [m["runtime_id"] for m in _on]
             if healthy_ids:
                 _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
                               scene_id=scene_id, bound_engine_ids=ids,
                               healthy_ids=healthy_ids, dropped=_dropped,
                               result="healthy_pool")
                 return json.dumps(healthy_ids)
+            if _off:
+                _directed = _directed_broadcast_off_id(_off)
+                _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
+                              scene_id=scene_id, bound_engine_ids=ids,
+                              healthy_ids=[_directed],
+                              result="directed_single_broadcast_off")
+                return json.dumps([_directed])
             # 配了引擎但全灭 → None（方案A：调用方报错，不放开广播）
             _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
                           scene_id=scene_id, bound_engine_ids=ids,
@@ -2204,11 +2395,16 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                         " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
                         " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
-                        " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
+                        " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,''),"
+                        " COALESCE(rc.repo_key,'')"
                         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                         "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
-                        f"AND rc.owner_id IN ({_ph}) ORDER BY r.id",
-                        _args)
+                        # Issue #5237：多仓绑定——命中主仓库(owner_id/repo_key)或绑定集合
+                        # 任一路即视为「属于当前仓库」，占位符与参数同源构造（S100/D75）。
+                        f"AND (rc.owner_id IN ({_ph}) OR rc.repo_key IN ({_ph})"
+                        " OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
+                        f" WHERE repo_key IN ({_ph}))) ORDER BY r.id",
+                        list(_args) * 3)
                 else:
                     # 2026-11-20 用户裁定：「别人仓库的也不能用」。
                     # 空 repo_key 时**不再**返回全部仓库级引擎（那会把别人仓库的执行资源
@@ -2234,10 +2430,14 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                             " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                             " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
                             " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
-                            " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
+                            " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,''),"
+                            " COALESCE(rc.repo_key,'')"
                             "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                             "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
-                            f"AND rc.owner_id IN ({_ph2}) ORDER BY r.id", tuple(_repo_cands))
+                            f"AND (rc.owner_id IN ({_ph2}) OR rc.repo_key IN ({_ph2})"
+                            " OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
+                            f" WHERE repo_key IN ({_ph2}))) ORDER BY r.id",
+                            tuple(_repo_cands) * 3)
             elif scope == "local":
                 # Issue #5294：开关开启后本机直连档零候选（引擎列表/场景候选/chat
                 # 兜底均经本函数取 local 档，此处收口后下游不再出现本机引擎）。
@@ -2300,15 +2500,35 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
             log.warning(f"query_engines({scope}) failed: {e}")
             return []
     out = []
+    # Issue #5237：repo 作用域的候选面 = 绑定仓集合 ∪ 主仓库。SQL 已按集合放宽，
+    # 这里的 Python 兜底过滤必须同口径，否则只认单仓的 owner_id 会把绑定仓筛掉。
+    _crepo_map: dict = {}
+    if scope == "repo" and rows:
+        try:
+            _cids = [int(r[5] or 0) for r in rows if int(r[5] or 0) > 0]
+            from src.domains.runtime.public import credential_repo_map as _crm
+            _crepo_map = _crm(_cids) or {}
+        except Exception as _cme:  # noqa: BLE001 - 读不到集合时退回 owner_id 单值口径
+            log.warning(f"query_engines(repo) repo set resolve failed: {_cme}")
+            _crepo_map = {}
     for r in rows:
         if scope == "repo":
             from src.kernel.repo_key import from_repo_key
             _repo_owner = from_repo_key(r[9] or "")
+            _repo_labels = {_repo_owner} if _repo_owner else set()
+            # Issue #5237：主仓库还有 repo_key 列（owner_id 为空/回填未跑的存量行只写它）
+            _repo_primary = from_repo_key(r[17] or "") if len(r) > 17 else ""
+            if _repo_primary:
+                _repo_labels.add(_repo_primary)
+            for _k in (_crepo_map.get(int(r[5] or 0)) or ()):
+                _bare = from_repo_key(_k or "")
+                if _bare:
+                    _repo_labels.add(_bare)
             if repo:
-                # 有 repo_key 时：只返回当前仓库的引擎
-                if _repo_owner != repo:
+                # 有 repo_key 时：只返回「主仓库或任一绑定仓库 == 当前仓库」的引擎
+                if repo not in _repo_labels:
                     continue
-            elif username and user_repos and _repo_owner not in user_repos:
+            elif username and user_repos and not (_repo_labels & set(user_repos)):
                 # 无 repo_key 回退：只返回用户加入的仓库的引擎
                 continue
         # agent_type 标签过滤（r[10] = GROUP_CONCAT(tag) from engine_capabilities, e.g. "all" or "all,coding"）
@@ -3231,3 +3451,131 @@ def remap_engine_references(rid_map: dict, cid: int = 0, reason: str = "engine_r
              **stats}
     log.info("engine_change_event: " + _json.dumps(event, ensure_ascii=False))
     return stats
+
+
+# ===== Issue #5098：派发期瞬时不可达 → 延迟入队重试 =====
+def get_scene_bound_engine_ids(scene_id: str, agent_type: str, repo_key: str = "",
+                               user_id: int = 0, issue_creator: str = "") -> list:
+    """场景绑定的原始引擎 id 列表（**不按健康过滤**，供瞬时不可达重试入队）。
+
+    与 :func:`get_scene_pool_engine_ids` 的区别：后者在全部不健康时返回 ``None``，
+    派发入口会立即失败；本函数返回原始绑定 id（含已被删除的 id），交由
+    ``scene_transient_retry_engine_ids`` 判定是瞬时还是永久错误。
+    uid 绑定按 ``_engines_by_uids`` 解析；解析不到（引擎行已删除）返回空列表
+    （= 永久错误，调用方保持立即失败）。
+    """
+    if not scene_id:
+        return []
+    _repo = _norm_repo(repo_key)
+    if not user_id:
+        user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
+    try:
+        from src.api.pipeline_config import get_scene_engine_binding
+        _binding = get_scene_engine_binding(
+            scene_id, agent_type, repo_key=repo_key, user_id=user_id) or {}
+    except Exception as _e:
+        log.warning(f"get_scene_bound_engine_ids: binding lookup failed scene={scene_id}: {_e}")
+        return []
+    _uids = _binding.get("engine_uids") or []
+    _ids = _binding.get("engine_ids") or []
+    if _uids:
+        try:
+            _members = dedupe_engines(
+                _engines_by_uids(_uids, _repo, load_engine_selection()))
+            return [int(m["runtime_id"]) for m in _members if m.get("runtime_id")]
+        except Exception:
+            return []
+    return [int(x) for x in _ids if x]
+
+
+def scene_transient_retry_engine_ids(scene_id: str, agent_type: str, repo_key: str = "",
+                                     user_id: int = 0, issue_creator: str = "") -> list:
+    """绑定的引擎全不可达且**仅有瞬时原因**时，返回原始 engine_ids 供延迟入队重试。
+
+    Issue #5098：任一瞬时桶（offline/stale_heartbeat/backend_degraded）命中即视为可
+    重试（混合原因按「任一瞬时即可重试」）；只有无对应标签/scope 不匹配/引擎行缺失
+    /分类漏网时返回空列表（调用方保持 #259 立即失败语义）。
+    """
+    _ids = get_scene_bound_engine_ids(
+        scene_id, agent_type, repo_key=repo_key, user_id=user_id,
+        issue_creator=issue_creator)
+    if not _ids:
+        return []
+    try:
+        from src.domains.runtime.engine import service as _svc
+        with _svc.db_lock:
+            _buckets = _svc._classify_pool_unreachable_reasons(
+                _svc._rt_db.cursor(), _ids, agent_type or "",
+                repo_key=repo_key or "", task_user_id=user_id or 0)
+    except Exception as _e:
+        log.warning(f"scene_transient_retry_engine_ids: classify failed scene={scene_id}: {_e}")
+        return []
+    # Issue #5098 复审：瞬时桶集合单源复用 service 常量，避免两处字面量漂移。
+    if any(_buckets.get(_k) for _k in _svc._DISPATCH_TRANSIENT_BUCKETS):
+        return _ids
+    return []
+
+
+def resolve_transient_retry_pool_ids_json(scene_id: str, agent_type: str, *,
+                                          repo_key: str = "", user_id: int = 0,
+                                          issue_creator: str = "", scene_missing: bool = False,
+                                          log_prefix: str = "") -> str | None:
+    """派发入口共用：瞬时不可达时返回「原始绑定 id 的 JSON 串」供入队重试，否则 None。
+
+    Issue #5098 复审：a2a_dispatch / pipeline_executor / event_pipeline 三处曾各复制
+    约 20 行「瞬时不可达→原始绑定 id 入队」块，统一收敛到本 helper：
+    - ``scene_missing`` 为真（场景未登记）→ 返回 None，保持调用方立即失败语义；
+    - 解析异常/无瞬时绑定 → 返回 None（吞异常并落 WARNING，不阻断派发主流程）；
+    - 命中瞬时桶 → 返回 ``json.dumps(ids)`` 并落 WARNING 日志。
+    """
+    if scene_missing or not scene_id:
+        return None
+    try:
+        _ids = scene_transient_retry_engine_ids(
+            scene_id, agent_type, repo_key=repo_key,
+            user_id=user_id, issue_creator=issue_creator)
+    except Exception as _e:
+        log.warning(f"{log_prefix} scene transient retry resolve failed: {_e}")
+        return None
+    if not _ids:
+        return None
+    log.warning(f"{log_prefix} scene={scene_id} agent={agent_type} binding all "
+                f"transiently unreachable, enqueue for retry ids={_ids} (Issue #5098)")
+    return json.dumps(_ids)
+
+
+def resolve_transient_dispatch_retry_5098(engine_id, pool_engine_ids, scene_id,
+                                          agent_type, repo_key="", user_id=0,
+                                          scene_missing=False, log_prefix=""):
+    """Issue #5098：绑定引擎全不可达但仅有瞬时原因 → 原始绑定 id 回填池 + 引擎占位。
+
+    三入口（a2a_dispatch / pipeline_executor / event_pipeline）共用同一实现，避免
+    各复制一份「早退前解算」逻辑。仅当 ``pool_engine_ids`` 为 None（场景池解析为空）
+    且原始绑定集合只含瞬时不可达原因（offline / stale_heartbeat / backend_degraded）
+    时回填：
+
+    - ``engine_id`` 为 None（pick_engine 无可用引擎）→ 取原始绑定首 id 作引擎占位，
+      使派发继续入队重试而非提前判死；
+    - ``engine_id`` 为 0（plugin broadcast）→ 保留 0，仅回填池供广播认领。
+
+    永久错误（no_tag / scope_mismatch / engine_missing）或非场景任务返回原值。
+    返回 ``(engine_id, pool_engine_ids_json)``。
+    """
+    if pool_engine_ids is not None:
+        return engine_id, pool_engine_ids
+    try:
+        _retry_json = resolve_transient_retry_pool_ids_json(
+            scene_id or "", agent_type, repo_key=repo_key, user_id=user_id,
+            scene_missing=scene_missing, log_prefix=log_prefix)
+    except Exception as _e:
+        log.warning(f"{log_prefix} scene transient retry resolve failed: {_e}")
+        return engine_id, pool_engine_ids
+    if not _retry_json:
+        return engine_id, pool_engine_ids
+    if engine_id is None:
+        try:
+            _ids = json.loads(_retry_json)
+            engine_id = int(_ids[0]) if _ids else 0
+        except Exception:
+            engine_id = 0
+    return engine_id, _retry_json

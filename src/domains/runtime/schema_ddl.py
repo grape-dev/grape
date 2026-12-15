@@ -1,9 +1,3 @@
-"""DDL：runtime 域基表建表语句（由 db_setup 拆分而来，归属本域）。
-
-搬迁原因见 scripts/split_schema_ddl.py：DDL 属表的归属域（方案 D9），
-放在 owner 域模块里才能让「跨域引用」统计反映真实依赖。
-行为不变：db_setup 仍按原顺序执行这些语句。
-"""
 
 _EVENTS_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS events (
@@ -123,7 +117,6 @@ CREATE TABLE IF NOT EXISTS grape_t_skill_version (
 )
 """
 
-# 技能包文件清单（Issue #3168 D9）：上传时解析 zip 落库，供资源 Tab 文件树。
 _SKILL_FILE_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_skill_file (
     id TEXT PRIMARY KEY,
@@ -134,7 +127,6 @@ CREATE TABLE IF NOT EXISTS grape_t_skill_file (
 )
 """
 
-# 技能用户评论（Issue #3168 D11）：概览 Tab 底部评论区，纯文本。
 _SKILL_COMMENT_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_skill_comment (
     id TEXT PRIMARY KEY,
@@ -191,6 +183,10 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     backend_status VARCHAR(32) DEFAULT '',      -- available/degraded/unavailable/unknown
     backend_reason TEXT DEFAULT '',             -- 最近一次探测原因（缺 CLI / spawn 失败）
     backend_checked_at VARCHAR(64) DEFAULT '',  -- 最近一次能力探测时间（UTC ISO）
+    -- Issue #6562：执行侧实测的子进程 env 可见性（worker 上报，不含任何令牌值）
+    env_visibility TEXT DEFAULT '',             -- 探针结果 JSON（键清单 + 凭据通道是否生效）
+    env_probe_verdict VARCHAR(16) DEFAULT '',   -- ok/fail/unknown（仅 fail 拦派发）
+    env_probed_at VARCHAR(64) DEFAULT '',       -- 最近一次探测时间（UTC ISO）
     circuit_open_until VARCHAR(64) DEFAULT '',  -- 熔断截止（空=未熔断；到期后半开试探）
     circuit_fail_count INTEGER DEFAULT 0,       -- 连续 spawn 失败次数（冷却指数退避用）
     circuit_half_open INTEGER DEFAULT 0,        -- 半开试探占位（0=无在飞试探）
@@ -320,6 +316,7 @@ CREATE TABLE IF NOT EXISTS issue (
     vcs_checked_at   TEXT DEFAULT NULL,
     org_context_snapshot_id TEXT NOT NULL DEFAULT '',  -- 组织快照 uuid（32 hex）
     skip_terminal_sre INTEGER NOT NULL DEFAULT 0,       -- 组织下派默认跳过末尾 SRE
+    no_dispatch      INTEGER NOT NULL DEFAULT 0,        -- Issue #6715：建单 trigger_pipeline=false 持久化，issue_opened 派发读此标记跳过
     created_at       TEXT DEFAULT (datetime('now')),
     completed_at     TEXT DEFAULT NULL
 )
@@ -331,6 +328,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     agent_session_id  TEXT NOT NULL,        -- 外键 -> devops_agent_session.id
     runtime_id        INTEGER NOT NULL,     -- 确定路由 -> agent_runtimes.id
     event_seq         INTEGER,              -- 关联 events 表 seq
+    event_seq_unmapped INTEGER NOT NULL DEFAULT 0, -- Issue #6573：1=event_seq 因已被其它任务占用而清空（借号拦截），任务仍可执行
     issue_id          TEXT DEFAULT '',      -- 关联 event.json pipeline 段
     repo_key          TEXT DEFAULT '',
     agent_type        TEXT DEFAULT '',
@@ -347,19 +345,21 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     env_extra         MEDIUMTEXT DEFAULT '{}',    -- JSON(含服务端已注入的账号/用户凭据,见 skill-delivery-remote.md)
     skill_files       MEDIUMTEXT,    -- JSON: {skill_name: {rel_path: content}},远端交付技能包(MySQL 不允许 MEDIUMTEXT 默认值--无默认)
     server_url        TEXT DEFAULT '',      -- A2A 外呼地址,worker 替换 {{SERVER_URL}}
+    sandbox_server_url TEXT DEFAULT '',     -- 沙箱回连地址候选（服务端提示：server_base_url；worker 试连后自缓存，见 2026-12-07 A+B）
     issue_session_id  TEXT DEFAULT '',      -- 外键 -> issue_agent_session.id(Issue 级执行会话,串行粒度,见 multi-issue-isolation-design.md §3.3)
     project_info_files MEDIUMTEXT DEFAULT '{}',   -- JSON: {rel_path: content},repo 全局 project-info 随任务交付(§2.4)
     project_info_meta  MEDIUMTEXT DEFAULT '{}',   -- JSON: {last_commit_sha, branches, last_updated, degraded}
     knowledge_files    MEDIUMTEXT DEFAULT '{}',   -- JSON: {rel_path: content},共享知识快照交付(event-conversation-design.md §3.1.1)
     project_info_file_urls TEXT DEFAULT '',       -- project-info 文件的 OBS 临时 URL 列表（JSON 数组，见 knowledge-obs-design）
     knowledge_file_urls    TEXT DEFAULT '',       -- 知识文件的 OBS 临时 URL 列表（JSON 数组，见 knowledge-obs-design）
+    attachments        TEXT DEFAULT '[]',         -- Issue #4555：Issue 附件派发清单（JSON [{filename,url,size,is_image,expires_at,storage_key,local_path}]）
     pool_engine_ids    TEXT DEFAULT '',           -- 限定广播引擎列表（JSON 数组如[76,77]，空=全量广播）
     pool_engine_uids   TEXT DEFAULT '',           -- Issue #646: pool_engine_ids 的 uid 语义镜像（JSON 数组，双读期双写）
     pool_selector      TEXT,                      -- Issue #1208: selector 标签池（JSON {"tags":[...]}，与两池列三列语义互斥；TEXT NULL 无 DEFAULT，#627 MySQL 教训）
     engine_uid         VARCHAR(36) DEFAULT NULL,  -- Issue #646: runtime_id 的 uid 引用（孤儿/历史置 NULL）
     engine_name_snapshot TEXT DEFAULT '',         -- Issue #646: 引擎展示名快照（引擎删除后历史可读）
     pool_engine_source TEXT DEFAULT '',           -- pool_engine_ids 来源：scene=用户场景绑定 / auto=自动选择 / directed=engine_config.runtime_id 定向锁定 / scene_missing=场景未在仓内 scene pool 登记（Issue #3790，与 agent_tasks 降级判别、事件 payload 共用，local-claimer 设计 + Issue #2791）
-    pool_explicit     INTEGER DEFAULT 0,          -- Issue #5978：1=pool_engine_ids 是用户显式圈定的引擎实例集合（场景绑定/定向/Chat 指定），0=无约束广播或系统自动选择；broadcast_enabled=0 的引擎仅可认领 explicit=1 的集合任务
+    pool_explicit     INTEGER DEFAULT 0,          -- Issue #5978：1=pool_engine_ids 是用户显式圈定的引擎实例集合（场景绑定/定向/Chat 指定），0=无约束广播或系统自动选择；仅记录集合来源，认领侧不读本列（集合非空即放行，见 #6719）
     engine_priorities  TEXT DEFAULT '',           -- Issue #3564：实例绑定优先级映射（JSON {"<engine_id>":1..9}，1 最高；空=未配置=旧行为）
     status            TEXT DEFAULT 'queued', -- queued/dispatched/running/pending_self_report/completed/failed/timeout_failed/cancelled（Issue #537 新增 pending_self_report 中间态 + timeout_failed 终态）
     session_retry_count INTEGER DEFAULT 0,   -- Issue #4346：session/new 超时「换引擎重试」专用计数（与 #403 瞬时重试共用的 attempts 解耦，历史 attempts 不再吞掉重试）
@@ -374,9 +374,12 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     created_at        TEXT DEFAULT (datetime('now')),
     serial_wait_since TEXT DEFAULT NULL,     -- Issue #3635：最近一次进入 queued 的 900s 硬窗口计时基线（占槽/回收/回炉/重派刷新，claim→running 清空；不改写 created_at 的 FIFO/年龄语义）
     no_session_redispatch_count INTEGER DEFAULT 0,  -- Issue #3635：无会话自动重派专用计数（与通用 attempts 解耦）
+    recovery_attempts INTEGER DEFAULT 0,  -- Issue #6670：no-session 与 no-progress 共享的恢复预算（两路重派共用，避免各自上限叠加提前判死）
     queue_throttle_streak INTEGER DEFAULT 0,  -- Issue #5400：连续容量预检 throttle 次数（≥3 进入停放退避）
     queue_parked_until  TEXT DEFAULT NULL,    -- Issue #5400：停放至（容量预检回池退避截止时刻；到期或槽位释放唤醒后清空）
-    queue_long_alerted_at TEXT DEFAULT NULL   -- Issue #5400：长排队（>900s）告警幂等键（每排队轮次最多 1 条）
+    queue_long_alerted_at TEXT DEFAULT NULL,  -- Issue #5400：长排队（>900s）告警幂等键（每排队轮次最多 1 条）
+    sandbox_local_seq INTEGER DEFAULT NULL,  -- Issue #6617：沙箱侧回写的非 live 原始序号（event_seq 不可解析时留审计）
+    seq_domain_mismatch TEXT DEFAULT ''      -- Issue #6617：event_seq 域校验拒绝原因（空=通过）
 )
 """
 
@@ -431,6 +434,21 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
     last_ip      TEXT DEFAULT '',           -- 最近注册/心跳来源 IP(展示用,不入唯一键)
     created_at   TEXT DEFAULT (datetime('now')),
     UNIQUE (token_hash)
+)
+"""
+
+# Issue #5237：repo 作用域凭据的多仓绑定集合。`runtime_credentials.repo_key/owner_id`
+# 保留为**主仓库**（集合首个）供引擎注册/场景同步等单值消费方使用；授权与派发判定
+# 以本表 ∪ 主仓库为有效集合。唯一键保证重复写幂等；两条索引分别支撑「按凭据取集合」
+# 与「按仓反查可用凭据」。
+_RUNTIME_CREDENTIAL_REPOS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_runtime_credential_repos (
+    id            VARCHAR(64) PRIMARY KEY,    -- uuid7_str 生成(D105 数据库主键口径)
+    credential_id INTEGER NOT NULL,           -- runtime_credentials.id
+    repo_key      TEXT NOT NULL,              -- 绑定仓库(平台前缀形式,如 gitcode:owner/repo)
+    seq           INTEGER NOT NULL DEFAULT 0, -- 写入序(集合首个=主仓库);UUID 主键不保证同毫秒有序
+    created_at    TEXT DEFAULT (datetime('now')),
+    UNIQUE (credential_id, repo_key)
 )
 """
 
@@ -629,6 +647,7 @@ CREATE TABLE IF NOT EXISTS grape_t_channel_health (
     installation_id     VARCHAR(191) PRIMARY KEY,
     channel_type        VARCHAR(32) NOT NULL DEFAULT '',
     instance_id         VARCHAR(128) NOT NULL DEFAULT '',
+    owner_id            VARCHAR(36) NOT NULL DEFAULT '',
     paused              INTEGER NOT NULL DEFAULT 0,
     last_pause_at       DOUBLE NOT NULL DEFAULT 0,
     next_retry_at       DOUBLE NOT NULL DEFAULT 0,
@@ -636,6 +655,7 @@ CREATE TABLE IF NOT EXISTS grape_t_channel_health (
     consecutive_pauses  INTEGER NOT NULL DEFAULT 0,
     last_pause_reason   VARCHAR(200) NOT NULL DEFAULT '',
     last_resume_at      DOUBLE NOT NULL DEFAULT 0,
+    last_ok_at          DOUBLE NOT NULL DEFAULT 0,
     alert_state         VARCHAR(16) NOT NULL DEFAULT '',
     alerted_at          DOUBLE NOT NULL DEFAULT 0,
     alert_reason        VARCHAR(200) NOT NULL DEFAULT '',
@@ -723,9 +743,6 @@ CREATE TABLE IF NOT EXISTS grape_t_webhook_inbox (
 )
 """
 
-# Issue #3580 复审 A7：收件箱是纯追加的高写入表，dead/长期 pending 若只删不归档，
-# 故障排查就失去原始投递；若只留不删，单表无界增长。归档表与主表同构、无唯一键
-# （同一 delivery 允许在主/归档各留一份），由 purge 每小时搬一次。
 _WEBHOOK_INBOX_ARCHIVE_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_webhook_inbox_archive (
     repo_key VARCHAR(255) NOT NULL,
@@ -750,13 +767,6 @@ CREATE TABLE IF NOT EXISTS grape_t_webhook_inbox_archive (
 )
 """
 
-# A7 残留：清扫/排障都按 status、时间过滤，补索引（主表与归档表各自）。
-# 两个后端的建索引语法不同，索引声明因此带两套列定义，由 ensure 侧按后端择一：
-#   MySQL  —— 不支持 `CREATE INDEX IF NOT EXISTS`，且 created_at 是 TEXT，前缀长度必填
-#             （否则 1170 "BLOB/TEXT column used in key specification without a key length"）；
-#   SQLite —— 支持 `IF NOT EXISTS`，但**不支持**前缀长度（created_at(20) 会被当作函数调用
-#             报 "no such function"）。只写 MySQL 一套会让 SQLite 下索引永不创建。
-# 形如 (表, 索引名, MySQL 列定义, SQLite 列定义)。
 _WEBHOOK_INBOX_INDEXES = (
     ("grape_t_webhook_inbox", "idx_webhook_inbox_status_created",
      "(status, created_at(20))", "(status, created_at)"),
@@ -860,5 +870,42 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_issue_auto_close (
     created_at   VARCHAR(64)  NOT NULL DEFAULT '',
     updated_at   VARCHAR(64)  NOT NULL DEFAULT '',
     PRIMARY KEY (repo_key, pr_number, issue_number)
+)
+"""
+
+# Issue #2075：折叠承载 PR 合入后的终结登记表。
+# 与「合入后自动关闭」分表：同一 (repo, pr, issue) 可能同时存在普通待关闭登记，
+# 共用一张表会让 reason/status 互相覆盖。status 语义：
+# pending（已登记待终结）/ closing（认领执行中）/ notified（本地已终结、评论已发，
+# 只剩 VCS 关闭）/ closed（终态）/ failed（可重试）。
+_FOLDED_TERMINAL_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_folded_terminal (
+    repo_key     VARCHAR(255) NOT NULL DEFAULT '',
+    carrier_pr   BIGINT       NOT NULL DEFAULT 0,
+    issue_number VARCHAR(64)  NOT NULL DEFAULT '',
+    status       VARCHAR(16)  NOT NULL DEFAULT 'pending',
+    source       VARCHAR(32)  NOT NULL DEFAULT '',
+    created_at   VARCHAR(64)  NOT NULL DEFAULT '',
+    updated_at   VARCHAR(64)  NOT NULL DEFAULT '',
+    PRIMARY KEY (repo_key, carrier_pr, issue_number)
+)
+"""
+
+# Issue #6158：任务提交绑定（commit binding）权威读回表。
+#
+# 认领/建树成功后由 Worker 或控制端写入本任务对应的隔离工作区与提交三元组
+# （workspace_id + task_sha + head_ref/base_ref），供 tasks current 自省与
+# GET /api/tasks/commit-binding 独立核验；task_sha 同时作为 CAS 写入
+# （expected_old_sha）的比较基准，冲突返回结构化错误码，避免并发丢失更新。
+_AGENT_TASK_COMMIT_BINDINGS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_task_commit_bindings (
+    task_id      VARCHAR(191) PRIMARY KEY,
+    repo_key     VARCHAR(255) DEFAULT '',
+    workspace_id VARCHAR(1024) DEFAULT '',
+    task_sha     VARCHAR(64)  DEFAULT '',
+    head_ref     VARCHAR(255) DEFAULT '',
+    base_ref     VARCHAR(255) DEFAULT '',
+    created_at   VARCHAR(64)  DEFAULT '',
+    updated_at   VARCHAR(64)  DEFAULT ''
 )
 """

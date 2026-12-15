@@ -65,7 +65,7 @@ def _install_route_stubs(monkeypatch, cached, synced_at, fetch_impl):
     monkeypatch.setattr(repos_route, "_filter_repos",
                         lambda uid, repos, org_id=0, q="": list(repos))
 
-    def _save(uid, repos, providers=None):
+    def _save(uid, repos, providers=None, **kwargs):
         calls["saved"].append({"repos": list(repos),
                                "providers": list(providers) if providers is not None else None})
         state["rows"] = list(repos)

@@ -8,6 +8,8 @@
 > | `POST /api/tasks/notify` | Agent 分配/换人/接管通知 | `tk_` 会话 token（仅 `GRAPE_SESSION_TOKEN`） |
 > | `POST /api/tasks/complete` | Agent 完成一次执行实例 | dual（三通道） |
 > | `GET /api/tasks/current` | Agent 自省当前任务详情（执行实例 + issue + 事件） | `tk_`（session_only） |
+> | `POST /api/tasks/commit-binding` | 写入任务提交绑定（workspace/sha 三元组，CAS） | dual（会话 token / 用户级，#6158） |
+> | `GET /api/tasks/commit-binding` | 权威读回任务提交绑定（unverified 带根因） | dual（会话 token / 用户级，#6158） |
 
 ---
 
@@ -100,6 +102,41 @@
 > - **`issue`**：关联需求（`agent_tasks.issue_id` → `issue` 表）；`url` 为 GitCode/GitHub 该 issue 链接。
 > - **`latest_event`**：`events` 表按 `repo_key + #issue_number` 的最新事件（seq 升序末条）。
 > - **不含 `prompt`**：prompt 是指令/知识性内容，Agent 在 Worker 工作区已可读，服务端不下发。
+
+## POST /api/tasks/commit-binding — 写入任务提交绑定（workspace/sha 三元组，CAS）
+
+> CLI：暂无对应命令（Worker/控制面写入；operation_id=`tasks_commit_binding_write`）。Issue #6158。
+
+> 调用方：认领/建树成功后的 Worker 或控制端。认证：dual——Worker 会话 token（`tk_`，task_id 自动取
+> `session_key`）或用户级 `grape_` API Key / WebUI JWT（须显式 `task_id`，且仓库在托管范围内）。
+> 仓库作用域必须与任务归属 `repo_key` 匹配（`require_repo_access`）。
+
+| 项 | 值 |
+|----|-----|
+| 入参（body） | `task_id`、`workspace_id`（必填）、`task_sha`、`head_ref`、`base_ref`、`repo_key`（须与任务归属一致）、`expected_old_sha`（CAS 基准；首写传空串） |
+| 出参 | `{ok, binding: {task_id, repo_key, workspace_id, task_sha, head_ref, base_ref}, runtime_binding, runtime_binding_reason, runtime_binding_recovery}` |
+| 返回 | 200 写入成功；400 入参无效（`error_code=COMMIT_BINDING_INVALID`）；401/403 认证/作用域；404 任务不存在；409 CAS 冲突；503 读回失败 |
+
+> - **CAS**：`expected_old_sha` 与当前已记录 `task_sha` 不一致 → 409 +
+>   `error_code=COMMIT_BINDING_CONFLICT`（含 `current_task_sha`，调用方重读后重试）。
+> - **审计**：写入成功与冲突被拒均落 `log_audit`（`task_commit_binding_set` /
+>   `task_commit_binding_conflict`）；审计失败仅告警不阻断。
+> - **数据表**：`grape_t_task_commit_bindings`（runtime 域）。
+
+## GET /api/tasks/commit-binding — 权威读回任务提交绑定
+
+> CLI：暂无对应命令（operation_id=`tasks_commit_binding_read`）。Issue #6158。
+
+> 调用方：Worker/控制端核验。认证：同 POST（会话 token 可零参自动定位当前任务）。
+
+| 项 | 值 |
+|----|-----|
+| 入参 | query `task_id`（会话 token 可省略，取 `session_key`） |
+| 出参 | `{task_id, repo_key, workspace_id, task_sha, head_ref, base_ref, runtime_binding, runtime_binding_reason, runtime_binding_recovery}` |
+| 返回 | 200；401/403；404 任务不存在；503 DB/连接故障（`error_code=COMMIT_BINDING_READ_ERROR`，可重试） |
+
+> - **不静默返回 null**：绑定缺失/工作区缺失/缺 task_sha 时返回 `runtime_binding=unverified`
+>   + 可区分根因（`runtime_binding_reason`）与恢复路径（`runtime_binding_recovery`）。
 
 ---
 

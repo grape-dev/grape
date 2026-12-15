@@ -26,16 +26,26 @@ def _fake_meta(store):
     return _get, _set
 
 
+def _patch_meta_read(monkeypatch, store):
+    from src.domains.runtime import meta_switch
+    monkeypatch.setattr(meta_switch, "_read", _fake_meta(store)[0])
+
+
+def _patch_meta_write(monkeypatch, store):
+    from src.domains.runtime import meta_switch
+    monkeypatch.setattr(meta_switch, "_write", _fake_meta(store)[1])
+
+
 def test_switch_default_off(monkeypatch):
     store = {}
-    monkeypatch.setattr(ac, "_meta_get", _fake_meta(store)[0])
+    _patch_meta_read(monkeypatch, store)
     assert ac.is_enabled("gitcode:o/r", "scene-1") is False
 
 
 def test_repo_switch_overrides_scene(monkeypatch):
     store = {}
-    monkeypatch.setattr(ac, "_meta_get", _fake_meta(store)[0])
-    monkeypatch.setattr(ac, "_meta_set", _fake_meta(store)[1])
+    _patch_meta_read(monkeypatch, store)
+    _patch_meta_write(monkeypatch, store)
     ac.set_scene_switch("scene-1", True)
     ac.set_repo_switch("gitcode:o/r", False)
     assert ac.is_enabled("gitcode:o/r", "scene-1") is False
@@ -43,15 +53,15 @@ def test_repo_switch_overrides_scene(monkeypatch):
 
 def test_scene_switch_used_when_repo_unset(monkeypatch):
     store = {}
-    monkeypatch.setattr(ac, "_meta_get", _fake_meta(store)[0])
-    monkeypatch.setattr(ac, "_meta_set", _fake_meta(store)[1])
+    _patch_meta_read(monkeypatch, store)
+    _patch_meta_write(monkeypatch, store)
     ac.set_scene_switch("scene-1", True)
     assert ac.is_enabled("gitcode:o/r", "scene-1") is True
 
 
 def test_switch_off_preserves_existing_close(monkeypatch):
     store = {}
-    monkeypatch.setattr(ac, "_meta_get", _fake_meta(store)[0])
+    _patch_meta_read(monkeypatch, store)
     monkeypatch.setattr(ac, "_resolve_scene_id", lambda *a: "scene-1")
     called = []
     monkeypatch.setattr(ac, "_cancel_card", lambda *a: called.append(a) or 1)
@@ -62,8 +72,8 @@ def test_switch_off_preserves_existing_close(monkeypatch):
 
 def test_enabled_eligible_cancels_and_traces(monkeypatch):
     store = {}
-    monkeypatch.setattr(ac, "_meta_get", _fake_meta(store)[0])
-    monkeypatch.setattr(ac, "_meta_set", _fake_meta(store)[1])
+    _patch_meta_read(monkeypatch, store)
+    _patch_meta_write(monkeypatch, store)
     monkeypatch.setattr(ac, "_resolve_scene_id", lambda *a: "scene-1")
     ac.set_repo_switch("gitcode:o/r", True)
     monkeypatch.setattr(ac, "check_eligibility", lambda *a: (True, "eligible"))
@@ -81,8 +91,8 @@ def test_enabled_eligible_cancels_and_traces(monkeypatch):
 
 def test_enabled_but_active_node_skips(monkeypatch):
     store = {}
-    monkeypatch.setattr(ac, "_meta_get", _fake_meta(store)[0])
-    monkeypatch.setattr(ac, "_meta_set", _fake_meta(store)[1])
+    _patch_meta_read(monkeypatch, store)
+    _patch_meta_write(monkeypatch, store)
     monkeypatch.setattr(ac, "_resolve_scene_id", lambda *a: "scene-1")
     ac.set_repo_switch("gitcode:o/r", True)
     monkeypatch.setattr(ac, "check_eligibility", lambda *a: (False, "active_pipeline_node"))
@@ -95,8 +105,8 @@ def test_enabled_but_active_node_skips(monkeypatch):
 
 def test_enabled_but_code_artifact_skips(monkeypatch):
     store = {}
-    monkeypatch.setattr(ac, "_meta_get", _fake_meta(store)[0])
-    monkeypatch.setattr(ac, "_meta_set", _fake_meta(store)[1])
+    _patch_meta_read(monkeypatch, store)
+    _patch_meta_write(monkeypatch, store)
     monkeypatch.setattr(ac, "_resolve_scene_id", lambda *a: "scene-1")
     ac.set_repo_switch("gitcode:o/r", True)
     monkeypatch.setattr(ac, "check_eligibility", lambda *a: (False, "code_artifact"))
@@ -177,8 +187,8 @@ def _run_issue_closed(monkeypatch, store, eligible=True):
     import json
     import src.domains.runtime.pipeline.event_pipeline as ep
 
-    monkeypatch.setattr(ac, "_meta_get", lambda k: store.get(k, ""))
-    monkeypatch.setattr(ac, "_meta_set", lambda k, v: store.__setitem__(k, v))
+    _patch_meta_read(monkeypatch, store)
+    _patch_meta_write(monkeypatch, store)
     monkeypatch.setattr(ac, "check_eligibility",
                         lambda *a: (True, "eligible") if eligible else (False, "active_pipeline_node"))
     cancelled = []
@@ -214,16 +224,17 @@ def test_run_pipeline_active_node_does_not_cancel(monkeypatch):
     assert cancelled == []
 
 def test_meta_set_verifies_persistence(monkeypatch):
-    """set_meta_value 吞异常时，写入方必须回读自检并显式失败（#487 口径）。"""
-    import src.domains.mgmt.user.db as udb
-    monkeypatch.setattr(udb, "set_meta_value", lambda k, v: None)
-    monkeypatch.setattr(udb, "get_meta_value", lambda k: "")
-    try:
+    """底层 set_meta_value 吞异常时，写入方必须回读自检并显式失败（#487 口径）。"""
+    from src.domains.runtime import meta_switch
+    monkeypatch.setattr(meta_switch, "set_meta_value_any", lambda k, v: None)
+    monkeypatch.setattr(meta_switch, "_read", lambda k: "")
+    import pytest
+
+    with pytest.raises(RuntimeError, match="not persisted"):
+        meta_switch.set_repo(ac._SWITCH_PREFIX, "gitcode:o/r", True)
+    # 域内入口必须把同一次失败透出去，不能吞掉后回「保存成功」
+    with pytest.raises(RuntimeError, match="not persisted"):
         ac.set_repo_switch("gitcode:o/r", True)
-    except RuntimeError as e:
-        assert "not persisted" in str(e)
-    else:
-        raise AssertionError("落库未生效时必须抛出异常，不能静默成功")
 
 
 def test_eligibility_only_active_or_processing(monkeypatch):
@@ -377,20 +388,22 @@ def test_has_code_artifacts_pr_query_error_is_inconclusive(monkeypatch):
 def test_autoclose_put_success_writes_audit(monkeypatch):
     """R2 CS-03（QA C3 回归）：PUT 开关保存成功后必须落
     repos_issue_closed_autoclose_set 审计（成功才记，失败不记）。"""
+    import src.api.deps as deps
     import src.domains.mgmt.routes.repos as repos
+    from src.domains.runtime import meta_switch
 
-    saved = {}
-
-    def _fake_set(repo_key, enabled):
-        saved[repo_key] = enabled
-
+    store = {}
     monkeypatch.setattr(
-        "src.domains.runtime.issue_closed_autoclose.set_repo_switch", _fake_set)
+        meta_switch, "set_repo",
+        lambda prefix, repo, enabled: store.__setitem__((prefix, repo), enabled))
     monkeypatch.setattr(
-        "src.domains.runtime.issue_closed_autoclose.get_repo_switch",
-        lambda repo_key: saved.get(repo_key, False))
+        meta_switch, "get_repo",
+        lambda prefix, repo: store.get((prefix, repo)))
     monkeypatch.setattr(repos, "_resolve_scene_recommend_repo_key",
                         lambda owner, repo, provider="": f"gitcode:{owner}/{repo}")
+    # A9：仓库级写端点先过仓库访问鉴权，测试用户须是托管仓成员。
+    monkeypatch.setattr(deps.user_db, "get_managed_repos",
+                        lambda uid: [{"repo_key": "gitcode:owner/repo"}])
 
     audits = []
     monkeypatch.setattr(repos, "log_audit",
@@ -398,7 +411,7 @@ def test_autoclose_put_success_writes_audit(monkeypatch):
 
     body = repos.IssueClosedAutocloseBody(enabled=True)
     out = repos.set_issue_closed_autoclose(
-        "owner", "repo", body, provider="", user={"id": 42})
+        "owner", "repo", body, provider="", user={"id": 42, "auth_type": "jwt"})
     assert out["ok"] is True and out["enabled"] is True
     assert len(audits) == 1
     event_type, kw = audits[0]

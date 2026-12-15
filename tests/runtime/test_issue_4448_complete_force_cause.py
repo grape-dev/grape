@@ -6,7 +6,7 @@
    Task ended (failed)、非 Task completed；
 ② 结构化收尾 + exit=-15：仍 override completed（不产生假失败），日志带
    cleanup_after_structured_output；errors 不写 cause 行；
-③ 三路径 cause 可区分：user_cancel / task_timeout / sandbox_evict 同一 exit=-15 落库
+③ 三路径 cause 可区分：user_cancel / task_timeout / unknown_termination 同一 exit=-15 落库
    各自 cause；
 ④ exit=0：日志保持 INFO Task completed（成功路径零回归）；
 ⑤ event_store #1503 兜底：exit<0 空 result → 摘要附 killed_by=SIGTERM / cause / agent，
@@ -152,17 +152,24 @@ class TestCompleteTaskForceCauseOnKill15:
         assert "Task ended (failed)" in _texts
         assert "Task completed: t_4448a" not in _texts
 
-    def test_kill15_cause_defaults_sandbox_evict_when_unlabeled(self, svc_db, caplog):
-        """验收③（路径3）：worker 无登记上报 → 服务端兜底归 sandbox_evict。"""
+    def test_kill15_cause_defaults_unknown_termination_when_unlabeled(self, svc_db, caplog):
+        """Issue #5432（原验收③路径3修正）：worker 无登记上报 → 兜底 unknown_termination。
+
+        无平台侧驱逐事件时不得断言 sandbox_evict（旧口径把未归因死亡记成沙箱驱逐）。
+        """
         import logging
         from src.domains.runtime.engine import service
         _seed_task(svc_db, "t_4448b", 444802)
         with caplog.at_level(logging.INFO, logger="devops-bot"):
             service.complete_task("t_4448b", "engine partial stdout, no cause label", -15)
         _, _, t_errors, _ = _task_row(svc_db, "t_4448b")
-        assert "cause=sandbox_evict" in t_errors
-        _, e_result, _, _ = _event_row(svc_db, 444802)
-        assert "cause=sandbox_evict" in e_result
+        assert "cause=unknown_termination" in t_errors
+        _, e_result, _, e_fi = _event_row(svc_db, 444802)
+        assert "cause=unknown_termination" in e_result
+        assert "sandbox_id=null" in e_result
+        fi = json.loads(e_fi or "{}")
+        assert fi["error_type"] == "UnknownTermination"
+        assert fi["sandbox_id"] is None
 
     def test_kill15_with_worker_cause_label_kept_verbatim(self, svc_db):
         """验收③（路径1/2）：worker 上报文本带 cause 标签 → 服务端原样采信。"""
@@ -179,12 +186,12 @@ class TestCompleteTaskForceCauseOnKill15:
         assert fi["error_type"] == "CancelledByUser"
 
     def test_three_causes_distinguishable_same_exit_code(self, svc_db):
-        """验收③：user_cancel / task_timeout / sandbox_evict 同一 exit=-15 落库可区分。"""
+        """验收③：user_cancel / task_timeout / unknown_termination 同一 exit=-15 落库可区分。"""
         from src.domains.runtime.engine import service
         cases = [
             ("t_4448d1", 444804, "SIGTERM(cause=user_cancel) exit_code=-15 | x", "user_cancel"),
             ("t_4448d2", 444805, "SIGTERM(cause=task_timeout) exit_code=-15 | y", "task_timeout"),
-            ("t_4448d3", 444806, "", "sandbox_evict"),
+            ("t_4448d3", 444806, "", "unknown_termination"),
         ]
         for tid, seq, text, expect in cases:
             _seed_task(svc_db, tid, seq)
@@ -208,10 +215,10 @@ class TestCompleteTaskForceCauseOnKill15:
         service.complete_task("t_4448x", "", exit_code=-15)
         t_status, _, t_errors, _ = _task_row(svc_db, "t_4448x")
         assert t_status == "failed"
-        assert "cause=sandbox_evict" in t_errors, f"无 event_seq 任务也须留因: {t_errors}"
+        assert "cause=unknown_termination" in t_errors, f"无 event_seq 任务也须留因: {t_errors}"
 
     def test_exit1_no_signal_prefix_not_forced(self, svc_db):
-        """范围控制：exit=1（非信号）不强制 sandbox_evict 语境，仅正常失败留因。"""
+        """范围控制：exit=1（非信号）不强制终止语境，仅正常失败留因。"""
         from src.domains.runtime.engine import service
         _seed_task(svc_db, "t_4448e", 444807)
         service.complete_task("t_4448e", "engine crashed with code 1", 1)
@@ -334,7 +341,7 @@ class TestEventStoreBackfillCauseContext:
         assert row["result"].startswith("failed (exit_code=-15"), \
             f"#1503 兜底骨架保持为前缀: {row['result']}"
         assert "killed_by=SIGTERM" in row["result"], f"kill 来源: {row['result']}"
-        assert "cause=sandbox_evict" in row["result"], f"cause 语境: {row['result']}"
+        assert "cause=unknown_termination" in row["result"], f"cause 语境: {row['result']}"
         assert "agent=coding" in row["result"], f"agent 语境: {row['result']}"
         assert row["completed_at"], "#1105 不变量：completed_at 非空"
 

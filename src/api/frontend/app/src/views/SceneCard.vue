@@ -29,16 +29,9 @@
       <div v-if="tags.length" class="scn-chips">
         <span v-for="(t, i) in tags" :key="'t' + i" class="scn-chip">{{ t.name }}</span>
       </div>
-      <div class="scn-chain">
-        <template v-for="(sk, i) in skills" :key="i">
-          <span v-if="i > 0" class="scn-arr">→</span>
-          <span class="scn-tag">{{ sk.name || sk.skill || sk }}</span>
-        </template>
-      </div>
       <div class="scn-card-foot">
         <span class="scn-meta">
-          {{ skills.length }} {{ tf('skills_suffix') }} · {{ s.repo_count || 0 }}
-          {{ tf('repos_in_use') }}
+          {{ s.repo_count || 0 }} {{ tf('repos_in_use') }}
         </span>
         <span class="scn-like" @click.stop="$emit('like')">
           {{ s.liked_by_me ? '❤️' : '🤍' }} <span>{{ s.like_count || 0 }}</span>
@@ -75,7 +68,6 @@ const CAT_BG = {
   6: 'bg-blog',
 }
 const DEFAULTS = {
-  skills_suffix: '技能',
   repos_in_use: '仓库在用',
   apply_scene: '应用',
   experience: '体验',
@@ -95,7 +87,6 @@ const healthTitle = computed(() => {
   }
   return DEFAULTS.health_degraded
 })
-const skills = computed(() => props.s.skills || [])
 const tags = computed(() => (props.s.tags || []).slice(0, 3))
 const catPath = computed(() => {
   const c = props.s.category || {}
@@ -153,10 +144,6 @@ function onIconErr(e) {
 }
 .scn-like span {
   font-size: 11px;
-}
-.scn-arr {
-  color: var(--t3);
-  font-size: 10px;
 }
 .scn-cat {
   font-size: 10px;

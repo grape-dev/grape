@@ -99,7 +99,11 @@ def install_spa_routes(app: FastAPI) -> None:
     # Vue refactor: static root moved to frontend/shell (phase 1); keep serving under /static
     # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），必须先于 /static 挂载
     # （Starlette 按注册顺序匹配，更长的前缀先命中）；其它资源仍走 shell/。
-    from src.api.frontend_assets import resolve_frontend_static_dirs
+    from src.api.frontend_assets import (
+        resolve_frontend_static_dirs,
+        vue_dist_dir,
+        warn_missing_vue_dist,
+    )
     STATIC_DIR, STATIC_JS_DIR = resolve_frontend_static_dirs(_api_dir)
     if not os.path.isdir(STATIC_DIR):
         return
@@ -112,8 +116,10 @@ def install_spa_routes(app: FastAPI) -> None:
 
     # Vue refactor (phase 1): serve new Vue app build output under /static-vue/
     # (approved Gate 0 option A). Temporary mount — removed when migration completes.
-    _VUE_DIST_DIR = os.path.join(_api_dir, "frontend", "static-dist")
-    if os.path.isdir(_VUE_DIST_DIR) and "static_vue" not in _mounted:
+    _VUE_DIST_DIR = vue_dist_dir(_api_dir)
+    if not os.path.isdir(_VUE_DIST_DIR):
+        warn_missing_vue_dist(app, _VUE_DIST_DIR, log)
+    elif "static_vue" not in _mounted:
         class _VueSPAStaticFiles(StaticFiles):
             """StaticFiles with history-mode fallback: 只吞 404，其余异常必须上抛。
 
@@ -399,12 +405,22 @@ document.documentElement.classList.remove('i18n-loading');})();
             async with httpx.AsyncClient(timeout=10) as client:
                 upstream = await client.post(
                     _FARO_UPSTREAM, content=body, headers=headers)
+            # Issue #6292：RUM 遥测是 best-effort。上游 5xx 不能原样透传成网关 5xx——
+            # 否则上游（Alloy faro.receiver）故障会把 /faro/collect 变成持续错误面，
+            # 掩盖真实业务 5xx 率、放大告警。降级为 204（已接收并丢弃），保留 2xx/4xx
+            # （4xx 反映上报体本身的问题，属客户端语义）。
+            if upstream.status_code >= 500:
+                log.warning(
+                    "faro collect upstream unavailable: status=%s reason=upstream_unavailable",
+                    upstream.status_code)
+                return Response(status_code=204)
             return Response(content=upstream.content, status_code=upstream.status_code,
                             media_type="application/json")
         except Exception as e:
-            log.warning(f"faro collect proxy error: {type(e).__name__}: {e}")
-            return Response(content='{"error":"faro upstream unavailable"}', status_code=502,
-                            media_type="application/json")
+            # Issue #6292：上游不可达同样降级 204，不放大成 502；日志带 reason 字段供检索。
+            log.warning(
+                f"faro collect proxy error: {type(e).__name__}: {e} reason=upstream_unavailable")
+            return Response(status_code=204)
 
     @_spa_get(app, "/")
     async def serve_spa():

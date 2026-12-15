@@ -85,7 +85,13 @@ def test_writable_declared_path_keeps_priority(tmp_path):
     out = st.ensure_session_tmpdir(env, "t_ok", workspace=str(workspace))
     assert out[st.ENV_TASK_TMPDIR] == env[st.ENV_TASK_TMPDIR]
     assert out[st.ENV_FALLBACK] == "0"
-    assert not os.path.exists(os.path.join(str(workspace), ".tmp"))
+    # Issue #6285：声明路径可持久时仍以它为准；工作区 `.tmp` 仅落跨进程期望令牌，
+    # 不是回退目录（无 nonpersist 标记）。
+    expect_dir = os.path.join(str(workspace), ".tmp", st._safe_name("t_ok"))
+    assert not os.path.exists(os.path.join(expect_dir, st._NONPERSIST_FLAG_NAME))
+    # Standards：期望目录可持久时必须由会话结束清理回收，不得留下未跟踪目录。
+    assert st.cleanup_session_tmpdir(out, root=str(tmp_path)) is True
+    assert not os.path.exists(expect_dir)
 
 
 def test_workspace_fallback_is_private(tmp_path, monkeypatch):

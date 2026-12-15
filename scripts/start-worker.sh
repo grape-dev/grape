@@ -49,7 +49,19 @@ unset PYTHONPATH
 unset PYTHONHOME
 # .venv/bin 前置：agent shell 里的 `grape` 命中安装期生成的净化包装入口（#4479）。
 export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
-ENV_FILE="$HOME/.grape/runtime.env"
+# runtime.env 位置三口径（写侧事实键 → 脚本位置派生 → 共享家目录）：
+# ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
+#   不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。
+# ② 脚本位置派生：本脚本在 <install>/start-worker.sh，干净会话手工启动无
+#   事实键——<install>/etc/runtime.env 存在即用（自定义 --dir 实例）。
+# ③ 共享家目录：默认目录/裸跑形态。与 start-worker.ps1 同口径。
+if [ -n "${GRAPE_WORKER_CONFIG_DIR:-}" ]; then
+  ENV_FILE="$GRAPE_WORKER_CONFIG_DIR/runtime.env"
+elif [ -f "$SCRIPT_DIR/etc/runtime.env" ]; then
+  ENV_FILE="$SCRIPT_DIR/etc/runtime.env"
+else
+  ENV_FILE="$HOME/.grape/runtime.env"
+fi
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi

@@ -392,6 +392,26 @@ class TestWorkerDependencyConsistency:
         for source, specs in declarations.items():
             assert "cryptography" in self._names(specs), f"{source} 未声明 cryptography"
 
+    def test_ruff_declared_in_all_worker_install_paths(self):
+        """Issue #5329：QA 工位 make lint 需要 ruff，五处声明点都要随 worker 依赖预置。
+
+        版本带只有带约束的三处校验（安装脚本按裸基名安装）：ruff 上限与 F811 基线绑定。
+        """
+        declarations = self._declarations()
+        for source, specs in declarations.items():
+            assert "ruff" in self._names(specs), f"{source} 未声明 ruff"
+        for source in (
+            "pyproject [worker]",
+            "worker_package.WORKER_DEPS",
+            "requirements-worker.txt",
+        ):
+            spec = next(
+                s.strip() for s in declarations[source]
+                if re.match(r"ruff\b", s.strip(), re.IGNORECASE)
+            )
+            assert re.search(r">=\s*0\.6\b", spec), f"{source} ruff 下限应为 >=0.6，实际 {spec!r}"
+            assert re.search(r"<\s*0\.18\b", spec), f"{source} ruff 上限应为 <0.18，实际 {spec!r}"
+
     def test_install_paths_share_the_same_dependency_set(self):
         """五处「实际安装来源」集合必须完全一致；requirements-worker.txt 为其超集。"""
         declarations = self._declarations()

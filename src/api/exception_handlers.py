@@ -76,6 +76,29 @@ def exception_log_fields(exc: BaseException) -> dict:
     }
 
 
+def is_db_busy_error(exc: BaseException) -> bool:
+    """数据库繁忙/锁竞争类异常判定（Issue #6292）。
+
+    事故时段大量 500 的根因是 DB 写锁竞争（``database is locked`` / MySQL 1205
+    锁等待超时 / 1213 死锁）——这是**可重试**的瞬时故障，不应以 500 外泄。
+    ``db_lock`` 等锁超预算已有 ``LockAcquireTimeout`` → 503（#4295）；这里补上
+    ``db.commit()``/直写连接绕过进程锁后的 ``OperationalError`` 形态。
+    """
+    try:
+        import sqlite3
+        if isinstance(exc, sqlite3.OperationalError):
+            msg = str(exc).lower()
+            return "locked" in msg or "busy" in msg
+    except Exception:
+        pass
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    if name in ("OperationalError", "DatabaseError", "InterfaceError"):
+        return ("lock wait timeout" in msg or "deadlock" in msg
+                or "database is locked" in msg or "too many connections" in msg)
+    return False
+
+
 def _retry_after_s() -> int:
     """锁等待超时后的建议重试间隔（秒，``DB_LOCK_RETRY_AFTER_S``，默认 30）。"""
     try:
@@ -185,6 +208,23 @@ def install_exception_handlers(app: FastAPI) -> None:
             return JSONResponse(
                 status_code=499, headers={"X-Request-ID": rid},
                 content={"code": 499, "message": "客户端已断开", "request_id": rid})
+        # Issue #6292：SQLite database is locked / MySQL 1205/1213 等 DB 繁忙是瞬时、
+        # 可重试故障，统一降级 503 + Retry-After（含 reason=db_busy），不再以 500 外泄
+        # 并污染错误率。日志带完整堆栈（log_api_error）便于定位持锁方。
+        if is_db_busy_error(exc):
+            rid = log_api_error(request, exc, reason="db_busy")
+            retry_after = _retry_after_s()
+            return JSONResponse(
+                status_code=503,
+                headers={"Retry-After": str(retry_after), "X-Request-ID": rid},
+                content={
+                    "code": 503,
+                    "message": "服务繁忙（数据库繁忙），请稍后重试",
+                    "reason": "db_busy",
+                    "retry_after_s": retry_after,
+                    "request_id": rid,
+                },
+            )
         # Issue #4458 C 组：异常原文不回显客户端（#380/#395），但日志必须可诊断——
         # exc_type / repr / request_id / 截断堆栈四项齐全，``str(exc)==""`` 也不再盲区。
         # 与路由自行返回 500 的路径共用同一实现（log_api_error），日志口径唯一。

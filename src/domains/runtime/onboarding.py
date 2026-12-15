@@ -1,14 +1,3 @@
-"""首次托管引导（Onboarding）触发与后台执行。
-
-Issue #46 重构：移除「模拟 issue_opened 事件 + 预分配 Issue 号」整套机制，
-改为按模板任务定义列表，直接在任务中心创建标准任务（真实 GitCode Issue → ensure_issue_task 建档），
-与手动创建任务完全一致（issue-46-onboarding-task-notification-fix-design.md §四）。
-
-- 任务集合由 `onboarding-tasks.json` 模板决定：仓库根目录自定义优先，无则用 configs/onboarding-templates.json 默认
-- 创建层幂等：按 title（同仓库同 open title 不重复建 Issue）
-- 完成层自愈：`onboarded:{repo_key}` 总闸 + `onboarded_task:{repo_key}:{type}` 按任务类型记录
-- 触发点：templates.create_from_template（/repos/host 手动托管不触发）
-"""
 import os
 import json
 
@@ -22,7 +11,6 @@ _DEFAULT_TITLES = {
     "dev": "引导·二次开发",
 }
 
-# Issue #5440：SHA-256 对象格式仓库纳管前置校验。
 OBJECT_FORMAT_BLOCK_REASON = "SHA256_OBJECT_FORMAT_UNSUPPORTED"
 OBJECT_FORMAT_MIGRATION_GUIDANCE = (
     "当前 worker 运行环境不支持 SHA-256 对象格式仓库。请将 worker 节点 git 升级到 "
@@ -40,12 +28,6 @@ def _repo_bot_token(repo_key: str) -> str:
 
 
 def preflight_object_format(repo_key: str, token: str = "") -> dict:
-    """纳管前置校验远端 object format 与本机 git 能力（Issue #5440）。
-
-    - 远端确认为 SHA-256 且本机 git<2.29 → ``ok=False``，返回拦截原因+迁移指引；
-    - 远端格式无法检出（空仓/网络/鉴权）→ 放行，由基线阶段 fetch 报错兜底；
-    - SHA-1 恒放行（无回归）。
-    """
     from src.domains.runtime.engine import repogit as _rg
     if not token:
         token = _repo_bot_token(repo_key)
@@ -73,33 +55,26 @@ def preflight_object_format(repo_key: str, token: str = "") -> dict:
 
 
 def _is_onboarded(repo_key: str) -> bool:
-    from src.domains.mgmt.public import get_meta_value  # 跨域走 owner public
+    from src.domains.mgmt.public import get_meta_value
     return get_meta_value(f"onboarded:{repo_key}") == "1"
 
 
 def _mark_onboarding_started(repo_key: str):
-    from src.domains.mgmt.public import set_meta_value  # 跨域走 owner public
+    from src.domains.mgmt.public import set_meta_value
     set_meta_value(f"onboarded:{repo_key}", "1")
 
 
 def _mark_task_done(repo_key: str, task_type: str):
-    """按任务 type 记录完成态（稳定键，不随标题变更丢失）。"""
-    from src.domains.mgmt.public import set_meta_value  # 跨域走 owner public
+    from src.domains.mgmt.public import set_meta_value
     set_meta_value(f"onboarded_task:{repo_key}:{task_type}", "1")
 
 
 def _task_done(repo_key: str, task_type: str) -> bool:
-    from src.domains.mgmt.public import get_meta_value  # 跨域走 owner public
+    from src.domains.mgmt.public import get_meta_value
     return get_meta_value(f"onboarded_task:{repo_key}:{task_type}") == "1"
 
 
 def clear_onboarding_mark(repo_key: str):
-    """清除 onboarding 幂等标记（带/不带 gitcode: 前缀两种 key，含 task 级标记）。
-
-    用于模板一键创建新仓库场景：仓库是全新创建的（GitCode 上此前不存在），
-    残留的 onboarded 标记必然来自被删除的旧仓库（如用户直接在 GitCode 网页
-    删除，未走解除托管流程，标记残留）——作废它，使新仓库重新触发引导。
-    """
     try:
         from src.kernel.session_manager import db, db_lock
         keys = [f"onboarded:{repo_key}"]
@@ -117,10 +92,6 @@ def clear_onboarding_mark(repo_key: str):
 
 
 def _probe_existing_tables(c) -> set:
-    """探测当前库实际存在的表（Issue #455：缺表时清理逻辑降级跳过）。
-
-    SQLite 用 sqlite_master；MySQL 兼容层用 SHOW TABLES。失败返回空集（保守降级）。
-    """
     try:
         rows = c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         return {r[0] for r in rows}
@@ -133,14 +104,6 @@ def _probe_existing_tables(c) -> set:
 
 
 def cleanup_stale_repo_data(repo_key: str):
-    """清理同名旧仓库残留的 DB 数据（不删 managed_repos / workspace / skill 目录）。
-
-    当用户在 GitCode 网页直接删除仓库后重建同名仓库时，grape 不知道旧仓库被删，
-    events / issue_state / agent_tasks / devops_agent_session 等表残留旧数据。
-    新仓库的 repo_key 与旧仓库完全相同，前端查到旧数据导致界面混乱。
-
-    在 trigger_onboarding 之前调用（repo_created=True 时），确保新仓库干净启动。
-    """
     try:
         from src.kernel.session_manager import db, db_lock
         keys = [repo_key]
@@ -154,7 +117,6 @@ def cleanup_stale_repo_data(repo_key: str):
             c = db.cursor()
             ph = ",".join("?" for _ in keys)
             total = 0
-            # 1. vod_conversations（依赖 devops_agent_session.id，需先删）
             try:
                 c.execute(
                     f"DELETE FROM vod_conversations WHERE agent_session_id IN "
@@ -164,7 +126,6 @@ def cleanup_stale_repo_data(repo_key: str):
                 total += c.rowcount
             except Exception:
                 pass
-            # 2. chat_messages（依赖 chat_conversations.id，需先删）
             try:
                 c.execute(f"SELECT id FROM chat_conversations WHERE repo_key IN ({ph})", keys)
                 conv_ids = [r[0] for r in c.fetchall()]
@@ -174,8 +135,6 @@ def cleanup_stale_repo_data(repo_key: str):
                     total += c.rowcount
             except Exception:
                 pass
-            # 3. 直接按 repo_key 匹配的表
-            # Issue #455: 先探测实际存在的表，缺表直接跳过，避免新实例报 "no such table" 的 WARNING 噪音
             _existing = _probe_existing_tables(c)
             for tbl in (
                 "events", "event_skipped", "chat_conversations", "chat_agent_session",
@@ -183,13 +142,12 @@ def cleanup_stale_repo_data(repo_key: str):
                 "issue_agent_session", "issue_state", "agent_tasks",
             ):
                 if tbl not in _existing:
-                    continue  # 新/老库缺表：清理逻辑降级跳过（建表由 db_setup 统一补齐）
+                    continue
                 try:
                     c.execute(f"DELETE FROM {tbl} WHERE repo_key IN ({ph})", keys)
                     total += c.rowcount
                 except Exception as e:
                     log.warning(f"cleanup_stale_repo_data: {tbl} failed: {e}")
-            # 4. 仓库 skill 记录（scope='repo'）
             try:
                 c.execute(
                     f"DELETE FROM skill WHERE scope='repo' AND owner_id IN ({ph})",
@@ -223,23 +181,10 @@ def cleanup_stale_repo_data(repo_key: str):
 
 
 def _load_completed_tasks(repo_key: str, tasks: list) -> list:
-    """返回 tasks 列表中已完成（不必再创建）的任务 type 集合。"""
     return [t.get("type", "") for t in tasks if t.get("type") and _task_done(repo_key, t["type"])]
 
 
 def _load_onboarding_template(repo_key: str, scene_id: str = "", template_id: str = "") -> list:
-    """读取 onboarding 任务模板，返回任务定义列表。
-
-    解析规则（按优先级）：
-    1. 仓库根目录 `onboarding-tasks.json`（若存在）优先；支持 `{"tasks": [...]}` 简写
-       或 `{"default": {...}, "<scene_id>": {...}}` 结构（scene_id 键命中则优先，否则用 default）。
-    2. 模板源目录 `examples/{template_id}/onboarding-tasks.json`（模板创建时远端仓库尚未克隆到本地，
-       repo root 必然为空，此路经从服务器本地 examples/ 读取，确保模板专属 onboarding 即时生效）。
-    3. 无仓库自定义 → `configs/onboarding-templates.json`，同样 scene_id 优先、default 兜底。
-    4. 返回任务定义列表；空列表 / 缺文件 → 返回 []（调用方跳过，不报错）。
-
-    任务项合法化：缺 title/description 时从 `_DEFAULT_TITLES` 派生兜底，忽略非法项。
-    """
     def _extract(data: dict) -> list:
         if not isinstance(data, dict):
             return []
@@ -275,8 +220,6 @@ def _load_onboarding_template(repo_key: str, scene_id: str = "", template_id: st
                         "labels": [str(x) for x in labels if str(x).strip()]})
         return out
 
-    # 1. 仓库根目录自定义模板
-    #    repository 物化根目录 = {WORKSPACE_DIR}/{provider}/{owner}/{repo}（与 repogit codebase mirror 同基）
     try:
         from src.kernel.repo_key import workspace_repo_dir
         _repo_root = workspace_repo_dir(repo_key)
@@ -294,9 +237,6 @@ def _load_onboarding_template(repo_key: str, scene_id: str = "", template_id: st
     except Exception as e:
         log.warning(f"[Onboarding|repo:{repo_key}] repo custom template check failed: {e}")
 
-    # 2. 模板源目录 examples/{template_id}/onboarding-tasks.json
-    #    模板创建时 push_template_to_repo 用临时目录推完即清理，本地 repo root 尚无文件；
-    #    从服务器本地 examples/ 读取模板专属 onboarding（与 push 时用的同一份文件）。
     if template_id:
         try:
             from src.kernel.config import EXAMPLE_DIR
@@ -314,7 +254,6 @@ def _load_onboarding_template(repo_key: str, scene_id: str = "", template_id: st
         except Exception as e:
             log.warning(f"[Onboarding|repo:{repo_key}] template source check failed: {e}")
 
-    # 3. 配置默认模板
     try:
         _path = os.path.join(CONFIG_DIR, "onboarding-templates.json")
         with open(_path, encoding="utf-8") as f:
@@ -326,16 +265,6 @@ def _load_onboarding_template(repo_key: str, scene_id: str = "", template_id: st
 
 
 def _create_onboarding_tasks(repo_key: str, owner: str, template_id: str = "") -> dict:
-    """按模板任务列表创建 onboarding 标准任务（真实 Issue 先创建 → ensure_issue_task 建档）。
-
-    - 任务集合由模板决定（默认：体验部署 + 二次开发）
-    - template_id 传入时优先从 examples/{template_id}/onboarding-tasks.json 读取模板专属任务
-    - 创建层幂等：create_standard_task 内按 title 查重，不重复建 Issue
-    - 完成层自愈：仅创建 `onboarded_task:{repo}:{type}` 未完成的任务；全部成功后置位总闸
-    - 全部任务同步创建（同请求内完成），每个任务仅 1 条任务上下文消息
-    - Issue #5440：SHA-256 仓 + 环境不支持时前置拦截，不创建注定失败的引导任务；
-      拦截原因/迁移指引通过返回值回传，供纳管创建结果（API/UI）展示。
-    """
     _preflight = preflight_object_format(repo_key)
     if not _preflight.get("ok"):
         log.warning(f"[Onboarding|repo:{repo_key}] blocked: "
@@ -358,10 +287,9 @@ def _create_onboarding_tasks(repo_key: str, owner: str, template_id: str = "") -
         log.info(f"[Onboarding|repo:{repo_key}] 全部 onboarding 任务已完成，跳过")
         return {"ok": True, "reason": "already_complete", "created": 0}
     _mark_onboarding_started(repo_key)
-    # 读取仓库当前场景（managed_repos.dev_scene），用于绑定到每个 onboarding Issue
     _repo_scene = ""
     try:
-        from src.domains.mgmt.public import get_repo_scene  # 跨域走 owner public
+        from src.domains.mgmt.public import get_repo_scene
         _repo_scene = get_repo_scene(repo_key) or ""
     except Exception:
         pass
@@ -394,7 +322,6 @@ def _create_onboarding_tasks(repo_key: str, owner: str, template_id: str = "") -
             ok_count += 1
             log.info(f"[Onboarding|repo:{repo_key}] 任务已创建 type={_type} issue=#{r.get('issue_number')} "
                      f"created={'yes' if r.get('created') else 'reuse'}")
-            # 绑定仓库场景到 Issue（解决 bot 创建 Issue 被 self_loop 拦截导致 scene_id 为空的问题）
             if _repo_scene:
                 try:
                     from src.api.session_store import set_issue_scene
@@ -411,13 +338,6 @@ def _create_onboarding_tasks(repo_key: str, owner: str, template_id: str = "") -
 
 
 def trigger_onboarding(repo_key: str, owner: str, template_id: str = "") -> dict:
-    """模板一键创建完成后调用：触发引导（按模板任务列表创建，任务级幂等自愈）。
-
-    仅在 templates.create_from_template 中调用（手动托管 /repos/host 不调用）。
-    场景信息不再用于选技能（模拟事件机制已移除），任务集完全由模板决定。
-    template_id 传入时优先从 examples/{template_id}/onboarding-tasks.json 读取模板专属任务。
-    返回创建结果（含拦截原因/迁移指引），供调用方回传给纳管结果。
-    """
     try:
         return _create_onboarding_tasks(repo_key, owner, template_id=template_id)
     except Exception as e:
@@ -427,11 +347,6 @@ def trigger_onboarding(repo_key: str, owner: str, template_id: str = "") -> dict
 
 
 def retry_onboarding_task(repo_key: str, owner: str, task_type: str) -> dict:
-    """任务级引导自愈：按 type 补建未完成的 onboarding 任务。
-
-    供重派（events redispatch）调用，避免依赖 `onboarded:*` 全量标记。
-    仅当该 type 在模板中存在且尚未完成时创建。
-    """
     _preflight = preflight_object_format(repo_key)
     if not _preflight.get("ok"):
         return {"ok": False, "reason": _preflight.get("reason") or OBJECT_FORMAT_BLOCK_REASON,

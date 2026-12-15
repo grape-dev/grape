@@ -34,7 +34,8 @@ from src.api.time_utils import normalize_event_time
 
 from src.kernel.config import log
 
-from src.domains.runtime.agents.failure_info import classify_root_cause
+from src.domains.runtime.agents.failure_info import classify_root_cause, parse_failure_info
+from src.kernel.workspace_errors import is_capacity_error_code as _is_capacity_error_code
 
 #: 用户面可用来源（`audit` 只在 L2）
 #: `slo` = SLO 违约（P2-1）：仓库范围的对用户可见（level='user'），平台范围的是 level='platform'
@@ -228,6 +229,30 @@ def _err_text(e: Any) -> str:
     return str(e or "")
 
 
+def _task_failed_detail(errs, result_text, failure_info) -> str:
+    """`task_failed.detail`：前缀携带 error_code / error_type（Issue #6132）。
+
+    首条 task_error 的 message 保留 errno 原文（磁盘故障），但结构化 error_code 仅在
+    dict 字段里时不会出现在 message——这里把它与 failure_info 的 error_type 补到
+    文本前缀，保证 detail 前 200 字即可按磁盘/容量语义检索。
+    """
+    info = parse_failure_info(failure_info)
+    err0 = errs[0] if errs else None
+    code = str(err0.get("error_code") or "") if isinstance(err0, dict) else ""
+    code = code or str(info.get("error_code") or "")
+    etype = str(info.get("error_type") or "")
+    base = _err_text(err0) if errs else str(result_text or "")
+    # 仅容量类错误补前缀：既有 detail 契约（如 E_NET → "conn refused"）不得被改写。
+    capacity = _is_capacity_error_code(code)
+    prefix = []
+    if capacity and code and f"error_code={code}" not in base:
+        prefix.append(f"error_code={code}")
+    if etype and (capacity or etype == "WorkspaceSetupError") \
+            and f"error_type={etype}" not in base:
+        prefix.append(f"error_type={etype}")
+    return ((" ".join(prefix) + " | ") if prefix else "") + base
+
+
 def _task_hay(item: Dict[str, Any]) -> str:
     """任务事件的检索串（含错误摘要）。"""
     parts = [str(item.get(k) or "") for k in
@@ -283,7 +308,8 @@ def _task_events(user: Dict[str, Any], state: str, repo: str, limit: int,
                 "last_seen_at": normalize_event_time(t.get("completed_at")) or "",
                 "duration_sec": dur, "ongoing": ongoing, "state": "failed",
                 "value": None, "threshold": None, "metric": "",
-                "detail": (_err_text(errs[0]) if errs else str(t.get("result_text") or ""))[:200],
+                "detail": _task_failed_detail(
+                    errs, t.get("result_text") or "", t.get("failure_info") or {})[:200],
                 "exit_code": t.get("exit_code"),
                 "root_cause": classify_root_cause(t.get("failure_info") or {}),
                 "silenced": False, "escalated": False, "next_step": "timeline",

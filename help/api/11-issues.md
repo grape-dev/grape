@@ -58,7 +58,7 @@
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` 仓库 |
-| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995） |
+| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995）、`include_synthetic`（可选，默认 false/0；默认过滤合成订阅卡 `is_synthetic=true`（`issue_number` 为 0/空），传 `1`/`true` 返回并标记 `is_synthetic`/`synthetic_kind`，见 Issue #6550） |
 | 出参 | `{issues: Issue[], total: int}`（不限 user_id；默认不含 VCS 侧已删除卡片） |
 | 返回 | 200；401 未认证 |
 
@@ -73,12 +73,15 @@
 > （进程内 TTL 缓存 300s）并回写 `issue.vcs_exists`，默认隐藏 `vcs_exists=0`（VCS 侧 404）的卡片；
 > 分页模式 `total`/`has_more` 与过滤后集合一致。VCS 校验失败时 fail-open：卡片照常返回并标
 > `vcs_check=unavailable`。传 `include_deleted=1` 可返回被隐藏卡片并标 `is_vcs_deleted=true`。
+> **Issue #6550：合成订阅卡过滤**——默认排除 `is_synthetic=true` 的合成卡（如 `issue_number` 为 0/空的 assignee 订阅卡；`pr_*` 载体行本就不在列表）；过滤进同一 WHERE，分页 `total`/`has_more` 与过滤后集合同口径。传 `include_synthetic=1` 返回并标记 `is_synthetic`/`synthetic_kind`。PR 订阅伪卡片（`is_pr_event`）不受影响。
 
 Issue 对象字段：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `number` | int | VCS Issue 编号（等同 `issue_number`） |
+| `number` | int/string | 可用标识（恒非 null）：真实卡为 VCS Issue 编号（等同 `issue_number`）；合成卡为稳定引用 `synthetic:<kind>:<card_id>` |
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
+| `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
 | `vcs_exists` | bool | VCS 侧是否仍存在该编号（`false`=已删除） |
@@ -95,6 +98,8 @@ Issue 对象字段：
 | `parent_issue_id` / `parent_issue_number` | string/int | 父任务 |
 | `events_count` | int | 该 Issue 事件数 |
 | `latest_event` | object? | 最新事件（seq 升序末条） |
+| `is_synthetic` | bool | 是否为合成订阅卡（默认列表已过滤；`include_synthetic=1` 时可见） |
+| `synthetic_kind` | string | 合成类型：`assignee_subscription`=0 号 assignee 订阅卡 / `pr_subscription`=PR 订阅伪 id 载体卡 / 空串=真实 Issue（见 Issue #6550） |
 
 > 空仓库返回 `{"issues": [], "total": 0}`。
 
@@ -450,7 +455,7 @@ Issue 对象字段：
 | Path | `{issue_id}` int（需求卡片 id） |
 | Body | `{"questions": "...", "reason": "...", "issue_number": 0?}` |
 | 出参 | `{"ok": true, "issue_id": 210, "status": "awaiting_input", "changed": true}` |
-| 返回 | 200；400 questions 缺失；403 非会话 token / 仓库作用域不匹配 / 非 vod·issue agent；404 需求不存在（含语义区分，见下） |
+| 返回 | 200；400 questions 缺失；403 非会话 token / 仓库作用域不匹配 / 非 vod·issue agent；404 需求不存在（含语义区分，见下）；409 ok:false reason=terminal_status（completed/cancelled）/ reason=not_transitionable（failed 等，须先 reactivate），detail 回带 current_status，无副作用 |
 
 > **卡片缺行兜底（Issue #667）**：`{issue_id}` 无对应卡片行时，可在 Body 附 `issue_number`
 > （GitCode 侧编号，须落在会话 token 的仓库作用域内）——服务端按该编号复用既有卡行；
@@ -479,17 +484,34 @@ Issue 对象字段：
 > **400 `{"detail":{"code":400,"message":"invalid issue_id"}}`**（平台统一信封，见本文件「错误返回」与 `README.md`
 > 「错误响应统一格式」）；空 id 拼出的 `/api/issues//pending-review` 同口径，不再落 method-mismatch 兜底 405
 > （历史症状：`HTTP 405: request failed` 且无 detail，调用方无法自诊断）。
+>
+> **PR 维度三形态（Issue #3593，仅对 PR 订阅任务 + 同一 PR 放行）**：
+> - **PR 票据 id**：`pr_<PR号>_<场景id>`（或 URL 编码的 `#pr_...`），省略场景时取该 PR 最新订阅票据；API/非 CLI 可直接用。
+> - **纯数字 PR 号**：CLI（grape 0.3.4 只收纯数字）用 `--issue_id $PR_NUMBER`，服务端按会话任务归属解析，
+>   回执 `resolved_as=pr_number`，审核点同样落在 PR 订阅票据卡片上（`pending_review` / `review_status`）。
+> - **显式 `body.pr_number`**（API-only）：非 CLI 调用可显式声明 PR 维度，须与路径数字一致，否则 400；
+>   `body.scene_id`（API-only）用于多场景订阅同一 PR 时消歧。
+> - 派发侧为 PR 订阅任务注入 `GRAPE_PR_TICKET_ID=pr_<PR号>_<场景id>`（非 CLI 可替代 `GRAPE_ISSUE_ID`），
+>   不注入 `ISSUE_NUMBER`/`GRAPE_ISSUE_ID`。跨 PR 或真实 Issue 任务使用 PR 维度 → **403**。
+> - **无法承载（票据不存在 / 场景不符）→ 404 降级体**：`detail{reason,pr_ticket_ids,fallback}` 并给出官方
+>   降级路径——在 PR 评论中记录待人工判断项，并把 PR 链接写入 `references` 字段（与 #10730 降级分支一致）。
+>
 > **仅 POST**：上面的收敛只作用于本端点（`POST`）；`GET/PUT/DELETE` 对空路径段的行为保持不变，
 > 不会返回 `invalid issue_id`。
 > 新版 grape CLI 对非数字且非合法伪 id 的 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
 > worker 启动会核对 CLI 版本，版本线陈旧时提示升级（不阻断启动）。
+> **无法唯一映射时的替代入口（Issue #6197）**：伪 id 对应的 PR 在本仓库无订阅事件时，服务端返回
+> 404 降级体 `{"detail":{"code":404,"reason":"pr_ticket_not_found","message":"...","pr_ticket_ids":[],"fallback":{...},"hint":"..."}}`
+> （Issue #6197 存在性判定在前、Issue #3593 降级契约；`hint` 含 `pr_subscription_not_found` 语义与替代入口），
+> `hint` 明确指出改用 PR 评论承载审核结论（`grape git-repo pulls comments create --number <pr_num>`）。
+> 调用方按 `hint` 处置，不要把该 404 当作「无说明报错」重试。
 
 | 项 | 值 |
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT → 403） |
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
-| Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)"}` |
-| 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "changed": true, "idempotent": false}` |
+| Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)", "scene_id": "...(API-only 可选)", "pr_number": 0(API-only 可选)}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "review_status": "pending_review", "changed": true, "idempotent": false}`（PR 维度另带 `ticket_id`/`pr_number`/`scene_id`/`resolved_as`） |
 | 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 非会话 / 仓库作用域不匹配 / 非 devops agent；404 |
 
 > 鉴权：`agent_type∈{vod,issue,coding,qa,sre}` 且 `issue.repo_key == token.repo_key`。效果：
@@ -497,9 +519,11 @@ Issue 对象字段：
 > 向本人飞书 bot 发静态卡片「需要你审核确认」（缺配置则跳过）、不改 stage、不终态化（与任务生命周期正交）。
 > 用户评论（非 bot）会自动恢复为 processing。
 >
-> **重复调用幂等（Issue #725）**：Issue 已处于 `pending_review` 时再次调用 → **200 幂等短路**，
+> **重复调用幂等（Issue #725/#4063/#6361）**：Issue 已处于 `pending_review` 且 `review_points`/`references`
+> 与库中快照**等价**（含都为空）时再次调用 → **200 幂等短路**，
 > 出参 `{"ok": true, "status": "pending_review", "changed": false, "idempotent": true}`；
 > 不重复写会话审核点、不重复发通知。`completed/cancelled` 终态重复调用同样 200 + `idempotent: true`。
+> 已处 `pending_review` 但库中快照为空、或本次内容变化时 → **在位刷新**快照并返回 `changed: true`（状态仍为 `pending_review`）。
 > CLI/Agent 重复调用处理指引：收到 `idempotent: true` 视为提交已被接受（此前审核点已生效），
 > 无需重试、无需换 `issue_id` 兜底；切勿将其当作失败走 405/重试路径。
 
@@ -645,7 +669,7 @@ s）
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` 仓库 |
-| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled/failed；**精确匹配 issue.status，不并入终态桶**）、`statuses`（可选，逗号分隔多状态；与 `status` 同时给出时以 `statuses` 为准，`status` 被忽略——不是取交集）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995） |
+| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled/failed；**精确匹配 issue.status，不并入终态桶**）、`statuses`（可选，逗号分隔多状态；与 `status` 同时给出时以 `statuses` 为准，`status` 被忽略——不是取交集）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995）、`include_synthetic`（可选，默认 false/0；默认过滤合成订阅卡 `is_synthetic=true`（`issue_number` 为 0/空），传 `1`/`true` 返回并标记 `is_synthetic`/`synthetic_kind`，见 Issue #6550） |
 | 出参 | `{issues: Issue[], total: int}`（不限 user_id；默认不含 VCS 侧已删除卡片） |
 | 返回 | 200；401 未认证 |
 
@@ -666,12 +690,15 @@ s）
 > （进程内 TTL 缓存 300s）并回写 `issue.vcs_exists`，默认隐藏 `vcs_exists=0`（VCS 侧 404）的卡片；
 > 分页模式 `total`/`has_more` 与过滤后集合一致。VCS 校验失败时 fail-open：卡片照常返回并标
 > `vcs_check=unavailable`。传 `include_deleted=1` 可返回被隐藏卡片并标 `is_vcs_deleted=true`。
+> **Issue #6550：合成订阅卡过滤**——默认排除 `is_synthetic=true` 的合成卡（如 `issue_number` 为 0/空的 assignee 订阅卡；`pr_*` 载体行本就不在列表）；过滤进同一 WHERE，分页 `total`/`has_more` 与过滤后集合同口径。传 `include_synthetic=1` 返回并标记 `is_synthetic`/`synthetic_kind`。PR 订阅伪卡片（`is_pr_event`）不受影响。
 
 Issue 对象字段：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `number` | int | VCS Issue 编号（等同 `issue_number`） |
+| `number` | int/string | 可用标识（恒非 null）：真实卡为 VCS Issue 编号（等同 `issue_number`）；合成卡为稳定引用 `synthetic:<kind>:<card_id>` |
+| `state` | string | 卡片生命周期态：真实卡 `open`/`closed`，合成卡 `synthetic` |
+| `incomplete` | bool | 编号不可用于真实查重/关联（合成卡或非原生 ident）时为 true，供 CLI 输出告警 |
 | `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
 | `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
 | `vcs_exists` | bool | VCS 侧是否仍存在该编号（`false`=已删除） |
@@ -688,6 +715,8 @@ Issue 对象字段：
 | `parent_issue_id` / `parent_issue_number` | string/int | 父任务 |
 | `events_count` | int | 该 Issue 事件数 |
 | `latest_event` | object? | 最新事件（seq 升序末条） |
+| `is_synthetic` | bool | 是否为合成订阅卡（默认列表已过滤；`include_synthetic=1` 时可见） |
+| `synthetic_kind` | string | 合成类型：`assignee_subscription`=0 号 assignee 订阅卡 / `pr_subscription`=PR 订阅伪 id 载体卡 / 空串=真实 Issue（见 Issue #6550） |
 
 > 空仓库返回 `{"issues": [], "total": 0}`。
 
@@ -1008,6 +1037,24 @@ Issue 对象字段：
 > 删除前先由归档守卫保留未推送提交/补丁；拒绝删除时如实返回非 2xx（不会把恢复失败伪装成成功）。
 > 每次调用写 `admin_action` 审计事件（action=workspace_reset，含操作者/actor_id/auth_type/issue/workdir/result）。
 
+### POST /api/issues/{issue_id}/workspace/rebuild — 重建 Issue 工作区（幂等）
+
+> Issue #6472：误删后任务内可重入的 workspace 重建入口（目录 + 凭据）。
+> 与 reset 相反方向：reset 删除，rebuild 重建。幂等——目录已存在时走 ensure 的复用闸门。
+> 人工处置留痕为 `admin_action`（action=workspace_rebuild）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| 鉴权 | 需仓库访问权（真实 repo 成员；API Key 按 managed_repos 复核归属），否则 403 |
+| Path | `{issue_id}` int（需求中心 `issue.id`，非 VCS 编号） |
+| Body | `{"agent": "coding", "pr_number": "", "task_id": ""}`（可选；`agent` ∈ coding/qa/sre，`task_id` 重建时重挂执行态租约） |
+| 出参 | `{"status": "ok", "issue": "#N", "agent", "workdir", "created": bool, "restored": [...], "git_session", "idempotent": bool}` |
+| 返回 | 200；403 无仓库访问权；404 需求不存在；409 重建阻断（基线不可用）；500 重建异常 |
+
+> 从共享基线重建 worktree（含 session gitdir 凭据），恢复平台物化资产快照，并在 `task_id` 存在时重挂执行租约。
+> 每次调用写 `admin_action` 审计事件（含操作者/actor_id/auth_type/issue/workdir/created/restored）。
+
 ### GET /api/issues/{issue_id}/pipeline — 流水线路线图
 
 > CLI：grape issues detail --owner {owner} --repo {repo} --number {number} 更常用；或按 op issues_pipeline_detail（无独立命令，CLI 合并到 detail/pipeline）——查 grape issues -h。
@@ -1059,7 +1106,7 @@ Issue 对象字段：
 | Path | `{issue_id}` int（需求卡片 id） |
 | Body | `{"questions": "...", "reason": "...", "issue_number": 0?}` |
 | 出参 | `{"ok": true, "issue_id": 210, "status": "awaiting_input", "changed": true}` |
-| 返回 | 200；400 questions 缺失；403 非会话 token / 仓库作用域不匹配 / 非 vod·issue agent；404 需求不存在（含语义区分，见下） |
+| 返回 | 200；400 questions 缺失；403 非会话 token / 仓库作用域不匹配 / 非 vod·issue agent；404 需求不存在（含语义区分，见下）；409 ok:false reason=terminal_status（completed/cancelled）/ reason=not_transitionable（failed 等，须先 reactivate），detail 回带 current_status，无副作用 |
 
 > **卡片缺行兜底（Issue #667）**：`{issue_id}` 无对应卡片行时，可在 Body 附 `issue_number`
 > （GitCode 侧编号，须落在会话 token 的仓库作用域内）——服务端按该编号复用既有卡行；
@@ -1088,17 +1135,34 @@ Issue 对象字段：
 > **400 `{"detail":{"code":400,"message":"invalid issue_id"}}`**（平台统一信封，见本文件「错误返回」与 `README.md`
 > 「错误响应统一格式」）；空 id 拼出的 `/api/issues//pending-review` 同口径，不再落 method-mismatch 兜底 405
 > （历史症状：`HTTP 405: request failed` 且无 detail，调用方无法自诊断）。
+>
+> **PR 维度三形态（Issue #3593，仅对 PR 订阅任务 + 同一 PR 放行）**：
+> - **PR 票据 id**：`pr_<PR号>_<场景id>`（或 URL 编码的 `#pr_...`），省略场景时取该 PR 最新订阅票据；API/非 CLI 可直接用。
+> - **纯数字 PR 号**：CLI（grape 0.3.4 只收纯数字）用 `--issue_id $PR_NUMBER`，服务端按会话任务归属解析，
+>   回执 `resolved_as=pr_number`，审核点同样落在 PR 订阅票据卡片上（`pending_review` / `review_status`）。
+> - **显式 `body.pr_number`**（API-only）：非 CLI 调用可显式声明 PR 维度，须与路径数字一致，否则 400；
+>   `body.scene_id`（API-only）用于多场景订阅同一 PR 时消歧。
+> - 派发侧为 PR 订阅任务注入 `GRAPE_PR_TICKET_ID=pr_<PR号>_<场景id>`（非 CLI 可替代 `GRAPE_ISSUE_ID`），
+>   不注入 `ISSUE_NUMBER`/`GRAPE_ISSUE_ID`。跨 PR 或真实 Issue 任务使用 PR 维度 → **403**。
+> - **无法承载（票据不存在 / 场景不符）→ 404 降级体**：`detail{reason,pr_ticket_ids,fallback}` 并给出官方
+>   降级路径——在 PR 评论中记录待人工判断项，并把 PR 链接写入 `references` 字段（与 #10730 降级分支一致）。
+>
 > **仅 POST**：上面的收敛只作用于本端点（`POST`）；`GET/PUT/DELETE` 对空路径段的行为保持不变，
 > 不会返回 `invalid issue_id`。
 > 新版 grape CLI 对非数字且非合法伪 id 的 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
 > worker 启动会核对 CLI 版本，版本线陈旧时提示升级（不阻断启动）。
+> **无法唯一映射时的替代入口（Issue #6197）**：伪 id 对应的 PR 在本仓库无订阅事件时，服务端返回
+> 404 降级体 `{"detail":{"code":404,"reason":"pr_ticket_not_found","message":"...","pr_ticket_ids":[],"fallback":{...},"hint":"..."}}`
+> （Issue #6197 存在性判定在前、Issue #3593 降级契约；`hint` 含 `pr_subscription_not_found` 语义与替代入口），
+> `hint` 明确指出改用 PR 评论承载审核结论（`grape git-repo pulls comments create --number <pr_num>`）。
+> 调用方按 `hint` 处置，不要把该 404 当作「无说明报错」重试。
 
 | 项 | 值 |
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT → 403） |
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
-| Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)"}` |
-| 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "changed": true, "idempotent": false}` |
+| Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)", "scene_id": "...(API-only 可选)", "pr_number": 0(API-only 可选)}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "review_status": "pending_review", "changed": true, "idempotent": false}`（PR 维度另带 `ticket_id`/`pr_number`/`scene_id`/`resolved_as`） |
 | 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 非会话 / 仓库作用域不匹配 / 非 devops agent；404 |
 
 > 鉴权：`agent_type∈{vod,issue,coding,qa,sre}` 且 `issue.repo_key == token.repo_key`。效果：
@@ -1106,9 +1170,11 @@ Issue 对象字段：
 > 向本人飞书 bot 发静态卡片「需要你审核确认」（缺配置则跳过）、不改 stage、不终态化（与任务生命周期正交）。
 > 用户评论（非 bot）会自动恢复为 processing。
 >
-> **重复调用幂等（Issue #725）**：Issue 已处于 `pending_review` 时再次调用 → **200 幂等短路**，
+> **重复调用幂等（Issue #725/#4063/#6361）**：Issue 已处于 `pending_review` 且 `review_points`/`references`
+> 与库中快照**等价**（含都为空）时再次调用 → **200 幂等短路**，
 > 出参 `{"ok": true, "status": "pending_review", "changed": false, "idempotent": true}`；
 > 不重复写会话审核点、不重复发通知。`completed/cancelled` 终态重复调用同样 200 + `idempotent: true`。
+> 已处 `pending_review` 但库中快照为空、或本次内容变化时 → **在位刷新**快照并返回 `changed: true`（状态仍为 `pending_review`）。
 > CLI/Agent 重复调用处理指引：收到 `idempotent: true` 视为提交已被接受（此前审核点已生效），
 > 无需重试、无需换 `issue_id` 兜底；切勿将其当作失败走 405/重试路径。
 

@@ -22,6 +22,7 @@ def _detail(mergeable=True, can_merge_check=True, reviewers_passed=True,
             required_count=1, approval_reviewers=None):
     return {
         "number": 1340,
+        "head": {"sha": "reviewed-abc"},
         "mergeable": mergeable,
         "can_merge_check": can_merge_check,
         "approval_reviewers": [] if approval_reviewers is None else approval_reviewers,
@@ -187,6 +188,11 @@ def _merge_with(detail, provider="gitcode"):
         calls.append((method, url))
         if method == "GET" and "/pulls/1340" in url:
             return dict(detail)
+        # Issue #6584：合入后终裁评论 create + 按 id 回读
+        if method == "POST" and "/comments" in url:
+            return {"id": 9001, "note_id": 9001}
+        if method == "GET" and "/comments/9001" in url:
+            return {"id": 9001, "body": "verdict"}
         return {"merged": True, "sha": "abc"}
 
     with patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \

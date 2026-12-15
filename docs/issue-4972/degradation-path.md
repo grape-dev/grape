@@ -38,7 +38,10 @@ errno 写探测（同 uid/挂载命名空间）仍可能看见可写，仅凭探
   可回滚。
 - 时机：迁移放在分叉自愈（`refs/grape-preserved/*` 落盘）**之后**，并把 preserved refs
   一并同步进会话 gitdir；自愈失败（fail-closed 阻断）时不迁移，保持原树不动。
-- 新建 worktree 仍走 native admin dir（创建时可写），下一次复用即迁出共享卷。
+- 新建 worktree（Issue #6148）：创建时仍走 native admin dir，但**会话启动入口**
+  （`inject_git_write_context`）会对写型会话（coding/sre）再判一次——若 gitdir 仍在共享
+  `codebase` 且进程写探测报告可写（沙箱只读挂载的误判形态），提前迁到 `<wt>/.git-session`，
+  使首次任务即可写；探测已判只读时保持既有单次迁移/降级路径，qa 等只读校验型会话不迁移。
 - **迁移失败可观测**（#6014 复审）：迁移失败不再只写日志——`ensure_worktree_git_writable`
   在 status 透出 `preset_gitdir_relocation_failed` / `preset_gitdir_relocation_error` 与
   降级 hint；复用入口把失败原因写入工作区标记，`inject_git_write_context` 据此注入

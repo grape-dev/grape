@@ -112,9 +112,10 @@ class SkillMaterializer:
         if not _materialized and _has_skill_files:
             try:
                 _sf = json.loads(_skill_files)
-                _skill_dir = self._sink.skill_dir
-                if not _skill_dir:
-                    _skill_dir = f"{self._sink.repo_dir}/.skills"
+                # Issue #5452：优先使用 repo 外资产目录（cube 端由 sandbox.upload_skill
+                # 之外的 skill_files 降级路径写入）；仅当 sink 未提供时回退 repo 根
+                # （兼容 DevBox 等尚未迁移的 sink）。
+                _skill_dir = self._skill_target_dir()
                 _count = 0
                 for _sn, files in _sf.items():
                     for rel, content in (files or {}).items():
@@ -146,7 +147,28 @@ class SkillMaterializer:
         # 替换 {{SKILL_DIR}}
         return self._replace_skill_dir(prompt)
 
+    def _skill_target_dir(self) -> str:
+        """skill 物化目标目录——物化与 ``{{SKILL_DIR}}`` 替换共用（复审 F6）。
+
+        推导顺序（两路必须同值，避免占位符指向未写入目录）：
+        ① sink 显式 ``skill_dir``；
+        ② repo 外资产根 ``asset_dir``/skills（CubeSandbox 等已迁移 sink）；
+        ③ repo 根 ``repo_dir``/.skills（DevBox 等尚未迁移 sink 的兼容回退）；
+        ④ ``asset_paths.SKILLS_DIR``（repo/asset 全空的极端 sink 兜底）。
+        """
+        from .asset_paths import SKILLS_DIR
+        _skill_dir = getattr(self._sink, "skill_dir", "") or ""
+        if _skill_dir:
+            return _skill_dir
+        _asset_dir = getattr(self._sink, "asset_dir", "") or ""
+        if _asset_dir:
+            return f"{_asset_dir}/skills"
+        _repo_dir = getattr(self._sink, "repo_dir", "") or ""
+        if _repo_dir:
+            return f"{_repo_dir}/.skills"
+        return SKILLS_DIR
+
     def _replace_skill_dir(self, prompt: str) -> str:
-        """替换 {{SKILL_DIR}} 占位符。"""
-        _skill_dir = self._sink.skill_dir or '/home/user/repo/.skills'
+        """替换 {{SKILL_DIR}} 占位符（与物化目标同源，Issue #5452）。"""
+        _skill_dir = self._skill_target_dir()
         return prompt.replace("{{SKILL_DIR}}", _skill_dir)

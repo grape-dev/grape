@@ -227,6 +227,13 @@
     {
       "domain": "runtime",
       "method": "POST",
+      "path": "/internal/events/seq-page",
+      "operation_id": "runtime_events_seq_page_internal",
+      "summary": ""
+    },
+    {
+      "domain": "runtime",
+      "method": "POST",
       "path": "/internal/events/status-counts",
       "operation_id": "runtime_events_status_counts",
       "summary": ""
@@ -354,6 +361,6 @@
   "counts": {
     "insight": 9,
     "mgmt": 13,
-    "runtime": 28
+    "runtime": 29
   }
 }

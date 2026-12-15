@@ -204,6 +204,14 @@
                     >{{ repoStatusText(r) }}</span
                   >
                   <div class="project-card-actions">
+                    <!-- Issue #6425：webhook 已建但缺推送凭据（半截托管）→ 补绑入口 -->
+                    <button
+                      v-if="needsCredentialRepair(r)"
+                      class="project-card-btn project-card-btn-warn"
+                      @click.stop="openBindModal(r, $event)"
+                    >
+                      {{ t('repos.card.bind_credential') }}
+                    </button>
                     <!-- Issue #4241：webhook 地址漂移 → 一键修复托管（回写实际注册地址后自愈） -->
                     <button
                       v-if="r.is_hosted && r.webhook_state === 'stale'"
@@ -438,6 +446,44 @@
         </form>
       </div>
     </div>
+    <!-- Issue #6425：半截托管补绑弹窗（缺推送凭据：补仓库级 Token 或指定当前账号为托管人） -->
+    <div v-if="bindModal.open" class="create-repo-overlay">
+      <div class="create-repo-modal">
+        <div class="create-repo-head">
+          <div class="create-repo-title">
+            <span class="create-repo-ic">🔑</span>
+            <div>
+              <h3>{{ t('repos.bind.title') }}</h3>
+              <p>{{ bindModal.fullName }}</p>
+            </div>
+          </div>
+          <button class="create-repo-x" @click="closeBindModal">✕</button>
+        </div>
+        <div class="create-repo-form">
+          <p class="cr-hint">{{ bindModalHint() }}</p>
+          <div class="create-repo-field">
+            <label for="bindToken">{{ t('repos.bind.token_label') }}</label>
+            <input
+              id="bindToken"
+              v-model="bindModal.token"
+              type="password"
+              autocomplete="off"
+              :placeholder="t('repos.bind.token_placeholder')"
+            />
+          </div>
+          <div class="create-repo-actions">
+            <button type="button" class="cr-btn cr-btn-primary" :disabled="bindModal.submitting"
+              @click="bindByToken">
+              {{ bindModal.submitting ? t('repos.bind.binding') : t('repos.bind.bind_token') }}
+            </button>
+            <button type="button" class="cr-btn cr-btn-ghost" :disabled="bindModal.submitting"
+              @click="bindByHostUser">
+              {{ t('repos.bind.use_current') }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -446,7 +492,10 @@
 // platformIcon SVG generator kept identical (brand color inline). selectRepo stays a window global
 // (app.js/scene-market/templates cross-call). Templates tab renders the TemplatesView child.
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { BROKEN_PUSH_HEALTH, PUSH_HEALTH } from '../lib/credential-health.js'
+import { consumeReposBind } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
 
 const G = globalThis
@@ -461,6 +510,7 @@ const emit = defineEmits(['create'])
 
 const activeTab = ref('projects')
 const repos = ref([])
+const favoriteOrder = ref({})
 const projectsLoaded = ref(false)
 const projectsError = ref('')
 const projectsHint = ref('')
@@ -477,7 +527,8 @@ const wsLoaded = ref(false)
 const templatesRef = ref(null)
 const crNameRef = ref(null)
 
-const REPO_PAGE_SIZE = 9
+// 需为 .project-list 栅格列数的整数倍，否则每页末行留孤卡半行空位。
+const REPO_PAGE_SIZE = 10
 const orgMenu = reactive({ open: false })
 const userMenu = reactive({ open: false })
 const createModal = reactive({
@@ -489,6 +540,14 @@ const createModal = reactive({
   space: '',              // 所属空间：'' = 个人空间；GitLab 组/子组填 full_path
   spaces: [],             // 该平台可建仓的空间（/repos/create-targets）
   spaceLoading: false,
+  submitting: false,
+})
+// Issue #6425：半截托管补绑弹窗
+const bindModal = reactive({
+  open: false,
+  repo: null,
+  fullName: '',
+  token: '',
   submitting: false,
 })
 
@@ -653,24 +712,7 @@ const allRepos = computed(() => {
       return rk.indexOf(platformFilter.value + ':') === 0 // D102-F: 前缀精确匹配（原「非 github 即 gitcode」把 gitee 错归 gitcode 桶）
     })
   }
-  return list.sort((a, b) => {
-    // Issue #4962：关注优先；关注组内按关注时间倒序（最近关注在前）
-    if (!!a.is_favorite !== !!b.is_favorite) return a.is_favorite ? -1 : 1
-    if (a.is_favorite && b.is_favorite) {
-      const fa = a.favorite_at || ''
-      const fb = b.favorite_at || ''
-      if (fa !== fb) return fa < fb ? 1 : -1
-    }
-    const pa = a.is_hosted ? 2 : a.is_joined ? 1 : 0
-    const pb = b.is_hosted ? 2 : b.is_joined ? 1 : 0
-    if (pa !== pb) return pb - pa
-    const ca = a.created_at || ''
-    const cb = b.created_at || ''
-    if (ca && cb && ca !== cb) return ca < cb ? 1 : -1
-    if (ca && !cb) return -1
-    if (!ca && cb) return 1
-    return (a.full_name || '').localeCompare(b.full_name || '')
-  })
+  return list.sort((a, b) => compareReposForDisplay(a, b, favoriteOrder.value, repoIdentity))
 })
 const filteredRepos = computed(() => {
   const q = searchQuery.value.toLowerCase().trim()
@@ -805,6 +847,7 @@ function loadProjects(opts) {
   G.API.get('/repos/member')
     .then((d) => {
       repos.value = d.repos || []
+      _openPendingBind()
       // 后端在"凭据坏了/过期/只读到缓存"时会带 hint + _credential_broken——
       // 以前这里整块丢掉，用户只看到空列表或旧数据，没有任何解释（2026-11-18）。
       projectsHint.value = d.hint || ''
@@ -866,6 +909,14 @@ function repoIdentity(r) {
   const _fn = r.full_name || ((r.owner || '') + '/' + (r.name || ''))
   return (_p ? _p + ':' : '') + _fn
 }
+// Issue #6477：关注优先次序只在列表数据载入时固化；点击星标不得即时重排。
+watch(
+  repos,
+  (list) => {
+    favoriteOrder.value = captureFavoriteOrder(list, repoIdentity)
+  },
+  { immediate: true }
+)
 function toggleFavorite(r, event) {
   if (event) event.stopPropagation()
   const rk = repoIdentity(r)
@@ -1020,14 +1071,15 @@ function hostAndSelect(r, event) {
     G.window._grapeConfirm(
       {
         title: t('repos.host.confirm_title'),
-        message: t('repos.host.confirm'),
+        // Issue #4232：确认框正文必须带目标仓库全名，避免多卡片浏览时点错
+        message: t('repos.host.confirm', { repo: fullName }),
         confirmText: t('repos.host.confirm_btn'),
         onConfirm: doHost,
       },
       event
     )
   } else {
-    G.app.showConfirm(t('repos.host.confirm'), doHost, { confirmText: t('repos.host.confirm_btn') })
+    G.app.showConfirm(t('repos.host.confirm', { repo: fullName }), doHost, { confirmText: t('repos.host.confirm_btn') })
   }
 }
 
@@ -1036,13 +1088,24 @@ function hostAndSelect(r, event) {
 // （webhook_state_for_row 生成，纯本地比对）。注意与 host_status 的 'webhook_stale'
 // 区分：本字段不含 webhook_ 前缀，stale = 实际注册地址与当前权威 webhook_url 不一致
 // → 显示「需修复托管」。
+// Issue #6677：上游 401/403 会把推送凭据标成 expired/denied，与「缺凭据」共用同一补绑入口。
+function needsCredentialRepair(r) {
+  if (!r) return false
+  return !!r.credential_missing ||
+    BROKEN_PUSH_HEALTH.includes(r.push_credential_health)
+}
 function repoStatusClass(r) {
-  if (!r || !r.is_hosted) return 'project-card-status-none'
+  if (!r || (!r.is_hosted && !needsCredentialRepair(r))) return 'project-card-status-none'
+  if (needsCredentialRepair(r) || r.push_credential_health === PUSH_HEALTH.EXPIRING_SOON) return 'project-card-status-stale'
   if (r.webhook_state === 'stale') return 'project-card-status-stale'
   return 'project-card-status-hosted'
 }
 function repoStatusText(r) {
-  if (!r || !r.is_hosted) return t('repos.card.status_not_joined')
+  if (!r || (!r.is_hosted && !needsCredentialRepair(r))) return t('repos.card.status_not_joined')
+  if (r.push_credential_health === PUSH_HEALTH.EXPIRED) return t('repos.card.status_credential_expired')
+  if (r.push_credential_health === PUSH_HEALTH.DENIED) return t('repos.card.status_credential_denied')
+  if (r.credential_missing) return t('repos.card.status_credential_missing')
+  if (r.push_credential_health === PUSH_HEALTH.EXPIRING_SOON) return t('repos.card.status_credential_expiring')
   if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')
   return t('repos.card.status_hosted')
 }
@@ -1069,76 +1132,83 @@ function repairHostFor(r) {
     })
 }
 
-function unhostRepo(repoOrName, event) {
-  // 兼容两种入口：仓库行对象（带 repo_key，能区分同名仓）或裸 full_name（老调用）
-  const _r = typeof repoOrName === 'string' ? { full_name: repoOrName } : (repoOrName || {})
-  const fullName = _r.full_name || ''
-  const _rk = _r.repo_key || ''
-  const doUnhost = function () {
-    // 同名仓跨平台隔离：一定把带前缀 repo_key 带上，否则后端只能按默认平台/候选集猜，
-    // 可能把另一个平台的同名仓解绑
-    G.API.post('/repos/remove', {
-      full_name: fullName,
-      repo_key: _rk,
-      provider: providerFromRepoKey(_rk),
-    })
-      .then(() => {
-        G.app.showToast(t('repos.unhost.done'))
-        try {
-          localStorage.removeItem('repo_member_cache')
-        } catch (e) {
-          /* ignore */
-        }
-        G.app.loadProfile().then(() => {
-          const cur = G.app.currentRepo()
-          const wasCurrent = cur && ((_rk && cur.repoKey === _rk) || (!_rk && cur.fullName === fullName))
-          if (wasCurrent) sessionStorage.removeItem('currentRepo')
-          G.app.initSidebarRepos()
-          G.API.get('/repos/managed').then((md) => {
-            const remaining = md.repos || []
-            const sidebar = document.getElementById('sidebar')
-            const tb = document.getElementById('tb')
-            const mv = document.getElementById('mainView')
-            const title = document.getElementById('pageTitle')
-            if (wasCurrent || remaining.length === 0) {
-              G.API.get('/repos/member').then((d) => {
-                if (sidebar) sidebar.style.display = 'none'
-                if (tb) tb.style.display = 'none'
-                if (mv) {
-                  mv.style.display = 'flex'
-                  mv.style.position = 'fixed'
-                  mv.style.inset = '0'
-                  mv.style.zIndex = '100'
-                }
-                if (title) title.textContent = t('repos.unhost.select_repo')
-                G.window.renderRepoSelection((d && d.repos) || [])
-              })
-            } else {
-              if (title) title.textContent = t('repos.unhost.select_repo')
-              G.window.renderRepos()
-            }
-          })
-        })
-      })
-      .catch((e) => G.app.showToast(t('repos.unhost.failed', { msg: e.message })))
+// Issue #6425：半截托管（webhook 已建但缺推送凭据）补绑 —— 补仓库级 Token 或指定当前账号为托管人
+function openBindModal(r, event) {
+  if (!r || !r.owner || !r.name) return
+  bindModal.repo = r
+  bindModal.fullName = r.full_name || ''
+  bindModal.token = ''
+  bindModal.submitting = false
+  bindModal.open = true
+}
+function closeBindModal() {
+  bindModal.open = false
+  bindModal.submitting = false
+}
+// Issue #6677：详情页「重新绑定」切到本页时由 lib/repos-bind-handoff 交接 repo_key
+// （不再走 window 全局，键名单源，CS5-16）。行数据到齐才拿得到 owner/name/健康口径，
+// 故在此消费；交接即刻清空，刷新列表不重复弹窗。
+function _openPendingBind() {
+  const rk = consumeReposBind()
+  if (!rk) return
+  const row = (repos.value || []).find((r) => r.repo_key === rk)
+  if (row) openBindModal(row)
+}
+// Issue #6677：补绑弹窗文案按「已失效（上游拒绝）」与「预计到期（登记日期）」区分，
+// 不把两个来源混成同一句话。
+function bindModalHint() {
+  const h = (bindModal.repo && bindModal.repo.push_credential_health) || ''
+  if (h === PUSH_HEALTH.EXPIRED) return t('repos.bind.desc_expired')
+  if (h === PUSH_HEALTH.DENIED) return t('repos.bind.desc_denied')
+  if (h === PUSH_HEALTH.EXPIRING_SOON) {
+    const at = (bindModal.repo && bindModal.repo.expires_at) || ''
+    return t('repos.bind.desc_expiring', { date: at })
   }
-  if (G.window._grapeConfirm) {
-    G.window._grapeConfirm(
-      {
-        title: tOr('repos.unhost.confirm_title', '解除托管'),
-        message: t('repos.unhost.confirm', { name: fullName }),
-        confirmText: tOr('repos.unhost.confirm_btn', '解除托管'),
-        danger: true,
-        onConfirm: doUnhost,
-      },
-      event
-    )
+  return t('repos.bind.desc')
+}
+function _bindUrl(suffix, r) {
+  // 同名仓跨平台隔离：带实际 repo_key，后端精确解析目标行，不再按候选集取首行
+  const _rk = r.repo_key || ''
+  const _prov = providerFromRepoKey(_rk)
+  const _q = _rk
+    ? '?repo_key=' + encodeURIComponent(_rk)
+    : (_prov ? '?provider=' + encodeURIComponent(_prov) : '')
+  return '/repos/' + r.owner + '/' + r.name + '/' + suffix + _q
+}
+function _afterBind(d) {
+  bindModal.submitting = false
+  if (d && d.is_hosted) {
+    bindModal.open = false
+    G.app.showToast(t('repos.bind.ok'))
   } else {
-    G.app.showConfirm(t('repos.unhost.confirm', { name: fullName }), doUnhost, {
-      danger: true,
-      confirmText: tOr('repos.unhost.confirm_btn', '解除托管'),
-    })
+    G.app.showToast(t('repos.bind.still_missing'))
   }
+  loadProjects({ silent: true })
+}
+function bindByToken() {
+  const r = bindModal.repo
+  const token = (bindModal.token || '').trim()
+  if (!r || !token || bindModal.submitting) return
+  bindModal.submitting = true
+  G.API.put(_bindUrl('bot-token', r), { bot_token: token })
+    .then(_afterBind)
+    .catch((e) => {
+      bindModal.submitting = false
+      const det = (e && (e.detail || {})) || {}
+      G.app.showToast(det.message || t('repos.bind.failed'))
+    })
+}
+function bindByHostUser() {
+  const r = bindModal.repo
+  if (!r || bindModal.submitting) return
+  bindModal.submitting = true
+  G.API.put(_bindUrl('host-user', r), {})
+    .then(_afterBind)
+    .catch((e) => {
+      bindModal.submitting = false
+      const det = (e && (e.detail || {})) || {}
+      G.app.showToast(det.message || t('repos.bind.failed'))
+    })
 }
 
 // ── create repo modal ──
@@ -1322,7 +1392,6 @@ onMounted(() => {
 defineExpose({
   selectRepoGlobal,
   hostAndSelect,
-  unhostRepo,
   openCreateModal,
   showTemplatesTab,
   refresh,

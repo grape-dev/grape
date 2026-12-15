@@ -4,7 +4,7 @@
 runbook 却把 `pulls update` 列为可执行可选步骤 → agent 照文档执行必然 403。
 
 验收：
-- 会话 token 仅改 body/title/labels 时受限通道放行；
+- 会话 token 仅改 body/title 时受限通道放行（labels 由 #6383 收回，仍属用户级）；
 - 含 state 等敏感字段时仍拒绝，且 403 返回结构化 reason/required_credential/next_step；
 - 接管 token（tko_）不随 tk_ 一并放开该动作；
 - QA R1（PR #3020 复审）：agent 路径绑定本链 PR（关联 Issue 含当前任务 Issue），
@@ -198,7 +198,7 @@ def test_agent_pull_update_denied_fields_rejects_unknown_field():
     """会话 token 可写字段白名单：新增字段必须显式裁决，不得静默进入。"""
     class _Stub:
         def model_dump(self, exclude_defaults=True):
-            return {"title": "t", "body": "b", "labels": "", "unknown_future_field": "x"}
+            return {"title": "t", "body": "b", "unknown_future_field": "x"}
 
     assert gra._agent_pull_denied_fields(_Stub()) == ["unknown_future_field"]
 
@@ -207,7 +207,7 @@ def test_agent_pull_update_denied_fields_allows_whitelisted():
     """白名单内字段（含 state 控制位）不应被拒绝。"""
     class _Stub:
         def model_dump(self, exclude_defaults=True):
-            return {"title": "t", "body": "b", "labels": "a", "state": "closed"}
+            return {"title": "t", "body": "b", "state": "closed"}
 
     assert gra._agent_pull_denied_fields(_Stub()) == []
 
@@ -242,18 +242,17 @@ class TestSessionTokenPullBodyOnly:
         assert captured and captured[-1]["body"] == "## 概述\n\n自动实现 Issue #6025"
         assert "state" not in captured[-1]
 
-    def test_title_and_labels_allowed_without_state(self, monkeypatch):
+    def test_title_allowed_without_state(self, monkeypatch):
         captured = []
         _override(_SESSION_USER)
         _patch_session_guards(monkeypatch, captured)
         try:
-            r = _client.patch(_BODY_URL,
-                              json={"title": "new title", "labels": "auto-pr"})
+            r = _client.patch(_BODY_URL, json={"title": "new title"})
         finally:
             app.dependency_overrides.clear()
         assert r.status_code == 200, r.text
         assert captured[-1]["title"] == "new title"
-        assert captured[-1]["labels"] == "auto-pr"
+        assert "labels" not in captured[-1]
 
 
 class TestSessionTokenPullStateDenied:
@@ -267,8 +266,8 @@ class TestSessionTokenPullStateDenied:
             app.dependency_overrides.clear()
         assert r.status_code == 403, r.text
         detail = r.json()["detail"]
-        assert detail["error_code"] == "session_token_scope_limited"
-        assert detail["reason"] == "session_token_scope_limited"
+        assert detail["error_code"] == "session_token_scope_denied"
+        assert detail["reason"] == "session_token_scope_denied"
         assert detail["required_credential"] == "user_level"
         assert detail["next_step"]
 

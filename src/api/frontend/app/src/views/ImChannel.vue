@@ -129,6 +129,7 @@
             <div v-if="pausedLive" class="imc__paused">
               <div class="imc__paused-title">{{ imt('paused_title') }}</div>
               <div class="imc__paused-meta">
+                <span>{{ imt('paused_owner') }}: {{ pausedLive.owner_user_id || '-' }}</span>
                 <span>{{ imt('paused_last') }}: {{ pausedLive.last_pause_at || '-' }}</span>
                 <span>{{ imt('paused_next') }}: {{ pausedLive.next_retry_at || '-' }}</span>
               </div>
@@ -457,10 +458,10 @@ function platformConfig(key) {
 function badgeOf(key) {
   const inst = live.value[key]
   const cfg = platformConfig(key)
-  if (inst && inst.paused) return { tone: 'no', text: imt('badge_paused') }
-  // 过期暂停（进程崩溃遗留行）：后端已按 is_paused() 口径报 paused=False，
-  // 这里单独标「暂停状态过期」，避免看板把遗留行显示成健康或长期显示暂停。
+  // 过期暂停（进程崩溃遗留行）：stale 只表示无新写入，渠道不一定可用，
+  // 故排在 paused 之前独立标出，避免被显示成健康。
   if (inst && inst.stale) return { tone: 'no', text: imt('badge_stale') }
+  if (inst && inst.paused) return { tone: 'no', text: imt('badge_paused') }
   if (inst && inst.connected) return { tone: 'ok', text: imt('badge_connected') }
   if (cfg && cfg.app_id) return { tone: 'no', text: inst ? imt('badge_configured_offline') : imt('badge_configured') }
   return { tone: 'no', text: imt('badge_none') }
@@ -512,8 +513,10 @@ function loadLive() {
           connected: !!it.connected,
           status: it.status,
           installation_id: it.installation_id || '',
+          owner_user_id: it.owner_user_id || '',
           paused: !!it.paused,
           stale: !!h.stale,
+          available: !!h.available,
           last_pause_at: h.last_pause_at || it.last_pause_at || '',
           next_retry_at: h.next_retry_at || it.next_retry_at || '',
           alert_state: h.alert_state || '',

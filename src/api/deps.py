@@ -40,6 +40,37 @@ TOKEN_TYPE_WEBHOOK = "webhook"
 
 TOKEN_TYPE_ADMIN = "admin"
 
+# Issue #4224：受限管理员（初始/默认口令未改）豁免名单——只有改密接口（状态接口
+# `/api/admin/status` 本就公开无鉴权，一并列入作纵深防御）。
+# 其余管理路由一律 403 PASSWORD_CHANGE_REQUIRED。
+_ADMIN_SCOPE_EXEMPT: frozenset[tuple[str, str]] = frozenset({
+    ("POST", "/api/admin/change-password"),
+    ("GET", "/api/admin/status"),
+})
+
+
+def _admin_scope_exempt(request) -> bool:
+    """当前请求是否命中受限管理员豁免名单（方法 + 路径归一比对）。"""
+    if request is None:
+        return False
+    try:
+        path = (getattr(getattr(request, "url", None), "path", "") or "").rstrip("/") or "/"
+        method = (getattr(request, "method", "") or "").upper()
+    except Exception as exc:  # noqa: BLE001 - 判定失败按不放行处理（安全方向），但需留痕
+        log.warning(f"admin scope exempt probe failed (treat as not exempt): {exc}")
+        return False
+    return (method, path) in _ADMIN_SCOPE_EXEMPT
+
+
+def _pwd_change_required_403() -> HTTPException:
+    """受限管理员的统一 403——两条 admin 身份链（require_admin / 平台管理员解析）共用。"""
+    return HTTPException(status_code=403, detail={
+        "code": 403,
+        "error_code": "PASSWORD_CHANGE_REQUIRED",
+        "message": "Password change required: initial/default admin password is still in use / 须先修改初始密码后才能访问管理接口",
+    })
+
+
 # 用户活跃状态追踪——内存缓冲，定时批量 flush
 _pending_active: set = set()
 
@@ -296,11 +327,14 @@ def get_user_or_none(request: Request) -> dict | None:
     except HTTPException:
         return None
 
-def require_admin(authorization: str = Header(None)) -> dict:
+
+def require_admin(request: Request = None, authorization: str = Header(None)) -> dict:
     """管理后台鉴权：JWT access token 且 role=admin，token_version 与 admin_accounts 一致。
 
     - 普通用户 JWT（role 为空或非 admin）→ 403
     - 校验失败 → 401
+    - Issue #4224：初始/默认口令未改密（token scope 受限）→ 仅改密接口放行，其余
+      管理接口 403 PASSWORD_CHANGE_REQUIRED（前端据此强制跳改密）。
     """
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "NOT_LOGGED_IN", "message": "Not logged in"})
@@ -320,7 +354,14 @@ def require_admin(authorization: str = Header(None)) -> dict:
     db_ver = get_admin_token_version(uid)
     if token_ver != db_ver:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "SESSION_REVOKED", "message": "Session revoked"})
-    return {"id": uid, "username": username, "token": token, "token_type": TOKEN_TYPE_ADMIN}
+    # Issue #4224：受限作用域闸门——放在版本校验之后（失效版本先 401，不暴露作用域语义）。
+    # claim 缺省 = 全权（旧 token / 已改密环境零回归）；受限态仅豁免名单内路由。
+    from src.api.jwt_utils import is_restricted_admin_scope
+    scope = payload.get("scope", "")
+    if is_restricted_admin_scope(scope) and not _admin_scope_exempt(request):
+        raise _pwd_change_required_403()
+    return {"id": uid, "username": username, "token": token, "token_type": TOKEN_TYPE_ADMIN,
+            "scope": scope}
 
 
 def get_current_user_or_api_key_or_admin(request: Request) -> dict:
@@ -344,7 +385,9 @@ def get_current_user_or_api_key_or_admin(request: Request) -> dict:
             from src.kernel.auth_sdk.jwt_utils import verify_access_token
             _payload = verify_access_token(token)
             if _payload and _payload.get("role") == TOKEN_TYPE_ADMIN:
-                return require_admin(authorization=auth)
+                # R5-2：把 request 一并传入，否则 _admin_scope_exempt(None) 恒 False，
+                # 该链上的改密/状态豁免不可达（fail-closed，但语义与 require_admin 不一致）。
+                return require_admin(request=request, authorization=auth)
     return get_current_user_or_api_key(request)
 
 def require_user_or_takeover(user: dict = Depends(get_current_user_or_api_key)) -> dict:
@@ -384,6 +427,27 @@ def require_no_session_token(user: dict = Depends(get_current_user_or_api_key)) 
                                                      "auth_type": str(user.get("auth_type") or ""),
                                                      "message": USER_SCOPE_MESSAGE})
     return user
+
+
+def require_knowledge_entry_writer(user: dict = Depends(get_current_user_or_api_key)) -> dict:
+    """知识条目写入鉴权（Issue #5974）：用户通道或任务会话的动作级 scope。
+
+    - 用户（JWT / grape_ API Key / internal）：沿用 `user_scope`（仓库成员校验仍在端点内）；
+    - 任务会话（tk_）：只认动作级 `knowledge:write`，端点再校验本任务 repo/scene 绑定；
+    - 接管会话（tko_）与未知类型：两者都没有，fail-closed。
+    """
+    from src.api.auth_caps import (KNOWLEDGE_WRITE, USER_SCOPE,
+                                   capability_required_detail, has_capability,
+                                   has_scope)
+
+    # knowledge:write 只对 worker 会话（tk_）生效，与端点内 `is_worker_session` 的身份
+    # 分支同一判据：否则未来给 tko_ 登记该 scope 时，端点会把接管会话误走用户成员分支。
+    if has_capability(user, USER_SCOPE) or (
+            is_worker_session(user) and has_scope(user, KNOWLEDGE_WRITE)):
+        return user
+    raise HTTPException(status_code=403, detail=capability_required_detail(
+        KNOWLEDGE_WRITE, user,
+        "需要 user_scope（用户凭据）或 knowledge:write（绑定本任务仓库的会话凭据）"))
 
 
 def require_no_session_token_or_admin(
@@ -435,6 +499,14 @@ def _resolve_user_or_platform_admin(request: Request, authorization: str = Heade
             except Exception:
                 db_ver = -1
             if uid and db_ver >= 0 and int(payload.get("ver", 0) or 0) == db_ver:
+                # Issue #4224 复审 F1：受限作用域（初始/默认口令未改）不得被当作平台管理员。
+                # 否则「/api/admin/* 被 403」只挡住了一条身份链，settings/runtimes 等
+                # require_*_or_admin 写端点仍会把同一 token 按平台管理员放行。
+                # 与 require_admin 共用同一判据与 403 文案，两条链同口径。
+                from src.api.jwt_utils import is_restricted_admin_scope
+                if (is_restricted_admin_scope(payload.get("scope", ""))
+                        and not _admin_scope_exempt(request)):
+                    raise _pwd_change_required_403()
                 return {"id": uid, "username": payload.get("username", ""), "token": token,
                         "token_type": TOKEN_TYPE_ADMIN, "auth_type": "jwt",
                         "is_platform_admin": True}

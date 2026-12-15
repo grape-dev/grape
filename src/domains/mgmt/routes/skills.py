@@ -2396,6 +2396,10 @@ class ConvertScopeRequest(BaseModel):
     repo: str = ""      # target_scope=repo 时必填
 
 
+class CopySkillToRepoRequest(BaseModel):
+    repo: str  # 目标仓库（owner/repo）
+
+
 class SkillContentRequest(BaseModel):
     content: str
 
@@ -2612,17 +2616,18 @@ def _normalize_ai_meta(raw_text: str) -> dict:
     }
 
 
-def _platform_llm_chat(prompt: str, *, max_tokens: int) -> str:
-    """调用平台既有 LLM（公共封装 `src/kernel/llm.py`），返回文本内容。
+def _platform_llm_chat(prompt: str, *, max_tokens: int):
+    """调用平台既有 LLM（公共封装 `src/kernel/llm.py`），返回结构化调用结果。
 
-    max_tokens 无默认值：数值单一来源在 kernel 侧 AI_FILL_*（QA B2，消除双处维护）。
+    Issue #6079：返回值由纯文本升级为 `LLMCallResult`，携带实际使用模型与回退标记，
+    供 fill meta 记录 requested vs actual。max_tokens 无默认值：数值单一来源在
+    kernel 侧 AI_FILL_*（QA B2，消除双处维护）。
     """
     from src.kernel.config import log as _log
-    from src.kernel.llm import (AI_FILL_MAX_TOKENS, LLMConfigError,
-                                LLMRequestError, chat_completion)
+    from src.kernel.llm import LLMConfigError, LLMRequestError, chat_completion_result
 
     try:
-        return chat_completion(prompt, max_tokens=max_tokens, caller="skills.ai_fill")
+        return chat_completion_result(prompt, max_tokens=max_tokens, caller="skills.ai_fill")
     except LLMConfigError as e:  # 配置缺失/不完整 → 503
         raise HTTPException(status_code=503, detail={"code": 503, "message": str(e)})
     except LLMRequestError as e:  # 网络/上游失败 → 502 由前端提示
@@ -2739,6 +2744,100 @@ def convert_skill_scope(skill_id: int, body: ConvertScopeRequest,
     label = f"仓库 {repo}" if target == "repo" else "个人技能"
     return {"message": f"技能 {skill_name} 已原地转换为{label}", "skill_id": int(skill_id),
             "scope": target, "repo": repo}
+
+
+@router.post("/by-id/{skill_id}/copy-to-repo", operation_id="skills_copy_to_repo",
+             summary="Copy a personal skill to a repo skill",
+             description="Issue #6499: one-click repair for a repo scene referencing a user-scope skill. Copies a personal skill into the target repo as a repo-scope skill (the source personal skill is kept). Idempotent: returns the existing repo skill when one with the same name already exists.")
+def copy_skill_to_repo(skill_id: int, body: CopySkillToRepoRequest,
+                       user: dict = Depends(require_no_session_token)):
+    """Issue #6499：个人技能一键复制为仓库级技能（场景 scope 冲突的修复动作）。
+
+    复制而非移动：源个人技能保留，目标仓库新增同名 repo 技能，场景节点无需改写。
+    同名仓库技能已存在时直接返回既有 id（幂等），供存量场景批量修复重复调用。
+    """
+    row = _rt_skills.read_one_any("skill_meta_row", (int(skill_id),))
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
+    skill_name, scope, _owner_id, user_id = _require_skill_write_access(row, user)
+    if scope != "user":
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "仅个人技能可复制为仓库技能"})
+    target_owner, repo = _resolve_convert_target("repo", body.repo, user)
+
+    existing = _rt_skills.read_one_any(
+        "skill_id_repo_owner", (skill_name, target_owner))
+    if existing:
+        return {"message": f"仓库已存在同名技能 {skill_name}，无需复制",
+                "skill_id": int(existing[0]), "target_skill_id": int(existing[0]),
+                "copied": False, "scope": "repo", "repo": repo}
+
+    from src.domains.runtime.public import (
+        get_skill_storage, skill_key, zip_cache_put, mem_cache_invalidate)
+    from src.domains.mgmt.user.db import (
+        get_skill_object_key, upsert_skill_obs, get_skill_by_id)
+    storage = get_skill_storage()
+    if storage is None:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "message": "OBS 存储未启用，技能复制失败。请检查服务端 OBS 配置后重试。"})
+    src_key = get_skill_object_key(int(skill_id))
+    if not src_key:
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "message": "源技能包对象缺失（历史数据未迁移），无法复制"})
+    try:
+        src_bytes = storage.read_bytes(src_key)
+    except Exception as e:  # noqa: BLE001 - 存储读取失败按不可用处理
+        raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能包读取失败: {e}"})
+    if not src_bytes:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "message": "源技能包对象缺失，复制失败"})
+
+    meta = get_skill_by_id(int(skill_id)) or {}
+    display_row = _rt_skills.read_one_any(
+        "skill_display_name_by_id", (int(skill_id),))
+    display_name = (display_row or [None])[0]
+    content_hash = hashlib.sha256(src_bytes).hexdigest()
+    dst_key = skill_key("repo", target_owner, skill_name)
+    storage.save_bytes(dst_key, src_bytes)
+    try:
+        new_id = upsert_skill_obs(
+            "repo", target_owner, skill_name, meta.get("agent_type") or "",
+            meta.get("description") or "", dst_key, str(user.get("id") or ""),
+            int(row[4] or 0), content_hash, display_name=display_name)
+    except Exception as e:  # noqa: BLE001 - 写入失败回滚新对象
+        try:
+            storage.delete_object(dst_key)
+        except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始错误
+            from src.kernel.config import log as _log
+            _log.warning(f"skill copy-to-repo: rollback delete_object failed for {dst_key}: {e}")
+        raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能归属写入失败: {e}"})
+    if not new_id:
+        try:
+            storage.delete_object(dst_key)
+        except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始错误
+            from src.kernel.config import log as _log
+            _log.warning(f"skill copy-to-repo: rollback delete_object failed for {dst_key} (conflict)")
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "message": f"技能 {skill_name} 记录写入失败（同名冲突）"})
+
+    try:
+        _record_skill_version(int(new_id), "1.0.0", "从个人技能复制为仓库技能", user)
+        _replace_skill_files(int(new_id), _list_zip_entries(src_bytes))
+    except Exception as e:  # noqa: BLE001 - 附加元数据失败不阻断主流程
+        from src.kernel.config import log as _log
+        _log.warning(f"skill copy-to-repo: detail metadata write failed: {e}")
+    zip_cache_put(dst_key, src_bytes, content_hash, int(new_id))
+    mem_cache_invalidate(dst_key)
+
+    from src.domains.mgmt.auth import audit as _skill_audit
+    _skill_audit.log_audit("skill_copied_to_repo", user_id=user_id,
+                           operator_id=user_id,
+                           detail={"source_skill_id": int(skill_id),
+                                   "target_skill_id": int(new_id),
+                                   "repo": repo})
+    return {"message": f"技能 {skill_name} 已复制为仓库 {repo} 的技能",
+            "skill_id": int(new_id), "target_skill_id": int(new_id),
+            "copied": True, "scope": "repo", "repo": repo}
 
 
 @router.put("/by-id/{skill_id}/content", operation_id="skills_save_content",
@@ -2882,7 +2981,20 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
     )
     if instruction:
         prompt += f"\n额外要求（优先满足，但不得违反上面的行文总规范）：{instruction}"
-    raw = await asyncio.to_thread(_platform_llm_chat, prompt, max_tokens=AI_FILL_MAX_TOKENS)
+    raw_result = await asyncio.to_thread(_platform_llm_chat, prompt, max_tokens=AI_FILL_MAX_TOKENS)
+    # Issue #6079：正常走结构化结果；旧桩/兼容层直接返回文本时降级为无模型标注。
+    fill_meta = None
+    if isinstance(raw_result, str):
+        raw = raw_result
+    else:
+        from src.kernel.llm import build_fill_record
+        raw = raw_result.text
+        record = build_fill_record(raw_result, prompt)
+        fill_meta = {
+            "model_used": record["model_used"],
+            "per_fill_model": record["per_fill_model"],
+            "prompt_hash": record["prompt_hash"],
+        }
     meta = _normalize_ai_meta(raw)
     if not meta:
         raise HTTPException(status_code=502, detail={
@@ -2907,6 +3019,8 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
             l2_id = 0
     meta["cat_l1_id"] = l1_id if l1_id in valid_l2 else 0
     meta["cat_l2_id"] = l2_id if meta["cat_l1_id"] else 0
+    if fill_meta:
+        meta.update(fill_meta)
     return meta
 
 

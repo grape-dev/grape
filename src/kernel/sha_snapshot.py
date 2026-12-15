@@ -42,8 +42,17 @@ REDISPATCH_FIELD = "base_sha_redispatched"
 
 SOURCE_API = "pulls.get:base.sha"
 SOURCE_PAYLOAD = "payload:base.sha"
+SOURCE_BRANCH_TIP = "api:branch_tip"
+SOURCE_EXISTING_SNAPSHOT = "existing_snapshot"
 SOURCE_UNRESOLVED = "unresolved"
 MISMATCH_REASON_BASELINE_ADVANCED = "baseline_advanced"
+
+# Issue #6609：解析失败必须给出可判定的显式错误码，禁止静默回落仓库默认分支。
+ERROR_NO_BASE_SHA = "no_base_sha"
+ERROR_TARGET_BRANCH_UNRESOLVED = "target_branch_unresolved"
+ERROR_TARGET_BRANCH_NOT_FOUND = "target_branch_not_found"
+ERROR_VCS_UNREACHABLE = "vcs_unreachable"
+ERROR_REPO_NOT_FOUND = "repo_not_found"
 
 def same_commit(left: str, right: str) -> bool:
     """短/全 sha 判同一提交：相等或较短一方是较长一方的前缀。
@@ -81,8 +90,23 @@ def snapshot_fields(base_sha: str, base_ref: str = "",
         SNAPSHOT_AT_FIELD: at if sha else "",
     }
     if not sha:
-        out[SNAPSHOT_ERROR_FIELD] = "no_base_sha"
+        out[SNAPSHOT_ERROR_FIELD] = ERROR_NO_BASE_SHA
         out[SNAPSHOT_UNRESOLVED_FIELD] = True
+    return out
+
+
+def resolved_snapshot_fields(base_sha: str, base_ref: str = "",
+                             source: str = SOURCE_API, resolved_at: str = "") -> dict:
+    """构造「已解析」快照字段，并显式清除历史 unresolved/error 标记。
+
+    Issue #6609：unresolved 卡片重新解析命中后必须可闭环——只写 ``target_base_sha``
+    而保留旧的 ``target_base_sha_unresolved=true`` / ``target_base_sha_error`` 会让事件
+    详情与提示词继续误报。因此命中路径统一产出可覆盖旧值的 False/空串。
+    """
+    out = snapshot_fields(base_sha, base_ref, source, resolved_at)
+    if str(base_sha or "").strip():
+        out[SNAPSHOT_ERROR_FIELD] = ""
+        out[SNAPSHOT_UNRESOLVED_FIELD] = False
     return out
 
 

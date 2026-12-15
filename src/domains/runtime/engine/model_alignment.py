@@ -1,30 +1,11 @@
-"""引擎模型对齐状态落库（Issue #4526 B 档）。
-
-背景：安装期「模型名 vs 网关 /v1/models」校验此前被接成整机硬门——一处
-`custom_providers[*].model` 过期就让 worker 永久停在旧版（实测停版 3 天、69 次
-重试）。修复后的口径：
-
-- 安装期（`scripts/install-worker.sh` / `.ps1`）只 WARN，不阻断代码升级；
-- worker 注册期对 hermes / opencode 各自校验（`registry.validate_registration_model`），
-  结果随注册 payload 的 `model_alignment` 上报；
-- 服务端落 `agent_runtimes.model_alignment / model_alignment_reason /
-  model_checked_at` 三列（本模块），平台侧可查询；
-- `misaligned` 只把**该引擎**置 `healthy=0`（service 端 engine_select 不派单），
-  同机其它引擎与整机代码升级不受影响。
-
-取值固定为 `ok|misaligned|unreachable|skipped`（另有 `no_config` /
-`no_validatable_target` 归一为 `skipped`，与 engine_model 的三分口径一致）。
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
 from src.kernel.config import log
 
-#: 落库枚举（验收按该字段断言；新增取值必须先改这里与 docs/deployment/model-gateway-alignment.md）
 ALIGNMENT_STATUSES = ("ok", "misaligned", "unreachable", "skipped")
 
-#: engine_model 的细分状态 → 落库枚举（no_config / no_validatable_target 视为「跳过」）
 _STATUS_MAP = {
     "ok": "ok",
     "misaligned": "misaligned",
@@ -46,12 +27,10 @@ _COLUMNS = ("model_alignment", "model_alignment_reason", "model_checked_at")
 
 
 def normalize_status(status: str | None) -> str:
-    """细分状态 → 落库枚举；未知状态按 skipped（不因校验器新值写脏列）。"""
     return _STATUS_MAP.get(str(status or "").strip().lower(), "skipped")
 
 
 def normalize(reported) -> dict:
-    """归一 worker 上报：空缺/非 dict → 不落库（返回空 status）。"""
     if not isinstance(reported, dict) or not reported.get("status"):
         return {"status": "", "reason": "", "checked_at": "", "consecutive_failures": 0}
     try:
@@ -69,13 +48,6 @@ def normalize(reported) -> dict:
 
 def apply_registration_state(c, runtime_id: int, engine_name: str,
                              reported=None) -> dict:
-    """注册落库（幂等）：写三列；`misaligned` → 该引擎 `healthy=0`。
-
-    只消费 worker 上报——远端 worker 的引擎配置不在服务端主机上，服务端自行
-    读本地 config 会误判。未上报（旧 worker / 非模型引擎）→ 不动列，保持旧行为。
-    永不放行「healthy 回写 1」：ACP/CLI 健康由注册 payload 与 #700 守卫决定，
-    这里只做「只拦受影响引擎」的单向降级。
-    """
     state = normalize(reported)
     if not state["status"]:
         return {"engine": (engine_name or "").strip(), "status": "",
@@ -87,7 +59,7 @@ def apply_registration_state(c, runtime_id: int, engine_name: str,
         # 缩小 reason 先把标记的位子留出来：否则 255 字原因会把标记整体截掉
         # （复审 Required）。标记只对失败态有意义，`ok`/`unreachable` 不追加。
         marker = "consecutive_failures=%d" % state["consecutive_failures"]
-        keep = max(0, 255 - len(marker) - 1)   # -1 为分隔符 ';'
+        keep = max(0, 255 - len(marker) - 1)
         reason = (reason[:keep] + ";" if reason else "") + marker
         reason = reason[:255]
     try:
@@ -111,13 +83,6 @@ def apply_registration_state(c, runtime_id: int, engine_name: str,
 
 
 def verify_alignment_columns(conn) -> None:
-    """迁移后置校验：三列在位才盖章（缺列则抛错，下次启动重试）。
-
-    探列走 `ddl_safety.table_columns` 单一入口（双后端）——裸发 `PRAGMA table_info`
-    在 MySQL 后端不成立，会把「探不到列」误判成「缺列」或直接抛语法错（复审 Required）。
-    表不在本库 / 是跨库视图时由迁移侧 `_assert_owner_base_table` 先拦，这里只判列，
-    并按「探不到 = 缺列」处理（探列失败绝不当作通过）。
-    """
     from src.kernel.ddl_safety import table_columns
 
     present = set(table_columns(conn.cursor(), "agent_runtimes"))

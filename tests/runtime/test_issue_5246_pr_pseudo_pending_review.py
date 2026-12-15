@@ -40,9 +40,31 @@ def _mock_db(monkeypatch):
             continue
         monkeypatch.setattr(_mod, "db", _conn, raising=False)
         monkeypatch.setattr(_mod, "db_lock", _lock, raising=False)
+    import contextlib
     import src.domains.mgmt.user.db as _mg_db
+    import src.kernel.bulk_read as _bulk
     _mg_db.init_db()
     _dbs.init_database()
+
+    # 请求路径只读走 bulk_read.reader（短连接）；生产短连接直连库文件，
+    # 本用例把 db 换成内存连接，故让 reader 复用同一内存连接，读到的才是种子数据。
+    @contextlib.contextmanager
+    def _fake_reader(domain=""):
+        _c = _conn.cursor()
+        try:
+            yield _c
+        finally:
+            _c.close()
+
+    monkeypatch.setattr(_bulk, "reader", _fake_reader)
+    # Issue #5413：detail 前置校验要求仓库已托管，测试种子最小 managed_repos 行。
+    with _lock:
+        _c = _conn.cursor()
+        for _rk in ("gitcode:test/i5246", "test/i5246"):
+            _c.execute(
+                "INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+                "VALUES (?,?,?,?)", (_rk, "test", "i5246", "test/i5246"))
+        _conn.commit()
     yield
     _conn.close()
 

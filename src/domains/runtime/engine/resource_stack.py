@@ -1,13 +1,8 @@
-"""Per-task resource lifecycle manager (Cordis effect/dispose pattern adapted for Grape).
-
-All temporary resources (overlay dirs, tmp files, tracked procs) register here.
-On task completion (success/failure/exception), call dispose() to release
-everything in LIFO order - guaranteed cleanup on any path.
-"""
 import contextlib
 import glob
 import logging
 import os
+import re
 import shutil
 import signal
 import time
@@ -19,14 +14,47 @@ DEFAULT_OUTPUT_TAIL_LINES = 20
 _TAIL_CHUNK = 8192
 _TAIL_MAX_BYTES = 1024 * 1024
 
+# Issue #6260：后台化命令回读结果的状态口径。空输出不得当成成功，仍在运行也不能
+# 退化成与失败同义的「未知」。
+PROCESS_STATUS_RUNNING = "running"
+PROCESS_STATUS_SUCCESS = "success"
+PROCESS_STATUS_FAILURE = "failure"
+PROCESS_STATUS_UNKNOWN = "unknown"
+
+# Issue #6260：摘要只在输出足够大（尾部 N 行可能漏掉关键行）时生成，避免每轮回读
+# 都扫大文件。只读尾部有限字节——关键行（refs 更新、错误、守卫阻断）总在末尾附近。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：既有常量（Issue #6260 后台化命令回读摘要阈值），非本批新增
+#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
+#   3. 影响面：摘要生成的最小输出大小；输出小于此值不生成摘要，避免每轮回读
+#      都扫大文件；过大→小输出也漏掉关键行，过小→频繁扫描开销
+#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
+#   5. 定案证据：<undecided: 需要后台命令输出大小分布与关键行位置实测来收敛
+#      阈值（过小→频繁摘要扫描开销，过大→小输出漏掉关键行）>
+_SUMMARY_MIN_BYTES = 64 * 1024
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：既有常量（Issue #6260 摘要扫描窗口上限），非本批新增
+#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
+#   3. 影响面：摘要扫描的最大字节数；只读尾部此范围内寻找关键行
+#      （refs 更新、错误、守卫阻断）；过大→扫描开销增大，过小→漏掉末尾关键行
+#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
+#   5. 定案证据：<undecided: 需要后台命令输出尾部关键行分布实测来收敛窗口
+#      （过小→关键行在扫描窗口外被漏掉，过大→单次扫描 IO 开销增大）>
+_SUMMARY_SCAN_BYTES = 256 * 1024
+_BRANCH_GUARD_RE = re.compile(
+    r"branch-guard|push blocked|blocked push|pre-push.*(?:block|reject)", re.IGNORECASE)
+_FAILURE_RE = re.compile(
+    r"^\s*(?:fatal|error|remote: error|! \[rejected\]|rejected)\b", re.IGNORECASE)
+# refs 更新行形如 `abc..def  HEAD -> feat/x` / `* [new branch]  foo -> foo`；
+# 只认 `->` 两侧为 ref 形态、up-to-date 与 new ref 标记，避免命中提交说明里的省略号。
+_SUCCESS_RE = re.compile(
+    r"(?:everything up-to-date"
+    r"|\[new (?:branch|tag)\]"
+    r"|[\w./-]+\s+->\s+[\w./-]+)",
+    re.IGNORECASE)
+
 
 def tail_lines(path: str, lines: int = DEFAULT_OUTPUT_TAIL_LINES) -> str:
-    """读取文件尾部 N 行（从文件末尾分块回读，不整文件载入）。
-
-    长命令（pip/pytest/git push）日志可达数十 MB；整文件 readlines 会放大内存，
-    这里从末尾按 8KB 块回读，最多回溯 1MB，取到足够行数即停。
-    文件不存在/不可读/空文件返回空串（降级，不抛异常）。
-    """
     try:
         n = int(lines)
     except Exception:
@@ -59,7 +87,6 @@ def tail_lines(path: str, lines: int = DEFAULT_OUTPUT_TAIL_LINES) -> str:
 
 
 def _read_exit_code(path: str):
-    """读取 exit.code 文件为 int；缺失/非数字返回 None（进程可能仍在运行）。"""
     if not path:
         return None
     try:
@@ -72,25 +99,16 @@ def _read_exit_code(path: str):
     try:
         return int(raw)
     except (TypeError, ValueError):
-        # 非数字（进程仍在写/内容异常）按 docstring 契约返回 None，
-        # 不让原始字符串流入 done.process_results.exit_code。
         log.debug(f"exit.code not numeric: {raw!r} ({path})")
         return None
 
 
 def exit_code_ready(exit_code_path: str) -> bool:
-    """exit.code 是否已可解析（后台化进程完成的可靠哨兵）。"""
     return bool(exit_code_path) and _read_exit_code(exit_code_path) is not None
 
 
 def wait_for_exit_code(exit_code_path: str, timeout: float = 0.0,
                        poll_interval: float = 0.1) -> bool:
-    """Issue #5300：阻塞等待 exit.code 落盘可读，避免读到空输出/半截输出。
-
-    后台化命令的 `stdout.log` / `stderr.log` / `exit.code` 由子进程结束后写入；
-    完成前读取只能拿到空文件。这里以 `exit.code` 可解析作为完成哨兵轮询等待，
-    超时返回 False（不抛异常，调用方降级为「结果未知」）。
-    """
     if not exit_code_path:
         return False
     if _read_exit_code(exit_code_path) is not None:
@@ -133,18 +151,6 @@ def wait_for_output_settle(stdout_path: str = "", stderr_path: str = "",
                            timeout: float = _OUTPUT_SETTLE_TIMEOUT,
                            poll_interval: float = 0.1,
                            exit_code_path: str = "") -> bool:
-    """Issue #5300：等 stdout/stderr 写入稳定，确认后台进程输出写完。
-
-    `exit.code` 只是「进程退出」哨兵，不保证 stdout/stderr 已 flush（写入顺序
-    由 openagent-go 决定）。这里以文件大小在 `settle_seconds` 内不再变化作为
-    settle 判定，最多等 `timeout`。
-
-    J4：当 `exit_code_path` 已就绪、但输出仍为空（大小恒 0）时，空文件稳定
-    可能是「先写 exit.code、后 flush 输出」的 lag 假象（见 Issue #5300 原缺陷），
-    不能据此提前收尾——继续轮询直到出现非空内容或预算耗尽，确保 lag > settle
-    窗口时也能读到迟到的输出。始终返回 True（超时降级为按当前内容回读），
-    不阻断命令结果。
-    """
     if not stdout_path and not stderr_path:
         return True
     try:
@@ -165,34 +171,93 @@ def wait_for_output_settle(stdout_path: str = "", stderr_path: str = "",
             stable_since = now
             continue
         if pending_exit and cur_size == 0:
-            # exit.code 已落盘但输出仍为空：可能是 flush 延迟，空文件稳定不算完成。
             continue
         if now - stable_since >= settle:
             return True
     return True
 
 
+def _running_status(process_status: str) -> bool:
+    state = (process_status or "").strip().lower()
+    return any(k in state for k in ("running", "pending", "starting", "active"))
+
+
+def classify_process_status(exit_code, completed=None, output_bytes: int = 0,
+                            process_status: str = "") -> str:
+    """把回读结果归一到 running / success / failure / unknown。
+
+    空输出不能证明成功（openagent-go 可能先写 exit.code 再 flush），因此已结束、
+    exit 0 但没有任何输出时返回 unknown；快照仍标记运行时返回 running，不与失败混淆。
+    """
+    if completed is None:
+        completed = exit_code is not None
+    if completed:
+        if exit_code is None:
+            return PROCESS_STATUS_UNKNOWN
+        if exit_code == 0:
+            return PROCESS_STATUS_SUCCESS if output_bytes > 0 else PROCESS_STATUS_UNKNOWN
+        return PROCESS_STATUS_FAILURE
+    if _running_status(process_status):
+        return PROCESS_STATUS_RUNNING
+    return PROCESS_STATUS_UNKNOWN
+
+
+def _read_tail_text(path: str, max_bytes: int) -> str:
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size <= 0:
+                return ""
+            f.seek(max(0, size - max_bytes))
+            return f.read().decode("utf-8", errors="replace")
+    except Exception as e:  # noqa: BLE001 - 尾读失败按无输出，留痕区分读故障与空文件
+        log.debug(f"resource_stack: tail read failed path={path!r} "
+                  f"max_bytes={max_bytes}: {e}")
+        return ""
+
+
+def summarize_output(stdout_path: str = "", stderr_path: str = "",
+                     output_bytes: int = 0,
+                     max_bytes: int = _SUMMARY_SCAN_BYTES) -> str:
+    """为超大输出提取一条可判读关键行：守卫原因 > 失败错误行 > 成功 refs 行。"""
+    if output_bytes < _SUMMARY_MIN_BYTES:
+        return ""
+    # stderr 优先：branch-guard / 传输错误都写 stderr。失败/成功行先沿 stderr 逆序
+    # （取最后一条），再回退 stdout；不能把两路合并后整体逆序，否则 stdout 行会抢在
+    # stderr 之前命中，与「stderr 优先」相悖。
+    stderr_lines = [ln.strip() for ln in
+                    _read_tail_text(stderr_path, max_bytes).splitlines() if ln.strip()]
+    stdout_lines = [ln.strip() for ln in
+                    _read_tail_text(stdout_path, max_bytes).splitlines() if ln.strip()]
+    if not stderr_lines and not stdout_lines:
+        return ""
+    for line in stderr_lines + stdout_lines:
+        if _BRANCH_GUARD_RE.search(line):
+            return line
+    for line in reversed(stderr_lines):
+        if _FAILURE_RE.search(line):
+            return line
+    for line in reversed(stdout_lines):
+        if _FAILURE_RE.search(line):
+            return line
+    for line in reversed(stderr_lines):
+        if _SUCCESS_RE.search(line):
+            return line
+    for line in reversed(stdout_lines):
+        if _SUCCESS_RE.search(line):
+            return line
+    return ""
+
+
 def read_process_output(stdout_path: str = "", stderr_path: str = "",
                         exit_code_path: str = "",
                         lines: int = DEFAULT_OUTPUT_TAIL_LINES,
                         wait: bool = False, wait_timeout: float = 0.0,
-                        poll_interval: float = 0.1) -> dict:
-    """Issue #5054：长命令落盘结果的结构化回读。
-
-    返回 `{exit_code, stdout_tail, stderr_tail, log_path, completed}`：
-    - `exit_code`：exit.code 文件解析值（int），进程仍在运行/不可读时为 None；
-    - `stdout_tail`/`stderr_tail`：尾部 N 行（默认 20）；
-    - `log_path`：stdout.log 路径（无 stdout 路径时回退 stderr.log）；
-    - `completed`：exit.code 是否已可读（Issue #5300 完成哨兵）。
-
-    Issue #5300：`wait=True` 时先等 exit.code 落盘，再等 stdout/stderr settle，
-    然后才回读。等待总预算以 `wait_timeout` 为上限：settle 复用 exit.code 等待
-    后的剩余预算（不再额外叠加一个 `_OUTPUT_SETTLE_TIMEOUT`，避免总耗时接近
-    2× 上限）。exit.code 未就绪（等待超时）时不追加 settle，直接按当前内容
-    回读并标记 `completed=False`。`completed` 与 `exit_code` 同源计算，不会
-    出现「completed=False 但 exit_code 非 None」的竞态。任何字段读取失败都
-    降级为空值，不阻断命令结果。
-    """
+                        poll_interval: float = 0.1,
+                        process_status: str = "") -> dict:
     exit_code = _read_exit_code(exit_code_path)
     if wait and wait_timeout:
         try:
@@ -220,20 +285,16 @@ def read_process_output(stdout_path: str = "", stderr_path: str = "",
         "log_path": stdout_path or stderr_path,
         "completed": exit_code is not None,
     }
+    output_bytes = _output_size(stdout_path, stderr_path)
+    result["output_bytes"] = output_bytes
+    result["status"] = classify_process_status(
+        exit_code, result["completed"], output_bytes, process_status)
+    result["summary"] = summarize_output(
+        stdout_path, stderr_path, output_bytes)
     return result
 
 
 class TaskResourceStack:
-    """Per-task resource container. Registers overlays, procs, tmp patterns.
-
-    Usage:
-        res = TaskResourceStack(task_id, cwd)
-        res.track_overlay("/tmp/hermes-acp-xxx")
-        res.track_proc(proc)
-        res.track_tmp_pattern("/tmp/tf-deploy-*")
-        # ... execute task ...
-        res.dispose()  # cleanup everything (idempotent)
-    """
 
     def __init__(self, task_id: str = "", cwd: str = ""):
         self.task_id = task_id
@@ -245,16 +306,13 @@ class TaskResourceStack:
         # Issue #516 M2：进度快照（checkpoint）——终态 dispose 时清理快照文件；
         # 超时取消路径不走 dispose（CancelledError 非法路径），快照保留供自动重试续跑。
         self._checkpoints: list = []
-        # Issue #5054：长命令进程输出（stdout/stderr/exit.code 路径），供尾部回显。
         self._process_outputs: list[dict] = []
         self._disposed = False
 
     def track_overlay(self, path: str):
-        """Register a per-task HERMES_HOME overlay dir for cleanup."""
         self._overlays.append(path)
 
     def track_proc(self, proc):
-        """Register a subprocess for tracking + termination on dispose."""
         self._procs.append(proc)
         try:
             from src.domains.runtime.engine.executor import _track_proc
@@ -263,7 +321,6 @@ class TaskResourceStack:
             pass
 
     def untrack_proc(self, proc):
-        """Manually untrack a proc (after normal exit, before dispose)."""
         if proc in self._procs:
             self._procs.remove(proc)
         try:
@@ -273,16 +330,13 @@ class TaskResourceStack:
             pass
 
     def track_tmp_pattern(self, pattern: str):
-        """Register a glob pattern for /tmp cleanup."""
         self._tmp_patterns.append(pattern)
 
     def track_checkpoint(self, ckpt):
-        """Issue #516 M2：注册进度快照对象（dispose 时清理其落盘文件）。"""
         self._checkpoints.append(ckpt)
 
     def track_process_output(self, stdout_path: str = "", stderr_path: str = "",
                              exit_code_path: str = "") -> dict:
-        """Issue #5054：登记长命令落盘输出路径（不改变落盘格式，仅登记待回读）。"""
         paths = {
             "stdout_path": stdout_path,
             "stderr_path": stderr_path,
@@ -295,27 +349,19 @@ class TaskResourceStack:
                             exit_code_path: str = "",
                             lines: int = DEFAULT_OUTPUT_TAIL_LINES,
                             wait: bool = False, wait_timeout: float = 0.0,
-                            poll_interval: float = 0.1) -> dict:
-        """Issue #5054/#5300：回读长命令输出尾部与退出码（进程执行结果结构化字段）。
-
-        Issue #5300：`wait=True` 时先等 exit.code 落盘再回读，避免空输出。
-        """
+                            poll_interval: float = 0.1,
+                            process_status: str = "") -> dict:
         return read_process_output(
             stdout_path, stderr_path, exit_code_path, lines,
             wait=wait, wait_timeout=wait_timeout, poll_interval=poll_interval,
+            process_status=process_status,
         )
 
     def dispose(self, kill_procs: bool = True, keep_overlays: bool = False):
-        """Release all tracked resources. Idempotent.
-
-        keep_overlays: True 时保留 overlay 目录（用于 hermes ACP 稳定 iso_home，
-        state.db 需持久化供下次 session/resume，chat-ctx-fix §方向一）。
-        """
         if self._disposed:
             return
         self._disposed = True
 
-        # 1. Terminate tracked procs still alive
         if kill_procs:
             for proc in self._procs:
                 self._kill_proc(proc)
@@ -325,7 +371,6 @@ class TaskResourceStack:
                 except Exception:
                     pass
 
-        # 2. Remove overlay dirs (unless keep_overlays)
         if not keep_overlays:
             for path in self._overlays:
                 try:
@@ -333,7 +378,6 @@ class TaskResourceStack:
                 except Exception:
                     pass
 
-        # 3. Clean tmp patterns
         for pattern in self._tmp_patterns:
             for path in glob.glob(pattern):
                 try:
@@ -344,19 +388,15 @@ class TaskResourceStack:
                 except Exception:
                     pass
 
-        # 4. Remove checkpoint snapshot files (Issue #516 M2: terminal states
-        #    no longer need resume; timeout-cancel path never reaches dispose)
         for ckpt in self._checkpoints:
             try:
                 ckpt.clear()
             except Exception:
                 pass
 
-        # 5. 清空长命令输出登记表（Issue #5054：终态不再需要，避免残留状态）
         _outputs_count = len(self._process_outputs)
         self._process_outputs.clear()
 
-        # 6. Close ExitStack
         try:
             self._stack.close()
         except Exception:
@@ -370,10 +410,9 @@ class TaskResourceStack:
         )
 
     def _kill_proc(self, proc):
-        """SIGTERM -> 3s grace -> SIGKILL."""
         try:
             if hasattr(proc, "poll") and proc.poll() is not None:
-                return  # already exited
+                return
             try:
                 pgid = os.getpgid(proc.pid)
                 os.killpg(pgid, signal.SIGTERM)
@@ -390,13 +429,8 @@ class TaskResourceStack:
         except Exception:
             pass
 
-    # ===== Issue #134: 健康度查询接口（增强层，不改派发语义）=====
 
     def get_engine_health(self, runtime_id: int) -> dict:
-        """查询单个引擎的健康度数据（委托 health_scorer 模块）。
-
-        返回 {health_score, total_tasks, failed_tasks, consecutive_failures, ...}
-        """
         try:
             from src.domains.runtime.engine.health_scorer import get_health_score
             return get_health_score(runtime_id)
@@ -405,20 +439,15 @@ class TaskResourceStack:
                     "consecutive_failures": 0, "failure_rate": 0.0}
 
     def is_engine_healthy(self, runtime_id: int) -> bool:
-        """判断引擎是否健康（健康分 >= 阈值）。"""
         try:
             from src.domains.runtime.engine.health_scorer import is_healthy
             return is_healthy(runtime_id)
         except Exception:
-            return True  # 模块异常时不阻塞派发
+            return True
 
     def filter_healthy_engines(self, runtime_ids: list[int]) -> list[int]:
-        """从候选引擎列表中过滤健康的（增强层入口）。
-
-        全部不健康时降级兜底取最优机器，始终返回非空列表（只要输入非空）。
-        """
         try:
             from src.domains.runtime.engine.health_scorer import filter_or_fallback
             return filter_or_fallback(runtime_ids)
         except Exception:
-            return list(runtime_ids)  # 模块异常时不过滤（不阻塞派发）
+            return list(runtime_ids)

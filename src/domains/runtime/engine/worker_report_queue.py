@@ -1,42 +1,75 @@
-"""worker 侧补报队列（graceful-shutdown-requeue-design.md Step 4）。
-
-背景：worker 完成/失败任务后经 HTTP 上报 master（RuntimeClient _request 仅 4 次退避≈60s），
-master 停机窗口内上报失败即丢；worker 重连后也不补报 → 「已完成未上报」任务滞留 running，
-只能被 recover_orphans/zombie 回炉或 force_fail（间接误标/重跑）。
-
-本模块提供**本地持久化补报队列**：任务完成/失败先入队（内存 + jsonl 落盘，重启不丢），
-master 恢复后由 worker 重放（带 run_token，master 幂等+守卫）。上报 ack 后出队。
-
-用法（agent 侧）：
-    q = WorkerReportQueue()
-    q.add(entry)                      # 先入队
-    ok = await client.complete(..., run_token=entry["run_token"])
-    if ok is not None: q.remove(task_id)      # ack 后出队
-    await replay_pending_reports(client, q)   # 启动/重连/周期调
-"""
 import json
 import os
 import threading
 import time
 
+import logging
+
 from src.kernel.config import log
+
+_log = logging.getLogger(__name__)
 
 _TTL_SECONDS = int(os.environ.get("GRAPE_WORKER_REPORT_TTL", str(24 * 3600)))
 _CAP = int(os.environ.get("GRAPE_WORKER_REPORT_CAP", "10000"))
 
 
+_QUEUE_FILENAME = "worker-report-queue.jsonl"
+
+
 def _default_path() -> str:
-    return os.path.join(os.path.expanduser("~"), ".grape", "worker-report-queue.jsonl")
+    # PR #3546（M-2）：补报队列随实例配置目录走（config_dir 口径——
+    # GRAPE_WORKER_CONFIG_DIR override > 自定义安装根 <install>/etc > 共享 ~/.grape），
+    # 不再机器级共享（同机多实例互不覆盖）。
+    from src.domains.runtime.engine.os_adapter import config_dir
+    return os.path.join(config_dir(), _QUEUE_FILENAME)
+
+
+def _adopt_legacy_shared_queue(new_path: str) -> None:
+    """一次性收编旧共享队列（PR #3546 F3 迁移收尾）。
+
+    自定义目录实例升级后队列位置从共享 ~/.grape 切到 <install>/etc：旧共享
+    文件里的未上报条目不再被加载重放。实例队列文件尚不存在（首次切换）且
+    旧共享文件存在时，把旧文件改名搬过来（rename 原子、失败回落 copy+unlink，
+    都失败仅告警——条目留旧文件不丢，运维可手工搬）。
+
+    R2（第 10 轮）：共享 runtime.env 同机在场 = 有默认目录实例共用该共享目录
+    （其队列仍在原位置读写）→ 跳过搬移，仅告警（把共享队列整个 rename 会删掉
+    在用实例的待重放条目）。只有共享 runtime.env 不存在（纯自定义实例机器）
+    才整体收编。条目归属过滤（runtime_id）在共享消费者在场时不可判定，保守不搬。
+    """
+    legacy = os.path.join(os.path.expanduser("~"), ".grape", _QUEUE_FILENAME)
+    try:
+        if os.path.exists(new_path) or not os.path.exists(legacy):
+            return
+        legacy_env = os.path.join(os.path.dirname(legacy), "runtime.env")
+        if os.path.exists(legacy_env):
+            _log.warning(
+                "legacy shared report queue %s left in place: a default-dir "
+                "instance shares the host (shared runtime.env present); moving "
+                "the file would drop its pending entries. Copy entries manually "
+                "if this instance needs them.", legacy)
+            return
+        os.makedirs(os.path.dirname(new_path), exist_ok=True)
+        try:
+            os.rename(legacy, new_path)
+        except OSError:
+            import shutil
+            shutil.copy2(legacy, new_path)
+            os.unlink(legacy)
+    except OSError as e:
+        _log.warning("report queue legacy adoption failed (%s); entries remain in %s", e, legacy)
+
+
+
 
 
 class WorkerReportQueue:
-    """本地持久化补报队列（线程安全）。条目:
-    {task_id, status: completed|failed, result_text, exit_code, session_id, work_dir,
-     engine, runtime_id, run_token(=认领 started_at), error_code(失败枚举归因), created_at}
-    """
 
     def __init__(self, path: str = "", ttl: int = _TTL_SECONDS, cap: int = _CAP):
         self.path = path or _default_path()
+        if not path:
+            # 显式 path 注入（测试）不收编；默认路径形态才做旧共享队列一次性收编。
+            _adopt_legacy_shared_queue(self.path)
         self.ttl = ttl
         self.cap = cap
         self._lock = threading.Lock()
@@ -64,12 +97,6 @@ class WorkerReportQueue:
             log.warning(f"worker_report_queue: load failed: {e}")
 
     def _flush(self) -> bool:
-        """把内存队列整体重写到 jsonl（tmp + os.replace 原子替换）。
-
-        返回 True 表示已落盘；False 表示落盘失败（条目仍在内存，但进程被
-        SIGKILL 时必丢）。Issue #4203 复审：调用方必须能看见这个失败，
-        否则「已落盘」与「只在内存」在上层无法区分。
-        """
         try:
             tmp = self.path + ".tmp"
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -98,19 +125,11 @@ class WorkerReportQueue:
                     self._pending.pop(k, None)
 
     def add(self, entry: dict) -> bool:
-        """入队单条并落盘，返回是否已持久化（True = 磁盘可恢复）。"""
         with self._lock:
             self._add_locked(entry)
             return self._flush()
 
     def add_many(self, entries: list) -> int:
-        """批量入队（一次 flush，不在逐条重写整份 jsonl），返回已持久化条数。
-
-        Issue #4203 复审：messages 批次最多 50 条，逐条 add 等于 50 次全量写，
-        网络故障时每个窗口都在事件循环里做同步 IO。批量入队后 1 次写即可；
-        写失败则回滚本批新增条目并返回 0——调用方据此保留内存 batch
-        （返回条数 < len(entries) 视为未完全落盘）。
-        """
         entries = [dict(e) for e in entries]
         if not entries:
             return 0
@@ -120,7 +139,6 @@ class WorkerReportQueue:
                 self._add_locked(e)
             if self._flush():
                 return len(entries)
-            # 落盘失败：回滚到写入前的状态，避免内存里出现「未持久化」的幽灵条目
             self._pending = before
             return 0
 
@@ -144,7 +162,6 @@ class WorkerReportQueue:
             return [dict(v) for v in self._pending.values()]
 
     def mark_inflight(self, task_id: str) -> None:
-        """主上报发出前置位；在途期间重放循环不得重发同一任务。"""
         with self._lock:
             self._inflight.add(task_id)
 
@@ -162,8 +179,6 @@ class WorkerReportQueue:
 
 
 async def replay_pending_reports(client, queue: WorkerReportQueue):
-    """重放补报队列：task 条目调 master complete/fail（带 run_token）；messages 条目
-    （Issue #975 批次级失败降级入队）重发消息，ack 后出队。"""
     pruned = queue.prune_expired()
     if pruned:
         log.info(f"worker_report_queue: pruned {pruned} expired report(s)")
@@ -176,7 +191,6 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
             # 主上报还没拿到 ack：此时重放会让同一任务两份收尾并发跑交接判定。
             continue
         run_token = entry.get("run_token") or ""
-        # Issue #1011：重放同样走 v2-first（entry 带 engine_uid 时按 uid 校验归属）
         _euid = str(entry.get("engine_uid") or "").strip().lower()
         # [发现5 2026-11-27] 私有 sink 区分 None 语义：404/410=任务终态（丢弃条目），
         # 0=网络重试耗尽（保留下轮重放）。此前 None 一律保留——任务行被级联删后
@@ -188,13 +202,18 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
                 # 否则「首次上报网络失败 → 入队重放」的失败在服务端只剩文本归因。
                 resp = await client.fail(task_id, entry.get("result_text") or "", entry.get("exit_code") or -1,
                                          run_token=run_token, engine_uid=_euid, error_sink=_sink,
-                                         error_code=str(entry.get("error_code") or ""))
+                                         error_code=str(entry.get("error_code") or ""),
+                                         # Issue #6445：重放同样透传 error 帧，否则首报
+                                         # 网络失败后的空响应在服务端只剩文本、判据失效。
+                                         task_errors=entry.get("task_errors") or [])
             else:
                 resp = await client.complete(task_id, entry.get("result_text") or "", entry.get("exit_code") or 0,
                                              session_id=entry.get("session_id") or "",
                                              work_dir=entry.get("work_dir") or "",
                                              engine=entry.get("engine") or "",
                                              run_token=run_token, engine_uid=_euid, error_sink=_sink,
+                                             # Issue #5281：重放同样透传一手错误帧
+                                             task_errors=entry.get("task_errors") or [],
                                              write_denied=bool(entry.get("write_denied")))
             if resp is not None:
                 queue.remove(task_id)
@@ -210,7 +229,6 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
 
 
 async def _replay_messages(client, queue: WorkerReportQueue, entry: dict):
-    """重放单条 messages 补报条目（Issue #975 降级入队的消息）。"""
     from src.domains.runtime.engine.client import ReportBatchError
     from src.domains.runtime.engine.message_report import degrade_failed_batch, real_task_id
     task_id = entry.get("task_id") or ""

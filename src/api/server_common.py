@@ -809,7 +809,11 @@ def attach_frontend(app: FastAPI) -> None:
     _api_dir = os.path.dirname(os.path.abspath(__file__))
     # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），先于 /static 注册；
     # 其它资源（html/img/locales/vendor）仍来自 shell/。
-    from src.api.frontend_assets import resolve_frontend_static_dirs
+    from src.api.frontend_assets import (
+        resolve_frontend_static_dirs,
+        vue_dist_dir,
+        warn_missing_vue_dist,
+    )
     STATIC_DIR, STATIC_JS_DIR = resolve_frontend_static_dirs(_api_dir)
     if os.path.isdir(STATIC_DIR):
         if STATIC_JS_DIR and not any(getattr(r, "name", None) == "static_js" for r in app.routes):
@@ -817,8 +821,10 @@ def attach_frontend(app: FastAPI) -> None:
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     # Vue 构建产物（phase 1 Gate 0 方案 A 的临时挂载）：迁移前保持与 /static-vue 等价入口
-    _VUE_DIST_DIR = os.path.join(_api_dir, "frontend", "static-dist")
-    if os.path.isdir(_VUE_DIST_DIR):
+    _VUE_DIST_DIR = vue_dist_dir(_api_dir)
+    if not os.path.isdir(_VUE_DIST_DIR):
+        warn_missing_vue_dist(app, _VUE_DIST_DIR, log)
+    else:
         class _VueSPAStaticFiles(StaticFiles):
             async def get_response(self, path, scope):
                 # SPA 兜底只兜「路径不存在」：其余异常（权限/IO/磁盘错）必须冒泡，

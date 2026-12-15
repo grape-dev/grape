@@ -1,21 +1,3 @@
-"""沙箱平台限流/资源耗尽失败分类（Issue #4888）。
-
-背景：88-sandbox 两台引擎因连续 4 次 `ProcessKilled/throttled` 被计为引擎自身失败，
-健康分跌破 30 后被 `filter_healthy` 剔除，沙箱流水线停摆。本模块把「沙箱平台资源/
-限流」与「引擎自身失败」在失败链上分开：
-
-1. **结构化判定**：只读 `failure_info.error_type/message` 与服务端构造的失败上报文本
-   （其中含 CubeMaster 130597 / no more resource）；禁止读 `result_text`，避免业务
-   输出 "throttled" 被误赦免。
-2. **回队优先于判死**：命中 → 原子把任务回 `queued`（释放槽位、事件回 pending），
-   `service.fail_task` 据此跳过 failed 写入；queued 收到迟到 failed 由幂等守卫拦截。
-3. **可观测**：`agent_tasks.errors` 维护单条累计条目 `SANDBOX_RESOURCE_STATS`
-   （throttled/resource/requeue 计数 + provider），供看板与告警聚合。
-4. **历史订正**：`correct_failed_tasks()` 按 events.failure_info 结构化证据把已污染
-   的 failed 行标记 `failure_category='sandbox_resource'`（保留原 status/errors 审计），
-   健康分聚合据此排除；订正后对命中引擎 `force_refresh` 重算 `runtime_health_scores`
-   落盘（只清内存缓存不清表），恢复 17953/17954 可**当轮**被 `filter_healthy` 选中。
-"""
 from __future__ import annotations
 
 import json
@@ -31,14 +13,22 @@ from src.kernel.config import log
 STATS_CODE = "SANDBOX_RESOURCE_STATS"
 #: 历史订正审计条目（只追加，不覆盖原失败记录）
 CORRECTED_CODE = "SANDBOX_RESOURCE_CORRECTED"
-#: 健康分聚合排除的失败类别值
 FAILURE_CATEGORY = "sandbox_resource"
 
 REASON_THROTTLED = "throttled"
 REASON_NO_MORE_RESOURCE = "no_more_resource"
 REASON_PLATFORM_RESOURCE = "platform_resource"
+# Issue #6587：沙箱驱逐 / 宿主 OOM / 外部 SIGKILL 属基础设施故障，有限次回队，
+# 不直接计入单据 failed。
+REASON_SANDBOX_EVICT = "sandbox_evict"
 
-#: structured ProcessKilled 类别（exit<0 时 failure_info_for_exit 产出）
+
+def _evict_retry_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("SANDBOX_EVICT_RETRY_LIMIT", "2")))
+    except (TypeError, ValueError):
+        return 2
+
 _KILLED_ERROR_TYPES = ("ProcessKilled", "SandboxEvicted")
 
 _RESOURCE_MARKERS = (
@@ -69,11 +59,6 @@ PROBE_EVIDENCE_REFRESH_SECONDS = 300
 
 
 def probe_evidence_refresh_seconds() -> int:
-    """证据过期时的 probe 刷新间隔（秒）：env `PROBE_EVIDENCE_REFRESH_INTERVAL` 可调低。
-
-    硬上限 300s（`PROBE_EVIDENCE_REFRESH_SECONDS`）：恢复探测不得被更长的退避推迟，
-    否则引擎会一直在「证据过期」的排除态里等下一轮，超出 Issue #4888 的 10 分钟 SLA。
-    """
     try:
         _raw = int(os.environ.get("PROBE_EVIDENCE_REFRESH_INTERVAL",
                                   str(PROBE_EVIDENCE_REFRESH_SECONDS)))
@@ -96,19 +81,22 @@ def _marker(text: Any) -> str:
 
 def classify_failure(failure_info: Optional[dict] = None, *,
                      error: Any = "", exit_code: Any = None) -> Dict[str, Any]:
-    """结构化判定是否沙箱平台资源/限流失败。
-
-    返回 `{infra, reason, matched, error_type}`。`infra=True` 仅当：
-    - failure_info.message 或失败上报文本命中资源标记；且
-    - 该标记是平台资源码 130597 / no_more_resource，或失败类型为 ProcessKilled /
-      SandboxEvicted / exit_code<0（被平台杀），或标记为 throttled 且伴随被终止语义。
-    普通业务失败（exit=1、error_type=ProcessExitError）即使文本含 `throttled` 不命中。
-    """
     info = failure_info if isinstance(failure_info, dict) else {}
     _et = str(info.get("error_type") or "")
     _msg = str(info.get("message") or "")
     _reason = _marker(_msg) or _marker(error)
     if not _reason:
+        # Issue #6587：资源码不在场时识别沙箱驱逐/宿主 OOM/外部 SIGKILL。判定复用
+        # watchdog_redispatch_guard 单源，避免与巡检侧各写一套归因口径。
+        try:
+            from src.api.watchdog_redispatch_guard import classify_infra_failure
+            _ev = classify_infra_failure(info, exit_code=exit_code, result=str(error or ""))
+        except Exception:  # noqa: BLE001 - 归因失败回落既有「非 infra」口径
+            _ev = {"infra": False}
+        if _ev.get("infra"):
+            return {"infra": True, "reason": REASON_SANDBOX_EVICT,
+                    "matched": _ev.get("cause") or REASON_SANDBOX_EVICT, "error_type": _et,
+                    "evict_evidence": _ev.get("evidence") or ""}
         return {"infra": False, "reason": "", "matched": "", "error_type": _et}
     try:
         _code = int(exit_code) if exit_code is not None else None
@@ -134,21 +122,11 @@ def parse_errors(raw: Any) -> List[Any]:
 def _append_stats(task_id: str, *, reason: str, provider: str, error: str = "",
                   requeued: bool = False, active: Any = None, maximum: Any = None,
                   cursor=None) -> Dict[str, int]:
-    """累计写一条 `SANDBOX_RESOURCE_STATS`（不增 errors 槽位）。
-
-    连接来源（Issue #4888 审查 F3 / PG1，2026-12-02）：agent_tasks 归 runtime 域。
-    **禁止同域嵌套事务**（QA 第 6 轮 C1）：调用方已持有 runtime 域事务游标时必须
-    透传 ``cursor`` 复用同一事务——嵌套再开 ``transaction_for("runtime")`` 在域路由
-    下是第二条连接，对已被外层持锁的同一行 UPDATE 会锁等待失败；主库分支下内层
-    commit 会提前提交外层未完成的写。仅独立调用（无外层事务）时才自建事务。
-
-    指标写入失败（本函数 ``except`` 吞掉）只丢指标条目，不影响外层事务已执行的
-    回队写入——回队主路径优先，指标是 best-effort（原有语义保持）。
-    """
     from src.kernel.db_registry import transaction_for
 
     now = _now_iso()
-    out = {"throttled_count": 0, "resource_count": 0, "requeue_count": 0}
+    out = {"throttled_count": 0, "resource_count": 0, "requeue_count": 0,
+           "evict_count": 0}
     try:
         import contextlib
         with (contextlib.nullcontext(cursor) if cursor is not None
@@ -176,9 +154,12 @@ def _append_stats(task_id: str, *, reason: str, provider: str, error: str = "",
                     "throttled_count": int(prior.get("throttled_count") or 0),
                     "resource_count": int(prior.get("resource_count") or 0),
                     "requeue_count": int(prior.get("requeue_count") or 0),
+                    "evict_count": int(prior.get("evict_count") or 0),
                 }
                 if reason == REASON_THROTTLED:
                     out["throttled_count"] += 1
+                elif reason == REASON_SANDBOX_EVICT:
+                    out["evict_count"] += 1
                 else:
                     out["resource_count"] += 1
                 if requeued:
@@ -190,6 +171,7 @@ def _append_stats(task_id: str, *, reason: str, provider: str, error: str = "",
                     "throttled_count": out["throttled_count"],
                     "resource_count": out["resource_count"],
                     "requeue_count": out["requeue_count"],
+                    "evict_count": out["evict_count"],
                     "first_seen_at": prior.get("first_seen_at") or now,
                     "last_seen_at": now,
                     "last_error": str(error or "")[:300],
@@ -226,14 +208,6 @@ def _provider_of(task: Optional[dict]) -> str:
 
 def _requeue_for_infra(task_id: str, *, reason: str, provider: str, error: str = "",
                        active: Any = None, maximum: Any = None) -> bool:
-    """把仍在跑/已派发的任务原子回队，并写累计指标 + 事件回 pending。
-
-    同一事务：确认代次状态、回队、释放槽位、事件回 pending、写指标一次完成，
-    避免并发终态覆盖。queued 已回队视为幂等成功（不重复写事件）。
-
-    连接来源（Issue #4888 审查 F3 / PG1）：agent_tasks/events 归 runtime 域，
-    走 ``transaction_for("runtime")``（域连接独立事务/主库分支自带进程锁+提交）。
-    """
     from src.kernel.db_registry import transaction_for
 
     ok = False
@@ -278,7 +252,6 @@ def _requeue_for_infra(task_id: str, *, reason: str, provider: str, error: str =
                         log.warning(f"sandbox_resource: sync event pending failed for {task_id}: {e}")
             _append_stats(task_id, reason=reason, provider=provider, error=error,
                           requeued=ok, active=active, maximum=maximum, cursor=c)
-            # transaction_for 出块即提交（域连接事务/主库锁内 commit），无显式 db.commit()
     except Exception as e:  # noqa: BLE001
         log.warning(f"sandbox_resource: requeue failed for {task_id}: {e}", exc_info=True)
         return False
@@ -294,12 +267,22 @@ def _requeue_for_infra(task_id: str, *, reason: str, provider: str, error: str =
     return ok
 
 
+def _evict_attempts(task_id: str) -> int:
+    """读取本任务已发生的基础设施驱逐回队次数（用于有限重派预算）。"""
+    try:
+        from src.kernel.db_registry import cursor_for
+        with cursor_for("runtime") as c:
+            row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        for entry in parse_errors(row[0] if row else None):
+            if isinstance(entry, dict) and entry.get("error_code") == STATS_CODE:
+                return int(entry.get("evict_count") or 0)
+    except Exception as e:  # noqa: BLE001 - 读取失败按 0 次处理
+        log.debug(f"sandbox_resource: read evict attempts failed for {task_id}: {e}")
+    return 0
+
+
 def handle_task_failure(task_id: str, task: Optional[dict], *, failure_info: Optional[dict] = None,
                         error: Any = "", exit_code: Any = None) -> Optional[str]:
-    """`service.fail_task` 判死钩子。
-
-    返回：`"requeued"` 已回队 / `"already_requeued"` 已是 queued 幂等 / `None` 非本类。
-    """
     cls = classify_failure(failure_info, error=error, exit_code=exit_code)
     if not cls.get("infra"):
         return None
@@ -313,6 +296,15 @@ def handle_task_failure(task_id: str, task: Optional[dict], *, failure_info: Opt
         log.info(f"sandbox_resource: task {task_id} already queued, skip late failed "
                  f"(reason={cls['reason']})")
         return "already_requeued"
+    if cls["reason"] == REASON_SANDBOX_EVICT:
+        # Issue #6587：驱逐/OOM 只在有限预算内回队，耗尽后回落判死（并由失败回执告警）。
+        _limit = _evict_retry_limit()
+        if _evict_attempts(task_id) >= _limit:
+            _append_stats(task_id, reason=cls["reason"], provider=provider, error=error,
+                          requeued=False)
+            log.warning(f"sandbox_resource: task {task_id} evict retry exhausted "
+                        f"(attempts>={_limit}), continue fail path")
+            return "exhausted"
     ok = _requeue_for_infra(task_id, reason=cls["reason"], provider=provider, error=error)
     if ok:
         log.info(f"sandbox_resource: task {task_id} requeued (reason={cls['reason']}, "
@@ -322,17 +314,6 @@ def handle_task_failure(task_id: str, task: Optional[dict], *, failure_info: Opt
 
 
 def correct_failed_tasks(runtime_ids: Optional[List[int]] = None, dry_run: bool = False) -> Dict[str, Any]:
-    """一次性订正历史污染：结构化命中沙箱资源失败 → failure_category 标记。
-
-    不改变 status/exit_code/result_text（保留审计与原终态），只写健康分聚合维度。
-    订正后对**实际被订正的引擎**强制重算健康分落盘（见 `_recompute_health_for`）。
-    返回 `{scanned, corrected, ids, dry_run, runtimes}`；dry_run=True 只扫描不写。
-
-    锁作用域（Issue #3927 / QA 第 6 轮 C2，2026-12-02）：批量扫描**不得在进程级
-    db_lock 临界区内做 N+1 读**。读阶段拆成「fetchall 短临界区 + 锁外分类 + events
-    分块批量取（每块一个短临界区）」——cursor_for 主库分支的 db_lock 只在单个
-    查询执行期间持有；分类/审计串构造全部在锁外完成。
-    """
     from src.kernel.db_registry import cursor_for
 
     rids = [int(r) for r in (runtime_ids or []) if r]
@@ -354,11 +335,7 @@ def correct_failed_tasks(runtime_ids: Optional[List[int]] = None, dry_run: bool 
             f"SELECT id, event_seq, errors, runtime_id FROM agent_tasks WHERE {where}", tuple(params)
         ).fetchall() or [])
     scanned = len(rows)
-    # 读阶段二（锁外准备 + 分块短临界区）：events 批量取，消除 N+1（原实现逐行
-    # _read_event_failure_info 在锁内往返 N 次；每块 IN 查询一个短临界区）。
     infos: Dict[Any, dict] = {}
-    # CS3-08（QA 双轨第 7 轮）：历史脏 event_seq（SQLite INTEGER 列可存文本）不得
-    # 中断全量订正——容错转换，坏行 log.debug 记录后跳过（原逐行 helper 同语义）。
     _seqs: List[int] = []
     _skipped_seq = 0
     for _t, s, _e, _r in rows:
@@ -394,7 +371,7 @@ def correct_failed_tasks(runtime_ids: Optional[List[int]] = None, dry_run: bool 
                     log.debug(f"sandbox_resource: parse failure_info failed "
                               f"seq={_seq}: {_pe}")
 
-    pending: List[tuple] = []  # (task_id, errors_json)
+    pending: List[tuple] = []
     for tid, event_seq, errors_raw, row_rid in rows:
         info = infos.get(event_seq) or {}
         cls = classify_failure(info, error="", exit_code=info.get("exit_code"))
@@ -438,13 +415,6 @@ def correct_failed_tasks(runtime_ids: Optional[List[int]] = None, dry_run: bool 
 
 
 def _recompute_health_for(runtime_ids: List[int]) -> None:
-    """订正后强制重算并落盘 `runtime_health_scores`（Issue #4888 / PR #2481 复审 Optional）。
-
-    `health_scorer.get_health_score` 的读路径就是 `runtime_health_scores` 持久化行
-    （`force_refresh=False` 分支），`invalidate_cache` 只清内存缓存、**不清表**：只清缓存
-    的话 `filter_healthy` 仍会读到订正前的旧低分，最长要等下一轮 60s 刷新才生效。
-    这里逐个 `force_refresh=True` 现算落盘，订正即对派发链路可见。
-    """
     if not runtime_ids:
         return
     try:

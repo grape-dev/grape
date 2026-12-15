@@ -388,7 +388,10 @@ class TestRegression:
             "name": "plain-scene",
             "description": "regression",
             "scope": "repo",
+            # Issue #5999 契约：启用节点需 skill 或 soul 至少其一；本组用例只验证
+            # advanced_options 行为，用 Soul 满足契约（不影响原断言）。
             "nodes": [{"id": "coding", "tag": "coding", "skill": "",
+                       "soul": "issue-5999 fixture soul",
                        "enabled": True, "engine_runtime_ids": []}],
         })
         assert r.status_code == 200, r.text
@@ -405,7 +408,10 @@ class TestRegression:
             "name": "xss-scene",
             "description": "xss",
             "scope": "repo",
+            # Issue #5999 契约：启用节点需 skill 或 soul 至少其一；本组用例只验证
+            # advanced_options 行为，用 Soul 满足契约（不影响原断言）。
             "nodes": [{"id": "coding", "tag": "coding", "skill": "",
+                       "soul": "issue-5999 fixture soul",
                        "enabled": True, "engine_runtime_ids": []}],
             "advanced_options": {
                 "work_branch": "evil",

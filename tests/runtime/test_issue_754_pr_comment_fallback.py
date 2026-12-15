@@ -36,20 +36,32 @@ def _client(monkeypatch):
     app.dependency_overrides.clear()
 
 
-def test_pull_comment_405_falls_back_to_issue_channel(monkeypatch, _client):
-    """GitCode PR 评论 405（已 merged）→ 改走 /issues/{n}/comments 等价通道。"""
-    recorded = []
+def _fake_405_req(recorded, detail):
+    import re as _re
 
     def _fake_req(method, url, token="", body=None):
         recorded.append({"method": method, "url": url, "body": body})
-        if method == "POST" and url.endswith("/pulls/9/comments"):
+        if method == "GET" and _re.search(r"/pulls/\d+$", url):
+            return detail
+        if method == "POST" and _re.search(r"/pulls/\d+/comments$", url):
             raise UpstreamAPIError(method, url, 405,
                                    '{"message":"not allowed to be reviewed after being merged"}')
-        if method == "POST" and url.endswith("/issues/9/comments"):
+        if method == "POST" and "/issues/" in url and url.endswith("/comments"):
             return {"id": 424242, "body": body["body"]}
+        # Issue #6584：回退通道同样要按 id 单条回读
+        if method == "GET" and "/comments/424242" in url:
+            return {"id": 424242, "body": "post-merge trace"}
         return {"ok": True}
+    return _fake_req
 
-    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
+
+def test_pull_comment_405_falls_back_to_linked_issue(monkeypatch, _client):
+    """405 回退只按结构化关联 Issue 编号落评论（#6615：PR 与 Issue 号段独立）。"""
+    recorded = []
+    detail = {"number": 9, "issues": [{"number": 88}],
+              "head": {"ref": "feat/x"}, "body": "trace"}
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
+                        _fake_405_req(recorded, detail))
     ledger = []
     monkeypatch.setattr("src.kernel.outbound_ledger.record_outbound",
                         lambda *a, **k: ledger.append((a, k)) or True)
@@ -60,10 +72,96 @@ def test_pull_comment_405_falls_back_to_issue_channel(monkeypatch, _client):
 
     posts = [c for c in recorded if c["method"] == "POST"]
     assert any(c["url"].endswith("/pulls/9/comments") for c in posts)
-    fallback = [c for c in posts if c["url"].endswith("/issues/9/comments")]
+    assert not any(c["url"].endswith("/issues/9/comments") for c in posts)
+    fallback = [c for c in posts if c["url"].endswith("/issues/88/comments")]
     assert fallback and fallback[0]["body"]["body"].endswith("\n<!-- grape-auto-comment -->")
-    # 留痕台账（issue_comment + content_hash，双向可追溯）
+    # 留痕台账（issue_comment + content_hash，双向可追溯）；落点是关联 Issue 88，
+    # 不是被回退的 PR 号 9（Issue #6615：与 event_pipeline 405 回退同口径）。
     assert ledger and ledger[0][1].get("content_hash")
+    assert ledger[0][1].get("issue_number") == "88"
+
+
+def test_pull_comment_405_body_refs_never_fallback(monkeypatch, _client):
+    """正文 #N（含同号 PR/Issue）不参与关联解析 → 422 且零写入。"""
+    recorded = []
+    detail = {"number": 9, "issues": None, "head": {"ref": "feat/x"},
+              "body": "原 PR #91 被巡检关闭，参考 #175/#143"}
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
+                        _fake_405_req(recorded, detail))
+
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace"})
+    assert r.status_code == 422
+    assert r.json()["detail"]["error_code"] == "pr_comment_no_linked_issue"
+    assert not [c for c in recorded if c["method"] == "POST" and "/issues/" in c["url"]]
+
+
+def test_pull_comment_405_branch_resolves_unique_issue(monkeypatch, _client):
+    """无显式关联时，源分支 feat/issue-N 是结构化关联，回退到该 Issue。"""
+    recorded = []
+    detail = {"number": 292, "issues": None, "head": {"ref": "feat/issue-175-r2"},
+              "body": "原 PR #91 被关闭；参考 #143/#237"}
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
+                        _fake_405_req(recorded, detail))
+
+    r = _client.post(f"{base}/pulls/292/comments", json={"body": "trace"})
+    assert r.status_code == 200
+    assert [c["url"] for c in recorded
+            if c["method"] == "POST" and "/issues/" in c["url"]] == [
+                f"https://gitcode.com/api/v5/repos/{OWNER}/{REPO}/issues/175/comments"]
+
+
+def test_pull_comment_405_title_resolves_unique_issue(monkeypatch, _client):
+    """仅标题 #N 关联的 PR 也回退到该 Issue（与待合入扫描同口径）。"""
+    recorded = []
+    detail = {"number": 9, "issues": None, "title": "fix: #88 需求", "body": "trace"}
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
+                        _fake_405_req(recorded, detail))
+
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace"})
+    assert r.status_code == 200
+    assert [c["url"] for c in recorded
+            if c["method"] == "POST" and "/issues/" in c["url"]] == [
+                f"https://gitcode.com/api/v5/repos/{OWNER}/{REPO}/issues/88/comments"]
+
+
+def test_pull_comment_405_title_self_number_not_linked(monkeypatch, _client):
+    """标题写本 PR 号 #9 不是关联信号 → fail-closed，不写同号 Issue。"""
+    recorded = []
+    detail = {"number": 9, "issues": None, "title": "fix: #9 自引用", "body": "trace"}
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
+                        _fake_405_req(recorded, detail))
+
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace"})
+    assert r.status_code == 422
+    assert r.json()["detail"]["error_code"] == "pr_comment_no_linked_issue"
+    assert not [c for c in recorded if c["method"] == "POST" and "/issues/" in c["url"]]
+
+
+def test_pull_comment_405_conflicting_signals_fail_closed(monkeypatch, _client):
+    """issues 与源分支指向不同 Issue → 并集歧义，fail-closed 不猜目标。"""
+    recorded = []
+    detail = {"number": 9, "issues": [{"number": 88}],
+              "head": {"ref": "feat/issue-175"}, "body": "trace"}
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
+                        _fake_405_req(recorded, detail))
+
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace"})
+    assert r.status_code == 422
+    assert r.json()["detail"]["error_code"] == "pr_comment_no_linked_issue"
+    assert not [c for c in recorded if c["method"] == "POST" and "/issues/" in c["url"]]
+
+
+def test_pull_comment_405_multiple_links_fail_closed(monkeypatch, _client):
+    """多个结构化关联单 → 歧义，fail-closed 422，不猜目标。"""
+    recorded = []
+    detail = {"number": 9, "issues": [{"number": 88}, {"number": 175}], "body": "x"}
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
+                        _fake_405_req(recorded, detail))
+
+    r = _client.post(f"{base}/pulls/9/comments", json={"body": "trace"})
+    assert r.status_code == 422
+    assert r.json()["detail"]["error_code"] == "pr_comment_no_linked_issue"
+    assert not [c for c in recorded if c["method"] == "POST" and "/issues/" in c["url"]]
 
 
 def test_pull_comment_other_errors_not_fallback(monkeypatch, _client):
@@ -84,24 +182,57 @@ def _http_error_405(url):
                                   {}, io.BytesIO(b"{}"))
 
 
+def _fake_pr_client(monkeypatch, detail, calls):
+    class _Client:
+        owner, repo = "o", "hello"
+
+        def get_pr(self, number):
+            calls.append(("GET", f"/pulls/{number}"))
+            return detail
+
+        def _platform_card(self):
+            return type("C", (), {"api_auth": "query_token", "dialect": ""})()
+
+        def _request(self, method, path, data=None):
+            calls.append((method, path))
+            if method == "POST" and "/pulls/" in path:
+                raise _http_error_405(
+                    f"https://gitcode.com/api/v5/repos/o/hello{path}")
+            return {"id": 777}
+
+    monkeypatch.setattr("src.domains.runtime.vcs.api_client.create_client",
+                        lambda *a, **k: _Client())
+
+
 def test_post_result_to_pr_405_fallback(monkeypatch):
-    """内部 QA 回帖路径：GitCode pulls 评论 405 → issues 评论通道兜底。"""
+    """内部 QA 回帖路径：405 → 只回写结构化关联 Issue，不按 PR 号误写同号 Issue。"""
     from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
 
     calls = []
-
-    def _fake_urlopen(req, timeout=15):
-        calls.append(req.full_url)
-        if req.full_url.endswith("/pulls/33/comments"):
-            raise _http_error_405(req.full_url)
-        return io.BytesIO(_json.dumps({"id": 777}).encode("utf-8"))
-
-    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    _fake_pr_client(monkeypatch, {"number": 33, "issues": [{"number": 88}]}, calls)
     monkeypatch.setattr("src.api.event_pipeline._ledger_record_comment",
                         lambda *a, **k: True)
 
     _post_result_to_pr("o/hello", "33", '{"conclusion": "trace after merge"}',
                        BOT, "qa", repo_key="gitcode:o/hello", agent_result=False)
 
-    assert calls[0].endswith("/pulls/33/comments")
-    assert calls[1].endswith("/issues/33/comments")
+    assert ("GET", "/pulls/33") in calls
+    assert any(m == "POST" and p.endswith("/issues/88/comments") for m, p in calls)
+    assert not any(m == "POST" and p.endswith("/issues/33/comments") for m, p in calls)
+
+
+def test_post_result_to_pr_405_body_refs_fail_closed(monkeypatch):
+    """内部回帖 405 且无结构化关联 → 不再按 PR 号回退写入同号 Issue。"""
+    from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
+
+    calls = []
+    _fake_pr_client(monkeypatch,
+                    {"number": 33, "issues": None, "head": {"ref": "feat/x"},
+                     "body": "原 PR #91 被关闭"}, calls)
+    monkeypatch.setattr("src.api.event_pipeline._ledger_record_comment",
+                        lambda *a, **k: True)
+
+    _post_result_to_pr("o/hello", "33", '{"conclusion": "trace"}',
+                       BOT, "qa", repo_key="gitcode:o/hello", agent_result=False)
+
+    assert not [p for m, p in calls if m == "POST" and "/issues/" in p]

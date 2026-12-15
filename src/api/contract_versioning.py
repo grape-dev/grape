@@ -40,7 +40,16 @@ from typing import NamedTuple
 # 信封 `{files, _pagination}`（此前 GitCode/GitHub 返回顶层数组，GitLab 的 changes 由服务端解包）。
 # 属**响应结构**语义变更 → 必须递进版本，否则 CLI 按旧版本号缓存后仍按下标解析、静默取空。
 # 调用方迁移：`jq '.[]'` → `.files[]`；总数读 `_pagination.changed_files`（未知时为 null）。
-CONTRACT_VERSION = "2.3.1b1"
+# 2.3.1rc1（Issue #6514 A14）：issues list/mine/detail 响应字段 `number` 类型由 int 拓宽为
+# int|string——合成卡（assignee/pr_subscription）透出 `synthetic:<kind>:<card_id>` 而非 null。
+# 属**既有对外响应字段类型/语义变更** → 必须递进版本 + x-changelog breaking 登记。
+# 调用方迁移：严格按 int 类型断言的消费者需容忍 string（`synthetic:` 前缀与真实编号不相交）；
+# 既有真实卡消费路径行为不变（number 仍为 int）。
+# Issues #6591/#6615/#6584 的响应语义变更（awaiting-input 终态 409 / PR 评论 405 回退唯一
+# 关联 Issue / 评论创建按 id 回读）同属未发布的 2.3.1rc1 测试线：版本策略的合法递进只到每个
+# 目标号的 a1/b1/rc1，rc 线内不再产生新版本号（见 legal_successors），故随 2.3.1 发布
+# 公告统一携带，CONTRACT_VERSION 保持 rc1。
+CONTRACT_VERSION = "2.3.1rc1"
 
 #: 现网（已发布）契约版本，来自 help/api/openapi-baseline.json 的发布快照。
 # 2026-11-27 promote：2.3.0 发布冻结快照落盘（contracts/released/2.3.0.json，release_index=2），
@@ -226,8 +235,10 @@ def _is_deprecated(ops) -> bool:
 def build_changelog(current_paths, baseline_paths=None, version=None, meta=None) -> dict:
     """生成契约变更摘要（契约根 `x-changelog` 的内容）。
 
-    `baseline_paths` 为 None 表示现网快照不可得：此时 `added`/`removed` 留空
-    并置 `baseline_available=False`——把「不知道」明确说成「不知道」，
+    `baseline_paths` 是「本发布期新增/删除」的比对基准，调用方传最近一次已发布
+    冻结快照（`contracts/released/`）：checked-in 基线随每次重定基被当前端点覆盖，
+    拿它自比会让新增记录归零。基准为 None（发布快照不可得）时 `added`/`removed`
+    留空并置 `baseline_available=False`——把「不知道」明确说成「不知道」，
     而不是把全量端点当成新增（后者会让 CLI 每次 refresh 都报一堆假变更）。
     """
     changelog = {

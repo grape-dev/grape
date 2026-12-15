@@ -27,6 +27,10 @@ import os
 from datetime import datetime, timezone
 
 from src.kernel.config import log
+from src.api.pipeline_constants import (
+    HANDOFF_RESULT_PENDING_REVIEW,
+    NO_CODE_CHANGE_RE,
+)
 
 # A13 观测接入（架构守护 S0a 整改 2026-11-30）：指纹幂等台账结果计数。
 # 注册失败降级 None 不阻断派发路径；重导入经 registry 锚点复用同一实例
@@ -83,11 +87,14 @@ __all__ = [
     "record_comment_dispatch_skip",
     "A2A_ISSUE_CLOSED_REASON",
     "A2A_ISSUE_CLOSED_PREMATURELY_REASON",
+    "A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON",
+    "record_pending_review_fallback",
     "A2A_TASK_CANCELLED_REASON",
     "A2A_TASK_FAILED_REASON",
     "A2A_ISSUE_CLOSED_ERROR_CODE",
     "A2A_TASK_CANCELLED_ERROR_CODE",
     "A2A_TASK_FAILED_ERROR_CODE",
+    "A2A_ISSUE_TERMINAL_IGNORABLE_ERROR_CODE",
     "canonical_payload",
     "trigger_comment_id",
     "compute_dispatch_fingerprint",
@@ -104,6 +111,11 @@ __all__ = [
     "check_issue_closed",
     "check_issue_lifecycle",
     "check_issue_state_consistency",
+    # Issue #6227: dispatch-time same-source idempotency (event seq first).
+    "A2A_SOURCE_DUPLICATE_REASON",
+    "compute_source_dispatch_key",
+    "claim_source_dispatch",
+    "record_same_source_skip",
     "A2A_ISSUE_STATUS_DRIFT_REASON",
     "ISSUE_TASK_BLOCK_CODES",
     # Issue #5260: closed Issue follow-up handoff gate.
@@ -113,10 +125,20 @@ __all__ = [
     "has_followup_semantics",
     "should_allow_closed_dispatch",
     "closed_issue_alternatives",
+    # Issue #6521: closed Issue + reviewable associated PR review handoff.
+    "A2A_REVIEW_AGENTS",
+    "check_associated_pr_reviewable",
+    # Issue #6540: QA same-head re-review exemption for comment/registration-only fixes.
+    "A2A_COMMENT_ONLY_RECTIFICATION_MARKERS",
+    "A2A_RECTIFICATION_ONLY_QUALIFIERS",
+    "A2A_RECTIFICATION_SEMANTICS",
+    "A2A_NO_CODE_CHANGE_RE",
+    "detect_comment_only_rectification",
 ]
 
 from src.kernel.repo_key import (  # noqa: E402
     A2A_ISSUE_CLOSED as A2A_ISSUE_CLOSED_ERROR_CODE,
+    A2A_ISSUE_TERMINAL_IGNORABLE as A2A_ISSUE_TERMINAL_IGNORABLE_ERROR_CODE,
     A2A_TASK_CANCELLED as A2A_TASK_CANCELLED_ERROR_CODE,
     A2A_TASK_FAILED as A2A_TASK_FAILED_ERROR_CODE,
 )
@@ -136,6 +158,9 @@ A2A_ISSUE_CLOSED_REASON = "issue_closed"
 # Issue #6102：Issue 已关闭但本任务关联 PR 尚未合入（登记了「合入后自动关闭」的待关闭
 # 行仍处 pending/closing）→ 属创建阶段被误提前关闭，与「真实收口」区分返回原因。
 A2A_ISSUE_CLOSED_PREMATURELY_REASON = "issue_closed_prematurely"
+# Issue #6386：目标 PR 已合入、关联 Issue 已关闭时的派发回落留证码。与真实拒绝
+# （issue_closed）分开落 event_skipped，供巡检/消费方区分「未建任务但未静默丢失」。
+A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON = "issue_closed_pending_review"
 # Issue #5357：把「任务被终止/失败」从「Issue 已关闭」中拆出。两者同属
 # Issue 生命周期终态，但触发方与恢复动作不同，调用方必须能分支处理。
 A2A_TASK_CANCELLED_REASON = "task_cancelled"
@@ -494,21 +519,29 @@ def _row_id(repo_key: str, fingerprint: str) -> str:
 
 
 def claim_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
-                               fingerprint: str, window_seconds: int | None = None) -> tuple:
+                               fingerprint: str, window_seconds: int | None = None,
+                               bind_event_seq: int = 0) -> tuple:
     """尝试占位 fingerprint（A13：结果单点埋点）。
 
     返回 ``("claimed", 0)`` 表示本路派发获得执行权；
     ``("duplicate", {"seq": N, "status": "...", "fingerprint": ...})`` 表示窗口内
     已有派发（同键并发只有一路成功）；``("degraded", 0)`` 表台账不可用时放行。
+
+    ``bind_event_seq`` 非 0 时把「校验 + 绑定 running」合并进同一台账事务：
+    首次 INSERT 直接用该 seq 落 ``event_seq``/``status=running``，窗口过期或失败
+    回收的 UPDATE 也一次性绑定该 seq，避免 claim 与 bind 分属两次事务期间崩溃
+    残留 ``event_seq=0`` 空占位阻塞后续合法重派（Issue #6227 复审）。
     """
     out = _claim_dispatch_fingerprint_impl(repo_key, issue_number, agent,
-                                           fingerprint, window_seconds)
+                                           fingerprint, window_seconds,
+                                           bind_event_seq=bind_event_seq)
     _metrics_fingerprint_inc("claim", str(out[0] or "unknown"))
     return out
 
 
 def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
-                                     fingerprint: str, window_seconds: int | None = None) -> tuple:
+                                     fingerprint: str, window_seconds: int | None = None,
+                                     bind_event_seq: int = 0) -> tuple:
     if not (repo_key and fingerprint):
         return "claimed", 0
     window = fingerprint_window_seconds() if window_seconds is None else int(window_seconds)
@@ -520,6 +553,13 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
     num = _issue_num(issue_number)
     _row = _row_id(repo_key, fingerprint)
     try:
+        _bind_seq = int(bind_event_seq or 0)
+    except (TypeError, ValueError):
+        _bind_seq = 0
+    # 绑定语义：bind_event_seq>0 即「校验加锁 + 置 running」同事务落定。
+    _init_event_seq = _bind_seq if _bind_seq > 0 else 0
+    _init_status = "running" if _bind_seq > 0 else "claimed"
+    try:
         db, lock = _rt_pair()
         with lock:
             c = db.cursor()
@@ -529,9 +569,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                     "INSERT INTO grape_t_a2a_dispatch_fingerprint "
                     "(id, repo_key, fingerprint, issue_id, agent_type, event_seq, status, "
                     "window_seconds, first_seen_at, last_seen_at) "
-                    "VALUES (?,?,?,?,?,0,'claimed',?,?,?)",
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (_row, repo_key, fingerprint, f"#{num}", str(agent or ""),
-                     window, now, now))
+                     _init_event_seq, _init_status, window, now, now))
                 db.commit()
                 return "claimed", 0
             except Exception:  # noqa: BLE001 - 唯一键冲突/方言差异统一走复查
@@ -542,9 +582,10 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
             # 2) 已有行：窗口过期则条件 UPDATE 抢占（原子，只有一路 rowcount=1）。
             c.execute(
                 "UPDATE grape_t_a2a_dispatch_fingerprint "
-                "SET last_seen_at=?, event_seq=0, status='claimed', window_seconds=?, "
+                "SET last_seen_at=?, event_seq=?, status=?, window_seconds=?, "
                 "first_seen_at=? WHERE repo_key=? AND fingerprint=? AND first_seen_at < ?",
-                (now, window, now, repo_key, fingerprint, cutoff_s))
+                (now, _init_event_seq, _init_status, window, now,
+                 repo_key, fingerprint, cutoff_s))
             if int(getattr(c, "rowcount", 0) or 0) > 0:
                 db.commit()
                 return "claimed", 0
@@ -597,9 +638,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                 _c = db.cursor()
                 _c.execute(
                     "UPDATE grape_t_a2a_dispatch_fingerprint "
-                    "SET event_seq=0, status='claimed', last_seen_at=?, first_seen_at=? "
+                    "SET event_seq=?, status=?, last_seen_at=?, first_seen_at=? "
                     "WHERE repo_key=? AND fingerprint=? AND event_seq=?",
-                    (now, now, repo_key, fingerprint, _seq))
+                    (_init_event_seq, _init_status, now, now, repo_key, fingerprint, _seq))
                 _ok = int(getattr(_c, "rowcount", 0) or 0) > 0
                 db.commit()
             if _ok:
@@ -692,7 +733,11 @@ def record_issue_closed_skip(repo_key: str, issue_number, agent: str,
 def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
                                code: str, *, task_status: str = "",
                                issue_state: str = "", source: str = "",
-                               source_detail: str = "") -> str:
+                               source_detail: str = "",
+                               terminal_type: str = "",
+                               gitcode_state: str = "",
+                               consistent=None, recoverable=None,
+                               ignorable=None) -> str:
     """Issue #5357：任务/Issue 生命周期拒绝派发的统一留痕。
 
     ``code`` ∈ ``ISSUE_TASK_BLOCK_CODES``；detail 固定带 task_status / issue_state，
@@ -703,7 +748,13 @@ def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
     _code = str(code or A2A_ISSUE_CLOSED_REASON)
     detail = (f"target={agent} reason={_code} task_status={task_status or ''} "
               f"issue_state={issue_state or ''} source={source or ''}"
-              + (f" state_source_detail={source_detail}" if source_detail else ""))
+              + (f" state_source_detail={source_detail}" if source_detail else "")
+              # Issue #6181：终态结构化字段入留痕，巡检可直接判定忽略/人工重开。
+              + (f" terminal_type={terminal_type}" if terminal_type else "")
+              + (f" gitcode_state={gitcode_state}" if gitcode_state else "")
+              + (f" consistent={bool(consistent)}" if consistent is not None else "")
+              + (f" recoverable={bool(recoverable)}" if recoverable is not None else "")
+              + (f" ignorable={bool(ignorable)}" if ignorable is not None else ""))
     try:
         from src.api.event_store import append_skipped_event
         append_skipped_event(
@@ -711,6 +762,160 @@ def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
     except Exception as exc:  # noqa: BLE001
         log.warning(f"a2a fingerprint: record {_code} skip failed: {exc}")
+    return detail
+
+
+def record_pending_review_fallback(repo_key: str, issue_number, agent: str,
+                                   pr_number, repository: str,
+                                   block_code: str) -> str:
+    """Issue #6386：已合入 PR 的 closed Issue 回落 pending-review 的持久化留证。
+
+    与 ``record_dispatch_block_skip`` 的拒绝留痕分开落码：响应不被消费时，
+    event_skipped 仍可按此码查到该回落（含 PR 号/目标 agent/仓库），
+    避免修复项静默丢失。
+    """
+    detail = (f"target={agent} "
+              f"reason={A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON} "
+              f"pr={pr_number or ''} repository={repository} "
+              f"block_code={block_code} fallback={HANDOFF_RESULT_PENDING_REVIEW}")
+    try:
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(
+            repo_key, "a2a_event", A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON, detail,
+            issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            f"a2a fingerprint: record pending_review fallback failed: {exc}")
+    return detail
+
+
+# ---------------------------------------------------------------------------
+# Issue #6227：派发入口同源幂等（event seq 优先，a2a 业务去重键兜底）
+# ---------------------------------------------------------------------------
+
+A2A_SOURCE_DUPLICATE_REASON = "duplicate_same_source"
+
+# 源事件 seq 字段优先级：结构化 handoff 首选 source_event_seq，兼容既有
+# source_seq / ref_seq。逐字段取第一个非零值。
+_SOURCE_SEQ_KEYS = ("source_event_seq", "source_seq", "ref_seq")
+# a2a 业务去重键兜底字段（payload 内）；与 _VOLATILE_KEYS 中剔除的派生键不同，
+# 这些是落库时显式写入的业务幂等标识。
+_SOURCE_BIZ_KEYS = ("idempotency_key", "dispatch_fingerprint", "fingerprint")
+
+
+def _source_seq_and_scope(payload) -> tuple:
+    """从 payload 取源事件 seq 与其 scope（无则返回 ``(0, "")``）。
+
+    Issue #6227：同一源事件在同一 scope 内可跨 Issue 关联，scope 参与去重键，
+    避免不同 seq 域（live/archive）的同号 seq 被误合并。
+    """
+    if not isinstance(payload, dict):
+        return 0, ""
+    for _key in _SOURCE_SEQ_KEYS:
+        try:
+            _seq = int(payload.get(_key) or 0)
+        except (TypeError, ValueError):
+            _seq = 0
+        if _seq > 0:
+            _scope = str(payload.get(f"{_key}_scope")
+                         or payload.get("source_seq_scope")
+                         or payload.get("ref_seq_scope") or "").strip()
+            return _seq, _scope
+    return 0, ""
+
+
+def compute_source_dispatch_key(repository, issue_number, agent, payload) -> str:
+    """同源派发去重键：``a2asrc:<sha256(repo|issue|agent|basis)>``。
+
+    ``basis`` 取值优先级：
+    1. **event seq 优先**：payload 源事件 seq（``source_event_seq`` / ``source_seq``
+       / ``ref_seq``）非 0 → ``seq:<scope>:<seq>``；
+    2. **a2a 业务去重键兜底**：``idempotency_key`` / ``dispatch_fingerprint`` /
+       ``fingerprint`` 非空 → ``biz:<key>``；
+    3. 两者皆无 → 返回空串（无法判定同源，不拦截；title/summary 仅佐证）。
+
+    命名空间 ``a2asrc:`` 与落库侧 ``a2afp:`` 指纹台账隔离，互不复用。
+    """
+    seq, scope = _source_seq_and_scope(payload)
+    if seq > 0:
+        basis = f"seq:{scope}:{seq}"
+    else:
+        _p = payload if isinstance(payload, dict) else {}
+        biz = ""
+        for _key in _SOURCE_BIZ_KEYS:
+            biz = str(_p.get(_key) or "").strip()
+            if biz:
+                break
+        if not biz:
+            return ""
+        basis = f"biz:{biz}"
+    repo = str(repository or "").strip().lower()
+    num = _issue_num(issue_number)
+    role = str(agent or "").strip().lower()
+    digest = hashlib.sha256(f"{repo}|{num}|{role}|{basis}".encode("utf-8")).hexdigest()[:32]
+    return "a2asrc:" + digest
+
+
+def claim_source_dispatch(repo_key: str, issue_number, agent: str, payload: dict,
+                          event_seq: int, window_seconds: int | None = None) -> tuple:
+    """原子抢占「同源派发权」；返回 ``(kind, info)``。
+
+    - ``("claimed", 0)``：本事件获得派发权（已绑定事件 seq）；
+    - ``("duplicate", {seq, status, ...})``：同源事件已在 running/completed 窗口内；
+    - ``("no_key", 0)``：无同源判据/无事件 seq（放行）；
+    - ``("degraded", 0)``：台账异常（放行，由其它门禁兜底）。
+
+    同源判据只取派发入口已携带的 ``payload``（``evt`` 的 payload/payload_raw），
+    不再回读 ``events``：evt 未带同源键即视为无法判定同源（no_key 放行），避免
+    多余的事件直读。同源键复用 ``claim_dispatch_fingerprint`` 的
+    ``UNIQUE(repo_key, fingerprint)`` 跨进程原子占位，并以 ``bind_event_seq`` 把
+    「校验 + 置 running」合并进同一台账事务，杜绝 claim→bind 分属两事务期间崩溃
+    残留 ``event_seq=0`` 空占位阻塞合法重派。同一事件 seq 再次到达时台账指向
+    自身，按 duplicate 拦截（同一事件只允许一个派发会话）。
+    """
+    try:
+        _seq = int(event_seq or 0)
+    except (TypeError, ValueError):
+        _seq = 0
+    if _seq <= 0:
+        return "no_key", 0
+    key = compute_source_dispatch_key(repo_key, issue_number, agent, payload)
+    if not key:
+        return "no_key", 0
+    kind, info = claim_dispatch_fingerprint(
+        repo_key, issue_number, agent, key, window_seconds, bind_event_seq=_seq)
+    if kind != "claimed":
+        return kind, (info if isinstance(info, dict) else {})
+    return "claimed", 0
+
+
+def record_same_source_skip(repo_key: str, issue_number, agent: str, info: dict,
+                            title: str = "", summary: str = "") -> str:
+    """同源重复派发跳过留痕（``event_skipped`` + 日志），detail 固定可读。
+
+    title/summary 仅作同源佐证写入 detail（截断），不作为拦截判据本身。
+    """
+    _seq = 0
+    try:
+        _seq = int((info or {}).get("seq") or 0)
+    except (TypeError, ValueError):
+        _seq = 0
+    detail = (f"target={agent} existing_seq={_seq} "
+              f"status={(info or {}).get('status', '')} "
+              f"dedup_reason={(info or {}).get('dedup_reason') or 'same_source'}")
+    _t = str(title or "").strip()
+    _s = str(summary or "").strip()
+    if _t:
+        detail += f" title={_t[:80]!r}"
+    if _s:
+        detail += f" summary={_s[:80]!r}"
+    try:
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(
+            repo_key, "a2a_event", A2A_SOURCE_DUPLICATE_REASON, detail,
+            issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a same-source: record skip failed: {exc}")
     return detail
 
 
@@ -820,6 +1025,60 @@ def _vcs_issue_state(repo_key: str, issue_number) -> str:
         return "unknown"
 
 
+# Issue #6181：平台终态类型映射（closed/cancelled/invalid），与既有 CLOSED_ISSUE_STATES
+# 判定保持一致，仅用于对外错误体分类，不改终态判定规则。
+_TERMINAL_TYPE_BY_STATUS = {
+    "closed": "closed",
+    "done": "closed",
+    "completed": "closed",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "invalid": "invalid",
+}
+
+
+def _terminal_type_of(status) -> str:
+    """平台状态 → 终态类型（closed/cancelled/invalid）；非终态返回空串。"""
+    return _TERMINAL_TYPE_BY_STATUS.get(str(status or "").strip().lower(), "")
+
+
+def _apply_terminal_fields(out: dict) -> dict:
+    """Issue #6181：在生命周期判定结果上派生对外结构化字段（只增不删）。
+
+    既有 ``recoverable`` 布尔保持原值（兼容 #5990 消费方）；新增
+    ``terminal_type`` / ``gitcode_state`` / ``consistent`` / ``recovery_action`` /
+    ``ignorable`` / ``ignore_code`` 供调用方稳定判定「忽略 / 人工重开」。
+    """
+    terminal_type = _terminal_type_of(out.get("platform_status"))
+    vcs_state = str(out.get("vcs_state") or "")
+    platform_closed = bool(out.get("platform_closed"))
+    vcs_closed = vcs_state == "closed"
+    out["terminal_type"] = terminal_type
+    out["gitcode_state"] = vcs_state
+    if vcs_state in ("open", "closed"):
+        out["consistent"] = (platform_closed == vcs_closed)
+    else:
+        out["consistent"] = False
+
+    code = str(out.get("code") or "")
+    recoverable = bool(out.get("recoverable"))
+    nonrecoverable_terminal = (
+        code in (A2A_ISSUE_CLOSED_REASON, A2A_ISSUE_CLOSED_PREMATURELY_REASON)
+        and not recoverable)
+    out["ignorable"] = nonrecoverable_terminal
+    if nonrecoverable_terminal:
+        out["ignore_code"] = A2A_ISSUE_TERMINAL_IGNORABLE_ERROR_CODE
+        out["recovery_action"] = (
+            "ignore" if terminal_type == "invalid" else "reopen")
+    elif recoverable:
+        out["recovery_action"] = "force_retry"
+    elif code in (A2A_TASK_FAILED_REASON, A2A_TASK_CANCELLED_REASON):
+        out["recovery_action"] = "manual"
+    else:
+        out["recovery_action"] = "none"
+    return out
+
+
 def _flag_premature_close_if_pending(out: dict, repo_key: str,
                                      issue_number) -> None:
     """Issue #6102：真实收口时若仍有「合入后自动关闭」待关闭登记 → 区分提前关闭。
@@ -863,7 +1122,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
             "recoverable": False, "state_source": "", "state_source_detail": "",
             "completed_reason": ""}
     if not (repo_key and issue_number):
-        return out
+        return _apply_terminal_fields(out)
 
     status, completed_reason, stage = _read_issue_lifecycle_status(
         repo_key, issue_number)
@@ -901,7 +1160,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "state_source": source,
             })
             _flag_premature_close_if_pending(out, repo_key, issue_number)
-        return out
+        return _apply_terminal_fields(out)
 
     if _status_missing:
         # 平台无该 Issue 行 → 保持既有 VCS 权威兜底（check_issue_closed 同时被
@@ -917,7 +1176,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "state_source": source,
             })
             _flag_premature_close_if_pending(out, repo_key, issue_number)
-        return out
+        return _apply_terminal_fields(out)
 
     vcs_state = _vcs_issue_state(repo_key, issue_number)
     out["vcs_state"] = vcs_state
@@ -937,7 +1196,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
             "drift": _drift,
             "recoverable": _drift,
         })
-        return out
+        return _apply_terminal_fields(out)
 
     if platform_closed:
         if vcs_state == "open":
@@ -959,7 +1218,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "state_source_detail": "issue.status",
             })
             _flag_premature_close_if_pending(out, repo_key, issue_number)
-        return out
+        return _apply_terminal_fields(out)
 
     if vcs_state == "closed":
         out.update({
@@ -986,7 +1245,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "state_source": source,
             })
     _flag_premature_close_if_pending(out, repo_key, issue_number)
-    return out
+    return _apply_terminal_fields(out)
 
 
 # Issue #5990：只读一致性判定话术（供断言/接口直接复用）。
@@ -1033,10 +1292,16 @@ def check_issue_state_consistency(repo_key: str, issue_number,
         "platform_status": platform_status,
         "platform_stage": str(lifecycle.get("stage") or ""),
         "vcs_state": vcs_state,
+        # Issue #6181：别名/新增字段，调用方仅凭错误体即可判定忽略/人工重开。
+        "gitcode_state": vcs_state,
+        "terminal_type": str(lifecycle.get("terminal_type") or ""),
         "platform_closed": platform_closed,
         "vcs_closed": vcs_state == "closed",
         "drift": drift,
         "recoverable": bool(lifecycle.get("recoverable")),
+        "recovery_action": str(lifecycle.get("recovery_action") or "none"),
+        "ignorable": bool(lifecycle.get("ignorable")),
+        "ignore_code": str(lifecycle.get("ignore_code") or ""),
         "consistent": verdict in ("consistent_open", "consistent_closed"),
         "verdict": verdict,
         "lifecycle_code": code,
@@ -1048,7 +1313,6 @@ def check_issue_state_consistency(repo_key: str, issue_number,
 # Issue #5260：closed Issue 的显式后续语义放行（口径 A）与结构化替代指引（口径 B）
 # ---------------------------------------------------------------------------
 
-A2A_ISSUE_CLOSED_ERROR_CODE = "A2A_ISSUE_CLOSED"
 # 放行事件在 payload 里的豁免标记：排队 drain / 派发入口据此跳过终态守卫，
 # 不再对「显式后续语义」的合法交办二次短路。
 A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY = "_closed_followup"
@@ -1154,3 +1418,138 @@ def closed_issue_alternatives(repository: str = "", issue_number="",
                     repo.split("/", 1)[1] if "/" in repo else "<repo>", pr)),
         },
     ]
+
+
+# Issue #6521：复核类交办的目标 Agent。复核的对象是 PR 而非 Issue，Issue 关闭
+# 不改变关联 PR 仍待审查的事实，故仅对复核角色放行「closed Issue + PR open」。
+A2A_REVIEW_AGENTS = ("qa",)
+
+_PR_OPEN_STATES = frozenset({"open", "opened", "active"})
+_PR_CLOSED_STATES = frozenset({"closed"})
+_PR_MERGED_STATES = frozenset({"merged"})
+
+
+def _pr_lifecycle_state(pr: dict) -> str:
+    """VCS PR 原始 dict → 归一化生命周期 ``open`` / ``merged`` / ``closed`` / ``unknown``。
+
+    合并优先于关闭：GitHub/GitLab 合并后 state 常为 closed，必须靠 merged/merged_at
+    区分「已合并」与「已关闭未合并」。只有明确 open 才返回 open。
+    """
+    if not isinstance(pr, dict):
+        return "unknown"
+    if pr.get("merged") is True or pr.get("merged_at"):
+        return "merged"
+    state = str(pr.get("state") or pr.get("status") or "").strip().lower()
+    if state in _PR_MERGED_STATES:
+        return "merged"
+    if state in _PR_OPEN_STATES:
+        return "open"
+    if state in _PR_CLOSED_STATES:
+        return "closed"
+    return "unknown"
+
+
+def check_associated_pr_reviewable(repo_key: str, pr_number, pr_reader=None) -> dict:
+    """判定关联 PR 是否仍可复核（处于 open）。
+
+    返回 ``{"reviewable": bool, "state": str, "reason": str}``。``pr_reader`` 供测试/
+    离线注入，签名 ``(repo_key, pr_number) -> pr dict``。读取失败或无法确认时
+    ``reviewable=False``——不能在 VCS 抖动时把「未知」当成「有效」而放行派发。
+    """
+    out = {"reviewable": False, "state": "unknown", "reason": ""}
+    if not repo_key:
+        out["reason"] = "no_repo_key"
+        return out
+    try:
+        pr_num = int(str(pr_number or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        out["reason"] = "invalid_pr_number"
+        return out
+    if pr_num <= 0:
+        out["reason"] = "invalid_pr_number"
+        return out
+    try:
+        if pr_reader is not None:
+            pr = pr_reader(repo_key, pr_num)
+        else:
+            from src.domains.runtime.issues_center import _pr_vcs_client
+            client = _pr_vcs_client(repo_key)
+            if client is None:
+                out["reason"] = "no_client"
+                return out
+            pr = client.get_pr(pr_num)
+    except Exception as exc:  # noqa: BLE001 - 读取失败不放行
+        log.warning(f"a2a closed gate: associated PR read failed "
+                    f"{repo_key}/#{pr_num}: {exc}")
+        out["reason"] = f"pr_query_failed: {exc}"
+        return out
+    if isinstance(pr, dict) and pr.get("error"):
+        out["reason"] = f"pr_query_failed: {str(pr.get('error'))[:150]}"
+        return out
+    state = _pr_lifecycle_state(pr)
+    out["state"] = state
+    out["reviewable"] = state == "open"
+    if not out["reviewable"]:
+        out["reason"] = f"pr_{state}"
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Issue #6540：QA 同 head 复审的「仅评论/登记类整改」豁免与 force 指引
+# ---------------------------------------------------------------------------
+
+# 「仅评论/登记类整改」的显式复合标记（大小写不敏感，中英文）。命中即视为本次
+# 是 head 未变、无代码改动的回推复审，可豁免同 head 判重。只收「整改」语义的
+# 复合词，不收裸「评论类/登记类/仅评论」——否则「复审 PR 评论类问题」「检查
+# 登记类功能」这类普通复审会被误判成整改，整体削弱同 head 幂等。也不收
+# 「号码登记/号段预留/号段登记」等功能名词：它们是业务对象名称，不是整改声明。
+A2A_COMMENT_ONLY_RECTIFICATION_MARKERS = (
+    "comment-only", "comment only", "comments only", "comments-only",
+    "comment_only", "comment only rectification", "comment_only_rectification",
+    "registration-only", "registration only", "register-only", "register only",
+    "registration_only", "registration-only rectification",
+    "评论类整改", "评论性整改", "仅评论整改", "只评论整改", "纯评论整改",
+    "仅评论类整改", "登记类整改", "仅登记整改", "只登记整改", "纯登记整改",
+    "仅登记类整改",
+)
+# 裸「仅/只/纯 + 评论|登记」限定词：必须与整改语义同时出现才豁免，避免
+# 「评论类问题」「登记类功能」这类普通复审描述单独触发。
+A2A_RECTIFICATION_ONLY_QUALIFIERS = (
+    "仅评论", "只评论", "纯评论", "评论类",
+    "仅登记", "只登记", "纯登记", "登记类",
+)
+A2A_RECTIFICATION_SEMANTICS = (
+    "整改", "rectification",
+)
+# 「未改代码」语义与 qa_verdict_dispatch_guard 的工序判据共用同一正则
+# （src.api.pipeline_constants.NO_CODE_CHANGE_RE），避免字面量清单与正则漂移。
+A2A_NO_CODE_CHANGE_RE = NO_CODE_CHANGE_RE
+
+
+def detect_comment_only_rectification(payload=None) -> str:
+    """Issue #6540：识别「head 未变时仅评论/登记类整改」的回推复审意图。
+
+    返回非空来源串 = 命中豁免（仅评论/登记类整改、无代码改动）；空串 = 未命中。
+    普通「复审」语义不足以豁免：只有显式「仅评论/登记类整改」复合词、裸限定词
+    与整改语义同现、或「未改代码」与 followup 语义同现才生效，避免把真实重复
+    审查一并放行而整体削弱幂等。``force`` 走既有 force 旁路，不在此计入。
+
+    逐字段判定，不跨字段拼接：整改声明必须由同一字段内的语义组合而成，否则
+    ``context`` 的「登记类」与 ``message`` 的「整改」会拼出一条本不存在的整改
+    声明，把真实重复审查放行。
+    """
+    _payload = payload if isinstance(payload, dict) else {}
+    for key in ("context", "message", "summary", "description",
+                "rectification_kind"):
+        value = str(_payload.get(key) or "").strip().lower()
+        if not value:
+            continue
+        for marker in A2A_COMMENT_ONLY_RECTIFICATION_MARKERS:
+            if marker in value:
+                return f"{key}:{marker}"
+        if (any(m in value for m in A2A_RECTIFICATION_ONLY_QUALIFIERS)
+                and any(m in value for m in A2A_RECTIFICATION_SEMANTICS)):
+            return f"{key}:qualifier+rectify"
+        if A2A_NO_CODE_CHANGE_RE.search(value) and has_followup_semantics(value):
+            return f"{key}:no_code_change+followup"
+    return ""

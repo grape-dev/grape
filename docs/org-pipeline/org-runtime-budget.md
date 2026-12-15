@@ -18,7 +18,10 @@
 | `src/domains/mgmt/org_dispatch_outbox.py` | `COMMENT_OUTBOX_INTERVAL_SECONDS` / `_MAX_ATTEMPTS` / `_BACKOFF_BASE_SECONDS` / `_BACKOFF_MAX_SECONDS` / `_STUCK_MINUTES` / `_BATCH_LIMIT` | 5s / 6 / 30s / 600s / 15min / 20 | 评论 outbox 轮询、重试、退避、回收与批大小 |
 | `src/domains/mgmt/org_dispatch.py` | closure claim stale | 5min | 收口临界区进程崩溃回收窗口 |
 | `src/domains/mgmt/org_provision.py` | `_ORG_PARALLEL_WORKERS` | 2 | 组织供给两处并行点（分支∥托管、webhook 查询∥bot 邀请）的并发度 |
-| `src/api/frontend/app/src/views/Organizations.vue` | `MAP_POLL_GRACE_MS` / `MAP_POLL_MAX_MS` | 15000ms / 30min | 仓库地图轮询宽限与上限（前端按钮置灰窗口） |
+| `src/api/frontend/app/src/views/Organizations.vue` | `MAP_POLL_GRACE_MS` / `MAP_POLL_MAX_MS` | 3000ms / 30min | 仓库地图轮询宽限与上限（前端按钮置灰窗口） |
+| `src/domains/mgmt/org_analysis.py` | `ANALYSIS_LINK_DEBOUNCE_SECONDS` | 1.0s | 关联/托管进组织后的自动分析去抖窗口（link 触发点共用） |
+| `src/domains/mgmt/org_dispatch.py` | `ORG_DISPATCH_TRANSIENT_RETRY_MAX` | 3（`<undecided>`，见 §3） | 连续瞬时 A2A 失败次数上限；人工重试清零并恢复满预算 |
+| `src/domains/mgmt/org_dispatch.py` | `ORG_DISPATCH_CREATE_CONCURRENCY` | 4，上限 8（`<undecided>`，见 §3） | 建子 Issue 时目标仓库 VCS 调用的并发度 |
 
 ## §2 取值依据
 
@@ -65,7 +68,10 @@
 | closure claim stale | 5min 是否覆盖收口临界区 P99 | 收口事务耗时 | 按交易 P99 × 1.5 调整 |
 | 摘要预算 | 1200/600/360 字符对结论信息密度的影响 | prompt token 计量与人工抽检 | 用真实下派样本统计截断率后调整 |
 | `_ORG_PARALLEL_WORKERS` | 2 是否匹配 VCS/平台限流与并发容量 | 建仓+托管并发下的上游 429 率、P99 时延 | <undecided: 需并发容量与下游饱和压测后决定，当前取「覆盖对子数」下限> |
-| `MAP_POLL_GRACE_MS`/`MAP_POLL_MAX_MS` | 15s 宽限 / 30min 上限是否匹配地图生成时延分布 | 仓库地图端到端时延 P95/P99 | <undecided: 缺端到端时延分布，暂沿用去抖窗口经验值> |
+| `MAP_POLL_GRACE_MS`/`MAP_POLL_MAX_MS` | 3s 宽限 / 30min 上限是否匹配地图生成时延分布 | 绑定提交→queued/analyzing 前端可见 P95；轮询间隔 2s | <undecided: 需 P95 可见延迟测量，并评估 3s 与 2s 轮询粒度的匹配> |
+| `ANALYSIS_LINK_DEBOUNCE_SECONDS` | 1s 是否足以合并「一次多选绑定」同时不拉长分析触发 | 一次多选绑定/连续单仓绑定的请求间隔分布；request→queued 的 P95 | <undecided: 缺请求间隔与触发时延测量，当前取 1s 假设值> |
+| `ORG_DISPATCH_TRANSIENT_RETRY_MAX` | 3 次连续瞬时失败是否匹配 A2A 派发的瞬时故障分布 | A2A 派发瞬时失败率与恢复时间分布（成功/失败时间序列） | <undecided: 缺失败率与恢复时延测量，当前取 3 次；人工重试清零预算> |
+| `ORG_DISPATCH_CREATE_CONCURRENCY` | 4 并发（上限 8）是否匹配目标仓库 VCS 建仓接口限流 | 建仓接口的限流阈值与并发压测（429 率、P95 时延） | <undecided: 缺上游限流阈值与并发压测，当前取 4> |
 
 > 说明：待决策项不影响门禁结论（已登记出处与缺口）；实测完成后回填 §2 并关闭本节。
 

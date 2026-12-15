@@ -1,24 +1,3 @@
-"""HandlerEgress —— handler 出站统一门面（Issue #1008）。
-
-出站收敛为纯 Replier：handler_async / vod_handler_async 的全部发送调用
-改为 `egress.<method>` → OutboundMessage → Replier.reply → Channel.send，
-核心路径零平台名（平台差异下沉到适配器 capabilities()/send 实现）。
-
-双模式灰度（秒级可回滚）：
-  - GRAPE_IM_EGRESS_MODE=replier（默认）：OutboundMessage → Replier → Channel.send；
-  - GRAPE_IM_EGRESS_MODE=legacy：1:1 透传 legacy 平台 API（FeishuAsync），
-    行为与改造前一致（parity 回滚路径）。
-
-失败语义（修复「deliver skipped: empty chat_id」静默丢弃事故）：
-  - 空路由（chat_id 与 msg_id 双空）→ metrics.record_failed + 结构化 warning 日志；
-  - SendResult 失败 → 由 CountingSender 计 failed；
-  - 能力位缺失降级（REACTION/MESSAGE_EDIT/RICH_CARD）→ metrics.record_degraded。
-
-方法签名保持 legacy 位置参数（ctx, msg_id/open_id, ...），chat_id 作可选尾参
-（钉钉 BindingKey=conversation_id 必须显式给；飞书可回落 msg_id reply）。
-下载类（download_image/download_file）与 get_user_name 属适配器入站/身份能力，
-本层仅透传（P4 MediaRef 两跳另案处理）。
-"""
 from __future__ import annotations
 
 import inspect
@@ -36,10 +15,6 @@ EGRESS_MODE_FILE_ENV = "GRAPE_IM_EGRESS_MODE_FILE"
 
 
 def egress_mode() -> str:
-    """出站模式：'replier'（默认）| 'legacy'（1:1 透传 legacy 平台 API）。
-
-    读取顺序与 engine_mode 同款：覆盖文件（运行期可改 → 秒级回滚）> env > 默认 replier。
-    """
     path = os.environ.get(EGRESS_MODE_FILE_ENV) or os.path.join(
         os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
         "data", "im_egress_mode",
@@ -67,21 +42,14 @@ class _MetricsLike(Protocol):
 
 
 def _is_feishu_id_valid(msg_id: str) -> bool:
-    """飞书消息 ID 形态校验（平台语义下沉适配器侧，核心不感知 om_ 含义）。"""
     return bool(msg_id) and msg_id.startswith("om_")
 
 
 def _always_valid(msg_id: str) -> bool:
-    """钉钉：conversationId 路由 + sessionWebhook 回复目标，msgId 形态无关。"""
     return bool(msg_id)
 
 
 class HandlerEgress:
-    """出站门面：replier 模式走 OutboundMessage → Replier → Channel.send。
-
-    legacy 模式（或 replier 未就绪）1:1 透传 legacy_api（FeishuAsync 同名方法），
-    保证 legacy 开关下行为与改造前完全一致。
-    """
 
     def __init__(
         self,
@@ -113,7 +81,6 @@ class HandlerEgress:
     def default_route(self, value: str) -> None:
         self._default_route = value or ""
 
-    # ---------------- 模式与能力探测
 
     @property
     def mode(self) -> str:
@@ -127,16 +94,10 @@ class HandlerEgress:
         return self._replier.caps()
 
     def message_id_valid(self, msg_id: str) -> bool:
-        """回复目标可用性探测（Issue #1008：删除共享代码 om_ 前缀假设）。
-
-        legacy：飞书 om_ 前缀判定（与改造前一致）；
-        replier：适配器声明的校验器（飞书 om_ / 钉钉恒真——走 conversation 路由）。
-        """
         if self.mode != "replier":
             return _is_feishu_id_valid(msg_id)
         return bool(self._msg_id_valid(msg_id or ""))
 
-    # ---------------- 内部
 
     def _record_failed(self, reason: str, **kw) -> None:
         if self._metrics is not None:
@@ -147,17 +108,11 @@ class HandlerEgress:
         if self._metrics is not None:
             try:
                 self._metrics.record_degraded(reason)
-            except TypeError:  # 旧 metrics 替身（无 reason 形参）
+            except TypeError:
                 self._metrics.record_degraded()
         log.info("[egress] degraded deliver: %s %s", reason, kw or "")
 
     def _render_card(self, card, renderer=None):
-        """Card IR → 平台载荷（Issue #1095）。
-
-        返回 (payload, degraded_reasons)。card 为 dict（存量 lark JSON）时原样透传
-        （legacy 模式回滚路径）；renderer 缺失 → 文本降级（card_text_fallback）。
-        legacy 模式固定飞书（legacy 1:1 透传本就是飞书专属路径）→ 默认飞书 renderer。
-        """
         from ..channel.card import Card, card_ir_enabled, render_text
         if not isinstance(card, Card):
             return card, []
@@ -208,7 +163,6 @@ class HandlerEgress:
         return OutboundMessage(chat_id=route, text=text, reply_to=reply_to,
                                metadata=metadata)
 
-    # ---------------- 发送族（replier：OutboundMessage → Replier → Channel.send）
 
     async def reply_text(self, ctx, msg_id: str, text: str, chat_id: str = "") -> str:
         if self.mode != "replier":
@@ -256,11 +210,6 @@ class HandlerEgress:
         return res.message_id if (res and res.ok) else ""
 
     async def chat_is_group(self, ctx, chat_id: str) -> bool:
-        """会话是不是群：卡片回调解析层拿不到 chat_type（旧实现两处都写死 p2p），只能回查渠道。
-
-        渠道没实现 / 回查失败 / 返回值不是 bool 一律 False（按私聊处理）——与旧行为一致：
-        宁可回执发到私聊，也不会把卡片发进别的会话。
-        """
         if not chat_id:
             return False
         for src in (self._api, getattr(self._replier, "channel", None), self._replier):
@@ -278,11 +227,6 @@ class HandlerEgress:
         return False
 
     async def send_quick_cmd_card(self, ctx, open_id: str, chat_id: str = "") -> str:
-        """快捷命令卡（飞书菜单卡）。无 RICH_CARD 渠道 → 降级为文本帮助（内容不丢）。
-
-        chat_id 非空 = 发到该会话（群里点「帮助」要能在群里看到回执）；
-        为空 = 发到用户私聊（旧行为）。
-        """
         if self.mode != "replier":
             return await self._api.send_quick_cmd_card(ctx, open_id, chat_id=chat_id)
         if not (self.caps() & Capability.RICH_CARD):
@@ -295,12 +239,6 @@ class HandlerEgress:
 
     async def send_raw_card(self, ctx, msg_id: str, card, chat_id: str = "",
                             card_degraded: list[str] | None = None) -> bool:
-        """自定义卡片发送（Issue #1095：Card IR 优先，存量 lark dict 仅 legacy 回滚路径）。
-
-        replier：Card → 渠道 renderer 渲染（无 RICH_CARD/renderer → 文本降级）；
-        legacy：渲染为 lark JSON 后走原 _send_card_reply 路径（含 [帮助] 按钮追加）。
-        card_degraded：调用方（如 update_card_by_token）已渲染但需透传的降级归因。
-        """
         payload, degraded = self._render_card(card, self._card_renderer)
         degraded = list(degraded) + list(card_degraded or [])
         if not isinstance(payload, dict):
@@ -323,12 +261,10 @@ class HandlerEgress:
                                           card_degraded=degraded))
         return bool(res and res.ok)
 
-    # send_card 别名：批3 迁移后的首选调用名（语义 = 发送 Card IR）
     async def send_card(self, ctx, msg_id: str, card, chat_id: str = "") -> bool:
         return await self.send_raw_card(ctx, msg_id, card, chat_id=chat_id)
 
     async def add_reaction(self, ctx, msg_id: str, emoji: str) -> None:
-        """表情回执：能力位 REACTION 缺失 → 显式降级 no-op（计 degraded，非静默）。"""
         if self.mode != "replier":
             await self._api.add_reaction(ctx, msg_id, emoji)
             return
@@ -342,10 +278,6 @@ class HandlerEgress:
 
     async def update_card_by_token(self, ctx, action_token: str, card,
                                     chat_id: str = "") -> bool:
-        """原地更新（卡片 action token）：无 MESSAGE_EDIT → 降级追加新卡（内容不丢）。
-
-        Issue #1095：card 接受 Card IR（渲染后走 token patch）或存量 lark dict。
-        """
         payload, degraded = self._render_card(card, self._card_renderer)
         if not isinstance(payload, dict):
             # 无 renderer 渠道：降级为文本追加（内容不丢）
@@ -367,7 +299,6 @@ class HandlerEgress:
 
     async def update_message(self, ctx, message_id: str, text: str,
                              chat_id: str = "") -> bool:
-        """流式原地更新：无 MESSAGE_EDIT → 降级追加消息。"""
         if self.mode != "replier":
             return await self._api.update_message(ctx, message_id, text)
         if not (self.caps() & Capability.MESSAGE_EDIT):
@@ -380,7 +311,6 @@ class HandlerEgress:
             log.warning("[egress] update_message failed: %s", e)
             return False
 
-    # ---------------- 适配器入站/身份能力（透传，Issue #1008 范围外）
 
     async def get_user_name(self, ctx, open_id: str, user_id_type: str = "open_id") -> str:
         try:
@@ -410,7 +340,6 @@ _QUICK_CMD_HELP = (
 
 
 def _card_payload_empty(payload: Any) -> bool:
-    """渲染后卡片载荷是否无任何可见内容（空内容硬护栏，Issue #1095）。"""
     if not isinstance(payload, dict):
         return not str(payload or "").strip()
     if payload.get("msgtype") == "actionCard":
@@ -431,9 +360,6 @@ def _card_payload_empty(payload: Any) -> bool:
         return not str(payload.get("text") or "").strip() and not has_buttons
     if "text" in payload and not any(
             key in payload for key in ("msgtype", "blocks", "header", "elements")):
-        # WeChat（Issue #1728）：renderer 输出 {"text": ...} 纯文本载荷。
-        # 旧实现落到 _flatten_card → 恒为空串，有内容的卡片被误判为空并触发
-        # card_empty_guard，微信所有卡片（含 /repo）都会发送失败。
         return not str(payload.get("text") or "").strip()
     if isinstance(payload.get("blocks"), list):
         # Slack Block Kit（Issue #1309）：旧实现只认 lark/msgtype 形态，不认识 Slack
@@ -448,11 +374,6 @@ def _card_payload_empty(payload: Any) -> bool:
 
 
 def _flatten_card(card: dict) -> str:
-    """降级路径：lark 卡片 JSON → 纯文本（保内容 + 动作命令提示）。
-
-    Issue #1095：补齐按钮/下拉（此前只抽 div.text 会丢交互语义）——
-    按钮按 value.cmd 渲染为「回复 `cmd`」提示，下拉选项按编号列出。
-    """
     lines: list[str] = []
     header = (card or {}).get("header") or {}
     title = (header.get("title") or {}).get("content", "")
@@ -484,10 +405,6 @@ def _flatten_card(card: dict) -> str:
 
 
 async def legacy_send_card_reply(ctx, api, msg_id: str, card: dict) -> bool:
-    """legacy 模式自定义卡片发送（原 handler_async._send_card_reply 原样迁移）。
-
-    自动在卡片底部追加[帮助]按钮；card 2.0（schema=="2.0"）原样发送。
-    """
     import json as _json
     if card.get("schema") == "2.0":
         token = await api._ensure_token(ctx)

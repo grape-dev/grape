@@ -1,8 +1,9 @@
 """契约根 x-changelog 变更通知（Issue #2784 S3）。
 
 CLI `refresh --diff` 需要「版本 + 新增/删除/弃用端点」可读摘要，因此契约根
-（`/openapi.json` 顶层）必须透出 `x-changelog`。变更依据是仓库内 checked-in
-的现网发布快照 `help/api/openapi-baseline.json`：不做手工维护，避免漏记。
+（`/openapi.json` 顶层）必须透出 `x-changelog`。变更依据是最近一次已发布冻结
+快照（`contracts/released/`）：checked-in 基线随每次重定基被当前端点覆盖，拿它
+自比会把本发布期的新增记录抹成空清单。不做手工维护，避免漏记。
 """
 
 import json
@@ -10,11 +11,20 @@ import json
 from fastapi.testclient import TestClient
 
 from src.api import contract_versioning as cv
+from src.api import openapi as openapi_module
 from src.api.main import app
+from src.api.openapi import custom_openapi
+from src.domains.contracts import deprecation as deprecation_module
 
 
 def _schema():
     return TestClient(app).get("/openapi.json").json()
+
+
+def _render(check_baseline: bool = False) -> dict:
+    """受控渲染契约根（清缓存后直调 custom_openapi，与 /openapi.json 同一渲染函数）。"""
+    app.openapi_schema = None
+    return custom_openapi(app, check_baseline=check_baseline)
 
 
 def _ops(methods):
@@ -113,3 +123,78 @@ def test_build_changelog_injects_breaking_from_required_operations():
     entry = changelog["breaking"][0]
     for key in ("operationId", "was", "now", "reason", "migration"):
         assert key in entry, f"breaking 条目缺 {key}"
+
+
+# --------------------------------------------------------------------------
+# Issue #6445（CS8-02）：added/removed 基准 = 发布快照优先、checked-in 兜底
+# --------------------------------------------------------------------------
+
+def _write_checked_in_baseline(tmp_path, payload: dict):
+    target = tmp_path / "help" / "api"
+    target.mkdir(parents=True)
+    (target / "openapi-baseline.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_changelog_baseline_prefers_released_snapshot_over_checked_in(monkeypatch, tmp_path):
+    """x-changelog.added 的基准必须是已发布快照——checked-in 基线随重定基被当前端点
+    覆盖，渲染层若回退成 checked-in 自比，added 会归零且无人可察。"""
+    monkeypatch.setattr(app, "openapi_schema", None, raising=False)
+    current = _render()["paths"]
+    assert current, "渲染失败时测试前提不成立"
+
+    dropped = sorted(current)[0]
+    released_only = "/api/__released_only_marker"
+    # checked-in 基线刻意与当前完全一致：基准一旦回退成 checked-in 自比，
+    # added/removed 即归零，下方断言必红——锁死「发布快照优先」。
+    _write_checked_in_baseline(tmp_path, {"info": {}, "paths": dict(current)})
+    released_paths = dict(current)
+    del released_paths[dropped]
+    released_paths[released_only] = {"get": {"operationId": "released_only_marker"}}
+
+    monkeypatch.setattr(openapi_module, "_REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(deprecation_module, "latest_released_snapshot", lambda: {
+        "release_index": 9, "version": "9.9.9", "paths": released_paths})
+
+    changelog = _render()["x-changelog"]
+
+    assert changelog["baseline_available"] is True
+    assert changelog["added"] == [dropped], "added 口径 = 当前 paths − 发布快照 paths"
+    assert changelog["removed"] == [released_only]
+
+
+def test_changelog_falls_back_to_checked_in_when_snapshot_missing(monkeypatch, tmp_path):
+    """发布快照不可得（目录缺失/未发布过）→ 退回 checked-in 基线兜底：
+    baseline_available 仍如实为 True，added 口径 = 当前 − checked-in。"""
+    monkeypatch.setattr(app, "openapi_schema", None, raising=False)
+    current = _render()["paths"]
+
+    checked_in_only = "/api/__checked_in_only_marker"
+    _write_checked_in_baseline(
+        tmp_path, {"info": {}, "paths": {checked_in_only: {"get": {"operationId": "ci_marker"}}}})
+    monkeypatch.setattr(openapi_module, "_REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(deprecation_module, "latest_released_snapshot", lambda: None)
+
+    changelog = _render()["x-changelog"]
+
+    assert changelog["baseline_available"] is True
+    assert changelog["added"] == sorted(current)
+    assert changelog["removed"] == [checked_in_only]
+
+
+def test_changelog_marks_baseline_unavailable_when_both_sources_missing(monkeypatch, tmp_path):
+    """发布快照损坏（fail-soft）且 checked-in 基线不带 paths → baseline_available=False，
+    不把全量端点当新增（「不知道」必须明说，见 build_changelog 契约）。"""
+    monkeypatch.setattr(app, "openapi_schema", None, raising=False)
+    _write_checked_in_baseline(tmp_path, {"info": {}})
+    monkeypatch.setattr(openapi_module, "_REPO_ROOT", str(tmp_path))
+
+    def _corrupt():
+        raise RuntimeError("released contract snapshot corrupt: (fixture)")
+
+    monkeypatch.setattr(deprecation_module, "latest_released_snapshot", _corrupt)
+
+    changelog = _render()["x-changelog"]
+
+    assert changelog["baseline_available"] is False
+    assert changelog["added"] == []
+    assert changelog["removed"] == []

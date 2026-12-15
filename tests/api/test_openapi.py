@@ -10,6 +10,8 @@
 
 import os
 
+import json
+
 import sys
 
 import pytest
@@ -55,15 +57,18 @@ EXPECTED_PUBLIC = {
     "chat_wechat_login_start": ("post", "/api/chat/im/wechat/login/start"),
     "chat_wechat_login_status": ("get", "/api/chat/im/wechat/login/status"),
     "scenes_skill_scope_audit": ("get", "/api/scenes/skill-scope-audit"),
+    "scenes_skill_scope_repair": ("post", "/api/scenes/skill-scope-repair"),
     "scenes_pin": ("post", "/api/scenes/{scene_id}/pin"),
     "issues_awaiting-input": ("post", "/api/issues/{issue_id}/awaiting-input"),
     "issues_pending-review": ("post", "/api/issues/{issue_id}/pending-review"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
+    "issues_qa-conclusion": ("post", "/api/issues/{issue_id}/qa-conclusion"),
     "runtime_takeover_context": ("get", "/api/runtime/issues/takeover-context"),
     "runtime_task_detail": ("get", "/api/runtime/tasks/{task_id}/detail"),
     "a2a_handoff": ("post", "/api/a2a"),
     "a2a_status": ("get", "/api/a2a/status"),
+    "a2a_base_sha_resolve": ("post", "/api/a2a/base-sha/resolve"),
     # [基线漂移修复 2026-11-16] arch-weekly-11 基线新增的对外端点（takeover 会话/
     # IM 出站回执/平台账号绑定链接）——基线加端点时未同步本表，E2E E-07 复跑实红
     # （origin/arch-weekly-11 同样红，非移植引入）。补录对齐 live OpenAPI。
@@ -104,6 +109,7 @@ EXPECTED_PUBLIC = {
     "external_api_audit_query": ("get", "/admin/sandbox/external-api-audit/{task_id}"),
     "runtime_cloud_sandbox_kill": ("delete", "/api/runtime/cloud-sandboxes/{sandbox_id}"),
     "runtime_cloud_sandboxes": ("get", "/api/runtime/cloud-sandboxes"),
+    "runtime_sandbox_lifecycle_events": ("get", "/api/runtime/sandbox-lifecycle-events"),
     "runtime_sandbox_engines": ("get", "/api/runtime/admin/sandbox/engines"),
     "sandbox_alerts_query": ("get", "/admin/sandbox/audit/{task_id}/alerts"),
     "sandbox_audit_query": ("get", "/admin/sandbox/audit/{task_id}"),
@@ -276,6 +282,7 @@ EXPECTED_PUBLIC = {
     "issues_resume": ("post", "/api/issues/{issue_id}/resume"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
+    "issues_workspace_rebuild": ("post", "/api/issues/{issue_id}/workspace/rebuild"),
     "issues_workspace_reset": ("post", "/api/issues/{issue_id}/workspace/reset"),
     "issues_start": ("post", "/api/issues/{issue_id}/start"),
     "issues_status": ("put", "/api/issues/{issue_id}/status"),
@@ -355,10 +362,12 @@ EXPECTED_PUBLIC = {
     "repos_bot_token_set": ("put", "/api/repos/bot-token"),
     # Issue #3427: 显式绑定接口（写入即校验）
     "repos_bot_token_bind": ("put", "/api/repos/{owner}/{repo_name}/bot-token"),
+    # Issue #6425: 半截托管补绑托管人（缺推送凭据修复入口）
     "repos_check_name": ("get", "/api/repos/check-name"),
     "repos_create": ("post", "/api/repos/create"),
     "repos_deploy_url": ("get", "/api/repos/deploy-url/{owner}/{repo_name}"),
     "repos_deploy_url_set": ("put", "/api/repos/deploy-url"),
+    "repos_host_failure": ("get", "/api/repos/{owner}/{repo}/host-failure"),
     # Issue #4962：项目关注（PUT 关注 / DELETE 取消，幂等 set）
     "repos_favorite_add": ("put", "/api/repos/favorite"),
     "repos_favorite_remove": ("delete", "/api/repos/favorite"),
@@ -382,6 +391,7 @@ EXPECTED_PUBLIC = {
     # Issue #5326：引擎级「是否参与广播」开关（同族 tags_set / max_concurrent_set 一并锁契约）
     "runtime_broadcast_set": ("put", "/api/runtime/runtimes/{runtime_id}/broadcast"),
     "runtime_credential_tasks": ("get", "/api/runtime/credentials/{cid}/tasks"),
+    "runtime_credential_worker_instances": ("get", "/api/runtime/credentials/{cid}/worker-instances"),
     "runtime_engine_onboarding": ("get", "/api/runtime/engine-onboarding"),
     "runtime_event_bus": ("get", "/api/runtime/admin/event-bus"),
     "runtime_machine_health": ("get", "/api/runtime/admin/machine-health"),
@@ -427,6 +437,11 @@ EXPECTED_PUBLIC = {
     "scenes_market_experience_check": ("get", "/api/scenes/market/{market_id}/experience-check"),
     "scenes_market_icon_upload": ("post", "/api/scenes/market/icon-upload"),
     "scenes_market_like_toggle": ("post", "/api/scenes/market/{market_id}/like"),
+    # Issue #6577：场景市场赞踩三态、实践列表与分享。
+    "scenes_market_reaction": ("post", "/api/scenes/market/{market_id}/reaction"),
+    "scenes_market_practices": ("get", "/api/scenes/market/{market_id}/practices"),
+    "scenes_market_practice_create": ("post", "/api/scenes/market/{market_id}/practices"),
+    "scenes_market_wish_create": ("post", "/api/scenes/market/wishes"),
     "scenes_market_list": ("get", "/api/scenes/market"),
     "scenes_market_update": ("put", "/api/scenes/market/{market_id}"),
     "scenes_skills_for_agent": ("get", "/api/scenes/skills/{agent_type}"),
@@ -499,6 +514,7 @@ EXPECTED_PUBLIC = {
     "skills_tag_suggest": ("get", "/api/skills/tag-suggest"),
     "skills_sub_get": ("get", "/api/skills/{skill_id}/sub/{sub_name}"),
     "skills_sub_list": ("get", "/api/skills/{skill_id}/sub"),
+    "skills_copy_to_repo": ("post", "/api/skills/by-id/{skill_id}/copy-to-repo"),
     "skills_update": ("post", "/api/skills/by-id/{skill_id}/update"),
     "skills_save_content": ("put", "/api/skills/by-id/{skill_id}/content"),
     "skills_upload": ("post", "/api/skills/upload"),
@@ -506,6 +522,9 @@ EXPECTED_PUBLIC = {
     "task_logs_messages": ("get", "/api/task-logs/{task_id}/messages"),
     "task_logs_stream": ("get", "/api/task-logs/{task_id}/stream"),
     "tasks_complete": ("post", "/api/tasks/complete"),
+    # Issue #6158：任务提交绑定写入/权威读回
+    "tasks_commit_binding_write": ("post", "/api/tasks/commit-binding"),
+    "tasks_commit_binding_read": ("get", "/api/tasks/commit-binding"),
     "tasks_current": ("get", "/api/tasks/current"),
     "tasks_notify": ("post", "/api/tasks/notify"),
     "tasks_preflight": ("get", "/api/tasks/preflight"),
@@ -553,6 +572,8 @@ EXPECTED_PUBLIC = {
     "orgs_provision_upgrade": ("post", "/api/orgs/{org_id}/provision/upgrade"),
     "repos_issue_closed_autoclose_get": ("get", "/api/repos/{owner}/{repo}/issue-closed-autoclose"),
     "repos_issue_closed_autoclose_set": ("put", "/api/repos/{owner}/{repo}/issue-closed-autoclose"),
+    "repos_sre_merge_exempt_get": ("get", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
+    "repos_sre_merge_exempt_set": ("put", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "takeover_abort": ("post", "/api/takeover/sessions/{session_id}/abort"),
     "takeover_attach": ("post", "/api/takeover/sessions/{session_id}/attach"),
     "takeover_finish": ("post", "/api/takeover/sessions/{session_id}/finish"),
@@ -612,6 +633,15 @@ EXPECTED_PUBLIC = {
     "track_collect": ("post", "/api/track/collect"),
     "track_device_token": ("post", "/api/track/device-token"),
     "version_gate_get": ("get", "/api/version-gate"),
+    # —— 基线自带登记缺口（dev 即红）：DevBox 凭据三条与 #5237 凭据多仓绑定 ——
+    # DevBox 第四卡：公开的用户面凭据换发/状态端点（分支已并入契约，补齐期望）
+    "devbox_credentials_status": ("get", "/api/devbox/credentials/status"),
+    "devbox_credentials_install_status": ("get", "/api/devbox/credentials/install-status"),
+    "devbox_credentials_auto_create": ("post", "/api/devbox/credentials"),
+    "settings_runtime_credential_repo_bindings": ("put", "/api/settings/runtime-credentials/{cid}/repos"),
+    "repos_sre_merge_exempt_get": ("get", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
+    "repos_sre_merge_exempt_set": ("put", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
+    "repos_host_user_bind": ("put", "/api/repos/{owner}/{repo_name}/host-user"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约
@@ -744,7 +774,9 @@ def test_x_token_scope_consistency():
                     # Issue 状态只读轮询（CLI wait 用）保持 dual
                     "/api/issues/{issue_id}/status": "get",
                     # 意见反馈提交：Agent（tk_）自动反馈场景 → dual
-                    "/api/feedback": "post"}
+                    "/api/feedback": "post",
+                    # Issue #5974：用户凭据或持有 knowledge:write 的 tk_ 均可写（tko_ 按 scope 403）
+                    "/api/knowledge/entry": "post"}
     for path, method in dual_samples.items():
         assert s["paths"][path][method]["x-token-scope"] == "dual",             f"期望 dual: {method} {path}"
 
@@ -757,6 +789,32 @@ def test_x_token_scope_consistency():
                        "/api/repos/{owner}/{repo}/workspace": "get"}
     for path, method in session_samples.items():
         assert (method, path) in actual_session_only,             f"期望 session_only: {method} {path}"
+
+def test_knowledge_entry_scope_matches_committed_contract():
+    """Issue #5974：入仓契约副本的 x-token-scope 必须等于当前代码渲染值。
+
+    `src/api/frontend/shell/openapi.json` 入仓，是部署即用的静态回落
+    （`scripts/release_pack.py` 打进发布包），只会手改而漂移——钉住它。
+    `help/api/openapi.json` 是构建/启动期落盘的规范副本，`.gitignore` 排除且测试期
+    不刷新（`src/api/grape_server.py` 的 test 环境分支），清理过的 checkout 下不存在，
+    因此存在才比对。
+    """
+    rendered = _schema()["paths"]["/api/knowledge/entry"]["post"]["x-token-scope"]
+    # 用户凭据（user_scope）或持有 knowledge:write 的 tk_；tko_ 在依赖处按 scope 403
+    assert rendered == "dual", f"渲染值漂移: {rendered!r}"
+
+    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    copies = ("src/api/frontend/shell/openapi.json", "help/api/openapi.json")
+    for rel in copies:
+        path = os.path.join(root, rel)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            committed = json.load(f)["paths"]["/api/knowledge/entry"]["post"].get("x-token-scope")
+        assert committed == rendered, (
+            f"{rel} 的 x-token-scope={committed!r} 与代码渲染值 {rendered!r} 不一致"
+            f"（跑 scripts/regenerate_openapi.py 重新生成）"
+        )
 
 def _user():
     """创建临时测试账号，返回 (id, username)。

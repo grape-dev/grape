@@ -20,7 +20,7 @@
       "hello"
     ]
   },
-  "model_config_path": "~/.config/opencode/opencode.json",
+  
   "usage_retry": false,
   "device_known": true,
   "capabilities": {

@@ -27,10 +27,17 @@ def test_target_repo_preflight_blocks_missing_credential(monkeypatch):
         "coding", "4996", record=False)
     assert block == {
         "_error": ("[target_repo_unavailable] gitcode:a/b 不可写或不可建树："
-                   "credential_missing（任务未派发该仓库可用 git 凭据）；"
+                   "credential_missing（任务未派发该仓库可用 git 凭据；"
+                   "可在仓库设置 → 凭据 补绑仓库级 Token 或指定托管人后重跑）；"
                    "任务已在前置阶段阻断。降级交付方式：在 Issue 评论提供内联补丁。"),
         "_started": False,
         "target_repo_key": "gitcode:a/b",
+        # Issue #6425：缺凭据属可修复状态，随 block 回传结构化修复入口。
+        "remediation": {
+            "kind": "bind_credential",
+            "repo_key": "gitcode:a/b",
+            "message": "仓库缺推送凭据：请补绑仓库级 Token 或指定托管人",
+        },
     }
     assert worktrees == []
 

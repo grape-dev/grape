@@ -8,7 +8,8 @@
  *   卡片与「流水线场景」卡一起闪断、随视图/入口间歇消失。
  *
  * 验证点：
- *   1. 状态码 0/1/2/3/4/5 → pending/running/completed/failed/cancelled/skipped。
+ *   1. 状态码 0/1/2/3/4/5 → pending/running/completed/failed/cancelled/skipped；
+ *      #6539 新增 6 → failed_passed（失败但已越过）。
  *   2. 场景节点派生：4 节点 → 4 行无 sre，label 取 name||id||tag，seq 取 latest_event.seq。
  *   3. 兜底过滤：pipeline.data 未就绪时按已知节点集合过滤 agent_statuses，绝不复活 sre；
  *      从未加载过（无帧）→ 整卡不渲染。
@@ -94,6 +95,10 @@ const STATUSES_5 = [
     assert.strictEqual(lib.agentStatusKey('weird'), 'pending')
     assert.strictEqual(lib.agentStatusKey('current'), 'running')
   })
+  check('#6539 状态码 6 → failed_passed（失败但已越过）', function () {
+    assert.strictEqual(lib.agentStatusKey(6), 'failed_passed')
+    assert.strictEqual(lib.agentStatusKey('failed_passed'), 'failed_passed')
+  })
 
   console.log('\n2. 场景节点派生（pipeline.nodes 优先）')
   check('4 节点场景 → 4 行、无 sre、顺序与场景一致', function () {
@@ -122,10 +127,11 @@ const STATUSES_5 = [
       { id: 'qa', node_status: 5 },
       { id: 'sre', node_status: 4 },
       { id: 'coding', node_status: 3 },
+      { id: 'issue', node_status: 6 },
     ])
     assert.deepStrictEqual(
       rows.map(function (r) { return r.status }),
-      ['skipped', 'cancelled', 'failed'],
+      ['skipped', 'cancelled', 'failed', 'failed_passed'],
     )
   })
 
@@ -209,11 +215,18 @@ const STATUSES_5 = [
       assert.strictEqual(d.agent_status.skipped, lang === 'zh' ? '已跳过' : 'Skipped')
     }
   })
+  check('#6539 zh/en 词条补 agent_status.failed_passed', function () {
+    for (const lang of ['zh', 'en']) {
+      const d = readLocale(lang)
+      assert.ok(d.agent_status, lang + ' 缺 agent_status 段')
+      assert.ok(d.agent_status.failed_passed, lang + ' 缺 agent_status.failed_passed')
+    }
+  })
   check('详情仍不渲染 PR 伪卡片', function () {
     assert.ok(/tk\.is_pr_event/.test(VIEW.match(/const agentStatusCardHtml = computed[\s\S]*?\n\}\)/)[0]))
   })
 
-  console.log('\n#4707 全部通过 (' + passed + '/15)')
+  console.log('\n#4707 全部通过 (' + passed + '/17)')
 })().catch(function (e) {
   console.error(e && e.stack ? e.stack : e)
   process.exit(1)

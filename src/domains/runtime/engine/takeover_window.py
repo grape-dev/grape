@@ -1,18 +1,3 @@
-"""接管窗口（Issue #4360）：allow_queue 接管 + F11 分钟级窗口治理。
-
-职责（纯 utility，不反向依赖 pipeline / service，避免 R5 模块环）：
-
-* `allow_queue` 开关解析（默认关闭，显式请求/环境变量才启用）；
-* hold 窗口阈值解析（可配置，带下限）；
-* `active_key` 确定性派生（repo|issue|agent|event_seq）；
-* placeholder task 的查询 / 窗口判定 / 原子状态 CAS；
-* 派发前 hold 决策 `pre_dispatch_plan`（不创建 task；创建由调用方经
-  `_enqueue_pipeline_task(takeover_placeholder=True)` 完成）。
-
-数据模型不新增表/列：placeholder 复用 `agent_tasks` 行，通过
-`event_type='__takeover_placeholder__'` 标识；窗口起点为行 `created_at`，
-单通道由「claim 与过期清理两条 `WHERE status='queued'` 原子 UPDATE」互斥保证。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -51,7 +36,6 @@ except Exception as _e:  # noqa: BLE001
 
 
 def _metrics_inc(outcome: str) -> None:
-    """结果计数（labels: hold_running / window_passed / claimed）；计数器不可用时静默。"""
     try:
         if _takeover_window_outcome_total is not None:
             _takeover_window_outcome_total.labels(outcome=outcome).inc()
@@ -65,7 +49,6 @@ HOLD_RUNNING_REASON = "hold_running"
 # 口径对齐 src/api/pipeline_constants.REPLAY_BLOCKING_EVENT_STATUSES：
 # 仅 completed/cancelled 不可重放；failed/timeout 保持既有失败重试语义。
 TERMINAL_EVENT_STATUSES = ("completed", "cancelled")
-# placeholder 视为仍占用节点的活跃态
 PLACEHOLDER_ACTIVE_STATUSES = ("running", "dispatched", "pending_self_report")
 # 创建端去重口径 = queued + 活跃态：service.enqueue_task 直接复用，避免 SQL 与常量漂移。
 PLACEHOLDER_OCCUPYING_STATUSES = ("queued",) + PLACEHOLDER_ACTIVE_STATUSES
@@ -89,18 +72,12 @@ def _truthy(raw) -> bool:
 
 
 def allow_queue_enabled(requested=None) -> bool:
-    """解析 allow_queue 开关：显式请求优先，否则读环境变量（默认关闭）。"""
     if requested is not None:
         return bool(requested)
     return _truthy(os.environ.get(ALLOW_QUEUE_ENV, "0"))
 
 
 def request_allow_queue(explicit=None, payload=None):
-    """请求级 allow_queue 三态解析：显式 true/false 优先，未传返回 None（交给 env）。
-
-    webhook / run_a2a_dispatch 共用，避免「显式 false」被收敛成 None 后又回落 env=1，
-    导致请求级关闭失效。
-    """
     if explicit is not None:
         return bool(explicit)
     if isinstance(payload, dict) and "allow_queue" in payload:
@@ -109,7 +86,6 @@ def request_allow_queue(explicit=None, payload=None):
 
 
 def hold_window_seconds(requested=None) -> int:
-    """解析 hold 窗口秒数：显式值 > 环境变量 > 默认值，并夹到下限。"""
     raw = requested
     if raw is None:
         raw = os.environ.get(HOLD_WINDOW_ENV, HOLD_WINDOW_DEFAULT_SECONDS)
@@ -126,7 +102,6 @@ def active_key(repo_key: str, issue_id, agent_type: str, event_seq: int) -> str:
 
 
 def normalize_engine_ids(raw) -> list[int]:
-    """场景 node.engine_runtime_ids / 本机引擎列表统一为 int 列表。"""
     if raw is None:
         return []
     items = raw if isinstance(raw, (list, tuple, set)) else [raw]
@@ -144,7 +119,6 @@ def normalize_engine_ids(raw) -> list[int]:
 
 
 def directed_local_engine(node_engine_ids, local_ids) -> int:
-    """节点绑定引擎与本机 direct 引擎的交集，返回首个命中 id（0=未命中）。"""
     bound = normalize_engine_ids(node_engine_ids)
     if not bound:
         return 0
@@ -199,10 +173,6 @@ def _row_dict(cursor, row) -> dict | None:
 
 
 def find_placeholders(repo_key: str, event_seq: int, agent_type: str = "") -> list[dict]:
-    """同一事件的全部 placeholder 行（按创建时间升序）。
-
-    同时返回已终态行（cancelled/failed），调用方据 status 决策；单通道校验只看活跃态。
-    """
     if not repo_key or not event_seq:
         return []
     try:
@@ -248,10 +218,6 @@ _CANCEL_PLACEHOLDER_SQL = (
 
 def cancel_placeholder_with_cursor(cursor, task_id: str,
                                    reason: str = WINDOW_PASSED_REASON) -> bool:
-    """在调用方事务内原子清理 placeholder（CAS），返回是否由本次调用完成。
-
-    单源 SQL：service 认领事务与 takeover_window 自带连接共用，避免两处漂移。
-    """
     cursor.execute(
         _CANCEL_PLACEHOLDER_SQL,
         (str(reason or WINDOW_PASSED_REASON)[:200],
@@ -260,7 +226,6 @@ def cancel_placeholder_with_cursor(cursor, task_id: str,
 
 
 def mark_placeholder_cancelled(task_id: str, reason: str = WINDOW_PASSED_REASON) -> bool:
-    """原子清理过期/不可接管的 placeholder；返回是否由本次调用完成 CAS。"""
     if not task_id:
         return False
     try:
@@ -289,12 +254,6 @@ def _reload_placeholder(repo_key: str, event_seq: int, agent_type: str,
 
 
 def _has_competing_placeholder(rows: list[dict], task_id: str) -> bool:
-    """同事件是否存在「更早的非 cancelled 占位」。
-
-    ``rows`` 已按 created_at/id 升序：只看排在自身之前的行——更早的占位无论
-    queued/running/completed 都视为已占用节点。这样即便创建端并发落了重复占位，
-    后建者永远无法认领（首个占位完成后也不会被第二个重复执行），先到先得。
-    """
     for row in rows:
         if str(row.get("id") or "") == str(task_id or ""):
             return False
@@ -308,12 +267,6 @@ def placeholder_claimable(row: dict, *, allow_queue: bool,
                           window_seconds: int | None = None,
                           now: datetime | None = None,
                           cancel_expired: bool = True) -> tuple[bool, str]:
-    """claim 前校验 placeholder 是否可接管。
-
-    返回 ``(ok, reason)``；reason 可读，供响应/日志与测试断言。
-    ``cancel_expired=False`` 供调用方在同一事务内用自身 cursor 完成过期清理
-    （避免跨连接 commit 打断外层的原子认领事务）。
-    """
     if not is_placeholder(row):
         return True, ""
     if not allow_queue:
@@ -344,10 +297,6 @@ def hold_response(repo_key: str, event_seq: int, issue_id, agent_type: str,
                   placeholder_task_id: str, runtime_id: int, *,
                   window_seconds: int | None = None, created_at=None,
                   action: str = "held", notice: str = "") -> dict:
-    """统一构造 held 响应（pre-dispatch hold 与 placeholder 新建共用）。
-
-    ``created_at`` 为空时以当前时间计算 hold_until；窗口起点取 placeholder.created_at。
-    """
     window = hold_window_seconds(window_seconds)
     created = _parse_dt(created_at) or _utc_now()
     expires = (created.replace(microsecond=0) + timedelta(seconds=window)).isoformat()
@@ -383,15 +332,6 @@ def pre_dispatch_plan(repo_key: str, event_seq: int, issue_id, agent_type: str,
                       node_engine_ids, local_ids, *,
                       allow_queue=None, window_seconds=None,
                       now: datetime | None = None) -> dict:
-    """派发前 hold 决策（不创建 task）。
-
-    返回 action：
-    - ``proceed``：不 hold，按原路径派发；
-    - ``needs_hold``：需要调用方创建 placeholder；
-    - ``already_held``：窗口内已有 queued placeholder（幂等，不重复创建）；
-    - ``hold_running``：同节点已有接管任务在跑（含过期清理 CAS 落败于 claim）；
-    - ``window_passed``：节点已终态，窗口已过，不再派发。
-    """
     if not allow_queue_enabled(allow_queue):
         return {"action": "proceed", "reason": "allow_queue_off"}
     local_rid = directed_local_engine(node_engine_ids, local_ids)

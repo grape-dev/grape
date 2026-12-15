@@ -1,15 +1,3 @@
-"""Claim 前置校验——可插拔 Predicate 链。
-
-独立模块，不依赖 cloud_worker/cloud_base/executor。
-Predicate 纯函数式：输入 task + runtime_id，输出 ClaimDecision，不改 DB。
-回退逻辑由 claim 端点统一处理。
-
-用法：
-    chain = ClaimPredicateChain([LlmCredentialPredicate()])
-    decision = chain.check(task, runtime_id)
-    if not decision.allowed:
-        # 端点统一回退 queued + 标记 claim_skip_cloud
-"""
 from __future__ import annotations
 
 import logging
@@ -18,27 +6,47 @@ from typing import Protocol, Any
 
 log = logging.getLogger(__name__)
 
+# Issue #6501：认领链拒绝原因 → engine-status 对外原因码。
+# engine-status 的 dispatch_blocked 必须与认领链同尺子，因此原因码在此定义一次，
+# dispatch_decision 与 routes 共用，避免两处各写一套字面量。
+CLAIM_REJECT_EXECUTOR_UNVERIFIED = "executor_unverified"
+CLAIM_REJECT_ENGINE_SATURATED = "engine_saturated"
+CLAIM_REJECT_PROVIDER_AT_CAPACITY = "provider_at_capacity"
+
+
+def has_verified_executor(probe_status: str, worker_version: str,
+                          credential_id: int = 0, installed=None,
+                          healthy=None, backend_status: str = "",
+                          cooldown_gate_passed: bool = False) -> bool:
+    """只读判定：引擎是否有可安全参与任务认领的执行器。
+
+    Issue #6501：engine-status 不能只凭健康分断言可派发——认领链会因执行器未验证
+    或后端熔断拒收，观测面必须复用同一把尺子。判定委托给
+    ``service._has_verified_executor``（认领链调用的同一函数），不再在此复制一份，
+    让探活硬失败 / 后端 degraded-unavailable / healthy=0 / 远端 pending 的口径
+    只有一处真源。``cooldown_gate_passed`` 由认领侧冷却闸门给出：观测面没有冷却
+    状态，按 False 处理（degraded 保守判为阻断，宁可少报可派发）。
+    """
+    from src.domains.runtime.engine.service import _has_verified_executor
+    return _has_verified_executor(
+        probe_status, worker_version, credential_id=credential_id,
+        installed=installed, healthy=healthy, backend_status=backend_status,
+        cooldown_gate_passed=cooldown_gate_passed)
+
 
 @dataclass(frozen=True)
 class ClaimDecision:
-    """Predicate 校验结果。纯数据，不含副作用。"""
     allowed: bool
     reason: str = ""
 
 
 class ClaimPredicate(Protocol):
-    """Claim 前置校验策略。输入 task + runtime_id，输出决策。不改 DB、不改 task 状态。"""
 
     def check(self, task: dict, runtime_id: int) -> ClaimDecision:
         ...
 
 
 class ClaimPredicateChain:
-    """有序 Predicate 链。短路逻辑：任一拒绝则拒绝。
-
-    后续加校验只需 chain.add(NewPredicate()) 或在初始化列表加一项。
-    每个 Predicate 可独立测试。
-    """
 
     def __init__(self, predicates: list[ClaimPredicate] | None = None):
         self._predicates = predicates or []
@@ -51,7 +59,7 @@ class ClaimPredicateChain:
                 log.error(f"predicate {type(p).__name__} raised (fail-open): {e}")
                 return ClaimDecision(allowed=True)
             if not decision.allowed:
-                return decision  # 短路——第一个拒绝的就返回
+                return decision
         return ClaimDecision(allowed=True)
 
     def add(self, predicate: ClaimPredicate):
@@ -59,22 +67,8 @@ class ClaimPredicateChain:
 
 
 class LlmCredentialPredicate:
-    """云沙箱任务必须有 LLM Key。
-
-    只校验 runtime_type='cloud' 的任务（cloud_worker claim 的）。
-    本机 worker（runtime_type='local'）/ 用户注册 worker（runtime_type='user'）→ 直接通过。
-    DB 查询失败 → fail-open（不拦，避免 DB 瞬断卡死全部）。
-    用户确实没配 Key → fail-closed（拒绝）。
-
-    依赖注入 credential_reader：默认用 SandboxRepository，测试时可替换为 mock。
-    不直接写 SQL。
-    """
 
     def __init__(self, credential_reader=None):
-        """Args:
-            credential_reader: 可选，实现 query_llm_env(user_id, engine_type) -> dict 的对象。
-                默认用 SandboxRepository。
-        """
         self._reader = credential_reader
 
     def _get_reader(self):
@@ -86,24 +80,23 @@ class LlmCredentialPredicate:
     def check(self, task: dict, runtime_id: int) -> ClaimDecision:
         runtime_type = task.get("runtime_type", "")
         if runtime_type != "cloud":
-            return ClaimDecision(allowed=True)  # 非云沙箱不校验
+            return ClaimDecision(allowed=True)
 
         user_id = task.get("user_id", 0) or 0
         if not user_id:
-            return ClaimDecision(allowed=True)  # 查不到 user_id 不拦
+            return ClaimDecision(allowed=True)
 
         try:
             reader = self._get_reader()
-            # engine_type 从 task dict 的 runtime_info 提取（claim → get_task JOIN agent_runtimes）
             import json as _json
             _ri = _json.loads(task.get("runtime_info") or "{}")
             engine_type = _ri.get("engine_type", "") or ""
             llm_env = reader.query_llm_env(user_id, engine_type)
             if llm_env and llm_env.get("_LLM_API_KEY"):
-                return ClaimDecision(allowed=True)  # 有 LLM Key
+                return ClaimDecision(allowed=True)
         except Exception as e:
             log.error(f"LlmCredentialPredicate: query failed (fail-open): {e}")
-            return ClaimDecision(allowed=True)  # DB 异常 fail-open
+            return ClaimDecision(allowed=True)
 
         return ClaimDecision(
             allowed=False,

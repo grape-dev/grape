@@ -131,7 +131,8 @@ def test_filter_repos_admin_not_hosted_shows_host_button():
 def test_filter_repos_member_but_managed_hides_host_button():
     """403 根因看护：维护员 + 仓库已被他人托管 → 不得显示「加入并托管」"""
     _clean()
-    user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=123)
+    user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=123,
+                            host_user_id="u-owner", webhook_secret="wh-secret")
     repos = [{"repo_key": "gitcode:owner/repo", "full_name": "owner/repo", "owner": "owner", "name": "repo",
               "description": "", "is_admin": False, "is_join": False}]
     out = _filter(1, repos)
@@ -176,7 +177,8 @@ def test_filter_repos_member_managed_no_webhook_shows_joined():
 def test_filter_repos_admin_managed_hosted():
     """Admin + 仓库已在 managed_repos → 已托管、展示「进入项目」"""
     _clean()
-    user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=777)
+    user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=777,
+                            host_user_id="u-owner", webhook_secret="wh-secret")
     repos = [{"repo_key": "gitcode:owner/repo", "full_name": "owner/repo", "owner": "owner", "name": "repo",
               "description": "", "is_admin": True, "is_join": False}]
     out = _filter(1, repos)
@@ -202,7 +204,8 @@ def test_filter_repos_ignores_unmanaged_member():
 def test_filter_repos_prefix_isolates_across_platforms():
     """跨平台同名仓库隔离：gitcode 已托管不影响 github 同名仓库的托管状态"""
     _clean()
-    user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=1)
+    user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=1,
+                            host_user_id="u-owner", webhook_secret="wh-secret")
     repos = [
         {"repo_key": "gitcode:owner/repo", "full_name": "owner/repo", "owner": "owner", "name": "repo",
          "description": "", "is_admin": False, "is_join": False},

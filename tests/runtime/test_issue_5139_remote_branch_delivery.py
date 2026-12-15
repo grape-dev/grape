@@ -174,7 +174,7 @@ class TestQaPrDimensionProbe:
         init_sha = _git(["rev-parse", "HEAD"], str(git_src)).stdout.strip()
         probed = []
 
-        def _probe(repo_key, branch, token=""):
+        def _probe(repo_key, branch, token="", **k):
             probed.append(branch)
             return True
 
@@ -201,7 +201,7 @@ class TestQaPrDimensionProbe:
         """交付分支存在但 PR 分支不存在时不得误判未交付（实测复现的 404 分支）。"""
         init_sha = _git(["rev-parse", "HEAD"], str(git_src)).stdout.strip()
 
-        def _probe(repo_key, branch, token=""):
+        def _probe(repo_key, branch, token="", **k):
             # 只有交付分支存在；PR 维度契约分支在远端不存在
             return branch == "feat/issue-5139"
 

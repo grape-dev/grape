@@ -19,7 +19,7 @@
       "--version"
     ]
   },
-  "model_config_path": "",
+  
   "usage_retry": false,
   "device_known": false,
   "capabilities": {

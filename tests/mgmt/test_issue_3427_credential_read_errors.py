@@ -298,13 +298,14 @@ def test_three_failure_codes_and_messages_distinct():
                                               CREDENTIAL_ERROR_HTTP_STATUS,
                                               credential_error_detail)
     codes = ["TOKEN_MISSING", "TOKEN_DECRYPT_FAILED", "TOKEN_REJECTED_UPSTREAM",
-             "REPO_NOT_BOUND_TO_USER"]
+             "REPO_NOT_BOUND_TO_USER", "CREDENTIAL_EXPIRED"]
     msgs = [CREDENTIAL_ERROR_MESSAGES[c] for c in codes]
     assert len(set(msgs)) == len(msgs)
     for c, m in zip(codes, msgs):
         assert len(m) > 20, "文案必须可行动而非一句空话"
     assert CREDENTIAL_ERROR_HTTP_STATUS["TOKEN_REJECTED_UPSTREAM"] == 401
     assert CREDENTIAL_ERROR_HTTP_STATUS["REPO_NOT_BOUND_TO_USER"] == 403
+    assert CREDENTIAL_ERROR_HTTP_STATUS["CREDENTIAL_EXPIRED"] == 401
     d = credential_error_detail("TOKEN_MISSING", "GitHub")
     assert d["error_code"] == "TOKEN_MISSING" and d["code"] == 400
     assert "bot-token" in d["message"]

@@ -1,10 +1,4 @@
-"""RuntimeAgent HTTP 客户端（仅外连，见 agent-runtime-design.md §7.4 / tech-impl.md §3.1）。
-
-用 aiohttp.ClientSession 连接池（已在依赖，避免新增 requests）。
-终态回调（complete/fail）带指数退避（4s→8s→…→64s），仅 5xx/408/429 重试。
-runtime_gone（404）→ 清理本地 → 幂等重注册。
-"""
-import asyncio, json, logging, os, random, time
+import asyncio, json, logging, os, random, re, time
 
 from src.domains.runtime.engine.runtime_id_guard import (
     RUNTIME_ID_MISSING,
@@ -12,7 +6,9 @@ from src.domains.runtime.engine.runtime_id_guard import (
     missing_runtime_id_error,
     parse_runtime_id,
 )
+from src.kernel.env_values import env_int
 from src.kernel.sandbox_status_metrics import record_failure as _record_sandbox_status_failure
+from src.kernel.sandbox_orphan import terminal_ack_ok
 
 log = logging.getLogger("devops-bot")
 
@@ -23,7 +19,6 @@ _DEFAULT_RETRY_BUDGET_SECONDS = 90.0
 
 
 def _client_retry_jitter() -> float:
-    """退避抖动比例（`GRAPE_CLIENT_RETRY_JITTER`，0~0.5，默认 0.2）。"""
     raw = os.environ.get("GRAPE_CLIENT_RETRY_JITTER", "")
     try:
         val = float(raw)
@@ -33,7 +28,6 @@ def _client_retry_jitter() -> float:
 
 
 def _client_retry_budget() -> float:
-    """单次请求重试总时长上限（`GRAPE_CLIENT_RETRY_BUDGET_SECONDS`，默认 90s，0=不限）。"""
     raw = os.environ.get("GRAPE_CLIENT_RETRY_BUDGET_SECONDS", "")
     try:
         val = float(raw)
@@ -43,12 +37,10 @@ def _client_retry_budget() -> float:
 
 
 def _monotonic() -> float:
-    """可替换的单调时钟（测试用；避免 patch 全局 time 影响事件循环）。"""
     return time.monotonic()
 
 
 def _next_backoff(base: float, cap: float, jitter: "float | None" = None) -> float:
-    """下一次退避秒数：`min(base, cap)` 加 ±jitter 抖动。"""
     j = _client_retry_jitter() if jitter is None else jitter
     d = min(float(base), float(cap))
     return max(0.0, d * (1.0 - j + 2.0 * j * random.random()))
@@ -59,11 +51,6 @@ class RetryableError(Exception):
 
 
 class RuntimeGoneError(Exception):
-    """404 且请求路径含 ``runtime``：调用方应重注册。
-
-    ``text`` 保留响应体原文——任务级归属校验拒绝也走 404（Issue #4422），
-    只有拿到 body 才能区分「任务不是我的」与「端点不存在/服务端重启」。
-    """
 
     def __init__(self, path: str = "", text: str = ""):
         super().__init__(path)
@@ -72,16 +59,10 @@ class RuntimeGoneError(Exception):
 
 
 class CredentialRevokedError(Exception):
-    """401 凭据被吊销（revoke）——不可恢复，调用方应中止任务并退出 worker 进程。"""
     pass
 
 
 class ReportBatchError(Exception):
-    """4xx 批次级失败（413 payload too large / 400 bad request 等，Issue #975）。
-
-    与网络错误（可重试，返回 {}）不同：同批次原样重试大概率仍失败，
-    调用方应拆批重发或降级占位，绝不得当成功清空 batch。
-    """
 
     def __init__(self, status: int, text: str = ""):
         super().__init__(f"http {status}: {text}")
@@ -93,12 +74,116 @@ class ReportBatchError(Exception):
 # 404 runtime gone / 408+429 可重试），不得进入 ReportBatchError 拆批降级分支
 NON_BATCH_4XX_STATUSES = (401, 404, 408, 429)
 
+# Issue #5281：一手错误帧上报体量上限。复审 F5：上限之外必须留痕（截断标记/丢弃计数），
+# 否则事件详情看不出「证据被截短」，会把不完整的帧当成完整根因。
+# 不是协议上限：两值均可由 env 覆盖（GRAPE_TASK_ERROR_FRAMES / _CHARS），
+# 实测分布见 docs/issue-5281/pending-values.md（Issue #5281 复审 F5）。
+MAX_TASK_ERROR_FRAMES = env_int("GRAPE_TASK_ERROR_FRAMES", 5, minimum=1)
+MAX_TASK_ERROR_CHARS = env_int("GRAPE_TASK_ERROR_CHARS", 300, minimum=1)
+_TRUNCATED_MARK = "…[truncated]"
+
+
+def clip_task_errors(task_errors) -> list:
+    """收敛待上报的一手错误帧：保留原顺序，截断/超限都留可见标记（复审 F5）。
+
+    dict 帧保留结构化分类码（``error_kind`` / ``retriable``），只截断其 message
+    文本；整条 ``str()`` 会把分类码扁平成文本，收口拿不到结构化判据（Issue #6445）。
+    """
+    items = []
+    for entry in (task_errors or []):
+        if isinstance(entry, dict):
+            text = str(entry.get("message") or entry.get("error") or "").strip()
+            if not text:
+                continue
+            item = dict(entry)
+            item["message"] = text
+            items.append(item)
+        else:
+            text = str(entry or "").strip()
+            if text:
+                items.append(text)
+    kept = []
+    for item in items[:MAX_TASK_ERROR_FRAMES]:
+        if isinstance(item, dict):
+            text = item["message"]
+            if len(text) > MAX_TASK_ERROR_CHARS:
+                item["message"] = text[:MAX_TASK_ERROR_CHARS] + _TRUNCATED_MARK
+        elif len(item) > MAX_TASK_ERROR_CHARS:
+            item = item[:MAX_TASK_ERROR_CHARS] + _TRUNCATED_MARK
+        kept.append(item)
+    dropped = len(items) - len(kept)
+    if dropped > 0:
+        tail = f"…[{dropped} more error frames dropped]"
+        if kept:
+            last = kept[-1]
+            if isinstance(last, dict):
+                last["message"] = f"{last['message']} {tail}"
+            else:
+                kept[-1] = f"{last} {tail}"
+        else:
+            kept = [tail]
+    return kept
+
 # 任务已不存在 / 已不归属本凭据：服务端 task_access 归属校验拒绝时固定回
 # 404 {"detail": "not found"}（Issue #4422 IDOR 修复，故意与「任务不存在」同形）。
-# 必须与「网络错误、拿不到结论」区分开——前者是终态（调用方应清理本地会话），
+# 必须与「网络错误，拿不到结论」区分开——前者是终态（调用方应清理本地会话），
 # 后者只是本轮查不到。历史上 404 被当成网络错误无限重试，导致外部 worker 上的
 # 幽灵会话每 0.5s 对已不归自己的任务刷日志（2026-12-03 404 风暴：峰值 200+ QPS）。
 TASK_NOT_FOUND = "not_found"
+
+
+def load_env_visibility(backend_name: str = "") -> dict | None:
+    """读取本机认证契约结论（Issue #6562 生产者产物，缺失返回 None）。
+
+    优先按 backend 读（``env_visibility/<backend>.json``，多引擎互不覆盖）。
+    回落 ``latest.json`` 时**必须校验 backend 字段**：latest 是「最近一次任何 backend」
+    的结论，把它挂到另一个 runtime 上会把 A 引擎的 fail 报成 B 引擎的结论——闸门据此
+    隔离一台其实好的机器。字段为空（老版本产物）才当作兼容口径放行。
+    """
+    try:
+        base = os.environ.get("GRAPE_WORKER_CONFIG_DIR") or os.path.expanduser("~/.grape")
+        d = os.path.join(base, "env_visibility")
+        path = ""
+        if backend_name:
+            name = re.sub(r"[^A-Za-z0-9_.-]", "_", backend_name) or "default"
+            path = os.path.join(d, f"{name}.json")
+        if not path or not os.path.isfile(path):
+            path = os.path.join(d, "latest.json")
+        if not os.path.isfile(path):
+            return None
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        _ev_backend = str(data.get("backend") or "").strip()
+        if backend_name and _ev_backend and _ev_backend != str(backend_name).strip():
+            # latest.json 属于别的引擎：宁可报「无结论」（闸门放行），也不串结论
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def attach_env_visibility(runtimes: list[dict]) -> list[dict]:
+    """把本机最近一次认证契约结论挂到注册载荷的每个引擎上（返回副本）。
+
+    Issue #6562：服务端据此置 env_probe_verdict，否则派发准入没有生产者、永远不可达。
+    QA I-4：就地改写调用方的 dict 会污染复用同一批对象的调用方，这里一律复制。
+    """
+    out: list[dict] = []
+    for _r in runtimes or []:
+        if not isinstance(_r, dict):
+            out.append(_r)
+            continue
+        if _r.get("env_visibility"):
+            out.append(_r)
+            continue
+        _copy = dict(_r)
+        _ev = load_env_visibility(str(_r.get("name") or _r.get("backend") or ""))
+        if _ev:
+            _copy["env_visibility"] = _ev
+        out.append(_copy)
+    return out
 
 
 class RuntimeClient:
@@ -115,7 +200,7 @@ class RuntimeClient:
         self.base = server.rstrip("/")
         self.token = token
         self._timeout_secs = timeout
-        self._timeout = None  # aiohttp.ClientTimeout, built in _ensure_session
+        self._timeout = None
         self._connector = None
         self._session = None
         self._max_connections = max_connections
@@ -126,9 +211,8 @@ class RuntimeClient:
         self.consecutive_failures = 0
         # 心跳连续失败次数（按心跳「轮次」计，一轮内部可能已含多次传输级重试）。
         self.heartbeat_fail_streak = 0
-        # Issue #1011：worker v2-first（uid 寻址）状态
-        self._uid_by_rid = {}    # runtime_id -> engine_uid（register 响应 / 本地持久化）
-        self._v2_enabled = True  # 空白 404/405 判定对端为旧服务端后置 False（记忆，不再每轮撞 v2）
+        self._uid_by_rid = {}
+        self._v2_enabled = True
         self.last_register_detail = []
         # Issue #4082：最近一次注册回包里被判定非法的 runtime id 原始值（逐条过滤后仍保留
         # 合法 id；调用方据此把下次重注册提前，补齐错 id 的引擎）
@@ -138,9 +222,6 @@ class RuntimeClient:
         self._killed_sandbox_ids: set[str] = set()
         self._load_engine_uids()
 
-    # ------------------------------------------------------------------
-    # Issue #1011：engine_uid 持久化（重启后本地 uid 不丢，claim 不依赖服务端 id 记忆）
-    # ------------------------------------------------------------------
 
     @property
     def _uid_store_path(self) -> str:
@@ -148,7 +229,6 @@ class RuntimeClient:
         return os.environ.get("GRAPE_WORKER_UID_FILE") or "worker-engine-uids.json"
 
     def _load_engine_uids(self) -> None:
-        """启动时从本地 JSON 恢复 uid 映射（文件缺失/损坏静默降级 v1）。"""
         try:
             import json, os
             if not os.path.exists(self._uid_store_path):
@@ -161,7 +241,6 @@ class RuntimeClient:
             log.warning(f"worker uid store load failed (fallback v1): {e}")
 
     def persist_engine_uids(self) -> None:
-        """register 成功后落盘 uid 映射（幂等，失败仅告警不影响主流程）。"""
         try:
             import json
             tmp = self._uid_store_path + ".tmp"
@@ -176,29 +255,14 @@ class RuntimeClient:
         return self._uid_by_rid.get(int(runtime_id)) or ""
 
     def _remember_register_detail(self, detail: list) -> None:
-        """register 响应明细 {id, name, engine_uid} → uid 映射 + 落盘。"""
         for r in detail or []:
             if isinstance(r, dict) and r.get("id") is not None and r.get("engine_uid"):
                 self._uid_by_rid[int(r["id"])] = str(r["engine_uid"]).strip().lower()
         if detail:
             self.persist_engine_uids()
 
-    # ------------------------------------------------------------------
-    # Issue #1011：v2 调用原语（404 语义二分）
-    # ------------------------------------------------------------------
 
     async def _request_raw(self, method: str, path: str, body=None, retries: int = 1, session=None):
-        """一次性探测请求：返回 (status, json_or_None, text)。
-
-        与 _request 的区别：不吞 404，供 v2-first 回退判定按「空白 404/405 =
-        旧服务端」vs「body 带 UNKNOWN_ENGINE_UID = uid 失效」二分。
-        session：可选专用会话（标签探活走短超时 _poll_session，Issue #4082——
-        探活失败必须快速失败，不能用 30s 主会话把 claim 循环拖住）。
-
-        Issue #3969：与 _request 共用抖动（±20%）与总时长预算（默认 90s）——heartbeat-v2
-        也走本函数，若只有固定 2s→4s→…→32s 退避，30 个 worker 仍会在同一时点重试
-        （惊群未消除）。
-        """
         delay = 2
         attempt = 0
         _started = _monotonic()
@@ -243,13 +307,12 @@ class RuntimeClient:
 
     @staticmethod
     def _is_blank_not_found(status: int, data, text: str) -> bool:
-        """空白 404/405（`{"detail":"Not Found"}`，无业务错误码）= 旧服务端，端点不存在。"""
         if status not in (404, 405):
             return False
         if isinstance(data, dict):
             detail = data.get("detail")
             if isinstance(detail, dict) and detail.get("code"):
-                return False   # 业务错误码（如 UNKNOWN_ENGINE_UID）→ 非「端点不存在」
+                return False
             if data.get("code"):
                 return False
         if "UNKNOWN_ENGINE_UID" in (text or ""):
@@ -258,14 +321,6 @@ class RuntimeClient:
 
     @staticmethod
     def _is_task_scoped_404(status: int, text: str) -> bool:
-        """404 是否来自任务级归属校验（任务不存在 / 不归属本凭据）而非「路由不存在」。
-
-        服务端归属校验拒绝固定回 404 {"detail": "not found"}（小写 not，Issue #4422
-        故意与「任务不存在」同形）；FastAPI/Starlette 路由不存在/旧服务端则是
-        {"detail": "Not Found"}（大写 N）。大小写是两者唯一可辨的差异，故用**区分大小写**
-        的精确比较：只有确实来自任务级校验的 404 才算终态，避免升级期旧服务端缺端点
-        被误判成「任务没了」而杀掉健康任务。
-        """
         if status != 404:
             return False
         _text = text or ""
@@ -277,13 +332,11 @@ class RuntimeClient:
             # 该分支恒不命中，任务级 404 会被当成网络错误继续重投。
             return '"detail":"notfound"' in _text.replace(" ", "")
         if isinstance(data, dict):
-            # 区分大小写比较：task_access 是 "not found"，Starlette 是 "Not Found"
             return data.get("detail") == "not found"
         return False
 
     @staticmethod
     def _is_uid_stale(data, text: str) -> bool:
-        """body 带明确错误码 UNKNOWN_ENGINE_UID = 服务端支持 v2 但 uid 已漂移。"""
         if isinstance(data, dict):
             detail = data.get("detail")
             if isinstance(detail, dict) and detail.get("code") == "UNKNOWN_ENGINE_UID":
@@ -293,14 +346,6 @@ class RuntimeClient:
         return "UNKNOWN_ENGINE_UID" in (text or "")
 
     async def _v2_first(self, path_v2: str, payload: dict, v1_call, *args, **kwargs):
-        """v2-first / v1-fallback 调用壳（claim 系与上报共用）。
-
-        - uid 已知且 v2 许可开启 → 先调 v2 路径；
-        - 空白 404/405 → 判定旧服务端：记忆性关闭 v2（不再每轮撞 v2），回退 v1；
-        - UNKNOWN_ENGINE_UID → uid 失效（引擎删除/重派生窗口）：回退 v1 id 口径
-          （v1 再失效由既有 RuntimeGoneError → 重注册链路兜底，register 幂等）；
-        - v2 200 → 直接返回响应。
-        """
         if self._v2_enabled:
             status, data, text = await self._request_raw("POST", path_v2, payload, retries=1)
             if status == 200:
@@ -315,7 +360,6 @@ class RuntimeClient:
         return await v1_call(*args, **kwargs)
 
     async def claim_v2_capabilities(self, engine_uid: str) -> dict | None:
-        """capabilities.uid_claim 探测（A13）：旧服务端 404 返回 None（不误判、不切 v2）。"""
         status, data, text = await self._request_raw(
             "GET", f"/api/runtime/runtimes/uid/{engine_uid}/tasks/claim-capabilities", None, retries=1)
         if status == 200 and isinstance(data, dict):
@@ -326,9 +370,6 @@ class RuntimeClient:
     async def _ensure_session(self):
         if self._session is None or self._session.closed:
             import aiohttp
-            # force_close=False + keepalive: 复用 TCP 连接减少握手开销，
-            # 配合 enable_cleanup_closed 清理半关闭连接，避免 CLOSE-WAIT 僵尸。
-            # ssl=False: 内网 IP 访问时 SSL 证书 SAN 不包含 IP 地址，跳过验证
             self._connector = aiohttp.TCPConnector(
                 limit=self._max_connections,
                 force_close=False,
@@ -347,35 +388,19 @@ class RuntimeClient:
             )
 
     async def reset_session(self):
-        """强制关闭并重建连接池（处理 CLOSE-WAIT 死连接）。"""
         log.warning("resetting aiohttp session (clearing stale connections)")
         await self.close()
         self._connector = None
         self._session = None
 
     def _note_success(self) -> None:
-        """请求成功：清空连续失败计数（单次瞬时故障不算失败）。"""
         self.consecutive_failures = 0
 
     def _note_failure(self) -> None:
-        """重试耗尽 / 网络错误：连续失败计数 +1（单次 502 若被重试覆盖不会走到这里）。"""
         self.consecutive_failures += 1
 
     async def _request(self, method: str, path: str, body=None, retries: int = 4,
                        error_sink: dict | None = None, session=None) -> dict | None:
-        """HTTP 请求 + 指数退避。404 且含 runtime → RuntimeGone。返回 JSON 或 None。
-
-        401 鉴权失败（凭据被吊销/revoke）抛 CredentialRevokedError——调用方感知后
-        应中止任务并退出进程，而不是当网络错误无限重试（2026-09-30 吊销场景复盘）。
-
-        Issue #975：返回 None 时把最近一次 HTTP 错误记录到 self.last_http_error
-        （{"status": int, "text": str}，status=0 表示网络/重试耗尽），供 report_messages
-        区分 410 终态 / 4xx 批次级失败 / 网络错误。
-
-        error_sink（QA 复审修复）：并发请求会互相覆盖实例级 last_http_error，
-        需要可靠读取本次错误的调用方（report_messages 三态判定）传入本次调用
-        私有的 dict，错误同时写入 sink 与 last_http_error（后者仅为兼容保留）。
-        """
         self.last_http_error = None
         _started = _monotonic()
         _budget = _client_retry_budget()
@@ -391,7 +416,7 @@ class RuntimeClient:
         attempt = 0
         while True:
             if session is not None:
-                _sess = session          # 心跳等专用会话，不参与共享池排队
+                _sess = session
             else:
                 await self._ensure_session()
                 _sess = self._session
@@ -429,11 +454,11 @@ class RuntimeClient:
                     except Exception:
                         return {}
             except CredentialRevokedError:
-                raise  # 凭据失效不重试，直接上抛——调用方决定退出
+                raise
             except RuntimeGoneError as _rge:
                 log.warning(f"runtime_gone: {path}, clearing and re-registering")
                 _record(404, getattr(_rge, "text", "") or "runtime gone")
-                return None  # 调用方处理重注册
+                return None
             except RetryableError:
                 if attempt >= retries or (_budget > 0 and _monotonic() - _started >= _budget):
                     log.warning(f"RuntimeClient {method} {path} retries exhausted")
@@ -455,23 +480,42 @@ class RuntimeClient:
                 delay = min(delay * 2, 64)
                 attempt += 1
 
+    def _worker_instance_identity(self) -> dict:
+        """Identity this Worker process reports to the server (Issue #6759).
+
+        A credential is shared by every Worker started with the same token; the
+        host + working-directory key lets the server tell those instances apart and
+        name them when they overwrite each other's device/engine registration.
+        """
+        cached = getattr(self, "_worker_instance_identity_cache", None)
+        if cached:
+            return cached
+        try:
+            from src.domains.runtime.engine.worker_instances import local_instance_identity
+            identity = local_instance_identity()
+        except Exception as _e:
+            log.debug(f"worker instance identity unavailable: {_e}")
+            return {}
+        self._worker_instance_identity_cache = identity
+        return identity
+
     async def register(self, runtimes: list[dict], device_name: str = "",
                        cli_version: str = "", local_skills: list[dict] | None = None,
                        provider: str = "") -> tuple[list[int], str]:
-        """注册引擎，返回 (runtime_ids, probe_url)。probe_url：v3.0 启动可达性探测地址。
-        local_skills：per-engine 本地 skill 列表（可选，向后兼容）。"""
-        payload = {"device_name": device_name, "cli_version": cli_version, "runtimes": runtimes}
+        payload = {"device_name": device_name, "cli_version": cli_version,
+                   "runtimes": attach_env_visibility(runtimes)}
+        payload.update(self._worker_instance_identity())
         if local_skills is not None:
             payload["local_skills"] = local_skills
-        # [沙箱迁移] provider: "devbox"/"cubesandbox"/""(空=本机/默认)——cloud_worker 传入
         if provider:
             payload["provider"] = provider
         data = await self._request("POST", "/api/runtime/register", payload)
+        for _conflict in ((data or {}).get("instance_conflicts") or []):
+            if isinstance(_conflict, dict) and _conflict.get("message"):
+                log.warning("worker_identity_conflict: " + str(_conflict["message"]))
         if not data:
             return [], ""
         _detail = [r for r in (data.get("runtimes") or []) if isinstance(r, dict)]
-        # Issue #471 S2：暴露最近一次注册明细（{id, name}），供 _reregister 按 name
-        # 配对 rid→引擎（个别引擎被跳过时位置对齐会错位）。测试 Fake 亦可提供该属性。
         self.last_register_detail = _detail
         # Issue #4082：注册回包必须回填**真实 id**——非法 id（0/None/"abc"）不再作为
         # runtime_ids 兜底。0 是非法 id，放行就会让后续探活/心跳拼出 /runtimes/0/*
@@ -493,8 +537,6 @@ class RuntimeClient:
             log.error(f"{RUNTIME_ID_MISSING} {err.message} — register reply carried "
                       f"{len(invalid_ids)} invalid runtime id(s); kept {len(ids)} valid id(s) "
                       f"and scheduling re-register for the rest: {invalid_ids}")
-        # Issue #1011：register 响应双带 {id, engine_uid} → uid 映射 + 本地持久化
-        # （重启后 claim 不依赖服务端 id 记忆；旧服务端无 engine_uid 字段静默忽略）
         try:
             self._remember_register_detail(
                 [r for r in _detail if parse_runtime_id(r.get("id")) is not None])
@@ -503,17 +545,10 @@ class RuntimeClient:
         return ids, (data.get("probe_url") or "")
 
     async def latest_version(self) -> str:
-        """查询服务端当前 Worker 安装包版本（worker-server-delivery-design.md §2.4）。"""
         data = await self._request("GET", "/api/runtime/install/latest", retries=1)
         return (data or {}).get("version", "")
 
     async def _heartbeat_session(self):
-        """心跳专用会话：与任务上报的连接池隔离。
-
-        心跳被 messages 上报挤掉是「引擎经常失联」的直接成因：一个跑了很久的任务
-        持续批量上报，占满共享池 → 心跳排队 → 连续失败三次 → 服务端判 offline。
-        心跳只需要一条连接，单独开会话最省事也最稳。
-        """
         import aiohttp
         if getattr(self, "_hb_session", None) is None or self._hb_session.closed:
             self._hb_session = aiohttp.ClientSession(
@@ -525,13 +560,6 @@ class RuntimeClient:
         return self._hb_session
 
     async def _poll_session(self):
-        """轮询专用会话：短超时（5s）。
-
-        claim / claim_by_tag / get_tags 每轮循环都要发一次，用默认 30s 超时的话，
-        一次失败就吃掉两个心跳周期；多个 rid × 多个 tag 串行叠加，主循环会被拖到
-        分钟级，心跳协程完全饿死（实测远端两个凭据的心跳长期 149-157s，
-        而同一端点的直接压测只要 0.05s）。轮询失败要快速失败、下一轮再来。
-        """
         import aiohttp
         if getattr(self, "_poll_session_obj", None) is None or self._poll_session_obj.closed:
             self._poll_session_obj = aiohttp.ClientSession(
@@ -543,12 +571,6 @@ class RuntimeClient:
         return self._poll_session_obj
 
     async def get_task_env_full(self, task_id: str) -> dict:
-        """获取任务环境变量（含 LLM key + AK/SK）。cloud_worker 用这个替代直接查 DB。
-
-        [沙箱迁移] cloud_worker._cloud_execute_task 调用本方法（含 USER_GITCODE_TOKEN /
-        _LLM_* 注入链路）。旧分支移植——原迁移漏掉导致 cloud_worker 执行任务时
-        AttributeError（client 无此方法）。与 get_task_env 的差异：retries=2。
-        """
         data = await self._request("GET", f"/api/runtime/tasks/{task_id}/env", retries=2)
         if data:
             # [repo-llm-credential spec A] 透传 env 之外的显式失败标记（llm_cred_missing/
@@ -563,12 +585,10 @@ class RuntimeClient:
                 # [Issue #4783] 注入阶段诊断透传：worker 据此判定 env_error 可重试并留痕
                 _env["llm_cred_stage"] = data.get("llm_cred_stage", "")
                 _env["llm_cred_cause"] = data.get("llm_cred_cause", "")
-                # [Issue #4767] 组装异常标记与 error_code 一并透传（与 #4783 诊断字段并存）
                 if data.get("env_error"):
                     _env["env_error"] = True
                 if data.get("error_code"):
                     _env["error_code"] = data.get("error_code", "")
-                # [Issue #4767] 子阶段一并透传，worker 的 env_assembly_error 日志才带 stage
                 if data.get("env_assembly_stage"):
                     _env["env_assembly_stage"] = data.get("env_assembly_stage", "")
             return _env
@@ -586,12 +606,7 @@ class RuntimeClient:
             "llm_cred_hint": "任务环境获取失败（worker 侧 /env 请求失败），请查看平台日志后重试",
         }
 
-    # [沙箱迁移 i7 漏移植恢复 2026-11-11] cloud_worker 经 remote_services 走 HTTP 签发/
-    # 撤销 proxy token（B 机器无 DB）。此前 client 缺这两个方法 → worker claim 后
-    # "proxy token issue failed: 'RuntimeClient' object has no attribute
-    # 'issue_proxy_token_remote'"（仅 WARNING，grape_t_task_proxy_tokens 链路空转）。i7 client.py:434。
     async def issue_proxy_token_remote(self, task_id: str, backend_name: str = "") -> str:
-        """cloud_worker 签发 proxy token（B 机器无 DB，通过 HTTP API）。返回 token 或空字符串。"""
         body = {"backend_name": backend_name} if backend_name else {}
         data = await self._request("POST", f"/api/runtime/tasks/{task_id}/proxy-token", body, retries=2)
         if data:
@@ -599,7 +614,6 @@ class RuntimeClient:
         return ""
 
     async def revoke_proxy_token_remote(self, task_id: str) -> None:
-        """cloud_worker 撤销 proxy token（B 机器无 DB，通过 HTTP API）。"""
         await self._request("DELETE", f"/api/runtime/tasks/{task_id}/proxy-token", {}, retries=1)
 
     # ===== [沙箱迁移] cloud_worker 专用 API（旧分支 7857a3592 移植——原迁移漏掉，
@@ -609,15 +623,6 @@ class RuntimeClient:
                                       api_key: str = "", ssl_cert: str = "",
                                       device_name: str = "", templates: list | None = None,
                                       template_engines: list | None = None) -> dict:
-        """[沙箱迁移] 沙箱 worker 上报平台信息（端点/SSL/模板）。
-
-        「生成沙箱凭据」一键安装的 cloud_worker 启动时调用——服务端
-        UPSERT Provider + 登记模板（/api/runtime/sandbox-provider-report）。
-        [引擎探测 spec] template_engines: 每模板预装引擎探测结果
-        （[{"template_id", engines: [{engine, version, source}]}]）→ binding
-        UPSERT status='detected'。
-        失败仅返回空 dict（上报是增强能力，不阻塞 worker 启动）。
-        """
         payload = {"platform": platform, "endpoint": endpoint, "api_key": api_key,
                    "ssl_cert": ssl_cert, "device_name": device_name,
                    "templates": templates or [],
@@ -636,23 +641,15 @@ class RuntimeClient:
             return {}
 
     async def get_templates(self) -> list[dict]:
-        """查询沙箱模板列表。cloud_worker 启动 + 心跳刷新时用。"""
         data = await self._request("GET", "/api/settings/sandbox-templates", retries=2)
         if data:
             return data.get("templates", [])
         return []
 
     async def get_provider_configs(self) -> dict:
-        """拉取所有 provider 配置。返回 {provider_id: config_dict}。
-
-        v3：按 provider_id 索引（不再是 provider_name 字符串）。
-        和 get_templates() 同时机调用——启动时 + 心跳刷新时。
-        config_dict 中 api_key 已解密为明文，含 platform/name/max_sandboxes 字段。
-        """
         data = await self._request("GET", "/api/runtime/provider-configs", retries=2)
         if not data:
             return {}
-        # v3：服务端返回 {providers: [...]}，按 provider_id 索引
         from src.domains.runtime.agents.sandbox.backends import get_adapter
         providers = data.get("providers", [])
         configs = {}
@@ -669,21 +666,22 @@ class RuntimeClient:
         return configs
 
     async def whoami(self) -> dict:
-        """凭据自述（GET /api/runtime/whoami, Bearer rta_）——[同机多实例 spec §4.1]。
-
-        返回 {credential_id, name, cred_type, platform, scope, credential_uid}。
-        消费方：改名跟随（name 比对）、实例键（credential_uid，锚简化 2026-11-04）、
-        升级形态恢复。响应永不包含凭证字段（token/api_key）——泄露面为零。
-        401 = 凭据吊销/无效（调用方计入自杀阈值，见 _heartbeat_401 计数）。
-        """
         return await self._request("GET", "/api/runtime/whoami", retries=1) or {}
 
-    async def get_cloud_runtimes(self) -> list[dict]:
-        """查当前 credential 下已有的 cloud 类型 runtime（用于 _refresh_templates 首次初始化）。
 
-        v3 R16：进程重启后 _last_runtimes 为空，无法对比删除。
-        首次调用时从 DB 查同一 credential_id 的现有 cloud runtime 初始化 _last_runtimes。
-        """
+    async def install_pending(self, resources: "dict | None" = None) -> "dict | None":
+        import urllib.parse
+        q = ""
+        if resources:
+            pairs = [(k, str(v)) for k, v in (resources or {}).items() if v is not None]
+            if pairs:
+                q = "?" + urllib.parse.urlencode(pairs)
+        return await self._request("GET", "/api/install/pending" + q, retries=1)
+
+    async def install_report(self, payload: dict) -> "dict | None":
+        return await self._request("POST", "/api/install/report", body=payload, retries=3)
+
+    async def get_cloud_runtimes(self) -> list[dict]:
         data = await self._request("GET", "/api/runtime/cloud-runtimes", retries=2)
         if not data:
             return []
@@ -691,13 +689,7 @@ class RuntimeClient:
 
     async def get_provider_active_sandboxes(self, provider_id: "int | str",
                                             task_id: str = "") -> dict:
-        """查指定 Provider 的容量占用数（用于流控校验）。
-
-        返回 {"active_count": N, "max_sandboxes": M, ...}。``task_id`` 用于排除
-        自身（Issue #4814：自己已 running、台账行尚未上报，不排除会把自己算成
-        在途占位并把自己 throttle 回队）。
-        """
-        _path = f"/api/runtime/provider-configs/{provider_id}/active-sandboxes"  # uid-guard: allow (pre-existing base-side line caught by post-rebase scan range; uid-ification tracked in the sandbox worker uid batch)
+        _path = f"/api/runtime/provider-configs/{provider_id}/active-sandboxes"
         if str(task_id or "").strip():
             from urllib.parse import quote as _q
             _path += f"?task_id={_q(str(task_id), safe='')}"
@@ -712,21 +704,6 @@ class RuntimeClient:
                                     template_id: str = "", template_name: str = "",
                                     engine_type: str = "", provider_id: "int | str" = 0,
                                     error: str = ""):
-        """cloud_worker 上报沙箱状态（B 机器无 DB，通过 HTTP API 写 grape_t_cloud_sandboxes 表）。
-
-        [沙箱迁移] template_id/template_name/engine_type 为建箱时快照——grape_t_cloud_sandboxes
-        行内固化，防 runtime_info 刷新（换模板重绑）改写历史沙箱的展示。
-
-        Issue #4447：
-        - issue_id / provider_id 在唯一出口统一 `str()` 归一，覆盖全部调用点；
-          provider_id=0 是 coerce_provider_id 的「无 provider」兜底，归 "" 避免假归属。
-          bool 走 `==` 会命中 0，这里用显式类型判据（与 server 端校验器拒绝 bool 同口径）。
-        - 失败从静默变可见：非 2xx **以及 HTTP 200 但 `status!="ok"`**（端点写库异常）
-          一律落 warning（status+body）、写 task_messages、计指标。
-        - state=killed 按 sandbox_id 幂等去重（cloud_base.kill 与 cloud_worker finally 双报）：
-          请求前先占位（in-flight 标记），仅确认 `status=="ok"` 后保留，失败/异常时 discard，
-          既堵住并发双报，又保证未落库的 killed 能被后续合法重报补上。
-        """
         _issue_id = str(issue_id or "")
         _provider_id = ""
         if not (provider_id is None or provider_id == "" or provider_id == "0"
@@ -739,8 +716,6 @@ class RuntimeClient:
                 log.info(f"report_sandbox_status: killed already reported/in-flight "
                          f"for {sandbox_id}, skip")
                 return {}
-            # 先 add 再 await：否则 cloud_base 的 fire-and-forget 上报与 cloud_worker
-            # finally 的 shield 上报会同时通过检查 → 同一沙箱双报。
             self._killed_sandbox_ids.add(sandbox_id)
         _sink: dict = {}
         try:
@@ -766,7 +741,6 @@ class RuntimeClient:
                 _status = _err.get("status") or 0
                 _body = str(_err.get("text") or "")[:200]
             else:
-                # HTTP 200 + {"status":"error"}：写库异常，非 2xx 分支拿不到，这里补上。
                 _status = 200
                 _body = str(data)[:200]
             log.warning(f"sandbox_status_report_failed task={task_id} state={state} "
@@ -783,23 +757,13 @@ class RuntimeClient:
             return None
         return data
 
-    async def task_start(self, task_id: str):
-        """标记任务 running。返回 _request 结果（None=失败），调用方据此判断是否成功。"""
-        return await self._request("POST", f"/api/runtime/tasks/{task_id}/start", {})
+    async def task_start(self, task_id: str, workspace_identity: dict | None = None):
+        payload = {}
+        if workspace_identity:
+            payload["workspace_identity"] = dict(workspace_identity)
+        return await self._request("POST", f"/api/runtime/tasks/{task_id}/start", payload)
 
     async def heartbeat(self, runtime_ids: list[int], log_lines: list = None, metrics: dict = None, probe_results: dict = None) -> dict | None:
-        """发送心跳。返回完整响应 dict（含 cancelled_tasks）或 None（网络错误/服务端不可达）。
-
-        worker 调用后检查 result.get("status") == "ok" 判断成功，
-        检查 result.get("cancelled_tasks", []) 发现取消任务并杀进程。
-
-        log_lines: worker 最近的 ERROR/WARNING 日志条目列表
-        [{ts, level, message}]，主控存入 data/logs/workers/{id}.log
-        metrics: worker 系统资源指标 {cpu_percent, memory_percent, disk_percent, tmp_percent, bandwidth_percent, load_avg, spec}
-        probe_results: worker 引擎探测结果 {engine_name: {status, latency, last_probe, error}}
-        """
-        # Issue #4082：心跳只上报**合法正整数** id。0/None/"abc" 进 payload 只会被服务端
-        # 静默忽略（甚至造出 0 号探活），既掩盖注册态缺失又把日志刷满 401 噪声。
         _raw_ids = list(runtime_ids or [])
         _valid_ids = [rid for rid in (parse_runtime_id(x) for x in _raw_ids) if rid is not None]
         if len(_valid_ids) != len(_raw_ids):
@@ -814,6 +778,7 @@ class RuntimeClient:
             return None
         runtime_ids = _valid_ids
         payload = {"runtime_ids": runtime_ids}
+        payload.update(self._worker_instance_identity())
         if log_lines:
             payload["log_lines"] = log_lines
         if metrics:
@@ -849,21 +814,15 @@ class RuntimeClient:
         return result
 
     def heartbeat_offline(self, threshold: int = 3) -> bool:
-        """连续失败达到阈值（默认 3 个心跳轮次）才认为离线。"""
         return self.heartbeat_fail_streak >= max(1, int(threshold))
 
     async def claim(self, runtime_id: int, supports_obs_url: bool = False,
                     prefer_fallback: bool = False) -> dict | None:
-        """claim（v3.0：携带能力声明——supports_obs_url/prefer_fallback 动态声明零落库）。
-        返回值可能含 task 和 scan_request 两个字段。
-
-        Issue #1011：claim v2-first（uid 寻址；uid 失效回退 v1 id；空白 404 记忆切 v1）。
-        """
         _payload = {"supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback}
         runtime_id = self._guard_runtime_id(runtime_id, "claim")
         _uid = self.uid_for(runtime_id)
         if _uid and self._v2_enabled:
-            _payload["runtime_id"] = runtime_id   # uid 失效时的兜底锚
+            _payload["runtime_id"] = runtime_id
             return await self._v2_first(
                 f"/api/runtime/runtimes/uid/{_uid}/tasks/claim", _payload,
                 self._claim_v1, runtime_id, supports_obs_url, prefer_fallback)
@@ -871,7 +830,6 @@ class RuntimeClient:
 
     async def _claim_v1(self, runtime_id: int, supports_obs_url: bool = False,
                         prefer_fallback: bool = False) -> dict | None:
-        """v1 claim（id 寻址，旧路径原样保留——并存期与旧服务端共用）。"""
         data = await self._request("POST", f"/api/runtime/runtimes/{runtime_id}/tasks/claim",
                                    {"supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback},
                                    retries=1)
@@ -882,15 +840,8 @@ class RuntimeClient:
     async def claim_by_tag(self, runtime_id: int, tag: str,
                            supports_obs_url: bool = False,
                            prefer_fallback: bool = False) -> dict | None:
-        """Claim task by tag + scope isolation (plugin mode).
-
-        返回完整响应 dict（含 task 和 scan_request 字段），与 claim() 一致。
-        调用方通过 .get("task") 取任务、.get("scan_request") 取扫描指令。
-        """
         _payload = {"supports_obs_url": supports_obs_url, "prefer_fallback": prefer_fallback}
-        # Issue #4082：claim-by-tag 同样在拼 URL 前守卫非法 id（0 会拼出 /runtimes/0/*）
         runtime_id = self._guard_runtime_id(runtime_id, "claim_by_tag")
-        # Issue #1011：claim-by-tag v2-first（同主 claim）
         _uid = self.uid_for(runtime_id)
         if _uid and self._v2_enabled:
             _payload["runtime_id"] = runtime_id
@@ -902,7 +853,6 @@ class RuntimeClient:
     async def _claim_by_tag_v1(self, runtime_id: int, tag: str,
                                supports_obs_url: bool = False,
                                prefer_fallback: bool = False) -> dict | None:
-        """v1 claim-by-tag（id 寻址，旧路径原样保留；复用轮询会话）。"""
         _poll = await self._poll_session()
         data = await self._request("POST",
                                    f"/api/runtime/runtimes/{runtime_id}/tasks/claim-by-tag/{tag}",
@@ -913,23 +863,10 @@ class RuntimeClient:
         return data
 
     async def get_tags(self, runtime_id: int) -> list[str]:
-        """Fetch this engine's claimable tags from server DB (replaces ENGINE_TAGS env).
-
-        Called periodically by the claim loop to get the current tag list.
-        Enables real-time tag updates via console without worker restart.
-
-        Issue #4082：探活主路径改为 ``probe_tags``（带失败归因），本方法保留为薄包装
-        兼容既有调用方/测试 Fake；id 合法性与失败语义全部在 ``probe_tags`` 里。
-        """
         tags, _reason = await self.probe_tags(runtime_id)
         return tags
 
     def _guard_runtime_id(self, runtime_id, context: str) -> int:
-        """拼 URL 前校验 runtime id 为正整数（Issue #4082）。
-
-        非法 id 会拼出 ``/runtimes//tags``（服务端归一为 0）→ 恒 401 的静默失败，
-        因此这里**直接抛结构化 ``RUNTIME_ID_MISSING``，不发任何 HTTP**。
-        """
         rid = parse_runtime_id(runtime_id)
         if rid is None:
             err = missing_runtime_id_error(runtime_id, context=context)
@@ -938,16 +875,6 @@ class RuntimeClient:
         return rid
 
     async def probe_tags(self, runtime_id) -> tuple[list[str], str]:
-        """标签探活（Issue #4082）：返回 ``(tags, reason)``，不抛凭据异常。
-
-        reason 口径（与服务端指标/告警标签一致）：
-
-        - ``id_missing``：id 缺失/非法 → **不发请求**（401 噪声的源头，此路径已断）；
-        - ``no_tags``：已注册但无标签（稳态，需可观测而不是静默为空）；
-        - ``unauthorized``：401（配置/归属不对，**不再当凭据吊销**——否则会误杀 worker）；
-        - ``not_found``：404（runtime 行已被删/重建窗口）；
-        - ``""``：成功且拿到标签；``network``/``http_<code>``：其它失败（不计连续失败）。
-        """
         rid = parse_runtime_id(runtime_id)
         if rid is None:
             err = missing_runtime_id_error(runtime_id, context="tags_probe")
@@ -965,7 +892,6 @@ class RuntimeClient:
         if status == 404:
             return [], "not_found"
         if status == 400:
-            # 服务端判定 id 非法（含被改写的 0）——语义等同于本地守卫命中
             log.error(f"{RUNTIME_ID_MISSING} server rejected runtime_id={rid} as invalid (400)")
             return [], "id_missing"
         if status == 0:
@@ -973,11 +899,6 @@ class RuntimeClient:
         return [], f"http_{status}"
 
     async def get_task_env(self, task_id: str) -> dict:
-        """Fetch latest env (AK/SK + credentials) for a task from server DB.
-
-        Called before executing a task to get fresh credentials,
-        instead of relying on the env_extra snapshot from task creation time.
-        """
         data = await self._request("GET", f"/api/runtime/tasks/{task_id}/env", retries=1)
         if not data:
             return {}
@@ -985,7 +906,6 @@ class RuntimeClient:
 
     async def report_progress(self, task_id: str, summary: str = "", step: int = 0,
                               total: int = 0, engine_uid: str = ""):
-        """Issue #1011：engine_uid 非空时 v2-first（按 uid 校验归属），空白 404 回退 v1。"""
         _uid = (engine_uid or "").strip().lower()
         if _uid and self._v2_enabled:
             status, data, text = await self._request_raw(
@@ -1000,17 +920,6 @@ class RuntimeClient:
                             {"summary": summary, "step": step, "total": total}, retries=1)
 
     async def report_messages(self, task_id: str, messages: list):
-        """三态返回（Issue #975，不再用 {} 冒充成功）：
-
-        - dict：成功（服务端回执，含 status=="ok" 与 seq 范围回执）
-        - None：任务已终态（410 Gone / 服务端状态确认 failed/cancelled/completed），调用方应中断
-        - {}：网络错误（可重试）——调用方保留 batch 下个窗口重试，**不得当成功清空**
-        - raise ReportBatchError：4xx 批次级失败（413/400 等）——调用方拆批重发或降级占位
-
-        410 Gone 表示 task 已被服务端标终态（用户终止/超时），worker 应中断执行。
-        网络错误（服务重启等）返回空 dict 让 worker 继续执行，
-        避免服务短暂中断导致正在执行的 task 被误标 failed。
-        """
         try:
             # QA 复审修复：本次调用私有 error_sink，避免并发请求互相覆盖
             # last_http_error 导致 413 被误判为网络错误（吞错语义回归）
@@ -1023,7 +932,6 @@ class RuntimeClient:
             if data is None:
                 _err = _sink or getattr(self, "last_http_error", None) or {}
                 _status = _err.get("status") or 0
-                # 410（任务终态）→ None，调用方中断
                 if _status == 410:
                     return None
                 # 4xx 批次级失败（413 payload too large / 400 bad request 等）→ 显式抛错，
@@ -1042,19 +950,18 @@ class RuntimeClient:
                     _state = await self.get_task_state(task_id)
                     if _state in ("failed", "cancelled", "completed", TASK_NOT_FOUND):
                         log.info(f"report_messages: task {task_id} is {_state} on server, returning None")
-                        return None  # task truly terminated
+                        return None
                 except CredentialRevokedError:
-                    raise  # 401 二次确认也吊销——上抛让执行中止
+                    raise
                 except Exception:
                     pass
-                # Network error (server restart) — don't abort, let worker continue
                 log.warning(f"report_messages: task {task_id} network error (status={_status}), returning empty dict to continue")
                 return {}
             return data
         except CredentialRevokedError:
-            raise  # 凭据被吊销——不让外层当网络错误吞掉，调用方中止任务
+            raise
         except ReportBatchError:
-            raise  # 批次级失败显式上抛，由调用方拆批/降级（Issue #975）
+            raise
         except Exception as e:
             log.warning(f"report_messages: task {task_id} exception: {e}, returning empty dict to continue")
             return {}
@@ -1065,10 +972,16 @@ class RuntimeClient:
     async def complete(self, task_id: str, result_text: str, exit_code: int, session_id: str = "",
                        work_dir: str = "", engine: str = "", run_token: str = "",
                        engine_uid: str = "", error_sink: dict | None = None,
-                       write_denied: bool = False):
+                       task_errors=None, write_denied: bool = False):
         # 必须 return：补报队列以 "resp is not None" 作为 ack 判据（漏 return 会导致条目
         # 永不出队、每 10s 无限重放，2026-10-19 补报重放事故根因）。
         # Issue #1011：engine_uid 非空时 v2-first（按 uid 校验归属，不一致 403 → 回退 v1）。
+        # Issue #5281：task_errors 为引擎 turn/stream 级 error 帧（一手失败证据），
+        # 服务端据此写 failure_info.message（优先于 result_text 进度叙述）；旧服务端
+        # 忽略未知字段，兼容。
+        # Issue #4809：v2 也做业务回执核验——HTTP 200 但 status=error（写库异常）不得当 ack，
+        # 否则补报队列会提前出队 → 终态静默丢失。
+        _errs = clip_task_errors(task_errors)
         _uid = (engine_uid or "").strip().lower()
         if _uid and self._v2_enabled:
             status, data, text = await self._request_raw(
@@ -1076,85 +989,62 @@ class RuntimeClient:
                 {"result_text": result_text, "exit_code": exit_code,
                  "session_id": session_id, "work_dir": work_dir,
                  "engine": engine, "run_token": run_token, "engine_uid": _uid,
+                 "task_errors": _errs,
                  # Issue #5370：worker 侧「拒绝写 ∧ 无 git 改动」判定结果；旧服务端
                  # 忽略未知字段，向后兼容。
                  "write_denied": bool(write_denied)}, retries=1)
-            if status == 200:
+            if status == 200 and terminal_ack_ok(data):
                 return data or {}
             if self._is_blank_not_found(status, data, text):
                 self._v2_enabled = False
+            # 200 但业务未确认落地 → 继续走 v1，由 v1 回执核验兜底
             # uid 失效（403 MISMATCH/404）→ 回退 v1 口径（按 runtime_id 归属，语义不丢）
-        return await self._request("POST", f"/api/runtime/tasks/{task_id}/complete",
+        data = await self._request("POST", f"/api/runtime/tasks/{task_id}/complete",
                                    {"result_text": result_text, "exit_code": exit_code,
                                     "session_id": session_id, "work_dir": work_dir,
                                     "engine": engine, "run_token": run_token,
+                                    "task_errors": _errs,
                                     "write_denied": bool(write_denied)}, retries=4,
                                    error_sink=error_sink)
+        return data if terminal_ack_ok(data) else None
 
     async def fail(self, task_id: str, error: str, exit_code: int = -1, run_token: str = "",
                    engine_uid: str = "", error_sink: dict | None = None,
-                   error_code: str = ""):
+                   error_code: str = "", task_errors=None):
         # 同上：fail 是补报队列最常用分支，漏 return 必现「无限重放 + 旧失败原因污染重派后事件」。
         # [发现5 2026-11-27] error_sink：None 语义有歧义（404/410 终态 vs 重试耗尽网络错误），
         # 补报队列需要可靠区分——终态应丢弃条目，网络错误应保留重放（复用 #975 的 sink 机制）。
         # Issue #4767：error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_*）随失败上报透传，
         # 服务端回填 task_errors / failure_info；旧服务端忽略未知字段，兼容。
+        # Issue #6445：无 assistant 文本的失败没有可读文案承载分类，error 帧随之透传
+        # 结构化 error_kind，服务端据此判 provider 空响应恢复。
+        # Issue #4809：v2 业务回执核验（200 + status=error 不得当 ack）。
+        _errs = clip_task_errors(task_errors)
         _uid = (engine_uid or "").strip().lower()
         if _uid and self._v2_enabled:
             status, data, text = await self._request_raw(
                 "POST", f"/api/runtime/tasks/{task_id}/fail-v2",
                 {"error": error, "exit_code": exit_code, "run_token": run_token,
-                 "engine_uid": _uid, "error_code": error_code or ""}, retries=1)
-            if status == 200:
+                 "engine_uid": _uid, "error_code": error_code or "",
+                 "task_errors": _errs}, retries=1)
+            if status == 200 and terminal_ack_ok(data):
                 return data or {}
             if self._is_blank_not_found(status, data, text):
                 self._v2_enabled = False
-        return await self._request("POST", f"/api/runtime/tasks/{task_id}/fail",
+        data = await self._request("POST", f"/api/runtime/tasks/{task_id}/fail",
                                    {"error": error, "exit_code": exit_code, "run_token": run_token,
-                                    "error_code": error_code or ""}, retries=4,
+                                    "error_code": error_code or "",
+                                    "task_errors": _errs}, retries=4,
                                    error_sink=error_sink)
+        return data if terminal_ack_ok(data) else None
 
     async def requeue(self, task_id: str, force: bool = False, run_token: str = "",
                       queue_wait: str = ""):
-        """回滚 dispatched/running 任务为 queued（客户端 claim 冲突跳过时调用）。
-
-        见 seq#622/#667 教训：worker 端因并发槽冲突 skip 任务后，若服务端任务仍停留
-        dispatched 将永久悬空（不执行也不重新排队）；须调本接口回滚。
-
-        `force=True`（Issue #4449）：跳过 #1071 活跃度守卫——容量预检超限的排队
-        场景下 worker 刚写过 task_messages，守卫会拒收、任务反而悬在 running。
-
-        `queue_wait`（Issue #5400）：容量预检排队原因码（``sandbox_capacity_queue``）。
-        服务端据此保留 created_at（FIFO 序）、不写 RECENT_FORCE_REQUEUE、记连续
-        throttle 并在 ≥3 次后停放退避。
-
-        `run_token`（= 认领时刻 `started_at`，与 `fail`/`complete` 同语义）：代次乐观
-        条件。本调用带 retries=4，响应丢失后的重试可能在任务被重新 claim 后再次回队，
-        传 run_token 后服务端只在代次未变时回队。
-        返回服务端回执 dict（`{"status","recycled"}`）；失败返 None。
-        """
         return await self._request("POST", f"/api/runtime/tasks/{task_id}/requeue",
                                    {"force": bool(force), "run_token": run_token,
                                     "queue_wait": str(queue_wait or "")}, retries=4)
 
     async def get_task_state(self, task_id: str) -> str:
-        """轻量查询任务状态（worker 端 sid 看门狗用，seq#1485 根因修复）。
-
-        worker 的 active_sessions 是内存 set，_wrap 的 finally 在 opencode 进程
-        hang 住时永远不执行 → sid 永久泄漏。主循环定期调本方法查 active_tasks
-        里的 task 是否已在服务端终态（failed/cancelled/completed/not_found），
-        是则主动清理 active_sessions。
-
-        **三态返回（不能只回状态串或空串）**：
-        - 具体状态（queued/running/completed/failed/cancelled …）；
-        - ``TASK_NOT_FOUND``：服务端任务级归属校验拒绝（404 {"detail":"not found"}）
-          ——**终态语义**，调用方必须清理本地会话并杀掉残留引擎进程；
-        - ``""``：网络错误/重试耗尽，本轮拿不到结论——调用方跳过，下轮再查，
-          绝不能当终态（服务重启期间误杀正在跑的任务）。
-
-        历史缺陷：404 被归入「查询失败」返回空串，两个看门狗都走「下轮再查」分支，
-        幽灵会话永远不会被清理 → 每 0.5s 重投一次已不归自己的任务（2026-12-03 404 风暴）。
-        """
         _sink: dict = {}
         data = await self._request("GET", f"/api/runtime/tasks/{task_id}/state",
                                    retries=1, error_sink=_sink)
@@ -1166,15 +1056,6 @@ class RuntimeClient:
         return ""
 
     async def recover_orphans(self, runtime_id: int, active_task_ids: list[str] | None = None) -> dict:
-        """清理该 runtime 遗留任务（Issue #1750：可携带 worker 自报活跃白名单）。
-
-        active_task_ids 为本 worker 内存 active_tasks 的 task id 列表；服务端命中白名单
-        即 skipped_active，优先于年龄闸门与活跃窗口。None 时发送空 body，保持旧行为
-        （启动注册清理上次遗留）且兼容旧服务端（字段可选）。
-
-        返回服务端响应 dict（含 recovered/skipped_active/skipped_active_reason），
-        便于 worker 观测白名单是否生效；请求失败返回空 dict。
-        """
         body = {} if active_task_ids is None else {"active_task_ids": list(active_task_ids)}
         runtime_id = self._guard_runtime_id(runtime_id, "recover_orphans")
         resp = await self._request("POST", f"/api/runtime/runtimes/{runtime_id}/recover-orphans",
@@ -1182,7 +1063,6 @@ class RuntimeClient:
         return resp if isinstance(resp, dict) else {}
 
     async def report_skills(self, runtime_id: int, skills: list[dict]):
-        """回报 skill 扫描结果给服务端（scan_request 指令的响应）。"""
         runtime_id = self._guard_runtime_id(runtime_id, "report_skills")
         await self._request("POST", f"/api/runtime/runtimes/{runtime_id}/skills-report",
                             {"skills": skills}, retries=2)

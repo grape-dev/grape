@@ -130,15 +130,18 @@ def _fetch_github_numbers(owner: str, repo: str, token: str) -> Optional[set[int
     return numbers or None
 
 
-def _fetch_numbers_via_port(provider: str, owner: str, repo: str,
-                            token: str) -> Optional[set[int]]:
-    """卡/端口驱动的 issue 编号分页拉取（provider 无关；gitee/gitlab 等非二分平台）。
+class _IndexPagingFailed(Exception):
+    """索引分页失败（超页上限 / 上游返回非列表）：整体视为 unknown（fail-open）。"""
+
+
+def _iter_issue_items_via_port(provider: str, owner: str, repo: str, token: str):
+    """卡/端口驱动的 issue 条目分页迭代（provider 无关）。
 
     资源段与鉴权全部来自 providers 端口（``module_for``：模块或平台卡垫片）：
     API_BASE + ``repo_segment``（gitlab=/projects/{urlencoded}，其余=/repos/{o}/{r}）
     + ``request``（按卡 api_auth 取 query_token/private_token/Bearer）。分页到空页
-    为止（短页不代表末页，防索引截断误删）。端口不可用 → ValueError（调用方
-    fail-open + warning，绝不静默返回 unknown）。
+    为止（短页不代表末页，防索引截断误删）。端口不可用 → ValueError；
+    超页上限 / 上游返回非列表 → ``_IndexPagingFailed``（调用方 fail-open）。
     """
     from src.domains.runtime.vcs.providers import module_for
 
@@ -153,29 +156,39 @@ def _fetch_numbers_via_port(provider: str, owner: str, repo: str,
     api_base = str(getattr(mod, "API_BASE", "") or "").rstrip("/")
     if not api_base:
         raise ValueError(f"provider {provider!r} 端口未声明 API_BASE，无法建立 issue 索引")
-    numbers: set[int] = set()
     page = 1
     while True:
         if page > _MAX_PAGES:
-            return None
+            raise _IndexPagingFailed(f"{provider}:{owner}/{repo} 超过 {_MAX_PAGES} 页上限")
         url = (f"{api_base}/{repo_path}/issues"
                f"?state=all&page={page}&per_page={_PER_PAGE}")
         data = mod.request("GET", url, token)
         if not isinstance(data, list):
-            return None
+            raise _IndexPagingFailed(f"{provider}:{owner}/{repo} page={page} 返回非列表")
         for item in data:
             if not isinstance(item, dict):
                 continue
             # github 方言（github/gitcode/gitee）issues 接口把 PR 混入编号空间 → 排除。
             if item.get("pull_request"):
                 continue
+            yield item
+        if not data:
+            break
+        page += 1
+
+
+def _fetch_numbers_via_port(provider: str, owner: str, repo: str,
+                            token: str) -> Optional[set[int]]:
+    """基于 ``_iter_issue_items_via_port`` 收集编号集合；分页失败 → ``None``。"""
+    numbers: set[int] = set()
+    try:
+        for item in _iter_issue_items_via_port(provider, owner, repo, token):
             try:
                 numbers.add(int(item.get("number")))
             except (TypeError, ValueError):
                 continue
-        if not data:
-            break
-        page += 1
+    except _IndexPagingFailed:
+        return None
     return numbers or None
 
 

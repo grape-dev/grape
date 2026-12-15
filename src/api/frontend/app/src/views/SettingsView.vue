@@ -30,8 +30,11 @@
       <template v-else>
         <div class="cd">
           <h3 class="sv__bot-title">{{ t('settings.credentials.devops_bot_title') }}</h3>
-          <div v-if="data.bot_token_status === 'expired'" class="sv__expired">
-            ⚠️ {{ t('app.error.REPO_TOKEN_EXPIRED') }}
+          <!-- Issue #4411：仓库维度凭据健康状态（state 由后端 credential_expiry 判定，
+               前端只渲染——ok / soon / expired / unknown / none） -->
+          <div class="sv__health" :class="healthClass">
+            {{ healthText }}
+            <span v-if="healthExpires" class="ts"> {{ healthExpires }}</span>
           </div>
           <div class="srow">
             <label>{{ t('settings.credentials.bot_token') }}</label>
@@ -49,7 +52,13 @@
               class="sv__scope"
             />
           </div>
-          <button class="bt bt-p mt8" @click="save">{{ t('settings.common.save') }}</button>
+          <!-- Issue #4411「保存并验证」：验证结果（成功登录名 / 失败可行动文案）就地回显，
+               不再把失败折叠成一句「更新失败」——用户必须知道是凭据失效还是通道异常 -->
+          <div v-if="verifyNote" class="sv__verify" :class="verifyClass">{{ verifyNote }}</div>
+          <button class="bt bt-p mt8" :disabled="saving" @click="save">
+            {{ saving ? t('settings.credentials.verify_in_progress')
+                      : t('settings.credentials.save_and_verify') }}
+          </button>
         </div>
         <div class="cd mt16 sv__unhost">
           <div class="cd-h">
@@ -102,6 +111,7 @@ import { repoKeyOf, providerFromRepoKey } from '../lib/repo-provider.js'
 // initialTab prop: 'gitcode'(默认) | 'llm'（仓库级 LLM 凭据子页签，#settings/llm 深链入口）。
 import { computed, onMounted, ref } from 'vue'
 import LlmCredManager from './LlmCredManager.vue'
+import { BROKEN_PUSH_HEALTH, PUSH_HEALTH } from '../lib/credential-health.js'
 
 const G = globalThis
 
@@ -112,12 +122,16 @@ const curTab = ref(props.initialTab === 'llm' ? 'llm' : 'gitcode')
 const repoKey = computed(() => {
   const r = repo.value
   if (!r) return ''
-  return r.repoKey || r.repo_key || (r.fullName ? 'gitcode:' + r.fullName : '')
+  return r.repoKey || repoKeyOf(r)
 })
 const loaded = ref(false)
 const error = ref('')
 const data = ref({})
 const botToken = ref('')
+// Issue #4411：保存并验证的进行中状态与结果回执
+const saving = ref(false)
+const verifyOk = ref(null) // null=未验证 / true=通过 / false=失败
+const verifyNote = ref('')
 
 function t(key, params) {
   return G.I18N.t(key, params)
@@ -182,6 +196,48 @@ function isCredPlaceholder(v) {
   return /^(AK-demo-|SK-demo-|ghp_devopsbot_)/.test(v)
 }
 
+// ── Issue #4411：仓库维度凭据健康状态（后端已判定，前端只翻译 + 着色）──
+const health = computed(() => {
+  const h = (data.value && data.value.credential_health) || {}
+  return {
+    state: h.state || '',
+    hasCredential: h.has_credential !== false,
+    days: h.expires_in_days,
+  }
+})
+// Issue #6677：推送凭据的实测结论先于到期推算——路径 B 用的是托管人 PAT，失效不体现
+// 在仓库级 bot token 上，只认 credential_health 会把「已失效」显示成「无到期信息」。
+const pushHealth = computed(() => String((data.value && data.value.push_credential_health) || ''))
+const healthClass = computed(() => {
+  const p = pushHealth.value
+  if (BROKEN_PUSH_HEALTH.includes(p)) return 'sv__health--danger'
+  const s = health.value.state
+  if (s === PUSH_HEALTH.EXPIRED || s === PUSH_HEALTH.DENIED) return 'sv__health--danger'
+  if (s === 'soon') return 'sv__health--warn'
+  if (s === 'ok') return 'sv__health--ok'
+  return 'sv__health--muted'
+})
+const healthText = computed(() => {
+  const h = health.value
+  const p = pushHealth.value
+  if (p === PUSH_HEALTH.EXPIRED) return '⚠️ ' + t('settings.credentials.health_expired')
+  if (p === PUSH_HEALTH.DENIED) return '⚠️ ' + t('settings.credentials.health_denied')
+  if (h.state === PUSH_HEALTH.EXPIRED) return '⚠️ ' + t('settings.credentials.health_expired')
+  if (h.state === PUSH_HEALTH.DENIED) return '⚠️ ' + t('settings.credentials.health_denied')
+  if (h.state === 'soon')
+    return '⚠️ ' + t('settings.credentials.health_soon', { days: h.days })
+  if (h.state === 'ok') return t('settings.credentials.health_ok')
+  if (h.state === 'unknown') return t('settings.credentials.health_unknown')
+  if (!h.hasCredential) return t('settings.credentials.health_missing')
+  return t('settings.credentials.health_none')
+})
+// 到期登记只作提示（上游实测过期才是失效判据），有登记日才有这一句。
+const healthExpires = computed(() => {
+  const at = String((data.value && data.value.expires_at) || '')
+  return at ? t('settings.credentials.health_expires_at', { date: at }) : ''
+})
+const verifyClass = computed(() => (verifyOk.value === false ? 'sv__verify--danger' : 'sv__verify--ok'))
+
 // 同名仓跨平台隔离小工具：currentRepo 的带前缀 repo_key / 平台，供仓库级接口精确定位
 function _repoKey() {
   const r = repo.value || {}
@@ -201,24 +257,59 @@ function save() {
   const body = {}
   const val = botToken.value ? botToken.value.trim() : ''
   if (val && !isCredPlaceholder(val)) body.bot_token = val
+  if (!body.bot_token) {
+    // 未带新凭据 = 没有可验证对象，不要伪造「保存并验证」结论
+    G.app.showToast(t('settings.credentials.bot_token_verify_requires_value'))
+    return
+  }
+  saving.value = true
+  verifyOk.value = null
+  verifyNote.value = ''
   // 同名仓跨平台隔离：带上当前仓库的平台，后端不再按候选集猜是哪一行的仓库级配置
   const _provQ = _repoProviderQuery(r)
   G.API.put('/settings/gitcode-repo/' + r.owner + '/' + r.name + _provQ, body)
     .then((r2) => {
+      saving.value = false
+      verifyOk.value = (r2 && r2.verified !== false) || null
+      // 后端 verification 回执：登录名来自上游 GET /user（不含令牌明文）
+      if (r2 && r2.verified)
+        verifyNote.value = t('settings.credentials.verify_ok', {
+          login: r2.verified_login || '',
+        })
+      // 健康状态随保存刷新（后端按 credential_expiry 重算，前端不自己算）
+      if (r2 && r2.credential_health) {
+        data.value = Object.assign({}, data.value, {
+          credential_health: r2.credential_health,
+          bot_token_status: r2.credential_health.state === 'expired' ? 'expired' : '',
+          has_repo_bot_token: true,
+        })
+      }
+      botToken.value = ''
       G.app.showToast(t('settings.credentials.repo_config_updated'))
       if (r2.warning) G.app.showToast(r2.warning, 'warning')
       if (r2.scope_warnings && r2.scope_warnings.length)
         r2.scope_warnings.forEach((w) => G.app.showToast(w, 'warning'))
     })
-    .catch(() => {
-      G.app.showToast(t('settings.common.update_failed'))
+    .catch((e) => {
+      saving.value = false
+      verifyOk.value = false
+      // 后端已给可行动文案（仓库凭据失效 / 校验通道不可用），原文照显——
+      // 折叠成「更新失败」正是用户反馈里排障方向被带偏的原因
+      const msg = (e && (e.detail && e.detail.message ? e.detail.message : e.message)) || ''
+      verifyNote.value = msg || t('settings.common.update_failed')
+      G.app.showToast(verifyNote.value, 'warning')
     })
 }
 
 function unhost() {
   const fullName = repo.value.fullName
+  // 清理范围只有一个来源（settings.host.unhost_warning）：确认弹窗把区块警告整段带进来，
+  // 避免弹窗与警告页各存一份清单后漂移（弹窗遮住区块警告，只按弹窗确认的人会漏项）。
   G.app.showConfirm(
-    t('settings.host.confirm_remove', { name: fullName }),
+    t('settings.host.confirm_remove', {
+      name: fullName,
+      scope: t('settings.host.unhost_warning')
+    }),
     function () {
       G.API.post('/repos/remove', { full_name: fullName, repo_key: _repoKey(), provider: _repoProvider() })
         .then(() => {
@@ -381,11 +472,47 @@ onMounted(() => {
 }
 .sv__expired {
   padding: 8px 12px;
-  background: rgba(255, 59, 48, 0.1);
+  background: color-mix(in srgb, var(--r) 10%, transparent);
   border-radius: 6px;
   margin-bottom: 8px;
   color: var(--r);
   font-size: 12px;
+}
+/* Issue #4411：仓库维度凭据健康状态 / 保存并验证回执（状态色与 account 页同词汇） */
+.sv__health {
+  padding: 6px 10px;
+  border-radius: 6px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.sv__health--ok {
+  background: color-mix(in srgb, var(--g) 12%, transparent);
+  color: var(--g);
+}
+.sv__health--warn {
+  background: color-mix(in srgb, var(--y) 14%, transparent);
+  color: var(--y);
+}
+.sv__health--danger {
+  background: color-mix(in srgb, var(--r) 10%, transparent);
+  color: var(--r);
+}
+.sv__health--muted {
+  background: var(--bg);
+  color: var(--t3);
+}
+.sv__verify {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.sv__verify--ok {
+  color: var(--g);
+}
+.sv__verify--danger {
+  color: var(--r);
 }
 .sv__badge {
   font-size: 10px;

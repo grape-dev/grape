@@ -394,3 +394,22 @@ class TestUploadSync:
                             lambda rk, n, att: sync_calls.append((rk, n, att)) or True)
         asyncio.run(ri.upload_issue_attachment(issue_id, self._mkfile("doc.md"), user={"id": 1}))
         assert sync_calls == []
+
+
+# ===== 7. 新建需求附件白名单（RAR 压缩包） =====
+
+class TestPreUploadRar:
+    """Issue #6467：新建需求弹窗走 pre-upload，RAR 压缩包必须在白名单内可上传。"""
+
+    def _mkfile(self, name, content=b"data"):
+        from fastapi import UploadFile
+        return UploadFile(file=io.BytesIO(content), filename=name)
+
+    def test_rar_accepted(self, monkeypatch):
+        import src.domains.runtime.routes.tasks as rt
+        import src.domains.runtime.routes.issues as ri
+        monkeypatch.setattr(rt, "_attach_save", lambda o, r, d, f, content: "http://u/p/x")
+        out = asyncio.run(ri.pre_upload_attachment(
+            self._mkfile("archive.rar"), repo_key=REPO, user={"id": 1}))
+        assert out["filename"] == "archive.rar"
+        assert out["size"] == len(b"data")

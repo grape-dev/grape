@@ -76,3 +76,4 @@ cp configs/global-bot-token.example.json configs/global-bot-token.json
 ## Runtime switches (environment variables)
 
 - `GRAPE_DISPATCH_SCENE_STRICT` (default `0`, i.e. off): when set to `1`, dispatch fails with a readable reason instead of broadcasting a task whose resolved scene is not applied in that repository. It only covers the legacy dispatch path; plugin/event-driven dispatch is unaffected. Turn it on after existing dirty scene bindings are cleaned up.
+- `A2A_DISPATCH_MAX_PER_WINDOW` (default `50`), `A2A_DISPATCH_WINDOW_SEC` (default `60`), `A2A_DISPATCH_BATCH_INTERVAL_MS` (default `500`): bound A2A outbound dispatch per `(repo, issue, target agent)` with a sliding window. Dispatches beyond the limit are moved to the persistent queue and re-driven in batches as the window frees, instead of being lost or failed. Verified in `.env.example`.

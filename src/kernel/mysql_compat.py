@@ -1468,7 +1468,7 @@ def _dedicated_connect_params(cfg: dict) -> dict:
 class DedicatedConnection:
     """池外专用连接：包装一条独立于连接池的裸 pymysql 连接。
 
-    刻意最小：cursor()/close()/closed + 上下文管理器。SQL **不做方言翻译**，
+    刻意最小：cursor()/commit()/close()/closed + 上下文管理器。SQL **不做方言翻译**，
     调用方必须传 MySQL 原生语句。
     """
 
@@ -1480,6 +1480,17 @@ class DedicatedConnection:
         if self.closed:
             raise RuntimeError("DedicatedConnection is closed")
         return self._conn.cursor()
+
+    def commit(self):
+        """显式提交（连接为 autocommit=False，调用方持锁+写入后必须提交）。"""
+        if self.closed:
+            raise RuntimeError("DedicatedConnection is closed")
+        self._conn.commit()
+
+    def rollback(self):
+        if self.closed:
+            raise RuntimeError("DedicatedConnection is closed")
+        self._conn.rollback()
 
     def close(self):
         """真断开（幂等）：连接断开即由 MySQL 释放其上持有的所有命名锁。"""

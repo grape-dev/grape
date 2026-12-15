@@ -185,8 +185,14 @@
                   }}
                 </div>
                 <div class="tsk-r-meta">
-                  ⏱ {{ fmtLocal(tk.created_at).substring(0, 16) }} · {{ bareRepo(tk.repo_key)
-                  }}{{ cardOwner(tk) ? ' · 👤 ' + cardOwner(tk) : '' }}
+                  <span
+                    >⏱ {{ fmtLocal(tk.created_at).substring(0, 16) }} ·
+                    {{ bareRepo(tk.repo_key) }}</span
+                  >
+                  <span v-if="cardOwner(tk)" :title="cardOwner(tk)"
+                    >· 👤
+                    {{ displayPerson(cardOwner(tk), cardOwnerNickname(tk)) }}</span
+                  >
                 </div>
               </div>
               <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
@@ -462,21 +468,26 @@
               <div v-if="isRunning(tk)" class="tsk-radar-sweep" :style="radarBg(tk)"></div>
               <div class="isk-bcard-in">
                 <div class="isk-bcard-top">
-                  <span class="isk-muted">{{ tk.issue_number ? '#' + tk.issue_number : '' }}</span>
-                  <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
-                  <span v-else class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
-                  <span
-                    v-if="takeoverOf(tk)"
-                    class="isk-tko-pill"
-                    :title="takeoverTitle(tk)"
-                    @click.stop="abortTakeover(tk)"
-                    >{{ t('takeover.active') }}</span
-                  >
+                  <span class="isk-bcard-left"
+                    ><span class="isk-muted">{{ tk.issue_number ? '#' + tk.issue_number : '' }}</span></span>
+                  <span class="isk-bcard-right">
+                    <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
+                    <span v-else class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
+                    <span
+                      v-if="takeoverOf(tk)"
+                      class="isk-tko-pill"
+                      :title="takeoverTitle(tk)"
+                      @click.stop="abortTakeover(tk)"
+                      >{{ t('takeover.active') }}</span
+                    >
+                  </span>
                 </div>
                 <p class="isk-bcard-title">{{ tk.title || '' }}</p>
                 <div class="isk-bcard-meta">
-                  <span class="isk-ellipsis">{{
-                    cardOwner(tk) ? '👤 ' + cardOwner(tk) : bareRepo(tk.repo_key)
+                  <span class="isk-ellipsis" :title="cardOwner(tk) || ''">{{
+                    cardOwner(tk)
+                      ? '👤 ' + displayPerson(cardOwner(tk), cardOwnerNickname(tk))
+                      : bareRepo(tk.repo_key)
                   }}</span>
                   <span>{{ (tk.created_at || '').substring(5, 10) }}</span>
                 </div>
@@ -502,11 +513,7 @@
     </template>
 
     <!-- ═══ 全屏任务详情（看板/深链进入） ═══ -->
-    <div
-      v-if="detailView"
-      class="isk-detailpage"
-      :class="{ 'isk-detailpage--grid': !detailView.is_pr_event }"
-    >
+    <div v-if="detailView" class="isk-detailpage">
       <!-- PR 详情 -->
       <template v-if="detailView.is_pr_event">
         <div class="isk-dp-head">
@@ -541,7 +548,7 @@
             <span>仓库</span><b>{{ bareRepo(detailView.repo_key) }}</b>
           </div>
           <div class="isk-row">
-            <span>创建人</span><b>{{ detailView.creator || '—' }}</b>
+            <span>创建人</span><b :title="detailView.creator || ''">{{ displayPerson(detailView.creator, detailView.creator_nickname) }}</b>
           </div>
           <div class="isk-row">
             <span>触发时间</span><b>{{ fmtLocal(detailView.created_at).substring(0, 16) }}</b>
@@ -631,6 +638,30 @@
           </button>
         </div>
         <div class="isk-detail-card" v-html="detailCardHtml"></div>
+        <div class="isk-vhtml-review" v-html="reviewBannerHtml"></div>
+        <div class="isk-attach-card">
+          <div class="isk-card-tt">{{ td('attachments') }}</div>
+          <div class="isk-attach-list">
+            <div v-if="attachments.state === 'loading'" class="isk-muted">{{ tc('loading') }}</div>
+            <div v-else-if="attachments.state === 'error'" class="isk-muted">
+              {{ td('attach_load_failed') }}
+            </div>
+            <div v-else-if="!attachments.list.length" class="isk-muted">
+              {{ td('no_attachments') }}
+            </div>
+            <div v-for="a in attachments.list" :key="a.filename" class="isk-attach-item">
+              <img v-if="a.is_image" :src="a.url" class="isk-attach-thumb" />
+              <span v-else class="isk-attach-clip">📎</span>
+              <a :href="a.url" target="_blank" rel="noopener">{{ a.filename }}</a>
+              <span class="isk-muted">{{ formatSize(a.size) }}</span>
+              <button class="isk-attach-del" @click="deleteAttach(a.filename)">删除</button>
+            </div>
+          </div>
+          <label v-if="detailView.status === 'active'" class="isk-upload-label">
+            ⬆ {{ td('upload_attach') }}
+            <input type="file" style="display: none" @change="onAttachSelect" />
+          </label>
+        </div>
         <div v-if="dispatchLoading" class="isk-card isk-dispatch-card">
           <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
           <div class="isk-muted">{{ t('loading') }}</div>
@@ -704,35 +735,11 @@
             </div>
           </div>
         </div>
-        <div class="isk-vhtml-review" v-html="reviewBannerHtml"></div>
         <div
           class="isk-vhtml-agent"
           @click="onPipelineClick($event)"
           v-html="agentStatusCardHtml"
         ></div>
-        <div class="isk-attach-card">
-          <div class="isk-card-tt">{{ td('attachments') }}</div>
-          <div class="isk-attach-list">
-            <div v-if="attachments.state === 'loading'" class="isk-muted">{{ tc('loading') }}</div>
-            <div v-else-if="attachments.state === 'error'" class="isk-muted">
-              {{ td('attach_load_failed') }}
-            </div>
-            <div v-else-if="!attachments.list.length" class="isk-muted">
-              {{ td('no_attachments') }}
-            </div>
-            <div v-for="a in attachments.list" :key="a.filename" class="isk-attach-item">
-              <img v-if="a.is_image" :src="a.url" class="isk-attach-thumb" />
-              <span v-else class="isk-attach-clip">📎</span>
-              <a :href="a.url" target="_blank" rel="noopener">{{ a.filename }}</a>
-              <span class="isk-muted">{{ formatSize(a.size) }}</span>
-              <button class="isk-attach-del" @click="deleteAttach(a.filename)">删除</button>
-            </div>
-          </div>
-          <label v-if="detailView.status === 'active'" class="isk-upload-label">
-            ⬆ {{ td('upload_attach') }}
-            <input type="file" style="display: none" @change="onAttachSelect" />
-          </label>
-        </div>
         <div class="isk-pipeline-card">
           <div v-if="pipeline.loading" class="isk-muted" style="text-align: center; padding: 20px">
             {{ t('loading') }}...
@@ -867,7 +874,7 @@
               </div>
               <label class="isk-upload-label">
                 ⬆ 添加附件
-                <input type="file" style="display: none" @change="onModalAttachSelect" />
+                <input type="file" multiple style="display: none" @change="onModalAttachSelect" />
               </label>
             </div>
           </template>
@@ -890,6 +897,8 @@
 import {
   ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
+// Issue #6693：事件返回落点判定（有真实 Issue 号且带仓库才直达详情）
+import { resolveBackTarget } from '../lib/event-issue-nav.js'
 import { buildPersonalOrgMap, isPersonalOrg } from '../lib/personalOrg.js'
 import { rowsFromNodes, rowsFromStatuses } from '../lib/agentStatusCard.js'
 import {
@@ -1131,6 +1140,16 @@ function cardOwner(tk) {
   if (!tk) return ''
   if (tk.is_pr_event) return tk.assignee || tk.creator || ''
   return tk.creator || tk.assignee || ''
+}
+// Issue #6441：人员展示「昵称优先、账号兜底」——卡片展示的账号由 cardOwner 决定，
+// 其昵称必须取同一来源（PR 卡优先 assignee，需求卡优先 creator），账号缺失时回退 '—' 不留空。
+function cardOwnerNickname(tk) {
+  if (!tk) return ''
+  if (tk.is_pr_event) return tk.assignee ? tk.assignee_nickname || '' : tk.creator_nickname || ''
+  return tk.creator ? tk.creator_nickname || '' : tk.assignee_nickname || ''
+}
+function displayPerson(name, nickname) {
+  return String(nickname || '').trim() || String(name || '').trim() || '—'
 }
 function esc(s) {
   return String(s == null ? '' : s)
@@ -1940,7 +1959,7 @@ const detailCardHtml = computed(() => {
       <div class="isk-card-tt">${esc(td('detail_title'))}</div>
       <div class="isk-row"><span>${esc(td('detail.status'))}</span><b style="color:${statusColor}">${esc(tagText)}</b></div>
       <div class="isk-row"><span>${esc(td('detail.issue_id'))}</span><b>#${tk.id}</b></div>
-      <div class="isk-row"><span>${esc(td('detail.assignee'))}</span><b>${esc(tk.creator || tk.assignee || '—')}</b></div>
+      <div class="isk-row"><span>${esc(td('detail.assignee'))}</span><b title="${esc(cardOwner(tk))}">${esc(displayPerson(cardOwner(tk), cardOwnerNickname(tk)))}</b></div>
       <div class="isk-row"><span>${tk.is_pr ? 'PR' : 'Issue'}</span><b><a href="${esc(issueLink)}" target="_blank" rel="noopener" class="isk-link">#${tk.issue_number} ↗</a></b></div>
       <div class="isk-row"><span>${esc(td('detail.repo'))}</span><b>${esc(bareRepo(tk.repo_key))}</b></div>
       <div class="isk-row"><span>Stage</span><b>${esc(stageLabel(tk))}</b></div>
@@ -1982,6 +2001,12 @@ const agentStatusCardHtml = computed(() => {
     running: { color: '#3b82f6', bg: '#3b82f6', icon: '●', label: t('agent_status.running') },
     completed: { color: 'var(--g)', bg: 'var(--g)', icon: '✓', label: t('agent_status.completed') },
     failed: { color: '#ef4444', bg: '#ef4444', icon: '✕', label: t('agent_status.failed') },
+    failed_passed: {
+      color: 'var(--chart-warn)',
+      bg: 'var(--chart-warn)',
+      icon: '!',
+      label: t('agent_status.failed_passed'),
+    },
     cancelled: {
       color: 'var(--t3)',
       bg: 'var(--chip-bg)',
@@ -2003,13 +2028,14 @@ const agentStatusCardHtml = computed(() => {
     const isRunningS = s.status === 'running'
     const isCompletedS = s.status === 'completed'
     const isFailedS = s.status === 'failed'
+    const isPassedFailS = s.status === 'failed_passed'
     // Pulse via a class: Vue renames @keyframes inside a scoped style block
     // (iskPulse-<hash>) and never rewrites an inline animation name, so an
     // inline `animation:iskPulse ...` silently stops matching and the dot
     // stops breathing.
     const pulseCls = isRunningS ? ' isk-pulse' : ''
     const seq = s.latest_seq
-    const clickable = (isRunningS || isCompletedS || isFailedS) && seq
+    const clickable = (isRunningS || isCompletedS || isFailedS || isPassedFailS) && seq
     const clickAttr = clickable ? ` data-isk-jump="${seq}" style="cursor:pointer"` : ''
     html += `<div class="isk-node"${clickAttr}>`
     html += `<div class="isk-node-dot${pulseCls}" style="background:${si.bg}">${si.icon}</div>`
@@ -2122,6 +2148,8 @@ const pipelineCardHtml = computed(() => {
       const isCompleted = ns === 'completed' || ns === 2
       const isCurrent = ns === 'current' || ns === 1
       const isFailed = ns === 'failed' || ns === 3
+      // Issue #6539: failed earlier, later stages already advanced.
+      const isPassedFail = ns === 'failed_passed' || ns === 6
       const isCancelledN = ns === 'cancelled' || ns === 4
       const isSkipped = ns === 'skipped' || ns === 5
       const col = isCompleted
@@ -2130,37 +2158,55 @@ const pipelineCardHtml = computed(() => {
           ? 'var(--a-text)'
           : isFailed
             ? 'var(--r)'
-            : isCancelledN
-              ? 'var(--t3)'
-              : isSkipped
+            : isPassedFail
+              ? 'var(--chart-warn)'
+              : isCancelledN
                 ? 'var(--t3)'
-                : 'var(--t3)'
+                : isSkipped
+                  ? 'var(--t3)'
+                  : 'var(--t3)'
       const bg = isCompleted
         ? 'var(--g)'
         : isCurrent
           ? 'var(--a-text)'
           : isFailed
             ? 'var(--r)'
-            : isCancelledN
-              ? 'var(--t3)'
-              : isSkipped
+            : isPassedFail
+              ? 'var(--chart-warn)'
+              : isCancelledN
                 ? 'var(--t3)'
-                : 'var(--chip-bg)'
+                : isSkipped
+                  ? 'var(--t3)'
+                  : 'var(--chip-bg)'
       // Pulse via a class, for the same reason as the agent-status dots above.
       const pulseCls = isCurrent ? ' isk-pulse' : ''
       const nodeSeq = (n.latest_event && n.latest_event.seq) || ''
       // Issue #566：failed/cancelled 终态节点也可点进事件详情执行重新派发
-      const clickable = isCurrent || isCompleted || isFailed || isCancelledN
+      const clickable = isCurrent || isCompleted || isFailed || isPassedFail || isCancelledN
       const clickAttr = clickable
         ? nodeSeq
           ? ` data-isk-jump="${nodeSeq}"`
           : ' data-isk-act="pipepage"'
         : ''
       const cursor = clickable ? ';cursor:pointer' : ''
-      const icon = isCompleted ? '✓' : isFailed ? '✕' : isCancelledN ? '⊘' : isSkipped ? '–' : i + 1
+      const icon = isCompleted
+        ? '✓'
+        : isFailed
+          ? '✕'
+          : isPassedFail
+            ? '!'
+            : isCancelledN
+              ? '⊘'
+              : isSkipped
+                ? '–'
+                : i + 1
       html += `<div class="isk-fnode"${clickAttr} style="cursor:${clickable ? 'pointer' : 'default'}">`
       html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
-      html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}</span>`
+      html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
+      if (isPassedFail) {
+        html += `<span style="font-size:10px;color:var(--chart-warn);margin-left:4px">${esc(tp('status_failed_passed'))}</span>`
+      }
+      html += '</span>'
       html += '</div>'
       if (i < nodes.length - 1) {
         const nextNs = nodes[i + 1].node_status
@@ -2795,6 +2841,19 @@ const isRepoAdmin = computed(function () {
     return false
   }
 })
+// 后端 confirm-done 对不可确认项返回 reason（row_missing/not_owner/already_done/
+// cancelled/failed），据此给出可操作提示；withTaskLoading 已在失败分支刷新列表，
+// 陈旧卡片随之消失或按可见口径纠正。
+function confirmDoneError(e) {
+  const det = (e && e.detail) || {}
+  const reason = det.reason || ''
+  if (reason) {
+    const key = 'confirm_done_failed_' + reason
+    const msg = t(key)
+    if (msg && msg !== key) return msg
+  }
+  return t('operation_failed', { msg: det.message || (e && e.message) })
+}
 function confirmTaskDone(tk, event) {
   grapeConfirm(
     {
@@ -2809,9 +2868,7 @@ function confirmTaskDone(tk, event) {
             })
           },
           t('task_done_toast'),
-          function (e) {
-            return t('operation_failed', { msg: (e.detail && e.detail.message) || e.message })
-          }
+          confirmDoneError
         )
       },
     },
@@ -3241,10 +3298,16 @@ function goSceneRebind() {
 }
 // 创建弹窗附件
 function onModalAttachSelect(e) {
-  const file = e.target.files && e.target.files[0]
-  if (!file) return
+  const files = e.target.files ? Array.from(e.target.files) : []
+  if (!files.length) return
   const repo = currentRepo()
   const repoKey = repo ? repo.repoKey || repo.fullName || '' : ''
+  files.forEach(function (file) {
+    uploadModalAttach(file, repoKey)
+  })
+  e.target.value = ''
+}
+function uploadModalAttach(file, repoKey) {
   const formData = new FormData()
   formData.append('file', file)
   const loadingItem = { filename: file.name, safe_name: '', size: 0, url: '', loading: true }
@@ -3274,7 +3337,6 @@ function onModalAttachSelect(e) {
       if (err && err.name === 'AbortError' && err.silent) return
       app().showToast(td('upload_failed', { msg: err.message }), null, 6000)
     })
-  e.target.value = ''
 }
 function removeModalAttach(idx) {
   const a = createAttachments.value[idx]
@@ -3709,6 +3771,8 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
         scene_id: d.scene_id || '',
         assignee: d.assignee || '',
         creator: d.creator || '',
+        creator_nickname: d.creator_nickname || '',
+        assignee_nickname: d.assignee_nickname || '',
         is_subtask_mode: d.is_subtask_mode || 0,
         parent_issue_id: d.parent_issue_id || '',
         repo_key: d.repo_key || repo.repoKey || repo.fullName || '',
@@ -3883,17 +3947,25 @@ G.window._startScenePoll = startPoll
 
 // ═══════════ 跨模块桥接（window 契约） ═══════════
 // 批8 EventView「返回需求详情」按钮引用（legacy 从未定义——本批补齐）
-G.window._backToTaskDetail = function (taskId) {
+// Issue 事件返回：按事件携带的 Issue 号直达该需求详情（列表命中或 API 深链）。
+// 无 Issue 号 / 无仓库 / 任务不在列表时给出可见提示再回列表，不静默回落。
+G.window._backToTaskDetail = function (taskId, issueNum, repoKey) {
   G.window._eventFromTask = null
-  const tk = tasksById.value[taskId]
-  if (!tk) {
-    // 任务不在当前列表：nav 回列表
-    app().nav('tasks')
+  G.window._eventNavFromTask = false
+  const target = resolveBackTarget(issueNum, repoKey, !!tasksById.value[taskId])
+  if (target.action === 'issue') {
+    setRepoFromKey(repoKey)
+    app().nav('tasks', target.num)
     return
   }
-  G.window._pendingTaskDetailId = taskId
-  if (G.window._currentView !== 'tasks') app().nav('tasks')
-  else loadTasks()
+  if (target.action === 'task') {
+    G.window._pendingTaskDetailId = taskId
+    if (G.window._currentView !== 'tasks') app().nav('tasks')
+    else loadTasks()
+    return
+  }
+  app().showToast(t('back_target_unavailable'))
+  app().nav('tasks')
 }
 // 事件页跳流水线节点（老代码 _jumpToNodeEvent/_jumpToPipeline 全局契约）
 G.window._jumpToNodeEvent = jumpToNodeEvent
@@ -4746,9 +4818,14 @@ onBeforeUnmount(function () {
   font-size: 12px;
 }
 .isk-board-col {
-  min-width: 240px;
+  /* Issue #5539: 7 status columns x min 240px = 1740px, while a 1440 viewport
+     gives the board ~1138px -- the last column is clipped in half with no
+     scroll hint, which reads as "broken layout". Narrow the base to 168px
+     (7 cols ~ 1124px) so 1440 fits on one screen; <=1280 still falls back
+     to horizontal scrolling. */
+  min-width: 152px;
   max-width: 300px;
-  flex: 1 1 240px;
+  flex: 1 1 152px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -4837,11 +4914,25 @@ onBeforeUnmount(function () {
   z-index: 1;
 }
 .isk-bcard-top {
+  /* Issue #5541: space-between pushed the open/closed badge to the middle of
+     the card. Keep it left, next to the issue number; stage/PR/takeover pills
+     stay right via the .isk-bcard-right wrapper (margin-left auto). */
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   margin-bottom: 4px;
+}
+.isk-bcard-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.isk-bcard-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .isk-bcard-top .isk-muted {
   font-size: 11px;
@@ -4887,45 +4978,10 @@ onBeforeUnmount(function () {
 /* 全屏详情页 */
 .isk-detailpage {
   padding: 0;
-  width: 100%;
   max-width: 720px;
   margin: 0 auto;
   flex: 1;
   overflow-y: auto;
-}
-/*
- * Issue #5393：宽屏内容区自适应 + 纵向高度压缩。
- * A 档（必做）：默认仍为 720px，≥1600px 放宽到 min(1200px, 92%)。
- *   `width:100%` 必需——容器 `.isk` 是 flex column，`margin:0 auto` 会让
- *   本元素退化为 fit-content 宽度，仅靠 max-width 无法真正撑开到 1200px。
- * B 档：A 档无法压缩纵向高度（.isk-row 单行不换行，加宽不降高），故 ≥1281px
- *   以 1080px 为基准启用两列栅格；1281 而非 1280 保证「≤1280 与当前完全一致
- *   （720px）」。派发/验收、节点/附件、详情字段/流水线两两并排以真正压缩纵向
- *   高度；并在栅格内放宽 `.isk-row b` 占比，补偿半宽列造成的省略率回升。
- *   PR 详情分支不带 isk-detailpage--grid，栅格不生效（只受宽度档影响）。
- */
-@media (min-width: 1281px) {
-  .isk-detailpage {
-    max-width: min(1080px, 92%);
-  }
-  .isk-detailpage--grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: 12px;
-    align-items: start;
-  }
-  .isk-detailpage--grid > .isk-dp-head,
-  .isk-detailpage--grid > .isk-dp-actions {
-    grid-column: 1 / -1;
-  }
-  .isk-detailpage--grid :deep(.isk-row b) {
-    max-width: 74%;
-  }
-}
-@media (min-width: 1600px) {
-  .isk-detailpage {
-    max-width: min(1200px, 92%);
-  }
 }
 /* 任务派发详情 */
 .isk-dispatch-card {

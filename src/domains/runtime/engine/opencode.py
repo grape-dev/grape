@@ -1,4 +1,3 @@
-"""Opencode Runtime 实现"""
 
 import os
 
@@ -17,7 +16,6 @@ class OpencodeRuntime(AgentRuntime):
         args = ["run", "--format", "json", "--dangerously-skip-permissions"]
         if session_id:
             args.extend(["--session", session_id])
-        # prompt 不作为位置参数传递（stdin 传输，见 prompt_via_stdin）
         return args
 
     # ===== [E-02 云沙箱 PTY 修复 2026-11-13] PTYAware 四方法 =====
@@ -31,14 +29,14 @@ class OpencodeRuntime(AgentRuntime):
         return "opencode_wrapper.py"
 
     def pty_use_ndjson_common(self) -> bool:
-        return True  # wrapper import _ndjson_common（emit/emit_done/错误分流）
+        return True
 
     def pty_needs_stdin_payload(self) -> bool:
-        return False  # prompt 经 GRAPE_TASK_PROMPT env（executor PTY 分支注入）
+        return False
 
     def pty_prepare_env(self, env: dict, session_id: str) -> None:
         if session_id:
-            env["GRAPE_TASK_SESSION"] = session_id  # wrapper session 续聊（not found 重试同款）
+            env["GRAPE_TASK_SESSION"] = session_id
 
 
     def get_env(self, account: str = "", user_id: str = "") -> dict:

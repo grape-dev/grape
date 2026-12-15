@@ -1,6 +1,6 @@
 ---
 name: openspec-pr-reviewer
-version: 1.4.0
+version: 1.4.1
 description: |
   qa 型 PR 双轨审查技能（增量口径）：①开源合规审查——基于《开源项目正式开源前通用优化方案》§0-§7 对本 PR 增量逐条三态对照；②代码坏味道审查——基于八大类 Code Smells 清单静态识别可维护性/性能/并发风险。
   ①拉取 PR diff/变更文件/PR 范围 commit（base..head）/新增文件 → ②按 §0-§7 + 八大类坏味道逐项三态审查 →
@@ -17,7 +17,7 @@ tools:
 1. **CLI 优先**：凡 grape CLI 能做的走 CLI，禁止绕过 CLI 直连 API（curl 直连 GitCode/Grape API）。
 2. **任务上下文先行**：执行前先读 `grape tasks current` + `grape issues detail`，明确已做/待做。
 3. **纯审查零写库**：只做审查与报告发布（PR 评论）；**不修改文件、不执行 git 写操作、不合并 PR、不回改 PR 分支**。
-4. **token 不落盘**：只用 `$GRAPE_SESSION_TOKEN`，不写文件/日志/评论；403 → 停止并说明需维护者权限；401 → 说明凭据失效，不换 token。
+4. **token 不落盘**：凭据只经 `$GRAPE_SESSION_TOKEN`（直连）或 `$GRAPE_AUTH_FILE`（worker 0600 文件，`grape` 自动读取）到达；技能自身不读、不写、不打印凭据值。403 → 停止并说明需维护者权限；401 → 说明凭据失效，不换 token。
 5. **报告不泄密**：报告中的证据引用对敏感值做掩码（如 `ghp_****`），只给定位（文件+行号/commit sha），不复述完整密钥原文。
 
 ## Prerequisites（执行前必检，通过后才进入处理流程）
@@ -33,15 +33,17 @@ tools:
    ```
 3. **环境变量就绪**（`${VAR:+ok}` 校验，不打印 token）：
    ```bash
-   echo "token=${GRAPE_SESSION_TOKEN:+ok} owner=$REPO_OWNER repo=$REPO_NAME issue=$ISSUE_NUMBER pr=${PR_NUMBER:-unset}"
+   echo "auth=${GRAPE_AUTH_READY:-no} token=${GRAPE_SESSION_TOKEN:+ok} authfile=${GRAPE_AUTH_FILE:+ok} owner=$REPO_OWNER repo=$REPO_NAME issue=$ISSUE_NUMBER pr=${PR_NUMBER:-unset}"
    ```
-4. 未通过 → 输出「前置检查未通过：<原因>」并结束任务。
+4. 判据：`GRAPE_AUTH_READY=1`，或 `GRAPE_SESSION_TOKEN` 非空，或 `GRAPE_AUTH_FILE` 指向存在的文件
+   —— 任一成立即视为凭据已注入（worker 模式 token 被 dsh scrub，只有 auth-file 通道）。
+   三者皆无 → 输出「前置检查未通过：未检测到凭据通道」并结束任务。
 
 ## 环境变量（服务端已注入，直接使用）
 
 | 变量 | 语义 | 用途 |
 |------|------|------|
-| `GRAPE_SERVER_URL` / `GRAPE_SESSION_TOKEN` | 服务端地址 / 会话级 token（`tk_`） | `grape` 自动读取与认证 |
+| `GRAPE_SERVER_URL` / `GRAPE_SESSION_TOKEN` / `GRAPE_AUTH_FILE` / `GRAPE_AUTH_READY` | 服务端地址；会话凭据的两种到达方式（env token / 0600 文件）与服务端发布的就绪标记 | 认证与前置检查（`grape` 自动读取凭据） |
 | `REPO_OWNER` / `REPO_NAME` / `REPO_FULL_NAME` | 仓库属主 / 仓库名 / owner/repo | `--owner` / `--repo` / 报告引用 |
 | `ACCOUNT` | 触发人 actor | A2A payload `account` |
 | `ISSUE_NUMBER` | Issue 编号 | 任务上下文 |

@@ -149,6 +149,23 @@ def resume_issue(repo_key: str, issue_number, stage: str = "coding",
         return False
 
 
+def suspend_issue_for_unconsumed(repo_key: str, issue_number, reason: str = "",
+                                 detail: str = "") -> str:
+    """Issue #6587：收割前发现未消费产出时把单据置「等用户」暂停态，而非 failed。
+
+    复用 ``issues_center.mark_issue_manual_status`` 的域内状态迁移单源
+    （``status=awaiting_input``），保留后续人工/QA 消费产出的出口。返回落库后的
+    实际状态（异常/未命中返回空串，调用方据此决定是否仍需按原语义收口）。
+    """
+    try:
+        from src.domains.runtime.issues_center import mark_issue_manual_status
+        return mark_issue_manual_status(
+            repo_key, issue_number, reason=reason or "unconsumed_artifacts")
+    except Exception as e:
+        log.warning(f"terminal-disposition: suspend failed {repo_key}/#{issue_number}: {e}")
+        return ""
+
+
 def close_issue(repo_key: str, issue_number, confirmed_by: str = "terminal_disposition") -> int:
     """收敛关闭（含 awaiting_input/pending_review），返回受影响行数。
 

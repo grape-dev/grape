@@ -603,16 +603,45 @@ def test_alerts_and_loki_rules_yml_are_valid_yaml():
 
 
 def _seed_rules():
-    """用 ast 解析 SEED_RULES（不 import 告警模块，避免拉 DB/runtime 依赖）。"""
+    """用 ast 解析 SEED_RULES（不 import 告警模块，避免拉 DB/runtime 依赖）。
+
+    规则字典里允许引用模块级常量（如 SANDBOX_SETUP_WINDOW_SEC），
+    先收集同文件里的简单标量常量，再在求值时替换 Name 节点。
+    """
     import ast
     tree = ast.parse(_read(ALERTS_PY))
+    _consts = {}
+    for node in tree.body:  # 仅模块顶层常量，避免读到函数内局部名
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Constant)):
+            _consts[node.targets[0].id] = node.value.value
+
+    def _eval(n):
+        if isinstance(n, ast.Constant):
+            return n.value
+        if isinstance(n, ast.Name):
+            if n.id in _consts:
+                return _consts[n.id]
+            raise AssertionError(f"{ALERTS_PY}: SEED_RULES 引用了未知常量 {n.id}")
+        if isinstance(n, ast.List):
+            return [_eval(e) for e in n.elts]
+        if isinstance(n, ast.Tuple):
+            return tuple(_eval(e) for e in n.elts)
+        if isinstance(n, ast.Dict):
+            return {_eval(k): _eval(v) for k, v in zip(n.keys, n.values)}
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+            val = _eval(n.operand)
+            return -val if isinstance(n.op, ast.USub) else val
+        raise AssertionError(f"{ALERTS_PY}: SEED_RULES 含不支持的节点 {type(n).__name__}")
+
     for node in ast.walk(tree):
         targets = node.targets if isinstance(node, ast.Assign) else []
         if isinstance(node, ast.AnnAssign):
             targets = [node.target]
         for t in targets:
             if isinstance(t, ast.Name) and t.id == "SEED_RULES":
-                return ast.literal_eval(node.value)
+                return _eval(node.value)
     raise AssertionError(f"{ALERTS_PY}: 未见 SEED_RULES 定义")
 
 

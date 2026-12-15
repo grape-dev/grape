@@ -31,6 +31,59 @@ def get_admin_by_username(username: str) -> dict | None:
     }
 
 
+#: 文档化默认管理员口令——种子、登录受限判定、启动门禁三处共用这一个值。
+#: 任何一处另写字面量都会让「门禁把库判为默认口令、登录却发全权 token」分叉。
+DEFAULT_ADMIN_PASSWORD = "admin123"
+
+
+def is_default_password_hash(password_hash: str) -> bool:
+    """口令哈希是否仍等于 sha256(默认口令)（兼容 meta 缺失的存量库）。"""
+    import hashlib
+    return (password_hash or "") == hashlib.sha256(DEFAULT_ADMIN_PASSWORD.encode()).hexdigest()
+
+
+def admin_default_password_active(username: str = "admin") -> bool:
+    """当前库的 admin 是否仍在使用初始/默认口令（meta 为主、哈希只为存量兜底）。
+
+    判据（与启动门禁、登录、刷新共用同一份）：
+    - meta `admin_pwd_initial == "1"` → 在用；
+    - meta 显式为 `"0"` → 已改密（不入哈希兜底：改了密却留着默认哈希是脏态，
+      按仓库既有约定以 meta 为准）；
+    - meta 缺失/空（#452 种子以前的老库）→ 用口令哈希兜底，命中即视为在用。
+
+    兜底只对「meta 缺失」生效：`verify_admin()` 登录成功会把 sha256 透明升级成
+    bcrypt，哈希兜底本身不可持久，所以登录侧命中兜底时必须把 meta 落成 "1"
+    （`mark_default_password_initial`），否则第二次登录会签出全权 token。
+    """
+    from src.domains.mgmt.user.db import get_meta_value
+    meta = (get_meta_value("admin_pwd_initial") or "").strip()
+    if meta:
+        return pwd_initial_from_snapshot(meta, "")
+    admin = get_admin_by_username(username)
+    return pwd_initial_from_snapshot(meta, (admin or {}).get("password_hash") or "")
+
+
+def pwd_initial_from_snapshot(meta: str, password_hash: str) -> bool:
+    """默认口令判据的**单一实现**（登录侧传 verify_admin 的升级前快照）。
+
+    meta=1 在用；meta 显式 0 已改密；meta 缺失才用口令哈希兜底。
+    登录与 `admin_default_password_active` 共用本函数，避免同一套三分支两份拷贝。
+    """
+    m = (meta or "").strip()
+    if m == "1":
+        return True
+    if m:
+        return False
+    return is_default_password_hash(password_hash)
+
+
+def mark_default_password_initial(username: str = "admin") -> None:
+    """把「默认口令在用」落成持久 meta——首登哈希升级后判据仍成立（复审 R5-1）。"""
+    from src.domains.mgmt.user.db import set_meta_value
+    set_meta_value("admin_pwd_initial", "1")
+    log.info(f"admin default password detected for {username}; meta admin_pwd_initial=1 persisted")
+
+
 def verify_admin(username: str, password: str) -> dict | None:
     """校验 admin 用户名密码，成功返回含 token_version 的信息。
 

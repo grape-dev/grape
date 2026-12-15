@@ -214,7 +214,7 @@ def test_inject_surfaces_preset_relocation_failure_env(workspace, monkeypatch):
                         lambda repo_key, workdir: {"ok": True})
     monkeypatch.setattr(
         repogit, "ensure_worktree_git_writable",
-        lambda repo_key, workdir, token="": {
+        lambda repo_key, workdir, token="", **kw: {
             "writable": True, "mode": "native",
             "gitdir": repogit.resolve_gitdir(workdir), "common_dir": "",
             "reason": "", "hint": "preset relocation failed: boom",
@@ -244,7 +244,7 @@ def test_inject_surfaces_preset_failure_from_workspace_marker(workspace, monkeyp
                         lambda repo_key, workdir: {"ok": True})
     monkeypatch.setattr(
         repogit, "ensure_worktree_git_writable",
-        lambda repo_key, workdir, token="": {
+        lambda repo_key, workdir, token="", **kw: {
             "writable": True, "mode": "native",
             "gitdir": repogit.resolve_gitdir(workdir), "common_dir": "",
             "reason": "", "hint": ""})

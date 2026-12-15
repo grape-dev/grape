@@ -2,7 +2,7 @@
 
 切片（seam 计划见 Issue 评论）：
 - A 通知 runner：_run_pr_pending_merge_notify（卡片内容/计数/会话模板兜底）
-- B 发现+去重：maybe_notify_prs_pending_merge（open PR 扫描/关联匹配/(repo_key, pr_number) 幂等）
+- B 发现+去重：maybe_notify_prs_pending_merge（open PR 扫描/关联匹配/(repo_key, pr_number, issue_number) 幂等）
 - C review-pass 端点接线：POST /api/issues/{id}/review-pass（target=done + pr_number 透传）
 - D 自动结单挂钩：auto_finalize_issue_on_last_node（auto_done → 通知）
 """
@@ -100,10 +100,13 @@ def _issue_conv_count(issue_number=34):
     return len([m for m in msgs if "📮 PR #" in (m.get("content") or "")]), row[0]
 
 
-def _pr(n=12, title="feat: #34 插件需求", state="open", body="", extra=None):
+def _pr(n=12, title="feat: #34 插件需求", state="open", body="", extra=None,
+        head_ref=None):
+    # 默认用非 issue 分支：分支 `issue-N` 是结构化关联信号，无关用例若沿用
+    # 固定分支会把 PR 误关联到该 Issue。需要分支关联的用例显式传 head_ref。
     pr = {"number": n, "title": title, "state": state, "body": body,
           "html_url": f"https://gitcode.com/org/issue1211/pulls/{n}",
-          "head": {"ref": f"feat/issue-34"}, "base": {"ref": "weekly-1102-zrr"}}
+          "head": {"ref": head_ref or f"feat/pr-{n}"}, "base": {"ref": "weekly-1102-zrr"}}
     if extra:
         pr.update(extra)
     return pr

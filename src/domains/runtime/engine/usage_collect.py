@@ -9,7 +9,7 @@ hermes 只给 {size, used}(上下文压力),hwcloud 给 {cost, used, size}(有�
 | 引擎 | 账本 | 语义 | 归属键 |
 |---|---|---|---|
 | codex | 事件流 `turn.completed.usage` | 每轮**增量** | 进程内 |
-| opencode | SQLite `message.data.tokens` | 每消息**增量** | session_id |
+| opencode | SQLite `session_message.data.tokens`（旧库回退 `message`） | 每消息**增量** | session_id |
 | hermes | SQLite `session_model_usage` | **累计值** | cwd-hash 隔离目录 |
 | hwcloud | `<iso>/logs/hwcloud.log` | 每 run**增量** | cwd-hash 隔离目录 |
 
@@ -36,24 +36,16 @@ from typing import Any, Dict, List, Optional
 log = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------- 路径解析
 
 def _cwd_hash(cwd: str) -> str:
-    """与 src/domains/runtime/agents/{hermes,hwcloud}_acp.py 的隔离目录算法保持一致。"""
     return hashlib.md5((cwd or ".").encode()).hexdigest()[:12]
 
 
 def _home_dir(home: str = "") -> str:
-    """home 解析 —— 云沙箱场景用沙箱内的 home（`CloudSandbox.get_home()`）。
-
-    账本路径都挂在 home 下：worker 主机上的 `~` 与沙箱内的 home 不是同一个目录，
-    云路径必须显式传入沙箱 home，否则恒读到「文件不存在」而静默记 0。
-    """
     return (home or "").strip() or os.path.expanduser("~")
 
 
 def _fmt_home(fn, cwd: str, home: str) -> str:
-    """调用 home 相关路径函数：无沙箱 home 时保持原单参调用（存量单测 monkeypatch 口径）。"""
     return fn(cwd, home=home) if (home or "").strip() else fn(cwd)
 
 
@@ -63,12 +55,6 @@ def _hermes_iso_home(cwd: str, home: str = "") -> str:
 
 
 def _hermes_shared_home_fallback(cwd: str) -> bool:
-    """本进程内该 cwd 是否因 overlay 不可用回退到了共享 HERMES_HOME。
-
-    标记由 `agents/hermes_acp.py` 的 `stream_execute` 在真正回退时写入；拿不到
-    标记（模块导入失败/未回退）一律按「未回退」处理 —— 宁可少读共享账本，也不能
-    把共享库里别的历史累计当成本次用量。
-    """
     try:
         from src.domains.runtime.agents.hermes_acp import shared_home_fallback_cwds
         return (cwd or ".") in shared_home_fallback_cwds()
@@ -82,20 +68,8 @@ def _hermes_shared_state_db_path() -> str:
 
 
 def _hermes_state_db_paths(cwd: str, include_shared: bool = False, home: str = "") -> List[str]:
-    """hermes 账本候选路径（overlay 优先，回退过的 cwd 追加共享 HERMES_HOME）。
-
-    Issue #3904：overlay 被可用性自检判不可用时整个目录会被 `_remove_overlay_tree`
-    删掉、引擎改用共享 HERMES_HOME —— 账本也随之写在共享 `state.db` 里。只认
-    overlay 路径会在回退场景逐任务刷 `copy/open sqlite failed ... No such file`
-    并丢失用量。回退事实由 hermes_acp 打标，命中才追加共享候选。
-
-    ``include_shared``：记基线时必须无条件带上共享候选。回退标记由
-    `stream_execute` 在 `start()` **之后**才写入，只按标记选路径会让基线漏掉
-    共享账本 → finish 读全量、基线为空，把共享库里别的历史累计当成本次用量。
-    """
     paths = [os.path.join(_fmt_home(_hermes_iso_home, cwd, home), "state.db")]
     shared = _hermes_shared_state_db_path()
-    # 云沙箱（home 已给）：只认沙箱内路径 —— 主机共享 HERMES_HOME 是别的运行的账本
     if not (home or "").strip() and (include_shared or _hermes_shared_home_fallback(cwd)) \
             and shared not in paths:
         paths.append(shared)
@@ -113,12 +87,6 @@ def _opencode_db_path() -> str:
 
 
 def _open_sqlite_readonly(path: str, workdir: str, copy_max_mb: int = 64) -> Optional[sqlite3.Connection]:
-    """打开引擎 SQLite 账本(只读)。
-
-    小库(≤ copy_max_mb)拷贝 db + -wal + -shm 三件套到临时目录再读:进程已退出且 WAL 未
-    checkpoint 时,直接对现场库开只读连接可能读不到最新数据(设计文档 §3.1「WAL 陷阱」)。
-    大库(opencode 生产库实测 750MB+)整库拷贝的代价不可接受 ⇒ 直接只读连接,失败再退化为拷贝。
-    """
     if not os.path.exists(path):
         return None
     try:
@@ -149,37 +117,29 @@ def _open_sqlite_readonly(path: str, workdir: str, copy_max_mb: int = 64) -> Opt
         return None
 
 
-def _sum_tokens(row: Dict[str, Any]) -> int:
-    return sum(int(row.get(k) or 0) for k in
-               ("input_tokens", "output_tokens", "cache_read_tokens",
-                "cache_write_tokens", "reasoning_tokens"))
-
-
-# ---------------------------------------------------------------- 采集器
-
 def _aishell_sessions_dir_key(cwd: str) -> str:
-    """QA #1230 R1：cwd → ~/.aishell/sessions 目录键（'/' ':' '\\' 折叠为 '-'）。
-
-    例：/tmp → --tmp--；C:\\Users\\dev → --C-Users-dev--（引擎侧 ':\\' 折叠为
-    单个 '-'，QA 纯字符串复现实证）。纯字符串逻辑，用例锁死该规则。
-    """
     return "--" + re.sub(r"[:/\\]+", "-", cwd.strip("/\\")).strip("-") + "--"
 
 
-def _aishell_records_so_far(cwd: str, session_id: str) -> int:
-    """M1 水位：会话文件当前已存在的 usage 记录条数（新文件/解析失败=0）。"""
+def _aishell_records_so_far(cwd: str, session_id: str, sessions_root: str = "") -> int:
+    """M1 水位：会话文件当前已存在的 usage 记录条数（新文件/解析失败=0）。
+
+    ``sessions_root``：aishell 与 dsh 账本同格式、根不同（`~/.aishell/sessions` /
+    `~/.dsh/sessions`），水位按各自根解析。
+    """
     try:
-        return len(parse_aishell_session_usage(cwd, session_id))
+        return len(parse_aishell_session_usage(cwd, session_id, sessions_root=sessions_root))
     except Exception:
         return 0
 
 
 def _aishell_session_path(cwd: str, session_id: str, home: str = "",
-                          sessions_root: str = "") -> str:
-    """aishell(dsh) 会话账本路径（`~/.aishell/sessions/<cwd-key>/<sid>/session.v4.jsonl.zstd`）。
+                           sessions_root: str = "") -> str:
+    """aishell/dsh 会话账本路径（`<root>/<cwd-key>/<sid>/session.v4.jsonl.zstd`）。
 
-    云沙箱场景 home 传沙箱内 home（`CloudSandbox.get_home()`）；解析侧也可直接给
-    `sessions_root`（导出到主机临时目录后的镜像根）。
+    两引擎的账本同源同格式、根不同：aishell 落 `~/.aishell/sessions`，dsh 落
+    `~/.dsh/sessions`（`sessions_root` 显式给根；云沙箱场景 home 传沙箱内 home
+    （`CloudSandbox.get_home()`）或直接给导出后的镜像根）。
     """
     if not cwd or not session_id:
         return ""
@@ -203,6 +163,18 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
     fail-open：文件不存在（任务未产生模型步）、行 JSON 漂移、解码异常——跳过/返回 []，
     不炸采集链。
     Windows 转义形态（:、\、/ 折叠为 '-'）按设计文档 §270 口径实现并由纯字符串用例锁死。
+
+    模型名（Issue #6456）：优先 usage 祖先链最近一层声明的模型标识（modelID/
+    modelId/model 依次兜底——v4 字段层级有版本漂移，未钉死单一位置；dsh 事件流
+    不带模型名，模型名在账本 `assistant/message.data.message.source.model`）；
+    祖先链无声明才回落事件级递归首见值；提取不到时 ``model`` 归一
+    ``MODEL_UNKNOWN`` 哨兵（insight 单源常量）。
+    ``turn`` 为记录序号（1 起）：台账幂等键 seq 按 (source, model, turn) 生成，
+    无 turn 的同模型多记录会撞同一 dedup_key 互相覆盖。
+
+    同一事件内 usage 双写去重：v4 账本把一次响应的 usage 同时落在 ``data.usage``
+    与 ``data.stream[].chunk.usage``——单事件内按 token 元组去重（同元组只计一次），
+    跨事件不合并（两笔相同开销是真实存在的两次调用）。
     """
     if not cwd or not session_id:
         return []
@@ -217,7 +189,7 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
     dir_key = _aishell_sessions_dir_key(cwd)
     path = session_file or _os.path.join(home, dir_key, session_id, "session.v4.jsonl.zstd")
     if not _os.path.isfile(path):
-        return []  # 任务未产生会话文件（未跑模型步）——正常空
+        return []
     data = None
     # 三级依赖：zstandard 包
     try:
@@ -259,46 +231,244 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
 
     out: List[Dict[str, Any]] = []
 
-    def _walk(o):
-        """递归提取含 inputTokens 的 usage dict（v4 事件嵌套深，通用提取防漂移）。"""
+    def _direct_model(o) -> str:
+        """本层 dict 直接声明的模型标识（modelID/modelId/model 依次兜底）。"""
+        if not isinstance(o, dict):
+            return ""
+        for k in ("modelID", "modelId", "model"):
+            v = o.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
+    def _model_of(o) -> str:
+        """事件级递归首见的模型标识（usage 祖先链无声明时的回落值）。"""
+        m = _direct_model(o)
+        if m:
+            return m
         if isinstance(o, dict):
+            for v in o.values():
+                m = _model_of(v)
+                if m:
+                    return m
+        elif isinstance(o, list):
+            for v in o:
+                m = _model_of(v)
+                if m:
+                    return m
+        return ""
+
+    def _walk(o, model: str, found: List[Dict[str, Any]]):
+        """递归提取含 inputTokens 的 usage dict（v4 事件嵌套深，通用提取防漂移）。
+
+        模型归因取 usage 祖先链最近一层声明的 modelID/modelId/model：同事件
+        多分支各带各的模型时按各自分支归因，不被迭代序在前、无关分支的首个
+        model 键串号套给全部记录；祖先链无声明才回落事件级首见值（模型名层级
+        有版本漂移、可能不在 usage 祖先链上），再无则哨兵。
+        """
+        if isinstance(o, dict):
+            m = _direct_model(o) or model
             if isinstance(o.get("inputTokens"), (int, float)) or isinstance(o.get("outputTokens"), (int, float)):
                 try:
                     inp = int(o.get("inputTokens", 0) or 0)
                     otp = int(o.get("outputTokens", 0) or 0)
                     tot = int(o.get("totalTokens", 0) or 0) or (inp + otp)
-                    out.append({"input": inp, "output": otp,
-                                "cache_read": int(o.get("cacheReadTokens", 0) or 0),
-                                "total": tot})
+                    found.append({"input": inp, "output": otp,
+                                  "cache_read": int(o.get("cacheReadTokens", 0) or 0),
+                                  "total": tot, "model": m})
                 except (TypeError, ValueError):
                     pass
                 return
             for v in o.values():
-                _walk(v)
+                _walk(v, m, found)
         elif isinstance(o, list):
             for v in o:
-                _walk(v)
+                _walk(v, model, found)
 
+    turn = 0
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
-            _walk(json.loads(line))
+            evt = json.loads(line)
         except Exception:
             continue  # v4 行漂移：fail-open 跳行
+        found: List[Dict[str, Any]] = []
+        _walk(evt, _model_of(evt) or model_unknown(), found)
+        seen: set = set()
+        for u in found:
+            key = (u["input"], u["output"], u["cache_read"], u["total"])
+            if key in seen:
+                continue
+            seen.add(key)
+            turn += 1
+            out.append(dict(u, turn=turn))
     return out
 
 
 _TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write", "reasoning")
+
+
+def parse_atomcode_session_usage(cwd: str, sessions_root: str = "") -> List[Dict[str, Any]]:
+    """atomcode 会话账本解析（Issue #6456）：`~/.atomcode/sessions/*/<sid>.events`。
+
+    headless 的 `usage` 事件只带 token（直报路径因此恒缺模型名），模型名在同
+    (turn, round) 的 `request_header` 里——两条事件按 (turn, round) 连接补齐。
+    会话文件按账本 `header.cwd` 认领：多个会话共存时只取 cwd 匹配本任务的文件，
+    认领不到（老版本 CLI 不落会话文件）返回 []，调用方退回直报。
+
+    token 拆分与 atomcode 模块 `split_usage` 同口径：input = prompt - cached、
+    output = completion、cache_read = cached（prompt 含缓存命中，不可与 cached 相加）。
+    记录带内部键 `_session_file`（resume 水位按文件截断用），调用侧用前剥离。
+    幂等键成分：每条记录带 `_source_suffix`（会话文件名，1 起的 `turn` 为**该
+    文件内**序号）——台账 dedup 键由 (source, model, turn) 派生，若 turn 取跨文件
+    全局排名，resume 新建会话文件排序在旧文件之前时会占用旧记录已落库的 turn，
+    UPSERT 覆盖丢 token；文件名入 source、序号按文件内记，新文件出现在任何
+    排序位置都不改旧记录的键。
+
+    fail-open：目录不存在、行 JSON 漂移——跳过/返回 []，不炸采集链。
+    """
+    if not cwd:
+        return []
+    root = sessions_root or os.path.join(os.path.expanduser("~"), ".atomcode", "sessions")
+    if not os.path.isdir(root):
+        return []
+    want = os.path.realpath(cwd)
+    out: List[Dict[str, Any]] = []
+
+    for entry in sorted(os.listdir(root)):
+        sub = os.path.join(root, entry)
+        if not os.path.isdir(sub):
+            continue
+        for fname in sorted(os.listdir(sub)):
+            if not fname.endswith(".events"):
+                continue
+            out.extend(_atomcode_file_records(os.path.join(sub, fname), fname, want))
+    return out
+
+
+def _atomcode_file_records(path: str, fname: str, want: str) -> List[Dict[str, Any]]:
+    """单个 atomcode 会话文件 -> 用量记录；cwd 不匹配本任务时返回 []。
+
+    会话认领在首行 header（IO 口径）：先 readline 判定——未认领的无关会话
+    只花一次 readline，不整读（长驻 worker 的会话树里与本任务无关的文件是
+    多数，start()/finish() 各走一遍）。首行不是可判定 header（老形态/漂移）
+    时 fail-open 整读扫描，认领行为与全量路径一致。
+    行内两遍职责：先按 (turn, round) 收集 request_header 的模型名并认领 cwd，
+    再对 usage 事件拆 token 并连接模型名。
+    """
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            first = fh.readline().strip()
+    except OSError:
+        return []
+    if first:
+        try:
+            evt = json.loads(first)
+        except Exception:
+            evt = None
+        if isinstance(evt, dict) and (evt.get("type") or "") == "request_header":
+            # 首行 header 不带 cwd 时不可判定（不是不认领）：后续行的 header
+            # 仍可认领本任务会话，直接丢弃会静默漏计该会话的 token 与模型名。
+            cwds = _claim_cwds(evt)
+            if cwds and not any(os.path.realpath(c) == want for c in cwds):
+                return []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return []
+    models: Dict[tuple, str] = {}
+    claimed = False
+    usage_evts: List[dict] = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            evt = json.loads(line)
+        except Exception as e:
+            # 行漂移：fail-open 跳行，留痕便于发现账本被截断/混入脏数据
+            log.debug("usage_collect: skip malformed atomcode ledger line in %s: %r",
+                      fname, e)
+            continue
+        if not isinstance(evt, dict):
+            continue
+        kind = evt.get("type") or ""
+        key = (evt.get("turn"), evt.get("round"))
+        if kind == "request_header":
+            m = _evt_model_of(evt)
+            if m:
+                models[key] = m
+            if not claimed and any(os.path.realpath(c) == want for c in _claim_cwds(evt)):
+                claimed = True
+        elif kind == "usage":
+            usage_evts.append(evt)
+    if not claimed:
+        return []
+    from src.domains.runtime.engine.atomcode import split_usage as _ac_split
+    out: List[Dict[str, Any]] = []
+    file_ordinal = 0
+    for evt in usage_evts:
+        try:
+            rec = _ac_split(evt)
+        except Exception as e:
+            log.debug("usage_collect: atomcode usage event split failed in %s: %r",
+                      fname, e)
+            continue
+        if not (rec["input"] or rec["output"] or rec["cache_read"]):
+            continue
+        key = (evt.get("turn"), evt.get("round"))
+        rec["model"] = models.get(key) or model_unknown()
+        rec["_session_file"] = path
+        # 幂等键成分按「会话文件标识 + 文件内序号」派生（见主函数 docstring）：
+        # 文件名入 source 后缀、turn 从 1 起在**本文件内**编号，跨文件不共享。
+        rec["_source_suffix"] = fname
+        file_ordinal += 1
+        rec["turn"] = file_ordinal
+        out.append(rec)
+    return out
+
+
+def _claim_cwds(evt: dict) -> List[str]:
+    """事件 header.cwd 与顶层 cwd 上的候选工作目录（认领用）。"""
+    header = evt.get("header") if isinstance(evt.get("header"), dict) else {}
+    raw = [str(header.get("cwd") or ""), str(evt.get("cwd") or "")]
+    return [r for r in raw if r]
+
+
+def _evt_model_of(evt: dict) -> str:
+    """事件或其 header 上的首个模型标识（modelID/modelId/model）。"""
+    for holder in (evt, evt.get("header") if isinstance(evt.get("header"), dict) else {}):
+        for k in ("modelID", "modelId", "model"):
+            v = holder.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return ""
 
 #: 云沙箱但沙箱 home 尚未解析出来时的占位 home —— **绝不回落到主机 `~`**：
 #: 主机上的引擎账本（`~/.hermes/state.db` 等）属于别的运行，读进来会冒充本次用量。
 _CLOUD_HOME_UNKNOWN = "/__unknown_sandbox_home__"
 
 
+#: 与 insight ``MODEL_UNKNOWN`` 同值的回落字面量——worker 最小 venv 没有 insight 域的
+#: 依赖链（prometheus_client 等），门面 import 失败时哨兵仍须有值，采集不因哨兵取值中断。
+_MODEL_UNKNOWN_FALLBACK = "unknown"
+
+
+def model_unknown() -> str:
+    """模型名缺失/无效的哨兵值（Issue #6456），单源取自 insight 域公共门面——
+    runtime 不跨域直读 insight 内部模块；门面不可 import 时回落同值字面量。
+    agent/cloud_worker 的上报载荷也经本函数取哨兵，不 import 私有名。"""
+    try:
+        from src.domains.insight.public import model_unknown as _impl
+        return _impl()
+    except Exception:
+        return _MODEL_UNKNOWN_FALLBACK
+
+
 def _has_usage(rec: Dict[str, Any]) -> bool:
-    """记录是否有真实用量（全 0 不入账，与台账 0 值纪律一致）。"""
     for key in _TOKEN_FIELDS:
         raw = rec.get(key)
         if raw is None or raw == "":
@@ -307,24 +477,15 @@ def _has_usage(rec: Dict[str, Any]) -> bool:
             if int(raw):
                 return True
         except (TypeError, ValueError):
-            return True     # 形态异常交给下游归一，不在这里吞掉真实记录
+            return True
     return bool(rec.get("cost_usd"))
 
 
 class UsageCollector:
-    """任务级用量采集器:start() 记基线 → 执行 → finish() 取本次增量。
 
-    codex 无落盘账本,由事件流喂入(`feed`);其余三个引擎读本地账本。
-
-    ``sandbox_home``（issue #4461）：云沙箱任务传沙箱内 home —— 账本（hermes
-    state.db / hwcloud 日志 / aishell 会话文件）都在沙箱里，主机 home 不是同一个
-    目录。调用方在杀箱前用 `read_file_bytes` 导出账本，经 `accept_exported()`
-    落成本机镜像后再由 `finish()` 解析。
-    """
-
-    #: 导出到本机镜像的账本名（`ledger_export_specs()` → `accept_exported()` 对齐）
     EXPORT_HWCLOUD_LOG = "hwcloud.log"
     EXPORT_AISHELL_SESSION = "aishell-session.v4.jsonl.zstd"
+    EXPORT_DSH_SESSION = "dsh-session.v4.jsonl.zstd"
 
     def __init__(self, engine: str, cwd: str = "", session_id: str = "",
                  opencode_db: str = "", sandbox_home: str = "", cloud: bool = False):
@@ -337,73 +498,69 @@ class UsageCollector:
 
         self._started = False
         self._baseline: Dict[str, Any] = {}
-        self._fed: List[Dict[str, Any]] = []          # 引擎直报累积（含 codex/atomcode/hermes）
+        self._fed: List[Dict[str, Any]] = []
         self._turn = 0
         self._tmpdir: Optional[str] = None
-        self._exported: Dict[str, str] = {}           # 账本名 → 本机镜像路径
+        self._exported: Dict[str, str] = {}
 
-    # -------------------------------------------------- 生命周期
 
     def _home(self) -> str:
-        """账本根目录：云沙箱用沙箱内 home，否则本机 `~`。
-
-        云沙箱但 home 未解析出来时用占位路径（不回落主机 `~`，防止把主机别的运行的
-        账本当成本次用量）；导出清单因此会指向不存在的文件 → 记 info（账本缺失），
-        由事件直报兜底。
-        """
         if self.sandbox_home:
             return self.sandbox_home
         return _CLOUD_HOME_UNKNOWN if self.cloud else os.path.expanduser("~")
 
     def _ledger_home_kw(self) -> str:
-        """账本路径函数的 home 实参：本机为空串（保持存量单参调用口径），沙箱上下文恒给具体 home。"""
         return self._home() if (self.cloud or self.sandbox_home) else ""
 
     def _usage_mode(self) -> str:
-        """[B5] 账本分派模式来自 descriptor（alias 归一：aishell→hwcloud）。"""
         from src.domains.runtime.engine.descriptor import get_registry
         return get_registry().usage_mode(self.engine)
 
+    def _strategy(self) -> Dict[str, str]:
+        """本引擎的账本策略（mode → 方法名表）；event_stream/none 不占表位。"""
+        return _MODE_STRATEGIES.get(self._usage_mode()) or {}
+
     def start(self) -> None:
-        """任务开始前调用:记累计型账本的基线。失败静默降级。"""
         self._started = True
         try:
-            # [B5] 账本分派模式来自 descriptor（alias 归一：aishell→hwcloud）；
-            # 键语义随基线 #3904/M1 对齐：hermes 落 hermes_by_path（路径快照，回退后
-            # finish 仍对同一本账），aishell-dsh 落水位键 aishell_dsh_records。
-            mode = self._usage_mode()
-            if mode == "hermes_cumulative":
-                self._baseline = {"hermes_by_path": self._hermes_snapshot()}
-            elif mode == "hwcloud_offset":
-                self._baseline = {"hwcloud": self._hwcloud_offset()}
-            elif mode == "opencode_watermark":
-                self._baseline = {"opencode": self._opencode_watermark()}
-            elif mode == "aishell_dsh_watermark":
-                # 二期解析轨（arch 基线已落地）：M1（QA #1230）——resume 复用同一
-                # session_id 时全量解析会重复计入历史轮次，start 记水位（会话
-                # 文件已存在的记录条数），finish 只解析水位之后部分（对齐 hwcloud
-                # 按字节偏移的先例）。新会话文件不存在时水位为 0。
-                self._baseline = {"aishell_dsh_records": _aishell_records_so_far(self.cwd, self.session_id)}
+            # [B5] 账本分派模式来自 descriptor（alias 归一：aishell→hwcloud）。
+            # 三阶段（基线/抽取/导出）查 _MODE_STRATEGIES 分派，mode 行为单点注册。
+            st = self._strategy()
+            if st:
+                self._baseline = getattr(self, st["baseline"])()
             # event_stream: 每轮增量由 feed 喂入,无需基线。
             # none: 无 token 账本——不落基线、不误入 hwcloud/aishell 别名分支。
         except Exception as e:
             log.warning(f"usage_collect: baseline failed engine={self.engine}: {e}")
             self._baseline = {}
 
+    # ---- 各 mode 基线（水位/快照；start 查表调用）----
+
+    def _baseline_hermes(self) -> dict:
+        # 键语义随基线 #3904/M1 对齐：hermes 落路径快照，回退后 finish 仍对同一本账
+        return {"hermes_by_path": self._hermes_snapshot()}
+
+    def _baseline_hwcloud(self) -> dict:
+        return {"hwcloud": self._hwcloud_offset()}
+
+    def _baseline_opencode(self) -> dict:
+        return {"opencode": self._opencode_watermark()}
+
+    def _baseline_aishell_dsh(self) -> dict:
+        return {"aishell_dsh_records": _aishell_records_so_far(self.cwd, self.session_id)}
+
+    def _baseline_dsh(self) -> dict:
+        # dsh 会话账本轨：与 aishell 同源同格式、根在 ~/.dsh/sessions——
+        # 水位机制与 aishell 轨一致（resume 同 sid 时只取水位之后部分）。
+        return {"dsh_records": _aishell_records_so_far(self.cwd, self.session_id,
+                                                      self._dsh_sessions_root())}
+
+    def _baseline_atomcode(self) -> dict:
+        # resume 可能换新会话文件（新 sid）也可能续写旧文件——水位按文件记，
+        # finish 逐文件截断新增部分。
+        return {"atomcode_by_file": self._atomcode_usage_watermark()}
+
     def feed(self, evt_type: str, data: Any) -> Optional[Dict[str, Any]]:
-        """流式引擎(codex / atomcode / hermes ACP)在事件循环里喂事件。
-
-        两种入口（issue #727 起统一入 `_fed`）：
-        - codex：`step_finish` 事件携带 `usage` 拆分 dict；
-        - atomcode / hermes：独立 `("usage", {...})` 事件——每轮用量直报，
-          与 hermes 的 PromptResponse 直报同口径。
-
-        **语义隔离**（issue #4461）：只有含 token 字段的 dict 才记账。aishell 的
-        `usage_update` 是 `{used,size}` 上下文占用（事件是 "context usage ..."
-        字符串），不是计费 token —— 非 dict 一律丢弃，不产生台账行。
-
-        Returns: 本次入账的记录（含单调 `turn`），未入账时 None（供调用方即时上报）。
-        """
         if evt_type == "usage":
             if not isinstance(data, dict):
                 return None
@@ -421,7 +578,6 @@ class UsageCollector:
         return rec
 
     def _fed_records(self) -> List[Dict[str, Any]]:
-        """直报记录副本（按 turn 去重，同一 turn 最后一次为准；全 0 记录不入账）。"""
         by_turn: Dict[Any, Dict[str, Any]] = {}
         for rec in self._fed:
             if not _has_usage(rec):
@@ -440,18 +596,17 @@ class UsageCollector:
         return out
 
     def _prefer_fed(self, ledger_recs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """直报优先（#727）/ 账本兜底（#4461）。
-
-        同一笔开销两条观察路径（PromptResponse 直报 / 引擎账本）只能取一条，
-        有直报就用直报，否则用账本 —— 混用会双计。
-        """
         fed = self._fed_records()
         if fed:
             return self._tier_mark(fed, "fed")
         return self._tier_mark(ledger_recs, "ledger")
 
     def _prefer_ledger(self, ledger_recs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """账本优先 / 直报兜底（PR !2367 E2E 裁定 2026-11-27，仅 hermes_cumulative 用）。
+        """账本优先 / 直报兜底（PR !2367 E2E 裁定 2026-11-27）。
+
+        适用的分派模式（随基线轨扩展）：本机 hermes_cumulative、云沙箱导出
+        账本形态（aishell/dsh 会话账本）、atomcode 会话账本（直报不含模型名，
+        账本有 request_header 连接出的模型——账本口径信息更全）。
 
         反转 _prefer_fed 的取数方向。理由：
         - 本机 state.db 同机可达，de facto 一直是账本口径（直报链路自 hermes v0.19
@@ -466,83 +621,130 @@ class UsageCollector:
         return self._tier_mark(self._fed_records(), "fed")
 
     def finish(self, session_id: str = "") -> List[Dict[str, Any]]:
-        """任务结束后调用:返回本次任务的用量记录列表(可能为空)。
-
-        session_id:引擎在本次运行中实际使用的会话号(opencode 新会话只有跑完才知道,
-        由调用方从 done 事件取 oc_session_id 传入),覆盖构造时的值。
-
-        取值口径（issue #4461）：
-        1. 事件流直报（`_fed`）优先 —— #727 口径，直报与账本是同一笔开销的两路观察；
-        2. 账本可读（本机 / 或云沙箱已 `accept_exported()` 导出）时用账本；
-        3. 账本读不到（云沙箱未导出/文件缺失）且无直报 → 返回空，绝不假装 0 记账。
-        """
         if session_id:
             self.session_id = session_id
         try:
             mode = self._usage_mode()
             if mode == "event_stream":
                 return self._fed_records()
-            if mode == "opencode_watermark":
-                return self._prefer_fed(self._opencode_usage())
-            if mode == "hermes_cumulative":
-                # PR !2367 E2E 裁定：账本优先、直报兜底（_prefer_ledger），三级取数
-                # ①state.db diff → ②snake 直报 → ③camel 直报（别名经 _TOKEN_FIELDS 补齐）
-                return self._prefer_ledger(self._hermes_usage())
-            if mode == "hwcloud_offset":
-                return self._prefer_fed(self._hwcloud_usage())
-            if mode == "aishell_dsh_watermark":
-                # 二期解析轨：session.v4.jsonl.zstd 解析（zstd 三级依赖 + fail-open）。
-                # 云沙箱：账本已导出到本机镜像 → 直接按镜像文件解析；resume 场景按
-                # start() 水位截取增量（M1）
-                recs = parse_aishell_session_usage(
-                    self.cwd, self.session_id,
-                    session_file=self._exported.get(self.EXPORT_AISHELL_SESSION, ""))
-                _skip = int((self._baseline or {}).get("aishell_dsh_records") or 0)
-                if _skip > 0:
-                    recs = recs[_skip:]
-                return self._prefer_fed(recs)
-            # none: 无账本——不误入 hwcloud/aishell 别名分支（防归因混账）。
-            return []
+            st = self._strategy()
+            if not st:
+                # none: 无账本——不误入 hwcloud/aishell 别名分支（防归因混账）。
+                return []
+            return getattr(self, st["extract"])()
         except Exception as e:
             log.warning(f"usage_collect: finish failed engine={self.engine}: {e}")
             return self._fed_records()
         finally:
             self._cleanup()
 
-    # -------------------------------------------------- 云沙箱账本导出
+    # ---- 各 mode 抽取（finish 查表调用）----
+
+    def _extract_opencode(self) -> List[Dict[str, Any]]:
+        return self._prefer_fed(self._opencode_usage())
+
+    def _extract_hermes(self) -> List[Dict[str, Any]]:
+        # PR !2367 E2E 裁定：账本优先、直报兜底（_prefer_ledger），三级取数
+        # ①state.db diff → ②snake 直报 → ③camel 直报（别名经 _TOKEN_FIELDS 补齐）
+        return self._prefer_ledger(self._hermes_usage())
+
+    def _extract_hwcloud(self) -> List[Dict[str, Any]]:
+        return self._prefer_fed(self._hwcloud_usage())
+
+    def _extract_aishell_dsh(self) -> List[Dict[str, Any]]:
+        # 二期解析轨：session.v4.jsonl.zstd 解析（zstd 三级依赖 + fail-open）。
+        # 云沙箱：账本已导出到本机镜像 → 直接按镜像文件解析；resume 场景按
+        # start() 水位截取增量（M1）。账本优先（与 dsh_session 同口径）：
+        # 模型名只在账本（assistant/message.data.message.source.model），
+        # 直报只有 token——取直报会重新引入缺模型名口径。
+        recs = parse_aishell_session_usage(
+            self.cwd, self.session_id,
+            session_file=self._exported.get(self.EXPORT_AISHELL_SESSION, ""))
+        _skip = int((self._baseline or {}).get("aishell_dsh_records") or 0)
+        if _skip > 0:
+            recs = recs[_skip:]
+        return self._prefer_ledger(recs)
+
+    def _extract_dsh(self) -> List[Dict[str, Any]]:
+        # dsh 账本优先（事件流只有 usage 不带模型名，模型名在账本
+        # assistant/message.data.message.source.model）——直报作兜底
+        # （账本不落的老版本 CLI 走原 event_stream 语义）。水位截取与
+        # aishell 轨一致。
+        recs = parse_aishell_session_usage(
+            self.cwd, self.session_id, sessions_root=self._dsh_sessions_root(),
+            session_file=self._exported.get(self.EXPORT_DSH_SESSION, ""))
+        _skip = int((self._baseline or {}).get("dsh_records") or 0)
+        if _skip > 0:
+            recs = recs[_skip:]
+        return self._prefer_ledger(recs)
+
+    def _extract_atomcode(self) -> List[Dict[str, Any]]:
+        # 账本优先、直报兜底——账本有 request_header 连接出的模型名，直报只有
+        # token；老版本 CLI 不落会话文件时账本为空，退回直报（原 event_stream
+        # 行为）。
+        recs = parse_atomcode_session_usage(self.cwd, sessions_root=self._atomcode_sessions_root())
+        _base_raw = (self._baseline or {}).get("atomcode_by_file")
+        if _base_raw is None and "atomcode_by_file" in (self._baseline or {}):
+            # start() 基线解析失败（已 log.warning）：不截断会把历史会话
+            # 用量全部当新增（重复计费），放弃账本改走直报兜底
+            log.warning("usage_collect: atomcode baseline unknown, skip ledger "
+                        f"engine={self.engine}")
+            return self._prefer_ledger([])
+        base = _base_raw or {}
+        if base:
+            seen: Dict[str, int] = {}
+            kept: List[Dict[str, Any]] = []
+            for r in recs:
+                f = str(r.get("_session_file") or "")
+                seen[f] = seen.get(f, 0) + 1
+                if seen[f] > int(base.get(f) or 0):
+                    kept.append(r)
+            recs = kept
+        for r in recs:
+            r.pop("_session_file", None)
+        return self._prefer_ledger(recs)
+
 
     def ledger_export_specs(self) -> List[Dict[str, str]]:
-        """需要杀箱前导出的账本清单（issue #4461）。
-
-        账本型引擎（aishell-dsh / hwcloud 日志）在云沙箱里只存在于沙箱文件系统，
-        `_sandbox.kill()` 之后不可达 —— 调用方先用 `read_file_bytes` 取回字节，
-        再 `accept_exported()` 落到本机镜像，`finish()` 才会解析到真实用量。
-        ACP 直报引擎（hermes）由 PromptResponse 事件直报覆盖，不导出 state.db
-        （多文件 WAL 形态导出易残缺）；opencode 的库生产实测 750MB+，逐任务整库
-        导出不可接受 —— 该引擎云路径的用量缺口（无事件、无导出）单列 follow-up，
-        不静默记 0。
-        """
         specs: List[Dict[str, str]] = []
         try:
-            mode = self._usage_mode()
-            if mode == "hwcloud_offset":
-                specs.append({
-                    "mode": mode,
-                    "remote_path": self._hwcloud_log_remote(),
-                    "local_name": self.EXPORT_HWCLOUD_LOG,
-                })
-            elif mode == "aishell_dsh_watermark" and self.session_id:
-                specs.append({
-                    "mode": mode,
-                    "remote_path": _aishell_session_path(self.cwd, self.session_id, self._home()),
-                    "local_name": self.EXPORT_AISHELL_SESSION,
-                })
-        except Exception as e:      # 采集不拖垮任务主链路
+            st = self._strategy()
+            export = st.get("export")
+            if export:
+                specs.extend(getattr(self, export)())
+        except Exception as e:
             log.warning(f"usage_collect: ledger export specs failed engine={self.engine}: {e}")
         return specs
 
+    # ---- 各 mode 云沙箱导出（杀箱前账本清单；ledger_export_specs 查表调用）----
+
+    def _export_specs_hwcloud(self) -> List[Dict[str, str]]:
+        return [{
+            "mode": self._usage_mode(),
+            "remote_path": self._hwcloud_log_remote(),
+            "local_name": self.EXPORT_HWCLOUD_LOG,
+        }]
+
+    def _export_specs_aishell_session(self) -> List[Dict[str, str]]:
+        if not self.session_id:
+            return []
+        return [{
+            "mode": self._usage_mode(),
+            "remote_path": _aishell_session_path(self.cwd, self.session_id, home=self._home()),
+            "local_name": self.EXPORT_AISHELL_SESSION,
+        }]
+
+    def _export_specs_dsh_session(self) -> List[Dict[str, str]]:
+        if not self.session_id:
+            return []
+        return [{
+            "mode": self._usage_mode(),
+            "remote_path": _aishell_session_path(self.cwd, self.session_id,
+                                                 sessions_root=self._dsh_sessions_root()),
+            "local_name": self.EXPORT_DSH_SESSION,
+        }]
+
     def accept_exported(self, local_name: str, blob: bytes) -> bool:
-        """接收沙箱账本字节 → 写本机镜像（供 `finish()` 解析）。失败返回 False。"""
         if not local_name or not blob:
             return False
         try:
@@ -557,62 +759,125 @@ class UsageCollector:
             return False
 
     def _cleanup(self) -> None:
-        """销毁临时目录并复位指针（issue #4151）。
-
-        finish() 的 finally 会调用本方法。`_report_llm_usage` 在首次采集为空时会等 1.5s
-        再 finish() 一次兜 hermes 账本异步落盘竞态——只 rmtree 不复位的话，二次
-        `_workdir()` 会把已删除路径交回去，`shutil.copy2` 抛 ENOENT，采集恒空
-        （obs_llm_usage 少计 + 每次重试一条 "copy/open sqlite failed" 告警）。
-        销毁与复位同点：任何调用方都不会漏复位。
-        """
         if self._tmpdir and os.path.isdir(self._tmpdir):
             shutil.rmtree(self._tmpdir, ignore_errors=True)
         self._tmpdir = None
 
     def _workdir(self) -> str:
-        """取临时目录；指针为空或目录已被外部删除时重建（issue #4151）。
-
-        复位修主因，这里的 `isdir` 校验兜目录被外部清理 / 旧实例残留指针。
-        """
         if not self._tmpdir or not os.path.isdir(self._tmpdir):
             self._tmpdir = tempfile.mkdtemp(prefix="grape-usage-")
         return self._tmpdir
 
-    # -------------------------------------------------- opencode
+
+    @staticmethod
+    def _opencode_message_tables(conn: sqlite3.Connection) -> List[str]:
+        """opencode 实际存在的消息账本表。
+
+        opencode 2.x 的 V1Migration 把新消息写入 `session_message`，旧库/升级中的
+        库仍可能有数据只在 `message` —— 两张表都读，缺表时自动跳过。
+        """
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+            " AND name IN ('session_message', 'message')").fetchall()
+        present = {r[0] for r in rows}
+        return [t for t in ("session_message", "message") if t in present]
+
+    def _dsh_sessions_root(self) -> str:
+        """dsh 会话账本根（`~/.dsh/sessions`；沙箱上下文用沙箱内 home）。"""
+        return os.path.join(self._home(), ".dsh", "sessions")
+
+    def _atomcode_sessions_root(self) -> str:
+        """atomcode 会话账本根（`~/.atomcode/sessions`；沙箱上下文用沙箱内 home）。"""
+        return os.path.join(self._home(), ".atomcode", "sessions")
+
+    def _atomcode_usage_watermark(self) -> Optional[Dict[str, int]]:
+        """基线 = 每个被认领会话文件当前已存在的 usage 记录条数（新文件=0）。
+
+        解析失败返回 None（区别于「确实没有历史记录」的空 dict）——调用方
+        未知基线时必须放弃账本截断，否则会把该 cwd 下全部历史会话用量当
+        本次新增上报（resume/重试场景重复计费）。
+        """
+        try:
+            recs = parse_atomcode_session_usage(self.cwd, sessions_root=self._atomcode_sessions_root())
+        except Exception as e:
+            log.warning(f"usage_collect: atomcode watermark baseline failed engine={self.engine}: {e}")
+            return None
+        out: Dict[str, int] = {}
+        for r in recs:
+            f = str(r.get("_session_file") or "")
+            out[f] = out.get(f, 0) + 1
+        return out
 
     def _opencode_watermark(self) -> int:
         """基线 = 全库当前最大 time_created(毫秒)。
 
         不按 session 取:新会话的 session_id 要跑完才知道,start() 时拿不到。
         用全库水位即可精确圈出"本任务新写入的消息"(opencode 的 time_created 单调递增)。
+        Returns:
+            最大时间戳；0 表示账本无数据（尚未跑过）；-1 表示查询/结构错误，
+            基线不可知——采集必须放弃，否则 0 会被当成"全库都是新消息"。
         """
         conn = _open_sqlite_readonly(self.opencode_db, self._workdir())
         if conn is None:
             return 0
         try:
-            row = conn.execute("SELECT MAX(time_created) FROM message").fetchone()
-            return int(row[0] or 0) if row else 0
+            watermark = 0
+            for table in self._opencode_message_tables(conn):
+                row = conn.execute(f"SELECT MAX(time_created) FROM {table}").fetchone()
+                watermark = max(watermark, int(row[0] or 0) if row else 0)
+            return watermark
         except Exception as e:
-            log.warning(f"usage_collect: opencode watermark failed: {e}")
-            return 0
+            # 表不存在已在 _opencode_message_tables 排除；走到这里是 schema/锁差异，
+            # 归零会把迁移来的历史消息全算成本次用量（过量计数），改为声明基线不可知。
+            log.error(f"usage_collect: opencode watermark unavailable: {e}")
+            return -1
         finally:
             conn.close()
 
     def _opencode_usage(self) -> List[Dict[str, Any]]:
-        """按 session 聚合 assistant 消息的 tokens(只取基线之后的新消息)。"""
+        """按 session 聚合 assistant / compaction 消息的 tokens(只取基线之后的新消息)。"""
         if not self.session_id:
             return []
         watermark = int((self._baseline or {}).get("opencode") or 0)
+        if watermark < 0:
+            log.warning("usage_collect: opencode watermark unknown at start; skipping usage"
+                        " instead of counting the whole ledger")
+            return []
         conn = _open_sqlite_readonly(self.opencode_db, self._workdir())
         if conn is None:
             return []
         try:
-            cur = conn.execute(
-                "SELECT data, time_created FROM message"
-                " WHERE session_id=? AND time_created > ? ORDER BY time_created",
-                (self.session_id, watermark))
+            rows: List[tuple] = []
+            # 逐表隔离：某张表 schema 缺列时只丢该表，另一张表的消息仍计入。
+            for table in self._opencode_message_tables(conn):
+                try:
+                    if table == "session_message":
+                        cur = conn.execute(
+                            "SELECT id, data, time_created FROM session_message"
+                            " WHERE session_id=? AND type IN ('assistant','compaction')"
+                            " AND time_created > ?",
+                            (self.session_id, watermark))
+                    else:
+                        cur = conn.execute(
+                            "SELECT id, data, time_created FROM message"
+                            " WHERE session_id=? AND time_created > ?",
+                            (self.session_id, watermark))
+                    rows.extend(cur.fetchall())
+                except Exception as e:
+                    log.warning(f"usage_collect: opencode read {table} failed: {e}")
+            # V1Migration 可能把同一消息复制进两张表，按 id 去重后再按写入时间排序。
+            seen = set()
+            deduped = []
+            for mid, data, ts in rows:
+                if mid is not None:
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                deduped.append((ts, data))
+            deduped.sort(key=lambda r: r[0])
+
             agg: Dict[str, Dict[str, Any]] = {}
-            for data, _ts in cur.fetchall():
+            for _ts, data in deduped:
                 try:
                     obj = json.loads(data)
                 except (TypeError, ValueError):
@@ -620,10 +885,23 @@ class UsageCollector:
                 tk = obj.get("tokens") or {}
                 if not tk:
                     continue
-                model = str(obj.get("modelID") or "")
-                key = model or "unknown"
+                # 2.x 把模型信息收进 data.model.{id,providerID}；1.x 是顶层 modelID。
+                # model 缺失回落链两侧都收：dict(id/modelID) / 裸串 / 顶层 modelID，
+                # 全缺才归一哨兵（与 aishell/hwcloud 同一口径，Issue #6456）。
+                model_info = obj.get("model")
+                if isinstance(model_info, dict):
+                    model = str(model_info.get("id") or model_info.get("modelID") or "").strip()
+                    provider = str(model_info.get("providerID") or model_info.get("provider")
+                                   or obj.get("providerID") or "")
+                elif isinstance(model_info, str):
+                    model = model_info.strip()
+                    provider = str(obj.get("providerID") or "")
+                else:
+                    model = str(obj.get("modelID") or "").strip()
+                    provider = str(obj.get("providerID") or "")
+                key = model or model_unknown()
                 a = agg.setdefault(key, {
-                    "model": model, "provider": str(obj.get("providerID") or ""),
+                    "model": key, "provider": provider,
                     "input": 0, "output": 0, "reasoning": 0,
                     "cache_read": 0, "cache_write": 0, "turn": 0,
                 })
@@ -642,15 +920,11 @@ class UsageCollector:
         finally:
             conn.close()
 
-    # -------------------------------------------------- hermes
 
     def _hermes_db_path(self) -> str:
-        """本次采集实际要读的账本路径（overlay 优先，回退命中才用共享）。"""
-        # Issue #3904：overlay 优先；回退共享 home 时账本在共享 HERMES_HOME/state.db
         candidates = _hermes_state_db_paths(self.cwd, home=self._ledger_home_kw())
         db_path = next((p for p in candidates if os.path.exists(p)), "")
         if not db_path:
-            # 两个位置都没有账本：任务未跑模型步或账本已随 overlay 清理 —— DEBUG 即可
             log.debug(f"usage_collect: hermes state.db not found (tried {candidates})")
         elif db_path != candidates[0]:
             log.info(f"usage_collect: hermes ledger from shared home {db_path} "
@@ -658,7 +932,6 @@ class UsageCollector:
         return db_path
 
     def _hermes_rows_at(self, db_path: str) -> Dict[str, Dict[str, int]]:
-        """读指定账本：{key: 计数} —— key = f"{session_id}|{model}|{task}"。"""
         if not db_path:
             return {}
         conn = _open_sqlite_readonly(db_path, self._workdir())
@@ -687,13 +960,6 @@ class UsageCollector:
         return self._hermes_rows_at(self._hermes_db_path())
 
     def _hermes_snapshot(self) -> Dict[str, Dict[str, Dict[str, int]]]:
-        """基线：按账本路径分别快照（overlay + 共享候选都可能被 finish 选中）。
-
-        Issue #3904 Required：start() 时回退标记尚未写入，不能只快照 overlay ——
-        否则「先 start 基线、后回退」的时序下 finish 读共享全量、基线为空，会把
-        共享库里其他任务的历史累计计入本次。按路径分账，finish 用实际读取路径
-        对应的那份基线算差值。
-        """
         snapshot: Dict[str, Dict[str, Dict[str, int]]] = {}
         for path in _hermes_state_db_paths(self.cwd, include_shared=True, home=self._ledger_home_kw()):
             if os.path.exists(path):
@@ -701,9 +967,7 @@ class UsageCollector:
         return snapshot
 
     def _hermes_usage(self) -> List[Dict[str, Any]]:
-        """累计值 → 取差值(本任务新增部分)。续接会话时这是唯一正确做法。"""
         db_path = self._hermes_db_path()
-        # 新格式按路径分账；兼容手工注入的旧格式 {"hermes": {rowkey: {...}}}。
         by_path = (self._baseline or {}).get("hermes_by_path")
         if isinstance(by_path, dict):
             before: Dict[str, Dict[str, int]] = by_path.get(db_path) or {}
@@ -729,37 +993,62 @@ class UsageCollector:
             })
         return recs
 
-    # -------------------------------------------------- hwcloud / aishell
 
     def _hwcloud_log_remote(self) -> str:
-        """账本导出用的远端日志路径（按沙箱 home 推导，与解析侧同一隔离算法）。"""
         return os.path.join(_fmt_home(_hwcloud_iso_home, self.cwd, self._ledger_home_kw()),
                             "logs", "hwcloud.log")
 
-    def _hwcloud_log(self) -> str:
-        """解析用的日志路径：已导出镜像优先（云沙箱），否则本机隔离目录。"""
+    def _hwcloud_log_candidates(self) -> list:
+        """日志候选路径（按优先级）：导出镜像 → 隔离 home → 默认配置链。
+
+        hwcloud CLI 只有在拿到 `OPENAGENT_CLI_CONFIG`（有 provider 配置才会重定位）时
+        才写 `<iso>/logs/hwcloud.log`；没有 provider 配置时走自己的默认链写
+        `~/.hwcloud/logs/hwcloud.log`。只认隔离目录会把后一种情况整条漏掉。
+        """
+        cands = []
         exported = self._exported.get(self.EXPORT_HWCLOUD_LOG)
         if exported:
-            return exported
-        return self._hwcloud_log_remote()
+            cands.append(("exported", exported))
+        cands.append(("iso", self._hwcloud_log_remote()))
+        cands.append(("host", os.path.join(_home_dir(self._home()),
+                                          ".hwcloud", "logs", "hwcloud.log")))
+        seen, out = set(), []
+        for name, path in cands:
+            if path and path not in seen:
+                seen.add(path)
+                out.append((name, path))
+        return out
 
-    def _hwcloud_offset(self) -> int:
-        """基线 = 日志当前字节数(日志是 append-only,只看本次新增)。"""
-        try:
-            return os.path.getsize(self._hwcloud_log())
-        except OSError:
-            return 0
+    def _hwcloud_offset(self) -> dict:
+        """基线 = 每条候选路径的当前字节数（append-only，只看本次新增）。"""
+        out = {}
+        for name, path in self._hwcloud_log_candidates():
+            try:
+                out[name] = os.path.getsize(path)
+            except OSError:
+                out[name] = 0
+        return out
 
     def _hwcloud_usage(self) -> List[Dict[str, Any]]:
-        path = self._hwcloud_log()
-        offset = int((self._baseline or {}).get("hwcloud") or 0)
-        if not os.path.exists(path):
-            return []
-        # 日志被轮转/重建(当前长度 < 基线)→ 退化为整文件解析,避免漏采
-        if os.path.getsize(path) < offset:
-            offset = 0
+        raw = (self._baseline or {}).get("hwcloud")
+        if isinstance(raw, dict):
+            base = raw
+        elif raw is None:
+            base = {}
+        else:
+            # 旧基线是单个 int（只覆盖隔离目录）→ 归一到 iso 键
+            base = {"iso": int(raw or 0)}
         agg: Dict[str, Dict[str, Any]] = {}
-        try:
+
+        def _take(path: str, offset: int, shared: bool) -> None:
+            if not path or not os.path.exists(path):
+                return
+            # 日志被轮转/重建(当前长度 < 基线)→ 隔离日志退化为整文件解析,避免漏采；
+            # 共享日志整文件回读会把别的运行的历史行计入本次任务,基线失效宁可不读。
+            if os.path.getsize(path) < offset:
+                if shared:
+                    return
+                offset = 0
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 f.seek(offset)
                 for line in f:
@@ -772,26 +1061,65 @@ class UsageCollector:
                         continue
                     if o.get("msg") != "agent end":
                         continue
+                    _lc = str(o.get("cwd") or "")
+                    if shared:
+                        # 共享日志混入别的任务：行必须带 cwd 且与本任务一致才能归属；
+                        # 老版本行没有该键，无法归属——宁可漏计也不冒充本次用量。
+                        if not _lc or not self.cwd or _lc != self.cwd:
+                            continue
+                    elif _lc and self.cwd and _lc != self.cwd:
+                        continue
+                    _ls = str(o.get("session_id") or o.get("session") or "")
+                    if _ls and self.session_id and _ls != self.session_id:
+                        continue
                     model = str(o.get("model") or "")
-                    key = model or "unknown"
-                    a = agg.setdefault(key, {"model": model, "provider": "",
-                                             "input": 0, "output": 0, "turn": 0})
+                    # 缺模型的行归一哨兵（Issue #6456），与 aishell/opencode 同一口径。
+                    key = model or model_unknown()
+                    a = agg.setdefault(key, {"model": key, "provider": "",
+                                               "input": 0, "output": 0, "turn": 0})
                     a["input"] += int(o.get("prompt_tokens") or 0)
                     a["output"] += int(o.get("completion_tokens") or 0)
                     a["turn"] += 1
+
+        try:
+            for name, path in self._hwcloud_log_candidates():
+                shared = name == "host"
+                off = base.get(name)
+                if off is None:
+                    if shared:
+                        # host 候选是所有任务共享的主机日志：没有 start() 记下的基线
+                        # 就没有可信起点，整文件回读会把历史行计入本次任务——不读。
+                        continue
+                    off = 0
+                _take(path, int(off), shared)
         except Exception as e:
             log.warning(f"usage_collect: hwcloud log read failed: {e}")
             return []
         return [v for v in agg.values() if v.get("input") or v.get("output")]
 
 
+# ---- 账本模式策略表：每 mode 的基线/抽取/导出单点注册 ----
+# start()/finish()/ledger_export_specs() 查表分派（getattr 到方法名），
+# 不再逐 mode 展开 if/elif——新增 mode 只在本表登记一行，漏登记由
+# test_usage_dispatch 的键集对账锁住（表键 ∪ {none, event_stream} 必须等于
+# descriptor._USAGE_MODES）。event_stream 每轮增量由 feed 直报、none 无
+# token 账本，均不占表位。atomcode_session 无云导出（会话文件在杀箱前由
+# worker 直读，无需镜像）。
+_MODE_STRATEGIES: Dict[str, Dict[str, str]] = {
+    "hermes_cumulative": {"baseline": "_baseline_hermes", "extract": "_extract_hermes"},
+    "hwcloud_offset": {"baseline": "_baseline_hwcloud", "extract": "_extract_hwcloud",
+                       "export": "_export_specs_hwcloud"},
+    "opencode_watermark": {"baseline": "_baseline_opencode", "extract": "_extract_opencode"},
+    "aishell_dsh_watermark": {"baseline": "_baseline_aishell_dsh", "extract": "_extract_aishell_dsh",
+                              "export": "_export_specs_aishell_session"},
+    "dsh_session": {"baseline": "_baseline_dsh", "extract": "_extract_dsh",
+                    "export": "_export_specs_dsh_session"},
+    "atomcode_session": {"baseline": "_baseline_atomcode", "extract": "_extract_atomcode"},
+}
+
+
 def collect_usage(engine: str, cwd: str = "", session_id: str = "",
                   opencode_db: str = "") -> List[Dict[str, Any]]:
-    """一次性采集(无法记基线时的兜底:仅适用于独立会话的引擎)。
-
-    优先用 UsageCollector 的 start/finish 两段式——累计型账本(hermes/hwcloud 日志)
-    没有基线会重复计入历史。本函数只做静态读取,不做差值。
-    """
     uc = UsageCollector(engine, cwd=cwd, session_id=session_id, opencode_db=opencode_db)
     uc._started = True
     return uc.finish()

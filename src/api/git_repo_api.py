@@ -25,8 +25,9 @@ from src.api.deps import get_current_user_or_api_key
 from src.api.auth_caps import (ISSUE_CLOSE, ISSUE_COMMENT, ISSUE_WRITE, PR_COMMENT, PR_CREATE,
                                 PR_UPDATE,
                                 REPO_MERGE, REPO_READ, auth_type_of,
-                                SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability,
-                                has_scope, is_worker_session)
+                                SESSION_TOKEN, SESSION_TOKEN_SCOPE_DENIED, TAKEOVER,
+                                USER_SCOPE, has_capability,
+                                has_scope)
 from src.api.session_repo_scope import (
     CAP_ARTIFACTS_CLEAN,
     CAP_ISSUES_COMMENT,
@@ -37,11 +38,18 @@ from src.api.session_repo_scope import (
     CAP_MILESTONES_WRITE,
     CAP_PULLS_COMMENT,
     CAP_PULLS_UNLINK,
+    CAP_PULLS_UPDATE,
     CAP_PULLS_WRITE,
+    CAP_READ,
     check_session_capability,
     check_session_repo_scope,
 )
 from src.kernel.auth_sdk.auth_token import is_takeover_session
+from src.kernel.credential_errors import (
+    CredentialFailureLayer,
+    attribute_message,
+    auth_failure_fields,
+)
 from src.kernel.config import log
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
 from src.domains.insight.observability.logs import redact as _redact_credentials
@@ -62,7 +70,7 @@ _TAKEOVER_ALLOWED_MUTATIONS = (
     # 干活动作：建 PR / 评论。动作级 scope 决定 agent 是否有这一步。
     ("POST", re.compile(r"/pulls$"), PR_CREATE),
     # Issue #6025：PR 元数据受限更新。动作级 scope 只登记「该端点可写」，端点内
-    # 再按字段白名单（body/title/labels）收口，含 state 等敏感字段仍 403 结构化拒绝。
+    # 再按字段白名单（body/title）收口，含 state 等敏感字段仍 403 结构化拒绝。
     ("PATCH", re.compile(r"/pulls/[^/]+$"), PR_UPDATE),
     ("POST", re.compile(r"/pulls/[^/]+/comments$"), PR_COMMENT),
     ("PATCH", re.compile(r"/pulls/[^/]+/comments/[^/]+$"), PR_COMMENT),
@@ -96,6 +104,26 @@ def _takeover_mutation_allowed(method: str, path: str, user: dict | None = None)
     return False
 
 
+# Issue #6424：会话 token（tk_/tko_）的标签/里程碑写不在放行表内，会在治理门这里被拒。
+# 该拒绝必须可操作——补齐缺失权限与用户级凭据升级方式，调用方无需再从裸 403 里猜。
+_WRITE_PERMISSION_BY_PATH = (
+    ("POST", re.compile(r"/labels$"), CAP_LABELS_WRITE),
+    ("POST", re.compile(r"/milestones$"), CAP_MILESTONES_WRITE),
+    ("PATCH", re.compile(r"/milestones/[^/]+$"), CAP_MILESTONES_WRITE),
+    ("PUT", re.compile(r"/milestones/[^/]+$"), CAP_MILESTONES_WRITE),
+)
+
+
+def _denied_write_permission(method: str, path: str) -> str:
+    """治理门拒绝时该写动作对应的缺失权限（空串 = 非标签/里程碑写）。"""
+    _m = str(method or "").upper()
+    _p = str(path or "")
+    for _method, _pat, _cap in _WRITE_PERMISSION_BY_PATH:
+        if _m == _method and _pat.search(_p):
+            return _cap
+    return ""
+
+
 def _audit_takeover_write(request: Request, user: dict, result: str) -> None:
     """P0-2 审计：tko_ 的每个 mutating 尝试（放行/拒绝）都留痕，不含 token。"""
     try:
@@ -123,7 +151,7 @@ def _deny_takeover_mutations(request: Request,
     架构评审：权限规则挂在能力位，不按 token 类型散判。
     - USER_SCOPE（人）：放行，由各端点自己做用户级凭据校验；
     - tk_ / tko_ / 未知类型：只允许建 PR + 评论 + 建 Issue + 关单 + 改本任务 Issue 元数据，
-      merge/patch state/delete/clean 一律拒绝；tk_ 额外可改 PR 元数据（body/title/labels），
+      merge/patch state/delete/clean 一律拒绝；tk_ 额外可改 PR 元数据（body/title），
       state 仍由端点内字段白名单拒绝（Issue #6025）；
     - 未知类型因没有 USER_SCOPE 自动 fail-closed，不需要新增 if。
     """
@@ -134,9 +162,13 @@ def _deny_takeover_mutations(request: Request,
     if str(request.method or "").upper() in ("GET", "HEAD", "OPTIONS"):
         if not has_scope(user, REPO_READ):
             _audit_takeover_write(request, user, "denied_read")
-            raise HTTPException(status_code=403, detail={
+            _scope_msg = "会话 token 缺少 repo:read 动作 scope"
+            _detail = {
                 "code": 403, "error_code": "repo_scope_denied",
-                "message": "会话 token 缺少 repo:read 动作 scope"})
+                "message": _scope_msg}
+            _detail.update(auth_failure_fields(
+                403, _scope_msg, layer=CredentialFailureLayer.REPO_SCOPE.value))
+            raise HTTPException(status_code=403, detail=_detail)
         return
     if _takeover_mutation_allowed(request.method, request.url.path, user):
         # S-4：finish 申请后进入等待用户确认，接管 token 只能读；不得再建 PR/评论。
@@ -159,17 +191,32 @@ def _deny_takeover_mutations(request: Request,
     log.warning(
         "agent_governance_denied method=%s path=%s session_key=%s",
         request.method, request.url.path, user.get("session_key") or "")
-    raise HTTPException(status_code=403, detail={
+    _deny_msg = ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务 Issue 元数据、"
+                 "改本任务 PR 的 title/body；"
+                 "merge、patch state、删评论、清 artifacts、建仓库标签需用户级凭据")
+    _deny_detail = {
         "code": 403,
         "error_code": "takeover_governance_denied",
         # Issue #6025：403 不只给裸报错，带「所需凭据级别 + 可执行下一步」，便于 agent 收敛。
-        "reason": "session_token_scope_limited",
+        "reason": SESSION_TOKEN_SCOPE_DENIED,
         "required_credential": "user_level",
-        "next_step": ("改 PR body/title/labels 请用 `grape git-repo pulls update`（会话 token 已支持）；"
-                      "关闭/重开 PR、合入、删评论、清 artifacts、建仓库标签改由维护者用用户级凭据执行。"),
-        "message": ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务/PR 元数据（不含 state）；"
-                    "merge、patch state、删评论、清 artifacts、建仓库标签需用户级凭据"),
-    })
+        "next_step": ("改 PR body/title 请用 `grape git-repo pulls update`（会话 token 已支持，"
+                      "限本任务 PR）；关闭/重开 PR、合入、删评论、清 artifacts、建仓库标签"
+                      "改由维护者用用户级凭据执行。"),
+        "message": _deny_msg,
+    }
+    # Issue #6424：标签/里程碑写额外给出缺失权限位与升级路径，供调用方编程判别并换凭据。
+    _denied_cap = _denied_write_permission(request.method, request.url.path)
+    if _denied_cap:
+        _deny_detail.update({
+            "required_permission": _denied_cap,
+            "upgrade_path": _WRITE_UPGRADE_PATH,
+            "auth_type": auth_type_of(user),
+        })
+    # Issue #6006：治理拒绝属「作用域/能力位」层，非上游鉴权——显式声明失败层。
+    _deny_detail.update(auth_failure_fields(
+        403, _deny_msg, layer=CredentialFailureLayer.REPO_SCOPE.value))
+    raise HTTPException(status_code=403, detail=_deny_detail)
 
 
 router = APIRouter(prefix="/api/git-repo", tags=["git-repo"], route_class=IdempotentAPIRoute,
@@ -228,6 +275,21 @@ def _write_idempotency_contract() -> dict:
             },
         },
     }
+
+
+def _pulls_update_openapi_extra() -> dict:
+    """`pulls update` 契约：幂等键 + 会话 token 字段面（Issue #6383）。
+
+    字段面扩展与 description 一样取自 `_AGENT_PR_UPDATABLE_FIELDS` /
+    `_AGENT_PR_USER_ONLY_FIELDS`，与端点裁决同源——契约是 help 的事实源，
+    另写一份字面量就会重新分叉。
+    """
+    _extra = _write_idempotency_contract()
+    _extra["x-session-token-write-fields"] = sorted(_AGENT_PR_UPDATABLE_FIELDS)
+    _extra["x-session-token-user-only-fields"] = sorted(_AGENT_PR_USER_ONLY_FIELDS)
+    return _extra
+
+
 # 完整 sha（40-hex，git object id）：tree 接口直连免存在性预校验（Issue #734）
 import re as _re
 
@@ -306,6 +368,22 @@ def _strip_owner_prefix(provider: str, owner: str) -> str:
     if _prefix and _owner.startswith(_prefix):
         return _owner[len(_prefix):]
     return _owner
+
+
+def _repo_key_for(provider: str, owner: str, repo: str) -> str:
+    """由 (provider, owner, repo) 派生 repo_key；owner 的 `provider:` 前缀先剥离。
+
+    Issue #5403：``to_repo_key`` 见冒号即原样返回（``src/kernel/repo_key.py``），
+    因此带前缀的 owner 直接拼装会得到 ``gitcode:gitcode:o/r``——与会话仓/台账键
+    不等（``canonical_repo_key`` 不折叠嵌套前缀）。同源消费方：会话仓 scope/capability
+    校验、bot 凭据查询与审计键、出站台账的 PR 归属（自合闸门）。前缀输入必须与裸
+    owner 落到同一个键。
+    """
+    from src.kernel.repo_key import to_repo_key
+    _bare = _strip_owner_prefix(provider, owner)
+    if provider:
+        return to_repo_key(f"{provider}:{_bare}/{repo}")
+    return to_repo_key(f"{_bare}/{repo}")
 
 
 def _quote_owner_repo(owner: str, repo: str, provider: str) -> tuple[str, str]:
@@ -803,8 +881,101 @@ def _redact_upstream_snippet(resp, limit: int = 400) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _pull_comment_unverified_detail(resp) -> dict:
-    """create 未取得合法数字 note_id 的错误详情（判定原因 + 脱敏响应摘要）。"""
+def _comment_matches_id(comment, comment_id) -> bool:
+    """评论对象是否就是目标 id（note_id/id/comment_id 任一字段同值）。"""
+    if not isinstance(comment, dict):
+        return False
+    cid = str(comment_id or "").strip()
+    if not cid:
+        return False
+    return any(str(comment.get(k)).strip() == cid
+               for k in ("note_id", "id", "comment_id")
+               if comment.get(k) is not None)
+
+
+def _comment_readback_id(resp) -> str:
+    """create 响应里可用于回读的 id（优先数字 note_id，其次 id/comment_id）。"""
+    if not isinstance(resp, dict):
+        return ""
+    for key in ("note_id", "id", "comment_id"):
+        value = resp.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return ""
+
+
+def _readback_comment_by_id(p: str, owner: str, repo: str, number, scope: str,
+                            comment_id, token: str) -> dict | None:
+    """按 id 在**写入同通道**回读单条评论；回读不到返回 None。
+
+    Issue #6584：上游 2xx 只证明请求被接受，不证明评论已落库。单条端点不可用
+    （404/405/501）时回退同通道**列表**匹配；列表走 `_vcs_url` 的 params 参数
+    （查询串不能塞进 subpath，否则会被逐段 percent-encode 成 `comments%3Fpage%3D1`）。
+    PR 通道复用 `_fetch_pull_comments`（从尾部取最新窗口，长评论流也能取到新评论），
+    Issue 通道复用 `_fetch_all_issue_comments`。401/403 属权限问题，原样上抛。
+    """
+    cid = str(comment_id or "").strip()
+    if not cid:
+        return None
+    single_base, _ = _comment_scope_paths(p, scope, number)
+    try:
+        resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"{single_base}/{cid}", None, p), token)
+    except HTTPException as exc:
+        if getattr(exc, "status_code", None) in (401, 403):
+            raise
+        resp = None
+    if _comment_matches_id(resp, cid):
+        return resp
+    try:
+        if scope == "pulls":
+            items = _fetch_pull_comments(p, owner, repo, int(number), token)
+        else:
+            items, _ = _fetch_all_issue_comments(owner, repo, number, token, p)
+    except HTTPException as exc:
+        if getattr(exc, "status_code", None) in (401, 403):
+            raise
+        return None
+    if isinstance(items, list):
+        for item in items:
+            if _comment_matches_id(item, cid):
+                return item
+    return None
+
+
+def _comment_not_persisted_detail(target_object: str, number, comment_id,
+                                  fallback: dict | None = None,
+                                  upstream=None, http_status: int = 200) -> dict:
+    """create 回读不到评论的错误详情（目标对象/编号/回退分支/HTTP 状态显式可判别）。"""
+    detail = {
+        "code": 502,
+        "error_code": "comment_not_persisted",
+        "verified": False,
+        "target_object": target_object,
+        "number": number,
+        "comment_id": str(comment_id or ""),
+        "readback": "failed",
+        "http_status": http_status,
+        "fallback": fallback or {"used": False},
+        "reason": ("上游返回评论 id 但按 id 在写入通道回读不到该评论；"
+                   "不能视为发布成功"),
+        "message": (f"评论创建未确认落库：{target_object} #{number} 的 comment id="
+                    f"{comment_id} 回读不存在。请用评论列表核对后重发。"),
+    }
+    if upstream is not None:
+        detail["upstream_response"] = _redact_upstream_snippet(upstream)
+    return detail
+
+
+def _pull_comment_unverified_detail(resp, target_object: str = "pull_request",
+                                    number=None, http_status: int = 200) -> dict:
+    """create 未取得合法数字 note_id 的错误详情（判定原因 + 脱敏响应摘要）。
+
+    ``target_object`` 决定文案指向 PR 还是 Issue 通道——Issue 评论无 id 分支不得
+    写成「PR/pulls comments list」，否则调用方按错误对象去核对。
+    """
     if isinstance(resp, dict):
         _seen = "、".join(f"{k}={str(resp.get(k))[:60]!r}"
                          for k in ("note_id", "id") if k in resp)
@@ -813,12 +984,21 @@ def _pull_comment_unverified_detail(resp) -> dict:
     else:
         _reason = (f"上游 2xx 响应不是 JSON 对象（{type(resp).__name__}），"
                    f"无法取得 note_id")
+    _is_issue = target_object == "issue"
+    _label = "Issue" if _is_issue else "PR"
+    _list_hint = "issues comments list" if _is_issue else "pulls comments list"
     return {
         "code": 502,
+        "error_code": "comment_not_persisted",
         "verified": False,
+        "target_object": target_object,
+        "number": number,
+        "comment_id": "",
+        "readback": "not_attempted",
+        "http_status": http_status,
         "reason": _reason,
-        "message": "PR 评论创建未确认落库：需 note_id 数字，或 id 为数字/纯数字串；"
-                   "请用 pulls comments list 回读核对，确认未落库后再重发",
+        "message": (f"{_label} 评论创建未确认落库：需 note_id 数字，或 id 为数字/纯数字串；"
+                    f"请用 {_list_hint} 回读核对，确认未落库后再重发"),
         "upstream_response": _redact_upstream_snippet(resp),
     }
 
@@ -918,9 +1098,8 @@ def _repo_case_mismatch_hint() -> str:
     if not provider or not owner or not repo:
         return ""
     try:
-        from src.kernel.repo_key import (parse_repo_key, repo_keys_ci,
-                                         resolve_repo_key_ci, to_repo_key)
-        _key = to_repo_key(f"{owner}/{repo}", provider)
+        from src.kernel.repo_key import (parse_repo_key, repo_keys_ci, resolve_repo_key_ci)
+        _key = _repo_key_for(provider, owner, repo)
         resolved = resolve_repo_key_ci(_key)
         if not resolved:
             # Issue #3397：歧义（仅大小写不同的多仓）不得静默裸 404——给出可操作诊断。
@@ -962,17 +1141,24 @@ _bot_names_cache = {"ts": 0.0, "provider": "", "names": []}
 
 
 class _IdentToken(str):
-    """携带仓库身份的 token 字符串（ident 随 token 显式传递）。
+    """携带仓库身份与凭据来源的 token 字符串（ident/source 随 token 显式传递）。
 
     Issue #4087 / PR #2186 复审 Optional：此前用进程内 ``ContextVar`` 传 ident 且只
     set 不 reset——新增 async 端点/后台任务后会把 404 归因到上一个仓库、给错的 ident
     开熔断。身份本来就是 ``_repo_token`` 的解析产物，直接挂在它返回的 token 上：
     调用方（``_vcs_req(..., token, ...)``）零改动，进程内也不留任何跨请求状态。
+
+    Issue #4411：仓库归属（ident）≠ 仓库凭据。``USER_SCOPE``／接管／chat 分支返回的
+    同样是 ``_IdentToken``，但 token 来自用户本人（``mod.user_token``，即用户自己的
+    PAT/登录凭据）；只有 bot 分支（``_bot()``）才是仓库维度凭据。401 的处置文案因此
+    必须按 ``source`` 分流：bot → 去仓库设置更新凭据；user → 重新登录/绑定本人账号。
+    只靠 ident 判会把人身份 401 说成「仓库凭据失效」，排障方向跑偏。
     """
 
-    def __new__(cls, token: str, ident: str = ""):
+    def __new__(cls, token: str, ident: str = "", source: str = ""):
         _obj = super().__new__(cls, token)
         _obj.ident = ident          # 形如 "gitcode:owner/repo"；空串=无归属
+        _obj.source = source        # "bot"=仓库维度凭据 / "user"=用户本人凭据；空串=未标注
         return _obj
 
 
@@ -981,22 +1167,95 @@ def _ident_of(token) -> str:
     return str(getattr(token, "ident", "") or "")
 
 
-def _bot_account_usernames(provider: str) -> list:
-    """bot 账号名单（Issue #4087 REPO_OWNER_IS_BOT 判据，60s 进程内缓存）。"""
+def _cred_source_of(token) -> str:
+    """从 token 取凭据来源（``"bot"`` / ``"user"``；非 ``_IdentToken`` 返回空串）。
+
+    401 文案的判据是「凭据属于谁」，不是「token 有没有仓库归属」——两者在
+    ``USER_SCOPE``／接管分支会同时为真（用户本人凭据也带仓库归属）。
+    """
+    return str(getattr(token, "source", "") or "")
+
+
+def _probe_bot_account_identity(provider: str, username: str) -> dict | None:
+    """取该登记名的账号事实（Issue #5403 同名消歧，经 mgmt 公共门面）。
+
+    见 ``mgmt.public.get_global_bot_account_identity``：返回 ``{username, id, type,
+    verified}`` 或 ``None``（无凭据/网络异常，fail-open）。
+    """
+    try:
+        from src.domains.mgmt.public import get_global_bot_account_identity
+        return get_global_bot_account_identity(provider, username)
+    except Exception as e:  # noqa: BLE001 - 探测失败不误拦
+        log.debug(f"bot account identity probe failed ({provider}/{username}): {e}")
+        return None
+
+
+def _bot_account_usernames(provider: str, owner: str = "") -> list:
+    """bot 账号身份名单（Issue #4087 REPO_OWNER_IS_BOT 判据，60s 进程内缓存）。
+
+    Issue #5403：由「仅用户名列表」升级为结构化身份记录（username + 账号 id/type），
+    供 ``validate_owner_repo`` 做同名消歧。只有 owner 命中登记名时才探测账号事实
+    （避免普通请求打上游 /user）；探测失败仍 fail-open（返回不可确认记录，不误拦
+    同名真实属主）。``owner`` 为空时返回纯用户名列表（既有调用方兼容）。
+    """
     now = time.monotonic()
     if (_bot_names_cache["provider"] == provider
             and now - _bot_names_cache["ts"] <= _REPO_BOT_NAMES_CACHE_TTL_S):
-        return _bot_names_cache["names"]
-    try:
-        # PR #2186 复审 Optional：域间调用走公共门面（src.domains.mgmt.public 已薄转发
-        # mgmt.user.db），不直接 import 其它域的内部 db 模块。
-        from src.domains.mgmt.public import get_global_bot_usernames_for
-        names = [u for u in (get_global_bot_usernames_for(provider) or []) if u]
-    except Exception as e:  # noqa: BLE001 - 解析失败不误拦（空名单）
-        log.debug(f"bot account names resolve failed ({provider}): {e}")
-        names = []
-    _bot_names_cache.update({"ts": now, "provider": provider, "names": names})
-    return names
+        names = _bot_names_cache["names"]
+    else:
+        try:
+            # PR #2186 复审 Optional：域间调用走公共门面（src.domains.mgmt.public 已薄转发
+            # mgmt.user.db），不直接 import 其它域的内部 db 模块。
+            from src.domains.mgmt.public import get_global_bot_usernames_for
+            names = [u for u in (get_global_bot_usernames_for(provider) or []) if u]
+        except Exception as e:  # noqa: BLE001 - 解析失败不误拦（空名单）
+            log.debug(f"bot account names resolve failed ({provider}): {e}")
+            names = []
+        _bot_names_cache.update({"ts": now, "provider": provider, "names": names})
+    if not owner:
+        return names
+    low_owner = str(owner or "").strip().lower()
+    if not low_owner:
+        return names
+    matched = [n for n in names if str(n or "").strip().lower() == low_owner]
+    if not matched:
+        return []
+    records = []
+    for name in matched:
+        ident = _bot_account_identity_cached(provider, name, now)
+        # 探测不可用 → 记录为不可确认（verified=False），fail-open 不误杀同名真人。
+        records.append(ident or {"username": name, "id": "", "type": "", "verified": False})
+    return records
+
+
+_bot_identity_cache: dict = {}
+# 容量上界只用于防无界增长，不是实测的最优容量：每进程 (provider, bot 登记名)
+# 峰值规模与命中该路径的上游 `/user` 时延都还没测（<undecided: 待测峰值规模>），
+# 因此与 `_REPO_404_STATE_MAX` 同口径给 env 覆盖，运营可按观测调大/调小。
+_BOT_IDENTITY_CACHE_MAX = max(1, int(os.environ.get("GRAPE_BOT_IDENTITY_CACHE_MAX", "1024")))
+
+
+def _bot_identity_cache_trim(now: float) -> None:
+    """先剔过期键，仍到上限就按最早到期逐出，给缓存一个上界。"""
+    for _k in [k for k, (_, exp) in _bot_identity_cache.items() if now >= exp]:
+        _bot_identity_cache.pop(_k, None)
+    if len(_bot_identity_cache) >= _BOT_IDENTITY_CACHE_MAX:
+        _over = len(_bot_identity_cache) - _BOT_IDENTITY_CACHE_MAX + 1
+        for _k in sorted(_bot_identity_cache, key=lambda k: _bot_identity_cache[k][1])[:_over]:
+            _bot_identity_cache.pop(_k, None)
+
+
+def _bot_account_identity_cached(provider: str, username: str, now: float):
+    """按 (provider, username) 缓存 bot 账号事实，TTL 同名单缓存。"""
+    key = (str(provider or ""), str(username or "").strip().lower())
+    cached = _bot_identity_cache.get(key)
+    if cached and now < cached[1]:
+        return cached[0]
+    ident = _probe_bot_account_identity(provider, username)
+    _bot_identity_cache_trim(now)
+    # 失败（None）也缓存，避免同名仓高频请求反复打上游 /user。
+    _bot_identity_cache[key] = (ident, now + _REPO_BOT_NAMES_CACHE_TTL_S)
+    return ident
 
 
 def _repo_identity_error_detail(error_code: str, owner: str, repo: str) -> dict:
@@ -1062,16 +1321,16 @@ def _capability_guard(owner: str, repo: str, user: dict, provider: str, capabili
 
     ``_repo_token`` answers "is this repository inside the token's allowed set";
     this gate answers "may this caller perform THIS action there". Linked repos
-    only grant issue create / issue comment / read; every other write (issue
-    update or close, PR open or merge, PR comment, label/milestone writes,
-    artifact cleanup) is rejected before any upstream call.
+    grant issue create, issue comment, read, and title/body updates of the task's
+    own pull requests; every other write (issue update or close, PR open or
+    merge, PR comment, label/milestone writes, artifact cleanup) is rejected
+    before any upstream call.
 
     ``capability_v2``：新 auth 的能力码；给了就再过一道 PEP（off/shadow/enforce）。
     旧矩阵先判、新判定后判——enforce 时两者都过才放行。
     """
-    from src.kernel.repo_key import to_repo_key
-
-    check_session_capability(user, to_repo_key(f"{provider}:{owner}/{repo}"), capability)
+    # Issue #5403：owner 带 `provider:` 前缀时先归一再拼键（否则同源双前缀 → 关联仓写被 403）。
+    check_session_capability(user, _repo_key_for(provider, owner, repo), capability)
     if capability_v2:
         from src.api.authz_pep_guard import guard_repo
 
@@ -1104,45 +1363,168 @@ def _agent_issue_state_denied(number) -> HTTPException:
                     f"重开请维护者用用户级凭据操作。")
 
 
+# 会话 token 在 `pulls update` 通道的字段面（Issue #6383）：可写面与用户级字段面各成一份
+# 集合，端点裁决、契约 description 与 `x-session-token-write-fields` 扩展都从这里派生——
+# help 由契约渲染，契约若另写一份字面量，就会再次出现「文档允许、运行 403」。
+_AGENT_PR_UPDATABLE_FIELDS: Final[frozenset] = frozenset({"title", "body"})
+_AGENT_PR_USER_ONLY_FIELDS: Final[frozenset] = frozenset({"labels", "state", "allow_cross_issue"})
+
+
+def _agent_pull_update_scope_note() -> str:
+    """`pulls update` 的会话 token 口径说明（进入契约 description，CLI help 直接渲染）。"""
+    _writable = "/".join(sorted(_AGENT_PR_UPDATABLE_FIELDS))
+    _user_only = "/".join(sorted(_AGENT_PR_USER_ONLY_FIELDS))
+    return (f"Session tokens (tk_) may update {_writable} on the pull request of their own "
+            f"task only; {_user_only} are user-level and are rejected with "
+            f"`{SESSION_TOKEN_SCOPE_DENIED}`.")
+
+
 def _agent_pull_state_denied(number) -> HTTPException:
-    """Issue #6025：会话 token 改 PR 只放行 body/title/labels，state 属敏感字段仍拒绝。"""
+    """Issue #6025：会话 token 改 PR 只放行可写面字段，state 属敏感字段仍拒绝。"""
+    _writable = "/".join(sorted(_AGENT_PR_UPDATABLE_FIELDS))
     return _agent_write_error(
-        "session_token_scope_limited",
-        f"会话 token 不能通过 PATCH 改 PR #{number} 的 state：受限通道只允许 body/title/labels。",
-        reason="session_token_scope_limited",
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"会话 token 不能通过 PATCH 改 PR #{number} 的 state：受限通道只允许 {_writable}。",
+        reason=SESSION_TOKEN_SCOPE_DENIED,
         required_credential="user_level",
-        next_step=(f"仅需改 PR #{number} 的 body/title/labels 时去掉 state 字段重试；"
+        next_step=(f"仅需改 PR #{number} 的 {_writable} 时去掉 state 字段重试；"
                    "关闭/重开 PR 请由维护者用用户级凭据"
                    "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
 
 
-# Issue #6025：会话 token 在 pulls update 通道的显式字段白名单。原实现只有「只拒
-# state」的黑名单，常量未被任何 handler 引用（名实不符）——PRUpdateBody 之后新增
-# 字段会静默随通道放开。现由 update_pull 用 _agent_pull_denied_fields 对实际下发
-# 的字段做一次裁决：白名单外一律结构化 403，不再依赖「模型里没有这个字段」。
-_AGENT_PR_UPDATABLE_FIELDS: Final[frozenset] = frozenset({"title", "body", "labels"})
-# 控制位：不放行任何上游可写字段，只是本通道的开关，故不在字段白名单内但可携带。
-_AGENT_PR_CONTROL_FIELDS: Final[frozenset] = frozenset({"allow_cross_issue"})
+def _agent_pull_cross_issue_denied(number) -> HTTPException:
+    """Issue #6383：`allow_cross_issue` 是同仓跨单的显式旁路，会话通道不得携带。"""
+    return _agent_write_error(
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"会话 token 不能携带 allow_cross_issue 改 PR #{number}：该字段是跨单写入的显式旁路，"
+        f"只对用户级凭据开放；会话通道只能改本任务 PR 的 "
+        f"{'/'.join(sorted(_AGENT_PR_UPDATABLE_FIELDS))}。",
+        reason=SESSION_TOKEN_SCOPE_DENIED,
+        required_credential="user_level",
+        next_step=(f"去掉 allow_cross_issue 后重试——本任务 PR 的 "
+                   f"{'/'.join(sorted(_AGENT_PR_UPDATABLE_FIELDS))} 可直接更新；"
+                   "确需跨单写入请由维护者用用户级凭据"
+                   "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
+
+
+def _agent_pull_foreign_denied(number: int, task_issue: int) -> HTTPException:
+    """Issue #6383：PR 不属本任务时拒绝——会话 token 的写面止于本任务 PR。"""
+    return _agent_write_error(
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"PR #{number} 不属于本任务（Issue #{task_issue}）：会话 token 只能更新本任务 PR 的 "
+        f"{'/'.join(sorted(_AGENT_PR_UPDATABLE_FIELDS))}。",
+        reason=SESSION_TOKEN_SCOPE_DENIED,
+        required_credential="user_level",
+        next_step=(f"确认 PR #{number} 是否本任务产出（关联 Issue #{task_issue}、由本会话创建，"
+                   f"或 head 分支为 feat/issue-{task_issue}）；更改其他 PR 请由维护者用用户级凭据"
+                   "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
 
 
 def _agent_pull_update_denied(number: int, fields: "list[str]") -> HTTPException:
     """Issue #6025：字段超出会话 token 可写面时显式 403（不静默丢弃）。"""
     _names = "/".join(fields)
+    _writable = "/".join(sorted(_AGENT_PR_UPDATABLE_FIELDS))
     return _agent_write_error(
-        "session_token_scope_limited",
-        f"会话 token 不能通过 PATCH 改 PR #{number} 的 {_names}：受限通道只允许 body/title/labels。",
-        reason="session_token_scope_limited",
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"会话 token 不能通过 PATCH 改 PR #{number} 的 {_names}：受限通道只允许 {_writable}。",
+        reason=SESSION_TOKEN_SCOPE_DENIED,
         required_credential="user_level",
-        next_step=(f"仅需改 PR #{number} 的 body/title/labels 时去掉 {_names} 字段重试；"
+        next_step=(f"仅需改 PR #{number} 的 {_writable} 时去掉 {_names} 字段重试；"
                    f"其余字段请由维护者用用户级凭据"
                    f"（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
 
 
 def _agent_pull_denied_fields(body) -> "list[str]":
-    """本次请求里超出会话 token 可写面的字段名（state 走专用 403 分支）。"""
+    """本次请求里超出会话 token 可写面的字段名。
+
+    用户级字段（labels / state / allow_cross_issue）不在此处报告：它们各走专用 403 分支，
+    报告原因比「不在白名单」更能指向降级路径。
+    """
     _fields = set(body.model_dump(exclude_defaults=True))
-    _allowed = _AGENT_PR_UPDATABLE_FIELDS | _AGENT_PR_CONTROL_FIELDS | {"state"}
+    _allowed = _AGENT_PR_UPDATABLE_FIELDS | _AGENT_PR_USER_ONLY_FIELDS
     return sorted(_fields - _allowed)
+
+
+def _is_session_owned_repo(user: dict, owner: str, repo: str) -> bool:
+    """目标仓是否就是本会话仓（A9：跨仓的归属判定不得再依赖分支名兜底）。"""
+    from src.api import session_repo_scope as _scope
+    from src.kernel.repo_key import same_repo_key
+
+    _session = _scope.normalize_repo_key((user or {}).get("repo_key"))
+    _target = _scope.normalize_repo_key(f"{owner}/{repo}")
+    return bool(_session) and bool(_target) and same_repo_key(_session, _target)
+
+
+def _agent_pull_ownership_unverifiable(number: int, task_issue: int) -> HTTPException:
+    """A9：上游 PR 详情不可用 → 归属无法核验，按 fail-closed 拒绝（会话 token 写面收口）。"""
+    return _agent_write_error(
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"无法核验 PR #{number} 是否属于本任务（Issue #{task_issue}）：上游 PR 详情暂不可用，"
+        "会话 token 的 PR 元数据写按 fail-closed 拒绝。",
+        reason="pr_ownership_unverifiable",
+        required_credential="user_level",
+        next_step=(f"上游恢复后重试；需立即更新时由维护者用用户级凭据"
+                   f"（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行，"
+                   f"或先让 PR #{number} 显式关联 Issue #{task_issue}。"))
+
+
+def _agent_pull_ownership_no_task(number: int) -> HTTPException:
+    """CS3-08：会话没有 Issue 上下文时，关联仓的 PR 元数据写无法核验归属 → fail-closed。
+
+    会话仓（本任务自己的仓）不需要该判定，保持放行；跨仓（关联仓）没有任务锚点，
+    无法证明 PR 属于本会话，不得改写他人 PR 的 title/body。
+    """
+    return _agent_write_error(
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"无法确定 PR #{number} 所属任务：本会话没有 Issue 上下文，关联仓上的 "
+        "PR 元数据写按 fail-closed 拒绝。",
+        reason="pr_ownership_no_task_context",
+        required_credential="user_level",
+        next_step=(f"在对应的 Issue 会话内发起，或由维护者用用户级凭据"
+                   f"（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行；"
+                   f"本会话仓的 PR 不受此限制。"))
+
+
+def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
+                               number: int, pr_detail: dict | None) -> HTTPException | None:
+    """PR 归属判定（Issue #6383）：返回 None = 本任务 PR，否则返回 403。
+
+    归属信号任一成立即放行：
+    - PR 关联 Issue 含本任务 Issue（`pulls create` 的显式关联）；
+    - 台账 `origin_task` 就是本会话（本任务创建的 PR，建并入账）；
+    - head 分支是任务分支 `feat/issue-{n}`（平台未写关联/入账失败时的兜底信号）。
+
+    权威信号 = PR 显式 `issues` 关联 / 台账 `origin_task`；head 分支名仅对**会话仓**保留为兜底，
+    关联仓（跨仓）不再采信分支名（由写入方自由命名，撞号即等于放行他人 PR）。
+
+    无 Issue 上下文（chat 等会话）→ 只对会话仓放行，关联仓 fail-closed
+    （``pr_ownership_no_task_context``）：跨仓没有任务锚点，无法证明 PR 属于本会话；
+    上游 PR 详情读不到 → **fail-closed 拒绝**（A9）：无法核验归属时不得放行跨仓写。
+    """
+    from src.domains.runtime.vcs.release_guard import resolve_session_task_issue
+
+    _task = resolve_session_task_issue(user)
+    if not _task:
+        # CS3-08：无 Issue 上下文只对会话仓放行；关联仓无任务锚点 → fail-closed。
+        if _is_session_owned_repo(user, owner, repo):
+            return None
+        log.warning(f"pulls update ownership unverifiable (no task context, "
+                    f"fail-closed deny): {owner}/{repo}#{number}")
+        return _agent_pull_ownership_no_task(number)
+    if _task in _pr_explicit_issue_nums(pr_detail):
+        return None
+    _origin = _pr_origin_task(provider, owner, repo, number)
+    if _origin and _origin == str((user or {}).get("session_key") or ""):
+        return None
+    if pr_detail is None:
+        log.warning(f"pulls update ownership unverifiable (upstream detail unavailable, "
+                    f"fail-closed deny): {owner}/{repo}#{number} task=#{_task}")
+        return _agent_pull_ownership_unverifiable(number, _task)
+    if _is_session_owned_repo(user, owner, repo):
+        _head = pr_detail.get("head") if isinstance(pr_detail, dict) else None
+        if str((_head or {}).get("ref") or "").strip() == f"feat/issue-{_task}":
+            return None
+    return _agent_pull_foreign_denied(number, _task)
 
 
 def _agent_issue_body_append_only(current_body: str, new_body: str) -> None:
@@ -1162,6 +1544,19 @@ def _agent_self_merge_denied(number) -> HTTPException:
         f"PR #{number} 由当前任务创建，同一任务不得合并自己产出的 PR（禁止自审自合）。"
         f"合并应由链上的独立棒位（qa/sre）或维护者执行。",
         degradation="把合并动作交给独立棒位或维护者；本任务继续做实现/修复。")
+
+
+def _pr_explicit_issue_nums(pr_detail) -> list[int]:
+    """PR 显式关联的 Issue 号（只读 `issues`，不从正文回退）。
+
+    归属判定用它而非 `_pr_linked_issue_nums`：正文 `#N` 是弱信号，采信会把
+    「正文提及但无显式关联」的外部 PR 认作本任务，等于放开非本任务 PR 的写权限。
+    """
+    _linked = pr_detail.get("issues") if isinstance(pr_detail, dict) else None
+    if not isinstance(_linked, list):
+        return []
+    return [it["number"] for it in _linked
+            if isinstance(it, dict) and isinstance(it.get("number"), int) and it["number"] > 0]
 
 
 def _pr_linked_issue_nums(pr_detail) -> list[int]:
@@ -1229,8 +1624,8 @@ def _pr_origin_task(provider: str, owner: str, repo: str, number) -> str:
     """台账里这条 PR 由哪个任务创建；查不到（存量/外部 PR）返回空串。"""
     try:
         from src.kernel.outbound_ledger import origin_task_of
-        from src.kernel.repo_key import to_repo_key
-        return origin_task_of(provider, to_repo_key(f"{owner}/{repo}", provider),
+        # Issue #5403：前缀 owner 归一（双前缀键查不到归属 → 自合闸门静默失效）。
+        return origin_task_of(provider, _repo_key_for(provider, owner, repo),
                               "pr", str(number))
     except Exception as _e:  # noqa: BLE001 - 台账是旁证，查不到不阻断
         log.warning(f"merge self-merge check skipped (ledger lookup failed): {_e}")
@@ -1241,6 +1636,65 @@ def _bot_fallback_enabled() -> bool:
     """平台自有任务是否允许回落 bot PAT（默认允许；可显式关闭）。"""
     return str(os.getenv("GRAPE_PLATFORM_BOT_FALLBACK", "1")).strip().lower() not in (
         "0", "false", "off", "no")
+
+
+def _is_delegated_agent_caller(user: dict | None) -> bool:
+    """平台 agent 会话（代执行主体）：非人、非接管、非 chat。
+
+    代执行写回（打标/设负责人）必须挂在机器人身份下；chat 与接管都用本人凭据，
+    不属于这里要约束的对象（凭据来源即操作者本人）。
+    """
+    if not _is_agent_caller(user or {}):
+        return False
+    if is_takeover_session(user or {}):
+        return False
+    return str((user or {}).get("agent_type") or "") != "chat"
+
+
+def _guard_delegated_write_identity(token, user: dict, *, owner: str, repo: str,
+                                    provider: str, fields: "list[str]") -> None:
+    """代执行写回前校验：解析到的凭据来源不能是成员个人身份。
+
+    ``identity="bot"`` 解析在机器人不可用时会直接失败，正常不会走到这里；本守卫是
+    对「解析层再次引入跨身份回退」的兜底（Issue #6648）——凭据来源为 ``user`` 即
+    代表本次代执行会以成员账号落库，必须在写上游之前拒绝并留审计。
+    """
+    if not _is_delegated_agent_caller(user):
+        return
+    if getattr(token, "source", "") != "user":
+        return
+    _rk = _repo_key_for(provider, owner, repo)
+    _sk = str((user or {}).get("session_key") or "")
+    log.warning(f"delegated_write.identity_mismatch repo={_rk} "
+                f"fields={','.join(fields)} session={_sk}")
+    try:
+        from src.domains.mgmt import public as _mgmt_public
+        _mgmt_public.log_audit(
+            "git_repo_delegated_identity_mismatch",
+            user_id=(user or {}).get("id") or 0,
+            operator_id=(user or {}).get("id") or 0,
+            detail={"repo_key": _rk, "provider": provider, "fields": list(fields),
+                    "credential_source": "user", "session_key": _sk})
+    except Exception as e:  # noqa: BLE001 - 审计失败不得掩盖拒绝
+        log.warning(f"delegated_write identity audit failed: {e}")
+    raise _agent_write_error(
+        "DELEGATED_IDENTITY_MISMATCH",
+        "代执行写回（标签/负责人）必须使用绑定的机器人身份；"
+        "本次解析到成员个人凭据，已拒绝写回。",
+        required_credential="bot",
+        next_step="检查该仓库 bot 凭据（仓库 bot 行 / 全局 bot）的配置与有效期后重试；"
+                  "不要以成员账号代执行写回。")
+
+
+def _delegated_write_token(user: dict, owner: str, repo: str, provider: str,
+                           fields: "list[str]") -> str:
+    """代执行写回取凭据：写回字段非空即按机器人身份解析，并校验来源。"""
+    token = _repo_token(owner, repo, user, provider,
+                        identity="bot" if fields else "")
+    if fields:
+        _guard_delegated_write_identity(token, user, owner=owner, repo=repo,
+                                        provider=provider, fields=fields)
+    return token
 
 
 def _audit_bot_credential(user: dict, repo_key: str, provider: str) -> None:
@@ -1260,8 +1714,153 @@ def _audit_bot_credential(user: dict, repo_key: str, provider: str) -> None:
     except Exception as e:  # noqa: BLE001 - 审计失败不阻断 Git 路径
         log.warning("git-repo bot credential audit failed: %s", e)
 
-def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
+def _repo_bot_credential_stage(repo_key: str) -> str:
+    """仓库级 bot 凭据失效阶段：``expired`` / ``undecryptable`` / 空串（未失效）。
+
+    只读既有探针（仓库 bot 行状态、rc 凭据 meta），不新增出站请求；探测失败降级为空串。
+    """
+    if not repo_key:
+        return ""
+    try:
+        from src.domains.mgmt.repo_bot_status import is_invalid as _is_invalid
+        if _is_invalid(repo_key):
+            return "expired"
+    except Exception as e:  # noqa: BLE001 - 探针故障不阻断失败分类
+        log.debug(f"git-repo credential stage probe (invalid) failed ({repo_key}): {e}")
+    try:
+        from src.domains.mgmt.user.db import get_repo_credential_meta as _meta
+        _row = _meta(repo_key, "bot")
+        if _row and _row.get("undecryptable"):
+            return "undecryptable"
+    except Exception as e:  # noqa: BLE001 - 解密探针故障不阻断失败分类
+        log.debug(f"git-repo credential stage probe (decrypt) failed ({repo_key}): {e}")
+    return ""
+
+
+def _classify_credential_failure(provider: str, repo_key: str, source: str,
+                                 resolve_errors: list) -> dict:
+    """凭据失败单一分类：三档 → detail（code/error_code/stage/retryable/hint/action）。
+
+    优先级：解析链异常（解析失败）→ 已过期/密文不可解（已过期）→ 无可用凭据（未配置）。
+    424/502 的既有 status 码与 message 语义保持不变，仅补字段；401 为新增分支。
+    """
+    from src.domains.runtime.vcs.token_error import platform_display_name
+    _prov = platform_display_name(provider) or provider
+    if resolve_errors:
+        _err = resolve_errors[0]
+        return {
+            "code": 502,
+            "error_code": "CREDENTIAL_RESOLVE_FAILED",
+            "provider": provider,
+            "repo_key": repo_key,
+            "stage": "resolve_failed",
+            "retryable": True,
+            "hint": f"{_prov} 仓库 token 解析链路异常（{type(_err).__name__}）",
+            "action": (f"服务端故障：按 provider + repo_key（{repo_key}）聚合告警后重试；"
+                       f"确认 {_prov} 凭据链路恢复后再执行"),
+            "message": f"{provider} 仓库 token 解析失败（{type(_err).__name__}）",
+        }
+    _stage = _repo_bot_credential_stage(repo_key)
+    if _stage:
+        _why = ("仓库 bot 凭据已过期" if _stage == "expired"
+                else "凭据密文不可解（密钥变更或密文损坏）")
+        return {
+            "code": 401,
+            "error_code": "CREDENTIAL_EXPIRED",
+            "provider": provider,
+            "repo_key": repo_key,
+            "stage": _stage,
+            "retryable": False,
+            "hint": f"{_prov} {_why}",
+            "action": (f"重新绑定仓库 bot token：PUT /api/admin/repo-platforms/{provider}/bot；"
+                       f"或重走 OAuth 绑定刷新凭据"),
+            "message": f"{provider} 该仓库凭据已失效（{_stage}）",
+        }
+    return {
+        "code": 424,
+        "error_code": "CREDENTIAL_NOT_CONFIGURED",
+        "provider": provider,
+        "repo_key": repo_key,
+        "credential_source": source,
+        "stage": "not_configured",
+        "retryable": False,
+        "hint": f"{_prov} 该仓库无可用凭据（无仓库 bot，全局 bot 来源链结论={source}）",
+        "action": (f"请在管理面配置仓库 bot：PUT /api/admin/repo-platforms/{provider}/bot，"
+                   f"或写 meta global_bot_{provider}_token"),
+        "message": (f"{provider} 该仓库无可用凭据（无仓库 bot；路径 A 全局 bot 来源链"
+                    f"「平台行 → meta → 种子文件」结论={source}）；"
+                    f"请在管理面配置 PUT /api/admin/repo-platforms/{provider}/bot "
+                    f"或写 meta global_bot_{provider}_token"),
+    }
+
+
+def _repo_token_identity(provider: str, owner: str, repo: str) -> "tuple[str, str, str]":
+    """`_repo_token` 的身份段：前缀归一、出站校验、404 熔断与 repo_key 派生。
+
+    与凭据段分开（Issue #5403/#6326）：owner 的判据（#4087 硬校验、#5403 bot 消歧）
+    收在这一处，凭据链只消费返回的 ident / repo_key。返回 (owner, ident, repo_key)。
+    """
+    # Issue #5403 / #6326：裸 owner 与 `provider:<owner>` 前缀等价——校验、身份与 repo_key
+    # 拼接前统一剥离一次，两种写法走同一判据；不剥会拼出 `gitcode:gitcode:<owner>/<repo>`
+    # 导致仓库级凭据必漏、scope enforce 403（幂等，裸 owner 不变）。
+    _owner = _strip_owner_prefix(provider, owner)
+    # Issue #4087：出站前硬校验 owner/repo——空段/含 '/' → 400 INVALID_REPO_FULL_NAME，
+    # bot 账号当 owner → 400 REPO_OWNER_IS_BOT；不让畸形身份拼进上游路径。
+    from src.kernel.repo_key import validate_owner_repo
+    _ident_err = validate_owner_repo(_owner, repo, _bot_account_usernames(provider, _owner),
+                                     provider=provider)
+    if _ident_err:
+        log.warning(f"repo_identity.reject_outbound {_ident_err} provider={provider} "
+                    f"owner={_owner!r} repo={repo!r}")
+        raise HTTPException(status_code=400,
+                            detail=_repo_identity_error_detail(_ident_err, _owner, repo))
+    _ident = f"{provider}:{_owner}/{repo}"
+    # Issue #4087：短熔断——近期反复 Project not found 的仓库直接 404，不再打上游。
+    if _repo_404_breaker_open(_ident):
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "REPO_NOT_FOUND_CIRCUIT_OPEN",
+            "reason": "REPO_NOT_FOUND_CIRCUIT_OPEN",
+            "message": (f"repository {_ident} repeatedly returned 'Project not found'; "
+                        "short circuit is open, retry later")})
+    # Issue #5403：rk 与 _ident 同口径（用剥离前缀后的 _owner）——前缀输入不得产出
+    # `gitcode:gitcode:<owner>/<repo>`，否则 scope enforce 403、bot 凭据与审计键错位。
+    rk = _repo_key_for(provider, _owner, repo)
+    return _owner, _ident, rk
+
+
+def _repo_credential_unavailable_exc(provider: str, repo_key: str,
+                                     resolve_errors: list) -> HTTPException:
+    """凭据链耗尽时的结构化失败（解析异常 502 / 过期 401 / 未配置 424）。
+
+    解析异常与「根本没有可用凭据」分开渲染，均带 provider/repo_key，便于按仓聚合告警。
+    """
+    if resolve_errors:
+        _err = resolve_errors[0]
+        log.warning(f"git-repo token resolve failed ({repo_key}, provider={provider}): "
+                    f"{type(_err).__name__}: {_err}")
+        _detail = _classify_credential_failure(provider, repo_key, "", resolve_errors)
+        return HTTPException(status_code=_detail["code"], detail=_detail)
+    _source = "none"
+    try:
+        from src.domains.mgmt.public import global_bot_token_source as _gb_source
+        _source = _gb_source(provider) or "none"
+    except Exception as _e:  # noqa: BLE001 - 归因失败不影响失败语义，降级为 none
+        log.debug(f"git-repo credential source probe failed ({repo_key}): {_e}")
+    # 424 = 可判定、可自助修复的凭据问题（与 GET /api/repos/{owner}/{repo}/git-credential
+    # 的 424 同口径：两端的符号码同名同值，都落在 `error_code` 字段——客户端只认这一个
+    # 字段判档位，不必再区分一端是 int `code`、一端是语法码。
+    _detail = _classify_credential_failure(provider, repo_key, _source, [])
+    return HTTPException(status_code=_detail["code"], detail=_detail)
+
+
+def _repo_token(owner: str, repo: str, user: dict, provider: str = "",
+                *, identity: str = "") -> str:
     """解析仓库平台 token（git-repo 透传端点共用）。
+
+    ``identity="bot"``：平台 agent 代执行写回（打标/设负责人）专用——只认回帖
+    身份链（仓库 bot → 全局 bot；路径 B 仅仓库级 rc 行），机器人不可用即失败，
+    **禁止跨身份回退到成员个人 token**（Issue #6648：执行链对路径 B 会落到归属者
+    PAT，取它会把写回以成员账号落库）。其它调用方保持原优先级链。
 
     ⚠️ 无 provider 默认（默认空串），未注册/未传 provider 直接 fail-fast（不静默 gitcode）。
     ⚠️ 只接受**任务内 agent 身份**：worker 会话 token（tk_）或用户接管 token（tko_）。
@@ -1272,34 +1871,19 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     - chat agent → **用户 token**（用户身份）
     - devops 事件 agent → **仓库 bot token**（仓库身份）
     - 一种缺失 → 交叉回退；bot + 用户链均返回空 → **424** `CREDENTIAL_NOT_CONFIGURED`
-      （配置问题，可自助修复）；链上解析异常 → **502** `CREDENTIAL_RESOLVE_FAILED`
-      （服务端故障，需查链路）。
+      （配置问题，可自助修复）；仓库 bot 凭据已过期/密文不可解 → **401** `CREDENTIAL_EXPIRED`；
+      链上解析异常 → **502** `CREDENTIAL_RESOLVE_FAILED`（服务端故障，需查链路）。
+    - 路径 B（用户私仓）无仓库级 bot 行时，回帖身份解析为空 → 回落归属者 PAT，
+      不回落到全局 bot（Issue #6006：全局 bot 非其成员，回落到即全端点 403）。
     """
     if not _is_supported_provider(provider):
         raise ValueError(f"Git provider 未支持: {provider}")
-    # Issue #4087：出站前硬校验 owner/repo——空段/含 '/' → 400 INVALID_REPO_FULL_NAME，
-    # bot 账号当 owner → 400 REPO_OWNER_IS_BOT；不让畸形身份拼进上游路径。
-    from src.kernel.repo_key import validate_owner_repo
-    _ident_err = validate_owner_repo(owner, repo, _bot_account_usernames(provider),
-                                     provider=provider)
-    if _ident_err:
-        log.warning(f"repo_identity.reject_outbound {_ident_err} provider={provider} "
-                    f"owner={owner!r} repo={repo!r}")
-        raise HTTPException(status_code=400,
-                            detail=_repo_identity_error_detail(_ident_err, owner, repo))
-    _ident = f"{provider}:{owner}/{repo}"
-    # Issue #4087：短熔断——近期反复 Project not found 的仓库直接 404，不再打上游。
-    if _repo_404_breaker_open(_ident):
-        raise HTTPException(status_code=404, detail={
-            "code": 404, "error_code": "REPO_NOT_FOUND_CIRCUIT_OPEN",
-            "reason": "REPO_NOT_FOUND_CIRCUIT_OPEN",
-            "message": (f"repository {_ident} repeatedly returned 'Project not found'; "
-                        "short circuit is open, retry later")})
-    from src.kernel.repo_key import to_repo_key
+    # Issue #5403 / #6326：身份段（前缀归一 + 出站校验 + 熔断 + repo_key 派生）单点收敛；
+    # 本函数只做凭据解析，两者分开才能独立演进与复核。
+    _, _ident, rk = _repo_token_identity(provider, owner, repo)
     mod = _provider_module(provider)
     if mod is None:
         raise ValueError(f"Git provider 未支持: {provider}")
-    rk = to_repo_key(f"{provider}:{owner}/{repo}")
     auth_type = str(user.get("auth_type") or "")
     session_kind = str(user.get("session_kind") or "")
     # 人（USER_SCOPE）走用户 token；agent 身份（tk_ / tko_）走会话校验。
@@ -1307,21 +1891,33 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     if (not has_capability(user, USER_SCOPE)
             and auth_type not in (SESSION_TOKEN, TAKEOVER)
             and session_kind not in ("worker", TAKEOVER)):
-        raise HTTPException(status_code=403, detail={
-            "code": 403, "message": "Git 仓库接口仅支持会话级临时 token（agent 专用）"})
+        _type_msg = "Git 仓库接口仅支持会话级临时 token（agent 专用）"
+        _type_detail = {"code": 403, "message": _type_msg}
+        # Issue #6006：凭据类型不被本通道接受 → 通道层失败（换用户 PAT 无益）。
+        _type_detail.update(auth_failure_fields(
+            403, _type_msg, layer=CredentialFailureLayer.VCS_PROXY.value))
+        raise HTTPException(status_code=403, detail=_type_detail)
     if is_takeover_session(user):
         # 接管 token（tko_）= 人以 agent 身份在"自己那条任务仓库"里干活：
         # 只放行同仓库，且接管会话必须仍是 active（finish/abort 会立即吊销 token，这里是二次校验）。
         tk_repo = str(user.get("repo_key") or "")
         from src.kernel.repo_key import same_repo_key as _same_rk
         if tk_repo and not _same_rk(tk_repo, rk):
-            raise HTTPException(status_code=403, detail={
-                "code": 403, "message": f"该接管 token 仅限其任务仓库（{tk_repo}），不能操作 {rk}"})
+            _mismatch_msg = f"该接管 token 仅限其任务仓库（{tk_repo}），不能操作 {rk}"
+            _mismatch_detail = {"code": 403, "message": _mismatch_msg}
+            # Issue #6006：仓库作用域不匹配 → repo_scope（未到达上游）。
+            _mismatch_detail.update(auth_failure_fields(
+                403, _mismatch_msg, layer=CredentialFailureLayer.REPO_SCOPE.value))
+            raise HTTPException(status_code=403, detail=_mismatch_detail)
         try:
             _sess = _tk_session_status(str(user.get("session_key") or "").replace("takeover:", ""))
             if _sess != "active":
-                raise HTTPException(status_code=403, detail={
-                    "code": 403, "message": "接管会话已结束，仓库操作被拒绝"})
+                _ended_msg = "接管会话已结束，仓库操作被拒绝"
+                _ended_detail = {"code": 403, "message": _ended_msg}
+                # Issue #6006：会话生命周期失效 → 解析层（token 已不可用）。
+                _ended_detail.update(auth_failure_fields(
+                    403, _ended_msg, layer=CredentialFailureLayer.TOKEN_RESOLVE.value))
+                raise HTTPException(status_code=403, detail=_ended_detail)
         except HTTPException:
             raise
         except Exception as e:
@@ -1332,11 +1928,14 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         # Inert unless GRAPE_SESSION_REPO_SCOPE=shadow|enforce (default off).
         check_session_repo_scope(user, rk)
 
+    _require_bot = str(identity or "").strip().lower() == "bot"
     _resolve_errors = []
 
     def _bot():
-        # agent 的评论/操作必须来自机器人账号：先按「回帖身份」解析（仓库 bot → 全局 bot，
-        # 路径 B 仓库也不跳过），再退回执行链口径 mod.bot_token(rk)。
+        # agent 的评论/操作必须来自机器人账号：先按「回帖身份」解析（仓库级 bot 行；
+        # 路径 B 只认仓库级 rc 行，不再回落全局 bot —— Issue #6006：全局 bot 不是用户
+        # 私仓成员，旁路取到它会让该会话 git-repo 全端点 403）；非代执行再退回
+        # 执行链口径 mod.bot_token(rk)（路径 B 由执行链落到归属者 PAT）。
         try:
             from src.kernel.token_service import get_bot_identity_token
             _t = get_bot_identity_token(rk) or ""
@@ -1345,6 +1944,11 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         except Exception as _e:  # noqa: BLE001
             _resolve_errors.append(_e)
             log.debug(f"git-repo bot identity token failed ({rk}): {_e}")
+        if _require_bot:
+            # 代执行写回只认回帖身份链（仓库 bot → 全局 bot；路径 B 仅仓库级 rc 行）。
+            # 执行链 mod.bot_token(rk) 对路径 B 会落到归属者 PAT，取它等于以成员账号
+            # 写回，故代执行在此失败关闭（Issue #6648）。
+            return ""
         try:
             return mod.bot_token(rk) or ""
         except Exception as _e:  # noqa: BLE001
@@ -1367,7 +1971,8 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     if has_capability(user, USER_SCOPE):
         tok = _user()
         if tok:
-            return _IdentToken(tok, _ident)
+            # source="user"：本人登录凭据（不是仓库凭据），401 文案走「重新登录/绑定」
+            return _IdentToken(tok, _ident, "user")
         raise HTTPException(status_code=424, detail={
             "code": 424, "error_code": "CREDENTIAL_NOT_CONFIGURED",
             "message": f"用户未配置可用的 {provider} token，无法以本人身份执行该仓库操作"})
@@ -1377,7 +1982,7 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     if is_takeover_session(user):
         tok = _user()
         if tok:
-            return _IdentToken(tok, _ident)
+            return _IdentToken(tok, _ident, "user")
         raise HTTPException(status_code=424, detail={
             "code": 424, "error_code": "TAKEOVER_USER_TOKEN_REQUIRED",
             "message": "接管会话需要用户本人配置 GitCode token；已禁用 bot PAT 回落"})
@@ -1385,7 +1990,7 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     if user.get("agent_type") == "chat":
         tok = _user()
         if tok:
-            return _IdentToken(tok, _ident)
+            return _IdentToken(tok, _ident, "user")
         if not _bot_fallback_enabled():
             raise HTTPException(status_code=424, detail={
                 "code": 424, "error_code": "PLATFORM_BOT_FALLBACK_DISABLED",
@@ -1393,53 +1998,27 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         tok = _bot()
         if tok:
             _audit_bot_credential(user, rk, provider)
-            return _IdentToken(tok, _ident)
+            return _IdentToken(tok, _ident, "bot")
     else:
         tok = _bot()
         if tok:
             _audit_bot_credential(user, rk, provider)
-            return _IdentToken(tok, _ident)
+            return _IdentToken(tok, _ident, "bot")
+        if _require_bot:
+            # 代执行写回只认机器人身份：机器人不可用（缓存过期/轮换窗口/解析失败）
+            # 时宁可显式失败，也不把写回以成员个人 token 落库（Issue #6648）。
+            raise _repo_credential_unavailable_exc(provider, rk, _resolve_errors)
         if not _bot_fallback_enabled():
             raise HTTPException(status_code=424, detail={
                 "code": 424, "error_code": "PLATFORM_BOT_FALLBACK_DISABLED",
                 "message": "平台已关闭 bot PAT 回落；平台自有任务需要显式服务凭据"})
         tok = _user()
         if tok:
-            return _IdentToken(tok, _ident)
+            return _IdentToken(tok, _ident, "user")
     # Issue #4351：写失败必须可归因——原实现把「链上异常」与「根本没有任何凭据」
     # 折叠成同一句 502，Agent 无法判断是「该配凭据」还是「该查服务端故障」。
     # 两档分开渲染，均带 provider/repo_key（便于按仓聚合告警）。
-    if _resolve_errors:
-        _err = _resolve_errors[0]
-        log.warning(f"git-repo token resolve failed ({rk}, provider={provider}): "
-                    f"{type(_err).__name__}: {_err}")
-        raise HTTPException(status_code=502, detail={
-            "code": 502,
-            "error_code": "CREDENTIAL_RESOLVE_FAILED",
-            "provider": provider,
-            "repo_key": rk,
-            "message": f"{provider} 仓库 token 解析失败（{type(_err).__name__}）",
-        })
-    _source = "none"
-    try:
-        from src.domains.mgmt.public import global_bot_token_source as _gb_source
-        _source = _gb_source(provider) or "none"
-    except Exception as _e:  # noqa: BLE001 - 归因失败不影响失败语义，降级为 none
-        log.debug(f"git-repo credential source probe failed ({rk}): {_e}")
-    # 424 = 可判定、可自助修复的凭据问题（与 GET /api/repos/{owner}/{repo}/git-credential
-    # 的 424 同口径：两端的符号码同名同值，都落在 `error_code` 字段——客户端只认这一个
-    # 字段判档位，不必再区分一端是 int `code`、一端是语法码。
-    raise HTTPException(status_code=424, detail={
-        "code": 424,
-        "error_code": "CREDENTIAL_NOT_CONFIGURED",
-        "provider": provider,
-        "repo_key": rk,
-        "credential_source": _source,
-        "message": (f"{provider} 该仓库无可用凭据（无仓库 bot；路径 A 全局 bot 来源链"
-                    f"「平台行 → meta → 种子文件」结论={_source}）；"
-                    f"请在管理面配置 PUT /api/admin/repo-platforms/{provider}/bot "
-                    f"或写 meta global_bot_{provider}_token"),
-    })
+    raise _repo_credential_unavailable_exc(provider, rk, _resolve_errors)
 
 
 def _vcs_url(owner: str, repo: str, subpath: str, params: dict | None = None,
@@ -1667,6 +2246,23 @@ _LABELS_WRITE_ACTION_HINT = (
     "labels 写（创建标签 / 给 Issue 打标签）需要仓库维护者级权限：请仓库维护者在仓库设置中"
     "创建并授权标签后重试；当前身份一次失败即应转人工，重试或更换 token 均无效"
 )
+_MILESTONE_WRITE_ACTION_HINT = (
+    "里程碑写（创建 / 更新里程碑）需要仓库维护者级权限：请仓库维护者在仓库设置中"
+    "授予后重试；当前身份一次失败即应转人工，重试或更换 token 均无效"
+)
+
+# Issue #6424：labels / milestones 写 403 的结构化升级指引。会话 token（tk_）以服务端
+# 机器人凭据访问上游，机器人没有仓库维护者的标签/里程碑写权限；只有用户级凭据以「人」
+# 的身份访问时才能落这类写。仅设置 GRAPE_API_TOKEN 而 CLI 仍是 WORKER/ALL 模式不会生效
+# ——会话 token 优先，同一个 403 会反复撞（见 auth_caps.USER_SCOPE_MESSAGE 同源结论）。
+_WRITE_UPGRADE_PATH = (
+    "改用用户级凭据：设置 GRAPE_CLI_MODE=USER 且配置 GRAPE_API_TOKEN（用户级 grape_ API Key，"
+    "凭据本人需具备仓库维护者权限），或使用 Web 登录 JWT；会话 token (tk_) 走服务端机器人凭据，"
+    "机器人无该写权限。"
+)
+# 凭据失效类 403 的正确处置是刷新/重新授权，不是换凭据级别，故不附升级指引。
+_WRITE_TOKEN_INVALID_HINTS = ("token expired", "token is expired", "expired token",
+                              "invalid token", "token not exist", "token invalid")
 
 
 def _is_labels_write(method: str, url: str, body: Any) -> bool:
@@ -1699,6 +2295,42 @@ def _labels_write_403_error_code(message: str) -> str:
     if any(hint in text for hint in _LABELS_WRITE_PERMISSION_HINTS):
         return "REPO_WRITE_PERMISSION_REQUIRED"
     return "TOKEN_PERMISSION_INSUFFICIENT"
+
+
+_WRITE_403_UPGRADABLE_CODES = frozenset({
+    "TOKEN_PERMISSION_INSUFFICIENT",
+    "REPO_WRITE_PERMISSION_REQUIRED",
+    "CREDENTIAL_TYPE_UNSUPPORTED",
+})
+
+
+def _structured_write_403(exc: HTTPException, capability: str, auth_type: str,
+                          action_hint: str) -> HTTPException:
+    """Issue #6424：labels / milestones 写 403 → 结构化、可操作的 403。
+
+    只在写端点把上游 403 补齐 `required_permission` / `upgrade_path` / `auth_type`，
+    保留原 `code` / `message` / `error_code`。凭据失效类 403（token expired 等）与
+    账号安全策略 403 归因不同，原样返回、不附凭据升级指引。
+    """
+    if exc.status_code != 403 or not isinstance(exc.detail, dict):
+        return exc
+    detail = dict(exc.detail)
+    message = str(detail.get("message") or "")
+    text = message.lower()
+    if any(hint in text for hint in _WRITE_TOKEN_INVALID_HINTS):
+        return exc
+    if detail.get("error_code", "TOKEN_PERMISSION_INSUFFICIENT") in _WRITE_403_UPGRADABLE_CODES:
+        error_code = _labels_write_403_error_code(message)
+        detail["error_code"] = error_code
+        if error_code == "REPO_WRITE_PERMISSION_REQUIRED" and action_hint \
+                and action_hint not in message:
+            detail["message"] = f"{message}；{action_hint}"
+    if detail.get("error_code") not in _WRITE_403_UPGRADABLE_CODES:
+        return exc
+    detail["required_permission"] = capability
+    detail["upgrade_path"] = _WRITE_UPGRADE_PATH
+    detail["auth_type"] = auth_type or ""
+    return HTTPException(status_code=exc.status_code, detail=detail)
 
 
 def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None = None):
@@ -1761,7 +2393,39 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             if _hint:
                 msg = f"{msg}；{_hint}"
         _detail = {"code": e.status_code, "message": msg}
-        if e.status_code in (401, 403):
+        # Issue #4411：401 按**凭据来源**分流（不是按平台，也不是按仓库归属）。
+        # `_repo_token` 的 bot 分支返回仓库维度凭据（Bot Token/PAT）→ 失效后正确
+        # 处置是去控制台「仓库设置」更新该仓库凭据；
+        # USER_SCOPE／接管／chat 分支返回的是**用户本人凭据**（同样带仓库归属，
+        # 但 401 说明本人登录已过期）→ 正确处置是重新登录/重新绑定本人账号，
+        # 说成「仓库凭据失效」会把人带向仓库设置里并不存在的配置项。
+        # 无来源标注的普通 token（会话/平台库路径）语义保持原样（#4351/#4992 契约）。
+        _cred_ident = _ident_of(token)
+        _cred_source = _cred_source_of(token)
+        if e.status_code == 401 and _cred_source == "user":
+            from src.domains.runtime.vcs.token_error import user_token_invalid_msg
+            _detail.update({
+                "error_code": "TOKEN_PERMISSION_INSUFFICIENT",
+                "credential_source": "user",
+                "provider": provider,
+                "message": user_token_invalid_msg(provider),
+            })
+        elif e.status_code == 401 and _cred_ident and _cred_source != "user":
+            from src.kernel.credential_errors import (
+                CredentialErrorCode, credential_error_detail)
+            _endpoint = str(url or "").split("?", 1)[0]
+            _rc_detail = credential_error_detail(
+                CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value,
+                provider, repo_key=_cred_ident, endpoint=_endpoint)
+            _detail.update({
+                "error_code": CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value,
+                "credential_source": "bot",
+                "repo_key": _cred_ident,
+                "provider": provider,
+                "endpoint": _endpoint,
+                "message": _rc_detail["message"],
+            })
+        elif e.status_code in (401, 403):
             # Issue #4351：写失败必须可归因——401/403 是「凭据在但无权限/已过期」，
             # 与 424 CREDENTIAL_NOT_CONFIGURED（根本没有凭据）区分开。
             # 纯增量字段：上游状态码与 message 语义零变更（#549/#558 契约保持）。
@@ -1769,6 +2433,7 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         # Issue #6026：账号安全策略拦截优先于通用 4xx 分类——上游文案命中
         # 「安全策略 / 两步验证 / 第三方绑定 / 邮箱未验证」时给出结构化错误码、
         # 不重试标记、可执行动作与受影响账号，客户端/任务收尾可编程判别。
+        _security_blocked = False
         try:
             from src.kernel.account_security import (
                 is_account_security_blocked, build_error_detail)
@@ -1785,6 +2450,7 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                     "account": _asb["account"],
                     "upstream_excerpt": _asb["upstream_excerpt"],
                 })
+                _security_blocked = True
         except Exception as _ase:  # noqa: BLE001 - 分类失败保持原 4xx 语义
             log.debug(f"_vcs_req: account security classify skipped: {_ase}")
         # Issue #4992：仅 labels 写路径的 403 再二分原因码（凭据/通道类 vs 身份无写权限），
@@ -1797,6 +2463,21 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                 if _error_code == "REPO_WRITE_PERMISSION_REQUIRED":
                     _detail["message"] = f"{msg}；{_LABELS_WRITE_ACTION_HINT}"
             _detail["error_code"] = _error_code
+        # Issue #6006：401/403 统一挂失败层 + 可执行恢复指引；裸上游报文（如
+        # ``UN_KNOW 403 Forbidden - Unauthorized access``）不得无归因透出——原文保留为
+        # 子串（排障/既有断言可读），状态码与 error_code 语义零变更（#549/#558/#4351）。
+        # #6026 账号安全拦截已自带 action/retryable，不再叠加 token_resolve recovery。
+        if e.status_code in (401, 403) and not _security_blocked:
+            _auth_fields = auth_failure_fields(
+                e.status_code, e.message or str(e), provider_name=provider)
+            _detail.update(_auth_fields)
+            if e.status_code == 401 and _cred_source == "user":
+                # 用户本人凭据 401 的处置是重新登录/绑定本人账号（#4411）；token_resolve
+                # 的通用 recovery 指向「仓库凭据被上游拒绝」，不能套用到用户凭据上。
+                _detail["recovery"] = _detail.get("message") or ""
+            else:
+                _detail["message"] = attribute_message(
+                    _detail.get("message") or msg, _auth_fields)
         raise HTTPException(status_code=e.status_code, detail=_detail)
     except UpstreamTimeoutError as e:
         _log_upstream_failure(method, provider, url, 504, str(e), kind="upstream timeout")
@@ -1843,9 +2524,9 @@ def _release_guard_scope_state(user: dict, owner: str, repo: str, provider: str)
     scope = str((user or {}).get("repo_key") or "").strip()
     if not scope:
         return _SCOPE_NOT_APPLICABLE, ""
-    from src.kernel.repo_key import same_repo_key, to_repo_key
+    from src.kernel.repo_key import same_repo_key
 
-    if same_repo_key(scope, to_repo_key(f"{owner}/{repo}", provider)):
+    if same_repo_key(scope, _repo_key_for(provider, owner, repo)):
         return _SCOPE_SAME_REPO, scope
     return _SCOPE_CROSS_REPO, scope
 
@@ -1892,7 +2573,7 @@ def _release_guard_cross_repo(user: dict, *, owner: str, repo: str, provider: st
     from src.kernel.repo_key import same_repo_key, to_repo_key
 
     state, session_repo = _release_guard_scope_state(user, owner, repo, provider)
-    target_key = to_repo_key(f"{owner}/{repo}", provider) if owner and repo else ""
+    target_key = _repo_key_for(provider, owner, repo) if owner and repo else ""
     declared_repo = str(source_repo or "").strip()
     declared_issue = _issue_int(source_issue)
     task_issue_num = _issue_int(task_issue)
@@ -1980,7 +2661,8 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
                           allow_cross_issue: bool = False,
                           owner: str = "", repo: str = "", provider: str = "",
                           source_repo: str = "", source_issue: str = "",
-                          cross_link: bool = False):
+                          cross_link: bool = False,
+                          operation_kind: str = "", target_ident: str = ""):
     """Issue #2225：写操作落上游前校验 Issue 号一致性，不一致中止（无线上写入）。
 
     Issue #4446：`allow_cross_issue=True` 不再是无条件旁路——同仓跨单写入需同时满足
@@ -1994,6 +2676,10 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
     403 `CROSS_REPO_DENIED`（独立错误码），与跨单一致性冲突的 409 `ISSUE_ASSERT_MISMATCH`
     区分。放行后审计落 source/target repo_key。
 
+    Issue #6690：`operation_kind`（结构化操作类型，不带编号）+ `target_ident`（目标编号）
+    传给告警指标做 (branch, operation) 分桶去重；拦截日志补 originating task
+    （session_key/任务 Issue）与目标号，跨单误写来源可复盘。
+
     返回值：跨仓授权成立时返回上下文（供调用方回填来源链接），否则 None。
     """
     reason = ""
@@ -2004,8 +2690,7 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
             resolve_session_task_issue)
 
         task_issue = resolve_session_task_issue(user)
-        from src.kernel.repo_key import to_repo_key
-        _target_rk = to_repo_key(f"{owner}/{repo}", provider) if owner and repo else ""
+        _target_rk = _repo_key_for(provider, owner, repo) if owner and repo else ""
         ctx = _release_guard_cross_repo(
             user or {}, owner=owner, repo=repo, provider=provider,
             source_repo=source_repo, source_issue=source_issue, cross_link=cross_link,
@@ -2120,10 +2805,17 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
         log.warning(f"release guard skipped ({operation}): {_e}")
         return None
     if not ok:
-        log.warning(f"release guard blocked {operation}: {message}")
+        # Issue #6690：拦截日志补 originating task（session_key/任务 Issue）与目标号——
+        # pulls update 等跨单拦截的重试循环靠这行回溯来源会话与 PR 号。
+        log.warning(f"release guard blocked {operation}: {message} "
+                    f"(session_key={str((user or {}).get('session_key') or '-')}"
+                    f" task_issue={task_issue if task_issue else '-'}"
+                    f" target_ident={target_ident or target_issue or '-'})")
         try:
             from src.kernel.release_guard_metrics import observe_blocked as _obs
-            _obs(reason, operation=operation)
+            _obs(reason, operation=operation, operation_kind=operation_kind,
+                 target_ident=target_ident or ("" if target_issue is None
+                                               else str(target_issue)))
         except Exception as _me:  # noqa: BLE001 - 指标不可用不得改变 409 契约
             log.debug(f"release guard metrics observe skipped: {_me}")
         if reason == "cross_repo":
@@ -2733,8 +3425,11 @@ def create_label(owner: str, repo: str, body: LabelCreateBody, user: dict = Depe
     _color = (body.color or "").strip().lstrip("#")
     if _pflag(p, "LABEL_COLOR_PREFIX_HASH"):
         _color = f"#{_color}"
-    return _vcs_req(p, "POST", _vcs_url(owner, repo, "/labels", None, p), _repo_token(owner, repo, user, p),
-                    {"name": body.name, "color": _color})
+    try:
+        return _vcs_req(p, "POST", _vcs_url(owner, repo, "/labels", None, p), _repo_token(owner, repo, user, p),
+                        {"name": body.name, "color": _color})
+    except HTTPException as e:
+        raise _structured_write_403(e, CAP_LABELS_WRITE, auth_type_of(user), _LABELS_WRITE_ACTION_HINT)
 
 
 # ===================== Milestones ==============
@@ -3229,8 +3924,12 @@ def create_milestone(owner: str, repo: str, body: MilestoneCreateBody,
     payload = {k: v for k, v in
                {"title": body.title, "description": body.description,
                 "due_on": due_on}.items() if v != ""}
-    data = _vcs_req(p, "POST", _vcs_url(owner, repo, "/milestones", None, p),
-                    _repo_token(owner, repo, user, p), payload)
+    try:
+        data = _vcs_req(p, "POST", _vcs_url(owner, repo, "/milestones", None, p),
+                        _repo_token(owner, repo, user, p), payload)
+    except HTTPException as e:
+        raise _structured_write_403(e, CAP_MILESTONES_WRITE, auth_type_of(user),
+                                    _MILESTONE_WRITE_ACTION_HINT)
     # Issue #3281（含 #3283）：GitCode/Gitee 上游 POST 响应不回显 due_on（恒 null，
     # 落库实为成功）——返回前回读补真实 due_on，与 list/detail 口径一致。
     if (_pflag(p, "MILESTONE_DUE_ON_REQUIRED") and isinstance(data, dict)
@@ -3312,8 +4011,14 @@ def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBo
                     "code": 400,
                     "message": (f"更新里程碑 #{number} 需回填 due_on，但读回 due_on 为空"
                                 f"（该里程碑从未设置截止日）；请显式传 due_on。")})
-    data = _vcs_req(p, "PATCH", _vcs_url(owner, repo, f"/milestones/{number}", None, p),
-                    _repo_token(owner, repo, user, p), payload)
+    try:
+        data = _vcs_req(p, "PATCH", _vcs_url(owner, repo, f"/milestones/{number}", None, p),
+                        _repo_token(owner, repo, user, p), payload)
+    except HTTPException as e:
+        # PR #3462 审查 CS1-11：update 与 create 同口径，上游 403 补齐
+        # required_permission / upgrade_path / auth_type（凭据失效类原样返回）。
+        raise _structured_write_403(e, CAP_MILESTONES_WRITE, auth_type_of(user),
+                                    _MILESTONE_WRITE_ACTION_HINT)
     # Issue #2996：写后读回校验 due_on 落库（GitCode/GitHub 实证开关；v5 响应不回显），
     # 响应回显落库值；上游静默忽略 → 422；回读上游故障 → 502（update 有幂等键可重放）。
     data = _verify_milestone_due_on(owner, repo, user, p, data, due_on, number=number)
@@ -3458,6 +4163,7 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
     # Issue #4844：归并/转交建单（cross_link / source_repo+source_issue）时由服务端回填
     # 来源链接 `owner/repo#N`——来源仓身份取会话 token 的 repo_key，不采信客户端自称。
     _guard_ctx = _release_guard_reject(user, operation="issues create", body=_body,
+                                       operation_kind="issues_create",
                                        allow_cross_issue=body.allow_cross_issue,
                                        owner=owner, repo=repo, provider=p,
                                        source_repo=body.source_repo,
@@ -3478,12 +4184,15 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
         _url = _issue_write_url(owner, repo, None, p)
     else:
         _url = _vcs_url(owner, repo, "/issues", None, p)
-    resp = _vcs_req(p, "POST", _url, _repo_token(owner, repo, user, p), payload)
+    # 设负责人属代执行写回：平台 agent 必须绑定机器人身份写回（Issue #6648）。
+    _delegated_fields = (["assignee"]
+                         if (_is_delegated_agent_caller(user) and body.assignee) else [])
+    _write_token = _delegated_write_token(user, owner, repo, p, _delegated_fields)
+    resp = _vcs_req(p, "POST", _url, _write_token, payload)
     # Issue #453 代发台账（S12 写入点1）：建 Issue 入账，webhook 回流按编号对账
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        _rk = to_repo_key(f"{owner}/{repo}", p)
+        _rk = _repo_key_for(p, owner, repo)
         _cid = extract_content_id(resp, "issue")
         record_outbound(p, _rk, "issue", _cid, issue_number=_cid,
                         content_hash=content_hash_md5(_body))
@@ -3500,14 +4209,13 @@ def _platform_issue_sync_gap(owner: str, repo: str, number, provider: str) -> di
     只读台账，不写仓库级 VCS 台账（与 Issue #3759 用户态读路径口径一致）。
     """
     try:
-        from src.kernel.repo_key import to_repo_key
         from src.domains.runtime.vcs.issue_sync_gap import platform_issue_row
         # Issue #6086 复审：按 `_repo_keys_of` 的多平台别名超集查台账（gitcode/
         # github/gitee/gitlab 镜像仓、跨 provider 行），避免只查 token 派生的单键
         # 漏判同步缺口。provider 前缀即权威时该 helper 同样收敛为单键。
         from src.domains.runtime.routes.issues import _repo_keys_of
 
-        repo_key = to_repo_key(f"{owner}/{repo}", provider=provider)
+        repo_key = _repo_key_for(provider, owner, repo)
         row = platform_issue_row(_repo_keys_of(owner, repo) or [repo_key], number)
     except Exception as exc:  # noqa: BLE001 - 判定失败按普通 404 处理，不改变原语义
         log.warning(f"git-repo issues sync-gap check failed {owner}/{repo}#{number}: {exc}")
@@ -3542,12 +4250,11 @@ def _record_platform_fallback_comment(owner: str, repo: str, number, body_text: 
     与真实 webhook 评论可区分，也不会触发流水线派发（仅写 events 表）。
     """
     from datetime import datetime, timezone
-    from src.kernel.repo_key import to_repo_key
     from src.domains.runtime.event_store import append_event
 
     # 台账可能命中多平台别名行（如请求 github 仓、台账行在 gitcode），优先写入
     # 命中的同一条 repo_key，保证降级评论与平台台账行同键、后续可读。
-    repo_key = repo_key or to_repo_key(f"{owner}/{repo}", provider=provider)
+    repo_key = repo_key or _repo_key_for(provider, owner, repo)
     _actor = str((user or {}).get("username") or (user or {}).get("login") or "unknown")
     _ts = datetime.now(timezone.utc).isoformat()
     _seq = int(append_event(
@@ -3634,6 +4341,7 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     _body = body.body or ""
     # Issue #2225：发布前一致性断言——目标 Issue / 正文主语与当前会话任务不一致 → 409。
     _release_guard_reject(user, operation=f"issues update #{number}", target_issue=number,
+                          operation_kind="issues_update", target_ident=str(number),
                           body=_body, allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
     # 端到端全 AI：agent 只能改元数据 + 追加正文；state 变更与正文改写在本端点拒绝
@@ -3641,6 +4349,11 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     _is_agent = _is_agent_caller(user)
     if _is_agent and str(body.state or "").strip():
         raise _agent_issue_state_denied(number)
+    # 代执行写回字段（打标/设负责人）：平台 agent 必须绑定机器人身份写回。
+    _delegated = _is_delegated_agent_caller(user)
+    _delegated_fields = [name for name, val in (("labels", body.labels),
+                                                ("assignee", body.assignee))
+                         if _delegated and val]
     # Issue #4318：更新前读回当前 body——回填原文（与现值一致）时跳过 body 字段，
     # 只提交元数据，避免整体覆盖语义下水印 `<!-- grape-auto-comment -->` 逐次叠加。
     _pre_issue = None
@@ -3758,14 +4471,15 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
             _before_ms_num = int(_before_raw) if _before_raw is not None else None
         except (TypeError, ValueError):
             _before_ms_num = None
+    # 代执行写回只认机器人凭据：机器人不可用即失败，不回退到成员个人 token。
+    _write_token = _delegated_write_token(user, owner, repo, p, _delegated_fields)
     resp = _vcs_req(p, "PATCH", _issue_write_url(owner, repo, number, p),
-                    _repo_token(owner, repo, user, p), payload)
+                    _write_token, payload)
     # Issue #453 代发台账（S14 编辑回声）：代编辑正文无 comment_id，按 (repo+指纹) 记账；
     # S19：非 body 修改（assignee/labels/state）记 issue_meta（编号键）——元数据回声对账
     try:
         from src.kernel.outbound_ledger import record_outbound, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        _rk = to_repo_key(f"{owner}/{repo}", p)
+        _rk = _repo_key_for(p, owner, repo)
         if _body:
             record_outbound(p, _rk, "issue_edit", str(number),
                             issue_number=str(number), content_hash=content_hash_md5(_body))
@@ -3869,6 +4583,7 @@ def close_issue(owner: str, repo: str, number: int | str, user: dict = Depends(g
     # 绑定复用 release_guard（Issue #2225/#4933 同一口径：同链/跨单显式授权仍可放行），
     # 与 PATCH 的 state 通道分开——agent 没有改 state=reopen 的能力。
     _release_guard_reject(user, operation=f"issues close #{number}", target_issue=number,
+                          operation_kind="issues_close", target_ident=str(number),
                           owner=owner, repo=repo, provider=p)
     if _is_agent_caller(user):
         log.info(
@@ -4123,6 +4838,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT)
     _guard_ctx = _release_guard_reject(user, operation=f"issues comment #{number}",
                                        target_issue=number,
+                                       operation_kind="issues_comment", target_ident=str(number),
                                        body=body.body or "",
                                        allow_cross_issue=body.allow_cross_issue,
                                        owner=owner, repo=repo, provider=p,
@@ -4130,9 +4846,10 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
                                        source_issue=body.source_issue,
                                        cross_link=body.cross_link)
     _comment_body = _with_cross_repo_source(body.body or "", _guard_ctx)
+    _token = _repo_token(owner, repo, user, p)
     try:
         resp = _vcs_req(p, "POST", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
-                        _repo_token(owner, repo, user, p), {"body": _comment_body})
+                        _token, {"body": _comment_body})
     except HTTPException as _exc:
         # Issue #6086：平台台账有、VCS 侧缺号 → 可机读 404；显式开启降级时把评论
         # 落到平台事件流（内容不丢，返回 degraded=true），不伪造 VCS 写入成功。
@@ -4166,6 +4883,21 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
                     }
                 raise _vcs_issue_missing_exception(_exc, _gap, number)
         raise
+    # Issue #6584：Issue 评论通道同样要求「返回 id 后按 id 回读得到」才算成功；
+    # 回读不到即 502，禁止把上游 2xx 当成已落库。
+    _comment_id = _comment_readback_id(resp)
+    if not _comment_id:
+        raise HTTPException(status_code=502,
+                            detail=_pull_comment_unverified_detail(resp, "issue", number))
+    _readback = _readback_comment_by_id(p, owner, repo, number, "issues",
+                                        _comment_id, _token)
+    if _readback is None:
+        log.warning(f"Issue #6584 issue comment create readback failed on "
+                    f"{owner}/{repo}#{number} id={_comment_id}")
+        raise HTTPException(status_code=502, detail=_comment_not_persisted_detail(
+            "issue", number, _comment_id, fallback={"used": False,
+                                                    "target_object": "issue"},
+            upstream=resp))
     # Issue #453 代发台账（S12 写入点1）：评论入账，webhook 回流按评论 ID 对账。
     # 写侧语义净化（issue-comment-resume-outbound-ledger-fix-design.md §2.2）：台账本质是「系统自回帖
     # 回声抑制」。讨论区经 chat agent 会话（agent_type=chat，_repo_token 解析为**用户 token**）代发的评论
@@ -4175,8 +4907,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     if user.get("agent_type") != "chat":
         try:
             from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
-            from src.kernel.repo_key import to_repo_key
-            _rk = to_repo_key(f"{owner}/{repo}", p)
+            _rk = _repo_key_for(p, owner, repo)
             record_outbound(p, _rk, "issue_comment", extract_content_id(resp, "issue_comment"),
                             issue_number=str(number), content_hash=content_hash_md5(_comment_body),
                             actor_identity=user.get("username") or "")
@@ -4194,6 +4925,7 @@ def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: s
     _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT_EDIT)
     _guard_ctx = _release_guard_reject(user, operation=f"issues comment #{number}",
                                        target_issue=number,
+                                       operation_kind="issues_comment", target_ident=str(number),
                                        body=body.body or "",
                                        allow_cross_issue=body.allow_cross_issue,
                                        owner=owner, repo=repo, provider=p,
@@ -4244,12 +4976,13 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
     _body = body.body or ""
     related = list(body.related_issue_nums or [])
+    _explicit_related = list(related)
     # Issue #2225：发布前一致性断言——PR 标题/正文主语/关联 Issue 与当前会话任务不一致 → 409。
     _release_guard_reject(user, operation="pulls create", title=body.title or "",
-                         body=_body, related_issue_nums=related,
+                          operation_kind="pulls_create",
+                          body=_body, related_issue_nums=related,
                           allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
-
     # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。
     # Issue #728：自动关联走上下文过滤层——调用方未显式传 related_issue_nums 且
 
@@ -4266,6 +4999,11 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     if not related and _body:
         from src.domains.runtime.vcs.issue_ref_filter import extract_related_issue_nums
         related = extract_related_issue_nums(_body)
+    # Issue #4951：关闭集合只采纳调用方的显式意愿——显式 related_issue_nums，或正文里
+    # 声明式引用（Closes/Fixes/关联 #N）。正文顺带提及的 #N 只是关联背景，不进入关闭
+    # 集合，避免「正文提一句 → 合入误关」。
+    from src.domains.runtime.vcs.issue_ref_filter import extract_declarative_issue_nums
+    _close_issues = _explicit_related or extract_declarative_issue_nums(_body)
     # Issue #1739：关联 Issue 的同一流水线 qa 最新结论为 fail 时，不得因建 PR 自动关闭
     # Issue（GitCode close_related_issue 会在合入时关闭关联 Issue）——强制关闭开关为 false，
     # 并在 Issue 上标注 QA 失败原因与 PR，便于回流修复；门禁异常 fail-open 保持原行为。
@@ -4277,9 +5015,8 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     if related:
         try:
             from src.api.qa_gate import collect_qa_failures
-            from src.kernel.repo_key import to_repo_key
 
-            _qa_rk = to_repo_key(f"{owner}/{repo}", p)
+            _qa_rk = _repo_key_for(p, owner, repo)
             _qa_failures = collect_qa_failures(_qa_rk, related)
             if _qa_failures:
                 _auto_close = False
@@ -4318,7 +5055,9 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
         # 上游 payload 的唯一来源，漏了这行字段到不了 VCS 且不报错。
         "prune_source_branch": body.prune_source_branch,
     }
-    payload = translate_inbound(p, "pulls", "create", neutral, {"owner_repo": f"{owner}/{repo}"})
+    payload = translate_inbound(p, "pulls", "create", neutral,
+                                {"owner_repo": f"{owner}/{repo}",
+                                 "close_issue_nums": _close_issues})
     _pull_url = _vcs_url(owner, repo, "/pulls", None, p)
     _pull_tok = _repo_token(owner, repo, user, p)
     try:
@@ -4348,6 +5087,20 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
             raise
         log.warning(f"create_pull: bot token 403 for {owner}/{repo}, retrying as task initiator identity")
         resp = _vcs_req(p, "POST", _pull_url, _ut, payload)
+    # Issue #4951：平台会独立扫描 PR 正文把 `#N` 纳入 e2e_issues，显式关联场景下这些
+    # 越界条目必须让调用方可见——响应加 `unexpected_related_issues`，不做静默剔除，
+    # 以免改变上游已落库的关联语义。
+    if isinstance(resp, dict) and isinstance(resp.get("e2e_issues"), list):
+        from src.domains.runtime.vcs.issue_ref_filter import extract_e2e_issue_nums
+
+        _expected = {int(n) for n in (_explicit_related or related)
+                     if str(n).lstrip("#").isdigit()}
+        _unexpected = [n for n in extract_e2e_issue_nums(resp.get("e2e_issues"))
+                       if n not in _expected]
+        if _unexpected:
+            resp["unexpected_related_issues"] = _unexpected
+            log.warning(f"pulls create {owner}/{repo}: platform linked unexpected "
+                        f"issues {_unexpected} beyond request scope {sorted(_expected)}")
     # Issue #1739：QA 失败被门禁拦截时，在建 PR 成功后补充 Issue 标注（关联本次 PR）。
     # 多 Issue PR：每个 qa 失败的关联 Issue 都要标注，不能只标首个。
     if _qa_failures and _qa_rk:
@@ -4367,8 +5120,7 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     # QA，不受影响；外部用户建的 PR 无记录 → 放行（判定逻辑不变）。
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr", extract_content_id(resp, "issue"),
+        record_outbound(p, _repo_key_for(p, owner, repo), "pr", extract_content_id(resp, "issue"),
                         issue_number=extract_content_id(resp, "issue"),
                         origin_task=str((user or {}).get("session_key") or ""),
                         content_hash=content_hash_md5(_body) if _body else "")
@@ -4384,7 +5136,7 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
 
             _pr_s = str(_ecid(resp, "issue") or "").strip()
             if _pr_s.isdigit():
-                register_pending_close(_to_rk(f"{owner}/{repo}", p), int(_pr_s), related)
+                register_pending_close(_to_rk(f"{owner}/{repo}", p), int(_pr_s), _close_issues)
             else:
                 log.warning(f"pr auto-close: create_pull response missing PR number "
                             f"{owner}/{repo}, defer registration skipped")
@@ -4635,6 +5387,8 @@ def _refresh_mergeable_after_head_sync(owner: str, repo: str, number, token: str
 def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_current_user_or_api_key),
                  p: str = Depends(_provider)):
     _token = _repo_token(owner, repo, user, p)
+    # POST 但只读上游（重读 PR 详情 + 本地 head 同步）：关联仓按 read 放行，其余写面不放开。
+    _capability_guard(owner, repo, user, p, CAP_READ)
     _detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
     if not isinstance(_detail, dict):
         return _detail
@@ -4679,7 +5433,12 @@ def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_cu
     return _detail
 
 
-@router.patch("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_update", summary="Update pull request", description="Updates a pull request (title/body/labels/state). `state` accepts open/closed and is forwarded to the provider PATCH body (empty = unchanged); providers without state semantics keep returning the unchanged pull request.", openapi_extra=_write_idempotency_contract())
+@router.patch("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_update", summary="Update pull request",
+              description=("Updates a pull request (title/body/labels/state). `state` accepts open/closed and "
+                           "is forwarded to the provider PATCH body (empty = unchanged); providers without "
+                           "state semantics keep returning the unchanged pull request. "
+                           + _agent_pull_update_scope_note()),
+              openapi_extra=_pulls_update_openapi_extra())
 def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
                 user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #4439：PR body 不再追加 grape-auto-comment 标记——写入 body 与入参
@@ -4687,32 +5446,49 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # 永远带标记）。pull_request_updated 回声判定走 outbound_ledger 台账编号键
     # 对账（本函数下方记 "pr" 台账），不依赖正文标记；存量带标记正文的对账
     # 兼容见 outbound_ledger.strip_marker / content_hash_md5（保持不动）。
-    _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
+    # 能力按字段面收窄为 pulls:update：关联仓放行本任务 PR 的 title/body，建 PR / 合并仍
+    # 走 pulls:write（关联仓不授权）。下方字段白名单与归属判定在同一请求内继续收口。
+    _capability_guard(owner, repo, user, p, CAP_PULLS_UPDATE)
     _body = body.body or ""
-    # Issue #6025：会话 token 走字段受限写通道——只允许白名单内字段
-    # （`_AGENT_PR_UPDATABLE_FIELDS` = body/title/labels）；state（PR 关闭/重开）仍属
-    # 敏感字段，命中即结构化 403（不静默丢弃）。非法 state 由下方 B3② 校验统一
-    # 返回本地 400（对 agent 而言 403 前置，该 400 分支对 agent 不可达，人机口径一致）。
+    # Issue #6025：会话 token 走字段受限写通道——只有 `_AGENT_PR_UPDATABLE_FIELDS`
+    # 内的字段下发上游。用户级字段各有专用 403（reason/required_credential/next_step）：
+    # labels（标签，Issue #6383 按 Spec v2 收回）、state（关闭/重开）、
+    # allow_cross_issue（跨单写入的显式旁路，Issue #6383）。
+    # 非法 state 由下方 B3② 校验统一返回本地 400（对 agent 而言 403 前置，该 400 分支
+    # 对 agent 不可达，人机口径一致）。
+    _is_agent = _is_agent_caller(user)
     _state = (body.state or "").strip().lower()
-    if _is_agent_caller(user):
+    if _is_agent:
         _denied_fields = _agent_pull_denied_fields(body)
         if _denied_fields:
             raise _agent_pull_update_denied(number, _denied_fields)
+        if body.allow_cross_issue:
+            raise _agent_pull_cross_issue_denied(number)
         if _state:
             raise _agent_pull_state_denied(number)
+        if "labels" in body.model_dump(exclude_defaults=True):
+            raise _agent_pull_update_denied(number, ["labels"])
     # Issue #6025 QA R1（受控执行）：agent 路径补「本链 PR 目标绑定」——与 merge_pull
     # 同款：先取 PR 详情，把 PR 关联 Issue 号（显式 issues 关联优先，无则回退 body 的
     # #N）传给一致性断言。非本链 PR（关联 Issue 不含当前任务 Issue 且无锚点命中）→
-    # 409 中止，tk_ 不能再改本仓任意 PR 的 title/labels/body。
+    # 409 中止，tk_ 不能再改本仓任意 PR 的 title/body（labels 自 #6383 起归用户级）。
     _pr_detail = None
-    if _is_agent_caller(user):
+    if _is_agent:
         _pr_detail = _fetch_pull_detail(owner, repo, number, p,
                                         _repo_token(owner, repo, user, p))
     # Issue #2225：发布前一致性断言（PR 标题/正文主语与当前会话任务一致）。
+    # 会话通道不传 allow_cross_issue：该开关会让断言整体短路（#6383 起上面已 403）。
     _release_guard_reject(user, operation=f"pulls update #{number}", title=body.title or "",
-                         body=_body, related_issue_nums=_pr_linked_issue_nums(_pr_detail),
-                          allow_cross_issue=body.allow_cross_issue,
+                          operation_kind="pulls_update", target_ident=str(number),
+                          body=_body, related_issue_nums=_pr_linked_issue_nums(_pr_detail),
+                          allow_cross_issue=False if _is_agent else body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
+    # Issue #6383：归属判定——断言只拦「声明了他号」的 PR，未声明关联 Issue 且台账无
+    # 来源任务的 PR 仍会被上面放行，这里把会话写面收回到本任务 PR。
+    if _is_agent:
+        _foreign = _agent_pull_foreign_denial(user, p, owner, repo, number, _pr_detail)
+        if _foreign is not None:
+            raise _foreign
     # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。
     # Issue #581：labels 双通道适配（GitHub→数组 / GitCode→逗号字符串透传）；空值过滤语义不变。
     # GitHub "Update a pull request" 端点不接受 labels 字段（真实调用 422），PR 标签
@@ -4740,8 +5516,7 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # Issue #453 台账（S25，第十一轮补漏）：agent 改 PR → pull_request_updated 回声对账
     try:
         from src.kernel.outbound_ledger import record_outbound, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr", str(number),
+        record_outbound(p, _repo_key_for(p, owner, repo), "pr", str(number),
                         issue_number=str(number),
                         content_hash=content_hash_md5(_body) if _body else "")
     except Exception as _e:
@@ -4782,8 +5557,7 @@ def unlink_pull_issue(owner: str, repo: str, number: int, issue_number: int,
     # Issue #453 台账（对齐 update_pull：PR 变更入账，best-effort 不阻断）
     try:
         from src.kernel.outbound_ledger import record_outbound
-        from src.kernel.repo_key import to_repo_key
-        record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr", str(number),
+        record_outbound(p, _repo_key_for(p, owner, repo), "pr", str(number),
                         issue_number=str(issue_number))
     except Exception as _e:
         log.warning(f"outbound_ledger record (unlink_pull_issue) failed: {_e}")
@@ -4793,7 +5567,11 @@ def unlink_pull_issue(owner: str, repo: str, number: int, issue_number: int,
 
 def _fetch_pull_detail(owner: str, repo: str, number: int, p: str,
                        token: str) -> dict | None:
-    """best-effort 取 PR 详情：成功返回 dict，上游异常返回 None（fail-open 放行）。
+    """best-effort 取 PR 详情：成功返回 dict，上游异常返回 None。
+
+    合入门禁对该 None fail-open（不破坏合入可用性）；PR 归属判定 fail-closed
+    （见 ``_agent_pull_foreign_denial``，A9）。
+
 
     供合入门禁与 base 快照复用同一次响应，避免合入路径重复 GET 同一 PR。
     """
@@ -4806,29 +5584,41 @@ def _fetch_pull_detail(owner: str, repo: str, number: int, p: str,
         return None
 
 
+def _pr_own_issue_num(pr_detail) -> int:
+    """PR 自身实现的 Issue 号（head 分支 ``feat/issue-N``）；解析不到返回 0。"""
+    if not isinstance(pr_detail, dict):
+        return 0
+    _ref, _ = _pull_head_value(pr_detail)
+    _m = _re.search(r"feat/issue-(\d+)", _ref or "")
+    return int(_m.group(1)) if _m else 0
+
+
 def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
                        repo_key: str, pr_detail: dict | None = None,
                        detail_loaded: bool = False) -> None:
     """合入前 QA 结论门禁（Issue #1739）：qa 最新结论 fail 时标注并 409 阻断。
 
-    - 关联来源 = PR body 的 #N 引用 + PR 详情 ``issues`` 关联（``inner_issue_nums``
-      显式关联的 PR body 可能不含 #N，只读 body 会被绕过）；
-    - 多 Issue PR 逐一校验并标注全部失败 Issue；
+    - 关联集合只认显式 issues 关联、PR 自身 Issue（head=``feat/issue-N``）与
+      声明式正文（fixes/closes/修复/关联/关闭 #N）；引用性提及不参与门禁（Issue #6585）；
+    - 被审 head 与 PR 当前 head 不一致 / 任一侧缺失 → stale，fail-open 放行并留痕；
+    - 仅「显式关联 + 被审 head == 当前 head + verdict=fail」三者同时成立才拦截；
     - ``pr_detail``/``detail_loaded``：复用调用方已取得的 PR 详情，避免重复请求；
-    - 仅本门禁自身的 409 才阻断合入；查询异常（PR 详情 404/502 等）fail-open，
-      不破坏合入可用性。
+    - 查询异常（PR 详情 404/502 等）fail-open，不破坏合入可用性。
     """
     from src.api.merge_gate import record_gate_log
     from src.api.qa_gate import annotate_qa_failures, collect_qa_failures
-    from src.kernel.repo_key import to_repo_key
-    from src.domains.runtime.vcs.issue_ref_filter import extract_related_issue_nums
+    from src.domains.runtime.vcs.issue_ref_filter import (
+        extract_declarative_issue_nums,
+    )
+    from src.kernel.sha_snapshot import same_commit
 
     _failures: list[dict] = []
+    _current_head = ""
     try:
         _pr = pr_detail if detail_loaded else _fetch_pull_detail(
             owner, repo, number, p, token)
         _pr_body = ""
-        _rel_nums = []
+        _rel_nums: list[int] = []
         if isinstance(_pr, dict):
             _pr_body = str(_pr.get("body") or _pr.get("description") or "")
             _linked = _pr.get("issues")
@@ -4837,39 +5627,91 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
                     _n = _it.get("number") if isinstance(_it, dict) else None
                     if isinstance(_n, int) and _n > 0:
                         _rel_nums.append(_n)
-        # Issue #2429：显式 issues 关联是本 PR 的权威 Issue 链；此时不再叠加 body
-        # 里的自然语言 #N，避免“同 Issue #214 / 参考 #178”这类交叉引用把其他
-        # Issue 的历史归档结论带入当前 PR 的合入门禁。无显式关联时才回退 body。
-        if _pr_body and not _rel_nums:
-            _rel_nums.extend(extract_related_issue_nums(_pr_body))
-        _rel_nums = list(dict.fromkeys(_rel_nums))  # 去重且保序
+            _, _current_head = _pull_head_value(_pr)
+        # Issue #6585：显式关联优先。无显式关联时取 PR 自身 Issue；仍无则只解析
+        # 声明式正文。正文全文 #N 回退会把「参照 #N」这类背景引用误当关联单，
+        # 让无关 Issue 的旧 fail 结论拦住干净 PR。
+        if not _rel_nums:
+            _own = _pr_own_issue_num(_pr)
+            if _own:
+                _rel_nums.append(_own)
+            elif _pr_body:
+                _rel_nums.extend(extract_declarative_issue_nums(_pr_body))
+        _rel_nums = list(dict.fromkeys(_rel_nums))
         if _rel_nums:
-            _failures = collect_qa_failures(to_repo_key(f"{owner}/{repo}", p), _rel_nums)
+            _failures = collect_qa_failures(_repo_key_for(p, owner, repo), _rel_nums)
     except Exception as _e:
         log.warning(f"qa gate: merge pre-check failed (fail-open) {owner}/{repo}#{number}: {_e}")
         return
     if not _failures:
         return
-    _qa_rk = to_repo_key(f"{owner}/{repo}", p)
+    _qa_rk = _repo_key_for(p, owner, repo)
+    # Issue #6585：逐单比对被审 head 与 PR 当前 head。rebase 后旧 head 的 fail
+    # 不再拦截；head 缺失（老事件无该字段/上游未给）按 stale-unknown 放行。
+    _blocking: list[dict] = []
+    _stale: list[dict] = []
+    for _f in _failures:
+        _info = _f.get("info") or {}
+        _reviewed = str(_info.get("reviewed_head") or "").strip()
+        if not _reviewed or not _current_head:
+            _stale.append({"issue": _f["issue"], "seq": _info.get("event_seq"),
+                           "reviewed_head": _reviewed, "current_head": _current_head,
+                           "stale": "unknown"})
+        elif not same_commit(_reviewed, _current_head):
+            _stale.append({"issue": _f["issue"], "seq": _info.get("event_seq"),
+                           "reviewed_head": _reviewed, "current_head": _current_head,
+                           "stale": "head_mismatch"})
+        else:
+            _blocking.append(_f)
+    if _stale:
+        record_gate_log(repo_key, number, "pre_merge_qa", "stale_passed",
+                        {"stale_issues": _stale})
+        log.info(f"qa gate: stale qa conclusion not blocking merge "
+                 f"{owner}/{repo}#{number}: reviewed_head="
+                 f"{_stale[0]['reviewed_head'] or '-'} current_head="
+                 f"{_current_head or '-'} issues="
+                 f"{[s['issue'] for s in _stale]}")
+    if not _blocking:
+        return
+    _failures = _blocking
     annotate_qa_failures(_qa_rk, _failures, pr_number=number)
     _first = _failures[0]
+    _reviewed_head = str((_first.get("info") or {}).get("reviewed_head") or "").strip()
+    _verdict_source = str((_first.get("info") or {}).get("verdict_source") or "")
     record_gate_log(repo_key, number, "pre_merge_qa", "blocked",
                     {"qa_failed": {"issue": _first["issue"],
                                    "event_seq": _first["info"].get("event_seq"),
-                                   "status": _first["info"].get("status")},
+                                   "status": _first["info"].get("status"),
+                                   "verdict_source": _verdict_source,
+                                   "reviewed_head": _reviewed_head,
+                                   "current_head": _current_head},
                      "qa_failed_issues": [f["issue"] for f in _failures]})
     _all_ids = ", ".join(f"#{f['issue']}" for f in _failures)
+    _sha_text = (f"reviewed_head={_reviewed_head or '-'} "
+                 f"current_head={_current_head or '-'}")
     raise HTTPException(status_code=409, detail={
         "code": 409,
         "message": (f"merge blocked by QA gate (Issue #1739): latest qa conclusion "
                     f"is fail for issue(s) {_all_ids} "
-                    f"(seq={_first['info'].get('event_seq')}); "
+                    f"(seq={_first['info'].get('event_seq')}, "
+                    f"source={_verdict_source or '-'}); {_sha_text}; "
                     f"fix and re-run qa before merge. reason: "
                     f"{(_first['info'].get('reason') or '')[:200]}"),
+        "reason": "qa_gate_fail",
+        "issue_number": _first["issue"],
+        "seq": _first["info"].get("event_seq"),
+        "verdict_source": _verdict_source,
+        "reviewed_head": _reviewed_head,
+        "current_head": _current_head,
+        "stale": False,
+        "verdict": "fail",
         "gate": {"phase": "pre_merge_qa", "issue": _first["issue"],
                  "issues": [f["issue"] for f in _failures],
                  "event_seq": _first["info"].get("event_seq"),
-                 "status": _first["info"].get("status")}})
+                 "status": _first["info"].get("status"),
+                 "verdict_source": _verdict_source,
+                 "reviewed_head": _reviewed_head,
+                 "current_head": _current_head}})
 
 
 # ===================== Issue #2492：rebase 合入失败的中文结构化提示 =====================
@@ -4940,6 +5782,122 @@ def _rebase_merge_failure(exc: HTTPException, owner: str, repo: str,
     })
 
 
+def _merge_terminal_verdict(p: str, owner: str, repo: str, number: int,
+                            pr_detail) -> str:
+    """合入回执终裁词：关联 Issue 的 QA 结论全 pass → 通过；否则按合入事实记已合入。
+
+    合入路径只保证「没有 QA fail」（``_pre_merge_qa_gate`` 在此前已放行），不保证
+    确实存在一条 pass——没有 QA 结论的纯人工合入不能写成「通过」。
+    """
+    from src.domains.runtime.pipeline.verdict_comment import (
+        VERDICT_MERGED, VERDICT_PASS, verdict_from_qa)
+    try:
+        from src.api.qa_gate import latest_qa_event
+        _rk = _repo_key_for(p, owner, repo)
+        _seen = False
+        for _issue in _pr_linked_issue_nums(pr_detail):
+            _info = latest_qa_event(_rk, _issue)
+            if not _info:
+                continue
+            _seen = True
+            if verdict_from_qa(_info.get("status", ""), _info.get("result", ""),
+                               _info.get("structured")) != VERDICT_PASS:
+                return VERDICT_MERGED
+        if _seen:
+            return VERDICT_PASS
+    except Exception as _e:  # noqa: BLE001 - 结论读取失败按合入事实记已合入
+        log.warning(f"Issue #6584 merge terminal verdict lookup failed "
+                    f"{owner}/{repo}#{number}: {_e}")
+    return VERDICT_MERGED
+
+
+def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
+                                reviewed_head: str, merge_head: str, token: str,
+                                verdict: str | None = None) -> dict:
+    """合入后补发终裁评论（Issue #6584）；失败返回结构化原因，不抛错吞掉。
+
+    正文由 ``pipeline.verdict_comment`` 统一构造（verdict/reviewed_head/merge_head
+    与幂等标记）。``reviewed_head``/``merge_head`` 为空时不发送——缺 head 的终裁
+    评论无法取证，宁可结构化报告失败也不落一条空凭据。PR 评论通道 404/405 时先解析
+    唯一关联 Issue 再回退（Issue #6615：PR 与 Issue 号段独立，同号回退会写错对象），
+    并显式标注 ``target_object=issue`` / ``cross_issue=true``；无关联或歧义 fail-closed。
+    """
+    from src.domains.runtime.pipeline.verdict_comment import (
+        VERDICT_PASS, build_verdict_body)
+    _reviewed = str(reviewed_head or "").strip()
+    _merged = str(merge_head or "").strip()
+    if not _reviewed or not _merged:
+        return {"ok": False, "stage": "identity",
+                "reason": "missing_verdict_heads",
+                "message": "reviewed_head/merge_head 为空，未发送终裁评论（须含可取证 head）",
+                "reviewed_head": _reviewed, "merge_head": _merged}
+    body = build_verdict_body(number, str(verdict or "").strip() or VERDICT_PASS,
+                              _reviewed, _merged)
+    primary_scope = _pull_comment_primary_scope(p)
+    comments_path = f"/{_pr_comment_endpoint(p)}/{number}/comments"
+    can_fallback = _pr_comment_endpoint(p) != "issues"
+    target_scope = primary_scope
+    target_number = number
+    fallback = {"used": False, "target_object": "pull_request", "number": number}
+    try:
+        resp = _vcs_req(p, "POST", _vcs_url(owner, repo, comments_path, None, p),
+                        token, {"body": body})
+    except HTTPException as exc:
+        status = getattr(exc, "status_code", None)
+        if not (can_fallback and status in (404, 405)):
+            return {"ok": False, "stage": "create", "http_status": status,
+                    "reason": "verdict_comment_create_failed",
+                    "message": str(getattr(exc, "detail", exc))[:400],
+                    "fallback": fallback}
+        _linked, _lookup_status, _lookup_err = _resolve_pull_linked_issue(
+            p, owner, repo, number, token)
+        if _lookup_err is not None:
+            return {"ok": False, "stage": "fallback_lookup", "http_status": status,
+                    "lookup_status": _lookup_status,
+                    "reason": "verdict_comment_linked_issue_unresolved",
+                    "message": ("PR detail fetch failed; fail-closed, no verdict "
+                                "comment written"),
+                    "fallback": fallback}
+        if _linked is None:
+            return {"ok": False, "stage": "fallback_lookup", "http_status": status,
+                    "reason": "verdict_comment_no_linked_issue",
+                    "message": ("no unambiguous linked Issue; fallback to "
+                                "/issues/{PR number}/comments forbidden"),
+                    "fallback": fallback}
+        target_scope = "issues"
+        target_number = _linked
+        fallback_path = f"/issues/{_linked}/comments"
+        fallback = {"used": True, "from": "pull_request", "to": "issue",
+                    "target_object": "issue", "number": _linked,
+                    "http_status": status, "cross_issue": True}
+        log.warning(f"Issue #6584/#6615 merge verdict comment {status} on {comments_path} "
+                    f"→ explicit cross-object fallback to {fallback_path}")
+        try:
+            resp = _vcs_req(p, "POST", _vcs_url(owner, repo, fallback_path, None, p),
+                            token, {"body": body})
+        except HTTPException as exc2:
+            return {"ok": False, "stage": "create_fallback",
+                    "http_status": getattr(exc2, "status_code", None),
+                    "reason": "verdict_comment_fallback_failed",
+                    "message": str(getattr(exc2, "detail", exc2))[:400],
+                    "fallback": fallback}
+    comment_id = _pull_comment_numeric_id(resp)
+    if comment_id is None:
+        return {"ok": False, "stage": "identity", "reason": "unverified_comment_id",
+                "message": "上游合并后评论创建未返回数字 note_id",
+                "upstream_response": _redact_upstream_snippet(resp),
+                "fallback": fallback}
+    readback = _readback_comment_by_id(p, owner, repo, target_number, target_scope,
+                                       comment_id, token)
+    if readback is None:
+        return {"ok": False, "stage": "readback", "reason": "verdict_comment_not_persisted",
+                "comment_id": str(comment_id),
+                "message": "终裁评论返回 id 但按 id 回读不到",
+                "fallback": fallback}
+    return {"ok": True, "comment_id": str(comment_id),
+            "target_scope": target_scope, "fallback": fallback}
+
+
 @router.put("/{owner}/{repo}/pulls/{number}/merge", operation_id="gitrepo_pulls_merge",
             summary="Merge pull request",
             description="Merges a pull request; returns {merged, sha}. Optional body: merge_method (merge/squash/rebase, default merge) and title (custom merge commit title), passed through to the provider merge endpoint. Upstream failures (e.g. 405 not mergeable) return the upstream status code with the full error message. Issue #2492: merge_method=rebase failures are classified — a rebase conflict returns a Chinese structured detail (reason=rebase_conflict, conflict_commits, suggestion, upstream_message) and any other rebase failure returns a Chinese fallback hint (reason=rebase_failed), both keeping the upstream status code and the raw message in detail.upstream_message; merge/squash failures keep the upstream message untouched. WARNING (live-fire evidence 2026-11-13): an empty body is a REAL merge — GitCode PUT /pulls/{n}/merge with no fields merged the PR with upstream defaults ({merged: true}); there is no dry-run on this endpoint.")
@@ -4964,6 +5922,7 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     # （QA 结论 / merge readiness / 冲突标记扫描对人机一致生效，不因放开权限而放宽）。
     if _is_agent_caller(user):
         _release_guard_reject(user, operation=f"pulls merge #{number}",
+                              operation_kind="pulls_merge", target_ident=str(number),
                               related_issue_nums=_pr_linked_issue_nums(_pr_detail),
                               owner=owner, repo=repo, provider=p)
         _origin = _pr_origin_task(p, owner, repo, number)
@@ -5020,8 +5979,7 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
         # 阻断留痕①（承接 Issue #754）：台账 pr_merge_blocked，best-effort 不影响阻断本身
         try:
             from src.kernel.outbound_ledger import record_outbound
-            from src.kernel.repo_key import to_repo_key
-            record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr_merge_blocked", str(number),
+            record_outbound(p, _repo_key_for(p, owner, repo), "pr_merge_blocked", str(number),
                             issue_number=str(number), origin_channel="api")
         except Exception as _le:
             log.warning(f"outbound_ledger record (pr_merge_blocked) failed: {_le}")
@@ -5059,6 +6017,25 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     # 复扫永远与 pre_merge 同结果，检不出旁路）；命中告警+日志（合入已完成无法回滚，
     # 人工裁决），未命中记录 passed。fail-open 不影响返回。
     _merge_sha = resp.get("sha") or "" if isinstance(resp, dict) else ""
+    # Issue #6584：合入回执必须落一条可回读的终裁评论；落评论失败不得静默，
+    # 在响应 verdict_comment 里带出失败阶段与原因（合入本身已成功，不回滚）。
+    _reviewed_head = ""
+    _detail_head = (_pr_detail or {}).get("head") if isinstance(_pr_detail, dict) else None
+    if isinstance(_detail_head, dict):
+        _reviewed_head = str(_detail_head.get("sha") or "")
+    try:
+        _verdict_comment = _post_merge_verdict_comment(
+            p, owner, repo, number, _reviewed_head, str(_merge_sha or ""), _token,
+            verdict=_merge_terminal_verdict(p, owner, repo, number, _pr_detail))
+    except Exception as _vc_e:  # noqa: BLE001 - 合入已完成，评论异常不得回滚/遮蔽回执
+        _verdict_comment = {"ok": False, "stage": "exception",
+                            "reason": "verdict_comment_exception",
+                            "message": str(_vc_e)[:400]}
+    if not _verdict_comment.get("ok"):
+        log.warning(f"Issue #6584 merge verdict comment failed {owner}/{repo}#{number}: "
+                    f"{_verdict_comment}")
+        if isinstance(resp, dict):
+            resp = {**resp, "verdict_comment": _verdict_comment}
     _post = run_post_merge_gate(owner, repo, number, p, _token,
                                 _base_info.get("ref", ""), _base_info.get("sha", ""),
                                 _merge_sha)
@@ -5072,8 +6049,7 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     # 已入账，网关直调路径此处分账）
     try:
         from src.kernel.outbound_ledger import record_outbound
-        from src.kernel.repo_key import to_repo_key
-        record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr_merge", str(number),
+        record_outbound(p, _repo_key_for(p, owner, repo), "pr_merge", str(number),
                         issue_number=str(number))
     except Exception as _e:
         log.warning(f"outbound_ledger record (merge_pull) failed: {_e}")
@@ -5128,8 +6104,15 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
                          "POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because "
                          "GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires "
                          "commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. "
-                         "Issue #754: GitCode 405 (PR already merged, not reviewable) automatically falls back to "
-                         "POST /issues/{number}/comments (equivalent trace channel, PR-is-issue semantics). "
+                         "Issue #754: GitCode 405 (PR already merged, not reviewable) falls back to the "
+                         "PR's linked Issue comments channel. Issue #6615: the fallback resolves the "
+                         "unique linked Issue from the structured signals the provider returns "
+                         "(issues/inner_issue_nums when present) and the issue-N source branch, "
+                         "plus title #N minus the PR's own number, and never uses the PR number or "
+                         "body #N references; "
+                         "unresolved/ambiguous link returns 422 "
+                         "pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail "
+                         "lookup itself fails) without writing to a same-number Issue. "
                          "Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id "
                          "(note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of "
                          "persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted "
@@ -5145,6 +6128,7 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     # 不做 target 比对：PR 号恒不等于任务 Issue 号，比对无判别力且会误杀全部正常 PR 评论；
     # 伪造跨 Issue 正文由 body 主语锚点拦（与 pulls create/update 同口径）。
     _release_guard_reject(user, operation=f"pulls comment #{number}", body=body.body or "",
+                          operation_kind="pulls_comment", target_ident=str(number),
                           allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
     if "<!-- grape-auto-comment -->" not in _body:
@@ -5153,18 +6137,71 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     # （必填 commit_id/path/line），仅传 body 必然 422；PR 本身是 issue，改用
     # /issues/{n}/comments 发普通 PR 评论（仅需 body），与 GitCode 行为对齐。
     _comments_path = f"/{_pr_comment_endpoint(p)}/{number}/comments"
-    # Issue #754：GitCode 已 merged PR 上 POST /pulls/{n}/comments 返回 405
-    # （not allowed to be reviewed after being merged）→ 等价留痕通道回写兜底：
-    # PR=issue 语义（同 #585 方案），改走 /issues/{n}/comments，闭环说明不再散落 Issue。
-    _fallback_path = None if _pr_comment_endpoint(p) == "issues" else f"/issues/{number}/comments"
+    _can_fallback = _pr_comment_endpoint(p) != "issues"
     _token = _repo_token(owner, repo, user, p)
+    _primary_scope = _pull_comment_primary_scope(p)
+    _target_scope = _primary_scope
+    # Issue #6584：回退写的是唯一关联 Issue 线程，目标对象已不是 PR；必须显式标注，
+    # 不得把跨对象写入伪装成 PR 评论成功。
+    _fallback_info = {"used": False, "target_object": "pull_request", "number": number}
+    # 台账落点：正常写入 PR；405 回退改写到关联 Issue，两者号段不同须分别记账。
+    _ledger_issue = str(number)
+    # 回读目标号：正常为 PR 号；405 回退写入关联 Issue 后改用该 Issue 号（否则会拿
+    # PR 号去 /issues/{PR}/comments 回读，把已落库的评论判成假 502）。
+    _readback_number = number
     try:
         resp = _vcs_req(p, "POST", _vcs_url(owner, repo, _comments_path, None, p),
                         _token, {"body": _body})
     except HTTPException as _e:
-        if _fallback_path and getattr(_e, "status_code", None) == 405:
-            log.warning(f"Issue #754 PR comment 405 on {_comments_path} (merged PR?) "
-                        f"→ fallback to {_fallback_path}")
+        _status = getattr(_e, "status_code", None)
+        if _can_fallback and _status == 405:
+            # Issue #754: GitCode merged/closed PR POST /pulls/{n}/comments returns 405.
+            # Issue #6615: PR and Issue number spaces are independent; 405 fallback must
+            # first resolve the linked Issue (structured signal union + title #N, exclude
+            # self number, same口径 as pending-merge scan), then write to the unique linked
+            # Issue; no link or ambiguous -> fail-closed, never use PR number as Issue number.
+            # Issue #6584: track cross-object fallback in _target_scope + _fallback_info.
+            _linked_number, _lookup_status, _lookup_err = _resolve_pull_linked_issue(
+                p, owner, repo, number, _token)
+            if _lookup_err is not None:
+                log.warning(f"PR comment 405 fallback aborted: pulls get failed "
+                            f"pr={number} lookup_status={_lookup_status}")
+                raise HTTPException(status_code=422, detail={
+                    "code": 422,
+                    "error_code": "pr_comment_linked_issue_unresolved",
+                    "reason": "pr_comment_linked_issue_unresolved",
+                    "upstream_status": 405,
+                    "lookup_status": _lookup_status,
+                    "message": (f"PR #{number} comment returned 405 (likely merged, "
+                                f"not reviewable), and PR detail fetch failed; "
+                                f"fail-closed, no comment written. "
+                                f"Please comment on the linked Issue directly."),
+                }) from _lookup_err
+            if _linked_number is None:
+                log.warning(f"PR comment 405 fallback aborted: no unambiguous "
+                            f"linked issue pr={number}")
+                raise HTTPException(status_code=422, detail={
+                    "code": 422,
+                    "error_code": "pr_comment_no_linked_issue",
+                    "reason": "pr_comment_no_linked_issue",
+                    "upstream_status": 405,
+                    "message": (f"PR #{number} comment returned 405 (likely merged, "
+                                f"not reviewable), and no unambiguous linked Issue "
+                                f"found; body #N is reference text only, fallback to "
+                                f"/issues/{{number}}/comments forbidden (PR and Issue "
+                                f"number spaces are independent, may write to unrelated "
+                                f"Issue). Please comment on the linked Issue directly."),
+                })
+            _fallback_path = f"/issues/{_linked_number}/comments"
+            _ledger_issue = str(_linked_number)
+            _readback_number = _linked_number
+            _target_scope = "issues"
+            _fallback_info = {"used": True, "from": "pull_request", "to": "issue",
+                              "target_object": "issue", "number": _linked_number,
+                              "http_status": 405, "cross_issue": True}
+            log.warning(f"Issue #754/#6584 PR comment 405 on {_comments_path} "
+                        f"-> fallback to {_fallback_path} "
+                        f"(pr={number} linked_issue={_linked_number})")
             resp = _vcs_req(p, "POST", _vcs_url(owner, repo, _fallback_path, None, p),
                             _token, {"body": _body})
         else:
@@ -5172,20 +6209,37 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     # Issue #3608：上游 2xx 不等于评论落库——必须取得合法数字 note_id 才算成功。
     # 「仅有十六进制 id」是已知假成功形态（用户实测拿该 hex id 调 update 返回 422），
     # 此时返回 502 + 判定原因 + 脱敏响应摘要，杜绝 rc=0 的静默失败。
-    if _pull_comment_numeric_id(resp) is None:
+    _comment_id = _pull_comment_numeric_id(resp)
+    _target_object = "pull_request" if _target_scope == "pulls" else "issue"
+    if _comment_id is None:
         log.warning(f"Issue #3608 PR comment create unverified on {owner}/{repo}#{number}: "
                     f"no numeric note_id in upstream response")
-        raise HTTPException(status_code=502, detail=_pull_comment_unverified_detail(resp))
+        raise HTTPException(status_code=502,
+                            detail=_pull_comment_unverified_detail(
+                                resp, _target_object, _readback_number))
+    # Issue #6584：拿到 id 后还要在写入同通道按 id 单条回读；回读不到即失败。
+    # 单条通道不可用时由 `_readback_comment_by_id` 回退同通道列表确认。
+    # 回读目标号必须与写入落点同号：405 回退写到关联 Issue 时用 _readback_number，
+    # 否则按 PR 号回读会把已成功写入关联 Issue 的评论判为未落库（假 502）。
+    _readback = _readback_comment_by_id(p, owner, repo, _readback_number, _target_scope,
+                                        _comment_id, _token)
+    if _readback is None:
+        log.warning(f"Issue #6584 PR comment create readback failed on "
+                    f"{owner}/{repo}#{_readback_number} id={_comment_id} scope={_target_scope}")
+        raise HTTPException(status_code=502, detail=_comment_not_persisted_detail(
+            _target_object, _readback_number, _comment_id,
+            fallback=_fallback_info, upstream=resp))
+    if _fallback_info.get("used"):
+        resp = {**resp, "comment_target": _fallback_info}
     # Issue #453 台账（S29-G1，网关 PR 端点族补全）：PR 评论入账——系统内部发 PR 评论
     # 走 event_pipeline 裸 urllib 路径（已入账），此网关端点原先漏账，仅剩外部 API 调用者
     # 的理论路径无台账防线。回流按 note_hook_pr 评论 ID 对账；系统内部 QA 回帖 PR 的
     # note_hook_pr 回声即命中。best-effort 不阻断。
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "issue_comment",
+        record_outbound(p, _repo_key_for(p, owner, repo), "issue_comment",
                         extract_content_id(resp, "issue_comment"),
-                        issue_number=str(number), content_hash=content_hash_md5(_body))
+                        issue_number=_ledger_issue, content_hash=content_hash_md5(_body))
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_pull_comment) failed: {_e}")
     return resp
@@ -5293,6 +6347,24 @@ def _comment_scope_paths(p: str, scope: str, number: int | str) -> tuple[str, st
 def _pull_comment_primary_scope(p: str) -> str:
     """PR 评论创建同源通道：github=issues（issue 评论端点），其余=pulls。"""
     return "issues" if _pr_comment_endpoint(p) == "issues" else "pulls"
+
+
+def _resolve_pull_linked_issue(p: str, owner: str, repo: str, number: int,
+                               token: str) -> tuple[int | None, int | None, Exception | None]:
+    """解析 PR 评论回退的唯一关联 Issue，供终裁与创建两入口复用。
+
+    终裁在评论写入返回 404/405 时调用，创建在返回 405 时调用；取 PR 原始详情后交给
+    ``unique_linked_issue`` 统一关联口径，避免任一处自行实现导致口径分叉。返回
+    ``(linked, lookup_status, lookup_error)``：``lookup_error`` 非空表示详情读取失败；
+    ``linked`` 为空且无错误表示无唯一关联 Issue（fail-closed）。
+    """
+    try:
+        _pr_detail = _vcs_req(
+            p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
+    except HTTPException as exc:
+        return None, getattr(exc, "status_code", None), exc
+    from src.domains.runtime.vcs.issue_ref_filter import unique_linked_issue
+    return unique_linked_issue(_pr_detail), None, None
 
 
 def _normalize_comment_id_or_422(comment_id: str) -> str:
@@ -6224,13 +7296,12 @@ def clean_issue_artifacts_endpoint(owner: str, repo: str, number: int | str, bod
     # （与 issues 族其余端点 int | str 口径对齐）。
     _capability_guard(owner, repo, user, p, CAP_ARTIFACTS_CLEAN)
     body = body or ArtifactCleanBody(dry_run=True, ref='', message='')
-    from src.kernel.repo_key import to_repo_key
     from src.domains.runtime.engine.cleanup import ArtifactScope, precheck_issue_artifacts
     from src.domains.runtime.vcs.guard_impact import delete_issue_artifacts
 
     token = _repo_token(owner, repo, user, p)
     ref = (body.ref or "").strip() or _default_ref(p, owner, repo, user)
-    scope = ArtifactScope(repo_key=to_repo_key(f"{owner}/{repo}", p), ref=ref,
+    scope = ArtifactScope(repo_key=_repo_key_for(p, owner, repo), ref=ref,
                           issue_number=number, token=token, provider=p)
     pre = precheck_issue_artifacts(scope)
     paths = pre.get("paths") or []
@@ -6610,6 +7681,8 @@ def collect_review_materials_endpoint(owner: str, repo: str, body: ReviewMateria
     from src.kernel.repo_key import to_repo_key
 
     token = _repo_token(owner, repo, user, p)
+    # 聚合只读材料（Issue/PR/评论/事件），无上游写：关联仓按 read 放行。
+    _capability_guard(owner, repo, user, p, CAP_READ)
     repo_key = to_repo_key(f"{owner}/{repo}", p)
     issue_number = int(body.issue_number)
     pr_number = int(body.pr_number) if body.pr_number is not None else None

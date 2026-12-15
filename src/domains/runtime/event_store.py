@@ -9,7 +9,9 @@ from src.kernel.db_registry import db_lock_held
 db, db_lock = db_pair("runtime")
 from src.kernel.lock_instrument import task_lock, lock_owner, event_lock
 from src.kernel.config import log
-from src.kernel.issue_ident import is_actionable_issue_number, normalize_issue_ident  # Issue #3055
+from src.kernel.issue_ident import (  # Issue #3055 / Issue #6409
+    is_actionable_issue_number, normalize_issue_ident, owner_scope_key)
+from src.kernel.pr_scope import normalize_pr_number as _normalize_pr_number
 from src.kernel.time_utils import normalize_event_time, utc_now_iso
 from src.kernel.event_payload_view import payload_view_from_json
 from src.kernel.a2a_context import a2a_event_context_key
@@ -20,8 +22,80 @@ from src.domains.runtime.agents.failure_info import (
     failure_info_json,
     parse_failure_info,
 )
+from src.domains.runtime.agents.tasks_complete_check import (
+    apply_missing_tasks_complete,
+    annotate_result as _annotate_missing_tasks_complete,
+)
 
 _EVENTS_COLUMNS_CACHE = None
+
+# Issue #2741：命中这些状态的事件不再占用幂等键——同键可派生新键重派。
+# completed / running / dispatched / queued / timeout 维持既有幂等语义。
+REPLAYABLE_EVENT_STATUSES = ("failed", "cancelled", "superseded")
+
+
+def is_replayable_status(status: str) -> bool:
+    """Issue #2741：终态事件是否允许同键重派（failed/cancelled/superseded）。"""
+    return str(status or "").strip() in REPLAYABLE_EVENT_STATUSES
+
+
+_LIKE_ESCAPE = "|"
+
+
+def escape_like_literal(value: str) -> str:
+    """LIKE 模式字面量转义：`|`/`%`/`_` 前置 `|`，配合 `ESCAPE '|'`（mysql_compat 规则 3）。
+
+    仅用于把**用户输入**当字面量拼进 LIKE 模式；`=` 等值匹配无需转义。
+    """
+    out = []
+    for ch in str(value or ""):
+        if ch in (_LIKE_ESCAPE, "%", "_"):
+            out.append(_LIKE_ESCAPE)
+        out.append(ch)
+    return "".join(out)
+
+
+def canonical_engine_type(engine_name: str | None) -> str:
+    """引擎类型名 → descriptor canonical（atomcode/codearts/codearts-acp/...）。
+
+    ``agent_runtimes.name`` 有线上一段名（本地 worker 上报的 canonical/alias）与云引擎
+    四段名 ``engine:template:provider:provider_id``（cloud_worker）两种形态，后者整名
+    查 descriptor 恒 miss。一律取首段做 canonical/alias 精确查表：首段相同才归一，仍
+    区分 ``codearts`` 与 ``codearts-acp``（不做前缀推断）；空名返回空串，未注册名返回
+    首段原名（保留未知实例的真实引擎名，不 fallback 成 opencode 误归类）。
+    """
+    name = (engine_name or "").strip().lower()
+    if not name:
+        return ""
+    head = name.split(":", 1)[0]
+    try:
+        from src.domains.runtime.engine.descriptor import get_registry
+        d = get_registry().get(head)
+        if d:
+            return d.get("canonical") or head
+    except Exception as e:  # noqa: BLE001 - 归一失败按首段降级，不阻断读取
+        log.debug(f"canonical_engine_type resolve failed name={name}: {e}")
+    return head
+
+
+def engine_type_query_names(value: str | None) -> list[str]:
+    """engine_type 过滤值 → 需匹配的 ``agent_runtimes.name`` 集合（canonical + aliases）。
+
+    存储侧是内部引擎名（如 hwcloud），调用方可传展示别名（aishell）——展开到同名
+    族的全部名字再 IN 匹配；未注册值原样小写匹配（不猜）。
+    """
+    name = (value or "").strip().lower()
+    if not name:
+        return []
+    try:
+        from src.domains.runtime.engine.descriptor import get_registry
+        d = get_registry().get(name)
+        if d:
+            names = {d.get("canonical") or name, *(d.get("aliases") or [])}
+            return sorted(n for n in names if n)
+    except Exception as e:  # noqa: BLE001 - 展开失败按原名过滤
+        log.debug(f"engine_type_query_names expand failed value={name}: {e}")
+    return [name]
 
 
 def _events_columns(c) -> set:
@@ -196,6 +270,96 @@ def _existing_seq_for_idempotency(repo_key: str, idempotency_key: str) -> int:
     return 0
 
 
+def next_replay_idempotency_key(repo_key: str, base_key: str, occupied_seq: int) -> str:
+    """Issue #2741：为终态旧事件派生可用的重派幂等键。
+
+    沿用 #2248 的 `-fr-<seq>` 约定，被占用时递增序号；基键按 1-128 位约束截断，
+    保持 `(repo_key, idempotency_key)` 唯一索引与键命名规范不变。
+    """
+    _base = (base_key or "").strip()
+    _seq = int(occupied_seq or 0)
+    _round = 1
+    while _round < 1000:
+        _suffix = f"-fr-{_seq}" if _round == 1 else f"-fr-{_seq}-{_round}"
+        _candidate = _base[:128 - len(_suffix)] + _suffix
+        if not find_event_by_idempotency_key(repo_key, _candidate):
+            return _candidate
+        _round += 1
+    import time as _time
+    return (_base[:100] + f"-fr-{int(_time.time() * 1000)}")[:128]
+
+
+def find_event_by_seq(repo_key: str, seq: int) -> dict | None:
+    """Issue #2741：按 seq 读取单条事件（重派链 superseded_by_seq 解析用）。"""
+    if not repo_key or not seq:
+        return None
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, issue_id, event_type, agent_type, title, status, created_at,"
+                " completed_at, payload, idempotency_key FROM events"
+                " WHERE repo_key=? AND seq=? LIMIT 1",
+                (repo_key, int(seq)))
+            row = c.fetchone()
+        if not row:
+            return None
+        return {"seq": row[0], "issue_id": row[1] or "", "event_type": row[2] or "",
+                "agent_type": row[3] or "", "title": row[4] or "", "status": row[5] or "",
+                "created_at": row[6] or "", "completed_at": row[7] or "",
+                "payload": row[8] or "", "idempotency_key": row[9] or ""}
+    except Exception as e:
+        log.warning(f"find_event_by_seq failed seq={seq}: {e}")
+        return None
+
+
+def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = "") -> bool:
+    """Issue #2741：把终态旧事件标记为 superseded，并记录重派去向留痕。
+
+    - 仅在当前 status 为 failed / cancelled / superseded 时迁移，避免覆盖成功事件；
+    - payload 写入 `superseded_by_seq` / `superseded_at` / `superseded_reason`；
+    - status 迁移复用 `update_event_status`，从而释放守卫并在需要时补派排队事件。
+    """
+    if not seq:
+        return False
+    from datetime import datetime, timezone as _tz
+    _now = datetime.now(_tz.utc).isoformat()
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT status, result, payload FROM events WHERE seq=?", (seq,))
+            row = c.fetchone()
+            if not row:
+                return False
+            if not is_replayable_status(row[0]):
+                log.info(f"Event {seq}: status={row[0]} not replayable, skip superseded")
+                return False
+            try:
+                _payload = json.loads(row[2] or "{}")
+            except Exception:
+                _payload = {}
+            if not isinstance(_payload, dict):
+                _payload = {}
+            if superseded_by_seq:
+                _payload["superseded_by_seq"] = int(superseded_by_seq)
+            _payload["superseded_at"] = _now
+            if reason:
+                _payload["superseded_reason"] = reason[:200]
+            _note = f"[superseded] by seq {int(superseded_by_seq or 0)}"
+            if reason:
+                _note += f": {reason[:100]}"
+            _cur_result = (row[1] or "").strip()
+            _result = f"{_note} | {_cur_result}" if _cur_result else _note
+            c.execute("UPDATE events SET payload=?, result=? WHERE seq=?",
+                      (json.dumps(_payload), _result[:200], seq))
+            db.commit()
+    except Exception as e:
+        log.warning(f"mark_event_superseded prepare failed seq={seq}: {e}")
+        return False
+    update_event_status(seq, "superseded")
+    return True
+
+
 def is_live_event_seq(repo_key: str, seq) -> bool:
     """``seq`` 是否为该仓 events 表（live 域）的真实事件序号（Issue #6072）。
 
@@ -219,6 +383,191 @@ def is_live_event_seq(repo_key: str, seq) -> bool:
     except Exception as e:  # noqa: BLE001 - 查询失败按非 live（不阻断派发）
         log.warning(f"is_live_event_seq check failed repo={repo_key} seq={seq}: {e}")
         return False
+
+
+def normalize_task_event_seq(repo_key: str, event_seq) -> tuple:
+    """把任务待落库的 ``event_seq`` 收敛到本部署 live 序号域（Issue #6617）。
+
+    返回 ``(存储值, 原值, 拒绝原因)``：live 序号原样返回；非 live 序号返回
+    ``(0, 原整数, "non_live_event_seq")``，由写入方另存原值并标记域混用。
+    空值/0/非法形态不参与校验，沿用既有语义（0 表示无关联事件）。
+    """
+    if event_seq in (None, ""):
+        return event_seq, None, ""
+    try:
+        seq_int = int(event_seq)
+    except (TypeError, ValueError):
+        return event_seq, None, ""
+    if seq_int <= 0:
+        return event_seq, None, ""
+    if is_live_event_seq(repo_key, seq_int):
+        return seq_int, None, ""
+    return 0, seq_int, "non_live_event_seq"
+
+
+def _retry_replay_key(repo_key: str, idempotency_key: str, payload,
+                      replay_round: int, *, max_rounds: int = 5) -> tuple[str, int, bool]:
+    """Issue #2741：撞可重放键时派生新键并回填 payload。
+
+    ``find_event_by_idempotency_key`` 的命中事件为 failed/cancelled/superseded
+    且未超重试上限时，返回 ``(新键, 新轮次, True)``；否则原样返回 ``(键, 轮次, False)``。
+    调用方在 True 时 rollback/continue 重试，保证两处入口共用同一键派生规则。
+    """
+    _hit = find_event_by_idempotency_key(repo_key, idempotency_key)
+    if not (_hit and is_replayable_status(_hit.get("status")) and replay_round < max_rounds):
+        return idempotency_key, replay_round, False
+    replay_round += 1
+    idempotency_key = next_replay_idempotency_key(
+        repo_key, idempotency_key, int(_hit.get("seq") or 0))
+    if isinstance(payload, dict):
+        payload["idempotency_key"] = idempotency_key
+    return idempotency_key, replay_round, True
+
+
+def _apply_dispatch_receipt(payload: dict, state: str, *, issue: str = "",
+                            target_node: str = "", event_seq: int = 0,
+                            error_class: str = "", reason: str = "") -> dict:
+    """Issue #6583：给 A2A 事件 payload 写入/推进派发回执。
+
+    每次推进都向 ``history`` 追加一条带真实 event seq 的流转记录，覆盖不覆盖
+    当前状态都能回看过程（accepted → dispatched → picked → started / failed）。
+    """
+    if not isinstance(payload, dict) or not state:
+        return payload
+    try:
+        from src.domains.runtime.pipeline.dispatch_closure import (
+            DISPATCH_RECEIPT_PAYLOAD_KEY, build_dispatch_receipt)
+        from datetime import datetime, timezone
+        _now = datetime.now(timezone.utc).isoformat()
+        _prev = payload.get(DISPATCH_RECEIPT_PAYLOAD_KEY)
+        _history = _prev.get("history") if isinstance(_prev, dict) else None
+        _history = list(_history) if isinstance(_history, list) else []
+        _receipt = build_dispatch_receipt(
+            state, issue=issue, target_node=target_node, event_seq=event_seq,
+            error_class=error_class, reason=reason, at=_now)
+        _entry = {"state": _receipt["state"], "at": _now,
+                  "event_seq": _receipt["event_seq"]}
+        if _receipt.get("error_class"):
+            _entry["error_class"] = _receipt["error_class"]
+        if not _history or _history[-1].get("state") != _entry["state"] or \
+                _history[-1].get("event_seq") != _entry["event_seq"]:
+            _history.append(_entry)
+        _receipt["history"] = _history[-20:]
+        payload[DISPATCH_RECEIPT_PAYLOAD_KEY] = _receipt
+    except Exception as e:  # noqa: BLE001 - 回执失败不得阻断事件落库
+        log.warning(f"dispatch receipt apply failed state={state} seq={event_seq}: {e}")
+    return payload
+
+
+def _receipt_state_for_status(status: str) -> str:
+    from src.domains.runtime.pipeline.dispatch_closure import (
+        RECEIPT_DISPATCHED, RECEIPT_PICKED, RECEIPT_STARTED, RECEIPT_FAILED)
+    return {
+        "dispatched": RECEIPT_DISPATCHED,
+        "picked": RECEIPT_PICKED,
+        "running": RECEIPT_STARTED,
+        "failed": RECEIPT_FAILED,
+    }.get(str(status or ""), "")
+
+
+def _sync_dispatch_receipt_cursor(c, seq: int, status: str, *,
+                                  result: str = "", failure_info: dict = None):
+    """在既有事务内按终态/派发态推进回执；非 A2A 事件或读失败静默跳过。"""
+    try:
+        if not seq:
+            return
+        row = c.execute(
+            "SELECT event_type, issue_id, agent_type, payload FROM events WHERE seq=?",
+            (int(seq),)).fetchone()
+        if not row:
+            return
+        event_type = str(row[0] or "")
+        if event_type not in ("a2a_event", "cross_scene_handoff"):
+            return
+        payload = {}
+        if row[3]:
+            try:
+                payload = json.loads(row[3])
+            except Exception:
+                payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        from src.domains.runtime.pipeline.dispatch_closure import (
+            RECEIPT_FAILED, classify_dispatch_failure_layer, is_infra_failure)
+        state = _receipt_state_for_status(status)
+        if not state:
+            return
+        error_class = ""
+        reason = ""
+        if state == RECEIPT_FAILED:
+            _fi = failure_info if isinstance(failure_info, dict) else {}
+            _layer = classify_dispatch_failure_layer(
+                exit_code=_fi.get("exit_code"), error_text=result,
+                failure_info=_fi)
+            if is_infra_failure(_layer):
+                # 与 transient_retry 统一 infra 编码，避免回执/重试队列口径分裂。
+                try:
+                    from src.domains.runtime.engine.transient_retry import INFRA
+                    error_class = INFRA
+                except Exception:
+                    error_class = _layer.get("layer") or ""
+            else:
+                error_class = (_fi.get("error_class") or _layer.get("detail")
+                               or _layer.get("layer") or "")
+            reason = result or _fi.get("message") or _fi.get("reason") or ""
+        _apply_dispatch_receipt(
+            payload, state, issue=str(row[1] or ""), target_node=str(row[2] or ""),
+            event_seq=int(seq), error_class=error_class, reason=str(reason))
+        c.execute("UPDATE events SET payload=? WHERE seq=?",
+                  (json.dumps(payload, ensure_ascii=False), int(seq)))
+    except Exception as e:  # noqa: BLE001 - 回执推进失败不影响主状态写
+        log.warning(f"dispatch receipt sync failed seq={seq} status={status}: {e}")
+
+
+def record_dispatch_receipt(seq, states, *, issue: str = "", target_node: str = "",
+                            error_class: str = "", reason: str = ""):
+    """按事件 seq 推进派发回执（供派发/认领链路在状态写入之外调用）。
+
+    ``states`` 可为单个状态或状态序列；一次事务内顺序追加，避免多次持锁。
+    事件不存在或非 A2A 事件时静默跳过。
+    """
+    try:
+        seq = int(seq or 0)
+    except (TypeError, ValueError):
+        return
+    if not seq:
+        return
+    _states = [states] if isinstance(states, str) else list(states or [])
+    _states = [s for s in _states if s]
+    if not _states:
+        return
+    try:
+        with db_lock:
+            c = db.cursor()
+            row = c.execute(
+                "SELECT event_type, issue_id, agent_type, payload FROM events WHERE seq=?",
+                (seq,)).fetchone()
+            if not row:
+                return
+            if str(row[0] or "") not in ("a2a_event", "cross_scene_handoff"):
+                return
+            try:
+                payload = json.loads(row[3]) if row[3] else {}
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            _issue = issue or str(row[1] or "")
+            _node = target_node or str(row[2] or "")
+            for _state in _states:
+                _apply_dispatch_receipt(
+                    payload, _state, issue=_issue, target_node=_node,
+                    event_seq=seq, error_class=error_class, reason=reason)
+            c.execute("UPDATE events SET payload=? WHERE seq=?",
+                      (json.dumps(payload, ensure_ascii=False), seq))
+            db.commit()
+    except Exception as e:  # noqa: BLE001 - 回执推进失败不影响主状态写
+        log.warning(f"dispatch receipt record failed seq={seq} states={_states}: {e}")
 
 
 def append_event(repo_key: str, event_type: str, title: str = "",
@@ -263,6 +612,11 @@ def append_event(repo_key: str, event_type: str, title: str = "",
         if not issue_id:
             issue_id = _extract_issue_id_from_link(result) or _extract_issue_id_from_link(summary) \
                 or _extract_issue_id_from_link(title)
+    # Issue #6563：a2a_event / cross_scene_handoff 的「移交来源 → 交办目标」
+    # 身份字段在落库收口统一补写，title/summary/target 的口径不依赖调用方各自拼装。
+    if event_type in ("a2a_event", "cross_scene_handoff"):
+        from src.domains.runtime.a2a_event_identity import annotate_a2a_identity
+        payload = annotate_a2a_identity(payload, agent_type, repo_key=repo_key)
     # Issue #5108：A2A 事件记录 context 生成时点，供事件详情回显双 sha 的「生成时点」
     # 溯源（派发时 context 可能已被对齐重写，原始生成时点必须以落库时点为准）。
     if (event_type == "a2a_event" and isinstance(payload, dict)
@@ -275,29 +629,59 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:
         completed_at = utc_now_iso()
     with db_lock:
-        c = db.cursor()
-        try:
-            _seq = _insert_event_row(
-                c, repo_key, event_type, title, issue_id, agent_type, source, actor,
-                summary, payload, status, result, scene_id, entity_type,
-                idempotency_key, completed_at)
-            if not _seq:
-
+        _replay_round = 0
+        while True:
+            c = db.cursor()
+            try:
+                _seq = _insert_event_row(
+                    c, repo_key, event_type, title, issue_id, agent_type, source, actor,
+                    summary, payload, status, result, scene_id, entity_type,
+                    idempotency_key, completed_at)
+                if _seq:
+                    # Issue #6583：回执幂等键必须用真实 event seq，落盘后同事务补写。
+                    if (event_type in ("a2a_event", "cross_scene_handoff")
+                            and isinstance(payload, dict)):
+                        # Issue #6583：创建只写 accepted。started 由认领/运行态推进，
+                        # 否则以 running 创建会把回执历史写成 started→dispatched→…，
+                        # 与 accepted→dispatched→picked→started 的约定顺序倒置。
+                        from src.domains.runtime.pipeline.dispatch_closure import (
+                            RECEIPT_ACCEPTED)
+                        _apply_dispatch_receipt(
+                            payload, RECEIPT_ACCEPTED, issue=issue_id,
+                            target_node=agent_type, event_seq=_seq)
+                        c.execute("UPDATE events SET payload=? WHERE seq=?",
+                                  (json.dumps(payload, ensure_ascii=False), _seq))
+                    db.commit()
+                    break
+                # Issue #2741：WAL 校验失败（行未写入）返回 0，按 status 分流重试。
+                idempotency_key, _replay_round, _retried = _retry_replay_key(
+                    repo_key, idempotency_key, payload, _replay_round)
+                if _retried:
+                    db.rollback()
+                    continue
                 db.rollback()
-                _seq = _existing_seq_for_idempotency(repo_key, idempotency_key)
-                return _seq
-            db.commit()
-            payload_keys = list((payload or {}).keys())
-            log.info(f"Event stored: seq={_seq}, repo={repo_key}, type={event_type}, "
-                     f"agent={agent_type}, issue={issue_id}, actor={actor}, source={source}, "
-                     f"status={status}, result={result[:80]}, payload_keys={payload_keys}")
-        except Exception as e:
-            log.warning(f"Failed to store event: {e}")
-            # Issue #544 L2：幂等键撞唯一索引 → 返回已存在事件 seq 的负值（调用方转"返回已有事件"）
-            _existing = _existing_seq_for_idempotency(repo_key, idempotency_key)
-            if _existing:
-                return _existing
-            return 0
+                return _existing_seq_for_idempotency(repo_key, idempotency_key)
+            except Exception as e:
+                log.warning(f"Failed to store event: {e}")
+                # Issue #2741：真实唯一键冲突在 INSERT 处抛 IntegrityError 落到此处。
+                # 旧事件为 failed/cancelled/superseded 时派生新键重试（唯一索引不变）；
+                # 否则按 #544 L2 返回已存在事件 seq 的负值（调用方转"返回已有事件"）。
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                idempotency_key, _replay_round, _retried = _retry_replay_key(
+                    repo_key, idempotency_key, payload, _replay_round)
+                if _retried:
+                    continue
+                _existing = _existing_seq_for_idempotency(repo_key, idempotency_key)
+                if _existing:
+                    return _existing
+                return 0
+        payload_keys = list((payload or {}).keys())
+        log.info(f"Event stored: seq={_seq}, repo={repo_key}, type={event_type}, "
+                 f"agent={agent_type}, issue={issue_id}, actor={actor}, source={source}, "
+                 f"status={status}, result={result[:80]}, payload_keys={payload_keys}")
     # WAL checkpoint 在 db_lock 释放后执行（避免阻塞其他需要 db_lock 的操作）
     try:
         db.execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -319,53 +703,76 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
     并发同一 context_key 的 queue 请求只会插入一行（先前查后写在锁内串行化）；
     显式 idempotency_key 撞唯一索引时同样回落为已存在 seq 的负值。
     """
-    _payload = dict(payload or {})
+    from src.domains.runtime.a2a_event_identity import annotate_a2a_identity
+    _payload = annotate_a2a_identity(payload, agent_type, repo_key=repo_key)
     _qmeta = _payload.get("_a2a_queue")
     if not isinstance(_qmeta, dict):
         _qmeta = {}
     _qmeta["context_key"] = context_key
     _payload["_a2a_queue"] = _qmeta
     with db_lock:
-        c = db.cursor()
-        try:
-            c.execute(
-                "SELECT seq, idempotency_key, payload FROM events "
-                "WHERE repo_key=? AND issue_id=? AND agent_type=? "
-                "AND event_type='a2a_event' AND status='queued' ORDER BY seq ASC",
-                (repo_key, issue_id, agent_type))
-            for _seq, _ik, _raw in (c.fetchall() or []):
-                _row_key = ""
-                try:
-                    _p = json.loads(_raw or "{}")
-                    if isinstance(_p, dict):
-                        _qm = _p.get("_a2a_queue") or {}
-                        if isinstance(_qm, dict):
-                            _row_key = str(_qm.get("context_key") or "")
-                except Exception:
+        _replay_round = 0
+        while True:
+            c = db.cursor()
+            try:
+                c.execute(
+                    "SELECT seq, idempotency_key, payload FROM events "
+                    "WHERE repo_key=? AND issue_id=? AND agent_type=? "
+                    "AND event_type='a2a_event' AND status='queued' ORDER BY seq ASC",
+                    (repo_key, issue_id, agent_type))
+                for _seq, _ik, _raw in (c.fetchall() or []):
                     _row_key = ""
-                if not _row_key:
-                    _row_key = a2a_event_context_key(_ik or "", _raw or "")
-                if not context_key or _row_key == context_key:
-                    return -int(_seq)
-            _seq = _insert_event_row(
-                c, repo_key, "a2a_event", title, issue_id, agent_type, "a2a", "",
-                summary, _payload, "queued", "", "", "", idempotency_key, "")
-            if not _seq:
+                    try:
+                        _p = json.loads(_raw or "{}")
+                        if isinstance(_p, dict):
+                            _qm = _p.get("_a2a_queue") or {}
+                            if isinstance(_qm, dict):
+                                _row_key = str(_qm.get("context_key") or "")
+                    except Exception:
+                        _row_key = ""
+                    if not _row_key:
+                        _row_key = a2a_event_context_key(_ik or "", _raw or "")
+                    if not context_key or _row_key == context_key:
+                        return -int(_seq)
+                _seq = _insert_event_row(
+                    c, repo_key, "a2a_event", title, issue_id, agent_type, "a2a", "",
+                    summary, _payload, "queued", "", "", "", idempotency_key, "")
+                if _seq:
+                    # Issue #6583：排队事件 accepted 回执带真实 seq 落盘。
+                    from src.domains.runtime.pipeline.dispatch_closure import (
+                        RECEIPT_ACCEPTED)
+                    _apply_dispatch_receipt(
+                        _payload, RECEIPT_ACCEPTED, issue=issue_id,
+                        target_node=agent_type, event_seq=_seq)
+                    c.execute("UPDATE events SET payload=? WHERE seq=?",
+                              (json.dumps(_payload, ensure_ascii=False), _seq))
+                    db.commit()
+                    return _seq
+                # Issue #2741：WAL 校验失败（行未写入）返回 0，按 status 分流重试。
+                idempotency_key, _replay_round, _retried = _retry_replay_key(
+                    repo_key, idempotency_key, _payload, _replay_round)
+                if _retried:
+                    db.rollback()
+                    continue
                 db.rollback()
                 return 0
-            db.commit()
-            return _seq
-        except Exception as e:
-            log.warning(f"append_queued_a2a_event failed repo={repo_key} issue={issue_id} "
-                        f"agent={agent_type}: {e}")
-            try:
-                db.rollback()
-            except Exception:
-                pass
-            _existing = _existing_seq_for_idempotency(repo_key, idempotency_key)
-            if _existing:
-                return _existing
-            return 0
+            except Exception as e:
+                log.warning(f"append_queued_a2a_event failed repo={repo_key} issue={issue_id} "
+                            f"agent={agent_type}: {e}")
+                # Issue #2741：真实唯一键冲突在 INSERT 处抛 IntegrityError 落到此处。
+                # 旧事件为 failed/cancelled/superseded 时派生新键重试，否则返回已存在 seq 负值。
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                idempotency_key, _replay_round, _retried = _retry_replay_key(
+                    repo_key, idempotency_key, _payload, _replay_round)
+                if _retried:
+                    continue
+                _existing = _existing_seq_for_idempotency(repo_key, idempotency_key)
+                if _existing:
+                    return _existing
+                return 0
 
 
 # ====== Issue #5418：A2A 目标引擎不可达时的持久排队 ======
@@ -399,9 +806,10 @@ def a2a_queue_retry_backoff_seconds() -> int:
         return A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS
 
 
-def _a2a_queue_iso_after(seconds: int) -> str:
+def _a2a_queue_iso_after(seconds: float) -> str:
+    # 亚秒级延后（如批间隔 500ms）必须保留小数，``int()`` 会把 0.5s 截断成 0s。
     from datetime import datetime, timedelta, timezone as _tz
-    return (datetime.now(_tz.utc) + timedelta(seconds=max(0, int(seconds or 0)))).isoformat()
+    return (datetime.now(_tz.utc) + timedelta(seconds=max(0.0, float(seconds or 0)))).isoformat()
 
 
 def _a2a_queue_parse_iso(value) -> datetime | None:
@@ -451,13 +859,17 @@ def requeue_a2a_event_engine_unreachable(
         dispatch_evt: dict | None = None, dedup_key: str = "",
         ttl_seconds: int | None = None, runtime_id: int = 0,
         backend: str = "", skill_name: str = "", skill_id: int = 0,
-        skill_path: str = "") -> dict:
-    """Issue #5418：queue=true 且目标引擎不可达时，把已建事件原地转回持久 queued。
+        skill_path: str = "", queue_kind: str = A2A_QUEUE_REASON_ENGINE_UNREACHABLE,
+        defer_seconds: float = 0) -> dict:
+    """把已建事件原地转回持久 queued（引擎不可达 #5418 / 出站限流 #6407）。
 
     复用同一事件 seq（不新建失败/排队双行），调用方响应与巡检看到的是同一对象：
     - 状态 running/dispatched → queued，清空终态/启动时间；
     - payload._a2a_queue 写入 dedup_key / TTL / 退避时点 / 状态流转历史；
     - dispatch 段保留重投所需 evt/技能/runtime 信息。
+
+    Issue #6407：``queue_kind`` 允许区分「引擎不可达」与「出站限流」两类排队；
+    ``defer_seconds`` 给出首次重投的最短延后，配合 drain 侧 ``_not_before`` 校验。
 
     仅允许非终态事件转换；事件不存在或已终态返回空 dict（由调用方回退失败语义）。
     """
@@ -491,18 +903,24 @@ def requeue_a2a_event_engine_unreachable(
                 dedup_key = (qinfo.get("dedup_key") or qinfo.get("context_key")
                              or a2a_event_context_key(_ik or "", _raw or ""))
             _dedup_key = dedup_key
+            _defer = max(0.0, float(defer_seconds or 0))
+            next_attempt_at = _a2a_queue_iso_after(_defer) if _defer else now_iso
             qinfo.update({
-                "queue_kind": A2A_QUEUE_REASON_ENGINE_UNREACHABLE,
+                "queue_kind": str(queue_kind or A2A_QUEUE_REASON_ENGINE_UNREACHABLE),
                 "state": "queued",
                 "reason": reason,
                 "dedup_key": _dedup_key,
                 "ttl_seconds": ttl,
                 "expires_at": expires_at,
                 "enqueued_at": qinfo.get("enqueued_at") or now_iso,
-                "next_attempt_at": now_iso,
+                "next_attempt_at": next_attempt_at,
                 "attempts": int(qinfo.get("attempts") or 0),
                 "history": _a2a_queue_history(qinfo, "queued", now_iso, reason),
             })
+            if _defer:
+                # drain 的 ``_claim_and_dispatch_queued`` 以 payload._not_before 为准，
+                # 两处时点保持一致，避免同一排队行被提前补派。
+                payload["_not_before"] = next_attempt_at
             dispatch_info = qinfo.get("dispatch")
             if not isinstance(dispatch_info, dict):
                 dispatch_info = {}
@@ -529,8 +947,9 @@ def requeue_a2a_event_engine_unreachable(
             else:
                 db.rollback()
                 return {}
-            log.info(f"A2A #5418: event requeued for engine_unreachable seq={seq} "
-                     f"repo={_repo_key} agent={_agent_type} expires_at={expires_at}")
+            log.info(f"A2A #5418/#6407: event requeued kind={qinfo['queue_kind']} "
+                     f"seq={seq} repo={_repo_key} agent={_agent_type} "
+                     f"expires_at={expires_at}")
         except Exception as e:
             log.warning(f"A2A #5418: requeue event failed seq={seq}: {e}")
             try:
@@ -693,6 +1112,12 @@ def mark_a2a_queue_expired(seq: int, reason: str = "") -> bool:
             except Exception:
                 pass
             return False
+
+
+# ====== Issue #5418：A2A 目标引擎不可达时的持久排队 ======
+A2A_QUEUE_REASON_ENGINE_UNREACHABLE = "engine_unreachable"
+A2A_QUEUE_TTL_DEFAULT_SECONDS = 86400
+A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS = 30
 
 
 def find_event_by_idempotency_key(repo_key: str, idempotency_key: str) -> dict | None:
@@ -1424,6 +1849,36 @@ def merge_event_payload(seq: int, extra: dict) -> bool:
             except Exception:
                 pass
             return False
+
+
+def build_workspace_identity_payload(identity: dict) -> dict:
+    """Issue #2136：构造工作区身份事件字段（唯一形状来源）。
+
+    同时落嵌套 ``workspace_identity`` 与顶层 ``head_sha`` / ``submodule_status``，
+    供只读顶层字段的消费侧与实验筛选一致读取；空身份返回 {}（不造空审计字段）。
+    """
+    if not isinstance(identity, dict) or not identity:
+        return {}
+    payload = {"workspace_identity": dict(identity)}
+    for key in ("head_sha", "submodule_status"):
+        val = identity.get(key)
+        if val is not None:
+            payload[key] = str(val)
+    return payload
+
+
+def merge_workspace_identity(event_seq, identity: dict) -> bool:
+    """Issue #2136：把工作区身份并入任务开始事件 payload。
+
+    worker/direct 双路径共用本函数，避免 payload 形状在调用点各自拼装漂移。
+    无 event_seq / 空身份 → False（调用方据返回值告警，不静默丢弃）。
+    """
+    payload = build_workspace_identity_payload(identity)
+    if not event_seq or not payload:
+        return False
+    return bool(merge_event_payload(int(event_seq), payload))
+
+
 # ====== Issue #3444：评论→Issue 事件内容去重 ======
 # 背景：同一评论重复落库时评论 id 不同（两个评论 id，已脱敏），既有
 # `comment:<id>` 幂等键无法判重，两个 issue 处理事件并行派发。
@@ -2234,12 +2689,23 @@ def _status_label(status: str) -> str:
     return {"completed": "已完成", "failed": "失败", "cancelled": "已终止"}.get(status, status)
 
 
-def mark_issue_failed_after_event(repo_key: str, issue_id: str, seq: int) -> None:
+def mark_issue_failed_after_event(repo_key: str, issue_id: str, seq: int,
+                                  agent_type: str = "") -> None:
     """Issue #4238：失败终态回写需求（无其它在跑节点时 issue.status -> failed）。
 
     通知与状态回写分离：通知去重/失败都不影响状态口径，异常只记日志。
     单源胶水：event_store 与 event_pipeline 的失败终态路径共用本函数，避免重复实现。
+
+    Issue #6587：failed 终态化前先落事件侧可见回执（验收③，IM 由
+    ``_notify_pipeline_failure`` 另路补充），消除「只能靠外部巡检发现」的静默失败。
+    未消费产物守卫在收割/回填路径（``reconcile_failed_issue_statuses``）执行——即时
+    派发失败自带 QA 重试链，不在此挂起，避免打断既有恢复机制。
     """
+    try:
+        from src.domains.runtime.pipeline_failure_notify import record_terminal_receipt
+        record_terminal_receipt(repo_key, issue_id, agent_type, seq, kind="failed")
+    except Exception as e:  # noqa: BLE001 - 回执失败不阻断失败回写
+        log.warning(f"Pipeline failed receipt failed seq={seq}: {e}")
     try:
         from src.domains.runtime.issues_center import mark_issue_failed_if_no_active_nodes
         mark_issue_failed_if_no_active_nodes(repo_key, issue_id, int(seq or 0))
@@ -2290,8 +2756,105 @@ def _notify_pipeline_failure(repo_key: str, issue_id: str, agent_type: str, seq:
         log.warning(f"Pipeline failure notify failed seq={seq}: {e}")
 
 
+def _event_owner_mismatch(actual_repo, actual_issue, expect_repo, expect_issue) -> bool:
+    """事件行归属与调用方期望归属是否不符（Issue #6409）。
+
+    期望仓库/Issue 任一为空视为「未声明期望归属」，不做归属判定（兼容历史裸调用）。
+    Issue 号按 ``owner_scope_key`` 归一后比较：真实 Issue 容忍 ``#6409`` 与 ``6409``
+    的写法差异，PR 订阅伪 id（``#pr_<n>``）保留身份、可区分同仓不同 PR；
+    仓库键精确比较。返回 True 表示不符，调用方据此拒绝写入并告警。
+    """
+    try:
+        _exp_issue = owner_scope_key(expect_issue) if expect_issue else ""
+    except Exception:
+        _exp_issue = str(expect_issue or "").strip()
+    if not (expect_repo and _exp_issue):
+        return False
+    if str(actual_repo or "") != str(expect_repo or ""):
+        return True
+    try:
+        _act_issue = owner_scope_key(actual_issue or "") if actual_issue else ""
+    except Exception:
+        _act_issue = str(actual_issue or "").strip()
+    return _act_issue != _exp_issue
+
+
+def _completion_check_messages(c, seq: int, task_id: str = "", agent_logs=None) -> list:
+    """取本次失败的 task_messages（回退 agent_logs）供收尾调用检查。
+
+    复用调用方已持有的游标 ``c``（同一连接/事务），避免在事件终态锁内嵌套获取
+    ``db_lock``。优先按 ``task_id`` 查 task_messages；缺省时按 ``event_seq`` 关联
+    找回任务；两类来源都为空时返回空列表（调用方据此不判定，防止误报）。
+    """
+    _tid = str(task_id or "").strip()
+    if not _tid and seq:
+        try:
+            row = c.execute(
+                "SELECT id FROM agent_tasks WHERE event_seq=? LIMIT 1", (seq,)).fetchone()
+            _tid = str(row[0] or "") if row else ""
+        except Exception as e:  # noqa: BLE001 - 归因增强不得影响失败落库
+            log.debug(f"completion check task lookup failed seq={seq}: {e}")
+    if _tid:
+        try:
+            rows = c.execute(
+                "SELECT type, content, input_json, actor FROM task_messages "
+                "WHERE task_id=? ORDER BY seq", (_tid,)).fetchall()
+            if rows:
+                return [{"type": r[0], "content": r[1] or "",
+                         "input_json": r[2] or "",
+                         "actor": (r[3] if len(r) > 3 else "agent") or "agent"}
+                        for r in rows]
+        except Exception as e:  # noqa: BLE001 - 表缺失/查询失败时回退日志
+            log.debug(f"completion check task_messages read failed task={_tid}: {e}")
+    # #4366：生产日志写 grape_t_event_agent_logs 子表，旧列 events.agent_logs 存量置 NULL。
+    # 回退必须两者都读：子表是权威结构（type/data），旧列兼容 direct 路径的 {time,type,msg}。
+    legacy_items = []
+    try:
+        row = c.execute("SELECT agent_logs FROM events WHERE seq=?", (seq,)).fetchone()
+        legacy_items = _agent_logs_from_legacy_items(row[0] if row else None)
+    except Exception as e:  # noqa: BLE001 - 旧列解析失败等同于无日志
+        log.debug(f"completion check agent_logs read failed seq={seq}: {e}")
+    sub_items = list(agent_logs) if agent_logs else []
+    try:
+        rows = c.execute(
+            f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
+            "WHERE event_seq=? ORDER BY idx", (seq,)).fetchall()
+        sub_items.extend(_agent_log_row_item(r) for r in rows)
+    except Exception as e:  # noqa: BLE001 - 子表缺失/读取失败时只用旧列
+        log.debug(f"completion check agent_event_logs read failed seq={seq}: {e}")
+    return _merge_completion_logs(legacy_items, sub_items)
+
+
+def _merge_completion_logs(legacy_items: list, sub_items: list) -> list:
+    """合并旧列与子表日志并去重：旧列在前、子表在后（保持时间序）。
+
+    与 ``get_agent_logs`` 共用条目形态，但去重键额外包含 ``msg``——direct 旧列
+    条目只有 ``{time,type,msg}``，不带 ``data``，不能按 ``data`` 判重。
+    """
+    seen = set()
+    merged = []
+    for item in list(legacy_items) + list(sub_items):
+        if not isinstance(item, dict):
+            item = {"type": "log", "data": item}
+        payload = item.get("data")
+        if payload is None:
+            payload = item.get("msg")
+        try:
+            payload_key = json.dumps(payload, ensure_ascii=False, default=str,
+                                     sort_keys=True)
+        except Exception:
+            payload_key = str(payload)
+        key = (str(item.get("type") or "log"),
+               str(item.get("ts") or item.get("time") or ""), payload_key)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+    return merged
+
+
 def update_event_status(seq: int, status: str, result: str = "", exit_code: int = None,
-                        failure_info: dict = None):
+                        failure_info: dict = None, repo_key: str = "", issue_id: str = ""):
     """更新事件状态（含终态保护）。
 
     幂等保护：已终态（completed/failed/cancelled）的事件不允许被其他终态覆盖。
@@ -2310,7 +2873,7 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
     Issue #3433：failed 终态写结构化 failure_info（异常类型/失败阶段/报错摘要/runtime/agent）；
     调用方未提供时按 result/exit_code 自动兜底，历史裸调用同样获得可读归因。
     """
-    _TERMINAL = ("completed", "failed", "cancelled")
+    _TERMINAL = ("completed", "failed", "cancelled", "superseded")
     _FALLBACK_REASON = "[E-FAIL-NODIAG] 事件置 failed 但未携带诊断信息（update_event_status 裸调用，见 #476）"
     from datetime import datetime, timezone as _tz
     _notify_repo = _notify_issue = _notify_agent = ""
@@ -2319,10 +2882,29 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
     with db_lock, event_lock(seq):
         try:
             c = db.cursor()
+            # Issue #6409：事件终态写入归属守卫。调用方声明期望 (repo_key, issue_id) 时，
+            # 与事件行实际归属不符即拒绝并告警，避免结果串入其他 issue/task 的事件。
+            # 在 event_lock 内 SELECT 后判定，与同 seq 的终态写互斥，无 TOCTOU。
+            if status in _TERMINAL and (repo_key and issue_id):
+                c.execute("SELECT repo_key, issue_id FROM events WHERE seq=?", (seq,))
+                _owner_row = c.fetchone()
+                if not _owner_row:
+                    log.warning(f"Event {seq}: ownership guard — event not found, skip "
+                                f"{status} write (expect repo={repo_key} issue={issue_id})")
+                    return
+                _act_repo = _owner_row[0]
+                _act_issue = _owner_row[1]
+                if _event_owner_mismatch(_act_repo, _act_issue, repo_key, issue_id):
+                    log.warning(f"Event {seq}: ownership mismatch — actual "
+                                f"repo={_act_repo or ''} issue={_act_issue or ''}, "
+                                f"expected repo={repo_key} issue={issue_id}; reject "
+                                f"{status} write (Issue #6409)")
+                    return
             if status in _TERMINAL:
                 c.execute("SELECT status, result FROM events WHERE seq=?", (seq,))
                 row = c.fetchone()
-                if row and row[0] in _TERMINAL and row[0] != status:
+                if row and row[0] in _TERMINAL and row[0] != status \
+                        and not (status == "superseded" and is_replayable_status(row[0])):
                     if (result or "").strip():
                         # Issue #1503：后到写入携带非空原因 → 合并进 result，状态保持不变。
                         # 终态保护只挡「状态翻转」，不吞诊断信息：原因（如 worker 后到的
@@ -2353,6 +2935,9 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                 _reason = result or (
                     _FALLBACK_REASON if _need_fallback else (cur[0] if cur else _FALLBACK_REASON))
                 _exit = exit_code if exit_code is not None else (cur[1] if cur and cur[1] is not None else 1)
+                # 归因判定用真实退出码：调用方未传且库里未知时不触发（与
+                # update_event_complete 的 None 不判定口径一致），_exit 仅用于展示兜底。
+                _check_exit = exit_code if exit_code is not None else (cur[1] if cur else None)
                 _completed = (cur[2] if cur and cur[2] else
                               datetime.now(_tz.utc).isoformat())
                 _agent_type = (cur[3] or "") if cur else ""
@@ -2366,6 +2951,12 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                     _failure_value = finalize_failure_info(
                         failure_info, result=_reason, exit_code=_exit,
                         agent=_agent_type, runtime=_runtime)
+                    if _agent_type == "coding":
+                        _tc_messages = _completion_check_messages(c, seq)
+                        _failure_value = apply_missing_tasks_complete(
+                            _failure_value, messages=_tc_messages, exit_code=_check_exit,
+                            agent_type=_agent_type)
+                        _reason = _annotate_missing_tasks_complete(_reason, _failure_value)
                     _failure_sql = ", failure_info=?"
                     _failure_param = (failure_info_json(_failure_value),)
                 # Issue #2432：失败终态落库失败节点名（执行失败/超时/重试耗尽统一走此入口）
@@ -2383,6 +2974,8 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                         (status, _reason, _exit, _completed) + _failure_param + (seq,))
                 if _need_fallback:
                     log.warning(f"Event {seq}: bare failed update, backfilled diagnostic result (#476)")
+                _sync_dispatch_receipt_cursor(
+                    c, seq, status, result=_reason, failure_info=failure_info)
                 _notify_repo, _notify_issue, _notify_agent = _repo_key, _issue_id, _agent_type
             else:
                 if status in _TERMINAL:
@@ -2396,12 +2989,14 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                         (status, _now, seq))
                 else:
                     c.execute("UPDATE events SET status=? WHERE seq=?", (status, seq))
+                _sync_dispatch_receipt_cursor(
+                    c, seq, status, result=result, failure_info=failure_info)
             db.commit()
         except Exception as e:
             log.warning(f"Failed to update event {seq}: {e}")
     # Issue #2432：失败终态通知（锁外执行，通知内部会再次读库，避免嵌套加锁）
     if status == "failed" and _notify_repo:
-        mark_issue_failed_after_event(_notify_repo, _notify_issue, seq)
+        mark_issue_failed_after_event(_notify_repo, _notify_issue, seq, _notify_agent)
         _notify_pipeline_failure(_notify_repo, _notify_issue, _notify_agent, seq)
     if status in _TERMINAL:
         # 释放活跃守卫（独立 db_lock；避免在临界区内嵌套获取非可重入锁）
@@ -2651,7 +3246,9 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                           revive_from_timeout_failed: bool = False,
                           allow_from_takeover: bool = False,
                           task_id: str = "",
-                          raise_on_error: bool = False):
+                          raise_on_error: bool = False,
+                          repo_key: str = "",
+                          issue_id: str = ""):
     """写入执行结果（status, exit_code, duration, agent_logs, completed_at, result, structured_output）
 
     Issue #3927（审查修订）：终态保护锁按**事件维度统一**为 `t_ev:<seq>`（R1）——
@@ -2711,6 +3308,22 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                             c.execute("SELECT status, agent_type, repo_key, issue_id "
                                       "FROM events WHERE seq=?", (seq,))
                         row = c.fetchone()
+                        # Issue #6409：事件终态写入归属守卫。调用方声明期望 (repo_key, issue_id)
+                        # 与事件行实际归属不符即拒绝并告警；在 event_lock 内 SELECT 后判定，
+                        # 与同 seq 的终态写互斥，无 TOCTOU。事件行不存在时沿用既有 no-op 语义
+                        # （非 event 承载的合成任务会带高位 event_seq），不误判为归属不符。
+                        _owner_enforced = bool(repo_key and issue_id and row)
+                        if repo_key and issue_id and not row:
+                            log.info(f"Event {seq}: ownership guard — event not found, "
+                                     f"{status} write is a no-op (expect repo={repo_key} "
+                                     f"issue={issue_id})")
+                        elif _owner_enforced and _event_owner_mismatch(
+                                row[2], row[3], repo_key, issue_id):
+                            log.warning(f"Event {seq}: ownership mismatch — actual "
+                                        f"repo={row[2] or ''} issue={row[3] or ''}, "
+                                        f"expected repo={repo_key} issue={issue_id}; reject "
+                                        f"{status} write (Issue #6409)")
+                            return
                         # 接管态保护：事件一旦被标记 takeover（接手的是人，不是 worker），
                         # worker 侧的迟到 complete/fail 一律不得改写；只有接管服务自己
                         # （finish/abort，allow_from_takeover=True）能落终态。
@@ -2719,7 +3332,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                 log.info(f"Event {seq} is taken over by a human, skip {status} overwrite")
                                 return
                             log.info(f"Event {seq}: takeover -> {status} (by takeover service)")
-                        if row and row[0] in ("completed", "failed", "cancelled") and status in ("completed", "failed", "cancelled"):
+                        if row and row[0] in ("completed", "failed", "cancelled", "superseded") and status in ("completed", "failed", "cancelled"):
                             _revive_ok = (revive_from_timeout_failed
                                           and row[0] == "failed" and status == "completed")
                             # Issue #3834：接管 finish 是用户授权的终态写入。若让渡时 cancel_task
@@ -2762,9 +3375,13 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                 _sig = signal_name_for_exit(exit_code) or "SIGKILL"
                                 _cause = infer_term_cause(exit_code, "")
                                 _agent_hint = str(row[1] or "") if row else ""
+                                # Issue #6133：infra 中断 result 同时保留 cause 与 duration，
+                                # 供 QA verdict 归一化与对账回溯（SIGHUP/sandbox_evict）。
+                                _dur_hint = (f", duration={duration}s"
+                                             if duration is not None else "")
                                 result = (f"{status} (exit_code={_ec}, "
                                           f"killed_by={_sig} (cause={_cause}) "
-                                          f"agent={_agent_hint})")
+                                          f"agent={_agent_hint}{_dur_hint})")
                             else:
                                 result = f"{status} (exit_code={_ec})"
                             log.info(f"Event {seq}: terminal write with empty result, "
@@ -2784,25 +3401,94 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                             _failure_value = finalize_failure_info(
                                 failure_info, result=result, exit_code=exit_code,
                                 agent=_agent_type, runtime=_runtime)
+                            # coding 失败检查 tasks complete 收尾调用，缺失时归因
+                            # MissingTasksComplete 并透出到事件 result。
+                            if _agent_type == "coding":
+                                _tc_messages = _completion_check_messages(
+                                    c, seq, task_id, agent_logs)
+                                _failure_value = apply_missing_tasks_complete(
+                                    _failure_value, messages=_tc_messages,
+                                    exit_code=exit_code, agent_type=_agent_type)
                             if _result_was_empty and _raw_failure_info.get("message"):
                                 result = (f"[{_failure_value['error_type']}/"
                                           f"{_failure_value['phase_label']}] "
                                           f"{_failure_value['message']}")[:500]
+                            result = _annotate_missing_tasks_complete(
+                                result, _failure_value)
                             if _events_column_exists(c, "failure_info"):
                                 _failure_sql = ", failure_info=?"
                                 _failure_param = (failure_info_json(_failure_value),)
+                        elif (status == "completed" and isinstance(failure_info, dict)
+                              and failure_info.get("completion_evidence")):
+                            # Issue #6720：完成证据标记（completed 终态）随事件落库，
+                            # 使「退出码被完成证据覆盖」可统计、可复核。
+                            if _events_column_exists(c, "failure_info"):
+                                _failure_sql = ", failure_info=?"
+                                _failure_param = (failure_info_json(failure_info),)
                         # Issue #2432：失败终态落库失败节点名（执行失败/超时/重试耗尽统一在终态收口）
                         _set_failed_node = status == "failed" and "failed_node" in cols and _agent_type
                         _failed_sql = "" if not _set_failed_node else ", failed_node=?"
                         _failed_param = () if not _set_failed_node else (_agent_type,)
+                        # Issue #6409：归属守卫并入终态 UPDATE 条件 + rowcount 断言。
+                        # SELECT 校验与 UPDATE 同在 event_lock(seq) 内，防止归属被并发
+                        # 改写后仍覆盖其他任务结果。
+                        _owner_sql = ""
+                        _owner_param = ()
+                        if _owner_enforced:
+                            # 用 SELECT 到的实际归属值做条件（已归一校验通过），
+                            # 防止并发改写归属后覆盖其他任务结果。
+                            _owner_sql = " AND repo_key=? AND issue_id=?"
+                            _owner_param = (row[2], row[3])
                         # 终态 UPDATE：锁内短写
                         c.execute(
                             "UPDATE events SET status=?, exit_code=?, duration=?, completed_at=?, "
-                            "result=?" + _failed_sql + _failure_sql + " WHERE seq=?",
+                            "result=?" + _failed_sql + _failure_sql + " WHERE seq=?" + _owner_sql,
                             (status, exit_code, duration, completed_at, result)
-                            + _failed_param + _failure_param + (seq,))
+                            + _failed_param + _failure_param + (seq,) + _owner_param)
+                        _owner_ok = (not _owner_enforced) or c.rowcount > 0
+                        if _owner_ok:
+                            _sync_dispatch_receipt_cursor(
+                                c, seq, status, result=result, failure_info=failure_info)
                         db.commit()
+                        if not _owner_ok:
+                            log.warning(f"Event {seq}: ownership changed concurrently, "
+                                        f"skip {status} write (expect repo={repo_key} "
+                                        f"issue={issue_id}, Issue #6409)")
+                            return
                         _terminal_written = True
+                        # Issue #6675：QA 完成时把「实际已审 head」回写为一等字段，
+                        # 供队列 drain 折叠已被覆盖的同 head 派发。取值按执行侧锚点
+                        # 观测、结论记录的被审 head、派发锚点的优先序解析。
+                        if status == "completed" and _agent_type == "qa":
+                            try:
+                                c.execute("SELECT payload FROM events WHERE seq=?", (seq,))
+                                _prow = c.fetchone()
+                                if _prow:
+                                    try:
+                                        _pv = json.loads(_prow[0] or "{}")
+                                    except Exception:
+                                        _pv = {}
+                                    if not isinstance(_pv, dict):
+                                        _pv = {}
+                                    from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+                                        derive_reviewed_head_sha as _derive_reviewed,
+                                    )
+                                    _reviewed = _derive_reviewed(_pv, result, "")
+                                    _prev_reviewed = str(
+                                        _pv.get("reviewed_head_sha") or "").strip().lower()
+                                    if _reviewed and _prev_reviewed != _reviewed:
+                                        _pv["reviewed_head_sha"] = _reviewed
+                                        _pv["_reviewed_head_sha"] = _reviewed
+                                        c.execute(
+                                            "UPDATE events SET payload=? WHERE seq=?",
+                                            (json.dumps(_pv, ensure_ascii=False), seq))
+                                        db.commit()
+                                        log.info(
+                                            f"Event {seq}: reviewed_head_sha={_reviewed[:12]} "
+                                            f"(qa completion)")
+                            except Exception:  # noqa: BLE001 - 回写失败不阻断完成，但保留堆栈
+                                log.exception(
+                                    f"Event {seq}: persist reviewed_head_sha failed")
                         # Issue #3927 审查 R2：agent_logs/structured_output 在 event_lock
                         # 内补写（终态先行、大字段补齐拆事务；MySQL 不持全局锁，
                         # SQLite 由外层 _write_guard 覆盖）。失败登记 pending，
@@ -2828,7 +3514,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                             raise
     # Issue #2432：失败终态（执行失败/超时/重试耗尽）→ 异步通知飞书群，异常不阻断
     if _terminal_written and status == "failed" and _repo_key:
-        mark_issue_failed_after_event(_repo_key, _issue_id, seq)
+        mark_issue_failed_after_event(_repo_key, _issue_id, seq, _agent_type)
         _notify_pipeline_failure(_repo_key, _issue_id, _agent_type, seq)
     # 完成事件与 mark_issue_failed_after_event 对称：失败节点重跑成功后恢复需求状态。
     if _terminal_written and status == "completed" and _repo_key and _issue_id:
@@ -2845,13 +3531,51 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
         pass
 
 
+def resolve_event_type_for_seq(seq, *, context: str = "") -> tuple[str, bool]:
+    """按事件序号回查 events.event_type，返回 ``(value, hit)``（Issue #5030 统一入口）。
+
+    存量任务行 `event_type` 为空（直派落库硬编码空串的历史缺陷）时，入队
+    （``service.enqueue_task``）、claim 下发（``service._backfill_claim_event_type``）
+    与远端 worker（``agent._backfill_task_event_type``）都按 ``event_seq`` 回查权威
+    事件类型，保证 ``DEVOPS_EVENT_TYPE`` 契约有来源。返回 ``hit=False`` 覆盖序号缺失、
+    解析失败、无 events 行或查询异常——补偿逻辑不得把契约缺失升级为任务失败；
+    查询异常只记日志，``context`` 由调用方拼装定位信息。
+    """
+    try:
+        _seq = int(seq or 0)
+    except (TypeError, ValueError):
+        return "", False
+    if not _seq:
+        return "", False
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT event_type FROM events WHERE seq=?", (_seq,))
+            row = c.fetchone()
+    except Exception as e:  # noqa: BLE001 - 兜底查询失败不阻断调用方
+        log.warning(f"{context or 'event_type_for_seq'}: lookup failed seq={_seq}: {e}")
+        return "", False
+    value = str(row[0] or "") if row else ""
+    return value, bool(value)
+
+
+def event_type_for_seq(seq) -> str:
+    """按事件序号回查 events.event_type（写侧落库兼容包装，见
+    ``resolve_event_type_for_seq``）。"""
+    return resolve_event_type_for_seq(seq)[0]
+
+
 def get_events(repo_key: str, agent_type: str = "", issue_id: str = "",
                status: str = "", limit: int = 50, offset: int = 0,
-               include_payload: bool = False) -> list[dict]:
+               include_payload: bool = False, event_types=(),
+               after_seq: int = 0) -> list[dict]:
     """查询事件列表，支持按 agent/issue/status 过滤。
 
-    include_payload=True 时附带解析后的 payload（仅取 files/guard_impact 视图，
-    避免大 payload 全量返回；Issue #996 展示需求）。
+    - `status`：单值或状态集合（集合按 `IN` 过滤）；
+    - `event_types`：事件类型集合，非空时按 `IN` 过滤；
+    - `after_seq`：只取 seq 严格大于该值的事件（轮次边界收窄）；
+    - include_payload=True 时附带解析后的 payload（仅取 files/guard_impact 视图，
+      避免大 payload 全量返回；Issue #996 展示需求）。
     """
     clauses = ["repo_key=?"]
     params = [repo_key]
@@ -2863,8 +3587,23 @@ def get_events(repo_key: str, agent_type: str = "", issue_id: str = "",
         clauses.append("issue_id=?")
         params.append(issue_id)
     if status:
-        clauses.append("status=?")
-        params.append(status)
+        statuses = list(status) if isinstance(status, (list, tuple, set)) else [status]
+        statuses = [str(s) for s in statuses if str(s).strip()]
+        if len(statuses) == 1:
+            clauses.append("status=?")
+            params.append(statuses[0])
+        elif statuses:
+            clauses.append("status IN (%s)" % ",".join("?" * len(statuses)))
+            params.extend(statuses)
+    if event_types:
+        types = [event_types] if isinstance(event_types, str) else list(event_types)
+        types = [str(t) for t in types if str(t).strip()]
+        if types:
+            clauses.append("event_type IN (%s)" % ",".join("?" * len(types)))
+            params.extend(types)
+    if after_seq:
+        clauses.append("seq>?")
+        params.append(int(after_seq))
 
     where = " AND ".join(clauses)
     with db_lock:
@@ -2965,6 +3704,22 @@ def _payload_pr_number(payload: dict) -> str:
     return ""
 
 
+def _normalize_issue_number(value) -> str:
+    """Issue 号归一唯一实现：复用 kernel 单源，容忍 ``#`` 前缀与空白。"""
+    return normalize_issue_ident(value)
+
+
+def _payload_issue_number(payload: dict) -> str:
+    """事件 payload 的 issue 号：``issue_number`` 优先，兼容 ``issue_id``（Issue #6749）。"""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("issue_number", "issue_id"):
+        val = _normalize_issue_number(payload.get(key))
+        if val:
+            return val
+    return ""
+
+
 def _load_event_payload(raw) -> dict:
     try:
         parsed = json.loads(raw or "{}")
@@ -2973,25 +3728,52 @@ def _load_event_payload(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def find_latest_qa_event_by_pr(repo_key: str, pr_number,
+def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
+                               issue_number=None,
                                limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
-    """同 (repo, PR) 最新一条 qa a2a 事件（按 seq 倒序），无记录/异常返回 {}。
+    """同 (repo, PR[, issue]) 最新一条 qa a2a 事件（按 seq 倒序），无记录/异常返回 {}。
 
-    返回 ``{seq, status, result, summary, payload, structured, created_at, completed_at}``。
+    返回 ``{seq, status, result, summary, payload, structured, idempotency_key,
+    round, created_at, completed_at, exit_code, duration, failure_info}``。
     只取 qa 的 a2a_event：QA verdict 由 qa Agent 任务产出；PR 侧原始 review webhook
     （pull_request_review/note_hook_pr）不是 QA 结论，不纳入判定。
+
+    Issue #6133：补取 exit_code/duration/failure_info，供 verdict 归一化区分 infra
+    终止（沙箱驱逐 SIGHUP / cause=sandbox_evict / exit_code=-1）与真实审查失败。
+
+    Issue #5202：``round_number`` 非 0 时只取该轮次事件，供派发门禁判断「同 head
+    同轮已有结论」而不同轮次（r5→r6）合法放行。形参名避开内置 ``round``。
+
+    Issue #6749：``pr_number`` 按数值归一，缺失/``"0"``/``0`` 表示 issue 级流程，
+    直接返回 {}；传 ``issue_number`` 时只匹配同单事件（payload 缺 issue 维度时
+    不收紧），避免"PR 0"把同仓所有 issue 级 QA 事件合成一个跨单合集。
     """
-    _pr = str(pr_number or "").strip().lstrip("#")
+    _pr = _normalize_pr_number(pr_number)
+    _issue = _normalize_issue_number(issue_number)
     if not (repo_key and _pr):
         return {}
+    try:
+        _want_round = int(round_number or 0)
+    except (TypeError, ValueError):
+        _want_round = 0
     try:
         with db_lock:
             c = db.cursor()
             _has_structured = _events_column_exists(c, "structured_output")
             _sel_struct = "structured_output" if _has_structured else "NULL AS structured_output"
+            # QA 复审：structured_output/failure_info 有列存在性保护，exit_code/
+            # duration 也按同一口径保护，避免老库缺列整条查询失败。
+            _has_exit = _events_column_exists(c, "exit_code")
+            _sel_exit = "exit_code" if _has_exit else "NULL AS exit_code"
+            _has_duration = _events_column_exists(c, "duration")
+            _sel_duration = "duration" if _has_duration else "NULL AS duration"
+            _has_failure = _events_column_exists(c, "failure_info")
+            _sel_failure = "failure_info" if _has_failure else "NULL AS failure_info"
             c.execute(
                 "SELECT seq, status, result, summary, payload, created_at, completed_at, "
-                f"{_sel_struct} FROM events WHERE repo_key=? AND agent_type='qa' "
+f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
+                f"idempotency_key FROM events "
+                "WHERE repo_key=? AND agent_type='qa' "
                 "AND event_type='a2a_event' ORDER BY seq DESC LIMIT ?",
                 (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
         # Issue #5034: fetchall moved out of db_lock (execute completed under lock;
@@ -3000,9 +3782,19 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number,
     except Exception as e:
         log.warning(f"find_latest_qa_event_by_pr failed ({repo_key}/#{_pr}): {e}")
         return {}
+    from src.domains.runtime.engine.qa_verdict_dispatch_guard import event_round
     for row in rows:
         payload = _load_event_payload(row[4])
         if _payload_pr_number(payload) != _pr:
+            continue
+        if (_issue and _payload_issue_number(payload) not in ("", _issue)):
+            continue
+        _idem_key = str(row[11] or "").strip() if len(row) > 11 else ""
+        # Issue #5202：轮次读侧复用 event_round 单一实现，补读 DB 列幂等键与
+        # context/result/summary，避免 payload 缺字段时轮次过滤漏掉历史事件。
+        _evt_round = event_round(
+            payload, _idem_key, row[2] or "", row[3] or "")
+        if _want_round and _evt_round != _want_round:
             continue
         structured = None
         if len(row) > 7 and row[7]:
@@ -3014,8 +3806,61 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number,
         return {"seq": int(row[0] or 0), "status": str(row[1] or ""),
                 "result": row[2] or "", "summary": row[3] or "",
                 "payload": payload, "structured": structured,
-                "created_at": row[5] or "", "completed_at": row[6] or ""}
+                "idempotency_key": _idem_key, "round": _evt_round,
+                "created_at": row[5] or "", "completed_at": row[6] or "",
+                "exit_code": row[8],
+                "duration": row[9],
+                "failure_info": parse_failure_info(row[10])}
     return {}
+
+
+def find_completed_qa_events_by_pr(repo_key: str, pr_number,
+                                   exclude_seq: int = 0,
+                                   limit: int = _QA_VERDICT_SCAN_LIMIT) -> list:
+    """同 (repo, PR) 下已完成的 qa a2a 事件（按 seq 倒序，Issue #6675）。
+
+    供队列 drain 按「实际已审 head」去重：只把 ``completed`` 计入覆盖，
+    failed/cancelled 允许重试。返回 ``[{seq, payload, result, summary,
+    completed_at}]``；读失败返回空列表（调用方 fail-open 放行）。
+
+    PR 号在 payload JSON 内，SQL 先按 ``payload LIKE %pr%`` 收窄再取
+    ``_QA_VERDICT_SCAN_LIMIT`` 行，避免高活跃仓库在全仓 qa 完成事件上先
+    LIMIT 后过滤而漏掉目标 PR；嵌套 PR 对象同样含该数字子串，不会漏取。
+    """
+    _pr = str(pr_number or "").strip().lstrip("#")
+    if not (repo_key and _pr):
+        return []
+    try:
+        _exclude = int(exclude_seq or 0)
+    except (TypeError, ValueError):
+        _exclude = 0
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, payload, result, summary, completed_at, "
+                "idempotency_key FROM events "
+                "WHERE repo_key=? AND agent_type='qa' AND event_type='a2a_event' "
+                "AND status='completed' AND payload LIKE ? ORDER BY seq DESC LIMIT ?",
+                (repo_key, f"%{_pr}%",
+                 max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
+        # Issue #5034 同款：execute 在锁内完成，fetchall 移出 db_lock。
+        rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"find_completed_qa_events_by_pr failed ({repo_key}/#{_pr}): {e}")
+        return []
+    out = []
+    for row in rows:
+        seq = int(row[0] or 0)
+        if _exclude and seq == _exclude:
+            continue
+        payload = _load_event_payload(row[1])
+        if _payload_pr_number(payload) != _pr:
+            continue
+        out.append({"seq": seq, "payload": payload, "result": row[2] or "",
+                    "summary": row[3] or "", "completed_at": row[4] or "",
+                    "idempotency_key": str(row[5] or "")})
+    return out
 
 
 def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: int,
@@ -3075,10 +3920,6 @@ def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: i
 _CODING_ACTIVE_STATUS = ("pending", "queued", "dispatched", "running")
 
 
-def _normalize_issue_number(value) -> str:
-    return str(value or "").strip().lstrip("#")
-
-
 def find_active_coding_event_by_pr(repo_key: str, pr_number,
                                    issue_number=None,
                                    exclude_seq: int = 0,
@@ -3125,7 +3966,7 @@ def find_active_coding_event_by_pr(repo_key: str, pr_number,
         payload = _load_event_payload(row[3])
         if _payload_pr_number(payload) != _pr:
             continue
-        if _issue and _normalize_issue_number(payload.get("issue_number")) not in ("", _issue):
+        if _issue and _payload_issue_number(payload) not in ("", _issue):
             continue
         _matches.append({"seq": int(row[0] or 0), "status": status,
                          "created_at": row[2] or "", "payload": payload})

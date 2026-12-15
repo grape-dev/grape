@@ -1,45 +1,25 @@
-"""沙箱 DB 查询 DAO 层——集中 SQL 和事务逻辑。
-
-manager.py 不直接 import session_manager，通过 SandboxRepository 委托 DB 访问。
-每个方法独立 with db_lock + db.commit()，不跨方法持有 session。
-
-Repository 只负责 DB 访问，不放业务判断。
-"""
 from __future__ import annotations
 
 import logging
 from typing import Callable
 
+from src.kernel.sandbox_states import LIVE_SANDBOX_STATES
+
 log = logging.getLogger(__name__)
 
 
 class SandboxRepository:
-    """沙箱相关 DB 查询——集中 SQL 和事务逻辑。
-
-    每个方法内部 with db_lock + db.commit()，不跨方法持有 session。
-    测试时可注入 mock session_factory 替换 DB 连接。
-    """
 
     def __init__(self, session_factory=None):
-        """Args:
-            session_factory: 可选，返回 (db, db_lock) 元组的 callable。
-                默认从 src.kernel.session_manager import db, db_lock。
-        """
         self._session_factory = session_factory
 
     def _get_session(self):
-        """返回 (db, db_lock)。延迟 import 避免循环。"""
         if self._session_factory:
             return self._session_factory()
         from src.kernel.session_manager import db, db_lock
         return db, db_lock
 
     def query_task_context(self, task_id: str) -> tuple[str, str, int]:
-        """查 agent_tasks 拿 issue_id/repo_key/user_id。
-
-        Returns:
-            (issue_id, repo_key, user_id) — 查不到返回 ("", "", 0)
-        """
         if not task_id:
             return "", "", 0
         try:
@@ -60,15 +40,6 @@ class SandboxRepository:
         return "", "", 0
 
     def query_llm_env(self, user_id: int, engine_type: str = "") -> dict[str, str]:
-        """查 grape_t_user_llm_credentials 拿 LLM 凭据。两级 fallback: 引擎专属 → 通用兜底。
-
-        Args:
-            user_id: 用户 ID
-            engine_type: 引擎类型(hermes/opencode)，空串走通用兜底
-
-        Returns:
-            _LLM_* env dict — 查不到返回空 dict
-        """
         if not user_id:
             return {}
         try:
@@ -89,13 +60,7 @@ class SandboxRepository:
         return {}
 
     def query_sandbox_config(self, runtime_id: int, engine_name: str) -> tuple[str, str]:
-        """查 grape_t_engine_sandbox_config 拿 sandbox_mode + degrade_policy。
-
-        Returns:
-            (mode_str, degrade_str) — 查不到返回 ("", "")
-        """
         try:
-            # 表归 mgmt：SQL 在 mgmt public 一份
             from src.domains.mgmt import public as _mg_mode
             row = _mg_mode.engine_sandbox_mode(runtime_id, engine_name)
             if row:
@@ -105,11 +70,6 @@ class SandboxRepository:
         return "", ""
 
     def query_runtime_info(self, runtime_id: int) -> dict:
-        """查 agent_runtimes.runtime_info JSON 解析为 dict。
-
-        Returns:
-            runtime_info dict — 查不到返回空 dict
-        """
         try:
             import json as _json
             db, db_lock = self._get_session()
@@ -124,11 +84,6 @@ class SandboxRepository:
         return {}
 
     def query_sandbox_template(self, engine_name: str, runtime_id: int | None = None) -> tuple[str, str]:
-        """查沙箱模板——先查 grape_t_sandbox_templates 表，再 fallback grape_t_engine_sandbox_config。
-
-        Returns:
-            (template_id, provider_name) — 查不到返回 ("", "")
-        """
         try:
             db, db_lock = self._get_session()
             with db_lock:
@@ -140,27 +95,26 @@ class SandboxRepository:
                         key=lambda p: getattr(get_adapter(p), "priority", 100),
                     )
                     if _cloud_platforms:
-                        # 表归 mgmt：候选集从 public 取，原先库里的 ORDER BY CASE provider
-                        # 排序挪到这里做（跨库后无法在 SQL 里按调用方的 platform 顺序排）。
                         from src.domains.mgmt import public as _mg_tpl
                         _prio = {p_: i for i, p_ in enumerate(_cloud_platforms)}
                         _cands = _mg_tpl.sandbox_template_candidates(f'%"{engine_name}"%')
                         if _cands:
-                            # 等价于原来的
-                            #   ORDER BY CASE provider <_cloud_platforms 顺序> ELSE 999 END,
-                            #           CASE WHEN engines = '["<engine>"]' THEN 0 ELSE 1 END,
-                            #           updated_at DESC
-                            #   LIMIT 1
                             _exact = f'["{engine_name}"]'
+                            _platform_cache: dict[str, str] = {}
+
+                            def _platform(x):
+                                _pid = x[1]
+                                if _pid not in _platform_cache:
+                                    _platform_cache[_pid] = _mg_tpl.sandbox_provider_platform(_pid) or ""
+                                return _platform_cache[_pid]
 
                             def _rank(x):
-                                return (_prio.get(x[1], 999), 0 if x[2] == _exact else 1)
+                                return (_prio.get(_platform(x), 999), 0 if x[2] == _exact else 1)
 
                             _best_rank = min(_rank(x) for x in _cands)
                             _tied = [x for x in _cands if _rank(x) == _best_rank]
-                            _top = max(_tied, key=lambda x: str(x[3] or ""))   # updated_at 降序
-                            return _top[0] or "", _top[1] or ""
-                # fallback：grape_t_engine_sandbox_config 旧表（查 sandbox_provider）
+                            _top = max(_tied, key=lambda x: str(x[3] or ""))
+                            return _top[0] or "", _platform(_top) or ""
                 from src.domains.runtime.agents.sandbox.backends import get_cloud_platforms as _get_cp
                 _cloud_list = _get_cp()
                 if not _cloud_list:
@@ -178,14 +132,6 @@ class SandboxRepository:
         return "", ""
 
     def make_db_state_reporter(self) -> Callable:
-        """构造 DB 版 state_reporter——写 grape_t_cloud_sandboxes 表。
-
-        返回的 reporter 每次调用时创建短生命周期 session（with db_lock），
-        不长期持有 DB 连接。测试时可注入 mock session_factory。
-
-        Returns:
-            state_reporter 回调函数
-        """
         def _reporter(*, state, sandbox_id="", issue_id="", repo_key="",
                       provider="", last_refresh_at="", agent_installed=None):
             from datetime import datetime, timezone
@@ -202,7 +148,6 @@ class SandboxRepository:
                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
                             (_nru(), issue_id, repo_key, sandbox_id, provider, state, _ts, _ts),
                         )
-                        # UPDATE 按 sandbox_id（每环节新建，sandbox_id 全局唯一）
                         if sandbox_id:
                             c.execute(
                                 "UPDATE grape_t_cloud_sandboxes SET provider=?, state=?, last_refresh_at=? "
@@ -210,26 +155,47 @@ class SandboxRepository:
                                 (provider, state, _ts, sandbox_id),
                             )
                     else:
+                        # 活着声明只能推进 live 行：非 live 的 killed / kill_failed / lost /
+                        # stale / orphaned 是已终结或杀箱待重试，续租把它们写回 running 会让
+                        # sweeper 的重试杀箱失去对象（CS7-10）。killed 是终态声明、单调收敛，
+                        # 不受此限。先读一次台账拿出结论，再在 UPDATE 上重述同一条守卫——
+                        # 读与写是两条语句，跨进程的 sweeper 可能恰好落在两者之间。
+                        if state in LIVE_SANDBOX_STATES and sandbox_id:
+                            c.execute("SELECT state FROM grape_t_cloud_sandboxes "
+                                      "WHERE sandbox_id=?", (sandbox_id,))
+                            _row = c.fetchone()
+                            _cur = str((_row[0] if _row else "") or "")
+                            if _cur and _cur not in LIVE_SANDBOX_STATES:
+                                log.warning(f"db_state_reporter: {state} report skipped for "
+                                            f"{sandbox_id}: ledger state={_cur}")
+                                return {"skipped": True, "state": _cur}
+                        _live = tuple(sorted(LIVE_SANDBOX_STATES))
+                        _guard = ""
+                        _guard_args: tuple = ()
+                        if state in LIVE_SANDBOX_STATES:
+                            _guard = f" AND state IN ({','.join('?' * len(_live))})"
+                            _guard_args = _live
                         if last_refresh_at:
                             c.execute(
                                 "UPDATE grape_t_cloud_sandboxes SET state=?, last_refresh_at=? "
-                                "WHERE sandbox_id=?",
-                                (state, last_refresh_at, sandbox_id),
+                                "WHERE sandbox_id=?" + _guard,
+                                (state, last_refresh_at, sandbox_id) + _guard_args,
                             )
                         else:
                             c.execute(
                                 "UPDATE grape_t_cloud_sandboxes SET state=? "
-                                "WHERE sandbox_id=?",
-                                (state, sandbox_id),
+                                "WHERE sandbox_id=?" + _guard,
+                                (state, sandbox_id) + _guard_args,
                             )
                         if agent_installed is not None:
                             c.execute(
                                 "UPDATE grape_t_cloud_sandboxes SET agent_installed=? "
-                                "WHERE sandbox_id=?",
-                                (agent_installed, sandbox_id),
+                                "WHERE sandbox_id=?" + _guard,
+                                (agent_installed, sandbox_id) + _guard_args,
                             )
                     db.commit()
             except Exception as e:
                 log.error(f"db_state_reporter failed: {e}")
-                raise  # A 机器 DB 失败 = 资源泄漏
+                raise
+            return {"skipped": False, "state": state}
         return _reporter

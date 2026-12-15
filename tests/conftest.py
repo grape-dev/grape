@@ -102,6 +102,11 @@ def _ensure_test_db():
     # S106：文件删除已上移到 conftest 导入期（见上），此处只做建表初始化
     from src.api.db_setup import init_database
     init_database()
+    # Issue #4224：测试库代表「已初始化完成的部署」——把 admin_pwd_initial 置 0，
+    # 否则默认口令态会让所有 admin 接口 403 PASSWORD_CHANGE_REQUIRED，非本议题用例全红。
+    # 受限态用例（tests/test_issue_4224_admin_pwd_initial_scope.py）自己显式置 1 并还原。
+    from src.domains.mgmt.user.db import set_meta_value as _set_meta
+    _set_meta("admin_pwd_initial", "0")  # set_meta_value 内部自带 db_lock
     yield
 
 
@@ -134,6 +139,24 @@ def _reset_db_path():
     _test_db = os.path.join(ROOT, "data", "test_sessions.db")
     os.environ["DEVOPS_DB_PATH"] = _test_db
     yield
+
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_user_attribution_cache():
+    """每个测试前后清空归属解析的进程内正/负缓存（Issue #6125）。
+
+    `issues_center._get_user_id_by_gitcode` 自带 TTL 缓存（负 60s / 正 300s）。同一
+    pytest 进程里不同用例会对同一 (provider, login) 先 miss 后命中（或反之），
+    缓存不复位会让「种子写入后应命中」的用例读到上一个用例的 miss —— 表现为随机红。
+    """
+    try:
+        from src.domains.runtime.issues_center import clear_attribution_cache
+    except Exception:  # noqa: BLE001 - import 失败的用例不需要缓存隔离
+        yield
+        return
+    clear_attribution_cache()
+    yield
+    clear_attribution_cache()
 
 @pytest.fixture(autouse=True)
 def _isolate_src_modules_and_env():
@@ -399,5 +422,29 @@ def _reset_repo_bot_token_cache():
 
         invalidate_repo_bot_token_cache()
         _fallback_warn_at.clear()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _reset_git_credential_cache():
+    """git-credential 会话级凭据缓存（Issue #6331，reland #3504）在用例间必须复位。
+
+    缓存条目/失败短缓存/在飞 single-flight 都是进程级状态；用例共用固定
+    repo_key + 逐用例重播种的写法，不复位会让后续用例命中上一用例的凭据
+    （假绿）或在飞线程跨用例回填（假红随机漂移）。reset 递增 epoch，晚到的
+    在飞写入按 epoch 失配丢弃。
+    """
+    try:
+        from src.domains.mgmt import git_credential_cache
+
+        git_credential_cache.reset()
+    except Exception:  # noqa: BLE001 - 模块未就位时不阻塞用例
+        pass
+    yield
+    try:
+        from src.domains.mgmt import git_credential_cache
+
+        git_credential_cache.reset()
     except Exception:  # noqa: BLE001
         pass

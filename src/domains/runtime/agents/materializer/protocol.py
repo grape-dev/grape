@@ -27,7 +27,22 @@ class FileSink(Protocol):
 
     @property
     def repo_dir(self) -> str:
-        """repo 根目录（知识物化的父目录）。"""
+        """repo 根目录（代码检出目标）。"""
+        ...
+
+    @property
+    def asset_dir(self) -> str:
+        """平台资产根目录（repo 外，Issue #5452）。未提供时返回空串。"""
+        ...
+
+    @property
+    def project_info_dir(self) -> str:
+        """项目知识物化目录。未提供时返回空串（Materializer 回退 repo 根）。"""
+        ...
+
+    @property
+    def knowledge_dir(self) -> str:
+        """沉淀知识物化目录。未提供时返回空串（Materializer 回退 repo 根）。"""
         ...
 
     def write_file(self, dest_dir: str, rel: str, content: str) -> None:

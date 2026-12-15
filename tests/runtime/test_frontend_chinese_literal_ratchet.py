@@ -46,13 +46,20 @@ ZH = re.compile(r"['\"]([^'\"]*[\u4e00-\u9fff][^'\"]*)['\"]")
 
 # 2026-11-13 迁移后快照（只减不增）
 FROZEN = {
-    "AccountView.vue": 102, "AdminView.vue": 1, "AgentView.vue": 0,
+    # #5261 注册（2026-12-01）：AccountView 102→105 为新增的 3 条 zh 兜底串
+    # （autofill_password_hint / autofill_clear / err_password_autofill，键已同步
+    # locales/{zh,en}/app.json 的 account 块，兜底串仅缺语言包时首帧可见），
+    # 按既有「现状重刷、此后只减不增」口径如实入账。
+    "AccountView.vue": 105, "AdminView.vue": 1, "AgentView.vue": 0,
 "AutopilotView.vue": 13, "ChatView.vue": 92, "DashboardView.vue": 122,
     "EventView.vue": 132, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
     "IssuesView.vue": 180, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
     "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 3, "Organizations.vue": 17,
     "Pipeline.vue": 5, "ReposView.vue": 19, "RuntimesView.vue": 19,
-    "SceneCard.vue": 7, "SceneMarket.vue": 93,
+    "SceneCard.vue": 7, "SceneMarket.vue": 82,
+    # 2026-12-12 #6577（QA D1 整改）：场景市场套件/实践/留言文案改走
+    # skills.* 语言包（zh/en 双包已补），删除 keyDefaults 内联中文兜底 → 119→82。
+    # 82 < base 93，守卫维持「只减不增」。
     # 现状重刷（2026-12-06，weekly-mys→dev@7d8e3f46b0 变基并集）：ChatView 80→84 /
     # SceneCard 5→7 / SceneMarket 91→93 为 dev 基线带入的 zh 兜底串存量（#6092 场景
     # 作用域视图与聊天引擎态文案；三文件本单未触及），按「现状重刷、此后只减不增」入账。

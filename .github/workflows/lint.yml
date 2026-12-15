@@ -43,12 +43,26 @@ jobs:
           pip install -e ".[all,dev]"
       - name: make lint (import / F821 / duplicate-defs / F811 / async-blocking)
         run: make lint
+      - name: Issue #5993 C-tier machine gates regression (pytest)
+        # QA 复审 Critical：三套 scripts 门禁用例此前未进 CI 白名单，门禁脚本改坏
+        # （SQL 列槽位错位、缺省只审 HEAD~1、main() 不接 argv）PR 仍会绿。
+        run: |
+          python -m pytest -q tests/scripts/test_check_change_size.py \
+                            tests/scripts/test_check_metric_collectable.py \
+                            tests/scripts/test_check_secrets_sql_literals.py
       - name: Worktree session refs and stale registration regression
         # Session gitdir object visibility, stale worktree registration, and
         # missing baseline refs otherwise surface only on worker hosts.
         run: |
           python -m pytest -q tests/runtime/test_issue_5284_session_gitdir_alternates.py \
             tests/runtime/test_issue_5359_missing_registered_worktree.py
+      - name: Worker config-dir instance split regression
+        # PR #3546 QA C-2：root 放行快照/自动升级 --dir 等此前只在本地跑，CI 无入口。
+        # os_adapter 为本 PR 核心判据套件，一并登记（跨形态用例均显式注入形态）。
+        run: |
+          python -m pytest -q tests/runtime/test_worker_auto_upgrade.py \
+            tests/runtime/test_os_adapter.py \
+            tests/scripts/test_issue_3602_root_engine_env.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -56,6 +70,7 @@ jobs:
         run: |
           node tests/js/test_org_dispatch_ui_guards.js
           node tests/js/test_org_repo_branch_picker.js
+          node tests/js/test_org_ux_provision_status.js
           node tests/js/test_org_scope_repo_dropdown.js
           node tests/js/test_issue_4931_default_repo_entry.js
           # Issue #5483：组织作用域仓库上下文（刷新/深链空组织、大厅选仓、tasks/autopilot）
@@ -69,6 +84,8 @@ jobs:
           node tests/js/test_beta_apply_inline_handlers.js
           # Issue #5415：事件页阶段徽标/迷你进度条 + 流水线阶段入口
           node tests/js/test_issue_5415_event_stage_badge.js
+          # Issue #6693：事件返回需求详情——PR/#0 不得解析为 Issue 号，回列表前给提示
+          node tests/js/test_issue_6693_event_back_issue_detail.js
           # System trace events (runtime_retry/stalled/blocked) are not execution
           # carriers: the issue timeline must fold them into the originating event.
           node tests/js/test_issue_timeline_trace_fold.js
@@ -79,6 +96,8 @@ jobs:
           # Issue #6004: create-project platform set = identity bindings ∪ usable
           # PAT credentials (decoupled from the repo list), single-platform render.
           node tests/js/test_issue_6004_create_platform_set.js
+          # Issue #6477: 托管列表星标点击不得即时重排（同名仓跨平台各自独立）。
+          node tests/js/test_issue_6477_favorite_click_order.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -88,6 +107,12 @@ jobs:
         # 30s 看门狗的三条判据：登录页已渲染不误报；登录卡没渲染出来 / 入口脚本没执行
         # 都必须照常报（否则白屏无提示、无 RUM）。PR #2629。
         run: node tests/js/test_boot_watchdog_login_flag.js
+      - name: "DevBox sandbox git-clone failure keeps stderr (event #267)"
+        # run_cmd only returns stdout while git writes every error to stderr:
+        # without the 2>&1 in the clone command the field log shows nothing but
+        # `exit=128 output=`, which made DNS/TLS/auth undiagnosable.
+        run: |
+          python -m pytest -q tests/runtime/test_devbox_clone_error_visibility.py
       - name: Issue #5464 rehost-after-unbind regression (pytest)
         # PR 复审 Required-5：本 PR 的回归文件此前只在本地跑过，没进任何 CI 白名单。
         # 解绑清凭据（fail-closed）、rc 命中先验权限、错误分层三类行为此后有门禁。
@@ -100,6 +125,17 @@ jobs:
         # 同一套件同时守 old takeover-context 端点（同类未收口明文面）的归属校验与脱敏。
         run: |
           python -m pytest -q tests/runtime/test_issue_6083_task_detail_access.py
+      - name: "Issue #4848 sandbox engine health self-heal (pytest)"
+        # PR #3232 QA REQ-D15：新增自愈/双维度回归套件此前只在本地跑；显式清单制
+        # CI 无入口，自愈五条件与 dispatch_blocked 两向断言静默回归不可见。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4848_sandbox_health_selfheal.py
+      - name: "Issue #6666 sandbox template provider filter regression (pytest)"
+        # 守卫不变式：模板 INSERT 的列/占位符/实参三者同序对齐，`?provider=` 查询参数
+        # 归一为 provider_id 过滤。任一退化（列错位、实参对不上、provider 维度被
+        # 凭据名/平台名顶替）时本 step 变红。
+        run: |
+          python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.
@@ -155,15 +191,12 @@ jobs:
         # fallback for legacy rows.
         run: |
           python -m pytest -q tests/runtime/test_issue_4486_scene_owner_uid.py
-      - name: "QA gate script resolution regression (issue #5276)"
-        # QA 复审 Required：本单新增的 `test_issue_5276_qa_gate_script.py` 与承载
-        # `resolve_qa_gate_script()` 的 `test_prompt_builder.py` 此前只在本地跑过，
-        # 本 job 逐文件列举 pytest step、无全量兜底，CI 里 0 命中 → PR 声明的
-        # 「按仓库实际脚本清单解析 check-all / run-checks / 双缺失回退」与 prompt
-        # 锚点产出无法在 PR 上复算，退回写死 `scripts/run-checks.sh` 也不会变红。
+      - name: "QA review prompt regression (issue #5321)"
+        # QA 审查 prompt 不再携带门禁段（门禁由 CI/场景承担）。本步锁定
+        # 「prompt 里没有门禁命令 / 复跑要求 / gate 记录格式」并复跑 prompt 构建套件，
         # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
-          python -m pytest -q tests/kernel/test_issue_5276_qa_gate_script.py \
+          python -m pytest -q tests/kernel/test_issue_5321_prompt_gate_fallback.py \
                             tests/kernel/test_prompt_builder.py
       - name: Repo identity single-source regression (issue #4087)
         # PR #2186 复审 Optional：新回归文件未挂 CI，合入后「身份单点解析 + 出站硬校验 +
@@ -220,11 +253,23 @@ jobs:
         # PR #2865 QA F2：i18n 语言包棘轮（LOCALE_FINGERPRINT + 四页 cacheVer
         # 单调下界）此前只挂本地 check-all.sh，CI 无入口——语言包/cacheVer 登记
         # 值写错时 CI 仍绿。与前端缓存棘轮同批纳入本步骤，改了就跑。
+        # PR #3173 QA F3：chunk 源指纹棘轮（源变而版本号未抬档必须红）同样只挂
+        # check-all.sh，CI 无入口——chunk 输入改了、页面版本号没动时 CI 仍绿。
         run: |
           python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
                             tests/insight/test_pr1077_observability_endpoints.py \
                             tests/api/test_frontend_cache_version_ratchet.py \
-                            tests/api/test_i18n_locale_cache_ratchet.py
+                            tests/api/test_i18n_locale_cache_ratchet.py \
+                            tests/api/test_frontend_bundle_source_ratchet.py
+      - name: "Engine dispatch_blocked / claim-chain parity regression (issue #6501)"
+        # Issue #6501 观测面与认领链同尺子：新增后端熔断（backend_status degraded）
+        # 覆盖、engine-status 三个新字段，以及 Dashboard 徽标源级断言。此前只跑在
+        # 本地，CI 无入口——原因码/detail/uid 键被改回都不会红。与 PR 描述「测试」
+        # 段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/api/test_issue_6501_engine_dispatch_block.py \
+                            tests/runtime/test_issue_5208_dispatch_decision.py
+          node tests/js/test_issue_6501_engine_dispatch_badge.js
       - name: "Chat engines degraded contract regression (PR #2865 QA F1)"
         # PR #2865 QA F1：/chat/config 的 engines_degraded/engines_unavailable_reason
         # 契约（正常 False / 真空引擎 False / 查询失败 True+query_failed）此前只在
@@ -261,15 +306,18 @@ jobs:
         run: |
           python -m pytest -q tests/api/test_llm_credential_user_toggle.py \
                             tests/api/test_openapi.py
-      - name: Project favourites and searchable repo switcher regression (issue #4962)
+      - name: Project favourites and searchable repo switcher regression (issue #4962, #6477)
         # Issue #4962 新增的用例此前只在本地跑过（CI 无入口），合入后
         # 「关注写入鉴权/可见性、幂等、搜索单一口径、侧边栏兜底节奏配置项」
         # 四族静默回归不可见；本步骤让 PR 描述的用例计数在 CI 上可复算。
+        # Issue #6477 追加：星标写入按精确 repo_key 命中，同名仓跨平台互不影响；
+        # 本 job 逐文件列举、无目录级兜底，未登记即 CI 零命中，PR 声明的用例数无法复算。
         run: |
           python -m pytest -q tests/mgmt/test_issue_4962_repo_favorites.py \
                             tests/mgmt/test_issue_4962_favorite_auth.py \
                             tests/mgmt/test_issue_4962_repo_search_query.py \
-                            tests/api/test_issue_4962_sidebar_fill_config.py
+                            tests/api/test_issue_4962_sidebar_fill_config.py \
+                            tests/mgmt/test_issue_6477_favorite_exact_key.py
       - name: Autopilot no-progress stall regression (issue #3741)
         # PR #2160 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
         # 合入后「指纹判据 / 重派耗尽收口 / poll 超时终止 / 反向残留 sweep」四族静默回归不可见。
@@ -288,6 +336,12 @@ jobs:
         # 与 PR 描述「测试」段同一命令（27 例），PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_5222_progress_signal.py
+      - name: Reasoning-stream no-progress hold regression (issue #6726)
+        # Issue #6726：reasoning 持续流式不得走 REQUEUE → EXHAUSTED → FAILED。本 job 是逐文件
+        # 白名单、无目录级兜底，未登记即 CI 零命中——改坏 `reasoning_active` 唯一豁免
+        # （含指纹重复步让位于 reasoning 流式）不会变红。与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6726_reasoning_hold.py
       - name: Atomcode repeated-step semantic-empty-input regression (issue #5970)
         # Issue #5970：独立 step，避免与承载基线既有红用例的 #3741 step 混跑而淹没守护；
         # atomcode「截断标签 + input_json={}」31 步误杀形态在此单独复算。
@@ -306,6 +360,13 @@ jobs:
         # 本步骤与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_6063_platform_assets_no_pr.py
+      - name: Cloud sandbox asset decoupling + idempotent repo ensure regression (issue #5452)
+        # Issue #5452 复审 REQ-D15：平台资产（skill/project-info/knowledge）迁出 repo 根、
+        # 幂等 ensure_repo 的失败传染语义（REQ-D08：分支切换/迁移失败必须显式失败）、
+        # 遗留资产原子迁移与 bootstrap 结构化日志，此前只在本地跑；纳入门禁后改坏即变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5452_asset_decoupling.py \
+                            tests/runtime/test_cubesandbox.py
       - name: Claim health gate lock discipline regression
         # 认领健康闸的口径（锁外判定、每轮一次、按引擎 TTL 缓存、异常 fail-closed）只靠
         # 行为用例守护：没有 CI 入口时，把判定重新放回 db_lock 内也照样全绿。
@@ -527,6 +588,13 @@ jobs:
         run: |
           python -m pytest -q tests/insight/test_obs_llm_usage.py \
                             -k "issue4151 or workdir_rebuilds or idempotent_no_errno2"
+      - name: "Opencode ledger usage regression (issue #6542)"
+        # PR #3532 复审 Required：opencode 2.x 的 compaction 行自带 tokens/cost，只过滤
+        # type='assistant' 会让压缩调用静默少计；水位查询失败归零还会把全库历史重复计入。
+        # 本 step 用 `-k opencode` 选中该适配器全部用例（含 1.x/2.x/compaction/水位失败），
+        # 避免用例只在本地跑过——与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/insight/test_obs_llm_usage.py -k opencode
       - name: "Runtime auth failure budget regression (issue #4347)"
         # step 名整串加引号：`(issue #4347)` 里裸 `#` 前有空格，YAML 会把它后续内容当注释，
         # CI 面板显示名被截断成「…regression (issue」而丢失单号（同 #3878 step 的判据）。
@@ -568,6 +636,14 @@ jobs:
                             tests/api/test_issue4374_node_disk_columns_migration.py \
                             tests/insight/test_issue4374_node_disk_observability.py \
                             tests/insight/test_obs_alerts.py::test_seed_rules_idempotent_and_levels
+
+      - name: Workspace disk capacity error classification regression (issue #6132)
+        # Issue #6132：ENOSPC/EDQUOT/EIO 在建树/基线阶段归因为独立容量错误码，
+        # 本 job 逐文件列举且无全量 pytest 兜底——未登记则「容量码归因 / 只读判据不纳入
+        # ENOSPC / failure_info 归 WorkspaceSetupError / 容量失败后 claim_allowed=False /
+        # task_failed.detail 前缀」五族被改坏都不会变红（与 #4374/#4444 同一复审判据）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6132_disk_capacity_errors.py
 
       - name: "Env_extra periodic re-encrypt sweep regression (issue #4444)"
         # PR #2302 QA 复审 Required：本单 12 例新增回归此前只在本地跑过——`make lint` 只
@@ -819,6 +895,16 @@ jobs:
         run: |
           python -m pytest -q tests/api/test_issue_4992_labels_write_403_reasons.py \
                             tests/api/test_issue_4351_comment_credential_receipt.py
+      - name: "Task event_type backfill + env contract grading regression (issue #5030)"
+        # PR #2751 增量复审 🔴 告警 F1（REQ-D15）：本单新增/改写的三个测试文件此前只在
+        # 本地跑过——`make lint` 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，
+        # 于是「写侧权威值 / 读侧兜底 / claim 与 claim_by_tag 下发回填 / 契约告警分级」
+        # 这几族不变量被改坏都不会变红（与 #4203/#4295/#3878 同一复审判据）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5030_event_type_backfill.py \
+                            tests/runtime/test_issue_3905_env_contract_completion.py \
+                            tests/runtime/test_issue_2395_runtime_env_contract.py
 
 
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
@@ -837,6 +923,27 @@ jobs:
           python -m pytest -q tests/api/test_session_repo_scope.py \
                             tests/api/test_session_repo_scope_integration.py
 
+      - name: "Failure evidence selection regression (issue #5281)"
+        # Issue #5281：失败收口 message 必须取真实一手 error 帧，禁止复用 result_text 的
+        # 进度叙述。本步骤守住的四条不变量此前只在本地跑过、CI 无入口：
+        # ① 证据优先级（error 帧 > 引擎分类 > process_exit）；② error_source / progress
+        # 结构读写；③ executor → direct/worker → 服务端的一手帧透传不丢帧；
+        # ④ 复审 F1/F2 回归：关键词清单只排序/标注、不淘汰真实一手证据（无关键词帧与
+        # `request timed out` 帧原样入 message，来源按结构化 error_code/raw_type 判定）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5281_failure_evidence.py
+      - name: "Provider empty response classification / recovery regression (issue #6445)"
+        # Issue #6445：provider 空响应（no content / no tool calls，attempts 6/6）必须判成
+        # 可重试终态而不是死单，且已完成 tool 工作随续跑保留。本 job 逐文件列举 pytest
+        # step、无全量 `pytest tests/` 兜底，未登记即 CI 零命中，下列不变量被改坏都不会变红：
+        # 空响应单源判定与分类（上下文超限/普通失败不得误判为空响应）；finish_reason
+        # 可重试终态与 atomcode 整轮 ProviderError 归类；恢复决策按预算（有已完成工作才
+        # 续跑、耗尽走 fail）；空响应回队不熔断引擎（已回队幂等、普通失败不进该路由）；
+        # checkpoint tool_count 续跑保留（登记 0 不得回读上一轮快照）与计数器/日志签名。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6445_provider_empty_response.py
       - name: "Sandbox manifest contract / drift / route guard regression (issue #5124)"
         # QA 复审 Required：桶 1 新增 24 例 pytest（MANIFEST 契约、drift 脚本、
         # 端点能力前置闸、读写划线路由不变式）与 3 例 JS 用例此前只在本地跑过，
@@ -848,6 +955,14 @@ jobs:
                             tests/runtime/test_sandbox_manifest_drift.py \
                             tests/runtime/test_sandbox_endpoint_capability_gate.py \
                             tests/runtime/test_sandbox_write_route_invariants.py
+      - name: "Sandbox template provider_id consumer regression (issue #6783)"
+        # PR #3770 复审 F2（REQ-D15）：新增的消费方回归用例此前只在本地跑过。本 job
+        # 逐文件列举 pytest step、无全量 `pytest tests/` 兜底，未登记即 CI 零命中，
+        # 「candidates 第二列是 provider_id、调用方须解析回 platform」被改坏不会变红。
+        # tests/sandbox_contract 守卫已由上方 #5124 step 的目录入口覆盖，这里只补
+        # 该运行时文件入口；命令与 PR 描述「测试」段同一，用例数可复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6783_sandbox_template_provider_id.py
       - name: "Sandbox platform buttons manifest regression (issue #5124)"
         # 同上：前端平台按钮从 MANIFEST 派生，回到硬编码即红；此前无 CI 入口。
         run: node tests/js/test_sandbox_platform_buttons_manifest.js
@@ -859,6 +974,13 @@ jobs:
         # 故 checkout 显式 fetch-depth: 0（浅克隆里祖先 sha 不可解析会假红）。
         run: |
           python -m pytest -q tests/contracts/test_issue_5326_openapi_footer_drift.py
+
+      - name: "OpenAPI root x-changelog baseline selection regression (issue #6445)"
+        # Issue #6445 CS8-02：x-changelog.added/removed 的基准必须发布快照优先、
+        # checked-in 兜底。本 job 逐文件列举 pytest step、无全量兜底，此前该文件
+        # 无入口——基准一旦回退成 checked-in 自比，added 归零、无人工可察。
+        run: |
+          python -m pytest -q tests/api/test_contract_changelog.py
 
       - name: "Cloud sandbox error frame empty payload regression (issue #4802)"
         # PR #2744 复审 Required：本单新增回归套件此前只在本地跑过——本 job 逐文件列举
@@ -880,6 +1002,52 @@ jobs:
                             tests/runtime/test_issue_6032_gitlab_pull_files_hook.py \
                             tests/mgmt/test_issue_6022_pull_stats_contract.py
 
+
+      - name: "Devbox machine-pool / egress probe stack regression (feat/devbox-e2e-fixes)"
+        # 本线 21 个新套件此前 ci=0（lint.yml 是显式清单制、无通配收集）——合入后
+        # 回退只能本地跑。这里按仓内既有清单式登记一次收口：
+        #   - 安装机链：install-pull 布局/Python 同步、worker 依赖清单、SDK 进包、
+        #     安装记录与 host server_url 迁移、locale 双份；
+        #   - pull worker：本体/guard/retire/state；
+        #   - 沙箱回连：cloud_worker server_url、候选+探针+胜者缓存、场景推荐
+        #     opencode 全族、平台开关、manifest 能力、cloud_base ACP 常量；
+        #   - 设备域：DevBox 自动开通/凭据平台字段、账号 uid 解析、install pool。
+        # 守卫按内容/行为断言（不依赖 git 历史形态），squash 与多 commit head 同样生效
+        # （见 test_forbidden_files_no_pull_line_coupling），其余用例全量生效。
+        run: |
+          python -m pytest -q tests/api/test_devbox_install_status_log.py \
+                            tests/api/test_devbox_locale_copy.py \
+                            tests/api/test_install_host_server_url.py \
+                            tests/kernel/test_devbox_sdk_in_worker_package.py \
+                            tests/kernel/test_install_pull_layout.py \
+                            tests/kernel/test_install_scripts_python_sync.py \
+                            tests/kernel/test_worker_deps_lists_sync.py \
+                            tests/mgmt/test_account_id_uuid_resolution.py \
+                            tests/mgmt/test_devbox_auto_provision.py \
+                            tests/mgmt/test_devbox_credential_platform_fields.py \
+                            tests/mgmt/test_devbox_credential_route.py \
+                            tests/mgmt/test_install_pool.py \
+                            tests/runtime/test_cloud_base_acp_handshake_constant.py \
+                            tests/runtime/test_cloud_worker_sandbox_server_url.py \
+                            tests/runtime/test_manifest_capability_impl.py \
+                            tests/runtime/test_platform_disabled_switch.py \
+                            tests/runtime/test_pull_worker.py \
+                            tests/runtime/test_pull_worker_guard.py \
+                            tests/runtime/test_worker_retire.py \
+                            tests/runtime/test_worker_credential_state_instance.py \
+                            tests/runtime/test_pull_worker_state.py \
+                            tests/runtime/test_sandbox_server_candidates.py \
+                            tests/runtime/test_scene_recommend_opencode_family.py
+
+      - name: "Provider check managed-runtime allowlist regression (issue #6021)"
+        # QA 复审 REQ-D15：PR #3017 新增回归套件此前只在本地跑过——本 job 逐文件
+        # 列举 pytest step、无全量兜底，合入后「cloud/managed 引擎缺本机 key 仍放行
+        # unverified」「本地 direct 引擎仍拒绝」「config key_env 指名变量已提供即算
+        # env 提供」「agent 注册循环传递 runtime_type」四条断言面被改坏都不会变红。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6021_provider_check.py \
+                            tests/runtime/test_issue_4346_session_guard.py
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest
@@ -1055,6 +1223,13 @@ jobs:
                             tests/runtime/test_issue_4448_term_cause.py \
                             tests/runtime/test_cloud_usage_report.py
 
+      - name: "Cloud sandbox no-worktree delivery gate regression (issue #5398)"
+        # PR #3194 QA REQ-D15（F1）：本套件此前只在本地跑，CI 显式清单制下无入口。
+        # 守护：平台能力判定（devbox 物化仓库不降级、cubesandbox 降级）、
+        # 已有更强降级标记不被改写、观测行字段稳定、prompt 锚点降级分支。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5398_cloud_worker_no_worktree.py
+
       - name: "PR !2367 field-found defect regression (auto-fix requeue race + cloud usage direct-report)"
         # 某环境 E2E 发现的两处 live 缺陷回归（内部 commit 编号已脱敏）：
         # 预检回队被 messages auto-fix 打回 running 的竞态守卫 + 云路径 PromptResponse
@@ -1083,6 +1258,14 @@ jobs:
         # 回归不可见。与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_4447_sandbox_status_contract.py
+
+      - name: "Sandbox engine probe cold-start timeout regression (issue #6212)"
+        # Issue #6212：冷启动首次 `--version` 实测 12-15s，旧 15s 上限会撞边缘超时，
+        # 超时又被静默折叠为「引擎不存在」并写 ok=true 负缓存。本步骤守住三条不变量：
+        # 探测 timeout=30s、引擎级超时抛 ProbeEngineTimeout 走既有 retry 下轮重探、
+        # 且不外折为 ok=true 负缓存。此前套件只在本地跑，未接 CI 白名单。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6212_probe_timeout.py
 
       - name: Descriptor isolation + health score probe alignment regression (issue #5126)
         # Issue #5126: the descriptor impl-registration guard, invalid isolation
@@ -1219,9 +1402,104 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3424_task_env_file.py
 
+      - name: "Mode-agnostic auth-ready signal regression (issue #6562)"
+        # Issue #6562：GRAPE_AUTH_READY 只在子进程真能拿到凭据后发布——文件通道后端
+        # （dsh scrub token）的落盘失败不得报就绪。未登记则「假就绪」退化不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6562_auth_ready.py tests/runtime/test_issue_6562_env_visibility_gate.py tests/runtime/test_issue_6562_token_extend.py tests/runtime/test_issue_6562_leak_guard.py tests/runtime/test_issue_6562_token_audit.py tests/runtime/test_issue_6562_producer_audit.py tests/runtime/test_issue_6562_gate_integration.py tests/runtime/test_issue_6562_mgmt_token_queries.py tests/runtime/test_issue_6562_env_visibility_payload.py tests/runtime/test_issue_6562_http_e2e.py tests/runtime/test_issue_6562_revoke_guards.py
+
       - name: "Sandbox provider health-check failure reason regression (issue #5009)"
         # 上游单复审 Required：health=false 的 reason 必须区分平台不可达/平台异常/检查侧异常，
         # DevBox SDK 走 httpx 的网络异常不得被误归 checker_error；异常类型+目标 URL 必须可定位。
         # 此前仅本地执行，未接 CI 白名单，分类口径可能静默回归。
         run: |
           python -m pytest -q tests/runtime/test_issue_5009_health_check_reason.py
+
+      - name: "Sandbox lifecycle events + unknown termination regression (issue #5432)"
+        # QA 复审 REQ-D15：本单新增的未知终止归因（unknown_termination / UnknownTermination、
+        # sandbox_id 显式 null）与平台侧生命周期事件（created/evicted/oom_killed/host_shutdown
+        # 采集、sandbox_id→task_id 反查、仅驱逐类构成 sandbox_evict 证据）此前只在本地跑过。
+        # 本 workflow 是逐文件清单式 pytest、无目录兜底，未登记即 CI 零命中——把无证据死亡
+        # 重新判成 SandboxEvicted 或删掉事件采集都不会变红。与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5432_unknown_termination_lifecycle.py
+
+      - name: "Delegated write identity binding regression (issue #6648)"
+        # QA Required：本单新增的代执行写回身份用例此前只在本地跑。lint.yml 是逐文件
+        # 清单式 pytest、无目录兜底，未登记即 CI 零命中——identity="bot" 回退到执行链
+        # （路径 B 落到归属者 PAT）或守卫放行 user 来源时都不会变红。
+        run: |
+          python -m pytest -q tests/api/test_issue_6648_delegated_identity.py
+      - name: "Weekly-mys batch regression (issues #6685 / #6696 / #6698 / #6705)"
+        # 本 workflow 是逐文件白名单、无目录兜底，未登记即 CI 零命中：临时产物
+        # 过期清理、终止归因、任务读取可见性、超时收口任一退化都不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6685_tmp_stale.py \
+                            tests/runtime/test_issue_6696_termination_attribution.py \
+                            tests/runtime/test_issue_6698_task_read_visibility.py \
+                            tests/runtime/test_issue_6705_task_timeout_enforcement.py
+
+      - name: "Repo pin dropdown / in-item toggle regression (issue #6687, tests/js)"
+        # 置顶区与分组区互斥、跨组织跨平台按 favorite_at 排序、项内置顶不切仓、
+        # 置顶数量前端拦截：逐文件白名单未登记则这些行为退化在 CI 不红。
+        run: |
+          node tests/js/test_issue_6687_repo_pin.js
+
+      - name: "Business API probe guard semantics regression (issue #6700)"
+        # 失败日志去重键跨 runtime_id 收敛、全候选失败回落 degraded 而非被拒候选、
+        # 探测明细区分 301/403/404 与 connect_error：未登记则注入守护退化在 CI 不红。
+        run: |
+          python -m pytest -q tests/kernel/test_issue_6700_business_api_guard_semantics.py
+      - name: "Runtime register org_id type mismatch regression (issue #6073)"
+        # PR #3045 QA 复审 Required F1：本单新增回归
+        # tests/runtime/test_issue_6073_org_id_type_mismatch.py 此前只在本地跑过，
+        # lint.yml 为逐文件白名单、无全量 pytest 兜底，合入后 org_id TEXT '0' 与
+        # 凭据归一值同值不误报 scope_synced、真实漂移仍回写这两条不变量被改坏不会变红。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6073_org_id_type_mismatch.py
+
+      - name: "Hermes ACP probe session reuse + probe interval single-source (issue #6187, PR #3140)"
+        # PR #3140（QA 复审 F1 / REQ-D15）：A+B+D 的探针会话复用、降级链、固定 cwd
+        # 不被删、状态文件并发写、以及探活间隔三面同源（worker 周期 / server 新鲜窗口 /
+        # insight 循环）此前只在本地跑。lint.yml 是逐套件显式清单，未登记即 CI 零命中：
+        # resume 回落、固定目录误删、env 非法值解析分叉任一回归都会静默。本步骤同时钉住
+        # #700 healthy 抖动的新鲜窗口断言（缺省窗口 1200→3600s）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6187_probe_session_reuse.py \
+                            tests/runtime/test_issue_700_healthy_oscillation.py
+      - name: "Usage model name unknown-sentinel regression (issue #6456)"
+        # 本 workflow 是逐文件清单式 pytest、无目录兜底，未登记即 CI 零命中：
+        # 登记 #6456 的回归套件，把写侧缺模型名归一 MODEL_UNKNOWN 哨兵、turn 幂等
+        # 键、总览/Top N 归一、aishell/atomcode 账本解析、opencode modelID 回落、
+        # atomcode_session 分派、配置回落层可达、atomcode 3.10 无 tomllib 兜底
+        # 与 hwcloud host 日志基线纪律全部纳入 CI 守护。
+        # test_obs_llm_usage 只跑本单新增的 -k 子集（全套件含 hermes 台账 8 例
+        # 存量基线红，与本单无关）；其余文件全量跑——-k 仅选子集时未选中用例
+        # CI 零覆盖，全量实测全绿的文件不保留 -k 过滤。
+        # probe_deep 失败原因按流各取尾部（stdout 较长时不得裁掉 stderr 根因）
+        # 的守卫在 tests/runtime/test_probe_dispatch.py；该文件同样逐文件登记，
+        # 漏登记则这些守卫只在开发者本机可跑，变红无人得知。
+        run: |
+          python -m pytest -q tests/insight/test_obs_llm_usage.py \
+                            -k "sentinel_single_source or empty_model or missing_model or distinct_turns or hwcloud_adapter_missing or opencode_model_id_falls_back"
+          python -m pytest -q tests/insight/test_obs_overview_api.py
+          python -m pytest -q tests/runtime/test_engine_model_issue865.py
+          python -m pytest -q tests/runtime/test_issue_6456_usage_sentinel.py
+          python -m pytest -q tests/runtime/test_issue_1255_engine_model.py
+          python -m pytest -q tests/runtime/test_usage_dispatch.py
+          python -m pytest -q tests/runtime/test_usage_collect_acp_feed.py
+          python -m pytest -q tests/runtime/test_probe_dispatch.py
+      - name: "Silent timeout recovery / sandbox orphan sweep (issue #4809, PR #2446)"
+        # PR #2446：#4809 终态回执核验 + 双向对账 sweeper 套件此前只在本地跑，
+        # 无 CI 入口——desync 误杀豁免（stale/kill_failed/同 task 新 open 箱）、
+        # 扫描 SQL state 过滤 + created_at DESC 窗口、真实配置杀箱链路任一回归
+        # 都会静默（误杀真实在跑任务/漏扫最新孤儿）。与 PR 描述「测试」段同一组命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4809_silent_timeout_recovery.py
+      - name: "Same-credential worker identity conflict / lease regression (issue #6759)"
+        # Issue #6759：同凭据多 Worker 身份冲突诊断与实例租约台账套件此前只在本地跑，
+        # 本 job 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中——实例键派生、
+        # 注册冲突回包、租约续期/过期清理与活跃实例查询面任一回归都无人发现。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6759_worker_identity_conflict.py

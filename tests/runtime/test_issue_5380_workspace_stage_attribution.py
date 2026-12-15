@@ -202,8 +202,9 @@ def test_sentinel_exit_minus_one_does_not_fabricate_signal_cause():
 
 
 def test_fail_task_end_to_end_attributes_workspace_from_full_error():
-    # service.fail_task 端到端：展示用 result 截断到 200 字（丢掉 reason=），
-    # 但归因入口必须看完整 error，最终落库 failure_info 归 workspace。
+    # service.fail_task 端到端，且归因入口看完整 error，最终落库 failure_info 归 workspace。
+    # Issue #6500：基线错误的展示用 result 不再截断到 200 字（behind=476 曾被读成 4），
+    # ahead/behind/reason 全量透出；非基线失败仍按 200 字截断。
     seq = 538001
     task_id = "t_5380_e2e"
     _e2e_wipe()
@@ -214,8 +215,9 @@ def test_fail_task_end_to_end_attributes_workspace_from_full_error():
 
         result, info = _e2e_event_row(seq)
         assert len(REAL_FULL_MSG) > 200
-        assert len(result) == 200, "展示用 result 仍按 200 字截断"
-        assert "reason=" not in result, "截断后展示文本丢失 reason=，这正是旧缺陷场景"
+        assert len(result) > 200, "基线错误 result 必须全量透出，不截断到 200 字"
+        assert "reason=" in result, "Issue #6500：基线文案不得丢失 reason="
+        assert "ahead=1" in result and "behind=1" in result
         assert info["error_type"] == fi.WORKSPACE_SETUP_ERROR
         assert info["phase"] == fi.WORKSPACE_PHASE
         assert fi.classify_root_cause(info) == "workspace"

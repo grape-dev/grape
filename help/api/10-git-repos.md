@@ -403,6 +403,11 @@ Issue 归属（`issue_url` 尾段 / `issue_number` / 内嵌 `issue.number`）等
 | `auto_close_issues` | bool | 否 | true=合并后自动关闭关联 Issue |
 
 > 关联 Issue 的关闭由服务端按 provider 适配（gitcode 原生支持；github 自动在 body 追加 `Closes #N`）。
+> **正文 `#N` 会自动关联（Issue #4951）**：平台独立扫描 PR 正文把任意 `#N` 纳入 PR↔Issue
+> 关联集合，显式 `related_issue_nums` 不能约束这批正文引用。正文提及无关 Issue 时请改用
+> 无编号提法（如「另一在途需求」）；若平台仍产生了超出 `related_issue_nums` 的关联，
+> 返回体会带 `unexpected_related_issues` 告警。关闭集合只采纳显式 `related_issue_nums`
+> （或正文声明式 `Closes/修复/关联 #N`），正文顺带提及不会触发合入关闭。
 > **发布前一致性断言（Issue #2225）**：标题首个 `#N`、正文主语 `Issue #N`、`related_issue_nums`
 > 必须包含当前会话任务 Issue；不一致返回 **409**（`ISSUE_ASSERT_MISMATCH`）且不产生线上写入。该断言无放行参数。
 
@@ -457,7 +462,7 @@ approval_reviewers_required_passed`；仅当
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
 > CLI：`grape git-repo pulls update --owner {owner} --repo {repo} --number {number} --json '{...}'`（operation_id=`gitrepo_pulls_update`）。
 
-**入参 Body（JSON）**：`title` / `body` / `labels`（按需更新字段）。
+**入参 Body（JSON）**：`title` / `body`（会话 token 可写）；`labels` / `state` / `allow_cross_issue`（用户级字段，会话 token → 403）。
 
 > **发布前一致性断言（Issue #2225）**：标题首个 `#N` / 正文主语 `Issue #N` 与当前会话任务
 > Issue 不一致 → **409**（`ISSUE_ASSERT_MISMATCH`），不产生线上写入。该断言无放行参数；确需更新其他 Issue/PR 时，请在目标 Issue 自己的会话（或用户 JWT / API Key 身份）下发起。
@@ -486,7 +491,7 @@ approval_reviewers_required_passed`；仅当
 > CLI：`grape git-repo pulls comments list --owner {owner} --repo {repo} --number {number}` / `pulls comments create ... --json '{"body":"LGTM"}'`（operation_id=`gitrepo_pulls_comments_list` / `gitrepo_pulls_comments_create`；create 仅接受 `body`，不支持 `path`/`line` 等行内定位字段）。
 
 - **GET**：返回 PR 行内评论数组 `[{"id":1,"body":"LGTM","path":"a.py","line":5,"user":{"username":"x"},"created_at":"..."}]`
-- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。
+- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。Issue #6615：PR 已合并时上游返回 405，本接口回退到关联 Issue 评论端点；无唯一关联 Issue 时返回 **422** + `error_code=pr_comment_no_linked_issue`；PR 详情拉取失败、无法解析关联 Issue 时返回 **422** + `error_code=pr_comment_linked_issue_unresolved`（PR 与 Issue 号段独立，不回退到同号 Issue）。Issue #3608/#6584：上游 2xx 后按 `comment_id` 回读验证，回读不到返回 **502** + `error_code=comment_not_persisted`（含脱敏 upstream 响应摘要供诊断）。
 - **PUT /pulls/{number}/comments/{discussion_id}**：标记 resolved → 更新后的评论对象。
 
 > **发布前一致性断言（Issue #2225 P1）**：PR 评论正文首个 `Issue #N` 主语锚点与当前会话
@@ -647,7 +652,7 @@ GitLab `/merge_requests/{iid}/changes` 的 `changes[]` 均在服务端收敛/解
 | GET/pulls | `grape git-repo pulls --owner Jason7602 --repo hello` |
 | POST/pulls | `grape git-repo pulls create --owner Jason7602 --repo hello --json '{"title":"feat: #7","head":"feat/7","base":"main","related_issue_nums":[7],"auto_close_issues":true}' --json-out` |
 | GET/pulls/{number} | `grape git-repo pulls get --owner Jason7602 --repo hello --number 7` |
-| PATCH/pulls/{number} | `grape git-repo pulls update --owner Jason7602 --repo hello --number 7 --json '{"title":"feat: #7 (v2)","labels":"lgtm"}'` |
+| PATCH/pulls/{number} | `grape git-repo pulls update --owner Jason7602 --repo hello --number 7 --json '{"title":"feat: #7 (v2)"}'` |
 | PUT/pulls/{number}/merge | `grape git-repo pulls merge --owner Jason7602 --repo hello --number 7` |
 | GET/POST pulls comments | `grape git-repo pulls comments list --owner Jason7602 --repo hello --number 7` / `... comments create ... --json '{"body":"LGTM","path":"a.py","line":5}'` |
 | GET/pulls/{number}/files | `grape git-repo pulls files --owner Jason7602 --repo hello --number 7` |

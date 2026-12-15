@@ -1136,13 +1136,15 @@ def test_gateway_pr_write_idempotent_on_missing_id():
          patch.object(_vp, "translate_inbound", return_value={}):
         _resp = gra.create_pull("test", "i453led", _pb, user={"username": "u"}, p="gitcode")
     assert _resp == {"html_url": "x"}, "端点返回值不得被入账逻辑改变"
-    # PR 评论端点同样：无 ID 响应 → 返回值原样、零异常
+    # PR 评论端点：无 ID 响应不能当成成功（Issue #3608/#6584 回读契约）
+    from fastapi import HTTPException
     with patch.object(gra, "_vcs_req", return_value={"message": "created"}), \
          patch.object(gra, "_repo_token", return_value="t"), \
          patch.object(gra, "_provider", return_value="gitcode"):
-        _resp2 = gra.create_pull_comment("test", "i453led", 40, gra.CommentBody(body="y"),
-                                         user={"username": "u"}, p="gitcode")
-    assert _resp2 == {"message": "created"}
+        with pytest.raises(HTTPException) as _ei:
+            gra.create_pull_comment("test", "i453led", 40, gra.CommentBody(body="y"),
+                                    user={"username": "u"}, p="gitcode")
+    assert _ei.value.status_code == 502
 
 def test_redispatch_ledger_hit_trail_blocks_after_retention():
     """S29-UC5（G3）：台账 30 天保留期过后记录已清，但 outbound_ledger_hit 留痕

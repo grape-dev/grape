@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -1324,6 +1325,7 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            "list_user_ids_by_open_id", "get_feishu_open_id", "list_all_user_ids",
            "find_repo_key_in", "list_alert_user_ids", "get_user_id_by_mapping_column",
            "get_account_id_by_username", "get_account_username_by_id",
+           "nicknames_by_usernames",
            # 需求中心（runtime/issues_center）外域读：仓库镜像 + 平台登录名（任意拓扑）
            "mapping_user_id_preferring_account", "platform_login_by_user_id_any",
            "repo_key_exists_any", "repo_keys_existing_any",
@@ -1414,6 +1416,10 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            # OAuth 身份原值（api/deps.py 取 token / 预刷新判定；任意拓扑）
            "oauth_token_status_any", "token_expires_at_any", "stored_access_token_any",
            "mark_external_identity_expired_any",
+           # Issue #6677：凭据级健康（401/403 回流 / 成功自愈 / 读取投影）
+           "get_credential_health_any", "set_credential_health_any",
+           "repo_credential_target_any", "record_repo_credential_failure_any",
+           "record_repo_credential_success_any", "push_credential_health_any",
            # 事件动作过滤器启用规则（api/event_rule.py 的 L1 准入判定；任意拓扑）
            "event_action_filter_enabled_rows",
            # 流水线责任人展示（runtime/routes/pipeline.py；任意拓扑）
@@ -2716,6 +2722,18 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE repo_key=? AND bot_github_token IS NOT NULL AND bot_github_token!='' LIMIT 1"),
     "repo_bot_token_status": "SELECT bot_token_status FROM managed_repos WHERE repo_key=? LIMIT 1",
     "repo_bot_token_status_set": "UPDATE managed_repos SET bot_token_status=? WHERE repo_key=?",
+    # Issue #6677：凭据级健康（user_credentials，mgmt 域）。
+    # 按归一形态 (user_id, provider, kind) 定位单行；空值=未知（存量不回填）。
+    "user_credential_health_get": (
+        "SELECT health, health_reason, checked_at FROM user_credentials "
+        "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=? LIMIT 1"),
+    "user_credential_health_set": (
+        "UPDATE user_credentials SET health=?, health_reason=?, checked_at=? "
+        "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?"),
+    # 读托管仓的推送凭据归属：路径 B 看 host_user_id，路径 A 看仓库级 bot 状态。
+    "managed_repo_credential_target": (
+        "SELECT COALESCE(host_user_id,''), COALESCE(bot_token_status,'') "
+        "FROM managed_repos WHERE repo_key=? LIMIT 1"),
     # 用户 token 原始值（token_resolver 的 read_stored_token：读侧解密在调用方，
     # 本域只交出密文；status IN (1, 4) 覆盖「正常 + 标记过期」两种存量口径）
     "ei_stored_access_token": (
@@ -2959,6 +2977,52 @@ _ANY_QUERIES: dict[str, str] = {
     # 停用的分类不应再把新同步的技能挂上去。列序 `(slug, id)` 与原语句一致。
     "skill_category_active_ids": (
         "SELECT slug, id FROM skill_category WHERE is_active=1"),
+    # ── 待认领归属台账（Issue #6125；grape_t_user_attribution_pending 归本域）──────
+    # 归因两跳全 miss 时 UPSERT 累计（唯一键 provider+platform_login+repo_key），
+    # 认领 / 回填按 (provider, platform_login) 前缀扫主键。时间一律库内 datetime('now')
+    # （VARCHAR 台账口径，MySQL 侧由 mysql_compat 翻译为 CAST(NOW() AS CHAR)）。
+    # 写路径全部经本域自动提交原语 —— 调用方（runtime 进程）不需要也不应该持有 db_lock。
+    "attribution_pending_upsert": (
+        "INSERT INTO grape_t_user_attribution_pending "
+        "(provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, updated_at) "
+        "VALUES (?,?,?,1,datetime('now'),datetime('now'),datetime('now')) "
+        "ON CONFLICT(provider, platform_login, repo_key) DO UPDATE SET "
+        "miss_count=miss_count+1, last_seen_at=excluded.last_seen_at, "
+        "updated_at=excluded.updated_at, "
+        "claimed_user_id='', claimed_at=''"),
+    # 待认领行：按登录名收敛，只取未认领的（新 miss UPSERT 会把 claimed_* 清空重新武装）。
+    "attribution_pending_rows_by_login": (
+        "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
+        "claimed_user_id, backfilled_count FROM grape_t_user_attribution_pending "
+        "WHERE provider=? AND platform_login=? AND claimed_user_id='' "
+        "ORDER BY repo_key LIMIT ?"),
+    # 解析成功时的一次性存在性探针（命中才做回填，避免热路径每事件都跑回填）。
+    # 只看「未认领」行：认领/回填之后探针即失效，不会每次命中都重复扫台账。
+    "attribution_pending_exists": (
+        "SELECT 1 FROM grape_t_user_attribution_pending "
+        "WHERE provider=? AND platform_login=? AND claimed_user_id='' LIMIT 1"),
+    "attribution_pending_claim": (
+        "UPDATE grape_t_user_attribution_pending "
+        "SET claimed_user_id=?, claimed_at=datetime('now'), updated_at=datetime('now') "
+        "WHERE provider=? AND platform_login=? AND claimed_user_id=''"),
+    "attribution_pending_mark_backfilled": (
+        "UPDATE grape_t_user_attribution_pending "
+        "SET backfilled_count=backfilled_count+?, claimed_user_id=?, "
+        "claimed_at=datetime('now'), updated_at=datetime('now') "
+        "WHERE provider=? AND platform_login=? AND repo_key=?"),
+    # 运维 / 用例可见面（台账行可见 = 验收项之一；provider 作值绑定，不拼 SQL）
+    # 两条具名查询而不是 `(?='' OR provider=?)` 万能语句（CS4-14）：空 provider 是全量，
+    # 有 provider 是过滤，两种意图各自一条，执行计划也各自稳定。
+    "attribution_pending_list": (
+        "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
+        "claimed_user_id, claimed_at, backfilled_count "
+        "FROM grape_t_user_attribution_pending "
+        "WHERE provider=? ORDER BY last_seen_at DESC, provider, platform_login LIMIT ?"),
+    "attribution_pending_list_all": (
+        "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
+        "claimed_user_id, claimed_at, backfilled_count "
+        "FROM grape_t_user_attribution_pending "
+        "ORDER BY last_seen_at DESC, provider, platform_login LIMIT ?"),
 }
 
 #: unified_user_mapping 的平台列白名单（列名 → 具名查询）。未知列直接抛错，
@@ -3430,6 +3494,54 @@ def set_repo_bot_token_status_any(repo_key: str, status: str) -> int:
     return exec_any("repo_bot_token_status_set", (status or "", repo_key))
 
 
+# ---------- Issue #6677：凭据级健康（上游 401/403 回流） ----------
+#
+# 401/403 是「这份推送凭据还能不能用」的唯一权威证据，按凭据维度落唯一状态，
+# 再投影到该凭据名下的托管仓。写侧由 runtime 的真实使用失败/成功触发；读侧只读库，
+# 不做任何上游探测（列表接口零新增外部调用）。
+
+def get_credential_health_any(user_id: Any, provider: str, kind: str = "pat") -> Any | None:
+    """读凭据健康行 ``(health, health_reason, checked_at)``；无行返回 None。
+
+    空 health 串与无行同义：未知，调用方不得据此判 ``valid``。
+    """
+    uid = "" if user_id is None else str(user_id)
+    return read_one_any("user_credential_health_get", (uid, provider or "", kind or "pat"))
+
+
+def set_credential_health_any(user_id: Any, provider: str, kind: str,
+                              health: str, reason: str = "",
+                              checked_at: str = "") -> int:
+    """写凭据健康状态，返回影响行数（凭据不存在 → 0）。"""
+    uid = "" if user_id is None else str(user_id)
+    return exec_any("user_credential_health_set",
+                    (health or "", reason or "", checked_at or "",
+                     uid, provider or "", kind or "pat"))
+
+
+def repo_credential_target_any(repo_key: str) -> Any | None:
+    """读仓库推送凭据归属 ``(host_user_id, bot_token_status)``；未托管返回 None。"""
+    return read_one_any("managed_repo_credential_target", (repo_key or "",))
+
+
+def record_repo_credential_failure_any(repo_key: str, http_status, reason: str = "") -> Any | None:
+    """上游 401/403 使用失败回流（任意拓扑）。429/5xx/超时返回 None 不改状态。"""
+    from src.domains.mgmt.user.credential_health import record_repo_use_failure
+    return record_repo_use_failure(repo_key, http_status, reason)
+
+
+def record_repo_credential_success_any(repo_key: str) -> Any | None:
+    """上游使用成功自愈：清除该凭据失效状态并同步名下托管仓。"""
+    from src.domains.mgmt.user.credential_health import record_repo_use_success
+    return record_repo_use_success(repo_key)
+
+
+def push_credential_health_any(repo_key: str) -> dict:
+    """读仓库推送凭据健康投影（零上游调用）。"""
+    from src.domains.mgmt.user.credential_health import push_credential_health_for_repo
+    return push_credential_health_for_repo(repo_key)
+
+
 def stored_access_token_any(grape_user_id: Any, provider: str) -> str:
     """external_identities 的 access_token 密文原值（status IN (1, 4)）。
 
@@ -3755,6 +3867,41 @@ def usernames_by_ids(user_ids) -> dict:
         return {r[0]: (r[1] or "") for r in c.fetchall()}
 
 
+def nicknames_by_usernames(usernames) -> dict:
+    """批量按账号名（大小写不敏感）取昵称 {username_lower: nickname}。
+
+    需求中心列表/详情展示人员昵称时一次批量查，避免逐行 N+1。账号不存在或昵称
+    为空串时该键缺省，调用方自行回退账号名。
+    """
+    keys = sorted({str(u).strip().lower() for u in (usernames or []) if str(u).strip()})
+    if not keys:
+        return {}
+    # username_lower 生成列只在 MySQL 存在（SQLite 是 LOWER(username) 表达式索引、无此列）。
+    # MySQL 下 WHERE LOWER(username) 用不上索引会整表扫，故优先查生成列；未命中（历史行
+    # 未回填）或该列不可用时回退函数匹配，口径同 get_account_id_by_username。
+    from src.kernel import db_registry
+    from src.kernel.session_manager import _is_mysql_backend
+    _use_lower_col = db_registry.uses_own_dsn("mgmt") or _is_mysql_backend()
+    out: dict = {}
+    with _any_cursor() as c:
+        if _use_lower_col:
+            ph = ",".join(["?"] * len(keys))
+            c.execute(f"SELECT username_lower, nickname FROM grape_accounts "
+                      f"WHERE username_lower IN ({ph})", tuple(keys))
+            for r in (c.fetchall() or []):
+                out[r[0]] = r[1] or ""
+            missing = [k for k in keys if k not in out]
+        else:
+            missing = list(keys)
+        if missing:
+            ph2 = ",".join(["?"] * len(missing))
+            c.execute(f"SELECT LOWER(username), nickname FROM grape_accounts "
+                      f"WHERE LOWER(username) IN ({ph2})", tuple(missing))
+            for r in (c.fetchall() or []):
+                out.setdefault(r[0], r[1] or "")
+    return out
+
+
 def sandbox_provider_credential_ids(provider_ids) -> dict:
     """{provider_id: runtime_credential_id} —— 原 LEFT JOIN grape_t_sandbox_provider_config。"""
     keys = [str(x) for x in (provider_ids or []) if x]
@@ -3783,6 +3930,27 @@ def sandbox_provider_platform(provider_id: str) -> str:
         return str(row[0] or "") if row else ""
 
 
+def sandbox_provider_uid(provider_id: str) -> str:
+    """provider 的终身稳定键 provider_uid（Issue #5432 生命周期事件跨库对账用）。
+
+    入参是行内 provider_id（A12 主键），只作本行锚定；返回 provider_uid
+    （UUIDv4 创建时一次性生成、终身不变）。旧库缺 provider_uid 列时回退空串——
+    调用侧按空 uid 落库，不阻断事件采集。
+    """
+    with db_registry.cursor("mgmt") as c:
+        try:
+            c.execute("SELECT provider_uid FROM grape_t_sandbox_provider_config "
+                      "WHERE id=%s", (provider_id,))
+        except Exception as e:  # noqa: BLE001 - 迁移前旧库缺列，回退空 uid
+            _msg = str(e).lower()
+            if "unknown column" in _msg or "no such column" in _msg:
+                return ""
+            log.warning(f"sandbox_provider_uid lookup failed for provider_id={provider_id}: {e}")
+            return ""
+        row = c.fetchone()
+        return str(row[0] or "") if row else ""
+
+
 def sandbox_provider_credential_id(provider_id: str) -> int:
     """provider 关联的 runtime_credential_id（0 = 未关联）。
 
@@ -3801,6 +3969,49 @@ def sandbox_provider_endpoint(provider_id: str) -> str:
         c.execute("SELECT endpoint FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
+
+
+def sandbox_provider_kill_config(provider_id: str) -> dict:
+    """provider 的解密 kill 配置（对账 sweeper 杀僵尸箱用）。
+
+    返回 ``{platform, endpoint, api_key, extra_config, provider_id, max_sandboxes,
+    config_errors}``；provider 不存在返回 ``{}``。api_key 在此解密为明文（与
+    ``runtime_provider_configs`` 同口径），仅进程内使用，不落日志/评论。api_key 解密失败
+    或 extra_config 解析失败按空值降级（kill 可能仍可用），失败类型进 ``config_errors``
+    交给 sweeper 记进槽位泄漏归因——此处同时告警，降级不再静默。
+    """
+    import json as _json
+
+    with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT platform, endpoint, api_key_enc, extra_config, id, max_sandboxes "
+                  "FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        row = c.fetchone()
+    if not row:
+        return {}
+    platform, endpoint, api_key_enc, extra_json, pid, max_sandboxes = row
+    config_errors: list[str] = []
+    api_key = ""
+    if api_key_enc:
+        try:
+            from src.kernel.crypto import decrypt
+            api_key = decrypt(api_key_enc)
+        except Exception as _de:  # noqa: BLE001 - 解密失败按空 key（kill 可能仍可用）
+            api_key = ""
+            config_errors.append("api_key_decrypt_failed")
+            log.warning(f"sandbox_provider_kill_config: decrypt api_key failed for "
+                        f"provider_id={provider_id}: {type(_de).__name__}")
+    try:
+        extra = _json.loads(extra_json) if extra_json else {}
+    except Exception as _je:  # noqa: BLE001
+        extra = {}
+        config_errors.append("extra_config_parse_failed")
+        log.warning(f"sandbox_provider_kill_config: parse extra_config failed for "
+                    f"provider_id={provider_id}: {type(_je).__name__}")
+    return {"platform": str(platform or ""), "endpoint": str(endpoint or ""),
+            "api_key": api_key, "extra_config": extra if isinstance(extra, dict) else {},
+            "provider_id": str(pid or provider_id),
+            "max_sandboxes": max_sandboxes,
+            "config_errors": config_errors}
 
 
 def update_sandbox_provider(provider_id: str, endpoint: str, api_key_enc: str,
@@ -4001,20 +4212,20 @@ def purge_task_proxy_tokens(task_id: str) -> int:
 
 
 # ── 账号 id 解析（runtime 引擎注册按用户名找 mgmt 账号）──────────────────
-def active_account_id_by_username(username: str) -> int:
-    """status=1 的账号 id；无行返回 0。"""
+def active_account_id_by_username(username: str) -> str:
+    """status=1 的账号 id（D105 后 id 域为 UUID 字符串，按字符串返回）；无行返回空串。
+
+    [D105 修复 2026-12-02] 原实现 `int((row or [0])[0] or 0)` 在 uuid 主键下抛
+    ValueError("invalid literal for int()")——whoami（routes/runtime.py:755）的
+    owner 解析每次都走 except，控制台日志被 "owner id resolution failed" 刷屏。
+    调用方（runtime.py:752）只做 `or None` 真值判定 + `str()` 落 owner_id，空串
+    语义与原 0 哨兵等价。
+    """
     with db_registry.cursor("mgmt") as c:
         c.execute("SELECT id FROM grape_accounts WHERE username=%s AND status=1 LIMIT 1", (username,))
         row = c.fetchone()
-        return int((row or [0])[0] or 0)
-
-
-def account_id_by_username(username: str) -> int:
-    """任意状态、id>0 的账号 id；无行返回 0。"""
-    with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id FROM grape_accounts WHERE username=%s AND id>0 LIMIT 1", (username,))
-        row = c.fetchone()
-        return int((row or [0])[0] or 0)
+        _id = (row or [None])[0]
+        return str(_id) if _id not in (None, "") else ""
 
 
 def sandbox_provider_owned_by(provider_id: str, credential_id: int) -> bool:
@@ -4075,22 +4286,23 @@ def sandbox_provider_capacity_rows(provider_ids=None) -> list[tuple]:
 
 
 def sandbox_template_candidates(engine_like: str) -> list[tuple]:
-    """(template_id, provider, engines, updated_at) —— engines LIKE 且启用且探测通过的行。
+    """(template_id, provider_id, engines, updated_at) —— engines LIKE 且启用且探测通过的行。
 
     原 SQL 在库里用 ORDER BY CASE provider ... 做优先级排序（依赖调用方传入的
     platform 顺序）。跨库后排序挪到调用方 Python 侧做，这里只取候选集。
+    平台名由调用方经 ``sandbox_provider_platform(provider_id)`` 解析。
     """
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT template_id, provider, engines, updated_at FROM grape_t_sandbox_templates "
+        c.execute("SELECT template_id, provider_id, engines, updated_at FROM grape_t_sandbox_templates "
                   "WHERE engines LIKE %s AND enabled=1 AND last_check_status='ok'",
                   (engine_like,))
         return [tuple(r) for r in c.fetchall()]
 
 
 def sandbox_template_provider_of(template_id: str) -> tuple:
-    """template_id → (template_id, provider)，执行链解析模板归属用。"""
+    """template_id → (template_id, provider_id)，执行链解析模板归属用。"""
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT template_id, provider FROM grape_t_sandbox_templates WHERE template_id=%s",
+        c.execute("SELECT template_id, provider_id FROM grape_t_sandbox_templates WHERE template_id=%s",
                   (template_id,))
         row = c.fetchone()
         return tuple(row) if row else ()
@@ -4106,28 +4318,34 @@ def engine_sandbox_mode(runtime_id, engine_name: str) -> tuple:
 
 
 def engine_sandbox_provider_of(runtime_id, engine_name: str, allowed_providers) -> str:
-    """该 (runtime, engine) 的 sandbox_provider，仅当它在 allowed_providers 内。"""
+    """该 engine 绑定的 provider 平台，仅当平台在 allowed_providers 内。
+
+    引擎级归属在 ``grape_t_engine_template_binding``（engine_type → provider_id），
+    平台名由 ``grape_t_sandbox_provider_config`` 解析。runtime_id 保留形参稳住调用
+    方契约——引擎级绑定本身无 runtime 维度。
+    """
     keys = [str(x) for x in (allowed_providers or []) if x]
     if not keys:
         return ""
     ph = ",".join(["%s"] * len(keys))
     with db_registry.cursor("mgmt") as c:
-        c.execute(f"SELECT sandbox_provider FROM grape_t_engine_sandbox_config "
-                  f"WHERE runtime_id=%s AND engine_name=%s AND sandbox_provider IN ({ph})",
-                  (runtime_id, engine_name, *keys))
+        c.execute(f"SELECT pc.platform FROM grape_t_engine_template_binding b "
+                  f"JOIN grape_t_sandbox_provider_config pc ON pc.id = b.provider_id "
+                  f"WHERE b.engine_type=%s AND pc.enabled=1 AND pc.platform IN ({ph}) LIMIT 1",
+                  (engine_name, *keys))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
 
 def any_engine_sandbox_provider(allowed_providers) -> str:
-    """任意一行落在 allowed_providers 内的 sandbox_provider（无 runtime 上下文时的 fallback）。"""
+    """任意启用 Provider 的 platform，仅当平台在 allowed_providers 内（无 runtime 上下文时兜底）。"""
     keys = [str(x) for x in (allowed_providers or []) if x]
     if not keys:
         return ""
     ph = ",".join(["%s"] * len(keys))
     with db_registry.cursor("mgmt") as c:
-        c.execute(f"SELECT sandbox_provider FROM grape_t_engine_sandbox_config "
-                  f"WHERE sandbox_provider IN ({ph}) LIMIT 2", tuple(keys))
+        c.execute(f"SELECT platform FROM grape_t_sandbox_provider_config "
+                  f"WHERE enabled=1 AND platform IN ({ph}) LIMIT 2", tuple(keys))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
@@ -4824,6 +5042,60 @@ def repo_key_exists_any(repo_key: str) -> str:
     return str(row[0] or "") if row else ""
 
 
+# ---------- 待认领归属台账（Issue #6125）----------
+#
+# 归因两跳（身份域 → um provider 列）全 miss 时不再只留日志：台账留一行（累计 miss 次数 +
+# 首末次时间），该登录名后续解析成功时认领并回填历史 `issue` 归属。实现在
+# `src/domains/mgmt/user/attribution_pending.py`（SQL 登记在上方 `_ANY_QUERIES`，任意拓扑同一份）。
+# 三个动作对 runtime 暴露为 public 原语；调用点（issues_center）在 db_lock 之外调用。
+
+
+def upsert_attribution_pending(provider: str, platform_login: str, repo_key: str = "") -> None:
+    """记一次归属 miss（唯一键 UPSERT 累计；台账不可用时静默降级）。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        upsert_pending as _impl_upsert,
+    )
+
+    _impl_upsert(provider, platform_login, repo_key)
+
+
+def claim_pending_by_login(provider: str, platform_login: str, user_id: Any) -> int:
+    """该登录名解析成功后认领其未认领的 miss 行，返回影响行数。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        claim_by_login as _impl_claim,
+    )
+
+    return _impl_claim(provider, platform_login, user_id)
+
+
+def backfill_from_pending(user_id: Any, provider: str, platform_login: str,
+                          limit: int = 100) -> int:
+    """认领并回填该登录名的历史归属（每仓每批 ≤limit 行），返回回填的 issue 行数。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        backfill_from_pending as _impl_backfill,
+    )
+
+    return _impl_backfill(user_id, provider, platform_login, limit)
+
+
+def has_pending_attribution_any(provider: str, platform_login: str) -> bool:
+    """该登录名是否还有未认领的 miss 行（解析成功后的回填开关）。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        has_pending as _impl_has_pending,
+    )
+
+    return bool(_impl_has_pending(provider, platform_login))
+
+
+def list_attribution_pending(provider: str = "", limit: int = 100) -> list[dict]:
+    """台账可见面：按最后 miss 时间倒序列出（provider 为空 = 全量）。"""
+    from src.domains.mgmt.user.attribution_pending import (
+        list_pending as _impl_list,
+    )
+
+    return _impl_list(provider, limit)
+
+
 def repo_registered_any(repo_key: str) -> bool:
     """仓库是否在 managed_repos 有行（A2A 真伪快判）。
 
@@ -5465,8 +5737,11 @@ def session_token_insert(session_key: str, repo_key: str, agent_type: str, user_
     _cols = "session_key, repo_key, agent_type, user_id, token_sha256, expires_at"
     _vals = "?,?,?,?,?,?"
     _params = [session_key, repo_key, agent_type, user_id, token_sha256, int(expires_at)]
-    _sets = "repo_key=?, agent_type=?, user_id=?, token_sha256=?, expires_at=?"
-    _set_params = [repo_key, agent_type, user_id, token_sha256, int(expires_at)]
+    # 降级覆盖必须把 revoked_at 归零：否则上一枚被撤销/轮换作废的行会被继承成
+    # 「新凭据仍带撤销标记」—— 能鉴权但永远不进滑动续期（QA 规则外 F-1）。
+    _sets = ("repo_key=?, agent_type=?, user_id=?, token_sha256=?, expires_at=?, "
+             "revoked_at=?")
+    _set_params = [repo_key, agent_type, user_id, token_sha256, int(expires_at), 0]
     if kind:
         _cols += ", kind"
         _vals += ",?"
@@ -5505,11 +5780,152 @@ def session_token_by_sha(token_sha256: str, kind: str | None = None) -> tuple | 
         return c.fetchone()
 
 
+def session_token_delete_by_sha(token_sha256: str) -> int:
+    """按 sha256 删除单枚会话 token（泄漏即吊销，Issue #6562）；返回影响行数。
+
+    与 ``session_token_delete_by_session`` 的区别：只作废被泄漏的那一枚，不连带
+    同会话其它仍在使用的 token（例如并发执行的兄弟实例）。
+    """
+    with _any_cursor(write=True) as c:
+        cur = c.execute("DELETE FROM session_api_tokens WHERE token_sha256=?",
+                        (str(token_sha256 or ""),))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def session_token_audit_append(event: str, session_key: str, *,
+                               token_sha_prefix: str = "",
+                               actor: str = "",
+                               detail: str = "") -> None:
+    """会话令牌生命周期审计 → 通用 `audit_logs`（哈希链，Issue #6562）。
+
+    不另建专表：平台已有「event_type + detail + 哈希链」的通用审计流水，令牌事件
+    只是其中一类。同一张表的好处是安全审计一个入口检索全部动作、且天然带防篡改链。
+    best-effort：异常由调用方兜，不反噬签发/续期/吊销。
+    """
+    log_audit(
+        f"session_token_{str(event or 'unknown')[:16]}",
+        detail={
+            "session_key": str(session_key or "")[:191],
+            "token_sha_prefix": str(token_sha_prefix or "")[:24],
+            "actor": str(actor or "")[:64],
+            "note": str(detail or "")[:2000],
+        },
+    )
+
+
+def session_token_repo_by_session(session_key: str, kind: str = "session") -> str:
+    """按 session_key 取该会话绑定的仓库键；查无此行返回空串。
+
+    Issue #4430/A9：一次性券行只记录签发目标仓（可能是场景关联仓），代理需还原
+    原会话仓做关联仓作用域判定。同一 session_key 允许多枚并存，取最新一枚。
+    """
+    key = str(session_key or "").strip()
+    if not key:
+        return ""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key FROM session_api_tokens "
+            "WHERE session_key=? AND kind=? ORDER BY id DESC LIMIT 1",
+            (key, kind))
+        row = c.fetchone()
+    return str((row[0] if row else "") or "")
+
+
 def session_token_set_expiry(session_key: str, expires_at: int) -> int:
     """把某会话的全部 token 有效期改写（延迟吊销用）；返回影响行数。"""
     with _any_cursor(write=True) as c:
         cur = c.execute("UPDATE session_api_tokens SET expires_at=? WHERE session_key=?",
                         (int(expires_at), session_key))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def session_token_mark_revoked(session_key: str, revoked_at: int) -> int:
+    """显式打撤销标记（epoch 秒），配合 set_expiry 缩短到期时间；返回影响行数。
+
+    Issue #6562 QA O-1：只有 expires_at 时，滑动续期无法区分「快过期」和「已撤销」。
+    """
+    with _any_cursor(write=True) as c:
+        cur = c.execute(
+            "UPDATE session_api_tokens SET revoked_at=? WHERE session_key=?",
+            (int(revoked_at), session_key))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def session_token_extend_active(session_key: str, expires_at: int,
+                                now: int | None = None) -> int:
+    """滑动续期：只延长**未撤销且尚未过期**的行；返回影响行数。
+
+    Issue #6562 QA F1：续期不是复活手段。已过期（或轮换时被缩短到 now）的行
+    即使 revoked_at=0 也不能被推回未来，否则「旧值立即失效」的语义会被续期撤销。
+    """
+    _now = int(now) if now is not None else int(time.time())
+    with _any_cursor(write=True) as c:
+        cur = c.execute(
+            "UPDATE session_api_tokens SET expires_at=? "
+            "WHERE session_key=? AND COALESCE(revoked_at, 0)=0 "
+            "AND CAST(expires_at AS INTEGER) > ?",
+            (int(expires_at), session_key, _now))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def session_token_list_expiring_for_keys(keys, threshold: int,
+                                         now: int | None = None) -> list[tuple]:
+    """按给定 session_key 集合取即将到期的会话 token（滑动续期用）。
+
+    Issue #6562 QA O-2：全局按 expires_at 排序 + LIMIT 会被「已结束但未 purge」的
+    令牌占住队首；先与运行集合求交再截断，才不会把运行中的长任务饿死。
+    调用方负责分块（每块 ≤200，避开 SQL 变量上限）。
+    """
+    _keys = [str(k) for k in (keys or []) if k]
+    if not _keys:
+        return []
+    _ph = ",".join("?" * len(_keys))
+    with _any_cursor() as c:
+        cur = c.execute(
+            "SELECT session_key, expires_at FROM session_api_tokens "
+            "WHERE kind='session' AND session_key IN (" + _ph + ") "
+            "AND CAST(expires_at AS INTEGER) <= ? AND CAST(expires_at AS INTEGER) > ? "
+            "AND COALESCE(revoked_at, 0)=0 "
+            "ORDER BY CAST(expires_at AS INTEGER) ASC",
+            tuple(_keys) + (int(threshold), int(now) if now is not None else int(time.time())))
+        return list(cur.fetchall() or [])
+
+
+def session_token_list_expiring(threshold: int, limit: int = 2000) -> list[tuple]:
+    """列出即将到期的会话 token：``[(session_key, expires_at)]``，按到期时间升序。
+
+    只服务滑动续期（Issue #6562）：按 task id 取运行中任务再逐条续期，在并发任务
+    超过 limit 时永远只续最老的 500 条、后面的会自然过期；按到期时间取则天然轮转
+    （续过的会跳到队尾）。
+    """
+    with _any_cursor() as c:
+        cur = c.execute(
+            "SELECT session_key, expires_at FROM session_api_tokens "
+            "WHERE kind='session' AND CAST(expires_at AS INTEGER) <= ? "
+            "ORDER BY CAST(expires_at AS INTEGER) ASC LIMIT ?",
+            (int(threshold), int(limit)))
+        return list(cur.fetchall() or [])
+
+
+def session_token_set_expiry_by_prefix(prefix: str, expires_at: int) -> int:
+    """把 `session_key` 以 prefix 开头的全部 token 有效期改写（按前缀批量吊销）；返回影响行数。
+
+    Issue #4430：一次性 git 券行落在独立命名空间
+    ``gitcredential:<原会话键>:<随机>``，只按精确 session_key 吊销命中不了。任务终态
+    按 ``gitcredential:<原会话键>:`` 前缀批量作废，券不再在会话结束后继续可用。
+
+    LIKE 通配符必须转义（前缀里的 ``%``/``_``/``!`` 不能当通配），用 `!` 作 ESCAPE
+    字符 —— 不能选反斜杠：SQLite 不解释字符串里的反斜杠转义，`ESCAPE '\\\\'`
+    会被判成两个字符而报错，`!` 在 SQLite/MySQL 语义一致。
+    """
+    pattern = (prefix.replace("!", "!!")
+                     .replace("%", "!%")
+                     .replace("_", "!_")) + "%"
+    with _any_cursor(write=True) as c:
+        cur = c.execute(
+            "UPDATE session_api_tokens SET expires_at=? "
+            "WHERE session_key LIKE ? ESCAPE '!'",
+            (int(expires_at), pattern))
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
@@ -5539,7 +5955,14 @@ def session_token_delete_by_session(session_key: str, kind: str | None = None) -
                             (session_key, kind))
         else:
             cur = c.execute("DELETE FROM session_api_tokens WHERE session_key=?", (session_key,))
-        return int(getattr(cur, "rowcount", 0) or 0)
+        _n = int(getattr(cur, "rowcount", 0) or 0)
+    if _n:
+        try:
+            session_token_audit_append("revoke", session_key,
+                                       detail=f"rows={_n} kind={kind or 'all'} source=delete_by_session")
+        except Exception:
+            pass  # 审计不得反噬吊销
+    return _n
 
 
 def session_token_renew(session_key: str, kind: str, expires_at: int) -> int:
@@ -5565,13 +5988,17 @@ def session_token_rotate(session_key: str, repo_key: str, agent_type: str, user_
     那一步已不在本事务内 —— 顺序上必须先完成本原语（新 token 已落库）再回写快照，
     并由调用方自己的实例锁串行化，失败重试即可收敛。
     """
-    _sets = ("repo_key=?, agent_type=?, user_id=?, token_sha256=?, expires_at=?")
-    _set_params = [repo_key, agent_type, user_id, token_sha256, int(expires_at)]
+    # 同 insert 降级：覆盖到的新凭据必须 revoked_at=0，否则重派后的令牌永不续期。
+    _sets = ("repo_key=?, agent_type=?, user_id=?, token_sha256=?, expires_at=?, "
+             "revoked_at=?")
+    _set_params = [repo_key, agent_type, user_id, token_sha256, int(expires_at), 0]
     with _any_tx() as c:
+        # 作废旧行必须同时打撤销标记：只缩短 expires_at 的话，10 分钟一轮的滑动续期
+        # 会把旧的、已轮换掉的令牌重新推到 now+TTL（QA F1）。
         c.execute(
-            "UPDATE session_api_tokens SET expires_at=? "
+            "UPDATE session_api_tokens SET expires_at=?, revoked_at=? "
             "WHERE session_key=? AND CAST(expires_at AS INTEGER) > ?",
-            (int(now), session_key, int(now)))
+            (int(now), int(now), session_key, int(now)))
         try:
             c.execute(
                 "INSERT INTO session_api_tokens "
@@ -7125,6 +7552,48 @@ def github_token_scopes(token: str):
     return _impl(token)
 
 
+def workflow_token_scopes(provider: str, token: str):
+    """Issue #6174：探测某平台 token 的 scope 集合（None = 未登记探测器/未知）。
+
+    推送预检（runtime 域）经本端口取 scope，调用点只传 provider、不判断平台名。
+    """
+    from src.domains.mgmt.user.repo_manager import (
+        probe_workflow_token_scopes as _impl,
+    )
+
+    return _impl(provider, token)
+
+
+def repo_requires_workflow_write(repo_key: str) -> bool:
+    """Issue #6174：仓库级 workflow 需求开关（rc 数据行，默认 False）。"""
+    from src.domains.mgmt.user.repo_manager import (
+        repo_requires_workflow_write as _impl,
+    )
+
+    return _impl(repo_key)
+
+
+def workflow_probe_token(repo_key: str) -> str:
+    """Issue #6174：取推送链路实际令牌用于 scope 探测（空串=未知/无凭据）。"""
+    from src.domains.mgmt.user.repo_manager import workflow_probe_token as _impl
+
+    return _impl(repo_key)
+
+
+def workflows_capability_for_credential(repo_key: str, provider: str,
+                                        credential_source: str = "",
+                                        user_id: str = "") -> dict:
+    """Issue #6174：按本次换发凭据档位读 workflow 写能力（三态，不换 token）。
+
+    ``user_id`` 仅 session_user 档使用（读会话用户自己的能力位），见实现侧说明。
+    """
+    from src.domains.mgmt.user.repo_manager import (
+        workflows_capability_for_credential as _impl,
+    )
+
+    return _impl(repo_key, provider, credential_source, user_id=user_id)
+
+
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",
                            user_id: "str | int" = "", scene_id: str = "",
                            node_tag: str = "", agent_type: str = "",
@@ -7267,6 +7736,56 @@ def get_global_bot_usernames_for(provider: str) -> Any:
     from src.domains.mgmt.user.db import get_global_bot_usernames_for as _impl
 
     return _impl(provider)
+
+
+def get_global_bot_account_identity(provider: str, username: str) -> Any:
+    """取全局 bot 登记名对应的账号事实（Issue #5403：username + id/type 消歧）。
+
+    用平台全局 bot 凭据 ``GET /user`` 核实「登记名是否就是 bot 凭据所属账号」：
+    - ``{username, id, type: "bot", verified: True}``：确认是 bot 账号；
+    - ``{username, type: "user", verified: False}``：登记名与凭据账号不同名
+      （陈旧/错配；凭据账号 id 属于另一个账号，故不回填到本记录），不足以认定
+      同名属主为 bot；
+    - ``None``：无凭据/网络/权限异常，调用方 fail-open 不误拦。
+
+    两处异常分支都留 ``log.debug``（只记 provider/username 与异常类型，不记 token）：
+    否则「探测失败」与「无凭据」在上层同形，同名属主被静默放行且不可归因。
+    """
+    from src.domains.mgmt.user.db import get_global_bot_token_for as _token_for
+
+    try:
+        token = _token_for(provider) or ""
+    except Exception as e:  # noqa: BLE001 - 取凭据失败按「无凭据」fail-open
+        log.debug(f"global bot identity: token lookup failed "
+                  f"(provider={provider} username={username}): {type(e).__name__}: {e}")
+        return None
+    if not token:
+        log.debug(f"global bot identity: no bot token configured "
+                  f"(provider={provider} username={username})")
+        return None
+    try:
+        from src.domains.mgmt.vcs.factory import create_provider
+
+        info = create_provider(provider).verify_token(token) or {}
+    except Exception as e:  # noqa: BLE001 - 探测失败 fail-open（上层按不可确认缓存）
+        log.debug(f"global bot identity: verify_token failed "
+                  f"(provider={provider} username={username}): {type(e).__name__}: {e}")
+        return None
+    if not isinstance(info, dict):
+        log.debug(f"global bot identity: unexpected verify_token payload "
+                  f"(provider={provider} username={username} type={type(info).__name__})")
+        return None
+    login = str(info.get("login") or info.get("username") or "").strip()
+    acc_id = str(info.get("id") or info.get("user_id") or "").strip()
+    if not login:
+        log.debug(f"global bot identity: credential login missing "
+                  f"(provider={provider} username={username})")
+        return None
+    if login.lower() == str(username or "").strip().lower():
+        return {"username": username, "id": acc_id, "type": "bot", "verified": True}
+    log.debug(f"global bot identity: registered name differs from credential login "
+              f"(provider={provider} username={username} login={login})")
+    return {"username": username, "type": "user", "verified": False}
 
 
 def get_runtime_id_by_engine_uid(engine_uid: str) -> Any:

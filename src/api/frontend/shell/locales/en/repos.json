@@ -57,6 +57,11 @@
     "status_joined": "Joined",
     "status_not_joined": "Not Hosted",
     "status_webhook_stale": "Needs repair",
+    "status_credential_missing": "Missing push credential",
+    "status_credential_expired": "Push credential expired",
+    "status_credential_denied": "No write permission",
+    "status_credential_expiring": "Push credential expiring soon",
+    "bind_credential": "Bind credential",
     "repair_host": "Repair hosting",
     "repair_host_running": "Repairing…",
     "repair_host_ok": "Hosting repaired",
@@ -68,10 +73,24 @@
     "unfavorite": "Unfavorite",
     "favorite_failed": "Operation failed"
   },
+  "bind": {
+    "title": "Bind hosting credential",
+    "desc": "This repository has a webhook but no push credential, so write tasks cannot run. Bind a repository-level token, or use the current account as the host (requires a bound PAT for this platform).",
+    "desc_expired": "The upstream rejected this repository's push credential (expired or revoked). Rebind a valid credential.",
+    "desc_denied": "This repository's push credential has no write permission. Re-authorize or add the account back as a collaborator, then rebind.",
+    "desc_expiring": "This push credential is registered to expire on {{date}} (estimated from the registered date, not a confirmed upstream failure). Rebind early to avoid interrupted tasks.",
+    "token_label": "Repository token",
+    "token_placeholder": "Paste a token that can push to this repository",
+    "bind_token": "Bind token",
+    "use_current": "Use current account as host",
+    "binding": "Binding…",
+    "ok": "Bound; hosting state restored",
+    "still_missing": "Submitted, but credentials are still incomplete. Please check and retry.",
+    "failed": "Bind failed, please retry later"
+  },
   "managed": {
     "no_hosted": "No hosted repositories",
     "no_available": "No repositories available to join",
-    "unhost_btn": "Unhost",
     "th_repository": "Repository",
     "th_role": "Role",
     "th_description": "Description"
@@ -99,20 +118,12 @@
   },
   "host": {
     "confirm_title": "Add Hosting",
-    "confirm": "Add this repository to the hosting list?",
+    "confirm": "Add repository {{repo}} to the hosting list?",
     "confirm_btn": "Confirm",
     "permission_denied": "No permission to host this repository: use the repository owner's credentials, or grant the bot admin permission and retry",
     "repo_not_found": "Repository {{repo}} does not exist on the code hosting platform or you have no access; check repository ownership and authorization",
     "rate_limited": "Too many requests, please retry in {{minutes}} minute(s)",
     "upstream_error": "Hosting service temporarily unavailable ({{msg}}), please retry later; if the webhook was created but hosting is unfinished, use 'Repair Hosting' to self-heal"
-  },
-  "unhost": {
-    "confirm": "Are you sure you want to unhost {{name}}?\n\nAfter unhosting, all asset data for this repository on Grape (events, sessions, Agent configs, repo skills, workspace files) will be deleted and cannot be recovered.",
-    "confirm_title": "Unhost Repository",
-    "confirm_btn": "Unhost",
-    "done": "Unhosted successfully",
-    "failed": "Unhost failed: {{msg}}",
-    "select_repo": "Select Repository"
   },
   "create": {
     "title": "Create New Project",

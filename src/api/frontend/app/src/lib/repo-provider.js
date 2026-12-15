@@ -21,9 +21,18 @@ export function providerFromRepoKey(repoKey) {
 // 都标成 gitcode（2026-11-14 实锤同款二分支），后续托管/探活全打错平台。
 export function repoKeyOf(row) {
   const r = row || {}
-  if (r.repo_key) return r.repo_key
-  const provider = providerFromRepoKey(r.repo_key || '') || String(r.provider || '')
-  const full = String(r.full_name || '')
+  // 兼容 camelCase 快照（currentRepo() 返回 {repoKey, fullName, owner, name}，
+  // 不是后端行的 {repo_key, full_name}）。只认 snake_case 会让老会话/未回写
+  // repoKey 的调用方拿到空仓库键（Issue #5993 QA Required）。
+  const rawKey = r.repo_key || r.repoKey || ''
+  if (rawKey) return rawKey
+  // currentRepo 历史快照是 camelCase（{fullName,...}）且早于多平台支持，
+  // 那时只可能是 gitcode——恢复旧实现的 gitcode 兜底；snake_case 的后端
+  // 建仓响应仍不猜平台（无 provider 线索返回空串，见 test_repo_provider）。
+  const legacyCamel = r.fullName !== undefined && r.full_name === undefined
+  const provider = providerFromRepoKey(rawKey) || String(r.provider || '')
+    || (legacyCamel ? 'gitcode' : '')
+  const full = String(r.full_name || r.fullName || '')
   if (!provider || !full) return ''
   return provider + ':' + full
 }

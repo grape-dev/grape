@@ -1,18 +1,3 @@
-"""沙箱门面——对外 API 导出 + 模块级 sandbox_manager。
-
-调用方只允许 from src.domains.runtime.agents.sandbox import sandbox_manager。
-禁止 import 内部路径（backends/isolation）。audit 从 common.audit 导入。
-
-模块级默认实例用 Null 默认值（轻量，不打开文件/不生成密钥）。
-生产环境必须显式构造覆盖：
-
-    from src.domains.runtime.agents.sandbox import SandboxManager
-    from src.domains.runtime.agents.sandbox.audit import FileAuditLogger
-
-    sandbox_manager = SandboxManager(audit=FileAuditLogger("/var/log/grape/sandbox-audit.jsonl"))
-
-不覆盖则线上无审计（NullAuditLogger）。
-"""
 from .api import Sandbox, SandboxProvider
 from .types import SandboxMode, AlertSeverity, WhitelistRule, CompiledRule
 from .errors import SandboxUnavailableError
@@ -46,12 +31,10 @@ __all__ = [
 # 旧分支最终态已全部迁移到 sandbox_manager.prepare(...) Sandbox 对象接口；
 # 本地 Popen 路径仍走 build_bwrap_cmd（bwrap 白名单锁，行为与 main 基线一致）。
 def sandbox_enabled() -> bool:  # noqa: F811
-    """bwrap 沙箱开关（兼容 re-export，实现见同目录 _compat_module.py）。"""
     from src.domains.runtime.agents.sandbox._compat_module import sandbox_enabled as _f
     return _f()
 
 
 def build_bwrap_cmd(cwd: str, backend_name: str = ""):  # noqa: F811
-    """构造 bwrap 包装命令前缀（兼容 re-export）。"""
     from src.domains.runtime.agents.sandbox._compat_module import build_bwrap_cmd as _f
     return _f(cwd, backend_name=backend_name)

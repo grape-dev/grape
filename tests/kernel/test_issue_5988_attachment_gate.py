@@ -96,8 +96,9 @@ def test_issue_with_attachments_keeps_section(monkeypatch):
 def test_coding_with_file_keeps_section(monkeypatch):
     out = _inject(monkeypatch, "coding", [FILE])
     assert "## User Attachments" in out
-    assert "spec.md: http://srv/spec.md" in out
-    assert "downloaded into the current working directory" in out
+    assert "spec.md: {{ATTACHMENTS_DIR}}/spec.md" in out
+    assert "fallback signed URL: http://srv/spec.md" in out
+    assert "local materialized paths" in out
 
 
 # ---------- 端到端：build_devops_agent_prompt 入口同样门控 ----------

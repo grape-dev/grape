@@ -69,6 +69,20 @@ def synthetic_card_kind(value, ident=None) -> str:
     return ""
 
 
+def synthetic_card_ref(value, card_id=None) -> str:
+    """合成卡的稳定引用 `synthetic:<kind>:<card_id>`（Issue #6514）。
+
+    合成卡没有平台 Issue 编号，列表不能以 null 透出：以持久化的卡片主键派生
+    稳定引用，下游可去重/关联，且 `synthetic:` 前缀与真实编号（数字/大写 ident）
+    永不相交。非合成卡返回空串。
+    """
+    if not is_synthetic_card_ident(value):
+        return ""
+    kind = synthetic_card_kind(value) or "synthetic"
+    cid = str(card_id if card_id is not None else "").strip()
+    return f"synthetic:{kind}:{cid}" if cid else f"synthetic:{kind}"
+
+
 def card_stage_for_new_issue(value, current_stage: str = "") -> str:
     """新卡落库 stage：合成卡固定 `synthetic/pr`；真实卡沿用当前阶段，缺省 `vod`。"""
     if is_synthetic_card_ident(value):
@@ -95,6 +109,34 @@ def is_autopilot_event_seq(value) -> bool:
         return int(value or 0) >= AUTOPILOT_EVENT_SEQ_BASE
     except (TypeError, ValueError):
         return False
+
+
+def _event_seq_int(value) -> int:
+    """安全 int 化：None/空串/非法形态一律归 0。"""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _seq_domain_of(seq: int) -> str:
+    if is_autopilot_event_seq(seq):
+        return "autopilot"
+    return "live" if seq > 0 else "none"
+
+
+def event_seq_domain(value) -> str:
+    """事件序号所属域：`autopilot`（高位合成域）/ `live`（正数 live 域）/ `none`。
+
+    只描述域归属，不改 seq 数值；判据复用 is_autopilot_event_seq，避免阈值散落。
+    """
+    return _seq_domain_of(_event_seq_int(value))
+
+
+def event_seq_domain_fields(value) -> dict:
+    """任务视图的 seq 域投影：`seq_domain` + 仅 seq 缺省(0) 时为 true 的 `no_seq_mapping`。"""
+    seq = _event_seq_int(value)
+    return {"seq_domain": _seq_domain_of(seq), "no_seq_mapping": seq == 0}
 
 
 def is_autopilot_issue_ref(value) -> bool:
@@ -139,6 +181,25 @@ def normalize_issue_ident(value) -> str:
     if _IDENT_RE.fullmatch(t):
         return t
     return ""
+
+
+def owner_scope_key(value) -> str:
+    """事件归属比较键：在 ``normalize_issue_ident`` 之上保留 PR 订阅伪 id 的身份。
+
+    ``normalize_issue_ident`` 把 ``#pr_<n>`` 等伪 id 一律归空（它们不是 Issue 号），
+    直接拿它做归属比较会把同仓不同 PR 判成相等；此函数对伪 id 返回去掉前导 ``#``
+    与空白后的原文本，使 ``#pr_123`` 与 ``#pr_456`` 可区分。真实 Issue 仍按
+    ``normalize_issue_ident`` 归一（容忍 ``#6409`` 与 ``6409`` 写法差异）。
+    返回空串表示无法作为归属依据，调用方应按「未声明」处理。
+    """
+    if value is None:
+        return ""
+    text = str(value).strip().lstrip("#").strip()
+    if not text:
+        return ""
+    if text.lower().startswith(PSEUDO_IDENT_PREFIXES):
+        return text
+    return normalize_issue_ident(value)
 
 
 def is_native_issue_ident(value) -> bool:

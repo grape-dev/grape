@@ -7,8 +7,24 @@
 """
 from __future__ import annotations
 
+import re
+
 # 断链确认窗默认值（meta patrol:confirm_minutes 的代码默认；单位：分钟）
 DEFAULT_CONFIRM_MINUTES = 10
+
+# Issue #6540：「未改代码」语义单源判据。QA 同 head 整改豁免
+# （a2a_dispatch_idempotency）与工序类派发放行（qa_verdict_dispatch_guard）
+# 共用同一正则，同义文本判据一致。
+NO_CODE_CHANGE_RE = re.compile(
+    r"(未[^。\n；;]{0,16}?代码[^。\n；;]{0,6}(?:改动|变更|修改|change)"
+    r"|未[^。\n；;]{0,6}(?:改动|修改|变更)[^。\n；;]{0,8}?代码"
+    r"|不[^。\n；;]{0,6}(?:改|修改|改动)[^。\n；;]{0,6}代码"
+    r"|无[^。\n；;]{0,6}代码[^。\n；;]{0,6}(?:改动|变更|修改)"
+    r"|no[ _-]?code[ _-]?changes?"
+    r"|without[ _-]?(?:any[ _-]?)?code[ _-]?changes?"
+    r"|docs?[ _-]?only)",
+    re.IGNORECASE,
+)
 
 # issue 生命周期终态（issue.stage / issue.status 口径）
 TERMINAL_ISSUE_STAGES = ("done", "pending_review", "cancelled")
@@ -61,6 +77,10 @@ TARGET_SOURCE_UNKNOWN = ""
 HANDOFF_RESULT_OK = "ok"
 HANDOFF_RESULT_FAILED = "failed"
 HANDOFF_RESULT_REJECTED = "rejected"
+# Issue #6386：closed Issue 派发回落留证（显式区分「交办成功」与「已回落留证」）
+HANDOFF_RESULT_PENDING_REVIEW = "pending_review"
+# 回落留证响应里标识「已回落」的字段名；取值复用 HANDOFF_RESULT_PENDING_REVIEW。
+HANDOFF_FALLBACK_FIELD = "fallback"
 
 # Issue #5290：建单同标题查重「终态放行」词表单源。
 # issue.status 已终态（completed/cancelled/failed）命中后，同标题复跑不应再 409；
@@ -69,3 +89,8 @@ DEDUP_TERMINAL_ISSUE_STATUSES = ("completed", "cancelled", FAILED_ISSUE_STATUS)
 # 驱动任务终态失败（agent_tasks.status 口径）：pipeline failed 不会关闭 VCS issue，
 # issue.status 可能仍是 processing，需叠加任务终态才能放行回归复跑。
 DEDUP_TERMINAL_TASK_STATUSES = ("failed", "timeout_failed")
+# Issue #6133：QA 会话被基础设施中断（SIGHUP/sandbox_evict/exit_code=-1）时，
+# 结论归一为可重试的 ``infra_error``；下游统一按该原因码阻断 coding 整改重派。
+# 单源定义，qa_gate / watchdog / A2A 派发门禁 / webhook 共用，避免字面量漂移。
+QA_VERDICT_INFRA_ERROR = "infra_error"
+QA_INFRA_ERROR_RETRY_REASON = "qa_infra_error_retry"

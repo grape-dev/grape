@@ -385,7 +385,12 @@
     "no_match": "No matching repositories",
     "org_project": "Organization project",
     "provider_all": "All",
-    "search_clear": "Clear search"
+    "search_clear": "Clear search",
+    "pinned_group": "Pinned",
+    "pin": "Pin to top",
+    "unpin": "Unpin",
+    "pin_limit": "Pinned limit reached ({limit})",
+    "pin_failed": "Pin operation failed"
   },
   "toast": {
     "theme_switched_default": "Switched to Default theme",
@@ -626,6 +631,9 @@
     "err_code_expired": "Verification code expired, please request a new one",
     "err_need_second_factor": "Two-step verification required (current password or old email code)",
     "err_password_invalid": "Current password is incorrect",
+    "autofill_password_hint": "Your browser autofilled a saved password. If it is not your current password, clear it and type it again.",
+    "autofill_clear": "Clear and retype",
+    "err_password_autofill": "Current password is incorrect. If it was autofilled with an old saved password, clear it and enter the current one.",
     "oauth_auth": "OAuth",
     "manual_token": "Manual Token",
     "bind_success_title": "Bound successfully",

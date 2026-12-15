@@ -112,6 +112,7 @@
   "github_reauth_required": "GitHub 授权已过期，正在跳转重新授权...",
   "github_reauth_token_hint": "GitHub OAuth 未配置，请前往「账号设置 → 凭据」配置 GitHub Token",
   "request_failed": "请求失败 ({{status}})",
+  "request_failed_plain": "请求失败",
   "network_upload_error": "网络错误，上传失败",
   "unnamed_worker": "未命名设备",
   "host_missing_bot": "grape_bot 未加入项目",
@@ -129,6 +130,10 @@
   "host_status_webhook_mismatch_compact": "验签密钥不一致",
   "host_status_partial": "该项目托管流程未完成，Grape 部分功能不可用",
   "host_status_partial_compact": "托管部分完成",
+  "host_status_credential_expired": "项目推送凭据已被上游拒绝（令牌过期或被撤销），需重新绑定",
+  "host_status_credential_expired_compact": "推送凭据已失效",
+  "host_status_credential_denied": "项目推送凭据无权写入该仓库（缺少写权限），需重新授权或加回协作者",
+  "host_status_credential_denied_compact": "无该仓写权限",
   "host_status_fallback": "该项目托管流程未完成，Grape 部分功能不可用",
   "invalid_scene_param": "场景参数缺失，已返回场景列表"
 }

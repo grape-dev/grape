@@ -51,8 +51,12 @@ class _StubVcsClient:
         return list(self._prs)
 
 
-def _pr(num, body=""):
-    return {"number": num, "title": f"pr #{num}", "body": body or "fixes #4440"}
+def _pr(num, issue=4440):
+    """结构化关联 fixture：`issues` 是 PR↔Issue 的权威关联信号（正文 #N 不参与）。"""
+    pr = {"number": num, "title": f"pr #{num}"}
+    if issue is not None:
+        pr["issues"] = [{"number": issue}]
+    return pr
 
 
 @pytest.fixture(autouse=True)
@@ -159,7 +163,7 @@ class TestVerifyCodingDelivery:
         assert "bot token" in r["reason"]
 
     def test_delivered_with_linked_pr(self, _vcs):
-        _vcs(REPO, prs=[_pr(101, "fixes #4440"), _pr(102, "unrelated")])
+        _vcs(REPO, prs=[_pr(101), _pr(102, issue=None)])
         r = self._verify()
         assert r["delivered"] is True and r["prs"] == [101]
 
@@ -175,7 +179,8 @@ WSEQ = 94440
 WTASK = "t_i4440_worker"
 
 
-def _seed_worker_task(skill=VERIFY_SKILL, issue_id="#4440", agent_type="coding"):
+def _seed_worker_task(skill=VERIFY_SKILL, issue_id="#4440", agent_type="coding",
+                      event_type="a2a_event"):
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE id=?", (WTASK,))
@@ -183,8 +188,8 @@ def _seed_worker_task(skill=VERIFY_SKILL, issue_id="#4440", agent_type="coding")
         c.execute(
             "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, issue_id, "
             "agent_type, event_type, status, prompt, cwd, skill, event_seq, started_at) "
-            "VALUES (?, 'sess-4440', 0, ?, ?, ?, 'a2a_event', 'running', 'p', '/tmp', ?, ?, ?)",
-            (WTASK, REPO, issue_id, agent_type, skill, WSEQ,
+            "VALUES (?, 'sess-4440', 0, ?, ?, ?, ?, 'running', 'p', '/tmp', ?, ?, ?)",
+            (WTASK, REPO, issue_id, agent_type, event_type, skill, WSEQ,
              "2026-11-25T16:00:00+00:00"))
         c.execute(
             "INSERT INTO events (seq, repo_key, issue_id, event_type, agent_type, status, "
@@ -236,9 +241,10 @@ def _worker_hooks(monkeypatch):
     return {"advances": advances, "notes": notes}
 
 
-def _complete(skill=VERIFY_SKILL, issue_id="#4440", agent_type="coding", exit_code=0):
+def _complete(skill=VERIFY_SKILL, issue_id="#4440", agent_type="coding", exit_code=0,
+              event_type="a2a_event"):
     from src.domains.runtime.engine.service import complete_task
-    _seed_worker_task(skill, issue_id, agent_type)
+    _seed_worker_task(skill, issue_id, agent_type, event_type)
     complete_task(WTASK, json.dumps({"actions": ["x"], "conclusion": "done"}),
                   exit_code=exit_code)
 
@@ -268,7 +274,7 @@ class TestWorkerCompleteTaskPath:
         assert not _worker_hooks["notes"]
 
     def test_delivered_with_pr_records_success(self, _vcs, _worker_hooks):
-        _vcs(REPO, prs=[_pr(101, "fixes #4440")])
+        _vcs(REPO, prs=[_pr(101)])
         _complete()
         row = _task_row()
         assert row[0] == "completed" and row[1] == 0
@@ -278,8 +284,8 @@ class TestWorkerCompleteTaskPath:
 
     def test_other_skill_unchanged_no_verify(self, _vcs, _worker_hooks):
         calls = _vcs(REPO, prs=[])
-        _complete(skill="coding-cli-1")
-        assert _task_row()[0] == "completed", "非核实工作流行为不变"
+        _complete(skill="coding-cli-1", event_type="issue_comment")
+        assert _task_row()[0] == "completed", "非 A2A、非核实清单工作流行为不变"
         assert calls["n"] == 0, "未命中清单不得外呼查询"
         assert len(_worker_hooks["advances"]) == 1
 
@@ -316,7 +322,7 @@ class TestWorkerCompleteTaskPath:
         assert not _worker_hooks["notes"]
 
     def test_structured_output_revival_with_pr_succeeds(self, _vcs, _worker_hooks):
-        _vcs(REPO, prs=[_pr(101, "fixes #4440")])
+        _vcs(REPO, prs=[_pr(101)])
         _complete(exit_code=-15)
         row = _task_row()
         assert row[0] == "completed" and row[1] == 0
@@ -353,7 +359,7 @@ class TestTransientDegradeDeliveryGate:
                    for e in errs), f"结构化错误码缺失: {errs}"
 
     def test_transient_degrade_allowed_with_pr(self, _vcs):
-        _vcs(REPO, prs=[_pr(101, "fixes #4440")])
+        _vcs(REPO, prs=[_pr(101)])
         r = self._degrade()
         assert r is True
         assert _task_row()[0] == "completed", "有可核实 PR 才允许降级完成"
@@ -412,7 +418,7 @@ class TestLateReportPromotionGate:
                    for e in errs), errs
 
     def test_promotion_allowed_with_pr(self, _vcs):
-        _vcs(REPO, prs=[_pr(101, "fixes #4440")])
+        _vcs(REPO, prs=[_pr(101)])
         self._seed_failed_placeholder()
         structured = json.dumps({"actions": ["x"], "conclusion": "done"})
         from src.domains.runtime.engine.service import enrich_task_on_late_report
@@ -446,6 +452,8 @@ def _direct_env(monkeypatch, tmp_path):
     # coding 是 git agent：direct 收尾链路会先建 worktree（不 mock 会真连远端）。
     monkeypatch.setattr(repogit, "ensure_issue_worktree",
                         lambda *a, **k: str(tmp_path / "ws"))
+    # 临时工作区不属于目标仓库，跳过仓库归属守卫（与既有 direct 用例同口径）。
+    monkeypatch.setattr(repogit, "repo_session_mismatch_block", lambda *a, **k: None)
     statuses = []
     events_done = []
     advances = []
@@ -459,7 +467,11 @@ def _direct_env(monkeypatch, tmp_path):
     monkeypatch.setattr(ep, "get_agent_display_name", lambda at: at)
     monkeypatch.setattr(ep, "_inject_scene_env", lambda *a, **k: None)
     monkeypatch.setattr(ep, "_inject_issue_pr_env", lambda *a, **k: None)
-    monkeypatch.setattr(ep, "_inject_bot_agent_env", lambda *a, **k: None)
+    def _inject_identity(env_extra, *a, **k):
+        env_extra["GIT_COMMIT_USERNAME"] = env_extra.get("GIT_COMMIT_USERNAME") or "grape_bot"
+        env_extra["GIT_COMMIT_EMAIL"] = (env_extra.get("GIT_COMMIT_EMAIL")
+                                         or "grape_bot@users.noreply.gitcode.com")
+    monkeypatch.setattr(ep, "_inject_bot_agent_env", _inject_identity)
     monkeypatch.setattr(ep, "_read_scene_linked_repos", lambda *a, **k: "")
     monkeypatch.setattr(ep, "_post_result_to_issue", lambda *a, **k: None)
     monkeypatch.setattr(ep, "_post_result_to_pr", lambda *a, **k: None)
@@ -526,10 +538,10 @@ def direct_executor_mod():
     return de
 
 
-def _run_direct(skill=VERIFY_SKILL, issue_id="#4440"):
+def _run_direct(skill=VERIFY_SKILL, issue_id="#4440", event_type="a2a_event"):
     de = direct_executor_mod()
     evt = {"repo_key": REPO, "repository": "i4440/dev-repo", "issue_id": issue_id,
-           "type": "a2a_event", "payload": {}}
+           "type": event_type, "payload": {}}
     de._execute_agent_inner(REPO, DSEQ, "coding", "opencode", skill, evt, 0, DTASK)
 
 
@@ -559,7 +571,7 @@ class TestDirectExecPath:
         assert not _direct_env["advances"]
 
     def test_delivered_with_pr_records_success(self, _vcs, _direct_env):
-        _vcs(REPO, prs=[_pr(201, "fixes #4440")])
+        _vcs(REPO, prs=[_pr(201)])
         _run_direct()
         assert _direct_env["statuses"][-1][1] == "completed"
         assert _direct_env["statuses"][-1][2].get("exit_code") == 0
@@ -569,8 +581,8 @@ class TestDirectExecPath:
 
     def test_other_skill_unchanged(self, _vcs, _direct_env):
         calls = _vcs(REPO, prs=[])
-        _run_direct(skill="coding-cli-1")
-        assert _direct_env["statuses"][-1][1] == "completed", "非核实工作流行为不变"
+        _run_direct(skill="coding-cli-1", event_type="issue_comment")
+        assert _direct_env["statuses"][-1][1] == "completed", "非 A2A、非核实清单工作流行为不变"
         assert calls["n"] == 0
         assert _direct_env["advances"]
 
@@ -644,3 +656,85 @@ class TestSharedEntrySourceGuard:
         src = inspect.getsource(de._execute_agent_inner)
         assert src.index("verify_coding_delivery") < src.index(
             "update_task_status(task_id, new_status"), "direct 核实必须在终态写入之前"
+
+
+# ===== Issue #6390：A2A 进入的 coding 无关联 PR = 零交付 =====
+
+A2A_ISSUE = "#6390"
+
+
+class TestA2AEnteredZeroDelivery:
+    """A2A 进入的 coding 任务以 PR 为交付目标，无关联 PR 即零交付（不置 completed）。"""
+
+    def _verify(self, entered_via_a2a, skill="coding-cli-1", issue_id=A2A_ISSUE):
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        return verify_coding_delivery(REPO, issue_id, "coding", skill, entered_via_a2a)
+
+    def test_unit_a2a_no_pr_is_zero_delivery(self, _vcs):
+        _vcs(REPO, prs=[])
+        r = self._verify(entered_via_a2a=True)
+        assert r["applies"] is True and r["delivered"] is False
+        assert r["code"] == "zero_delivery"
+        assert r["next_step"], "零交付必须携带可操作下一步"
+
+    def test_unit_dispatch_skill_skips_zero_delivery(self, _vcs):
+        """组织派发节点（org-dispatch-cli）交付物是子 Issue/派发记录，不要求 PR。"""
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        r = verify_coding_delivery(REPO, "#5", "coding", "org-dispatch-cli",
+                                   entered_via_a2a=True)
+        assert r["applies"] is False and r["delivered"] is True, r
+
+    def test_worker_a2a_dispatch_skill_completes_without_pr(self, _vcs, _worker_hooks):
+        """A2A 派发节点无 PR 也应按成功收尾（#6390 零交付不适用于 org-dispatch-cli）。"""
+        _vcs(REPO, prs=[])
+        _complete(skill="org-dispatch-cli", issue_id="#5", event_type="a2a_event")
+        assert _task_row()[0] == "completed" and _task_row()[1] == 0
+        assert _worker_hooks["advances"]
+
+    def test_unit_a2a_delivered_with_pr_keeps_success(self, _vcs):
+        _vcs(REPO, prs=[_pr(301, issue=6390)])
+        r = self._verify(entered_via_a2a=True)
+        assert r["delivered"] is True and r["prs"] == [301]
+
+    def test_unit_no_pr_non_a2a_keeps_no_linked_pr(self, _vcs):
+        _vcs(REPO, prs=[])
+        r = self._verify(entered_via_a2a=False, skill=VERIFY_SKILL)
+        assert r["code"] == "no_linked_pr"
+        assert not r["next_step"]
+
+    def test_worker_a2a_other_skill_no_pr_is_zero_delivery(self, _vcs, _worker_hooks):
+        _vcs(REPO, prs=[])
+        _complete(skill="coding-cli-1", issue_id=A2A_ISSUE, event_type="a2a_event")
+        row = _task_row()
+        assert row[0] == "failed" and row[1] == 1, "A2A 零交付不得记录为成功"
+        errs = json.loads(row[3] or "[]")
+        assert any(isinstance(e, dict) and e.get("code") == "zero_delivery"
+                   and e.get("next_step") for e in errs), errs
+        ev = _event_row()
+        assert ev[0] == "failed" and "下一步" in (ev[2] or "")
+        assert not _worker_hooks["advances"]
+        assert not _worker_hooks["notes"]
+
+    def test_worker_a2a_delivered_with_pr_succeeds(self, _vcs, _worker_hooks):
+        _vcs(REPO, prs=[_pr(302, issue=6390)])
+        _complete(skill="coding-cli-1", issue_id=A2A_ISSUE, event_type="a2a_event")
+        assert _task_row()[0] == "completed" and _task_row()[1] == 0
+        assert _worker_hooks["advances"]
+
+    def test_direct_a2a_other_skill_no_pr_is_zero_delivery(self, _vcs, _direct_env):
+        _vcs(REPO, prs=[])
+        _run_direct(skill="coding-cli-1", issue_id=A2A_ISSUE, event_type="a2a_event")
+        tid, status, kw = _direct_env["statuses"][-1]
+        assert status == "failed" and kw.get("exit_code") == 1
+        assert any(e[0] == DTASK and e[1].get("code") == "zero_delivery"
+                   and e[1].get("next_step") for e in _direct_env["errors"])
+        assert "下一步" in (_direct_env["events"][-1]["result"] or "")
+        assert not _direct_env["advances"]
+        assert not _direct_env["idles"]
+
+    def test_direct_a2a_delivered_with_pr_succeeds(self, _vcs, _direct_env):
+        _vcs(REPO, prs=[_pr(303, issue=6390)])
+        _run_direct(skill="coding-cli-1", issue_id=A2A_ISSUE, event_type="a2a_event")
+        assert _direct_env["statuses"][-1][1] == "completed"
+        assert _direct_env["statuses"][-1][2].get("exit_code") == 0
+        assert _direct_env["advances"]

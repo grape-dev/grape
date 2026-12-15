@@ -1,20 +1,3 @@
-"""Issue #5304：coding→QA 自动派发失败时的显式 failed + 重试 + 告警。
-
-背景：coding 完成收尾时若自动推进到 QA 的派发失败（引擎离线/入队失败等），
-旧实现只把 QA 事件标 failed、coding 任务已 completed，需求单静默停在
-``stage=coding / status=processing``（全板 93 条同签名堆积）。
-
-修复（对照 #4440 delivery verify 的失败分支，两条收尾通道共用同一入口）：
-1. 显式落库：在无其它在跑节点时把需求 status 置为 ``failed``（复用 #4238
-   ``mark_issue_failed_if_no_active_nodes``，不新增状态）；
-2. 重试：按 ``GRAPE_QA_DISPATCH_RETRY_ATTEMPTS``（默认 3）与
-   ``GRAPE_QA_DISPATCH_RETRY_DELAY``（默认 60s）退避重派，重派前把 failed
-   恢复为 processing（复用 #4238 ``resume_issue_from_failed``）；
-3. 告警：首次失败与重试耗尽均向关联 Issue 发可见评论，不再静默。
-4. 幂等：进程内按 (repo, issue) 去重，避免重复挂重试链。
-
-失败不得阻断收尾主流程：本模块所有副作用 best-effort，异常只告警。
-"""
 from __future__ import annotations
 
 import os
@@ -61,7 +44,6 @@ def _release(repo_key: str, issue_id: str) -> None:
 
 
 def _notify(repo_key: str, issue_id: str, body: str) -> bool:
-    """向关联 Issue 发可见告警评论（无 token/失败只告警，不影响主流程）。"""
     num = str(issue_id or "").strip().lstrip("#")
     if not num or num == "0" or num.startswith("pr_"):
         return False
@@ -125,8 +107,6 @@ def _is_still_failed(task: dict) -> bool:
     if not repo_key or not issue_id:
         return False
     try:
-        # Issue #3857：issue 归 runtime 域，本模块可能被非 runtime 进程加载，
-        # 必须走 owner 域连接（db_pair("runtime")），不得用进程库。
         from src.kernel.owner_db import db_pair
         db, db_lock = db_pair("runtime")
         from src.kernel.issue_ident import card_ident_number
@@ -196,11 +176,6 @@ def _run_attempt(task: dict, result_text: str, attempt: int, attempts: int,
 
 def handle_qa_dispatch_failure(task: dict, reason: str, next_role: str = "qa",
                                result_text: str = "") -> dict:
-    """QA 派发**首次**失败的统一收口入口（置 failed + 挂重试链 + 告警）。
-
-    重试链内的再次失败由 :func:`_run_attempt` 自行续排/耗尽告警，不再回流本入口
-    ——调用方必须以 ``retry_attempt <= 0`` 守卫，避免重复挂链与重复告警。
-    """
     repo_key = (task or {}).get("repo_key") or ""
     issue_id = (task or {}).get("issue_id") or ""
     out = {"failed": False, "scheduled": False, "alerted": False}

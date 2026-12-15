@@ -20,6 +20,7 @@ from src.domains.mgmt.routes import auth, grape_auth, repos, agents, settings, s
 from src.domains.mgmt.routes import categories as categories_routes
 from src.domains.runtime.routes import events, chat, pipeline, webhook, tasks, runtime, task_logs, issues
 from src.domains.runtime.routes import runs as runs_routes
+from src.domains.runtime.routes import commit_binding as commit_binding_routes
 
 from src.domains.insight.routes import dashboard, search, health, latency, observability
 
@@ -161,6 +162,11 @@ def _startup_security_check():
     missing_redirect = [p for p in list_providers() if not (get_provider(p) or {}).get("redirect_uri")]
     if missing_redirect:
         errors.append(f"生产环境必须配置 redirect_uri，缺少: {', '.join(missing_redirect)}")
+
+    # 7. 默认管理员口令校验（Issue #4224）：生产仍在用 admin123 → 拒绝启动
+    #    （显式设置 GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD=1 可放行；受限 token 仍强制先改密）
+    from src.api.db_setup import append_default_admin_password_error
+    append_default_admin_password_error(errors)
 
     if errors:
         for e in errors:
@@ -789,6 +795,9 @@ app.include_router(categories_routes.router)
 app.include_router(templates.router)
 
 app.include_router(tasks.router)
+
+# Issue #6158：任务提交绑定写入/权威读回（/api/tasks/commit-binding）
+app.include_router(commit_binding_routes.router)
 
 app.include_router(issues.router)
 

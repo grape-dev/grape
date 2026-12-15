@@ -107,17 +107,33 @@ grape a2a handoff --json '{
 
 ```bash
 # ISSUE_ID 优先用已注入环境变量 $GRAPE_ISSUE_ID；未注入才降级用 issues detail 解析
-ISSUE_ID="${GRAPE_ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.id')}"
-# ① 置审核点（review_points=审查结论，references=PR#；changed:true=成功）
-grape issues pending-review --issue_id "$ISSUE_ID" \
-  --json '{"review_points":"PR #'"${PR_NUMBER:-0}"' skill 合规检查全部通过（{总项数}/{总项数}），请确认是否合入","references":"PR #'"${PR_NUMBER:-0}"'"}' --json-out
+# issues detail 返回顶层 issue_id（旧版可能仅 id），故用 .issue_id // .id 双兜底；解析为空 → 不得把空值传给 --issue_id，不得用 ISSUE_NUMBER 编号兜底（issue 编号 ≠ 内部 id）
+ISSUE_ID="${GRAPE_ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.issue_id // .id')}"
+# 载体按 $GRAPE_PR_TICKET_ID 是否存在分派：PR 无关联 Issue → $PR_NUMBER；真实 Issue → $ISSUE_ID（勿回落 PR 号）
+if [ -n "${GRAPE_PR_TICKET_ID:-}" ]; then
+  REVIEW_ISSUE_ID="$PR_NUMBER"
+else
+  REVIEW_ISSUE_ID="$ISSUE_ID"
+fi
+# ① 置审核点（review_points=审查结论，references=PR#；changed:true=成功）；响应返回数字 issue_id 供续接
+PLACED_ISSUE_ID="$(grape issues pending-review --issue_id "$REVIEW_ISSUE_ID" \
+  --json '{"review_points":"PR #'"${PR_NUMBER:-0}"' skill 合规检查全部通过（{总项数}/{总项数}），请确认是否合入","references":"PR #'"${PR_NUMBER:-0}"'"}' --json-out \
+  | jq -r '.issue_id // empty')"
+# 续接 id：同轮直接用 PLACED_ISSUE_ID；下一轮任务不继承它，按载体重新解析
+if [ -n "${PLACED_ISSUE_ID:-}" ]; then
+  CONTINUE_ISSUE_ID="$PLACED_ISSUE_ID"
+elif [ -n "${GRAPE_PR_TICKET_ID:-}" ]; then
+  CONTINUE_ISSUE_ID="$(grape issues status get --issue_id "$GRAPE_PR_TICKET_ID" --json-out | jq -r '.id // empty')"
+else
+  CONTINUE_ISSUE_ID="${ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.issue_id // .id' 2>/dev/null)}"
+fi
 ```
 
 - **用户评论续接**（平台恢复 processing 后，下一轮 qa 事件按用户回复判定）：
   - 用户同意合入/完成 → `review-pass target=done` **并处理 PR 合入 + A2A 通知 sre**（仅最终合入决策；⚠️ **合入成功后必须 A2A 交办 sre，否则 SRE Agent 收不到后续发布/上传任务**）：
     ```bash
     # ① 标记审核通过（仅 pending_review 态有效）
-    grape issues review-pass --issue_id "$ISSUE_ID" --json '{"target":"done","evidence":"用户确认合入（评论 {id}）"}' --json-out
+    grape issues review-pass --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"done","evidence":"用户确认合入（评论 {id}）"}' --json-out
     # ② 显式合入 PR（409 冲突/不可合并 → 评论说明原因，不强行合并）
     grape git-repo pulls merge --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out
     # ③ 合入成功 → A2A 通知 sre agent（payload 同情况 B，否则 SRE 收不到后续任务）
@@ -135,11 +151,11 @@ grape issues pending-review --issue_id "$ISSUE_ID" \
     - 若 `pulls merge` 失败（409/不可合并）→ 评论说明不可合入原因，**不 A2A sre**，不强行合并。
   - 用户同意继续下一环节（非最终合入）→ `review-pass target=processing`：
     ```bash
-    grape issues review-pass --issue_id "$ISSUE_ID" --json '{"target":"processing","evidence":"用户确认（评论 {id}）"}' --json-out
+    grape issues review-pass --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"processing","evidence":"用户确认（评论 {id}）"}' --json-out
     ```
   - 用户要求修改/打回 → `review-reject`（打回重做或转澄清）：
     ```bash
-    grape issues review-reject --issue_id "$ISSUE_ID" --json '{"target":"processing","reason":"用户要求修改：{要点}"}' --json-out
+    grape issues review-reject --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"processing","reason":"用户要求修改：{要点}"}' --json-out
     ```
 - ⚠️ `pending-review` 不终态化——**本轮仍走 Step 6 `tasks complete` 收尾（next_step=reply_comment）**；`review-pass target=done` 才置 completed 并合入 PR + **A2A 通知 sre**（next_step=a2a_sre）。
 - ⚠️ 需用户补充信息（非拍板）→ 用 `awaiting-input`，不混用。

@@ -182,6 +182,7 @@ class RecheckHandler(Handler):
                 from src.api.watchdog_redispatch_guard import (
                     resolve_pipeline_terminal_state, record_redispatch_skip,
                     load_issue_labels, PIPELINE_TERMINAL_REASON,
+                    QA_INFRA_ERROR_RETRY_REASON,
                 )
                 _labels = load_issue_labels(ctx.repo_key, ctx.issue_id or "")
                 _pipeline_term = resolve_pipeline_terminal_state(
@@ -205,6 +206,22 @@ class RecheckHandler(Handler):
                 ctx.action_meta = (f"终检 pipeline 终态命中"
                                    f"（{_pipeline_term.get('reason')}，"
                                    f"来源 {_pipeline_term.get('criteria_source')}）")
+                return False
+            if _pipeline_term.get("qa_infra_error"):
+                # Issue #6133：QA 会话被 infra 中断（SIGHUP/sandbox_evict），
+                # 应重试 QA，不得补派 coding 整改。
+                _detail = (f"target={ctx.target_agent} "
+                           f"criteria={_pipeline_term.get('criteria_source')} "
+                           f"reason=qa_infra_error retry_agent=qa")
+                record_redispatch_skip(ctx.repo_key, ctx.issue_id or "",
+                                       ctx.target_agent or "coding",
+                                       QA_INFRA_ERROR_RETRY_REASON, _detail)
+                _set_finding(ctx.finding_id, "false_positive",
+                             "QA 会话基础设施中断，应重试 QA 而非补派 coding")
+                ctx.verdict = "false_positive"
+                ctx.action_meta = (f"终检 QA infra 中断（来源 "
+                                   f"{_pipeline_term.get('criteria_source')}），"
+                                   f"跳过 coding 重派")
                 return False
         # 终检：任一证据出现 → 误报，放弃补偿
         if _p.l1_event_exists(ctx.repo_key, ctx.issue_id, ctx.completed_at, ctx.target_agent):
