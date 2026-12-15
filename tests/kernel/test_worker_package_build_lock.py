@@ -133,6 +133,20 @@ def test_second_build_reuses_cached_package(monkeypatch, tmp_path):
     assert os.path.getmtime(p2) == mtime1, "缓存命中路径仍重写了安装包（应直接复用）"
 
 
+def test_cache_usable_cheap_rejects_empty_stamp(monkeypatch, tmp_path):
+    """包内 VERSION 戳读不到（空串）不得判定可复用：无法验证代码/依赖指纹。
+
+    提交阶段若把空戳当可用，会丢弃本进程刚构建、自校验一致的包，转而复用缓存目录里
+    一个无法验证的旧包（升级窗口期旧进程产出旧戳包的同一失效面）。
+    """
+    wp = _isolated_wp(monkeypatch, tmp_path)
+    (tmp_path / "grape-worker.tar.gz").write_bytes(b"pkg")
+    (tmp_path / "VERSION").write_text("h-fixed", encoding="utf-8")
+    assert wp._cache_usable_cheap("h-fixed", "h-fixed", "") is False, \
+        "空戳被判为可复用（会换回无法验证的缓存包）"
+    assert wp._cache_usable_cheap("h-fixed", "h-fixed", "h-fixed") is True
+
+
 def test_failed_build_removes_its_tmp(monkeypatch, tmp_path):
     """整包写途中断失败后，本次临时包必须被清理，不在缓存目录留半截文件。"""
     wp = _isolated_wp(monkeypatch, tmp_path)

@@ -103,3 +103,70 @@ def test_snapshot_raises_when_wheels_dir_unreadable(monkeypatch, tmp_path):
         wp._snapshot_wheels(str(wheels))
     assert not [n for n in os.listdir(tmp_path) if ".snap." in n], \
         "快照目录不应在失败后残留"
+
+
+def test_missing_dep_wheels_rejects_cross_version_wheel(tmp_path):
+    """目标 3.12 只剩 cp311 同名 wheel：基名/平台都像覆盖，仍必须报缺失。"""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "pyyaml-6.0.2-cp311-cp311-manylinux2014_x86_64.whl").write_bytes(b"old")
+    (wheels / "pyyaml-6.0.2-cp311-cp311-manylinux2014_aarch64.whl").write_bytes(b"old")
+    assert "pyyaml>=6.0" in wp._missing_dep_wheels(str(wheels), "3.12")
+    (wheels / "pyyaml-6.0.2-cp312-cp312-manylinux2014_x86_64.whl").write_bytes(b"new")
+    assert "pyyaml>=6.0" not in wp._missing_dep_wheels(str(wheels), "3.12")
+
+
+def test_wheel_supports_python_abi3_and_pure(tmp_path):
+    """abi3 稳定 ABI 向后兼容，纯 py3 wheel 全版本可用，cp311-cp311 不适用于 3.12。"""
+    assert wp._wheel_supports_python("pkg-1.0-cp37-abi3-manylinux2014_x86_64.whl", "3.12")
+    assert wp._wheel_supports_python("pkg-1.0-py3-none-any.whl", "3.12")
+    assert not wp._wheel_supports_python(
+        "pkg-1.0-cp311-cp311-manylinux2014_x86_64.whl", "3.12")
+
+
+def test_promote_wheels_drops_cross_version_wheel(tmp_path):
+    """promote 回收目标版本不兼容的旧 wheel，保留兼容 wheel。"""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "old-1.0-cp311-cp311-win_amd64.whl").write_bytes(b"old")
+    (wheels / "keep-1.0-cp312-cp312-win_amd64.whl").write_bytes(b"new")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    wp._promote_wheels(str(stage), str(wheels), "3.12")
+    names = set(os.listdir(wheels))
+    assert "old-1.0-cp311-cp311-win_amd64.whl" not in names, "跨版本旧 wheel 未回收"
+    assert "keep-1.0-cp312-cp312-win_amd64.whl" in names, "兼容 wheel 被误删"
+
+
+def test_cache_hit_redownloads_when_only_cross_version_wheel(monkeypatch, tmp_path):
+    """marker 命中但目标版本只覆盖旧 wheel：不得固化缺口，应重下并回收旧 wheel。"""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / ".req-hash").write_text(wp._wheels_cache_key("3.12"), encoding="utf-8")
+    for dep in wp.WORKER_DEPS:
+        base = wp._dep_base_name(dep)
+        if dep == "pyyaml>=6.0":
+            name = f"{base}-6.0.2-cp311-cp311-win_amd64.whl"
+        else:
+            name = f"{base}-1.0-py3-none-any.whl"
+        (wheels / name).write_bytes(b"old")
+    monkeypatch.setattr(wp, "WHEELS_DIR", str(wheels))
+    calls = []
+
+    def _fake(dest, platform_args, py_version):
+        calls.append(py_version)
+        for dep in wp.WORKER_DEPS:
+            name = f"{wp._dep_base_name(dep)}-1.0-py3-none-any.whl"
+            with open(os.path.join(dest, name), "wb") as f:
+                f.write(b"fresh")
+        return 0
+
+    monkeypatch.setattr(wp, "_pip_download_wheels", _fake)
+    monkeypatch.setattr(wp, "_build_local_wheel_git", lambda dest: True)
+
+    wp._ensure_wheels_impl("3.12")
+
+    assert calls, "跨版本缺口未触发重下（被 marker 命中固化）"
+    names = set(os.listdir(wheels))
+    assert "pyyaml-6.0.2-cp311-cp311-win_amd64.whl" not in names, "旧版本 wheel 未回收"
+    assert "pyyaml-1.0-py3-none-any.whl" in names, "重下的 wheel 未落地"
