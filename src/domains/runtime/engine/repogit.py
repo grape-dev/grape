@@ -3100,6 +3100,12 @@ GIT_FETCH_TIMEOUT_LARGE_REPO = "large_repo"
 GIT_FETCH_TIMEOUT_NETWORK = "network"
 GIT_FETCH_TIMEOUT_UNKNOWN = "unknown"
 
+#: ``ensure_repo_base`` 的「锁外 fetch → 复核 base 仍可用 → 不可用则重走准备」重试上限。
+#: 3 不是配置项：并发清理/重建让锁外 fetch 后的 base 反复不可用时，必须有个封顶点
+#: 落到显式失败，而不是无界 continue 把任务挂死。取值与下方 fetch 重试次数一致，
+#: 让「准备阶段重跑」与「git 自身网络重试」共用同一节奏。
+_BASE_PREPARE_MAX_ATTEMPTS = 3
+
 #: 与看门狗阈值之间保留的安全余量（秒）：前置步骤必须**先于**看门狗超时失败。
 # B2 数值五源（MR !2672 平台复审）：余量 30s 为 policy bound，保证「前置步骤先于
 # 看门狗(默认 600s)失败」的既有不变量（见 1368 行注释）；env 可覆盖以便测量后调参。
@@ -3967,10 +3973,13 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                 _post = repo_base_integrity(repo_key)
                 _base_unstable = (not os.path.isdir(base)
                                   or (_post.get("exists") and not _post.get("healthy")))
-                if _base_unstable and (r is None or r.returncode != 0):
-                    if _attempts >= 3:
+                # R1.2：复核到 base 不稳定就重走准备阶段——**不要求 fetch 同时失败**。
+                # fetch 成功但 base 已被并发清理/重建时，若仍继续建树会在损坏的 base 上
+                # 写凭据/播种/解析基线，把后段失败误记成 GIT_FETCH_NETWORK。
+                if _base_unstable:
+                    if _attempts >= _BASE_PREPARE_MAX_ATTEMPTS:
                         _stderr = (r.stderr if r is not None else "git exec failed") or ""
-                        log.warning(f"repogit fetch failed {repo_key}: base unstable: "
+                        log.warning(f"repogit base unstable after fetch {repo_key}: "
                                     f"{_stderr[:300]}")
                         _fail("fetch", r, _stderr)
                         return None
@@ -4014,6 +4023,13 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                 # `git worktree add` 都必然 `fatal: HEAD not found below refs/heads!`。
                 # 建树前先校验并自愈，避免把 git 侧故障带进归因阶段。
                 # Issue #5056：与 ensure_issue_worktree 共用同一解析入口，双缺失显式失败。
+                # 锁内残留（已知，权衡后保留）：`_resolve_base_branch` 常规走本地
+                # `show-ref`；仅当 mirror 无 `origin/HEAD` 且无注入基线时，
+                # `_default_base_branch` 才会经 `_repo_default_branch_candidates` 访问
+                # VCS 取默认分支（repogit.py `_fetch_remote_default_branch`）。该分支只在
+                # 缺基线的新/异常仓库出现，且每个 base 至多一次；为不破坏「fetch 后同一
+                # 临界区内完成播种/HEAD 自愈」的一致性，此处不拆锁，接受这一次可能的
+                # 慢 VCS 调用。
                 try:
                     _resolved, _req, _reason = _resolve_base_branch(
                         base, token, repo_key, env_work_branch=work_branch,
@@ -4338,8 +4354,17 @@ def _refresh_local_mirror(repo_key: str, token: str = "",
                     f"{(r.stderr if r else 'git exec failed')[:200]}")
         return False
     with _repo_lock(base):
-        _run_git(["-C", base, "remote", "set-head", "origin", "--auto"],
-                 token=token, timeout=60)
+        _sh = _run_git(["-C", base, "remote", "set-head", "origin", "--auto"],
+                       token=token, timeout=60)
+    # R1.2 复核：锁外 fetch 期间 base 可能被并发清理/重建；只有 base 仍存在且
+    # set-head 成功，本地 refs/HEAD 才是本次刷新后的完整状态，才允许标记 fresh。
+    if _sh is None or _sh.returncode != 0:
+        log.warning(f"work_branch: refresh mirror set-head failed repo={repo_key}: "
+                    f"{(_sh.stderr if _sh is not None else 'git exec failed')[:200]}")
+        return False
+    if not os.path.isdir(base):
+        log.warning(f"work_branch: refresh mirror base vanished repo={repo_key}")
+        return False
     _mark_mirror_fresh(repo_key)
     return True
 

@@ -169,6 +169,12 @@ def _find_fn(tree: ast.Module, name: str) -> ast.FunctionDef:
 
 
 def test_repogit_fetch_calls_are_outside_repo_lock():
+    """结构约定守卫（非缺陷判据）：远端 fetch 调用不得落在 `_repo_lock` 语句跨度内。
+
+    这是对源码结构的**约定**检查，不是行为断言——一旦 fetch 被抽成辅助函数或改用
+    try/finally 形态，本断言可能变红而锁外执行的正确性并未改变。行为层面的锁外
+    fetch 由下方 `test_refresh_local_mirror_fetch_runs_outside_lock` 等真实调用覆盖。
+    """
     tree = ast.parse(REPOGIT.read_text(encoding="utf-8"))
 
     for fn_name, callee in (
@@ -184,5 +190,88 @@ def test_repogit_fetch_calls_are_outside_repo_lock():
         for line in lines:
             inside = [f"{a}-{b}" for a, b in spans if a <= line <= b]
             assert not inside, (
-                f"{fn_name} 第 {line} 行的 {callee} 仍在 _repo_lock({inside}) 内："
-                "远端 fetch 必须移到锁外（锁内 fetch 会把同 base 的建树/清理全部串行化）")
+                f"{fn_name} 第 {line} 行的 {callee} 仍在 _repo_lock({inside}) 内"
+                "（结构约定：远端 fetch 应在锁外）")
+
+
+def _fake_git_ok():
+    import subprocess
+    return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+
+def _fake_git_fail():
+    import subprocess
+    return subprocess.CompletedProcess([], 1, stdout="", stderr="boom")
+
+
+def test_refresh_local_mirror_fetch_runs_outside_lock(monkeypatch, tmp_path):
+    """行为断言：fetch 在锁外执行，set-head 在锁内执行，成功后标记 fresh。"""
+    import src.domains.runtime.engine.repogit as rg
+
+    base = tmp_path / "base.git"
+    base.mkdir()
+    probe = _ProbeLock()
+    monkeypatch.setattr(rg, "_repo_lock", lambda _b: probe)
+    monkeypatch.setattr(rg, "repo_base_dir", lambda _k: str(base))
+
+    seen = {}
+
+    def _fetch(cmd, **k):
+        seen["fetch_held"] = probe.held
+        return _fake_git_ok()
+
+    def _set_head(cmd, **k):
+        seen["sethead_held"] = probe.held
+        return _fake_git_ok()
+
+    monkeypatch.setattr(rg, "_run_git_retry", _fetch)
+    monkeypatch.setattr(rg, "_run_git", _set_head)
+    monkeypatch.setattr(rg, "_mark_mirror_fresh", lambda _k: seen.__setitem__("marked", True))
+
+    assert rg._refresh_local_mirror("gitcode:o/r") is True
+    assert seen.get("fetch_held") is False, "fetch 仍在 _repo_lock 内（锁内网络重活）"
+    assert seen.get("sethead_held") is True, "set-head 本地写未在 _repo_lock 内"
+    assert seen.get("marked") is True
+
+
+def test_refresh_local_mirror_not_fresh_when_sethead_fails(monkeypatch, tmp_path):
+    """R1.2 复核：set-head 失败不得标记 mirror 为 fresh。"""
+    import src.domains.runtime.engine.repogit as rg
+
+    base = tmp_path / "base.git"
+    base.mkdir()
+    probe = _ProbeLock()
+    monkeypatch.setattr(rg, "_repo_lock", lambda _b: probe)
+    monkeypatch.setattr(rg, "repo_base_dir", lambda _k: str(base))
+    monkeypatch.setattr(rg, "_run_git_retry", lambda cmd, **k: _fake_git_ok())
+    monkeypatch.setattr(rg, "_run_git", lambda cmd, **k: _fake_git_fail())
+    marked = []
+    monkeypatch.setattr(rg, "_mark_mirror_fresh", lambda _k: marked.append(_k))
+
+    assert rg._refresh_local_mirror("gitcode:o/r") is False
+    assert marked == [], "set-head 失败仍标记了 mirror fresh"
+
+
+def test_refresh_local_mirror_not_fresh_when_base_vanishes(monkeypatch, tmp_path):
+    """R1.2 复核：锁外 fetch 后 base 被清理（目录消失）不得标记 fresh。"""
+    import src.domains.runtime.engine.repogit as rg
+
+    base = tmp_path / "base.git"
+    base.mkdir()
+    probe = _ProbeLock()
+    monkeypatch.setattr(rg, "_repo_lock", lambda _b: probe)
+    monkeypatch.setattr(rg, "repo_base_dir", lambda _k: str(base))
+    monkeypatch.setattr(rg, "_run_git_retry", lambda cmd, **k: _fake_git_ok())
+
+    def _set_head(cmd, **k):
+        # 模拟并发清理：set-head 时目录仍在，结束后 base 已消失
+        import shutil
+        shutil.rmtree(base, ignore_errors=True)
+        return _fake_git_ok()
+
+    monkeypatch.setattr(rg, "_run_git", _set_head)
+    marked = []
+    monkeypatch.setattr(rg, "_mark_mirror_fresh", lambda _k: marked.append(_k))
+
+    assert rg._refresh_local_mirror("gitcode:o/r") is False
+    assert marked == [], "base 消失后仍标记了 mirror fresh"
