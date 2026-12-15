@@ -3045,14 +3045,33 @@ _LEGACY_BOT_COLUMNS = ("bot_gitcode_token", "bot_github_token",
                        "bot_gitee_token", "bot_gitlab_token")
 
 
+# 历史必有列（gitcode/github 为存量主平台，DDL 基线里一定有）；探测失败时只回落这两列，
+# 宁可少算 gitee/gitlab 的存量，也不拼出 1054 让整批「完整性判定」失效（#6876 复审 1）。
+_LEGACY_BOT_BASELINE = ("bot_gitcode_token", "bot_github_token")
+
+
 def _legacy_cred_columns(cursor) -> "list[str]":
-    """取当前库里实际存在的历史 bot 列（老部署/终态平台可能无列）。"""
+    """取当前库里实际存在的历史 bot 列（老部署/终态平台可能无列）。
+
+    双后端：MySQL 走 information_schema（生产后端），SQLite 走 PRAGMA；
+    两者都不可用（权限/异种后端）时只回落基线两列，绝不假设全量列存在。
+    """
     have = set()
     try:
-        have = {r[1] for r in (cursor.execute(
-            "PRAGMA table_info(managed_repos)").fetchall() or [])}
-    except Exception:  # noqa: BLE001 - PRAGMA 不可用时按全量列尝试
-        return list(_LEGACY_BOT_COLUMNS)
+        have = {r[0] for r in (cursor.execute(
+            "SELECT COLUMN_NAME FROM information_schema.columns "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='managed_repos'"
+        ).fetchall() or [])}
+    except Exception:  # noqa: BLE001 - 非 MySQL 后端
+        have = set()
+    if not have:
+        try:
+            have = {r[1] for r in (cursor.execute(
+                "PRAGMA table_info(managed_repos)").fetchall() or [])}
+        except Exception:  # noqa: BLE001 - 探测不可用
+            have = set()
+    if not have:
+        return list(_LEGACY_BOT_BASELINE)
     return [c for c in _LEGACY_BOT_COLUMNS if c in have]
 
 
@@ -3137,18 +3156,29 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
             # Issue #6876：历史 bot 列（按平台）与 rc ``bot`` 行同权（11 月前托管的
             # 存量凭据只落在这些列，运行侧 repo_bot 策略按平台读同一列）。
             _cols = _legacy_cred_columns(c)
-            _parts = ["repo_key", "webhook_id", "host_user_id",
-                      "CASE WHEN COALESCE(webhook_secret, '') <> '' THEN 1 ELSE 0 END",
-                      "CASE WHEN COALESCE(bot_token_status, '') IN "
-                      "('expired','invalid') THEN 1 ELSE 0 END"]
-            _parts += [f"CASE WHEN COALESCE({_c}, '') <> '' THEN 1 ELSE 0 END"
-                       for _c in _cols]
-            _sql = "SELECT " + ", ".join(_parts) + " FROM managed_repos"
+
+            def _stmt(cols) -> str:
+                _parts = ["repo_key", "webhook_id", "host_user_id",
+                          "CASE WHEN COALESCE(webhook_secret, '') <> '' THEN 1 ELSE 0 END",
+                          "CASE WHEN COALESCE(bot_token_status, '') IN "
+                          "('expired','invalid') THEN 1 ELSE 0 END"]
+                _parts += [f"CASE WHEN COALESCE({_c}, '') <> '' THEN 1 ELSE 0 END"
+                           for _c in cols]
+                return "SELECT " + ", ".join(_parts) + " FROM managed_repos"
+
+            _where, _args = "", ()
             if _keys:
-                _ph = ",".join("?" * len(_keys))
-                c.execute(_sql + f" WHERE repo_key IN ({_ph})", tuple(_keys))
-            else:
-                c.execute(_sql)
+                _where = f" WHERE repo_key IN ({','.join('?' * len(_keys))})"
+                _args = tuple(_keys)
+            try:
+                c.execute(_stmt(_cols) + _where, _args)
+            except Exception as _qe:  # noqa: BLE001 - 探测失准（缺列/异种后端）→ 基线列重试
+                # 绝不让「列探测失准」升级成「整批判定不可用」：判定不可用时上层会
+                # 按不可知处理，可能整批显示未托管（#6876 复审 1）。
+                log.warning(f"managed_repo_credential_states: column probe mismatch "
+                            f"({_qe}); retry with baseline columns")
+                _cols = list(_LEGACY_BOT_BASELINE)
+                c.execute(_stmt(_cols) + _where, _args)
             rows = c.fetchall() or []
     except Exception as e:
         log.warning(f"managed_repo_credential_states: query managed_repos failed: {e}")

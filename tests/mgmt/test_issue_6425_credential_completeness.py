@@ -26,7 +26,9 @@ RK_LEGACY = "gitcode:c6425/legacybot"
 RK_GH = "github:c6876/legacygh"
 RK_GH_EXPIRED = "github:c6876/expiredgh"
 RK_GH_RC = "github:c6876/rcbot"
-_KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH, RK_LEGACY, RK_GH, RK_GH_EXPIRED, RK_GH_RC)
+RK_GH_CROSS = "github:c6876/crosscol"
+_KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH, RK_LEGACY, RK_GH, RK_GH_EXPIRED,
+         RK_GH_RC, RK_GH_CROSS)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -118,16 +120,30 @@ class TestCredentialState:
         assert "push_credential" in st["missing"]
 
     def test_legacy_bot_column_is_provider_scoped(self):
-        """Issue #6876：历史列按平台取——github 存量仓不能因「只投影 gitcode 列」漏判。"""
+        """Issue #6876：历史列按平台取——github 存量仓不能因「只投影 gitcode 列」漏判。
+
+        两列同时写值：github 仓只认 ``bot_github_token``，本仓应为 complete；
+        若实现按错列取值（或「任一列非空即算」），下面的跨列反例会把差异暴露出来。
+        """
         from src.domains.mgmt.user.db import managed_repo_credential_state
-        _insert(RK_GH, webhook_id=456, bot_github_token="ghp_" + "x" * 36)
+        _insert(RK_GH, webhook_id=456,
+                bot_gitcode_token="3Bk_" + "z" * 20,
+                bot_github_token="ghp_" + "x" * 36)
         st = managed_repo_credential_state(RK_GH)
         assert st["has_webhook"] is True
         assert st["has_secret"] is True
         assert st["has_push"] is True
         assert st["complete"] is True, st
-        # 反向：同名的 gitcode 列有值但平台是 github → 不算本平台凭据
-        assert "push_credential" not in st["missing"]
+        assert st["missing"] == []
+
+    def test_other_platform_column_does_not_count(self):
+        """跨列反例：github 仓只有 gitcode 历史列有值 → 不算 github 的凭据。"""
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_CROSS, webhook_id=456, bot_gitcode_token="3Bk_" + "z" * 20)
+        st = managed_repo_credential_state(RK_GH_CROSS)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
 
     def test_legacy_bot_expired_status_is_not_trusted(self):
         """结构完整 ≠ 凭据可用：bot_token_status 失效时历史列不计入。"""
