@@ -2935,7 +2935,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "inflight_task_count_any",
            "runtime_heartbeat_alive_any",
            "cancel_issue_core", "cancel_task", "cancel_direct_task", "run_pipeline",
-           "run_git", "clone_auth_scheme_for", "storage_save_bytes", "storage_delete_object"]
+           "run_git", "clone_auth_scheme_for", "storage_save_bytes", "storage_delete_object","local_engine_recognition_disabled", "readonly_sandbox_audit_events", "readonly_external_api_audit_events", "AuditQueryError",]
 
 
 # ---------- N13：跨域写补偿应用端点（幂等分发） ----------
@@ -8367,7 +8367,6 @@ def autopilot_skill_candidates(user_id: str, repo_key: str, q: str = "",
         "(scope='official' AND (agent_type='' OR agent_type IS NULL OR agent_type='auto')) OR "
         "(scope='user' AND owner_id=? AND (agent_type='' OR agent_type IS NULL OR agent_type='auto'))"
         ")",
-           'local_engine_recognition_disabled',
     ]
     params: list = [_rk, _uid]
     _q = (q or "").strip()
