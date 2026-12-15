@@ -206,6 +206,16 @@
                   >
                   <!-- card-actions:start -->
                   <div class="project-card-actions">
+                    <!-- Issue #6825：已托管但推送凭据失效/被拒 → 卡片保留补绑入口。
+                         半截托管行（is_hosted=false）不挂本按钮：主按钮「加入并托管」
+                         复用已有 webhook 继续托管，同一张卡不出现两个修复动作。 -->
+                    <button
+                      v-if="needsCredentialBind(r)"
+                      class="project-card-btn project-card-btn-warn"
+                      @click.stop="openBindModal(r)"
+                    >
+                      {{ t('repos.card.bind_credential') }}
+                    </button>
                     <!-- Issue #4241：webhook 地址漂移 → 一键修复托管（回写实际注册地址后自愈） -->
                     <button
                       v-if="r.is_hosted && r.webhook_state === 'stale'"
@@ -490,7 +500,7 @@
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
-import { PUSH_HEALTH } from '../lib/credential-health.js'
+import { BROKEN_PUSH_HEALTH, PUSH_HEALTH } from '../lib/credential-health.js'
 import { consumeReposBind } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
 
@@ -1084,20 +1094,32 @@ function hostAndSelect(r, event) {
 // （webhook_state_for_row 生成，纯本地比对）。注意与 host_status 的 'webhook_stale'
 // 区分：本字段不含 webhook_ 前缀，stale = 实际注册地址与当前权威 webhook_url 不一致
 // → 显示「需修复托管」。
-// 卡片状态 = is_hosted + webhook_state 漂移；缺推送凭据的修复入口在详情横幅与项目设置，
-// 卡片只回答「托管了没有 / 托管是否漂移」（#6825）。
+// Issue #6825：卡片分两类口径，互不混淆——
+//   未托管（is_hosted=false）：徽标只报「未托管」，主按钮「加入并托管」；webhook 已建但
+//     凭据缺失的半截托管点下去是复用已有 webhook 继续托管（按钮 title 说明流程未完成），
+//     卡片不再叠「缺推送凭据」徽标 + 「补绑凭据」按钮（两者同时出现即原缺陷）。
+//   已托管（is_hosted=true）：徽标按凭据健康（失效/被拒/临期）与 webhook 漂移分流；
+//     凭据失效/被拒时保留「补绑凭据」按钮，结论与修复入口都在卡片上可见，不只藏进 title。
+function needsCredentialBind(r) {
+  if (!r || !r.is_hosted) return false
+  return BROKEN_PUSH_HEALTH.includes(r.push_credential_health)
+}
 function repoStatusClass(r) {
   if (!r || !r.is_hosted) return 'project-card-status-none'
+  if (BROKEN_PUSH_HEALTH.includes(r.push_credential_health)) return 'project-card-status-stale'
+  if (r.push_credential_health === PUSH_HEALTH.EXPIRING_SOON) return 'project-card-status-stale'
   if (r.webhook_state === 'stale') return 'project-card-status-stale'
   return 'project-card-status-hosted'
 }
 function repoStatusText(r) {
   if (!r || !r.is_hosted) return t('repos.card.status_not_joined')
+  if (r.push_credential_health === PUSH_HEALTH.EXPIRED) return t('repos.card.status_credential_expired')
+  if (r.push_credential_health === PUSH_HEALTH.DENIED) return t('repos.card.status_credential_denied')
+  if (r.push_credential_health === PUSH_HEALTH.EXPIRING_SOON) return t('repos.card.status_credential_expiring')
   if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')
   return t('repos.card.status_hosted')
 }
-// 凭据失效/临期不再升级成卡片状态（#6825），但结论不能只藏进详情页：
-// 已托管行的徽标用 title 承载同一结论，词条复用补绑弹窗的那批（不再新增状态词条）。
+// 徽标已直说凭据结论；title 只补「为什么/怎么修」，词条复用补绑弹窗那批（不新增状态词条）。
 function repoStatusTitle(r) {
   if (!r || !r.is_hosted) return ''
   const h = r.push_credential_health || ''
