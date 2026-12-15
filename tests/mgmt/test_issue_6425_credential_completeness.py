@@ -29,8 +29,12 @@ RK_GH_RC = "github:c6876/rcbot"
 RK_GH_CROSS = "github:c6876/crosscol"
 RK_GH_DENIED = "github:c6876/deniedgh"
 RK_GITEE = "gitee:c6876/legacygitee"
+RK_GLCE = "gitlab_ce:c6876/legacyglce"
+RK_GLCE_CROSS = "gitlab_ce:c6876/crossgl"
+RK_GH_RC_DEAD = "github:c6876/rcexpired"
 _KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH, RK_LEGACY, RK_GH, RK_GH_EXPIRED,
-         RK_GH_RC, RK_GH_CROSS, RK_GH_DENIED, RK_GITEE)
+         RK_GH_RC, RK_GH_CROSS, RK_GH_DENIED, RK_GITEE, RK_GLCE, RK_GLCE_CROSS,
+         RK_GH_RC_DEAD)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -42,11 +46,12 @@ def _ensure_tables():
     with db_lock:
         c = db.cursor()
         for _col in ("bot_github_token", "bot_gitee_token", "bot_gitlab_token",
-                     "bot_token_status"):
+                     "bot_gitlab_ce_token", "bot_token_status"):
             try:
                 c.execute(f"ALTER TABLE managed_repos ADD COLUMN {_col} TEXT DEFAULT ''")
-            except Exception:
-                pass
+            except Exception as _e:  # noqa: BLE001 - 只吞「列已存在」，其它让夹具直接失败
+                if "duplicate column" not in str(_e).lower():
+                    raise
         db.commit()
 
 
@@ -73,18 +78,19 @@ def _clean():
 
 def _insert(repo_key, webhook_id=0, host_user_id="", webhook_secret="",
             bot_gitcode_token="", bot_github_token="", bot_gitee_token="",
-            bot_token_status=""):
+            bot_gitlab_token="", bot_gitlab_ce_token="", bot_token_status=""):
     owner, name = repo_key.split(":", 1)[1].split("/", 1)
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
             "webhook_id, host_user_id, webhook_secret, bot_gitcode_token, "
-            "bot_github_token, bot_token_status, bot_gitee_token) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "bot_github_token, bot_token_status, bot_gitee_token, bot_gitlab_token, "
+            "bot_gitlab_ce_token) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (repo_key, owner, name, f"{owner}/{name}", webhook_id, host_user_id,
              webhook_secret, bot_gitcode_token, bot_github_token, bot_token_status,
-             bot_gitee_token))
+             bot_gitee_token, bot_gitlab_token, bot_gitlab_ce_token))
         db.commit()
 
 
@@ -192,6 +198,64 @@ class TestCredentialState:
         st = managed_repo_credential_state(RK_GITEE)
         assert st["has_push"] is False, st
         assert st["complete"] is False
+
+    def test_legacy_bot_column_for_underscored_provider(self, monkeypatch):
+        """卡名含下划线（自建实例 gitlab_ce）时历史列同样采信。
+
+        列选取用正则完整捕获平台名（gitlab_ce），行取值若再从列名按下划线切段
+        反推（得到 gitlab）就会取不到位置、legacy_bot 恒 False —— 本用例锁这条。
+        测试环境没有 gitlab_ce 卡，用平台卡口径的桩模拟「卡存在且声明该列」。
+        """
+        from src.domains.mgmt.user import db as _db
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        monkeypatch.setattr(_db, "_platform_token_field",
+                            lambda p: "bot_gitlab_ce_token" if p == "gitlab_ce" else "")
+        _insert(RK_GLCE, webhook_id=321, bot_gitlab_ce_token="glce-legacy-token")
+        st = managed_repo_credential_state(RK_GLCE)
+        assert st["has_webhook"] is True
+        assert st["has_push"] is True, st
+        assert st["complete"] is True, st
+
+    def test_underscored_provider_cross_column_does_not_count(self, monkeypatch):
+        """反例：gitlab_ce 仓只有 bot_gitlab_token 有值 → 不是本平台凭据。"""
+        from src.domains.mgmt.user import db as _db
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        monkeypatch.setattr(_db, "_platform_token_field",
+                            lambda p: "bot_gitlab_ce_token" if p == "gitlab_ce" else "")
+        _insert(RK_GLCE_CROSS, webhook_id=321, bot_gitlab_token="gl-legacy-token")
+        st = managed_repo_credential_state(RK_GLCE_CROSS)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_dead_status_gates_rc_bot_row_too(self):
+        """失效语义对两类来源同一口径：rc ``bot`` 行被 bot_token_status 判死时不计入。
+
+        运行侧会跳过 expired 令牌；判定侧若只看「rc 行存在」，同一仓会显示
+        「已托管且凭据完整」，实际推送必失败。
+        """
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_RC_DEAD, webhook_id=456, bot_token_status="expired")
+        _seed_rc(RK_GH_RC_DEAD, ("bot", "enc-gh-bot-expired"))
+        st = managed_repo_credential_state(RK_GH_RC_DEAD)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_dead_status_matching_is_normalized(self):
+        """存量值形态不规整（' Expired '）同样判死：与运行侧 strip().lower() 同口径。"""
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_RC_DEAD, webhook_id=456, bot_github_token="ghp_" + "n" * 36,
+                bot_token_status="  Expired ")
+        st = managed_repo_credential_state(RK_GH_RC_DEAD)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+
+    def test_terminal_platform_legacy_column_not_read_by_token_lookup(self):
+        """同一事实源：终态平台的历史列判定不采信，取值读序也不回落（与运行侧一致）。"""
+        from src.domains.mgmt.user.db import _repo_bot_token_value
+        _insert(RK_GITEE, webhook_id=789, bot_gitee_token="gitee-legacy-token")
+        assert _repo_bot_token_value(RK_GITEE) == ""
 
     def test_rc_bot_row_wins_without_legacy_column(self):
         """rc 为权威源：github 仓无历史列、但 rc 有 bot 行 → 完整（历史列回落不削弱 rc）。"""
