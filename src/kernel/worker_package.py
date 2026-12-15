@@ -203,13 +203,14 @@ def _snapshot_wheels(whl_dir: str, py_version: str = "") -> tuple[str, list[str]
     只换目录项、不动旧 inode），tar 只读快照。
 
     准备阶段是**非破坏性原子写入**（staging 目录 → 逐文件 ``os.replace``；只回收同
-    标签组内被更高版本取代的旧 wheel），故无需与准备互斥：快照任一时刻看到的都是
-    完整文件，不会因并发准备丢失 grape-cli 或依赖 wheel。硬链接跨盘失败时退化为复制。
+    标签组内被更高版本取代的旧 wheel），故无需与准备互斥：快照任一时刻看到的文件
+    都完整。但并发回收会让本次列到的旧目录项在 link 前 ENOENT——此时把同组当前最高
+    版本补链进快照（``_snapshot_superseding_wheel``），依赖 wheel 与 grape-cli 一律
+    如此；补不到才记缺失。硬链接跨盘失败时退化为复制。
 
     ``py_version`` 非空时，列到却在 link/copy 前消失、且本构建目标版本用不上的
-    wheel（``py_version`` 不兼容），或已被同标签更高版本取代（``_wheel_superseded``），
-    视为并发回收的旧 wheel，跳过不计缺失；本构建需要却消失的 wheel 仍记缺失并
-    fail-closed。
+    wheel（``py_version`` 不兼容）视为并发回收，跳过不计缺失；目标版本需要却消失
+    且无法补链替代版本的 wheel 仍记缺失并 fail-closed。
     """
     snap = f"{whl_dir}.snap.{os.getpid()}.{threading.get_ident()}"
     os.makedirs(snap, exist_ok=True)
@@ -238,11 +239,15 @@ def _snapshot_wheels(whl_dir: str, py_version: str = "") -> tuple[str, list[str]
             # 目录项在 listdir 后被并发 promote 回收（ENOENT）：跨版本旧 wheel 或已
             # 被同标签更高版本取代，属预期回收，跳过；否则是本构建目标版本需要的真
             # 缺口，记为缺失并 fail-closed。
-            if (link_err.errno == errno.ENOENT
-                    and copy_err.errno == errno.ENOENT
-                    and (not _wheel_supports_python(f, py_version)
-                         or _wheel_superseded(whl_dir, f))):
-                continue
+            if link_err.errno == errno.ENOENT and copy_err.errno == errno.ENOENT:
+                if not _wheel_supports_python(f, py_version):
+                    continue
+                # 已被同标签更高版本取代：把当前最高版本补链进快照，而不是跳过。
+                # 跳过后快照没有该 wheel，而完备性只按「目录里已无同名文件」判不缺失，
+                # 缺依赖或 grape-cli 的包仍会原子替换进缓存。
+                if (_wheel_superseded(whl_dir, f)
+                        and _snapshot_superseding_wheel(whl_dir, snap, f)):
+                    continue
             missing.append(f)
     if missing:
         log.warning(
@@ -282,12 +287,56 @@ def _wheel_superseded(whl_dir: str, whl_name: str) -> bool:
     return False
 
 
+def _snapshot_superseding_wheel(whl_dir: str, snap_dir: str, whl_name: str,
+                                attempts: int = 3) -> bool:
+    """把同标签组当前最高版本的 wheel 补链进快照，替代被并发回收的 ``whl_name``。
+
+    并发 promote 先 ``os.replace`` 新版本再删旧版本，故旧目录项 ENOENT 时同组更高
+    版本已在目录里；补链它，快照才保留一个本可用的 wheel（依赖或 grape-cli）。重列
+    目录可吸收「补链目标又被更新版本取代」的二次窗口，次数封顶避免活锁。返回是否
+    补链成功；找不到同组 wheel 或写不进快照时返回 False，交由调用方记缺失。
+    """
+    key = _wheel_tag_key(whl_name)
+    if key is None:
+        return False
+    for _ in range(attempts):
+        try:
+            names = [f for f in os.listdir(whl_dir)
+                     if f.endswith(".whl") and _wheel_tag_key(f) == key]
+        except OSError:
+            return False
+        if not names:
+            return False
+        name = whl_name
+        ver = _wheel_version(whl_name)
+        for other in names:
+            over = _wheel_version(other)
+            if over is not None and (ver is None or over > ver):
+                name, ver = other, over
+        dst = os.path.join(snap_dir, name)
+        if os.path.exists(dst):
+            return True
+        src = os.path.join(whl_dir, name)
+        try:
+            os.link(src, dst)
+            return True
+        except OSError:
+            pass
+        try:
+            shutil.copy2(src, dst)
+            return True
+        except OSError:
+            continue
+    return False
+
+
 def _recycle_superseded_wheels(dest_dir: str) -> None:
     """回收同一 ``(dist, py, abi, 平台)`` 组内被更高版本取代的旧 wheel。
 
     同组只保留最高版本（同版本不同 build tag 的并存）：依赖每升级一次不再永久多留
     一份同名旧版本（×平台），包体积只增不减的问题由此收敛。只删严格低版本的目录项，
-    并发构建的快照已用硬链接固定 inode 不受影响。
+    并发构建的快照已用硬链接固定 inode 不受影响；快照若在 link 前看到被回收的旧目录
+    项，会补链同组当前最高版本（``_snapshot_superseding_wheel``）。
 
     不同 Python/ABI/平台标签属不同组，永不互相删除：另一目标版本的构建可能正在用
     它们（跨版本并发窗口）。目标版本的完备性由 ``_missing_dep_wheels`` 按版本/标签
@@ -466,7 +515,8 @@ def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
     - 否则懒拉 grape-cli 源码（浅克隆到 CACHE_DIR），`pip wheel` 产出到本次调用
       私有的 staging 目录，再逐文件 ``os.replace`` 到 wheels/。**不删除**其它构建
       正在读/快照的旧 grape wheel：同名覆盖即可自愈（#896 的同名陈旧 wheel 被新
-      内容替换；不重删避免并发构建的快照在两步之间丢失 grape-cli wheel）；
+      内容替换；旧版本由 ``_recycle_superseded_wheels`` 同标签回收，快照侧对回收
+      后的 ENOENT 补链同组当前最高版本，不会丢 grape-cli wheel）；
     - 失败仅告警：安装侧回退在线（现状兜底，不影响包构建）。
     """
     marker = os.path.join(whl_dir, ".grape-cli-built")
@@ -1584,9 +1634,9 @@ def build_package(*, validate_manifest: bool = True) -> str:
             py_ver = ".".join(str(x) for x in max(_vers))
     whl_dir = _ensure_wheels(py_ver)
     _ensure_grape_cli_wheel(whl_dir)  # grape-cli 轮子随包（离线安装，issue-45）
-    # 构建端读 wheels 用私有快照：准备阶段是非破坏性原子写入（staging → os.replace，
-    # 不删共享目录已有 .whl），快照硬链接固定此刻完整文件的 inode，tar 只读快照，
-    # 并发准备不会让快照/包缺 grape-cli 或依赖 wheel。
+    # 构建端读 wheels 用私有快照：准备阶段 staging → os.replace 原子写入，仅同标签回收
+    # 被更高版本取代的旧 wheel。快照硬链接固定完整文件 inode；并发回收使旧目录项 ENOENT
+    # 时补链同组最高版本，故快照/包不会缺 grape-cli 或依赖 wheel。
     whl_snap, _whl_missing = _snapshot_wheels(whl_dir, py_ver)
     # 快照完备性第二判据：_whl_missing 只统计 link/copy 失败，缓存本身缺依赖（或并发
     # promote 删掉本目标的兼容 wheel）时为空，仅按它会静默打包缺依赖的包（C-2）。

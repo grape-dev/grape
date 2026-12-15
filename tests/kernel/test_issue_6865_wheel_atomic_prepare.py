@@ -244,3 +244,91 @@ def test_cache_hit_redownloads_when_only_cross_version_wheel(monkeypatch, tmp_pa
     assert "pyyaml-6.0.2-py3-none-any.whl" in names, "重下的 wheel 未落地"
     assert "pyyaml-6.0.2-cp311-cp311-win_amd64.whl" in names, \
         "跨 Python 版本旧 wheel 被删除（并发构建会丢 wheel）"
+
+
+def _raise_enoent(monkeypatch):
+    monkeypatch.setattr(
+        wp.shutil, "copy2",
+        lambda s, d: (_ for _ in ()).throw(OSError(errno.ENOENT, "reclaimed")))
+
+
+def test_snapshot_backfills_grape_cli_reclaimed_by_concurrent_promote(monkeypatch, tmp_path):
+    """列到后旧 grape-cli 被同标签更高版本取代：快照必须补链新版本，不计缺失。
+
+    缺 grape-cli wheel 的快照会被当作完整包写进缓存，离线端 ``pip --no-index``
+    才暴露；``_missing_dep_wheels`` 不覆盖 grape-cli，只有补链才能闭合该窗口（F1）。
+    """
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    old = "grape_cli-0.3.3-py3-none-any.whl"
+    new = "grape_cli-0.3.4-py3-none-any.whl"
+    (wheels / old).write_bytes(b"old")
+    real_link = os.link
+
+    def _gone(src, dst):
+        if os.path.basename(src) == old:
+            (wheels / new).write_bytes(b"new")  # 并发 promote 先落新版本再删旧版本
+            raise OSError(errno.ENOENT, "reclaimed")
+        return real_link(src, dst)
+
+    monkeypatch.setattr(wp.os, "link", _gone)
+    _raise_enoent(monkeypatch)
+    snap, missing = wp._snapshot_wheels(str(wheels), "")
+    try:
+        assert missing == [], f"grape-cli 旧版本被回收却未补链，计入缺失: {missing}"
+        assert os.path.isfile(os.path.join(snap, new)), \
+            "快照未补链替代的 grape-cli wheel（包会缺 CLI）"
+    finally:
+        import shutil
+        shutil.rmtree(snap, ignore_errors=True)
+
+
+def test_snapshot_backfills_dependency_reclaimed_by_concurrent_promote(monkeypatch, tmp_path):
+    """依赖 wheel 被同标签更高版本取代：同样补链新版本，避免静默缺依赖。"""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    old = "pyyaml-5.4.1-cp312-cp312-win_amd64.whl"
+    new = "pyyaml-6.0.2-cp312-cp312-win_amd64.whl"
+    (wheels / old).write_bytes(b"old")
+    real_link = os.link
+
+    def _gone(src, dst):
+        if os.path.basename(src) == old:
+            (wheels / new).write_bytes(b"new")
+            raise OSError(errno.ENOENT, "reclaimed")
+        return real_link(src, dst)
+
+    monkeypatch.setattr(wp.os, "link", _gone)
+    _raise_enoent(monkeypatch)
+    snap, missing = wp._snapshot_wheels(str(wheels), "3.12")
+    try:
+        assert missing == [], f"依赖旧版本被回收却未补链，计入缺失: {missing}"
+        assert os.path.isfile(os.path.join(snap, new)), \
+            "快照未补链替代的依赖 wheel（包会缺依赖）"
+    finally:
+        import shutil
+        shutil.rmtree(snap, ignore_errors=True)
+
+
+def test_snapshot_fails_closed_when_reclaimed_wheel_has_no_replacement(monkeypatch, tmp_path):
+    """被回收的 wheel 找不到同组替代版本：记缺失并 fail-closed（grape-cli 也照此）。"""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    name = "grape_cli-0.3.3-py3-none-any.whl"
+    (wheels / name).write_bytes(b"old")
+
+    def _gone(src, dst):
+        if os.path.basename(src) == name:
+            os.remove(src)
+            raise OSError(errno.ENOENT, "reclaimed")
+        raise OSError(errno.ENOENT, "reclaimed")
+
+    monkeypatch.setattr(wp.os, "link", _gone)
+    _raise_enoent(monkeypatch)
+    snap, missing = wp._snapshot_wheels(str(wheels), "")
+    try:
+        assert missing == [name], \
+            "被回收且无替代版本的 wheel 未记缺失（缺 CLI 的包会静默入缓存）"
+    finally:
+        import shutil
+        shutil.rmtree(snap, ignore_errors=True)
