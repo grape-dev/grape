@@ -978,34 +978,26 @@ def _probe_stale_repos(user_id):
             return None  # 该平台无可用凭据，跳过检查（不误判/不误删）
         try:
             with _platform_api_get(provider, token, _platform_api_root(provider, owner, repo_name)) as resp:
-                pass  # 200 = 仓库存在
+                pass  # 200 = 仓库可达
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                # 复核必须沿用刚刚探测的地址（解析后的 slug），不能再取展示名。
-                return ("deleted", repo_key, owner, repo_name)
+                # 404 = 不可判定：仓库已删除与凭据看不见同一响应。只留痕、保留托管行；
+                # 删除的唯一入口是 owner/管理员显式解除托管或上游 repo-deleted 事件。
+                log.warning(f"probe: {repo_key} unreachable (404, unverifiable) — "
+                            f"keep managed row, owner action required")
         except Exception:
             pass  # 超时/网络抖动，不判定
         return None
 
-    check_items = list(all_repos)
-    stale_keys = []
-    existing_repos = []  # 仓库存在（200）的，需要进一步查 webhook
-
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-        futures = [executor.submit(_check_exists, item) for item in check_items]
+        futures = [executor.submit(_check_exists, item) for item in all_repos]
         for f in concurrent.futures.as_completed(futures, timeout=15):
             try:
-                result = f.result(timeout=5)
-                if result and result[0] == "deleted":
-                    stale_keys.append((result[1], result[2], result[3]))
+                f.result(timeout=5)  # 结论已在 _check_exists 内落日志，这里只等完成
             except Exception:
                 pass
 
-    # 收集仓库存在（200）的记录，用于串行查 webhook
-    deleted_keys = {sk[0] for sk in stale_keys}
-    for r in all_repos:
-        if r["repo_key"] not in deleted_keys:
-            existing_repos.append(r)
+    existing_repos = list(all_repos)  # 托管关系一律保留，逐个查 webhook
 
     # 第二步：串行查 webhook（只查仓库存在且有 webhook_id 的）
     # FR-1.1: hooks 空列表判"不确定"跳过（可能是 token 权限不足，不是 webhook 丢失）
@@ -1035,50 +1027,14 @@ def _probe_stale_repos(user_id):
                 webhook_lost_keys.append((repo_key, owner, repo_name))
                 log.debug(f"managed repos: webhook {expected_wh} not found for {repo_key}, marking pending-repair")
         except urllib.error.HTTPError as e:
-            # 403 = 非 owner 无权限查 hooks，跳过（不误判）
             # 403/404 都可能是权限问题：本分支能进来说明第一步用同一 token 查仓库
             # 本体是 200——仓库可达，紧接着 hooks 才 404，只可能是权限/不可见，
             # 不是仓库消失，跳过不判。
-            # hooks 404 与「仓库消失」不可区分（无权限/不可见/真删除同一响应），
-            # 不构成删除证据：跳过不判。
             if e.code == 404:
                 log.debug(f"managed repos: hooks 404 for {repo_key}, uncertain (skip)")
             # 其他错误跳过
         except Exception:
             pass  # 超时/网络抖动，不判定
-
-    # FR-1.2: 仓库 404 双信号交叉验证——用 bot token 二次确认
-    # 用户 token 404 可能是权限问题而非仓库真删了，bot token 是 maintainer 有读权限
-    if stale_keys:
-        from src.kernel.token_resolver import TokenResolver
-        from src.domains.mgmt.vcs import create_provider
-        # 404 不是删除证据：VCS 对「仓库已删除」和「凭据看不见」返回同一个 404，
-        # 双身份 404 也只是同一个响应错两次。这里只做留痕，任何结果都不删数据。
-        unconfirmed = []
-        for repo_key, owner, repo_name in stale_keys:
-            provider, _, _ = parse_repo_key(repo_key)
-            try:
-                resolver = TokenResolver(create_provider(provider))
-                bot_token = resolver.read_stored_token(repo_key)  # 不检查过期
-            except Exception:
-                bot_token = ""
-            if bot_token:
-                try:
-                    with _platform_api_get(provider, bot_token, _platform_api_root(provider, owner, repo_name)) as resp:
-                        pass  # 200 = 仓库仍存在，用户 token 404 是权限问题
-                        log.info(f"probe: {repo_key} 404 with user token but 200 with bot token, skip (permission issue)")
-                        continue
-                except urllib.error.HTTPError as e2:
-                    if e2.code == 404:
-                        unconfirmed.append((repo_key, owner, repo_name))
-                except Exception:
-                    pass  # 超时/网络抖动，不判定
-            else:
-                unconfirmed.append((repo_key, owner, repo_name))
-        for repo_key, owner, repo_name in unconfirmed:
-            log.warning(f"probe: {repo_key} unverifiable (404, no independent evidence) — "
-                        f"keep managed row, no cleanup; owner action required")
-        stale_keys = []
 
     # FR-2.1: webhook 丢失（仓库仍存在 200，hooks 列表非空但没有期望 id）→
     # 只置「待修复」状态，不删除任何数据。

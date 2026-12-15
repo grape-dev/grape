@@ -67,16 +67,17 @@ def test_double_404_keeps_the_managed_row_and_never_cascades():
     assert not any(DISPLAY_NAME in u for u in urls), urls
 
 
-def test_cross_check_addresses_the_slug_not_the_display_name():
-    """The user-token 404 is not a delete signal, so the cross-check is only a
-    diagnostic; it must still hit the same address (slug) to be meaningful."""
+def test_probe_only_addresses_the_slug():
+    """Contract: every request goes to the repository path, never the display
+    name. How many requests are made is an implementation detail."""
     urls = []
     rows = [{"repo_key": RK, "repo_owner": "testorg", "repo_name": DISPLAY_NAME,
              "webhook_id": 0}]
     _run_probe(rows, _recorder_404(urls))
 
-    # two probes (user token, bot token), both on the slug
-    assert urls.count("https://gitcode.com/api/v5/repos/testorg/path-slug") == 2, urls
+    assert urls, "probe made no request"
+    assert all(u.startswith("https://gitcode.com/api/v5/repos/testorg/path-slug")
+               for u in urls), urls
     assert not any(DISPLAY_NAME in u for u in urls), urls
 
 
@@ -101,8 +102,24 @@ def test_metadata_refresh_repairs_a_display_name_without_remote_call():
         meta.refresh({"id": 1, "username": ""}, [row])
 
     update.assert_called_once()
-    assert update.call_args[0][2] == "path-slug", update.call_args[0]
+    written = update.call_args.args
+    assert "path-slug" in written and "testorg/path-slug" in written, written
+    assert written[-1] == "testorg/path-slug", written  # full_name from the same source
     assert row["repo_name"] == "path-slug"
+
+
+def test_metadata_repair_does_not_claim_success_when_the_write_misses():
+    from src.domains.mgmt import managed_repo_metadata as meta
+
+    meta.refreshed_at.clear()
+    row = {"repo_key": RK, "repo_name": DISPLAY_NAME}
+    with patch("src.domains.mgmt.user.db.update_managed_repo_metadata",
+               return_value=False), \
+            patch.object(meta.log, "info") as info:
+        meta.refresh({"id": 1, "username": ""}, [row])
+
+    assert row["repo_name"] == DISPLAY_NAME  # memory row untouched
+    info.assert_not_called()
 
 class _Route:
     """urlopen stub: match bare URL -> (status, body); records every URL."""
