@@ -98,6 +98,9 @@ jobs:
           node tests/js/test_issue_6004_create_platform_set.js
           # Issue #6477: 托管列表星标点击不得即时重排（同名仓跨平台各自独立）。
           node tests/js/test_issue_6477_favorite_click_order.js
+          # Issue #6825: 半截托管卡片不得再叠「缺推送凭据 + 补绑 + 加入并托管」；
+          # 已托管行保留凭据徽标与补绑入口。断言改回即红。
+          node tests/js/test_issue_6825_half_hosted_card.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
