@@ -486,10 +486,19 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
                 # 广播池只用全局/仓库机器：个人机必须在场景里被显式选中才会被派发。
                 return False
             # user scope：引擎 owner_name 对应的 user_id 必须匹配 task.user_id
+            # Issue #6828：两侧先归一再比。账号 id 在 grape_accounts 是字符串列（D105 起
+            # 可能是 UUID），而 task_user_id 的物理类型随入队路径而变——agent_tasks.user_id
+            # 是 TEXT（读出来是 '25'），autopilot_tasks.created_by 是 INT（传进来是 25）。
+            # 不归一，'25' != 25 恒成立，合法的 user 档绑定被判成 scope 不匹配。
             from src.domains.mgmt import public as _mgmt_public_acc
-            _engine_uid = _mgmt_public_acc.account_id_by_username_valid_any(
-                _owner_name, cursor=c) or 0
-            if _engine_uid != task_user_id:
+            from src.kernel.user_ids import norm_uid as _norm_uid
+            _engine_uid = _norm_uid(_mgmt_public_acc.account_id_by_username_valid_any(
+                _owner_name, cursor=c) or 0)
+            if _engine_uid != _norm_uid(task_user_id):
+                log.warning(
+                    "engine_scope_mismatch eid=%s owner_name=%r engine_uid=%r task_user_id=%r(%s) "
+                    "repo=%s", eid, _owner_name, _engine_uid, task_user_id,
+                    type(task_user_id).__name__, repo_key)
                 return False
     except Exception:
         return True
