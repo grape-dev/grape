@@ -22,7 +22,8 @@ RK_MISSING = "gitcode:c6425/missing"
 RK_HOST = "gitcode:c6425/host"
 RK_BOT = "gitcode:c6425/bot"
 RK_NOWH = "gitcode:c6425/nowebhook"
-_KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH)
+RK_LEGACY = "gitcode:c6425/legacybot"
+_KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH, RK_LEGACY)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -52,14 +53,17 @@ def _clean():
     _wipe()
 
 
-def _insert(repo_key, webhook_id=0, host_user_id="", webhook_secret=""):
+def _insert(repo_key, webhook_id=0, host_user_id="", webhook_secret="",
+            bot_gitcode_token=""):
     owner, name = repo_key.split(":", 1)[1].split("/", 1)
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
-            "webhook_id, host_user_id, webhook_secret) VALUES (?,?,?,?,?,?,?)",
-            (repo_key, owner, name, f"{owner}/{name}", webhook_id, host_user_id, webhook_secret))
+            "webhook_id, host_user_id, webhook_secret, bot_gitcode_token) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (repo_key, owner, name, f"{owner}/{name}", webhook_id, host_user_id,
+             webhook_secret, bot_gitcode_token))
         db.commit()
 
 
@@ -84,6 +88,29 @@ class TestCredentialState:
         st = managed_repo_credential_state(RK_MISSING)
         assert st["has_webhook"] is True
         assert st["has_push"] is False
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_legacy_bot_column_counts_as_push_and_secret(self):
+        """Issue #6876：历史列 bot_gitcode_token 与 rc ``bot`` 行同权。
+
+        11 月前托管的存量仓只存这一列（webhook_secret 为空、rc 表无行），
+        运行侧 repo_bot 策略读的也是它 —— 判定必须把它算作推送凭据与验签口令。
+        """
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_LEGACY, webhook_id=123, bot_gitcode_token="3Bk_legacy-token-24chars")
+        st = managed_repo_credential_state(RK_LEGACY)
+        assert st["has_webhook"] is True
+        assert st["has_secret"] is True
+        assert st["has_push"] is True
+        assert st["complete"] is True
+        assert st["missing"] == []
+
+    def test_empty_legacy_bot_column_keeps_half_hosted(self):
+        """反例：历史列为空且 rc 无行的半截托管仍必须判未托管（不因 #6876 放宽）。"""
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_LEGACY, webhook_id=123)
+        st = managed_repo_credential_state(RK_LEGACY)
         assert st["complete"] is False
         assert "push_credential" in st["missing"]
 

@@ -3035,7 +3035,8 @@ def get_host_user_id(repo_key: str) -> "str | int":
     return 0
 
 def _credential_state_from_row(repo_key: str, webhook_id, host_user_id,
-                               has_secret_flag, bot_keys: set, webhook_keys: set) -> dict:
+                               has_secret_flag, bot_keys: set, webhook_keys: set,
+                               legacy_bot: bool = False) -> dict:
     """凭据完整性判定（单一实现，批量/单条共用）。
 
     webhook、验签密钥、推送凭据三者齐备才视为完整托管：
@@ -3043,12 +3044,21 @@ def _credential_state_from_row(repo_key: str, webhook_id, host_user_id,
         不进内存）∨ rc ``webhook`` 行 ∨ 仓库级 bot 凭据——路径 A 以 bot token 作
         webhook 口令，bot 凭据存在即验签密钥齐备；
       - 推送凭据：rc ``bot`` 行 ∨ ``host_user_id``（路径 B 托管人；写入口
-        ``PUT /host-user`` 已在绑定时校验该账号凭据可用）。
+        ``PUT /host-user`` 已在绑定时校验该账号凭据可用）∨ 历史列
+        ``managed_repos.bot_gitcode_token`` 非空（Issue #6876）。
     缺推送凭据是「半截托管」的核心形态（webhook 已建但 clone/push 无凭据可用）。
+
+    Issue #6876：rc 凭据表 2026-11 才成为写入落点，此前托管的存量只存历史列
+    ``managed_repos.bot_gitcode_token``；运行侧 ``token_resolver`` 的 repo_bot 策略
+    读的也是这一列。判定只认 rc 表会把 11 月前的托管仓整批判成未托管，故把历史列
+    作为等价的 bot 凭据（推送 + 验签口令）纳入判据。历史列与 rc 表同权、不覆盖。
     """
+    legacy_bot = bool(legacy_bot)
     has_webhook = int(webhook_id or 0) > 0
-    has_push = (repo_key in bot_keys) or (str(host_user_id or "") not in ("", "0"))
-    has_secret = bool(has_secret_flag) or (repo_key in webhook_keys) or (repo_key in bot_keys)
+    has_push = ((repo_key in bot_keys) or legacy_bot
+                or (str(host_user_id or "") not in ("", "0")))
+    has_secret = (bool(has_secret_flag) or (repo_key in webhook_keys)
+                  or (repo_key in bot_keys) or legacy_bot)
     missing = []
     if not has_webhook:
         missing.append("webhook")
@@ -3099,8 +3109,11 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
         from src.kernel.bulk_read import reader
         with reader("mgmt") as c:
             # 验签密钥只取「有没有」，密文本体不出库（列表接口不为判定把全部密钥拉进内存）。
+            # Issue #6876：历史列 bot_gitcode_token 与 rc ``bot`` 行同权（11 月前
+            # 托管的存量凭据只存在这一列，运行侧 repo_bot 策略也读它）。
             _sql = ("SELECT repo_key, webhook_id, host_user_id, "
-                    "CASE WHEN COALESCE(webhook_secret, '') <> '' THEN 1 ELSE 0 END "
+                    "CASE WHEN COALESCE(webhook_secret, '') <> '' THEN 1 ELSE 0 END, "
+                    "CASE WHEN COALESCE(bot_gitcode_token, '') <> '' THEN 1 ELSE 0 END "
                     "FROM managed_repos")
             if _keys:
                 _ph = ",".join("?" * len(_keys))
@@ -3118,7 +3131,7 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
         if not _rk:
             continue
         states[_rk] = _credential_state_from_row(
-            _rk, r[1], r[2], r[3], bot_keys, webhook_keys)
+            _rk, r[1], r[2], r[3], bot_keys, webhook_keys, legacy_bot=bool(r[4]))
     return states
 
 
