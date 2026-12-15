@@ -416,9 +416,12 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     layer = layer or _scope_layer(scope_ref)
 
     caps = bundle_caps(bundle)
+    # 组织包含其仓库：org 作用域绑定可携带 repo 域能力（成员只读位即按此授权）。
+    # 反向不成立——repo 作用域只承载 repo 域能力，免得组织能力借仓库作用域外溢。
+    ok_domains = (domain, "repo") if domain == "org" else (domain,)
     for code in caps:
         cap = get_capability(code)
-        if not cap or cap["domain"] != domain:
+        if not cap or cap["domain"] not in ok_domains:
             raise ValueError(f"CAPABILITY_DOMAIN_MISMATCH: {code} != {domain}")
 
     excl = sorted({str(x) for x in (exclusions or []) if str(x)})
@@ -1150,7 +1153,7 @@ def seed_min() -> None:
     for code, actions, exclude in (
         ("repo-viewer", ["repo.*.read"], []),
         ("repo-admin", ["repo.*"], []),
-        ("org-member", ["org.member.read"], []),
+        ("org-member", ["org.member.read", "repo.*.read"], []),
         ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.create"], []),
         ("org-owner", ["org.*"], []),
         ("platform-admin", ["platform.*"], []),
