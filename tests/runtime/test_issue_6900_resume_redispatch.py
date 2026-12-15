@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Issue #6900：resume 续办派发复用统一 A2A 派发解析（与 events 重派同源）。
 
 覆盖：
@@ -35,7 +34,7 @@ def _clean():
         for t in ("agent_tasks", "events", "issue", "event_active_guard"):
             try:
                 c.execute(f"DELETE FROM {t} WHERE repo_key=?", (_REPO,))
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
         db.commit()
 
@@ -102,11 +101,13 @@ def _resume(pk):
     return asyncio.run(resume_issue(pk, user={"id": "u1"}))
 
 
-def setup_function():
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _clean_between():
     _clean()
-
-
-def teardown_function():
+    yield
     _clean()
 
 
