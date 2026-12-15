@@ -4743,6 +4743,15 @@ def _process_role() -> str:
     return ""
 
 
+def _skip_db_init() -> bool:
+    """`GRAPE_SKIP_DB_INIT` 置位 = 本进程不碰 schema（蓝实例、执行侧 agent）。
+
+    迁移入口与建表入口共用本谓词：判定只有一处，入口再多也不会各自漂移。
+    """
+    return (os.environ.get("GRAPE_SKIP_DB_INIT") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
 def current_migration_domain() -> str:
     """本进程负责的迁移域（只在三库分库模式下返回非空）。
 
@@ -5183,6 +5192,11 @@ def run_domain_migrations() -> None:
     runtime 表只由 event 进程跑（worker 与 event 共库，避免并发重复 DDL），
     insight 由 insight 进程跑；mgmt 仍走 init_database() 的常规路径。
     """
+    # 蓝绿部署：蓝实例置位时不碰 schema，pending 迁移由正式实例收敛。台账与
+    # verify_migration_targets 自身也落 DDL，必须先返回。
+    if _skip_db_init():
+        log.info("GRAPE_SKIP_DB_INIT 已置位：跳过域迁移（蓝实例不碰 schema，由正式实例收敛）")
+        return
     # Issue #3527：此处 owner 为空 → 直接 return，本进程未执行
     # 任何域迁移，文案与 run_pending_migrations 的「不筛域跑全量」区分。
     _warn_missing_migration_owner_if_multi_db("domain")
@@ -5902,8 +5916,8 @@ def init_database():
     既污染日志又把启动拖到几分钟，导致心跳迟迟不发、凭据被判失联。
     建表迁移只应由主控进程（mgmt/event/worker/insight）执行。
     """
-    if (os.environ.get("GRAPE_SKIP_DB_INIT") or "").strip().lower() in ("1", "true", "yes", "on"):
-        log.info("GRAPE_SKIP_DB_INIT=1：跳过 schema 初始化/迁移（执行侧 agent 不需要建表）")
+    if _skip_db_init():
+        log.info("GRAPE_SKIP_DB_INIT 已置位：跳过 schema 初始化/迁移（执行侧 agent 不需要建表）")
         return
 
     # kernel 端口绑定（装配层职责）：kernel 只依赖 src.kernel.ports，实现由本层注入。
