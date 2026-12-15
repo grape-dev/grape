@@ -4327,7 +4327,10 @@ function openBetaApply() {
           </div>
           <div>
             <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_username')}</label>
-            <input id="betaAccountName" type="text" placeholder="${I18N.t('app.login.beta_form_username_placeholder')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+            <div style="display:flex;gap:8px;align-items:stretch">
+              <input id="betaAccountName" type="text" placeholder="${I18N.t('app.login.beta_form_username_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+              <button id="betaVerifyBtn" type="button" onclick="app.baVerifyAccount()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--bg2,#f5f6f8);color:var(--a,#3168e0);font-size:12px;font-weight:600;cursor:pointer">${I18N.t('app.login.beta_verify_short', '自动回填')}</button>
+            </div>
             <div id="betaAccountHint" style="font-size:11px;margin-top:4px"></div>
           </div>
           <div>
@@ -4468,7 +4471,9 @@ function openBetaApply() {
         <button id="betaSubmitBtn" onclick="app.submitBetaApply()" style="width:100%;padding:12px;border:none;border-radius:10px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:8px">${I18N.t('app.login.beta_form_submit')}</button>
       </div>`;
     document.body.appendChild(overlay);
-    // 注入缺失（非常规入口）时用接口对账一次，回填仍在打开状态的弹窗
+    
+    _baConsumeVerifyParams();
+    _baRestoreVerifyInModal();// 注入缺失（非常规入口）时用接口对账一次，回填仍在打开状态的弹窗
     if (!(Array.isArray(window.__OAUTH_PROVIDERS__) && window.__OAUTH_PROVIDERS__.length)) {
       API.get('/auth/providers').then(function(d) {
         var list = (d && d.providers) || [];
@@ -4842,7 +4847,63 @@ function openBetaApply() {
     });
     return vals;
   }
-  function submitBetaApply() {
+  // Issue #6300 A 档：登录页申请内测弹窗的「自动回填」——当前页跳转 OAuth（mode=verify），
+// 授权后回调 302 回站内（_build_redirect_url 指到 /static-vue/beta-apply，SPA 根承载）；
+// 回页参数存 sessionStorage，openBetaApply 打开弹窗时消费并锁定输入。
+var _baVerifyToken = '';
+var _baVerifyLocked = false;
+
+function baVerifyAccount() {
+  var type = document.getElementById('betaPlatform').value;
+  if (!type) { showToast(I18N.t('app.login.beta_verify_need_platform', '请先选择平台')); return; }
+  try { sessionStorage.setItem('ba_verify_pending', type); } catch (e) {}
+  API.get('/auth/login/' + encodeURIComponent(type) + '?mode=verify').then(function(d) {
+    if (d && d.redirect_url) window.location.href = d.redirect_url;
+    else showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
+  }).catch(function() {
+    showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
+  });
+}
+
+function _baConsumeVerifyParams() {
+  // 回页 URL 带 verify_token（登录页/SPA 根落地时）：存 sessionStorage 供弹窗消费，
+  // 清 URL 参数防刷新重复消费。
+  var m = window.location.search.match(/[?&]verify_token=([^&]+)/);
+  if (!m) return;
+  try {
+    sessionStorage.setItem('ba_verify_token', m[1]);
+    var prov = window.location.search.match(/[?&]verify_provider=([^&]+)/);
+    if (prov) sessionStorage.setItem('ba_verify_provider', prov[1]);
+    var login = window.location.search.match(/[?&]verify_login=([^&]+)/);
+    if (login) sessionStorage.setItem('ba_verify_login', decodeURIComponent(login[1]));
+  } catch (e) {}
+  try { window.history.replaceState(null, '', window.location.pathname); } catch (e) {}
+}
+
+function _baRestoreVerifyInModal() {
+  // openBetaApply 渲染完弹窗后调用：凭据在 sessionStorage → 回填平台/账号名并锁定。
+  var tok = null, prov = null, login = null;
+  try {
+    tok = sessionStorage.getItem('ba_verify_token');
+    prov = sessionStorage.getItem('ba_verify_provider');
+    login = sessionStorage.getItem('ba_verify_login');
+  } catch (e) {}
+  if (!tok) return;
+  _baVerifyToken = tok;
+  _baVerifyLocked = true;
+  var sel = document.getElementById('betaPlatform');
+  var inp = document.getElementById('betaAccountName');
+  if (prov && sel) { for (var i = 0; i < sel.options.length; i++) { if (sel.options[i].value === prov) { sel.selectedIndex = i; break; } } }
+  if (inp && login) inp.value = login;
+  if (inp) inp.disabled = true;
+  if (sel) sel.disabled = true;
+  var btn = document.getElementById('betaVerifyBtn');
+  if (btn) btn.style.display = 'none';
+  var hint = document.getElementById('betaAccountHint');
+  if (hint) hint.innerHTML = I18N.t('app.login.beta_verify_locked', '已核验：账号已锁定') + (login ? '（' + _esc(login) + '）' : '');
+}
+
+function submitBetaApply() {
     var isZh = I18N.getLang() === 'zh';
     var accountType = document.getElementById('betaPlatform').value;
     var accountName = document.getElementById('betaAccountName').value.trim();
@@ -4893,7 +4954,8 @@ function openBetaApply() {
     API.post('/settings/beta-apply/submit', {
       accountType: accountType, accountName: accountName, email: email,
       code: _baEmailConfigured === false ? '' : emailCode,
-      identityType: _baIdentity, phone: phone, reason: reason, surveyData: survey
+      identityType: _baIdentity, phone: phone, reason: reason, surveyData: survey,
+      verifyToken: _baVerifyToken || ''
     }).then(function(d) {
       if (d.success) {
         _baSubmitting = false;
@@ -6028,7 +6090,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
+  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

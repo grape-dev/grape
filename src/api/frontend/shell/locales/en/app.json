@@ -859,5 +859,13 @@
     "watchdog_body": "The server is responding slowly after {secs} seconds. You can wait a bit longer, or retry below.",
     "watchdog_retry": "Retry",
     "watchdog_clear": "Clear cache & reload"
+  },
+  "app": {
+    "login": {
+      "beta_verify_short": "Autofill",
+      "beta_verify_locked": "Verified: account locked",
+      "beta_verify_need_platform": "Select a platform first",
+      "beta_verify_start_failed": "Could not start verification; fill manually"
+    }
   }
 }
