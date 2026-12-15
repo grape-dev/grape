@@ -19,8 +19,11 @@ VENV ?= .venv
 TEST_PYTHON ?= $(firstword $(wildcard venv/bin/python .venv/bin/python) $(PYTHON))
 # 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
+# PR 增量门禁（Issue #6882）：变更对比基线（PR 场景传 GATE_BASE=origin/<合入分支>）
+GATE_BASE ?= HEAD
+GATE_ARGS ?=
 
-.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight
+.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-incremental
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -65,6 +68,9 @@ test-js: ## Run the node test suite (tests/js/**) — 此前无执行入口（�
 
 test-fast: ## Run pytest (fast: skip slow/e2e markers)
 	$(PYTHON) -m pytest tests/ -v -m "not e2e_ui and not atomic"
+
+test-incremental: ## Run PR incremental gate (Issue #6882): guards always run + mapped business domains
+	$(PYTHON) scripts/pr_incremental_gate.py --base "$(GATE_BASE)" --head HEAD $(GATE_ARGS)
 
 run: ## Start the API server (dev mode)
 	$(PYTHON) start_server.py
