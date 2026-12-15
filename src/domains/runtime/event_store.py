@@ -3055,8 +3055,10 @@ def _drain_a2a_queue_after_terminal(seq: int) -> None:
         * 调用方仍持 db_lock（Issue #5434 巡检判死路径）→ 卸载到独立后台线程，
           等锁释放后再补派，绝不在持锁线程内联派发；
         * 否则同步执行，保持确定性；
-    - 派发本身带重入锁（event_pipeline._A2A_DRAIN_LOCK），由 _fail_event 触发的
-      二次终态钩子在 drain 期间直接短路，不形成递归链。
+    - 派发本身用**短锁**（event_pipeline._A2A_DRAIN_LOCK 仅覆盖取数阶段），不覆盖
+      投递。由 _fail_event 触发的二次终态钩子若在本线程再次 drain，由线程级重入
+      标记（event_pipeline._in_a2a_drain）短路，不靠持锁挡递归；跨线程并发 drain
+      的同 seq 唯一性由抢占 UPDATE（rowcount==1）保证。
     """
     try:
         from src.domains.runtime.pipeline.event_pipeline import drain_queued_a2a

@@ -142,3 +142,23 @@ def test_reconcile_dispatches_same_seq_only_once(monkeypatch):
     second = ep.reconcile_queued_a2a("gitcode:o/r")
     assert first == [500], first
     assert second == [], f"同一 seq 被重复派发: {second}"
+
+
+def test_reentrant_drain_during_dispatch_is_skipped(monkeypatch):
+    """短锁不再覆盖派发段：同线程递归 drain（_fail_event 触发的二次终态钩子）由
+    线程级标记短路，返回 [] 且不重复查库/派发。"""
+    monkeypatch.setattr(ep, "_rt_db", _FakeDB([_queued_row()]))
+    monkeypatch.setattr(ep, "_active_prior_seqs", lambda seqs: set())
+    inner_results: list = []
+
+    def _claim(qseq, *a, **k):
+        # 模拟派发失败 → _fail_event → 再次终态钩子在同一线程重入 drain
+        inner_results.append(ep.drain_queued_a2a(499))
+        return True
+
+    monkeypatch.setattr(ep, "_claim_and_dispatch_queued", _claim)
+
+    out = ep.drain_queued_a2a(499)
+    assert out == [500], out
+    assert inner_results == [[]], f"递归 drain 未被短路: {inner_results}"
+    assert ep._in_a2a_drain() is False, "派发结束后线程级重入标记未复位"

@@ -7510,12 +7510,20 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
         log.error(f"Pipeline: _fail_event failed for seq={seq}: {e}")
 
 
-# 排队派发重入锁（Issue #1667 审查修复④）：
-# 终态钩子 → drain → 派发失败 _fail_event → 再次终态 → 钩子 的递归链在此短路；
-# 同一进程内并发终态回调也只会有一路执行 drain（其余跳过，排队行仍由原子抢占保证仅派发一次）。
+# `_A2A_DRAIN_LOCK` 是**短锁**（仅覆盖取数阶段）：投递在锁外执行，锁不再覆盖派发，
+# 因此不能再靠「重入拿不到锁」短路「终态钩子 → drain → 派发失败 _fail_event → 再次
+# 终态 → 钩子」的递归链。改由线程级重入标记 `_drain_reentry` 在这条同线程递归链上
+# 短路（见 `_in_a2a_drain`）；跨线程并发 drain/reconcile 不受影响，同 seq 只派发一次
+# 仍由抢占 UPDATE（rowcount==1）保证。
 _A2A_DRAIN_LOCK = threading.Lock()
+_drain_reentry = threading.local()
 # 仍视为「前序未结束」的状态：排队事件只在这些前序终态后才应派发。
 _A2A_PRIOR_ACTIVE = ("running", "dispatched", "queued")
+
+
+def _in_a2a_drain() -> bool:
+    """当前线程是否已在一次 drain/reconcile 的派发阶段（同线程递归短路判据）。"""
+    return bool(getattr(_drain_reentry, "active", False))
 
 
 def _rt_claim_stage_guard(c, repo_key: str, issue_id: str, agent_type: str,
@@ -8056,9 +8064,14 @@ def drain_queued_a2a(prior_seq: int) -> list:
       不会因前一条的慢投递被跳过。释放锁后并发 drain/reconcile 可能同时派发不同
       seq；同 seq 只派发一次由抢占 UPDATE（`rowcount==1`）保证，**不同 seq 之间不
       保证按 seq 顺序投递**（下游若需同 issue 严格串行需另加按 issue 的串行化）；
-    - 无排队记录或查询失败 → 返回空列表，不影响终态写入主流程。
+    - 无排队记录或查询失败 → 返回空列表，不影响终态写入主流程；
+    - 同线程重入（派发失败 _fail_event 触发二次终态钩子再次 drain）由线程级标记
+      `_drain_reentry` 短路 `_in_a2a_drain`，不靠持锁挡递归（短锁已不覆盖派发段）。
     """
     if not prior_seq:
+        return []
+    if _in_a2a_drain():
+        log.info(f"a2a queue drain: re-entrant call skipped prior_seq={prior_seq}")
         return []
     if not _A2A_DRAIN_LOCK.acquire(blocking=False):
         log.info(f"a2a queue drain: another drain in progress, skip prior_seq={prior_seq}")
@@ -8096,6 +8109,10 @@ def drain_queued_a2a(prior_seq: int) -> list:
         # 不得持有 drain 锁（否则一条慢投递让后续 drain/reconcile 全部跳过或排队）。
         _A2A_DRAIN_LOCK.release()
     dispatched = []
+    # 派发阶段标记线程级重入：本线程内 _fail_event 触发的二次终态钩子再次 drain 时
+    # `_in_a2a_drain` 直接返回 []，避免逐层递归重查。
+    _prev_reentry = getattr(_drain_reentry, "active", False)
+    _drain_reentry.active = True
     try:
         for row in rows:
             parsed = _parse_queued_row(row)
@@ -8119,6 +8136,8 @@ def drain_queued_a2a(prior_seq: int) -> list:
     except Exception as _e:
         log.warning(f"a2a queue drain: query/dispatch failed prior_seq={prior_seq}: {_e}")
         return dispatched
+    finally:
+        _drain_reentry.active = _prev_reentry
 
 
 def reconcile_queued_a2a(repo_key: str = "") -> list:
@@ -8132,8 +8151,11 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
     谓词：queued 事件的 `_a2a_queue.blocking_seqs`（兼容 existing_seq）指向的
     全部事件**都不再活跃**（不在 running/dispatched/queued，或已不存在）
     → 立即按 drain 同样的原子抢占派发。查询失败 → 返回空列表（同 drain 契约，
-    不影响终态写入主流程）。
+    不影响终态写入主流程）。同线程重入由 `_in_a2a_drain` 短路（与 drain 一致）。
     """
+    if _in_a2a_drain():
+        log.info(f"a2a queue reconcile: re-entrant call skipped repo={repo_key or '*'}")
+        return []
     if not _A2A_DRAIN_LOCK.acquire(blocking=False):
         log.info("a2a queue reconcile: another drain/reconcile in progress, skip")
         return []
@@ -8157,10 +8179,12 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
         # 取数后立即放锁：候选判定与 `_claim_and_dispatch_queued` 的远端投递都是慢操作，
         # 放锁后并发 reconcile/drain 由抢占 UPDATE（rowcount==1）保证同 seq 只派发一次。
         _A2A_DRAIN_LOCK.release()
+    _prev_reentry = getattr(_drain_reentry, "active", False)
     try:
         parsed_rows = [p for p in (_parse_queued_row(r) for r in rows) if p]
         if not parsed_rows:
             return []
+        _drain_reentry.active = True
         _prior_seqs = sorted({s for p in parsed_rows for s in p[6]})
         _prior_active = _active_prior_seqs(_prior_seqs)
         dispatched = []
@@ -8205,6 +8229,8 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
     except Exception as _e:
         log.warning(f"a2a queue reconcile failed repo={repo_key or '*'}: {_e}")
         return []
+    finally:
+        _drain_reentry.active = _prev_reentry
 
 
 # _pool_only_local_direct（方案B/方案A self-run 兜底）已随 self-run 块一并移除
