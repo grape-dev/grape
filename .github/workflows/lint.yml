@@ -359,6 +359,15 @@ jobs:
         # （含指纹重复步让位于 reasoning 流式）不会变红。与 PR 描述「测试」段同一命令。
         run: |
           python -m pytest -q tests/runtime/test_issue_6726_reasoning_hold.py
+      - name: Branch progress gate for opencode / cubesandbox (issue #6614)
+        # Issue #6614：#5222 的门控原语在 dev-zj 已就位，但 opencode / 云沙箱分支没有接线——
+        # 工具在飞期间没有新进展是正常的（沙箱轮不产 executor 进程心跳），却被判 stalled；
+        # 沙箱轮把 text/reasoning 压到边界事件才上报，判据真源被饿死；收口不写 result，
+        # 失败任务只剩 worker 的心跳文案。本 job 是逐文件白名单、无目录级兜底，
+        # 不登记则「在飞豁免上限」「真中断仍重派一次并 supersede」「收口可归因」
+        # 「合并窗口有界」「读侧卡片与判据同口径」被改坏都不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6614_branch_progress_gate.py
       - name: Atomcode repeated-step semantic-empty-input regression (issue #5970)
         # Issue #5970：独立 step，避免与承载基线既有红用例的 #3741 step 混跑而淹没守护；
         # atomcode「截断标签 + input_json={}」31 步误杀形态在此单独复算。

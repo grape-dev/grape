@@ -21,6 +21,29 @@ def _env_int(name: str, default: int) -> int:
 # P1-4 修复：fire-and-forget task 引用集，防 GC 回收
 _pending_state_reports: set = set()
 
+#: text/reasoning 合并窗口上限（秒）。分片在内存里合并上报本身没问题，但窗口
+#: 必须有界：服务端无进展判据只看 `task_messages`，缓冲一直不落盘就是静默——
+#: 云沙箱轮的长推理/长输出会被判成「引擎流中断」（Issue #6614）。
+#: 20s 取在判据能收紧到的最小窗（3 × 心跳周期 = 90s）之下，任何判据配置都能看到
+#: 至少两次落盘。
+_LOG_MERGE_WINDOW_SECONDS = 20.0
+
+
+def _merged_buffer_due(opened_at, now) -> bool:
+    """合并缓冲是否已到落盘时限（`opened_at <= 0` = 没有缓冲）。
+
+    单独具名是为了让「合并窗口有界」这件事在单测里可判：缓冲一直不落盘时，服务端
+    无进展判据看到的就是静默——这是云沙箱轮长推理/长输出被判「引擎流中断」的形态。
+    """
+    try:
+        _opened = float(opened_at or 0)
+        _now = float(now)
+    except (TypeError, ValueError):
+        return False
+    if _opened <= 0:
+        return False
+    return (_now - _opened) >= _LOG_MERGE_WINDOW_SECONDS
+
 # [Issue #4802] 空载荷 error 帧观测：结构化日志 + 指标
 # worker_error_frame_empty_total{engine,error_code}。注册失败降级 None，不阻断 dispatch；
 # 重导入复用 registry 锚点，避免 DuplicateTimeseries 把计数置 None。
@@ -1685,6 +1708,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         from src.domains.runtime.engine.checkpoint import record_activity as _record_activity
         _text_buf = []
         _buf_type = None
+        _buf_opened_at = 0.0
         async for evt_type, data in dispatch_execution_async(
             _sandbox, backend, prompt, cwd, env,
             session_id=session_id,
@@ -1713,6 +1737,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 if _text_buf:
                     await _report_messages([{"type": _buf_type or "text", "data": "".join(_text_buf)}])
                     _text_buf.clear()
+                    _buf_opened_at = 0.0
                 await _log("exec_done", f"result_keys={list(data.keys()) if isinstance(data, dict) else type(data).__name__}")
                 break
             if evt_type == "error":
@@ -1720,6 +1745,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 if _text_buf:
                     await _report_messages([{"type": _buf_type or "text", "data": "".join(_text_buf)}])
                     _text_buf.clear()
+                    _buf_opened_at = 0.0
                 if _result.get("_error_frame_empty"):
                     _inc_error_frame_empty(
                         backend_name or engine_name, _result.get("_error_code"))
@@ -1741,8 +1767,19 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                         _result = dict(_GONE_RESULT)
                         break
                     _text_buf.clear()
+                    _buf_opened_at = 0.0
+                if not _text_buf:
+                    _buf_opened_at = time.monotonic()
                 _buf_type = evt_type
                 _text_buf.append(data)
+                # 合并窗口到点即落盘：本段输出必须进 task_messages，否则判据侧看不到
+                # 任何进展（见 `_LOG_MERGE_WINDOW_SECONDS`）。
+                if _merged_buffer_due(_buf_opened_at, time.monotonic()):
+                    if not await _report_messages([{"type": _buf_type, "data": "".join(_text_buf)}]):
+                        _result = dict(_GONE_RESULT)
+                        break
+                    _text_buf.clear()
+                    _buf_opened_at = 0.0
                 continue
             if evt_type == "step_finish":
                 if not await _report_messages([{"type": evt_type, "data": data}]):
@@ -1754,6 +1791,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 _flush_type = _buf_type or "text"
                 _text_buf.clear()
                 _buf_type = None
+                _buf_opened_at = 0.0
                 if not await _report_messages([{"type": _flush_type, "data": _merged}]):
                     _result = dict(_GONE_RESULT)
                     break

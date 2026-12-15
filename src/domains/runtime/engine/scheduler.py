@@ -3577,7 +3577,7 @@ def _fail_exec_for_agent_task(task_id, error: str, error_code: str = "") -> int:
 
 
 def _finalize_running_task(task_id, started_at, diagnostic, *, status,
-                           failure_phase, log_tag):
+                           failure_phase, log_tag, result_text=None):
     """乐观 started_at 收口公共核：读 running 行→追加诊断→CAS 写终态→落库后二次确认。
 
     返回 ``(runtime_id, errs)`` 表示本次确为终态写者；返回 ``None`` 表示该执行
@@ -3611,6 +3611,7 @@ def _finalize_running_task(task_id, started_at, diagnostic, *, status,
             task_id, status, exit_code=-1,
             completed_at=datetime.now(timezone.utc).isoformat(),
             errors=json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False),
+            result_text=result_text,
             failure_phase=failure_phase,
             cascade_trigger="sweeper",
             # 与扫描条件同源的乐观条件：本轮观察到的执行（started_at）仍是当前执行才收口
@@ -3634,12 +3635,37 @@ def _finalize_running_task(task_id, started_at, diagnostic, *, status,
     return _runtime_id, errs
 
 
+def _no_progress_result_text(diagnostic) -> str:
+    """无进展收口的 result 文案：一句话说清「按哪条判据、等了多久、还差什么」。
+
+    只取诊断槽里已有的字段（`reason` / `stall_kind` / 各类年龄 / 重派轮次），不重新
+    读库、不重新判定——收口文案必须与写进 errors 的那条诊断同源，否则两处口径会漂移。
+    """
+    _d = diagnostic or {}
+
+    def _age(key):
+        _v = _d.get(key)
+        return "-" if _v is None else f"{_v}s"
+
+    return (
+        f"NO_PROGRESS({_d.get('reason') or 'no_progress'}): "
+        f"stall_kind={_d.get('stall_kind') or '-'} "
+        f"silent={_age('silent_sec')} threshold={_age('threshold')} "
+        f"last_effective_progress={_age('last_effective_progress_sec')} "
+        f"last_tool_call={_age('last_tool_call_sec')} "
+        f"last_reasoning={_age('last_reasoning_sec')} "
+        f"tool_open={_age('last_tool_open_sec')} "
+        f"heartbeat={_age('heartbeat_age')} "
+        f"requeues={_d.get('requeues', _d.get('attempt', '-'))}/{_d.get('limit', '-')}")
+
+
 def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
     # Issue #4902：无进展收口落 stalled 终态语义；若 errors 含确定性写权限
     # 阻断证据，finish_reason 由终端推导归入 blocked_permission。
     _final = _finalize_running_task(
         task_id, started_at, diagnostic,
-        status="failed", failure_phase="stalled", log_tag="no_progress")
+        status="failed", failure_phase="stalled", log_tag="no_progress",
+        result_text=_no_progress_result_text(diagnostic))
     if _final is None:
         return False
     _runtime_id, errs = _final
@@ -3943,7 +3969,8 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                     last_tool_call_at=_ts.get("last_tool_call_at"),
                     last_reasoning_at=_ts.get("last_reasoning_at"),
                     last_effective_progress_at=_ts.get("last_effective_progress_at"),
-                    exemption_max_seconds=lv.reasoning_exemption_max(_eff_threshold))
+                    exemption_max_seconds=lv.reasoning_exemption_max(_eff_threshold),
+                    tool_open_since=_ts.get("tool_open_since"))
                 # Issue #4902 组合关系：stall_verdict = 心跳判据（heartbeat_missing）
                 # + classify_progress 的有效进展判据（no_progress），同一份时间戳；
                 # 仅用于诊断的 stall_reason/heartbeat_age 与 legacy 兼容窗口判定。
@@ -3951,6 +3978,12 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 _stall = _task_stall_verdict(_cursor, tid, _rt_id, now,
                                              exec_mode=_exec_mode, ts=_ts)
                 _progress_age = _stall.get("progress_age")
+                # Issue #6614（REQ-D03）：可信心跳超窗时，`tool_running` 的有界豁免
+                # 不得盖过心跳判据——两类豁免只豁免进展判据、不豁免心跳判据。
+                _heartbeat_dead = bool(
+                    _task_hb_epoch is not None
+                    and not _heartbeat_alive
+                    and _heartbeat_trustworthy(_rt_id, _exec_mode))
                 no_activity = progress["progress_verdict"] == lv.PROGRESS_VERDICT_STALLED
                 if not no_activity and repeat_steps > 0:
                     repeated = repeated_tool_steps(
@@ -4028,6 +4061,36 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             except Exception as _ca_probe_e:  # noqa: BLE001 - 探测失败保持旧判据
                 log.debug(f"no_progress: child activity probe failed for {tid}: "
                           f"{_ca_probe_e}")
+        # Issue #6614：工具在飞（引擎正在等一条长命令/长终端输出）是云沙箱与
+        # opencode 这类长命令分支唯一的非致命信号——这些分支没有 executor 的进程
+        # 心跳，工具在飞期间也没有任何新进展。只写诊断、不重派；超过在飞上限后
+        # verdict 转 stalled，回到原判死/重派路径（有界豁免，不是永不判死）。
+        if (_verdict == lv.PROGRESS_VERDICT_TOOL_RUNNING and repeated is None
+                and not _heartbeat_dead):
+            errs = parse_task_errors(errors)
+            if not enabled:
+                _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
+                continue
+            if not any(isinstance(e, dict)
+                       and e.get("error_code") == "NO_PROGRESS_TOOL_RUNNING"
+                       for e in errs):
+                try:
+                    _append_task_error(tid, {
+                        "error_code": "NO_PROGRESS_TOOL_RUNNING",
+                        "task_id": tid,
+                        "silent_sec": round(silent_sec),
+                        "threshold": threshold,
+                        "note": ("a tool call is in flight; no effective progress "
+                                 "yet (bounded exemption, no requeue)"),
+                        **lv.diagnostic_fields(progress)})
+                except Exception as _te:
+                    log.warning(f"no_progress: tool_running diagnostic failed for "
+                                f"{tid}: {_te}")
+            log.info(f"no_progress: task {tid} tool-in-flight "
+                     f"({progress.get('last_tool_open_sec')}s / cap "
+                     f"{progress.get('tool_in_flight_max_sec')}s) "
+                     f"-> diagnostic only, no requeue")
+            continue
         # Issue #5165 双轨判活：仅「无有效进展」且「无新心跳」才判无进展回炉。
         # 心跳字段缺失（旧 worker，_task_hb_epoch None）时 _heartbeat_alive=False，
         # 兼容窗口（HEARTBEAT_ENFORCE_AFTER 默认关闭）退化为旧 stdout 口径。
@@ -4053,7 +4116,8 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         if (repeated is None
                 and not (no_activity and not _heartbeat_alive)
                 and not _legacy_heartbeat_stall
-                and not _heartbeat_escalation):
+                and not _heartbeat_escalation
+                and not _heartbeat_dead):
             continue
         errs = parse_task_errors(errors)
         if not enabled:

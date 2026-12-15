@@ -149,7 +149,49 @@ def progress_timestamps(cursor, task_id, tool_types=None, progress_types=None,
             cursor, task_id, reasoning_types or liveness.REASONING_EVENT_TYPES),
         "last_effective_progress_at": _latest_epoch_of(
             cursor, task_id, progress_types or liveness.EFFECTIVE_PROGRESS_EVENT_TYPES),
+        "tool_open_since": open_tool_epoch(cursor, task_id),
     }
+
+
+#: 「在飞工具」判据用到的两类事件类型。`tool_use` 是命令开始、`tool_result`/`tool_finish`
+#: 是回执；只看最新一条工具行即可区分「引擎正在等一条命令」与「上一次调用已结束」。
+_TOOL_USE_TYPES = frozenset({"tool_use"})
+_TOOL_RESULT_TYPES = frozenset({"tool_result", "tool_finish"})
+
+
+def open_tool_epoch(cursor, task_id) -> float | None:
+    """在飞工具的起点：最后一条工具行是 `tool_use` 时它的时刻，否则 None。
+
+    「工具在飞」= 该工具已有 `tool_use`、尚无 `tool_result`/`tool_finish`。这回答的是
+    「引擎是不是正在等一条命令」，与「有进展」（工具已经产出）是两个事实，判据据此把
+    长命令/长终端输出和模型流中断区分开（`liveness.classify_progress` 的 tool_running）。
+
+    只看最新一条**工具**行（`task_messages.id` 单调，ORDER BY id DESC 首见即最新）：
+    最新是 `tool_use` 说明还未收尾；最新是回执说明上一次调用已结束、引擎回到了模型步。
+    与 `_latest_epoch_of` 同口径容错——时间不可解析的行跳过继续往前看，不因一条脏行
+    抹掉在飞事实。
+    """
+    _types = tuple(_TOOL_USE_TYPES | _TOOL_RESULT_TYPES)
+    _ph = ",".join("?" * len(_types))
+    try:
+        cursor.execute(
+            f"SELECT type, created_at FROM task_messages WHERE task_id=? "
+            f"AND type IN ({_ph}) ORDER BY id DESC LIMIT ?",
+            (task_id, *_types, _PROGRESS_PROBE_ROWS))
+        rows = cursor.fetchall()
+    except Exception:
+        return None
+    for _row in rows or []:
+        # 只接受 (type, created_at) 两列：形如单列的游标（测试替身/旧调用点）无法
+        # 判定事件类型，按「没有在飞工具」保守返回，不臆测。
+        if not _row or len(_row) < 2:
+            return None
+        mtype, created_at = _row[0], _row[1]
+        _e = epoch_of(created_at)
+        if _e is None:
+            continue
+        return _e if str(mtype or "").strip().lower() in _TOOL_USE_TYPES else None
+    return None
 
 
 def _tool_input_fingerprint(tool, input_json) -> str:

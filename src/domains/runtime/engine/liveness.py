@@ -59,7 +59,8 @@ def stall_verdict(*, now_epoch, last_heartbeat_epoch=None, last_progress_epoch=N
                   heartbeat_window=None, progress_window=None,
                   permission_blocked=False, terminal=False,
                   last_activity_epoch=None, last_reasoning_epoch=None,
-                  since_epoch=None, exemption_max_seconds=None) -> dict:
+                  since_epoch=None, exemption_max_seconds=None,
+                  tool_open_since=None) -> dict:
     from src.domains.runtime.engine.finish_reason import (
         FINISH_STALLED, FINISH_BLOCKED_PERMISSION,
     )
@@ -89,7 +90,8 @@ def stall_verdict(*, now_epoch, last_heartbeat_epoch=None, last_progress_epoch=N
         last_activity_at=last_activity_epoch,
         last_reasoning_at=last_reasoning_epoch,
         last_effective_progress_at=last_progress_epoch,
-        exemption_max_seconds=exemption_max_seconds)
+        exemption_max_seconds=exemption_max_seconds,
+        tool_open_since=tool_open_since)
     out["progress_verdict"] = prog["progress_verdict"]
     if prog["progress_verdict"] == PROGRESS_VERDICT_STALLED:
         out["stall_kind"] = prog["stall_kind"]
@@ -139,6 +141,7 @@ KNOWN_EVENT_TYPES = EFFECTIVE_PROGRESS_EVENT_TYPES | REASONING_EVENT_TYPES | fro
 
 PROGRESS_VERDICT_PROGRESS = "progress"
 PROGRESS_VERDICT_REASONING_IDLE = "reasoning_idle"
+PROGRESS_VERDICT_TOOL_RUNNING = "tool_running"
 PROGRESS_VERDICT_STALLED = "stalled"
 
 STALL_STREAM_SILENT = "stream_silent"
@@ -156,6 +159,8 @@ DIAGNOSTIC_FIELD_NAMES = (
     "progress_window_sec",
     "reasoning_exemption_max_sec",
     "reasoning_active",
+    "last_tool_open_sec",
+    "tool_in_flight_max_sec",
 )
 
 #: reasoning 豁免上限相对窗口的倍数（默认 3×阈值 = 1800s @600s 阈值）。
@@ -164,6 +169,11 @@ DIAGNOSTIC_FIELD_NAMES = (
 #: provisional——待 reasoning-only 任务 p95 实测后由 env
 #: NO_PROGRESS_REASONING_EXEMPTION_MAX_SECONDS 或本值收紧，勿再凭空改。
 _REASONING_EXEMPTION_MAX_FACTOR = 3
+
+#: 「工具在飞」豁免上限相对窗口的倍数（默认 4×阈值 = 2400s @600s）。
+#: 与 stall_observe.LONG_RUNNING_THRESHOLD_FACTOR 同一倍数（同族「长耗时工具」判据，
+#: 不另立第三个数）：长命令/长终端输出的墙钟时长在几分钟量级，阈值一倍以上是常态。
+_TOOL_IN_FLIGHT_MAX_FACTOR = 4
 
 
 def reasoning_exemption_max(threshold_seconds: float) -> float:
@@ -175,6 +185,28 @@ def reasoning_exemption_max(threshold_seconds: float) -> float:
         base = float(progress_stall_window_seconds())
     _env_cap = _env_int("NO_PROGRESS_REASONING_EXEMPTION_MAX_SECONDS",
                         int(base * _REASONING_EXEMPTION_MAX_FACTOR))
+    return float(max(_env_cap, base))
+
+
+def tool_in_flight_max(threshold_seconds: float) -> float:
+    """某任务生效的「工具在飞」上限（秒）。
+
+    工具从 `tool_use` 到回执的间隔就是一次命令的墙钟时长：云沙箱/长命令分支里
+    npm install / pytest / terraform apply 都在几分钟量级，超过判死阈值一倍以上是常态，
+    所以默认按 `阈值 × 4` 给。
+
+    env `NO_PROGRESS_TOOL_IN_FLIGHT_MAX_SECONDS` 覆盖该值，但结果不低于阈值本身——
+    低于阈值等于在飞豁免消失，工具一开始执行就会被判死。有了上限，卡死的工具也不会
+    永久豁免：超过上限仍需回到判死/重派路径。
+    """
+    try:
+        base = float(threshold_seconds)
+    except (TypeError, ValueError):
+        base = float(progress_stall_window_seconds())
+    if base <= 0:
+        base = float(progress_stall_window_seconds())
+    _env_cap = _env_int("NO_PROGRESS_TOOL_IN_FLIGHT_MAX_SECONDS",
+                        int(base * _TOOL_IN_FLIGHT_MAX_FACTOR))
     return float(max(_env_cap, base))
 
 
@@ -214,7 +246,7 @@ def _age(now_epoch: float, ts) -> float | None:
 def classify_progress(*, now_epoch=None, since_epoch=None, threshold=None,
                       last_activity_at=None, last_tool_call_at=None,
                       last_reasoning_at=None, last_effective_progress_at=None,
-                      exemption_max_seconds=None) -> dict:
+                      exemption_max_seconds=None, tool_open_since=None) -> dict:
     _now = float(now_epoch) if now_epoch is not None else time.time()
     _thr = float(threshold) if threshold is not None else float(
         progress_stall_window_seconds())
@@ -222,11 +254,13 @@ def classify_progress(*, now_epoch=None, since_epoch=None, threshold=None,
         _thr = float(progress_stall_window_seconds())
     _cap = float(exemption_max_seconds) if exemption_max_seconds is not None else \
         reasoning_exemption_max(_thr)
+    _tool_cap = tool_in_flight_max(_thr)
 
     activity_age = _age(_now, last_activity_at)
     tool_age = _age(_now, last_tool_call_at)
     reasoning_age = _age(_now, last_reasoning_at)
     progress_age = _age(_now, last_effective_progress_at)
+    open_age = _age(_now, tool_open_since)
 
     if progress_age is None:
         effective_age = _age(_now, since_epoch)
@@ -239,6 +273,8 @@ def classify_progress(*, now_epoch=None, since_epoch=None, threshold=None,
         verdict, kind = PROGRESS_VERDICT_STALLED, STALL_NO_DATA
     elif effective_age < _thr:
         verdict, kind = PROGRESS_VERDICT_PROGRESS, ""
+    elif open_age is not None and open_age < _tool_cap:
+        verdict, kind = PROGRESS_VERDICT_TOOL_RUNNING, "tool_in_flight"
     elif reasoning_active and effective_age < _cap:
         verdict, kind = PROGRESS_VERDICT_REASONING_IDLE, "reasoning_exempted"
     elif reasoning_active:
@@ -258,6 +294,8 @@ def classify_progress(*, now_epoch=None, since_epoch=None, threshold=None,
         "progress_window_sec": _thr,
         "reasoning_exemption_max_sec": round(_cap),
         "reasoning_active": bool(reasoning_active),
+        "last_tool_open_sec": None if open_age is None else round(open_age),
+        "tool_in_flight_max_sec": round(_tool_cap),
     }
 
 
