@@ -22,6 +22,7 @@ domains/api）。
 """
 from __future__ import annotations
 
+import heapq
 import threading
 import time
 from dataclasses import dataclass
@@ -67,12 +68,22 @@ class WindowDeduper:
         self._lock = threading.Lock()
 
     def _evict_oldest(self) -> None:
-        """超过 ``max_keys`` 时淘汰窗口起点最早的 key（只丢状态，不触碰调用方数据）。"""
+        """超过 ``max_keys`` 时批量淘汰窗口起点最早的 key（只丢状态，不触碰调用方数据）。
+
+        Issue #6614 复审（O6）：原先 ``while len > max`` 每次插入都 ``min()`` 扫全表，
+        上限 65536 时插入路径是 O(n) 且持 deduper 锁。改为**一次批量淘汰**：超出部分
+        按「1/8 上限（至少 1 个）」一次性丢，后续插入均摊接近 O(1)；淘汰仍严格按
+        窗口起点先后，语义不变。
+        """
         if self.max_keys is None:
             return
-        while len(self._state) > self.max_keys:
-            oldest = min(self._state, key=lambda k: self._state[k][0])
-            self._state.pop(oldest, None)
+        _over = len(self._state) - self.max_keys
+        if _over <= 0:
+            return
+        _batch = min(len(self._state), max(_over, max(1, self.max_keys // 8)))
+        for _k in heapq.nsmallest(
+                _batch, self._state, key=lambda k: self._state[k][0]):
+            self._state.pop(_k, None)
 
     def note(self, key: str, now: Optional[float] = None) -> DedupeDecision:
         """记录一次事件并给出是否输出完整日志的判定。"""
