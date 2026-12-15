@@ -3020,8 +3020,8 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
 
 
 #: Issue #5434：持锁调用方触发的 drain 卸载到独立单线程执行器。
-#: 单线程保证 drain/派发串行（与 `_A2A_DRAIN_LOCK` 语义一致），且该线程不持有
-#: 调用方的 db_lock——等到锁释放后再补派，派发不再压在锁内。
+#: 单线程保证本执行器内 drain/派发串行；跨线程并发由抢占 UPDATE 保证同一 seq 只派发
+#: 一次，且该线程不持有调用方的 db_lock——等到锁释放后再补派，派发不再压在锁内。
 _DRAIN_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="a2a-drain")
 
 
