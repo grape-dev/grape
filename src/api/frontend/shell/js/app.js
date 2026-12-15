@@ -1672,12 +1672,16 @@ function loadEngineMeta() {
       r.orgId || (window._managedRepoOrgMap && window._managedRepoOrgMap[r.fullName])
       || localStorage.getItem('current_org_id') || ''
     );
-    if (!uid || !orgId || !r.name) { apply(fallbackRole === 'Maintainer'); return; }
-    var scope = 'org:' + orgId + '/repo:' + r.name;
-    API.get('/authz/effective?subject=' + encodeURIComponent('grape:' + uid)
-      + '&capability=' + encodeURIComponent('repo.settings.write')
-      + '&scope=' + encodeURIComponent(scope))
-      .then(function (res) { apply(!!(res && res.allow === true)); })
+    if (!uid) { apply(fallbackRole === 'Maintainer'); return; }
+    if (!orgId) { el.textContent = I18N.t('dashboard.member'); return; }
+    // 侧栏展示当前组织主角色（auth binding），自定义角色折叠 +N；不再用 is_admin 推导。
+    API.get('/authz/my-roles?org_id=' + encodeURIComponent(orgId))
+      .then(function (res) {
+        var primary = String((res && res.primary) || '');
+        if (!primary) { apply(fallbackRole === 'Maintainer'); return; }
+        var extra = Math.max(0, ((res.roles || []).length - 1));
+        el.textContent = (res.primary_name || primary) + (extra ? ' +' + extra : '');
+      })
       .catch(function () { apply(fallbackRole === 'Maintainer'); });
   }
 

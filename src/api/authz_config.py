@@ -211,6 +211,26 @@ def role_delete(role_id: str, org_id: str = "",
     return _run(run)
 
 
+@router.get("/my-roles")
+def my_roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
+    """当前用户在某组织的主角色 + 自定义角色（侧栏展示用，只读）。"""
+    def run():
+        if not org_id:
+            return {"primary": "", "roles": []}
+        subject_ref = f"grape:{user.get('id') or ''}"
+        bindings = authz_local.list_bindings(scope_ref=f"org:{org_id}", subject_ref=subject_ref)
+        active = [b for b in bindings if str(b.get("status") or "") == "active"]
+        codes = {str(b.get("bundle_code") or "") for b in active}
+        primary = next((c for c in ("org-owner", "org-admin", "org-member") if c in codes), "")
+        names = {str(r.get("code") or ""): str(r.get("name_zh") or r.get("code") or "")
+                 for r in authz_local.list_roles(org_id)}
+        roles = [{"code": c, "name": names.get(c, c)}
+                 for c in sorted(codes) if c and not c.startswith("key-")]
+        return {"primary": primary, "primary_name": names.get(primary, primary), "roles": roles}
+
+    return _run(run)
+
+
 @router.get("/my-bindings")
 def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
     """当前用户自己的有效绑定；登录即可读，不要求组织管理能力。"""

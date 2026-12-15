@@ -63,3 +63,24 @@ def test_owner_recovery_apply_and_refuse_when_owner_exists(tmp_path, monkeypatch
 
     again = _run("authz_recover_owner.py", args, env)
     assert again.returncode == 2, again.stderr
+
+
+def test_plugin_lint_declared_capability_passes(tmp_path):
+    manifest = {
+        "capabilities": [{
+            "code": "repo.code.read", "method": "GET", "path": "/api/plugin/demo/read",
+        }],
+        "routes": ["/api/plugin/demo/read"],
+    }
+    (tmp_path / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    res = _run("authz_plugin_lint.py", ["--dir", str(tmp_path), "--json"], dict(os.environ))
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout)["result"] == "PASS"
+
+
+def test_plugin_lint_unknown_code_fails(tmp_path):
+    manifest = {"capabilities": [{"code": "repo.code.nope", "path": "/api/plugin/x"}]}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    res = _run("authz_plugin_lint.py", ["--dir", str(tmp_path), "--json"], dict(os.environ))
+    assert res.returncode == 1
+    assert "UNKNOWN_CAPABILITY" in res.stdout
