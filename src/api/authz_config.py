@@ -211,6 +211,16 @@ def role_delete(role_id: str, org_id: str = "",
     return _run(run)
 
 
+@router.get("/my-bindings")
+def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
+    """当前用户自己的有效绑定；登录即可读，不要求组织管理能力。"""
+    def run():
+        subject_ref = f"grape:{user.get('id') or ''}"
+        return {"items": authz_local.list_bindings(subject_ref=subject_ref)}
+
+    return _run(run)
+
+
 @router.get("/bindings")
 def bindings(scope_ref: str = "", subject_ref: str = "",
              user: dict = Depends(get_current_user_or_api_key)):

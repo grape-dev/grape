@@ -380,9 +380,14 @@
           <div class="cd">
             <div class="cd-h">
               <h2>API Keys</h2>
-              <button class="bt bt-p ac__keybtn" @click="showCreateApiKey">
-                {{ t('generate_key_btn') }}
-              </button>
+              <div class="ac__keyactions">
+                <button class="bt bt-p ac__keybtn" @click="showCreateApiKey">
+                  {{ t('generate_key_btn') }}
+                </button>
+                <button class="bt bt-s bt-o ac__keybtn" @click="openPermissionSettings">
+                  {{ t('permission_settings_btn') }}
+                </button>
+              </div>
             </div>
             <div v-if="!apiKeys.length" class="tx t2 ac__keyempty">
               {{ t('no_api_keys_short') }}
@@ -401,6 +406,23 @@
               <button class="bt bt-s bt-r ac__revoke-btn" @click="revokeApiKey(k)">
                 {{ t('revoke') }}
               </button>
+            </div>
+          </div>
+        </template>
+
+        <template v-else-if="tab === 'permissions'">
+          <div class="cd">
+            <div class="cd-h">
+              <h2>{{ t('my_permissions_title') }}</h2>
+            </div>
+            <div v-if="!myPermissions.length" class="tx t2 ac__keyempty">
+              {{ t('my_permissions_empty') }}
+            </div>
+            <div v-for="b in myPermissions" :key="b.id || (b.bundle_code + b.scope_ref)" class="ac__keyrow">
+              <div class="ac__flex1 ac__min0">
+                <div class="ac__keyname">{{ b.bundle_code }}</div>
+                <div class="ac__keymeta">{{ b.scope_ref }}</div>
+              </div>
             </div>
           </div>
         </template>
@@ -530,6 +552,10 @@ const DEFAULTS = {
   llm_tab: 'LLM 凭据',
   appearance_tab: '外观',
   apikeys_tab: 'API Keys',
+  permissions_tab: '我的权限',
+  permission_settings_btn: '权限设置',
+  my_permissions_title: '我的权限',
+  my_permissions_empty: '当前组织没有生效的角色绑定',
   basic_info: '基本信息',
   username: '用户名',
   email_label: '邮箱',
@@ -655,6 +681,7 @@ const tabs = [
   { id: 'llm', label: t('llm_tab') },
   { id: 'appearance', label: t('appearance_tab') },
   { id: 'apikeys', label: 'API Keys' },
+  { id: 'permissions', label: t('permissions_tab') },
 ]
 const tab = ref('profile')
 const tabLoading = ref(false)
@@ -2244,7 +2271,26 @@ function loadTab() {
     lang.value = G.I18N ? G.I18N.getLang() : G.window.localStorage.getItem('grapeLang') || 'zh'
   } else if (tab.value === 'apikeys') {
     loadApiKeys()
+  } else if (tab.value === 'permissions') {
+    loadMyPermissions()
   }
+}
+function openPermissionSettings() {
+  G.app.nav('permissions', 'personal')
+}
+const myPermissions = ref([])
+function loadMyPermissions() {
+  tabLoading.value = true
+  tabError.value = ''
+  G.API.get('/authz/my-bindings')
+    .then(function (d) {
+      myPermissions.value = (d && d.items) || []
+      tabLoading.value = false
+    })
+    .catch(function (e) {
+      tabError.value = e.message || t('load_failed')
+      tabLoading.value = false
+    })
 }
 function loadApiKeys() {
   tabLoading.value = true
@@ -2624,6 +2670,10 @@ onMounted(function () {
   background: var(--a);
   color: var(--on-accent);
   border-color: var(--a);
+}
+.ac__keyactions {
+  display: flex;
+  gap: 8px;
 }
 .ac__keybtn {
   font-size: 12px;

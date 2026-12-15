@@ -62,6 +62,15 @@
               </div>
               <div class="org__meta">{{ detail.slug || '' }}</div>
             </div>
+            <AGButton
+              v-if="canPermissionSettings"
+              class="org__permbtn"
+              variant="plain"
+              size="sm"
+              @click="openPermissionSettings"
+            >
+              {{ t('detail.permission_settings') }}
+            </AGButton>
           </div>
           <div class="org__desc-block">
             <div class="org__desc-label">{{ t('detail.description_label') }}</div>
@@ -1032,7 +1041,13 @@ const orgAccessCache = new Map()
 let orgAccessGeneration = 0
 const canManageMembers = computed(() => orgAccess.value['org.member.grant'] === VISIBLE)
 const canGrantRoles = computed(() => orgAccess.value['org.role.grant'] === VISIBLE)
+const canPermissionSettings = computed(() => canGrantRoles.value || canManageMembers.value)
 const customRoles = ref([])
+function openPermissionSettings() {
+  if (!detailId.value) return
+  try { G.window.localStorage.setItem('current_org_id', String(detailId.value)) } catch (e) { /* ignore */ }
+  G.app.nav('permissions', 'org')
+}
 const canRemoveMember = computed(() => orgAccess.value['org.member.remove'] === VISIBLE)
 const canEditOrg = computed(() => orgAccess.value['org.settings.write'] === VISIBLE)
 const canDeleteOrg = computed(() => orgAccess.value['org.settings.delete'] === VISIBLE)
@@ -2694,6 +2709,9 @@ if (props.initialCreate && !props.initialDetailId) {
   align-items: center;
   gap: var(--s-3);
   margin-bottom: var(--s-3);
+}
+.org__permbtn {
+  margin-left: auto;
 }
 .org__dicon {
   width: 48px;
