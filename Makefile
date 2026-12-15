@@ -23,7 +23,7 @@ DOMAINS ?= arch contracts kernel insight api mgmt runtime
 # （默认 HEAD 会造成空 diff 静默通过——D6② 禁止形态，故不给默认值）
 GATE_ARGS ?=
 
-.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-incremental
+.PHONY: help install install-dev install-all test test-fast test-domains test-js run sync-skills lint clean docker deploy-preflight test-incremental install-worker
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -61,10 +61,17 @@ test-domains: ## Run tests per domain in isolated processes (stable order; see t
 		$(TEST_PYTHON) -m pytest tests/$$d -q --continue-on-collection-errors || rc=1; \
 	done; exit $$rc
 
-test-js: ## Run the node test suite (tests/js/**) — 此前无执行入口（复审 N-4）
-	@rc=0; for f in tests/js/test_*.js; do \
-		echo "== $$f"; node "$$f" >/dev/null || { rc=1; echo "FAILED: $$f"; }; \
-	done; exit $$rc
+test-js: ## Run the node test suite (tests/js/**, tests/api/js/**)
+	@rc=0; n=0; for f in tests/js/test_*.js tests/api/js/test_*.js; do \
+		[ -f "$$f" ] || continue; \
+		echo "== $$f"; n=$$((n + 1)); \
+		node "$$f" >/dev/null || { rc=1; echo "FAILED: $$f"; }; \
+	done; \
+	if [ "$$n" -eq 0 ]; then \
+		echo "test-js: 未匹配到任何 JS 用例（glob 失配，禁止静默通过）" >&2; \
+		exit 1; \
+	fi; \
+	exit $$rc
 
 test-fast: ## Run pytest (fast: skip slow/e2e markers)
 	$(PYTHON) -m pytest tests/ -v -m "not e2e_ui and not atomic"

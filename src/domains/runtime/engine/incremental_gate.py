@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass, field
+from typing import Iterable
 
 __all__ = [
     "ALWAYS_GUARD_PYTEST_TARGETS",
     "UNCOVERED_ANNOTATION",
+    "FULL_FALLBACK_ANNOTATION",
     "GATE_LINT_COMMAND",
     "GatePlan",
     "PathMapping",
@@ -49,6 +51,10 @@ GATE_LINT_COMMAND = "make lint"
 
 UNCOVERED_ANNOTATION = "未覆盖域，存在漏检可能"
 
+#: 全量业务回退时未映射路径仍存于 uncovered_paths，必须说明其已被回退覆盖，
+#: 否则「有未覆盖路径却不标注」与安全子集回落语义不一致。
+FULL_FALLBACK_ANNOTATION = "未映射路径已由全量业务回退覆盖（--full-business-fallback）"
+
 #: 变更路径前缀 → 业务域（tests/ 目录）。tests/<domain> 同域收敛也走这张表的反查。
 _PATH_DOMAIN_RULES: tuple[tuple[str, str], ...] = (
     ("src/domains/mgmt/", "tests/mgmt"),
@@ -79,12 +85,13 @@ _TESTJS_TRIGGERS = ("tests/js/", "tests/api/js/")
 
 @dataclass
 class PathMapping:
-    """单条变更路径的映射结论：业务域 + 未映射/触发标记。"""
+    """单条变更路径的映射结论：业务域 + 自执行目标 + 未映射/触发标记。"""
 
     domains: list[str] = field(default_factory=list)
     uncovered: bool = False
     test_js: bool = False
     deploy_preflight: bool = False
+    self_test_targets: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -93,6 +100,7 @@ class GatePlan:
 
     guard_pytest_targets: list[str] = field(default_factory=list)
     business_domains: list[str] = field(default_factory=list)
+    self_test_targets: list[str] = field(default_factory=list)
     run_lint: bool = True
     run_test_js: bool = False
     run_deploy_preflight: bool = False
@@ -105,6 +113,7 @@ class GatePlan:
         return {
             "guard_pytest_targets": list(self.guard_pytest_targets),
             "business_domains": list(self.business_domains),
+            "self_test_targets": list(self.self_test_targets),
             "run_lint": self.run_lint,
             "run_test_js": self.run_test_js,
             "run_deploy_preflight": self.run_deploy_preflight,
@@ -113,6 +122,13 @@ class GatePlan:
             "annotations": list(self.annotations),
             "coverage_map": dict(self.coverage_map),
         }
+
+
+def _is_test_module(path: str) -> bool:
+    """``tests/`` 下的 ``test_*.py`` 是可独立执行的 pytest 目标（根级与任意子目录）。"""
+    if not path.startswith("tests/") or not path.endswith(".py"):
+        return False
+    return path.rsplit("/", 1)[-1].startswith("test_")
 
 
 def _map_one(path: str) -> PathMapping:
@@ -133,7 +149,11 @@ def _map_one(path: str) -> PathMapping:
             return PathMapping([domain])
     if path.startswith("src/domains/contracts/"):
         return PathMapping([])          # 守卫集已含 tests/contracts
-    return PathMapping([], uncovered=True)  # 无映射（docs/、configs/、未知路径）
+    if _is_test_module(path):
+        # 域目录外的测试文件（根级 45 个 test_*.py、tests/e2e 等）自身即最小执行目标：
+        # 相对 make test 全量只收敛到自身，不产生「变更了却完全不执行」的静默面。
+        return PathMapping([], self_test_targets=[path])
+    return PathMapping([], uncovered=True)  # 无映射（docs/、configs/、共享支撑文件）
 
 
 _FULL_BUSINESS_DOMAINS = (
@@ -141,7 +161,19 @@ _FULL_BUSINESS_DOMAINS = (
 )
 
 
-def plan_gate(changed_paths, *, full_business_fallback: bool = False) -> GatePlan:
+def _dedupe(items: Iterable[str]) -> list[str]:
+    """保序去重（tests/contracts 双路径命中时只留一次）。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def plan_gate(changed_paths: Iterable[str] | None, *,
+              full_business_fallback: bool = False) -> GatePlan:
     """变更清单 → 门禁执行计划。
 
     - 守卫集始终全量（D6①）；域收敛只作用于业务用例。
@@ -153,27 +185,34 @@ def plan_gate(changed_paths, *, full_business_fallback: bool = False) -> GatePla
         full_business_fallback=full_business_fallback,
     )
     domains: list[str] = []
+    self_targets: list[str] = []
     for path in changed_paths or []:
         mapping = _map_one(path)
         if mapping.uncovered:
             plan.uncovered_paths.append(path)
             plan.coverage_map[path] = "安全子集（无域映射）"
+        elif mapping.self_test_targets:
+            self_targets.extend(mapping.self_test_targets)
+            plan.coverage_map[path] = "自身执行"
         else:
-            plan.coverage_map[path] = ",".join(mapping.domains) if mapping.domains else "守卫集（始终必跑）"
+            # 标注必须说出真实执行路径（test-js / preflight 不是守卫集）
+            labels = list(mapping.domains)
+            if mapping.test_js:
+                labels.append("test-js")
+            if mapping.deploy_preflight:
+                labels.append("deploy-preflight")
+            plan.coverage_map[path] = ",".join(labels) if labels else "守卫集（始终必跑）"
         domains.extend(mapping.domains)
         plan.run_test_js = plan.run_test_js or mapping.test_js
         plan.run_deploy_preflight = plan.run_deploy_preflight or mapping.deploy_preflight
     if plan.uncovered_paths:
         if full_business_fallback:
             domains.extend(_FULL_BUSINESS_DOMAINS)
+            plan.annotations.append(FULL_FALLBACK_ANNOTATION)
         else:
             plan.annotations.append(UNCOVERED_ANNOTATION)
-    # 去重保序（tests/contracts 双路径时只留一次）
-    seen: set[str] = set()
-    for domain in domains:
-        if domain not in seen:
-            seen.add(domain)
-            plan.business_domains.append(domain)
+    plan.business_domains = _dedupe(domains)
+    plan.self_test_targets = _dedupe(self_targets)
     if plan.run_deploy_preflight and _DEPLOY_CONTRACT_GUARD not in plan.guard_pytest_targets:
         plan.guard_pytest_targets.append(_DEPLOY_CONTRACT_GUARD)
     return plan
@@ -189,8 +228,11 @@ def build_gate_commands(plan: GatePlan) -> list[str]:
     if plan.run_lint:
         commands.append(GATE_LINT_COMMAND)
     pytest_cmd = f'"{sys.executable}" -m pytest -q'
-    targets = list(plan.guard_pytest_targets)
-    targets.extend(d for d in plan.business_domains if d not in plan.guard_pytest_targets)
+    targets: list[str] = []
+    for target in (*plan.guard_pytest_targets, *plan.business_domains,
+                   *plan.self_test_targets):
+        if target not in targets:
+            targets.append(target)
     for target in targets:
         commands.append(f"{pytest_cmd} {target}")
     if plan.run_test_js:
@@ -221,19 +263,44 @@ def classify_exit(rc: int, *, batch_kind: str = "pytest") -> str:
     return "fail"
 
 
-def attribute_failures(failures, baseline) -> dict:
-    """失败用例集合 → 三类归因（新增 / 基线既有 / 资源不足批次由执行层追加）。"""
+def attribute_failures(failures: Iterable[str] | None,
+                       baseline: Iterable[str] | None) -> dict:
+    """失败用例集合 → 用例级归因（新增 / 基线既有）。
+
+    资源不足只存在于执行层的 ``batches``（单一来源）：它按批计、不是用例 id，
+    混进用例归因会让「新增失败数」被批名污染。
+    """
     baseline_set = set(baseline or [])
     failures_set = set(failures or [])
     return {
         "new": sorted(failures_set - baseline_set),
         "baseline_existing": sorted(failures_set & baseline_set),
-        "resource_batches": [],
     }
 
 
+def _render_execution_progress(batches: dict) -> list[str]:
+    """按批（域）已完成 / 未执行清单——预算耗尽时验收要求同时列出两侧。"""
+    executed = list(batches.get("executed") or [])
+    pending = list(batches.get("resource_pending") or [])
+    lines = ["\n### 执行进度（按批/域）"]
+    if executed:
+        lines.append(f"- 已完成（{len(executed)}）：")
+        lines.extend(f"  - {c}" for c in executed)
+    else:
+        lines.append("- 已完成：无")
+    if pending:
+        for batch, remaining in pending:
+            lines.append(f"- 资源不足批：{batch}")
+            if remaining:
+                lines.append("  - 未执行：")
+                lines.extend(f"    - {c}" for c in remaining)
+    else:
+        lines.append("- 未执行：无")
+    return lines
+
+
 def render_conclusion(plan: GatePlan, attribution: dict, batches: dict) -> str:
-    """结论人读摘要：约束集 + 覆盖映射 + 三类归因 + 未覆盖标注。"""
+    """结论人读摘要：约束集 + 覆盖映射 + 执行进度 + 归因 + 未覆盖标注。"""
     lines = ["## PR 增量门禁结论（Issue #6882）"]
     lines.append("\n### 始终必跑守卫集（不受域收敛影响）")
     lines.append(f"- {GATE_LINT_COMMAND}")
@@ -242,6 +309,9 @@ def render_conclusion(plan: GatePlan, attribution: dict, batches: dict) -> str:
     if plan.business_domains:
         lines.append("\n### 变更域收敛（仅业务用例）")
         lines.append(", ".join(plan.business_domains))
+    if plan.self_test_targets:
+        lines.append("\n### 变更测试文件自执行")
+        lines.extend(f"- pytest {t}" for t in plan.self_test_targets)
     if plan.run_test_js:
         lines.append("\n- make test-js（前端/静态资源变更触发）")
     if plan.run_deploy_preflight:
@@ -249,15 +319,15 @@ def render_conclusion(plan: GatePlan, attribution: dict, batches: dict) -> str:
     lines.append("\n### 覆盖映射")
     for path, mapped in plan.coverage_map.items():
         lines.append(f"- {path} → {mapped}")
+    lines.extend(_render_execution_progress(batches))
     lines.append("\n### 归因")
     lines.append(f"- 新增失败（{len(attribution.get('new') or [])}）：")
     lines.extend(f"  - {t}" for t in attribution.get("new") or [])
     lines.append(f"- 基线既有失败（{len(attribution.get('baseline_existing') or [])}）：")
     lines.extend(f"  - {t}" for t in attribution.get("baseline_existing") or [])
-    resource = attribution.get("resource_batches") or []
+    resource = [b for b, _ in (batches.get("resource_pending") or [])]
     lines.append(f"- 资源不足批次（rc=2 / oom-kill / 预算耗尽，{len(resource)}）：")
-    lines.extend(f"  - {b}（未执行：{','.join(pending)}）"
-                  for b, pending in (batches.get("resource_pending") or []))
+    lines.extend(f"  - {b}" for b in resource)
     lines.extend(f"- {a}" for a in plan.annotations)
     if not plan.uncovered_paths:
         lines.append("\n- 未覆盖域：无")
@@ -269,8 +339,10 @@ def to_test_evidence(plan: GatePlan, attribution: dict, batches: dict, *,
                      baseline_confirmed: bool = False) -> dict:
     """归因结论 → ``TestEvidenceRecord.to_dict()`` 兼容 dict（plan.md 评审侧衔接）。
 
-    三类归因直接落 categories；execution_log 携带 render_conclusion 全文摘要，
-    供既有 PR 描述 / QA 报告渲染 seam（merge_report_section）直接引用。
+    categories 只放用例级归因（新增 / 基线既有）；资源不足是批级信号，放独立
+    ``resource_batches`` 键，不进 categories——否则会以 ``subset_of=added`` 混入
+    新增失败统计。execution_log 携带 render_conclusion 全文，供既有 PR 描述 /
+    QA 报告渲染 seam（merge_report_section）直接引用。
     """
     new_ids = sorted(attribution.get("new") or [])
     existing_ids = sorted(attribution.get("baseline_existing") or [])
@@ -280,8 +352,6 @@ def to_test_evidence(plan: GatePlan, attribution: dict, batches: dict, *,
          "method_ids": new_ids, "subset_of": "added"},
         {"name": "基线既有失败", "count": len(existing_ids),
          "method_ids": existing_ids, "subset_of": "existing"},
-        {"name": "资源不足批次", "count": len(resource),
-         "method_ids": resource, "subset_of": "added"},
     ]
     total = len(new_ids) + len(existing_ids)
     return {
@@ -291,6 +361,8 @@ def to_test_evidence(plan: GatePlan, attribution: dict, batches: dict, *,
         "generated_at": generated_at,
         "baseline_status": "confirmed" if baseline_confirmed else "unconfirmed",
         "total": total,
+        "resource_batches": resource,
+        "executed": list(batches.get("executed") or []),
         "case_count": total,
         "existing": len(existing_ids),
         "added": len(new_ids),

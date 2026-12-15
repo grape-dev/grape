@@ -3,7 +3,7 @@
 """PR 增量门禁执行入口（Issue #6882）。
 
 按变更文件映射分批执行（守卫集始终全量，域收敛只作用于业务用例），分域施加
-超时/内存预算，产出三类归因结论（新增失败 / 基线既有失败 / 资源不足）。
+超时/内存预算，产出归因结论（新增失败 / 基线既有失败 / 资源不足）。
 
 用法：
     python scripts/pr_incremental_gate.py --base origin/dev --head HEAD
@@ -24,12 +24,12 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
 
 _REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, _REPO_ROOT)
 
 from src.domains.runtime.engine.incremental_gate import (  # noqa: E402
-    GATE_LINT_COMMAND,
     attribute_failures,
     build_gate_commands,
     classify_exit,
@@ -62,7 +62,7 @@ def _run_batch(command: str, timeout: int | None, mem_limit_mb: int | None) -> t
     if mem_limit_mb:
         command = f"ulimit -v {mem_limit_mb * 1024}; {command}"
     proc = subprocess.run(command, shell=True, cwd=_REPO_ROOT,
-                           capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=timeout)
     return proc.returncode, (proc.stdout + proc.stderr)
 
 
@@ -86,7 +86,62 @@ def _load_baseline(path: str | None) -> list[str]:
     return [str(t) for t in data]
 
 
-def main(argv: list[str] | None = None) -> int:
+@dataclass
+class _RunState:
+    """执行态：已执行批、失败用例、资源不足批及其未执行清单（唯一来源）。"""
+
+    commands: list[str]
+    executed: list[str] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+    resource_pending: list[tuple[str, list[str]]] = field(default_factory=list)
+
+    def remaining(self) -> list[str]:
+        return [c for c in self.commands if c not in self.executed]
+
+    def to_batches(self) -> dict:
+        return {"executed": list(self.executed),
+                "resource_pending": [(b, p) for b, p in self.resource_pending]}
+
+
+def _classify_batch(command: str, rc: int) -> str:
+    """make 批（lint / test-js / deploy-preflight）出错退出码恰为 2，与 pytest 批
+    rc=2（内部/收集错误）语义不同——按 make 口径归失败，避免把守卫失败掩盖成资源不足。"""
+    return classify_exit(rc, batch_kind="make" if command.startswith("make ") else "pytest")
+
+
+def _record_batch(state: _RunState, command: str, rc: int | None, log: str) -> None:
+    """登记单批结论。
+
+    ``rc=None`` 表示单批超时：该批已尝试，先计入已执行，再按资源不足登记其后的
+    未执行批——否则它会被后来的批重复列进 pending。
+    """
+    state.executed.append(command)
+    kind = "resource" if rc is None else _classify_batch(command, rc)
+    if kind == "resource":
+        state.resource_pending.append((command, state.remaining()))
+    elif rc != 0:
+        ids = _parse_test_ids(log)
+        # 不可解析的失败批也必须留痕，否则失败被静默吞掉、退出码仍为 0
+        state.failures.extend(ids or [f"{command}:rc={rc}"])
+
+
+def _execute_commands(state: _RunState, *, timeout_domain: int | None,
+                      mem_limit_mb: int | None, timeout_total: int | None) -> None:
+    started = time.monotonic()
+    for command in state.commands:
+        if timeout_total is not None and time.monotonic() - started >= timeout_total:
+            # 总预算耗尽：该批及其后全部未执行批只登记一次，不逐批重复登记
+            state.resource_pending.append((command, state.remaining()))
+            return
+        try:
+            rc, log = _run_batch(command, timeout_domain, mem_limit_mb)
+        except subprocess.TimeoutExpired:
+            _record_batch(state, command, None, "")
+            continue
+        _record_batch(state, command, rc, log)
+
+
+def _parse_args(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(description="PR incremental gate (Issue #6882)")
     parser.add_argument("--base", default=None, help="基线引用（默认取 --files-from）")
     parser.add_argument("--head", default="HEAD")
@@ -100,105 +155,68 @@ def main(argv: list[str] | None = None) -> int:
                         help="无映射时执行全部业务域（替代安全子集回落）")
     parser.add_argument("--dry-run", action="store_true", help="只输出执行计划与命令清单")
     parser.add_argument("--json-out", default=None, help="结论 JSON 落盘路径")
-    args = parser.parse_args(argv)
+    return parser, parser.parse_args(argv)
 
+
+def _collect_changed(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[str]:
     if args.files_from:
         with open(args.files_from, encoding="utf-8") as fh:
-            changed = [line.strip() for line in fh if line.strip()]
-    elif args.base:
-        if args.base == args.head:
-            # --base HEAD --head HEAD → 空 diff 静默通过（D6② 禁止形态）
-            parser.error("--base 与 --head 相同（空 diff）；传 GATE_BASE=origin/<合入分支>")
-        changed = collect_changed_files(args.base, args.head)
-    else:
+            return [line.strip() for line in fh if line.strip()]
+    if not args.base:
         parser.error("需要 --base 或 --files-from 之一提供变更清单")
+    if args.base == args.head:
+        # --base HEAD --head HEAD → 空 diff 静默通过（D6② 禁止形态）
+        parser.error("--base 与 --head 相同（空 diff）；传 GATE_BASE=origin/<合入分支>")
+    return collect_changed_files(args.base, args.head)
 
-    plan = plan_gate(changed, full_business_fallback=args.full_business_fallback)
+
+def _write_json(path: str | None, payload: dict) -> None:
+    if not path:
+        return
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser, args = _parse_args(argv)
+    plan = plan_gate(_collect_changed(parser, args),
+                     full_business_fallback=args.full_business_fallback)
     commands = build_gate_commands(plan)
 
     if args.dry_run:
         print(render_conclusion(plan, {}, {}))
         print("\n### 执行命令清单")
         print("\n".join(f"- {cmd}" for cmd in commands))
-        if args.json_out:
-            with open(args.json_out, "w", encoding="utf-8") as fh:
-                json.dump({"plan": plan.to_dict(), "commands": commands},
-                          fh, ensure_ascii=False, indent=2)
+        _write_json(args.json_out, {"plan": plan.to_dict(), "commands": commands})
         return EXIT_PASS
 
-    baseline = _load_baseline(args.baseline_failures)
-    failures: list[str] = []
-    resource_batches: list[tuple[str, list[str]]] = []
-    executed: list[str] = []
-    started = time.monotonic()
+    state = _RunState(commands)
+    _execute_commands(state, timeout_domain=args.timeout_domain,
+                      mem_limit_mb=args.mem_limit_mb, timeout_total=args.timeout_total)
 
-    def _remaining_commands() -> list[str]:
-        return [c for c in commands if c not in executed]
-
-    def _out_of_budget() -> bool:
-        return args.timeout_total is not None and \
-            time.monotonic() - started >= args.timeout_total
-
-    if plan.run_lint:
-        rc, log = _run_batch(GATE_LINT_COMMAND, args.timeout_domain, args.mem_limit_mb)
-        executed.append(GATE_LINT_COMMAND)
-        # make 批按 lint 口径分类：rc=2 是构建/守卫错误（失败），不归资源不足
-        if classify_exit(rc, batch_kind="lint") == "resource":
-            resource_batches.append((GATE_LINT_COMMAND, _remaining_commands()))
-        elif rc != 0:
-            failures.extend(_parse_test_ids(log))
-            failures.append(f"{GATE_LINT_COMMAND}:rc={rc}")
-
-    for command in (c for c in commands if c not in executed):
-        if _out_of_budget():
-            # 总预算耗尽只登记一次（pending 清单已含全部未执行批，break 防逐批重复登记）
-            resource_batches.append((command, _remaining_commands()))
-            break
-        try:
-            rc, log = _run_batch(command, args.timeout_domain, args.mem_limit_mb)
-        except subprocess.TimeoutExpired:
-            resource_batches.append((command, _remaining_commands()))
-            continue
-        executed.append(command)
-        kind = classify_exit(rc, batch_kind="pytest")
-        if kind == "resource":
-            resource_batches.append((command, _remaining_commands()))
-        elif rc != 0:
-            ids = _parse_test_ids(log)
-            if ids:
-                failures.extend(ids)
-            else:
-                # 不可解析的失败批也必须留痕，否则失败被静默吞掉、退出码仍为 0
-                failures.append(f"{command}:rc={rc}")
-
-    attribution = attribute_failures(failures, baseline)
-    attribution["resource_batches"] = [b for b, _ in resource_batches]
-    batches = {"resource_pending": [(b, p) for b, p in resource_batches]}
+    attribution = attribute_failures(state.failures, _load_baseline(args.baseline_failures))
+    batches = state.to_batches()
     summary = render_conclusion(plan, attribution, batches)
     print(summary)
+
     commit_sha = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"],
         capture_output=True, text=True, cwd=_REPO_ROOT, check=True).stdout.strip()
-    evidence = to_test_evidence(
-        plan, attribution, batches,
-        commit_sha=commit_sha,
-        baseline_confirmed=bool(args.baseline_failures),
-    )
     result = {
         "plan": plan.to_dict(),
         "commands": commands,
-        "executed": executed,
+        "executed": state.executed,
         "attribution": attribution,
-        "resource_pending": [{"batch": b, "pending": p} for b, p in resource_batches],
-        "test_evidence": evidence,
+        "resource_pending": [{"batch": b, "pending": p} for b, p in state.resource_pending],
+        "test_evidence": to_test_evidence(
+            plan, attribution, batches, commit_sha=commit_sha,
+            baseline_confirmed=bool(args.baseline_failures)),
         "summary": summary,
     }
-    if args.json_out:
-        with open(args.json_out, "w", encoding="utf-8") as fh:
-            json.dump(result, fh, ensure_ascii=False, indent=2)
+    _write_json(args.json_out, result)
     if attribution["new"]:
         return EXIT_NEW_FAILURE
-    if resource_batches:
+    if state.resource_pending:
         return EXIT_RESOURCE
     return EXIT_PASS
 
