@@ -303,8 +303,13 @@ function save() {
 
 function unhost() {
   const fullName = repo.value.fullName
+  // 清理范围只有一个来源（settings.host.unhost_warning）：确认弹窗把区块警告整段带进来，
+  // 避免弹窗与警告页各存一份清单后漂移（弹窗遮住区块警告，只按弹窗确认的人会漏项）。
   G.app.showConfirm(
-    t('settings.host.confirm_remove', { name: fullName }),
+    t('settings.host.confirm_remove', {
+      name: fullName,
+      scope: t('settings.host.unhost_warning')
+    }),
     function () {
       G.API.post('/repos/remove', { full_name: fullName, repo_key: _repoKey(), provider: _repoProvider() })
         .then(() => {

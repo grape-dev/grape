@@ -11,7 +11,8 @@
  *   5. 确认文案先讲清后果：confirm_remove 覆盖清空范围 + 不可恢复 + 谨慎操作；
  *   6. zh/en 的 unhost_warning 覆盖完整影响范围（与 FAQ 指向一致）；
  *   7. FAQ 源文件与生成的 help.html 均只声明「项目设置」入口，且不再要求输入仓库名；
- *   8. 本清单条数与 check() 个数一致（CS2-05 防复发）。
+ *   8. showPrompt 的全部插值（title/placeholder/value/取消与确认文案）均经 _esc；
+ *   9. 本清单条数与 check() 个数一致（防「注释与代码脱节」复发）。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -110,18 +111,31 @@ check('项目设置解除托管走 showConfirm 且不要求输入仓库名', fun
   assert.ok(/\{ danger: true \}/.test(body), '不可恢复动作应保留危险色强调');
 });
 
-check('解除托管确认文案先讲清后果（清空范围 + 不可恢复）', function () {
+check('确认文案复用区块警告的范围清单（单源，不各存一份）', function () {
   const zhMsg = ZH_SETTINGS.host.confirm_remove || '';
   const enMsg = EN_SETTINGS.host.confirm_remove || '';
-  for (const m2 of ['需求中心', '流水线', '项目知识基线', '不可恢复', '谨慎操作']) {
-    assert.ok(zhMsg.includes(m2), `confirm_remove[zh] 应包含 ${m2}`);
-  }
-  for (const m2 of ['Issues Center', 'pipeline', 'knowledge baseline', 'cannot be undone']) {
-    assert.ok(enMsg.includes(m2), `confirm_remove[en] 应包含 ${m2}`);
-  }
+  assert.ok(zhMsg.includes('{{name}}'), 'confirm_remove[zh] 应带仓库名占位');
+  assert.ok(zhMsg.includes('{{scope}}') && zhMsg.includes('谨慎操作'),
+    'confirm_remove[zh] 应引用 {{scope}} 并保留谨慎操作提示');
+  assert.ok(enMsg.includes('{{name}}') && enMsg.includes('{{scope}}'), 'confirm_remove[en] 同构');
+  const m = SETTINGS.match(/function unhost\(\)\s*\{[\s\S]*?\n\}/);
+  const body = m ? m[0] : '';
+  assert.ok(/scope:\s*t\('settings\.host\.unhost_warning'\)/.test(body),
+    '弹窗的 scope 必须取自 settings.host.unhost_warning（清理范围单源）');
   for (const k of ['unhost_prompt_title', 'unhost_prompt_message', 'unhost_prompt_placeholder', 'unhost_name_mismatch']) {
     assert.ok(!(k in (ZH_SETTINGS.host || {})), `确认弹窗回退后不应残留输入式词条：${k}`);
   }
+});
+
+check('showPrompt 的全部插值都经 _esc（XSS 加固不回退）', function () {
+  const m = APP_JS.match(/function showPrompt\(opts\)\s*\{[\s\S]*?\n  \}/);
+  const body = m ? m[0] : '';
+  assert.ok(body, 'app.js 应保留 showPrompt');
+  for (const field of ['o.title', 'o.placeholder', 'o.value', 'o.cancelText', 'o.confirmText']) {
+    const escaped = new RegExp('_esc\\([^)]*' + field.replace('.', '\\.'));
+    assert.ok(escaped.test(body), `${field} 必须经 _esc 再进 innerHTML`);
+  }
+  assert.ok(!/o\.message/.test(body), 'showPrompt 不应重新引入未使用的 message 选项');
 });
 
 check('设置页警告覆盖完整影响范围（与 FAQ 指向一致）', function () {
@@ -148,7 +162,7 @@ check('FAQ 与 help.html 仅保留项目设置入口', function () {
   assert.ok(!/完整仓库名/.test(HELP_HTML), 'help.html 生成物不应再要求输入完整仓库名');
 });
 
-check('顶部清单与 check() 数量一致（CS2-05 防复发）', function () {
+check('顶部清单与 check() 数量一致', function () {
   const bullets = (SELF.match(/^ \* {3}\d+\. /gm) || []).length;
   const checks = (SELF.match(/^check\('/gm) || []).length;
   assert.strictEqual(bullets, checks, '顶部清单条数必须等于 check() 个数');
