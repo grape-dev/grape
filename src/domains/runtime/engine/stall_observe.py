@@ -538,9 +538,9 @@ def evaluate_stall(snapshot: Dict[str, Any], *, threshold_sec: float,
     _ep = snapshot.get("effective_progress") or {}
     _reasoning_age = _ep.get("last_reasoning_sec")
     if _reasoning_age is not None:
-        from src.domains.runtime.engine import liveness as _lv2
         if (float(_reasoning_age) < float(threshold_sec)
-                and float(silent) < float(_lv2.reasoning_exemption_max(threshold_sec))):
+                and float(silent) < float(
+                    _liveness_module.reasoning_exemption_max(threshold_sec))):
             out["signal"] = "reasoning still streaming (bounded exemption)"
             return out
     # Issue #6614：工具在飞期间没有新进展是正常的（长命令/长终端输出），在读侧
