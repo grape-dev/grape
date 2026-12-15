@@ -45,6 +45,9 @@ _DB_LOG_ENABLED = os.environ.get("OBS_LOG_DB", "1").strip() not in ("0", "false"
 
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 
+# 检索条件：SQL 片段 + 该条件自己的参数（一个条件可承载多个参数，如 repo_key IN (?,…)）
+_Cond = Tuple[str, Tuple[Any, ...]]
+
 # 只打码"凭据类"，不动 IP/主机名：设备 IP 在设备页本来就对用户可见，打掉反而没法排障
 _TOKEN_RES = [
     re.compile(r"\b(grape_|gcw_|rta_|tk_|ghp_|glpat-)[A-Za-z0-9_\-]{6,}"),
@@ -318,35 +321,29 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
     offset = max(0, int(offset or 0))
     ph = ",".join("?" * len(visible))
-    where = [f"repo_key IN ({ph})"]
-    params: List[Any] = sorted(visible)
-    # task_id 条件的位置标记：coverage / untagged 判定按位置剔除该条件
-    # （与 where 写法解耦，见 _scope_where_params）。
+    # 条件以 (sql, params) 成对建模：一个条件可承载多个参数（repo_key IN 一项即 N 个），
+    # coverage / untagged 要整条剔除 task_id 条件，成对建模才剔得准（见 _scope_where_params）。
+    conds: List[_Cond] = [(f"repo_key IN ({ph})", tuple(sorted(visible)))]
     task_cond_idx: Optional[int] = None
     if level:
         lv = level.strip().upper()
         if lv in ("WARNING", "ERROR", "CRITICAL"):
-            where.append("level=?")
-            params.append(lv)
+            conds.append(("level=?", (lv,)))
     if source:
-        where.append("source=?")
-        params.append(source)
+        conds.append(("source=?", (source,)))
     if task_id:
-        task_cond_idx = len(where)
-        where.append("task_id=?")
-        params.append(task_id)
+        task_cond_idx = len(conds)
+        conds.append(("task_id=?", (task_id,)))
     if trace_id:
-        where.append("trace_id=?")
-        params.append(trace_id)
+        conds.append(("trace_id=?", (trace_id,)))
     if q:
-        where.append("msg LIKE ?")
-        params.append(f"%{q}%")
+        conds.append(("msg LIKE ?", (f"%{q}%",)))
     if since:
-        where.append("ts >= ?")
-        params.append(since)
+        conds.append(("ts >= ?", (since,)))
     if until:
-        where.append("ts <= ?")
-        params.append(until)
+        conds.append(("ts <= ?", (until,)))
+    where = [sql for sql, _ in conds]
+    params: List[Any] = [p for _, ps in conds for p in ps]
     wsql = " AND ".join(where)
 
     items: List[Dict[str, Any]] = []
@@ -379,35 +376,34 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     except Exception:
         pass
 
-    field_coverage = _field_coverage(db, db_lock, where, params, task_cond_idx)
+    field_coverage = _field_coverage(db, db_lock, conds, task_cond_idx)
     untagged = False
     if task_id and total == 0:
-        untagged = not _any_tagged_rows(db, db_lock, where, params, task_cond_idx)
+        untagged = not _any_tagged_rows(db, db_lock, conds, task_cond_idx)
 
     return {"total": total, "items": items, "facets": facets,
             "limit": limit, "offset": offset, "scoped_repos": len(visible),
             "untagged": untagged, "field_coverage": field_coverage}
 
 
-def _scope_where_params(where: List[str], params: List[Any],
-                         task_cond_idx: Optional[int] = None) -> Tuple[List[str], List[Any]]:
+def _scope_where_params(conds: List[_Cond],
+                        task_cond_idx: Optional[int] = None) -> Tuple[List[str], List[Any]]:
     """去掉 task_id 过滤条件后的 where/params（coverage 与未打标判定共用同一范围口径）。
 
-    task_cond_idx 是 query() 构造 where 时记录的该条件位置——按位置剔除，
-    不比对 where 字面量；写法调整只影响条件自身，范围口径不会随之静默漂移。
+    条件按 (sql, params) 成对承载：一个条件可对应多个参数（`repo_key IN (?,…)` 一项
+    即 N 个），剔除该条件时参数随之整段剔除，故不存在 where 下标与 params 下标错位
+    ——多可见仓库时范围口径与 where 写法一致收窄。
 
     field_coverage 描述的是「范围内打标填充率」：带 task_id 过滤时行集恒等于该
     task 的行，覆盖率恒 100%/0%，没有信息量——口径与全量查询一致才有意义
     （保留 repo/level/source/trace_id/关键字/时间窗，仅剔除 task_id 等值条件）。
     """
-    if task_cond_idx is None:
-        return where, params
-    scope_where = [w for i, w in enumerate(where) if i != task_cond_idx]
-    scope_params = [p for i, p in enumerate(params) if i != task_cond_idx]
-    return scope_where, scope_params
+    scoped = conds if task_cond_idx is None else [
+        c for i, c in enumerate(conds) if i != task_cond_idx]
+    return [sql for sql, _ in scoped], [p for _, ps in scoped for p in ps]
 
 
-def _field_coverage(db, db_lock, where: List[str], params: List[Any],
+def _field_coverage(db, db_lock, conds: List[_Cond],
                     task_cond_idx: Optional[int] = None) -> Dict[str, Any]:
     """可见范围内 task_id / runtime_id 的填充率（同一 where 除去 task_id 过滤，不含分页）。
 
@@ -415,7 +411,7 @@ def _field_coverage(db, db_lock, where: List[str], params: List[Any],
     """
     zero = {"task_id": {"filled": 0, "total": 0, "ratio": 0.0},
             "runtime_id": {"filled": 0, "total": 0, "ratio": 0.0}}
-    scope_where, scope_params = _scope_where_params(where, params, task_cond_idx)
+    scope_where, scope_params = _scope_where_params(conds, task_cond_idx)
     if not scope_where:
         return zero
     try:
@@ -441,7 +437,7 @@ def _field_coverage(db, db_lock, where: List[str], params: List[Any],
         return zero
 
 
-def _any_tagged_rows(db, db_lock, where: List[str], params: List[Any],
+def _any_tagged_rows(db, db_lock, conds: List[_Cond],
                      task_cond_idx: Optional[int] = None) -> bool:
     """可见范围内（去掉 task_id 条件）是否存在 task_id 非空的行。
 
@@ -450,7 +446,7 @@ def _any_tagged_rows(db, db_lock, where: List[str], params: List[Any],
     探测异常时宁让空集合按更保守的「无匹配」解读，也不把故障放大成「全量未
     打标」的诊断误导（与 _field_coverage 失败按全零返回同口径）。
     """
-    scope_where, scope_params = _scope_where_params(where, params, task_cond_idx)
+    scope_where, scope_params = _scope_where_params(conds, task_cond_idx)
     if not scope_where:
         return False
     try:
