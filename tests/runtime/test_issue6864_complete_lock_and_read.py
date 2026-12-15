@@ -68,6 +68,70 @@ def legacy_scores_db(monkeypatch):
     conn.close()
 
 
+class _RestoreFailCursor:
+    """SET 生效、还原恒失败的假游标；UPDATE 返回真实命中一行。"""
+
+    def __init__(self):
+        self.rowcount = 0
+        self.statements = []
+        self.restore_attempts = 0
+
+    def execute(self, sql, params=None):
+        s = " ".join(str(sql).split())
+        self.statements.append(s)
+        self.rowcount = 0
+        if s.startswith("SELECT @@SESSION"):
+            self._row = (50,)
+        elif s.startswith("SET SESSION"):
+            if "=3" in s:
+                pass
+            elif "=50" in s:
+                self.restore_attempts += 1
+                raise RuntimeError("restore failed (fake)")
+        elif s.startswith("UPDATE"):
+            self.rowcount = 1
+        return self
+
+    def fetchone(self):
+        return getattr(self, "_row", None)
+
+
+def test_write_point_keeps_pending_write_when_restore_fails(monkeypatch):
+    """QA R1：还原 SET 失败不得回滚调用方尚未提交的写入，否则 commit 空转、结果静默丢。"""
+    import src.kernel.session_manager as sm
+    from src.domains.runtime import event_store as es
+
+    rolled_back = []
+    commits = []
+
+    class _OwnerDB:
+        def rollback(self_inner):
+            rolled_back.append("event_store")
+
+    class _Conn:
+        def __init__(self):
+            self._cur = _RestoreFailCursor()
+
+        def cursor(self):
+            return self._cur
+
+        def commit(self):
+            commits.append(1)
+
+        def rollback(self):
+            rolled_back.append("service")
+
+    conn = _Conn()
+    monkeypatch.setattr(es, "db", _OwnerDB())
+    monkeypatch.setattr(sm, "_is_mysql_backend", lambda: True)
+    monkeypatch.setattr(service, "_rt_db", conn)
+
+    assert service.set_task_signal("t6864-restore", "self_reported", "x") is True
+    assert conn._cur.restore_attempts == 2, "还原仍必须重试一次"
+    assert rolled_back == [], "还原失败回滚了调用方待提交的写入（QA R1）"
+    assert commits == [1], "调用方仍须提交这次写入"
+
+
 def test_get_health_score_legacy_schema_no_compute_storm(legacy_scores_db, monkeypatch):
     computed = []
     monkeypatch.setattr(hs, "_compute_and_persist",

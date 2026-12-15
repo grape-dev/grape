@@ -1582,7 +1582,8 @@ def _purge_metric_inc(result: str, amount: int = 1) -> None:
 
 
 @_contextmanager
-def bounded_lock_wait(c, seconds: int = _PURGE_LOCK_WAIT_SECONDS):
+def bounded_lock_wait(c, seconds: int = _PURGE_LOCK_WAIT_SECONDS,
+                      rollback_on_restore_failure: bool = False):
     """把本连接的 InnoDB 行锁等待上限临时压到 `seconds`，退出时还原。
 
     共享版（Issue #6864）：db_lock 内的写语句等 InnoDB 行锁无上界（默认 50s），
@@ -1597,8 +1598,12 @@ def bounded_lock_wait(c, seconds: int = _PURGE_LOCK_WAIT_SECONDS):
 
     降级约定（审查 O3）：SET 被拒（权限/方言/连接异常）时**不抛、不吞掉整批清理**，
     退化成「无上限但仍分批」的旧行为 —— 否则偶发 1205 会变成「每次清理都 0 删除」，
-    自愈路径反而彻底失效。还原失败（审查 O2）升为 WARNING 并回滚一次重试，因为这个
-    连接随后会被同一线程的 claim/heartbeat 复用，残留 3s 会让那些语句更早抛 1205。
+    自愈路径反而彻底失效。还原失败（审查 O2）升为 WARNING，保留一次重试。
+
+    还原失败**默认不回滚**（QA R1）：收口写路径的 UPDATE 与调用方随后的 commit 在
+    同一事务里，这里一 rollback 就把尚未提交的写入丢掉，调用方再 commit 只是空提交
+    —— 返回成功但结果没落库。清理批次 `_delete_guard_batch` 自己拥有短事务、下一轮
+    会重删，才适合回滚清掉残留事务后重试还原，故由它显式传 `rollback_on_restore_failure=True`。
     """
     from src.kernel.session_manager import _is_mysql_backend
 
@@ -1627,10 +1632,11 @@ def bounded_lock_wait(c, seconds: int = _PURGE_LOCK_WAIT_SECONDS):
                 break
             except Exception as e:  # noqa: BLE001
                 if attempt == 1:
-                    try:
-                        db.rollback()  # 先把可能残留的事务清掉，再试一次还原
-                    except Exception as rb:  # noqa: BLE001 - 清理语句本身的错误更重要
-                        log.debug(f"rollback before restore retry failed: {rb}")
+                    if rollback_on_restore_failure:
+                        try:
+                            db.rollback()  # 先把可能残留的事务清掉，再试一次还原
+                        except Exception as rb:  # noqa: BLE001 - 清理语句本身的错误更重要
+                            log.debug(f"rollback before restore retry failed: {rb}")
                     continue
                 log.warning(
                     f"restore innodb_lock_wait_timeout={restore_to} failed, this connection "
@@ -1648,7 +1654,8 @@ def _delete_guard_batch(cutoff: str, seqs: list) -> int:
         c = db.cursor()
         try:
             deleted = 0
-            with bounded_lock_wait(c, _PURGE_LOCK_WAIT_SECONDS):
+            with bounded_lock_wait(c, _PURGE_LOCK_WAIT_SECONDS,
+                                   rollback_on_restore_failure=True):
                 c.execute(
                     "DELETE FROM event_active_guard WHERE created_at < ? "
                     "AND seq IN (" + placeholders + ") "
