@@ -242,3 +242,96 @@ def test_score_row_mapping_is_single_source(legacy_scores_db, monkeypatch):
     assert full["zero_delivery_tasks"] == 2 and legacy["zero_delivery_tasks"] == 0
     assert full["failed_tasks_effective"] == 1 and legacy["failed_tasks_effective"] == 0
     assert legacy["health_score"] == 88 and legacy["last_status"] == "failed"
+
+
+# ===== QA 第 6 轮审查整改（F1 终态写 rowcount 语义 / F2 db-busy 回滚）回归 =====
+
+class _MySQLRowSemCursor:
+    """真 MySQL 语义假游标：每条 execute 都重置 rowcount（含 bounded_lock_wait 的还原 SET）。"""
+
+    def __init__(self, started_at):
+        self.started_at = started_at
+        self.rowcount = 0
+        self.statements = []
+
+    def execute(self, sql, params=None):
+        s = " ".join(str(sql).split())
+        self.statements.append(s)
+        self.rowcount = 0
+        if s.startswith("SELECT @@SESSION"):
+            self._row = (50,)
+        elif s.startswith("SELECT status, runtime_id, started_at FROM agent_tasks"):
+            self._row = ("running", 0, self.started_at)
+        elif s.startswith("UPDATE agent_tasks"):
+            self.rowcount = 1
+        else:
+            self._row = None
+        return self
+
+    def fetchone(self):
+        return getattr(self, "_row", None)
+
+    def fetchall(self):
+        return []
+
+
+class _RecordingConn:
+    def __init__(self, cur):
+        self._cur = cur
+        self.commits = 0
+        self.rollbacks = 0
+
+    def cursor(self):
+        return self._cur
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+def _patch_mysql_service(monkeypatch, conn):
+    import contextlib
+    import threading
+    import src.kernel.session_manager as sm
+    import src.kernel.lock_instrument as li
+    monkeypatch.setattr(sm, "_is_mysql_backend", lambda: True)
+    monkeypatch.setattr(service, "_rt_db", conn)
+    monkeypatch.setattr(service, "db_lock", threading.RLock())
+    monkeypatch.setattr(li, "lock_owner", lambda *a, **k: contextlib.nullcontext())
+
+
+def test_update_task_status_reads_rowcount_inside_bounded_wait(monkeypatch):
+    """F1：带 expect_started_at 的终态写，UPDATE 命中 1 行时不得被还原 SET 的 rowcount=0 早退。"""
+    started = "2026-12-15T00:00:00+00:00"
+    cur = _MySQLRowSemCursor(started)
+    conn = _RecordingConn(cur)
+    _patch_mysql_service(monkeypatch, conn)
+    service._update_task_status_once("t6864-f1", "running", expect_started_at=started)
+    assert conn.commits == 1, "命中行却被判 rowcount=0 提前 return，未提交（F1）"
+    assert any(s.startswith("SET SESSION innodb_lock_wait_timeout=50") for s in cur.statements), \
+        "bounded_lock_wait 仍必须发还原 SET"
+
+
+class _RollbackRecordingConn:
+    def __init__(self):
+        self.rollbacks = 0
+
+    def cursor(self):
+        return _RaisingCursor()
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+def test_set_task_signal_rolls_back_on_db_busy(monkeypatch):
+    """F2：db-busy 上抛前必须回滚，事务与行锁不得随连接带出 db_lock。"""
+    conn = _RollbackRecordingConn()
+    monkeypatch.setattr(service, "_rt_db", conn)
+    with pytest.raises(sqlite3.OperationalError):
+        service.set_task_signal("t6864-f2", "self_reported", "x")
+    assert conn.rollbacks >= 1, "db-busy 上抛前未 rollback（F2）"

@@ -7583,6 +7583,10 @@ def _update_task_status_once(task_id, status, **kw):
                 with bounded_lock_wait(c):
                     c.execute(f"UPDATE agent_tasks SET {', '.join(sets)} WHERE {_where}",
                               params + _where_params)
+                    # 命中行数必须在 with 内取：bounded_lock_wait 退出时会再发一条
+                    # `SET SESSION innodb_lock_wait_timeout=…` 还原语句，MySQLCompatCursor
+                    # 每条 execute 都重置 rowcount，with 外读到的恒是还原 SET 的 0（Issue #6864 审查 F1）。
+                    _updated = c.rowcount
             except Exception as _lock_e:
                 from src.api.exception_handlers import is_db_busy_error
                 if is_db_busy_error(_lock_e):
@@ -7600,7 +7604,7 @@ def _update_task_status_once(task_id, status, **kw):
             # 往下走就会扣新执行的 busy_slot、结算 session、把事件级联成 failed、吊销新执行
             # 的 session token——与 #3741 用 rowcount 门防住的「旧执行收口打穿新执行」同类。
             if ((_expect_started_at is not None or _expect_started_at_is_null)
-                    and (getattr(c, "rowcount", -1) or 0) == 0):
+                    and (_updated or 0) == 0):
                 log.info(f"update_task_status: optimistic started_at guard missed for task "
                          f"{task_id} (execution superseded), skip terminal write")
                 return
@@ -10113,6 +10117,20 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
 
 # ===== 双重标记完成（issue-219-task-complete-double-signal-design.md）=====
 
+def _rollback_on_db_busy(exc) -> None:
+    """db-busy 上抛前回滚，避免未提交事务与行锁随连接带出 db_lock（Issue #6864 审查 F2）。
+
+    1205/1213 经 `is_db_busy_error` 判定；非 db-busy 错误不动事务，保持调用方原语义。
+    """
+    from src.api.exception_handlers import is_db_busy_error
+    if not is_db_busy_error(exc):
+        return
+    try:
+        _rt_db.rollback()
+    except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始锁错误
+        pass
+
+
 def set_task_signal(task_id: str, signal: str, result_text: str = "") -> bool:
     """条件置双标记之一（stream_ended=worker 隐式 / self_reported=agent 显式）。
 
@@ -10144,6 +10162,7 @@ def set_task_signal(task_id: str, signal: str, result_text: str = "") -> bool:
         # already 假成功；其余失败维持原「记警返回 False」语义。
         from src.api.exception_handlers import is_db_busy_error
         if is_db_busy_error(e):
+            _rollback_on_db_busy(e)
             raise
         log.warning(f"set_task_signal({signal}) failed for {task_id}: {e}")
         return False
@@ -10597,15 +10616,19 @@ def _set_task_late_result(task_id: str, task: dict, result_text: str, status: st
                     f"issue={_ev_row[1] or ''}, expected repo={_task_repo} "
                     f"issue={_task_issue}; reject {status} write (Issue #6409)")
                 return
-        with bounded_lock_wait(c):
-            c.execute(
-                "UPDATE agent_tasks SET status=?, result_text=?, exit_code=CASE WHEN ?='completed' THEN 0 ELSE exit_code END, "
-                "completed_at=? WHERE id=? AND status IN ('completed','failed')",
-                (status, result_text, status, _now_iso, task_id))
-            if _event_seq:
+        try:
+            with bounded_lock_wait(c):
                 c.execute(
-                    "UPDATE events SET status=?, structured_output=?, result=?, completed_at=? WHERE seq=?",
-                    (status, result_text, result_text, _now_iso, _event_seq))
+                    "UPDATE agent_tasks SET status=?, result_text=?, exit_code=CASE WHEN ?='completed' THEN 0 ELSE exit_code END, "
+                    "completed_at=? WHERE id=? AND status IN ('completed','failed')",
+                    (status, result_text, status, _now_iso, task_id))
+                if _event_seq:
+                    c.execute(
+                        "UPDATE events SET status=?, structured_output=?, result=?, completed_at=? WHERE seq=?",
+                        (status, result_text, result_text, _now_iso, _event_seq))
+        except Exception as _e:
+            _rollback_on_db_busy(_e)
+            raise
         _rt_db.commit()
     # QA O-3：补挂/提升也是终态产出落库路径，必须过泄漏检查（与 complete 同口径）
     try:
@@ -10637,16 +10660,20 @@ def overwrite_task_result(task_id: str, result_text: str, expected_result_text: 
         c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
         _row = c.fetchone()
         _event_seq = _row[0] if _row else None
-        with bounded_lock_wait(c):
-            c.execute(
-                "UPDATE agent_tasks SET result_text=? WHERE id=? "
-                "AND status IN ('completed','failed') AND result_text=?",
-                (result_text or "", task_id, expected_result_text or ""))
-            _ok = c.rowcount > 0
-            if _ok and _event_seq:
+        try:
+            with bounded_lock_wait(c):
                 c.execute(
-                    "UPDATE events SET structured_output=?, result=? WHERE seq=?",
-                    (result_text or "", result_text or "", _event_seq))
+                    "UPDATE agent_tasks SET result_text=? WHERE id=? "
+                    "AND status IN ('completed','failed') AND result_text=?",
+                    (result_text or "", task_id, expected_result_text or ""))
+                _ok = c.rowcount > 0
+                if _ok and _event_seq:
+                    c.execute(
+                        "UPDATE events SET structured_output=?, result=? WHERE seq=?",
+                        (result_text or "", result_text or "", _event_seq))
+        except Exception as _e:
+            _rollback_on_db_busy(_e)
+            raise
         _rt_db.commit()
     if _ok:
         # QA O-3/F3：终态产出落库后过泄漏扫描。必须放在提交并释放 db_lock 之后 ——
