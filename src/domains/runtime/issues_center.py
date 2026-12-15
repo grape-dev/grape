@@ -2731,8 +2731,8 @@ def _claim_pending_review_stage(repo_key: str, issue_number, owner_agent: str) -
     """把 stage 条件写成 ``pending_review``，返回本次是否真的翻转（首次触达判据）。
 
     判据与写入落在同一条语句里（``stage<>'pending_review'``），不先读后写，并发收口
-    不会各自读到旧 stage 各发一次。写入失败按「未翻转」处理：通知交给下一次收口，
-    不用一次重复投递换取漏发风险。
+    不会各自读到旧 stage 各发一次。写入异常按「已翻转」处理：下一次收口因 stage 已
+    离开末棒角色而不会再走到这里，漏发无法补偿，重复投递则由通知侧去重兜住。
     """
     try:
         with db_lock:
@@ -2743,19 +2743,19 @@ def _claim_pending_review_stage(repo_key: str, issue_number, owner_agent: str) -
                 (owner_agent, repo_key, issue_number))
             _rt_db.commit()
             return c.rowcount > 0
-    except Exception as _e:  # noqa: BLE001 - 判据不可用按未翻转处理
-        log.warning(f"[im-notify] pending_review stage claim failed "
-                    f"{repo_key}/#{issue_number}: {_e}")
-        return False
+    except Exception as _e:  # noqa: BLE001 - 判据不可用按已翻转处理，宁重发不漏发
+        log.warning(f"[im-notify] pending_review stage claim failed, "
+                    f"treat as flipped {repo_key}/#{issue_number}: {_e}")
+        return True
 
 
 def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tuple:
     """末节点全绿收口时的待审核通知正文（结论摘要 + PR 引用）。
 
     取该 Issue 末棒（``agent_type``）自己最新一条 completed 事件的结论：优先
-    ``structured_output.conclusion``，退回 ``result`` 前
-    ``_FINALIZE_REVIEW_SUMMARY_MAX_CHARS`` 字；PR 号取同一事件 payload 的
-    ``pull_request.number``。
+    ``structured_output.conclusion``，缺失时退回 ``result``；两条来源合成后统一在
+    ``_FINALIZE_REVIEW_SUMMARY_MAX_CHARS`` 处截断并加省略号。PR 号取同一事件 payload
+    的 ``pull_request.number``。
     任何解析失败一律降级为空串/空引用，兜底文案由调用方决定。
 
     ``issue_number`` 保持平台原生形态（数字或 gitee 字符串 ident），编号归一走
@@ -2953,6 +2953,9 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
                     except Exception as _ne:  # noqa: BLE001 - 通知失败不得影响门禁结论
                         log.warning(f"[im-notify] qa blocked notify failed "
                                     f"{repo_key}/{_tag}: {_ne}")
+                # claim 的条件写已经把 stage 落地，此时 setter 失败不代表「未落库」，
+                # 返回值按真实状态给（调用方的补偿动作依赖这一点）。
+                _stage_ok = _stage_ok or _first_pending
                 log.info(f"Issue #1739: qa failed → pending_review "
                          f"{repo_key}/{_tag} (seq={_qa_info.get('event_seq')}, stage_ok={_stage_ok})")
                 return "qa_failed_blocked" if _stage_ok else "qa_failed_blocked_stage_error"

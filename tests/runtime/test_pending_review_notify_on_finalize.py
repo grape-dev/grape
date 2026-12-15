@@ -217,7 +217,7 @@ def test_qa_gate_blocked_notifies_even_if_stage_setter_fails():
             patch.object(_ic_core, "_schedule_pending_review_notify", _spy):
         _res = _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
 
-    assert _res == "qa_failed_blocked_stage_error", _res
+    assert _res == "qa_failed_blocked", _res
     assert len(calls) == 1, calls
 
 
