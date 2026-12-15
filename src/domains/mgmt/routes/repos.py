@@ -272,7 +272,24 @@ def _provider_from_token(user: dict) -> tuple[str, str]:
     return "", ""
 
 
-_HOOKS_404_DELETED_PROVIDERS = frozenset({"gitcode"})
+def _repo_address(row: dict) -> tuple:
+    """托管行的可访问地址 (provider, owner, slug)。
+
+    唯一事实源是仓库的路径：``full_name`` 优先（改名后最新），其次 ``repo_key``。
+    ``repo_name`` 曾被元数据刷新写成 VCS 展示名（如中文名），拿它拼
+    ``/repos/{owner}/{repo_name}`` 必然 404 —— 探活因此把正常仓库判成已删除
+    （Issue #6876 事故）。此后任何拼地址的代码都必须走这里。
+    """
+    from src.kernel.repo_key import parse_repo_key
+    provider, owner, slug = parse_repo_key(str(row.get("repo_key") or ""))
+    full_name = str(row.get("full_name") or "").strip()
+    if "/" in full_name:
+        _o, _, _r = full_name.rpartition("/")
+        if _o and _r:
+            return provider, _o, _r
+    return provider, owner or "", slug or ""
+
+
 
 # 托管全流程（bot 合作者 + webhook 建/删/探 + 库回写）已实装的平台 =
 # provider 模块声明 HOSTING_FULL_FLOW 的集合（模块能力位驱动，routes 零平台字面量）。
@@ -948,7 +965,7 @@ def _probe_stale_repos(user_id):
         repo_key = r["repo_key"]
         # repo_key carries the address the repository answers on; repo_name is a
         # display field that can drift from it, so the probe resolves the slug here.
-        provider, owner, repo_name = parse_repo_key(repo_key)
+        provider, owner, repo_name = _repo_address(r)
         if not owner or not repo_name:
             return None
         if provider not in _listable:
@@ -961,7 +978,8 @@ def _probe_stale_repos(user_id):
                 pass  # 200 = 仓库存在
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                return ("deleted", repo_key, r.get("repo_owner", ""), r.get("repo_name", ""))
+                # 复核必须沿用刚刚探测的地址（解析后的 slug），不能再取展示名。
+                return ("deleted", repo_key, owner, repo_name)
         except Exception:
             pass  # 超时/网络抖动，不判定
         return None
@@ -1019,13 +1037,10 @@ def _probe_stale_repos(user_id):
             # 本分支能进来说明第一步刚用同一 token 查仓库本体是 200——仓库存在、
             # 紧接着 hooks 才 404，只可能是权限问题而非仓库消失，直接跳过不判 stale。
             # （GitCode 对无权限回 403，走上面的注释路径，不受影响。）
-            # hooks 探测错误语义按平台保留（m2 事故教训：GitHub 对非 admin 查 hooks 回 404，
-            # 曾误判 stale 级联清空 6 个托管仓）：
-            # - gitcode：404 = 仓库可能刚被删 → 进删除候选（后续 bot token 双信号复核）
-            # - 其余平台：404/401/403 = 权限/不可见/不确定 → 跳过不判，也不置待修复
-            #   （hook 大概率原样还在，置 pending-repair 会把权限问题误报成故障）
-            if e.code == 404 and provider in _HOOKS_404_DELETED_PROVIDERS:
-                stale_keys.append((repo_key, owner, repo_name))
+            # hooks 404 与「仓库消失」不可区分（无权限/不可见/真删除同一响应），
+            # 不构成删除证据：跳过不判。
+            if e.code == 404:
+                log.debug(f"managed repos: hooks 404 for {repo_key}, uncertain (skip)")
             # 其他错误跳过
         except Exception:
             pass  # 超时/网络抖动，不判定
@@ -1035,7 +1050,9 @@ def _probe_stale_repos(user_id):
     if stale_keys:
         from src.kernel.token_resolver import TokenResolver
         from src.domains.mgmt.vcs import create_provider
-        verified_deletes = []
+        # 404 不是删除证据：VCS 对「仓库已删除」和「凭据看不见」返回同一个 404，
+        # 双身份 404 也只是同一个响应错两次。这里只做留痕，任何结果都不删数据。
+        unconfirmed = []
         for repo_key, owner, repo_name in stale_keys:
             provider, _, _ = parse_repo_key(repo_key)
             try:
@@ -1051,60 +1068,21 @@ def _probe_stale_repos(user_id):
                         continue
                 except urllib.error.HTTPError as e2:
                     if e2.code == 404:
-                        verified_deletes.append((repo_key, owner, repo_name))  # 双信号确认删除
-                    # 其他错误跳过不判
+                        unconfirmed.append((repo_key, owner, repo_name))
                 except Exception:
-                    pass  # 不判定
+                    pass  # 超时/网络抖动，不判定
             else:
-                # 无 bot token，无法二次验证——不确定不能删：降级为待修复状态而非级联清理
-                webhook_lost_keys.append((repo_key, owner, repo_name))
-                log.warning(f"probe: {repo_key} 404 unverified (no bot token for cross-check), downgrade to pending-repair")
-        stale_keys = verified_deletes
+                unconfirmed.append((repo_key, owner, repo_name))
+        for repo_key, owner, repo_name in unconfirmed:
+            log.warning(f"probe: {repo_key} unverifiable (404, no independent evidence) — "
+                        f"keep managed row, no cleanup; owner action required")
+        stale_keys = []
 
-    # FR-2.3: 单轮清理上限——stale > 2 时整轮放弃（保险丝，防"一夜清库"）
-    if len(stale_keys) > 2:
-        log.warning(f"probe: {len(stale_keys)} stale repos in one round, abort entire round (safety fuse)")
-        # webhook 丢失也不处理（token 可能有问题，全部保守跳过）
-        return
-
-    # FR-2.1: webhook 丢失（仓库仍存在）→ 置"待修复"状态，不删除任何数据
-    for repo_key, owner, repo_name in webhook_lost_keys:
-        log.info(f"managed repos: webhook lost for {repo_key}, set pending-repair (no data deletion)")
-        try:
-            user_db.set_host_status(repo_key, "webhook_missing", "create_webhook",
-                                    _host_error_text("webhook_lost"))
-        except Exception:
-            log.warning(f"managed repos: failed to set pending-repair for {repo_key}")
-
-    # FR-2.2: 仓库删除（双信号确认）→ 级联清理 + 审计日志
-    for repo_key, owner, repo_name in stale_keys:
-        # FR-20.14: 清理前审计日志（含两路信号：用户 token 404 + bot token 404）
-        log.info(f"managed repos: CLEANUP_START repo={repo_key} owner={owner}/{repo_name} "
-                 f"trigger=polling-confirmed signals=[user_token_404, bot_token_404]")
-        # Issue #340：级联清空全部关联数据（含需求中心 Issue 卡片/流水线/场景关联）
-        from src.kernel.repo_cleanup import cascade_cleanup_repo_data, RepoCleanupError
-        try:
-            cascade_cleanup_repo_data(repo_key, owner, repo_name, trigger="polling-confirmed")
-        except RepoCleanupError as e:
-            log.warning(f"managed repos: cascade cleanup {repo_key} failed (rolled back): {e}")
-            continue  # 保留 managed 记录，下次探活重试
-        from src.domains.mgmt.user.db import (RepoCredentialCleanupError, RepoManagedRowDeleteError,
-                                         RepoPrecheckError)
-        try:
-            user_db.remove_managed_repo(repo_key)
-        except (RepoCredentialCleanupError, RepoManagedRowDeleteError, RepoPrecheckError) as e:
-            # 「凭据清理失败」与「凭据已清但托管行删除失败」都是单仓可重试的部分失败：
-            # 保留托管行、跳过本仓，下一轮探活继续；不得让整轮批量清理中止（复审 CS1-17）。
-            log.warning(f"managed repos: remove {repo_key} deferred "
-                        f"({type(e).__name__}): {e}")
-            continue
-        except Exception:
-            # 其它异常（编程错误/DB 结构问题）继续上抛，不要伪装成 cleanup 降级（复审 CS3-02）。
-            raise
-        # FR-20.14: 清理后确认日志
-        log.info(f"managed repos: CLEANUP_DONE repo={repo_key} removed_managed=true "
-                 f"signals=[user_token_404, bot_token_404]")
-
+    # FR-2.3（Issue #6876）：探活不再触发级联清理。
+    # 曾经这里按「user token 404 + bot token 404」删除托管行并清空 16 张关联表，
+    # 一天内误删 18 个正常仓库（拼地址用了展示名 → 恒定 404）。删除的唯一合法
+    # 入口是 owner/管理员显式解除托管（repos.py 的 unhost 路径）或上游权威事件
+    # （webhook.py 的 repo-deleted 事件）。探活只保留 webhook 待修复标记。
 
 def _start_stale_probe_async(user: dict, providers: list[str]) -> None:
     """异步启动失效托管探活（fire-and-forget + 节流）。

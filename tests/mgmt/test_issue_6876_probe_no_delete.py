@@ -1,0 +1,105 @@
+"""A 404 never deletes a managed repository (Issue #6876).
+
+VCS returns the same 404 for "repository deleted" and "this credential cannot
+see it". The stale-repo probe used to read two such 404s as a delete signal and
+cascade-clear the repository's issues, events, scenes, skills and workspace.
+On 2026-12-15 that path removed 18 healthy repositories in one day, because the
+probe cross-checked a display name instead of the path slug.
+
+These tests pin the two properties that make that impossible:
+- the cross-check addresses the same slug the first check used;
+- no 404 outcome ever calls the cascade cleanup.
+"""
+import os
+import sys
+import urllib.error
+
+os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
+    os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
+os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from unittest.mock import patch  # noqa: E402
+
+RK = "gitcode:testorg/path-slug"
+DISPLAY_NAME = "display-name"
+
+
+def _http_404(req, timeout=None):
+    url = getattr(req, "full_url", str(req))
+    raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+
+
+def _recorder_404(urls):
+    def _call(req, timeout=None):
+        url = getattr(req, "full_url", str(req))
+        urls.append(url.split("?access_token=", 1)[0])
+        return _http_404(req, timeout)
+    return _call
+
+
+def _run_probe(rows, urlopen_side_effect, bot_token="bot-token"):
+    from src.domains.mgmt.routes import repos as repos_mod
+
+    with patch.object(repos_mod, "user_db") as udb, \
+            patch.object(repos_mod, "_probe_repo_token", return_value="user-token"), \
+            patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
+                  return_value={"username": "t"}), \
+            patch("src.kernel.token_resolver.TokenResolver") as resolver, \
+            patch("src.domains.mgmt.vcs.create_provider"), \
+            patch("urllib.request.urlopen", side_effect=urlopen_side_effect), \
+            patch("src.kernel.repo_cleanup.cascade_cleanup_repo_data") as cascade:
+        resolver.return_value.read_stored_token.return_value = bot_token
+        udb.get_managed_repos.return_value = rows
+        repos_mod._probe_stale_repos(1)
+        return udb, cascade
+
+
+def test_double_404_keeps_the_managed_row_and_never_cascades():
+    urls = []
+    rows = [{"repo_key": RK, "repo_owner": "testorg", "repo_name": DISPLAY_NAME,
+             "webhook_id": 0}]
+    udb, cascade = _run_probe(rows, _recorder_404(urls))
+
+    cascade.assert_not_called()
+    udb.remove_managed_repo.assert_not_called()
+    assert "https://gitcode.com/api/v5/repos/testorg/path-slug" in urls
+    assert not any(DISPLAY_NAME in u for u in urls), urls
+
+
+def test_cross_check_addresses_the_slug_not_the_display_name():
+    """The user-token 404 is not a delete signal, so the cross-check is only a
+    diagnostic; it must still hit the same address (slug) to be meaningful."""
+    urls = []
+    rows = [{"repo_key": RK, "repo_owner": "testorg", "repo_name": DISPLAY_NAME,
+             "webhook_id": 0}]
+    _run_probe(rows, _recorder_404(urls))
+
+    # two probes (user token, bot token), both on the slug
+    assert urls.count("https://gitcode.com/api/v5/repos/testorg/path-slug") == 2, urls
+    assert not any(DISPLAY_NAME in u for u in urls), urls
+
+
+def test_repo_address_prefers_the_renamed_full_name():
+    from src.domains.mgmt.routes.repos import _repo_address
+
+    row = {"repo_key": "gitcode:oldorg/old-slug",
+           "full_name": "neworg/new-slug", "repo_name": DISPLAY_NAME}
+    assert _repo_address(row) == ("gitcode", "neworg", "new-slug")
+
+    row2 = {"repo_key": RK, "repo_name": DISPLAY_NAME}
+    assert _repo_address(row2) == ("gitcode", "testorg", "path-slug")
+
+
+def test_metadata_refresh_repairs_a_display_name_without_remote_call():
+    from src.domains.mgmt import managed_repo_metadata as meta
+
+    meta.refreshed_at.clear()
+    row = {"repo_key": RK, "repo_name": DISPLAY_NAME}
+    with patch("src.domains.mgmt.user.db.update_managed_repo_metadata",
+               return_value=True) as update:
+        meta.refresh({"id": 1, "username": ""}, [row])
+
+    update.assert_called_once()
+    assert update.call_args[0][2] == "path-slug", update.call_args[0]
+    assert row["repo_name"] == "path-slug"

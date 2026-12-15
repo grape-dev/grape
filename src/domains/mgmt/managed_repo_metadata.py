@@ -118,6 +118,20 @@ def refresh(user: dict, repos: list[dict]) -> None:
         if not owner or not repo_name:
             _mark_refreshed(repo_key, now)
             continue
+        # 本地不变量（Issue #6876）：repo_name 必须等于可访问 slug。历史行曾被写成
+        # VCS 展示名，探活拿它拼 URL 恒 404 → 误删。这里就地修，不依赖远端响应。
+        _full = str(r.get("full_name") or "").strip()
+        _slug = (_full.rpartition("/")[2] if "/" in _full else "") or repo_name
+        if str(r.get("repo_name") or "") != _slug:
+            try:
+                from src.domains.mgmt.user import db as _udb
+                _udb.update_managed_repo_metadata(
+                    repo_key, owner, _slug, _full or f"{owner}/{_slug}")
+                r["repo_owner"] = owner
+                r["repo_name"] = _slug
+                log.info(f"managed metadata refresh: repaired repo_name -> slug for {repo_key}")
+            except Exception as e:
+                log.warning(f"managed metadata refresh: repair repo_name failed for {repo_key}: {e}")
         if known_platforms and provider not in known_platforms:
             _mark_refreshed(repo_key, now)
             continue

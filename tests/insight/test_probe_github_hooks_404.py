@@ -112,18 +112,18 @@ class TestGithubHooks404Permission:
                          {GH_REPO: 200, GH_HOOKS: 404})
         udb.set_host_status.assert_not_called()
 
-    def test_github_repo_404_on_step1_still_cleaned_after_bot_confirm(self):
-        """GitHub 仓库本体 404（真删除）+ bot token 也 404 → 双信号确认后仍清理。"""
+    def test_repo_404_double_signal_never_deletes(self):
+        """仓库本体 404 + bot token 也 404 → 仍不删除（404 不构成删除证据，Issue #6876）。"""
         from src.kernel.token_resolver import TokenResolver
         with patch.object(TokenResolver, "read_stored_token", return_value=BOT_TOKEN), \
              patch("src.kernel.repo_cleanup.cascade_cleanup_repo_data") as cc:
             udb = _run_probe(1, "github:testorg/testrepo",
                              {GH_REPO: 404}, {GH_REPO: 404})
-            cc.assert_called_once()
-            udb.remove_managed_repo.assert_called_once_with("github:testorg/testrepo")
+            cc.assert_not_called()
+            udb.remove_managed_repo.assert_not_called()
 
-    def test_github_repo_404_no_bot_token_downgrades_to_pending_repair(self):
-        """GitHub 仓库 404 但无 bot token 二次验证 → 降级 webhook_missing，不清理。"""
+    def test_repo_404_no_bot_token_keeps_row(self):
+        """仓库 404 但无 bot token 二次验证 → 保留托管行、只留痕，不置假状态。"""
         from src.kernel.token_resolver import TokenResolver
         with patch.object(TokenResolver, "read_stored_token", return_value=""), \
              patch("src.kernel.repo_cleanup.cascade_cleanup_repo_data") as cc:
@@ -131,20 +131,20 @@ class TestGithubHooks404Permission:
                              {GH_REPO: 404}, {})
             cc.assert_not_called()
             udb.remove_managed_repo.assert_not_called()
-            udb.set_host_status.assert_called_once_with("github:testorg/testrepo", "webhook_missing")
+            udb.set_host_status.assert_not_called()
 
 
 class TestGitcodeHooks404Unchanged:
 
-    def test_gitcode_repo_exists_hooks_404_still_stale(self):
-        """GitCode 仓库本体 200 + hooks 404 → 保持旧行为（bot 二次确认 404 后清理）。"""
+    def test_gitcode_hooks_404_is_not_a_delete_signal(self):
+        """GitCode 仓库本体 200 + hooks 404 → 不判 stale、不清理（hooks 404 无删除语义）。"""
         from src.kernel.token_resolver import TokenResolver
         with patch.object(TokenResolver, "read_stored_token", return_value=BOT_TOKEN), \
              patch("src.kernel.repo_cleanup.cascade_cleanup_repo_data") as cc:
             udb = _run_probe(1, "gitcode:testorg/testrepo",
                              {GC_REPO: 200, GC_HOOKS: 404}, {GC_REPO: 404})
-            cc.assert_called_once()
-            udb.remove_managed_repo.assert_called_once_with("gitcode:testorg/testrepo")
+            cc.assert_not_called()
+            udb.remove_managed_repo.assert_not_called()
 
     def test_gitcode_hooks_403_skipped(self):
         """GitCode hooks 403（无权限）→ 跳过不判（回归保护，旧行为）。"""
