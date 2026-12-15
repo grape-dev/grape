@@ -61,9 +61,10 @@ _FINALIZE_SOURCE_STATUSES = tuple(
 _FINALIZE_SOURCE_SQL = ",".join(f"'{s}'" for s in _FINALIZE_SOURCE_STATUSES)
 # 无其它在跑节点时的收口来源（待审核 / 人工关闭）。
 _ACTIVE_OR_FAILED_SQL = f"'active','processing','{FAILED_ISSUE_STATUS}'"
-# 待审核通知正文的落库上限：与写入侧 `events.result` 的截断口径同值（本项目既有记录，
-# `src/domains/runtime/event_store.py` 写 result 时按此长度截），取同值使「结论摘要」与
-# 「事件里存的 result」读到的是同一段前缀，不额外引入新的显示上限。
+# 待审核通知正文的显示截断点（不是持久化契约：events.result 落库不截断）。取值沿用
+# 仓库对事件摘要类字段的既有口径——`src/domains/runtime/event_store.py` 的
+# `mark_event_superseded` 把事件 `result` 摘要按 200 截（本项目既有记录）。目标渠道卡片
+# 的真实字数限额仍未取证，超长只在此截断并加省略号。
 _FINALIZE_REVIEW_SUMMARY_MAX_CHARS = 200
 # Issue #5304：从常规运行态单源派生，避免 "active"/"processing" 字面量在多处散落。
 # 仅收窄为 active/processing：awaiting_input 表示「等用户输入」，合并事件不得替用户
@@ -2988,7 +2989,9 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
         # 正文带末棒结论与 PR 引用。通知失败只记日志，不回滚收口。
         try:
             _rp, _refs = _finalize_review_summary(repo_key, _num, agent_type)
-            _schedule_pending_review_notify(repo_key, _num, _rp, _refs)
+            # 空正文时给一条事实而非引导语：卡片头的「请审核确认以下交付审核点」
+            # 已由包装器承担，正文再复述同一诉求只会占掉篇幅。
+            _schedule_pending_review_notify(repo_key, _num, _rp or "本次结论未能读取", _refs)
             log.info(f"[im-notify] finalize→pending_review notify scheduled "
                      f"{repo_key}/{_tag} (agent={agent_type})")
         except Exception as _ne:  # noqa: BLE001 - 通知失败不得回滚收口
