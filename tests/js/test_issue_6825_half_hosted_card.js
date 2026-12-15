@@ -8,6 +8,9 @@
  *   2. 卡片状态只认 is_hosted + webhook_state，不按 credential_missing / push_credential_health 分流；
  *   3. 补绑弹窗能力仍在（openBindModal 由 Dashboard 深链交接消费），不因删按钮而丢能力；
  *   4. zh/en repos.json 删掉随之失效的 5 个词条，且两语言键集合一致；
+ *   5. 已托管徽标用 title 承载凭据结论（expired/denied/expiring_soon），不新增状态词条；
+ *   6. 半截托管（webhook 已建、凭据缺）主按钮标注「托管流程未完成」，点下去是继续而非重来；
+ *   7. 顶部清单条数与 check() 个数一致。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -16,6 +19,8 @@ const path = require('path');
 const ROOT = path.join(__dirname, '..', '..');
 const VIEW = fs.readFileSync(
   path.join(ROOT, 'src/api/frontend/app/src/views/ReposView.vue'), 'utf8');
+const COMMON_ZH = JSON.parse(fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/shell/locales/zh/common.json'), 'utf8'));
 const DASH = fs.readFileSync(
   path.join(ROOT, 'src/api/frontend/app/src/views/DashboardView.vue'), 'utf8');
 const ZH = JSON.parse(fs.readFileSync(
@@ -24,6 +29,7 @@ const EN = JSON.parse(fs.readFileSync(
   path.join(ROOT, 'src/api/frontend/shell/locales/en/repos.json'), 'utf8'));
 
 let passed = 0;
+const t = fs.readFileSync(__filename, "utf8"); // 自引用：用于清单计数断言
 function check(name, fn) {
   fn();
   passed += 1;
@@ -72,5 +78,34 @@ check('zh/en 删掉失效词条且键集合一致', function () {
     'zh/en 卡片词条键集合必须一致');
 });
 
+check('已托管徽标用 title 承载凭据结论（词条复用补绑弹窗）', function () {
+  assert.ok(/:title="repoStatusTitle\(r\)"/.test(VIEW),
+    '已托管/未加入徽标应挂 title，让凭据失效结论仍可见');
+  const fn = (VIEW.match(/function repoStatusTitle[\s\S]*?\n\}/) || [''])[0];
+  assert.ok(fn, '应保留 repoStatusTitle 函数');
+  for (const k of ['repos.bind.desc_expired', 'repos.bind.desc_denied', 'repos.bind.desc_expiring']) {
+    assert.ok(fn.includes(k), 'title 应复用补绑弹窗词条 ' + k + '（不新增状态词条）');
+  }
+  for (const h of ['PUSH_HEALTH.EXPIRED', 'PUSH_HEALTH.DENIED', 'PUSH_HEALTH.EXPIRING_SOON']) {
+    assert.ok(fn.includes(h), 'title 应覆盖凭据健康 ' + h);
+  }
+});
+
+check('半截托管主按钮标注「托管流程未完成」', function () {
+  assert.ok(/:title="isHalfHosted\(r\) \? t\('common.host_status_partial'\) : ''"/.test(VIEW),
+    '「加入并托管」按钮应在半截托管时给出托管未完成的说明');
+  const fn = (VIEW.match(/function isHalfHosted[\s\S]*?\n\}/) || [''])[0];
+  assert.ok(fn, '应保留 isHalfHosted 判定');
+  for (const sig of ['credential_missing', "'credential_missing'", "'partial'", "'webhook_pending'"]) {
+    assert.ok(fn.includes(sig), 'isHalfHosted 应覆盖 ' + sig);
+  }
+  assert.ok(COMMON_ZH.host_status_partial, 'common.host_status_partial 词条必须存在');
+});
+
+check('顶部清单与 check() 数量一致', function () {
+  const bullets = (t.match(/^ \* {3}\d+\. /gm) || []).length;
+  const checks = (t.match(/^check\('/gm) || []).length;
+  assert.strictEqual(bullets, checks, '顶部清单条数必须等于 check() 个数');
+});
 
 console.log('\nIssue #6825 半截托管卡片断言全部通过 (' + passed + ' checks)');

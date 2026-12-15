@@ -201,6 +201,7 @@
                   <span
                     class="project-card-status"
                     :class="repoStatusClass(r)"
+                    :title="repoStatusTitle(r)"
                     >{{ repoStatusText(r) }}</span
                   >
                   <!-- card-actions:start -->
@@ -224,6 +225,7 @@
                     <button
                       v-else-if="r.can_host"
                       class="project-card-btn project-card-btn-outline"
+                      :title="isHalfHosted(r) ? t('common.host_status_partial') : ''"
                       @click.stop="hostAndSelect(r, $event)"
                     >
                       {{ t('repos.card.join_and_host') }}→
@@ -1093,6 +1095,24 @@ function repoStatusText(r) {
   if (!r || !r.is_hosted) return t('repos.card.status_not_joined')
   if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')
   return t('repos.card.status_hosted')
+}
+// 凭据失效/临期不再升级成卡片状态（#6825），但结论不能只藏进详情页：
+// 已托管行的徽标用 title 承载同一结论，词条复用补绑弹窗的那批（不再新增状态词条）。
+function repoStatusTitle(r) {
+  if (!r || !r.is_hosted) return ''
+  const h = r.push_credential_health || ''
+  if (h === PUSH_HEALTH.EXPIRED) return t('repos.bind.desc_expired')
+  if (h === PUSH_HEALTH.DENIED) return t('repos.bind.desc_denied')
+  if (h === PUSH_HEALTH.EXPIRING_SOON) return t('repos.bind.desc_expiring', { date: r.expires_at || '' })
+  return ''
+}
+// 半截托管（webhook 已建、推送凭据缺/失效）在卡片上按「未加入」呈现——文案不能
+// 让人以为从没托管过：主按钮挂一句「托管流程未完成」，点下去复用已有 webhook 继续。
+function isHalfHosted(r) {
+  if (!r || r.is_hosted) return false
+  const hs = r.host_status || ''
+  return !!r.credential_missing || hs === 'credential_missing' ||
+    hs === 'partial' || hs === 'webhook_pending'
 }
 function repairHostFor(r) {
   if (!r || !r.owner || !r.name || repairingRepo.value) return
