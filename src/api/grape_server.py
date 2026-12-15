@@ -1,4 +1,4 @@
-"""Mgmt 进程（grape_server :38080）——用户面 API、身份认证、配置管理、IM WS、前端托管。
+﻿"""Mgmt 进程（grape_server :38080）——用户面 API、身份认证、配置管理、IM WS、前端托管。
 
 Issue #699 Phase 4 四进程拆分：本进程把 main.py 的「用户面」职责独立出来，
 只注册 Mgmt 域路由 + 跨进程路由的用户面端点（issues/chat/events/runtime 只读），
@@ -558,7 +558,7 @@ from src.api import authz_config
 from src.domains.mgmt.routes import (
     auth, grape_auth, repos, agents, settings, skills, scenes, templates,
     feishu_onboard, feishu_card, devstage, devbox, feedback, autopilot, orgs, org_repos, org_dispatches, community,
-    patrol, org_context_store, org_knowledge, org_audit, org_analysis,
+    patrol, org_context_store, org_knowledge, org_audit, org_analysis, authz_admin,
     categories as categories_routes, engines, install, version_gate,
 )
 from src.domains.mgmt.routes.plugins import router as plugins_router  # Issue #1084: 插件市场货架
@@ -608,6 +608,7 @@ app.include_router(feedback.router)
 
 app.include_router(autopilot.router)
 
+app.include_router(authz_admin.router)
 app.include_router(orgs.router)
 app.include_router(org_repos.router)
 app.include_router(org_dispatches.router)

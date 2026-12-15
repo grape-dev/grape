@@ -58,6 +58,9 @@
           <a :class="{ act: view === 'platforms' }" @click="view = 'platforms'"
             ><span class="ic">🧩</span><span>{{ t('nav.platforms') }}</span></a
           >
+          <a :class="{ act: view === 'authz' }" @click="view = 'authz'"
+            ><span class="ic">🔐</span><span>{{ t('nav.authz') }}</span></a
+          >
           <!-- [机器池二期 12-05] 安装机池管理：添加/容量/启停/吊销（spec §三-4） -->
           <a :class="{ act: view === 'ih' }" @click="showInstallHosts"
             ><span class="ic">🖥</span><span>{{ t('nav.install_hosts') }}</span></a
@@ -111,6 +114,7 @@
             <b v-else-if="view === 'lwl'">{{ t('login_whitelist.title') }}</b>
             <b v-else-if="view === 'channels'">{{ t('nav.channels') }}</b>
             <b v-else-if="view === 'platforms'">{{ t('nav.platforms') }}</b>
+            <b v-else-if="view === 'authz'">{{ t('nav.authz') }}</b>
             <b v-else-if="view === 'gcred'">{{ t('gcred.title') }}</b>
           </div>
           <div v-if="view === 'users'" class="tb-tools">
@@ -267,6 +271,7 @@
         </div>
         <AdminChannels v-if="view === 'channels'" :api="api" class="ct" />
         <AdminPlatforms v-if="view === 'platforms'" :api="api" class="ct" />
+        <AdminAuthz v-if="view === 'authz'" :api="api" :t="t" class="ct" />
         <div v-if="view === 'cfg'" class="ct">
           <div class="card">
             <div class="card-h">
@@ -677,6 +682,7 @@ function isPwdTooShort(p) {
 import { reactive, ref, computed } from 'vue'
 import AdminChannels from './AdminChannels.vue'
 import AdminPlatforms from './AdminPlatforms.vue'
+import AdminAuthz from './AdminAuthz.vue'
 // Issue #4588：反馈管理页（渠道 / 系统 / 插件版本筛选与分组）
 
 const G = globalThis

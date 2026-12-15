@@ -1,5 +1,14 @@
 {
   "title": "Grape Admin — Config Center",
+  "authz": {
+    "tab_overview": "Overview",
+    "tab_capabilities": "Capabilities",
+    "tab_roles": "Bundles",
+    "tab_bindings": "Bindings",
+    "tab_config": "Config & allowlist",
+    "tab_diagnostics": "Diagnostics",
+    "tab_check": "Decision check"
+  },
   "nav": {
     "config_center": "Config Center",
     "credentials": "Credentials",

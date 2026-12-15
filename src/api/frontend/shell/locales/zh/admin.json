@@ -1,5 +1,14 @@
 {
   "title": "Grape Admin — 配置中心",
+  "authz": {
+    "tab_overview": "总览",
+    "tab_capabilities": "能力目录",
+    "tab_roles": "权限包",
+    "tab_bindings": "绑定",
+    "tab_config": "配置与白名单",
+    "tab_diagnostics": "诊断",
+    "tab_check": "判定验证"
+  },
   "nav": {
     "config_center": "配置中心",
     "credentials": "平台凭据",
