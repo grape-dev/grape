@@ -3880,6 +3880,9 @@ class BetaApplyBody(BaseModel):
     surveyData: dict = {}
     # Issue #4481：系统邮件已配置时必须携带该邮箱的验证码（前端发码后回填）。
     code: str = ""
+    # Issue #6300 A 档：归属核验凭据（可选）——「验证我的账号」OAuth 回调签发，
+    # 验签+核对渠道/账号名一致后转发上游并带 verified 标记；未携带=未核验路径。
+    verifyToken: str = ""
 
 
 #: 限流类错误码：客户端该退避重试 → 429。其余错误码是「服务端/上游故障」→ 5xx。
@@ -4115,6 +4118,34 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
             "message": "该平台账号不存在，请检查后重试",
         })
 
+    # ── Issue #6300 A 档：归属核验凭据验签 ─────────────────────────────
+    # 「验证我的账号」签发的凭据在此验签：通过 → 转发上游带 verified=True；未携带
+    # → 未核验路径照常放行（C 档手填不取消）；验签失败/不一致 → 400 不转发
+    # 不烧验证码（凭据无效说明账号名被篡改过，这正是本单要拦的归属错位面）。
+    from src.domains.mgmt.auth.beta_apply_verify import verify_credential, consume_credential
+    verified = False
+    if (body.verifyToken or "").strip():
+        v_ok, v_reason = verify_credential(
+            (body.verifyToken or "").strip(),
+            account_type,
+            (body.accountName or "").strip())
+        if v_ok:
+            verified = True
+            ba_metrics.record_verify("accepted")
+        else:
+            # reason 归一进指标枚举（expired/reused/signature→invalid/mismatch→mismatch）
+            _vr = v_reason if v_reason in ("expired", "reused", "mismatch_provider", "mismatch_login") else (
+                "mismatch" if v_reason.startswith("mismatch") else "invalid")
+            ba_metrics.record_verify(_vr)
+            ba_metrics.record_submit("verify_invalid")
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "error_code": "BETA_APPLY_VERIFY_INVALID",
+                "message": "账号核验凭据无效或不匹配，请重新验证账号",
+            })
+    else:
+        ba_metrics.record_verify("present")
+
     email = (body.email or "").lower().strip()
     email_configured = is_email_configured()
     if email_configured:
@@ -4147,6 +4178,10 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
                 "phone": body.phone,
                 "reason": reason,
                 "surveyData": body.surveyData,
+                # Issue #6300 D 档：审核侧区分已核验/未核验——上游 Admin Console
+                # 透传进申请记录；已核验按核验值回写白名单，未核验维持人工复核。
+                "verified": verified,
+                "verifiedProvider": account_type if verified else "",
             },
             timeout=10.0
         )
@@ -4185,10 +4220,15 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
         record_application(body.accountType, body.accountName, email,
                            email_verified=email_verified,
                            ip=get_client_ip(request))
+        # Issue #6300：转发成功后作废核验凭据（单次性锚点，同验证码消费口径）。
+        if verified:
+            from src.domains.mgmt.auth.beta_apply_verify import consume_credential
+            consume_credential((body.verifyToken or "").strip())
 
     payload.setdefault("success", forwarded_ok)
     payload["email_configured"] = bool(email_configured)
     payload["email_verified"] = email_verified
+    payload["verified"] = bool(verified)   # Issue #6300：归属核验结果透出
     ba_metrics.record_submit("ok" if forwarded_ok else "forward_failed")
     if not email_configured:
         payload.setdefault("email_verify_message", "当前未开启邮箱验证")
