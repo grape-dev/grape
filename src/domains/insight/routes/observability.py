@@ -265,10 +265,13 @@ def obs_logs(
     user: dict = Depends(require_org_member),
 ):
     from src.domains.insight.observability import logs as logs_mod
+    from src.domains.insight.observability.time_window import InvalidTimeRange
     try:
         return logs_mod.query(user, level=level, source=source, repo=repo, task_id=task_id,
                               trace_id=trace_id, q=q, since=since, until=until,
                               limit=limit, offset=offset)
+    except InvalidTimeRange as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
     except RepoNotVisible:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
     except Exception as e:
@@ -807,12 +810,15 @@ def obs_plugin_calls(
     """插件调用明细（plugin_audit.query 直出：组合筛选 + facets + 分页）。"""
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
+    from src.domains.insight.observability.time_window import InvalidTimeRange
     try:
         return pa.query(user, plugin=plugin, command=command, adapter=adapter,
                         outcome=outcome, repo=repo, task_id=task_id, q=q,
                         since=since, until=until,
                         duration_min=duration_min, duration_max=duration_max,
                         limit=limit, offset=offset)
+    except InvalidTimeRange as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
     except RepoNotVisible:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
     except Exception as e:
