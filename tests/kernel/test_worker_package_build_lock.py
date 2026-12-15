@@ -5,6 +5,7 @@
 worker/insight）都会调 build_package()，进程内 threading.Lock 挡不住跨进程：
 多个进程同时往同一个 `PKG_PATH + ".tmp"` 写 gzip 流 → 包被交叉覆盖成截断文件。
 """
+import io
 import os
 import subprocess
 import sys
@@ -140,11 +141,53 @@ def test_cache_usable_cheap_rejects_empty_stamp(monkeypatch, tmp_path):
     一个无法验证的旧包（升级窗口期旧进程产出旧戳包的同一失效面）。
     """
     wp = _isolated_wp(monkeypatch, tmp_path)
-    (tmp_path / "grape-worker.tar.gz").write_bytes(b"pkg")
+    pkg = tmp_path / "grape-worker.tar.gz"
+    pkg.write_bytes(b"pkg")
     (tmp_path / "VERSION").write_text("h-fixed", encoding="utf-8")
-    assert wp._cache_usable_cheap("h-fixed", "h-fixed", "") is False, \
+    token = wp._pkg_file_token(str(pkg))
+    assert wp._cache_usable_cheap("h-fixed", "h-fixed", "", token) is False, \
         "空戳被判为可复用（会换回无法验证的缓存包）"
-    assert wp._cache_usable_cheap("h-fixed", "h-fixed", "h-fixed") is True
+    assert wp._cache_usable_cheap("h-fixed", "h-fixed", "h-fixed", token) is True
+
+
+def test_cache_usable_cheap_rejects_replaced_pkg_file(monkeypatch, tmp_path):
+    """取戳后 PKG 被并发替换：锁内复核文件身份不一致，不得把对方包判为命中。
+
+    取戳（``_cached_pkg_code_version``）在锁外、复核在锁内；另一进程在两步之间把
+    ``PKG_PATH`` 换成包内戳不同的包并写入相同 VERSION 时，只用锁外读到的戳判定会让
+    本线程返回对方的坏包、删掉自己刚构建的 tmp。这里在提交锁内注入替换，断言
+    ``build_package`` 最终落盘的是本进程构建的包（内含 ``code_ver``）。
+    """
+    import tarfile
+
+    wp = _isolated_wp(monkeypatch, tmp_path)
+    monkeypatch.setattr(wp, "_cache_is_current", lambda: False)
+    # 先构建出一个 stamp == code_ver 的可用缓存包
+    wp.build_package()
+
+    def _bad_pkg(path):
+        with tarfile.open(path, "w:gz") as tar:
+            data = b"bad-stamp"
+            info = tarfile.TarInfo("grape-worker/VERSION")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+    real_cleanup = wp._cleanup_stale_tmp
+
+    def _cleanup_and_swap():
+        real_cleanup()
+        # 模拟另一进程在「取戳 → 锁内复核」之间替换 PKG_PATH（同为 ver 的新包）
+        tmp_bad = str(tmp_path / "other.tar.gz")
+        _bad_pkg(tmp_bad)
+        os.replace(tmp_bad, wp.PKG_PATH)
+
+    monkeypatch.setattr(wp, "_cleanup_stale_tmp", _cleanup_and_swap)
+
+    pkg = wp.build_package()
+
+    with tarfile.open(pkg, "r:gz") as tar:
+        stamp = tar.extractfile("grape-worker/VERSION").read().decode().strip()
+    assert stamp == "h-fixed", f"返回了并发替换的坏包（stamp={stamp!r}），未按身份令牌重写"
 
 
 def test_failed_build_removes_its_tmp(monkeypatch, tmp_path):

@@ -8,6 +8,7 @@
 - 重建不删除任何已有 wheel（grape-cli / 依赖都在）；
 - 快照硬链接固定替换前 inode，读到的是完整旧内容而非半替换内容。
 """
+import errno
 import os
 
 import src.kernel.worker_package as wp
@@ -114,6 +115,71 @@ def test_missing_dep_wheels_rejects_cross_version_wheel(tmp_path):
     assert "pyyaml>=6.0" in wp._missing_dep_wheels(str(wheels), "3.12")
     (wheels / "pyyaml-6.0.2-cp312-cp312-manylinux2014_x86_64.whl").write_bytes(b"new")
     assert "pyyaml>=6.0" not in wp._missing_dep_wheels(str(wheels), "3.12")
+
+
+def test_missing_dep_wheels_rejects_old_version_wheel(tmp_path):
+    """依赖版本上调后只剩旧版本同名 wheel：基名/平台/python 都像覆盖，仍须报缺失。"""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "pyyaml-5.4.1-cp312-cp312-manylinux2014_x86_64.whl").write_bytes(b"old")
+    assert "pyyaml>=6.0" in wp._missing_dep_wheels(str(wheels), "3.12"), \
+        "旧版本 wheel 冒充覆盖，依赖上调的缺口告警消失"
+    assert "pymysql>=1.1" in wp._missing_dep_wheels(str(wheels), "3.12")
+    (wheels / "pyyaml-6.0.2-cp312-cp312-manylinux2014_x86_64.whl").write_bytes(b"new")
+    assert "pyyaml>=6.0" not in wp._missing_dep_wheels(str(wheels), "3.12")
+
+
+def test_wheel_version_respects_upper_bound():
+    """``ruff`` 的 ``<0.18`` 上限同样参与判定（只比下限会把超上限误判为覆盖）。"""
+    assert wp._wheel_satisfies_dep("ruff-0.6.9-py3-none-any.whl", "ruff>=0.6,<0.18")
+    assert not wp._wheel_satisfies_dep("ruff-0.18.0-py3-none-any.whl", "ruff>=0.6,<0.18")
+
+
+def test_snapshot_skips_wheel_reclaimed_by_concurrent_promote(monkeypatch, tmp_path):
+    """列到后被并发 promote 回收的跨版本 wheel：跳过不计缺失，不阻断本次构建。"""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "keep-1.0-cp312-cp312-manylinux2014_x86_64.whl").write_bytes(b"keep")
+    (wheels / "old-1.0-cp311-cp311-win_amd64.whl").write_bytes(b"old")
+
+    real_link = os.link
+
+    def _gone(src, dst):
+        if os.path.basename(src) == "old-1.0-cp311-cp311-win_amd64.whl":
+            raise OSError(errno.ENOENT, "reclaimed")
+        return real_link(src, dst)
+
+    monkeypatch.setattr(wp.os, "link", _gone)
+    monkeypatch.setattr(
+        wp.shutil, "copy2",
+        lambda s, d: (_ for _ in ()).throw(OSError(errno.ENOENT, "reclaimed")))
+    snap, missing = wp._snapshot_wheels(str(wheels), "3.12")
+    try:
+        assert missing == [], f"跨版本 wheel 被回收但计入了缺失: {missing}"
+        assert os.path.isfile(os.path.join(snap, "keep-1.0-cp312-cp312-manylinux2014_x86_64.whl"))
+    finally:
+        import shutil
+        shutil.rmtree(snap, ignore_errors=True)
+
+
+def test_snapshot_reports_needed_wheel_that_disappeared(monkeypatch, tmp_path):
+    """本构建目标版本需要的 wheel 在快照期间消失：仍记缺失并 fail-closed。"""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "need-1.0-cp312-cp312-win_amd64.whl").write_bytes(b"need")
+    monkeypatch.setattr(
+        wp.os, "link",
+        lambda s, d: (_ for _ in ()).throw(OSError(errno.ENOENT, "gone")))
+    monkeypatch.setattr(
+        wp.shutil, "copy2",
+        lambda s, d: (_ for _ in ()).throw(OSError(errno.ENOENT, "gone")))
+    snap, missing = wp._snapshot_wheels(str(wheels), "3.12")
+    try:
+        assert missing == ["need-1.0-cp312-cp312-win_amd64.whl"], \
+            "目标版本需要的 wheel 消失却未报缺失（会产出缺依赖的包）"
+    finally:
+        import shutil
+        shutil.rmtree(snap, ignore_errors=True)
 
 
 def test_wheel_supports_python_abi3_and_pure(tmp_path):
