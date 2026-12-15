@@ -154,20 +154,15 @@ def progress_timestamps(cursor, task_id, tool_types=None, progress_types=None,
 
 
 
-def open_tool_epoch(cursor, task_id) -> float | None:
-    """在飞工具的起点：最后一条工具行是 `tool_use` 时它的时刻，否则 None。
+def _latest_tool_row(cursor, task_id, types):
+    """最近一条**工具**行（``(type, created_at)``，时间不可解析的行跳过往前看）。
 
-    「工具在飞」= 该工具已有 `tool_use`、尚无 `tool_result`/`tool_finish`。这回答的是
-    「引擎是不是正在等一条命令」，与「有进展」（工具已经产出）是两个事实，判据据此把
-    长命令/长终端输出和模型流中断区分开（`liveness.classify_progress` 的 tool_running）。
-
-    只看最新一条**工具**行（`task_messages.id` 单调，ORDER BY id DESC 首见即最新）：
-    最新是 `tool_use` 说明还未收尾；最新是回执说明上一次调用已结束、引擎回到了模型步。
-    与 `_latest_epoch_of` 同口径容错——时间不可解析的行跳过继续往前看，不因一条脏行
-    抹掉在飞事实。
+    工具类判据只需要一次扫描就能回答两个问题：
+    「最后一次工具调用是什么时候」（``type`` 无关）与「现在是不是有工具在飞」
+    （最新一行是 ``tool_use`` 即为在飞）。查询按 `id DESC` 首见即最新；脏时间行跳过
+    继续往前，与 `_latest_epoch_of` 同口径。返回 ``None`` 表示没有可用的工具行。
     """
-    from src.domains.runtime.engine import liveness as _lv
-    _types = tuple(_lv.TOOL_USE_EVENT_TYPES | _lv.TOOL_RESULT_EVENT_TYPES)
+    _types = tuple(types)
     _ph = ",".join("?" * len(_types))
     try:
         cursor.execute(
@@ -178,16 +173,61 @@ def open_tool_epoch(cursor, task_id) -> float | None:
     except Exception:
         return None
     for _row in rows or []:
-        # 只接受 (type, created_at) 两列：形如单列的游标（测试替身/旧调用点）无法
-        # 判定事件类型，按「没有在飞工具」保守返回，不臆测。
+        # 只接受 (type, created_at) 两列：形如单列的游标（测试替身/旧调用点）无法判定
+        # 事件类型，按「没有工具行」保守返回，不臆测。
         if not _row or len(_row) < 2:
             return None
         mtype, created_at = _row[0], _row[1]
         _e = epoch_of(created_at)
         if _e is None:
             continue
-        return _e if str(mtype or "").strip().lower() in _lv.TOOL_USE_EVENT_TYPES else None
+        return str(mtype or "").strip().lower(), _e
     return None
+
+
+def open_tool_epoch(cursor, task_id) -> float | None:
+    """在飞工具的起点：最后一条工具行是 `tool_use` 时它的时刻，否则 None。
+
+    「工具在飞」= 该工具已有 `tool_use`、尚无 `tool_result`/`tool_finish`。这回答的是
+    「引擎是不是正在等一条命令」，与「有进展」（工具已经产出）是两个事实，判据据此把
+    长命令/长终端输出和模型流中断区分开（`liveness.classify_progress` 的 tool_running）。
+
+    与 `progress_timestamps` 共用 `_latest_tool_row` 的同一次扫描口径；单独具名是给
+    只看在飞事实的调用方与用例用。
+    """
+    from src.domains.runtime.engine import liveness as _lv
+    _row = _latest_tool_row(
+        cursor, task_id, _lv.TOOL_USE_EVENT_TYPES | _lv.TOOL_RESULT_EVENT_TYPES)
+    if _row is None:
+        return None
+    _mtype, _epoch = _row
+    return _epoch if _mtype in _lv.TOOL_USE_EVENT_TYPES else None
+
+
+def progress_timestamps(cursor, task_id, tool_types=None, progress_types=None,
+                        reasoning_types=None) -> dict:
+    """判据要的四类时间戳 + 在飞起点（**四条查询**，锁内少一次扫描）。
+
+    `last_tool_call_at` 与 `tool_open_since` 由同一次工具行扫描得出（Issue #6614 复审：
+    无进展 sweeper 在全局 `db_lock` 内逐任务执行，多一条 `task_messages` 查询就多一次
+    20 行扫描、多占一次全局锁；合并后与原语义完全一致——仍是「最后一条工具行」）。
+    调用方必须持有 `db_lock`；异常返回全 None（调用方按「无进展数据」保守处理）。
+    """
+    from src.domains.runtime.engine import liveness
+    _tool_row = _latest_tool_row(cursor, task_id, tool_types or liveness.TOOL_CALL_EVENT_TYPES)
+    _tool_epoch = None if _tool_row is None else _tool_row[1]
+    _open_since = (None if _tool_row is None
+                   or _tool_row[0] not in liveness.TOOL_USE_EVENT_TYPES
+                   else _tool_row[1])
+    return {
+        "last_activity_at": _latest_epoch_of(cursor, task_id),
+        "last_tool_call_at": _tool_epoch,
+        "last_reasoning_at": _latest_epoch_of(
+            cursor, task_id, reasoning_types or liveness.REASONING_EVENT_TYPES),
+        "last_effective_progress_at": _latest_epoch_of(
+            cursor, task_id, progress_types or liveness.EFFECTIVE_PROGRESS_EVENT_TYPES),
+        "tool_open_since": _open_since,
+    }
 
 
 def _tool_input_fingerprint(tool, input_json) -> str:
