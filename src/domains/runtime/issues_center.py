@@ -2748,6 +2748,11 @@ def _claim_pending_review_stage(repo_key: str, issue_number, owner_agent: str) -
                 (owner_agent, repo_key, issue_number))
             _rt_db.commit()
             _flipped = c.rowcount > 0
+            # 这条写入是「首次进入待审核」的权威判据，留痕不能指望 setter 代偿
+            # （setter 失败正是本判据要覆盖的场景）。
+            log.info(f"[im-notify] pending_review stage claim "
+                     f"{'flipped' if _flipped else 'already-pending'} "
+                     f"{repo_key}/#{issue_number}")
             return _flipped, _flipped
     except Exception as _e:  # noqa: BLE001 - 未落地但按已翻转处理，宁重发不漏发
         log.warning(f"[im-notify] pending_review stage claim failed, "
