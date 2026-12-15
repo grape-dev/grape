@@ -6,7 +6,6 @@
 """
 import json
 import os
-import sys
 from unittest.mock import patch
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -17,6 +16,7 @@ from src.api.db_setup import init_database                  # noqa: E402
 
 _REPO = "gitcode:org/notifygate"
 _NUM = 9701
+_IDENT = "IKTVZQ"
 
 _ALL_COMPLETED = {"vod": "completed", "issue": "completed", "coding": "completed",
                   "qa": "completed", "sre": "completed"}
@@ -71,7 +71,7 @@ def _seed(status="processing", stage="sre"):
     set_issue_stage(_REPO, f"#{_NUM}", stage, stage)
 
 
-def _finalize_with_notify_spy(calls):
+def _finalize_with_notify_spy(calls, issue_number=_NUM):
     """跑一次收口，把通知调度替换成记录器（只替换 core 侧调用点）。"""
     import src.domains.runtime.issues_center as _ic_core
 
@@ -80,7 +80,29 @@ def _finalize_with_notify_spy(calls):
 
     with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
             patch.object(_ic_core, "_schedule_pending_review_notify", _spy):
-        return _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
+        return _ic_core.finalize_issue_to_pending_review(_REPO, f"#{issue_number}", "sre", source="test")
+
+
+def _seed_ident(status="processing", stage="sre"):
+    """按 gitee 字符串 ident 建档与落事件（events.issue_id='#IK*'）。"""
+    from src.api.session_store import set_issue_stage
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM events WHERE repo_key=?", (_REPO,))
+        c.execute("DELETE FROM issue WHERE repo_key=?", (_REPO,))
+        c.execute(
+            "INSERT OR REPLACE INTO issue (user_id, assignee, repo_key, issue_number, status, "
+            "completed_at, completed_reason) VALUES (0, '', ?, ?, ?, NULL, NULL)",
+            (_REPO, _IDENT, status))
+        for _ag, _st in _ALL_COMPLETED.items():
+            c.execute(
+                "INSERT INTO events (repo_key, issue_id, event_type, agent_type, status, "
+                "structured_output, payload) VALUES (?,?,?,?,?,?,?)",
+                (_REPO, f"#{_IDENT}", "pull_request_merged", _ag, _st,
+                 json.dumps({"conclusion": _CONCLUSION}, ensure_ascii=False),
+                 json.dumps({"pull_request": {"number": 1}})))
+        db.commit()
+    set_issue_stage(_REPO, f"#{_IDENT}", stage, stage)
 
 
 def test_finalize_schedules_pending_review_notify_with_conclusion():
@@ -91,6 +113,19 @@ def test_finalize_schedules_pending_review_notify_with_conclusion():
     assert len(calls) == 1, calls
     _repo, _num, _rp, _refs = calls[0]
     assert (_repo, _num) == (_REPO, _NUM)
+    assert "sre" in _rp and _CONCLUSION in _rp, _rp
+    assert _refs == "PR #1", _refs
+
+
+def test_finalize_schedules_notify_for_string_ident():
+    """gitee 字符串 ident（IK*）流经收口：编号归一后通知正文仍取到结论与 PR。"""
+    _seed_ident()
+    calls = []
+    _res = _finalize_with_notify_spy(calls, issue_number=_IDENT)
+    assert _res == "pending_review", _res
+    assert len(calls) == 1, calls
+    _repo, _num, _rp, _refs = calls[0]
+    assert _num == _IDENT, _num
     assert "sre" in _rp and _CONCLUSION in _rp, _rp
     assert _refs == "PR #1", _refs
 

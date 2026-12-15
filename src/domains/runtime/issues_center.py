@@ -2710,23 +2710,36 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
         log.warning(f"auto-finalize: latest event status query failed {repo_key}/{issue_id_tag}: {_e}")
         return out
 
-def _finalize_review_summary(repo_key: str, issue_number: int, agent_type: str) -> tuple:
+def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tuple:
     """末节点全绿收口时的待审核通知正文（结论摘要 + PR 引用）。
 
     取该 Issue 最新一条 completed 事件的结论：优先 ``structured_output.conclusion``，
     退回 ``result`` 前 200 字；PR 号取同一事件 payload 的 ``pull_request.number``。
     任何解析失败一律降级为空串/空引用，由调用方给兜底文案（请审核确认交付结果）。
+
+    ``issue_number`` 保持平台原生形态（数字或 gitee 字符串 ident），编号归一走
+    ``_issue_num_or_ident``，不得再 ``int()`` 强转——ident 强转必抛且被吞，通知正文归空。
+    事件查询与 ``_issue_latest_event_status_by_agent`` 同口径：``issue_id`` 兼容带/不带
+    ``#`` 两种历史形态，并排除 ``SYSTEM_TRACE_EVENT_TYPES``（系统留痕不是执行载体）。
     """
     import json as _json
+    from src.api.session_store import _issue_num_or_ident
     _summary, _refs = "", ""
+    _num = _issue_num_or_ident(issue_number)
+    if _num is None:
+        return _summary, _refs
+    _num_s = str(_num)
+    _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
+    _trace_ph = ",".join("?" for _ in _trace)
     try:
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
                 "SELECT structured_output, result, payload FROM events "
-                "WHERE repo_key=? AND issue_id=? AND status='completed' "
+                "WHERE repo_key=? AND issue_id IN (?, ?) AND status='completed' "
+                f"AND event_type NOT IN ({_trace_ph}) "
                 "ORDER BY seq DESC LIMIT 1",
-                (repo_key, f"#{int(issue_number or 0)}"))
+                (repo_key, f"#{_num_s}", _num_s, *_trace))
             _row = c.fetchone()
     except Exception as _e:  # noqa: BLE001 - 通知正文失败不得影响收口
         log.warning(f"[im-notify] finalize review summary read failed "
@@ -3445,8 +3458,11 @@ def _schedule_pending_review_notify(repo_key: str, issue_number: int,
     best-effort：解析/调度失败仅日志。
     """
     try:
-        _num = int(issue_number or 0)
-        if not _num:
+        # gitee 字符串 ident 会流经末节点收口：编号归一走 _issue_num_or_ident，
+        # int() 强转对 ident 必抛并被此处 except 吞掉 → 待审核通知静默不发。
+        from src.api.session_store import _issue_num_or_ident
+        _num = _issue_num_or_ident(issue_number)
+        if _num is None:
             return
         targets = _resolve_issue_notify_targets(repo_key, _num)
         _fire_notify_coro(_run_pending_review_notify(
