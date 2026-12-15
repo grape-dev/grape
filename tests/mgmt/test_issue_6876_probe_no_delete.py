@@ -121,6 +121,7 @@ def test_metadata_repair_does_not_claim_success_when_the_write_misses():
     assert row["repo_name"] == DISPLAY_NAME  # memory row untouched
     info.assert_not_called()
 
+
 class _Route:
     """urlopen stub: match bare URL -> (status, body); records every URL."""
 
@@ -195,3 +196,36 @@ def test_hooks_probe_uses_the_same_address_as_the_repo_check():
     assert new_root in route.urls and new_root + "/hooks" in route.urls, route.urls
     assert not any("testorg" in u for u in route.urls), route.urls
     udb.set_host_status.assert_not_called()
+
+
+def test_hooks_probe_outcomes_are_visible_in_the_info_log(caplog):
+    """Observability contract: an uncertain /hooks outcome stays readable at the
+    default info level. The probe no longer deletes rows, so this log is the only
+    trace of what the probe decided for a given repository."""
+    import logging
+    from unittest.mock import patch
+
+    from src.domains.mgmt.routes import repos as repos_mod
+
+    repo = "https://gitcode.com/api/v5/repos/testorg/path-slug"
+    rows = [{"repo_key": RK, "repo_name": DISPLAY_NAME, "webhook_id": 999,
+             "full_name": "testorg/path-slug"}]
+    for hooks_route, expected in (((403, {}), "403"), ((200, []), "empty")):
+        route = _Route({repo: (200, {}), repo + "/hooks": hooks_route})
+        with caplog.at_level(logging.INFO), \
+                patch.object(repos_mod, "user_db") as udb, \
+                patch.object(repos_mod, "_probe_repo_token", return_value="tok"), \
+                patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
+                      return_value={"username": "t"}), \
+                patch("urllib.request.urlopen", side_effect=route), \
+                patch("src.kernel.repo_cleanup.cascade_cleanup_repo_data") as cascade:
+            udb.get_managed_repos.return_value = rows
+            repos_mod._probe_stale_repos(1)
+
+        cascade.assert_not_called()
+        udb.remove_managed_repo.assert_not_called()
+        udb.set_host_status.assert_not_called()
+        infos = [rec.getMessage() for rec in caplog.records
+                 if rec.levelno == logging.INFO and "probe:" in rec.getMessage()]
+        assert any(RK in msg and expected in msg for msg in infos), (expected, infos)
+        caplog.clear()
