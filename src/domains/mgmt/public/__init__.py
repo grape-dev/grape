@@ -14,6 +14,8 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+# 死链哨兵（Issue #6702）：与 knowledge 模块共用同一常量，避免字符串重复定义漂移。
+from src.domains.mgmt.knowledge import OBS_KEY_NOT_FOUND
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
 
@@ -25,10 +27,6 @@ from src.domains.mgmt.autopilot_state import (  # noqa: F401
     dispatch_reason,
     reason_for_state,
 )
-
-# 死链哨兵（Issue #6702）：与 src.domains.mgmt.knowledge.OBS_KEY_NOT_FOUND 同一值，
-# 在此导入以避免字符串重复定义漂移。
-from src.domains.mgmt.knowledge import OBS_KEY_NOT_FOUND  # noqa: E402
 
 from typing import Any
 
@@ -2645,10 +2643,11 @@ _ANY_QUERIES: dict[str, str] = {
         "offline_since='', backoff_until='', circuit_paused=0, updated_at=? WHERE id=?"),
     # ── 事件知识清理 + 账户名解析（runtime/routes/events.py：原「mgmt_lib 优先 + 本地兜底 SQL」
     # 的兜底侧与引擎 scope 子查询上移；列序/谓词与原语句逐字一致，写语句不含 SQL 专有语法）──
+    # 死链哨兵不是 OBS 对象键（Issue #6702）：不进入删除清单。
     "knowledge_obs_keys_scoped": (
         "SELECT obs_key FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope=? AND agent_type=? AND issue_num=? "
-        "AND obs_key!='' AND obs_key IS NOT NULL"),
+        "AND obs_key!='' AND obs_key IS NOT NULL AND obs_key<>?"),
     "knowledge_ids_scoped_portable": (
         "SELECT id FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope=? AND agent_type=? AND issue_num=?"),
@@ -2714,7 +2713,7 @@ _ANY_QUERIES: dict[str, str] = {
     "knowledge_baseline_files": (
         "SELECT file_path, obs_key FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope='baseline' AND obs_key!='' AND obs_key IS NOT NULL "
-        f"AND obs_key<>'{OBS_KEY_NOT_FOUND}' "
+        "AND obs_key<>? "
         "AND archived=0 ORDER BY id DESC"),
     # ── 仓库级 bot token 与登录名（kernel/token_resolver 第 2 级策略）──
     # 原实现在 kernel 里直连进程主库：三库拓扑下进程库没有 managed_repos（无视图 → 1146，
@@ -3208,7 +3207,8 @@ def baseline_knowledge_files_any(repo_key: str) -> list[tuple]:
     """
     if not repo_key:
         return []
-    return [tuple(r) for r in read_all_any("knowledge_baseline_files", (repo_key,))]
+    return [tuple(r) for r in read_all_any("knowledge_baseline_files",
+                                           (repo_key, OBS_KEY_NOT_FOUND))]
 
 
 def has_manual_knowledge_ref(repo_key: str, agent_type: str = "", issue_num: int = 0,
@@ -3504,7 +3504,8 @@ def knowledge_obs_keys_scoped(repo_key: str, scope: str, agent_type: str,
     issue_num 按调用方原值绑定（原 SQL 就是这么绑的；gitee 的 issue 号可能是非数字串，
     这里不强制 int，避免把可跑的站点点成 500）。
     """
-    rows = read_all_any("knowledge_obs_keys_scoped", (repo_key, scope, agent_type, issue_num))
+    rows = read_all_any("knowledge_obs_keys_scoped",
+                        (repo_key, scope, agent_type, issue_num, OBS_KEY_NOT_FOUND))
     return [str(r[0]) for r in rows if r and r[0]]
 
 
