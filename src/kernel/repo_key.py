@@ -120,6 +120,23 @@ def parse_repo_key(repo_key: str) -> tuple[str, str, str]:
     return provider, owner, repo
 
 
+def repo_address(row: dict) -> tuple[str, str, str]:
+    """托管行的可访问地址 (provider, owner, slug)。
+
+    唯一事实源是仓库的路径段：``full_name`` 优先（改名后最新），其次 ``repo_key``。
+    ``repo_name`` 不参与——元数据刷新曾把 VCS 展示名（如中文名）写进该列，拿它拼
+    ``/repos/{owner}/{repo_name}`` 恒定 404，探活据此把正常仓库判成已删除。凡拼地址
+    的地方都取这里，别再基于 ``repo_name`` 现算一份。
+    """
+    provider, owner, slug = parse_repo_key(str(row.get("repo_key") or ""))
+    full_name = str(row.get("full_name") or "").strip()
+    if "/" in full_name:
+        full_owner, _, full_slug = full_name.rpartition("/")
+        if full_owner and full_slug:
+            return provider, full_owner, full_slug
+    return provider, owner or "", slug or ""
+
+
 def split_owner_repo(owner_repo: str) -> tuple[str, str]:
     """owner/repo（或 gitcode:owner/repo）→ (owner, repo)，兼容带/不带前缀。
 

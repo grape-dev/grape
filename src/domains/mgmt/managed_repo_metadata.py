@@ -90,10 +90,10 @@ def refresh(user: dict, repos: list[dict]) -> None:
     """
     if not repos:
         return
-    from src.kernel.repo_key import parse_repo_key
+    from src.kernel.repo_key import parse_repo_key, repo_address
     from src.domains.runtime.public import VcsApiClient, list_vcs_platforms
-    # 凭据探测留在 routes 层（凭据解析属路由职责）；懒导入避免模块环。
-    from src.domains.mgmt.routes import repos as repos_mod
+    # 库写在 mgmt 域内，懒导入避免模块环。
+    from src.domains.mgmt.user import db as user_db
 
     username = str(user.get("username") or "")
     if not username:
@@ -120,14 +120,13 @@ def refresh(user: dict, repos: list[dict]) -> None:
             continue
         # 本地不变量（Issue #6876）：repo_name 必须等于可访问 slug。历史行曾被写成
         # VCS 展示名，探活拿它拼 URL 恒 404 → 误删。这里就地修，不依赖远端响应。
-        # 地址不变量只有一处实现：复用探活的 _repo_address（full_name 优先，其次
-        # repo_key），owner 与 slug 必然同源，不会写出自相矛盾的行。
-        _, _addr_owner, _slug = repos_mod._repo_address(r)
+        # 地址不变量只有一处实现（kernel.repo_key.repo_address：full_name 优先，
+        # 其次 repo_key），owner 与 slug 必然同源，不会写出自相矛盾的行。
+        _, _addr_owner, _slug = repo_address(r)
         if _slug and (str(r.get("repo_name") or "") != _slug
                       or str(r.get("repo_owner") or "") != _addr_owner):
             try:
-                from src.domains.mgmt.user import db as _udb
-                _ok = _udb.update_managed_repo_metadata(
+                _ok = user_db.update_managed_repo_metadata(
                     repo_key, _addr_owner, _slug, f"{_addr_owner}/{_slug}")
             except Exception as e:
                 _ok = False
@@ -142,7 +141,9 @@ def refresh(user: dict, repos: list[dict]) -> None:
             _mark_refreshed(repo_key, now)
             continue
         if provider not in token_cache:
-            token_cache[provider] = repos_mod._probe_repo_token(username, user_id, provider)
+            # 凭据探测仍在 routes 层（凭据解析属路由职责）；局部导入避免模块环。
+            from src.domains.mgmt.routes.repos import _probe_repo_token
+            token_cache[provider] = _probe_repo_token(username, user_id, provider)
         token = token_cache[provider]
         if not token:
             # 无 token 时同样写入刷新时间：否则该仓每次列表请求都重复探测 token。
@@ -182,7 +183,6 @@ def refresh(user: dict, repos: list[dict]) -> None:
             _mark_refreshed(repo_key, now)
             continue
 
-        from src.domains.mgmt.user import db as user_db
         if user_db.update_managed_repo_metadata(repo_key, new_owner, new_name, new_full):
             r["repo_owner"] = new_owner
             r["repo_name"] = new_name

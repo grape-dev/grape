@@ -272,24 +272,6 @@ def _provider_from_token(user: dict) -> tuple[str, str]:
     return "", ""
 
 
-def _repo_address(row: dict) -> tuple:
-    """托管行的可访问地址 (provider, owner, slug)。
-
-    唯一事实源是仓库的路径：``full_name`` 优先（改名后最新），其次 ``repo_key``。
-    ``repo_name`` 曾被元数据刷新写成 VCS 展示名（如中文名），拿它拼
-    ``/repos/{owner}/{repo_name}`` 必然 404 —— 探活因此把正常仓库判成已删除
-    （Issue #6876 事故）。此后任何拼地址的代码都必须走这里。
-    """
-    from src.kernel.repo_key import parse_repo_key
-    provider, owner, slug = parse_repo_key(str(row.get("repo_key") or ""))
-    full_name = str(row.get("full_name") or "").strip()
-    if "/" in full_name:
-        _o, _, _r = full_name.rpartition("/")
-        if _o and _r:
-            return provider, _o, _r
-    return provider, owner or "", slug or ""
-
-
 # 托管全流程（bot 合作者 + webhook 建/删/探 + 库回写）已实装的平台 =
 # provider 模块声明 HOSTING_FULL_FLOW 的集合（模块能力位驱动，routes 零平台字面量）。
 # 其余在册平台可用 /repair-host 的卡驱动兜底，但 host 全流程未接入——必须显式拒绝，
@@ -934,6 +916,9 @@ def _probe_stale_repos(user_id):
     fail-safe：平台未在册 / 该平台无可用 token / 非 404 → 不做判定。
     """
     import concurrent.futures, urllib.request, urllib.error, json as _json
+    # 拼地址只认 kernel 的公共口径（full_name 优先，其次 repo_key）：repo_name 是展示
+    # 字段，拿它拼 /repos/{owner}/{repo_name} 会恒定 404（Issue #6876）。
+    from src.kernel.repo_key import repo_address
 
     all_repos = user_db.get_managed_repos(user_id)
     if not all_repos:
@@ -967,7 +952,7 @@ def _probe_stale_repos(user_id):
         repo_key = r["repo_key"]
         # repo_key carries the address the repository answers on; repo_name is a
         # display field that can drift from it, so the probe resolves the slug here.
-        provider, owner, repo_name = _repo_address(r)
+        provider, owner, repo_name = repo_address(r)
         if not owner or not repo_name:
             return
         if provider not in _listable:
@@ -1002,7 +987,7 @@ def _probe_stale_repos(user_id):
         if not expected_wh:
             continue
         repo_key = r["repo_key"]
-        provider, owner, repo_name = _repo_address(r)
+        provider, owner, repo_name = repo_address(r)
         if not owner or not repo_name:
             continue
         if provider not in _listable:

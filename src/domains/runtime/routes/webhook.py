@@ -392,9 +392,9 @@ def _handle_repo_deleted(repo: str, provider: str, trigger_detail: str) -> dict:
                                           trigger="webhook")
         log.info(f"Webhook repo-deleted: cascade cleanup {repo_key} done ({trigger_detail}): {stats}")
     except RepoCleanupError as e:
-        # 事务已回滚；保留 managed 记录，探活轮询兜底重试
+        # 事务已回滚；保留 managed 记录，等 owner 显式解除托管或上游再次投递
         log.warning(f"Webhook repo-deleted: cascade cleanup {repo_key} failed (rolled back, "
-                    f"polling will retry): {e}")
+                    f"no automatic retry): {e}")
         return {"status": "cleanup_failed_retryable", "message": str(e)}
 
     try:

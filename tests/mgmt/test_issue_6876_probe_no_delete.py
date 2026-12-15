@@ -82,14 +82,14 @@ def test_probe_only_addresses_the_slug():
 
 
 def test_repo_address_prefers_the_renamed_full_name():
-    from src.domains.mgmt.routes.repos import _repo_address
+    from src.kernel.repo_key import repo_address
 
     row = {"repo_key": "gitcode:oldorg/old-slug",
            "full_name": "neworg/new-slug", "repo_name": DISPLAY_NAME}
-    assert _repo_address(row) == ("gitcode", "neworg", "new-slug")
+    assert repo_address(row) == ("gitcode", "neworg", "new-slug")
 
     row2 = {"repo_key": RK, "repo_name": DISPLAY_NAME}
-    assert _repo_address(row2) == ("gitcode", "testorg", "path-slug")
+    assert repo_address(row2) == ("gitcode", "testorg", "path-slug")
 
 
 def test_metadata_refresh_repairs_a_display_name_without_remote_call():
