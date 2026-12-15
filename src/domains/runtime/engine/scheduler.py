@@ -4366,9 +4366,16 @@ def _reap_zombie_executions() -> None:
                 _at_by_id = {}
                 if _direct_ids:
                     _ph = ",".join(["?"] * len(_direct_ids))
-                    for _r in c2.execute(
+                    # 批量取数失败只跳过本行来源：异常隔离在单次查询内，不让一次
+                    # 查询故障中断整轮回收（下轮重试），避免扩大回收延迟（Issue #6864 审查 F6）。
+                    try:
+                        _rows = c2.execute(
                             f"SELECT {_AGENT_TASK_SELECT} FROM agent_tasks "
-                            f"WHERE id IN ({_ph})", tuple(_direct_ids)).fetchall():
+                            f"WHERE id IN ({_ph})", tuple(_direct_ids)).fetchall()
+                    except Exception as _e:  # noqa: BLE001
+                        log.warning(f"zombie reap batch agent_tasks query failed: {_e}")
+                        _rows = []
+                    for _r in _rows:
                         _at_by_id[str(_r[0])] = _r
                 for row in _eligible:
                     _exec_id, _exec_atid, _exec_started, _exec_created = row
@@ -4383,11 +4390,16 @@ def _reap_zombie_executions() -> None:
                 _at_ids = sorted({str(r[0]) for r in _at_by_exec.values()})
                 if _at_ids:
                     _ph = ",".join(["?"] * len(_at_ids))
-                    for _r in c2.execute(
+                    try:
+                        _rt_rows = c2.execute(
                             "SELECT t.id, t.runtime_id, ar.status, ar.last_seen_at "
                             "FROM agent_tasks t "
                             "LEFT JOIN agent_runtimes ar ON ar.id = t.runtime_id "
-                            "WHERE t.id IN (" + _ph + ")", tuple(_at_ids)).fetchall():
+                            "WHERE t.id IN (" + _ph + ")", tuple(_at_ids)).fetchall()
+                    except Exception as _e:  # noqa: BLE001
+                        log.warning(f"zombie reap batch runtime query failed: {_e}")
+                        _rt_rows = []
+                    for _r in _rt_rows:
                         # 保持与原逐行查询一致的取值序：(runtime_id, status, last_seen_at)
                         _rt_by_atid[str(_r[0])] = (_r[1], _r[2], _r[3])
         for row in _eligible:
