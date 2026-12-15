@@ -1537,3 +1537,19 @@ jobs:
         # 注册冲突回包、租约续期/过期清理与活跃实例查询面任一回归都无人发现。
         run: |
           python -m pytest -q tests/runtime/test_issue_6759_worker_identity_conflict.py
+      - name: "Sandbox admin audit routes under 4-process mgmt assembly (issue #6618)"
+        # mgmt 进程与沙箱写入方分处不同进程：审计路由被 SPA 兜底吞成 HTML、只读查询
+        # 拿不到记录、读写两侧解析到不同 JSONL，都不会让既有套件变红。本步骤覆盖
+        # 路由先于 SPA 注册、只读查询按写侧发布的路径事实取到同一份事件、
+        # 读侧不建目录/不铸 HMAC 密钥，以及「路径未发布」「日志不可读」各自返回
+        # 独立 503 原因而非 200 total=0。
+        run: |
+          python -m pytest -q tests/api/test_issue_6618_sandbox_admin_mgmt_routes.py
+
+      - name: "Sandbox audit file shared across 4-process containers (issue #6618)"
+        # 审计 JSONL 与「路径事实」分处两卷：写侧在 worker 容器按默认 /var/log/grape/ 落盘，
+        # 读侧在 mgmt 容器按事实读同一路径。审计目录漏挂时写侧写入容器本地盘、读侧父目录
+        # 不存在，端点恒 503 log_unreadable——编排与代码默认路径任一侧漂移都不会让既有套件
+        # 变红。本步骤把 compose 卷清单与 bootstrap 的审计默认路径当契约比对。
+        run: |
+          python -m pytest -q tests/deploy/test_issue_6618_audit_volume.py

@@ -10407,6 +10407,55 @@ def refresh_whitelist_cache() -> None:
     _WhitelistCache.get().refresh()
 
 
+# ── 沙箱审计只读查询面（mgmt 管理面跨进程消费）────────────────────────────
+# 管理进程不初始化沙箱组件（init_sandbox_components 会建 runtime 属主表），只按写侧
+# 发布的路径事实读 JSONL。失败分类在这里定型，调用方不必知道 runtime 内部异常类型。
+
+
+class AuditQueryError(Exception):
+    """只读审计查询失败。
+
+    reason 区分两种「查不到」的原因——二者都与「该任务无审计事件」不同：
+    - path_unpublished：写侧未发布路径事实（读写两侧不在同一文件系统）；
+    - log_unreadable：事实中的路径不可达或内容不可读。
+    """
+
+    def __init__(self, reason: str, message: str, path: str = ""):
+        super().__init__(message)
+        self.reason = reason
+        self.path = path
+
+
+def readonly_sandbox_audit_events(task_id: str) -> list[dict]:
+    """只读查询沙箱审计记录（不建目录、不生成密钥、不起写线程）。"""
+    from src.domains.runtime.agents.sandbox.bootstrap import get_readonly_sandbox_audit as _impl
+
+    return _readonly_audit_events(_impl, task_id)
+
+
+def readonly_external_api_audit_events(task_id: str) -> list[dict]:
+    """只读查询外部 API 审计记录。"""
+    from src.domains.runtime.agents.sandbox.bootstrap import (
+        get_readonly_external_api_audit as _impl,
+    )
+
+    return _readonly_audit_events(_impl, task_id)
+
+
+def _readonly_audit_events(get_audit, task_id: str) -> list[dict]:
+    from src.domains.runtime.agents.sandbox.audit import AuditLogUnreadable
+    from src.domains.runtime.agents.sandbox.bootstrap import AuditPathUnpublished
+
+    try:
+        audit = get_audit()
+    except (AuditPathUnpublished, OSError) as e:
+        raise AuditQueryError("path_unpublished", str(e))
+    try:
+        return audit.get_events_by_task(task_id)
+    except AuditLogUnreadable as e:
+        raise AuditQueryError("log_unreadable", str(e), getattr(audit, "path", ""))
+
+
 def is_plugin_mode() -> bool:
     """当前管线模式是否为 plugin（plugin/legacy 二选一）。"""
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode as _impl

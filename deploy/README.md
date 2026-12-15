@@ -230,6 +230,21 @@ overlayfs copy-up 可能以「删旧建新」替换 `data/sessions.db-wal` / `-s
    指到卷内路径），不要让 WAL/SHM 落在容器可写层；
 2. 反复触发时可用 `DEVOPS_DB_JOURNAL_MODE=truncate|delete` 规避（默认 `wal` 不变）。
 
+## 跨进程共享卷（沙箱审计，Issue #6618）
+
+容器之间不共享可写层：被一个进程写、被另一个进程读的文件，必须两边挂同一个命名卷，
+否则两侧各自看到一份同名文件。沙箱审计就是这个形态——写入方是 worker 进程，读取方是
+mgmt 进程的 `/admin/sandbox/audit/{task_id}` 与 `/alerts`。
+
+| 卷 | 容器内路径 | 内容 |
+|---|---|---|
+| `grape-data` | `/app/data` | SQLite 库 + 审计路径事实 `<data>/state/sandbox-audit-paths.json` |
+| `grape-audit` | `/var/log/grape` | 沙箱审计 JSONL、外部 API 审计 JSONL |
+
+审计目录漏挂时，写入方在自己的容器里 `makedirs` 成功并写进容器本地盘，读取方父目录
+不存在，查询恒 503 `log_unreadable`（与 `path_unpublished` 是两个独立原因码）。裸容器
+部署需要自行把同一宿主目录挂到两类进程的 `/var/log/grape`。
+
 ## 滚动重启 SOP（Issue #3969）
 
 **目标**：单台 worker 重启/升级不再引发 `/api/runtime/*` 全量 502。基线事故为
