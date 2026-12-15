@@ -81,7 +81,7 @@ test-incremental: ## Run PR incremental gate (Issue #6882): guards always run + 
 		echo "test-incremental: 必须显式传 GATE_BASE=origin/<合入分支>（默认/HEAD 会造成空 diff 静默通过，D6② 禁止）" >&2; \
 		exit 2; \
 	fi
-	$(PYTHON) scripts/pr_incremental_gate.py --base "$(GATE_BASE)" --head HEAD $(GATE_ARGS)
+	$(TEST_PYTHON) scripts/pr_incremental_gate.py --base "$(GATE_BASE)" --head HEAD $(GATE_ARGS)
 
 run: ## Start the API server (dev mode)
 	$(PYTHON) start_server.py

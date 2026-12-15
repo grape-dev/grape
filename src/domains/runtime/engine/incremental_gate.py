@@ -279,7 +279,8 @@ def attribute_failures(failures: Iterable[str] | None,
 
 
 def _render_execution_progress(batches: dict) -> list[str]:
-    """按批（域）已完成 / 未执行清单——预算耗尽时验收要求同时列出两侧。"""
+    """按批（域）已完成 / 未执行清单——预算耗尽时验收要求同时列出两侧，
+    未执行段即使为空也必须显式输出（与已完成互斥，不得隐去）。"""
     executed = list(batches.get("executed") or [])
     pending = list(batches.get("resource_pending") or [])
     lines = ["\n### 执行进度（按批/域）"]
@@ -289,11 +290,16 @@ def _render_execution_progress(batches: dict) -> list[str]:
     else:
         lines.append("- 已完成：无")
     if pending:
-        for batch, remaining in pending:
+        for batch, _ in pending:
             lines.append(f"- 资源不足批：{batch}")
-            if remaining:
-                lines.append("  - 未执行：")
-                lines.extend(f"    - {c}" for c in remaining)
+        remaining: list[str] = []
+        for _, batch_remaining in pending:
+            remaining.extend(c for c in batch_remaining if c not in remaining)
+        if remaining:
+            lines.append("  - 未执行：")
+            lines.extend(f"    - {c}" for c in remaining)
+        else:
+            lines.append("  - 未执行：无")
     else:
         lines.append("- 未执行：无")
     return lines
