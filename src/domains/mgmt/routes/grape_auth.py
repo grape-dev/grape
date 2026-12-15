@@ -1179,9 +1179,10 @@ def beta_apply_verified_identities(user: dict = Depends(require_no_session_token
         for i in (identities or [])
         if i.get("provider") and i.get("external_login")
     ]
-    # B 档只做「预填+锁定」，与 A 档凭据链不同：已登录本身就是强归属证据，
-    # 提交时前端随表单带上 prefillProvider/prefillUsername，服务端按 A 档
-    # 同口径把它们并入核验判定（提交端点核验段）——这里先返回数据面。
+    # B 档只做「预填+锁定」，与 A 档凭据链不同：已登录事实就是归属证据，
+    # 提交体无 prefill 字段、服务端不把 B 档并入核验判定（verified=false，
+    # 走上游人工复核）——本端点只返回数据面（审查 F3：按现状如实描述，
+    # 不虚构不存在的服务端契约）。
     return {"identities": items}
 
 @router.get("/me", operation_id="grape_auth_me")
@@ -1697,18 +1698,41 @@ def _handle_oauth_verify(request, provider, user_info, popup=False):
     from fastapi.responses import RedirectResponse
     from src.domains.mgmt.auth.beta_apply_verify import issue_verify_credential
 
+    # 架构闸 C2：verify 新增的外部调用链（exchange_token/get_user_info）成功时
+    # 无接口日志——在此记一次链路日志（provider/结果，不含任何 token）。
+    from src.kernel.config import log as _klog
     external_login = str(user_info.get("external_login") or "")
     if not external_login:
+        _klog.info(
+            "beta-apply verify oauth: provider=%s result=no_external_id", provider)
         return _oauth_error_redirect(request, "no_external_id", popup=popup)
 
+    _klog.info(
+        "beta-apply verify oauth: provider=%s result=ok login=%s",
+        provider, external_login[:3] + "***")
     token = issue_verify_credential(provider, external_login)
     from src.kernel import beta_apply_metrics as ba_metrics
     ba_metrics.record_verify("issued")
+    # 架构闸 C3：归属核验的签发/接受是审核侧回写白名单的授权依据，判定过程
+    # 必须可审计（计数器只有聚合值，没有账号/渠道/时间/拒绝原因维度）。
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit(
+            "beta_apply_verify_issued", user_id=0,
+            ip=request.client.host if request.client else "",
+            detail={"provider": provider,
+                    "login": auth_audit.mask_identifier(external_login)})
+    except Exception:  # noqa: BLE001 - 审计失败不影响核验链路
+        pass
     # verify_login 与凭据一起回页：凭据里有 login 但前端读不出（签名体），
     # 页面需要展示「已核验的账号名」并锁定输入框。login 是服务端从第三方
     # userinfo 取的（非用户手填），出现在 URL 不构成 #3054 的用户可控 XSS 面
-    # （可控输入才会被反射）；仍过一层 encodeURIComponent 卫生化。
-    from urllib.parse import quote as _urlquote
+    # （可控输入才会被反射）。编码纪律：**原值直传，由 _build_redirect_url
+    # urlencode 统一编码一次**（#3054 P0-3 不变量）；前端 URLSearchParams.get /
+    # 中继页 params.get 各自动解一层=原值。此前在此处先 quote 一遍会被
+    # urlencode 二次编码，含 @/空格/非 ASCII 的 login 回页带残码，提交
+    # 验签 mismatch_login 400（审查 F1）。
+    
     # verify 支持 both 整页回跳与 popup 中继：
     # - popup=False（独立申请页）：302 回 /static-vue/beta-apply?verify_token=…
     #   由页面 onMounted 消费；
@@ -1717,7 +1741,7 @@ def _handle_oauth_verify(request, provider, user_info, popup=False):
     url = _build_redirect_url(
         request, "/static-vue/beta-apply",
         {"verify_token": token, "verify_provider": provider,
-         "verify_login": _urlquote(external_login, safe="")},
+         "verify_login": external_login},
         popup=popup)
     return RedirectResponse(url=url, status_code=302)
 

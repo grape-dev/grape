@@ -42,6 +42,7 @@ SUBMIT_RESULTS = (
     "username_not_found",     # 平台账号不存在（Issue #5297，400 且不转发/不留痕）
     "code_invalid",           # 验证码不正确/为空
     "rate_limited",           # 提交频率闸
+    "verify_invalid",         # 核验凭据无效/过期/重放/失配（Issue #6300，400 不转发不烧码）
     "forward_failed",         # 转发失败或上游业务拒绝（不烧码、不留痕）
     "not_configured",         # Admin Console 未配置
     "failed",

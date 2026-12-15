@@ -4853,7 +4853,6 @@ function openBetaApply() {
 // 授权后回调 302 回站内（_build_redirect_url 指到 /static-vue/beta-apply，SPA 根承载）；
 // 回页参数存 sessionStorage，openBetaApply 打开弹窗时消费并锁定输入。
 var _baVerifyToken = '';
-var _baVerifyLocked = false;
 
 var _baVerifyMsgHooked = false;
 function _baHookVerifyMessage() {
@@ -4902,8 +4901,8 @@ function _baConsumeVerifyParams() {
     sessionStorage.setItem('ba_verify_token', m[1]);
     var prov = window.location.search.match(/[?&]verify_provider=([^&]+)/);
     if (prov) sessionStorage.setItem('ba_verify_provider', prov[1]);
-    var login = window.location.search.match(/[?&]verify_login=([^&]+)/);
-    if (login) sessionStorage.setItem('ba_verify_login', decodeURIComponent(login[1]));
+    var login = new URLSearchParams(window.location.search).get('verify_login');
+    if (login) sessionStorage.setItem('ba_verify_login', login);
   } catch (e) {}
   try { window.history.replaceState(null, '', window.location.pathname); } catch (e) {}
 }
@@ -4918,7 +4917,6 @@ function _baRestoreVerifyInModal() {
   } catch (e) {}
   if (!tok) return;
   _baVerifyToken = tok;
-  _baVerifyLocked = true;
   var sel = document.getElementById('betaPlatform');
   var inp = document.getElementById('betaAccountName');
   if (!sel || !inp) return;  // 弹窗未开：保留 stash，openBetaApply 时再消费

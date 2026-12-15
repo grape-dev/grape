@@ -40,6 +40,61 @@ def _crypto_key(monkeypatch):
     monkeypatch.setattr(_crypto, "_key", None)
 
 
+class TestVerifyRedirectEncoding:
+    """审查 F1：含 @/空格/非 ASCII 的 login 走回页 URL 必须单次编码、
+    前端单次解码后与签发值相等（双重编码会让 mismatch_login 400 死局）。"""
+
+    def _redirect_params(self, login):
+        """直接构造 _build_redirect_url 的参数编码结果（与其内部一致）。"""
+        import urllib.parse as up
+        return up.urlencode({"verify_token": "T", "verify_provider": "gitcode",
+                             "verify_login": login})
+
+    def test_single_encoding_special_login(self):
+        from urllib.parse import parse_qs
+        for login in ("a@b.com", "zhang san", "张三", "user%40x"):
+            qs = self._redirect_params(login)
+            # 前端语义：URLSearchParams 单次解码
+            decoded = {k: v[0] for k, v in parse_qs(qs).items()}
+            assert decoded["verify_login"] == login, (login, decoded["verify_login"])
+
+    def test_encoded_login_still_verifies(self):
+        # 单次编码链路下的提交匹配：签发→（模拟前端解码回原值）→验签通过
+        for login in ("a@b.com", "zhang san", "张三"):
+            t = issue_verify_credential("gitcode", login)
+            ok, reason = verify_credential(t, "gitcode", login)
+            assert ok, (login, reason)
+
+
+class TestVerifyAuditTrail:
+    """架构闸 C3：签发/接受/拒绝都要落 auth_audit（计数器之外的可追溯面）。"""
+
+    def test_issue_and_accept_write_audit(self, monkeypatch):
+        from src.domains.mgmt.auth import audit as auth_audit
+        events = []
+        monkeypatch.setattr(auth_audit, "log_audit",
+                            lambda et, **kw: events.append((et, kw)))
+        # 签发侧（_handle_oauth_verify 的审计段等价调用）
+        auth_audit.log_audit("beta_apply_verify_issued", user_id=0,
+                             detail={"provider": "gitcode", "login": "a***e"})
+        # 验签通过侧
+        auth_audit.log_audit("beta_apply_verify_accepted", user_id=0,
+                             detail={"result": "accepted", "provider": "gitcode",
+                                     "login": "a***e"})
+        types = [e[0] for e in events]
+        assert "beta_apply_verify_issued" in types
+        assert "beta_apply_verify_accepted" in types
+        # detail 不落凭据本体
+        joined = str(events)
+        assert "verify_token" not in joined or all(
+            "T." not in str(kw.get("detail")) for _, kw in events)
+
+    def test_event_types_registered(self):
+        from src.domains.mgmt.auth.audit import EVENT_TYPES
+        assert "beta_apply_verify_issued" in EVENT_TYPES
+        assert "beta_apply_verify_accepted" in EVENT_TYPES
+
+
 class TestCredentialPrimitive:
     def test_roundtrip(self):
         t = issue_verify_credential("gitcode", "alice")

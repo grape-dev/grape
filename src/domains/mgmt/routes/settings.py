@@ -4122,7 +4122,7 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
     # 「验证我的账号」签发的凭据在此验签：通过 → 转发上游带 verified=True；未携带
     # → 未核验路径照常放行（C 档手填不取消）；验签失败/不一致 → 400 不转发
     # 不烧验证码（凭据无效说明账号名被篡改过，这正是本单要拦的归属错位面）。
-    from src.domains.mgmt.auth.beta_apply_verify import verify_credential, consume_credential
+    from src.domains.mgmt.auth.beta_apply_verify import verify_credential
     verified = False
     if (body.verifyToken or "").strip():
         v_ok, v_reason = verify_credential(
@@ -4132,12 +4132,34 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
         if v_ok:
             verified = True
             ba_metrics.record_verify("accepted")
+            # 架构闸 C3：验签通过也要可审计（谁在何时用哪条凭据为哪个 login 过核验）
+            try:
+                from src.domains.mgmt.auth import audit as auth_audit
+                auth_audit.log_audit(
+                    "beta_apply_verify_accepted", user_id=0,
+                    detail={"result": "accepted", "provider": account_type,
+                            "login": auth_audit.mask_identifier(
+                                (body.accountName or "").strip())})
+            except Exception:  # noqa: BLE001 - 审计失败不影响提交链路
+                pass
         else:
-            # reason 归一进指标枚举（expired/reused/signature→invalid/mismatch→mismatch）
-            _vr = v_reason if v_reason in ("expired", "reused", "mismatch_provider", "mismatch_login") else (
-                "mismatch" if v_reason.startswith("mismatch") else "invalid")
+            # reason 归一进指标枚举（expired/reused/…→invalid/mismatch*→mismatch）
+            # 审查 F4：VERIFY_RESULTS 只声明 expired/reused/invalid/mismatch；标签
+            # 取值必须落在枚举内，否则以枚举为口径的看板/告警漏计攻击面。
+            _vr = "mismatch" if str(v_reason).startswith("mismatch") else (
+                v_reason if v_reason in ("expired", "reused") else "invalid")
             ba_metrics.record_verify(_vr)
             ba_metrics.record_submit("verify_invalid")
+            try:
+                from src.domains.mgmt.auth import audit as auth_audit
+                auth_audit.log_audit(
+                    "beta_apply_verify_accepted", user_id=0,
+                    detail={"result": "rejected", "reason": _vr,
+                            "provider": account_type,
+                            "login": auth_audit.mask_identifier(
+                                (body.accountName or "").strip())})
+            except Exception:  # noqa: BLE001 - 审计失败不影响提交链路
+                pass
             raise HTTPException(status_code=400, detail={
                 "code": 400,
                 "error_code": "BETA_APPLY_VERIFY_INVALID",
