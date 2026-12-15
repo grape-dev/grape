@@ -27,14 +27,27 @@ RK_GH = "github:c6876/legacygh"
 RK_GH_EXPIRED = "github:c6876/expiredgh"
 RK_GH_RC = "github:c6876/rcbot"
 RK_GH_CROSS = "github:c6876/crosscol"
+RK_GH_DENIED = "github:c6876/deniedgh"
+RK_GITEE = "gitee:c6876/legacygitee"
 _KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH, RK_LEGACY, RK_GH, RK_GH_EXPIRED,
-         RK_GH_RC, RK_GH_CROSS)
+         RK_GH_RC, RK_GH_CROSS, RK_GH_DENIED, RK_GITEE)
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _ensure_tables():
     from src.api import db_setup
     db_setup.init_database()
+    # 测试库基线可能不含终态平台的历史列；缺列环境正是本单要覆盖的边界之一，
+    # 这里按需补列（幂等），让「库里有列」与「平台卡不采信」两种情形都能断言。
+    with db_lock:
+        c = db.cursor()
+        for _col in ("bot_github_token", "bot_gitee_token", "bot_gitlab_token",
+                     "bot_token_status"):
+            try:
+                c.execute(f"ALTER TABLE managed_repos ADD COLUMN {_col} TEXT DEFAULT ''")
+            except Exception:
+                pass
+        db.commit()
 
 
 @pytest.fixture(autouse=True)
@@ -59,16 +72,19 @@ def _clean():
 
 
 def _insert(repo_key, webhook_id=0, host_user_id="", webhook_secret="",
-            bot_gitcode_token="", bot_github_token="", bot_token_status=""):
+            bot_gitcode_token="", bot_github_token="", bot_gitee_token="",
+            bot_token_status=""):
     owner, name = repo_key.split(":", 1)[1].split("/", 1)
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
             "webhook_id, host_user_id, webhook_secret, bot_gitcode_token, "
-            "bot_github_token, bot_token_status) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "bot_github_token, bot_token_status, bot_gitee_token) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (repo_key, owner, name, f"{owner}/{name}", webhook_id, host_user_id,
-             webhook_secret, bot_gitcode_token, bot_github_token, bot_token_status))
+             webhook_secret, bot_gitcode_token, bot_github_token, bot_token_status,
+             bot_gitee_token))
         db.commit()
 
 
@@ -154,6 +170,28 @@ class TestCredentialState:
         assert st["has_push"] is False
         assert st["complete"] is False
         assert "push_credential" in st["missing"]
+
+    def test_legacy_bot_denied_status_is_not_trusted(self):
+        """失效词表与运行侧同源：denied 与 expired 同等对待（BOT_STATUS_INACTIVE）。"""
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_DENIED, webhook_id=456, bot_github_token="ghp_" + "d" * 36,
+                bot_token_status="denied")
+        st = managed_repo_credential_state(RK_GH_DENIED)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_terminal_platform_legacy_column_is_not_trusted(self):
+        """平台卡 token_storage_field 为空（gitee/gitlab 终态）→ 历史列不采信。
+
+        运行侧对空列平台直接返回空（不看 bot_gitee_token），判定侧与之同源；
+        否则老部署残留的非空 bot_gitee_token 会让判定说已托管、运行取不到令牌。
+        """
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GITEE, webhook_id=789, bot_gitee_token="gitee-legacy-token")
+        st = managed_repo_credential_state(RK_GITEE)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
 
     def test_rc_bot_row_wins_without_legacy_column(self):
         """rc 为权威源：github 仓无历史列、但 rc 有 bot 行 → 完整（历史列回落不削弱 rc）。"""
