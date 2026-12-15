@@ -203,15 +203,8 @@
                     :class="repoStatusClass(r)"
                     >{{ repoStatusText(r) }}</span
                   >
+                  <!-- card-actions:start -->
                   <div class="project-card-actions">
-                    <!-- Issue #6425：webhook 已建但缺推送凭据（半截托管）→ 补绑入口 -->
-                    <button
-                      v-if="needsCredentialRepair(r)"
-                      class="project-card-btn project-card-btn-warn"
-                      @click.stop="openBindModal(r, $event)"
-                    >
-                      {{ t('repos.card.bind_credential') }}
-                    </button>
                     <!-- Issue #4241：webhook 地址漂移 → 一键修复托管（回写实际注册地址后自愈） -->
                     <button
                       v-if="r.is_hosted && r.webhook_state === 'stale'"
@@ -245,6 +238,7 @@
                       {{ t('repos.card.no_permission_host') }}
                     </button>
                   </div>
+                  <!-- card-actions:end -->
                 </div>
                 <div v-if="filteredRepos.length === 0" class="lobby-empty rv-empty">
                   <div class="lobby-empty-ic">{{ showHostedEmpty ? '📦' : '🔭' }}</div>
@@ -494,7 +488,7 @@
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
-import { BROKEN_PUSH_HEALTH, PUSH_HEALTH } from '../lib/credential-health.js'
+import { PUSH_HEALTH } from '../lib/credential-health.js'
 import { consumeReposBind } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
 
@@ -1088,24 +1082,15 @@ function hostAndSelect(r, event) {
 // （webhook_state_for_row 生成，纯本地比对）。注意与 host_status 的 'webhook_stale'
 // 区分：本字段不含 webhook_ 前缀，stale = 实际注册地址与当前权威 webhook_url 不一致
 // → 显示「需修复托管」。
-// Issue #6677：上游 401/403 会把推送凭据标成 expired/denied，与「缺凭据」共用同一补绑入口。
-function needsCredentialRepair(r) {
-  if (!r) return false
-  return !!r.credential_missing ||
-    BROKEN_PUSH_HEALTH.includes(r.push_credential_health)
-}
+// 卡片状态 = is_hosted + webhook_state 漂移；缺推送凭据的修复入口在详情横幅与项目设置，
+// 卡片只回答「托管了没有 / 托管是否漂移」（#6825）。
 function repoStatusClass(r) {
-  if (!r || (!r.is_hosted && !needsCredentialRepair(r))) return 'project-card-status-none'
-  if (needsCredentialRepair(r) || r.push_credential_health === PUSH_HEALTH.EXPIRING_SOON) return 'project-card-status-stale'
+  if (!r || !r.is_hosted) return 'project-card-status-none'
   if (r.webhook_state === 'stale') return 'project-card-status-stale'
   return 'project-card-status-hosted'
 }
 function repoStatusText(r) {
-  if (!r || (!r.is_hosted && !needsCredentialRepair(r))) return t('repos.card.status_not_joined')
-  if (r.push_credential_health === PUSH_HEALTH.EXPIRED) return t('repos.card.status_credential_expired')
-  if (r.push_credential_health === PUSH_HEALTH.DENIED) return t('repos.card.status_credential_denied')
-  if (r.credential_missing) return t('repos.card.status_credential_missing')
-  if (r.push_credential_health === PUSH_HEALTH.EXPIRING_SOON) return t('repos.card.status_credential_expiring')
+  if (!r || !r.is_hosted) return t('repos.card.status_not_joined')
   if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')
   return t('repos.card.status_hosted')
 }
@@ -1133,7 +1118,7 @@ function repairHostFor(r) {
 }
 
 // Issue #6425：半截托管（webhook 已建但缺推送凭据）补绑 —— 补仓库级 Token 或指定当前账号为托管人
-function openBindModal(r, event) {
+function openBindModal(r) {
   if (!r || !r.owner || !r.name) return
   bindModal.repo = r
   bindModal.fullName = r.full_name || ''
