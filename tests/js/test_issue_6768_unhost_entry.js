@@ -26,6 +26,12 @@ const SETTINGS = fs.readFileSync(
 const ZH = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'src/api/frontend/shell/locales/zh/repos.json'), 'utf8')
 );
+const ZH_SETTINGS = JSON.parse(
+  fs.readFileSync(path.join(ROOT, 'src/api/frontend/shell/locales/zh/settings.json'), 'utf8')
+);
+const EN_SETTINGS = JSON.parse(
+  fs.readFileSync(path.join(ROOT, 'src/api/frontend/shell/locales/en/settings.json'), 'utf8')
+);
 const EN = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'src/api/frontend/shell/locales/en/repos.json'), 'utf8')
 );
@@ -106,6 +112,17 @@ check('项目设置解除托管改为输入完整仓库名的二次确认', func
   assert.ok(/danger:\s*true/.test(body), '不可恢复动作应保留危险色强调（showPrompt danger）');
 });
 
+check('设置页警告覆盖完整影响范围（与 FAQ 指向一致）', function () {
+  const zhWarn = ZH_SETTINGS.host.unhost_warning || '';
+  const enWarn = EN_SETTINGS.host.unhost_warning || '';
+  for (const m of ['Webhook', '凭据', '需求中心', '知识基线']) {
+    assert.ok(zhWarn.includes(m), `unhost_warning[zh] 应覆盖 ${m}`);
+  }
+  for (const m of ['webhook', 'credentials', 'Issues Center', 'knowledge baseline']) {
+    assert.ok(enWarn.includes(m), `unhost_warning[en] 应覆盖 ${m}`);
+  }
+});
+
 check('FAQ 与 help.html 仅保留项目设置入口', function () {
   const q14 = q14Section(FAQ);
   assert.ok(/Q14[\s\S]{0,40}unhost/.test(q14), 'FAQ 应有取消托管小节（锚点 q14-unhost）');
@@ -119,4 +136,4 @@ check('FAQ 与 help.html 仅保留项目设置入口', function () {
   assert.ok(/完整仓库名/.test(HELP_HTML), 'help.html 生成物应包含输入完整仓库名的确认说明');
 });
 
-console.log('\nIssue #6768 unhost entry 源码断言全部通过 (' + passed + '/5)');
+console.log('\nIssue #6768 unhost entry 源码断言全部通过 (' + passed + ' checks)');
