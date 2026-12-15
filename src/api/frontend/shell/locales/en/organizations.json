@@ -134,6 +134,8 @@
     "role_label": "Role",
     "role_member": "member",
     "role_admin": "admin",
+    "additional_label": "Additional roles (optional)",
+    "additional_empty": "No custom roles",
     "confirm": "Add",
     "adding": "Adding...",
     "username_required": "Please enter username",

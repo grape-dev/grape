@@ -350,7 +350,7 @@
             <AGButton
               v-if="canManageMembers && !detail.is_personal"
               size="sm"
-              @click="showAddMember = true"
+              @click="openAddMember"
             >
               {{ t('detail.add_member') }}
             </AGButton>
@@ -634,6 +634,16 @@
         <div class="org__field">
           <label>{{ t('add_member.role_label') }}</label>
           <AGSelect v-model="addMemberForm.role" :options="roleOpts" />
+        </div>
+        <div v-if="canGrantRoles" class="org__field">
+          <label>{{ t('add_member.additional_label') }}</label>
+          <div v-if="customRoles.length" class="org__custom-roles">
+            <label v-for="r in customRoles" :key="r.code" class="org__custom-role">
+              <input v-model="addMemberForm.additional_roles" type="checkbox" :value="r.code" />
+              <span>{{ r.name_zh || r.name_en || r.code }}</span>
+            </label>
+          </div>
+          <div v-else class="org__meta">{{ t('add_member.additional_empty') }}</div>
         </div>
       </div>
       <template #footer>
@@ -1012,6 +1022,7 @@ const detail = ref(null)
 const ORG_ACCESS_CAPABILITIES = [
   'org.member.grant',
   'org.member.remove',
+  'org.role.grant',
   'org.settings.write',
   'org.settings.delete',
   'org.repo.create',
@@ -1020,6 +1031,8 @@ const orgAccess = ref({})
 const orgAccessCache = new Map()
 let orgAccessGeneration = 0
 const canManageMembers = computed(() => orgAccess.value['org.member.grant'] === VISIBLE)
+const canGrantRoles = computed(() => orgAccess.value['org.role.grant'] === VISIBLE)
+const customRoles = ref([])
 const canRemoveMember = computed(() => orgAccess.value['org.member.remove'] === VISIBLE)
 const canEditOrg = computed(() => orgAccess.value['org.settings.write'] === VISIBLE)
 const canDeleteOrg = computed(() => orgAccess.value['org.settings.delete'] === VISIBLE)
@@ -1178,7 +1191,7 @@ const namespaceProviders = ref([])
 const namespacesLoading = ref(false)
 const repoNameTouched = ref(false)
 const repoPathTouched = ref(false)
-const addMemberForm = reactive({ username: '', role: 'member' })
+const addMemberForm = reactive({ username: '', role: 'member', additional_roles: [] })
 const editForm = reactive({
   name: '',
   description: '',
@@ -2418,6 +2431,22 @@ function pickUser(u) {
   suggestions.value = []
 }
 
+function openAddMember() {
+  showAddMember.value = true
+  addMemberForm.username = ''
+  addMemberForm.role = 'member'
+  addMemberForm.additional_roles = []
+  customRoles.value = []
+  if (!canGrantRoles.value || !detailId.value) return
+  G.API.get('/authz/roles?org_id=' + encodeURIComponent(detailId.value))
+    .then(function (d) {
+      customRoles.value = (d.items || []).filter(function (r) {
+        return !r.is_system && String(r.org_id || '') === String(detailId.value)
+      })
+    })
+    .catch(function () { customRoles.value = [] })
+}
+
 function addMember() {
   const username = addMemberForm.username.trim()
   if (!username) return G.app.showToast(t('add_member.username_required'))
@@ -2425,6 +2454,7 @@ function addMember() {
   G.API.post('/orgs/' + detailId.value + '/members', {
     username,
     role: addMemberForm.role,
+    additional_roles: addMemberForm.additional_roles || [],
   })
     .then(function () {
       showAddMember.value = false
@@ -2759,6 +2789,23 @@ if (props.initialCreate && !props.initialDetailId) {
   font-size: var(--f-caption);
   color: var(--c-text-2);
   font-weight: 600;
+}
+.org__custom-roles {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+.org__custom-role {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  font-size: 13px;
+  color: var(--c-text);
+  font-weight: 400;
+}
+.org__custom-role input {
+  width: auto;
+  padding: 0;
 }
 .org__field input,
 .org__field textarea {

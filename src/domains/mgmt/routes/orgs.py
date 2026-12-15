@@ -66,6 +66,7 @@ class AddMemberBody(BaseModel):
     username: str = ""
     user_id: str = ""
     role: str = "member"
+    additional_roles: list[str] = Field(default_factory=list)
 
 
 class UpdateMemberBody(BaseModel):
@@ -623,6 +624,58 @@ def list_members(org_id: str, user: dict = Depends(require_no_session_token)):
     ]
 
 
+_MAIN_MEMBER_ROLES = {"member", "admin"}
+
+
+def _validate_main_member_role(role: str) -> str:
+    value = str(role or "member").strip()
+    if value == "owner":
+        raise _error(400, "OWNER_TRANSFER_REQUIRED", "Owner can only be transferred, not assigned on invite")
+    if value not in _MAIN_MEMBER_ROLES:
+        raise _error(400, "MEMBER_ROLE_INVALID", f"Unsupported member role: {value}")
+    return value
+
+
+def _custom_org_roles(org_id: str) -> dict[str, dict]:
+    """本组织自定义角色（不含系统包/其他组织包）。"""
+    from src.domains.authz import facade
+
+    roles = facade.list_roles(org_id) or []
+    return {
+        str(r.get("code") or ""): r
+        for r in roles
+        if not r.get("is_system") and str(r.get("org_id") or "") == str(org_id) and r.get("code")
+    }
+
+
+def _grant_additional_roles(org_id: str, user_id: str, codes: list[str], granted_by: str) -> list[str]:
+    """把邀请时勾选的自定义角色授到 org scope；失败即回滚成员写入。"""
+    if not codes:
+        return []
+    from src.domains.authz import facade
+
+    available = _custom_org_roles(org_id)
+    unknown = [c for c in codes if c not in available]
+    if unknown:
+        raise _error(400, "ROLE_NOT_FOUND", f"Custom role not found in this organization: {', '.join(unknown)}")
+    ref = f"grape:{user_id}"
+    granted: list[str] = []
+    try:
+        facade.upsert_subject(ref)
+        for code in codes:
+            facade.grant(subject=ref, bundle=code, scope=f"org:{org_id}",
+                         org_id=org_id, granted_by=granted_by)
+            granted.append(code)
+    except Exception:
+        for code in granted:
+            try:
+                facade.revoke(subject=ref, bundle=code, scope=f"org:{org_id}", org_id=org_id)
+            except Exception:  # noqa: BLE001 - 回滚尽力而为
+                pass
+        raise
+    return granted
+
+
 @router.post("/{org_id}/members", operation_id="orgs_members_add", summary="Add organization member")
 def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no_session_token)):
     # Issue #381/#395: 同因越权修复——路径 org_id 绑定鉴权（非成员/非管理员无法对他人组织加人）
@@ -647,10 +700,20 @@ def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no
     from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
     if not get_grape_account_by_id(target_uid):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "User not found"})
-    ok = add_org_member(org_id, target_uid, body.role, invited_by=user["id"])
+    role = _validate_main_member_role(body.role)
+    additional = sorted({str(c).strip() for c in body.additional_roles if str(c).strip()})
+    ok = add_org_member(org_id, target_uid, role, invited_by=user["id"])
     if not ok:
         raise HTTPException(status_code=409, detail={"code": 409, "message": "User is already a member"})
-    return {"ok": True}
+    try:
+        granted = _grant_additional_roles(org_id, target_uid, additional, str(user["id"]))
+    except HTTPException:
+        remove_org_member(org_id, target_uid)
+        raise
+    except Exception as exc:  # noqa: BLE001 - auth 写入失败必须回滚成员，不能留半条数据
+        remove_org_member(org_id, target_uid)
+        raise _error(503, "AUTHZ_UNAVAILABLE", str(exc)[:200]) from exc
+    return {"ok": True, "role": role, "additional_roles": granted}
 
 
 @router.patch("/{org_id}/members/{user_id}", operation_id="orgs_members_update", summary="Update member role")
@@ -661,7 +724,8 @@ def update_member(org_id: str, user_id: str, body: UpdateMemberBody,
     role = require_path_org_admin(user["id"], org_id)
     if role != "owner":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "Only the owner can change member roles"})
-    ok = update_member_role(org_id, user_id, body.role)
+    new_role = _validate_main_member_role(body.role)
+    ok = update_member_role(org_id, user_id, new_role)
     if not ok:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Member not found"})
     return {"ok": True}

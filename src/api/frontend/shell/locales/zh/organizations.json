@@ -134,6 +134,8 @@
     "role_label": "角色",
     "role_member": "member（成员）",
     "role_admin": "admin（管理员）",
+    "additional_label": "附加角色（可选）",
+    "additional_empty": "暂无自定义角色",
     "confirm": "添加",
     "adding": "添加中...",
     "username_required": "请输入用户名",
