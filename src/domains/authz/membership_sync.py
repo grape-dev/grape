@@ -36,14 +36,54 @@ def _active_codes(subject_id: str, scope: str) -> list[str]:
     return [str(r["code"]) for r in rows if str(r["code"]) in _ORG_BUNDLES]
 
 
+def plan_converge(current_codes: list[str], bundle: str | None) -> list[tuple[str, str]]:
+    """业务事实 → 唯一组织角色的纯操作序列（先授后撤、去重）。
+
+    current_codes 保留 active 绑定的原始顺序（可含重复）；bundle 为期望角色，
+    None 表示该主体在此组织已无业务事实，撤销全部组织角色。返回顺序保证目标角色
+    先授予、其余绑定后撤销，避免过渡期失去成员身份或触发最后 owner 保护。
+    """
+    ops: list[tuple[str, str]] = []
+    if bundle and bundle not in current_codes:
+        ops.append(("grant", bundle))
+    kept = False
+    for code in current_codes:
+        if code == bundle and not kept:
+            kept = True
+            continue
+        ops.append(("revoke", code))
+    return ops
+
+
+def converge_role(ref: str, org_id: str, bundle: str) -> dict:
+    """把主体在组织 scope 内收敛到 bundle；最后 owner 保护时保留并标记。"""
+    scope = f"org:{org_id}"
+    sub = _subject(ref)
+    if not sub:
+        return {"granted": False, "revoked": [], "protected": False}
+    granted = False
+    revoked: list[str] = []
+    protected = False
+    for op, code in plan_converge(_active_codes(sub["id"], scope), bundle):
+        if op == "grant":
+            service.grant(ref, code, scope, granted_by="system")
+            granted = True
+            continue
+        try:
+            service.revoke(ref, code, scope)
+            revoked.append(code)
+        except ValueError as exc:  # 最后 owner 不该被历史漂移绑定的清理带走
+            if str(exc) != "LAST_OWNER_PROTECTED":
+                raise
+            protected = True
+    return {"granted": granted, "revoked": revoked, "protected": protected}
+
+
 def sync_owner(org_id: str, user_id: str) -> None:
     if not enabled() or not org_id or not user_id:
         return
     try:
-        ref = f"grape:{user_id}"
-        sub = _subject(ref)
-        if sub and "org-owner" not in _active_codes(sub["id"], f"org:{org_id}"):
-            service.grant(ref, "org-owner", f"org:{org_id}", granted_by="system")
+        converge_role(f"grape:{user_id}", org_id, "org-owner")
     except Exception as exc:  # noqa: BLE001
         log.warning(f"authz sync_owner failed org={org_id} user={user_id}: {exc}")
 
@@ -54,27 +94,7 @@ def sync_member(org_id: str, user_id: str, role: str) -> None:
     if not enabled() or not bundle or not org_id or not user_id:
         return
     try:
-        ref = f"grape:{user_id}"
-        scope = f"org:{org_id}"
-        sub = _subject(ref)
-        if not sub:
-            return
-        codes = _active_codes(sub["id"], scope)
-        if bundle not in codes:
-            service.grant(ref, bundle, scope, granted_by="system")
-        # 撤销其余组织角色，循环到没有 active 残留（历史重复绑定可能不止一条）
-        for code in _ORG_BUNDLES:
-            if code == bundle:
-                continue
-            guard = 0
-            while code in _active_codes(sub["id"], scope) and guard < 20:
-                service.revoke(ref, code, scope)
-                guard += 1
-        # 目标角色也去重：保留一条 active
-        guard = 0
-        while _active_codes(sub["id"], scope).count(bundle) > 1 and guard < 20:
-            service.revoke(ref, bundle, scope)
-            guard += 1
+        converge_role(f"grape:{user_id}", org_id, bundle)
     except Exception as exc:  # noqa: BLE001
         log.warning(f"authz sync_member failed org={org_id} user={user_id} role={role}: {exc}")
 
