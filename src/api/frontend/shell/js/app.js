@@ -5654,10 +5654,16 @@ function openBetaApply() {
   // ── 统一输入弹层（R13-4: 替代原生 prompt()）──
   function showPrompt(opts) {
     var o = opts || {};
+    // message：可选的影响说明正文（换行保留），让"二次确认"能同时把后果讲清楚。
+    // 所有插值都过 _esc：title/placeholder/value 此前直接进 innerHTML。
+    var msgHtml = o.message
+      ? '<div class="prompt-message" style="margin-top:10px;font-size:12px;line-height:1.6;color:var(--t2);white-space:pre-line">' +
+        _esc(o.message) + '</div>'
+      : '';
     var box = showModal(
-      '<h3>' + (o.title || '') + '</h3>' +
+      '<h3>' + _esc(o.title || '') + '</h3>' + msgHtml +
       '<div class="srow" style="margin-top:12px"><input type="text" id="grapePromptInput" class="kb-input" placeholder="' +
-      (o.placeholder || '') + '" value="' + (o.value || '') + '"></div>' +
+      _esc(o.placeholder || '') + '" value="' + _esc(o.value || '') + '"></div>' +
       '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">' +
       '<button class="bt bt-o" id="grapePromptCancel">' + (o.cancelText || I18N.t('common.cancel') || '取消') + '</button>' +
       '<button class="bt ' + (o.danger ? 'bt-r' : 'bt-p') + '" id="grapePromptOk">' + (o.confirmText || I18N.t('common.confirm') || '确认') + '</button>' +

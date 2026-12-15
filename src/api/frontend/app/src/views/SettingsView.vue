@@ -306,6 +306,8 @@ function unhost() {
   // 解除托管不可恢复：要求输入完整仓库名，阻断误触；输入不符时留在弹窗内并提示
   G.app.showPrompt({
     title: t('settings.host.unhost_prompt_title'),
+    // 后果必须先讲清楚：只留一个输入框会让用户看不到"清空全部数据"的代价
+    message: t('settings.host.unhost_prompt_message', { name: fullName }),
     placeholder: t('settings.host.unhost_prompt_placeholder', { name: fullName }),
     confirmText: t('settings.host.unhost_title'),
     danger: true,

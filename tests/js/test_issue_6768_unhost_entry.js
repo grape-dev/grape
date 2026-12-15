@@ -19,6 +19,10 @@ const VIEW = fs.readFileSync(
   path.join(ROOT, 'src/api/frontend/app/src/views/ReposView.vue'),
   'utf8'
 );
+const APP_JS = fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/shell/js/app.js'),
+  'utf8'
+);
 const SETTINGS = fs.readFileSync(
   path.join(ROOT, 'src/api/frontend/app/src/views/SettingsView.vue'),
   'utf8'
@@ -110,6 +114,25 @@ check('项目设置解除托管改为输入完整仓库名的二次确认', func
     '不匹配提示不应给 showToast 传第二参（会被渲染成描述行）'
   );
   assert.ok(/danger:\s*true/.test(body), '不可恢复动作应保留危险色强调（showPrompt danger）');
+});
+
+check('解除托管确认弹窗必须先讲清后果（影响说明 + 输入名）', function () {
+  const m = SETTINGS.match(/function unhost\(\)\s*\{[\s\S]*?\n\}/);
+  const body = m ? m[0] : '';
+  assert.ok(
+    /message:\s*t\('settings\.host\.unhost_prompt_message'/.test(body),
+    '确认弹窗必须带影响说明（message），不能只有一个输入框'
+  );
+  const zhMsg = ZH_SETTINGS.host.unhost_prompt_message || '';
+  const enMsg = EN_SETTINGS.host.unhost_prompt_message || '';
+  for (const m2 of ['需求中心', '流水线', '项目知识基线', '不可恢复', '谨慎操作']) {
+    assert.ok(zhMsg.includes(m2), `unhost_prompt_message[zh] 应包含 ${m2}`);
+  }
+  for (const m2 of ['Issues Center', 'pipeline', 'knowledge baseline', 'cannot be undone']) {
+    assert.ok(enMsg.includes(m2), `unhost_prompt_message[en] 应包含 ${m2}`);
+  }
+  assert.ok(/prompt-message/.test(APP_JS), 'showPrompt 应渲染 message 区块');
+  assert.ok(/message[\s\S]{0,120}_esc\(o\.message\)/.test(APP_JS), 'message 必须经 _esc 转义');
 });
 
 check('设置页警告覆盖完整影响范围（与 FAQ 指向一致）', function () {
