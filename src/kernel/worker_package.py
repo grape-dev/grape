@@ -189,11 +189,28 @@ def _crossproc_lock():
         os.close(_fd)
 
 
-def _cleanup_stale_tmp() -> None:
-    """删除非当前进程遗留的临时包（`<PKG_PATH>.tmp.<pid>`）。
+def _pid_alive(pid: int) -> bool:
+    """进程是否仍存活（用于避免误删并发构建中的临时包）。"""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
-    构建异常（wheels 下载失败/磁盘满/进程被杀）可能在缓存目录留下临时文件；
-    每次构建入口（已在跨进程锁内）顺带清理其它 pid 的残留，避免无限累积。
+
+def _cleanup_stale_tmp() -> None:
+    """删除**已退出进程**遗留的临时包（`<PKG_PATH>.tmp.<pid>`）。
+
+    构建异常（wheels 下载失败/磁盘满/进程被杀）可能在缓存目录留下临时文件。
+    构建重活已移到跨进程锁之外，多个进程会并行写各自的 `tmp.<pid>`；因此这里
+    只清理文件属主进程已不存在（或 pid 无法解析）的残留，绝不删除存活进程正在
+    写的临时包——否则会截断并发构建（与 79MB 坏包事故同一失效面）。
     """
     try:
         names = os.listdir(CACHE_DIR)
@@ -206,6 +223,12 @@ def _cleanup_stale_tmp() -> None:
             continue
         path = os.path.join(CACHE_DIR, name)
         if path == keep:
+            continue
+        try:
+            pid = int(name[len(prefix):])
+        except ValueError:
+            pid = 0
+        if _pid_alive(pid):
             continue
         try:
             os.remove(path)
@@ -1150,145 +1173,166 @@ def assert_worker_import_coverage(manifest=None) -> None:
             + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
 
 
+def _cache_is_current() -> bool:
+    """缓存包与其 VERSION 戳是否可用于当前代码版本（命中即可直接复用）。
+
+    第二道防线：缓存记录虽匹配，但包内 VERSION 戳可能是升级窗口期旧进程打出的
+    旧值（见 ``_cached_pkg_code_version`` 事故复盘）——不一致即判定失效并重建。
+    """
+    try:
+        with open(VERSION_PATH, encoding="utf-8") as f:
+            cur = f.read().strip()
+    except Exception:
+        cur = ""
+    if not (os.path.isfile(PKG_PATH) and cur == package_version()):
+        return False
+    _stamp = _cached_pkg_code_version()
+    if _stamp and _stamp != _compute_worker_code_version():
+        log.warning(
+            f"worker_package: cached package stamp mismatch "
+            f"(pkg={_stamp}, code={_compute_worker_code_version()}), rebuilding"
+        )
+        return False
+    return True
+
+
 def build_package(*, validate_manifest: bool = True) -> str:
     """构建安装包并返回路径。缓存命中直接返回；代码变更后重建（原子替换）。
 
     ``validate_manifest``：Issue #4887 打包期导入冒烟是否启用。仅对默认
     ``MANIFEST`` 生效——调用方/测试临时替换为最小清单（如仅 ``pyproject.toml``）
     时不按默认清单校验，避免误伤既有最小包构建用例；需要显式关闭时传 False。
+
+    临界区边界：导入冒烟、解释器/wheel 准备、版本戳计算与整包 gzip 写都是可重入
+    重活，全部在锁外完成；``_build_lock`` + ``_crossproc_lock()`` 只保护
+    「缓存复核 → 原子替换 → 版本戳落盘」这一段短事务。跨进程互斥仍保证同一
+    ``PKG_PATH`` 的最终替换与戳写入串行，不会出现两进程交叉写 gzip 流。
     """
-    with _build_lock, _crossproc_lock():
-        # Issue #4887：打包期导入冒烟（漏列模块 → No module named，运行期才暴露）。
-        if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
-            assert_worker_import_coverage()
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        ver = package_version()
-        cur = ""
-        try:
-            with open(VERSION_PATH, encoding="utf-8") as f:
-                cur = f.read().strip()
-        except Exception:
-            pass
-        if os.path.isfile(PKG_PATH) and cur == ver:
-            # 第二道防线：缓存记录虽匹配，但包内 VERSION 戳可能是升级窗口期
-            # 旧进程打出的旧值（见 _cached_pkg_code_version 事故复盘）——不一致即废弃重建
-            _stamp = _cached_pkg_code_version()
-            if _stamp and _stamp != _compute_worker_code_version():
-                log.warning(
-                    f"worker_package: cached package stamp mismatch "
-                    f"(pkg={_stamp}, code={_compute_worker_code_version()}), rebuilding"
-                )
-            else:
-                return PKG_PATH
-
-        # 重建路径：先确保解释器就绪（可能现场 uv 补齐缺失架构），
-        # 再强制重算版本（force=True 绕过 TTL 缓存，QA R1——_find_pythons 刚补装的
-        # 架构不在缓存指纹里，必须重扫才能保证指纹与包内容一致）
-        pythons = _find_pythons()
-        ver = package_version(force=True)
-
-        # 唯一临时名：即使锁失效（如 NFS 不认 flock），两个构建也不会互相截断
-        tmp = f"{PKG_PATH}.tmp.{os.getpid()}"
-        _cleanup_stale_tmp()
-        members: list = []  # ("arc", bytes) 小文件 / ("arc", path, "path") 大文件流式
-        # 内置 Python>=3.10 standalone（按架构分目录，Issue #515；无则靠系统 Python）
-        # 依赖 wheels：按 bundle python 版本下载（匹配离线安装）；无 bundle 时按构建机。
-        # 多架构版本不一致时取最高版本（双架构通常 uv 同请求安装、版本一致）。
-        py_ver = ""
-        if pythons:
-            import re as _re
-            _vers = []
-            for py_root in pythons.values():
-                _m = _re.search(r"(\d+\.\d+)", os.path.basename(os.path.normpath(py_root)) or "")
-                if _m:
-                    _vers.append(tuple(int(x) for x in _m.group(1).split(".")))
-            if _vers:
-                py_ver = ".".join(str(x) for x in max(_vers))
-        whl_dir = _ensure_wheels(py_ver)
-        _ensure_grape_cli_wheel(whl_dir)  # grape-cli 轮子随包（离线安装，issue-45）
-        if pythons:
-            log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
-        else:
-            log.warning("worker_package: no python to bundle (system python required on worker)")
-        try:
-            with tarfile.open(tmp, "w:gz") as tar:
-                # MANIFEST 存在目录/文件重叠（如 src/domains/ 与 src/domains/runtime/engine/），
-                # 按归档名去重，避免同一文件在包内出现两次（SHA256SUMS 校验与安装端解压都需要唯一名）。
-                _seen: set[str] = set()
-
-                def _add(arc: str, fp: str) -> None:
-                    if arc in _seen:
-                        return
-                    _seen.add(arc)
-                    tar.add(fp, arcname=f"grape-worker/{arc}", filter=_tar_filter)
-                    with open(fp, "rb") as fh:
-                        members.append((f"grape-worker/{arc}", fh.read()))
-
-                for item in MANIFEST:
-                    path = os.path.join(ROOT, item)
-                    if not os.path.exists(path):
-                        continue
-                    if os.path.isdir(path):
-                        for root, dirs, files in os.walk(path):
-                            # 与指纹侧同一口径：运行期状态目录/文件不进包（双主 data/ 内容不同会污染包内容）
-                            dirs[:] = [d for d in dirs if d not in _EXCLUDE_DIR_NAMES]
-                            for f in sorted(files):
-                                fp = os.path.join(root, f)
-                                if f.endswith(".pyc") or _is_runtime_state_file(root, f):
-                                    continue
-                                arc = os.path.relpath(fp, ROOT).replace(os.sep, "/")
-                                _add(arc, fp)
-                    else:
-                        arc = item.replace(os.sep, "/")
-                        _add(arc, path)
-                # legacy 入口 shim：包内补 src/runtime/*，让旧启动脚本
-                # （`-m src.runtime.agent` / `src.runtime.cloud_worker`）在只剩 canonical
-                # 代码的设备上仍能起来。MANIFEST 不列它（arch 守卫禁止），只在构建期注入。
-                for _arc, _fp in require_legacy_entry_members():
-                    _add(_arc, _fp)
-                # 包内 VERSION 文件写入代码版本（仅 git commit，不含 wheels/python 指纹）
-                # worker 端读此文件与主控 heartbeat 中的 latest_version 对比
-                # 打包路径强制重算（不走 TTL 缓存）：确保版本戳与包内代码一致
-                _code_ver = _compute_worker_code_version()
-                vdata = _code_ver.encode("utf-8")
-                info = tarfile.TarInfo("grape-worker/VERSION")
-                info.size = len(vdata)
-                tar.addfile(info, io.BytesIO(vdata))
-                # wheels 目录（离线依赖）
-                if os.path.isdir(whl_dir):
-                    for f in sorted(os.listdir(whl_dir)):
-                        if not f.endswith(".whl"):
-                            continue
-                        fp = os.path.join(whl_dir, f)
-                        try:
-                            tar.add(fp, arcname=f"grape-worker/wheels/{f}", filter=_tar_filter)
-                            with open(fp, "rb") as fh:
-                                members.append((f"grape-worker/wheels/{f}", fh.read()))
-                        except Exception as e:
-                            log.warning(f"worker_package: add wheel {f} failed: {e}")
-                # 内置 Python 解释器（按架构分目录 python-<arch>/，standalone 免编译；
-                # 含 python 可执行 + stdlib + libpython.so；install-worker.sh 按 uname -m 选目录）
-                for arch in sorted(pythons):
-                    py_root = pythons[arch]
-                    for r in _python_subset_entries(py_root):
-                        fp = os.path.join(py_root, r)
-                        arc = f"grape-worker/python-{arch}/{r}"
-                        try:
-                            tar.add(fp, arcname=arc, filter=_tar_filter)
-                            if os.path.isfile(fp) and not os.path.islink(fp):
-                                with open(fp, "rb") as fh:
-                                    members.append((arc, fh.read()))
-                        except Exception as e:
-                            log.warning(f"worker_package: add python {arch}/{r} failed: {e}")
-                _write_sha256sums(tar, members)
-            os.replace(tmp, PKG_PATH)
-        except BaseException:
-            # 构建失败/中断时清掉本次临时包，避免残留半截 gzip 污染缓存目录
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise
-        with open(VERSION_PATH, "w", encoding="utf-8") as f:
-            f.write(ver)
+    # Issue #4887：打包期导入冒烟（漏列模块 → No module named，运行期才暴露）。
+    if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
+        assert_worker_import_coverage()
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    if _cache_is_current():
         return PKG_PATH
+
+    # 重建路径：先确保解释器就绪（可能现场 uv 补齐缺失架构），
+    # 再强制重算版本（force=True 绕过 TTL 缓存，QA R1——_find_pythons 刚补装的
+    # 架构不在缓存指纹里，必须重扫才能保证指纹与包内容一致）
+    pythons = _find_pythons()
+    ver = package_version(force=True)
+
+    # 唯一临时名：即使锁失效（如 NFS 不认 flock），两个构建也不会互相截断
+    tmp = f"{PKG_PATH}.tmp.{os.getpid()}"
+    members: list = []  # ("arc", bytes) 小文件 / ("arc", path, "path") 大文件流式
+    # 内置 Python>=3.10 standalone（按架构分目录，Issue #515；无则靠系统 Python）
+    # 依赖 wheels：按 bundle python 版本下载（匹配离线安装）；无 bundle 时按构建机。
+    # 多架构版本不一致时取最高版本（双架构通常 uv 同请求安装、版本一致）。
+    py_ver = ""
+    if pythons:
+        import re as _re
+        _vers = []
+        for py_root in pythons.values():
+            _m = _re.search(r"(\d+\.\d+)", os.path.basename(os.path.normpath(py_root)) or "")
+            if _m:
+                _vers.append(tuple(int(x) for x in _m.group(1).split(".")))
+        if _vers:
+            py_ver = ".".join(str(x) for x in max(_vers))
+    whl_dir = _ensure_wheels(py_ver)
+    _ensure_grape_cli_wheel(whl_dir)  # grape-cli 轮子随包（离线安装，issue-45）
+    if pythons:
+        log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
+    else:
+        log.warning("worker_package: no python to bundle (system python required on worker)")
+    try:
+        # 整包 gzip 写是 >1s 级重活，全程在锁外，写到本进程独有的 tmp
+        with tarfile.open(tmp, "w:gz") as tar:
+            # MANIFEST 存在目录/文件重叠（如 src/domains/ 与 src/domains/runtime/engine/），
+            # 按归档名去重，避免同一文件在包内出现两次（SHA256SUMS 校验与安装端解压都需要唯一名）。
+            _seen: set[str] = set()
+
+            def _add(arc: str, fp: str) -> None:
+                if arc in _seen:
+                    return
+                _seen.add(arc)
+                tar.add(fp, arcname=f"grape-worker/{arc}", filter=_tar_filter)
+                with open(fp, "rb") as fh:
+                    members.append((f"grape-worker/{arc}", fh.read()))
+
+            for item in MANIFEST:
+                path = os.path.join(ROOT, item)
+                if not os.path.exists(path):
+                    continue
+                if os.path.isdir(path):
+                    for root, dirs, files in os.walk(path):
+                        # 与指纹侧同一口径：运行期状态目录/文件不进包（双主 data/ 内容不同会污染包内容）
+                        dirs[:] = [d for d in dirs if d not in _EXCLUDE_DIR_NAMES]
+                        for f in sorted(files):
+                            fp = os.path.join(root, f)
+                            if f.endswith(".pyc") or _is_runtime_state_file(root, f):
+                                continue
+                            arc = os.path.relpath(fp, ROOT).replace(os.sep, "/")
+                            _add(arc, fp)
+                else:
+                    arc = item.replace(os.sep, "/")
+                    _add(arc, path)
+            # legacy 入口 shim：包内补 src/runtime/*，让旧启动脚本
+            # （`-m src.runtime.agent` / `src.runtime.cloud_worker`）在只剩 canonical
+            # 代码的设备上仍能起来。MANIFEST 不列它（arch 守卫禁止），只在构建期注入。
+            for _arc, _fp in require_legacy_entry_members():
+                _add(_arc, _fp)
+            # 包内 VERSION 文件写入代码版本（仅 git commit，不含 wheels/python 指纹）
+            # worker 端读此文件与主控 heartbeat 中的 latest_version 对比
+            # 打包路径强制重算（不走 TTL 缓存）：确保版本戳与包内代码一致
+            _code_ver = _compute_worker_code_version()
+            vdata = _code_ver.encode("utf-8")
+            info = tarfile.TarInfo("grape-worker/VERSION")
+            info.size = len(vdata)
+            tar.addfile(info, io.BytesIO(vdata))
+            # wheels 目录（离线依赖）
+            if os.path.isdir(whl_dir):
+                for f in sorted(os.listdir(whl_dir)):
+                    if not f.endswith(".whl"):
+                        continue
+                    fp = os.path.join(whl_dir, f)
+                    try:
+                        tar.add(fp, arcname=f"grape-worker/wheels/{f}", filter=_tar_filter)
+                        with open(fp, "rb") as fh:
+                            members.append((f"grape-worker/wheels/{f}", fh.read()))
+                    except Exception as e:
+                        log.warning(f"worker_package: add wheel {f} failed: {e}")
+            # 内置 Python 解释器（按架构分目录 python-<arch>/，standalone 免编译；
+            # 含 python 可执行 + stdlib + libpython.so；install-worker.sh 按 uname -m 选目录）
+            for arch in sorted(pythons):
+                py_root = pythons[arch]
+                for r in _python_subset_entries(py_root):
+                    fp = os.path.join(py_root, r)
+                    arc = f"grape-worker/python-{arch}/{r}"
+                    try:
+                        tar.add(fp, arcname=arc, filter=_tar_filter)
+                        if os.path.isfile(fp) and not os.path.islink(fp):
+                            with open(fp, "rb") as fh:
+                                members.append((arc, fh.read()))
+                    except Exception as e:
+                        log.warning(f"worker_package: add python {arch}/{r} failed: {e}")
+            _write_sha256sums(tar, members)
+        # 提交阶段（短锁）：复核缓存 → 清理死进程残留 → 原子替换 → 版本戳落盘
+        with _build_lock, _crossproc_lock():
+            _cleanup_stale_tmp()
+            if _cache_is_current():
+                # 另一进程已产出可用同版本包：丢弃本进程 tmp，复用其产物
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return PKG_PATH
+            os.replace(tmp, PKG_PATH)
+            with open(VERSION_PATH, "w", encoding="utf-8") as f:
+                f.write(ver)
+        return PKG_PATH
+    except BaseException:
+        # 构建失败/中断时清掉本次临时包，避免残留半截 gzip 污染缓存目录
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
