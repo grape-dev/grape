@@ -114,5 +114,6 @@
   "btn_verify_account": "Verify my account",
   "verify_locked": "Verified: {platform} account locked",
   "err_verify_start": "Could not start account verification, retry or fill manually",
-  "verify_login_notice": "Account verified via login; submission will be marked verified"
+  "verify_login_notice": "Account verified via login; submission will be marked verified",
+  "btn_verify_short": "Verify"
 }
