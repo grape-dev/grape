@@ -4882,8 +4882,11 @@ function baVerifyAccount() {
   try { sessionStorage.setItem('ba_verify_pending', type); } catch (e) {}
   // 弹窗授权（popup=true）：回调走中继页 postMessage 回本窗，当前页不动
   API.get('/auth/login/' + encodeURIComponent(type) + '?mode=verify&popup=true').then(function(d) {
+    // 不带 noopener：中继页要用 window.opener.postMessage 回传凭据，
+    // noopener 会把 opener 置 null 导致回填静默失败（named window + 尺寸即可；
+    // 弹窗由中继页 self-close 兜底）。
     if (d && d.redirect_url) window.open(d.redirect_url, 'baVerifyOAuth',
-      'width=520,height=640,noopener');
+      'width=520,height=640');
     else showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
   }).catch(function() {
     showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
