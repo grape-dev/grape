@@ -15,6 +15,32 @@ def authz_db(tmp_path, monkeypatch):
     db.reset()
 
 
+def test_fixture_v1_survives_current_seed(authz_db):
+    import json
+    from pathlib import Path
+
+    from src.domains.authz import facade
+
+    fixture = json.loads(
+        (Path(__file__).resolve().parents[1] / "fixtures" / "authz_upgrade_v1.json")
+        .read_text(encoding="utf-8")
+    )
+    for subject in fixture["subjects"]:
+        authz_db.upsert_subject(subject["ref"], subject["kind"])
+    for bundle in fixture["bundles"]:
+        authz_db.create_bundle(bundle["code"], org_id=bundle["org_id"],
+                               selector={"capabilities": bundle["capabilities"]})
+    for binding in fixture["bindings"]:
+        facade.grant(subject=binding["subject"], bundle=binding["bundle"],
+                     scope=binding["scope"], org_id="acme")
+
+    before = facade.get_effective(subject="grape:1", capability="org.member.read", scope="org:acme")
+    authz_db.seed_min()
+    after = facade.get_effective(subject="grape:1", capability="org.member.read", scope="org:acme")
+    assert before["allow"] is True and after["allow"] is True
+    assert any(r["code"] == "测试角色" for r in facade.list_roles("acme"))
+
+
 def test_reseed_keeps_custom_role_and_binding(authz_db):
     from src.domains.authz import facade
 

@@ -382,6 +382,7 @@
     "org_repo": "组织仓库",
     "org_group": "组织",
     "personal_group": "个人仓",
+    "external_group": "外部协作仓",
     "search_placeholder": "搜索仓库名称",
     "no_match": "无匹配仓库",
     "org_project": "组织项目",

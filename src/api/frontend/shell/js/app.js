@@ -723,10 +723,11 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var grouped = _splitPinned.grouped;
     var orgRepos = [];
     var normal = [];
+    var externalRepos = [];
     grouped.forEach(function(r) {
-      // ORG-02 起组织成员可见的托管仓都带 org_id；按归属组织归“组织仓”，
-      // 无 org_id 的归“个人仓”，不再只看 is_org_repo（否则组织成员仓会落到平台组）。
-      if (r.org_id) orgRepos.push(r);
+      var scope = r.repo_scope || (r.org_id ? 'org' : 'personal');
+      if (scope === 'org') orgRepos.push(r);
+      else if (scope === 'external') externalRepos.push(r);
       else normal.push(r);
     });
     var html = '';
@@ -804,6 +805,24 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       });
       html += '</optgroup>';
     });
+    if (externalRepos.length) {
+      var _extGroups = {};
+      externalRepos.forEach(function(r) {
+        var p = _providerOfRepo(r) || 'gitcode';
+        (_extGroups[p] = _extGroups[p] || []).push(r);
+      });
+      Object.keys(_extGroups).forEach(function(p) {
+        html += '<optgroup label="' + _escOpt((I18N.t('app.repo.external_group') || '外部协作仓') + ' / ' + platformLabelOf(p)) + '">';
+        _extGroups[p].forEach(function(r) {
+          var rk = r.repo_key || '';
+          html += '<option value="' + _escOpt(rk || r.full_name) + '"'
+            + (rk ? ' data-rk="' + _escOpt(rk) + '"' : '')
+            + (current && current.fullName === r.full_name ? ' selected' : '') + '>'
+            + _escOpt(r.full_name) + '</option>';
+        });
+        html += '</optgroup>';
+      });
+    }
     if (!repos.length && (q || (_sidebarProviders && _sidebarProviders.length))) {
       html += '<option value="" disabled>' + _escOpt(I18N.t('app.repo.no_match') || '无匹配仓库') + '</option>';
     }

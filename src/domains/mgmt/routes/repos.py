@@ -4049,6 +4049,13 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         _flags["push_credential_health"] = _hv
         _flags["expires_at"] = _h.get("expires_at") or ""
         _flags["checked_at"] = _h.get("checked_at") or ""
+    _username = str(user.get("username") or "")
+    def _repo_scope(r):
+        if str(r.get("org_id", "") or "") in _my_orgs:
+            return "org"
+        owner = str(r.get("full_name") or "").split("/")[0]
+        return "personal" if owner and owner == _username else "external"
+
     _rows = [{
         "repo_key": r["repo_key"],
         "full_name": r["full_name"],
@@ -4081,6 +4088,7 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         "org_name": (r.get("org_name", "") or "") if str(r.get("org_id", "") or "") in _my_orgs else "",
         # 组织自动仓库标识：前端仓库下拉需要把它单独置顶显示为「组织仓库」
         "is_org_repo": bool(r.get("is_org_repo")) and str(r.get("org_id", "") or "") in _my_orgs,
+        "repo_scope": _repo_scope(r),
         # Issue #3759：孤儿仓库卡（上游 VCS 已不存在）在列表侧可见并标红；
         # 恢复入口见 POST /api/repos/{owner}/{repo}/vcs-health/reset。
         "vcs_status": r.get("vcs_status", "") or "",

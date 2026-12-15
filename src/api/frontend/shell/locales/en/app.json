@@ -382,6 +382,7 @@
     "org_repo": "Organization repo",
     "org_group": "Organization",
     "personal_group": "Personal",
+    "external_group": "External collaboration",
     "search_placeholder": "Search repositories",
     "no_match": "No matching repositories",
     "org_project": "Organization project",
