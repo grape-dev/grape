@@ -1657,6 +1657,30 @@ function loadEngineMeta() {
     }).catch(() => {});
   }
 
+  // 侧栏角色文案：能力码优先（仓库设置写 = 管理员），effective 未返回/失败时回退
+  // dashData.role。文案只作呈现，直调接口仍由服务端 PEP 判定。
+  function _syncUserRoleByCapability(repo, fallbackRole) {
+    var el = $('userRole');
+    if (!el) return;
+    var apply = function (isAdmin) {
+      el.textContent = isAdmin ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
+    };
+    var r = repo || {};
+    var uid = '';
+    try { uid = String((JSON.parse(localStorage.getItem('user') || '{}') || {}).id || ''); } catch (e) {}
+    var orgId = String(
+      r.orgId || (window._managedRepoOrgMap && window._managedRepoOrgMap[r.fullName])
+      || localStorage.getItem('current_org_id') || ''
+    );
+    if (!uid || !orgId || !r.name) { apply(fallbackRole === 'Maintainer'); return; }
+    var scope = 'org:' + orgId + '/repo:' + r.name;
+    API.get('/authz/effective?subject=' + encodeURIComponent('grape:' + uid)
+      + '&capability=' + encodeURIComponent('repo.settings.write')
+      + '&scope=' + encodeURIComponent(scope))
+      .then(function (res) { apply(!!(res && res.allow === true)); })
+      .catch(function () { apply(fallbackRole === 'Maintainer'); });
+  }
+
   function _loadOrgSelect() {
     var sel = document.getElementById('orgSelect');
     if (!sel) return;
@@ -3836,9 +3860,8 @@ function loadEngineMeta() {
         dashData._owner = repo.owner;
         dashData._name = repo.name;
         renderDashboard(dashData);
-        // 同步侧边栏角色为「当前选中仓库」的真实角色（随仓库切换刷新）
-        const _curRole = dashData.role || 'Member';
-        $('userRole').textContent = _curRole === 'Maintainer' ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
+        // 同步侧边栏角色文案（随仓库切换刷新）：能力码优先，effective 不可用时回退 dashData.role。
+        _syncUserRoleByCapability(repo, dashData.role || 'Member');
       }).catch(e => {
         if (e.name === 'AbortError' && e.silent) return;  // Issue #63: abort 静默
         if (window._currentView !== 'dash') return;  // stale guard

@@ -251,7 +251,14 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
+import {
+  VISIBLE,
+  projectionKey,
+  projectEffective,
+  fetchEffective,
+  subjectRef,
+} from '../lib/authzProjection.js'
 
 const props = defineProps({ initialTab: { type: String, default: 'org' } })
 const G = globalThis
@@ -267,9 +274,12 @@ const bindings = ref([])
 const tokens = ref([])
 const repos = ref([])
 const error = ref('')
-const canRole = ref(true)
-const canMember = ref(true)
-const canRead = ref(true)
+// 首帧一律不可见：effective 返回 allow=true 前，页面不渲染可操作态（fail-closed）。
+const ACCESS_CAPABILITIES = ['org.role.grant', 'org.member.grant', 'org.member.read']
+const accessStates = ref({})
+const canRole = computed(() => accessStates.value['org.role.grant'] === VISIBLE)
+const canMember = computed(() => accessStates.value['org.member.grant'] === VISIBLE)
+const canRead = computed(() => accessStates.value['org.member.read'] === VISIBLE)
 const roleCode = ref('')
 const roleDomain = ref('org')
 const picked = ref([])
@@ -366,28 +376,32 @@ function currentUid() {
     const part = token.split('.')[1]
     if (!part) return ''
     const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
-    return String(JSON.parse(decodeURIComponent(escape(atob(b64)))).sub || '')
+    return String(JSON.parse(decodeURIComponent(escape(window.atob(b64)))).sub || '')
   } catch (e) { return '' }
 }
+const accessCache = new Map()
+let accessGeneration = 0
 async function loadAccess() {
-  try {
-    const uid = currentUid()
-    if (!uid || !orgId.value) { canRole.value = false; canMember.value = false; return }
-    const scope = encodeURIComponent('org:' + orgId.value)
-    const subj = encodeURIComponent('grape:' + uid)
-    const [r, m, v] = await Promise.all([
-      API.get(`/authz/effective?subject=${subj}&capability=org.role.grant&scope=${scope}`),
-      API.get(`/authz/effective?subject=${subj}&capability=org.member.grant&scope=${scope}`),
-      API.get(`/authz/effective?subject=${subj}&capability=org.member.read&scope=${scope}`),
-    ])
-    canRole.value = !!r.allow
-    canMember.value = !!m.allow
-    canRead.value = !!v.allow
-  } catch (e) {
-    canRole.value = false
-    canMember.value = false
-    canRead.value = false
-  }
+  const uid = currentUid()
+  const oid = orgId.value
+  const generation = ++accessGeneration
+  // 切 scope 先清空：新判定回来前保持隐藏，且上一 scope 的结果不得回填。
+  accessStates.value = {}
+  if (!uid || !oid) return
+  const subject = subjectRef(uid)
+  const scope = 'org:' + oid
+  const states = {}
+  await Promise.all(ACCESS_CAPABILITIES.map(async (capability) => {
+    const key = projectionKey(subject, capability, scope)
+    if (accessCache.has(key)) { states[capability] = accessCache.get(key); return }
+    const decision = await fetchEffective((url) => API.get(url), { subject, capability, scope })
+    const state = projectEffective(decision)
+    // 失败结果不缓存：下次进入同一 scope 重新判定，避免一次抖动永久隐藏。
+    if (!decision.error) accessCache.set(key, state)
+    states[capability] = state
+  }))
+  if (generation !== accessGeneration) return
+  accessStates.value = states
 }
 async function loadOrg() {
   error.value = ''
@@ -419,7 +433,7 @@ async function saveRole() {
   await loadOrg()
 }
 async function removeRole(code) {
-  if (!confirm('删除角色 ' + code + '？')) return
+  if (!window.confirm('删除角色 ' + code + '？')) return
   await call('DEL', '/authz/roles/' + encodeURIComponent(code) + '?org_id=' + encodeURIComponent(orgId.value))
   await loadOrg()
 }
@@ -427,7 +441,6 @@ async function showRole(code) {
   roleDetail.value = await call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
 }
 function copyRole(code) {
-  const r = roles.value.find((x) => x.code === code)
   roleCode.value = code + '-copy'
   roleDomain.value = 'org'
   call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
@@ -468,10 +481,6 @@ async function revoke(uid, code) {
     scope: `org:${orgId.value}`, org_id: orgId.value,
   })
   await loadOrg()
-}
-function bundleCaps(code) {
-  const r = roles.value.find((x) => x.code === code)
-  return r
 }
 async function toggleKey(id) {
   keyEditorOpen.value = false
@@ -520,18 +529,27 @@ async function verify() {
     + '&credential_kind=key')
   verifyResult.value = (r.allow ? '允许' : '拒绝') + ' · ' + (r.reason_zh || r.reason || '')
 }
+async function refreshAccess() {
+  error.value = ''
+  await loadAccess()
+  if (!canRead.value) { error.value = '你没有访问该组织权限的权限'; return }
+  await loadOrg()
+}
 onMounted(async () => {
   try {
     const el = document.getElementById('pageTitle')
     if (el) el.textContent = '权限设置'
     const r = await call('GET', '/orgs')
     orgs.value = r.orgs || r.items || (Array.isArray(r) ? r : [])
-    if (!orgId.value || !orgs.value.some((o) => o.id === orgId.value)) orgId.value = (orgs.value[0] || {}).id || ''
-    await loadAccess()
-    if (!canRead.value) { error.value = '你没有访问该组织权限的权限'; return }
-    await loadOrg()
+    const next = orgs.value.some((o) => o.id === orgId.value)
+      ? orgId.value
+      : ((orgs.value[0] || {}).id || '')
+    if (next !== orgId.value) orgId.value = next
+    else await refreshAccess()
   } catch (e) { /* error already set */ }
 })
+// 组织切换 = scope 改变：必须重取 effective，不能沿用上一组织的结果。
+watch(orgId, () => { refreshAccess().catch(() => {}) })
 </script>
 
 <style scoped>

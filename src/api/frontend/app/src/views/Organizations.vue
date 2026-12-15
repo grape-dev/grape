@@ -95,7 +95,7 @@
           <strong>{{ t('detail.provision_failed_title') }}</strong>
           <p>{{ detail.provision_error || t('detail.provision_failed_fallback') }}</p>
           <AGButton
-            v-if="detail.role === 'owner' || detail.role === 'admin'"
+            v-if="canEditOrg"
             size="sm"
             :disabled="retryingProvision"
             @click="retryProvision"
@@ -348,7 +348,7 @@
           <div class="org__mhead">
             <h3>{{ t('detail.members_title') }} ({{ members.length }})</h3>
             <AGButton
-              v-if="(detail.role === 'owner' || detail.role === 'admin') && !detail.is_personal"
+              v-if="canManageMembers && !detail.is_personal"
               size="sm"
               @click="showAddMember = true"
             >
@@ -363,7 +363,7 @@
             </div>
             <span :class="['org__role', `role-${m.role}`]">{{ bundleRole(m.role) }}</span>
             <AGButton
-              v-if="detail.role === 'owner' && m.role !== 'owner'"
+              v-if="canRemoveMember && m.role !== 'owner'"
               variant="danger"
               size="sm"
               @click="removeMember(m)"
@@ -375,14 +375,14 @@
 
         <AGCard class="org__dcard org__dactions">
           <AGButton
-            v-if="detail.role === 'owner' || detail.role === 'admin'"
+            v-if="canEditOrg"
             variant="plain"
             @click="openEdit"
           >
             {{ t('detail.edit_org') || '编辑组织' }}
           </AGButton>
           <AGButton
-            v-if="!detail.is_personal && detail.role === 'owner'"
+            v-if="!detail.is_personal && canDeleteOrg"
             variant="danger"
             @click="deleteOrg"
           >
@@ -963,6 +963,14 @@
 
 <script setup>
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import {
+  VISIBLE,
+  HIDDEN,
+  projectionKey,
+  projectEffective,
+  fetchEffective,
+  subjectRef,
+} from '@/lib/authzProjection.js'
 import AGCard from '@/components/ui/AGCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
 import AGModal from '@/components/ui/AGModal.vue'
@@ -999,6 +1007,68 @@ const error = ref('')
 const detailId = ref(props.initialDetailId ? String(props.initialDetailId) : null)
 const createOnly = computed(() => !!props.initialCreate && !detailId.value)
 const detail = ref(null)
+// 组织操作的能力码：服务端 PEP 是唯一授权点，这里只决定按钮显隐；
+// effective 未返回/失败一律按隐藏处理，切组织按 subject+capability+scope 重取。
+const ORG_ACCESS_CAPABILITIES = [
+  'org.member.grant',
+  'org.member.remove',
+  'org.settings.write',
+  'org.settings.delete',
+  'org.repo.create',
+]
+const orgAccess = ref({})
+const orgAccessCache = new Map()
+let orgAccessGeneration = 0
+const canManageMembers = computed(() => orgAccess.value['org.member.grant'] === VISIBLE)
+const canRemoveMember = computed(() => orgAccess.value['org.member.remove'] === VISIBLE)
+const canEditOrg = computed(() => orgAccess.value['org.settings.write'] === VISIBLE)
+const canDeleteOrg = computed(() => orgAccess.value['org.settings.delete'] === VISIBLE)
+const canManageRepos = computed(
+  () =>
+    !!detail.value &&
+    !detail.value.is_personal &&
+    orgAccess.value['org.repo.create'] === VISIBLE,
+)
+function currentUserId() {
+  try {
+    const token = localStorage.getItem('token') || ''
+    const part = token.split('.')[1]
+    if (!part) return ''
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
+    return String(JSON.parse(decodeURIComponent(escape(window.atob(b64)))).sub || '')
+  } catch (e) {
+    return ''
+  }
+}
+async function orgCan(capability, orgId) {
+  const uid = currentUserId()
+  if (!uid || !orgId) return false
+  const subject = subjectRef(uid)
+  const scope = 'org:' + orgId
+  const key = projectionKey(subject, capability, scope)
+  if (orgAccessCache.has(key)) return orgAccessCache.get(key) === VISIBLE
+  const decision = await fetchEffective((url) => G.API.get(url), {
+    subject,
+    capability,
+    scope,
+  })
+  const state = projectEffective(decision)
+  // 失败结果不缓存：下一次进入同一组织重新判定，避免一次抖动永久隐藏。
+  if (!decision.error) orgAccessCache.set(key, state)
+  return state === VISIBLE
+}
+async function loadOrgAccess(orgId) {
+  const generation = ++orgAccessGeneration
+  orgAccess.value = {}
+  const states = {}
+  await Promise.all(
+    ORG_ACCESS_CAPABILITIES.map(async (capability) => {
+      states[capability] = (await orgCan(capability, orgId)) ? VISIBLE : HIDDEN
+    }),
+  )
+  if (generation !== orgAccessGeneration) return
+  orgAccess.value = states
+}
 const members = ref([])
 const repos = ref([])
 const repoMap = ref([])
@@ -1020,7 +1090,7 @@ const canUseOrgHub = computed(() => {
 const canUpgradeOrg = computed(
   () =>
     !!(detail.value && detail.value.upgrade_required && !detail.value.is_personal) &&
-    (detail.value.role === 'owner' || detail.value.role === 'admin')
+    canEditOrg.value
 )
 // 只要还有任一仓库在排队/分析中，所有「分析」按钮都必须置灰
 // （后端 run 接口本身也是全局串行的，前端不能只在当前点击后短暂禁用）。
@@ -1090,11 +1160,9 @@ const roleOpts = [
   { value: 'admin', label: t('add_member.role_admin') },
 ]
 // 成员表 role 与权限 bundle 一一对应，列表展示权限侧编码
+const ROLE_BUNDLE = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
 function bundleRole(role) {
-  if (role === 'owner') return 'org-owner'
-  if (role === 'admin') return 'org-admin'
-  if (role === 'member') return 'org-member'
-  return role || ''
+  return ROLE_BUNDLE[role] || role || ''
 }
 const createForm = reactive({
   name: '',
@@ -1156,10 +1224,6 @@ function repoPageUrl(repo) {
 const orgRepo = computed(() => repos.value.find((r) => !!r.is_org_repo) || null)
 const linkedRepos = computed(() => repos.value.filter((r) => !r.is_org_repo))
 const repoMapRows = computed(() => repoMap.value || [])
-const canManageRepos = computed(
-  () => !!detail.value && !detail.value.is_personal &&
-    (detail.value.role === 'owner' || detail.value.role === 'admin')
-)
 const filteredBindRepos = computed(() => {
   const q = String(bindRepoSearch.value || '').trim().toLowerCase()
   return (bindRepoOptions.value || []).filter((r) => {
@@ -1688,6 +1752,7 @@ function loadDetail(id) {
     G.API.get('/orgs/' + id + '/repo-map').catch(function () {
       return { repos: [], summary: { total: 0, ready: 0, coverage: 0 } }
     }),
+    loadOrgAccess(String(id)),
   ])
     .then(function (results) {
       detail.value = results[0]
@@ -2057,14 +2122,20 @@ function openTransfer(repo) {
   transferring.value = false
   G.API.get('/orgs')
     .then(function (list) {
-      transferOrgs.value = (list || []).filter(function (o) {
-        return (
-          o &&
-          !o.is_personal &&
-          String(o.id) !== String(detailId.value) &&
-          (o.role === 'owner' || o.role === 'admin')
-        )
+      // 目标组织能否接收转移由能力码决定，不再按角色名过滤；判定失败按无权限隐藏。
+      var candidates = (list || []).filter(function (o) {
+        return o && !o.is_personal && String(o.id) !== String(detailId.value)
       })
+      return Promise.all(
+        candidates.map(function (o) {
+          return orgCan('org.repo.create', String(o.id)).then(function (ok) {
+            return ok ? o : null
+          })
+        }),
+      )
+    })
+    .then(function (rows) {
+      transferOrgs.value = (rows || []).filter(Boolean)
       if (!transferOrgs.value.length) {
         G.app.showToast(ct('organizations.workbench.repos.no_transfer_target'))
         return
