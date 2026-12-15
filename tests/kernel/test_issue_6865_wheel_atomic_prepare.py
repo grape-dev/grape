@@ -86,3 +86,20 @@ def test_snapshot_reports_wheel_that_cannot_be_linked_or_copied(monkeypatch, tmp
     finally:
         import shutil
         shutil.rmtree(snap, ignore_errors=True)
+
+def test_snapshot_raises_when_wheels_dir_unreadable(monkeypatch, tmp_path):
+    """目录读取失败必须中止快照，而不是当作空目录产出零 wheel 的完整包。"""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "dep-1.0-py3-none-any.whl").write_bytes(b"missing")
+    real_listdir = os.listdir
+    monkeypatch.setattr(
+        wp.os, "listdir",
+        lambda p: (_ for _ in ()).throw(OSError("permission denied"))
+        if str(p) == str(wheels) else real_listdir(p))
+
+    import pytest
+    with pytest.raises(RuntimeError):
+        wp._snapshot_wheels(str(wheels))
+    assert not [n for n in os.listdir(tmp_path) if ".snap." in n], \
+        "快照目录不应在失败后残留"

@@ -195,6 +195,8 @@ def _snapshot_wheels(whl_dir: str) -> tuple[str, list[str]]:
     返回 ``(快照路径, 未能快照的 wheel 清单)``。调用方必须在清单非空时**放弃本次
     构建**：快照缺 wheel 后再把包原子替换进缓存，会让离线安装端 ``pip --no-index``
     才暴露缺依赖，而缺的正是本次要装的包（SHA256SUMS 只覆盖已写入成员，拦不住）。
+    目录读取失败同样抛错（与 link/copy 失败同一 fail-closed 语义）：读不到不等于
+    目录为空，否则会产出零 wheel 的快照并被当作完整包缓存。
 
     构建端整包 gzip 写在锁外，若直接读共享 ``WHEELS_DIR``，另一进程准备 wheels 时
     的替换会让 tar 读到半截 wheel。快照用硬链接固定此刻的 inode（``os.replace``
@@ -208,8 +210,12 @@ def _snapshot_wheels(whl_dir: str) -> tuple[str, list[str]]:
     os.makedirs(snap, exist_ok=True)
     try:
         names = os.listdir(whl_dir)
-    except OSError:
-        names = []
+    except OSError as e:
+        # 读不到目录与「目录里没有 wheel」不是一回事：把它当空集合会让快照静默产出
+        # 零 wheel，缺成员的包仍被原子替换进缓存（离线端 pip --no-index 才暴露）。
+        shutil.rmtree(snap, ignore_errors=True)
+        raise RuntimeError(
+            f"worker_package: cannot snapshot wheels from {whl_dir}: {e}") from e
     missing: list[str] = []
     for f in names:
         if not f.endswith(".whl"):
