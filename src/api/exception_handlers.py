@@ -224,26 +224,29 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def global_exception_handler(request: Request, exc: Exception):
         from src.kernel.config import log
         rid = _request_id(request)
-        # Issue #4248：空异常串（``ClientDisconnect`` 的 str 为空）会让排障出现盲区，
-        # 日志至少带上异常类名。
-        exc_name = type(exc).__name__
-        if isinstance(exc, ClientDisconnect):
-            # 客户端主动中止（页面卸载/切换，nginx 记 499）不是服务端故障：
-            # 降级 info 并返回 499，不污染 5xx 错误率与 ERROR 日志。
-            log.info(f"API client disconnected ({request.url.path}): {exc_name} request_id={rid}")
-            return JSONResponse(
-                status_code=499, headers={"X-Request-ID": rid},
-                content={"code": 499, "message": "客户端已断开", "request_id": rid})
-        # Issue #6976：客户端在响应阶段提前断开（h11 在 EndOfMessage 抛
-        # LocalProtocolError('Too little data for declared Content-Length')）
-        # 与页面卸载/切换同类，不是服务端故障——降级 warning + 499 +
-        # reason=client_abort，不进 log_api_error 的 ERROR/5xx 口径（Loki 按
-        # reason 单独聚合；前缀不含 "API error"，不触发既有 5xx 规则）。
         if is_client_abort_error(exc):
+            # Issue #4248：空异常串（``ClientDisconnect`` 的 str 为空）会让排障出现盲区，
+            # 日志至少带上异常类名。
+            exc_name = type(exc).__name__
+            if isinstance(exc, ClientDisconnect):
+                # 客户端主动中止（页面卸载/切换，nginx 记 499）不是服务端故障：
+                # 降级 info 并返回 499，不污染 5xx 错误率与 ERROR 日志。
+                log.info(f"API client disconnected ({request.url.path}): {exc_name} request_id={rid}")
+                return JSONResponse(
+                    status_code=499, headers={"X-Request-ID": rid},
+                    content={"code": 499, "message": "客户端已断开", "request_id": rid})
+            # Issue #6976：响应已 start 后 h11 在 EndOfMessage 抛
+            # LocalProtocolError('Too little data for declared Content-Length')——
+            # starlette ServerErrorMiddleware 先调用本 handler 再始终 re-raise，
+            # 故此处的 499 响应体在真实形态下发不出去（服务端另按 re-raise 记
+            # 带堆栈的 ERROR）。能落地的是这条 WARNING：前缀不含 "API error"、
+            # reason=client_abort，不进 log_api_error 的 5xx 口径，Loki 按 reason
+            # 单独聚合。exc_repr 与其它出口同口径写进正文，按正文 grep 不漏。
+            exc_repr = _truncate(repr(exc))
             log.warning(
-                "API client aborted (%s): %s request_id=%s reason=client_abort",
-                request.url.path, exc_name, rid,
-                extra={"exc_type": exc_name, "exc_repr": _truncate(repr(exc)),
+                "API client aborted (%s): exc_type=%s exc_repr=%s request_id=%s reason=client_abort",
+                request.url.path, exc_name, exc_repr, rid,
+                extra={"exc_type": exc_name, "exc_repr": exc_repr,
                        "request_id": rid, "http_path": request.url.path,
                        "reason": "client_abort"},
             )
