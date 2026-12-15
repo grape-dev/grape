@@ -128,3 +128,19 @@ def test_dump_restore_round_trip(tmp_path, monkeypatch):
     ], env)
     assert res.returncode == 0, res.stdout + res.stderr
     assert [r for r in service.list_bindings("org:acme") if r["bundle_code"] == "org-owner"]
+
+
+def test_plugin_gate_startup_scan(tmp_path):
+    from src.api.authz_plugin_gate import check_caps, scan
+
+    assert check_caps(None)["declared"] is False
+    assert check_caps([{"code": "bad.code"}])["errors"]
+    assert check_caps([{"code": "repo.code.read"}])["errors"] == []
+
+    plugin = tmp_path / "plugins" / "demo"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.json").write_text(
+        json.dumps({"authz_capabilities": [{"code": "bad.code"}]}), encoding="utf-8"
+    )
+    report = scan(tmp_path / "plugins")
+    assert report["files"] == 1 and report["errors"]

@@ -1,4 +1,4 @@
-﻿"""Mgmt 进程（grape_server :38080）——用户面 API、身份认证、配置管理、IM WS、前端托管。
+"""Mgmt 进程（grape_server :38080）——用户面 API、身份认证、配置管理、IM WS、前端托管。
 
 Issue #699 Phase 4 四进程拆分：本进程把 main.py 的「用户面」职责独立出来，
 只注册 Mgmt 域路由 + 跨进程路由的用户面端点（issues/chat/events/runtime 只读），
@@ -151,6 +151,14 @@ async def lifespan(app: FastAPI):
     from src.domains.authz import facade as _authz_facade
     _authz = _authz_facade.init()
     log.info(f"authz embedded ready: tables={_authz.get('tables')} schema={_authz.get('schema_version')}")
+    # REQ-08：已落盘插件 manifest 的 authz 声明启动期扫描（advisory，不阻断启动）。
+    try:
+        from src.api.authz_plugin_gate import scan_installed_plugins
+        _plugin_report = scan_installed_plugins()
+        for _bad in _plugin_report.get("errors") or []:
+            log.warning(f"authz plugin manifest invalid: {_bad}")
+    except Exception as _plugin_exc:  # noqa: BLE001
+        log.warning(f"authz plugin manifest scan skipped: {_plugin_exc}")
 
     # Issue #3732：域表 ↔ DSN 归属抽样自检（错配只告警不阻断，单库 no-op）。
     # 必须排在 init_database() 之后（复审 Required）：全新库首启时迁移还没建表，
