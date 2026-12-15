@@ -189,48 +189,16 @@ def _crossproc_lock():
         os.close(_fd)
 
 
-@contextlib.contextmanager
-def _wheels_dir_lock():
-    """wheels 缓存准备互斥（跨进程）。
-
-    依赖 wheel 的下载/重建会先清空再重下 ``WHEELS_DIR``；若不受互斥保护，多个进程
-    同时判定缓存失效会互相删除对方刚下载的 wheel。这里用 ``WHEELS_DIR + ".lock"``
-    上的 flock 串行化准备阶段；Windows 无 fcntl 时退化为无锁（平台主控只跑 Linux）。
-
-    与 ``_crossproc_lock`` 是**两把不同的锁**：准备互斥只覆盖 wheels，不把整包 gzip
-    写纳入临界区（整包写仍是锁外重活）。构建端读 wheels 前另取快照，见
-    ``_snapshot_wheels``。
-    """
-    if fcntl is None:
-        yield
-        return
-    try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        _fd = os.open(WHEELS_DIR + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"worker_package: wheels dir lock unavailable: {e}")
-        yield
-        return
-    try:
-        fcntl.flock(_fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(_fd, fcntl.LOCK_UN)
-        except Exception:  # noqa: BLE001
-            pass
-        os.close(_fd)
-
-
 def _snapshot_wheels(whl_dir: str) -> str:
     """把当前 ``whl_dir`` 的 wheel 文件链接到本次构建私有快照目录并返回其路径。
 
     构建端整包 gzip 写在锁外，若直接读共享 ``WHEELS_DIR``，另一进程准备 wheels 时
-    的删除/替换会让 tar 读到半截或缺失的 wheel。快照用硬链接固定此刻的 inode
-    （替换只换目录项、不动旧 inode），tar 只读快照，故与并发的准备互不干扰。
+    的替换会让 tar 读到半截 wheel。快照用硬链接固定此刻的 inode（``os.replace``
+    只换目录项、不动旧 inode），tar 只读快照。
 
-    调用方须持有 ``_wheels_dir_lock()``：只有与准备阶段互斥，快照才是完整集合。
-    硬链接跨盘失败时退化为复制。
+    准备阶段是**非破坏性原子写入**（staging 目录 → 逐文件 ``os.replace``，从不删除
+    共享目录已有 ``.whl``），故无需与准备互斥：快照任一时刻看到的都是完整文件，
+    不会因并发准备丢失 grape-cli 或依赖 wheel。硬链接跨盘失败时退化为复制。
     """
     snap = f"{whl_dir}.snap.{os.getpid()}.{threading.get_ident()}"
     os.makedirs(snap, exist_ok=True)
@@ -251,6 +219,27 @@ def _snapshot_wheels(whl_dir: str) -> str:
             except OSError:
                 pass
     return snap
+
+
+def _promote_wheels(stage_dir: str, dest_dir: str) -> None:
+    """把 staging 目录里已下好的 wheel 逐文件原子写入 ``dest_dir``。
+
+    只做 ``os.replace``（同盘原子重命名），**从不删除** ``dest_dir`` 已有 ``.whl``：
+    并发构建要么看到旧的完整 inode（已被快照硬链接固定），要么看到替换后的新
+    inode，绝不会读到被删/半截文件。同名覆盖即可自愈陈旧内容；不同版本名的旧
+    wheel 保留——离线安装按 wheel 文件名中的版本选最高兼容版，不影响可用性。
+    """
+    try:
+        names = os.listdir(stage_dir)
+    except OSError:
+        return
+    for f in names:
+        if not f.endswith(".whl"):
+            continue
+        try:
+            os.replace(os.path.join(stage_dir, f), os.path.join(dest_dir, f))
+        except OSError as e:
+            log.warning(f"worker_package: promote wheel {f} failed: {e}")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -365,9 +354,8 @@ def _git_retry(args: list[str], retries: int = 3, base_delay: float = 1.0) -> No
 
 
 def _ensure_grape_cli_wheel(whl_dir: str) -> str:
-    """在 ``_wheels_dir_lock()`` 下准备 grape-cli wheel（见 ``_ensure_grape_cli_wheel_impl``）。"""
-    with _wheels_dir_lock():
-        return _ensure_grape_cli_wheel_impl(whl_dir)
+    """准备 grape-cli wheel（见 ``_ensure_grape_cli_wheel_impl``；非破坏性原子写入）。"""
+    return _ensure_grape_cli_wheel_impl(whl_dir)
 
 
 def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
@@ -375,14 +363,17 @@ def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
 
     - wheels/ 已含 `grape-*.whl` **且** `.grape-cli-built` 标记存在 → 跳过
       （标记证明该 wheel 是本进程构建的当前快照）；
-    - 否则懒拉 grape-cli 源码（浅克隆到 CACHE_DIR），清掉旧 grape-*.whl（#896：
-      陈旧 wheel 缓存一旦过期永远过期——同文件名 pip wheel 报错、pip install
-      同版本号不重解压，缺 GRAPE_AUTH_FILE 的旧 CLI 随包下发永不自愈），
-      `pip wheel` 产出到 wheels/ 并写标记；
+    - 否则懒拉 grape-cli 源码（浅克隆到 CACHE_DIR），`pip wheel` 产出到本次调用
+      私有的 staging 目录，再逐文件 ``os.replace`` 到 wheels/。**不删除**其它构建
+      正在读/快照的旧 grape wheel：同名覆盖即可自愈（#896 的同名陈旧 wheel 被新
+      内容替换；不重删避免并发构建的快照在两步之间丢失 grape-cli wheel）；
     - 失败仅告警：安装侧回退在线（现状兜底，不影响包构建）。
     """
     marker = os.path.join(whl_dir, ".grape-cli-built")
-    have = any(f.startswith("grape-") and f.endswith(".whl") for f in os.listdir(whl_dir))
+    try:
+        have = any(f.startswith("grape-") and f.endswith(".whl") for f in os.listdir(whl_dir))
+    except OSError:
+        have = False
     if have and os.path.isfile(marker):
         return whl_dir
     src = os.path.join(CACHE_DIR, "grape-cli-src")
@@ -396,20 +387,19 @@ def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
                 _git_retry(["-C", src, "pull", "--ff-only"])
             except Exception:
                 pass  # 更新失败用已有缓存
-        # 重建前先清旧 grape-*.whl（#896）：陈旧 wheel（内容与远端 HEAD 不一致）
-        # 留在 wheels/ 会随包下发并骗过安装端版本判断，不允许存活。
-        # 删除失败仅告警不中断（占用等场景），由后续构建重试收敛。
-        for f in os.listdir(whl_dir):
-            if f.startswith("grape-") and f.endswith(".whl"):
-                try:
-                    os.remove(os.path.join(whl_dir, f))
-                except Exception as e:
-                    log.warning(f"worker_package: failed to remove stale grape wheel {f}: {e}")
-        subprocess.run(
-            [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", src,
-             "--no-deps", "-w", whl_dir],
-            check=True, capture_output=True, text=True, timeout=600,
-        )
+        # 先构建到私有 staging，再原子写入 wheels/（见函数 docstring）。
+        stage = f"{whl_dir}.grape-stage.{os.getpid()}.{threading.get_ident()}"
+        shutil.rmtree(stage, ignore_errors=True)
+        os.makedirs(stage, exist_ok=True)
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", src,
+                 "--no-deps", "-w", stage],
+                check=True, capture_output=True, text=True, timeout=600,
+            )
+            _promote_wheels(stage, whl_dir)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
         with open(marker, "w", encoding="utf-8") as f:
             f.write("built")
         log.info(f"worker_package: grape-cli wheel built into {whl_dir}")
@@ -959,9 +949,8 @@ def _wheels_cache_key(py_version: str) -> str:
 
 
 def _ensure_wheels(py_version: str = "") -> str:
-    """在 ``_wheels_dir_lock()`` 下准备依赖 wheels（见 ``_ensure_wheels_impl``）。"""
-    with _wheels_dir_lock():
-        return _ensure_wheels_impl(py_version)
+    """准备依赖 wheels（见 ``_ensure_wheels_impl``；非破坏性原子写入）。"""
+    return _ensure_wheels_impl(py_version)
 
 
 def _ensure_wheels_impl(py_version: str = "") -> str:
@@ -975,6 +964,11 @@ def _ensure_wheels_impl(py_version: str = "") -> str:
     - py_version 指定目标 Python 版本（与包内 bundle python 匹配）；为空则按
       当前解释器（构建机）版本；
     - 矩阵外平台（macOS/其他架构）或 Python 版本不匹配时安装端回退在线。
+
+    下载走本次调用私有的 staging 目录，再逐文件 ``os.replace`` 到 WHEELS_DIR
+    （``_promote_wheels``），**不删除**共享目录已有 ``.whl``。这样并发的准备/打包
+    不会互相删掉对方刚拿到的 wheel：构建端任一时刻抓到的快照都是完整集合，不再
+    可能随包下发缺 grape-cli 或依赖 wheel 的包。
     """
     os.makedirs(WHEELS_DIR, exist_ok=True)
     marker = os.path.join(WHEELS_DIR, ".req-hash")
@@ -1003,20 +997,21 @@ def _ensure_wheels_impl(py_version: str = "") -> str:
         f"worker_package: downloading wheels for platforms "
         f"{[label for _, label in WHEEL_PLATFORMS]} (py={dl_py}, index={PIP_INDEX})"
     )
-    for f in os.listdir(WHEELS_DIR):
-        if f.endswith(".whl"):
-            try:
-                os.remove(os.path.join(WHEELS_DIR, f))
-            except Exception:
-                pass
-    for plat, label in WHEEL_PLATFORMS:
-        rc = _pip_download_wheels(WHEELS_DIR, ["--platform", plat], dl_py)
-        if rc == 0:
-            log.info(f"worker_package: wheels ready for {label}")
-        else:
-            log.warning(f"worker_package: wheels download failed for {label} (install side will fall back online)")
-    # 非 PyPI 依赖（devbox-sdk）：git 源构建 wheel（py3-none-any，一次覆盖全平台）
-    _build_local_wheel_git(WHEELS_DIR)
+    stage = f"{WHEELS_DIR}.stage.{os.getpid()}.{threading.get_ident()}"
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(stage, exist_ok=True)
+    try:
+        for plat, label in WHEEL_PLATFORMS:
+            rc = _pip_download_wheels(stage, ["--platform", plat], dl_py)
+            if rc == 0:
+                log.info(f"worker_package: wheels ready for {label}")
+            else:
+                log.warning(f"worker_package: wheels download failed for {label} (install side will fall back online)")
+        # 非 PyPI 依赖（devbox-sdk）：git 源构建 wheel（py3-none-any，一次覆盖全平台）
+        _build_local_wheel_git(stage)
+        _promote_wheels(stage, WHEELS_DIR)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     # 下载后完备性校验：缺失项硬告警（此前 pip download 失败完全静默，只在
     # 离线安装端爆雷）。缺失仍写 marker 防每次全量重试，但告警留痕可发现。
     _missing = _missing_dep_wheels(WHEELS_DIR)
@@ -1344,10 +1339,10 @@ def build_package(*, validate_manifest: bool = True) -> str:
             py_ver = ".".join(str(x) for x in max(_vers))
     whl_dir = _ensure_wheels(py_ver)
     _ensure_grape_cli_wheel(whl_dir)  # grape-cli 轮子随包（离线安装，issue-45）
-    # 构建端读 wheels 用私有快照：共享 WHEELS_DIR 可能正被另一进程准备（删旧/重下），
-    # 直接读会读到半截或缺失的 wheel。快照在 wheels 锁内硬链接固定 inode，tar 只读快照。
-    with _wheels_dir_lock():
-        whl_snap = _snapshot_wheels(whl_dir)
+    # 构建端读 wheels 用私有快照：准备阶段是非破坏性原子写入（staging → os.replace，
+    # 不删共享目录已有 .whl），快照硬链接固定此刻完整文件的 inode，tar 只读快照，
+    # 并发准备不会让快照/包缺 grape-cli 或依赖 wheel。
+    whl_snap = _snapshot_wheels(whl_dir)
     if pythons:
         log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
     else:
