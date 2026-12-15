@@ -11,8 +11,9 @@
     python scripts/pr_incremental_gate.py --base origin/dev \
         --baseline-failures baseline.json --json-out result.json
 
-预算（秒，可用 env 覆盖）：--timeout-total / --timeout-domain /
-GRAPE_GATE_TIMEOUT_TOTAL / GRAPE_GATE_TIMEOUT_DOMAIN。
+预算（秒 / MB，可用 env 覆盖）：--timeout-total / --timeout-domain /
+--mem-limit-mb 对应 GRAPE_GATE_TIMEOUT_TOTAL / GRAPE_GATE_TIMEOUT_DOMAIN /
+GRAPE_GATE_MEM_LIMIT_MB。
 退出码：0=通过（允许带未覆盖标注）；1=新增失败；3=资源不足。
 """
 from __future__ import annotations
@@ -34,6 +35,7 @@ from src.domains.runtime.engine.incremental_gate import (  # noqa: E402
     classify_exit,
     plan_gate,
     render_conclusion,
+    to_test_evidence,
 )
 
 EXIT_PASS, EXIT_NEW_FAILURE, EXIT_RESOURCE = 0, 1, 3
@@ -68,9 +70,9 @@ def _parse_test_ids(log: str) -> list[str]:
     """从 pytest -q 失败输出抽 FAILED/ERROR 用例 id（可追溯清单）。"""
     ids = []
     for line in log.splitlines():
-        token = line.strip().split()[0] if line.strip() else ""
-        if line.startswith(("FAILED", "ERROR")) and "::" in token:
-            ids.append(token)
+        tokens = line.strip().split()
+        if len(tokens) > 1 and tokens[0] in ("FAILED", "ERROR") and "::" in tokens[1]:
+            ids.append(tokens[1])
     return ids
 
 
@@ -104,6 +106,9 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.files_from, encoding="utf-8") as fh:
             changed = [line.strip() for line in fh if line.strip()]
     elif args.base:
+        if args.base == args.head:
+            # --base HEAD --head HEAD → 空 diff 静默通过（D6② 禁止形态）
+            parser.error("--base 与 --head 相同（空 diff）；传 GATE_BASE=origin/<合入分支>")
         changed = collect_changed_files(args.base, args.head)
     else:
         parser.error("需要 --base 或 --files-from 之一提供变更清单")
@@ -137,7 +142,8 @@ def main(argv: list[str] | None = None) -> int:
     if plan.run_lint:
         rc, log = _run_batch(GATE_LINT_COMMAND, args.timeout_domain, args.mem_limit_mb)
         executed.append(GATE_LINT_COMMAND)
-        if classify_exit(rc) == "resource":
+        # make 批按 lint 口径分类：rc=2 是构建/守卫错误（失败），不归资源不足
+        if classify_exit(rc, batch_kind="lint") == "resource":
             resource_batches.append((GATE_LINT_COMMAND, _remaining_commands()))
         elif rc != 0:
             failures.extend(_parse_test_ids(log))
@@ -145,31 +151,46 @@ def main(argv: list[str] | None = None) -> int:
 
     for command in (c for c in commands if c not in executed):
         if _out_of_budget():
+            # 总预算耗尽只登记一次（pending 清单已含全部未执行批，break 防逐批重复登记）
             resource_batches.append((command, _remaining_commands()))
-            continue
+            break
         try:
             rc, log = _run_batch(command, args.timeout_domain, args.mem_limit_mb)
         except subprocess.TimeoutExpired:
             resource_batches.append((command, _remaining_commands()))
             continue
         executed.append(command)
-        kind = classify_exit(rc)
+        kind = classify_exit(rc, batch_kind="pytest")
         if kind == "resource":
             resource_batches.append((command, _remaining_commands()))
         elif rc != 0:
-            failures.extend(_parse_test_ids(log))
+            ids = _parse_test_ids(log)
+            if ids:
+                failures.extend(ids)
+            else:
+                # 不可解析的失败批也必须留痕，否则失败被静默吞掉、退出码仍为 0
+                failures.append(f"{command}:rc={rc}")
 
     attribution = attribute_failures(failures, baseline)
     attribution["resource_batches"] = [b for b, _ in resource_batches]
     batches = {"resource_pending": [(b, p) for b, p in resource_batches]}
     summary = render_conclusion(plan, attribution, batches)
     print(summary)
+    commit_sha = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        capture_output=True, text=True, cwd=_REPO_ROOT, check=True).stdout.strip()
+    evidence = to_test_evidence(
+        plan, attribution, batches,
+        commit_sha=commit_sha,
+        baseline_confirmed=bool(args.baseline_failures),
+    )
     result = {
         "plan": plan.to_dict(),
         "commands": commands,
         "executed": executed,
         "attribution": attribution,
         "resource_pending": [{"batch": b, "pending": p} for b, p in resource_batches],
+        "test_evidence": evidence,
         "summary": summary,
     }
     if args.json_out:

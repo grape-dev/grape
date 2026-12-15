@@ -19,8 +19,8 @@ VENV ?= .venv
 TEST_PYTHON ?= $(firstword $(wildcard venv/bin/python .venv/bin/python) $(PYTHON))
 # 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
-# PR 增量门禁（Issue #6882）：变更对比基线（PR 场景传 GATE_BASE=origin/<合入分支>）
-GATE_BASE ?= HEAD
+# PR 增量门禁（Issue #6882）：变更对比基线必须显式传 GATE_BASE=origin/<合入分支>
+# （默认 HEAD 会造成空 diff 静默通过——D6② 禁止形态，故不给默认值）
 GATE_ARGS ?=
 
 .PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-incremental
@@ -70,6 +70,10 @@ test-fast: ## Run pytest (fast: skip slow/e2e markers)
 	$(PYTHON) -m pytest tests/ -v -m "not e2e_ui and not atomic"
 
 test-incremental: ## Run PR incremental gate (Issue #6882): guards always run + mapped business domains
+	@if [ -z "$(GATE_BASE)" ] || [ "$(GATE_BASE)" = "HEAD" ]; then \
+		echo "test-incremental: 必须显式传 GATE_BASE=origin/<合入分支>（默认/HEAD 会造成空 diff 静默通过，D6② 禁止）" >&2; \
+		exit 2; \
+	fi
 	$(PYTHON) scripts/pr_incremental_gate.py --base "$(GATE_BASE)" --head HEAD $(GATE_ARGS)
 
 run: ## Start the API server (dev mode)

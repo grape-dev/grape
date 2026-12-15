@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 
 __all__ = [
@@ -18,11 +19,13 @@ __all__ = [
     "UNCOVERED_ANNOTATION",
     "GATE_LINT_COMMAND",
     "GatePlan",
+    "PathMapping",
     "plan_gate",
     "build_gate_commands",
     "classify_exit",
     "attribute_failures",
     "render_conclusion",
+    "to_test_evidence",
 ]
 
 #: 始终必跑守卫集（不受域收敛影响）。旧入口 DOMAINS=arch contracts kernel insight api
@@ -75,6 +78,16 @@ _TESTJS_TRIGGERS = ("tests/js/", "tests/api/js/")
 
 
 @dataclass
+class PathMapping:
+    """单条变更路径的映射结论：业务域 + 未映射/触发标记。"""
+
+    domains: list[str] = field(default_factory=list)
+    uncovered: bool = False
+    test_js: bool = False
+    deploy_preflight: bool = False
+
+
+@dataclass
 class GatePlan:
     """增量门禁执行计划（纯数据，可 JSON 序列化核对）。"""
 
@@ -102,22 +115,25 @@ class GatePlan:
         }
 
 
-def _map_one(path: str) -> tuple[list[str], bool, bool, bool]:
-    """单条变更路径 → (业务域, 是否未映射, 触发 test-js, 触发 deploy-preflight)。"""
+def _map_one(path: str) -> PathMapping:
+    """单条变更路径 → 域映射结论（PathMapping，见字段）。"""
+    if any(path == target or path.startswith(target + "/")
+           for target in ALWAYS_GUARD_PYTEST_TARGETS):
+        return PathMapping([])          # 守卫集自身目录/文件——守卫集已含，不属「未覆盖」
     if path.startswith("deploy/"):
-        return ["tests/deploy"], False, False, True
+        return PathMapping(["tests/deploy"], deploy_preflight=True)
     if path in _TOOLING_PATHS or path.startswith("scripts/"):
-        return [], False, False, False
+        return PathMapping([])
     if path.startswith(_TESTJS_TRIGGERS):
-        return [], False, True, False
+        return PathMapping([], test_js=True)
     if path.startswith("src/api/") and path.endswith(_STATIC_ASSET_SUFFIXES):
-        return ["tests/api"], False, True, False  # 域命中 + 静态资源触发 test-js
+        return PathMapping(["tests/api"], test_js=True)  # 域命中 + 静态资源触发 test-js
     for prefix, domain in _PATH_DOMAIN_RULES:
         if path.startswith(prefix):
-            return [domain], False, False, False
+            return PathMapping([domain])
     if path.startswith("src/domains/contracts/"):
-        return [], False, False, False  # 守卫集已含 tests/contracts
-    return [], True, False, False  # 无映射（docs/、configs/、未知路径）
+        return PathMapping([])          # 守卫集已含 tests/contracts
+    return PathMapping([], uncovered=True)  # 无映射（docs/、configs/、未知路径）
 
 
 _FULL_BUSINESS_DOMAINS = (
@@ -138,15 +154,15 @@ def plan_gate(changed_paths, *, full_business_fallback: bool = False) -> GatePla
     )
     domains: list[str] = []
     for path in changed_paths or []:
-        mapped, uncovered, test_js, deploy_preflight = _map_one(path)
-        if uncovered:
+        mapping = _map_one(path)
+        if mapping.uncovered:
             plan.uncovered_paths.append(path)
             plan.coverage_map[path] = "安全子集（无域映射）"
         else:
-            plan.coverage_map[path] = ",".join(mapped) if mapped else "守卫集（始终必跑）"
-        domains.extend(mapped)
-        plan.run_test_js = plan.run_test_js or test_js
-        plan.run_deploy_preflight = plan.run_deploy_preflight or deploy_preflight
+            plan.coverage_map[path] = ",".join(mapping.domains) if mapping.domains else "守卫集（始终必跑）"
+        domains.extend(mapping.domains)
+        plan.run_test_js = plan.run_test_js or mapping.test_js
+        plan.run_deploy_preflight = plan.run_deploy_preflight or mapping.deploy_preflight
     if plan.uncovered_paths:
         if full_business_fallback:
             domains.extend(_FULL_BUSINESS_DOMAINS)
@@ -166,15 +182,17 @@ def plan_gate(changed_paths, *, full_business_fallback: bool = False) -> GatePla
 def build_gate_commands(plan: GatePlan) -> list[str]:
     """计划 → 有序命令清单（lint 最先；守卫集与业务域分批；test-js / preflight 按需）。
 
-    供 ``--dry-run`` 与评审材料展示「本次执行的约束集/守卫集与覆盖映射」。
+    pytest 一律 ``<当前解释器> -m pytest``（与 Makefile 的 ``$(TEST_PYTHON)`` 同约定，
+    不依赖 PATH 上的裸 pytest）。供 ``--dry-run`` 与评审材料展示。
     """
     commands: list[str] = []
     if plan.run_lint:
         commands.append(GATE_LINT_COMMAND)
+    pytest_cmd = f'"{sys.executable}" -m pytest -q'
     targets = list(plan.guard_pytest_targets)
     targets.extend(d for d in plan.business_domains if d not in plan.guard_pytest_targets)
     for target in targets:
-        commands.append(f"pytest -q {target}")
+        commands.append(f"{pytest_cmd} {target}")
     if plan.run_test_js:
         commands.append("make test-js")
     if plan.run_deploy_preflight:
@@ -182,15 +200,23 @@ def build_gate_commands(plan: GatePlan) -> list[str]:
     return commands
 
 
-def classify_exit(rc: int) -> str:
+#: SIGKILL 面：直接负值（-9）与 shell=True 下 make/pytest 返回的 128+9=137（及 -137）。
+_OOM_SIGKILL_RCS = frozenset({-9, 137, -137})
+
+
+def classify_exit(rc: int, *, batch_kind: str = "pytest") -> str:
     """批退出码 → 结论类型（pass / fail / resource）。
 
-    rc=2 为 pytest 内部/收集错误；-9/-137 是 oom-kill 的典型信号面。其他负值
-    （段错误等崩溃）按失败处理。资源不足独立于测试失败，避免误判 PR 质量。
+    rc=2 语义随批类型不同：pytest 批 rc=2 是内部/收集错误（资源面）；make 批
+    rc=2 是构建/守卫错误（失败）——make 出错退出码恰为 2，归成资源不足会把
+    lint 守卫失败掩盖成退出码 3。被 SIGKILL 杀死（oom-kill）无论正负信号面
+    均属资源不足。
     """
     if rc == 0:
         return "pass"
-    if rc == 2 or rc in (-9, -137):
+    if rc in _OOM_SIGKILL_RCS:
+        return "resource"
+    if batch_kind == "pytest" and rc == 2:
         return "resource"
     return "fail"
 
@@ -236,3 +262,39 @@ def render_conclusion(plan: GatePlan, attribution: dict, batches: dict) -> str:
     if not plan.uncovered_paths:
         lines.append("\n- 未覆盖域：无")
     return "\n".join(lines)
+
+
+def to_test_evidence(plan: GatePlan, attribution: dict, batches: dict, *,
+                     commit_sha: str = "", generated_at: str = "",
+                     baseline_confirmed: bool = False) -> dict:
+    """归因结论 → ``TestEvidenceRecord.to_dict()`` 兼容 dict（plan.md 评审侧衔接）。
+
+    三类归因直接落 categories；execution_log 携带 render_conclusion 全文摘要，
+    供既有 PR 描述 / QA 报告渲染 seam（merge_report_section）直接引用。
+    """
+    new_ids = sorted(attribution.get("new") or [])
+    existing_ids = sorted(attribution.get("baseline_existing") or [])
+    resource = [b for b, _ in (batches.get("resource_pending") or [])]
+    categories = [
+        {"name": "新增失败", "count": len(new_ids),
+         "method_ids": new_ids, "subset_of": "added"},
+        {"name": "基线既有失败", "count": len(existing_ids),
+         "method_ids": existing_ids, "subset_of": "existing"},
+        {"name": "资源不足批次", "count": len(resource),
+         "method_ids": resource, "subset_of": "added"},
+    ]
+    total = len(new_ids) + len(existing_ids)
+    return {
+        "commit_sha": commit_sha,
+        "execution_log": render_conclusion(plan, attribution, batches),
+        "source": "incremental_gate",
+        "generated_at": generated_at,
+        "baseline_status": "confirmed" if baseline_confirmed else "unconfirmed",
+        "total": total,
+        "case_count": total,
+        "existing": len(existing_ids),
+        "added": len(new_ids),
+        "method_count": total,
+        "param_combo_count": sum(1 for t in new_ids + existing_ids if "[" in t),
+        "categories": categories,
+    }
