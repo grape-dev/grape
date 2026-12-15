@@ -2379,9 +2379,9 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
     if username and scope == "repo" and not repo:
         try:
             from src.kernel.repo_key import from_repo_key
-            from src.domains.mgmt.user import db as _user_db
-            # 一次具名查询（本域不拆 JOIN），行存在口径与 get_managed_repos 同判据
-            for _ur in (_user_db.get_user_repos(str(user_id or "")) or []):
+            from src.domains.mgmt.public import get_user_repos as _get_user_repos
+            # 一次具名查询（本域不拆 JOIN），走 mgmt 门面而非直连其内部 db
+            for _ur in (_get_user_repos(str(user_id or "")) or []):
                 user_repos.add(from_repo_key(_ur.get("repo_key") or ""))
         except Exception as _e:
             log.warning(f"query_engines: get_user_repos failed: {_e}")

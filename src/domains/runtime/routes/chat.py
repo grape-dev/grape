@@ -1598,7 +1598,8 @@ def get_chat_config(user: dict = Depends(require_no_session_token), repo: str = 
                 _st = query_engines_status(repo, "user", agent_type="chat", username=_uname,
                                            user_id=(user.get("id") or 0))
             elif _scope == "repo":
-                _st = query_engines_status(repo, "repo", agent_type="chat", username=_uname)
+                _st = query_engines_status(repo, "repo", agent_type="chat", username=_uname,
+                                           user_id=(user.get("id") or 0))
             else:
                 _st = query_engines_status(repo, _scope, agent_type="chat")
             if _st.get("degraded"):

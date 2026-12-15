@@ -164,12 +164,11 @@ def _repo_credential_health(repo_key: str, bot_token_status: "str | None" = None
 def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
     """Issue #5237 授权边界：绑定仓库必须都在调用方可见仓库集合内。
 
-    可见集合与「用户能否打开该仓库」同口径：user_repos 有行即可（get_managed_repos
-    的 LEFT JOIN 只要求行存在，is_join 与否不影响侧边栏可见性）。此前复用
-    user_repo_keys_by_username（is_join=1）会拒绝「列表可见、能打开、但未 join」的
-    仓库——可见性口径分裂，绑定门禁比打开仓库更严，没有对应的安全收益：
-    派发侧候选查询按 credential 绑定集合命中，不依赖 is_join。
-    任一目标仓不在集合内即 403。跨项目/跨组织共享为 Issue 范围外。
+    可见集合取 get_user_repos：user_repos 行存在即可，不看 is_join，据此放行「列表
+    可见、能打开、但未 join」的仓库。get_managed_repos 另要求 JOIN managed_repos
+    命中，是这里的子集，不能作为绑定门禁的判据。派发侧候选查询按 credential 绑定
+    集合命中，不依赖 is_join。任一目标仓不在集合内即 403。跨项目/跨组织共享为
+    Issue 范围外。
     """
     from src.kernel.repo_key import bare_matches
 
