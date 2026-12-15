@@ -393,6 +393,16 @@ def is_org_personal(org_id: str) -> bool:
         return bool(row and row[0])
 
 
+def org_exists(org_id: str) -> bool:
+    """判断组织是否仍存在；用于识别指向已删除组织的孤儿 org_id。"""
+    if not org_id:
+        return False
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT 1 FROM organization WHERE id=?", (org_id,))
+        return c.fetchone() is not None
+
+
 def get_org_id_by_repo_key(repo_key: str) -> str:
     """通过 repo_key 查 managed_repos.org_id（未归属返回 ''）。"""
     with db_lock:
@@ -574,11 +584,30 @@ def bind_repo_as_org_repo(repo_key: str, org_id: str, user_id: str) -> bool:
             "UPDATE managed_repos "
             "SET org_id=?, is_org_repo=1, linked_by=?, "
             "linked_at=COALESCE(NULLIF(linked_at, ''), datetime('now')) "
-            "WHERE repo_key=? AND COALESCE(org_id, '') IN ('', ?)",
+            "WHERE repo_key=? AND (COALESCE(org_id, '') IN ('', ?) "
+            "                      OR COALESCE(org_id, '') NOT IN "
+            "                         (SELECT id FROM organization))",
             (org_id, user_id, repo_key, org_id),
         )
         db.commit()
         return c.rowcount > 0
+
+
+def clear_managed_repo_org_binding(repo_key: str, org_id: str) -> int:
+    """把托管行的归属退回未归属（只改归属字段，不删行、不删凭据与历史数据）。
+
+    webhook_id 一并清零：归属残留往往伴随远端仓库已删除重建，旧 hook 记录
+    已失效，清零让托管重新登记，避免沿用失效 hook 把升级判成已就绪。
+    """
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE managed_repos SET org_id='', is_org_repo=0, linked_by='', "
+            "linked_at='', webhook_id=0 WHERE repo_key=? AND org_id=?",
+            (repo_key, org_id),
+        )
+        db.commit()
+        return int(c.rowcount or 0)
 
 
 def clear_org_repo_flag(repo_key: str, org_id: str) -> int:
@@ -728,6 +757,10 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
         return "not_hosted"
     current_org = str(row[0] or "")
     current_is_org_repo = int(row[1] or 0)
+    if current_org and not org_exists(current_org):
+        # 孤儿归属（组织已删除）：视为未归属，允许当前组织重绑。
+        current_org = ""
+        current_is_org_repo = 0
     target_org_id = str(org_id)
     force_org_repo = bool(is_org_repo) and not current_is_org_repo
     if current_org == target_org_id and not force_org_repo:
@@ -757,8 +790,13 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
             ).fetchone()
             if not row:
                 return "not_hosted"
-            latest_org = str(row[0] or "")
+            latest_org_raw = str(row[0] or "")
+            latest_org = latest_org_raw
             latest_is_org_repo = int(row[1] or 0)
+            if latest_org and not org_exists(latest_org):
+                # 孤儿归属（组织已删除）：视为未归属，允许重绑。
+                latest_org = ""
+                latest_is_org_repo = 0
             force_org_repo = bool(is_org_repo) and not latest_is_org_repo
             if latest_org == target_org_id and not force_org_repo:
                 return "already_bound"
@@ -781,7 +819,7 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
                 "analysis_branch=COALESCE(NULLIF(?, ''), analysis_branch) "
                 "WHERE repo_key=? AND COALESCE(org_id, 0)=?",
                 (target_org_id, int(bool(is_org_repo)), user_id,
-                 str(analysis_branch or ""), repo_key, latest_org),
+                 str(analysis_branch or ""), repo_key, latest_org_raw),
             )
             if c.rowcount <= 0:
                 db.rollback()

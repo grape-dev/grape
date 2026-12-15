@@ -37,6 +37,7 @@ client = TestClient(app)
 
 # 预期进契约的对外端点（M1.4/M3 显式 operation_id）
 EXPECTED_PUBLIC = {
+    "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     "scenes_custom_env_detect": ("post", "/api/scenes/{scene_id}/custom-env/detect"),
     "scenes_custom_env_detect_job": ("get", "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}"),
     # r4 契约登记完整化：入列白名单依赖链（get_current_user_or_api_key 系）的新端点。
@@ -554,6 +555,7 @@ EXPECTED_PUBLIC = {
     "org_context_update": ("put", "/api/orgs/{org_id}/context/{ctx_id}"),
     "org_dispatches_cancel": ("post", "/api/orgs/{org_id}/dispatches/{dispatch_id}/cancel"),
     "org_dispatches_context": ("get", "/api/orgs/{org_id}/dispatches/{dispatch_id}/context"),
+    "org_dispatches_context_file": ("get", "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files"),
     "org_dispatches_create": ("post", "/api/orgs/{org_id}/dispatches"),
     "org_dispatches_detail": ("get", "/api/orgs/{org_id}/dispatches/{dispatch_id}"),
     "org_dispatches_list": ("get", "/api/orgs/{org_id}/dispatches"),

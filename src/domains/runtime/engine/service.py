@@ -3015,8 +3015,16 @@ def collect_knowledge_files(repo_key: str, agent_type: str = "", issue_id: str =
             if _snap_id and _snap_id != "0":
                 from src.domains.mgmt import public as _mgmt_snap
 
-                for rel, content in (_mgmt_snap.load_org_snapshot_files(_snap_id) or {}).items():
+                _snap_files, _snap_missing = _mgmt_snap.load_org_snapshot_files(_snap_id)
+                for rel, content in (_snap_files or {}).items():
                     _know[rel] = {"content": content, "obs_key": ""}
+                # 已声明但读不到正文的条目必须可见：否则 .org-context/ 静默缺文件。
+                if _snap_missing and isinstance(_pim, dict):
+                    _pim["context_missing"] = sorted(_snap_missing)
+                    log.warning(
+                        f"org-context snapshot partial: {len(_snap_missing)} manifest "
+                        f"file(s) unreadable snapshot={_snap_id} repo={repo_key} "
+                        f"issue={issue_id} missing={sorted(_snap_missing)}")
         except Exception as _e:
             if isinstance(_pim, dict):
                 _pim["context_degraded"] = "org_snapshot"

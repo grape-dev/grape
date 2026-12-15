@@ -8323,8 +8323,12 @@ def org_member(*args, **kwargs):
 
 
 # ── 组织下派快照读取口（A10 整改：runtime 引擎不得直连 mgmt 内部模块）──────
-def load_org_snapshot_files(snapshot_id: str) -> dict[str, str]:
-    """读取组织下派上下文快照正文（manifest 中的文件内容）。"""
+def load_org_snapshot_files(snapshot_id: str) -> tuple[dict[str, str], dict[str, dict]]:
+    """读取组织下派上下文快照正文，返回 ``(files, missing)``。
+
+    ``missing`` 覆盖 manifest 中已声明但正文不可读的条目（含原因），
+    调用方须让其对上层可见，不得只取 ``files`` 静默丢弃。
+    """
     from src.domains.mgmt.org_context_snapshot import load_snapshot_files as _impl
 
     return _impl(snapshot_id)

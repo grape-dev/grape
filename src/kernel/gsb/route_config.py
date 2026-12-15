@@ -306,6 +306,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "aggregate_counts", "list_repo_credentials", "has_engine_capability",
         "list_engine_capabilities", "list_engine_tags", "query_events",
         "group_events", "count_events", "get_autopilot_execution",
+        "autopilot_execution_activity",
         "upsert_engine_capability", "update_engine_capability",
         "delete_engine_capability", "acquire_channel_lease", "release_channel_lease",
         "heartbeat_instance", "list_active_instances", "release_all_leases",

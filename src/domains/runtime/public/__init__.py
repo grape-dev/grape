@@ -3397,6 +3397,39 @@ def list_autopilot_executions(task_id: int | None = None, status: str = "",
             "limit": lim, "offset": off}
 
 
+def autopilot_execution_activity(task_ids) -> dict[int, list[dict]]:
+    """autopilot task_id → 未收尾的执行事实（agent_task_id + 最近消息时间）。
+
+    一次批量取回执行事实，避免逐仓、逐执行各打一次库。
+    """
+    ids = sorted({int(x) for x in (task_ids or []) if str(x).strip().isdigit()})
+    if not ids:
+        return {}
+    ph = ",".join(["?"] * len(ids))
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT task_id, agent_task_id, created_at FROM autopilot_executions "
+            f"WHERE task_id IN ({ph}) AND status IN ('running', 'dispatched')",
+            tuple(ids))
+        rows = c.fetchall() or []
+        agent_ids = [str(r[1]) for r in rows if r[1]]
+        latest: dict[str, str] = {}
+        if agent_ids:
+            ph2 = ",".join(["?"] * len(agent_ids))
+            c.execute(
+                f"SELECT task_id, MAX(created_at) FROM task_messages "
+                f"WHERE task_id IN ({ph2}) GROUP BY task_id",
+                tuple(agent_ids))
+            latest = {str(tid): str(stamp or "") for tid, stamp in (c.fetchall() or [])}
+    out: dict[int, list[dict]] = {}
+    for task_id, agent_task_id, created_at in rows:
+        out.setdefault(int(task_id), []).append({
+            "agent_task_id": str(agent_task_id or ""),
+            "created_at": str(created_at or ""),
+            "latest_message_at": latest.get(str(agent_task_id or ""), ""),
+        })
+    return out
+
 
 def get_meta(key: str) -> str:
     """读 meta 配置值（不存在返回空串）。"""

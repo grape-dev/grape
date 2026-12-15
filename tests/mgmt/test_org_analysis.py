@@ -201,11 +201,27 @@ def test_request_single_triggers_with_params(monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr(org_analysis, "_trigger_task", _fake_trigger)
+    monkeypatch.setattr(org_analysis, "analysis_engine_ready", lambda: True)
     out = org_analysis.request_repo_analysis(org["id"], REPO_KEY, trigger="link", actor_id=UID)
     assert out["ok"] is True
     assert captured["params"]["mode"] == "single"
     assert captured["params"]["repo_key"] == REPO_KEY
     assert captured["params"]["org_id"] == org["id"]
+
+
+def test_request_single_fails_fast_without_engine(monkeypatch):
+    """没有能认领分析的在线引擎时，状态必须落 failed + 原因，不能一直排队。"""
+    from src.domains.mgmt import org_analysis, org_repo_map
+
+    org = _seed_org()
+    monkeypatch.setattr(org_analysis, "analysis_engine_ready", lambda: False)
+    monkeypatch.setattr(org_repo_map, "analysis_engine_ready", lambda: False)
+    out = org_analysis.request_repo_analysis(org["id"], REPO_KEY, trigger="link", actor_id=UID)
+    assert out["ok"] is False
+    assert out["reason"] == org_analysis.NO_ENGINE_ANALYSIS_ERROR
+    status = org_repo_map.get_ai_status(org["id"], REPO_KEY)
+    assert status["status"] == "failed"
+    assert status["error"] == org_analysis.NO_ENGINE_ANALYSIS_ERROR
 
 
 def test_managed_task_name_is_user_readable():
@@ -417,6 +433,7 @@ def test_link_schedule_marks_ai_queued_immediately(monkeypatch):
     monkeypatch.setattr(org_repo_map, "mark_ai_status",
                         lambda org_id, repo_key, status, **kw: marks.append(
                             (str(org_id), str(repo_key), str(status), kw)))
+    monkeypatch.setattr(org_repo_map, "analysis_engine_ready", lambda: True)
     monkeypatch.setattr(org_analysis, "ensure_analysis_automation",
                         lambda *a, **kw: 0)
     monkeypatch.setattr(org_analysis, "schedule_all_analysis",
@@ -434,3 +451,132 @@ def test_link_schedule_marks_ai_queued_immediately(monkeypatch):
 
     assert marks[0][0:3] == ("org-123", REPO_KEY, "queued")
     assert marks[0][3].get("triggered_by") == "link"
+
+
+def test_link_marks_failed_when_no_engine(monkeypatch):
+    """关联仓库时如果没有可执行的引擎，直接落 failed + 原因，不留排队假象。"""
+    from src.domains.mgmt import org_analysis, org_repo_map
+    from src.domains.mgmt.routes import org_repos
+
+    marks = []
+    monkeypatch.setattr(org_repo_map, "mark_ai_status",
+                        lambda org_id, repo_key, status, **kw: marks.append(
+                            (str(org_id), str(repo_key), str(status), kw)))
+    monkeypatch.setattr(org_repo_map, "analysis_engine_ready", lambda: False)
+    monkeypatch.setattr(org_analysis, "ensure_analysis_automation",
+                        lambda *a, **kw: 0)
+    monkeypatch.setattr(org_analysis, "schedule_all_analysis",
+                        lambda *a, **kw: None)
+    from src.domains.mgmt import org_provision as org_provision_mod
+    from src.domains.mgmt.user import org_db as org_db_mod
+
+    monkeypatch.setattr(org_db_mod, "get_org", lambda _id: {"id": "org-123"})
+    monkeypatch.setattr(org_provision_mod, "org_hub_capabilities",
+                        lambda *a, **kw: {"upgrade_required": False})
+
+    org_repos._schedule_repo_map_analysis("org-123", REPO_KEY, UID)
+
+    assert marks[0][0:3] == ("org-123", REPO_KEY, "failed")
+    assert marks[0][3].get("error") == org_repo_map.NO_ENGINE_ANALYSIS_ERROR
+
+
+def test_request_single_marks_running_after_trigger(monkeypatch):
+    """触发成功即落 running，页面才能从「排队中」切到「分析中」。"""
+    from src.domains.mgmt import org_analysis
+
+    marks = []
+    monkeypatch.setattr(org_analysis, "mark_ai_status",
+                        lambda org_id, repo_key, status, **kw: marks.append(
+                            (str(org_id), str(repo_key), str(status), kw)))
+    monkeypatch.setattr(org_analysis, "analysis_engine_ready", lambda: True)
+    monkeypatch.setattr(org_analysis, "get_org",
+                        lambda _id: {"id": "org-1", "org_repo_key": "owner/org-repo"})
+    monkeypatch.setattr(org_analysis, "list_org_repos",
+                        lambda _id: [{"repo_key": "owner/repo", "is_org_repo": False}])
+    monkeypatch.setattr(org_analysis, "ensure_analysis_task", lambda *a, **kw: 7)
+    monkeypatch.setattr(org_analysis, "_trigger_task", lambda *a, **kw: {"ok": True})
+
+    result = org_analysis.request_repo_analysis("org-1", "owner/repo", trigger="manual")
+
+    assert result["ok"] is True
+    assert marks[-1][0:3] == ("org-1", "owner/repo", "running")
+
+
+def test_stalled_running_shows_failed(monkeypatch):
+    """running 超过宽限期且已无执行中的任务 → 判为未回写并显示 failed。"""
+    from src.domains.mgmt import org_repo_map
+
+    written = []
+    monkeypatch.setattr(org_repo_map, "mark_ai_status",
+                        lambda *a, **kw: written.append((a, kw)))
+
+    meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_live=False,
+                                  has_result=False)
+
+    assert meta["status"] == "failed"
+    assert meta["error"] == org_repo_map.ANALYSIS_STALLED_ERROR
+    assert not written
+
+
+def test_running_with_stored_result_shows_succeeded(monkeypatch):
+    """执行已结束但台账停在 running、且已有结果 → 展示 succeeded，不显示分析中。"""
+    from src.domains.mgmt import org_repo_map
+
+    meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_live=False,
+                                  has_result=True)
+
+    assert meta["status"] == "succeeded"
+
+
+def test_fresh_queued_shows_running_not_queued(monkeypatch):
+    """刚触发、执行记录尚未落库时按「分析中」展示，永不对外暴露 queued。"""
+    from src.domains.mgmt import org_repo_map
+
+    now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+    meta = {"status": "queued", "updated_at": now}
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_live=False,
+                                  has_result=False)
+
+    assert meta["status"] == "running"
+
+
+def test_engine_probe_failure_is_unknown_not_available():
+    """探测故障不等于「有引擎」：保持分析中并把降级事实带给上层。"""
+    from src.domains.mgmt import org_repo_map
+
+    meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
+    org_repo_map._display_ai_meta(meta, engine_ready=None, execution_live=False,
+                                  has_result=False)
+
+    assert meta["status"] == "running"
+    assert meta["engine_probe_degraded"] is True
+
+
+def test_execution_probe_failure_is_unknown_not_stalled():
+    """执行台账探测失败不等于「没在跑」：保持分析中，不判未回写。"""
+    from src.domains.mgmt import org_repo_map
+
+    meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_live=None,
+                                  has_result=False)
+
+    assert meta["status"] == "running"
+    assert meta["execution_probe_degraded"] is True
+
+
+def test_analysis_windows_defaults_and_override(monkeypatch):
+    """窗口默认值固定在文档口径；env 覆盖生效，非法值回落默认。"""
+    from src.domains.mgmt import org_repo_map
+
+    assert org_repo_map.ANALYSIS_DISPATCH_GRACE_SECONDS == 60
+    assert org_repo_map.ANALYSIS_HEARTBEAT_STALE_SECONDS == 480
+
+    monkeypatch.setenv("GRAPE_ANALYSIS_DISPATCH_GRACE_SECONDS", "90")
+    assert org_repo_map._window_seconds(
+        "GRAPE_ANALYSIS_DISPATCH_GRACE_SECONDS", 60) == 90
+
+    monkeypatch.setenv("GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS", "abc")
+    assert org_repo_map._window_seconds(
+        "GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS", 480) == 480

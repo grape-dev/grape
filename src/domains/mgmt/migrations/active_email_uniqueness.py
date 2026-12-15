@@ -28,11 +28,21 @@ log = logging.getLogger(__name__)
 PLACEHOLDER_EMAIL_STATUSES: tuple[int, ...] = (0, 1, 3)
 ACTIVE_EMAIL_STATUSES: tuple[int, ...] = PLACEHOLDER_EMAIL_STATUSES
 
-_SQLITE_CREATE = (
-    "CREATE UNIQUE INDEX uq_active_email ON grape_accounts(email) "
-    f"WHERE status IN ({', '.join(str(s) for s in ACTIVE_EMAIL_STATUSES)}) "
-    "AND email IS NOT NULL"
-)
+def _accounts_on_table() -> str:
+    """CREATE INDEX 的 ON 子句不在运行时 SQL 改写范围，schema 模式需显式取物理表名。"""
+    from src.kernel.db import SCHEMA_MGMT, _qualified_table, schema_mode_enabled
+
+    return (_qualified_table(SCHEMA_MGMT, "grape_accounts")
+            if schema_mode_enabled() else "grape_accounts")
+
+
+def _sqlite_create() -> str:
+    return (
+        f"CREATE UNIQUE INDEX uq_active_email ON {_accounts_on_table()}(email) "
+        f"WHERE status IN ({', '.join(str(s) for s in ACTIVE_EMAIL_STATUSES)}) "
+        "AND email IS NOT NULL"
+    )
+
 _MYSQL_ADD_COLUMN = (
     "ALTER TABLE grape_accounts ADD COLUMN active_email VARCHAR(255) "
     f"AS (CASE WHEN status IN ({', '.join(str(s) for s in ACTIVE_EMAIL_STATUSES)}) "
@@ -201,7 +211,7 @@ class ActiveEmailUniquenessIndex:
 
         if not old_sql:
             try:
-                self._c.execute(_SQLITE_CREATE)
+                self._c.execute(_sqlite_create())
             except Exception as e:  # noqa: BLE001
                 raise RuntimeError(
                     "[Issue #3469] 创建部分唯一索引 uq_active_email 失败："

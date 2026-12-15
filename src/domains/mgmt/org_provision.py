@@ -25,6 +25,7 @@ from src.domains.mgmt.routes.repos import (
 from src.domains.mgmt.user.org_db import (
     bind_managed_repo_to_org,
     bind_repo_as_org_repo,
+    clear_managed_repo_org_binding,
     clear_org_repo_flag,
     db as org_db,
     db_lock as org_db_lock,
@@ -33,6 +34,7 @@ from src.domains.mgmt.user.org_db import (
     get_org,
     has_running_org_dispatch,
     is_org_personal,
+    org_exists,
     update_org_provision_fields,
 )
 from src.kernel.config import log
@@ -465,6 +467,52 @@ def _bind_org_repo(org: dict, repo_key: str) -> None:
     raise RuntimeError(code)
 
 
+def _org_repo_binding(org: dict, repo_key: str) -> dict | None:
+    """读取组织仓库的托管行，并把归属残留与真实占用分开处理。
+
+    存量组织升级时，托管行的归属可能是历史残留（原组织已删除、或只是个人
+    空间归属），此时复用该行继续托管；只有归属仍是另一个活跃团队组织才按
+    真实占用拒绝，并在原因里点名占用方，而不是只回一个 REPO_ALREADY_BOUND。
+
+    返回的托管行已反映清理结果（残留的归属与失效 hook 已退回未归属），调用方
+    据此决定是否需要重新托管。
+    """
+    binding = get_managed_repo_binding(repo_key)
+    if not binding:
+        return None
+    org_id = str(org.get("id") or "")
+    bound_org_id = str(binding.get("org_id") or "")
+    if bound_org_id in ("", org_id):
+        return binding
+    owner = get_org(bound_org_id)
+    if owner and not owner.get("is_personal"):
+        owner_label = str(owner.get("name") or bound_org_id)
+        raise RuntimeError(
+            f"REPO_ALREADY_BOUND: 仓库 {repo_key} 已归属组织「{owner_label}」，"
+            f"需先解除该组织的绑定后再升级"
+        )
+    clear_managed_repo_org_binding(repo_key, bound_org_id)
+    log_audit(
+        "org_repo_bind_reclaim",
+        user_id=str(org.get("owner_id") or ""),
+        operator_id=str(org.get("owner_id") or ""),
+        detail={
+            "org_id": org_id,
+            "repo_key": repo_key,
+            "previous_org": bound_org_id,
+            "previous_org_exists": bool(owner),
+        },
+    )
+    log.info(
+        f"org_provision reclaimed org repo residue org={org_id} repo={repo_key} "
+        f"previous_org={bound_org_id} previous_org_exists={bool(owner)}"
+    )
+    binding = get_managed_repo_binding(repo_key)
+    if binding and str(binding.get("org_id") or "") in ("", org_id):
+        return binding
+    return None
+
+
 def _org_host_fast_context(org: dict, repo_key: str, bound_org_id: str) -> dict | None:
     """快路径前置：provider/token/bot/方言/URL；不满足返回 None（回退原实现）。"""
     from src.domains.mgmt.user.db import (
@@ -628,12 +676,10 @@ def _host_org_repo_parallel(org: dict, repo_key: str) -> None:
     bot 判定/写入」四段，主函数只编排流程（QA CS1-01）。
     """
     _renew_org_lease(org["id"])
-    binding = get_managed_repo_binding(repo_key)
+    binding = _org_repo_binding(org, repo_key)
     bound_org_id = str((binding or {}).get("org_id") or "")
     if binding:
-        if bound_org_id not in ("", str(org["id"] or "")):
-            raise RuntimeError("REPO_ALREADY_BOUND")
-        if int(binding.get("webhook_id") or 0) > 0:
+        if _safe_int(binding.get("webhook_id")) > 0:
             _bind_org_repo(org, repo_key)
             _renew_org_lease(org["id"])
             return
@@ -664,12 +710,10 @@ def _host_org_repo_parallel(org: dict, repo_key: str) -> None:
 
 def _host_org_repo(org: dict, repo_key: str) -> None:
     _renew_org_lease(org["id"])
-    binding = get_managed_repo_binding(repo_key)
+    binding = _org_repo_binding(org, repo_key)
     bound_org_id = str((binding or {}).get("org_id") or "")
     if binding:
-        if bound_org_id not in ("", str(org["id"] or "")):
-            raise RuntimeError("REPO_ALREADY_BOUND")
-        if int(binding.get("webhook_id") or 0) > 0:
+        if _safe_int(binding.get("webhook_id")) > 0:
             _bind_org_repo(org, repo_key)
             _renew_org_lease(org["id"])
             return
@@ -914,28 +958,21 @@ def delete_org_with_cleanup(org_id: str, *, delete_remote_repo: bool = True) -> 
 
     for row in repos:
         repo_key = (row or {}).get("repo_key") or ""
-        if not repo_key:
+        if not repo_key or not row.get("is_org_repo") or not delete_remote_repo:
             continue
-        if row.get("is_org_repo"):
-            if delete_remote_repo:
-                from src.kernel.repo_key import parse_repo_key
+        from src.kernel.repo_key import parse_repo_key
 
-                provider = parse_repo_key(repo_key)[0]
-                token = _token_for_repo(repo_key, provider)
-                if token:
-                    try:
-                        _delete_vcs_repo(repo_key, token)
-                        result["deleted_remote"].append(repo_key)
-                    except Exception as exc:
-                        log.warning(f"org delete: remote repo delete failed repo={repo_key}: {exc}")
-                        result["errors"].append(f"{repo_key}: {str(exc)[:160]}")
-                else:
-                    result["errors"].append(f"{repo_key}: 无可用 token，未删除远端仓库")
-            delete_org_repo_records(repo_key)
-            result["removed_local"].append(repo_key)
+        provider = parse_repo_key(repo_key)[0]
+        token = _token_for_repo(repo_key, provider)
+        if token:
+            try:
+                _delete_vcs_repo(repo_key, token)
+                result["deleted_remote"].append(repo_key)
+            except Exception as exc:
+                log.warning(f"org delete: remote repo delete failed repo={repo_key}: {exc}")
+                result["errors"].append(f"{repo_key}: {str(exc)[:160]}")
         else:
-            if unbind_org_repo_local(repo_key, org_id):
-                result["unbound"].append(repo_key)
+            result["errors"].append(f"{repo_key}: 无可用 token，未删除远端仓库")
 
     try:
         from src.domains.mgmt import org_analysis
@@ -944,12 +981,39 @@ def delete_org_with_cleanup(org_id: str, *, delete_remote_repo: bool = True) -> 
     except Exception as exc:
         log.warning(f"org delete: analysis automation cleanup failed org={org_id}: {exc}")
 
-    try:
-        delete_org_scenes(org_id)
-    except Exception as exc:
-        log.warning(f"org delete: scene cleanup failed org={org_id}: {exc}")
+    # 归属释放与组织删除同临界区：并发 provisioning 的绑定写入要么在此之前
+    # 可见并被回收，要么在锁释放后落成孤儿，由绑定路径读时自愈兜底。
+    with org_db_lock:
+        for row in repos:
+            repo_key = (row or {}).get("repo_key") or ""
+            if not repo_key:
+                continue
+            if row.get("is_org_repo"):
+                delete_org_repo_records(repo_key)
+                result["removed_local"].append(repo_key)
+            elif unbind_org_repo_local(repo_key, org_id):
+                result["unbound"].append(repo_key)
 
-    delete_org(org_id)
+        try:
+            delete_org_scenes(org_id)
+        except Exception as exc:
+            log.warning(f"org delete: scene cleanup failed org={org_id}: {exc}")
+
+        delete_org(org_id)
+
+        # 删除后残留校验：清理同临界区内新写入的归属行。
+        for row in list_org_repos(org_id):
+            repo_key = (row or {}).get("repo_key") or ""
+            if not repo_key:
+                continue
+            if row.get("is_org_repo"):
+                delete_org_repo_records(repo_key)
+                if repo_key not in result["removed_local"]:
+                    result["removed_local"].append(repo_key)
+            elif unbind_org_repo_local(repo_key, org_id):
+                if repo_key not in result["unbound"]:
+                    result["unbound"].append(repo_key)
+
     log.info(
         f"org delete: org={org_id} remote={len(result['deleted_remote'])} "
         f"local={len(result['removed_local'])} unbound={len(result['unbound'])} "
@@ -977,7 +1041,7 @@ def manual_bind_org_repo(org_id: str, repo_key: str, *, actor_id: str = "",
         if not binding:
             raise _error(404, "REPO_NOT_HOSTED", "仓库尚未托管")
         bound_org_id = str(binding.get("org_id") or "")
-        if bound_org_id not in ("", str(org_id)):
+        if bound_org_id not in ("", str(org_id)) and org_exists(bound_org_id):
             raise _error(409, "REPO_ALREADY_BOUND", "仓库已归属其它组织")
 
         previous_key = org.get("org_repo_key") or ""

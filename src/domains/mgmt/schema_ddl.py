@@ -1001,6 +1001,23 @@ CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot (
 """
 
 
+# ===== 组织上下文快照正文（Issue #6570：脱离单实例磁盘，读侧 DB 优先）=====
+# 每条 manifest 条目一行正文；hash 用于读取时校验 DB/本地一致性。
+# content 用 MEDIUMTEXT：单文件预算 64KB + 截断标注会超过 TEXT 的 65,535 字节上限。
+_ORG_CONTEXT_SNAPSHOT_FILE_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot_file (
+    snapshot_id  TEXT NOT NULL DEFAULT '',        -- 关联 grape_t_org_context_snapshot.id
+    rel          TEXT NOT NULL DEFAULT '',        -- manifest 相对路径（org-context/...）
+    section      TEXT NOT NULL DEFAULT '',        -- l0/l1/l2/l3/knowledge
+    size         INTEGER NOT NULL DEFAULT 0,
+    hash         TEXT NOT NULL DEFAULT '',        -- sha256(正文)
+    content      MEDIUMTEXT NOT NULL DEFAULT '',
+    created_at   TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (snapshot_id, rel)
+)
+"""
+
+
 # ===== Issue #2150：组织上下文（brief/policy/decision）存储 =====
 # 每 org 每 kind 仅 1 条 active：由发布事务内行锁降级旧 active 实现（MySQL 无部分唯一索引）。
 # 正文直接落 content 列（上下文片段，非知识库正文，后者走 file_path/obs_key 索引）。
