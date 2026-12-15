@@ -161,10 +161,10 @@ PHASE_DONE = "done"
 
 PHASE_ORDER = (PHASE_QUEUED, PHASE_PICKED, PHASE_WORKSPACE, PHASE_CLI, PHASE_MODEL, PHASE_TOOL)
 
-#: 视为「有效进展」的消息类型（模型输出 / 思考 / 工具调用与结果 / 步骤完成 / 终态）。
-#: 心跳与日志连接不在此集合——它们是连接信号，不能证明任务真的在推进。
-EFFECTIVE_PROGRESS_TYPES = frozenset(
-    {"text", "reasoning", "tool_use", "tool_result", "step_finish", "done", "error"})
+#: 视为「有效进展」的消息类型：**单源**，直接取 `liveness.EFFECTIVE_PROGRESS_EVENT_TYPES`
+#: （工具调用 + 消息产出；不含 reasoning / step_* / heartbeat）。读侧自建第二份已被
+#: 架构守护 3.0（A8）判两次「两处定义会分叉」，此处不再另写。
+EFFECTIVE_PROGRESS_TYPES = _liveness_module.EFFECTIVE_PROGRESS_EVENT_TYPES
 
 #: 长耗时工具特征：命中时用放大阈值，避免静默长计算被误判 stalled。
 _LONG_RUNNING_TOOL_TOKENS = (
@@ -303,7 +303,7 @@ def compute_progress_snapshot(task: Dict[str, Any],
         if mtype in ("reasoning",) and ts is not None:
             if last_reasoning is None or ts >= last_reasoning:
                 last_reasoning = ts
-        if mtype in EFFECTIVE_PROGRESS_TYPES and mtype not in ("reasoning",):
+        if mtype in EFFECTIVE_PROGRESS_TYPES:
             if ts is not None and (last_effective_judge is None or ts >= last_effective_judge):
                 last_effective_judge = ts
         if mtype in EFFECTIVE_PROGRESS_TYPES:

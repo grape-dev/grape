@@ -717,6 +717,11 @@ jobs:
         # wrapper 把 prompt 拼进命令行会被 shell 引号吞掉/截断；本套件钉住 stdin 通道。
         run: |
           python -m pytest -q tests/runtime/test_issue_6738_opencode_wrapper_stdin.py
+      - name: "Autopilot skill candidates SQL assembly (issue #6274)"
+        # public 侧 SQL 拼装被改坏时会抛 unknown column；本套件是唯一命中面，
+        # 未登记则 CI 零复算（架构守护 3.0 曾靠它抓到 조건 列表误插的 B1）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6274_autopilot_skill_candidates.py
       - name: "Runtime online convergence column order (issue #4228)"
         # #6758 改了 dashboard_runtime_rows 的列序，唯一钉住该列序的就是本套件；
         # 未登记则列序漂移在 CI 不红（存量缺口，本批改动正落在其中）。

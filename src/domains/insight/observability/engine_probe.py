@@ -59,8 +59,8 @@ def _probe_loop():
         if _probing:
             time.sleep(_PROBE_INTERVAL)
             continue
-        from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
-        if disable_recognize_local_engine():
+        from src.domains.runtime.public import local_engine_recognition_disabled
+        if local_engine_recognition_disabled():
             # Issue #6736：本机引擎识别关闭时整轮跳过，发现与逐引擎探测都不发生。
             _last_probe_time = time.time()
             time.sleep(_PROBE_INTERVAL)
@@ -113,8 +113,8 @@ def get_probe_results() -> dict:
 
 def probe_now(engine_name: str = "") -> dict:
     """手动触发一次探测（可选：只探测指定引擎）。"""
-    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
-    if disable_recognize_local_engine():
+    from src.domains.runtime.public import local_engine_recognition_disabled
+    if local_engine_recognition_disabled():
         return {"status": "skip", "latency": 0,
                 "error": "local engine recognition disabled"}
     from src.domains.runtime.public import discover_backends
@@ -135,8 +135,8 @@ def probe_now(engine_name: str = "") -> dict:
 def probe_all_now():
     """手动触发所有引擎探测（同步阻塞，各引擎串行探测）。"""
     global _last_probe_time, _probing
-    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
-    if disable_recognize_local_engine():
+    from src.domains.runtime.public import local_engine_recognition_disabled
+    if local_engine_recognition_disabled():
         return  # 本机引擎识别关闭：不发现、不探测（Issue #6736）
     if _probing:
         return  # 已有探测在进行，直接返回
