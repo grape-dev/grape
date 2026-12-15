@@ -500,7 +500,7 @@
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
-import { BROKEN_PUSH_HEALTH, PUSH_HEALTH } from '../lib/credential-health.js'
+import { BROKEN_PUSH_HEALTH, CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { consumeReposBind } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
 
@@ -1119,22 +1119,27 @@ function repoStatusText(r) {
   if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')
   return t('repos.card.status_hosted')
 }
-// 徽标已直说凭据结论；title 只补「为什么/怎么修」，词条复用补绑弹窗那批（不新增状态词条）。
-function repoStatusTitle(r) {
-  if (!r || !r.is_hosted) return ''
-  const h = r.push_credential_health || ''
+// 凭据健康 → 说明文案（单一实现）：徽标 title 与补绑弹窗共用，避免同一结论两种说法。
+// 词条复用补绑弹窗那批（repos.bind.desc_*），不新增状态词条。
+function credentialDesc(health, expiresAt, fallback) {
+  const h = health || ''
   if (h === PUSH_HEALTH.EXPIRED) return t('repos.bind.desc_expired')
   if (h === PUSH_HEALTH.DENIED) return t('repos.bind.desc_denied')
-  if (h === PUSH_HEALTH.EXPIRING_SOON) return t('repos.bind.desc_expiring', { date: r.expires_at || '' })
-  return ''
+  if (h === PUSH_HEALTH.EXPIRING_SOON) return t('repos.bind.desc_expiring', { date: expiresAt || '' })
+  return fallback || ''
+}
+// 徽标已直说凭据结论；title 只补「为什么/怎么修」，无额外说明时留空。
+function repoStatusTitle(r) {
+  if (!r || !r.is_hosted) return ''
+  return credentialDesc(r.push_credential_health, r.expires_at, '')
 }
 // 半截托管（webhook 已建、推送凭据缺/失效）在卡片上按「未加入」呈现——文案不能
 // 让人以为从没托管过：主按钮挂一句「托管流程未完成」，点下去复用已有 webhook 继续。
 function isHalfHosted(r) {
   if (!r || r.is_hosted) return false
   const hs = r.host_status || ''
-  return !!r.credential_missing || hs === 'credential_missing' ||
-    hs === 'partial' || hs === 'webhook_pending'
+  return !!r.credential_missing || hs === CREDENTIAL_HOST_STATUS.MISSING ||
+    hs === CREDENTIAL_HOST_STATUS.PARTIAL || hs === CREDENTIAL_HOST_STATUS.WEBHOOK_PENDING
 }
 function repairHostFor(r) {
   if (!r || !r.owner || !r.name || repairingRepo.value) return
@@ -1184,14 +1189,8 @@ function _openPendingBind() {
 // Issue #6677：补绑弹窗文案按「已失效（上游拒绝）」与「预计到期（登记日期）」区分，
 // 不把两个来源混成同一句话。
 function bindModalHint() {
-  const h = (bindModal.repo && bindModal.repo.push_credential_health) || ''
-  if (h === PUSH_HEALTH.EXPIRED) return t('repos.bind.desc_expired')
-  if (h === PUSH_HEALTH.DENIED) return t('repos.bind.desc_denied')
-  if (h === PUSH_HEALTH.EXPIRING_SOON) {
-    const at = (bindModal.repo && bindModal.repo.expires_at) || ''
-    return t('repos.bind.desc_expiring', { date: at })
-  }
-  return t('repos.bind.desc')
+  const _r = bindModal.repo || {}
+  return credentialDesc(_r.push_credential_health, _r.expires_at, t('repos.bind.desc'))
 }
 function _bindUrl(suffix, r) {
   // 同名仓跨平台隔离：带实际 repo_key，后端精确解析目标行，不再按候选集取首行

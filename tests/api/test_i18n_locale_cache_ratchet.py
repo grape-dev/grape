@@ -33,9 +33,9 @@ LOCALE_FINGERPRINT = '90064a1c2d948d87'
 # 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
 CACHE_VER = {
     'index.html': ('204', '53'),
-    'admin.html': ('20261213-10', '20261114-23'),
-    'register.html': ('156', '45'),
-    'forgot.html': ('156', '45'),
+    'admin.html': ('20261213-11', '20261114-23'),
+    'register.html': ('157', '45'),
+    'forgot.html': ('157', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）

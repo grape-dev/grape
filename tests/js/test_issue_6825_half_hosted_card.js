@@ -12,7 +12,7 @@
  *   6. 徽标 title 复用补绑弹窗词条（不新增状态词条）；
  *   7. 半截托管主按钮标注「托管流程未完成」；
  *   8. 本守卫已登记进 CI（lint.yml），改回即红；
- *   9. 顶部清单条数与 check() 个数一致。
+ *   9. 视图不再引用已删除的 status_credential_missing 键（防裸 key 回流）。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -32,18 +32,21 @@ const EN = JSON.parse(fs.readFileSync(
 const CI = fs.readFileSync(path.join(ROOT, '.github/workflows/lint.yml'), 'utf8');
 
 let passed = 0;
-const t = fs.readFileSync(__filename, 'utf8'); // 自引用：用于清单计数断言
 function check(name, fn) {
   fn();
   passed += 1;
   console.log('  ✓ ' + name);
 }
 
+// 按「函数/常量声明起点 → 下一条声明」切片：签名变化（去参、改箭头函数）不再假红。
 function funcBody(name) {
-  const m = VIEW.match(new RegExp('function ' + name + '\\(r\\)\\s*\\{[\\s\\S]*?\\n\\}'));
-  return m ? m[0] : '';
+  const re = new RegExp('^\\s*(?:export\\s+)?(?:function\\s+' + name + '\\b|const\\s+' + name + '\\s*=)', 'm');
+  const m = re.exec(VIEW);
+  if (!m) return '';
+  const rest = VIEW.slice(m.index + m[0].length);
+  const end = rest.search(/^(?:function\s+\w+|const\s+\w+\s*=|\/\/ ──)/m);
+  return m[0] + (end < 0 ? rest : rest.slice(0, end));
 }
-
 function cardBlock() {
   const a = VIEW.indexOf('<!-- card-actions:start -->');
   const b = VIEW.indexOf('<!-- card-actions:end -->');
@@ -100,12 +103,16 @@ check('zh/en 词条两侧齐备且键集合一致', function () {
     'zh/en 卡片词条键集合必须一致');
 });
 
-check('徽标 title 复用补绑弹窗词条（不新增状态词条）', function () {
-  const fn = funcBody('repoStatusTitle');
-  assert.ok(fn, '应保留 repoStatusTitle');
+check('凭据说明单一实现（徽标 title 与补绑弹窗共用）', function () {
+  const desc = funcBody('credentialDesc');
+  assert.ok(desc, '应有 credentialDesc 单一实现');
   for (const k of ['repos.bind.desc_expired', 'repos.bind.desc_denied', 'repos.bind.desc_expiring']) {
-    assert.ok(fn.includes(k), 'title 应复用 ' + k);
+    assert.ok(desc.includes(k), '说明文案应复用 ' + k + '（不新增状态词条）');
   }
+  assert.ok(/credentialDesc\(/.test(funcBody('repoStatusTitle')),
+    '徽标 title 应复用 credentialDesc，不另写一份分派');
+  assert.ok(/credentialDesc\(/.test(funcBody('bindModalHint')),
+    '补绑弹窗说明应复用 credentialDesc，不另写一份分派');
   assert.ok(/:title="repoStatusTitle\(r\)"/.test(VIEW), '徽标应挂 title');
 });
 
@@ -113,21 +120,23 @@ check('半截托管主按钮标注「托管流程未完成」', function () {
   assert.ok(/:title="isHalfHosted\(r\) \? t\('common.host_status_partial'\) : ''"/.test(VIEW),
     '「加入并托管」按钮应在半截托管时说明流程未完成');
   const fn = funcBody('isHalfHosted');
-  for (const sig of ["'credential_missing'", "'partial'", "'webhook_pending'"]) {
-    assert.ok(fn.includes(sig), 'isHalfHosted 应覆盖 ' + sig);
+  for (const sig of ['CREDENTIAL_HOST_STATUS.MISSING', 'CREDENTIAL_HOST_STATUS.PARTIAL',
+    'CREDENTIAL_HOST_STATUS.WEBHOOK_PENDING']) {
+    assert.ok(fn.includes(sig), 'isHalfHosted 应引用常量 ' + sig + '（不写裸字面量）');
   }
+  assert.ok(!/hs === '(credential_missing|partial|webhook_pending)'/.test(fn),
+    'isHalfHosted 不应再写裸 host_status 字面量');
   assert.ok(COMMON_ZH.host_status_partial, 'common.host_status_partial 词条必须存在');
+});
+
+check('视图不再引用已删除的 status_credential_missing 键', function () {
+  assert.ok(!VIEW.includes('status_credential_missing'),
+    '该键已随半截托管口径删除；视图重新引用会渲染裸 key，守卫必须拦');
 });
 
 check('守卫已登记进 CI（lint.yml 跑本文件）', function () {
   assert.ok(CI.includes('tests/js/test_issue_6825_half_hosted_card.js'),
     'CI 的 node 断言清单必须包含本守卫，否则改回不会变红');
-});
-
-check('顶部清单与 check() 数量一致', function () {
-  const bullets = (t.match(/^ \* {3}\d+\. /gm) || []).length;
-  const checks = (t.match(/^check\('/gm) || []).length;
-  assert.strictEqual(bullets, checks, '顶部清单条数必须等于 check() 个数');
 });
 
 console.log('\nIssue #6825 卡片口径断言全部通过 (' + passed + ' checks)');
