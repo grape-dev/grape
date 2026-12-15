@@ -23,7 +23,10 @@ RK_HOST = "gitcode:c6425/host"
 RK_BOT = "gitcode:c6425/bot"
 RK_NOWH = "gitcode:c6425/nowebhook"
 RK_LEGACY = "gitcode:c6425/legacybot"
-_KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH, RK_LEGACY)
+RK_GH = "github:c6876/legacygh"
+RK_GH_EXPIRED = "github:c6876/expiredgh"
+RK_GH_RC = "github:c6876/rcbot"
+_KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH, RK_LEGACY, RK_GH, RK_GH_EXPIRED, RK_GH_RC)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -54,16 +57,16 @@ def _clean():
 
 
 def _insert(repo_key, webhook_id=0, host_user_id="", webhook_secret="",
-            bot_gitcode_token=""):
+            bot_gitcode_token="", bot_github_token="", bot_token_status=""):
     owner, name = repo_key.split(":", 1)[1].split("/", 1)
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
-            "webhook_id, host_user_id, webhook_secret, bot_gitcode_token) "
-            "VALUES (?,?,?,?,?,?,?,?)",
+            "webhook_id, host_user_id, webhook_secret, bot_gitcode_token, "
+            "bot_github_token, bot_token_status) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (repo_key, owner, name, f"{owner}/{name}", webhook_id, host_user_id,
-             webhook_secret, bot_gitcode_token))
+             webhook_secret, bot_gitcode_token, bot_github_token, bot_token_status))
         db.commit()
 
 
@@ -113,6 +116,38 @@ class TestCredentialState:
         st = managed_repo_credential_state(RK_LEGACY)
         assert st["complete"] is False
         assert "push_credential" in st["missing"]
+
+    def test_legacy_bot_column_is_provider_scoped(self):
+        """Issue #6876：历史列按平台取——github 存量仓不能因「只投影 gitcode 列」漏判。"""
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH, webhook_id=456, bot_github_token="ghp_" + "x" * 36)
+        st = managed_repo_credential_state(RK_GH)
+        assert st["has_webhook"] is True
+        assert st["has_secret"] is True
+        assert st["has_push"] is True
+        assert st["complete"] is True, st
+        # 反向：同名的 gitcode 列有值但平台是 github → 不算本平台凭据
+        assert "push_credential" not in st["missing"]
+
+    def test_legacy_bot_expired_status_is_not_trusted(self):
+        """结构完整 ≠ 凭据可用：bot_token_status 失效时历史列不计入。"""
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_EXPIRED, webhook_id=456, bot_github_token="ghp_" + "y" * 36,
+                bot_token_status="expired")
+        st = managed_repo_credential_state(RK_GH_EXPIRED)
+        assert st["has_push"] is False
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_rc_bot_row_wins_without_legacy_column(self):
+        """rc 为权威源：github 仓无历史列、但 rc 有 bot 行 → 完整（历史列回落不削弱 rc）。"""
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_RC, webhook_id=456)
+        _seed_rc(RK_GH_RC, ("bot", "enc-gh-bot"))
+        st = managed_repo_credential_state(RK_GH_RC)
+        assert st["has_push"] is True
+        assert st["has_secret"] is True
+        assert st["complete"] is True
 
     def test_host_user_with_secret_is_complete(self):
         from src.domains.mgmt.user.db import managed_repo_credential_state

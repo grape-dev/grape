@@ -1619,8 +1619,12 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
             raise ValueError(f"add_managed_repo: illegal extra column {_k!r}")
         _extra[_k] = _v
     # S82/D58：双写移除——grape_t_repo_credentials 成为平台凭据唯一权威写目标，
-    # managed_repos 平台凭据列冻结（存量值已由 backfill 迁入；读取方
-    # S80b 起全部 rc 优先）。凭据写收拢为单事务单写。
+    # managed_repos 平台凭据列冻结（不再写入）。凭据写收拢为单事务单写。
+    # 注意（Issue #6876 实测）：声明的「存量值已由 backfill 迁入」并未真正完成——
+    # 生产仍有 391 行只存历史列（gitcode 341 / github 50，rc 无 bot 行），且运行侧
+    # repo_bot 策略按 provider.token_storage_field() 读的正是这些列。因此读取侧是
+    # 「rc 优先 + 历史列按平台回落」（见 managed_repo_credential_states），
+    # bot_token_status ∈ {expired,invalid} 时不采信历史列。回填落地后再收紧。
     _CRED_COLS = ("bot_gitcode_token", "gitcode_webhook_token",
                   "bot_github_token", "github_webhook_token",
                   "bot_gitee_token", "gitee_webhook_token",
@@ -3034,6 +3038,24 @@ def get_host_user_id(repo_key: str) -> "str | int":
         log.warning(f"get_host_user_id: query managed_repos failed: {e}")
     return 0
 
+# Issue #6876：历史 bot 凭据列按平台分布（与 ``provider.token_storage_field()`` 同值）。
+# 2026-11 前托管的存量仓凭据只落在这些列，rc 表无行；运行侧 repo_bot 策略按平台
+# 读同一列，判定侧必须按平台对齐，不能只看 gitcode 一列（github 存量仓同病）。
+_LEGACY_BOT_COLUMNS = ("bot_gitcode_token", "bot_github_token",
+                       "bot_gitee_token", "bot_gitlab_token")
+
+
+def _legacy_cred_columns(cursor) -> "list[str]":
+    """取当前库里实际存在的历史 bot 列（老部署/终态平台可能无列）。"""
+    have = set()
+    try:
+        have = {r[1] for r in (cursor.execute(
+            "PRAGMA table_info(managed_repos)").fetchall() or [])}
+    except Exception:  # noqa: BLE001 - PRAGMA 不可用时按全量列尝试
+        return list(_LEGACY_BOT_COLUMNS)
+    return [c for c in _LEGACY_BOT_COLUMNS if c in have]
+
+
 def _credential_state_from_row(repo_key: str, webhook_id, host_user_id,
                                has_secret_flag, bot_keys: set, webhook_keys: set,
                                legacy_bot: bool = False) -> dict:
@@ -3049,9 +3071,12 @@ def _credential_state_from_row(repo_key: str, webhook_id, host_user_id,
     缺推送凭据是「半截托管」的核心形态（webhook 已建但 clone/push 无凭据可用）。
 
     Issue #6876：rc 凭据表 2026-11 才成为写入落点，此前托管的存量只存历史列
-    ``managed_repos.bot_gitcode_token``；运行侧 ``token_resolver`` 的 repo_bot 策略
-    读的也是这一列。判定只认 rc 表会把 11 月前的托管仓整批判成未托管，故把历史列
-    作为等价的 bot 凭据（推送 + 验签口令）纳入判据。历史列与 rc 表同权、不覆盖。
+    ``managed_repos.bot_<provider>_token``（按平台分布：gitcode/github 存量列，
+    gitee/gitlab 为终态无列）；运行侧 ``token_resolver`` 的 repo_bot 策略按
+    ``provider.token_storage_field()`` 读同一列。判定若只认 rc 表，会把 11 月前
+    托管的仓整批判成未托管，故把**本平台**历史列作为等价的 bot 凭据（推送 + 验签
+    口令）纳入判据；历史列与 rc 行同权，rc 行存在时依旧优先。历史列对应的
+    ``bot_token_status`` 为 expired/invalid 时不计入（结构完整 ≠ 凭据可用）。
     """
     legacy_bot = bool(legacy_bot)
     has_webhook = int(webhook_id or 0) > 0
@@ -3109,12 +3134,16 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
         from src.kernel.bulk_read import reader
         with reader("mgmt") as c:
             # 验签密钥只取「有没有」，密文本体不出库（列表接口不为判定把全部密钥拉进内存）。
-            # Issue #6876：历史列 bot_gitcode_token 与 rc ``bot`` 行同权（11 月前
-            # 托管的存量凭据只存在这一列，运行侧 repo_bot 策略也读它）。
-            _sql = ("SELECT repo_key, webhook_id, host_user_id, "
-                    "CASE WHEN COALESCE(webhook_secret, '') <> '' THEN 1 ELSE 0 END, "
-                    "CASE WHEN COALESCE(bot_gitcode_token, '') <> '' THEN 1 ELSE 0 END "
-                    "FROM managed_repos")
+            # Issue #6876：历史 bot 列（按平台）与 rc ``bot`` 行同权（11 月前托管的
+            # 存量凭据只落在这些列，运行侧 repo_bot 策略按平台读同一列）。
+            _cols = _legacy_cred_columns(c)
+            _parts = ["repo_key", "webhook_id", "host_user_id",
+                      "CASE WHEN COALESCE(webhook_secret, '') <> '' THEN 1 ELSE 0 END",
+                      "CASE WHEN COALESCE(bot_token_status, '') IN "
+                      "('expired','invalid') THEN 1 ELSE 0 END"]
+            _parts += [f"CASE WHEN COALESCE({_c}, '') <> '' THEN 1 ELSE 0 END"
+                       for _c in _cols]
+            _sql = "SELECT " + ", ".join(_parts) + " FROM managed_repos"
             if _keys:
                 _ph = ",".join("?" * len(_keys))
                 c.execute(_sql + f" WHERE repo_key IN ({_ph})", tuple(_keys))
@@ -3125,13 +3154,21 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
         log.warning(f"managed_repo_credential_states: query managed_repos failed: {e}")
         return {}
 
+    # 列位置按平台：第 5 列起依次是实际存在的历史 bot 列（_cols 顺序）。
+    _col_pos = {_c.split("_")[1]: 5 + i for i, _c in enumerate(_cols)}
     states = {}
     for r in rows:
         _rk = r[0]
         if not _rk:
             continue
+        _legacy_bot = False
+        # r[4]=bot_token_status 已失效（结构完整但凭据不可用）→ 不采信历史列。
+        if not bool(r[4]):
+            _pos = _col_pos.get(str(_rk).split(":", 1)[0])
+            if _pos is not None and _pos < len(r):
+                _legacy_bot = bool(r[_pos])
         states[_rk] = _credential_state_from_row(
-            _rk, r[1], r[2], r[3], bot_keys, webhook_keys, legacy_bot=bool(r[4]))
+            _rk, r[1], r[2], r[3], bot_keys, webhook_keys, legacy_bot=_legacy_bot)
     return states
 
 
