@@ -962,7 +962,7 @@ def _probe_stale_repos(user_id):
             _token_cache[provider] = _probe_repo_token(_username, user_id, provider)
         return _token_cache[provider]
 
-    # 第一步：并发查仓库是否存在（404 = 已删除）
+    # 第一步：并发查仓库是否可达（404 = 不可判定：可能已删除，也可能凭据看不见）
     def _check_exists(item):
         r = item
         repo_key = r["repo_key"]
@@ -1036,10 +1036,9 @@ def _probe_stale_repos(user_id):
                 log.debug(f"managed repos: webhook {expected_wh} not found for {repo_key}, marking pending-repair")
         except urllib.error.HTTPError as e:
             # 403 = 非 owner 无权限查 hooks，跳过（不误判）
-            # GitHub 404 = "token 有效但无 admin 权限"（GitHub 惯例：不可见即 404）。
-            # 本分支能进来说明第一步刚用同一 token 查仓库本体是 200——仓库存在、
-            # 紧接着 hooks 才 404，只可能是权限问题而非仓库消失，直接跳过不判 stale。
-            # （GitCode 对无权限回 403，走上面的注释路径，不受影响。）
+            # 403/404 都可能是权限问题：本分支能进来说明第一步用同一 token 查仓库
+            # 本体是 200——仓库可达，紧接着 hooks 才 404，只可能是权限/不可见，
+            # 不是仓库消失，跳过不判。
             # hooks 404 与「仓库消失」不可区分（无权限/不可见/真删除同一响应），
             # 不构成删除证据：跳过不判。
             if e.code == 404:
