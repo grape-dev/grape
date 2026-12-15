@@ -4061,23 +4061,13 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 )
 
                 if child_activity_active(tid, now):
-                    _ca_errs = parse_task_errors(errors)
-                    if not any(isinstance(e, dict)
-                               and e.get("error_code") == "NO_PROGRESS_CHILD_ACTIVE"
-                               for e in _ca_errs):
-                        try:
-                            _append_task_error(tid, {
-                                "error_code": "NO_PROGRESS_CHILD_ACTIVE",
-                                "task_id": tid,
-                                "silent_sec": round(silent_sec),
-                                "threshold": threshold,
-                                "note": "child process active; stall requeue skipped "
-                                        "this round (bounded by task timeout)"})
-                        except Exception as _ca_e:
-                            log.warning(f"no_progress: child-active diagnostic failed "
-                                        f"for {tid}: {_ca_e}")
-                    log.info(f"no_progress: task {tid} has child process activity "
-                             f"(silent {round(silent_sec)}s) -> skip requeue")
+                    _append_non_lethal_diagnostic(
+                        tid, code="NO_PROGRESS_CHILD_ACTIVE", silent_sec=silent_sec,
+                        threshold=threshold, errs=parse_task_errors(errors),
+                        payload={"note": ("child process active; stall requeue skipped "
+                                           "this round (bounded by task timeout)")},
+                        log_msg=(f"no_progress: task {tid} has child process activity "
+                                 f"(silent {round(silent_sec)}s) -> skip requeue"))
                     continue
             except Exception as _ca_probe_e:  # noqa: BLE001 - 探测失败保持旧判据
                 log.debug(f"no_progress: child activity probe failed for {tid}: "
