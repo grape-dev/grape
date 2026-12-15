@@ -146,13 +146,11 @@ async def lifespan(app: FastAPI):
     # 引擎被判定失联 → 健康分强制 0）。
     init_database()
 
-    # v2.2：auth 内嵌 mgmt 时，在启动期建表/种子（同 mgmt 库，表前缀 grape_t_auth_）。
+    # v2.2：auth 内嵌 mgmt，在启动期建表/种子（同 mgmt 库，表前缀 grape_t_auth_）。
     # 失败必须阻断启动：authz 不可用不能被当成“没权限”继续对外服务。
-    from src.api import authz_pep as _authz_pep
-    if _authz_pep.local_mode():
-        from src.domains.authz import facade as _authz_facade
-        _authz = _authz_facade.init()
-        log.info(f"authz embedded ready: tables={_authz.get('tables')} schema={_authz.get('schema_version')}")
+    from src.domains.authz import facade as _authz_facade
+    _authz = _authz_facade.init()
+    log.info(f"authz embedded ready: tables={_authz.get('tables')} schema={_authz.get('schema_version')}")
 
     # Issue #3732：域表 ↔ DSN 归属抽样自检（错配只告警不阻断，单库 no-op）。
     # 必须排在 init_database() 之后（复审 Required）：全新库首启时迁移还没建表，
