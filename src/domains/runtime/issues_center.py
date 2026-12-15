@@ -2686,22 +2686,20 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
         _leftover_ph = ",".join("?" for _ in _leftover)
         # 系统留痕（重派/停滞/阻塞）不是执行载体：与 pipeline_status 同口径排除，
         # 否则它会顶替原节点的真实终态（QA #5402 F-2）。
-        _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
-        _trace_ph = ",".join("?" for _ in _trace)
+        _scope_e, _scope_e_params = _event_scope_sql(_num_s, "e.")
+        _scope_e2, _scope_e2_params = _event_scope_sql(_num_s, "e2.")
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
                 "SELECT agent_type, status, seq FROM events e WHERE repo_key=? "
-                "AND issue_id IN (?, ?) "
-                f"AND status NOT IN ({_leftover_ph}) "
-                f"AND event_type NOT IN ({_trace_ph}) "
-                "AND seq = (SELECT MAX(seq) FROM events e2 "
-                "WHERE e2.repo_key=e.repo_key AND e2.issue_id IN (?, ?) "
-                "AND e2.agent_type=e.agent_type "
-                f"AND e2.status NOT IN ({_leftover_ph}) "
-                f"AND e2.event_type NOT IN ({_trace_ph}))",
-                (repo_key, f"#{_num_s}", _num_s, *_leftover, *_trace,
-                 f"#{_num_s}", _num_s, *_leftover, *_trace))
+                f"{_scope_e}"
+                f"AND e.status NOT IN ({_leftover_ph}) "
+                "AND e.seq = (SELECT MAX(seq) FROM events e2 "
+                "WHERE e2.repo_key=e.repo_key AND e2.agent_type=e.agent_type "
+                f"{_scope_e2}"
+                f"AND e2.status NOT IN ({_leftover_ph}))",
+                (repo_key, *_scope_e_params, *_leftover,
+                 *_scope_e2_params, *_leftover))
             for _ag, _st, _seq in c.fetchall():
                 if _ag:
                     _st = _st or ""
@@ -2714,10 +2712,47 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
         log.warning(f"auto-finalize: latest event status query failed {repo_key}/{issue_id_tag}: {_e}")
         return out
 
+def _event_scope_sql(num_s: str, alias: str = "") -> tuple:
+    """``events`` 范围谓词的单一出处：``issue_id`` 双形态（带/不带 ``#``）+ 排除系统留痕。
+
+    返回 ``(sql, params)``：``sql`` 以 ``AND`` 起头可直接拼进已有 ``WHERE``；``alias``
+    传列前缀（``"e."`` / ``"e2."``），``params`` 按 ``?`` 的出现顺序排列。系统留痕
+    （重派/停滞/阻塞）不是执行载体，混进来会顶替原节点的真实终态。
+    """
+    _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
+    _ph = ",".join("?" for _ in _trace)
+    _sql = (f"AND {alias}issue_id IN (?, ?) "
+            f"AND {alias}event_type NOT IN ({_ph}) ")
+    return _sql, (f"#{num_s}", num_s, *_trace)
+
+
+def _claim_pending_review_stage(repo_key: str, issue_number, owner_agent: str) -> bool:
+    """把 stage 条件写成 ``pending_review``，返回本次是否真的翻转（首次触达判据）。
+
+    判据与写入落在同一条语句里（``stage<>'pending_review'``），不先读后写，并发收口
+    不会各自读到旧 stage 各发一次。写入失败按「未翻转」处理：通知交给下一次收口，
+    不用一次重复投递换取漏发风险。
+    """
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "UPDATE issue SET stage='pending_review', owner_agent=? "
+                "WHERE repo_key=? AND issue_number=? AND COALESCE(stage,'')<>'pending_review'",
+                (owner_agent, repo_key, issue_number))
+            _rt_db.commit()
+            return c.rowcount > 0
+    except Exception as _e:  # noqa: BLE001 - 判据不可用按未翻转处理
+        log.warning(f"[im-notify] pending_review stage claim failed "
+                    f"{repo_key}/#{issue_number}: {_e}")
+        return False
+
+
 def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tuple:
     """末节点全绿收口时的待审核通知正文（结论摘要 + PR 引用）。
 
-    取该 Issue 最新一条 completed 事件的结论：优先 ``structured_output.conclusion``，
+    取该 Issue 末棒（``agent_type``）自己最新一条 completed 事件的结论：优先
+    ``structured_output.conclusion``，
     退回 ``result`` 前 ``_FINALIZE_REVIEW_SUMMARY_MAX_CHARS`` 字；PR 号取同一事件 payload 的 ``pull_request.number``。
     任何解析失败一律降级为空串/空引用，由调用方给兜底文案（请审核确认交付结果）。
 
@@ -2733,17 +2768,16 @@ def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tu
     if _num is None:
         return _summary, _refs
     _num_s = str(_num)
-    _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
-    _trace_ph = ",".join("?" for _ in _trace)
+    _scope_sql, _scope_params = _event_scope_sql(_num_s)
     try:
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
                 "SELECT structured_output, result, payload FROM events "
-                "WHERE repo_key=? AND issue_id IN (?, ?) AND status='completed' "
-                f"AND event_type NOT IN ({_trace_ph}) AND agent_type=? "
+                "WHERE repo_key=? AND status='completed' "
+                f"{_scope_sql} AND agent_type=? "
                 "ORDER BY seq DESC LIMIT 1",
-                (repo_key, f"#{_num_s}", _num_s, *_trace, agent_type))
+                (repo_key, *_scope_params, agent_type))
             _row = c.fetchone()
     except Exception as _e:  # noqa: BLE001 - 通知正文失败不得影响收口
         log.warning(f"[im-notify] finalize review summary read failed "
@@ -2755,7 +2789,9 @@ def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tu
         _so = _json.loads(_row[0] or "{}") if _row[0] else {}
         if isinstance(_so, dict):
             _summary = str(_so.get("conclusion") or "").strip()
-    except Exception:
+    except Exception as _e:  # noqa: BLE001 - 解析损坏只降级，但要留证
+        log.warning(f"[im-notify] review summary parse failed (structured_output) "
+                    f"{repo_key}/#{issue_number}: {_e}")
         _summary = ""
     if not _summary:
         _summary = str(_row[1] or "").strip()
@@ -2766,7 +2802,9 @@ def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tu
         _pr = (_pl.get("pull_request") or {}).get("number") if isinstance(_pl, dict) else None
         if _pr:
             _refs = f"PR #{_pr}"
-    except Exception:
+    except Exception as _e:  # noqa: BLE001 - 解析损坏只降级，但要留证
+        log.warning(f"[im-notify] review summary parse failed (payload) "
+                    f"{repo_key}/#{issue_number}: {_e}")
         _refs = ""
     _head = f"流水线末棒（{agent_type}）已完成，请审核确认交付结果"
     return (f"{_head}：{_summary}" if _summary else _head), _refs
@@ -2877,20 +2915,9 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
             from src.api.qa_gate import gate_or_annotate
             _qa_info = gate_or_annotate(repo_key, _num)
             if _qa_info.get("blocked"):
-                # 进入前的 stage 是本次是否首次触达的判据（下面会把它推进成
-                # pending_review，事后再读就永远判成「已触达」）。
-                _prev_stage = ""
-                try:
-                    with db_lock:
-                        _sc = _rt_db.cursor()
-                        _sc.execute("SELECT stage FROM issue "
-                                    "WHERE repo_key=? AND issue_number=?",
-                                    (repo_key, _num))
-                        _srow = _sc.fetchone()
-                    _prev_stage = (_srow[0] or "") if _srow else ""
-                except Exception as _pe:  # noqa: BLE001 - 判据不可用按未触达处理
-                    log.warning(f"Issue #1963: pending_review prev stage read failed "
-                                f"{repo_key}/{_tag}: {_pe}")
+                # 门禁只推进 stage、不改 status，「首次进入待审核」就是触达判据：
+                # 由 _claim_pending_review_stage 的条件写给出，不另做先读后写。
+                _first_pending = _claim_pending_review_stage(repo_key, _num, agent_type)
                 _stage_ok = True
                 try:
                     from src.api.session_store import set_issue_stage
@@ -2908,18 +2935,15 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
                 except Exception as _ie:
                     _stage_ok = False
                     log.warning(f"Issue #1963: pending_review staging unavailable: {_ie}")
-                # 同口径触达：门禁拦截后需求同样静默停在待审核列，命中即调度一次。
-                # 门禁只推进 stage、不改 status，所以幂等按「进入前 stage 是否已是
-                # pending_review」判定：重复收口时不再重发；通知失败只记日志，
-                # 不改门禁返回值。
-                if _stage_ok:
+                # 同口径触达：门禁拦截后需求同样停在待审核列，首次翻转即调度一次；
+                # 通知失败只记日志，不改门禁返回值。
+                if _stage_ok and _first_pending:
                     try:
-                        if _prev_stage != "pending_review":
-                            _schedule_pending_review_notify(
-                                repo_key, _num,
-                                "QA 门禁未通过，交付结果待人工判断（需求已转入待人工确认）", "")
-                            log.info(f"[im-notify] qa blocked → pending_review notify scheduled "
-                                     f"{repo_key}/{_tag} (seq={_qa_info.get('event_seq')})")
+                        _schedule_pending_review_notify(
+                            repo_key, _num,
+                            "QA 门禁未通过，交付结果待人工判断（需求已转入待人工确认）", "")
+                        log.info(f"[im-notify] qa blocked → pending_review notify scheduled "
+                                 f"{repo_key}/{_tag} (seq={_qa_info.get('event_seq')})")
                     except Exception as _ne:  # noqa: BLE001 - 通知失败不得影响门禁结论
                         log.warning(f"[im-notify] qa blocked notify failed "
                                     f"{repo_key}/{_tag}: {_ne}")
@@ -2957,15 +2981,14 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
         # 待审核触达：状态首次翻转到 pending_review 时，经显式 pending-review 端点同款
         # 通道调度一次（_changed 即首次；重复置入在上面走 noop:pending_review 提前返回），
         # 正文带末棒结论与 PR 引用。通知失败只记日志，不回滚收口。
-        if _changed:
-            try:
-                _rp, _refs = _finalize_review_summary(repo_key, _num, agent_type)
-                _schedule_pending_review_notify(repo_key, _num, _rp, _refs)
-                log.info(f"[im-notify] finalize→pending_review notify scheduled "
-                         f"{repo_key}/{_tag} (agent={agent_type})")
-            except Exception as _ne:  # noqa: BLE001 - 通知失败不得回滚收口
-                log.warning(f"[im-notify] finalize→pending_review schedule failed "
-                            f"{repo_key}/{_tag}: {_ne}")
+        try:
+            _rp, _refs = _finalize_review_summary(repo_key, _num, agent_type)
+            _schedule_pending_review_notify(repo_key, _num, _rp, _refs)
+            log.info(f"[im-notify] finalize→pending_review notify scheduled "
+                     f"{repo_key}/{_tag} (agent={agent_type})")
+        except Exception as _ne:  # noqa: BLE001 - 通知失败不得回滚收口
+            log.warning(f"[im-notify] finalize→pending_review schedule failed "
+                        f"{repo_key}/{_tag}: {_ne}")
         log.info(f"last-node finalize -> pending_review {repo_key}/{_tag} by {source} "
                  f"(agent={agent_type})")
         return "pending_review"
@@ -3483,12 +3506,13 @@ def _issue_status_by_tag(repo_key: str, issue_id: str) -> str:
         return ""
 
 
-def _schedule_pending_review_notify(repo_key: str, issue_number: int,
+def _schedule_pending_review_notify(repo_key: str, issue_number: int | str,
                                     review_points: str, references: str = ""):
     """缺口 2（Issue #1211）：解析 issue 归属用户通知目标 → 调度 _run_pending_review_notify。
 
     复用显式 pending-review 端点同款链路（_resolve_issue_notify_targets + fire-and-forget），
-    best-effort：解析/调度失败仅日志。
+    best-effort：解析/调度失败仅日志。``issue_number`` 接受数字与 gitee 字符串 ident，
+    编号归一走 ``_issue_num_or_ident``。
     """
     try:
         # gitee 字符串 ident 会流经末节点收口：编号归一走 _issue_num_or_ident，
