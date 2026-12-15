@@ -113,21 +113,36 @@ def test_finalize_schedules_pending_review_notify_with_conclusion():
     assert len(calls) == 1, calls
     _repo, _num, _rp, _refs = calls[0]
     assert (_repo, _num) == (_REPO, _NUM)
-    assert "sre" in _rp and _CONCLUSION in _rp, _rp
+    assert _rp == _CONCLUSION, _rp
     assert _refs == "PR #1", _refs
 
 
 def test_finalize_schedules_notify_for_string_ident():
-    """gitee 字符串 ident（IK*）流经收口：编号归一后通知正文仍取到结论与 PR。"""
+    """gitee 字符串 ident（IK*）流经收口：归一与投递走真实调度入口，不替换掉被测函数。"""
     _seed_ident()
-    calls = []
-    _res = _finalize_with_notify_spy(calls, issue_number=_IDENT)
+    seen = {}
+
+    def _targets(repo_key, issue_number):
+        seen["repo"] = repo_key
+        seen["num"] = issue_number
+        return {"user_id": 1, "assignee": "", "title": "", "conv_id": "",
+                "open_id": "ou_test", "ctx": None, "api": None, "cfg": {}}
+
+    def _fire(coro):
+        seen["fired"] = True
+        coro.close()
+
+    import src.domains.runtime.issues_center as _ic_core
+    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+            patch.object(_ic_core, "_resolve_issue_notify_targets", _targets), \
+            patch.object(_ic_core, "_fire_notify_coro", _fire):
+        _res = _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_IDENT}", "sre", source="test")
+
     assert _res == "pending_review", _res
-    assert len(calls) == 1, calls
-    _repo, _num, _rp, _refs = calls[0]
-    assert _num == _IDENT, _num
-    assert "sre" in _rp and _CONCLUSION in _rp, _rp
-    assert _refs == "PR #1", _refs
+    # 归一后按原生 ident 透传给目标解析——改回 int() 会在这一步之前抛异常，
+    # 两个断言同时变红
+    assert seen.get("num") == _IDENT, seen
+    assert seen.get("fired") is True, seen
 
 
 def test_second_finalize_does_not_renotify():
@@ -183,3 +198,24 @@ def test_qa_gate_blocked_schedules_notify_once():
     assert second != "qa_failed_blocked", second
     assert len(calls) == 1, calls
     assert "QA 门禁" in calls[0][2], calls[0][2]
+
+
+def test_qa_gate_blocked_notifies_even_if_stage_setter_fails():
+    """stage 二次写失败不得吞掉这次通知：claim 已翻转，下一次不会再给它机会。"""
+    _seed()
+    calls = []
+
+    def _spy(repo_key, issue_number, review_points="", references=""):
+        calls.append((repo_key, issue_number, review_points, references))
+
+    import src.domains.runtime.issues_center as _ic_core
+    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+            patch("src.api.qa_gate.gate_or_annotate",
+                  return_value={"blocked": True, "event_seq": 1}), \
+            patch("src.api.session_store.set_issue_stage",
+                  side_effect=RuntimeError("setter down")), \
+            patch.object(_ic_core, "_schedule_pending_review_notify", _spy):
+        _res = _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
+
+    assert _res == "qa_failed_blocked_stage_error", _res
+    assert len(calls) == 1, calls

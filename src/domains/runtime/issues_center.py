@@ -61,9 +61,9 @@ _FINALIZE_SOURCE_STATUSES = tuple(
 _FINALIZE_SOURCE_SQL = ",".join(f"'{s}'" for s in _FINALIZE_SOURCE_STATUSES)
 # 无其它在跑节点时的收口来源（待审核 / 人工关闭）。
 _ACTIVE_OR_FAILED_SQL = f"'active','processing','{FAILED_ISSUE_STATUS}'"
-# 待审核通知正文长度上限：<undecided> —— 目标渠道（飞书/企微）卡片正文的字数限额与
-# 超长截断/折叠行为尚未取证，按仓库数值口径登记为待决策；该值只作折叠前的可读回退，
-# 不是渠道契约。
+# 待审核通知正文的落库上限：与写入侧 `events.result` 的截断口径同值（本项目既有记录，
+# `src/domains/runtime/event_store.py` 写 result 时按此长度截），取同值使「结论摘要」与
+# 「事件里存的 result」读到的是同一段前缀，不额外引入新的显示上限。
 _FINALIZE_REVIEW_SUMMARY_MAX_CHARS = 200
 # Issue #5304：从常规运行态单源派生，避免 "active"/"processing" 字面量在多处散落。
 # 仅收窄为 active/processing：awaiting_input 表示「等用户输入」，合并事件不得替用户
@@ -2752,8 +2752,9 @@ def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tu
     """末节点全绿收口时的待审核通知正文（结论摘要 + PR 引用）。
 
     取该 Issue 末棒（``agent_type``）自己最新一条 completed 事件的结论：优先
-    ``structured_output.conclusion``，
-    退回 ``result`` 前 ``_FINALIZE_REVIEW_SUMMARY_MAX_CHARS`` 字；PR 号取同一事件 payload 的 ``pull_request.number``。
+    ``structured_output.conclusion``，退回 ``result`` 前
+    ``_FINALIZE_REVIEW_SUMMARY_MAX_CHARS`` 字；PR 号取同一事件 payload 的
+    ``pull_request.number``。
     任何解析失败一律降级为空串/空引用，由调用方给兜底文案（请审核确认交付结果）。
 
     ``issue_number`` 保持平台原生形态（数字或 gitee 字符串 ident），编号归一走
@@ -2796,7 +2797,7 @@ def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tu
     if not _summary:
         _summary = str(_row[1] or "").strip()
     if len(_summary) > _FINALIZE_REVIEW_SUMMARY_MAX_CHARS:
-        _summary = (_summary[:_FINALIZE_REVIEW_SUMMARY_MAX_CHARS].rstrip() + "…")
+        _summary = (_summary[: _FINALIZE_REVIEW_SUMMARY_MAX_CHARS - 1].rstrip() + "…")
     try:
         _pl = _json.loads(_row[2] or "{}") if _row[2] else {}
         _pr = (_pl.get("pull_request") or {}).get("number") if isinstance(_pl, dict) else None
@@ -2806,8 +2807,9 @@ def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tu
         log.warning(f"[im-notify] review summary parse failed (payload) "
                     f"{repo_key}/#{issue_number}: {_e}")
         _refs = ""
-    _head = f"流水线末棒（{agent_type}）已完成，请审核确认交付结果"
-    return (f"{_head}：{_summary}" if _summary else _head), _refs
+    # 角色 tag 是内部枚举，用户可见正文只给结论；标题与引导语由
+    # `_run_pending_review_notify` 承担，空正文时它回落「请审核确认交付结果」。
+    return _summary, _refs
 
 
 def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: str,
@@ -2937,7 +2939,10 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
                     log.warning(f"Issue #1963: pending_review staging unavailable: {_ie}")
                 # 同口径触达：门禁拦截后需求同样停在待审核列，首次翻转即调度一次；
                 # 通知失败只记日志，不改门禁返回值。
-                if _stage_ok and _first_pending:
+                # 判据只认 claim 的翻转结果：setter 失败只影响返回值与日志，
+                # 否则 stage 已被 claim 写成 pending_review 而本次又不发，
+                # 下一次 claim 返回 False，这条通知就永久丢了。
+                if _first_pending:
                     try:
                         _schedule_pending_review_notify(
                             repo_key, _num,
