@@ -69,7 +69,7 @@ def list_findings(status: str = Query("", description="filter by status (open/cl
             c.execute(sql, tuple(params))
             rows = c.fetchall()
         except Exception as e:
-            raise HTTPException(status_code=500, detail={"code": 500, "message": f"读取巡检清单失败: {e}"})
+            raise HTTPException(status_code=500, detail={"code": 500, "message": "服务器内部错误，请稍后重试"}) from e
     return {
         "status": "ok",
         "total": len(rows),
@@ -127,7 +127,7 @@ def dismiss_finding(finding_id: str, body: DismissBody = None, user: dict = Depe
         except HTTPException:
             raise
         except Exception as e:
-            raise HTTPException(status_code=500, detail={"code": 500, "message": f"更新失败: {e}"})
+            raise HTTPException(status_code=500, detail={"code": 500, "message": "服务器内部错误，请稍后重试"}) from e
     return {"status": "ok", "id": finding_id, "finding_status": "dismissed"}
 
 

@@ -583,7 +583,7 @@ def delete_organization(org_id: str, user: dict = Depends(require_no_session_tok
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail={"code": 500, "message": f"Failed to delete organization: {e}"}) from e
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "服务器内部错误，请稍后重试"}) from e
     return {"ok": True, **cleanup}
 
 
