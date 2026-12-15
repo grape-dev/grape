@@ -381,6 +381,7 @@
     "forbidden": "No access to this repository; back to the repository lobby",
     "org_repo": "Organization repo",
     "org_group": "Organization",
+    "personal_group": "Personal",
     "search_placeholder": "Search repositories",
     "no_match": "No matching repositories",
     "org_project": "Organization project",

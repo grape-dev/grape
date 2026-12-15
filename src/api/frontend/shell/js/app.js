@@ -724,8 +724,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var orgRepos = [];
     var normal = [];
     grouped.forEach(function(r) {
-      var isOrg = !!(r.is_org_repo || (window._managedRepoFlags && window._managedRepoFlags[r.full_name]));
-      if (isOrg) orgRepos.push(r);
+      // ORG-02 起组织成员可见的托管仓都带 org_id；按归属组织归“组织仓”，
+      // 无 org_id 的归“个人仓”，不再只看 is_org_repo（否则组织成员仓会落到平台组）。
+      if (r.org_id) orgRepos.push(r);
       else normal.push(r);
     });
     var html = '';
@@ -766,7 +767,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         var _orgName = String(r.org_name || '').trim();
         var _prefix = _orgName || _owner;
         var _orgLabel = _prefix
-          ? _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
+          ? _prefix + ' / ' + platformLabelOf(_providerOfRepo(r) || 'gitcode')
           : (I18N.t('app.repo.org_project') || '组织项目');
         html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
           + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
@@ -787,7 +788,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     order.forEach(function(p) {
       var list = groups[p];
       if (!list || !list.length) return;
-      html += '<optgroup label="' + _escOpt(platformLabelOf(p)) + '">';
+      html += '<optgroup label="' + _escOpt((I18N.t('app.repo.personal_group') || '个人仓') + ' / ' + platformLabelOf(p)) + '">';
       list.forEach(function(r) {
         // 同名仓可能同时托管在多个平台：下拉的 value 必须唯一，否则两个同名项的 value 相同，
         // 浏览器把 sel.value = 'o/r' 解析成「第一个同名项」，选中另一个平台后立刻被打回，
