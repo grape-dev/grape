@@ -3924,115 +3924,136 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
         _repo_base_event_log(event_seq, "cleanup", repo_key, reason=reason)
         _cleanup_repo_base_dir(base, repo_key, reason)
 
-    with _repo_lock(base):
-        try:
-            # Issue #6293（reland #2701）：代码库卷只读时 `fetch --prune` 必然 EROFS
-            # （FETCH_HEAD/refs 写失败），三次重试后返回 None 会诱发 agent 现场 clone。
-            # 探测不可写时跳过 fetch，直接复用既有 bare 目录作为只读对象源。
-            if _is_git_dir(base) and not probe_path_writable(base)[0]:
-                log.warning(f"repogit: shared base is read-only, skip fetch and reuse "
-                            f"as read-only object source repo={repo_key} base={base}")
-                return base
-            _integ = repo_base_integrity(repo_key)
-            if _integ.get("exists") and not _integ.get("healthy"):
-                log.warning(f"repo_base corrupt repo_key={repo_key} base={base} "
-                            f"reason={_integ.get('reason') or '-'} -> cleanup and rebuild")
-                _repo_base_event_log(event_seq, "cleanup", repo_key,
-                                     reason=_integ.get("reason") or "")
-                _cleanup_repo_base_dir(base, repo_key, _integ.get("reason") or "")
-            # Issue #5440：已有基线格式与远端不一致 → 复用 corrupt 自愈路径幂等重建。
-            _current_fmt = repo_object_format(base)
-            if (_remote_object_format and _current_fmt
-                    and _current_fmt != _remote_object_format):
-                _cleanup_for_mismatch(
-                    f"object_format_mismatch local={_current_fmt} "
-                    f"remote={_remote_object_format}")
-                _current_fmt = ""
-            if not os.path.isdir(base):
-                _target_fmt = _remote_object_format or OBJECT_FORMAT_SHA1
-                if not _init_bare_and_remote(_target_fmt):
-                    return None
-                _current_fmt = _target_fmt
-            r = _fetch_origin()
-            if r is None or r.returncode != 0:
-                _stderr = (r.stderr if r is not None else "git exec failed") or ""
-                # Issue #5440 兜底：格式检出未知但 fetch 报 mismatched algorithms →
-                # 按报错里的 server 格式清理重建后重试一次。
-                _inferred_fmt = ""
-                if "mismatched algorithms" in _stderr.lower():
-                    _inferred_fmt = object_format_from_mismatch_stderr(_stderr)
-                if (_inferred_fmt and _inferred_fmt != _current_fmt
-                        and object_format_supported(_inferred_fmt)):
+    # fetch 是网络重活：移出 `_repo_lock` 临界区，锁内只保留「读现状 → 决定动作 →
+    # 落本地 git 元数据」的短段。锁外 fetch 后重新进入临界区会复核 base 仍可用；
+    # 不健康则重走准备阶段（_attempts 封顶，避免并发清理导致的死循环）。
+    try:
+        _attempts = 0
+        _healed = False
+        while True:
+            _attempts += 1
+            with _repo_lock(base):
+                # Issue #6293（reland #2701）：代码库卷只读时 `fetch --prune` 必然 EROFS
+                # （FETCH_HEAD/refs 写失败），三次重试后返回 None 会诱发 agent 现场 clone。
+                # 探测不可写时跳过 fetch，直接复用既有 bare 目录作为只读对象源。
+                if _is_git_dir(base) and not probe_path_writable(base)[0]:
+                    log.warning(f"repogit: shared base is read-only, skip fetch and reuse "
+                                f"as read-only object source repo={repo_key} base={base}")
+                    return base
+                _integ = repo_base_integrity(repo_key)
+                if _integ.get("exists") and not _integ.get("healthy"):
+                    log.warning(f"repo_base corrupt repo_key={repo_key} base={base} "
+                                f"reason={_integ.get('reason') or '-'} -> cleanup and rebuild")
+                    _repo_base_event_log(event_seq, "cleanup", repo_key,
+                                         reason=_integ.get("reason") or "")
+                    _cleanup_repo_base_dir(base, repo_key, _integ.get("reason") or "")
+                # Issue #5440：已有基线格式与远端不一致 → 复用 corrupt 自愈路径幂等重建。
+                _current_fmt = repo_object_format(base)
+                if (_remote_object_format and _current_fmt
+                        and _current_fmt != _remote_object_format):
                     _cleanup_for_mismatch(
-                        f"object_format_mismatch_fetch local={_current_fmt} "
-                        f"remote={_inferred_fmt}")
-                    # init/remote_add 失败已在 _init_bare_and_remote 内按真实 op 落现场
-                    # （如 GIT_OBJECT_FORMAT_UNSUPPORTED），此处直接返回，避免被 fetch
-                    # 失败覆盖成 GIT_FETCH_NETWORK。
-                    if not _init_bare_and_remote(_inferred_fmt):
+                        f"object_format_mismatch local={_current_fmt} "
+                        f"remote={_remote_object_format}")
+                    _current_fmt = ""
+                if not os.path.isdir(base):
+                    _target_fmt = _remote_object_format or OBJECT_FORMAT_SHA1
+                    if not _init_bare_and_remote(_target_fmt):
                         return None
-                    _current_fmt = _inferred_fmt
-                    r = _fetch_origin()
-                    _stderr = (r.stderr if r is not None else "git exec failed") or ""
+                    _current_fmt = _target_fmt
+            # 锁外 fetch：同一 base 的并发 fetch 允许（git 自身按 ref 加锁）
+            r = _fetch_origin()
+            with _repo_lock(base):
+                # 复核：锁外 fetch 期间 base 可能被并发清理/重建
+                _post = repo_base_integrity(repo_key)
+                _base_unstable = (not os.path.isdir(base)
+                                  or (_post.get("exists") and not _post.get("healthy")))
+                if _base_unstable and (r is None or r.returncode != 0):
+                    if _attempts >= 3:
+                        _stderr = (r.stderr if r is not None else "git exec failed") or ""
+                        log.warning(f"repogit fetch failed {repo_key}: base unstable: "
+                                    f"{_stderr[:300]}")
+                        _fail("fetch", r, _stderr)
+                        return None
+                    continue
                 if r is None or r.returncode != 0:
+                    _stderr = (r.stderr if r is not None else "git exec failed") or ""
+                    # Issue #5440 兜底：格式检出未知但 fetch 报 mismatched algorithms →
+                    # 按报错里的 server 格式清理重建后重试一次。
+                    _inferred_fmt = ""
+                    if "mismatched algorithms" in _stderr.lower():
+                        _inferred_fmt = object_format_from_mismatch_stderr(_stderr)
+                    if (_inferred_fmt and _inferred_fmt != _current_fmt
+                            and object_format_supported(_inferred_fmt) and not _healed):
+                        _healed = True
+                        _cleanup_for_mismatch(
+                            f"object_format_mismatch_fetch local={_current_fmt} "
+                            f"remote={_inferred_fmt}")
+                        # init/remote_add 失败已在 _init_bare_and_remote 内按真实 op 落现场
+                        # （如 GIT_OBJECT_FORMAT_UNSUPPORTED），此处直接返回，避免被 fetch
+                        # 失败覆盖成 GIT_FETCH_NETWORK。
+                        if not _init_bare_and_remote(_inferred_fmt):
+                            return None
+                        _current_fmt = _inferred_fmt
+                        # 清理重建后锁外重试 fetch（不在锁内做网络）
+                        continue
                     log.warning(f"repogit fetch failed {repo_key}: {_stderr[:300]}")
                     # Issue #3923：建树失败要能透传 git 原文与失败阶段（不落 not_configured）
                     _fail("fetch", r, _stderr)
                     return None
-            # Issue #6677：fetch 成功 = 该仓库推送凭据已被上游接受 → 清除失效状态。
-            _reflow_credential_success(repo_key)
-            # 空仓可运行：全新仓库（远端 0 分支）是合法初始态，不应被阻断。fetch 已
-            # 成功时由 _seed_empty_repo_base 内部确认 0 refs 后播种（探测失败不播种）。
-            _seeded_branch = _seed_empty_repo_base(
-                base, work_branch or "", repo_key=repo_key, event_seq=event_seq)
-            if _seeded_branch:
-                log.info(f"repo_base empty-repo seeded repo_key={repo_key} "
-                         f"branch={_seeded_branch}")
-            # Issue #3923：裸仓 HEAD 必须在 refs/heads/* 下。历史现场里 HEAD 被写成
-            # `ref: refs/remotes/origin/<baseline>`（远程跟踪引用），此后每次
-            # `git worktree add` 都必然 `fatal: HEAD not found below refs/heads!`。
-            # 建树前先校验并自愈，避免把 git 侧故障带进归因阶段。
-            # Issue #5056：与 ensure_issue_worktree 共用同一解析入口，双缺失显式失败。
-            try:
-                _resolved, _req, _reason = _resolve_base_branch(
-                    base, token, repo_key, env_work_branch=work_branch,
-                    issue_id=str(issue_num or ""))
-            except WorkspaceBaselineUnavailableError as _bu:
-                _mark_baseline_unavailable(repo_key, issue_num=issue_num,
-                                           agent_type=agent_type, err=_bu)
-                return None
-            if _resolution_out is not None:
-                # #5056 复审：把已解析结果回填给 ensure_issue_worktree，避免二次解析。
-                _resolution_out.append((_resolved, _req, _reason))
-            _head = ensure_bare_head(
-                base, _resolved, token=token,
-                repo_key=repo_key, stage="ensure_repo_base")
-            if not _head.get("ok"):
-                log.warning(f"repogit bare HEAD unusable {repo_key}: {_head.get('detail', '')}")
-            elapsed = round(time.time() - _t0, 3)
-            _done_bytes = repo_base_scale(base).get("repo_bytes")
-            log.info(f"repo_base done repo_key={repo_key} elapsed={elapsed}s git_exit=0 "
-                     f"repo_bytes={_done_bytes if _done_bytes is not None else '-'}")
-            _repo_base_event_log(event_seq, "done", repo_key, elapsed_sec=elapsed,
-                                 git_exit=0, repo_bytes=_done_bytes)
-            return base
-        except Exception as e:
-            elapsed = round(time.time() - _t0, 3)
-            _exc_bytes = repo_base_scale(base).get("repo_bytes")
-            # Issue #6132：本机磁盘/容量异常（ENOSPC 等）不得冒充网络类。
-            _exc_code = GIT_DISK_FULL if capacity_errno_reason(str(e)) else GIT_FETCH_NETWORK
-            log.warning(f"repogit ensure_repo_base failed {repo_key}: {e}")
-            log.warning(f"repo_base fail repo_key={repo_key} op=exception elapsed={elapsed}s "
-                        f"error_code={_exc_code} repo_bytes={_exc_bytes if _exc_bytes is not None else '-'} "
-                        f"stderr={str(e)[:300]}")
-            _repo_base_event_log(event_seq, "fail", repo_key, op="exception",
-                                 elapsed_sec=elapsed, error_code=_exc_code,
-                                 repo_bytes=_exc_bytes, stderr=str(e)[:300])
-            # Issue #3923：异常兜底同样写失败现场，不得静默返回 None
-            _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, f"ensure_repo_base exception: {e}",
-                                     issue_num=issue_num, agent_type=agent_type,
-                                     error_code=_exc_code)
-            return None
+                # Issue #6677：fetch 成功 = 该仓库推送凭据已被上游接受 → 清除失效状态。
+                _reflow_credential_success(repo_key)
+                # 空仓可运行：全新仓库（远端 0 分支）是合法初始态，不应被阻断。fetch 已
+                # 成功时由 _seed_empty_repo_base 内部确认 0 refs 后播种（探测失败不播种）。
+                _seeded_branch = _seed_empty_repo_base(
+                    base, work_branch or "", repo_key=repo_key, event_seq=event_seq)
+                if _seeded_branch:
+                    log.info(f"repo_base empty-repo seeded repo_key={repo_key} "
+                             f"branch={_seeded_branch}")
+                # Issue #3923：裸仓 HEAD 必须在 refs/heads/* 下。历史现场里 HEAD 被写成
+                # `ref: refs/remotes/origin/<baseline>`（远程跟踪引用），此后每次
+                # `git worktree add` 都必然 `fatal: HEAD not found below refs/heads!`。
+                # 建树前先校验并自愈，避免把 git 侧故障带进归因阶段。
+                # Issue #5056：与 ensure_issue_worktree 共用同一解析入口，双缺失显式失败。
+                try:
+                    _resolved, _req, _reason = _resolve_base_branch(
+                        base, token, repo_key, env_work_branch=work_branch,
+                        issue_id=str(issue_num or ""))
+                except WorkspaceBaselineUnavailableError as _bu:
+                    _mark_baseline_unavailable(repo_key, issue_num=issue_num,
+                                               agent_type=agent_type, err=_bu)
+                    return None
+                if _resolution_out is not None:
+                    # #5056 复审：把已解析结果回填给 ensure_issue_worktree，避免二次解析。
+                    _resolution_out.append((_resolved, _req, _reason))
+                _head = ensure_bare_head(
+                    base, _resolved, token=token,
+                    repo_key=repo_key, stage="ensure_repo_base")
+                if not _head.get("ok"):
+                    log.warning(f"repogit bare HEAD unusable {repo_key}: {_head.get('detail', '')}")
+                elapsed = round(time.time() - _t0, 3)
+                _done_bytes = repo_base_scale(base).get("repo_bytes")
+                log.info(f"repo_base done repo_key={repo_key} elapsed={elapsed}s git_exit=0 "
+                         f"repo_bytes={_done_bytes if _done_bytes is not None else '-'}")
+                _repo_base_event_log(event_seq, "done", repo_key, elapsed_sec=elapsed,
+                                     git_exit=0, repo_bytes=_done_bytes)
+                return base
+    except Exception as e:
+        elapsed = round(time.time() - _t0, 3)
+        _exc_bytes = repo_base_scale(base).get("repo_bytes")
+        # Issue #6132：本机磁盘/容量异常（ENOSPC 等）不得冒充网络类。
+        _exc_code = GIT_DISK_FULL if capacity_errno_reason(str(e)) else GIT_FETCH_NETWORK
+        log.warning(f"repogit ensure_repo_base failed {repo_key}: {e}")
+        log.warning(f"repo_base fail repo_key={repo_key} op=exception elapsed={elapsed}s "
+                    f"error_code={_exc_code} repo_bytes={_exc_bytes if _exc_bytes is not None else '-'} "
+                    f"stderr={str(e)[:300]}")
+        _repo_base_event_log(event_seq, "fail", repo_key, op="exception",
+                             elapsed_sec=elapsed, error_code=_exc_code,
+                             repo_bytes=_exc_bytes, stderr=str(e)[:300])
+        # Issue #3923：异常兜底同样写失败现场，不得静默返回 None
+        _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, f"ensure_repo_base exception: {e}",
+                                 issue_num=issue_num, agent_type=agent_type,
+                                 error_code=_exc_code)
+        return None
 
 def ensure_repo_base_multi(linked_repos: list, token: str = "", env: dict = None) -> dict:
     """批量初始化多个关联仓库的 bare mirror（Issue #242）。
@@ -4306,15 +4327,17 @@ def _refresh_local_mirror(repo_key: str, token: str = "",
     base = repo_base_dir(repo_key)
     if not base or not os.path.isdir(base):
         return False
+    # fetch 在锁外执行：同一 base 的并发 fetch 允许（git 自身按 ref 加锁，不会互相
+    # 截断），锁只保护紧随其后的 `remote set-head` 本地元数据写入。
+    r = _run_git_retry(
+        ["-C", base, "fetch", "--prune", "origin",
+         "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
+        token=token, timeout=timeout)
+    if r is None or r.returncode != 0:
+        log.warning(f"work_branch: refresh mirror failed repo={repo_key}: "
+                    f"{(r.stderr if r else 'git exec failed')[:200]}")
+        return False
     with _repo_lock(base):
-        r = _run_git_retry(
-            ["-C", base, "fetch", "--prune", "origin",
-             "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
-            token=token, timeout=timeout)
-        if r is None or r.returncode != 0:
-            log.warning(f"work_branch: refresh mirror failed repo={repo_key}: "
-                        f"{(r.stderr if r else 'git exec failed')[:200]}")
-            return False
         _run_git(["-C", base, "remote", "set-head", "origin", "--auto"],
                  token=token, timeout=60)
     _mark_mirror_fresh(repo_key)
@@ -10387,21 +10410,26 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
         if not _pr_head_sha:
             _pr_head_available = False
             _pr_head_reason = _pr_head_reason or "pr_head_unresolved"
+    # Issue #5241：PR head 提交对象拉取（远端 fetch + 本地对象/ref 写）是锁外重活，
+    # 移出 `_repo_lock` 临界区；进锁后再用本地 `cat-file` 复核对象仍可用，不可用则按
+    # 既有降级路径处理，不静默用 origin/main 冒充 PR head。
+    if _pr_head_available and _pr_head_sha:
+        _ph_avail = ensure_delivery_commit(
+            base, _pr_head_sha, ref=_pr_head_ref, pr_number=pr_number,
+            token=token, target_dir=base, repo_key=repo_key)
+        if _ph_avail.get("ok"):
+            _pr_head_mode = True
+        else:
+            _pr_head_available = False
+            _pr_head_reason = (_ph_avail.get("reason")
+                               or _pr_head_reason or "pr_head_unreachable")
     with _repo_lock(base):
         try:
-            # Issue #5241：PR head 提交对象必须在本地可用（fetch sha → ref →
-            # refs/pull/<n>/head），建分支/检出才有锚点；失败显式降级并记录原因，
-            # 不静默用 origin/main 冒充 PR head。
-            if _pr_head_available and _pr_head_sha:
-                _ph_avail = ensure_delivery_commit(
-                    base, _pr_head_sha, ref=_pr_head_ref, pr_number=pr_number,
-                    token=token, target_dir=base, repo_key=repo_key)
-                if _ph_avail.get("ok"):
-                    _pr_head_mode = True
-                else:
-                    _pr_head_available = False
-                    _pr_head_reason = (_ph_avail.get("reason")
-                                       or _pr_head_reason or "pr_head_unreachable")
+            # 复核：锁外 fetch 后有并发建树/清理可能使 PR head 对象不再可用
+            if _pr_head_mode and not _object_reachable(base, _pr_head_sha, token=token):
+                _pr_head_mode = False
+                _pr_head_available = False
+                _pr_head_reason = _pr_head_reason or "pr_head_unreachable_after_lock"
             if _pr_head_available is not None and not _pr_head_mode:
                 _pr_head_unresolved_hint = (
                     f"PR #{pr_number} head 未能解析/拉取（{_pr_head_reason or 'unknown'}）；"
