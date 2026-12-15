@@ -784,14 +784,18 @@ function buildSurveyData() {
 // 只取身份不建号不落会话）；回调重定向回本页并带 verify_token 参数。
 function startVerify() {
   verifying.value = true
-  fetch('/api/auth/login/' + encodeURIComponent(form.fAccountType) + '?mode=verify&popup=true', {
+  // 当前页跳转（非弹窗）：授权完成后回调 302 回本页带 verify_token，
+  // onMounted 读取并锁定——弹窗模式需要 postMessage 协议，申请页不做。
+  fetch('/api/auth/login/' + encodeURIComponent(form.fAccountType) + '?mode=verify', {
     headers: { 'Content-Type': 'application/json' },
   })
     .then((r) => r.json())
     .then((d) => {
-      if (d && d.redirect_url) window.open(d.redirect_url, '_blank')
-      else showToast(t('err_verify_start'))
-      verifying.value = false
+      if (d && d.redirect_url) window.location.href = d.redirect_url
+      else {
+        verifying.value = false
+        showToast(t('err_verify_start'))
+      }
     })
     .catch(() => {
       verifying.value = false
