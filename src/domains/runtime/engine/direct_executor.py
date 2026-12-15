@@ -33,6 +33,23 @@ from src.domains.runtime.engine.repogit import (
     record_qa_delivery_env_build_failed,
 )
 
+def _terminal_side_write(fn, *args, **kwargs):
+    """Run a terminal side-write; a DB write lock must not turn a finished task
+    into a crash. update_task_status journals the terminal task/event write, so
+    dropping this payload on a lock loses only logs/config, and the replay still
+    converges the event. Non-lock errors keep the existing behavior.
+    """
+    try:
+        return fn(*args, **kwargs)
+    except Exception as e:
+        from src.domains.runtime.engine.service import _is_db_locked
+        if _is_db_locked(e):
+            log.warning(f"Exec agent: terminal side-write skipped on db lock "
+                        f"({getattr(fn, '__name__', fn)}): {e}")
+            return None
+        raise
+
+
 def _elapsed_ms_since(started_at) -> int | None:
     """ISO started_at → 当前耗时毫秒；无法解析返回 None（Issue #6009 失败日志）。"""
     if not started_at:
@@ -102,14 +119,14 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
             agent_type=agent_type or "qa", log_prefix="Exec agent: ")
         try:
             from src.api.event_store import update_event_complete
-            update_event_complete(seq, "failed", exit_code=1,
-                                  completed_at=datetime.now(timezone.utc).isoformat(),
-                                  result=_msg)
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
                 update_task_status(task_id, "failed", exit_code=1, result_text=_msg)
             else:
                 _update_direct_task(seq, "failed", exit_code=1, result_text=_msg)
+            _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                 completed_at=datetime.now(timezone.utc).isoformat(),
+                                 result=_msg)
         except Exception as _fe:
             log.warning(f"Exec agent: report workspace baseline block failed: {_fe}")
     except Exception as e:
@@ -120,15 +137,15 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         try:
             from src.api.event_store import update_event_complete
             from src.domains.runtime.agents.failure_info import failure_info_from_exception
-            update_event_complete(seq, "failed", exit_code=1,
-                                  completed_at=datetime.now(timezone.utc).isoformat(),
-                                  result=f"执行崩溃：{e}",
-                                  failure_info=failure_info_from_exception(e, _tb))
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
                 update_task_status(task_id, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
             else:
                 _update_direct_task(seq, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
+            _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                 completed_at=datetime.now(timezone.utc).isoformat(),
+                                 result=f"执行崩溃：{e}",
+                                 failure_info=failure_info_from_exception(e, _tb))
         except Exception:
             pass
     finally:
@@ -1820,10 +1837,11 @@ if (_delivery_ctx or _pr_num) else "",
     else:
         _update_direct_task(seq, new_status, exit_code=exit_code,
                             result_text=result_text, errors=_fail_errors_json)
-    update_event_config(seq, inst_name, skill_name, started_at)
-    update_event_complete(seq, _event_status, exit_code=exit_code, duration=duration,
-                          agent_logs=agent_logs, completed_at=completed_at, result=result_text,
-                          task_id=task_id or "", failure_info=_failure_info_arg)
+    _terminal_side_write(update_event_config, seq, inst_name, skill_name, started_at)
+    _terminal_side_write(update_event_complete, seq, _event_status, exit_code=exit_code,
+                         duration=duration, agent_logs=agent_logs, completed_at=completed_at,
+                         result=result_text, task_id=task_id or "",
+                         failure_info=_failure_info_arg)
     log.info(f"Exec agent: seq={seq} -> {new_status}, duration={duration}s, logs={len(agent_logs)}, result={result_text[:80]}\n")
 
     # Issue #242: coding agent 成功完成后，向关联仓库提交 PR（direct 模式）

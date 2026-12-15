@@ -15,7 +15,7 @@ from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, field_validator, model_validator
 from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
                            require_org_member, require_runtime_owner_or_admin,
-                           get_current_user_or_api_key)
+                           require_runtime_read, get_current_user_or_api_key)
 from src.api.auth_caps import is_worker_or_api_key
 from src.domains.runtime.engine.health import apply_runtime_state
 from src.kernel.config import log
@@ -43,8 +43,8 @@ from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_sec
 # Issue #4422（A 档止血）：worker 端点按 task_id 取数的对象级归属校验
 # （凭据 ↔ 任务 runtime/owner 双锚，fail-closed；详见 task_access.py 模块注释）。
 from src.domains.runtime.task_access import (
-    engine_visible, ensure_task_access, ensure_task_user_access, load_user_visibility,
-    task_visible,
+    engine_visible, ensure_session_runtime_read, ensure_task_access,
+    ensure_task_user_access, load_user_visibility, task_visible,
 )
 # Issue #1982 复审：spawn_failed 独立计数兜底阈值——连续 N 次 spawn_failed（资源类
 # 环境故障长期不恢复）后心跳降级 healthy=0 并在 probe_error 附修复指引；
@@ -2159,13 +2159,16 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
         s.update(_payload)
 
 
-@router.get("/admin/machine-health/{runtime_id}", operation_id="runtime_machine_health_detail", summary="Single runtime health detail", description="Health detail for a single engine. Issue #498: includes health_abnormal/health_reason (unified verdict), failed_tasks_effective (decayed-window failures) and last_failure_at for self-heal observability.")
-def machine_health_detail(runtime_id: int, user: dict = Depends(require_no_session_token)):
+@router.get("/admin/machine-health/{runtime_id}", operation_id="runtime_machine_health_detail", summary="Single runtime health detail", description="Health detail for a single engine. Issue #498: includes health_abnormal/health_reason (unified verdict), failed_tasks_effective (decayed-window failures) and last_failure_at for self-heal observability. Issue #6770: a worker session (tk_) reads only the runtime its own task runs on.")
+def machine_health_detail(runtime_id: int, user: dict = Depends(require_runtime_read)):
     """获取单个引擎的健康度详情。
 
     Issue #1104（契约 AT-RNT-52）：详情语义——不存在的 runtime_id 返回 404
     （统一错误结构），不再回退 get_health_score 现算通路返回 200 全量结构。
+    Issue #6770：worker 会话先校验目标 runtime 与会话自身任务一致（跨 runtime → 403），
+    再走存在性校验，避免会话 token 读他机健康。
     """
+    ensure_session_runtime_read(user, runtime_id)
     with _domain_cursor("runtime") as c:
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
@@ -4192,8 +4195,8 @@ def _runtime_scope_visible(runtime_row, vis: dict) -> bool:
     return engine_visible(runtime_row[0], runtime_row[1], vis)
 
 
-@router.get("/runtimes/{runtime_id}/tasks", operation_id="runtime_tasks_list", summary="List runtime tasks", description="Tasks of a device (front-end device view).")
-def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_no_session_token),
+@router.get("/runtimes/{runtime_id}/tasks", operation_id="runtime_tasks_list", summary="List runtime tasks", description="Tasks of a device (front-end device view). Issue #6770: a worker session (tk_) may read the whole-device view of the runtime its own task runs on; other devices stay denied.")
+def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_runtime_read),
                              status: str = "",
                              limit: int = Query(50, ge=1, le=500, description="最多返回条数，1-500"),
                              repo: str = ""):
@@ -4201,7 +4204,10 @@ def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_no_session_
 
     Issue #4846：runtime_id=0 的终态任务按事件侧引擎归属兜底计入——
     no-progress 重派后未被认领、sweeper 收口 failed 的任务不再从设备视图消失。
+    Issue #6770：worker 会话只读其自身任务所在 runtimes 的整机视图
+    （`ensure_session_runtime_read` 先拦截跨 runtime），用户身份仍走账户级过滤。
     """
+    worker_device_view = ensure_session_runtime_read(user, runtime_id)
     clauses: list = []
     params: list = []
     vis = load_user_visibility(user)
@@ -4235,11 +4241,12 @@ def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_no_session_
         from src.kernel.issue_ident import event_seq_domain_fields
         tasks = []
         for r in c.fetchall():
-            if not scope_visible and not task_visible({
-                "user_id": r[12], "account": r[13], "repo_key": r[1],
-                "has_runtime": r[16] is not None,
-                "runtime_credential_id": r[14], "host_name": r[15],
-            }, vis):
+            if (not worker_device_view and not scope_visible
+                    and not task_visible({
+                        "user_id": r[12], "account": r[13], "repo_key": r[1],
+                        "has_runtime": r[16] is not None,
+                        "runtime_credential_id": r[14], "host_name": r[15],
+                    }, vis)):
                 continue
             tasks.append(
                 {"id": r[0], "repo_key": r[1], "agent_type": r[2], "skill": r[3],

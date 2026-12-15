@@ -3241,7 +3241,13 @@ class A2ABaseShaResolveBody(BaseModel):
                     "of this Issue is backfilled with the resolved snapshot.")
     pr_number: int | str | None = Field(
         default=None,
-        description="Optional PR anchor; its base.sha is the first resolution source.")
+        description="Optional PR anchor; its base.sha is the first resolution source. "
+                    "0 / empty means 'no PR' (build card) and resolves via target branch.")
+    task_id: str = Field(
+        default="",
+        description="Optional execution task anchor. When set, the task's issue/event "
+                    "is used for backfill and the response reports runtime readiness "
+                    "(commit binding) separately from base-sha resolution.")
     target_branch: str = Field(
         default="",
         description="Target branch; its remote tip is used when PR base.sha is absent.")
@@ -4311,9 +4317,9 @@ def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
                 c.execute(
                     "SELECT seq, payload, issue_id FROM events WHERE repo_key=? "
                     "AND event_type='a2a_event' "
-                    "AND (issue_id=? OR issue_id LIKE ? ESCAPE '\\') "
+                    "AND (issue_id=? OR issue_id LIKE ? ESCAPE '|') "
                     "ORDER BY seq DESC",
-                    (repo_key, f"#pr_{pr_query}", f"#pr_{pr_query}\\_%"))
+                    (repo_key, f"#pr_{pr_query}", f"#pr|_{pr_query}|_%"))
                 row = next(
                     ((_seq, _payload)
                      for _seq, _payload, _iid in c.fetchall()
@@ -4335,6 +4341,32 @@ def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
     return {"seq": int(row[0] or 0), "payload": payload}
 
 
+def _a2a_task_anchor(task_id: str) -> dict:
+    """Issue #6771：执行任务卡的锚点（repo/issue/event）。
+
+    执行任务卡没有 issue/PR 号可传时，用 task_id 反查所属需求与派发事件，使 base
+    解析出口对「执行任务」形态同样可用。
+    """
+    tid = str(task_id or "").strip()
+    if not tid:
+        return {}
+    from src.kernel.session_manager import db_lock
+    try:
+        with db_lock:
+            c = _runtime_db().cursor()
+            c.execute(
+                "SELECT repo_key, issue_id, agent_type, event_seq FROM agent_tasks "
+                "WHERE id=? LIMIT 1", (tid,))
+            row = c.fetchone()
+    except Exception as e:  # noqa: BLE001 - 反查失败按无锚点处理，解析仍按入参继续
+        log.warning(f"A2A base-sha resolve: task anchor lookup failed task={tid}: {e}")
+        return {}
+    if not row:
+        return {}
+    return {"repo_key": str(row[0] or ""), "issue_id": str(row[1] or ""),
+            "agent_type": str(row[2] or ""), "event_seq": int(row[3] or 0)}
+
+
 @router.post("/api/a2a/base-sha/resolve",
              operation_id="a2a_base_sha_resolve", tags=["a2a"],
              summary="Resolve target base sha for a dispatch card (Issue #6609)",
@@ -4347,7 +4379,9 @@ def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
 def a2a_base_sha_resolve_endpoint(request: Request,
                                   body: A2ABaseShaResolveBody,
                                   user: dict | None = Depends(get_user_or_none)):
-    from src.domains.runtime.engine.a2a_sha_authority import resolve_target_base_sha
+    from src.domains.runtime.engine.a2a_sha_authority import (
+        normalize_pr_ref, resolve_target_base_sha,
+    )
     from src.kernel.sha_snapshot import (
         SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD,
         SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
@@ -4365,8 +4399,10 @@ def a2a_base_sha_resolve_endpoint(request: Request,
             400, reason_code="invalid_issue", retryable=True,
             message="issue_number must be a plain number (e.g. '1') or a platform "
                     "issue ident (alnum, no '#', no spaces, <= 32 chars)")
-    _pr_query = str(body.pr_number or "").strip().lstrip("#")
-    if _pr_query and (not _pr_query.isdigit() or int(_pr_query) <= 0):
+    # Issue #6771：建 PR 卡带 pr_number=0（无现存 PR），0 不是真实 PR——
+    # 归一为空后按目标分支 tip 解析，不再以 invalid_pr 拒绝这条闭环出口。
+    _pr_query = normalize_pr_ref(body.pr_number)
+    if _pr_query and not _pr_query.isdigit():
         raise _a2a_http_error(
             400, reason_code="invalid_pr", retryable=True,
             message="pr_number must be a positive PR number (e.g. '123')")
@@ -4404,6 +4440,21 @@ def a2a_base_sha_resolve_endpoint(request: Request,
                 message="无权解析该仓库的 A2A 目标 base sha")
     else:
         _authorize_a2a(request, repo_key)
+
+    # Issue #6771：执行任务卡用 task_id 反查需求/派发事件；锚点仓库必须与入参一致，
+    # 防止把一个仓库的任务绑定解析到另一个仓库。
+    _task_id = str(body.task_id or "").strip()
+    _task_anchor = _a2a_task_anchor(_task_id) if _task_id else {}
+    if _task_anchor:
+        _anchor_repo = str(_task_anchor.get("repo_key") or "")
+        if _anchor_repo and _anchor_repo != repo_key:
+            raise _a2a_http_error(
+                400, reason_code="task_repo_mismatch", retryable=False,
+                message="task_id 所属仓库与 repository 不一致")
+        if not _issue_query:
+            _issue_query = str(_task_anchor.get("issue_id") or "").strip().lstrip("#")
+        if _event_seq <= 0:
+            _event_seq = int(_task_anchor.get("event_seq") or 0)
 
     _target = _a2a_base_sha_latest_event(repo_key, _issue_query, _pr_query, _event_seq)
     _target_payload = (_target or {}).get("payload") or {}
@@ -4461,18 +4512,53 @@ def a2a_base_sha_resolve_endpoint(request: Request,
 
     _sha = str(resolved.get(SNAPSHOT_FIELD) or "").strip()
     _error = str(resolved.get(SNAPSHOT_ERROR_FIELD) or "").strip()
-    return {"ok": bool(_sha), "repository": repository, "repo_key": repo_key,
-            "issue_number": _issue_query, "pr_number": _pr_query,
-            "target_branch": _target_branch or _existing_ref,
-            SNAPSHOT_FIELD: _sha,
-            SNAPSHOT_REF_FIELD: str(resolved.get(SNAPSHOT_REF_FIELD) or ""),
-            SNAPSHOT_SOURCE_FIELD: str(resolved.get(SNAPSHOT_SOURCE_FIELD) or ""),
-            SNAPSHOT_AT_FIELD: str(resolved.get(SNAPSHOT_AT_FIELD) or ""),
-            SNAPSHOT_ERROR_FIELD: _error, "error": _error,
-            SNAPSHOT_UNRESOLVED_FIELD: bool(
-                resolved.get(SNAPSHOT_UNRESOLVED_FIELD)),
-            "event_seq": _backfill_seq, "backfilled": _backfilled,
-            "pr_base_sha_error": _pr_error}
+    # Issue #6771：base sha 解析成功只代表「规范/基线 ready」，不等于「运行环境
+    # ready」。携 task_id 时回读 commit binding，单独给出环境就绪判定。
+    _runtime = {}
+    if _task_id:
+        try:
+            from src.domains.runtime.engine.commit_binding import commit_binding_view
+            _cb = commit_binding_view(
+                _task_id, repo_key=repo_key, issue_id=_issue_query,
+                agent_type=str(_task_anchor.get("agent_type") or ""))
+            _runtime = {
+                "runtime_binding": str(_cb.get("runtime_binding") or "unverified"),
+                "runtime_binding_reason": str(_cb.get("runtime_binding_reason") or ""),
+                "runtime_binding_recovery": str(
+                    _cb.get("runtime_binding_recovery") or ""),
+                "workspace_id": str(_cb.get("workspace_id") or ""),
+                "task_sha": str(_cb.get("task_sha") or ""),
+            }
+        except Exception as e:  # noqa: BLE001 - 读回失败按未就绪上报，不阻断 base 解析
+            log.warning(f"A2A base-sha resolve: binding readback failed "
+                        f"task={_task_id}: {e}")
+            _runtime = {
+                "runtime_binding": "unverified",
+                "runtime_binding_reason": "commit_binding_read_error",
+                "runtime_binding_recovery": "",
+                "workspace_id": "", "task_sha": "",
+            }
+    out = {"ok": bool(_sha), "repository": repository, "repo_key": repo_key,
+           "issue_number": _issue_query, "pr_number": _pr_query,
+           "target_branch": _target_branch or _existing_ref,
+           # spec_ready：目标 base 已确定；与 environment_ready 相互独立。
+           "spec_ready": bool(_sha),
+           SNAPSHOT_FIELD: _sha,
+           SNAPSHOT_REF_FIELD: str(resolved.get(SNAPSHOT_REF_FIELD) or ""),
+           SNAPSHOT_SOURCE_FIELD: str(resolved.get(SNAPSHOT_SOURCE_FIELD) or ""),
+           SNAPSHOT_AT_FIELD: str(resolved.get(SNAPSHOT_AT_FIELD) or ""),
+           SNAPSHOT_ERROR_FIELD: _error, "error": _error,
+           SNAPSHOT_UNRESOLVED_FIELD: bool(
+               resolved.get(SNAPSHOT_UNRESOLVED_FIELD)),
+           "event_seq": _backfill_seq, "backfilled": _backfilled,
+           "pr_base_sha_error": _pr_error}
+    if _task_id:
+        out.update(_runtime)
+        # environment_ready 唯一依据 commit binding 的 verified 判定：调度成功 /
+        # base 可解析都不足以证明任务工作区已绑定且可提交。
+        out["environment_ready"] = (
+            _runtime.get("runtime_binding") == "verified")
+    return out
 
 
 def _a2a_repo_fallback_check(repo_key: str, user_hint: dict | None = None) -> str:

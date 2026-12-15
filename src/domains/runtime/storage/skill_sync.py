@@ -301,15 +301,24 @@ def _sync_skills_to_db(data: dict) -> int:
                     _raw_old_display = "" if old_display is None else str(old_display)
                     target_display = (source_display if not _raw_old_display.strip()
                                       else _raw_old_display)
+                    # Issue #6776：官方 overview 由维护态批量脚本直写 description；同步
+                    # 只做空值回填（与 display_name #3855 同口径），否则每 30 分钟同步
+                    # 都会把批量生成的概述改回 skill-description.json。
+                    target_desc = (old_desc if (old_desc is not None and str(old_desc).strip())
+                                   else description)
                     # 一级变更时才重置二级（一级未变且来源未给二级时保留旧二级，
-                    # 避免「未命中不覆盖旧值」与跨父级脏数据两种问题）
+                    # 避免「未命中不覆盖旧值」与跨父级脏数据两种问题）。
+                    # 分类归属边界（Issue #6776）：official 的 cat_l1/l2 以本同步源与
+                    # skill_category_cutover 的官方映射为准，批量概览脚本写入的 official
+                    # 分类会在下次同步/进程重启后被权威映射覆盖，故脚本只把分类当作
+                    # 生成建议，不承诺其长期留存。
                     from src.kernel.category import sync_category_target  # noqa: PLC0415
                     l1_id, l2_id = sync_category_target(new_l1, new_l2, old_l1, old_l2)
                     # Issue #2761：只补 auto 标签，保留既有 manual 标签
                     new_tags = (encode_tags(merge_tags(old_tags, tag_items))
                                 if "tags" in info else (old_tags or ""))
                     fp_nonempty = old_fp and old_fp != ""
-                    changed = (old_display != target_display or old_desc != description
+                    changed = (old_display != target_display or old_desc != target_desc
                                or old_agent != agent_type or old_sub != sub_scene
                                or old_cat != category_id
                                or int(old_l1 or 0) != int(l1_id or 0)
@@ -320,13 +329,13 @@ def _sync_skills_to_db(data: dict) -> int:
                         if fp_nonempty:
                             c.execute(
                                 "UPDATE skill SET display_name=?, description=?, agent_type=?, sub_scene=?, category_id=?, cat_l1_id=?, cat_l2_id=?, tags=?, updated_at=datetime('now') WHERE skill_name=? AND scope='official'",
-                                (target_display, description, agent_type, sub_scene, category_id,
+                                (target_display, target_desc, agent_type, sub_scene, category_id,
                                  l1_id, l2_id, new_tags, skill_name)
                             )
                         else:
                             c.execute(
                                 "UPDATE skill SET display_name=?, description=?, agent_type=?, skill_path=?, sub_scene=?, category_id=?, cat_l1_id=?, cat_l2_id=?, tags=?, updated_at=datetime('now') WHERE skill_name=? AND scope='official'",
-                                (target_display, description, agent_type, skill_path_val, sub_scene,
+                                (target_display, target_desc, agent_type, skill_path_val, sub_scene,
                                  category_id, l1_id, l2_id, new_tags, skill_name)
                             )
                 else:

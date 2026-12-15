@@ -37,10 +37,36 @@ from src.api.deps import (get_current_user_or_api_key, get_user_or_none,
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
 
 from src.kernel.config import log
+from src.kernel.id_gen import uuid7_str
 from src.kernel.issue_ident import (
     native_issue_number, normalize_issue_ident, is_actionable_issue_number,
     is_synthetic_card_ident, synthetic_card_kind,
 )  # Issue #3055
+
+
+# A13 观测接入（架构守护 BLOCKED#2 整改 2026-11-28）：issues 写路径结果计数。
+# 四条新增写路径（评论写入/处置登记/介入建单/repush）各注册 result 维度 counter。
+# 注册失败降级 None 不阻断写路径；模式对齐 repogit.py:2066-2086 / delivery_verify.py:110-118。
+_issues_write_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    from prometheus_client import Counter as _PC_issues
+    from src.domains.insight import public as _obs_public_issues
+    _issues_write_total = _PC_issues(
+        "grape_runtime_issues_write_total",
+        "issues write-path outcomes by path and result (A13)",
+        ["path", "result"], registry=_obs_public_issues.prometheus_registry())
+except Exception as _e_issues_metrics:  # noqa: BLE001
+    _issues_write_total = None
+    log.warning(f"issues write counter unavailable: {type(_e_issues_metrics).__name__}: {_e_issues_metrics}")
+
+
+def _metrics_write_inc(path: str, result: str) -> None:
+    """A13: bump issues write-path counter; silently skip if counter unavailable."""
+    if _issues_write_total is not None:
+        try:
+            _issues_write_total.labels(path=path, result=result).inc()
+        except Exception:
+            pass
 
 
 class _OwnedCursor:
@@ -484,41 +510,483 @@ def _pr_card_review_map(rows: list) -> dict:
     return out
 
 
-def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
-    """查 PR 订阅事件（issue_id LIKE '#pr_%'），按 PR 号聚合为伪卡片。"""
+# Issue #6789：失败事件的判定口径。事件 status 落 `failed`；运行时任务可能先超时
+# 再回报 failed，故两份终态都算「失败」，处置登记以 events.seq 为单位。
+_PR_FAILURE_STATUSES = ("failed", "timeout_failed")
+# 处置动作白名单；建单动作白名单见 `_PR_ISSUE_CREATING_ACTIONS`。
+_PR_DISPOSITION_ACTIONS = ("mark_disposed",)
+# D1: action codes are stable identifiers; frontend maps to i18n keys
+# (pr_intervention.action_<code>).  Server no longer emits localized text.
+_PR_ACTION_CODES = (
+    "verify_merged", "investigate_schedule", "mark_disposed", "retry", "modify_request",
+)
+# 走建单/派工的动作：其余动作只登记处置，不产生新需求。
+_PR_ISSUE_CREATING_ACTIONS = ("verify_merged", "investigate_schedule", "retry", "modify_request")
+
+
+def _pr_event_is_failure(ev: dict) -> bool:
+    return str(ev.get("status") or "") in _PR_FAILURE_STATUSES
+
+
+def _pr_failure_reason(ev: dict) -> str:
+    """从事件 failure_info 或 result 提取可读失败摘要，并复用 Issue 正文脱敏工具打码。
+
+    摘要会随诊断下发并写入介入单描述，故在服务端单点脱敏；调用方拿到的已是
+    脱敏后的文本，不再承担脱敏责任。
+    """
+    _reason = ""
+    _fi = ev.get("failure_info") or {}
+    if isinstance(_fi, dict):
+        for _k in ("reason", "message", "error", "detail", "summary"):
+            _v = _fi.get(_k)
+            if _v:
+                _reason = str(_v)[:500]
+                break
+    if not _reason:
+        _raw = str(ev.get("result") or "").strip()
+        if not _raw:
+            return ""
+        try:
+            import json as _json
+            _obj = _json.loads(_raw)
+            if isinstance(_obj, dict):
+                for _k in ("conclusion", "reason", "message", "error", "summary"):
+                    if _obj.get(_k):
+                        _reason = str(_obj[_k])[:500]
+                        break
+        except Exception:
+            pass
+        if not _reason:
+            _reason = _raw[:500]
+    try:
+        from src.domains.insight.public import redact_issue_text
+        return redact_issue_text(_reason, 500)
+    except Exception:
+        # 脱敏工具不可用时不外发原文，退回占位符以防敏感内容泄露。
+        return "<redacted>"
+
+
+def _pr_json_dict(raw) -> dict:
+    """把事件 payload/result 的 JSON 文本解析成 dict；非 JSON/非对象返回空 dict。"""
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        import json as _json
+        _obj = _json.loads(raw) if isinstance(raw, str) else raw
+        return _obj if isinstance(_obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _pr_versions_from_event(payload, result, summary="") -> dict:
+    """从事件 payload/result/summary 提取目标版本与受审版本（head sha 口径）。
+
+    目标版本 = 该事件实际派发/待验证的 PR head，受审版本 = QA 实际审过的 head。
+    派发锚点以 `_review_head_sha`（QA 派发落库的被审 head）与 `head_sha` /
+    `delivery_sha` 为准，QA 完成回写的 `reviewed_head_sha` 优先作为受审版本；
+    PR 生命周期事件的 `pull_request.head.sha` 兜底。均缺失时返回空串，由调用方
+    标未知，不臆造版本。
+    """
+    _p = _pr_json_dict(payload)
+    _r = _pr_json_dict(result)
+    _pr_obj = _p.get("pull_request") or _p.get("merge_request") or {}
+    _pr_head = ""
+    if isinstance(_pr_obj, dict):
+        _head_obj = _pr_obj.get("head") if isinstance(_pr_obj.get("head"), dict) else {}
+        _pr_head = str(_head_obj.get("sha") or _pr_obj.get("sha") or "")
+    _target = (_p.get("head_sha") or _p.get("delivery_sha") or _p.get("_review_head_sha")
+               or _p.get("review_head_sha") or _p.get("_qa_verdict_head_sha")
+               or _p.get("target_version") or _p.get("_qa_verdict_live_head_sha")
+               or _pr_head or _r.get("target_version") or _r.get("head_sha") or "")
+    _reviewed = (_p.get("reviewed_head_sha") or _p.get("_reviewed_head_sha")
+                 or _p.get("_qa_verdict_head_sha") or _p.get("reviewed_version")
+                 or _r.get("reviewed_version") or _r.get("reviewed_head_sha") or "")
+    if not _target and not _reviewed:
+        _from_text = _pr_versions_from_text(summary, result)
+        _target = _from_text
+    return {"target_version": str(_target or ""), "reviewed_version": str(_reviewed or "")}
+
+
+def _pr_versions_from_text(*texts) -> str:
+    """从结论文本提取 head sha（兜底：事件无结构化版本字段时）。"""
+    import re as _re
+    _pat = _re.compile(
+        r"\b(?:commit|head(?:\s*sha)?|sha|被审\s*head)\s*[:=]?\s*([0-9a-f]{7,64})\b",
+        _re.IGNORECASE)
+    for _t in texts:
+        if not _t:
+            continue
+        _m = _pat.search(str(_t))
+        if _m:
+            return _m.group(1)
+    return ""
+
+
+def _pr_event_version(ev: dict) -> str:
+    """事件代表的 PR head 版本：优先目标/派发 head，其次 QA 回写的受审 head。"""
+    _v = (ev or {}).get("_ver") or {}
+    return str(_v.get("target_version") or _v.get("reviewed_version") or "").strip()
+
+
+def _same_commit(left: str, right: str) -> bool:
+    from src.kernel.sha_snapshot import same_commit
+    return same_commit(left, right)
+
+
+def _pr_event_pr_state(history: list[dict]) -> str:
+    """按 PR 订阅事件类型推导 PR 生命周期态；无 PR 类事件时返回空串（调用方标未知）。"""
+    _types = {str(e.get("event_type") or "").lower() for e in history}
+    if _types & {"pull_request_merged", "merge_request_merged"}:
+        return "merged"
+    if _types & {"pull_request_closed", "merge_request_closed"}:
+        return "closed"
+    if any(t.startswith(("pull_request", "merge_request")) for t in _types):
+        return "open"
+    return ""
+
+
+def _pr_failure_diagnosis(history: list[dict], task_map: dict, dispositions: list[dict],
+                          tickets: dict, intervention_info: dict, scene_name_fn,
+                          scene_filter: str = "", event_seq: int = 0) -> dict:
+    """组装单 PR 的只读诊断事实与建议动作。
+
+    入参均为 `_query_pr_subscription_events` 已在同一读事务内取好的数据：
+    - history：该 PR 的事件（seq DESC）；
+    - task_map：seq → {status, started_at}（agent_tasks 最近一条）；
+    - dispositions：该 PR 的处置登记行；
+    - tickets：event_seq → 介入建单行；
+    - intervention_info：介入单号 → 其最近完成事件（结论/证据）。
+    `scene_filter` / `event_seq` 用于多场景、多轮失败时选定诊断对象（缺省取最新）。
+    无法核实的项写入 `unknown`，不臆造事实。
+    """
+    _failed = [e for e in history if _pr_event_is_failure(e)]
+    _failed.sort(key=lambda e: e.get("seq") or 0)
+    # 多场景/多轮失败：优先按显式选定的事件、其次按场景筛选，最后取最新失败轮次。
+    _selected = None
+    if event_seq:
+        _selected = next((e for e in _failed if int(e.get("seq") or 0) == int(event_seq)), None)
+    if _selected is None and scene_filter:
+        _scene_failed = [e for e in _failed if _pr_event_scene(e) == scene_filter]
+        if _scene_failed:
+            _selected = _scene_failed[-1]
+    if _selected is None:
+        _selected = _failed[-1] if _failed else None
+    _latest = _selected
+    _seq = int(_latest.get("seq") or 0) if _latest else 0
+    _disposed_seqs = {int(d.get("event_seq") or 0) for d in dispositions}
+    _undisposed = [e for e in _failed if int(e.get("seq") or 0) not in _disposed_seqs]
+    _task = (task_map.get(_seq) or {}) if _seq else {}
+    _started = None
+    if _task:
+        _started = bool(str(_task.get("started_at") or "").strip())
+    _state = _pr_event_pr_state(history)
+    _related = ""
+    for e in history:
+        _iss = str(e.get("issue_id") or "")
+        if _iss and not _iss.startswith("#pr_"):
+            _related = _iss.lstrip("#")
+            break
+    _ticket = tickets.get(_seq) or {}
+    _ticket_issue = str(_ticket.get("issue_number") or "")
+    _iv = intervention_info.get(_ticket_issue) or {}
+    _disposed_here = [d for d in dispositions if int(d.get("event_seq") or 0) == _seq]
+    _scene = _pr_event_scene(_latest) if _latest else ""
+    # 成功复核：该场景内失败事件之后存在 completed 事件（新轮次通过）才视为已有补验
+    # 证据；其他场景的 completed 不能证明本场景失败已补验。无场景信息时退回全量。
+    _has_verification = bool(_ticket_issue) or any(
+        int(e.get("seq") or 0) > _seq and str(e.get("status") or "") == "completed"
+        and (not _scene or _pr_event_scene(e) == _scene)
+        for e in history)
+    # 版本：分别取「已选失败事件的版本」与「历史里最新可核实的 PR head」。两者不一致
+    # 才说明失败后 PR 又推进了提交，此时重派旧版本无意义。
+    _failed_version = _pr_event_version(_latest) if _latest else ""
+    _current_version = ""
+    for e in sorted(history, key=lambda x: int(x.get("seq") or 0), reverse=True):
+        _current_version = _pr_event_version(e)
+        if _current_version:
+            break
+    _version_changed = bool(
+        _failed_version and _current_version
+        and not _same_commit(_failed_version, _current_version))
+    _unknown = []
+    if not _state:
+        _unknown.append("pr_status")
+    if not _related:
+        _unknown.append("related_issue_number")
+    if _started is None:
+        _unknown.append("task_started")
+    if not _latest:
+        _unknown.append("failure")
+    if not _failed_version:
+        _unknown.append("failed_version")
+    if not _current_version:
+        _unknown.append("current_version")
+    _facts = {
+        "pr_status": _state or "unknown",
+        "failed_version": _failed_version,
+        "current_version": _current_version,
+        "version_changed": _version_changed,
+        "related_issue_number": _related,
+        "failure_rounds": len(_failed),
+        "scene_id": _scene,
+        "scene_name": scene_name_fn(_scene) if _scene else "",
+        "event_seq": _seq,
+        "task_started": _started,
+        "failure_reason": _pr_failure_reason(_latest) if _latest else "",
+        "has_successful_verification": _has_verification,
+        "existing_disposition": (_disposed_here[0] if _disposed_here else None),
+        "existing_intervention_issue": _ticket_issue,
+        "existing_intervention_status": _iv.get("status") or "",
+        "existing_intervention_conclusion": _iv.get("conclusion") or "",
+        "existing_intervention_evidence": _iv.get("evidence") or "",
+        "undisposed_event_seqs": [int(e.get("seq") or 0) for e in _undisposed],
+        "failed_event_seqs": [int(e.get("seq") or 0) for e in _failed],
+    }
+    _suggestions = _pr_diagnosis_suggestions(_facts)
+    _summary = _pr_diagnosis_summary(_facts)
+    return {"facts": _facts, "unknown": _unknown, "summary": _summary,
+            "suggestions": _suggestions,
+            "disposed": bool(_failed) and not _undisposed,
+            "failure_events": [{
+                "seq": int(e.get("seq") or 0), "status": e.get("status"),
+                "title": e.get("title") or "", "created_at": e.get("created_at") or "",
+                "reason": _pr_failure_reason(e),
+                "disposed": int(e.get("seq") or 0) in _disposed_seqs,
+            } for e in _failed]}
+
+
+def _pr_event_scene(ev: dict) -> str:
+    """事件所属场景：伪 issue_id 优先，其次事件 scene_id。"""
+    _parsed = _parse_pr_pseudo_issue_id((ev or {}).get("issue_id"))
+    return (_parsed or {}).get("scene_id") or str((ev or {}).get("scene_id") or "")
+
+
+def _pr_diagnosis_summary(facts: dict) -> dict:
+    """Structured diagnosis summary (stable codes, no localized text).
+
+    Frontend builds the display string from these fields via i18n keys
+    ``pr_intervention.summary_*``.
+    """
+    _st = facts.get("pr_status") or "unknown"
+    _started = facts.get("task_started")
+    _rounds = facts.get("failure_rounds") or 0
+    if not _rounds:
+        return {"code": "no_failures", "pr_status": _st,
+                "task_started": _started, "failure_rounds": 0,
+                "has_undisposed": False}
+    return {"code": "has_failures", "pr_status": _st,
+            "task_started": _started, "failure_rounds": _rounds,
+            "has_undisposed": bool(facts.get("undisposed_event_seqs"))}
+
+
+def _pr_diagnosis_suggestions(facts: dict) -> list[dict]:
+    """按诊断事实给出动作清单；每个动作声明目标、执行场景、是否建单/派工与阻断原因。
+
+    D1: all text fields are stable codes; frontend maps to i18n keys
+    (pr_intervention.action_<code>, pr_intervention.target_<code>,
+    pr_intervention.blocked_<code>).
+
+    「对过期版本重派」的阻断口径：只在 PR 仍开放且版本未变化时允许重试；
+    已合入/已关闭/状态不可核实，或失败后 PR head 已推进（失败版本与当前版本
+    不一致）时，重试动作显式标注 blocked 并给出原因。
+    """
+    _st = facts.get("pr_status") or "unknown"
+    _scene = facts.get("scene_id") or ""
+    _started = facts.get("task_started")
+    _blocked_retry = ""
+    # 另提修改需求只受「PR 已关闭/状态不可核实/版本已变化」约束；已合入仍可另提
+    # 后续需求，故不沿用「已合入」的重试阻断。
+    _blocked_modify = ""
+    if _st == "merged":
+        _blocked_retry = "pr_merged"
+    elif _st == "closed":
+        _blocked_retry = "pr_closed"
+        _blocked_modify = "pr_closed_modify"
+    elif _st == "unknown":
+        _blocked_retry = "pr_unknown"
+        _blocked_modify = "pr_unknown_modify"
+    elif facts.get("version_changed"):
+        _blocked_retry = "version_changed"
+        _blocked_modify = "version_changed_modify"
+    out = []
+
+    def _add(action, creates_issue, dispatches, blocked=""):
+        out.append({
+            "action": action,
+            "target": "merged_version" if action in ("verify_merged", "retry") else "failure_events",
+            "scene_id": _scene, "creates_issue": creates_issue,
+            "dispatches": dispatches, "blocked": bool(blocked),
+            "blocked_reason": blocked,
+        })
+
+    if _st == "merged" and _started in (False, None):
+        _add("verify_merged", True, True)
+        _add("investigate_schedule", True, True)
+    elif _st == "unknown":
+        # 状态不可核实：不再默认下派补验/排查，明确阻断并说明原因。
+        _why = "pr_unknown_verify"
+        _add("verify_merged", True, True, _why)
+        _add("investigate_schedule", True, True, _why)
+    _add("retry", True, True, _blocked_retry)
+    _add("mark_disposed", False, False)
+    _add("modify_request", True, True, _blocked_modify)
+    return out
+
+
+def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
+                                  event_seq: int = 0,
+                                  pr_number: int = 0) -> list[dict]:
+    """查 PR 订阅事件（issue_id LIKE '#pr_%'），按 PR 号聚合为伪卡片。
+
+    `scene_filter` / `event_seq` 只在诊断端点按所选失败轮次收窄事实；看板卡片
+    始终用缺省（最新失败）口径。
+
+    `pr_number` > 0 时把过滤下推到 SQL（issue_id = '#pr_{n}' OR issue_id LIKE
+    '#pr|_{n}|_%' ESCAPE '|'），只取该 PR 的轮次——诊断/处置端点不再全仓 IN
+    扫描（A4 #2403）。  CS4-03：LIKE 中 `_` 是单字符通配符，`#pr_11_%` 会误匹配
+    `#pr_110_scene`（`_` 吃掉 `0`）；用 ESCAPE '|' 转义字面下划线（mysql_compat 规则 3）。
+    """
     items = []
     placeholders = ",".join("?" * len(repo_keys))
     # 纯读出锁：PR 订阅事件是全仓扫描（实测 7k 行 + display_meta），原实现整段
     # 持进程级 db_lock 2~4.5s，是本机所有路由排队的主因（见 db_read.py）。
+    # A4 收窄：pr_number > 0 时 SQL 只取该 PR 行，不再全仓 LIKE '#pr_%'。
+    # CS4-03：LIKE 下划线转义——`#pr|_11|_%` ESCAPE '|' 只匹配字面 `#pr_11_*`，
+    # 不再误命中 `#pr_110_*` 等前缀相同的兄弟 PR（mysql_compat 规则 3：ESCAPE '|' 双方言安全）。
+    _narrowed = int(pr_number or 0) > 0
+    _pr_pat_exact = f"#pr_{int(pr_number)}" if _narrowed else ""
+    _pr_pat_like = f"#pr|_{int(pr_number)}|_%" if _narrowed else "#pr_%"
     _review_rows: list = []
+    _task_rows: list = []
+    _disposition_rows: list = []
+    _ticket_rows: list = []
+    _intervention_rows: list = []
     with runtime_read(_rt_db) as c:
         try:
-            c.execute(
-                f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, created_at, result, scene_id "
-                f"FROM events WHERE repo_key IN ({placeholders}) AND issue_id LIKE ? ORDER BY seq DESC",
-                (*repo_keys, "#pr_%"))
+            from src.domains.runtime.event_store import _events_column_exists
+            _fi_select = ("failure_info" if _events_column_exists(c, "failure_info")
+                          else "'' AS failure_info")
+            if _narrowed:
+                c.execute(
+                    f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, "
+                    f"created_at, result, scene_id, {_fi_select}, exit_code, started_at, completed_at, payload "
+                    f"FROM events WHERE repo_key IN ({placeholders}) "
+                    f"AND (issue_id=? OR issue_id LIKE ? ESCAPE '|') ORDER BY seq DESC",
+                    (*repo_keys, _pr_pat_exact, _pr_pat_like))
+            else:
+                c.execute(
+                    f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, "
+                    f"created_at, result, scene_id, {_fi_select}, exit_code, started_at, completed_at, payload "
+                    f"FROM events WHERE repo_key IN ({placeholders}) AND issue_id LIKE ? ORDER BY seq DESC",
+                    (*repo_keys, "#pr_%"))
             rows = c.fetchall()
             # Issue #1938：补偿归因（PR 订阅卡片同口径标注「系统补偿，原始回报丢失」）
             from src.domains.runtime.engine import cascade as _cascade
             _cascade_map = _cascade.fetch_display_meta(
                 c, [r[0] for r in rows], {r[0]: (r[9] or "") for r in rows}) if rows else {}
             # Issue #5246：复用同一持锁块取 PR 订阅审核点载体行（不新增持锁查询）。
+            # A4 收窄：pr_number > 0 时只取该 PR 的载体行。
+            # CS3-08：issue_number 有两形态——锚点 `pr_{n}` 和载体 `pr_{n}_{scene}`；
+            # `issue_number=?` 只匹配锚点会漏载体行。改用 LIKE 'pr|_{n}|_%' ESCAPE
+            # '|' 同时匹配两种，且不误命中 `pr_{n}0_*` 等兄弟 PR（mysql_compat 规则 3）。
             try:
-                c.execute(
-                    f"SELECT id, issue_number, status, review_refs, stage FROM issue "
-                    f"WHERE repo_key IN ({placeholders}) AND issue_number LIKE 'pr_%' "
-                    f"ORDER BY id ASC", repo_keys)
+                if _narrowed:
+                    _iv_pat = f"pr|_{int(pr_number)}|_%"
+                    c.execute(
+                        f"SELECT id, issue_number, status, review_refs, stage FROM issue "
+                        f"WHERE repo_key IN ({placeholders}) "
+                        f"AND (issue_number=? OR issue_number LIKE ? ESCAPE '|') "
+                        f"ORDER BY id ASC",
+                        (*repo_keys, f"pr_{int(pr_number)}", _iv_pat))
+                else:
+                    c.execute(
+                        f"SELECT id, issue_number, status, review_refs, stage FROM issue "
+                        f"WHERE repo_key IN ({placeholders}) AND issue_number LIKE 'pr_%' "
+                        f"ORDER BY id ASC", repo_keys)
                 _review_rows = c.fetchall()
             except Exception:
                 _review_rows = []
+            # Issue #6789：失败处置与介入建单票据。两张表只服务诊断，读失败只降级
+            # 诊断事实，不得清空 PR 订阅卡片（与上方事件查询分开守卫）。
+            # A4 收窄：pr_number > 0 时只取该 PR 的处置/票据行。
+            try:
+                if _narrowed:
+                    c.execute(
+                        f"SELECT pr_number, event_seq, action, reason, evidence, actor, created_at "
+                        f"FROM grape_t_pr_failure_disposition WHERE repo_key IN ({placeholders}) "
+                        f"AND pr_number=?", (*repo_keys, int(pr_number)))
+                else:
+                    c.execute(
+                        f"SELECT pr_number, event_seq, action, reason, evidence, actor, created_at "
+                        f"FROM grape_t_pr_failure_disposition WHERE repo_key IN ({placeholders})", repo_keys)
+                _disposition_rows = c.fetchall()
+                if _narrowed:
+                    c.execute(
+                        f"SELECT pr_number, event_seq, issue_number, action, created_at "
+                        f"FROM grape_t_pr_intervention_ticket WHERE repo_key IN ({placeholders}) "
+                        f"AND pr_number=?", (*repo_keys, int(pr_number)))
+                else:
+                    c.execute(
+                        f"SELECT pr_number, event_seq, issue_number, action, created_at "
+                        f"FROM grape_t_pr_intervention_ticket WHERE repo_key IN ({placeholders})", repo_keys)
+                _ticket_rows = c.fetchall()
+                # 关联介入单结论/证据：按介入单号取该单最近完成事件，供办结后自动带出。
+                _iv_nums = sorted({str(_t[2]) for _t in _ticket_rows if _t[2]})
+                if _iv_nums:
+                    _iv_ph = ",".join("?" * len(_iv_nums))
+                    c.execute(
+                        f"SELECT issue_id, status, result FROM events WHERE repo_key IN ({placeholders}) "
+                        f"AND issue_id IN ({_iv_ph}) ORDER BY seq DESC",
+                        (*repo_keys, *[f"#{_n}" for _n in _iv_nums]))
+                    _intervention_rows = c.fetchall()
+            except Exception:
+                log.warning("issues: PR failure disposition/ticket query failed", exc_info=True)
+                _disposition_rows, _ticket_rows, _intervention_rows = [], [], []
+            # 任务是否实际启动：只读 agent_tasks 的 started_at/status，按事件 seq 归属。
+            _seqs = [int(r[0]) for r in rows] if rows else []
+            if _seqs:
+                try:
+                    from src.domains.runtime.event_status import latest_task_status_map
+                    _task_rows = list(latest_task_status_map(c, _seqs).items())
+                except Exception:
+                    _task_rows = []
         except Exception:
             # PR 订阅伪卡片为独立查询：读失败静默空列表（不并入主聚合的
             # read_failed 契约——QA round-16 Nit-1：此前 _read_failed 赋值无
             # 消费点，删除避免「看似在防护实则无效」）。
+            log.warning("issues: PR subscription events query failed", exc_info=True)
             rows = []
             _cascade_map = {}
     if not rows:
         return items
+    # Issue #6789：诊断所需的任务启动态 / 处置 / 介入票据映射（同一读事务内已取回）。
+    _task_map = {}
+    for _seq, _info in _task_rows:
+        if isinstance(_info, dict):
+            _task_map[int(_seq)] = _info
+    _disp_by_pr: dict = {}
+    for _d in _disposition_rows:
+        _disp_by_pr.setdefault(int(_d[0]), []).append({
+            "event_seq": int(_d[1]), "action": _d[2] or "", "reason": _d[3] or "",
+            "evidence": _d[4] or "", "actor": _d[5] or "", "created_at": _d[6] or ""})
+    _ticket_by_pr: dict = {}
+    for _t in _ticket_rows:
+        _ticket_by_pr.setdefault(int(_t[0]), {})[int(_t[1])] = {
+            "issue_number": _t[2] or "", "action": _t[3] or "", "created_at": _t[4] or ""}
+    # 介入单号 → 最近完成事件的结论/证据（办结后供处置表单自动带出）。
+    _intervention_info: dict = {}
+    for _iv in _intervention_rows:
+        _iv_num = str(_iv[0] or "").lstrip("#")
+        if not _iv_num or _iv_num in _intervention_info:
+            continue
+        _iv_obj = _pr_json_dict(_iv[2])
+        _intervention_info[_iv_num] = {
+            "status": _iv[1] or "",
+            "conclusion": str(_iv_obj.get("conclusion") or _iv_obj.get("summary") or ""),
+            "evidence": str(_iv_obj.get("evidence") or _iv_obj.get("references") or ""),
+        }
     # 按 PR 号聚合（取最新一条作为卡片状态，同时保留全量审查历史）
     _pr_map = {}  # pr_num → latest event
     _pr_history = {}  # pr_num → [event, ...]
@@ -547,7 +1015,24 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
             "status": r[7], "created_at": normalize_event_time(r[8]),
             "result": r[9] or "",
             "scene_id": r[10] if len(r) > 10 else "",
+            # Issue #6789：失败诊断需要事件级失败摘要与运行时启动痕迹。
+            "failure_info": r[11] if len(r) > 11 else "",
+            "exit_code": r[12] if len(r) > 12 else None,
+            "started_at": normalize_event_time(r[13]) if len(r) > 13 and r[13] else "",
+            "completed_at": normalize_event_time(r[14]) if len(r) > 14 and r[14] else "",
         }
+        if isinstance(_ev["failure_info"], str) and _ev["failure_info"]:
+            try:
+                from src.domains.runtime.agents.failure_info import parse_failure_info
+                _ev["failure_info"] = parse_failure_info(_ev["failure_info"])
+            except Exception:
+                _ev["failure_info"] = {}
+        elif not isinstance(_ev["failure_info"], dict):
+            _ev["failure_info"] = {}
+        # Issue #6789：从 payload/result 提取目标/受审版本，供版本变化判定；payload
+        # 只在本函数内解析，不写入事件字典，避免随 qa_history 下发撑大响应。
+        _ev["_ver"] = _pr_versions_from_event(
+            r[15] if len(r) > 15 else "", _ev.get("result"), _ev.get("summary"))
         # Issue #1938：补偿记录显式标注，不计入 Agent 答复结论口径
         _cm = _cascade_map.get(r[0]) or {}
         _ev["cascade"] = _cm
@@ -593,13 +1078,23 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
         # Issue #542：qa_history 截最近 50 条（rows 按 seq DESC，最新在前），
         # 控制响应体积；events_count 仍为全量计数
         _qa_hist = _pr_history.get(pr_num, [])[:50]
+        # Issue #6789：诊断事实随卡片下发（列表/详情/介入弹窗同源），并对「失败已全部
+        # 处置」的 PR 把卡片状态收敛为非失败——events.status 保持 failed，失败统计不变。
+        _diag = _pr_failure_diagnosis(
+            _pr_history.get(pr_num, []), _task_map, _disp_by_pr.get(pr_num, []),
+            _ticket_by_pr.get(pr_num, {}), _intervention_info, _get_scene_name,
+            scene_filter=scene_filter, event_seq=event_seq)
+        # 「失败已全部处置」用独立状态 disposed：原任务仍为 failed、失败统计不变，
+        # 但看板/列表以「已处置」呈现，避免与「已完成（QA 通过）」混淆。
+        if _task_status == "failed" and _diag.get("disposed"):
+            _task_status = "disposed"
         items.append({
             "id": -pr_num,  # 负数避免跟真实 task id 冲突
             "issue_number": pr_num,
             # Issue #6514：PR 伪卡片同样带可用 number/state，避免下游读到 null。
             # number 即真实 PR 编号（可关联），state 取卡片生命周期态。
             "number": pr_num,
-            "state": "closed" if _task_status in ("completed", "cancelled") else "open",
+            "state": "closed" if _task_status in ("completed", "cancelled", "disposed") else "open",
             "incomplete": False,
             "title": ev["title"],
             "task_description": "",
@@ -630,8 +1125,319 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
                 "references": (_rev.get("references") or "") if _in_place else "",
             },
             "review_status": _review_status,
+            "diagnosis": _diag,
+            "disposed": bool(_diag.get("disposed")),
+            "failure_events": _diag.get("failure_events", []),
         })
     return items
+
+class _PrDispositionBody(BaseModel):
+    """Issue #6789：处置登记请求体。reason 由 handler 校验必填，evidence 可选。"""
+    event_seq: int = Field(0, ge=0, description="被处置的失败事件 seq（必填）")
+    action: str = Field("mark_disposed", description="处置动作（mark_disposed）")
+    reason: str = Field("", description="处置原因（handler 校验：空值返回 400）")
+    evidence: str = Field("", description="处置证据/补验链接（可选）")
+    scene_id: str = Field("", description="失败事件所属场景（可选，用于消歧）")
+    intervention_issue: str = Field("", description="补关联已办结的介入单号（可选）")
+
+
+def _actor_of(user: dict) -> str:
+    for _k in ("username", "login", "name"):
+        _v = (user or {}).get(_k)
+        if _v:
+            return str(_v)
+    return str((user or {}).get("id") or "")
+
+
+def _user_can_manage_repo(repo_keys: list[str], user: dict) -> bool:
+    """处置写入口的仓库权限闸：用户仓库缓存中有该仓才可登记。
+
+    与会话 token 解耦：处置是负责人动作，`require_no_session_token` 已挡掉 agent；
+    这里再挡「登录了但不在该仓成员列表」的用户。
+    """
+    _uid = (user or {}).get("id")
+    if not _uid:
+        return False
+    try:
+        from src.domains.mgmt.public import has_user_repo_row
+        return any(has_user_repo_row(str(_uid), _rk) for _rk in repo_keys)
+    except Exception as _e:
+        log.warning(f"issues: disposition permission check failed: {_e}")
+        return False
+
+
+def _pr_failed_event_row(repo_keys: list[str], pr_number: int, event_seq: int):
+    """校验 (PR, event_seq) 确为该仓的失败事件，返回 (seq, issue_id, status, scene_id)。"""
+    placeholders = ",".join("?" * len(repo_keys))
+    with runtime_read(_rt_db) as c:
+        c.execute(
+            f"SELECT seq, issue_id, status, scene_id FROM events "
+            f"WHERE repo_key IN ({placeholders}) AND seq=? AND "
+            f"(issue_id=? OR issue_id LIKE ?) LIMIT 1",
+            (*repo_keys, int(event_seq), f"#pr_{int(pr_number)}", f"#pr_{int(pr_number)}_%"))
+        row = c.fetchone()
+    if not row:
+        return None
+    if str(row[2] or "") not in _PR_FAILURE_STATUSES:
+        return None
+    return row
+
+
+def _link_intervention_ticket(c, repo_key: str, repo_keys: list[str], pr_number: int,
+                              event_seq: int, scene_id: str, action: str,
+                              issue_number, actor: str) -> str:
+    """把已办结但未自动关联的介入单补关联到 (PR, 失败事件)。
+
+    调用方已持 db_lock。只补写空票据：既有票据的 `issue_number` 是原自动关联的
+    介入单追溯，补关联不得覆盖。票据可能由建单路径按带 provider 前缀的 repo_key
+    写入，故先在各候选 repo_key 下定位既有行，命中则在其原 repo_key 上更新/插入。
+    写后回读并返回实际关联的介入单号（已有票据未被替换时返回原值，调用方据此
+    如实回执）。
+    """
+    _num = str(issue_number or "").lstrip("#").strip()
+    if not _num:
+        return ""
+    _keys = list(repo_keys or [repo_key])
+    _ph = ",".join("?" * len(_keys))
+    c.execute(
+        f"SELECT repo_key FROM grape_t_pr_intervention_ticket WHERE repo_key IN ({_ph}) "
+        f"AND pr_number=? AND event_seq=? LIMIT 1",
+        (*_keys, int(pr_number), int(event_seq)))
+    _hit = c.fetchone()
+    _tk = str(_hit[0]) if _hit else repo_key
+    _params = (int(pr_number), int(event_seq), _tk)
+    c.execute(
+        "UPDATE grape_t_pr_intervention_ticket SET issue_number=?, "
+        "scene_id=CASE WHEN scene_id='' THEN ? ELSE scene_id END, "
+        "action=CASE WHEN action='' THEN ? ELSE action END "
+        "WHERE pr_number=? AND event_seq=? AND repo_key=? "
+        "AND (issue_number IS NULL OR issue_number='')",
+        (_num, scene_id or "", action or "", *_params))
+    if not c.rowcount:
+        c.execute(
+            "INSERT OR IGNORE INTO grape_t_pr_intervention_ticket "
+            "(id, repo_key, pr_number, event_seq, scene_id, action, issue_number, actor) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (uuid7_str(), _tk, int(pr_number), int(event_seq), scene_id or "", action or "",
+             _num, actor or ""))
+    c.execute(
+        "SELECT issue_number FROM grape_t_pr_intervention_ticket "
+        "WHERE pr_number=? AND event_seq=? AND repo_key=? LIMIT 1", _params)
+    _row = c.fetchone()
+    return str(_row[0]) if _row and _row[0] else ""
+
+
+def _validate_intervention_link(repo_keys: list[str], pr_number: int, issue_number) -> str:
+    """校验补关联的介入单：确为本 PR 的介入单且已办结。
+
+    归属判定：介入建单在描述里写「原 PR: #N」与 PR 链接，历史手工建的介入单
+    描述同样带 PR 链接；描述不引用本 PR 的单号不能作为本 PR 的处置证据。
+    办结判定：该单最近事件 completed，或需求状态已结束。不合则拒绝写入。
+    """
+    _num = str(issue_number or "").lstrip("#").strip()
+    if not _num:
+        return ""
+    if not _num.isdigit():
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "intervention_issue_invalid",
+            "message": "补关联的介入单号必须是本仓库的需求编号"})
+    _ph = ",".join("?" * len(repo_keys))
+    with runtime_read(_rt_db) as c:
+        c.execute(
+            f"SELECT task_description, status FROM issue WHERE repo_key IN ({_ph}) "
+            f"AND issue_number=? ORDER BY id ASC LIMIT 1",
+            (*repo_keys, int(_num)))
+        _row = c.fetchone()
+        if not _row:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "reason": "intervention_issue_not_found",
+                "message": f"需求 #{_num} 不在本仓库，不能补关联为该 PR 的介入单"})
+        _desc = str(_row[0] or "")
+        _issue_status = str(_row[1] or "")
+        _ref = re.compile(
+            rf"(原\s*PR\s*[:：]?\s*#{int(pr_number)}\b)|(/pull/{int(pr_number)}\b)")
+        if not _ref.search(_desc):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "reason": "intervention_issue_not_owned",
+                "message": f"需求 #{_num} 未关联 PR #{int(pr_number)}，不能作为该 PR 的介入单"})
+        c.execute(
+            f"SELECT status FROM events WHERE repo_key IN ({_ph}) AND issue_id=? "
+            f"ORDER BY seq DESC LIMIT 1", (*repo_keys, f"#{_num}"))
+        _ev = c.fetchone()
+    if str((_ev or [""])[0] or "") != "completed" and _issue_status not in ("completed", "done"):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "intervention_issue_not_closed",
+            "message": f"需求 #{_num} 尚未办结，不能作为已完成的介入证据"})
+    return _num
+
+
+def _intervention_link_facts(repo_keys: list[str], pr_number: int, issue_number) -> dict:
+    """补关联预览：校验归属/办结并带出该单最近结论与证据（只读，不落库）。
+
+    归属/办结口径与处置写入同一 `_validate_intervention_link`，保证「确认前看到的
+    结论/证据」与真正写入时接受的介入单一致；校验不通过时返回原因而非抛错，让
+    诊断端点仍可返回 PR 事实。
+    """
+    _num = str(issue_number or "").lstrip("#").strip()
+    if not _num:
+        return {}
+    try:
+        _num = _validate_intervention_link(repo_keys, pr_number, _num)
+    except HTTPException as _e:
+        _d = _e.detail if isinstance(_e.detail, dict) else {}
+        return {"issue_number": _num, "error": _d.get("message") or "介入单校验失败"}
+    _ph = ",".join("?" * len(repo_keys))
+    with runtime_read(_rt_db) as c:
+        c.execute(
+            f"SELECT result, status FROM events WHERE repo_key IN ({_ph}) AND issue_id=? "
+            f"ORDER BY seq DESC LIMIT 1", (*repo_keys, f"#{_num}"))
+        _row = c.fetchone()
+    _obj = _pr_json_dict((_row or [""])[0])
+    return {
+        "issue_number": _num,
+        "status": str((_row or ["", ""])[1] or ""),
+        "conclusion": str(_obj.get("conclusion") or _obj.get("summary") or ""),
+        "evidence": str(_obj.get("evidence") or _obj.get("references") or ""),
+    }
+
+
+@router.get("/{owner}/{repo}/pr/{pr_number}/diagnosis", operation_id="issues_pr_diagnosis", summary="PR failure diagnosis (read-only)", description="Issue #6789: read-only diagnosis for a PR subscription failure — PR state, failure rounds, original event/round, scene, whether the task actually started, readable failure reason, existing verification/disposition/intervention ticket. Unknown facts are marked in `unknown`; no write happens on read. `suggestions` lists actions with target/scene/creates_issue/dispatches and blocked reasons. Only repo-scoped readers.")
+def get_pr_failure_diagnosis(owner: str, repo: str, pr_number: int,
+                             scene_id: str = Query("", max_length=255),
+                             event_seq: int = Query(0, ge=0),
+                             intervention_issue: str = Query("", max_length=64),
+                             user: dict = Depends(get_current_user_or_api_key)):
+    repo_keys = _repo_keys_of(owner, repo)
+    _enforce_session_repo_scope(user, repo_keys)
+    cards = _query_pr_subscription_events(
+        repo_keys, scene_filter=(scene_id or "").strip(), event_seq=int(event_seq or 0),
+        pr_number=int(pr_number))
+    card = next((it for it in cards if int(it.get("number") or 0) == int(pr_number)), None)
+    if not card:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "reason": "pr_subscription_not_found",
+            "message": f"仓库内没有 PR #{int(pr_number)} 的订阅事件记录"})
+    diag = card.get("diagnosis") or {}
+    _rk = card.get("repo_key") or (repo_keys[0] if repo_keys else "")
+    try:
+        from src.domains.mgmt import public as _mgmt_public
+        _pr_url = _mgmt_public.repo_pr_url(_rk, int(pr_number))
+    except Exception:
+        _pr_url = ""
+    _facts = diag.get("facts") or {}
+    # 补关联预览：负责人手填介入单号时，确认前带出其结论/证据（只读）。
+    _linked = (_intervention_link_facts(repo_keys, int(pr_number), intervention_issue)
+               if str(intervention_issue or "").strip() else {})
+    return {
+        "ok": True, "pr_number": int(pr_number), "repo_key": _rk, "pr_url": _pr_url,
+        "status": card.get("status"), "disposed": bool(card.get("disposed")),
+        "facts": _facts, "unknown": diag.get("unknown") or [],
+        "summary": diag.get("summary") or "", "suggestions": diag.get("suggestions") or [],
+        "failure_events": diag.get("failure_events") or card.get("failure_events") or [],
+        "linked_intervention": _linked,
+        "evidence": {
+            "pr_url": _pr_url,
+            "event_seq": _facts.get("event_seq") or 0,
+            "event_url": f"/events/detail/{_facts.get('event_seq') or ''}",
+        },
+        "generated_at": _time_cache.strftime("%Y-%m-%dT%H:%M:%SZ", _time_cache.gmtime()),
+    }
+
+
+@router.post("/{owner}/{repo}/pr/{pr_number}/disposition", operation_id="issues_pr_disposition", summary="Register PR failure disposition (idempotent)", description="Issue #6789: disposition of ONE failed event of a PR. `reason` is required; `evidence` optional. Idempotency key = (repo, PR, event_seq, actor) — repeated confirmation does not write twice. Does NOT rewrite events.status: the original task stays failed; the PR card leaves the failed board only when no undisposed failure remains. User-only; requires the caller to be a member of the repo.")
+def register_pr_disposition(owner: str, repo: str, pr_number: int,
+                            body: _PrDispositionBody,
+                            user: dict = Depends(require_no_session_token)):
+    repo_keys = _repo_keys_of(owner, repo)
+    _enforce_session_repo_scope(user, repo_keys)
+    if not _user_can_manage_repo(repo_keys, user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "reason": "repo_permission_denied",
+            "message": "当前用户不是该仓库成员，不能登记处置"})
+    _reason = (body.reason or "").strip()
+    if not _reason:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "reason_required", "message": "处置原因必填"})
+    _action = (body.action or "mark_disposed").strip()
+    if _action not in _PR_DISPOSITION_ACTIONS:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "invalid_action",
+            "message": "处置动作仅支持 " + "/".join(_PR_DISPOSITION_ACTIONS)})
+    if not int(body.event_seq or 0):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "event_seq_required",
+            "message": "必须指定被处置的失败事件 seq"})
+    row = _pr_failed_event_row(repo_keys, pr_number, body.event_seq)
+    if row is None:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "reason": "failed_event_not_found",
+            "message": f"PR #{int(pr_number)} 的事件 {int(body.event_seq)} 不是待处置的失败事件"})
+    scene = (body.scene_id or "").strip()
+    if not scene:
+        _parsed = _parse_pr_pseudo_issue_id(row[1])
+        scene = ((_parsed or {}).get("scene_id") or row[3] or "")
+    actor = _actor_of(user)
+    _link_issue = str(body.intervention_issue or "").strip().lstrip("#")
+    # 补关联校验先于任何写入：单号未办结/不属于本 PR 时直接拒绝，不留下半条处置。
+    if _link_issue:
+        _link_issue = _validate_intervention_link(repo_keys, pr_number, _link_issue)
+    from src.kernel.session_manager import db_lock
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "INSERT OR IGNORE INTO grape_t_pr_failure_disposition "
+                "(id, repo_key, pr_number, event_seq, scene_id, action, reason, evidence, actor) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (uuid7_str(), repo_keys[0], int(pr_number), int(body.event_seq), scene, _action,
+                 _reason, (body.evidence or "").strip()[:4000], actor))
+            _changed = bool(c.rowcount and c.rowcount > 0)
+            _linked = _link_intervention_ticket(
+                c, repo_keys[0], repo_keys, pr_number, body.event_seq, scene,
+                "mark_disposed", _link_issue, actor) if _link_issue else ""
+            if _link_issue:
+                _metrics_write_inc("intervention_ticket",
+                                   "success" if _linked else "failure")
+            _rt_db.commit()
+        _metrics_write_inc("pr_disposition", "success")
+    except Exception as _e:
+        # 写失败必须保留待办（调用方据非 2xx 提示原因），不得误报完成。
+        try:
+            _rt_db.rollback()
+        except Exception:
+            pass
+        _metrics_write_inc("pr_disposition", "failure")
+        log.warning(f"issues: register PR disposition failed {repo_keys}/#{pr_number}: {_e}")
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "reason": "disposition_write_failed",
+            "message": "处置登记写入失败，请重试（失败卡片保持待处置）"})
+    # C3 审计留痕（Issue #6789）：处置登记是写操作，events.status 保持 failed，
+    # 审计是回答「谁在何时以何理由移出待处置」的唯一凭据。
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit("pr_failure_disposition_registered",
+            operator_id=user.get("id") or 0,
+            detail={"repo_key": repo_keys[0], "pr_number": int(pr_number),
+                    "event_seq": int(body.event_seq), "action": _action,
+                    "reason_len": len(_reason)})
+    except Exception as _ae:
+        log.warning(f"pr_failure_disposition_registered audit failed: {_ae}")
+        _audit_warning = str(_ae)[:200]
+    else:
+        _audit_warning = ""
+    card = next((it for it in _query_pr_subscription_events(repo_keys, pr_number=int(pr_number))
+                 if int(it.get("number") or 0) == int(pr_number)), None)
+    _facts = ((card or {}).get("diagnosis") or {}).get("facts") or {}
+    return {
+        "ok": True, "changed": _changed, "pr_number": int(pr_number),
+        "event_seq": int(body.event_seq), "actor": actor,
+        "disposed": bool((card or {}).get("disposed")),
+        "card_status": (card or {}).get("status"),
+        "linked_intervention_issue": _linked,
+        "remaining_undisposed": len(_facts.get("undisposed_event_seqs") or []),
+        "audit_warning": _audit_warning,
+    }
+
 
 def _repo_key_of(owner: str, repo: str) -> str:
     from src.kernel.repo_key import to_repo_key
@@ -1768,13 +2574,20 @@ class _WorkspaceResetBody(BaseModel):
     agent: str = Field(default="coding", description="工作区角色（默认 coding）")
     pr_number: str = Field(default="", description="PR 维度工作区编号（可选，同 Issue 多 PR 隔离）")
     task_id: str = Field(default="", description="重建时重挂执行态租约的任务 id（可选，reset 忽略）")
+    keep_archive: bool = Field(default=False, description="保留该 Issue 的归档快照（默认清理，避免旧归档回放再次污染工作区）")
+
+
+class _WorkspaceRepushBody(_WorkspaceResetBody):
+    branch: str = Field(default="", description="目标分支（可选，缺省取归档记录/feat/issue-N；仅接受 feat/* 或归档/Issue 分支）")
+    open_mr: bool = Field(default=False, description="推送成功后是否创建 MR（可选）")
+    dry_run: bool = Field(default=False, description="只做分支/租约/fast-forward 判定，不落地推送（可选）")
 
 
 def _resolve_workspace_target(issue_id: int, body, user: dict) -> dict:
-    """reset/rebuild 共用的工作区定位与鉴权（issue 行 → repo/agent → 仓库访问权）。
+    """reset/rebuild/repush 共用的工作区定位与鉴权（issue 行 → repo/agent → 仓库访问权）。
 
-    reset 与 rebuild 必须对「需求不存在/非法 agent/缺 repo_key/无仓库访问权」给出
-    同一出口：两处各写一份会让鉴权缺口只修在一个端点上。
+    reset、rebuild 与 repush 必须对「需求不存在/非法 agent/缺 repo_key/无仓库访问权」给出
+    同一出口：各写一份会让鉴权缺口只修在一个端点上。
     """
     from src.kernel.session_manager import db_lock
     with db_lock:
@@ -1814,6 +2627,7 @@ def _resolve_workspace_target(issue_id: int, body, user: dict) -> dict:
         "agent": agent,
         "pr_number": (body.pr_number if body else ""),
         "task_id": ((body.task_id if body else "") or "").strip(),
+        "keep_archive": bool(body.keep_archive) if body else False,
         "actor_id": actor_id,
         "auth_type": auth_type,
     }
@@ -1826,6 +2640,8 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
 
     - 工作区不存在 → 直接成功（幂等，可重复调用）；
     - 存在 → 先由归档守卫保留未推送提交/补丁，再移除；拒绝删除时如实回报；
+    - 归档清理：默认删除该 Issue 该角色的历史归档快照（``keep_archive=true``
+      可保留），否则下一轮派发会把旧归档回放进干净工作区，重置形同无效；
     - 审计：写 admin_action 事件（action=workspace_reset，含操作者/issue/workdir/结果）。
     """
     target = _resolve_workspace_target(issue_id, body, user)
@@ -1833,6 +2649,7 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
     issue_number = target["issue_number"]
     agent = target["agent"]
     pr_number = target["pr_number"]
+    keep_archive = target["keep_archive"]
     actor_id = target["actor_id"]
     auth_type = target["auth_type"]
 
@@ -1844,6 +2661,17 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
         repo_key, agent, issue_number, pr_number=pr_number)
     removed = False
     result = "absent"
+    archive_cleared = 0
+    # Issue #6777：先记下重置前的历史归档，清理时只删这些旧快照；本次清理产生的
+    # 归档（保全当前未推送提交/改动）保留，兼顾死循环修复与失败现场保全。
+    _stale_archives = []
+    if not keep_archive:
+        try:
+            from src.domains.runtime.engine.worktree_guard import issue_archive_dirs
+            _stale_archives = issue_archive_dirs(repo_key, issue_number, agent)
+        except Exception as e:  # noqa: BLE001 - 探测失败不阻断恢复动作
+            log.warning(f"issues: workspace reset archive probe failed "
+                        f"issue=#{issue_number}: {e}")
     if existed:
         try:
             removed = repogit.cleanup_issue_worktree(
@@ -1854,6 +2682,16 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
             log.warning(f"issues: workspace reset failed issue=#{issue_number} "
                         f"agent={agent} path={workdir}: {e}")
             result = "error"
+    # Issue #6777：仅在工作区已移除/本就缺失（不再保留现场）时删除重置前的旧归档；
+    # 归档守卫拒绝删除时保留归档，避免未保全改动被连带丢弃。
+    if result in ("removed", "absent") and not keep_archive:
+        try:
+            from src.domains.runtime.engine.worktree_guard import clear_issue_archives
+            archive_cleared = clear_issue_archives(
+                repo_key, issue_number, agent, only=_stale_archives)
+        except Exception as e:  # noqa: BLE001 - 清理失败不阻断恢复动作，但可观测
+            log.warning(f"issues: workspace reset archive clear failed "
+                        f"issue=#{issue_number} agent={agent}: {e}")
 
     operator = ((user or {}).get("username", "") or (user or {}).get("login", "")
                 or actor_id or "unknown")
@@ -1884,6 +2722,8 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
                 "existed": existed,
                 "removed": removed,
                 "result": result,
+                "archive_cleared": archive_cleared,
+                "keep_archive": keep_archive,
                 "baseline": _snapshot.get("baseline") or "",
                 "head_before": _snapshot.get("head") or "",
                 "branch": _snapshot.get("branch") or "",
@@ -1940,6 +2780,7 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
         "existed": existed,
         "removed": removed,
         "result": result,
+        "archive_cleared": archive_cleared,
         "idempotent": True,
     }
 
@@ -2015,6 +2856,102 @@ def rebuild_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
         "restored": result.get("restored") or [],
         "git_session": result.get("git_session"),
         "idempotent": not result.get("created"),
+    }
+
+
+@router.post("/{issue_id}/workspace/repush", operation_id="issues_workspace_repush", summary="Repush archived worktree bundle (idempotent)", description="Issue #6778: reads the latest worktree.bundle archive, fetches its unpushed commit chain, and creates/pushes the target branch (optionally opens an MR). Idempotent: when the remote branch already contains the head, returns already=true without pushing or opening a duplicate MR. Non-fast-forward updates are refused. Requires repository access; writes an admin_action audit event.", responses={403: {"description": "No permission to access this repository"}, 404: {"description": "No archived bundle for the issue"}, 409: {"description": "Repush refused (non-fast-forward / VCS unreachable)"}})
+def repush_workspace(issue_id: int, body: _WorkspaceRepushBody | None = None,
+                     user: dict = Depends(require_no_session_token)):
+    """Issue #6778：把归档 bundle 的未推送提交幂等重推到远端（可选开 MR）。
+
+    与 reset/rebuild 同源鉴权与审计；不删除工作区、不改写事件终态。
+    """
+    target = _resolve_workspace_target(issue_id, body, user)
+    repo_key = target["repo_key"]
+    issue_number = target["issue_number"]
+    agent = target["agent"]
+    actor_id = target["actor_id"]
+    auth_type = target["auth_type"]
+    branch = ((getattr(body, "branch", "") if body else "") or "").strip()
+    open_mr = bool(getattr(body, "open_mr", False) if body else False)
+    dry_run = bool(getattr(body, "dry_run", False) if body else False)
+
+    try:
+        from src.domains.mgmt.public import get_gitcode_token
+        token = get_gitcode_token(repo_key=repo_key) or ""
+    except Exception as e:  # noqa: BLE001 - 凭据不可用按网关错误如实回报
+        log.warning(f"issues: workspace repush token lookup failed issue=#{issue_number}: {e}")
+        token = ""
+    if not token:
+        raise HTTPException(status_code=502, detail={
+            "code": 502, "message": "workspace repush credential unavailable",
+            "issue": f"#{issue_number}", "agent": agent})
+
+    from src.domains.runtime.engine import repogit
+    try:
+        result = repogit.repush_archived_bundle(
+            repo_key, issue_number, agent_type=agent, token=token,
+            branch=branch, open_mr=open_mr, dry_run=dry_run)
+    except Exception as e:  # noqa: BLE001 - 端点如实回报，不伪造推送成功
+        log.warning(f"issues: workspace repush failed issue=#{issue_number} "
+                    f"agent={agent}: {e}")
+        _metrics_write_inc("repush", "failure")
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "message": "workspace repush failed",
+            "issue": f"#{issue_number}", "agent": agent})
+
+    operator = ((user or {}).get("username", "") or (user or {}).get("login", "")
+                or actor_id or "unknown")
+    try:
+        from datetime import datetime, timezone
+        from src.api.event_store import append_event
+        append_event(
+            repo_key=repo_key, event_type="admin_action",
+            title=f"Admin workspace_repush: issue #{issue_number}",
+            issue_id=f"#{issue_number}", agent_type=agent, source="admin",
+            actor=operator,
+            summary=(f"{operator} 重推 Issue #{issue_number} 归档提交 "
+                     f"branch={result.get('branch') or '-'} "
+                     f"pushed={result.get('pushed')} already={result.get('already')} "
+                     f"code={result.get('code') or '-'}"),
+            payload={
+                "action": "workspace_repush", "actor": operator,
+                "actor_id": actor_id, "auth_type": auth_type,
+                "time": datetime.now(timezone.utc).isoformat(),
+                "issue": f"#{issue_number}", "issue_number": issue_number,
+                "agent": agent, "branch": result.get("branch") or "",
+                "head": result.get("head") or "",
+                "pushed": bool(result.get("pushed")),
+                "already": bool(result.get("already")),
+                "code": result.get("code") or "",
+                "reason": result.get("reason") or "",
+                "mr": result.get("mr") or {},
+                "open_mr": open_mr,
+                "dry_run": dry_run,
+            },
+            status="completed",
+        )
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断重推动作
+        log.warning(f"issues: workspace repush audit failed issue=#{issue_number}: {e}")
+
+    if not result.get("ok"):
+        _status = 404 if result.get("code") == "no_bundle" else 409
+        _metrics_write_inc("repush", "failure")
+        raise HTTPException(status_code=_status, detail={
+            "code": _status, "message": "workspace repush refused",
+            "issue": f"#{issue_number}", "agent": agent,
+            "repush_code": result.get("code") or "",
+            "error": result.get("reason") or ""})
+    _metrics_write_inc("repush", "success")
+    return {
+        "status": "ok", "issue": f"#{issue_number}", "agent": agent,
+        "branch": result.get("branch") or "",
+        "head": result.get("head") or "",
+        "pushed": bool(result.get("pushed")),
+        "already": bool(result.get("already")),
+        "dry_run": bool(result.get("dry_run")),
+        "mr": result.get("mr") or {},
+        "idempotent": True,
     }
 
 
@@ -3857,6 +4794,7 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
                         break
             continue
     if _resp is None:
+        _metrics_write_inc("comment_write", "failure")
         log.warning(f"Issue clarify: post comment failed {repo_key}#{issue_number}: {_last_exc}")
         if _last_exc is not None and extract_http_status_from_exc(_last_exc) == 403:
             # 评审 M-1：403 = 凭据无该仓写权限（非网关故障）。若折成 502，
@@ -3881,6 +4819,7 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
         raise HTTPException(status_code=502, detail={"code": 502,
                                                      "message": f"评论失败: {str(_last_exc)[:200]}{_hint}"})
     log.info(f"Issue clarify: posted comment to {repo_key}/issues/{issue_number} by {user['username']}")
+    _metrics_write_inc("comment_write", "success")
     if conv_id:
         try:
             from src.kernel.session_manager import add_message
@@ -4170,7 +5109,7 @@ def _count_issues(where: str, params: list, label: str = "issues") -> int | None
         return None
 
 @router.get("/mine", operation_id="issues_mine", summary="My issues (personal dimension)", description="My issues (issue-center personal dimension), enriched with scene/stage/is_running/agent_statuses. Issue #2082 paging (semantics unified with issues_list/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), is clamped to a max of 100 and 0 means explicit full list. With per_page>0 the response carries total/page/per_page/has_more (total counts the filtered set).")
-def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)?$"),
+def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|disposed|)?$"),
                     repo_key: str = Query("", description="按仓库过滤"),
                     sort_order: str = Query("desc", pattern="^(desc|asc)$", description="按创建时间排序方向"),
                     mode: str = Query("default", pattern="^(default|time)$", description="default=状态优先；time=纯时间序"),
@@ -4236,7 +5175,7 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
         # blocked 视图请读 pipeline/detail 的 review_status。
         _allowed = {"active", "processing", "awaiting_input",
                     "pending_review", "completed", "cancelled", "failed", "timeout_failed",
-                    "blocked"}
+                    "blocked", "disposed"}
         _st_ok = [x for x in _st_list if x in _allowed]
     else:
         _st_ok = []
@@ -4291,6 +5230,14 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     return {"issues": issues_out, "sort_order": sort_order, "mode": mode}
 
 _STATUS_PRIORITY = {"active": 0, "processing": 1, "awaiting_input": 2, "pending_review": 3, "failed": 4}
+
+# Issue #6789：仓库列表的 statuses 白名单。`disposed` 是 PR 伪卡片的独立终态
+# （失败已全部处置），看板「已完成/已处置」列以 statuses=completed,disposed 拉取，
+# 白名单缺它会让处置后的卡片在列游标下被过滤掉、从看板消失。
+_LIST_ALLOWED_STATUSES = frozenset({
+    "active", "processing", "awaiting_input", "pending_review",
+    "completed", "cancelled", "failed", "disposed",
+})
 
 def _status_order_sql() -> str:
     """Issue #926：default 模式状态优先序的 SQL CASE 片段（单一事实源）。
@@ -4519,7 +5466,7 @@ def _cached_repo_list(ttl: float = 5.0):
 @router.get("/{owner}/{repo}", operation_id="issues_list", summary="Repo issue list (stage/status enriched)", description="Repo issue list (unified all view) enriched with stage/status/events. Issue #2082 paging (semantics unified with issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), clamped to max 100 (over-limit clamped, not rejected), 0 means explicit full list; `per_page>0` enables true server-side paging (LIMIT/OFFSET, response carries total/page/per_page/has_more); default `per_page=0` returns the full list with terminal statuses (completed/cancelled) capped to the `recent_terminal` (default 30) most recent (pass `recent_terminal=0` or an explicit `status` filter for the full set). Issue #926: PR pseudo-cards merge into the same LIMIT/OFFSET paging window (counted in total); `q` (title/number substring) and `statuses` (comma-separated multi-status) add server-side filtering; paged responses slim attachments to `attachments_count`. Issue #4923: `status` is an exact match on issue.status with no terminal bucket (completed/failed/cancelled are not merged), and the same single-status filter applies to PR pseudo-cards; `statuses` takes precedence when both `status` and `statuses` are given, so `status=<x>` and `statuses=<x>` return the same set. Issue #6550: synthetic subscription cards (`is_synthetic=true`, empty/zero issue_number) are excluded by default; pass `include_synthetic=1` to return them with `is_synthetic`/`synthetic_kind` marked; PR subscription pseudo-cards (`is_pr_event`) are unaffected.")
 @_cached_repo_list(5.0)
 def list_repo_issues(owner: str, repo: str,
-                     status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)$"),
+                     status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|disposed|)$"),
                      sort_order: str = Query("desc", pattern="^(desc|asc)$", description="按创建时间排序方向"),
                      mode: str = Query("default", pattern="^(default|time)$", description="default=状态优先；time=纯时间序"),
                      assignees: str = Query("", description="按责任人筛选(逗号分隔)"),
@@ -4607,13 +5554,13 @@ def list_repo_issues(owner: str, repo: str,
     # （实测恒空 total=0），与契约「statuses 优先」及 PR 伪卡片口径都矛盾。
     statuses_set = set()
     if statuses:
-        _allowed = {"active", "processing", "awaiting_input", "pending_review", "completed", "cancelled", "failed"}
+        _allowed = _LIST_ALLOWED_STATUSES
         statuses_set = {s.strip() for s in statuses.split(",") if s.strip()} & _allowed
         if not statuses_set:
             # Issue #926：全部为白名单外值时与 status 参数 pattern 校验（400）口径一致，
             # 显式拒绝而非静默退化为无过滤
             raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "statuses 参数不含任何合法状态值（active/processing/awaiting_input/pending_review/completed/cancelled/failed）"})
+                "code": 400, "message": "statuses 参数不含任何合法状态值（active/processing/awaiting_input/pending_review/completed/cancelled/failed/disposed）"})
         clauses.append(f"status IN ({','.join('?' * len(statuses_set))})")
         params.extend(sorted(statuses_set))
     elif status:
@@ -4828,7 +5775,102 @@ def _parse_bool_field(value, field_name: str, default: bool = False) -> bool:
         "code": 400, "message": f"{field_name} 需为布尔值（true/false）"})
 
 
-@router.post("/{owner}/{repo}", operation_id="issues_create", summary="Create issue (unified entry)", description="Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, assignee?, scene_id?, is_subtask_mode?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created).")
+def _pr_intervention_context(body: dict):
+    """取出建单请求里的 PR 介入上下文（缺失/空返回 None，既有建单路径零影响）。"""
+    ctx = (body or {}).get("pr_intervention")
+    return ctx if isinstance(ctx, dict) and ctx else None
+
+
+def _validate_pr_intervention(ctx: dict, description: str) -> tuple:
+    """校验介入建单上下文完整性，返回 (pr_number, event_seq, round, failed_version,
+    current_version, action, target, acceptance)。
+
+    仅带 PR 链接与模板提示语的占位提交必须拒绝：要求原 PR、失败事件、失败轮次与
+    版本齐备，动作在白名单内，且要么给出介入目标/验收条件，要么描述里存在链接之外
+    的实质内容。版本确不可核实时前端下发「未知」，不阻断建单也不臆造 sha。
+    """
+    try:
+        pr_number = int(ctx.get("pr_number") or 0)
+        event_seq = int(ctx.get("event_seq") or 0)
+        round_no = int(ctx.get("round") or 0)
+    except (TypeError, ValueError):
+        pr_number, event_seq, round_no = 0, 0, 0
+    action = str(ctx.get("action") or "").strip()
+    failed_version = str(ctx.get("failed_version") or "").strip()
+    current_version = str(ctx.get("current_version") or "").strip()
+    target = str(ctx.get("target") or "").strip()
+    acceptance = str(ctx.get("acceptance") or "").strip()
+    if pr_number <= 0 or event_seq <= 0:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "intervention_context_incomplete",
+            "message": "介入建单缺少原 PR 或失败事件编号"})
+    if round_no <= 0:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "intervention_context_incomplete",
+            "message": "介入建单缺少失败轮次"})
+    if not (failed_version or current_version):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "intervention_context_incomplete",
+            "message": "介入建单缺少失败版本或当前版本"})
+    if action not in _PR_ISSUE_CREATING_ACTIONS:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "invalid_intervention_action",
+            "message": "介入动作仅支持 " + "/".join(_PR_ISSUE_CREATING_ACTIONS)})
+    _stripped = re.sub(r"https?://\S+", "", description or "")
+    _stripped = _stripped.replace("PR 链接", "").replace("请描述需要介入解决的问题", "").strip()
+    if not (target or acceptance or len(_stripped) >= 8):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "intervention_placeholder_rejected",
+            "message": "仅有 PR 链接与模板提示语的表单不能创建需求，请补充介入目标或验收条件"})
+    return (pr_number, event_seq, round_no, failed_version, current_version,
+            action, target, acceptance)
+
+
+def _find_intervention_ticket(repo_keys: list[str], pr_number: int, event_seq: int) -> str:
+    placeholders = ",".join("?" * len(repo_keys))
+    try:
+        with runtime_read(_rt_db) as c:
+            c.execute(
+                f"SELECT issue_number FROM grape_t_pr_intervention_ticket WHERE repo_key IN ({placeholders}) "
+                f"AND pr_number=? AND event_seq=? LIMIT 1",
+                (*repo_keys, int(pr_number), int(event_seq)))
+            row = c.fetchone()
+        return str(row[0]) if row and row[0] else ""
+    except Exception:
+        return ""
+
+
+def _save_intervention_ticket(repo_key: str, pr_number: int, event_seq: int,
+                              scene_id: str, action: str, issue_number, actor: str) -> str:
+    """写入介入建单票据并重读确认；写失败抛异常由调用方转成失败请求。
+
+    票据是「同一失败事件不重复建单」的幂等依据：只 log.warning 吞掉写失败会让
+    create_issue 返回成功而票据缺失，下一次点击再次建单，故必须写后重读确认。
+    """
+    from src.kernel.session_manager import db_lock
+    _num = str(issue_number or "").lstrip("#").strip()
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "INSERT OR IGNORE INTO grape_t_pr_intervention_ticket "
+                "(id, repo_key, pr_number, event_seq, scene_id, action, issue_number, actor) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (uuid7_str(), repo_key, int(pr_number), int(event_seq), scene_id or "", action or "",
+                 _num, actor or ""))
+            _rt_db.commit()
+        _stored = _find_intervention_ticket([repo_key], pr_number, event_seq)
+    except Exception as _e:
+        log.warning(f"issues: save intervention ticket failed {repo_key}/#{pr_number}: {_e}")
+        raise
+    if not _stored:
+        log.warning(
+            f"issues: intervention ticket not persisted after write {repo_key}/#{pr_number}")
+        raise RuntimeError("intervention ticket not persisted")
+    return _stored
+
+
+@router.post("/{owner}/{repo}", operation_id="issues_create", summary="Create issue (unified entry)", description="Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, assignee?, scene_id?, is_subtask_mode?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created). Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.")
 async def create_issue(owner: str, repo: str, body: dict = None,
                        user: dict = Depends(require_org_member)):
     """创建 Issue（对外唯一创建入口）：建 GitCode Issue + 建档 + 触发 pipeline。
@@ -4858,10 +5900,43 @@ async def create_issue(owner: str, repo: str, body: dict = None,
     # Issue #3621：trigger_pipeline 可选布尔（缺省 true，保持既有行为零破坏）
     _trigger_pipeline = _parse_bool_field(
         _body.get("trigger_pipeline"), "trigger_pipeline", True)
+    # Issue #6789：介入建单上下文——先校验完整性、复用同事件已有介入单，再落上下文。
+    _title = _body.get("title", "") or ""
+    _description = _body.get("description", "") or ""
+    _pr_ctx = _pr_intervention_context(_body)
+    _pr_num = _pr_seq = 0
+    _pr_action = ""
+    if _pr_ctx is not None:
+        (_pr_num, _pr_seq, _pr_round, _failed_ver, _current_ver,
+         _pr_action, _target, _acceptance) = _validate_pr_intervention(
+            _pr_ctx, _description)
+        _repo_keys = _repo_keys_of(owner, repo)
+        _existing_issue = _find_intervention_ticket(_repo_keys, _pr_num, _pr_seq)
+        if _existing_issue:
+            return {
+                "ok": True, "created": False, "existing": True,
+                "issue_number": _existing_issue, "pr_number": _pr_num,
+                "event_seq": _pr_seq,
+                "message": f"该失败事件已有介入单 #{_existing_issue}，已复用未重复建单",
+            }
+        _ctx_lines = [f"原 PR: #{_pr_num}", f"失败事件编号: {_pr_seq}",
+                      f"失败轮次: 第 {_pr_round} 轮"]
+        if _failed_ver:
+            _ctx_lines.append(f"失败版本: {_failed_ver}")
+        if _current_ver:
+            _ctx_lines.append(f"当前版本: {_current_ver}")
+        if _target:
+            _ctx_lines.append(f"介入目标: {_target}")
+        if _acceptance:
+            _ctx_lines.append(f"验收条件: {_acceptance}")
+        if _description:
+            _description = _description.rstrip() + "\n\n" + "\n".join(_ctx_lines)
+        else:
+            _description = "\n".join(_ctx_lines)
     b = TaskCreateBody(
         repo_key=_repo_key,
-        title=_body.get("title", "") or "",
-        description=_body.get("description", "") or "",
+        title=_title,
+        description=_description,
         assignee=_body.get("assignee", "") or "",
         scene_id=_scene_id,
         scene_name=_body.get("scene_name", "") or "",
@@ -4869,7 +5944,26 @@ async def create_issue(owner: str, repo: str, body: dict = None,
         attachments=_body.get("attachments") or [],
         trigger_pipeline=_trigger_pipeline,
     )
-    return await create_task_via_issue(b, user)
+    _created = await create_task_via_issue(b, user)
+    if _pr_ctx is not None:
+        _num_out = (_created or {}).get("issue_number") or (_created or {}).get("number")
+        if not _num_out:
+            raise HTTPException(status_code=500, detail={
+                "code": 500, "reason": "intervention_ticket_write_failed",
+                "message": "介入单已提交但未返回单号，未登记票据；请稍后重试或到需求列表确认"})
+        try:
+            _saved = _save_intervention_ticket(
+                _repo_key, _pr_num, _pr_seq, _scene_id, _pr_action,
+                str(_num_out).lstrip("#"), _actor_of(user))
+        except Exception as _e:
+            log.warning(f"issues: intervention ticket persist failed: {_e}")
+            raise HTTPException(status_code=500, detail={
+                "code": 500, "reason": "intervention_ticket_write_failed",
+                "message": "介入单票据写入失败，未完成幂等登记；请重试（已建单可到需求列表查看）"})
+        _created.setdefault("pr_number", _pr_num)
+        _created.setdefault("event_seq", _pr_seq)
+        _created.setdefault("intervention_issue", _saved)
+    return _created
 
 def _state_labels_from_issue(issue: dict) -> tuple[str, list]:
     """Issue #4092：从 VCS issue 对象取 state/labels——**原值透传**（QA round-13 B1）。

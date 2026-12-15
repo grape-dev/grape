@@ -118,12 +118,19 @@ fi
 "$PY" -m pytest -q tests/runtime/test_issue_5030_event_type_backfill.py \
                       tests/runtime/test_issue_3905_env_contract_completion.py \
                       tests/runtime/test_issue_2395_runtime_env_contract.py || exit 1
+# Issue #6776（PR #3756 复审 Standards Required）：批量概览脚本与详情页 ai-fill
+# 同源、真实写库/审计路径、OBS 对象缺失记失败、分类树不可判定中止、official
+# description 同步守卫——此前只在本地跑过，本门禁与 CI 均无入口。与
+# .github/workflows/lint.yml 的同名步骤保持同一命令。
+"$PY" -m pytest -q tests/mgmt/test_issue6776_skill_overview_regeneration.py || exit 1
 # PR #1377 复审 I-5：check-all 全绿 ≠ 守卫绿。两条前端缓存棘轮（页面模块 ?v= 冻结表、
 # 语言包内容指纹/cacheVer 单调）与 node 前端用例此前不在本门禁内，导致「check-all exit 0」
 # 掩盖了 head 上真实失败的守卫。此处纳入统一门禁。
 "$PY" -m pytest -q tests/api/test_frontend_cache_version_ratchet.py \
                       tests/api/test_i18n_locale_cache_ratchet.py \
-                      tests/api/test_frontend_bundle_source_ratchet.py || exit 1
+                      tests/api/test_frontend_bundle_source_ratchet.py \
+                      tests/runtime/test_frontend_chinese_literal_ratchet.py \
+                      tests/api/test_openapi_request_schema_drift.py || exit 1
 # Issue #4000（PR #2206 复审 Required）：trace 中继入口断连收口此前只在本地跑过，
 # CI/门禁无白名单入口——入口 ClientDisconnect→204、断连打点且不转发、正常上报零回归
 # 三条不变量静默回归不可见。与相邻 relay（#3699/#3749）及 #4248 用例同组。

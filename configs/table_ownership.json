@@ -154,6 +154,7 @@
     "scene_market": "mgmt",
     "grape_t_scene_practice": "mgmt",
     "grape_t_scene_wish": "mgmt",
+    "grape_t_scene_comment": "mgmt",
     "scene_skill_ref": "mgmt",
     "session_api_tokens": "mgmt",
     "signup_whitelist": "mgmt",
@@ -199,6 +200,8 @@
     "grape_t_pr_issue_auto_close": "runtime",
     "grape_t_folded_terminal": "runtime",
     "grape_t_task_commit_bindings": "runtime",
+    "grape_t_pr_failure_disposition": "runtime",
+    "grape_t_pr_intervention_ticket": "runtime",
     "grape_t_sandbox_lifecycle_events": "runtime",
     "grape_t_issue_external_sync": "runtime",
     "grape_t_worker_instances": "runtime"

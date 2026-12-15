@@ -7279,7 +7279,185 @@ def task_owned_by_credential(task_id, credential_id) -> tuple:
         return True, ""
 
 
+def _is_db_locked(exc: BaseException) -> bool:
+    """DB 繁忙/锁竞争判定（与 HTTP 503 降级同一分类，避免两处口径漂移）。"""
+    try:
+        from src.api.exception_handlers import is_db_busy_error
+        return is_db_busy_error(exc)
+    except Exception:
+        return False
+
+
+def _terminal_writeback_retry_attempts() -> int:
+    # B2 五源（Issue #6789）：
+    # 1. 取值来源：本批新增（终态写回重试预算）
+    # 2. 上游约束：无透传
+    # 3. 影响面：终态写回遇 DB 锁时的重试次数
+    # 4. 回退路径：env GRAPE_TERMINAL_WRITEBACK_RETRY_ATTEMPTS
+    # 5. 定案证据：<undecided: 需要 DB 锁持有时长分布实测来收敛
+    #    （次数过多放大锁竞争，过少漏掉瞬时锁释放）>。当前 3 为临时工作值。
+    return _env_int("GRAPE_TERMINAL_WRITEBACK_RETRY_ATTEMPTS", 3)
+
+
+def _terminal_writeback_retry_delay(attempt: int) -> float:
+    # B2 五源（Issue #6789）：
+    # 1. 取值来源：本批新增（终态写回退避基数）
+    # 2. 上游约束：无透传
+    # 3. 影响面：终态写回重试间隔（base × attempt 线性退避）
+    # 4. 回退路径：env GRAPE_TERMINAL_WRITEBACK_RETRY_DELAY_S
+    # 5. 定案证据：<undecided: 需要 DB 锁恢复时间分布实测来收敛退避梯度
+    #    （基数过短撞同一锁窗口，过长拖慢终态收敛）>。当前 1.0 为临时工作值。
+    from src.kernel.env_values import env_float
+    base = env_float("GRAPE_TERMINAL_WRITEBACK_RETRY_DELAY_S", 1.0, minimum=0.0)
+    return base * max(1, int(attempt))
+
+
+def _terminal_writeback_replay_attempts() -> int:
+    return _env_int("GRAPE_TERMINAL_WRITEBACK_MAX_ATTEMPTS", 3)
+
+
+def _read_task_started_at(task_id):
+    """当前执行的 ``started_at``（journal 代次守卫用）；读失败返回 None。"""
+    try:
+        c = _rt_db.cursor()
+        c.execute("SELECT started_at FROM agent_tasks WHERE id=?", (task_id,))
+        row = c.fetchone()
+        return str(row[0] or "") if row else None
+    except Exception:
+        return None
+
+
 def update_task_status(task_id, status, **kw):
+    """终态写回入口：遇 SQLite/MySQL 写锁有限重试，耗尽则落盘待补写。
+
+    重试安全：`_update_task_status_once` 对已终态任务短路，且并发槽释放在同一事务
+    内完成，重放一次已提交的终态写不会二次释放槽或二次级联事件。
+
+    进程已 exit 后无法再靠内存重试恢复，故耗尽后把写回参数落到库文件旁的 journal
+    （``terminal_writeback``），由 sweeper 在锁释放后幂等补写。
+    """
+    if not str(task_id or "").strip():
+        return None
+    _attempts = _terminal_writeback_retry_attempts()
+    _last = None
+    for _attempt in range(1, _attempts + 1):
+        try:
+            return _update_task_status_once(task_id, status, **kw)
+        except Exception as _exc:
+            if not _is_db_locked(_exc):
+                raise
+            _last = _exc
+            try:
+                _rt_db.rollback()
+            except Exception:
+                pass
+            if _attempt < _attempts:
+                _delay = _terminal_writeback_retry_delay(_attempt)
+                log.warning(f"update_task_status: db locked for task {task_id} "
+                            f"(attempt {_attempt}/{_attempts}), retry in {_delay:.2f}s")
+                if _delay:
+                    time.sleep(_delay)
+    log.error(f"update_task_status: db stayed locked for task {task_id} after "
+              f"{_attempts} attempt(s)")
+    # 只有终态写需要跨进程补写；running 等非终态写回失败仍交调用方/HTTP 层处理，
+    # 不能落 journal（非终态记录无从补写，静默丢弃会让任务停在错误状态）。
+    if status not in TASK_TERMINAL_STATUSES:
+        raise _last
+    log.error(f"update_task_status: deferring terminal write task {task_id} to journal")
+    from src.domains.runtime.engine import terminal_writeback as _twb
+    _started_at = _read_task_started_at(task_id)
+    _path = _twb.defer(task_id, status, kw, started_at=_started_at or "",
+                       error=str(_last or ""))
+    if not _path:
+        # 无法落盘就没有可跨进程补写的记录，不能假装 deferred 让任务永久 running。
+        log.error(f"update_task_status: cannot journal terminal write task {task_id}; "
+                  f"surfacing lock error to caller")
+        raise _last
+    return {"status": "deferred", "task_id": task_id}
+
+
+def _mark_terminal_writeback_failed(task_id, status, record, exc) -> bool:
+    """Final failure: rewrite the task as an explicit `blocked` with the cause.
+
+    `blocked` is terminal and, unlike `failed`, is not picked up by automatic
+    redispatch — a task that already produced external operations must not be
+    rerun without a human confirming.
+    """
+    reason = f"终态写回失败（原状态={status}）：{exc}"[:500]
+    errors = json.dumps([{
+        "code": "TERMINAL_WRITEBACK_FAILED",
+        "message": reason,
+        "intended_status": status,
+    }], ensure_ascii=False)
+    _blocked_kw = {"exit_code": 1, "result_text": reason, "errors": errors,
+                   "failure_category": "terminal_writeback_failed"}
+    _started_at = str((record or {}).get("started_at") or "")
+    if _started_at:
+        _blocked_kw["expect_started_at"] = _started_at
+    try:
+        _update_task_status_once(task_id, TASK_BLOCKED, **_blocked_kw)
+    except Exception as e:
+        log.error(f"terminal writeback: mark blocked failed task={task_id}: {e}")
+        return False
+    log.error(f"terminal writeback: task={task_id} intended={status} could not be "
+              f"written after {record.get('attempts')} replay(s); marked blocked")
+    return True
+
+
+def flush_deferred_terminal_writes() -> dict:
+    """Reapply journaled terminal writes once the DB lock is gone (idempotent).
+
+    Runs on the sweeper path. Each record replays through the same atomic terminal
+    write, so task status, event status and busy slot release converge together.
+    The record's ``started_at`` becomes an optimistic execution guard: if the task
+    was requeued and re-claimed, the stale outcome is skipped instead of landing
+    on the new execution. Lock errors keep the record for the next round;
+    non-lock errors that exhaust the replay budget rewrite the task as `blocked`
+    so it cannot stay `running` and cannot be auto-rerun.
+    """
+    from src.domains.runtime.engine import terminal_writeback as _twb
+    _max_attempts = _terminal_writeback_replay_attempts()
+    stats = {"replayed": 0, "skipped": 0, "failed": 0, "blocked": 0}
+    for record in _twb.pending():
+        task_id = str(record.get("task_id") or "")
+        status = str(record.get("status") or "")
+        kwargs = dict(record.get("kwargs")) if isinstance(record.get("kwargs"), dict) else {}
+        _started_at = str(record.get("started_at") or "")
+        if not task_id or status not in TASK_TERMINAL_STATUSES:
+            _twb.resolve(record)
+            continue
+        # 执行代次守卫：任务已被 requeue/重新 claim（started_at 变化）时，旧执行
+        # 的终态不得写到新执行上，丢弃该记录（新执行会自行写回）。
+        if _started_at:
+            _current = _read_task_started_at(task_id)
+            if _current is not None and _current != _started_at:
+                log.info(f"terminal writeback: task={task_id} execution superseded "
+                         f"(started_at changed), drop stale {status}")
+                _twb.resolve(record)
+                stats["skipped"] += 1
+                continue
+            kwargs["expect_started_at"] = _started_at
+        try:
+            _update_task_status_once(task_id, status, **kwargs)
+        except Exception as exc:
+            attempts_after = int(record.get("attempts") or 0) + 1
+            record = _twb.bump(record, str(exc))
+            if _is_db_locked(exc) or attempts_after < _max_attempts:
+                stats["failed"] += 1
+                continue
+            if _mark_terminal_writeback_failed(task_id, status, record, exc):
+                _twb.resolve(record)
+                stats["blocked"] += 1
+            else:
+                stats["failed"] += 1
+            continue
+        _twb.resolve(record)
+        stats["replayed"] += 1
+        log.info(f"terminal writeback: replayed task={task_id} status={status}")
+    return stats
+
+
+def _update_task_status_once(task_id, status, **kw):
     """终态幂等(重放安全): 已终态则不再更新(见 tech-impl 2.2).
 
     Issue #1938：可选关键字 ``cascade_trigger``（``update_task_status`` / ``sweeper``）
@@ -8002,6 +8180,15 @@ def report_messages(task_id, messages, seq_start: int | None = None, task: dict 
                             _last_err = _ie
                             _reserved = None  # 预留起点撞号 → 后续尝试改单语句原子分配
                             if _attempt < 2:
+                                # B2 五源（Issue #6789）：
+                                # 1. 取值来源：本批新增（seq 撞号退避基数）
+                                # 2. 上游约束：无透传
+                                # 3. 影响面：task_messages seq 撞号重试间隔
+                                # 4. 回退路径：无 env（内联退避，撞号为罕见路径）
+                                # 5. 定案证据：<undecided: 需要 seq 撞号频率与
+                                #    持续时间分布实测来收敛基数
+                                #    （过短撞同一并发窗口，过长拖慢消息落库）>。
+                                #    当前 0.01 为临时工作值。
                                 time.sleep(0.01 * (2 ** _attempt))
                     if not _ok:
                         raise _last_err or RuntimeError("task_messages insert retries exhausted")

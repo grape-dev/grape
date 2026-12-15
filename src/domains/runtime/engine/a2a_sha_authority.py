@@ -15,6 +15,25 @@ CONTEXT_SHA_SOURCE = "a2a.context"
 DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
 DELIVERY_SHA_SOURCE_UNRESOLVED = "unresolved"
 
+
+def normalize_pr_ref(pr_number) -> str:
+    """把派发载荷里的 PR 引用归一成「真实 PR 号」或空串。
+
+    无现存 PR 的建 PR 类卡片会带 ``pr_number=0``（JSON 数字或字符串）。``0``
+    不是真实 PR：按 PR 号查询只会得到 ``invalid_pr_number`` 并跳过分支 tip 解析。
+    因此 ``0`` / ``#0`` / 空 一律归一为空串，只有正整数原样返回；非法非数字
+    保持原值交由下游显式拒绝。
+    """
+    raw = str(pr_number if pr_number is not None else "").strip().lstrip("#")
+    if not raw:
+        return ""
+    try:
+        if int(raw) == 0:
+            return ""
+    except (TypeError, ValueError):
+        return raw
+    return raw
+
 # 权威口径（用户反馈原文）：本派发 context 若与 GRAPE_DELIVERY_SHA 不一致，
 # context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准。
 AUTHORITY_NOTE = "context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准"
@@ -169,7 +188,7 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
                                 existing_base_ref: str = "",
                                 branch_resolver=None) -> dict:
     text = str(context or "")
-    pr = str(pr_number or "").strip()
+    pr = normalize_pr_ref(pr_number)
     if not pr:
         # Issue #6609：建 PR 类派发卡片（pr_number=0）不再短路；按目标分支 tip /
         # 已有快照解析 base，失败显式标错误码供 Agent 侧闭环。

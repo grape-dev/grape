@@ -9869,23 +9869,11 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
             if not _r_push.get("ok"):
                 _err = _r_push.get("message") or "git push failed"
                 _log.warning(f"direct linked PR: push failed {_rk}: {_err}")
-                _entry = {"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"}
-                # Issue #6045：写路径 push 失败若为仓库归档，归一为结构化证据并观测，
-                # 避免「仓库状态故障」被静默表现为代码交付失败。
-                try:
-                    from src.domains.runtime.engine.repo_archive_watch import classify_write_failure
-                    _archive = classify_write_failure(
-                        _rk, _err, evidence=f"linked-pr push {_wt_branch}")
-                    if _archive:
-                        _entry.update({
-                            "error_code": _archive["error_code"],
-                            "request_id": _archive.get("request_id") or "",
-                            "failure_layer": _archive.get("failure_layer") or "",
-                            "failed_at": _archive.get("failed_at") or "",
-                            "archive_reason": _archive.get("reason") or "",
-                        })
-                except Exception as _oae:  # noqa: BLE001 - 观测失败不改变失败语义
-                    _log.warning(f"direct linked PR: repo_archive observe failed {_rk}: {_oae}")
+                from src.domains.runtime.engine.repo_archive_watch import (
+                    build_push_failure_entry)
+                _entry = build_push_failure_entry(
+                    _rk, _r_push, _err, evidence=f"linked-pr push {_wt_branch}",
+                    warn=_log.warning)
                 _results.append(_entry)
                 continue
 
@@ -10800,9 +10788,9 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
         log.info(f"PR-sub: posted result comment to {repository}/pulls/{pr_number}")
     except Exception as e:
         # Issue #754：GitCode 已 merged PR 评论 405（not allowed to be reviewed after being
-        # merged）→ 等价留痕通道回写兜底：按关联解析（结构化信号并集 + 标题 #N，与待合入
-        # 扫描同口径；结构化/源分支同号保留，标题自引用剔除）取唯一 Issue，写
-        # /issues/{linked}/comments；无关联/多义 fail-closed，不写同号 Issue（Issue #6615）。
+        # merged）→ 等价留痕通道回写兜底：按关联解析（结构化信号并集 + 标题 #N、排除自身
+        # 编号，与待合入扫描同口径）取唯一 Issue，写 /issues/{linked}/comments；无关联/多义
+        # fail-closed，不写同号 Issue（Issue #6615）。
         _code754 = getattr(e, "code", None)
         _eurl754 = getattr(e, "url", "") or str(e)
         if _code754 == 405 and "/pulls/" in _eurl754 and "gitcode.com" in _eurl754:

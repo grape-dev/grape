@@ -98,6 +98,12 @@ jobs:
           node tests/js/test_issue_6004_create_platform_set.js
           # Issue #6477: 托管列表星标点击不得即时重排（同名仓跨平台各自独立）。
           node tests/js/test_issue_6477_favorite_click_order.js
+          # Issue #6765: 无 hash 默认落需求中心、hash 深链直达（含 _restoreNavAfterLogin
+          # 的 #dash/#event/#issue 行为断言与首帧高亮/路由表）。
+          node tests/js/test_app_deeplink.js
+          node tests/js/test_issue_6765_default_tasks.js
+          # Issue #6788：QA 轮次结论以执行状态为准，timeout/failed 等终态不判通过。
+          node tests/js/test_issue_6788_qa_verdict.js
           # Issue #6825: 半截托管卡片不得再叠「缺推送凭据 + 补绑 + 加入并托管」；
           # 已托管行保留凭据徽标与补绑入口。断言改回即红。
           node tests/js/test_issue_6825_half_hosted_card.js
@@ -263,7 +269,9 @@ jobs:
                             tests/insight/test_pr1077_observability_endpoints.py \
                             tests/api/test_frontend_cache_version_ratchet.py \
                             tests/api/test_i18n_locale_cache_ratchet.py \
-                            tests/api/test_frontend_bundle_source_ratchet.py
+                            tests/api/test_frontend_bundle_source_ratchet.py \
+                            tests/runtime/test_frontend_chinese_literal_ratchet.py \
+                            tests/api/test_openapi_request_schema_drift.py
       - name: "Engine dispatch_blocked / claim-chain parity regression (issue #6501)"
         # Issue #6501 观测面与认领链同尺子：新增后端熔断（backend_status degraded）
         # 覆盖、engine-status 三个新字段，以及 Dashboard 徽标源级断言。此前只跑在
@@ -294,6 +302,12 @@ jobs:
         # 与展示层/派发同口径。此前只在本地跑，CI 无入口，合入后回归不可见。
         run: |
           python -m pytest -q tests/mgmt/test_skill_priority_default_safe.py
+      - name: Skill market overview batch regeneration regression (issue #6776)
+        # Issue #6776：批量概览脚本与详情页 ai-fill 同源、真实写库/审计路径、
+        # OBS 对象缺失记失败、分类树不可判定时中止、official description 同步守卫。
+        # 本 job 逐文件列举、无目录级兜底，未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue6776_skill_overview_regeneration.py
       - name: OpenAPI contract copy integrity regression
         # 库内契约副本（/static/openapi.json 下载源）此前只比路径集合，一次误提交的
         # 重生成副本「409 个 path 不变、schema 从 207 掉到 46、116 处 $ref 悬空」照样全绿。

@@ -1221,6 +1221,67 @@ def clear_deferred_reset_records_for_issue(repo_key: str, issue_num) -> int:
     return removed
 
 
+def issue_archive_dirs(repo_key: str, issue_num, agent_type: str = "") -> list:
+    """该 Issue 下归属指定 agent 的归档快照目录（绝对路径；归属不可判定者跳过）。
+
+    快照集合只取自 ``archive_snapshot_dirs``：运维手工创建/改名的同层目录不是快照
+    （Issue #4374 QA Required-1），不能在 reset 清理时被当作快照回收。
+    """
+    issue_dir = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
+    out = []
+    for archive_dir in archive_snapshot_dirs(issue_dir):
+        try:
+            with open(os.path.join(archive_dir, MANIFEST_NAME),
+                      "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception:  # noqa: BLE001 - 归属不可判定则保留
+            continue
+        if agent_type and str(manifest.get("agent") or "") != agent_type:
+            continue
+        out.append(archive_dir)
+    return out
+
+
+def clear_issue_archives(repo_key: str, issue_num, agent_type: str = "",
+                         only=None) -> int:
+    """删除该 Issue 下归属指定 agent 的归档快照（含 reset record）。
+
+    Issue #6777：`workspace/reset` 后如果旧归档仍在，下一轮派发
+    ``restore_worktree_from_bundle`` 会再次把上一轮产物回放进干净工作区，使
+    ``stale_baseline_dirty`` 复现——重置接口对这类卡死形同无效。快照集合取自
+    ``archive_snapshot_dirs`` 并按其 manifest 的 ``agent`` 过滤，避免同 Issue 其它
+    角色（qa/sre）的归档或运维手工目录被误删；manifest 缺失/损坏的目录保留。
+    ``only`` 限定只删指定的历史快照，未提供时删除全部匹配项。
+
+    reset record 只在它指向被删快照时才移除：cleanup 刚写入的记录指向本次新保全的
+    归档，删掉会让 ``inject_reset_context``/``auto_restored`` 的告知失效。
+    """
+    targets = list(only) if only is not None else issue_archive_dirs(
+        repo_key, issue_num, agent_type)
+    removed = 0
+    for archive_dir in targets:
+        try:
+            shutil.rmtree(archive_dir)
+            removed += 1
+        except Exception as e:  # noqa: BLE001 - 单个快照清理失败不阻断其余
+            log.warning(f"worktree reset guard: archive clear failed "
+                        f"{archive_dir}: {e}")
+    if removed and agent_type:
+        record_path = reset_record_path(repo_key, issue_num, agent_type)
+        record = load_reset_record(repo_key, issue_num, agent_type)
+        if record and str(record.get("archive_dir") or "") in set(targets):
+            try:
+                os.remove(record_path)
+            except Exception as e:  # noqa: BLE001 - record 删除失败不影响结论
+                log.warning(f"worktree reset guard: stale record clear failed "
+                            f"{record_path}: {e}")
+    if removed:
+        log.warning(f"worktree reset guard: cleared {removed} archived "
+                    f"snapshot(s) repo={repo_key} issue={issue_num} "
+                    f"agent={agent_type or '*'}")
+    return removed
+
+
 def _ensure_private_dir(path: str) -> None:
     """归档树目录 0700（含凭据类未跟踪文件时，同机其它任务不可读）。
 
@@ -1463,6 +1524,44 @@ def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
     }
 
 
+def _record_bundle_archive_notice(repo_key: str, issue_num, agent_type: str,
+                                  task_id: str, bundle_path: str,
+                                  unpushed_count: int, dirty_count: int,
+                                  untracked_count: int) -> None:
+    """把 `worktree.bundle` 归档写成可查询事件。
+
+    repush 消费的是 bundle，而不是单独补丁；只留 WARN 会让「归档恢复」在 Issue
+    事件详情里找不到证据。无未推送提交且无 dirty/untracked 时不产生事件。
+    """
+    if not repo_key or not str(issue_num or "").strip():
+        return
+    if max(int(unpushed_count or 0), int(dirty_count or 0),
+           int(untracked_count or 0)) <= 0:
+        return
+    try:
+        from src.api.event_store import append_event
+        append_event(
+            repo_key=repo_key, event_type="workspace_archive",
+            title=f"worktree bundle archive: issue #{issue_num} {agent_type or ''}".strip(),
+            issue_id=f"#{str(issue_num).lstrip('#')}",
+            agent_type=agent_type or "", source="runtime",
+            summary=(f"worktree bundle archived: unpushed={int(unpushed_count or 0)} "
+                     f"dirty={int(dirty_count or 0)} "
+                     f"untracked={int(untracked_count or 0)} path={bundle_path}"),
+            payload={"archive_path": bundle_path, "artifact": "worktree.bundle",
+                     "unpushed_count": int(unpushed_count or 0),
+                     "dirty_count": int(dirty_count or 0),
+                     "untracked_count": int(untracked_count or 0),
+                     "task_id": str(task_id or ""),
+                     "agent_type": agent_type or ""},
+            idempotency_key=(f"workspace-bundle-archive:{repo_key}:"
+                             f"{str(issue_num).lstrip('#')}:{agent_type or ''}:"
+                             f"{task_id or '-'}:{bundle_path}"),
+        )
+    except Exception as e:  # noqa: BLE001 - 事件记录失败不阻断归档
+        log.warning(f"worktree bundle archive notice failed {bundle_path}: {e}")
+
+
 def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
                                   agent_type: str, token: str = "",
                                   base_branch: str = "", reason: str = "",
@@ -1619,6 +1718,9 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
     res.update({"archived": True, "archive_dir": archive_dir,
                 "bundle_path": bundle_path, "record_path": record_path,
                 "record": record})
+    _record_bundle_archive_notice(
+        repo_key, issue_num, agent_type, task_id, bundle_path,
+        risk["unpushed_count"], len(risk["dirty"]), len(risk["untracked"]))
     log.warning(
         f"worktree reset guard: archived {repo_key} issue={issue_num} "
         f"agent={agent_type} unpushed={risk['unpushed_count']} "

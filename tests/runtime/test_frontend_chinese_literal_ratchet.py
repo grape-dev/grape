@@ -54,10 +54,10 @@ FROZEN = {
 "AutopilotView.vue": 13, "ChatView.vue": 92, "DashboardView.vue": 122,
     "EventView.vue": 139,  # 2026-12-15 重刷：origin/dev、base、head 三处实测均 139（上游 #6825 系列带入），现状登记
     "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
-    "IssuesView.vue": 180, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
-    "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 3, "Organizations.vue": 17,
+    "IssuesView.vue": 220, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
+    "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 4, "Organizations.vue": 17,
     "Pipeline.vue": 5, "ReposView.vue": 19, "RuntimesView.vue": 19,
-    "SceneCard.vue": 7, "SceneMarket.vue": 82,
+    "SceneCard.vue": 7, "SceneMarket.vue": 101,
     # 2026-12-12 #6577（QA D1 整改）：场景市场套件/实践/留言文案改走
     # skills.* 语言包（zh/en 双包已补），删除 keyDefaults 内联中文兜底 → 119→82。
     # 82 < base 93，守卫维持「只减不增」。

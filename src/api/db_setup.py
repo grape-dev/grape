@@ -83,6 +83,7 @@ from src.domains.mgmt.schema_ddl import (
 from src.domains.mgmt.scene_market_detail_schema import (
     _SCENE_PRACTICE_DDL,
     _SCENE_WISH_DDL,
+    _SCENE_COMMENT_DDL,
 )
 from src.domains.runtime.schema_ddl import (
     _EVENTS_TABLE_DDL,
@@ -131,6 +132,9 @@ from src.domains.runtime.schema_ddl import (
     _FOLDED_TERMINAL_DDL,
     # Issue #6158：任务提交绑定（workspace_id + task_sha + head_ref/base_ref）权威读回表
     _AGENT_TASK_COMMIT_BINDINGS_DDL,
+    # Issue #6789：PR 订阅失败处置登记 + 介入建单票据（新装库首跑建表；存量库 IF NOT EXISTS 兼得）
+    _PR_FAILURE_DISPOSITION_DDL,
+    _PR_INTERVENTION_TICKET_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
@@ -473,6 +477,8 @@ CREATE TABLE IF NOT EXISTS bot_seen_messages (
     # Issue #6577：场景实践 / 市场留言（新装库首跑；存量库由 202612100003 建表）
     ("grape_t_scene_practice", _SCENE_PRACTICE_DDL),
     ("grape_t_scene_wish", _SCENE_WISH_DDL),
+    # Issue #6780：场景概览用户评论（新装库首跑；存量库由 202612140004 建表补序）
+    ("grape_t_scene_comment", _SCENE_COMMENT_DDL),
     ("scene_skill_ref", _SCENE_SKILL_REF_DDL),
     # 引擎绑定真实性同步：场景引擎解绑审计表
     ("scene_engine_detach_log", _SCENE_ENGINE_DETACH_LOG_DDL),
@@ -628,6 +634,9 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("grape_t_folded_terminal", _FOLDED_TERMINAL_DDL),
     # Issue #6158：任务提交绑定权威读回表
     ("grape_t_task_commit_bindings", _AGENT_TASK_COMMIT_BINDINGS_DDL),
+    # Issue #6789：PR 失败处置登记 + 介入建单票据
+    ("grape_t_pr_failure_disposition", _PR_FAILURE_DISPOSITION_DDL),
+    ("grape_t_pr_intervention_ticket", _PR_INTERVENTION_TICKET_DDL),
 ]
 
 # ===== 渠道族（归属 mgmt；DDL 由 scripts/migrations/001 归位到 owner 域）=====
@@ -13209,6 +13218,22 @@ register_migration(
     post_check=_post_scene_market_detail_v2,
 )
 
+# ===== Issue #6780：场景概览用户评论（202612140004）=====
+# 建 grape_t_scene_comment 并补 seq 列/消重/建序索引。新装库 DDL 已在 _NEW_TABLES，
+# 本条兜底存量库；202612140003 已盖章库不会重跑旧函数，故升版本收敛缺列库。
+from src.domains.mgmt.migrations.scene_comment_table import (
+    create_scene_comment_table as _fn_scene_comment_table,
+    verify_scene_comment_table as _post_scene_comment_table,
+)
+register_migration(
+    version="202612140004",
+    name="scene-comment-seq-index",
+    kind="safe",
+    fn=_fn_scene_comment_table,
+    domains=("mgmt",),
+    post_check=_post_scene_comment_table,
+)
+
 # ===== Issue #4040：agent_tasks.skill_allow_user 补列 =====
 # 入队时的 allow_user 口径必须随任务落库：claim 物化（_attach_skill_obs /
 # runtime_task_skill_zip）与物化门禁只能从任务行判断是否允许 user 档；缺列时
@@ -15194,4 +15219,34 @@ register_migration(
     kind="safe",
     domains=("runtime",),
     fn=_fn_agent_tasks_recovery_attempts,
-    post_check=_post_agent_tasks_recovery_attempts,)
+    post_check=_post_agent_tasks_recovery_attempts,
+)
+
+# ===== Issue #6789：PR 失败处置登记表 + 介入建单票据表（202612160004/0005）=====
+# 两张表 DDL 已在 _NEW_TABLES（新装库直接建），本条兜底存量库幂等补建。
+# 取号：202612160002/0003 已被 issue6759-worker-instances-table / issue4809-cloud-sandboxes-state-refresh-index 占用，顺延。
+from src.domains.runtime.migrations.pr_failure_disposition import (  # noqa: E402
+    create_pr_failure_disposition_table as _fn_pr_failure_disposition,
+    verify_pr_failure_disposition_table as _post_pr_failure_disposition,
+)
+register_migration(
+    version="202612160004",
+    name="issue6789-pr-failure-disposition-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pr_failure_disposition,
+    post_check=_post_pr_failure_disposition,
+)
+
+from src.domains.runtime.migrations.pr_intervention_ticket import (  # noqa: E402
+    create_pr_intervention_ticket_table as _fn_pr_intervention_ticket,
+    verify_pr_intervention_ticket_table as _post_pr_intervention_ticket,
+)
+register_migration(
+    version="202612160005",
+    name="issue6789-pr-intervention-ticket-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pr_intervention_ticket,
+    post_check=_post_pr_intervention_ticket,
+)

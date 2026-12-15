@@ -155,3 +155,44 @@ export function plainTextSummary(input, maxLength = DEFAULT_MAX_LENGTH) {
   if (!paragraph) return ''
   return truncateSummary(paragraph, maxLength)
 }
+
+// 概览摘要用书面语：统一流程箭头、去掉口语句尾与提示词模板痕迹，收口为陈述句。
+// 标点按语种选择：中文用全角句读，英文用 ASCII 句读，避免英文摘要被写中文标点。
+const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/
+
+const COLLOQUIAL = [
+  [/你(?:可以|能够|可)/g, '可'],
+  [/帮你/g, '帮助'],
+  [/用来/g, '用于'],
+  [/搞定|弄好/g, '完成'],
+  [/一下/g, ''],
+  [/[啦哦呢呀吧]+(?=[。！？.!?]?$)/gu, ''],
+]
+
+export function professionalizeSummary(input) {
+  let text = firstParagraph(input)
+  if (!text) return ''
+  const chinese = CJK_RE.test(text)
+  for (const [pattern, replacement] of COLLOQUIAL) {
+    text = text.replace(pattern, replacement)
+  }
+  if (chinese) {
+    text = text.replace(/->|=>|→/g, '，')
+    text = text.replace(/[!！]+/g, '。')
+    text = text.replace(/\s*([，。；：])\s*/g, '$1')
+  } else {
+    text = text.replace(/\s*(?:->|=>|→)\s*/g, ', ')
+    text = text.replace(/！/g, '!')
+  }
+  text = text.replace(/\s+/g, ' ').trim()
+  text = text.replace(/^[，。、；：\s]+/u, '').replace(/[，、；：,;:\s]+$/u, '')
+  if (!text) return ''
+  if (!/[。！？.!?]$/u.test(text)) text += chinese ? '。' : '.'
+  return text
+}
+
+export function sceneSummary(input, maxLength = DEFAULT_MAX_LENGTH) {
+  const text = professionalizeSummary(input)
+  if (!text) return ''
+  return truncateSummary(text, maxLength)
+}

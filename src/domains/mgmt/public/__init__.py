@@ -1429,7 +1429,9 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            "health",
            # 组织下派快照读取口（A10 整改：runtime 引擎经 public 读取）
            "load_org_snapshot_files", "get_org_dispatch_snapshot",
-           "org_dispatch_terminal_statuses", "pipeline_transition", "node_role"]
+           "org_dispatch_terminal_statuses", "pipeline_transition", "node_role",
+           # A11 整改：runtime 处置权限闸跨域布尔出口（不直连 mgmt.user.db）
+           "has_user_repo_row"]
 
 
 # ---------- 命名查询白名单（P4 读路径：runtime 域代码读 mgmt 表） ----------
@@ -5915,7 +5917,7 @@ def session_token_set_expiry_by_prefix(prefix: str, expires_at: int) -> int:
     按 ``gitcredential:<原会话键>:`` 前缀批量作废，券不再在会话结束后继续可用。
 
     LIKE 通配符必须转义（前缀里的 ``%``/``_``/``!`` 不能当通配），用 `!` 作 ESCAPE
-    字符 —— 不能选反斜杠：SQLite 不解释字符串里的反斜杠转义，`ESCAPE '\\\\'`
+    字符 —— 不能选反斜杠：SQLite 不解释字符串里的反斜杠转义，反斜杠 ESCAPE
     会被判成两个字符而报错，`!` 在 SQLite/MySQL 语义一致。
     """
     pattern = (prefix.replace("!", "!!")
@@ -8066,6 +8068,21 @@ _filter_repos = filter_repos
 _check_repo_member = check_repo_member
 _resolve_repo_key = resolve_repo_key
 _dispatch_finding_core = dispatch_finding_core
+
+
+def has_user_repo_row(user_id: "int | str", repo_key: str) -> bool:
+    """Boolean: user_repos has a row for (user_id, repo_key) (Issue #4962 existence check).
+
+    A11 整改：runtime 处置权限闸经 public 跨域读 mgmt user_repos 表，
+    不直连 mgmt.user.db。任意拓扑：自有 DSN 走 mgmt 连接，单库回落进程主库。
+    """
+    rk = str(repo_key or "").strip()
+    if not rk:
+        return False
+    with _any_cursor() as c:
+        c.execute("SELECT 1 FROM user_repos WHERE user_id=? AND repo_key=? LIMIT 1",
+                  (user_id, rk))
+        return bool(c.fetchone())
 
 
 # ---- 场景/流水线配置（pipeline_config 收口） ----

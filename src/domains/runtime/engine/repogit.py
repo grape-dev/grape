@@ -763,9 +763,11 @@ def _decide_baseline_action(st: dict, work_dir: str, base_branch: str,
     """Issue #2136：判定基线动作（只读探测，不写工作区）。
 
     返回 ``(action, reason, extra)``：action ∈
-    ``skip`` / ``keep`` / ``raise`` / ``readonly`` / ``rebase`` / ``reset``；
+    ``skip`` / ``keep`` / ``raise`` / ``readonly`` / ``rebase`` / ``reset`` /
+    ``reset_after_archive``；
     ``raise`` 时 reason 为基线错误 reason、extra["tip"] 为期望基线 tip；
-    ``rebase`` 时 extra["expected_branch"] 为保留本地提交所需分支名。
+    ``rebase`` 时 extra["expected_branch"] 为保留本地提交所需分支名；
+    ``reset_after_archive`` 表示脏树但无本地提交（ahead==0），先幂等归档再 reset。
     """
     if skip or is_local_baseline_sentinel(base_branch):
         return "skip", "", {}
@@ -782,10 +784,16 @@ def _decide_baseline_action(st: dict, work_dir: str, base_branch: str,
     dirty, branch, _head = _worktree_state(work_dir, token=token)
     if dirty < 0:
         return "raise", "stale_baseline_unreadable", {}
+    ahead = st.get("ahead", -1)
     if dirty > 0:
+        # Issue #6777：ahead==0 时没有需要保护的本地提交，脏树通常来自终态归档回放
+        # （restore_worktree_from_bundle）。直接 raise 会让「回放→脏→拒跑→再回放」
+        # 形成确定性死循环，故先幂等再归档再 reset。ahead>0/ahead<0 仍 fail-closed，
+        # 避免 reset 丢掉未推送提交。
+        if ahead == 0:
+            return "reset_after_archive", "", {}
         return "raise", "stale_baseline_dirty", {}
     expected_branch = branch if branch and branch != "HEAD" else ""
-    ahead = st.get("ahead", -1)
     if ahead > 0:
         return "rebase", "", {"expected_branch": expected_branch}
     if ahead == 0:
@@ -793,6 +801,31 @@ def _decide_baseline_action(st: dict, work_dir: str, base_branch: str,
     # ahead<0：rev-list 失败/未知，无法证明工作区未含未推送提交。
     # fail-closed——不得按「纯落后」硬复位，避免丢本地提交。
     return "raise", "stale_baseline_ahead_unknown", {"tip": st.get("baseline_sha", "")}
+
+
+def _discard_archived_untracked(work_dir: str, record: dict) -> int:
+    """删除归档已保全的未跟踪产物，使 ``reset --hard`` 后工作区回到基线。
+
+    ``reset --hard`` 不会移除未跟踪文件；归档回放产生的未跟踪产物若留在新工作区，
+    会继续污染后续任务。仅删除 record 记录的已归档路径，越界路径/删除失败跳过。
+    """
+    root = os.path.realpath(work_dir)
+    removed = 0
+    for rel in list((record or {}).get("untracked") or []):
+        path = os.path.realpath(os.path.join(root, str(rel)))
+        if path == root or not path.startswith(root + os.sep):
+            continue
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            elif os.path.lexists(path):
+                os.remove(path)
+            else:
+                continue
+            removed += 1
+        except Exception as e:  # noqa: BLE001 - 单个清理失败不影响基线重置结论
+            log.warning(f"workspace.untracked_discard_failed path={path}: {e}")
+    return removed
 
 
 def _apply_baseline_rebase(st: dict, work_dir: str, base_branch: str,
@@ -843,6 +876,8 @@ def ensure_workspace_baseline_materialized(repo_key: str, work_dir: str,
       抛结构化错误（保留 requested_baseline 六要素），**不静默复用**；
     - HEAD 已包含基线（相等或仅 ahead）→ 原样返回；
     - 纯落后（ahead==0）→ ``reset --hard origin/<base>`` 重物化；
+    - 脏树但无本地提交（ahead==0，多为终态归档回放所致）→ 先幂等再归档
+      （bundle + dirty patch + untracked 快照）再 reset，失败仍抛结构化错误；
     - 有本地提交且落后（ahead>0）→ preserve + rebase（保留未推送工作）；
     - gitdir 只读（#2245/#1891 支持的部署形态）→ 不执行写操作，标注
       ``readonly_degraded=True`` 交由既有只读语义处理。
@@ -873,7 +908,23 @@ def ensure_workspace_baseline_materialized(repo_key: str, work_dir: str,
                 st, work_dir, base_branch, repo_key, token, issue_num=issue_num,
                 agent_type=agent_type, expected_branch=extra.get("expected_branch", "")):
             return st
-    elif action == "reset":
+    elif action in ("reset", "reset_after_archive"):
+        if action == "reset_after_archive":
+            # Issue #6777：脏树且无本地提交时，先按标准归档守卫保全现场，再 reset。
+            # 归档失败即 fail-closed，不静默丢弃未跟踪/已改动产物。
+            from src.domains.runtime.engine.worktree_guard import (
+                archive_worktree_before_reset)
+            _arch = archive_worktree_before_reset(
+                work_dir, repo_key, issue_num, agent_type, token=token,
+                base_branch=base_branch,
+                reason="stale_baseline_dirty_selfheal", task_id=task_id)
+            st["archive_dir"] = str(_arch.get("archive_dir") or "")
+            if not _arch.get("ok"):
+                _raise_baseline_error(
+                    issue_num, work_dir, base_branch, st,
+                    "stale_baseline_archive_failed", st.get("baseline_sha", ""))
+            st["archive_untracked_discarded"] = _discard_archived_untracked(
+                work_dir, _arch.get("record") or {})
         rr = _run_git(["-C", work_dir, "reset", "--hard", f"origin/{base_branch}"],
                       token=token, repo_key=repo_key)
         if rr is None or rr.returncode != 0:
@@ -884,6 +935,10 @@ def ensure_workspace_baseline_materialized(repo_key: str, work_dir: str,
     after["rematerialized"] = True
     after["skipped"] = False
     after["readonly_degraded"] = False
+    if st.get("archive_dir"):
+        after["archive_dir"] = st["archive_dir"]
+    if st.get("archive_untracked_discarded"):
+        after["archive_untracked_discarded"] = st["archive_untracked_discarded"]
     if after.get("contains_baseline") is not True:
         _raise_baseline_error(
             issue_num, work_dir, base_branch, after, "stale_baseline_unrepaired",
@@ -1550,9 +1605,45 @@ def _archive_workspace_label(issue_num, agent_type, task_id: str = "") -> str:
     return tid or f"issue{issue_num}-{agent_type}"
 
 
+def _record_workspace_archive_notice(repo_key: str, issue_num, agent_type: str,
+                                     task_id: str, archive_path: str,
+                                     dirty_count: int, untracked_count: int) -> None:
+    """Issue #6778：把归档 dirty/untracked 计数写成可查询事件（WARN 之外的证据）。
+
+    清理发生在事件终态之后，所以不写进原 failure_info，而是追加一条独立的
+    ``workspace_archive`` 事件；Issue 事件详情可按 event_type 直接看到计数与路径。
+    无 dirty/untracked 或缺少 Issue/仓库时不产生事件（证据只记必要场景）。
+    """
+    if not repo_key or not str(issue_num or "").strip():
+        return
+    if max(int(dirty_count or 0), int(untracked_count or 0)) <= 0:
+        return
+    try:
+        from src.api.event_store import append_event
+        append_event(
+            repo_key=repo_key, event_type="workspace_archive",
+            title=f"workspace archive: issue #{issue_num} {agent_type or ''}".strip(),
+            issue_id=f"#{str(issue_num).lstrip('#')}",
+            agent_type=agent_type or "", source="runtime",
+            summary=(f"workspace archive written: dirty={int(dirty_count or 0)} "
+                     f"untracked={int(untracked_count or 0)} path={archive_path}"),
+            payload={"archive_path": archive_path,
+                     "dirty_count": int(dirty_count or 0),
+                     "untracked_count": int(untracked_count or 0),
+                     "task_id": str(task_id or ""),
+                     "agent_type": agent_type or ""},
+            idempotency_key=(f"workspace-archive:{repo_key}:"
+                             f"{str(issue_num).lstrip('#')}:{agent_type or ''}:"
+                             f"{task_id or '-'}:{archive_path}"),
+        )
+    except Exception as e:  # noqa: BLE001 - 事件记录失败不阻断归档
+        log.warning(f"workspace archive notice failed {archive_path}: {e}")
+
+
 def _archive_workspace_patch(issue_dir: str, repo_key: str, task_id: str = "",
                              token: str = "", suffix: str = "",
-                             log_range: tuple | None = None) -> str:
+                             log_range: tuple | None = None,
+                             issue_num=None, agent_type: str = "") -> str:
     """工作区证据存档：脏树 diff + 未跟踪文件内容（+可选未推提交区间）→ artifacts/*.patch。
 
     移除/重建前保留证据（绝不丢改动）：`git diff HEAD --binary`（工作树+暂存 vs HEAD）
@@ -1606,6 +1697,9 @@ def _archive_workspace_patch(issue_dir: str, repo_key: str, task_id: str = "",
             f.write("".join(parts))
         log.warning(f"workspace archive written: {out} (dirty={max(dirty, 0)}, "
                     f"untracked={len(untracked)}, log_range={log_range})")
+        _record_workspace_archive_notice(
+            repo_key, issue_num, agent_type, task_id, out,
+            max(dirty, 0), len(untracked))
         return out
     except Exception as e:
         log.warning(f"workspace archive failed {issue_dir}: {e}")
@@ -1725,7 +1819,8 @@ def _archive_and_remove_worktree(issue_dir: str, base: str, repo_key: str,
     label = _archive_workspace_label(issue_num, agent_type, task_id)
     if not _archive_workspace_patch(issue_dir, repo_key, task_id=label,
                                     token=token, suffix=suffix,
-                                    log_range=log_range):
+                                    log_range=log_range,
+                                    issue_num=issue_num, agent_type=agent_type):
         return {"ok": False, "reason": "archive_failed"}
     # Issue #5044/#6118：.skills 等被 .gitignore 忽略，patch 证据链看不到；
     # 删除前做文件系统级快照，归档不完整即拒绝删除。
@@ -5292,7 +5387,8 @@ def push_branch_with_baseline(repo_key: str, worktree_dir: str, head_branch: str
         if r is None or r.returncode != 0:
             err = (r.stderr[:300] if r is not None and r.stderr else "git exec failed")
             return {"ok": False, "stage": "push", "reason": "push_failed",
-                    "message": f"git push failed: {err}", "sha": "", "baseline": ""}
+                    "message": f"git push failed: {err}", "sha": "", "baseline": "",
+                    "error_code": DELIVERY_FAILED}
         sha = _local_head_sha(worktree_dir, token=token, run_git=_g)
         return {"ok": True, "stage": stage, "reason": reason,
                 "message": "", "sha": sha, "baseline": ""}
@@ -5308,7 +5404,8 @@ def push_branch_with_baseline(repo_key: str, worktree_dir: str, head_branch: str
         reason = plan.get("reason") or "baseline_unavailable"
         return {"ok": False, "stage": "baseline_resolve", "reason": reason,
                 "message": f"{reason}: cannot resolve delivery baseline for {repo_key}",
-                "sha": "", "baseline": plan.get("baseline", "")}
+                "sha": "", "baseline": plan.get("baseline", ""),
+                "error_code": DELIVERY_FAILED}
 
     baseline = plan.get("baseline") or ""
     baseline_sha = plan.get("sha") or ""
@@ -5327,7 +5424,8 @@ def push_branch_with_baseline(repo_key: str, worktree_dir: str, head_branch: str
             return {"ok": False, "stage": "baseline_push",
                     "reason": "baseline_push_failed",
                     "message": f"baseline_push_failed: push {baseline} failed: {err}",
-                    "sha": "", "baseline": baseline}
+                    "sha": "", "baseline": baseline,
+                    "error_code": DELIVERY_FAILED}
         r = _push_refspecs(repo_key, worktree_dir, [head_refspec], token,
                            use_no_verify, False, run_git=_g)
     if r is None or r.returncode != 0:
@@ -5347,7 +5445,8 @@ def push_branch_with_baseline(repo_key: str, worktree_dir: str, head_branch: str
         return {"ok": False, "stage": "baseline_push",
                 "reason": "baseline_push_failed",
                 "message": f"baseline_push_failed: push {baseline} + {head_branch} "
-                           f"failed: {err}", "sha": "", "baseline": baseline}
+                           f"failed: {err}", "sha": "", "baseline": baseline,
+                "error_code": DELIVERY_FAILED}
     _baseline_probe_cache_put(cache_key, "pushed")
     sha = _local_head_sha(worktree_dir, token=token, run_git=_g)
     return {"ok": True, "stage": "pushed", "reason": "ok",
@@ -5440,6 +5539,96 @@ def askpass_path(issue_dir: str) -> str:
     if os.path.isfile(wrapper):
         return wrapper
     return os.path.join(issue_dir, ".git-askpass.sh")
+
+
+def _configured_core_askpass(issue_dir: str) -> str:
+    """读取 worktree 里 git push 实际消费的 ``core.askpass`` 配置值（缺失返回空串）。"""
+    _cfg = _run_git(["-C", issue_dir, "config", "--get", "core.askpass"], timeout=_GIT_CONFIG_TIMEOUT)
+    if _cfg is None or _cfg.returncode != 0:
+        return ""
+    return (_cfg.stdout or "").strip()
+
+
+def workspace_credential_channel(issue_dir: str, askpass_script=None) -> dict:
+    """Issue #6778：git 凭据通道可用性自检（判据 = push 实际消费的 core.askpass）。
+
+    Issue #6778 复现的故障形态是「工作区里有 `.git-askpass.sh` 旁证，但 push 消费的
+    ``core.askpass`` 未指向它/不可执行」——只查旁证文件会把 #6549 的
+    ``could not read Username`` 放行。因此判据取 git 配置的 ``core.askpass``：
+    ``askpass_script`` 为 ``_configure_worktree_askpass`` 的 readback 返回值时，与
+    配置值一并比对；为 ``None`` 时只读配置值；为空串表示写侧 readback 失败。
+
+    token 由 askpass 运行时从 env 读取，这里不落盘、不读取值。
+
+    Returns:
+        ``{"ok", "askpass", "gitdir", "reason", "detail"}``；``ok=False`` 时
+        ``reason`` ∈ ``issue_dir_missing`` / ``gitdir_missing`` / ``gitdir_unreadable``
+        / ``askpass_unset`` / ``askpass_mismatch`` / ``askpass_missing`` /
+        ``askpass_not_executable``。
+    """
+    out = {"ok": False, "askpass": "", "gitdir": "", "reason": "", "detail": ""}
+    if not issue_dir or not os.path.isdir(issue_dir):
+        out.update(reason="issue_dir_missing",
+                   detail=f"worktree 目录不存在: {issue_dir or '<empty>'}")
+        return out
+    _gitdir = resolve_gitdir(issue_dir)
+    out["gitdir"] = _gitdir
+    if not _gitdir:
+        out.update(reason="gitdir_missing",
+                   detail=f"gitdir 无法解析: {issue_dir}")
+        return out
+    if not os.path.isdir(_gitdir):
+        out.update(reason="gitdir_unreadable",
+                   detail=f"gitdir 不存在: {_gitdir}")
+        return out
+    # `.git-session` 是会话凭据 gitdir 的显式形态；存在却不可读时不能当作可用通道。
+    _session = os.path.join(issue_dir, _SESSION_GITDIR_NAME)
+    if os.path.isdir(_session) and not os.access(_session, os.R_OK | os.X_OK):
+        out.update(reason="gitdir_unreadable",
+                   detail=f"会话 gitdir 不可读: {_session}")
+        return out
+    if askpass_script is not None and not askpass_script:
+        out.update(reason="askpass_unset",
+                   detail="core.askpass 写入/回读失败（_configure_worktree_askpass 返回空）")
+        return out
+    _configured = _configured_core_askpass(issue_dir)
+    _expected = askpass_script or _configured
+    out["askpass"] = _expected
+    if not _expected:
+        out.update(reason="askpass_unset",
+                   detail=f"core.askpass 未配置，push 无凭据通道: {issue_dir}")
+        return out
+    if askpass_script and _configured != askpass_script:
+        out.update(reason="askpass_mismatch",
+                   detail=(f"core.askpass 回读不一致: expected={askpass_script} "
+                           f"got={_configured or '-'}"))
+        return out
+    if not os.path.isfile(_expected):
+        out.update(reason="askpass_missing",
+                   detail=f"askpass 脚本缺失: {_expected}")
+        return out
+    if not os.access(_expected, os.X_OK):
+        out.update(reason="askpass_not_executable",
+                   detail=f"askpass 脚本不可执行: {_expected}")
+        return out
+    out["ok"] = True
+    out["reason"] = ""
+    out["detail"] = ""
+    return out
+
+
+def credential_channel_failure(issue_dir: str, askpass_script=None) -> str:
+    """把凭据通道自检失败渲染成建树失败现场文本；可用时返回空串。
+
+    ``askpass_script`` 透传 ``_configure_worktree_askpass`` 的 readback 返回值——判据
+    必须与被 push 消费的通道同源，不能另建旁证式自检。
+    """
+    chk = workspace_credential_channel(issue_dir, askpass_script=askpass_script)
+    if chk.get("ok"):
+        return ""
+    return (f"error_code={CREDENTIAL_UNAVAILABLE} "
+            f"reason={chk.get('reason') or 'credential_unavailable'}: "
+            f"{chk.get('detail') or ''}").strip()
 
 
 def _configure_worktree_askpass(issue_dir: str, repo_key: str = "") -> str:
@@ -7975,7 +8164,7 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             env["GRAPE_GIT_WORKSPACE_MISSING"] = "true"
             env["GRAPE_GIT_WORKSPACE_CONFLICT"] = "true"
             env["GRAPE_GIT_WORKSPACE_CONFLICT_REASON"] = refused.get("reason") or ""
-            _refused_code = refused.get("code") or WORKSPACE_WORKTREE_CONFLICT
+            _refused_code = refused.get("code")
             env["GRAPE_GIT_WORKSPACE_ERROR_CODE"] = _refused_code
             _locked_hint = (
                 "; manual recovery: git worktree unlock <path> && git worktree prune"
@@ -9256,6 +9445,15 @@ def ensure_bare_head(base: str, preferred_branch: str = "", token: str = "",
 # 不再以 only-read 会话继续执行（error_code 供调度侧聚合与告警）。
 WORKSPACE_WORKTREE_CONFLICT = "WORKSPACE_WORKTREE_CONFLICT"
 
+# Issue #6778：工作区已建好但 git 凭据通道（askpass/gitdir）不可用。与 permission
+# 区分：这里失败发生在实现阶段之前，任务不能再跑完才在 push 暴露。错误码枚举单一
+# 来源在 workspace_errors，这里只是再导出（failure_info 等归因侧只认该来源）。
+CREDENTIAL_UNAVAILABLE = _WorkspaceErrorCode.CREDENTIAL_UNAVAILABLE.value
+
+# Issue #6778：推送点失败的结构化码。归因（failure_info）以它为准，不再靠英文 git
+# 文案子串判定「实现了但没推出去」。枚举单一来源同 workspace_errors。
+DELIVERY_FAILED = _WorkspaceErrorCode.DELIVERY_FAILED.value
+
 # Issue #5173：目录已缺失但 worktree 登记仍 locked，且无法自动解锁（如 gitdir 只读）。
 # 与普通冲突区分：处置路径不同（需人工 `git worktree unlock <path> && git worktree prune`），
 # 独立错误码便于调度侧统计与人工恢复指引。
@@ -9276,6 +9474,10 @@ WORKSPACE_REUSE_BUSY = "WORKSPACE_REUSE_BUSY"
 # 重放任一失败）→ 真工作区损坏/维护失败，独立归因码，避免与竞态混淆。
 WORKSPACE_WORKTREE_REBUILD_FAILED = "WORKSPACE_WORKTREE_REBUILD_FAILED"
 
+# Issue #6785：拒绝降级未给出具体工作区码时的显式「未分类」码。它必须能与真冲突
+# 区分：借用冲突码会把「基线失败后的拒绝降级」误记成工作区冲突。
+WORKSPACE_UNCLASSIFIED = "WORKSPACE_UNCLASSIFIED"
+
 # 建树失败阶段（写进错误面的「已执行到哪一步」，只陈述事实）
 WORKTREE_STAGE_ADD = "worktree_add"
 WORKTREE_STAGE_HEAD_REPAIR = "worktree_add_head_repair"
@@ -9290,6 +9492,8 @@ WORKTREE_STAGE_BUILD_EXCEPTION = "worktree_build_exception"
 # 这不是「凭据不可用」也不是「gitdir 只读」，必须能单独区分。
 WORKTREE_STAGE_REPO_MISMATCH = "repo_session_mismatch"
 WORKTREE_STAGE_TARGET_WRITABLE = "target_repo_writable"
+# Issue #6778：工作区建好后的凭据通道自检（askpass 脚本 / gitdir）。
+WORKTREE_STAGE_CREDENTIAL = "workspace_credential"
 
 # 阶段 → 事实措辞（Issue #3923 审查 Required）：阶段名不能一律渲染成
 # 「git worktree add 失败」，否则 repo_base（clone/fetch 失败）会被误述。
@@ -9301,6 +9505,7 @@ _WORKTREE_STAGE_FAILURE_TEXT = {
     WORKTREE_STAGE_BUILD_EXCEPTION: "建树过程异常（目录/文件系统）",
     WORKTREE_STAGE_REPO_MISMATCH: "会话 CWD 不属于任务目标仓库",
     WORKTREE_STAGE_TARGET_WRITABLE: "目标实现仓库不可写",
+    WORKTREE_STAGE_CREDENTIAL: "git 凭据通道不可用（askpass/gitdir）",
 }
 
 # 阶段优先级（Issue #3923 复审 Required）：同一任务键**不全量覆盖**。
@@ -9316,6 +9521,8 @@ WORKTREE_STAGE_PRIORITY = {
     # CWD 错挂是「工作区根本没绑到目标仓」的根因层，优先于 add 类现场
     WORKTREE_STAGE_REPO_MISMATCH: 4,
     WORKTREE_STAGE_TARGET_WRITABLE: 5,
+    # 凭据通道是工作区可用性的最后一道自检，优先于 add/head_repair 现场。
+    WORKTREE_STAGE_CREDENTIAL: 6,
 }
 
 # 最近一次建树失败的现场（供失败后的错误面透传 git 原文与失败阶段）
@@ -9422,12 +9629,16 @@ _DEGRADE_REFUSED_MAX = 200
 
 def mark_degrade_refused(repo_key: str, issue_num=None, agent_type: str = "",
                          reason: str = "", code: str = "") -> None:
-    """记录一次「拒绝降级」（非只读失败 → 任务必须 failed，不标只读）。"""
+    """记录一次「拒绝降级」（非只读失败 → 任务必须 failed，不标只读）。
+
+    ``code`` 缺省时落显式未分类码（Issue #6785）：调用方漏传具体码时不得借用
+    冲突码，否则「基线失败后的拒绝降级」会被误记成真工作区冲突。
+    """
     if not repo_key:
         return
     key = _failure_key(repo_key, issue_num, agent_type)
     _DEGRADE_REFUSED[key] = {
-        "code": code or WORKSPACE_WORKTREE_CONFLICT,
+        "code": (code or "").strip() or WORKSPACE_UNCLASSIFIED,
         "reason": (reason or "").strip()[:300],
         "at": time.time(),
     }
@@ -9573,6 +9784,14 @@ def worktree_credential_error(repo_key: str, token_result=None,
     return (f"credential_{stage}: {hint}；建树取 token 为空，本轮无法 clone/fetch")
 
 
+def _worktree_error_code(fail: dict, refused: dict) -> str:
+    """建树失败 error_code 的单一取舍：阶段码（根因）优先，缺失时回落到拒绝降级码。"""
+    stage_code = str((fail or {}).get("error_code") or "").strip()
+    if stage_code:
+        return stage_code
+    return str((refused or {}).get("code") or "").strip()
+
+
 def worktree_failure_error(repo_key: str, issue_num=None, agent_type: str = "",
                            token_result=None, failure_scene=None) -> str:
     """建树失败的错误面（Issue #3923）：凭据归因成立才报凭据，否则透传 git 原文。
@@ -9628,13 +9847,13 @@ def worktree_failure_error(repo_key: str, issue_num=None, agent_type: str = "",
             parts.append("凭据归因不可用（未据此判定为凭据问题）")
     except Exception as e:  # noqa: BLE001 - 注释性信息失败不得打断错误上报
         log.warning(f"repogit: worktree failure attribution note failed {repo_key}: {e}")
-    # Issue #4353：本轮判过「拒绝降级」→ 错误面带稳定 error_code，任务据此判 failed
+    # Issue #4353 / #6785：拒绝降级 → 错误面带稳定 error_code，任务据此判 failed。
+    # 阶段码是根因（repo_base 的 GIT_FETCH_TIMEOUT/NETWORK/DISK/凭据码），拒绝降级码
+    # 只在阶段码缺失时补位。
     _refused = degrade_refused(repo_key, issue_num=issue_num, agent_type=agent_type)
-    if _refused:
-        parts.append(f"error_code={_refused.get('code') or WORKSPACE_WORKTREE_CONFLICT}")
-    elif fail.get("error_code"):
-        # Issue #5006：repo_base 网络/超时失败带 GIT_FETCH_*，不再冒充 worktree 冲突
-        parts.append(f"error_code={fail.get('error_code')}")
+    _code = _worktree_error_code(fail, _refused)
+    if _code:
+        parts.append(f"error_code={_code}")
     return "；".join(parts)
 
 
@@ -9650,16 +9869,16 @@ def worktree_add_error_code(stderr: str) -> str:
 
 
 def worktree_failure_code(repo_key: str, issue_num=None, agent_type: str = "") -> str:
-    """建树失败的结构化 error_code（Issue #5006 统一入口）。
+    """建树失败的结构化 error_code（Issue #5006 / #6785 统一入口）。
 
-    优先级与错误面一致：本轮「拒绝降级」的 code（真冲突）> 失败现场记录的具体
-    code（repo_base 的 GIT_FETCH_TIMEOUT/NETWORK）> 空串（沿用既有告警路径）。
+    与错误面同源（`_worktree_error_code`）：失败现场的阶段码（repo_base 的
+    GIT_FETCH_TIMEOUT/NETWORK/DISK/凭据码）是根因，优先于本轮「拒绝降级」的
+    code（真冲突或未分类）；阶段码缺失时才回落到拒绝降级码，都没有则空串
+    （沿用既有告警路径）。
     """
-    refused = degrade_refused(repo_key, issue_num=issue_num, agent_type=agent_type)
-    if refused:
-        return refused.get("code") or WORKSPACE_WORKTREE_CONFLICT
     fail = worktree_last_failure(repo_key, issue_num=issue_num, agent_type=agent_type)
-    return str((fail or {}).get("error_code") or "")
+    refused = degrade_refused(repo_key, issue_num=issue_num, agent_type=agent_type)
+    return _worktree_error_code(fail, refused)
 
 
 def _ensure_repo_base_with_context(repo_key: str, token: str, issue_num, agent_type: str,
@@ -10623,7 +10842,27 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             _write_askpass(issue_dir, repo_key)
             # Issue #6549：把 worktree 的 core.askpass 指向共享 git 目录内脚本，
             # 使仅注入 BOT_GITCODE_TOKEN 的 linked worktree `git push` 也能自动鉴权。
-            _configure_worktree_askpass(issue_dir, repo_key)
+            _askpass_script = _configure_worktree_askpass(issue_dir, repo_key)
+            # Issue #6778：凭据通道缺失必须在实现阶段前暴露，不能等 push 才失败。
+            # 判据消费 _configure_worktree_askpass 的 readback 结果（与 push 实际消费的
+            # core.askpass 同源）。只对作者类 coding 生效；qa/sre 只读工作区走既有口径。
+            if agent_type == "coding":
+                _cred_fail = credential_channel_failure(
+                    issue_dir, askpass_script=_askpass_script)
+                if _cred_fail:
+                    mark_degrade_refused(
+                        repo_key, issue_num=issue_num, agent_type=agent_type,
+                        reason=_cred_fail, code=CREDENTIAL_UNAVAILABLE)
+                    _record_worktree_failure(
+                        repo_key, WORKTREE_STAGE_CREDENTIAL, _cred_fail,
+                        issue_num=issue_num, agent_type=agent_type,
+                        error_code=CREDENTIAL_UNAVAILABLE)
+                    log.warning(
+                        f"repogit: credential channel unavailable, fail-fast "
+                        f"repo={repo_key} issue={issue_num} agent={agent_type} "
+                        f"path={issue_dir} error_code={CREDENTIAL_UNAVAILABLE} "
+                        f"reason={_cred_fail}")
+                    return None
             _archive_stale = False
             if not reuse and _branch_reused and not _pr_head_mode:
                 # Issue #2281：分支 ref 仍在 → 上一轮 commit 随分支保留，标记
@@ -11010,6 +11249,15 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
 _BUNDLE_CREATE_TIMEOUT = 1800
 # 从本地 bundle fetch 无网络依赖，600s 足够；超出即视为异常（失败 → 拒绝删除）。
 _BUNDLE_FETCH_TIMEOUT = 600
+# B2: named timeout constants for short git sub-commands.
+# Rationale: local config read / rev-parse are sub-second on warm cache;
+# 15s covers cold FS cache and NFS-backed worktrees.  ls-remote is a network
+# round-trip to the GitCode origin; 30s covers transcontinental latency.
+# Empirical latency distribution: <undecided> (5-source measurement pending;
+# see docs/issue-6789/pending-values.md for pending-values).
+_GIT_CONFIG_TIMEOUT = 15
+_REV_PARSE_TIMEOUT = 15
+_LS_REMOTE_TIMEOUT = 30
 
 
 def bundle_create(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
@@ -11084,6 +11332,345 @@ def latest_archived_bundle(repo_key: str, issue_num, agent_type: str = "") -> st
         log.warning(f"repogit: latest archived bundle lookup failed "
                     f"{repo_key} issue={issue_num} agent={agent_type}: {e}")
         return ""
+
+
+# repush 的目标分支必须落在开发分支命名空间（``feat/*``）或归档记录 / Issue 分支上；
+# 归档提交只属于 worktree 的开发分支，允许推基线（main/master/weekly-* 等）会把
+# 「归档恢复」变成绕过 PR 的直推通道。
+_REPUSH_PROTECTED_BRANCHES = frozenset(("main", "master", "dev", "develop", "trunk"))
+
+
+def _repush_branch_allowed(target_branch: str, issue_num,
+                           record_branch: str) -> bool:
+    """目标分支白名单：既是 ``feat/*`` 又是归档/Issue 分支，且不是受保护基线。"""
+    b = (target_branch or "").strip()
+    if not b or b in ("HEAD", "detached"):
+        return False
+    low = b.lower()
+    if low in _REPUSH_PROTECTED_BRANCHES:
+        return False
+    if low.startswith(("release/", "releases/", "hotfix/", "weekly-")):
+        return False
+    issue_branch = _issue_branch(issue_num)
+    return b.startswith("feat/") or b in (record_branch, issue_branch)
+
+
+def _repush_resolve_bundle_head(repo_key, issue_num, agent_type, token,
+                                base, bundle_path):
+    """Validate bundle and fetch its HEAD into a temp ref inside the bare base.
+
+    Returns ``(head_sha, temp_ref, error)`` — on success ``error`` is ``None``;
+    on failure ``head_sha`` is ``""`` and ``error`` is a ``(code, reason)`` tuple.
+    """
+    import uuid
+    _gkw = {"repo_key": repo_key} if token else {}
+    _verify = _run_git(["-C", base, "bundle", "verify", bundle_path],
+                       token=token, timeout=_BUNDLE_FETCH_TIMEOUT, **_gkw)
+    if _verify is None or _verify.returncode != 0:
+        return "", "", ("bundle_verify_failed",
+                        ((_verify.stderr if _verify is not None else "")
+                         or "git exec failed")[:300])
+    temp_ref = f"refs/grape-repush/{issue_num}/{uuid.uuid4().hex}"
+    _fetch = _run_git(["-C", base, "fetch", bundle_path, f"HEAD:{temp_ref}"],
+                      token=token, timeout=_BUNDLE_FETCH_TIMEOUT, **_gkw)
+    if _fetch is None or _fetch.returncode != 0:
+        return "", temp_ref, ("fetch_failed",
+                              ((_fetch.stderr if _fetch is not None else "")
+                               or "git exec failed")[:300])
+    _head = _run_git(["-C", base, "rev-parse", temp_ref], token=token,
+                     timeout=_REV_PARSE_TIMEOUT, **_gkw)
+    head_sha = ((_head.stdout or "").strip()
+                if _head is not None and _head.returncode == 0 else "")
+    if not head_sha:
+        return "", temp_ref, ("ref_unresolved", "bundle HEAD 无法解析")
+    return head_sha, temp_ref, None
+
+
+def _repush_check_remote_tip(base, url, target_branch, head_sha, token, repo_key,
+                             temp_remote_ref):
+    """Query remote tip, check idempotency and fast-forward feasibility.
+
+    Returns ``(remote_tip, idempotent_reason, error)`` where ``idempotent_reason``
+    is a string when the push is already done (``None`` otherwise), and ``error``
+    is a ``(code, reason)`` tuple on failure.
+    """
+    _gkw = {"repo_key": repo_key} if token else {}
+    _ls = _run_git(["-C", base, "ls-remote", url,
+                    f"refs/heads/{target_branch}"],
+                   token=token, timeout=_LS_REMOTE_TIMEOUT, **_gkw)
+    if _ls is None or _ls.returncode != 0:
+        return "", None, ("vcs_unreachable",
+                          ((_ls.stderr if _ls is not None else "")
+                           or "git ls-remote failed")[:300])
+    remote_tip = ""
+    for line in (_ls.stdout or "").splitlines():
+        _parts = line.split()
+        if len(_parts) >= 2 and _parts[1] == f"refs/heads/{target_branch}":
+            remote_tip = _parts[0].strip()
+            break
+    if remote_tip:
+        # 把远端 tip 取进 base 对象库，祖先关系才能判定（远端可能领先于 base）。
+        _fetch_tip = _run_git(
+            ["-C", base, "fetch", url,
+             f"refs/heads/{target_branch}:{temp_remote_ref}"],
+            token=token, timeout=_BUNDLE_FETCH_TIMEOUT, **_gkw)
+        if _fetch_tip is None or _fetch_tip.returncode != 0:
+            return "", None, ("vcs_unreachable",
+                              ((_fetch_tip.stderr if _fetch_tip is not None else "")
+                               or "git fetch remote tip failed")[:300])
+        _rt = _run_git(["-C", base, "rev-parse", temp_remote_ref], token=token,
+                       timeout=_REV_PARSE_TIMEOUT, **_gkw)
+        if _rt is not None and _rt.returncode == 0 and (_rt.stdout or "").strip():
+            remote_tip = _rt.stdout.strip()
+    from src.domains.runtime.engine import branch_guard
+    if remote_tip:
+        # 幂等判定先于 push 守卫：远端已包含该 head（相等或已是其后代）时无需推送。
+        if remote_tip == head_sha:
+            try:
+                branch_guard.record_remote_sha(repo_key, target_branch, head_sha)
+            except Exception as e:  # noqa: BLE001
+                log.debug(f"repush: refresh lease expected skipped: {e}")
+            return remote_tip, "远端分支已包含该提交（幂等）", None
+        _contains = _run_git(["-C", base, "merge-base", "--is-ancestor",
+                              head_sha, remote_tip], token=token, timeout=30, **_gkw)
+        if _contains is not None and _contains.returncode == 0:
+            try:
+                branch_guard.record_remote_sha(repo_key, target_branch, remote_tip)
+            except Exception as e:  # noqa: BLE001
+                log.debug(f"repush: refresh lease expected skipped: {e}")
+            return remote_tip, "远端分支已包含该提交（后代，幂等）", None
+        _ff = _run_git(["-C", base, "merge-base", "--is-ancestor",
+                        remote_tip, head_sha], token=token, timeout=30, **_gkw)
+        if _ff is None or _ff.returncode != 0:
+            return remote_tip, None, ("non_fast_forward",
+                                      ("远端分支包含 bundle 之外的提交，拒绝非 fast-forward "
+                                       f"推送: remote={remote_tip[:12]} head={head_sha[:12]}"))
+    return remote_tip, None, None
+
+
+def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
+                         repo_key, dry_run):
+    """Run push guard, optional dry-run, or actual push with post-push lease refresh.
+
+    Returns ``(out_update, error)`` where ``out_update`` is a dict to merge into
+    ``out`` on success, and ``error`` is a ``(code, reason)`` tuple on failure.
+    """
+    _gkw = {"repo_key": repo_key} if token else {}
+    from src.domains.runtime.engine import branch_guard
+    try:
+        _pr_state = ""
+        if token:
+            _pr_state = str((branch_guard.fetch_pr_state(
+                repo_key, target_branch, token=token) or {}).get("state") or "")
+        _verdict = branch_guard.check_push_allowed(
+            repo_key, target_branch,
+            remote_sha=remote_tip,
+            expected_remote_sha=branch_guard.load_lease_state(
+                repo_key, target_branch).get("expected_remote_sha", ""),
+            pr_state=_pr_state, local_sha=head_sha, repo_dir=base)
+    except Exception as e:  # noqa: BLE001 - 判定通道异常不得静默放行
+        return None, ("guard_blocked", f"push guard check failed: {e}"[:300])
+    if not _verdict.get("allowed"):
+        return None, ("guard_blocked",
+                      (_verdict.get("message")
+                       or f"push guard blocked: {_verdict.get('reason') or ''}")[:300])
+    _refresh = _verdict.get("refresh_expected")
+    if _refresh:
+        try:
+            branch_guard.record_remote_sha(repo_key, target_branch, _refresh)
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"repush: refresh lease expected skipped: {e}")
+    if dry_run:
+        return {"ok": True, "code": "dry_run", "pushed": False,
+                "reason": (f"dry-run：将推送 {target_branch} @ {head_sha[:12]}"
+                           + ("（远端为空，新建分支）" if not remote_tip
+                              else "（fast-forward）"))}, None
+    _push = _run_git(["-C", base, "push", url,
+                      f"{head_sha}:refs/heads/{target_branch}"],
+                     token=token, timeout=_BUNDLE_FETCH_TIMEOUT, **_gkw)
+    if _push is None or _push.returncode != 0:
+        _err = ((_push.stderr if _push is not None else "") or "git exec failed")
+        _code = ("non_fast_forward" if "non-fast-forward" in _err.lower()
+                 else "push_failed")
+        return None, (_code, _err[:300])
+    try:
+        branch_guard.record_remote_sha(repo_key, target_branch, head_sha)
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"repush: refresh lease expected skipped: {e}")
+    return {"ok": True, "code": "ok", "pushed": True,
+            "reason": f"已推送 {target_branch} @ {head_sha[:12]}"}, None
+
+
+def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
+                           token: str = "", branch: str = "",
+                           open_mr: bool = False, dry_run: bool = False) -> dict:
+    """Issue #6778：把归档 `worktree.bundle` 的未推送提交幂等推回远端。
+
+    数据源只取最近归档 bundle（与自动找回同一入口）。流程：bundle 校验 → 在
+    bare base 内 fetch 到 UUID 临时 ref → 目标分支白名单 + 推送租约/preflight →
+    对比远端分支 tip 判定已推送/可 fast-forward/非 fast-forward → 推分支；
+    ``open_mr`` 时按仓库交付基线开 MR。
+
+    目标分支只认开发分支命名空间（``feat/*``）或归档记录 / Issue 分支，受保护基线
+    直接拒绝；推送全程持 ``branch_guard`` 分支写租约，并以 ``check_push_allowed``
+    判定 PR 终态/远端漂移（与 ``guarded_push`` 同一互斥与 preflight 口径），避免与
+    持租约的并发推送互踩。
+
+    幂等：远端已包含该 head（相等或已是其祖先）时直接返回 ``already=True``，不重复
+    推送；``dry_run`` 时只做判定并回报将执行的推送，不落地。非 fast-forward 不强制
+    推送，避免覆盖远端历史。
+
+    Returns:
+        ``{"ok", "code", "reason", "branch", "head", "pushed", "already",
+        "dry_run", "mr", "error"}``；``code`` ∈ ``ok`` / ``dry_run`` / ``no_bundle`` /
+        ``bundle_verify_failed`` / ``fetch_failed`` / ``vcs_unreachable`` /
+        ``ref_unresolved`` / ``branch_not_allowed`` / ``guard_blocked`` /
+        ``non_fast_forward`` / ``push_failed``。
+    """
+    import uuid
+
+    out = {"ok": False, "code": "", "reason": "", "branch": "", "head": "",
+           "pushed": False, "already": False, "dry_run": bool(dry_run),
+           "mr": {}, "error": ""}
+    if not repo_key or not str(issue_num or "").strip():
+        out.update(code="invalid_target", reason="缺少 repo_key 或 issue 编号")
+        return out
+    base = repo_base_dir(repo_key)
+    if not _is_git_dir(base):
+        out.update(code="no_base", reason=f"共享基线不存在: {base}")
+        return out
+    bundle_path = latest_archived_bundle(repo_key, issue_num, agent_type)
+    if not bundle_path:
+        out.update(code="no_bundle", reason="未找到归档 worktree.bundle")
+        return out
+
+    head_sha, temp_ref, _err = _repush_resolve_bundle_head(
+        repo_key, issue_num, agent_type, token, base, bundle_path)
+    if _err:
+        out.update(code=_err[0], reason=_err[1])
+        return out
+    out["head"] = head_sha
+    temp_remote_ref = f"refs/grape-repush/{issue_num}/remote-{uuid.uuid4().hex}"
+    _gkw = {"repo_key": repo_key} if token else {}
+    _lease_cm = None
+    try:
+        _record = {}
+        try:
+            from src.domains.runtime.engine.worktree_guard import load_reset_record
+            _record = load_reset_record(repo_key, issue_num, agent_type) or {}
+        except Exception as e:  # noqa: BLE001 - 记录读取失败不阻断重推
+            log.debug(f"repush: reset record lookup skipped: {e}")
+        target_branch = (str(branch or "").strip()
+                         or str(_record.get("branch") or "").strip()
+                         or _issue_branch(issue_num))
+        if target_branch in ("HEAD", "detached"):
+            target_branch = _issue_branch(issue_num)
+        out["branch"] = target_branch
+        _record_branch = str(_record.get("branch") or "").strip()
+        if not _repush_branch_allowed(target_branch, issue_num, _record_branch):
+            out.update(code="branch_not_allowed",
+                       reason=("目标分支不在允许范围（feat/* 或归档/Issue 分支），拒绝"
+                               f"向受保护基线或未知分支推送: {target_branch}"))
+            return out
+        try:
+            url = clone_url_for(repo_key)
+        except Exception as e:  # noqa: BLE001 - 平台卡缺失按不可达返回
+            out.update(code="vcs_unreachable", reason=f"仓库地址解析失败: {e}"[:300])
+            return out
+        # 分支写租约：覆盖「读远端 tip → 判定 → push」整段，与自动交付/重建共用同一
+        # 互斥口径，避免与持租约的并发推送互踩。租约子系统自身不可用（lock/表缺失）时
+        # 按守卫 fail-open 语义降级放行；真实租约争用以 branch_locked 阻断。
+        from src.domains.runtime.engine import branch_guard
+        try:
+            _cm = branch_guard.branch_lease(repo_key, target_branch)
+            _lease = _cm.__enter__()
+            _lease_cm = _cm
+        except Exception as e:  # noqa: BLE001 - 守卫依赖不可用不阻断交付通道
+            log.warning(f"repush: branch lease unavailable {repo_key}:{target_branch}: {e}")
+            _lease = {"ok": True, "degraded": True}
+        if not _lease.get("ok"):
+            out.update(code="branch_locked",
+                       reason=(_lease.get("message") or _lease.get("reason")
+                               or f"分支 {target_branch} 正被其它任务占用"))
+            return out
+
+        remote_tip, _idempotent_reason, _err = _repush_check_remote_tip(
+            base, url, target_branch, head_sha, token, repo_key, temp_remote_ref)
+        if _err:
+            out.update(code=_err[0], reason=_err[1])
+            return out
+        if _idempotent_reason:
+            out.update(ok=True, code="ok", already=True, reason=_idempotent_reason)
+            out["mr"] = _existing_repush_mr(repo_key, issue_num, target_branch)
+            if open_mr and not out["mr"]:
+                out["mr"] = _open_repush_mr(repo_key, issue_num, target_branch,
+                                            head_sha, token)
+            return out
+
+        _push_update, _err = _repush_guarded_push(
+            base, url, head_sha, target_branch, remote_tip, token,
+            repo_key, dry_run)
+        if _err:
+            out.update(code=_err[0], reason=_err[1])
+            return out
+        out.update(_push_update)
+        if open_mr and out.get("ok"):
+            out["mr"] = _open_repush_mr(repo_key, issue_num, target_branch,
+                                        head_sha, token)
+        return out
+    finally:
+        if _lease_cm is not None:
+            _lease_cm.__exit__(None, None, None)
+        try:
+            _run_git(["-C", base, "update-ref", "-d", temp_ref],
+                     token=token, timeout=15, **_gkw)
+            _run_git(["-C", base, "update-ref", "-d", temp_remote_ref],
+                     token=token, timeout=15, **_gkw)
+        except Exception as e:  # noqa: BLE001 - 临时 ref 清理失败只留痕
+            log.warning(f"repush: temp ref cleanup failed {temp_ref}: {e}")
+
+
+
+def _existing_repush_mr(repo_key: str, issue_num, branch: str) -> dict:
+    """已推送时的 MR 幂等查询：返回同 head 分支的关联 PR（无则空 dict）。"""
+    try:
+        from src.domains.runtime.issue_closed_autoclose import _pr_source_branch
+        from src.domains.runtime.engine.delivery_verify import find_delivery_prs
+        prs, _err = find_delivery_prs(repo_key, int(issue_num))
+        for pr in prs or []:
+            if _pr_source_branch(pr) == branch:
+                return {"number": pr.get("number") or pr.get("iid") or 0,
+                        "url": pr.get("html_url") or pr.get("web_url") or "",
+                        "existing": True}
+    except Exception as e:  # noqa: BLE001 - MR 查询失败不影响已推送事实
+        log.warning(f"repush: existing MR lookup failed {repo_key} "
+                    f"issue={issue_num} branch={branch}: {e}")
+    return {}
+
+
+def _open_repush_mr(repo_key: str, issue_num, branch: str, head_sha: str,
+                    token: str) -> dict:
+    """按仓库交付基线开 MR；失败返回带 error 的结果，不影响已推送事实。"""
+    try:
+        from src.domains.runtime.vcs.api_client import create_pr_for_repo
+        baseline = resolve_delivery_baseline(repo_key, token=token,
+                                             worktree_dir=repo_base_dir(repo_key))
+        base_branch = str(baseline.get("baseline") or "")
+        if not base_branch:
+            return {"error": f"交付基线不可解析: {baseline.get('reason') or '-'}"}
+        title = f"feat(issue-{issue_num}): repush archived commits"
+        body = (f"Repush archived worktree commits for Issue #{issue_num}.\n\n"
+                f"- branch: `{branch}`\n- head: `{head_sha}`\n")
+        res = create_pr_for_repo(repo_key, token, title, branch, base_branch, body)
+        if isinstance(res, dict) and res.get("error"):
+            return {"error": str(res.get("error"))[:300]}
+        return {"number": (res or {}).get("number") or (res or {}).get("iid") or 0,
+                "url": (res or {}).get("html_url") or (res or {}).get("web_url") or "",
+                "base": base_branch}
+    except Exception as e:  # noqa: BLE001 - MR 创建失败不改变分支已推送
+        log.warning(f"repush: MR creation failed {repo_key} issue={issue_num} "
+                    f"branch={branch}: {e}")
+        return {"error": str(e)[:300]}
 
 
 def _mark_auto_restored(repo_key: str, issue_num, agent_type: str,
@@ -11777,7 +12364,8 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
         dirty, _cur_branch, _cur_head = _worktree_state(issue_dir, token=token)
         if dirty > 0:
             if not _archive_workspace_patch(issue_dir, repo_key, task_id=archive_label,
-                                            token=token):
+                                            token=token, issue_num=issue_num,
+                                            agent_type=agent_type):
                 log.warning(f"workspace terminal cleanup deferred (archive failed) "
                             f"{repo_key} issue={issue_num} path={issue_dir}")
                 return False
@@ -11805,7 +12393,8 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
             # 未推送提交：区间 log -p 存档（含提交信息）后再移除，不丢码
             if not _archive_workspace_patch(
                     issue_dir, repo_key, task_id=archive_label, token=token,
-                    suffix="-unpushed", log_range=(start_head, local_head)):
+                    suffix="-unpushed", log_range=(start_head, local_head),
+                    issue_num=issue_num, agent_type=agent_type):
                 log.warning(f"workspace terminal cleanup deferred (unpushed archive "
                             f"failed) {repo_key} issue={issue_num} path={issue_dir}")
                 return False

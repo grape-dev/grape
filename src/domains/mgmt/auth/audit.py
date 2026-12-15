@@ -173,6 +173,8 @@ EVENT_TYPES = frozenset({
     "takeover_aborted",             # 接管会话被外部取消/abort（S-3/S-4：detail 含 repo_key/session_id/task_id/reason/actor，不含 secret）
     "takeover_started",             # 接管会话创建（S-3：detail 含 repo_key/session_id/task_id/issue_id/agent_type/host，不含 secret）
     "skill_comment_posted",          # 技能详情页发表评论（Issue #3168 D11：detail 含 skill_id/comment_id/字数，不落评论原文）
+    "scene_comment_posted",          # 场景概览发表评论（Issue #6780：detail 含 scene_id/comment_id/字数，不落评论原文）
+    "pr_failure_disposition_registered",  # PR 失败处置登记（Issue #6789 C3：detail 含 repo/pr/seq/action/reason 摘要，不落 evidence 全文）
     "skill_meta_patched",            # 技能元信息免传包更新（Issue #3202：detail 含 skill_id/更新字段名列表，不记值）
     "skill_version_created",         # 技能版本行写入（Issue #3168：detail 含 skill_id/version，上传/更新/重传共用）
     "engine_tag_change",            # 引擎角色标签写入（Issue #3396 F2：add/update/delete/set，detail 含 runtime_id/tag(s)/enabled/priority，不含凭据）

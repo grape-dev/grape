@@ -43,7 +43,6 @@ FROZEN: dict[str, str] = {
     # ---- 平台资产台账（第二批评估：SRE 只读需求） ----
     "runtime_event_bus": "/api/runtime/admin/event-bus",
     "runtime_machine_health": "/api/runtime/admin/machine-health",
-    "runtime_machine_health_detail": "/api/runtime/admin/machine-health/{runtime_id}",
     "runtime_sandbox_engines": "/api/runtime/admin/sandbox/engines",
     "runtime_cloud_sandboxes": "/api/runtime/cloud-sandboxes",
     "runtime_credential_tasks": "/api/runtime/credentials/{cid}/tasks",
@@ -54,7 +53,6 @@ FROZEN: dict[str, str] = {
     "runtime_role_tags": "/api/runtime/runtimes/{runtime_id}/role-tags",
     "runtime_scene_tags_get": "/api/runtime/runtimes/{runtime_id}/scene-tags",
     "runtime_sessions_list": "/api/runtime/runtimes/{runtime_id}/sessions",
-    "runtime_tasks_list": "/api/runtime/runtimes/{runtime_id}/tasks",
     "runtime_scene_tags_list": "/api/runtime/scene-tags",
     "runtime_task_status": "/api/runtime/tasks/{task_id}/status",
     # ---- 平台内容管理（模板/分类/知识/评测/巡检） ----

@@ -1761,6 +1761,24 @@ def _sweep_local_disk_once() -> dict:
         return {"cleaned": 0, "failed": 0, "state": ""}
 
 
+def _flush_deferred_terminal_writes_once() -> dict:
+    """Replay terminal writes deferred while the DB was write-locked (Issue #6784).
+
+    执行器进程退出后无法再用内存重试恢复终态，补写记录落在库文件旁由 sweeper
+    在锁释放后幂等重放；锁仍存在则保留到下一轮。
+    """
+    try:
+        from src.domains.runtime.engine.service import flush_deferred_terminal_writes
+        stats = flush_deferred_terminal_writes()
+    except Exception as e:
+        log.warning(f"sweeper terminal-writeback flush failed: {e}")
+        return {}
+    if stats.get("replayed") or stats.get("blocked"):
+        log.info(f"sweeper terminal-writeback: replayed={stats.get('replayed', 0)} "
+                 f"blocked={stats.get('blocked', 0)} failed={stats.get('failed', 0)}")
+    return stats
+
+
 def sweep_once() -> int:
     cleaned = 0
     try:
@@ -1792,6 +1810,9 @@ def sweep_once() -> int:
                 cleaned += sweep_claim_without_session_once()
             except Exception as e:
                 log.warning(f"sweeper claim-without-session sweep failed: {e}")
+            # Issue #6784：先补写被写锁挡下的终态，再判断僵死任务——避免把已 exit=0
+            # 只是没写回的任务误判为 failed（进而在别处被重派）。
+            _flush_deferred_terminal_writes_once()
             try:
                 cleaned += sweep_stuck_agent_tasks_once()
             except Exception as e:
@@ -2473,6 +2494,9 @@ async def sweep_tasks_loop() -> None:
         try:
             # 同 sweep_events_loop：同步 pymysql 回收必须入线程池，否则把 worker 的
             # 事件循环卡住 → 心跳停发 → 引擎被判失联（健康分强制 0）。
+            # Issue #6784：先补写被写锁挡下的终态，再判断僵死任务——避免本轮的
+            # 僵死回收把一个已 exit=0 只是没写回的任务误判为 failed。
+            await _aio.to_thread(_flush_deferred_terminal_writes_once)
             cleaned = await _aio.to_thread(sweep_stuck_agent_tasks_once)
             if cleaned:
                 log.info(f"Task sweeper: cleaned {cleaned} stuck tasks")
@@ -2738,6 +2762,8 @@ def sweep_events_once() -> int:
 
 def sweep_tasks_once() -> int:
     cleaned = 0
+    # Issue #6784：僵死回收前先补写被写锁挡下的终态。
+    _flush_deferred_terminal_writes_once()
     try:
         cleaned += sweep_stuck_agent_tasks_once()
     except Exception as e:

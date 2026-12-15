@@ -59,6 +59,12 @@ _DEFAULT_WORK_BRANCH = "main"
 # org_repos._BRANCH_LIST_MAX_PAGES 也用同一窗口，避免 UI 与校验口径不一致。
 _BRANCHES_MAX_PAGES = 20
 
+# Issue #6780：场景评论分页/长度口径与技能评论对齐（默认 20，上限 50，纯文本 ≤1000 字）。
+_SCENE_COMMENT_PAGE_DEFAULT = 20
+_SCENE_COMMENT_PAGE_MAX = 50
+_SCENE_COMMENT_MAX = 1000
+_SCENE_COMMENT_NAME_MAX = 128
+
 _branches_cache: dict = {}
 
 _branches_cache_lock = threading.Lock()
@@ -1571,6 +1577,12 @@ class SceneWishRequest(BaseModel):
     contact: str = ""
 
 
+class SceneCommentRequest(BaseModel):
+    """场景评论入参（Issue #6780，纯文本）。"""
+
+    content: str = ""
+
+
 def _scene_id_or_4xx(raw) -> int:
     try:
         return int(raw)
@@ -1686,6 +1698,52 @@ def create_scene_practice(market_id: str, payload: ScenePracticeRequest,
     return {"practice": practice}
 
 
+@router.get("/market/{market_id}/comments", operation_id="scenes_market_comments_list",
+            summary="List scene comments",
+            description="Paged user comments for a scene (newest first). Login not required.")
+def list_scene_comments(market_id: str,
+                        page: int = Query(default=1, ge=1),
+                        page_size: int = Query(default=20, ge=1, le=50),
+                        user: dict = Depends(get_current_user_or_api_key)):
+    """场景用户评论（Issue #6780）：默认最新在前，每页 20 条、上限 50。"""
+    from src.domains.mgmt.user.db import list_scene_comments as _list
+    mid = _scene_id_or_4xx(market_id)
+    _load_scene_or_404(mid)
+    page = max(1, int(page or 1))
+    page_size = min(_SCENE_COMMENT_PAGE_MAX,
+                    max(1, int(page_size or _SCENE_COMMENT_PAGE_DEFAULT)))
+    comments, total = _list(mid, page, page_size)
+    return {"comments": comments, "total": total, "page": page,
+            "page_size": page_size}
+
+
+@router.post("/market/{market_id}/comments", operation_id="scenes_market_comments_create",
+             summary="Post scene comment",
+             description="Posts a plain-text user comment (login required, max 1000 chars).")
+def create_scene_comment(market_id: str, payload: SceneCommentRequest,
+                         user: dict = Depends(require_no_session_token)):
+    """发表场景评论（Issue #6780）：纯文本，限 1000 字，写审计。"""
+    from src.domains.mgmt.user.db import create_scene_comment as _create
+    mid = _scene_id_or_4xx(market_id)
+    _load_scene_or_404(mid)
+    content = (payload.content or "").strip()
+    if not content:
+        raise _scene_bad_request("评论内容不能为空", "SCENE_COMMENT_EMPTY")
+    if len(content) > _SCENE_COMMENT_MAX:
+        raise _scene_bad_request(f"评论最多 {_SCENE_COMMENT_MAX} 字",
+                                 "SCENE_COMMENT_TOO_LONG")
+    name = (user.get("username") or user.get("display_name") or "用户")
+    comment = _create(mid, user.get("id") or "", str(name)[:_SCENE_COMMENT_NAME_MAX],
+                      content)
+    # C3 非查询操作审计：评论发布留痕（detail 只记标识与字数，不落评论原文）。
+    # 审计失败向上抛（与 skills.py:1607 skill_comment_posted 同口径），不得吞异常。
+    from src.domains.mgmt.auth import audit as auth_audit
+    auth_audit.log_audit("scene_comment_posted", operator_id=user.get("id") or 0,
+        detail={"scene_id": mid, "comment_id": comment["id"],
+                "chars": len(content)})
+    return {"comment": comment}
+
+
 @router.post("/market/{market_id}/reaction", operation_id="scenes_market_reaction",
              summary="Set scene reaction",
              description="One vote per user, up/down mutually exclusive; same vote cancels.")
@@ -1718,7 +1776,7 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
     from src.domains.mgmt.user.db import (is_scene_liked,
                              get_scene_repos, get_scene_category,
                              get_scene_reaction, get_scene_practice_count,
-                             get_scene_repo_count)
+                             get_scene_repo_count, get_scene_comment_count)
     from src.kernel.session_manager import db, db_lock
 
     try:
@@ -1856,6 +1914,7 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
         "intro": intro,
         "reaction": get_scene_reaction(market_id, user.get("id", 0)),
         "practice_count": get_scene_practice_count(market_id, user.get("id", 0)),
+        "comment_count": get_scene_comment_count(market_id),
         "repo_count": get_scene_repo_count(market_id),
         "liked_by_me": is_scene_liked(user.get("id", 0), market_id),
         "skills": skills_detail,

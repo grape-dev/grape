@@ -3809,6 +3809,11 @@ _ANY_QUERIES: dict[str, str] = {
     "skill_meta_row": (
         "SELECT skill_name, scope, owner_id, agent_type, category_id, "
         "cat_l1_id, cat_l2_id, tags FROM skill WHERE id=? AND is_active=1"),
+    # Issue #6776：批量概览重新生成的一次取数（列序与脚本 candidate_from_row 对齐）
+    "skill_overview_candidates": (
+        "SELECT id, skill_name, scope, owner_id, description, summary, intro_override, "
+        "tags, custom_vars, cat_l1_id, cat_l2_id, agent_type, skill_path FROM skill "
+        "WHERE is_active=1 ORDER BY scope, agent_type, skill_name"),
     "skill_created_by": "SELECT created_by FROM skill WHERE id=? AND is_active=1",
     "skill_name_path": "SELECT skill_name, skill_path FROM skill WHERE id=? AND is_active=1",
     "skill_repo_full_row": (
@@ -4110,6 +4115,11 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT summary, download_count, created_at, updated_at, created_by, updated_by "
         "FROM skill WHERE id=?"),
     "skill_summary_update": "UPDATE skill SET summary=?, updated_at=datetime('now') WHERE id=?",
+    # Issue #6776：批量概览重新生成——单条 UPDATE 写整组概览字段，生成成功才调用，
+    # 调用方传入未变化字段的现值，故未变化列不产生实际改动。
+    "skill_overview_update": (
+        "UPDATE skill SET description=?, summary=?, cat_l1_id=?, cat_l2_id=?, tags=?, "
+        "intro_override=?, custom_vars=?, updated_at=datetime('now') WHERE id=?"),
     "skill_meta_patch_update": (
         "UPDATE skill SET description=?, agent_type=?, category_id=?, cat_l1_id=?, "
         "cat_l2_id=?, tags=?, summary=?, display_name=?, updated_by=?, "

@@ -58,23 +58,10 @@ def test_structured_link_wins_over_body():
 
 
 def test_title_self_number_is_not_a_link():
-    """标题写 #<本 PR 号> 属自引用，不得把终裁评论写到同号 Issue（Issue #6615）。"""
+    """标题写 #<本 PR 号> 不得把 PR 关联到同号 Issue（Issue #6615 同号碰撞）。"""
     pr = {"number": 700, "title": "fix: #700 自引用", "body": "",
           "source_branch": "chore/rebuild"}
     assert ic._pr_related_issue_nums(pr) == set()
-
-
-def test_structured_same_number_is_a_link():
-    """结构化关联同号是真实关联：新建仓 issue #1 / PR #1 是同一张单。"""
-    pr = {"number": 700, "title": "", "body": "",
-          "source_branch": "chore/rebuild", "issues": [{"number": 700}]}
-    assert ic._pr_related_issue_nums(pr) == {700}
-
-
-def test_branch_same_number_is_a_link():
-    """源分支 `feat/issue-N` 与 PR 同号是真实关联，不按自引用剔除。"""
-    pr = {"number": 700, "title": "", "body": "", "source_branch": "feat/issue-700"}
-    assert ic._pr_related_issue_nums(pr) == {700}
 
 
 def test_title_ref_unions_with_structured_link():

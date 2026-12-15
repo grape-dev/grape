@@ -7124,6 +7124,94 @@ def create_scene_wish(user_id, user_name: str, scene_name: str, problem: str,
         _mg_db.commit()
     return {"id": wid, "created_at": now}
 
+# ── 场景用户评论（Issue #6780）──
+
+def get_scene_comment_count(scene_id: int) -> int:
+    """场景评论总数。"""
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT COUNT(*) FROM grape_t_scene_comment WHERE scene_id=?",
+                  (scene_id,))
+        row = c.fetchone()
+    return row[0] if row else 0
+
+
+def list_scene_comments(scene_id: int, page: int = 1,
+                        page_size: int = 20) -> tuple[list[dict], int]:
+    """场景评论列表（最新在前）。
+
+    按插入序键 ``seq`` 倒序定序：``created_at`` 只有秒级、``uuid7_str`` 缺库降级
+    uuid4 时同秒评论的 ``id`` 随机，仅靠时间+id 会漏序、分页重复/漏条。``seq``
+    缺失（早期补列前写入）的旧行退化为 ``created_at``。
+    """
+    page = max(1, int(page or 1))
+    page_size = max(1, min(50, int(page_size or 20)))
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT COUNT(*) FROM grape_t_scene_comment WHERE scene_id=?",
+                  (scene_id,))
+        total = c.fetchone()[0]
+        c.execute(
+            "SELECT id, user_id, user_name, content, created_at "
+            "FROM grape_t_scene_comment WHERE scene_id=? "
+            "ORDER BY seq DESC, created_at DESC, id DESC LIMIT ? OFFSET ?",
+            (scene_id, page_size, (page - 1) * page_size),
+        )
+        rows = c.fetchall()
+    comments = [{
+        "id": r[0], "user_id": r[1] or "", "user_name": r[2] or "用户",
+        "content": r[3] or "", "created_at": str(r[4] or ""),
+    } for r in rows]
+    return comments, total
+
+
+def create_scene_comment(scene_id: int, user_id, user_name: str,
+                         content: str) -> dict:
+    """写入一条场景评论，返回评论项形状。
+
+    ``seq`` 由单语句 ``INSERT ... SELECT MAX+1`` 原子分配，不依赖进程内锁：
+    ``grape-server --workers 2`` 下各 worker 独立连接仍可能读到同一 ``MAX``，
+    撞号由 ``UNIQUE(scene_id, seq)`` 拒绝后退避重试（≤3 次）。
+
+    B2 数值来源登记：
+    - 重试次数 3：来源=五源登记：<undecided: 需要多 worker 并发撞号概率测量>。
+      现与 src/domains/mgmt/auth/audit.py log_audit 的 range(3) 同款工程护栏。
+    - 退避基数 0.01s：来源=五源登记：<undecided: 需要写锁持有时长测量>。
+      现为指数退避基数（10/20ms），兼顾低延迟与冲突缓解的工程护栏。
+    """
+    from src.kernel.id_gen import uuid7_str
+
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    cid = ""
+    last_err = None
+    with db_lock:
+        c = _mg_db.cursor()
+        for attempt in range(3):
+            cid = uuid7_str()
+            try:
+                c.execute(
+                    "INSERT INTO grape_t_scene_comment "
+                    "(id, scene_id, user_id, user_name, content, seq, created_at) "
+                    "SELECT ?,?,?,?,?, COALESCE(MAX(seq),0)+1, ? "
+                    "FROM grape_t_scene_comment WHERE scene_id=?",
+                    (cid, scene_id, str(user_id or ""), user_name or "",
+                     content, now, scene_id),
+                )
+                _mg_db.commit()
+                last_err = None
+                break
+            except Exception as exc:  # noqa: BLE001 - 撞号/写冲突均重分配重试
+                _mg_db.rollback()
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(0.01 * (2 ** attempt))
+        if last_err is not None:
+            raise last_err
+    return {
+        "id": cid, "user_id": str(user_id or ""), "user_name": user_name or "",
+        "content": content, "created_at": now,
+    }
+
 def get_featured_skills(limit: int = 5) -> list[dict]:
     """精选技能列表：is_featured=1 的 official 技能。
 

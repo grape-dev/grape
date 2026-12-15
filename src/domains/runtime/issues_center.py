@@ -3646,10 +3646,8 @@ def _pr_related_issue_nums(pr: dict) -> set:
     """PR ↔ Issue 关联信号（结构化关联 + PR 标题，正文不参与）。
 
     由 `issue_ref_filter.extract_pr_issue_nums` 单点解析：`issues` 数组、
-    `inner_issue_nums` 编码串、源分支 `issue-N` 三者取并集（即使是同号也保留——新建仓
-    Issue 与 PR 各自从 1 起编号时，同号是真实关联），再叠加 PR 标题中的 `#N`（经
-    Issue #728 上下文过滤，代码块内不算）；标题里等于 PR 自身编号的 `#N` 按 Issue #6615
-    视为自引用剔除，避免 404/405 评论兜底写到同号 Issue。
+    `inner_issue_nums` 编码串、源分支 `issue-N` 三者取并集，再叠加 PR 标题中的
+    `#N`（经 Issue #728 上下文过滤，代码块内不算），并排除 PR 自身编号以防同号碰撞。
 
     PR 正文里的 `#N` 是背景引用，会混入被巡检关闭的旧 PR 号与同号 PR/Issue；以它
     推断关联单会把对账事件派发到无关 Issue（Issue #6615），故正文一律不参与判定。

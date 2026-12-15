@@ -188,6 +188,10 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
 // （#autopilot/#scene-market）以及 nav() 仓库守卫会拦截的仓库维度场景视图。
 const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 'scene-detail-local'];
 
+  // Issue #6765：无 hash 进入工作台默认落需求中心。需要显式落项目场景的入口
+  // （组织仓库 provisioning、仓库切换）各自 nav('dash')，不取默认视图。
+  function _defaultView() { return 'tasks'; }
+
   // ── 浏览器前进/后退支持 ──
   // nav()/goToRepos() 把视图写入 history（#view/param），popstate 回放渲染。
   // _replaying: popstate 回放时禁止再次入栈；_histReady: 首个视图用 replaceState，
@@ -1301,7 +1305,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     _applyAppPathRepo().then(function (hit) {
       const h = window.location.hash || '';
-      if (hit && h.length <= 1) { nav('dash'); return; }
+      if (hit && h.length <= 1) { nav(_defaultView()); return; }
       // 深链指名了仓库却没命中：多半是 boot 早于 token 落地 / 接口抖动（曾表现为
       // 「登录后第一次进 /app/owner/repo 掉回引导页，刷新一次才好」）。再试一次，
       // 仍失败才交给 _restoreNavAfterLogin —— 那里不会再用「未绑定」去夺路径。
@@ -1310,7 +1314,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           _applyAppPathRepo().then(function (hit2) {
             if (hit2) {
               const h2 = window.location.hash || '';
-              if (h2.length <= 1) { nav('dash'); return; }
+              if (h2.length <= 1) { nav(_defaultView()); return; }
             }
             _restoreNavAfterLogin();
             _resumeScenePollAfterLogin();
@@ -1568,11 +1572,13 @@ function loadEngineMeta() {
           nav(view, param, hashOpts);
         }
       } else {
-        nav('dash');
+        // 深链指向仓库维度视图但会话无 currentRepo：交给 nav() 的仓库守卫
+        // 先补默认仓库再落该视图，hash 直达（默认视图只作用于无 hash 入口）。
+        nav(view, param, hashOpts);
       }
     } else if (_appPathCtx() && !currentRepo()) {
-      // 深链仓库没解析出来（同上）：保留 URL，落在 dashboard，刷新/重登后可恢复
-      nav('dash');
+      // 深链仓库没解析出来（同上）：保留 URL，落在默认视图，刷新/重登后可恢复
+      nav(_defaultView());
     } else if (_hasVcsBinding()) {
       // 有仓库平台关系无 hash → 加载仓库列表（纯登录渠道绑定不算关系 → 走引导页）
       loadRepos();
@@ -1582,8 +1588,8 @@ function loadEngineMeta() {
       try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
       goToRepos();
     } else if (currentRepo()) {
-      // 有绑定且有当前仓库 → dashboard
-      nav('dash');
+      // 有绑定且有当前仓库 → 默认视图
+      nav(_defaultView());
     } else {
       // 有绑定且无 hash/仓库/引导需求 → 停留当前视图（显式空分支：语义=无需路由）
     }
@@ -2266,7 +2272,7 @@ function loadEngineMeta() {
     }
     var repo = currentRepo();
     if (repo) {
-      nav('dash');
+      nav(_defaultView());
     } else {
       goToRepos();
     }
@@ -2692,7 +2698,7 @@ function loadEngineMeta() {
         _restored = true;
       }
     }
-    if (!_restored) nav('dash');
+    if (!_restored) nav(_defaultView());
   }
 
   // Issue #4931：把「无 currentRepo 时选中首个托管仓库」收敛为唯一实现。
@@ -4052,12 +4058,12 @@ function loadEngineMeta() {
             nav(view, parts[1] ? decodeURIComponent(parts[1]) : undefined,
               parts[2] ? { seq: decodeURIComponent(parts[2]) } : undefined);
           } else if (currentRepo()) {
-            nav('dash');
+            nav(_defaultView());
           } else {
             goToRepos();
           }
         } else if (currentRepo()) {
-          nav('dash');               // 回到入口：有仓库则默认 Dashboard
+          nav(_defaultView());
         } else {
           goToRepos();                                  // 无仓库则回到仓库选择
         }

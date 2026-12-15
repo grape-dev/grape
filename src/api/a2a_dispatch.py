@@ -860,7 +860,10 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
     if not isinstance(payload, dict):
         return {}
     context = str(payload.get("context") or "")
-    pr_number = payload.get("pr_number")
+    # Issue #6771：pr_number=0（数字或字符串）是无现存 PR 的建 PR 卡，归一为空后
+    # 才能走分支 tip 解析且让非建 PR 卡照常被 _needs_base_sha_resolution 拦下。
+    from src.domains.runtime.engine.a2a_sha_authority import normalize_pr_ref
+    pr_number = normalize_pr_ref(payload.get("pr_number"))
     _persisted: dict = {}
     if int(seq or 0) > 0:
         try:

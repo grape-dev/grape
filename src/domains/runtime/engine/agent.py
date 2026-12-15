@@ -61,6 +61,13 @@ from src.domains.runtime.engine.result_flags import (
     result_is_error as _result_is_error,
 )
 
+# Issue #6757：claim 后无法执行而回队时的原因码。任务从未执行、只是没抢到可用槽位，
+# 与 sandbox_capacity_queue 同语义：服务端据此保留 created_at（不乱序）、按连续
+# throttle 转停放退避，避免「领取-退回」热循环。会话冲突与容量不足共用回队契约，
+# 仅 reason 区分现场。
+_WORKER_CAPACITY_QUEUE_REASON = "worker_capacity_queue"
+_SESSION_BUSY_QUEUE_REASON = "session_busy_queue"
+
 
 def _get_task_token(task: dict) -> str:
     return _mgmt_token.task_token(task)
@@ -1628,6 +1635,25 @@ def _fast_install_triggered(installed, scan_fn=None) -> list:
 def _register_partial_ids(client) -> list:
     raw = getattr(client, "last_register_invalid_ids", None)
     return [str(x) for x in raw] if isinstance(raw, (list, tuple, set)) else []
+
+
+async def _recover_orphans(client, rids, *, phase: str) -> None:
+    """启动/重注册时清扫该 runtime 遗留的 running 任务（Issue #6757）。
+
+    服务端按活跃度 / 年龄 / attempts 策略把真孤儿回队或判死；worker 只负责触发，
+    把回收计数落日志，使「重启后无悬空 running 残留」可观测、可核对。
+    """
+    for rid in rids:
+        try:
+            info = await client.recover_orphans(rid)
+        except Exception as e:
+            log.warning(f"{phase} orphan sweep rid={rid} failed: {e}")
+            continue
+        info = info if isinstance(info, dict) else {}
+        log.info(f"{phase} orphan sweep rid={rid}: recovered={info.get('recovered', 0)} "
+                 f"force_failed={info.get('force_failed', 0)} "
+                 f"skipped_active={info.get('skipped_active', 0)} "
+                 f"skipped_young={info.get('skipped_young', 0)}")
 
 
 async def _reregister_cycle(client, installed, device_name, *, now, last_reregister,
@@ -3329,21 +3355,11 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
             if not _r_push.get("ok"):
                 _err = _r_push.get("message") or "git push failed"
                 log.warning(f"linked PR: push failed {_rk}: {_err}")
-                _entry = {"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"}
-                try:
-                    from src.domains.runtime.engine.repo_archive_watch import classify_write_failure
-                    _archive = classify_write_failure(
-                        _rk, _err, evidence=f"linked-pr push {_wt_branch}")
-                    if _archive:
-                        _entry.update({
-                            "error_code": _archive["error_code"],
-                            "request_id": _archive.get("request_id") or "",
-                            "failure_layer": _archive.get("failure_layer") or "",
-                            "failed_at": _archive.get("failed_at") or "",
-                            "archive_reason": _archive.get("reason") or "",
-                        })
-                except Exception as _oae:  # noqa: BLE001 - 观测失败不改变失败语义
-                    log.warning(f"linked PR: repo_archive observe failed {_rk}: {_oae}")
+                from src.domains.runtime.engine.repo_archive_watch import (
+                    build_push_failure_entry)
+                _entry = build_push_failure_entry(
+                    _rk, _r_push, _err, evidence=f"linked-pr push {_wt_branch}",
+                    warn=log.warning)
                 _results.append(_entry)
                 continue
 
@@ -5166,8 +5182,7 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
         _payload = installed if _register_payload is None else _register_payload
         ids, _probe = await client.register(_payload, device_name=device_name, cli_version=cli_version, local_skills=_ls)
         if ids:
-            for rid in ids:
-                await client.recover_orphans(rid)
+            await _recover_orphans(client, ids, phase="reregister")
             engine_by_rid = _engine_by_rid_from_register(client, ids, installed, device_name)
             log.info(f"re-registered successfully, new runtime ids: {ids}")
             return ids, engine_by_rid, installed
@@ -5332,6 +5347,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     last_heartbeat = 0.0
     _empty_ids_warn_at = 0.0
     _empty_ids_warn_interval_s = _empty_ids_warn_interval()
+    # 初值回拨一个间隔，让「首次满载」当轮就出日志（含父子等待提示），之后按间隔节流。
+    _capacity_warn_at = -_empty_ids_warn_interval_s
 
     async def _purge_active_task(tid: str) -> None:
         _obj = active_task_objs.get(tid)
@@ -5354,6 +5371,56 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             _report_queue().remove(tid)
         except Exception as _qe:
             log.debug(f"purge {tid}: drop pending reports skipped: {_qe}")
+
+    def _has_free_slot(engine_name: str = "") -> bool:
+        """本 worker 是否还能再执行一个任务（领取前容量闸门，Issue #6757）。
+
+        满载时不 claim：服务端 claim 会把任务置 running，领了不执行就是悬空。
+        hermes 引擎额外限并发 1（模型 API 分钟限流，双开 429，见 #53）。
+        """
+        if len(active_sessions) >= max_concurrent:
+            return False
+        if engine_name == "hermes" and hermes_active_tids:
+            return False
+        return True
+
+    def _a2a_wait_parent_hint() -> str:
+        """满载时若在途含 chat 父任务，给出父子同 worker 死锁的显式线索（Issue #6757）。
+
+        父任务占满会话槽同步等 A2A 子任务时，子任务永远拿不到槽位——仅凭
+        「worker at capacity」看不出这层父子关系。据在途任务的 event_type/agent_type
+        识别 chat 父任务，把「父占槽 → 子不可调度」写进日志，而不是静默死等。
+        """
+        for _t in active_task_objs.values():
+            if (str(_t.get("event_type") or "") == "chat"
+                    or str(_t.get("agent_type") or "") == "chat"):
+                return ("; a chat parent task is holding a slot and may be waiting on an "
+                        "a2a child — the child cannot be scheduled until a slot frees")
+        return ""
+
+    async def _requeue_claimed(tid: str, sid: str, reason: str, *,
+                              run_token: str = "") -> None:
+        """claim 后无法执行时统一回队，避免任务停在 running 悬空（Issue #6757）。
+
+        各分支 reason 不同（会话冲突 / worker 容量 / hermes 串行），回队契约一致：
+        - force 跳过活跃度守卫——任务刚被本 worker claim、started_at 刚写入，守卫会
+          误判「仍在产出」而拒回，任务续悬空；
+        - run_token 做代次守卫——回队请求重试不会误伤已重新 claim 的新一轮；
+        - queue_wait 保留原始 created_at 并按连续 throttle 停放退避，杜绝领取-退回热循环。
+        """
+        try:
+            await client.requeue(tid, force=True, run_token=run_token,
+                                 queue_wait=reason)
+        except Exception as e:
+            log.warning(f"requeue task {tid} on {reason} failed: {e}")
+        # 仅在本任务确实是该 sid 的登记者时才释放会话槽：会话冲突分支里 sid 属于
+        # 另一活跃任务，误 release 会凭空放出一个槽。
+        if active_tasks.get(tid) == sid:
+            active_sessions.discard(sid)
+        active_tasks.pop(tid, None)
+        active_task_objs.pop(tid, None)
+        active_run_tokens.pop(tid, None)
+        hermes_active_tids.discard(tid)
 
     _start_worker_probe()
     # Step 4：补报队列重放后台任务（master 停机窗口完成/失败未上报，重连后自动补报）
@@ -5460,6 +5527,17 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     # id 非法时 claim/claim_by_tag 同样会被守卫拦下（零 HTTP），
                     # 本轮直接换下一个 rid，重注册由本轮末尾统一触发（退避）
                     continue
+                # Issue #6757：满载不 claim——claim 会把任务置 running，领了却执行不了
+                # 就是悬空。闸门放在探活之后：满载期间仍逐轮上报 tag/健康，避免调度侧
+                # 以探活新鲜度误判本引擎不健康。节流日志避免每轮 poll 刷屏。
+                if not _has_free_slot(engine_by_rid.get(rid, "")):
+                    if now - _capacity_warn_at >= _empty_ids_warn_interval_s:
+                        _capacity_warn_at = now
+                        log.info(
+                            f"worker at capacity (sessions {len(active_sessions)}/{max_concurrent}, "
+                            f"hermes_active={len(hermes_active_tids)}), skip claim this round"
+                            + _a2a_wait_parent_hint())
+                    continue
                 if _db_tags:
                     for _tag in _db_tags:
                         _resp = await client.claim_by_tag(rid, _tag,
@@ -5535,6 +5613,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             # 修复：此前一律用 agent_session_id，导致不同 Issue 的任务在客户端被误判冲突拒收
             #       （服务端已放行并标记 dispatched，客户端却 skip → 任务悬空卡死，见 seq#622）。
             sid = task.get("issue_session_id") or task.get("agent_session_id") or ""
+            _run_token = str(task.get("started_at") or "")
+            # 三态可观测之一：claimed（已领取，尚未进入执行）。executing 在执行启动成功后
+            # 打印，queued 由各 requeue 分支打印回队原因——三态口径对齐。
+            log.info(f"task {tid} claimed: rid={rid} engine={e or '-'} sid={sid or '-'}")
             if sid in active_sessions:
                 # D9 串行槽：同 session 已有【另一个】活跃任务，跳过（服务端 claim 已排除，防御双保险）。
                 # 回滚任务为 queued，避免 dispatched 悬空（skip 后无人执行也不重新排队）。
@@ -5546,23 +5628,37 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     # 冷却期也必须回滚：服务端 claim 已把任务置 running，直接 continue 会让它
                     # 永久悬空（事件 #9733：第一次冲突 requeue → 3s 后再 claim 到 → 冷却期
                     # continue → 任务停在 running / runtime_session_id 空 / 零输出）。
-                    # requeue 是幂等的，冷却只用于抑制日志与重置计时，不是用来跳过回滚。
-                    try:
-                        await client.requeue(tid)
-                    except Exception as _e:
-                        log.warning(f"requeue task {tid} in cooldown failed: {_e}")
+                    # 冷却只抑制日志与重置计时，不是用来跳过回滚。
+                    await _requeue_claimed(tid, sid, _SESSION_BUSY_QUEUE_REASON,
+                                           run_token=_run_token)
                     continue
                 _requeue_cooldown[sid] = _now
                 log.warning(f"claim conflict: session {sid} busy, requeue task {tid}")
-                try:
-                    await client.requeue(tid)
-                except Exception as _e:
-                    log.warning(f"requeue task {tid} failed: {_e}")
+                await _requeue_claimed(tid, sid, _SESSION_BUSY_QUEUE_REASON,
+                                       run_token=_run_token)
                 continue
+            # Issue #6757：claim 已把任务置 running。容量/引擎限并发二次校验不通过时
+            # 必须回队而不能 continue——否则任务停在 running，无人执行也不重排（悬空）。
+            # 与上面的会话冲突分支共用 _requeue_claimed，仅 reason 区分现场。
+            _block_reason = ""
             if len(active_sessions) >= max_concurrent:
-                continue
-            if e == "hermes" and hermes_active_tids:
+                _block_reason = "worker_capacity"
+            elif e == "hermes" and hermes_active_tids:
                 # hermes 引擎限并发 1（模型 API 分钟限流，双开实测 429 → 假完成，见 #53）
+                _block_reason = "hermes_serial"
+            if _block_reason:
+                _pc_hint = ""
+                if str(task.get("event_type") or "") == "a2a_event":
+                    # 父子同 worker 同步等待的显式提示：父任务占住槽位同步等 A2A 子任务时，
+                    # 子任务拿不到槽位就会无日志死等；这里至少把「父占槽 → 子不可调度」
+                    # 这一事实写进日志，而不是静默悬空。
+                    _pc_hint = ("; if a parent task on this worker is synchronously waiting "
+                                "for this a2a child, it cannot be scheduled until a slot frees")
+                log.warning(
+                    f"claimed task {tid} cannot execute ({_block_reason}: sessions "
+                    f"{len(active_sessions)}/{max_concurrent}), requeue{_pc_hint}")
+                await _requeue_claimed(tid, sid, _WORKER_CAPACITY_QUEUE_REASON,
+                                       run_token=_run_token)
                 continue
             active_sessions.add(sid)
             active_tasks[tid] = sid
@@ -5613,6 +5709,9 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     except Exception:
                         pass
                     return
+                # 三态可观测之二：executing（真正开始执行）。与 claimed 日志配对，
+                # claimed 后长时间没有这条即「已领取未执行」，可按日志搜出来告警。
+                log.info(f"task {_tid} executing: engine={e or '-'} sid={s or '-'}")
                 # 哨兵：区分「真的超时」与「执行函数返回 None」。旧实现两者共用
                 # None，导致 2 秒就结束的任务被上报成 "task timed out after 7200.0s"，
                 # 真实原因（引擎根本没给结果）被这句假超时掩埋。
@@ -6761,8 +6860,7 @@ def main():
                  f"poll={poll}s heartbeat={heartbeat}s max_concurrent={max_concurrent}")
         # 同 register 前的那次（见上方 CS 修）——孤儿回收也在 _startup_liveness() 块外，刷一次心跳。
         _touch_liveness_heartbeat()
-        for rid in ids:
-            await client.recover_orphans(rid)
+        await _recover_orphans(client, ids, phase="startup")
         # 注册成功后立即执行一轮引擎探测（线程池 + 总预算），
         # 确保第一次心跳上报时 probe_results 非空，使服务端及时纠正 healthy（ok→升级 / fail→降级）。
         # Issue #2791（P1-13）：注册 = 「启动完成事件」——没 ok 的引擎进首探窗口退避重试，

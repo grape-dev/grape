@@ -6149,12 +6149,9 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
         if _can_fallback and _status == 405:
             # Issue #754: GitCode merged/closed PR POST /pulls/{n}/comments returns 405.
             # Issue #6615: PR and Issue number spaces are independent; 405 fallback must
-            # first resolve the linked Issue (structured signal union + title #N, same
-            # 口径 as pending-merge scan), then write to the unique linked Issue; no link
-            # or ambiguous -> fail-closed, never use PR number as Issue number.
-            # A structured link or a source branch matching `issue-N` counts even when N
-            # equals the PR number (fresh repos share the 1-based sequence); a title
-            # reference equal to the PR's own number is a self-reference and excluded.
+            # first resolve the linked Issue (structured signal union + title #N, exclude
+            # self number, same口径 as pending-merge scan), then write to the unique linked
+            # Issue; no link or ambiguous -> fail-closed, never use PR number as Issue number.
             # Issue #6584: track cross-object fallback in _target_scope + _fallback_info.
             _linked_number, _lookup_status, _lookup_err = _resolve_pull_linked_issue(
                 p, owner, repo, number, _token)
