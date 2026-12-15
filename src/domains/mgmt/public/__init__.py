@@ -7448,6 +7448,45 @@ def get_org_id_by_repo_key(repo_key: str) -> str:
     return _impl(repo_key)
 
 
+# ── 组织仓库可见性（Issue #6981 · ORG-02）──────────────────────────────────
+# 读可见 = user_repos ∪ 本人所属组织托管仓；写权限不由此推导。实现归
+# src.domains.mgmt.repo_visibility，api 域的仓库闸门与路由共享这一份判据。
+
+def member_org_ids(user_id) -> set:
+    """本人实际是成员的组织 id 集合。"""
+    from src.domains.mgmt.repo_visibility import member_org_ids as _impl
+
+    return _impl(user_id)
+
+
+def org_managed_repos(user_id, org_id: str = "") -> list[dict]:
+    """本人所属组织下的托管仓库（团队作用域严格隔离）。"""
+    from src.domains.mgmt.repo_visibility import org_managed_repos as _impl
+
+    return _impl(user_id, org_id)
+
+
+def repo_readable_by_membership(user_id, repo_key: str) -> bool:
+    """仓库是否因本人所属组织而可读。"""
+    from src.domains.mgmt.repo_visibility import repo_readable_by_membership as _impl
+
+    return _impl(user_id, repo_key)
+
+
+def has_user_repo_relation(user_id, repo_key: str) -> bool:
+    """user_repos 是否存在该仓库关系行（写权威的既有基线）。"""
+    from src.domains.mgmt.repo_visibility import has_user_repo_relation as _impl
+
+    return _impl(user_id, repo_key)
+
+
+def visible_repo_keys(user_id, org_id: str = "") -> list[str]:
+    """读可见的仓库 key 集合（user_repos ∪ 所属组织托管仓）。"""
+    from src.domains.mgmt.repo_visibility import visible_repo_keys as _impl
+
+    return _impl(user_id, org_id)
+
+
 def get_user_repos(user_id: int, org_id: int = 0) -> list[dict]:
     """某用户可见的仓库行（user_repos 视角）。"""
     from src.domains.mgmt.user.db import get_user_repos as _impl

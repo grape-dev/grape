@@ -895,7 +895,7 @@ def require_devops_token(user: dict = Depends(get_current_user)) -> dict:
     return user
 
 def check_repo_access(user: dict, repo_key: str) -> None:
-    """校验当前用户是否有权访问指定仓库（managed_repos 中存在该仓库）。
+    """校验当前用户是否有权**读**指定仓库。
     
     用于 dashboard/events/pipeline/agents 等按 repo_key 查询的接口，防止用户访问他人仓库的数据。
     session_token / api_key 认证方式跳过校验（已由 token 作用域限定）——**该通道不产生
@@ -903,6 +903,9 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     只作用于 JWT / API-key 用户通道，避免同一次请求出现两个来源的 403 错误码。
     同时检查 gitcode: 和 github: 前缀——前端 URL 不含平台前缀，to_repo_key 默认加 gitcode:，
     但用户可能通过 GitHub OAuth 登录，仓库实际是 github: 前缀。
+
+    Issue #6981（ORG-02）：读可见 = `user_repos` 命中 ∪ 本人所属组织下的托管仓。组织成员
+    无 VCS 协作关系也能读本组织仓库；写权限不由此推导，写端点走 `check_repo_write_access`。
     """
     auth_type = user.get("auth_type", "jwt")
     if is_worker_or_api_key(user):
@@ -922,12 +925,87 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     for r in repos:
         if repo_key_casefold(r["repo_key"]) in candidates:
             return  # 用户有权访问
+    # Issue #6981：组织成员读本组织托管仓（不看 user_repos），与上一步同一候选集口径。
+    if _mgmt_pub.repo_readable_by_membership(uid, rk):
+        return
     # Issue #4246：区分「仓库未托管」与「已托管但无权访问」——前者统一 code=unhosted
     # （dashboard / pipeline 与 project-info / settings 同一错误体），后者保持通用 403。
     from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
     if not is_repo_hosted(repo_key):
         raise UnhostedRepoError(repo_key=repo_key)
     raise HTTPException(status_code=403, detail={"code": 403, "message": "No permission to access this repository"})
+
+
+def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> None:
+    """仓库写闸门：可见不等于可写（Issue #6981 · ORG-02）。
+
+    写权威来自两处：`user_repos` 关系（托管人 / VCS 协作成员——与改动前 `check_repo_access`
+    同口径），或 authz 能力放行（`repo-admin` 等绑定，按 `org:<org>/repo:<repo>` 判定）。
+    只读的组织成员有读可见但没有写权威，落到 403 `PERMISSION_DENIED`。
+
+    `capability` 为空则只认关系行（调用方没有对应能力码时）。PDP 不可用 → 503：auth 故障
+    不得降级成「放行」，也不得混成 403。
+    """
+    if is_worker_or_api_key(user):
+        return  # 作用域已限定
+    uid = str(user.get("id") or "")
+    if not uid or not repo_key:
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "No permission to write this repository"})
+    from src.kernel.repo_key import to_repo_key
+    rk = to_repo_key(repo_key)
+    if _mgmt_pub.has_user_repo_relation(uid, rk):
+        return
+    if capability:
+        _allow, _reason = _repo_capability_grants(user, capability, rk)
+        if _allow:
+            return
+        raise _repo_write_denied(capability, rk, _reason)
+    raise _repo_write_denied("", rk, "")
+
+
+def _repo_write_denied(capability: str, repo_key: str, reason: str) -> HTTPException:
+    detail = {"code": 403, "error_code": "PERMISSION_DENIED",
+              "message": "只读可见不授予写权限：需要仓库管理员绑定或仓库协作关系"}
+    if capability:
+        detail["capability"] = capability
+        detail["scope"] = _repo_scope(repo_key)
+    if reason:
+        detail["reason"] = reason
+    return HTTPException(status_code=403, detail=detail)
+
+
+def _repo_scope(repo_key: str) -> str:
+    """repo_key → authz 作用域 `org:<org_id>/repo:<repo>`（组织解析与 PEP 同源）。"""
+    from src.api.authz_pep_guard import _resolve_org_id
+    from src.kernel.repo_key import parse_repo_key
+    _provider, owner, repo = parse_repo_key(repo_key)
+    return f"org:{_resolve_org_id(owner, repo) or owner}/repo:{repo}"
+
+
+def _repo_capability_grants(user: dict, capability: str, repo_key: str) -> tuple[bool, str]:
+    """按 authz 判定该用户对仓库的写能力；只认 PDP 结论，不看 shadow/off 的兜底放行。
+
+    shadow 模式的「记录但放行」是全局 PEP 的灰度手段，不是写权威的来源：这里直接问 PDP，
+    deny 即 deny；PDP 不可用按 503 上抛（fail-closed，不把 auth 故障混成 403）。
+    """
+    from src.api import authz_pep
+    from src.api.authz_pep_guard import subject_for
+    from src.api.authz_pep import AuthzUnavailable
+
+    if authz_pep.mode() == "off":
+        return False, ""
+    subject, actor, credential = subject_for(user)
+    try:
+        res = authz_pep.check(subject=subject, capability=capability,
+                             scope=_repo_scope(repo_key), actor=actor,
+                             credential=credential)
+    except AuthzUnavailable as exc:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+            "message": str(exc)[:200], "capability": capability,
+            "scope": _repo_scope(repo_key),
+        }) from exc
+    return bool(res.get("allow")), str(res.get("reason") or "")
 
 # D40/S60：刷新实现注册（渠道能力声明集中一处，替代调用点字符串相等；
 # 置于两个实现定义之后，模块导入时完成注册）

@@ -6132,7 +6132,7 @@ def runtime_sandbox_lifecycle_events(
                summary="Kill cloud sandbox", description="Force kill a cloud sandbox by sandbox_id.")
 def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_session_token)):
     """[沙箱迁移] 强杀云沙箱。BOLA 校验后调 provider.kill_sandbox。"""
-    from src.api.deps import check_repo_access
+    from src.api.deps import check_repo_write_access
     # [provider 列语义修复 2026-10-30] grape_t_cloud_sandboxes.provider 列存引擎名第三段
     # (=凭据名规整化, 实测 'cubesandbox-s1')——非 registry 的 platform 键。
     # 统一经 provider_id JOIN spc.platform 取键(与模板检查链路同款修法);
@@ -6155,7 +6155,7 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
             log.warning(f"kill cloud sandbox: platform lookup failed ({_e})")
     provider_name, state, sandbox_repo_key = _platform_key or row[0], row[1], row[2] or ""
     if sandbox_repo_key:
-        check_repo_access(user, sandbox_repo_key)
+        check_repo_write_access(user, sandbox_repo_key, "repo.task.cancel")
     if state in ("killed", "kill_failed"):
         return {"status": "already_killed", "state": state}
     from src.domains.runtime.agents.sandbox.backends import default_registry

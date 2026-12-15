@@ -625,8 +625,9 @@ def clean_agent_session(name: str, owner: str, repo: str,
     from src.domains.mgmt.user.db import resolve_managed_repo_key
     # 前缀按 managed_repos 解析（裸 to_repo_key 恒 gitcode:，gitee/github 托管仓会落到错行）
     repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    # 清会话是写动作：只读可见（组织成员）不授予写权限（Issue #6981）。
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.settings.write")
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -664,8 +665,9 @@ async def update_agent_config(name: str, owner: str, repo: str, body: AgentConfi
     from src.domains.mgmt.user.db import resolve_managed_repo_key
     # 前缀按 managed_repos 解析（裸 to_repo_key 恒 gitcode:，gitee/github 托管仓会落到错行）
     repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    # 改 Agent 配置是写动作：只读可见（组织成员）不授予写权限（Issue #6981）。
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.settings.write")
 
     app_secret = ""
     # R25.9 回声治理：保存 Agent 配置不触碰 token——session 行只允许存用户显式

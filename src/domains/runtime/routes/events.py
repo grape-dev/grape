@@ -1264,8 +1264,8 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "事件不存在"})
     evt_status = row[0]
-    from src.api.deps import check_repo_access
-    check_repo_access(user, row[1] or "")
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, row[1] or "", "repo.task.cancel")
 
     if evt_status not in ('pending', 'running', 'dispatched'):
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"事件状态为 {evt_status}，无法终止"})
@@ -2504,8 +2504,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     from src.domains.runtime.pipeline.event_pipeline import event_type_from_evt as _event_type_from_evt
     _evt_row_type = _event_type_from_evt(evt)
 
-    from src.api.deps import check_repo_access
-    check_repo_access(user, evt.get("repo_key", "") or "")
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, evt.get("repo_key", "") or "", "repo.task.cancel")
 
     # Issue #2075：已折叠终结的 Issue 拒绝重派/重放（覆盖人工补发路径）。守卫放在
     # 鉴权之后——未授权请求不得先拿到 409 与承载 PR 信息，也不得先写 skip 审计。
@@ -3673,8 +3673,8 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     if not issue_id or issue_id.startswith("pr_"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "事件无关联 Issue，无法 A2A 补发"})
 
-    from src.api.deps import check_repo_access
-    check_repo_access(user, evt.get("repo_key", "") or "")
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, evt.get("repo_key", "") or "", "repo.task.cancel")
 
     # 3) 幂等：30s 内同 seq+agent 已补发过则拒绝（同 redispatch:{seq} 模式）
     from src.domains.mgmt.public import get_meta_value, set_meta_value

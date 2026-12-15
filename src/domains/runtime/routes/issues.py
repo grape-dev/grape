@@ -1796,8 +1796,8 @@ def _resolve_workspace_target(issue_id: int, body, user: dict) -> dict:
     actor_id = str((user or {}).get("id") or "")
     auth_type = str((user or {}).get("auth_type") or "jwt")
 
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.issue.update")
     if auth_type == "api_key":
         from src.domains.mgmt.public import get_managed_repos
         from src.kernel.repo_key import to_repo_key, repo_key_candidates, repo_key_casefold
@@ -2095,9 +2095,9 @@ def change_issue_status(issue_id: int, body: _IssueStatusBody, user: dict = Depe
     if not _is_owner:
         # 仓库访问 + 真实角色校验（fail-closed：未绑定/查询失败均视为非 admin），
         # 与 admin-confirm-done 同款口径；VCS 权限查询可能耗时，故在 db_lock 之外执行。
-        from src.api.deps import check_repo_access
+        from src.api.deps import check_repo_write_access
         from src.domains.mgmt.public import get_repo_admin_identity
-        check_repo_access(user, row[2])
+        check_repo_write_access(user, row[2], "repo.issue.update")
         _admin_ident = get_repo_admin_identity(user, row[2])
         if not _admin_ident:
             raise HTTPException(status_code=403, detail={
@@ -2416,8 +2416,8 @@ def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_sess
     _repo_key, _issue_num, _status = row[0], row[1], row[2]
 
     # 2) 仓库访问校验（managed_repos 归属，与其他 repo 维度端点一致）
-    from src.api.deps import check_repo_access
-    check_repo_access(user, _repo_key)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, _repo_key, "repo.issue.close")
 
     # 3) 仓库真实角色校验（fail-closed：未绑定/查询失败均视为非 admin）
     _admin_ident = get_repo_admin_identity(user, _repo_key)
@@ -2872,12 +2872,12 @@ async def handoff_issue(issue_id: int, body: IssueHandoffBody,
                         user: dict = Depends(require_no_session_token)):
     """Issue #337: 移交提交——服务内直调 a2a_endpoint（与 a2a-redo 同模式），复用 #329 链路。"""
     import time as _time
-    from src.api.deps import check_repo_access
+    from src.api.deps import check_repo_write_access
     from src.api.issues_center import get_handoff_targets
 
     # 1) 定位需求 + 归属校验
     repo_key, issue_number, current_scene_id = _load_issue_repo_scene(issue_id)
-    check_repo_access(user, repo_key)
+    check_repo_write_access(user, repo_key, "repo.issue.update")
 
     # 2) 目标校验：非空 / 在可移交列表内（含 vod 过滤，防绕过权限点名任意场景；Issue #450 允许目标=当前场景）
     target_scene_id = (body.target_scene_id or "").strip()
@@ -2975,7 +2975,7 @@ async def issue_terminal_disposition(issue_id: int, body: IssueTerminalDispositi
     终态载体单被 ``a2a_terminal_guard`` 短路后，自动循环不再推进；本入口提供
     显式人工出口，替代 B1/B11-fallback 空转。
     """
-    from src.api.deps import check_repo_access
+    from src.api.deps import check_repo_write_access
     from src.api.terminal_disposition import (
         clear_carrier_override, clear_manual_override, close_issue,
         record_disposition, resume_issue, set_carrier_override,
@@ -2983,7 +2983,7 @@ async def issue_terminal_disposition(issue_id: int, body: IssueTerminalDispositi
     from src.api.a2a_terminal_guard import clear_cache
 
     repo_key, issue_number, _scene = _load_issue_repo_scene(issue_id)
-    check_repo_access(user, repo_key)
+    check_repo_write_access(user, repo_key, "repo.issue.close")
 
     action = (body.action or "").strip().lower()
     _err = validate_disposition(action, body.carrier_pr, body.target_agent)

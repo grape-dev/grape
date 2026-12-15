@@ -632,7 +632,7 @@ def pin_scene(scene_id: str, body: PinSceneRequest, request: Request,
     [rebase 并入 2026-11-12] 基线 #1735 端点（我方 c4 解算时误随重复块丢弃）。
     """
     from src.api.pipeline_config import set_scene_pinned, _query_scene_by_id
-    from src.api.deps import check_repo_access
+    from src.api.deps import check_repo_write_access
 
     repo_key = ""
     if repo:
@@ -648,7 +648,7 @@ def pin_scene(scene_id: str, body: PinSceneRequest, request: Request,
     if not repo_key:
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "请指定仓库（--repo owner/repo）；置顶状态按仓库共享，不接受空仓库上下文"})
-    check_repo_access(user, repo_key)
+    check_repo_write_access(user, repo_key, "repo.scene.update")
 
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
@@ -4285,8 +4285,8 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
     # 复制目标仓库归属校验（对齐 pin / deploy-url / reveal 端点），
     # 防止 JWT 用户在无归属仓库通过 repo 参数创建场景（session_token/api_key
     # 作用域已限定，由 check_repo_access 内部放行）。
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.scene.copy")
 
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
@@ -5431,8 +5431,8 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
     repo_key = _resolve_repo_key(repo_arg)
     # QA round-7 F1（A9）：仓库级写端点必须做仓库访问鉴权——节点技能绑定可改变
     # 后续执行的能力面，任意登录用户不得改他人仓库的场景副本。
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.scene.update")
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
         raise HTTPException(status_code=404, detail={
@@ -5540,8 +5540,8 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "需要选择仓库（repo=owner/name）"})
     repo_key = _resolve_repo_key(repo_arg)
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.scene.update")
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
         raise HTTPException(status_code=404, detail={
@@ -5800,8 +5800,8 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
         repo_key = _resolve_repo_key(repo)
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
-    from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    from src.api.deps import check_repo_write_access
+    check_repo_write_access(user, repo_key, "repo.scene.reveal")
 
     name = (body.name or "").strip()
     if not name:
@@ -6075,15 +6075,20 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
 class SceneDeployUrlBody(BaseModel):
     deploy_url: str = ""
 
-def _scene_deploy_url_guard(scene_id: str, repo: str, user: dict) -> str:
-    """场景级 deploy-url 端点公共前置：repo 解析 + 归属校验，返回 repo_key。"""
+def _scene_deploy_url_guard(scene_id: str, repo: str, user: dict, write_capability: str = "") -> str:
+    """场景级 deploy-url 端点公共前置：repo 解析 + 归属校验，返回 repo_key。
+
+    ``write_capability`` 非空 = PUT 落库端点在读可见之外还要写权威（Issue #6981）。
+    """
     repo_key = ""
     if repo:
         repo_key = _resolve_repo_key(repo)
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
-    from src.api.deps import check_repo_access
+    from src.api.deps import check_repo_access, check_repo_write_access
     check_repo_access(user, repo_key)
+    if write_capability:
+        check_repo_write_access(user, repo_key, write_capability)
     return repo_key
 
 @router.get("/{scene_id}/deploy-url", operation_id="scenes_deploy_url_get", summary="Get scene deployment URL", description="Returns the scene-level access URL registered on the scene detail page.")
@@ -6111,7 +6116,7 @@ def set_scene_deploy_url(scene_id: str, body: SceneDeployUrlBody,
     # 复用 #446 的 XSS 防护校验（与 src/domains/mgmt/routes/repos.py set_deploy_url 同一规则）
     from src.domains.mgmt.routes.repos import _validate_deploy_url
     deploy_url = _validate_deploy_url(body.deploy_url)
-    repo_key = _scene_deploy_url_guard(scene_id, repo, user)
+    repo_key = _scene_deploy_url_guard(scene_id, repo, user, "repo.scene.update")
     with db_lock:
         c = db.cursor()
         c.execute(
