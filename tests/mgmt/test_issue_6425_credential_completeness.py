@@ -289,6 +289,80 @@ class TestCredentialState:
         assert managed_repo_credential_state("gitcode:c6425/none") is None
 
 
+class TestDegradePaths:
+    """降级分支的行为与可观测性（架构 I3 / 双轨 CS8-02）。
+
+    三条降级都指向「不采信历史列」，方向是 fail-closed；但只存历史列的存量仓会
+    因此重新落到 is_hosted=false，所以每条都要有计数可查（grape_credential_legacy_judge_degrade_total）。
+    """
+
+    @staticmethod
+    def _registry():
+        from prometheus_client import CollectorRegistry
+        from src.kernel import repo_bot_observability as _obs
+        reg = CollectorRegistry()
+        _obs.install(reg)
+        return reg, _obs
+
+    @staticmethod
+    def _count(reg, source):
+        return reg.get_sample_value(
+            "grape_credential_legacy_judge_degrade_total", {"source": source}) or 0.0
+
+    def test_probe_failure_judges_without_legacy_columns(self, monkeypatch):
+        """探列失败 → 按「无历史列」判（fail-closed），并计入 probe 来源。"""
+        from src.kernel import ddl_safety as _ddl
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        reg, _obs = self._registry()
+        before = self._count(reg, "probe")
+        def _boom(cursor, table):
+            raise RuntimeError("information_schema unreadable")
+        monkeypatch.setattr(_ddl, "table_columns", _boom)
+        _insert(RK_LEGACY, webhook_id=123, bot_gitcode_token="3Bk_legacy-token-24chars")
+        st = managed_repo_credential_state(RK_LEGACY)
+        assert st["complete"] is False, st
+        assert "push_credential" in st["missing"]
+        assert self._count(reg, "probe") == before + 1
+
+    def test_card_unavailable_does_not_trust_legacy(self, monkeypatch):
+        """平台卡不可用 → 不采信历史列（不猜列名），并计入 card 来源。"""
+        from src.domains.mgmt.user import db as _db
+        reg, _obs = self._registry()
+        before = self._count(reg, "card")
+        def _boom(provider):
+            raise RuntimeError("vcs_cards port not bound")
+        monkeypatch.setattr(_db, "_platform_token_field", _boom)
+        _insert(RK_LEGACY, webhook_id=123, bot_gitcode_token="3Bk_legacy-token-24chars")
+        st = _db.managed_repo_credential_state(RK_LEGACY)
+        assert st["complete"] is False, st
+        assert self._count(reg, "card") >= before + 1
+
+    def test_statement_failure_keeps_dead_status_filter(self, monkeypatch):
+        """语句因历史列拼错失败 → 只丢历史列，失效排除保留（I2 的回归锁）。"""
+        from src.domains.mgmt.user import db as _db
+        reg, _obs = self._registry()
+        before = self._count(reg, "statement")
+        monkeypatch.setattr(_db, "_legacy_cred_column_map",
+                            lambda cols: {"gitcode": "bot_does_not_exist_col"})
+        # 失效行：历史列有值也不能被降级重新判成已托管
+        _insert(RK_GH_EXPIRED, webhook_id=456, bot_github_token="ghp_" + "y" * 36,
+                bot_token_status="expired")
+        st = _db.managed_repo_credential_state(RK_GH_EXPIRED)
+        assert st["complete"] is False, st
+        assert "push_credential" in st["missing"]
+        assert self._count(reg, "statement") >= before + 1
+
+    def test_token_column_whitelist_rejects_non_identifier(self, monkeypatch):
+        """卡声明值不是合法标识符 → 按无物理列处理（拼 SQL 前拦掉）。"""
+        from src.domains.mgmt.user import db as _db
+        monkeypatch.setattr(_db, "_platform_token_field",
+                            lambda p: "bot_gitcode_token; DROP TABLE managed_repos")
+        assert _db._safe_token_column("gitcode") == ""
+        _insert(RK_LEGACY, webhook_id=123, bot_gitcode_token="3Bk_legacy-token-24chars")
+        st = _db.managed_repo_credential_state(RK_LEGACY)
+        assert st["complete"] is False, st
+
+
 class TestReconcile:
     def test_marks_then_clears_after_bind(self):
         from src.domains.mgmt.user.db import (

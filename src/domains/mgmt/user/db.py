@@ -2492,16 +2492,13 @@ def resolve_managed_repo_key(repo_owner: str, repo_name: str,
 
 
 def repo_has_bot_credential(repo_key: str) -> bool:
-    """P9：per-repo bot 凭据存在性判定（repo_key 前缀 → 卡派生，读序=卡列→rc 单表→
-    存量列回落，与 get_bot_token_by_repo 同一实现，消除双口径）。
+    """per-repo bot 凭据存在性判定（repo_key 前缀 → 卡派生，与 get_bot_token_by_repo
+    同一实现，单一读序单一来源）。
 
-    - 卡 token_storage_field 非空（gitcode/github 存量列）→ 查 managed_repos 对应列；
-    - 卡 token_storage_field 为空（gitee/gitlab 终态，无物理列）→ 查
-      grape_t_repo_credentials（repo_key × cred_type='bot'）；
-    - 【存量列回落】rc 未命中/表不存在（老部署冷启动库无 rc 表）时，若
-      managed_repos 存在遗留列 bot_<provider>_token（gitee 老数据形态，live-w10
-      实测 gitee bot 凭据落在旧列），读该列——与白名单行式化「行式双读存量列」
-      同原则：终态口径不能让存量数据失真。
+    - 卡 token_storage_field 非空（gitcode/github）→ 查 managed_repos 该列；
+    - 卡 token_storage_field 为空（gitee/gitlab 终态，无物理列）→ 只查
+      grape_t_repo_credentials（repo_key × cred_type='bot'）；终态平台的存量列
+      不在读序内（运行侧对空卡列平台同样取不到令牌），存量值靠 D106 回填迁入 rc。
     - 路径 B 仓库（host_user_id > 0）无仓库级 bot token——同 get_bot_token_by_repo 口径。
     """
     return bool(_repo_bot_token_value(repo_key))
@@ -2513,11 +2510,9 @@ def _repo_bot_token_value(repo_key: str) -> str:
     repo_has_bot_credential（存在性）与 get_bot_token_by_repo（取值）共用，
     单一读序单一来源。读不到返回 ''。
 
-    Issue #6876 收敛：卡声明为空（gitee/gitlab 终态）的平台**没有**物理历史列可采信
-    —— 运行侧 ``RepoBotToken`` 对空卡列直接返回空。此前这里保留「``bot_<provider>_token``
-    存量列回落」，会让同一行在列表里同时给出 ``has_bot_token=true`` 与
-    ``is_hosted=false``；判定与运行的事实源分叉，故一并删除。存量值由 D106 回填
-    迁入 rc（``db_setup.backfill_gitee_gitlab_token_columns_to_rc``）。
+    约束：卡声明为空（gitee/gitlab 终态）的平台没有物理列可读，运行侧
+    ``RepoBotToken`` 对它同样返回空——判定与取值必须给出同一答案。存量值以
+    ``grape_t_repo_credentials`` 为唯一事实源（D106 回填负责迁移）。
     """
     # R12.12 同口径：路径 B 仓库跳过仓库级 bot token（降级场景脏写入防护）
     if str(get_host_user_id(repo_key) or "") not in ("", "0"):
@@ -2525,8 +2520,8 @@ def _repo_bot_token_value(repo_key: str) -> str:
     from src.kernel.repo_key import parse_repo_key
     provider = parse_repo_key(repo_key or "")[0] or "gitcode"
     # 列的事实源与判定侧同一入口（平台卡 token_storage_field，经 kernel 端口）；
-    # 卡不可用/声明为空 → 无物理列（终态平台），只走 rc。
-    _col = _platform_token_field(provider)
+    # 卡不可用/声明为空/不是合法标识符 → 无物理列（终态平台或坏配置），只走 rc。
+    _col = _safe_token_column(provider)
     with db_lock:
         c = _mg_db.cursor()
         # ① 卡声明列（gitcode/github 终态）
@@ -2540,7 +2535,7 @@ def _repo_bot_token_value(repo_key: str) -> str:
                     return _decrypt_repo_secret(row[0] or "")
             except Exception:
                 pass
-        # ② rc 单表（空卡列平台终态；老库无表→吞异常走③）
+        # ② rc 单表（终态平台的唯一事实源；老库无表 → 吞异常后返回空）
         try:
             # 凭据表归 insight：单条读取走该域原语（行存在即返回，含空值——与原语义一致）
             row = _insight_public.repo_credential_meta(repo_key, "bot")
@@ -2559,8 +2554,8 @@ def get_bot_token_by_repo(repo_owner: str, repo_name: str) -> str:
     自动继承路径 B 跳过逻辑，与 get_repo_token_with_refresh / get_repo_bot_token 对齐。
     """
     repo_key = resolve_managed_repo_key(repo_owner, repo_name)
-    # P9 收口：取值与存在性同一实现（卡列→rc 单表→存量列回落，含路径 B 守卫），
-    # 消灭本函数写死的 bot_gitcode_token 列读（gitee/gitlab 老列数据此前恒空）
+    # 取值与存在性同一实现（卡声明列 → rc 单表，含路径 B 守卫）；终态平台
+    # （卡列为空）只认 rc，历史列不在读序内。
     return _repo_bot_token_value(repo_key)
 
 def get_repo_bot_token_no_global(repo_key: str) -> str:
@@ -3045,7 +3040,31 @@ def _platform_token_field(provider: str) -> str:
     except Exception as e:  # noqa: BLE001 - 卡不可用 → 不采信历史列
         log.warning(f"legacy credential columns: platform card unavailable "
                     f"provider={provider!r}: {e}")
+        try:
+            from src.kernel.repo_bot_observability import observe_judge_degrade
+            observe_judge_degrade("card")
+        except Exception:
+            pass
         return ""
+
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _safe_token_column(provider: str) -> str:
+    """卡声明的 bot 列，经标识符白名单校验后才允许拼进 SQL。
+
+    卡字段（``token_storage_field``）原样来自 ``configs/platforms/*.json``；形态写错
+    （空格/引号/分号）会让语句报错并被 ``except`` 吞成「读不到 token」，恶意值更能
+    越出标识符位置。非标识符一律按「无物理列」处理并留 warning。
+    """
+    _col = _platform_token_field(provider)
+    if not _col:
+        return ""
+    if not _IDENT_RE.fullmatch(_col):
+        log.warning(f"token storage column rejected (not an identifier): provider={provider!r}")
+        return ""
+    return _col
 
 
 def _legacy_cred_column_map(columns) -> "dict[str, str]":
@@ -3159,22 +3178,41 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
             # Issue #6876：历史 bot 列（按平台卡）与 rc ``bot`` 行同权（11 月前托管的
             # 存量凭据只落在这些列，运行侧 repo_bot 策略读同一列）。
             from src.kernel import ddl_safety as _ddl
-            _have = set(_ddl.table_columns(c, "managed_repos") or [])
-            if not _have:
+            from src.kernel.repo_bot_observability import observe_judge_degrade
+            _probe_failed = False
+            try:
+                _have = set(_ddl.table_columns(c, "managed_repos") or [])
+            except Exception as _pe:  # noqa: BLE001 - 探列失败不等于查询失败
                 # 探列单一入口的契约：探不到 ≠ 已具备。降级为「无历史列」口径并留痕，
                 # 绝不按全量列拼 SQL（缺列 → 整批判定失效，即 #6876 症状的批量重现）。
+                log.warning(f"managed_repo_credential_states: managed_repos column probe "
+                            f"failed ({_pe}); judging without legacy credential columns")
+                observe_judge_degrade("probe")
+                _probe_failed = True
+                _have = set()
+            if not _have and not _probe_failed:
                 log.warning("managed_repo_credential_states: managed_repos column probe "
-                            "failed; judging without legacy credential columns")
-            _legacy_map = _legacy_cred_column_map(_have) if _have else {}
+                            "returned no columns; judging without legacy credential columns")
+                observe_judge_degrade("probe")
+            try:
+                _legacy_map = _legacy_cred_column_map(_have) if _have else {}
+            except Exception as _ce:  # noqa: BLE001 - 卡不可用只是「无历史列」一种成因
+                log.warning(f"managed_repo_credential_states: legacy column map failed "
+                            f"({_ce}); judging without legacy credential columns")
+                observe_judge_degrade("card")
+                _legacy_map = {}
             _legacy_cols = list(_legacy_map.values())
             _has_status = "bot_token_status" in _have
             # 失效词表与运行侧同源（credential_health.BOT_STATUS_INACTIVE），
             # 不在 SQL 里写子集：漏掉 denied 会让「上游 403 已判死」的行仍显示已托管。
             _dead = sorted(BOT_STATUS_INACTIVE) if _has_status else []
 
-            def _stmt(cols, dead) -> str:
+            def _stmt(cols, dead) -> "tuple[str, list[str]]":
+                """返回 (SQL, 列名表)：行读取按列名定位，不靠裸下标猜投影顺序。"""
+                _names = ["repo_key", "webhook_id", "host_user_id", "has_secret"]
                 _parts = ["repo_key", "webhook_id", "host_user_id",
                           "CASE WHEN COALESCE(webhook_secret, '') <> '' THEN 1 ELSE 0 END"]
+                _names.append("is_dead")
                 if dead:
                     _ph = ",".join("?" * len(dead))
                     # 归一与运行侧一致（credential_resolver 先 strip().lower()）：
@@ -3183,58 +3221,66 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
                                   f"IN ({_ph}) THEN 1 ELSE 0 END")
                 else:
                     _parts.append("0")
-                _parts += [f"CASE WHEN COALESCE({_c}, '') <> '' THEN 1 ELSE 0 END"
-                           for _c in cols]
-                return "SELECT " + ", ".join(_parts) + " FROM managed_repos"
+                for _c in cols:
+                    _names.append(f"legacy:{_c}")
+                    _parts.append(f"CASE WHEN COALESCE({_c}, '') <> '' THEN 1 ELSE 0 END")
+                return "SELECT " + ", ".join(_parts) + " FROM managed_repos", _names
 
             _where, _where_args = "", ()
             if _keys:
                 _where = f" WHERE repo_key IN ({','.join('?' * len(_keys))})"
                 _where_args = tuple(_keys)
 
-            def _exec(cols, dead) -> None:
+            def _exec(cols, dead) -> "list[str]":
+                _sql, _names = _stmt(cols, dead)
                 args = tuple(_x.lower() for _x in dead) + _where_args
-                c.execute(_stmt(cols, dead) + _where, args)
+                c.execute(_sql + _where, args)
+                return _names
 
+            from src.kernel.repo_bot_observability import observe_judge_degrade
             try:
-                _exec(_legacy_cols, _dead)
+                _names = _exec(_legacy_cols, _dead)
             except Exception as _qe:  # noqa: BLE001 - 语句失败 → 只降级历史列（fail-closed）
                 log.warning(f"managed_repo_credential_states: statement failed "
                             f"({_qe}); retrying without legacy columns")
-                _legacy_cols = []
+                observe_judge_degrade("statement")
+                _legacy_cols, _legacy_map = [], {}
                 try:
-                    # I2：降级只丢历史列，失效排除保留 —— 不能因为历史列拼错
+                    # 降级只丢历史列，失效排除保留 —— 不能因为历史列拼错
                     # 就把 expired/denied 行重新判成「已托管」。
-                    _exec([], _dead)
+                    _names = _exec([], _dead)
                 except Exception as _qe2:  # noqa: BLE001 - 状态列本身不可用 → 再降级
                     log.warning(f"managed_repo_credential_states: statement still failed "
                                 f"without legacy columns ({_qe2}); dropping status filter")
+                    observe_judge_degrade("statement")
                     _dead = []
-                    _exec([], [])
+                    _names = _exec([], [])
             rows = c.fetchall() or []
     except Exception as e:
         log.warning(f"managed_repo_credential_states: query managed_repos failed: {e}")
         return {}
 
-    # 第 5 列起依次是实际存在的历史 bot 列；位置键由「列选取」那次解析的同源
-    # provider 映射给出（含下划线的卡名如 gitlab_ce 不再取不到位置）。
-    _pos_by_provider = {_p: 5 + i for i, _p in enumerate(_legacy_map)}
+    # 投影列名 → 下标（顺序由 _stmt 产生，行读取按名字取，不依赖裸位置）。
+    _idx = {_n: _i for _i, _n in enumerate(_names)}
+    _legacy_pos = {_p: _idx[f"legacy:{_c}"] for _p, _c in _legacy_map.items()
+                   if f"legacy:{_c}" in _idx}
     states = {}
     for r in rows:
-        _rk = r[0]
+        _rk = r[_idx["repo_key"]]
         if not _rk:
             continue
-        # r[4]=1 → bot_token_status 已失效（结构完整但凭据不可用）：历史列与 rc 行
-        # 都不采信（运行侧同样跳过该令牌）。
-        _dead_row = bool(r[4])
+        # is_dead=1 → bot_token_status 已失效（结构完整但凭据不可用）：历史列与
+        # rc 行都不采信（运行侧同样跳过该令牌）。
+        _dead_row = bool(r[_idx["is_dead"]])
         _legacy_bot = False
         if not _dead_row:
-            _pos = _pos_by_provider.get(str(_rk).split(":", 1)[0].lower())
-            if _pos is not None and _pos < len(r):
+            _pos = _legacy_pos.get(str(_rk).split(":", 1)[0].lower())
+            if _pos is not None:
                 _legacy_bot = bool(r[_pos])
         states[_rk] = _credential_state_from_row(
-            _rk, r[1], r[2], r[3], bot_keys, webhook_keys,
-            legacy_bot=_legacy_bot, bot_token_usable=not _dead_row)
+            _rk, r[_idx["webhook_id"]], r[_idx["host_user_id"]], r[_idx["has_secret"]],
+            bot_keys, webhook_keys, legacy_bot=_legacy_bot,
+            bot_token_usable=not _dead_row)
     return states
 
 
