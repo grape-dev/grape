@@ -1,7 +1,6 @@
-"""authz 第 5 进程 · 启动与库结构冒烟。"""
+"""authz 内嵌 mgmt · 库结构与本地点判定冒烟。"""
 
 import pytest
-from fastapi.testclient import TestClient
 
 EXPECTED_TABLES = {
     "grape_t_auth_subject",
@@ -21,32 +20,14 @@ def auth_db(tmp_path, monkeypatch):
     from src.domains.authz import db
 
     db.reset()
+    db.init()
     yield path
     db.reset()
-
-
-@pytest.fixture()
-def client(auth_db):
-    from src.api.grape_authz_server import app
-
-    with TestClient(app) as c:
-        yield c
-
-
-def test_health_ok(client):
-    res = client.get("/health")
-    assert res.status_code == 200
-    body = res.json()
-    assert body["ok"] is True
-    assert body["dialect"] == "sqlite"
-    assert body["tables"] >= len(EXPECTED_TABLES)
-    assert body["schema_version"]
 
 
 def test_schema_has_all_tables(auth_db):
     from src.domains.authz import db
 
-    db.init()
     names = set(db.conn().table_names())
     missing = EXPECTED_TABLES - names
     assert not missing, f"missing tables: {sorted(missing)}"
@@ -55,7 +36,6 @@ def test_schema_has_all_tables(auth_db):
 def test_init_is_idempotent(auth_db):
     from src.domains.authz import db
 
-    db.init()
     first = set(db.conn().table_names())
     db.reset()
     db.init()
@@ -69,7 +49,6 @@ def test_subject_rejects_unknown_kind(auth_db):
 
     from src.domains.authz import db
 
-    db.init()
     with pytest.raises(sqlite3.IntegrityError):
         db.conn().execute(
             "INSERT INTO grape_t_auth_subject(id,kind,external_ref) VALUES(?,?,?)",
@@ -78,16 +57,14 @@ def test_subject_rejects_unknown_kind(auth_db):
         db.conn().commit()
 
 
-def test_check_endpoint_returns_decision_not_503(client):
-    """判定端点必须返回判定结果；库写入不能因缺省字段把 200 变成 503。"""
-    res = client.post("/v1/check", json={
+def test_local_decision_returns_reason(auth_db):
+    from src.domains.authz import service
+
+    res = service.decide({
         "subject": "grape:nobody",
         "capability": "repo.code.read",
         "scope": "org:acme/repo:A",
         "credential": {"kind": "jwt", "tier": "write"},
     })
-    assert res.status_code == 200
-    body = res.json()
-    assert body["allow"] is False
-    assert body["reason"] == "SUBJECT_DISABLED"
-    assert body["contract_version"]
+    assert res["allow"] is False
+    assert res["reason"] == "SUBJECT_DISABLED"

@@ -7,8 +7,6 @@ update_member_role / remove_org_member。失败只记日志，由每日对账兜
 
 from __future__ import annotations
 
-import os
-
 from src.domains.authz import db, service
 from src.kernel.config import log
 
@@ -17,7 +15,7 @@ _ORG_BUNDLES = tuple(_ROLE_BUNDLE.values())
 
 
 def enabled() -> bool:
-    return os.environ.get("GRAPE_AUTHZ_LOCAL", "0").strip().lower() in ("1", "true", "yes")
+    return True
 
 
 def _subject(ref: str) -> dict | None:

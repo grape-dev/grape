@@ -31,7 +31,7 @@ NOT_MEMBER = "NOT_MEMBER"
 SELF_SCOPE_DENIED = "SELF_SCOPE_DENIED"
 
 
-REPO_BLOCKED = "REPO_BLOCKED"
+
 ORG_DEFAULT_NONE = "ORG_DEFAULT_NONE"
 TIER_INSUFFICIENT = "TIER_INSUFFICIENT"
 CREDENTIAL_NARROWED = "CREDENTIAL_NARROWED"
@@ -49,7 +49,7 @@ REASON_LABELS_ZH: dict[str, str] = {
     NOT_MEMBER: "不是组织成员",
     SELF_SCOPE_DENIED: "只能操作本人",
 
-    REPO_BLOCKED: "仓库已被阻断",
+
     ORG_DEFAULT_NONE: "组织默认档未授权",
     TIER_INSUFFICIENT: "权限档位不足",
     CREDENTIAL_NARROWED: "凭据档位受限",
@@ -141,7 +141,7 @@ BUNDLE_LABELS_ZH: dict[str, str] = {
     "repo-writer": "开发者（可推送代码）",
     "repo-maintainer": "维护者（可合并 / 评审）",
     "repo-owner": "管理员（仓库所有者）",
-    "blocked": "已阻断",
+
     "org-owner": "组织所有者",
     "org-admin": "组织管理员",
     "org-member": "组织成员",
@@ -590,20 +590,16 @@ def _binding_caps(row: dict) -> set[str]:
     return caps - set(_json_list(row.get("exclusions")))
 
 
-def caps_for(subject_id: str, scope_ref: str) -> tuple[set[str], bool]:
-    """返回 (能力集合, 是否被 blocked)。按最近一层取绑定（v3 就近覆盖）。"""
+def caps_for(subject_id: str, scope_ref: str) -> set[str]:
+    """按最近一层取绑定（v3 就近覆盖），返回能力集合。"""
     return _caps_from_rows(_active_bindings(subject_id, scope_ref))
 
 
-def _caps_from_rows(rows: list[dict]) -> tuple[set[str], bool]:
+def _caps_from_rows(rows: list[dict]) -> set[str]:
     caps: set[str] = set()
-    blocked = False
     for row in rows:
-        if row.get("bundle_code") == "blocked":
-            blocked = True
-            continue
         caps |= _binding_caps(row)
-    return caps, blocked
+    return caps
 
 
 def _is_member(subject: dict, org_id: str) -> bool:
@@ -724,15 +720,12 @@ def decide(req: dict) -> dict:
         return _d(False, SCOPE_INVALID)
 
     rows = _active_bindings_nearest(eff["id"], scope_ref)
-    caps, blocked = _caps_from_rows(rows)
+    caps = _caps_from_rows(rows)
     # 资源层绑定存在时，它就是最近一层，默认档不再并入；否则默认档兜底。
     repo_bound = any(_scope_layer(r["scope_ref"]) == "resource" for r in rows)
     has_binding = repo_bound
     if domain == "repo" and not repo_bound:
         caps |= default_caps(eff, scope_ref)
-
-    if blocked:
-        return _d(False, REPO_BLOCKED, f"blocked：{scope_ref}")
 
     if cap["code"] not in caps:
         # 只有「该 scope 一条绑定都没有 + 默认档 none」才归因到默认档；
@@ -1022,11 +1015,10 @@ def effective(subject_ref: str, capability: str, scope: str, actor: str = "",
     res = decide(req)
     subject = get_subject(subject_ref)
     eff = get_subject(actor) if actor else subject
-    caps, blocked = caps_for(eff["id"], scope) if eff else (set(), False)
+    caps = caps_for(eff["id"], scope) if eff else set()
     return {
         **res,
         "grants": sorted(caps),
-        "blocked": blocked,
         "binding_version": binding_version(),
     }
 
@@ -1137,7 +1129,7 @@ def seed_min() -> None:
         ("platform-operator", ["platform.audit.read", "platform.patrol.invoke"], []),
         ("platform-auditor", ["platform.audit.read"], []),
     ):
-        sel = {"actions": actions, "exclude": exclude} if code != "blocked" else None
+        sel = {"actions": actions, "exclude": exclude}
         row = c.execute(
             "SELECT id FROM grape_t_auth_bundle WHERE code=? AND org_id=''", (code,)
         ).fetchone()

@@ -1,4 +1,4 @@
-﻿"""authz 判定内核 · 模型 v2 的 14 条口径。"""
+"""authz 判定内核 · 模型 v2 的 14 条口径。"""
 
 import pytest
 
@@ -14,6 +14,7 @@ def svc(tmp_path, monkeypatch):
     service.create_bundle("org-member", selector={"actions": ["org.member.read"]}, is_system=True)
     service.create_bundle("org-owner", selector={"actions": ["org.*"]}, is_system=True)
     service.create_bundle("platform-admin", selector={"actions": ["platform.*"]}, is_system=True)
+    service.create_bundle("repo-writer", selector={"actions": ["repo.code.*", "repo.issue.*"], "exclude": ["*.delete"]}, is_system=True)
     service.upsert_subject("grape:1", "human")
     service.upsert_subject("grape:2", "human")
     service.upsert_subject("key:1", "service")
@@ -161,14 +162,6 @@ def test_revoke_is_immediate(svc):
                        "scope": "org:acme/repo:A", "credential": _cred()})["allow"] is False
 
 
-def test_blocked_bundle_short_circuits(svc):
-    svc.grant("grape:2", "blocked", "org:acme/repo:A")
-    res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
-                      "scope": "org:acme/repo:A", "credential": _cred()})
-    assert res["allow"] is False
-    assert res["reason"] == "REPO_BLOCKED"
-
-
 def test_selected_row_without_read_flag_denies(svc):
     svc.set_org_default("acme", "selected")
     svc.add_org_repo("acme", "B", False)
@@ -231,13 +224,6 @@ def test_default_members_can_be_opted_out_per_repo(svc):
     assert res["allow"] is False
 
 
-def test_repo_binding_overrides_default(svc):
-    svc.set_org_default("acme", "members")
-    svc.grant("grape:2", "blocked", "org:acme/repo:A")
-    res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
-                      "scope": "org:acme/repo:A", "credential": _cred()})
-    assert res["allow"] is False
-    assert res["reason"] == "REPO_BLOCKED"
 def test_custom_org_bundle_grant_resolves_by_scope_org(svc):
     svc.create_bundle("repo-custom", org_id="acme", selector={"capabilities": ["repo.code.read"]})
     svc.grant("grape:2", "repo-custom", "org:acme/repo:A")

@@ -751,20 +751,6 @@ server_common.attach_health(app, service_name="server", readiness=True)
 
 # 组织权限页：必须注册在 attach_frontend 的 SPA catch-all 之前，
 # 否则会被兜底成 index.html（实测踩过）。
-@app.get("/org-permissions-preview", include_in_schema=False)
-def _serve_org_permissions_preview():
-    """临时预览：legacy org-permissions 全量内容，用于核对角色/成员/API Key。"""
-    from fastapi import HTTPException
-    from fastapi.responses import FileResponse
-
-    page = os.path.join(os.path.dirname(__file__), "frontend", "shell", "org-permissions-legacy.html")
-    if not os.path.isfile(page):
-        raise HTTPException(status_code=404, detail="org-permissions-legacy.html not found")
-    resp = FileResponse(page)
-    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    return resp
-
-
 @app.get("/app/permissions/{tab}", include_in_schema=False)
 @app.get("/en/app/permissions/{tab}", include_in_schema=False)
 def _serve_permissions_shell(tab: str):
@@ -794,11 +780,6 @@ def _serve_org_permissions_shell_en():
     from fastapi.responses import RedirectResponse
 
     return RedirectResponse("/en/app/permissions/org", status_code=307)
-
-
-# 演示页（临时）：验证后删除本行与 authz_demo_page.py / authz-demo.html
-from src.api import authz_demo_page
-app.include_router(authz_demo_page.router)
 
 
 # 全接口 PEP：注册表 + shadow/enforce（默认 off，不改变现有守卫）

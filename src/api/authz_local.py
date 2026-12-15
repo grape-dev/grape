@@ -1,7 +1,4 @@
-"""BFF 的进程内适配：auth 内嵌 mgmt 时使用，函数签名与 authz_bff 完全一致。
-
-路由层不需要知道是本地函数还是 HTTP；由 authz_pep.local_mode() 在导入时选择。
-"""
+"""BFF 的进程内适配：auth 内嵌 mgmt，路由直接调用 facade。"""
 
 from __future__ import annotations
 

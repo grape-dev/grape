@@ -1,11 +1,10 @@
-"""组织/成员变更钩子：authz 即时同步（best-effort）。"""
+﻿"""组织/成员变更钩子：authz 即时同步（best-effort）。"""
 
 import pytest
 
 
 def test_membership_sync_owner_and_roles(tmp_path, monkeypatch):
     monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
-    monkeypatch.setenv("GRAPE_AUTHZ_LOCAL", "1")
     from src.domains.authz import db, membership_sync, service
 
     db.reset()

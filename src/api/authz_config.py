@@ -1,7 +1,7 @@
-"""BFF · 权限配置面路由（浏览器 → grape → auth）。
+"""BFF · 权限配置面路由（浏览器 → mgmt 内 authz）。
 
 边界：
-- 浏览器不直连 auth；本层用登录态 + 服务身份转发；
+- 浏览器不直连 auth；本层用登录态调用进程内 authz；
 - 只做「读配置 / 写配置 / 解释」，判定由 PEP 的 check 负责；
 - 失败统一：auth 不可用 503、无权限 403、参数错 400。
 """
@@ -12,11 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from src.api import authz_pep
-if authz_pep.local_mode():
-    from src.api import authz_local as authz_bff
-else:
-    from src.api import authz_bff
+from src.api import authz_local
 from src.api.authz_pep import AuthzUnavailable
 from src.api.authz_pep_guard import guard_scope
 from src.api.deps import get_current_user_or_api_key
@@ -112,7 +108,7 @@ def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
 def subject_upsert(req: SubjectUpsert, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.grant", _org(req.org_id))
-        return authz_bff.upsert_subject(req.external_ref, req.kind)
+        return authz_local.upsert_subject(req.external_ref, req.kind)
 
     return _run(run)
 
@@ -125,13 +121,13 @@ def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_curren
         ref = f"key:{token_id}"
         code = f"key-{token_id}"
         caps = [str(c) for c in (req.capabilities or []) if str(c)]
-        authz_bff.upsert_subject(ref, "service")
+        authz_local.upsert_subject(ref, "service")
         if not caps:
-            return {"revoked": True, **authz_bff.revoke(subject=ref, bundle=code, scope=req.scope,
+            return {"revoked": True, **authz_local.revoke(subject=ref, bundle=code, scope=req.scope,
                                                        org_id=req.org_id)}
-        authz_bff.upsert_role(code, req.org_id, {"capabilities": caps})
-        authz_bff.revoke(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id)
-        granted = authz_bff.grant(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id, granted_by=str(user.get("id") or ""))
+        authz_local.upsert_role(code, req.org_id, {"capabilities": caps})
+        authz_local.revoke(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id)
+        granted = authz_local.grant(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id, granted_by=str(user.get("id") or ""))
         return {"revoked": False, "granted": granted, "capabilities": caps}
 
     return _run(run)
@@ -140,7 +136,7 @@ def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_curren
 @router.get("/capabilities")
 def capabilities(domain: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        return {"items": authz_bff.list_capabilities(domain)}
+        return {"items": authz_local.list_capabilities(domain)}
 
     return _run(run)
 
@@ -151,9 +147,9 @@ def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
         guard_scope(user, "org.member.read", _org(org_id))
         keep = {"org-owner", "org-admin", "org-member", "repo-admin", "repo-viewer"}
         items = []
-        for r in authz_bff.list_roles(org_id):
+        for r in authz_local.list_roles(org_id):
             code = str(r.get("code") or "")
-            if code.startswith("key-") or code == "blocked" or code.startswith("platform-"):
+            if code.startswith("key-") or code.startswith("platform-"):
                 continue
             if r.get("is_system") and code not in keep:
                 continue
@@ -190,7 +186,7 @@ def role_capabilities(role_id: str, org_id: str = "",
                       user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.role.read", _org(org_id))
-        return authz_bff.role_capabilities(role_id, org_id)
+        return authz_local.role_capabilities(role_id, org_id)
 
     return _run(run)
 
@@ -200,7 +196,7 @@ def role_upsert(role_id: str, req: BundleUpsert,
                 user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.role.grant", _org(req.org_id))
-        return authz_bff.upsert_role(role_id, req.org_id, req.selector, req.capabilities)
+        return authz_local.upsert_role(role_id, req.org_id, req.selector, req.capabilities)
 
     return _run(run)
 
@@ -210,7 +206,7 @@ def role_delete(role_id: str, org_id: str = "",
                 user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.role.grant", _org(org_id))
-        return authz_bff.delete_role(role_id, org_id)
+        return authz_local.delete_role(role_id, org_id)
 
     return _run(run)
 
@@ -220,7 +216,7 @@ def bindings(scope_ref: str = "", subject_ref: str = "",
              user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", scope_ref or _org(""))
-        return {"items": authz_bff.list_bindings(scope_ref, subject_ref)}
+        return {"items": authz_local.list_bindings(scope_ref, subject_ref)}
 
     return _run(run)
 
@@ -230,9 +226,9 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
     def run():
         guard_scope(user, "org.member.grant", req.scope)
         if req.op == "revoke":
-            return authz_bff.revoke(subject=req.subject, bundle=req.bundle,
+            return authz_local.revoke(subject=req.subject, bundle=req.bundle,
                                     scope=req.scope, org_id=req.org_id)
-        return authz_bff.grant(subject=req.subject, bundle=req.bundle, scope=req.scope,
+        return authz_local.grant(subject=req.subject, bundle=req.bundle, scope=req.scope,
                                exclusions=req.exclusions, org_id=req.org_id,
                                granted_by=str(user.get("id") or ""), valid_until=req.valid_until)
 
@@ -243,7 +239,7 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
 def org_default(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", _org(org_id))
-        return authz_bff.get_org_default(org_id)
+        return authz_local.get_org_default(org_id)
 
     return _run(run)
 
@@ -252,7 +248,7 @@ def org_default(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
 def org_default_put(req: OrgDefault, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.settings.write", _org(req.org_id))
-        return authz_bff.set_org_default(req.org_id, req.mode)
+        return authz_local.set_org_default(req.org_id, req.mode)
 
     return _run(run)
 
@@ -263,7 +259,7 @@ def effective(subject: str, capability: str, scope: str, actor: str = "",
               user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", scope)
-        return authz_bff.get_effective(subject=subject, capability=capability, scope=scope,
+        return authz_local.get_effective(subject=subject, capability=capability, scope=scope,
                                        actor=actor, credential_kind=credential_kind, tier=tier)
 
     return _run(run)
@@ -274,7 +270,7 @@ def decisions(scope: str = "", reason: str = "", subject_ref: str = "", limit: i
               user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.audit.read", scope or _org(""))
-        return {"items": authz_bff.get_decisions(
+        return {"items": authz_local.get_decisions(
             scope=scope, reason=reason, subject_ref=subject_ref, limit=limit)}
 
     return _run(run)
