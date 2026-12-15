@@ -1049,8 +1049,13 @@ _SCORE_READ_COLS = (
     "updated_at", "failed_tasks_effective", "last_failure_at",
     "zero_delivery_tasks",
 )
-# 存量库未迁移（Issue #498 之前的列集）= 主列集的前 9 列。
-_SCORE_READ_COLS_LEGACY = _SCORE_READ_COLS[:9]
+# 存量库未迁移（Issue #498 之前的列集）。显式列名而非主列集位置切片：主列集中间
+# 插列时，切片会静默改变降级列集（读错列或再次 1054），显式清单不受主列集顺序影响。
+_SCORE_READ_COLS_LEGACY = (
+    "health_score", "total_tasks", "failed_tasks", "completed_tasks",
+    "consecutive_failures", "failure_rate", "last_status", "window_days",
+    "updated_at",
+)
 # 缺列判定缓存：命中一次就短期直读旧列集，不再每次读都先打一条注定 1054 的 SELECT。
 # 取 300s：迁移落库通常几分钟内完成，过期后自动回到主列集，不会永久停留在降级态。
 _LEGACY_READ_TTL_SECONDS = 300
