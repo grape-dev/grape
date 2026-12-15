@@ -12,6 +12,9 @@ def svc(tmp_path, monkeypatch):
     db.init()
     service.seed_min()
     service.create_bundle("org-member", selector={"actions": ["org.member.read"]}, is_system=True)
+    # 默认档用例要一个「没有 repo 只读能力位」的成员身份：org-member 自 ORG-02 起自带
+    # repo.*.read（Issue #6981），会把默认档结论盖住，故另建只含 org.member.read 的成员包。
+    service.create_bundle("org-member-bare", selector={"actions": ["org.member.read"]}, is_system=True)
     service.create_bundle("org-owner", selector={"actions": ["org.*"]}, is_system=True)
     service.create_bundle("platform-admin", selector={"actions": ["platform.*"]}, is_system=True)
     service.create_bundle("repo-writer", selector={"actions": ["repo.code.*", "repo.issue.*"], "exclude": ["*.delete"]}, is_system=True)
@@ -19,8 +22,8 @@ def svc(tmp_path, monkeypatch):
     service.upsert_subject("grape:2", "human")
     service.upsert_subject("key:1", "service")
     service.upsert_subject("agent:1", "agent")
-    service.grant("grape:1", "org-member", "org:acme")
-    service.grant("grape:2", "org-member", "org:acme")
+    service.grant("grape:1", "org-member-bare", "org:acme")
+    service.grant("grape:2", "org-member-bare", "org:acme")
     service.grant("grape:1", "repo-writer", "org:acme/repo:A")
     service.add_org_repo("acme", "A", True)
     yield service
@@ -80,7 +83,7 @@ def test_org_default_none_denies(svc):
 
 
 def test_service_does_not_eat_org_default(svc):
-    svc.grant("key:1", "org-member", "org:acme")
+    svc.grant("key:1", "org-member-bare", "org:acme")
     svc.set_org_default("acme", "all")
     res = svc.decide({"subject": "key:1", "capability": "repo.code.read",
                       "scope": "org:acme/repo:A", "credential": _cred(kind="key")})
