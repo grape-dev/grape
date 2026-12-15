@@ -5278,7 +5278,7 @@ def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None
             )
         _mg_db.commit()
 
-def get_user_repos(user_id: int, org_id: str = "") -> list[dict]:
+def get_user_repos(user_id: int | str, org_id: str = "") -> list[dict]:
     """读取用户仓库缓存（对外返回 full_name 无前缀）。
 
     org_id 参数保留兼容，但实际过滤在 _filter_repos 中完成
@@ -5395,7 +5395,7 @@ def mark_user_repo_join(user_id: int, repo_key: str, is_join: bool = True, is_ad
                 (user_id, repo_key, owner, repo, int(is_admin), int(is_join)))
         _mg_db.commit()
 
-def get_user_repos_synced_at(user_id: int) -> str:
+def get_user_repos_synced_at(user_id: int | str) -> str:
     """返回用户仓库缓存的最近同步时间（synced_at），无缓存返回空串"""
     with db_lock:
         c = _mg_db.cursor()

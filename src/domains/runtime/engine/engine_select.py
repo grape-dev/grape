@@ -2229,9 +2229,9 @@ def resolve_chat_engine(user_id: int = 0, username: str = "", repo_key: str = ""
         return rid
     plans = (
         ("user", "", {"username": username, "user_id": user_id}),
-        # repo 档同样带 username：空 repo_key 时靠它把候选收紧到"用户已加入的仓库"，
-        # 否则只有在明确指定 repo_key 时才有候选（别人仓库的引擎永远不可用）。
-        ("repo", repo_key, {"username": username}),
+        # repo 档同样带 username：空 repo_key 时靠它把候选收紧到"用户可见的仓库"
+        # （user_id 供给 get_user_repos 行存在口径；缺省空 uid → 空集，见 fail-closed）。
+        ("repo", repo_key, {"username": username, "user_id": user_id}),
         ("global", "", {}),
     )
     for scope, rk, extra in plans:
@@ -2363,22 +2363,26 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
     user scope：user_id 非空时**按 owner_id 精确过滤**（别人名下的个人引擎绝不返回）；
     owner_id 为空的存量行才用 username 兜底匹配。只给 username 时维持旧行为。
     repo scope 只返回当前仓库的仓库级引擎（按 repo_key 过滤 owner_id）；
-    空 repo_key 时按当前用户加入的仓库收紧，无 username 则空集（别人仓库的引擎不可用）。
+    空 repo_key 时按当前用户可见的仓库收紧（user_repos 行存在口径，user_id 供给），
+    username/user_id 俱缺则空集（别人仓库的引擎不可用，fail-closed）。
 
     PR #2865 QA round-6 F1：`_raise_on_failure`（仅内部使用，调用方走
     public.query_engines_status）让 DB 读失败上抛而非吞成空集——外层
     「degraded 置位」才对真实故障可达；默认 False 保持旧行为（吞 + 返回 []）。"""
     repo = _norm_repo(repo_key)
     db, lock = _db()
-    # 收集用户加入的仓库列表（用于 repo scope 无 repo_key 时的回退过滤）
+    # 收集用户可见仓库列表（用于 repo scope 无 repo_key 时的回退过滤）。
+    # 口径与「侧边栏能否打开仓库」一致：user_repos 行存在即可（get_user_repos），
+    # 不筛 is_join——空 repo_key 时用户自己凭据绑在「可见但未 join」仓上的引擎
+    # 也是候选；兜底/计费落在凭据 owner（用户本人），不违反「别人仓库的不能用」的本意。
     user_repos = set()
     if username and scope == "repo" and not repo:
         try:
             from src.kernel.repo_key import from_repo_key
-            from src.domains.mgmt import public as _mgmt_public_ur
-            # 成员关系 + 账号名都在 mgmt 域内：一次具名查询，本域不拆 JOIN
-            for _repo_key in _mgmt_public_ur.user_repo_keys_by_username(username):
-                user_repos.add(from_repo_key(_repo_key or ""))
+            from src.domains.mgmt.user import db as _user_db
+            # 一次具名查询（本域不拆 JOIN），行存在口径与 get_managed_repos 同判据
+            for _ur in (_user_db.get_user_repos(str(user_id or "")) or []):
+                user_repos.add(from_repo_key(_ur.get("repo_key") or ""))
         except Exception as _e:
             log.warning(f"query_engines: get_user_repos failed: {_e}")
     with lock:
