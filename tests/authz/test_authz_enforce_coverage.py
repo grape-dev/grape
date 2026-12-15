@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -63,6 +64,18 @@ def test_allowlist_corrupt_degrades(monkeypatch, tmp_path, caplog):
     with caplog.at_level("WARNING"):
         assert load_shadow_allowlist() == {}
     assert "unreadable" in caplog.text
+
+
+def test_allowlist_flat_string_value_degrades(monkeypatch, tmp_path, caplog):
+    """扁平映射的值不是映射时按理由兜底并降级，装配不得因 TypeError 中断。"""
+    flat = tmp_path / "flat.json"
+    flat.write_text(json.dumps({"org.member": "先 shadow 观察"}), encoding="utf-8")
+    monkeypatch.setenv("GRAPE_AUTHZ_SHADOW_ALLOWLIST", str(flat))
+    from src.api.authz_global import load_shadow_allowlist
+
+    with caplog.at_level("WARNING"):
+        assert load_shadow_allowlist() == {}
+    assert "bad entry module=org.member" in caplog.text
 
 
 def test_shadow_deny_writes_decision_log(tmp_path, monkeypatch):
@@ -129,10 +142,27 @@ def test_enforce_modules_deny_org_member_write(tmp_path, monkeypatch):
         db.reset()
 
 
-def test_coverage_script_passes():
+def test_coverage_script_separates_guard_layer(monkeypatch):
+    """仅设模块列表时，守卫面模块不得计入路由 enforce，也不得提示删白名单。"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GRAPE_AUTHZ_")}
+    env.update({"GRAPE_AUTHZ_GLOBAL": "shadow",
+                "GRAPE_AUTHZ_ENFORCE_MODULES": "org.member,org.role"})
     res = subprocess.run(
         [sys.executable, str(SCRIPT)], check=False, cwd=str(ROOT),
-        capture_output=True, text=True, timeout=180,
+        capture_output=True, text=True, timeout=180, env=env,
+    )
+    role = next(line for line in res.stdout.splitlines() if line.startswith("org.role "))
+    assert role.split()[1] == "0/0/0"
+    assert "STALE_ALLOWLIST  org.role" not in res.stdout
+    assert "HALF_ON_ENFORCE  org.role" in res.stdout
+    assert res.returncode == 1
+
+
+def test_coverage_script_passes():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GRAPE_AUTHZ_")}
+    res = subprocess.run(
+        [sys.executable, str(SCRIPT)], check=False, cwd=str(ROOT),
+        capture_output=True, text=True, timeout=180, env=env,
     )
     assert res.returncode == 0, res.stderr[-2000:]
     assert "RESULT: PASS" in res.stdout

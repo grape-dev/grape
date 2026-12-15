@@ -73,6 +73,22 @@ def _valid_date(value: str) -> bool:
     return True
 
 
+def _flatten_allowlist(raw: dict) -> list:
+    """扁平映射 → 条目列表；值只认得映射或理由字符串，其余跳过并告警。"""
+    rows: list = []
+    for module, value in raw.items():
+        if isinstance(value, dict):
+            rows.append({"module": module, **value})
+        elif isinstance(value, str):
+            rows.append({"module": module, "reason": value})
+        else:
+            log.warning(
+                f"[AUTHZ_GLOBAL] shadow allowlist bad entry module={module} "
+                f"value={type(value).__name__}"
+            )
+    return rows
+
+
 def load_shadow_allowlist(path: str | None = None) -> dict[str, dict]:
     """读 shadow 白名单；缺失、坏 JSON、坏条目一律按无白名单降级并告警，不抛出。"""
     target = path or shadow_allowlist_path()
@@ -90,7 +106,7 @@ def load_shadow_allowlist(path: str | None = None) -> dict[str, dict]:
     elif isinstance(raw, list):
         rows = raw
     elif isinstance(raw, dict):
-        rows = [{"module": k, **(v or {})} for k, v in raw.items()]
+        rows = _flatten_allowlist(raw)
     else:
         log.warning(f"[AUTHZ_GLOBAL] shadow allowlist bad shape path={target}")
         return {}
@@ -118,9 +134,18 @@ def effective_mode(capability: str) -> str:
     `GRAPE_AUTHZ_GLOBAL` 语义不变：off 不激活、enforce 全拦；shadow 下只有
     `GRAPE_AUTHZ_ENFORCE_MODULES` 命中的模块真拦，其余仍为 shadow。
     """
-    base = _mode()
-    if base in ("off", "enforce"):
-        return base
+    return manifest_level(capability)
+
+
+def manifest_level(capability: str, base: str | None = None) -> str:
+    """能力在开关基线 `base`（缺省 `GRAPE_AUTHZ_GLOBAL`）下的档位：off/shadow/enforce。
+
+    off 表示该层 PEP 未生效，不是影子观察：清单据此区分「已装但放行」与「未装」，
+    否则运维会把未激活的面读成已在观察。
+    """
+    mode = _mode() if base is None else base
+    if mode in ("off", "enforce"):
+        return mode
     return "enforce" if module_enforced(capability) else "shadow"
 
 
@@ -264,16 +289,13 @@ def _scope(entry: Entry, params: dict, user: dict) -> str:
     return "platform"
 
 
-def manifest_level(capability: str) -> str:
-    """清单只分 enforce/shadow：非 enforce 一律按 shadow 列出。"""
-    return "enforce" if effective_mode(capability) == "enforce" else "shadow"
-
-
 def module_inventory(entries: list[Entry]) -> dict[str, dict]:
     inventory: dict[str, dict] = {}
     for entry in entries:
         module = module_of(entry.capability)
-        row = inventory.setdefault(module, {"enforce": 0, "shadow": 0, "unmapped": 0})
+        row = inventory.setdefault(
+            module, {"enforce": 0, "shadow": 0, "off": 0, "unmapped": 0}
+        )
         if entry.capability in KNOWN_CODES:
             row[manifest_level(entry.capability)] += 1
         else:
@@ -316,7 +338,10 @@ def install(app) -> None:
     )
     if unknown:
         log.warning(f"[AUTHZ_GLOBAL] unmapped capabilities: {', '.join(unknown[:12])}")
-    _log_coverage_summary(entries)
+    try:
+        _log_coverage_summary(entries)
+    except Exception as exc:  # noqa: BLE001 —— 摘要只读，失败不得阻塞装配
+        log.warning(f"[AUTHZ_GLOBAL] coverage summary failed: {exc}")
     logged: set[str] = set()
 
     @app.middleware("http")
