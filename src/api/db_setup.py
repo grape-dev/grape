@@ -4355,7 +4355,6 @@ def _fn_takeover_schema_v1() -> None:
         # 盖死而列永不创建，线上表现为「查询该列 1054 → 鉴权静默 401」
         #（2026-11-13 事故：session_api_tokens.kind 缺失导致所有 tk_ 会话凭据 401）。
         _ensure_column(c, "session_api_tokens", "kind", "VARCHAR(16) NOT NULL DEFAULT 'session'", strict=True)
-        _ensure_column(c, "api_tokens", "valid_until", "VARCHAR(40) NULL", strict=True)
         # S-1：kind 统一为 session；旧的 worker/takeover 值就地归并。
         c.execute("UPDATE session_api_tokens SET kind='session' WHERE kind IN ('worker','takeover')")
         _ensure_column(c, "task_messages", "actor", "VARCHAR(128) NOT NULL DEFAULT 'agent'", strict=True)
@@ -4424,6 +4423,22 @@ register_migration(
     name="repair-session-token-kind-v1",
     kind="safe",
     fn=_fn_repair_session_token_kind_v1,
+)
+
+
+def _fn_api_tokens_valid_until_v1() -> None:
+    """UM-01：API Key 增加可空到期时间；NULL = 永久（存量语义不变）。"""
+    with db_lock:
+        c = db.cursor()
+        _ensure_column(c, "api_tokens", "valid_until", "VARCHAR(40) NULL", strict=False)
+        db.commit()
+
+
+register_migration(
+    version="202612160001",
+    name="api-tokens-valid-until-v1",
+    kind="safe",
+    fn=_fn_api_tokens_valid_until_v1,
 )
 
 
