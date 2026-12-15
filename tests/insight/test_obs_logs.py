@@ -267,6 +267,33 @@ def test_query_coverage_on_full_query_and_empty_scope():
     assert res2["untagged"] is False
 
 
+def test_query_multi_repo_scope_params_stay_aligned():
+    """多可见仓库：`repo_key IN (?,…)` 一项承载 N 个参数，剔除 task_id 条件不得错位。
+
+    coverage / untagged 的判定范围必须覆盖**全部可见仓库**——错位会让后一个仓库
+    被 task_id 值顶替（带 level 等条件时过滤值也被顶替），聚合结果静默偏小。
+    """
+    _grant(REPO)
+    _grant(OTHER)
+    lg.ingest([
+        {"ts": "2026-10-17T10:08:00+00:00", "level": "ERROR", "source": MARK + "mr",
+         "repo_key": OTHER, "task_id": "t_known0001", "runtime_id": 7,
+         "msg": f"other tagged {MARK}"},
+        {"ts": "2026-10-17T10:08:01+00:00", "level": "ERROR", "source": MARK + "mr",
+         "repo_key": REPO, "msg": f"mine untagged {MARK}"},
+    ])
+    user = {"id": UID, "username": "u", "org_id": 0}
+    res = lg.query(user, task_id="t_other_task")
+    assert res["total"] == 0
+    # 已打标行在另一个可见仓库里 → 不是未打标，且覆盖率按两仓全部行算
+    assert res["untagged"] is False
+    assert res["field_coverage"]["task_id"] == {"filled": 1, "total": 2, "ratio": 0.5}
+    # 叠加 level 条件：过滤值同样不得被 task_id 顶替
+    res_lv = lg.query(user, level="ERROR", task_id="t_other_task")
+    assert res_lv["untagged"] is False
+    assert res_lv["field_coverage"]["runtime_id"] == {"filled": 1, "total": 2, "ratio": 0.5}
+
+
 # ---------------------------------------------------------------- 留存
 
 def test_cleanup_removes_expired_rows_only():
@@ -356,6 +383,8 @@ def test_routes_logs_query_ingest_and_auth():
     assert _rows_w[tagged.message]["task_id"] == "t_worker0001"
     assert _rows_w[tagged.message]["runtime_id"] == 42
     assert _rows_w[legacy.message]["task_id"] == "" and _rows_w[legacy.message]["runtime_id"] == 0
+
+
 def test_heartbeat_log_lines_runtime_id_fallback(monkeypatch, tmp_path):
     """Issue #6492 Spec 补修（QA 复审）：心跳落库 runtime_id 解析回退。
 
