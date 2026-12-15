@@ -1,4 +1,4 @@
-<template>
+﻿<template>
   <div class="ac">
     <div class="cd">
       <div class="cd-h">
@@ -381,6 +381,14 @@
             <div class="cd-h">
               <h2>API Keys</h2>
               <div class="ac__keyactions">
+                <select v-model="newKeyValidity" class="ac__validity" :aria-label="t('validity_label')">
+                  <option value="today">{{ t('validity_today') }}</option>
+                  <option value="30">{{ t('validity_30') }}</option>
+                  <option value="90">{{ t('validity_90') }}</option>
+                  <option value="180">{{ t('validity_180') }}</option>
+                  <option value="365">{{ t('validity_365') }}</option>
+                  <option value="forever">{{ t('validity_forever') }}</option>
+                </select>
                 <button class="bt bt-p ac__keybtn" @click="showCreateApiKey">
                   {{ t('generate_key_btn') }}
                 </button>
@@ -401,6 +409,11 @@
                   <template v-if="k.last_used_at">
                     · {{ t('last_used') }}: {{ fmtKeyTime(k.last_used_at) }}</template
                   >
+                </div>
+                <div class="ac__keymeta">
+                  {{ t('valid_until') }}:
+                  {{ k.status === 'permanent' ? t('validity_forever') : fmtKeyTime(k.valid_until) }}
+                  <span v-if="k.status === 'expired'" class="ac__keyexpired">{{ t('expired') }}</span>
                 </div>
               </div>
               <button class="bt bt-s bt-r ac__revoke-btn" @click="revokeApiKey(k)">
@@ -552,6 +565,15 @@ const DEFAULTS = {
   llm_tab: 'LLM 凭据',
   appearance_tab: '外观',
   apikeys_tab: 'API Keys',
+  validity_label: '有效期',
+  validity_today: '当天',
+  validity_30: '30 天',
+  validity_90: '90 天',
+  validity_180: '180 天',
+  validity_365: '365 天',
+  validity_forever: '永久',
+  valid_until: '到期时间',
+  expired: '已过期',
   permissions_tab: '我的权限',
   permission_settings_btn: '权限设置',
   my_permissions_title: '我的权限',
@@ -2061,7 +2083,21 @@ function selectLang(l) {
 
 // ── apikeys ──
 const apiKeys = ref([])
+const newKeyValidity = ref('today')
 const apiKeyModal = reactive({ open: false, key: '' })
+function apiKeyValidUntil() {
+  const value = newKeyValidity.value
+  if (value === 'forever') return ''
+  const now = new Date()
+  if (value === 'today') {
+    const end = new Date(now)
+    end.setHours(23, 59, 59, 999)
+    return end.toISOString()
+  }
+  const days = Number(value)
+  if (!Number.isFinite(days) || days <= 0) return ''
+  return new Date(now.getTime() + days * 86400000).toISOString()
+}
 function showCreateApiKey() {
   G.app.showPrompt({
     title: t('enter_key_name_prompt'),
@@ -2071,7 +2107,7 @@ function showCreateApiKey() {
       return !!val
     },
     onConfirm: function (name) {
-      G.API.post('/settings/api-keys', { name: name })
+      G.API.post('/settings/api-keys', { name: name, valid_until: apiKeyValidUntil() })
         .then(function (d) {
           apiKeyModal.key = d.plaintext || d.key || ''
           apiKeyModal.open = true
@@ -2673,7 +2709,20 @@ onMounted(function () {
 }
 .ac__keyactions {
   display: flex;
+  align-items: center;
   gap: 8px;
+}
+.ac__validity {
+  font-size: 12px;
+  padding: 6px 8px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--r-control);
+  background: var(--c-bg-elevated);
+  color: var(--c-text);
+}
+.ac__keyexpired {
+  margin-left: 6px;
+  color: var(--c-danger, #d9534f);
 }
 .ac__keybtn {
   font-size: 12px;

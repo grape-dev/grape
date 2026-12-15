@@ -921,6 +921,26 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
 
 class CreateApiKeyBody(BaseModel):
     name: str = ""
+    # UTC ISO；空串 = 永久（存量/旧客户端语义）
+    valid_until: str = ""
+
+def _normalize_api_key_expiry(raw: str) -> str | None:
+    from datetime import datetime, timezone
+
+    value = str(raw or "").strip()
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "VALID_UNTIL_INVALID",
+            "message": "valid_until must be an ISO-8601 timestamp",
+        }) from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
 
 @router.post("/api-keys", operation_id="settings_key_create", summary="Create API key", description="Generates a grape_-prefixed API key. Plaintext is returned exactly once; the DB stores the SHA-256 hash.")
 def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_session_token)):
@@ -937,7 +957,8 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
     if len(name) > 64:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Key 名称不能超过 64 字符"})
 
-    result = generate_api_token(user["id"], name)
+    valid_until = _normalize_api_key_expiry(body.valid_until)
+    result = generate_api_token(user["id"], name, valid_until=valid_until)
     if not result:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "生成 API Key 失败（同名 key 可能已存在）"})
 
@@ -946,25 +967,30 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
         "id": result["id"],
         "key": result["token"],       # 明文——仅此一次返回
         "name": name,
+        "valid_until": valid_until,
         "message": "API Key 已生成，明文仅展示此次，请立即保存",
     }
 
 @router.get("/api-keys", operation_id="settings_keys", summary="List API keys", description="Lists the current user's API keys without plaintext (name + status + timestamps only).")
 def list_api_keys(user: dict = Depends(require_no_session_token)):
     """列出当前用户的所有 API key（不含明文，仅展示名称+状态+时间）。"""
-    from src.kernel.auth_sdk.auth_token import list_api_tokens, API_KEY_PREFIX
+    from src.kernel.auth_sdk.auth_token import list_api_tokens, API_KEY_PREFIX, api_key_expired
 
     tokens = list_api_tokens(user["id"])
-    return {"keys": [
-        {
+    items = []
+    for t in tokens:
+        valid_until = t.get("valid_until") or None
+        status = "permanent" if not valid_until else ("expired" if api_key_expired(valid_until) else "active")
+        items.append({
             "id": t["id"],
             "name": t["name"],
             "prefix": API_KEY_PREFIX + "••••",
             "created_at": normalize_event_time(t.get("created_at")),
             "last_used_at": normalize_event_time(t.get("last_used_at")) if t.get("last_used_at") else None,
-        }
-        for t in tokens
-    ]}
+            "valid_until": normalize_event_time(valid_until) if valid_until else None,
+            "status": status,
+        })
+    return {"keys": items}
 
 @router.delete("/api-keys/{key_id}", operation_id="settings_key_delete", summary="Revoke API key", description="Revokes an API key (soft delete, revoked=1); takes effect immediately and keeps audit.")
 def revoke_api_key(key_id: int, user: dict = Depends(require_no_session_token)):

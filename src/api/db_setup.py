@@ -552,7 +552,8 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     scopes TEXT NOT NULL DEFAULT '["public"]',
     revoked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now')),
-    last_used_at TEXT DEFAULT ''
+    last_used_at TEXT DEFAULT '',
+    valid_until VARCHAR(40) DEFAULT NULL
 )"""),
     # ===== legacy: backend_agents（_migrate_tables rebuild 依赖其存在）=====
     ("backend_agents", _BACKEND_AGENTS_DDL),
@@ -4354,6 +4355,7 @@ def _fn_takeover_schema_v1() -> None:
         # 盖死而列永不创建，线上表现为「查询该列 1054 → 鉴权静默 401」
         #（2026-11-13 事故：session_api_tokens.kind 缺失导致所有 tk_ 会话凭据 401）。
         _ensure_column(c, "session_api_tokens", "kind", "VARCHAR(16) NOT NULL DEFAULT 'session'", strict=True)
+        _ensure_column(c, "api_tokens", "valid_until", "VARCHAR(40) NULL", strict=True)
         # S-1：kind 统一为 session；旧的 worker/takeover 值就地归并。
         c.execute("UPDATE session_api_tokens SET kind='session' WHERE kind IN ('worker','takeover')")
         _ensure_column(c, "task_messages", "actor", "VARCHAR(128) NOT NULL DEFAULT 'agent'", strict=True)

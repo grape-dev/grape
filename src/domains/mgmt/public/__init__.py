@@ -6013,19 +6013,21 @@ def session_token_rotate(session_key: str, repo_key: str, agent_type: str, user_
 
 
 
-def api_token_insert(user_id, token_sha256: str, name: str, created_at: str) -> int:
-    """插入用户级 API Key（只存 sha256）；返回自增 id。"""
+def api_token_insert(user_id, token_sha256: str, name: str, created_at: str,
+                     valid_until: str | None = None) -> int:
+    """插入用户级 API Key（只存 sha256）；NULL valid_until = 永久。"""
     with _any_cursor(write=True) as c:
         cur = c.execute(
-            "INSERT INTO api_tokens (user_id, token_sha256, name, created_at) VALUES (?,?,?,?)",
-            (user_id, token_sha256, name, created_at))
+            "INSERT INTO api_tokens (user_id, token_sha256, name, created_at, valid_until) "
+            "VALUES (?,?,?,?,?)",
+            (user_id, token_sha256, name, created_at, valid_until or None))
         return int(getattr(cur, "lastrowid", 0) or 0)
 
 
 def api_token_by_sha(token_sha256: str) -> tuple | None:
-    """按 sha256 取 (id, user_id, name, scopes, revoked)。"""
+    """按 sha256 取 (id, user_id, name, scopes, revoked, valid_until)。"""
     with _any_cursor() as c:
-        c.execute("SELECT id, user_id, name, scopes, revoked FROM api_tokens "
+        c.execute("SELECT id, user_id, name, scopes, revoked, valid_until FROM api_tokens "
                   "WHERE token_sha256=?", (token_sha256,))
         return c.fetchone()
 
@@ -6047,9 +6049,9 @@ def api_token_revoke(token_id, user_id) -> int:
 
 
 def api_token_list(user_id) -> list[tuple]:
-    """未吊销的 API Key 列表 (id, name, scopes, created_at, last_used_at)，新的在前。"""
+    """未吊销的 API Key 列表 (id, name, scopes, created_at, last_used_at, valid_until)，新的在前。"""
     with _any_cursor() as c:
-        c.execute("SELECT id, name, scopes, created_at, last_used_at FROM api_tokens "
+        c.execute("SELECT id, name, scopes, created_at, last_used_at, valid_until FROM api_tokens "
                   "WHERE user_id=? AND revoked=0 ORDER BY id DESC", (user_id,))
         return [tuple(r) for r in (c.fetchall() or [])]
 

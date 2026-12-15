@@ -291,6 +291,11 @@ def get_current_user_or_api_key(request: Request) -> dict:
         info = verify_api_token(token)
         if not info:
             raise HTTPException(status_code=401, detail={"code": 401, "error_code": "API_KEY_INVALID", "message": "Invalid or revoked API Key"})
+        if info.get("error") == "API_KEY_EXPIRED":
+            raise HTTPException(status_code=401, detail={
+                "code": 401, "error_code": "API_KEY_EXPIRED",
+                "message": "API Key has expired; create a new one",
+            })
         uid = info["user_id"]
         # SEC-3: API Key 路径也需校验用户 status
         db_ver, status, _ = get_user_status_cached(uid)

@@ -1,4 +1,4 @@
-"""API Token 认证内核（Issue-45 方式 A / 方式 B）。
+﻿"""API Token 认证内核（Issue-45 方式 A / 方式 B）。
 
 - 方式 A（会话级临时 token，前缀 `tk_`）：按 (repo_key, agent_type[, user_id for chat]) 签发，
   经 `session_key`（task_id / conv_id）定位；**存在即有效，删除即失效**。
@@ -12,6 +12,7 @@ import hashlib
 import os
 import secrets
 import time
+from datetime import datetime, timezone
 
 from src.kernel.config import env_int, log
 from src.kernel.ports import tokens as _tokens
@@ -479,17 +480,33 @@ def renew_takeover_token(task_id_or_key: str, new_expires_at: int) -> bool:
 
 # ===================== 方式 B：用户级长期 API Key =====================
 
-def generate_api_token(user_id: int, name: str = "") -> dict | None:
+def api_key_expired(valid_until: str | None) -> bool:
+    """空值 = 永久；无法解析的到期时间按过期处理（fail-closed）。"""
+    raw = str(valid_until or "").strip()
+    if not raw:
+        return False
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return True
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt <= datetime.now(timezone.utc)
+
+
+def generate_api_token(user_id: int, name: str = "", valid_until: str | None = None) -> dict | None:
     """生成用户级 API Key，返回 {token(明文一次), id}；None 表示失败。
 
     明文仅创建返回一次；落库 sha256；同名（user_id, name）冲突时返回 None。
+    valid_until 为 UTC ISO；None = 永久。
     """
     token = API_KEY_PREFIX + secrets.token_urlsafe(40)
     name = (name or "").strip()
     try:
         # created_at 用 UTC ISO（与其它表时间列一致，settings.py 经 normalize_event_time
         # 归一后给前端 +00:00 口径）；last_used_at 仍走 _now() 的秒级时间戳
-        _new_id = _tokens.api_token_insert(user_id, _sha256(token), name, _utc_iso())
+        _new_id = _tokens.api_token_insert(user_id, _sha256(token), name, _utc_iso(),
+                                           valid_until=valid_until)
         return {"token": token, "id": _new_id}
     except Exception as e:
         log.warning(f"Generate api token failed: {e}")
@@ -497,18 +514,21 @@ def generate_api_token(user_id: int, name: str = "") -> dict | None:
 
 
 def verify_api_token(token: str) -> dict | None:
-    """校验用户级 API Key：sha256 查表 → 未吊销即有效。更新 last_used_at。"""
+    """校验用户级 API Key：sha256 查表 → 未吊销且未过期即有效。更新 last_used_at。"""
     if not token.startswith(API_KEY_PREFIX):
         return None
     try:
         row = _tokens.api_token_by_sha(_sha256(token))
         if not row or row[4] != 0:
             return None
+        if api_key_expired(row[5]):
+            return {"error": "API_KEY_EXPIRED"}
         try:
             _tokens.api_token_touch(row[0], str(_now()))
         except Exception:
             pass
-        return {"api_token_id": row[0], "user_id": row[1], "name": row[2], "scopes": row[3]}
+        return {"api_token_id": row[0], "user_id": row[1], "name": row[2],
+                "scopes": row[3], "valid_until": row[5]}
     except Exception as e:
         log.warning(f"Verify api token failed: {e}")
         return None
@@ -534,6 +554,7 @@ def list_api_tokens(user_id: int) -> list[dict]:
                 "scopes": r[2],
                 "created_at": r[3],
                 "last_used_at": r[4],
+                "valid_until": r[5],
             }
             for r in rows
         ]
