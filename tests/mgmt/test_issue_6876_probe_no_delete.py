@@ -102,9 +102,9 @@ def test_metadata_refresh_repairs_a_display_name_without_remote_call():
         meta.refresh({"id": 1, "username": ""}, [row])
 
     update.assert_called_once()
-    written = update.call_args.args
-    assert "path-slug" in written and "testorg/path-slug" in written, written
-    assert written[-1] == "testorg/path-slug", written  # full_name from the same source
+    _key, _owner, _slug, _full = update.call_args.args
+    assert (_key, _owner, _slug, _full) == (RK, "testorg", "path-slug",
+                                           "testorg/path-slug"), update.call_args.args
     assert row["repo_name"] == "path-slug"
 
 

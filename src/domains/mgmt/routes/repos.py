@@ -962,19 +962,19 @@ def _probe_stale_repos(user_id):
         return _token_cache[provider]
 
     # 第一步：并发查仓库是否可达（404 = 不可判定：可能已删除，也可能凭据看不见）
-    def _check_exists(item):
+    def _check_exists(item) -> None:
         r = item
         repo_key = r["repo_key"]
         # repo_key carries the address the repository answers on; repo_name is a
         # display field that can drift from it, so the probe resolves the slug here.
         provider, owner, repo_name = _repo_address(r)
         if not owner or not repo_name:
-            return None
+            return
         if provider not in _listable:
-            return None  # 未在册平台，不做判定
+            return  # 未在册平台，不做判定
         token = _token_for(provider)
         if not token:
-            return None  # 该平台无可用凭据，跳过检查（不误判/不误删）
+            return  # 该平台无可用凭据，跳过检查（不误判/不误删）
         try:
             with _platform_api_get(provider, token, _platform_api_root(provider, owner, repo_name)) as resp:
                 pass  # 200 = 仓库可达
@@ -986,23 +986,18 @@ def _probe_stale_repos(user_id):
                             f"keep managed row, owner action required")
         except Exception:
             pass  # 超时/网络抖动，不判定
-        return None
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-        futures = [executor.submit(_check_exists, item) for item in all_repos]
-        for f in concurrent.futures.as_completed(futures, timeout=15):
-            try:
-                f.result(timeout=5)  # 结论已在 _check_exists 内落日志，这里只等完成
-            except Exception:
-                pass
+        # 结论（留痕 / 不判定）已在 _check_exists 内落日志，这里只等全部完成
+        list(executor.map(_check_exists, all_repos))
 
-    existing_repos = list(all_repos)  # 托管关系一律保留，逐个查 webhook
+    probe_targets = list(all_repos)  # 托管关系一律保留，逐个查 webhook
 
     # 第二步：串行查 webhook。托管关系一律保留：第一步判不可达的仓也会被探测，
     # 其 404 在这里跳过不判（只处理有 webhook_id 的行）。
     # FR-1.1: hooks 空列表判"不确定"跳过（可能是 token 权限不足，不是 webhook 丢失）
-    webhook_lost_keys = []  # FR-2.1: webhook 丢失不删数据，与 deleted 分开处理
-    for r in existing_repos:
+    webhook_lost_keys = []  # FR-2.1: webhook 丢失只置待修复，不涉及删除分类
+    for r in probe_targets:
         expected_wh = r.get("webhook_id", 0) or 0
         if not expected_wh:
             continue
@@ -1027,9 +1022,9 @@ def _probe_stale_repos(user_id):
                 webhook_lost_keys.append((repo_key, owner, repo_name))
                 log.debug(f"managed repos: webhook {expected_wh} not found for {repo_key}, marking pending-repair")
         except urllib.error.HTTPError as e:
-            # 403/404 都可能是权限问题：本分支能进来说明第一步用同一 token 查仓库
-            # 本体是 200——仓库可达，紧接着 hooks 才 404，只可能是权限/不可见，
-            # 不是仓库消失，跳过不判。
+            # 第一步 200 的行与第一步 404 的行都会走到这里：两种情况下 hooks 的
+            # 403/404 都只说明这次 hooks 请求无权/不可见，只记日志并保留托管行，
+            # 不构成任何删除证据。
             if e.code in (403, 404):
                 log.info(f"probe: {repo_key} hooks probe returned {e.code} (uncertain, keep row)")
             # 其他错误跳过
