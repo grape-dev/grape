@@ -59,6 +59,13 @@ def _pr(num, issue=4440):
     return pr
 
 
+def _same_number_pr(num):
+    """托管平台的同号形态：PR 号等于 Issue 号，关联只在源分支 `feat/issue-N` 上。"""
+    return {"number": num, "title": f"feat: 需求（Issue #{num}）",
+            "head": {"ref": f"feat/issue-{num}"}, "issues": None,
+            "inner_issue_nums": None}
+
+
 @pytest.fixture(autouse=True)
 def _env_default(monkeypatch):
     monkeypatch.delenv("GRAPE_DELIVERY_VERIFY_SKILLS", raising=False)
@@ -695,6 +702,12 @@ class TestA2AEnteredZeroDelivery:
         _vcs(REPO, prs=[_pr(301, issue=6390)])
         r = self._verify(entered_via_a2a=True)
         assert r["delivered"] is True and r["prs"] == [301]
+
+    def test_unit_a2a_same_number_pr_counts_as_delivered(self, _vcs):
+        """PR 号等于 Issue 号（新建仓 1/1）仍是交付：关联写在源分支上，不因同号被剔除。"""
+        _vcs(REPO, prs=[_same_number_pr(1)])
+        r = self._verify(entered_via_a2a=True, issue_id="#1")
+        assert r["delivered"] is True and r["prs"] == [1]
 
     def test_unit_no_pr_non_a2a_keeps_no_linked_pr(self, _vcs):
         _vcs(REPO, prs=[])

@@ -10800,9 +10800,9 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
         log.info(f"PR-sub: posted result comment to {repository}/pulls/{pr_number}")
     except Exception as e:
         # Issue #754：GitCode 已 merged PR 评论 405（not allowed to be reviewed after being
-        # merged）→ 等价留痕通道回写兜底：按关联解析（结构化信号并集 + 标题 #N、排除自身
-        # 编号，与待合入扫描同口径）取唯一 Issue，写 /issues/{linked}/comments；无关联/多义
-        # fail-closed，不写同号 Issue（Issue #6615）。
+        # merged）→ 等价留痕通道回写兜底：按关联解析（结构化信号并集 + 标题 #N，与待合入
+        # 扫描同口径；结构化/源分支同号保留，标题自引用剔除）取唯一 Issue，写
+        # /issues/{linked}/comments；无关联/多义 fail-closed，不写同号 Issue（Issue #6615）。
         _code754 = getattr(e, "code", None)
         _eurl754 = getattr(e, "url", "") or str(e)
         if _code754 == 405 and "/pulls/" in _eurl754 and "gitcode.com" in _eurl754:
