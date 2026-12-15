@@ -3101,9 +3101,14 @@ GIT_FETCH_TIMEOUT_NETWORK = "network"
 GIT_FETCH_TIMEOUT_UNKNOWN = "unknown"
 
 #: ``ensure_repo_base`` 的「锁外 fetch → 复核 base 仍可用 → 不可用则重走准备」重试上限。
-#: 3 不是配置项：并发清理/重建让锁外 fetch 后的 base 反复不可用时，必须有个封顶点
-#: 落到显式失败，而不是无界 continue 把任务挂死。取值与下方 fetch 重试次数一致，
-#: 让「准备阶段重跑」与「git 自身网络重试」共用同一节奏。
+# 五源（数值登记）：
+#   Spec=R1.2 要求 base 不稳定即重走准备，且必须封顶，避免无界 continue 把任务挂死；
+#   推导=并发清理/重建窗口内的短暂不稳定，留 3 次「准备→fetch→复核」循环收敛；
+#   默认=3（纯常量，无 env 覆盖）；
+#   覆盖=无（改此值需同步本注释与上一条推导）；
+#   实测=<undecided: 并发清理窗口的实测冲突率，用于确认 3 次是否足够>。
+# 注意：本值**不是**「与 fetch 重试次数一致」——`_fetch_origin` 的重试是
+# ``DEFAULT_GIT_CLONE_TIMEOUT_RETRIES + 1``（默认 0 → 仅 1 次），与本上限无关。
 _BASE_PREPARE_MAX_ATTEMPTS = 3
 
 #: 与看门狗阈值之间保留的安全余量（秒）：前置步骤必须**先于**看门狗超时失败。
@@ -3135,6 +3140,9 @@ GIT_CLONE_MIN_ATTEMPT_BUDGET = 1.0
 #: 只保留给 `worktree add` 真冲突；网络/超时/认证失败不得再复用它。
 GIT_FETCH_TIMEOUT = "GIT_FETCH_TIMEOUT"
 GIT_FETCH_NETWORK = "GIT_FETCH_NETWORK"
+#: 锁外 fetch 成功后 base 仍持续不稳定（并发清理/重建耗尽重走准备次数）的稳定码。
+#: 与 GIT_FETCH_NETWORK 区分：fetch 已成功，失败在 base 状态而非网络，不得报成网络类。
+GIT_BASE_UNSTABLE = "GIT_BASE_UNSTABLE"
 # Issue #6100：认证失败分层。认证阶段失败必须给出凭据类稳定码（任务据此判 failed），
 # 不得被归成网络类后再与 worktree 冲突混在一起。
 # 复审（坏味道 CS1-14）：码值单一来源 = `src.kernel.credential_errors.CredentialErrorCode`，
@@ -3971,8 +3979,14 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
             with _repo_lock(base):
                 # 复核：锁外 fetch 期间 base 可能被并发清理/重建
                 _post = repo_base_integrity(repo_key)
+                # 是否存在/健康/格式匹配都要复核：并发重建可能留下一个健康但与远端
+                # 对象格式不一致的 base（如远端 SHA-256、本地回落 SHA-1）。
+                _post_fmt = repo_object_format(base) if os.path.isdir(base) else ""
+                _fmt_mismatch = bool(_remote_object_format and _post_fmt
+                                     and _post_fmt != _remote_object_format)
                 _base_unstable = (not os.path.isdir(base)
-                                  or (_post.get("exists") and not _post.get("healthy")))
+                                  or (_post.get("exists") and not _post.get("healthy"))
+                                  or _fmt_mismatch)
                 # R1.2：复核到 base 不稳定就重走准备阶段——**不要求 fetch 同时失败**。
                 # fetch 成功但 base 已被并发清理/重建时，若仍继续建树会在损坏的 base 上
                 # 写凭据/播种/解析基线，把后段失败误记成 GIT_FETCH_NETWORK。
@@ -3981,7 +3995,11 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                         _stderr = (r.stderr if r is not None else "git exec failed") or ""
                         log.warning(f"repogit base unstable after fetch {repo_key}: "
                                     f"{_stderr[:300]}")
-                        _fail("fetch", r, _stderr)
+                        # R1.4：fetch 返回码为 0（已成功）时失败在 base 状态而非网络，
+                        # 用 GIT_BASE_UNSTABLE 落码，不得经 classify 归成 GIT_FETCH_NETWORK。
+                        _fail("fetch", r, _stderr,
+                              code="" if (r is not None and r.returncode != 0)
+                              else GIT_BASE_UNSTABLE)
                         return None
                     continue
                 if r is None or r.returncode != 0:
@@ -4364,6 +4382,14 @@ def _refresh_local_mirror(repo_key: str, token: str = "",
         return False
     if not os.path.isdir(base):
         log.warning(f"work_branch: refresh mirror base vanished repo={repo_key}")
+        return False
+    # R1.3 复核：目录存在 ≠ 基线完整。并发清理/重建可能留下一个空/半建 base，
+    # 仅凭 isdir 会把这种 base 标成 fresh，后续建树才在坏 base 上失败。
+    # 复用 repo_base_integrity（存在/健康）做最后一道廉价结构校验。
+    _integ = repo_base_integrity(repo_key)
+    if not _integ.get("healthy"):
+        log.warning(f"work_branch: refresh mirror base unhealthy repo={repo_key}: "
+                    f"{_integ.get('reason') or '-'}")
         return False
     _mark_mirror_fresh(repo_key)
     return True

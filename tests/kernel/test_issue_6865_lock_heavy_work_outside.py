@@ -226,6 +226,7 @@ def test_refresh_local_mirror_fetch_runs_outside_lock(monkeypatch, tmp_path):
 
     monkeypatch.setattr(rg, "_run_git_retry", _fetch)
     monkeypatch.setattr(rg, "_run_git", _set_head)
+    monkeypatch.setattr(rg, "repo_base_integrity", lambda _k: {"healthy": True})
     monkeypatch.setattr(rg, "_mark_mirror_fresh", lambda _k: seen.__setitem__("marked", True))
 
     assert rg._refresh_local_mirror("gitcode:o/r") is True
@@ -275,3 +276,24 @@ def test_refresh_local_mirror_not_fresh_when_base_vanishes(monkeypatch, tmp_path
 
     assert rg._refresh_local_mirror("gitcode:o/r") is False
     assert marked == [], "base 消失后仍标记了 mirror fresh"
+
+
+def test_refresh_local_mirror_not_fresh_when_base_unhealthy(monkeypatch, tmp_path):
+    """R1.3 复核：目录存在但基线不完整（空/半建 base）不得标记 fresh。"""
+    import src.domains.runtime.engine.repogit as rg
+
+    base = tmp_path / "base.git"
+    base.mkdir()
+    probe = _ProbeLock()
+    monkeypatch.setattr(rg, "_repo_lock", lambda _b: probe)
+    monkeypatch.setattr(rg, "repo_base_dir", lambda _k: str(base))
+    monkeypatch.setattr(rg, "_run_git_retry", lambda cmd, **k: _fake_git_ok())
+    monkeypatch.setattr(rg, "_run_git", lambda cmd, **k: _fake_git_ok())
+    # 目录仍在，但 repo_base_integrity 判定不健康（并发清理/重建出的空 base）
+    monkeypatch.setattr(rg, "repo_base_integrity",
+                        lambda _k: {"healthy": False, "reason": "not_bare"})
+    marked = []
+    monkeypatch.setattr(rg, "_mark_mirror_fresh", lambda _k: marked.append(_k))
+
+    assert rg._refresh_local_mirror("gitcode:o/r") is False
+    assert marked == [], "基线不健康仍标记了 mirror fresh"
