@@ -3,9 +3,11 @@
 整改前 ``_ensure_wheels_impl`` 会先删掉 ``WHEELS_DIR`` 下全部 ``.whl``（含
 ``grape-*.whl``）再重下；并发构建在「准备 grape wheel」与「快照」之间可能被另一
 进程删掉 grape-cli 轮子，于是快照/包缺失该 wheel（离线安装静默回退或失败）。
-整改后准备走私有 staging → 逐文件 ``os.replace``，**从不删除**共享目录已有
-``.whl``，且不再新增锁对象（R5）。这里固化两条行为：
-- 重建不删除任何已有 wheel（grape-cli / 依赖都在）；
+整改后准备走私有 staging → 逐文件 ``os.replace``，只回收同标签组内被更高版本取代
+的旧 wheel，且不再新增锁对象（R5）。这里固化三条行为：
+- 同 Python/ABI/平台标签组内只保留最高版本，旧版本被回收（包体积不再只增不减）；
+- 不同 Python/ABI/平台标签的 wheel 永不互删（并发构建的目标版本各不同，删对方的
+  兼容 wheel 会让其快照静默缺 wheel）；
 - 快照硬链接固定替换前 inode，读到的是完整旧内容而非半替换内容。
 """
 import errno
@@ -190,22 +192,26 @@ def test_wheel_supports_python_abi3_and_pure(tmp_path):
         "pkg-1.0-cp311-cp311-manylinux2014_x86_64.whl", "3.12")
 
 
-def test_promote_wheels_drops_cross_version_wheel(tmp_path):
-    """promote 回收目标版本不兼容的旧 wheel，保留兼容 wheel。"""
+def test_promote_wheels_recycles_older_same_series_only(tmp_path):
+    """promote 只回收同标签组内被更高版本取代的旧 wheel，不跨 Python 版本删除。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
-    (wheels / "old-1.0-cp311-cp311-win_amd64.whl").write_bytes(b"old")
-    (wheels / "keep-1.0-cp312-cp312-win_amd64.whl").write_bytes(b"new")
+    (wheels / "pyyaml-5.4.1-cp312-cp312-win_amd64.whl").write_bytes(b"old")
+    (wheels / "other-1.0-cp311-cp311-win_amd64.whl").write_bytes(b"other")
     stage = tmp_path / "stage"
     stage.mkdir()
+    (stage / "pyyaml-6.0.2-cp312-cp312-win_amd64.whl").write_bytes(b"new")
     wp._promote_wheels(str(stage), str(wheels), "3.12")
     names = set(os.listdir(wheels))
-    assert "old-1.0-cp311-cp311-win_amd64.whl" not in names, "跨版本旧 wheel 未回收"
-    assert "keep-1.0-cp312-cp312-win_amd64.whl" in names, "兼容 wheel 被误删"
+    assert "pyyaml-5.4.1-cp312-cp312-win_amd64.whl" not in names, \
+        "同系列旧版本未回收（包体积只增不减）"
+    assert "pyyaml-6.0.2-cp312-cp312-win_amd64.whl" in names, "目标版本 wheel 未落地"
+    assert "other-1.0-cp311-cp311-win_amd64.whl" in names, \
+        "跨 Python 版本 wheel 被误删（并发构建会丢 wheel）"
 
 
 def test_cache_hit_redownloads_when_only_cross_version_wheel(monkeypatch, tmp_path):
-    """marker 命中但目标版本只覆盖旧 wheel：不得固化缺口，应重下并回收旧 wheel。"""
+    """marker 命中但目标版本只覆盖旧 wheel：不得固化缺口，应重下；跨版本旧 wheel 保留。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / ".req-hash").write_text(wp._wheels_cache_key("3.12"), encoding="utf-8")
@@ -222,7 +228,8 @@ def test_cache_hit_redownloads_when_only_cross_version_wheel(monkeypatch, tmp_pa
     def _fake(dest, platform_args, py_version):
         calls.append(py_version)
         for dep in wp.WORKER_DEPS:
-            name = f"{wp._dep_base_name(dep)}-1.0-py3-none-any.whl"
+            ver = "6.0.2" if dep == "pyyaml>=6.0" else "1.0"
+            name = f"{wp._dep_base_name(dep)}-{ver}-py3-none-any.whl"
             with open(os.path.join(dest, name), "wb") as f:
                 f.write(b"fresh")
         return 0
@@ -234,5 +241,6 @@ def test_cache_hit_redownloads_when_only_cross_version_wheel(monkeypatch, tmp_pa
 
     assert calls, "跨版本缺口未触发重下（被 marker 命中固化）"
     names = set(os.listdir(wheels))
-    assert "pyyaml-6.0.2-cp311-cp311-win_amd64.whl" not in names, "旧版本 wheel 未回收"
-    assert "pyyaml-1.0-py3-none-any.whl" in names, "重下的 wheel 未落地"
+    assert "pyyaml-6.0.2-py3-none-any.whl" in names, "重下的 wheel 未落地"
+    assert "pyyaml-6.0.2-cp311-cp311-win_amd64.whl" in names, \
+        "跨 Python 版本旧 wheel 被删除（并发构建会丢 wheel）"

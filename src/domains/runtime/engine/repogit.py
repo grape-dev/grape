@@ -3943,7 +3943,7 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     # 不健康则重走准备阶段（_attempts 封顶，避免并发清理导致的死循环）。
     try:
         _attempts = 0
-        _healed = False
+        _healed_fmt = ""
         while True:
             _attempts += 1
             with _repo_lock(base):
@@ -4010,8 +4010,11 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                     if "mismatched algorithms" in _stderr.lower():
                         _inferred_fmt = object_format_from_mismatch_stderr(_stderr)
                     if (_inferred_fmt and _inferred_fmt != _current_fmt
-                            and object_format_supported(_inferred_fmt) and not _healed):
-                        _healed = True
+                            and object_format_supported(_inferred_fmt)
+                            and _inferred_fmt != _healed_fmt):
+                        # 记住已按该格式自愈：同一目标格式不重复清理重建（防死循环），
+                        # 但远端再次切换格式时允许再收敛一次。
+                        _healed_fmt = _inferred_fmt
                         _cleanup_for_mismatch(
                             f"object_format_mismatch_fetch local={_current_fmt} "
                             f"remote={_inferred_fmt}")
@@ -4021,6 +4024,9 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                         if not _init_bare_and_remote(_inferred_fmt):
                             return None
                         _current_fmt = _inferred_fmt
+                        # 同步远端格式：否则下一轮循环顶端仍按陈旧的 _remote_object_format
+                        # 判格式不符，把刚自愈好的 base 再清理回旧格式（C-1）。
+                        _remote_object_format = _inferred_fmt
                         # 清理重建后锁外重试 fetch（不在锁内做网络）
                         continue
                     log.warning(f"repogit fetch failed {repo_key}: {_stderr[:300]}")

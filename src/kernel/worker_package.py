@@ -202,14 +202,14 @@ def _snapshot_wheels(whl_dir: str, py_version: str = "") -> tuple[str, list[str]
     的替换会让 tar 读到半截 wheel。快照用硬链接固定此刻的 inode（``os.replace``
     只换目录项、不动旧 inode），tar 只读快照。
 
-    准备阶段是**非破坏性原子写入**（staging 目录 → 逐文件 ``os.replace``；只回收
-    目标 Python 版本不兼容的旧 wheel，兼容 wheel 从不删除），故无需与准备互斥：
-    快照任一时刻看到的都是完整文件，不会因并发准备丢失 grape-cli 或依赖 wheel。
-    硬链接跨盘失败时退化为复制。
+    准备阶段是**非破坏性原子写入**（staging 目录 → 逐文件 ``os.replace``；只回收同
+    标签组内被更高版本取代的旧 wheel），故无需与准备互斥：快照任一时刻看到的都是
+    完整文件，不会因并发准备丢失 grape-cli 或依赖 wheel。硬链接跨盘失败时退化为复制。
 
     ``py_version`` 非空时，列到却在 link/copy 前消失、且本构建目标版本用不上的
-    wheel（``py_version`` 不兼容）视为并发 promote 已回收的跨版本旧 wheel，跳过不计
-    缺失；本构建需要却消失的 wheel 仍记缺失并 fail-closed。
+    wheel（``py_version`` 不兼容），或已被同标签更高版本取代（``_wheel_superseded``），
+    视为并发回收的旧 wheel，跳过不计缺失；本构建需要却消失的 wheel 仍记缺失并
+    fail-closed。
     """
     snap = f"{whl_dir}.snap.{os.getpid()}.{threading.get_ident()}"
     os.makedirs(snap, exist_ok=True)
@@ -235,11 +235,13 @@ def _snapshot_wheels(whl_dir: str, py_version: str = "") -> tuple[str, list[str]
         try:
             shutil.copy2(src, dst)
         except OSError as copy_err:
-            # 目录项在 listdir 后被并发 promote 回收（ENOENT），且本构建目标版本用
-            # 不上它：属预期的跨版本回收，跳过；本构建需要它则仍是真缺口。
+            # 目录项在 listdir 后被并发 promote 回收（ENOENT）：跨版本旧 wheel 或已
+            # 被同标签更高版本取代，属预期回收，跳过；否则是本构建目标版本需要的真
+            # 缺口，记为缺失并 fail-closed。
             if (link_err.errno == errno.ENOENT
                     and copy_err.errno == errno.ENOENT
-                    and not _wheel_supports_python(f, py_version)):
+                    and (not _wheel_supports_python(f, py_version)
+                         or _wheel_superseded(whl_dir, f))):
                 continue
             missing.append(f)
     if missing:
@@ -249,22 +251,84 @@ def _snapshot_wheels(whl_dir: str, py_version: str = "") -> tuple[str, list[str]
     return snap, missing
 
 
+def _wheel_tag_key(whl_name: str):
+    """wheel 文件名 → ``(dist 基名, python 标签, abi 标签, 平台标签)``；结构不符返回 None。"""
+    parts = whl_name[:-4].split("-")
+    if len(parts) < 5:
+        return None
+    return (parts[0].lower(), parts[-3].lower(), parts[-2].lower(), parts[-1].lower())
+
+
+def _wheel_superseded(whl_dir: str, whl_name: str) -> bool:
+    """``whl_name`` 是否已被同 (py, abi, 平台) 标签下更高版本的 wheel 取代。
+
+    并发 promote 回收旧版本后，快照列到再 ``link`` 的目录项会 ENOENT；只有存在更高
+    版本替代时才视为预期回收，否则仍是本构建目标版本需要的真缺口。
+    """
+    key = _wheel_tag_key(whl_name)
+    ver = _wheel_version(whl_name)
+    if key is None or ver is None:
+        return False
+    try:
+        names = os.listdir(whl_dir)
+    except OSError:
+        return False
+    for other in names:
+        if not other.endswith(".whl") or _wheel_tag_key(other) != key:
+            continue
+        over = _wheel_version(other)
+        if over is not None and over > ver:
+            return True
+    return False
+
+
+def _recycle_superseded_wheels(dest_dir: str) -> None:
+    """回收同一 ``(dist, py, abi, 平台)`` 组内被更高版本取代的旧 wheel。
+
+    同组只保留最高版本（同版本不同 build tag 的并存）：依赖每升级一次不再永久多留
+    一份同名旧版本（×平台），包体积只增不减的问题由此收敛。只删严格低版本的目录项，
+    并发构建的快照已用硬链接固定 inode 不受影响。
+
+    不同 Python/ABI/平台标签属不同组，永不互相删除：另一目标版本的构建可能正在用
+    它们（跨版本并发窗口）。目标版本的完备性由 ``_missing_dep_wheels`` 按版本/标签
+    校验，旧系列 wheel 不会冒充覆盖。
+    """
+    try:
+        names = [f for f in os.listdir(dest_dir) if f.endswith(".whl")]
+    except OSError:
+        return
+    groups: dict[tuple, list[tuple[tuple[int, ...], str]]] = {}
+    for f in names:
+        key = _wheel_tag_key(f)
+        ver = _wheel_version(f)
+        if key is None or ver is None:
+            continue
+        groups.setdefault(key, []).append((ver, f))
+    for entries in groups.values():
+        if len(entries) < 2:
+            continue
+        top = max(ver for ver, _ in entries)
+        for ver, f in entries:
+            if ver >= top:
+                continue
+            try:
+                os.remove(os.path.join(dest_dir, f))
+            except OSError as e:
+                log.warning(f"worker_package: drop superseded wheel {f} failed: {e}")
+
+
 def _promote_wheels(stage_dir: str, dest_dir: str, py_version: str = "") -> None:
     """把 staging 目录里已下好的 wheel 逐文件原子写入 ``dest_dir``。
 
-    只做 ``os.replace``（同盘原子重命名），同名覆盖即可自愈陈旧内容，且**不删除**
-    目标 Python 版本兼容的已有 ``.whl``：并发构建要么看到旧的完整 inode（已被快照
-    硬链接固定），要么看到替换后的新 inode，绝不会读到被删/半截文件。
-
-    ``py_version`` 非空时回收目标版本不兼容的旧 wheel（如 cp311 之于 cp312）：否则
-    目标版本下载失败时，旧版本同名 wheel 会让完备性校验误判缺口已覆盖，缺口被下一次
-    缓存命中固化。删除只在目录项层，另一构建的快照已用硬链接固定 inode 不受影响。
+    只做 ``os.replace``（同盘原子重命名），同名覆盖即可自愈陈旧内容；随后
+    ``_recycle_superseded_wheels`` 回收同组被更高版本取代的旧 wheel。``py_version``
+    仅为签名兼容保留，不再按它跨版本删除：并发构建的目标版本各不相同，删除对方
+    兼容的 wheel 会让其快照静默缺 wheel（C-2）；完备性由快照的版本校验把关。
     """
     try:
         names = os.listdir(stage_dir)
     except OSError:
         return
-    demote: list[str] = []
     for f in names:
         if not f.endswith(".whl"):
             continue
@@ -272,17 +336,7 @@ def _promote_wheels(stage_dir: str, dest_dir: str, py_version: str = "") -> None
             os.replace(os.path.join(stage_dir, f), os.path.join(dest_dir, f))
         except OSError as e:
             log.warning(f"worker_package: promote wheel {f} failed: {e}")
-    if py_version:
-        try:
-            demote = [f for f in os.listdir(dest_dir) if f.endswith(".whl")
-                      and not _wheel_supports_python(f, py_version)]
-        except OSError:
-            demote = []
-        for f in demote:
-            try:
-                os.remove(os.path.join(dest_dir, f))
-            except OSError as e:
-                log.warning(f"worker_package: drop stale wheel {f} failed: {e}")
+    _recycle_superseded_wheels(dest_dir)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1127,10 +1181,10 @@ def _ensure_wheels_impl(py_version: str = "") -> str:
     - 矩阵外平台（macOS/其他架构）或 Python 版本不匹配时安装端回退在线。
 
     下载走本次调用私有的 staging 目录，再逐文件 ``os.replace`` 到 WHEELS_DIR
-    （``_promote_wheels``），**不删除**目标 Python 版本兼容的已有 ``.whl``。这样
-    并发的准备/打包不会互相删掉对方刚拿到的 wheel：构建端任一时刻抓到的快照都是
-    完整集合，不再可能随包下发缺 grape-cli 或依赖 wheel 的包。目标版本不兼容的旧
-    wheel（跨 Python 版本遗留）在 promote 时回收，避免它们冒充目标版本的完备覆盖。
+    （``_promote_wheels``），只回收同标签组内被更高版本取代的旧 ``.whl``。这样并发
+    的准备/打包不会互相删掉对方刚拿到的 wheel：构建端任一时刻抓到的快照都是完整
+    集合，不再可能随包下发缺 grape-cli 或依赖 wheel 的包。跨 Python 版本/ABI/平台
+    的 wheel 保留给对应构建，目标版本的完备性由 ``_missing_dep_wheels`` 判定。
     """
     os.makedirs(WHEELS_DIR, exist_ok=True)
     marker = os.path.join(WHEELS_DIR, ".req-hash")
@@ -1176,7 +1230,8 @@ def _ensure_wheels_impl(py_version: str = "") -> str:
         shutil.rmtree(stage, ignore_errors=True)
     # 下载后完备性校验：缺失项硬告警（此前 pip download 失败完全静默，只在
     # 离线安装端爆雷）。缺失仍写 marker 防每次全量重试，但告警留痕可发现；
-    # 跨版本旧 wheel 已在 promote 阶段回收，故下次命中会因目标版本缺 wheel 重下。
+    # 跨版本旧 wheel 不再由 promote 删除（避免打断并发构建），目标版本缺 wheel 由
+    # _missing_dep_wheels 的版本/标签校验判定，下次命中据此重下。
     _missing = _missing_dep_wheels(WHEELS_DIR, dl_py)
     if _missing:
         log.error(
@@ -1426,10 +1481,13 @@ def _cache_is_current() -> bool:
     if not (os.path.isfile(PKG_PATH) and cur == package_version()):
         return False
     _stamp = _cached_pkg_code_version()
-    if _stamp and _stamp != _compute_worker_code_version():
+    # 空戳 = 读包失败/无包，无法证明包内容与当前代码一致，不得复用；与提交阶段
+    # ``_cache_usable_cheap`` 同口径 fail-closed（``bool(stamp) and stamp == code``）。
+    _code = _compute_worker_code_version()
+    if not _stamp or _stamp != _code:
         log.warning(
             f"worker_package: cached package stamp mismatch "
-            f"(pkg={_stamp}, code={_compute_worker_code_version()}), rebuilding"
+            f"(pkg={_stamp!r}, code={_code}), rebuilding"
         )
         return False
     return True
@@ -1530,12 +1588,19 @@ def build_package(*, validate_manifest: bool = True) -> str:
     # 不删共享目录已有 .whl），快照硬链接固定此刻完整文件的 inode，tar 只读快照，
     # 并发准备不会让快照/包缺 grape-cli 或依赖 wheel。
     whl_snap, _whl_missing = _snapshot_wheels(whl_dir, py_ver)
-    if _whl_missing:
+    # 快照完备性第二判据：_whl_missing 只统计 link/copy 失败，缓存本身缺依赖（或并发
+    # promote 删掉本目标的兼容 wheel）时为空，仅按它会静默打包缺依赖的包（C-2）。
+    # 快照一个 wheel 都没有属「无随包 wheel、安装端在线兜底」的降级模式（离线沙箱/测试
+    # 以空目录构建），不做依赖判定；有 wheel 但缺依赖才是必须 fail-closed 的失效面。
+    _snap_has_wheel = any(f.endswith(".whl") for f in os.listdir(whl_snap))
+    _whl_dep_missing = _missing_dep_wheels(whl_snap, py_ver) if _snap_has_wheel else []
+    if _whl_missing or _whl_dep_missing:
         # 快照缺 wheel = 本包会缺依赖：放弃构建，绝不把缺 wheel 的包替换进缓存。
         shutil.rmtree(whl_snap, ignore_errors=True)
+        _missing_all = sorted(set(_whl_missing) | set(_whl_dep_missing))
         raise RuntimeError(
             f"worker_package: wheel snapshot incomplete, missing "
-            f"{len(_whl_missing)}: {', '.join(sorted(_whl_missing)[:10])}")
+            f"{len(_missing_all)}: {', '.join(_missing_all[:10])}")
     if pythons:
         log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
     else:
