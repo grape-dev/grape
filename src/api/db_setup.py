@@ -14666,6 +14666,40 @@ register_migration(
     post_check=_post_session_token_revoked_at,
 )
 
+# ===== Issue #6864：runtime_health_scores 零交付列补齐（202612150001）=====
+# zero_delivery_tasks 原先只登记在冻结老轨 ALTERS_SKILL_ENGINE_COLUMNS（Issue #6405），
+# 存量库永不执行 → 读侧每次 1054 + 现算风暴（40 分钟 69 次）。撤出老轨、改注册式迁移
+# （与 202611240006 同口径）；post_check 断言列在位才盖章。
+from src.domains.runtime.migrations.runtime_health_scores_zero_delivery_column import (  # noqa: E402
+    add_runtime_health_scores_zero_delivery_column as _fn_runtime_health_scores_zero_delivery_column,
+    verify_runtime_health_scores_zero_delivery_column as _post_runtime_health_scores_zero_delivery_column,
+)
+register_migration(
+    version="202612150001",
+    name="issue6864-zero-delivery-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_runtime_health_scores_zero_delivery_column,
+    post_check=_post_runtime_health_scores_zero_delivery_column,
+)
+
+# ===== Issue #6864：agent_tasks(repo_key, issue_id) 组合索引（202612150002）=====
+# 取消端点 UPDATE 按 repo_key+issue_id 过滤，但仓库维度索引全在老轨 _create_indexes()
+# （存量库不执行）→ status 单列大范围扫描 + Using temporary，单条持行锁 69–81s，
+# 把 complete 收口 PK 更新堵成 151s db_lock 持有（探活饿死）。与 202611240009 同型。
+from src.domains.runtime.migrations.agent_tasks_repo_issue_index import (  # noqa: E402
+    ensure_agent_tasks_repo_issue_index as _fn_agent_tasks_repo_issue_index,
+    verify_agent_tasks_repo_issue_index as _post_agent_tasks_repo_issue_index,
+)
+register_migration(
+    version="202612150002",
+    name="issue6864-agent-tasks-repo-issue-index",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_repo_issue_index,
+    post_check=_post_agent_tasks_repo_issue_index,
+)
+
 # ===== Issue #5462：Chat 会话插件持久化/消息溯源列（202612040001）=====
 # chat_agent_session.plugins（会话默认插件）+ chat_messages.plugins（消息实际携带插件），
 # JSON 字符串数组、默认空。补列 SQL 住属主域 runtime/migrations，这里只做登记接线。

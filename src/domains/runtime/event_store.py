@@ -1582,8 +1582,13 @@ def _purge_metric_inc(result: str, amount: int = 1) -> None:
 
 
 @_contextmanager
-def _bounded_lock_wait(c, seconds: int = _PURGE_LOCK_WAIT_SECONDS):
+def bounded_lock_wait(c, seconds: int = _PURGE_LOCK_WAIT_SECONDS):
     """把本连接的 InnoDB 行锁等待上限临时压到 `seconds`，退出时还原。
+
+    共享版（Issue #6864）：db_lock 内的写语句等 InnoDB 行锁无上界（默认 50s），
+    持锁 151s 会把 /api/ping/claim 一起饿死。收口写路径（service 的
+    set_task_signal / _set_task_late_result / overwrite_task_result）与本清理
+    共用同一把尺。
 
     为什么必须做：`db_lock` 是进程级大锁，DELETE 在锁内等行锁时整个进程（含
     /api/ping 与静态文件）都会排队；MySQL 默认 innodb_lock_wait_timeout=50，
@@ -1643,7 +1648,7 @@ def _delete_guard_batch(cutoff: str, seqs: list) -> int:
         c = db.cursor()
         try:
             deleted = 0
-            with _bounded_lock_wait(c, _PURGE_LOCK_WAIT_SECONDS):
+            with bounded_lock_wait(c, _PURGE_LOCK_WAIT_SECONDS):
                 c.execute(
                     "DELETE FROM event_active_guard WHERE created_at < ? "
                     "AND seq IN (" + placeholders + ") "
@@ -1653,7 +1658,7 @@ def _delete_guard_batch(cutoff: str, seqs: list) -> int:
                     "  AND t.event_seq = event_active_guard.seq"
                     ")",
                     (cutoff, *seqs))
-                # rowcount 必须在退出 _bounded_lock_wait 之前取：退出时 finally 会再执行一条
+                # rowcount 必须在退出 bounded_lock_wait 之前取：退出时 finally 会再执行一条
                 # `SET SESSION innodb_lock_wait_timeout=…` 还原语句，MySQLCompatCursor 的
                 # rowcount 会跟着那条 SET 变成 0。真库实测（MySQL 8.0.43）：DELETE 删 3 行
                 # 立刻读 rowcount=3，再跑一条 SET 后读为 0 —— 在 with 外读会让批次返回值恒为 0，

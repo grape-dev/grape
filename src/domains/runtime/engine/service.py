@@ -10099,12 +10099,14 @@ def set_task_signal(task_id: str, signal: str, result_text: str = "") -> bool:
     try:
         with db_lock:
             c = _rt_db.cursor()
-            if signal == "self_reported":
-                c.execute("UPDATE agent_tasks SET self_reported=1, result_text=? "
-                          "WHERE id=? AND self_reported=0", (result_text or "", task_id))
-            else:
-                c.execute("UPDATE agent_tasks SET stream_ended=1 WHERE id=? AND stream_ended=0", (task_id,))
-            _first = c.rowcount > 0
+            from src.domains.runtime.event_store import bounded_lock_wait
+            with bounded_lock_wait(c):
+                if signal == "self_reported":
+                    c.execute("UPDATE agent_tasks SET self_reported=1, result_text=? "
+                              "WHERE id=? AND self_reported=0", (result_text or "", task_id))
+                else:
+                    c.execute("UPDATE agent_tasks SET stream_ended=1 WHERE id=? AND stream_ended=0", (task_id,))
+                _first = c.rowcount > 0
             _rt_db.commit()
         return _first
     except Exception as e:
@@ -10112,6 +10114,12 @@ def set_task_signal(task_id: str, signal: str, result_text: str = "") -> bool:
         # 不能被这里的宽 catch 吞成 False（否则收口被静默记为 already 假成功）。
         from src.kernel.db_lock_metrics import LockAcquireTimeout
         if isinstance(e, LockAcquireTimeout):
+            raise
+        # Issue #6864：行锁等待有界化后，1205/1213 是可重试瞬时故障（全局处理器
+        # 已按 #6292 转 503+Retry-After，worker 补报队列会重放）——同样不得吞成
+        # already 假成功；其余失败维持原「记警返回 False」语义。
+        from src.api.exception_handlers import is_db_busy_error
+        if is_db_busy_error(e):
             raise
         log.warning(f"set_task_signal({signal}) failed for {task_id}: {e}")
         return False
@@ -10552,6 +10560,7 @@ def _set_task_late_result(task_id: str, task: dict, result_text: str, status: st
     # 与 event 行实际归属不符即拒绝并告警，避免 late-report 结果串入其他任务。
     from src.kernel.lock_instrument import event_lock
     from src.api.event_store import _event_owner_mismatch
+    from src.domains.runtime.event_store import bounded_lock_wait
     with db_lock, event_lock(_event_seq):
         c = _rt_db.cursor()
         if _event_seq and _task_repo and _task_issue:
@@ -10565,14 +10574,15 @@ def _set_task_late_result(task_id: str, task: dict, result_text: str, status: st
                     f"issue={_ev_row[1] or ''}, expected repo={_task_repo} "
                     f"issue={_task_issue}; reject {status} write (Issue #6409)")
                 return
-        c.execute(
-            "UPDATE agent_tasks SET status=?, result_text=?, exit_code=CASE WHEN ?='completed' THEN 0 ELSE exit_code END, "
-            "completed_at=? WHERE id=? AND status IN ('completed','failed')",
-            (status, result_text, status, _now_iso, task_id))
-        if _event_seq:
+        with bounded_lock_wait(c):
             c.execute(
-                "UPDATE events SET status=?, structured_output=?, result=?, completed_at=? WHERE seq=?",
-                (status, result_text, result_text, _now_iso, _event_seq))
+                "UPDATE agent_tasks SET status=?, result_text=?, exit_code=CASE WHEN ?='completed' THEN 0 ELSE exit_code END, "
+                "completed_at=? WHERE id=? AND status IN ('completed','failed')",
+                (status, result_text, status, _now_iso, task_id))
+            if _event_seq:
+                c.execute(
+                    "UPDATE events SET status=?, structured_output=?, result=?, completed_at=? WHERE seq=?",
+                    (status, result_text, result_text, _now_iso, _event_seq))
         _rt_db.commit()
     # QA O-3：补挂/提升也是终态产出落库路径，必须过泄漏检查（与 complete 同口径）
     try:
@@ -10604,15 +10614,17 @@ def overwrite_task_result(task_id: str, result_text: str, expected_result_text: 
         c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
         _row = c.fetchone()
         _event_seq = _row[0] if _row else None
-        c.execute(
-            "UPDATE agent_tasks SET result_text=? WHERE id=? "
-            "AND status IN ('completed','failed') AND result_text=?",
-            (result_text or "", task_id, expected_result_text or ""))
-        _ok = c.rowcount > 0
-        if _ok and _event_seq:
+        from src.domains.runtime.event_store import bounded_lock_wait
+        with bounded_lock_wait(c):
             c.execute(
-                "UPDATE events SET structured_output=?, result=? WHERE seq=?",
-                (result_text or "", result_text or "", _event_seq))
+                "UPDATE agent_tasks SET result_text=? WHERE id=? "
+                "AND status IN ('completed','failed') AND result_text=?",
+                (result_text or "", task_id, expected_result_text or ""))
+            _ok = c.rowcount > 0
+            if _ok and _event_seq:
+                c.execute(
+                    "UPDATE events SET structured_output=?, result=? WHERE seq=?",
+                    (result_text or "", result_text or "", _event_seq))
         _rt_db.commit()
     if _ok:
         # QA O-3/F3：终态产出落库后过泄漏扫描。必须放在提交并释放 db_lock 之后 ——

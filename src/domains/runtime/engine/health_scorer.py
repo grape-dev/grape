@@ -1090,6 +1090,40 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
                 data.update(_session_fields(runtime_id))
                 return data
         except Exception as e:
+            # 缺列（存量库未迁移，1054）→ 降级旧列集读档（与 _persist_score 写侧
+            # 降级同款口径，Issue #498）：返回已有档，不落入现算风暴（Issue #6864：
+            # 每次 1054 触发 _compute_and_persist，40 分钟 69 次）。
+            try:
+                with _lock():
+                    c = _db().cursor()
+                    c.execute(
+                        "SELECT health_score, total_tasks, failed_tasks, completed_tasks, "
+                        "consecutive_failures, failure_rate, last_status, window_days, updated_at "
+                        "FROM runtime_health_scores WHERE runtime_id=?",
+                        (runtime_id,))
+                    _old_row = c.fetchone()
+                if _old_row:
+                    data = {
+                        "runtime_id": runtime_id,
+                        "health_score": _old_row[0],
+                        "total_tasks": _old_row[1],
+                        "failed_tasks": _old_row[2],
+                        "completed_tasks": _old_row[3],
+                        "consecutive_failures": _old_row[4],
+                        "failure_rate": _old_row[5],
+                        "last_status": _old_row[6] or "",
+                        "heartbeat_alive": None,
+                        "window_days": _old_row[7],
+                        "updated_at": _old_row[8] or "",
+                        "failed_tasks_effective": 0,
+                        "last_failure_at": "",
+                        "zero_delivery_tasks": 0,
+                    }
+                    data.update(_derive_health_flag(data))
+                    data.update(_session_fields(runtime_id))
+                    return data
+            except Exception as e2:  # noqa: BLE001 - 降级读也失败时维持原路径
+                log.warning(f"health_scorer: legacy read_score failed for runtime={runtime_id}: {e2}")
             log.warning(f"health_scorer: read_score failed for runtime={runtime_id}: {e}")
         # 无记录/旧档列缺失 → 落到现算路径
     if not allow_compute:
