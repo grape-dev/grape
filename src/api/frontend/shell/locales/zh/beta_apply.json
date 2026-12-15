@@ -115,5 +115,5 @@
   "verify_locked": "已核验：{platform} 账号已锁定",
   "err_verify_start": "无法发起账号验证，请稍后重试或手动填写",
   "verify_login_notice": "账号已通过登录核验，提交后将标记为已核验",
-  "btn_verify_short": "验证"
+  "btn_verify_short": "自动回填"
 }

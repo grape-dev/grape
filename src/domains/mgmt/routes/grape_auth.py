@@ -1709,11 +1709,14 @@ def _handle_oauth_verify(request, provider, user_info, popup=False):
     # userinfo 取的（非用户手填），出现在 URL 不构成 #3054 的用户可控 XSS 面
     # （可控输入才会被反射）；仍过一层 encodeURIComponent 卫生化。
     from urllib.parse import quote as _urlquote
+    # verify 流程不做 popup 中转页：回调整页重定向回申请页并带凭据参数
+    # （popup 模式走 oauth-popup-callback.html + postMessage，那是登录/绑定
+    # 的既有协议；verify 的消费方是申请页 onMounted 的 URL 参数读取，直接
+    # 302 回页即可——弹窗场景下浏览器会把顶层导航留在弹窗内完成回填可见）。
     url = _build_redirect_url(
         request, "/static-vue/beta-apply",
         {"verify_token": token, "verify_provider": provider,
-         "verify_login": _urlquote(external_login, safe="")},
-        popup=popup)
+         "verify_login": _urlquote(external_login, safe="")})
     return RedirectResponse(url=url, status_code=302)
 
 
