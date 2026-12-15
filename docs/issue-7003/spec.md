@@ -5,7 +5,7 @@
 
 ## 问题
 
-路由层 12 处 `except Exception as e: raise HTTPException(500, detail={..., str(e)})`：
+路由层多处 `except Exception as e: raise HTTPException(500, detail={..., str(e)})`：
 
 1. 自构造的 `HTTPException` 只进 `http_exception_handler`（无任何日志）——12-14 16:40–16:45
    29 次 500，`API error` 前缀 ERROR 0 条，排障双盲；
@@ -15,7 +15,9 @@
 
 - 所有 5xx（含路由自构造 `HTTPException(500)`）必然产出一条四项字段 ERROR
   （`exc_type` / `exc_repr` / `request_id` / 截断堆栈，前缀 `API error (<path>)`）；
-- 响应体不再含异常原文，通用文案「服务器内部错误，请稍后重试」；
+- In Scope 枚举的路由调用点 5xx 响应体不再含异常原文，统一通用文案
+  「服务器内部错误，请稍后重试」（处理器兜底路径同样满足）；仓内其余存量
+  回吐 `str(e)` 的 500 站点由后续 Issue 显式承接；
 - 根因不丢：删 `str(e)` 的同时沿 `__cause__`/`__context__` 记录原始异常；
 - 4xx/499/503/db_busy/db_lock 零回归。
 
@@ -24,7 +26,8 @@
 1. `src/api/exception_handlers.py::http_exception_handler`：`status_code >= 500` →
    `log_api_error(request, exc, reason="http_exception_500", cause=...)`；响应头补 `X-Request-ID`；
    `_grape_flat_envelope` 分支信封不变。
-2. 12 处路由调用点改通用文案 + `raise ... from e`：
+2. 路由调用点改通用文案 + `raise ... from e`（文案以
+   `exception_handlers.INTERNAL_ERROR_MESSAGE` 为唯一来源）：
    scenes.py 2775/4138/4468/6068、skills.py 3162/3215、agents.py 938、
    autopilot.py 1201/1215、orgs.py 586、patrol.py 72/130。路由内禁止再调 `log_api_error`
    （日志唯一出口 = 处理器）。

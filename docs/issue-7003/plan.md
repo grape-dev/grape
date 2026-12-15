@@ -20,15 +20,15 @@ if exc.status_code >= 500:
 - 500 时无论是否 `_grape_flat_envelope` 都落日志（flat 分支响应信封形状不变，仅补头）；
 - 4xx 不落 ERROR；409 等 4xx 路由分支不受影响。
 
-## 3. 12 处路由调用点
+## 3. 路由调用点
 
-`detail={"code": 500, "message": "服务器内部错误，请稍后重试"}` + `raise ... from e`
+`detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}` + `raise ... from e`
 （orgs.py:586 已带 `from e`，只换文案）。409 分支文案不动。
 
 ## 4. `run_webhook.py`
 
 自有 `Exception` 处理器改：`log_api_error(request, exc)` → 500 + `X-Request-ID` +
-`{"code": 500, "message": "服务器内部错误，请稍后重试"}`。
+`{"code": 500, "message": INTERNAL_ERROR_MESSAGE}`。
 
 ## 5. 测试 seam
 
@@ -45,4 +45,4 @@ TestClient + caplog 断言：
 
 1. `test(#7003): 失败测试` —— 新测试文件（先红）。
 2. `feat(#7003): 处理器 500 落日志 + 链式原因` —— exception_handlers.py + run_webhook.py。
-3. `feat(#7003): 12 处调用点通用文案 + from e` —— 六个路由文件。
+3. `feat(#7003): 调用点通用文案 + from e` —— 六个路由文件。
