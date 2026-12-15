@@ -69,15 +69,18 @@
 - `scheduler._sweep_no_progress_tasks`：`progress` → 跳过；`reasoning_idle` /
   `tool_running` → 各写一次诊断（`NO_PROGRESS_REASONING_IDLE` /
   `NO_PROGRESS_TOOL_RUNNING`），不重派、不 supersede；`stalled` → 原重派/收口路径。
-  两种非致命形态的「写哪条诊断、怎么写」收敛在 `_NON_LETHAL_VERDICTS`，不再是两段
-  重复的分支。
+  两种非致命形态的「写哪条诊断、怎么写」当前是**两段并列分支**（reasoning 一段、
+  tool_running 一段），尚未抽成共享表——复审订正：原稿声称的 `_NON_LETHAL_VERDICTS`
+  在代码中不存在，抽公共表属后续重构（见 docs/issue-6614/plan.md 复审节）。
 - `scheduler._finalize_no_progress`：收口时写 `result_text = _no_progress_result_text(diagnostic)`，
   与写进 `errors` 的那条诊断同源（reason / stall_kind / 各年龄 / 重派轮次）。
 - `cloud_worker`：`text`/`reasoning` 的合并窗口封顶 `_LOG_MERGE_WINDOW_SECONDS = 20s`
   （判据能收紧到的最小窗口是 3× 心跳周期 = 90s，20s 留 4 倍余量），到点即落盘。
-- `stall_observe`：`EFFECTIVE_PROGRESS_TYPES` 直接取 `liveness` 的集合（读侧不再另写一份，
-  reasoning 不算有效进展）；快照新增 `tool_in_flight` / `tool_in_flight_sec`；
-  `evaluate_stall` 用 `liveness.tool_in_flight_max` 同一个界豁免在飞工具——否则卡片会把
+- `stall_observe`：读侧**保留自有** `EFFECTIVE_PROGRESS_TYPES`（与 `liveness` 的集合定义
+  不同：读侧含 step_finish/done/error），在 `compute_progress_snapshot` 计算有效进展时
+  **显式剔除 reasoning**——「有效进展」仍是两处定义，属复审登记的技术债；快照新增 `tool_in_flight` / `tool_in_flight_sec`；
+  `evaluate_stall` 用同一个在飞界（`liveness.tool_in_flight_max`；传入阈值已在
+  `effective_threshold()` 按 long_running 放大时不再二次乘）豁免在飞工具——否则卡片会把
   判据豁免的形态显示成停摆。
 
 ## 4. 为什么不改任务编排

@@ -71,6 +71,7 @@
 | `LIVENESS_PROGRESS_STALL_SECONDS` | 600s | 进展窗缺省值；事件侧（pending_self_report 豁免）也用它 |
 | `LIVENESS_HEARTBEAT_STALL_SECONDS` | 600s | 心跳缺失窗（仅远端任务） |
 | `PENDING_STREAM_ACTIVE_WINDOW_SECONDS` | 600s | 仅「执行流活跃窗」（`stream_active`）判定，**不再单独决定判死** |
+| `NO_PROGRESS_TOOL_IN_FLIGHT_MAX_SECONDS` | `阈值 × 4`（600s 阈值 → 2400s），不低于阈值本身 | 「工具在飞」豁免上限（Issue #6614）：工具从 `tool_use` 到回执之间没有新进展是正常的（长命令/长终端输出）；超过上限才回到判死/重派路径 |
 | `NO_PROGRESS_REASONING_EXEMPTION_MAX_SECONDS` | `阈值 × 3`（600s 阈值 → 1800s） | reasoning 豁免上限；低于阈值时按阈值取。任务侧 `reasoning_active` 豁免不受其关闭，上限只决定 IDLE/HELD 诊断；事件侧据此有界回收 |
 | `RUNTIME_NO_PROGRESS_RETRIES` / `no_progress_retries` | 1 | 重派上限；0 = 命中即收口 failed |
 | `RUNTIME_NO_PROGRESS_ENABLED` / `no_progress_enabled` | true | 总开关；false = 只诊断不动任务 |

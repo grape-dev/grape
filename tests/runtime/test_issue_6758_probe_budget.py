@@ -333,3 +333,18 @@ class TestProbeReasonPersisted:
                 == ("fail", pd._PROBE_FAIL_BUDGET)
         finally:
             ps.cleanup(cid)
+
+
+def test_probe_reason_migration_version_is_single_source():
+    """注册面（db_setup）与模块（MIGRATION）必须同号，且模块内不得残留旧号。
+
+    同名异号会让台账把该版本判成「已执行」而永久跳过补列 DDL；后者会让心跳
+    5 个 UPDATE 分支全失败且排障指向无关 issue（合规复审 R4）。
+    """
+    from pathlib import Path
+    from src.domains.runtime.migrations import probe_reason_column as m
+    assert m.MIGRATION["version"] == "202612170001"
+    src = (Path(__file__).resolve().parents[2]
+           / "src" / "domains" / "runtime" / "migrations"
+           / "probe_reason_column.py").read_text(encoding="utf-8")
+    assert "202612140002" not in src, "模块内仍残留旧版本号（与 #6670 撞号）"

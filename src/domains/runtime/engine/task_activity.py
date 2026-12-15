@@ -153,11 +153,6 @@ def progress_timestamps(cursor, task_id, tool_types=None, progress_types=None,
     }
 
 
-#: 「在飞工具」判据用到的两类事件类型。`tool_use` 是命令开始、`tool_result`/`tool_finish`
-#: 是回执；只看最新一条工具行即可区分「引擎正在等一条命令」与「上一次调用已结束」。
-_TOOL_USE_TYPES = frozenset({"tool_use"})
-_TOOL_RESULT_TYPES = frozenset({"tool_result", "tool_finish"})
-
 
 def open_tool_epoch(cursor, task_id) -> float | None:
     """在飞工具的起点：最后一条工具行是 `tool_use` 时它的时刻，否则 None。
@@ -171,7 +166,8 @@ def open_tool_epoch(cursor, task_id) -> float | None:
     与 `_latest_epoch_of` 同口径容错——时间不可解析的行跳过继续往前看，不因一条脏行
     抹掉在飞事实。
     """
-    _types = tuple(_TOOL_USE_TYPES | _TOOL_RESULT_TYPES)
+    from src.domains.runtime.engine import liveness as _lv
+    _types = tuple(_lv.TOOL_USE_EVENT_TYPES | _lv.TOOL_RESULT_EVENT_TYPES)
     _ph = ",".join("?" * len(_types))
     try:
         cursor.execute(
@@ -190,7 +186,7 @@ def open_tool_epoch(cursor, task_id) -> float | None:
         _e = epoch_of(created_at)
         if _e is None:
             continue
-        return _e if str(mtype or "").strip().lower() in _TOOL_USE_TYPES else None
+        return _e if str(mtype or "").strip().lower() in _lv.TOOL_USE_EVENT_TYPES else None
     return None
 
 

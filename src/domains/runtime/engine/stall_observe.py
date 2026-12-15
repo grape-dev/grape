@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.kernel.config import log
+from src.domains.runtime.engine import liveness as _liveness_module
 
 
 BLOCK_KIND_CREDENTIAL = "credential"
@@ -175,7 +176,8 @@ _LONG_RUNNING_TOOL_TOKENS = (
 # 类命令（terraform/build/cargo 等）按经验可到常规步骤的数倍，4x 取保守上界
 # 避免把慢编译误判为 stalled。<undecided: 需要长耗时工具命令占比的生产采样
 # 来校准；列入本 PR Pending decisions 待复核人签署>
-LONG_RUNNING_THRESHOLD_FACTOR = 4.0
+# 与 liveness 的「工具在飞」上限同一倍数（架构复审 R2：不另立第三个数）。
+LONG_RUNNING_THRESHOLD_FACTOR = float(_liveness_module.TOOL_IN_FLIGHT_MAX_FACTOR)
 
 _TS_PARSE_FALLBACK = object()
 
@@ -274,8 +276,8 @@ def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
 
 #: 读侧卡片判「工具在飞」用的两类事件类型（与 liveness.TOOL_CALL_EVENT_TYPES 同族，
 #: 这里只需要区分「开始」与「回执」）。
-_TOOL_USE_TYPES = frozenset({"tool_use"})
-_TOOL_RESULT_TYPES = frozenset({"tool_result", "tool_finish"})
+_TOOL_USE_TYPES = _liveness_module.TOOL_USE_EVENT_TYPES
+_TOOL_RESULT_TYPES = _liveness_module.TOOL_RESULT_EVENT_TYPES
 
 
 def compute_progress_snapshot(task: Dict[str, Any],
@@ -547,10 +549,14 @@ def evaluate_stall(snapshot: Dict[str, Any], *, threshold_sec: float,
             return out
     # Issue #6614：工具在飞期间没有新进展是正常的（长命令/长终端输出），在读侧
     # 卡片上也豁免——上限与任务侧同源（liveness.tool_in_flight_max），不另写一个界。
-    _flight = (snapshot.get("effective_progress") or {}).get("tool_in_flight_sec")
+    _flight = _ep.get("tool_in_flight_sec")
     if _flight is not None:
-        from src.domains.runtime.engine import liveness as _liveness
-        if float(_flight) < _liveness.tool_in_flight_max(threshold_sec):
+        # 传入的阈值可能已在 effective_threshold() 里按 long_running_hint 放大过一次
+        # （×LONG_RUNNING_THRESHOLD_FACTOR），此处不得再乘——否则读侧界变成 16×base，
+        # 与任务侧 4×base 分叉（架构复审 R2）。
+        _cap = (float(threshold_sec) if _ep.get("long_running_hint")
+                else _liveness_module.tool_in_flight_max(threshold_sec))
+        if float(_flight) < _cap:
             out["signal"] = "tool in flight, no effective progress yet"
             return out
     dh = snapshot.get("device_health") or {}

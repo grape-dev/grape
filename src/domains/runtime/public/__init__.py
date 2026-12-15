@@ -8367,6 +8367,7 @@ def autopilot_skill_candidates(user_id: str, repo_key: str, q: str = "",
         "(scope='official' AND (agent_type='' OR agent_type IS NULL OR agent_type='auto')) OR "
         "(scope='user' AND owner_id=? AND (agent_type='' OR agent_type IS NULL OR agent_type='auto'))"
         ")",
+           'local_engine_recognition_disabled',
     ]
     params: list = [_rk, _uid]
     _q = (q or "").strip()
@@ -10779,3 +10780,12 @@ def machine_health_capacity_reader(specs: list) -> dict:
             "provider_uid": str(_uid.get(pid) or ""),
         }
     return out
+
+def local_engine_recognition_disabled() -> bool:
+    """本机引擎识别开关（``disable_recognize_local_engine``）的 public 契约。
+
+    Issue #6614 复审（R3）：mgmt 需要该判定但不得直连 ``runtime.engine.engine_select``
+    内部模块；实现留在 runtime 侧，调用方只依赖本函数名。
+    """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    return bool(disable_recognize_local_engine())

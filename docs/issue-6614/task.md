@@ -6,7 +6,7 @@
 | 2 | 在飞事实采集（最后一条工具行） | `engine/task_activity.py::open_tool_epoch` | 完成 |
 | 3 | 任务侧消费：非致命诊断收敛 + 收口写可归因 result | `engine/scheduler.py` | 完成 |
 | 4 | 云沙箱轮合并窗口封顶 | `engine/cloud_worker.py` | 完成 |
-| 5 | 读侧卡片口径同步（单源词汇 + 在飞豁免） | `engine/stall_observe.py` | 完成 |
+| 5 | 读侧卡片口径同步（剔除 reasoning + 在飞豁免） | `engine/stall_observe.py` | 完成 |
 | 6 | 回归用例 | `tests/runtime/test_issue_6614_branch_progress_gate.py` | 完成 |
 | 7 | CI 白名单登记（逐文件 job） | `.github/workflows/lint.yml` | 完成 |
 | 8 | 文档 | `docs/issue-6614/{spec,plan,task}.md` | 完成 |

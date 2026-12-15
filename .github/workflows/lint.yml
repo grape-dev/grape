@@ -708,6 +708,20 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_5271_latest_task_messages_routing.py \
                             tests/kernel/test_issue_3759_log_dedupe.py
+      - name: "Local engine discovery gate before probe (issue #6736)"
+        # 本 job 逐文件白名单、无目录兜底，未登记即 CI 零命中：开关判定若被挪到
+        # 落库阶段之后，发现期间已拉起的本机引擎子进程就没人拦。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6736_local_engine_discovery_gate.py
+      - name: "opencode wrapper prompt via stdin (issue #6738)"
+        # wrapper 把 prompt 拼进命令行会被 shell 引号吞掉/截断；本套件钉住 stdin 通道。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6738_opencode_wrapper_stdin.py
+      - name: "Runtime online convergence column order (issue #4228)"
+        # #6758 改了 dashboard_runtime_rows 的列序，唯一钉住该列序的就是本套件；
+        # 未登记则列序漂移在 CI 不红（存量缺口，本批改动正落在其中）。
+        run: |
+          python -m pytest -q tests/insight/test_issue_4228_runtime_online_convergence.py
 
       - name: Redispatch plugin event emit regression (issue #4442)
         # Issue #4442：重派（sync 路由 / AnyIO 线程池线程）里 get_event_loop() 抛 RuntimeError

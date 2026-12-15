@@ -115,7 +115,9 @@ def stall_verdict(*, now_epoch, last_heartbeat_epoch=None, last_progress_epoch=N
 REASONING_EVENT_TYPES = frozenset({"reasoning"})
 
 #: 工具调用/工具回执：工具心跳，计入有效进展（跑命令、写文件、commit 都落在这里）。
-TOOL_CALL_EVENT_TYPES = frozenset({"tool_use", "tool_result", "tool_finish"})
+TOOL_USE_EVENT_TYPES = frozenset({"tool_use"})
+TOOL_RESULT_EVENT_TYPES = frozenset({"tool_result", "tool_finish"})
+TOOL_CALL_EVENT_TYPES = TOOL_USE_EVENT_TYPES | TOOL_RESULT_EVENT_TYPES
 
 MESSAGE_EVENT_TYPES = frozenset({"text"})
 
@@ -173,7 +175,7 @@ _REASONING_EXEMPTION_MAX_FACTOR = 3
 #: 「工具在飞」豁免上限相对窗口的倍数（默认 4×阈值 = 2400s @600s）。
 #: 与 stall_observe.LONG_RUNNING_THRESHOLD_FACTOR 同一倍数（同族「长耗时工具」判据，
 #: 不另立第三个数）：长命令/长终端输出的墙钟时长在几分钟量级，阈值一倍以上是常态。
-_TOOL_IN_FLIGHT_MAX_FACTOR = 4
+TOOL_IN_FLIGHT_MAX_FACTOR = 4
 
 
 def reasoning_exemption_max(threshold_seconds: float) -> float:
@@ -206,7 +208,7 @@ def tool_in_flight_max(threshold_seconds: float) -> float:
     if base <= 0:
         base = float(progress_stall_window_seconds())
     _env_cap = _env_int("NO_PROGRESS_TOOL_IN_FLIGHT_MAX_SECONDS",
-                        int(base * _TOOL_IN_FLIGHT_MAX_FACTOR))
+                        int(base * TOOL_IN_FLIGHT_MAX_FACTOR))
     return float(max(_env_cap, base))
 
 

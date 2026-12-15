@@ -3611,7 +3611,8 @@ def _finalize_running_task(task_id, started_at, diagnostic, *, status,
             task_id, status, exit_code=-1,
             completed_at=datetime.now(timezone.utc).isoformat(),
             errors=json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False),
-            result_text=result_text,
+            # 只有真给了文案才写：传 None 时保持既有 result_text 不动（架构复审 O1）。
+            **({} if result_text is None else {"result_text": result_text}),
             failure_phase=failure_phase,
             cascade_trigger="sweeper",
             # 与扫描条件同源的乐观条件：本轮观察到的执行（started_at）仍是当前执行才收口

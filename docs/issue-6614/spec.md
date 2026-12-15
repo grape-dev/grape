@@ -38,5 +38,5 @@ Out：任务编排与派发策略（不改「派给谁 / 派发优先级」）�
 | ② | 真中断回队一次并 supersede 旧 run，无双结论 | `scheduler._requeue_no_progress`（既有 supersede 语义）+ 判据 `tool_open_since=None` 分支；`::TestSweepBranchGate::test_real_interruption_requeues_once_and_supersedes` / `::test_requeued_execution_is_not_requeued_twice` |
 | ③ | 重试耗尽时 result 可归因 | `scheduler._no_progress_result_text`（收口写 `result_text`）；`::TestFinalizeAttribution` |
 | ④ | 判据真源不被产出侧合并窗口饿死 | `cloud_worker._LOG_MERGE_WINDOW_SECONDS` + `_merged_buffer_due`；`::TestCloudWorkerReportCadence` |
-| ⑤ | 读侧卡片与判据同口径 | `stall_observe.EFFECTIVE_PROGRESS_TYPES` 单源 + 卡片在飞字段 + `evaluate_stall` 同界；`::TestReadSideSharesJudge` |
+| ⑤ | 读侧卡片与判据同口径 | 读侧在有效进展处剔除 reasoning + 卡片在飞字段 + `evaluate_stall` 用在飞界；`::TestReadSideSharesJudge` |
 | ⑥ | 现有测试全通过 | 见 PR 描述的测试命令清单 |

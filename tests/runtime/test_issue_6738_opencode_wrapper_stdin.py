@@ -125,3 +125,11 @@ class TestPromptViaStdin:
         texts = [e.get("content") for e in events if e.get("type") == "text"]
         assert any("Session not found" in (t or "") for t in texts)
         assert prompt in texts
+
+def test_suite_is_registered_in_ci_workflow():
+    """本套件必须登记进 CI 白名单：lint.yml 是逐文件清单、无目录兜底。"""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    wf = (root / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
+    assert "tests/runtime/test_issue_6738_opencode_wrapper_stdin.py" in wf, (
+        "本套件未登记进 .github/workflows/lint.yml（CI 逐文件白名单，无目录级兜底）")
