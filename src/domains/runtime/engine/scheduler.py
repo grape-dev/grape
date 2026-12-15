@@ -3823,6 +3823,31 @@ def _no_progress_reason(repeated, no_activity, stall) -> str:
     return stall_reason.split("+", 1)[0] if stall_reason else "no_activity"
 
 
+def _append_non_lethal_diagnostic(tid, *, code, silent_sec, threshold, errs, payload,
+                                  log_msg: str = "") -> None:
+    """非致命 verdict 的「只诊断」路径：按 error_code 去重写一条诊断 + 一条 log.info。
+
+    reasoning 豁免（#6726）、工具在飞（#6614）、子进程活动（#6466）三处骨架曾逐字
+    复制，再加一种非致命 verdict 就会多一份拷贝，漏改一处即诊断口径分叉（复审
+    CS1-14）。开关关闭时的 NO_PROGRESS_DISABLED 由调用方先处理——它只留一次且不写
+    业务诊断，口径不同。
+    """
+    from src.domains.runtime.engine.transient_retry import _append_task_error
+
+    if not any(isinstance(e, dict) and e.get("error_code") == code for e in errs):
+        try:
+            _append_task_error(tid, {
+                "error_code": code,
+                "task_id": tid,
+                "silent_sec": round(silent_sec),
+                "threshold": threshold,
+                **(payload or {})})
+        except Exception as _nle:  # noqa: BLE001 - 诊断写入失败不得拖垮巡检
+            log.warning(f"no_progress: {code} diagnostic failed for {tid}: {_nle}")
+    if log_msg:
+        log.info(log_msg)
+
+
 def _append_disabled_diagnostic(tid, silent_sec, threshold, errs) -> None:
     """no_progress_enabled=false：每个任务只留一条 DISABLED 诊断，不重派不动状态。"""
     if any(isinstance(e, dict) and e.get("error_code") == "NO_PROGRESS_DISABLED"
@@ -4011,26 +4036,21 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             if not enabled:
                 _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
                 continue
-            if not any(isinstance(e, dict) and e.get("error_code") == _reasoning_code
-                       for e in errs):
-                try:
-                    _append_task_error(tid, {
-                        "error_code": _reasoning_code,
-                        "task_id": tid,
-                        "silent_sec": round(silent_sec),
-                        "threshold": threshold,
-                        "note": ("reasoning keeps streaming beyond exemption; held without "
-                                 "requeue (kill requires no reasoning stream)"
-                                 if _reasoning_code == "NO_PROGRESS_REASONING_HELD" else
-                                 "reasoning keeps streaming without effective progress; "
-                                 "diagnostic only (within exemption window, no requeue)"),
-                        **lv.diagnostic_fields(progress)})
-                except Exception as _re:
-                    log.warning(f"no_progress: reasoning diagnostic failed for {tid}: {_re}")
-            log.info(f"no_progress: task {tid} reasoning-active "
-                     f"(no effective progress {progress.get('last_effective_progress_sec')}s / "
-                     f"exemption {progress.get('reasoning_exemption_max_sec')}s) "
-                     f"-> {_reasoning_code} (no requeue)")
+            _append_non_lethal_diagnostic(
+                tid, code=_reasoning_code, silent_sec=silent_sec, threshold=threshold,
+                errs=errs,
+                payload={
+                    "note": ("reasoning keeps streaming beyond exemption; held without "
+                             "requeue (kill requires no reasoning stream)"
+                             if _reasoning_code == "NO_PROGRESS_REASONING_HELD" else
+                             "reasoning keeps streaming without effective progress; "
+                             "diagnostic only (within exemption window, no requeue)"),
+                    **lv.diagnostic_fields(progress)},
+                log_msg=(f"no_progress: task {tid} reasoning-active "
+                         f"(no effective progress "
+                         f"{progress.get('last_effective_progress_sec')}s / exemption "
+                         f"{progress.get('reasoning_exemption_max_sec')}s) "
+                         f"-> {_reasoning_code} (no requeue)"))
             continue
         # Issue #6466：无有效进展但任务仍有子进程活动（npm install 等长命令）
         # 时不回炉。任务总超时仍由 timeout sweep 收口，本豁免不延长寿命。
@@ -4072,25 +4092,16 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             if not enabled:
                 _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
                 continue
-            if not any(isinstance(e, dict)
-                       and e.get("error_code") == "NO_PROGRESS_TOOL_RUNNING"
-                       for e in errs):
-                try:
-                    _append_task_error(tid, {
-                        "error_code": "NO_PROGRESS_TOOL_RUNNING",
-                        "task_id": tid,
-                        "silent_sec": round(silent_sec),
-                        "threshold": threshold,
-                        "note": ("a tool call is in flight; no effective progress "
-                                 "yet (bounded exemption, no requeue)"),
-                        **lv.diagnostic_fields(progress)})
-                except Exception as _te:
-                    log.warning(f"no_progress: tool_running diagnostic failed for "
-                                f"{tid}: {_te}")
-            log.info(f"no_progress: task {tid} tool-in-flight "
-                     f"({progress.get('last_tool_open_sec')}s / cap "
-                     f"{progress.get('tool_in_flight_max_sec')}s) "
-                     f"-> diagnostic only, no requeue")
+            _append_non_lethal_diagnostic(
+                tid, code="NO_PROGRESS_TOOL_RUNNING", silent_sec=silent_sec,
+                threshold=threshold, errs=errs,
+                payload={"note": ("a tool call is in flight; no effective progress "
+                                   "yet (bounded exemption, no requeue)"),
+                         **lv.diagnostic_fields(progress)},
+                log_msg=(f"no_progress: task {tid} tool-in-flight "
+                         f"({progress.get('last_tool_open_sec')}s / cap "
+                         f"{progress.get('tool_in_flight_max_sec')}s) "
+                         f"-> diagnostic only, no requeue"))
             continue
         # Issue #5165 双轨判活：仅「无有效进展」且「无新心跳」才判无进展回炉。
         # 心跳字段缺失（旧 worker，_task_hb_epoch None）时 _heartbeat_alive=False，

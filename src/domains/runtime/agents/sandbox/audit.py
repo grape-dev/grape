@@ -157,6 +157,11 @@ def _scan_audit_events(path: str, task_id: str) -> list[dict]:
                     record = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                # 合法 JSON 但不��对象（null / 123 / [] / "x"，来自文件损坏或异源
+                # 写入）会让 record.get 抛 AttributeError，越出本层变成管理端 500、
+                # 绕过 path_unpublished / log_unreadable 的 503 原因码契约。
+                if not isinstance(record, dict):
+                    continue
                 if record.get("task_id") == task_id:
                     result.append(record)
     except (OSError, UnicodeDecodeError) as e:
