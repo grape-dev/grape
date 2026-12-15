@@ -38,6 +38,10 @@ _EXC_REPR_MAX = 800
 _STACK_FRAMES = 20
 _STACK_LINE_MAX = 240
 
+# Issue #7003：5xx 响应通用文案的唯一来源——路由自构造 HTTPException(500)、
+# 全局兜底处理器与 run_webhook 入口共用同一文案，客户端口径不分叉。
+INTERNAL_ERROR_MESSAGE = "服务器内部错误，请稍后重试"
+
 
 def _request_id(request: Request) -> str:
     """请求作用域里的 request_id；缺失时生成并回写 scope，保证响应头/日志一致。"""
@@ -254,5 +258,5 @@ def install_exception_handlers(app: FastAPI) -> None:
         rid = log_api_error(request, exc)
         return JSONResponse(
             status_code=500, headers={"X-Request-ID": rid},
-            content={"code": 500, "message": "服务器内部错误，请稍后重试",
+            content={"code": 500, "message": INTERNAL_ERROR_MESSAGE,
                      "request_id": rid})

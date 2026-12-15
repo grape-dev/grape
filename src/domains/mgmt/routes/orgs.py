@@ -11,6 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, Depends, HTTPException
+from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 from pydantic import BaseModel, Field  # Field：#2423 M2b 移植
 
 from src.api.deps import get_user_token_for, require_no_session_token, require_org_admin
@@ -583,7 +584,7 @@ def delete_organization(org_id: str, user: dict = Depends(require_no_session_tok
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail={"code": 500, "message": "服务器内部错误，请稍后重试"}) from e
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
     return {"ok": True, **cleanup}
 
 

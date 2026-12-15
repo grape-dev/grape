@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 
 from pydantic import BaseModel, field_validator
 
@@ -1198,7 +1199,7 @@ async def polish_instruction(body: PolishBody, user: dict = Depends(get_current_
         except LLMConfigError as e:  # 配置缺失/不完整 → 503
             raise HTTPException(status_code=503, detail={"code": 503, "message": str(e)})
         except LLMRequestError as e:  # 网络/上游失败 → 500（保留原有状态码）
-            raise HTTPException(status_code=500, detail={"code": 500, "message": "服务器内部错误，请稍后重试"}) from e
+            raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
         _t1 = time.time()
         log.info(f"Autopilot polish LLM: request={(_t1 - _t0) * 1000:.0f}ms chars={len(content)}")
         return content
@@ -1212,7 +1213,7 @@ async def polish_instruction(body: PolishBody, user: dict = Depends(get_current_
         raise
     except Exception as e:
         log.warning(f"Autopilot polish: {e}")
-        raise HTTPException(status_code=500, detail={"code": 500, "message": "服务器内部错误，请稍后重试"}) from e
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
 
 def _skill_display_name(skill_name: str) -> str:

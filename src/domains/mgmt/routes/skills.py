@@ -7,6 +7,7 @@ import hashlib, os, re, tempfile, zipfile, json, shutil, stat as _stat
 import logging
 
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Response, Query, Body, Path
+from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 from typing import Annotated, NamedTuple
 from pydantic import BaseModel
 
@@ -3159,7 +3160,7 @@ def read_sub_skill(skill_id: Annotated[int, Path(description="技能 id（数字
         with open(sub_md, encoding="utf-8") as f:
             content = f.read()
     except Exception as e:
-        raise HTTPException(status_code=500, detail={"code": 500, "message": "服务器内部错误，请稍后重试"}) from e
+        raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     # 也读取 references/ 下的文件列表
     ref_dir = os.path.join(base_dir, "references", sub_name, "references")
@@ -3212,7 +3213,7 @@ def package_sub_skill(pkg_id: int, sub_name: str, user: dict = Depends(get_curre
             with open(sub_md, encoding="utf-8") as f:
                 content = f.read()
         except Exception as e:
-            raise HTTPException(status_code=500, detail={"code": 500, "message": "服务器内部错误，请稍后重试"}) from e
+            raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
     else:
         # ===== OBS 分支（Issue #448）：user/repo 技能从 zip 提取子技能 =====
         from src.domains.runtime.public import read_zip_sub_skill

@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from src.domains.runtime.routes.webhook import router as webhook_router
 from src.api.db_setup import init_database
 from src.kernel.config import _load_accounts
-from src.api.exception_handlers import log_api_error
+from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE, log_api_error
 # Issue #2784：契约版本号单一来源（本入口此前写死 2.0.0，属同一漂移族）
 from src.api.contract_versioning import CONTRACT_VERSION
 
@@ -36,7 +36,7 @@ async def global_exception_handler(request, exc):
     rid = log_api_error(request, exc)
     from fastapi.responses import JSONResponse
     return JSONResponse(status_code=500, headers={"X-Request-ID": rid},
-                         content={"code": 500, "message": "服务器内部错误，请稍后重试"})
+                         content={"code": 500, "message": INTERNAL_ERROR_MESSAGE})
 
 
 if __name__ == "__main__":
