@@ -8060,7 +8060,6 @@ def drain_queued_a2a(prior_seq: int) -> list:
     if not _A2A_DRAIN_LOCK.acquire(blocking=False):
         log.info(f"a2a queue drain: another drain in progress, skip prior_seq={prior_seq}")
         return []
-    dispatched = []
     try:
         with db_lock:
             c = _rt_db.cursor()
@@ -8085,6 +8084,12 @@ def drain_queued_a2a(prior_seq: int) -> list:
                 "SELECT seq, repo_key, agent_type, issue_id, payload FROM events WHERE "
                 + " AND ".join(_clauses) + " ORDER BY seq ASC", tuple(_params))
             rows = c.fetchall() or []
+    finally:
+        # 取数后立即放锁：`_claim_and_dispatch_queued` 内的远端投递是慢操作，
+        # 不得持有 drain 锁（否则一条慢投递让后续 drain/reconcile 全部跳过或排队）。
+        _A2A_DRAIN_LOCK.release()
+    dispatched = []
+    try:
         for row in rows:
             parsed = _parse_queued_row(row)
             if not parsed:
@@ -8097,6 +8102,9 @@ def drain_queued_a2a(prior_seq: int) -> list:
             _others = [s for s in _linked_seqs if s != int(prior_seq)]
             if _active_prior_seqs(_others):
                 continue
+            # 放锁后到抢占前，同一 seq 可能被另一入口抢占：由原子的
+            # `... WHERE seq=? AND status='queued'` 抢占 UPDATE（rowcount==1）兜底，
+            # rowcount=0 即跳过，保证同 seq 只派发一次。
             if _claim_and_dispatch_queued(qseq, repo_key, agent_type, issue_id,
                                           payload, qinfo, prior_seq):
                 dispatched.append(qseq)
@@ -8104,8 +8112,6 @@ def drain_queued_a2a(prior_seq: int) -> list:
     except Exception as _e:
         log.warning(f"a2a queue drain: query/dispatch failed prior_seq={prior_seq}: {_e}")
         return dispatched
-    finally:
-        _A2A_DRAIN_LOCK.release()
 
 
 def reconcile_queued_a2a(repo_key: str = "") -> list:
@@ -8136,6 +8142,11 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
                     "SELECT seq, repo_key, agent_type, issue_id, payload FROM events "
                     "WHERE event_type='a2a_event' AND status='queued' ORDER BY seq ASC")
             rows = c.fetchall() or []
+    finally:
+        # 取数后立即放锁：候选判定与 `_claim_and_dispatch_queued` 的远端投递都是慢操作，
+        # 放锁后并发 reconcile/drain 由抢占 UPDATE（rowcount==1）保证同 seq 只派发一次。
+        _A2A_DRAIN_LOCK.release()
+    try:
         parsed_rows = [p for p in (_parse_queued_row(r) for r in rows) if p]
         if not parsed_rows:
             return []
@@ -8183,8 +8194,6 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
     except Exception as _e:
         log.warning(f"a2a queue reconcile failed repo={repo_key or '*'}: {_e}")
         return []
-    finally:
-        _A2A_DRAIN_LOCK.release()
 
 
 # _pool_only_local_direct（方案B/方案A self-run 兜底）已随 self-run 块一并移除
