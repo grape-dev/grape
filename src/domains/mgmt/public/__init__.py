@@ -3971,6 +3971,49 @@ def sandbox_provider_endpoint(provider_id: str) -> str:
         return str(row[0] or "") if row else ""
 
 
+def sandbox_provider_kill_config(provider_id: str) -> dict:
+    """provider 的解密 kill 配置（对账 sweeper 杀僵尸箱用）。
+
+    返回 ``{platform, endpoint, api_key, extra_config, provider_id, max_sandboxes,
+    config_errors}``；provider 不存在返回 ``{}``。api_key 在此解密为明文（与
+    ``runtime_provider_configs`` 同口径），仅进程内使用，不落日志/评论。api_key 解密失败
+    或 extra_config 解析失败按空值降级（kill 可能仍可用），失败类型进 ``config_errors``
+    交给 sweeper 记进槽位泄漏归因——此处同时告警，降级不再静默。
+    """
+    import json as _json
+
+    with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT platform, endpoint, api_key_enc, extra_config, id, max_sandboxes "
+                  "FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        row = c.fetchone()
+    if not row:
+        return {}
+    platform, endpoint, api_key_enc, extra_json, pid, max_sandboxes = row
+    config_errors: list[str] = []
+    api_key = ""
+    if api_key_enc:
+        try:
+            from src.kernel.crypto import decrypt
+            api_key = decrypt(api_key_enc)
+        except Exception as _de:  # noqa: BLE001 - 解密失败按空 key（kill 可能仍可用）
+            api_key = ""
+            config_errors.append("api_key_decrypt_failed")
+            log.warning(f"sandbox_provider_kill_config: decrypt api_key failed for "
+                        f"provider_id={provider_id}: {type(_de).__name__}")
+    try:
+        extra = _json.loads(extra_json) if extra_json else {}
+    except Exception as _je:  # noqa: BLE001
+        extra = {}
+        config_errors.append("extra_config_parse_failed")
+        log.warning(f"sandbox_provider_kill_config: parse extra_config failed for "
+                    f"provider_id={provider_id}: {type(_je).__name__}")
+    return {"platform": str(platform or ""), "endpoint": str(endpoint or ""),
+            "api_key": api_key, "extra_config": extra if isinstance(extra, dict) else {},
+            "provider_id": str(pid or provider_id),
+            "max_sandboxes": max_sandboxes,
+            "config_errors": config_errors}
+
+
 def update_sandbox_provider(provider_id: str, endpoint: str, api_key_enc: str,
                             extra_config: str, updated_by: str) -> int:
     with db_registry.cursor("mgmt") as c:
@@ -4243,22 +4286,23 @@ def sandbox_provider_capacity_rows(provider_ids=None) -> list[tuple]:
 
 
 def sandbox_template_candidates(engine_like: str) -> list[tuple]:
-    """(template_id, provider, engines, updated_at) —— engines LIKE 且启用且探测通过的行。
+    """(template_id, provider_id, engines, updated_at) —— engines LIKE 且启用且探测通过的行。
 
     原 SQL 在库里用 ORDER BY CASE provider ... 做优先级排序（依赖调用方传入的
     platform 顺序）。跨库后排序挪到调用方 Python 侧做，这里只取候选集。
+    平台名由调用方经 ``sandbox_provider_platform(provider_id)`` 解析。
     """
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT template_id, provider, engines, updated_at FROM grape_t_sandbox_templates "
+        c.execute("SELECT template_id, provider_id, engines, updated_at FROM grape_t_sandbox_templates "
                   "WHERE engines LIKE %s AND enabled=1 AND last_check_status='ok'",
                   (engine_like,))
         return [tuple(r) for r in c.fetchall()]
 
 
 def sandbox_template_provider_of(template_id: str) -> tuple:
-    """template_id → (template_id, provider)，执行链解析模板归属用。"""
+    """template_id → (template_id, provider_id)，执行链解析模板归属用。"""
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT template_id, provider FROM grape_t_sandbox_templates WHERE template_id=%s",
+        c.execute("SELECT template_id, provider_id FROM grape_t_sandbox_templates WHERE template_id=%s",
                   (template_id,))
         row = c.fetchone()
         return tuple(row) if row else ()
@@ -4274,28 +4318,34 @@ def engine_sandbox_mode(runtime_id, engine_name: str) -> tuple:
 
 
 def engine_sandbox_provider_of(runtime_id, engine_name: str, allowed_providers) -> str:
-    """该 (runtime, engine) 的 sandbox_provider，仅当它在 allowed_providers 内。"""
+    """该 engine 绑定的 provider 平台，仅当平台在 allowed_providers 内。
+
+    引擎级归属在 ``grape_t_engine_template_binding``（engine_type → provider_id），
+    平台名由 ``grape_t_sandbox_provider_config`` 解析。runtime_id 保留形参稳住调用
+    方契约——引擎级绑定本身无 runtime 维度。
+    """
     keys = [str(x) for x in (allowed_providers or []) if x]
     if not keys:
         return ""
     ph = ",".join(["%s"] * len(keys))
     with db_registry.cursor("mgmt") as c:
-        c.execute(f"SELECT sandbox_provider FROM grape_t_engine_sandbox_config "
-                  f"WHERE runtime_id=%s AND engine_name=%s AND sandbox_provider IN ({ph})",
-                  (runtime_id, engine_name, *keys))
+        c.execute(f"SELECT pc.platform FROM grape_t_engine_template_binding b "
+                  f"JOIN grape_t_sandbox_provider_config pc ON pc.id = b.provider_id "
+                  f"WHERE b.engine_type=%s AND pc.enabled=1 AND pc.platform IN ({ph}) LIMIT 1",
+                  (engine_name, *keys))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
 
 def any_engine_sandbox_provider(allowed_providers) -> str:
-    """任意一行落在 allowed_providers 内的 sandbox_provider（无 runtime 上下文时的 fallback）。"""
+    """任意启用 Provider 的 platform，仅当平台在 allowed_providers 内（无 runtime 上下文时兜底）。"""
     keys = [str(x) for x in (allowed_providers or []) if x]
     if not keys:
         return ""
     ph = ",".join(["%s"] * len(keys))
     with db_registry.cursor("mgmt") as c:
-        c.execute(f"SELECT sandbox_provider FROM grape_t_engine_sandbox_config "
-                  f"WHERE sandbox_provider IN ({ph}) LIMIT 2", tuple(keys))
+        c.execute(f"SELECT platform FROM grape_t_sandbox_provider_config "
+                  f"WHERE enabled=1 AND platform IN ({ph}) LIMIT 2", tuple(keys))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 

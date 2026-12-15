@@ -9894,6 +9894,20 @@ register_migration(
     fn=_fn_run_id_registry,
     post_check=_postcheck_run_id_registry,
 )
+# Issue #6759：同一凭据下活跃 Worker 实例与租约台账。register 逐实例登记并检测
+# 身份冲突，heartbeat 续租；注册式建表（同 #4385/#4913 判例，只进冻结老轨对存量库无效）。
+from src.domains.runtime.migrations.worker_instances_table import (
+    MIGRATION as _M_WORKER_INSTANCES,
+)
+register_migration(**_M_WORKER_INSTANCES)
+# Issue #4809：对账 sweeper 终态扫描复合索引 (state, last_refresh_at)。终态行无删除路径、
+# 随任务量单调累积，单列索引只能命中 state，下界过滤与 ORDER BY DESC 仍要回表排序；
+# 比较列被包裹（COALESCE(...) >= ?）会让索引进一步失效。取号：202612160002 已被本分支
+# issue6759-worker-instances-table 占用，顺延取 202612160003。
+from src.domains.runtime.migrations.cloud_sandboxes_state_refresh_index import (
+    MIGRATION as _M_CLOUD_SB_STATE_REFRESH_IDX,
+)
+register_migration(**_M_CLOUD_SB_STATE_REFRESH_IDX)
 def _fn_platform_webhook_declaration_columns() -> None:
     """F-C（Issue #5302）：webhook 五个声明位落平台行（唯一可写事实）。
 

@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 454,
-  "min_endpoint_count": 408,
+  "endpoint_count": 455,
+  "min_endpoint_count": 409,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "dev sync brought folded-terminal and issue-2075 contract changes; regenerate baseline artifacts to one generation",
-  "source_commit": "0ad15dfe1"
+  "change_reason": "rebase onto dev b270daab rewrote commit shas; restamp all three artifacts to the rebased generation source e6cefdc078 (first rebased business commit, footer-only, no endpoint changes)",
+  "source_commit": "e6cefdc078"
 }

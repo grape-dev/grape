@@ -27,6 +27,7 @@ except ImportError:  # pragma: no cover - worker 无 web 框架
 
 from src.kernel import db_registry
 from src.kernel.issue_ident import card_stage_for_new_issue
+from src.kernel.task_states import TERMINAL_TASK_STATUSES
 
 
 # PR #2865 QA round-8 O3（常量下沉）：用户面共享文案从 routes/chat.py 下沉到
@@ -416,7 +417,8 @@ def _active_window_s() -> int:
         return 1800
 
 
-_SANDBOX_TERMINAL_TASK_STATES = ("completed", "failed", "cancelled", "timeout_failed")
+# 任务终态词表由 kernel 单一来源派生（与 kernel 判据同源，含 blocked）
+_SANDBOX_TERMINAL_TASK_STATES = frozenset(TERMINAL_TASK_STATUSES)
 
 
 def _cloud_sandbox_open_rows(provider_ids) -> tuple[list[dict[str, Any]], str]:
@@ -10350,12 +10352,18 @@ def cancel_direct_task(seq: int) -> bool:
 
 
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
-                 repo_key_override: str = "", replay: bool = False) -> dict:
-    """事件处理管道入口（内部触发场景复用，Issue #2118 重试路径）。"""
+                 repo_key_override: str = "", replay: bool = False,
+                 defer_rate_limited: bool = False) -> dict:
+    """事件处理管道入口（内部触发场景复用，Issue #2118 重试路径）。
+
+    ``defer_rate_limited`` 原样透传实现层：收件箱消费侧按签名探测该参数来决定
+    「限流命中是延后还是丢弃」，门面少透一个参数就会让延后静默退回丢弃。
+    """
     from src.domains.runtime.pipeline.event_pipeline import run_pipeline as _impl
 
     return _impl(raw_body, headers, account=account,
-                 repo_key_override=repo_key_override, replay=replay)
+                 repo_key_override=repo_key_override, replay=replay,
+                 defer_rate_limited=defer_rate_limited)
 
 
 def run_git(args: list, token: str = "", timeout: int = 900,

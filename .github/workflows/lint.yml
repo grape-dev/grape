@@ -130,6 +130,12 @@ jobs:
         # CI 无入口，自愈五条件与 dispatch_blocked 两向断言静默回归不可见。
         run: |
           python -m pytest -q tests/runtime/test_issue_4848_sandbox_health_selfheal.py
+      - name: "Issue #6666 sandbox template provider filter regression (pytest)"
+        # 守卫不变式：模板 INSERT 的列/占位符/实参三者同序对齐，`?provider=` 查询参数
+        # 归一为 provider_id 过滤。任一退化（列错位、实参对不上、provider 维度被
+        # 凭据名/平台名顶替）时本 step 变红。
+        run: |
+          python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.
@@ -354,6 +360,13 @@ jobs:
         # 本步骤与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_6063_platform_assets_no_pr.py
+      - name: Cloud sandbox asset decoupling + idempotent repo ensure regression (issue #5452)
+        # Issue #5452 复审 REQ-D15：平台资产（skill/project-info/knowledge）迁出 repo 根、
+        # 幂等 ensure_repo 的失败传染语义（REQ-D08：分支切换/迁移失败必须显式失败）、
+        # 遗留资产原子迁移与 bootstrap 结构化日志，此前只在本地跑；纳入门禁后改坏即变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5452_asset_decoupling.py \
+                            tests/runtime/test_cubesandbox.py
       - name: Claim health gate lock discipline regression
         # 认领健康闸的口径（锁外判定、每轮一次、按引擎 TTL 缓存、异常 fail-closed）只靠
         # 行为用例守护：没有 CI 入口时，把判定重新放回 db_lock 内也照样全绿。
@@ -942,6 +955,14 @@ jobs:
                             tests/runtime/test_sandbox_manifest_drift.py \
                             tests/runtime/test_sandbox_endpoint_capability_gate.py \
                             tests/runtime/test_sandbox_write_route_invariants.py
+      - name: "Sandbox template provider_id consumer regression (issue #6783)"
+        # PR #3770 复审 F2（REQ-D15）：新增的消费方回归用例此前只在本地跑过。本 job
+        # 逐文件列举 pytest step、无全量 `pytest tests/` 兜底，未登记即 CI 零命中，
+        # 「candidates 第二列是 provider_id、调用方须解析回 platform」被改坏不会变红。
+        # tests/sandbox_contract 守卫已由上方 #5124 step 的目录入口覆盖，这里只补
+        # 该运行时文件入口；命令与 PR 描述「测试」段同一，用例数可复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6783_sandbox_template_provider_id.py
       - name: "Sandbox platform buttons manifest regression (issue #5124)"
         # 同上：前端平台按钮从 MANIFEST 派生，回到硬编码即红；此前无 CI 入口。
         run: node tests/js/test_sandbox_platform_buttons_manifest.js
@@ -1469,3 +1490,16 @@ jobs:
           python -m pytest -q tests/runtime/test_usage_dispatch.py
           python -m pytest -q tests/runtime/test_usage_collect_acp_feed.py
           python -m pytest -q tests/runtime/test_probe_dispatch.py
+      - name: "Silent timeout recovery / sandbox orphan sweep (issue #4809, PR #2446)"
+        # PR #2446：#4809 终态回执核验 + 双向对账 sweeper 套件此前只在本地跑，
+        # 无 CI 入口——desync 误杀豁免（stale/kill_failed/同 task 新 open 箱）、
+        # 扫描 SQL state 过滤 + created_at DESC 窗口、真实配置杀箱链路任一回归
+        # 都会静默（误杀真实在跑任务/漏扫最新孤儿）。与 PR 描述「测试」段同一组命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4809_silent_timeout_recovery.py
+      - name: "Same-credential worker identity conflict / lease regression (issue #6759)"
+        # Issue #6759：同凭据多 Worker 身份冲突诊断与实例租约台账套件此前只在本地跑，
+        # 本 job 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中——实例键派生、
+        # 注册冲突回包、租约续期/过期清理与活跃实例查询面任一回归都无人发现。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6759_worker_identity_conflict.py

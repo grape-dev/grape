@@ -391,6 +391,7 @@ EXPECTED_PUBLIC = {
     # Issue #5326：引擎级「是否参与广播」开关（同族 tags_set / max_concurrent_set 一并锁契约）
     "runtime_broadcast_set": ("put", "/api/runtime/runtimes/{runtime_id}/broadcast"),
     "runtime_credential_tasks": ("get", "/api/runtime/credentials/{cid}/tasks"),
+    "runtime_credential_worker_instances": ("get", "/api/runtime/credentials/{cid}/worker-instances"),
     "runtime_engine_onboarding": ("get", "/api/runtime/engine-onboarding"),
     "runtime_event_bus": ("get", "/api/runtime/admin/event-bus"),
     "runtime_machine_health": ("get", "/api/runtime/admin/machine-health"),

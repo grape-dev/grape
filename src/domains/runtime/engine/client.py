@@ -8,6 +8,7 @@ from src.domains.runtime.engine.runtime_id_guard import (
 )
 from src.kernel.env_values import env_int
 from src.kernel.sandbox_status_metrics import record_failure as _record_sandbox_status_failure
+from src.kernel.sandbox_orphan import terminal_ack_ok
 
 log = logging.getLogger("devops-bot")
 
@@ -479,16 +480,39 @@ class RuntimeClient:
                 delay = min(delay * 2, 64)
                 attempt += 1
 
+    def _worker_instance_identity(self) -> dict:
+        """Identity this Worker process reports to the server (Issue #6759).
+
+        A credential is shared by every Worker started with the same token; the
+        host + working-directory key lets the server tell those instances apart and
+        name them when they overwrite each other's device/engine registration.
+        """
+        cached = getattr(self, "_worker_instance_identity_cache", None)
+        if cached:
+            return cached
+        try:
+            from src.domains.runtime.engine.worker_instances import local_instance_identity
+            identity = local_instance_identity()
+        except Exception as _e:
+            log.debug(f"worker instance identity unavailable: {_e}")
+            return {}
+        self._worker_instance_identity_cache = identity
+        return identity
+
     async def register(self, runtimes: list[dict], device_name: str = "",
                        cli_version: str = "", local_skills: list[dict] | None = None,
                        provider: str = "") -> tuple[list[int], str]:
         payload = {"device_name": device_name, "cli_version": cli_version,
                    "runtimes": attach_env_visibility(runtimes)}
+        payload.update(self._worker_instance_identity())
         if local_skills is not None:
             payload["local_skills"] = local_skills
         if provider:
             payload["provider"] = provider
         data = await self._request("POST", "/api/runtime/register", payload)
+        for _conflict in ((data or {}).get("instance_conflicts") or []):
+            if isinstance(_conflict, dict) and _conflict.get("message"):
+                log.warning("worker_identity_conflict: " + str(_conflict["message"]))
         if not data:
             return [], ""
         _detail = [r for r in (data.get("runtimes") or []) if isinstance(r, dict)]
@@ -754,6 +778,7 @@ class RuntimeClient:
             return None
         runtime_ids = _valid_ids
         payload = {"runtime_ids": runtime_ids}
+        payload.update(self._worker_instance_identity())
         if log_lines:
             payload["log_lines"] = log_lines
         if metrics:
@@ -954,6 +979,8 @@ class RuntimeClient:
         # Issue #5281：task_errors 为引擎 turn/stream 级 error 帧（一手失败证据），
         # 服务端据此写 failure_info.message（优先于 result_text 进度叙述）；旧服务端
         # 忽略未知字段，兼容。
+        # Issue #4809：v2 也做业务回执核验——HTTP 200 但 status=error（写库异常）不得当 ack，
+        # 否则补报队列会提前出队 → 终态静默丢失。
         _errs = clip_task_errors(task_errors)
         _uid = (engine_uid or "").strip().lower()
         if _uid and self._v2_enabled:
@@ -966,18 +993,20 @@ class RuntimeClient:
                  # Issue #5370：worker 侧「拒绝写 ∧ 无 git 改动」判定结果；旧服务端
                  # 忽略未知字段，向后兼容。
                  "write_denied": bool(write_denied)}, retries=1)
-            if status == 200:
+            if status == 200 and terminal_ack_ok(data):
                 return data or {}
             if self._is_blank_not_found(status, data, text):
                 self._v2_enabled = False
+            # 200 但业务未确认落地 → 继续走 v1，由 v1 回执核验兜底
             # uid 失效（403 MISMATCH/404）→ 回退 v1 口径（按 runtime_id 归属，语义不丢）
-        return await self._request("POST", f"/api/runtime/tasks/{task_id}/complete",
+        data = await self._request("POST", f"/api/runtime/tasks/{task_id}/complete",
                                    {"result_text": result_text, "exit_code": exit_code,
                                     "session_id": session_id, "work_dir": work_dir,
                                     "engine": engine, "run_token": run_token,
                                     "task_errors": _errs,
                                     "write_denied": bool(write_denied)}, retries=4,
                                    error_sink=error_sink)
+        return data if terminal_ack_ok(data) else None
 
     async def fail(self, task_id: str, error: str, exit_code: int = -1, run_token: str = "",
                    engine_uid: str = "", error_sink: dict | None = None,
@@ -989,6 +1018,7 @@ class RuntimeClient:
         # 服务端回填 task_errors / failure_info；旧服务端忽略未知字段，兼容。
         # Issue #6445：无 assistant 文本的失败没有可读文案承载分类，error 帧随之透传
         # 结构化 error_kind，服务端据此判 provider 空响应恢复。
+        # Issue #4809：v2 业务回执核验（200 + status=error 不得当 ack）。
         _errs = clip_task_errors(task_errors)
         _uid = (engine_uid or "").strip().lower()
         if _uid and self._v2_enabled:
@@ -997,15 +1027,16 @@ class RuntimeClient:
                 {"error": error, "exit_code": exit_code, "run_token": run_token,
                  "engine_uid": _uid, "error_code": error_code or "",
                  "task_errors": _errs}, retries=1)
-            if status == 200:
+            if status == 200 and terminal_ack_ok(data):
                 return data or {}
             if self._is_blank_not_found(status, data, text):
                 self._v2_enabled = False
-        return await self._request("POST", f"/api/runtime/tasks/{task_id}/fail",
+        data = await self._request("POST", f"/api/runtime/tasks/{task_id}/fail",
                                    {"error": error, "exit_code": exit_code, "run_token": run_token,
                                     "error_code": error_code or "",
                                     "task_errors": _errs}, retries=4,
                                    error_sink=error_sink)
+        return data if terminal_ack_ok(data) else None
 
     async def requeue(self, task_id: str, force: bool = False, run_token: str = "",
                       queue_wait: str = ""):

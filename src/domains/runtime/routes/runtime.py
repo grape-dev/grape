@@ -30,6 +30,7 @@ from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate
 
 from src.api.time_utils import normalize_event_time
 from src.kernel.session_manager import db, db_lock
+from src.kernel.sandbox_states import LIVE_SANDBOX_STATES
 from src.domains.runtime.engine import service
 # Issue #3396：角色标签值域唯一来源 = engine_select.KNOWN_AGENT_ROLES（Issue #955 角色全集）。
 # 本模块不再维护第二份字面量：两份不同步会让新角色被静默过滤/误折叠。
@@ -958,6 +959,12 @@ class RuntimeRegBody(BaseModel):
     cli_version: str = ""
     runtimes: list[dict] = []
     local_skills: list[dict] = []
+    # Issue #6759：Worker 进程身份（register/heartbeat 同源）。旧 worker 不传 →
+    # 回退 device_name 作实例键，行为不变。
+    instance_id: str = ""
+    host_name: str = ""
+    workdir: str = ""
+    pid: int = 0
 
 
 class RuntimeInfo(BaseModel):
@@ -1010,6 +1017,12 @@ class HeartbeatBody(BaseModel):
     codearts_tasks_residual_bytes: float | None = None
     log_lines: list[LogLineBody] = []
     probe_results: dict = {}
+    # Issue #6759：续租活跃 Worker 实例（缺省=旧 worker，不续租）。
+    instance_id: str = ""
+    device_name: str = ""
+    host_name: str = ""
+    workdir: str = ""
+    pid: int = 0
 
 
 def _merge_workspace_identity(task: dict, identity: dict | None) -> bool:
@@ -1173,18 +1186,59 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
     多 worker 注册同名引擎并存，互不覆盖 cli_path/version/credential_id。
     """
     registered = []
+    # Issue #6759：本次注册若与同凭据下其它活跃实例冲突，随回包下发诊断提示
+    # （worker 侧据此在自身日志打印设备名/工作目录，不再只藏在服务端日志里）。
+    instance_conflicts: list[dict] = []
     client_ip = _client_ip(request)
     with db_lock:
         c = db.cursor()
         # Issue #417：鉴权（_auth_credential）在 db_lock 外，吊销与注册存在竞态——
         # 鉴权通过后凭据被 revoke 物理删除，此处会以失效 credential_id 重新 INSERT
         # agent_runtimes（已吊销设备被残留 worker 复活）。锁内复核凭据仍存在且 active。
-        c.execute("SELECT id FROM runtime_credentials WHERE id=? AND status='active'", (credential_id,))
-        if not c.fetchone():
+        c.execute("SELECT id, device_name, name FROM runtime_credentials "
+                  "WHERE id=? AND status='active'", (credential_id,))
+        cred_ident = c.fetchone()
+        if not cred_ident:
             raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
-        # 回填 device_name + 来源 IP
+        # Issue #6759：登记本次注册为活跃实例并续租，识别「同一稳定身份被多实例占用」。
+        # 实例台账以 credential_uid 为稳定引用（不用会随表重建失效的行 id）；
+        # 台账缺表（滚动升级窗口）不阻断注册主链路。
+        from src.domains.runtime.public import ensure_credential_uid as _ensure_cred_uid
+        _cred_uid = _ensure_cred_uid(credential_id, c)
+        _tracked: dict = {}
+        if _cred_uid:
+            try:
+                from src.domains.runtime.engine import worker_instances as _winst
+                _tracked = _winst.record_registration(
+                    c, _cred_uid, cred_ident[2] or "",
+                    instance_id=body.instance_id, device_name=body.device_name,
+                    host_name=body.host_name, workdir=body.workdir, pid=body.pid)
+            except Exception as _wi_e:
+                log.warning(f"runtime_register: worker instance tracking skipped "
+                            f"credential={credential_id}: {_wi_e}")
+        _conflict = (_tracked or {}).get("conflict")
+        if _conflict:
+            instance_conflicts.append(_conflict)
+            log.warning("worker_identity_conflict: " + json.dumps(
+                _conflict, ensure_ascii=False))
+        # 回填 device_name + 来源 IP。同凭据有多活跃实例时保留既有设备名作为稳定标识，
+        # 不因后注册实例的 device_name 静默切换执行环境（改名/覆盖在此显式记录）。
+        _existing_dev = (cred_ident[1] or "").strip()
+        _new_dev = (body.device_name or "").strip()
+        _now_iso = datetime.now(timezone.utc).isoformat()
+        if _existing_dev and _new_dev and _existing_dev != _new_dev and _conflict:
+            log.warning("worker_device_name_conflict: " + json.dumps({
+                "event": "worker_device_name_conflict", "credential_uid": _cred_uid,
+                "credential_name": cred_ident[2] or "",
+                "kept_device_name": _existing_dev, "rejected_device_name": _new_dev,
+                "workdir": body.workdir,
+                "active_instances": (_conflict or {}).get("active_instances", []),
+            }, ensure_ascii=False))
+            _dev_to_write = _existing_dev
+        else:
+            _dev_to_write = _new_dev or _existing_dev
         c.execute("UPDATE runtime_credentials SET device_name=?, last_seen_at=?, last_ip=? WHERE id=?",
-                  (body.device_name, datetime.now(timezone.utc).isoformat(), client_ip, credential_id))
+                  (_dev_to_write, _now_iso, client_ip, credential_id))
         # 凭据作用域决定 runtime 归属：user scope 的个人 worker 注册为 user scope + owner_id；
         # repo scope 用凭据行 owner_id（仓库全名），否则 set_chat_config / Engines 视图的
         # scope 判定失效（个人/仓库级引擎永远选不中，见 engine-selection §7.1）
@@ -1223,7 +1277,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
         # 本域 public 一份；此前绕 mgmt.user.db 属跨域 import 别域内部模块。
         from src.domains.runtime.public import ensure_credential_uid, rebase_engine_uid_references
         from src.kernel.engine_uid import derive_engine_uid, cloud_anchor_from_runtime_info
-        _cred_uid = ensure_credential_uid(credential_id, c)
+        if not _cred_uid:
+            _cred_uid = ensure_credential_uid(credential_id, c)
         skills_by_name = {}
         for ls in body.local_skills or []:
             eng = (ls.get("engine") or "").strip().lower()
@@ -1598,7 +1653,10 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 probe_url = _storage.temporary_url(_row[0], expires=int(os.environ.get("RUNTIME_PROBE_URL_TTL", "300")))
     except Exception:
         pass
-    return {"runtimes": registered, "server_url": _server_url(), "probe_url": probe_url}
+    _resp = {"runtimes": registered, "server_url": _server_url(), "probe_url": probe_url}
+    if instance_conflicts:
+        _resp["instance_conflicts"] = instance_conflicts
+    return _resp
 
 
 @router.post("/heartbeat")
@@ -1683,6 +1741,21 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 _vals.append(_ca_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
+        # Issue #6759：心跳续租本实例，避免仅靠（可能跳过未变化引擎的）周期注册导致
+        # 活跃实例租约提前过期；实例行缺失时不由心跳重建（注册缺失不应被心跳掩盖）。
+        if body.instance_id or body.workdir or body.host_name:
+            try:
+                from src.domains.runtime.public import ensure_credential_uid as _ensure_hb_uid
+                from src.domains.runtime.engine import worker_instances as _winst_hb
+                _hb_cred_uid = _ensure_hb_uid(credential_id, c)
+                if _hb_cred_uid:
+                    _winst_hb.renew_instance(
+                        c, _hb_cred_uid, instance_id=body.instance_id,
+                        device_name=body.device_name, host_name=body.host_name,
+                        workdir=body.workdir, pid=body.pid)
+            except Exception as _wi_hb_e:
+                log.warning(f"runtime_heartbeat: worker instance lease renew skipped "
+                            f"credential={credential_id}: {_wi_hb_e}")
         if body.runtime_ids:
             ph = ",".join("?" for _ in body.runtime_ids)
             c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=? WHERE id IN ({ph}) AND credential_id=?",
@@ -4325,6 +4398,37 @@ def list_credential_tasks(cid: int, user: dict = Depends(require_no_session_toke
         return {"tasks": tasks}
 
 
+@router.get("/credentials/{cid}/worker-instances", operation_id="runtime_credential_worker_instances", summary="Active worker instances by credential", description="Worker instances currently holding a lease under one credential (Issue #6759). Operators and dispatch read which hosts/workdirs/pids share the credential, so a same-credential identity conflict is visible without scanning Worker or server logs.")
+def list_credential_worker_instances(cid: int, user: dict = Depends(require_no_session_token)):
+    """同一凭据当前的活跃 Worker 实例（Issue #6759 REQ-C2 平台侧查询面）。
+
+    注册/心跳写入实例台账（worker_instances），此端点按凭据读出仍持租约的实例，
+    让运维与派发侧判断「谁在共用该凭据」，不必翻 Worker/服务端日志。凭据 uid 是
+    实例台账的稳定引用；从未注册过（无 uid）的凭据返回空列表。
+    """
+    vis = load_user_visibility(user)
+    if not (bool(vis.get("admin")) or cid in vis["credential_ids"]):
+        raise HTTPException(status_code=403,
+                            detail={"code": 403, "message": "credential not visible to caller"})
+    from src.domains.runtime.engine import worker_instances as _winst
+    with _domain_cursor("runtime") as c:
+        c.execute("SELECT credential_uid, name FROM runtime_credentials WHERE id=?", (cid,))
+        row = c.fetchone()
+        if not row:
+            raise HTTPException(status_code=404,
+                                detail={"code": 404, "message": "credential not found"})
+        cred_uid = (row[0] or "").strip()
+        cred_name = row[1] or ""
+        instances = _winst.active_instances(c, cred_uid) if cred_uid else []
+    return {
+        "credential_id": cid,
+        "credential_uid": cred_uid,
+        "credential_name": cred_name,
+        "count": len(instances),
+        "active_instances": instances,
+    }
+
+
 def _server_url() -> str:
     try:
         # Issue #471 E1（QA 建议）：register 响应的 server_url 是 worker 回连地址
@@ -5460,11 +5564,17 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
 
     - state=killed → UPDATE state='killed'（P2-14：不 DELETE，防 fire-and-forget 乱序复活）
     - 新沙箱创建 → 同 task_id 旧 running/creating 标 stale
-    - INSERT OR IGNORE + UPDATE（killed 保护）
+    - INSERT OR IGNORE + UPDATE（只推进 live 行）
     """
     _task_user_id = _check_task_access(task_id, cred)
     _now = datetime.now(timezone.utc).isoformat()
     _created = False
+    _applied = False
+    _ledger_state = ""
+    # live 词表取 kernel 单一来源：creating/running 之外的状态（killed/lost/stale/
+    # orphaned/kill_failed）都不由 status 上报推进。
+    _live_states = tuple(sorted(LIVE_SANDBOX_STATES))
+    _ph_live = ",".join("?" * len(_live_states))
     # 表 owner=runtime（configs/table_ownership.json）。本端点在 runtime 域进程内运行，
     # 写走进程主库即属主库，不做跨域写；读侧（列表/kill/计数）才需按域解析兜底历史落库。
     try:
@@ -5482,7 +5592,7 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
                 )
                 db.commit()
             _record_lifecycle_event_safely(task_id, body, _now, created=False)
-            return {"status": "ok"}
+            return {"status": "ok", "applied": True, "state": "killed"}
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -5502,24 +5612,36 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
             )
             _created = c.rowcount == 1
             # 模板/引擎快照列不随 UPDATE 覆盖（建箱时固化；老上报无值时补写）
+            # 状态保护：只允许推进 live 行（creating/running）。非 live 的 killed / lost /
+            # stale / orphaned / kill_failed 都是已终结或杀箱待重试，worker 的无条件续租会把
+            # 它们写回 running——强杀失败写下的 kill_failed 行被续租复活后，sweeper 的重试
+            # 杀箱失去对象（CS7-10）。词表取 kernel 单一来源，新增状态自动覆盖。
             c.execute(
                 "UPDATE grape_t_cloud_sandboxes SET provider=?, state=?, last_refresh_at=?, agent_installed=?, "
                 "template_id=CASE WHEN template_id='' THEN ? ELSE template_id END, "
                 "template_name=CASE WHEN template_name='' THEN ? ELSE template_name END, "
                 "engine_type=CASE WHEN engine_type='' THEN ? ELSE engine_type END, "
                 "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
-                "WHERE sandbox_id=? AND state != 'killed'",
+                f"WHERE sandbox_id=? AND state IN ({_ph_live})",
                 (body.provider, body.state, _now, body.agent_installed,
                  body.template_id, body.template_name, body.engine_type,
-                 body.error or "", body.error or "", body.sandbox_id),
-            )
+                 body.error or "", body.error or "", body.sandbox_id) + _live_states)
+            _applied = int(getattr(c, "rowcount", 0) or 0) > 0
+            # 回读生效状态交给调用方（续租侧据此判断本轮上报是否被台账拒绝）。
+            c.execute("SELECT state FROM grape_t_cloud_sandboxes WHERE sandbox_id=?",
+                      (body.sandbox_id,))
+            _row = c.fetchone()
+            _ledger_state = str((_row[0] if _row else "") or "")
             db.commit()
     except Exception as e:
         log.warning(f"sandbox-status write failed: {e}")
         return {"status": "error", "detail": str(e)}
+    if not _applied:
+        log.warning(f"sandbox-status: report not applied for {body.sandbox_id}: "
+                    f"ledger state={_ledger_state or '-'} (only live rows advance)")
     # Issue #5432：平台侧生命周期事件采集（在台账写成功后落，失败不阻断上报）。
     _record_lifecycle_event_safely(task_id, body, _now, created=_created)
-    return {"status": "ok"}
+    return {"status": "ok", "applied": _applied, "state": _ledger_state}
 
 
 def _record_lifecycle_event_safely(task_id: str, body, now: str, *, created: bool = False):

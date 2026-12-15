@@ -3266,9 +3266,6 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             except Exception as e:
                 log.warning(f"{label}cloud sandbox refresh failed: {e}")
 
-    _refresh_thread = _threading.Thread(target=_refresh_loop, daemon=True)
-    _refresh_thread.start()
-
     # 从 proc_env 补充仓库参数（manager.prepare 没传这些）
     # 平台必须来自带前缀的 REPO_KEY：REPO_FULL_NAME 是剥前缀裸名（runbook 用），
     # 单独用它会让 parse_repo_key 默认 provider=gitcode（gitee 仓被 clone 到 gitcode.com，
@@ -3317,10 +3314,20 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 username=_clone_username,
             )
         except Exception as e:
-            log.warning(f"{label}cloud sandbox repo clone failed: {e}")
+            # Issue #5452 复审 F1：repo ensure 失败（如工作分支切换失败）必须显式失败，
+            # 禁止只 warning 后让沙箱在旧分支上继续执行（状态静默）。
+            log.error(f"{label}cloud sandbox repo ensure failed: {e}")
+            yield ("done", {"exit_code": -1, "text": "", "oc_session_id": session_id,
+                            "errors": [f"repo ensure failed: {e}"], "stderr": ""})
+            return
 
     # skill 下载已由 DefaultMaterializer → SkillMaterializer 在 cloud_worker 外层完成
     # {{SKILL_DIR}} 替换也已在 cloud_worker 外层完成
+
+    # 续租线程在 repo/资产就绪之后启动：ensure 失败的上方早退不经过任何 cleanup，
+    # 线程一旦先启动就会每 180s 对着已 kill 的箱 refresh，在长驻 worker 上累积。
+    _refresh_thread = _threading.Thread(target=_refresh_loop, daemon=True)
+    _refresh_thread.start()
 
     # 修正 cwd 为沙箱内路径
     if sandbox.repo_dir:
@@ -3551,7 +3558,10 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
 
             # 2. 传 prompt 和 cwd 给 wrapper（通过环境变量，避免 argv 长度限制 + shell 转义）
             _safe_env["GRAPE_TASK_PROMPT"] = prompt
-            _safe_env["GRAPE_TASK_CWD"] = cwd or "/home/user/repo"
+            # Issue #5452 复审 F5：repo 目录缺省值统一取 asset_paths.REPO_DIR
+            # （单一事实源），不再散落字面量。
+            from src.domains.runtime.agents.materializer.asset_paths import REPO_DIR as _ASSET_REPO_DIR
+            _safe_env["GRAPE_TASK_CWD"] = cwd or _ASSET_REPO_DIR
             _safe_env["GRAPE_TASK_TIMEOUT"] = str(max_exec_seconds)
             backend.pty_prepare_env(_safe_env, session_id)
 
