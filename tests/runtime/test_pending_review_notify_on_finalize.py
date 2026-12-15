@@ -138,3 +138,48 @@ def test_second_finalize_does_not_renotify():
     assert first == "pending_review", first
     assert second == "noop:pending_review", second
     assert len(calls) == 1, calls
+
+def test_summary_takes_final_node_conclusion_not_later_events():
+    """正文取末棒自己的结论：末节点之后更高 seq 的其它 agent 事件不得顶替。"""
+    _seed()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO events (repo_key, issue_id, event_type, agent_type, status, "
+            "structured_output, payload) VALUES (?,?,?,?,?,?,?)",
+            (_REPO, f"#{_NUM}", "a2a_event", "qa", "completed",
+             json.dumps({"conclusion": "QA 复核：另一条非末棒结论"}, ensure_ascii=False),
+             json.dumps({"pull_request": {"number": 9}})))
+        db.commit()
+    calls = []
+    _res = _finalize_with_notify_spy(calls)
+    assert _res == "pending_review", _res
+    assert len(calls) == 1, calls
+    _rp, _refs = calls[0][2], calls[0][3]
+    assert _CONCLUSION in _rp, _rp
+    assert "另一条非末棒结论" not in _rp, _rp
+    assert _refs == "PR #1", _refs
+
+
+def test_qa_gate_blocked_schedules_notify_once():
+    """QA 门禁拦截同样要触达：命中 blocked 时调度一次，重复收口不再重发。"""
+    _seed()
+    calls = []
+
+    def _spy(repo_key, issue_number, review_points="", references=""):
+        calls.append((repo_key, issue_number, review_points, references))
+
+    import src.domains.runtime.issues_center as _ic_core
+    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+            patch("src.api.qa_gate.gate_or_annotate",
+                  return_value={"blocked": True, "event_seq": 1}), \
+            patch.object(_ic_core, "_schedule_pending_review_notify", _spy):
+        first = _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
+        second = _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
+
+    assert first == "qa_failed_blocked", first
+    # 第二次进入时 stage 已是 pending_review，不再属于「末节点收口」——无论返回什么，
+    # 通知都不得重发
+    assert second != "qa_failed_blocked", second
+    assert len(calls) == 1, calls
+    assert "QA 门禁" in calls[0][2], calls[0][2]
