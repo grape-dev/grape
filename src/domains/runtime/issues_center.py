@@ -1408,7 +1408,10 @@ def _resume_issue_rows(repo_key: str, issue_number: int, from_statuses: tuple,
             if new_stage:
                 _target_stage = new_stage
                 _target_owner = new_owner or _owner
-            elif fallback_pending_review_stage and _stage == "pending_review":
+            elif fallback_pending_review_stage and _stage in ("pending_review", "awaiting_input"):
+                # 等待澄清态（stage=awaiting_input）恢复后阶段必须回到 owner 节点：只翻 status 时
+                # 阶段仍停在 awaiting_input，而 _STAGE_EVENT_AGENT_MAP 没有该列，评论恢复后照旧
+                # no route 跳过。
                 _target_stage = _resume_stage(_owner)
             if _target_stage:
                 c.execute(

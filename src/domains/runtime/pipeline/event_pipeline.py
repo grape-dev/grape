@@ -3513,7 +3513,9 @@ def resolve_issue_id(payload: dict) -> str:
     obj = payload.get("issue", {})
     if isinstance(obj, dict):
         if _family != "pr" and not obj.get("pull_request"):
-            num = obj.get("number", obj.get("iid", ""))
+            # GitCode Note Hook 把 issue 号放在 issue.iid，同时把 issue.number 显式写成 null；
+            # 键存在时 dict.get 返回 None 而不是默认值，编号会读空（Issue #6570）。
+            num = obj.get("number") or obj.get("iid") or ""
             if num:
                 return _norm_issue_id(num)
     # Issue #89: 非 PR 事件优先查 object_attributes（当前 Issue 编号）
@@ -3522,7 +3524,7 @@ def resolve_issue_id(payload: dict) -> str:
     if not _is_pr:
         obj = payload.get("object_attributes", {})
         if isinstance(obj, dict):
-            num = obj.get("number", obj.get("iid", obj.get("noteable_iid", "")))
+            num = obj.get("number") or obj.get("iid") or obj.get("noteable_iid") or ""
             if num:
                 return _norm_issue_id(num)
     # PR payload 中显式关联的 issues 列表（GitCode pull_request_*）：
@@ -3535,6 +3537,19 @@ def resolve_issue_id(payload: dict) -> str:
             return _max
     # PR 事件的 object_attributes 不查（其 iid 是 PR 号，会误当 issue_id）
     return ""
+
+
+def _comment_issue_ident(payload: dict) -> str:
+    """评论事件的 issue 编号（单一口径）。
+
+    GitCode Note Hook 把 issue 号只放在 ``issue.iid``（object_attributes 的 iid/number/
+    noteable_iid 与 issue.number 全为空），手写字段链会读成空串。走 ``resolve_issue_id``
+    让评论指令与主路由共用同一套编号解析。
+    """
+    try:
+        return str(resolve_issue_id(payload) or "").lstrip("#")
+    except Exception:
+        return ""
 
 
 def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") -> str:
@@ -4940,11 +4955,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _note_lower = _note.lower().strip()
             _issue_num = ""
             try:
-                # GitCode Note Hook 的 issue 号在 noteable_iid（iid 是评论自身的 id，非 issue 号）——
-                # 与 resolve_issue_id（对齐 noteable_iid）语义一致，漏读会导致恢复/指令永不到达
-                # （issue-comment-resume-outbound-ledger-fix-design.md RC-B）
-                _issue_num = str(_oa.get("iid") or _oa.get("number") or _oa.get("noteable_iid")
-                                 or (_payload.get("issue", {}) or {}).get("number") or "").lstrip("#")
+                # 编号解析与主路由同源（resolve_issue_id），不再手写字段链：GitCode Note Hook
+                # 只在 issue.iid 给出号，手写链读成空串会把 /done /cancel /resume 与「澄清回复
+                # 自动恢复」整段静默跳过，随后按 stage 路由 no route。
+                _issue_num = _comment_issue_ident(_payload)
             except Exception:
                 pass
             if is_native_issue_ident(_issue_num):
