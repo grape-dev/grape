@@ -1040,6 +1040,74 @@ def _persist_score(data: dict):
 
 # ===== 公共接口 =====
 
+# ===== Issue #6864 审查整改（CS1-14 / CS3-02 / CS3-01）=====
+# 读档列集单点定义：主查询与缺列降级查询共用一份，新增列只改这里，
+# 避免「主查询加列、降级路径漏改」再次 1054 落回现算风暴。
+_SCORE_READ_COLS = (
+    "health_score", "total_tasks", "failed_tasks", "completed_tasks",
+    "consecutive_failures", "failure_rate", "last_status", "window_days",
+    "updated_at", "failed_tasks_effective", "last_failure_at",
+    "zero_delivery_tasks",
+)
+# 存量库未迁移（Issue #498 之前的列集）= 主列集的前 9 列。
+_SCORE_READ_COLS_LEGACY = _SCORE_READ_COLS[:9]
+# 缺列判定缓存：命中一次就短期直读旧列集，不再每次读都先打一条注定 1054 的 SELECT。
+# 取 300s：迁移落库通常几分钟内完成，过期后自动回到主列集，不会永久停留在降级态。
+_LEGACY_READ_TTL_SECONDS = 300
+_legacy_read_until = 0.0
+_legacy_read_lock = threading.Lock()
+
+
+def _is_missing_column_error(e: BaseException) -> bool:
+    """仅缺列错误走降级读（MySQL 1054 Unknown column / SQLite no such column）。"""
+    args = getattr(e, "args", None)
+    if args and isinstance(args[0], int) and args[0] == 1054:
+        return True
+    text = str(e).lower()
+    return "unknown column" in text or "no such column" in text
+
+
+def _legacy_read_active() -> bool:
+    with _legacy_read_lock:
+        return time.time() < _legacy_read_until
+
+
+def _mark_legacy_read(reason: str) -> None:
+    """登记缺列降级窗口，并按 TTL 限频打一条 WARNING（每窗口最多一条）。"""
+    global _legacy_read_until
+    with _legacy_read_lock:
+        if time.time() < _legacy_read_until:
+            return
+        _legacy_read_until = time.time() + _LEGACY_READ_TTL_SECONDS
+    log.warning(
+        f"health_scorer: runtime_health_scores missing column, degrade to legacy "
+        f"column set for {_LEGACY_READ_TTL_SECONDS}s ({reason})")
+
+
+def _score_row_to_dict(runtime_id: int, row, cols=_SCORE_READ_COLS) -> dict:
+    """按列集把一行映射成读档 dict；旧列集缺的新列取 0/空（与写侧降级同口径）。"""
+    raw = dict(zip(cols, row))
+    data = {
+        "runtime_id": runtime_id,
+        "health_score": raw.get("health_score"),
+        "total_tasks": raw.get("total_tasks"),
+        "failed_tasks": raw.get("failed_tasks"),
+        "completed_tasks": raw.get("completed_tasks"),
+        "consecutive_failures": raw.get("consecutive_failures"),
+        "failure_rate": raw.get("failure_rate"),
+        "last_status": raw.get("last_status") or "",
+        "heartbeat_alive": None,   # 读档不含实时心跳；失联判定由定时扫描落表
+        "window_days": raw.get("window_days"),
+        "updated_at": raw.get("updated_at") or "",
+        "failed_tasks_effective": int(raw.get("failed_tasks_effective") or 0),
+        "last_failure_at": raw.get("last_failure_at") or "",
+        "zero_delivery_tasks": int(raw.get("zero_delivery_tasks") or 0),
+    }
+    data.update(_derive_health_flag(data))
+    data.update(_session_fields(runtime_id))
+    return data
+
+
 def get_health_score(runtime_id: int, force_refresh: bool = False,
                      allow_compute: bool = True) -> dict | None:
     """获取单个引擎的健康度数据。
@@ -1059,72 +1127,45 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     if not runtime_id:
         return _empty_score(0)
     if not force_refresh:
+        # 缺列降级窗口内直接读旧列集：不再每次都先打一条注定 1054 的主查询
+        # （Issue #6864 审查 CS3-01：读放大一倍 + 缺列状态被静默长期化）。
+        _use_legacy = _legacy_read_active()
+        _cols = _SCORE_READ_COLS_LEGACY if _use_legacy else _SCORE_READ_COLS
         try:
             with _lock():
                 c = _db().cursor()
                 c.execute(
-                    "SELECT health_score, total_tasks, failed_tasks, completed_tasks, "
-                    "consecutive_failures, failure_rate, last_status, window_days, updated_at, "
-                    "failed_tasks_effective, last_failure_at, zero_delivery_tasks "
-                    "FROM runtime_health_scores WHERE runtime_id=?",
+                    "SELECT " + ", ".join(_cols) +
+                    " FROM runtime_health_scores WHERE runtime_id=?",
                     (runtime_id,))
                 row = c.fetchone()
             if row:
-                data = {
-                    "runtime_id": runtime_id,
-                    "health_score": row[0],
-                    "total_tasks": row[1],
-                    "failed_tasks": row[2],
-                    "completed_tasks": row[3],
-                    "consecutive_failures": row[4],
-                    "failure_rate": row[5],
-                    "last_status": row[6] or "",
-                    "heartbeat_alive": None,   # 读档不含实时心跳；失联判定由定时扫描落表
-                    "window_days": row[7],
-                    "updated_at": row[8] or "",
-                    "failed_tasks_effective": int(row[9] or 0),
-                    "last_failure_at": row[10] or "",
-                    "zero_delivery_tasks": int(row[11] or 0) if len(row) > 11 else 0,
-                }
-                data.update(_derive_health_flag(data))
-                data.update(_session_fields(runtime_id))
-                return data
+                return _score_row_to_dict(runtime_id, row, _cols)
         except Exception as e:
-            # 缺列（存量库未迁移，1054）→ 降级旧列集读档（与 _persist_score 写侧
-            # 降级同款口径，Issue #498）：返回已有档，不落入现算风暴（Issue #6864：
-            # 每次 1054 触发 _compute_and_persist，40 分钟 69 次）。
-            try:
-                with _lock():
-                    c = _db().cursor()
-                    c.execute(
-                        "SELECT health_score, total_tasks, failed_tasks, completed_tasks, "
-                        "consecutive_failures, failure_rate, last_status, window_days, updated_at "
-                        "FROM runtime_health_scores WHERE runtime_id=?",
-                        (runtime_id,))
-                    _old_row = c.fetchone()
-                if _old_row:
-                    data = {
-                        "runtime_id": runtime_id,
-                        "health_score": _old_row[0],
-                        "total_tasks": _old_row[1],
-                        "failed_tasks": _old_row[2],
-                        "completed_tasks": _old_row[3],
-                        "consecutive_failures": _old_row[4],
-                        "failure_rate": _old_row[5],
-                        "last_status": _old_row[6] or "",
-                        "heartbeat_alive": None,
-                        "window_days": _old_row[7],
-                        "updated_at": _old_row[8] or "",
-                        "failed_tasks_effective": 0,
-                        "last_failure_at": "",
-                        "zero_delivery_tasks": 0,
-                    }
-                    data.update(_derive_health_flag(data))
-                    data.update(_session_fields(runtime_id))
-                    return data
-            except Exception as e2:  # noqa: BLE001 - 降级读也失败时维持原路径
-                log.warning(f"health_scorer: legacy read_score failed for runtime={runtime_id}: {e2}")
-            log.warning(f"health_scorer: read_score failed for runtime={runtime_id}: {e}")
+            # Issue #6864 审查 CS3-02：只有「缺列」才走降级。DB busy / 连接异常等
+            # 真实故障不得被降级读掩盖成「读到旧档」——维持原路径（记警告后回落现算）。
+            if _is_missing_column_error(e):
+                if _use_legacy:
+                    log.warning(f"health_scorer: legacy read_score failed for "
+                                f"runtime={runtime_id}: {e}")
+                else:
+                    _mark_legacy_read(f"runtime={runtime_id}: {e}")
+                    try:
+                        with _lock():
+                            c = _db().cursor()
+                            c.execute(
+                                "SELECT " + ", ".join(_SCORE_READ_COLS_LEGACY) +
+                                " FROM runtime_health_scores WHERE runtime_id=?",
+                                (runtime_id,))
+                            _old_row = c.fetchone()
+                        if _old_row:
+                            return _score_row_to_dict(
+                                runtime_id, _old_row, _SCORE_READ_COLS_LEGACY)
+                    except Exception as e2:  # noqa: BLE001 - 降级读也失败时维持原路径
+                        log.warning(f"health_scorer: legacy read_score failed for "
+                                    f"runtime={runtime_id}: {e2}")
+            else:
+                log.warning(f"health_scorer: read_score failed for runtime={runtime_id}: {e}")
         # 无记录/旧档列缺失 → 落到现算路径
     if not allow_compute:
         # Issue #3508 复审：GET 查询路径禁止现算落表（避免健康查询写入脏行）
