@@ -1,7 +1,8 @@
-{
+﻿{
   "title": "Grape Admin — Config Center",
   "authz": {
     "tab_overview": "Overview",
+    "tab_metrics": "Metrics",
     "tab_capabilities": "Capabilities",
     "tab_roles": "Bundles",
     "tab_bindings": "Bindings",

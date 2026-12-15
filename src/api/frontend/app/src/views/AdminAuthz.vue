@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div class="az">
     <div class="az-tabs">
       <button v-for="x in tabs" :key="x.id" :class="{ act: tab === x.id }" @click="select(x.id)">
@@ -18,6 +18,22 @@
         <div class="az-card"><span>active subjects</span><b>{{ data.active_subjects }}</b></div>
       </div>
       <div class="az-line">enforce modules: {{ (data.enforce_modules || []).join(', ') || '-' }}</div>
+    </template>
+
+    <template v-else-if="tab === 'metrics'">
+      <div class="az-cards">
+        <div class="az-card"><span>decisions</span><b>{{ data.decisions_total }}</b></div>
+        <div class="az-card"><span>unmapped routes</span><b>{{ data.unmapped_routes }}</b></div>
+        <div class="az-card"><span>enforce modules</span><b>{{ (data.enforce_modules || []).length }}</b></div>
+      </div>
+      <table class="az-tbl">
+        <thead><tr><th>deny reason</th><th>count</th></tr></thead>
+        <tbody>
+          <tr v-for="r in data.deny_by_reason || []" :key="r.reason">
+            <td>{{ r.reason }}</td><td>{{ r.n }}</td>
+          </tr>
+        </tbody>
+      </table>
     </template>
 
     <template v-else-if="tab === 'capabilities'">
@@ -107,6 +123,7 @@ import { onMounted, reactive, ref } from 'vue'
 const props = defineProps({ api: { type: Function, required: true }, t: { type: Function, required: true } })
 const tabs = [
   { id: 'overview', labelKey: 'authz.tab_overview' },
+  { id: 'metrics', labelKey: 'authz.tab_metrics' },
   { id: 'capabilities', labelKey: 'authz.tab_capabilities' },
   { id: 'roles', labelKey: 'authz.tab_roles' },
   { id: 'bindings', labelKey: 'authz.tab_bindings' },
@@ -127,6 +144,7 @@ async function load() {
   error.value = ''
   try {
     if (tab.value === 'overview') data.value = await props.api('/authz/overview')
+    else if (tab.value === 'metrics') data.value = await props.api('/authz/metrics')
     else if (tab.value === 'capabilities') items.value = (await props.api('/authz/capabilities')).items || []
     else if (tab.value === 'roles') items.value = (await props.api('/authz/roles')).items || []
     else if (tab.value === 'bindings') items.value = (await props.api('/authz/bindings?status=active')).items || []

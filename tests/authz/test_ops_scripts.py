@@ -84,3 +84,25 @@ def test_plugin_lint_unknown_code_fails(tmp_path):
     res = _run("authz_plugin_lint.py", ["--dir", str(tmp_path), "--json"], dict(os.environ))
     assert res.returncode == 1
     assert "UNKNOWN_CAPABILITY" in res.stdout
+
+
+def test_preflight_go_and_backup(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch)
+    out = tmp_path / "backup.json"
+    res = _run("authz_preflight.py", ["--json", "--backup-out", str(out), "--apply-backup"],
+               _env(tmp_path / "authz.sqlite"))
+    assert res.returncode == 0, res.stdout + res.stderr
+    report = json.loads(res.stdout)
+    assert report["result"] == "GO"
+    assert out.exists()
+
+
+def test_simulate_add_bundle_is_read_only(tmp_path, monkeypatch):
+    service = _seed(tmp_path, monkeypatch)
+    res = _run("authz_simulate.py", [
+        "--subject", "grape:9", "--scope", "org:acme", "--add-bundle", "repo-admin", "--json",
+    ], _env(tmp_path / "authz.sqlite"))
+    assert res.returncode == 0, res.stderr
+    report = json.loads(res.stdout)
+    assert "repo.code.read" in report["added"]
+    assert not [r for r in service.list_bindings("org:acme") if r["bundle_code"] == "repo-admin"]

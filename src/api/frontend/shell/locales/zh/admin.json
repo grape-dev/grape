@@ -1,7 +1,8 @@
-{
+﻿{
   "title": "Grape Admin — 配置中心",
   "authz": {
     "tab_overview": "总览",
+    "tab_metrics": "指标",
     "tab_capabilities": "能力目录",
     "tab_roles": "权限包",
     "tab_bindings": "绑定",
