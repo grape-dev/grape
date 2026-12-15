@@ -1,0 +1,105 @@
+"""待审核通知：末节点全绿收口必须主动触达用户。
+
+全绿收口只写 status/stage 不进任何通知通道时，结论里带阻塞
+（如「部署未完全成功：公网访问地址未生成」）的单会静默躺在待审核列。
+本用例覆盖该路径的通知调度与幂等。
+"""
+import json
+import os
+import sys
+from unittest.mock import patch
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
+
+from src.kernel.session_manager import db, db_lock          # noqa: E402
+from src.api.db_setup import init_database                  # noqa: E402
+
+_REPO = "gitcode:org/notifygate"
+_NUM = 9701
+
+_ALL_COMPLETED = {"vod": "completed", "issue": "completed", "coding": "completed",
+                  "qa": "completed", "sre": "completed"}
+
+_LAST_CFG = {"nodes": [
+    {"id": "vod", "next": "issue"}, {"id": "issue", "next": "coding"},
+    {"id": "coding", "next": "qa"}, {"id": "qa", "next": "sre"},
+    {"id": "sre", "next": "done"},
+]}
+
+_CONCLUSION = "部署未完全成功：公网访问地址因临时通道配额已满无法生成"
+
+
+def setup_module():
+    init_database()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO managed_repos "
+            "(repo_key, repo_owner, repo_name, full_name, webhook_id, bot_gitcode_token) "
+            "VALUES (?,?,?,?,?,?)",
+            (_REPO, "org", "notifygate", "org/notifygate", 1, "bot_notifygate_token"))
+        db.commit()
+
+
+def teardown_module():
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM issue WHERE repo_key=?", (_REPO,))
+        c.execute("DELETE FROM events WHERE repo_key=?", (_REPO,))
+        c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_REPO,))
+        db.commit()
+
+
+def _seed(status="processing", stage="sre"):
+    from src.api.session_store import set_issue_stage
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM events WHERE repo_key=?", (_REPO,))
+        c.execute(
+            "INSERT OR REPLACE INTO issue (user_id, assignee, repo_key, issue_number, status, "
+            "completed_at, completed_reason) VALUES (0, '', ?, ?, ?, NULL, NULL)",
+            (_REPO, _NUM, status))
+        for _ag, _st in _ALL_COMPLETED.items():
+            c.execute(
+                "INSERT INTO events (repo_key, issue_id, event_type, agent_type, status, "
+                "structured_output, payload) VALUES (?,?,?,?,?,?,?)",
+                (_REPO, f"#{_NUM}", "pull_request_merged", _ag, _st,
+                 json.dumps({"conclusion": _CONCLUSION}, ensure_ascii=False),
+                 json.dumps({"pull_request": {"number": 1}})))
+        db.commit()
+    set_issue_stage(_REPO, f"#{_NUM}", stage, stage)
+
+
+def _finalize_with_notify_spy(calls):
+    """跑一次收口，把通知调度替换成记录器（只替换 core 侧调用点）。"""
+    import src.domains.runtime.issues_center as _ic_core
+
+    def _spy(repo_key, issue_number, review_points="", references=""):
+        calls.append((repo_key, issue_number, review_points, references))
+
+    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+            patch.object(_ic_core, "_schedule_pending_review_notify", _spy):
+        return _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
+
+
+def test_finalize_schedules_pending_review_notify_with_conclusion():
+    _seed()
+    calls = []
+    _res = _finalize_with_notify_spy(calls)
+    assert _res == "pending_review", _res
+    assert len(calls) == 1, calls
+    _repo, _num, _rp, _refs = calls[0]
+    assert (_repo, _num) == (_REPO, _NUM)
+    assert "sre" in _rp and _CONCLUSION in _rp, _rp
+    assert _refs == "PR #1", _refs
+
+
+def test_second_finalize_does_not_renotify():
+    _seed()
+    calls = []
+    first = _finalize_with_notify_spy(calls)
+    second = _finalize_with_notify_spy(calls)
+    assert first == "pending_review", first
+    assert second == "noop:pending_review", second
+    assert len(calls) == 1, calls

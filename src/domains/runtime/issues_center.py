@@ -2710,6 +2710,51 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
         log.warning(f"auto-finalize: latest event status query failed {repo_key}/{issue_id_tag}: {_e}")
         return out
 
+def _finalize_review_summary(repo_key: str, issue_number: int, agent_type: str) -> tuple:
+    """末节点全绿收口时的待审核通知正文（结论摘要 + PR 引用）。
+
+    取该 Issue 最新一条 completed 事件的结论：优先 ``structured_output.conclusion``，
+    退回 ``result`` 前 200 字；PR 号取同一事件 payload 的 ``pull_request.number``。
+    任何解析失败一律降级为空串/空引用，由调用方给兜底文案（请审核确认交付结果）。
+    """
+    import json as _json
+    _summary, _refs = "", ""
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT structured_output, result, payload FROM events "
+                "WHERE repo_key=? AND issue_id=? AND status='completed' "
+                "ORDER BY seq DESC LIMIT 1",
+                (repo_key, f"#{int(issue_number or 0)}"))
+            _row = c.fetchone()
+    except Exception as _e:  # noqa: BLE001 - 通知正文失败不得影响收口
+        log.warning(f"[im-notify] finalize review summary read failed "
+                    f"{repo_key}/#{issue_number}: {_e}")
+        return _summary, _refs
+    if not _row:
+        return _summary, _refs
+    try:
+        _so = _json.loads(_row[0] or "{}") if _row[0] else {}
+        if isinstance(_so, dict):
+            _summary = str(_so.get("conclusion") or "").strip()
+    except Exception:
+        _summary = ""
+    if not _summary:
+        _summary = str(_row[1] or "").strip()
+    if len(_summary) > 200:
+        _summary = _summary[:200].rstrip() + "…"
+    try:
+        _pl = _json.loads(_row[2] or "{}") if _row[2] else {}
+        _pr = (_pl.get("pull_request") or {}).get("number") if isinstance(_pl, dict) else None
+        if _pr:
+            _refs = f"PR #{_pr}"
+    except Exception:
+        _refs = ""
+    _head = f"流水线末棒（{agent_type}）已完成，请审核确认交付结果"
+    return (f"{_head}：{_summary}" if _summary else _head), _refs
+
+
 def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: str,
                                      source: str = "pipeline") -> str:
     """末节点完成后把需求推进到「待人工确认」（不再自动结单）。
@@ -2863,6 +2908,18 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
                 log.warning(f"finalize stage=pending_review retry failed {repo_key}/{_tag}: {_se2} "
                             f"(will be compensated on next event)")
         # done 通知已按用户裁定移除（2026-12-07）：全链完成不再发 IM 推送。
+        # 待审核触达：状态首次翻转到 pending_review 时，经显式 pending-review 端点同款
+        # 通道调度一次（_changed 即首次；重复置入在上面走 noop:pending_review 提前返回），
+        # 正文带末棒结论与 PR 引用。通知失败只记日志，不回滚收口。
+        if _changed:
+            try:
+                _rp, _refs = _finalize_review_summary(repo_key, _num, agent_type)
+                _schedule_pending_review_notify(repo_key, _num, _rp, _refs)
+                log.info(f"[im-notify] finalize→pending_review notify scheduled "
+                         f"{repo_key}/{_tag} (agent={agent_type})")
+            except Exception as _ne:  # noqa: BLE001 - 通知失败不得回滚收口
+                log.warning(f"[im-notify] finalize→pending_review schedule failed "
+                            f"{repo_key}/{_tag}: {_ne}")
         log.info(f"last-node finalize -> pending_review {repo_key}/{_tag} by {source} "
                  f"(agent={agent_type})")
         return "pending_review"
