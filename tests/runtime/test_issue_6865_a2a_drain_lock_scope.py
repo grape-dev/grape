@@ -86,3 +86,59 @@ def test_drain_lock_is_released_after_return(monkeypatch):
     ep.reconcile_queued_a2a("gitcode:o/r")
     ep.drain_queued_a2a(499)
     assert ep._A2A_DRAIN_LOCK.locked() is False, "drain/reconcile 返回后锁未释放（泄漏）"
+
+
+class _RaisingCursor:
+    def execute(self, sql, params=()):
+        raise RuntimeError("db query boom")
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return None
+
+
+class _RaisingDB:
+    def cursor(self):
+        return _RaisingCursor()
+
+
+def test_drain_query_failure_returns_empty_and_releases_lock(monkeypatch):
+    """查询失败必须返回 []（不冒泡进终态写入主流程），且 drain 锁已释放。"""
+    monkeypatch.setattr(ep, "_rt_db", _RaisingDB())
+    out = ep.drain_queued_a2a(499)
+    assert out == [], out
+    assert ep._A2A_DRAIN_LOCK.locked() is False, "查询失败后 drain 锁未释放"
+
+
+def test_reconcile_query_failure_returns_empty_and_releases_lock(monkeypatch):
+    """reconcile 查询失败同样返回 []，与 docstring 的契约一致。"""
+    monkeypatch.setattr(ep, "_rt_db", _RaisingDB())
+    out = ep.reconcile_queued_a2a("gitcode:o/r")
+    assert out == [], out
+    assert ep._A2A_DRAIN_LOCK.locked() is False, "查询失败后 reconcile 锁未释放"
+
+
+def test_reconcile_dispatches_same_seq_only_once(monkeypatch):
+    """同一 seq 被抢占一次后，后续 reconcile 不再重复派发（rowcount 抢占语义）。"""
+    import threading
+
+    monkeypatch.setattr(ep, "_rt_db", _FakeDB([_queued_row()]))
+    monkeypatch.setattr(ep, "_active_prior_seqs", lambda seqs: set())
+    claimed: set[int] = set()
+    lock = threading.Lock()
+
+    def _claim(qseq, *a, **k):
+        with lock:
+            if qseq in claimed:
+                return False
+            claimed.add(qseq)
+            return True
+
+    monkeypatch.setattr(ep, "_claim_and_dispatch_queued", _claim)
+
+    first = ep.reconcile_queued_a2a("gitcode:o/r")
+    second = ep.reconcile_queued_a2a("gitcode:o/r")
+    assert first == [500], first
+    assert second == [], f"同一 seq 被重复派发: {second}"

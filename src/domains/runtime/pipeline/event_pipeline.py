@@ -8052,7 +8052,10 @@ def drain_queued_a2a(prior_seq: int) -> list:
       Issue #1948 / #1973：不再按 agent 收窄——下游 qa 打回上游 coding 的排队事件
       agent 与前序不同，须按 issue 维度取出后由 `_a2a_queue.blocking_seqs`
       精确匹配前序 seq；
-    - 重入锁保证 drain 期间由 _fail_event 触发的二次终态钩子不递归；
+    - `_A2A_DRAIN_LOCK` 是**短锁**，仅覆盖取数阶段；投递在锁外执行，故第二条 drain
+      不会因前一条的慢投递被跳过。释放锁后并发 drain/reconcile 可能同时派发不同
+      seq；同 seq 只派发一次由抢占 UPDATE（`rowcount==1`）保证，**不同 seq 之间不
+      保证按 seq 顺序投递**（下游若需同 issue 严格串行需另加按 issue 的串行化）；
     - 无排队记录或查询失败 → 返回空列表，不影响终态写入主流程。
     """
     if not prior_seq:
@@ -8084,6 +8087,10 @@ def drain_queued_a2a(prior_seq: int) -> list:
                 "SELECT seq, repo_key, agent_type, issue_id, payload FROM events WHERE "
                 + " AND ".join(_clauses) + " ORDER BY seq ASC", tuple(_params))
             rows = c.fetchall() or []
+    except Exception as _e:
+        # 契约：查询失败 → 返回空列表，不把 DB 异常冒泡进终态写入主流程。
+        log.warning(f"a2a queue drain: query failed prior_seq={prior_seq}: {_e}")
+        return []
     finally:
         # 取数后立即放锁：`_claim_and_dispatch_queued` 内的远端投递是慢操作，
         # 不得持有 drain 锁（否则一条慢投递让后续 drain/reconcile 全部跳过或排队）。
@@ -8124,7 +8131,8 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
 
     谓词：queued 事件的 `_a2a_queue.blocking_seqs`（兼容 existing_seq）指向的
     全部事件**都不再活跃**（不在 running/dispatched/queued，或已不存在）
-    → 立即按 drain 同样的原子抢占派发。
+    → 立即按 drain 同样的原子抢占派发。查询失败 → 返回空列表（同 drain 契约，
+    不影响终态写入主流程）。
     """
     if not _A2A_DRAIN_LOCK.acquire(blocking=False):
         log.info("a2a queue reconcile: another drain/reconcile in progress, skip")
@@ -8142,6 +8150,9 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
                     "SELECT seq, repo_key, agent_type, issue_id, payload FROM events "
                     "WHERE event_type='a2a_event' AND status='queued' ORDER BY seq ASC")
             rows = c.fetchall() or []
+    except Exception as _e:
+        log.warning(f"a2a queue reconcile: query failed repo={repo_key or '*'}: {_e}")
+        return []
     finally:
         # 取数后立即放锁：候选判定与 `_claim_and_dispatch_queued` 的远端投递都是慢操作，
         # 放锁后并发 reconcile/drain 由抢占 UPDATE（rowcount==1）保证同 seq 只派发一次。
