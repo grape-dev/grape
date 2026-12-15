@@ -35,14 +35,22 @@ def _conn():
 def _columns(c, table: str) -> set[str]:
     if getattr(c, "dialect", "sqlite") == "mysql":
         rows = c.execute(f"SHOW COLUMNS FROM {table}").fetchall()
-        return {str(r[0]) for r in rows}
+        return {str(_val(r)) for r in rows}
     rows = c.execute(f"PRAGMA table_info({table})").fetchall()
     return {str(r[1]) for r in rows}
 
 
+def _val(row):
+    return list(row.values())[0] if isinstance(row, dict) else row[0]
+
+
+def _list(row):
+    return list(row.values()) if isinstance(row, dict) else list(row)
+
+
 def _count(c, sql: str, params: tuple = ()) -> int:
     row = c.execute(sql, params).fetchone()
-    return int(row[0] or 0) if row else 0
+    return int(_val(row) or 0) if row else 0
 
 
 def _coverage() -> dict:
@@ -80,7 +88,7 @@ def run() -> dict:
 
     dup = []
     try:
-        dup = [list(r) for r in c.execute(
+        dup = [_list(r) for r in c.execute(
             "SELECT subject_id, scope_ref, bundle_id, COUNT(*) AS n"
             " FROM grape_t_auth_binding WHERE status='active'"
             " GROUP BY subject_id, scope_ref, bundle_id HAVING COUNT(*) > 1"
@@ -92,7 +100,7 @@ def run() -> dict:
 
     orphans = []
     try:
-        orphans = [list(r) for r in c.execute(
+        orphans = [_list(r) for r in c.execute(
             "SELECT b.id, b.bundle_id FROM grape_t_auth_binding b"
             " LEFT JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
             " WHERE u.id IS NULL LIMIT 100"
@@ -108,7 +116,7 @@ def run() -> dict:
 
     try:
         row = c.execute("SELECT v FROM grape_t_auth_meta WHERE k='binding_version'").fetchone()
-        version = str(row[0]) if row else ""
+        version = str(_val(row)) if row else ""
     except Exception as exc:  # noqa: BLE001
         version = ""
         critical.append({"code": "BINDING_VERSION_UNREADABLE", "error": str(exc)[:200]})
