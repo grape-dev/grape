@@ -5956,9 +5956,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 2026-10-10：去掉 != "default" —— default 场景的 skill 改动同样生效（前端已无
         # Agent 配置页，场景 nodes 成为唯一可编辑入口），与 webhook.py a2a 路径口径一致
         _pipe_skill = resolve_skill_from_pipeline(repo_key, agent_type, scene_id=_issue_scene, user_id=_issue_scene_uid)
-        if _pipe_skill:
-            skill_name = _pipe_skill
-        else:
+        _skill_cleared = False
+        if not _pipe_skill:
             # Issue #5999 修复（2026-12-10，用户口径「有 soul 即无 skill」）：
             # soul-only 节点（节点 skill 空、soul 非空）必须清空会话默认技能——
             # 会话表 skill 是旧的 agent 配置，不清掉会让 Skill 段照注入，
@@ -5970,11 +5969,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 skill_name = ""
                 skill_id = 0
                 skill_path = ""
+                _skill_cleared = True
                 log.info(f"Pipeline (plugin): soul-only node, clear session skill "
                          f"(agent={agent_type} scene={_issue_scene})")
-            # 同步更新 skill_id 和 skill_path，否则执行时仍用旧 skill_id 查到旧 skill
-            # Issue #979: 节点 skill_id 权威优先（三档同名锁定用户选择的档位），
-            # 无 id/失效 → 名字降级（repo→official，Issue #3789）+ warning
+        # 节点 skill_id 权威优先，用来锁定同名技能所在的档位；无 id 或 id 失效时
+        # 按名降级（repo → official）并告警。
+        # 名字、id 与路径必须取自同一条命中行：名字按节点覆盖而 id 取会话表时，
+        # 物化按 id 装包、worker 按名字核对，开工自检即判任务技能不一致并拒绝执行。
+        if not _skill_cleared:
             from src.domains.mgmt.public import resolve_skill_dispatch
             _node_sid = resolve_scene_node_skill_id(repo_key, agent_type, scene_id=_issue_scene,
                                                     user_id=_issue_scene_uid)
@@ -5985,12 +5987,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             if isinstance(evt.get("payload"), dict):
                 # Issue #3789：降级来源可观测（skill_id 权威 / name_degraded）
                 evt["payload"]["skill_source"] = _res.get("skill_source") or ""
-            if _res["skill_id"]:
-                skill_id = _res["skill_id"]
-                skill_path = _res.get("skill_path") or _pipe_skill
-            else:
-                skill_path = _pipe_skill
-                skill_id = 0
+            # 名字、id 与路径都从同一份解析结果取值；解析不到时结果回落到
+            # 节点技能名，任务仍按该名字物化，不再保留会话表的旧技能。
+            skill_name = _res.get("skill_name") or skill_name
+            skill_path = _res.get("skill_path") or skill_path or _pipe_skill
+            skill_id = int(_res.get("skill_id") or 0)
             log.info(f"Pipeline (plugin): issue scene skill override: {agent_type}={_pipe_skill} sid={skill_id} (scene={_issue_scene})")
     # Issue #5999：非 PR 订阅路径解析节点 Soul（soul-only 或 skill+soul 追加）。
     if _issue_scene and not _is_scene_recommend and not _soul_text:
