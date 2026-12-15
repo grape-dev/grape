@@ -17,13 +17,16 @@
       </div>
       <div class="beta__field">
         <label>{{ t('lbl_username') }} <span class="beta__req">*</span></label>
-        <input v-model="form.fAccountName" type="text" :placeholder="t('ph_username')"
-               :disabled="verifyLocked" />
-        <!-- Issue #6300 A 档：用我的渠道账号验证——走一次 OAuth 只取身份，
-             回调后服务端签发核验凭据，页面自动填渠道与账号名并锁定。 -->
-        <button v-if="!verifyLocked" type="button" class="beta__verify-btn"
-                :disabled="verifying || !form.fAccountType"
-                @click="startVerify">{{ t('btn_verify_account') }}</button>
+        <div class="beta__code-row">
+          <input v-model="form.fAccountName" type="text" :placeholder="t('ph_username')"
+                 :disabled="verifyLocked" />
+          <!-- Issue #6300 A 档：用我的渠道账号验证——走一次 OAuth 只取身份，
+               回调后服务端签发核验凭据，页面自动填渠道与账号名并锁定。
+               按钮与邮箱验证码按钮同款小按钮（beta__code-btn），放输入框右侧。 -->
+          <button v-if="!verifyLocked" type="button" class="beta__code-btn"
+                  :disabled="verifying || !form.fAccountType"
+                  @click="startVerify">{{ t('btn_verify_short') }}</button>
+        </div>
         <p v-if="verifyLocked" class="beta__hint beta__hint--ok">
           {{ t('verify_locked', { platform: accountPlatformName }) }}
         </p>
