@@ -41,9 +41,13 @@
             </div>
             <div class="perm-actions">
               <button class="bt bt-p" :disabled="!roleCode || !picked.length" @click="saveRole">保存角色</button>
+              <button class="bt bt-o" :disabled="!roleCode" @click="previewRole">预览影响</button>
               <button class="bt bt-o" @click="picked = []">清空勾选</button>
               <span class="tx t2">已选 {{ picked.length }}</span>
             </div>
+            <p v-if="previewRoleResult" class="tx t2">
+              受影响主体 {{ previewRoleResult.affected_subjects }} 个；新增 {{ previewRoleResult.added.length }} 项能力，移除 {{ previewRoleResult.removed.length }} 项。
+            </p>
           </div>
 
           <div class="cd">
@@ -217,8 +221,12 @@
             </div>
             <div class="perm-actions">
               <button class="bt bt-p" @click="saveKey">保存授权</button>
+              <button class="bt bt-o" :disabled="!keyId" @click="previewKey">预览影响</button>
               <span class="tx t2">清空后保存 = 撤销该作用域授权</span>
             </div>
+            <p v-if="previewKeyResult" class="tx t2">
+              将获得 {{ previewKeyResult.added.length }} 项能力，将失去 {{ previewKeyResult.removed.length }} 项。
+            </p>
           </div>
 
           <div class="cd">
@@ -290,6 +298,7 @@ const picked = ref([])
 const roleDetail = ref(null)
 const grantRoleCode = ref('')
 const previewResult = ref(null)
+const previewRoleResult = ref(null)
 const grantMember = ref('')
 const grantKind = ref('org')
 const grantRepo = ref('')
@@ -304,6 +313,7 @@ const keyId = ref('')
 const keyScopeKind = ref('org')
 const keyRepo = ref('')
 const keyPicked = ref([])
+const previewKeyResult = ref(null)
 const keyDetailId = ref('')
 const keyDetail = ref([])
 const verifyKey = ref('')
@@ -431,10 +441,17 @@ async function loadOrg() {
     bindings.value = (await call('GET', '/authz/bindings?scope_ref=' + encodeURIComponent('org:' + orgId.value))).items || []
   }
 }
+async function previewRole() {
+  if (!roleCode.value) return
+  previewRoleResult.value = await call('POST', '/authz/simulate-role', {
+    role_code: roleCode.value, org_id: orgId.value, capabilities: picked.value,
+  })
+}
 async function saveRole() {
   const url = '/authz/roles/' + encodeURIComponent(roleCode.value)
   await call('PUT', url, { code: roleCode.value, org_id: orgId.value, selector: null, capabilities: picked.value })
   picked.value = []
+  previewRoleResult.value = null
   await loadOrg()
 }
 async function removeRole(code) {
@@ -531,11 +548,20 @@ function editKey(id) {
   setTab('personal')
   loadKeySelection()
 }
+async function previewKey() {
+  if (!keyId.value) return
+  const scope = scopeOf(keyScopeKind.value, keyRepo.value)
+  if (!scope) return
+  previewKeyResult.value = await call('POST', '/authz/simulate-key', {
+    key_id: keyId.value, scope, capabilities: keyPicked.value,
+  })
+}
 async function saveKey() {
   if (!keyId.value) return
   await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
     org_id: orgId.value, scope: scopeOf(keyScopeKind.value, keyRepo.value), capabilities: keyPicked.value,
   })
+  previewKeyResult.value = null
   await loadOrg()
 }
 async function verify() {

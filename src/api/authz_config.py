@@ -230,6 +230,63 @@ def simulate(req: SimulateBody, user: dict = Depends(get_current_user_or_api_key
     return _run(run)
 
 
+class SimulateRoleBody(BaseModel):
+    role_code: str
+    org_id: str = ""
+    capabilities: list[str] = []
+
+
+class SimulateKeyBody(BaseModel):
+    key_id: str
+    scope: str
+    capabilities: list[str] = []
+
+
+@router.post("/simulate-role")
+def simulate_role(req: SimulateRoleBody, user: dict = Depends(get_current_user_or_api_key)):
+    """角色能力变更影响：遍历该角色 active 绑定，返回受影响主体与能力增减。"""
+    def run():
+        guard_scope(user, "org.role.read", _org(req.org_id))
+        from src.domains.authz import service
+
+        old = {c.get("code") for c in
+               ((authz_local.role_capabilities(req.role_code, req.org_id) or {}).get("items") or [])
+               if c.get("code")}
+        new = set(req.capabilities or [])
+        bindings = [b for b in service.list_bindings(limit=10000)
+                    if b.get("bundle_code") == req.role_code and b.get("status") == "active"]
+        added: set[str] = set()
+        removed: set[str] = set()
+        subjects = set()
+        for b in bindings:
+            subjects.add(b.get("subject_ref"))
+            current = service.caps_for(b.get("subject_id"), b.get("scope_ref"))
+            after = (current - old) | new
+            added |= after - current
+            removed |= current - after
+        return {"affected_subjects": len(subjects), "added": sorted(added),
+                "removed": sorted(removed), "dry_run": True}
+
+    return _run(run)
+
+
+@router.post("/simulate-key")
+def simulate_key(req: SimulateKeyBody, user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.member.read", req.scope)
+        from src.domains.authz import service
+
+        sub = service.get_subject(f"key:{req.key_id}")
+        if not sub:
+            return {"allow": False, "reason": "SUBJECT_NOT_FOUND", "added": [], "removed": []}
+        current = set(service.caps_for(sub["id"], req.scope))
+        after = set(req.capabilities or [])
+        return {"allow": True, "added": sorted(after - current),
+                "removed": sorted(current - after), "dry_run": True}
+
+    return _run(run)
+
+
 @router.get("/my-roles")
 def my_roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
     """当前用户在某组织的主角色 + 自定义角色（侧栏展示用，只读）。"""
