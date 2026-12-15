@@ -52,16 +52,18 @@ def module_of(capability: str) -> str:
     return ".".join(parts[:2]) if len(parts) >= 2 else capability
 
 
+def module_enforced(capability: str) -> bool:
+    """模块是否在 `GRAPE_AUTHZ_ENFORCE_MODULES` 里（含子模块前缀匹配）。"""
+    mod = module_of(capability)
+    return any(mod == m or mod.startswith(m + ".") for m in enforce_modules())
+
+
 def mode_for(capability: str) -> str:
     """全局模式 + 模块级 enforce：off/enforce 直接生效；shadow 下命中模块列表才拦。"""
     base = mode()
     if base in ("off", "enforce"):
         return base
-    mod = module_of(capability)
-    for m in enforce_modules():
-        if mod == m or mod.startswith(m + "."):
-            return "enforce"
-    return "shadow"
+    return "enforce" if module_enforced(capability) else "shadow"
 
 
 def authorize(*, subject: str, capability: str, scope: str,

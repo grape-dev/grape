@@ -10,18 +10,21 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.routing import compile_path
 
 from src.api import authz_pep
-from src.api.authz_pep import AuthzUnavailable
+from src.api.authz_pep import AuthzUnavailable, module_enforced, module_of
 from src.domains.authz.service import SEED_CAPABILITIES
-from src.kernel.config import log
+from src.kernel.config import CONFIG_DIR, log
 
 MODES = ("off", "shadow", "enforce")
 
@@ -53,6 +56,72 @@ VERBS = {
 }
 
 KNOWN_CODES = {c[0] for c in SEED_CAPABILITIES}
+
+DEFAULT_SHADOW_ALLOWLIST = os.path.join(CONFIG_DIR, "authz-shadow-allowlist.json")
+SHADOW_ALLOWLIST_ENV = "GRAPE_AUTHZ_SHADOW_ALLOWLIST"
+
+
+def shadow_allowlist_path() -> str:
+    return os.environ.get(SHADOW_ALLOWLIST_ENV) or DEFAULT_SHADOW_ALLOWLIST
+
+
+def _valid_date(value: str) -> bool:
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def load_shadow_allowlist(path: str | None = None) -> dict[str, dict]:
+    """读 shadow 白名单；缺失、坏 JSON、坏条目一律按无白名单降级并告警，不抛出。"""
+    target = path or shadow_allowlist_path()
+    try:
+        raw = json.loads(Path(target).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        log.warning(f"[AUTHZ_GLOBAL] shadow allowlist missing path={target}")
+        return {}
+    except (OSError, ValueError) as exc:
+        log.warning(f"[AUTHZ_GLOBAL] shadow allowlist unreadable path={target}: {exc}")
+        return {}
+
+    if isinstance(raw, dict) and isinstance(raw.get("modules"), list):
+        rows = raw["modules"]
+    elif isinstance(raw, list):
+        rows = raw
+    elif isinstance(raw, dict):
+        rows = [{"module": k, **(v or {})} for k, v in raw.items()]
+    else:
+        log.warning(f"[AUTHZ_GLOBAL] shadow allowlist bad shape path={target}")
+        return {}
+
+    allowlist: dict[str, dict] = {}
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        module = str(item.get("module") or "").strip()
+        reason = str(item.get("reason") or "").strip()
+        review_on = str(item.get("review_on") or "").strip()
+        if not module or not reason or not _valid_date(review_on):
+            log.warning(
+                f"[AUTHZ_GLOBAL] shadow allowlist bad entry module={module or '-'} "
+                f"reason={reason or '-'} review_on={review_on or '-'}"
+            )
+            continue
+        allowlist[module] = {"reason": reason, "review_on": review_on}
+    return allowlist
+
+
+def effective_mode(capability: str) -> str:
+    """全接口 PEP 的生效档位：`GRAPE_AUTHZ_GLOBAL` 为基，模块可被提升为 enforce。
+
+    `GRAPE_AUTHZ_GLOBAL` 语义不变：off 不激活、enforce 全拦；shadow 下只有
+    `GRAPE_AUTHZ_ENFORCE_MODULES` 命中的模块真拦，其余仍为 shadow。
+    """
+    base = _mode()
+    if base in ("off", "enforce"):
+        return base
+    return "enforce" if module_enforced(capability) else "shadow"
 
 
 @dataclass
@@ -133,17 +202,35 @@ def derive(path: str, method: str) -> tuple[str, str] | None:
     return f"{domain}.{resource}.{action}", scope
 
 
+def _iter_route_specs(routes):
+    """展开路由表，含 FastAPI 延迟 include 的 `_IncludedRouter`。
+
+    `app.routes` 里嵌套路由只暴露一个包装对象，真正带 path/methods 的条目在
+    `effective_route_contexts()` 里；不展开会漏掉绝大多数受保护路由。
+    """
+    for route in routes:
+        expand = getattr(route, "effective_route_contexts", None)
+        if callable(expand):
+            for ctx in expand():
+                yield getattr(ctx, "path_format", ""), getattr(ctx, "methods", None) or set()
+            continue
+        yield getattr(route, "path", ""), getattr(route, "methods", None) or set()
+
+
 def build_registry(app) -> list[Entry]:
     entries: list[Entry] = []
-    for route in app.routes:
-        path = getattr(route, "path", "")
-        methods = getattr(route, "methods", None) or set()
+    seen: set[tuple[str, tuple[str, ...], str]] = set()
+    for path, methods in _iter_route_specs(app.routes):
         if not path.startswith("/api/") or _exempt(path):
             continue
         derived = derive(path, next(iter(methods), "GET"))
         if not derived:
             continue
         capability, scope_kind = derived
+        key = (path, tuple(sorted(methods)), capability)
+        if key in seen:
+            continue
+        seen.add(key)
         regex, _, _ = compile_path(path)
         entries.append(Entry(regex, {m.upper() for m in methods}, path, capability, scope_kind))
     return entries
@@ -177,6 +264,46 @@ def _scope(entry: Entry, params: dict, user: dict) -> str:
     return "platform"
 
 
+def manifest_level(capability: str) -> str:
+    """清单只分 enforce/shadow：非 enforce 一律按 shadow 列出。"""
+    return "enforce" if effective_mode(capability) == "enforce" else "shadow"
+
+
+def module_inventory(entries: list[Entry]) -> dict[str, dict]:
+    inventory: dict[str, dict] = {}
+    for entry in entries:
+        module = module_of(entry.capability)
+        row = inventory.setdefault(module, {"enforce": 0, "shadow": 0, "unmapped": 0})
+        if entry.capability in KNOWN_CODES:
+            row[manifest_level(entry.capability)] += 1
+        else:
+            row["unmapped"] += 1
+    return inventory
+
+
+def _log_coverage_summary(entries: list[Entry]) -> None:
+    allowlist = load_shadow_allowlist()
+    inventory = module_inventory(entries)
+    enforced = sorted(m for m, row in inventory.items() if row["enforce"])
+    shadowed = sorted(m for m, row in inventory.items() if row["shadow"])
+    log.info(
+        f"[AUTHZ_GLOBAL] modules enforce={enforced or '-'} "
+        f"shadow={shadowed or '-'} allowlist={len(allowlist)}"
+    )
+    for module in shadowed:
+        info = allowlist.get(module)
+        if info:
+            log.info(
+                f"[AUTHZ_GLOBAL] shadow module={module} "
+                f"reason={info['reason']} review_on={info['review_on']}"
+            )
+        else:
+            log.warning(f"[AUTHZ_GLOBAL] shadow module={module} allowlist missing")
+    for module in enforced:
+        if module in allowlist:
+            log.warning(f"[AUTHZ_GLOBAL] allowlist stale module={module} already enforced")
+
+
 def install(app) -> None:
     mode = _mode()
     if mode == "off":
@@ -189,6 +316,7 @@ def install(app) -> None:
     )
     if unknown:
         log.warning(f"[AUTHZ_GLOBAL] unmapped capabilities: {', '.join(unknown[:12])}")
+    _log_coverage_summary(entries)
     logged: set[str] = set()
 
     @app.middleware("http")
@@ -203,6 +331,9 @@ def install(app) -> None:
             if path not in logged:
                 logged.add(path)
                 log.warning(f"[AUTHZ_GLOBAL] unmapped capability={entry.capability} path={path}")
+            return await call_next(request)
+        entry_mode = effective_mode(entry.capability)
+        if entry_mode == "off":
             return await call_next(request)
 
         try:
@@ -221,33 +352,34 @@ def install(app) -> None:
             return await call_next(request)
 
         try:
-            if mode == "shadow":
-                res = authz_pep.check(subject=subject, capability=entry.capability,
-                                      scope=scope, actor=actor, credential=credential)
-                if not res.get("allow"):
-                    log.warning(
-                        f"[AUTHZ_GLOBAL] shadow deny subject={subject} "
-                        f"cap={entry.capability} scope={scope} reason={res.get('reason')} path={path}"
-                    )
-                return await call_next(request)
-
-            ok, res = authz_pep.authorize(subject=subject, capability=entry.capability,
-                                          scope=scope, actor=actor, credential=credential)
-            if not ok:
-                return JSONResponse(status_code=403, content={
-                    "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
-                               "capability": entry.capability, "scope": scope,
-                               "reason": res.get("reason") or "DENY"}})
+            res = authz_pep.check(subject=subject, capability=entry.capability,
+                                  scope=scope, actor=actor, credential=credential)
         except AuthzUnavailable as exc:  # type: ignore[attr-defined]
-            if mode == "enforce":
+            if entry_mode == "enforce":
                 return JSONResponse(status_code=503, content={
                     "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
                                "message": str(exc)[:200]}})
             log.warning(f"[AUTHZ_GLOBAL] shadow unavailable path={path}: {exc}")
+            return await call_next(request)
         except Exception as exc:  # noqa: BLE001 —— shadow 不让判定故障影响业务
-            log.warning(f"[AUTHZ_GLOBAL] {mode} failed path={path}: {exc}")
-            if mode == "enforce":
+            log.warning(f"[AUTHZ_GLOBAL] {entry_mode} failed path={path}: {exc}")
+            if entry_mode == "enforce":
                 return JSONResponse(status_code=503, content={
                     "detail": {"code": 503, "error_code": "AUTHZ_UNAVAILABLE",
                                "message": str(exc)[:200]}})
+            return await call_next(request)
+
+        if entry_mode == "shadow":
+            if not res.get("allow"):
+                log.warning(
+                    f"[AUTHZ_GLOBAL] shadow deny subject={subject} "
+                    f"cap={entry.capability} scope={scope} reason={res.get('reason')} path={path}"
+                )
+            return await call_next(request)
+
+        if not res.get("allow"):
+            return JSONResponse(status_code=403, content={
+                "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
+                           "capability": entry.capability, "scope": scope,
+                           "reason": res.get("reason") or "DENY"}})
         return await call_next(request)
