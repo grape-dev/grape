@@ -45,6 +45,10 @@ class DevBoxSandbox(CloudSandboxBase):
         grape_cli_token: str = "",
         engine_type: str = "",
         state_reporter=None,
+        # 台账 attribution：每个状态上报都会把该值写进 grape_t_cloud_sandboxes.provider_id，
+        # 而认领容量闸、僵尸箱回收、吊销级联、平台列改名跟随都按这列定位 Provider。
+        # 缺省 0 会让台账行无归属，Provider 的 max_sandboxes 就数不到自己在跑的箱。
+        provider_id: "int | str" = 0,
     ):
         super().__init__(
             issue_id=issue_id,
@@ -54,6 +58,7 @@ class DevBoxSandbox(CloudSandboxBase):
             user_id=user_id,
             engine_type=engine_type,
             state_reporter=state_reporter,
+            provider_id=provider_id,
         )
         self._devbox = devbox_client
         self._template = template
@@ -685,6 +690,7 @@ class DevBoxProvider(CloudProviderBase):
             envs=envs,
             engine_type=kwargs.get("engine_type", ""),
             state_reporter=kwargs.get("state_reporter"),
+            provider_id=coerce_provider_id(self._config.get("provider_id", 0)),
             grape_server_url=self._config.get("grape_server_url", ""),
             grape_cli_token=self._config.get("grape_cli_token", ""),
         )
@@ -694,6 +700,7 @@ class DevBoxProvider(CloudProviderBase):
             issue_id=issue_id,
             repo_key=repo_key,
             devbox_client=self._get_client(),
+            provider_id=coerce_provider_id(self._config.get("provider_id", 0)),
         )
         sb._sandbox_id = sandbox_id
         sb._do_connect(sandbox_id)
