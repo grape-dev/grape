@@ -614,6 +614,22 @@ _BOT_OPEN_RECOMMEND_WINDOW_SECONDS = 60.0
 _BOT_OPEN_RECOMMEND_WINDOWS: dict = {}
 
 
+class BotOpenRateLimited(Exception):
+    """bot 建单推荐限流命中。
+
+    ``retry_after`` 是窗口里最早一条过期的时间（秒，已加余量）。入队消费侧按它把
+    投递放回 pending 延后重投；其余调用方（内部直调、重放）没有延后通道，维持丢弃。
+    """
+
+    def __init__(self, repo_key: str, retry_after: float, issue_id: str = ""):
+        self.repo_key = repo_key
+        self.retry_after = float(retry_after)
+        self.issue_id = issue_id or ""
+        super().__init__(
+            f"bot open recommend rate limited (repo={repo_key}, "
+            f"retry_after={self.retry_after:.1f}s)")
+
+
 def _bot_open_recommend_rate_limited(repo_key: str) -> bool:
     """同 repo_key 60s 窗口内 bot 建单推荐超过 _BOT_OPEN_RECOMMEND_LIMIT 条 → True（超限不计数）。
 
@@ -629,6 +645,24 @@ def _bot_open_recommend_rate_limited(repo_key: str) -> bool:
     _window.append(_now)
     _BOT_OPEN_RECOMMEND_WINDOWS[repo_key] = _window
     return False
+
+
+def _bot_open_recommend_retry_after(repo_key: str) -> float:
+    """超限后至少要等多久才有空位（秒）：让窗口降到 LIMIT-1 的那条过期所需时间。
+
+    只做「到点空位出现」的推算，不在这里夹最小值/最大值——下限（最小延后）与上限
+    统一由收件箱侧 RATE_LIMIT_DEFER_MIN/MAX_SECONDS 一处夹取，避免同一概念散落两侧。
+    末尾 +0.5s 是窗口边界余量：消费轮询 1.0s，余量取半轮，避免算到零点几秒时
+    「到点仍落在窗口内」再撞一次限流。
+    """
+    _now = time.monotonic()
+    _window = sorted(t for t in (_BOT_OPEN_RECOMMEND_WINDOWS.get(repo_key) or [])
+                     if _now - t < _BOT_OPEN_RECOMMEND_WINDOW_SECONDS)
+    if len(_window) < _BOT_OPEN_RECOMMEND_LIMIT:
+        return 0.0
+    _idx = len(_window) - _BOT_OPEN_RECOMMEND_LIMIT
+    _wait = _BOT_OPEN_RECOMMEND_WINDOW_SECONDS - (_now - _window[_idx])
+    return max(0.0, _wait) + 0.5
 
 
 def _fail_scene_all_offline(seq: int, scene_id: str, agent_type: str, context: str = "",
@@ -4564,7 +4598,8 @@ def _resolve_transient_dispatch_retry_5098(engine_id, pool_engine_ids, scene_id,
 
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False,
-                 self_loop_clear_bypass: dict = None) -> dict:
+                 self_loop_clear_bypass: dict = None,
+                 defer_rate_limited: bool = False) -> dict:
     """事件处理管道入口：归一化 → 路由 → 存储 → 返回结果
 
     ``replay=True``：redispatch 重放历史事件（Issue #2381）——重放的是旧评论，
@@ -4572,6 +4607,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     ``self_loop_clear_bypass``：Issue #4965 owner 受控清除重派的一次性放行坐标
     （repo_key + event_type），仅本次重放有效，用于打破「清除等重派成功、重派等
     清除标记」的死锁；普通重放传 None，守卫语义不变。
+    ``defer_rate_limited=True``：bot 建单推荐限流命中时抛 ``BotOpenRateLimited``
+    而不是丢弃事件——只有 webhook 收件箱消费侧有延后重投通道，其他调用方传 False。
     """
     result = {"seq": 0, "event_type": "", "skill": "", "repo_key": "", "ok": False}
 
@@ -5161,6 +5198,12 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         except Exception:
             pass
         if not _rl_subtask and _bot_open_recommend_rate_limited(repo_key):
+            if defer_rate_limited:
+                _wait = _bot_open_recommend_retry_after(repo_key)
+                log.info(f"Pipeline defer: bot open recommend rate limited "
+                         f"(repo={repo_key}, actor={actor}, issue={_pre_issue_id}, "
+                         f"retry_after={_wait:.1f}s)")
+                raise BotOpenRateLimited(repo_key, _wait, issue_id=_pre_issue_id)
             log.info(f"Pipeline skip: bot open recommend rate limited (repo={repo_key}, actor={actor}, issue={_pre_issue_id})")
             from src.api.event_store import append_skipped_event
             append_skipped_event(repo_key, event_type, "bot_open_recommend_rate_limited", actor, issue_id=_pre_issue_id)
