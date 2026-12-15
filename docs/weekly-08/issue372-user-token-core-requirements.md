@@ -69,9 +69,9 @@
 
 2.1 **webhook 丢失（仓库仍存在）不再删除任何数据**：只置"待修复"状态 + 前端"重检修复"横幅（复用 dashboard `_repairHost()`），引导一键自愈。
 
-2.2 **仓库删除（双信号确认）保留级联清理**，trigger 标记 `polling-confirmed`，清理前后各写审计日志（含两路信号）。
+2.2 **404 是不可判定信号，探活不删除任何数据**（Issue #6876）：VCS 对「仓库已删除」与「凭据看不见该仓库」返回同一个 404，不能作为删除证据。探活保留托管行，只写 INFO 级记录（repo_key + 状态码）；删除入口仅两处——owner/管理员显式解除托管、上游权威 repo-deleted 事件。
 
-2.3 **单轮清理上限**：单次探活判 stale > 2 时整轮放弃 + 告警日志。禁止"一夜清库"。
+2.3 **保险丝随清理路径一并退场**（Issue #6876）：探活已不级联清理，「单轮上限 2」失去作用对象；若将来恢复任何自动清理，必须同时恢复该上限与清理前后审计。
 
 ### FR-3 token 不可用/过期的用户提示（P0）
 
@@ -382,7 +382,7 @@ github 侧 4 个独立问题（原方案漏掉，补全）：
 
 20.13 **FR-10.2 升级通知实际送达 host**（P1，user/db.py）：当前 `auto_upgrade_path_b_repos` 仅 `log.info(...)` 记审计日志，无飞书通知/站内信发送。"运行中任务身份衔接"（快照语义）完全未实现。修复：升级完成后对受影响仓库 host 发送飞书通知（语义变更说明），运行中任务收尾回帖沿用启动时 token 层级。
 
-20.14 **FR-2.2 审计日志补完**（P1，repos.py）：级联清理只有清理前一行 `log.info("deleted (polling-confirmed), auto-cleanup")`，无清理后确认日志，无"两路信号"记录。修复：清理前后各写审计日志（含两路信号：用户 token 404 + bot token 404）。
+20.14 ~~**FR-2.2 审计日志补完**~~（已作废，Issue #6876）：原要求为级联清理前后各写审计日志（含用户 token 404 + bot token 404 两路信号）。探活已删除该清理路径（404 = 不可判定，不删数据），本项失去对象；现行口径见 FR-2.2：hooks 探测结果 INFO 留痕（repo_key + 状态码）。
 
 20.15 **FR-16.1 唯一索引补 conv_type 列**（P1，db_setup.py:1833）：设计文档要求 `(user_id, repo_key, issue_number, conv_type)` 四列唯一索引，实际实现只有三列缺 conv_type。同一 (user, repo, issue) 不同 conv_type 的会话会撞约束误报冲突。修复：补 conv_type 列，部分索引条件调整为 `WHERE issue_number > 0 AND repo_key != '' AND conv_type = 'task'`。
 
