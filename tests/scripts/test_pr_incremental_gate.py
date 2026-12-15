@@ -5,19 +5,27 @@
 - 变更路径→业务域映射；
 - 无映射回落安全子集且显式标注「未覆盖域，存在漏检可能」（D6②，禁止静默通过）；
 - 三类归因（新增失败 / 基线既有失败 / 资源不足 rc=2、oom-kill）；
-- CLI 执行层（main 退出码 / 预算参数 / 归因可追溯，验收 3、4）。
+- CLI 执行层（main 退出码 / 预算参数 / 已完成与未执行清单 / 归因可追溯）。
 
-ALWAYS_SET 用字面清单对照模块常量——字面即守卫点：模块常量被改动而核对表
-未跟随时，此处必须变红。
+等价性（D6③）：ALWAYS_SET 是与核对表逐项对照的字面清单；另有从 Makefile
+真实入口（lint 目标引用的守卫用例、DOMAINS 变量、test-js glob）机械派生的
+对照用例，入口新增守卫目录/域而未登记时即变红。
 """
 from __future__ import annotations
 
+import fnmatch
 import importlib.util
+import itertools
 import json
+import re
+import subprocess
+import sys
 from pathlib import Path
 
+from src.domains.runtime.engine import incremental_gate as gate_mod
 from src.domains.runtime.engine.incremental_gate import (
     ALWAYS_GUARD_PYTEST_TARGETS,
+    FULL_FALLBACK_ANNOTATION,
     attribute_failures,
     build_gate_commands,
     classify_exit,
@@ -38,6 +46,32 @@ ALWAYS_SET = {
     "tests/test_no_conflict_markers.py",
     "tests/test_issue_2085_contract_guard_alert.py",
 }
+
+_MAKEFILE = Path(__file__).resolve().parents[2] / "Makefile"
+
+
+def _makefile_text() -> str:
+    return _MAKEFILE.read_text(encoding="utf-8")
+
+
+def _recipe(text: str, target: str) -> str:
+    """取 Makefile 目标的 recipe 行（tab 缩进的续行块）。"""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith(f"{target}:"):
+            recipe: list[str] = []
+            for follow in lines[index + 1:]:
+                if not follow.startswith("\t"):
+                    break
+                recipe.append(follow)
+            return "\n".join(recipe)
+    raise AssertionError(f"Makefile 缺少目标 {target}")
+
+
+def _makefile_var(text: str, name: str) -> list[str]:
+    match = re.search(rf"^{name}\s*[?:+]?=\s*(.+)$", text, re.MULTILINE)
+    assert match, f"Makefile 缺少变量 {name}"
+    return match.group(1).split()
 
 
 def _guards(plan) -> set[str]:
@@ -111,7 +145,9 @@ def test_deploy_changes_trigger_deploy_domain_and_preflight():
 
 def test_js_changes_trigger_test_js():
     for path in ("tests/js/test_x.js", "tests/api/js/test_chat.js"):
-        assert plan_gate([path]).run_test_js is True
+        plan = plan_gate([path])
+        assert plan.run_test_js is True
+        assert plan.coverage_map[path] == "test-js", path
     assert plan_gate(["src/kernel/foo.py"]).run_test_js is False
 
 
@@ -133,6 +169,10 @@ def test_unmapped_path_full_business_fallback_option():
     assert "tests/kernel" in plan.business_domains
     assert "tests/mgmt" in plan.business_domains
     assert plan.uncovered_paths == ["docs/README.md"]
+    # 回退并不消灭 uncovered_paths，必须显式标注它已被全量业务覆盖（不得静默）
+    assert FULL_FALLBACK_ANNOTATION in plan.annotations
+    assert UNCOVERED_ANNOTATION not in plan.annotations
+    assert FULL_FALLBACK_ANNOTATION in render_conclusion(plan, {}, {})
 
 
 def test_mixed_changes_domain_convergence_keeps_guards():
@@ -161,11 +201,12 @@ def test_classify_exit_resource_insufficiency():
 
 
 def test_classify_exit_make_rc2_is_failure_not_resource():
-    """make 出错退出码恰为 2：lint 守卫失败必须归失败（退出码 1），不得掩盖成
-    资源不足（退出码 3）——QA Standards-1 回归守卫。"""
+    """make 出错退出码恰为 2：lint / test-js / deploy-preflight 守卫失败必须归失败
+    （退出码 1），不得掩盖成资源不足（退出码 3）——QA Standards-1 回归守卫。"""
+    assert classify_exit(2, batch_kind="make") == "fail"
+    assert classify_exit(1, batch_kind="make") == "fail"
+    assert classify_exit(137, batch_kind="make") == "resource"
     assert classify_exit(2, batch_kind="lint") == "fail"
-    assert classify_exit(1, batch_kind="lint") == "fail"
-    assert classify_exit(137, batch_kind="lint") == "resource"
 
 
 def test_build_commands_use_interpreter_pytest_convention():
@@ -189,12 +230,95 @@ def test_guard_test_paths_change_not_uncovered():
         assert plan.coverage_map[path] == "守卫集（始终必跑）"
 
 
+def test_non_guard_test_file_changes_run_themselves():
+    """根级/非域目录的 test_*.py（make test 会跑、但无域映射）→ 自身即最小执行目标，
+    不得只标注不执行。"""
+    for path in ("tests/test_takeover_flow.py",
+                 "tests/test_issue_1211_pr_pending_merge.py",
+                 "tests/e2e/test_ui_smoke.py"):
+        plan = plan_gate([path])
+        assert plan.uncovered_paths == [], path
+        assert plan.self_test_targets == [path], path
+        assert plan.coverage_map[path] == "自身执行"
+        assert any(path in cmd for cmd in build_gate_commands(plan)), path
+        assert UNCOVERED_ANNOTATION not in plan.annotations
+
+
+def test_shared_test_support_files_stay_annotated_uncovered():
+    """conftest / fakes 等共享支撑文件影响面不可枚举，仍按安全子集回落并标注。"""
+    for path in ("tests/conftest.py", "tests/mock_db.py", "tests/issue_3713_fakes.py"):
+        plan = plan_gate([path])
+        assert plan.uncovered_paths == [path], path
+        assert plan.self_test_targets == []
+        assert UNCOVERED_ANNOTATION in plan.annotations
+
+
+def test_guard_set_derived_from_makefile_lint_targets():
+    """D6③ 等价性：make lint 目标引用的守卫用例文件被修改时，增量入口必须覆盖
+    （自身执行或域），不得落成未覆盖域。"""
+    recipe = _recipe(_makefile_text(), "lint")
+    referenced = set(re.findall(r"(tests/[A-Za-z0-9_./-]+\.py)", recipe))
+    assert referenced, "make lint 未解析到任何 tests/ 目标，派生失效"
+    for target in referenced:
+        assert plan_gate([target]).uncovered_paths == [], target
+
+
+def test_business_domains_derived_from_makefile_domains_variable():
+    """D6③ 等价性：Makefile DOMAINS 的每一域都必须有增量映射路径（守卫集或
+    src 前缀映射），否则该域业务用例永不被增量入口执行。"""
+    domains = _makefile_var(_makefile_text(), "DOMAINS")
+    assert domains, "Makefile 未解析到 DOMAINS，派生失效"
+    guards = set(plan_gate([]).guard_pytest_targets)
+    for domain in domains:
+        if f"tests/{domain}" in guards:
+            continue
+        probe = {"api": "src/api/routes.py", "kernel": "src/kernel/lock.py"}.get(
+            domain, f"src/domains/{domain}/probe.py")
+        assert f"tests/{domain}" in plan_gate([probe]).business_domains, domain
+
+
+def test_all_js_case_files_covered_by_test_js_globs():
+    """D6③ 等价性：tests/ 下每个 JS 用例都必须被 make test-js 的 glob 遍历，
+    否则该类变更触发 make test-js 却静默漏跑（QA Spec-高）。"""
+    repo = Path(__file__).resolve().parents[2]
+    case_files = sorted(p.relative_to(repo).as_posix()
+                        for p in repo.glob("tests/**/test_*.js"))
+    assert case_files, "未找到任何 JS 用例文件，派生失效"
+    globs = re.findall(r"(tests/[A-Za-z0-9_/]+)/test_\*\.js",
+                       _recipe(_makefile_text(), "test-js"))
+    assert globs, "Makefile test-js 未解析到 glob，派生失效"
+    for rel in case_files:
+        assert any(fnmatch.fnmatch(rel, f"{g}/test_*.js") for g in globs), rel
+
+
+def test_test_js_globs_are_all_triggered_by_gate():
+    """反向派生：make test-js 遍历的每个目录，变更时增量入口都必须触发它。"""
+    globs = re.findall(r"(tests/[A-Za-z0-9_/]+)/test_\*\.js",
+                       _recipe(_makefile_text(), "test-js"))
+    assert globs
+    for glob_dir in globs:
+        assert plan_gate([f"{glob_dir}/test_probe.js"]).run_test_js is True, glob_dir
+
+
+def test_render_conclusion_lists_executed_and_pending_domains():
+    """验收 3：预算耗尽时摘要同时输出「按域已完成」与「未执行」。"""
+    plan = plan_gate(["src/kernel/lock.py"])
+    batches = {"executed": ["make lint", '"/usr/bin/python3" -m pytest -q tests/arch'],
+               "resource_pending": [("make lint", ['"/usr/bin/python3" -m pytest -q tests/kernel'])]}
+    text = render_conclusion(plan, {}, batches)
+    assert "已完成（2）" in text
+    assert "make lint" in text
+    assert "tests/kernel" in text
+    assert "未执行" in text
+
+
 def test_to_test_evidence_record_compat():
     """归因 → TestEvidenceRecord 兼容 dict（评审侧 merge_report_section 渲染 seam）。"""
     plan = plan_gate(["src/kernel/lock.py"])
     attribution = attribute_failures(
         {"tests/kernel/test_new.py::test_new[param]"}, {"tests/kernel/test_old.py::test_old"})
-    batches = {"resource_pending": [("pytest tests/mgmt", ["pytest tests/api"])]}
+    batches = {"executed": ["make lint"],
+               "resource_pending": [("pytest tests/mgmt", ["pytest tests/api"])]}
     evidence = to_test_evidence(plan, attribution, batches,
                                 commit_sha="abc1234", baseline_confirmed=True)
     assert evidence["commit_sha"] == "abc1234"
@@ -205,7 +329,9 @@ def test_to_test_evidence_record_compat():
     assert evidence["param_combo_count"] == 1
     names = {c["name"]: c for c in evidence["categories"]}
     assert names["新增失败"]["method_ids"] == ["tests/kernel/test_new.py::test_new[param]"]
-    assert names["资源不足批次"]["method_ids"] == ["pytest tests/mgmt"]
+    # 资源不足是批级信号，不得以 subset_of=added 混进用例归因
+    assert "资源不足批次" not in names
+    assert evidence["resource_batches"] == ["pytest tests/mgmt"]
     assert "make lint" in evidence["execution_log"]
 
 
@@ -215,6 +341,8 @@ _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "pr_incremental_gate
 _spec = importlib.util.spec_from_file_location("pr_incremental_gate", _SCRIPT)
 gate_cli = importlib.util.module_from_spec(_spec)
 assert _spec.loader is not None
+# dataclass 解析字符串注解时要能从 sys.modules 取回本模块
+sys.modules[_spec.name] = gate_cli
 _spec.loader.exec_module(gate_cli)
 
 
@@ -257,23 +385,69 @@ def test_cli_oom_kill_137_exits_resource(tmp_path, monkeypatch):
     assert rc == gate_cli.EXIT_RESOURCE
 
 
-def test_cli_budget_params_reach_runner_and_timeout_total(tmp_path, monkeypatch):
+def test_cli_make_batch_rc2_is_new_failure(tmp_path, monkeypatch):
+    """make 批（test-js / deploy-preflight）rc=2 同样是构建错误 → 新增失败退 1，
+    不得归资源不足退 3。"""
+    for trigger, path in (("make test-js", "tests/js/test_x.js"),
+                          ("make deploy-preflight", "deploy/nginx-grape.conf")):
+        calls = []
+        monkeypatch.setattr(gate_cli, "_run_batch",
+                            _fake_batches(calls, {trigger: (2, "make: *** Error 2")}))
+        out = tmp_path / "r.json"
+        rc = gate_cli.main(["--files-from", _files_arg(tmp_path, [path]),
+                            "--json-out", str(out)])
+        assert rc == gate_cli.EXIT_NEW_FAILURE, trigger
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert any(f"{trigger}:rc=2" in f for f in data["attribution"]["new"]), trigger
+
+
+def test_cli_budget_params_reach_runner_and_total_budget_registered_once(tmp_path, monkeypatch):
     """验收 3：--timeout-domain / --mem-limit-mb 传入批执行；总预算耗尽只登记一次
-    resource（pending 清单含全部未执行批，无逐批重复登记）。"""
+    resource（其后全部未执行批在同一 pending 清单，无逐批重复登记）。"""
     calls = []
     monkeypatch.setattr(gate_cli, "_run_batch", _fake_batches(calls, {}))
+    ticks = itertools.chain([0.0, 0.0, 10.0], itertools.repeat(10.0))
+    monkeypatch.setattr(gate_cli.time, "monotonic", lambda: next(ticks))
+    out = tmp_path / "r.json"
     rc = gate_cli.main(["--files-from", _files_arg(tmp_path, ["src/kernel/x.py"]),
-                        "--timeout-total", "0", "--timeout-domain", "30",
-                        "--mem-limit-mb", "512", "--json-out", str(tmp_path / "r.json")])
+                        "--timeout-total", "5", "--timeout-domain", "30",
+                        "--mem-limit-mb", "512", "--json-out", str(out)])
     assert rc == gate_cli.EXIT_RESOURCE
+    assert len(calls) == 1
     lint_call = calls[0]
     assert lint_call[1] == 30 and lint_call[2] == 512
-    data = json.loads((tmp_path / "r.json").read_text(encoding="utf-8"))
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["executed"] == ["make lint"]
     pending = data["resource_pending"]
-    batches_registered = [p["batch"] for p in pending]
-    assert len(batches_registered) == len(set(batches_registered))  # 无重复登记
-    executed_after = set(data["executed"])
-    assert all(p["batch"] not in executed_after for p in pending)
+    assert len(pending) == 1                            # 只登记一次
+    assert pending[0]["batch"] not in data["executed"]
+    assert pending[0]["pending"]
+    assert "已完成（1）" in data["summary"]              # 摘要含已完成清单
+    assert "未执行" in data["summary"]
+
+
+def test_cli_single_domain_timeout_recorded_as_executed(tmp_path, monkeypatch):
+    """单域超时：该批先计入已执行，再登记其后的未执行批——否则后续批的 pending
+    会重复包含这个已超时的批。"""
+    calls = []
+
+    def fake(command, timeout, mem_limit_mb):
+        calls.append(command)
+        if command == "make lint":
+            raise subprocess.TimeoutExpired(command, timeout)
+        return 0, ""
+
+    monkeypatch.setattr(gate_cli, "_run_batch", fake)
+    out = tmp_path / "r.json"
+    rc = gate_cli.main(["--files-from", _files_arg(tmp_path, ["src/kernel/x.py"]),
+                        "--timeout-domain", "30", "--json-out", str(out)])
+    assert rc == gate_cli.EXIT_RESOURCE
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["executed"][0] == "make lint"
+    assert data["resource_pending"][0]["batch"] == "make lint"
+    assert "make lint" not in data["resource_pending"][0]["pending"]
+    batches_registered = [p["batch"] for p in data["resource_pending"]]
+    assert len(batches_registered) == len(set(batches_registered))
 
 
 def test_cli_pass_and_traceable_attribution(tmp_path, monkeypatch):
@@ -313,7 +487,8 @@ def test_cli_base_equals_head_rejected(tmp_path, capsys, monkeypatch):
     assert raised
 
 
-def test_attribute_failures_three_classes():
+def test_attribute_failures_two_use_case_classes():
+    """用例级归因只有两类；资源不足按批计，只存在于执行层 batches（单一来源）。"""
     baseline = {"tests/kernel/test_a.py::test_a", "tests/kernel/test_b.py::test_b"}
     failures = {
         "tests/kernel/test_a.py::test_a",
@@ -322,4 +497,4 @@ def test_attribute_failures_three_classes():
     result = attribute_failures(failures, baseline)
     assert result["baseline_existing"] == ["tests/kernel/test_a.py::test_a"]
     assert result["new"] == ["tests/kernel/test_new.py::test_new"]
-    assert result["resource_batches"] == []
+    assert set(result) == {"new", "baseline_existing"}
