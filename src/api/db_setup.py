@@ -4435,7 +4435,7 @@ def _fn_api_tokens_valid_until_v1() -> None:
 
 
 register_migration(
-    version="202612160003",
+    version="202612160005",
     name="api-tokens-valid-until-v1",
     kind="safe",
     fn=_fn_api_tokens_valid_until_v1,
