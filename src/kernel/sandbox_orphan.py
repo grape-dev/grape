@@ -43,7 +43,9 @@ _ACK_STATUSES = frozenset({"ok", "completed", "failed"})
 # REQ-D14：两处独立常量无派生/校验即是该事故形态）。显式 ``CLOUD_SANDBOX_ORPHAN_WINDOW_S``
 # 仍最高优先；它与派生值都小于下限时取下限。
 
-# 窗口下限：只挡住「窗口配到分钟级以下」的误配，真实阈值由 ``DEFAULT_ORPHAN_WINDOW_S`` 承担。
+# 窗口下限：只挡住「窗口配到分钟级以下」的误配；真实阈值由 ``orphan_window_s()`` 的
+# 派生链承担（周期 env → 2 × 周期 → 显式窗口覆盖），``DEFAULT_ORPHAN_WINDOW_S`` 仅为
+# 派生链最深一档的回退值。
 # <undecided: 需要沙箱续租间隔与抖动分布实测>（INSUFFICIENT DATA TO VERIFY，登记于
 # docs/issue-4809/plan.md 待决策清单）。
 ORPHAN_WINDOW_MIN_S = 60

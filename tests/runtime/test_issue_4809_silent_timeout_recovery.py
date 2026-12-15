@@ -1121,7 +1121,7 @@ def test_orphan_reason_window_default_derives_from_interval(monkeypatch):
     """F2：reason 函数的 window_s 缺省走 orphan_window_s()（与扫描周期同源派生）。
 
     旧形态缺省是固定 1800：调大周期后 reason 函数仍按 1800 判死。派生口径下
-    SWEEPER_INTERVAL_SECONDS=3600 的窗口是 7200s——2h 陈旧不判死、默认口径判死，
+    SWEEPER_INTERVAL_SECONDS=7200 的窗口是 14400s——3h 陈旧不判死、默认口径判死，
     两条对照证明缺省真的走了派生链。
     """
     from src.kernel import sandbox_orphan as so
