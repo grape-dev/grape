@@ -63,12 +63,24 @@ CHECK_RESULTS = (
     "invalid",        # 参数缺失（accountType/accountName 为空）
 )
 
+# Issue #6300：归属核验凭据的签发/验签结果（A 档链路观测）。
+VERIFY_RESULTS = (
+    "issued",         # OAuth verify 回调签发成功
+    "invalid",        # 提交携带的凭据验签失败（签名/格式/版本）
+    "expired",        # 凭据过 TTL
+    "reused",         # 凭据重放（单次性命中）
+    "mismatch",       # 凭据与提交的渠道/账号名不一致
+    "accepted",       # 验签+核对全通过
+    "present",        # 提交未携带凭据（未核验路径，仍放行）
+)
+
 # ===== 收集器（install 前为 None，调用点全部 no-op）=====
 
 _SEND_CODE: Any = None
 _SUBMIT: Any = None
 _SYNC: Any = None
 _CHECK: Any = None
+_VERIFY: Any = None
 _INSTALL_REGISTRY: Any = None
 
 
@@ -79,7 +91,7 @@ def install(registry: Any) -> None:
     换一个 registry（测试里常见）则重新绑定，避免旧 registry 的计数继续被读到
     （与 ``claim_metrics.install`` 同口径）。
     """
-    global _SEND_CODE, _SUBMIT, _SYNC, _CHECK, _INSTALL_REGISTRY
+    global _SEND_CODE, _SUBMIT, _SYNC, _CHECK, _VERIFY, _INSTALL_REGISTRY
     from prometheus_client import Counter
 
     if _INSTALL_REGISTRY is registry and _SEND_CODE is not None:
@@ -111,12 +123,21 @@ def install(registry: Any) -> None:
             ["result"],
             registry=registry,
         )
+        # Issue #6300 A 档：归属核验凭据签发/验签结果——已核验/未核验占比与
+        # 重放/失配率是这道闸的核心运维信号。
+        _new_verify = Counter(
+            "grape_beta_apply_verify_total",
+            "Beta apply ownership verify credential results (Issue #6300).",
+            ["result"],
+            registry=registry,
+        )
     except ValueError:  # pragma: no cover - 同一 registry 重复注册（幂等）
         return
     _SEND_CODE = _new_send_code
     _SUBMIT = _new_submit
     _SYNC = _new_sync
     _CHECK = _new_check
+    _VERIFY = _new_verify
     _INSTALL_REGISTRY = registry
 
 
@@ -142,6 +163,10 @@ def record_submit(result: str) -> None:
 def record_check(result: str) -> None:
     """记一次匿名账号存在性探测结果（result 取 ``CHECK_RESULTS`` 之一）。"""
     _inc(_CHECK, result=str(result or "unknown"))
+
+def record_verify(result: str) -> None:
+    """记一次归属核验凭据结果（result 取 ``VERIFY_RESULTS`` 之一，Issue #6300）。"""
+    _inc(_VERIFY, result=str(result or "invalid"))
 
 
 def record_sync(action: str, reason: str = "") -> None:
