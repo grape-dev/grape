@@ -45,8 +45,9 @@
 
 「工具在飞」的定义只有一条：**最后一条工具行是 `tool_use`**（该工具尚无
 `tool_result`/`tool_finish`）。判据读 `tool_open_since`，落地实现是
-`task_activity.open_tool_epoch`（一条 `type IN (工具类) ORDER BY id DESC` 的索引查询，
-脏时间行跳过继续看）。这样 opcencode 这类**只发 `tool_use`**（`_ndjson_common.convert_event`
+`task_activity._latest_tool_row`（一条 `type IN (工具类) ORDER BY id DESC` 的索引查询，
+脏时间行跳过继续看）——它与 `last_tool_call_at` **共用同一次扫描**：无进展 sweeper 在进程级
+`db_lock` 内逐任务执行，查询数以 4 条为上限，不为在飞事实再加一条。这样 opcencode 这类**只发 `tool_use`**（`_ndjson_common.convert_event`
 不产回执）与 ACP 这类**发 `tool_use` + 回执**的引擎，都不需要判据侧分支特判。
 
 ### 2.1 在飞上限（B2 数值登记）

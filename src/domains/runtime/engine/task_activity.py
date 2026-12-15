@@ -138,20 +138,6 @@ def _latest_epoch_of(cursor, task_id, types=None) -> float | None:
     return None
 
 
-def progress_timestamps(cursor, task_id, tool_types=None, progress_types=None,
-                        reasoning_types=None) -> dict:
-    from src.domains.runtime.engine import liveness
-    return {
-        "last_activity_at": _latest_epoch_of(cursor, task_id),
-        "last_tool_call_at": _latest_epoch_of(
-            cursor, task_id, tool_types or liveness.TOOL_CALL_EVENT_TYPES),
-        "last_reasoning_at": _latest_epoch_of(
-            cursor, task_id, reasoning_types or liveness.REASONING_EVENT_TYPES),
-        "last_effective_progress_at": _latest_epoch_of(
-            cursor, task_id, progress_types or liveness.EFFECTIVE_PROGRESS_EVENT_TYPES),
-        "tool_open_since": open_tool_epoch(cursor, task_id),
-    }
-
 
 
 def _latest_tool_row(cursor, task_id, types):
@@ -192,8 +178,10 @@ def open_tool_epoch(cursor, task_id) -> float | None:
     「引擎是不是正在等一条命令」，与「有进展」（工具已经产出）是两个事实，判据据此把
     长命令/长终端输出和模型流中断区分开（`liveness.classify_progress` 的 tool_running）。
 
-    与 `progress_timestamps` 共用 `_latest_tool_row` 的同一次扫描口径；单独具名是给
-    只看在飞事实的调用方与用例用。
+    **仅测试/兼容入口**：生产路径不单独调用本函数——`progress_timestamps` 用
+    `_latest_tool_row` 的一次扫描同时给出 `last_tool_call_at` 与 `tool_open_since`
+    （无进展 sweeper 在进程级 `db_lock` 内逐任务执行，不能多一条查询）。保留本函数
+    供用例与只看在飞事实的调用方，语义与合并口径一致。
     """
     from src.domains.runtime.engine import liveness as _lv
     _row = _latest_tool_row(
