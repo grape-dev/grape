@@ -202,9 +202,8 @@ def install_exception_handlers(app: FastAPI) -> None:
         """
         detail = exc.detail
         headers = getattr(exc, "headers", None)
-        # Issue #7003：路由自构造的 5xx 此前不落任何日志（500 与 ERROR 日志对不上）。
         # status_code >= 500 统一经 log_api_error 落一条可诊断 ERROR（沿
-        # __cause__/__context__ 带出原始异常），4xx 仍不落 ERROR。
+        # __cause__/__context__ 带出原始异常）；4xx 不落 ERROR。
         if exc.status_code >= 500:
             cause = exc.__cause__ or exc.__context__
             rid = log_api_error(request, exc, reason="http_exception_500", cause=cause)

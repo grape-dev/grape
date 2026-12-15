@@ -1,12 +1,10 @@
-"""Issue #7003：路由自构造 ``HTTPException(500)`` 必落一条可诊断 ERROR。
+"""Issue #7003：路由自构造 ``HTTPException(5xx)`` 必落一条可诊断 ERROR。
 
-事故形态：12 处路由 ``raise HTTPException(500, detail={..., str(e)})`` 只进
-``http_exception_handler``（原实现无任何日志）——29 次 500 对应 ``API error``
-ERROR 0 条；同时 ``detail.message`` 把异常原文回吐客户端。修复后处理器对
-``status_code >= 500`` 统一落 ``log_api_error``，并沿 ``__cause__``/``__context__``
-记录原始异常（根因线索不随 ``str(e)`` 删除而丢失）。
-
-装配链沿用 #4248 写法：``build_app`` 注册 → 入口再 ``install_exception_handlers``。
+保障的不变量：``status_code >= 500`` 经 ``http_exception_handler`` 统一落一条
+``log_api_error`` ERROR（沿 ``__cause__``/``__context__`` 记录原始异常），同一 500
+只落这一条；5xx 响应体为通用文案、不回吐异常原文；4xx 不落 ERROR；flat
+envelope 500 信封形状不变。装配链沿用 #4248 写法：``build_app`` 注册 →
+入口再 ``install_exception_handlers``。
 """
 import logging
 
@@ -67,7 +65,7 @@ def test_http_500_error_log_carries_cause_and_generic_body(caplog):
     # 根因沿链保留：原始异常类型与 repr 必须出现在同一条 ERROR 中
     assert "cause_type=ValueError" in msg
     assert "boom-internal" in msg
-    assert "ValueError" in msg.split("cause traceback:")[-1] or "boom-internal" in msg
+    assert "ValueError" in msg.split("cause traceback:")[-1]
 
 
 def test_http_500_logs_single_error_record(caplog):
