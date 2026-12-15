@@ -34,7 +34,7 @@
 
 ## T5 失败原因落库与看板
 
-- [x] 注册式迁移 `202612140002` 补 `agent_runtimes.probe_reason`（kind=safe + post_check）
+- [x] 注册式迁移 `202612170001` 补 `agent_runtimes.probe_reason`（kind=safe + post_check）
 - [x] 心跳消费五个 UPDATE 分支写入 `probe_reason`
 - [x] `dashboard_runtime_rows` 补选该列，`insight/routes/dashboard.py` 下发 `probe_reason`
 
