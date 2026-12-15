@@ -2756,7 +2756,7 @@ def _finalize_review_summary(repo_key: str, issue_number, agent_type: str) -> tu
     ``structured_output.conclusion``，退回 ``result`` 前
     ``_FINALIZE_REVIEW_SUMMARY_MAX_CHARS`` 字；PR 号取同一事件 payload 的
     ``pull_request.number``。
-    任何解析失败一律降级为空串/空引用，由调用方给兜底文案（请审核确认交付结果）。
+    任何解析失败一律降级为空串/空引用，兜底文案由调用方决定。
 
     ``issue_number`` 保持平台原生形态（数字或 gitee 字符串 ident），编号归一走
     ``_issue_num_or_ident``，不得再 ``int()`` 强转——ident 强转必抛且被吞，通知正文归空。

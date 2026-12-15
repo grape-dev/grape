@@ -219,3 +219,19 @@ def test_qa_gate_blocked_notifies_even_if_stage_setter_fails():
 
     assert _res == "qa_failed_blocked_stage_error", _res
     assert len(calls) == 1, calls
+
+
+def test_empty_conclusion_falls_back_to_fact_text():
+    """末棒 completed 但没有结论：正文传事实文案，不传空串让包装器去补引导语。"""
+    _seed()
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE events SET structured_output=?, result=NULL, payload=? "
+                  "WHERE repo_key=? AND agent_type='sre'",
+                  ("{}", "{}", _REPO))
+        db.commit()
+    calls = []
+    _res = _finalize_with_notify_spy(calls)
+    assert _res == "pending_review", _res
+    assert len(calls) == 1, calls
+    assert calls[0][2] == "本次结论未能读取", calls[0][2]
