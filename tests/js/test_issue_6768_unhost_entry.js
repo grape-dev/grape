@@ -7,11 +7,10 @@
  *   1. #repos 列表页不再渲染「解除托管」按钮与帮助入口，也不再接线解除托管；
  *   2. zh/en repos.json 不再保留 unhost_btn / unhost_help_link，且键集合一致；
  *   3. 项目设置页解除托管仍复用 /repos/remove，并带 repo_key/provider 做同名仓跨平台隔离；
- *   4. 项目设置页改为输入完整仓库名（repo.fullName）的二次确认，不符时无法确认；
- *   5. 确认弹窗先讲清后果：必须传 message 影响说明（清空范围 + 不可恢复 + 谨慎操作），
- *      且 showPrompt 渲染前经 _esc 转义；
+ *   4. 项目设置页解除托管走 showConfirm（取消/确认），不要求输入完整仓库名（与 dev 口径一致）；
+ *   5. 确认文案先讲清后果：confirm_remove 覆盖清空范围 + 不可恢复 + 谨慎操作；
  *   6. zh/en 的 unhost_warning 覆盖完整影响范围（与 FAQ 指向一致）；
- *   7. FAQ 源文件与生成的 help.html 均只声明「项目设置」入口；
+ *   7. FAQ 源文件与生成的 help.html 均只声明「项目设置」入口，且不再要求输入仓库名；
  *   8. 本清单条数与 check() 个数一致（CS2-05 防复发）。
  */
 const assert = require('assert');
@@ -100,44 +99,29 @@ check('项目设置解除托管复用 /repos/remove，带 repo_key/provider 做�
   );
 });
 
-check('项目设置解除托管改为输入完整仓库名的二次确认', function () {
+check('项目设置解除托管走 showConfirm 且不要求输入仓库名', function () {
   const m = SETTINGS.match(/function unhost\(\)\s*\{[\s\S]*?\n\}/);
   const body = m ? m[0] : '';
   assert.ok(body, '项目设置应保留 unhost 函数');
-  assert.ok(/G\.app\.showPrompt\(\{/.test(body), 'unhost 应使用 showPrompt 做输入确认');
-  assert.ok(/const fullName = repo\.value\.fullName/.test(body), '确认对象应为完整仓库名');
-  assert.ok(
-    /validate:\s*function\s*\(val\)\s*\{[\s\S]{0,160}val !== fullName[\s\S]{0,120}return false/.test(
-      body
-    ),
-    '输入与仓库名不一致时应拒绝确认'
-  );
-  assert.ok(!/G\.app\.showConfirm\(/.test(body), 'unhost 不应再走无输入的 showConfirm');
-  // D1（#3777 首轮）：警示级别不是 showToast 的合法位置，第二参会被当成描述文本渲染
-  assert.ok(
-    !/showToast\(t\('settings\.host\.unhost_name_mismatch'[^)]*\)\s*,/.test(body),
-    '不匹配提示不应给 showToast 传第二参（会被渲染成描述行）'
-  );
-  assert.ok(/danger:\s*true/.test(body), '不可恢复动作应保留危险色强调（showPrompt danger）');
+  assert.ok(/G\.app\.showConfirm\(/.test(body), 'unhost 应走 showConfirm（取消/确认，不要求输入）');
+  assert.ok(/t\('settings\.host\.confirm_remove'/.test(body), '确认文案应取 settings.host.confirm_remove');
+  assert.ok(!/G\.app\.showPrompt\(/.test(body), 'unhost 不应再走 showPrompt 输入确认（与 dev 口径一致）');
+  assert.ok(!/validate:|placeholder:/.test(body), '不要求输入仓库名，因此无校验与输入占位');
+  assert.ok(/\{ danger: true \}/.test(body), '不可恢复动作应保留危险色强调');
 });
 
-check('解除托管确认弹窗必须先讲清后果（影响说明 + 输入名）', function () {
-  const m = SETTINGS.match(/function unhost\(\)\s*\{[\s\S]*?\n\}/);
-  const body = m ? m[0] : '';
-  assert.ok(
-    /message:\s*t\('settings\.host\.unhost_prompt_message'/.test(body),
-    '确认弹窗必须带影响说明（message），不能只有一个输入框'
-  );
-  const zhMsg = ZH_SETTINGS.host.unhost_prompt_message || '';
-  const enMsg = EN_SETTINGS.host.unhost_prompt_message || '';
+check('解除托管确认文案先讲清后果（清空范围 + 不可恢复）', function () {
+  const zhMsg = ZH_SETTINGS.host.confirm_remove || '';
+  const enMsg = EN_SETTINGS.host.confirm_remove || '';
   for (const m2 of ['需求中心', '流水线', '项目知识基线', '不可恢复', '谨慎操作']) {
-    assert.ok(zhMsg.includes(m2), `unhost_prompt_message[zh] 应包含 ${m2}`);
+    assert.ok(zhMsg.includes(m2), `confirm_remove[zh] 应包含 ${m2}`);
   }
   for (const m2 of ['Issues Center', 'pipeline', 'knowledge baseline', 'cannot be undone']) {
-    assert.ok(enMsg.includes(m2), `unhost_prompt_message[en] 应包含 ${m2}`);
+    assert.ok(enMsg.includes(m2), `confirm_remove[en] 应包含 ${m2}`);
   }
-  assert.ok(/prompt-message/.test(APP_JS), 'showPrompt 应渲染 message 区块');
-  assert.ok(/message[\s\S]{0,120}_esc\(o\.message\)/.test(APP_JS), 'message 必须经 _esc 转义');
+  for (const k of ['unhost_prompt_title', 'unhost_prompt_message', 'unhost_prompt_placeholder', 'unhost_name_mismatch']) {
+    assert.ok(!(k in (ZH_SETTINGS.host || {})), `确认弹窗回退后不应残留输入式词条：${k}`);
+  }
 });
 
 check('设置页警告覆盖完整影响范围（与 FAQ 指向一致）', function () {
@@ -156,12 +140,12 @@ check('FAQ 与 help.html 仅保留项目设置入口', function () {
   assert.ok(/Q14[\s\S]{0,40}unhost/.test(q14), 'FAQ 应有取消托管小节（锚点 q14-unhost）');
   assert.ok(/GitHub/.test(q14) && /GitCode/.test(q14), 'FAQ 应覆盖 GitHub 与 GitCode');
   assert.ok(/项目设置[\s\S]{0,20}解除托管/.test(q14), 'FAQ 应说明项目设置入口');
-  assert.ok(/完整仓库名/.test(q14), 'FAQ 应说明输入完整仓库名的二次确认');
+  assert.ok(!/完整仓库名/.test(q14), 'FAQ 不应再要求输入完整仓库名（回退 dev 口径）');
   assert.ok(!/仓库列表卡片/.test(q14), 'FAQ 不应再声明仓库列表卡片入口');
   assert.ok(/不可恢复/.test(q14), 'FAQ 应说明不可恢复影响');
   assert.ok(/faq-q14-unhost/.test(HELP_HTML), 'help.html 生成物应包含该小节锚点');
   assert.ok(/取消（解除）托管/.test(HELP_HTML), 'help.html 生成物应包含取消托管步骤正文');
-  assert.ok(/完整仓库名/.test(HELP_HTML), 'help.html 生成物应包含输入完整仓库名的确认说明');
+  assert.ok(!/完整仓库名/.test(HELP_HTML), 'help.html 生成物不应再要求输入完整仓库名');
 });
 
 check('顶部清单与 check() 数量一致（CS2-05 防复发）', function () {
