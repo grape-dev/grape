@@ -1,4 +1,8 @@
-﻿"""全接口 PEP 的路径推导规则（纯函数，覆盖主要路由族）。"""
+﻿"""全接口 PEP 的路径推导规则（纯函数，覆盖主要路由族）与 install 中间件判定。"""
+
+import json
+
+from fastapi import APIRouter, FastAPI
 
 from src.api.authz_global import derive
 
@@ -17,3 +21,59 @@ def test_derive_org_route():
 def test_derive_platform_route():
     assert derive("/api/scenes/9/apply", "POST") == ("repo.scene.apply", "repo")
     assert derive("/health", "GET") is None
+
+
+def _middleware_app() -> FastAPI:
+    router = APIRouter()
+
+    @router.get("/orgs/{org_id}/members")
+    def _members(org_id: str):
+        return {"org_id": org_id}
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    return app
+
+
+def test_install_middleware_shadow_enforce_unavailable(tmp_path, monkeypatch, caplog):
+    """install 装出的中间件：shadow 放行留痕、模块 enforce 403、PDP 不可用 503。"""
+    monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "shadow")
+    allowlist = tmp_path / "allowlist.json"
+    allowlist.write_text(json.dumps({"modules": [
+        {"module": "org.member", "reason": "先 shadow 观察", "review_on": "2027-03-31"}
+    ]}), encoding="utf-8")
+    monkeypatch.setenv("GRAPE_AUTHZ_SHADOW_ALLOWLIST", str(allowlist))
+
+    from fastapi.testclient import TestClient
+
+    from src.api import authz_global, authz_pep, deps
+
+    monkeypatch.setattr(deps, "get_current_user_or_api_key_or_admin",
+                        lambda request: {"id": "u2", "auth_type": "jwt"})
+    verdict: dict = {"check": lambda **_: {"allow": False, "reason": "TIER_INSUFFICIENT"}}
+    monkeypatch.setattr(authz_pep, "check", lambda **kw: verdict["check"](**kw))
+
+    app = _middleware_app()
+    authz_global.install(app)
+    with TestClient(app) as client:
+        with caplog.at_level("WARNING"):
+            shadow = client.get("/api/orgs/org-1/members")
+        assert shadow.status_code == 200
+        assert "[AUTHZ_GLOBAL] shadow deny" in caplog.text
+
+        monkeypatch.setenv("GRAPE_AUTHZ_ENFORCE_MODULES", "org.member")
+        denied = client.get("/api/orgs/org-1/members")
+        assert denied.status_code == 403
+        assert denied.json()["detail"] == {
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "capability": "org.member.read", "scope": "org:org-1",
+            "reason": "TIER_INSUFFICIENT",
+        }
+
+        def _unavailable(**_):
+            raise authz_pep.AuthzUnavailable("pdp down")
+
+        verdict["check"] = _unavailable
+        unavailable = client.get("/api/orgs/org-1/members")
+        assert unavailable.status_code == 503
+        assert unavailable.json()["detail"]["error_code"] == "AUTHZ_UNAVAILABLE"
