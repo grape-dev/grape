@@ -4049,12 +4049,11 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         _flags["push_credential_health"] = _hv
         _flags["expires_at"] = _h.get("expires_at") or ""
         _flags["checked_at"] = _h.get("checked_at") or ""
-    _username = str(user.get("username") or "")
     def _repo_scope(r):
         if str(r.get("org_id", "") or "") in _my_orgs:
             return "org"
-        owner = str(r.get("full_name") or "").split("/")[0]
-        return "personal" if owner and owner == _username else "external"
+        # 无组织归属：有管理关系的是个人仓；只有成员关系的才归外部协作仓。
+        return "personal" if bool(r.get("is_admin")) else "external"
 
     _rows = [{
         "repo_key": r["repo_key"],
