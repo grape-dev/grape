@@ -1825,3 +1825,11 @@ jobs:
             tests/runtime/test_llm_broker_wrong_door.py \
             tests/api/test_llm_broker_admin_live_probe.py \
             tests/api/test_llm_broker_admin_mount.py
+
+      - name: "Engine scope uid type normalisation regression (issue #6828)"
+        # Issue #6828：user 档 scope 判定的两侧先归一再比。本 job 逐文件列举 pytest
+        # step、无全量兜底，未登记即 CI 零命中——比较回退成字符串/整数直接判等时，
+        # 合法的 user 档绑定又被判 scope 不匹配、入队即 failed，且不会变红。
+        # 用例同时锁「解析到别的账号仍拒绝」与「owner_name 解析不到仍 fail-closed」。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6828_engine_scope_uid_type.py
