@@ -106,3 +106,25 @@ def test_simulate_add_bundle_is_read_only(tmp_path, monkeypatch):
     report = json.loads(res.stdout)
     assert "repo.code.read" in report["added"]
     assert not [r for r in service.list_bindings("org:acme") if r["bundle_code"] == "repo-admin"]
+
+
+def test_dump_restore_round_trip(tmp_path, monkeypatch):
+    service = _seed(tmp_path, monkeypatch)
+    service.grant("grape:9", "org-owner", "org:acme")
+    db_path = tmp_path / "authz.sqlite"
+    env = _env(db_path)
+    dump = tmp_path / "dump.json"
+    res = _run("authz_db_dump.py", ["--db", str(db_path), "--apply", "--out", str(dump)], env)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    from src.domains.authz import db
+
+    db.conn().execute("DELETE FROM grape_t_auth_binding")
+    db.conn().commit()
+    assert not service.list_bindings("org:acme")
+
+    res = _run("authz_restore.py", [
+        "--file", str(dump), "--apply", "--confirm", "restore",
+    ], env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert [r for r in service.list_bindings("org:acme") if r["bundle_code"] == "org-owner"]
