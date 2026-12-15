@@ -56,7 +56,9 @@ def collect_changed_files(base: str, head: str) -> list[str]:
     return [line.strip() for line in out.stdout.splitlines() if line.strip()]
 
 
-def _run_batch(command: str, timeout: int | None) -> tuple[int, str]:
+def _run_batch(command: str, timeout: int | None, mem_limit_mb: int | None) -> tuple[int, str]:
+    if mem_limit_mb:
+        command = f"ulimit -v {mem_limit_mb * 1024}; {command}"
     proc = subprocess.run(command, shell=True, cwd=_REPO_ROOT,
                            capture_output=True, text=True, timeout=timeout)
     return proc.returncode, (proc.stdout + proc.stderr)
@@ -90,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline-failures", default=None, help="基线既有失败 JSON（数组或 {failures: []}）")
     parser.add_argument("--timeout-total", type=int, default=_env_int("GRAPE_GATE_TIMEOUT_TOTAL"))
     parser.add_argument("--timeout-domain", type=int, default=_env_int("GRAPE_GATE_TIMEOUT_DOMAIN"))
+    parser.add_argument("--mem-limit-mb", type=int, default=_env_int("GRAPE_GATE_MEM_LIMIT_MB"),
+                        help="单域进程地址空间上限（ulimit -v，防 oom-kill 前置预算）")
     parser.add_argument("--full-business-fallback", action="store_true",
                         help="无映射时执行全部业务域（替代安全子集回落）")
     parser.add_argument("--dry-run", action="store_true", help="只输出执行计划与命令清单")
@@ -131,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
             time.monotonic() - started >= args.timeout_total
 
     if plan.run_lint:
-        rc, log = _run_batch(GATE_LINT_COMMAND, args.timeout_domain)
+        rc, log = _run_batch(GATE_LINT_COMMAND, args.timeout_domain, args.mem_limit_mb)
         executed.append(GATE_LINT_COMMAND)
         if classify_exit(rc) == "resource":
             resource_batches.append((GATE_LINT_COMMAND, _remaining_commands()))
@@ -144,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
             resource_batches.append((command, _remaining_commands()))
             continue
         try:
-            rc, log = _run_batch(command, args.timeout_domain)
+            rc, log = _run_batch(command, args.timeout_domain, args.mem_limit_mb)
         except subprocess.TimeoutExpired:
             resource_batches.append((command, _remaining_commands()))
             continue
