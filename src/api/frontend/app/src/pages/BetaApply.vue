@@ -421,9 +421,7 @@ const emailVerifyMessage = ref('')
 const verifying = ref(false)
 const verifyLocked = ref(false)
 const verifyToken = ref('')
-const verifyProvider = ref('')
-const multiIdentities = ref([])     // B 档多绑定时给用户选
-const prefillFromLogin = ref(false)
+// B 档多绑定时保持手填（不替用户猜），不引入未渲染的选择状态
 let codeTimer = null
 
 // 语言包：zh 永远装载（提供提交用规范文本），当前语言用于显示
@@ -650,12 +648,9 @@ onMounted(async () => {
         form.fAccountType = items[0].provider
         form.fAccountName = items[0].username
         verifyLocked.value = true
-        verifyProvider.value = items[0].provider
         // B 档无独立凭据：已登录事实即归属证据，提交按 prefill 标记走
         verifyToken.value = ''
-        prefillFromLogin.value = true
       } else if (items.length > 1) {
-        multiIdentities.value = items
       }
     }
   } catch (e) { /* 未登录/接口异常：静默走手填 */ }
@@ -806,7 +801,6 @@ function startVerify() {
 // 回调带凭据回页：验签前的本地消费——锁定渠道与账号名（提交时随表单带凭据）。
 function consumeVerifyToken(tok, provider) {
   verifyToken.value = tok
-  verifyProvider.value = provider || ''
   if (provider) form.fAccountType = provider
   // 账号名以凭据内容为准：调只读换取端点拿 login（不把第三方用户名进 URL 的
   // #3054 口径由服务端凭据自证——这里用签发侧的附带回传）。
@@ -1011,6 +1005,9 @@ function submitForm() {
 }
 .beta__hint--field {
   margin: 0 0 var(--s-3) 0;
+}
+.beta__hint--ok {
+  color: var(--c-success);
 }
 .beta__hint--error {
   color: var(--c-danger);

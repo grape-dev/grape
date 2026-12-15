@@ -23,7 +23,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = 'e2410dea6dc97c1c'
+LOCALE_FINGERPRINT = 'cd24d7214f892c87'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -32,10 +32,10 @@ LOCALE_FINGERPRINT = 'e2410dea6dc97c1c'
 # 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
 # 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
 CACHE_VER = {
-    'index.html': ('209', '53'),
-    'admin.html': ('20261213-16', '20261114-23'),
-    'register.html': ('162', '45'),
-    'forgot.html': ('162', '45'),
+    'index.html': ('210', '53'),
+    'admin.html': ('20261213-17', '20261114-23'),
+    'register.html': ('163', '45'),
+    'forgot.html': ('163', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）

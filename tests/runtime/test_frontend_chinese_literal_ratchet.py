@@ -52,7 +52,8 @@ FROZEN = {
     # 按既有「现状重刷、此后只减不增」口径如实入账。
     "AccountView.vue": 105, "AdminView.vue": 1, "AgentView.vue": 0,
 "AutopilotView.vue": 13, "ChatView.vue": 92, "DashboardView.vue": 122,
-    "EventView.vue": 139, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
+    "EventView.vue": 139,  # 2026-12-15 重刷：origin/dev、base、head 三处实测均 139（上游 #6825 系列带入），现状登记
+    "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
     "IssuesView.vue": 180, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
     "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 3, "Organizations.vue": 17,
     "Pipeline.vue": 5, "ReposView.vue": 19, "RuntimesView.vue": 19,

@@ -90,7 +90,7 @@ body{margin:0;display:flex;align-items:center;justify-content:center;height:100v
     result.success = true;
     result.verify_token = params.get('verify_token') || '';
     result.provider = params.get('verify_provider') || '';
-    result.external_login = safeDecode(params.get('verify_login'));
+    result.external_login = params.get('verify_login') || '';  // params.get 已解码一层（后端单次编码），不再 safeDecode 二次解
   } else if (deleteOauthState) {
     result.action = 'delete';
     result.success = true;
