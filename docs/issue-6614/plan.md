@@ -52,7 +52,7 @@
 
 ### 2.1 在飞上限（B2 数值登记）
 
-**Numerical Recommendation: `_TOOL_IN_FLIGHT_MAX_FACTOR`**
+**Numerical Recommendation: `TOOL_IN_FLIGHT_MAX_FACTOR`**
 
 - Proposed value：`4 × 阈值`（600s 阈值 → 2400s）
 - Kind of value：Calculated from other sourced values（策略上界）
@@ -77,9 +77,9 @@
   与写进 `errors` 的那条诊断同源（reason / stall_kind / 各年龄 / 重派轮次）。
 - `cloud_worker`：`text`/`reasoning` 的合并窗口封顶 `_LOG_MERGE_WINDOW_SECONDS = 20s`
   （判据能收紧到的最小窗口是 3× 心跳周期 = 90s，20s 留 4 倍余量），到点即落盘。
-- `stall_observe`：读侧**保留自有** `EFFECTIVE_PROGRESS_TYPES`（与 `liveness` 的集合定义
-  不同：读侧含 step_finish/done/error），在 `compute_progress_snapshot` 计算有效进展时
-  **显式剔除 reasoning**——「有效进展」仍是两处定义，属复审登记的技术债；快照新增 `tool_in_flight` / `tool_in_flight_sec`；
+- `stall_observe`：读侧 `EFFECTIVE_PROGRESS_TYPES` **直接取
+  `liveness.EFFECTIVE_PROGRESS_EVENT_TYPES`**（单源，不再自建第二份；reasoning 因此天然不计入
+  有效进展，无需额外剔除）；快照新增 `tool_in_flight` / `tool_in_flight_sec`；
   `evaluate_stall` 用同一个在飞界（`liveness.tool_in_flight_max`；传入阈值已在
   `effective_threshold()` 按 long_running 放大时不再二次乘）豁免在飞工具——否则卡片会把
   判据豁免的形态显示成停摆。

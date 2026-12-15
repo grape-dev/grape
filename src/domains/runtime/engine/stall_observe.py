@@ -289,7 +289,6 @@ def compute_progress_snapshot(task: Dict[str, Any],
     msgs.sort(key=lambda m: m.get("seq") or 0)
 
     last_effective = None
-    last_effective_judge = None
     last_reasoning = None
     last_effective_type = ""
     last_effective_tool = ""
@@ -303,9 +302,6 @@ def compute_progress_snapshot(task: Dict[str, Any],
         if mtype in ("reasoning",) and ts is not None:
             if last_reasoning is None or ts >= last_reasoning:
                 last_reasoning = ts
-        if mtype in EFFECTIVE_PROGRESS_TYPES:
-            if ts is not None and (last_effective_judge is None or ts >= last_effective_judge):
-                last_effective_judge = ts
         if mtype in EFFECTIVE_PROGRESS_TYPES:
             effective_count += 1
             if ts is not None and (last_effective is None or ts >= last_effective):
@@ -347,7 +343,7 @@ def compute_progress_snapshot(task: Dict[str, Any],
     if last_activity is None:
         last_activity = started
     silent_sec = max(0.0, now - last_activity) if last_activity is not None else None
-    _judge_anchor = last_effective_judge if last_effective_judge is not None else started
+    _judge_anchor = last_effective if last_effective is not None else started
     effective_silent_sec = (max(0.0, now - _judge_anchor)
                              if _judge_anchor is not None else None)
 

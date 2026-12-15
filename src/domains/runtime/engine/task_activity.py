@@ -138,8 +138,6 @@ def _latest_epoch_of(cursor, task_id, types=None) -> float | None:
     return None
 
 
-
-
 def _latest_tool_row(cursor, task_id, types):
     """最近一条**工具**行（``(type, created_at)``，时间不可解析的行跳过往前看）。
 
