@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 
@@ -102,3 +103,151 @@ print('archive-ok', flush=True)
         names = set(tar.getnames())
     assert "grape-worker/VERSION" in names, names
     assert "grape-worker/SHA256SUMS" in names, names
+
+
+def _isolated_wp(monkeypatch, tmp_path):
+    """把 worker_package 缓存面隔离到 tmp（不动真实 data/cache），并停掉网络类副作用。"""
+    import src.kernel.worker_package as wp
+    monkeypatch.setattr(wp, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(wp, "PKG_PATH", os.path.join(str(tmp_path), "grape-worker.tar.gz"))
+    monkeypatch.setattr(wp, "VERSION_PATH", os.path.join(str(tmp_path), "VERSION"))
+    monkeypatch.setattr(wp, "WHEELS_DIR", os.path.join(str(tmp_path), "wheels"))
+    os.makedirs(wp.WHEELS_DIR, exist_ok=True)
+    monkeypatch.setattr(wp, "_find_pythons", lambda: {})
+    monkeypatch.setattr(wp, "_ensure_wheels", lambda py_version="": wp.WHEELS_DIR)
+    monkeypatch.setattr(wp, "_ensure_grape_cli_wheel", lambda whl_dir: whl_dir)
+    return wp
+
+
+class TestBackgroundSingleFlight:
+    """Issue #6923：后台构建单飞 + 在途合并（同一时刻至多一个构建）。
+
+    并发调用 start_background_build 时只登记一次构建；等待方共享同一结果
+    （state 收敛为 ok / failed），不会各自再起构建。
+    """
+
+    def test_concurrent_start_builds_merge_into_one(self, monkeypatch, tmp_path):
+        wp = _isolated_wp(monkeypatch, tmp_path)
+        monkeypatch.setattr(wp, "MANIFEST", ["pyproject.toml"])
+        calls = []
+        lock = threading.Lock()
+
+        def _fake_build():
+            with lock:
+                calls.append(time.monotonic())
+            time.sleep(0.3)
+            return wp.PKG_PATH
+
+        monkeypatch.setattr(wp, "build_package", _fake_build)
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(wp.start_background_build()))
+                   for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        assert len(calls) == 1, f"并发应合并为一次构建，实际 {len(calls)} 次"
+        assert results, "start_background_build 未返回状态"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and wp.background_build_status()["state"] != "ok":
+            time.sleep(0.05)
+        assert wp.background_build_status()["state"] == "ok", wp.background_build_status()
+
+    def test_failed_build_reports_failed_state(self, monkeypatch, tmp_path):
+        wp = _isolated_wp(monkeypatch, tmp_path)
+
+        def _boom():
+            raise RuntimeError("wheel download exploded")
+
+        monkeypatch.setattr(wp, "build_package", _boom)
+        wp.start_background_build()
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and wp.background_build_status()["state"] == "building":
+            time.sleep(0.05)
+        st = wp.background_build_status()
+        assert st["state"] == "failed", st
+        assert "wheel download exploded" in st["error"], st
+
+    def test_start_build_is_idempotent_while_in_flight(self, monkeypatch, tmp_path):
+        """构建在飞时重复登记是 no-op（等待方合并到同一结果），不再起线程。"""
+        wp = _isolated_wp(monkeypatch, tmp_path)
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow_build():
+            started.set()
+            release.wait(timeout=30)
+            return wp.PKG_PATH
+
+        monkeypatch.setattr(wp, "build_package", _slow_build)
+        first = wp.start_background_build()
+        assert started.wait(timeout=30)
+        again = wp.start_background_build()
+        assert again["state"] == "building", again
+        release.set()
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and wp.background_build_status()["state"] != "ok":
+            time.sleep(0.05)
+        assert wp.background_build_status()["state"] == "ok"
+
+
+class TestRebuildTriggerStamp:
+    """Issue #6923：缓存戳口径拆分——重建触发戳只对包内容真实输入做哈希。
+
+    无关输入（全量 package_version 的 git commit 等组分）不再进入缓存戳比对；
+    wheels / python / 打包器自身 / 代码版本变化仍触发重建。
+    """
+
+    def _prime_cache(self, monkeypatch, tmp_path):
+        wp = _isolated_wp(monkeypatch, tmp_path)
+        monkeypatch.setattr(wp, "MANIFEST", ["pyproject.toml"])
+        monkeypatch.setattr(wp, "package_version", lambda force=False: "git-irrelevant")
+        monkeypatch.setattr(wp, "_compute_worker_code_version", lambda: "h-code1")
+        monkeypatch.setattr(wp, "_scan_pythons", lambda: {})
+        monkeypatch.setattr(wp, "_wheels_fingerprint", lambda: "wheels1")
+        pkg = wp.build_package()
+        assert os.path.isfile(pkg)
+        return wp
+
+    def _rebuild_counter(self, monkeypatch, wp):
+        """以 _cleanup_stale_tmp（仅重建路径调用）为重建哨兵。"""
+        calls = []
+        real = wp._cleanup_stale_tmp
+
+        def _spy():
+            calls.append(1)
+            real()
+
+        monkeypatch.setattr(wp, "_cleanup_stale_tmp", _spy)
+        return calls
+
+    def test_unrelated_full_version_change_keeps_cache(self, monkeypatch, tmp_path):
+        """全量 package_version（含 git commit 等无关组分）变化不再触发重建。"""
+        wp = self._prime_cache(monkeypatch, tmp_path)
+        rebuilds = self._rebuild_counter(monkeypatch, wp)
+        # 模拟「与包内容无关的源码变更」：全量版本号（git commit 组分）变化
+        monkeypatch.setattr(wp, "package_version", lambda force=False: "git-othercommit")
+        p2 = wp.build_package()
+        assert p2 == wp.PKG_PATH
+        assert not rebuilds, "无关版本变更不应重建缓存包"
+
+    def test_wheel_change_triggers_rebuild(self, monkeypatch, tmp_path):
+        wp = self._prime_cache(monkeypatch, tmp_path)
+        rebuilds = self._rebuild_counter(monkeypatch, wp)
+        monkeypatch.setattr(wp, "_wheels_fingerprint", lambda: "wheels2")
+        wp.build_package()
+        assert rebuilds, "wheels 变化应触发重建"
+
+    def test_code_change_triggers_rebuild(self, monkeypatch, tmp_path):
+        """代码版本（manifest）变化仍触发重建——worker 自更新语义不变。"""
+        wp = self._prime_cache(monkeypatch, tmp_path)
+        rebuilds = self._rebuild_counter(monkeypatch, wp)
+        monkeypatch.setattr(wp, "_compute_worker_code_version", lambda: "h-code2")
+        wp.build_package()
+        assert rebuilds, "代码变化应触发重建"
+
+    def test_cache_stamp_stale_detection(self, monkeypatch, tmp_path):
+        wp = self._prime_cache(monkeypatch, tmp_path)
+        assert not wp.cache_stamp_stale(), "缓存就绪时不应报 stale"
+        monkeypatch.setattr(wp, "_wheels_fingerprint", lambda: "wheels2")
+        assert wp.cache_stamp_stale(), "输入失配后应报 stale"
