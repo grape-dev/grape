@@ -121,8 +121,12 @@
               </select>
             </div>
             <div class="perm-actions">
+              <button class="bt bt-o" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo)" @click="previewGrant">预览影响</button>
               <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo)" @click="grantSelected">授权</button>
             </div>
+            <p v-if="previewResult" class="tx t2">
+              将获得 {{ previewResult.added.length }} 项能力，将失去 {{ previewResult.removed.length }} 项；库中绑定未改变。
+            </p>
           </div>
 
           <div class="cd">
@@ -285,6 +289,7 @@ const roleDomain = ref('org')
 const picked = ref([])
 const roleDetail = ref(null)
 const grantRoleCode = ref('')
+const previewResult = ref(null)
 const grantMember = ref('')
 const grantKind = ref('org')
 const grantRepo = ref('')
@@ -446,6 +451,16 @@ function copyRole(code) {
   call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
     .then((d) => { picked.value = (d.items || []).map((x) => x.code) })
 }
+async function previewGrant() {
+  if (!grantMember.value || !grantRoleCode.value) return
+  const scope = scopeOf(grantKind.value, grantRepo.value)
+  if (!scope) return
+  previewResult.value = await call('POST', '/authz/simulate', {
+    subject: `grape:${grantMember.value}`,
+    scope,
+    add_bundles: [grantRoleCode.value],
+  })
+}
 async function grantSelected() {
   if (!grantMember.value || !grantRoleCode.value) return
   const scope = scopeOf(grantKind.value, grantRepo.value)
@@ -455,6 +470,7 @@ async function grantSelected() {
     scope, org_id: orgId.value,
   })
   grantRoleCode.value = ''
+  previewResult.value = null
   await loadOrg()
 }
 async function removeMemberGrants(uid) {

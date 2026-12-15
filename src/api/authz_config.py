@@ -211,6 +211,25 @@ def role_delete(role_id: str, org_id: str = "",
     return _run(run)
 
 
+class SimulateBody(BaseModel):
+    subject: str
+    scope: str
+    add_bundles: list[str] = []
+    remove_bundles: list[str] = []
+
+
+@router.post("/simulate")
+def simulate(req: SimulateBody, user: dict = Depends(get_current_user_or_api_key)):
+    """权限变更影响模拟（只读，不写绑定）。"""
+    def run():
+        guard_scope(user, "org.member.read", req.scope)
+        from scripts.authz_simulate import simulate as _sim
+
+        return _sim(req.subject, req.scope, req.add_bundles, req.remove_bundles)
+
+    return _run(run)
+
+
 @router.get("/my-roles")
 def my_roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
     """当前用户在某组织的主角色 + 自定义角色（侧栏展示用，只读）。"""
