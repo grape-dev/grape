@@ -3,18 +3,23 @@
  *
  * 运行：node tests/js/test_issue_6768_unhost_entry.js
  *
- * 锁 5 件事：
+ * 锁住的行为（清单与 check() 一一对应，增删断言时同步本清单）：
  *   1. #repos 列表页不再渲染「解除托管」按钮与帮助入口，也不再接线解除托管；
  *   2. zh/en repos.json 不再保留 unhost_btn / unhost_help_link，且键集合一致；
  *   3. 项目设置页解除托管仍复用 /repos/remove，并带 repo_key/provider 做同名仓跨平台隔离；
  *   4. 项目设置页改为输入完整仓库名（repo.fullName）的二次确认，不符时无法确认；
- *   5. FAQ 源文件与生成的 help.html 均只声明「项目设置」入口。
+ *   5. 确认弹窗先讲清后果：必须传 message 影响说明（清空范围 + 不可恢复 + 谨慎操作），
+ *      且 showPrompt 渲染前经 _esc 转义；
+ *   6. zh/en 的 unhost_warning 覆盖完整影响范围（与 FAQ 指向一致）；
+ *   7. FAQ 源文件与生成的 help.html 均只声明「项目设置」入口；
+ *   8. 本清单条数与 check() 个数一致（CS2-05 防复发）。
  */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '../..');
+const SELF = fs.readFileSync(__filename, 'utf8');
 const VIEW = fs.readFileSync(
   path.join(ROOT, 'src/api/frontend/app/src/views/ReposView.vue'),
   'utf8'
@@ -157,6 +162,12 @@ check('FAQ 与 help.html 仅保留项目设置入口', function () {
   assert.ok(/faq-q14-unhost/.test(HELP_HTML), 'help.html 生成物应包含该小节锚点');
   assert.ok(/取消（解除）托管/.test(HELP_HTML), 'help.html 生成物应包含取消托管步骤正文');
   assert.ok(/完整仓库名/.test(HELP_HTML), 'help.html 生成物应包含输入完整仓库名的确认说明');
+});
+
+check('顶部清单与 check() 数量一致（CS2-05 防复发）', function () {
+  const bullets = (SELF.match(/^ \* {3}\d+\. /gm) || []).length;
+  const checks = (SELF.match(/^check\('/gm) || []).length;
+  assert.strictEqual(bullets, checks, '顶部清单条数必须等于 check() 个数');
 });
 
 console.log('\nIssue #6768 unhost entry 源码断言全部通过 (' + passed + ' checks)');
