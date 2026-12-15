@@ -859,5 +859,13 @@
     "watchdog_body": "服务端响应较慢，已等待 {secs} 秒。可以再等一下，或点下方按钮重试。",
     "watchdog_retry": "重试",
     "watchdog_clear": "清除缓存并重载"
+  },
+  "app": {
+    "login": {
+      "beta_verify_short": "自动回填",
+      "beta_verify_locked": "已核验：账号已锁定",
+      "beta_verify_need_platform": "请先选择平台",
+      "beta_verify_start_failed": "无法发起验证，请手动填写"
+    }
   }
 }
