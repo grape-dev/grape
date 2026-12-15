@@ -4338,6 +4338,12 @@ def _reap_zombie_executions() -> None:
                 "ORDER BY id DESC LIMIT 20"
             )
             stuck = c.fetchall()
+        # Issue #6864 审查 CS4-13 / CS7-02：原实现每行各进一次 db_lock 取关联任务、
+        # 判死后又为取 runtime 再进一次锁——LIMIT 20 时最多 40 次进程级锁获取，
+        # 积压场景把「db_lock 内等待有界化」的收益抵消掉。改为一次进锁批量取：
+        # agent_task_id 直连行走单条 IN 查询，历史空值行维持原兜底（数量少），
+        # runtime 信息与关联任务同一次锁内一并取出；逐行写回仍各自收口（写路径不变）。
+        _eligible = []
         for row in stuck:
             _exec_id, _exec_atid, _exec_started, _exec_created = row
             if _exec_started:
@@ -4349,11 +4355,44 @@ def _reap_zombie_executions() -> None:
             _age = datetime.now(timezone.utc).timestamp() - _ref_ts.timestamp()
             if _age < ZOMBIE_YOUNG_GRACE_SECONDS:
                 continue
+            _eligible.append(row)
+        _at_by_exec = {}
+        _rt_by_atid = {}
+        if _eligible:
             with db_lock:
                 c2 = db.cursor()
                 # Issue #1546：agent_task_id 直连优先，历史空值受约束兜底；无命中跳过
-                at_row = _get_exec_agent_task(
-                    c2, _exec_id, _exec_atid, _exec_started, _exec_created)
+                _direct_ids = [str(r[1]).strip() for r in _eligible if str(r[1] or "").strip()]
+                _at_by_id = {}
+                if _direct_ids:
+                    _ph = ",".join(["?"] * len(_direct_ids))
+                    for _r in c2.execute(
+                            f"SELECT {_AGENT_TASK_SELECT} FROM agent_tasks "
+                            f"WHERE id IN ({_ph})", tuple(_direct_ids)).fetchall():
+                        _at_by_id[str(_r[0])] = _r
+                for row in _eligible:
+                    _exec_id, _exec_atid, _exec_started, _exec_created = row
+                    _direct = str(_exec_atid or "").strip()
+                    if _direct:
+                        _at_row = _at_by_id.get(_direct)
+                    else:
+                        _at_row = _get_exec_agent_task(
+                            c2, _exec_id, _exec_atid, _exec_started, _exec_created)
+                    if _at_row:
+                        _at_by_exec[_exec_id] = _at_row
+                _at_ids = sorted({str(r[0]) for r in _at_by_exec.values()})
+                if _at_ids:
+                    _ph = ",".join(["?"] * len(_at_ids))
+                    for _r in c2.execute(
+                            "SELECT t.id, t.runtime_id, ar.status, ar.last_seen_at "
+                            "FROM agent_tasks t "
+                            "LEFT JOIN agent_runtimes ar ON ar.id = t.runtime_id "
+                            "WHERE t.id IN (" + _ph + ")", tuple(_at_ids)).fetchall():
+                        # 保持与原逐行查询一致的取值序：(runtime_id, status, last_seen_at)
+                        _rt_by_atid[str(_r[0])] = (_r[1], _r[2], _r[3])
+        for row in _eligible:
+            _exec_id, _exec_atid, _exec_started, _exec_created = row
+            at_row = _at_by_exec.get(_exec_id)
             if not at_row:
                 continue
             _at_id = at_row[0]
@@ -4404,16 +4443,9 @@ def _reap_zombie_executions() -> None:
             # pending_self_report 一律不判死（等 worker 自报，超时由 sweep 兜底）。
             elif _at_status in ("running", "dispatched"):
                 try:
-                    _rt_row = None
-                    with db_lock:
-                        c3 = db.cursor()
-                        c3.execute(
-                            "SELECT t.runtime_id, ar.status, ar.last_seen_at FROM agent_tasks t "
-                            "LEFT JOIN agent_runtimes ar ON ar.id = t.runtime_id "
-                            "WHERE t.id=? LIMIT 1",
-                            (_at_id,)
-                        )
-                        _rt_row = c3.fetchone()
+                    # Issue #6864 审查 CS4-13：runtime 归属/在线状态已在上面同一次
+                    # db_lock 内批量取出，这里不再为每行单独进一次进程级锁。
+                    _rt_row = _rt_by_atid.get(str(_at_id))
                     _rt_id = (_rt_row[0] or 0) if _rt_row else 0
                     _rt_status = (_rt_row[1] or "") if _rt_row else ""
                     _rt_last_seen = (_rt_row[2] or "") if _rt_row else ""

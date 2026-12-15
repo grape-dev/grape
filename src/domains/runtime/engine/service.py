@@ -18,6 +18,11 @@ from src.kernel.lock import (
 from src.api.time_utils import normalize_event_time
 from src.kernel.token_service import is_auth_401_error
 from src.kernel.issue_ident import native_issue_number, is_native_issue_ident  # Issue #3055
+# Issue #6864 审查 CS7-02：bounded_lock_wait 在模块顶部导入。原写法在 db_lock 内首次
+# import（磁盘 IO + 模块 import 锁），把进程级锁的持有时间变成不可控量，与
+# 「db_lock 内行锁等待有界化」的目标相反。event_store 不在模块级反向导入 service，
+# 无循环依赖（其 service 引用在函数体内延迟导入）。
+from src.domains.runtime.event_store import bounded_lock_wait
 
 
 class _OwnedCursor:
@@ -7567,8 +7572,28 @@ def _update_task_status_once(task_id, status, **kw):
                 # started_at 为空，`started_at=?` 传 None 在 SQL 里恒假（= NULL），
                 # 无法命中，必须显式走 IS NULL 分支。
                 _where += " AND (started_at IS NULL OR started_at='')"
-            c.execute(f"UPDATE agent_tasks SET {', '.join(sets)} WHERE {_where}",
-                      params + _where_params)
+            # Issue #6864 审查 O1：终态单行 UPDATE 与三写点同属「db_lock 内的行锁等待」，
+            # 也必须套同一把尺。complete / cancel / retry 都经本函数收口同一行 agent_tasks；
+            # 另一路事务持该行未提交时，原实现会在进程级 db_lock 内等满会话上限
+            # （MySQL 默认 50s），把 /api/ping、claim 与静态资源一起饿死。
+            # 有界化后撞锁 → 1205 → 立刻回滚并上抛，由 #6292 全局处理器转 503+Retry-After
+            # （worker 补报队列会重放），不再拖满整站。回滚是必须的：db_lock 只负责互斥，
+            # 不负责事务，异常路径留着未提交事务会继续占行锁。
+            try:
+                with bounded_lock_wait(c):
+                    c.execute(f"UPDATE agent_tasks SET {', '.join(sets)} WHERE {_where}",
+                              params + _where_params)
+            except Exception as _lock_e:
+                from src.api.exception_handlers import is_db_busy_error
+                if is_db_busy_error(_lock_e):
+                    try:
+                        _rt_db.rollback()
+                    except Exception:  # noqa: BLE001 - 回滚失败不掩盖原始锁错误
+                        pass
+                    log.warning(f"update_task_status: bounded row-lock wait exceeded for "
+                                f"task {task_id} (status={status}), fail fast as db-busy: "
+                                f"{_lock_e}")
+                raise
             # [ghost-running] IS NULL 分支必须配同样的 rowcount 门：stage① 读到的「无开始
             # 时间」在 ② 段锁外写大字段期间可能已被 recover_orphans / reap_stale_runtimes /
             # requeue_task 复位并重新 claim（新 started_at）。此时 stage③ 命中 0 行，若继续
@@ -10099,7 +10124,6 @@ def set_task_signal(task_id: str, signal: str, result_text: str = "") -> bool:
     try:
         with db_lock:
             c = _rt_db.cursor()
-            from src.domains.runtime.event_store import bounded_lock_wait
             with bounded_lock_wait(c):
                 if signal == "self_reported":
                     c.execute("UPDATE agent_tasks SET self_reported=1, result_text=? "
@@ -10560,7 +10584,6 @@ def _set_task_late_result(task_id: str, task: dict, result_text: str, status: st
     # 与 event 行实际归属不符即拒绝并告警，避免 late-report 结果串入其他任务。
     from src.kernel.lock_instrument import event_lock
     from src.api.event_store import _event_owner_mismatch
-    from src.domains.runtime.event_store import bounded_lock_wait
     with db_lock, event_lock(_event_seq):
         c = _rt_db.cursor()
         if _event_seq and _task_repo and _task_issue:
@@ -10614,7 +10637,6 @@ def overwrite_task_result(task_id: str, result_text: str, expected_result_text: 
         c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
         _row = c.fetchone()
         _event_seq = _row[0] if _row else None
-        from src.domains.runtime.event_store import bounded_lock_wait
         with bounded_lock_wait(c):
             c.execute(
                 "UPDATE agent_tasks SET result_text=? WHERE id=? "
