@@ -1621,7 +1621,8 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
     # S82/D58：双写移除——grape_t_repo_credentials 成为平台凭据唯一权威写目标，
     # managed_repos 平台凭据列冻结（不再写入）。凭据写收拢为单事务单写。
     # 注意（Issue #6876 实测）：声明的「存量值已由 backfill 迁入」并未真正完成——
-    # 生产仍有 391 行只存历史列（gitcode 341 / github 50，rc 无 bot 行），且运行侧
+    # 生产历史列非空 391 行（gitcode 341 / github 50），其中 384 行 rc 无 bot 行
+    # （gitcode 335 / github 49，其余 7 行已迁），且运行侧
     # repo_bot 策略按 provider.token_storage_field() 读的正是这些列。因此读取侧是
     # 「rc 优先 + 历史列按平台回落」（见 managed_repo_credential_states），
     # bot_token_status ∈ {expired,invalid} 时不采信历史列。回填落地后再收紧。
