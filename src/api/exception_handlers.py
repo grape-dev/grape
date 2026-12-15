@@ -110,7 +110,8 @@ def _retry_after_s() -> int:
     return max(1, val)
 
 
-def log_api_error(request: Request, exc: BaseException, *, reason: str = "") -> str:
+def log_api_error(request: Request, exc: BaseException, *, reason: str = "",
+                  cause: BaseException | None = None) -> str:
     """5xx 四项 ERROR 日志的唯一实现（exc_type / exc_repr / request_id / 截断堆栈）。
 
     Issue #4458 复审（Required-3）：路由在**自己**返回 500（不进全局处理器）时，
@@ -118,18 +119,33 @@ def log_api_error(request: Request, exc: BaseException, *, reason: str = "") -> 
     排障时既无异常类型也无 request_id。全局处理器与此处共用本函数，保证
     ``API error (<path>): exc_type=... exc_repr=... request_id=...`` 日志口径一致
     （Loki 规则 ``API error (/webhook/gitcode)`` 依赖该前缀）。返回 request_id。
+
+    Issue #7003：路由把 ``str(e)`` 换成通用文案后，原始异常是唯一根因线索——
+    ``cause`` 沿 ``__cause__``/``__context__`` 传入时，同一行 ERROR 追加
+    ``cause_type=``/``cause_repr=`` 与 cause 的截断堆栈，避免日志只剩外层
+    HTTPException 而根因丢失。
     """
     from src.kernel.config import log
     rid = _request_id(request)
     fields = exception_log_fields(exc)
     suffix = f" reason={reason}" if reason else ""
+    stack_lines = list(fields["exc_stack"])
+    extra = {"exc_type": fields["exc_type"], "exc_repr": fields["exc_repr"],
+             "request_id": rid, "exc_stack": fields["exc_stack"],
+             "http_path": request.url.path, "reason": reason}
+    if cause is not None and cause is not exc:
+        cause_fields = exception_log_fields(cause)
+        suffix += (f" cause_type={cause_fields['exc_type']}"
+                   f" cause_repr={cause_fields['exc_repr']}")
+        stack_lines += ["", "cause traceback:"] + cause_fields["exc_stack"]
+        extra.update({"cause_type": cause_fields["exc_type"],
+                      "cause_repr": cause_fields["exc_repr"],
+                      "cause_exc_stack": cause_fields["exc_stack"]})
     log.error(
         "API error (%s): exc_type=%s exc_repr=%s request_id=%s%s\n%s",
         request.url.path, fields["exc_type"], fields["exc_repr"], rid, suffix,
-        "\n".join(fields["exc_stack"]),
-        extra={"exc_type": fields["exc_type"], "exc_repr": fields["exc_repr"],
-               "request_id": rid, "exc_stack": fields["exc_stack"],
-               "http_path": request.url.path, "reason": reason},
+        "\n".join(stack_lines),
+        extra=extra,
     )
     return rid
 
@@ -186,6 +202,14 @@ def install_exception_handlers(app: FastAPI) -> None:
         """
         detail = exc.detail
         headers = getattr(exc, "headers", None)
+        # Issue #7003：路由自构造的 5xx 此前不落任何日志（500 与 ERROR 日志对不上）。
+        # status_code >= 500 统一经 log_api_error 落一条可诊断 ERROR（沿
+        # __cause__/__context__ 带出原始异常），4xx 仍不落 ERROR。
+        if exc.status_code >= 500:
+            cause = exc.__cause__ or exc.__context__
+            rid = log_api_error(request, exc, reason="http_exception_500", cause=cause)
+            headers = dict(headers) if headers else {}
+            headers["X-Request-ID"] = rid
         if getattr(exc, "_grape_flat_envelope", False) and isinstance(detail, dict):
             content = dict(detail)
             content.setdefault("detail", detail)
