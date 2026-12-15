@@ -189,6 +189,70 @@ def _crossproc_lock():
         os.close(_fd)
 
 
+@contextlib.contextmanager
+def _wheels_dir_lock():
+    """wheels 缓存准备互斥（跨进程）。
+
+    依赖 wheel 的下载/重建会先清空再重下 ``WHEELS_DIR``；若不受互斥保护，多个进程
+    同时判定缓存失效会互相删除对方刚下载的 wheel。这里用 ``WHEELS_DIR + ".lock"``
+    上的 flock 串行化准备阶段；Windows 无 fcntl 时退化为无锁（平台主控只跑 Linux）。
+
+    与 ``_crossproc_lock`` 是**两把不同的锁**：准备互斥只覆盖 wheels，不把整包 gzip
+    写纳入临界区（整包写仍是锁外重活）。构建端读 wheels 前另取快照，见
+    ``_snapshot_wheels``。
+    """
+    if fcntl is None:
+        yield
+        return
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        _fd = os.open(WHEELS_DIR + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"worker_package: wheels dir lock unavailable: {e}")
+        yield
+        return
+    try:
+        fcntl.flock(_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(_fd, fcntl.LOCK_UN)
+        except Exception:  # noqa: BLE001
+            pass
+        os.close(_fd)
+
+
+def _snapshot_wheels(whl_dir: str) -> str:
+    """把当前 ``whl_dir`` 的 wheel 文件链接到本次构建私有快照目录并返回其路径。
+
+    构建端整包 gzip 写在锁外，若直接读共享 ``WHEELS_DIR``，另一进程准备 wheels 时
+    的删除/替换会让 tar 读到半截或缺失的 wheel。快照用硬链接固定此刻的 inode
+    （替换只换目录项、不动旧 inode），tar 只读快照，故与并发的准备互不干扰。
+
+    调用方须持有 ``_wheels_dir_lock()``：只有与准备阶段互斥，快照才是完整集合。
+    硬链接跨盘失败时退化为复制。
+    """
+    snap = f"{whl_dir}.snap.{os.getpid()}.{threading.get_ident()}"
+    os.makedirs(snap, exist_ok=True)
+    try:
+        names = os.listdir(whl_dir)
+    except OSError:
+        names = []
+    for f in names:
+        if not f.endswith(".whl"):
+            continue
+        src = os.path.join(whl_dir, f)
+        dst = os.path.join(snap, f)
+        try:
+            os.link(src, dst)
+        except OSError:
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                pass
+    return snap
+
+
 def _pid_alive(pid: int) -> bool:
     """进程是否仍存活（用于避免误删并发构建中的临时包）。"""
     if pid <= 0:
@@ -205,33 +269,38 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _cleanup_stale_tmp() -> None:
-    """删除**已退出进程**遗留的临时包（`<PKG_PATH>.tmp.<pid>`）。
+    """删除**已退出进程**遗留的临时包与 wheels 快照。
 
     构建异常（wheels 下载失败/磁盘满/进程被杀）可能在缓存目录留下临时文件。
-    构建重活已移到跨进程锁之外，多个进程会并行写各自的 `tmp.<pid>`；因此这里
-    只清理文件属主进程已不存在（或 pid 无法解析）的残留，绝不删除存活进程正在
-    写的临时包——否则会截断并发构建（与 79MB 坏包事故同一失效面）。
+    构建重活已移到跨进程锁之外，同一进程的多个线程会并行写各自的
+    `tmp.<pid>.<thread>`；因此这里按文件名里的**首段 pid** 判存活，存活进程（含
+    本进程其它线程）正在写的临时包一律不删——否则会截断并发构建（与 79MB 坏包
+    事故同一失效面）。
     """
     try:
         names = os.listdir(CACHE_DIR)
     except OSError:
         return
-    prefix = os.path.basename(f"{PKG_PATH}.tmp.")
-    keep = f"{PKG_PATH}.tmp.{os.getpid()}"
+    prefixes = (
+        os.path.basename(f"{PKG_PATH}.tmp."),
+        os.path.basename(f"{WHEELS_DIR}.snap."),
+    )
     for name in names:
-        if not name.startswith(prefix):
+        prefix = next((p for p in prefixes if name.startswith(p)), None)
+        if prefix is None:
             continue
         path = os.path.join(CACHE_DIR, name)
-        if path == keep:
-            continue
         try:
-            pid = int(name[len(prefix):])
+            pid = int(name[len(prefix):].split(".", 1)[0])
         except ValueError:
             pid = 0
         if _pid_alive(pid):
             continue
         try:
-            os.remove(path)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.remove(path)
         except OSError:
             pass
 
@@ -296,6 +365,12 @@ def _git_retry(args: list[str], retries: int = 3, base_delay: float = 1.0) -> No
 
 
 def _ensure_grape_cli_wheel(whl_dir: str) -> str:
+    """在 ``_wheels_dir_lock()`` 下准备 grape-cli wheel（见 ``_ensure_grape_cli_wheel_impl``）。"""
+    with _wheels_dir_lock():
+        return _ensure_grape_cli_wheel_impl(whl_dir)
+
+
+def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
     """把 grape-cli 构建成 wheel 放入 wheels/（离线随包安装）。
 
     - wheels/ 已含 `grape-*.whl` **且** `.grape-cli-built` 标记存在 → 跳过
@@ -884,6 +959,12 @@ def _wheels_cache_key(py_version: str) -> str:
 
 
 def _ensure_wheels(py_version: str = "") -> str:
+    """在 ``_wheels_dir_lock()`` 下准备依赖 wheels（见 ``_ensure_wheels_impl``）。"""
+    with _wheels_dir_lock():
+        return _ensure_wheels_impl(py_version)
+
+
+def _ensure_wheels_impl(py_version: str = "") -> str:
     """按平台矩阵下载 worker 依赖 wheels 到缓存目录（多平台预置），返回目录。
 
     - 按 WHEEL_PLATFORMS 矩阵为每个平台各下载一份 wheels（linux x86_64 /
@@ -1196,6 +1277,25 @@ def _cache_is_current() -> bool:
     return True
 
 
+def _cache_usable_cheap(ver: str, code_ver: str, pkg_stamp: str) -> bool:
+    """提交阶段（短锁内）的缓存复核：只比文件与**预先读好**的指纹，不再起 git/解包。
+
+    ``ver`` / ``code_ver`` 在锁外算好，``pkg_stamp`` 是进锁前读到的包内 VERSION 戳；
+    锁内只做 ``VERSION_PATH`` 文本比对与 PKG 存在性检查。旧实现锁内调
+    ``_cache_is_current`` 会重跑 ``package_version``（可能起 git 子进程）并解压整个
+    gzip 包读 VERSION——把并发构建重新串行化，与「锁内只复核/替换」的目标相反。
+    """
+    try:
+        with open(VERSION_PATH, encoding="utf-8") as f:
+            cur = f.read().strip()
+    except Exception:
+        cur = ""
+    if not (os.path.isfile(PKG_PATH) and cur == ver):
+        return False
+    # pkg_stamp 为空 = 读包失败/无包，按旧口径放行（不因读不到而强行重建）
+    return not pkg_stamp or pkg_stamp == code_ver
+
+
 def build_package(*, validate_manifest: bool = True) -> str:
     """构建安装包并返回路径。缓存命中直接返回；代码变更后重建（原子替换）。
 
@@ -1220,9 +1320,14 @@ def build_package(*, validate_manifest: bool = True) -> str:
     # 架构不在缓存指纹里，必须重扫才能保证指纹与包内容一致）
     pythons = _find_pythons()
     ver = package_version(force=True)
+    # 包内代码戳（与包内 VERSION 同源）锁外先算好：打包写入与提交阶段复核共用，
+    # 避免提交阶段在锁内重算 manifest 指纹。
+    code_ver = _compute_worker_code_version()
 
-    # 唯一临时名：即使锁失效（如 NFS 不认 flock），两个构建也不会互相截断
-    tmp = f"{PKG_PATH}.tmp.{os.getpid()}"
+    # 唯一临时名：即使锁失效（如 NFS 不认 flock），两个构建也不会互相截断。
+    # 同进程也可能多线程并发 build（routes/runtime.py 允许并发），只带 pid 会让两个
+    # 线程写同一 tmp、互相 os.replace 半包，故再带线程标识。
+    tmp = f"{PKG_PATH}.tmp.{os.getpid()}.{threading.get_ident()}"
     members: list = []  # ("arc", bytes) 小文件 / ("arc", path, "path") 大文件流式
     # 内置 Python>=3.10 standalone（按架构分目录，Issue #515；无则靠系统 Python）
     # 依赖 wheels：按 bundle python 版本下载（匹配离线安装）；无 bundle 时按构建机。
@@ -1239,6 +1344,10 @@ def build_package(*, validate_manifest: bool = True) -> str:
             py_ver = ".".join(str(x) for x in max(_vers))
     whl_dir = _ensure_wheels(py_ver)
     _ensure_grape_cli_wheel(whl_dir)  # grape-cli 轮子随包（离线安装，issue-45）
+    # 构建端读 wheels 用私有快照：共享 WHEELS_DIR 可能正被另一进程准备（删旧/重下），
+    # 直接读会读到半截或缺失的 wheel。快照在 wheels 锁内硬链接固定 inode，tar 只读快照。
+    with _wheels_dir_lock():
+        whl_snap = _snapshot_wheels(whl_dir)
     if pythons:
         log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
     else:
@@ -1283,17 +1392,16 @@ def build_package(*, validate_manifest: bool = True) -> str:
             # 包内 VERSION 文件写入代码版本（仅 git commit，不含 wheels/python 指纹）
             # worker 端读此文件与主控 heartbeat 中的 latest_version 对比
             # 打包路径强制重算（不走 TTL 缓存）：确保版本戳与包内代码一致
-            _code_ver = _compute_worker_code_version()
-            vdata = _code_ver.encode("utf-8")
+            vdata = code_ver.encode("utf-8")
             info = tarfile.TarInfo("grape-worker/VERSION")
             info.size = len(vdata)
             tar.addfile(info, io.BytesIO(vdata))
-            # wheels 目录（离线依赖）
-            if os.path.isdir(whl_dir):
-                for f in sorted(os.listdir(whl_dir)):
+            # wheels 目录（离线依赖）——读私有快照，不读会被并发准备的共享目录
+            if os.path.isdir(whl_snap):
+                for f in sorted(os.listdir(whl_snap)):
                     if not f.endswith(".whl"):
                         continue
-                    fp = os.path.join(whl_dir, f)
+                    fp = os.path.join(whl_snap, f)
                     try:
                         tar.add(fp, arcname=f"grape-worker/wheels/{f}", filter=_tar_filter)
                         with open(fp, "rb") as fh:
@@ -1315,10 +1423,12 @@ def build_package(*, validate_manifest: bool = True) -> str:
                     except Exception as e:
                         log.warning(f"worker_package: add python {arch}/{r} failed: {e}")
             _write_sha256sums(tar, members)
-        # 提交阶段（短锁）：复核缓存 → 清理死进程残留 → 原子替换 → 版本戳落盘
+        # 包内 VERSION 戳在锁外读好（解压整包的读，属重活）：锁内只做文件比对。
+        pkg_stamp = _cached_pkg_code_version()
+        # 提交阶段（短锁）：清理死进程残留 → 便宜复核 → 原子替换 → 版本戳落盘
         with _build_lock, _crossproc_lock():
             _cleanup_stale_tmp()
-            if _cache_is_current():
+            if _cache_usable_cheap(ver, code_ver, pkg_stamp):
                 # 另一进程已产出可用同版本包：丢弃本进程 tmp，复用其产物
                 try:
                     os.remove(tmp)
@@ -1336,3 +1446,6 @@ def build_package(*, validate_manifest: bool = True) -> str:
         except OSError:
             pass
         raise
+    finally:
+        # 私有 wheels 快照随本次构建结束一并清理（含成功/失败/复用返回路径）
+        shutil.rmtree(whl_snap, ignore_errors=True)
