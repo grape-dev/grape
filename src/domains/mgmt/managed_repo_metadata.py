@@ -136,7 +136,7 @@ def refresh(user: dict, repos: list[dict]) -> None:
                 r["repo_owner"] = _addr_owner
                 r["repo_name"] = _slug
                 log.info(f"managed metadata refresh: repaired repo_name -> slug for {repo_key}")
-            elif _slug:
+            else:
                 log.warning(f"managed metadata refresh: repair not persisted for {repo_key}")
         if known_platforms and provider not in known_platforms:
             _mark_refreshed(repo_key, now)
