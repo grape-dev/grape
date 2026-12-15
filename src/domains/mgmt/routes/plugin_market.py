@@ -54,7 +54,8 @@ class ManifestValidateBody(BaseModel):
 # 桶B B4：显式 OID（auto 生成含 api_ 被 #1259 校验拒）
 def _authz_manifest_check(manifest: dict) -> dict:
     """插件 manifest 的 authz 声明检查（可选；未声明不阻断存量插件）。"""
-    from scripts.authz_plugin_lint import CODE_RE, catalog_codes
+    from scripts.authz_plugin_lint import CODE_RE
+    from scripts.authz_capability_coverage import catalog_codes
 
     caps = manifest.get("authz_capabilities")
     if caps is None:
@@ -62,7 +63,10 @@ def _authz_manifest_check(manifest: dict) -> dict:
     if not isinstance(caps, list):
         return {"declared": True, "errors": ["AUTHZ_CAPABILITIES_INVALID"],
                 "warnings": []}
-    catalog = catalog_codes()
+    try:
+        catalog = catalog_codes()
+    except Exception:  # noqa: BLE001 - 目录不可读时按空集，仍能校验格式/重复
+        catalog = set()
     seen: set[str] = set()
     errors: list[str] = []
     for item in caps:
