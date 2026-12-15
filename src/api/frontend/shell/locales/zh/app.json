@@ -367,7 +367,11 @@
     "beta_form_send_code_failed": "验证码发送失败：",
     "beta_form_email_code_hint": "提交前需验证申请邮箱，建号后该邮箱会同步为账号安全邮箱。",
     "beta_form_email_code_skipped": "当前未开启邮箱验证，可直接提交申请。",
-    "beta_email_code_required": "请填写邮箱验证码"
+    "beta_email_code_required": "请填写邮箱验证码",
+    "beta_verify_short": "自动回填",
+    "beta_verify_locked": "已核验：账号已锁定",
+    "beta_verify_need_platform": "请先选择平台",
+    "beta_verify_start_failed": "无法发起验证，请手动填写"
   },
   "repo": {
     "select": "选择仓库...",
@@ -859,13 +863,5 @@
     "watchdog_body": "服务端响应较慢，已等待 {secs} 秒。可以再等一下，或点下方按钮重试。",
     "watchdog_retry": "重试",
     "watchdog_clear": "清除缓存并重载"
-  },
-  "app": {
-    "login": {
-      "beta_verify_short": "自动回填",
-      "beta_verify_locked": "已核验：账号已锁定",
-      "beta_verify_need_platform": "请先选择平台",
-      "beta_verify_start_failed": "无法发起验证，请手动填写"
-    }
   }
 }
