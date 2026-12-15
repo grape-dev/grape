@@ -377,3 +377,68 @@ class TestLinkedIssuesClientBranches:
         assert client.pr_linked_issues(8) == []
         assert len(calls) == 1, "404 之后同一 provider 不应再发请求"
         assert ac._PR_LINKED_ISSUES_UNSUPPORTED.get("gitee") is True
+
+# ===== 12. GitCode Note Hook 形态：PR 号与分支只存在于 merge_request 对象 =====
+
+class TestGitCodeNoteHookShape:
+    """GitCode 的 MR 评论载荷把 PR 号与分支全部放在 merge_request 上。
+
+    object_attributes 只有评论自身字段（noteable_type/noteable_id/description），
+    title / source_branch / target_branch / iid / noteable_iid 一律缺键或为 null。
+    任何只读 object_attributes 的解析在该形态下都拿不到信号；漏掉 merge_request
+    回退时，关联 Issue 已存在的 PR 也会被判成「无关联」。
+    """
+
+    @staticmethod
+    def _note_payload(branch, title, target="dev", pr=78):
+        return {
+            "object_kind": "note",
+            "object_attributes": {
+                "noteable_type": "MergeRequest",
+                "noteable_id": 9867002,
+                "note": "对账评论",
+                "url": "https://gitcode.com/o/r/merge_requests/%d#note_abc" % pr,
+            },
+            "merge_request": {"iid": pr, "id": 9867002, "source_branch": branch,
+                              "target_branch": target, "title": title},
+            "repository": {"full_name": "o/r"},
+        }
+
+    def test_issue_from_merge_request_source_branch(self):
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
+        payload = self._note_payload("feat/issue-28", "docs(whitepaper): 承接语料边界口径")
+        assert resolve_pr_issue_id(payload) == "#28"
+
+    def test_api_fallback_uses_merge_request_iid(self, monkeypatch):
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
+
+        class _Client:
+            def __init__(self):
+                self.seen = []
+
+            def get_pr(self, n):
+                self.seen.append(str(n))
+                return {"title": "docs: 无编号标题", "head": {"ref": "docs/topic"}}
+
+            def pr_linked_issues(self, n):
+                return [{"number": "28"}]
+
+        client = _Client()
+        monkeypatch.setattr("src.domains.runtime.vcs.api_client.create_client",
+                            lambda repo_key, token="": client)
+        payload = self._note_payload("docs/topic", "docs: 无编号标题")
+        assert resolve_pr_issue_id(payload, api_token="tok", repo_key="gitcode:o/r") == "#28"
+        assert client.seen == ["78"]
+
+    def test_target_branch_from_merge_request(self):
+        from src.domains.runtime.pipeline.event_pipeline import resolve_pr_target_branch
+        payload = self._note_payload("feat/issue-28", "docs: x")
+        assert resolve_pr_target_branch({"payload": payload}) == "dev"
+
+    def test_issue_note_hook_stays_unresolved(self):
+        from src.domains.runtime.pipeline.event_pipeline import (resolve_pr_issue_id,
+                                                                 resolve_pr_target_branch)
+        payload = {"object_attributes": {"noteable_type": "Issue", "noteable_id": 1,
+                                         "noteable_iid": 12, "note": "hi"}}
+        assert resolve_pr_issue_id(payload) == ""
+        assert resolve_pr_target_branch({"payload": payload}) == ""

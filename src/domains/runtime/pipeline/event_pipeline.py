@@ -3561,19 +3561,23 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
     # PR 自身编号（用于自引用检测）
     obj = payload.get("object_attributes", {}) or {}
     pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
-    _pr_self_num = str(obj.get("iid", obj.get("number", "")) or pr_obj.get("number", "")).lstrip("#")
-    # Issue #5468 A：Note Hook 的 object_attributes.iid 是评论自身 id，PR 号在 noteable_iid。
-    # 自引用检测与 API 兜底都必须用真实 PR 号，不能把评论 id 当 PR 号。
+    _pr_self_num = str(obj.get("iid", obj.get("number", "")) or pr_obj.get("number", "") or pr_obj.get("iid", "")).lstrip("#")
+    # Issue #5468 A：Note Hook 的 object_attributes.iid 是评论自身 id，PR 号在 noteable_iid；
+    # GitCode 的评论载荷连 noteable_iid 都不填，只剩 merge_request.iid 可用。
     _is_note_hook = _noteable_type(payload) in ("mergerequest", "merge_request")
     if _is_note_hook:
-        _note_pr = str(obj.get("noteable_iid", "") or "").lstrip("#")
+        _note_pr = str(obj.get("noteable_iid", "") or pr_obj.get("iid", "") or "").lstrip("#")
         if _note_pr:
             _pr_self_num = _note_pr
 
     # 1. 分支名 issue-N（Issue #680 强信号，最优先）
+    # GitCode 把分支放在 merge_request.source_branch（评论载荷的 object_attributes 无此键），
+    # 只读 object_attributes/head.ref 会让分支信号整段失效。
     branch = obj.get("source_branch", "") or obj.get("ref", "")
     if not branch and isinstance(pr_obj.get("head"), dict):
         branch = (pr_obj.get("head") or {}).get("ref", "")
+    if not branch:
+        branch = pr_obj.get("source_branch", "")
     m = re.search(r'issue[-_](\d+)', str(branch))
     if m and m.group(1) != "0":
         return f"#{m.group(1)}"
@@ -3595,7 +3599,9 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
         return issue
 
     # 4. 同步调 PR 详情 API（同规则：head.ref 分支 → title → issues 最大）
-    pr_number = obj.get("iid", obj.get("number", "")) or pr_obj.get("number", "")
+    # GitCode 的 MR 载荷把号放在 merge_request.iid，评论载荷 object_attributes 连
+    # noteable_iid 都为空——缺这一档回退，API 兜底会因取不到 PR 号而完全不触发。
+    pr_number = obj.get("iid", obj.get("number", "")) or pr_obj.get("number", "") or pr_obj.get("iid", "")
     if _is_note_hook:
         pr_number = obj.get("noteable_iid", "") or pr_number
     if pr_number and api_token:
@@ -3855,10 +3861,12 @@ def resolve_actor(payload: dict, evt: dict) -> str:
 
 
 def resolve_pr_target_branch(evt: dict) -> str:
-    """从 PR 事件提取合入目标分支（GitCode object_attributes.target_branch / GitHub base.ref）。
+    """从 PR 事件提取合入目标分支。
 
     归一化的 branch 仅 push 事件有值；PR 合入事件的目标分支需从 payload 补充。
-    见 agent-event-subscription-design.md §五。
+    GitCode 按事件形态放置目标分支：MR 事件在 object_attributes.target_branch，
+    评论事件只在 merge_request.target_branch（object_attributes 无此键、无 base 对象）；
+    GitHub 在 pull_request.base.ref。
     """
     branch = evt.get("branch") or ""
     if branch:
@@ -3867,7 +3875,7 @@ def resolve_pr_target_branch(evt: dict) -> str:
     obj = payload.get("object_attributes", {}) or {}
     pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
     _base = pr_obj.get("base", {}) or {}
-    _b = obj.get("target_branch", "") or _base.get("ref", "")
+    _b = obj.get("target_branch", "") or _base.get("ref", "") or pr_obj.get("target_branch", "")
     return str(_b or "").strip()
 
 
