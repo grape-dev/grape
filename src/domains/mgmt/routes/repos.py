@@ -924,11 +924,14 @@ def _probe_stale_repos(user_id):
     "非 github 一律 gitcode.com + gitcode token"，把 gitee 托管仓拿去 gitcode
     探测（实测 404，二次复核 401，仅因 401 走"跳过"分支才没误删）。
 
-    两步检查：
-    1. 并发查仓库是否存在（404 = 已删除 → bot token 复核后清理）
-    2. 仓库存在的，串行查 webhook 是否还在（hooks 不可见/404 = 不确定 → 只标记待修复）
+    两步检查，都不删除数据（Issue #6876）：
+    1. 并发查仓库是否可达（404 = 不可判定：可能是已删除，也可能是该 token 看不见
+       私有库 → 只留痕、保留托管行，等 owner 处理）；
+    2. 仓库可达的，串行查 webhook 是否还在（缺失 → 置「待修复」；hooks 404/空列表
+       = 不确定 → 跳过不判）。
 
-    fail-safe：平台未在册 / 该平台无可用 token / 非 404 → 不做判定（不误删）。
+    删除的唯一入口是 owner/管理员显式解除托管，或上游权威 repo-deleted 事件。
+    fail-safe：平台未在册 / 该平台无可用 token / 非 404 → 不做判定。
     """
     import concurrent.futures, urllib.request, urllib.error, json as _json
     from src.kernel.repo_key import parse_repo_key
@@ -1012,7 +1015,7 @@ def _probe_stale_repos(user_id):
         if not expected_wh:
             continue
         repo_key = r["repo_key"]
-        provider, owner, repo_name = parse_repo_key(repo_key)
+        provider, owner, repo_name = _repo_address(r)
         if not owner or not repo_name:
             continue
         if provider not in _listable:
@@ -1077,6 +1080,16 @@ def _probe_stale_repos(user_id):
             log.warning(f"probe: {repo_key} unverifiable (404, no independent evidence) — "
                         f"keep managed row, no cleanup; owner action required")
         stale_keys = []
+
+    # FR-2.1: webhook 丢失（仓库仍存在 200，hooks 列表非空但没有期望 id）→
+    # 只置「待修复」状态，不删除任何数据。
+    for repo_key, owner, repo_name in webhook_lost_keys:
+        log.info(f"managed repos: webhook lost for {repo_key}, set pending-repair (no data deletion)")
+        try:
+            user_db.set_host_status(repo_key, "webhook_missing", "create_webhook",
+                                    _host_error_text("webhook_lost"))
+        except Exception:
+            log.warning(f"managed repos: failed to set pending-repair for {repo_key}")
 
     # FR-2.3（Issue #6876）：探活不再触发级联清理。
     # 曾经这里按「user token 404 + bot token 404」删除托管行并清空 16 张关联表，

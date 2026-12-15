@@ -103,3 +103,78 @@ def test_metadata_refresh_repairs_a_display_name_without_remote_call():
     update.assert_called_once()
     assert update.call_args[0][2] == "path-slug", update.call_args[0]
     assert row["repo_name"] == "path-slug"
+
+class _Route:
+    """urlopen stub: match bare URL -> (status, body); records every URL."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.urls = []
+
+    def __call__(self, req, timeout=None):
+        import json
+        url = getattr(req, "full_url", str(req))
+        bare = url.split("?access_token=", 1)[0]
+        self.urls.append(bare)
+        if bare not in self.routes:
+            raise AssertionError(f"unexpected url: {bare}")
+        code, body = self.routes[bare]
+        if code != 200:
+            raise urllib.error.HTTPError(url, code, "err", None, None)
+        payload = body if isinstance(body, bytes) else json.dumps(body).encode()
+
+        class _Resp:
+            def read(self_inner):
+                return payload
+
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, *a):
+                return False
+
+        return _Resp()
+
+
+def test_missing_hook_marks_pending_repair_without_deleting():
+    from src.domains.mgmt.routes import repos as repos_mod
+    from unittest.mock import patch, ANY
+
+    repo = "https://gitcode.com/api/v5/repos/testorg/path-slug"
+    route = _Route({repo: (200, {}), repo + "/hooks": (200, [{"id": 111}])})
+    rows = [{"repo_key": RK, "repo_name": DISPLAY_NAME, "webhook_id": 999,
+             "full_name": "testorg/path-slug"}]
+    with patch.object(repos_mod, "user_db") as udb, \
+            patch.object(repos_mod, "_probe_repo_token", return_value="tok"), \
+            patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
+                  return_value={"username": "t"}), \
+            patch("urllib.request.urlopen", side_effect=route), \
+            patch("src.kernel.repo_cleanup.cascade_cleanup_repo_data") as cascade:
+        udb.get_managed_repos.return_value = rows
+        repos_mod._probe_stale_repos(1)
+
+    cascade.assert_not_called()
+    udb.remove_managed_repo.assert_not_called()
+    udb.set_host_status.assert_called_once_with(RK, "webhook_missing", "create_webhook", ANY)
+
+
+def test_hooks_probe_uses_the_same_address_as_the_repo_check():
+    """Renamed repo: full_name is the live address, repo_key is stale."""
+    from src.domains.mgmt.routes import repos as repos_mod
+    from unittest.mock import patch
+
+    new_root = "https://gitcode.com/api/v5/repos/neworg/new-slug"
+    route = _Route({new_root: (200, {}), new_root + "/hooks": (200, [{"id": 7}])})
+    rows = [{"repo_key": RK, "repo_name": DISPLAY_NAME, "webhook_id": 7,
+             "full_name": "neworg/new-slug"}]
+    with patch.object(repos_mod, "user_db") as udb, \
+            patch.object(repos_mod, "_probe_repo_token", return_value="tok"), \
+            patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
+                  return_value={"username": "t"}), \
+            patch("urllib.request.urlopen", side_effect=route):
+        udb.get_managed_repos.return_value = rows
+        repos_mod._probe_stale_repos(1)
+
+    assert new_root in route.urls and new_root + "/hooks" in route.urls, route.urls
+    assert not any("testorg" in u for u in route.urls), route.urls
+    udb.set_host_status.assert_not_called()

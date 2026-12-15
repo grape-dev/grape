@@ -121,13 +121,18 @@ def refresh(user: dict, repos: list[dict]) -> None:
         # 本地不变量（Issue #6876）：repo_name 必须等于可访问 slug。历史行曾被写成
         # VCS 展示名，探活拿它拼 URL 恒 404 → 误删。这里就地修，不依赖远端响应。
         _full = str(r.get("full_name") or "").strip()
-        _slug = (_full.rpartition("/")[2] if "/" in _full else "") or repo_name
-        if str(r.get("repo_name") or "") != _slug:
+        if "/" in _full:
+            _addr_owner, _, _slug = _full.rpartition("/")
+        else:
+            _addr_owner, _slug = owner, repo_name
+        if str(r.get("repo_name") or "") != _slug or str(r.get("repo_owner") or "") != _addr_owner:
             try:
                 from src.domains.mgmt.user import db as _udb
+                # owner 与 slug 必须来自同一来源（full_name 优先），否则跨命名空间
+                # 转移时同一行会写出自相矛盾的 owner 与 full_name。
                 _udb.update_managed_repo_metadata(
-                    repo_key, owner, _slug, _full or f"{owner}/{_slug}")
-                r["repo_owner"] = owner
+                    repo_key, _addr_owner, _slug, f"{_addr_owner}/{_slug}")
+                r["repo_owner"] = _addr_owner
                 r["repo_name"] = _slug
                 log.info(f"managed metadata refresh: repaired repo_name -> slug for {repo_key}")
             except Exception as e:
