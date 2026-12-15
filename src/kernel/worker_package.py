@@ -189,8 +189,12 @@ def _crossproc_lock():
         os.close(_fd)
 
 
-def _snapshot_wheels(whl_dir: str) -> str:
-    """把当前 ``whl_dir`` 的 wheel 文件链接到本次构建私有快照目录并返回其路径。
+def _snapshot_wheels(whl_dir: str) -> tuple[str, list[str]]:
+    """把当前 ``whl_dir`` 的 wheel 文件链接到本次构建私有快照目录。
+
+    返回 ``(快照路径, 未能快照的 wheel 清单)``。调用方必须在清单非空时**放弃本次
+    构建**：快照缺 wheel 后再把包原子替换进缓存，会让离线安装端 ``pip --no-index``
+    才暴露缺依赖，而缺的正是本次要装的包（SHA256SUMS 只覆盖已写入成员，拦不住）。
 
     构建端整包 gzip 写在锁外，若直接读共享 ``WHEELS_DIR``，另一进程准备 wheels 时
     的替换会让 tar 读到半截 wheel。快照用硬链接固定此刻的 inode（``os.replace``
@@ -206,6 +210,7 @@ def _snapshot_wheels(whl_dir: str) -> str:
         names = os.listdir(whl_dir)
     except OSError:
         names = []
+    missing: list[str] = []
     for f in names:
         if not f.endswith(".whl"):
             continue
@@ -217,8 +222,12 @@ def _snapshot_wheels(whl_dir: str) -> str:
             try:
                 shutil.copy2(src, dst)
             except OSError:
-                pass
-    return snap
+                missing.append(f)
+    if missing:
+        log.warning(
+            f"worker_package: wheel snapshot incomplete, "
+            f"missing {len(missing)}: {', '.join(sorted(missing)[:10])}")
+    return snap, missing
 
 
 def _promote_wheels(stage_dir: str, dest_dir: str) -> None:
@@ -1342,7 +1351,13 @@ def build_package(*, validate_manifest: bool = True) -> str:
     # 构建端读 wheels 用私有快照：准备阶段是非破坏性原子写入（staging → os.replace，
     # 不删共享目录已有 .whl），快照硬链接固定此刻完整文件的 inode，tar 只读快照，
     # 并发准备不会让快照/包缺 grape-cli 或依赖 wheel。
-    whl_snap = _snapshot_wheels(whl_dir)
+    whl_snap, _whl_missing = _snapshot_wheels(whl_dir)
+    if _whl_missing:
+        # 快照缺 wheel = 本包会缺依赖：放弃构建，绝不把缺 wheel 的包替换进缓存。
+        shutil.rmtree(whl_snap, ignore_errors=True)
+        raise RuntimeError(
+            f"worker_package: wheel snapshot incomplete, missing "
+            f"{len(_whl_missing)}: {', '.join(sorted(_whl_missing)[:10])}")
     if pythons:
         log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
     else:

@@ -48,7 +48,8 @@ def test_snapshot_pins_inode_across_atomic_replace(monkeypatch, tmp_path):
     wheels.mkdir()
     target = wheels / "pkg-1.0-py3-none-any.whl"
     target.write_bytes(b"old-complete")
-    snap = wp._snapshot_wheels(str(wheels))
+    snap, missing = wp._snapshot_wheels(str(wheels))
+    assert not missing, "完整目录快照不应报告缺失 wheel"
     try:
         fresh = tmp_path / "fresh"
         fresh.write_bytes(b"new-complete")
@@ -57,6 +58,31 @@ def test_snapshot_pins_inode_across_atomic_replace(monkeypatch, tmp_path):
         with open(snap_file, "rb") as f:
             assert f.read() == b"old-complete", \
                 "快照未固定替换前 inode（可能读到半替换内容）"
+    finally:
+        import shutil
+        shutil.rmtree(snap, ignore_errors=True)
+
+
+def test_snapshot_reports_wheel_that_cannot_be_linked_or_copied(monkeypatch, tmp_path):
+    """硬链接与复制都失败的 wheel 必须进缺失清单：缺依赖的包不得静默写进缓存。"""
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "good-1.0-py3-none-any.whl").write_bytes(b"ok")
+    bad = wheels / "dep-1.0-py3-none-any.whl"
+    bad.write_bytes(b"missing")
+
+    real_link = os.link
+    monkeypatch.setattr(
+        wp.os, "link",
+        lambda s, d: (_ for _ in ()).throw(OSError("link fail"))
+        if os.path.basename(s) == "dep-1.0-py3-none-any.whl" else real_link(s, d))
+    monkeypatch.setattr(
+        wp.shutil, "copy2",
+        lambda s, d: (_ for _ in ()).throw(OSError("copy fail")))
+    snap, missing = wp._snapshot_wheels(str(wheels))
+    try:
+        assert missing == ["dep-1.0-py3-none-any.whl"], \
+            "无法快照的 wheel 未进入缺失清单（会静默产出缺依赖的包）"
     finally:
         import shutil
         shutil.rmtree(snap, ignore_errors=True)
