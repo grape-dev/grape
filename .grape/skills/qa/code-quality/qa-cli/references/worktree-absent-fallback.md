@@ -1,7 +1,7 @@
 # 工作区无目标仓库 worktree：只读取证与门禁复跑
 
 > 适用形态：qa 任务工作区**没有目标仓库工作树**（只剩 `.skills/`、`.project-info/` 等注入目录），或会话 git 只读（`GRAPE_GIT_WRITABLE=false`），`mvn`/`npm`/`make` 门禁无法在工作区本地复跑。
-> 调用位置：`references/qa-runbook.md` Step A0 之后、Step A1 之前（判定门 → 路径 A/B 降级）。本文只补「**未物化**」形态，不重定义 #4381（工具链探活）、#4382（工作树=基线）、#4074（不改工作区验证）、#4092（提交序列核对）。
+> 调用位置：`references/qa-runbook-analysis.md` Step A0 之后、Step A1 之前（判定门 → 路径 A/B 降级）。本文只补「**未物化**」形态，不重定义 #4381（工具链探活）、#4382（工作树=基线）、#4074（不改工作区验证）、#4092（提交序列核对）。
 > 临时目录：见仓库根 `references/temp-dir-snippet.md`（取 TMP/RUN，唯一命名）；本文所有临时产物一律写 `$RUN/...`，不写固定名、不写仓库工作区。
 
 ## 0. 结论口径（先读）
@@ -9,8 +9,8 @@
 | 状态 | 判据 | 报告写法 |
 |------|------|---------|
 | `observed(pr_head)` | 路径 A 成功（`rev-parse HEAD` == `head.sha`）且门禁命令有 rc + 关键输出 | ✅ 测试通过（本任务实测，rc=0） |
-| `unobserved(环境不满足: worktree-absent\|materialize-failed\|toolchain-mismatch\|deps-unavailable)` | 无本 runtime 实测，必须写清原因 | ⚠️ 测试未确认（未获得证据：<原因>） |
-| `not-applicable` | 仓库未声明该门禁（无 `pom.xml` / `package.json scripts.test` / `Makefile` test 目标） | 仓库未声明该门禁 |
+| `unobserved(环境不满足: worktree-absent\|materialize-failed\|toolchain-mismatch\|deps-unavailable)` | 无本 runtime 实测，必须写清原因 | ⚠️ 测试未确认（未获得证据：{原因}） |
+| `not-applicable` | 仓库未声明该门禁（`scripts/run-checks.sh` / `scripts/check-all.sh` / 组成门禁均无；构建类另见 `pom.xml` / `package.json scripts.test` / `Makefile` test 目标） | `unobserved（仓库未声明机器门禁）`（列出已探测路径与命令） |
 | `peer_runtime(未复核)` | peer runtime 记录、CI 绿标、PR 自述 | 单列，注明「证据来源：peer runtime，非本任务实测」，**不计入 `observed`** |
 
 - **不得**因「工作区没有代码」直接判通过或跳过：判定门命中 `absent` 必须走路径 A 或路径 B，并落下上表三态之一。
@@ -64,18 +64,44 @@ git -C "$TREE" rev-parse HEAD          # 必须 == $HEAD_SHA，否则按物化�
 - 物化失败（私有仓匿名 fetch 被拒、ref 与 sha 都取不到、`rev-parse HEAD` ≠ `HEAD_SHA`）→ 转第 3 步路径 B，标 `unobserved(环境不满足: materialize-failed)`；**不取额外 token**，只用公开 URL。
 - 物化成功但 `rev-parse HEAD` ≠ `HEAD_SHA` → 同上按物化失败处理，**不得**在错误树上复跑。
 
-### 2.1 门禁命令（取仓库声明，单次前台 + 超时）
+### 2.1 门禁命令（按仓探测入口，单次前台 + 超时）
 
-| 仓库声明（在物化树根） | 复跑命令 |
-|---------|---------|
-| `pom.xml` | `mvn -B -q test` |
-| `package.json` 含 `scripts.test` | `npm ci && npm test` |
-| `Makefile` 含 test 目标 | `make test` |
-| 均无 | `not-applicable`（不跑，写「仓库未声明该门禁」） |
+**探测顺序（在物化树根，命中即停；不先假设 `scripts/run-checks.sh` 存在）**
+
+| 序 | 仓库形态 | 复跑命令 | 取证字段 |
+|---|---|---|---|
+| ① | `scripts/run-checks.sh` | `bash scripts/run-checks.sh` | `SUMMARY run-checks rc=…` |
+| ② | `scripts/check-all.sh` | `bash scripts/check-all.sh` | rc + 末 20 行关键输出 |
+| ③ | 组成门禁（存在即跑；**最小下限，非全量等价**） | `make lint` 或包管理器 lint；`python3 scripts/check-arch.py`；`python3 scripts/check-openapi-endpoints.py`；相关 `python3 -m pytest` | 逐条 `命令 → rc` |
+| ④ | 上述均无 | `not-applicable`（不跑） | `unobserved（仓库未声明机器门禁）` + 已探测路径与命令 |
+
+- 构建/测试类声明不另立等价口径：树根有 `pom.xml` → `mvn -B -q test`、`package.json` 含 `scripts.test` → `npm ci && npm test`、`Makefile` 含 test 目标 → `make test`，存在时并入 ③ 一并取证（仓库声明什么就跑什么，**不替仓库新增测试脚本**）。
 
 ```bash
-cd "$TREE" && timeout 900 <门禁命令> > "$RUN/gate.log" 2>&1; rc=$?
-echo "rc=$rc"; tail -20 "$RUN/gate.log"
+cd "$TREE" || exit 1
+if   [ -f scripts/run-checks.sh ]; then GATES="bash scripts/run-checks.sh"
+elif [ -f scripts/check-all.sh ];  then GATES="bash scripts/check-all.sh"
+else
+  GATES="$(
+    if [ -f Makefile ] && grep -qE '^lint:' Makefile; then echo 'make lint'
+    elif [ -f package.json ] && grep -qE '"lint"[[:space:]]*:' package.json; then echo 'npm run lint'; fi
+    [ -f scripts/check-arch.py ] && echo 'python3 scripts/check-arch.py'
+    [ -f scripts/check-openapi-endpoints.py ] && echo 'python3 scripts/check-openapi-endpoints.py'
+    [ -d tests ] && echo 'python3 -m pytest tests -q'
+    true
+  )"
+fi
+[ -n "$GATES" ] || { echo "gate=unobserved（仓库未声明机器门禁；已探测 run-checks.sh / check-all.sh / 组成门禁）"; }
+```
+
+- 逐条单次前台复跑（任一 rc≠0 即门禁未通过）：
+
+```bash
+printf '%s\n' "$GATES" | while IFS= read -r cmd; do
+  [ -n "$cmd" ] || continue
+  timeout 900 bash -c "$cmd" > "$RUN/gate.log" 2>&1; rc=$?
+  echo "$cmd -> rc=$rc"; tail -20 "$RUN/gate.log"
+done
 ```
 
 - **单次前台执行**：禁止后台常驻、禁止起服务（`npm run dev` / `serve` / `watch` 一律不跑），不重复重试到绿。
@@ -104,7 +130,7 @@ grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path "$FILE"
 ### 合并检查
 - ✅ 安全通过
 - ⚠️ 测试未确认 — unobserved(环境不满足: worktree-absent)：工作区无目标仓库 worktree，匿名物化被拒，本 runtime 未复跑 mvn test
-- 仓库未声明该门禁（not-applicable）— 无 pom.xml / package.json scripts.test / Makefile test 目标
+- 仓库未声明机器门禁（not-applicable / unobserved）— 探测 `scripts/run-checks.sh`、`scripts/check-all.sh`、`lint`/`check-arch`/`check-openapi-endpoints`/`pytest` 均无
 - peer_runtime(未复核) — 证据来源：peer runtime，非本任务实测（不计入 observed）
 ```
 

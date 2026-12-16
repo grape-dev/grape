@@ -8184,6 +8184,19 @@ def report_messages(task_id, messages, seq_start: int | None = None, task: dict 
     # QA 复审（Spec #1/#4）：只对 dict 消息消耗 seq；INSERT 命中 UNIQUE（预留 seq 与
     # 并发落库/重放撞号）时改用 MAX+1 重试一次——防 INSERT OR IGNORE 静默丢消息
     _persistable = [m for m in (messages or []) if isinstance(m, dict)]
+    # Issue #6849：worker 侧 418 环境阻断占位会随正常消息到这里。worker 进程不暴露
+    # /metrics（无 prometheus_client），拦截计数只有落在主控落库路径才可抓取/告警。
+    # 状态码与条数从占位 payload 取（worker 写的就是真实值），与 worker 侧 count 同口径。
+    for _m in _persistable:
+        _payload = _waf_blocked_placeholder(_m)
+        if not _payload:
+            continue
+        try:
+            from src.kernel.waf_blocked_metrics import record_waf_blocked
+            record_waf_blocked(_payload.get("status", 418), "messages",
+                               count=int(_payload.get("count") or 1), task_id=task_id)
+        except Exception as e:
+            log.warning(f"report_messages waf_blocked metric failed: {e}")
     _seq_messages: list[dict] = []
     _receipt: dict | None = None
     if _persistable:
@@ -8280,6 +8293,28 @@ def report_messages(task_id, messages, seq_start: int | None = None, task: dict 
     except Exception as e:
         log.warning(f"report_messages fanout failed: {e}")
     return _receipt
+
+
+def _waf_blocked_placeholder(message: dict) -> dict | None:
+    """返回 418 环境阻断占位的 payload，非占位返回 None。
+
+    只认 ``type=log`` + ``error_kind=environment_blocked``（worker
+    ``build_waf_blocked_placeholder`` 的产物）；先用字符串快速排除普通日志行，
+    再解析 JSON，对落库热路径无实质开销。payload 携带真实 status/count，
+    指标据此记录，避免主控硬编码状态码或把占位条数当成被拦条数。
+    """
+    if not isinstance(message, dict) or message.get("type") != "log":
+        return None
+    data = message.get("data")
+    if not isinstance(data, str) or "environment_blocked" not in data:
+        return None
+    try:
+        payload = json.loads(data)
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("error_kind") != "environment_blocked":
+        return None
+    return payload
 
 
 def _normalize_message(_t: str, _d) -> tuple[str, str, str, str, str]:
@@ -9564,6 +9599,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             is_a2a_entered(task.get("event_type")))
     from src.domains.runtime.engine.delivery_verify import is_delivery_unverified
     _dv_failed = is_delivery_unverified(_dv_result)
+    from src.domains.runtime.engine.delivery_verify import is_delivery_pending
+    _dv_pending = is_delivery_pending(_dv_result)
     if _dv_failed:
         exit_code = 1
         log.warning(f"Task {task_id}: coding delivery unverified "
@@ -9767,6 +9804,11 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             if _dv_failed:
                 from src.domains.runtime.engine.delivery_verify import not_delivered_message
                 _result_show = f"{not_delivered_message(_dv_result)}｜{_result_show}"
+            elif _dv_pending:
+                # Issue #6917：超时不判失败，但事件 result 首行必须带 PR_QUERY_TIMEOUT
+                # 分型——否则「查询未完成」在事件层与正常完成无法区分。
+                from src.domains.runtime.engine.delivery_verify import not_delivered_message
+                _result_show = f"{not_delivered_message(_dv_result)}｜{_result_show}"
             # Issue #5370：零产出 → 事件 result 前缀带原因码（用户/机器一眼可判）
             if _wd_failed:
                 from src.domains.runtime.engine.delivery_verify import (
@@ -9825,6 +9867,24 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                     cause=_sig_cause, error_frames=task_errors,
                     error_class=_fail_error_class,
                     sandbox_id=_sig_sandbox_id or None)
+                # 交付核验已定性根因：把结构化码/分型写进 failure_info，error_type
+                # 唯一指向根因，收尾归因不再被 MissingTasksComplete 二次覆盖。
+                if _dv_failed and isinstance(_failure_info, dict):
+                    from src.domains.runtime.engine.delivery_verify import (
+                        DELIVERY_UNVERIFIED_ERROR_CODE)
+                    _failure_info.update(
+                        error_type="DeliveryVerificationUnverified",
+                        error_code=(_dv_result or {}).get("error_code")
+                        or DELIVERY_UNVERIFIED_ERROR_CODE,
+                        retryable=bool((_dv_result or {}).get("retryable", False)),
+                        suggested_action=(_dv_result or {}).get("suggested_action") or "",
+                        next_step=(_dv_result or {}).get("next_step") or "")
+            if _dv_pending:
+                # Issue #6917：超时待复核（status 仍 completed）也要把 PR_QUERY_TIMEOUT
+                # 与 next_step 写进事件 failure_info，供列表/详情与机器聚合同步可见。
+                from src.domains.runtime.engine.delivery_verify import (
+                    pending_recheck_failure_info)
+                _failure_info = pending_recheck_failure_info(_dv_result)
             if _asb_reason:
                 # 看板/任务表可按 error_code 聚合；详情可见结论、原因、动作与账号
                 from src.kernel.account_security import block_failure_info
@@ -10631,6 +10691,17 @@ def enrich_task_on_late_report(task_id: str, result_text: str = "") -> str:
         log.warning(f"enrich late report: task {task_id} promotion blocked by delivery "
                     f"verify (code={_dv.get('code')}), keep failed")
         return "blocked"
+    if _dv and _dv.get("pending_recheck"):
+        # Issue #6917：late-report 提升与 complete_task 同口径——查询超时仍提升为
+        # completed，但必须落结构化待复核记录，否则该路径的待复核无结案入口。
+        try:
+            from src.domains.runtime.engine.delivery_verify import pending_recheck_entry
+            from src.domains.runtime.engine.transient_retry import _append_task_error
+            _append_task_error(
+                task_id, pending_recheck_entry(_dv, task.get("skill") or ""))
+        except Exception as e:
+            log.warning(f"enrich late report: record pending recheck failed for "
+                        f"{task_id}: {e}")
     _set_task_late_result(task_id, task, structured, status="completed")
     return "promoted"
 

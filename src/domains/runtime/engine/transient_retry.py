@@ -813,11 +813,14 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
                 return False
             if _dv and _dv.get("pending_recheck"):
                 # Issue #6813：查询超时不判失败，落结构化待复核记录供复核钩子消费。
+                # Issue #6917：落库失败不能静默吞掉——记录丢失会让复核链断在这里，
+                # 与 service/direct_executor 同伴一致留 WARNING 可追溯。
                 from src.domains.runtime.engine.delivery_verify import pending_recheck_entry
                 try:
                     _append_task_error(task_id, pending_recheck_entry(_dv))
-                except Exception:
-                    pass
+                except Exception as e:
+                    log.warning(f"transient_retry: pending recheck record failed for "
+                                f"{task_id}: {e}")
             _degrade_note = (f"收尾瞬时故障降级为完成：实质产出已留痕，收尾动作遇"
                              f"{_cls['error_class']}（{_cls['reason'][:150]}），未重试")
             try:

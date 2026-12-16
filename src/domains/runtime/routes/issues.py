@@ -1938,7 +1938,9 @@ def _attach_event_task_status(group_map) -> None:
 
     只有 issues detail 出口消费这些字段，故由它显式调用：按 seq 批量取 agent_tasks
     最近一条并就地更新，无任务行的 seq 保持 `task_status=null`。任务状态是增强读，
-    读失败/历史库无表时跳过（只保留 events 行口径），不得让事件聚合失败。
+    读失败/历史库无表时以空任务集继续组装——events[] 的 `status_source`/
+    `status_updated_at` 只依赖 events 行，必须在任务读失败时仍与 events detail 同源，
+    否则同 seq 两接口的溯源字段会一边有、一边无。
     """
     seqs = []
     for evs in group_map.values():
@@ -1948,6 +1950,7 @@ def _attach_event_task_status(group_map) -> None:
     if not seqs:
         return
     from src.domains.runtime.event_status import latest_task_status_map, compose_status_fields
+    task_map: dict = {}
     try:
         with runtime_read(_rt_db) as c:
             task_map = latest_task_status_map(c, seqs)
@@ -1956,7 +1959,6 @@ def _attach_event_task_status(group_map) -> None:
             log.warning(f"events detail task status read failed: {_task_err}")
         except Exception:
             pass
-        return
     for evs in group_map.values():
         if not isinstance(evs, list):
             continue
@@ -2969,7 +2971,8 @@ def repush_workspace(issue_id: int, body: _WorkspaceRepushBody | None = None,
     try:
         result = repogit.repush_archived_bundle(
             repo_key, issue_number, agent_type=agent, token=token,
-            branch=branch, open_mr=open_mr, dry_run=dry_run)
+            branch=branch, open_mr=open_mr, dry_run=dry_run,
+            origin_task=target["task_id"])
     except Exception as e:  # noqa: BLE001 - 端点如实回报，不伪造推送成功
         log.warning(f"issues: workspace repush failed issue=#{issue_number} "
                     f"agent={agent}: {e}")
@@ -5444,8 +5447,16 @@ def _cached_repo_list(ttl: float = 5.0):
         def wrapper(*args, **kwargs):
             _u = kwargs.get("user") or {}
             _uid = (_u.get("id") if isinstance(_u, dict) else None) or ""
+            # 组织上下文参与缓存键：同一用户同一仓库在个人空间/不同团队组织下
+            # 看到的集合不同（org 过滤在函数内按 user["org_id"] 决定），漏掉会在
+            # 切组织后 5s 内复用上一组织的结果（跨仓/跨组织串数据）。
+            _org_ctx = (
+                str(_u.get("org_id") or ""),
+                str(_u.get("org_role") or ""),
+            ) if isinstance(_u, dict) else ("", "")
             _key = (
                 _uid,
+                _org_ctx,
                 tuple(str(a) for a in args),
                 tuple(sorted((k, str(v)) for k, v in kwargs.items() if k != "user")),
             )

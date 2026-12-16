@@ -17,6 +17,9 @@ REASON_VERDICT_DUPLICATE = "qa_verdict_duplicate"
 # Issue #5270：QA pass + head 一致，但本次派发是 rebase/squash 等不改代码的工序类
 # 交办 → 放行（不进入代码修复去重阻断），并落可查询 reason 供审计。
 REASON_PROCEDURE_DISPATCH = "qa_verdict_procedure_dispatch"
+# Issue #6909：同 head 上晚于旧 pass 的 QA 新结论覆盖旧 pass —— 新结论 verdict
+# 非 pass 或结论文本仍含未解决 Required 项，放行向 coding 的整改派发。
+REASON_VERDICT_SUPERSEDED = "qa_verdict_superseded_dispatch"
 
 # Issue #5270：工序类意图判据。显式字段优先，其次 context/description 文本
 # （必须同时出现「无代码改动」语义与 rebase/squash 等工序语义，避免把
@@ -464,6 +467,100 @@ def build_fresh_coding_context(verdict_info: dict, live_head: str = "",
     return "\n".join(parts)
 
 
+def _conclusion_text_of(event: dict) -> str:
+    structured = event.get("structured")
+    if isinstance(structured, dict):
+        _c = str(structured.get("conclusion") or "").strip()
+        if _c:
+            return _c
+    return str(event.get("result") or "").strip()
+
+
+def _created_at_not_earlier(new_value, old_value) -> bool:
+    """双锚校验：两枚 created_at 都可解析时要求新结论不早于旧 pass；否则以 seq 为准。"""
+    if not (new_value and old_value):
+        return True
+    try:
+        from datetime import datetime
+
+        from src.kernel.time_utils import normalize_event_time
+
+        def _parse(raw):
+            return datetime.fromisoformat(
+                str(normalize_event_time(raw)).replace("Z", "+00:00").replace(" ", "T"))
+
+        return _parse(new_value) >= _parse(old_value)
+    except Exception:
+        return True
+
+
+def newer_conclusion_overriding_pass(repo_key: str, pr_number, anchor: dict,
+                                     live_head: str) -> dict:
+    """同 PR 上晚于旧 pass 的最新 QA 结论是否覆盖该 pass（Issue #6909）。
+
+    覆盖判据全部成立才返回明细：新结论 seq 晚于旧 pass 锚点（两枚 created_at 可
+    解析时同时要求不早于旧 pass）；新结论是 pass/fail 结论；其依据 head 与 PR live
+    head 一致；且 verdict 非 pass 或结论文本仍含可计数的未解决 Required 项。只看
+    最新一条 QA 事件：pass 复述或尚在运行的复审都不算覆盖，保持旧 pass 阻断。
+    """
+    from src.api.qa_gate import count_unresolved_required, evaluate_qa_conclusion
+    from src.domains.runtime.event_store import find_qa_events_after_seq_by_pr
+
+    events = find_qa_events_after_seq_by_pr(
+        repo_key, pr_number, int(anchor.get("seq") or 0))
+    if not events:
+        return {}
+    newest = events[0]
+    payload = newest.get("payload") or {}
+    result = newest.get("result") or ""
+    summary = newest.get("summary") or ""
+    structured = newest.get("structured")
+    head = _event_head_sha(payload, result, summary)
+    if not head or not _sha_aligned(head, live_head):
+        return {}
+    if not _created_at_not_earlier(newest.get("created_at"), anchor.get("created_at")):
+        return {}
+    _eval = evaluate_qa_conclusion(
+        newest.get("status") or "", result, structured,
+        failure_info=newest.get("failure_info"),
+        exit_code=newest.get("exit_code"), duration=newest.get("duration"))
+    verdict = str(_eval.get("verdict") or "unknown")
+    if verdict not in ("pass", "fail"):
+        return {}
+    conclusion = _conclusion_text_of(newest)
+    required = count_unresolved_required(conclusion)
+    if verdict == "pass" and required <= 0:
+        return {}
+    return {"seq": int(newest.get("seq") or 0),
+            "verdict": verdict,
+            "head_sha": head,
+            "created_at": str(newest.get("created_at") or ""),
+            "issue_number": _payload_issue_number(payload),
+            "pr_number": _normalize_pr(pr_number),
+            "conclusion": conclusion,
+            "required_count": required}
+
+
+def build_superseded_coding_context(new_info: dict, anchor: dict,
+                                    live_head: str = "") -> str:
+    """Issue #6909：新结论覆盖旧 pass 时交给 coding 的整改上下文。"""
+    info = new_info or {}
+    old = anchor or {}
+    seq = int(info.get("seq") or 0)
+    verdict = str(info.get("verdict") or "unknown")
+    head = str(info.get("head_sha") or "")
+    conclusion = str(info.get("conclusion") or "").strip()
+    required = int(info.get("required_count") or 0)
+    parts = [f"PR #{info.get('pr_number') or ''} QA 复审新结论覆盖前次 pass"
+             f"（旧 pass seq={int(old.get('seq') or 0)} "
+             f"head_sha={str(old.get('head_sha') or '') or '-'}；"
+             f"新结论 seq={seq} verdict={verdict} "
+             f"head_sha={head or live_head or '-'}）：{conclusion}"]
+    if required > 0:
+        parts.append(f"新结论含未解决 Required {required} 项，请按上述条目完成整改。")
+    return "\n".join(parts)
+
+
 def detect_procedure_intent(dispatch_payload: dict) -> str:
     if not isinstance(dispatch_payload, dict):
         return ""
@@ -501,9 +598,10 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
            "infra_cause": "", "infra_signal": "", "infra_duration": None,
            "infra_reason_code": "",
            "head_anchor_sha": "", "head_anchor_source": "",
-           "compared_head_sha": "", "compared_live_head_sha": "",
-           "adopted_tip_sha": "", "pushed_commit_sha": "",
-           "reanchor_field": ""}
+            "compared_head_sha": "", "compared_live_head_sha": "",
+            "adopted_tip_sha": "", "pushed_commit_sha": "",
+            "previous_verdict_seq": 0, "previous_verdict_head_sha": "",
+            "new_required_count": 0, "reanchor_field": ""}
     _pr = _normalize_pr(pr_number)
     _payload = dispatch_payload or {}
     _issue = _payload_issue_number(_payload)
@@ -611,6 +709,50 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                 out["reason"] = REASON_PROCEDURE_DISPATCH
                 log.info(f"qa verdict guard: procedure dispatch allowed pr=#{_pr} "
                          f"verdict_seq={out['verdict_seq']} intent={procedure}")
+                return out
+            # Issue #6909：同 head 上晚于旧 pass 的新结论（verdict 非 pass 或仍含
+            # 未解决 Required）覆盖旧 pass，放行 coding 整改派发并携带新 Required。
+            _anchor = {"seq": out["verdict_seq"],
+                       "head_sha": out["verdict_head_sha"],
+                       "created_at": out["verdict_created_at"]}
+            _newer = newer_conclusion_overriding_pass(
+                repo_key, _pr, _anchor, live_sha)
+            if _newer:
+                from src.domains.runtime.event_store import (
+                    find_coding_dispatch_for_qa_verdict,
+                )
+
+                _existing = find_coding_dispatch_for_qa_verdict(
+                    repo_key, _pr, _newer["seq"], _newer.get("head_sha") or "")
+                out.update(previous_verdict_seq=out["verdict_seq"],
+                           previous_verdict_head_sha=out["verdict_head_sha"],
+                           verdict=_newer.get("verdict") or "",
+                           verdict_seq=int(_newer.get("seq") or 0),
+                           verdict_head_sha=_newer.get("head_sha") or "",
+                           verdict_created_at=_newer.get("created_at") or "",
+                           verdict_issue_number=_newer.get("issue_number") or "",
+                           new_required_count=int(_newer.get("required_count") or 0),
+                           compared_head_sha=_newer.get("head_sha") or "",
+                           compared_live_head_sha=live_sha)
+                if _existing:
+                    out.update(action="dedupe",
+                               existing_seq=int(_existing.get("seq") or 0),
+                               reason=REASON_VERDICT_DUPLICATE)
+                    log.info(
+                        f"qa verdict guard: superseded verdict already dispatched "
+                        f"pr=#{_pr} verdict_seq={out['verdict_seq']} "
+                        f"existing_seq={out['existing_seq']}; dedupe")
+                    return out
+                out["fresh_context"] = build_superseded_coding_context(
+                    _newer, _anchor, live_sha)
+                out["reason"] = REASON_VERDICT_SUPERSEDED
+                log.info(
+                    f"qa verdict guard: new conclusion supersedes old pass "
+                    f"pr=#{_pr} old_seq={_anchor['seq']} "
+                    f"new_seq={out['verdict_seq']} "
+                    f"verdict={out['verdict']} "
+                    f"required={out['new_required_count']} "
+                    f"head={out['verdict_head_sha'][:12]}; allow dispatch")
                 return out
             out["action"] = "block"
             out["reason"] = REASON_VERDICT_ALIGNED

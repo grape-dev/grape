@@ -844,6 +844,25 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
         env_extra, _task_env_items = split_task_env(env_extra)
     if env_extra:
         env.update(env_extra)
+    if _file_channel:
+        # Issue #6872：会话临时目录决策并入任务环境文件，跨调用事实源与每调用复校验尾段
+        # 都靠这份文件经 BASH_ENV 生效；同时让 finally 按「本任务文件」口径回收它。
+        # 仅 file-channel（dsh 系，每次 bash 工具调用独立命名空间）需要逐调用复校验；
+        # 其余引擎（hermes/hwcloud/codearts/opencode）由两处既有机制覆盖：① prepare 阶段
+        # 的 ensure/verify（agent.py / direct_executor.py / scheduler.py，与引擎名无关）
+        # 已把不可持久声明切到工作区 .tmp；② 同一个 agent 进程内 /tmp 是同一份——bwrap
+        # 引擎在进程启动时一次性 `--tmpfs /tmp`（sandbox/_compat_module.build_bwrap_cmd），
+        # 非 bwrap 引擎直接共享宿主 /tmp，多次 bash 调用读同一目录，声明路径跨调用不变。
+        try:
+            from ..engine.session_tmpdir import session_tmpdir_fact_items
+            # split_task_env 已把敏感名（含 GRAPE_SESSION_TMP_KEY）挪进 _task_env_items，
+            # 以 items 打底 + env 覆盖才能拿到完整决策视图。
+            _fact_src = dict(_task_env_items)
+            _fact_src.update(env)
+            for _k, _v in session_tmpdir_fact_items(_fact_src).items():
+                _task_env_items.setdefault(_k, _v)
+        except Exception as _sfe:
+            log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
     # Issue #4479：引擎子进程 env 剥离 PYTHONHOME/PYTHONPATH（env_extra 可能显式下发或
     # 由 os.environ 继承）——否则 agent shell 里的 grape 启动即 SRE module mismatch。
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env

@@ -117,6 +117,32 @@ def was_autoclosed_on_merge(repo_key: str, issue_number) -> bool:
         return False
 
 
+def registered_issue_numbers(repo_key: str, pr_number) -> list[str]:
+    """该 PR 登记过的关联 Issue（含已关闭行），供 merged 归因取证（Issue #6880）。
+
+    与 ``_pending_rows`` 的区别：后者只返回可重试的 pending/failed/陈旧 closing 行；
+    merged 事件到达时 ``close_pending_on_merge`` 可能已把行认领成 closed，此时仍需要
+    这些行作为「建 PR 时显式登记的关联」证据，故这里不限状态。
+    """
+    try:
+        pr_num = int(str(pr_number).strip())
+    except (TypeError, ValueError):
+        return []
+    if not repo_key or pr_num <= 0:
+        return []
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT DISTINCT issue_number FROM grape_t_pr_issue_auto_close "
+                "WHERE repo_key=? AND pr_number=? AND status IN (?, ?, ?)",
+                (repo_key, pr_num, _PENDING, _CLOSING, _CLOSED))
+            return [str(r[0]) for r in c.fetchall()]
+    except Exception as e:  # noqa: BLE001 - 读失败按无登记处理（由 API/其它来源兜底）
+        log.debug(f"pr auto-close: registered issues read failed {repo_key} pr=#{pr_number}: {e}")
+        return []
+
+
 def _client_for(repo_key: str):
     try:
         from src.domains.runtime.issues_center import _pr_vcs_client

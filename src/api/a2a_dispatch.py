@@ -887,6 +887,23 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                              or _persisted.get(SNAPSHOT_FIELD) or "").strip()
     _existing_base_ref = str(payload.get(SNAPSHOT_REF_FIELD)
                              or _persisted.get(SNAPSHOT_REF_FIELD) or "").strip()
+    # Issue #6874：同 Issue open PR 预检需要 Issue 锚点；PR 锚点事件（#pr_<n>）没有
+    # Issue 号，按无 Issue 处理，不跨 PR 借用 base。
+    _issue_anchor = str(payload.get("issue_number")
+                        or _persisted.get("issue_number") or "").strip().lstrip("#")
+    if not _issue_anchor:
+        _evt_iid = str((evt or {}).get("issue_id") or "").strip()
+        if _evt_iid and not _evt_iid.startswith("#pr_"):
+            _issue_anchor = _evt_iid.lstrip("#")
+    try:
+        from src.domains.runtime.engine.repogit import (
+            resolve_issue_open_pr_base as _open_pr_base,
+            resolve_repo_default_branch as _default_branch,
+        )
+    except Exception as _rb_e:  # noqa: BLE001 - 预检解析器不可用时仍按纯解析链派发
+        log.warning(f"A2A sha authority: base resolvers unavailable seq={seq}: {_rb_e}")
+        _open_pr_base = None
+        _default_branch = None
     try:
         from src.domains.runtime.engine.a2a_sha_authority import (
             build_sha_authority_payload,
@@ -897,7 +914,10 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             capture_base=True,
             target_branch=_target_branch,
             existing_base_sha=_existing_base_sha,
-            existing_base_ref=_existing_base_ref)
+            existing_base_ref=_existing_base_ref,
+            issue_number=_issue_anchor,
+            open_pr_resolver=_open_pr_base,
+            default_branch_resolver=_default_branch)
     except Exception as exc:  # noqa: BLE001 - 对齐失败降级，不阻断派发
         log.warning(f"A2A sha authority: build failed seq={seq} agent={agent_name}: {exc}")
         from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc

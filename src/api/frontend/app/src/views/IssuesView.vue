@@ -195,9 +195,9 @@
                   }}
                 </div>
                 <div class="tsk-r-meta">
-                  <span
+                  <span :title="repoLabel(tk.repo_key)"
                     >⏱ {{ fmtLocal(tk.created_at).substring(0, 16) }} ·
-                    {{ bareRepo(tk.repo_key) }}</span
+                    {{ repoLabel(tk.repo_key) }}</span
                   >
                   <span v-if="cardOwner(tk)" :title="cardOwner(tk)"
                     >· 👤
@@ -257,6 +257,14 @@
             <div v-if="dispatchLoading" class="isk-card isk-dispatch-card">
               <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
               <div class="isk-muted">{{ t('loading') }}</div>
+            </div>
+            <div v-else-if="dispatchPersonal" class="isk-card isk-dispatch-card">
+              <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
+              <div class="isk-muted">{{ t('dispatch.personal_hint') }}</div>
+            </div>
+            <div v-else-if="dispatchEligible && !dispatchDetails.length" class="isk-card isk-dispatch-card">
+              <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
+              <div class="isk-muted">{{ t('dispatch.no_records') }}</div>
             </div>
             <div v-else-if="dispatchDetails.length" class="isk-card isk-dispatch-card">
               <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
@@ -494,11 +502,15 @@
                 </div>
                 <p class="isk-bcard-title">{{ tk.title || '' }}</p>
                 <div class="isk-bcard-meta">
-                  <span class="isk-ellipsis" :title="cardOwner(tk) || ''">{{
-                    cardOwner(tk)
-                      ? '👤 ' + displayPerson(cardOwner(tk), cardOwnerNickname(tk))
-                      : bareRepo(tk.repo_key)
+                  <span class="isk-ellipsis" :title="repoLabel(tk.repo_key)">{{
+                    repoLabel(tk.repo_key)
                   }}</span>
+                  <span
+                    v-if="cardOwner(tk)"
+                    class="isk-ellipsis"
+                    :title="cardOwner(tk)"
+                    >👤 {{ displayPerson(cardOwner(tk), cardOwnerNickname(tk)) }}</span
+                  >
                   <span>{{ (tk.created_at || '').substring(5, 10) }}</span>
                 </div>
               </div>
@@ -555,7 +567,7 @@
             >
           </div>
           <div class="isk-row">
-            <span>{{ td('pr_detail.repo') }}</span><b>{{ bareRepo(detailView.repo_key) }}</b>
+            <span>{{ td('pr_detail.repo') }}</span><b>{{ repoLabel(detailView.repo_key) }}</b>
           </div>
           <div class="isk-row">
             <span>{{ td('pr_detail.creator') }}</span><b :title="detailView.creator || ''">{{ displayPerson(detailView.creator, detailView.creator_nickname) }}</b>
@@ -679,6 +691,10 @@
         <div v-else-if="dispatchPersonal" class="isk-card isk-dispatch-card">
           <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
           <div class="isk-muted">{{ t('dispatch.personal_hint') }}</div>
+        </div>
+        <div v-else-if="dispatchEligible && !dispatchDetails.length" class="isk-card isk-dispatch-card">
+          <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
+          <div class="isk-muted">{{ t('dispatch.no_records') }}</div>
         </div>
         <div v-else-if="dispatchDetails.length" class="isk-card isk-dispatch-card">
           <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
@@ -1049,6 +1065,14 @@
 import {
   ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
+// Issue #6879：按仓库收敛的唯一入口（卡片归属判定 / 列表过滤 / 仓库展示名）
+import {
+  repoKeyOf,
+  sameRepo,
+  scopeTasks,
+  resolveViewMode,
+  repoLabel as formatRepoLabel,
+} from '../lib/repo-scope.js'
 // Issue #6693：事件返回落点判定（有真实 Issue 号且带仓库才直达详情）
 import { resolveBackTarget } from '../lib/event-issue-nav.js'
 import { buildPersonalOrgMap, isPersonalOrg } from '../lib/personalOrg.js'
@@ -1069,10 +1093,16 @@ const G = globalThis
 
 // Issue #1740：「我的需求 / 仓库全部」视图模式持久化（刷新后保持上次选择）
 const VIEW_MODE_KEY = 'tasks_view_mode'
+// Issue #6879：模式选择记住归属仓库——换仓后不得沿用上一仓库的「仓库全部」范围。
+const VIEW_MODE_REPO_KEY = 'tasks_view_mode_repo'
 function loadViewMode() {
   try {
-    const saved = localStorage.getItem(VIEW_MODE_KEY)
-    if (saved === 'mine' || saved === 'repo_all') return saved
+    // 无归属记录（旧会话）或归属其它仓库时，一律回退当前仓库的默认范围。
+    return resolveViewMode(
+      localStorage.getItem(VIEW_MODE_KEY),
+      String(localStorage.getItem(VIEW_MODE_REPO_KEY) || ''),
+      currentRepoKey(),
+    )
   } catch (e) {
     /* localStorage 不可用 → 回退默认 */
   }
@@ -1080,7 +1110,10 @@ function loadViewMode() {
 }
 function saveViewMode(mode) {
   try {
-    if (mode === 'mine' || mode === 'repo_all') localStorage.setItem(VIEW_MODE_KEY, mode)
+    if (mode === 'mine' || mode === 'repo_all') {
+      localStorage.setItem(VIEW_MODE_KEY, mode)
+      localStorage.setItem(VIEW_MODE_REPO_KEY, currentRepoKey())
+    }
   } catch (e) {
     /* ignore */
   }
@@ -1096,6 +1129,9 @@ const queryDraft = ref('')
 const page = ref(1) // 客户端分页页码（仅「我的需求」视图，全量拉取后本地切页）
 const taskView = ref('board') // 'board' | 'list'（老代码默认 board）
 const viewMode = ref(loadViewMode()) // 'mine' | 'repo_all'
+// Issue #6879：组件生命周期内当前查询归属的仓库键。仓库上下文在组件挂载期间变化
+// （关联仓库跳转 / 前进后退回放）时以此识别并一次性丢弃上一仓库的全部查询状态。
+const repoScopeKey = ref(currentRepoKey())
 const sortOrder = ref('desc')
 const filterStatuses = ref([])
 const filterAssignees = ref([])
@@ -1342,8 +1378,14 @@ function tc(key) {
 }
 
 // ═══════════ 工具函数 ═══════════
-const API = () => G.API
-const app = () => G.app
+// 函数声明而非 const：setup 期（loadViewMode / repoScopeKey）就会经 currentRepo()
+// 调用它们，const 箭头函数在初始化前调用会落进 TDZ 抛 ReferenceError，需求中心无法挂载。
+function API() {
+  return G.API
+}
+function app() {
+  return G.app
+}
 function fmtLocal(s) {
   return G.fmtLocalTime ? G.fmtLocalTime(s) : String(s || '')
 }
@@ -1352,6 +1394,14 @@ function vcsUrl(repoKey, path) {
 }
 function bareRepo(rk) {
   return stripRepoPrefix(rk)
+}
+// Issue #6879：卡片/详情展示带平台标识的仓库名，跨平台同名仓仍能区分。
+// 比较与过滤口径见 lib/repo-scope.js（视图侧不重复实现）。
+function repoLabel(rk) {
+  return formatRepoLabel(rk, G.window && G.window.platformLabel)
+}
+function currentRepoKey() {
+  return repoKeyOf(currentRepo())
 }
 // Issue #805：卡片上展示的「人」——需求卡是创建人（creator），PR 伪卡是触发人（assignee）。
 // 回退链：creator → assignee，兼容旧库里 created_by 为空的行。
@@ -1408,7 +1458,8 @@ function traceBadges(e) {
     .join('')
 }
 function currentRepo() {
-  return app().currentRepo ? app().currentRepo() : null
+  const a = app()
+  return a && a.currentRepo ? a.currentRepo() : null
 }
 // 事件时间友好格式（与老 _fmtEventTime 等价）
 function fmtEventTime(utcStr) {
@@ -1929,15 +1980,57 @@ function resetBoardCursors() {
   boardRefreshFailed.value = false // 新回合开始即清软失败态（重试也走这条链路）
 }
 resetBoardCursors() // 先建空游标：看板分屏关闭时模板也能安全读取
+// Issue #6879：仓库上下文变化时一次性作废旧仓库的全部查询与展示状态。
+// 在途请求靠请求序号 / 看板 epoch 丢弃，无需等待；
+function resetRepoScopedState(nextRepoKey) {
+  repoScopeKey.value = String(nextRepoKey || '')
+  taskReqSeq += 1
+  dispatchReqSeq += 1
+  tasksLoading.value = false
+  tasksAppendLoading.value = false
+  dispatchLoading.value = false
+  dispatchPersonal.value = false
+  dispatchEligible.value = false
+  dispatchDetails.value = []
+  tasks.value = []
+  sel.value = null
+  detailView.value = null
+  G.window._tasksById = {}
+  pipeline.data = null
+  pipeline.frame = null
+  pipeline.taskId = null
+  attachments.state = 'idle'
+  attachments.list = []
+  prQaHtml.value = ''
+  page.value = 1
+  query.value = ''
+  queryDraft.value = ''
+  filterStatuses.value = []
+  filterAssignees.value = []
+  // 「仓库全部」不是跨仓范围：换仓即回到当前仓库默认范围，并持久化到新仓库名下，
+  // 否则返回原仓时 loadViewMode 仍会读回 repo_all（重置只活在内存里）。
+  viewMode.value = 'mine'
+  saveViewMode(viewMode.value)
+  resetBoardCursors()
+}
+function syncRepoContext() {
+  const next = currentRepoKey()
+  if (next === repoScopeKey.value) return false
+  resetRepoScopedState(next)
+  return true
+}
 function boardCursorOf(colKey) {
   return colCursor[BOARD_CURSOR_OF_COL[colKey]] || { page: 1, hasMore: false, loading: false }
 }
 function mergeBoardItems(items) {
+  const repoKey = currentRepoKey()
   const byId = {}
+  // 先剔除不属于当前仓库的残留行：轮询/切仓交错时旧行不得留在新仓库看板上。
+  tasks.value = scopeTasks(tasks.value, repoKey)
   tasks.value.forEach((t) => {
     byId[t.id] = t
   })
-  items.forEach((t) => {
+  scopeTasks(items, repoKey).forEach((t) => {
     if (byId[t.id]) Object.assign(byId[t.id], t)
     else tasks.value.push(t)
   })
@@ -1952,7 +2045,9 @@ function mergeBoardItems(items) {
 }
 // 取某游标的一页（merge=true 只刷新第 1 屏用于轮询对账；round=整刷回合，先缓冲后原子提交）
 function boardFetch(key, opts) {
+  if (syncRepoContext()) return Promise.resolve()
   const repo = repoOf()
+  const repoKey = repo ? repoKeyOf(repo) : ''
   const cur = colCursor[key]
   if (!repo || !cur) return Promise.resolve()
   const merge = !!(opts && opts.merge)
@@ -2003,9 +2098,14 @@ function boardFetch(key, opts) {
     .then(function (d) {
       if (epoch !== boardEpoch.value) return // Issue #2649：过期回合（then 侧丢弃）
       if (seq !== cur.seq) return // 已被本列更新的请求取代
+      if (repoKey !== currentRepoKey()) {
+        // 在途期间仓库已切换：本响应属于旧仓库，丢弃并让组件按新仓库重建。
+        syncRepoContext()
+        return
+      }
       cur.loading = false
       notePollSuccess() // Issue #3734：任一列成功即复位失败计数与 30s 节奏
-      const items = d.issues || d.tasks || []
+      const items = scopeTasks(d.issues || d.tasks || [], repoKey)
       // 游标推进：整刷（含渐进）与滚动追加都要推进——否则滚到底永远重拉 page=1
       if (!merge || round) cur.page = page + 1
       cur.hasMore = !!d.has_more
@@ -2030,6 +2130,10 @@ function boardFetch(key, opts) {
     .catch(function (e) {
       if (epoch !== boardEpoch.value) return // 过期回合（catch 侧同样丢弃）
       if (seq !== cur.seq) return
+      if (repoKey !== currentRepoKey()) {
+        syncRepoContext()
+        return
+      }
       cur.loading = false
       if (e && e.name === 'AbortError' && e.silent) {
         if (round) abandonBoardRound(round)
@@ -2147,7 +2251,9 @@ function commitBoardRound(round) {
     return
   }
   const agg = aggregateBoardTasks(Object.keys(BOARD_CURSOR_STATUSES).map((k) => round.items[k]))
+  // Issue #6879：回合缓冲可能跨仓落盘（提交前切仓），提交时再按当前仓库收敛一次。
   tasks.value = agg.list // 原子替换：渲染一帧完成新旧切换
+  tasks.value = scopeTasks(tasks.value, currentRepoKey())
   if (sel.value) sel.value = agg.byId[sel.value.id] || null
   if (detailView.value) {
     const upd = agg.byId[detailView.value.id]
@@ -2283,7 +2389,7 @@ const detailCardHtml = computed(() => {
       <div class="isk-row"><span>${esc(td('detail.issue_id'))}</span><b>#${tk.id}</b></div>
       <div class="isk-row"><span>${esc(td('detail.assignee'))}</span><b title="${esc(cardOwner(tk))}">${esc(displayPerson(cardOwner(tk), cardOwnerNickname(tk)))}</b></div>
       <div class="isk-row"><span>${tk.is_pr ? 'PR' : 'Issue'}</span><b><a href="${esc(issueLink)}" target="_blank" rel="noopener" class="isk-link">#${tk.issue_number} ↗</a></b></div>
-      <div class="isk-row"><span>${esc(td('detail.repo'))}</span><b>${esc(bareRepo(tk.repo_key))}</b></div>
+      <div class="isk-row"><span>${esc(td('detail.repo'))}</span><b>${esc(repoLabel(tk.repo_key))}</b></div>
       <div class="isk-row"><span>Stage</span><b>${esc(stageLabel(tk))}</b></div>
       <div class="isk-row"><span>${esc(t('pipeline_scene'))}</span><b>${esc(sceneName)}${sceneBadge}</b></div>
       <div class="isk-row"><span>${esc(t('task_mode'))}</span><b>${subtaskBadge}${esc(parentIssue)}</b></div>
@@ -2640,6 +2746,9 @@ function currentDetailTask() {
 // ═══════════ 任务派发详情（组织需求 → 目标仓库 / 场景 / 子 Issue） ═══════════
 const dispatchDetails = ref([])
 const dispatchLoading = ref(false)
+// Issue #6879：当前需求是否属于可展示派发详情的组织需求（组织归属 + 本仓 issue 编号）。
+// 可展示但查不到批次时渲染「暂无派发记录」，不回退上一条/其它仓库批次。
+const dispatchEligible = ref(false)
 // Issue #4237：当前组织的 is_personal 标记——个人空间下短路派发请求并渲染静态说明
 const dispatchPersonal = ref(false)
 let dispatchReqSeq = 0
@@ -2694,6 +2803,9 @@ function loadDispatchDetails(tk) {
   const seq = ++dispatchReqSeq
   dispatchDetails.value = []
   const orgId = dispatchTaskOrgId(tk)
+  // 派发批次归属由「需求所在仓库 + 需求编号」共同确定：同一组织下不同关联仓库
+  // 常有相同 issue_number，只用编号查询会把别仓批次当成本需求的派发。
+  const repoKey = String((tk && tk.repo_key) || '')
   // 只有「组织需求本身」（组织仓库里的父需求）才展示下派详情。
   // 关联仓库里的子 Issue 带 parent_issue_id / parent_issue_number，不展示父需求的下派卡片。
   let _parentRaw = ''
@@ -2707,10 +2819,19 @@ function loadDispatchDetails(tk) {
   const _ownRaw = String((tk && tk.issue_number) || '').replace(/^#/, '')
   const issueNumber = Number(_ownRaw) || 0
   if (!tk || tk.is_pr_event || !orgId || !issueNumber || _parentRaw) {
+    dispatchEligible.value = false
     dispatchPersonal.value = false
     dispatchLoading.value = false
     return
   }
+  // 无仓库标识就无法把批次绑定到本需求：宁可不展示，也不回退到同号其它仓库。
+  if (!repoKey) {
+    dispatchEligible.value = false
+    dispatchPersonal.value = false
+    dispatchLoading.value = false
+    return
+  }
+  dispatchEligible.value = true
   dispatchLoading.value = true
   // Issue #4237：个人组织不支持组织派发（后端 /orgs/{id}/dispatches 一律 400
   // INVALID_ORG_CONTEXT），先按 is_personal 短路请求，区块渲染静态说明。
@@ -2728,24 +2849,37 @@ function loadDispatchDetails(tk) {
         encodeURIComponent(orgId) +
         '/dispatches?org_issue_number=' +
         encodeURIComponent(String(issueNumber)) +
+        '&org_repo_key=' +
+        encodeURIComponent(repoKey) +
         '&limit=20'
     )
       .then(function (d) {
         const items = (d && (d.items || d.dispatches)) || []
+        // 服务端已按仓库过滤；此处再校验一次，防止旧后端/缓存把别仓批次带回。
         return Promise.all(
-          items.map(function (it) {
-            if (!it || !it.id) return it
-            return G.API.get('/orgs/' + encodeURIComponent(orgId) + '/dispatches/' + it.id).catch(
-              function () {
-                return it
-              }
-            )
-          })
+          items
+            .filter(function (it) {
+              if (!it || !it.id) return false
+              const itRepo = String(it.org_repo_key || '')
+              return !itRepo || sameRepo(itRepo, repoKey)
+            })
+            .map(function (it) {
+              return G.API.get('/orgs/' + encodeURIComponent(orgId) + '/dispatches/' + it.id).catch(
+                function () {
+                  return it
+                }
+              )
+            })
         )
       })
       .then(function (list) {
         if (seq !== dispatchReqSeq) return
-        dispatchDetails.value = (list || []).filter(Boolean)
+        dispatchDetails.value = (list || []).filter(function (it) {
+          if (!it) return false
+          const itRepo = String(it.org_repo_key || '')
+          const itNum = String(it.org_issue_number || '').replace(/^#/, '')
+          return (!itRepo || sameRepo(itRepo, repoKey)) && (!itNum || Number(itNum) === issueNumber)
+        })
       })
       .catch(function () {
         if (seq === dispatchReqSeq) dispatchDetails.value = []
@@ -2806,6 +2940,7 @@ watch(
       ? [
           tk.id,
           tk.org_id,
+          tk.repo_key,
           tk.issue_number,
           tk.parent_issue_number,
           tk.parent_issue_id,
@@ -4135,8 +4270,10 @@ function resetAndLoad() {
   return loadTasks()
 }
 function loadTasks(opts) {
+  // Issue #6879：取数前先对齐仓库上下文，别用旧仓库的快照打新仓库的请求。
+  syncRepoContext()
   const repo = repoOf()
-  const repoKey = repo ? repo.repoKey || repo.fullName || '' : ''
+  const repoKey = repoKeyOf(repo)
   loadSortPref()
   const append = !!(opts && opts.append)
   const merge = !!(opts && opts.merge)
@@ -4209,6 +4346,11 @@ function loadTasks(opts) {
     .get(apiUrl)
     .then(function (d) {
       if (seq !== taskReqSeq) return // 已被更新的请求取代：loading 旗标归最新请求所有
+      if (repoKey !== currentRepoKey()) {
+        // 在途期间仓库已切换：丢弃旧仓库响应，由仓库变更链重建当前视图。
+        syncRepoContext()
+        return
+      }
       if (G.window._currentView !== 'tasks') {
         tasksLoading.value = false
         tasksAppendLoading.value = false
@@ -4217,7 +4359,7 @@ function loadTasks(opts) {
       notePollSuccess() // Issue #3734：成功即复位失败计数与 30s 节奏
       tasksAppendLoading.value = false
       tasksLoading.value = false
-      const items = d.issues || d.tasks || []
+      const items = scopeTasks(d.issues || d.tasks || [], repoKey)
       if (append || merge) {
         // 第 1 屏对账：未滚动时按第 1 屏清理已删除项（口径只覆盖已加载的第 1 屏）
         if (merge && taskServerPage <= 2) {
@@ -4230,6 +4372,7 @@ function loadTasks(opts) {
           })
         }
         // 按 id 去重合并：已有项原地更新字段（轮询不整表重排），新项尾部追加
+        tasks.value = scopeTasks(tasks.value, repoKey)
         const byId = {}
         tasks.value.forEach(function (t) {
           byId[t.id] = t
@@ -4519,6 +4662,12 @@ function pollTick() {
     stopPoll()
     return
   }
+  // Issue #6879：轮询先识别仓库上下文漂移，命中即整表重建，绝不把新仓库行 merge 进旧仓库帧。
+  if (syncRepoContext()) {
+    loadTasks()
+    loadTakeovers()
+    return
+  }
   const needRefresh = tasks.value.some(function (tk) {
     return (
       ((tk.status === 'active' || tk.status === 'processing') && tk.scene_source !== 'vod') ||
@@ -4595,9 +4744,18 @@ function onSessionExpired() {
 function relogin() {
   if (app() && app().showLogin) app().showLogin()
 }
+// Issue #6879：仓库上下文变化（关联仓库跳转 / 前进后退回放）广播到工作台，
+// 挂载期间即丢弃上一仓库的列表、看板列游标与详情派发查询，无需等下次轮询。
+function onRepoContextChanged() {
+  if (syncRepoContext()) {
+    loadTasks()
+    loadTakeovers()
+  }
+}
 onMounted(function () {
   G.window._currentView = 'tasks' // renderTasks 入口契约（app.js 已设，防御性再设）
   G.window.addEventListener('grape:session-expired', onSessionExpired)
+  G.window.addEventListener('grape:repo-context-changed', onRepoContextChanged)
   // Issue #341: 纯数字 param 视为深链 issue_number
   if (
     props.initialParam !== undefined &&
@@ -4629,6 +4787,7 @@ onMounted(function () {
 })
 onBeforeUnmount(function () {
   G.window.removeEventListener('grape:session-expired', onSessionExpired)
+  G.window.removeEventListener('grape:repo-context-changed', onRepoContextChanged)
   disarmLoadWatchdog()
   stopPoll()
   teardownListObserver()

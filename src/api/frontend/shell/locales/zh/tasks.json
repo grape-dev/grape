@@ -191,6 +191,7 @@
     "issue": "Issue",
     "status": "状态",
     "empty": "尚未派发",
+    "no_records": "暂无派发记录",
     "personal_hint": "个人空间无组织派发"
   },
   "retry_badge": "已重派",

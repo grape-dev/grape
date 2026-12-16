@@ -115,6 +115,8 @@ jobs:
           node tests/js/test_issue_7037_repo_managed_single_source.js
           # Issue #6830: 删除确认弹窗隐藏态不得被点击穿透，居中定位与呼吸动画生效。
           node tests/js/test_issue_6830_del_pop_visibility.js
+          # Issue #6916: 技能页失焦恢复不重挂载；草稿回填/可见性与 watcher 落盘断言。
+          node tests/js/test_issue_6916_skills_tab_restore.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -544,6 +546,7 @@ jobs:
                             tests/runtime/test_issue_1691_a2a_dispatch_status.py \
                             tests/runtime/test_issue_2555_a2a_skip_reason.py \
                             tests/runtime/test_a2a_handoff_scene_gate.py \
+                            tests/runtime/test_issue_6871_a2a_skip_enum.py \
                             tests/runtime/test_agent_internal_auth.py \
                             --deselect tests/runtime/test_3055_issue_ident_hardening.py::test_guard_no_issue_int_or_isdigit_left
       - name: Hermes overlay profiles policy regression (issue #3904)
@@ -1504,6 +1507,14 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3424_task_env_file.py
 
+      - name: "Session tmpdir cross-call persistence regression (issue #6872)"
+        # Issue #6872：TASK_TMPDIR/SESSION_DIR 决策并入任务环境文件、经 BASH_ENV 每次
+        # shell 调用复校验、tmpfs 判定不依赖沙箱开关、切换/不可切换结构化告警。lint.yml
+        # 是逐文件白名单（无目录级兜底），未登记即 CI 零命中：跨调用持久退化后不会变红，
+        # PR 声明的用例数也无法在 CI 上复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6872_session_tmpdir_cross_call.py
+
       - name: "Mode-agnostic auth-ready signal regression (issue #6562)"
         # Issue #6562：GRAPE_AUTH_READY 只在子进程真能拿到凭据后发布——文件通道后端
         # （dsh scrub token）的落盘失败不得报就绪。未登记则「假就绪」退化不会变红。
@@ -1621,3 +1632,12 @@ jobs:
         # 变红。本步骤把 compose 卷清单与 bootstrap 的审计默认路径当契约比对。
         run: |
           python -m pytest -q tests/deploy/test_issue_6618_audit_volume.py
+
+      - name: "CloudWAF 418 env-blocked placeholder regression (issue #6849)"
+        # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
+        # 418 与 413 的错误分类、413 拆批后子批次 418 仍走环境阻断占位（不回落
+        # 带原文的 dropped）、占位未送达入队列/报 retry、主控按占位 payload 计数、
+        # 告警规则与指标 label 任一回归都会静默。与 PR 描述「测试」段同一组命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6849_waf_418.py \
+                            tests/deploy/test_issue_6849_waf_alert.py

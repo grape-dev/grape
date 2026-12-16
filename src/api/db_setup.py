@@ -15312,3 +15312,21 @@ register_migration(
     fn=_fn_pr_intervention_ticket,
     post_check=_post_pr_intervention_ticket,
 )
+
+# ===== Issue #6880：PR 评论双事件派发幂等台账（202612170002）=====
+# 同一 note 的 pull_request_updated（无 note id）与 note_hook_pr（带 note id）
+# 在派发层折叠为一次审查。新表只登记式迁移对存量库生效；仅进 _NEW_TABLES 无效。
+# 取号：本树既有最大号 202612170001 已占用，顺延取当前空闲的 202612170002，
+# 避免同号异名被台账判已执行而永久跳过。
+from src.domains.runtime.migrations.pr_note_dispatch_dedupe import (  # noqa: E402
+    ensure_pr_note_dispatch_dedupe_table as _fn_pr_note_dispatch_dedupe,
+    verify_pr_note_dispatch_dedupe_table as _post_pr_note_dispatch_dedupe,
+)
+register_migration(
+    version="202612170002",
+    name="issue6880-pr-note-dispatch-dedupe-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pr_note_dispatch_dedupe,
+    post_check=_post_pr_note_dispatch_dedupe,
+)

@@ -2842,6 +2842,14 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_ledger_origin_task": (
         "SELECT origin_task FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND content_type=? AND content_id=? LIMIT 1"),
+    # Issue #6911：同会话对该 PR 的成功写事件，供 PR 元数据写守卫作归属旁证。
+    # PR 号与 Issue 号是两个独立号段：建 PR 按 content_type=pr 记 PR 号（content_id）；
+    # 改 PR / PR 评论另记 content_type=pr_write + issue_number=PR 号。Issue 目标评论记
+    # issue_comment + Issue 号，天然不会命中本查询。
+    "outbound_ledger_session_touched_pr": (
+        "SELECT 1 FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
+        "AND origin_task=? AND ((content_type='pr' AND content_id=?) "
+        "OR (content_type='pr_write' AND issue_number=?)) LIMIT 1"),
     # ── 反馈状态联动（api/feedback_status.py；user_feedback 归 mgmt）───────────
     # 原实现在 api 进程主库直发 SQL：三库拓扑下 user_feedback 在 mgmt 库（视图 0）→
     # 1146 被两处顶层 except 吞成「0 条更新」，反馈状态联动（#673）整体静默失效。
@@ -4547,6 +4555,19 @@ def outbound_ledger_origin_task(provider: str, repo_key: str, content_type: str,
     if not row:
         return ""
     return str(row[0] or "")
+
+
+def outbound_ledger_session_touched_pr(provider: str, repo_key: str, origin_task: str,
+                                       pr_number: str) -> bool:
+    """同会话是否已成功写过该 PR（Issue #6911）。
+
+    建 PR 行按 content_type=pr + content_id=PR 号命中；改 PR / PR 评论行按
+    content_type=pr_write + issue_number=PR 号命中。Issue 号段的行不参与。
+    origin_task 为空的历史行不计。
+    """
+    row = read_one_any("outbound_ledger_session_touched_pr",
+                       (provider, repo_key, origin_task, pr_number, pr_number))
+    return bool(row)
 
 
 def outbound_ledger_row_by_hash(provider: str, content_hash: str, repo_key: str):

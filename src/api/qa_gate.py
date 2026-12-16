@@ -194,6 +194,15 @@ def _qa_unresolved_items(blob: str) -> int:
             _unresolved += _total - _fixed
     return _unresolved
 
+
+def count_unresolved_required(text: str) -> int:
+    """结论文本中仍未闭环的 Critical/Required 项数（0 = 无残留项）。
+
+    供派发守卫判定「新结论是否携带新 Required」（Issue #6909）；与
+    ``_classify_qa_text`` 规则 4c 共用同一计数口径，不另起文本匹配。
+    """
+    return _qa_unresolved_items(text or "")
+
 # 英文失败/通过按词边界识别（避免 "ok" 命中 "broken"、"fail" 命中 "failsafe" 之类子串误判）
 _QA_FAIL_EN_RE = re.compile(
     r"\b(?:fail|failed|fails|failure|failures|failing|errors?)\b", re.IGNORECASE)

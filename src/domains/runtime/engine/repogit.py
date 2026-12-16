@@ -5277,6 +5277,92 @@ def resolve_branch_tip_sha(repo_key: str, branch: str, token: str = "") -> dict:
     return out
 
 
+# Issue #6874：派发前 open PR 预检的扫描上限。与待合入扫描同量级，命中即返回。
+_OPEN_PR_BASE_SCAN_MAX_PAGES = 4
+
+
+def resolve_issue_open_pr_base(repo_key: str, issue_number, token: str = "") -> dict:
+    """扫描同 Issue 的 open PR 并取其 ``base.sha`` / ``base.ref``（Issue #6874）。
+
+    建 PR 类派发卡（``pr_number=0``）没有 PR 锚点，场景又可能未配置 work branch；
+    此时同 Issue 的在途 open PR 就是最确定的 base 来源。命中返回
+    ``{pr_number, base_sha, base_ref, source, error}``；PR 列表查询失败/无 token
+    只回显 ``error``，不抛异常、不回落默认分支，由调用方继续走分支 tip / 既有快照。
+    """
+    from src.kernel.sha_snapshot import SOURCE_OPEN_PR
+
+    out = {"pr_number": 0, "base_sha": "", "base_ref": "",
+           "source": SOURCE_OPEN_PR, "error": ""}
+    try:
+        num = int(str(issue_number or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        out["error"] = "invalid_issue_number"
+        return out
+    if num <= 0:
+        out["error"] = "invalid_issue_number"
+        return out
+    tok = token or _branch_lookup_token(repo_key)
+    if not tok:
+        out["error"] = "no_repo_token"
+        return out
+    try:
+        from src.domains.runtime.vcs.api_client import create_client
+        client = create_client(repo_key, tok)
+        prs = client.list_prs(state="open",
+                              max_pages=_OPEN_PR_BASE_SCAN_MAX_PAGES)
+    except Exception as e:  # noqa: BLE001 - 查询失败按无候选返回，不阻断派发链
+        log.warning(f"repogit: open PR scan failed repo={repo_key} "
+                    f"issue=#{num}: {e}")
+        out["error"] = f"pr_query_failed: {e}"
+        return out
+    if isinstance(prs, dict):
+        out["error"] = f"pr_query_failed: {prs.get('error') or prs}"
+        return out
+    try:
+        from src.domains.runtime.vcs.issue_ref_filter import extract_pr_issue_nums
+    except Exception:  # noqa: BLE001 - 无匹配实现时按无候选返回
+        out["error"] = "issue_ref_filter_unavailable"
+        return out
+    first_ref = ""
+    first_num = 0
+    for pr in prs or []:
+        if not isinstance(pr, dict):
+            continue
+        if num not in extract_pr_issue_nums(pr):
+            continue
+        base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+        sha = str(base.get("sha") or pr.get("base_sha") or "").strip()
+        ref = str(base.get("ref") or pr.get("target_branch")
+                  or pr.get("base_branch") or "").strip()
+        try:
+            pr_num = int(pr.get("number") or pr.get("iid") or 0)
+        except (TypeError, ValueError):
+            pr_num = 0
+        if sha:
+            out.update(pr_number=pr_num, base_sha=sha, base_ref=ref, error="")
+            return out
+        if ref and not first_ref:
+            first_ref, first_num = ref, pr_num
+    if first_ref:
+        out.update(pr_number=first_num, base_ref=first_ref,
+                   error="open_pr_base_sha_missing")
+        return out
+    return out
+
+
+def resolve_repo_default_branch(repo_key: str, token: str = "") -> str:
+    """取仓库默认分支名（Issue #6874：unresolved 失败态的候选 ``target_base_ref``）。
+
+    仅作候选提示：解析器不据此回落实时 tip，卡片仍以显式错误码标记 unresolved。
+    """
+    try:
+        return str(_fetch_remote_default_branch(
+            repo_key, token=token or _branch_lookup_token(repo_key)) or "").strip()
+    except Exception as e:  # noqa: BLE001 - 候选分支取不到时保持空串
+        log.warning(f"repogit: default branch lookup failed repo={repo_key}: {e}")
+        return ""
+
+
 def _remote_head_names(repo_key: str, token: str = "", run_git=None,
                        worktree_dir: str = ""):
     """`ls-remote --heads` 取远端分支名；探测失败返回 None（不据此误判）。
@@ -11620,7 +11706,8 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
 
 def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
                            token: str = "", branch: str = "",
-                           open_mr: bool = False, dry_run: bool = False) -> dict:
+                           open_mr: bool = False, dry_run: bool = False,
+                           origin_task: str = "") -> dict:
     """Issue #6778：把归档 `worktree.bundle` 的未推送提交幂等推回远端。
 
     数据源只取最近归档 bundle（与自动找回同一入口）。流程：bundle 校验 → 在
@@ -11721,7 +11808,7 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
             out["mr"] = _existing_repush_mr(repo_key, issue_num, target_branch)
             if open_mr and not out["mr"]:
                 out["mr"] = _open_repush_mr(repo_key, issue_num, target_branch,
-                                            head_sha, token)
+                                            head_sha, token, origin_task)
             return out
 
         _push_update, _err = _repush_guarded_push(
@@ -11733,7 +11820,7 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
         out.update(_push_update)
         if open_mr and out.get("ok"):
             out["mr"] = _open_repush_mr(repo_key, issue_num, target_branch,
-                                        head_sha, token)
+                                        head_sha, token, origin_task)
         return out
     finally:
         if _lease_cm is not None:
@@ -11766,7 +11853,7 @@ def _existing_repush_mr(repo_key: str, issue_num, branch: str) -> dict:
 
 
 def _open_repush_mr(repo_key: str, issue_num, branch: str, head_sha: str,
-                    token: str) -> dict:
+                    token: str, origin_task: str = "") -> dict:
     """按仓库交付基线开 MR；失败返回带 error 的结果，不影响已推送事实。"""
     try:
         from src.domains.runtime.vcs.api_client import create_pr_for_repo
@@ -11778,7 +11865,8 @@ def _open_repush_mr(repo_key: str, issue_num, branch: str, head_sha: str,
         title = f"feat(issue-{issue_num}): repush archived commits"
         body = (f"Repush archived worktree commits for Issue #{issue_num}.\n\n"
                 f"- branch: `{branch}`\n- head: `{head_sha}`\n")
-        res = create_pr_for_repo(repo_key, token, title, branch, base_branch, body)
+        res = create_pr_for_repo(repo_key, token, title, branch, base_branch, body,
+                                 origin_task=origin_task)
         if isinstance(res, dict) and res.get("error"):
             return {"error": str(res.get("error"))[:300]}
         return {"number": (res or {}).get("number") or (res or {}).get("iid") or 0,

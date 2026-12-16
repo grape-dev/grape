@@ -96,11 +96,13 @@ def scene_catalog(org_id: str, repo_key: str = "", include: str = "",
             summary="List organization dispatches")
 def list_items(org_id: str, limit: int = 50, offset: int = 0,
                org_issue_number: str = "",
+               org_repo_key: str = "",
                user: dict = Depends(require_org_api_user)):
     _require_team_org(org_id)
     _require_member(user["id"], org_id)
     return list_dispatches(org_id, limit=limit, offset=offset,
-                           org_issue_number=org_issue_number)
+                           org_issue_number=org_issue_number,
+                           org_repo_key=org_repo_key)
 
 
 @router.get("/{org_id}/dispatches/{dispatch_id}/context",

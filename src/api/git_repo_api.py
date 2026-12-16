@@ -52,6 +52,7 @@ from src.kernel.credential_errors import (
     auth_failure_fields,
 )
 from src.kernel.config import log
+from src.kernel.url_boundary import separate_bare_url_description
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
 from src.domains.insight.observability.logs import redact as _redact_credentials
 from src.domains.runtime import public as _runtime_public
@@ -1461,31 +1462,44 @@ def _agent_pull_ownership_unverifiable(number: int, task_issue: int) -> HTTPExce
                    f"或先让 PR #{number} 显式关联 Issue #{task_issue}。"))
 
 
-def _agent_pull_ownership_no_task(number: int) -> HTTPException:
-    """CS3-08：会话没有 Issue 上下文时，关联仓的 PR 元数据写无法核验归属 → fail-closed。
+def _agent_pull_ownership_no_task(number: int, context: dict | None = None) -> HTTPException:
+    """CS3-08：关联仓的 PR 元数据写没有可核验的 Issue 锚点 → fail-closed。
 
-    会话仓（本任务自己的仓）不需要该判定，保持放行；跨仓（关联仓）没有任务锚点，
+    会话仓（本任务自己的仓）不需要该判定，保持放行；关联仓没有 Issue 锚点，
     无法证明 PR 属于本会话，不得改写他人 PR 的 title/body。
+
+    Issue #6911：拒绝响应列出已识别/未识别的上下文来源，便于直接定位注入链路断点
+    （task 绑定 / 会话 ISSUE_NUMBER / 会话 PR_NUMBER / 同会话写事件）。
     """
+    _recognized = list((context or {}).get("recognized") or [])
+    _unrecognized = list((context or {}).get("unrecognized") or [])
     return _agent_write_error(
         SESSION_TOKEN_SCOPE_DENIED,
-        f"无法确定 PR #{number} 所属任务：本会话没有 Issue 上下文，关联仓上的 "
+        f"无法确定 PR #{number} 所属任务：本会话没有可用于归属比对的 Issue 锚点"
+        f"（已识别的上下文来源：{', '.join(_recognized) or '无'}；"
+        f"未识别：{', '.join(_unrecognized) or '无'}），关联仓上的 "
         "PR 元数据写按 fail-closed 拒绝。",
         reason="pr_ownership_no_task_context",
         required_credential="user_level",
-        next_step=(f"在对应的 Issue 会话内发起，或由维护者用用户级凭据"
-                   f"（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行；"
-                   f"本会话仓的 PR 不受此限制。"))
+        next_step=("在对应的 Issue 会话内发起，或由维护者用用户级凭据"
+                   "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行；"
+                   "本会话仓的 PR 不受此限制。"),
+        context={"recognized": _recognized, "unrecognized": _unrecognized})
 
 
 def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
-                               number: int, pr_detail: dict | None) -> HTTPException | None:
+                               number: int, pr_detail: dict | None, *,
+                               ignore_session_write: bool = False) -> HTTPException | None:
     """PR 归属判定（Issue #6383）：返回 None = 本任务 PR，否则返回 403。
 
     归属信号任一成立即放行：
     - PR 关联 Issue 含本任务 Issue（`pulls create` 的显式关联）；
     - 台账 `origin_task` 就是本会话（本任务创建的 PR，建并入账）；
+    - 同会话对该 PR 的成功写事件（仅 `update_pull`/已确属本会话的评论入账）；
     - head 分支是任务分支 `feat/issue-{n}`（平台未写关联/入账失败时的兜底信号）。
+
+    ``ignore_session_write`` 供写台账前复用同一判定：台账 `pr_write` 本身是判定输入，
+    用它决定是否入账会让「评论成功」自证归属，必须先忽略它对本次写取归属。
 
     权威信号 = PR 显式 `issues` 关联 / 台账 `origin_task`；head 分支名仅对**会话仓**保留为兜底，
     关联仓（跨仓）不再采信分支名（由写入方自由命名，撞号即等于放行他人 PR）。
@@ -1493,31 +1507,47 @@ def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
     无 Issue 上下文（chat 等会话）→ 只对会话仓放行，关联仓 fail-closed
     （``pr_ownership_no_task_context``）：跨仓没有任务锚点，无法证明 PR 属于本会话；
     上游 PR 详情读不到 → **fail-closed 拒绝**（A9）：无法核验归属时不得放行跨仓写。
-    """
-    from src.domains.runtime.vcs.release_guard import resolve_session_task_issue
 
-    _task = resolve_session_task_issue(user)
-    if not _task:
-        # CS3-08：无 Issue 上下文只对会话仓放行；关联仓无任务锚点 → fail-closed。
-        if _is_session_owned_repo(user, owner, repo):
-            return None
-        log.warning(f"pulls update ownership unverifiable (no task context, "
-                    f"fail-closed deny): {owner}/{repo}#{number}")
-        return _agent_pull_ownership_no_task(number)
-    if _task in _pr_explicit_issue_nums(pr_detail):
+    Issue #6911：上下文判定改为多源聚合（任务 Issue/PR 绑定 / 会话注入 ISSUE_NUMBER、
+    PR_NUMBER / 同会话成功写事件）。PR 号本身不带仓身份——任务 PR 绑定与注入
+    PR_NUMBER 只在目标仓就是会话仓时采信，台账写事件与 origin_task 按
+    ``(provider, repo_key, PR 号)`` 采信，关联仓的同号 PR 不能由号码相等获得归属。
+    """
+    from src.domains.runtime.vcs.release_guard import resolve_session_write_context
+
+    _session_repo = _is_session_owned_repo(user, owner, repo)
+    _session_key = str((user or {}).get("session_key") or "")
+    _ctx = resolve_session_write_context(
+        user, provider=provider, repo_key=_repo_key_for(provider, owner, repo),
+        pr_number=number)
+    _anchor = _ctx.get("task_issue") or _ctx.get("injected_issue")
+    if _session_repo and (_ctx.get("task_pr") == number
+                          or _ctx.get("injected_pr") == number):
+        return None
+    if not ignore_session_write and _ctx.get("session_pr_write"):
         return None
     _origin = _pr_origin_task(provider, owner, repo, number)
-    if _origin and _origin == str((user or {}).get("session_key") or ""):
+    if _origin and _origin == _session_key:
         return None
+    if _anchor and _anchor in _pr_explicit_issue_nums(pr_detail):
+        return None
+    if not _anchor:
+        # CS3-08：无 Issue 锚点只对会话仓放行；关联仓无任务锚点 → fail-closed。
+        if _session_repo:
+            return None
+        log.warning(f"pulls update ownership unverifiable (no issue anchor, "
+                    f"fail-closed deny): {owner}/{repo}#{number} "
+                    f"context={_ctx.get('unrecognized')}")
+        return _agent_pull_ownership_no_task(number, _ctx)
     if pr_detail is None:
         log.warning(f"pulls update ownership unverifiable (upstream detail unavailable, "
-                    f"fail-closed deny): {owner}/{repo}#{number} task=#{_task}")
-        return _agent_pull_ownership_unverifiable(number, _task)
-    if _is_session_owned_repo(user, owner, repo):
+                    f"fail-closed deny): {owner}/{repo}#{number} task=#{_anchor}")
+        return _agent_pull_ownership_unverifiable(number, _anchor)
+    if _session_repo:
         _head = pr_detail.get("head") if isinstance(pr_detail, dict) else None
-        if str((_head or {}).get("ref") or "").strip() == f"feat/issue-{_task}":
+        if str((_head or {}).get("ref") or "").strip() == f"feat/issue-{_anchor}":
             return None
-    return _agent_pull_foreign_denied(number, _task)
+    return _agent_pull_foreign_denied(number, _anchor)
 
 
 def _agent_issue_body_append_only(current_body: str, new_body: str) -> None:
@@ -4868,7 +4898,8 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
                                        source_repo=body.source_repo,
                                        source_issue=body.source_issue,
                                        cross_link=body.cross_link)
-    _comment_body = _with_cross_repo_source(body.body or "", _guard_ctx)
+    _comment_body = separate_bare_url_description(
+        _with_cross_repo_source(body.body or "", _guard_ctx))
     _token = _repo_token(owner, repo, user, p)
     try:
         resp = _vcs_req(p, "POST", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
@@ -4882,7 +4913,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
                 if body.allow_platform_fallback:
                     try:
                         _seq = _record_platform_fallback_comment(
-                            owner, repo, number, body.body or "", user, p,
+                            owner, repo, number, _comment_body, user, p,
                             repo_key=_gap.get("repo_key"))
                     except Exception as _fe:  # noqa: BLE001 - 降级写失败按上游 502 报
                         log.warning(
@@ -4955,7 +4986,8 @@ def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: s
                                        source_repo=body.source_repo,
                                        source_issue=body.source_issue,
                                        cross_link=body.cross_link)
-    _comment_body = _with_cross_repo_source(body.body or "", _guard_ctx)
+    _comment_body = separate_bare_url_description(
+        _with_cross_repo_source(body.body or "", _guard_ctx))
     _token = _repo_token(owner, repo, user, p)
     note_id = _resolve_comment_note_id(p, owner, repo, number, comment_id, _token, scope="issues")
     return _vcs_req(p, "PATCH",
@@ -5575,11 +5607,17 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
         if isinstance(resp, dict) and isinstance(_labels_resp, dict):
             resp = {**resp, "labels": _labels_resp.get("labels", _gh_labels)}
     # Issue #453 台账（S25，第十一轮补漏）：agent 改 PR → pull_request_updated 回声对账
+    # Issue #6911：另记一条 pr_write 归属旁证（改 PR 也算「同会话写过该 PR」）。
+    # 不改写 "pr" 行的 origin_task：那一列表达「谁建了这条 PR」，update 借用会污染自合闸门。
     try:
         from src.kernel.outbound_ledger import record_outbound, content_hash_md5
-        record_outbound(p, _repo_key_for(p, owner, repo), "pr", str(number),
-                        issue_number=str(number),
-                        content_hash=content_hash_md5(_body) if _body else "")
+        _rk = _repo_key_for(p, owner, repo)
+        _hash = content_hash_md5(_body) if _body else ""
+        record_outbound(p, _rk, "pr", str(number),
+                        issue_number=str(number), content_hash=_hash)
+        record_outbound(p, _rk, "pr_write", f"{number}:{_hash}",
+                        issue_number=str(number), content_hash=_hash,
+                        origin_task=str((user or {}).get("session_key") or ""))
     except Exception as _e:
         log.warning(f"outbound_ledger record (update_pull) failed: {_e}")
     return resp
@@ -6183,7 +6221,8 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #372 R4.1: PR 评论同样追加标记
     _capability_guard(owner, repo, user, p, CAP_PULLS_COMMENT)
-    _body = body.body or ""
+    # Issue #6835：评论写出前把裸 URL 与中文括号说明断开，避免平台 autolink 吞说明致 404。
+    _body = separate_bare_url_description(body.body or "")
     # Issue #2225 P1（QA 裁定 11-16）：PR 评论正文落上游前过一致性断言——正文主语锚点是
     # 其他 Issue（暂存被覆写）→ 409 且无线上写入。PR 号与任务 Issue 号属不同号段空间，
     # 不做 target 比对：PR 号恒不等于任务 Issue 号，比对无判别力且会误杀全部正常 PR 评论；
@@ -6298,9 +6337,30 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     # note_hook_pr 回声即命中。best-effort 不阻断。
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
-        record_outbound(p, _repo_key_for(p, owner, repo), "issue_comment",
-                        extract_content_id(resp, "issue_comment"),
-                        issue_number=_ledger_issue, content_hash=content_hash_md5(_body))
+        _rk = _repo_key_for(p, owner, repo)
+        _cid = extract_content_id(resp, "issue_comment")
+        _hash = content_hash_md5(_body)
+        _origin = str((user or {}).get("session_key") or "")
+        record_outbound(p, _rk, "issue_comment", _cid,
+                        issue_number=_ledger_issue, origin_task=_origin,
+                        content_hash=_hash)
+        # Issue #6911：正常 PR 评论另记 pr_write（issue_number=PR 号）作为归属旁证；
+        # 405 回退写到关联 Issue 时号段是 Issue，不得记为 PR 证据。
+        # 评论成功不等于拥有该 PR：只有先按同一归属判定确属本会话的 PR 才入账，
+        # 否则会形成「评论关联仓外来 PR → 借 pr_write 自授权改其 title/body」的链
+        # （#6383 的归属阈值在关联仓被绕过）。
+        if not _fallback_info.get("used"):
+            _pr_detail = _fetch_pull_detail(owner, repo, number, p, _token)
+            _owned = _agent_pull_foreign_denial(
+                user, p, owner, repo, number, _pr_detail,
+                ignore_session_write=True) is None
+            if _owned:
+                record_outbound(p, _rk, "pr_write", _cid,
+                                issue_number=str(number), origin_task=_origin,
+                                content_hash=_hash)
+            else:
+                log.info(f"outbound_ledger skip pr_write (comment, PR not session-owned): "
+                         f"{owner}/{repo}#{number}")
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_pull_comment) failed: {_e}")
     return resp
@@ -6527,7 +6587,7 @@ def update_pull_comment(owner: str, repo: str, number: int, comment_id: str, bod
     _token = _repo_token(owner, repo, user, p)
     note_id, scope = _resolve_pull_comment_target(p, owner, repo, number, comment_id, _token)
     return _write_pull_comment_note(p, "PATCH", owner, repo, number, note_id, _token, scope,
-                                    {"body": body.body})
+                                    {"body": separate_bare_url_description(body.body or "")})
 
 
 @router.delete("/{owner}/{repo}/pulls/{number}/comments/{comment_id}", operation_id="gitrepo_pulls_comments_delete", summary="Delete PR comment", description="Deletes a PR comment by comment id. Issue #563: CLI self-correction for mis-sent PR comments. comment_id accepts the numeric note_id or the hex id returned by the create/list response (gitcode/gitee: resolved to note_id server-side before DELETE; hex is rejected by those upstreams). Issue #3821: routes to the same note channel used at create time (/pulls note vs /issues note for merged-PR fallback).")

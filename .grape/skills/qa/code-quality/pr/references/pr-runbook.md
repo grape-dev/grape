@@ -174,7 +174,7 @@ grape tasks complete --json '{
 | `unknown request field(s): ...` | `--json` 有契约不允许字段 → `--help` 看 Body fields 删多余 |
 | `pulls files` / `pulls get` 返回空 | 属正常（无变更/信息缺失）——按已获取信息出结论并标注 |
 | `pulls comments create` 报行内字段不支持 | 契约限制：只发普通 body——删掉 commit_id/path/position 字段（见 SKILL.md 安全硬约束⑦）|
-| `pulls comments create` 405（端点方法级拒绝）| **GitCode v5 API 端点方法级拒绝——open/merged PR 均可触发，与 PR 是否合并无关，不要归因为「PR 已合并」** → 降级 `issues comments create` 发关联 Issue（body 注明 PR 编号 + 降级原因）；无关联 Issue → 结论写入 tasks complete result_text |
+| `pulls comments create` 405（端点方法级拒绝）| **GitCode v5 API 端点方法级拒绝——open/merged PR 均可触发，与 PR 是否合并无关，不要归因为「PR 已合并」** → 降级 `grape git-repo issues comments create` 发关联 Issue（body 注明 PR 编号 + 降级原因）；无关联 Issue → 结论写入 tasks complete result_text |
 | `issues update` 打标失败 | 先 `labels list` 确认 `bug`/`triaged` 标签存在（不存在先 create）|
 | `.sha` 文件不存在 | 属正常（首次审查）——按「有新变更」处理 |
 | 401 凭据失效 | 说明「凭据已失效」即可，不换 token（安全硬约束⑤）|

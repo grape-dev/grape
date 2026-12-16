@@ -879,6 +879,55 @@ def _target_base_ref_from_payload(payload) -> str:
     return target_base_ref_from_payload(payload)
 
 
+def _merged_verification_fields(evt: dict) -> dict:
+    """``pull_request_merged`` 的合入核验字段（Issue #6880）。
+
+    纯函数、只读载荷：merged_by / merged_at / 落点 sha（merge commit，其次 squash
+    commit）/ 源 head sha / 目标分支 / 合入方式，以及是否快进。快进判定优先用平台
+    声明的合入方式；未声明时退化为「落点 sha == 源 head sha」（无新 merge commit）。
+    """
+    payload = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
+    oa = payload.get("object_attributes") if isinstance(payload.get("object_attributes"), dict) else {}
+    pr = payload.get("pull_request") or payload.get("merge_request") or {}
+    if not isinstance(pr, dict):
+        pr = {}
+    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+
+    def _login(value) -> str:
+        if isinstance(value, dict):
+            return str(value.get("username") or value.get("login") or "")
+        return str(value or "")
+
+    head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    source_sha = _review_head_sha_from_payload(payload)
+    merge_commit = str(oa.get("merge_commit_sha") or pr.get("merge_commit_sha") or "")
+    squash_commit = str(oa.get("squash_commit_sha") or pr.get("squash_commit_sha") or "")
+    landing_sha = merge_commit or squash_commit or str(oa.get("sha") or "")
+    method = str(oa.get("merge_method") or payload.get("merge_method")
+                 or pr.get("merge_method") or "").strip().lower()
+    if method in ("ff", "fast_forward", "fast-forward"):
+        is_ff = True
+    elif method in ("squash", "rebase", "merge"):
+        is_ff = False
+    elif merge_commit and source_sha:
+        is_ff = merge_commit == source_sha
+    else:
+        is_ff = None
+    return {
+        "pr_number": _pr_number_from_event(evt) or "",
+        "merged_by": _login(oa.get("merged_by") or payload.get("merged_by")
+                            or payload.get("user") or payload.get("sender")),
+        "merged_at": str(oa.get("merged_at") or payload.get("merged_at") or ""),
+        "landing_sha": landing_sha,
+        "source_head_sha": source_sha,
+        "source_branch": str(head.get("ref") or oa.get("source_branch") or ""),
+        "target_branch": str(oa.get("target_branch") or base.get("ref")
+                             or evt.get("branch") or ""),
+        "merge_method": method,
+        "fast_forward": is_ff,
+    }
+
+
 def _build_output_contract(repo_key: str = "", has_soul: bool = False) -> str:
     """处理记录输出要求 + 行为约束（所有 DevOps agent 共用，见 agent-runtime-event-full-design.md §8）。
 
@@ -1646,6 +1695,35 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
             "- If referencing another Issue/PR is genuinely necessary, put it in a separate `## 关联参考 #N` section "
             "with the source number explicitly stated; never mix it into the current result body."
         )
+    elif evt_type == "pull_request_merged" and agent_type == "issue":
+        # Issue #6880：issue 侧补齐 merged 处置分支。此前 issue agent 收到
+        # pull_request_merged 时只落到通用事件分支，没有核验项与结论落点约定，
+        # 工作区为 issues/<issue>/pr-<pr>/issue 时尤其容易把结论写错对象。
+        _mv = _merged_verification_fields(evt)
+        _ff_txt = ("是" if _mv["fast_forward"] is True
+                   else "否" if _mv["fast_forward"] is False else "未声明（按落点 sha 核对）")
+        parts.append(f"Event: pull_request_merged on {repo} — PR #{_mv['pr_number'] or '(number unresolved)'}")
+        if issue_data.get("title"):
+            parts.append(f"Title: {title}")
+        parts.append("\n## PR 合入处置（issue 侧，MUST FOLLOW）")
+        parts.append("- 合入核验项（载荷原值，缺失时用 `grape git-repo pulls get` 补齐）：")
+        parts.append(f"  - merged_by: {_mv['merged_by'] or '(unavailable)'}")
+        parts.append(f"  - merged_at: {_mv['merged_at'] or '(unavailable)'}")
+        parts.append(f"  - 落点 sha (merge/squash commit): {_mv['landing_sha'] or '(unavailable)'}")
+        parts.append(f"  - 源 head sha: {_mv['source_head_sha'] or '(unavailable)'}")
+        parts.append(f"  - 源分支 → 目标分支: {_mv['source_branch'] or '?'} → {_mv['target_branch'] or '?'}")
+        parts.append(f"  - 合入方式: {_mv['merge_method'] or '(unavailable)'}；是否快进: {_ff_txt}")
+        parts.append("- 核验动作：确认 PR 状态为 merged，且落点 sha 已包含在目标分支"
+                     "（`git merge-base --is-ancestor <落点 sha> origin/<目标分支>`；只读取证可用 "
+                     "`grape git-repo pulls get` / `pulls files`）。落点 sha 不可核验时显式标注"
+                     "「未核验」，不得以分支 tip 代替。")
+        parts.append("- 结论落点：PR 维度的合入核验结果回帖到 PR；Issue 维度的闭环/收口结论回帖到"
+                     "Issue。两者不混写，也不要把 PR 结论写进 Issue 或反之。")
+        parts.append(f"- 工作区形态：若 worktree 为 `issues/<issue>/pr-{_mv['pr_number'] or '<pr>'}/"
+                     "<agent>`，即本任务按 PR 维度隔离，PR 结论发 PR "
+                     f"#{_mv['pr_number'] or '<pr>'}，Issue 结论发当前 Issue。")
+        if body != '""':
+            parts.append(f"Body: {body}")
     elif evt_type == "vod_signal":
         user_msg = payload.get("user_message", "")
         user_name = evt.get("actor", "unknown user")

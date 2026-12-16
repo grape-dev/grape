@@ -5,7 +5,7 @@
 
 - 按 Issue/head 定向反查（命中即停）替代无差别全量翻页；
 - head 探测报错降级为未命中，继续有界扫描；未命中回退覆盖不低于原全量路径；
-- 超时先重试一次，仍超时降级为 ``pr_query_pending``（待复核，不计失败）+ ERROR/metrics；
+- 超时按有界指数退避重试，仍超时降级为 ``pr_query_pending``（待复核，不计失败）+ ERROR/metrics；
   结构化待复核记录落库，``recheck_pending_delivery`` 复核钩子可重跑查询；
 - 已关联 PR（open/merged）→ 判定 delivered。
 """

@@ -30,6 +30,20 @@ groups:
           summary: "Task failure rate > 50%"
           description: "More than half of terminal tasks are failing in the last 5 minutes."
 
+      # Issue #6849：CloudWAF 内容拦截（HTTP 418）——此前被上报降级层拆批后静默 dropped，
+      # 任务「完成不充分却无人察觉」。计数落在主控落库路径（worker 侧不暴露 /metrics），
+      # source=messages 表示工具结果上报被拦。处置：用环境阻断占位里的 hint
+      # （server / x-waf-* / x-request-id）核对 CloudWAF 自定义规则，对平台自身 worker
+      # 的只读请求收敛或放通，并回报命中规则。
+      - alert: GrapeWafBlockedBurst
+        expr: sum by (status, source) (increase(grape_waf_blocked_total[5m])) >= 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CloudWAF blocked runtime reports (status={{ $labels.status }}, source={{ $labels.source }})"
+          description: "At least one runtime report was blocked by CloudWAF in the last 5 minutes (status={{ $labels.status }}, source={{ $labels.source }}). The blocked batch is surfaced as an environment_blocked placeholder in task_messages with the affected tool steps and WAF hints; the original content stays in the worker journal. Check CloudWAF custom rules for the platform's own read-only worker requests and report the matched rule id. See Issue #6849."
+
       # Issue #4809：云沙箱孤儿（台账 open 但任务终态/缺失 + last_activity 超阈值）。
       # silent timeout 后终态回报丢失 → 僵尸沙箱占死 provider 唯一并发槽，拖垮后续任务。
       # 窗口取值推导：须覆盖一个以上扫描周期（SWEEPER_INTERVAL_SECONDS，默认 900s）

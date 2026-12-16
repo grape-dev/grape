@@ -50,15 +50,30 @@ grape commands | grep {关键词}    # 或对照 reference §4 全量清单
 - **命令一致性**：对照 `grape-cli-reference.md` §4 逐个核对。
 - **schema 字段一致性**：--json body 字段对照 §6（注意 PRCreateBody 用 `related_issue_nums`/`auto_close_issues`，非旧字段）。
 - **不存在能力一致性**：对照 §7。
-- **流程节点一致性（H6）**：用 Step 0 提取的 `flow_nodes` 对照被检查 skill——声明了 `pending-review` 须有审批步骤（pending-review → review-pass/review-reject）；`awaiting-input` 须有**平台化澄清**步骤（`issues awaiting-input` 置平台挂起，`--issue_id` 优先用 `$GRAPE_ISSUE_ID`；禁止技能内本地等待冒充）；`tasks notify` 可作任务分派通知（通用接口），但结果通知应走 `issues comments create`。
+- **流程节点一致性（H6）**：用 Step 0 提取的 `flow_nodes` 对照被检查 skill——声明了 `pending-review` 须有审批步骤（pending-review → review-pass/review-reject）；`awaiting-input` 须有**平台化澄清**步骤（`issues awaiting-input` 置平台挂起，`--issue_id` 优先用 `$GRAPE_ISSUE_ID`；禁止技能内本地等待冒充）；`tasks notify` 可作任务分派通知（通用接口），但结果通知应走 `grape git-repo issues comments create`。
 - **平台一致性（H6c）**：被检查 skill 必须具备平台交互必备件（Prerequisites `grape --version`/`refresh`/env `${VAR:+ok}` + 环境变量表含 `$GRAPE_SESSION_TOKEN` + 收尾 `grape tasks complete`）——纯工具型需求（git/cp/云 CLI）也不得放行，除非 Spec 显式豁免声明；无平台交互且无豁免 → ❌ Critical。
 - **A2A 可用性（J3b）**：A2A 步骤必须含 `resolvable` 与 `scope_check.ok` 判定，失败有降级分支；仅「scenes detail 命中」不合格。
 
-### Step 3.5 · 机器门禁（必做）
+### Step 3.5 · 机器门禁（必做，按**目标仓形态**探测入口）
+> ⚠️ 不先假设目标仓存在 `scripts/run-checks.sh`；按序探测、**命中即停**，无需先跑一步踩缺失。命令在**被检仓库根**执行。
 ```bash
-bash scripts/run-checks.sh 2>&1 | tail -30
+if [ -f scripts/run-checks.sh ]; then                       # ① 全量聚合入口
+  bash scripts/run-checks.sh 2>&1 | tail -30; rc=${PIPESTATUS[0]}; mode=run-checks
+elif [ -f scripts/check-all.sh ]; then                      # ② 仓内全量脚本（优先于组成门禁，非等价）
+  bash scripts/check-all.sh 2>&1 | tail -30; rc=${PIPESTATUS[0]}; mode=check-all
+else                                                        # ③ 组成门禁（存在即跑，最小下限）
+  rc=0; ran=0; mode=composed
+  if [ -f Makefile ] && grep -qE '^lint:' Makefile; then ran=1; make lint || rc=1
+  elif [ -f package.json ] && grep -qE '"lint"[[:space:]]*:' package.json; then ran=1; npm run lint || rc=1; fi
+  [ -f scripts/check-arch.py ] && { ran=1; python3 scripts/check-arch.py || rc=1; }
+  [ -f scripts/check-openapi-endpoints.py ] && { ran=1; python3 scripts/check-openapi-endpoints.py || rc=1; }
+  [ -d tests ] && { ran=1; python3 -m pytest tests -q || rc=1; }   # 相关 pytest
+  [ "$ran" -eq 0 ] && { mode=unobserved; rc=0; }            # ④ 仓库未声明机器门禁
+fi
+echo "gate mode=$mode rc=$rc"
 ```
-- 把 `SUMMARY run-checks rc=...` 写入检查报告；rc≠0 → 总体结论 ❌（不得只靠人工目测放行）。
+- **取证三态**（写入报告 `**门禁**` 字段，模板见 `references/checklist.md`）：①`SUMMARY run-checks rc=…`；②`check-all rc=…` + 末 20 行；③组成门禁逐条 `命令 → rc`；④`unobserved（仓库未声明机器门禁）`（须列出已探测路径与命令）。
+- `unobserved` **不得**改写成 ✅（未观察≠通过），也**不得**伪造 ❌；rc≠0（含组成门禁任一非零）→ 总体结论 ❌（不得只靠人工目测放行）。工具链缺失（`pytest`/`make`/`npm` 未装）记 `unobserved(toolchain-mismatch)`，不判 ❌。
 - 存量技能已在 baseline 冻结的命中可跳过；**新增/改造产物不得新增 baseline 条目**。
 
 ### Step 4 · 输出检查报告并发布评论（必做）
@@ -88,7 +103,7 @@ grape a2a handoff --json '{
 ```
 
 **情况 B — 全部通过 + `pull_request_merged`（PR 已合并）→ A2A 交办 sre agent**：
-> ⚠️ 前提：`run-checks rc=0` 且 PR 已贴 `SUMMARY`；缺失 → 不得交办 sre。
+> ⚠️ 前提：**门禁结论 rc=0**（有聚合入口时 `SUMMARY run-checks rc=0`；无则全部组成门禁 rc=0）且 PR 已贴对应证据；`unobserved`、rc≠0 或证据缺失 → **不得交办 sre**。
 ```bash
 grape a2a handoff --json '{
   "agent": "sre",
@@ -109,31 +124,16 @@ grape a2a handoff --json '{
 # ISSUE_ID 优先用已注入环境变量 $GRAPE_ISSUE_ID；未注入才降级用 issues detail 解析
 # issues detail 返回顶层 issue_id（旧版可能仅 id），故用 .issue_id // .id 双兜底；解析为空 → 不得把空值传给 --issue_id，不得用 ISSUE_NUMBER 编号兜底（issue 编号 ≠ 内部 id）
 ISSUE_ID="${GRAPE_ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.issue_id // .id')}"
-# 载体按 $GRAPE_PR_TICKET_ID 是否存在分派：PR 无关联 Issue → $PR_NUMBER；真实 Issue → $ISSUE_ID（勿回落 PR 号）
-if [ -n "${GRAPE_PR_TICKET_ID:-}" ]; then
-  REVIEW_ISSUE_ID="$PR_NUMBER"
-else
-  REVIEW_ISSUE_ID="$ISSUE_ID"
-fi
-# ① 置审核点（review_points=审查结论，references=PR#；changed:true=成功）；响应返回数字 issue_id 供续接
-PLACED_ISSUE_ID="$(grape issues pending-review --issue_id "$REVIEW_ISSUE_ID" \
-  --json '{"review_points":"PR #'"${PR_NUMBER:-0}"' skill 合规检查全部通过（{总项数}/{总项数}），请确认是否合入","references":"PR #'"${PR_NUMBER:-0}"'"}' --json-out \
-  | jq -r '.issue_id // empty')"
-# 续接 id：同轮直接用 PLACED_ISSUE_ID；下一轮任务不继承它，按载体重新解析
-if [ -n "${PLACED_ISSUE_ID:-}" ]; then
-  CONTINUE_ISSUE_ID="$PLACED_ISSUE_ID"
-elif [ -n "${GRAPE_PR_TICKET_ID:-}" ]; then
-  CONTINUE_ISSUE_ID="$(grape issues status get --issue_id "$GRAPE_PR_TICKET_ID" --json-out | jq -r '.id // empty')"
-else
-  CONTINUE_ISSUE_ID="${ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.issue_id // .id' 2>/dev/null)}"
-fi
+# ① 置审核点（review_points=审查结论，references=PR#；changed:true=成功）
+grape issues pending-review --issue_id "$ISSUE_ID" \
+  --json '{"review_points":"PR #'"${PR_NUMBER:-0}"' skill 合规检查全部通过（{总项数}/{总项数}），请确认是否合入","references":"PR #'"${PR_NUMBER:-0}"'"}' --json-out
 ```
 
 - **用户评论续接**（平台恢复 processing 后，下一轮 qa 事件按用户回复判定）：
   - 用户同意合入/完成 → `review-pass target=done` **并处理 PR 合入 + A2A 通知 sre**（仅最终合入决策；⚠️ **合入成功后必须 A2A 交办 sre，否则 SRE Agent 收不到后续发布/上传任务**）：
     ```bash
     # ① 标记审核通过（仅 pending_review 态有效）
-    grape issues review-pass --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"done","evidence":"用户确认合入（评论 {id}）"}' --json-out
+    grape issues review-pass --issue_id "$ISSUE_ID" --json '{"target":"done","evidence":"用户确认合入（评论 {id}）"}' --json-out
     # ② 显式合入 PR（409 冲突/不可合并 → 评论说明原因，不强行合并）
     grape git-repo pulls merge --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out
     # ③ 合入成功 → A2A 通知 sre agent（payload 同情况 B，否则 SRE 收不到后续任务）
@@ -151,11 +151,11 @@ fi
     - 若 `pulls merge` 失败（409/不可合并）→ 评论说明不可合入原因，**不 A2A sre**，不强行合并。
   - 用户同意继续下一环节（非最终合入）→ `review-pass target=processing`：
     ```bash
-    grape issues review-pass --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"processing","evidence":"用户确认（评论 {id}）"}' --json-out
+    grape issues review-pass --issue_id "$ISSUE_ID" --json '{"target":"processing","evidence":"用户确认（评论 {id}）"}' --json-out
     ```
   - 用户要求修改/打回 → `review-reject`（打回重做或转澄清）：
     ```bash
-    grape issues review-reject --issue_id "$CONTINUE_ISSUE_ID" --json '{"target":"processing","reason":"用户要求修改：{要点}"}' --json-out
+    grape issues review-reject --issue_id "$ISSUE_ID" --json '{"target":"processing","reason":"用户要求修改：{要点}"}' --json-out
     ```
 - ⚠️ `pending-review` 不终态化——**本轮仍走 Step 6 `tasks complete` 收尾（next_step=reply_comment）**；`review-pass target=done` 才置 completed 并合入 PR + **A2A 通知 sre**（next_step=a2a_sre）。
 - ⚠️ 需用户补充信息（非拍板）→ 用 `awaiting-input`，不混用。
