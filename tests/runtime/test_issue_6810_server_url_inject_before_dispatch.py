@@ -258,3 +258,56 @@ class TestRealResolveBlockedAtEnqueueCollectionPoint:
             assert env.get(pb.SERVER_URL_DEGRADED_ENV) == "1"
         finally:
             _clean()
+
+class TestDirectPathSharesGate:
+    """`_create_direct_task` 不经 enqueue_task，同样须过注入闸门。
+
+    env 装配失败（`build_task_env` 抛错）或补注入后仍无 `GRAPE_SERVER_URL` 且无 degraded
+    标记时，direct 入口不得落 agent_tasks 行——否则 scheduler autopilot / a2a direct /
+    pr_merged_sre_retry 仍会产出无基址任务。失败快照（status=failed）不在此列：它是重派
+    复用参数的唯一快照来源（#3905），不参与派发，重派仍经 enqueue_task 闸门。
+    """
+
+    def _seed_event(self):
+        from src.api.event_store import append_event
+        return append_event(
+            repo_key=_REPO, event_type="a2a_event", title="issue6810direct",
+            issue_id="#6810", source="a2a", agent_type="coding", actor="tester",
+            summary="issue6810direct", payload={}, status="running")
+
+    def _task_count(self):
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            return db.cursor().execute(
+                "SELECT COUNT(*) FROM agent_tasks WHERE repo_key=?", (_REPO,)).fetchone()[0]
+
+    def test_direct_task_blocked_without_server_url(self, monkeypatch, tmp_path):
+        from src.api import session_store as ss
+        from src.domains.runtime import event_store as evs
+        from src.domains.runtime.engine import instances as inst
+        from src.domains.runtime.engine import service as svc
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        _clean()
+        seq = self._seed_event()
+        try:
+            monkeypatch.setattr(ep, "_skip_dispatch_for_takeover", lambda *a, **k: None)
+            monkeypatch.setattr(ep, "_dispatch_ident", lambda *a, **k: ("", "", ""))
+            # 模拟装配失败：build_task_env 抛错 → _snapshot_env 退为空，无基址无 degraded。
+            monkeypatch.setattr(ep, "build_task_env",
+                                lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+            monkeypatch.setattr(ep, "_inject_issue_pr_env", lambda *a, **k: None)
+            monkeypatch.setattr(inst, "runtime_instance_name", lambda *a, **k: "coding-test")
+            monkeypatch.setattr(ss, "get_or_create_agent_session",
+                                lambda *a, **k: {"id": "sess-6810d"})
+            monkeypatch.setattr(evs, "update_event_config", lambda *a, **k: None)
+            monkeypatch.setattr(svc, "acquire_repo_dispatch_lease", lambda *a, **k: ("", None))
+            monkeypatch.setattr("src.kernel.lock.release_lock", lambda *a, **k: None)
+
+            tid = ep._create_direct_task(
+                _REPO, seq, "coding", "opencode", "", "", 1,
+                {"type": "a2a_event"}, issue_id="#6810")
+            assert tid == ""
+            assert self._task_count() == 0, "direct 漏注入不得建 agent_tasks 行"
+        finally:
+            _clean()

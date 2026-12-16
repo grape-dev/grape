@@ -192,7 +192,8 @@ def fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
 
 
 def block_task_env_inject_failure(seq, repo_key: str, env_extra: dict,
-                                  *, where: str = "dispatch") -> bool:
+                                  *, where: str = "dispatch",
+                                  fail_event: bool = True) -> bool:
     """Issue #6810：在 `dispatched` 之前判定 GRAPE_SERVER_URL 漏注入并阻断建 task。
 
     返回 True 表示已阻断，调用方必须早退、不得再 enqueue_task。判据 = 任务 env 里
@@ -201,8 +202,8 @@ def block_task_env_inject_failure(seq, repo_key: str, env_extra: dict,
     分支（#6672 承接），不在此阻断，交由执行侧 fail-closed。
 
     注入失败指标由 env 解析侧按候选链分支记一次，本闸门只负责阻断与创建失败告警，
-    不重复计数。
-    """
+    不重复计数。`fail_event=False` 供不写 events 表的调用方（autopilot）使用：只阻断
+    建 task，不向事件表写收口。"""
     from src.kernel.prompt_builder import (
         is_task_business_base_degraded as _is_degraded,
         SERVER_URL_MISSING_CODE as _missing_code,
@@ -219,7 +220,7 @@ def block_task_env_inject_failure(seq, repo_key: str, env_extra: dict,
         "并修复 task_business_api_url / 网关路由使其可业务 API 可达；或重派任务重新注入。")
     _observe_create_task_failure("task_env_inject_failed", repo_key, seq,
                                  message, phase="dispatch")
-    if seq:
+    if fail_event and seq:
         _fail_event(seq, message, diag={
             "code": _missing_code, "phase": "dispatch",
             "module": "event_pipeline.block_task_env_inject_failure",
@@ -1814,6 +1815,13 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             log.debug(f"create_direct_task: 计数 write_refused 失败 task={task_id}: {_cnt_e}")
         log.error(f"create_direct_task: env_extra 加密失败，回退空串 task={task_id}: {_enc_e}")
     try:
+        # Issue #6810：direct 派发不走 enqueue_task，此处补同一注入闸门——装配失败 /
+        # 补注入后仍无基址且无 degraded 时不落 task，避免派发后 server_url_missing 空转。
+        # autopilot（skip_event_config）不写 events 表，只阻断、不替它收口事件。
+        if block_task_env_inject_failure(
+                seq, repo_key, _snapshot_env, where="direct",
+                fail_event=not skip_event_config):
+            return ""
         # Issue #5030：直派落库写入真实 event_type（原先硬编码空串 → task.event_type 恒空
         # → worker 注入 DEVOPS_EVENT_TYPE="" → #2395 契约校验判「缺失」24h 86 条 WARNING）。
         row = _task_insert_row(_TASK_COLUMNS_LIST,
