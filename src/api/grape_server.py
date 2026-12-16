@@ -618,6 +618,23 @@ async def _pipeline_handoff_mgmt_proxy(request: Request):
 
 app.include_router(task_logs.router)
 
+from src.kernel.runtime_claim_hint import (
+    V1_CLAIM_ROUTES as _V1_CLAIM_ROUTES,
+    build_mgmt_runtime_claim_redirect as _build_runtime_claim_redirect,
+)
+
+
+def _runtime_claim_hint(requested_path: str):
+    async def _hint():
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=405,
+                            content=_build_runtime_claim_redirect(requested_path))
+    return _hint
+
+
+for _claim_path in _V1_CLAIM_ROUTES:
+    app.add_api_route(_claim_path, _runtime_claim_hint(_claim_path),
+                      methods=["POST"], include_in_schema=False)
 _RUNTIME_VIEW_OPS = {
     (str(m).upper(), r.path)
     for r in runtime_view_router.routes
