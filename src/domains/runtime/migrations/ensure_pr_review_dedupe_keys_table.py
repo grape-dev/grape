@@ -29,7 +29,7 @@ _DDL = (
     "    dedupe_key  TEXT NOT NULL,\n"
     "    event_seq   INTEGER NOT NULL DEFAULT 0,\n"
     "    claim_token VARCHAR(64) NOT NULL DEFAULT '',\n"
-    "    created_at  TEXT NOT NULL DEFAULT (datetime('now')),\n"
+    "    created_at  TEXT NOT NULL,\n"
     "    PRIMARY KEY (repo_key, dedupe_key)\n"
     ")"
 )
@@ -58,6 +58,10 @@ def _utc_naive(raw) -> str:
     同样是 UTC naive；而 events.created_at 在 MySQL 下是 CST 墙钟（见
     src/kernel/time_utils.py）。回填原样搬运会让 MySQL 下这些行在 UTC cutoff 下
     多算约 8h，偏离查询窗口。normalize_event_time 按后端语义补时区后转 UTC。
+
+    返回 ``YYYY-MM-DD HH:MM:SS`` 无时区形态；解析失败记 warning 并返回空串，
+    由调用方跳过该行——原样返回会让带 ``T``/时区的字符串与 UTC cutoff 不同形，
+    该行反而恒落窗口内。
     """
     from datetime import datetime, timezone
     from src.kernel.time_utils import normalize_event_time
@@ -65,8 +69,10 @@ def _utc_naive(raw) -> str:
     iso = normalize_event_time(raw)
     try:
         return datetime.fromisoformat(iso).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    except Exception:
-        return iso
+    except Exception as e:  # noqa: BLE001 - 解析失败按无效时间跳过，不写错形值
+        from src.kernel.config import log
+        log.warning(f"202612170002: skip backfill row, unparsable created_at={raw!r}: {e}")
+        return ""
 
 
 def _register_recent_keys(c) -> int:
@@ -75,8 +81,9 @@ def _register_recent_keys(c) -> int:
     只扫时间窗内的行（数量受窗口约束），不触碰更早的历史。cutoff 用
     db_now_str 按存储层口径生成，与 events.created_at（MySQL=CST 墙钟 /
     SQLite=UTC）对齐；写入前再把 created_at 归一到 UTC naive，与账本表/查询
-    cutoff 同形。同键按 seq 升序覆盖，终表保留窗口内最新登记事件的
-    seq / claim_token，与旧查询 ``ORDER BY seq DESC`` 取最新命中的口径一致。
+    cutoff 同形，无法归一的行跳过（不写错形值）。同键按 seq 升序覆盖，终表保留
+    窗口内最新登记事件的 seq / claim_token，与旧查询 ``ORDER BY seq DESC``
+    取最新命中的口径一致。
     """
     from src.kernel.time_utils import db_now_str
 
@@ -103,6 +110,9 @@ def _register_recent_keys(c) -> int:
         if not isinstance(keys, dict) or not keys:
             continue
         token = str(payload.get(_CLAIM_TOKEN_FIELD) or "")
+        created_at_utc = _utc_naive(created_at)
+        if not created_at_utc:
+            continue
         for key in {str(v) for v in keys.values() if str(v or "")}:
             c.execute(
                 f"INSERT INTO {_TABLE} (repo_key, dedupe_key, event_seq, claim_token, created_at) "
@@ -110,7 +120,7 @@ def _register_recent_keys(c) -> int:
                 "ON CONFLICT(repo_key, dedupe_key) DO UPDATE SET "
                 "event_seq=excluded.event_seq, claim_token=excluded.claim_token, "
                 "created_at=excluded.created_at",
-                (repo_key, key, int(seq), token, _utc_naive(created_at) if created_at else ""))
+                (repo_key, key, int(seq), token, created_at_utc))
             registered += 1
     return registered
 
