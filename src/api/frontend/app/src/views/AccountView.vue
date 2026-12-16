@@ -434,21 +434,27 @@
             <template v-if="myPermissions.length">
               <template v-for="(items, orgName) in myPermissionGroups.orgs" :key="orgName">
                 <div class="myperm-section">{{ orgName }}</div>
-                <div v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
-                  <div class="myperm-role-name">{{ b.bundle_name || b.bundle_code }}</div>
+                <details v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
+                  <summary class="myperm-role-name">
+                    {{ b.bundle_name || b.bundle_code }}
+                    <span class="myperm-count">{{ (b.capabilities || []).length }} 项能力</span>
+                  </summary>
                   <div class="myperm-caps">
                     <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ c.name_zh || c.code }}</span>
                   </div>
-                </div>
+                </details>
               </template>
               <template v-for="(items, repo) in myPermissionGroups.repos" :key="repo">
                 <div class="myperm-section">{{ repo }}</div>
-                <div v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
-                  <div class="myperm-role-name">{{ b.bundle_name || b.bundle_code }}</div>
+                <details v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
+                  <summary class="myperm-role-name">
+                    {{ b.bundle_name || b.bundle_code }}
+                    <span class="myperm-count">{{ (b.capabilities || []).length }} 项能力</span>
+                  </summary>
                   <div class="myperm-caps">
                     <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ c.name_zh || c.code }}</span>
                   </div>
-                </div>
+                </details>
               </template>
             </template>
           </div>
@@ -2792,6 +2798,12 @@ onMounted(function () {
 .myperm-role-name {
   font-size: 13px;
   font-weight: 600;
+}
+.myperm-count {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--c-text-2);
 }
 .myperm-caps {
   display: flex;
