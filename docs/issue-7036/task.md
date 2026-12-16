@@ -1,6 +1,6 @@
 # Issue #7036 任务拆解（Task）
 
-> 目标合入分支：`dev-liufei` | 2026-12-16
+> 目标合入分支：`dev`（基线 `791ea99e`） | 2026-12-16
 
 1. [x] spec/plan/task 文档（docs/issue-7036/）。
 2. [x] `tests/api/test_frontend_bundle_source_ratchet.py`：`PAGE_VER`/`INJECT_VER` 正则放宽为 8 位十六进制；FROZEN/SHIPPED 按真实树重写。

@@ -63,14 +63,19 @@ def repo_credential_guard_code() -> str:
     return REPO_CREDENTIAL_INCOMPLETE
 
 
-def require_repo_credentials_complete(repo_key: str, action_label: str = "",
-                                      user=None, force: bool = False) -> None:
-    """写仓动作前置：缺项且未由平台管理员 force 时抛 409 REPO_CREDENTIAL_INCOMPLETE。"""
+def require_repo_credentials_complete(
+        repo_key: str, action_label: str = "", user=None,
+        allow_incomplete_credentials: bool = False) -> None:
+    """写仓动作前置：缺项且未显式豁免时抛 409 REPO_CREDENTIAL_INCOMPLETE。
+
+    豁免走 ``allow_incomplete_credentials``（不是派发门禁的 ``force``）：只有明确的
+    人工动作、且调用方身份是平台管理员时才真正放行，并写审计。
+    """
     from src.domains.mgmt.user.repo_credential_guard import (
         require_repo_credentials_complete as _impl,
     )
 
-    _impl(repo_key, action_label, user, force)
+    _impl(repo_key, action_label, user, allow_incomplete_credentials)
 
 
 @contextmanager

@@ -56,7 +56,6 @@ async def dispatch_node(
     runtime_id: int = 0,
     pool_tag: str = "",
     user_id: str = "",
-    force: bool = False,
 ) -> dict:
     """Dispatch a pipeline node using its configured event mode.
 
@@ -92,9 +91,10 @@ async def dispatch_node(
     )
     if _is_write_repo_agent(tag):
         try:
+            # 复审 CS5-16：派发链不提供凭据豁免（原 force 参数两个调用方都没传，
+            # 是死参数，留着会让后续接线者误以为「force=跳过派发去重」也能放行缺凭据）。
             require_repo_credentials_complete(
-                repo_key, f"派发节点 {tag}", {"id": user_id} if user_id else None,
-                force=force)
+                repo_key, f"派发节点 {tag}", {"id": user_id} if user_id else None)
         except HTTPException as _cred_exc:
             # 只认「凭据不完整」这一种 409；其它 HTTP 失败原样上抛，调用方要靠原始
             # 状态码/错误码分流，不能被静默改写成 blocked。

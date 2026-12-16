@@ -2709,7 +2709,8 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
     from src.domains.mgmt.user.repo_credential_guard import (
         require_repo_credentials_complete as _require_repo_creds,
     )
-    _require_repo_creds(_rk, "创建仓库分支", user, force=bool(force))
+    _require_repo_creds(_rk, "创建仓库分支", user,
+                        allow_incomplete_credentials=bool(force))
     # R12.13: get_repo_token_with_refresh（路径 B 仓库返回用户 token，不会 403）
     token = get_repo_token_with_refresh(_rk) or ""
     if not token:

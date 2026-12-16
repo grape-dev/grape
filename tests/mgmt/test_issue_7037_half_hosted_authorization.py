@@ -398,7 +398,11 @@ def test_rehost_repair_path_rewrites_host_user(monkeypatch):
 # ===== 增量 D：写仓前兜底 / 403 引导与 host-request / 上游四类结果语义 =====
 
 def test_repo_credential_guard_blocks_writes_and_admin_can_force(monkeypatch):
-    """D2：凭据不完整 → 409 REPO_CREDENTIAL_INCOMPLETE；平台管理员 force 放行并留审计。"""
+    """D2：凭据不完整 → 409 REPO_CREDENTIAL_INCOMPLETE；管理员显式豁免放行并留审计。
+
+    豁免参数是专用的 ``allow_incomplete_credentials``，与派发门禁的 ``force`` 无关
+    （复审 CS5-16：同一个 force 既越过派发去重又关掉凭据守卫，语义被耦合）。
+    """
     from fastapi import HTTPException
     from src.domains.mgmt.auth import audit as audit_mod
     from src.domains.mgmt.user import repo_credential_guard as guard
@@ -416,7 +420,7 @@ def test_repo_credential_guard_blocks_writes_and_admin_can_force(monkeypatch):
     monkeypatch.setattr(audit_mod, "log_audit", lambda et, **kw: audits.append((et, kw)))
     assert guard.require_repo_credentials_complete(
         RK_HALF, "派发节点 coding", {"id": "a1", "role": "admin"},
-        force=True) is None
+        allow_incomplete_credentials=True) is None
     assert audits and audits[0][0] == "repo_credential_incomplete_forced"
 
 

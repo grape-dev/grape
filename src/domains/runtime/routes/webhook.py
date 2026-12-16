@@ -5199,9 +5199,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         require_repo_credentials_complete as _require_repo_creds,
     )
     if user and _is_write_repo_agent(agent_name):
-        _force_cred = bool(payload.get("force") or getattr(body, "force", False))
+        # 复审 CS5-16：凭据豁免不复用 A2A 的 force（那个开关的语义是越过
+        # downstream_running / duplicate_key / active_dispatch 三类派发门禁）。
+        # 只认 payload 里显式的 allow_incomplete_credentials；今天没有任何调用方传它，
+        # 等于 A2A 链路默认不豁免——想跳过守卫必须自己写明意图。
+        _allow_incomplete = bool(payload.get("allow_incomplete_credentials"))
         _require_repo_creds(repo_key, f"向 {agent_name} 派发任务", user,
-                           force=_force_cred)
+                           allow_incomplete_credentials=_allow_incomplete)
 
     # ── Issue #5168：手工补发（compensated_by=manual）上下文继承 ──
     # 仅补发分支解析源事件并回填；常规派发（无 manual 标记/source_event_seq）行为不变。

@@ -60,12 +60,19 @@ def _is_platform_admin(user) -> bool:
 
 
 def require_repo_credentials_complete(repo_key: str, action_label: str = "",
-                                      user=None, force: bool = False) -> None:
-    """写仓动作前校验；不完整且未 force → 409。返回 None 表示可继续。"""
+                                      user=None,
+                                      allow_incomplete_credentials: bool = False) -> None:
+    """写仓动作前校验；不完整且未显式豁免 → 409。返回 None 表示可继续。
+
+    豁免参数刻意不复用派发门禁的 ``force``（复审 CS5-16）：``force`` 在 A2A 契约里
+    表示「越过 downstream_running / duplicate_key / active_dispatch」，只想重派一次
+    的调用方不该顺手把写仓凭据守卫也关掉。只有明确的人工动作（管理员在界面上选择
+    继续）才传 ``allow_incomplete_credentials=True``，且仍要求平台管理员身份并留审计。
+    """
     fields = repo_credential_incomplete(repo_key)
     if not fields:
         return None
-    if force and _is_platform_admin(user):
+    if allow_incomplete_credentials and _is_platform_admin(user):
         try:
             from src.domains.mgmt.auth.audit import log_audit
             log_audit(

@@ -57,7 +57,7 @@ def _build_tree(
     old_build_commit: bool = False,
     drop_manifest: bool = False,
     numeric_key: bool = False,
-) -> tuple[Path]:
+) -> tuple[Path, Path, Path]:
     dist = tmp_path / "dist"
     (dist / "viewjs").mkdir(parents=True)
     (dist / "assets").mkdir()

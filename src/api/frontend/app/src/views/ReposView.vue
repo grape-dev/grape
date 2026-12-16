@@ -1178,7 +1178,13 @@ function openRepoAccess(r) {
     name: r.name,
     repoKey: r.repo_key || '',
   }
-  sessionStorage.setItem('currentRepo', JSON.stringify(state))
+  // 复审 CS3-08：与 Dashboard 侧同构兜底——禁用会话存储/配额满时 setItem 会抛，
+  // 写不进去也不能让入口失效：照样跳设置页，只是少了「定位到该仓」的上下文。
+  try {
+    sessionStorage.setItem('currentRepo', JSON.stringify(state))
+  } catch (e) {
+    // 无会话存储：仅跳转
+  }
   if (G.app && typeof G.app.nav === 'function') G.app.nav('settings')
 }
 function repairHostFor(r) {
