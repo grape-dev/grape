@@ -1699,6 +1699,50 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
     return cleaned
 
 
+def _sweep_opencode_state_db() -> dict:
+    """Issue #6708：opencode 共享状态库保留/回收（失败显式上报、不摘流）。"""
+    from src.domains.runtime.engine import opencode_state_maintenance as _oc
+    result = _oc.check_state_db_size()
+    cleaned = 1 if result.result == "ok" and result.freed_bytes > 0 else 0
+    return {"cleaned": cleaned, "result": result.result, "reason": result.reason,
+            "freed_bytes": result.freed_bytes}
+
+
+def _worker_log_files() -> list[str]:
+    """待 copytruncate 的重定向日志（无进程内 handler 持有）。
+
+    两类重定向目标：安装脚本写入的 ``<repo>/data/worker.log`` 与 nohup 托管写入的
+    ``~/grape-logs/*.log``。``LOG_DIR`` 内的文件由进程内 handler 持有滚动（滚动
+    offset 在进程手里），copytruncate 会与 handler 冲突 → 一律排除。
+    """
+    files: list[str] = [os.path.join(os.path.dirname(config.LOG_DIR), "worker.log")]
+    gl = os.path.expanduser("~/grape-logs")
+    try:
+        if os.path.isdir(gl):
+            files.extend(os.path.join(gl, n) for n in os.listdir(gl) if n.endswith(".log"))
+    except OSError:
+        pass
+    seen = set()
+    out = []
+    for f in files:
+        key = os.path.abspath(f)
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.dirname(os.path.abspath(f)) == os.path.abspath(config.LOG_DIR):
+            continue
+        out.append(f)
+    return out
+
+
+def _sweep_worker_logs() -> None:
+    """Issue #6708：重定向写入的 worker 日志按 maxBytes/backupCount copytruncate 轮转。"""
+    from src.kernel.worker_log_rotation import rotate_copytruncate
+    for path in _worker_log_files():
+        if rotate_copytruncate(path):
+            log.info(f"sweeper rotated oversized worker log: {path}")
+
+
 def sweep_disk_retention_once() -> dict:
     cleaned = failed = 0
     for name, fn in (("bundle", _prune_bundle_retention),
@@ -1716,6 +1760,14 @@ def sweep_disk_retention_once() -> dict:
         cleaned += _sweep_codearts_task_dirs()
     except Exception as e:  # noqa: BLE001
         log.warning(f"sweeper codearts tasks sweep failed: {e}")
+    # Issue #6708：opencode 共享状态库按保留窗口回收 + VACUUM。回收失败显式上报
+    # （审计/metric= 日志），但不摘流——锁/活跃会话导致的瞬时跳过不应让节点停领。
+    try:
+        _oc = _sweep_opencode_state_db()
+        cleaned += int(_oc.get("cleaned") or 0)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"sweeper opencode state.db retention failed: {e}")
+    _sweep_worker_logs()
     state = "cleanup_failed" if failed else ""
     try:
         _mark_local_disk_pressure(state)

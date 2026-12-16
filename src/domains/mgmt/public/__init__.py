@@ -15,6 +15,8 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+# 死链哨兵（Issue #6702）：与 knowledge 模块共用同一常量，避免字符串重复定义漂移。
+from src.domains.mgmt.knowledge import OBS_KEY_NOT_FOUND
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
 
@@ -677,23 +679,30 @@ def list_all_user_ids() -> list[str]:
 
 
 def list_baseline_knowledge_files(repo_key: str) -> list[tuple]:
-    """基线知识（scope='baseline'）的 (file_path, obs_key)，按 id 倒序。"""
+    """基线知识（scope='baseline'）的 (file_path, obs_key)，按 id 倒序。
+
+    死链哨兵行（Issue #6702）无真实 OBS 对象，不随文件返回。
+    """
     return fetch_rows(
         "agent_shared_knowledge", ["file_path", "obs_key"],
-        "repo_key=%s AND scope='baseline' AND obs_key<>'' AND obs_key IS NOT NULL AND archived=0",
-        (repo_key,), "id DESC",
+        "repo_key=%s AND scope='baseline' AND obs_key<>'' AND obs_key IS NOT NULL "
+        "AND obs_key<>%s AND archived=0",
+        (repo_key, OBS_KEY_NOT_FOUND), "id DESC",
     )
 
 
 def list_knowledge_obs_keys(repo_key: str, scope: str, agent_type: str, issue_num: int) -> list[str]:
-    """按（仓库/scope/agent/issue）取非空 obs_key（事件清理时删对象用）。"""
+    """按（仓库/scope/agent/issue）取非空 obs_key（事件清理时删对象用）。
+
+    死链哨兵不是 OBS 对象键（Issue #6702），不得进入删除清单。
+    """
     rows = fetch_rows(
         "agent_shared_knowledge", ["obs_key"],
         "repo_key=%s AND scope=%s AND agent_type=%s AND issue_num=%s "
-        "AND obs_key<>'' AND obs_key IS NOT NULL",
-        (repo_key, scope, agent_type, issue_num), "id DESC",
+        "AND obs_key<>'' AND obs_key IS NOT NULL AND obs_key<>%s",
+        (repo_key, scope, agent_type, issue_num, OBS_KEY_NOT_FOUND), "id DESC",
     )
-    return [r[0] for r in rows if r[0]]
+    return [r[0] for r in rows if r[0] and r[0] != OBS_KEY_NOT_FOUND]
 
 
 def get_autopilot_task_brief(task_id: int) -> tuple | None:
@@ -2635,10 +2644,11 @@ _ANY_QUERIES: dict[str, str] = {
         "offline_since='', backoff_until='', circuit_paused=0, updated_at=? WHERE id=?"),
     # ── 事件知识清理 + 账户名解析（runtime/routes/events.py：原「mgmt_lib 优先 + 本地兜底 SQL」
     # 的兜底侧与引擎 scope 子查询上移；列序/谓词与原语句逐字一致，写语句不含 SQL 专有语法）──
+    # 死链哨兵不是 OBS 对象键（Issue #6702）：不进入删除清单。
     "knowledge_obs_keys_scoped": (
         "SELECT obs_key FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope=? AND agent_type=? AND issue_num=? "
-        "AND obs_key!='' AND obs_key IS NOT NULL"),
+        "AND obs_key!='' AND obs_key IS NOT NULL AND obs_key<>?"),
     "knowledge_ids_scoped_portable": (
         "SELECT id FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope=? AND agent_type=? AND issue_num=?"),
@@ -2700,10 +2710,11 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id FROM grape_accounts WHERE LOWER(username)=LOWER(?) LIMIT 1"),
     # baseline 知识文件行（project-info 的 OBS 分支）：原 `list_baseline_knowledge_files` 是
     # 只对自有 DSN 可用的 `%s` 查法，单库拓扑走调用方本地兜底 SQL（跨域引用来源）；
-    # 列序 / 谓词 / ORDER BY id DESC 与原语句逐字一致。
+    # 列序 / 谓词 / ORDER BY id DESC 与原语句逐字一致，并同样排除死链哨兵（Issue #6702）。
     "knowledge_baseline_files": (
         "SELECT file_path, obs_key FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope='baseline' AND obs_key!='' AND obs_key IS NOT NULL "
+        "AND obs_key<>? "
         "AND archived=0 ORDER BY id DESC"),
     # ── 仓库级 bot token 与登录名（kernel/token_resolver 第 2 级策略）──
     # 原实现在 kernel 里直连进程主库：三库拓扑下进程库没有 managed_repos（无视图 → 1146，
@@ -3197,7 +3208,8 @@ def baseline_knowledge_files_any(repo_key: str) -> list[tuple]:
     """
     if not repo_key:
         return []
-    return [tuple(r) for r in read_all_any("knowledge_baseline_files", (repo_key,))]
+    return [tuple(r) for r in read_all_any("knowledge_baseline_files",
+                                           (repo_key, OBS_KEY_NOT_FOUND))]
 
 
 def has_manual_knowledge_ref(repo_key: str, agent_type: str = "", issue_num: int = 0,
@@ -3493,7 +3505,8 @@ def knowledge_obs_keys_scoped(repo_key: str, scope: str, agent_type: str,
     issue_num 按调用方原值绑定（原 SQL 就是这么绑的；gitee 的 issue 号可能是非数字串，
     这里不强制 int，避免把可跑的站点点成 500）。
     """
-    rows = read_all_any("knowledge_obs_keys_scoped", (repo_key, scope, agent_type, issue_num))
+    rows = read_all_any("knowledge_obs_keys_scoped",
+                        (repo_key, scope, agent_type, issue_num, OBS_KEY_NOT_FOUND))
     return [str(r[0]) for r in rows if r and r[0]]
 
 

@@ -198,10 +198,16 @@ class TestFailedStatus:
         """failed 走 POST /issues/{id}/resume → processing（QA X2）。"""
         import asyncio
         from unittest.mock import patch
+        from src.api import a2a_dispatch as a2ad
         from src.domains.runtime.routes.issues import resume_issue
         _mk_issue("failed")
         pk = _issue_pk()
-        with patch("urllib.request.urlopen"):
+        _target = {"base": "http://127.0.0.1:9100", "source": "test",
+                   "verified": True, "candidates": [],
+                   "candidate_base_url": "http://127.0.0.1:9100",
+                   "reason": "test"}
+        with patch.object(a2ad, "resolve_a2a_dispatch_target", return_value=_target), \
+             patch.object(a2ad, "dispatch_a2a", return_value={"status": "ok"}):
             res = asyncio.run(resume_issue(pk, user={"id": "u1"}))
         assert res["status"] == "processing"
         assert _issue_status() == "processing"

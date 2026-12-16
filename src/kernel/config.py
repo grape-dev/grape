@@ -1,5 +1,5 @@
 """Bot 配置：全局常量、事件路由、多账户配置"""
-import os, json, logging, logging.handlers, urllib.request, socket, sys
+import os, json, logging, urllib.request, socket, sys
 import ssl
 
 # 能力端口：kernel 不 import src.domains；域实现在装配层 src/api/contracts_wiring.py 绑定。
@@ -179,10 +179,14 @@ if _log_dir_error:
     _log_init_stage = f"日志目录不可写({LOG_DIR})"
 else:
     try:
-        _file_handler = logging.handlers.TimedRotatingFileHandler(
+        # Issue #6708：按日滚动 + 大小上限双触发（单日日志无界增长受 maxBytes 约束，
+        # 备份名保留日期时间）。大小经 WORKER_LOG_MAX_BYTES、份数经
+        # DEVOPS_BOT_LOG_BACKUP_COUNT 可调（默认 256MB / 30 份）。
+        from src.kernel.worker_log_rotation import (
+            build_daily_rotating_handler, bot_backup_count_default)
+        _file_handler = build_daily_rotating_handler(
             os.path.join(LOG_DIR, "devops-bot.log"),
-            when="midnight", interval=1, backupCount=30, encoding="utf-8",
-        )
+            backup_count=bot_backup_count_default())
         _file_handler.setLevel(_LOG_LEVEL)
         _file_handler.setFormatter(_JsonFormatter())
         _file_handler.addFilter(_RequestIdFilter())

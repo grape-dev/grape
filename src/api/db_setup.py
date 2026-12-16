@@ -13318,6 +13318,22 @@ register_migration(
     post_check=_post_codearts_tasks_metrics_columns,
 )
 
+# Issue #6708：opencode 共享状态库治理 + 探活失败归因指标列（注册式迁移，
+# safe + post_check）。心跳 UPDATE 的 SET 列表包含这 8 列，列不存在即 1054 断心跳
+# ——口径同 #3773/#4445：新增列只登记注册式迁移，不写冻结老轨。
+from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
+    add_opencode_metrics_columns as _fn_opencode_metrics_columns,
+    verify_opencode_metrics_columns as _post_opencode_metrics_columns,
+)
+register_migration(
+    version="202612140001",
+    name="issue6708-opencode-probe-metrics-columns",
+    kind="safe",
+    fn=_fn_opencode_metrics_columns,
+    domains=("runtime",),
+    post_check=_post_opencode_metrics_columns,
+)
+
 # ===== Issue #4374：节点磁盘容量列（水位指标 / claim 派发预检）=====
 # 同 #3731/#3773 口径：新增列只登记注册式迁移，不写冻结老轨（已盖 legacy-stamp 的
 # 存量库不会执行老轨 → 心跳 UPDATE 1054 Unknown column）。
