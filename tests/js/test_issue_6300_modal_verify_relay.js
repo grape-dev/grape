@@ -39,7 +39,11 @@ function ok(name, cond) {
 // 1. 弹窗发起：popup=true + named window + 无 noopener
 ok('verify 发起带 popup=true', /mode=verify&popup=true/.test(app));
 ok('verify 弹窗用命名窗 baVerifyOAuth', /window\.open\([^)]*'baVerifyOAuth'/.test(app));
-ok('verify 弹窗不带 noopener', !/baVerifyOAuth',\s*\n?\s*'[^']*\bnoopener\b/.test(app));
+// 参数级断言（CS8-03）：对 window.open 调用的实参整体解析，单行/跨行都能抓到
+const openCall = app.match(/window\.open\(([^)]*)\)/g) || [];
+const verifyOpen = openCall.map(c => c.replace(/\s+/g, ' ')).filter(c => c.includes('baVerifyOAuth'));
+ok('verify 弹窗是 named window', verifyOpen.length === 1);
+ok('verify 弹窗不带 noopener（参数级）', verifyOpen.every(c => !/noopener/.test(c)));
 
 // 2. postMessage 消费钩子
 ok('监听 message 事件', /addEventListener\("message"|addEventListener\('message'/.test(app));

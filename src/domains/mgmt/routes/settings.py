@@ -4150,8 +4150,10 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
             # 审查 F4：VERIFY_RESULTS 只声明 expired/reused/invalid/mismatch；标签
             # 取值必须落在枚举内，否则以枚举为口径的看板/告警漏计攻击面。
             if v_reason == "crypto_unavailable":
+                # 独立标签：基础设施故障（密钥缺失）≠ Admin Console 未配置
+                #（not_configured），混记会把运维排查引向错误方向（审查 Informational）。
                 ba_metrics.record_verify("invalid")
-                ba_metrics.record_submit("not_configured")
+                ba_metrics.record_submit("crypto_unavailable")
                 raise HTTPException(status_code=503, detail={
                     "code": 503, "error_code": "CRYPTO_UNAVAILABLE",
                     "message": "申请服务暂不可用（服务端未配置加密密钥），请联系管理员"})
@@ -4175,7 +4177,7 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
                 "message": "账号核验凭据无效或不匹配，请重新验证账号",
             })
     else:
-        ba_metrics.record_verify("absent")
+        ba_metrics.record_verify("present")
 
     email = (body.email or "").lower().strip()
     email_configured = is_email_configured()

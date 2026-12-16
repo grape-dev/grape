@@ -627,16 +627,17 @@ onMounted(async () => {
   } catch (e) {
     /* ignore */
   }
-  // B 档取已绑定身份：登录态走 shell 的 API 桥（ensureTokenValid 自动带
-// Bearer——裸 fetch 无鉴权头恒 401，B 档整条不可达，审查观察 1）；无桥或
-// 未登录（token 空 → 401）时静默走手填，语义不变。
+  // B 档取已绑定身份：带 Bearer 的同源请求。申请页入口只加载 main.js（无
+// shell api.js，window.API 不存在——前一轮误以为桥可用，A9 复审指出两处
+// 独立缺陷：桥不存在 + 契约错配）。登录态 token 与主应用同源共享于
+// localStorage('token')；未登录无 token → 401 → 静默走手填，语义不变。
 async function _verifiedIdentities() {
-  const api = (typeof window !== 'undefined' && window.API) || null
-  if (api && typeof api.get === 'function') {
-    // API.get(BASE='/api')：路径要相对形式
-    return api.get('/auth/beta-apply/verified-identities')
-  }
-  return fetch('/api/auth/beta-apply/verified-identities', { credentials: 'include' })
+  let token = ''
+  try { token = localStorage.getItem('token') || '' } catch (e) { /* 私隐模式等 */ }
+  const r = await fetch('/api/auth/beta-apply/verified-identities', {
+    headers: token ? { 'Authorization': 'Bearer ' + token } : {},
+  })
+  return r
 }
 const params = new URLSearchParams(window.location.search)
   const platform = params.get('platform')
@@ -812,7 +813,6 @@ function startVerify() {
 function consumeVerifyToken(tok, provider) {
   verifyToken.value = tok
   if (provider) form.fAccountType = provider
-    // #3054 口径由服务端凭据自证——这里用签发侧的附带回传）。
   form.fAccountName = pendingVerifyLogin.value || form.fAccountName
   verifyLocked.value = true
 }
