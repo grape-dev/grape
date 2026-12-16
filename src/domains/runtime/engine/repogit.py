@@ -3836,7 +3836,8 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
             scheme=_scheme, provider=_provider, username=_clone_user)
     log.info(f"repo_base object_format repo_key={repo_key} "
              f"remote={_remote_object_format or 'unknown'}")
-    _fail_pending: dict = {}
+    _fail_pending: list = []
+    _flush_depth = 0
 
     def _emit_fail(op: str, r, stderr: str, code: str = ""):
         code = code or classify_repo_base_error(r)
@@ -3885,19 +3886,30 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                                  error_code=code)
 
     def _fail(op: str, r, stderr: str, code: str = ""):
-        # 失败面里的 repo_base_scale 是整目录磁盘遍历；调用点都在 _repo_lock 内，
-        # 先登记，待出锁后由 _repo_lock_with_flush 统一结算（Issue #7040）。
-        _fail_pending["args"] = (op, r, stderr, code)
+        # 失败面里的 repo_base_scale 是整目录磁盘遍历，必须在 _repo_lock 之外结算：
+        # 持锁期间先登记，出锁后由 _repo_lock_with_flush 统一结算（Issue #7040）。
+        # 不在任何 flush 作用域内时立即结算，避免新增调用点静默丢失失败现场。
+        nonlocal _flush_depth
+        if _flush_depth == 0:
+            _emit_fail(op, r, stderr, code)
+            return
+        _fail_pending.append((op, r, stderr, code))
 
     @contextlib.contextmanager
     def _repo_lock_with_flush():
+        nonlocal _flush_depth
+        _flush_depth += 1
         try:
             with _repo_lock(base):
                 yield
         finally:
-            _pending = _fail_pending.pop("args", None)
-            if _pending is not None:
-                _emit_fail(*_pending)
+            _flush_depth -= 1
+            pending, _fail_pending[:] = list(_fail_pending), []
+            for _args in pending:
+                try:
+                    _emit_fail(*_args)
+                except Exception as _e:  # noqa: BLE001 - 结算异常不得掩盖在飞异常
+                    log.warning(f"repo_base fail settle raised: {_e}")
 
     def _init_bare_and_remote(fmt: str) -> bool:
         """按 object format 建 bare 仓并挂 origin；失败已落现场，返回 False。"""
