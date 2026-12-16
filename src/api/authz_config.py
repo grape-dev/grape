@@ -312,7 +312,27 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
     """当前用户自己的有效绑定；登录即可读，不要求组织管理能力。"""
     def run():
         subject_ref = f"grape:{user.get('id') or ''}"
-        return {"items": authz_local.list_bindings(subject_ref=subject_ref)}
+        raw = authz_local.list_bindings(subject_ref=subject_ref)
+        seen: set = set()
+        names: dict = {}
+        items = []
+        for b in raw:
+            if str(b.get("status") or "") != "active":
+                continue
+            key = (str(b.get("scope_ref") or ""), str(b.get("bundle_code") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            scope = key[0]
+            org_id = ""
+            if scope.startswith("org:"):
+                org_id = scope[4:].split("/repo:", 1)[0]
+            if org_id and org_id not in names:
+                names[org_id] = {str(r.get("code") or ""): str(r.get("name_zh") or r.get("code") or "")
+                                 for r in authz_local.list_roles(org_id)}
+            b["bundle_name"] = names.get(org_id, {}).get(key[1], key[1])
+            items.append(b)
+        return {"items": items}
 
     return _run(run)
 

@@ -708,6 +708,8 @@
     "permission_settings_btn": "权限设置",
     "permissions_tab": "我的权限",
     "my_permissions_title": "我的权限",
+    "my_permissions_org": "组织级",
+    "my_permissions_repo": "仓库",
     "my_permissions_empty": "当前组织没有生效的角色绑定",
     "no_api_keys_short": "暂无 API Key",
     "enter_key_name_prompt": "请输入密钥名称",

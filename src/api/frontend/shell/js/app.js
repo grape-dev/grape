@@ -746,9 +746,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           var _ownerPin = String(r.full_name || '').split('/')[0] || '';
           var _orgNamePin = String(r.org_name || '').trim();
           var _prefixPin = _orgNamePin || _ownerPin;
-          _labelPin = _prefixPin
-            ? _prefixPin + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
-            : (I18N.t('app.repo.org_project') || '组织项目');
+          _labelPin = r.full_name || _prefixPin;
         } else {
           _labelPin = r.full_name;
         }
@@ -767,9 +765,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         var _owner = String(r.full_name || '').split('/')[0] || '';
         var _orgName = String(r.org_name || '').trim();
         var _prefix = _orgName || _owner;
-        var _orgLabel = _prefix
-          ? _prefix + ' / ' + platformLabelOf(_providerOfRepo(r) || 'gitcode')
-          : (I18N.t('app.repo.org_project') || '组织项目');
+        var _orgLabel = r.full_name || _prefix;
         html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
           + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
           + _escOpt(_orgLabel) + '</option>';

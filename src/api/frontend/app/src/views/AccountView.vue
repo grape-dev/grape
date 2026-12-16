@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div class="ac">
     <div class="cd">
       <div class="cd-h">
@@ -431,12 +431,32 @@
             <div v-if="!myPermissions.length" class="tx t2 ac__keyempty">
               {{ t('my_permissions_empty') }}
             </div>
-            <div v-for="b in myPermissions" :key="b.id || (b.bundle_code + b.scope_ref)" class="ac__keyrow">
-              <div class="ac__flex1 ac__min0">
-                <div class="ac__keyname">{{ b.bundle_code }}</div>
-                <div class="ac__keymeta">{{ b.scope_ref }}</div>
+            <template v-if="myPermissions.length">
+              <div v-if="myPermissionGroups.org.length" class="myperm-section">
+                {{ t('my_permissions_org') }}
               </div>
-            </div>
+              <div
+                v-for="b in myPermissionGroups.org"
+                :key="b.scope_ref + b.bundle_code"
+                class="ac__keyrow"
+              >
+                <div class="ac__flex1 ac__min0">
+                  <div class="ac__keyname">{{ b.bundle_name || b.bundle_code }}</div>
+                </div>
+              </div>
+              <template v-for="(items, repo) in myPermissionGroups.repos" :key="repo">
+                <div class="myperm-section">{{ t('my_permissions_repo') }} · {{ repo }}</div>
+                <div
+                  v-for="b in items"
+                  :key="b.scope_ref + b.bundle_code"
+                  class="ac__keyrow"
+                >
+                  <div class="ac__flex1 ac__min0">
+                    <div class="ac__keyname">{{ b.bundle_name || b.bundle_code }}</div>
+                  </div>
+                </div>
+              </template>
+            </template>
           </div>
         </template>
       </div>
@@ -577,6 +597,8 @@ const DEFAULTS = {
   permissions_tab: '我的权限',
   permission_settings_btn: '权限设置',
   my_permissions_title: '我的权限',
+  my_permissions_org: '组织级',
+  my_permissions_repo: '仓库',
   my_permissions_empty: '当前组织没有生效的角色绑定',
   basic_info: '基本信息',
   username: '用户名',
@@ -2315,6 +2337,25 @@ function openPermissionSettings() {
   G.app.nav('permissions', 'personal')
 }
 const myPermissions = ref([])
+const myPermissionGroups = computed(function () {
+  const org = []
+  const repos = {}
+  const seen = {}
+  myPermissions.value.forEach(function (b) {
+    const scope = String(b.scope_ref || '')
+    const code = String(b.bundle_code || '')
+    const key = scope + '\u0000' + code
+    if (seen[key]) return
+    seen[key] = true
+    if (scope.indexOf('/repo:') >= 0) {
+      const repo = scope.split('/repo:')[1] || scope
+      ;(repos[repo] = repos[repo] || []).push(b)
+    } else {
+      org.push(b)
+    }
+  })
+  return { org: org, repos: repos }
+})
 function loadMyPermissions() {
   tabLoading.value = true
   tabError.value = ''
@@ -2728,9 +2769,23 @@ onMounted(function () {
   font-size: 12px;
   padding: 7px 16px;
 }
+.ac__keyactions .ac__keybtn {
+  height: 32px;
+  padding: 0 14px;
+  line-height: 30px;
+}
+.ac__keyactions .ac__validity {
+  height: 32px;
+}
 .ac__keyempty {
   padding: 16px;
   text-align: center;
+}
+.myperm-section {
+  margin: 14px 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-text-2);
 }
 .ac__keyrow {
   display: flex;

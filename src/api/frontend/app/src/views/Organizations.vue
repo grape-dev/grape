@@ -2841,6 +2841,21 @@ if (props.initialCreate && !props.initialDetailId) {
 .org__field textarea:focus {
   border-color: var(--c-accent);
 }
+.org__field .org__custom-role {
+  justify-content: flex-start;
+  width: 100%;
+}
+.org__field .org__custom-role input {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 auto;
+}
+.org__field .org__custom-role span {
+  flex: 0 1 auto;
+  text-align: left;
+}
 .org__suggest-wrap {
   position: relative;
 }

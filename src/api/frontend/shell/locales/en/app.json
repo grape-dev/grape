@@ -708,6 +708,8 @@
     "permission_settings_btn": "Permission settings",
     "permissions_tab": "My permissions",
     "my_permissions_title": "My permissions",
+    "my_permissions_org": "Organization",
+    "my_permissions_repo": "Repository",
     "my_permissions_empty": "No active role bindings in this organization",
     "no_api_keys_short": "No API Keys",
     "enter_key_name_prompt": "Enter key name",
