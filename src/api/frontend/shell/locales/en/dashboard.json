@@ -30,6 +30,7 @@
   "maintainer": "Maintainer",
   "member": "Member",
   "admin": "Admin",
+  "owner": "Organization owner",
   "auto_resolution": "Auto-Resolution",
   "events_week": "Events/Week",
   "avg_response": "Avg Response",

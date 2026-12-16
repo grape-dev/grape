@@ -86,7 +86,7 @@
                 <tr v-for="m in members" :key="m.user_id">
                   <td>{{ m.username || m.user_id }}</td>
                   <td>
-                    <span class="perm-chip">{{ m.role }}</span>
+                    <span class="perm-chip">{{ roleName(m.role) }}</span>
                     <span v-if="memberOrgConflicts(m).length" class="perm-chip perm-warn">角色绑定冲突</span>
                     <span v-for="b in memberOrgExtras(m)" :key="b.scope_ref + b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}
@@ -414,6 +414,12 @@ function scopeRepo(scope) {
   return s.indexOf('/repo:') >= 0 ? s.split('/repo:')[1] : ''
 }
 const ORG_PRIMARY = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
+function roleName(role) {
+  if (role === 'owner') return '组织所有者'
+  if (role === 'admin') return '组织管理员'
+  if (role === 'member') return '组织成员'
+  return role || ''
+}
 const ORG_SYSTEM_BUNDLES = ['org-owner', 'org-admin', 'org-member']
 function memberAdditionalGrants(m) {
   const primary = ORG_PRIMARY[m.role] || ''

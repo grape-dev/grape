@@ -30,6 +30,7 @@
   "maintainer": "维护者",
   "member": "成员",
   "admin": "管理员",
+  "owner": "组织所有者",
   "auto_resolution": "自动解决率",
   "events_week": "周事件数",
   "avg_response": "平均响应",

@@ -1681,6 +1681,18 @@ function loadEngineMeta() {
     var apply = function (isAdmin) {
       el.textContent = isAdmin ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
     };
+    var applyRole = function (role) {
+      if (role === 'owner') el.textContent = I18N.t('dashboard.owner') || '组织所有者';
+      else apply(role === 'admin');
+    };
+    var fallbackOrgRole = function () {
+      API.get('/orgs').then(function (data) {
+        var list = (data && data.items) || [];
+        var org = list.find(function (o) { return String(o.id) === String(orgId); });
+        if (org && org.role) applyRole(String(org.role));
+        else apply(fallbackRole === 'Maintainer');
+      }).catch(function () { apply(fallbackRole === 'Maintainer'); });
+    };
     var r = repo || {};
     var uid = '';
     try { uid = String((JSON.parse(localStorage.getItem('user') || '{}') || {}).id || ''); } catch (e) {}
@@ -1694,11 +1706,11 @@ function loadEngineMeta() {
     API.get('/authz/my-roles?org_id=' + encodeURIComponent(orgId))
       .then(function (res) {
         var primary = String((res && res.primary) || '');
-        if (!primary) { apply(fallbackRole === 'Maintainer'); return; }
+        if (!primary) { fallbackOrgRole(); return; }
         var extra = Math.max(0, ((res.roles || []).length - 1));
         el.textContent = (res.primary_name || primary) + (extra ? ' +' + extra : '');
       })
-      .catch(function () { apply(fallbackRole === 'Maintainer'); });
+      .catch(fallbackOrgRole);
   }
 
   function _loadOrgSelect() {

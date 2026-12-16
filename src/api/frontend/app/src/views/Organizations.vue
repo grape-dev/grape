@@ -370,7 +370,7 @@
               <div class="org__mname">{{ m.nickname || m.username || '' }}</div>
               <div class="org__meta">{{ m.username || '' }}</div>
             </div>
-            <span :class="['org__role', `role-${m.role}`]">{{ bundleRole(m.role) }}</span>
+            <span :class="['org__role', `role-${m.role}`]">{{ roleName(m.role) }}</span>
             <AGButton
               v-if="detail && detail.role === 'owner' && !detail.is_personal && m.role !== 'owner'"
               variant="plain"
@@ -1198,6 +1198,12 @@ const roleOpts = [
 const ROLE_BUNDLE = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
 function bundleRole(role) {
   return ROLE_BUNDLE[role] || role || ''
+}
+function roleName(role) {
+  if (role === 'owner') return t('detail.role_owner')
+  if (role === 'admin') return t('detail.role_admin')
+  if (role === 'member') return t('detail.role_member')
+  return role || ''
 }
 const createForm = reactive({
   name: '',
