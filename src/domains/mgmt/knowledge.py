@@ -216,8 +216,9 @@ _SYNC_MAX_PAGES = env_int(
 _SYNC_NOT_FOUND_MAX = env_int(
     "KNOWLEDGE_SYNC_NOT_FOUND_MAX", 20000, minimum=100, maximum=200000,
     why="跳过集是常驻内存集合，上界按单进程可接受增长量给出")
-# 每轮逐条打印 not-found 明细的条数上限。轮末有 not_found 汇总计数，明细只需够定位
-# 「哪一批文件名丢了」；实测存量 559 条全部不可达，逐条打印会刷满整轮日志。
+# 每轮逐条打印 not-found 明细的条数上限，其余并入轮末汇总。为什么是 5：实测存量 559 条
+# not-found 全部落在同一个 repo_key 上（整批文件名丢失，不是散落），5 条明细已足够定位
+# 「哪一批、来自哪个 repo」，第 6 条起只是重复同一结论；而整轮逐条打印是 559 行日志。
 _SYNC_NOT_FOUND_LOG_SAMPLE = 5
 # 页内判截止的步长（行）。单行工作是 OBS 读 + OBS 写 + DB 更新，本机实测整轮 559 行 0.4 秒
 # （not-found 快速路径），即单行不足 1ms；即使按最慢的 OBS 上传数十毫秒估算，最坏越界
