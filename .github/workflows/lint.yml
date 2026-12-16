@@ -168,6 +168,13 @@ jobs:
         # 大小写分叉、探针名精确匹配漏落库都会静默回归。
         run: |
           python -m pytest -q tests/runtime/test_issue_7041_runtime_name_canonical.py
+      - name: "Issue #654 scope engine stability + engine_uid dead-query guard (pytest)"
+        # 守卫不变式：注册链路不得再执行结果被覆盖的 engine_uid 查询；scope 往返后引擎行
+        # id/capabilities/tags_user_set 保持；引擎行合并后被替换行的引用（场景节点、
+        # 自动化任务、agent backend）改指向存活行，且输出 engine_change_event 事件。
+        # 任一退化（死查询复现、能力回默认 50/'all'、引用悬空、事件缺失）时本 step 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_654_scope_engine_stability.py
       - name: "Issue #6889 task env declaration contract (pytest)"
         # Guard: declared env channel rejects credential-shaped keys and hostile
         # runtime control keys, with var-count/size caps enforced.
@@ -210,14 +217,6 @@ jobs:
         # Guard: mgmt recent-models cache behavior.
         run: |
           python -m pytest -q tests/mgmt/test_recent_models_cache.py
-      - name: "Runtime register engine_uid lookup (pytest)"
-        # Guard: registration must not run a shadowed five-column engine_uid
-        # SELECT that overwrites the by-name lookup (device-QA F2 regression).
-        # The rest of this file carries 4 base-side red cases (pre-existing on
-        # dev tip, verified) — scope the CI entry to the regression added
-        # here.
-        run: |
-          python -m pytest -q "tests/runtime/test_issue_654_scope_engine_stability.py::test_register_runs_no_shadowed_engine_uid_lookup"
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.
