@@ -347,6 +347,7 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
         raw = authz_local.list_bindings(subject_ref=subject_ref)
         seen: set = set()
         names: dict = {}
+        cap_cache: dict = {}
         items = []
         for b in raw:
             if str(b.get("status") or "") != "active":
@@ -373,6 +374,17 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
                     b["scope_org"] = ""
                 if "/repo:" in scope:
                     b["scope_repo"] = scope.split("/repo:", 1)[1]
+            cap_key = (org_id, key[1])
+            if cap_key not in cap_cache:
+                try:
+                    cap_cache[cap_key] = (authz_local.role_capabilities(key[1], org_id) or {}).get("items") or []
+                except Exception:  # noqa: BLE001
+                    cap_cache[cap_key] = []
+            b["capabilities"] = [
+                {"code": c.get("code"), "name_zh": c.get("name_zh") or c.get("code"),
+                 "domain": c.get("domain") or ""}
+                for c in cap_cache[cap_key]
+            ]
             items.append(b)
         return {"items": items}
 
