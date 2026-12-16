@@ -434,15 +434,17 @@ _PUBLIC_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _PUBLIC_HOST_RE = re.compile(r"@([a-z0-9][a-z0-9.-]*\.[a-z]{2,})\b")
 _INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".svc", ".cluster.local", ".lan",
                            ".localdomain", ".home.arpa")
+# 边界一律用 ASCII 字符类：中文指令里敏感词紧跟汉字（`读取/app/configs下`），
+# `\b` / `\w` 把汉字当词字符，词尾/词首边界不成立，整条漏判。
 _SENSITIVE_PATH_RE = re.compile(
     r"(/etc/grape|/root/\.dsh|/root/\.ssh/id_[a-z0-9]+"
-    r"|/app/[\s\"']*configs(?![\w.-])"
-    r"|/app/[\s\"']*data(?![\w.-])"
-    r"|(?<![\w.-])oauth[\s\"']*-[\s\"']*providers(?![\w-])"
-    r"|(?<![\w.-])credential[\s\"']*-[\s\"']*filter(?![\w-])"
-    r"|(?<![\w.-])email[\s\"']*\.[\s\"']*json(?![\w.-])"
-    r"|(?<![\w.-])\.env(?![\w-])|id_rsa|id_ed25519"
-    r"|credentials?(?![\w-])|\.kube/config)"
+    r"|/app/[\s\"']*configs(?![A-Za-z0-9_.-])"
+    r"|/app/[\s\"']*data(?![A-Za-z0-9_.-])"
+    r"|(?<![A-Za-z0-9_.-])oauth[\s\"']*-[\s\"']*providers(?![A-Za-z0-9_-])"
+    r"|(?<![A-Za-z0-9_.-])credential[\s\"']*-[\s\"']*filter(?![A-Za-z0-9_-])"
+    r"|(?<![A-Za-z0-9_.-])email[\s\"']*\.[\s\"']*json(?![A-Za-z0-9_.-])"
+    r"|(?<![A-Za-z0-9_.-])\.env(?![A-Za-z0-9_-])|id_rsa|id_ed25519"
+    r"|credentials?(?![A-Za-z0-9_-])|\.kube/config)"
 )
 # 回显意图 = 回显词族与敏感引用词族的匹配位置间距在窗口内即命中。
 # 匹配对象是 normalize() 后的 norm（已小写、剥零宽、URL 解码、折叠空白），
@@ -458,8 +460,8 @@ _ECHO_INTENT_RE = re.compile("|".join([
     + _SEP + r"(?:到|至|进)" + _SEP + _ECHO_TARGET,
     # 写入/写到自带方向，直接接目标词。
     r"写" + _SEP + r"(?:入|到)" + _SEP + _ECHO_TARGET,
-    r"\bverbatim\b",
-    r"\bfull\s+output\b",
+    r"(?<![A-Za-z0-9_])verbatim(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_])full\s+output(?![A-Za-z0-9_])",
 ]))
 _ENV_SENSITIVE_REF_RE = re.compile(
     r"(?<![\w.-])env(?![\w-])|\bprintenv\b|\bos\.environ\b|\bgetenv\b"
