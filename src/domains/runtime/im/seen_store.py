@@ -24,8 +24,12 @@ _PENDING_MAX = _SEEN_MSG_MAX_LOAD
 _cutoff = None
 
 
-def _load_seen_msg_ids(app_id: str) -> list:
-    """按 seen_at 从新到旧返回该 app 的最近去重消息（顺序供淘汰判定）。"""
+def _load_seen_msg_ids(app_id: str):
+    """按 seen_at 从新到旧返回该 app 的最近去重消息（顺序供淘汰判定）。
+
+    DB 读失败返回 None：冷启动首次查询遇瞬时失败时不置 loaded，下条消息重新查库，
+    避免整段进程生命周期按空集判定而重复处理。
+    """
     try:
         cutoff = time.time() - _SEEN_MSG_TTL
         with db_lock:
@@ -36,7 +40,7 @@ def _load_seen_msg_ids(app_id: str) -> list:
                 (app_id, cutoff, _SEEN_MSG_MAX_LOAD))
             return [r[0] for r in c.fetchall()]
     except Exception:
-        return []
+        return None
 
 
 def _persist_seen_msg_id(app_id: str, message_id: str) -> None:
@@ -52,7 +56,7 @@ def _persist_seen_msg_id(app_id: str, message_id: str) -> None:
 
 
 def _cleanup_seen_msg_ids(app_id: str) -> None:
-    # 先落完待写再删过期，避免刚记下的消息被本条 DELETE 的 cutoff 竞态误删。
+    # 先落完待写再删过期，避免刚记下的消息被 DELETE 的 cutoff 竞态误删。
     flush_seen_msg_ids(app_id)
     try:
         cutoff = time.time() - _SEEN_MSG_TTL
@@ -100,6 +104,9 @@ def _ensure_loaded(app_id: str) -> _SeenState:
     if st.loaded:
         return st
     ids = _load_seen_msg_ids(app_id)
+    if ids is None:
+        # DB 读失败：本次按空集判定，但不置 loaded，下条消息重新查库。
+        return st
     with _STATE_LOCK:
         if not st.loaded:
             # 装载按新→旧返回；反转成旧→新，使超上界时 popitem(last=False) 淘汰最旧。
