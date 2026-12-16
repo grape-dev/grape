@@ -9,7 +9,7 @@
   辅助脚本读已注入的 `$BOT_GITCODE_TOKEN`（不落盘、随目录清理）。
 """
 
-import base64, errno, glob, inspect, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import base64, contextlib, errno, glob, inspect, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timezone
 
 from src.kernel import config
@@ -3836,7 +3836,10 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
             scheme=_scheme, provider=_provider, username=_clone_user)
     log.info(f"repo_base object_format repo_key={repo_key} "
              f"remote={_remote_object_format or 'unknown'}")
-    def _fail(op: str, r, stderr: str, code: str = ""):
+    _fail_pending: list = []
+    _flush_depth = 0
+
+    def _emit_fail(op: str, r, stderr: str, code: str = ""):
         code = code or classify_repo_base_error(r)
         # Issue #6677：克隆/拉取阶段的真实 401/403 回流凭据健康（429/网络/超时不改）。
         if code == CREDENTIAL_TOKEN_REJECTED_UPSTREAM:
@@ -3881,6 +3884,32 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
         _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, stderr,
                                  issue_num=issue_num, agent_type=agent_type,
                                  error_code=code)
+
+    def _fail(op: str, r, stderr: str, code: str = ""):
+        # 失败面里的 repo_base_scale 是整目录磁盘遍历，必须在 _repo_lock 之外结算：
+        # 持锁期间先登记，出锁后由 _repo_lock_with_flush 统一结算（Issue #7040）。
+        # 不在任何 flush 作用域内时立即结算，避免新增调用点静默丢失失败现场。
+        nonlocal _flush_depth
+        if _flush_depth == 0:
+            _emit_fail(op, r, stderr, code)
+            return
+        _fail_pending.append((op, r, stderr, code))
+
+    @contextlib.contextmanager
+    def _repo_lock_with_flush():
+        nonlocal _flush_depth
+        _flush_depth += 1
+        try:
+            with _repo_lock(base):
+                yield
+        finally:
+            _flush_depth -= 1
+            pending, _fail_pending[:] = list(_fail_pending), []
+            for _args in pending:
+                try:
+                    _emit_fail(*_args)
+                except Exception as _e:  # noqa: BLE001 - 结算异常不得掩盖在飞异常
+                    log.warning(f"repo_base fail settle raised: {_e}")
 
     def _init_bare_and_remote(fmt: str) -> bool:
         """按 object format 建 bare 仓并挂 origin；失败已落现场，返回 False。"""
@@ -3946,7 +3975,7 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
         _healed_fmt = ""
         while True:
             _attempts += 1
-            with _repo_lock(base):
+            with _repo_lock_with_flush():
                 # Issue #6293（reland #2701）：代码库卷只读时 `fetch --prune` 必然 EROFS
                 # （FETCH_HEAD/refs 写失败），三次重试后返回 None 会诱发 agent 现场 clone。
                 # 探测不可写时跳过 fetch，直接复用既有 bare 目录作为只读对象源。
@@ -3976,7 +4005,7 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                     _current_fmt = _target_fmt
             # 锁外 fetch：同一 base 的并发 fetch 允许（git 自身按 ref 加锁）
             r = _fetch_origin()
-            with _repo_lock(base):
+            with _repo_lock_with_flush():
                 # 复核：锁外 fetch 期间 base 可能被并发清理/重建
                 _post = repo_base_integrity(repo_key)
                 # 是否存在/健康/格式匹配都要复核：并发重建可能留下一个健康但与远端
@@ -3996,10 +4025,11 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                         log.warning(f"repogit base unstable after fetch {repo_key}: "
                                     f"{_stderr[:300]}")
                         # R1.4：fetch 返回码为 0（已成功）时失败在 base 状态而非网络，
-                        # 用 GIT_BASE_UNSTABLE 落码，不得经 classify 归成 GIT_FETCH_NETWORK。
+                        # 用 GIT_BASE_UNSTABLE 落码，不得经 classify 归成 GIT_FETCH_NETWORK；
+                        # fetch 未返回结果（r is None）无法证明 base 状态，仍交 classify。
                         _fail("fetch", r, _stderr,
-                              code="" if (r is not None and r.returncode != 0)
-                              else GIT_BASE_UNSTABLE)
+                              code=GIT_BASE_UNSTABLE
+                              if (r is not None and r.returncode == 0) else "")
                         return None
                     continue
                 if r is None or r.returncode != 0:
@@ -4070,13 +4100,14 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                     repo_key=repo_key, stage="ensure_repo_base")
                 if not _head.get("ok"):
                     log.warning(f"repogit bare HEAD unusable {repo_key}: {_head.get('detail', '')}")
+                # 耗时在锁内定格；规模统计是整目录磁盘遍历，放到锁外，避免持锁扫描。
                 elapsed = round(time.time() - _t0, 3)
-                _done_bytes = repo_base_scale(base).get("repo_bytes")
-                log.info(f"repo_base done repo_key={repo_key} elapsed={elapsed}s git_exit=0 "
-                         f"repo_bytes={_done_bytes if _done_bytes is not None else '-'}")
-                _repo_base_event_log(event_seq, "done", repo_key, elapsed_sec=elapsed,
-                                     git_exit=0, repo_bytes=_done_bytes)
-                return base
+            _done_bytes = repo_base_scale(base).get("repo_bytes")
+            log.info(f"repo_base done repo_key={repo_key} elapsed={elapsed}s git_exit=0 "
+                     f"repo_bytes={_done_bytes if _done_bytes is not None else '-'}")
+            _repo_base_event_log(event_seq, "done", repo_key, elapsed_sec=elapsed,
+                                 git_exit=0, repo_bytes=_done_bytes)
+            return base
     except Exception as e:
         elapsed = round(time.time() - _t0, 3)
         _exc_bytes = repo_base_scale(base).get("repo_bytes")

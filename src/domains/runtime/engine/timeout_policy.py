@@ -20,6 +20,10 @@ MIN_HEARTBEAT_INTERVAL_SECONDS = 10.0
 MAX_HEARTBEAT_INTERVAL_SECONDS = 120.0
 #: 无进展 stale 阈值 = N × 心跳周期（默认 3× = 90s）。
 STALE_HEARTBEAT_MULTIPLIER = 3.0
+#: 在途工具/推理的单次静默豁免倍数（相对 silent_window）。
+#: 与 liveness 的 reasoning 豁免（3× 进度阈值）同族：给单个长工具/长推理留出
+#: 完成窗口，又保证豁免本身有界、可判死。
+PROGRESS_INFLIGHT_FACTOR = 3.0
 
 #: 分档倍率表（静默窗口 / 任务超时同倍率）。
 TIER_MULTIPLIERS: Dict[str, float] = {
@@ -118,6 +122,10 @@ _ENV_TASK_TIMEOUT = "RUNTIME_TASK_TIMEOUT"
 _ENV_HEARTBEAT_INTERVAL = "RUNTIME_HEARTBEAT_INTERVAL"
 _ENV_TIER = "RUNTIME_TIMEOUT_TIER"
 _ENV_STALE_WINDOW = "RUNTIME_STALE_WINDOW"
+#: 无输出静默续期额度上限（任务级 env 最高优先，旧短名兼容）。
+#: 与 AGENT_SILENT_WINDOW 同源解析，避免任务级续期额度被进程级默认旁路。
+_ENV_EXTEND_CAP = "AGENT_SILENT_EXTEND_CAP"
+_ENV_EXTEND_LIMIT = "AGENT_SILENT_LIMIT"
 #: Issue #5471：外层看门狗总预算 / 进度轮询间隔（任务级 env 最高优先）。
 #: 总预算同时接受 Spec §四 的 ``RUNTIME_TASK_TOTAL_BUDGET``（规范名）与历史短名
 #: ``RUNTIME_TOTAL_BUDGET``。任务级 env 中任一键命中即优先于进程级 env。
@@ -299,6 +307,22 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
         silent = DEFAULT_SILENT_WINDOW_SECONDS * TIER_MULTIPLIERS[tier]
         silent_src = f"tier:{tier}"
 
+    # 静默续期额度上限：与 silent_window 同源（任务 env > 进程 env > 档位派生）。
+    # 档位派生取基准静默窗口 × 档位倍率，让续期额度随分档放大；执行器再按
+    # max_exec_seconds 收口，避免派生值超过单次执行预算。
+    extend_cap = _positive_float(tenv.get(_ENV_EXTEND_CAP))
+    extend_cap_src = "task-env"
+    if extend_cap is None:
+        extend_cap = _positive_float(tenv.get(_ENV_EXTEND_LIMIT))
+    if extend_cap is None:
+        extend_cap = _positive_float(proc_env.get(_ENV_EXTEND_CAP))
+        extend_cap_src = "env"
+        if extend_cap is None:
+            extend_cap = _positive_float(proc_env.get(_ENV_EXTEND_LIMIT))
+    if extend_cap is None:
+        extend_cap = DEFAULT_SILENT_WINDOW_SECONDS * TIER_MULTIPLIERS[tier]
+        extend_cap_src = f"tier:{tier}"
+
     # 任务超时（单一来源）：任务 env > per-skill/per-repo/agent_defaults 显式配置
     # > 调用方已解析结果 > 进程 env > 基准 × 档位。
     # 说明：代码内写死的 agent 默认（``AGENT_TIMEOUT_DEFAULTS``，如 coding=7200）
@@ -387,6 +411,8 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
         "tier_source": tier_src,
         "silent_window": float(silent),
         "silent_window_source": silent_src,
+        "extend_cap": float(extend_cap),
+        "extend_cap_source": extend_cap_src,
         "task_timeout": float(task_timeout),
         "task_timeout_source": tt_src,
         "heartbeat_interval": float(heartbeat),
@@ -415,6 +441,7 @@ def apply_policy_env(env: Dict[str, str],
         silent = int(round(p["silent_window"]))
         env.setdefault("RUNTIME_TIMEOUT_TIER", str(p["tier"]))
         env.setdefault("AGENT_SILENT_WINDOW", str(silent))
+        env.setdefault(_ENV_EXTEND_CAP, str(int(round(p["extend_cap"]))))
         env.setdefault("HERMES_SILENT_TIMEOUT", str(silent))
         env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(silent))
         env.setdefault("RUNTIME_TASK_TIMEOUT", str(int(round(p["task_timeout"]))))
@@ -435,11 +462,31 @@ def heartbeat_enforce_after(env: Optional[Dict[str, str]] = None) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def progress_inflight_threshold(silent_window: float, extend_cap: float) -> float:
+    """单个在途工具/推理允许无 stdout 的时长阈值。
+
+    判死分支只在跨过一个 ``silent_window`` 后才复核，且进程存活续期把实际判死点
+    推到约 2×silent_window；阈值若不显著大于该点，在 cap 耗尽处 tool/reasoning
+    age 恒超阈值，双阈值判据结构性不可达（#6791 复审）。取
+    ``max(3×window, window + 2×cap)``：随 extend_cap 放大，且至少 3 个窗口，
+    保证默认档与任务级 cap（含 cap < window）下都可达。
+    """
+    win = _positive_float(silent_window) or DEFAULT_SILENT_WINDOW_SECONDS
+    cap = _positive_float(extend_cap)
+    base = float(win) * PROGRESS_INFLIGHT_FACTOR
+    if cap is None:
+        return base
+    return max(base, float(win) + 2.0 * float(cap))
+
+
 def silence_verdict(*, silent_elapsed: float, silent_window: float,
                     last_heartbeat_age: Optional[float] = None,
                     heartbeat_interval: Optional[float] = None,
                     process_alive: bool = False,
-                    extension_exhausted: bool = False) -> Dict[str, Any]:
+                    extension_exhausted: bool = False,
+                    last_tool_call_age: Optional[float] = None,
+                    last_reasoning_age: Optional[float] = None,
+                    progress_threshold: Optional[float] = None) -> Dict[str, Any]:
     try:
         win = float(silent_window)
     except (TypeError, ValueError):
@@ -458,7 +505,22 @@ def silence_verdict(*, silent_elapsed: float, silent_window: float,
     heartbeat_active = hb_age is not None and float(hb_age) <= hb * 1.5
     stdout_active = elapsed <= win
     liveness_active = bool(process_alive or heartbeat_active)
-    if extension_exhausted:
+    # 工具调用 / 推理事件是「进程存活但无 stdout」之外的真实推进信号：
+    # 二者只要有一个在阈值内，就证明执行流仍在工作，续期额度耗尽也不得判死。
+    # 缺失（旧引擎不上报该事件）时回落 process_alive + heartbeat 判据，不引入新误杀。
+    # 阈值由调用方按 ``progress_inflight_threshold`` 给出：它必须大于进程存活续期
+    # 的实际判死点，否则判死分支进入时 age 恒超阈值，progress_active 恒 False。
+    progress_active = False
+    if last_tool_call_age is not None or last_reasoning_age is not None:
+        thr = _positive_float(progress_threshold) or win
+        _tool = (float(last_tool_call_age) if last_tool_call_age is not None
+                 else float("inf"))
+        _reason = (float(last_reasoning_age) if last_reasoning_age is not None
+                   else float("inf"))
+        progress_active = _tool <= thr or _reason <= thr
+    if progress_active:
+        liveness_active = True
+    if extension_exhausted and not progress_active:
         # 进程/心跳只能有界续期：额度耗尽后不再算活跃（防无限续命）。
         liveness_active = False
     active = bool(stdout_active or liveness_active)
@@ -478,6 +540,9 @@ def silence_verdict(*, silent_elapsed: float, silent_window: float,
         "heartbeat_age": hb_age,
         "process_alive": bool(process_alive),
         "extension_exhausted": bool(extension_exhausted),
+        "progress_active": bool(progress_active),
+        "last_tool_call_age": last_tool_call_age,
+        "last_reasoning_age": last_reasoning_age,
     }
 
 

@@ -5,6 +5,8 @@ import os
 import time
 from typing import Any, Dict, Optional, Tuple
 
+from src.domains.runtime.engine.no_progress_policy import tier_no_progress_threshold
+
 #: 全局兜底超时（秒）——与旧硬编码 3600 保持一致，未配置路径行为不回退
 DEFAULT_TASK_TIMEOUT = 3600.0
 
@@ -19,10 +21,6 @@ DEFAULT_TIMEOUT_RETRIES = 1
 
 #: 重试前退避间隔（秒）
 DEFAULT_RETRY_BACKOFF_SEC = 30.0
-
-#: Issue #2793：running 无新日志/无进展超时自愈默认阈值（秒）。实测假死表现为
-#: 6 分钟仅 1 条日志后无产出；600s 不误伤常见长命令静默，且可按 skill/repo 调低。
-DEFAULT_NO_PROGRESS_TIMEOUT_SEC = 600.0
 
 #: Issue #2793：单任务无进展自动重派次数上限（与 timeout_retries 对齐，防雪崩）。
 #: Issue #3741 起 0 的语义是「不重派、命中即收口 failed(reason=no_progress)」——
@@ -297,7 +295,9 @@ def no_progress_timeout_sec(task: Dict[str, Any], cfg: Optional[Dict[str, Any]] 
     v = _positive_number(os.environ.get(_NO_PROGRESS_TIMEOUT_ENV))
     if v is not None:
         return v, f"env:{_NO_PROGRESS_TIMEOUT_ENV}"
-    return DEFAULT_NO_PROGRESS_TIMEOUT_SEC, "default"
+    # Issue #6792：显式配置全未命中时按任务类型分档（推理型 600s / 长耗时 2400s）；
+    # 未归类任务回落 600s，来源 token 为 "default"。
+    return tier_no_progress_threshold(task)
 
 
 def no_progress_retries(task: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None) -> int:

@@ -2890,6 +2890,8 @@ def self_reported_error_report_prefix(exit_code) -> str:
 
 def apply_self_reported_error_to_report(tid: str, exit_code, text: str = "",
                                         errors=None) -> str:
+    # #6791：可续跑进度快照由 executor 生成时并入 done.text（单一渲染点），
+    # 本函数原样保留 text，不再二次渲染或按子串去重，避免两处各拼一遍。
     take_task_term_cause(tid)
     prefix = self_reported_error_report_prefix(exit_code)
     if not prefix:

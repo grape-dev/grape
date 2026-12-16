@@ -46,6 +46,11 @@ from src.domains.runtime.engine.sandbox_resource import (
 
 # ===== 配置（可环境变量调优）=====
 
+# Issue #6831：统计口径单一来源。machine_health_detail 要把「窗口/计入终态/
+# 排除类别」原样回带给调用方，路由不得另写字面量；快照 SQL 与聚合也引用这里。
+_COUNTED_STATUSES = ("completed", "failed", "cancelled", "timeout_failed")
+_EXCLUDED_FAILURE_CATEGORIES = ("sandbox_resource",)
+
 _WINDOW_DAYS = int(os.environ.get("HEALTH_WINDOW_DAYS", "7"))
 _CACHE_TTL = int(os.environ.get("HEALTH_CACHE_TTL", "60"))
 # 健康分硬阈值：低于此值的机器在派发候选筛选阶段被过滤
@@ -316,20 +321,24 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
                 # completed 但非零退出 / 超时均不得计为成功（否则静默挂起引擎仍健康）。
                 # Issue #4888：failure_category 参与聚合，sandbox_resource（平台限流/资源
                 # 耗尽）不计入引擎失败。旧库未迁移缺该列时回退（category 视为空）。
+                # Issue #6831：回带 t.id（第 5 列，尾部追加以兼容旧形状），让
+                # last_failure_at 可定位到可枚举任务行。
+                _seg_ph = ",".join("?" for _ in _COUNTED_STATUSES)
                 try:
                     c.execute(
-                        "SELECT status, completed_at, exit_code, failure_category FROM agent_tasks "
+                        "SELECT status, completed_at, exit_code, failure_category, id "
+                        "FROM agent_tasks "
                         "WHERE runtime_id=? AND created_at >= ? "
-                        "AND status IN ('completed','failed','cancelled','timeout_failed') "
+                        f"AND status IN ({_seg_ph}) "
                         "ORDER BY completed_at DESC",
-                        (runtime_id, window))
+                        (runtime_id, window, *_COUNTED_STATUSES))
                 except Exception:
                     c.execute(
                         "SELECT status, completed_at, exit_code FROM agent_tasks "
                         "WHERE runtime_id=? AND created_at >= ? "
-                        "AND status IN ('completed','failed','cancelled','timeout_failed') "
+                        f"AND status IN ({_seg_ph}) "
                         "ORDER BY completed_at DESC",
-                        (runtime_id, window))
+                        (runtime_id, window, *_COUNTED_STATUSES))
                 rows = list(c.fetchall() or [])
                 c.execute(
                     "SELECT status FROM agent_tasks "
@@ -378,6 +387,7 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     failed_platform_effective = 0
     consec = 0
     last_failure_at = ""
+    last_failure_task_id = ""
     last_self_failure_at = ""
 
     def _is_failed(st_row, exit_row):
@@ -396,8 +406,11 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
         exit_row = raw[2] if len(raw) > 2 else None
         # Issue #4888：failure_category 参与聚合；旧库缺列时 len(raw) <= 3，category 视为空。
         category = str(raw[3] or "") if len(raw) > 3 else ""
-        _rows.append((st, comp_at, exit_row, category))
-        if category == "sandbox_resource":
+        # Issue #6831：task id 为尾部追加的第 5 列；旧形状（3/4 元组）缺失时为空，
+        # last_failure_at 仍透出，只是无法回溯到任务行。
+        task_id = raw[4] if len(raw) > 4 and raw[4] is not None else ""
+        _rows.append((st, comp_at, exit_row, category, task_id))
+        if category in _EXCLUDED_FAILURE_CATEGORIES:
             # 沙箱平台限流/资源耗尽不是引擎失败——不参与 total/failed/连败统计
             # （平台恢复后健康分立即回升，不占用失败预算）。
             # Issue #4848：单独计数透出，平台侧拒绝不静默丢弃。
@@ -420,14 +433,15 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     # rows 已按 completed_at DESC 排序：连续失败统计到第一个非失败为止
     # （与原 SQL `ORDER BY completed_at DESC LIMIT 50` 口径一致，最多看 50 条）。
     # sandbox_resource 行透明跳过（不打断连败链，也不增加连败计数）。
-    for idx, (st, comp_at, exit_row, category) in enumerate(_rows):
+    for idx, (st, comp_at, exit_row, category, task_id) in enumerate(_rows):
         if idx >= 50:
             break
-        if category == "sandbox_resource":
+        if category in _EXCLUDED_FAILURE_CATEGORIES:
             continue
         if _is_failed(st, exit_row):
             if not last_failure_at and comp_at:
                 last_failure_at = comp_at
+                last_failure_task_id = task_id
             consec += 1
         else:
             break
@@ -446,6 +460,7 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
         "failed_platform_effective": failed_platform_effective,
         "consecutive_failures": consec,
         "last_failure_at": last_failure_at,
+        "last_failure_task_id": last_failure_task_id,
         "last_self_failure_at": last_self_failure_at,
         "last_status": last_status or "",
         # Issue #6405：零有效交付计数（独立维度，不参与健康分公式）。
@@ -479,8 +494,11 @@ def _fetch_task_stats(runtime_id: int) -> dict:
     window = _to_sql_utc(_effective_window_start(runtime_id))
     decay = _decay_start()
     rows, last_status, zero_delivery = _snapshot_task_rows(runtime_id, window)
-    return _aggregate_task_rows(rows, decay, last_status=last_status,
-                                zero_delivery=zero_delivery)
+    stats = _aggregate_task_rows(rows, decay, last_status=last_status,
+                                 zero_delivery=zero_delivery)
+    # Issue #6831：透出本次实际使用的统计窗口起点（含重置赦免），供详情回带口径。
+    stats["window_start"] = window
+    return stats
 
 
 def _fetch_heartbeat(runtime_id: int) -> bool:
@@ -875,6 +893,21 @@ def _maybe_auto_reset_sandbox(runtime_id: int, stats: dict, heartbeat_alive: boo
     return _write_auto_reset(runtime_id, stats, score, probe_streak, reason)
 
 
+def _stats_caliber_fields(window_start: str = "") -> dict:
+    """Issue #6831：统计口径字段——窗口天数/实际起点、计入终态集合、整行排除的失败类别。
+
+    与 `_snapshot_task_rows` / `_aggregate_task_rows` 引用同一组常量，
+    详情路由只透传，不另立字面量。`window_start` 取本次快照实际使用的 SQL 窗口
+    （含健康分重置赦免），调用方不能据 `stats_window_days` 反推。
+    """
+    return {
+        "stats_window_days": _WINDOW_DAYS,
+        "stats_window_start": window_start or _to_sql_utc(_window_start()),
+        "counted_statuses": list(_COUNTED_STATUSES),
+        "excluded_failure_categories": list(_EXCLUDED_FAILURE_CATEGORIES),
+    }
+
+
 def _compute_and_persist(runtime_id: int) -> dict:
     """计算健康分并持久化到 DB + 更新内存缓存。返回健康度数据 dict。
 
@@ -967,11 +1000,14 @@ def _compute_and_persist(runtime_id: int) -> dict:
         "failure_rate": round(stats["failed"] / stats["total"], 4) if stats["total"] > 0 else 0.0,
         "last_status": stats["last_status"],
         "last_failure_at": stats.get("last_failure_at", ""),
+        # Issue #6831：连败链首个失败行 id，供 last_failure_at 回溯到可枚举任务行。
+        "last_failure_task_id": stats.get("last_failure_task_id", ""),
         "heartbeat_alive": heartbeat_alive,
         "window_days": _WINDOW_DAYS,
         "failure_decay_hours": _FAILURE_DECAY_HOURS,
         "updated_at": _utcnow().isoformat(),
     }
+    data.update(_stats_caliber_fields(stats.get("window_start", "")))
     data.update(_derive_health_flag(data))
     data.update(_session_fields(runtime_id))
     # 平台侧拒绝计数变化时留一条可检索日志（不逐轮刷屏：值未变不再打）。
@@ -1106,8 +1142,11 @@ def _score_row_to_dict(runtime_id: int, row, cols=_SCORE_READ_COLS) -> dict:
         "updated_at": raw.get("updated_at") or "",
         "failed_tasks_effective": int(raw.get("failed_tasks_effective") or 0),
         "last_failure_at": raw.get("last_failure_at") or "",
+        # Issue #6831：读档未持久化任务 id（详情走 force_refresh 现算回带）。
+        "last_failure_task_id": "",
         "zero_delivery_tasks": int(raw.get("zero_delivery_tasks") or 0),
     }
+    data.update(_stats_caliber_fields())
     data.update(_derive_health_flag(data))
     data.update(_session_fields(runtime_id))
     return data
@@ -1352,6 +1391,7 @@ def _empty_score(runtime_id: int) -> dict:
         "failure_decay_hours": _FAILURE_DECAY_HOURS,
         "updated_at": _utcnow().isoformat(),
     }
+    data.update(_stats_caliber_fields())
     data.update(_derive_health_flag(data))
     data.update(_session_fields(runtime_id))
     return data
