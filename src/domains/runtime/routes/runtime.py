@@ -6297,6 +6297,10 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
                     _updated = 0
                     log.warning(f"kill writeback to runtime failed for {sandbox_id}: {_e}")
                 if not _updated:
+                    # 平台箱已销毁、台账未回写：破坏性动作确已发生，此分支自证留痕，
+                    # 否则事后只剩 500 响应文本，事件链与孤儿清扫对不上账。
+                    _log_kill_event("killed_ledger_writeback_failed",
+                                    {"provider": provider_name})
                     _msg = (f"provider killed sandbox {sandbox_id} but ledger row "
                             f"update failed in runtime domain")
                     raise HTTPException(status_code=500, detail={"code": 500, "message": _msg})
@@ -6320,6 +6324,9 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
     except HTTPException:
         raise
     except Exception as e:
+        # 平台调用抛错时箱是否已销毁未知，同属破坏性路径：留一条 kill_error 事件，
+        # 供事后按 sandbox_id 与平台侧对账（异常原文沿用既有 warning 的写法）。
+        _log_kill_event("kill_error", {"error": str(e)[:200]})
         log.warning(f"kill cloud sandbox {sandbox_id} failed: {e}")
         raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
 

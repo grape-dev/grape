@@ -386,3 +386,64 @@ def test_cloud_sandbox_kill_success_logs_event(monkeypatch, caplog):
     assert len(events) == 1, f"实杀应恰一条事件，实际 {events}"
     assert events[0]["status"] == "killed"
     assert events[0]["provider"] == "cubesandbox"
+
+
+def test_cloud_sandbox_kill_destroyed_but_writeback_failed_logs_event(
+        monkeypatch, caplog):
+    """平台已销毁、台账回写失败（500）也必须留痕：破坏性动作已发生。"""
+    import logging
+    caplog.set_level(logging.INFO, logger="devops-bot")
+    monkeypatch.setattr(
+        rt, "_fetch_across_domains_with_hit",
+        lambda sql, params, domains: ([("cubesandbox", "stale", "", "")], "runtime"))
+
+    class _Provider:
+        def kill_sandbox(self, sandbox_id):
+            return True
+
+    class _Registry:
+        def get(self, name):
+            return lambda *a, **k: _Provider()
+
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.sandbox.backends.default_registry",
+        lambda: _Registry())
+    monkeypatch.setattr(
+        rt, "_mark_sandbox_killed_on_domain", lambda domain, sid, now: 0)
+
+    resp = _client(rt.router).delete("/api/runtime/cloud-sandboxes/sbx-6994")
+
+    assert resp.status_code == 500, resp.text
+    events = _kill_events(caplog)
+    assert len(events) == 1, f"已销毁未回写应恰一条事件，实际 {events}"
+    assert events[0]["status"] == "killed_ledger_writeback_failed"
+    assert events[0]["provider"] == "cubesandbox"
+
+
+def test_cloud_sandbox_kill_platform_error_logs_event(monkeypatch, caplog):
+    """平台 kill 抛错（箱是否销毁未知）也必须留痕，供按 sandbox_id 对账。"""
+    import logging
+    caplog.set_level(logging.INFO, logger="devops-bot")
+    monkeypatch.setattr(
+        rt, "_fetch_across_domains_with_hit",
+        lambda sql, params, domains: ([("cubesandbox", "stale", "", "")], "runtime"))
+
+    class _Provider:
+        def kill_sandbox(self, sandbox_id):
+            raise RuntimeError("provider timeout")
+
+    class _Registry:
+        def get(self, name):
+            return lambda *a, **k: _Provider()
+
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.sandbox.backends.default_registry",
+        lambda: _Registry())
+
+    resp = _client(rt.router).delete("/api/runtime/cloud-sandboxes/sbx-6994")
+
+    assert resp.status_code == 500, resp.text
+    events = _kill_events(caplog)
+    assert len(events) == 1, f"平台抛错应恰一条事件，实际 {events}"
+    assert events[0]["status"] == "kill_error"
+    assert "provider timeout" in events[0]["error"]
