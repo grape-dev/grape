@@ -108,9 +108,13 @@ def _binding_labels(items: list[dict]) -> list[dict]:
 
 @router.get("/overview")
 def overview(user: dict = Depends(require_admin)):
-    caps = _rows("SELECT COUNT(*) AS n FROM grape_t_auth_capability")[0]["n"]
-    bundles = _rows("SELECT COUNT(*) AS n FROM grape_t_auth_bundle")[0]["n"]
-    active = _rows("SELECT COUNT(*) AS n FROM grape_t_auth_binding WHERE status='active'")[0]["n"]
+    caps = _rows("SELECT COUNT(*) AS n FROM grape_t_auth_capability WHERE domain <> 'platform'")[0]["n"]
+    bundles = _rows("SELECT COUNT(*) AS n FROM grape_t_auth_bundle WHERE code NOT LIKE 'platform-%'")[0]["n"]
+    active = _rows(
+        "SELECT COUNT(*) AS n FROM grape_t_auth_binding b"
+        " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+        " WHERE b.status='active' AND b.scope_ref <> 'platform' AND u.code NOT LIKE 'platform-%'"
+    )[0]["n"]
     subjects = _rows("SELECT COUNT(*) AS n FROM grape_t_auth_subject WHERE status='active'")[0]["n"]
     return {
         "mode": os.environ.get("GRAPE_AUTHZ_MODE", "off"),
