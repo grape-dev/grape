@@ -6251,15 +6251,28 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
     #   平台旧箱可能仍存活 → 继续走平台 kill。
     # - orphaned：凭据吊销后 provider_id 已清零，平台箱可能仍活着却无凭据可调；台账行
     #   保留即用户去平台手动清理的对账依据 → 回 409 可区分语义，不伪「已杀」。
+    # QA C3 整改（arch-gate C3-1，2026-12-16）：kill 是破坏性终态操作，幂等命中与
+    # 实际生效都必须留结构化事件痕（engine_change_event 同风格，JSON 单行可检索）。
+    # 幂等分支原先直接 return、连应用日志都没有，事后对账链路断裂。
+    def _log_kill_event(status: str, extra: "dict | None" = None):
+        _ev = {"sandbox_id": sandbox_id, "status": status, "state": state,
+               "actor": str(user.get("id", ""))}
+        if extra:
+            _ev.update(extra)
+        log.info("sandbox_kill_event: " + json.dumps(_ev, ensure_ascii=False))
+
     if state in ABNORMAL_TERMINAL_SANDBOX_STATES:
+        _log_kill_event("already_killed")
         return {"status": "already_killed", "state": state}
     if state in KILL_RETRY_SANDBOX_STATES:
+        _log_kill_event("kill_pending")
         return {
             "status": "kill_pending",
             "state": state,
             "message": "previous kill attempt failed; retry is owned by the sandbox orphan sweep",
         }
     if state == "orphaned":
+        _log_kill_event("not_killable", {"reason": "provider credential revoked"})
         raise HTTPException(status_code=409, detail={
             "code": 409, "status": "not_killable", "state": state,
             "message": "provider credential revoked; platform sandbox cleanup is manual",
@@ -6289,6 +6302,7 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
                     _msg = (f"provider killed sandbox {sandbox_id} but ledger row "
                             f"update failed in runtime domain")
                     raise HTTPException(status_code=500, detail={"code": 500, "message": _msg})
+                _log_kill_event("killed", {"provider": provider_name})
                 return {"status": "killed"}
             # [Issue #4453 S-C5] 强杀失败必须回写台账：state='kill_failed' +
             # kill_attempts+1 + last_refresh_at 刷新。此前这里直接返回 kill_failed，
@@ -6301,6 +6315,7 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
             if not _written:
                 log.warning(f"kill_failed writeback missed ledger row for {sandbox_id} "
                             f"(runtime domain)")
+            _log_kill_event("kill_failed", {"kill_attempts_updated": bool(_written)})
             return {"status": "kill_failed",
                     "kill_attempts_updated": bool(_written)}
         raise HTTPException(status_code=500, detail={"code": 500, "message": "provider has no kill_sandbox method"})

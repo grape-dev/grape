@@ -91,10 +91,12 @@ def test_claim_v2_expected_task_mismatch_returns_idle_envelope(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_shared_credentials_delete_is_idempotent(monkeypatch):
-    """凭据不存在时删除仍回 200，且只读不写。"""
+    """凭据不存在时删除仍回 200，业务面只读不写（审计留痕走 log_audit 通道，
+    arch-gate C3-1 整改后审计写入经同一进程库连接，故此处钉死记录器隔离业务断言）。"""
     fake = _DB(row=None)
     monkeypatch.setattr("src.kernel.session_manager.db", fake)
     monkeypatch.setattr("src.kernel.session_manager.db_lock", contextlib.nullcontext())
+    calls = _audit_recorder(monkeypatch)
 
     resp = _client(settings_routes.router).delete(
         "/api/settings/llm-credentials/repo/missing-cred")
@@ -105,6 +107,12 @@ def test_shared_credentials_delete_is_idempotent(monkeypatch):
     assert fake.sink, "应至少执行一次存在性查询"
     verbs = {sql.split()[0].upper() for sql, _ in fake.sink if sql.split()}
     assert verbs == {"SELECT"}, f"删除不存在凭据只允许读，实际语句 {verbs}"
+    assert calls, "幂等命中必须写审计留痕（arch-gate C3-1）"
+    _args, _kwargs = calls[0]
+    assert _args[0] == "repo_llm_credential_deleted"
+    assert _kwargs.get("detail", {}).get("cred_id") == "missing-cred"
+    assert _kwargs.get("detail", {}).get("deleted") is False
+    assert "api_key" not in str(_kwargs.get("detail"))
 
 
 # ---------------------------------------------------------------------------
@@ -242,3 +250,139 @@ def test_undeclared_method_on_shared_credential_delete_still_405():
     c = _client(settings_routes.router)
     # 共享凭据删除只声明 DELETE；POST 该路径必须 405。
     assert c.post("/api/settings/llm-credentials/repo/missing-cred").status_code == 405
+
+# ---------------------------------------------------------------------------
+# arch-gate C3-1（2026-12-16）：破坏性终态操作的审计/事件留痕
+# 审计断言走 monkeypatch 记录器（同 test_llm_credential_user_toggle 口径）；
+# kill 侧结构化事件用 caplog 按 "sandbox_kill_event:" 前缀捕获。
+# ---------------------------------------------------------------------------
+
+def _audit_recorder(monkeypatch):
+    from src.domains.mgmt.auth import audit as _audit
+    calls = []
+    monkeypatch.setattr(_audit, "log_audit",
+                        lambda *a, **k: calls.append((a, k)))
+    return calls
+
+
+def test_shared_credentials_delete_real_row_writes_audit(monkeypatch):
+    """实删分支必须写审计：deleted=True + repo_key 归属可追责。"""
+    fake = _DB(row=("gitcode:owner/repo",))
+    monkeypatch.setattr("src.kernel.session_manager.db", fake)
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", contextlib.nullcontext())
+    monkeypatch.setattr(settings_routes, "_require_repo_llm_admin",
+                        lambda repo_key, user: None)
+    calls = _audit_recorder(monkeypatch)
+
+    resp = _client(settings_routes.router).delete(
+        "/api/settings/llm-credentials/repo/cred-c3")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["deleted"] is True
+    assert fake.committed is True
+    assert calls, "实删必须写审计留痕（arch-gate C3-1）"
+    args, kwargs = calls[0]
+    assert args[0] == "repo_llm_credential_deleted"
+    assert kwargs.get("detail", {}).get("deleted") is True
+    assert kwargs.get("detail", {}).get("repo_key") == "gitcode:owner/repo"
+    assert "api_key" not in str(kwargs.get("detail"))
+
+
+def _kill_events(caplog):
+    import json as _json
+    out = []
+    for rec in caplog.records:
+        msg = rec.getMessage()
+        if msg.startswith("sandbox_kill_event: "):
+            out.append(_json.loads(msg.split(": ", 1)[1]))
+    return out
+
+
+@pytest.mark.parametrize("state,expected_status", [
+    ("killed", "already_killed"),
+    ("lost", "already_killed"),
+    ("kill_failed", "kill_pending"),
+])
+def test_cloud_sandbox_kill_idempotent_branches_log_event(
+        monkeypatch, caplog, state, expected_status):
+    """幂等分支（already_killed / kill_pending）原先零日志，必须各落一条结构化事件。"""
+    import logging
+    caplog.set_level(logging.INFO, logger="devops-bot")
+    monkeypatch.setattr(
+        rt, "_fetch_across_domains_with_hit",
+        lambda sql, params, domains: ([("cubesandbox", state, "", "")], "runtime"))
+
+    def _forbidden(*_a, **_k):
+        raise AssertionError("idempotent branch must not reach the platform kill path")
+
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.sandbox.backends.default_registry", _forbidden)
+    monkeypatch.setattr(rt, "_mark_sandbox_killed_on_domain", _forbidden)
+    monkeypatch.setattr(rt, "_write_kill_failed_runtime_only", _forbidden)
+
+    resp = _client(rt.router).delete("/api/runtime/cloud-sandboxes/sbx-6994")
+
+    assert resp.status_code == 200, resp.text
+    events = _kill_events(caplog)
+    assert len(events) == 1, f"幂等分支应恰一条事件，实际 {events}"
+    assert events[0]["status"] == expected_status
+    assert events[0]["sandbox_id"] == "sbx-6994"
+    assert events[0]["state"] == state
+    assert events[0]["actor"] == "1"
+
+
+def test_cloud_sandbox_kill_orphaned_409_logs_event(monkeypatch, caplog):
+    """orphaned 409 拒杀也必须留痕（凭据吊销后的手动清理对账依据）。"""
+    import logging
+    caplog.set_level(logging.INFO, logger="devops-bot")
+    monkeypatch.setattr(
+        rt, "_fetch_across_domains_with_hit",
+        lambda sql, params, domains: ([("cubesandbox", "orphaned", "", "")], "runtime"))
+
+    def _forbidden(*_a, **_k):
+        raise AssertionError("orphaned sandbox must not reach the platform kill path")
+
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.sandbox.backends.default_registry", _forbidden)
+    monkeypatch.setattr(rt, "_mark_sandbox_killed_on_domain", _forbidden)
+    monkeypatch.setattr(rt, "_write_kill_failed_runtime_only", _forbidden)
+
+    resp = _client(rt.router).delete("/api/runtime/cloud-sandboxes/sbx-6994")
+
+    assert resp.status_code == 409, resp.text
+    events = _kill_events(caplog)
+    assert len(events) == 1, f"409 拒杀应恰一条事件，实际 {events}"
+    assert events[0]["status"] == "not_killable"
+    assert events[0]["state"] == "orphaned"
+
+
+def test_cloud_sandbox_kill_success_logs_event(monkeypatch, caplog):
+    """平台实杀成功路径必须落 killed 事件（provider 归因）。"""
+    import logging
+    caplog.set_level(logging.INFO, logger="devops-bot")
+    monkeypatch.setattr(
+        rt, "_fetch_across_domains_with_hit",
+        lambda sql, params, domains: ([("cubesandbox", "stale", "", "")], "runtime"))
+
+    class _Provider:
+        def kill_sandbox(self, sandbox_id):
+            return True
+
+    class _Registry:
+        def get(self, name):
+            return lambda *a, **k: _Provider()
+
+    monkeypatch.setattr(
+        "src.domains.runtime.agents.sandbox.backends.default_registry",
+        lambda: _Registry())
+    monkeypatch.setattr(
+        rt, "_mark_sandbox_killed_on_domain", lambda domain, sid, now: 1)
+
+    resp = _client(rt.router).delete("/api/runtime/cloud-sandboxes/sbx-6994")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "killed"
+    events = _kill_events(caplog)
+    assert len(events) == 1, f"实杀应恰一条事件，实际 {events}"
+    assert events[0]["status"] == "killed"
+    assert events[0]["provider"] == "cubesandbox"

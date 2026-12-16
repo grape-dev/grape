@@ -5781,16 +5781,30 @@ def toggle_repo_llm_credential(cred_id: str, body: dict, user: dict = Depends(re
 def delete_repo_llm_credential(cred_id: str, user: dict = Depends(require_no_session_token)):
     """删除仓库共享 LLM 凭据。不存在即成功（删除天然幂等，不新建任何记录）。"""
     from src.kernel.session_manager import db, db_lock
+    _deleted, _repo_key = False, ""
     with db_lock:
         c = db.cursor()
         row = c.execute("SELECT repo_key FROM grape_t_repo_llm_credentials WHERE id=?", (cred_id,)).fetchone()
         if not row:
             # 目标已不存在：等价于删除完成。管理员校验无从绑定仓库，且无记录可删/可写。
-            return {"message": "已删除", "id": cred_id, "deleted": False}
-        _require_repo_llm_admin(row[0], user)
-        c.execute("DELETE FROM grape_t_repo_llm_credentials WHERE id=?", (cred_id,))
-        db.commit()
-    return {"message": "已删除", "id": cred_id, "deleted": True}
+            _deleted = False
+        else:
+            _require_repo_llm_admin(row[0], user)
+            _repo_key = row[0] or ""
+            c.execute("DELETE FROM grape_t_repo_llm_credentials WHERE id=?", (cred_id,))
+            db.commit()
+            _deleted = True
+    # QA C3 整改（arch-gate C3-1，2026-12-16）：破坏性写操作（实删与幂等命中）都必须
+    # 留审计痕——同族 llm_credential_toggle / runtime_credential_revoked 口径；detail 只记
+    # cred_id/repo_key/deleted，不落密钥。审计失败不阻断主路径。锁外调用（log_audit 自取锁）。
+    try:
+        from src.domains.mgmt.auth import audit as _auth_audit
+        _auth_audit.log_audit(
+            "repo_llm_credential_deleted", user_id=user["id"],
+            detail={"cred_id": str(cred_id), "repo_key": _repo_key, "deleted": _deleted})
+    except Exception as _audit_e:
+        log.warning(f"repo llm credential delete audit failed: {_audit_e}")
+    return {"message": "已删除", "id": cred_id, "deleted": _deleted}
 
 
 @router.post("/llm-credentials", operation_id="settings_llm_credential_create", summary="Create LLM credential", description="Save LLM API key (encrypted). One credential per engine_type per user.")
