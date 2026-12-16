@@ -15,6 +15,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc g++ git curl ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
+# Issue #7034：钉死基镜像 python3 下限（任务会话默认解释器需 >= 3.12，仓库源码用 PEP 604 语法）。
+# 与既有 codegraph 自断言同风格：失败仅 warning，不阻断构建；CLI 下限由随包轮子/安装段承载，
+# 镜像内无 grape CLI 安装层，故不在此断言 CLI。
+RUN python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' \
+    || echo "warning: base python3 below 3.12; session toolchain baseline drift"
+
 # Python 依赖（Issue #699 Phase 0: pyproject.toml replaces requirements.txt）
 # 安装全部可选依赖（mysql + obs + im），生产部署需全部功能
 COPY pyproject.toml .
