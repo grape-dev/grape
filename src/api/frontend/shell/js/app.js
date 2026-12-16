@@ -721,13 +721,15 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var _splitPinned = _partitionSidebarPinned(repos);
     var pinned = _splitPinned.pinned;
     var grouped = _splitPinned.grouped;
-    var orgRepos = [];
+    var _orgProjects = [];
     var normal = [];
     var externalRepos = [];
     grouped.forEach(function(r) {
       var scope = r.repo_scope || (r.org_id ? 'org' : 'personal');
-      if (scope === 'org') orgRepos.push(r);
-      else if (scope === 'external') externalRepos.push(r);
+      if (scope === 'org') {
+        if (_isOrgRepo(r)) _orgProjects.push(r);
+        else normal.push(r);
+      } else if (scope === 'external') externalRepos.push(r);
       else normal.push(r);
     });
     var html = '';
@@ -746,7 +748,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           var _ownerPin = String(r.full_name || '').split('/')[0] || '';
           var _orgNamePin = String(r.org_name || '').trim();
           var _prefixPin = _orgNamePin || _ownerPin;
-          _labelPin = r.full_name || _prefixPin;
+          _labelPin = _prefixPin + ' / ' + (I18N.t('app.repo.org_project') || '组织项目');
         } else {
           _labelPin = r.full_name;
         }
@@ -756,16 +758,15 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       });
       html += '</optgroup>';
     }
-    if (orgRepos.length) {
-      html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织仓库') + '">';
-      orgRepos.forEach(function(r) {
+    if (_orgProjects.length) {
+      html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织') + '">';
+      _orgProjects.forEach(function(r) {
         var selected = current && current.fullName === r.full_name ? ' selected' : '';
-        // 组织项目：隐藏具体仓库名（用户口径），但前缀优先用组织名区分多个组织；
-        // 组织名缺失时回落 owner。形如：github-g-test / 组织项目
+        // 组织自动仓库就是组织项目入口；关联仓库仍按真实仓库名展示。
         var _owner = String(r.full_name || '').split('/')[0] || '';
         var _orgName = String(r.org_name || '').trim();
         var _prefix = _orgName || _owner;
-        var _orgLabel = r.full_name || _prefix;
+        var _orgLabel = _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目');
         html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
           + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
           + _escOpt(_orgLabel) + '</option>';
@@ -782,10 +783,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var order = (window.__REPO_PLATFORMS__ || []).map(function(x) { return x && x.provider; })
       .filter(function(k) { return k && groups[k]; });
     Object.keys(groups).forEach(function(k) { if (order.indexOf(k) < 0) order.push(k); });
+    var _ctxForGroup = _orgContext();
     order.forEach(function(p) {
       var list = groups[p];
       if (!list || !list.length) return;
-      html += '<optgroup label="' + _escOpt((I18N.t('app.repo.personal_group') || '个人仓') + ' / ' + platformLabelOf(p)) + '">';
+      var _groupLabel = (_ctxForGroup.isPersonal
+        ? (I18N.t('app.repo.personal_group') || '个人仓') + ' / ' : '') + platformLabelOf(p);
+      html += '<optgroup label="' + _escOpt(_groupLabel) + '">';
       list.forEach(function(r) {
         // 同名仓可能同时托管在多个平台：下拉的 value 必须唯一，否则两个同名项的 value 相同，
         // 浏览器把 sel.value = 'o/r' 解析成「第一个同名项」，选中另一个平台后立刻被打回，
