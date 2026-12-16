@@ -66,18 +66,22 @@ def test_ensure_does_not_clobber_absent_path(fake_probe):
 
 
 def test_probe_failure_degrades_without_raising(monkeypatch):
-    """npm 探测抛错只回落空目录，装配不抛异常。"""
+    """npm 探测抛错只回落空目录，装配不抛异常；失败不固化，下次装配重探测。"""
     monkeypatch.setattr(npm, "_probe_cache", {"resolved": False, "bin_dir": ""})
+    calls = {"n": 0}
 
     def _boom(*a, **k):
+        calls["n"] += 1
         raise OSError("npm missing")
 
     monkeypatch.setattr(npm.subprocess, "run", _boom)
     assert npm._npm_global_bin_dir() == ""
+    assert npm._probe_cache["resolved"] is False
 
     env = {"PATH": "/usr/bin"}
     assert npm.ensure_npm_global_bin_on_path(env) == ""
     assert env["PATH"] == "/usr/bin"
+    assert calls["n"] == 2, "探测失败被固化，后续装配不再重试"
 
 
 def test_self_check_warns_on_missing_declared_cli(tmp_path, monkeypatch, caplog):
@@ -90,12 +94,35 @@ def test_self_check_warns_on_missing_declared_cli(tmp_path, monkeypatch, caplog)
     }), encoding="utf-8")
     monkeypatch.setattr(npm.shutil, "which",
                         lambda name, path=None: None if name == "openspec" else "/usr/bin/" + name)
+    monkeypatch.setattr(npm, "_npm_global_bin_dir", lambda: "/opt/npm-global/bin")
 
     env = {"PATH": "/usr/bin"}
     with caplog.at_level(logging.WARNING):
         missing = npm.check_declared_global_clis(env, cwd=str(tmp_path), label="[t] ")
     assert missing == ["openspec"]
     assert any("PATH 缺 npm 全局 bin" in r.message for r in caplog.records)
+
+
+def test_self_check_distinguishes_missing_dir_from_missing_command(tmp_path, monkeypatch, caplog):
+    """bin 目录已在 PATH、命令只是未安装时，告警不得归因于 PATH 缺目录。"""
+    (tmp_path / "package.json").write_text(json.dumps({
+        "scripts": {"check": "openspec validate"}
+    }), encoding="utf-8")
+    monkeypatch.setattr(npm.shutil, "which", lambda name, path=None: None)
+    monkeypatch.setattr(npm, "_npm_global_bin_dir", lambda: "/opt/npm-global/bin")
+
+    env = {"PATH": "/opt/npm-global/bin:/usr/bin"}
+    with caplog.at_level(logging.WARNING):
+        assert npm.check_declared_global_clis(env, cwd=str(tmp_path)) == ["openspec"]
+    messages = [r.message for r in caplog.records]
+    assert any("已在 PATH" in m for m in messages)
+    assert not any("PATH 缺 npm 全局 bin" in m for m in messages)
+
+
+def test_declared_cli_whitelist_is_case_insensitive():
+    """GRAPE_REQUIRED_CLIS 里的 npm 大小写变体都按白名单剔除，不误报缺失。"""
+    names = npm._declared_global_clis({"GRAPE_REQUIRED_CLIS": "NPM openSpec"}, cwd="")
+    assert names == ["openSpec"]
 
 
 def test_self_check_noop_without_declaration(tmp_path, caplog):

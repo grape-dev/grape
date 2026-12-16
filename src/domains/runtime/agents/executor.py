@@ -1609,7 +1609,7 @@ def _publish_auth_ready(env: dict, *, cwd: str = "", file_channel: bool = False,
     try:
         finalize_agent_path(env, cwd=cwd, label=label)
     except Exception as _np_e:  # noqa: BLE001 - PATH 收口失败不得中断凭据发布
-        log.debug(f"{label}agent PATH finalize skipped: {type(_np_e).__name__}: {_np_e}")
+        log.warning(f"{label}agent PATH finalize skipped: {type(_np_e).__name__}: {_np_e}")
     env.pop("GRAPE_AUTH_READY", None)
     env.pop("GRAPE_AUTH_FILE", None)
     if file_channel:

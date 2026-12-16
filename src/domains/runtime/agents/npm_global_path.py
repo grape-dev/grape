@@ -10,8 +10,8 @@ worktree 首次 `npm run build:test` 在 check:specs-strict 阶段必红，需�
 
 - 目录来源：运行时探测 `npm prefix -g`，不写死路径（worker 上 node 前缀随
   系统包 / nvm / 容器镜像而变）；POSIX 取 `<prefix>/bin`，Windows 取 `<prefix>`。
-- 探测在装配所在主机执行并进程内缓存一次；失败只记 debug、降级跳过注入，
-  绝不让会话启动失败。
+- 探测在装配所在主机执行并进程内缓存成功结果；失败不缓存（下一任务重探测）、
+  记 warning 并降级跳过注入，绝不让会话启动失败。
 - 注入只在目录缺席时前置，已有条目顺序不变、重复装配不叠加。
 - 自检对象来自工作区 `package.json` 脚本的段首命令或显式声明；无声明则不作检查。
 """
@@ -54,11 +54,14 @@ def _npm_global_bin_dir() -> str:
 
     探测只读：不安装 npm、不改 npm 前缀。stdout 取最后一个非空行以防 npm 在
     stdout 前置提示；stderr 丢弃（npm 自身告警不淹没装配日志）。
+
+    只缓存成功结果：worker 长驻，一次瞬时失败（npm 暂不可用、PATH 未就绪）若与
+    「成功」共用 resolved 位，会让注入在整个进程生命周期内静默失效，正是本单要
+    修的那类故障。
     """
     with _probe_lock:
         if _probe_cache["resolved"]:
             return _probe_cache["bin_dir"]
-        candidate = ""
         try:
             if os.name == "nt":
                 cmd = ["cmd", "/c", "npm", "prefix", "-g"]
@@ -69,12 +72,19 @@ def _npm_global_bin_dir() -> str:
                 timeout=_PROBE_TIMEOUT_SECONDS, check=False, text=True,
             )
             lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-            if proc.returncode == 0 and lines:
-                prefix = lines[-1]
-                candidate = prefix if os.name == "nt" else os.path.join(prefix, "bin")
+            if proc.returncode != 0 or not lines:
+                log.warning(
+                    f"npm global bin probe failed: returncode={proc.returncode}, "
+                    f"stdout_empty={not lines}（下次装配重试）"
+                )
+                return ""
+            prefix = lines[-1]
+            candidate = prefix if os.name == "nt" else os.path.join(prefix, "bin")
         except (OSError, subprocess.SubprocessError) as exc:
-            log.debug(f"npm global bin probe skipped: {type(exc).__name__}: {exc}")
-            candidate = ""
+            log.warning(
+                f"npm global bin probe skipped: {type(exc).__name__}: {exc}（下次装配重试）"
+            )
+            return ""
         _probe_cache["bin_dir"] = candidate
         _probe_cache["resolved"] = True
         return candidate
@@ -127,7 +137,7 @@ def _declared_global_clis(env: dict, cwd: str) -> list:
 
     raw_decl = env.get("GRAPE_REQUIRED_CLIS") if isinstance(env, dict) else ""
     for name in re.split(r"[,\s]+", raw_decl or ""):
-        if _CLI_NAME.match(name) and name not in _NON_GLOBAL_COMMANDS:
+        if _CLI_NAME.match(name) and name.lower() not in _NON_GLOBAL_COMMANDS:
             _add(name)
 
     if not cwd:
@@ -189,9 +199,15 @@ def check_declared_global_clis(env: dict, cwd: str = "", label: str = "") -> lis
         return []
     missing = [name for name in declared if shutil.which(name, path=path) is None]
     if missing:
-        bin_dir = _npm_global_bin_dir() or "未探到"
+        bin_dir = _npm_global_bin_dir()
+        if not bin_dir:
+            reason = "未探测到 npm 全局 bin 目录"
+        elif any(_same_dir(entry, bin_dir) for entry in _path_entries(path)):
+            reason = f"npm 全局 bin（{bin_dir}）已在 PATH，但声明的全局命令不可执行"
+        else:
+            reason = f"PATH 缺 npm 全局 bin（{bin_dir}）"
         log.warning(
-            f"{label}PATH 缺 npm 全局 bin（{bin_dir}）：声明的全局命令不可执行 {missing}；"
+            f"{label}{reason}：命令未安装或不可执行 {missing}；"
             f"请检查 npm 全局安装与 PATH 装配（不阻断任务）"
         )
     return missing
