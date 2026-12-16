@@ -4394,12 +4394,16 @@ def cancel_issue_task(repo_key: str, issue_number: int):
     return affected
 
 def resume_issue_task(repo_key: str, issue_number: int):
-    """Issue 评论恢复任务"""
+    """会话内「恢复任务」状态收口（cancelled/failed → active）。
+
+    Issue 评论 ``/resume`` 与卡片恢复按钮已改为共用 ``issue_resume_core``（置
+    processing 并续派）；此处仅服务会话通道，不负责续派。
+    """
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
             "UPDATE issue SET status='active', completed_reason=NULL, completed_at=NULL "
-            "WHERE repo_key=? AND issue_number=? AND status='cancelled'",
+            "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
             (repo_key, issue_number))
         affected = c.rowcount
         _rt_db.commit()

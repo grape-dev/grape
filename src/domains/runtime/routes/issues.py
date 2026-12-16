@@ -3496,9 +3496,14 @@ async def cancel_issue(issue_id: int, user: dict = Depends(require_no_session_to
 
 @router.post("/{issue_id}/resume", operation_id="issues_resume", summary="Resume cancelled or failed issue", description="Resumes a cancelled or failed requirement from its last completed stage.")
 async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
-    """恢复已取消或失败的需求：回到最后完成节点继续流转（Issue #4238 放开 failed）。"""
-    from src.api.session_store import get_issue_stage
-    from src.kernel.session_manager import db, db_lock
+    """恢复已取消或失败的需求：回到最后完成节点继续流转（Issue #4238 放开 failed）。
+
+    恢复主体在 ``issue_resume_core``（评论 ``/resume`` 共用同一实现）；同步核心含 5s
+    urlopen，必须 ``to_thread`` 执行，不能在事件循环里裸跑。
+    """
+    from src.domains.runtime.issue_resume import issue_resume_core
+
+    from src.kernel.session_manager import db_lock
     with db_lock:
         c = _rt_db.cursor()
         c.execute("SELECT status, repo_key, issue_number FROM issue WHERE id=? AND (user_id=? OR user_id=0)",
@@ -3509,86 +3514,8 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
         status, repo_key, issue_number = row[0], row[1], row[2]
         if status not in ('cancelled', 'failed'):
             raise HTTPException(status_code=400, detail={"code": 400, "message": "仅已取消或失败的需求可恢复"})
-        # Issue #1741：同一 repo_key+issue_number 多行全量幂等恢复（只改状态，不插入新卡，
-        # 避免恢复后产生重复卡片）。
-        # Issue #4238：failed 与 cancelled 同走恢复入口，恢复后回到 processing 并重派。
-        if repo_key and issue_number:
-            c.execute(
-                "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
-                (repo_key, issue_number))
-        else:
-            c.execute(
-                "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL WHERE id=?",
-                (issue_id,))
-        _rt_db.commit()
-    _issue_id = f"#{issue_number}" if issue_number else ""
-    if _issue_id:
-        from src.api.event_store import get_events
-        _events = get_events(repo_key, issue_id=_issue_id, limit=50)
-        _last_completed_agent = ""
-        for _e in reversed(_events):
-            if _e.get("status") == "completed" and _e.get("agent_type"):
-                _last_completed_agent = _e["agent_type"]
-                break
-        from src.api.pipeline_config import get_pipeline_config
-        from src.api.session_store import get_issue_scene
-        _scene_tuple = get_issue_scene(repo_key, _issue_id)
-        _scene_id = (_scene_tuple[0] if _scene_tuple and _scene_tuple[0] else "") or "default"
-        _pipe_cfg = get_pipeline_config(_scene_id, repo_key=repo_key)
-        _nodes = (_pipe_cfg or {}).get("nodes", [])
-        _resume_stage = ""
-        if _last_completed_agent:
-            for _n in _nodes:
-                if _n.get("id") == _last_completed_agent:
-                    _resume_stage = _n.get("next", "")
-                    break
-        if not _resume_stage:
-            _resume_stage = _nodes[0].get("id", "vod") if _nodes else "vod"
-        if _resume_stage and _resume_stage not in ("done", ""):
-            from src.api.session_store import set_issue_stage
-            set_issue_stage(repo_key, _issue_id, _resume_stage, "resume")
-            try:
-                import urllib.request, json as _json
-                # Issue #1858：恢复续办走 A2A 控制面基址（含可选网关 /a2a 前缀）。
-                from src.kernel.prompt_builder import resolve_a2a_base
-                _a2a_base = resolve_a2a_base()
-                if not _a2a_base:
-                    raise RuntimeError("A2A base_url unresolved")
-                _a2a_url = _a2a_base.rstrip("/") + "/api/a2a"
-                _a2a_payload = _json.dumps({
-                    "agent": _resume_stage,
-                    "payload": {
-                        "repository": repo_key.replace("gitcode:", ""),
-                        "issue_number": issue_number,
-                        "context": f"resume from cancelled, last_completed={_last_completed_agent}, next={_resume_stage}",
-                    }
-                }).encode()
-                _req = urllib.request.Request(
-                    _a2a_url,
-                    data=_a2a_payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST")
-                # 同步 HTTP POST 不能在事件循环里裸跑（5s 超时会连带卡住整个进程）
-                await asyncio.to_thread(urllib.request.urlopen, _req, timeout=5)
-                log.info(f"Issue #{issue_id} resumed → re-dispatched to stage={_resume_stage}")
-            except Exception as _e:
-                from src.kernel.prompt_builder import format_base_url_candidates
-                try:
-                    _candidates = format_base_url_candidates("/api/a2a")
-                except Exception:
-                    _candidates = ""
-                log.warning(f"Issue #{issue_id} resume re-dispatch failed: {_e}; {_candidates}")
-            # Issue #5304：把终态期间收到的用户追补消息按 seq 去重补投给恢复目标 agent。
-            try:
-                from src.domains.runtime.engine.terminal_replay import replay_terminal_comments
-                _replay = replay_terminal_comments(repo_key, _issue_id, _resume_stage, _scene_id)
-                if _replay.get("replayed"):
-                    log.info(f"Issue #{issue_id} resumed → replayed "
-                             f"{_replay['replayed']} pending message(s) to {_resume_stage} "
-                             f"seq={_replay.get('replay_seq')}")
-            except Exception as _rpe:
-                log.warning(f"Issue #{issue_id} resume pending-message replay failed: {_rpe}")
+
+    await asyncio.to_thread(issue_resume_core, repo_key, issue_number, issue_id=issue_id)
     log.info(f"Issue #{issue_id} resumed by user")
     return {"ok": True, "issue_id": issue_id, "status": "processing"}
 

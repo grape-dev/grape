@@ -8,6 +8,12 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.kernel.config import log
 from src.domains.runtime.engine import liveness as _liveness_module
+from src.domains.runtime.engine.no_progress_policy import (
+    LONG_RUNNING_FACTOR,
+    REASONING_ALIASES as _REASONING_ALIASES,
+    long_running_factor,
+    tier_no_progress_threshold,
+)
 
 
 BLOCK_KIND_CREDENTIAL = "credential"
@@ -161,10 +167,12 @@ PHASE_DONE = "done"
 
 PHASE_ORDER = (PHASE_QUEUED, PHASE_PICKED, PHASE_WORKSPACE, PHASE_CLI, PHASE_MODEL, PHASE_TOOL)
 
-#: 视为「有效进展」的消息类型：**单源**，直接取 `liveness.EFFECTIVE_PROGRESS_EVENT_TYPES`
-#: （工具调用 + 消息产出；不含 reasoning / step_* / heartbeat）。读侧自建第二份已被
-#: 架构守护 3.0（A8）判两次「两处定义会分叉」，此处不再另写。
-EFFECTIVE_PROGRESS_TYPES = _liveness_module.EFFECTIVE_PROGRESS_EVENT_TYPES
+#: 视为「有效进展」的消息类型（模型输出 / 思考 / 工具调用与结果 / 步骤完成 / 终态）。
+#: 心跳与日志连接不在此集合——它们是连接信号，不能证明任务真的在推进。
+#: reasoning 命名的单一来源是 no_progress_policy.REASONING_ALIASES（引擎无关）。
+EFFECTIVE_PROGRESS_TYPES = frozenset(
+    {"text", "tool_use", "tool_result", "step_finish", "done", "error"},
+) | _REASONING_ALIASES
 
 #: 长耗时工具特征：命中时用放大阈值，避免静默长计算被误判 stalled。
 _LONG_RUNNING_TOOL_TOKENS = (
@@ -484,9 +492,14 @@ def blocked_observe_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
     return DEFAULT_BLOCKED_OBSERVE_ENABLED
 
 
-def effective_threshold(snapshot: Dict[str, Any], base_threshold: float) -> float:
+def effective_threshold(snapshot: Dict[str, Any], base_threshold: float,
+                        task: Optional[Dict[str, Any]] = None) -> float:
     if snapshot.get("effective_progress", {}).get("long_running_hint"):
-        return float(base_threshold) * LONG_RUNNING_THRESHOLD_FACTOR
+        # 放大系数按任务类型取：长耗时任务的基础阈值已含放宽量，系数为 1；
+        # 其余任务在长命令静默时按 4x 放大。不传 task 按未归类 4x 处理。
+        factor = (long_running_factor(task) if task is not None
+                  else LONG_RUNNING_FACTOR)
+        return float(base_threshold) * float(factor)
     return float(base_threshold)
 
 
@@ -1018,11 +1031,15 @@ def sweep_stall_observability(now_epoch: Optional[float] = None,
         tid = str(task.get("id") or "")
         if not tid:
             continue
-        threshold, _src = stall_threshold_sec(task, cfg)
+        threshold, src = stall_threshold_sec(task, cfg)
+        # 观测基值：没有显式观测超时配置时取任务类型分档阈值（sre/iac 2400s），
+        # 长耗时档的放大系数为 1，否则与调度侧判死口径分叉（sre 观测窗退回 600s 误报）。
+        if src == "default":
+            threshold, _ = tier_no_progress_threshold(task)
         messages = _load_task_messages(tid)
         snapshot = compute_progress_snapshot(
             task, messages, _runtime_for(task.get("runtime_id")), now_epoch=now)
-        thr = effective_threshold(snapshot, threshold)
+        thr = effective_threshold(snapshot, threshold, task)
         stall = evaluate_stall(snapshot, threshold_sec=thr, now_epoch=now)
         if not stall.get("stalled"):
             _observe_blocked_error_stream(task, tid, messages)

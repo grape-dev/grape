@@ -3320,7 +3320,31 @@ def _last_runtime_id_from_errors(errs) -> int:
     return 0
 
 
-def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "") -> bool:
+def _switch_target_claimable(runtime_id) -> bool:
+    """重派换引擎的候选必须在线健康且通过认领闸门（熔断/会话）。
+
+    探测失败按不可认领处理：宁可交回池派发，也不把任务钉到可能无人认领的引擎上。
+    """
+    try:
+        rid = int(runtime_id or 0)
+        if rid <= 0:
+            return False
+        from src.domains.runtime.engine.engine_select import (
+            _engines_by_ids, _health_ok, _norm_repo, load_engine_selection,
+        )
+        members = _engines_by_ids([rid], _norm_repo(""), load_engine_selection())
+        if not members or not _health_ok(members[0]):
+            return False
+        from src.domains.runtime.engine import backend_health as _bh
+        return bool(_bh.claim_allowed(rid))
+    except Exception as e:  # noqa: BLE001 - 探测失败退回池派发，不阻断重派
+        log.debug(f"no_progress: switch target claimability probe failed for "
+                  f"{runtime_id}: {e}")
+        return False
+
+
+def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "",
+                         switch_to: int = 0) -> bool:
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, parse_task_errors,
     )
@@ -3428,15 +3452,18 @@ def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "") -
             from src.domains.runtime.engine.recovery_budget import (
                 recovery_increment_sql)
             _recovery_sql = recovery_increment_sql(_rq_cols)
+            # Issue #6792：重派优先换到另一台引擎（仅显式引擎集合时由 select_switch_engine
+            # 给出具体 id）；未给目标时回 0，交回原「广播/任领」派发路径。
+            _target_rid = int(switch_to or 0)
             c.execute(
-                "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0, "
+                "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=?, "
                 "attempts=COALESCE(attempts,0)+1, stream_ended=0, self_reported=0, "
                 "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, "
                 "created_at=?, errors=?"
                 f"{_recovery_sql}{_qbs_sql} "
                 "WHERE id=? AND status='running' "
                 "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
-                (_tag, _pool_type, datetime.now(timezone.utc).isoformat(),
+                (_target_rid, _tag, _pool_type, datetime.now(timezone.utc).isoformat(),
                  json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False))
                 + _qbs_param
                 + (task_id, started_at, started_at))
@@ -3868,6 +3895,7 @@ def _append_disabled_diagnostic(tid, silent_sec, threshold, errs) -> None:
 def _sweep_no_progress_tasks(now_epoch=None) -> int:
     from src.domains.runtime.engine import task_timeout as tt
     from src.domains.runtime.engine import liveness as lv
+    from src.domains.runtime.engine import no_progress_policy as _npp
     from src.domains.runtime.engine import timeout_policy as _tpol
     from src.domains.runtime.engine.task_activity import (
         progress_timestamps, repeated_tool_steps, last_heartbeat_epoch,
@@ -3899,10 +3927,13 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             _np_cols = _scheduler_agent_task_columns()
             from src.domains.runtime.engine.recovery_budget import recovery_select_expr
             _np_recovery = recovery_select_expr(_np_cols)
+            # Issue #6792：重派换引擎需要任务显式圈定的引擎集合；缺列时按空集降级，
+            # 不阻断扫描（老库/测试替身）。
+            _np_eids = ("pool_engine_ids" if "pool_engine_ids" in _np_cols else "NULL")
             c.execute(
                 "SELECT id, event_seq, runtime_id, started_at, created_at, "
                 "skill, repo_key, env_extra, errors, agent_type, "
-                f"{_np_recovery} FROM agent_tasks WHERE status='running'")
+                f"{_np_recovery}, {_np_eids} FROM agent_tasks WHERE status='running'")
             rows = c.fetchall()
     except Exception as e:
         log.warning(f"no_progress: scan running tasks failed: {e}")
@@ -3917,8 +3948,10 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
          env_extra, errors) = tuple(row)[:9]
         agent_type = row[9] if len(row) > 9 else ""
         recovery_used = int(row[10] or 0) if len(row) > 10 else 0
+        pool_engine_ids = row[11] if len(row) > 11 else None
         task = {"skill": skill or "", "repo_key": repo_key or "",
-                "env_extra": env_extra or "{}", "agent_type": agent_type or ""}
+                "env_extra": env_extra or "{}", "agent_type": agent_type or "",
+                "pool_engine_ids": pool_engine_ids}
         try:
             enabled = tt.no_progress_enabled(task, cfg)
             threshold, _src = tt.no_progress_timeout_sec(task, cfg)
@@ -4028,11 +4061,18 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         # reasoning 仍流式时让位于任务总时长预算，否则会把长推理流误杀成 NO_PROGRESS_FAILED。
         # 豁免上限只决定诊断口径（reasoning_idle：窗内；reasoning_held：已超上限），
         # 收口交给 task_timeout。
-        if bool((progress or {}).get("reasoning_active")):
+        # Issue #6792：hold/redispatch/finalize 由公共层 stall_disposition 裁决。hold 即
+        # reasoning 豁免，只落诊断不重派；其余裁决在后续分支执行重派或收口。
+        errs = parse_task_errors(errors)
+        # 重派计数存于 errors 槽位：上限按槽位数截断（超配上限后计数会被截断丢失 → 无限重派）
+        limit = min(limit, TASK_ERROR_SLOTS)
+        prior = [e for e in errs if isinstance(e, dict)
+                 and e.get("error_code") == "NO_PROGRESS_REQUEUE"]
+        _disposition = _npp.stall_disposition(progress, requeues=len(prior), limit=limit)
+        if _disposition == _npp.DISPOSITION_HOLD:
             _reasoning_code = ("NO_PROGRESS_REASONING_HELD"
                                if _verdict == lv.PROGRESS_VERDICT_STALLED
                                else "NO_PROGRESS_REASONING_IDLE")
-            errs = parse_task_errors(errors)
             if not enabled:
                 _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
                 continue
@@ -4121,12 +4161,9 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 and not _heartbeat_escalation
                 and not _heartbeat_dead):
             continue
-        errs = parse_task_errors(errors)
         if not enabled:
             _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
             continue
-        # 重派计数存于 errors 槽位：上限按槽位数截断（超配上限后计数会被截断丢失 → 无限重派）
-        limit = min(limit, TASK_ERROR_SLOTS)
         if _heartbeat_escalation:
             # Issue #6705：有界升级——先逐轮留诊断，达到上限后走下方收口；不重派
             # 仍在心跳的执行，避免把合法长任务当成死任务回炉。
@@ -4155,11 +4192,12 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                          f"{_eff_progress_age}s >= exemption {_exemption_cap:.0f}s -> "
                          f"escalation {len(_esc_prior) + 1}/{_esc_limit} (diagnostic only)")
                 continue
-        prior = [e for e in errs if isinstance(e, dict)
-                 and e.get("error_code") == "NO_PROGRESS_REQUEUE"]
         from src.domains.runtime.engine.recovery_budget import max_recovery_attempts
         _recovery_exhausted = bool(recovery_used) and recovery_used >= max_recovery_attempts()
-        if len(prior) >= limit or _recovery_exhausted or _heartbeat_escalation:
+        # Issue #6792：stall_disposition 的 finalize 裁决在此执行；恢复预算耗尽与心跳
+        # 有界升级各自独立触发收口。
+        if (_disposition == _npp.DISPOSITION_FINALIZE
+                or _recovery_exhausted or _heartbeat_escalation):
             _final_reason = ("heartbeat_alive_no_progress" if _heartbeat_escalation
                              else _no_progress_reason(repeated, no_activity, _stall))
             _final_root_cause = (
@@ -4236,6 +4274,10 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                     f"after {len(prior)} requeue(s); "
                     f"reason={_no_progress_reason(repeated, no_activity, _stall)} {_detail}")
             continue
+        # Issue #6792：停摆先重派+换引擎。仅在任务显式圈定引擎集合时选具体替代引擎，
+        # 且候选需在线可认领（离线/熔断目标不钉扎，退回池派发），切换目标写入诊断供观测。
+        _switch_to = _npp.select_switch_engine(task, _rt_id, attempt=len(prior) + 1,
+                                               claimable=_switch_target_claimable)
         diagnostic = {
             "error_code": "NO_PROGRESS_REQUEUE",
             "root_cause": _tpol.root_cause_for_no_progress(
@@ -4253,6 +4295,10 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             "heartbeat_age": _stall.get("heartbeat_age"),
             "progress_age": _stall.get("progress_age"),
             "superseded_started_at": started_at,
+            "stall_tier": _npp.task_tier(task),
+            "redispatch_count": len(prior) + 1,
+            "engine_switch_from": int(_rt_id or 0),
+            "engine_switch_to": int(_switch_to or 0),
             "note": "running task showed no progress within threshold; old execution "
                     "superseded (started_at reset) and requeued once",
             **lv.diagnostic_fields(progress),
@@ -4268,10 +4314,16 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 "first_seq": repeated["first_seq"],
                 "last_seq": repeated["last_seq"],
             })
-        if _requeue_no_progress(tid, started_at, diagnostic, exec_mode=_exec_mode or ""):
+        if _requeue_no_progress(tid, started_at, diagnostic, exec_mode=_exec_mode or "",
+                                switch_to=_switch_to):
             requeued += 1
+            _npp.record_redispatch(engine_switched=bool(
+                _rt_id and _switch_to and int(_switch_to) != int(_rt_id)))
             log.info(f"no_progress: task {tid} silent {silent_sec:.0f}s >= {threshold:.0f}s "
-                     f"-> requeued (attempt {len(prior) + 1}/{limit})")
+                     f"-> requeued (attempt {len(prior) + 1}/{limit}, "
+                     f"tier={diagnostic.get('stall_tier')}, "
+                     f"engine {int(_rt_id or 0)}->{int(_switch_to or 0)})")
+    _npp.refresh_redispatch_success_metric(now)
     return requeued
 
 

@@ -46,6 +46,7 @@ from src.api.session_repo_scope import (
 )
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.credential_errors import (
+    CredentialErrorCode,
     CredentialFailureLayer,
     attribute_message,
     auth_failure_fields,
@@ -1884,7 +1885,13 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "",
             and auth_type not in (SESSION_TOKEN, TAKEOVER)
             and session_kind not in ("worker", TAKEOVER)):
         _type_msg = "Git 仓库接口仅支持会话级临时 token（agent 专用）"
-        _type_detail = {"code": 403, "message": _type_msg}
+        # Issue #6814：补稳定 error_code，与上游 403（TOKEN_PERMISSION_INSUFFICIENT +
+        # token_resolve）可判别；HTTP 状态仍是 403（#549/#558 契约不变）。
+        _type_detail = {
+            "code": 403,
+            "message": _type_msg,
+            "error_code": CredentialErrorCode.SESSION_CREDENTIAL_TYPE_UNSUPPORTED.value,
+        }
         # Issue #6006：凭据类型不被本通道接受 → 通道层失败（换用户 PAT 无益）。
         _type_detail.update(auth_failure_fields(
             403, _type_msg, layer=CredentialFailureLayer.VCS_PROXY.value))
@@ -4288,6 +4295,25 @@ def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get
     # issue 卡被 `_confirm_missing` 软删。仓库级事实只由平台凭据的读路径
     # （`event_pipeline._vcs_get_issue`）落账；此处仅保持上游状态码透传（#549/#558）与
     # 日志窗口聚合。
+    #
+    # Issue #6814：调用方**凭据域**永久失败（401/403/422）后按 (repo_key, operation)
+    # 退避 1h，HTTP 读路由与平台读路径共用 ``issue_read`` 键，退避期内不再打上游——按上次
+    # 状态码原样回放（不改对外契约）。404/410 是资源级（某条 issue 不存在），不建该退避，
+    # 保持既有每 issue 语义：一条不存在 issue 不得把该仓其它 issue 读短路成 404。
+    from src.domains.runtime.vcs import issue_poll_breaker as _breaker
+    from src.kernel.repo_key import to_repo_key as _trk
+    _caller_rk = _trk(f"{owner}/{repo}", p)
+    try:
+        _backoff_status = _breaker.caller_backoff_status(
+            _caller_rk, operation="issue_read")
+    except Exception:  # noqa: BLE001 - 退避层读失败一律放行
+        _backoff_status = None
+    if _backoff_status:
+        raise HTTPException(
+            status_code=_backoff_status,
+            detail={"code": _backoff_status,
+                    "message": ("upstream permanently failed for this credential; "
+                                "request short-circuited during caller backoff")})
     try:
         resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, p), _repo_token(owner, repo, user, p))
     except HTTPException as _exc:
@@ -4299,13 +4325,18 @@ def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get
                 raise _vcs_issue_missing_exception(_exc, _gap, number)
         if _is_permanent_upstream_status(_exc.status_code):
             try:
-                from src.domains.runtime.vcs import issue_poll_breaker as _breaker
-                from src.kernel.repo_key import to_repo_key as _trk
-                _breaker.note_caller_error(_trk(f"{owner}/{repo}", p), _exc.status_code,
-                                           operation=f"issues/{number}")
+                _breaker.note_caller_error(_caller_rk, _exc.status_code,
+                                           operation="issue_read")
             except Exception:  # noqa: BLE001 - 台账写失败不得改变 404/403 契约
                 pass
         raise
+    # Issue #6814 验收「恢复 200 清退退避」：HTTP 读路由与平台读路径共用
+    # ``issue_read`` 键。读到 200 必须清退避，否则退避期内的调用方只经本路由读取时
+    # 会一直命中上面的短路，直到 1h 到期才恢复。
+    try:
+        _breaker.note_caller_recovery(_caller_rk, operation="issue_read")
+    except Exception:  # noqa: BLE001 - 清退避失败不得改变成功响应
+        pass
     # Issue #5347：直接读 VCS 正文（不经附件列表路由）时，旧 pending/ 附件链接
     # 在此按正式归档路径改写后再出口——OBS 签名 URL 直连 OBS 域名不经静态挂载，
     # 无法 302；回写依赖 list_issue_attachments 触发，本兜底确保渲染即正确。

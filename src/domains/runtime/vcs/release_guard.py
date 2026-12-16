@@ -41,16 +41,46 @@ _FAIL_OPEN_STATS = {"count": 0}
 _FAIL_OPEN_LOCK = threading.Lock()
 
 
-def _record_fail_open(session_key: str, exc: Exception, mysql_backend: bool) -> None:
+def _record_fail_open(session_key: str, exc: Exception, mysql_backend) -> None:
     with _FAIL_OPEN_LOCK:
         _FAIL_OPEN_STATS["count"] += 1
         count = _FAIL_OPEN_STATS["count"]
-    backend = "mysql" if mysql_backend else "sqlite"
-    log.warning(
+    if mysql_backend is True:
+        backend = "mysql"
+    elif mysql_backend is False:
+        backend = "sqlite"
+    else:
+        backend = "unknown"
+    # 守卫降级属安全事件：以 ERROR 上报并计入 fail-open 指标，使静默放行可被观测。
+    log.error(
         f"release guard: task issue lookup fail-open (guard disabled) "
         f"count={count} backend={backend} "
         f"session_key={session_key}: {exc}"
     )
+    try:
+        from src.kernel import release_guard_metrics
+        release_guard_metrics.observe_fail_open(backend)
+    except Exception as _me:  # noqa: BLE001 - 指标不可用不得影响 fail-open 主流程
+        log.debug(f"release guard: fail-open metric observe failed: {_me}")
+
+
+def _fetch_one(conn, sql: str, params):
+    """单行只读查询：只用游标协议取句柄，禁止在连接对象上直接 `.execute`。
+
+    MySQL 后端下 `_runtime_read` 选出的句柄可能是池借用的未包装 `Connection`、
+    `_CompatConn` 等包装连接或 sqlite 原生连接——其中包装/未包装连接都没有
+    `.execute`，仅有 `.cursor()`。统一 `cursor().execute(...).fetchone()` 才能全兼容，
+    否则会抛 `'Connection' object has no attribute 'execute'` 并被 fail-open 静默放行。
+    """
+    cur = conn.cursor()
+    try:
+        cur.execute(sql, params)
+        return cur.fetchone()
+    finally:
+        try:
+            cur.close()
+        except Exception as _ce:  # noqa: BLE001 - 关闭失败不影响已取结果
+            log.debug(f"release guard: close read cursor failed: {_ce}")
 
 
 # 校验因由（Issue #4446）：与 `src/kernel/release_guard_metrics.py` 的 branch 标签一一对应，
@@ -234,12 +264,10 @@ def _runtime_read(session_key: str, fn):
 
 def _read_task_issue_id(session_key: str) -> str | None:
     def _query(conn, table=None):
-        return conn.execute(
-            ("SELECT issue_id FROM agent_tasks WHERE id=?"
-             if table is None else
-             f"SELECT issue_id FROM {table} WHERE id=?"),
-            (session_key,),
-        ).fetchone()
+        sql = ("SELECT issue_id FROM agent_tasks WHERE id=?"
+               if table is None else
+               f"SELECT issue_id FROM {table} WHERE id=?")
+        return _fetch_one(conn, sql, (session_key,))
 
     try:
         result, _backend = _runtime_read(session_key, _query)
@@ -268,30 +296,29 @@ def _task_issue_card_exists(session_key: str, repo_key: str, issue_id: int) -> b
         if not probe_rk:
             # repo_key 未随 payload 传入：从 agent_tasks 反查（表名按路由解析）
             agent_table = "agent_tasks" if table is None else (table or "agent_tasks")
-            row = conn.execute(
-                f"SELECT repo_key FROM {agent_table} WHERE id=?", (session_key,)
-            ).fetchone()
+            row = _fetch_one(
+                conn, f"SELECT repo_key FROM {agent_table} WHERE id=?", (session_key,))
             probe_rk = str((row[0] if row else "") or "").strip()
         if not probe_rk:
             return None
         # 卡表查询：sqlite 快路径/own 域路由用 issue 表；table 非 None 表示
         # 进程回落路由，需带 t_runtime 前缀的卡表名（由 _card_fallback 提供）
-        return bool(conn.execute(
-            "SELECT 1 FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
-            (probe_rk, issue_id)).fetchone())
+        return bool(_fetch_one(
+            conn, "SELECT 1 FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
+            (probe_rk, issue_id)))
 
     def _card_fallback(conn, table=None):
         # 进程回落路由：agent_tasks 与 issue 卡表同库，共用 t_runtime 前缀
         agent_table = table or "agent_tasks"
         prefix = agent_table[: -len("agent_tasks")] if agent_table.endswith("agent_tasks") else ""
-        row = conn.execute(
-            f"SELECT repo_key FROM {agent_table} WHERE id=?", (session_key,)).fetchone()
+        row = _fetch_one(
+            conn, f"SELECT repo_key FROM {agent_table} WHERE id=?", (session_key,))
         probe_rk = str((row[0] if row else "") or "").strip()
         if not probe_rk:
             return None
-        return bool(conn.execute(
-            f"SELECT 1 FROM {prefix}issue WHERE repo_key=? AND issue_number=? LIMIT 1",
-            (probe_rk, issue_id)).fetchone())
+        return bool(_fetch_one(
+            conn, f"SELECT 1 FROM {prefix}issue WHERE repo_key=? AND issue_number=? LIMIT 1",
+            (probe_rk, issue_id)))
 
     try:
         from src.kernel import db_registry
@@ -413,21 +440,42 @@ def _audit_cross_issue(*, session_key: str, task_issue: int, target_issue: int,
                 str(target_issue), str(operation or ""), str(repo_key or ""),
                 str(source_repo_key or ""), str(target_repo_key or ""), _created)
         with lock:
+            cur = db.cursor()
             try:
-                db.cursor().execute(
-                    f"INSERT INTO {table} (id, session_key, task_issue, target_issue, "
-                    f"operation, repo_key, source_repo_key, target_repo_key, created_at) "
-                    f"VALUES (?,?,?,?,?,?,?,?,?)", _row)
-            except Exception as _ce:  # noqa: BLE001 - 缺列（未迁移库）才回退旧列
-                if not _is_missing_column(_ce):
-                    raise
-                log.warning(
-                    f"release guard cross-issue audit: new columns unavailable "
-                    f"({_ce}); falling back to legacy columns")
-                db.cursor().execute(
-                    f"INSERT INTO {table} (id, session_key, task_issue, target_issue, "
-                    f"operation, repo_key, created_at) VALUES (?,?,?,?,?,?,?)",
-                    _row[:6] + (_created,))
+                try:
+                    cur.execute(
+                        f"INSERT INTO {table} (id, session_key, task_issue, target_issue, "
+                        f"operation, repo_key, source_repo_key, target_repo_key, created_at) "
+                        f"VALUES (?,?,?,?,?,?,?,?,?)", _row)
+                except Exception as _ce:  # noqa: BLE001 - 缺列（未迁移库）才回退旧列
+                    if not _is_missing_column(_ce):
+                        raise
+                    log.warning(
+                        f"release guard cross-issue audit: new columns unavailable "
+                        f"({_ce}); falling back to legacy columns")
+                    # 失败语句会让 MySQL 连接停留在错误事务上，必须回滚后才能复用；
+                    # 回滚后另取游标写旧列，不复用已报错游标。
+                    try:
+                        db.rollback()
+                    except Exception as _re:  # noqa: BLE001 - 回滚失败仍尝试旧列写入
+                        log.debug(f"release guard audit: rollback before legacy insert "
+                                  f"failed: {_re}")
+                    legacy = db.cursor()
+                    try:
+                        legacy.execute(
+                            f"INSERT INTO {table} (id, session_key, task_issue, target_issue, "
+                            f"operation, repo_key, created_at) VALUES (?,?,?,?,?,?,?)",
+                            _row[:6] + (_created,))
+                    finally:
+                        try:
+                            legacy.close()
+                        except Exception as _xe:  # noqa: BLE001 - 关闭失败不影响写入结果
+                            log.debug(f"release guard audit: close legacy cursor failed: {_xe}")
+            finally:
+                try:
+                    cur.close()
+                except Exception as _xe:  # noqa: BLE001 - 关闭失败不影响写入结果
+                    log.debug(f"release guard audit: close cursor failed: {_xe}")
             db.commit()
         return True
     except Exception as e:  # noqa: BLE001 - 审计失败不阻断写入

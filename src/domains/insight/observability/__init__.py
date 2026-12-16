@@ -134,6 +134,10 @@ from src.kernel.issue_create_metrics import install as _install_issue_create_met
 # outcome=promoted|probe_failed）——「状态变更型投递被提级为创建」与
 # 「卡片探针失败导致提级不生效」此前都只能 grep 日志，这里变成可巡检的计数器。
 from src.kernel.issue_entry_metrics import install as _install_issue_entry_metrics
+# Issue #6814：caller 级 issue 读永久失败指标（grape_issue_read_caller_fail_total{repo_key,
+# status_code,operation}）。个人仓/跨组织仓 403 24h 4,561 条、窗口内 0 成功，此前只有
+# 窗口去重日志，无法按仓/状态/操作聚合；收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.issue_read_caller_metrics import install as _install_issue_read_caller_metrics
 # Issue #6536：业务 API 注入守护探测指标（grape_business_api_probe_total{outcome,source} /
 # grape_business_api_guard_fallback_total{reason}），让守护是否命中成功路径可巡检。
 # 收集器定义在 kernel，这里注册进本模块 registry。
@@ -198,6 +202,7 @@ _install_create_task_metrics(registry)
 _install_session_scope_metrics(registry)
 _install_issue_create_metrics(registry)
 _install_issue_entry_metrics(registry)
+_install_issue_read_caller_metrics(registry)
 _install_business_api_probe_metrics(registry)
 _install_sandbox_status_metrics(registry)
 _install_sandbox_orphan_metrics(registry)
@@ -958,6 +963,43 @@ NO_PROGRESS_SCAN_FAILURES = Counter(
     "No-progress detection scan failures reported by the runtime scheduler.",
     registry=registry,
 )
+
+
+# Issue #6792：停摆重派次数与成功率。
+# 计数按是否换引擎打标签；成功率是「重派后已达终态 completed 的比例」，由
+# no_progress_policy 周期性刷新（聚合查询有成本，不按扫描逐次写）。
+NO_PROGRESS_REDISPATCH_TOTAL_METRIC = "grape_runtime_no_progress_redispatch_total"
+
+NO_PROGRESS_REDISPATCH_TOTAL = Counter(
+    NO_PROGRESS_REDISPATCH_TOTAL_METRIC,
+    "No-progress tasks re-dispatched after a stall, labelled by whether the engine switched.",
+    ["engine_switched"],
+    registry=registry,
+)
+
+NO_PROGRESS_REDISPATCH_SUCCESS_RATIO_METRIC = \
+    "grape_runtime_no_progress_redispatch_success_ratio"
+
+NO_PROGRESS_REDISPATCH_SUCCESS_RATIO = Gauge(
+    NO_PROGRESS_REDISPATCH_SUCCESS_RATIO_METRIC,
+    "Share of re-dispatched no-progress tasks that later reached status=completed.",
+    registry=registry,
+)
+
+
+def record_no_progress_redispatch(engine_switched: bool = False) -> None:
+    """记录一次停摆重派（engine_switched 反映本轮是否换到另一台引擎）。"""
+    NO_PROGRESS_REDISPATCH_TOTAL.labels(
+        engine_switched="1" if engine_switched else "0").inc()
+
+
+def set_no_progress_redispatch_success_ratio(ratio) -> None:
+    """刷新重派成功率（非数值/负数归 0）。"""
+    try:
+        value = max(0.0, float(ratio))
+    except (TypeError, ValueError):
+        value = 0.0
+    NO_PROGRESS_REDISPATCH_SUCCESS_RATIO.set(value)
 
 
 # ===== env_extra 存量明文行（Issue #3770）=====

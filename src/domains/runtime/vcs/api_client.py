@@ -1002,14 +1002,16 @@ class VcsApiClient:
         return ""
 
     def list_prs(self, state: str = "all", head: str = "",
-                 max_pages: int = 20) -> list | dict:
+                 max_pages: int = 20, page: int = 0,
+                 per_page: int = 100) -> list | dict:
         _card = self._platform_card()
         if _card is None:
             return {"error": f"unsupported provider: {self.provider}"}
+        _size = max(1, int(per_page or 100))
         if self._dialect_is_gitlab():
-            def _fetch(page):
+            def _fetch(_page):
                 path = (f"/projects/{self._project_path}/merge_requests"
-                        f"?state={state}&per_page=100&page={page}")
+                        f"?state={state}&per_page={_size}&page={_page}")
                 return self._request("GET", path)
         else:
             # head 过滤形态按卡 pr_head_filter（owner_ref=GitHub "owner:branch" 缺省；
@@ -1019,11 +1021,75 @@ class VcsApiClient:
                          if getattr(_card, "pr_head_filter", "owner_ref") == "owner_ref"
                          else head)
             _head_q = f"&head={_head_val}" if head else ""
-            def _fetch(page):
+            def _fetch(_page):
                 path = (f"/repos/{self.owner}/{self.repo}/pulls?state={state}"
-                        f"{_head_q}&per_page=100&page={page}")
+                        f"{_head_q}&per_page={_size}&page={_page}")
                 return self._request("GET", path)
-        return paginate_pages(_fetch, page_size=100, max_pages=max_pages)
+        if page and int(page) > 0:
+            # 单页查询：调用方自行分页/早停（见 list_prs_for_issue）。默认 page=0
+            # 保持既有全量分页语义，其余调用方行为不变。
+            return _fetch(int(page))
+        return paginate_pages(_fetch, page_size=_size, max_pages=max_pages)
+
+    def list_prs_for_issue(self, issue_number, head: str = "",
+                           state: str = "all", max_pages: int = 20,
+                           per_page: int = 100) -> list | dict:
+        """按 Issue 定向反查关联 PR（优先 head 精确分支，再分页扫描命中即停）。
+
+        数万 PR 的仓库全量翻页会拖到墙钟超时，把已关联的 PR 漏成「无 PR」（Issue
+        #6813）。交付 PR 新建后坐落于列表最前，且多数 head 分支即 ``feat/issue-N``，
+        命中即停能把查询钉在极少请求内。未命中时回退有界分页扫描，覆盖与改造前
+        ``list_prs(state="all")`` 的全量路径（默认 20 页）一致，避免分支已合并/删除
+        或 head 非精确 ``feat/issue-N`` 的关联 PR 落在后页被漏判。PR↔Issue 关联口径
+        复用 ``extract_pr_issue_nums``（正文引用不参与），与通知/对账同源。
+
+        head 探测失败（平台过滤报错）降级为未命中并继续扫描，仅当扫描同样失败才
+        返回 error：head 过滤异常不应把已交付任务判成查询失败（同 #6813 误杀族）。
+        """
+        try:
+            issue_number = int(issue_number)
+        except (TypeError, ValueError):
+            return {"error": f"invalid issue number: {issue_number!r}"}
+        if issue_number <= 0:
+            return []
+        from src.domains.runtime.vcs.issue_ref_filter import extract_pr_issue_nums
+
+        def _linked(prs) -> list:
+            out = []
+            for pr in prs or []:
+                if isinstance(pr, dict) and issue_number in extract_pr_issue_nums(pr):
+                    out.append(pr)
+            return out
+
+        size = max(1, int(per_page or 100))
+        if head:
+            first = self.list_prs(state=state, head=head, max_pages=1,
+                                  page=1, per_page=size)
+            if isinstance(first, dict):
+                # 平台 head 过滤失败降级为未命中：继续走分页扫描，不因 head 探测
+                # 报错终止整条反查（否则已交付任务被误判 pr_query_failed）。
+                log.warning(f"list_prs_for_issue: head probe failed "
+                            f"head={head!r}, fallback to paged scan: "
+                            f"{str(first.get('error') or first)[:160]}")
+            else:
+                hit = _linked(first)
+                if hit:
+                    return hit
+        matched: list = []
+        for p in range(1, max(1, int(max_pages or 1)) + 1):
+            part = self.list_prs(state=state, page=p, per_page=size)
+            if isinstance(part, dict):
+                # 分页扫描是覆盖路径：它失败即无法确认「无 PR」。head 探测即便成功
+                # 但未命中，也只覆盖精确分支、证明不了其它分支，不能据此判 no_linked_pr。
+                return part
+            if not isinstance(part, list) or not part:
+                break
+            matched.extend(_linked(part))
+            if matched:
+                break
+            if len(part) < size:
+                break
+        return matched
 
     def _dialect_is_gitlab(self) -> bool:
         card = self._platform_card()

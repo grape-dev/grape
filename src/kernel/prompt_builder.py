@@ -169,8 +169,12 @@ def resolve_task_server_env(runtime_id: int = 0) -> dict:
     Issue #1731：注入结果写审计日志（最终地址 + 命中来源分支，不含 token），
     便于运维定位基址错配。来源由 `_resolve_business_base` 显式返回，不再依赖
     线程内隐式通道。
+
+    Issue #6810：候选链全部失败时注入空 `GRAPE_SERVER_URL` 且带 degraded 标记，
+    并按候选链真实分支计入注入失败指标；空基址的派发拦截由派发侧闸门承担。
     """
-    business_url, business_source = _resolve_business_base(runtime_id)
+    _fail: dict = {}
+    business_url, business_source = _resolve_business_base(runtime_id, _fail)
     runtime_url = _resolve_server_url(runtime_id)
     env = {
         "GRAPE_SERVER_URL": business_url,
@@ -196,6 +200,11 @@ def resolve_task_server_env(runtime_id: int = 0) -> dict:
         f"GRAPE_ISSUE_BASE_URL={_redact_url(env['GRAPE_ISSUE_BASE_URL'])}; "
         f"GRAPE_A2A_BASE_URL={_redact_url(env['GRAPE_A2A_BASE_URL'])}; "
         f"sources={env['GRAPE_BASE_URL_SOURCES']}")
+    # Issue #6810：「无候选」与「候选全被拒」都落同一注入失败指标，避免两种签名
+    # 被当成两套系统问题分头排查。每次 env 注入尝试只记一次。
+    if not business_url:
+        _probe_metrics.observe_task_env_inject_fail(
+            _fail.get("reason") or _probe_metrics.REASON_NO_CANDIDATE)
     return env
 
 # Issue #4507：任务执行环境业务 API 基址缺失的错误码（任务侧 fail-closed 判据）。
@@ -234,6 +243,7 @@ def ensure_task_business_base_env(env: dict, *, fallback: str = "",
         return True, ""
     runtime_url = (env.get("RUNTIME_SERVER_URL") or "").strip()
     if degraded:
+        _probe_metrics.observe_task_env_inject_fail(_probe_metrics.REASON_DEGRADED)
         message = (
             f"[{SERVER_URL_DEGRADED_CODE}] 任务执行环境业务 API 基址已判定不可用（{where}）："
             "派发侧探测的候选全部失败，已显式注入空 GRAPE_SERVER_URL 让下游 fail-closed，"
@@ -241,6 +251,7 @@ def ensure_task_business_base_env(env: dict, *, fallback: str = "",
             "或重派任务使 resolve_task_server_env 重新探测；"
             f"RUNTIME_SERVER_URL={_redact_url(runtime_url) or '-'}。")
         return False, message
+    _probe_metrics.observe_task_env_inject_fail(_probe_metrics.REASON_MISSING)
     message = (
         f"[{SERVER_URL_MISSING_CODE}] 任务执行环境未注入业务 API 基址 GRAPE_SERVER_URL"
         f"（{where}）；grape CLI 会静默回落 http://localhost:8000 导致连接被拒，"
@@ -2894,14 +2905,22 @@ def _business_candidate_chain(runtime_id: int, explicit: str,
     return deduped, local
 
 
-def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
+def _resolve_business_base(runtime_id: int = 0,
+                           fail_out: dict | None = None) -> tuple[str, str]:
     """求值业务 API 基址并返回 (基址, 命中来源分支)。
 
     Issue #3766：不再对「显式配置 / 远程 runtime」跳过校验——它们同样可能被
     网关转到 admin 前端。默认按候选链逐个做业务 API 可达性探测，返回首个通过者。
     Issue #6700：全部候选失败时返回 ``("", "degraded")`` 并在日志中告警
     （strict 模式直接阻断）——不再回退到刚被拒绝的候选，那会让调用方误以为注入成功。
+
+    `fail_out` 非空时，在返回空基址的分支写入 ``fail_out["reason"]``（无候选 /
+    候选全被拒），供调用方按真实分支计一次注入失败指标，无需重算候选链。
     """
+    def _mark_fail(reason: str) -> None:
+        if fail_out is not None:
+            fail_out["reason"] = reason
+
     mode = _business_api_guard_mode()
     try:
         explicit = _norm_business_base(_tokens.get_business_api_url_explicit())
@@ -2917,6 +2936,8 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
                 return explicit, "explicit_config"
             if local is False:
                 _probe_metrics.observe_probe(_probe_metrics.OUTCOME_GUARD_OFF, "server_base_url")
+                if not public_url:
+                    _mark_fail(_probe_metrics.REASON_NO_CANDIDATE)
                 return public_url, "server_base_url"
             chosen, chosen_source = _select_local_business_base(public_url)
             _probe_metrics.observe_probe(_probe_metrics.OUTCOME_GUARD_OFF, chosen_source)
@@ -2994,12 +3015,15 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
             if _should_log_probe_failure(chain_key):
                 _log_safe(_probe_log_level(chain_key, max_streak, attribution), message)
             _probe_metrics.observe_fallback(_probe_metrics.REASON_DEGRADED)
+            _mark_fail(_probe_metrics.REASON_CANDIDATES_REJECTED)
             return "", "degraded"
         # 无任何候选（极端配置缺失）：远程 runtime 不得注入本机回环。
         if local is False:
             _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
+            _mark_fail(_probe_metrics.REASON_NO_CANDIDATE)
             return "", "degraded"
         _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
+        _mark_fail(_probe_metrics.REASON_NO_CANDIDATE)
         return "", "degraded"
     except BusinessApiGuardError:
         raise

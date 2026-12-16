@@ -49,8 +49,8 @@
 
 - `stall_verdict` 内部二者**并列（OR）**：心跳缺失与无进展各自独立成立——这只决定诊断口径
   （`stall_reason` / `heartbeat_age` / `#5165` legacy 兼容窗口），不是任务侧收口的判定入口；
-- 任务侧（`scheduler._sweep_no_progress_tasks`）以 `reasoning_active` 为**唯一豁免**，守卫在
-  `_legacy_heartbeat_stall` / `_heartbeat_escalation` 之前直接 `continue`：reasoning 仍流式时，
+- 任务侧（`scheduler._sweep_no_progress_tasks`）以 `reasoning_active` 为**唯一豁免**：`stall_disposition`
+  返回 `hold` 时在 `_legacy_heartbeat_stall` / `_heartbeat_escalation` 之前直接 `continue`：reasoning 仍流式时，
   即使 `stall_verdict` 报心跳缺失/无进展，也不重派、不耗尽、不判死，心跳判据不参与任务侧收口，
   收口交给任务总时长预算；
 - 任务侧（`scheduler._sweep_no_progress_tasks`）与事件侧（`cleanup._pending_self_report_live_seqs`）
@@ -107,3 +107,30 @@
 | 复查结论 | `progress_verdict=stalled`、`stall_kind=stream_silent`、`last_tool_call_sec=null`
 ⇒ 模型流中断；调整后结论仍是重派（真静默不豁免），但诊断可自解释；若同一轨迹的 reasoning
 持续到判死时刻，则窗内按 `reasoning_idle`、超上限按 `reasoning_held`，均只诊断、不重派（本单要修的误判形态）。
+
+## 7. Issue #6792：任务类型分档、reasoning 归一与先重派+换引擎
+
+判据与处置收敛到引擎无关公共层 `src/domains/runtime/engine/no_progress_policy.py`，
+任务侧 sweeper、事件侧 cleaner 与 worker 进度探针共享同一口径。
+
+| 维度 | 口径 |
+|------|------|
+| 任务类型分档 | 推理型（coding/qa/issue/vod/chat）基础阈值 600s；长耗时（sre/iac-sre）2400s；未归类回落 600s。显式 `no_progress_timeout_sec`（任务 env / per_skill / per_repo / agent_defaults / 顶层配置 / 进程 env）仍高于分档。 |
+| reasoning 命名 | `reasoning` / `thinking` / `thought` 归一为 reasoning 信号（`no_progress_policy.REASONING_ALIASES`），覆盖 opencode/云沙箱、atomcode、codearts-acp 等引擎命名差异。 |
+| 长命令放大 | 命中长耗时工具时按任务类型取放大系数；长耗时档的基础阈值已含放大，系数为 1。 |
+| 处置顺序 | reasoning 仍在流式 → 只留诊断（hold）；未达重派上限 → 重派并尽量换引擎；达上限 → 终态 failed。 |
+| 换引擎 | 仅当任务显式圈定引擎集合（`pool_engine_ids`）时选一台不同于上一轮的引擎；广播/任领模式保持回 0 交回 claim。 |
+| 观测 | `grape_runtime_no_progress_redispatch_total{engine_switched}` 记重派次数；`grape_runtime_no_progress_redispatch_success_ratio` 由 `no_progress_policy.refresh_redispatch_success_metric` 周期性刷新「重派后已达 completed 的比例」（统计口径同 `redispatch_success_stats`）。 |
+
+### 7.1 观测面与调度面的窗口口径（知会）
+
+`src/api/pipeline_status.load_pipeline_observability` 的停滞展示使用观测入口
+`stall_threshold_sec`（默认 600s）× 长命令放大系数，**不**取任务类型分档的基础阈值；
+`_sweep_no_progress_tasks` 判死/重派取 `no_progress_timeout_sec` 的分档值（sre/iac 为 2400s）。
+
+`sweep_stall_observability`（停滞通知巡检）没有显式观测超时配置（`stall_threshold_sec`
+来源为 `default`）时取任务类型分档阈值作观测基值，再按分档放大系数缩放：sre/iac 为
+2400s × 1 = 2400s，与调度侧判死窗一致；其余任务为 600s × 4 = 2400s（长命令静默）。
+因此同一 sre 任务在看板显示的停滞时刻可能早于调度侧判死时刻——看板沿用观测入口的
+默认口径，只用于提示，不触发重派/收口；通知巡检与调度侧判死口径一致，数值差异不构成
+判定分叉。

@@ -107,6 +107,8 @@ jobs:
           # Issue #6825: 半截托管卡片不得再叠「缺推送凭据 + 补绑 + 加入并托管」；
           # 已托管行保留凭据徽标与补绑入口。断言改回即红。
           node tests/js/test_issue_6825_half_hosted_card.js
+          # Issue #6830: 删除确认弹窗隐藏态不得被点击穿透，居中定位与呼吸动画生效。
+          node tests/js/test_issue_6830_del_pop_visibility.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红

@@ -2197,6 +2197,11 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         step_count = 0
         _last_output = time.time()
         _run_started_at = time.time()
+        # 工具调用 / 推理事件最近时刻：静默判死的双阈值进度信号（#6791）。
+        # 初值 None：从未上报该事件的旧引擎不进入双阈值，回落 process_alive+heartbeat
+        # 原判据；一旦有事件才按年龄判活，避免「无事件也白拿一份进度豁免」。
+        _last_tool_call = None
+        _last_reasoning = None
         _reader_total = 0
         _text_count = 0      # 本次执行 text 事件数（假完成判定用，issue-P5）
         _tool_count = 0      # 本次执行 tool_use 事件数（假完成判定用，issue-P5）
@@ -2209,7 +2214,10 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         # 并对测试缩放的小 max_exec_seconds 取 min 兜底。
         try:
             from src.domains.runtime.engine import timeout_policy as _tp
-            _policy = _tp.resolve_policy(env=env)
+            # 任务级 env 最高优先、进程级 os.environ 兜底、档位派生收口，一次解析：
+            # resolve_policy_for_injection 合并 os.environ + 任务 env，extend_cap 不再
+            # 由本处重复实现优先级（#6791 复审）。
+            _policy = _tp.resolve_policy_for_injection(task=None, task_env=env)
             _policy_silent = float(_policy["silent_window"])
             _explicit_silent = env.get("AGENT_SILENT_WINDOW") or os.environ.get(
                 "AGENT_SILENT_WINDOW")
@@ -2231,10 +2239,28 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         _heartbeat_enabled = _heartbeat_interval >= 1.0
         _last_heartbeat = time.time()
         # 进程存活但无输出的累计延长上限（防长命令/长思考无上限；超硬上限仍强杀，见 #501 修复）
-        # 可用 AGENT_SILENT_EXTEND_CAP 调整（旧变量 AGENT_SILENT_LIMIT 亦兼容，语义=续期额度上限）。
+        # 与 AGENT_SILENT_WINDOW 同源：任务级 env > 进程 env > 档位派生已由
+        # resolve_policy 收口（apply_policy_env 注入任务级值），这里不再重复实现优先级；
+        # 仅单次执行预算以 max_exec_seconds 收口。_tp 不可用时回落 env 直读。
         _silent_extend_total = 0.0
-        _silent_extend_cap = float(os.environ.get("AGENT_SILENT_EXTEND_CAP",
-                                                   os.environ.get("AGENT_SILENT_LIMIT", str(max_exec_seconds))))
+        if _tp is not None:
+            _silent_extend_cap = min(float(_policy.get("extend_cap", max_exec_seconds)),
+                                     float(max_exec_seconds))
+        else:
+            _silent_extend_cap = float(
+                env.get("AGENT_SILENT_EXTEND_CAP")
+                or env.get("AGENT_SILENT_LIMIT")
+                or os.environ.get("AGENT_SILENT_EXTEND_CAP")
+                or os.environ.get("AGENT_SILENT_LIMIT")
+                or max_exec_seconds)
+        # 在途工具/推理的静默豁免阈值：须显著大于进程存活续期的实际判死点，
+        # 否则判死分支进入时 age 恒超阈值、双阈值不可达（#6791 复审）。
+        if _tp is not None:
+            _progress_window = _tp.progress_inflight_threshold(
+                _silent_window, _silent_extend_cap)
+        else:
+            _progress_window = max(_silent_window * 3.0,
+                                   _silent_window + 2.0 * _silent_extend_cap)
         # 超时总账（issue-P1）：单次执行最坏 ≈ _silent_window + _silent_extend_cap + grace 10s；
         # RUNTIME_TASK_TIMEOUT=3600s 需 ≥ 2×(单次最坏) 才能容纳一次无效完成自动重跑。
         # 600 + 600 + 10 = 1210s → 2 次 ≈ 2420s < 3600s，安全。
@@ -2315,9 +2341,11 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                         _text_count += 1
                         yield ("text", _redact(parsed["text"], _tokens))
                     elif et == "reasoning":
+                        _last_reasoning = time.time()
                         yield ("reasoning", _redact(parsed["text"], _tokens))
                     elif et == "tool_use":
                         _tool_count += 1
+                        _last_tool_call = time.time()
                         # M1 结构化：yield dict（tool/input），供 evaluate 与档案记录使用
                         yield ("tool_use", {
                             "tool": parsed.get("tool", ""),
@@ -2384,9 +2412,13 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                             heartbeat_interval=(_heartbeat_interval
                                                 if _heartbeat_interval > 0 else None),
                             process_alive=_proc_alive,
-                            extension_exhausted=_cap_exhausted)
-                        _can_extend = bool(_verdict.get("active")
-                                           and _proc_alive and not _cap_exhausted)
+                            extension_exhausted=_cap_exhausted,
+                            last_tool_call_age=(None if _last_tool_call is None
+                                                else _now - _last_tool_call),
+                            last_reasoning_age=(None if _last_reasoning is None
+                                                else _now - _last_reasoning),
+                            progress_threshold=_progress_window)
+                        _can_extend = bool(_verdict.get("active") and _proc_alive)
                         _silence_reason = _verdict.get("reason") or ""
                     else:
                         _can_extend = bool(_proc_alive and not _cap_exhausted)
@@ -2468,9 +2500,20 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     _timeout_txt = (timeout_error_text(
                         _silent_window, _timeout_detail)
                         if _grace_tail.strip() == "" else "")
+                    # #6791：静默强杀只带 collected_text 时 result 只剩开头片段；
+                    # 把可续跑进度快照并入终态文本，保证判死事件 result 含完整/结构化终态。
+                    _done_text = _text_sep.join(collected_text)
+                    try:
+                        _snapshot_text = _tp.render_progress_snapshot_text(
+                            _progress_snapshot) if _tp is not None else ""
+                    except Exception:
+                        _snapshot_text = ""
+                    if _snapshot_text and _snapshot_text not in _done_text:
+                        _done_text = (f"{_done_text}\n{_snapshot_text}"
+                                      if _done_text.strip() else _snapshot_text)
                     yield ("done", {
                         "exit_code": _grace_exit,
-                        "text": _redact(_text_sep.join(collected_text), _tokens),
+                        "text": _redact(_done_text, _tokens),
                         "oc_session_id": new_session_id,
                         "errors": error_events + ([_timeout_txt] if _timeout_txt else []),
                         # Issue #5281：turn/stream 级 error 帧单列上报，收口按一手证据

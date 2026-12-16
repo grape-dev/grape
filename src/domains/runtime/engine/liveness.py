@@ -2,6 +2,7 @@ import os
 import time
 
 from src.kernel.config import log
+from src.domains.runtime.engine.no_progress_policy import REASONING_ALIASES
 
 _DEFAULT_PENDING_STREAM_ACTIVE_WINDOW_SECONDS = 600
 
@@ -112,7 +113,10 @@ def stall_verdict(*, now_epoch, last_heartbeat_epoch=None, last_progress_epoch=N
 
 
 
-REASONING_EVENT_TYPES = frozenset({"reasoning"})
+# Issue #6792：reasoning 信号的引擎无关单一来源是 no_progress_policy.REASONING_ALIASES。
+# opencode 上报 reasoning、atomcode 适配层把 reasoning.delta 归一为 reasoning、ACP 引擎
+# 上报 thinking/thought；任务侧 / 事件侧 / worker 探针统一按 REASONING_EVENT_TYPES 归一。
+REASONING_EVENT_TYPES = REASONING_ALIASES
 
 #: 工具调用/工具回执：工具心跳，计入有效进展（跑命令、写文件、commit 都落在这里）。
 TOOL_USE_EVENT_TYPES = frozenset({"tool_use"})

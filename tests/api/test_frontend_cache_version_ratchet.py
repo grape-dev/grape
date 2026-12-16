@@ -23,25 +23,25 @@ FROZEN = {
         '.min.js': '1',
         'account-view.js': '75',
         'agent-view.js': '56',
-        'all-views.css': '226',
+        'all-views.css': '228',
         'api.js': '46',
-        'app.css': '14',
+        'app.css': '15',
         'app.js': '356',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'autopilot-view.js': '88',
         'browser-check.js': '1',
-        'chat-view.js': '75',
+        'chat-view.js': '77',
         'dashboard-view.js': '179',
         'deeplink.js': '1',
         'echarts.min.js': '1',
-        'event-view.js': '84',
+        'event-view.js': '86',
         'faro-web-sdk.iife.js': '1',
         'faro-web-tracing.iife.js': '1',        'faro.js': '9',
         'feedback-dialog.js': '50',
         'host-status.js': '1',
         'im-channel.js': '58',
-    'issues-view.js': '120',        'jquery.min.js': '1',
+    'issues-view.js': '121',        'jquery.min.js': '1',
         'knowledge-view.js': '49',
         'login-view.js': '2',
         'marked.min.js': '1',
@@ -73,7 +73,7 @@ FROZEN = {
     },
     'register.html': {
         'api.js': '46',
-        'app.css': '14',
+        'app.css': '15',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
@@ -81,7 +81,7 @@ FROZEN = {
     },
     'forgot.html': {
         'api.js': '46',
-        'app.css': '14',
+        'app.css': '15',
         'auth.css': '1',
         'auth.js': '8',
         'forgot-view.js': '5',
@@ -173,7 +173,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('226', 'bb9ded5cf4f1ccc9')
+ALL_VIEWS = ('228', 'fa67990558827584')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

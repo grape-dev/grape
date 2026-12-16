@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from src.kernel.config import log
+from src.kernel.issue_read_caller_metrics import normalize_operation
 from src.kernel.repo_key import to_repo_key
 
 VCS_STATUS_OK = "ok"
@@ -59,6 +60,28 @@ _CACHE_LOCK = threading.Lock()
 _CALLER_LOG_DEDUPER = None
 _CALLER_LOG_LOCK = threading.Lock()
 
+#: 调用方永久失败的键级退避（Issue #6814）：同一 (repo_key, operation) 失败后 1h 内
+#: 不再打上游。状态只留进程内存——403 是「这一方凭据」的现象，不能写仓库级台账
+#: （#3759 铁律）。退避 ≥1 次/小时对应验收口径；恢复 200 时整键清除。
+CALLER_BACKOFF_SECONDS = 3600.0
+
+#: 只有凭据/权限域的永久失败才升级为键级退避（Issue #6814 QA 复审）：
+#: - 401/403：这一方凭据看不到仓库/无权操作，换 provider、补协作者或换 token 才恢复，
+#:   对整条 ``(repo_key, operation)`` 链路同源；
+#: - 422：上游拒绝这组凭据/参数组合，同源不可自愈。
+#: 404/410 是**资源级**事实（某条 issue 不存在），与仓库和调用方凭据无关；若并入同一
+#: 归一键，一条不存在的 issue 就会把该仓其它 issue 读短路成 404/unknown，覆盖既有
+#: 每 issue 语义（HTTP 路由与平台读路径都要保持原状）。它们只计指标、打日志，不退避。
+CALLER_BACKOFF_STATUSES = frozenset({401, 403, 422})
+
+#: key -> 到期时刻（UTC datetime）。key = f"{repo_key}:{normalize_operation(operation)}"，
+#: operation 的数字段（issue 号）归一为 ``_``——仅凭据域状态复用该键，404/410 不入键。
+_CALLER_BACKOFF: dict[str, datetime] = {}
+#: key -> 退避期内上次的凭据域失败状态码；HTTP 路由据此在退避期原样回放 401/403/422。
+_CALLER_LAST_STATUS: dict[str, int] = {}
+#: 已输出过归属人提示的键：同一键只在首次告警时给一次处置指引，退避到期重试不重复。
+_CALLER_HINTED: set[str] = set()
+
 
 def _caller_log_deduper():
     global _CALLER_LOG_DEDUPER
@@ -81,6 +104,9 @@ def clear_cache() -> None:
         _STATE_CACHE.clear()
         _LAST_NOTE_AT.clear()
         _PROBE_LEASES.clear()
+        _CALLER_BACKOFF.clear()
+        _CALLER_LAST_STATUS.clear()
+        _CALLER_HINTED.clear()
     with _CALLER_LOG_LOCK:
         _CALLER_LOG_DEDUPER = None
 
@@ -99,6 +125,15 @@ def is_repo_absence_status(status: Any) -> bool:
     except (TypeError, ValueError):
         return False
     return code in REPO_ABSENCE_STATUSES
+
+
+def is_caller_backoff_status(status: Any) -> bool:
+    """凭据/权限域永久失败才建 caller 级键退避；404/410 等资源级状态不建。"""
+    try:
+        code = int(status)
+    except (TypeError, ValueError):
+        return False
+    return code in CALLER_BACKOFF_STATUSES
 
 
 def backoff_seconds(fail_count: int) -> int:
@@ -309,20 +344,122 @@ def _throttle_note(rk: str, now_dt: datetime) -> bool:
         return False
 
 
+def _caller_key(repo_key: str, operation: str) -> str:
+    return f"{repo_key}:{normalize_operation(operation)}"
+
+
+def _caller_failure_hint(status_code: Any) -> str:
+    """首次告警的归属人提示：按状态码分型「资源不存在 / 凭据或权限 / 请求不合法」。"""
+    try:
+        code = int(status_code)
+    except (TypeError, ValueError):
+        code = 0
+    if code == 404:
+        return ("hint=caller-scoped resource not found for this credential "
+                "(not repo absence): verify the owner/repo and issue number")
+    if code in (401, 403):
+        return ("hint=caller credential issue, not repo absence: "
+                "if the credential type is not a session-level token, switch to a session "
+                "token (tk_/tko_) — otherwise rebind the provider or add the bot/user as a "
+                "collaborator so the upstream repo becomes visible")
+    return ("hint=caller-scoped permanent request failure, not repo absence: check the "
+            "request parameters and the caller credential")
+
+
+def allow_caller_read(repo_key: str, *, operation: str = "",
+                      now: Optional[datetime] = None) -> bool:
+    """调用方读是否放行（Issue #6814）。退避期内返回 False（0 上游请求）。
+
+    到点后清键放行一次；读到 200 时由 ``note_caller_recovery`` 提前清除。
+    """
+    rk = to_repo_key(repo_key)
+    if not rk:
+        return True
+    key = _caller_key(rk, operation)
+    now_dt = _now(now)
+    with _CACHE_LOCK:
+        deadline = _CALLER_BACKOFF.get(key)
+        if deadline is None:
+            return True
+        if now_dt < deadline:
+            return False
+        _CALLER_BACKOFF.pop(key, None)
+        _CALLER_LAST_STATUS.pop(key, None)
+        # 到期只放行一次探测：保留 _CALLER_HINTED，使「首次告警仅一次」在重试仍失败时成立。
+        return True
+
+
+def caller_backoff_status(repo_key: str, *, operation: str = "",
+                          now: Optional[datetime] = None) -> Optional[int]:
+    """退避期内返回上次的永久失败状态码；不在退避期（或已到期放行）返回 None。
+
+    HTTP 读路由在调用上游前用它短路：按原状态码回放 403/404（不改对外契约），
+    退避期内 0 上游请求。到期边界与 ``allow_caller_read`` 一致。
+    """
+    rk = to_repo_key(repo_key)
+    if not rk:
+        return None
+    key = _caller_key(rk, operation)
+    with _CACHE_LOCK:
+        deadline = _CALLER_BACKOFF.get(key)
+        if deadline is None or _now(now) >= deadline:
+            return None
+        return _CALLER_LAST_STATUS.get(key)
+
+
+def note_caller_recovery(repo_key: str, *, operation: str = "") -> bool:
+    """读到 200 时清除该 (repo_key, operation) 的调用方退避与提示状态。"""
+    rk = to_repo_key(repo_key)
+    if not rk:
+        return False
+    key = _caller_key(rk, operation)
+    with _CACHE_LOCK:
+        had = key in _CALLER_BACKOFF or key in _CALLER_HINTED
+        _CALLER_BACKOFF.pop(key, None)
+        _CALLER_LAST_STATUS.pop(key, None)
+        _CALLER_HINTED.discard(key)
+    return had
+
+
 def note_caller_error(repo_key: str, status_code: Any, *,
                       operation: str = "", now: Optional[datetime] = None) -> dict:
     rk = to_repo_key(repo_key)
     if not rk or not is_permanent_status(status_code):
         return state(rk)
+    # 每次失败都计入指标（维度 repo_key/status_code/operation，install 前 no-op），
+    # 让个人仓/跨组织仓 403 可按仓聚合查询，而不是只存在于日志。
+    try:
+        from src.kernel import issue_read_caller_metrics as _caller_metrics
+        _caller_metrics.observe(rk, status_code, operation)
+    except Exception:  # noqa: BLE001 - 指标失败不得改变读路径语义
+        pass
+    key = _caller_key(rk, operation)
+    _backs_off = is_caller_backoff_status(status_code)
+    if _backs_off:
+        with _CACHE_LOCK:
+            _CALLER_BACKOFF[key] = _now(now) + timedelta(seconds=CALLER_BACKOFF_SECONDS)
+            _CALLER_LAST_STATUS[key] = int(status_code)
+            _first_hint = key not in _CALLER_HINTED
+            if _first_hint:
+                _CALLER_HINTED.add(key)
+    else:
+        # 资源级状态（404/410 等）不进退避键，也不占用「首告警仅一次」标记——
+        # 否则一条不存在的 issue 会把后续真正的凭据告警降噪掉。
+        _first_hint = True
     # QA 复审 Optional：调用方轮询不存在的 issue 时本函数逐请求打一条 info，会抵掉
     # 本 Issue 的降噪收益 → 复用 kernel 的窗口去重（同 key 窗口内首条 info，其余
     # 降 debug 并计入折叠数），窗口长度与上游日志同源（GRAPE_UPSTREAM_LOG_WINDOW_SECONDS）。
     _msg = (f"issue_poll_breaker: caller-scoped permanent failure {rk} "
             f"(status={status_code} on {operation or 'read'}); "
             f"repo ledger untouched (credential/request error, not repo absence)")
-    _dec = _caller_log_deduper().note(f"{rk}:{status_code}:{operation or 'read'}")
+    if not _backs_off:
+        _msg += "; resource-scoped 404/410 keeps per-issue semantics, no repo-wide backoff"
+    _dec = _caller_log_deduper().note(f"{key}:{status_code}")
     if _dec.emit_full:
-        log.info(_msg + (f" (deduped folded={_dec.folded})" if _dec.folded else ""))
+        _msg += (f" (deduped folded={_dec.folded})" if _dec.folded else "")
+        if _first_hint:
+            _msg += f"; {_caller_failure_hint(status_code)}"
+        log.info(_msg)
     else:
         log.debug(_msg + f" (windowed folded={_dec.folded})")
     return state(rk)
