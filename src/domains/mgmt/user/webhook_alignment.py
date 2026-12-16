@@ -649,13 +649,17 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
 
     `apply=False` 只做盘点（返回待对齐清单，不改任何状态），便于灰度前后核对。
     单仓任一步骤失败 → 记 `webhook_pending` 后继续下一个仓，绝不整批中断。
-    返回 `{"total", "aligned", "pending", "skipped", "items": [...]}`。
+    返回 `{"total", "aligned", "pending", "skipped", "admin_required", "terminal",
+    "items": [...]}`：`items` 每项为 `{repo_key, action, ...}`，`action` 取
+    `aligned` / `pending` / 具体终态（`admin_required` / `repo_moved` /
+    `repo_deleted` / `credential_denied`）/ `pending-align`（`apply=False` 盘点）。
+    `admin_required` 与 `terminal` 分列计数，其余终态不折进任何一个「还债」桶。
     """
     from src.domains.mgmt.user.db import get_webhook_url
 
     rows = rows_provider() if rows_provider else _owner_mode_rows(providers)
     summary = {"total": len(rows), "aligned": 0, "pending": 0, "skipped": 0,
-               "admin_required": 0, "items": []}
+               "admin_required": 0, "terminal": 0, "items": []}
     if not rows:
         return summary
 
@@ -683,7 +687,7 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
             if outcome["action"] == ADMIN_REQUIRED_STATUS:
                 summary["admin_required"] += 1
             else:
-                summary["terminal"] = summary.get("terminal", 0) + 1
+                summary["terminal"] += 1
             summary["items"].append({"repo_key": repo_key,
                                      "action": outcome["action"],
                                      **({"result": outcome["result"]}

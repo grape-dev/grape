@@ -3341,6 +3341,11 @@ def credential_state_fields(state: dict | None) -> dict:
     不能翻成「托管行存在」。托管存在性由调用方自己的 ``in_managed`` 表达。
     state 由 ``managed_repo_credential_states`` 按托管行产出，空/None 即未托管。缺任一要件（含 webhook 未建）都算缺项：webhook 缺失的仓
     不是「未托管」，而是已托管但平台推不动，必须和缺推送凭据一样亮信标与补全入口。
+
+    ``credential_missing`` / ``credential_missing_fields`` 保持对外开放契约的旧门控
+    （**webhook 已建**才谈「凭据缺」），第三方按 help/api 的旧描述读仍成立；含 webhook
+    的全量缺项统一走 ``missing``。前端已同时认 ``missing`` 与 ``credential_complete``，
+    所以收紧这两个兼容字段不影响修复入口。
     """
     if not state:
         return {
@@ -3350,14 +3355,18 @@ def credential_state_fields(state: dict | None) -> dict:
             "credential_missing_fields": [],
         }
     complete = bool(state.get("complete"))
+    has_webhook = bool(state.get("has_webhook"))
     missing = list(state.get("missing") or [])
+    # 兼容字段保留旧门控：只有「webhook 已建但凭据不全」才算 credential_missing。
+    # webhook 都没建的仓由 missing 表达（含 "webhook"），不放这两个字段。
+    legacy_missing = has_webhook and not complete
     return {
         # is_hosted 与 credential_complete 同值（对外兼容口径）；存在性走 in_managed。
         "is_hosted": complete,
         "credential_complete": complete,
         "missing": missing,
-        "credential_missing": not complete,
-        "credential_missing_fields": missing,
+        "credential_missing": legacy_missing,
+        "credential_missing_fields": missing if legacy_missing else [],
     }
 
 

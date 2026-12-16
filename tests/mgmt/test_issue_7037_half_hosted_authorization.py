@@ -75,11 +75,15 @@ def test_half_hosted_boolean_is_credential_completeness():
     assert "push_credential" in _half["credential_missing_fields"]
 
     # 托管行存在但 webhook 未建：已托管 + 缺项（不是未托管）。
+    # 兼容字段 credential_missing 保留旧门控（webhook 已建才谈缺凭据），
+    # 全量缺项只看 missing——第三方按 help/api 的旧描述读不会被改语义。
     _insert(RK_UNHOSTED, webhook_id=0)
     _none = credential_state_fields(managed_repo_credential_state(RK_UNHOSTED))
     assert _none["is_hosted"] is False
-    assert _none["credential_missing"] is True
-    assert "webhook" in _none["credential_missing_fields"]
+    assert _none["credential_complete"] is False
+    assert _none["credential_missing"] is False, "webhook 未建不计入兼容字段"
+    assert _none["credential_missing_fields"] == []
+    assert "webhook" in _none["missing"], "全量缺项必须含 webhook"
 
     # 托管行不存在：唯一显示「未托管 + 加入并托管」的分支。
     _absent = credential_state_fields(None)
@@ -91,9 +95,8 @@ def test_half_hosted_boolean_is_credential_completeness():
 def test_list_fields_expose_managed_and_completeness_separately():
     """存在性字段（``in_managed``）与完整性字段必须分开下发。
 
-    ``is_hosted`` 保持对外旧口径「三项齐备」，缺项一律走 ``credential_missing`` +
-    ``missing``；webhook 缺失同样要落进 missing，否则前端信标对「webhook 丢了」
-    的仓完全哑火。
+    ``is_hosted`` 保持对外旧口径「三项齐备」；缺项走 ``missing``（全量，含 webhook），
+    兼容字段 ``credential_missing`` / ``credential_missing_fields`` 维持旧门控。
     """
     from src.domains.mgmt.user.db import (
         managed_repo_credential_state, credential_state_fields)
@@ -103,14 +106,16 @@ def test_list_fields_expose_managed_and_completeness_separately():
     assert _half["is_hosted"] is False
     assert _half["credential_complete"] is False
     assert "push_credential" in _half["missing"]
-    assert _half["missing"] == _half["credential_missing_fields"]
+    assert _half["missing"] == _half["credential_missing_fields"], (
+        "webhook 已建时两条口径同值；webhook 未建则只有 missing 有值")
 
     _insert(RK_UNHOSTED, webhook_id=0)
     _none = credential_state_fields(managed_repo_credential_state(RK_UNHOSTED))
     assert _none["is_hosted"] is False
     assert _none["credential_complete"] is False
     assert "webhook" in _none["missing"], "webhook 缺失也必须进 missing（否则信标不亮）"
-    assert _none["credential_missing"] is True, "缺任一要件都算缺项（含 webhook 未建）"
+    # 兼容字段维持旧门控：webhook 未建时 credential_missing 仍为 false。
+    assert _none["credential_missing"] is False
 
 
 def _github_cfg():

@@ -304,8 +304,25 @@ function _reloadRepoData() {
 //   ① webhook/rebuild —— 平台用已有令牌链（托管人 → 平台列 → rc → bot）重建 hook 并生成验签密钥；
 //   ② rehost —— ①没修好时，用「我」自己的令牌重建 hook 并把「我」设为托管人（推送凭据=我的令牌）。
 // 两步都失败才把最后一条人话原因抛给用户（如「本仓托管人是 X，需仓库管理员授权」）。
+// 复审第5轮 D1：后端只给结构化 error_code、文案由前端本地化（与 api.js 统一错误映射
+// 同约定）。后端 message 是中文单语，直接上屏会让英文界面出现中文——先按
+// message_key（后端下发的本地化键）取词条，再按 error_code 映射，最后才回退原文。
+const _ERR_KEYS = {
+  REPO_ADMIN_REQUIRED: 'settings.host.err_repo_admin_required',
+  WEBHOOK_SECRET_NOT_APPLICABLE: 'settings.host.err_secret_not_applicable',
+  WEBHOOK_URL_NOT_CONFIGURED: 'settings.host.err_url_not_configured',
+  REPO_CREDENTIAL_INCOMPLETE: 'settings.host.err_credential_incomplete',
+  REHOST_REPAIR_FAILED: 'settings.host.err_rehost_repair_failed',
+  REPO_NOT_FOUND: 'settings.host.err_repo_not_found',
+}
 function _errText(e) {
   const det = (e && (e.detail || {})) || {}
+  const key = det.message_key || _ERR_KEYS[det.error_code]
+  if (key) {
+    // tOr：命中返回词条，未命中返回空串（t() 本身会把 key 原样返回，不能当命中）
+    const text = tOr(key, '')
+    if (text) return text
+  }
   return det.message || det.error_message || (e && e.message) || ''
 }
 function repairHosting() {

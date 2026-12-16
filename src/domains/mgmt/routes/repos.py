@@ -83,9 +83,21 @@ REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
 
 
 # ── 凭据健康 → 列表卡片宿主状态（Issue #6677；CS1-14 收敛两个列表端点的重复实现）──
+#: 终态（下一步动作各自不同）——它们优先于「凭据缺失」展示。
+_HOST_STATUS_TERMINAL = ("admin_required", "repo_moved", "repo_deleted", "credential_denied")
+
+
 def _compose_host_status(cred_missing: bool, raw_status: str) -> str:
-    """凭据缺失优先，其余沿用托管诊断（缺字段按空串）。"""
-    return "credential_missing" if cred_missing else (raw_status or "")
+    """终态优先，其次凭据缺失，其余沿用托管诊断（缺字段按空串）。
+
+    终态的原因与下一步动作各不相同（换管理员账号重托管 / 换新地址 / 由所有者解除 /
+    重新绑定凭据），不能因为同一行恰好还缺 webhook 就被压平成 credential_missing——
+    否则卡片会把「需管理员授权」说成「去补凭据」，用户按提示补也补不上。
+    """
+    raw = raw_status or ""
+    if raw in _HOST_STATUS_TERMINAL:
+        return raw
+    return "credential_missing" if cred_missing else raw
 
 
 def _apply_push_credential_health(host_status: str, health_val: str) -> str:

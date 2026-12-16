@@ -502,7 +502,7 @@ import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
-import { consumeReposBind } from '../lib/repos-bind-handoff.js'
+import { consumeReposBind, stashCurrentRepo } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
 
 const G = globalThis
@@ -1172,19 +1172,9 @@ function credentialDesc(health, expiresAt, fallback) {
 // onMounted 读取同一份 sessionStorage。
 function openRepoAccess(r) {
   if (!r) return
-  const state = {
-    fullName: r.full_name,
-    owner: r.owner,
-    name: r.name,
-    repoKey: r.repo_key || '',
-  }
-  // 复审 CS3-08：与 Dashboard 侧同构兜底——禁用会话存储/配额满时 setItem 会抛，
-  // 写不进去也不能让入口失效：照样跳设置页，只是少了「定位到该仓」的上下文。
-  try {
-    sessionStorage.setItem('currentRepo', JSON.stringify(state))
-  } catch (e) {
-    // 无会话存储：仅跳转
-  }
+  // 复审 CS1-14：交接形状与写库兜底收在 lib/repos-bind-handoff.js，与工作区顶部
+  // 同一入口共用；这里不再自己拼 state / 自己 catch。
+  stashCurrentRepo(r)
   if (G.app && typeof G.app.nav === 'function') G.app.nav('settings')
 }
 function repairHostFor(r) {

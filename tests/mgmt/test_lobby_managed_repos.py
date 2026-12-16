@@ -171,10 +171,11 @@ def test_filter_repos_member_managed_no_webhook_shows_joined():
     assert len(out) == 1
     assert out[0]["in_managed"] is True
     assert out[0]["is_joined"] is True
-    # is_hosted = 三项齐备（对外兼容），webhook 未建由 credential_missing 表达。
+    # is_hosted = 三项齐备（对外兼容）；webhook 未建由全量 missing 表达。
     assert out[0]["is_hosted"] is False
-    assert out[0]["credential_missing"] is True
-    assert "webhook" in out[0]["credential_missing_fields"]
+    assert out[0]["credential_complete"] is False
+    assert "webhook" in out[0]["missing"]
+    assert out[0]["credential_missing"] is False
     assert out[0]["can_host"] is False
     assert out[0]["role"] == "Member"
     _clean()

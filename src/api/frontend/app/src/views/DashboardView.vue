@@ -1646,7 +1646,7 @@ import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
 import { pluginsEnabled } from '../lib/features.js'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
-import { stashReposBind } from '../lib/repos-bind-handoff.js'
+import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
 import {
   linkedRepoDisplayName,
   linkedRepoOptionFor as findLinkedRepoOption,
@@ -5508,18 +5508,38 @@ function hostHintText() {
 function openRepoAccessFromWorkspace() {
   const repo = currentRepo()
   if (!repo) return
-  const state = {
-    fullName: (repo.owner || '') + '/' + (repo.name || ''),
-    owner: repo.owner,
-    name: repo.name,
-    repoKey: repo.repoKey || '',
-  }
-  try {
-    sessionStorage.setItem('currentRepo', JSON.stringify(state))
-  } catch (e) {
-    /* 无会话存储则仅跳转 */
-  }
+  // 复审 CS1-14：交接形状与写库兜底收在 lib/repos-bind-handoff.js，与列表页共用。
+  stashCurrentRepo({ owner: repo.owner, name: repo.name, repoKey: repo.repoKey })
   if (app().nav) app().nav('settings')
+}
+// 复审 CS4-03：只为读一行就每次挂载拉全量 /repos/member 是过度取数。
+// 先复用已加载的成员仓库清单（linkedRepoOptions）或 60s 内的缓存，未命中才回源；
+// 并发挂载共享同一个在途请求（in-flight 去重）。
+const _memberRowsCache = { at: 0, rows: null, inflight: null }
+const MEMBER_ROWS_TTL_MS = 60 * 1000
+function _memberRepos() {
+  if (linkedRepoOptionsReady.value && linkedRepoOptions.value.length) {
+    return Promise.resolve(linkedRepoOptions.value)
+  }
+  const now = Date.now()
+  if (_memberRowsCache.rows && now - _memberRowsCache.at < MEMBER_ROWS_TTL_MS) {
+    return Promise.resolve(_memberRowsCache.rows)
+  }
+  if (_memberRowsCache.inflight) return _memberRowsCache.inflight
+  _memberRowsCache.inflight = API()
+    .get('/repos/member')
+    .then(function (d) {
+      const rows = (d && d.repos) || []
+      _memberRowsCache.rows = rows
+      _memberRowsCache.at = Date.now()
+      _memberRowsCache.inflight = null
+      return rows
+    })
+    .catch(function () {
+      _memberRowsCache.inflight = null
+      return []
+    })
+  return _memberRowsCache.inflight
 }
 function loadCredentialHint() {
   const repo = currentRepo()
@@ -5528,10 +5548,8 @@ function loadCredentialHint() {
     return
   }
   const fullName = repo.owner + '/' + repo.name
-  API()
-    .get('/repos/member')
-    .then(function (d) {
-      const rows = (d && d.repos) || []
+  _memberRepos()
+    .then(function (rows) {
       const row =
         rows.find(function (r) {
           return repo.repoKey && r.repo_key === repo.repoKey
@@ -5542,7 +5560,10 @@ function loadCredentialHint() {
       // 存在性读 in_managed（is_hosted 是「凭据齐备」，半截托管仓为 false）。
       const managed = !!row && (row.in_managed === true
         || (row.in_managed === undefined && (row.is_joined === true || row.is_hosted === true)))
-      credHintVisible.value = !!(managed && row.credential_missing)
+      // 缺项读全量 missing（兼容字段 credential_missing 只覆盖「webhook 已建」那一段）。
+      const incomplete = !!(row && ((row.missing || []).length
+        || (row.credential_missing_fields || []).length || row.credential_missing))
+      credHintVisible.value = !!(managed && incomplete)
     })
     .catch(function () {
       credHintVisible.value = false

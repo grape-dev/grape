@@ -46,7 +46,9 @@ def repo_credential_incomplete(repo_key: str) -> "dict | None":
     except Exception as e:  # noqa: BLE001 - 判定不可用时放行（不把读库故障变成新死锁）
         log.warning(f"repo credential guard: state lookup failed {repo_key}: {e}")
         return None
-    return fields if fields.get("credential_missing") else None
+    # 判据用全量 missing（含 webhook 未建）；credential_missing 是加门控的兼容字段，
+    # 拿它判会把「webhook 都没建」的仓放过守卫。
+    return fields if fields.get("missing") else None
 
 
 def _is_platform_admin(user) -> bool:
@@ -82,7 +84,7 @@ def require_repo_credentials_complete(repo_key: str, action_label: str = "",
                 user_id=str((user or {}).get("id") or ""),
                 operator_id=str((user or {}).get("id") or ""),
                 detail={"repo_key": repo_key, "action": action_label,
-                        "missing": list(fields.get("credential_missing_fields") or [])})
+                        "missing": list(fields.get("missing") or [])})
         except Exception as e:  # noqa: BLE001 - 审计写失败不阻断管理员放行
             log.warning(f"repo credential guard: force audit failed {repo_key}: {e}")
         return None
@@ -91,7 +93,7 @@ def require_repo_credentials_complete(repo_key: str, action_label: str = "",
         host_login = get_host_vcs_username(repo_key) or ""
     except Exception:  # noqa: BLE001
         host_login = ""
-    missing = list(fields.get("credential_missing_fields") or [])
+    missing = list(fields.get("missing") or [])
     raise HTTPException(status_code=409, detail={
         "code": 409,
         "error_code": REPO_CREDENTIAL_INCOMPLETE,

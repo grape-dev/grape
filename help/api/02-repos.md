@@ -34,7 +34,12 @@
 | `in_managed` | 托管表里有没有这一行（是否托管过） | **列表主结论用它**：`false` 才是「未托管」 |
 | `is_hosted` | 三个要件（webhook + 验签密钥 + 推送凭据）是否齐备；与 `credential_complete` 同值 | 只用于凭据结论，不代表「有没有托管」 |
 | `credential_complete` | 同上（保留可空：`null` = 判定不可用） | 缺项判定 |
-| `missing` / `credential_missing_fields` | 缺哪几项（`webhook` / `webhook_secret` / `push_credential`） | 设置页缺项清单；`missing` 全量，`credential_missing_fields` 仅在 webhook 已建时下发（兼容字段） |
+| `missing` / `credential_missing_fields` | 缺哪几项（`webhook` / `webhook_secret` / `push_credential`） | 设置页缺项清单；`missing` 全量，`credential_missing_fields` 仅在 webhook 已建时下发（兼容字段，口径未变） |
+| `credential_missing` | 「webhook 已建但凭据不全」的布尔（兼容字段，口径未变；webhook 未建时为 `false`） | 存量调用方沿用；判「有没有缺项」请读 `missing` |
+
+> `host_status` 的终态（`admin_required` / `repo_moved` / `repo_deleted` / `credential_denied`）
+> **优先于** `credential_missing` 展示：这些结论的下一步动作各不相同，不会被压平成
+> 「凭据未补全」。
 
 > ⚠️ 不要把 `is_hosted=false` 当成「未托管」渲染：webhook 丢失/凭据失效时它同样是 false，但仓库仍在托管表中。用 `is_hosted` 当主结论会把「待修复」显示成「被解绑」。
 

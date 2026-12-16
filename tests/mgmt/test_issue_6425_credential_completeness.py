@@ -472,8 +472,12 @@ class TestListManagedCredentialMissing:
 
         for name, body in (("member", member), ("managed", managed),
                            ("settings", settings_fields)):
-            # 三接口同口径：is_hosted=三项齐备（缺 webhook 即 false），缺项字段保持 true。
+            # 三接口同口径：is_hosted=三项齐备（缺 webhook 即 false）；
+            # 全量缺项走 missing，兼容字段 credential_missing 维持旧门控（webhook 未建为 false）。
             assert body["is_hosted"] is False, name
+            assert body["credential_complete"] is False, name
+            assert body["credential_missing"] is False, name
+            assert "webhook" in body["missing"], name
             assert body["credential_missing"] is True, name
             assert "webhook" in body["credential_missing_fields"], name
 

@@ -380,13 +380,14 @@ def test_filter_repos_exposes_webhook_missing_status():
         "repo_key": RK, "is_admin": True,
     }], 0)
     assert len(rows) == 1
-    # is_hosted 是对外兼容口径「三项齐备」；webhook 未建走缺项信标，存在性看 in_managed。
+    # is_hosted 是对外兼容口径「三项齐备」；webhook 未建走 missing 信标，存在性看 in_managed。
     assert rows[0]["in_managed"] is True
     assert rows[0]["is_hosted"] is False
-    assert rows[0]["credential_missing"] is True
-    assert "webhook" in rows[0]["credential_missing_fields"]
-    # 缺项优先映射为兼容状态 credential_missing，具体缺哪项由字段清单表达。
-    assert rows[0]["host_status"] == "credential_missing"
+    assert "webhook" in rows[0]["missing"]
+    # 兼容字段保持旧门控：webhook 未建时不下发 credential_missing。
+    assert rows[0]["credential_missing"] is False
+    # 兼容字段为 false 时不再压平：原始托管诊断照原样透出（webhook_missing）。
+    assert rows[0]["host_status"] == "webhook_missing"
 
 
 def test_list_managed_repos_exposes_host_status(monkeypatch):
@@ -409,3 +410,25 @@ def test_get_managed_repos_includes_host_status():
     mark_user_repo_join(1, RK, is_join=True, is_admin=True)
     rows = {r["repo_key"]: r for r in get_managed_repos(1)}
     assert rows[RK]["host_status"] == "webhook_missing"
+
+
+def test_terminal_host_status_wins_over_credential_missing():
+    """复审第5轮 A14：终态不能被压平成本地 credential_missing。
+
+    同一行既缺 webhook 又落终态（GitHub 无托管人 → 重建失败落 admin_required）时，
+    列表必须回终态：四种终态的下一步动作完全不同（换管理员重托管 / 换新地址 /
+    由所有者解除 / 重新绑定凭据），压成「凭据未补全」会让用户去补一个补不上的东西。
+    """
+    from src.domains.mgmt.routes.repos import _filter_repos
+    from src.domains.mgmt.user.db import set_host_status
+
+    _add_repo(webhook_id=0)
+    for status in ("admin_required", "repo_moved", "repo_deleted", "credential_denied"):
+        set_host_status(RK, status, "repair", "x")
+        rows = _filter_repos(1, [{
+            "full_name": "diagnose/test", "owner": "diagnose", "name": "test",
+            "repo_key": RK, "is_admin": True,
+        }], 0)
+        assert rows[0]["host_status"] == status, (
+            f"{status}: 终态被压平（实际 {rows[0]['host_status']}）")
+        assert rows[0]["credential_complete"] is False
