@@ -158,6 +158,7 @@ def test_resume_after_cancel_no_duplicate_card():
 def test_route_cancel_and_resume_all_rows_idempotent():
     """历史多行：route cancel/resume 对同一 repo_key+issue_number 全行幂等。"""
     from src.domains.runtime.routes.issues import cancel_issue, resume_issue
+    from src.api import a2a_dispatch as a2ad
 
     _drop_unique_index()
     _seed(5, "awaiting_input")
@@ -172,7 +173,12 @@ def test_route_cancel_and_resume_all_rows_idempotent():
             statuses = [r[0] for r in c.fetchall()]
         assert statuses == ["cancelled"] * 3, statuses
 
-        with patch("urllib.request.urlopen"):
+        _target = {"base": "http://127.0.0.1:9100", "source": "test",
+                   "verified": True, "candidates": [],
+                   "candidate_base_url": "http://127.0.0.1:9100",
+                   "reason": "test"}
+        with patch.object(a2ad, "resolve_a2a_dispatch_target", return_value=_target), \
+             patch.object(a2ad, "dispatch_a2a", return_value={"status": "ok"}):
             assert asyncio.run(resume_issue(first_id, user={"id": 999}))["status"] == "processing"
         with db_lock:
             c = db.cursor()
