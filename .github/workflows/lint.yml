@@ -351,7 +351,20 @@ jobs:
                             tests/api/test_issue_7037_credential_dispatch_gate.py \
                             tests/api/test_issue_7037_error_code_locale_coverage.py \
                             tests/mgmt/test_issue_7037_write_guard_scope.py \
-                            tests/mgmt/test_issue_7037_stale_host_status.py
+                            tests/mgmt/test_issue_7037_stale_host_status.py \
+                            tests/mgmt/test_issue_7037_host_status_taxonomy.py \
+                            tests/api/test_verify_frontend_release.py
+      - name: Host/credential state projection regressions this branch rewrote
+        # REQ-D15：本单改写了这 6 个既有套件的断言（is_hosted → isManaged、终态不被压平、
+        # 凭据齐备时不再报半截等）。本 job 是逐文件白名单、无目录级兜底，不登记就 CI 零命中，
+        # 断言被改回去也静默绿。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_2126_host_diagnostics.py \
+                            tests/mgmt/test_lobby_managed_repos.py \
+                            tests/mgmt/test_issue_6425_credential_completeness.py \
+                            tests/mgmt/test_issue_5374_scenarios.py
+          node tests/js/test_issue_3941_hosted_filter_checkbox.js
+          node tests/js/test_issue_4172_repos_scope_ui.js
       - name: Autopilot no-progress stall regression (issue #3741)
         # PR #2160 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
         # 合入后「指纹判据 / 重派耗尽收口 / poll 超时终止 / 反向残留 sweep」四族静默回归不可见。

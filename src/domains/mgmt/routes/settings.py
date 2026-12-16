@@ -1041,9 +1041,13 @@ def _credential_state_fields(repo_key: str) -> dict:
         return {}
     _fields = credential_state_fields(_st)
     _fields["host_user_id"] = str(get_host_user_id(repo_key) or "")
-    # Issue #7037：终态「需管理员授权」需要在设置页显性呈现（列表布尔会把它
-    # 收敛成 credential_missing，不能用列表口径）。
-    _fields["host_status"] = str(get_host_status(repo_key) or "")
+    # Issue #7037 CS1-11：与列表/托管列表同一份投影，否则同一行在列表读空串、
+    # 在这里读 webhook_pending，同一条出参里 credential_complete=true 与
+    # host_status=webhook_pending 自相矛盾。终态在 compose 里优先返回，
+    # 「需管理员授权」仍会显性呈现。
+    from src.domains.mgmt.user.host_status import compose as _compose_host_status
+    _fields["host_status"] = _compose_host_status(
+        _fields["credential_complete"], str(get_host_status(repo_key) or ""))
     return _fields
 
 

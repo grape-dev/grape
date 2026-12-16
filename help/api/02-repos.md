@@ -46,6 +46,10 @@
 > 下发（空串）。否则同一行会出现列表卡亮「!（半截托管）」而工作台说「Webhook 正常」的
 > 自相矛盾。真缺项的行由 `missing` 表达，信号不丢；缺项时的 `webhook_missing` / `bot_missing`
 > 仍原样保留（它们说得清缺什么），说不清的流程标记收成 `credential_missing`。
+>
+> `webhook_stale` / `webhook_mismatch`（地址漂移 / 验签密钥不一致）下一步是**重建 webhook**，
+> 不是补凭据，因此齐备与否都原样下发。取值域与投影口径的单一来源见
+> `src/domains/mgmt/user/host_status.py`：列表、托管列表、设置页、补绑出参共用一份。
 
 > ⚠️ 不要把 `is_hosted=false` 当成「未托管」渲染：webhook 丢失/凭据失效时它同样是 false，但仓库仍在托管表中。用 `is_hosted` 当主结论会把「待修复」显示成「被解绑」。
 

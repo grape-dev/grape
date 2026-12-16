@@ -99,15 +99,28 @@ def test_real_missing_credential_still_reports_missing():
         _purge()
 
 
-def test_compose_host_status_mapping_is_single_source():
-    """三处调用点共用同一映射，这里直接钉住它的四类输入。"""
-    f = repos_mod._compose_host_status
-    assert f(True, "webhook_pending") == ""
-    assert f(True, "webhook_missing") == ""
-    assert f(True, "partial") == ""
-    assert f(True, "bot_missing") == ""
-    assert f(True, "admin_required") == "admin_required"
-    assert f(False, "webhook_pending") == "credential_missing", "流程标记说不清缺什么，收成补凭据"
-    assert f(False, "webhook_missing") == "webhook_missing", "具体缺项标记保留"
-    assert f(None, "webhook_pending") == "webhook_pending", "判定不可用时不改写原始诊断"
-    assert f(True, "") == ""
+def test_managed_list_projection_matches_member_list():
+    """`/repos/managed` 与 `/repos/member` 对同一行下发同一个 host_status。
+
+    CS1-11：此前只有列表接口走投影，托管列表直出库里原值，同一行两个答案。
+    这里真调两个接口的构建函数（同一个 DB 行），不是只钉投影函数的入参。
+    """
+    _purge()
+    try:
+        _insert(COMPLETE, "webhook_pending")
+        from src.domains.mgmt.user import db as user_db
+        user_db.mark_user_repo_join(UID, COMPLETE, is_join=True, is_admin=True)
+        member = _host_status(COMPLETE)
+        managed = repos_mod.list_managed_repos(user={"id": UID, "org_id": ""}, q="")
+        rows = managed["repos"] if isinstance(managed, dict) else managed
+        row = [r for r in rows if r["repo_key"] == COMPLETE]
+        assert row, f"/repos/managed 未返回该行: {managed}"
+        assert (row[0].get("host_status") or "") == (member.get("host_status") or "") == "", \
+            f"同一行两个接口结论不一致: member={member.get('host_status')!r} " \
+            f"managed={row[0].get('host_status')!r}"
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?", (UID, COMPLETE))
+            db.commit()
+        _purge()

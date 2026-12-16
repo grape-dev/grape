@@ -65,10 +65,13 @@ class WebhookAlignError(RuntimeError):
         self.error_code = error_code
 
 
+from src.domains.mgmt.user.host_status import TERMINAL
+
 #: Issue #7037：对齐失败可归入结果语义时落终态，不再每轮重试写原始 404。
-_TERMINAL_ALIGN_ACTIONS = frozenset({
-    ADMIN_REQUIRED_STATUS, "repo_moved", "repo_deleted", "credential_denied",
-})
+#: 集合来自 ``host_status.TERMINAL``（唯一来源），不在本模块再手写一份——
+#: 终态词表原先在四处各自枚举，新增一种就要同步四处，漏一处会出现
+#: 「列表压平成缺凭据」或「重试队列永远不收敛」。
+_TERMINAL_ALIGN_ACTIONS = frozenset(TERMINAL)
 
 #: 可作为「仓库 admin 身份」的候选令牌来源。GitHub 用 bot token 建 hook 必 404；
 #: 只有托管人个人令牌 / 历史 admin OAuth 令牌 / rc webhook 行（或调用方显式注入的

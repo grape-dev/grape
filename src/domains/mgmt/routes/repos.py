@@ -83,39 +83,12 @@ REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
 
 
 # ── 凭据健康 → 列表卡片宿主状态（Issue #6677；CS1-14 收敛两个列表端点的重复实现）──
-#: 终态（下一步动作各自不同）——它们优先于「凭据缺失」展示。
-_HOST_STATUS_TERMINAL = ("admin_required", "repo_moved", "repo_deleted", "credential_denied")
-
-#: 「流程停在半路」的历史标记：写于当时那一步失败，成功之后没有清回去。
-#: 凭据事实齐备时它们是纯残留，直接按「完整」下发——否则列表卡亮「!」（半截托管），
-#: 工作台那侧只看 webhook_state 说「Webhook 正常」，同一行两处结论打架。
-#: 真缺 webhook 的行 missing[] 里就有 webhook，会走上面 credential_missing 分支，不丢信号。
-_HOST_STATUS_FLOW_MARKERS = ("bot_missing", "webhook_missing", "webhook_pending", "partial")
-
-
-def _compose_host_status(credential_complete, raw_status: str) -> str:
-    """终态优先，其次凭据是否齐备，其余沿用托管诊断（缺字段按空串）。
-
-    ``credential_complete`` 为 ``None`` 表示判定不可用（读库失败），此时不改写原始诊断。
-    注意入参是**齐备**而不是兼容字段 ``credential_missing``——后者是「webhook 已建但
-    凭据不齐」的窄门控，拿它判会把「webhook 都没建」的行放过，host_status 反被清空。
-
-    终态的原因与下一步动作各不相同（换管理员账号重托管 / 换新地址 / 由所有者解除 /
-    重新绑定凭据），不能因为同一行恰好还缺 webhook 就被压平成 credential_missing——
-    否则卡片会把「需管理员授权」说成「去补凭据」，用户按提示补也补不上。
-    """
-    raw = raw_status or ""
-    if raw in _HOST_STATUS_TERMINAL:
-        return raw
-    if credential_complete is None:
-        return raw
-    if not credential_complete:
-        # 缺项里带具体名字的标记（webhook_missing / bot_missing）比泛化的
-        # credential_missing 更有用，保留；webhook_pending 这类「流程停在半路」
-        # 的标记说不清缺什么，统一收成 credential_missing（下一步都是去补凭据）。
-        return raw if raw in ("webhook_missing", "bot_missing") else "credential_missing"
-    # 凭据齐备：流程标记是残留，按「完整」报（以凭据事实为准，不以历史流程态为准）
-    return "" if raw in _HOST_STATUS_FLOW_MARKERS else raw
+#: 取值域与投影口径的单一来源在 ``mgmt/user/host_status.py``：三个读取面（列表、
+#: 托管列表、设置页/补绑出参）共用同一份分类表，避免同一行在不同页面给出不同结论。
+from src.domains.mgmt.user.host_status import (  # noqa: E402
+    TERMINAL as _HOST_STATUS_TERMINAL,
+    compose as _compose_host_status,
+)
 
 
 def _apply_push_credential_health(host_status: str, health_val: str) -> str:
@@ -4853,8 +4826,10 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         "is_hosted": bool(state.get("complete")),
         "credential_complete": bool(state.get("complete")),
         "missing": state.get("missing", []),
-        # F3：help/api/02-repos.md 出参声明 host_status，补绑后回读托管状态，消除文档-实现漂移
-        "host_status": get_host_status(repo_key) or "",
+        # F3：help/api/02-repos.md 出参声明 host_status，补绑后回读托管状态，消除文档-实现漂移。
+        # CS1-11：与列表/设置页同一份投影，不能直出库里的原始值。
+        "host_status": _compose_host_status(bool(state.get("complete")),
+                                            get_host_status(repo_key) or ""),
     }
 
 
