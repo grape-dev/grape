@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div class="az">
     <div class="az-head">
       <div class="az-head-main">
@@ -254,7 +254,8 @@ async function load() {
     else if (tab.value === 'config') data.value = await props.api('/authz/config')
     else if (tab.value === 'diagnostics') data.value = await props.api('/authz/diagnostics')
   } catch (e) {
-    error.value = (e && e.message) || String(e)
+    const d = e && e.detail
+    error.value = (d && (d.message || d.error_code)) || (e && (e.error_code || e.message)) || String(e)
   } finally {
     loading.value = false
   }

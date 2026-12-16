@@ -48,18 +48,29 @@ def _binding_labels(items: list[dict]) -> list[dict]:
     users: dict[str, dict] = {}
     keys: dict[str, dict] = {}
     orgs: dict[str, str] = {}
-    if uids:
-        ph = ",".join("?" * len(uids))
-        for r in _mgmt_rows(f"SELECT id, username, nickname FROM grape_accounts WHERE id IN ({ph})", tuple(uids)):
-            users[str(r.get("id"))] = r
+    try:
+        from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+
+        for uid in uids:
+            u = get_grape_account_by_id(uid)
+            if u:
+                users[uid] = u
+    except Exception:  # noqa: BLE001
+        users = {}
     if kids:
         ph = ",".join("?" * len(kids))
-        for r in _mgmt_rows(f"SELECT id, name, user_id FROM api_tokens WHERE id IN ({ph})", tuple(kids)):
-            keys[str(r.get("id"))] = r
-    if oids:
-        ph = ",".join("?" * len(oids))
-        for r in _mgmt_rows(f"SELECT id, name FROM organization WHERE id IN ({ph})", tuple(oids)):
-            orgs[str(r.get("id"))] = str(r.get("name") or "")
+        try:
+            for r in _mgmt_rows(f"SELECT id, name, user_id FROM api_tokens WHERE id IN ({ph})", tuple(kids)):
+                keys[str(r.get("id"))] = r
+        except Exception:  # noqa: BLE001
+            keys = {}
+    try:
+        from src.domains.mgmt.user.org_db import get_org
+
+        for oid in oids:
+            orgs[oid] = str((get_org(oid) or {}).get("name") or "")
+    except Exception:  # noqa: BLE001
+        orgs = {}
     for b in items:
         sub = str(b.get("subject_ref") or "")
         scope = str(b.get("scope_ref") or "")
