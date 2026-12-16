@@ -16,6 +16,12 @@ from src.kernel.log_dedupe import WindowDeduper
 # 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
 _DEPLOY_ROOT = os.path.dirname(os.path.dirname(DB_PATH))
 
+# F1(A14): PR 订阅段标题常量 — 组装端(下方 prompt 注入)与消费端
+# (event_pipeline._pr_subscription_state 的 marker 匹配)共用同一真源,
+# 英文化改写不得再单方面改字符串。
+PR_REVIEW_TASK_TITLE = "## PR Review Task"
+_PR_SUB_PROMPT_CONTRIBUTION = "This task comes from a PR subscription scene"
+
 def _local_port() -> str:
     """本机服务端口。
 
@@ -639,7 +645,10 @@ def build_role_definition(skills=None, agent_type="", repo_key="") -> str:
 # 其余异常(代码缺陷)按 error 级留痕并可归因(CS3-02)。
 
 _DIRECTORY_CACHE: dict = {"loaded_at": None, "data": None}
-_REGISTRY_LOAD_TTL = 60.0
+# F2(B2): TTL 口径 — registry 为低频变更资产(随 MR 评审入库),60s 陈旧窗口是
+# "改完到生效"的可接受上限;多 worker 窗口起点不同导致的短暂不一致由 TTL 收敛。
+# 若运维要求即时生效,设 GRAPE_AGENT_REGISTRY_TTL=0(每任务直读文件)。
+_REGISTRY_LOAD_TTL = float(os.environ.get("GRAPE_AGENT_REGISTRY_TTL", "60") or 60)
 
 def _registry_asset_path() -> str:
     """registry.yaml 绝对路径:显式配置 > 代码树根(按 __file__ 推导,独立于 DB 路径
@@ -653,7 +662,7 @@ def _registry_asset_path() -> str:
         "assets", "agent-registry", "registry.yaml")
 
 def _load_agent_registry() -> dict:
-    """读 assets/agent-registry/registry.yaml(60s TTL 缓存)。
+    """读 assets/agent-registry/registry.yaml(TTL 默认 60s,可 env 覆盖)。
 
     返回 {} 的情况只有两类(可归因):文件缺失(PyYAML 正常、资产未部署)或
     yaml 解析失败(OSError/yaml.YAMLError,warning 留痕)。其它异常按 error 级
@@ -695,8 +704,11 @@ def _load_agent_registry() -> dict:
 
 
 def _scene_nodes_for_issue(repo_key: str, issue_id: str):
-    """取「当前 issue 绑定场景」的启用节点 tag 集合(审核意见修正:按 issue 场景算,
-    不按仓库第一个场景);场景未绑定/解析失败返回 None(调用方降级)。"""
+    """取「当前 issue 绑定场景」的启用节点集合(F3: 复用平台 node_agent_role 口径,
+    id 优先、tag 兜底,不自建第三套判定);场景未绑定/解析失败返回 None(降级)。
+
+    返回:节点集合(可含中文等展示 tag)或 None。集合元素 = node_agent_role(node)。
+    """
     if not repo_key or ":" not in str(repo_key):
         return None
     try:
@@ -707,14 +719,17 @@ def _scene_nodes_for_issue(repo_key: str, issue_id: str):
         from src.api.pipeline_config import get_pipeline_config
         config = get_pipeline_config(scene_id, repo_key=repo_key) or {}
         nodes = config.get("nodes") or []
-        tags = set()
+        roles = set()
         for n in nodes:
             if not isinstance(n, dict) or not n.get("enabled", True):
                 continue
-            tag = str(n.get("tag") or n.get("id") or "").strip().lower()
-            if tag:
-                tags.add(tag)
-        return tags or None
+            # F3(A8): 复用既有角色口径(engine_select.node_agent_role,id 优先/tag 兜底),
+            # 经 runtime.public 转发访问(kernel 不直连 domains 的既有形态)。
+            from src.domains.runtime.public import node_agent_role as _node_agent_role
+            role = str(_node_agent_role(n) or "").strip().lower()
+            if role:
+                roles.add(role)
+        return roles or None
     except Exception as e:
         _log_safe("warning", f"agent directory scene resolve failed "
                              f"repo={repo_key} issue={issue_id}: {type(e).__name__}: {e}")
@@ -1811,7 +1826,7 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
 
     # PR 订阅场景提示
     if evt.get("_pr_sub_scene_id"):
-        parts.append(f"\n## PR Review Task\nThis task comes from a PR subscription scene:"
+        parts.append(f"\n{PR_REVIEW_TASK_TITLE}\nThis task comes from a PR subscription scene:"
                      f" the PR has no linked Issue. Review the changes of PR #{number} and"
                      f" post the result as a PR comment.")
 

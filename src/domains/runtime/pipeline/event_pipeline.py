@@ -3,6 +3,10 @@ import hashlib, json, os, re, time, uuid, threading
 from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR
+try:
+    from src.kernel import prompt_builder as _pb
+except ImportError:  # pragma: no cover — 裁剪场景降级,marker 回退存量中文
+    _pb = None
 # Issue #5939：兜底 git 身份单点定义在 cli_env_guard（注入侧与启动自检侧共同引用），
 # 不在本模块再维护一份字面量，避免双源漂移。
 from src.domains.runtime.developer_commands import command_action, parse_developer_command
@@ -11700,7 +11704,10 @@ def scene_env_mismatch_diagnostic(injected: str, authoritative: str) -> str:
 
 _PR_SUB_ISSUE_ID_RE = re.compile(r"^#?pr_\d+_")
 
-_PR_SUB_PROMPT_MARKERS = ("本任务来自 PR 订阅场景", "## PR 审查任务")
+_PR_SUB_PROMPT_MARKERS = (
+    "本任务来自 PR 订阅场景", "## PR 审查任务",
+    *((_pb.PR_REVIEW_TASK_TITLE, _pb._PR_SUB_PROMPT_CONTRIBUTION) if _pb is not None else ()),
+)  # F1(A14): 后两项与组装端共用真源
 
 def _is_autopilot_task(issue_id: str = "", event_seq: int = 0) -> bool:
     """判定任务是否来自 autopilot 调度（Issue #3744）。
