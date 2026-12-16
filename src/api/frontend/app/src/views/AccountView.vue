@@ -432,9 +432,9 @@
               {{ t('my_permissions_empty') }}
             </div>
             <template v-if="myPermissions.length">
-              <template v-for="(items, orgName) in myPermissionGroups.orgs" :key="orgName">
+              <template v-for="(group, orgName) in myPermissionGroups" :key="orgName">
                 <div class="myperm-section">{{ orgName }}</div>
-                <details v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
+                <details v-for="b in group.roles" :key="b.scope_ref + b.bundle_code" class="myperm-role">
                   <summary class="myperm-role-name">
                     {{ b.bundle_name || b.bundle_code }}
                     <span class="myperm-count">{{ (b.capabilities || []).length }} 项能力</span>
@@ -443,18 +443,18 @@
                     <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ c.name_zh || c.code }}</span>
                   </div>
                 </details>
-              </template>
-              <template v-for="(items, repo) in myPermissionGroups.repos" :key="repo">
-                <div class="myperm-section">{{ repo }}</div>
-                <details v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
-                  <summary class="myperm-role-name">
-                    {{ b.bundle_name || b.bundle_code }}
-                    <span class="myperm-count">{{ (b.capabilities || []).length }} 项能力</span>
-                  </summary>
-                  <div class="myperm-caps">
-                    <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ c.name_zh || c.code }}</span>
-                  </div>
-                </details>
+                <template v-for="(items, repo) in group.repos" :key="repo">
+                  <div class="myperm-repo">{{ repo }}</div>
+                  <details v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
+                    <summary class="myperm-role-name">
+                      {{ b.bundle_name || b.bundle_code }}
+                      <span class="myperm-count">{{ (b.capabilities || []).length }} 项能力</span>
+                    </summary>
+                    <div class="myperm-caps">
+                      <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ c.name_zh || c.code }}</span>
+                    </div>
+                  </details>
+                </template>
               </template>
             </template>
           </div>
@@ -2338,8 +2338,7 @@ function openPermissionSettings() {
 }
 const myPermissions = ref([])
 const myPermissionGroups = computed(function () {
-  const orgs = {}
-  const repos = {}
+  const groups = {}
   const seen = {}
   myPermissions.value.forEach(function (b) {
     const scope = String(b.scope_ref || '')
@@ -2347,17 +2346,17 @@ const myPermissionGroups = computed(function () {
     const key = scope + '\u0000' + code
     if (seen[key]) return
     seen[key] = true
+    const orgName = String(b.scope_org || '').trim()
+      || (scope === 'platform' ? '平台' : orgNameOf(scope.startsWith('org:') ? scope.slice(4).split('/repo:')[0] : scope))
+    if (!groups[orgName]) groups[orgName] = { roles: [], repos: {} }
     if (scope.indexOf('/repo:') >= 0) {
-      const orgName = String(b.scope_org || '').trim()
       const repo = String(b.scope_repo || scope.split('/repo:')[1] || scope)
-      const label = (orgName ? orgName + ' / ' : '') + repo
-      ;(repos[label] = repos[label] || []).push(b)
+      ;(groups[orgName].repos[repo] = groups[orgName].repos[repo] || []).push(b)
     } else {
-      const label = String(b.scope_org || '').trim() || (scope === 'platform' ? '平台' : scope)
-      ;(orgs[label] = orgs[label] || []).push(b)
+      groups[orgName].roles.push(b)
     }
   })
-  return { orgs: orgs, repos: repos }
+  return groups
 })
 function loadMyPermissions() {
   tabLoading.value = true
@@ -2794,6 +2793,11 @@ onMounted(function () {
   padding: 6px 0 8px 10px;
   border-left: 2px solid var(--b);
   margin-bottom: 4px;
+}
+.myperm-repo {
+  margin: 8px 0 2px 12px;
+  font-size: 12px;
+  color: var(--c-text-2);
 }
 .myperm-role-name {
   font-size: 13px;
