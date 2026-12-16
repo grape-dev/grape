@@ -478,8 +478,8 @@ class TestListManagedCredentialMissing:
             assert body["credential_complete"] is False, name
             assert body["credential_missing"] is False, name
             assert "webhook" in body["missing"], name
-            assert body["credential_missing"] is True, name
-            assert "webhook" in body["credential_missing_fields"], name
+            # 兼容字段只在 webhook 已建时下发，这里必须为空。
+            assert body["credential_missing_fields"] == [], name
 
 
 class TestSettingsCredentialFields:

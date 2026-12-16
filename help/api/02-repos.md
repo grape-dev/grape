@@ -134,11 +134,12 @@
 | `POST /api/repos/{owner}/{repo}/rehost` | 以当前账号重新托管并立即修复（webhook + 验签密钥一次补齐） | 200 `{repo_key, host_user_id, is_hosted, credential_complete, missing, host_status}`；502 `REHOST_REPAIR_FAILED` |
 | `POST /api/repos/{owner}/{repo}/host-request` | 通知当前托管人处理（见下条） | 见下条 |
 
-这四个动作**刻意不在 `grape` CLI 的公开命令面**：它们都要求「以浏览器登录身份证明
-我是该仓的仓库管理员或平台管理员」，且过程带交互（跳设置页、选托管人、看缺项清单）；
-暴露到 CLI/API Key 通道等于把「替别人改仓库托管」做成脚本能力，与 #7037 的授权口径
-相反。`repo_credential_guard` 的 409 `REPO_CREDENTIAL_INCOMPLETE` 是这些动作的**消费侧**
-守卫（流水线派发前拦），不是给外部脚本用的写入口。
+这四个动作**刻意不在 `grape` CLI 的命令面**（没有对应子命令，过程带交互：跳设置页、
+选托管人、看缺项清单），但调用面与其它 `/api/repos` 写接口一致——`x-token-scope` 为
+**user_only**（`grape_` API Key / JWT，`tk_` → 403）。授权判定**不靠凭据类别**，而是服务端
+每次按「当前账号是该仓的仓库管理员或平台管理员」校验并写审计行；API Key 拿到同一个
+用户身份，自然也过同一道判定。`repo_credential_guard` 的 409 `REPO_CREDENTIAL_INCOMPLETE`
+是这些动作的**消费侧**守卫（流水线派发前拦），不是写入口。
 
 ---
 

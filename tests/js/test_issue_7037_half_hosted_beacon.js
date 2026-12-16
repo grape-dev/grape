@@ -34,6 +34,8 @@ const EN_REPOS = JSON.parse(fs.readFileSync(
 const CI = fs.readFileSync(path.join(ROOT, '.github/workflows/lint.yml'), 'utf8');
 const DASH = fs.readFileSync(
   path.join(ROOT, 'src/api/frontend/app/src/views/DashboardView.vue'), 'utf8');
+const HANDOFF = fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/app/src/lib/repos-bind-handoff.js'), 'utf8');
 const GUARD = fs.readFileSync(
   path.join(ROOT, 'src/domains/mgmt/user/repo_credential_guard.py'), 'utf8');
 const PIPE = fs.readFileSync(path.join(ROOT, 'src/api/pipeline_executor.py'), 'utf8');
@@ -66,8 +68,13 @@ function cardBlock() {
 check('半截托管卡片挂感叹号信标并跳设置页', function () {
   assert.ok(/project-card-beacon/.test(VIEW), '应有感叹号信标元素');
   assert.ok(VIEW.includes("t('repos.card.half_hosted_beacon')"), '信标应引用专属词条');
+  // 复审 CS1-14：交接收进 lib/repos-bind-handoff.js（setItem + 写库兜底单点），
+  // 视图侧只调 stashCurrentRepo，不再自己拼 state。
+  assert.ok(/stashCurrentRepo/.test(HANDOFF), '交接实现在共享模块');
+  assert.ok(/CURRENT_REPO_KEY = 'currentRepo'/.test(HANDOFF), '交接键名单源');
+  assert.ok(/sessionStorage\.setItem\(CURRENT_REPO_KEY/.test(HANDOFF), '交接真正写入');
   const fn = funcBody(VIEW, 'openRepoAccess');
-  assert.ok(/sessionStorage\.setItem\('currentRepo'/.test(fn), '跳转前应写入当前仓库');
+  assert.ok(/stashCurrentRepo\(/.test(fn), '跳转前应交接当前仓库');
   assert.ok(/nav\('settings'\)/.test(fn), '信标应跳设置页');
 });
 
@@ -174,7 +181,7 @@ check('工作区顶部提示复用 settings.host.half_hosted_hint 与同一跳�
   assert.ok(EN.host.half_hosted_hint === EN_REPOS.card.half_hosted_beacon,
     'en 提示与列表信标必须字面一致');
   const fn = funcBody(DASH, 'openRepoAccessFromWorkspace');
-  assert.ok(/sessionStorage\.setItem\('currentRepo'/.test(fn), '跳转前写当前仓库');
+  assert.ok(/stashCurrentRepo\(/.test(fn), '跳转前走同一交接函数');
   assert.ok(/nav\('settings'\)/.test(fn), '跳转目标与列表信标一致');
 });
 
