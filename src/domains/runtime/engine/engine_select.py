@@ -2634,6 +2634,23 @@ def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:
     return len(changed_rows)
 
 
+def log_engine_rows_merged(rid_map: dict, credential_id, reason: str = "") -> None:
+    """引擎行替换的结构化事件：cid、影响引擎数、旧→新 id 映射。"""
+    if not rid_map:
+        return
+    _cid = credential_id
+    if isinstance(_cid, str) and _cid.isdigit():
+        # cid 在路由侧是整数、经 lib 参数传下来是字符串；事件按同一形态落库，便于对账。
+        _cid = int(_cid)
+    log.info("engine_change_event: %s", json.dumps({
+        "event": "engine_rows_merged",
+        "credential_id": _cid,
+        "reason": reason,
+        "engines_affected": len({int(v) for v in rid_map.values()}),
+        "id_mapping": {str(k): int(v) for k, v in rid_map.items()},
+    }, ensure_ascii=False))
+
+
 def merge_duplicate_engine_rows(credential_id: int, c=None) -> dict:
     """按 (credential_id, lower(name)) 去重合并引擎行（Issue #654），保留 MAX(id)。
 
@@ -3310,6 +3327,7 @@ def _merge_duplicate_engine_rows_locked(credential_id: int, c, commit: bool) -> 
             log.warning(f"merge_duplicate_engine_rows: delete replaced rows failed: {_e}")
         if commit:
             db.commit()
+    log_engine_rows_merged(rid_map, credential_id, reason="register-merge")
     return rid_map
 
 

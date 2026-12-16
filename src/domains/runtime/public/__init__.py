@@ -2569,6 +2569,9 @@ def change_credential_scope(cid: str, scope: str, repo_key: str, owner_id: str,
             c.execute(f"DELETE FROM engine_capabilities WHERE runtime_id IN ({ph})", tuple(replaced_ids))
             c.execute(f"DELETE FROM agent_runtimes WHERE id IN ({ph})", tuple(replaced_ids))
         out["merged"] = {str(k): v for k, v in rid_map.items()}
+        if rid_map:
+            from src.domains.runtime.engine.engine_select import log_engine_rows_merged
+            log_engine_rows_merged(rid_map, cid_s, reason="credential-scope-merge")
 
         c.execute("UPDATE agent_runtimes SET scope=?, owner_id=?, org_id=?, repo_key=? "
                   "WHERE credential_id=?", (scope, owner_id, org_id, repo_key or None, cid_s))

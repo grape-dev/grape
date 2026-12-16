@@ -64,6 +64,8 @@ class RuntimeRefReconciler:
         "chat_sessions_uid_nulled": 0,
         "runtime_bindings_deleted": 0,
         "scene_bindings_cleaned": 0,
+        "scene_bindings_remapped": 0,
+        "autopilot_bindings_remapped": 0,
     }
 
     def __init__(self, cursor, reason: str = "", emit_warn=None):
@@ -133,7 +135,10 @@ class RuntimeRefReconciler:
         self._reconcile_pool_and_capabilities(ids, keep_id, ph, drop_uids, keep_uid)
         self._reconcile_sessions(ids, keep_id, ph)
         self._reconcile_binding_table(ids, keep_id, ph)
-        if not keep_id:
+        if keep_id:
+            self._remap_scene_bindings(ids, keep_id)
+            self._remap_autopilot_bindings(ids, keep_id)
+        else:
             self._cleanup_scene_bindings(ids)
 
         log.info("Issue #646 引用%s对账报告: %s", mode,
@@ -253,6 +258,36 @@ class RuntimeRefReconciler:
                 self.report["runtime_bindings_deleted"] = purge_runtime_binding(ids)
         except Exception as _e:  # noqa: BLE001  # 历史库未建表=预期降级，但仍登记
             self._warn("devops_agent_runtime_binding", _e, action="table-unavailable")
+
+    def _remap_scene_bindings(self, ids, keep_id) -> None:
+        """保留存活行时把场景节点的旧 id 改指向存活行，绑定不悬空。"""
+        try:
+            from src.domains.runtime.engine.engine_select import remap_scene_engine_bindings
+            self.report["scene_bindings_remapped"] = remap_scene_engine_bindings(
+                {rid: keep_id for rid in ids})
+        except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
+            self._warn("devops_pipeline_scene", _e, action="step-failed")
+
+    def _remap_autopilot_bindings(self, ids, keep_id) -> None:
+        """自动化任务的引擎列表同样改指向存活行（任务级意图声明不悬空）。"""
+        try:
+            from src.domains.mgmt import public as _mgmt_ap
+            rid_map = {rid: keep_id for rid in ids}
+            changed = 0
+            for tid, raw in _mgmt_ap.list_autopilot_engine_ids_nonempty():
+                try:
+                    eids = json.loads(raw or "[]")
+                except Exception:  # noqa: BLE001  # 脏 JSON 跳过该行，其余照常对账
+                    continue
+                if not isinstance(eids, list):
+                    continue
+                new_eids = [rid_map.get(eid, eid) for eid in eids]
+                if new_eids != eids:
+                    _mgmt_ap.set_autopilot_engine_ids_any(tid, json.dumps(new_eids, ensure_ascii=False))
+                    changed += 1
+            self.report["autopilot_bindings_remapped"] = changed
+        except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
+            self._warn("autopilot_tasks", _e, action="step-failed")
 
     def _cleanup_scene_bindings(self, ids) -> None:
         try:

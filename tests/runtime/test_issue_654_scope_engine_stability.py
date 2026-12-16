@@ -63,6 +63,11 @@ def _seed():
             "INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, org_id) "
             "VALUES (?,?,?,?,?)",
             (_REPO_KEY, "t654owner", "blog-team", _REPO_FULL, _ORG_REPO))
+        # 绑仓授权（settings._assert_caller_owns_repos）按 user_repos 判调用方可见集合，
+        # 无该行即 403，往返用例走不到引擎行断言。
+        c.execute("DELETE FROM user_repos WHERE user_id=?", (_USER_ID,))
+        c.execute("INSERT INTO user_repos (repo_key, user_id, is_join, is_admin) VALUES (?,?,1,1)",
+                  (_REPO_KEY, _USER_ID))
         db.commit()
     yield
     with db_lock:
@@ -73,6 +78,7 @@ def _seed():
         c.execute("DELETE FROM organization WHERE id IN (?,?)", (_ORG_PERSONAL, _ORG_REPO))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_REPO_KEY,))
         c.execute("DELETE FROM grape_accounts WHERE id=?", (_USER_ID,))
+        c.execute("DELETE FROM user_repos WHERE user_id=?", (_USER_ID,))
         c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id LIKE 't654-%'")
         c.execute("DELETE FROM autopilot_tasks WHERE name LIKE 't654-%'")
         c.execute("DELETE FROM devops_agent_session WHERE repo_key=?", (_REPO_KEY,))
@@ -121,10 +127,12 @@ def _set_priority(rid, priority=100, tag="coding", tags_user_set=1):
         db.commit()
 
 
-def _get_priority(rid):
+def _get_priority(rid, tag="coding"):
+    """按 tag 取用户配置行：同 runtime 上另有 role caps 自愈写入的默认行（50/'all' 等）。"""
     with db_lock:
         c = db.cursor()
-        r = c.execute("SELECT priority, tag FROM engine_capabilities WHERE runtime_id=?", (rid,)).fetchone()
+        r = c.execute("SELECT priority, tag FROM engine_capabilities WHERE runtime_id=? AND tag=?",
+                      (rid, tag)).fetchone()
         return (r[0], r[1]) if r else None
 
 
@@ -230,7 +238,8 @@ class TestEngineRowReplacementMigration:
         with caplog.at_level("INFO"):
             change_credential_scope(cid, CredScopeBody(scope="user"), user=_user())
         # capabilities 迁移到存活行（priority/标签不回默认 50/'all'）
-        assert _get_priority(new_rid) == (100, "iac"), f"替换行 capabilities 应迁移，实际={_get_priority(new_rid)}"
+        assert _get_priority(new_rid, tag="iac") == (100, "iac"), \
+            f"替换行 capabilities 应迁移，实际={_get_priority(new_rid, tag='iac')}"
         # tags_user_set 继承
         with db_lock:
             tus = db.cursor().execute("SELECT tags_user_set FROM agent_runtimes WHERE id=?", (new_rid,)).fetchone()[0]
@@ -272,7 +281,7 @@ class TestEngineRowReplacementMigration:
         resp = _register(cid, engines=("t654-hermes",))
         # 复用存活行（MAX id），不 INSERT 新行
         assert resp["runtimes"][0]["id"] == new_rid
-        assert _get_priority(new_rid) == (100, "iac"), "合并后存活行应继承 capabilities"
+        assert _get_priority(new_rid, tag="iac") == (100, "iac"), "合并后存活行应继承 capabilities"
         with db_lock:
             cnt = db.cursor().execute(
                 "SELECT COUNT(*) FROM agent_runtimes WHERE credential_id=? AND lower(name)='t654-hermes'",
