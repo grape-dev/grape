@@ -4366,7 +4366,8 @@ def list_vcs_platforms_public():
         })
     return {"platforms": out}
 
-_RECENT_MODELS_TTL = 60.0
+# 展示字段陈旧无害，而端点本身低频访问：TTL 短于访问间隔时每次都要重算聚合。
+_RECENT_MODELS_TTL = 300.0
 _recent_models_cache: dict[tuple, tuple[float, dict]] = {}
 _recent_models_cache_lock = threading.Lock()
 
