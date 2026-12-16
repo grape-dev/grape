@@ -177,6 +177,27 @@ def _reset_pr_subscription_cache():
     yield
     _pr_sub_cache_clear()
 
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_scene_cache():
+    """每个测试前后清空场景节点进程内 TTL 缓存（Issue #7100 R1，60s）。
+
+    缓存是进程级的，前一用例把某 (repo_key, scene_id) 的 nodes_json 缓存后，后一
+    用例改了场景表/monkeypatch 访问器再断言就会读到旧节点。只清本模块，不改其它
+    缓存口径；import 失败的用例不需要隔离。
+    """
+    try:
+        from src.domains.runtime.pipeline import scene_cache
+    except Exception:  # noqa: BLE001 - import 失败的用例不需要缓存隔离
+        yield
+        return
+    scene_cache.invalidate_scene_cache()
+    scene_cache.reset_scene_cache_stats()
+    yield
+    scene_cache.invalidate_scene_cache()
+    scene_cache.reset_scene_cache_stats()
+
+
 @pytest.fixture(autouse=True)
 def _isolate_src_modules_and_env():
     """逐用例隔离 sys.modules 中的 src.* 与数据库环境变量。

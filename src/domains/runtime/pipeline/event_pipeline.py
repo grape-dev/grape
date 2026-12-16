@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.url_boundary import separate_bare_url_description
+from src.domains.runtime.pipeline import scene_cache as _scene_cache
 # Issue #5939：兜底 git 身份单点定义在 cli_env_guard（注入侧与启动自检侧共同引用），
 # 不在本模块再维护一份字面量，避免双源漂移。
 from src.domains.runtime.developer_commands import command_action, parse_developer_command
@@ -795,6 +796,15 @@ def _fail_scene_all_offline(seq: int, scene_id: str, agent_type: str, context: s
             _reason = f"场景绑定的引擎全部离线，任务无法派发（scene={scene_id}, agent={agent_type}）"
     _fail_event(seq, _reason)
 
+def _scene_node_by_tag(nodes: list, tag: str):
+    """首个 enabled 的指定 tag 节点（QA / SRE 节点提取的唯一口径）。
+
+    `enabled` 缺省视为 True：存量场景节点未必写该键，缺省即启用。soul-only 节点
+    也在此返回，skill/soul 的取值由调用方决定。
+    """
+    return next((n for n in nodes if n.get("tag") == tag and n.get("enabled", True)), None)
+
+
 def _scene_qa_skill(repo_key: str, scene_id: str, matches: list) -> str:
     """取指定场景 QA 节点的 skill（或 Soul 伪键）：优先从订阅匹配列表取，查不到再读场景节点表。
 
@@ -805,13 +815,12 @@ def _scene_qa_skill(repo_key: str, scene_id: str, matches: list) -> str:
             return m[1]
     try:
         import json as _json
-        from src.domains.mgmt import public as _mgmt_public_qa
         # 场景节点归 mgmt（devops_pipeline_scene）；口径照旧「不按 is_active 过滤」——
-        # 存量停用场景仍可能被 QA 节点解析命中，与改前一致。
-        _nodes_json = _mgmt_public_qa.scene_nodes_any(repo_key, scene_id)
+        # 存量停用场景仍可能被 QA 节点解析命中，与改前一致；缓存见 scene_cache。
+        _nodes_json = _scene_cache.scene_nodes_any(repo_key, scene_id)
         if _nodes_json is not None:
             nodes = _json.loads(_nodes_json or "[]")
-            qa_node = next((n for n in nodes if n.get("tag") == "qa" and n.get("enabled", True)), None)
+            qa_node = _scene_node_by_tag(nodes, "qa")
             if qa_node:
                 return qa_node.get("skill", "") or _node_soul_key(qa_node)
     except Exception as e:  # noqa: BLE001 - qa 节点查询失败按无节点处理
@@ -1089,9 +1098,9 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
     if not pr_branch:
         return []
     try:
-        from src.domains.mgmt import public as _mgmt_public_pr
-        # PR 订阅场景（mgmt 表）：只取启用订阅且在用的场景，过滤条件由 owner 侧一条语句持有。
-        rows = _mgmt_public_pr.list_pr_subscription_scenes_any(repo_key)
+        # PR 订阅场景（mgmt 表）：只取启用订阅且在用的场景，过滤条件由 owner 侧一条语句持有；
+        # 批量结果按 repo_key 进程内缓存（scene_cache），多场景粒度不被单场景口径削平。
+        rows = _scene_cache.list_pr_subscription_scenes_any(repo_key)
         matches = []
         for scene_id, nodes_json, adv_opts_json in rows:
             # 匹配 work_branch
@@ -1104,7 +1113,7 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
             if work_branch != pr_branch:
                 continue
             nodes = json.loads(nodes_json or "[]")
-            qa_node = next((n for n in nodes if n.get("tag") == "qa" and n.get("enabled", True)), None)
+            qa_node = _scene_node_by_tag(nodes, "qa")
             # Issue #5999：QA 节点 skill 或 soul 至少其一即可参与 PR 订阅匹配；
             # soul-only 用稳定伪键（不同 Soul 不合并、同一 Soul 去重），禁止静默跳过。
             _qa_skill = (str(qa_node.get("skill") or "").strip()
@@ -1113,7 +1122,7 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
                 _qa_skill = _node_soul_key(qa_node) if qa_node else ""
             if not qa_node or not _qa_skill:
                 continue
-            sre_node = next((n for n in nodes if n.get("tag") == "sre" and n.get("enabled", True)), None)
+            sre_node = _scene_node_by_tag(nodes, "sre")
             sre_skill = sre_node.get("skill", "") if sre_node else ""
             sre_engine_ids = sre_node.get("engine_runtime_ids", []) if sre_node else []
             matches.append((
@@ -4295,15 +4304,15 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
 
         repo_key = evt.get("repo_key", "") or ""
 
-        # 从 devops_pipeline_scene 查 scene_id 对应的 QA 节点 skill（mgmt 表，owner 侧一条语句）
-        from src.domains.mgmt import public as _mgmt_public_rs
-        row = _mgmt_public_rs.scene_active_nodes_any(repo_key, scene_id)
+        # 从 devops_pipeline_scene 查 scene_id 对应的 QA 节点 skill（mgmt 表，owner 侧一条语句；
+        # 仅在用场景，口径同 scene_active_nodes_any，进程内缓存见 scene_cache）
+        row = _scene_cache.scene_active_nodes_any(repo_key, scene_id)
         if not row:
             log.warning(f"Pipeline: PR subscription redispatch: scene={scene_id} not found")
             return False
 
         nodes = json.loads(row[1] or "[]")
-        qa_node = next((n for n in nodes if n.get("tag") == "qa" and n.get("enabled", True)), None)
+        qa_node = _scene_node_by_tag(nodes, "qa")
         # Issue #5999：soul-only QA 节点同样可重派（skill 为空时用 Soul 伪键）。
         qa_skill = (str(qa_node.get("skill") or "").strip() if qa_node else "")
         if not qa_skill:

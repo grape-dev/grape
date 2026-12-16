@@ -36,9 +36,19 @@ FEISHU_BASE = "https://open.feishu.cn/open-apis"
 
 WS_ENDPOINT_URL = "https://open.feishu.cn/callback/ws/endpoint"
 
-_SEEN_MSG_TTL = 86400 * 2
-
-_SEEN_MSG_MAX_LOAD = 2000
+# Issue #7100 R3：去重助手由 seen_store 单一持有（此前是本文件内的逐字副本）。
+# 本模块只消费：热路径 check_and_mark_seen（内存），后台 flush_seen_msg_ids（批量落库），
+# 冷启动由 seen_store 在首条消息时查 DB（_load_seen_msg_ids 仍导出供旧调用/测试）。
+from src.domains.runtime.im.seen_store import (
+    _SEEN_MSG_MAX_LOAD,
+    _SEEN_MSG_TTL,
+    _cleanup_seen_msg_ids,
+    _load_seen_msg_ids,
+    _persist_seen_msg_id,
+    check_and_mark_seen,
+    flush_seen_msg_ids,
+    seen_msg_ids_seen,
+)
 
 # 飞书卡片消息请求体上限 30KB（超了报 230025 消息体长度超限）。
 # 10000 字回复 ≈ 30KB UTF-8 正文，json 后必然溢出 → 正文按 6000 字符切多张卡片顺序发送。
@@ -70,37 +80,6 @@ def _card_text_parts(text: str, budget: int = FEISHU_CARD_TEXT_CHARS) -> list[st
     if buf:
         parts.append("\n".join(buf))
     return parts or [""]
-
-def _load_seen_msg_ids(app_id: str) -> set:
-    try:
-        cutoff = time.time() - _SEEN_MSG_TTL
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT message_id FROM bot_seen_messages WHERE app_id=? AND seen_at>? ORDER BY seen_at DESC LIMIT ?",
-                      (app_id, cutoff, _SEEN_MSG_MAX_LOAD))
-            return {r[0] for r in c.fetchall()}
-    except Exception:
-        return set()
-
-def _persist_seen_msg_id(app_id: str, message_id: str):
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("INSERT OR IGNORE INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
-                      (app_id, message_id, time.time()))
-            db.commit()
-    except Exception:
-        pass
-
-def _cleanup_seen_msg_ids(app_id: str):
-    try:
-        cutoff = time.time() - _SEEN_MSG_TTL
-        with db_lock:
-            c = db.cursor()
-            c.execute("DELETE FROM bot_seen_messages WHERE app_id=? AND seen_at<?", (app_id, cutoff))
-            db.commit()
-    except Exception:
-        pass
 
 class BotState(Enum):
     IDLE = "idle"
@@ -161,15 +140,11 @@ class BotContext:
     _session: Optional[aiohttp.ClientSession] = None
     _running: bool = False
     _handle_tasks: set = field(default_factory=set)
-    _seen_msg_ids: set = field(default_factory=set)
 
     def __post_init__(self):
         if not self.name:
             self.name = f"{self.bot_type}_{self.app_id[:12]}"
         self.semaphore = asyncio.Semaphore(self.max_concurrent)
-        self._seen_msg_ids = _load_seen_msg_ids(self.app_id)
-        if self._seen_msg_ids:
-            log.info(f"[{self.name}] loaded {len(self._seen_msg_ids)} seen msg ids from DB")
 
     @property
     def is_connected(self) -> bool:
@@ -1200,6 +1175,16 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
 
     cleanup_task = asyncio.create_task(_periodic_cleanup(), name=f"cleanup-{ctx.name}")
 
+    async def _periodic_seen_flush():
+        # 后台批量把内存去重集的待写消息落库；热路径本身不逐条写。
+        while ctx._running:
+            await asyncio.sleep(3)
+            if ctx._running:
+                await asyncio.to_thread(flush_seen_msg_ids, ctx.app_id)
+
+    seen_flush_task = asyncio.create_task(
+        _periodic_seen_flush(), name=f"seen-flush-{ctx.name}")
+
     while ctx._running:
         try:
             ctx.state = BotState.CONNECTING
@@ -1366,13 +1351,9 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                             await _resolve_card_chat_type(ctx, api, parsed)
 
                         msg_id = parsed.get("message_id", "")
-                        if msg_id:
-                            if msg_id in ctx._seen_msg_ids:
-                                continue
-                            ctx._seen_msg_ids.add(msg_id)
-                            _persist_seen_msg_id(ctx.app_id, msg_id)
-                            if len(ctx._seen_msg_ids) > 2000:
-                                ctx._seen_msg_ids = set(list(ctx._seen_msg_ids)[-1000:])
+                        # 热路径只碰内存：原子查重 + 记入有界集合，落库交给后台批量 flush。
+                        if msg_id and not check_and_mark_seen(ctx.app_id, msg_id):
+                            continue
 
                         log.info(f"[{ctx.name}] received message: chat={parsed.get('chat_id','')[:20]} text={parsed.get('text','')[:50]}")
                         ctx.metrics.messages_received += 1
@@ -1419,6 +1400,9 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
     ctx.metrics.disconnect_reasons[_reason] = ctx.metrics.disconnect_reasons.get(_reason, 0) + 1
     ctx.stop_reason = ""
     cleanup_task.cancel()
+    seen_flush_task.cancel()
+    # 收尾落一次待写，避免停机丢掉内存里已记下、尚未批量落库的消息。
+    flush_seen_msg_ids(ctx.app_id)
     log.info(f"[{ctx.name}] stopped")
 
 async def _safe_handle(ctx: BotContext, api: FeishuAsync,
@@ -1837,10 +1821,6 @@ class BotManager:
             "bots": {app_id: ctx.to_dict() for app_id, ctx in self._bots.items()},
             "lease": lease_status,
         }
-
-from src.domains.runtime.im.seen_store import (
-    _SEEN_MSG_MAX_LOAD, _SEEN_MSG_TTL, _cleanup_seen_msg_ids, _load_seen_msg_ids, _persist_seen_msg_id,
-)
 
 """纯异步飞书多Bot连接管理器 — 支持100+Bot单进程隔离运行
 
