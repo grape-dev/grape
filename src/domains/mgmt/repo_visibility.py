@@ -47,7 +47,8 @@ def org_managed_repos(user_id, org_id: str = "") -> list[dict]:
     sql = (
         "SELECT DISTINCT m.repo_key, COALESCE(m.repo_owner,''), COALESCE(m.repo_name,''), "
         "COALESCE(m.full_name,''), COALESCE(m.org_id,''), COALESCE(o.name,''), "
-        "COALESCE(m.webhook_id,0), COALESCE(m.host_status,''), COALESCE(m.webhook_url,'') "
+        "COALESCE(m.webhook_id,0), COALESCE(m.host_status,''), COALESCE(m.webhook_url,''), "
+        "COALESCE(m.is_org_repo,0) "
         "FROM managed_repos m "
         "JOIN org_member om ON om.org_id=m.org_id AND om.user_id=? "
         "LEFT JOIN organization o ON o.id=m.org_id "
@@ -82,6 +83,7 @@ def org_managed_repos(user_id, org_id: str = "") -> list[dict]:
             "webhook_id": int(r[6] or 0),
             "host_status": str(r[7] or ""),
             "webhook_url": str(r[8] or ""),
+            "is_org_repo": bool(r[9]) if len(r) > 9 else False,
             "is_join": True,
             "is_admin": False,
         })

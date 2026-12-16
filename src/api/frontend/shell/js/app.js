@@ -1693,6 +1693,7 @@ function loadEngineMeta() {
       API.get('/orgs').then(function (data) {
         var list = (data && data.items) || [];
         var org = list.find(function (o) { return String(o.id) === String(orgId); });
+        if (!org && list.length === 1) org = list[0];
         if (org && org.role) applyRole(String(org.role));
         else apply(fallbackRole === 'Maintainer');
       }).catch(function () { apply(fallbackRole === 'Maintainer'); });
@@ -1706,15 +1707,9 @@ function loadEngineMeta() {
     );
     if (!uid) { apply(fallbackRole === 'Maintainer'); return; }
     if (!orgId) { el.textContent = I18N.t('dashboard.member'); return; }
-    // 侧栏展示当前组织主角色（auth binding），自定义角色折叠 +N；不再用 is_admin 推导。
-    API.get('/authz/my-roles?org_id=' + encodeURIComponent(orgId))
-      .then(function (res) {
-        var primary = String((res && res.primary) || '');
-        if (!primary) { fallbackOrgRole(); return; }
-        var extra = Math.max(0, ((res.roles || []).length - 1));
-        el.textContent = (res.primary_name || primary) + (extra ? ' +' + extra : '');
-      })
-      .catch(fallbackOrgRole);
+    // 组织成员角色是用户实际所属（/orgs.role），authz 绑定可能滞后；
+    // 侧栏只表达“在当前组织是什么角色”，以成员关系为准。
+    fallbackOrgRole();
   }
 
   function _loadOrgSelect() {

@@ -3993,7 +3993,8 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         if _row["repo_key"] in _seen_keys:
             continue
         _seen_keys.add(_row["repo_key"])
-        repos.append({**_row, "is_org_repo": False, "vcs_status": "", "vcs_missing": False})
+        repos.append({**_row, "is_org_repo": bool(_row.get("is_org_repo")),
+                      "vcs_status": "", "vcs_missing": False})
     # Issue #6277：进入托管列表页时按仓库最新元数据兜底刷新 name/full_name。
     # 刷新已移出请求路径：这里只登记后台任务并立即返回，列表仍读本地缓存。
     _schedule_managed_repo_metadata_refresh(user, repos)
