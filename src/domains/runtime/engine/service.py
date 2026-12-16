@@ -7438,10 +7438,124 @@ def cancel_task(task_id):
         log.warning(f"cancel_task: abort active takeover failed task={task_id}: {e}")
 
 
+SESSION_CONFLICT_MAX_RETRY = 3
+
+
+def _requeue_session_conflict(task_id, row, expect_started_at):
+    """Issue #6746（C 服务端兜底）：会话串行槽冲突回炉的计数判死闭环。
+
+    worker 因「同会话已有另一在跑任务」退回任务时走本路径，与普通回炉（瞬态重试 /
+    容量排队）区分：普通回炉每次都刷新 900s ``serial_wait_since`` 基线，幽灵槽场景下
+    这会让队列年龄永不达判死线、watchdog 结构性失效。本路径：
+    1) ``session_retry_count + 1``，达阈值 `SESSION_CONFLICT_MAX_RETRY` → 判 failed
+       「会话槽异常」，不再回炉（无限循环 → 有终点）；
+    2) 未达阈值 → 回队列，但**不刷新** ``serial_wait_since`` 基线（年龄继续累计）；
+    3) 复位池路由（runtime_id=0 + 清空 pool_engine_ids），让下一轮派发排除刚拒绝该任务
+       的引擎，使「换引擎重试」真的生效；定向任务（无 pool_agent_type）不改路由，
+       仅在 ``errors`` 留痕。
+    """
+    from src.domains.runtime.engine.transient_retry import parse_task_errors, TASK_ERROR_SLOTS
+    _now = datetime.now(timezone.utc).isoformat()
+    _rejecting_rid = int((row or (0,))[0] or 0)
+    with db_lock:
+        c = _rt_db.cursor()
+        cols = _table_columns("agent_tasks")
+        _has_cnt = (not cols) or ("session_retry_count" in cols)
+        used = 0
+        if _has_cnt:
+            try:
+                _rc = c.execute("SELECT COALESCE(session_retry_count,0) FROM agent_tasks "
+                                "WHERE id=?", (task_id,)).fetchone()
+                used = int(_rc[0] or 0) if _rc else 0
+            except Exception:
+                _has_cnt = False
+        new_used = used + 1
+        _erow = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        entries = parse_task_errors(_erow[0] if _erow else None)
+        entries.append({"error_code": "SESSION_SLOT_CONFLICT",
+                        "engine_id": _rejecting_rid, "count": new_used, "at": _now})
+        _entries_json = json.dumps(entries[-TASK_ERROR_SLOTS:], ensure_ascii=False)
+        _where = "id=? AND status IN ('dispatched','running')"
+        _where_params: list = [task_id]
+        if expect_started_at:
+            _where += " AND started_at=?"
+            _where_params.append(expect_started_at)
+
+        def _side_effects(event_status: str) -> None:
+            if _rejecting_rid:
+                try:
+                    release_busy_slot(_rejecting_rid, cursor=c)
+                except Exception as _re:
+                    log.warning(f"requeue_session_conflict: release slot {_rejecting_rid} "
+                                f"failed: {_re}")
+            try:
+                _evt = c.execute("SELECT event_seq FROM agent_tasks WHERE id=?",
+                                 (task_id,)).fetchone()
+                if _evt and _evt[0]:
+                    c.execute("UPDATE events SET status=? WHERE seq=? "
+                              "AND status IN ('running','pending')", (event_status, _evt[0]))
+            except Exception as _ee:
+                log.warning(f"requeue_session_conflict: sync event {event_status} failed: {_ee}")
+
+        if new_used >= SESSION_CONFLICT_MAX_RETRY:
+            _rt_text = ("会话槽异常：worker 会话串行槽残留占位，任务被同一会话反复退回，"
+                        f"连续 {new_used} 次回炉未解除（Issue #6746），判定失败。")
+            if _has_cnt:
+                _set = ("status='failed', session_retry_count=?, result_text=?, "
+                        "errors=?, completed_at=?")
+                _set_params: list = [new_used, _rt_text, _entries_json, _now]
+            else:
+                _set = "status='failed', result_text=?, errors=?, completed_at=?"
+                _set_params = [_rt_text, _entries_json, _now]
+            cur = c.execute(f"UPDATE agent_tasks SET {_set} WHERE {_where}",
+                            (*_set_params, *_where_params))
+            ret = (getattr(cur, "rowcount", 0) or 0) > 0
+            if ret:
+                _side_effects("failed")
+            _rt_db.commit()
+            log.warning(f"SESSION_SLOT_CONFLICT_EXHAUSTED: task {task_id} rejected by "
+                        f"engine {_rejecting_rid}, {new_used}/{SESSION_CONFLICT_MAX_RETRY}, "
+                        f"failed as session-slot abnormal")
+            return ret
+
+        _set_parts = ["status='queued'", "started_at=NULL"]
+        _set_params = []
+        if _has_cnt:
+            _set_parts.append("session_retry_count=?")
+            _set_params.append(new_used)
+        _set_parts.append("errors=?")
+        _set_params.append(_entries_json)
+        # 池复位：排除刚拒绝该任务的引擎（定向任务不改路由，仅在 errors 留痕）。
+        try:
+            _par = c.execute("SELECT pool_agent_type FROM agent_tasks WHERE id=?",
+                             (task_id,)).fetchone()
+            _pool_agent_type = (_par[0] if _par else "") or ""
+        except Exception:
+            _pool_agent_type = ""
+        if _pool_agent_type and ((not cols) or ("pool_engine_ids" in cols)):
+            _set_parts.append("runtime_id=0")
+            _set_parts.append("pool_engine_ids=''")
+            if (not cols) or ("pool_engine_uids" in cols):
+                _set_parts.append("pool_engine_uids=''")
+            if (not cols) or ("pool_engine_source" in cols):
+                _set_parts.append("pool_engine_source='degraded'")
+        # ⚠️ 不写 serial_wait_since：冲突回炉不得刷新 900s 硬窗口基线。
+        cur = c.execute("UPDATE agent_tasks SET " + ", ".join(_set_parts)
+                        + f" WHERE {_where}", (*_set_params, *_where_params))
+        ret = (getattr(cur, "rowcount", 0) or 0) > 0
+        if ret:
+            _side_effects("pending")
+        _rt_db.commit()
+        log.warning(f"claim conflict requeue: task {task_id} rejected by engine "
+                    f"{_rejecting_rid}, session_retry_count={new_used}/"
+                    f"{SESSION_CONFLICT_MAX_RETRY} (baseline not refreshed)")
+        return ret
+
+
 def requeue_task(task_id, force: bool = False, expect_started_at: str | None = None,
                  resume_prompt: str | None = None,
                  resume_session_id: str | None = None,
-                 queue_wait: str = ""):
+                 queue_wait: str = "", session_conflict: bool = False):
     """将 dispatched/running 任务重置回 queued（客户端并发冲突跳过时回滚，避免任务悬空卡死）。
 
     见 seq#622 教训：客户端 _run_loop 因并发槽冲突 skip 任务后，服务端任务仍停留 dispatched，
@@ -7471,6 +7585,9 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     worker 可在两次提交之间 claim 任务并读到旧 prompt（旧会话结束语），续跑退化成
     原任务重跑；同事务写死后，claim 只能看到已换好的 guidance。同时复位
     stream_ended/self_reported，让续跑轮按「新执行」重新自报与定案。
+
+    `session_conflict`（Issue #6746）：会话串行槽冲突回炉，与普通回炉分流到
+    `_requeue_session_conflict`——计数判死、不刷新 900s 基线、复位池路由排除刚拒绝的引擎。
     """
     _queue_wait = str(queue_wait or "").strip()
     with db_lock:
@@ -7507,6 +7624,8 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     _exp_gen = EXPECT_NO_GENERATION if row[2] in (None, "") else row[2]
     terminate_for_requeue_safe(task_id, reason="service_requeue", actor="service/requeue",
                                revoke_worker=False, expected_started_at=_exp_gen)
+    if session_conflict:
+        return _requeue_session_conflict(task_id, row, expect_started_at)
     with db_lock:
         c = _rt_db.cursor()
         c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))

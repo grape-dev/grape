@@ -1125,6 +1125,10 @@ class RequeueBody(BaseModel):
     #: 「排队回池」处理：保留 created_at（FIFO/唤醒序）、不写 RECENT_FORCE_REQUEUE、
     #: 记连续 throttle 并在 ≥3 次后停放退避。
     queue_wait: str = ""
+    #: Issue #6746：会话串行槽冲突回炉。worker 因「同会话已有另一在跑任务」退回时置真，
+    #: 服务端据此累加 session_retry_count，达阈值判死（会话槽异常），且不刷新 900s
+    #: serial_wait_since 基线（否则看门狗永远判不到年龄），并复位池路由以换引擎。
+    session_conflict: bool = False
 
 
 
@@ -3608,7 +3612,8 @@ def runtime_task_requeue(task_id: str, body: RequeueBody = RequeueBody(),
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
     ok = service.requeue_task(task_id, force=bool(body.force),
                               expect_started_at=body.run_token or None,
-                              queue_wait=str(body.queue_wait or ""))
+                              queue_wait=str(body.queue_wait or ""),
+                              session_conflict=bool(body.session_conflict))
     return {"status": "requeued", "recycled": ok}
 
 

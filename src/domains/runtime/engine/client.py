@@ -1008,10 +1008,11 @@ class RuntimeClient:
                                    error_sink=error_sink)
 
     async def requeue(self, task_id: str, force: bool = False, run_token: str = "",
-                      queue_wait: str = ""):
+                      queue_wait: str = "", session_conflict: bool = False):
         return await self._request("POST", f"/api/runtime/tasks/{task_id}/requeue",
                                    {"force": bool(force), "run_token": run_token,
-                                    "queue_wait": str(queue_wait or "")}, retries=4)
+                                    "queue_wait": str(queue_wait or ""),
+                                    "session_conflict": bool(session_conflict)}, retries=4)
 
     async def get_task_state(self, task_id: str) -> str:
         _sink: dict = {}

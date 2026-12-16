@@ -5233,29 +5233,45 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             #       （服务端已放行并标记 dispatched，客户端却 skip → 任务悬空卡死，见 seq#622）。
             sid = task.get("issue_session_id") or task.get("agent_session_id") or ""
             if sid in active_sessions:
-                # D9 串行槽：同 session 已有【另一个】活跃任务，跳过（服务端 claim 已排除，防御双保险）。
-                # 回滚任务为 queued，避免 dispatched 悬空（skip 后无人执行也不重新排队）。
-                # 冷却：同 sid 60s 内只 requeue 一次，避免每轮 poll(3s) 都 claim→requeue 空转
-                # 饿死后面的任务（seq#1477 chat 任务空转 20min 阻塞 SRE）。
-                _now = asyncio.get_running_loop().time()
-                _last = _requeue_cooldown.get(sid, 0)
-                if _now - _last < 60:
-                    # 冷却期也必须回滚：服务端 claim 已把任务置 running，直接 continue 会让它
-                    # 永久悬空（事件 #9733：第一次冲突 requeue → 3s 后再 claim 到 → 冷却期
-                    # continue → 任务停在 running / runtime_session_id 空 / 零输出）。
-                    # requeue 是幂等的，冷却只用于抑制日志与重置计时，不是用来跳过回滚。
+                # Issue #6746：会话槽的唯一真源是与槽绑定的在跑任务——active_tasks / active_task_objs /
+                # active_run_tokens 在认领处成对登记。active_sessions 里残留一个没有任何在跑任务
+                # 背书的 sid 时，它只是历史清槽漏删的旧值（幽灵槽）；再按「同会话忙」回炉会让该
+                # 会话新任务无限「认领→退回」，每次退回还抢一把全局 DB 锁。仅当占位者确为另一在跑
+                # 任务（三项登记齐全）时才退回——真实在跑会话不得被判幽灵并发双跑（回归硬门禁）。
+                _occupants = [t for t, s in list(active_tasks.items()) if s == sid]
+                _live = [t for t in _occupants
+                         if t in active_task_objs and t in active_run_tokens]
+                if not _live:
+                    active_sessions.discard(sid)
+                    log.warning(f"claim conflict: session {sid} has no live task "
+                                f"(ghost slot, occupants={_occupants}), clear stale slot "
+                                f"and take over task {tid}")
+                else:
+                    # D9 串行槽：同 session 已有【另一个】活跃任务，跳过（服务端 claim 已排除，防御双保险）。
+                    # 回滚任务为 queued，避免 dispatched 悬空（skip 后无人执行也不重新排队）。
+                    # 冷却：同 sid 60s 内只 requeue 一次，避免每轮 poll(3s) 都 claim→requeue 空转
+                    # 饿死后面的任务（seq#1477 chat 任务空转 20min 阻塞 SRE）。
+                    _now = asyncio.get_running_loop().time()
+                    _last = _requeue_cooldown.get(sid, 0)
+                    if _now - _last < 60:
+                        # 冷却期也必须回滚：服务端 claim 已把任务置 running，直接 continue 会让它
+                        # 永久悬空（事件 #9733：第一次冲突 requeue → 3s 后再 claim 到 → 冷却期
+                        # continue → 任务停在 running / runtime_session_id 空 / 零输出）。
+                        # requeue 是幂等的，冷却只用于抑制日志与重置计时，不是用来跳过回滚。
+                        try:
+                            await client.requeue(tid, run_token=str((task or {}).get("started_at") or ""),
+                                                 session_conflict=True)
+                        except Exception as _e:
+                            log.warning(f"requeue task {tid} in cooldown failed: {_e}")
+                        continue
+                    _requeue_cooldown[sid] = _now
+                    log.warning(f"claim conflict: session {sid} busy, requeue task {tid}")
                     try:
-                        await client.requeue(tid)
+                        await client.requeue(tid, run_token=str((task or {}).get("started_at") or ""),
+                                             session_conflict=True)
                     except Exception as _e:
-                        log.warning(f"requeue task {tid} in cooldown failed: {_e}")
+                        log.warning(f"requeue task {tid} failed: {_e}")
                     continue
-                _requeue_cooldown[sid] = _now
-                log.warning(f"claim conflict: session {sid} busy, requeue task {tid}")
-                try:
-                    await client.requeue(tid)
-                except Exception as _e:
-                    log.warning(f"requeue task {tid} failed: {_e}")
-                continue
             if len(active_sessions) >= max_concurrent:
                 continue
             if e == "hermes" and hermes_active_tids:
