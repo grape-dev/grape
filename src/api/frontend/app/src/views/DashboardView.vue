@@ -5499,8 +5499,9 @@ function saveSceneRecommend() {
 }
 
 // ═══ Issue #7037：托管不完整提示（工作区顶部）═══
-// 单一判定来自 /repos/member 的 credential_missing（后端 credential_state_fields），
-// 不在前端另算凭据完整性。
+// 单一判定来自 /repos/member 的 missing（后端 credential_state_fields，全量缺项，
+// 含 webhook 未建）；兼容字段 credential_missing 只覆盖「webhook 已建但凭据不全」那一段，
+// 不能单独用。前端不另算凭据完整性。
 const credHintVisible = ref(false)
 function hostHintText() {
   return G.I18N.t('settings.host.half_hosted_hint')
@@ -5513,33 +5514,28 @@ function openRepoAccessFromWorkspace() {
   if (app().nav) app().nav('settings')
 }
 // 复审 CS4-03：只为读一行就每次挂载拉全量 /repos/member 是过度取数。
-// 先复用已加载的成员仓库清单（linkedRepoOptions）或 60s 内的缓存，未命中才回源；
-// 并发挂载共享同一个在途请求（in-flight 去重）。
-const _memberRowsCache = { at: 0, rows: null, inflight: null }
-const MEMBER_ROWS_TTL_MS = 60 * 1000
+// 复审第6轮 B2：原先的 60s 时间窗没有任何来源（无实测、无业务要求），
+// 属于「看起来合理」的数值，已删除——不做跨挂载缓存，只保留两条不涉及定值的复用：
+//   1) 已加载的成员仓库清单（linkedRepoOptions）直接用；
+//   2) 同一挂载期内的并发调用共享同一个在途请求（in-flight 去重），
+// 因此一次挂载最多一次请求，且数据永远是本次挂载取到的新鲜值（无陈旧窗口）。
+const _memberReposInflight = { current: null }
 function _memberRepos() {
   if (linkedRepoOptionsReady.value && linkedRepoOptions.value.length) {
     return Promise.resolve(linkedRepoOptions.value)
   }
-  const now = Date.now()
-  if (_memberRowsCache.rows && now - _memberRowsCache.at < MEMBER_ROWS_TTL_MS) {
-    return Promise.resolve(_memberRowsCache.rows)
-  }
-  if (_memberRowsCache.inflight) return _memberRowsCache.inflight
-  _memberRowsCache.inflight = API()
+  if (_memberReposInflight.current) return _memberReposInflight.current
+  _memberReposInflight.current = API()
     .get('/repos/member')
     .then(function (d) {
-      const rows = (d && d.repos) || []
-      _memberRowsCache.rows = rows
-      _memberRowsCache.at = Date.now()
-      _memberRowsCache.inflight = null
-      return rows
+      _memberReposInflight.current = null
+      return (d && d.repos) || []
     })
     .catch(function () {
-      _memberRowsCache.inflight = null
+      _memberReposInflight.current = null
       return []
     })
-  return _memberRowsCache.inflight
+  return _memberReposInflight.current
 }
 function loadCredentialHint() {
   const repo = currentRepo()

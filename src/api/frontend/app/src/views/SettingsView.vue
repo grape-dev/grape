@@ -314,15 +314,30 @@ const _ERR_KEYS = {
   REPO_CREDENTIAL_INCOMPLETE: 'settings.host.err_credential_incomplete',
   REHOST_REPAIR_FAILED: 'settings.host.err_rehost_repair_failed',
   REPO_NOT_FOUND: 'settings.host.err_repo_not_found',
+  // 复审第6轮 D1：「一键修复」这条路径还能返回下面这些码，漏一条就会回退中文原文。
+  REPO_CREDENTIAL_REJECTED: 'settings.host.err_credential_rejected',
+  WEBHOOK_ACTION_FAILED: 'settings.host.err_webhook_action_failed',
+  REPO_KEY_INVALID: 'settings.host.err_repo_key_invalid',
+  NOT_REPO_OWNER: 'settings.host.err_not_repo_owner',
+  REPO_MOVED: 'settings.host.err_repo_moved',
+  REPO_DELETED: 'settings.host.err_repo_deleted',
 }
 function _errText(e) {
   const det = (e && (e.detail || {})) || {}
-  const key = det.message_key || _ERR_KEYS[det.error_code]
+  const code = String(det.error_code || '')
+  // 三级命中：后端下发的本地化键 → 本视图词条 → 全局 error.<code> 表
+  // （`shell/locales/*/app.json`，NOT_REPO_OWNER 等存量码在那里）。
+  const key = det.message_key || _ERR_KEYS[code]
   if (key) {
     // tOr：命中返回词条，未命中返回空串（t() 本身会把 key 原样返回，不能当命中）
     const text = tOr(key, '')
     if (text) return text
   }
+  if (code) {
+    const shared = tOr('error.' + code, '')
+    if (shared) return shared
+  }
+  // 动态码 REPO_<上游结果> 在映射表里没登记时不吞错，仍回后端原文（中文单语）。
   return det.message || det.error_message || (e && e.message) || ''
 }
 function repairHosting() {

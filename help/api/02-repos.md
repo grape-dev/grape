@@ -33,7 +33,7 @@
 |---|---|---|
 | `in_managed` | 托管表里有没有这一行（是否托管过） | **列表主结论用它**：`false` 才是「未托管」 |
 | `is_hosted` | 三个要件（webhook + 验签密钥 + 推送凭据）是否齐备；与 `credential_complete` 同值 | 只用于凭据结论，不代表「有没有托管」 |
-| `credential_complete` | 同上（保留可空：`null` = 判定不可用） | 缺项判定 |
+| `credential_complete` | 同上；实现恒为布尔（判定不可用时按「不齐备」处理，不会出现 `null`） | 缺项判定 |
 | `missing` / `credential_missing_fields` | 缺哪几项（`webhook` / `webhook_secret` / `push_credential`） | 设置页缺项清单；`missing` 全量，`credential_missing_fields` 仅在 webhook 已建时下发（兼容字段，口径未变） |
 | `credential_missing` | 「webhook 已建但凭据不全」的布尔（兼容字段，口径未变；webhook 未建时为 `false`） | 存量调用方沿用；判「有没有缺项」请读 `missing` |
 
@@ -135,11 +135,21 @@
 | `POST /api/repos/{owner}/{repo}/host-request` | 通知当前托管人处理（见下条） | 见下条 |
 
 这四个动作**刻意不在 `grape` CLI 的命令面**（没有对应子命令，过程带交互：跳设置页、
-选托管人、看缺项清单），但调用面与其它 `/api/repos` 写接口一致——`x-token-scope` 为
-**user_only**（`grape_` API Key / JWT，`tk_` → 403）。授权判定**不靠凭据类别**，而是服务端
-每次按「当前账号是该仓的仓库管理员或平台管理员」校验并写审计行；API Key 拿到同一个
-用户身份，自然也过同一道判定。`repo_credential_guard` 的 409 `REPO_CREDENTIAL_INCOMPLETE`
-是这些动作的**消费侧**守卫（流水线派发前拦），不是写入口。
+选托管人、看缺项清单），调用面与其它 `/api/repos` 写接口一致——`x-token-scope` 为
+**user_only**（`grape_` API Key / JWT，`tk_` → 403）。
+
+**凭据类别的实际差别（不要误判权限边界）**：
+
+| 凭据 | 托管人归属校验（`NOT_REPO_OWNER`） | 说明 |
+|---|---|---|
+| 浏览器 JWT | 会校验：非该仓 `host_user` 且非平台管理员 → 403 | 人点界面的主路径 |
+| `grape_` API Key | **不校验**（`is_worker_or_api_key` 按服务身份视为平台管理员级） | 平台既有口径（#3427 起全站一致），不是这四个接口的特例；调用仍写审计行 |
+| `tk_` 会话令牌 | 不进这层（作用域校验直接 403） | agent 任务用 |
+
+也就是说：API Key 能以服务身份越过「托管人是谁」这道判定，但仍受作用域校验与审计约束；
+需要「必须由托管人本人处理」的场景，用 JWT 通道或 `host-request` 通知托管人。
+`repo_credential_guard` 的 409 `REPO_CREDENTIAL_INCOMPLETE` 是这些动作的**消费侧**守卫
+（流水线派发前拦），不是写入口。
 
 ---
 

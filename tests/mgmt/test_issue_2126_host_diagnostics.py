@@ -422,13 +422,27 @@ def test_terminal_host_status_wins_over_credential_missing():
     from src.domains.mgmt.routes.repos import _filter_repos
     from src.domains.mgmt.user.db import set_host_status
 
-    _add_repo(webhook_id=0)
-    for status in ("admin_required", "repo_moved", "repo_deleted", "credential_denied"):
-        set_host_status(RK, status, "repair", "x")
-        rows = _filter_repos(1, [{
+    # 复审第6轮 CS8-02：必须用「webhook 已建但缺推送凭据」构造，才有
+    # credential_missing=true —— 否则旧实现（缺项优先）同样回原始终态，用例钉不住。
+    _add_repo(webhook_id=123)
+
+    def _rows():
+        return _filter_repos(1, [{
             "full_name": "diagnose/test", "owner": "diagnose", "name": "test",
             "repo_key": RK, "is_admin": True,
-        }], 0)
-        assert rows[0]["host_status"] == status, (
-            f"{status}: 终态被压平（实际 {rows[0]['host_status']}）")
-        assert rows[0]["credential_complete"] is False
+        }], 0)[0]
+
+    # 前置：这一行确实是「缺项」行，且兼容字段为 true（旧实现会把它压平成
+    # credential_missing，从而盖掉终态）。
+    base = _rows()
+    assert base["credential_complete"] is False, base
+    assert base["credential_missing"] is True, "构造必须落在兼容字段为 true 的一侧"
+    assert base["host_status"] == "credential_missing", "无终态时缺项优先"
+
+    for status in ("admin_required", "repo_moved", "repo_deleted", "credential_denied"):
+        set_host_status(RK, status, "repair", "x")
+        row = _rows()
+        assert row["host_status"] == status, (
+            f"{status}: 终态被压平（实际 {row['host_status']}）")
+        # 修复回退成本轮用例的靶子：终态优先失效时这里会是 credential_missing。
+        assert row["credential_missing"] is True, "缺项事实不变，只是不压平终态"

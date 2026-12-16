@@ -194,4 +194,29 @@ check('写仓前兜底 409 REPO_CREDENTIAL_INCOMPLETE 已落地', function () {
   assert.ok(/host-request/.test(REPOS_PY), 'D3 host-request 端点已落地');
 });
 
+
+check('「一键修复」失败文案按错误码本地化（不留中文单语回退）', function () {
+  // 复审第6轮 D1：这条路径可达的码必须全部有词条，且末级要能落到全局 error.<code> 表；
+  // 否则 en 界面会回退后端中文 message。
+  const fn = funcBody(SETTINGS, '_errText');
+  assert.ok(/message_key/.test(fn), '优先消费后端本地化键');
+  assert.ok(/_ERR_KEYS\[code\]/.test(fn), '按 error_code 映射词条');
+  assert.ok(/tOr\('error\.' \+ code/.test(fn), '末级回退全局 error.<code> 表');
+  const codes = ['REPO_ADMIN_REQUIRED', 'WEBHOOK_SECRET_NOT_APPLICABLE',
+    'WEBHOOK_URL_NOT_CONFIGURED', 'REPO_CREDENTIAL_INCOMPLETE',
+    'REHOST_REPAIR_FAILED', 'REPO_NOT_FOUND', 'REPO_CREDENTIAL_REJECTED',
+    'WEBHOOK_ACTION_FAILED', 'REPO_KEY_INVALID', 'NOT_REPO_OWNER',
+    'REPO_MOVED', 'REPO_DELETED'];
+  const mapBody = SETTINGS.slice(SETTINGS.indexOf('_ERR_KEYS'), SETTINGS.indexOf('}', SETTINGS.indexOf('_ERR_KEYS')));
+  codes.forEach(function (code) {
+    assert.ok(mapBody.indexOf(code) > 0, '缺映射: ' + code);
+  });
+  // 词条本身中英双语都要在（en 不能缺键）
+  ['err_credential_rejected', 'err_webhook_action_failed', 'err_repo_key_invalid',
+    'err_repo_moved', 'err_repo_deleted', 'err_not_repo_owner'].forEach(function (k) {
+    assert.ok(ZH.host[k], 'zh 缺词条: ' + k);
+    assert.ok(EN.host[k], 'en 缺词条: ' + k);
+  });
+});
+
 console.log('\nIssue #7037 信标/设置页单一修复动作断言全部通过 (' + passed + ' checks)');

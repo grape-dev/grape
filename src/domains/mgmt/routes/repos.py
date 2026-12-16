@@ -2656,10 +2656,14 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     # 按第一个斜杠切会把 owner 落成 grp、repo 落成 sub/proj（托管行 owner 错）。
     # 其余平台没有子组，rsplit 与 split 等价。
     if "/" not in _raw:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
     owner, repo_name = _raw.rsplit("/", 1)
     if not owner or not repo_name:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
 
     # D44: 显式 provider > 仓库来源提示；仍无 → 按平台 token 可用性自动选择（github 优先，不以登录平台短路）
     _listable = _repo_listable_providers()
@@ -3971,8 +3975,10 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         # Issue #4962：补齐 name 使 /managed 的 q 过滤与 /member 同构（name 为 full_name 子串）
         "name": r.get("repo_name", "") or r["full_name"].rpartition("/")[2],
         "role": "Admin" if r["is_admin"] else "Member",
-        # Issue #6425 / #7037：is_hosted=托管行存在；缺项（含 webhook 未建）走
-        # credential_missing=true 与 credential_missing_fields，前端亮感叹号。
+        # Issue #6425 / #7037（复审第6轮 CS2-04 更正）：
+        # is_hosted = 三项凭据齐备（不是「托管行存在」）；存在性看 in_managed。
+        # 全量缺项（含 webhook 未建）看 missing；兼容字段 credential_missing /
+        # credential_missing_fields 只覆盖「webhook 已建但凭据不全」那一段。
         "is_hosted": _cred_flags[r["repo_key"]]["is_hosted"],
         # Issue #7037：托管存在性判定与凭据齐备拆开（本接口每行都来自托管表）
         "in_managed": True,
@@ -4306,7 +4312,9 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
 
     parts = body.full_name.split("/", 1)
     if len(parts) != 2:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
     owner, repo_name = parts
     owner = _strip_provider_prefix(owner)
     # B 批实弹修复（2026-11-13）：裸 to_repo_key 默认 gitcode 前缀 → github/gitee 仓查错行。
@@ -4603,7 +4611,9 @@ def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
 
     owner = _strip_provider_prefix(owner or "")
     if not owner or not repo_name:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
     if provider or repo_key:
         repo_key = resolve_managed_repo_key(owner, repo_name,
                                             provider=provider, repo_key=repo_key)
@@ -4726,7 +4736,9 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
 
     owner = _strip_provider_prefix(owner or "")
     if not owner or not repo_name:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
     if provider or repo_key:
         repo_key = resolve_managed_repo_key(owner, repo_name,
                                             provider=provider, repo_key=repo_key)
@@ -4963,8 +4975,10 @@ def _webhook_action_error(err: Exception) -> HTTPException:
             return HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "REPO_CREDENTIAL_REJECTED",
                 "result": _result, "message": _classified["message"]})
+        # 复审第6轮 D1：码直接取结果名（repo_moved → REPO_MOVED），
+        # 不再拼 "REPO_" 前缀造成 REPO_REPO_MOVED 这种前端映射不到的码。
         return HTTPException(status_code=409, detail={
-            "code": 409, "error_code": "REPO_" + _result.upper(),
+            "code": 409, "error_code": _result.upper(),
             "result": _result, "message": _classified["message"]})
     return HTTPException(status_code=502, detail={
         "code": 502, "error_code": "WEBHOOK_ACTION_FAILED",
@@ -5465,7 +5479,9 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
     from src.kernel.repo_key import to_repo_key
     parts = body.full_name.split("/", 1)
     if len(parts) != 2:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
     owner, repo_name = parts
     # 前端可能带平台前缀（github:owner/demo）——VCS 调用必须用裸 owner，
     # 否则上游 URL 变成 /repos/github:owner/demo/... → 404（实弹 2026-11-13）。
