@@ -609,6 +609,17 @@ async def start_event_tasks(app, include_sweep_events: bool = True,
         start_bot_token_health()
     except Exception as e:
         log.warning(f"Bot token health check start failed: {e}")
+
+    # Issue #6660：chat_conversations 防重索引形态巡检（首轮立即检查 + 周期重查）。
+    # 生产库残留旧的全列唯一索引（迁移 010 未执行）时 general 会话必撞 1062、接口 500；
+    # 索引形态漂移（回滚/手工改表）此前只在业务 500 时暴露。runtime 库归本（Event）进程。
+    try:
+        from src.domains.runtime.migrations.chat_conv_index_health import (
+            start_chat_conv_index_health,
+        )
+        h["chat_conv_index_health_task"] = start_chat_conv_index_health()
+    except Exception as e:
+        log.warning(f"chat_conversations index health check start failed: {e}")
     return h
 
 
@@ -636,6 +647,13 @@ async def stop_event_tasks(app, h: dict) -> None:
         except (asyncio.CancelledError, asyncio.TimeoutError) as _e:
             # Issue #3580 复审：取消/超时不静默（静默 except ratchet）
             log.debug(f"webhook inbox worker shutdown: {type(_e).__name__}")
+    _ci = h.get("chat_conv_index_health_task")
+    if _ci:
+        _ci.cancel()
+        try:
+            await asyncio.wait_for(_ci, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError) as _e:
+            log.debug(f"chat conv index health shutdown: {type(_e).__name__}")
 
 
 # ===========================================================================
