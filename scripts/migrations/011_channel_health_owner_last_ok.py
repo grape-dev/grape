@@ -1,13 +1,13 @@
 """迁移 011_channel_health_owner_last_ok（Issue #6816）—— IM 侧幂等补列。
 
 背景：渠道健康仓储按全列读写 ``owner_id`` / ``last_ok_at``（Issue #6662 新增列），
-新装库由 ``runtime/schema_ddl._CHANNEL_HEALTH_DDL`` 直接带列；但存量库的这两列
+新装库由 ``runtime/schema_ddl._CHANNEL_HEALTH_DDL`` 直接带列；存量库的列
 由平台迁移 202612110002 补，而 MySQL 分库拓扑（``GRAPE_IM_DB_NAME`` 指向独立 IM 库）
 下平台迁移只跑平台库，IM 引擎实际读写的库里列永远补不上 → load/upsert 恒 1054。
 
 本迁移挂在 IM 引擎启动链（``engine_wiring.run_startup_migration``）上，在 IM 引擎
 自己的连接上补列，不依赖平台进程是否跑过迁移。列定义直接复用平台迁移的
-``TABLE`` / ``COLUMNS`` 常量，避免两处漂移。
+``TABLE`` / ``COLUMNS`` 常量，与平台迁移同源。
 
 幂等：先探列（SQLite PRAGMA table_info / MySQL information_schema）再 ALTER。
 可重复执行；DDL 不写 ``--`` 注释（MySQLCompatDB 按 ``;`` 切句，注释会破坏方言翻译）。
@@ -56,7 +56,7 @@ def ensure_owner_last_ok_columns(conn) -> list:
     """幂等补 ``owner_id`` / ``last_ok_at``；返回本次新增的列名列表。
 
     conn 是 IM 引擎连接（读写健康态的那个库）。表不在本库时不建表：新库建表
-    由启动链的 ``_CHANNEL_HEALTH_DDL`` 直带两列，这里只负责给存量表补列。
+    由启动链的 ``_CHANNEL_HEALTH_DDL`` 带列，本函数只给存量表补列。
     补列失败 raise（列缺失会让健康态恒 1054，静默通过比失败更危险）。
     """
     existing = _columns(conn, TABLE)

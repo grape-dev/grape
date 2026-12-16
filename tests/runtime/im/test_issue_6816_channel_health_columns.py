@@ -24,7 +24,7 @@ from src.domains.runtime.migrations import channel_health_owner_last_ok as plat 
 # ---------------------------------------------------------------- helpers
 
 def _legacy_health_ddl() -> str:
-    """Issue #6662 之前的旧表形态：全列但没有 owner_id / last_ok_at。"""
+    """存量旧表形态：全列但没有 owner_id / last_ok_at。"""
     cols = [c for c in _COLUMNS if c not in ("owner_id", "last_ok_at")]
     body = ",\n".join(f"    {c} TEXT" for c in cols[1:])
     return f"CREATE TABLE grape_t_channel_health (\n    {cols[0]} TEXT PRIMARY KEY,\n{body}\n)"
@@ -175,7 +175,7 @@ def test_health_state_persists_after_backfill(tmp_path):
     from src.domains.runtime.im.channel_health import ChannelHealthStore
 
     store = ChannelHealthStore(conn_factory=lambda: sqlite3.connect(path))
-    states = store.load()                     # 补列前此处恒 1054 → {}
+    states = store.load()                     # 补列前 load 恒 1054 → {}
     assert states == {}
 
     from src.domains.runtime.im.channel_health import ChannelHealthTracker
