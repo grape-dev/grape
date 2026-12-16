@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sqlite3
 import sys
 
 _log = logging.getLogger(__name__)
@@ -31,41 +30,47 @@ _TABLE = "grape_t_channel_outbound_card"
 _IDX = "idx_outbound_card_status_updated"
 
 
+def _index_columns(conn) -> str:
+    """索引列表达（按方言与列类型生成）。
+
+    SQLite 不支持前缀索引。MySQL 对 TEXT/BLOB 列建索引必须给 key length，否则
+    `updated_at`（004 定义为 TEXT）会以 1170 恒失败；`updated_at` 存
+    `YYYY-MM-DD HH:MM:SS`，取前 20 个字符已覆盖完整排序/比较语义。
+    """
+    from src.kernel.db_health import is_sqlite_conn
+    from src.kernel.ddl_idempotent import column_type, is_text_type
+    if is_sqlite_conn(conn):
+        return "status, updated_at"
+    parts = []
+    for col in ("status", "updated_at"):
+        suffix = "(20)" if is_text_type(column_type(conn, _TABLE, col)) else ""
+        parts.append(f"`{col}`{suffix}")
+    return ", ".join(parts)
+
+
 def ensure_purge_index(conn) -> bool:
     """建 (status, updated_at) 索引（幂等）。返回是否本次新建。
 
-    SQLite：CREATE INDEX IF NOT EXISTS；MySQL：information_schema 探测后直发
-    （MySQL 不支持 IF NOT EXISTS——与 004 的 _ensure_status_index 同款处理）。
+    先探索引是否存在（各进程/每轮启动重复执行），已存在或并发已建（1050/1061）
+    不重试、不告警；建后回读索引存在性，避免缺索引静默退化为全表扫描。
     失败只 warning 不阻断启动（索引缺失只影响性能，不影响功能）。
     """
-    from src.kernel.db_health import is_sqlite_conn  # 自愈代理接入后 SQLite 判别统一走它
-    if is_sqlite_conn(conn):
-        try:
-            conn.execute(
-                f"CREATE INDEX IF NOT EXISTS {_IDX} ON {_TABLE} (status, updated_at)")
-            conn.commit()
-            return True
-        except Exception as e:
-            _log.warning("[005] ensure purge index failed (sqlite): %s", e)
-            return False
+    from src.kernel.ddl_idempotent import ensure_index, index_exists
     try:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM information_schema.statistics "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? "
-            f"AND INDEX_NAME='{_IDX}'", (_TABLE,)).fetchone()
-        if row and row[0]:
-            return False
-        conn.execute(f"CREATE INDEX {_IDX} ON {_TABLE} (status, updated_at)")
+        created = ensure_index(conn, _TABLE, _IDX, _index_columns(conn))
         conn.commit()
-        return True
     except Exception as e:
-        _log.warning("[005] ensure purge index failed (mysql): %s", e)
+        _log.warning("[005] ensure purge index failed: %s", e)
+        created = False
+    if not index_exists(conn, _TABLE, _IDX):
+        _log.error("[005] purge index %s missing after ensure; purge/undelivered "
+                   "scans on %s will full-scan", _IDX, _TABLE)
         return False
+    return created
 
 
 def main() -> int:
     import argparse
-    import importlib.util
 
     parser = argparse.ArgumentParser(description="outbox purge index migration")
     parser.add_argument("--dry-run", action="store_true")
