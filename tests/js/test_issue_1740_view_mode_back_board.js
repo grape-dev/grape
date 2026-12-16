@@ -37,9 +37,16 @@ test('T1 视图模式从 localStorage 初始化，非法值回退 mine', () => {
   assert.match(SRC, /const VIEW_MODE_KEY = 'tasks_view_mode'/, '视图模式持久化 key 丢了');
   const body = fnBody('loadViewMode');
   assert.match(body, /localStorage\.getItem\(VIEW_MODE_KEY\)/, 'loadViewMode 没读 localStorage');
-  assert.match(body, /saved === 'mine' \|\| saved === 'repo_all'/, '没做合法值校验');
-  assert.match(body, /return 'mine'/, '非法缓存值没有回退 mine');
+  assert.match(body, /resolveViewMode\(/, 'loadViewMode 未走取值归一函数');
+  assert.match(body, /return 'mine'/, '缺失缓存值没有回退 mine');
   assert.match(SRC, /const viewMode = ref\(loadViewMode\(\)\)/, 'viewMode 未从 loadViewMode 初始化');
+  // 合法值校验在 lib/repo-scope.js 的 resolveViewMode 内（Issue #6879 收敛入口），行为级验证。
+  const MODE = require(path.join(
+    ROOT, 'src/api/frontend/app/src/lib/repo-scope.js')).resolveViewMode;
+  assert.strictEqual(MODE('mine', '', 'a/b'), 'mine');
+  assert.strictEqual(MODE('repo_all', 'a/b', 'a/b'), 'repo_all');
+  assert.strictEqual(MODE('bogus', '', 'a/b'), 'mine');
+  assert.strictEqual(MODE(null, '', 'a/b'), 'mine');
 });
 
 test('T2 切换视图模式写入 localStorage（仅合法值）', () => {

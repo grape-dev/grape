@@ -107,8 +107,16 @@ jobs:
           # Issue #6825: 半截托管卡片不得再叠「缺推送凭据 + 补绑 + 加入并托管」；
           # 已托管行保留凭据徽标与补绑入口。断言改回即红。
           node tests/js/test_issue_6825_half_hosted_card.js
+          # Issue #7037: 半截托管只留感叹号信标；设置页「仓库接入」缺失清单 +
+          # 重建 webhook / 生成验签密钥 / 用我的账号重新托管三动作。断言改回即红。
+          node tests/js/test_issue_7037_half_hosted_beacon.js
+          # Issue #7037 CS1-14：「是否已托管」判定收进 lib/repos-managed.js，
+          # 卡片/排序/工作台三处共用；任一处置回本地兜底即红。
+          node tests/js/test_issue_7037_repo_managed_single_source.js
           # Issue #6830: 删除确认弹窗隐藏态不得被点击穿透，居中定位与呼吸动画生效。
           node tests/js/test_issue_6830_del_pop_visibility.js
+          # Issue #6916: 技能页失焦恢复不重挂载；草稿回填/可见性与 watcher 落盘断言。
+          node tests/js/test_issue_6916_skills_tab_restore.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -337,6 +345,31 @@ jobs:
                             tests/mgmt/test_issue_4962_repo_search_query.py \
                             tests/api/test_issue_4962_sidebar_fill_config.py \
                             tests/mgmt/test_issue_6477_favorite_exact_key.py
+      - name: Half-hosted beacon and GitHub admin-required hosting regression (issue #7037)
+        # Issue #7037：两态布尔、GitHub 无托管人落终态需管理员授权（不再 404 重试）、
+        # 托管人令牌优先、非 GitHub 行为不变。逐文件白名单，未登记即 CI 零命中。
+        # 复审 CS8-02：派发前凭据守卫的 409 分流守卫（只认 REPO_CREDENTIAL_INCOMPLETE，
+        # 其余失败原样上抛）原先只在本地跑过，这里与上面同一批登记。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_7037_half_hosted_authorization.py \
+                            tests/mgmt/test_issue_7037_reconcile_terminal_items.py \
+                            tests/api/test_issue_7037_credential_dispatch_gate.py \
+                            tests/api/test_issue_7037_error_code_locale_coverage.py \
+                            tests/mgmt/test_issue_7037_write_guard_scope.py \
+                            tests/mgmt/test_issue_7037_stale_host_status.py \
+                            tests/mgmt/test_issue_7037_host_status_taxonomy.py \
+                            tests/api/test_verify_frontend_release.py
+      - name: Host/credential state projection regressions this branch rewrote
+        # REQ-D15：本单改写了这 6 个既有套件的断言（is_hosted → isManaged、终态不被压平、
+        # 凭据齐备时不再报半截等）。本 job 是逐文件白名单、无目录级兜底，不登记就 CI 零命中，
+        # 断言被改回去也静默绿。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_2126_host_diagnostics.py \
+                            tests/mgmt/test_lobby_managed_repos.py \
+                            tests/mgmt/test_issue_6425_credential_completeness.py \
+                            tests/mgmt/test_issue_5374_scenarios.py
+          node tests/js/test_issue_3941_hosted_filter_checkbox.js
+          node tests/js/test_issue_4172_repos_scope_ui.js
       - name: Autopilot no-progress stall regression (issue #3741)
         # PR #2160 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
         # 合入后「指纹判据 / 重派耗尽收口 / poll 超时终止 / 反向残留 sweep」四族静默回归不可见。
@@ -513,6 +546,7 @@ jobs:
                             tests/runtime/test_issue_1691_a2a_dispatch_status.py \
                             tests/runtime/test_issue_2555_a2a_skip_reason.py \
                             tests/runtime/test_a2a_handoff_scene_gate.py \
+                            tests/runtime/test_issue_6871_a2a_skip_enum.py \
                             tests/runtime/test_agent_internal_auth.py \
                             --deselect tests/runtime/test_3055_issue_ident_hardening.py::test_guard_no_issue_int_or_isdigit_left
       - name: Hermes overlay profiles policy regression (issue #3904)
@@ -1131,6 +1165,13 @@ jobs:
         run: npm run build
       - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)
         run: python3 scripts/check_frontend_syntax_target.py --require-artifacts
+      # Issue #7036：在真实构建产物上跑发布门禁——壳页/entry 缓存键必须等于产物内容
+      # 摘要（sha256 前 8 位）、manifest build_commit 不早于 CI HEAD、产物目录无 .bak-*
+      # 残留。合入时未跑生成器落键（键仍是人工整数/旧摘要）此步即红。
+      - name: "Frontend release gate (cache keys bind to bundle digests, issue #7036)"
+        run: |
+          python3 scripts/verify_frontend_release.py
+          python -m pytest -q tests/api/test_verify_frontend_release.py
       - name: "Baseline regression tests (issue #4338)"
         # 名称里的裸 `#` 前有空格，YAML 会把其后当注释 → CI 面板显示名截断成
         # 「…(issue」、单号丢失；整串加引号（与 base 的 #3878 step 同口径）。
@@ -1466,6 +1507,14 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3424_task_env_file.py
 
+      - name: "Session tmpdir cross-call persistence regression (issue #6872)"
+        # Issue #6872：TASK_TMPDIR/SESSION_DIR 决策并入任务环境文件、经 BASH_ENV 每次
+        # shell 调用复校验、tmpfs 判定不依赖沙箱开关、切换/不可切换结构化告警。lint.yml
+        # 是逐文件白名单（无目录级兜底），未登记即 CI 零命中：跨调用持久退化后不会变红，
+        # PR 声明的用例数也无法在 CI 上复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6872_session_tmpdir_cross_call.py
+
       - name: "Mode-agnostic auth-ready signal regression (issue #6562)"
         # Issue #6562：GRAPE_AUTH_READY 只在子进程真能拿到凭据后发布——文件通道后端
         # （dsh scrub token）的落盘失败不得报就绪。未登记则「假就绪」退化不会变红。
@@ -1583,3 +1632,12 @@ jobs:
         # 变红。本步骤把 compose 卷清单与 bootstrap 的审计默认路径当契约比对。
         run: |
           python -m pytest -q tests/deploy/test_issue_6618_audit_volume.py
+
+      - name: "CloudWAF 418 env-blocked placeholder regression (issue #6849)"
+        # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
+        # 418 与 413 的错误分类、413 拆批后子批次 418 仍走环境阻断占位（不回落
+        # 带原文的 dropped）、占位未送达入队列/报 retry、主控按占位 payload 计数、
+        # 告警规则与指标 label 任一回归都会静默。与 PR 描述「测试」段同一组命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6849_waf_418.py \
+                            tests/deploy/test_issue_6849_waf_alert.py

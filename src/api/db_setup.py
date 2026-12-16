@@ -1202,6 +1202,11 @@ def _create_indexes():
         # P2-B (Issue #357): Composite index for OR-pair queries (repo_key=? AND issue_id=?)
         # Eliminates full table scan in _batch_fetch_agent_statuses / _batch_fetch_pr_issue_keys
         "CREATE INDEX IF NOT EXISTS idx_events_repo_issue ON events(repo_key, issue_id)",
+        # Issue #7083：A2A 去重 / status 查询按 issue+agent+活跃态收敛。
+        "CREATE INDEX IF NOT EXISTS idx_events_repo_issue_agent_status "
+        "ON events(repo_key, issue_id, agent_type, status)",
+        # Issue #7083：去重账本回填按 created_at 范围扫描，避免全表扫描。
+        "CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at)",
         "CREATE INDEX IF NOT EXISTS idx_agent_sessions_repo ON devops_agent_session(repo_key)",
         "CREATE INDEX IF NOT EXISTS idx_event_route_config_repo ON event_route_config(repo_key)",
         "CREATE INDEX IF NOT EXISTS idx_bot_seen_messages_app_id ON bot_seen_messages(app_id)",
@@ -9857,6 +9862,13 @@ from src.domains.runtime.migrations.ensure_pr_review_dedupe_guard_table import (
     MIGRATION as _M_PR_REVIEW_DEDUPE_GUARD,
 )
 register_migration(**_M_PR_REVIEW_DEDUPE_GUARD)
+# Issue #7083：PR 审查去重账本迁出 events.payload 为独立表（等值 + 时间窗查询），
+# 近窗口存量回填 + events(repo_key, issue_id, agent_type, status) 复合索引。
+# 同 #4385 注册式建表判例：存量库不跑 _create_tables，必须迁移建表建索引。
+from src.domains.runtime.migrations.ensure_pr_review_dedupe_keys_table import (
+    MIGRATION as _M_PR_REVIEW_DEDUPE_KEYS,
+)
+register_migration(**_M_PR_REVIEW_DEDUPE_KEYS)
 # Issue #5490：agent_runtimes.desired_plugins 纳入新装库结构 + 缺件安装队列
 # plugin_install_requests 建表（存量库此前无该表，入队异常被吞 → 队列恒不可用）。
 from src.domains.runtime.migrations.plugin_desired_plugins_and_install_queue import (
@@ -15299,4 +15311,22 @@ register_migration(
     domains=("runtime",),
     fn=_fn_pr_intervention_ticket,
     post_check=_post_pr_intervention_ticket,
+)
+
+# ===== Issue #6880：PR 评论双事件派发幂等台账（202612170002）=====
+# 同一 note 的 pull_request_updated（无 note id）与 note_hook_pr（带 note id）
+# 在派发层折叠为一次审查。新表只登记式迁移对存量库生效；仅进 _NEW_TABLES 无效。
+# 取号：本树既有最大号 202612170001 已占用，顺延取当前空闲的 202612170002，
+# 避免同号异名被台账判已执行而永久跳过。
+from src.domains.runtime.migrations.pr_note_dispatch_dedupe import (  # noqa: E402
+    ensure_pr_note_dispatch_dedupe_table as _fn_pr_note_dispatch_dedupe,
+    verify_pr_note_dispatch_dedupe_table as _post_pr_note_dispatch_dedupe,
+)
+register_migration(
+    version="202612170002",
+    name="issue6880-pr-note-dispatch-dedupe-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pr_note_dispatch_dedupe,
+    post_check=_post_pr_note_dispatch_dedupe,
 )

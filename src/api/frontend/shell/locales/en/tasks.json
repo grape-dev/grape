@@ -191,6 +191,7 @@
     "issue": "Issue",
     "status": "Status",
     "empty": "Not dispatched yet",
+    "no_records": "No dispatch records",
     "personal_hint": "Personal workspace has no organization dispatches"
   },
   "retry_badge": "Redispatched",

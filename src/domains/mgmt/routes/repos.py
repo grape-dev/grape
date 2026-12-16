@@ -83,18 +83,14 @@ REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
 
 
 # ── 凭据健康 → 列表卡片宿主状态（Issue #6677；CS1-14 收敛两个列表端点的重复实现）──
-def _compose_host_status(cred_missing: bool, raw_status: str) -> str:
-    """凭据缺失优先，其余沿用托管诊断（缺字段按空串）。"""
-    return "credential_missing" if cred_missing else (raw_status or "")
-
-
-def _apply_push_credential_health(host_status: str, health_val: str) -> str:
-    """真实使用失败的两态（expired/denied）优先于旧托管诊断。"""
-    if health_val == "expired":
-        return "credential_expired"
-    if health_val == "denied":
-        return "credential_denied"
-    return host_status
+#: 取值域与投影口径的单一来源在 ``mgmt/user/host_status.py``：三个读取面（列表、
+#: 托管列表、设置页/补绑出参）共用同一份分类表，避免同一行在不同页面给出不同结论。
+from src.domains.mgmt.user.host_status import (  # noqa: E402
+    TERMINAL as _HOST_STATUS_TERMINAL,
+    # 健康态叠加与 compose 同源：列表、托管列表、设置页共用一份实现（观察项 1）。
+    apply_credential_health as _apply_push_credential_health,
+    compose as _compose_host_status,
+)
 
 # 探活节流守卫（进程内；多实例各自节流，可接受）
 _probe_guard = threading.Lock()
@@ -688,12 +684,14 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
         in_managed = repo_key in managed
         _cred = _cred_states.get(repo_key) if in_managed else None
         if _cred is not None:
-            # 完整性口径覆盖 webhook-only 的旧判定：缺推送凭据不再显示为已托管。
-            # 出参映射走 user_db.credential_state_fields（三接口单一实现）。
+            # 出参映射走 user_db.credential_state_fields（三接口单一实现）：
+            # is_hosted=凭据齐备（对外兼容口径），存在性由 in_managed 表达。
             _cred_out = user_db.credential_state_fields(_cred)
             hosted = _cred_out["is_hosted"]
             cred_missing = _cred_out["credential_missing"]
         else:
+            # 判定不可用（rc 读失败）时回退到既有「托管行 + 记录存在」口径，
+            # 不用常量 true 冒充齐备。
             _cred_out = None
             hosted = in_managed and bool(managed.get(repo_key))
             cred_missing = False
@@ -703,8 +701,9 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "checked_at": "", "push_credential_source": ""}
         _health_val = _health.get("push_credential_health") or ""
         _host_status = _apply_push_credential_health(
-            _compose_host_status(cred_missing,
-                                 managed_status.get(repo_key, "") if in_managed else ""),
+            _compose_host_status(
+                (_cred_out["credential_complete"] if _cred_out else None),
+                managed_status.get(repo_key, "") if in_managed else ""),
             _health_val)
         repo_org_id = managed_org.get(repo_key, "")
 
@@ -731,7 +730,12 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "in_managed": in_managed,
             "is_joined": in_managed,
             "is_hosted": hosted,
-            # Issue #6425：webhook 已建但缺推送凭据 → 半截托管，前端显示「缺推送凭据」并给补绑入口
+            # Issue #7037：托管存在性（in_managed，上方字段）与凭据齐备拆开。
+            # 「已托管但缺项」必须在列表上仍显示为已托管，缺项由 credential_complete/missing 表达，
+            # 否则 webhook 丢失会被渲染成「未托管」，用户读成仓库被解绑。
+            "credential_complete": (_cred_out["credential_complete"] if _cred_out else None),
+            "missing": (list(_cred_out.get("missing") or []) if _cred_out else []),
+            # Issue #6425：webhook 已建但缺推送凭据 → 半截托管（兼容字段，设置页补绑入口消费）
             "credential_missing": cred_missing,
             "credential_missing_fields": (_cred_out["credential_missing_fields"]
                                           if _cred_out else []),
@@ -2637,10 +2641,14 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     # 按第一个斜杠切会把 owner 落成 grp、repo 落成 sub/proj（托管行 owner 错）。
     # 其余平台没有子组，rsplit 与 split 等价。
     if "/" not in _raw:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
     owner, repo_name = _raw.rsplit("/", 1)
     if not owner or not repo_name:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
 
     # D44: 显式 provider > 仓库来源提示；仍无 → 按平台 token 可用性自动选择（github 优先，不以登录平台短路）
     _listable = _repo_listable_providers()
@@ -3925,11 +3933,14 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
             # 出参映射走 user_db.credential_state_fields（三接口单一实现）
             _flags = user_db.credential_state_fields(_st)
             _flags["host_status"] = _compose_host_status(
-                _flags["credential_missing"], r.get("host_status", ""))
+                _flags["credential_complete"], r.get("host_status", ""))
             _cred_flags[r["repo_key"]] = _flags
         else:
+            # 判定不可用（rc 读失败）时回退到既有 webhook 口径，不用常量 true 冒充齐备。
             _cred_flags[r["repo_key"]] = {
                 "is_hosted": bool(r.get("webhook_id")),
+                "credential_complete": None,
+                "missing": [],
                 "credential_missing": False,
                 "credential_missing_fields": [],
                 "host_status": r.get("host_status", "") or "",
@@ -3949,9 +3960,15 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         # Issue #4962：补齐 name 使 /managed 的 q 过滤与 /member 同构（name 为 full_name 子串）
         "name": r.get("repo_name", "") or r["full_name"].rpartition("/")[2],
         "role": "Admin" if r["is_admin"] else "Member",
-        # Issue #6425：托管完整性（webhook + 验签密钥 + 推送凭据）决定 is_hosted。
-        # webhook 已建但缺推送凭据 → credential_missing=true，前端标「缺推送凭据」。
+        # Issue #6425 / #7037（复审第6轮 CS2-04 更正）：
+        # is_hosted = 三项凭据齐备（不是「托管行存在」）；存在性看 in_managed。
+        # 全量缺项（含 webhook 未建）看 missing；兼容字段 credential_missing /
+        # credential_missing_fields 只覆盖「webhook 已建但凭据不全」那一段。
         "is_hosted": _cred_flags[r["repo_key"]]["is_hosted"],
+        # Issue #7037：托管存在性判定与凭据齐备拆开（本接口每行都来自托管表）
+        "in_managed": True,
+        "credential_complete": _cred_flags[r["repo_key"]].get("credential_complete"),
+        "missing": list(_cred_flags[r["repo_key"]].get("missing") or []),
         "credential_missing": _cred_flags[r["repo_key"]]["credential_missing"],
         "credential_missing_fields": _cred_flags[r["repo_key"]]["credential_missing_fields"],
         # webhook_ok 保留 bool 兼容语义：仅「地址一致(ok)」与「无判据(unknown)」为 true，
@@ -4231,9 +4248,13 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
     与存量 set_repo_bot_token / 新 PUT /{owner}/{repo}/bot-token 共用：
     1. check_repo_access（托管人/成员权限）；
     2. 非 admin 只能是该仓库 host_user 本人（路径 B 防越权）。
+
+    Issue #7037 D3：403 文案分层——有托管人时点名「本仓托管人为 X，需 X 本人或平台
+    管理员处理」并回 ``host_user_login``；无托管人时说明「尚未指定托管人」。``error_code``
+    保持 ``NOT_REPO_OWNER``（下游依赖），只补面向结果的话术与申请入口 ``host-request``。
     """
     from src.api.deps import check_repo_access
-    from src.domains.mgmt.user.db import get_host_user_id
+    from src.domains.mgmt.user.db import get_host_user_id, get_host_vcs_username
     check_repo_access(user, repo_key)
     _is_admin = (user.get("role") == "admin"
                  or is_worker_or_api_key(user))
@@ -4241,9 +4262,18 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
         # D105 后 host_user_id 是 UUID TEXT 域，按 ''/'0' 判未配置（勿用 > 0）。
         _host_uid = str(get_host_user_id(repo_key) or "")
         if _host_uid not in ("", "0") and _host_uid != str(user.get("id") or ""):
+            try:
+                _host_login = get_host_vcs_username(repo_key) or ""
+            except Exception:  # noqa: BLE001 - 登录名只用于文案
+                _host_login = ""
+            _who = _host_login or "另一账号"
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "NOT_REPO_OWNER",
-                "message": f"只有仓库托管人或管理员可{verb} Bot Token"
+                "message": f"本仓托管人为 {_who}，需其本人或平台管理员处理（{verb} Bot Token）",
+                "host_user_id": _host_uid,
+                "host_user_login": _host_login,
+                "host_request": ("POST /repos/{owner}/{repo}/host-request"
+                                 " 可通知托管人处理"),
             })
 
 
@@ -4267,7 +4297,9 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
 
     parts = body.full_name.split("/", 1)
     if len(parts) != 2:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
     owner, repo_name = parts
     owner = _strip_provider_prefix(owner)
     # B 批实弹修复（2026-11-13）：裸 to_repo_key 默认 gitcode 前缀 → github/gitee 仓查错行。
@@ -4564,7 +4596,9 @@ def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
 
     owner = _strip_provider_prefix(owner or "")
     if not owner or not repo_name:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
     if provider or repo_key:
         repo_key = resolve_managed_repo_key(owner, repo_name,
                                             provider=provider, repo_key=repo_key)
@@ -4651,6 +4685,7 @@ def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
         "repo_key": repo_key,
         "verified": True,
         "is_hosted": bool(_bind_state.get("complete")),
+        "credential_complete": bool(_bind_state.get("complete")),
         "missing": _bind_state.get("missing", []),
         "pat_no_refresh_hint": "此 Token 为 PAT 类型，不会自动续期，过期后需手动重新绑定",
     }
@@ -4686,7 +4721,9 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
 
     owner = _strip_provider_prefix(owner or "")
     if not owner or not repo_name:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
     if provider or repo_key:
         repo_key = resolve_managed_repo_key(owner, repo_name,
                                             provider=provider, repo_key=repo_key)
@@ -4780,9 +4817,296 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         "repo_key": repo_key,
         "host_user_id": _target,
         "is_hosted": bool(state.get("complete")),
+        "credential_complete": bool(state.get("complete")),
         "missing": state.get("missing", []),
-        # F3：help/api/02-repos.md 出参声明 host_status，补绑后回读托管状态，消除文档-实现漂移
-        "host_status": get_host_status(repo_key) or "",
+        # F3：help/api/02-repos.md 出参声明 host_status，补绑后回读托管状态，消除文档-实现漂移。
+        # CS1-11：与列表/设置页同一份投影，不能直出库里的原始值。
+        # CS3-08：入参保留三态（None=判定不可用，compose 不改写原始诊断），出参才收成 bool。
+        "host_status": _compose_host_status(state.get("complete"),
+                                            get_host_status(repo_key) or ""),
+    }
+
+
+class HostRequestBody(BaseModel):
+    """Issue #7037 D3：申请托管人处理的说明（可选）。"""
+    message: str = ""
+
+
+@router.post("/{owner}/{repo_name}/host-request",
+             operation_id="repos_host_request",
+             summary="Request the repository host to repair credentials",
+             description="Notifies the repository host (managed_repos.host_user_id) that a "
+                         "member cannot complete a credential write. Reuses the existing "
+                         "notification channel and writes an audit row; no new table. The "
+                         "caller must be able to open the repository (user_repos row exists), "
+                         "and cannot request themselves.")
+def request_repo_host(owner: str, repo_name: str,
+                      body: HostRequestBody | None = None,
+                      provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                      repo_key: str = Query("", description="目标仓库键（可空）"),
+                      user: dict = Depends(require_no_session_token)):
+    from src.domains.mgmt.user.db import (
+        get_host_user_id, get_host_vcs_username, get_user_repos,
+    )
+    from src.kernel.repo_key import repo_key_candidates, repo_key_casefold
+
+    _rk = _resolve_repo_action_key(owner, repo_name, provider, repo_key)
+    # Issue #6915 可见性口径：user_repos 有行即可打开仓库（不筛 is_join），
+    # 与列表/工作区入口同判据——能看见的仓就能发起申请。
+    if not is_worker_or_api_key(user):
+        _visible = {repo_key_casefold(r.get("repo_key") or "")
+                    for r in (get_user_repos(str(user.get("id") or "")) or [])}
+        _targets = {repo_key_casefold(c) for c in repo_key_candidates(_rk)}
+        if not (_visible & _targets):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "NOT_REPO_VISIBLE",
+                "message": "无权对该仓库发起托管申请"})
+    _host_uid = str(get_host_user_id(_rk) or "")
+    if _host_uid in ("", "0"):
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "error_code": "REPO_NO_HOST",
+            "message": "该仓库尚未指定托管人，需平台管理员或仓库管理员先完成托管",
+            "host_user_id": "", "host_user_login": ""})
+    if _host_uid == str(user.get("id") or ""):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "ALREADY_REPO_HOST",
+            "message": "本仓托管人就是当前账号，无需申请"})
+    try:
+        _host_login = get_host_vcs_username(_rk) or ""
+    except Exception:  # noqa: BLE001 - 登录名只用于文案
+        _host_login = ""
+    _note = (body.message if body else "") or "有成员请求补齐该仓库的托管凭据"
+    try:
+        from src.domains.runtime.public import notify_repo_group
+        notify_repo_group(_rk, "repo_host_request",
+                          f"{_note}\n仓库：{_rk}\n托管人：{_host_login or _host_uid}\n"
+                          f"申请人：{user.get('username') or user.get('id') or ''}")
+    except Exception as _ne:  # noqa: BLE001 - 通知通道不可用不阻断审计与回执
+        log.warning(f"request_repo_host: notify failed {_rk}: {_ne}")
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("repo_host_requested", user_id=str(user.get("id") or ""),
+                  operator_id=str(user.get("id") or ""),
+                  detail={"repo_key": _rk, "host_user_id": _host_uid,
+                          "host_user_login": _host_login})
+    except Exception as _ae:  # noqa: BLE001
+        log.warning(f"request_repo_host: audit failed {_rk}: {_ae}")
+    return {"status": "ok", "repo_key": _rk, "host_user_id": _host_uid,
+            "host_user_login": _host_login,
+            "message": f"已通知本仓托管人 {_host_login or _host_uid} 处理"}
+
+
+def _resolve_repo_action_key(owner: str, repo_name: str, provider: str,
+                             repo_key: str) -> str:
+    """Issue #7037：设置页动作接口共用的仓库定位（同名仓跨平台精确匹配）。"""
+    from src.domains.mgmt.user.db import resolve_managed_repo_key, managed_repo_exists
+
+    _owner = _strip_provider_prefix(owner or "")
+    if not _owner or not repo_name:
+        # 与兄弟路径（rehost / webhook 动作）同一契约：400 必须带 error_code，
+        # 前端才有键可本地化，否则英文界面回退成后端中文原文。
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID", "message": "无效的仓库标识"})
+    if provider or repo_key:
+        _rk = resolve_managed_repo_key(_owner, repo_name,
+                                       provider=provider, repo_key=repo_key)
+    else:
+        _rk = resolve_managed_repo_key(_owner, repo_name)
+    if not managed_repo_exists(_rk):
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "REPO_NOT_FOUND",
+            "message": f"仓库 {_owner}/{repo_name} 未在平台托管"})
+    return _rk
+
+
+def _webhook_action_error(err: Exception) -> HTTPException:
+    """动作失败转结果导向文案（不暴露上游 404 / 接口名）。
+
+    对齐侧抛 ``WebhookAlignError`` 时按 ``error_code`` 分支（文案是给人看的，
+    会改；分类必须由码承担）。非结构化异常（含上游 HTTP 失败）才走文案/状态码归因。
+    """
+    _msg = str(err or "")
+    _code = str(getattr(err, "error_code", "") or "")
+    if _code in ("REPO_ADMIN_REQUIRED", "WEBHOOK_NO_CREDENTIAL"):
+        return HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "REPO_ADMIN_REQUIRED",
+            "message": "平台账号不是该仓库管理员，需用仓库管理员的账号重新托管后再试"})
+    if _code == "WEBHOOK_SECRET_NOT_APPLICABLE":
+        return HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "WEBHOOK_SECRET_NOT_APPLICABLE",
+            "message": "该平台的验签密钥由推送凭据承担，请先绑定推送凭据或重新托管"})
+    if _code == "WEBHOOK_URL_NOT_CONFIGURED":
+        return HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "WEBHOOK_URL_NOT_CONFIGURED",
+            "message": "服务地址尚未配置，暂时无法重建 webhook，请联系管理员"})
+    # Issue #7037 D4：上游 403/404/401 归四类结果语义，回结果导向文案，
+    # 不把 ``POST .../hooks failed (404)`` 原文透给前端。
+    from src.domains.mgmt.routes import _vcs_error_map as _vem
+    _classified = _vem.classify_repo_failure(_vem.upstream_status_code(err), _msg)
+    if _classified:
+        _result = _classified["result"]
+        if _result == _vem.RESULT_NO_ADMIN:
+            return HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "REPO_ADMIN_REQUIRED",
+                "result": _result, "message": _classified["message"]})
+        if _result == _vem.RESULT_CREDENTIAL_REJECTED:
+            return HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "REPO_CREDENTIAL_REJECTED",
+                "result": _result, "message": _classified["message"]})
+        # 码取结果名本身（repo_moved → REPO_MOVED），与前端映射表逐字对齐。
+        return HTTPException(status_code=409, detail={
+            "code": 409, "error_code": _result.upper(),
+            "result": _result, "message": _classified["message"]})
+    return HTTPException(status_code=502, detail={
+        "code": 502, "error_code": "WEBHOOK_ACTION_FAILED",
+        "message": "本次操作未完成，请稍后重试；如仍失败请用仓库管理员账号重新托管"})
+
+
+def _run_webhook_action(repo_key: str, action: str, user: dict) -> dict:
+    """重建 webhook / 生成验签密钥的共同实现（登录用户需为托管人或管理员）。
+
+    调用方的用户令牌置顶候选链：GitHub 无托管人的仓正是靠仓库管理员这次主动操作
+    补建 hook，不能只依赖库内（缺失的）托管人令牌；链尾仍保留库内候选。
+    """
+    from src.domains.mgmt.user.db import (
+        get_host_status, reconcile_credential_host_status,
+    )
+    from src.domains.mgmt.user.webhook_alignment import (
+        ADMIN_REQUIRED_STATUS, candidates_with_caller_token, rebuild_managed_webhook,
+    )
+    from src.kernel.repo_key import parse_repo_key
+    _provider, _, _ = parse_repo_key(repo_key)
+    _caller_token = ""
+    try:
+        from src.api.deps import get_user_token_for
+        _caller_token = get_user_token_for(
+            str(user.get("username") or ""), user_id=str(user.get("id") or ""),
+            provider=_provider) or ""
+    except Exception as _te:  # noqa: BLE001 - 取不到令牌回落库内候选链
+        log.warning(f"repos webhook {action}: caller token lookup failed "
+                    f"repo={repo_key}: {_te}")
+    # 调用方令牌置顶、默认候选链兜底：代他人仓操作的管理员令牌未必是该仓 admin，
+    # 替换整条链会把「可回落到托管人令牌」修复的仓打成 502。
+    _resolver = ((lambda _rk, _t=_caller_token: candidates_with_caller_token(_rk, _t))
+                 if _caller_token else None)
+    try:
+        built = rebuild_managed_webhook(
+            repo_key, token_resolver=_resolver,
+            operator=str(user.get("id") or "") or str(user.get("username") or ""))
+    except Exception as e:  # noqa: BLE001 - 上游失败统一转结果导向文案
+        if str(get_host_status(repo_key) or "") == ADMIN_REQUIRED_STATUS:
+            from src.domains.mgmt.user.webhook_alignment import (
+                WEBHOOK_ADMIN_REQUIRED, WebhookAlignError,
+            )
+            raise _webhook_action_error(
+                WebhookAlignError(WEBHOOK_ADMIN_REQUIRED,
+                                  "repository admin authorization required"))
+        _err = _webhook_action_error(e)
+        # 日志只写结果语义文案，不落上游原文（Issue #7037 D4）。
+        log.warning(f"repos webhook {action} failed repo={repo_key}: "
+                    f"{(_err.detail or {}).get('message') if isinstance(_err.detail, dict) else ''}")
+        raise _err
+    state = reconcile_credential_host_status(repo_key) or {}
+    return {
+        "message": "验签密钥已生成并同步到仓库" if action == "generate_secret"
+                   else "webhook 已重建",
+        "repo_key": repo_key,
+        "webhook_id": int((built or {}).get("webhook_id") or 0),
+        "is_hosted": bool(state.get("complete")),
+        "credential_complete": bool(state.get("complete")),
+        "missing": state.get("missing", []),
+        "host_status": str(get_host_status(repo_key) or ""),
+    }
+
+
+@router.post("/{owner}/{repo_name}/webhook/rebuild",
+             operation_id="repos_webhook_rebuild",
+             summary="Rebuild repository webhook",
+             description="Rebuilds the managed webhook (delete old + create new with a "
+                         "fresh signing secret). Reuses the hosting ownership permission "
+                         "check; never falls back to a bot token when the platform only "
+                         "accepts a repository admin.")
+def rebuild_repo_webhook_action(owner: str, repo_name: str,
+                                provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                                repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
+                                user: dict = Depends(require_no_session_token)):
+    _rk = _resolve_repo_action_key(owner, repo_name, provider, repo_key)
+    _require_repo_bot_token_owner(user, _rk, "重建 webhook")
+    return _run_webhook_action(_rk, "rebuild", user)
+
+
+@router.post("/{owner}/{repo_name}/webhook/secret",
+             operation_id="repos_webhook_secret_generate",
+             summary="Generate repository webhook signing secret",
+             description="Generates a fresh signing secret for the managed webhook and "
+                         "applies it upstream by rebuilding the hook. Same ownership "
+                         "permission check as the other hosting actions.")
+def generate_repo_webhook_secret_action(owner: str, repo_name: str,
+                                        provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                                        repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
+                                        user: dict = Depends(require_no_session_token)):
+    _rk = _resolve_repo_action_key(owner, repo_name, provider, repo_key)
+    _require_repo_bot_token_owner(user, _rk, "生成验签密钥")
+    return _run_webhook_action(_rk, "generate_secret", user)
+
+
+@router.post("/{owner}/{repo_name}/rehost",
+             operation_id="repos_rehost_self",
+             summary="Re-host repository with current account",
+             description="Binds the current account as host (same ownership + credential "
+                         "verification as the host-user bind action), then repairs hosting "
+                         "immediately so the missing webhook / signing secret are rebuilt "
+                         "within the same request.")
+def rehost_repo_with_current_user(owner: str, repo_name: str,
+                                  provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                                  repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
+                                  user: dict = Depends(require_no_session_token)):
+    # 复用既有补绑入口：归属校验 + 当前账号凭据上游校验都在其中完成。
+    _bound = bind_repo_host_user(owner, repo_name, None, provider, repo_key, user)
+    _rk = str((_bound or {}).get("repo_key") or "")
+    from src.kernel.repo_key import parse_repo_key
+    _provider, _owner, _name = parse_repo_key(_rk)
+    from src.domains.mgmt.user.webhook_alignment import rebuild_managed_webhook
+    try:
+        # 托管人已写入 → 默认候选链首位即该账号令牌，立即建 hook（不等 15min 对齐）。
+        rebuild_managed_webhook(
+            _rk, operator=str(user.get("id") or "") or str(user.get("username") or ""))
+    except Exception as e:  # noqa: BLE001 - owner 模式不可用时回落到通用修复
+        # REQ-D16：只认结构化 error_code，不再匹配上游/内部文案（措辞一变就静默退回 502）。
+        if getattr(e, "error_code", "") == "WEBHOOK_SECRET_NOT_APPLICABLE":
+            try:
+                repair_host(_owner, _name, provider=_provider, user=user)
+                # repair_host 在路径 A 会把 host_user_id 写回 0；本次动作语义是
+                # 「用我的账号重新托管」，修复后再落一次托管人，避免被覆盖。
+                from src.domains.mgmt.user.db import set_managed_repo_host_user
+                set_managed_repo_host_user(_rk, str(user.get("id") or ""))
+            except HTTPException:
+                raise
+            except Exception as _re:  # noqa: BLE001
+                log.warning(f"repos rehost repair failed repo={_rk}: {_re}")
+                raise HTTPException(status_code=502, detail={
+                    "code": 502, "error_code": "REHOST_REPAIR_FAILED",
+                    "message": "托管人已切换，但 webhook 重建未完成，请稍后重试或检查仓库管理员权限"})
+        else:
+            raise _webhook_action_error(e)
+    from src.domains.mgmt.user.db import (
+        get_host_status, reconcile_credential_host_status,
+    )
+    state = reconcile_credential_host_status(_rk) or {}
+    from src.domains.mgmt.user.webhook_alignment import ADMIN_REQUIRED_STATUS
+    # CS4-23：投影只算一次（此前同一入参连调两次，改一处漏一处就会不一致）。
+    # CS3-08：入参保留三态，判定不可用时不改写原始诊断。
+    _composed = _compose_host_status(state.get("complete"), str(get_host_status(_rk) or ""))
+    return {
+        "message": "已用当前账号重新托管",
+        "repo_key": _rk,
+        "host_user_id": str((_bound or {}).get("host_user_id") or ""),
+        "is_hosted": bool(state.get("complete")),
+        "credential_complete": bool(state.get("complete")),
+        "missing": state.get("missing", []),
+        # CS1-11：同一行在列表/设置页/补绑/rehost 四个出参上必须给同一个答案。
+        "host_status": _composed,
+        "admin_required": _composed == ADMIN_REQUIRED_STATUS,
     }
 
 
@@ -5139,7 +5463,9 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
     from src.kernel.repo_key import to_repo_key
     parts = body.full_name.split("/", 1)
     if len(parts) != 2:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的仓库标识"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID",
+            "message": "无效的仓库标识"})
     owner, repo_name = parts
     # 前端可能带平台前缀（github:owner/demo）——VCS 调用必须用裸 owner，
     # 否则上游 URL 变成 /repos/github:owner/demo/... → 404（实弹 2026-11-13）。

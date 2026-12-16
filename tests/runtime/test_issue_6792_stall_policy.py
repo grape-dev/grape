@@ -140,10 +140,10 @@ def _diag(raw, code):
 # ── 1. 任务类型分档 ────────────────────────────────────────────────────────
 
 class TestTaskTierThresholds:
-    def test_reasoning_tier_keeps_600(self):
+    def test_reasoning_tier_uses_base_threshold(self):
         assert npp.task_tier({"agent_type": "coding"}) == npp.TASK_TIER_REASONING
         assert tt.no_progress_timeout_sec({"agent_type": "coding"}, cfg={}) == \
-            (600.0, "tier:reasoning")
+            (npp.DEFAULT_NO_PROGRESS_TIMEOUT_SEC, "tier:reasoning")
 
     def test_long_running_tier_widens_window(self):
         assert npp.task_tier({"agent_type": "sre"}) == npp.TASK_TIER_LONG_RUNNING
@@ -155,7 +155,7 @@ class TestTaskTierThresholds:
     def test_unknown_tier_falls_back_to_default(self):
         assert npp.task_tier({"agent_type": "mystery"}) == npp.TASK_TIER_DEFAULT
         assert tt.no_progress_timeout_sec({"agent_type": "mystery"}, cfg={}) == \
-            (600.0, "default")
+            (npp.DEFAULT_NO_PROGRESS_TIMEOUT_SEC, "default")
 
     def test_explicit_config_beats_tier(self):
         cfg = {"agent_defaults": {"sre": {"no_progress_timeout_sec": 900}}}

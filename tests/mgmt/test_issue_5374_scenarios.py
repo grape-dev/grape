@@ -250,6 +250,26 @@ def test_s11_alignment_metric_is_registered(monkeypatch):
     wm.reset_installs()
 
 
+def test_s11b_terminal_align_outcomes_are_not_folded_to_other(monkeypatch):
+    """A13：终态（admin_required / repo_moved / repo_deleted / credential_denied）
+    必须有独立 label——折进 other 后面板上看不出「已经落终态、不再重试」。"""
+    from prometheus_client import CollectorRegistry
+
+    from src.kernel import webhook_metrics as wm
+
+    wm.reset_installs()
+    registry = CollectorRegistry()
+    assert wm.install(registry) is True
+    for outcome in ("admin_required", "repo_moved", "repo_deleted", "credential_denied"):
+        wm.record_alignment("github", outcome)
+    samples = [s for m in registry.collect() for s in m.samples
+               if s.name == "grape_webhook_alignment_total"]
+    labels = {(s.labels.get("outcome")) for s in samples}
+    assert {"admin_required", "repo_moved", "repo_deleted", "credential_denied"} <= labels
+    assert "other" not in labels, "终态被折成 other 了"
+    wm.reset_installs()
+
+
 def test_s12_remove_missing_hook_is_idempotent():
     """N2：上游 hook 已被删除（404）时删旧视为成功，流程继续（否则永远 pending）。"""
     class _Err(Exception):

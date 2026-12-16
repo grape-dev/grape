@@ -86,8 +86,10 @@ const reposEntry = fs.readFileSync(
 ok(appJs.indexOf('syncAppPath: _syncAppPath') > 0, 'app 导出 syncAppPath 供仓库大堂调用');
 ok(reposEntry.indexOf('window.app.syncAppPath(owner, name)') > 0, 'selectRepo 进入项目时同步深链路径');
 {
-  const m = /static-vue\/viewjs\/repos-view\.js\?v=(\d+)/.exec(indexHtml);
-  ok(m && Number(m[1]) >= 52, 'repos-view.js 版本串已 bump（改过内容）');
+  // viewjs chunk 的 ?v= 是产物内容摘要（8 位十六进制）：摘要由产物内容决定，
+  // 键在场且为该口径即等价「改过内容必有新键」。
+  const m = /static-vue\/viewjs\/repos-view\.js\?v=([0-9a-f]{8})/.exec(indexHtml);
+  ok(m, 'repos-view.js 缓存键为产物内容摘要（8 位十六进制）');
 }
 
 // 6. 语言包键（zh/en 都要有，否则缺键返回键名且 || 兜底失效）

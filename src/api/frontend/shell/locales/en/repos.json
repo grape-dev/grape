@@ -70,7 +70,8 @@
     "no_description": "No description",
     "favorite": "Favorite project",
     "unfavorite": "Unfavorite",
-    "favorite_failed": "Operation failed"
+    "favorite_failed": "Operation failed",
+    "half_hosted_beacon": "Credential incomplete; open Repository access in Settings"
   },
   "bind": {
     "title": "Bind hosting credential",

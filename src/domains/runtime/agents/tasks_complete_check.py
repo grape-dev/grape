@@ -175,6 +175,30 @@ def _is_failure_exit(exit_code) -> bool:
         return False
 
 
+def _is_delivery_root_cause(info) -> bool:
+    """失败是否已由交付核验定性（结构化错误码优先，交付结论文案兜底）。
+
+    交付核验失败的路由会写 ``error_code`` 并把「Coding 未交付/交付未核验」结论
+    放进 message；若结构化码在收尾重建时未带过来，仍需凭结论文案识别，避免
+    把已定性的交付根因误改成 MissingTasksComplete。
+    """
+    if not isinstance(info, dict):
+        return False
+    try:
+        from src.domains.runtime.engine.delivery_verify import (
+            DELIVERY_NOT_DELIVERED_PREFIX, DELIVERY_QUERY_TIMEOUT_MARKER,
+            DELIVERY_ROOT_CAUSE_ERROR_CODES)
+    except Exception:  # noqa: BLE001 - 归因降级：导入失败退回保守判定
+        return False
+    if str(info.get("error_code") or "") in DELIVERY_ROOT_CAUSE_ERROR_CODES:
+        return True
+    text = " ".join(str(info.get(k) or "") for k in
+                    ("message", "upstream_message", "reason"))
+    return (DELIVERY_NOT_DELIVERED_PREFIX in text
+            or DELIVERY_QUERY_TIMEOUT_MARKER in text
+            or "交付未核验" in text)
+
+
 def apply_missing_tasks_complete(info, *, messages, exit_code, agent_type) -> dict:
     """对 coding 失败事件应用「缺 tasks complete」归因；不命中时原样返回。
 
@@ -186,6 +210,10 @@ def apply_missing_tasks_complete(info, *, messages, exit_code, agent_type) -> di
     if not info:
         return info
     if str(info.get("error_type") or "") == MISSING_TASKS_COMPLETE:
+        return info
+    # 交付核验已给出根因时不得再叠加 MissingTasksComplete：error_type 唯一指向根因，
+    # 否则同一失败被标成两种死因、下游按 error_type 分型失真。
+    if _is_delivery_root_cause(info):
         return info
     if str(agent_type or "").lower() not in _CHECK_AGENT_TYPES:
         return info

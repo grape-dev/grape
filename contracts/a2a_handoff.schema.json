@@ -29,7 +29,7 @@
         "delivery_sha": {"type": "string", "description": "Issue #6406: alias of payload.head_sha for the re-anchor head."},
         "target_branch": {"type": "string", "description": "Issue #6609: target base branch for a build-PR dispatch card without a PR. The server resolves its remote tip when PR base.sha is absent; it never falls back to the repository default branch."},
         "target_base_sha": {"type": "string", "description": "Issue #6609: resolved target base commit snapshot written back to the dispatch card."},
-        "target_base_ref": {"type": "string", "description": "Issue #6609: target base branch used for the snapshot (display/audit only)."},
+        "target_base_ref": {"type": "string", "description": "Issue #6609: target base branch used for the snapshot (display/audit only). Omitted in the unresolved state when neither the dispatch target branch nor the repository default-branch candidate could be determined; target_base_sha_error alone then carries the failure. When present it is non-empty (see the allOf then clause)."},
         "target_base_sha_source": {"type": "string", "description": "Issue #6609: snapshot source: pulls.get:base.sha / api:branch_tip / existing_snapshot / unresolved."},
         "target_base_sha_error": {"type": "string", "description": "Issue #6609: explicit resolution error code (no_base_sha / target_branch_unresolved / target_branch_not_found / vcs_unreachable / repo_not_found)."},
         "target_base_sha_unresolved": {"type": "boolean", "description": "Issue #6609: true when no deterministic base sha could be resolved; false after a successful backfill."}
@@ -40,6 +40,30 @@
     "queue": {"type": "boolean", "description": "Issue #1667 / #2741: queue behind blocking active events; when the idempotency_key hits a failed/cancelled/superseded event, the replay is enqueued instead of returning the old terminal event."},
     "force": {"type": "boolean", "description": "Issue #1942: bypass downstream_running / duplicate_key / active_dispatch gates. Issue #2248: when idempotency_key hits a terminal event (completed/failed/cancelled/timeout), force=true also bypasses the idempotency short-circuit and creates a new event under a derived round key; an active hit still returns the existing event. Issue #2741: a failed/cancelled/superseded hit is replayed and the old event is marked superseded. Issue #5260: force=true also allows dispatching to a closed Issue (explicit follow-up semantics); without force or a follow-up context marker the closed gate rejects with structured alternatives (reopen / PR-level handoff / followup retry). Top-level force and payload.force=true are equivalent."}
   },
+  "allOf": [
+    {
+      "if": {
+        "required": ["payload"],
+        "properties": {
+          "payload": {
+            "required": ["target_base_sha_unresolved"],
+            "properties": {"target_base_sha_unresolved": {"const": true}}
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "required": ["target_base_sha_error"],
+            "properties": {
+              "target_base_ref": {"minLength": 1},
+              "target_base_sha_error": {"minLength": 1}
+            }
+          }
+        }
+      }
+    }
+  ],
   "required": ["agent", "payload"],
   "additionalProperties": true
 }

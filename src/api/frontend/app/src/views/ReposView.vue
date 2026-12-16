@@ -204,21 +204,23 @@
                     :title="repoStatusTitle(r)"
                     >{{ repoStatusText(r) }}</span
                   >
+                  <!-- Issue #7037：半截托管只留一个感叹号信标，点击直达设置页该仓
+                       「仓库接入」补全凭据；不在卡片上并列凭据术语。 -->
+                  <button
+                    v-if="isHalfHosted(r)"
+                    class="project-card-beacon"
+                    :title="t('repos.card.half_hosted_beacon')"
+                    :aria-label="t('repos.card.half_hosted_beacon')"
+                    @click.stop="openRepoAccess(r)"
+                  >!</button>
                   <!-- card-actions:start -->
                   <div class="project-card-actions">
-                    <!-- Issue #6825：已托管但推送凭据失效/被拒 → 卡片保留补绑入口。
-                         半截托管行（is_hosted=false）不挂本按钮：主按钮「加入并托管」
-                         复用已有 webhook 继续托管，同一张卡不出现两个修复动作。 -->
-                    <button
-                      v-if="needsCredentialBind(r)"
-                      class="project-card-btn project-card-btn-warn"
-                      @click.stop="openBindModal(r)"
-                    >
-                      {{ t('repos.card.bind_credential') }}
-                    </button>
+                    <!-- 托管结论以「托管表里有没有这一行」为准（in_managed）：
+                         已托管行只给「进入项目」；缺项由感叹号信标表达并跳设置页，
+                         卡片不再出现「补绑凭据」这类第二个凭据入口。 -->
                     <!-- Issue #4241：webhook 地址漂移 → 一键修复托管（回写实际注册地址后自愈） -->
                     <button
-                      v-if="r.is_hosted && r.webhook_state === 'stale'"
+                      v-if="isManaged(r) && r.webhook_state === 'stale'"
                       class="project-card-btn project-card-btn-warn"
                       :disabled="repairingRepo === repoIdentity(r)"
                       @click.stop="repairHostFor(r, $event)"
@@ -226,7 +228,7 @@
                       {{ repairingRepo === repoIdentity(r) ? t('repos.card.repair_host_running') : t('repos.card.repair_host') }}
                     </button>
                     <button
-                      v-if="r.is_hosted"
+                      v-if="isManaged(r)"
                       class="project-card-btn project-card-btn-outline"
                       @click.stop="selectRepo(r)"
                     >
@@ -235,7 +237,6 @@
                     <button
                       v-else-if="r.can_host"
                       class="project-card-btn project-card-btn-outline"
-                      :title="isHalfHosted(r) ? t('common.host_status_partial') : ''"
                       @click.stop="hostAndSelect(r, $event)"
                     >
                       {{ t('repos.card.join_and_host') }}→
@@ -499,9 +500,10 @@
 // (app.js/scene-market/templates cross-call). Templates tab renders the TemplatesView child.
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
+import { isRepoManaged } from '../lib/repos-managed.js'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
-import { BROKEN_PUSH_HEALTH, CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
-import { consumeReposBind } from '../lib/repos-bind-handoff.js'
+import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
+import { consumeReposBind, stashCurrentRepo } from '../lib/repos-bind-handoff.js'
 import TemplatesView from './TemplatesView.vue'
 
 const G = globalThis
@@ -699,8 +701,8 @@ function loadPlatformLinks() {
       linkLoading.value = false
     })
 }
-const hostedCount = computed(() => repos.value.filter((r) => r.is_hosted).length)
-const hasUnhostedRepos = computed(() => repos.value.some((r) => !r.is_hosted))
+const hostedCount = computed(() => repos.value.filter((r) => isManaged(r)).length)
+const hasUnhostedRepos = computed(() => repos.value.some((r) => !isManaged(r)))
 // 三态空态：仅当「只看已托管」选中、确实没有已托管仓库、且存在未托管候选时，
 // 才引导用户取消勾选浏览全部；搜索/平台筛选命中 0 条时仍走通用「未找到匹配」空态。
 const showHostedEmpty = computed(
@@ -710,7 +712,7 @@ const showHostedEmpty = computed(
 // ── list / search / pager (identical sort+filter logic) ──
 const allRepos = computed(() => {
   let list = repos.value.slice()
-  if (onlyHosted.value) list = list.filter((r) => r.is_hosted)
+  if (onlyHosted.value) list = list.filter((r) => isManaged(r))
   if (platformFilter.value) {
     list = list.filter((r) => {
       const rk = r.repo_key || ''
@@ -754,7 +756,7 @@ function switchTab(tab) {
     G.API.get('/repos/member')
       .then((d) => {
         const rs = d.repos || []
-        const hosted = rs.filter((r) => r.is_hosted)
+        const hosted = rs.filter((r) => isManaged(r))
         if (hosted.length > 0) {
           let saved = null
           try {
@@ -1094,30 +1096,71 @@ function hostAndSelect(r, event) {
 // （webhook_state_for_row 生成，纯本地比对）。注意与 host_status 的 'webhook_stale'
 // 区分：本字段不含 webhook_ 前缀，stale = 实际注册地址与当前权威 webhook_url 不一致
 // → 显示「需修复托管」。
-// Issue #6825：卡片分两类口径，互不混淆——
-//   未托管（is_hosted=false）：徽标只报「未托管」，主按钮「加入并托管」；webhook 已建但
-//     凭据缺失的半截托管点下去是复用已有 webhook 继续托管（按钮 title 说明流程未完成），
-//     卡片不再叠「缺推送凭据」徽标 + 「补绑凭据」按钮（两者同时出现即原缺陷）。
-//   已托管（is_hosted=true）：徽标按凭据健康（失效/被拒/临期）与 webhook 漂移分流；
-//     凭据失效/被拒时保留「补绑凭据」按钮，结论与修复入口都在卡片上可见，不只藏进 title。
-function needsCredentialBind(r) {
-  if (!r || !r.is_hosted) return false
-  return BROKEN_PUSH_HEALTH.includes(r.push_credential_health)
-}
+// Issue #6825 + #7037：卡片只报一个结论 + 一个动作 + 一个信标——
+//   托管行存在（in_managed）：徽标「已托管」，动作只有一个（进入项目 / 漂移时一键修复），
+//     三项凭据不齐只亮感叹号并跳设置页，卡片上不出现「缺推送凭据」「补绑凭据」等术语或按钮。
+//   托管行不存在（!in_managed）：徽标「未托管」，动作「加入并托管」。
+// Issue #7037（口径修正）：卡片主结论以「托管表里有没有这一行」为准，读 in_managed。
+// 后端 is_hosted 保持对外旧语义「三项凭据齐备」，不能用它判存在——缺 webhook 的
+// 半截托管仓在它上面是 false，会被渲染成「未托管」。缺项由 credential_complete /
+// missing 表达（感叹号信标跳设置页补）。
+//   in_managed=true  → 徽标「已托管」
+//   in_managed=false → 徽标「未托管」+ 主按钮「加入并托管」
+// 判定本体在 lib/repos-managed.js（与排序、工作台提示同一实现），这里只做本地别名，
+// 免得三处各写一份兜底又写岔。
+const isManaged = isRepoManaged
 function repoStatusClass(r) {
-  if (!r || !r.is_hosted) return 'project-card-status-none'
-  if (BROKEN_PUSH_HEALTH.includes(r.push_credential_health)) return 'project-card-status-stale'
-  if (r.push_credential_health === PUSH_HEALTH.EXPIRING_SOON) return 'project-card-status-stale'
-  if (r.webhook_state === 'stale') return 'project-card-status-stale'
-  return 'project-card-status-hosted'
+  if (!isManaged(r)) return 'project-card-status-none'
+  return isHalfHosted(r) ? 'project-card-status-stale' : 'project-card-status-hosted'
 }
 function repoStatusText(r) {
-  if (!r || !r.is_hosted) return t('repos.card.status_not_joined')
-  if (r.push_credential_health === PUSH_HEALTH.EXPIRED) return t('repos.card.status_credential_expired')
-  if (r.push_credential_health === PUSH_HEALTH.DENIED) return t('repos.card.status_credential_denied')
-  if (r.push_credential_health === PUSH_HEALTH.EXPIRING_SOON) return t('repos.card.status_credential_expiring')
-  if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')
-  return t('repos.card.status_hosted')
+  return isManaged(r) ? t('repos.card.status_hosted') : t('repos.card.status_not_joined')
+}
+// 徽标只说「已托管/未托管」；凭据失效、webhook 漂移等结论统一由感叹号信标承接。
+// 失效（expired/denied）与缺项（missing/partial）都亮同一颗感叹号、跳同一个设置页入口，
+// 但文案分开说：失效是「已绑但用不了」，缺项是「没绑全」，混用一句会指错修复动作。
+function repoStatusTitle(r) {
+  if (!isManaged(r)) return ''
+  if (isCredentialInvalid(r)) {
+    return hostStatusOf(r) === CREDENTIAL_HOST_STATUS.DENIED
+      ? t('repos.card.status_credential_denied')
+      : t('repos.card.status_credential_expired')
+  }
+  return isHalfHosted(r) ? t('repos.card.half_hosted_beacon') : ''
+}
+// 凭据健康的实测失效两态（后端 _HOST_STATUS 投影或 push_credential_health 直读）。
+// 上游 401/403 只在「真推一次」时才知道，host_status 未必被改写，两条路径都要认。
+function hostStatusOf(r) {
+  const ph = (r && r.push_credential_health) || ''
+  if (ph === PUSH_HEALTH.EXPIRED) return CREDENTIAL_HOST_STATUS.EXPIRED
+  if (ph === PUSH_HEALTH.DENIED) return CREDENTIAL_HOST_STATUS.DENIED
+  return (r && r.host_status) || ''
+}
+function isCredentialInvalid(r) {
+  const hs = hostStatusOf(r)
+  return hs === CREDENTIAL_HOST_STATUS.EXPIRED || hs === CREDENTIAL_HOST_STATUS.DENIED
+}
+// 半截托管 = 托管行存在但三项不齐（webhook / 验签密钥 / 推送凭据），或凭据实测失效。
+// 后端每行回 credential_complete + missing；老接口只有 host_status/credential_missing，
+// 故两条口径都要认，避免刷新前后信标闪没。
+function isHalfHosted(r) {
+  if (!isManaged(r)) return false
+  if (isCredentialInvalid(r)) return true
+  if (r.credential_complete === false) return true
+  if (Array.isArray(r.missing) && r.missing.length) return true
+  if (Array.isArray(r.credential_missing_fields) && r.credential_missing_fields.length) return true
+  if (r.credential_missing) return true
+  // 凭据事实齐备时以凭据为准：host_status 可能残留 'webhook_pending'/'partial'
+  // 流程标记，但它们不表示缺项，信标不得点亮。真缺 webhook 的行 missing[] 非空，
+  // 上面已返回 true，信号不丢；只剩需人工授权的终态仍靠信标引导补全，保留亮灯。
+  if (r.credential_complete === true) {
+    return hostStatusOf(r) === CREDENTIAL_HOST_STATUS.ADMIN_REQUIRED
+  }
+  const hs = hostStatusOf(r)
+  return hs === CREDENTIAL_HOST_STATUS.MISSING ||
+    hs === CREDENTIAL_HOST_STATUS.PARTIAL ||
+    hs === CREDENTIAL_HOST_STATUS.WEBHOOK_PENDING ||
+    hs === CREDENTIAL_HOST_STATUS.ADMIN_REQUIRED
 }
 // 凭据健康 → 说明文案（单一实现）：徽标 title 与补绑弹窗共用，避免同一结论两种说法。
 // 词条复用补绑弹窗那批（repos.bind.desc_*），不新增状态词条。
@@ -1128,18 +1171,14 @@ function credentialDesc(health, expiresAt, fallback) {
   if (h === PUSH_HEALTH.EXPIRING_SOON) return t('repos.bind.desc_expiring', { date: expiresAt || '' })
   return fallback || ''
 }
-// 徽标已直说凭据结论；title 只补「为什么/怎么修」，无额外说明时留空。
-function repoStatusTitle(r) {
-  if (!r || !r.is_hosted) return ''
-  return credentialDesc(r.push_credential_health, r.expires_at, '')
-}
-// 半截托管（webhook 已建、推送凭据缺/失效）在卡片上按「未加入」呈现——文案不能
-// 让人以为从没托管过：主按钮挂一句「托管流程未完成」，点下去复用已有 webhook 继续。
-function isHalfHosted(r) {
-  if (!r || r.is_hosted) return false
-  const hs = r.host_status || ''
-  return !!r.credential_missing || hs === CREDENTIAL_HOST_STATUS.MISSING ||
-    hs === CREDENTIAL_HOST_STATUS.PARTIAL || hs === CREDENTIAL_HOST_STATUS.WEBHOOK_PENDING
+// Issue #7037：感叹号信标 → 设置页该仓「仓库接入」；先写入当前仓库，设置页
+// onMounted 读取同一份 sessionStorage。
+function openRepoAccess(r) {
+  if (!r) return
+  // 交接形状与写库兜底收在 lib/repos-bind-handoff.js，与工作区顶部
+  // 同一入口共用；这里不再自己拼 state / 自己 catch。
+  stashCurrentRepo(r)
+  if (G.app && typeof G.app.nav === 'function') G.app.nav('settings')
 }
 function repairHostFor(r) {
   if (!r || !r.owner || !r.name || repairingRepo.value) return
@@ -1203,7 +1242,9 @@ function _bindUrl(suffix, r) {
 }
 function _afterBind(d) {
   bindModal.submitting = false
-  if (d && d.is_hosted) {
+  // Issue #7037：is_hosted 是「三项凭据齐备」的对外兼容口径（补绑后可能仍 false），
+  // 补齐与否读 credential_complete——webhook 仍缺时不能提示「补绑成功」。
+  if (d && d.credential_complete) {
     bindModal.open = false
     G.app.showToast(t('repos.bind.ok'))
   } else {
@@ -1581,5 +1622,24 @@ defineExpose({
   color: var(--t3);
   opacity: 0.65;
   cursor: not-allowed;
+}
+/* Issue #7037：半截托管感叹号信标（唯一入口，点击进入设置页补全凭据） */
+.project-card-beacon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--c-warning) 65%, transparent);
+  background: color-mix(in srgb, var(--c-warning) 14%, transparent);
+  /* D2：前景用主题令牌，不与固定纯黑混合——混合系数和纯黑都不随主题变化，
+     暗色档下会把「!」压向底片（实测 2.05–2.64:1，低于 WCAG 4.5:1）。 */
+  color: var(--c-text);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+.project-card-beacon:hover {
+  background: color-mix(in srgb, var(--c-warning) 26%, transparent);
 }
 </style>

@@ -31,6 +31,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine import liveness as lv
+from src.domains.runtime.engine import no_progress_policy as npp
 from src.domains.runtime.engine import scheduler
 from src.domains.runtime.engine import stall_observe as so
 from src.domains.runtime.engine import task_activity as ta
@@ -254,7 +255,8 @@ class TestSweepBranchGate:
         assert diag is not None
         assert diag["progress_verdict"] == lv.PROGRESS_VERDICT_TOOL_RUNNING
         assert diag["last_tool_open_sec"] == pytest.approx(900, abs=15)
-        assert diag["tool_in_flight_max_sec"] == 2400
+        assert diag["tool_in_flight_max_sec"] == lv.tool_in_flight_max(
+            npp.DEFAULT_NO_PROGRESS_TIMEOUT_SEC)
 
     def test_trustworthy_heartbeat_dead_is_not_exempted_by_in_flight(self, monkeypatch):
         """可信心跳超窗时，工具在飞不得豁免心跳判据（REQ-D03）：落回重派路径。"""

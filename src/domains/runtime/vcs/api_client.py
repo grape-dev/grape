@@ -6,6 +6,7 @@ import time
 import urllib.request
 import urllib.error
 from src.kernel.config import log
+from src.kernel.url_boundary import separate_bare_url_description
 from src.domains.runtime.vcs.redact import redact_text, redact_url
 
 # Issue #3737：日志是凭据唯一泄露通道，URL 与上游 error body 写日志前一律先过
@@ -551,7 +552,8 @@ class VcsApiClient:
         return _q(f"{self.owner}/{self.repo}", safe="")
 
 
-    def _ledger(self, content_type: str, content_id, issue_number, body: str = "") -> None:
+    def _ledger(self, content_type: str, content_id, issue_number, body: str = "",
+                origin_task: str = "") -> None:
         try:
             from src.kernel.outbound_ledger import record_outbound, content_hash_md5
             from src.kernel.repo_key import to_repo_key
@@ -560,11 +562,15 @@ class VcsApiClient:
             _rk = to_repo_key(f"{self.owner}/{self.repo}", self.provider)
             record_outbound(self.provider, _rk, content_type, str(content_id),
                             issue_number=str(issue_number or ""),
+                            origin_task=origin_task or "",
                             content_hash=content_hash_md5(body) if body else "")
         except Exception as e:
             log.warning(f"VcsApiClient ledger record failed (non-blocking): {e}")
 
     def post_issue_comment(self, issue_number: int, body: str) -> dict:
+        # Issue #6835：系统回帖与 agent 直发同一条边界规则（URL 与中文说明断开），
+        # 平台侧 autolink 才能只把纯 URL 收进 href。
+        body = separate_bare_url_description(body)
         _resp = self._request("POST", self._generic_path(
             f"/repos/{self.owner}/{self.repo}/issues/{issue_number}/comments",
             f"/issues/{issue_number}/notes"), {"body": body})
@@ -915,13 +921,15 @@ class VcsApiClient:
         return ""
 
 
-    def create_pr(self, title: str, head: str, base: str, body: str = "") -> dict:
+    def create_pr(self, title: str, head: str, base: str, body: str = "",
+                  origin_task: str = "") -> dict:
         data = {"title": title, "head": head, "base": base, "body": body}
         _resp = self._request("POST", self._generic_path(
             f"/repos/{self.owner}/{self.repo}/pulls", "/merge_requests"), data)
         if isinstance(_resp, dict) and "error" not in _resp:
             from src.kernel.outbound_ledger import extract_content_id
-            self._ledger("pr", extract_content_id(_resp, "issue"), "", body)
+            self._ledger("pr", extract_content_id(_resp, "issue"), "", body,
+                         origin_task=origin_task)
         return _resp
 
     def merge_pr(self, pr_number: int, merge_method: str = "", title: str = "") -> dict:
@@ -1473,11 +1481,12 @@ class VcsApiClient:
 
 
 def create_pr_for_repo(repo_key: str, token: str, title: str, head: str, base: str,
-                        body: str = "") -> dict:
+                        body: str = "", origin_task: str = "") -> dict:
     from src.kernel.repo_key import parse_repo_key
     provider, owner, repo = parse_repo_key(repo_key)
     client = VcsApiClient(provider=provider, token=token, owner=owner, repo=repo)
-    return client.create_pr(title=title, head=head, base=base, body=body)
+    return client.create_pr(title=title, head=head, base=base, body=body,
+                            origin_task=origin_task)
 
 def create_client(repo_key: str, token: str = "") -> "VcsApiClient":
     from src.kernel.repo_key import parse_repo_key

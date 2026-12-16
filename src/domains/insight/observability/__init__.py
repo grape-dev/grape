@@ -237,6 +237,13 @@ _install_user_attribution_metrics(registry)
 from src.kernel.credential_health_metrics import install as _install_credential_health_metrics
 
 _install_credential_health_metrics(registry)
+# Issue #6849：CloudWAF 拦截环境阻断指标（grape_waf_blocked_total{status,source}）——
+# 418 此前被上报降级层当批次级失败拆批后静默 dropped，/metrics 上没有该失败类别；
+# 收集器定义在 kernel，这里注册进本模块 registry，deploy/alerts.yml 的
+# GrapeWafBlockedBurst 以此为源。
+from src.kernel.waf_blocked_metrics import install as _install_waf_blocked_metrics
+
+_install_waf_blocked_metrics(registry)
 # Issue #3740：RepoBotToken 历史列回落 counter。降噪后日志不再承担全量计数，
 # 回落规模与仓库分布由 grape_repo_bot_legacy_fallback_total{provider,repo} 兜底。
 from src.kernel.repo_bot_observability import install as _install_repo_bot_observability

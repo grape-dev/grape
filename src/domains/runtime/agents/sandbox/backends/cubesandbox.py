@@ -7,6 +7,8 @@ import threading
 import shlex
 from typing import Any, Iterator
 
+from src.kernel.git_limits import resolve_clone_timeout
+
 from .cloud_base import (
     CloudSandboxBase, CloudProviderBase, E2BAdapterBase, ExecSession, _now_iso,
     HEALTH_FAILURE_CHECKER, health_failure_reason, health_from_probe_result,
@@ -686,7 +688,7 @@ touch {marker_done}
         _ec, _out = self.run_cmd(
             f"GIT_ASKPASS=/tmp/_git_askpass.sh git clone --depth 1 {_branch_arg} "
             f"{_shlex.quote(self._repo_url)} {REPO_DIR} 2>&1",
-            timeout=_REPO_CLONE_TIMEOUT_S,
+            timeout=resolve_clone_timeout(),
             envs={
                 "GIT_BOT_TOKEN": self._bot_token,
                 "GIT_BOT_USERNAME": getattr(self, "_clone_username", "") or "bot",
@@ -904,10 +906,6 @@ _REPO_MIGRATE_TIMEOUT_S = _repo_timeout_s(   # <undecided: 需要箱内遗留资
     "GRAPE_SANDBOX_REPO_MIGRATE_TIMEOUT_S", 15)
 _REPO_CHECKOUT_TIMEOUT_S = _repo_timeout_s(  # <undecided: 需要箱内分支切换耗时分布实测>
     "GRAPE_SANDBOX_REPO_CHECKOUT_TIMEOUT_S", 30)
-# 与 src/domains/runtime/engine/repogit.py 的 DEFAULT_GIT_CLONE_TIMEOUT 同值
-# （Issue #5006 定案：默认 120s，须短于无进展看门狗阈值）。不 import 该常量：
-# 沙箱后端拉起 repogit（12k 行）每次导入多约 1.3s，且把 agents 层接到 engine 层。
-_REPO_CLONE_TIMEOUT_S = 120
 
 class CubeSandboxAdapter(E2BAdapterBase):
     platform = "cubesandbox"

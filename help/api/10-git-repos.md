@@ -467,7 +467,20 @@ approval_reviewers_required_passed`；仅当
 > **发布前一致性断言（Issue #2225）**：标题首个 `#N` / 正文主语 `Issue #N` 与当前会话任务
 > Issue 不一致 → **409**（`ISSUE_ASSERT_MISMATCH`），不产生线上写入。该断言无放行参数；确需更新其他 Issue/PR 时，请在目标 Issue 自己的会话（或用户 JWT / API Key 身份）下发起。
 
-**返回（200）**：更新后的 PR 对象。**错误**：409。
+> **归属判定（Issue #6383 / #6911）**：会话 token 只能改本任务 PR。任一信号成立即放行：
+> PR 显式关联任务 Issue（任务绑定或会话注入的 `ISSUE_NUMBER`）、台账 `origin_task` 为本会话
+> （本任务建的 PR）、head 分支为 `feat/issue-{n}`（仅会话仓）、任务 PR 绑定或会话注入的
+> `PR_NUMBER` 等于目标 PR（仅会话仓）、同会话已在同一仓写过该 PR（建/改/PR 评论入台账）。
+> PR 号与 Issue 号是两个独立号段：任务 PR 绑定与注入 `PR_NUMBER` 不带仓身份，只在目标仓就是
+> 会话仓时采信；跨仓同号不构成归属。
+>
+> 关联仓的 PR 没有可核验的 Issue 锚点（任务绑定/注入 `ISSUE_NUMBER` 都未命中，且 PR 号段写
+> 事件未命中）→ **403** `pr_ownership_no_task_context`，`detail.context.recognized` /
+> `detail.context.unrecognized` 列出已识别/未识别的来源字段（`task_binding`、
+> `task_pr_binding`、`session_issue_number`、`session_pr_number`、`session_pr_write`），
+> 用于定位注入链路断点。有 Issue 锚点但上游 PR 详情读不到 → **403** `pr_ownership_unverifiable`。
+
+**返回（200）**：更新后的 PR 对象。**错误**：403（越权/上下文缺失）、409。
 
 ### PUT /api/git-repo/{owner}/{repo}/pulls/{number}/merge
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）

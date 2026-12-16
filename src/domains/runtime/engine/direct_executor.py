@@ -1559,6 +1559,8 @@ if (_delivery_ctx or _pr_num) else "",
     # skill 未命中核实清单的工作流 applies=False 直接放行，行为零改动。
     # 无 issue_id 不再作为跳过条件（复审高：#4440 模块契约「无需求编号 → 未交付」）。
     _dv_failed = False
+    _dv_pending = False
+    _dv = {}
     if (new_status == "completed" and agent_type == "coding"
             and not evt.get("_pr_sub_pr_number")):
         from src.domains.runtime.engine.delivery_verify import (
@@ -1585,7 +1587,12 @@ if (_delivery_ctx or _pr_num) else "",
             except Exception as _dve:
                 log.warning(f"Exec agent: delivery error record failed for seq={seq}: {_dve}")
         elif _dv.get("pending_recheck"):
-            # Issue #6813：查询超时不判失败，但把结构化待复核记录落库供复核钩子消费。
+            # Issue #6813：查询超时不判失败；Issue #6917：事件 result 首行带
+            # PR_QUERY_TIMEOUT 分型，并把结构化待复核记录落库供复核钩子消费。
+            _dv_pending = True
+            _dv_msg = not_delivered_message(_dv)
+            result_text = (f"{_dv_msg}\n{result_text}" if (result_text or "").strip()
+                           else _dv_msg)
             try:
                 from src.domains.runtime.engine.delivery_verify import pending_recheck_entry
                 from src.domains.runtime.engine.transient_retry import _append_task_error
@@ -1807,6 +1814,22 @@ if (_delivery_ctx or _pr_num) else "",
                 _fail_errors_json = json.dumps(_ce_items, ensure_ascii=False)
             except Exception as _ce_err:  # noqa: BLE001 - 标记落库失败不阻断收尾
                 log.warning(f"Exec agent: seq={seq} completion mark record failed: {_ce_err}")
+    if _dv_failed and isinstance(_failure_info_arg, dict):
+        # Issue #6917：direct 收尾同样把交付核验根因写进 failure_info 的结构化
+        # error_code，二次归因抑制不再只靠「Coding 未交付」文案兜底。
+        from src.domains.runtime.engine.delivery_verify import (
+            DELIVERY_UNVERIFIED_ERROR_CODE)
+        _failure_info_arg.update(
+            error_type="DeliveryVerificationUnverified",
+            error_code=_dv.get("error_code") or DELIVERY_UNVERIFIED_ERROR_CODE,
+            retryable=bool(_dv.get("retryable", False)),
+            suggested_action=_dv.get("suggested_action") or "",
+            next_step=_dv.get("next_step") or "")
+    elif _dv_pending:
+        # Issue #6917：超时待复核（status 仍 completed）落 PR_QUERY_TIMEOUT failure_info。
+        from src.domains.runtime.engine.delivery_verify import (
+            pending_recheck_failure_info)
+        _failure_info_arg = pending_recheck_failure_info(_dv)
     if _asb_reason:
         from src.kernel.account_security import block_failure_info
         _failure_info_arg = block_failure_info(_asb_reason, exit_code)
@@ -1857,7 +1880,8 @@ if (_delivery_ctx or _pr_num) else "",
     # 遍历 GRAPE_LINKED_WORKTREES，对每个有改动的关联仓库 worktree 执行 push + create_pr_for_repo
     if new_status == "completed" and agent_type == "coding" and env_extra.get("GRAPE_LINKED_WORKTREES"):
         try:
-            _submit_direct_linked_prs(env_extra, repo_key, issue_id, repo_gitcode_token)
+            _submit_direct_linked_prs(env_extra, repo_key, issue_id, repo_gitcode_token,
+                                      task_id=task_id or f"d_{seq}")
         except Exception as _le:
             log.warning(f"Exec agent: direct linked PR submit failed: {_le}")
 

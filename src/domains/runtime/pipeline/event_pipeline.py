@@ -7,6 +7,7 @@ try:
     from src.kernel import prompt_builder as _pb
 except ImportError:  # pragma: no cover — 裁剪场景降级,marker 回退存量中文
     _pb = None
+from src.kernel.url_boundary import separate_bare_url_description 8d935ef299bc50f0bebde78e44ccd62f4507c912
 # Issue #5939：兜底 git 身份单点定义在 cli_env_guard（注入侧与启动自检侧共同引用），
 # 不在本模块再维护一份字面量，避免双源漂移。
 from src.domains.runtime.developer_commands import command_action, parse_developer_command
@@ -258,6 +259,53 @@ def _comment_note_text(payload: dict) -> str:
     _oa = payload.get("object_attributes", {}) or {}
     return str(_oa.get("note") or (payload.get("comment") or {}).get("body")
                or payload.get("body") or "")
+
+
+def _note_self_dispatch_reason(repo_key: str, event_type: str, payload: dict,
+                               bot_usernames) -> str:
+    """PR note 事件的自派发抑制判据（Issue #6880）。返回原因码，空串=放行。
+
+    判定必须先于 PR 订阅预匹配：预匹配会在自循环/台账守卫之前就为 bot actor 派发
+    QA 审查，于是 bot 自己的 auto-comment 回执会再触发一轮。这里在入口先识别
+    「我们发出的 PR 评论」：
+
+    - 正文带 ``<!-- grape-auto-comment -->`` 标记（系统自动回帖）；
+    - 评论作者命中平台 bot 账号表（账号级兜底，标记可能被平台净化）；
+    - 正文以 ``[<Role> Agent]`` 开头（actor 被人格账号承载时的内容级兜底）；
+    - 评论 id 命中出站台账（平台净化标记后仍可精确对账）。
+
+    只对 ``note_hook_pr`` 生效：``issue_comment`` 的代发台账命中可能是经平台代理
+    发送的用户回复，其恢复语义由下游等待态恢复优先处理，不能在此提前拦截。
+    """
+    if event_type != "note_hook_pr" or not isinstance(payload, dict):
+        return ""
+    if "<!-- grape-auto-comment -->" in _comment_note_text(payload):
+        return "system_auto_comment"
+    try:
+        from src.api.event_rule import detect_agent_self_comment, extract_comment_author
+        _author = extract_comment_author(payload)
+        if _author:
+            _bots = {str(u) for u in (bot_usernames or []) if u}
+            if not _bots:
+                from src.domains.mgmt.user.db import get_all_bot_usernames
+                _bots = {str(u) for u in (get_all_bot_usernames() or []) if u}
+            if _author in _bots:
+                return f"bot_self_comment:{_author}"
+        _role = detect_agent_self_comment(payload)
+        if _role:
+            return f"agent_self_comment_prefix:{_role}"
+    except Exception as e:  # noqa: BLE001 - 判据读失败不升级为拦截
+        log.warning(f"Pipeline: note self-dispatch author check failed (allow): {e}")
+    try:
+        from src.kernel.repo_key import parse_repo_key
+        from src.kernel.outbound_ledger import extract_event_content_id, is_our_outbound
+        _provider = parse_repo_key(repo_key)[0] if repo_key else ""
+        _cid = extract_event_content_id(_provider, payload)
+        if _cid and is_our_outbound(_provider, repo_key, "issue_comment", _cid):
+            return "outbound_ledger_hit"
+    except Exception as e:  # noqa: BLE001 - 台账读失败由其它守卫兜底
+        log.warning(f"Pipeline: note self-dispatch ledger check failed (allow): {e}")
+    return ""
 
 
 def _get_issue_creator(repo_key: str, issue_number: str) -> str:
@@ -1086,8 +1134,11 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
 # 多 scene 并行订阅同一 PR 时，同一 head_sha + 目标分支的同 skill 审查在去重窗口内只派发一次；
 # 目标分支纳入键位（R6-2）：同 head_sha 的 retarget（#4185）改目标分支 → 新键重新审查。
 # 命中写 event_skipped（reason + 命中任务 seq/报告 id）+ 日志，禁止静默丢派发。
-# 账本 = 事件 payload 内嵌键（`_pr_review_dedupe_keys`，skill→key），随事件落 events 表
-# 即完成登记；另配 `grape_t_pr_review_dedupe_guard` 唯一键做派发前 in-flight 原子抢占
+# 账本 = 独立表 `grape_t_pr_review_dedupe_keys`（(repo_key, 键哈希, event_seq) 主键，
+# 每个事件各一行保留事件粒度），与事件落库同事务写入；查询按 (repo_key, 键哈希)
+# 等值 + 时间窗命中，返回同键全部行，status 从 events 读（Issue #7083 迁出 payload
+# LIKE 扫描；事件粒度恢复「任一活跃/完成即阻断」等价性）。
+# 另配 `grape_t_pr_review_dedupe_guard` 唯一键做派发前 in-flight 原子抢占
 # （见 event_store.claim_pr_review_dedupe_guard），补「判重 SELECT → 事件落库」竞态窗口。
 PR_REVIEW_DEDUPE_KEY_FIELD = "_pr_review_dedupe_keys"
 # 守卫 claim_token 随派发事件 payload 落库（Issue #4385 QA 第三轮 Required）：
@@ -1096,16 +1147,11 @@ PR_REVIEW_DEDUPE_KEY_FIELD = "_pr_review_dedupe_keys"
 PR_REVIEW_CLAIM_TOKEN_FIELD = "_pr_review_dedupe_claim_token"
 PR_REVIEW_SKIP_REASON = "duplicate_pr_head"
 PR_REVIEW_REUSE_REASON = "reuse_pr_report"
-# 判重扫描上限：窗口内 PR/QA 派发事件远小于该值（对齐 COMMENT_DEDUP_SCAN_LIMIT 口径）。
-_PR_REVIEW_DEDUPE_SCAN_LIMIT = 200
-# 扫描事件族 = 全部 PR 事件 + a2a_event：闸门对 PR_EVENT_TYPES 全族生效，账本扫描必须
-# 同面覆盖（note_hook_pr/pull_request_review 单场景首派只落自身事件类型，漏扫即去重失效）。
-_PR_REVIEW_DEDUPE_SCAN_EVENT_TYPES = tuple(sorted(set(PR_EVENT_TYPES) | {"a2a_event"}))
+# 判重查询上限：窗口内同键登记行远小于该值（主键等值命中，上限仅作护栏）。
+_PR_REVIEW_DEDUPE_QUERY_LIMIT = 200
 # 命中即跳过的状态集：pending/queued/dispatched/running = 活跃任务；completed = 报告已产出
 # （复用路径）。failed/cancelled/timeout 允许立即重派，与 a2a_dispatch_guard 失败重试口径一致。
 _PR_REVIEW_DEDUPE_HIT_STATUS = ("pending", "queued", "dispatched", "running", "completed")
-# LIKE 转义符：选 '!' 避开 SQLite/MySQL 反斜杠字面量差异（键内同样转义 '!'）。
-_PR_REVIEW_LIKE_ESCAPE = "!"
 
 
 def _pr_review_dedupe_window_seconds() -> int:
@@ -1198,87 +1244,40 @@ def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str
     return f"prrev:{repo_key}|{pr_number}|{head_sha}|{target_branch}|{qa_skill}"
 
 
-def _pr_review_like_escape(value: str) -> str:
-    """LIKE 模式转义：`!`/`%`/`_` 全部前置 `!`（配合 `ESCAPE '!'`）。
-
-    repo/skill 名可能含 `_`/`%`，不转义会被 LIKE 当通配符，把不同键误判为命中并
-    静默丢派发（Issue #4385 审查 §1）。SQL 仅用于缩小候选集，最终仍做精确 payload 比对。
-    """
-    out = str(value or "")
-    for ch in (_PR_REVIEW_LIKE_ESCAPE, "%", "_"):
-        out = out.replace(ch, _PR_REVIEW_LIKE_ESCAPE + ch)
-    return out
-
-
-def _payload_dedupe_entry(raw_payload, dedupe_key: str) -> "tuple[bool, str]":
-    """事件 payload 对该去重键的登记条目：返回 (是否精确登记, 记录的 claim_token)。
-
-    LIKE 只负责粗筛；命中判定以结构化字段的精确值为准，杜绝通配符/子串误命中。
-    claim_token 是该事件抢占守卫时写入 payload 的登记值，终态重试据此做条件窃取。
-    """
-    if not dedupe_key or not raw_payload:
-        return False, ""
-    try:
-        payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
-    except Exception:
-        return False, ""
-    if not isinstance(payload, dict):
-        return False, ""
-    keys = payload.get(PR_REVIEW_DEDUPE_KEY_FIELD)
-    if not isinstance(keys, dict):
-        return False, ""
-    registered = dedupe_key in {str(v) for v in keys.values()}
-    return registered, (str(payload.get(PR_REVIEW_CLAIM_TOKEN_FIELD) or "") if registered else "")
-
-
 def _query_pr_review_dedupe_rows(repo_key: str, dedupe_key: str,
                                  window_seconds: int) -> list:
-    """窗口内同键登记事件行（seq DESC，精确键校验），返回 [{seq,status,created_at,claim_token}]。
+    """窗口内同键登记行（`grape_t_pr_review_dedupe_keys` 等值命中），返回
+    ``[{seq,status,created_at,claim_token}]``（seq DESC）。
 
-    created_at 经 ``normalize_event_time`` 归一 UTC 后比对窗口（禁止写死时区偏移，
-    #512 同构教训）。查询失败按「无登记」处理（fail-open，去重不阻断派发）。
+    账本按事件粒度登记：同一键被多个 fan-out 事件登记时返回**全部**行（不是只
+    最新一行），闸门据此恢复旧实现「同键任一事件活跃/已完成即阻断」。status 从
+    events 现读（LEFT JOIN 缺失记空、按现口径跳过），保留活跃/终态语义。
+    created_at 以同形 UTC 字符串比较窗口（禁止写死时区偏移，#512 同构教训）。
+    查询失败按「无登记」处理（fail-open，去重不阻断派发）。
     """
     if not dedupe_key or window_seconds <= 0:
         return []
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-    cutoff = _dt.now(_tz.utc) - _td(seconds=window_seconds)
-    needle = f'%"{_pr_review_like_escape(dedupe_key)}"%'
-    _types = _PR_REVIEW_DEDUPE_SCAN_EVENT_TYPES
-    _placeholders = ",".join("?" for _ in _types)
+    from src.api.event_store import _pr_review_dedupe_hash
+    cutoff = (_dt.now(_tz.utc) - _td(seconds=window_seconds)).strftime("%Y-%m-%d %H:%M:%S")
     try:
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
-                f"SELECT seq, status, created_at, payload FROM events "
-                f"WHERE repo_key=? AND event_type IN ({_placeholders}) "
-                f"AND payload LIKE ? ESCAPE '{_PR_REVIEW_LIKE_ESCAPE}' "
-                f"ORDER BY seq DESC LIMIT ?",
-                (repo_key, *_types, needle, _PR_REVIEW_DEDUPE_SCAN_LIMIT))
+                "SELECT k.event_seq, e.status, k.created_at, k.claim_token "
+                "FROM grape_t_pr_review_dedupe_keys k "
+                "LEFT JOIN events e ON e.seq = k.event_seq "
+                "WHERE k.repo_key=? AND k.dedupe_hash=? AND k.created_at >= ? "
+                "ORDER BY k.event_seq DESC LIMIT ?",
+                (repo_key, _pr_review_dedupe_hash(dedupe_key), cutoff,
+                 _PR_REVIEW_DEDUPE_QUERY_LIMIT))
             rows = c.fetchall()
     except Exception as _e:
         log.warning(f"Pipeline: PR review dedupe query failed (allow-through): {_e}")
         return []
-    from src.api.time_utils import normalize_event_time
-    out = []
-    for seq, status, created_at, payload_raw in rows or []:
-        _exact, _token = _payload_dedupe_entry(payload_raw, dedupe_key)
-        if not _exact:
-            continue
-        raw = str(created_at or "").strip()
-        if not raw:
-            continue
-        try:
-            dt = datetime.fromisoformat(str(normalize_event_time(raw)).replace("Z", "+00:00"))
-        except Exception as e:  # noqa: BLE001 - 单条时间戳解析失败跳过该条
-            log.debug(f"pipeline: event time parse skipped raw={raw!r}: {e}")
-            continue
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        if dt.astimezone(timezone.utc) < cutoff:
-            continue
-        out.append({"seq": seq, "status": str(status or "").strip(),
-                    "created_at": created_at, "claim_token": _token})
-    return out
+    return [{"seq": seq, "status": str(status or "").strip(),
+             "created_at": created_at, "claim_token": str(token or "")}
+            for seq, status, created_at, token in rows or []]
 
 
 def _record_pr_review_skip(repo_key: str, event_type: str, pr_number, dedupe_key: str, hit: dict):
@@ -3100,6 +3099,13 @@ def _resolve_pre_issue_id(event_type: str, payload: dict, repo_key: str,
     """
     if not isinstance(payload, dict):
         payload = {}
+    # Issue #6880：merged 归因只认 closing/linked 显式关联（并校验 Issue 存在），
+    # 不用 resolve_pr_issue_id 的 title/issues 列表口径——正文背景引用会误归。
+    if event_type == "pull_request_merged":
+        try:
+            return str(resolve_merged_issue_id(payload, repo_key, api_token) or "").strip()
+        except Exception:
+            return ""
     if event_type in PR_EVENT_TYPES or _is_pr_entity_event(event_type, payload):
         try:
             return str(resolve_pr_issue_id(payload, api_token, repo_key=repo_key) or "").strip()
@@ -3472,6 +3478,25 @@ def _prefetch_pr_scope(evt: dict, repo_key: str) -> None:
     pr_num = _pr_num_for_evt(evt)
     if pr_num:
         evt["_pr_number"] = pr_num
+        # Issue #6880：Note Hook 载荷不含 head sha，而派发去重键需要它。在这里预取一次
+        # PR head 并缓存（evt["_pr_sub_head_sha"]），使 note 事件与伴生 MR 事件按同一
+        # head 建键；取不到保持空串，闸门按无键放行。
+        if not resolve_pr_head_sha(evt):
+            try:
+                from src.domains.runtime.vcs.api_client import create_client
+                _tok = _get_repo_api_token(repo_key)
+                if _tok:
+                    _pr_detail = create_client(repo_key, _tok).get_pr(int(pr_num))
+                    if isinstance(_pr_detail, dict) and "error" not in _pr_detail:
+                        _head_sha = str((_pr_detail.get("head") or {}).get("sha")
+                                        or _pr_detail.get("sha") or "").strip()
+                        if _head_sha:
+                            evt["_pr_sub_head_sha"] = _head_sha
+                        from src.domains.runtime.vcs.pr_resync import remember_pull_context
+                        remember_pull_context(repo_key, pr_num, _pr_detail)
+            except Exception as _hs_e:  # noqa: BLE001 - head 预取失败不阻断事件处理
+                log.warning(f"Pipeline: note_hook_pr head sha prefetch failed "
+                            f"(repo={repo_key}, pr=#{pr_num}): {_hs_e}")
     files: dict = {}
     try:
         from src.domains.runtime.vcs.event_types import normalize_files, has_file_changes
@@ -3704,6 +3729,176 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
                     return issue
             except Exception:
                 return ""
+    return ""
+
+
+def _explicit_closing_issue_numbers(payload: dict) -> list[str]:
+    """平台载荷里显式声明的 closing/linked Issue 编号（Issue #6880）。
+
+    只读关系字段（closing_issues / closes_issues / linked_issues），不读 body 正文，
+    也不读 PR 载荷的 ``issues`` 交叉引用列表——后者含正文背景引用编号。
+    """
+    out: list[str] = []
+    if not isinstance(payload, dict):
+        return out
+    holders = [payload, payload.get("object_attributes"),
+               payload.get("pull_request"), payload.get("merge_request")]
+    for holder in holders:
+        if not isinstance(holder, dict):
+            continue
+        for key in ("closing_issues", "closes_issues", "linked_issues"):
+            items = holder.get(key)
+            if not isinstance(items, list):
+                continue
+            for it in items:
+                num = it.get("number", it.get("iid")) if isinstance(it, dict) else it
+                norm = _norm_issue_id(num)
+                if norm and norm not in out:
+                    out.append(norm)
+    return out
+
+
+def _merged_issue_exists(repo_key: str, issue_number, client=None) -> bool:
+    """merged 归因的 Issue 存在性校验（Issue #6880）。
+
+    API 明确返回实体即存在；API 失败/不支持时退回本地 Issue 卡片行。两者都取不到
+    视为不存在——不把正文里提到的编号当真实 Issue。
+    """
+    ident = str(issue_number or "").strip().lstrip("#")
+    if not is_native_issue_ident(ident):
+        return False
+    if client is not None:
+        try:
+            numeric = int(ident)
+        except (TypeError, ValueError):
+            numeric = 0
+        if numeric > 0:
+            try:
+                resp = client.get_issue(numeric)
+                if isinstance(resp, dict) and "error" not in resp:
+                    return True
+            except Exception as e:  # noqa: BLE001 - API 失败退回本地卡片核对
+                log.warning(f"Pipeline: merged issue existence API check failed "
+                            f"issue=#{ident}: {e}")
+    try:
+        from src.domains.runtime.pr_issue_auto_close import _issue_exists
+        if _issue_exists(repo_key, ident):
+            return True
+    except Exception:  # noqa: BLE001 - 卡片读失败继续其它本地证据
+        pass
+    # 平台已为该编号维护 issue_state（外部建单/尚未建卡）同样视为真实 Issue。
+    try:
+        from src.kernel.owner_db import db_pair
+        _db, _lock = db_pair("runtime")
+        with _lock:
+            _c = _db.cursor()
+            _c.execute(
+                "SELECT 1 FROM issue_state WHERE repo_key=? AND issue_id IN (?, ?) LIMIT 1",
+                (repo_key, f"#{ident}", ident))
+            if _c.fetchone():
+                return True
+    except Exception:  # noqa: BLE001 - 本地读失败按不存在处理（宁可不派不误派）
+        pass
+    return False
+
+
+def resolve_merged_issue_id(payload: dict, repo_key: str = "",
+                            api_token: str = "") -> str:
+    """``pull_request_merged`` 专用归因（Issue #6880）：显式关联优先，禁读正文。
+
+    显式关联来源（按优先级）：
+    1. 载荷 closing_issues / closes_issues / linked_issues 字段；
+    2. PR 关联端点 ``pr_linked_issues``（GitLab closes_issues / GitCode pulls/issues）；
+    3. 建 PR 时登记的自动关闭关联（``grape_t_pr_issue_auto_close``）。
+
+    显式关联都取不到时退回**结构化字段**（开发分支 issue-N / PR 标题 #N）——二者是
+    本仓 coding PR 的常规关联方式，仍逐个校验 Issue 存在。**不**读 PR body 正文，也不读
+    载荷 ``issues`` 交叉引用列表：正文背景引用会把合入事件归到与 PR 无关的 Issue
+    （实证 #39802）。任一候选都校验 Issue 真实存在；全部落空返回空串，由调用方记录不派发。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    obj = payload.get("object_attributes", {}) or {}
+    pr_obj = payload.get("pull_request") or payload.get("merge_request") or {}
+    _self = str(obj.get("iid") or obj.get("number")
+                or pr_obj.get("number") or "").strip().lstrip("#")
+
+    cands: list[str] = []
+
+    def _add(value):
+        # 关系来源（closing/linked 列表、自动关闭登记）里的编号都是 Issue；
+        # 不与 PR 自身编号做数值排除——本仓 PR 与 Issue 常用同号（#6141 形态）。
+        norm = _norm_issue_id(value)
+        if norm and norm not in cands:
+            cands.append(norm)
+
+    for num in _explicit_closing_issue_numbers(payload):
+        _add(num)
+
+    pr_number = str(obj.get("iid") or obj.get("number")
+                    or pr_obj.get("number") or "").strip().lstrip("#")
+    if pr_number and repo_key:
+        try:
+            from src.domains.runtime.pr_issue_auto_close import registered_issue_numbers
+            for num in registered_issue_numbers(repo_key, pr_number):
+                _add(num)
+        except Exception as e:  # noqa: BLE001 - 登记读失败不阻断其它显式来源
+            log.warning(f"Pipeline: merged registered-issue read failed "
+                        f"repo={repo_key} pr=#{pr_number}: {e}")
+
+    client = None
+    if pr_number and api_token:
+        try:
+            from src.domains.runtime.vcs.api_client import create_client
+            client = create_client(repo_key, api_token)
+            for it in client.pr_linked_issues(int(pr_number)) or []:
+                _add(it.get("number", it.get("iid")) if isinstance(it, dict) else it)
+        except Exception as e:  # noqa: BLE001 - 端点不支持/失败退回本地登记
+            log.info(f"Pipeline: merged linked-issue API unavailable "
+                     f"repo={repo_key} pr=#{pr_number}: {e}")
+            client = None
+
+    valid: list[str] = []
+    for num in cands:
+        if _merged_issue_exists(repo_key, num, client):
+            valid.append(num)
+        else:
+            log.info(f"Pipeline: merged association rejected — issue {num} not found "
+                     f"(repo={repo_key} pr=#{pr_number or '-'})")
+    if valid:
+        return max(valid, key=lambda n: int(n.lstrip("#")) if n.lstrip("#").isdigit() else 0)
+
+    # 无显式关联时退回**结构化字段**：开发分支 issue-N / PR 标题 #N。二者都不是
+    # body 文本，且是本仓 coding PR 的常规关联方式；仍排除载荷 issues 交叉引用列表
+    # （正文背景引用的主要污染源）并逐个校验 Issue 存在。
+    import re as _re
+    _branch = str(obj.get("source_branch", "") or "")
+    if not _branch and isinstance(pr_obj.get("head"), dict):
+        _branch = str((pr_obj.get("head") or {}).get("ref", "") or "")
+    _title = str(obj.get("title", "") or pr_obj.get("title", "") or "")
+    _structured: list[str] = []
+    _m = _re.search(r"issue[-_](\d+)", _branch)
+    if _m and _m.group(1) != "0":
+        _structured.append(f"#{_m.group(1)}")
+    if _title:
+        from src.api.event_store import (
+            _extract_issue_id_from_text as _mrg_issue_text,
+            _extract_entity_type_from_text as _mrg_entity_text)
+        _title_issue = _mrg_issue_text(_title)
+        if _title_issue:
+            _num = _title_issue.lstrip("#")
+            _is_self_ref = (_mrg_entity_text(_title) == "pull_request"
+                            and _self and _num == _self)
+            if not _is_self_ref:
+                _structured.append(f"#{_num}")
+    for num in _structured:
+        norm = _norm_issue_id(num)
+        if not norm or norm in cands:
+            continue
+        if _merged_issue_exists(repo_key, norm, client):
+            return norm
+        log.info(f"Pipeline: merged structured association rejected — issue {norm} "
+                 f"not found (repo={repo_key} pr=#{pr_number or '-'})")
     return ""
 
 
@@ -4794,6 +4989,19 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             issue_var.set(_pre_issue_id)
     except Exception:
         pass
+    # Issue #6880：merged 无显式 closing/linked 关联 → 不派发、仅留证。合入的自动关闭/
+    # 折叠收口在上面按 PR 号已完成，不依赖该关联；正文里提到的编号不构成归因依据。
+    if event_type == "pull_request_merged" and not _pre_issue_id \
+            and not replay and not evt.get("issue_id"):
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(
+            repo_key, event_type, "merged_no_explicit_issue_link",
+            detail="phase=precheck reason=no_closing_or_linked_issue body_text_not_used",
+            issue_id="")
+        result["skipped"] = "merged_no_explicit_issue_link"
+        log.info(f"Pipeline: pull_request_merged skipped — no explicit closing/linked issue "
+                 f"(repo={repo_key}); body text is not used for attribution")
+        return result
     # Issue #6715：建单 trigger_pipeline=false 已持久化 no-dispatch 标记——VCS 回投的
     # issue_opened 回声到达派发入口时直接跳过，既不产生 events 行也不选任何默认场景。
     # 挂单显式触发会先清除标记再走内部同步触发链，因此不受此守卫影响。
@@ -4918,6 +5126,25 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     return result
         except Exception as _ts_e:
             log.warning(f"Pipeline: terminal delivery guard failed (allow-through): {_ts_e}")
+
+    # Issue #6880：PR note 自派发抑制——必须先于 1.5 PR 订阅预匹配。预匹配对 bot actor
+    # 在自循环/台账守卫之前就派发 QA 审查，bot 自己带 grape-auto-comment 标记的回执
+    # 会因此再触发一轮（同 head 反复复审）。重放（replay）是受控重派，不在此拦截。
+    if event_type == "note_hook_pr" and not replay:
+        _note_self_reason = _note_self_dispatch_reason(
+            repo_key, event_type, evt.get("payload", {}) or {}, _bot_usernames_early)
+        if _note_self_reason:
+            from src.api.event_store import append_skipped_event
+            append_skipped_event(
+                repo_key, event_type, _note_self_reason,
+                detail="phase=precheck self_generated=true reason=self_dispatch_note",
+                issue_id=_pre_issue_id)
+            result["skipped"] = _note_self_reason
+            _note_cid = str(((evt.get("payload") or {}).get("object_attributes") or {})
+                            .get("id") or "")
+            log.info(f"Pipeline: PR note self-dispatch suppressed ({_note_self_reason}) "
+                     f"repo={repo_key} issue={_pre_issue_id or '-'} comment={_note_cid or '?'}")
+            return result
 
     # 1.5 PR 订阅预匹配（仅 bot actor：绕过自循环检测让 bot PR 也能触发 QA；
     #   人类用户跳过预派发，由主路由单次派发——Issue #318 修复双重派发）
@@ -6152,7 +6379,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 会误当 issue_id（_is_pr_payload 只识别带 pull_request/issues 键的 payload）；
         # Note Hook 的 iid 是评论 id（Issue #5468 A/B）。
         try:
-            _pr_issue = resolve_pr_issue_id(payload, _pre_pr_token, repo_key=repo_key)
+            if event_type == "pull_request_merged":
+                # Issue #6880：合入归因只认显式关联，避免正文背景引用误归。
+                _pr_issue = resolve_merged_issue_id(payload, repo_key, _pre_pr_token)
+            else:
+                _pr_issue = resolve_pr_issue_id(payload, _pre_pr_token, repo_key=repo_key)
             if _pr_issue:
                 issue_id = _pr_issue
                 log.info(f"Pipeline: PR 关联 Issue -> {issue_id}")
@@ -6243,7 +6474,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 解决 GitCode/GitHub 双 webhook 或 create_task 同步补发 + 真实 webhook 并发双投。
         # Issue #5119：a2a_event 参与原子守卫，但其自有 #1667/#4909 去重窗口更精确，
         # 不叠加通用 60s 同 event_type 窗（否则会过度拦截合法重派）。
-        from src.api.event_store import append_skipped_event, _utc_now_str, payload_size_guard
+        from src.api.event_store import (
+            append_skipped_event, _utc_now_str, payload_size_guard,
+            _register_pr_review_dedupe_keys,
+        )
         try:
             with db_lock:
                 _dc = _rt_db.cursor()
@@ -6325,18 +6559,23 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     (repo_key, issue_id or "#0", event_type, source, agent_type, title, actor, summary,
                      _payload_json, "pending", "", _scene_id_for_event, _entity_type)
                 )
-                _rt_db.commit()
                 _seq = _dc.lastrowid or 0
-                # 守卫行回填当前事件 seq（终态释放时按 seq 精确删除）
-                _dc.execute(
-                    "UPDATE event_active_guard SET seq=? WHERE repo_key=? AND issue_id=? AND agent_type=? AND seq=0",
-                    (_seq, repo_key, issue_id or "#0", agent_type))
-                _rt_db.commit()
                 # 验证行确实写入（防止 WAL 并发写入冲突时 lastrowid 返回旧值）
                 _dc.execute("SELECT seq FROM events WHERE seq=?", (_seq,))
                 if not _dc.fetchone():
                     _rt_db.rollback()
                     log.warning(f"Pipeline: INSERT returned lastrowid={_seq} but row not found (WAL conflict?), repo={repo_key}, type={event_type}")
+                else:
+                    # Issue #7083：主路由直插与 append_event 共用同一登记原语——PR 派发
+                    # 事件的去重键随事件行同事务入账本，否则闸门写入 payload 的键
+                    # 在等值查询里恒查不到（复用/条件窃取语义退化）。
+                    _register_pr_review_dedupe_keys(_dc, repo_key, payload, _seq)
+                    _rt_db.commit()
+                    # 守卫行回填当前事件 seq（终态释放时按 seq 精确删除）
+                    _dc.execute(
+                        "UPDATE event_active_guard SET seq=? WHERE repo_key=? AND issue_id=? AND agent_type=? AND seq=0",
+                        (_seq, repo_key, issue_id or "#0", agent_type))
+                    _rt_db.commit()
         except Exception as _de:
             log.warning(f"Pipeline: dedup+insert failed: {_de}")
             try:
@@ -6613,6 +6852,54 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         except Exception as _g4088:
             # 守卫接入点异常不阻断主派发链路（fail-open）
             log.warning(f"Pipeline: comment dispatch guard check failed (allow): {_g4088}")
+
+    # Issue #6880：同 note 双事件派发幂等——同一条 PR note 可能以
+    # pull_request_updated（无 note id）与 note_hook_pr（带 note id）先后到达，
+    # 两次都会走到这里派发审查。按 (repo, pr, head_sha, note_id, agent) 折叠为一次；
+    # 携带不同 note id 的登记互不判重（同 head 的不同 note 由既有 prrev: 闸门决定）。
+    if event_type in ("pull_request_updated", "note_hook_pr") and seq > 0 and agent_type:
+        try:
+            _nd_pr, _ = _extract_pr_number(evt, payload, event_type)
+            _nd_head = resolve_pr_head_sha(evt)
+            _nd_note = ""
+            if event_type in _COMMENT_EVENT_TYPES:
+                from src.kernel.repo_key import parse_repo_key as _nd_parse_repo
+                from src.kernel.outbound_ledger import (
+                    extract_event_content_id as _nd_extract_cid)
+                _nd_note = _nd_extract_cid(_nd_parse_repo(repo_key)[0], payload)
+            else:
+                _nd_note = str(payload.get("note_id")
+                               or payload.get("comment_id") or "").strip()
+            from src.domains.runtime.pr_note_dispatch_dedupe import (
+                claim_pr_note_dispatch, purge_stale_pr_note_dispatch)
+            _nd_kind, _nd_info = claim_pr_note_dispatch(
+                repo_key, _nd_pr, _nd_head, _nd_note, agent_type, seq,
+                window_seconds=_pr_review_dedupe_window_seconds())
+            if _nd_kind == "duplicate":
+                from src.api.event_store import (
+                    append_skipped_event as _nd_append_skip,
+                    mark_comment_dispatch_skipped)
+                _nd_hit = int((_nd_info or {}).get("seq") or 0)
+                _nd_reason = (f"duplicate_pr_note_dispatch（pr=#{_nd_pr} "
+                              f"head={_nd_head[:12]} note={_nd_note or '-'} 已派发，"
+                              f"命中事件 seq={_nd_hit or 'unknown'}）")
+                mark_comment_dispatch_skipped(seq, _nd_reason)
+                _nd_append_skip(
+                    repo_key, event_type, "duplicate_pr_note_dispatch",
+                    detail=(f"pr={_nd_pr} head={_nd_head} note={_nd_note or '-'} "
+                            f"agent={agent_type} idempotent_hit_seq={_nd_hit or 'unknown'}"),
+                    issue_id=issue_id or "#0")
+                result["skipped"] = "duplicate_pr_note_dispatch"
+                result["idempotent"] = True
+                if _nd_hit > 0:
+                    result["idempotent_hit_seq"] = _nd_hit
+                log.info(f"Pipeline: PR note dispatch dedupe skip — repo={repo_key} "
+                         f"pr=#{_nd_pr} head={_nd_head or '-'} note={_nd_note or '-'} "
+                         f"agent={agent_type} hit_seq={_nd_hit or '?'}")
+                return result
+            purge_stale_pr_note_dispatch(_pr_review_dedupe_window_seconds())
+        except Exception as _nd_e:  # noqa: BLE001 - 闸门故障 fail-open
+            log.warning(f"Pipeline: PR note dispatch dedupe check failed (allow): {_nd_e}")
 
     # 执行分派：从引擎集合选引擎（专属→全局→本机，engine-selection-design.md v2）；
     # Phase 3 (#699)：所有路径统一入队（queue_remote/direct 均经 enqueue_task）。
@@ -9855,7 +10142,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
 
 
 def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
-                              repo_gitcode_token: str = ""):
+                              repo_gitcode_token: str = "", task_id: str = ""):
     """Issue #242: direct 模式 coding agent 完成后，向关联仓库提交 PR。
 
     与 worker 端 _submit_linked_repo_prs 等价：遍历 GRAPE_LINKED_WORKTREES，
@@ -9997,7 +10284,7 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
             _pr_result = create_pr_for_repo(
                 repo_key=_rk, token=_linked_token,
                 title=_pr_title, head=_wt_branch, base=_base_branch,
-                body=_pr_body)
+                body=_pr_body, origin_task=task_id)
             if isinstance(_pr_result, dict) and "error" not in _pr_result:
                 _pr_num = _pr_result.get("number") or ""
                 _pr_url = _pr_result.get("html_url") or ""
@@ -10871,6 +11158,9 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
     _comment = f"[{agent_type.upper()} Agent] {_conclusion}"
     _comment = _attach_test_evidence_section(_comment, _parsed_out, agent_type)
     _comment += "\n<!-- grape-auto-comment -->"
+    # Issue #6835：PR 回帖与 Issue 回帖共用同一条 URL/中文说明边界，避免平台
+    # autolink 把说明文字收进 href。
+    _comment = separate_bare_url_description(_comment)
     try:
         # D29/S49：PR 评论路径按卡派生（不比 provider 名）：
         # query_token 系（Gitee v5 家族）→ /pulls/{n}/comments；
@@ -11958,6 +12248,9 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
     `/issues/{ident}/comments`，生产上恒 400「参数类型错误」并被上层吞成 WARNING。
     """
     from src.domains.runtime.vcs.api_client import create_client
+    # Issue #6835：裸 URL 与中文括号说明在写出前断开，平台上 autolink 不会把说明
+    # 收进 href（链路：agent 结论 → 系统回帖 → GitCode 渲染）。
+    comment = separate_bare_url_description(comment)
     # 回帖身份：一律优先 bot（仓库 bot → 全局 bot）。调用方传进来的可能是用户 token
     # （执行链在路径 B 仓库会解析到用户 token），直接用会导致 agent 评论挂在用户名下。
     _rk = repo_key or repository

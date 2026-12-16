@@ -381,11 +381,12 @@ def compute_progress_snapshot(task: Dict[str, Any],
 
 
 # ── 配置（阈值/开关） ────────────────────────────────────────────────────
-# B2 数值来源（架构守护整改 2026-11-28）：600s 策略上界，与 liveness 的
-# _DEFAULT_*_STALL_SECONDS 同值同源（任一判据超窗即 stalled，见该文件注释）。
+# B2 数值来源：随 liveness 的进展窗派生（原「600s 策略上界」已由本 PR 解耦——
+# 进展窗跟任务侧基础阈值、心跳窗独立取值，两者不再同值）。
 # <undecided: 同 liveness 待生产 stalled 分布采样后校准，待复核人签署>
+# 直接派生自 liveness 的进展窗（同值同源），不再手写第三方数字。
 
-DEFAULT_STALL_THRESHOLD_SEC = 600.0
+DEFAULT_STALL_THRESHOLD_SEC = float(_liveness_module.default_progress_stall_seconds())
 DEFAULT_STALL_OBSERVE_ENABLED = True
 DEFAULT_BLOCKED_OBSERVE_ENABLED = True
 

@@ -2645,6 +2645,7 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
 @router.post("/branches/{owner}/{repo}", operation_id="scenes_branch_create", summary="Create repo branch", description="Creates a new branch in the repo. Optional provider/repo_key query param overrides platform detection (2026-10-24).")
 def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
                         provider: str = "", repo_key: str = "",
+                        force: bool = False,
                         user: dict = Depends(require_no_session_token)):
     """在仓库中创建新分支
 
@@ -2704,6 +2705,12 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
         })
 
     _rk = to_repo_key(f"{owner}/{repo}", provider=provider)
+    # Issue #7037 D2：建场景分支会写仓，凭据不完整先拒绝（管理员可 force）。
+    from src.domains.mgmt.user.repo_credential_guard import (
+        require_repo_credentials_complete as _require_repo_creds,
+    )
+    _require_repo_creds(_rk, "创建仓库分支", user,
+                        allow_incomplete_credentials=bool(force))
     # R12.13: get_repo_token_with_refresh（路径 B 仓库返回用户 token，不会 403）
     token = get_repo_token_with_refresh(_rk) or ""
     if not token:

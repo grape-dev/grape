@@ -13,6 +13,12 @@ import base64, contextlib, errno, glob, inspect, json, os, re, shutil, subproces
 from datetime import datetime, timezone
 
 from src.kernel import config
+from src.kernel.git_limits import (
+    DEFAULT_GIT_CLONE_TIMEOUT,
+    GRAPE_GIT_CLONE_TIMEOUT_ENV,
+    resolve_clone_timeout,
+    resolve_watchdog_margin,
+)
 from src.kernel.baseline_naming import (
     expected_baseline_source,
     is_local_baseline_sentinel,
@@ -3088,12 +3094,11 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
         return None
 
 
-# Issue #5006：基线 clone/fetch 的独立短超时。默认 120s，必须短于无进展看门狗
-# 阈值（默认 600s），否则卡住时看门狗先把任务判死并反复重派。
-GRAPE_GIT_CLONE_TIMEOUT_ENV = "GRAPE_GIT_CLONE_TIMEOUT"
-DEFAULT_GIT_CLONE_TIMEOUT = 120.0
+# Issue #5006：基线 clone/fetch 的独立短超时。上限与沙箱后端建箱共用
+# src/kernel/git_limits.py 的一份数值；生效窗口再被任务的无进展阈值减
+# GIT_CLONE_WATCHDOG_MARGIN 余量夹住，卡住时先于看门狗失败。
 # Issue #6224：基线超时的「大仓慢 vs 网络慢」区分。仓库体积/拉取进度达到阈值即
-# 归因大仓慢；阈值可经 env 覆盖，默认 256 MiB（低于该量的 120s 超时更多是网络/连通性）。
+# 归因大仓慢；阈值可经 env 覆盖，默认 256 MiB（低于该量的超时更多是网络/连通性）。
 GRAPE_GIT_LARGE_REPO_BYTES_ENV = "GRAPE_GIT_LARGE_REPO_BYTES"
 DEFAULT_GIT_LARGE_REPO_BYTES = 256 * 1024 * 1024
 GIT_FETCH_TIMEOUT_LARGE_REPO = "large_repo"
@@ -3111,12 +3116,6 @@ GIT_FETCH_TIMEOUT_UNKNOWN = "unknown"
 # ``DEFAULT_GIT_CLONE_TIMEOUT_RETRIES + 1``（默认 0 → 仅 1 次），与本上限无关。
 _BASE_PREPARE_MAX_ATTEMPTS = 3
 
-#: 与看门狗阈值之间保留的安全余量（秒）：前置步骤必须**先于**看门狗超时失败。
-# B2 数值五源（MR !2672 平台复审）：余量 30s 为 policy bound，保证「前置步骤先于
-# 看门狗(默认 600s)失败」的既有不变量（见 1368 行注释）；env 可覆盖以便测量后调参。
-# GIT_CLONE_WATCHDOG_MARGIN=<undecided: 需要看门狗与 clone/fetch 失败时序的实测余量>
-GIT_CLONE_WATCHDOG_MARGIN = float(
-    (os.environ.get("GRAPE_GIT_CLONE_WATCHDOG_MARGIN") or "30.0").strip() or 30.0)
 
 # Issue #6506：单次超时不直接放弃，在总预算（no_progress 阈值 - 看门狗余量）内
 # 做有界退避重试；单次窗口逐次上调，耗尽重试次数或预算即失败。
@@ -3182,31 +3181,22 @@ _CRED_403_RE = re.compile(
     r"the requested url returned error: 403)", re.IGNORECASE)
 
 
-def _positive_seconds(raw) -> "float | None":
-    try:
-        v = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return v if v > 0 else None
-
-
 def git_clone_timeout_info(task: dict | None = None) -> dict:
     """基线 clone/fetch 的超时配置与总预算（Issue #6506）。
 
-    ``configured`` = env `GRAPE_GIT_CLONE_TIMEOUT` / 默认 120s；``budget`` = 任务
+    ``configured`` = env `GRAPE_GIT_CLONE_TIMEOUT` / 默认 600s；``budget`` = 任务
     **生效** no_progress 阈值 - 看门狗余量（即超时重试可用的总预算 T_total）；
     ``effective`` = min(configured, budget)，作为单次尝试窗口上限。``clamped``
     表示配置值被看门狗下调，失败提示需显式说明。配置读取失败时 budget 回落到
     configured，只允许首次尝试，保证仍先于看门狗失败。
     """
-    configured = (_positive_seconds(os.environ.get(GRAPE_GIT_CLONE_TIMEOUT_ENV))
-                  or DEFAULT_GIT_CLONE_TIMEOUT)
+    configured = resolve_clone_timeout()
     budget = float(configured)
     try:
         from src.domains.runtime.engine import task_timeout as _tt
         threshold, _src = _tt.no_progress_timeout_sec(
             task or {}, _tt.load_timeout_config())
-        budget = max(1.0, float(threshold) - GIT_CLONE_WATCHDOG_MARGIN)
+        budget = max(1.0, float(threshold) - resolve_watchdog_margin())
     except Exception as e:  # noqa: BLE001 - 配置读取失败回落独立默认值
         log.warning(f"repogit clone timeout resolve from watchdog failed: {e}")
     effective = min(configured, budget)
@@ -3214,10 +3204,23 @@ def git_clone_timeout_info(task: dict | None = None) -> dict:
             "budget": float(budget), "clamped": effective < configured}
 
 
+def _git_delivery_align_timeout(task=None) -> int:
+    """交付对象 fetch/reset/checkout 的窗口（秒）。
+
+    与引擎建树同一收敛：clone/fetch 上限按「任务生效阈值 − 余量」夹短，避免交付
+    步骤比建树多跑一截、被看门狗先杀。解析失败时回落独立默认值。
+    """
+    try:
+        return max(1, int(git_clone_timeout_info(task)["effective"]))
+    except Exception as e:  # noqa: BLE001 - 解析失败回落
+        log.warning(f"repogit delivery align timeout fallback: {e}")
+        return max(1, int(resolve_clone_timeout()))
+
+
 def git_clone_timeout(task: dict | None = None) -> float:
     """基线 clone/fetch 的生效超时（秒）。
 
-    优先级：env `GRAPE_GIT_CLONE_TIMEOUT` > 默认 120s；再按任务的**生效**
+    优先级：env `GRAPE_GIT_CLONE_TIMEOUT` > 默认 600s；再按任务的**生效**
     no_progress 阈值（per-env/per-skill/per-repo/全局）收敛，保证前置步骤
     总短于看门狗，避免「clone 卡住 → 看门狗重派 → 再卡」的连环。
     """
@@ -3436,7 +3439,7 @@ def _run_git_retry(args: list, token: str = "", timeout: int = 900,
       鉴权 4xx 等）也纳入**有界**退避重试，只读文件系统除外；用于交付 head 多 ref
       形态 fetch，避免一次性远端抖动/mirror 落后直接判死；
     - `abort_on_timeout=True` 时，子进程超时不再重试（Issue #5006：避免把
-      120s 超时放大成 3×120s，抢在看门狗之前失败）；
+      单次超时放大成 3× 单次窗口，抢在看门狗之前失败）；
     - ``retry_on_timeout=True``（Issue #6506）：超时也纳入重试，但受
       ``timeout_budget``（总预算，秒）约束——每次尝试窗口逐次乘 ``timeout_factor``
       上调，且不超过剩余预算；预算不足 ``GIT_CLONE_MIN_ATTEMPT_BUDGET`` 即返回，
@@ -3752,7 +3755,7 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     reason），调用方（``ensure_issue_worktree``）直接复用，避免同一次建树对
     ``_resolve_base_branch`` 重复解析两次（重复落盘/告警，Issue #5056 复审）。
 
-    Issue #5006：clone/fetch 使用独立短超时（默认 120s，env `GRAPE_GIT_CLONE_TIMEOUT`
+    Issue #5006：clone/fetch 使用独立短超时（默认 600s，env `GRAPE_GIT_CLONE_TIMEOUT`
     可覆盖，并按任务生效的 no_progress 阈值收敛）；超时/网络失败分别落
     `GIT_FETCH_TIMEOUT` / `GIT_FETCH_NETWORK`，不再写 `WORKSPACE_WORKTREE_CONFLICT`；
     起止与失败写入事件 agent_logs（repo_key/耗时/git 退出码）。
@@ -5274,6 +5277,92 @@ def resolve_branch_tip_sha(repo_key: str, branch: str, token: str = "") -> dict:
     return out
 
 
+# Issue #6874：派发前 open PR 预检的扫描上限。与待合入扫描同量级，命中即返回。
+_OPEN_PR_BASE_SCAN_MAX_PAGES = 4
+
+
+def resolve_issue_open_pr_base(repo_key: str, issue_number, token: str = "") -> dict:
+    """扫描同 Issue 的 open PR 并取其 ``base.sha`` / ``base.ref``（Issue #6874）。
+
+    建 PR 类派发卡（``pr_number=0``）没有 PR 锚点，场景又可能未配置 work branch；
+    此时同 Issue 的在途 open PR 就是最确定的 base 来源。命中返回
+    ``{pr_number, base_sha, base_ref, source, error}``；PR 列表查询失败/无 token
+    只回显 ``error``，不抛异常、不回落默认分支，由调用方继续走分支 tip / 既有快照。
+    """
+    from src.kernel.sha_snapshot import SOURCE_OPEN_PR
+
+    out = {"pr_number": 0, "base_sha": "", "base_ref": "",
+           "source": SOURCE_OPEN_PR, "error": ""}
+    try:
+        num = int(str(issue_number or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        out["error"] = "invalid_issue_number"
+        return out
+    if num <= 0:
+        out["error"] = "invalid_issue_number"
+        return out
+    tok = token or _branch_lookup_token(repo_key)
+    if not tok:
+        out["error"] = "no_repo_token"
+        return out
+    try:
+        from src.domains.runtime.vcs.api_client import create_client
+        client = create_client(repo_key, tok)
+        prs = client.list_prs(state="open",
+                              max_pages=_OPEN_PR_BASE_SCAN_MAX_PAGES)
+    except Exception as e:  # noqa: BLE001 - 查询失败按无候选返回，不阻断派发链
+        log.warning(f"repogit: open PR scan failed repo={repo_key} "
+                    f"issue=#{num}: {e}")
+        out["error"] = f"pr_query_failed: {e}"
+        return out
+    if isinstance(prs, dict):
+        out["error"] = f"pr_query_failed: {prs.get('error') or prs}"
+        return out
+    try:
+        from src.domains.runtime.vcs.issue_ref_filter import extract_pr_issue_nums
+    except Exception:  # noqa: BLE001 - 无匹配实现时按无候选返回
+        out["error"] = "issue_ref_filter_unavailable"
+        return out
+    first_ref = ""
+    first_num = 0
+    for pr in prs or []:
+        if not isinstance(pr, dict):
+            continue
+        if num not in extract_pr_issue_nums(pr):
+            continue
+        base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+        sha = str(base.get("sha") or pr.get("base_sha") or "").strip()
+        ref = str(base.get("ref") or pr.get("target_branch")
+                  or pr.get("base_branch") or "").strip()
+        try:
+            pr_num = int(pr.get("number") or pr.get("iid") or 0)
+        except (TypeError, ValueError):
+            pr_num = 0
+        if sha:
+            out.update(pr_number=pr_num, base_sha=sha, base_ref=ref, error="")
+            return out
+        if ref and not first_ref:
+            first_ref, first_num = ref, pr_num
+    if first_ref:
+        out.update(pr_number=first_num, base_ref=first_ref,
+                   error="open_pr_base_sha_missing")
+        return out
+    return out
+
+
+def resolve_repo_default_branch(repo_key: str, token: str = "") -> str:
+    """取仓库默认分支名（Issue #6874：unresolved 失败态的候选 ``target_base_ref``）。
+
+    仅作候选提示：解析器不据此回落实时 tip，卡片仍以显式错误码标记 unresolved。
+    """
+    try:
+        return str(_fetch_remote_default_branch(
+            repo_key, token=token or _branch_lookup_token(repo_key)) or "").strip()
+    except Exception as e:  # noqa: BLE001 - 候选分支取不到时保持空串
+        log.warning(f"repogit: default branch lookup failed repo={repo_key}: {e}")
+        return ""
+
+
 def _remote_head_names(repo_key: str, token: str = "", run_git=None,
                        worktree_dir: str = ""):
     """`ls-remote --heads` 取远端分支名；探测失败返回 None（不据此误判）。
@@ -5812,10 +5901,8 @@ def _install_branch_guard_hook(issue_dir: str, repo_key: str, branch: str) -> No
 # （clone --shared + alternates 共享对象，不复制对象库）→ 仍不可写则标注只读并给出提示。
 _SESSION_GITDIR_NAME = ".git-session"
 _GIT_WRITE_PROBE_TIMEOUT = 60
-# Delivery object fetch/checkout reuse the existing clone/fetch budget
-# (DEFAULT_GIT_CLONE_TIMEOUT, 120s by default, overridable through
-# GRAPE_GIT_CLONE_TIMEOUT); no separate number is introduced here.
-_GIT_DELIVERY_ALIGN_TIMEOUT = int(DEFAULT_GIT_CLONE_TIMEOUT)
+# 交付对象 fetch/reset/checkout 的窗口由 _git_delivery_align_timeout() 现算：
+# 复用 clone/fetch 的上限，并同样按「任务生效阈值 − 余量」夹短，不另立数字。
 # Issue #5198：只读 gitdir 场景的任务私有可写 clone 兜底（交付主通道之外的受支持路径）。
 _DELIVERY_CLONE_SUFFIX = "-delivery-clone"
 DELIVERY_CLONE_ENV = "GRAPE_GIT_DELIVERY_CLONE"
@@ -8890,7 +8977,7 @@ def _align_author_worktree_to_sha(issue_dir: str, delivery_sha: str, base: str =
                             f"error={out['stderr'][:300]}")
                 return out
     r = _run_git(["-C", issue_dir, "reset", "--hard", delivery_sha],
-                 token=token, timeout=_GIT_DELIVERY_ALIGN_TIMEOUT)
+                 token=token, timeout=_git_delivery_align_timeout())
     if r is None or r.returncode != 0:
         out["reason"] = "reset_failed"
         out["stderr"] = out["stderr"] or (
@@ -11619,7 +11706,8 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
 
 def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
                            token: str = "", branch: str = "",
-                           open_mr: bool = False, dry_run: bool = False) -> dict:
+                           open_mr: bool = False, dry_run: bool = False,
+                           origin_task: str = "") -> dict:
     """Issue #6778：把归档 `worktree.bundle` 的未推送提交幂等推回远端。
 
     数据源只取最近归档 bundle（与自动找回同一入口）。流程：bundle 校验 → 在
@@ -11720,7 +11808,7 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
             out["mr"] = _existing_repush_mr(repo_key, issue_num, target_branch)
             if open_mr and not out["mr"]:
                 out["mr"] = _open_repush_mr(repo_key, issue_num, target_branch,
-                                            head_sha, token)
+                                            head_sha, token, origin_task)
             return out
 
         _push_update, _err = _repush_guarded_push(
@@ -11732,7 +11820,7 @@ def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
         out.update(_push_update)
         if open_mr and out.get("ok"):
             out["mr"] = _open_repush_mr(repo_key, issue_num, target_branch,
-                                        head_sha, token)
+                                        head_sha, token, origin_task)
         return out
     finally:
         if _lease_cm is not None:
@@ -11765,7 +11853,7 @@ def _existing_repush_mr(repo_key: str, issue_num, branch: str) -> dict:
 
 
 def _open_repush_mr(repo_key: str, issue_num, branch: str, head_sha: str,
-                    token: str) -> dict:
+                    token: str, origin_task: str = "") -> dict:
     """按仓库交付基线开 MR；失败返回带 error 的结果，不影响已推送事实。"""
     try:
         from src.domains.runtime.vcs.api_client import create_pr_for_repo
@@ -11777,7 +11865,8 @@ def _open_repush_mr(repo_key: str, issue_num, branch: str, head_sha: str,
         title = f"feat(issue-{issue_num}): repush archived commits"
         body = (f"Repush archived worktree commits for Issue #{issue_num}.\n\n"
                 f"- branch: `{branch}`\n- head: `{head_sha}`\n")
-        res = create_pr_for_repo(repo_key, token, title, branch, base_branch, body)
+        res = create_pr_for_repo(repo_key, token, title, branch, base_branch, body,
+                                 origin_task=origin_task)
         if isinstance(res, dict) and res.get("error"):
             return {"error": str(res.get("error"))[:300]}
         return {"number": (res or {}).get("number") or (res or {}).get("iid") or 0,
@@ -13112,7 +13201,7 @@ def _bring_delivery_object_to_worktree(wt_dir: str, sha: str, base: str = "",
     try:
         fr = _run_git(["-C", wt_dir, "fetch", "--no-tags", base,
                        f"{tmp_ref}:{tmp_ref}"], token=token,
-                      timeout=_GIT_DELIVERY_ALIGN_TIMEOUT)
+                      timeout=_git_delivery_align_timeout())
         if fr is None or fr.returncode != 0:
             detail = ((fr.stderr if fr is not None else "git exec failed") or "")[:300]
     finally:
@@ -13180,7 +13269,7 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
             log.info(f"repogit: delivery object {delivery_sha[:12]} fetched into "
                      f"worktree {wt_dir} before checkout")
     r = _run_git(["-C", wt_dir, "checkout", "--detach", delivery_sha],
-                 token=token, timeout=_GIT_DELIVERY_ALIGN_TIMEOUT)
+                 token=token, timeout=_git_delivery_align_timeout())
     if r is None or r.returncode != 0:
         out["reason"] = "checkout_failed"
         out["stderr"] = out["stderr"] or (

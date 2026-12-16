@@ -1596,6 +1596,12 @@ def set_repo_im_notifications(auto_impl_enabled: int, notify_enabled: int) -> in
         return int(c.rowcount or 0)
 
 
+def notify_repo_group(repo_key: str, kind: str, text: str, **kwargs):
+    """向仓库 IM 群推送一条通知（Issue #7037：跨域调用走本契约口）。"""
+    from src.domains.runtime.im.notify import notify_repo_group as _impl
+    return _impl(repo_key, kind, text, **kwargs)
+
+
 _ACTION_FILTER_WRITABLE = {"allow", "actor", "require_changes", "block_changes",
                            "handle_side_effect", "priority", "enabled"}
 

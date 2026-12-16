@@ -647,6 +647,15 @@ EXPECTED_PUBLIC = {
     "repos_sre_merge_exempt_get": ("get", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_sre_merge_exempt_set": ("put", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_host_user_bind": ("put", "/api/repos/{owner}/{repo_name}/host-user"),
+    # 内测申请：校验已绑定身份的回显（GET，返回该账号已绑定的 VCS 身份列表）
+    "auth_beta_apply_verified_identities": (
+        "get", "/api/auth/beta-apply/verified-identities"),
+    # Issue #7037：设置页「仓库接入」两动作 + 用我的账号重新托管
+    "repos_webhook_rebuild": ("post", "/api/repos/{owner}/{repo_name}/webhook/rebuild"),
+    "repos_webhook_secret_generate": ("post", "/api/repos/{owner}/{repo_name}/webhook/secret"),
+    "repos_rehost_self": ("post", "/api/repos/{owner}/{repo_name}/rehost"),
+    # Issue #7037 D3：成员申请托管人处理（复用既有通知通道，不新建表）
+    "repos_host_request": ("post", "/api/repos/{owner}/{repo_name}/host-request"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

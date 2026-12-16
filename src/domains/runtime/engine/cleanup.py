@@ -2607,6 +2607,18 @@ async def sweep_tasks_loop() -> None:
                 cleaned += _starved
             except Exception as e:
                 log.warning(f"Task sweeper starved sweep failed: {e}")
+            # Issue #6917：交付核验超时落下的待复核记录按周期复核——查到关联 PR 即结案，
+            # 避免「待复核」只有写入没有闭合路径。
+            try:
+                from src.domains.runtime.engine.delivery_verify import (
+                    recheck_pending_deliveries_once)
+                _rc = await _aio.to_thread(
+                    recheck_pending_deliveries_once,
+                    cursor_factory=_sweep_cursor, commit=_commit)
+                if _rc:
+                    log.info(f"Task sweeper: resolved {_rc} pending delivery recheck(s)")
+            except Exception as e:
+                log.warning(f"Task sweeper pending delivery recheck failed: {e}")
             _log_round("tasks", cleaned, time.time() - _t0)
         except Exception as e:
             log.warning(f"Task sweeper error: {e}")
@@ -2853,4 +2865,12 @@ def sweep_tasks_once() -> int:
         cleaned += sweep_queue_starved_once(cursor_factory=_sweep_cursor, commit=_commit)
     except Exception as e:
         log.warning(f"sweeper starved-task sweep failed: {e}")
+    # Issue #6917：待复核记录周期复核结案（与 sweep_tasks_loop 同口径）。
+    try:
+        from src.domains.runtime.engine.delivery_verify import (
+            recheck_pending_deliveries_once)
+        cleaned += recheck_pending_deliveries_once(
+            cursor_factory=_sweep_cursor, commit=_commit)
+    except Exception as e:
+        log.warning(f"sweeper pending delivery recheck failed: {e}")
     return cleaned

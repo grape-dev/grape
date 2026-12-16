@@ -347,7 +347,7 @@ const identities = [
   { type: 'opc', icon: '💼', key: 'id_opc', descKey: 'id_opc_desc' },
   { type: 'other', icon: '📋', key: 'id_other', descKey: 'id_other_desc' },
 ]
-const educationOpts = ['edu_bachelor', 'edu_master', 'edu_phd', 'opt_other']
+const educationOpts = ['edu_bachelor', 'edu_master', 'edu_phd', 'edu_teacher', 'opt_other']
 const majorOpts = ['major_cs', 'major_ai', 'major_ds', 'major_ee', 'major_stem', 'major_business', 'opt_other']
 const companySizeOpts = ['size_1_10', 'size_11_50', 'size_51_200', 'size_201_1000', 'size_1000_plus']
 const roleOpts = ['role_dev', 'role_architect', 'role_pm', 'role_pjm', 'role_mgmt', 'opt_other']

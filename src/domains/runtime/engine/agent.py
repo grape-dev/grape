@@ -3392,7 +3392,7 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
             _pr_result = create_pr_for_repo(
                 repo_key=_rk, token=_token,
                 title=_pr_title, head=_wt_branch, base=_base_branch,
-                body=_pr_body)
+                body=_pr_body, origin_task=str(task.get("id") or ""))
             if isinstance(_pr_result, dict) and "error" not in _pr_result:
                 _pr_num = _pr_result.get("number") or ""
                 _pr_url = _pr_result.get("html_url") or ""
@@ -3999,25 +3999,69 @@ def _persist_failed_batch(tid: str, batch: list) -> int:
     return persisted
 
 
+def _enqueue_blocked_placeholder(tid: str, placeholder: dict) -> bool:
+    """把 418 环境阻断占位入补报队列（不落被拦原文）。
+
+    补报队列 add 落盘失败只返回 False；未真正入队即事实未落地，返回 False 让调用方
+    保留下轮重投，绝不把「未送达」当「已处理」。占位本身不含原文，重放不会再触发 418。
+    """
+    import time as _time
+    from src.domains.runtime.engine.message_report import build_msg_entry_id
+    try:
+        ok = _report_queue().add({
+            "kind": "messages",
+            "task_id": build_msg_entry_id(tid, _time.time(), 0),
+            "task": tid,
+            "message": placeholder,
+        })
+    except Exception as e:
+        log.warning(f"task {tid} waf placeholder enqueue failed: {e}")
+        return False
+    if ok:
+        log.info(f"task {tid} waf placeholder persisted for replay")
+    return bool(ok)
+
+
 async def _flush_report_batch(client, tid: str, batch: list) -> str:
-    from src.domains.runtime.engine.client import ReportBatchError
-    from src.domains.runtime.engine.message_report import degrade_failed_batch
+    from src.domains.runtime.engine.client import ReportBatchError, WafBlockedError
+    from src.domains.runtime.engine.message_report import (
+        build_waf_blocked_placeholder,
+        degrade_failed_batch,
+    )
     global _msg_flush_retry_streak
     try:
         _resp = await client.report_messages(tid, batch)
     except ReportBatchError as e:
-        # 4xx 批次级失败（413/400）：拆批重发 → 单条仍失败发占位 + 落补报队列
+        # 4xx 批次级失败（413/400）：拆批重发 → 单条仍失败发占位 + 落补报队列。
+        # 418（CloudWAF 内容拦截）由 degrade_failed_batch 走专用分支：不拆批、不发
+        # dropped 占位、不入补报队列（Issue #6849）。
         try:
-            await degrade_failed_batch(
+            _degrade = await degrade_failed_batch(
                 lambda msgs: client.report_messages(tid, msgs), tid, batch, e,
                 enqueue=_report_queue().add)
+            # 418 占位两次都没送达且未能入补报队列：事实未落地，不能按 "ok" 清批。
+            # 保留的是 minimal 占位（不含被拦原文），不是原批次——原文重放必再次 418。
+            if _degrade.get("retry"):
+                _ph = _degrade.get("placeholder")
+                if _ph and _enqueue_blocked_placeholder(tid, _ph):
+                    return "ok"
+                _msg_flush_retry_streak[tid] = _msg_flush_retry_streak.get(tid, 0) + 1
+                return "retry"
+        except CredentialRevokedError:
+            _msg_flush_retry_streak.pop(tid, None)
+            raise
         except Exception as _de:
             # QA 复审修复（Spec #3）：降级链路自身抛错时绝不能仍返回 "ok"
             # 静默清空 batch（原缺陷换入口复现）。兜底：批量落本地持久化补报队列
             # （截断防 413），由 _report_replay_loop 后续重放；落盘不全才返回
             # "retry" 保留 batch 下个窗口重试——两条路径都不丢消息。
             log.warning(f"task {tid} report degrade failed: {_de}")
-            if await asyncio.to_thread(_persist_failed_batch, tid, batch) >= len(batch):
+            if isinstance(e, WafBlockedError):
+                # 418 原文不得落补报队列：只入队不含原文的最小占位。
+                if _enqueue_blocked_placeholder(
+                        tid, build_waf_blocked_placeholder(batch, e, minimal=True)):
+                    return "ok"
+            elif await asyncio.to_thread(_persist_failed_batch, tid, batch) >= len(batch):
                 return "ok"
             _msg_flush_retry_streak[tid] = _msg_flush_retry_streak.get(tid, 0) + 1
             return "retry"

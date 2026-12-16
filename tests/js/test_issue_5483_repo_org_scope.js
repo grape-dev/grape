@@ -5,13 +5,14 @@
  *
  * 验证点（对应验收标准）：
  *   1. _scopedRepoList / _repoInScope 是唯一组织作用域入口：
- *      团队组织只保留本组织仓库；个人空间排除组织自动仓库。
+ *      团队组织只保留本组织仓库；个人空间只保留个人仓库（归属团队组织的仓库，
+ *      无论是否为组织自动仓库，都不出现在个人空间）。
  *   2. _syncRepoPickerTrigger：作用域外的当前仓库不得留在标签上（回落「选择仓库...」），
  *      作用域内才显示仓库名（禁止 selectedIndex 兜底）。
  *   3. ensureCurrentRepo：作用域外仓库被丢弃，只有作用域外仓库时返回 null 且不写 currentRepo。
  *   4. nav(..., {orgEmpty:true})：进入组织空态，不发起 dashboard/仓库请求。
  *   5. switchOrg 到 0 仓库组织：清空旧仓库、进入空态、不发起跨组织 dashboard 请求。
- *   6. _syncOrgFromRepo：团队组织按仓库归属反向对齐；个人空间 / 未知归属不切。
+ *   6. _syncOrgFromRepo：显式选仓按仓库归属反向对齐组织（含个人空间选中团队仓库）；未知归属不切。
  */
 
 const assert = require('assert');
@@ -178,18 +179,48 @@ async function runTests() {
     const repos = [
       { full_name: 'a-org/a-repo', org_id: 'A', is_org_repo: true },
       { full_name: 'b-org/b-repo', org_id: 'B', is_org_repo: true },
+      // 用户个人名下、被团队组织关联的普通仓库：归属仍是团队组织 A。
+      { full_name: 'a-org/a-linked', org_id: 'A' },
       { full_name: 'p-org/p-repo', org_id: 'P' },
     ];
     storage.setItem('current_org_id', 'A');
     let scoped = app._scopedRepoList(repos);
-    assert.deepStrictEqual(scoped.map((r) => r.full_name), ['a-org/a-repo'], '团队组织A只应保留A仓库');
+    assert.deepStrictEqual(scoped.map((r) => r.full_name), ['a-org/a-repo', 'a-org/a-linked'],
+      '团队组织A只应保留A仓库（含被关联的普通仓库）');
     assert.strictEqual(app._repoInScope(repos[0]), true);
     assert.strictEqual(app._repoInScope(repos[1]), false, 'B仓库应被A作用域排除');
 
     storage.setItem('current_org_id', 'P');
     scoped = app._scopedRepoList(repos);
-    assert.deepStrictEqual(scoped.map((r) => r.full_name), ['p-org/p-repo'], '个人空间排除组织自动仓库');
+    assert.deepStrictEqual(scoped.map((r) => r.full_name), ['p-org/p-repo'],
+      '个人空间只保留个人仓库，归属团队组织的仓库不出现');
+    assert.strictEqual(app._repoInScope(repos[2]), false,
+      '被团队组织关联的普通仓库不得在个人空间可选（跨组织选仓根因）');
     console.log('  ✅ Test 1: _scopedRepoList/_repoInScope scope filtering');
+  }
+
+  // Test 1b: 仓库下拉按当前空间隔离（个人空间不得出现其它组织的仓库）
+  {
+    const { dom, elements } = makeDom();
+    const storage = makeStorage();
+    storage.setItem('current_org_id', 'P');
+    const api = makeApi({
+      orgs: [ORG_P, ORG_A, ORG_B],
+      managed: [
+        { full_name: 'a-org/a-repo', org_id: 'A', is_org_repo: true },
+        { full_name: 'a-org/a-linked', org_id: 'A' },
+        { full_name: 'p-org/p-repo', org_id: 'P' },
+      ],
+    });
+    const app = loadApp(dom, storage, api);
+    seedOrgs(storage, [ORG_P, ORG_A, ORG_B]);
+
+    await app.initSidebarRepos();
+    const html = elements.repoSelect.innerHTML;
+    assert.ok(html.indexOf('p-org/p-repo') >= 0, '个人空间下拉应包含个人仓库');
+    assert.ok(html.indexOf('a-org/a-repo') < 0, '个人空间下拉不得出现团队组织仓库');
+    assert.ok(html.indexOf('a-org/a-linked') < 0, '个人空间下拉不得出现团队组织关联的仓库');
+    console.log('  ✅ Test 1b: sidebar repo dropdown isolated by current space');
   }
 
   // Test 2: 标签作用域校验
@@ -307,7 +338,7 @@ async function runTests() {
     console.log('  ✅ Test 5b: switchOrg to empty team org clears stale repo + updates top bar');
   }
 
-  // Test 6: 团队组织按仓库归属反向对齐；个人空间不切
+  // Test 6: 显式选仓按仓库归属反向对齐（含个人空间选中团队仓库）；未知归属不切
   {
     const { dom } = makeDom();
     const storage = makeStorage();
@@ -323,11 +354,13 @@ async function runTests() {
     storage.setItem('current_org_id', 'A');
     assert.strictEqual(app._syncOrgFromRepo('A'), false, '同组织不切换');
 
+    // 个人空间选中团队仓库：必须切到该团队，否则仓库与组织不一致，
+    // 按组织取数的列表/派发会沿用个人空间缓存（Issue #6879）。
     storage.setItem('current_org_id', 'P');
-    assert.strictEqual(app._syncOrgFromRepo('A'), false, '个人空间不切组织');
-    assert.strictEqual(storage.getItem('current_org_id'), 'P');
+    assert.strictEqual(app._syncOrgFromRepo('A'), true, '个人空间选中团队仓库应切到该团队');
+    assert.strictEqual(storage.getItem('current_org_id'), 'A');
 
-    // 团队组织显式选「个人归属仓库」：切到个人空间（个人空间可见全部可访问仓库），
+    // 团队组织显式选「个人归属仓库」：切到个人空间（个人空间只呈现个人仓库），
     // 否则该仓库会被作用域判定清掉并静默替换成团队默认仓（QA 第二轮 AC3）。
     storage.setItem('current_org_id', 'A');
     assert.strictEqual(app._syncOrgFromRepo('P'), true, '团队组织选个人归属仓库应切到个人空间');
@@ -336,7 +369,7 @@ async function runTests() {
     storage.setItem('current_org_id', 'A');
     assert.strictEqual(app._syncOrgFromRepo('unknown-org'), false, '归属未知不切换');
     assert.strictEqual(storage.getItem('current_org_id'), 'A');
-    console.log('  ✅ Test 6: _syncOrgFromRepo aligns team/personal target, keeps current personal');
+    console.log('  ✅ Test 6: _syncOrgFromRepo aligns org to selected repo from any space');
   }
 
   // Test 7: 刷新/深链进入 0 仓库组织后，#tasks/#autopilot（NO_REPO_VIEWS）

@@ -31,6 +31,55 @@ from typing import Any
 
 from src.kernel import db_registry
 
+# Issue #7037：「写仓 Agent」与「托管凭据是否齐备」的对外契约。runtime 派发前要拦
+# 「必然跑一轮再失败」的写仓动作，但它只能经本模块拿判据，不能直连
+# ``mgmt.user.repo_credential_guard``（域内部模块）。角色集合留在域内，这里只给判定。
+
+def is_write_repo_agent(agent_name: str) -> bool:
+    """该 Agent 是否写仓库（派发前需要托管凭据齐备）。"""
+    from src.domains.mgmt.user.repo_credential_guard import (
+        WRITE_REPO_AGENTS as _WRITE_REPO_AGENTS,
+    )
+
+    return str(agent_name or "") in _WRITE_REPO_AGENTS
+
+
+def repo_credential_incomplete(repo_key: str) -> dict | None:
+    """仓库托管凭据缺项；齐备/未托管返回 None（与域内判据同一实现）。"""
+    from src.domains.mgmt.user.repo_credential_guard import (
+        repo_credential_incomplete as _impl,
+    )
+
+    return _impl(repo_key)
+
+
+def repo_credential_guard_code() -> str:
+    """凭据不完整守卫的错误码（``REPO_CREDENTIAL_INCOMPLETE``）。
+
+    调用方要按错误码分流 409，不能自己写死字符串；单一路径来自域内守卫模块。
+    """
+    from src.domains.mgmt.user.repo_credential_guard import REPO_CREDENTIAL_INCOMPLETE
+
+    return REPO_CREDENTIAL_INCOMPLETE
+
+
+def require_repo_credentials_complete(
+        repo_key: str, action_label: str = "", user=None,
+        allow_incomplete_credentials: bool = False) -> None:
+    """写仓动作前置：缺**推送凭据**且未显式豁免时抛 409 REPO_CREDENTIAL_INCOMPLETE。
+
+    判据与动作实际需要对齐：webhook / 验签密钥缺失不拦（那是平台收事件的能力，
+    不影响写仓）。detail 里 ``missing_fields`` 是阻断项、``repo_missing_fields`` 是全量缺项。
+
+    豁免走 ``allow_incomplete_credentials``（不是派发门禁的 ``force``）：只有明确的
+    人工动作、且调用方身份是平台管理员时才真正放行，并写审计。
+    """
+    from src.domains.mgmt.user.repo_credential_guard import (
+        require_repo_credentials_complete as _impl,
+    )
+
+    _impl(repo_key, action_label, user, allow_incomplete_credentials)
+
 
 @contextmanager
 def _mgmt_cursor(write: bool = False):
@@ -2793,6 +2842,14 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_ledger_origin_task": (
         "SELECT origin_task FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND content_type=? AND content_id=? LIMIT 1"),
+    # Issue #6911：同会话对该 PR 的成功写事件，供 PR 元数据写守卫作归属旁证。
+    # PR 号与 Issue 号是两个独立号段：建 PR 按 content_type=pr 记 PR 号（content_id）；
+    # 改 PR / PR 评论另记 content_type=pr_write + issue_number=PR 号。Issue 目标评论记
+    # issue_comment + Issue 号，天然不会命中本查询。
+    "outbound_ledger_session_touched_pr": (
+        "SELECT 1 FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
+        "AND origin_task=? AND ((content_type='pr' AND content_id=?) "
+        "OR (content_type='pr_write' AND issue_number=?)) LIMIT 1"),
     # ── 反馈状态联动（api/feedback_status.py；user_feedback 归 mgmt）───────────
     # 原实现在 api 进程主库直发 SQL：三库拓扑下 user_feedback 在 mgmt 库（视图 0）→
     # 1146 被两处顶层 except 吞成「0 条更新」，反馈状态联动（#673）整体静默失效。
@@ -4498,6 +4555,19 @@ def outbound_ledger_origin_task(provider: str, repo_key: str, content_type: str,
     if not row:
         return ""
     return str(row[0] or "")
+
+
+def outbound_ledger_session_touched_pr(provider: str, repo_key: str, origin_task: str,
+                                       pr_number: str) -> bool:
+    """同会话是否已成功写过该 PR（Issue #6911）。
+
+    建 PR 行按 content_type=pr + content_id=PR 号命中；改 PR / PR 评论行按
+    content_type=pr_write + issue_number=PR 号命中。Issue 号段的行不参与。
+    origin_task 为空的历史行不计。
+    """
+    row = read_one_any("outbound_ledger_session_touched_pr",
+                       (provider, repo_key, origin_task, pr_number, pr_number))
+    return bool(row)
 
 
 def outbound_ledger_row_by_hash(provider: str, content_hash: str, repo_key: str):
