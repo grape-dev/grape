@@ -144,6 +144,11 @@ def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_curren
             pass
         granted = authz_local.grant(subject=ref, bundle=code, scope=req.scope,
                                     org_id=req.org_id, granted_by=str(user.get("id") or ""))
+        if legacy_code != code:
+            try:
+                authz_local.revoke(subject=ref, bundle=legacy_code, scope=req.scope, org_id=req.org_id)
+            except ValueError:
+                pass
         return {"revoked": False, "granted": granted, "capabilities": caps, "bundle": code}
 
     return _run(run)
