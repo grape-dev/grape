@@ -70,7 +70,7 @@ def obs_queue_triage(
     repo: str = "",
     wait_threshold_seconds: int | None = None,
     no_session_timeout_seconds: int | None = None,
-    idle_threshold_seconds: int = 900,
+    idle_threshold_seconds: int | None = None,
     limit: int = 100,
     user: dict = Depends(require_org_member),
 ):
@@ -91,6 +91,9 @@ def obs_queue_triage(
             wait_threshold_seconds = _tw
         if no_session_timeout_seconds is None:
             no_session_timeout_seconds = _tn
+    # Issue #4471 复审 F1：idle 阈值同样取同源 env（显式 query 仍可覆盖）。
+    if idle_threshold_seconds is None:
+        idle_threshold_seconds = _rt_public.idle_engine_threshold()
     try:
         keys = _scope_keys(user, repo)
     except RepoNotVisible:

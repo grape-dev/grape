@@ -307,6 +307,37 @@ def test_queue_triage_reports_waiting_and_idle_runtime():
     assert "t_4471_wait" in out["waiting_while_idle"]
 
 
+def test_queue_triage_idle_threshold_defaults_to_env_sourced_value():
+    """复审 F1/B2 回归：idle 阈值不再写死 900，缺省走同源 env。
+
+    机制：不传 idle_threshold_seconds 时 queue_triage 经 idle_engine_threshold()
+    读 WAITING_CLAIM_IDLE_THRESHOLD_SECONDS；env 调低后面板口径必须跟随，显式
+    参数仍可覆盖。
+    """
+    import src.domains.runtime.engine.waiting_claim as wc
+
+    # 未设 env → 缺省 900（与 #3635/#5360 同量级）
+    assert wc.idle_threshold_seconds() == 900
+    assert rt_public.idle_engine_threshold() == 900
+
+    out = rt_public.queue_triage(repo_keys=[], now=1.0)
+    assert out["idle_threshold_seconds"] == 900
+
+    # env 覆盖后面板缺省口径跟随（monkeypatch env 由本函数作用域隔离）
+    import os
+    old = os.environ.get("WAITING_CLAIM_IDLE_THRESHOLD_SECONDS")
+    os.environ["WAITING_CLAIM_IDLE_THRESHOLD_SECONDS"] = "45"
+    try:
+        assert wc.idle_threshold_seconds() == 45
+        out2 = rt_public.queue_triage(repo_keys=[], now=1.0)
+        assert out2["idle_threshold_seconds"] == 45
+    finally:
+        if old is None:
+            os.environ.pop("WAITING_CLAIM_IDLE_THRESHOLD_SECONDS", None)
+        else:
+            os.environ["WAITING_CLAIM_IDLE_THRESHOLD_SECONDS"] = old
+
+
 @pytest.mark.parametrize("terminal_status", ["timeout_failed", "blocked"])
 def test_queue_triage_counts_terminal_vocabulary_for_idle(terminal_status):
     """REQ-D14 回归：最近终态为 timeout_failed/blocked 时引擎仍判空闲。

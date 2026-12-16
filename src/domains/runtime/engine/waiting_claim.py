@@ -41,6 +41,10 @@ from src.domains.runtime.engine.queue_timeline import (
 
 DEFAULT_MIN_AGE_SECONDS = 120
 
+#: 空闲引擎判定阈值（``idle_runtimes`` / ``waiting_while_idle`` 的「空闲多久算 idle」）。
+#: 与 900s/600s 同一批数值：同取 #3635/#5360 的 900s 量级；env 可覆盖。
+DEFAULT_IDLE_THRESHOLD_SECONDS = 900
+
 SIGNAL_MARKER = "waiting_claim_signal_at="
 SERIAL_MARKER = "waiting_serialized_session="
 _MAX_ERRORS_TEXT = 8000
@@ -82,6 +86,12 @@ def thresholds() -> tuple[int, int, int]:
                  DEFAULT_NO_SESSION_TIMEOUT_SECONDS),
         _env_int("WAITING_CLAIM_MIN_AGE_SECONDS", DEFAULT_MIN_AGE_SECONDS),
     )
+
+
+def idle_threshold_seconds() -> int:
+    """空闲引擎判定阈值（queue_triage 的 idle_runtimes/waiting_while_idle 用）。"""
+    return _env_int("WAITING_CLAIM_IDLE_THRESHOLD_SECONDS",
+                    DEFAULT_IDLE_THRESHOLD_SECONDS)
 
 
 def _now_iso() -> str:

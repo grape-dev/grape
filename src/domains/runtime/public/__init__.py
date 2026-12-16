@@ -7898,9 +7898,19 @@ def waiting_claim_thresholds() -> tuple[int, int]:
     return int(_wait), int(_no_session)
 
 
+def idle_engine_threshold() -> int:
+    """Issue #4471：空闲引擎判定阈值（queue_triage 的 idle_runtimes 等）。
+
+    与扫描阈值同一真源（``waiting_claim.idle_threshold_seconds`` 读 env），
+    面板/端点不写死 900。
+    """
+    from src.domains.runtime.engine.waiting_claim import idle_threshold_seconds
+    return int(idle_threshold_seconds())
+
+
 def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = None,
                  no_session_timeout_seconds: int | None = None,
-                 idle_threshold_seconds: int = 900, limit: int = 100,
+                 idle_threshold_seconds: int | None = None, limit: int = 100,
                  now: float | None = None, org_id: str = "", personal_org: bool = True,
                  uname: str = "") -> dict:
     """Issue #4471：排队体检原语——「等待中任务时间线」+「空闲引擎」组合信号。
@@ -7946,6 +7956,9 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
             wait_threshold_seconds = _tw
         if no_session_timeout_seconds is None:
             no_session_timeout_seconds = _tn
+    # Issue #4471 复审 F1：idle 阈值同样取同源 env（显式参数仍可覆盖）。
+    if idle_threshold_seconds is None:
+        idle_threshold_seconds = idle_engine_threshold()
     out = {
         "generated_at": "",
         "wait_threshold_seconds": int(wait_threshold_seconds),
