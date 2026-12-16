@@ -40,6 +40,12 @@
 > `host_status` 的终态（`admin_required` / `repo_moved` / `repo_deleted` / `credential_denied`）
 > **优先于** `credential_missing` 展示：这些结论的下一步动作各不相同，不会被压平成
 > 「凭据未补全」。
+>
+> `host_status` 也**不再透出历史流程残留**：凭据事实齐备（`credential_complete=true`）时，
+> 早年写下的 `webhook_pending` / `partial` / `webhook_missing` / `bot_missing` 一律按「完整」
+> 下发（空串）。否则同一行会出现列表卡亮「!（半截托管）」而工作台说「Webhook 正常」的
+> 自相矛盾。真缺项的行由 `missing` 表达，信号不丢；缺项时的 `webhook_missing` / `bot_missing`
+> 仍原样保留（它们说得清缺什么），说不清的流程标记收成 `credential_missing`。
 
 > ⚠️ 不要把 `is_hosted=false` 当成「未托管」渲染：webhook 丢失/凭据失效时它同样是 false，但仓库仍在托管表中。用 `is_hosted` 当主结论会把「待修复」显示成「被解绑」。
 
