@@ -153,6 +153,17 @@ def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
                 continue
             if r.get("is_system") and code not in keep:
                 continue
+            if not r.get("is_system"):
+                try:
+                    caps = (authz_local.role_capabilities(code, org_id) or {}).get("items") or []
+                    domains = {str(c.get("domain") or "") for c in caps if c.get("domain")}
+                    r["role_domain"] = ("org" if domains == {"org"}
+                                        else "repo" if domains == {"repo"}
+                                        else "mixed" if domains else "empty")
+                except Exception:  # noqa: BLE001
+                    r["role_domain"] = "unknown"
+            else:
+                r["role_domain"] = "org" if code.startswith("org-") else "repo"
             items.append(r)
         return {"items": items}
 

@@ -2457,6 +2457,7 @@ function openAddMember() {
     .then(function (d) {
       customRoles.value = (d.items || []).filter(function (r) {
         return !r.is_system && String(r.org_id || '') === String(detailId.value)
+          && r.role_domain === 'org'
       })
     })
     .catch(function () { customRoles.value = [] })

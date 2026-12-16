@@ -57,7 +57,7 @@
               <tbody>
                 <tr v-for="r in roles" :key="r.code">
                   <td>{{ r.name_zh || r.code }} <code>{{ r.code }}</code></td>
-                  <td>{{ r.is_system ? '系统' : '自定义' }}</td>
+                  <td>{{ r.is_system ? '系统' : '自定义' }} · {{ r.role_domain === 'org' ? '组织级' : r.role_domain === 'repo' ? '仓库级' : '混合' }}</td>
                   <td>{{ r.version }}</td>
                   <td>
                     <button class="bt bt-s bt-o" @click="showRole(r.code)">详情</button>
@@ -327,7 +327,9 @@ const isPersonal = computed(() => !!currentOrg.value.is_personal)
 const orgDesc = computed(() => (currentOrg.value.name || currentOrg.value.slug || orgId.value) + (isPersonal.value ? ' · 个人空间' : ''))
 const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
 const grantRoles = computed(() => roles.value.filter((r) => {
-  if (!r.is_system) return true
+  if (!r.is_system) {
+    return grantKind.value === 'org' ? r.role_domain !== 'repo' : r.role_domain !== 'org'
+  }
   return grantKind.value === 'org' ? r.code.startsWith('org-') : r.code.startsWith('repo-')
 }))
 function onGrantKindChange() {
@@ -461,8 +463,14 @@ async function saveRole() {
 }
 async function removeRole(code) {
   if (!window.confirm('删除角色 ' + code + '？')) return
-  await call('DEL', '/authz/roles/' + encodeURIComponent(code) + '?org_id=' + encodeURIComponent(orgId.value))
+  let failed = ''
+  try {
+    await call('DEL', '/authz/roles/' + encodeURIComponent(code) + '?org_id=' + encodeURIComponent(orgId.value))
+  } catch (e) {
+    failed = e && (e.error_code || e.message) || '删除失败'
+  }
   await loadOrg()
+  if (failed) error.value = failed
 }
 async function showRole(code) {
   roleDetail.value = await call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
