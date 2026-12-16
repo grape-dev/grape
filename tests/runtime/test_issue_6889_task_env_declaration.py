@@ -195,3 +195,24 @@ def test_cloud_sandbox_reads_declaration_through_injected_reader(tmp_path):
     absent: dict = {}
     ted.apply_declared_env(absent, "/home/user/other", read_text=_reader)
     assert "PRACTICEHUB_DEV_AUTH" not in absent
+
+def test_custom_allow_registration_parses_both_forms_via_shared_path():
+    """CS1-14：dict/list 两种放行清单形态经同一解析函数；预检试算与登记序列化同源。"""
+    import json as _json
+    # dict 形态：既有映射保留，新键并入
+    env = {ted.CUSTOM_ENV_ALLOW_KEY: _json.dumps({"A": "1"}), "A": "1", "B": "2"}
+    ted._register_allow(env, ["B"])
+    assert _json.loads(env[ted.CUSTOM_ENV_ALLOW_KEY]) == {"A": "1", "B": "2"}
+    # list 形态：仅键名，值回落 env（历史兼容格式）
+    env2 = {ted.CUSTOM_ENV_ALLOW_KEY: _json.dumps(["A"]), "A": "a", "B": "b"}
+    ted._register_allow(env2, ["B"])
+    assert _json.loads(env2[ted.CUSTOM_ENV_ALLOW_KEY]) == {"A": "a", "B": "b"}
+    # 预检与登记同源：试算长度 == 登记后的序列化长度
+    env3 = {ted.CUSTOM_ENV_ALLOW_KEY: _json.dumps({"A": "1"}), "B": "2"}
+    size = ted._project_allow_size(env3, ["B"])
+    ted._register_allow(env3, ["B"])
+    assert size == len(env3[ted.CUSTOM_ENV_ALLOW_KEY])
+    # 非法形态回落空清单，不抛
+    env4 = {ted.CUSTOM_ENV_ALLOW_KEY: "not-json", "B": "2"}
+    ted._register_allow(env4, ["B"])
+    assert _json.loads(env4[ted.CUSTOM_ENV_ALLOW_KEY]) == {"B": "2"}

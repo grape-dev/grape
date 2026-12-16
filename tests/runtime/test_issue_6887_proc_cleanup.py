@@ -325,3 +325,46 @@ def test_dry_mode_counts_tree_and_writes_nothing(monkeypatch, tmp_path):
     finally:
         monkeypatch.setenv("SWEEPER_PROC_ORPHAN_MODE", "on")
         importlib.reload(_cleanup_mod)
+
+
+def test_on_mode_shares_one_proc_snapshot_across_candidates(monkeypatch, tmp_path):
+    """CS4-13（2026-12-16）：on 巡检单轮多候选只取一次 /proc 快照，
+    terminate_process_tree 逐候选收到共享 snapshot（不再逐候选全机扫描）。"""
+    import importlib
+    from src.domains.runtime.engine import cleanup as _cleanup_mod
+    from src.domains.runtime.engine import os_adapter
+    monkeypatch.setenv("SWEEPER_PROC_ORPHAN_MODE", "on")
+    monkeypatch.setenv("SWEEPER_PROC_ORPHAN_MIN_AGE_SECONDS", "0")
+    importlib.reload(_cleanup_mod)
+    snap_calls: list = []
+    seen_kwargs: list = []
+
+    def _snap():
+        snap_calls.append(1)
+        return [{"pid": 999999998, "ppid": 1, "pgid": 999999998},
+                {"pid": 999999999, "ppid": 1, "pgid": 999999999}]
+
+    def _terminate(pid, **kw):
+        seen_kwargs.append((pid, kw))
+        return {"killed": [pid]}
+
+    monkeypatch.setattr(os_adapter, "_proc_snapshot", _snap)
+    monkeypatch.setattr(os_adapter, "terminate_process_tree", _terminate)
+    monkeypatch.setattr(os_adapter, "task_workspace_processes",
+                        lambda root, exclude=None: {
+                            999999998: {"cwd": str(tmp_path),
+                                        "cmdline": "python3 -m pytest -q sleep 600",
+                                        "ppid": 1, "pgid": 999999998, "age": 3600},
+                            999999999: {"cwd": str(tmp_path),
+                                        "cmdline": "python3 -m pytest -q sleep 600",
+                                        "ppid": 1, "pgid": 999999999, "age": 3600}})
+    try:
+        result = _cleanup_mod._sweep_orphan_processes_once(str(tmp_path))
+        assert result["removed"] == 2
+        assert len(snap_calls) == 1, f"on 巡检单轮多候选只允许一次 /proc 快照，实际 {len(snap_calls)} 次 (CS4-13)"
+        assert seen_kwargs and all(kw.get("snapshot") for _p, kw in seen_kwargs), \
+            "terminate_process_tree 必须收到共享快照而不是自取"
+        assert len({id(kw["snapshot"]) for _p, kw in seen_kwargs}) == 1, "候选间应复用同一快照对象"
+    finally:
+        monkeypatch.setenv("SWEEPER_PROC_ORPHAN_MODE", "on")
+        importlib.reload(_cleanup_mod)

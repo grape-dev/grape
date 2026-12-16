@@ -757,7 +757,8 @@ def _signal_targets(targets, sig: int, *, group_leader: bool = False, pgid: int 
 
 def terminate_process_tree(pid: int, force: bool = False, *,
                            grace_seconds: float | None = None,
-                           workspace: str | None = None) -> dict:
+                           workspace: str | None = None,
+                           snapshot: dict | None = None) -> dict:
     """两级终止 pid 进程树，返回本轮事实 {killed, escaped, failed, escalated}。
 
     目标是进程组组长时 SIGTERM 发给整组，外加 cwd 反查出的组外逃逸进程；不是组长时信号
@@ -766,7 +767,9 @@ def terminate_process_tree(pid: int, force: bool = False, *,
     命令行标记认，认不全。
     grace_seconds 为 None 表示只发一次信号不等待，节奏交给调用方。
     killed 只含信号确实送达的 pid；发送失败进 failed——回收计数以「已发信号」为准会高估。
-    """
+    ``snapshot``（pid→info 索引）允许调用方复用本轮已有快照（CS4-13：单轮多候选
+    不再逐候选全量扫 /proc）；缺省时现场自取。快照偏旧只影响逃逸反查的完备性，
+    每轮巡检单次快照是既定口径。"""
     facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
     if not pid or pid <= 0:
         return facts
@@ -786,7 +789,7 @@ def terminate_process_tree(pid: int, force: bool = False, *,
     import signal as _sig
     import time as _time
     sig = _sig.SIGKILL if force else _sig.SIGTERM
-    snap = {info["pid"]: info for info in _proc_snapshot()}
+    snap = snapshot or {info["pid"]: info for info in _proc_snapshot()}
     pgid = (snap.get(pid) or {}).get("pgid")
     group_leader = bool(pgid) and pgid == pid
     facts["escaped"] = escaped_process_pids(pid, workspace=workspace, snapshot=snap)

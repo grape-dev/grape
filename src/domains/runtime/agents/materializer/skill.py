@@ -33,8 +33,14 @@ log = logging.getLogger(__name__)
 
 
 def _is_entry_rel(rel: str) -> bool:
-    """SKILL.md 入口判据唯一实现: 写入器与完备性判定共用, 防两份拷贝漂移。"""
-    return str(rel).strip().lstrip("./") == SKILL_MD_FILENAME
+    """SKILL.md 入口判据唯一实现: 写入器与完备性判定共用, 防两份拷贝漂移。
+
+    精确剥离 ``./`` 前缀（可重复），不再按字符集 lstrip——后者会把 ``.SKILL.md``、
+    ``../../SKILL.md`` 都认成入口（CS3-08 Suggestion 2026-12-16）。"""
+    v = str(rel).strip()
+    while v.startswith("./"):
+        v = v[2:]
+    return v == SKILL_MD_FILENAME
 
 
 class MaterializeStage:

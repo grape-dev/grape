@@ -245,3 +245,14 @@ def test_bound_skill_without_payload_only_leaves_trace():
     assert "_skill_materialize" not in task
     assert progress.stages[-1][0] == "skill_materialize_fail"
     assert out == "dir=/home/user/.grape-assets/skills"
+
+def test_entry_predicate_rejects_dotfile_and_parent_paths():
+    """CS3-08 Suggestion（2026-12-16）：入口判据精确剥离 ``./`` 前缀，
+    ``.SKILL.md`` / ``../../SKILL.md`` 不再被字符集 lstrip 误判成入口。"""
+    from src.domains.runtime.agents.materializer import skill as _skill_mod
+    assert _skill_mod._is_entry_rel("SKILL.md")
+    assert _skill_mod._is_entry_rel("./SKILL.md")
+    assert _skill_mod._is_entry_rel("  ./SKILL.md ")
+    assert not _skill_mod._is_entry_rel(".SKILL.md")
+    assert not _skill_mod._is_entry_rel("../../SKILL.md")
+    assert not _skill_mod._is_entry_rel("docs/SKILL.md")

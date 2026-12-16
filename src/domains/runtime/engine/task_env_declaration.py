@@ -191,20 +191,30 @@ def platform_env_defaults() -> dict:
     return {WEB_SERVER_TIMEOUT_KEY: str(web_server_timeout_ms())}
 
 
-def _project_allow_size(env: dict, names, _values: dict | None = None) -> int:
-    """试算: 若把 names 登记进放行清单, 序列化后多长。只算不写(整批拒绝的预检)。
+def _custom_allow_map(env: dict) -> dict:
+    """读取放行清单的两种历史形态并归一为 name→value 映射（CS1-14 单一真源）。
 
-    ``_values`` 供「键尚未写入 env」时的真实取值(items 合成结果), 缺省回落 env。"""
+    - dict 形态：name→value 映射原样保留；
+    - list 形态：仅键名，值回落当前 env（历史兼容格式）。
+    预检试算与真实登记共用本函数，防两处口径漂移。
+    """
     raw = env.get(CUSTOM_ENV_ALLOW_KEY) or ""
-    allow: dict = {}
     try:
         parsed = json.loads(raw) if raw else []
     except (TypeError, ValueError):
         parsed = []
     if isinstance(parsed, dict):
-        allow = {str(k): v for k, v in parsed.items() if k}
-    elif isinstance(parsed, list):
-        allow = {str(k): env.get(str(k), "") for k in parsed if k}
+        return {str(k): v for k, v in parsed.items() if k}
+    if isinstance(parsed, list):
+        return {str(k): env.get(str(k), "") for k in parsed if k}
+    return {}
+
+
+def _project_allow_size(env: dict, names, _values: dict | None = None) -> int:
+    """试算: 若把 names 登记进放行清单, 序列化后多长。只算不写(整批拒绝的预检)。
+
+    ``_values`` 供「键尚未写入 env」时的真实取值(items 合成结果), 缺省回落 env。"""
+    allow = _custom_allow_map(env)
     _src = _values if _values is not None else env
     allow.update({str(name): _src.get(str(name), env.get(str(name), "")) for name in names if name})
     return len(json.dumps(allow, ensure_ascii=False))
@@ -216,16 +226,7 @@ def _register_allow(env: dict, names) -> None:
     hermes 等 ACP 后端的子进程只收 ``GRAPE_*``/``REPO_*`` 上下文键与清单内键，声明变量
     不带这两个前缀，未登记就停在父进程 env 里、webServer 子进程读不到。
     """
-    raw = env.get(CUSTOM_ENV_ALLOW_KEY) or ""
-    allow: dict = {}
-    try:
-        parsed = json.loads(raw) if raw else []
-    except (TypeError, ValueError):
-        parsed = []
-    if isinstance(parsed, dict):
-        allow = {str(k): v for k, v in parsed.items() if k}
-    elif isinstance(parsed, list):
-        allow = {str(k): env.get(str(k), "") for k in parsed if k}
+    allow = _custom_allow_map(env)
     allow.update({str(name): env.get(str(name), "") for name in names if name})
     _serialized = json.dumps(allow, ensure_ascii=False)
     if len(_serialized) > MAX_DECLARED_SERIALIZE_CHARS:
