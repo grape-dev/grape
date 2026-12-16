@@ -5273,7 +5273,7 @@ def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WIN
         with db_lock:
             _c = _rt_db.cursor()
             _rows = _c.execute(
-                f"SELECT seq, result, {_fi_col}, cascade_reason FROM events "
+                f"SELECT seq, result, {_fi_col}, cascade_reason, status FROM events "
                 f"WHERE status IN ({_ph}) AND cascade_reason=? AND completed_at>=? "
                 "ORDER BY seq DESC LIMIT ?",
                 (*_statuses, _cascade.REASON_SYNTHESIZED, _cutoff,
@@ -5290,7 +5290,7 @@ def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WIN
         from src.domains.runtime.agents.failure_info import parse_failure_info
     except Exception:
         parse_failure_info = None
-    for _seq, _result, _fi_raw, _reason in _rows or ():
+    for _seq, _result, _fi_raw, _reason, _event_status in _rows or ():
         _info = (parse_failure_info(_fi_raw) if parse_failure_info else {}) or {}
         if _cascade.is_lock_aborted_compensation(result_text=_result or "",
                                                  failure_info=_info):
@@ -5298,7 +5298,7 @@ def audit_sourceless_cascade_compensations(window_hours: int = CASCADE_AUDIT_WIN
             continue
         if _cascade.is_sourceless_compensation(
                 result_text=_result or "", cascade_reason=_reason or "",
-                failure_info=_info):
+                failure_info=_info, task_status=_event_status or ""):
             _seqs.append(int(_seq))
     _cascade_metrics.set_sourceless(len(_seqs))
     with _SOURCELESS_ALERTED_LOCK:
@@ -5818,6 +5818,8 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
             _comp_reason = _cascade.FAILURE_PHASE_CASCADE_CONVERGE
         elif failure_phase:
             _comp_reason = failure_phase
+        elif _task_status == "cancelled":
+            _comp_reason = "cancelled"
         elif _orig_stall.get("stalled"):
             _comp_reason = str(_orig_stall.get("reason") or ERROR_KIND_NO_PROGRESS_HANG)
         else:
@@ -6176,6 +6178,7 @@ def converge_event_to_task(task_id: str) -> dict:
                 triggered_by=_cascade.TRIGGER_CONVERGE_EVENT,
                 task_result_text=task.get("result_text") or "",
                 task_id=task_id,
+                failure_phase=("cancelled" if (_task_status or "").strip() == "cancelled" else ""),
                 finish_reason=_terms["finish_reason"],
                 stalled=_terms["stalled"],
                 ignore_backoff=True))
@@ -6603,6 +6606,8 @@ def _update_task_status_once(task_id, status, **kw):
                             terminal_fields,
                         )
                         _phase = str(kw.get("failure_phase") or "").strip()
+                        if not _phase and str(status or "").strip().lower() == "cancelled":
+                            _phase = "cancelled"
                         _phase_info = {"phase": _phase} if _phase else None
                         _terms = terminal_fields(
                             status=status, exit_code=kw.get("exit_code"),
@@ -6708,7 +6713,7 @@ _REQUEUE_GUARD_CODES = (FORCE_REQUEUE_CODE, QUEUE_REQUEUE_CODE)
 
 
 def cancel_task(task_id):
-    update_task_status(task_id, "cancelled")
+    update_task_status(task_id, "cancelled", cancel_origin="user")
     if _SKIP_TAKEOVER_ABORT_ON_CANCEL.get():
         return
     try:

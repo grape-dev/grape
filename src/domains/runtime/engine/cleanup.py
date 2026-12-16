@@ -1020,6 +1020,9 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                     _st, _ec, _tid = terminal_by_seq[s]
                     _out = _cascade_event_terminal(
                         _c2, s, _st, exit_code=_ec, task_id=_tid,
+                        failure_phase=("cancelled"
+                                       if str(_st or "").strip() == "cancelled"
+                                       else ""),
                         triggered_by=_cascade.TRIGGER_SWEEPER)
                     if _out is CASCADE_SKIPPED:
                         log.debug(f"sweeper: seq={s} cascade skipped (backoff or active "
@@ -1064,6 +1067,9 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                     _outcome = _cascade_event_terminal(
                         _fc, s, _rows[-1][0], exit_code=_rows[-1][1],
                         task_id=_rows[-1][2], ignore_backoff=True,
+                        failure_phase=("cancelled"
+                                       if str(_rows[-1][0] or "").strip() == "cancelled"
+                                       else ""),
                         triggered_by=_cascade.TRIGGER_SWEEPER)
                 if _outcome is CASCADE_SKIPPED:
                     log.debug(f"sweeper: seq={s} cascade skipped, retry next round")

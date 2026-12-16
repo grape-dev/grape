@@ -79,6 +79,7 @@ PHASE_LABELS = {
 
 DEFAULT_ERROR_TYPE = "UnclassifiedFailure"
 DEFAULT_MESSAGE = "任务异常中断，未捕获到原始报错"
+CANCELLED_MESSAGE = "任务已取消，没有失败回报"
 
 ENGINE_START_FAILURE_ERROR_TYPE = "EngineStartFailure"
 ENGINE_START_FAILURE_MESSAGE = (
@@ -1974,8 +1975,11 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
     - 原始证据缺失 → 用 ``last_known_event`` + 阶段 + 终态三元组组成 ``alternative_evidence``，
       message 保留「原始回报丢失」标记并附带替代证据；任务已终态而事件仍活跃且无证据时
       判为无进展挂起（``NoProgressHang``）；
+    - 取消终态例外：取消本就没有失败回报，不标记缺失、不写「原始回报丢失」（Issue #7102）；
     - 两种情况都附加 ``last_known_event`` 与 ``original_task_id`` / ``original_event_seq``。
     """
+    _task_status = (task_status or "").strip()
+    _cancelled = _task_status == "cancelled"
     _errs = normalize_task_errors(errors)
     _task_result = str(result or "").strip()
     # 结构化 errors 条目（dict）需转成可读文本再归因，否则 str(dict) 会把
@@ -2014,7 +2018,7 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
     if isinstance(last_known_event, dict):
         _lke_status = str(last_known_event.get("status") or "").strip()
     _evidence = _original_error_evidence(_errs_attrib, _task_result)
-    _missing = not _evidence
+    _missing = not _evidence and not _cancelled
     if _missing and original_stalled is None and not _stalled:
         # 原任务已终态、事件却仍在活跃态且无任何错误/结论：没有任何回报，只能按
         # 无进展挂起（回报丢失）归因，而不是猜成某类进程退出。
@@ -2090,7 +2094,8 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
             stalled=_stalled, finish_reason=original_finish_reason,
             terminal=original_terminal, exit_code=exit_code, stall=_stall)
         info["alternative_evidence"] = _evidence_map
-        info["message"] = _alternative_evidence_message(info, _evidence_map)
+        info["message"] = (CANCELLED_MESSAGE if _cancelled
+                           else _alternative_evidence_message(info, _evidence_map))
         if _stalled and isinstance(_stall, dict) and _stall:
             _detail = {k: v for k, v in _stall.items()
                        if k != "stalled" and v is not None}
