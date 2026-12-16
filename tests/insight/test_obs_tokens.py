@@ -33,7 +33,7 @@ def _setup():
 
 
 def _mk(task_id, engine_id=1, issue_id="#1", stage="vod", minutes_ago=30, inp=100, out=50,
-        cache_r=10, cache_w=5, reason=7, run_kind="task", ts=None):
+        cache_r=10, cache_w=5, reason=7, run_kind="task", ts=None, repo=REPO):
     from src.kernel.session_manager import db, db_lock
     when = ts or (NOW - timedelta(minutes=minutes_ago)).isoformat()
     with db_lock:
@@ -42,7 +42,7 @@ def _mk(task_id, engine_id=1, issue_id="#1", stage="vod", minutes_ago=30, inp=10
                   " agent_type, engine_id, user_id, run_kind, run_id, created_at,"
                   " input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,"
                   " reasoning_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (f"t:{task_id}:{minutes_ago}", task_id, 1, "report", REPO, stage,
+                  (f"t:{task_id}:{minutes_ago}", task_id, 1, "report", repo, stage,
                    engine_id, UID, run_kind, task_id if run_kind == "task" else task_id,
                    when, inp, out, cache_r, cache_w, reason))
         db.commit()
@@ -98,7 +98,7 @@ def test_fetch_scope_repos_pages_full_window():
     """带 repo_keys 谓词的分页路径同样取尽窗口、且只回该仓的行。"""
     for i in range(3):
         _mk(f"t_tok_sc{i}", engine_id=1, minutes_ago=30)
-    _mk("t_tok_other", engine_id=1, minutes_ago=30)  # 另一仓（REPO 外）
+    _mk("t_tok_other", engine_id=1, minutes_ago=30, repo="gitcode:org/tok-y")  # 另一仓
     start, end = NOW - timedelta(hours=1), NOW
     rows = T._fetch(start, end, repo_keys=[REPO], limit=2)
     assert len(rows) == 3 and all(r["repo_key"] == REPO for r in rows), rows
