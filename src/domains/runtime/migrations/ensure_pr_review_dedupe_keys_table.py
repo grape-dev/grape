@@ -51,17 +51,36 @@ _PAYLOAD_FIELD = "_pr_review_dedupe_keys"
 _CLAIM_TOKEN_FIELD = "_pr_review_dedupe_claim_token"
 
 
+def _utc_naive(raw) -> str:
+    """把 events.created_at 的存储墙钟归一为账本表口径的 UTC naive 字符串。
+
+    账本表 created_at 由事件写入侧以 UTC naive 写入（_utc_now_str），查询 cutoff
+    同样是 UTC naive；而 events.created_at 在 MySQL 下是 CST 墙钟（见
+    src/kernel/time_utils.py）。回填原样搬运会让 MySQL 下这些行在 UTC cutoff 下
+    多算约 8h，偏离查询窗口。normalize_event_time 按后端语义补时区后转 UTC。
+    """
+    from datetime import datetime, timezone
+    from src.kernel.time_utils import normalize_event_time
+
+    iso = normalize_event_time(raw)
+    try:
+        return datetime.fromisoformat(iso).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return iso
+
+
 def _register_recent_keys(c) -> int:
     """把近窗口 events payload 里的去重键回填进新表（同键取最新事件行）。
 
-    只扫时间窗内的行（数量受窗口约束），不触碰更早的历史。同键按 seq 升序
-    覆盖，终表保留窗口内最新登记事件的 seq / claim_token，与旧查询
-    ``ORDER BY seq DESC`` 取最新命中的口径一致。
+    只扫时间窗内的行（数量受窗口约束），不触碰更早的历史。cutoff 用
+    db_now_str 按存储层口径生成，与 events.created_at（MySQL=CST 墙钟 /
+    SQLite=UTC）对齐；写入前再把 created_at 归一到 UTC naive，与账本表/查询
+    cutoff 同形。同键按 seq 升序覆盖，终表保留窗口内最新登记事件的
+    seq / claim_token，与旧查询 ``ORDER BY seq DESC`` 取最新命中的口径一致。
     """
-    from datetime import datetime, timezone, timedelta
+    from src.kernel.time_utils import db_now_str
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=_BACKFILL_WINDOW_SECONDS)
-              ).strftime("%Y-%m-%d %H:%M:%S")
+    cutoff = db_now_str(-_BACKFILL_WINDOW_SECONDS)
     try:
         rows = c.execute(
             "SELECT seq, repo_key, payload, created_at FROM events "
@@ -91,7 +110,7 @@ def _register_recent_keys(c) -> int:
                 "ON CONFLICT(repo_key, dedupe_key) DO UPDATE SET "
                 "event_seq=excluded.event_seq, claim_token=excluded.claim_token, "
                 "created_at=excluded.created_at",
-                (repo_key, key, int(seq), token, created_at or ""))
+                (repo_key, key, int(seq), token, _utc_naive(created_at) if created_at else ""))
             registered += 1
     return registered
 

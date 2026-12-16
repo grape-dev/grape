@@ -525,6 +525,17 @@ class TestPRReviewDedupeUnit:
         assert "json.loads" not in src, src
         assert "grape_t_pr_review_dedupe_keys" in src, src
 
+    def test_backfill_normalizes_events_created_at_to_utc(self):
+        """Issue #7083：回填把 events 存储墙钟归一为账本表 UTC naive。
+
+        MySQL 下 events.created_at 是 CST 墙钟；若原样搬运，UTC 查询 cutoff 会把
+        窗口放大 ~8h。模拟 mysql 后端，校验 CST 墙钟被转回同一时刻的 UTC naive。
+        """
+        from src.domains.runtime.migrations import ensure_pr_review_dedupe_keys_table as m
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
+            out = m._utc_naive("2026-01-01 20:00:00")
+        assert out == "2026-01-01 12:00:00", out
+
     def test_append_event_registers_key_once_and_query_hits_latest(self):
         """Issue #7083：事件落库同事务登记账本；同键重复幂等且以最新登记事件为准。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
