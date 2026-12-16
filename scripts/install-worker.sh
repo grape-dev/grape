@@ -978,29 +978,57 @@ _install_grape_online() {
 }
 # 随包轮子发行名不定（`grape` 或 `grape_cli`），按文件路径安装可避开名字/glob 不匹配。
 # Issue #7034：低于部署门的随包轮子不得静默装入——低于下限只告警并回落在线。
+# 包内可能同时带多个 grape 轮子（重建残留 / 人工落轮），装入哪个不得取决于 glob 顺序。
 # 门禁值与 src/kernel/cli_version.py 同源，由 scripts/check_runtime_baseline.py 校验一致性。
 GRAPE_CLI_MIN_VERSION="0.3.4"
-_grape_wheel_above_floor() {  # $1 = wheel 文件；版本 >= 下限返回 0
-  "$VENV/bin/python" - "$1" "$GRAPE_CLI_MIN_VERSION" <<'PY'
+# >>> bundled-grape-wheel-pick:begin（tests/kernel/test_install_worker_grape_wheel_pick.py 抽取执行，勿改标记）
+_grape_wheel_pick() {  # 输出 `PICK<TAB>path`（版本最高的过门轮子）与 `BELOW|UNPARSED<TAB>name`
+  "$VENV/bin/python" - "$GRAPE_CLI_MIN_VERSION" "$@" <<'PY'
 import re, sys
-name, floor = sys.argv[1], sys.argv[2]
-m = re.match(r"^(?:grape|grape_cli)-(\d+(?:\.\d+)*)-", name.rsplit("/", 1)[-1], re.I)
-if not m:
-    sys.exit(1)
-cur = tuple(int(p) for p in m.group(1).split("."))
-base = tuple(int(p) for p in floor.split("."))
-w = max(len(cur), len(base))
-sys.exit(0 if cur + (0,) * (w - len(cur)) >= base + (0,) * (w - len(base)) else 1)
+
+floor = tuple(int(p) for p in sys.argv[1].split("."))
+
+
+def key(ver, width):
+    return ver + (0,) * (width - len(ver))
+
+
+best = None
+best_key = ()
+for path in sys.argv[2:]:
+    name = path.rsplit("/", 1)[-1]
+    m = re.match(r"^(?:grape|grape_cli)-(\d+(?:\.\d+)*)-", name, re.I)
+    if not m:
+        print("UNPARSED\t" + name)
+        continue
+    ver = tuple(int(p) for p in m.group(1).split("."))
+    width = max(len(ver), len(floor), len(best_key))
+    if key(ver, width) < key(floor, width):
+        print("BELOW\t" + name)
+        continue
+    if best is None or key(ver, width) > key(best_key, width):
+        best, best_key = path, ver
+if best:
+    print("PICK\t" + best)
 PY
 }
+# <<< bundled-grape-wheel-pick:end
 _GRAPE_WHEEL=""
+_grape_wheels=()
 for _w in "$INSTALL_DIR"/wheels/grape*.whl; do
   [ -f "$_w" ] || continue
-  if _grape_wheel_above_floor "$_w"; then
-    _GRAPE_WHEEL="$_w"; break
-  fi
-  log "WARN toolchain: bundled grape wheel $(basename "$_w") 低于 $GRAPE_CLI_MIN_VERSION，拒绝离线装入"
+  _grape_wheels+=("$_w")
 done
+if [ ${#_grape_wheels[@]} -gt 0 ]; then
+  while IFS=$'\t' read -r _kind _wpath; do
+    [ -n "$_kind" ] || continue          # 解析进程无输出（venv python 不可用）→ 空行，不算诊断
+    case "$_kind" in
+      PICK)  _GRAPE_WHEEL="$_wpath" ;;
+      BELOW) log "WARN toolchain: bundled grape wheel $_wpath 低于 $GRAPE_CLI_MIN_VERSION，拒绝离线装入" ;;
+      *)     log "WARN toolchain: bundled wheel $_wpath 版本不可解析，跳过离线装入" ;;
+    esac
+  done <<< "$(_grape_wheel_pick "${_grape_wheels[@]}" 2>/dev/null)"
+fi
 if [ -n "$_GRAPE_WHEEL" ]; then
   if "$PIP_CMD" install -q --no-index --find-links "$INSTALL_DIR/wheels" "$_GRAPE_WHEEL" 2>/dev/null; then
     chmod +x "$VENV/bin/grape" 2>/dev/null || true
