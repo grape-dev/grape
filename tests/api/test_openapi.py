@@ -647,7 +647,7 @@ EXPECTED_PUBLIC = {
     "repos_sre_merge_exempt_get": ("get", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_sre_merge_exempt_set": ("put", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_host_user_bind": ("put", "/api/repos/{owner}/{repo_name}/host-user"),
-    # dev 侧新增端点漏登记（合入后本机与 CI 都红）：内测申请校验已绑定身份的回显
+    # 内测申请：校验已绑定身份的回显（GET，返回该账号已绑定的 VCS 身份列表）
     "auth_beta_apply_verified_identities": (
         "get", "/api/auth/beta-apply/verified-identities"),
     # Issue #7037：设置页「仓库接入」两动作 + 用我的账号重新托管

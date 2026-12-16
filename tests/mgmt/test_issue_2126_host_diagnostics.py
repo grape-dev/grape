@@ -22,8 +22,9 @@ def _purge_diagnose_rows():
         c = db.cursor()
         try:
             c.execute("DELETE FROM managed_repos WHERE repo_key LIKE 'gitcode:diagnose/%'")
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001 - 表未就绪时清库失败不阻断用例
+            # 静默 pass 会让「没清掉」和「没行」看起来一样：留一行日志便于排查残留。
+            print(f"[diagnostics fixture] purge skipped: {e}")
         db.commit()
 
 
