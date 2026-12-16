@@ -66,7 +66,10 @@ def repo_credential_guard_code() -> str:
 def require_repo_credentials_complete(
         repo_key: str, action_label: str = "", user=None,
         allow_incomplete_credentials: bool = False) -> None:
-    """写仓动作前置：缺项且未显式豁免时抛 409 REPO_CREDENTIAL_INCOMPLETE。
+    """写仓动作前置：缺**推送凭据**且未显式豁免时抛 409 REPO_CREDENTIAL_INCOMPLETE。
+
+    判据与动作实际需要对齐：webhook / 验签密钥缺失不拦（那是平台收事件的能力，
+    不影响写仓）。detail 里 ``missing_fields`` 是阻断项、``repo_missing_fields`` 是全量缺项。
 
     豁免走 ``allow_incomplete_credentials``（不是派发门禁的 ``force``）：只有明确的
     人工动作、且调用方身份是平台管理员时才真正放行，并写审计。

@@ -60,7 +60,7 @@ RESULT_REPO_DELETED = "repo_deleted"
 RESULT_CREDENTIAL_REJECTED = "credential_rejected"
 
 RESULT_MESSAGES = {
-    RESULT_NO_ADMIN: ("平台账号不是该仓库管理员，需用仓库管理员的账号重新托管"),
+    RESULT_NO_ADMIN: "平台账号不是该仓库管理员，需用仓库管理员的账号重新托管",
     RESULT_REPO_MOVED: "仓库已转移或改名，请按新地址重新托管",
     RESULT_REPO_DELETED: "仓库已删除，由仓库所有者显式解除托管",
     RESULT_CREDENTIAL_REJECTED: "凭据被上游拒绝（已过期或已撤销），请重新绑定凭据",
