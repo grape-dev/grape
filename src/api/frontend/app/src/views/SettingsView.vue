@@ -45,16 +45,13 @@
             </ul>
           </template>
           <div v-if="missingFields.length || adminRequired" class="sv__actions">
-            <button class="bt bt-p" :disabled="actionRunning" @click="rebuildWebhook">
+            <!-- Issue #7037：用户只点一次。重建 webhook / 生成验签密钥 / 用我的账号托管
+                 都是中间步骤，由前端按顺序自动走完，不再摊成三个按钮让人选。 -->
+            <button class="bt bt-p" :disabled="actionRunning" @click="repairHosting">
               {{ actionRunning ? t('settings.host.action_running')
-                               : t('settings.host.action_rebuild_webhook') }}
+                               : t('settings.host.action_repair_all') }}
             </button>
-            <button class="bt" :disabled="actionRunning" @click="generateSignatureSecret">
-              {{ t('settings.host.action_generate_secret') }}
-            </button>
-            <button class="bt" :disabled="actionRunning" @click="rehostWithMe">
-              {{ t('settings.host.action_rehost_self') }}
-            </button>
+            <p class="ts t2 sv__repair-hint">{{ t('settings.host.action_repair_hint') }}</p>
           </div>
         </div>
         <div class="cd">
@@ -303,31 +300,37 @@ function _reloadRepoData() {
       loaded.value = true
     })
 }
-function _runRepoAction(suffix) {
+// Issue #7037：一键修复。用户只点一次，两步都在这一个动作里：
+//   ① webhook/rebuild —— 平台用已有令牌链（托管人 → 平台列 → rc → bot）重建 hook 并生成验签密钥；
+//   ② rehost —— ①没修好时，用「我」自己的令牌重建 hook 并把「我」设为托管人（推送凭据=我的令牌）。
+// 两步都失败才把最后一条人话原因抛给用户（如「本仓托管人是 X，需仓库管理员授权」）。
+function _errText(e) {
+  const det = (e && (e.detail || {})) || {}
+  return det.message || det.error_message || (e && e.message) || ''
+}
+function repairHosting() {
   if (!repo.value || actionRunning.value) return
   actionRunning.value = true
-  G.API.post(_actionUrl(suffix), {})
+  const errs = []
+  G.API.post(_actionUrl('webhook/rebuild'), {})
+    .catch((e) => { errs.push(_errText(e)); return null })
+    .then((d) => {
+      if (d && Array.isArray(d.missing) && !d.missing.length) return d
+      return G.API.post(_actionUrl('rehost'), {}).catch((e) => { errs.push(_errText(e)); return null })
+    })
     .then((d) => {
       actionRunning.value = false
-      G.app.showToast(t('settings.host.action_ok'))
-      if (d && d.missing && d.missing.length)
-        G.app.showToast(t('settings.host.action_still_missing'), 'warning')
       _reloadRepoData()
+      if (d && Array.isArray(d.missing) && d.missing.length) {
+        G.app.showToast(t('settings.host.action_still_missing'), 'warning')
+        return
+      }
+      if (!d) {
+        G.app.showToast(errs[errs.length - 1] || t('settings.host.action_failed'), 'warning')
+        return
+      }
+      G.app.showToast(t('settings.host.action_ok'))
     })
-    .catch((e) => {
-      actionRunning.value = false
-      const det = (e && (e.detail || {})) || {}
-      G.app.showToast(det.message || t('settings.host.action_failed'), 'warning')
-    })
-}
-function rebuildWebhook() {
-  _runRepoAction('webhook/rebuild')
-}
-function generateSignatureSecret() {
-  _runRepoAction('webhook/secret')
-}
-function rehostWithMe() {
-  _runRepoAction('rehost')
 }
 
 // 同名仓跨平台隔离小工具：currentRepo 的带前缀 repo_key / 平台，供仓库级接口精确定位

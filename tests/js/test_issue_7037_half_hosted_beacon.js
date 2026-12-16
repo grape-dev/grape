@@ -1,5 +1,5 @@
 /*
- * Issue #7037 — 半截托管感叹号信标 + 设置页「仓库接入」三动作
+ * Issue #7037 — 半截托管感叹号信标 + 设置页「仓库接入」单一修复动作
  *
  * 运行：node tests/js/test_issue_7037_half_hosted_beacon.js
  *
@@ -7,7 +7,7 @@
  *   1. 半截托管卡片挂感叹号信标；点击写入 currentRepo 后跳设置页；
  *   2. 信标渲染条件复用 isHalfHosted，并覆盖后端终态 admin_required；
  *   3. 设置页按 credential_missing_fields 渲染缺失清单；
- *   4. 设置页三个动作齐全：重建 webhook / 生成验签密钥 / 用我的账号重新托管；
+ *   - 设置页把修复收成一个按钮（先平台自愈、再用我的账号托管），不再让人挑；
  *   5. 动作接口落在 /repos/{owner}/{name}/webhook/rebuild|webhook/secret|rehost；
  *   6. zh/en 新增词条两侧齐备且键集合一致；
  *   7. credential-health 常量声明 admin_required（不写裸字面量）。
@@ -76,13 +76,19 @@ check('设置页按缺失清单渲染', function () {
   assert.ok(/settings\.host\.missing_/.test(fn), '缺失项按统一词条映射');
 });
 
-check('设置页三个动作齐全且接口路径正确', function () {
-  for (const k of ['action_rebuild_webhook', 'action_generate_secret', 'action_rehost_self']) {
-    assert.ok(SETTINGS.includes("t('settings.host." + k + "')"), '缺少动作词条 ' + k);
-  }
-  assert.ok(/_runRepoAction\('webhook\/rebuild'\)/.test(SETTINGS), '重建 webhook 路径');
-  assert.ok(/_runRepoAction\('webhook\/secret'\)/.test(SETTINGS), '生成验签密钥路径');
-  assert.ok(/_runRepoAction\('rehost'\)/.test(SETTINGS), '用我的账号重新托管路径');
+check('修复只暴露一个按钮，两步编排在同一个动作里', function () {
+  assert.ok(SETTINGS.includes("t('settings.host.action_repair_all')"), '应有「一键修复托管」主按钮');
+  assert.ok(!/action_rebuild_webhook|action_generate_secret|action_rehost_self/.test(SETTINGS),
+    '三个分步按钮必须收掉——用户不该自己挑点哪个');
+  assert.ok(!/@click="rebuildWebhook"|@click="generateSignatureSecret"|@click="rehostWithMe"/.test(SETTINGS),
+    '分步动作的点击入口必须删除');
+  const fn = funcBody(SETTINGS, 'repairHosting');
+  assert.ok(/webhook\/rebuild/.test(fn), '第一步：重建 webhook（含验签密钥）');
+  assert.ok(/rehost/.test(fn), '第二步：用我的账号重新托管');
+  assert.ok(fn.indexOf('webhook/rebuild') < fn.indexOf("'rehost'"),
+    '顺序必须先平台自愈、再绑定我的账号（不能上手就改托管人）');
+  assert.ok(/missing/.test(fn) && /action_still_missing/.test(fn), '仍缺项要如实回执');
+  assert.ok(/action_repair_hint/.test(SETTINGS), '主按钮下应有一行人话说明它做了什么');
   const url = funcBody(SETTINGS, '_actionUrl');
   assert.ok(/\/repos\//.test(url) && /suffix/.test(url), '动作 URL 应按仓库拼装');
 });
@@ -96,8 +102,8 @@ check('需管理员授权在设置页显性呈现', function () {
 check('zh/en 词条两侧齐备且键集合一致', function () {
   const need = ['repo_access_title', 'missing_title', 'missing_webhook',
     'missing_webhook_secret', 'missing_push_credential', 'admin_required',
-    'action_rebuild_webhook', 'action_generate_secret', 'action_rehost_self',
-    'action_running', 'action_ok', 'action_failed'];
+    'action_repair_all', 'action_repair_hint',
+    'action_running', 'action_ok', 'action_failed', 'action_still_missing'];
   for (const k of need) {
     assert.ok(k in ZH.host, 'zh settings.host 应有 ' + k);
     assert.ok(k in EN.host, 'en settings.host 应有 ' + k);
@@ -134,4 +140,4 @@ check('主结论按「托管行存在」判定，半截托管不再渲染成未�
     '统计与「只看已托管」过滤同口径');
 });
 
-console.log('\nIssue #7037 半截托管信标/三动作断言全部通过 (' + passed + ' checks)');
+console.log('\nIssue #7037 信标/设置页单一修复动作断言全部通过 (' + passed + ' checks)');
