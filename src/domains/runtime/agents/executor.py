@@ -1070,10 +1070,16 @@ _RUNTIME_CONTRACT_ENV = (
 # Issue #3905：issue 任务的三变量（DEVOPS_EVENT_TYPE 恒有值，不参与「全缺」判定）
 _RUNTIME_CONTRACT_ISSUE_VARS = ("ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH")
 
-# Issue #6664：PR 事件任务的必需变量集——去掉 GRAPE_ISSUE_ID。PR 订阅用 `#pr_*` 伪号
-# 承载审核点（无 issue 表卡片主键），GRAPE_ISSUE_ID 为空是合法状态；其余变量仍按原口径校验。
+# Issue #6664：PR 事件卸载掉了 GRAPE_ISSUE_ID——PR 订阅以 `#pr_*` 伪号或无 Issue 的
+# 派发标记（GRAPE_PR_TICKET_ID / ISSUE_NUMBER_MISSING）承载审核点，没有 issue 表卡片主键。
 _RUNTIME_CONTRACT_PR_EVENT_ENV = tuple(
     _v for _v in _RUNTIME_CONTRACT_ENV if _v != "GRAPE_ISSUE_ID")
+_RUNTIME_CONTRACT_CHAT_ENV = ("DEVOPS_EVENT_TYPE", "ACCOUNT")
+_RUNTIME_CONTRACT_SCOPE_ENV = {
+    "non_issue": _RUNTIME_CONTRACT_CHAT_ENV,
+    "pr_event": _RUNTIME_CONTRACT_PR_EVENT_ENV,
+    "issue": _RUNTIME_CONTRACT_ENV,
+}
 
 # 连续「三变量全缺」的告警阈值：单条任务缺变量只是 WARNING（24h 949 条淹没在噪声里），
 # 连续 N 次全缺说明派发侧整条链路丢 env（正是 #3905 的生产形态），必须升级为 ERROR。
@@ -1198,33 +1204,27 @@ def _runtime_contract_scope(env: dict, event_type: str, agent_type: str = "",
     Issue #6299：改为**显式** ``agent_type``（+ 标签前缀/事件类型）分级，不再用
     「env 里是否带 ISSUE_NUMBER」推断是否为 Issue 域——派发侧丢号时会把 issue 任务
     误降为 chat 域，形成假阴性。chat / autopilot 仅校验 DEVOPS_EVENT_TYPE + ACCOUNT；
-    其它 / 未知 agent_type 回退原有「Issue 上下文或事件类型」判据，兼容旧标签。
-
-    Issue #6664：PR 事件（``pull_request_*`` / ``note_hook_pr``）在没有数字 issue
-    卡片主键且未标记解析失败时，只从必需集移除 GRAPE_ISSUE_ID，其余变量照常校验。
+    其它 / 未知 agent_type 走 Issue 必需集，兼容旧标签。
     """
     _et = (event_type or "").strip().lower()
     _at = (agent_type or "").strip().lower()
     _lk = (label_kind or "").strip().lower()
-    if _at == "chat" or _lk == "chat" or _et == "chat" \
-            or _at.startswith("autopilot") or _lk.startswith("autopilot") \
-            or _et.startswith("autopilot"):
-        return ("DEVOPS_EVENT_TYPE", "ACCOUNT")
-    # Issue #6664：PR 事件（pull_request_* / note_hook_pr）且没有数字 issue 卡片主键时，
-    # GRAPE_ISSUE_ID 不是合法必需项——PR 订阅用 `#pr_*` 伪号承载，本就无卡片 id。
-    # 关联 Issue 解析失败（GRAPE_ISSUE_ID_RESOLVE_FAILED=1）说明确有真实 Issue，仍照常校验。
-    if (_et.startswith("pull_request") or _et.startswith("note_hook_pr")) \
-            and not str(env.get("GRAPE_ISSUE_ID") or "").strip() \
-            and not str(env.get("GRAPE_ISSUE_ID_RESOLVE_FAILED") or "").strip():
-        return _RUNTIME_CONTRACT_PR_EVENT_ENV
-    if _at and _at != "unknown":
-        return _RUNTIME_CONTRACT_ENV
-    # agent_type 不可解析（如 event-conv 标签）→ 回退旧判据，避免整类任务失去校验
-    _issue_scoped = bool(str(env.get("ISSUE_NUMBER") or "").strip()) or \
-        bool(str(env.get("GRAPE_ISSUE_ID") or "").strip())
-    if not _issue_scoped and (_et.startswith("autopilot") or _et == "chat"):
-        return ("DEVOPS_EVENT_TYPE", "ACCOUNT")
-    return _RUNTIME_CONTRACT_ENV
+    _non_issue = _at == "chat" or _lk == "chat" or _et == "chat" \
+        or _at.startswith("autopilot") or _lk.startswith("autopilot") \
+        or _et.startswith("autopilot")
+    _pr_carrier = _et.startswith("pull_request") or _et.startswith("note_hook_pr") \
+        or bool(str(env.get("GRAPE_PR_TICKET_ID") or "").strip()) \
+        or bool(str(env.get("ISSUE_NUMBER_MISSING") or "").strip())
+    _pr_exempt = _pr_carrier \
+        and not str(env.get("GRAPE_ISSUE_ID") or "").strip() \
+        and not str(env.get("GRAPE_ISSUE_ID_RESOLVE_FAILED") or "").strip()
+    if _non_issue:
+        _scope = "non_issue"
+    elif _pr_exempt:
+        _scope = "pr_event"
+    else:
+        _scope = "issue"
+    return _RUNTIME_CONTRACT_SCOPE_ENV[_scope]
 
 # 仓库身份三元组：唯一事实源是 REPO_FULL_NAME（缺失回退 repo_key），三者同源派生。
 _REPO_IDENTITY_ENV = ("REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME")
@@ -1421,10 +1421,9 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     _alert_dims = (f"task_id={_alert_task_id or '-'} issue_id={_alert_issue_id or '-'} "
                    f"repo={_alert_repo or '-'} backend={backend_name or '-'} "
                    f"agent_type={_agent_type} event_type={_alert_event_type or '-'}")
-    # Issue #6664：PR 事件豁免留痕（结构化 scope=pr_event），避免后续把真缺失当豁免吞掉。
     if _scope == _RUNTIME_CONTRACT_PR_EVENT_ENV:
         log.info(f"{label}runtime env contract scope=pr_event ({_alert_dims}); "
-                 f"GRAPE_ISSUE_ID exempt (PR event without numeric issue card)")
+                 f"GRAPE_ISSUE_ID exempt")
     if missing:
         log.warning(f"{label}runtime env contract missing: missing={','.join(missing)} "
                     f"({_alert_dims}); task continues with degraded env")
