@@ -183,12 +183,14 @@ class TestExecutorSilentWindowEnvDict:
 
     Issue #378 关键修复点：原代码读 os.environ，改为 env.get(..., os.environ.get(...))。
     行为判定（AGENT_SILENT_EXTEND_CAP=0.1）：
-    - 默认 _silent_window=min(300,0.1)=0.1 → 静默超时在 0.2s（0.1+extend 0.1）触发 → exit -9；
-    - AGENT_SILENT_WINDOW=1200 → 静默超时不触发（1200s >> 1s stdout EOF）→ 由 stdout EOF 路径收尾 exit -1。
+    - 默认 _silent_window=min(300,0.1)=0.1 → 静默超时在 0.2s（0.1+extend 0.1）触发 → 强杀；
+    - AGENT_SILENT_WINDOW=1200 → 静默超时不触发（1200s >> 1s stdout EOF）→ 由 stdout EOF 路径收尾。
+      两条路径的 done 都以非零码结束，区分看 errors：EOF 路径是「<backend> timed out」，
+      静默超时是 failure_attribution 的执行超时文案。
     """
 
     def test_env_extra_agent_silent_window_picked_up(self, monkeypatch):
-        """env_extra 含 AGENT_SILENT_WINDOW=1200 → _silent_window=1200 → 不被静默超时杀（exit != -9）。"""
+        """env_extra 含 AGENT_SILENT_WINDOW=1200 → _silent_window=1200 → 不被静默超时杀。"""
         from src.domains.runtime.engine.executor import stream_agent
         import src.domains.runtime.agents.executor as _ex
         import subprocess
@@ -208,9 +210,9 @@ class TestExecutorSilentWindowEnvDict:
         dones = [d for t, d in out if t == "done"]
         assert dones, "应产出 done"
         # _silent_window=1200 → 静默超时不触发（1200s >> 1s stdout EOF）；
-        # 由 stdout EOF 路径收尾（exit -1），非静默超时强杀（exit -9）。
-        assert dones[0]["exit_code"] != -9, \
-            "AGENT_SILENT_WINDOW=1200 时不应被静默超时强杀（-9）；应由 stdout EOF 路径收尾"
+        # 由 stdout EOF 路径收尾，非静默超时强杀。
+        assert dones[0]["errors"] == ["opencode timed out"], \
+            "AGENT_SILENT_WINDOW=1200 时不应被静默超时强杀；应由 stdout EOF 路径收尾"
 
     def test_default_silent_window_kills_fast(self, monkeypatch):
         """对比：默认 _silent_window=min(300,0.1)=0.1 → 0.2s 静默超时强杀 exit -9。"""
@@ -256,5 +258,5 @@ class TestExecutorSilentWindowEnvDict:
         dones = [d for t, d in out if t == "done"]
         assert dones, "应产出 done（os.environ fallback 生效）"
         # os.environ AGENT_SILENT_WINDOW=1200 → 同 env_extra 路径，不被静默超时杀
-        assert dones[0]["exit_code"] != -9, \
+        assert dones[0]["errors"] == ["opencode timed out"], \
             "os.environ AGENT_SILENT_WINDOW=1200 时不应被静默超时强杀"

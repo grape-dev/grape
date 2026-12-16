@@ -17,6 +17,16 @@
 3. done 收口前（yield ("done", ...) 之前）统一调 `record_engine_exit(_exit_code, ...)`：
    exit=0 也调用（负责重置同仓连续计数），内部自判是否产出。
 
+## ACP 分派与主动终止
+
+ACP 引擎走协议层，引擎的原始 stdout/stderr 管道不经过 worker。artifacts 的 stderr 依次取
+`done.stderr` → `process_results[*].stderr_tail` → `done.errors`，stdout 尾取 `process_results`
+的工具输出尾（无则 `done.text`）；都取不到时由 `capture_basis` 注明
+`acp_protocol_no_raw_*`，也不触发 `engine_exit_no_stderr`——那条告警只属于引擎自身空遗言崩溃。
+
+executor 主动终止的两条路径（静默超时、stdout EOF 后等待超时）按进程实际 `returncode` 归因
+（-15/-9 → killed），worker 自己的终止不计入 crash 桶。
+
 ## 测试 seam
 
 - 模块函数纯可测（classify / artifact 写盘 / streak 升级 / 健康检查缓存），用 tmp_path 与

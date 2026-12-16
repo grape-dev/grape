@@ -675,6 +675,18 @@ def _safe_terminate(proc, label: str = "", grace_seconds: float = 10.0) -> bool:
         return False
 
 
+def _terminated_exit_code(proc) -> int:
+    """executor 主动终止后的归因退出码。
+
+    取进程实际 returncode（被信号终止即 -15/-9，落 killed 桶）；终止失败拿不到
+    returncode 时按 SIGTERM 归，避免把 worker 自己的终止记成引擎 crash。
+    """
+    code = getattr(proc, "returncode", None)
+    if code is not None:
+        return int(code)
+    return -signal.SIGTERM
+
+
 # ── 引擎异常退出遗言采集与自愈（issue #317）──
 # 已观测 seq 10353/10392：引擎 exit 1、stderr 空、result 截断，事后零线索无法定位。
 _LOG_TAIL_MAX_LINES = 50
@@ -778,19 +790,16 @@ def _push_log_tail(tail: list, line: str):
 
 
 def _push_exit_tail(tail: list, line: str):
-    """Issue #6743：退出证据用 stdout 尾采（末 200 行 / 64KB）。
+    """退出证据用 stdout 尾采：裁剪口径由 artifacts 模块单点持有。
 
-    与 ``_log_tail``（50 行/4KB，只服务 errors 文案）口径独立——证据落盘需要
-    更宽的尾部，且不得让 artifacts 口径倒逼 errors 文案膨胀。
+    与 ``_log_tail``（50 行/4KB，只服务 errors 文案）分开——证据落盘需要更宽的
+    尾部，且不得让 artifacts 口径倒逼 errors 文案膨胀。
     """
-    from src.domains.runtime.engine.engine_exit_evidence import (
-        STDOUT_TAIL_LINES, STDOUT_TAIL_MAX_BYTES)
     if not line:
         return
     tail.append(line)
-    while tail and (len(tail) > STDOUT_TAIL_LINES
-                    or sum(len(_l) for _l in tail) > STDOUT_TAIL_MAX_BYTES):
-        tail.pop(0)
+    from src.domains.runtime.engine.engine_exit_evidence import cap_stdout_tail
+    cap_stdout_tail(tail)
 
 
 def _oom_kill_evidence() -> bool:
@@ -821,6 +830,77 @@ def _oom_kill_evidence() -> bool:
     return False
 
 
+def _engine_startup_gate(*, label: str, backend_name: str, binary: str,
+                         repo: str, task_id: str = "",
+                         session_id: str = "") -> dict | None:
+    """适配层启动健康检查：启动即失败 → 打点/落盘后返回提前收口的 done。
+
+    返回 ``None`` 表示可以继续执行（ok / skip / 探活自身异常）。探活只把「启动
+    即失败」提前暴露，二进制缺失仍由 find_cli 的报错负责，两条路径不互相顶替。
+    """
+    try:
+        from src.domains.runtime.engine import engine_exit_evidence as eee
+        health = eee.engine_startup_health_check(binary)
+    except Exception as exc:  # noqa: BLE001 - 探活机制自身异常不阻断任务
+        log.debug(f"{label}engine startup health check skipped: {exc}")
+        return None
+    if health.get("status") != "fail":
+        if health.get("status") == "ok" and health.get("version"):
+            log.info(f"{label}{backend_name} startup health check ok "
+                     f"(version={health['version']})")
+        return None
+    detail = str(health.get("detail") or "")[:500]
+    log.error(f"{label}{backend_name} startup health check failed: {detail} "
+              f"— engine fails at startup, fail fast instead of mid-task")
+    # 启动即失败同属引擎非零退出：不落盘就绕过整条证据链，后续复盘只剩一行 ERROR。
+    try:
+        eee.record_engine_exit(
+            -1, backend=backend_name, binary=binary, repo=repo,
+            agent_type=_runtime_agent_type(label), task_id=task_id,
+            session_id=session_id, stderr=detail, stdout_tail=[], argv=[binary])
+    except Exception as exc:  # noqa: BLE001 - 证据失败不阻断提前收口
+        log.debug(f"{label}startup health exit evidence skipped: {exc}")
+    return {"exit_code": -1, "text": "", "oc_session_id": session_id,
+            "errors": [f"{backend_name} startup health check failed: {detail}"],
+            "stderr": detail, "error_frames": []}
+
+
+def _acp_exit_evidence(done: dict) -> tuple[str, list, dict]:
+    """从 ACP done 里取可落盘的退出证据，附带各字段的取证口径。
+
+    ACP 走协议层：引擎原始 stdout/stderr 管道不经过 worker，能拿到的一手证据只有
+    process_results 的工具输出尾部、done.stderr 与 done.errors。三者都空时返回空
+    文本并在 ``capture_basis`` 注明，避免把「协议层不回传」读成「引擎无遗言」。
+    """
+    stderr_text = str(done.get("stderr") or "")
+    stderr_basis = "done_stderr" if stderr_text.strip() else ""
+    lines: list = []
+    for proc_result in (done.get("process_results") or []):
+        if not isinstance(proc_result, dict):
+            continue
+        for key in ("stdout_tail", "stderr_tail"):
+            lines.extend(str(proc_result.get(key) or "").splitlines())
+        if not stderr_basis:
+            tail_err = str(proc_result.get("stderr_tail") or "")
+            if tail_err.strip():
+                stderr_text, stderr_basis = tail_err, "process_results_stderr_tail"
+    if not stderr_basis:
+        errors_text = "\n".join(str(e) for e in (done.get("errors") or [])
+                                if str(e).strip())
+        if errors_text:
+            stderr_text, stderr_basis = errors_text, "done_errors"
+    stdout_basis = "process_results" if lines else ""
+    if not lines:
+        text = str(done.get("text") or "")
+        if text.strip():
+            lines, stdout_basis = text.splitlines(), "done_text"
+    if not stderr_basis:
+        stderr_basis = "acp_protocol_no_raw_stderr"
+    if not stdout_basis:
+        stdout_basis = "acp_protocol_no_raw_stdout"
+    return stderr_text, lines, {"stderr": stderr_basis, "stdout": stdout_basis}
+
+
 def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 account, user_id, env_extra, bot_token, user_token,
                 agent_name, agent_label, max_exec_seconds,
@@ -841,42 +921,20 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
 
     label = f"{agent_label} " if agent_label else ""
 
-    # Issue #6743：ACP 引擎同样接入启动健康检查与退出证据链——启动即失败提前暴露，
-    # 退出按分类落盘/打点，不因走 ACP 分派而绕过证据链。
+    # ACP 分派同样走启动探活与退出证据链：协议层不经过引擎原始管道，取证口径见
+    # _acp_exit_evidence（process_results 尾部 / done.stderr / done.errors）。
     _acp_agent_cmd = ""
     try:
         from src.domains.runtime.engine.os_adapter import find_cli as _find_cli_acp
         _acp_agent_cmd = _find_cli_acp(getattr(backend, "binary", "") or "") or ""
     except Exception:  # noqa: BLE001 - 解析失败按无 binary 处理（探活转 skip）
         _acp_agent_cmd = ""
-    try:
-        from src.domains.runtime.engine import engine_exit_evidence as _eee
-        _acp_health = _eee.engine_startup_health_check(
-            _acp_agent_cmd, backend=(getattr(backend, "name", "") or ""))
-    except Exception as _acp_hc_e:  # noqa: BLE001 - 探活机制自身异常不阻断任务
-        log.debug(f"{label}ACP engine startup health check skipped: {_acp_hc_e}")
-        _acp_health = {"status": "unknown", "version": "", "detail": ""}
-    if _acp_health.get("status") == "fail":
-        _acp_hc_detail = str(_acp_health.get("detail") or "")[:500]
-        log.error(f"{label}{backend.name} ACP startup health check failed: "
-                  f"{_acp_hc_detail} — engine fails at startup (Issue #6743)")
-        try:
-            _eee.record_engine_exit(
-                -1, backend=(getattr(backend, "name", "") or ""), binary=_acp_agent_cmd,
-                repo=repo_key or "", agent_type=_runtime_agent_type(label),
-                session_id=session_id or "", stderr=_acp_hc_detail,
-                stdout_tail=[], argv=[_acp_agent_cmd], label=label)
-        except Exception as _acp_rec_e:  # noqa: BLE001 - 证据失败不阻断提前收口
-            log.debug(f"{label}ACP startup health exit evidence skipped: {_acp_rec_e}")
-        yield ("done", {
-            "exit_code": -1, "text": "", "oc_session_id": session_id,
-            "errors": [f"{backend.name} startup health check failed: {_acp_hc_detail}"],
-            "stderr": _acp_hc_detail, "error_frames": [],
-        })
+    _acp_health_fail = _engine_startup_gate(
+        label=label, backend_name=(getattr(backend, "name", "") or ""),
+        binary=_acp_agent_cmd, repo=repo_key or "", session_id=session_id or "")
+    if _acp_health_fail is not None:
+        yield ("done", _acp_health_fail)
         return
-    if _acp_health.get("status") == "ok" and _acp_health.get("version"):
-        log.info(f"{label}{backend.name} ACP startup health check ok "
-                  f"(version={_acp_health['version']})")
 
     # 基线清理 helper 的 cutoff 锚（只清本任务窗口内创建的 token 文件，不误删并发任务文件）
     task_started_at = time.time()
@@ -1013,9 +1071,11 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                         if isinstance(_pr, dict):
                             _pr["stdout_tail"] = _redact_text(_pr.get("stdout_tail", ""))
                             _pr["stderr_tail"] = _redact_text(_pr.get("stderr_tail", ""))
-                    # Issue #6743：ACP 退出同样落盘/分类打点（每单一次，best-effort）。
+                    # ACP 退出同样落盘/分类打点（每单一次，best-effort）；
+                    # 证据取自协议层能给出的一手材料，口径随 artifacts 一并交付。
                     try:
                         from src.domains.runtime.engine import engine_exit_evidence as _eee
+                        _acp_stderr, _acp_tail, _acp_basis = _acp_exit_evidence(data)
                         _eee.record_engine_exit(
                             data.get("exit_code", 0),
                             backend=(getattr(backend, "name", "") or ""),
@@ -1024,8 +1084,9 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                             agent_type=_runtime_agent_type(label),
                             task_id=str(env.get("GRAPE_TASK_ID") or ""),
                             session_id=(data.get("oc_session_id") or session_id or ""),
-                            stderr=data.get("stderr", ""),
-                            stdout_tail=[], argv=[_acp_agent_cmd], label=label)
+                            stderr=_redact_text(_acp_stderr),
+                            stdout_tail=[_redact_text(_ln) for _ln in _acp_tail],
+                            argv=[_acp_agent_cmd], capture_basis=_acp_basis)
                     except Exception as _acp_rec_e:  # noqa: BLE001 - 证据链失败不阻断收口
                         log.debug(f"{label}ACP engine exit evidence skipped: {_acp_rec_e}")
                 yield ("done", data)
@@ -2029,42 +2090,15 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             f"prefer installing the engine's .exe"
         )
 
-    # Issue #6743：引擎适配层一次性启动健康检查（进程内每 binary 只探一次）——
-    # 启动即失败（版本探测 rc!=0 / 超时 / 二进制不可执行）提前暴露为明确 done，
-    # 不再等到任务中途以 exit=1 空 stderr 的不可归因形态死亡。
-    try:
-        from src.domains.runtime.engine import engine_exit_evidence as _eee
-        _health = _eee.engine_startup_health_check(agent_cmd, backend=backend.name)
-    except Exception as _hc_e:  # noqa: BLE001 - 探活机制自身异常不阻断任务
-        log.debug(f"{label}engine startup health check skipped: {_hc_e}")
-        _health = {"status": "unknown", "version": "", "detail": ""}
-    if _health.get("status") == "fail":
-        _hc_detail = str(_health.get("detail") or "")[:500]
-        log.error(f"{label}{backend.name} startup health check failed: "
-                  f"{_hc_detail} — engine fails at startup, exposing early "
-                  f"instead of a mid-task empty-stderr crash (Issue #6743)")
-        # 启动即失败同属引擎非零退出：落盘证据 + 分类打点 + 计入同仓连续升级，
-        # 否则此路径绕过整个证据链。
-        try:
-            from src.domains.runtime.engine import engine_exit_evidence as _eee
-            _eee.record_engine_exit(
-                -1, backend=backend.name, binary=agent_cmd,
-                repo=(env.get("REPO_FULL_NAME") or repo_key or ""),
-                agent_type=_runtime_agent_type(label),
-                task_id=str(env.get("GRAPE_TASK_ID") or ""),
-                session_id=session_id or "", stderr=_hc_detail,
-                stdout_tail=[], argv=[agent_cmd], label=label)
-        except Exception as _hc_rec_e:  # noqa: BLE001 - 证据失败不阻断提前收口
-            log.debug(f"{label}startup health exit evidence skipped: {_hc_rec_e}")
-        yield ("done", {
-            "exit_code": -1, "text": "", "oc_session_id": session_id,
-            "errors": [f"{backend.name} startup health check failed: {_hc_detail}"],
-            "stderr": _hc_detail, "error_frames": [],
-        })
+    # 引擎适配层一次性启动健康检查（进程内每 binary 只探一次）：启动即失败
+    # （版本探测 rc!=0 / 超时 / 二进制不可执行）在任务投入前收口为明确 done。
+    _health_fail = _engine_startup_gate(
+        label=label, backend_name=backend.name, binary=agent_cmd,
+        repo=(env.get("REPO_FULL_NAME") or repo_key or ""),
+        task_id=str(env.get("GRAPE_TASK_ID") or ""), session_id=session_id or "")
+    if _health_fail is not None:
+        yield ("done", _health_fail)
         return
-    if _health.get("status") == "ok" and _health.get("version"):
-        log.info(f"{label}{backend.name} startup health check ok "
-                  f"(version={_health['version']})")
 
     # 退出证据在最终收口统一记录：重试各轮只更新本 holder，最终 done 对应最后一轮，
     # 故每单只落盘一次、重试成功（exit=0）不残留已记 crash。
@@ -2087,7 +2121,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 session_id=(done_payload.get("oc_session_id") or session_id or ""),
                 stderr=_exit_evidence.get("stderr_full") or done_payload.get("stderr", ""),
                 stdout_tail=_exit_evidence.get("stdout_tail") or [],
-                argv=_exit_evidence.get("argv") or [], label=label)
+                argv=_exit_evidence.get("argv") or [])
         except Exception as _eee_e:  # noqa: BLE001 - 证据链失败不阻断收口
             log.debug(f"{label}engine exit evidence skipped: {_eee_e}")
 
@@ -2482,9 +2516,10 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                                 collected_text.append(_parsed["text"])
                             elif _parsed["type"] == "tool_use":
                                 pass
-                    # 若收尾窗口内收到输出，视为 agent 已收尾（exit 以进程实际状态为准，不再强制 -9）
+                    # 若收尾窗口内收到输出，视为 agent 已收尾（exit 以进程实际状态为准）
                     _killed = "-9" if _grace_tail.strip() == "" else "grace"
-                    _grace_exit = -9 if not _grace_tail.strip() else (proc.returncode if proc.returncode is not None else -1)
+                    _grace_exit = (-9 if not _grace_tail.strip()
+                                   else _terminated_exit_code(proc))
                     if backend.name == "atomcode":
                         if not _terminal_seen:
                             _record_error("AtomCode JSONL ended without a terminal event")
@@ -2564,7 +2599,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     except Exception: _serve_proc.kill()
             _capture_exit_evidence()
             yield ("done", {
-                "exit_code": -1, "text": "", "oc_session_id": new_session_id,
+                "exit_code": _terminated_exit_code(proc), "text": "",
+                "oc_session_id": new_session_id,
                 "errors": [f"{backend.name} timed out"], "stderr": "",
                 # Issue #5281：进程超时无引擎 error 帧可采 → 收口走 process_exit 兜底口径。
                 "error_frames": [],

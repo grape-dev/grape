@@ -6,12 +6,14 @@
 - ``classify_engine_exit``：-9/-15 = killed（平台 kill）；其它非零 = crash（引擎
   自身崩溃）；0 = 无打点（只重置连续计数）。
 - ``write_engine_exit_artifact``：非零退出统一落盘 artifacts（exit_code、完整
-  stderr、stdout 尾部、引擎版本与启动 argv）。
+  stderr、stdout 尾部、引擎版本与启动 argv）。stderr/stdout 尾只收调用方能拿到
+  的一手证据：CLI 引擎是进程管道原文，ACP 引擎是协议层回传的 process_results
+  尾部与 done.errors，差异写进 ``capture_basis``。
 - ``record_engine_exit``：分类打点（prometheus Counter + ``engine_exit_killed``/
   ``engine_exit_crash`` 日志签名）+ ``exit!=0 且 stderr 为空`` 的单独告警（保留
   session id）+ 同仓连续崩溃升级 ERROR。
-- ``engine_startup_health_check``：引擎适配层启动健康检查，启动即失败提前暴露，
-  不等到任务中途以 exit=1 空 stderr 形态死亡；健康结果按 binary 缓存。
+- ``engine_startup_health_check``：引擎适配层启动健康检查（``<binary> --version``），
+  启动即失败在适配层暴露并随 artifacts 带出版本；健康结果按 binary 缓存。
 
 落盘失败只降级 debug，绝不阻断任务（口径同 executor 的
 ``_record_contract_missing``）。
@@ -38,6 +40,7 @@ __all__ = [
     "STDOUT_TAIL_LINES",
     "STDOUT_TAIL_MAX_BYTES",
     "classify_engine_exit",
+    "cap_stdout_tail",
     "write_engine_exit_artifact",
     "record_engine_exit",
     "engine_startup_health_check",
@@ -112,25 +115,37 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _cap_stdout_tail(lines: list) -> list:
-    """stdout 尾采 ≤200 行 / ≤64KB（超长行截头，崩溃栈在末尾）。"""
-    tail = list(lines)
-    while tail and (len(tail) > STDOUT_TAIL_LINES
-                    or sum(len(ln) for ln in tail) > STDOUT_TAIL_MAX_BYTES):
-        tail.pop(0)
-    return tail
+def cap_stdout_tail(lines: list) -> list:
+    """原地裁剪 stdout 尾采至 ≤200 行 / ≤64KB（超长行截头，崩溃栈在末尾）。
+
+    artifacts 落盘与 executor 实时缓冲共用本函数，尾部口径只有这一处。
+    单次线性扫描：ACP 的 done.text 可能上万行，逐行弹头会退化成平方级。
+    """
+    total_bytes = sum(len(ln) for ln in lines)
+    drop = 0
+    while (drop < len(lines)
+           and (len(lines) - drop > STDOUT_TAIL_LINES
+                or total_bytes > STDOUT_TAIL_MAX_BYTES)):
+        total_bytes -= len(lines[drop])
+        drop += 1
+    if drop:
+        del lines[:drop]
+    return lines
 
 
 def write_engine_exit_artifact(exit_code, *, backend: str = "", repo: str = "",
                                task_id: str = "", session_id: str = "",
                                stderr: str = "", stdout_tail: list | None = None,
                                argv: list | None = None, binary: str = "",
-                               engine_version: str = "", cwd: str = "") -> str:
+                               engine_version: str = "", cwd: str = "",
+                               capture_basis: dict | None = None) -> str:
     """非零退出证据统一落盘（原子写，返回写入路径，失败返回 ``""``）。
 
     内容 = exit_code / 完整 stderr / stdout 尾部（≤200 行）/ argv / 引擎版本。
     stderr 与 argv 由调用方负责脱敏（argv 还须移除内联 prompt），本模块不重复
-    脱敏也不打印任何凭据。落盘失败只降级 debug。
+    脱敏也不打印任何凭据。``capture_basis`` 记录 stderr/stdout 尾的取证来源
+    （协议层不回传原始管道时看这里，别把空缺读成「引擎没输出」）。
+    落盘失败只降级 debug。
     """
     try:
         code = int(exit_code)
@@ -151,7 +166,9 @@ def write_engine_exit_artifact(exit_code, *, backend: str = "", repo: str = "",
         "cwd": str(cwd or ""),
         "stderr": str(stderr or ""),
         "stderr_empty": not str(stderr or "").strip(),
-        "stdout_tail": _cap_stdout_tail([str(ln) for ln in (stdout_tail or [])]),
+        "stdout_tail": cap_stdout_tail([str(ln) for ln in (stdout_tail or [])]),
+        "capture_basis": {str(k): str(v)[:40] for k, v in (capture_basis or {}).items()
+                          if str(v or "").strip()},
         "captured_at": _now_iso(),
     }
     try:
@@ -231,11 +248,14 @@ def record_engine_exit(exit_code, *, backend: str = "", repo: str = "",
                        agent_type: str = "", task_id: str = "",
                        session_id: str = "", stderr: str = "",
                        stdout_tail: list | None = None, argv: list | None = None,
-                       binary: str = "", label: str = "") -> dict:
+                       binary: str = "", capture_basis: dict | None = None) -> dict:
     """引擎退出统一收口：分类打点 + 证据落盘 + 空 stderr 告警 + 连续升级。
 
     exit=0 只重置同仓连续计数（不打点、不落盘）；观测全部 best-effort，
-    任何异常都不得影响任务收口。返回 ``{"kind":…, "artifact":…, "escalated":…}``。
+    任何异常都不得影响任务收口。stderr 为空时 artifacts/告警按下文字面的空
+    处理；协议层拿不到原始 stderr 的调用方须先用 done.errors 兜底再传进来，
+    否则空告警会把「不回传」误报成「引擎无遗言」。
+    返回 ``{"kind":…, "artifact":…, "escalated":…}``。
     """
     out = {"kind": None, "artifact": "", "escalated": False}
     kind = classify_engine_exit(exit_code)
@@ -251,7 +271,7 @@ def record_engine_exit(exit_code, *, backend: str = "", repo: str = "",
         exit_code, backend=backend, repo=repo, task_id=task_id,
         session_id=session_id, stderr=stderr_text,
         stdout_tail=stdout_tail, argv=argv, binary=binary,
-        engine_version=engine_version)
+        engine_version=engine_version, capture_basis=capture_basis)
     out["artifact"] = artifact
     _forward_metric(kind, backend, agent_type, stderr_empty)
     _dims = (f"exit={exit_code} backend={backend or '-'} repo={repo or '-'} "
@@ -324,8 +344,8 @@ def _resolve_probe_target(binary: str) -> tuple[str, str]:
     return "", "binary not found or not executable (resolved via PATH)"
 
 
-def engine_startup_health_check(binary: str, *, backend: str = "",
-                                 timeout: float | None = None) -> dict:
+def engine_startup_health_check(binary: str, *,
+                                timeout: float | None = None) -> dict:
     """引擎适配层启动健康检查：``<binary> --version``。
 
     - rc=0 → ok（版本取末个非空行，随退出 artifacts 一并落盘）；
