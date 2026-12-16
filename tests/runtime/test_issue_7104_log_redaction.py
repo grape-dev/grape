@@ -2,9 +2,9 @@
 
 验证：
 - 写侧 report_messages 落库与 fanout 共用同一掩码副本（原始凭据不入库、不出实时通道）；
-- 读侧 messages 端点对存量未脱敏行兜底，且与 stream 共用同一入口；
+- 读侧 messages/stream/info 对存量未脱敏行同一规则兜底；
 - 平台凭据精确值层与 configs 不可达时的降级；
-- redact 键名/JSON 值形态扩展（长度保留掩码，既有 10 类语义不变）。
+- redact 键名/JSON 值形态扩展（长度保留掩码，既有敏感模式语义不变）。
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ TASK_ID = "t_issue_7104"
 SECRET = "CS7104SECRETabcdefghij"
 TOKEN_URL = "https://auth.example.com/oauth/token/7104xyz"
 API_KEY = "apikey7104Valuezzzz"
+WEBHOOK_TOKEN = "webhook7104Valuezzz"
 
 
 def _clean_rows():
@@ -46,16 +47,57 @@ def _clean():
     _clean_rows()
 
 
-def _make_task(user_id="1"):
+def _make_task(user_id="1", prompt="p"):
     with db_lock:
         c = db.cursor()
-        c.execute("INSERT OR IGNORE INTO agent_tasks (id, agent_session_id, runtime_id, prompt, status, user_id) "
-                  "VALUES (?, 's1', 1, 'p', 'running', ?)", (TASK_ID, user_id))
+        c.execute("INSERT OR REPLACE INTO agent_tasks "
+                  "(id, agent_session_id, runtime_id, prompt, status, user_id) "
+                  "VALUES (?, 's1', 1, ?, 'running', ?)", (TASK_ID, prompt, user_id))
+        db.commit()
+
+
+def _insert_legacy_message(input_json, content=""):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, output, tool_call_id, created_at) "
+            "VALUES (?, 1, 'tool_use', 'fetch', ?, ?, '', 't1', '2026-01-01T00:00:00+00:00')",
+            (TASK_ID, content, input_json))
         db.commit()
 
 
 def _credential_input():
     return {"client_secret": SECRET, "token_url": TOKEN_URL, "api_key": API_KEY}
+
+
+def _create_reader_token():
+    from src.api.jwt_utils import create_access_token
+    from src.domains.mgmt.auth import grape_account_db
+    from src.domains.mgmt.auth.grape_account_db import get_token_version
+    u = grape_account_db.create_grape_account(f"issue7104_{uuid.uuid4().hex[:8]}",
+                                              email=None, password="pw123456")
+    return u, create_access_token(u["id"], u["username"], get_token_version(u["id"]))
+
+
+def _client():
+    from fastapi.testclient import TestClient
+    return TestClient(__import__("src.api.main", fromlist=["app"]).app)
+
+
+def _auth_headers(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _stream_frames(client, url, token):
+    frames = []
+    with client.stream("GET", url, headers=_auth_headers(token)) as r:
+        assert r.status_code == 200
+        for line in r.iter_lines():
+            if not line.startswith("data:"):
+                continue
+            frames.append(json.loads(line[len("data:"):].strip()))
+            break
+    return frames
 
 
 def test_write_side_masks_task_messages_and_fanout(monkeypatch):
@@ -91,29 +133,13 @@ def test_write_side_masks_task_messages_and_fanout(monkeypatch):
     assert fanned == stored
 
 
-def _create_reader_token():
-    from src.api.jwt_utils import create_access_token
-    from src.domains.mgmt.auth import grape_account_db
-    from src.domains.mgmt.auth.grape_account_db import get_token_version
-    u = grape_account_db.create_grape_account(f"issue7104_{uuid.uuid4().hex[:8]}",
-                                              email=None, password="pw123456")
-    return u, create_access_token(u["id"], u["username"], get_token_version(u["id"]))
-
-
 def test_read_side_masks_legacy_rows_same_entry_as_stream():
     u, token = _create_reader_token()
     _make_task(user_id=str(u["id"]))
-    with db_lock:
-        c = db.cursor()
-        c.execute(
-            "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, output, tool_call_id, created_at) "
-            "VALUES (?, 1, 'tool_use', 'fetch', '', ?, '', 't1', '2026-01-01T00:00:00+00:00')",
-            (TASK_ID, json.dumps(_credential_input())))
+    _insert_legacy_message(json.dumps(_credential_input()))
 
-    from fastapi.testclient import TestClient
-    api = TestClient(__import__("src.api.main", fromlist=["app"]).app)
-    r = api.get(f"/api/task-logs/{TASK_ID}/messages",
-                headers={"Authorization": f"Bearer {token}"})
+    api = _client()
+    r = api.get(f"/api/task-logs/{TASK_ID}/messages", headers=_auth_headers(token))
     assert r.status_code == 200
     msgs = r.json()
     assert len(msgs) == 1
@@ -122,8 +148,64 @@ def test_read_side_masks_legacy_rows_same_entry_as_stream():
     assert masked_input["token_url"] == mask_secret_value(TOKEN_URL)
     assert SECRET not in json.dumps(msgs, ensure_ascii=False)
 
-    # SSE 的存量/尾随与 live 分支都走 tl._mask_messages / tl._READ_REDACTOR，与这里同源
-    assert tl._mask_messages(service.list_task_messages(TASK_ID)) == msgs
+    # SSE 的存量/尾随与 live 分支都走 tl._mask_messages / tl._read_engine，与这里同源
+    assert tl._mask_messages(service.list_task_messages(TASK_ID),
+                             tl._read_engine(service.get_task(TASK_ID))) == msgs
+
+
+def test_stream_endpoint_masks_legacy_rows():
+    u, token = _create_reader_token()
+    _make_task(user_id=str(u["id"]))
+    _insert_legacy_message(json.dumps(_credential_input()))
+
+    frames = _stream_frames(_client(), f"/api/task-logs/{TASK_ID}/stream?since=0", token)
+    assert len(frames) == 1
+    body = json.dumps(frames[0], ensure_ascii=False)
+    assert SECRET not in body
+    assert TOKEN_URL not in body
+    assert frames[0]["input"]["client_secret"] == mask_secret_value(SECRET)
+
+
+def test_info_endpoint_masks_legacy_coverage_keys():
+    u, token = _create_reader_token()
+    prompt = (f"token={SECRET} pass=SuperSecret123 pw=AnotherSecret1 "
+              f"passphrase=PassPhraseValue webhook_token={WEBHOOK_TOKEN}")
+    _make_task(user_id=str(u["id"]), prompt=prompt)
+
+    r = _client().get(f"/api/task-logs/{TASK_ID}/info", headers=_auth_headers(token))
+    assert r.status_code == 200
+    masked = r.json()["prompt"]
+    for secret in (SECRET, "SuperSecret123", "AnotherSecret1",
+                   "PassPhraseValue", WEBHOOK_TOKEN):
+        assert secret not in masked
+    assert masked.count("[REDACTED]") == 5
+    assert r.json()["prompt_full_length"] == len(prompt)
+
+
+def test_messages_stream_info_share_rule_set():
+    u, token = _create_reader_token()
+    shared = "shared7104SecretValue"
+    _make_task(user_id=str(u["id"]), prompt=f"deploy token={shared}")
+    _insert_legacy_message("", f"curl -H 'token={shared}' https://example.com")
+
+    api = _client()
+    messages = api.get(f"/api/task-logs/{TASK_ID}/messages",
+                       headers=_auth_headers(token)).json()
+    frames = _stream_frames(api, f"/api/task-logs/{TASK_ID}/stream?since=0", token)
+    info = api.get(f"/api/task-logs/{TASK_ID}/info", headers=_auth_headers(token)).json()
+
+    for payload in (messages, frames, info["prompt"]):
+        assert shared not in json.dumps(payload, ensure_ascii=False)
+
+
+def test_token_and_repo_cr_keys_mask_value_keep_length():
+    engine = RedactEngine(mask=True)
+    for text in ("token=" + SECRET, json.dumps({"token": SECRET}),
+                 "repo-cr=" + SECRET, json.dumps({"repo-cr": SECRET}),
+                 "repo_cr=" + SECRET):
+        out = engine.redact(text).text
+        assert SECRET not in out
+        assert len(out) == len(text)
 
 
 def test_platform_secret_values_from_configs(tmp_path):
@@ -142,11 +224,27 @@ def test_platform_secret_values_from_configs(tmp_path):
     assert mask_secret_value("PLAT7104SECRETxyz") in out
 
 
+def test_platform_secret_values_collects_star_token(tmp_path):
+    (tmp_path / "global-bot-token.json").write_text(json.dumps({
+        "gitcode_webhook_token": WEBHOOK_TOKEN,
+        "gitcode_oauth_client_secret": "CLIENTSECRET7104value",
+    }), encoding="utf-8")
+    values = lr.platform_secret_values(str(tmp_path))
+    assert WEBHOOK_TOKEN in values
+    assert "CLIENTSECRET7104value" in values
+
+
 def test_platform_secrets_degrade_to_keyname_layer(tmp_path):
     assert lr.platform_secret_values(str(tmp_path)) == ()
     out = lr.redact_text("client_secret=abcdefghij", lr.log_redact_engine())
     assert "abcdefghij" not in out
     assert out.startswith("client_secret=")
+
+
+def test_structured_prefixed_token_key_masks_value():
+    out = lr.redact_structure({"gitcode_webhook_token": WEBHOOK_TOKEN},
+                              RedactEngine(mask=True))
+    assert out["gitcode_webhook_token"] == mask_secret_value(WEBHOOK_TOKEN)
 
 
 @pytest.mark.parametrize("text,secret", [

@@ -353,12 +353,12 @@ class TestModuleImportSmoke(unittest.TestCase):
     """模块加载 smoke test——正则编译 fail-fast 保障。"""
 
     def test_module_imports_cleanly(self):
-        """所有正则编译成功；既有 10 类条目保留（Issue #7104 仅追加）。"""
+        """所有正则编译成功；既有敏感类型保留且无重复注册（Issue #7104 仅追加）。"""
         from src.domains.runtime.agents.sandbox.redact import _SensitivePatterns, _PATTERN_MAP
         self.assertTrue(hasattr(_SensitivePatterns, 'OPENAI_KEY'))
         self.assertTrue(hasattr(_SensitivePatterns, 'SSH_PATH'))
-        self.assertGreaterEqual(len(_PATTERN_MAP), 10)
-        types = {t for _p, t, _c in _PATTERN_MAP}
+        types = [t for _p, t, _c in _PATTERN_MAP]
+        self.assertEqual(len(types), len(set(types)), "duplicate pattern registration")
         for legacy in ("private_key", "openai_key", "aws_ak", "aws_sk", "huawei_ak",
                        "gitcode_pat", "jwt", "db_connection", "password", "ssh_path"):
             self.assertIn(legacy, types)
