@@ -16,14 +16,13 @@
 from __future__ import annotations
 
 import ast
-import re
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
-from src.domains.mgmt.user import host_status as hs  # noqa: E402
+from src.domains.mgmt.user import host_status as hs
 
 SRC = ROOT / "src"
 
@@ -108,8 +107,8 @@ def test_every_written_host_status_value_is_registered():
 
 
 def test_terminal_list_matches_every_consumer():
-    from src.kernel import webhook_metrics
     from src.domains.mgmt.user import upstream_error, webhook_alignment
+    from src.kernel import webhook_metrics
 
     assert set(upstream_error.RESULT_HOST_STATUS.values()) == set(hs.TERMINAL)
     # 对齐模块直接引用同一个常量，所以「集合相等」对它恒真；真正要钉的是它没在本地
@@ -117,7 +116,6 @@ def test_terminal_list_matches_every_consumer():
     _align_src = Path(webhook_alignment.__file__).read_text(encoding="utf-8")
     # 允许一处具名常量定义（ADMIN_REQUIRED_STATUS 供其它模块引用），但必须是终态集合的成员，
     # 且不得在别处再写裸字面量。
-    assert webhook_alignment.ADMIN_REQUIRED_STATUS in hs.TERMINAL
     assert webhook_alignment.ADMIN_REQUIRED_STATUS in hs.TERMINAL
     # 「集合相等」对它恒真（它直接引用同一个常量）。真正会出问题的是**在本地重新
     # 手抄一张终态表**——所以扫 AST：任何字面量集合/元组里若出现 ≥2 个终态取值，

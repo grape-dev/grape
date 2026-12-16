@@ -66,8 +66,6 @@ RESULT_MESSAGES = {
     RESULT_CREDENTIAL_REJECTED: "凭据被上游拒绝（已过期或已撤销），请重新绑定凭据",
 }
 
-from src.domains.mgmt.user.host_status import TERMINAL
-
 RESULT_HOST_STATUS = {
     RESULT_NO_ADMIN: "admin_required",
     RESULT_REPO_MOVED: "repo_moved",
@@ -89,12 +87,12 @@ def classify_repo_failure(status_code, detail="") -> dict:
     code = as_int(status_code)
     text = str(detail or "").lower()
     result = ""
-    if code in (401, 403) or any(m in text for m in CREDENTIAL_MARKERS):
-        # 凭据本身被拒优先：重新绑定是唯一修复动作。
-        if code == 401 or any(m in text for m in
-                              ("bad credentials", "token expired", "invalid token",
-                               "unauthorized", "revoked")):
-            result = RESULT_CREDENTIAL_REJECTED
+    # 凭据本身被拒优先：重新绑定是唯一修复动作。
+    if (code in (401, 403) or any(m in text for m in CREDENTIAL_MARKERS)) and (
+            code == 401 or any(m in text for m in
+                               ("bad credentials", "token expired", "invalid token",
+                                "unauthorized", "revoked"))):
+        result = RESULT_CREDENTIAL_REJECTED
     if not result and any(m in text for m in MOVED_MARKERS):
         result = RESULT_REPO_MOVED
     if not result and any(m in text for m in DELETED_MARKERS):

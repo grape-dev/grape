@@ -82,7 +82,7 @@ def compose(credential_complete, raw_status: str) -> str:
         return raw
     if not credential_complete:
         # 说得清缺什么的标记保留；其余（流程标记、泛化缺项）统一收成补凭据。
-        # 重建类标记在 :84 已提前返回，走不到这里。
+        # 重建类标记在上面的 REBUILD_HINTS 分支已提前返回，走不到这里。
         if raw in SPECIFIC_MISSING:
             return raw
         return CREDENTIAL_MISSING
