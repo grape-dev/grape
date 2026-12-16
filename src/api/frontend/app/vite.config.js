@@ -151,33 +151,13 @@ export default defineConfig({
         console.log('wrote global css -> ' + dstGlobal)
         console.log(`wrote stable view css/assets -> ${dstAssets}`)
 
-        // Issue #7036：产物摘要与构建 commit manifest，发布门禁（scripts/verify_frontend_release.py）
-        // 的输入——chunks 供断言①复算比对，inject_css 供产物内注入键比对，build_commit
-        // 供断言②（产物不得旧于源码）。键的单一算法：sha256 前 8 位十六进制；注入组摘要 =
-        // 注入清单按名排序后逐文件内容以 \0 分隔拼接的 sha256 前 8 位（生成器与门禁同口径）。
+        // Issue #7036：构建来源 manifest，供发布门禁（scripts/verify_frontend_release.py）
+        // 的断言②使用——build_commit 必须等于 HEAD 或是 HEAD 的后代，产物由更早的源码
+        // 构建出来即不得出包。键与产物的绑定由门禁直接从 viewjs/assets 产物复算，
+        // 摘要不进 manifest（摘要算法单一实现留在 scripts/frontend_bundle_source.py）。
         // 无 git 环境时 commit 记 null——门禁对 null 判 FAIL（fail-closed，不许无源出包）。
         {
-          const crypto = require('node:crypto')
           const { execSync } = require('node:child_process')
-          const digest8 = (buf) => crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8)
-          const chunks = {}
-          for (const f of fs.readdirSync(path.join(dstAssets, '..', 'viewjs')).filter((f) => f.endsWith('.js')).sort()) {
-            chunks[f] = digest8(fs.readFileSync(path.join(dstAssets, '..', 'viewjs', f)))
-          }
-          const injectCss = {}
-          for (const [name, entryPath] of Object.entries(ROLLUP_INPUT)) {
-            if (name === 'index') continue
-            const text = fs.readFileSync(entryPath, 'utf8')
-            const list = text.match(/\[\s*((?:'[\w./-]+\.css'\s*,?\s*)+)\]/)
-            if (!list) continue
-            const names = list[1].match(/'([\w./-]+\.css)'/g).map((s) => s.slice(1, -1)).sort()
-            const h = crypto.createHash('sha256')
-            for (const n of names) {
-              h.update(fs.readFileSync(path.join(dstAssets, n)))
-              h.update('\0')
-            }
-            injectCss[name + '.js'] = h.digest('hex').slice(0, 8)
-          }
           let buildCommit = null
           try {
             buildCommit = execSync('git rev-parse HEAD', { cwd: path.resolve(__dirname, '..') })
@@ -186,15 +166,13 @@ export default defineConfig({
           const manifest = {
             build_commit: buildCommit,
             built_at: new Date().toISOString(),
-            chunks,
-            inject_css: injectCss,
           }
           fs.writeFileSync(
             path.join(dstAssets, '..', 'bundle-manifest.json'),
             JSON.stringify(manifest, null, 2) + '\n'
           )
           console.log(`wrote bundle manifest -> ${path.join(dstAssets, '..', 'bundle-manifest.json')} ` +
-            `(${Object.keys(chunks).length} chunks)`)
+            `(build_commit=${buildCommit || 'null'})`)
         }
       },
     },

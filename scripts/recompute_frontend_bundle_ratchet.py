@@ -1,26 +1,37 @@
 """重算前端 chunk 源指纹棘轮（tests/api/test_frontend_bundle_source_ratchet.py）。
 
-Issue #7036：缓存键从人工整数升级为产物内容摘要（sha256 前 8 位十六进制）。
-本脚本按当前真实树与真实产物：
+缓存键 = 产物内容摘要（sha256 前 8 位十六进制）。按真实树与真实产物：
 
-1. 用棘轮自身的解析口径算出每个 chunk 的 (页面版本, 注入 CSS 版本, 源指纹, 源清单, CSS 指纹)；
+1. 用守卫的解析口径算出每个 chunk 的 (页面键, 注入键, 源指纹, 源清单, CSS 指纹)；
 2. 把壳页每处 `/viewjs/<chunk>.js?v=<旧>` 与 entry 里运行时注入的 `?v=<旧>` 替换为
    **产物摘要**（页面键 = viewjs/<chunk>.js 的 sha256 前 8 位；注入键 = 注入 CSS 产物
-   按名排序逐文件以 \\0 拼接的 sha256 前 8 位——与 vite closeBundle 的
-   bundle-manifest.json 同口径）；
+   按名排序逐文件以 \\0 拼接的 sha256 前 8 位）；
 3. 以写入后的真实树重写 `FROZEN` 与 `SHIPPED`（健康树上两表逐字段相同）。
 
-幂等：源与产物未变时重跑，替换为相同值，零 diff。改了源必须先
-`npm run build` 再跑本脚本（产物未重建时键不会动，门禁的 build_commit 断言会拦）。
+落键前提，不满足即不写文件并非 0 退出：
+- 产物 manifest 的 `build_commit` 等于当前 HEAD——键必须由当前源码的产物算出；
+- 源指纹相对 FROZEN 已变、页面键却没动，且这些源改动尚未提交——产物没吸收改动，
+  此时落键等于把棘轮由红改绿，破坏「源变则键必变」。源改动提交后再重建时键仍不变，
+  说明产物内容确实没变（改了注释等），重冻指纹是合法的。
+
+幂等：源与产物未变时重跑，替换为相同值，零 diff。
+
+解析口径与摘要算法在 scripts/frontend_bundle_source.py（守卫与发布门禁共用同一份）。
 
 用法：
     cd src/api/frontend/app && npm run build     # 先构建产物
     python scripts/recompute_frontend_bundle_ratchet.py [--dry-run]
 """
-import hashlib
+import importlib.util
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import frontend_bundle_source as shared  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 TEST_FILE = REPO / "tests" / "api" / "test_frontend_bundle_source_ratchet.py"
@@ -28,41 +39,31 @@ SHELL = REPO / "src" / "api" / "frontend" / "shell"
 DIST = REPO / "src" / "api" / "frontend" / "static-dist"
 VIEWJS = DIST / "viewjs"
 ASSETS = DIST / "assets"
+MANIFEST = DIST / "bundle-manifest.json"
 
-# 宽松定位：旧整数键与 8 位十六进制摘要键都能被找到并替换（棘轮的 PAGE_VER 是
+# 参与缓存键的前端源：entry/组件（app/src）与壳页（shell）
+SOURCE_ROOTS = (
+    "src/api/frontend/app/src",
+    "src/api/frontend/shell",
+)
+
+# 宽松定位：旧整数键与 8 位十六进制摘要键都能被找到并替换（守卫的 PAGE_VER 是
 # 验收口径——非 8 位十六进制即红；生成器负责把树推到合法状态）。
-LOOSE_PAGE_KEY = re.compile(r"(/[\w.-]+\.js\?v=)[0-9a-fA-F]{1,32}(?=[\"'])")
 LOOSE_INJECT_KEY = re.compile(
-    r"(link\.href\s*=\s*'/static-vue/assets/'\s*\+\s*f\s*\+\s*'\?v=)[0-9a-fA-F]{1,32}(?=[\"'])")
+    r"(link\.href\s*=\s*'/static-vue/assets/'\s*\+\s*f\s*\+\s*'\?v=)[0-9a-fA-F]{1,32}(?=['\"])")
 INJECT_LIST = re.compile(r"\[\s*((?:'[\w./-]+\.css'\s*,?\s*)+)\]")
 CSS_NAME = re.compile(r"'([\w./-]+\.css)'")
 
 
 def _load_ratchet():
-    import importlib.util
+    """守卫文件里的 FROZEN/SHIPPED 冻结表——重算后要就地重写它们。"""
     spec = importlib.util.spec_from_file_location("bundle_ratchet", TEST_FILE)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-def _digest8(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
-
-
-def _inject_digest(names: list) -> str:
-    """注入 CSS 产物组摘要：按名排序逐文件内容以 \\0 拼接（与 vite manifest 同口径）。"""
-    h = hashlib.sha256()
-    for name in sorted(names):
-        p = ASSETS / name
-        if not p.is_file():
-            raise SystemExit(f"注入产物缺失: {p}（构建不完整，先 npm run build）")
-        h.update(p.read_bytes())
-        h.update(b"\0")
-    return h.hexdigest()[:8]
-
-
-def _write_page_keys(bundles: dict, targets: dict) -> dict:
+def _write_page_keys(targets: dict) -> dict:
     """把壳页里每个 chunk 的 ?v= 替换为产物摘要；返回 {chunk: 写入的键}。"""
     pages = sorted(SHELL.glob("*.html"))
     texts = {p: p.read_text(encoding="utf-8") for p in pages}
@@ -81,10 +82,10 @@ def _write_page_keys(bundles: dict, targets: dict) -> dict:
     return written
 
 
-def _write_inject_keys(bundles: dict, inject_keys: dict) -> dict:
+def _write_inject_keys(entries: dict, inject_keys: dict) -> dict:
     """把 entry 运行时注入的 CSS ?v= 替换为注入组摘要；返回 {chunk: 写入的键}。"""
     written = {}
-    for bundle, entry in bundles.items():
+    for bundle, entry in entries.items():
         if bundle not in inject_keys:
             continue
         text = entry.read_text(encoding="utf-8")
@@ -100,7 +101,7 @@ def _fmt_src_list(srcs: list) -> str:
     return "[" + ", ".join(f'"{str(s).replace(chr(92), "/")}"' for s in srcs) + "]"
 
 
-def _rewrite_tables(mod, actual: dict) -> None:
+def _rewrite_tables(actual: dict) -> None:
     frozen_lines = ["FROZEN = {"]
     shipped_lines = ["SHIPPED = {"]
     for bundle in sorted(actual):
@@ -123,50 +124,102 @@ def _rewrite_tables(mod, actual: dict) -> None:
     TEST_FILE.write_text(text, encoding="utf-8")
 
 
+def _head_commit():
+    """当前 HEAD；git 不可用或当前目录不是 git 检出时返回 None。"""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(REPO), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=60)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _built_commit():
+    """产物 manifest 的 build_commit；manifest 缺失或损坏时返回 None。"""
+    try:
+        return json.loads(MANIFEST.read_text(encoding="utf-8")).get("build_commit")
+    except (OSError, ValueError):
+        return None
+
+
+def _uncommitted_sources() -> bool:
+    """前端源是否有未提交改动；git 不可用时按「有」处理（宁可不落键）。"""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(REPO), "status", "--porcelain", "--", *SOURCE_ROOTS],
+            capture_output=True, text=True, timeout=60)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return True
+    return bool(r.stdout.strip())
+
+
 def main(argv=None) -> int:
     dry = "--dry-run" in (argv if argv is not None else sys.argv[1:])
     if not VIEWJS.is_dir() or not any(VIEWJS.glob("*.js")):
         print(f"产物目录缺失或为空: {VIEWJS}")
         print("先构建：cd src/api/frontend/app && npm ci && npm run build")
         return 2
-    mod = _load_ratchet()
-    bundles = mod._entries()
-    before = mod._bundles()
+    head = _head_commit()
+    if not head:
+        print("git 不可用或当前目录不是 git 检出（无法确认产物与源码同源）")
+        return 2
+    built = _built_commit()
+    if built != head:
+        print(f"产物 build_commit={built} != HEAD={head[:12]}：产物不是当前源码构建的")
+        print("先 npm run build 再跑生成器（键必须由当前源码的产物算出）")
+        return 1
+
+    entries = shared.entries()
+    actual = shared.bundles()
+    frozen = _load_ratchet().FROZEN
 
     # 页面键 = chunk 产物摘要；注入键 = 注入 CSS 产物组摘要
     page_targets, inject_keys = {}, {}
-    missing = [b for b in bundles if not (VIEWJS / b).is_file()]
+    missing = [b for b in entries if not (VIEWJS / b).is_file()]
     if missing:
         print(f"产物缺 chunk: {sorted(missing)}（构建过期，先 npm run build）")
         return 2
-    for bundle, entry in bundles.items():
-        page_targets[bundle] = _digest8(VIEWJS / bundle)
-        text = entry.read_text(encoding="utf-8")
-        block = INJECT_LIST.search(text)
+    for bundle, entry in entries.items():
+        page_targets[bundle] = shared.digest8(VIEWJS / bundle)
+        block = INJECT_LIST.search(entry.read_text(encoding="utf-8"))
         if block:
             names = CSS_NAME.findall(block.group(1))
-            inject_keys[bundle] = _inject_digest(names)
+            missing_css = [n for n in names if not (ASSETS / n).is_file()]
+            if missing_css:
+                print(f"注入产物缺失: {missing_css}（构建不完整，先 npm run build）")
+                return 2
+            inject_keys[bundle] = shared.inject_digest(DIST, names)
 
-    # 信息性：哪些 chunk 的源指纹相对 FROZEN 已变（变更后应构建+重跑本脚本）
-    changed = [b for b, row in before.items()
-               if b in mod.FROZEN and (row[2] != mod.FROZEN[b][2] or row[3] != mod.FROZEN[b][3])]
-    print(f"源指纹相对 FROZEN 已变化（应为「改源→构建→重跑」后的自然结果）: {len(changed)} 个")
-    for b in changed:
-        print("  -", b)
+    # 信息性：哪些 chunk 的源指纹相对 FROZEN 已变（改源后应「构建 + 重跑生成器」）
+    changed = [b for b, row in actual.items()
+               if b in frozen and (row[2] != frozen[b][2] or row[3] != frozen[b][3])]
+    if changed:
+        print(f"源指纹相对 FROZEN 已变: {len(changed)} 个")
+        for b in changed:
+            print("  -", b)
+
+    # 源变了但产物没重建：键不会动，此时落键会把棘轮由红改绿
+    stale = [b for b in changed if page_targets.get(b) == frozen[b][0]]
+    blocked = bool(stale) and _uncommitted_sources()
+    if blocked:
+        print(f"源已变但产物未重建（页面键未动，源改动未提交）: {', '.join(sorted(stale))}")
+        print("先确认产物是否已包含这些改动：未重建则 npm run build 后重跑")
 
     if dry:
         print("(dry-run：未改任何文件)")
         return 0
+    if blocked:
+        return 1
 
-    written_pages = _write_page_keys(bundles, page_targets)
-    written_inject = _write_inject_keys(bundles, inject_keys)
+    written_pages = _write_page_keys(page_targets)
+    written_inject = _write_inject_keys(entries, inject_keys)
     print(f"页面键已按产物摘要写入 {len(written_pages)} 个 chunk")
     print(f"注入键已按注入 CSS 组摘要写入 {len(written_inject)} 个 chunk")
 
-    mod = _load_ratchet()          # 重读写入后的真实树
-    after = mod._bundles()
-    _rewrite_tables(mod, after)
-    print(f"FROZEN/SHIPPED 已按真实树重写（{len(after)} 个 chunk）")
+    actual = shared.bundles()          # 重读写入后的真实树
+    _rewrite_tables(actual)
+    print(f"FROZEN/SHIPPED 已按真实树重写（{len(actual)} 个 chunk）")
     return 0
 
 
