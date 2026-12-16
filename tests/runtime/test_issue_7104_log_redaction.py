@@ -8,13 +8,15 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
-import signal
 import sys
 import uuid
 
+import httpx
 import pytest
+from httpx import ASGITransport
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -89,31 +91,118 @@ def _auth_headers(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def _raise_timeout(signum, frame):
-    raise TimeoutError("SSE endpoint did not emit the buffered frame in time")
-
-
-def _stream_first_frame(token, task_id=TASK_ID, since=0):
+async def _stream_first_frame(token, task_id=TASK_ID, since=0):
     """读端点级 SSE 的首个 data 帧后立即断开。
 
-    端点的初始存量帧发送完就进入无限 live 循环，全量消费会挂死；
-    只取第一帧并关闭响应即可让生成器在 finally 中退订。
+    端点的初始存量帧发送完就进入无限 live 循环；读到首帧即关闭响应，
+    生成器在 finally 中退订，不会等待 app 结束。
     """
-    api = _client()
-    old = signal.signal(signal.SIGALRM, _raise_timeout)
-    signal.alarm(60)
-    try:
-        with api.stream("GET", f"/api/task-logs/{task_id}/stream",
-                        params={"since": since}, headers=_auth_headers(token)) as resp:
+    app = __import__("src.api.main", fromlist=["app"]).app
+    transport = _StreamingASGITransport(app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+        async with ac.stream("GET", f"/api/task-logs/{task_id}/stream",
+                             params={"since": since},
+                             headers=_auth_headers(token)) as resp:
             assert resp.status_code == 200
             assert resp.headers["content-type"].startswith("text/event-stream")
-            for line in resp.iter_lines():
+            async for line in resp.aiter_lines():
                 if line.startswith("data: "):
                     return json.loads(line[6:])
-            pytest.fail("stream closed before emitting the buffered frame")
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old)
+    pytest.fail("stream closed before emitting the buffered frame")
+
+
+class _ChunkStream(httpx.AsyncByteStream):
+    def __init__(self, chunks, aclose):
+        self._chunks = chunks
+        self._aclose = aclose
+
+    async def __aiter__(self):
+        while True:
+            item = await self._chunks.get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    async def aclose(self):
+        await self._aclose()
+
+
+class _StreamingASGITransport(httpx.AsyncBaseTransport):
+    """httpx 内置 ASGITransport 会等 app 协程结束后才返回且缓冲整段响应，
+    无限 SSE 生成器因此拿不到帧；这里按 ASGI 协议边发边读。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def handle_async_request(self, request):
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": request.method,
+            "headers": [(k.lower(), v) for k, v in request.headers.raw],
+            "scheme": request.url.scheme,
+            "path": request.url.path,
+            "raw_path": request.url.raw_path.split(b"?")[0],
+            "query_string": request.url.query,
+            "server": (request.url.host, request.url.port),
+            "client": ("testclient", 50000),
+            "root_path": "",
+        }
+        body = await request.aread()
+        request_sent = False
+        start = asyncio.get_running_loop().create_future()
+        chunks: asyncio.Queue = asyncio.Queue()
+        disconnect = asyncio.Event()
+
+        async def receive():
+            nonlocal request_sent
+            if not request_sent:
+                request_sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                if not start.done():
+                    start.set_result((message["status"], message.get("headers", [])))
+            elif message["type"] == "http.response.body":
+                await chunks.put(message.get("body", b""))
+                if not message.get("more_body", False):
+                    await chunks.put(None)
+
+        async def run():
+            try:
+                await self.app(scope, receive, send)
+            except BaseException as exc:
+                if not start.done():
+                    start.set_exception(exc)
+                else:
+                    await chunks.put(exc)
+            finally:
+                await chunks.put(None)
+
+        task = asyncio.create_task(run())
+        try:
+            status, headers = await start
+        except BaseException:
+            task.cancel()
+            raise
+
+        async def aclose():
+            disconnect.set()
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+
+        return httpx.Response(status, headers=headers,
+                              stream=_ChunkStream(chunks, aclose))
 
 
 def test_write_side_masks_task_messages_and_fanout(monkeypatch):
@@ -169,12 +258,12 @@ def test_read_side_masks_legacy_rows_same_entry_as_stream():
                              tl._read_engine(service.get_task(TASK_ID))) == msgs
 
 
-def test_stream_endpoint_masks_legacy_rows():
+async def test_stream_endpoint_masks_legacy_rows():
     u, token = _create_reader_token()
     _make_task(user_id=str(u["id"]))
     _insert_legacy_message(json.dumps(_credential_input()))
 
-    frame = _stream_first_frame(token)
+    frame = await _stream_first_frame(token)
     body = json.dumps(frame, ensure_ascii=False)
     assert SECRET not in body
     assert TOKEN_URL not in body
@@ -199,17 +288,20 @@ def test_info_endpoint_masks_legacy_coverage_keys():
     assert r.json()["prompt_full_length"] == len(prompt)
 
 
-def test_messages_stream_info_share_rule_set():
+async def test_messages_stream_info_share_rule_set():
     u, token = _create_reader_token()
     shared = "shared7104SecretValue"
     _make_task(user_id=str(u["id"]), prompt=f"deploy token={shared}")
     _insert_legacy_message("", f"curl -H 'token={shared}' https://example.com")
 
-    api = _client()
-    messages = api.get(f"/api/task-logs/{TASK_ID}/messages",
-                       headers=_auth_headers(token)).json()
-    frame = _stream_first_frame(token)
-    info = api.get(f"/api/task-logs/{TASK_ID}/info", headers=_auth_headers(token)).json()
+    app = __import__("src.api.main", fromlist=["app"]).app
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+        messages = (await ac.get(f"/api/task-logs/{TASK_ID}/messages",
+                                 headers=_auth_headers(token))).json()
+        info = (await ac.get(f"/api/task-logs/{TASK_ID}/info",
+                             headers=_auth_headers(token))).json()
+    frame = await _stream_first_frame(token)
 
     for payload in (messages, [frame], info["prompt"]):
         assert shared not in json.dumps(payload, ensure_ascii=False)
