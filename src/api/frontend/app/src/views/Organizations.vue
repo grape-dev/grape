@@ -644,15 +644,14 @@
           <label>{{ t('add_member.role_label') }}</label>
           <AGSelect v-model="addMemberForm.role" :options="roleOpts" />
         </div>
-        <div v-if="canGrantRoles" class="org__field">
+        <div v-if="canGrantRoles && customRoles.length" class="org__field">
           <label>{{ t('add_member.additional_label') }}</label>
-          <div v-if="customRoles.length" class="org__custom-roles">
+          <div class="org__custom-roles">
             <label v-for="r in customRoles" :key="r.code" class="org__custom-role">
               <input v-model="addMemberForm.additional_roles" type="checkbox" :value="r.code" />
               <span>{{ r.name_zh || r.name_en || r.code }}</span>
             </label>
           </div>
-          <div v-else class="org__meta">{{ t('add_member.additional_empty') }}</div>
         </div>
       </div>
       <template #footer>

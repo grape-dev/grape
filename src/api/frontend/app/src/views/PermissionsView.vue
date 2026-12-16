@@ -80,20 +80,26 @@
           <div class="cd">
             <div class="cd-h"><h2>成员列表</h2></div>
             <table class="tbl">
-              <thead><tr><th>成员</th><th>组织角色</th><th>已授角色</th><th>操作</th></tr></thead>
+              <thead><tr><th>成员</th><th>组织角色</th><th>仓库角色</th><th>操作</th></tr></thead>
               <tbody>
                 <tr v-for="m in members" :key="m.user_id">
                   <td>{{ m.username || m.user_id }}</td>
-                  <td>{{ m.role }}</td>
                   <td>
-                    <span v-for="b in memberGrants(m.user_id)" :key="b.bundle_code" class="perm-chip">
+                    <span class="perm-chip">{{ m.role }}</span>
+                    <span v-for="b in memberOrgExtras(m)" :key="b.scope_ref + b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}
                       <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">移除</a>
                     </span>
-                    <span v-if="!memberGrants(m.user_id).length" class="tx t2">无</span>
                   </td>
                   <td>
-                    <button v-if="canMember" class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">清空已授</button>
+                    <span v-for="b in memberRepoGrants(m)" :key="b.scope_ref + b.bundle_code" class="perm-chip">
+                      {{ b.bundle_code }}<small class="perm-scope"> · {{ scopeRepo(b.scope_ref) }}</small>
+                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">移除</a>
+                    </span>
+                    <span v-if="!memberRepoGrants(m).length" class="tx t2">无</span>
+                  </td>
+                  <td>
+                    <button v-if="canMember" class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">清空附加角色</button>
                   </td>
                 </tr>
               </tbody>
@@ -115,7 +121,11 @@
                 <option value="org">本组织</option>
                 <option value="repo">指定仓库</option>
               </select>
-              <input v-if="grantKind === 'repo'" v-model.trim="grantRepo" class="ipt" list="orgRepoList" placeholder="仓库名" />
+              <input v-if="grantKind === 'repo'" v-model.trim="grantRepo" class="ipt" list="orgRepoList" placeholder="仓库名" :disabled="grantAllRepos" />
+              <label v-if="grantKind === 'repo'" class="perm-inline">
+                <input v-model="grantAllRepos" type="checkbox" />
+                <span>全部仓库</span>
+              </label>
             </div>
             <div class="srow">
               <label>角色</label>
@@ -125,8 +135,8 @@
               </select>
             </div>
             <div class="perm-actions">
-              <button class="bt bt-o" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo)" @click="previewGrant">预览影响</button>
-              <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo)" @click="grantSelected">授权</button>
+              <button class="bt bt-o" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo && !grantAllRepos) || grantAllRepos || (grantAllRepos && !repos.length)" @click="previewGrant">预览影响</button>
+              <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo && !grantAllRepos) || (grantAllRepos && !repos.length)" @click="grantSelected">授权</button>
             </div>
             <p v-if="previewResult" class="tx t2">
               将获得 {{ previewResult.added.length }} 项能力，将失去 {{ previewResult.removed.length }} 项；库中绑定未改变。
@@ -302,6 +312,7 @@ const previewRoleResult = ref(null)
 const grantMember = ref('')
 const grantKind = ref('org')
 const grantRepo = ref('')
+const grantAllRepos = ref(false)
 const keyEditorOpen = ref(false)
 const orgVerifyMember = ref('')
 const orgVerifyCap = ref('')
@@ -333,6 +344,7 @@ const grantRoles = computed(() => roles.value.filter((r) => {
   return grantKind.value === 'org' ? r.code.startsWith('org-') : r.code.startsWith('repo-')
 }))
 function onGrantKindChange() {
+  if (grantKind.value !== 'repo') grantAllRepos.value = false
   if (!grantRoles.value.some((r) => r.code === grantRoleCode.value)) grantRoleCode.value = ''
 }
 const keyCaps = computed(() => caps.value.filter((c) => c.domain === keyScopeKind.value))
@@ -360,8 +372,22 @@ function scopeOf(kind, repo) {
   if (kind === 'repo') return repo ? `org:${orgId.value}/repo:${repo}` : ''
   return `org:${orgId.value}`
 }
-function memberGrants(uid) {
-  return bindings.value.filter((b) => b.subject_ref === `grape:${uid}` && b.status === 'active')
+function scopeRepo(scope) {
+  const s = String(scope || '')
+  return s.indexOf('/repo:') >= 0 ? s.split('/repo:')[1] : ''
+}
+const ORG_PRIMARY = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
+function memberAdditionalGrants(m) {
+  const primary = ORG_PRIMARY[m.role] || ''
+  return bindings.value.filter((b) =>
+    b.subject_ref === `grape:${m.user_id}` && b.status === 'active' && b.bundle_code !== primary
+  )
+}
+function memberOrgExtras(m) {
+  return memberAdditionalGrants(m).filter((b) => !scopeRepo(b.scope_ref))
+}
+function memberRepoGrants(m) {
+  return memberAdditionalGrants(m).filter((b) => !!scopeRepo(b.scope_ref))
 }
 function setTab(name) {
   tab.value = name
@@ -493,23 +519,41 @@ async function previewGrant() {
 }
 async function grantSelected() {
   if (!grantMember.value || !grantRoleCode.value) return
-  const scope = scopeOf(grantKind.value, grantRepo.value)
-  if (!scope) return
-  try {
-    await call('POST', '/authz/bindings', {
-      op: 'grant', subject: `grape:${grantMember.value}`, bundle: grantRoleCode.value,
-      scope, org_id: orgId.value,
-    })
-    G.app.showToast('授权成功：' + grantRoleCode.value + ' → ' + scope)
-  } catch (e) {
-    G.app.showToast(e && (e.error_code || e.message) || '授权失败')
-    return
+  let scopes = []
+  if (grantKind.value === 'repo' && grantAllRepos.value) {
+    scopes = [...new Set(repos.value.map((r) => String(r || '').trim()).filter(Boolean))]
+      .map((repo) => scopeOf('repo', repo)).filter(Boolean)
+  } else {
+    const scope = scopeOf(grantKind.value, grantRepo.value)
+    if (scope) scopes = [scope]
   }
+  if (!scopes.length) return
+  let ok = 0
+  const failed = []
+  for (const scope of scopes) {
+    try {
+      await call('POST', '/authz/bindings', {
+        op: 'grant', subject: `grape:${grantMember.value}`, bundle: grantRoleCode.value,
+        scope, org_id: orgId.value,
+      })
+      ok += 1
+    } catch (e) {
+      failed.push((e && (e.error_code || e.message)) || scope)
+    }
+  }
+  if (ok) {
+    G.app.showToast(grantAllRepos.value
+      ? `授权成功：${grantRoleCode.value} → ${ok} 个仓库`
+      : `授权成功：${grantRoleCode.value} → ${scopes[0]}`)
+  }
+  if (failed.length) G.app.showToast('部分仓库授权失败：' + failed.join(', '))
   previewResult.value = null
   await loadOrg()
 }
 async function removeMemberGrants(uid) {
-  const rows = memberGrants(uid)
+  const member = members.value.find((x) => String(x.user_id) === String(uid))
+  if (!member) return
+  const rows = memberAdditionalGrants(member)
   for (const b of rows) {
     await call('POST', '/authz/bindings', {
       op: 'revoke', subject: `grape:${uid}`, bundle: b.bundle_code,
@@ -625,6 +669,9 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .perm-detail { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--bg); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .perm-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: rgba(0,113,227,.08); color: var(--a); font-size: 12px; }
 .perm-chip a { cursor: pointer; color: var(--r); }
+.perm-scope { color: var(--t2); font-weight: 400; }
+.perm-inline { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.perm-inline input { width: 14px; height: 14px; margin: 0; }
 .perm-kv { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; padding: 4px 0; }
 .perm-result { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); font-size: 13px; }
 .ipt { min-height: 32px; padding: 6px 10px; border: 1px solid var(--b); border-radius: 8px; background: var(--c); color: var(--t); font-size: 13px; }
