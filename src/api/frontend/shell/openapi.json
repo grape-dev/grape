@@ -2105,6 +2105,367 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo_name}/host-request": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Request the repository host to repair credentials",
+        "description": "Notifies the repository host (managed_repos.host_user_id) that a member cannot complete a credential write. Reuses the existing notification channel and writes an audit row; no new table. The caller must be able to open the repository (user_repos row exists), and cannot request themselves.",
+        "operationId": "repos_host_request",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键（可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键（可空）"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/HostRequestBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo_name}/webhook/rebuild": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Rebuild repository webhook",
+        "description": "Rebuilds the managed webhook (delete old + create new with a fresh signing secret). Reuses the hosting ownership permission check; never falls back to a bot token when the platform only accepts a repository admin.",
+        "operationId": "repos_webhook_rebuild",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo_name}/webhook/secret": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Generate repository webhook signing secret",
+        "description": "Generates a fresh signing secret for the managed webhook and applies it upstream by rebuilding the hook. Same ownership permission check as the other hosting actions.",
+        "operationId": "repos_webhook_secret_generate",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo_name}/rehost": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Re-host repository with current account",
+        "description": "Binds the current account as host (same ownership + credential verification as the host-user bind action), then repairs hosting immediately so the missing webhook / signing secret are rebuilt within the same request.",
+        "operationId": "repos_rehost_self",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/repos/deploy-url": {
       "put": {
         "tags": [
@@ -17068,7 +17429,7 @@
           "a2a"
         ],
         "summary": "Resolve target base sha for a dispatch card (Issue #6609)",
-        "description": "Resolves the target base sha for a build-PR dispatch card (pr_number=0): PR base.sha -> target branch tip -> existing snapshot. A hit is written back to the latest a2a_event of the issue/pr anchor (clearing target_base_sha_unresolved); a miss returns an explicit error code and never falls back to the repo default branch. Accepts JWT/session token/API key (public).",
+        "description": "Resolves the target base sha for a build-PR dispatch card (pr_number=0): PR base.sha -> same-Issue open PR base.sha -> open PR base.ref tip -> target branch tip -> existing snapshot. A hit is written back to the latest a2a_event of the issue/pr anchor (clearing target_base_sha_unresolved); a miss returns an explicit error code with the repo default branch as the candidate target_base_ref, and never resolves the sha from that default. Accepts JWT/session token/API key (public).",
         "operationId": "a2a_base_sha_resolve",
         "requestBody": {
           "content": {
@@ -19021,6 +19382,16 @@
               "type": "string",
               "default": "",
               "title": "Repo Key"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
             }
           }
         ],
@@ -30350,6 +30721,16 @@
               "default": "",
               "title": "Org Issue Number"
             }
+          },
+          {
+            "name": "org_repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Org Repo Key"
+            }
           }
         ],
         "responses": {
@@ -38822,6 +39203,18 @@
         "title": "HeartbeatBodyV2",
         "description": "v2 心跳 body：v1 字段 + engine_uids 数组（uid 优先解析，失效回退 runtime_ids）。"
       },
+      "HostRequestBody": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "HostRequestBody",
+        "description": "Issue #7037 D3：申请托管人处理的说明（可选）。"
+      },
       "HostUserBindBody": {
         "properties": {
           "host_user_id": {
@@ -43202,7 +43595,11 @@
       "/api/plugins/install-requests",
       "/api/plugins/{name}/status",
       "/api/repos/favorite",
+      "/api/repos/{owner}/{repo_name}/host-request",
       "/api/repos/{owner}/{repo_name}/host-user",
+      "/api/repos/{owner}/{repo_name}/rehost",
+      "/api/repos/{owner}/{repo_name}/webhook/rebuild",
+      "/api/repos/{owner}/{repo_name}/webhook/secret",
       "/api/repos/{owner}/{repo}/host-failure",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
@@ -43383,11 +43780,21 @@
         "migration": "调用方遇 502 comment_not_persisted → 评论未落库，须重试",
         "since": "2.3.1rc1",
         "pr": "#3671"
+      },
+      {
+        "operationId": "a2a_handoff",
+        "field": "状态门拒绝返回与 skipped 枚举",
+        "was": "issue_closed 走 rc=1 文本错误、task_cancelled 走 JSON skipped，两种口径并存；skipped 未登记取值原样透传",
+        "now": "issue_closed / task_cancelled / issue_closed_prematurely 统一为 HTTP 200 + {ok:false,skipped:<reason>}；skipped 收敛为封闭枚举（src/kernel/a2a_skip_contract.py + 契约 skipped.enum），未登记取值按失败信封收口（HTTP 500 + handoff_result=failed + retryable=true，原始值转存 detail.skipped_raw）",
+        "reason": "#6871 状态门拒绝是幂等的「无需派发」结论，不是故障；调用方须能按 skipped 归类，未知取值不得冒充跳过静默丢单",
+        "migration": "调用方按 skipped 枚举归类「无需派发/排队」，不再对 issue_closed 文本或退出码判失败；日志中的 Error: a2a handoff failed: issue_closed 不再产生",
+        "since": "2.3.1rc1",
+        "pr": "#3837"
       }
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 460,
+  "x-endpoint-count": 464,
   "x-groups": [
     "a2a",
     "agents",
@@ -43428,6 +43835,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "06310e4ad",
-  "x-generated-at": "2026-12-16T14:48:09.268119+00:00"
+  "x-source-commit": "5ebaf5d12",
+  "x-generated-at": "2026-12-16T17:10:23.888280+00:00"
 }
