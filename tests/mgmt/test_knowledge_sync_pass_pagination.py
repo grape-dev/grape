@@ -59,6 +59,8 @@ class _DB:
 
 
 def test_sync_pass_pagination_is_bounded(monkeypatch):
+    import time
+
     from src.domains.mgmt import knowledge
 
     rows = [(i, "member/a%04d.md" % i, "member", "gitcode:o/r", "", 0) for i in range(1, PAGE + 1)]
@@ -66,10 +68,20 @@ def test_sync_pass_pagination_is_bounded(monkeypatch):
     monkeypatch.setattr("src.kernel.session_manager.db", _DB(rows, counter))
     monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
     monkeypatch.setattr("src.kernel.repo_key.workspace_repo_dir", lambda repo_key: "/nonexistent-repo")
-    monkeypatch.setattr(knowledge, "_sync_baseline_files", lambda: None)
+    baseline_deadlines = []
+    monkeypatch.setattr(knowledge, "_sync_baseline_files",
+                        lambda deadline=None: baseline_deadlines.append(deadline))
     monkeypatch.setattr(knowledge, "_sync_not_found", set())
 
     knowledge._knowledge_sync_pass(storage=object())
 
     assert len(counter) <= 3, "分页查询次数应为一页满 + 一页空: %r" % (counter,)
     assert counter == sorted(counter), "游标必须单调推进: %r" % (counter,)
+    # 基线补扫必须收到与本轮同一个截止时刻：它逐 repo 写 OBS，一旦跑在预算外，
+    # 一轮仍可能越过同步租期被另一实例判死抢跑。
+    assert len(baseline_deadlines) == 1, "基线补扫应被调用一次: %r" % (baseline_deadlines,)
+    _d = baseline_deadlines[0]
+    assert isinstance(_d, float), "基线补扫必须收到截止时刻，不能走默认 None: %r" % (_d,)
+    _t = time.time()
+    assert _d >= _t - 5, "截止时刻不应早于当前: %r" % (_d,)
+    assert _d <= _t + knowledge._SYNC_MAX_SECONDS + 5, "截止时刻应在预算内: %r" % (_d,)
