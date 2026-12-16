@@ -21,29 +21,45 @@ import subprocess
 import sys
 from pathlib import Path
 
+# ``\s*`` 覆盖换行，故 hunk 内 ``Counter(`` 换行后再写指标名的跨行定义同样命中。
 COUNTER_RE = re.compile(r"\bCounter\s*\(\s*[\"']([^\"']+)[\"']")
 COLLECT_NAME_RE = re.compile(r"^collect", re.IGNORECASE)
 
 
-def added_lines(diff_text: str) -> list[str]:
-    """只取 ``src/`` 下 .py 的新增行（测试/文档里的 Counter 示例不算生产指标）。"""
-    lines = []
+def added_blocks(diff_text: str) -> list[str]:
+    """``src/`` 下 .py 新增行按 hunk 聚合的文本块。
+
+    跨行 ``Counter(`` 定义的相邻两行必须拼在一起才能匹配，而拼接只能在单个
+    hunk 内进行：按文件或整段 diff 拼接，会把不同位置的新增行连成假定义。
+    """
+    blocks: list[str] = []
     current = ""
+    pending: list[str] = []
+
+    def flush() -> None:
+        if pending:
+            blocks.append("\n".join(pending))
+            pending.clear()
+
     for line in (diff_text or "").splitlines():
         if line.startswith("+++ b/"):
+            flush()
             current = line[len("+++ b/"):]
-            continue
-        if line.startswith("+++") or line.startswith("---"):
-            continue
-        if line.startswith("+") and current.startswith("src/") and current.endswith(".py"):
-            lines.append(line[1:])
-    return lines
+        elif line.startswith(("+++", "---")):
+            flush()
+            current = ""
+        elif line.startswith("@@"):
+            flush()
+        elif line.startswith("+") and current.startswith("src/") and current.endswith(".py"):
+            pending.append(line[1:])
+    flush()
+    return blocks
 
 
 def new_counter_names(diff_text: str) -> list[str]:
     names = []
-    for line in added_lines(diff_text):
-        names.extend(COUNTER_RE.findall(line))
+    for block in added_blocks(diff_text):
+        names.extend(COUNTER_RE.findall(block))
     return sorted(set(names))
 
 
