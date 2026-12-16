@@ -2570,7 +2570,7 @@ def _proc_orphan_round(workspace: str | None = None) -> dict:
             # (on 的 killed = pid + 递归逃逸 + cwd 反查, dry 用递归后代近似, 数字
             # 观察期偏保守但同口径可比较)。快照惰性构建且单轮只取一次。
             if _snap is None:
-                _snap = {q["pid"]: q for q in os_adapter._proc_snapshot()}
+                _snap = {q["pid"]: q for q in os_adapter.proc_snapshot()}
             if pid in _counted:
                 # on 语义里它已被先前候选的整树回收带走(killpg 先收走),
                 # dry 同样只计一次——去重后与 on 的实际回收集合同量纲。
@@ -2595,7 +2595,7 @@ def _proc_orphan_round(workspace: str | None = None) -> dict:
             # on 路径与 dry 同口径：单轮只取一次 /proc 快照，逐候选传入
             # terminate_process_tree 复用，不再每候选付一次全机扫描。
             if _snap is None:
-                _snap = {q["pid"]: q for q in os_adapter._proc_snapshot()}
+                _snap = {q["pid"]: q for q in os_adapter.proc_snapshot()}
             facts = os_adapter.terminate_process_tree(
                 pid, grace_seconds=os_adapter.TERM_GRACE_SECONDS, workspace=info.get("cwd"),
                 snapshot=_snap)

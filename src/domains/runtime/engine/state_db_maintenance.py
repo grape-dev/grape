@@ -579,8 +579,8 @@ def worker_metrics_snapshot() -> dict[str, Any]:
     try:
         from src.domains.runtime.engine.cleanup import proc_orphan_metrics_snapshot
         snapshot.update(proc_orphan_metrics_snapshot())
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug(f"proc_orphan metrics snapshot skipped: {e}")
     return snapshot
 
 

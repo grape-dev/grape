@@ -646,6 +646,11 @@ def _proc_snapshot() -> list:
     return out
 
 
+def proc_snapshot() -> list:
+    """巡检等外部调用方的公开快照访问器，口径与内部回收路径同源。"""
+    return _proc_snapshot()
+
+
 def task_workspace_processes(workspace: str, exclude=None) -> dict:
     """cwd 落在 workspace 内的存活进程：{pid: {cwd, cmdline, ppid, pgid, age}}。
 

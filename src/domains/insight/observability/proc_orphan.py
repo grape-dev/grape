@@ -25,6 +25,8 @@
 """
 from __future__ import annotations
 
+import logging
+
 try:
     from prometheus_client import Gauge
 except Exception:  # pragma: no cover - worker 包路径
@@ -34,6 +36,8 @@ from src.domains.insight.observability.node_series import (
     drop_node_series as _drop_node_series_shared,
     last_seen_stale as _last_seen_stale,
 )
+
+log = logging.getLogger("devops-bot")
 
 _SNAPSHOT_FIELDS = ("proc_orphan_removed_total", "proc_orphan_kept_total",
                     "proc_orphan_escalated_total", "proc_orphan_failed_total")
@@ -71,8 +75,8 @@ def collect_proc_orphan_metrics() -> None:
             snap = proc_orphan_metrics_snapshot()
             for field, gauge in _local_gauges.items():
                 gauge.set(int(snap.get(field, 0) or 0))
-        except Exception:
-            pass
+        except Exception as e:
+            log.debug(f"proc_orphan local gauge sample skipped: {e}")
         _collect_node_metrics()
     except Exception:
         return
