@@ -1,5 +1,6 @@
 """Settings 路由：凭据、通知偏好、GitCode Repo、Backend Runtimes"""
 
+import copy
 import json
 
 import re
@@ -4359,6 +4360,29 @@ def list_vcs_platforms_public():
         })
     return {"platforms": out}
 
+_RECENT_MODELS_TTL = 60.0
+_recent_models_cache: dict[tuple, tuple[float, dict]] = {}
+_recent_models_cache_lock = threading.Lock()
+
+
+def _recent_models_cache_get(key):
+    with _recent_models_cache_lock:
+        hit = _recent_models_cache.get(key)
+    if not hit:
+        return None
+    ts, val = hit
+    if time.time() - ts > _RECENT_MODELS_TTL:
+        return None
+    return copy.deepcopy(val)
+
+
+def _recent_models_cache_put(key, val) -> None:
+    with _recent_models_cache_lock:
+        if len(_recent_models_cache) > 64:
+            _recent_models_cache.clear()
+        _recent_models_cache[key] = (time.time(), copy.deepcopy(val))
+
+
 def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
     """按 runtime_ids 批量聚合 obs_llm_usage 的最近实际使用模型（top N）。
 
@@ -4370,6 +4394,13 @@ def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
     ids = [int(rid) for rid in (runtime_ids or []) if rid]
     if not ids:
         return {}
+    # 引擎列表首屏每次都要这份聚合，而它是一条 GROUP BY 全表聚合的查询（生产实测
+    # 单条 484ms，占该端点进程内耗时的近七成）。「最近使用模型」是展示字段，
+    # 60 秒内的陈旧无害；键取可见引擎集合，命中率在常态下接近 100%。
+    _cache_key = tuple(sorted(set(ids)))
+    _cached = _recent_models_cache_get(_cache_key)
+    if _cached is not None:
+        return _cached
     from src.kernel.session_manager import db, db_lock
     out: dict[int, list[dict]] = {}
     merged: dict[int, dict[str, dict]] = {}
@@ -4410,6 +4441,7 @@ def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
     for eng_id, by_model in merged.items():
         rows = sorted(by_model.values(), key=lambda r: (-r["count"], r["last_used_at"]))
         out[eng_id] = rows[:_RECENT_MODELS_TOP_N]
+    _recent_models_cache_put(_cache_key, out)
     return out
 
 def _attach_engine_models(runtimes: list[dict]) -> None:
