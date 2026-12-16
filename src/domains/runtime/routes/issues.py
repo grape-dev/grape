@@ -4559,6 +4559,16 @@ def list_repo_issues(owner: str, repo: str,
     """
     from src.api.issues_center import _query_tasks, _build_assignee_filter, _build_creator_filter, resolve_issues_page_params
     from src.domains.mgmt.public import is_org_personal
+    # 会话 token（tk_）只能读其绑定仓库；该路由历史上无仓库门禁，曾导致跨仓读。
+    if str(user.get("auth_type") or "") == "session_token":
+        _session_repo = str(user.get("repo_key") or "")
+        _session_bare = _session_repo.split(":", 1)[1] if ":" in _session_repo else _session_repo
+        if not _session_bare or _session_bare.lower() != f"{owner}/{repo}".lower():
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "SESSION_REPO_SCOPE",
+                "message": "session token 只能访问其绑定仓库",
+                "session_repo": _session_repo, "target_repo": f"{owner}/{repo}",
+            })
     _org_id = user.get("org_id", 0)
     _is_personal = is_org_personal(_org_id) if _org_id else True
     _filter_org_id = 0 if _is_personal else _org_id
