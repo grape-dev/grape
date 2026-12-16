@@ -25,7 +25,7 @@ import threading
 
 from datetime import datetime, timedelta
 
-from src.kernel.config import log, WORKSPACE_DIR
+from src.kernel.config import env_int, log, WORKSPACE_DIR
 
 from src.kernel.lock import acquire_lock, release_lock, renew_lock
 
@@ -194,12 +194,24 @@ KNOWLEDGE_CACHE_MAX = int(os.environ.get("KNOWLEDGE_CACHE_MAX", "1000"))  # 最�
 
 _sync_not_found: set[int] = set()  # sync_loop 文件不存在的记录 ID（跳过重复处理）
 
-# 单轮同步的页数上限。分页游标必须逐行推进：任何「跳过本行」的分支如果绕过游标赋值，
-# 同一批 500 行就会被无限重扫，每行每轮各进一次进程全局 db_lock。实测这种驻留把 mgmt
-# 的锁占用推到 100%（76 次/秒进锁、91.7% 线程采样停在本函数），全站页面一起排队。
-# 任何漏推进的分支都只能让单轮多翻几页，不会跨轮累积。
-_SYNC_MAX_PAGES = int(os.environ.get("KNOWLEDGE_SYNC_MAX_PAGES", "400"))
-_SYNC_NOT_FOUND_MAX = 20000
+# 单轮同步的两道预算。时间预算是主闸：本函数的 meta 租期是 600 秒，一轮跑过租期
+# 另一实例就会判本轮已死并抢跑，重复写 OBS 与库，所以预算必须与租期同量纲且留余量
+# （实测整轮 559 行 0.4 秒，480 秒只在积压量级远超当前时才会触发）。页数上限是防
+# 死循环的兜底：分页游标必须逐行推进，任何「跳过本行」的分支若绕过游标赋值，同一批
+# 500 行会被无限重扫、每行每轮各进一次进程全局 db_lock（实测把 mgmt 锁占用推到 100%，
+# 76 次/秒进锁、91.7% 线程采样停在本函数，全站页面一起排队）。
+_SYNC_LOCK_TIMEOUT = 600  # 一轮同步的租期：超过它另一实例可判定本轮已死并接手
+_SYNC_MAX_SECONDS = env_int(
+    "KNOWLEDGE_SYNC_MAX_SECONDS", _SYNC_LOCK_TIMEOUT - 120, minimum=1,
+    maximum=_SYNC_LOCK_TIMEOUT - 60,
+    why="单轮预算必须小于同步租期，否则另一实例会判本轮已死并抢跑、重复写 OBS 与库")
+_SYNC_MAX_PAGES = env_int(
+    "KNOWLEDGE_SYNC_MAX_PAGES", 400, minimum=1,
+    why="防死循环兜底：分页游标漏推进时单轮多翻几页即收尾，不跨轮累积（每页 500 行）")
+# 跳过集容量：只存文件名已不存在、无法同步的记录，按当前存量（数百行）取两个数量级余量。
+_SYNC_NOT_FOUND_MAX = env_int("KNOWLEDGE_SYNC_NOT_FOUND_MAX", 20000, minimum=100)
+# 每轮逐条打印 not-found 明细的条数上限，其余并入轮末汇总。
+_SYNC_NOT_FOUND_LOG_SAMPLE = 5
 
 def read_with_cache(storage_key: str, db_hash: str) -> str | None:
     """从内存缓存或 OBS 存储读取知识正文（hash 比对保证一致性）。
@@ -964,8 +976,12 @@ def _knowledge_sync_pass(storage):
     _t0 = time.time()
     _scanned = _synced = _failed = _not_found = 0
     cursor = 0
-    _page = 0
+    _deadline = _t0 + _SYNC_MAX_SECONDS
+    _stopped_at = ""
     for _page in range(_SYNC_MAX_PAGES):
+        if time.time() >= _deadline:
+            _stopped_at = f"time budget {_SYNC_MAX_SECONDS}s"
+            break
         with db_lock:
             c = db.cursor()
             rows = c.execute(
@@ -997,7 +1013,7 @@ def _knowledge_sync_pass(storage):
                     _not_found += 1
                     # 整批文件都不可达时逐条 ERROR 会刷出数百行，且每条都经
                     # obs-log-writer 再进一次库；只留首批明细，其余并进轮末汇总。
-                    if _not_found <= 5:
+                    if _not_found <= _SYNC_NOT_FOUND_LOG_SAMPLE:
                         log.warning(f"[knowledge] sync skip id={rid}: file not found {full_path} (repo may be deleted)")
                     continue
                 content = ""
@@ -1054,7 +1070,10 @@ def _knowledge_sync_pass(storage):
         if len(rows) < 500:
             break
     else:
-        log.warning(f"[knowledge] sync pass hit page cap {_SYNC_MAX_PAGES}, resume next round")
+        _stopped_at = f"page cap {_SYNC_MAX_PAGES}"
+    if _stopped_at:
+        log.warning(f"[knowledge] sync pass stopped at {_stopped_at}; "
+                    "unprocessed rows stay selected by obs_key='' and continue next round")
     with db_lock:
         c3 = db.cursor()
         remaining = c3.execute(
@@ -1100,7 +1119,7 @@ async def knowledge_sync_loop():
         return
 
     SYNC_LOCK_KEY = "knowledge_sync_running"
-    SYNC_LOCK_TIMEOUT = 600  # 10 分钟超时（实例挂了自动恢复）
+    SYNC_LOCK_TIMEOUT = _SYNC_LOCK_TIMEOUT
 
     while True:
         # 并发保护：检查是否有其他实例正在执行
