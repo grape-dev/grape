@@ -251,6 +251,19 @@ def pack_backend(ts):
         print("[FATAL] 缺少 legacy shell js 转译产物: src/api/frontend/shell-dist/js/api.js")
         print("        打包前请先构建：cd src/api/frontend/app && npm ci && npm run build")
         sys.exit(1)
+    # Issue #7036：出包前跑前端发布门禁——键与产物摘要绑定 / 产物 build_commit 不旧于
+    # 源码 / 无 .bak-* 残留。半旧产物混包正是「同号下发两份不同 bundle」的根因，
+    # 任一断言未过即中止出包（旧 bundle 输入非 0 退出的验收见
+    # tests/api/test_verify_frontend_release.py）。
+    gate = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "scripts", "verify_frontend_release.py")],
+        cwd=ROOT, capture_output=True, text=True, timeout=300)
+    if gate.returncode != 0:
+        print(f"[FATAL] 前端发布门禁未通过（exit={gate.returncode}）：")
+        print(gate.stdout.strip())
+        if gate.stderr.strip():
+            print(gate.stderr.strip())
+        sys.exit(1)
     # Issue #3756：登记表缺件即 FATAL（与 static-dist 缺产物同口径）。
     assert_contracts_ready(ROOT)
     make_subtar_gz(_backend_file_items(), out)
@@ -658,6 +671,15 @@ def gen_install_md(ts, sub_pkgs):
 > 包版本: {ts} (git: {git_ver})
 > 包名: {pkg_name}
 > OBS 下载: {obs_base}/{pkg_name}
+
+## 0. 前端产物纪律 (Issue #7036)
+
+- 本包的壳页缓存键（`viewjs/*.js?v=`、注入 CSS `?v=`）为产物内容摘要（sha256 前 8 位），
+  出包时已由 scripts/verify_frontend_release.py 门禁校验：键与产物绑定、产物 build_commit
+  不旧于源码、产物目录无 `.bak-*` 残留。
+- 发版机部署时禁止单文件替换 `static-dist/viewjs` 下发（同号两份 bundle 的根因）；
+  任何手工备份必须移出 `static-dist/viewjs`（移到产物目录外），目录内残留 `.bak-*`
+  会被下次门禁拦下。
 
 ## 1. 部署拓扑
 

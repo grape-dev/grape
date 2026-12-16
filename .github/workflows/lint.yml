@@ -1137,6 +1137,13 @@ jobs:
         run: npm run build
       - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)
         run: python3 scripts/check_frontend_syntax_target.py --require-artifacts
+      # Issue #7036：发布门禁在真实构建产物上跑——壳页/entry 缓存键必须等于产物
+      # 内容摘要（sha256 前 8 位）、manifest build_commit 与 CI HEAD 同源、产物目录
+      # 无 .bak-* 残留。合入时未跑生成器落键（键仍是人工整数/旧摘要）此步即红。
+      - name: "Frontend release gate (cache keys bind to bundle digests, issue #7036)"
+        run: |
+          python3 scripts/verify_frontend_release.py
+          python -m pytest -q tests/api/test_verify_frontend_release.py
       - name: "Baseline regression tests (issue #4338)"
         # 名称里的裸 `#` 前有空格，YAML 会把其后当注释 → CI 面板显示名截断成
         # 「…(issue」、单号丢失；整串加引号（与 base 的 #3878 step 同口径）。
