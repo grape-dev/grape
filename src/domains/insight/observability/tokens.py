@@ -36,9 +36,9 @@ RANGES = {"1h": 1, "6h": 6, "24h": 24, "7d": 168, "30d": 720}
 DEFAULT_RANGE = "24h"
 
 #: 明细列序（与 insight public `list_usage_detail_window` 的 SELECT 逐列一致；
-#: 行→dict 映射留在本模块，owner 只返回元组）
-_DETAIL_COLS: Tuple[str, ...] = ("task_id", "agent_type", "engine_id", "repo_key", "run_kind",
-                                 "run_id", "created_at") + TOKEN_COLS + ("cost_usd",)
+#: 行→dict 映射留在本模块，owner 只返回元组；首列 `id` 是分页游标）
+_DETAIL_COLS: Tuple[str, ...] = ("id", "task_id", "agent_type", "engine_id", "repo_key", "run_kind",
+                                  "run_id", "created_at") + TOKEN_COLS + ("cost_usd",)
 
 #: 每类返回的最大行数
 MAX_ROWS = 200
@@ -61,12 +61,18 @@ def _dt(raw: Any) -> Optional[datetime]:
     return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
 
 def window_of(range_str: str, now: Optional[datetime] = None) -> Tuple[datetime, datetime]:
-    """把 `1h/6h/24h/7d/30d`（或纯小时数）折算成 (start, end)。"""
+    """把 `1h/6h/24h/7d/30d`（或 `<n>h` / `<n>d` / 纯小时数）折算成 (start, end)。"""
     key = str(range_str or DEFAULT_RANGE).strip().lower()
     hours = RANGES.get(key)
     if hours is None:
         try:
-            hours = max(1, int(float(key.rstrip("h")))) if key.endswith("h") else int(float(key))
+            if key.endswith("d"):
+                hours = 24 * int(float(key[:-1]))
+            elif key.endswith("h"):
+                hours = int(float(key[:-1]))
+            else:
+                hours = int(float(key))
+            hours = max(1, hours)
         except (ValueError, TypeError):
             hours = RANGES[DEFAULT_RANGE]
     end = now or _now()
@@ -152,6 +158,10 @@ def _fetch(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None
            task_id: str = "", issue_id: str = "", limit: int = 20000) -> List[Dict[str, Any]]:
     """取窗口内明细（SQL 宽松窗口 ±1 天粗筛 + Python 精确窗口，见模块注释）。
 
+    宽松窗口行集可能远大于精确窗口：SQL 只按 `id` 键集分页取尽（LIMIT = 页大小），
+    不得在 SQL 侧截断——无序截断会先丢行再交 Python 精确裁剪，长窗口整个区间被截掉
+    后归零（#7175）。
+
     跨库 JOIN 已拆成两步（表各归其域，本进程不写外域 SQL）：
     ① 明细窗口读 → 本域 `insight_public.list_usage_detail_window()`；
     ② `task_id → issue_id` → `runtime_public.task_issue_id_rows()` 批量取（分块 500），
@@ -160,11 +170,19 @@ def _fetch(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None
     """
     from src.domains.insight import public as insight_public
     from src.domains.runtime import public as runtime_public
+    lo, hi = _iso(start - timedelta(days=1)), _iso(end + timedelta(days=1))
+    raw_rows: List[tuple] = []
+    page = max(1, int(limit))
+    after = 0
     try:
-        raw_rows = insight_public.list_usage_detail_window(
-            _iso(start - timedelta(days=1)), _iso(end + timedelta(days=1)),
-            repo_keys=repo_keys or (), engine_ids=engine_ids or (),
-            task_id=str(task_id) if task_id else "", limit=limit)
+        while True:
+            chunk = insight_public.list_usage_detail_window(
+                lo, hi, repo_keys=repo_keys or (), engine_ids=engine_ids or (),
+                task_id=str(task_id) if task_id else "", limit=page, after_id=after)
+            raw_rows.extend(chunk)
+            if len(chunk) < page:
+                break
+            after = int(chunk[-1][0])   # 首列 id = 游标
     except Exception as e:
         log.warning(f"obs tokens fetch failed: {e}")
         return []

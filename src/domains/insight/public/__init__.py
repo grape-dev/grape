@@ -502,27 +502,31 @@ def aggregate_llm_usage(engine_ids: list[int]) -> list[tuple]:
 #   ③ 调用方在 Python 内连接补 issue_id（缺失即 LEFT JOIN 的 NULL 侧）。
 #
 # 列序与原宽 SQL 的 `u.*` 侧逐字一致（task_id..cost_usd）；`?` 占位符，双方言同一文本。
+# 首列 `id` 是分页游标（PK，插入序单调）：LIMIT 只是页大小，截断顺序由 ORDER BY 定死。
 
 _USAGE_DETAIL_SQL = (
-    "SELECT task_id, agent_type, engine_id, repo_key, run_kind, run_id, created_at, "
+    "SELECT id, task_id, agent_type, engine_id, repo_key, run_kind, run_id, created_at, "
     "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, "
     "cost_usd FROM obs_llm_usage WHERE created_at >= ? AND created_at <= ?")
 
 
 def list_usage_detail_window(start_lo: str, start_hi: str, repo_keys=None, engine_ids=None,
-                             task_id: str = "", limit: int = 20000) -> list[tuple]:
+                             task_id: str = "", limit: int = 20000, after_id: int = 0) -> list[tuple]:
     """窗口内 LLM 用量明细（不含 issue_id，见本节头注释）。
 
     过滤口径与原 `tokens._scope` 逐字一致：
     - `repo_keys` / `engine_ids` 两组谓词**OR** 连接并整体加括号；两组皆空 → 不过滤（L2）；
     - `engine_ids` 里的假值（0/空串）丢弃（原实现 `[int(x) for x in ids if x]` 同口径），
       `repo_keys` 保留调用方给出的全部候选（原实现只判 `if keys`，不逐项过滤）；
-    - `task_id` 非空 → 追加等值过滤；`limit` 恒附加（原 SQL 末尾 `LIMIT ?`）。
+    - `task_id` 非空 → 追加等值过滤；`after_id` 非零 → 键集游标 `id > ?`（AND，不并入
+      repo/engine 的 OR 组），供调用方分页取尽窗口；
+    - `limit` 恒附加（页大小）；末尾 `ORDER BY id ASC` 使截断面确定（无序截断会按存储顺序
+      丢弃任意行，见 #7175）。
     """
     conds: list[str] = []
     args: list = [start_lo, start_hi]
     for col, values, drop_falsy in (("repo_key", repo_keys, False),
-                                    ("engine_id", engine_ids, True)):
+                                     ("engine_id", engine_ids, True)):
         vals = [v for v in (values or []) if v is not None]
         if drop_falsy:
             vals = [v for v in vals if v]
@@ -537,7 +541,10 @@ def list_usage_detail_window(start_lo: str, start_hi: str, repo_keys=None, engin
     if task_id:
         sql += " AND task_id = ?"
         args.append(str(task_id))
-    sql += " LIMIT ?"
+    if int(after_id) > 0:
+        sql += " AND id > ?"
+        args.append(int(after_id))
+    sql += " ORDER BY id ASC LIMIT ?"
     args.append(max(1, int(limit)))
     with _any_cursor() as c:
         c.execute(sql, tuple(args))
