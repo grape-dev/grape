@@ -231,6 +231,7 @@
                 </select>
                 <select v-if="row.kind === 'repo'" v-model="row.repo" class="ipt">
                   <option value="">选择仓库</option>
+                  <option value="__all__">全部仓库</option>
                   <option v-for="repo in keyOrgRepos[row.org_id] || []" :key="repo" :value="repo">{{ repo }}</option>
                 </select>
               </div>
@@ -705,6 +706,9 @@ function keyRowScope(row) {
     : `org:${row.org_id}`
 }
 function keyRowLabel(row) {
+  if (row.kind === 'repo' && row.repo === '__all__') {
+    return '仓库级 · 全部仓库 · ' + orgNameOf(row.org_id)
+  }
   return scopeLabel(keyRowScope(row))
 }
 function keyCapsFor(row) {
@@ -727,9 +731,19 @@ function addKeyRow() {
 async function saveKeyRow(row) {
   if (!keyId.value || !row.org_id) return
   if (row.kind === 'repo' && !row.repo) return G.app.showToast('请选择仓库')
-  await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
-    org_id: row.org_id, scope: keyRowScope(row), capabilities: row.capabilities || [],
-  })
+  let repos = [row.repo]
+  if (row.kind === 'repo' && row.repo === '__all__') {
+    repos = keyOrgRepos.value[row.org_id] || []
+    if (!repos.length) return G.app.showToast('该空间没有可授权的仓库')
+  }
+  const scopes = row.kind === 'repo'
+    ? repos.map((repo) => `org:${row.org_id}/repo:${repo}`)
+    : [`org:${row.org_id}`]
+  for (const scope of scopes) {
+    await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
+      org_id: row.org_id, scope, capabilities: row.capabilities || [],
+    })
+  }
   G.app.showToast('授权已保存：' + keyRowLabel(row))
   await loadKeySelection()
   await loadKeyScopes(tokens.value)

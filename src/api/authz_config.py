@@ -92,6 +92,16 @@ def api_tokens(user: dict = Depends(get_current_user_or_api_key)):
 def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     def run():
         guard_scope(user, "org.member.read", _org(org_id))
+        from src.domains.mgmt.user.org_db import is_org_personal
+
+        if is_org_personal(org_id):
+            # 个人空间的仓库在 managed_repos.org_id 为空；按当前用户个人仓口径取。
+            from src.domains.mgmt.user import db as user_db
+
+            rows = user_db.get_managed_repos(user["id"], org_id=org_id, personal_org=True)
+            names = sorted({str(r.get("repo_name") or r.get("full_name") or "").split("/")[-1]
+                            for r in rows if (r.get("repo_name") or r.get("full_name"))})
+            return {"items": [{"name": n} for n in names if n]}
         from src.api.db_setup import db, db_lock
 
         with db_lock:
