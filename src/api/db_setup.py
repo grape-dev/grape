@@ -2475,20 +2475,6 @@ _ACCOUNT_FK_USER_ID_COLS = (
 
 
 
-_ORG_DOMAIN_TEXT_COLS = (
-    ("organization", "owner_id"),
-    ("org_member", "org_id"),
-    ("org_member", "invited_by"),
-    ("org_invitation", "org_id"),
-    ("org_invitation", "inviter_id"),
-    *[(t, "org_id") for t in _ORG_ID_TABLES],
-    # 组织下派/上下文表（本轮新增）：存量库旧 DDL 为 INTEGER org_id，随批 TEXT 化
-    ("grape_t_org_dispatch", "org_id"),
-    ("grape_t_org_context", "org_id"),
-)
-
-
-
 def _rebuild_table_text_columns(c, table, cols, text_cols) -> None:
     """任意表整表重建：把 text_cols 中各列亲和 INTEGER/NUMERIC → TEXT，数据保值拷贝。
 
@@ -2602,47 +2588,6 @@ def _widen_mysql_account_fk_user_id_cols() -> int:
     return len(targets)
 
 
-def _rebuild_organization_text_pk(c, cols) -> None:
-    """organization 整表重建：id INTEGER PRIMARY KEY AUTOINCREMENT → TEXT PRIMARY KEY，
-    owner_id 同批 TEXT 化，存量值 CAST 保值拷贝（手法对齐 UuidPkMigration._auto_sqlite_plan，
-    但作用于任意 conn——迁移函数收 conn 参数，不能依赖 session_manager 全局连接）。"""
-    import re
-    row = c.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='organization'"
-    ).fetchone()
-    ddl = (row[0] or "") if row else ""
-    new_create, _n = re.subn(r"(\bid\s+)INTEGER PRIMARY KEY AUTOINCREMENT",
-                             r"\1TEXT PRIMARY KEY", ddl, count=1)
-    if _n != 1:
-        raise ValueError("organization: DDL 无 INTEGER PRIMARY KEY AUTOINCREMENT，重建中止")
-    text_cols = ("id", "owner_id")
-    for col in text_cols:
-        _qmarks = chr(96) + chr(34) + chr(92) + "["
-        _pat = "([" + _qmarks + "]?" + col + "[" + _qmarks + "]?\\s+)INTEGER\\b"
-        new_create, _n = re.subn(_pat, lambda m: m.group(1) + "TEXT", new_create, count=1)
-    old = "organization__text_rebuild_old"
-    c.execute("DROP TABLE IF EXISTS " + old)
-    c.execute(mgmt_mig.ALTER_ORGANIZATION + old)
-    c.execute(new_create)
-    _names = ", ".join(r[1] for r in cols)
-    _sel = ", ".join(f"CAST({col} AS TEXT)" if col in text_cols else col
-                     for col in (r[1] for r in cols))
-    c.execute(mgmt_mig.organization_insert_from(old, _names, _sel))
-    _idx = c.execute("SELECT name, sql FROM sqlite_master "
-                     "WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (old,)).fetchall()
-    _destructive_ddl(c, f"DROP TABLE {old}", kind_hint="cleanup")
-    for _name, _sql in _idx:
-        _sql = _sql.replace(f'"{old}"', '"organization"').replace(f"'{old}'", "'organization'")
-        try:
-            c.execute(_sql)
-        except Exception:
-            try:
-                c.execute(f'DROP INDEX IF EXISTS "{_name}"')
-                c.execute(_sql)
-            except Exception as e:
-                log.warning(f"org text migration: index rebuild failed on organization.{_name}: {e}")
-
-
 # MySQL 侧 org 域列的目标类型（D105 第三批 MySQL 分支）。
 # 核心表 org_id 用 TEXT，与全新库 `ADD COLUMN org_id TEXT` 一致；
 # organization.id 是主键、org_member 上还挂着 UNIQUE(org_id,user_id)，
@@ -2658,98 +2603,22 @@ _ORG_MYSQL_TEXT_COLS = (
     ("org_invitation", "inviter_id", "VARCHAR(36)"),
 ) + tuple((_t, "org_id", "TEXT") for _t in _ORG_ID_TABLES)
 
+# SQLite 侧同批 TEXT 化的引用列（能力②亲和归一 + 能力①哨兵改写共用同一份清单）：
+# owner_id / org_id / inviter_id / invited_by + 核心表 org_id；organization.id 主键
+# 由 UuidPkMigration 按 pk_table 自省重建，不在此清单内。
+_ORG_TEXT_COLS = (
+    ("organization", "owner_id"),
+    ("org_member", "org_id"),
+    ("org_member", "invited_by"),
+    ("org_invitation", "org_id"),
+    ("org_invitation", "inviter_id"),
+    # 组织下派/上下文表（本轮新增）：存量库旧 DDL 为 INTEGER org_id，随批 TEXT 化
+    ("grape_t_org_dispatch", "org_id"),
+    ("grape_t_org_context", "org_id"),
+) + tuple((_t, "org_id") for _t in _ORG_ID_TABLES)
+
 # 版本号单点定义：登记处与日志/自检引用同一常量，避免两处字面量漂移（QA I3）。
 _ORG_TEXT_MIGRATION_VERSION = "202611190100"
-
-
-def _widen_mysql_org_ids(conn=None) -> int:
-    """MySQL 侧 org 域列字符串化 + 哨兵 0 → ''（D105 第三批，升级库专用）。
-
-    为什么需要本函数：`_migrate_add_org_id_columns()` 只在列**缺失**时
-    `ADD COLUMN org_id TEXT`，对存量库已存在的 INT 列既不报错也不转换；
-    而 SQLite 的整表重建分支（`_normalize_org_domain_text`）用的是 PRAGMA /
-    sqlite_master，在 MySQL 上是 1064。结果：老 schema + 新代码的 MySQL 库，
-    任何一次新建 runtime 凭据都因「'' 写 int 列」报
-    `(1366, "Incorrect integer value: '' for column 'org_id'")`。
-
-    口径与 DDL 一致（`_ORGANIZATION_DDL` / `_ORG_MEMBER_DDL` 等）：org 域 id 为
-    字符串、'' 表示未归属/全局。存量整型值保值字符串化（1 → '1'，不重编号），
-    因此不会与既有 org_id 行错位。本函数幂等：已是字符串族的列零改动。
-    返回：实际 ALTER 的列数。
-
-    注意：`MODIFY COLUMN` 在 MySQL 上是 COPY 算法，会锁写整表——迁移在启动时
-    执行一次，大表（events / agent_tasks）请安排维护窗口或低峰期首启。
-    """
-    from src.kernel.session_manager import db as _pdb
-    conn = conn if conn is not None else _pdb
-    c = conn.cursor()
-    altered = 0
-    rewritten = 0
-    view_tables = []
-    for table, col, target in _ORG_MYSQL_TEXT_COLS:
-        # 本库不是该表 owner 时，拿到的是**跨域可更新视图**（三库拓扑）：ALTER 必
-        # 1346/1347，UPDATE 会穿透改写别域基表（架构守护 A11/B-1）。视图列是建
-        # 视图时的快照，转换只能由 owner 域进程做——本域跳过，owner 域跑同一条
-        # 登记迁移并盖章；视图可见性由 scripts/sync_domain_views.py 重建保证。
-        c.execute("SELECT TABLE_TYPE FROM information_schema.TABLES "
-                  "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table,))
-        trow = c.fetchone()
-        if not trow:
-            continue                      # 表不在本库（三库分域的另一半），跳过
-        if str(trow[0]).upper() != "BASE TABLE":
-            view_tables.append(table)
-            continue
-        c.execute(
-            "SELECT IS_NULLABLE, DATA_TYPE, COLUMN_DEFAULT FROM information_schema.columns "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
-            (table, col))
-        row = c.fetchone()
-        if not row:
-            continue                      # 表/列不在本库（三库分域的另一半），跳过
-        nullable, dtype, default = row[0], (row[1] or "").lower(), row[2]
-        if dtype not in ("char", "varchar", "tinytext", "text", "mediumtext", "longtext"):
-            suffix = " NOT NULL" if nullable == "NO" else ""
-            # 存量列的数值默认值（invited_by DEFAULT 0 一类）跟着列一起保留，
-            # 否则未显式赋值的 INSERT 会从 0 变成 NULL，哨兵口径不一致。
-            # TEXT/BLOB 在 MySQL 上只接受**表达式**默认值（DEFAULT ('')），
-            # 字面量 DEFAULT '0' 会报 1101，所以只对 VARCHAR 目标保留默认值。
-            if default not in (None, "") and target.lower().startswith("varchar"):
-                suffix += f" DEFAULT '{default}'"
-            # 危险 DDL 唯一入口（Issue #536 D4-2）：蓝绿共存期落后实例跳过，
-            # 且跳过必须**不盖章**（raise），否则列永远停在 INT（QA M3）。
-            if not _destructive_ddl(c, f"ALTER TABLE {table} MODIFY {col} {target}{suffix}"):
-                raise RuntimeError(
-                    f"org text normalize: ALTER {table}.{col} 被 cleanup 门槛拦下"
-                    "（本实例版本落后于 meta.min_code_version）→ 本次不盖章，下版本重试")
-            # _destructive_ddl 对非 MDL 异常只记 WARNING 仍返回 True（fail-open），
-            # 所以「转换成功」必须自己复检列型，否则日志与计数会把失败读成成功（QA I1）。
-            c.execute(
-                "SELECT DATA_TYPE FROM information_schema.columns "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
-                (table, col))
-            got = str((c.fetchone() or [""])[0] or "").lower()
-            if got not in ("char", "varchar", "tinytext", "text", "mediumtext", "longtext"):
-                log.error(f"org text normalize (MySQL): {table}.{col} ALTER 后仍为 {got or '?'}")
-                raise RuntimeError(
-                    f"org text normalize: {table}.{col} MODIFY 未生效（仍为 {got or '?'}）"
-                    "→ 本次不盖章，下次启动重试")
-            altered += 1
-            log.info(f"org text normalize (MySQL): {table}.{col} {dtype} -> {target}{suffix}")
-        # 哨兵统一：0 / '0' / NULL → ''（与 SQLite 分支 #③ 同口径）。
-        # 先 LIMIT 1 探一下再写：已字符串化的库不让每次启动都全表 UPDATE 一遍
-        # （events / agent_tasks 是大表，QA I3）。
-        c.execute(f"SELECT 1 FROM {table} WHERE {col}='0' OR {col} IS NULL LIMIT 1")
-        if c.fetchone():
-            c.execute(f"UPDATE {table} SET {col}='' WHERE {col}='0' OR {col} IS NULL")
-            rewritten += getattr(c, "rowcount", 0) or 0
-    if view_tables:
-        log.info("org text normalize (MySQL): 跳过 %d 张跨域视图 %s（非本域 owner，"
-                 "由 owner 域进程转换，视图侧需 sync_domain_views 重建）",
-                 len(set(view_tables)), sorted(set(view_tables)))
-    if altered:
-        log.info(f"org text normalize (MySQL): {altered} column(s) widened, "
-                 f"{rewritten} sentinel row(s) rewritten")
-    return altered
 
 
 def _org_columns_not_text(conn=None) -> list:
@@ -2791,63 +2660,6 @@ def _org_columns_not_text(conn=None) -> list:
                 and "CHAR" not in decl.upper() and "CLOB" not in decl.upper():
             bad.append((table, col, decl))
     return bad
-
-
-def _normalize_org_domain_text(conn) -> int:
-    """org 域 id TEXT 归一：organization.id 主键 TEXT 化 + owner_id/
-    org_id/inviter_id/invited_by/核心表 org_id 列 TEXT 亲和 + 哨兵 0 → ''。
-
-    SQLite 分支整表重建（PRAGMA / sqlite_master）；MySQL 分支走
-    `_widen_mysql_org_ids()`（information_schema + 列宽调整）。
-    早期实现只有 SQLite 分支且在 MySQL 上直接 1064——升级库的 org_id 因此
-    永远是 INT，新代码写 '' 哨兵时 1366（凭据生成失败）。
-
-    幂等：id 已 TEXT、各列亲和已 TEXT 且无混型行、哨兵已 '' 时零改动。
-    亲和非 TEXT（存量库旧 DDL）时整表重建——纯 CAST 会被 INTEGER 亲和翻回
-    integer（202611091000 同口径实锤）。表/列不存在逐项跳过。
-    返回：重建路径 -1；否则改写行数（MySQL 返回 ALTER 列数）。"""
-    from src.kernel.mysql_compat import get_db_backend
-    if get_db_backend() != "sqlite":
-        return _widen_mysql_org_ids(conn)
-    c = conn.cursor()
-    changed = 0
-    rebuilt = False
-
-    # ① organization.id 主键（TEXT PK 重建，owner_id 随批）
-    _cols = _ddl_safety.table_info_rows(c, "organization")
-    if _cols:
-        _decl = next((r[2] or "" for r in _cols if r[1] == "id"), None)
-        if _decl is not None and _decl.strip().upper() != "TEXT":
-            _rebuild_organization_text_pk(c, _cols)
-            rebuilt = True
-
-    # ② 引用列 TEXT 亲和归一（保值）
-    for table, col in _ORG_DOMAIN_TEXT_COLS:
-        _cols = _ddl_safety.table_info_rows(c, table)
-        if not _cols:
-            continue
-        _decl = next((r[2] or "" for r in _cols if r[1] == col), None)
-        if _decl is None:
-            continue
-        if _decl.strip().upper() != "TEXT":
-            _rebuild_table_text_columns(c, table, _cols, (col,))
-            rebuilt = True
-            continue
-        changed += c.execute(
-            f"UPDATE {table} SET {col} = CAST({col} AS TEXT) "
-            f"WHERE typeof({col}) != 'text'").rowcount
-
-    # ③ 哨兵改写：0 → ''（''=全局/未归属；对齐 owner 列 ''=unowned 口径）
-    for table, col in _ORG_SENTINEL_COLS:
-        _cols = _ddl_safety.table_info_rows(c, table)
-        if not _cols or not any(r[1] == col for r in _cols):
-            continue
-        changed += c.execute(
-            f"UPDATE {table} SET {col}='' WHERE {col}='0' OR {col}=0").rowcount
-
-    if rebuilt:
-        return -1
-    return changed or 0
 
 
 def _mysql_view_base_table(c, table: str):
@@ -3039,8 +2851,6 @@ def _normalize_whitelist_null_literals(c):
         except Exception as e:
             log.warning(f"_normalize_whitelist_null_literals({col}) failed: {e}")
 
-
-_ORG_SENTINEL_COLS = _ORG_DOMAIN_TEXT_COLS
 
 _TEXT_IDENT_COLS = ("issue_number", "parent_issue_number")
 
@@ -12629,37 +12439,59 @@ register_migration(**_M_CAT_COLLAPSE_RT)
 
 register_migration(**_M_SKILL_INTRO_OVERRIDE)
 
-# ===== 2026-11-19 补正：D105 第三批 org 域 TEXT 化从未在 MySQL 存量库执行 =====
-# 事故链：`_normalize_org_domain_text()` 只实现了 SQLite 分支（PRAGMA / sqlite_master
-# 整表重建），MySQL 上直接 1064；而 `_migrate_add_org_id_columns()` 只在列缺失时
-# `ADD COLUMN org_id TEXT`，对已存在的 INT 列既不报错也不转换。于是「老 schema +
-# 新代码」的 MySQL 库上，`org_id` 永远是 INT，而新代码把未归属/个人组织写成 ''
-# 哨兵 —— 新建 runtime 凭据必报 (1366, "Incorrect integer value: '' for column
-# 'org_id'")，前端「AI Devspace 云开发环境」卡片点创建即失败。
-# 修法：补 MySQL 分支（_widen_mysql_org_ids）+ 注册式迁移补齐存量库。
+# ===== D105 第三批 org 域 TEXT 化（声明式，Issue #3382）=====
+# `_migrate_add_org_id_columns()` 只在列缺失时 `ADD COLUMN org_id TEXT`，对存量库
+# 已存在的 INT 列既不报错也不转换；「老 schema + 新代码」的 MySQL 库里 org_id 会
+# 停在 INT，而新代码把未归属/个人组织写成 '' 哨兵 → 新建 runtime 凭据必报
+# (1366, "Incorrect integer value: '' for column 'org_id'")，前端「AI Devspace
+# 云开发环境」卡片点创建即失败。整批转换由 UuidPkMigration 单一声明承载，
+# 版本 202611183007（SQLite 专用）与 _ORG_TEXT_MIGRATION_VERSION 两条登记迁移共用。
 # 号段核对（提交前）：源码 register_migration 与四套目标库
 # grape_t_schema_migrations 均未占用 202611190100。
+def _uuid_pk_org_domain_migration():
+    """D105 第三批 org 域字符串化声明（UuidPkMigration 单一声明点，Issue #3382）。
+
+    口径全部收进本声明，两条登记迁移共用同一对象：
+
+    - SQLite 引用列 TEXT 亲和归一（organization.owner_id / org_member.org_id·invited_by /
+      org_invitation.org_id·inviter_id / 核心表 org_id）——纯 CAST 会被 INTEGER
+      亲和翻回 integer，必须整表重建 + CAST 保值；
+    - 哨兵 0/'0'/NULL → ''（''=全局/未归属，对齐 owner 列 ''=unowned 口径）；
+    - MySQL 按列目标型放宽（`_ORG_MYSQL_TEXT_COLS`）：主键/唯一键成员用 VARCHAR(36)
+      （MySQL 不允许 TEXT 直接进主键/索引 1170），核心表 org_id 用 TEXT（与全新库
+      `ADD COLUMN org_id TEXT` 一致）；跨域视图跳过、存量数值 DEFAULT 随列保留；
+    - 危险 DDL（MODIFY / RENAME / DROP）经 `_destructive_ddl`（cleanup 门槛）：
+      被拦下 raise 不盖章，转换后复检列型不误报成功。
+    """
+    from src.api.uuid_pk_migration import UuidPkMigration
+    return UuidPkMigration(
+        pk_table="organization",
+        sqlite_text_affinity_cols=_ORG_TEXT_COLS,
+        sentinel_rewrite_cols=_ORG_TEXT_COLS,
+        mysql_col_types=_ORG_MYSQL_TEXT_COLS,
+        destructive_ddl_hook=_destructive_ddl,
+    )
+
+
 def _fn_normalize_org_domain_text() -> None:
     """D105 第三批 org 域字符串化（存量补齐；幂等，按域进程各跑一次）。
 
     只处理**本域库里存在**的表：三库拓扑下 mgmt 进程改 organization/org_member 等，
-    runtime 进程改 runtime_credentials/agent_tasks 等，缺表按项跳过。
+    runtime 进程改 runtime_credentials/agent_tasks 等，缺表/跨域视图按项跳过。
 
-    转换后自查列类型：`_destructive_ddl()` 对非 MDL 异常抛出（不盖章），
-    只有「已达目标态」错误码放行；但放行不等于生效，仍以列类型实查为准（QA M3/I2）。发现仍有数值列 → ERROR +
-    raise，执行器据此不盖章、下次启动重试——本函数属注册式迁移，存量库每次启动
-    都会跑到（QA M2）。
+    转换后自查列类型：`_destructive_ddl()` 对 MDL 超时等异常抛出（不盖章），
+    「已达目标态」错误码才放行；但放行不等于生效，仍以列类型实查为准（QA M3/I2）。
+    发现仍有数值列 → ERROR + raise，执行器据此不盖章、下次启动重试——本函数属
+    注册式迁移，存量库每次启动都会跑到（QA M2）。
     """
-    with db_lock:
-        n = _normalize_org_domain_text(db)
-        db.commit()
+    _uuid_pk_org_domain_migration().run(db)
     bad = _org_columns_not_text(db)
     if bad:
         log.error(f"org domain text normalize 后仍有数值列（'' 哨兵会报 1366）: {bad}")
         raise RuntimeError(
             f"org domain text normalize 未完成：{len(bad)} 列仍非字符串族 {bad}；"
             "本次不盖章，下次启动重试（大表 MODIFY 是 COPY 锁写，需安排低峰/维护窗口）")
-    log.info(f"org domain text normalize 完成（本域改动: {n}）")
+    log.info("org domain text normalize 完成（声明式 UuidPkMigration）")
 
 
 def _fn_normalize_org_domain_text_sqlite() -> None:
@@ -12669,20 +12501,18 @@ def _fn_normalize_org_domain_text_sqlite() -> None:
     ``INTEGER PRIMARY KEY AUTOINCREMENT``，而 create_org 已改为写入 uuid7 字符串
     （TEXT 主键）——旧库创建组织会直接 ``datatype mismatch``，组织 provisioning
     全链路不可用。MySQL 环境的 org 域 TEXT 化已由历史迁移盖章，
-    这里只处理 SQLite 旧 DDL（PRAGMA 重建，见 _normalize_org_domain_text）。
+    这里只处理 SQLite 旧 DDL。
 
     为什么单独保留：迁移 202611183007 已在各环境盖章，删号会让它永久跳过
     （迁移台账按版本号判「已执行」）。后续的跨域 TEXT 化收敛到
     202611190100（d105-org-domain-text-normalize），两者并存不重复执行：
     本迁移在 MySQL 上直接返回，收敛版在 SQLite 上同样幂等。
     """
-    from src.kernel.session_manager import _is_mysql_backend, db as _db, db_lock as _db_lock
+    from src.kernel.session_manager import _is_mysql_backend, db as _db
     if _is_mysql_backend():
         # MySQL：历史迁移已把 org 域改为 VARCHAR/TEXT，无需重复处理。
         return
-    with _db_lock:
-        _normalize_org_domain_text(_db)
-        _db.commit()
+    _uuid_pk_org_domain_migration().run(_db)
 
 
 register_migration(
