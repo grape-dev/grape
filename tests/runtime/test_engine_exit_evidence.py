@@ -456,3 +456,122 @@ class TestEvidenceCorrections:
             write_engine_exit_artifact(1, backend=f"b{i}")
         remaining = [p for p in tmp_path.iterdir() if p.suffix == ".json"]
         assert len(remaining) == 3, "artifacts 超出上限必须轮转，目录不无限增长"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 7. ACP 引擎：协议层不回传原始管道时的退出证据
+# ══════════════════════════════════════════════════════════════════════
+
+class _AcpDoneBackend:
+    """ACP 分派假 backend：done 只含协议层能给出的字段，无原始 stdout/stderr 管道。"""
+
+    def __init__(self, name, done_fields):
+        self.name = name
+        self.binary = "python3"
+        self._done = done_fields
+
+    def acp_backend(self):
+        return self
+
+    def get_env(self, account="", user_id=0):
+        return {}
+
+    def stream_execute(self, prompt, cwd, session_id="", env=None,
+                       max_exec_seconds=600, agent_label=""):
+        yield ("done", dict(self._done, oc_session_id=session_id))
+
+
+class TestAcpExitEvidence:
+    def _run(self, monkeypatch, tmp_path, name, done_fields):
+        from src.domains.runtime.agents.executor import _BACKENDS, stream_agent
+        monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_DIR", str(tmp_path))
+        reset_engine_exit_streak()
+        _BACKENDS[name] = _AcpDoneBackend(name, done_fields)
+        events = list(stream_agent("prompt", os.getcwd(), session_id="sess-acp-6743",
+                                   backend_name=name, max_exec_seconds=5,
+                                   env_extra={"REPO_FULL_NAME": "o/r"}))
+        done = [d for et, d in events if et == "done"][0]
+        files = [p for p in tmp_path.iterdir() if p.suffix == ".json"]
+        assert files, "ACP 非零退出同样要落盘 artifacts"
+        return done, json.load(open(files[0], encoding="utf-8"))
+
+    def test_stderr_empty_falls_back_to_errors_and_process_tails(self, monkeypatch,
+                                                                tmp_path, caplog):
+        """hermes initialize/session 失败形态：stderr 空、错误只在 errors。
+
+        artifacts 必须靠 done.errors 与 process_results 尾部补齐，且不得因协议层
+        不回传 stderr 而误触发 engine_exit_no_stderr（那是「引擎无遗言」专属告警）。
+        """
+        with caplog.at_level(logging.INFO, logger="devops-bot"):
+            done, data = self._run(monkeypatch, tmp_path, "acpinit6743", {
+                "exit_code": -1, "text": "", "stderr": "",
+                "errors": ["initialize failed: handshake timeout"],
+                "process_results": [{"exit_code": 1,
+                                     "stdout_tail": "step-1\nstep-2",
+                                     "stderr_tail": ""}],
+            })
+        assert done["exit_code"] == -1
+        assert "initialize failed: handshake timeout" in data["stderr"]
+        assert data["stderr_empty"] is False
+        assert data["stdout_tail"] == ["step-1", "step-2"], "process_results 尾部不得丢"
+        assert data["capture_basis"] == {"stderr": "done_errors",
+                                         "stdout": "process_results"}
+        assert not [r for r in caplog.records if "engine_exit_no_stderr" in r.message], \
+            "协议层不回传 stderr 不等于空遗言崩溃，不得触发该告警"
+
+    def test_protocol_without_stdout_is_annotated(self, monkeypatch, tmp_path):
+        """协议层确实拿不到 stdout 时，artifacts 要注明口径而不是留下无解释的空尾。"""
+        done, data = self._run(monkeypatch, tmp_path, "acpempty6743", {
+            "exit_code": 1, "text": "", "stderr": "",
+            "errors": ["session/new failed: engine unreachable"],
+        })
+        assert data["stdout_tail"] == []
+        assert data["capture_basis"]["stdout"] == "acp_protocol_no_raw_stdout"
+        assert data["capture_basis"]["stderr"] == "done_errors"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 8. executor 主动终止的归因分桶：stdout EOF 后等待超时同样记 killed
+# ══════════════════════════════════════════════════════════════════════
+
+class TestExecutorTerminationAttribution:
+    def _register(self, backend):
+        from src.domains.runtime.agents.executor import _BACKENDS
+        _BACKENDS[backend.name] = backend
+        return backend.name
+
+    def test_stdout_eof_wait_timeout_bins_killed(self, tmp_path, monkeypatch):
+        """stdout EOF 后进程不退出 = worker 自己终止，须与静默超时同归 killed。
+
+        归成 crash 会把 worker 的终止计进真实崩溃桶，正是本单要消除的稀释。
+        """
+        import subprocess
+
+        from src.domains.runtime.agents.executor import stream_agent
+        monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_DIR", str(tmp_path))
+        monkeypatch.delenv("AGENT_SILENT_WINDOW", raising=False)
+        monkeypatch.delenv("AGENT_SILENT_EXTEND_CAP", raising=False)
+        reset_engine_exit_streak()
+        real_wait = subprocess.Popen.wait
+
+        def fast_eof_wait(self, timeout=None):
+            # 只压缩 stdout EOF 后的固定等待；terminate 的收尾等待仍走真实实现
+            if timeout == 120:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            return real_wait(self, timeout=timeout)
+        monkeypatch.setattr(subprocess.Popen, "wait", fast_eof_wait)
+
+        code = ("import os, time\n"
+                "print('one', flush=True)\n"
+                "os.close(1)\n"
+                "time.sleep(30)\n")
+        name = self._register(_ScriptBackend("eofhang6743", code))
+        events = list(stream_agent("prompt", os.getcwd(), backend_name=name,
+                                   max_exec_seconds=5,
+                                   env_extra={"REPO_FULL_NAME": "o/r"}))
+        done = [d for et, d in events if et == "done"][0]
+        assert done["exit_code"] in (-9, -15), done
+        files = [p for p in tmp_path.iterdir() if p.suffix == ".json"]
+        assert files, "worker 主动终止同样要落盘证据"
+        data = json.load(open(files[0], encoding="utf-8"))
+        assert data["kind"] == EXIT_KIND_KILLED, data
