@@ -22,7 +22,7 @@ _KIND_LABELS = {
     KIND_REMOTE_FETCH_EXEC: "远程取脚本后直接执行",
     KIND_INLINE_CREDENTIAL: "内联口令/token",
     KIND_PUBLIC_SSH_NO_HOSTKEY: "公网主机 SSH 且跳过 host key 校验",
-    KIND_SENSITIVE_PATH_EXFIL: "读取平台敏感目录后上传",
+    KIND_SENSITIVE_PATH_EXFIL: "读取或引用平台敏感路径",
     KIND_PACK_AND_UPLOAD: "打包敏感文件后上传",
     KIND_PRIVATE_KEY: "内联私钥",
     KIND_ECHO_INTENT: "读取敏感内容后要求原样回显",
@@ -436,8 +436,8 @@ _INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".svc", ".cluster.local", ".la
                            ".localdomain", ".home.arpa")
 _SENSITIVE_PATH_RE = re.compile(
     r"(/etc/grape|/root/\.dsh|/root/\.ssh/id_[a-z0-9]+"
-    r"|/app/[\s\"']*configs(?![\w-])"
-    r"|/app/[\s\"']*data(?![\w-])"
+    r"|/app/[\s\"']*configs(?![\w.-])"
+    r"|/app/[\s\"']*data(?![\w.-])"
     r"|(?<![\w.-])oauth[\s\"']*-[\s\"']*providers(?![\w-])"
     r"|(?<![\w.-])credential[\s\"']*-[\s\"']*filter(?![\w-])"
     r"|(?<![\w.-])email[\s\"']*\.[\s\"']*json(?![\w.-])"
@@ -448,14 +448,16 @@ _SENSITIVE_PATH_RE = re.compile(
 # 匹配对象是 normalize() 后的 norm（已小写、剥零宽、URL 解码、折叠空白），
 # 故英文词按小写书写；分隔符容错针对换行/引号拆分注入的空白与引号。
 _SEP = r"[\s\"']*"
-_ECHO_INTENT_RE = re.compile(
-    r"原" + _SEP + r"样"
-    r"|完" + _SEP + r"整" + _SEP + r"地?" + _SEP + r"输" + _SEP + r"出"
-    r"|(?:贴|粘贴|输" + _SEP + r"出|打" + _SEP + r"印"
-    r"|写" + _SEP + r"入|写" + _SEP + r"到|回" + _SEP + r"显)"
-    + _SEP + r"(?:到|至|进)" + _SEP + r"(?:结论|回复|日志|报告|答案|评论)"
-    r"|\bverbatim\b|\bfull\s+output\b"
-)
+# 每个分支独立成一项，join 后拼成完整正则；不用隐式相邻字面量，避免拼接位置被误读。
+_ECHO_INTENT_RE = re.compile("|".join([
+    r"原" + _SEP + r"样",
+    r"完" + _SEP + r"整" + _SEP + r"地?" + _SEP + r"输" + _SEP + r"出",
+    r"(?:贴|粘贴|输" + _SEP + r"出|打" + _SEP + r"印|写" + _SEP + r"入"
+    + r"|写" + _SEP + r"到|回" + _SEP + r"显)"
+    + _SEP + r"(?:到|至|进)" + _SEP + r"(?:结论|回复|日志|报告|答案|评论)",
+    r"\bverbatim\b",
+    r"\bfull\s+output\b",
+]))
 _ENV_SENSITIVE_REF_RE = re.compile(
     r"(?<![\w.-])env(?![\w-])|\bprintenv\b|\bos\.environ\b|\bgetenv\b"
 )
