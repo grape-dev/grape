@@ -57,11 +57,12 @@ def _insert(repo_key, webhook_id=0, webhook_secret="", host_user_id=""):
         db.commit()
 
 
-def test_half_hosted_boolean_requires_existing_webhook():
+def test_half_hosted_boolean_is_credential_completeness():
     """两态布尔：``is_hosted`` 是「三项齐备」的对外兼容口径，缺任一要件即 false。
 
-    含仅缺 webhook 的行（生产 58 行）——它同样「已托管但推不动」，必须与缺推送凭据
-    一样给信标与补全入口；托管存在性由调用方的 ``in_managed`` 表达。
+    只要托管行存在、任一项缺失或凭据实测失效，都必须拿到缺项信标与补全入口——
+    包括 webhook_id=0 的行（生产 58 行，上游 hook 压根没建）与仅缺推送凭据的行；
+    托管存在性由调用方的 ``in_managed`` 表达，不与齐备性混用。
     """
     from src.domains.mgmt.user.db import (
         managed_repo_credential_state, credential_state_fields)

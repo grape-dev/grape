@@ -103,18 +103,20 @@ def _github_without_admin(repo_key: str, cfg: dict, candidates) -> bool:
     return not _admin_token_available(candidates)
 
 
-def _has_terminal_align_status(repo_key: str) -> bool:
-    """仓库是否已落终态（需管理员授权 / 已转移改名 / 已删除 / 凭据被拒）。
+def terminal_align_status(repo_key: str) -> str | None:
+    """仓库已落的终态名（需管理员授权 / 已转移改名 / 已删除 / 凭据被拒），未落则 None。
 
-    终态共享同一作用：重试队列与对账短路，避免每轮重写同一个失败。
+    终态共享同一作用：重试队列与对账短路，避免每轮重写同一个失败。返回**具体**
+    终态而不是布尔——对账 items 要按原样回填，四个终态的原因不能都归成「需授权」。
     """
     try:
         from src.domains.mgmt.user.db import get_host_status
 
-        return str(get_host_status(repo_key) or "") in _TERMINAL_ALIGN_ACTIONS
+        status = str(get_host_status(repo_key) or "")
+        return status if status in _TERMINAL_ALIGN_ACTIONS else None
     except Exception as e:  # noqa: BLE001 - 状态读失败按未落终态，走正常判定
         log.warning(f"webhook alignment: read host status failed ({repo_key}): {e}")
-        return False
+        return None
 
 #: 触发对账的「密钥类」reason。
 #: 落库实际值来自 `insight.webhook_rejects.reject_reason`（`absent` / `mismatch`），
@@ -608,7 +610,7 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
         # 不再统一当「待重试」写入原始 404 文本（日志同样只写结果语义）。
         _terminal = {}
         try:
-            from src.domains.mgmt.routes._vcs_error_map import (
+            from src.domains.mgmt.user.upstream_error import (
                 classify_repo_failure, upstream_status_code,
             )
             # 只对 404 归类：GitHub 对「无权限」回伪 404，重试必然失败；403 在
@@ -753,11 +755,12 @@ def reconcile_signature_rejects(*, window_sec: float = RECONCILE_WINDOW_SEC,
             # 未托管仓的 403 属「平台没配该仓」，重建无从谈起
             summary["skipped"] += 1
             continue
-        if _has_terminal_align_status(repo_key):
-            # Issue #7037：已落「需管理员授权」终态，拒绝台账不再触发重建重试。
+        terminal = terminal_align_status(repo_key)
+        if terminal:
+            # Issue #7037：已落终态（需授权/已转移/已删除/凭据被拒），拒绝台账不再
+            # 触发重建重试；items 回填命中的那个终态，别把四种原因都说成「需授权」。
             summary["skipped"] += 1
-            summary["items"].append({"repo_key": repo_key,
-                                     "action": ADMIN_REQUIRED_STATUS})
+            summary["items"].append({"repo_key": repo_key, "action": terminal})
             continue
         last = _cooldowns.get(repo_key, 0.0)
         if last and (_now_ts - last) < float(cooldown_sec):

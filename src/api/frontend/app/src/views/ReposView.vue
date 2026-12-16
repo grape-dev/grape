@@ -1120,19 +1120,40 @@ function repoStatusText(r) {
   return isManaged(r) ? t('repos.card.status_hosted') : t('repos.card.status_not_joined')
 }
 // 徽标只说「已托管/未托管」；凭据失效、webhook 漂移等结论统一由感叹号信标承接。
+// 失效（expired/denied）与缺项（missing/partial）都亮同一颗感叹号、跳同一个设置页入口，
+// 但文案分开说：失效是「已绑但用不了」，缺项是「没绑全」，混用一句会指错修复动作。
 function repoStatusTitle(r) {
-  return isManaged(r) && isHalfHosted(r) ? t('repos.card.half_hosted_beacon') : ''
+  if (!isManaged(r)) return ''
+  if (isCredentialInvalid(r)) {
+    return hostStatusOf(r) === CREDENTIAL_HOST_STATUS.DENIED
+      ? t('repos.card.status_credential_denied')
+      : t('repos.card.status_credential_expired')
+  }
+  return isHalfHosted(r) ? t('repos.card.half_hosted_beacon') : ''
 }
-// 半截托管 = 托管行存在但三项不齐（webhook / 验签密钥 / 推送凭据）。
+// 凭据健康的实测失效两态（后端 _HOST_STATUS 投影或 push_credential_health 直读）。
+// 上游 401/403 只在「真推一次」时才知道，host_status 未必被改写，两条路径都要认。
+function hostStatusOf(r) {
+  const ph = (r && r.push_credential_health) || ''
+  if (ph === PUSH_HEALTH.EXPIRED) return CREDENTIAL_HOST_STATUS.EXPIRED
+  if (ph === PUSH_HEALTH.DENIED) return CREDENTIAL_HOST_STATUS.DENIED
+  return (r && r.host_status) || ''
+}
+function isCredentialInvalid(r) {
+  const hs = hostStatusOf(r)
+  return hs === CREDENTIAL_HOST_STATUS.EXPIRED || hs === CREDENTIAL_HOST_STATUS.DENIED
+}
+// 半截托管 = 托管行存在但三项不齐（webhook / 验签密钥 / 推送凭据），或凭据实测失效。
 // 后端每行回 credential_complete + missing；老接口只有 host_status/credential_missing，
 // 故两条口径都要认，避免刷新前后信标闪没。
 function isHalfHosted(r) {
   if (!isManaged(r)) return false
+  if (isCredentialInvalid(r)) return true
   if (r.credential_complete === false) return true
   if (Array.isArray(r.missing) && r.missing.length) return true
   if (Array.isArray(r.credential_missing_fields) && r.credential_missing_fields.length) return true
   if (r.credential_missing) return true
-  const hs = r.host_status || ''
+  const hs = hostStatusOf(r)
   return hs === CREDENTIAL_HOST_STATUS.MISSING ||
     hs === CREDENTIAL_HOST_STATUS.PARTIAL ||
     hs === CREDENTIAL_HOST_STATUS.WEBHOOK_PENDING ||
@@ -1222,8 +1243,8 @@ function _bindUrl(suffix, r) {
 }
 function _afterBind(d) {
   bindModal.submitting = false
-  // Issue #7037：is_hosted 只表示托管行存在（补绑后恒 true），补齐与否读
-  // credential_complete——webhook 仍缺时不能提示「补绑成功」。
+  // Issue #7037：is_hosted 是「三项凭据齐备」的对外兼容口径（补绑后可能仍 false），
+  // 补齐与否读 credential_complete——webhook 仍缺时不能提示「补绑成功」。
   if (d && d.credential_complete) {
     bindModal.open = false
     G.app.showToast(t('repos.bind.ok'))

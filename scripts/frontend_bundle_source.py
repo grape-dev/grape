@@ -15,6 +15,7 @@ import 的 `.js`/`.vue`/`.ts`/`.json`（相对路径与 `@/` 别名），加上 
 import hashlib
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parents[1]
 FRONTEND = REPO / "src" / "api" / "frontend"
@@ -165,19 +166,34 @@ def _sources_of(entry: Path, seen=None) -> set:
     return seen
 
 
-def bundles() -> dict:
-    """每个 entry 的 (页面键, 注入键, 源指纹, 源清单, CSS 指纹)。"""
+class Bundle(NamedTuple):
+    """单个 chunk 的五元组，具名以免调用方按位置取值（复审 CS1-05）。
+
+    ``page_key`` 壳页里以 ``?v=`` 引用的键；``inject_key`` 入口运行时注入的 CSS 组
+    摘要（无注入为 None）；``src_sha`` / ``srcs`` 源指纹与源清单；``css_sha`` 注入
+    CSS 内容摘要（无注入为 None）。
+    """
+
+    page_key: str
+    inject_key: "str | None"
+    src_sha: str
+    srcs: list
+    css_sha: "str | None"
+
+
+def bundles() -> dict[str, Bundle]:
+    """每个 entry 的页面键 / 注入键 / 源指纹 / 源清单 / 注入 CSS 指纹。"""
     versions = page_versions()
     out = {}
     for bundle, entry in sorted(entries().items()):
         per_page = versions.get(bundle)
         if not per_page:
-            out[bundle] = (NO_PAGE, None, "-", [], None)
+            out[bundle] = Bundle(NO_PAGE, None, "-", [], None)
             continue
         ver = next(iter(per_page)) if len(per_page) == 1 else "MULTI:" + ",".join(sorted(per_page))
         css_ver, names = injected(entry)
         srcs = _sources_of(entry)
         css_sha = _sha(_css_sources(names)) if names else None
-        out[bundle] = (ver, css_ver, _sha(srcs),
-                       sorted(str(s.relative_to(APP)) for s in srcs), css_sha)
+        out[bundle] = Bundle(ver, css_ver, _sha(srcs),
+                             sorted(str(s.relative_to(APP)) for s in srcs), css_sha)
     return out

@@ -193,7 +193,7 @@ def main(argv=None) -> int:
 
     # 信息性：哪些 chunk 的源指纹相对 FROZEN 已变（改源后应「构建 + 重跑生成器」）
     changed = [b for b, row in actual.items()
-               if b in frozen and (row[2] != frozen[b][2] or row[3] != frozen[b][3])]
+               if b in frozen and (row.src_sha != frozen[b][2] or row.srcs != frozen[b][3])]
     if changed:
         print(f"源指纹相对 FROZEN 已变: {len(changed)} 个")
         for b in changed:

@@ -53,6 +53,16 @@ def repo_credential_incomplete(repo_key: str) -> dict | None:
     return _impl(repo_key)
 
 
+def repo_credential_guard_code() -> str:
+    """凭据不完整守卫的错误码（``REPO_CREDENTIAL_INCOMPLETE``）。
+
+    调用方要按错误码分流 409，不能自己写死字符串；单一路径来自域内守卫模块。
+    """
+    from src.domains.mgmt.user.repo_credential_guard import REPO_CREDENTIAL_INCOMPLETE
+
+    return REPO_CREDENTIAL_INCOMPLETE
+
+
 def require_repo_credentials_complete(repo_key: str, action_label: str = "",
                                       user=None, force: bool = False) -> None:
     """写仓动作前置：缺项且未由平台管理员 force 时抛 409 REPO_CREDENTIAL_INCOMPLETE。"""

@@ -83,8 +83,11 @@ async def dispatch_node(
     # Issue #7037 D2：写仓节点在凭据不完整时直接拒绝（不静默跑一轮再失败）。
     # 只读分析节点不拦；平台管理员可显式 force 继续（留审计）。
     # Issue #7037 BK-2：跨域判据只经 mgmt.public（网关进程不直连 mgmt 内部模块）。
+    from fastapi import HTTPException
+
     from src.domains.mgmt.public import (
         is_write_repo_agent as _is_write_repo_agent,
+        repo_credential_guard_code,
         require_repo_credentials_complete,
     )
     if _is_write_repo_agent(tag):
@@ -92,9 +95,12 @@ async def dispatch_node(
             require_repo_credentials_complete(
                 repo_key, f"派发节点 {tag}", {"id": user_id} if user_id else None,
                 force=force)
-        except Exception as _cred_exc:  # noqa: BLE001 - 409 走结构化 blocked
-            _detail = getattr(_cred_exc, "detail", None)
-            if isinstance(_detail, dict):
+        except HTTPException as _cred_exc:
+            # 只认「凭据不完整」这一种 409；其它 HTTP 失败原样上抛，调用方要靠原始
+            # 状态码/错误码分流，不能被静默改写成 blocked。
+            _detail = _cred_exc.detail
+            if (_cred_exc.status_code == 409 and isinstance(_detail, dict)
+                    and _detail.get("error_code") == repo_credential_guard_code()):
                 return {"status": "blocked", "node": node_id, "mode": mode,
                         "error_code": _detail.get("error_code", ""),
                         "detail": _detail}

@@ -138,10 +138,20 @@ check('主结论按「托管行存在」判定，半截托管不再渲染成未�
   assert.ok(!/bind_credential/.test(card), '卡片不应再出现「补绑凭据」按钮（凭据入口只在设置页）');
   const st = funcBody(VIEW, 'repoStatusText');
   assert.ok(/isManaged\(r\)/.test(st), '徽标判定应走 isManaged');
-  assert.ok(!/status_not_joined/.test(st) || /isManaged/.test(st), '未托管只在 !isManaged 时出现');
+  assert.ok(/isManaged\(r\)\s*\?\s*t\('repos\.card\.status_hosted'\)\s*:\s*t\('repos\.card\.status_not_joined'\)/.test(st),
+    '未托管文案只能在 !isManaged（三元 false 支）出现');
   const half = funcBody(VIEW, 'isHalfHosted');
   assert.ok(/isManaged\(r\)/.test(half), '信标要求托管行存在');
   assert.ok(/credential_complete/.test(half), '信标认后端 credential_complete');
+  // CS1-06（复审 Required）：实测失效（401/403 投影）与缺项同亮信号灯，
+  // 卡片不能把「已绑但用不了」渲染成绿色「已托管」。
+  const invalid = funcBody(VIEW, 'isCredentialInvalid');
+  assert.ok(/CREDENTIAL_HOST_STATUS\.EXPIRED/.test(invalid) && /CREDENTIAL_HOST_STATUS\.DENIED/.test(invalid),
+    '失效判定必须同时认 expired 与 denied');
+  assert.ok(/isCredentialInvalid\(r\)/.test(half), '信标必须接住失效态（CS1-06）');
+  const title = funcBody(VIEW, 'repoStatusTitle');
+  assert.ok(/status_credential_(expired|denied)/.test(title),
+    '失效态要有自己的说明文案，不能套「凭据未补全」');
   const managed = funcBody(VIEW, 'isManaged');
   assert.ok(/in_managed/.test(managed), '主结论应以 in_managed 为准');
   assert.ok(VIEW.includes('filter((r) => isManaged(r))'),
