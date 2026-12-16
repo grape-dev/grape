@@ -337,6 +337,24 @@ def _default_token_candidates(repo_key: str) -> list[tuple[str, str]]:
     return out
 
 
+def candidates_with_caller_token(repo_key: str, token: str) -> list[tuple[str, str]]:
+    """调用方令牌置顶的候选链：其后接默认候选链（同令牌去重）。
+
+    调用方令牌只表达「这次操作的人也想试一次」，不代表该仓已有 admin 身份：
+    平台管理员代他人仓重建时，其个人令牌未必是仓库 admin，仍须回落到库内托管人
+    令牌；反之在有托管人的仓里，默认链首位就是托管人，也没有被遮蔽的理由。
+    """
+    out: list[tuple[str, str]] = []
+    _tok = str(token or "")
+    if _tok:
+        out.append(("resolver", _tok))
+    for source, cand in _default_token_candidates(repo_key):
+        if _tok and cand == _tok:
+            continue
+        out.append((str(source), str(cand)))
+    return out
+
+
 def _paged_scan(sql: str, params: tuple = (), page_size: int = _PAGED_SCAN_SIZE) -> list[tuple]:
     """分页扫描（短锁）：每页只持 db_lock 取一页，锁内不做全表 fetchall。
 

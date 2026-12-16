@@ -4830,14 +4830,14 @@ def _webhook_action_error(err: Exception) -> HTTPException:
 def _run_webhook_action(repo_key: str, action: str, user: dict) -> dict:
     """重建 webhook / 生成验签密钥的共同实现（登录用户需为托管人或管理员）。
 
-    调用方的用户令牌优先作为 admin 候选：GitHub 无托管人的仓正是靠仓库管理员
-    这次主动操作补建 hook，不能只依赖库内（缺失的）托管人令牌。
+    调用方的用户令牌置顶候选链：GitHub 无托管人的仓正是靠仓库管理员这次主动操作
+    补建 hook，不能只依赖库内（缺失的）托管人令牌；链尾仍保留库内候选。
     """
     from src.domains.mgmt.user.db import (
         get_host_status, reconcile_credential_host_status,
     )
     from src.domains.mgmt.user.webhook_alignment import (
-        ADMIN_REQUIRED_STATUS, rebuild_managed_webhook,
+        ADMIN_REQUIRED_STATUS, candidates_with_caller_token, rebuild_managed_webhook,
     )
     from src.kernel.repo_key import parse_repo_key
     _provider, _, _ = parse_repo_key(repo_key)
@@ -4850,7 +4850,10 @@ def _run_webhook_action(repo_key: str, action: str, user: dict) -> dict:
     except Exception as _te:  # noqa: BLE001 - 取不到令牌回落库内候选链
         log.warning(f"repos webhook {action}: caller token lookup failed "
                     f"repo={repo_key}: {_te}")
-    _resolver = (lambda _rk, _t=_caller_token: [("resolver", _t)]) if _caller_token else None
+    # 调用方令牌置顶、默认候选链兜底：代他人仓操作的管理员令牌未必是该仓 admin，
+    # 替换整条链会把「可回落到托管人令牌」修复的仓打成 502。
+    _resolver = ((lambda _rk, _t=_caller_token: candidates_with_caller_token(_rk, _t))
+                 if _caller_token else None)
     try:
         built = rebuild_managed_webhook(repo_key, token_resolver=_resolver)
     except Exception as e:  # noqa: BLE001 - 上游失败统一转结果导向文案
