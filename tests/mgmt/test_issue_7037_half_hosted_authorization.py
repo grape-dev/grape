@@ -177,3 +177,181 @@ def test_owner_scan_excludes_admin_required_terminal(monkeypatch):
     align._owner_mode_rows()
     assert "<>" in seen["sql"] and "host_status" in seen["sql"]
     assert align.ADMIN_REQUIRED_STATUS in seen["params"]
+
+
+# ===== 设置页三个写端点：候选链回落 / 鉴权 / admin_required 映射 / rehost 回写 =====
+
+def _stub_action_route(monkeypatch, repo_key=RK_GH):
+    """把三个写端点共用的仓库定位与凭据读侧替换成固定值，只留被测行为。"""
+    import src.api.deps as deps
+    import src.domains.mgmt.user.db as mgmt_db
+
+    monkeypatch.setattr(mgmt_db, "resolve_managed_repo_key", lambda *a, **k: repo_key)
+    monkeypatch.setattr(mgmt_db, "managed_repo_exists", lambda rk: True)
+    monkeypatch.setattr(mgmt_db, "get_host_status", lambda rk: "")
+    monkeypatch.setattr(mgmt_db, "get_host_user_id", lambda rk: "")
+    monkeypatch.setattr(mgmt_db, "reconcile_credential_host_status",
+                        lambda rk: {"complete": True, "missing": []})
+    monkeypatch.setattr(deps, "check_repo_access", lambda user, rk: None)
+    monkeypatch.setattr(deps, "get_user_token_for",
+                        lambda *a, **k: "caller-token")
+
+
+def test_caller_token_heads_the_default_candidate_chain(monkeypatch):
+    """调用方令牌置顶，库内托管人候选仍在链内——不得替换整条候选链。"""
+    from src.domains.mgmt.user import webhook_alignment as align
+
+    monkeypatch.setattr(align, "_default_token_candidates",
+                        lambda rk: [("host_user", "host-token"),
+                                    ("global_bot", "bot-token")])
+
+    chain = align.candidates_with_caller_token(RK_GH, "caller-token")
+    assert chain[0] == ("resolver", "caller-token")
+    assert chain[1:] == [("host_user", "host-token"), ("global_bot", "bot-token")]
+    # 调用方令牌与托管人令牌同值时只保留一次，来源仍按调用方记
+    assert align.candidates_with_caller_token(RK_GH, "host-token") == [
+        ("resolver", "host-token"), ("global_bot", "bot-token")]
+    assert align.candidates_with_caller_token(RK_GH, "") == [
+        ("host_user", "host-token"), ("global_bot", "bot-token")]
+
+
+@pytest.mark.parametrize("action", ["rebuild", "secret"])
+def test_webhook_action_passes_caller_token_plus_fallback_chain(monkeypatch, action):
+    """写端点交给重建的是「调用方令牌 + 默认候选链」，代他人仓操作可回落托管人令牌。"""
+    from src.domains.mgmt.routes import repos as repos_mod
+    from src.domains.mgmt.user import webhook_alignment as align
+
+    _stub_action_route(monkeypatch)
+    monkeypatch.setattr(align, "_default_token_candidates",
+                        lambda rk: [("host_user", "host-token")])
+    handed = {}
+
+    def _rebuild(repo_key, *, token_resolver=None, webhook_url=""):
+        handed["chain"] = token_resolver(repo_key) if token_resolver else None
+        return {"webhook_id": 77}
+
+    monkeypatch.setattr(align, "rebuild_managed_webhook", _rebuild)
+    user = {"id": "u9", "username": "ops", "auth_type": "jwt"}
+    handler = (repos_mod.rebuild_repo_webhook_action if action == "rebuild"
+               else repos_mod.generate_repo_webhook_secret_action)
+
+    out = handler("issue7037", "ghadmin", provider="", repo_key="", user=user)
+    assert handed["chain"] == [("resolver", "caller-token"),
+                              ("host_user", "host-token")]
+    assert out["webhook_id"] == 77
+    assert out["is_hosted"] is True
+
+
+@pytest.mark.parametrize("action", ["rebuild", "secret"])
+def test_webhook_action_maps_admin_required_to_403(monkeypatch, action):
+    """无管理员身份的仓 → 403 REPO_ADMIN_REQUIRED（不再对外抛 502 通用文案）。"""
+    from fastapi import HTTPException
+
+    from src.domains.mgmt.routes import repos as repos_mod
+    from src.domains.mgmt.user import webhook_alignment as align
+    import src.domains.mgmt.user.db as mgmt_db
+
+    _stub_action_route(monkeypatch)
+    monkeypatch.setattr(mgmt_db, "get_host_status", lambda rk: align.ADMIN_REQUIRED_STATUS)
+
+    def _rebuild(*a, **kw):
+        raise RuntimeError("repository admin authorization required")
+
+    monkeypatch.setattr(align, "rebuild_managed_webhook", _rebuild)
+    user = {"id": "u9", "username": "ops", "auth_type": "jwt"}
+    handler = (repos_mod.rebuild_repo_webhook_action if action == "rebuild"
+               else repos_mod.generate_repo_webhook_secret_action)
+
+    with pytest.raises(HTTPException) as exc:
+        handler("issue7037", "ghadmin", provider="", repo_key="", user=user)
+    assert exc.value.status_code == 403
+    assert exc.value.detail["error_code"] == "REPO_ADMIN_REQUIRED"
+
+
+@pytest.mark.parametrize("endpoint", ["webhook_rebuild", "webhook_secret", "rehost"])
+def test_write_endpoints_reject_non_member_before_any_write(monkeypatch, endpoint):
+    """非成员调用三个写端点 → 403，且不落托管人、不重建 hook（先鉴权后写）。"""
+    import src.api.deps as deps
+    import src.domains.mgmt.repo_hosting as hosting
+    import src.domains.mgmt.user.db as mgmt_db
+    from fastapi import HTTPException
+    from src.domains.mgmt.routes import repos as repos_mod
+    from src.domains.mgmt.user import webhook_alignment as align
+
+    _orig_check_access = deps.check_repo_access
+    _stub_action_route(monkeypatch)
+    written = []
+    monkeypatch.setattr(mgmt_db, "set_managed_repo_host_user",
+                        lambda rk, uid: written.append((rk, uid)))
+    monkeypatch.setattr(align, "rebuild_managed_webhook",
+                        lambda *a, **kw: written.append(("rebuild", a)))
+    # 真实归属校验：用户不拥有该仓，且仓库已托管 → 通用 403
+    monkeypatch.setattr(deps, "check_repo_access", _orig_check_access)
+    monkeypatch.setattr(deps.user_db, "get_managed_repos", lambda uid: [])
+    monkeypatch.setattr(hosting, "is_repo_hosted", lambda rk: True)
+
+    user = {"id": "u9", "username": "ops", "auth_type": "jwt", "role": "user"}
+    if endpoint == "webhook_rebuild":
+        call = lambda: repos_mod.rebuild_repo_webhook_action(
+            "issue7037", "ghadmin", provider="", repo_key="", user=user)
+    elif endpoint == "webhook_secret":
+        call = lambda: repos_mod.generate_repo_webhook_secret_action(
+            "issue7037", "ghadmin", provider="", repo_key="", user=user)
+    else:
+        call = lambda: repos_mod.rehost_repo_with_current_user(
+            "issue7037", "ghadmin", provider="", repo_key="", user=user)
+
+    with pytest.raises(HTTPException) as exc:
+        call()
+    assert exc.value.status_code == 403
+    assert written == [], "鉴权失败不得产生任何写入或上游重建"
+
+
+def test_rehost_writes_host_and_rebuilds_hook_in_same_request(monkeypatch):
+    """rehost：托管人写入当前账号后，同一请求内立即重建 hook 并回读托管态。"""
+    import src.domains.mgmt.user.db as mgmt_db
+    from src.domains.mgmt.routes import repos as repos_mod
+    from src.domains.mgmt.user import webhook_alignment as align
+
+    _stub_action_route(monkeypatch)
+    bound = {"repo_key": RK_GH, "host_user_id": "u9"}
+    monkeypatch.setattr(repos_mod, "bind_repo_host_user", lambda *a, **k: bound)
+    rebuilt = []
+    monkeypatch.setattr(align, "rebuild_managed_webhook",
+                        lambda rk, **kw: rebuilt.append(rk) or {"webhook_id": 5})
+    monkeypatch.setattr(mgmt_db, "reconcile_credential_host_status",
+                        lambda rk: {"complete": True, "missing": []})
+
+    out = repos_mod.rehost_repo_with_current_user(
+        "issue7037", "ghadmin", provider="", repo_key="", user={"id": "u9"})
+    assert rebuilt == [RK_GH]
+    assert out["host_user_id"] == "u9"
+    assert out["is_hosted"] is True
+    assert out["admin_required"] is False
+
+
+def test_rehost_repair_path_rewrites_host_user(monkeypatch):
+    """非 owner 模式回落 repair_host：修复后必须再落一次托管人，不能被清零覆盖。"""
+    import src.domains.mgmt.user.db as mgmt_db
+    from src.domains.mgmt.routes import repos as repos_mod
+    from src.domains.mgmt.user import webhook_alignment as align
+
+    _stub_action_route(monkeypatch)
+    monkeypatch.setattr(repos_mod, "bind_repo_host_user",
+                        lambda *a, **k: {"repo_key": RK_GH, "host_user_id": "u9"})
+
+    def _rebuild(*a, **kw):
+        raise RuntimeError("not owner-mode repo (path A webhook secret is the dialect token)")
+
+    monkeypatch.setattr(align, "rebuild_managed_webhook", _rebuild)
+    monkeypatch.setattr(repos_mod, "repair_host", lambda *a, **k: {"repaired": True})
+    rewritten = []
+    monkeypatch.setattr(mgmt_db, "set_managed_repo_host_user",
+                        lambda rk, uid: rewritten.append((rk, uid)))
+    monkeypatch.setattr(mgmt_db, "reconcile_credential_host_status",
+                        lambda rk: {"complete": True, "missing": []})
+
+    out = repos_mod.rehost_repo_with_current_user(
+        "issue7037", "ghadmin", provider="", repo_key="", user={"id": "u9"})
+    assert rewritten == [(RK_GH, "u9")]
+    assert out["host_user_id"] == "u9"
