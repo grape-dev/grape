@@ -65,6 +65,7 @@ from src.domains.runtime import public as _rt
 
 from src.kernel.session_manager import (
     create_conversation, get_user_conversations, get_conversation,
+    ConversationDuplicateUnresolved,
     add_message, get_messages, touch_conversation, update_conversation,
     delete_messages_by_conv, delete_conversation,
     get_chat_config as _get_chat_config,
@@ -280,9 +281,23 @@ def list_conversations(repo_key: str = Query(default=""), user: dict = Depends(r
 class NewConversationBody(BaseModel):
     repo_key: str = ""
 
+def _create_conversation_or_http_error(user_id, repo_key: str = "", **kwargs) -> str:
+    """新建会话；库上索引形态不对时给出结构化可恢复错误而不是裸 500。
+
+    Issue #6660：生产库残留全列唯一索引（迁移 010 未执行）时 general 会话必然撞键，
+    裸 500 只留一条 traceback、前端也无法提示可重试。索引形态本身由启动/巡检健康检查
+    主动告警（见 `src/domains/runtime/migrations/chat_conv_index_health.py`）。
+    """
+    try:
+        return create_conversation(user_id, repo_key=repo_key, **kwargs)
+    except ConversationDuplicateUnresolved as e:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error": e.code, "message": "新建对话失败，请稍后重试",
+            "retryable": bool(getattr(e, "retryable", True))})
+
 @router.post("/conversations", operation_id="chat_conversations_create", summary="Create conversation", description="Creates a new chat conversation for a repo_key.")
 def new_conversation(body: NewConversationBody, user: dict = Depends(require_no_session_token)):
-    cid = create_conversation(user["id"], repo_key=body.repo_key)
+    cid = _create_conversation_or_http_error(user["id"], repo_key=body.repo_key)
     return {"conversation_id": cid}
 
 @router.delete("/conversations/{conv_id}", operation_id="chat_conversations_delete", summary="Delete conversation", description="Deletes a conversation and its messages.")
@@ -757,7 +772,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
         if not conv or str(conv["user_id"]) != str(user["id"]):
             raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
         conv = get_conversation(conv_id)
 
     add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)))
@@ -966,7 +981,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
         if not conv or str(conv["user_id"]) != str(user["id"]):
             raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
     _auto_title(conv, body.message)
 
@@ -2186,7 +2201,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
         if not conv or str(conv["user_id"]) != str(user["id"]):
             raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
     _auto_title(conv, body.message)
 
@@ -2651,7 +2666,7 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
         if not conv or str(conv["user_id"]) != str(user["id"]):
             raise HTTPException(status_code=404, detail={"code": 404, "message": "对话不存在"})
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
     _auto_title(conv, body.message)
 

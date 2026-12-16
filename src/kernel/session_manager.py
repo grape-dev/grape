@@ -642,15 +642,21 @@ class ConversationDuplicateUnresolved(RuntimeError):
 
     属不可静默的数据不一致（部分唯一索引与业务键查询结果互斥），调用方据此升级为
     可观测事件并保留旁路；不再复用「最近 N 条」窗口做二次查找。
+
+    Issue #6660：`code` / `retryable` 供路由映射成结构化可恢复错误，而不是把裸异常
+    抛成 HTTP 500。
     """
 
+    code = "conversation_create_conflict"
+
     def __init__(self, message: str = "", *, user_id: int = 0, repo_key: str = "",
-                 issue_number=0, conv_type: str = ""):
+                 issue_number=0, conv_type: str = "", retryable: bool = True):
         super().__init__(message or "conversation duplicate unresolved")
         self.user_id = user_id
         self.repo_key = repo_key
         self.issue_number = issue_number
         self.conv_type = conv_type
+        self.retryable = retryable
 
 
 def _conv_row_to_dict(r) -> dict:
@@ -683,13 +689,45 @@ def get_conversation_by_repo_issue_type(user_id: int, repo_key: str = "",
     return _conv_row_to_dict(row) if row else None
 
 
+def _create_general_after_duplicate(exc: Exception, insert, *, user_id: int,
+                                    repo_key: str, issue_number, conv_type: str) -> str:
+    """Issue #6660：general 会话撞唯一键 → 结构化事件 + 新 cid 有界重试 → 可恢复错误。
+
+    重试换的是 cid，也就是唯一可能变的那个键：能过说明冲突与业务键无关（主键/瞬时
+    并发），过不去说明库上仍是旧的四列全列唯一索引（迁移 010 未执行），general 会话
+    必然撞键——此时显式失败，绝不复用旧会话（#5444：general 每次新建都是新窗口）。
+    """
+    import uuid
+    from src.kernel import chat_conv_index_metrics as _dup_metrics
+
+    log.error(
+        f"[chat_conversation_duplicate] general conversation hit unique key "
+        f"(user_id={user_id}, repo_key={repo_key}, issue_number={issue_number}, "
+        f"retry=1): {str(exc)[:200]}")
+    try:
+        new_cid = str(uuid.uuid4())
+        insert(new_cid)
+    except Exception as again:
+        if not ("1062" in str(again) or "Duplicate" in str(again) or "UNIQUE" in str(again)):
+            raise
+        _dup_metrics.observe_duplicate(conv_type, "unresolved")
+        raise ConversationDuplicateUnresolved(
+            f"general conversation must not be deduplicated "
+            f"(user_id={user_id}, repo_key={repo_key}, "
+            f"issue_number={issue_number}, conv_type={conv_type})",
+            user_id=user_id, repo_key=repo_key,
+            issue_number=issue_number, conv_type=conv_type) from again
+    _dup_metrics.observe_duplicate(conv_type, "recovered")
+    return new_cid
+
+
 def create_conversation(user_id: int, repo_key: str = "", im_channel_id: str = "", title: str = "",
                         user_gitcode_token: str = "", agent_session_id: str = "",
                         conv_type: str = "general", issue_number: int = 0) -> str:
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo_key)
     import uuid
-    cid = str(uuid.uuid4())
+
     _conv_type = conv_type or "general"
     _issue_no = issue_number or 0
     # Issue #5444：只有 issue 绑定的任务会话才允许 get-or-create 防重复用；
@@ -698,10 +736,15 @@ def create_conversation(user_id: int, repo_key: str = "", im_channel_id: str = "
         _is_task_conv = _conv_type == "task" and int(_issue_no) > 0
     except (TypeError, ValueError):
         _is_task_conv = False
-    try:
+
+    def _insert(_cid: str) -> None:
         _im.exec_any("conversation_insert",
-                     (cid, user_id, agent_session_id, "", repo_key, im_channel_id, title,
+                     (_cid, user_id, agent_session_id, "", repo_key, im_channel_id, title,
                       user_gitcode_token, _conv_type, _issue_no))
+
+    cid = str(uuid.uuid4())
+    try:
+        _insert(cid)
         return cid
     except Exception as exc:
         msg = str(exc)
@@ -711,11 +754,8 @@ def create_conversation(user_id: int, repo_key: str = "", im_channel_id: str = "
         if not _is_task_conv:
             # general（及非 issue 绑定的）会话不允许复用：命中唯一键说明库上还
             # 残留错误的全列唯一索引（迁移 010 未执行），显式失败而非静默复用。
-            raise ConversationDuplicateUnresolved(
-                f"general conversation must not be deduplicated "
-                f"(user_id={user_id}, repo_key={repo_key}, "
-                f"issue_number={_want}, conv_type={_conv_type})",
-                user_id=user_id, repo_key=repo_key,
+            return _create_general_after_duplicate(
+                exc, _insert, user_id=user_id, repo_key=repo_key,
                 issue_number=_want, conv_type=_conv_type)
         # Issue #4183：1062 兜底复用同一具名查询（业务键精确检索），不得再走
         # get_user_conversations(limit=50) 窗口——旧 Issue 的会话已滑出窗口，
