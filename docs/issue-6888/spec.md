@@ -44,7 +44,9 @@
 - [ ] `redact("token: abc123") == "token: ***"`（分隔符保留）。
 - [ ] `redact("api_key=abc123)") == "api_key=***)"`、`redact("token=abc，后续") == "token=***，后续"`
       （后续字符不被吞）。
-- [ ] `redact("no-token=1") == "no-token=1"`（精确标识符匹配，不误伤连字符普通词）。
+- [ ] `redact("no-token=1") == "no-token=1"`（整标识符等值匹配，不误伤普通连字符词）。
+- [ ] 连字符命名的真实凭据名与头名仍打码：`redact("X-Api-Key: abc123") == "X-Api-Key: ***"`、
+      `redact("client-secret=abc123") == "client-secret=***"`（不得放宽既有打码范围）。
 - [ ] 已知敏感 key（`password` / `secret` / `token` / `api_key` / `access_token` 等）仍打码，
       `api_key=${API_KEY}` 等变量引用仍原样保留。
 - [ ] 既有测试（`tests/insight/test_obs_logs*.py`、`tests/runtime/test_issue_2933_*`）保持通过。
