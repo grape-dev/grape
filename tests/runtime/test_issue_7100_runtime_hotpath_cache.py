@@ -1,8 +1,8 @@
 """Issue #7100：运行时热点统一（场景节点缓存 / 批查守卫 / IM 去重内存化）。
 
 覆盖验收口径：
-- R1：三态口径（不过滤 is_active / 批量 / 仅 active）各保留，逐字节等价；
-      写路径失效即时生效、TTL 到期重解析；三处共享同一缓存（底层解析次数）。
+- R1：各口径（不过滤 is_active / 批量 / 仅 active）各保留，逐字节等价；
+      写路径失效即时生效、TTL 到期重解析；各访问器共享同一缓存（底层解析次数）。
 - R2：既有单 SQL 批查与逐条语义等价（含 key 缺失/空集），守卫断言非逐 key SQL。
 - R3：冷启动首条查 DB；热路径不逐条写库、批量落库；内存集有上界并淘汰最旧。
 """
@@ -87,6 +87,37 @@ def test_scene_cache_invalidation_and_ttl(monkeypatch):
     assert scene_cache.scene_nodes_any("rk", "s1") == '{"n":3}'  # 失效后首次：写入即过期
     state["v"] = '{"n":4}'
     assert scene_cache.scene_nodes_any("rk", "s1") == '{"n":4}'  # TTL 过期后重新解析
+
+
+def test_scene_cache_batch_key_invalidated_by_scene_write(monkeypatch):
+    """单场景写路径（scene_id+repo_key）必须同时失效该仓库的批量订阅键。"""
+    import src.domains.mgmt.public as mgmt
+
+    rows = [("s1", "[]", "{}")]
+    monkeypatch.setattr(mgmt, "list_pr_subscription_scenes_any", lambda repo_key: list(rows))
+
+    assert scene_cache.list_pr_subscription_scenes_any("rk") == [("s1", "[]", "{}")]
+    rows.clear()
+    rows.append(("s1", '{"work_branch":"main"}', "{}"))
+
+    scene_cache.invalidate_scene_cache("s1", "rk")
+    assert scene_cache.list_pr_subscription_scenes_any("rk") == [
+        ("s1", '{"work_branch":"main"}', "{}")], "保存场景后批量键须立即失效"
+
+
+def test_pipeline_config_clear_reaches_runtime_cache(monkeypatch):
+    """pipeline_config 无参清空也必须落到 runtime scene_cache，否则派发读旧节点。"""
+    from src.domains.mgmt import pipeline_config as pc
+    import src.domains.mgmt.public as mgmt
+
+    state = {"v": '{"n":1}'}
+    monkeypatch.setattr(mgmt, "scene_nodes_any", lambda repo_key, scene_id: state["v"])
+
+    assert scene_cache.scene_nodes_any("rk", "s1") == '{"n":1}'
+    state["v"] = '{"n":2}'
+
+    pc.invalidate_scene_cache()
+    assert scene_cache.scene_nodes_any("rk", "s1") == '{"n":2}'
 
 
 # ============================== R2 ==============================

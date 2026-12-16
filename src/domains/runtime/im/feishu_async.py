@@ -36,18 +36,14 @@ FEISHU_BASE = "https://open.feishu.cn/open-apis"
 
 WS_ENDPOINT_URL = "https://open.feishu.cn/callback/ws/endpoint"
 
-# Issue #7100 R3：去重助手由 seen_store 单一持有（此前是本文件内的逐字副本）。
+# Issue #7100 R3：去重助手由 seen_store 单一持有。
 # 本模块只消费：热路径 check_and_mark_seen（内存），后台 flush_seen_msg_ids（批量落库），
-# 冷启动由 seen_store 在首条消息时查 DB（_load_seen_msg_ids 仍导出供旧调用/测试）。
+# 过期清理 _cleanup_seen_msg_ids；冷启动由 seen_store 在首条消息时查 DB。
 from src.domains.runtime.im.seen_store import (
-    _SEEN_MSG_MAX_LOAD,
     _SEEN_MSG_TTL,
     _cleanup_seen_msg_ids,
-    _load_seen_msg_ids,
-    _persist_seen_msg_id,
     check_and_mark_seen,
     flush_seen_msg_ids,
-    seen_msg_ids_seen,
 )
 
 # 飞书卡片消息请求体上限 30KB（超了报 230025 消息体长度超限）。

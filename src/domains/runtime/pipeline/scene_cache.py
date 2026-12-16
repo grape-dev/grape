@@ -1,15 +1,15 @@
 """场景节点 JSON 的进程内 TTL 缓存（Issue #7100 R1）。
 
-event_pipeline 的三处取数（QA skill 解析、PR 订阅匹配、PR 重派）各自多次调用
-mgmt 场景表；场景配置是低频写、高频读，逐次解析 nodes_json 会成为流水线热点。
-本模块把三条访问器统一到同一个进程内缓存，语义按调用方原口径分别保留：
+QA skill 解析、PR 订阅匹配、PR 重派各自多次调用 mgmt 场景表；场景配置是低频写、
+高频读，逐次解析 nodes_json 会成为流水线热点。本模块把各访问器统一到同一个
+进程内缓存，语义按调用方原口径分别保留：
 
 - ``scene_nodes_any``：单场景，**不过滤 is_active**（QA skill 账面口径）；
 - ``list_pr_subscription_scenes_any``：整仓多条 ``(scene_id, nodes_json, adv_opts)``；
 - ``scene_active_nodes_any``：单场景，**仅在用**（PR 重派判定）。
 
-三种口径不可合并：A/C 只差 is_active 过滤，B 是仓库级批量结果，任何"统一成
-单一值"的收敛都会改变命中集合，属行为变更。缓存键用 ``kind`` 前缀隔离它们。
+各口径不可合并：单场景两口径只差 is_active 过滤，批量口径是仓库级结果，任何
+"统一成单一值"的收敛都会改变命中集合，属行为变更。缓存键用 ``kind`` 前缀隔离。
 
 失效沿用 ``pipeline_config._SCENE_CACHE`` 的取舍：写路径经
 ``invalidate_scene_cache`` 立即失效，TTL 60s 兜底覆盖其它进程的自有缓存。
@@ -21,10 +21,10 @@ import threading
 import time
 
 _SCENE_CACHE_TTL = 60.0
-# key -> (value, expiry_ts)。key 首元素是口径 kind，避免 A/C 的单场景键互相覆盖。
+# key -> (value, expiry_ts)。key 首元素是按过滤口径区分的 kind，避免同场景不同口径互相覆盖。
 _SCENE_CACHE: dict[tuple, tuple] = {}
 _SCENE_CACHE_LOCK = threading.Lock()
-# 底层 mgmt 访问器的真实调用次数（缓存未命中才 +1）。供守卫用例断言三处共享同一缓存。
+# 底层 mgmt 访问器的真实调用次数（缓存未命中才 +1）。供守卫用例断言各访问器共享同一缓存。
 _PARSE_COUNT = 0
 
 
@@ -52,7 +52,7 @@ def _note_parse():
 
 
 def scene_cache_stats() -> int:
-    """底层解析次数（缓存未命中次数）。守卫用例以此证明三处走同一份缓存。"""
+    """底层解析次数（缓存未命中次数）。守卫用例以此证明各访问器走同一份缓存。"""
     with _SCENE_CACHE_LOCK:
         return _PARSE_COUNT
 
@@ -66,10 +66,13 @@ def reset_scene_cache_stats() -> None:
 def invalidate_scene_cache(scene_id: str = "", repo_key: str = ""):
     """写路径精确失效，语义对齐 ``pipeline_config.invalidate_scene_cache``。
 
-    - scene_id + repo_key：失效该场景的单场景键（含 A/C 两口径）；
+    - scene_id + repo_key：失效该场景的单场景键（含两口径）与该仓库的批量键；
     - 仅 repo_key：失效该仓库全部键（含批量口径）；
     - 仅 scene_id：失效该场景的单场景键；
     - 都不给：全清（安全兜底）。
+
+    批量口径（``pr_sub_scenes``）不受 scene_id 约束：单场景写路径同样会改变该仓
+    订阅匹配结果，故只要 repo_key 命中即一并失效。
     """
     with _SCENE_CACHE_LOCK:
         if not scene_id and not repo_key:
@@ -79,7 +82,7 @@ def invalidate_scene_cache(scene_id: str = "", repo_key: str = ""):
         for key in _SCENE_CACHE:
             kind = key[0] if key else ""
             if kind == "pr_sub_scenes":
-                if key[1] == repo_key and not scene_id:
+                if repo_key and key[1] == repo_key:
                     doomed.append(key)
                 continue
             if kind in ("nodes_any", "active_nodes"):

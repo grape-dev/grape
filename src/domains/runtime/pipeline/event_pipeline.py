@@ -816,7 +816,7 @@ def _scene_qa_skill(repo_key: str, scene_id: str, matches: list) -> str:
     try:
         import json as _json
         # 场景节点归 mgmt（devops_pipeline_scene）；口径照旧「不按 is_active 过滤」——
-        # 存量停用场景仍可能被 QA 节点解析命中，与改前一致；缓存见 scene_cache。
+        # 存量停用场景仍可能被 QA 节点解析命中；缓存见 scene_cache。
         _nodes_json = _scene_cache.scene_nodes_any(repo_key, scene_id)
         if _nodes_json is not None:
             nodes = _json.loads(_nodes_json or "[]")

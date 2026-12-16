@@ -104,24 +104,6 @@ def _remember(st: _SeenState, message_id: str) -> None:
         st.ids.popitem(last=False)
 
 
-def seen_msg_ids_seen(app_id: str, message_id: str) -> bool:
-    """是否已见过（冷启动首查命中前会先加载一次 DB 快照）。"""
-    st = _ensure_loaded(app_id)
-    with _STATE_LOCK:
-        return message_id in st.ids
-
-
-def mark_seen_msg_id(app_id: str, message_id: str) -> None:
-    """记入有界去重集合并排队后台批量落库，不做逐条 DB 写。"""
-    if not message_id:
-        return
-    st = _ensure_loaded(app_id)
-    with _STATE_LOCK:
-        _remember(st, message_id)
-    with _PENDING_LOCK:
-        _PENDING.setdefault(app_id, []).append(message_id)
-
-
 def check_and_mark_seen(app_id: str, message_id: str) -> bool:
     """原子「未见则记录」：True=首次见到（应处理），False=重复（应跳过）。"""
     if not message_id:
