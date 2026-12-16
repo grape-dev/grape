@@ -184,11 +184,15 @@
           <div class="cd">
             <div class="cd-h"><h2>API Key 列表</h2></div>
             <table class="tbl">
-              <thead><tr><th>Key</th><th>名称</th><th>创建时间</th><th>操作</th></tr></thead>
+              <thead><tr><th>Key</th><th>名称</th><th>授权范围</th><th>创建时间</th><th>操作</th></tr></thead>
               <tbody>
                 <tr v-for="k in tokens" :key="k.id">
                   <td><code>#{{ k.id }}</code></td>
                   <td>{{ k.name || '' }}</td>
+                  <td>
+                    <span v-for="s in keyScopes[k.id] || []" :key="s" class="perm-chip">{{ scopeLabel(s) }}</span>
+                    <span v-if="!(keyScopes[k.id] || []).length" class="tx t2">未授权</span>
+                  </td>
                   <td class="tx t2">{{ k.created_at || '—' }}</td>
                   <td>
                     <button class="bt bt-s bt-o" @click="toggleKey(k.id)">查看</button>
@@ -199,7 +203,7 @@
             </table>
             <div v-if="keyDetailId" class="perm-detail">
               <div v-for="g in keyDetail" :key="g.scope_ref + g.bundle_code" class="perm-kv">
-                <span class="tx t2">{{ g.scope_ref }}</span>
+                <span class="tx t2">{{ scopeLabel(g.scope_ref) }}</span>
                 <span v-for="c in g.caps" :key="c.code" class="perm-chip">{{ c.name_zh || c.code }}</span>
               </div>
             </div>
@@ -221,6 +225,7 @@
               </select>
               <input v-if="keyScopeKind === 'repo'" v-model.trim="keyRepo" class="ipt" list="permRepoList" placeholder="仓库名" />
             </div>
+            <p class="tx t2">{{ keyScopeLabel }}</p>
             <div class="perm-caps">
               <template v-for="g in grouped(keyCaps)" :key="g.name">
                 <div class="perm-cat">{{ g.name }}</div>
@@ -327,6 +332,7 @@ const keyPicked = ref([])
 const previewKeyResult = ref(null)
 const keyDetailId = ref('')
 const keyDetail = ref([])
+const keyScopes = ref({})
 const verifyKey = ref('')
 const verifyCap = ref('')
 const verifyKind = ref('org')
@@ -336,6 +342,25 @@ const verifyResult = ref('')
 const currentOrg = computed(() => orgs.value.find((o) => o.id === orgId.value) || {})
 const isPersonal = computed(() => !!currentOrg.value.is_personal)
 const orgDesc = computed(() => (currentOrg.value.name || currentOrg.value.slug || orgId.value) + (isPersonal.value ? ' · 个人空间' : ''))
+function orgNameOf(orgId) {
+  const org = orgs.value.find((o) => String(o.id) === String(orgId))
+  return (org && (org.name || org.slug)) || String(orgId || '')
+}
+function scopeLabel(scope) {
+  const s = String(scope || '')
+  if (s.indexOf('/repo:') >= 0) {
+    const left = s.split('/repo:')[0]
+    const repo = s.split('/repo:')[1]
+    const orgId = left.startsWith('org:') ? left.slice(4) : ''
+    return '仓库：' + repo + ' · ' + orgNameOf(orgId)
+  }
+  if (s.startsWith('org:')) return '组织：' + orgNameOf(s.slice(4))
+  if (s === 'platform') return '平台级'
+  return s || '未知范围'
+}
+const keyScopeLabel = computed(() => keyScopeKind.value === 'org'
+  ? '组织级 · ' + orgNameOf(orgId.value)
+  : '仓库级 · ' + (keyRepo.value || '未选择仓库') + ' · ' + orgNameOf(orgId.value))
 const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
 const grantRoles = computed(() => roles.value.filter((r) => {
   if (!r.is_system) {
@@ -485,6 +510,7 @@ async function loadOrg() {
   if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
   repos.value = (rp.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean)
   tokens.value = tk.items || []
+  await loadKeyScopes(tokens.value)
   if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
   if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
   if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
@@ -635,6 +661,21 @@ async function toggleKey(id) {
     } catch (e) { capMap[code] = [] }
   }))
   keyDetail.value = active.map((b) => ({ ...b, caps: capMap[b.bundle_code] || [] }))
+}
+async function loadKeyScopes(list) {
+  const out = {}
+  await Promise.all((list || []).map(async (k) => {
+    try {
+      const r = await API.get('/authz/bindings?subject_ref=' + encodeURIComponent('key:' + k.id))
+      const scopes = [...new Set((r.items || [])
+        .filter((b) => b.status === 'active')
+        .map((b) => String(b.scope_ref || '')))]
+      out[k.id] = scopes.filter(Boolean)
+    } catch (e) {
+      out[k.id] = []
+    }
+  }))
+  keyScopes.value = out
 }
 async function loadKeySelection() {
   if (!keyId.value) return
