@@ -1746,8 +1746,8 @@ if (getToken()) {
 .tb {
   background: var(--c, #fff);
   border-bottom: 1px solid var(--b, #e3e6ee);
-  padding: 0 28px;
-  height: 52px;
+  padding: 0 clamp(24px, 3vw, 40px);
+  height: 56px;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1771,10 +1771,12 @@ if (getToken()) {
   gap: 8px;
 }
 .ct {
-  padding: 22px 24px;
+  padding: 24px clamp(24px, 3vw, 40px) 40px;
   overflow-y: auto;
   flex: 1;
-  max-width: 980px;
+  width: 100%;
+  max-width: none;
+  box-sizing: border-box;
 }
 
 /* Card */

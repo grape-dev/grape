@@ -1,8 +1,7 @@
-<template>
+﻿<template>
   <div class="az">
     <div class="az-head">
       <div class="az-head-main">
-        <h2>{{ t('authz.title') }}</h2>
         <p>{{ t('authz.subtitle') }}</p>
       </div>
       <div class="az-head-actions">
@@ -268,9 +267,8 @@ onMounted(load)
 
 <style scoped>
 .az { padding: 4px 0; color: var(--c-text); }
-.az-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
-.az-head-main h2 { margin: 0 0 4px; font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
-.az-head-main p { margin: 0; font-size: 12px; color: var(--c-text-2); }
+.az-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.az-head-main p { margin: 0; font-size: 13px; color: var(--c-text-2); max-width: 760px; line-height: 1.5; }
 .az-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .az-mode { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--glass-border); color: var(--c-text-2); }
 .az-mode.is-enforce { color: #b42318; border-color: #f1b7b2; background: #fff4f2; }
@@ -285,18 +283,18 @@ onMounted(load)
 .az-err { color: #b42318; }
 .az-notice { display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px; padding: 10px 12px; border: 1px solid #f1d18a; border-radius: 9px; background: #fff9e9; color: #6b4a00; font-size: 12px; }
 .az-notice b { font-size: 12px; }
-.az-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-.az-card { border: 1px solid var(--glass-border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 3px; background: var(--c-bg-elevated); }
+.az-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.az-card { border: 1px solid var(--glass-border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 4px; background: var(--c-bg-elevated); }
 .az-card span { color: var(--c-text-2); font-size: 11px; }
 .az-card b { font-size: 20px; font-weight: 650; line-height: 1.2; }
 .az-card small { color: var(--c-text-2); font-size: 11px; }
 .az-line { display: flex; gap: 8px; align-items: center; margin-top: 12px; font-size: 12px; color: var(--c-text-2); }
 .az-line code, .az-tbl code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; background: var(--c-bg-elevated); border: 1px solid var(--glass-border); border-radius: 5px; padding: 1px 5px; color: var(--c-text); }
-.az-panel { border: 1px solid var(--glass-border); border-radius: 10px; padding: 12px; margin-top: 12px; background: var(--c-bg-elevated); }
+.az-panel { border: 1px solid var(--glass-border); border-radius: 12px; padding: 16px; margin-top: 14px; background: var(--c-bg-elevated); }
 .az-panel h3 { margin: 0 0 8px; font-size: 13px; }
 .az-scroll { overflow: auto; max-height: 58vh; }
 .az-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
-.az-tbl th, .az-tbl td { text-align: left; padding: 8px 9px; border-bottom: 1px solid var(--glass-border); vertical-align: top; }
+.az-tbl th, .az-tbl td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--glass-border); vertical-align: top; }
 .az-tbl th { color: var(--c-text-2); font-weight: 600; font-size: 11px; background: var(--c-bg); position: sticky; top: 0; }
 .az-empty { color: var(--c-text-2); text-align: center; padding: 16px 8px; }
 .az-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
