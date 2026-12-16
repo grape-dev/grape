@@ -464,7 +464,10 @@ _ECHO_INTENT_RE = re.compile("|".join([
     r"(?<![A-Za-z0-9_])full\s+output(?![A-Za-z0-9_])",
 ]))
 _ENV_SENSITIVE_REF_RE = re.compile(
-    r"(?<![\w.-])env(?![\w-])|\bprintenv\b|\bos\.environ\b|\bgetenv\b"
+    r"(?<![A-Za-z0-9_.-])env(?![A-Za-z0-9_-])"
+    r"|(?<![A-Za-z0-9_])printenv(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_.-])os\.environ(?![A-Za-z0-9_-])"
+    r"|(?<![A-Za-z0-9_])getenv(?![A-Za-z0-9_])"
 )
 _ECHO_INTENT_WINDOW = 200
 _EGRESS_RE = re.compile(
