@@ -1139,6 +1139,9 @@ _REPO_404_STATE_MAX = max(1, int(os.environ.get("GRAPE_REPO_404_STATE_MAX", "409
 _repo_404_state: dict = {}
 # bot 账号名单进程内缓存 TTL（秒，默认 60）。
 _REPO_BOT_NAMES_CACHE_TTL_S = float(os.environ.get("GRAPE_REPO_BOT_NAMES_CACHE_TTL_S", "60"))
+# owner 账号事实里「不能证明归属」那档（不可判定 / 该账号名下无此仓）的缓存 TTL（秒，默认 10）：
+# 一次上游超时或抖动就能翻转这两种结论，长缓存会让守卫在窗口内误拦或静默放行。
+_OWNER_FACT_NEGATIVE_TTL_S = float(os.environ.get("GRAPE_OWNER_FACT_NEGATIVE_TTL_S", "10"))
 _bot_names_cache = {"ts": 0.0, "provider": "", "names": []}
 
 
@@ -1274,11 +1277,16 @@ def _probe_owner_account(provider: str, owner: str, repo: str):
 
 
 def _owner_account_fact(provider: str, owner: str, repo: str):
-    """owner 账号事实缓存（60s 同口径，键含 provider/owner/repo 三维）。
+    """owner 账号事实缓存（键含 provider/owner/repo 三维）。
 
     同一个 owner 名下可能托管多个仓库，「owner 名下有没有这个仓」是仓库维度的事实，
     只按 owner 缓存会把 A 仓归属结论套到 B 仓上（Issue #7136）。缓存与 bot 事实共用
     一条有界表，键首段区分维度。
+
+    TTL 按结论分档：只有 ``owns_repo=True``（仓库元数据可读）才按登记名缓存口径留
+    ``_REPO_BOT_NAMES_CACHE_TTL_S``；不可判定（``None``）与 ``owns_repo=False`` 是
+    一次 5s 超时/抖动/私有仓 404 就能翻转的结论，长缓存会让该仓在一分钟内被误拦或
+    静默 fail-open，故按 ``_OWNER_FACT_NEGATIVE_TTL_S`` 短存。
     """
     now = time.monotonic()
     key = ("owner_fact", str(provider or ""),
@@ -1288,7 +1296,10 @@ def _owner_account_fact(provider: str, owner: str, repo: str):
         return cached[0]
     fact = _probe_owner_account(provider, owner, repo)
     _bot_identity_cache_trim(now)
-    _bot_identity_cache[key] = (fact, now + _REPO_BOT_NAMES_CACHE_TTL_S)
+    ttl = (_REPO_BOT_NAMES_CACHE_TTL_S
+           if isinstance(fact, dict) and fact.get("owns_repo") is True
+           else _OWNER_FACT_NEGATIVE_TTL_S)
+    _bot_identity_cache[key] = (fact, now + ttl)
     return fact
 
 
@@ -1307,14 +1318,17 @@ def _owner_guard_facts(provider: str, owner: str, repo: str) -> "tuple[str, bool
 def _repo_identity_error_detail(error_code: str, owner: str, repo: str,
                                 provider: str = "") -> dict:
     if error_code == "REPO_OWNER_IS_BOT":
-        # 拒绝依据是账号归属：owner 段就是平台 bot 账号，且该账号名下没有这个仓。
-        # 文案给出可执行写法——只报「got a bot account」时调用方无从自救（#7136）。
+        # 拒绝依据是账号归属：owner 段账号 id == 登记 bot 账号 id，且该账号名下没有这个仓。
+        # 两种成因要区分开——仓名拼错（改 repo）与 owner 段写成 bot 账号（改 owner / 换 bot
+        # 账号），只报「got a bot account」会让调用方无从自救（#7136）。
         _prov = str(provider or "gitcode")
         return {"code": 400, "error_code": error_code, "reason": error_code,
                 "provider": _prov, "owner": owner, "repo": repo,
-                "message": (f"owner {owner!r} is the platform bot account for {_prov} and "
-                            f"has no repository {owner!r}/{repo!r}"),
-                "hint": ("owner must be the repository owner, not the registered bot account"),
+                "message": (f"repository {owner!r}/{repo!r} is not found under {_prov} account "
+                            f"{owner!r}, which is the registered platform bot account"),
+                "hint": ("the account has no repository under that name: check the repository "
+                         "name first; if the repository exists under another owner, pass its "
+                         "real owner instead of the registered bot account"),
                 "action": (f"pass the repository's own owner/name (from REPO_FULL_NAME or "
                            f"repo_key, e.g. `--owner {_prov}:<owner> --repo <repo>`); if "
                            f"{owner!r} really owns {repo!r}, point the platform bot at a "

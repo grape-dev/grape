@@ -288,6 +288,29 @@ class TestOwnerFactCache:
         assert len(calls) == 2, "不同仓库必须各探一次（归属是仓库维度的事实）"
         g._bot_identity_cache.clear()
 
+    def test_unprovable_facts_use_a_short_ttl(self):
+        # 不可判定与「该账号名下无此仓」都能被一次上游抖动翻转，缓存必须短于正证据。
+        import time
+        from unittest.mock import patch
+        from src.api import git_repo_api as g
+
+        key = ("owner_fact", "gitcode", OWNER, "hello-blog80")
+        for fact in (None, {"id": ACCOUNT_ID, "owns_repo": False}):
+            g._bot_identity_cache.clear()
+            with patch.object(g, "_probe_owner_account", return_value=fact):
+                now = time.monotonic()
+                g._owner_account_fact("gitcode", OWNER, "hello-blog80")
+            _ttl = g._bot_identity_cache[key][1] - now
+            # 允许调用本身的耗时（now 取自调用前）。
+            assert 0 < _ttl <= g._OWNER_FACT_NEGATIVE_TTL_S + 1.0, (fact, _ttl)
+        g._bot_identity_cache.clear()
+        with patch.object(g, "_probe_owner_account",
+                          return_value={"id": ACCOUNT_ID, "owns_repo": True}):
+            now = time.monotonic()
+            g._owner_account_fact("gitcode", OWNER, "hello-blog80")
+        assert g._bot_identity_cache[key][1] - now > g._OWNER_FACT_NEGATIVE_TTL_S
+        g._bot_identity_cache.clear()
+
 
 class TestBotIdentityIsNotSynthesisedFromTheName:
     def test_matching_registration_keeps_the_platform_type(self):

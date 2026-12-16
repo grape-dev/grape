@@ -31,11 +31,15 @@
   （干净 404）时回落 `GET /users/{owner}` → `{id, type}`。
 - 决策：`owns_repo=True` → 放行；`owns_repo=False` 且两侧账号 id 相等 → 400；
   其余（id 不等 / 任一侧事实缺失 / 上游异常）→ 放行。
+- `type` 与 `verified` 都不参与判定：gitcode/gitlab 对普通账号与 bot 凭据账号同样上报
+  非 bot 类型，`verified` 只是「登记名 == 凭据 login」而该等值恒真；把任一当放行口，
+  真 bot 就永不被拦，把任一当拦截依据，同名属主必被误杀。
 
 ## 验收标准
 - [x] 登记名与 bot 凭据 login 同名、但 owner 是仓库真实属主 → 放行（不再产出 `type=bot/verified=true` 的合成事实）
 - [x] 同名陌生人（owner 账号 id ≠ 登记 bot 账号 id）→ 放行
 - [x] 真 bot（owner 段为 bot 账号且该账号名下无此仓）→ 400 `REPO_OWNER_IS_BOT`
+- [x] 真 bot 以生产形态（登记记录 `type` 取平台上报的 `User`）→ 仍 400（请求链路不落到 424）
 - [x] 账号事实不可得 → fail-open，日志可归因（provider/owner/异常类型，不记 token）
 - [x] `gitcode:<owner>` 与裸 owner 落到同一 ident / repo_key / 同一判据
 - [x] 400 文案给出可执行写法
