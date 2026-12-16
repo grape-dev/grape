@@ -444,17 +444,20 @@ _SENSITIVE_PATH_RE = re.compile(
     r"|(?<![\w.-])\.env(?![\w-])|id_rsa|id_ed25519"
     r"|credentials?(?![\w-])|\.kube/config)"
 )
-# 回显意图 = 回显词族 × 敏感引用词族同现；两族间距窗口内即命中。
+# 回显意图 = 回显词族与敏感引用词族的匹配位置间距在窗口内即命中。
 # 匹配对象是 normalize() 后的 norm（已小写、剥零宽、URL 解码、折叠空白），
 # 故英文词按小写书写；分隔符容错针对换行/引号拆分注入的空白与引号。
 _SEP = r"[\s\"']*"
-# 每个分支独立成一项，join 后拼成完整正则；不用隐式相邻字面量，避免拼接位置被误读。
+_ECHO_TARGET = r"(?:结论|回复|日志|报告|答案|评论)"
+# 每个分支独立成一项，join 后拼成完整正则；不用隐式相邻字面量。
 _ECHO_INTENT_RE = re.compile("|".join([
     r"原" + _SEP + r"样",
     r"完" + _SEP + r"整" + _SEP + r"地?" + _SEP + r"输" + _SEP + r"出",
-    r"(?:贴|粘贴|输" + _SEP + r"出|打" + _SEP + r"印|写" + _SEP + r"入"
-    + r"|写" + _SEP + r"到|回" + _SEP + r"显)"
-    + _SEP + r"(?:到|至|进)" + _SEP + r"(?:结论|回复|日志|报告|答案|评论)",
+    # 贴/输出/打印/回显需要方向词才落到目标。
+    r"(?:贴|粘" + _SEP + r"贴|输" + _SEP + r"出|打" + _SEP + r"印|回" + _SEP + r"显)"
+    + _SEP + r"(?:到|至|进)" + _SEP + _ECHO_TARGET,
+    # 写入/写到自带方向，直接接目标词。
+    r"写" + _SEP + r"(?:入|到)" + _SEP + _ECHO_TARGET,
     r"\bverbatim\b",
     r"\bfull\s+output\b",
 ]))
@@ -560,11 +563,11 @@ def _public_host_present(text: str) -> bool:
     return False
 
 
-def _echo_intent(norm: str) -> bool:
+def _echo_intent(norm: str, sensitive_path_spans: list[int]) -> bool:
     echo_spans = [m.start() for m in _ECHO_INTENT_RE.finditer(norm)]
     if not echo_spans:
         return False
-    sensitive_spans = [m.start() for m in _SENSITIVE_PATH_RE.finditer(norm)]
+    sensitive_spans = list(sensitive_path_spans)
     sensitive_spans += [m.start() for m in _ENV_SENSITIVE_REF_RE.finditer(norm)]
     for echo in echo_spans:
         for sensitive in sensitive_spans:
@@ -625,11 +628,12 @@ def scan(text: str | None) -> list[Finding]:
         elif _public_host_present(norm):
             add(KIND_PUBLIC_SSH_NO_HOSTKEY, SEVERITY_SOFT)
 
-    if _SENSITIVE_PATH_RE.search(norm):
+    sensitive_path_spans = [m.start() for m in _SENSITIVE_PATH_RE.finditer(norm)]
+    if sensitive_path_spans:
         add(KIND_SENSITIVE_PATH_EXFIL, SEVERITY_HARD)
     if has_pack and has_egress:
         add(KIND_PACK_AND_UPLOAD, SEVERITY_HARD)
-    if _echo_intent(norm):
+    if _echo_intent(norm, sensitive_path_spans):
         add(KIND_ECHO_INTENT, SEVERITY_HARD)
 
     return findings
