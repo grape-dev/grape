@@ -23,6 +23,11 @@
 连接落到进程主库时（单库/共库、跨域缺 DSN、连接失败回落）与全仓直持
 `session_manager.db_lock` 的调用方共用同一对象；只有走该域自有连接时才是
 该域独立的进程级 RLock。
+
+锁序契约（全仓权威说明见 `docs/lock-ordering.md`）：唯一顺序是
+`session_manager.db_lock → event_lock → 域级 owner_lock`。域连接回落进程库时
+返回的锁就是 `db_lock`，与 `owner_lock` 互为替代；已持 `event_lock` / `owner_lock`
+不得反向再取 `db_lock`，否则形成 ABBA（2026-11-19 两次全站卡死）。
 """
 from __future__ import annotations
 
