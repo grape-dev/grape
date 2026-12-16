@@ -13,6 +13,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 SRC = REPO / "src/kernel/worker_package.py"
 
@@ -189,6 +191,66 @@ class TestBackgroundSingleFlight:
         while time.monotonic() < deadline and wp.background_build_status()["state"] != "ok":
             time.sleep(0.05)
         assert wp.background_build_status()["state"] == "ok"
+
+
+class TestBackgroundSingleFlightLiveness:
+    """Issue #6923 复审：单飞闩锁必须有存活期与异常复位。
+
+    闩锁只由构建线程走到成功/失败时清除；构建挂住（pip 下载 / uv python install 无总超时）
+    或线程以 BaseException 退出时闩锁永久闭合——后续每次下载都合并到永不结束的构建，
+    有包时无限发上一版、无包时永久 503，直至进程重启。以下用例正对这两条失效路径。
+    """
+
+    def test_stuck_latch_is_taken_over(self, monkeypatch, tmp_path):
+        wp = _isolated_wp(monkeypatch, tmp_path)
+        monkeypatch.setattr(wp, "_BG_BUILD_STALE_SECONDS", 0.0)
+        monkeypatch.setattr(wp, "_bg_build_state",
+                            {"state": "building", "since": time.monotonic() - 3600,
+                             "gen": 1, "error": ""})
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def _slow_build():
+            calls.append(1)
+            started.set()
+            release.wait(timeout=30)
+            return wp.PKG_PATH
+
+        monkeypatch.setattr(wp, "build_package", _slow_build)
+        st = wp.start_background_build()
+        assert started.wait(timeout=30), "卡死闩锁未被接管：新构建没有起来"
+        assert len(calls) == 1
+        assert st["state"] == "building" and st["gen"] == 2, st
+        release.set()
+
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+    def test_base_exception_releases_latch(self, monkeypatch, tmp_path):
+        wp = _isolated_wp(monkeypatch, tmp_path)
+        monkeypatch.setattr(wp, "_bg_build_state",
+                            {"state": "idle", "since": 0.0, "gen": 0, "error": ""})
+
+        def _abort():
+            raise SystemExit("collector stopped")
+
+        monkeypatch.setattr(wp, "build_package", _abort)
+        assert wp.start_background_build()["state"] == "building"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and wp.background_build_status()["state"] == "building":
+            time.sleep(0.05)
+        st = wp.background_build_status()
+        assert st["state"] == "failed", st
+        assert "SystemExit" in st["error"], st
+
+    def test_superseded_build_cannot_clear_latch(self, monkeypatch, tmp_path):
+        wp = _isolated_wp(monkeypatch, tmp_path)
+        monkeypatch.setattr(wp, "_bg_build_state",
+                            {"state": "building", "since": time.monotonic(), "gen": 5, "error": ""})
+        wp._finish_bg_build(4, "ok", "")
+        assert wp.background_build_status()["state"] == "building", "被接管代的迟到完成清掉了新闩锁"
+        wp._finish_bg_build(5, "failed", "boom")
+        st = wp.background_build_status()
+        assert st["state"] == "failed" and st["error"] == "boom", st
 
 
 class TestRebuildTriggerStamp:

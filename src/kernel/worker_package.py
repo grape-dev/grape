@@ -1115,7 +1115,12 @@ def cache_stamp_stale() -> bool:
 # 后台构建单飞（Issue #6923）：同一时刻至多一个构建，并发下载合并到同一结果。
 # 锁内只登记（状态翻转 + 起线程），构建 IO 全部在后台线程内。
 _bg_build_lock = threading.Lock()
-_bg_build_state = {"state": "idle", "since": 0.0, "error": ""}
+_bg_build_state = {"state": "idle", "since": 0.0, "gen": 0, "error": ""}
+
+#: 闩锁存活期（Issue #6923 复审）：`state=building` 超过该时长视为构建卡死，允许接管重登记。
+#: 构建内部（pip 下载 wheels / uv python install）没有总超时，线程也可能被 BaseException 打断；
+#: 没有存活期时一次卡死会永久闭锁单飞——有包时无限发上一版、无包时永久 503，直到进程重启。
+_BG_BUILD_STALE_SECONDS = float(os.environ.get("WORKER_PACKAGE_BG_BUILD_STALE_SECONDS", "900"))
 
 
 def background_build_status() -> dict:
@@ -1124,32 +1129,51 @@ def background_build_status() -> dict:
         return dict(_bg_build_state)
 
 
-def _bg_build_worker() -> None:
+def _finish_bg_build(gen: int, state: str, error: str) -> None:
+    """复位后台构建状态，但只对登记自己那一代的构建生效。
+
+    卡死被接管后 gen 已递增，旧线程迟到结束时不得覆盖新构建的闩锁（否则并发起第二个构建）。
+    """
+    with _bg_build_lock:
+        if _bg_build_state.get("gen") == gen:
+            _bg_build_state.update(state=state, error=error)
+
+
+def _bg_build_worker(gen: int) -> None:
     """后台构建线程体：构建成功置 ok；失败置 failed 并保留错误摘要。"""
-    global _bg_build_state
     try:
         build_package()
-        with _bg_build_lock:
-            _bg_build_state.update(state="ok", error="")
     except Exception as e:  # noqa: BLE001
         log.error(
             f"worker_package: background build failed: {e}"
             f" (code={_compute_worker_code_version()})")
-        with _bg_build_lock:
-            _bg_build_state.update(state="failed", error=str(e)[:200])
+        _finish_bg_build(gen, "failed", str(e)[:200])
+    except BaseException as e:  # noqa: BLE001
+        # build_package 对 BaseException 明确 re-raise：同样要复位闩锁，否则线程退出即永久卡死
+        log.error(f"worker_package: background build aborted: {type(e).__name__}: {e}")
+        _finish_bg_build(gen, "failed", f"{type(e).__name__}: {e}"[:200])
+        raise
+    else:
+        _finish_bg_build(gen, "ok", "")
 
 
 def start_background_build() -> dict:
     """登记一次后台单飞构建（幂等：在飞即合并等待同一结果，不重复起构建）。"""
-    global _bg_build_state
     import time as _time
     with _bg_build_lock:
         if _bg_build_state["state"] == "building":
-            return dict(_bg_build_state)
-        _bg_build_state.update(state="building", since=_time.monotonic(), error="")
-    threading.Thread(target=_bg_build_worker, daemon=True,
+            age = _time.monotonic() - float(_bg_build_state.get("since") or 0.0)
+            if age <= _BG_BUILD_STALE_SECONDS:
+                return dict(_bg_build_state)
+            log.warning(
+                f"worker_package: background build running {age:.0f}s > "
+                f"{_BG_BUILD_STALE_SECONDS:.0f}s, treat as stuck and take over")
+        gen = int(_bg_build_state.get("gen") or 0) + 1
+        _bg_build_state.update(state="building", since=_time.monotonic(), gen=gen, error="")
+        snapshot = dict(_bg_build_state)
+    threading.Thread(target=_bg_build_worker, args=(gen,), daemon=True,
                      name="worker-pkg-bgbuild").start()
-    return dict(_bg_build_state)
+    return snapshot
 
 
 def ensure_package_ready():
