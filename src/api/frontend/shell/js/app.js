@@ -1651,11 +1651,9 @@ function loadEngineMeta() {
       const displayName = d.nickname || d.username || 'User';
       $('userName').textContent = displayName;
       $('userAvatar').textContent = (displayName || 'U')[0].toUpperCase();
-      // 角色：仅当任一所托管仓库真实是 admin（managed_repos[].is_admin）才显示"管理员"，
-      // 修复：原逻辑用 managed_repos.length>0（"是否托管过仓库"）误判为管理员。
-      const _managed = d.managed_repos || [];
-      const _isAnyRepoAdmin = _managed.some(function(r) { return r.is_admin; });
-      $('userRole').textContent = _isAnyRepoAdmin ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
+      // 角色由当前组织成员关系决定（_syncUserRoleByCapability）；
+      // 历史上这里按“任一所托管仓库 is_admin”写死，会把组织 owner 覆盖成成员。
+      try { _syncUserRoleByCapability(currentRepo() || {}, 'Member'); } catch (e) {}
       // 同步 toolbar 用户下拉的头像和名称
       var _tbAvatar = $('tbUserAvatar'); if (_tbAvatar) _tbAvatar.textContent = (displayName || 'U')[0].toUpperCase();
       var _tbName = $('tbUserName'); if (_tbName) _tbName.textContent = displayName;
