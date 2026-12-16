@@ -6185,7 +6185,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 解决 GitCode/GitHub 双 webhook 或 create_task 同步补发 + 真实 webhook 并发双投。
         # Issue #5119：a2a_event 参与原子守卫，但其自有 #1667/#4909 去重窗口更精确，
         # 不叠加通用 60s 同 event_type 窗（否则会过度拦截合法重派）。
-        from src.api.event_store import append_skipped_event, _utc_now_str, payload_size_guard
+        from src.api.event_store import (
+            append_skipped_event, _utc_now_str, payload_size_guard,
+            _register_pr_review_dedupe_keys,
+        )
         try:
             with db_lock:
                 _dc = _rt_db.cursor()
@@ -6267,18 +6270,23 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     (repo_key, issue_id or "#0", event_type, source, agent_type, title, actor, summary,
                      _payload_json, "pending", "", _scene_id_for_event, _entity_type)
                 )
-                _rt_db.commit()
                 _seq = _dc.lastrowid or 0
-                # 守卫行回填当前事件 seq（终态释放时按 seq 精确删除）
-                _dc.execute(
-                    "UPDATE event_active_guard SET seq=? WHERE repo_key=? AND issue_id=? AND agent_type=? AND seq=0",
-                    (_seq, repo_key, issue_id or "#0", agent_type))
-                _rt_db.commit()
                 # 验证行确实写入（防止 WAL 并发写入冲突时 lastrowid 返回旧值）
                 _dc.execute("SELECT seq FROM events WHERE seq=?", (_seq,))
                 if not _dc.fetchone():
                     _rt_db.rollback()
                     log.warning(f"Pipeline: INSERT returned lastrowid={_seq} but row not found (WAL conflict?), repo={repo_key}, type={event_type}")
+                else:
+                    # Issue #7083：主路由直插与 append_event 共用同一登记原语——PR 派发
+                    # 事件的去重键随事件行同事务入账本，否则闸门写入 payload 的键
+                    # 在等值查询里恒查不到（复用/条件窃取语义退化）。
+                    _register_pr_review_dedupe_keys(_dc, repo_key, payload, _seq)
+                    _rt_db.commit()
+                    # 守卫行回填当前事件 seq（终态释放时按 seq 精确删除）
+                    _dc.execute(
+                        "UPDATE event_active_guard SET seq=? WHERE repo_key=? AND issue_id=? AND agent_type=? AND seq=0",
+                        (_seq, repo_key, issue_id or "#0", agent_type))
+                    _rt_db.commit()
         except Exception as _de:
             log.warning(f"Pipeline: dedup+insert failed: {_de}")
             try:

@@ -93,10 +93,14 @@ def _run_hook(actor, head_sha="sha-aaa", action="open", oldrev=None):
 
 
 def _events():
+    """派发事件（排除 runtime_blocked 等系统留痕：无引擎环境会追加一条回执，
+    与本测试的派发计数无关）。"""
     with db_lock:
         return db.cursor().execute(
             "SELECT seq, event_type, agent_type, scene_id FROM events "
-            "WHERE repo_key=? ORDER BY seq", (_REPO,)).fetchall()
+            "WHERE repo_key=? AND event_type NOT IN "
+            "('runtime_retry','runtime_stalled','runtime_blocked','runtime_disposal') "
+            "ORDER BY seq", (_REPO,)).fetchall()
 
 
 def _skips():
@@ -140,6 +144,26 @@ class TestPRReviewDedupePipeline:
         assert f"existing_task_seq={first[0][0]}" in detail
         assert "key=prrev:" in detail and "sha-aaa" in detail
         assert "#pr_88" == dedupe_skips[-1][2]
+
+    def test_main_route_registers_dedupe_key_ledger(self):
+        """主路由直插事件把去重键登记进账本（Issue #7083 F3）。
+
+        闸门把 _pr_review_dedupe_keys 写进 payload，主路由却走裸 INSERT；登记
+        必须与事件行同事务落账本，否则等值查询恒空、复用/条件窃取语义退化。
+        """
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        _seed([("scene-A", "qa-cli")])
+        _run_hook("songspace", head_sha="sha-aaa")
+        dispatched = _events()
+        assert len(dispatched) == 1, dispatched
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-aaa", "qa-cli", "branch-4385")
+        with db_lock:
+            rows = db.cursor().execute(
+                "SELECT event_seq, created_at FROM grape_t_pr_review_dedupe_keys "
+                "WHERE repo_key=? AND dedupe_key=?", (_REPO, key)).fetchall()
+        assert [int(r[0]) for r in rows] == [dispatched[0][0]], (key, rows, dispatched)
+        assert rows[0][1], "账本行必须有 UTC naive created_at"
+        assert ep._query_pr_review_dedupe_rows(_REPO, key, 600), "等值查询应命中主路由登记"
 
     def test_multiscene_cross_skill_duplicate_all_skipped(self):
         """双场景不同 skill 首次各派发一次；重复 webhook 两条通道全跳过。"""
