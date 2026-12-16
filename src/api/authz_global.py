@@ -219,7 +219,8 @@ def derive(path: str, method: str) -> tuple[str, str] | None:
     else:
         domain, rest, scope, fixed = "platform", segs, "platform", ""
     words = [s for s in rest if s != "-" and not s.startswith("{")]
-    resource_word = next((w for w in reversed(words) if w in RESOURCE_MAP), None)
+    resource_word = (next((w for w in reversed(words) if w in RESOURCE_MAP), None)
+                     if domain == "repo" else None)
     resource = fixed or (RESOURCE_MAP.get(resource_word or (words[0] if words else ""), resource_word or (words[0] if words else "misc")))
     action = _action(method, words)
     if fixed == "scene_market":
