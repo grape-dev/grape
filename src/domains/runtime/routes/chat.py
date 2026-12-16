@@ -762,21 +762,25 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
 
     add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)))
 
-    _msg_stripped = body.message.strip()
     if conv_id and conv and conv.get("conv_type") == "task" and conv.get("issue_number"):
         _task_issue_num = conv["issue_number"]
         _task_repo_key = conv.get("repo_key", "")
         import logging as _log_mod
         _chat_log = _log_mod.getLogger("devops-bot")
-        if _msg_stripped in ["任务完成", "完成任务", "/done", "确认完成"]:
+        # 指令判定与 issue 评论侧同源：只有整条消息就是指令才算，不从自然语言里猜意图。
+        from src.domains.runtime.developer_commands import command_action, parse_developer_command
+        _dev_cmd = parse_developer_command(body.message)
+        _dev_action = command_action(_dev_cmd)
+        if _dev_action == "confirm_done":
             try:
-                from src.api.issues_center import confirm_issue_done
-                confirm_issue_done(_task_repo_key, _task_issue_num, confirmed_by="chat_agent")
+                from src.api.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+                confirm_issue_done(_task_repo_key, _task_issue_num, confirmed_by="chat_agent",
+                                   extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
                 add_message(conv_id, "assistant", "✅ 任务已确认完成")
                 return {"conversation_id": conv_id, "reply": "✅ 任务已确认完成", "task_command": "done"}
             except Exception as _e:
                 _chat_log.warning(f"Chat command confirm_done failed: {_e}")
-        elif _msg_stripped in ["取消任务", "/cancel"]:
+        elif _dev_action == "cancel_task":
             try:
                 from src.api.issues_center import cancel_issue_task
                 cancel_issue_task(_task_repo_key, _task_issue_num)
@@ -784,7 +788,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
                 return {"conversation_id": conv_id, "reply": "任务已取消", "task_command": "cancel"}
             except Exception as _e:
                 _chat_log.warning(f"Chat command cancel failed: {_e}")
-        elif _msg_stripped in ["恢复任务", "/resume"]:
+        elif _dev_action == "resume_task":
             try:
                 from src.api.issues_center import resume_issue_task
                 resume_issue_task(_task_repo_key, _task_issue_num)

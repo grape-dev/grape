@@ -29,7 +29,7 @@ def _clean():
         c = db.cursor()
         for t in ("agent_tasks", "events", "issue_state", "issue", "devops_agent_session",
                   "devops_pipeline_scene", "managed_repos", "event_skipped", "event_active_guard",
-                  "grape_t_pr_review_dedupe_guard"):
+                  "grape_t_pr_review_dedupe_guard", "grape_t_pr_review_dedupe_keys"):
             c.execute(f"DELETE FROM {t} WHERE repo_key LIKE 'gitcode:XOcto/pr-dedupe-repo%'")
         c.execute("DELETE FROM devops_agent_session WHERE id LIKE 'sess-pr-dedupe-%'")
         c.execute("DELETE FROM agent_runtimes WHERE name LIKE '%pr-dedupe-%'")
@@ -93,10 +93,14 @@ def _run_hook(actor, head_sha="sha-aaa", action="open", oldrev=None):
 
 
 def _events():
+    """派发事件（排除 runtime_blocked 等系统留痕：无引擎环境会追加一条回执，
+    与本测试的派发计数无关）。"""
     with db_lock:
         return db.cursor().execute(
             "SELECT seq, event_type, agent_type, scene_id FROM events "
-            "WHERE repo_key=? ORDER BY seq", (_REPO,)).fetchall()
+            "WHERE repo_key=? AND event_type NOT IN "
+            "('runtime_retry','runtime_stalled','runtime_blocked','runtime_disposal') "
+            "ORDER BY seq", (_REPO,)).fetchall()
 
 
 def _skips():
@@ -140,6 +144,26 @@ class TestPRReviewDedupePipeline:
         assert f"existing_task_seq={first[0][0]}" in detail
         assert "key=prrev:" in detail and "sha-aaa" in detail
         assert "#pr_88" == dedupe_skips[-1][2]
+
+    def test_main_route_registers_dedupe_key_ledger(self):
+        """主路由直插事件把去重键登记进账本（Issue #7083 F3）。
+
+        闸门把 _pr_review_dedupe_keys 写进 payload，主路由却走裸 INSERT；登记
+        必须与事件行同事务落账本，否则等值查询恒空、复用/条件窃取语义退化。
+        """
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        _seed([("scene-A", "qa-cli")])
+        _run_hook("songspace", head_sha="sha-aaa")
+        dispatched = _events()
+        assert len(dispatched) == 1, dispatched
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-aaa", "qa-cli", "branch-4385")
+        with db_lock:
+            rows = db.cursor().execute(
+                "SELECT event_seq, created_at FROM grape_t_pr_review_dedupe_keys "
+                "WHERE repo_key=? AND dedupe_key=?", (_REPO, key)).fetchall()
+        assert [int(r[0]) for r in rows] == [dispatched[0][0]], (key, rows, dispatched)
+        assert rows[0][1], "账本行必须有 UTC naive created_at"
+        assert ep._query_pr_review_dedupe_rows(_REPO, key, 600), "等值查询应命中主路由登记"
 
     def test_multiscene_cross_skill_duplicate_all_skipped(self):
         """双场景不同 skill 首次各派发一次；重复 webhook 两条通道全跳过。"""
@@ -229,6 +253,17 @@ class TestPRReviewDedupeUnit:
                  json.dumps(_payload),
                  status, "", "scene-A", "pull_request"))
             seq = c.lastrowid
+            # Issue #7083：生产由 append_event 同事务登记独立账本；直插事件需同步模拟。
+            # 账本保留事件粒度（主键含 event_seq、键用 SHA-256），同键多事件各一行。
+            from src.api.event_store import _pr_review_dedupe_hash
+            c.execute(
+                "INSERT INTO grape_t_pr_review_dedupe_keys "
+                "(repo_key, dedupe_hash, dedupe_key, event_seq, claim_token, created_at) "
+                f"VALUES (?,?,?,?,?,{age_clause}) "
+                "ON CONFLICT(repo_key, dedupe_hash, event_seq) DO UPDATE SET "
+                "dedupe_key=excluded.dedupe_key, claim_token=excluded.claim_token, "
+                "created_at=excluded.created_at",
+                (_REPO, _pr_review_dedupe_hash(key), key, seq, claim_token))
             db.commit()
         return seq
 
@@ -494,3 +529,100 @@ class TestPRReviewDedupeUnit:
         skips = _skips()
         assert skips and skips[-1][0] == "duplicate_pr_head"
         assert f"existing_task_seq={seq}" in skips[-1][1]
+
+    def test_dedupe_keys_table_has_unique_index(self):
+        """Issue #7083 守卫①：账本主键为 (repo_key, dedupe_hash, event_seq)，
+        保留事件粒度且用定长哈希规避 MySQL TEXT 主键截断。"""
+        with db_lock:
+            c = db.cursor()
+            unique_cols = []
+            for idx in c.execute(
+                    "PRAGMA index_list(grape_t_pr_review_dedupe_keys)").fetchall():
+                if idx[2]:
+                    unique_cols.append(
+                        [r[2] for r in c.execute(f"PRAGMA index_info({idx[1]})").fetchall()])
+        assert ["repo_key", "dedupe_hash", "event_seq"] in unique_cols, unique_cols
+
+    def test_dedupe_query_has_no_payload_like_scan(self):
+        """Issue #7083 守卫②：判重查询走独立表等值，无 payload LIKE / 逐行 JSON 解析。"""
+        import inspect
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        src = inspect.getsource(ep._query_pr_review_dedupe_rows)
+        assert "LIKE" not in src.upper(), src
+        assert "json.loads" not in src, src
+        assert "grape_t_pr_review_dedupe_keys" in src, src
+
+    def test_backfill_normalizes_events_created_at_to_utc(self):
+        """Issue #7083：回填把 events 存储墙钟归一为账本表 UTC naive。
+
+        MySQL 下 events.created_at 是 CST 墙钟；若原样搬运，UTC 查询 cutoff 会把
+        窗口放大 ~8h。模拟 mysql 后端，校验 CST 墙钟被转回同一时刻的 UTC naive。
+        """
+        from src.domains.runtime.migrations import ensure_pr_review_dedupe_keys_table as m
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
+            out = m._utc_naive("2026-01-01 20:00:00")
+        assert out == "2026-01-01 12:00:00", out
+
+    def test_append_event_registers_key_per_event_and_query_returns_all(self):
+        """Issue #7083：事件落库同事务登记账本；账本保留事件粒度，同键多事件各
+        一行，查询返回全部（seq DESC），同一 (键, 事件) 重入幂等。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        from src.api.event_store import append_event
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-write", "qa-cli")
+        payload = {"_pr_review_dedupe_keys": {"qa-cli": key},
+                   "_pr_review_dedupe_claim_token": "tok-write"}
+        first = append_event(_REPO, "a2a_event", issue_id="#pr_88", agent_type="qa",
+                             payload=dict(payload), status="failed")
+        second = append_event(_REPO, "a2a_event", issue_id="#pr_88", agent_type="qa",
+                              payload=dict(payload), status="pending")
+        assert first > 0 and second > first
+        rows = ep._query_pr_review_dedupe_rows(_REPO, key, 600)
+        assert [r["seq"] for r in rows] == [second, first], rows
+        assert [r["status"] for r in rows] == ["pending", "failed"], rows
+        assert rows[0]["claim_token"] == "tok-write"
+        with db_lock:
+            n = db.cursor().execute(
+                "SELECT COUNT(*) FROM grape_t_pr_review_dedupe_keys WHERE repo_key=? AND dedupe_key=?",
+                (_REPO, key)).fetchone()[0]
+        assert n == 2, "同键多事件必须各留一行（事件粒度）"
+
+    def test_same_key_multi_events_any_active_blocks(self):
+        """Issue #7083 QA 复审 Critical：同一 key 被多个事件登记时，任一事件活跃/
+        已完成即阻断，不能被「最新一行是 failed」覆盖而重复派发。
+
+        多场景 fan-out 事件继承共享 payload 的同一批键：较早 running 的 E1 与较新
+        failed 的 E2 都登记 keyB。旧实现扫同键所有事件、任一 hit 即阻断；账本若只
+        留最新一行（E2 failed）则漏判 → 重复派发。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-multi", "qa-cli")
+        # E1：较早的活跃事件（skillA 主事件）
+        e1 = self._seed_registered_event(key, status="running")
+        # E2：较新的 failed 事件（skillB extra 补派）
+        e2 = self._seed_registered_event(key, status="failed")
+        assert e2 > e1
+        out = ep._gate_pr_review_matches(_REPO, self._evt("sha-multi"), "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert out == [], "较早 still-running 事件必须阻断重派（任一 hit 即阻断）"
+        skips = _skips()
+        assert skips and skips[-1][0] == "duplicate_pr_head"
+        assert f"existing_task_seq={e1}" in skips[-1][1], skips[-1][1]
+
+    def test_same_key_multi_events_latest_completed_reuses_latest_report(self):
+        """同键多事件且最新为 completed：复用最新事件报告，不被较早 running 行遮挡。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-multi2", "qa-cli")
+        e1 = self._seed_registered_event(key, status="running")
+        e2 = self._seed_registered_event(key, status="completed")
+        assert e2 > e1
+        with db_lock:
+            db.cursor().execute(
+                "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, repo_key, prompt) "
+                "VALUES ('t-4385-multi', 'sess-pr-dedupe-qa', 1, ?, ?, 'p')", (e2, _REPO))
+            db.commit()
+        out = ep._gate_pr_review_matches(_REPO, self._evt("sha-multi2"), "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert out == []
+        skips = _skips()
+        assert skips[-1][0] == "reuse_pr_report"
+        assert f"existing_task_seq={e2}" in skips[-1][1], skips[-1][1]
+        assert "report_id=t-4385-multi" in skips[-1][1], skips[-1][1]

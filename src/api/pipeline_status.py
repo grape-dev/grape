@@ -30,14 +30,6 @@ STATUS_COMPLETED = 2
 STATUS_FAILED = 3
 STATUS_CANCELLED = 4    # 新增
 STATUS_SKIPPED = 5      # 新增
-# Issue #6539：该阶段曾失败，但更靠后的阶段已实际进入/进行中，失败不再代表
-# 整条流水线结论。展示为「已越过（曾失败）」，与 STATUS_FAILED（整条流水线失败）
-# 区分；节点仍保留 failed_node/failed_node_name 供追溯「曾失败」事实。
-STATUS_FAILED_PASSED = 6
-
-# 判定「更靠后阶段已进入」的节点状态：已运行/已完成/自身也失败，都说明执行越过了
-# 前置失败继续向前；cancelled/skipped/pending 不是推进证据。
-_ENTERED_NODE_STATUSES = frozenset({STATUS_RUNNING, STATUS_COMPLETED, STATUS_FAILED})
 
 # event status → node status 映射
 EVENT_STATUS_MAP = {
@@ -306,8 +298,6 @@ def extract_failed_node(nodes, statuses=None):
 
     nodes 可来自 compute_node_statuses（自带 node_status），也可配合 statuses 列表使用；
     多失败节点只取第一个，节点级 failed_node_name 优先，回退节点 name。
-    只认 STATUS_FAILED：被后续阶段越过的历史失败（STATUS_FAILED_PASSED）不作为
-    整条流水线的失败节点（Issue #6539）。
     """
     for i, node in enumerate(nodes or []):
         if statuses is not None:
@@ -320,50 +310,6 @@ def extract_failed_node(nodes, statuses=None):
         failed_node_name = node.get("failed_node_name") or node.get("name") or failed_node
         return failed_node, failed_node_name
     return "", ""
-
-
-def _event_seq_of(node) -> int | None:
-    """取节点最新事件 seq（无法解析 → None，不参与先后比较）。"""
-    try:
-        return int(((node or {}).get("latest_event") or {}).get("seq"))
-    except (TypeError, ValueError):
-        return None
-
-
-def _seq_at(seqs, i) -> int | None:
-    """取平行列表 seqs 第 i 项的整数 seq（越界/无法解析 → None）。"""
-    if i >= len(seqs):
-        return None
-    try:
-        return int(seqs[i])
-    except (TypeError, ValueError):
-        return None
-
-
-def passed_failure_indices(statuses, seqs) -> list:
-    """返回「已越过」的失败节点下标（Issue #6539，纯函数，不改入参）。
-
-    statuses / seqs 平行：seqs[i] 是节点 i 最新事件的 seq（取不到为 None）。
-    「越过」= 位置更靠后的节点已有实际推进事件（running/completed/failed），且该事件
-    的 seq 晚于失败事件——seq 比较保证同一阶段重跑（回到 coding 修整改）后新产生的
-    失败不会被更早一轮部署的成功记录误判为「已越过」。缺少 seq 时只按阶段顺序判定，
-    保持与无 seq 的历史数据兼容。
-    """
-    statuses = list(statuses or [])
-    seqs = list(seqs or [])
-    out = []
-    for i, status in enumerate(statuses):
-        if status != STATUS_FAILED:
-            continue
-        failed_seq = _seq_at(seqs, i)
-        for j in range(i + 1, len(statuses)):
-            if statuses[j] not in _ENTERED_NODE_STATUSES:
-                continue
-            later_seq = _seq_at(seqs, j)
-            if failed_seq is None or later_seq is None or later_seq > failed_seq:
-                out.append(i)
-                break
-    return out
 
 
 def compute_node_statuses(nodes, issue_events, current_stage,
@@ -456,12 +402,6 @@ def compute_node_statuses(nodes, issue_events, current_stage,
             n["failed_node_name"] = ""
         statuses.append(status)
 
-    # Issue #6539：前置阶段失败但后续阶段已实际推进时，失败只代表「该阶段曾失败」，
-    # 不能作为整条流水线结论；改标 STATUS_FAILED_PASSED（已越过（曾失败））。
-    for i in passed_failure_indices(statuses, [_event_seq_of(n) for n in nodes]):
-        statuses[i] = STATUS_FAILED_PASSED
-        nodes[i]["node_status"] = STATUS_FAILED_PASSED
-        nodes[i]["passed_failure"] = True
     return nodes, statuses
 
 

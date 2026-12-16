@@ -2838,7 +2838,7 @@ def _sweep_pending_self_report_timeouts() -> int:
                 if (_r[5] or 0) == 1:
                     _self_reported_only.append(_r[0])
                     continue
-                # 无会话任务按短阈值（90s）先重派，不等完整 600s 自报窗口；有会话
+                # 无会话任务按短阈值（90s）先重派，不等完整 660s 自报窗口；有会话
                 # 才用长窗口（执行流可能仍在跑，早判死会误杀）。
                 _limit = _cutoff_ts if _has_session else _cutoff_short
                 if float(_ts) > _limit:
@@ -3976,7 +3976,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             continue
         # Issue #3741：进展判据与活跃度判据并列——空转任务每 ~115s 仍写一条 tool_use，
         # 活跃度恒为 true，只有「连续 N 步 tool+input 指纹相同」才能识别。
-        # 参与窗口与 threshold 解耦：115s/步时 600s 窗口只装得下约 5 步，8 步阈值永不命中。
+        # 参与窗口与 threshold 解耦：115s/步时 660s 窗口只装得下约 5 步，8 步阈值永不命中。
         repeat_window = _no_progress_repeat_window(threshold, repeat_steps, repeat_window_cfg)
         repeated = None
         progress = None

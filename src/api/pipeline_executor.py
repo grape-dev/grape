@@ -145,10 +145,12 @@ async def _dispatch_emit(node, repo_key, issue_id, event_seq, evt,
     _pool_tag = pool_tag or tag
 
     # Enqueue via existing infrastructure (Issue #5434: lock-aware thread selection)
+    _skill_name, _skill_id, _skill_path = _align_skill_binding(
+        node, skill_name, skill_id, skill_path)
     result = await _enqueue_lock_aware(
         repo_key, event_seq, node.get("tag", node["id"]),
-        node.get("skill", skill_name), evt, runtime_id, issue_id, _pool_tag,
-        skill_id, skill_path,
+        _skill_name, evt, runtime_id, issue_id, _pool_tag,
+        _skill_id, _skill_path,
     )
     if result.get("error"):
         await _bus.emit(GrapeEvent(
@@ -207,12 +209,13 @@ async def _dispatch_serial(node, repo_key, issue_id, event_seq, evt,
 
     for listener_config in listeners:
         l_tag = listener_config.get("tag", tag)
-        l_skill = listener_config.get("skill", skill_name)
+        l_skill, l_skill_id, l_skill_path = _align_skill_binding(
+            listener_config, skill_name, skill_id, skill_path)
         _pool_tag = pool_tag or l_tag
 
         result = await _enqueue_lock_aware(
             repo_key, event_seq, l_tag, l_skill, evt, runtime_id, issue_id, _pool_tag,
-            skill_id, skill_path,
+            l_skill_id, l_skill_path,
         )
         if result.get("error"):
             log.warning(f"Pipeline serial step failed: {result['error']}")
@@ -232,11 +235,12 @@ async def _dispatch_parallel(node, repo_key, issue_id, event_seq, evt,
 
     async def _dispatch_one(listener_config):
         l_tag = listener_config.get("tag", tag)
-        l_skill = listener_config.get("skill", skill_name)
+        l_skill, l_skill_id, l_skill_path = _align_skill_binding(
+            listener_config, skill_name, skill_id, skill_path)
         _pool_tag = pool_tag or l_tag
         return await _enqueue_lock_aware(
             repo_key, event_seq, l_tag, l_skill, evt, runtime_id, issue_id, _pool_tag,
-            skill_id, skill_path,
+            l_skill_id, l_skill_path,
         )
 
     results = await asyncio.gather(*[_dispatch_one(lc) for lc in listeners], return_exceptions=True)
@@ -246,6 +250,21 @@ async def _dispatch_parallel(node, repo_key, issue_id, event_seq, evt,
         return {"status": "failed", "node": node["id"], "mode": "parallel", "errors": errors}
 
     return {"status": "dispatched", "node": node["id"], "mode": "parallel"}
+
+
+def _align_skill_binding(node, skill_name, skill_id, skill_path):
+    """节点绑定优先，返回同源 (skill_name, skill_id, skill_path)。
+
+    只要节点声明了技能，名字、id、路径一律取节点；节点没带 skill_id 时归零，交给
+    入队按名字解析成权威 id。名字相同也照样覆盖——交办方完全可能用同一个名字配另
+    一个技能的 id，只比名字会把这个错档放过去。节点没声明技能（soul-only）时才用
+    交办方带来的显式目标。
+    """
+    node_skill = str((node or {}).get("skill") or "").strip()
+    if not node_skill:
+        return skill_name, int(skill_id or 0), skill_path
+    return node_skill, int((node or {}).get("skill_id") or 0), node_skill
+
 
 def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                           runtime_id, issue_id, pool_tag, skill_id=0, skill_path=""):

@@ -23,7 +23,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '1388e7b852a10f9c'
+LOCALE_FINGERPRINT = 'ff01c657a6c43eec'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -31,13 +31,11 @@ LOCALE_FINGERPRINT = '1388e7b852a10f9c'
 # 2026-12-11：#3467 组织升级轮询到期文案 detail.upgrade_pending 入库（179 / 20261211-1 / 139×2）。
 # 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
 # 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
-# 2026-12-16：#7037 仓库接入词条（settings.host.* / repos.card.half_hosted_beacon）
-# 入库后指纹变化，index 以 dev 的 212 为下界抬到 213（只升不降）。
 CACHE_VER = {
-    'index.html': ('213', '53'),
-    'admin.html': ('20261216-1', '20261114-23'),
-    'register.html': ('165', '45'),
-    'forgot.html': ('165', '45'),
+    'index.html': ('214', '53'),
+    'admin.html': ('20261216-3', '20261114-23'),
+    'register.html': ('167', '45'),
+    'forgot.html': ('167', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）

@@ -579,6 +579,10 @@ def _active_a2a_event_seqs(repo_key: str, issue_id: str, agent_type: str,
 
     Issue #3865：同域读 + 降级标记——异常返回空列表时必须同时打 `dedup_unavailable`，
     否则「空集合 = 无阻塞」会被当成事实（静默 fail-open）。
+
+    Issue #7083：阻塞集合必须完整——截断会丢掉较早的 running seq，令下游终态后
+    drain 补派出第二份同 agent 任务（#1973 双跑）。查询靠
+    ``events(repo_key, issue_id, agent_type, status)`` 复合索引收敛，不设上限。
     """
     _statuses = ("running", "dispatched", "queued")
     _scene = str(scene_id or "").strip()
@@ -4219,8 +4223,9 @@ def a2a_status_endpoint(request: Request,
                         (repo_key, _issue_key, f'%"fingerprint": "{_fp}"%'))
                     _rows = c.fetchall()
             else:
-                # Issue #4811：Issue 维度全量（`--agent` 可省略），不设 LIMIT，
-                # 满足「列出该 Issue 全部 a2a 事件」的验收口径。
+                # Issue #4811：Issue 维度全量（`--agent` 可省略），契约与
+                # docs/openapi/12-a2a.md 一致；Issue #7083 的
+                # events(repo_key, issue_id, agent_type, status) 复合索引承担收敛。
                 c.execute(
                     f"SELECT {_cols} FROM events WHERE repo_key=? AND issue_id=?"
                     " AND event_type='a2a_event' ORDER BY seq DESC",

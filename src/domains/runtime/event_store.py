@@ -221,6 +221,37 @@ def payload_size_guard(payload_bytes: int, event_type: str, repo_key: str,
     return True
 
 
+def _register_pr_review_dedupe_keys(c, repo_key: str, payload, event_seq: int) -> None:
+    """把事件 payload 里的 PR 审查去重键登记进独立账本表（Issue #7083）。
+
+    与事件行同一事务写入：查询按 ``(repo_key, dedupe_hash)`` 等值 + 时间窗命中，
+    并从 events 读 status。主键含 event_seq 保留**事件粒度**——多场景 fan-out
+    事件继承共享 payload 的同一批键，每个事件各留一行；查询返回窗口内同键全部
+    行，恢复旧实现「任一事件活跃/已完成即阻断」，避免只留最新一行丢掉较早
+    running 事件而重复派发。同一 (键, 事件) 重入幂等。payload 无该字段（非 PR
+    派发事件）时为 no-op。账本写失败不得阻断事件落库。
+    """
+    if not event_seq or not isinstance(payload, dict):
+        return
+    keys = payload.get("_pr_review_dedupe_keys")
+    if not isinstance(keys, dict) or not keys:
+        return
+    token = str(payload.get("_pr_review_dedupe_claim_token") or "")
+    now = _utc_now_str()
+    try:
+        for key in {str(v) for v in keys.values() if str(v or "")}:
+            c.execute(
+                "INSERT INTO grape_t_pr_review_dedupe_keys "
+                "(repo_key, dedupe_hash, dedupe_key, event_seq, claim_token, created_at) "
+                "VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(repo_key, dedupe_hash, event_seq) DO UPDATE SET "
+                "dedupe_key=excluded.dedupe_key, claim_token=excluded.claim_token, "
+                "created_at=excluded.created_at",
+                (repo_key, _pr_review_dedupe_hash(key), key, int(event_seq), token, now))
+    except Exception as e:  # noqa: BLE001 - 账本故障 fail-open，不阻断事件落库
+        log.warning(f"PR review dedupe keys register failed repo={repo_key} seq={event_seq}: {e}")
+
+
 def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: str,
                       agent_type: str, source: str, actor: str, summary: str,
                       payload: dict, status: str, result: str, scene_id: str,
@@ -257,6 +288,7 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
         log.warning(f"Event store FAILED: INSERT returned lastrowid={_seq} but row not found "
                     f"(WAL conflict?), repo={repo_key}, type={event_type}")
         return 0
+    _register_pr_review_dedupe_keys(c, repo_key, payload, _seq)
     return _seq
 
 
@@ -4763,6 +4795,39 @@ def purge_stale_pr_review_dedupe_guards(window_seconds: int = 0) -> int:
         return _n
     except Exception as e:
         log.warning(f"purge_stale_pr_review_dedupe_guards failed: {e}")
+        return 0
+
+
+def purge_stale_pr_review_dedupe_keys(window_seconds: int = 0) -> int:
+    """TTL 兜底清理 PR 审查去重账本窗口外行（Issue #7083）。
+
+    账本查询只命中近窗口登记；窗口外行对判重零贡献，而每个 PR 推送的 head/skill
+    组合都会新增行，不回收则无界累积。清理口径与守卫表一致：窗口外即过期。
+    window_seconds<=0 时按 PR_REVIEW_DEDUPE_WINDOW_SECONDS 口径读取（默认 600，
+    300–600 clamp）。失败仅告警、返回 0，不影响派发。
+    """
+    window = int(window_seconds or 0)
+    if window <= 0:
+        raw = (os.environ.get("PR_REVIEW_DEDUPE_WINDOW_SECONDS") or "").strip()
+        try:
+            window = int(raw) if raw else 600
+        except ValueError:
+            window = 600
+        window = max(300, min(600, window))
+    if window <= 0:
+        return 0
+    try:
+        _cutoff = _utc_now_str(-int(window))
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "DELETE FROM grape_t_pr_review_dedupe_keys WHERE created_at < ?",
+                (_cutoff,))
+            _n = c.rowcount
+            db.commit()
+        return _n
+    except Exception as e:
+        log.warning(f"purge_stale_pr_review_dedupe_keys failed: {e}")
         return 0
 
 
