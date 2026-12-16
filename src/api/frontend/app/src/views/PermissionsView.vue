@@ -582,12 +582,35 @@ async function removeMemberGrants(uid) {
   }
   await loadOrg()
 }
+async function effectiveCall(url) {
+  let last = null
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await API.get(url)
+    } catch (e) {
+      last = e
+      const status = Number((e && (e.status || e.code)) || 0)
+      const text = String((e && e.message) || '')
+      const retryable = status === 502 || status === 503 || /\(502\)|\(503\)/.test(text)
+      if (!retryable || attempt === 1) break
+      await new Promise((resolve) => setTimeout(resolve, 300))
+    }
+  }
+  const msg = _apiErrorText(last)
+  error.value = msg
+  if (G.app && typeof G.app.showToast === 'function') G.app.showToast(msg)
+  throw last
+}
 async function verifyOrg() {
   if (!orgVerifyMember.value || !orgVerifyCap.value) return
+  const member = orgVerifyMember.value
+  const cap = orgVerifyCap.value
   const scope = scopeOf(orgVerifyKind.value, orgVerifyRepo.value)
-  const r = await call('GET', '/authz/effective?subject=' + encodeURIComponent('grape:' + orgVerifyMember.value)
-    + '&capability=' + encodeURIComponent(orgVerifyCap.value) + '&scope=' + encodeURIComponent(scope))
-  orgVerifyResult.value = (r.allow ? '允许' : '拒绝') + ' · ' + (r.reason_zh || r.reason || '')
+  if (!scope) return
+  const r = await effectiveCall('/authz/effective?subject=' + encodeURIComponent('grape:' + member)
+    + '&capability=' + encodeURIComponent(cap) + '&scope=' + encodeURIComponent(scope))
+  if (member !== orgVerifyMember.value || cap !== orgVerifyCap.value) return
+  orgVerifyResult.value = cap + ': ' + (r.allow ? '允许' : '拒绝') + ' · ' + (r.reason_zh || r.reason || '')
     + (r.matched ? ' · 命中：' + r.matched : '')
 }
 async function revoke(uid, code, scope) {
@@ -648,11 +671,20 @@ async function saveKey() {
 }
 async function verify() {
   const scope = scopeOf(verifyKind.value, verifyRepo.value)
-  const r = await call('GET', '/authz/effective?subject=' + encodeURIComponent('key:' + verifyKey.value)
-    + '&capability=' + encodeURIComponent(verifyCap.value) + '&scope=' + encodeURIComponent(scope)
+  const key = verifyKey.value
+  const cap = verifyCap.value
+  const r = await effectiveCall('/authz/effective?subject=' + encodeURIComponent('key:' + key)
+    + '&capability=' + encodeURIComponent(cap) + '&scope=' + encodeURIComponent(scope)
     + '&credential_kind=key')
-  verifyResult.value = (r.allow ? '允许' : '拒绝') + ' · ' + (r.reason_zh || r.reason || '')
+  if (key !== verifyKey.value || cap !== verifyCap.value) return
+  verifyResult.value = cap + ': ' + (r.allow ? '允许' : '拒绝') + ' · ' + (r.reason_zh || r.reason || '')
 }
+watch([orgVerifyMember, orgVerifyCap, orgVerifyKind, orgVerifyRepo], () => {
+  orgVerifyResult.value = ''
+})
+watch([verifyKey, verifyCap, verifyKind, verifyRepo], () => {
+  verifyResult.value = ''
+})
 async function refreshAccess() {
   error.value = ''
   await loadAccess()
