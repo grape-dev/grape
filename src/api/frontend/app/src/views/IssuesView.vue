@@ -2471,11 +2471,7 @@ const pipelineCardHtml = computed(() => {
           ? 'var(--a-text)'
           : isFailed
             ? 'var(--r)'
-            : isCancelledN
-              ? 'var(--t3)'
-              : isSkipped
-                ? 'var(--t3)'
-                : 'var(--t3)'
+            : 'var(--t3)'
       const bg = isCompleted
         ? 'var(--g)'
         : isCurrent
