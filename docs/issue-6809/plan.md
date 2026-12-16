@@ -6,7 +6,8 @@
 kernel watchdog（watchdog_scan 命中）
   → 采样 sink 回调（owner/held_s/depth/service/ts；sink 可注入，emit 全程 try/except）
   → insight metric_rollup 进程内累加器（按 10min 桶 × (owner, service) 收样本；
-     5xx 计数器按桶记 min/max 差分）
+     5xx 计数器按 10min 桶 × 上游进程收 min/max 差分——mgmt/insight 由告警轮观测自身，
+     worker/event 由 30s 上报循环观测自身，各进程各落一行，窗口桶保持上游维度）
   → 告警求值轮（30s）flush 已闭桶 → grape_t_obs_incident_windows（只存聚合值：
      cnt / p95 / p99 / over(≥120s 次数)）
   → 联合判定（AND）→ obs_alert_events 单条 + grape_t_obs_incident_issues 台账（去重键唯一）

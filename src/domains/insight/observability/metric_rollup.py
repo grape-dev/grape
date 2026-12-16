@@ -76,8 +76,9 @@ _LOCK_SAMPLES_PER_BUCKET = 5000
 _INCIDENT_WINDOWS_TABLE = "grape_t_obs_incident_windows"
 #: (bucket_iso, owner, service) -> [held_s, ...]
 _LOCK_BUCKETS: Dict[Tuple[str, str, str], List[float]] = {}
-#: bucket_iso -> [min_total, max_total]（HTTP 5xx 计数器差分：闭桶取 max-min）
-_HTTP5XX_BUCKETS: Dict[str, List[float]] = {}
+#: (bucket_iso, upstream) -> [min_total, max_total]（HTTP 5xx 计数器差分：闭桶取 max-min）
+#: 按上游分键，使同一窗口内多进程的 5xx 各自落行，去重键的「首个上游」可区分。
+_HTTP5XX_BUCKETS: Dict[Tuple[str, str], List[float]] = {}
 
 
 def floor_ten_min(ts: datetime) -> datetime:
@@ -110,10 +111,15 @@ def record_lock_hold_sample(sample: Dict[str, Any]) -> None:
         vals.append(held)
 
 
-def observe_http_5xx_total(total: float, now: Optional[datetime] = None) -> None:
-    """记录当前 5xx 计数器总量到所在桶（min/max 差分）；由告警轮每 30s 调用。"""
+def observe_http_5xx_total(total: float, now: Optional[datetime] = None,
+                           upstream: Optional[str] = None) -> None:
+    """记录某个上游进程的 5xx 计数器总量到所在桶（min/max 差分）。
+
+    每个进程只观测**自身** HTTP_REQUESTS_TOTAL，upstream 缺省取本进程服务标签；
+    各进程在同一 10min 桶内各写一行，窗口桶因此带上游维度（不再恒为单一进程）。
+    """
     now = now or _now()
-    key = _iso(floor_ten_min(now))
+    key = (_iso(floor_ten_min(now)), upstream or http_5xx_service())
     slot = _HTTP5XX_BUCKETS.get(key)
     v = float(total)
     if slot is None:
@@ -153,11 +159,12 @@ def flush_closed_windows(now: Optional[datetime] = None) -> int:
         rows.append((bucket, "lock_hold", owner, service, len(vals),
                      _pct(vals, 0.95), _pct(vals, 0.99),
                      sum(1 for v in vals if v >= LOCK_HOLD_OVER_THRESHOLD_S)))
-    closed_http = [k for k in _HTTP5XX_BUCKETS if k < cur]
-    for bucket in closed_http:
-        slot = _HTTP5XX_BUCKETS.pop(bucket)
+    closed_http = [k for k in _HTTP5XX_BUCKETS if k[0] < cur]
+    for key in closed_http:
+        bucket, upstream = key
+        slot = _HTTP5XX_BUCKETS.pop(key)
         cnt = int(max(0.0, slot[1] - slot[0]))
-        rows.append((bucket, "http_5xx", "", _http5xx_service(), cnt, 0.0, 0.0, 0))
+        rows.append((bucket, "http_5xx", "", upstream, cnt, 0.0, 0.0, 0))
     if not rows:
         return 0
     from src.kernel.owner_db import db_pair
@@ -187,13 +194,31 @@ def flush_closed_windows(now: Optional[datetime] = None) -> int:
     return written
 
 
-def _http5xx_service() -> str:
-    """5xx 计数所在进程标签（与 kernel 采样同源）。"""
+def http_5xx_service() -> str:
+    """5xx 计数所在上游进程标签。
+
+    优先 ``GRAPE_SERVICE_NAME``（三库部署按角色注入 mgmt/event/worker/insight，
+    是网关上游的真实粒度）；未注入时回落 ``GRAPE_PROCESS_ROLE``（event 与 worker
+    同属 runtime，粒度较粗但仍有别于 insight），再缺省 mgmt。
+    """
     try:
         import os
-        return (os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower() or "mgmt"
+        return ((os.environ.get("GRAPE_SERVICE_NAME")
+                 or os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower() or "mgmt")
     except Exception:
         return "mgmt"
+
+
+def sample_and_flush_http_5xx(now: Optional[datetime] = None) -> int:
+    """采样本进程 5xx 计数器并落库已闭合窗口桶（每个服务进程的周期上报入口）。
+
+    返回写入行数。worker/event 等不自带告警轮的进程靠它把自身 5xx 上报到
+    insight 的事故窗口表，使窗口桶覆盖网关后端的多进程上游。
+    """
+    total = http_5xx_totals_now()
+    if total is not None:
+        observe_http_5xx_total(total, now=now)
+    return flush_closed_windows(now=now)
 
 
 def lock_hold_windows(start: datetime, end: datetime, owner: str = "",

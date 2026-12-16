@@ -565,6 +565,30 @@ class _LegacyIMRetired(Exception):
     """legacy IM 装配已退役（引擎模式 on），非错误。"""
 
 
+def _start_http_5xx_report_task(h: dict) -> None:
+    """Issue #6809：把本进程的网关 5xx 计数周期上报到 insight 事故窗口表。
+
+    mgmt/insight 进程靠各自的告警轮观测自身 5xx；worker/event 不自带告警轮，
+    若不上报则网关后端只有单进程的 5xx 进入窗口桶，去重键「首个上游」退化。
+    本循环只做「采样本进程计数器 → 落已闭合桶」，不读台账、不触发告警。
+    """
+    try:
+        from src.domains.insight.observability import metric_rollup as _mr
+
+        async def _http_5xx_report_loop():
+            while True:
+                try:
+                    await asyncio.to_thread(_mr.sample_and_flush_http_5xx)
+                except Exception as e:
+                    log.warning(f"http 5xx report failed: {e}")
+                await asyncio.sleep(30)
+
+        h["http_5xx_report_task"] = asyncio.create_task(_http_5xx_report_loop())
+        log.info("http 5xx reporter started (30s)")
+    except Exception as e:
+        log.warning(f"http 5xx reporter start failed: {e}")
+
+
 async def start_event_tasks(app, include_sweep_events: bool = True,
                             include_lease_sweep: bool = True) -> dict:
     """Event 进程定时任务（设计 §5.2）。返回关闭句柄字典。
@@ -574,6 +598,7 @@ async def start_event_tasks(app, include_sweep_events: bool = True,
     60s 循环，两种拓扑都由本函数启动（main 与 Event 进程各一份、跨副本单飞）。
     """
     h = {}
+    _start_http_5xx_report_task(h)
     if include_sweep_events:
         try:
             from src.domains.runtime.engine.cleanup import sweep_events_loop
@@ -638,6 +663,13 @@ async def stop_event_tasks(app, h: dict) -> None:
         except (asyncio.CancelledError, asyncio.TimeoutError) as _e:
             # Issue #3580 复审：取消/超时不静默（静默 except ratchet）
             log.debug(f"webhook inbox worker shutdown: {type(_e).__name__}")
+    _h5 = h.get("http_5xx_report_task")
+    if _h5:
+        _h5.cancel()
+        try:
+            await asyncio.wait_for(_h5, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
 
 
 # ===========================================================================
@@ -668,6 +700,7 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
     悬空任务回收与表维护由单进程的合并 sweep_loop / 组合表维护负责。
     """
     h = {}
+    _start_http_5xx_report_task(h)
 
     # 本机 direct 引擎一等认领器（local-claimer-first-class-broadcast-design.md）：
     # 让本机引擎与远端 worker 同级参与广播认领（同一条 claim_by_tag 检查链）。
@@ -794,7 +827,7 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
 async def stop_worker_tasks(app, h: dict) -> None:
     """Worker 进程关闭。"""
     for _k in ("probe_task", "pipeline_advance_task", "reap_task",
-               "sweep_tasks_task", "table_maintenance_task"):
+               "sweep_tasks_task", "table_maintenance_task", "http_5xx_report_task"):
         _t = h.get(_k)
         if _t:
             _t.cancel()

@@ -91,7 +91,7 @@ def _ledger_rows():
 
 
 def _fabricate_bucket(bucket_start, *, http_5xx=0, lock_samples=(), owner="bg:claim#0",
-                      service="mgmt"):
+                      service="mgmt", upstream="mgmt"):
     """伪造一个已闭合的 10min 窗口桶（采样 + 5xx 计数差分），并落库。"""
     for held in lock_samples:
         mr.record_lock_hold_sample({
@@ -99,8 +99,10 @@ def _fabricate_bucket(bucket_start, *, http_5xx=0, lock_samples=(), owner="bg:cl
             "service": service, "ts": (bucket_start + timedelta(seconds=5)).isoformat(),
         })
     if http_5xx:
-        mr.observe_http_5xx_total(0, now=bucket_start + timedelta(seconds=1))
-        mr.observe_http_5xx_total(http_5xx, now=bucket_start + timedelta(seconds=90))
+        mr.observe_http_5xx_total(0, now=bucket_start + timedelta(seconds=1),
+                                  upstream=upstream)
+        mr.observe_http_5xx_total(http_5xx, now=bucket_start + timedelta(seconds=90),
+                                  upstream=upstream)
     mr.flush_closed_windows(now=bucket_start + timedelta(minutes=15))
 
 
@@ -172,6 +174,36 @@ def test_and_semantics_no_joint_without_both_sides():
     stats, new_events = al.evaluate_joint_incident(now=evaluate_at)
     assert stats["hit"] is False and not new_events
     assert _events() == [] and _ledger_rows() == []
+
+
+def test_multi_upstream_rows_distinct_and_dedup_keeps_upstream():
+    """多上游同窗口：5xx 按上游各落一行，去重键「首个上游」取命中量最大的真实上游。
+
+    回归 QA 复审：此前窗口桶唯一写入点是 insight 自身计数器，行标签恒为单一进程，
+    多上游同时命中会被折叠成同一去重键；worker（runtime）的 claim 503 不进桶。
+    """
+    _setup()
+    now = _now_utc()
+    bucket = _ten_min(now) - timedelta(seconds=600)
+    for upstream, cnt in (("worker", 3000), ("mgmt", 2000)):
+        mr.observe_http_5xx_total(0, now=bucket + timedelta(seconds=1), upstream=upstream)
+        mr.observe_http_5xx_total(cnt, now=bucket + timedelta(seconds=90), upstream=upstream)
+    for held in (365.0, 200.0, 150.0):
+        mr.record_lock_hold_sample({
+            "owner": "bg:claim#0", "rid": "r-1", "held_s": held, "depth": 1,
+            "service": "worker", "ts": (bucket + timedelta(seconds=5)).isoformat(),
+        })
+    mr.flush_closed_windows(now=bucket + timedelta(minutes=15))
+
+    rows = mr.http_5xx_windows(bucket, bucket)
+    by_upstream = {r["service"]: r["cnt"] for r in rows}
+    assert by_upstream == {"worker": 3000, "mgmt": 2000}, by_upstream
+
+    stats, _ = al.evaluate_joint_incident(now=bucket + timedelta(minutes=15))
+    assert stats["http_5xx"] == 5000 and stats["hit"] is True
+    row = _ledger_rows()[0]
+    assert row["first_upstream"] == "worker"
+    assert row["dedup_key"] == policy.joint_dedup_key(mr._iso(bucket), "worker")
 
 
 def test_lock_hold_p95_p99_consistent_with_samples():
