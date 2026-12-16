@@ -1,9 +1,9 @@
 """IM seen-message 去重落库指标（Issue #7100 R3，架构闸 A13）。
 
 热路径只把消息 id 记入进程内有界集合并入队，后台批量落库；落库失败会重排待写
-下轮重试。此前失败静默、待写队列无上界，DB 长时间不可写时队列按消息速率增长
-且运维侧不可见。收集器定义在 kernel（kernel 不依赖 domains），由 insight 域
-registry 调 ``install(registry)`` 注入，口径与 ``runs_dedupe_metrics`` 一致。
+下轮重试。待写队列受上界约束，超界丢弃最旧并计数；落库失败有告警与计数，运维
+侧可巡检。收集器定义在 kernel（kernel 不依赖 domains），由 insight 域 registry
+调 ``install(registry)`` 注入，口径与 ``runs_dedupe_metrics`` 一致。
 
     grape_im_seen_flush_total{outcome}  Counter
         flushed  成功落库的消息条数

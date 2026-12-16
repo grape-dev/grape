@@ -171,7 +171,7 @@ from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
 from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
 # Issue #7100 R3：IM seen-message 批量落库结果（grape_im_seen_flush_total{outcome}）。
-# 落库失败此前静默且无计数，DB 长时间不可写时故障不可见。
+# 落库失败与待写队列超界丢弃经计数暴露，DB 不可写时可巡检。
 from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
 # Issue #6090：codearts per-task 数据目录覆盖计数（grape_codearts_data_dir_overridden_total）。
 # #5370 的计数此前由 codearts 业务模块顶层自建并直接向本域取 registry——worker 包不带
