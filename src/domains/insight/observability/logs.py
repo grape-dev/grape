@@ -53,10 +53,29 @@ _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 # Issue #6379：`$TOKEN` / `${TOKEN}` / `$(...)` 等 shell 变量引用与占位符不是真实密钥，
 # 展示时原样保留，否则会把 `Authorization: Bearer $TOKEN` 篡改成 `Bearer ***`；真实
 # 密钥字面量仍打码；字面量与变量混合、无法判定的值保留原文并在行尾加 `<redacted?>`。
+# Issue #6888：key 走**精确标识符清单**（整标识符等值命中），替换体只换值——两个误伤形态
+# 由此消失：`no-token=1` / `XXX_TOKEN=ok` 这类普通词不再是「凭据 key」；`key: value` 的
+# 分隔符与命中值之后的标点/文本原样保留（原先取值 `[^\s"',;]+` 会连 `)` `，` `。` 一起吃掉，
+# 且替换体固定写 `key=***`）。清单只收真实凭据 key：带前缀的真实密钥仍由上面的前缀规则兜底，
+# 收紧 key 匹配不会放过它。
+_SENSITIVE_KEYS = (
+    "access_token", "refresh_token", "session_token", "auth_token", "bearer_token",
+    "id_token", "client_secret", "secret_key", "private_key", "access_key",
+    "api_key", "apikey", "api-key",
+    "password", "passwd", "pwd", "secret", "token",
+    # 数据源凭据的常见环境变量名：整标识符不在上面的通用清单里，但同样是真实凭据
+    "db_password", "database_password", "mysql_password", "postgres_password",
+    "redis_password", "mongo_password",
+)
+# 赋值结束的边界：空白、引号族与收尾标点（半角 + 全角）。`.:/` 不在其中——它们是值本身的
+# 常见字符（JWT、域名、路径），当终止符会把尾段留在明文里；`]`/`}`/`>` 也不在其中，
+# 否则 `${API_KEY}` / `<your-token>` 会被截断而认不出是变量引用与占位符。
+_VALUE_END = r"\s\"',;)。，、；：）】」"
 _TOKEN_RES = [
     re.compile(r"\b(grape_|gcw_|rta_|tk_|ghp_|glpat-)[A-Za-z0-9_\-]{6,}"),
-    re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[=:]\s*[\"']?"
-               r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|[^\s\"',;]+)"),
+    re.compile(r"(?i)(?<![\w-])(?P<key>" + "|".join(_SENSITIVE_KEYS) + r")(?![\w-])"
+               r"(?P<sep>\s*[=:]\s*)[\"']?"
+               r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|[^" + _VALUE_END + r"]+)"),
     re.compile(r"://([^:/\s]+):(?P<value>[^@/\s]+)@"),             # scheme://user:pass@host
     re.compile(r"(?i)(authorization:\s*(?:bearer|token)\s+)"
                r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|\S+)"),
@@ -103,7 +122,9 @@ def redact(text: str) -> str:
     s = str(text)
     uncertain_lines = set()
     s = _TOKEN_RES[0].sub(lambda m: m.group(1) + "***", s)
-    s = _mask_keep_reference(_TOKEN_RES[1], lambda m: f"{m.group(1)}=***", s, uncertain_lines)
+    s = _mask_keep_reference(_TOKEN_RES[1],
+                             lambda m: f"{m.group('key')}{m.group('sep')}***",
+                             s, uncertain_lines)
     s = _mask_keep_reference(_TOKEN_RES[2], lambda m: f"://{m.group(1)}:***@", s, uncertain_lines)
     s = _mask_keep_reference(_TOKEN_RES[3], lambda m: m.group(1) + "***", s, uncertain_lines)
     s = _mark_uncertain(s, uncertain_lines)
