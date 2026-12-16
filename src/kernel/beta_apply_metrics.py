@@ -73,6 +73,7 @@ VERIFY_RESULTS = (
     "reused",         # 凭据重放（单次性命中）
     "mismatch",       # 凭据与提交的渠道/账号名不一致
     "accepted",       # 验签+核对全通过
+    "crypto_unavailable",  # 服务端加密密钥缺失（基础设施故障，非凭据本身问题）
     "present",         # 提交未携带凭据（未核验路径，仍放行）
 )
 

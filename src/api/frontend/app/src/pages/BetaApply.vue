@@ -627,7 +627,7 @@ onMounted(async () => {
   } catch (e) {
     /* ignore */
   }
-    // B 档取已绑定身份：申请页入口只加载 main.js，无 shell 的 api.js——
+  // B 档取已绑定身份：申请页入口只加载 main.js，无 shell 的 api.js——
   // 登录态 token 取主应用同源共享的 localStorage('token')，以 Bearer 头
   // 同源请求；未登录无 token → 401 → 静默降级手填路径（与匿名语义一致）。
   async function _verifiedIdentities() {
@@ -699,6 +699,7 @@ function startCooldown(sec) {
 const _SUBMIT_ERROR_KEYS = {
   REASON_REQUIRED: 'err_reason',
   BETA_APPLY_USERNAME_NOT_FOUND: 'err_username_not_found',
+  CRYPTO_UNAVAILABLE: 'err_crypto_unavailable',
 }
 
 // 发码失败的错误码 → i18n key（后端 error_code 是稳定契约，message 仅供兜底）

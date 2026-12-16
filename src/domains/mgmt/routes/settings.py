@@ -4147,13 +4147,12 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
                 pass
         else:
             # reason 归一进指标枚举（expired/reused/…→invalid/mismatch*→mismatch）
-            # 审查 F4：VERIFY_RESULTS 只声明 expired/reused/invalid/mismatch；标签
+            # VERIFY_RESULTS 只声明 expired/reused/invalid/mismatch；标签
             # 取值必须落在枚举内，否则以枚举为口径的看板/告警漏计攻击面。
             if v_reason == "crypto_unavailable":
                 # 基础设施故障（加密密钥缺失）与配置缺失（Admin Console 未
-                # 配置）是两类故障，混一个标签会误导运维排查方向。
-                #（not_configured），混记会把运维排查引向错误方向。
-                ba_metrics.record_verify("invalid")
+                # 配置）是两类故障，verify/submit 两侧各自独立标签，避免误导排查。
+                ba_metrics.record_verify("crypto_unavailable")
                 ba_metrics.record_submit("crypto_unavailable")
                 raise HTTPException(status_code=503, detail={
                     "code": 503, "error_code": "CRYPTO_UNAVAILABLE",
@@ -4255,7 +4254,7 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
                            email_verified=email_verified,
                            ip=get_client_ip(request))
     # Issue #6300：转发成功即作废核验凭据（单次性锚点）。作废与邮箱策略
-    # 无因果（审查观察 2：挂在 is_valid 分支里时，邮箱不合规的提交验签通过
+    # 无因果（旧实现挂在 is_valid 分支里时，邮箱不合规的提交验签通过
     # 后凭据在 TTL 内可重复提交）——与「转发成功」同层执行。
     if forwarded_ok and verified:
         from src.domains.mgmt.auth.beta_apply_verify import consume_credential

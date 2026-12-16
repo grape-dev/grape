@@ -4903,7 +4903,7 @@ function _baConsumeVerifyParams() {
   // 回页 URL 带 verify_token（登录页/SPA 根落地时）：存 sessionStorage 供弹窗消费，
   // 清 URL 参数防刷新重复消费。
   // 与 SPA（BetaApply.vue）同一消费口径：URLSearchParams 统一单次解码
-  //（审查 A8/F-2：正则原串不解码，凭据带 %3D/%40 补齐字符时进 verify_token
+  //（正则原串不解码，凭据带 %3D/%40 补齐字符时进 verify_token
   // 会被服务端判 malformed——两套实现分叉，此处收敛为同一读法）。
   var sp = new URLSearchParams(window.location.search);
   var tok = sp.get('verify_token');

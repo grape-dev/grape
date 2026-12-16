@@ -41,7 +41,7 @@ def _crypto_key(monkeypatch):
 
 
 class TestVerifyRedirectEncoding:
-    """审查 F1：含 @/空格/非 ASCII 的 login 走回页 URL 必须单次编码、
+    """含 @/空格/非 ASCII 的 login 走回页 URL 必须单次编码、
     前端单次解码后与签发值相等（双重编码会让 mismatch_login 400 死局）。"""
 
     def _redirect_params(self, login):
