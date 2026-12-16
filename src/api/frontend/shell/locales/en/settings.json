@@ -144,6 +144,7 @@
     "err_already_repo_host": "You already host this repository; no action needed.",
     "err_not_repo_visible": "This account cannot see the repository. Check the address or use an account with access.",
     "err_repo_no_host": "This repository has no host yet; re-host it with a repository administrator account first.",
+    "err_repo_platform_ambiguous": "A repository with this name exists on several platforms; specify the platform prefix (e.g. gitcode:owner/repo).",
     "err_repo_not_found": "This repository is not hosted on the platform yet.",
     "action_repair_all": "Repair hosting",
     "action_repair_hint": "Rebuilds the webhook and signing secret; falls back to hosting with your account if credentials are still missing.",

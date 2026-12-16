@@ -207,8 +207,10 @@ check('「一键修复」失败文案按错误码本地化（不留中文单语�
   // 码集合不在这里手抄：那样后端新增码时本断言仍绿（真实发生过）。
   // 「可达码 ⊆ 词条」由 tests/api/test_issue_7037_error_code_locale_coverage.py
   // 从后端 raise 站点派生校验；这里只钉前端兜底链的形态与入口存在。
-  assert.ok(_COVERAGE_GATE.indexOf('REPAIR_HANDLERS') > 0,
-    '覆盖门禁必须按后端函数清单抽取可达码');
+  assert.ok(_COVERAGE_GATE.indexOf('ACTION_ENDPOINTS') > 0,
+    '覆盖门禁必须从四个动作入口出发派生可达码');
+  assert.ok(_COVERAGE_GATE.indexOf('_closure') > 0,
+    '必须沿调用图闭包抽取（入口自己通常不抛码）');
   // 词条本身中英双语都要在（en 不能缺键）
   ['err_credential_rejected', 'err_webhook_action_failed', 'err_repo_key_invalid',
     'err_repo_moved', 'err_repo_deleted', 'err_not_repo_owner'].forEach(function (k) {

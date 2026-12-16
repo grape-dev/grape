@@ -330,6 +330,7 @@ const _ERR_KEYS = {
   ALREADY_REPO_HOST: 'settings.host.err_already_repo_host',
   NOT_REPO_VISIBLE: 'settings.host.err_not_repo_visible',
   REPO_NO_HOST: 'settings.host.err_repo_no_host',
+  REPO_PLATFORM_AMBIGUOUS: 'settings.host.err_repo_platform_ambiguous',
 }
 function _errText(e) {
   const det = (e && (e.detail || {})) || {}
