@@ -80,6 +80,32 @@ def exception_log_fields(exc: BaseException) -> dict:
     }
 
 
+# Issue #6976：h11 在响应 send/EndOfMessage 阶段因客户端提前断开抛出的精确形态。
+# 仅白名单等值命中——``Too much data for declared Content-Length`` 等属服务端
+# 写超量的真实缺陷，必须仍走 500 + ERROR，不得借同类型被吞掉。
+_H11_CLIENT_ABORT_MESSAGES = frozenset({
+    "Too little data for declared Content-Length",
+})
+
+
+def is_client_abort_error(exc: BaseException) -> bool:
+    """客户端主动中止判定（Issue #6976）。
+
+    覆盖 ``starlette.requests.ClientDisconnect`` 与 h11 响应阶段中断形态
+    ``LocalProtocolError('Too little data for declared Content-Length')``。
+    判定只看异常类型与异常文本，不看请求路径——路径级静默会掩盖真实 5xx。
+    """
+    if isinstance(exc, ClientDisconnect):
+        return True
+    try:
+        import h11
+    except Exception:  # pragma: no cover - 无 h11 的环境无该形态可判
+        return False
+    if isinstance(exc, h11.LocalProtocolError) and str(exc) in _H11_CLIENT_ABORT_MESSAGES:
+        return True
+    return False
+
+
 def is_db_busy_error(exc: BaseException) -> bool:
     """数据库繁忙/锁竞争类异常判定（Issue #6292）。
 
@@ -225,16 +251,36 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def global_exception_handler(request: Request, exc: Exception):
         from src.kernel.config import log
         rid = _request_id(request)
-        # Issue #4248：空异常串（``ClientDisconnect`` 的 str 为空）会让排障出现盲区，
-        # 日志至少带上异常类名。
-        exc_name = type(exc).__name__
-        if isinstance(exc, ClientDisconnect):
-            # 客户端主动中止（页面卸载/切换，nginx 记 499）不是服务端故障：
-            # 降级 info 并返回 499，不污染 5xx 错误率与 ERROR 日志。
-            log.info(f"API client disconnected ({request.url.path}): {exc_name} request_id={rid}")
+        if is_client_abort_error(exc):
+            # Issue #4248：空异常串（``ClientDisconnect`` 的 str 为空）会让排障出现盲区，
+            # 日志至少带上异常类名。
+            exc_name = type(exc).__name__
+            if isinstance(exc, ClientDisconnect):
+                # 客户端主动中止（页面卸载/切换，nginx 记 499）不是服务端故障：
+                # 降级 info 并返回 499，不污染 5xx 错误率与 ERROR 日志。
+                log.info(f"API client disconnected ({request.url.path}): {exc_name} request_id={rid}")
+                return JSONResponse(
+                    status_code=499, headers={"X-Request-ID": rid},
+                    content={"code": 499, "message": "客户端已断开", "request_id": rid})
+            # Issue #6976：响应已 start 后 h11 在 EndOfMessage 抛
+            # LocalProtocolError('Too little data for declared Content-Length')——
+            # starlette ServerErrorMiddleware 先调用本 handler 再始终 re-raise，
+            # 故此处的 499 响应体在真实形态下发不出去（服务端另按 re-raise 记
+            # 带堆栈的 ERROR）。能落地的是这条 WARNING：前缀不含 "API error"、
+            # reason=client_abort，不进 log_api_error 的 5xx 口径，Loki 按 reason
+            # 单独聚合。exc_repr 与其它出口同口径写进正文，按正文 grep 不漏。
+            exc_repr = _truncate(repr(exc))
+            log.warning(
+                "API client aborted (%s): exc_type=%s exc_repr=%s request_id=%s reason=client_abort",
+                request.url.path, exc_name, exc_repr, rid,
+                extra={"exc_type": exc_name, "exc_repr": exc_repr,
+                       "request_id": rid, "http_path": request.url.path,
+                       "reason": "client_abort"},
+            )
             return JSONResponse(
                 status_code=499, headers={"X-Request-ID": rid},
-                content={"code": 499, "message": "客户端已断开", "request_id": rid})
+                content={"code": 499, "message": "客户端已断开",
+                         "reason": "client_abort", "request_id": rid})
         # Issue #6292：SQLite database is locked / MySQL 1205/1213 等 DB 繁忙是瞬时、
         # 可重试故障，统一降级 503 + Retry-After（含 reason=db_busy），不再以 500 外泄
         # 并污染错误率。日志带完整堆栈（log_api_error）便于定位持锁方。
