@@ -734,11 +734,11 @@ def build_agent_directory_section(agent_type: str, repo_key: str = "") -> str:
         if name == agent_type:
             reach = "本节点"
         elif tags is None:
-            reach = "以 scenes detail 实查为准"
+            reach = "未获取场景配置:交办前先用 grape scenes detail 实查,未确认可达性前不发起 A2A"
         elif name in tags:
             reach = "可交办"
         else:
-            reach = "未配置(走跨场景转交或说明)"
+            reach = "本场景未配置:如实告知用户本场景无法处理该类需求,不发起 A2A"
         lines.append(f"| {name}{me} | {duty} | {seek} | {reach} |")
     lines.append("")
     lines.append(f"交办规则:{rule}")
