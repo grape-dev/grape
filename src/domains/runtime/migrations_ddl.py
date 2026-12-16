@@ -263,11 +263,10 @@ ALTERS_SKILL_ENGINE_COLUMNS = (
     "ALTER TABLE agent_runtimes ADD COLUMN model_name TEXT DEFAULT ''",
     "ALTER TABLE agent_runtimes ADD COLUMN model_source TEXT DEFAULT ''",
     "ALTER TABLE agent_runtimes ADD COLUMN model_reported_at TEXT DEFAULT ''",
-    # ===== Issue #498: 健康统计自愈留痕（失败衰减窗口有效失败数 + 最近失败时间）=====
-    "ALTER TABLE runtime_health_scores ADD COLUMN failed_tasks_effective INTEGER DEFAULT 0",
-    "ALTER TABLE runtime_health_scores ADD COLUMN last_failure_at TEXT DEFAULT ''",
-    # ===== Issue #6405: 零有效交付计数（独立可观测维度，不回溯改写历史/不参与健康分）=====
-    "ALTER TABLE runtime_health_scores ADD COLUMN zero_delivery_tasks INTEGER DEFAULT 0",
+    # ===== runtime_health_scores 三列（failed_tasks_effective / last_failure_at /
+    # zero_delivery_tasks）已改注册式迁移 202612150001
+    # （src/domains/runtime/migrations/runtime_health_scores_columns.py）：本常量只被
+    # 冻结老轨消费，存量库永不执行；新装库由 db_setup 的 CREATE TABLE 直接带列。 =====
     # ===== Issue-11: skill 表加 is_featured + like_count =====
     "ALTER TABLE skill ADD COLUMN is_featured INTEGER DEFAULT 0",
     "ALTER TABLE skill ADD COLUMN like_count INTEGER DEFAULT 0",

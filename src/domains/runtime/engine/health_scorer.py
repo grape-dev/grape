@@ -114,6 +114,54 @@ def _lock():
     return owner_lock("runtime")
 
 
+# ===== Issue #6808：runtime_health_scores 缺列告警去重（进程内每列只发一次）=====
+# 缺列态下 read_score 每请求抛 1054，若无条件 WARNING 会每请求刷一条（mgmt 实测
+# 3087 条/1h、覆盖 199 个 runtime）；改为按 (table, column) 去重，读路径一条 ERROR、
+# 写路径降级分支一条 WARNING，其余重复失败只 log.debug。
+_HEALTH_SCORES_TABLE = "runtime_health_scores"
+# read_score SELECT / _persist_score INSERT 引用的表列（只探清单内列，不做全库扫描）。
+_HEALTH_SCORES_COLUMNS = (
+    "health_score", "total_tasks", "failed_tasks", "completed_tasks",
+    "consecutive_failures", "failure_rate", "last_status", "window_days",
+    "updated_at", "failed_tasks_effective", "last_failure_at", "zero_delivery_tasks",
+)
+_COLUMN_ALARM_REMEDIATION = (
+    "确认迁移 202612150001 已盖章（grape_t_schema_migrations）"
+    "并执行 python3 scripts/domain_view_freshness.py --repair 重建跨域视图")
+_column_alarms: set[tuple[str, str]] = set()
+_column_alarm_lock = threading.Lock()
+
+
+def _reset_column_alarm() -> None:
+    """清空缺列告警去重态（供单测断言「两次失败 → 只 1 条日志」）。"""
+    with _column_alarm_lock:
+        _column_alarms.clear()
+
+
+def _alarm_missing_columns(level: str, context: str) -> list:
+    """逐列定位缺失列并按列名只告警一次；返回缺失列清单（空 = 异常另有原因）。"""
+    from src.domains.runtime import schema_probe
+
+    try:
+        c = _db().cursor()
+        missing = [col for col in _HEALTH_SCORES_COLUMNS
+                   if not schema_probe.column_exists(c, _HEALTH_SCORES_TABLE, col)]
+    except Exception as e:
+        log.debug(f"health_scorer: 缺列探测失败（{context}）: {e}")
+        return []
+    for col in missing:
+        key = (_HEALTH_SCORES_TABLE, col)
+        with _column_alarm_lock:
+            if key in _column_alarms:
+                log.debug(f"health_scorer: {_HEALTH_SCORES_TABLE} 缺列 {col}（已告警，仍降级: {context}）")
+                continue
+            _column_alarms.add(key)
+        getattr(log, level)(
+            f"health_scorer: {_HEALTH_SCORES_TABLE} 缺列 {col}，{context}"
+            f"（remediation: {_COLUMN_ALARM_REMEDIATION}）")
+    return missing
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -1023,7 +1071,8 @@ def _persist_score(data: dict):
                          data.get("last_failure_at", ""),
                          int(data.get("zero_delivery_tasks") or 0)))
                 except Exception:
-                    # 旧库未迁移（新列缺失）→ 降级旧列集
+                    # 旧库未迁移（新列缺失）→ 降级旧列集写入；缺列按列名只告警一次（Issue #6808）
+                    _alarm_missing_columns("warning", "写路径降级为旧列集写入")
                     c.execute(
                         "INSERT OR REPLACE INTO runtime_health_scores "
                         "(runtime_id, health_score, total_tasks, failed_tasks, completed_tasks, "
@@ -1090,7 +1139,10 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
                 data.update(_session_fields(runtime_id))
                 return data
         except Exception as e:
-            log.warning(f"health_scorer: read_score failed for runtime={runtime_id}: {e}")
+            # Issue #6808：缺列态不再每请求刷 WARNING——先逐列定位缺列，按列名只告警
+            # 一次（ERROR + remediation）；无缺列（异常另有原因）才保留原 WARNING。
+            if not _alarm_missing_columns("error", "读路径降级为现算"):
+                log.warning(f"health_scorer: read_score failed for runtime={runtime_id}: {e}")
         # 无记录/旧档列缺失 → 落到现算路径
     if not allow_compute:
         # Issue #3508 复审：GET 查询路径禁止现算落表（避免健康查询写入脏行）

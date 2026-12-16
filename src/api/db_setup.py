@@ -585,6 +585,8 @@ CREATE TABLE IF NOT EXISTS runtime_health_scores (
     failed_tasks        INTEGER NOT NULL DEFAULT 0,    -- 近 N 天失败数
     completed_tasks     INTEGER NOT NULL DEFAULT 0,    -- 近 N 天完成数
     consecutive_failures INTEGER NOT NULL DEFAULT 0,   -- 连续失败次数
+    failed_tasks_effective INTEGER NOT NULL DEFAULT 0,  -- Issue #498：失败衰减窗口有效失败数
+    last_failure_at      VARCHAR(64) NOT NULL DEFAULT '', -- Issue #498：最近失败时间（存量库由迁移 202612150001 补列）
     zero_delivery_tasks INTEGER NOT NULL DEFAULT 0,    -- Issue #6405：零有效交付计数（独立维度，不参与健康分）
     failure_rate        REAL NOT NULL DEFAULT 0.0,     -- 失败率 (0-1)
     last_status         TEXT DEFAULT '',               -- 最近一条任务状态
@@ -15053,3 +15055,21 @@ register_migration(
     domains=("runtime",),
     fn=_fn_channel_health_owner_last_ok,
     post_check=_post_channel_health_owner_last_ok,)
+
+# ===== Issue #6808：runtime_health_scores 补三列（202612150001）=====
+# failed_tasks_effective / last_failure_at / zero_delivery_tasks 原登记在冻结老轨
+# ALTERS_SKILL_ENGINE_COLUMNS（存量库 legacy-stamp 后永不执行）→ 读健康分恒 1054、
+# 全部回落现算。三列口径统一到注册式轨道：新装库由 CREATE TABLE 直接带列（已补），
+# 存量库靠本条迁移补齐。取号：基线最大注册号 202612130001，顺延当日序列 001
+# （全库无 20261214*/20261215* 前缀）。
+from src.domains.runtime.migrations.runtime_health_scores_columns import (  # noqa: E402
+    add_runtime_health_scores_columns as _fn_runtime_health_scores_columns,
+    verify_runtime_health_scores_columns as _post_runtime_health_scores_columns,
+)
+register_migration(
+    version="202612150001",
+    name="issue6808-runtime-health-scores-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_runtime_health_scores_columns,
+    post_check=_post_runtime_health_scores_columns,)
