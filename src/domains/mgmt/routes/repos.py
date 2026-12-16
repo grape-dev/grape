@@ -3508,6 +3508,96 @@ def _bot_db_fields(cfg: dict, usable: "bool | None" = None) -> tuple:
     return (tok, str(cfg.get("bot_username") or "")) if ok else ("", "")
 
 
+def _vcs_role_label(provider: str, result: dict) -> tuple[str, str]:
+    """归一化 provider 权限结果为 (canonical role, permission)。"""
+    prov = str(provider or "").lower()
+    raw = str(result.get("role") or "").strip().lower()
+    try:
+        level = int(result.get("access_level") or 0)
+    except (TypeError, ValueError):
+        level = 0
+    if prov == "github":
+        if raw == "admin":
+            return "admin", "write"
+        if raw in ("maintain", "maintainer"):
+            return "maintainer", "write"
+        if raw in ("push", "write"):
+            return "developer", "write"
+        if raw in ("pull", "read"):
+            return "read", "read"
+        if raw == "triage":
+            return "read", "read"
+    if raw in ("admin", "owner"):
+        return "admin", "write"
+    if raw in ("maintain", "maintainer"):
+        return "maintainer", "write"
+    if raw in ("developer", "write", "push"):
+        return "developer", "write"
+    if raw in ("read", "pull", "reporter"):
+        return "read", "read"
+    if level >= 50:
+        return "admin", "write"
+    if level >= 40:
+        return "maintainer", "write"
+    if level >= 30:
+        return "developer", "write"
+    if level >= 20:
+        return "read", "read"
+    return "none", "none"
+
+
+@router.get("/{owner}/{repo}/vcs-role", operation_id="repos_vcs_role",
+            summary="Get the current user's VCS role in a repository",
+            description="Queries the provider with the current user's own credential. Returns canonical role plus explicit known/none/unknown state; never uses the bot token.")
+def get_repo_vcs_role(owner: str, repo: str,
+                      provider: str = Query("", description="平台；空则按 managed_repos 解析"),
+                      user: dict = Depends(require_org_member)):
+    """用户在该仓库的真实 VCS 角色；Grape 角色与 VCS 角色不混用。"""
+    from src.kernel.repo_key import to_repo_key
+    from src.api.deps import check_repo_access
+
+    repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
+    prov = str(provider or "").lower() or (repo_key.split(":", 1)[0] if ":" in repo_key else "gitcode")
+    check_repo_access(user, repo_key)
+    uid = str(user.get("id") or "")
+    token = user_db.get_user_platform_token(uid, prov)
+    if not token:
+        return {"provider": prov, "vcs_role": "none", "vcs_permission": "none",
+                "vcs_status": "none", "reason": "NO_USER_CREDENTIAL"}
+    login = ""
+    try:
+        from src.domains.mgmt.auth.grape_account_db import get_user_identities_with_tokens
+
+        for ident in get_user_identities_with_tokens(uid):
+            if str(ident.get("provider") or "").lower() == prov:
+                login = str(ident.get("username") or "")
+                break
+    except Exception:  # noqa: BLE001
+        login = ""
+    if not login:
+        return {"provider": prov, "vcs_role": "unknown", "vcs_permission": "unknown",
+                "vcs_status": "unknown", "reason": "NO_PROVIDER_LOGIN"}
+    try:
+        from src.domains.mgmt.user import repo_manager as _rm
+
+        res = _rm.vcs_user_permission_status(prov, token, owner, repo, login)
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"vcs-role probe failed repo={owner}/{repo} provider={prov}: {exc}")
+        return {"provider": prov, "vcs_role": "unknown", "vcs_permission": "unknown",
+                "vcs_status": "unknown", "reason": "PROVIDER_ERROR"}
+    state = str(res.get("state") or "unknown")
+    if state == "denied":
+        return {"provider": prov, "vcs_role": "none", "vcs_permission": "none",
+                "vcs_status": "none", "vcs_role_raw": ""}
+    if state != "ok":
+        return {"provider": prov, "vcs_role": "unknown", "vcs_permission": "unknown",
+                "vcs_status": "unknown", "reason": "PROVIDER_UNVERIFIABLE"}
+    role, permission = _vcs_role_label(prov, res)
+    return {"provider": prov, "vcs_role": role, "vcs_permission": permission,
+            "vcs_status": "known" if role != "none" else "none",
+            "vcs_role_raw": str(res.get("role") or ""), "access_level": int(res.get("access_level") or 0)}
+
+
 @router.get("/{owner}/{repo}/host-failure", operation_id="repos_host_failure",
             summary="Get last hosting failure", description="Returns the last hosting failure stage/reason for a repository, including unregistered repos (Issue #5472). Read-only; never returns credentials.")
 def get_repo_host_failure(owner: str, repo: str,

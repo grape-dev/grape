@@ -3297,6 +3297,22 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
     from src.domains.mgmt.vcs import capabilities as _vcs_caps
     if not _vcs_caps.can_probe_permission(_prov):
         return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+    if _prov == "gitee":
+        try:
+            from src.domains.mgmt.vcs.factory import resolve_provider
+            adapter = resolve_provider("gitee")
+            res = adapter.get_collaborator_permission(token, owner, repo, login) if adapter else None
+        except Exception as e:  # noqa: BLE001
+            status = int(getattr(e, "status", 0) or getattr(e, "code", 0) or 0)
+            if status in (401, 403, 404):
+                return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
+            return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+        if not isinstance(res, dict):
+            return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
+        role = str(res.get("role") or "").lower()
+        level = int(res.get("access_level") or 0)
+        return {"state": "ok", "is_maintainer": role == "admin" or level >= 40,
+                "role": role, "access_level": level}
     _wd = _dialect_of(provider)
     if _wd == "github_web":
         res = get_github_collaborator_permission_status(token, owner, repo, login)

@@ -801,12 +801,10 @@
           <div style="flex: 1">
             <div class="ap-hero-title">
               {{ dashOwner }}/{{ dashName }}
-              <span class="dbv-rolepill">{{
-                role === 'Maintainer' ? t('hero_maintainer') : t('hero_member')
-              }}</span>
+              <span :class="['dbv-rolepill', vcsAccess.status !== 'known' ? 'is-muted' : '']">{{ vcsRoleLabel }}</span>
             </div>
             <div class="ap-hero-sub">
-              {{ role === 'Maintainer' ? t('hero_maintainer') : t('hero_member') }} ·
+              {{ vcsRoleLabel }} ·
               {{ webhookLabel }}
             </div>
           </div>
@@ -1808,6 +1806,35 @@ function dashProviderQuery() {
   return _p ? '?provider=' + encodeURIComponent(_p) : ''
 }
 const role = ref('Member')
+const vcsAccess = ref({ status: 'unknown', role: '', provider: '' })
+const vcsLoading = ref(false)
+const vcsRoleLabel = computed(() => {
+  const p = String(vcsAccess.value.provider || '').toLowerCase()
+  const provider = p === 'github' ? 'GitHub' : p === 'gitee' ? 'Gitee' : 'GitCode'
+  if (vcsLoading.value) return provider + ' · ' + t('hero_vcs_checking')
+  const status = String(vcsAccess.value.status || 'unknown')
+  if (status === 'none') return provider + ' ' + t('hero_vcs_unauthorized')
+  if (status !== 'known') return provider + ' ' + t('hero_vcs_unknown')
+  const r = String(vcsAccess.value.role || '')
+  const key = r === 'admin' ? 'hero_vcs_admin'
+    : r === 'maintainer' ? 'hero_vcs_maintainer'
+      : r === 'developer' ? 'hero_vcs_developer'
+        : 'hero_vcs_read'
+  return provider + ' ' + t(key)
+})
+async function loadVcsRole(owner, name) {
+  if (!owner || !name) return
+  vcsLoading.value = true
+  try {
+    const d = await G.API.get('/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(name)
+      + '/vcs-role' + dashProviderQuery())
+    vcsAccess.value = { status: d.vcs_status || 'unknown', role: d.vcs_role || '', provider: d.provider || '' }
+  } catch (e) {
+    vcsAccess.value = { status: 'unknown', role: '', provider: '' }
+  } finally {
+    vcsLoading.value = false
+  }
+}
 const metrics = ref({})
 // 模式：'list' | 'create' | 'detail'
 const mode = ref('list')
@@ -2493,6 +2520,13 @@ function t(key, vars) {
     agent_disabled: '已停用',
     hero_maintainer: '管理员',
     hero_member: '成员',
+    hero_vcs_checking: '权限检测中…',
+    hero_vcs_unauthorized: '未授权',
+    hero_vcs_unknown: '权限未知',
+    hero_vcs_admin: '管理员',
+    hero_vcs_maintainer: '维护者',
+    hero_vcs_developer: '开发者',
+    hero_vcs_read: '只读',
     webhook_ok: 'Webhook 配置正常',
     market_intro_title: '探索场景中心',
     market_intro_desc:
@@ -3522,6 +3556,7 @@ function renderDash(data) {
   const [owner, name] = resolveOwnerName(data)
   dashOwner.value = owner
   dashName.value = name
+  loadVcsRole(owner, name)
   // 同步 window 全局（app.js 编辑守卫引用 _dashboardEditing）
   G.window._dashboardData = data
   G.window._dashOwner = owner
@@ -5644,6 +5679,11 @@ onBeforeUnmount(function () {
   border-radius: 999px;
   vertical-align: middle;
   margin-left: 4px;
+}
+.dbv-rolepill.is-muted {
+  color: var(--t2);
+  background: var(--bg);
+  border: 1px solid var(--b);
 }
 /* host banner */
 .dbv-hostbanner {
