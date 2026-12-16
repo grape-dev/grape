@@ -86,6 +86,41 @@ def test_scope_empty_never_degrades():
     assert ok is False
 
 
+def test_fetch_pages_full_window():
+    """宽松窗口取数不得被 LIMIT 截断丢行（无 --repo 聚合归零根因）。"""
+    for i in range(5):
+        _mk(f"t_tok_pg{i}", engine_id=1, minutes_ago=30)
+    start, end = NOW - timedelta(hours=1), NOW
+    assert len(T._fetch(start, end, limit=2)) == 5
+
+
+def test_fetch_scope_repos_pages_full_window():
+    """带 repo_keys 谓词的分页路径同样取尽窗口、且只回该仓的行。"""
+    for i in range(3):
+        _mk(f"t_tok_sc{i}", engine_id=1, minutes_ago=30)
+    _mk("t_tok_other", engine_id=1, minutes_ago=30)  # 另一仓（REPO 外）
+    start, end = NOW - timedelta(hours=1), NOW
+    rows = T._fetch(start, end, repo_keys=[REPO], limit=2)
+    assert len(rows) == 3 and all(r["repo_key"] == REPO for r in rows), rows
+
+
+def test_window_of_accepts_day_suffix():
+    """1d 与 24h 同窗口；纯小时数直折算（不靠异常回退碰巧等价）。"""
+    assert T.window_of("1d", NOW) == T.window_of("24h", NOW)
+    assert T.window_of("2h", NOW)[0] == NOW - timedelta(hours=2)
+    assert T.window_of("25h", NOW)[0] == NOW - timedelta(hours=25)
+    assert T.window_of("48h", NOW)[0] == NOW - timedelta(hours=48)
+
+
+def test_engine_task_totals_same_source():
+    """无 --repo（global）时 engines 与 tasks 汇总同源：total/rows 相等。"""
+    for i in range(3):
+        _mk(f"t_tok_eq{i}", engine_id=(i % 2) + 1, minutes_ago=30)
+    e = T.engine_totals(global_scope=True, range_str="1h", now=NOW)
+    t = T.task_totals(global_scope=True, range_str="1h", now=NOW)
+    assert e["total"]["total"] == t["total"]["total"] and e["rows"] == t["rows"] == 3, (e, t)
+
+
 def test_stage_grouping_one_issue_two_stages():
     """阶段事件 = issue × agent_type：#1 走 vod → issue 是两行。"""
     rows = [
