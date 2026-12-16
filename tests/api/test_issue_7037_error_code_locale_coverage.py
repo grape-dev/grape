@@ -86,12 +86,19 @@ def _closure(src: str, entry: str) -> tuple[set[str], set[str]]:
 def _dynamic_result_codes() -> set[str]:
     """`_webhook_action_error` 的 409 码是 `_result.upper()`：按上游结果常量还原。
 
-    走这个分支的只有 repo_moved / repo_deleted 两类（no_admin / credential_rejected
-    在前面的 403 分支已返回），还原成 REPO_MOVED / REPO_DELETED。
+    这里用**差集**而不是白名单：结果常量全集减去已在 403 分支出码的两类
+    （`no_admin` / `credential_rejected`），剩下的每一个都会经兜底 409 变成
+    `REPO_<RESULT>` 抛给前端。新增结果常量因此自动进入本地化校验——白名单写法
+    会在新增常量时静默跳过，那正是「门禁看着在守、实际没守」的盲区。
     """
     src = UPSTREAM.read_text()
     results = set(re.findall(r'^RESULT_[A-Z_]+ = "([a-z_]+)"', src, re.M))
-    return {r.upper() for r in results if r in {"repo_moved", "repo_deleted"}}
+    assert results, "上游结果常量没解析到：抽取逻辑失效"
+    handled_by_403 = {"no_admin", "credential_rejected"}
+    # 403 分支必须有对应实现（码名不同，单独核对），否则差集前提不成立
+    repos_src = REPOS.read_text()
+    assert "REPO_ADMIN_REQUIRED" in repos_src and "REPO_CREDENTIAL_REJECTED" in repos_src
+    return {r.upper() for r in results - handled_by_403}
 
 
 def _frontend_map() -> dict[str, str]:
@@ -132,8 +139,9 @@ def test_every_endpoint_yields_codes_and_calls_shared_helpers():
 
 def test_extra_sources_yield_codes():
     assert _codes_in(GUARD.read_text()), "凭据守卫抽不到码：常量写法没被覆盖"
-    assert _dynamic_result_codes() == {"REPO_MOVED", "REPO_DELETED"}, (
-        "上游结果常量变了，动态码映射需要同步")
+    dynamic = _dynamic_result_codes()
+    # 差集口径：兜底 409 的每个结果常量都必须进集合（新增常量时本断言与词条校验同时生效）
+    assert {"REPO_MOVED", "REPO_DELETED"} <= dynamic, f"动态码漏了已知两类：{sorted(dynamic)}"
 
 
 def test_repair_path_codes_all_have_bilingual_entries():
