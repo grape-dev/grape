@@ -194,6 +194,9 @@ _BACKOFF_CAP_SECONDS = 1800
 _BACKOFF_MIN_BASE_SECONDS = 60
 _CIRCUIT_THRESHOLD = 3
 _CIRCUIT_MIN_OFFLINE_SECONDS = 300
+# 同因计数归一与指数退避只有 failure_accounting 一份实现（Issue #6706：卡片节点重派
+# 与 autopilot 执行记账共用），本模块不再维护第二份计算。
+from src.domains.runtime.engine import failure_accounting as _failure_accounting  # noqa: E402
 _OFFLINE_LOG_FINGERPRINT = "all offline (Issue #259)"
 # Issue #3827：`autopilot_executions.error_code` 落库失败（存量库缺列 1054）时的
 # 分类兜底。本条与 `_binding_failure_code` 的 BINDING_STALE 文案同源（本模块常量），
@@ -1517,10 +1520,12 @@ def _cron_period_seconds(cron_expr: str) -> int:
 
 
 def _compute_backoff_next_run(cron_expr: str, consecutive_failures, now=None) -> str:
+    # 退避计算委托 failure_accounting（唯一实现）；基数仍是 cron 周期，封顶同常量。
+    # 计数缺省按 1 计（与既有口径一致：无计数时也要推开一个基数周期）。
     _now = now if now is not None else _scheduler_now()
-    n = max(int(consecutive_failures or 1), 1)
-    base = _cron_period_seconds(cron_expr)
-    delay = min(base * (2 ** (n - 1)), _BACKOFF_CAP_SECONDS)
+    delay = _failure_accounting.compute_backoff_seconds(
+        max(int(consecutive_failures or 1), 1),
+        _cron_period_seconds(cron_expr), _BACKOFF_CAP_SECONDS)
     return (_now + timedelta(seconds=delay)).isoformat()
 
 
@@ -1881,10 +1886,14 @@ def _alert_task_failure(task: dict, exec_id: int, error_code: str, error: str,
 
 
 def _next_consecutive(task: dict, error_code: str) -> int:
-    """同因失败计数归一：与上次 last_error_code 同因则 +1，否则重新从 1 起。"""
-    prev_code = task.get("last_error_code") or ""
-    prev_n = int(task.get("consecutive_failures") or 0)
-    return (prev_n + 1) if prev_code == error_code else 1
+    """同因失败计数归一：与上次 last_error_code 同因则 +1，否则重新从 1 起。
+
+    计算委托 ``failure_accounting.next_consecutive``（与卡片节点重派共用唯一实现）。
+    """
+    return _failure_accounting.next_consecutive(
+        task.get("last_error_code") or "",
+        task.get("consecutive_failures") or 0,
+        error_code)
 
 
 def _record_failure_state(task: dict, error_code: str, consecutive: int, offline_since: str,
