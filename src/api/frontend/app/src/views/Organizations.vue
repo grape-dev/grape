@@ -372,6 +372,14 @@
             </div>
             <span :class="['org__role', `role-${m.role}`]">{{ bundleRole(m.role) }}</span>
             <AGButton
+              v-if="detail && detail.role === 'owner' && !detail.is_personal && m.role !== 'owner'"
+              variant="plain"
+              size="sm"
+              @click="transferOrgOwner(m)"
+            >
+              {{ t('detail.transfer_owner') }}
+            </AGButton>
+            <AGButton
               v-if="canRemoveMember && m.role !== 'owner'"
               variant="danger"
               size="sm"
@@ -2483,6 +2491,26 @@ function addMember() {
     })
 }
 
+function transferOrgOwner(m) {
+  G._grapeConfirm(
+    {
+      title: t('detail.transfer_owner'),
+      message: t('detail.transfer_owner_confirm', { name: m.username || m.user_id }),
+      confirmText: t('detail.transfer_owner'),
+      onConfirm: function () {
+        G.API.post('/orgs/' + detailId.value + '/transfer-owner', { user_id: m.user_id })
+          .then(function () {
+            G.app.showToast(t('detail.transfer_owner_success'))
+            loadDetail(detailId.value)
+          })
+          .catch(function (e) {
+            G.app.showToast((e && (e.error_code || e.message)) || t('detail.transfer_owner_failed'))
+          })
+      },
+    },
+    null
+  )
+}
 function removeMember(m) {
   G._grapeConfirm(
     {

@@ -380,6 +380,11 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
         if req.op == "revoke":
             return authz_local.revoke(subject=req.subject, bundle=req.bundle,
                                     scope=req.scope, org_id=req.org_id)
+        if req.bundle == "org-owner":
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "OWNER_TRANSFER_REQUIRED",
+                "message": "Owner can only be changed through organization ownership transfer",
+            })
         return authz_local.grant(subject=req.subject, bundle=req.bundle, scope=req.scope,
                                exclusions=req.exclusions, org_id=req.org_id,
                                granted_by=str(user.get("id") or ""), valid_until=req.valid_until)

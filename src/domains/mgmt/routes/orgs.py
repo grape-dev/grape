@@ -73,6 +73,10 @@ class UpdateMemberBody(BaseModel):
     role: str
 
 
+class TransferOwnerBody(BaseModel):
+    user_id: str
+
+
 class ManualBindRepoBody(BaseModel):
     repo_key: str = ""
     confirm: bool = False
@@ -728,6 +732,43 @@ def update_member(org_id: str, user_id: str, body: UpdateMemberBody,
     ok = update_member_role(org_id, user_id, new_role)
     if not ok:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Member not found"})
+    return {"ok": True}
+
+
+@router.post("/{org_id}/transfer-owner", operation_id="orgs_transfer_owner", summary="Transfer organization ownership")
+def transfer_owner(org_id: str, body: TransferOwnerBody,
+                   user: dict = Depends(require_no_session_token)):
+    """唯一 owner 的转移入口：目标必须是 active 成员；原 owner 降为 admin。"""
+    from src.domains.mgmt.user.org_db import db as _org_db, db_lock as _org_db_lock
+
+    current = get_member_role(user["id"], org_id)
+    if current != "owner":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "Only the current owner can transfer ownership",
+        })
+    target = str(body.user_id or "").strip()
+    if not target or target == str(user["id"]):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "OWNER_TARGET_INVALID",
+            "message": "Target must be another active organization member",
+        })
+    target_role = get_member_role(target, org_id)
+    if not target_role:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "MEMBER_NOT_FOUND",
+            "message": "Target is not a member of this organization",
+        })
+    if target_role == "owner":
+        return {"ok": True, "noop": True}
+
+    ok = update_member_role(org_id, target, "owner")
+    if not ok:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "Target member not found"})
+    update_member_role(org_id, user["id"], "admin")
+    with _org_db_lock:
+        _org_db.execute("UPDATE organization SET owner_id=? WHERE id=?", (target, org_id))
+        _org_db.commit()
     return {"ok": True}
 
 

@@ -86,6 +86,7 @@
                   <td>{{ m.username || m.user_id }}</td>
                   <td>
                     <span class="perm-chip">{{ m.role }}</span>
+                    <span v-if="memberOrgConflicts(m).length" class="perm-chip perm-warn">角色绑定冲突</span>
                     <span v-for="b in memberOrgExtras(m)" :key="b.scope_ref + b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}
                       <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">移除</a>
@@ -341,7 +342,9 @@ const grantRoles = computed(() => roles.value.filter((r) => {
   if (!r.is_system) {
     return grantKind.value === 'org' ? r.role_domain !== 'repo' : r.role_domain !== 'org'
   }
-  return grantKind.value === 'org' ? r.code.startsWith('org-') : r.code.startsWith('repo-')
+  return grantKind.value === 'org'
+    ? r.code.startsWith('org-') && r.code !== 'org-owner'
+    : r.code.startsWith('repo-')
 }))
 function onGrantKindChange() {
   if (grantKind.value !== 'repo') grantAllRepos.value = false
@@ -377,6 +380,7 @@ function scopeRepo(scope) {
   return s.indexOf('/repo:') >= 0 ? s.split('/repo:')[1] : ''
 }
 const ORG_PRIMARY = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
+const ORG_SYSTEM_BUNDLES = ['org-owner', 'org-admin', 'org-member']
 function memberAdditionalGrants(m) {
   const primary = ORG_PRIMARY[m.role] || ''
   return bindings.value.filter((b) =>
@@ -384,7 +388,14 @@ function memberAdditionalGrants(m) {
   )
 }
 function memberOrgExtras(m) {
-  return memberAdditionalGrants(m).filter((b) => !scopeRepo(b.scope_ref))
+  return memberAdditionalGrants(m).filter((b) =>
+    !scopeRepo(b.scope_ref) && ORG_SYSTEM_BUNDLES.indexOf(b.bundle_code) < 0
+  )
+}
+function memberOrgConflicts(m) {
+  return memberAdditionalGrants(m).filter((b) =>
+    !scopeRepo(b.scope_ref) && ORG_SYSTEM_BUNDLES.indexOf(b.bundle_code) >= 0
+  )
 }
 function memberRepoGrants(m) {
   return memberAdditionalGrants(m).filter((b) => !!scopeRepo(b.scope_ref))
@@ -670,6 +681,7 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .perm-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: rgba(0,113,227,.08); color: var(--a); font-size: 12px; }
 .perm-chip a { cursor: pointer; color: var(--r); }
 .perm-scope { color: var(--t2); font-weight: 400; }
+.perm-warn { background: rgba(220, 40, 40, .1); color: var(--r); }
 .perm-inline { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .perm-inline input { width: 14px; height: 14px; margin: 0; }
 .perm-kv { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; padding: 4px 0; }
