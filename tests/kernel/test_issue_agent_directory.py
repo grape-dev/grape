@@ -30,7 +30,7 @@ AGENTS = ("vod", "issue", "coding", "qa", "sre")
 
 def _reset_cache():
     pb._DIRECTORY_CACHE["data"] = None
-    pb._DIRECTORY_CACHE["mtime"] = None
+    pb._DIRECTORY_CACHE["loaded_at"] = None
 
 
 def test_directory_section_present_for_all_working_agents():

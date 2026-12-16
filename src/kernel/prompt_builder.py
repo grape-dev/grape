@@ -642,12 +642,15 @@ _DIRECTORY_CACHE: dict = {"loaded_at": None, "data": None}
 _REGISTRY_LOAD_TTL = 60.0
 
 def _registry_asset_path() -> str:
-    """registry.yaml 绝对路径:显式配置项 > 模块级 _DEPLOY_ROOT(CS5-16,不用 DB_PATH 推导)。"""
+    """registry.yaml 绝对路径:显式配置 > 代码树根(按 __file__ 推导,独立于 DB 路径
+    ——CS5-16:DEVOPS_DB_PATH 覆盖不得让资产静默消失)。"""
     import os as _os
     explicit = _os.environ.get("GRAPE_AGENT_REGISTRY_PATH", "").strip()
     if explicit:
         return explicit
-    return _os.path.join(_DEPLOY_ROOT, "assets", "agent-registry", "registry.yaml")
+    return _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(
+        _os.path.abspath(__file__)))),
+        "assets", "agent-registry", "registry.yaml")
 
 def _load_agent_registry() -> dict:
     """读 assets/agent-registry/registry.yaml(60s TTL 缓存)。
@@ -667,10 +670,19 @@ def _load_agent_registry() -> dict:
     if os.path.isfile(path):
         try:
             import yaml as _yaml
+        except ImportError as e:
+            _log_safe("warning", f"agent registry degraded (PyYAML unavailable): {e}")
+            _DIRECTORY_CACHE["loaded_at"] = now
+            _DIRECTORY_CACHE["data"] = {}
+            return _DIRECTORY_CACHE["data"]
+        try:
             with open(path, encoding="utf-8") as fh:
                 data = _yaml.safe_load(fh) or {}
-        except (OSError, _yaml.YAMLError) as e:
-            _log_safe("warning", f"agent registry degraded (yaml read/parse): {e}")
+        except OSError as e:
+            _log_safe("warning", f"agent registry degraded (read failed): {e}")
+            data = {}
+        except _yaml.YAMLError as e:
+            _log_safe("warning", f"agent registry degraded (yaml parse): {e}")
             data = {}
         except Exception as e:
             _log_safe("error", f"agent registry load unexpected failure: {type(e).__name__}: {e}")
