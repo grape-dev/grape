@@ -18,8 +18,40 @@ DIFF = '''diff --git a/src/a.py b/src/a.py
 '''
 
 
+CROSS_LINE_DIFF = '''diff --git a/src/a.py b/src/a.py
+--- a/src/a.py
++++ b/src/a.py
+@@
++LITERAL_COUNTER = Counter("grape_literal_total", "doc", ["kind"])
++FACTORY_COUNTER = Counter(
++    "grape_factory_total", "doc", ["kind"],
++)
+'''
+
+CROSS_FILE_DIFF = '''diff --git a/src/a.py b/src/a.py
+--- a/src/a.py
++++ b/src/a.py
+@@
++FACTORY_COUNTER = Counter(
+diff --git a/src/b.py b/src/b.py
+--- a/src/b.py
++++ b/src/b.py
+@@
++    "not_a_counter_total")
+'''
+
+
 def test_new_counter_detected_from_diff_added_lines():
     assert gate.new_counter_names(DIFF) == ["grape_new_total"]
+
+
+def test_cross_line_counter_definition_detected():
+    assert gate.new_counter_names(CROSS_LINE_DIFF) == [
+        "grape_factory_total", "grape_literal_total"]
+
+
+def test_cross_line_match_does_not_span_files():
+    assert gate.new_counter_names(CROSS_FILE_DIFF) == []
 
 
 def test_counter_referenced_in_collect_function_is_collectable():
