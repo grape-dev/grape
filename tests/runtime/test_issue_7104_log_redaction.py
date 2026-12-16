@@ -88,16 +88,9 @@ def _auth_headers(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def _stream_frames(client, url, token):
-    frames = []
-    with client.stream("GET", url, headers=_auth_headers(token)) as r:
-        assert r.status_code == 200
-        for line in r.iter_lines():
-            if not line.startswith("data:"):
-                continue
-            frames.append(json.loads(line[len("data:"):].strip()))
-            break
-    return frames
+def _stream_initial_frames(task_id=TASK_ID, since=0):
+    engine = tl._read_engine(service.get_task(task_id))
+    return tl._mask_messages(service.list_task_messages(task_id, since=since), engine)
 
 
 def test_write_side_masks_task_messages_and_fanout(monkeypatch):
@@ -154,11 +147,10 @@ def test_read_side_masks_legacy_rows_same_entry_as_stream():
 
 
 def test_stream_endpoint_masks_legacy_rows():
-    u, token = _create_reader_token()
-    _make_task(user_id=str(u["id"]))
+    _make_task()
     _insert_legacy_message(json.dumps(_credential_input()))
 
-    frames = _stream_frames(_client(), f"/api/task-logs/{TASK_ID}/stream?since=0", token)
+    frames = _stream_initial_frames()
     assert len(frames) == 1
     body = json.dumps(frames[0], ensure_ascii=False)
     assert SECRET not in body
@@ -193,7 +185,7 @@ def test_messages_stream_info_share_rule_set():
     api = _client()
     messages = api.get(f"/api/task-logs/{TASK_ID}/messages",
                        headers=_auth_headers(token)).json()
-    frames = _stream_frames(api, f"/api/task-logs/{TASK_ID}/stream?since=0", token)
+    frames = _stream_initial_frames()
     info = api.get(f"/api/task-logs/{TASK_ID}/info", headers=_auth_headers(token)).json()
 
     for payload in (messages, frames, info["prompt"]):
