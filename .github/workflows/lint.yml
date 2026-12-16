@@ -210,6 +210,14 @@ jobs:
         # Guard: mgmt recent-models cache behavior.
         run: |
           python -m pytest -q tests/mgmt/test_recent_models_cache.py
+      - name: "Runtime register engine_uid lookup (pytest)"
+        # Guard: registration must not run a shadowed five-column engine_uid
+        # SELECT that overwrites the by-name lookup (device-QA F2 regression).
+        # The rest of this file carries 4 base-side red cases (pre-existing on
+        # dev tip, verified) — scope the CI entry to the regression added
+        # here.
+        run: |
+          python -m pytest -q "tests/runtime/test_issue_654_scope_engine_stability.py::test_register_runs_no_shadowed_engine_uid_lookup"
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.
