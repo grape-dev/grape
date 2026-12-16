@@ -286,3 +286,47 @@ def test_seen_cold_start_over_bound_evicts_oldest(_seen_app, monkeypatch):
 
     ids = list(seen_store._state(_seen_app).ids)
     assert ids == ["m-3", "m-4", "m-5"], "冷启动快照须保留旧→新顺序，淘汰最旧而非任意"
+
+def test_seen_pending_bounded_and_logged_on_db_failure(_seen_app, monkeypatch, caplog):
+    """DB 持续不可写：待写队列不超上界，失败批次有告警，不静默。"""
+    class _BadCursor:
+        def executemany(self, *args, **kwargs):
+            raise RuntimeError("database is locked")
+
+    class _BadDb:
+        def cursor(self):
+            return _BadCursor()
+
+    monkeypatch.setattr(seen_store, "db", _BadDb())
+    monkeypatch.setattr(seen_store, "_PENDING_MAX", 3)
+    for i in range(6):
+        assert seen_store.check_and_mark_seen(_seen_app, f"m-{i}") is True
+    assert len(seen_store._PENDING[_seen_app]) == 3, "待写队列须按上界裁剪"
+
+    with caplog.at_level("WARNING"):
+        assert seen_store.flush_seen_msg_ids(_seen_app) == 0
+    assert len(seen_store._PENDING[_seen_app]) <= 3, "失败重排后仍须受上界约束"
+    assert any("flush seen msg ids failed" in r.message for r in caplog.records)
+
+
+def test_scene_cache_ttl_single_source():
+    """mgmt 与 runtime 两份缓存 TTL 取自同一 kernel 常量，避免双源漂移。"""
+    from src.domains.mgmt import pipeline_config as pc
+    from src.kernel.scene_cache_defaults import SCENE_CACHE_TTL_SECONDS
+
+    assert scene_cache._SCENE_CACHE_TTL is SCENE_CACHE_TTL_SECONDS
+    assert pc._SCENE_CACHE_TTL is SCENE_CACHE_TTL_SECONDS
+
+
+def test_runtime_public_invalidate_scene_cache(monkeypatch):
+    """mgmt 写路径经 runtime.public 门面失效，不直接依赖 runtime 内部模块。"""
+    import src.domains.mgmt.public as mgmt
+    from src.domains.runtime import public
+
+    state = {"v": '{"n":1}'}
+    monkeypatch.setattr(mgmt, "scene_nodes_any", lambda repo_key, scene_id: state["v"])
+    assert scene_cache.scene_nodes_any("rk", "s1") == '{"n":1}'
+
+    state["v"] = '{"n":2}'
+    public.invalidate_scene_cache("s1", "rk")
+    assert scene_cache.scene_nodes_any("rk", "s1") == '{"n":2}'

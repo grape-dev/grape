@@ -12,6 +12,7 @@ import threading
 from typing import Optional
 
 from src.kernel.config import CONFIG_DIR, log
+from src.kernel.scene_cache_defaults import SCENE_CACHE_TTL_SECONDS
 
 # File-based fallback (used during migration or if DB not ready)
 _PIPELINES_PATH = os.path.join(CONFIG_DIR, "pipelines.json")
@@ -32,7 +33,7 @@ NODE_COLORS = {
 # each doing SHOW COLUMNS + scene query + market fallback = ~1000 DB round-trips.
 # Cache TTL 60s (scenes are low-frequency config; write paths invalidate immediately).
 
-_SCENE_CACHE_TTL = 60.0  # seconds
+_SCENE_CACHE_TTL = SCENE_CACHE_TTL_SECONDS  # seconds
 _SCENE_CACHE: dict[tuple, tuple] = {}  # (scene_id, repo_key) → (result_dict|None, expiry_ts)
 _SCENE_CACHE_LOCK = threading.Lock()
 
@@ -164,10 +165,11 @@ def invalidate_scene_cache(scene_id: str = "", repo_key: str = ""):
             for key in keys_to_del:
                 del _SCENE_CACHE[key]
     # Issue #7100 R1：runtime 场景节点缓存与本缓存分处两域，写路径在这里统一失效，
-    # 避免保存场景后 60s 窗口内派发仍读到旧 nodes_json。模块导入失败不影响主缓存。
+    # 避免保存场景后 60s 窗口内派发仍读到旧 nodes_json。跨域只依赖 runtime.public 门面，
+    # 模块导入失败不影响主缓存。
     try:
-        from src.domains.runtime.pipeline import scene_cache as _scene_cache
-        _scene_cache.invalidate_scene_cache(scene_id, repo_key)
+        from src.domains.runtime.public import invalidate_scene_cache as _invalidate_runtime_scene_cache
+        _invalidate_runtime_scene_cache(scene_id, repo_key)
     except Exception as exc:  # noqa: BLE001 - 失效失败仅告警，TTL 兜底
         log.warning("invalidate runtime scene_cache failed: %s", exc)
 

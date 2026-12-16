@@ -20,8 +20,9 @@ from __future__ import annotations
 import threading
 import time
 
-# TTL 由 mgmt.pipeline_config 单一持有（两处缓存同生命周期，避免双源漂移）。
-from src.domains.mgmt.pipeline_config import _SCENE_CACHE_TTL
+# TTL 由 kernel 单点持有（mgmt 与 runtime 两份缓存同生命周期，避免双源漂移，
+# 也避免 runtime 顶层 import mgmt 私有常量形成双向依赖）。
+from src.kernel.scene_cache_defaults import SCENE_CACHE_TTL_SECONDS as _SCENE_CACHE_TTL
 # key -> (value, expiry_ts)。key 首元素是按过滤口径区分的 kind，避免同场景不同口径互相覆盖。
 _SCENE_CACHE: dict[tuple, tuple] = {}
 _SCENE_CACHE_LOCK = threading.Lock()

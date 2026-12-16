@@ -4,6 +4,8 @@ import threading
 import time
 from collections import OrderedDict
 
+from src.kernel.config import log
+from src.kernel import im_seen_metrics as seen_metrics
 from src.kernel.owner_db import db_pair
 
 # bot_seen_messages 是 runtime 基表；本模块会被 mgmt 进程里的 IM 引擎调用，
@@ -13,7 +15,12 @@ db, db_lock = db_pair("runtime")
 _SEEN_MSG_TTL = 86400 * 2
 _SEEN_MSG_MAX_LOAD = 2000
 # 后台批量落库节拍（秒）：WS 引擎与 legacy BotManager 共用，热路径只入队不逐条写。
+# 值待决策：<undecided: 需要 IM 去重落库可容忍延迟与进程崩溃丢失窗口的测量>；
+# 该值决定重复消息可容忍窗口与进程崩溃后的丢失窗口，调整前先补齐测量。
 SEEN_FLUSH_INTERVAL_SECS = 3.0
+# 待写队列上界：与内存去重集合同界。待写 id 超出该上界时内存集合也已不再保留它们，
+# 继续排队只会无界占用内存；超界丢弃最旧并计数，DB 不可写期间队列规模有上界。
+_PENDING_MAX = _SEEN_MSG_MAX_LOAD
 _cutoff = None
 
 
@@ -108,6 +115,18 @@ def _remember(st: _SeenState, message_id: str) -> None:
         st.ids.popitem(last=False)
 
 
+def _enqueue_pending(app_id: str, ids: list) -> None:
+    """追加待写并按上界裁剪：超界丢弃最旧，丢弃条数计入指标。"""
+    with _PENDING_LOCK:
+        pending = _PENDING.setdefault(app_id, [])
+        pending.extend(ids)
+        overflow = len(pending) - _PENDING_MAX
+        if overflow > 0:
+            del pending[:overflow]
+    if overflow > 0:
+        seen_metrics.flush_inc("dropped", overflow)
+
+
 def check_and_mark_seen(app_id: str, message_id: str) -> bool:
     """原子「未见则记录」：True=首次见到（应处理），False=重复（应跳过）。"""
     if not message_id:
@@ -117,8 +136,7 @@ def check_and_mark_seen(app_id: str, message_id: str) -> bool:
         if message_id in st.ids:
             return False
         _remember(st, message_id)
-    with _PENDING_LOCK:
-        _PENDING.setdefault(app_id, []).append(message_id)
+    _enqueue_pending(app_id, [message_id])
     return True
 
 
@@ -136,9 +154,13 @@ def flush_seen_msg_ids(app_id: str) -> int:
                 "INSERT OR IGNORE INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
                 [(app_id, mid, now) for mid in batch])
             db.commit()
-    except Exception:
-        # 落库失败保留待写，下轮重试；同进程内存集合仍生效，不漏判。
+    except Exception as exc:  # noqa: BLE001 - 落库失败保留待写，下轮重试
         with _PENDING_LOCK:
-            _PENDING.setdefault(app_id, []).extend(batch)
+            pending_len = len(_PENDING.get(app_id, [])) + len(batch)
+        log.warning("flush seen msg ids failed app_id=%s batch=%d pending=%d: %s",
+                    app_id, len(batch), pending_len, exc)
+        seen_metrics.flush_inc("failed")
+        _enqueue_pending(app_id, batch)
         return 0
+    seen_metrics.flush_inc("flushed", len(batch))
     return len(batch)

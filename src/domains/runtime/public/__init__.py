@@ -9714,6 +9714,15 @@ def invalidate_platform_card_cache() -> None:
     return _impl()
 
 
+def invalidate_scene_cache(scene_id: str = "", repo_key: str = "") -> None:
+    """主动失效场景节点内存缓存（场景配置写入后由 mgmt 写路径调用）。"""
+    from src.domains.runtime.pipeline.scene_cache import (
+        invalidate_scene_cache as _impl,
+    )
+
+    return _impl(scene_id, repo_key)
+
+
 def build_platform_card(provider: str, raw: dict):
     """由原始配置构建并校验平台卡（非法配置抛 PlatformCardError）。"""
     from src.domains.runtime.vcs.platform_card import build_platform_card as _impl
