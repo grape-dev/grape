@@ -87,10 +87,9 @@ check('信标只在半截托管/需授权行出现', function () {
   assert.ok(fn.includes('CREDENTIAL_HOST_STATUS.MISSING'), '半截托管两态布尔不漏');
 });
 
-check('凭据齐备时历史流程态不再亮信标（列表与工作台结论一致）', function () {
-  // 实测（2026-12-16 dev，managed_repos 419 行）：host_status='webhook_pending' 6 行，
-  // 其中 2 行（gitee:yang-aiwu-new/micro-svc、*-grape-e2e-verify-yaw）webhook_id>0、
-  // 三项凭据齐备、missing=[]，却在列表亮「!」，而工作台只认 webhook_state 说「Webhook 正常」。
+check('凭据齐备时残留流程态不再亮信标（列表与工作台结论一致）', function () {
+  // 齐备行即便 host_status 残留 'webhook_pending'/'partial'，列表信标也不得点亮；
+  // 工作台只认 webhook_state 时两者结论须一致，缺 webhook 由 missing[] 表达。
   const fn = funcBody(VIEW, 'isHalfHosted');
   assert.ok(/credential_complete === true/.test(fn), '凭据齐备必须先短路');
   const i0 = fn.indexOf('credential_complete === true');
