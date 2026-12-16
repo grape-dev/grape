@@ -102,17 +102,17 @@ def _raise_send_code_failure(verdict: dict, scene: str) -> None:
 
     旧实现一律 ``_rate_limit_detail`` → 429，把 SMTP/Resend 故障伪装成「被限流」，
     客户端无意义退避、运维无法从状态码区分「provider 未配置」与「上游不可用」。
+
+    Issue #7042：状态码 / detail / 响应头全部取自 ``send_failure_response``，5xx 带
+    ``Retry-After``，与内测申请入口同错误码同状态码。
     """
     verdict = verdict or {}
-    status = auth_verification.send_failure_status(verdict)
-    if status == 429:
-        raise HTTPException(status_code=429, detail=_rate_limit_detail(verdict))
-    error_code = verdict.get("error_code") or "CODE_SEND_FAILED"
-    reason = auth_verification.send_failure_reason(verdict)
-    log.warning("auth send-code failed: scene=%s reason=%s error_code=%s", scene, reason, error_code)
-    raise HTTPException(status_code=status, detail={
-        "code": status, "error_code": error_code,
-        "message": verdict.get("message") or "验证码服务暂不可用，请稍后重试"})
+    status, detail, headers = auth_verification.send_failure_response(verdict)
+    if status != 429:
+        log.warning("auth send-code failed: scene=%s reason=%s error_code=%s",
+                    scene, auth_verification.send_failure_reason(verdict),
+                    verdict.get("error_code") or "CODE_SEND_FAILED")
+    raise HTTPException(status_code=status, detail=detail, headers=headers or None)
 
 
 def _get_client_ip(request: Request) -> str:
@@ -259,6 +259,22 @@ def _email_change_error_detail(exc) -> dict:
     if retry_after:
         detail["retry_after"] = retry_after
     return detail
+
+
+def _email_change_http_error(exc) -> HTTPException:
+    """领域错误 → HTTPException（Issue #7042：发码 5xx 带 ``Retry-After``）。
+
+    5xx 只由发码失败产生，领域服务已按 ``send_failure_retry_after`` 填好等待秒数；
+    4xx 的 ``retry_after`` 保持在 detail 里（限流语义），不加响应头以免改变既有契约。
+    """
+    detail = _email_change_error_detail(exc)
+    if exc.require_factor is not None:
+        detail["require_factor"] = exc.require_factor.value
+    headers = None
+    retry_after = int(getattr(exc, "retry_after", 0) or 0)
+    if exc.status >= 500 and retry_after > 0:
+        headers = {"Retry-After": str(retry_after)}
+    return HTTPException(status_code=exc.status, detail=detail, headers=headers)
 
 
 def _email_deliverable(account: dict | None) -> bool:
@@ -696,10 +712,7 @@ def change_email_send_code(body: ChangeEmailSendCodeBody, user: dict = Depends(r
         result = EmailChangeService().request_code(
             EmailChangeRequest(user_id=str(user["id"]), new_email=body.new_email, ip=ip))
     except EmailChangeError as exc:
-        detail = _email_change_error_detail(exc)
-        if exc.require_factor is not None:
-            detail["require_factor"] = exc.require_factor.value
-        raise HTTPException(status_code=exc.status, detail=detail)
+        raise _email_change_http_error(exc)
 
     return {"message": result.message, "require_factor": result.require_factor.value}
 
@@ -718,10 +731,7 @@ def change_email(body: ChangeEmailBody, user: dict = Depends(require_jwt_only),
             user_id=str(user["id"]), new_email=body.new_email, code=body.code, ip=ip,
             password=body.password, old_email_code=body.old_email_code))
     except EmailChangeError as exc:
-        detail = _email_change_error_detail(exc)
-        if exc.require_factor is not None:
-            detail["require_factor"] = exc.require_factor.value
-        raise HTTPException(status_code=exc.status, detail=detail)
+        raise _email_change_http_error(exc)
 
     auth_audit.log_audit("email_change", user_id=user["id"], ip=ip,
                          detail={"old_email": auth_audit.mask_email(changed.old_email),
