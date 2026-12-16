@@ -1082,9 +1082,10 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
 # 多 scene 并行订阅同一 PR 时，同一 head_sha + 目标分支的同 skill 审查在去重窗口内只派发一次；
 # 目标分支纳入键位（R6-2）：同 head_sha 的 retarget（#4185）改目标分支 → 新键重新审查。
 # 命中写 event_skipped（reason + 命中任务 seq/报告 id）+ 日志，禁止静默丢派发。
-# 账本 = 独立表 `grape_t_pr_review_dedupe_keys`（repo_key+dedupe_key 主键，skill→key
-# 按事件登记），与事件落库同事务写入；查询按 (repo_key, dedupe_key) 等值 + 时间窗命中，
-# status 从 events 读（Issue #7083 迁出 payload LIKE 扫描）。
+# 账本 = 独立表 `grape_t_pr_review_dedupe_keys`（(repo_key, 键哈希, event_seq) 主键，
+# 每个事件各一行保留事件粒度），与事件落库同事务写入；查询按 (repo_key, 键哈希)
+# 等值 + 时间窗命中，返回同键全部行，status 从 events 读（Issue #7083 迁出 payload
+# LIKE 扫描；事件粒度恢复「任一活跃/完成即阻断」等价性）。
 # 另配 `grape_t_pr_review_dedupe_guard` 唯一键做派发前 in-flight 原子抢占
 # （见 event_store.claim_pr_review_dedupe_guard），补「判重 SELECT → 事件落库」竞态窗口。
 PR_REVIEW_DEDUPE_KEY_FIELD = "_pr_review_dedupe_keys"
@@ -1194,15 +1195,18 @@ def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str
 def _query_pr_review_dedupe_rows(repo_key: str, dedupe_key: str,
                                  window_seconds: int) -> list:
     """窗口内同键登记行（`grape_t_pr_review_dedupe_keys` 等值命中），返回
-    ``[{seq,status,created_at,claim_token}]``。
+    ``[{seq,status,created_at,claim_token}]``（seq DESC）。
 
-    status 从 events 现读（LEFT JOIN 缺失记空、按现口径跳过），保留活跃/终态语义。
+    账本按事件粒度登记：同一键被多个 fan-out 事件登记时返回**全部**行（不是只
+    最新一行），闸门据此恢复旧实现「同键任一事件活跃/已完成即阻断」。status 从
+    events 现读（LEFT JOIN 缺失记空、按现口径跳过），保留活跃/终态语义。
     created_at 以同形 UTC 字符串比较窗口（禁止写死时区偏移，#512 同构教训）。
     查询失败按「无登记」处理（fail-open，去重不阻断派发）。
     """
     if not dedupe_key or window_seconds <= 0:
         return []
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from src.api.event_store import _pr_review_dedupe_hash
     cutoff = (_dt.now(_tz.utc) - _td(seconds=window_seconds)).strftime("%Y-%m-%d %H:%M:%S")
     try:
         with db_lock:
@@ -1211,9 +1215,10 @@ def _query_pr_review_dedupe_rows(repo_key: str, dedupe_key: str,
                 "SELECT k.event_seq, e.status, k.created_at, k.claim_token "
                 "FROM grape_t_pr_review_dedupe_keys k "
                 "LEFT JOIN events e ON e.seq = k.event_seq "
-                "WHERE k.repo_key=? AND k.dedupe_key=? AND k.created_at >= ? "
+                "WHERE k.repo_key=? AND k.dedupe_hash=? AND k.created_at >= ? "
                 "ORDER BY k.event_seq DESC LIMIT ?",
-                (repo_key, dedupe_key, cutoff, _PR_REVIEW_DEDUPE_QUERY_LIMIT))
+                (repo_key, _pr_review_dedupe_hash(dedupe_key), cutoff,
+                 _PR_REVIEW_DEDUPE_QUERY_LIMIT))
             rows = c.fetchall()
     except Exception as _e:
         log.warning(f"Pipeline: PR review dedupe query failed (allow-through): {_e}")
