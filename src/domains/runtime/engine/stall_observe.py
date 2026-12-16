@@ -10,7 +10,6 @@ from src.kernel.config import log
 from src.domains.runtime.engine import liveness as _liveness_module
 from src.domains.runtime.engine.no_progress_policy import (
     LONG_RUNNING_FACTOR,
-    REASONING_ALIASES as _REASONING_ALIASES,
     long_running_factor,
     tier_no_progress_threshold,
 )
@@ -167,12 +166,11 @@ PHASE_DONE = "done"
 
 PHASE_ORDER = (PHASE_QUEUED, PHASE_PICKED, PHASE_WORKSPACE, PHASE_CLI, PHASE_MODEL, PHASE_TOOL)
 
-#: 视为「有效进展」的消息类型（模型输出 / 思考 / 工具调用与结果 / 步骤完成 / 终态）。
-#: 心跳与日志连接不在此集合——它们是连接信号，不能证明任务真的在推进。
-#: reasoning 命名的单一来源是 no_progress_policy.REASONING_ALIASES（引擎无关）。
-EFFECTIVE_PROGRESS_TYPES = frozenset(
-    {"text", "tool_use", "tool_result", "step_finish", "done", "error"},
-) | _REASONING_ALIASES
+#: 视为「有效进展」的消息类型：**单源**，直接取 `liveness.EFFECTIVE_PROGRESS_EVENT_TYPES`
+#: （工具调用 + 消息产出；不含 reasoning / step_* / heartbeat）。reasoning 只单独记年龄、
+#: 由判据侧按有界豁免处理；若把 reasoning 计入有效进展，持续推理会让
+#: `effective_silent_sec` 恒为 0，有界豁免失效、reasoning 空转永不判停摆。
+EFFECTIVE_PROGRESS_TYPES = _liveness_module.EFFECTIVE_PROGRESS_EVENT_TYPES
 
 #: 长耗时工具特征：命中时用放大阈值，避免静默长计算被误判 stalled。
 _LONG_RUNNING_TOOL_TOKENS = (
@@ -307,7 +305,7 @@ def compute_progress_snapshot(task: Dict[str, Any],
         ts = _message_ts(m)
         # Issue #6614：reasoning 的年龄单独记（判据用它决定有界豁免），但它**不算**
         # 有效进展（判据口径 #5222）——两者必须分开，否则卡片与判据方向相反。
-        if mtype in ("reasoning",) and ts is not None:
+        if mtype in _liveness_module.REASONING_EVENT_TYPES and ts is not None:
             if last_reasoning is None or ts >= last_reasoning:
                 last_reasoning = ts
         if mtype in EFFECTIVE_PROGRESS_TYPES:
