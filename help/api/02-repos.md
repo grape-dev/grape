@@ -125,7 +125,7 @@
 | 端点 | 作用 | 返回 |
 |---|---|---|
 | `POST /api/repos/{owner}/{repo}/webhook/rebuild` | 用平台候选令牌链重建 webhook 并生成验签密钥 | 200 `{repo_key, webhook_id, is_hosted, credential_complete, missing, host_status}`；403 `REPO_ADMIN_REQUIRED`；400 `WEBHOOK_SECRET_NOT_APPLICABLE` / `WEBHOOK_URL_NOT_CONFIGURED` |
-| `POST /api/repos/{owner}/{repo}/webhook/secret/generate` | 同上（仅回参文案不同，设置页实际调 `webhook/rebuild`） | 同上 |
+| `POST /api/repos/{owner}/{repo}/webhook/secret` | 同上（operation_id `repos_webhook_secret_generate`，设置页实际调 `webhook/rebuild`） | 同上 |
 | `POST /api/repos/{owner}/{repo}/rehost` | 以当前账号重新托管并立即修复（webhook + 验签密钥一次补齐） | 200 `{repo_key, host_user_id, is_hosted, credential_complete, missing, host_status}`；502 `REHOST_REPAIR_FAILED` |
 | `POST /api/repos/{owner}/{repo}/host-request` | 通知当前托管人处理（见下条） | 见下条 |
 
