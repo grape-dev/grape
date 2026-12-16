@@ -1085,9 +1085,9 @@ def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
 
 
 # ===== 引擎非零退出分类打点（Issue #6743）=====
-# killed（-9/-15 平台 kill）与 crash（其它非零码，引擎自身崩溃）分开计数——
-# 真实崩溃（14 次/24h exit=1）此前被 93 次 kill 稀释到无法归因。stderr_empty=true
-# 专指 crash-without-last-words（exit!=0 且 stderr 恒空）这一不可归因形态，供告警
+# killed（-9/-15 平台 kill）与 crash（其它非零码，引擎自身崩溃）分开计数，
+# 避免真实崩溃被平台 kill 稀释到无法归因。stderr_empty=true 专指
+# crash-without-last-words（exit!=0 且 stderr 恒空）这一不可归因形态，供告警
 # 单独消费。repo/issue 高基数不进标签（口径同 record_runtime_env_contract_missing）。
 
 ENGINE_EXIT_METRIC = "grape_engine_exit_total"

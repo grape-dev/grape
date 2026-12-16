@@ -1,27 +1,27 @@
 """Issue #6743：引擎非零退出的证据落盘、分类打点与启动健康检查。
 
-近 24h worker 侧 107 次引擎非零退出里 14 次是 exit=1 真实崩溃（stderr 恒空），
-其余 93 次是平台 kill——两类在日志形态上几乎一致（"exit=N with empty stderr"），
-真实崩溃被淹没且证据不落盘。本模块把两类分开并补齐证据链：
+引擎非零退出在日志里只表现为 "exit=N with empty stderr"，无法区分平台 kill 与
+引擎自身崩溃，且崩溃现场不落盘、事后无法复盘。本模块把两类分开并补齐证据链：
 
-- ``classify_engine_exit``：-9/-15 = killed（平台 kill，#6674 域）；其它非零 =
-  crash（引擎自身崩溃）；0 = 无打点（只重置连续计数）。
+- ``classify_engine_exit``：-9/-15 = killed（平台 kill）；其它非零 = crash（引擎
+  自身崩溃）；0 = 无打点（只重置连续计数）。
 - ``write_engine_exit_artifact``：非零退出统一落盘 artifacts（exit_code、完整
-  stderr、stdout 尾部 200 行、引擎版本与启动 argv）。
+  stderr、stdout 尾部、引擎版本与启动 argv）。
 - ``record_engine_exit``：分类打点（prometheus Counter + ``engine_exit_killed``/
   ``engine_exit_crash`` 日志签名）+ ``exit!=0 且 stderr 为空`` 的单独告警（保留
   session id）+ 同仓连续崩溃升级 ERROR。
-- ``engine_startup_health_check``：引擎适配层一次性健康检查（进程内每 binary
-  一次），启动即失败提前暴露，不等到任务中途以 exit=1 空 stderr 形态死亡。
+- ``engine_startup_health_check``：引擎适配层启动健康检查，启动即失败提前暴露，
+  不等到任务中途以 exit=1 空 stderr 形态死亡；健康结果按 binary 缓存。
 
-全部 best-effort：观测失败降级 debug，绝不阻断任务（口径同
-executor 的 ``_record_contract_missing``）。
+落盘失败只降级 debug，绝不阻断任务（口径同 executor 的
+``_record_contract_missing``）。
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -49,19 +49,26 @@ KILLED_EXIT_CODES = (-9, -15)
 EXIT_KIND_KILLED = "killed"
 EXIT_KIND_CRASH = "crash"
 
-#: stdout 尾采行数（Issue #6743 建议一：尾部 200 行；字节上限防极端长行撑爆盘）
+#: stdout 尾采行数与字节上限（防极端长行撑爆盘；崩溃栈在末尾）
 STDOUT_TAIL_LINES = 200
 STDOUT_TAIL_MAX_BYTES = 64 * 1024
 
 #: 空 stderr 告警日志签名（Loki/值班可按文本检索）
 ENGINE_EXIT_NO_STDERR_LOG_TAG = "engine_exit_no_stderr"
 
-#: 同仓连续 crash 升级 ERROR 的阈值（默认 2：首次 WARNING、连续再现即 ERROR；
-#: 可运维覆盖）
+#: 同仓连续 crash 升级 ERROR 的阈值（首次 WARNING、达到阈值即 ERROR；env 可覆盖）
 _ENGINE_EXIT_STREAK_ALERT_DEFAULT = 2
 
 #: 启动健康检查超时（秒）；只探 --version，正常引擎毫秒级返回
 _ENGINE_STARTUP_CHECK_TIMEOUT_DEFAULT = 5.0
+
+#: 非 ok 探活结果的缓存有效期（秒）：引擎修复后下一轮重探即可恢复，不必重启 worker。
+#: ok 结果永久缓存（进程内每 binary 只探一次）。
+_ENGINE_STARTUP_RETRY_TTL_DEFAULT = 60.0
+
+#: artifacts 保留上限：超出按 mtime 轮转删除，`engine_exit` 目录不无限增长。
+_ARTIFACTS_MAX_FILES_DEFAULT = 500
+_ARTIFACTS_MAX_AGE_HOURS_DEFAULT = 72
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -119,11 +126,11 @@ def write_engine_exit_artifact(exit_code, *, backend: str = "", repo: str = "",
                                stderr: str = "", stdout_tail: list | None = None,
                                argv: list | None = None, binary: str = "",
                                engine_version: str = "", cwd: str = "") -> str:
-    """非零退出证据统一落盘（原子写，best-effort；返回写入路径，失败返回 ``""``）。
+    """非零退出证据统一落盘（原子写，返回写入路径，失败返回 ``""``）。
 
     内容 = exit_code / 完整 stderr / stdout 尾部（≤200 行）/ argv / 引擎版本。
-    stderr 与 argv 由调用方负责脱敏（executor 侧经 ``_redact``），本模块不重复
-    脱敏也不打印任何凭据。
+    stderr 与 argv 由调用方负责脱敏（argv 还须移除内联 prompt），本模块不重复
+    脱敏也不打印任何凭据。落盘失败只降级 debug。
     """
     try:
         code = int(exit_code)
@@ -157,10 +164,45 @@ def write_engine_exit_artifact(exit_code, *, backend: str = "", repo: str = "",
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
+        _prune_artifacts(root)
         return path
     except Exception as exc:  # noqa: BLE001 - 落盘失败不阻断任务收口
         log.debug(f"engine_exit artifact persist skipped: {type(exc).__name__}")
         return ""
+
+
+def _prune_artifacts(root: str) -> None:
+    """按数量与年龄轮转 artifacts，避免 ``engine_exit`` 目录只增不减。
+
+    只看本模块产出的 ``*.json``（忽略写入中的 ``.tmp``）；删除失败静默——轮转
+    是磁盘保护，不是任务路径。
+    """
+    try:
+        max_files = _env_positive_int("GRAPE_ENGINE_EXIT_ARTIFACTS_MAX_FILES",
+                                      _ARTIFACTS_MAX_FILES_DEFAULT)
+        max_age_h = _env_positive_int("GRAPE_ENGINE_EXIT_ARTIFACTS_MAX_AGE_HOURS",
+                                      _ARTIFACTS_MAX_AGE_HOURS_DEFAULT)
+        cutoff = time.time() - max_age_h * 3600
+        entries = []
+        with os.scandir(root) as it:
+            for entry in it:
+                if not entry.is_file() or not entry.name.endswith(".json"):
+                    continue
+                try:
+                    entries.append((entry.stat().st_mtime, entry.path))
+                except OSError:
+                    continue
+        entries.sort()
+        expired = [p for m, p in entries if m < cutoff]
+        keep = [(m, p) for m, p in entries if m >= cutoff]
+        excess = [p for _m, p in keep[:max(0, len(keep) - max_files)]]
+        for p in set(expired) | set(excess):
+            try:
+                os.remove(p)
+            except OSError:
+                continue
+    except Exception:  # noqa: BLE001 - 轮转失败不影响落盘
+        return
 
 
 # 同仓连续 crash 计数：按 (repo, backend) 分桶，exit=0 重置（健康信号）；
@@ -204,16 +246,12 @@ def record_engine_exit(exit_code, *, backend: str = "", repo: str = "",
     out["kind"] = kind
     stderr_text = str(stderr or "")
     stderr_empty = not stderr_text.strip()
-    artifact = ""
     engine_version = cached_engine_version(binary) or ""
-    try:
-        artifact = write_engine_exit_artifact(
-            exit_code, backend=backend, repo=repo, task_id=task_id,
-            session_id=session_id, stderr=stderr_text,
-            stdout_tail=stdout_tail, argv=argv, binary=binary,
-            engine_version=engine_version)
-    except Exception as exc:  # noqa: BLE001 - 落盘失败不阻断
-        log.debug(f"engine_exit artifact skipped: {exc}")
+    artifact = write_engine_exit_artifact(
+        exit_code, backend=backend, repo=repo, task_id=task_id,
+        session_id=session_id, stderr=stderr_text,
+        stdout_tail=stdout_tail, argv=argv, binary=binary,
+        engine_version=engine_version)
     out["artifact"] = artifact
     _forward_metric(kind, backend, agent_type, stderr_empty)
     _dims = (f"exit={exit_code} backend={backend or '-'} repo={repo or '-'} "
@@ -228,8 +266,8 @@ def record_engine_exit(exit_code, *, backend: str = "", repo: str = "",
     else:
         log.warning(f"engine_exit_crash: {_dims}{_artifact_note}")
     if kind == EXIT_KIND_CRASH and stderr_empty:
-        # Issue #6743 建议三：exit!=0 且 stderr 为空的"无遗言"死亡单独告警，
-        # 保留 session id 便于按 session 复现
+        # exit!=0 且 stderr 为空的"无遗言"死亡单独告警，保留 session id
+        # 便于按 session 复现
         log.warning(f"{ENGINE_EXIT_NO_STDERR_LOG_TAG}: {_dims} "
                     f"stdout_tail_lines={len(stdout_tail or [])} — engine died "
                     f"without last words; reproduce via session {session_id or '-'}")
@@ -240,7 +278,7 @@ def record_engine_exit(exit_code, *, backend: str = "", repo: str = "",
 
 def _bump_crash_streak(kind: str, repo: str, backend: str,
                        stderr_empty: bool) -> bool:
-    """同仓连续「空 stderr 崩溃」计数与升级（Issue #6743 建议三）。
+    """同仓连续「空 stderr 崩溃」计数与升级。
 
     只有 crash 且 stderr 空才累计（killed 属平台动作、带遗言的 crash 自有归因，
     均不动计数；exit=0 由 ``record_engine_exit`` 上层重置）。
@@ -263,34 +301,56 @@ def _bump_crash_streak(kind: str, repo: str, backend: str,
     return False
 
 
-# 启动健康检查缓存：进程内每 binary 只跑一次（Issue #6743 建议四"一次性"）
+# 启动健康检查缓存：ok 结果永久缓存（进程内每 binary 只探一次），非 ok 结果按
+# _ENGINE_STARTUP_RETRY_TTL_DEFAULT 过期重探——引擎修复后无需重启 worker 即恢复。
 _startup_check_cache: dict[str, dict] = {}
 _startup_cache_lock = threading.Lock()
 
 
-def engine_startup_health_check(binary: str, *, backend: str = "",
-                                 timeout: float | None = None) -> dict:
-    """引擎适配层一次性启动健康检查：``<binary> --version``。
+def _resolve_probe_target(binary: str) -> tuple[str, str]:
+    """把调用方给的 binary 归一到可直接 exec 的路径；返回 ``(path, skip_detail)``。
 
-    - rc=0 → ok（版本取末个非空行，随退出 artifacts 一并落盘）；
-    - rc!=0 / 超时 → fail（调用方提前暴露，不等任务中途崩溃）；
-    - 二进制不存在 / 不可执行 → skip（缺失已由 find_cli+Popen 路径负责报错，
-      探活不重复判死）；
-    - 其它异常（探活机制本身出错）→ unknown，不据此 fail-fast。
-
-    结果按 binary 缓存于进程内；后续调用直接回缓存。
+    适配层可能拿到纯命令名（PATH 解析）或 shell 包装，此时先经 ``shutil.which``
+    解析；解析不到才是 skip——避免把「解析成功但版本恒空」当成健康信息缺失。
     """
     key = str(binary or "").strip()
     if not key:
-        return {"status": "skip", "version": "", "detail": "empty binary"}
-    if not (os.path.isfile(key) and os.access(key, os.X_OK)):
-        return {"status": "skip", "version": "",
-                "detail": "binary not directly executable (resolved via PATH/shell)"}
+        return "", "empty binary"
+    if os.path.isfile(key) and os.access(key, os.X_OK):
+        return key, ""
+    resolved = shutil.which(key)
+    if resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+        return resolved, ""
+    return "", "binary not found or not executable (resolved via PATH)"
+
+
+def engine_startup_health_check(binary: str, *, backend: str = "",
+                                 timeout: float | None = None) -> dict:
+    """引擎适配层启动健康检查：``<binary> --version``。
+
+    - rc=0 → ok（版本取末个非空行，随退出 artifacts 一并落盘）；
+    - rc!=0 / 超时 → fail（调用方提前暴露，不等任务中途崩溃）；
+    - 归一后仍不可执行 → skip（缺失已由 find_cli+Popen 路径负责报错，
+      探活不重复判死）；
+    - 其它异常（探活机制本身出错）→ unknown，不据此 fail-fast。
+
+    ok 结果按 binary 永久缓存；skip/fail 结果按 TTL 过期重探，引擎修复后自动恢复。
+    """
+    target, skip_detail = _resolve_probe_target(binary)
+    if not target:
+        return {"status": "skip", "version": "", "detail": skip_detail}
+    key = str(binary or "").strip()
     with _startup_cache_lock:
         cached = _startup_check_cache.get(key)
         if cached is not None:
-            return dict(cached)
-    result = _probe_engine_version(key, timeout=timeout)
+            if cached.get("status") == "ok":
+                return dict(cached)
+            ttl = _env_positive_float("GRAPE_ENGINE_STARTUP_RETRY_TTL",
+                                      _ENGINE_STARTUP_RETRY_TTL_DEFAULT)
+            if time.time() - float(cached.get("checked_at") or 0) < ttl:
+                return dict(cached)
+    result = _probe_engine_version(target, timeout=timeout)
+    result["checked_at"] = time.time()
     with _startup_cache_lock:
         _startup_check_cache[key] = dict(result)
     return result

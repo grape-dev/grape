@@ -311,3 +311,148 @@ class TestExecutorIntegration:
         done = [d for et, d in events if et == "done"][0]
         assert done["exit_code"] == 0, done
         assert list(tmp_path.iterdir()) == [], "exit=0 不落盘 artifacts"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 6. 证据链修正：完整 stderr / argv 内联 prompt 脱敏 / 重试成功不残留 /
+#    启动失败路径落盘 / 非 ok 探活 TTL 重探 / artifacts 轮转
+# ══════════════════════════════════════════════════════════════════════
+
+class _ScriptBackend:
+    """按 build_args 装入 python -c 脚本的假 backend；parse_output 把非空行当文本。"""
+
+    def __init__(self, name, code, *, prompt_in_argv=False):
+        self.name = name
+        self.binary = "python3"
+        self.prompt_via_stdin = False
+        self._code = code
+        self._prompt_in_argv = prompt_in_argv
+
+    def build_args(self, prompt, session_id=""):
+        args = ["-c", self._code]
+        if self._prompt_in_argv:
+            args.append(prompt)
+        return args
+
+    def get_env(self, account="", user_id=0):
+        return {}
+
+    def parse_output(self, line):
+        return {"type": "text", "text": line} if line.strip() else None
+
+    text_separator = "\n"
+
+
+class TestEvidenceCorrections:
+    def _register(self, backend):
+        from src.domains.runtime.agents.executor import _BACKENDS
+        _BACKENDS[backend.name] = backend
+        return backend.name
+
+    def _run(self, name, **kw):
+        from src.domains.runtime.agents.executor import stream_agent
+        return list(stream_agent("SECRET-PROMPT-BODY", os.getcwd(),
+                                 backend_name=name, max_exec_seconds=5, **kw))
+
+    def test_full_stderr_survives_beyond_tail_window(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_DIR", str(tmp_path))
+        monkeypatch.delenv("AGENT_SILENT_WINDOW", raising=False)
+        reset_engine_exit_streak()
+        code = "import sys; sys.stderr.write('E'*5000); sys.exit(1)"
+        name = self._register(_ScriptBackend("fullstderr6743", code))
+        events = self._run(name, env_extra={"REPO_FULL_NAME": "o/r"})
+        assert [d for et, d in events if et == "done"][0]["exit_code"] == 1
+        files = [p for p in tmp_path.iterdir() if p.suffix == ".json"]
+        assert files
+        data = json.load(open(files[0], encoding="utf-8"))
+        assert len(data["stderr"]) >= 5000, "artifacts 必须存完整 stderr，不是 2000B 尾采"
+
+    def test_argv_prompt_masked_and_not_landed(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_DIR", str(tmp_path))
+        monkeypatch.delenv("AGENT_SILENT_WINDOW", raising=False)
+        reset_engine_exit_streak()
+        code = "import sys; sys.exit(1)"
+        name = self._register(_ScriptBackend("argv6743", code, prompt_in_argv=True))
+        self._run(name, env_extra={"REPO_FULL_NAME": "o/r"})
+        files = [p for p in tmp_path.iterdir() if p.suffix == ".json"]
+        assert files
+        data = json.load(open(files[0], encoding="utf-8"))
+        joined = " ".join(data["argv"])
+        assert "SECRET-PROMPT-BODY" not in joined, "内联 prompt 原文不得落盘"
+        assert "prompt:redacted" in joined
+
+    def test_retry_success_leaves_no_crash_artifact(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_DIR", str(tmp_path))
+        monkeypatch.delenv("AGENT_SILENT_WINDOW", raising=False)
+        reset_engine_exit_streak()
+
+        class _SessionRetry(_ScriptBackend):
+            def __init__(self):
+                super().__init__("retry6743", "")
+                self._n = 0
+
+            def build_args(self, prompt, session_id=""):
+                self._n += 1
+                if self._n == 1:
+                    return ["-c", "import sys; sys.stderr.write('Session not found'); sys.exit(1)"]
+                return ["-c", "print('recovered')"]
+
+        name = self._register(_SessionRetry())
+        events = self._run(name, session_id="stale-sess", env_extra={"REPO_FULL_NAME": "o/r"})
+        done = [d for et, d in events if et == "done"][0]
+        assert done["exit_code"] == 0, done
+        assert list(tmp_path.iterdir()) == [], "重试成功不得残留失败轮的 crash artifacts"
+
+    def test_startup_fail_path_lands_artifact(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_DIR", str(tmp_path))
+        reset_engine_exit_streak()
+        script = tmp_path / "badengine6743.sh"
+        script.write_text("#!/bin/sh\nexit 3\n")
+        script.chmod(0o755)
+
+        class _BadBinary(_ScriptBackend):
+            def __init__(self):
+                super().__init__("badbin6743", "")
+                self.binary = str(script)
+
+        name = self._register(_BadBinary())
+        events = self._run(name, env_extra={"REPO_FULL_NAME": "o/r", "GRAPE_TASK_ID": "t1"})
+        done = [d for et, d in events if et == "done"][0]
+        assert done["exit_code"] == -1
+        files = [p for p in tmp_path.iterdir() if p.suffix == ".json"]
+        assert files, "启动健康检查失败也要落盘证据"
+        data = json.load(open(files[0], encoding="utf-8"))
+        assert data["kind"] == EXIT_KIND_CRASH
+        assert "rc=3" in data["stderr"]
+        eee._startup_check_cache.pop(str(script), None)
+
+    def test_non_ok_cache_reprobes_after_ttl(self, tmp_path, monkeypatch):
+        eee._startup_check_cache.clear()
+        script = tmp_path / "flaky6743.sh"
+        script.write_text("#!/bin/sh\nexit 4\n")
+        script.chmod(0o755)
+        calls = {"n": 0}
+        real_run = eee.subprocess.run
+
+        def counting_run(*a, **kw):
+            calls["n"] += 1
+            return real_run(*a, **kw)
+        monkeypatch.setattr(eee.subprocess, "run", counting_run)
+        monkeypatch.setenv("GRAPE_ENGINE_STARTUP_RETRY_TTL", "0.01")
+        engine_startup_health_check(str(script))
+        engine_startup_health_check(str(script))
+        assert calls["n"] == 1, "TTL 内非 ok 结果直接回缓存"
+        import time as _t
+        _t.sleep(0.05)
+        engine_startup_health_check(str(script))
+        assert calls["n"] == 2, "TTL 过期后必须重探，引擎修复即可恢复"
+        eee._startup_check_cache.pop(str(script), None)
+
+    def test_artifacts_rotation_by_max_files(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_DIR", str(tmp_path))
+        monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_MAX_FILES", "3")
+        monkeypatch.setenv("GRAPE_ENGINE_EXIT_ARTIFACTS_MAX_AGE_HOURS", "100000")
+        for i in range(6):
+            write_engine_exit_artifact(1, backend=f"b{i}")
+        remaining = [p for p in tmp_path.iterdir() if p.suffix == ".json"]
+        assert len(remaining) == 3, "artifacts 超出上限必须轮转，目录不无限增长"
