@@ -1631,7 +1631,7 @@ defineExpose({
   border-radius: 50%;
   border: 1px solid color-mix(in srgb, var(--c-warning) 65%, transparent);
   background: color-mix(in srgb, var(--c-warning) 14%, transparent);
-  /* D2：前景用主题令牌，不与固定 #000 混合——混合系数和纯黑都不随主题变化，
+  /* D2：前景用主题令牌，不与固定纯黑混合——混合系数和纯黑都不随主题变化，
      暗色档下会把「!」压向底片（实测 2.05–2.64:1，低于 WCAG 4.5:1）。 */
   color: var(--c-text);
   font-size: 12px;

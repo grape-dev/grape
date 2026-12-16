@@ -262,4 +262,12 @@ check('「一键修复」失败文案按错误码本地化（不留中文单语�
   });
 });
 
+check('D2 信标前景取主题令牌（暗色档不得与固定 #000 混合）', function () {
+  var block = (VIEW.match(/\.project-card-beacon\s*\{[\s\S]*?\}/) || [''])[0];
+  assert.ok(block, '找不到 .project-card-beacon 样式块');
+  assert.ok(/color:\s*var\(--c-text\)/.test(block),
+    '前景必须取主题令牌 var(--c-text)（与 #000 混合时暗色档实测 2.05–2.64:1）');
+  assert.ok(!/#000\b/.test(block), '前景不得与固定 #000 混合——那是单档取值');
+});
+
 console.log('\nIssue #7037 信标/设置页单一修复动作断言全部通过 (' + passed + ' checks)');
