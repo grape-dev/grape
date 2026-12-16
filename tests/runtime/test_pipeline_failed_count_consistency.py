@@ -63,34 +63,83 @@ def test_prior_failure_with_later_progress_stays_failed():
     assert p["failed_node"] == "coding"
 
 
-def test_failed_node_outside_scene_is_not_counted():
+def _scene_db(rows):
+    """issue 表：issue_number → scene_id。用例显式钉住输入，不靠兜底路径通过。"""
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE issue (repo_key TEXT, issue_number INTEGER, scene_id TEXT)")
+    conn.executemany("INSERT INTO issue VALUES (?,?,?)", rows)
+    conn.commit()
+    return conn
+
+
+def test_failed_node_outside_scene_is_not_counted(monkeypatch):
     """场景节点只有 qa：coding 的失败不属于这条流水线，行结论与计数都不该算它。"""
     events = [_ev(1, "coding", "failed"), _ev(2, "qa", "completed")]
     _nodes, statuses = compute_node_statuses([{"id": "qa", "tag": "qa"}], events, "qa")
     assert STATUS_FAILED not in statuses, "coding 不在场景节点集内，行结论不应出现 failed"
+    monkeypatch.setattr(pipeline_route, "_rt_db",
+                        _scene_db([("gitcode:org/issue6539", 6539, "scene-qa-only")]))
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
     failed_ids = _resolve_scene_failed_ids(
-        {("#6539", "coding")}, ["gitcode:org/issue6539"], "gitcode:org/issue6539",
-        {"": {"nodes": [{"id": "qa", "tag": "qa"}]}})
+        {("#6539", "coding")}, ["gitcode:org/issue6539"],
+        repo_key="gitcode:org/issue6539",
+        cfg_cache={"scene-qa-only": {"nodes": [{"id": "qa", "tag": "qa"}]}})
     assert failed_ids == set(), "菜单 failed_count 必须与行结论同口径"
 
 
-def test_failed_node_inside_scene_is_counted():
+def test_failed_node_inside_scene_is_counted(monkeypatch):
     """同一份失败事件，场景里含 coding 时就必须计入 failed_count。"""
-    events = [_ev(1, "coding", "failed"), _ev(2, "qa", "completed")]
-    p = _pipeline(events, agents=("coding", "qa"))
-    assert p["result"] == "Failed"
+    monkeypatch.setattr(pipeline_route, "_rt_db",
+                        _scene_db([("gitcode:org/issue6539", 6539, "scene-full")]))
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
     failed_ids = _resolve_scene_failed_ids(
-        {("#6539", "coding")}, ["gitcode:org/issue6539"], "gitcode:org/issue6539",
-        {"": {"nodes": [{"id": "coding", "tag": "coding"}, {"id": "qa", "tag": "qa"}]}})
+        {("#6539", "coding")}, ["gitcode:org/issue6539"],
+        repo_key="gitcode:org/issue6539",
+        cfg_cache={"scene-full": {"nodes": [{"id": "coding", "tag": "coding"},
+                                            {"id": "qa", "tag": "qa"}]}})
     assert failed_ids == {"#6539"}
 
 
-def test_unknown_scene_falls_back_to_agent_order():
+def test_node_id_and_tag_both_match(monkeypatch):
+    """节点 id 与 tag 不同（如 id=org_coding / tag=coding）时两个键都要能匹配。
+
+    行结论按 id 匹配事件、再回落 tag；失败集合只认一个键就会重新分叉。
+    """
+    monkeypatch.setattr(pipeline_route, "_rt_db",
+                        _scene_db([("gitcode:org/issue6539", 6539, "scene-org")]))
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
+    cfg_cache = {"scene-org": {"nodes": [{"id": "org_coding", "tag": "coding"}]}}
+    by_tag = _resolve_scene_failed_ids(
+        {("#6539", "coding")}, ["gitcode:org/issue6539"],
+        repo_key="gitcode:org/issue6539", cfg_cache=cfg_cache)
+    by_id = _resolve_scene_failed_ids(
+        {("#6539", "org_coding")}, ["gitcode:org/issue6539"],
+        repo_key="gitcode:org/issue6539", cfg_cache=cfg_cache)
+    assert by_tag == {"#6539"}, "以 tag 记的 agent_type 必须命中"
+    assert by_id == {"#6539"}, "以节点 id 记的 agent_type 也必须命中"
+
+
+def test_unknown_scene_falls_back_to_agent_order(monkeypatch):
     """取不到场景配置时按 AGENT_ORDER 兜底（宁可多算不漏算）。"""
+    monkeypatch.setattr(pipeline_route, "_rt_db",
+                        _scene_db([("gitcode:org/issue6539", 6539, "scene-missing")]))
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
     failed_ids = _resolve_scene_failed_ids(
-        {("#6539", "coding")}, ["gitcode:org/issue6539"], "gitcode:org/issue6539",
-        {"": None})
+        {("#6539", "coding")}, ["gitcode:org/issue6539"],
+        repo_key="gitcode:org/issue6539", cfg_cache={"scene-missing": None})
     assert failed_ids == {"#6539"}
+
+
+def test_scene_lookup_batches_large_failed_sets(monkeypatch):
+    """失败对是全仓口径；超过驱动参数上限时要分批查，不能一条 IN 塞爆。"""
+    rows = [("gitcode:org/r", n, "scene-qa-only") for n in range(1, 601)]
+    monkeypatch.setattr(pipeline_route, "_rt_db", _scene_db(rows))
+    monkeypatch.setattr("src.kernel.session_manager.db_lock", threading.RLock())
+    pairs = {("#%d" % n, "coding") for n in range(1, 601)}
+    failed_ids = _resolve_scene_failed_ids(
+        pairs, ["gitcode:org/r"], repo_key="gitcode:org/r",
+        cfg_cache={"scene-qa-only": {"nodes": [{"id": "qa", "tag": "qa"}]}})
+    assert failed_ids == set(), "600 个失败对分批查询后应全部被场景节点集剔除"
 
 
 def test_scene_node_statuses_ignore_failed_node_not_in_nodes():

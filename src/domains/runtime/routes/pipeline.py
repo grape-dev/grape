@@ -631,20 +631,23 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
 
 
 def _scene_node_tags(scene_id: str, repo_key: str, cfg_cache: dict = None) -> set:
-    """场景配置里的节点 tag 集合。
+    """场景配置里可作为 agent 匹配键的集合（节点的 tag 与 id 都收）。
 
-    未知场景回落 AGENT_ORDER，与 `_get_issue_pipeline` 里
-    `_scene_nodes = cfg.nodes or [{"id": a, "tag": a} for a in AGENT_ORDER]`
-    的兜底完全同口径，避免「没有配置就当没有节点」把失败全放掉。
+    行结论 `compute_node_statuses` 既按节点 `id` 匹配事件、也回落 `tag`；失败集合
+    只认其中一个键时，`id != tag` 的场景会重新出现「行 Failed、计数 0」的反向分叉。
+    未知场景回落 AGENT_ORDER，与行构建时的节点兜底同口径。
+    结算结果按 ("tags", scene_id) 缓存在同一个配置缓存里，缺配置也不会逐对重查。
     """
-    cfg = None
-    if cfg_cache is not None:
-        cfg = cfg_cache.get(scene_id)
+    key = ("tags", scene_id)
+    if cfg_cache is not None and key in cfg_cache:
+        return cfg_cache[key]
+    cfg = cfg_cache.get(scene_id) if cfg_cache is not None else None
     if cfg is None and scene_id:
         try:
             from src.api.pipeline_config import get_pipeline_config
             cfg = get_pipeline_config(scene_id, repo_key=repo_key)
-        except Exception:
+        except Exception as _e:
+            log.warning(f"[pipeline] scene config load failed (scene={scene_id!r}): {_e}")
             cfg = None
         if cfg_cache is not None:
             cfg_cache[scene_id] = cfg
@@ -652,13 +655,18 @@ def _scene_node_tags(scene_id: str, repo_key: str, cfg_cache: dict = None) -> se
     for n in ((cfg or {}).get("nodes") or []):
         if not isinstance(n, dict):
             continue
-        tag = str(n.get("tag") or n.get("id") or "").strip()
-        if tag:
-            tags.add(tag)
-    return tags or set(AGENT_ORDER)
+        for _k in ("tag", "id"):
+            _v = str(n.get(_k) or "").strip()
+            if _v:
+                tags.add(_v)
+    if not tags:
+        tags = set(AGENT_ORDER)
+    if cfg_cache is not None:
+        cfg_cache[key] = tags
+    return tags
 
 
-def _resolve_scene_failed_ids(failed_pairs, repo_keys: list, repo_key: str,
+def _resolve_scene_failed_ids(failed_pairs, repo_keys: list, *, repo_key: str = "",
                               cfg_cache: dict = None) -> set:
     """Issue #3961：把失败对收口到「该 issue 所属场景的节点集合」。
 
@@ -666,36 +674,48 @@ def _resolve_scene_failed_ids(failed_pairs, repo_keys: list, repo_key: str,
     只遍历场景节点，于是同一个响应里可以 failed_count>=1 而所有行都是 Released。
     agent 不在该 issue 场景的节点集合内，就不算这条流水线的失败。
     取不到 issue 归属（PR 伪 issue、无 issue 行）时按 AGENT_ORDER 兜底，宁可多算不漏算。
+    issue 号按 500 一批查询：失败对是全仓口径，整仓一次 IN 可能越过驱动的参数上限。
     """
     pairs = set(failed_pairs or ())
     if not pairs:
         return set()
-    numbers = set()
-    for iid, _agent in pairs:
-        _s = str(iid or "")
-        if _s.startswith("#") and _s[1:].isdigit():
-            numbers.add(int(_s[1:]))
+
+    def _num_of(issue_id) -> int | None:
+        _s = str(issue_id or "")
+        return int(_s[1:]) if (_s.startswith("#") and _s[1:].isdigit()) else None
+
+    numbers = sorted({n for n in (_num_of(iid) for iid, _a in pairs) if n is not None})
     scene_of = {}
     if numbers:
         from src.kernel.session_manager import db_lock
         _ph = ",".join("?" * len(repo_keys))
-        _nums = sorted(numbers)
-        try:
-            with db_lock:
-                c = _rt_db.cursor()
-                c.execute(
-                    f"SELECT issue_number, scene_id FROM issue WHERE repo_key IN ({_ph})"
-                    f" AND issue_number IN ({','.join('?' * len(_nums))})",
-                    (*repo_keys, *_nums))
-                for num, sid in c.fetchall():
-                    scene_of[int(num)] = str(sid or "").strip()
-        except Exception:
-            scene_of = {}
+        for _start in range(0, len(numbers), 500):
+            _batch = numbers[_start:_start + 500]
+            try:
+                with db_lock:
+                    c = _rt_db.cursor()
+                    c.execute(
+                        f"SELECT issue_number, scene_id FROM issue WHERE repo_key IN ({_ph})"
+                        f" AND issue_number IN ({','.join('?' * len(_batch))})",
+                        (*repo_keys, *_batch))
+                    for num, sid in c.fetchall():
+                        scene_of[int(num)] = str(sid or "").strip()
+            except Exception as _e:
+                log.warning(
+                    f"[pipeline] failed-count scene lookup failed "
+                    f"(offset={_start}, size={len(_batch)}): {_e}")
+    # 每个场景只解析一次节点集合，避免失败对数量放大成 N 次配置查询
+    agents_by_scene = {}
+    for iid, agent in pairs:
+        _n = _num_of(iid)
+        _sid = scene_of.get(_n, "") if _n is not None else ""
+        agents_by_scene.setdefault(_sid, set()).add(str(agent or ""))
+    tags_by_scene = {sid: _scene_node_tags(sid, repo_key, cfg_cache) for sid in agents_by_scene}
     failed_ids = set()
     for iid, agent in pairs:
-        _s = str(iid or "")
-        _sid = scene_of.get(int(_s[1:]), "") if (_s.startswith("#") and _s[1:].isdigit()) else ""
-        if str(agent or "") in _scene_node_tags(_sid, repo_key, cfg_cache):
+        _n = _num_of(iid)
+        _sid = scene_of.get(_n, "") if _n is not None else ""
+        if str(agent or "") in tags_by_scene[_sid]:
             failed_ids.add(iid)
     return failed_ids
 
@@ -755,7 +775,8 @@ def get_pipeline(owner: str, repo: str,
                        "scene_filter": 1 if _scene_filter else 0}) as _sp_win:
         try:
             _win_ids, _issues_total, _failed_pairs = _pipeline_window(_repo_keys, _scene_filter, _need)
-            _failed_ids = _resolve_scene_failed_ids(_failed_pairs, _repo_keys, repo_key, _pipe_cfg_cache)
+            _failed_ids = _resolve_scene_failed_ids(
+                _failed_pairs, _repo_keys, repo_key=repo_key, cfg_cache=_pipe_cfg_cache)
             _pushdown_ok = True
         except Exception as _e:
             log.warning(f"pipeline window pushdown failed, fallback to full load: {_e}")
