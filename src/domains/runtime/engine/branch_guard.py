@@ -159,7 +159,9 @@ LEASE_LOCK_MODULE = "src.kernel.lock"
 # ``skipped_env_missing`` 降级放行并回写 env_degrade，依赖齐全 → 仍硬失败；严格模式开关
 # ``GRAPE_PRE_PUSH_ENV_STRICT=1`` 恢复硬失败。模板新增 shell 层门禁分支，必须递增版本号，
 # 否则存量 worktree 的旧钩子永远不会带上这套语义。
-HOOK_TEMPLATE_VERSION = "2028-12"
+# 2028-13（Issue #7112 QA F1/F2）：降级改为「失败侧证据优先」——捕获本地钩子输出、
+# 仅 126/127 或命中缺失项才降级，先落库再打印；模板新增输出暂存与证据参数，再次递增。
+HOOK_TEMPLATE_VERSION = "2028-13"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
 # Issue #3579：钩子只记录仓库相对模块路径，运行时由当前 worktree 顶层解析。
@@ -1814,7 +1816,7 @@ def _hook_runtime_entry_code() -> str:
         "        sys.path[:] = _path\n"
         "        _m = importlib.import_module('src.domains.runtime.engine.branch_guard')\n"
         "    if _mode == \"--probe\":\n"
-        "        sys.exit(_m.pre_push_env_probe_main(_args))\n"
+        "        sys.exit(_m.pre_push_env_probe_main())\n"
         "    if _mode == \"--env-degrade\":\n"
         "        sys.exit(_m.pre_push_env_degrade_main(_args))\n"
         "    _rc = _m.hook_main()\n"
@@ -1830,7 +1832,7 @@ def _hook_runtime_entry_code() -> str:
     )
 
 
-def pre_push_env_probe_main(argv: list | None = None) -> int:
+def pre_push_env_probe_main() -> int:
     """pre-push 环境依赖探测入口（Issue #7112）：stdout 单行 ``present`` / ``missing``。
 
     结论词由 shell 层消费，用来决定「本地钩子失败后是否做环境归因」；探测不可用时
@@ -1838,9 +1840,12 @@ def pre_push_env_probe_main(argv: list | None = None) -> int:
     之前的语义一致。任何异常都吞掉：探测故障不得改判一次真实失败。
     """
     try:
-        from src.domains.runtime.engine.dependency_check import probe_pre_push_dependencies
+        from src.domains.runtime.engine.dependency_check import (
+            PRE_PUSH_PROBE_MISSING, PRE_PUSH_PROBE_PRESENT,
+            probe_pre_push_dependencies,
+        )
         ok, _missing, _hint = probe_pre_push_dependencies()
-        sys.stdout.write("present\n" if ok else "missing\n")
+        sys.stdout.write(f"{PRE_PUSH_PROBE_PRESENT if ok else PRE_PUSH_PROBE_MISSING}\n")
         sys.stdout.flush()
     except Exception as e:  # noqa: BLE001 - 探测故障按「无结论」退出，不改判失败语义
         _safe_debug(f"pre-push env probe failed: {e.__class__.__name__}: {e}")
@@ -1850,29 +1855,51 @@ def pre_push_env_probe_main(argv: list | None = None) -> int:
 def pre_push_env_degrade_main(argv: list | None = None) -> int:
     """本地 pre-push 钩子失败后的环境归因入口（Issue #7112）。
 
-    stdout 只写结论词供 shell 层消费：
+    参数：``repo_key root module_root local_rc [hook_output_path]``。stdout 只写结论词
+    供 shell 层消费：
 
-    - ``skipped``：环境依赖缺失且未开严格模式 —— 输出诊断、回写 env_degrade、
-      本次 push 放行（子项降级，分支守卫照常执行）；
-    - ``blocked``：严格模式，或依赖齐全／探测不可用 —— 维持「本地钩子失败即硬失败」。
+    - ``skipped``：探测到缺失、失败侧证据（退出码 126/127 或输出命中缺失项）成立、
+      未开严格模式 —— 先落库 env_degrade，再输出诊断，本次 push 放行；
+    - ``blocked``：严格模式、依赖齐全/探测不可用、或缺失但失败侧证据不足 —— 维持
+      「本地钩子失败即硬失败」。
 
     诊断写 stderr（用户可见），文案统一由 ``dependency_check.pre_push_degrade_report``
     产出，装配点不自行拼文案（Spec「诊断文案分散难维护」的缓解项）。
     """
     args = argv if argv is not None else sys.argv[1:]
     repo_key = args[0] if len(args) > 0 else ""
+    local_rc = _hook_local_exit_code(args)
+    output_path = args[4] if len(args) > 4 else ""
     state = "blocked"
     try:
         from src.domains.runtime.engine import dependency_check as dep
         ok, missing, hint = dep.probe_pre_push_dependencies()
+        output_tail = dep.read_hook_output_tail(output_path)
         if missing and not ok:
             strict = dep.pre_push_env_strict()
-            sys.stderr.write(dep.pre_push_degrade_report(missing, hint, strict=strict))
-            sys.stderr.flush()
-            if not strict:
-                dep.record_env_degrade(missing, repo_key=repo_key,
-                                       hook_exit_code=_hook_local_exit_code(args))
-                state = "skipped"
+            forced = dep.pre_push_env_force_degrade()
+            corroborated = dep.pre_push_degrade_corroborated(
+                missing, local_rc, output_tail)
+            if not strict and (corroborated or forced):
+                # 先落库再打印：诊断里的「已放行/已记录」必须与实际结果一致（QA F2）。
+                entry = dep.record_env_degrade(
+                    missing, repo_key=repo_key, hook_exit_code=local_rc,
+                    hook_output_tail=output_tail)
+                sys.stderr.write(dep.pre_push_degrade_report(
+                    missing, hint, corroborated=corroborated, forced=forced,
+                    hook_exit_code=local_rc, output_tail=output_tail,
+                    persist_error=entry.get("persist_error") or ""))
+                sys.stderr.flush()
+                state = dep.PRE_PUSH_GATE_SKIPPED
+            else:
+                sys.stderr.write(dep.pre_push_degrade_report(
+                    missing, hint, strict=strict, corroborated=corroborated,
+                    forced=forced, hook_exit_code=local_rc,
+                    output_tail=output_tail))
+                sys.stderr.flush()
+                state = dep.PRE_PUSH_GATE_BLOCKED
+        else:
+            state = dep.PRE_PUSH_GATE_BLOCKED
     except Exception as e:  # noqa: BLE001 - 归因失败按「无结论」，维持硬失败
         _safe_debug(f"pre-push env degrade failed: {e.__class__.__name__}: {e}")
         state = "blocked"
@@ -1967,6 +1994,11 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
         _hook_not_upgraded(
             repo_key, wt_dir, "missing wt_dir/repo_key for hook install")
         return False
+    # 门禁协议结论词单一来源：shell 片段与 Python 子进程共用 dependency_check 常量。
+    from src.domains.runtime.engine.dependency_check import (
+        PRE_PUSH_GATE_SKIPPED,
+        PRE_PUSH_PROBE_MISSING,
+    )
     try:
         hooks_dir = _hooks_dir(wt_dir)
         if not hooks_dir:
@@ -2013,7 +2045,10 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             f"GUARD_CODE={shlex.quote(code)}",
             'STDIN_TMP="$(mktemp "${TMPDIR:-/tmp}/grape-pre-push.XXXXXX" 2>/dev/null)" || STDIN_TMP=""',
             'if [ -z "$STDIN_TMP" ]; then STDIN_TMP="${TMPDIR:-/tmp}/grape-pre-push.$$"; fi',
-            "trap 'rm -f \"$STDIN_TMP\"' EXIT INT TERM HUP",
+            # Issue #7112：本地钩子输出留一份到临时文件，作为降级判定的一手证据
+            # （退出码 126/127 或输出命中缺失项才允许降级）。建不了临时文件就退回直连执行。
+            'OUT_TMP="$(mktemp "${TMPDIR:-/tmp}/grape-pre-push-out.XXXXXX" 2>/dev/null)" || OUT_TMP=""',
+            "trap 'rm -f \"$STDIN_TMP\" \"$OUT_TMP\"' EXIT INT TERM HUP",
             # Issue #2933：stdin 暂存失败（TMPDIR 只读/不可写）属环境问题，不得 exit 1
             # 拒推；告警单行且含 --no-verify 指引，之后 fail-open 退出。
             'if ! cat > "$STDIN_TMP" 2>/dev/null; then',
@@ -2038,27 +2073,35 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             'if [ -z "$PY" ]; then PY="$(command -v python3 2>/dev/null || true)"; fi',
             'LOCAL="$(dirname "$0")/pre-push.grape-local"',
             # Issue #7112：本地钩子（目标仓库自带、安装时保留为 pre-push.grape-local，
-            # 如 `pnpm verify:fast`）依赖本机 pnpm/PostgreSQL/数据库凭据。执行前先探测，
-            # 失败后按探测事实归因：环境缺失且非严格模式 → skipped_env_missing 降级放行
-            # （诊断 + env_degrade 回写），其余情况 → exit "$LOCAL_RC" 原样硬失败。
-            # 结论词由内联 Python 输出（present/missing、skipped/blocked）：解释器缺失或
-            # 探测异常时没有任何结论词，走「!= skipped」分支，保持改动前的硬失败语义。
+            # 如 `pnpm verify:fast`）依赖本机 pnpm/PostgreSQL/数据库凭据。执行前先探测；
+            # 失败后只有拿到失败侧一手证据（退出码 126/127 或输出命中缺失项）才降级放行
+            # （先落库 env_degrade、再输出诊断），证据不足/严格模式 → exit "$LOCAL_RC"
+            # 原样硬失败。结论词由内联 Python 输出（present/missing、skipped/blocked）：
+            # 解释器缺失或探测异常时没有任何结论词，走「!= skipped」分支，保持改动前的
+            # 硬失败语义。
             'if [ -x "$LOCAL" ]; then',
             '    DEP_STATE=""',
             '    if [ -n "$PY" ]; then',
             f'        DEP_STATE="$("$PY" -c "$GUARD_CODE" --probe {shlex.quote(repo_key)} '
             f'"$ROOT" {shlex.quote(module_root)} < /dev/null)"',
             "    fi",
-            '    "$LOCAL" "$@" < "$STDIN_TMP"',
-            "    LOCAL_RC=$?",
+            '    LOCAL_RC=0',
+            '    if [ -n "$OUT_TMP" ]; then',
+            '        "$LOCAL" "$@" < "$STDIN_TMP" > "$OUT_TMP" 2>&1',
+            "        LOCAL_RC=$?",
+            '        cat "$OUT_TMP" >&2',
+            "    else",
+            '        "$LOCAL" "$@" < "$STDIN_TMP"',
+            "        LOCAL_RC=$?",
+            "    fi",
             '    if [ "$LOCAL_RC" -ne 0 ]; then',
             '        GATE_STATE=""',
-            '        if [ "$DEP_STATE" = "missing" ] && [ -n "$PY" ]; then',
+            f'        if [ "$DEP_STATE" = "{PRE_PUSH_PROBE_MISSING}" ] && [ -n "$PY" ]; then',
             f'            GATE_STATE="$("$PY" -c "$GUARD_CODE" --env-degrade '
             f'{shlex.quote(repo_key)} "$ROOT" {shlex.quote(module_root)} '
-            f'"$LOCAL_RC" < /dev/null)"',
+            f'"$LOCAL_RC" "$OUT_TMP" < /dev/null)"',
             "        fi",
-            '        if [ "$GATE_STATE" != "skipped" ]; then',
+            f'        if [ "$GATE_STATE" != "{PRE_PUSH_GATE_SKIPPED}" ]; then',
             '            exit "$LOCAL_RC"',
             "        fi",
             "    fi",
