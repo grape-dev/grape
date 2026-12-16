@@ -2167,6 +2167,7 @@ def _close_vcs_issues(repo_key: str, issue_number, user: dict) -> dict:
     from src.kernel.repo_key import parse_repo_key
     _primary = parse_repo_key(repo_key)[0]
     result[_primary] = _try_close_issue_for_repo(repo_key, issue_number, user)
+    _attempted = {_primary}
     if _primary != "github" and _ident_is_numeric:
         # 字符串 ident（gitee IK*）无数字语义，github 孪生镜像关闭无从对齐编号，
         # 保持 skipped（主平台关闭不受影响）。
@@ -2175,31 +2176,45 @@ def _close_vcs_issues(repo_key: str, issue_number, user: dict) -> dict:
             _m_p = parse_repo_key(_m_rk)[0]
             if _m_p != "github":
                 continue  # 只外关 github 孪生（旧口径，单向）
-            result[_m_p] = _try_close_issue_for_repo(_m_rk, issue_number, user)
+            # 孪生平台编号空间与主平台不同（GitHub 侧编号远少于 GitCode），先校验
+            # 该编号确有镜像件再关闭；缺失是预期，记 skipped 而不是 failed。
+            _attempted.add(_m_p)
+            result[_m_p] = _try_close_issue_for_repo(
+                _m_rk, issue_number, user, require_mirrored_number=True)
     # 无绑定 → github 键保持 skipped
 
-    # Issue #345: bot_token_failed 时设置用户可见提示
-    _vals = [v for v in result.values() if isinstance(v, str)]
-    if "bot_token_failed" in _vals:
+    # message 只由主平台结果派生：孪生侧的编号空间差异/凭据问题不是调用方的错误，
+    # 否则主平台关闭成功后仍会回「Issue 关闭失败」误导调用方（Issue #6718）。
+    _primary_out = result.get(_primary, "skipped")
+    if _primary_out == "bot_token_failed":
         from src.domains.runtime.vcs.token_error import BOT_TOKEN_INVALID_MSG
         result["message"] = f"Issue 关闭失败：{BOT_TOKEN_INVALID_MSG}"
-    elif "failed" in _vals and not result.get("message"):
+    elif _primary_out == "failed":
         # 评审 I-4：failed（含双缺凭据）对调用方也要可见，否则「该关却没关成」
         # 只剩一个 failed 值、无任何提示。
         result["message"] = "Issue 关闭失败：仓库未配置可用凭据或上游拒绝，请检查仓库凭据与成员权限"
 
+    # skipped 是孪生编号未镜像的预期结果；按平台分桶留一条可巡检的计数。
+    log.info(f"confirm-done: close result primary={_primary}:{_primary_out} "
+             f"skipped={sum(1 for _p in _attempted if result.get(_p) == 'skipped')} "
+             f"failed={sum(1 for _p in _attempted if result.get(_p) == 'failed')}")
     return result
 
-def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict) -> str:
+def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict,
+                              *, require_mirrored_number: bool = False) -> str:
     """对单个 repo_key 执行幂等关闭 Issue，返回 success/failed/skipped/bot_token_failed。
 
     D107 后续（2026-11-26）：confirm-done 是「人点完成」触发的写操作，先以调用者
     本人凭据关闭；本人凭据缺失、401 刷新一次仍失效、或 403/404 无权限时，回落
     仓库/平台 bot（agent 自动完成、路径 A 无个人凭据的仓库仍可关）。Issue #343 原
     口径为 bot 优先，使关单动作挂在托管者/bot 名下，与建单/澄清口径不一致。
+
+    require_mirrored_number：该 repo_key 是主平台的孪生行。两平台编号空间不同，
+    先确认孪生上游确有同编号件才关闭；缺失/不可判定记 skipped，避免每次
+    confirm-done 都发起一次必然 404 的 close_issue。
     """
     from src.kernel.repo_key import parse_repo_key
-    from src.domains.runtime.vcs.api_client import VcsApiClient
+    from src.domains.runtime.vcs.api_client import VcsApiClient, REF_404_PERMANENT_TTL
     from src.domains.runtime.vcs.human_token import write_tokens, refresh_user_token
     from src.domains.runtime.vcs.token_error import is_auth_error_exc, is_auth_error_result
     provider, owner, repo = parse_repo_key(repo_key)
@@ -2208,15 +2223,47 @@ def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict) -> str:
 
     def _close_with(token: str) -> str:
         client = VcsApiClient(provider, token, owner, repo)
-        # 幂等检查：已 closed 则跳过
-        try:
-            state = client.get_issue_state(issue_number)
-            if state == "closed":
+        if require_mirrored_number:
+            # 编号映射校验先于 close：404 属预期（孪生编号空间不同），静默探针并
+            # 按 24h 永久负缓存落盘（TTL 内零上游调用）；存在时直接用返回的 state
+            # 做幂等判断，省一次 get_issue_state 往返。
+            try:
+                info = client.get_issue(issue_number, quiet_404=True,
+                                        neg_cache_ttl=REF_404_PERMANENT_TTL)
+            except Exception as e:
+                if is_auth_error_exc(e):
+                    return "auth_error"
+                log.warning(f"confirm-done: mirror ref {repo_key}#{issue_number} "
+                            f"probe failed: {e}")
+                return "skipped"
+            if not isinstance(info, dict):
+                log.warning(f"confirm-done: mirror ref {repo_key}#{issue_number} "
+                            f"unverified, skipping close")
+                return "skipped"
+            if "error" in info:
+                if is_auth_error_result(info):
+                    return "auth_error"
+                if (str(info.get("status_code", "")) == "404"
+                        or info.get("error_code") == "ref_not_found"):
+                    log.info(f"confirm-done: {repo_key}#{issue_number} not mirrored "
+                             f"(number space differs), skipping close")
+                    return "skipped"
+                log.warning(f"confirm-done: mirror ref {repo_key}#{issue_number} "
+                            f"unverified: {info}")
+                return "skipped"
+            if str(info.get("state", "")).lower() == "closed":
                 log.info(f"confirm-done: {repo_key}#{issue_number} already closed, skipping")
                 return "skipped"
-        except Exception as e:
-            log.warning(f"confirm-done: get_issue_state {repo_key}#{issue_number} failed: {e}")
-            # 查询失败不阻断关闭尝试
+        else:
+            # 幂等检查：已 closed 则跳过
+            try:
+                state = client.get_issue_state(issue_number)
+                if state == "closed":
+                    log.info(f"confirm-done: {repo_key}#{issue_number} already closed, skipping")
+                    return "skipped"
+            except Exception as e:
+                log.warning(f"confirm-done: get_issue_state {repo_key}#{issue_number} failed: {e}")
+                # 查询失败不阻断关闭尝试
         try:
             resp = client.close_issue(issue_number)
             if isinstance(resp, dict) and "error" not in resp:
