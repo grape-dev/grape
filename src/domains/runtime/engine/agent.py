@@ -6220,7 +6220,9 @@ def _start_cli_version_check(log_sink=None):
     def _run():
         try:
             from src.domains.runtime.engine.cli_version_guard import check as _cli_version_check
-            out = _cli_version_check(log=say)
+            # Issue #7034：同时核对运行解释器下限（整条工具链基线），仍是 warn-only。
+            _py = "%d.%d.%d" % sys.version_info[:3]
+            out = _cli_version_check(log=say, python_version=_py)
             if out.get("status") == "ok":
                 log.info(f"grape CLI version check ok: {out.get('version')}")
         except Exception as e:
