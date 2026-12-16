@@ -281,11 +281,14 @@ class TestEngineRowReplacementMigration:
 
 
 def test_register_runs_no_shadowed_engine_uid_lookup():
-    """arch-gate F2 / CS1-17：注册路径曾被覆盖的 engine_uid SELECT（五列形态）是死
-    代码，已删除——本用例钉住「不得复发」：注册链路执行过的 SQL 里不允许再出现该查询。
-    存量行 engine_uid 的合法比对是 (SELECT engine_uid FROM agent_runtimes WHERE id=?)
-    单列形态，不受影响。"""
+    """注册路径曾被覆盖的 engine_uid SELECT（五列形态）是死代码，已删除——本用例钉住
+    「不得复发」。记录器直接替换路由模块绑定的 db（模块级 import，替换
+    session_manager 属性不生效）；并正向断言单列 engine_uid 读确实被记录到，
+    防止空扫描下的假绿。"""
     cid = _create_cred(scope="user")
+    # 先注册一次建行：第二次注册命中既有行，才会走单列 engine_uid 读。
+    _register(cid)
+    from src.domains.runtime.routes import runtime as _rt
     import src.kernel.session_manager as _sm
     _orig_db = _sm.db
     executed = []
@@ -314,13 +317,16 @@ def test_register_runs_no_shadowed_engine_uid_lookup():
         def __getattr__(self, name):
             return getattr(self._r, name)
 
-    _sm.db = _RecDB(_orig_db)
+    _rt.db = _RecDB(_orig_db)
     try:
         resp = _register(cid)
         assert resp["runtimes"][0]["id"]
     finally:
-        _sm.db = _orig_db
+        _rt.db = _orig_db
 
+    assert executed, "记录器必须收到 SQL（防空扫描假绿）"
+    assert any(s.startswith("SELECT engine_uid FROM agent_runtimes WHERE id=")
+               for s in executed), "命中行单列 engine_uid 读应被记录到（记录器生效证明）"
     shadowed = [s for s in executed
                 if s.startswith("SELECT id, scope, owner_id, repo_key, org_id "
                                  "FROM agent_runtimes WHERE engine_uid")]

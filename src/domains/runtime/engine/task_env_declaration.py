@@ -56,8 +56,8 @@ HOSTILE_ENV_NAMES = frozenset({
     "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_TRUSTED_HOSTS",
     "NPM_CONFIG_REGISTRY", "NODE_TLS_REJECT_UNAUTHORIZED",
     "UV_INDEX_URL", "CARGO_NET_GIT_FETCH_WITH_CLI",
-    # TLS 信任面（arch-gate F3 / CS3-08 补漏 2026-12-16）：改写 CA 信任根可让
-    # agent 的出站 TLS 被中间人劫持（requests/node 的 CA 路径均在此面）。
+    # TLS 信任面：改写 CA 信任根可让 agent 的出站 TLS 被中间人劫持
+    # （requests/node 的 CA 路径均在此面）。
     "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
 })
 
@@ -192,7 +192,7 @@ def platform_env_defaults() -> dict:
 
 
 def _custom_allow_map(env: dict) -> dict:
-    """读取放行清单的两种历史形态并归一为 name→value 映射（CS1-14 单一真源）。
+    """读取放行清单的两种历史形态并归一为 name→value 映射（单一真源）。
 
     - dict 形态：name→value 映射原样保留；
     - list 形态：仅键名，值回落当前 env（历史兼容格式）。

@@ -1360,10 +1360,9 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                                              template_id=_anchor[2],
                                              provider_uid=_anchor[3],
                                              template_uid=_anchor[4])
-            # arch-gate F2 / CS1-17 整改（2026-12-16）：此处历史上先按 engine_uid 查过
-            # 一次 agent_runtimes，但结果从未消费——命中行始终由下方 #654/#7041 的
-            # (credential_id, lower(name)) 查询决定（该 SELECT 是被覆盖的死代码，
-            # 每次注册多一次空查询）。删除；engine_uid 的存量行比对走下方 _row_uid 通道。
+            # 注册的命中行始终由下方 (credential_id, lower(name)) 查询决定——按
+            # engine_uid 预查一次的行为已移除（其结果从未被消费，只是每注册多付一次
+            # 查询）；存量行 engine_uid 的比对走下方 _row_uid 单列读通道。
             # Issue #654：upsert 查找键收敛为 (credential_id, lower(name))——
             # scope/owner_id/org_id/repo_key 是凭据派生属性，命中既有行后原地同步，
             # 引擎 id 天然稳定（scope 往返切换不再 INSERT 新行 + id 全量变更）。
@@ -6249,9 +6248,8 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
     #   平台旧箱可能仍存活 → 继续走平台 kill。
     # - orphaned：凭据吊销后 provider_id 已清零，平台箱可能仍活着却无凭据可调；台账行
     #   保留即用户去平台手动清理的对账依据 → 回 409 可区分语义，不伪「已杀」。
-    # QA C3 整改（arch-gate C3-1，2026-12-16）：kill 是破坏性终态操作，幂等命中与
-    # 实际生效都必须留结构化事件痕（engine_change_event 同风格，JSON 单行可检索）。
-    # 幂等分支原先直接 return、连应用日志都没有，事后对账链路断裂。
+    # kill 是破坏性终态操作，幂等命中与实际生效都必须留结构化事件痕
+    # （engine_change_event 同风格，JSON 单行可检索），事后对账才有链路。
     def _log_kill_event(status: str, extra: "dict | None" = None):
         _ev = {"sandbox_id": sandbox_id, "status": status, "state": state,
                "actor": str(user.get("id", ""))}

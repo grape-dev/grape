@@ -767,8 +767,8 @@ def terminate_process_tree(pid: int, force: bool = False, *,
     命令行标记认，认不全。
     grace_seconds 为 None 表示只发一次信号不等待，节奏交给调用方。
     killed 只含信号确实送达的 pid；发送失败进 failed——回收计数以「已发信号」为准会高估。
-    ``snapshot``（pid→info 索引）允许调用方复用本轮已有快照（CS4-13：单轮多候选
-    不再逐候选全量扫 /proc）；缺省时现场自取。快照偏旧只影响逃逸反查的完备性，
+    ``snapshot``（pid→info 索引）允许调用方复用本轮已有快照（单轮多候选不再
+    逐候选全量扫 /proc）；缺省时现场自取。快照偏旧只影响逃逸反查的完备性，
     每轮巡检单次快照是既定口径。"""
     facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
     if not pid or pid <= 0:

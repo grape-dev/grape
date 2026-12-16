@@ -2592,8 +2592,8 @@ def _proc_orphan_round(workspace: str | None = None) -> dict:
                      f"cwd={info.get('cwd')} cmdline={(info.get('cmdline') or '')[:120]}")
             continue
         try:
-            # CS4-13（2026-12-16）：on 路径与 dry 同口径——单轮只取一次 /proc 快照，
-            # 逐候选传入 terminate_process_tree 复用，不再每候选付一次全机扫描。
+            # on 路径与 dry 同口径：单轮只取一次 /proc 快照，逐候选传入
+            # terminate_process_tree 复用，不再每候选付一次全机扫描。
             if _snap is None:
                 _snap = {q["pid"]: q for q in os_adapter._proc_snapshot()}
             facts = os_adapter.terminate_process_tree(

@@ -5794,9 +5794,9 @@ def delete_repo_llm_credential(cred_id: str, user: dict = Depends(require_no_ses
             c.execute("DELETE FROM grape_t_repo_llm_credentials WHERE id=?", (cred_id,))
             db.commit()
             _deleted = True
-    # QA C3 整改（arch-gate C3-1，2026-12-16）：破坏性写操作（实删与幂等命中）都必须
-    # 留审计痕——同族 llm_credential_toggle / runtime_credential_revoked 口径；detail 只记
-    # cred_id/repo_key/deleted，不落密钥。审计失败不阻断主路径。锁外调用（log_audit 自取锁）。
+    # 破坏性写操作（实删与幂等命中）都必须留审计痕——同族 llm_credential_toggle /
+    # runtime_credential_revoked 口径；detail 只记 cred_id/repo_key/deleted，不落密钥。
+    # 审计失败不阻断主路径；锁外调用（log_audit 自取锁）。
     try:
         from src.domains.mgmt.auth import audit as _auth_audit
         _auth_audit.log_audit(
