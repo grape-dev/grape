@@ -1602,6 +1602,19 @@ def _cache_usable_cheap(ver: str, code_ver: str, pkg_stamp: str, pkg_token=None)
     return True
 
 
+def _snapshot_dep_gaps(whl_snap: str, whl_dir: str,
+                       py_version: str) -> tuple[list[str], list[str]]:
+    """把快照相对共享 wheel 目录的依赖缺口分成两类。
+
+    返回 ``(lost, unavailable)``：``lost`` 是共享目录仍有、快照却缺的依赖——只可能是
+    快照期间被并发回收，必须 fail-closed；``unavailable`` 是共享目录本身就没有的依赖
+    ——沿用降级契约，由安装端在线兜底。
+    """
+    snap_missing = set(_missing_dep_wheels(whl_snap, py_version))
+    shared_missing = set(_missing_dep_wheels(whl_dir, py_version))
+    return sorted(snap_missing - shared_missing), sorted(snap_missing & shared_missing)
+
+
 def build_package(*, validate_manifest: bool = True) -> str:
     """构建安装包并返回路径。缓存命中直接返回；代码变更后重建（原子替换）。
 
@@ -1654,19 +1667,23 @@ def build_package(*, validate_manifest: bool = True) -> str:
     # 被更高版本取代的旧 wheel。快照硬链接固定完整文件 inode；并发回收使旧目录项 ENOENT
     # 时补链同组最高版本，故快照/包不会缺 grape-cli 或依赖 wheel。
     whl_snap, _whl_missing = _snapshot_wheels(whl_dir, py_ver)
-    # 快照完备性第二判据：_whl_missing 只统计 link/copy 失败，缓存本身缺依赖（或并发
-    # promote 删掉本目标的兼容 wheel）时为空，仅按它会静默打包缺依赖的包（C-2）。
-    # 快照一个 wheel 都没有属「无随包 wheel、安装端在线兜底」的降级模式（离线沙箱/测试
-    # 以空目录构建），不做依赖判定；有 wheel 但缺依赖才是必须 fail-closed 的失效面。
-    _snap_has_wheel = any(f.endswith(".whl") for f in os.listdir(whl_snap))
-    _whl_dep_missing = _missing_dep_wheels(whl_snap, py_ver) if _snap_has_wheel else []
-    if _whl_missing or _whl_dep_missing:
+    # _whl_missing 只统计 link/copy 失败；缓存本身缺依赖时为空，仅按它会静默打包缺
+    # 依赖的包（C-2）。两类缺口分开处理：并发回收丢掉的 wheel 必须 fail-closed，共享
+    # 缓存原本就没有的依赖维持降级（出包，安装端在线兜底），否则会把降级态反转成硬失败。
+    _whl_lost_deps, _whl_unavailable_deps = _snapshot_dep_gaps(whl_snap, whl_dir, py_ver)
+    if _whl_missing or _whl_lost_deps:
         # 快照缺 wheel = 本包会缺依赖：放弃构建，绝不把缺 wheel 的包替换进缓存。
         shutil.rmtree(whl_snap, ignore_errors=True)
-        _missing_all = sorted(set(_whl_missing) | set(_whl_dep_missing))
+        _missing_all = sorted(set(_whl_missing) | set(_whl_lost_deps))
         raise RuntimeError(
             f"worker_package: wheel snapshot incomplete, missing "
             f"{len(_missing_all)}: {', '.join(_missing_all[:10])}")
+    if _whl_unavailable_deps:
+        # 共享缓存本就没有这些依赖 wheel（PIP_INDEX 不可达/部分下载失败）：照常出包，
+        # 离线端缺的依赖回退在线安装，与 _ensure_wheels_impl 的降级口径一致。
+        log.error(
+            f"worker_package: wheels cache incomplete, missing deps: "
+            f"{_whl_unavailable_deps} (offline installs of these will fall back online)")
     if pythons:
         log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
     else:

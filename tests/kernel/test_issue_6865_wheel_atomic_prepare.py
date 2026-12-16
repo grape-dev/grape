@@ -332,3 +332,57 @@ def test_snapshot_fails_closed_when_reclaimed_wheel_has_no_replacement(monkeypat
     finally:
         import shutil
         shutil.rmtree(snap, ignore_errors=True)
+
+
+def _build_isolated(monkeypatch, tmp_path, shared_wheels, drop_from_snapshot=()):
+    """在隔离缓存上跑 build_package，用最小 MANIFEST 避免整仓打包耗时。"""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    for name in shared_wheels:
+        (wheels / name).write_bytes(b"wheel")
+    monkeypatch.setattr(wp, "CACHE_DIR", str(cache))
+    monkeypatch.setattr(wp, "PKG_PATH", str(cache / "grape-worker.tar.gz"))
+    monkeypatch.setattr(wp, "VERSION_PATH", str(cache / "VERSION"))
+    monkeypatch.setattr(wp, "MANIFEST", ["pyproject.toml"])
+    monkeypatch.setattr(wp, "WORKER_DEPS", ["foo>=1.0", "bar>=2.0"])
+    monkeypatch.setattr(wp, "_cache_is_current", lambda: False)
+    monkeypatch.setattr(wp, "_find_pythons", lambda: {})
+    monkeypatch.setattr(wp, "package_version", lambda force=False: "v-test")
+    monkeypatch.setattr(wp, "_compute_worker_code_version", lambda: "code-test")
+    monkeypatch.setattr(wp, "_ensure_wheels", lambda py: str(wheels))
+    monkeypatch.setattr(wp, "_ensure_grape_cli_wheel", lambda d: None)
+    monkeypatch.setattr(wp, "require_legacy_entry_members", lambda: [])
+    if drop_from_snapshot:
+        real_snapshot = wp._snapshot_wheels
+
+        def _snapshot(whl_dir, py_version=""):
+            snap, missing = real_snapshot(whl_dir, py_version)
+            for name in drop_from_snapshot:
+                try:
+                    os.remove(os.path.join(snap, name))
+                except OSError:
+                    pass
+            return snap, missing
+
+        monkeypatch.setattr(wp, "_snapshot_wheels", _snapshot)
+    return wp.build_package(validate_manifest=False)
+
+
+def test_build_package_ships_when_cache_lacks_deps(monkeypatch, tmp_path):
+    """共享缓存本来就没有依赖 wheel（PIP_INDEX 不可达）：降级出包，安装端在线兜底。"""
+    pkg = _build_isolated(monkeypatch, tmp_path, ["foo-1.0-py3-none-any.whl"])
+    assert os.path.isfile(pkg), "缓存缺依赖不应把构建整体判失败"
+
+
+def test_build_package_fails_closed_when_snapshot_loses_available_wheel(
+        monkeypatch, tmp_path):
+    """共享目录仍有 bar、快照期间被并发回收：必须 fail-closed，不打包缺依赖的包。"""
+    import pytest
+
+    with pytest.raises(RuntimeError):
+        _build_isolated(
+            monkeypatch, tmp_path,
+            ["foo-1.0-py3-none-any.whl", "bar-2.0-py3-none-any.whl"],
+            drop_from_snapshot=("bar-2.0-py3-none-any.whl",))
