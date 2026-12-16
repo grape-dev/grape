@@ -277,6 +277,14 @@ from src.domains.insight.observability.codearts_tasks import (
 
 _install_codearts_tasks(registry)
 
+# Issue #6887（PR #3848 架构守护 A13）：进程 orphan 巡检计数指标（拉取时采样）。
+from src.domains.insight.observability.proc_orphan import (
+    install as _install_proc_orphan,
+    collect_proc_orphan_metrics,
+)
+
+_install_proc_orphan(registry)
+
 # Issue #4374：worker 节点根分区容量水位（可用字节/总量/已用%/inode）。
 # gauge 定义在 node_disk（install 模式），采样在 on_metrics_scrape 拉取时执行；
 # 盘满节点因此能在 /metrics 与告警中心可见，而不是只留在任务 reasoning 里。
@@ -1523,5 +1531,7 @@ def on_metrics_scrape():
     collect_tmp_usage()
     # Issue #5370（第 4 轮复审 F1）：codearts per-task 目录残留（拉取时采样，心跳落库通路）
     collect_codearts_tasks_metrics()
+    # Issue #6887：进程 orphan 巡检计数（拉取时采样，心跳落库通路）
+    collect_proc_orphan_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()

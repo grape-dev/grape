@@ -34,8 +34,12 @@ if (Test-Path Env:PYTHONHOME) { Remove-Item Env:PYTHONHOME }
 $envPath = $env:PATH
 $localBin = Join-Path $HOME ".local\bin"
 $npmBin = Join-Path $HOME ".local\npm-global\bin"
+# pnpm 的全局 bin 不在 npm 前缀下（corepack 与 `npm i -g pnpm` 写到 %LOCALAPPDATA%\pnpm），
+# 缺这条时前端仓的 `pnpm <script>` 验收命令在 agent shell 里 not found。
+$pnpmBin = Join-Path $HOME "AppData\Local\pnpm"
 if (Test-Path $localBin) { $envPath = "$localBin;$envPath" }
 if (Test-Path $npmBin) { $envPath = "$npmBin;$envPath" }
+if (Test-Path $pnpmBin) { $envPath = "$pnpmBin;$envPath" }
 $env:PATH = $envPath
 
 $envFile = Join-Path $HOME ".grape\runtime.env"

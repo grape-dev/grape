@@ -463,26 +463,379 @@ def proc_cwd(pid: int) -> str | None:
         return None
 
 
-def kill_process_tree(pid: int, force: bool = False) -> bool:
-    if _IS_WINDOWS:
-        import subprocess as _sp
-        try:
-            flags = ["/T"]
-            if force:
-                flags.append("/F")
-            result = _sp.run(["taskkill"] + flags + ["/PID", str(pid)],
-                             capture_output=True, timeout=10)
-            return result.returncode == 0
-        except Exception:
-            return False
-    import signal as _sig
+# ── 进程归属判据（executor 收尾与 sweeper 进程巡检共用）──
+# 归属只有一条：进程 cwd 落在任务工作区内。killpg 只触达目标进程组，子进程一旦
+# 自行 setsid 就脱离该组，收尾与巡检都只能靠这条判据把它反查回来。
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    """数值型 env 的容错解析：本模块被运行引擎广泛导入，非法值不得让导入失败。"""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
     try:
-        pgid = os.getpgid(pid)
-        sig = _sig.SIGKILL if force else _sig.SIGTERM
-        os.killpg(pgid, sig)
+        value = float(raw)
+    except (TypeError, ValueError):
+        _log.warning(f"os_adapter: invalid {name}={raw!r}, falling back to {default}")
+        return default
+    if value < minimum:
+        _log.warning(f"os_adapter: {name}={raw!r} below minimum {minimum}, "
+                     f"falling back to {default}")
+        return default
+    return value
+
+
+# SIGTERM 到 SIGKILL 的宽限期（秒）：收尾与巡检共用，升级节奏不分裂。
+# 默认 5 为暂定值，无来源：仓库内相邻取值 3s（取消/流作用域收尾）与 10s（旧默认）同样
+# 无测量。<undecided: 任务收尾路径 SIGTERM→进程退出的 P95 实测>；env 覆盖保留，测量后回填。
+TERM_GRACE_SECONDS = _env_float("PROCESS_TERM_GRACE_SECONDS", 5.0, minimum=0.1)
+
+# 逃逸进程父链已断时，命令行要带这些标记才认作任务残留——同一工作区里人工开的
+# shell 不属于任务，不能顺手杀掉。按 token 边界匹配（左不接标识符字符、右不接字母与
+# 下划线），`node` 命中 `/usr/bin/node`、`node server.js`、`node_modules` 不命中；
+# 右侧放行数字，`python3.11` 这类带版本后缀的可执行名仍命中。
+_TASK_CMDLINE_MARKERS = (
+    "node", "npm", "npx", "pnpm", "yarn", "vite", "jest", "vitest",
+    "pytest", "python", "opencode", "atomcode", "hermes", "codex",
+    "codearts", "dsh", "server.js",
+)
+_TASK_CMDLINE_RE = _re.compile(
+    r"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z_])"
+    % "|".join(_re.escape(m) for m in _TASK_CMDLINE_MARKERS))
+
+# /proc/<pid>/stat 中 comm 之后（state 起算）的字段下标，见 proc(5)。
+_STATE_FIELD, _PPID_FIELD, _PGID_FIELD, _STARTTIME_FIELD = 0, 1, 2, 19
+_STAT_TAIL_MIN_FIELDS = _STARTTIME_FIELD + 1
+
+# 进程 cwd 目录被删后，/proc/<pid>/cwd 返回「<path> (deleted)」。
+_DELETED_SUFFIX = " (deleted)"
+
+
+def dir_within(path: str, root: str) -> bool:
+    """path 是否落在 root 内（含 root 自身）。
+
+    cwd 目录被删后 readlink 值带 `` (deleted)`` 后缀，不剥掉的话真实路径比对恒失配，
+    恰好漏掉「目录已清、进程仍在」这个主场景——正是本特性要回收的形态。归属前缀比较
+    只此一处（收尾、逃逸反查、巡检同用），三份各写会随改动漂移。
+    """
+    def _norm(raw) -> str:
+        text = str(raw or "")
+        if text.endswith(_DELETED_SUFFIX):
+            text = text[:-len(_DELETED_SUFFIX)]
+        return os.path.realpath(text).rstrip(os.sep) if text else ""
+
+    real_root, real = _norm(root), _norm(path)
+    if not real_root or not real:
+        return False
+    return real == real_root or real.startswith(real_root + os.sep)
+
+
+def _proc_stat_tail(pid: int) -> list | None:
+    """取 /proc/<pid>/stat 里 comm 之后的字段：comm 可含空格与括号，只能从右括号起算。"""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            raw = f.read()
+        return raw[raw.rindex(b")") + 2:].decode("utf-8", "replace").split()
+    except Exception:
+        return None
+
+
+def proc_ppid(pid: int) -> int:
+    tail = _proc_stat_tail(pid)
+    try:
+        return int(tail[_PPID_FIELD]) if tail else 0
+    except Exception:
+        return 0
+
+
+def proc_pgid(pid: int) -> int | None:
+    try:
+        return os.getpgid(pid) if not _IS_WINDOWS else None
+    except Exception:
+        tail = _proc_stat_tail(pid)
+        try:
+            return int(tail[_PGID_FIELD]) if tail else None
+        except Exception:
+            return None
+
+
+def _proc_start_ticks(pid: int) -> int | None:
+    """进程启动时刻（开机后的时钟节拍）：pid 复用护栏，同一 pid 换了进程即变。"""
+    tail = _proc_stat_tail(pid)
+    try:
+        return int(tail[_STARTTIME_FIELD]) if tail and len(tail) > _STARTTIME_FIELD else None
+    except Exception:
+        return None
+
+
+def proc_alive(pid: int) -> bool:
+    """存活判定：僵尸态（Z/X）算已退出，它不再响应信号，等回收的是它的父进程。"""
+    if not pid or pid <= 0:
+        return False
+    tail = None if _IS_WINDOWS else _proc_stat_tail(pid)
+    if tail and tail[_STATE_FIELD] in ("Z", "X"):
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
         return True
     except Exception:
         return False
+
+
+def proc_cmdline(pid: int) -> str:
+    if _IS_WINDOWS:
+        return ""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
+def ancestor_pids(pid: int, limit: int = 64) -> set:
+    """pid 及其祖先链：宿主服务自身进程树靠它排除在回收范围外。"""
+    seen = set()
+    cur = int(pid or 0)
+    while 0 < cur and cur not in seen and len(seen) < limit:
+        seen.add(cur)
+        cur = proc_ppid(cur)
+    return seen
+
+
+def _live_pids() -> list:
+    try:
+        return [int(n) for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return []
+
+
+def _proc_snapshot() -> list:
+    """一次扫 /proc：每进程一条 {pid, state, ppid, pgid, cwd, cmdline, age, start}。
+
+    age 是存活秒数（starttime 节拍对 /proc/uptime）；读不出 starttime 或 uptime 时
+    为 None，回收侧据此放行而不是把老进程当新进程一直保留。start 是原始节拍，用于
+    升级信号前复核「仍是同一个进程」（pid 复用护栏）。
+    """
+    uptime = 0.0
+    hz = 0.0
+    if not _IS_WINDOWS:
+        try:
+            with open("/proc/uptime", "r") as f:
+                uptime = float(f.read().split()[0])
+            hz = float(os.sysconf("SC_CLK_TCK"))
+        except Exception:
+            uptime, hz = 0.0, 0.0
+    out = []
+    for pid in _live_pids():
+        tail = _proc_stat_tail(pid)
+        if not tail or len(tail) < _STAT_TAIL_MIN_FIELDS:
+            continue
+        try:
+            start = int(tail[_STARTTIME_FIELD])
+            age = max(0.0, uptime - start / hz) if uptime and hz else None
+            out.append({"pid": pid, "state": tail[_STATE_FIELD], "ppid": int(tail[_PPID_FIELD]),
+                        "pgid": int(tail[_PGID_FIELD]), "cwd": proc_cwd(pid),
+                        "cmdline": proc_cmdline(pid), "age": age, "start": start})
+        except Exception as e:
+            _log.debug(f"proc snapshot skip pid={pid}: {e}")
+            continue
+    return out
+
+
+def task_workspace_processes(workspace: str, exclude=None) -> dict:
+    """cwd 落在 workspace 内的存活进程：{pid: {cwd, cmdline, ppid, pgid, age}}。
+
+    executor 收尾与 sweeper 进程巡检都从这里取候选，归属口径只有这一个。cwd 读不到的
+    进程（其他用户、已退出）无从判定归属，跳过；exclude 传宿主服务自身进程树，回收
+    范围不含宿主。
+    """
+    if _IS_WINDOWS or not workspace:
+        return {}
+    skip = set(exclude or ())
+    out = {}
+    for info in _proc_snapshot():
+        pid = info["pid"]
+        if pid in skip or info["state"] in ("Z", "X") or not info["cwd"]:
+            continue
+        if not dir_within(info["cwd"], workspace):
+            continue
+        out[pid] = {k: info[k] for k in ("cwd", "cmdline", "ppid", "pgid", "age")}
+    return out
+
+
+def cmdline_has_task_marker(cmdline: str) -> bool:
+    """命令行是否带执行器 / 测试标记：判断父链已断的进程是不是任务残留。"""
+    return bool(cmdline) and bool(_TASK_CMDLINE_RE.search(cmdline.lower()))
+
+
+def escaped_process_pids(pid: int, *, workspace: str | None = None,
+                         snapshot: dict | None = None) -> list:
+    """必须逐个发信号的进程：killpg 覆盖不到的那部分。
+
+    子孙自行 setsid 就脱离目标进程组，SIGTERM 到不了；父链已断（父进程先退出、被
+    reparent 到 init）的连父子关系都查不到。两种都按归属判据反查：cwd 与目标相同
+    （workspace 缺省取目标进程 cwd），父链已断的还要命令行带执行器 / 测试标记——
+    同目录下人工开的 shell 与任务无关，不在此列。
+
+    目标是进程组组长时 killpg 覆盖整组，只需要组外的；不是组长时 killpg 会打到同组的
+    无关进程（宿主自身也可能在这个组里），信号只能逐个发，子孙全部算进来。
+    """
+    if _IS_WINDOWS or not pid or pid <= 0:
+        return []
+    snap = snapshot or {info["pid"]: info for info in _proc_snapshot()}
+    own = snap.get(pid) or {}
+    own_pgid = own.get("pgid")
+    group_leader = bool(own_pgid) and own_pgid == pid
+    children = {}
+    for cand, info in snap.items():
+        children.setdefault(info["ppid"], []).append(cand)
+    descendants = set()
+    frontier = [pid]
+    while frontier:
+        for child in children.get(frontier.pop(), ()):
+            if child != pid and child not in descendants:
+                descendants.add(child)
+                frontier.append(child)
+    escaped = {p for p in descendants if snap.get(p, {}).get("state") not in ("Z", "X")}
+    if group_leader:
+        escaped = {p for p in escaped if snap.get(p, {}).get("pgid") != own_pgid}
+    root = workspace or own.get("cwd") or ""
+    if root:
+        mine = ancestor_pids(os.getpid())
+        for cand, info in snap.items():
+            if cand in escaped or cand == pid or cand in mine:
+                continue
+            if info.get("state") in ("Z", "X"):
+                continue
+            if group_leader and info.get("pgid") == own_pgid:
+                continue
+            if not dir_within(info.get("cwd") or "", root):
+                continue
+            ppid = info.get("ppid") or 0
+            if ppid > 1 and ppid in snap:
+                continue
+            if cmdline_has_task_marker(info.get("cmdline") or ""):
+                escaped.add(cand)
+    return sorted(escaped)
+
+
+def _signal_targets(targets, sig: int, *, group_leader: bool = False, pgid: int | None = None,
+                    snap: dict | None = None) -> tuple[set, list]:
+    """给 targets 发同一信号，返回 (信号已送达的 pid 集合, 发送失败的 pid 列表)。
+
+    组长（收尾的 agent 由 start_new_session 创建，组长即自身）的目标是整组：killpg 覆盖
+    组内全部存活成员后，组内进程计入送达。不是组长时 killpg 会打到同组的无关进程（宿主
+    自身也可能在这个组里），只能逐个 os.kill。只有信号真的送出才计入送达——调用方据此
+    区分「已终止」与「已尝试」，失败单列而不是当成回收成功。
+    """
+    sent: set = set()
+    failed: list = []
+    if group_leader and pgid is not None:
+        try:
+            os.killpg(pgid, sig)
+        except Exception as e:
+            _log.warning(f"killpg pgid={pgid} sig={sig} failed: {e}")
+        else:
+            sent.update(p for p, info in (snap or {}).items()
+                        if info.get("pgid") == pgid and info.get("state") not in ("Z", "X"))
+    for cand in targets:
+        if cand in sent:
+            continue
+        try:
+            os.kill(cand, sig)
+        except Exception as e:
+            _log.warning(f"signal pid={cand} sig={sig} failed: {e}")
+            failed.append(cand)
+        else:
+            sent.add(cand)
+    return sent, failed
+
+
+def terminate_process_tree(pid: int, force: bool = False, *,
+                           grace_seconds: float | None = None,
+                           workspace: str | None = None) -> dict:
+    """两级终止 pid 进程树，返回本轮事实 {killed, escaped, failed, escalated}。
+
+    目标是进程组组长时 SIGTERM 发给整组，外加 cwd 反查出的组外逃逸进程；不是组长时信号
+    只能逐个发 pid 与子孙——对它 killpg 会打到同组的无关进程。宽限到点仍在的 SIGKILL
+    收敛并置 escalated。逃逸进程必须在发信号之前定下来：目标一退出父链就断，之后只能靠
+    命令行标记认，认不全。
+    grace_seconds 为 None 表示只发一次信号不等待，节奏交给调用方。
+    killed 只含信号确实送达的 pid；发送失败进 failed——回收计数以「已发信号」为准会高估。
+    """
+    facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
+    if not pid or pid <= 0:
+        return facts
+    if _IS_WINDOWS:
+        import subprocess as _sp
+        flags = ["/T", "/F"] if force else ["/T"]
+        try:
+            rc = _sp.run(["taskkill"] + flags + ["/PID", str(pid)],
+                         capture_output=True, timeout=10).returncode
+        except Exception:
+            return facts
+        if rc == 0:
+            facts["killed"] = [pid]
+        else:
+            facts["failed"] = [pid]
+        return facts
+    import signal as _sig
+    import time as _time
+    sig = _sig.SIGKILL if force else _sig.SIGTERM
+    snap = {info["pid"]: info for info in _proc_snapshot()}
+    pgid = (snap.get(pid) or {}).get("pgid")
+    group_leader = bool(pgid) and pgid == pid
+    facts["escaped"] = escaped_process_pids(pid, workspace=workspace, snapshot=snap)
+    # killpg 送达的对象可能不在 [pid]+escaped 名单: 对全组登记 starttime,
+    # 但不扩大信号名单——escalate 侧只对「登记过且仍同 start」的 survivor 升级。
+    _targets = [pid] + facts["escaped"]
+    _group_members = ({q for q in snap
+                       if pgid and (snap.get(q) or {}).get("pgid") == pgid}
+                      | set(_targets))
+    started = {p: (snap.get(p) or {}).get("start") for p in _group_members}
+    signalled, failed = _signal_targets(
+        _targets, sig, group_leader=group_leader, pgid=pgid, snap=snap)
+    facts["killed"] = sorted(signalled)
+    facts["failed"] = sorted(set(failed))
+    if force or grace_seconds is None or grace_seconds <= 0:
+        return facts
+    deadline = _time.monotonic() + float(grace_seconds)
+    survivors = [p for p in facts["killed"] if proc_alive(p)]
+    while survivors and _time.monotonic() < deadline:
+        _time.sleep(0.05)
+        survivors = [p for p in facts["killed"] if proc_alive(p)]
+    if not survivors:
+        return facts
+    # pid 复用护栏：宽限期内目标退出、pid 被无关进程复用时，不再按旧 pid 发 SIGKILL。
+    # 只有「发信号时登记过 start、且宽限后仍同一 start」的 survivor 才升级; 未登记的
+    # (本轮根本没发过信号的进程) 不进 escalate(组内成员不得因登记缺失被杀)。
+    escalate = [p for p in survivors if p in started and started[p] == _proc_start_ticks(p)]
+    if not escalate:
+        return facts
+    facts["escalated"] = True
+    # 组长本身退出/被复用时不再按组发 SIGKILL：pgid 同样可能已被无关进程占用。
+    required, escalate_failed = _signal_targets(
+        escalate, _sig.SIGKILL, group_leader=group_leader and pid in escalate,
+        pgid=pgid, snap=snap)
+    facts["killed"] = sorted(set(facts["killed"]) | required)
+    facts["failed"] = sorted(set(facts["failed"]) | set(escalate_failed))
+    return facts
+
+
+def kill_process_tree(pid: int, force: bool = False, *,
+                      grace_seconds: float | None = None,
+                      workspace: str | None = None) -> bool:
+    """单发信号终止进程树（含 cwd 反查的逃逸进程）。
+
+    grace_seconds 给定时升级为两级清理（SIGTERM → 宽限 → SIGKILL），语义见
+    terminate_process_tree；布尔返回值表示信号是否送达（进程已退出或无权发送为 False）。
+    """
+    return bool(terminate_process_tree(pid, force=force, grace_seconds=grace_seconds,
+                                       workspace=workspace)["killed"])
 
 
 def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
@@ -536,8 +889,7 @@ def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
                     continue
                 try:
                     pid = int(pid_str)
-                    proc_cwd_path = os.readlink(f"/proc/{pid}/cwd")
-                    if proc_cwd_path.startswith(cwd):
+                    if dir_within(proc_cwd(pid) or "", cwd):
                         pids.append(pid)
                 except Exception:
                     pass

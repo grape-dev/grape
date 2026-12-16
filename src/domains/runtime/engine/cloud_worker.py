@@ -1928,7 +1928,25 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         _result["sandbox_id"] = _sandbox_id_used
     else:
         _result = {"_error": "no done event", "sandbox_id": _sandbox_id_used}
-    return _result
+    return merge_skill_materialize_status(_result, task)
+
+
+def merge_skill_materialize_status(result, task):
+    """把技能物化降级事实并入云沙箱回传结果。
+
+    ``SkillMaterializer.materialize`` 只把降级写进入参 task dict（direct/worker 端
+    ``evt["_skill_materialize"]`` 是同一契约），而 CloudSandboxSink 这条路径的结果是
+    done 帧载荷 ``_result``——不回传，平台侧在会话结束后就答不出「本次执行技能是否
+    降级」。字段名与 scheduler 直发端的 ``skill_materialize_status`` 同名，读侧同一口径。
+    """
+    if not isinstance(result, dict):
+        return result
+    _mat = (task or {}).get("_skill_materialize") if isinstance(task, dict) else None
+    if not isinstance(_mat, dict) or not _mat.get("status"):
+        return result
+    result.setdefault("skill_materialize_status", str(_mat.get("status") or ""))
+    result.setdefault("skill_materialize", _mat)
+    return result
 
 
 async def _refresh_templates(client, config, runtime_ids=None):

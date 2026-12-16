@@ -17,9 +17,15 @@ from __future__ import annotations
 import os
 
 # Order matters: first match wins, so the user's own installs come first.
+# pnpm lands outside the npm prefix (corepack and `npm i -g pnpm` both write
+# ``~/.local/share/pnpm``), so a repo whose verification commands are
+# `pnpm <script>` gets "pnpm: not found" from an agent shell until this entry
+# exists — node/npm being on PATH does not imply pnpm is.
 USER_BIN_DIRS = (
     "~/.local/bin",
     "~/.local/npm-global/bin",
+    "~/.local/share/pnpm",
+    "~/.npm-global/bin",
     "~/.opencode/bin",
 )
 

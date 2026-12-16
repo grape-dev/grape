@@ -5796,6 +5796,8 @@ def rebase_engine_uids_by_anchor(c, anchor_rows: list) -> dict:
     幂等可重跑：uid 已是目标值时为 no-op。普通引擎行不在清单内则零影响。
     """
     from src.kernel.engine_uid import derive_engine_uid
+    # Issue #7041：uid 种子取 name 的 canonical 形（与注册/本机刷新写侧同一输入）
+    from src.domains.runtime.engine.instances import engine_uid_seed_name
     report = {"engines_rebased": 0, "skipped": 0, "pool_rows": 0, "capability_rows": 0,
               "task_rows": 0, "task_message_rows": 0,
               "devops_sessions": 0, "chat_sessions": 0}
@@ -5821,7 +5823,7 @@ def rebase_engine_uids_by_anchor(c, anchor_rows: list) -> dict:
             cred_id, name, scope, owner_id, host_name, old_uid = erow
             cred_uid = cred_uid_by_id.get(cred_id, "") if cred_id else ""
             new_uid = derive_engine_uid(
-                cred_uid, name or "", scope or "", owner_id or "", host_name or "",
+                cred_uid, engine_uid_seed_name(name or ""), scope or "", owner_id or "", host_name or "",
                 engine_type=str(row.get("engine_type") or ""),
                 provider_id=str(row.get("provider_id") or ""),
                 template_id=str(row.get("template_id") or ""),
@@ -5986,15 +5988,19 @@ def get_local_direct_runtime_id(name: str) -> int | None:
         return None
     if not name:
         return None
+    # Issue #7041（F8）：注册写把 name 收敛为 canonical，按名解析入口前置同一归一，
+    # 别名键（如 AISHELL）才能命中 canonical 存量行；不可解析值原样保留（fail-closed）。
+    from src.domains.runtime.engine.instances import normalize_engine_name
+    name = normalize_engine_name(name.strip()).lower()
     with db_lock:
         c = _mg_db.cursor()
         from src.kernel.domain_read import runtime_lib as _ru_lib_b84e88_f
         _ru_lib_b84e88 = _ru_lib_b84e88_f(foreign_only=True)
         if _ru_lib_b84e88 is not None:
-            row = _ru_lib_b84e88.read_one("agent_runtimes_b84e88", (name.strip().lower(),))
+            row = _ru_lib_b84e88.read_one("agent_runtimes_b84e88", (name,))
         else:
             # agent_runtimes 归运行域：具名查询（任意拓扑）
-            row = _rt.read_one_any("runtime_id_local_direct", (name.strip().lower(),))
+            row = _rt.read_one_any("runtime_id_local_direct", (name,))
         return row[0] if row else None
 
 def get_runtime_id_by_name(name: str, scope: str = "global", owner_id: str = "") -> int | None:
@@ -6013,7 +6019,10 @@ def get_runtime_id_by_name(name: str, scope: str = "global", owner_id: str = "")
         return None
     from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
     _skip_local = disable_recognize_local_engine()
-    name = name.strip().lower()
+    # Issue #7041（F8）：与注册写侧同源归一，别名键解析到 canonical 存量行；
+    # 不可解析值原样保留（fail-closed，不猜测）。
+    from src.domains.runtime.engine.instances import normalize_engine_name
+    name = normalize_engine_name(name.strip()).lower()
     with db_lock:
         c = _mg_db.cursor()
         from src.kernel.domain_read import runtime_lib as _ru_lib_145cfe_f

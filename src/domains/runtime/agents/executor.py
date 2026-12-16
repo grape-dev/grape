@@ -290,7 +290,9 @@ def _close_exec_scope(prev_scope):
     for proc in list(procs or ()):
         try:
             if proc.poll() is None:
-                _terminate_proc(proc, "stream-scope", grace_seconds=3)
+                # 流作用域收尾：本轮回合即将返回、调用方在等结果，宽限压到 3s
+                # 有意窄于 PROCESS_TERM_GRACE_SECONDS（任务收尾可以等落盘）。
+                _terminate_proc(proc, "stream-scope", grace_seconds=_STREAM_SCOPE_GRACE_SECONDS)
         except Exception:
             pass
         try:
@@ -320,11 +322,30 @@ def active_task_processes(backend: str, cwd: str) -> list:
                 and proc.poll() is None]
 
 
-def terminate_task_agents(backend: str, cwd: str) -> None:
+def terminate_task_agents(backend: str, cwd: str) -> dict:
+    """收尾作用域内的 agent 进程统一走两级清理，返回 killed/escaped/failed/escalated 汇总。"""
+    totals = {"killed": 0, "escaped": 0, "failed": 0, "escalated": 0}
     for proc in active_task_processes(backend, cwd):
-        _terminate_proc(proc, f"{backend} task cancellation", grace_seconds=3)
+        # 取消路径宽限压到 3s：取消是用户主动要求尽快停下，不走 PROCESS_TERM_GRACE_SECONDS。
+        facts = _terminate_proc(proc, f"{backend} task cancellation",
+                              grace_seconds=_CANCEL_GRACE_SECONDS) or {}
+        totals["killed"] += len(facts.get("killed") or ())
+        totals["escaped"] += len(facts.get("escaped") or ())
+        totals["failed"] += len(facts.get("failed") or ())
+        totals["escalated"] += 1 if facts.get("escalated") else 0
         _untrack_proc(proc)
+    if totals["killed"] or totals["escaped"] or totals["failed"]:
+        log.info(f"terminate_task_agents backend={backend} cwd={cwd}: "
+                 f"killed={totals['killed']} escaped={totals['escaped']} "
+                 f"failed={totals['failed']} escalated={totals['escalated']}")
+    return totals
 
+
+# 流级收尾/任务取消的窄宽限（有意窄于 PROCESS_TERM_GRACE_SECONDS：取消是用户主动
+# 要求尽快停下、流级收尾不必等落盘）。3 为策略性初值，无来源（同仓相邻取值同样
+# 无测量）：<undecided: 流作用域/取消路径收尾时长的 P95 实测>。
+_STREAM_SCOPE_GRACE_SECONDS = 3
+_CANCEL_GRACE_SECONDS = 3
 
 def terminate_active_agents(grace_seconds: int = 5):
     """服务停机时终止所有运行中的 agent 子进程（opencode 等）。
@@ -628,67 +649,53 @@ def _redact(text, tokens):
     return result
 
 
-def _terminate_proc(proc, label: str = "", grace_seconds: float = 10.0):
-    """优雅终止 agent 进程树。
+def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -> dict:
+    """两级终止 agent 进程树，返回本轮事实 {killed, escaped, failed, escalated}。
 
-    流程：SIGTERM 整个进程组 → 等待 ≤ grace_seconds → 超时 SIGKILL 兜底 → proc.wait() 确认回收。
-    agent 子进程由 start_new_session=True 放入独立进程组，killpg 可连带清理其 fork 出的
-    node/git/shell 等孙进程，避免残留。Windows 使用 taskkill /T /F 终止整个进程树。
+    SIGTERM 覆盖进程组与 cwd 反查出的逃逸孙进程（自行 setsid 后 killpg 收不到），宽限
+    到点仍未退出即 SIGKILL 收敛；随后 proc.wait() 确认回收。Windows 使用 taskkill /T /F
+    终止整个进程树，杀不掉则抛 RuntimeError。
+    grace_seconds 缺省取 os_adapter.TERM_GRACE_SECONDS（与 sweeper 巡检同一个配置项），
+    调用方显式传值时以传入值为准——短收尾路径（流作用域 / 任务取消）用更窄的宽限。
     """
+    facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
     if proc.poll() is not None:
-        return
-    from src.domains.runtime.engine.os_adapter import is_windows, kill_process_tree
+        return facts
+    from src.domains.runtime.engine.os_adapter import (
+        TERM_GRACE_SECONDS, is_windows, terminate_process_tree)
+    if grace_seconds is None:
+        grace_seconds = TERM_GRACE_SECONDS
     if is_windows():
         # Killing only the npm/.cmd launcher can leave the native CLI and tools
         # running. Use the owned PID and wait for its process tree to be killed.
-        if not kill_process_tree(proc.pid, force=True) and proc.poll() is None:
+        facts = terminate_process_tree(proc.pid, force=True)
+        if not facts.get("killed") and proc.poll() is None:
             raise RuntimeError(f"{label}: failed to terminate process tree pid={proc.pid}")
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             log.warning(f"{label} process tree pid={proc.pid} still alive 5s after taskkill")
-        return
-    pgid = None
-    if hasattr(os, "getpgid"):
-        try:
-            pgid = os.getpgid(proc.pid)
-        except Exception:
-            pgid = None
-    try:
-        if pgid is not None:
-            os.killpg(pgid, signal.SIGTERM)
-        else:
-            proc.terminate()
-        try:
-            proc.wait(timeout=grace_seconds)
-            log.info(f"{label} terminated gracefully (SIGTERM)")
-            return
-        except subprocess.TimeoutExpired:
-            pass
-    except Exception:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-    # 兜底：强制杀死整个进程组
-    try:
-        if pgid is not None:
-            os.killpg(pgid, signal.SIGKILL)
-        else:
-            proc.kill()
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+        return facts
+    facts = terminate_process_tree(
+        proc.pid, grace_seconds=grace_seconds,
+        workspace=getattr(proc, "_grape_cwd", "") or None)
     try:
         proc.wait(timeout=5)
     except Exception:
         pass
-    log.warning(f"{label} force killed (SIGKILL) after grace {grace_seconds}s")
+    _killed = len(facts.get("killed") or ())
+    _escaped = len(facts.get("escaped") or ())
+    _failed = len(facts.get("failed") or ())
+    if facts.get("escalated"):
+        log.warning(f"{label} force killed (SIGKILL) after grace {grace_seconds}s: "
+                    f"killed={_killed} escaped={_escaped} failed={_failed}")
+    else:
+        log.info(f"{label} terminated gracefully (SIGTERM): "
+                 f"killed={_killed} escaped={_escaped} failed={_failed}")
+    return facts
 
 
-def _safe_terminate(proc, label: str = "", grace_seconds: float = 10.0) -> bool:
+def _safe_terminate(proc, label: str = "", grace_seconds: float | None = None) -> bool:
     """容错版 _terminate_proc：终止失败只记日志，不向上抛。
 
     Windows 下 taskkill /T /F 失败会抛 RuntimeError（_terminate_proc 新语义）。
@@ -2453,7 +2460,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     log.warning(f"{label}{backend.name} no output for {_silent_window:.0f}s"
                                 f"(extend_total={_silent_extend_total:.0f}s, "
                                 f"reason={_silence_reason}), terminating")
-                    # 先 SIGTERM 给 agent 收尾窗口（_terminate_proc 内部 grace_seconds=10 等待优雅退出）
+                    # 先 SIGTERM 给 agent 收尾窗口（_terminate_proc 缺省走 os_adapter.TERM_GRACE_SECONDS 的宽限）
                     # 终止失败不吞掉 done 事件：收尾窗口照常走，失败原因进 errors
                     if not _safe_terminate(proc, f"{label}{backend.name}"):
                         _record_error(f"{backend.name} terminate failed", synthetic=True)
@@ -3434,6 +3441,25 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 cwd = "/tmp"
         except Exception:
             cwd = "/tmp"
+
+    # Issue #6889：仓库自声明的 E2E/前端验收 env——云沙箱的仓在箱内，宿主侧只能经
+    # 沙箱文件接口读；合并进 proc_env 后随 ACP 放行清单与 run_command env 下发给
+    # agent 及其拉起的 webServer 子进程。声明文件可选，缺文件按无声明处理。
+    def _read_declaration(path: str) -> str:
+        exists = getattr(sandbox, "file_exists", None)
+        if callable(exists):
+            try:
+                if not exists(path):
+                    return ""
+            except Exception as _exists_err:  # noqa: BLE001 - 探存在失败则直接尝试读
+                log.debug(f"{label}declaration exists probe failed: {_exists_err}")
+        return sandbox.read_file(path)
+
+    try:
+        from src.domains.runtime.engine.task_env_declaration import apply_declared_env
+        apply_declared_env(proc_env, cwd, label=label, read_text=_read_declaration)
+    except Exception as _declared_err:
+        log.warning(f"{label}repo declared env skipped: {_declared_err}")
 
     # 构建 agent 命令——职责下沉到 backend（build_remote_invocation）
     # opencode/codearts: 命令行传 prompt，无 stdin

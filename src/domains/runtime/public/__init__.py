@@ -2167,6 +2167,8 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
         # Issue #646：engine_uid 派生轨道（UUIDv5 按自然键确定性派生，幂等防 id 漂移）；
         # 旧库缺列时整段 uid 逻辑降级跳过（与 legacy 双读路径一致）。
         from src.kernel.engine_uid import derive_engine_uid
+        # Issue #7041：uid 种子 = name 的 canonical 形，与注册写侧/重派生迁移同一输入。
+        from src.domains.runtime.engine.instances import engine_uid_seed_name
         _uid_ready = False
         try:
             c.execute("SELECT engine_uid FROM agent_runtimes LIMIT 1")
@@ -2178,7 +2180,7 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
             if not name:
                 continue
             names.append(name)
-            _engine_uid = derive_engine_uid("", name, scope, owner_id, host_name)
+            _engine_uid = derive_engine_uid("", engine_uid_seed_name(name), scope, owner_id, host_name)
             _ls = _json.dumps(a.get("local_skills") or [], ensure_ascii=False)
             _detail = a.get("local_skills_detail")
             _detail_json = _json.dumps(_detail, ensure_ascii=False) if _detail is not None else ""
@@ -2252,6 +2254,13 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                         log.debug(f"upsert_local_runtimes probe threshold columns skipped: {_eplo}")
                 if _uid_ready:
                     # Issue #646：uid 派生轨道写回（UPDATE 路径）
+                    # Issue #7041：种子取 canonical name 后，别名行本轮的派生值会与
+                    # 存量 uid 不同 → 先按映射改绑引用轨道再覆盖，避免孤儿引用。
+                    _prev = c.execute("SELECT engine_uid FROM agent_runtimes WHERE id=?",
+                                      (rid,)).fetchone()
+                    _prev_uid = (_prev[0] or "") if _prev else ""
+                    if _prev_uid and _prev_uid != _engine_uid:
+                        rebase_engine_uid_references(c, _prev_uid, _engine_uid)
                     c.execute("UPDATE agent_runtimes SET engine_uid=? WHERE id=?",
                               (_engine_uid, rid))
                 # Issue #3396 后续：本机发现的 UPDATE 分支原先不补角色行 —— 引擎一旦
@@ -2615,8 +2624,10 @@ _READ_QUERIES: dict[str, str] = {
     "skill_21ba32": "SELECT id, skill_name, agent_type, description, scope, owner_id, file_path, category_id FROM skill WHERE skill_name=%s AND scope='repo' AND owner_id=%s AND is_active=1 LIMIT 1",
     "skill_9f2ee7": "SELECT skill_name, scope, owner_id, agent_type, category_id FROM skill WHERE id=%s AND is_active=1",
     "skill_f41425": "SELECT skill_name, owner_id, skill_path, scope FROM skill WHERE id=%s AND is_active=1",
-    "skill_ded9f4": "SELECT id, skill_name, display_name, description, agent_type, category_id FROM skill WHERE is_active=1 AND scope='official' ORDER BY agent_type, skill_name",
-    "skill_4e3919": "SELECT id, skill_name, display_name, description, agent_type, category_id FROM skill WHERE is_active=1 AND scope='official' AND (skill_name=%s OR display_name=%s) ORDER BY skill_name",
+    # Issue #6989：skills search 覆盖 repo/user 档（MySQL 方言版，与 _ANY_QUERIES 同名键
+    # 逐字同列同序）。授权由调用侧 `_skill_read_access` 逐行判定。
+    "skill_scope_exact": "SELECT id, skill_name, display_name, description, agent_type, category_id, scope, owner_id, created_by FROM skill WHERE is_active=1 AND scope IN ('official','repo','user') AND (skill_name=%s OR display_name=%s) ORDER BY CASE scope WHEN 'official' THEN 0 WHEN 'repo' THEN 1 ELSE 2 END, skill_name",
+    "skill_scope_all": "SELECT id, skill_name, display_name, description, agent_type, category_id, scope, owner_id, created_by FROM skill WHERE is_active=1 AND scope IN ('official','repo','user') ORDER BY CASE scope WHEN 'official' THEN 0 WHEN 'repo' THEN 1 ELSE 2 END, agent_type, skill_name",
     "skill_43d037": "SELECT id, skill_name, display_name, description, agent_type, skill_path, file_path, scope, owner_id, content_hash FROM skill WHERE agent_type=%s AND is_active=1 AND scope='official' ORDER BY id",
     "skill_652318": "SELECT id FROM skill WHERE skill_name=%s AND scope='user' AND owner_id=%s",
     "skill_311fe3": "SELECT id, owner_id FROM skill WHERE skill_name=%s AND scope='user' AND is_active=1 LIMIT 1",
@@ -3791,13 +3802,22 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credentials_name_device": (
         "SELECT name, device_name FROM runtime_credentials WHERE id=?"),
     "skill_exists_active": "SELECT 1 FROM skill WHERE id=? AND is_active=1",
-    "skill_official_exact": (
-        "SELECT id, skill_name, display_name, description, agent_type, category_id FROM skill "
-        "WHERE is_active=1 AND scope='official' AND (skill_name=? OR display_name=?) "
-        "ORDER BY skill_name"),
-    "skill_official_all": (
-        "SELECT id, skill_name, display_name, description, agent_type, category_id FROM skill "
-        "WHERE is_active=1 AND scope='official' ORDER BY agent_type, skill_name"),
+    # Issue #6989：skills search 的取数覆盖 repo/user 档。授权不在语句里写第二套归属
+    # 规则——调用侧逐行过 `_skill_read_access`（repo 档即 `_skill_repo_readable`），
+    # 这里只负责把判定所需的 scope/owner_id/created_by 随行取回。official 行排最前，
+    # 保持「按名精确命中官方」的既有结果顺序。
+    "skill_scope_exact": (
+        "SELECT id, skill_name, display_name, description, agent_type, category_id, "
+        "scope, owner_id, created_by FROM skill "
+        "WHERE is_active=1 AND scope IN ('official','repo','user') "
+        "AND (skill_name=? OR display_name=?) "
+        "ORDER BY CASE scope WHEN 'official' THEN 0 WHEN 'repo' THEN 1 ELSE 2 END, skill_name"),
+    "skill_scope_all": (
+        "SELECT id, skill_name, display_name, description, agent_type, category_id, "
+        "scope, owner_id, created_by FROM skill "
+        "WHERE is_active=1 AND scope IN ('official','repo','user') "
+        "ORDER BY CASE scope WHEN 'official' THEN 0 WHEN 'repo' THEN 1 ELSE 2 END, "
+        "agent_type, skill_name"),
     "skill_official_summary_rows": (
         "SELECT id, skill_name, description, summary FROM skill "
         "WHERE is_active=1 AND scope='official' ORDER BY agent_type, skill_name"),
@@ -4367,6 +4387,13 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credentials_codearts_tasks_rows": (
         "SELECT device_name, name, codearts_tasks_residual_dirs,"
         " codearts_tasks_residual_bytes, last_seen_at"
+        " FROM runtime_credentials WHERE status != 'revoked'"),
+    # ── 节点进程 orphan 巡检计数（insight/observability/proc_orphan.py；Issue #6887）──
+    # 同 #4445/#5370：worker 无 /metrics 端点 → 心跳落库是唯一通路；控制面 scrape 时按
+    # host 采样转 grape_node_proc_orphan_* 序列。last_seen_at 供 insight 侧做时效判定。
+    "runtime_credentials_proc_orphan_rows": (
+        "SELECT device_name, name, proc_orphan_removed_total, proc_orphan_kept_total,"
+        " proc_orphan_escalated_total, proc_orphan_failed_total, last_seen_at"
         " FROM runtime_credentials WHERE status != 'revoked'"),
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"

@@ -109,9 +109,14 @@ _OTHER_INTERPS = frozenset({"python", "python2", "python3", "pypy", "pypy3",
                             "perl", "node", "ruby"})
 # 启动器：可带绝对路径（`/usr/bin/env`、`/usr/bin/sudo`），也包含 QA 复审新发现的
 # `command` / `busybox`，否则 `curl | command bash`、`curl | busybox sh` 仍放行。
+# 本清单是启动器词的单一事实源：agents/command_paths.py 从这里 import，供首命令词
+# 定位与后台启动器包装判定共用，新增启动器只改这一处。
+# `timeout` 不在此列——它的时长参数是无 `-` 前缀的位置参数，本模块的选项跳值机制
+# 覆盖不了，加入会把 `timeout 300 python3 x` 的命令词误判成 `300`；后台判定侧的
+# 包装集合在 command_paths 里单独补它，其带值选项见下方 `-k` / `-s` 条目。
 _LAUNCHER_WORDS = frozenset({
     "sudo", "env", "nohup", "time", "nice", "setsid", "ionice", "exec", "xargs",
-    "command", "busybox", "stdbuf", "unbuffer", "flock",
+    "command", "busybox", "stdbuf", "unbuffer", "flock", "builtin",
 })
 _LAUNCHER_VALUE_OPTS = {
     "sudo": frozenset({"-u", "--user", "-g", "--group", "-p", "--prompt", "-c",
@@ -125,6 +130,9 @@ _LAUNCHER_VALUE_OPTS = {
     "stdbuf": frozenset({"-i", "-o", "-e"}),
     "exec": frozenset({"-a"}),
     "flock": frozenset({"-w", "-E", "-c"}),
+    # timeout 的带值选项：本模块自身不消费（timeout ∉ _LAUNCHER_WORDS），
+    # 供 command_paths 的后台判定侧跳过其取值。
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
 }
 _SUBST_FETCH_RE = re.compile(r"(?:\$\(|`)[^`)]*(?:curl|wget|fetch|aria2c)\b")
 _ASSIGN_SUBST_RE = re.compile(r"^\s*([a-z_][a-z0-9_]*)\s*=\s*\$\(?\s*")

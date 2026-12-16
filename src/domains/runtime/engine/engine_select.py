@@ -100,7 +100,11 @@ def known_engine_types() -> list:
     except Exception as e:
         log.warning(f"known_engine_types: dynamic query failed, fallback to defaults: {e}")
         rows = []
-    names = {str(r[0]).strip().lower() for r in rows if str(r[0] or "").strip()}
+    # Issue #7041（F8）：值域与注册写侧同源——别名拼写归一到 canonical 再去重，
+    # 同一引擎的不同拼写行只产出一个值域项。不可解析值原样保留（fail-closed）。
+    from src.domains.runtime.engine.instances import normalize_engine_name
+    names = {normalize_engine_name(str(r[0]).strip()).lower()
+             for r in rows if str(r[0] or "").strip()}
     return sorted(names) if names else sorted(_DEFAULT_ENGINE_TYPES)
 
 

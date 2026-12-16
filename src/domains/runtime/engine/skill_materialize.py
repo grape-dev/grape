@@ -26,7 +26,29 @@ TMP_PREFIX = ".tmp"
 
 FALLBACK_FILENAME = "FALLBACK.md"
 
+# 技能入口文件名：物化是否可用的判据与写入顺序都以它为准（两条物化路径同一常量）。
+SKILL_MD_FILENAME = "SKILL.md"
+
+# 任务载荷里「内容在 OBS、不内联」的引用标记（派发侧对 file_path 非空的技能只存
+# {"<skill>": {"__obs_key__": <对象键>}}）。标记本身不是文件：当成内容落盘只会写出
+# 一份没有 SKILL.md 的目录，并把物化误报为成功。
+OBS_REF_KEY = "__obs_key__"
+
 _CROSS_SKILL_LOGGED: set = set()
+
+
+def split_obs_reference(files) -> tuple[dict, str]:
+    """把一个技能的 files 拆成 ``(可落盘内容, OBS 对象键)``。
+
+    两种载荷形态共存：全量内容 ``{rel: content}``、引用标记
+    ``{"__obs_key__": key}``。混合载荷按内容落盘并同时返回对象键，调用方可优先
+    用键取原始 zip（含二进制）。非法/空载荷返回 ``({}, "")``。
+    """
+    if not isinstance(files, dict):
+        return {}, ""
+    key = str(files.get(OBS_REF_KEY) or "").strip()
+    content = {rel: body for rel, body in files.items() if rel != OBS_REF_KEY}
+    return content, key
 
 def _extract_cross_skill_prefix(ref: str, skill_name: str) -> str:
     head = ref.split("references/", 1)[0]
@@ -45,17 +67,25 @@ def _rmtree_safe(path: str):
         pass
 
 def parse_skill_md_references(skill_md_path: str, skill_name: str = "") -> list:
-    refs = []
     skill_name = (skill_name
                   or os.path.basename(os.path.dirname(os.path.abspath(skill_md_path)))
                   or "").strip()
-    skipped = 0
     try:
         with open(skill_md_path, "r", encoding="utf-8", errors="ignore") as f:
             text = f.read()
     except Exception:
-        return refs
-    for m in re.finditer(r"(?:([\w.-]+)/)?(references/[\w./-]+\.[\w]+)", text):
+        return []
+    return parse_skill_md_references_text(text, skill_name)
+
+def parse_skill_md_references_text(skill_md_text: str, skill_name: str = "") -> list:
+    """从 SKILL.md 正文解析它声明的 references（给出文本的入口，避免先落盘再校验）。
+
+    同一条解析规则服务两条物化路径：引擎侧读到文件后调它，云沙箱侧此时内容还在
+    内存 dict 里——「SKILL.md 引用的 reference 是否都到位」只能有一份判据。
+    """
+    refs = []
+    skipped = 0
+    for m in re.finditer(r"(?:([\w.-]+)/)?(references/[\w./-]+\.[\w]+)", skill_md_text or ""):
         prefix = m.group(1) or ""
         r = m.group(2).strip()
         if not r:
@@ -66,7 +96,7 @@ def parse_skill_md_references(skill_md_path: str, skill_name: str = "") -> list:
         if r not in refs:
             refs.append(r)
     if skipped and skill_name:
-        key = f"{skill_name}:{skill_md_path}"
+        key = f"{skill_name}:{skipped}"
         if key not in _CROSS_SKILL_LOGGED:
             _CROSS_SKILL_LOGGED.add(key)
             _log.info(f"[skill] skipped {skipped} cross-skill refs for skill {skill_name}")
@@ -237,6 +267,38 @@ def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str
         _rmtree_safe(tmp_dir)
         return False, f"local skill materialize failed: {e}"
 
+def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "",
+                               skill_dir: str = "") -> str:
+    """降级说明正文（FALLBACK.md 与 prompt Notice 共用的单一来源）。
+
+    内容面向「读不到 SKILL.md 的调用方」：说明这不是技能内容、失败阶段与可读原因、
+    本地目录位置，并给出权威取回命令。
+
+    正文只断言「目录里没有可读的技能内容」这一条：写 FALLBACK 的两处都在技能目录
+    没有 SKILL.md 时才落笔（`write_skill_fallback` 的存在守卫、沙箱侧 `_degrade`
+    见到已落地的 SKILL.md 就跳过）。SKILL.md 已落地但声明的 references 缺席时目录里
+    有可读正文，沙箱侧改由 prompt notice 说明它不可照做（见 `_degrade_notice`）。
+    """
+    dst = os.path.join(skill_dir, skill_name) if skill_dir and skill_name else skill_dir
+    return (
+        "# Skill Materialization Fallback Notice\n\n"
+        "This is NOT a SKILL.md - it is a degraded-delivery notice (Issue #607).\n"
+        "Skill materialization failed and this directory has no skill content.\n\n"
+        f"- Skill name: {skill_name}\n"
+        f"- Failed stage: {stage or 'unknown'}\n"
+        f"- Failure reason: {reason or 'unknown'}\n"
+        f"- Local directory: {dst or 'unknown'}\n\n"
+        "## How to recover\n\n"
+        "Look the skill up by name, then read it by the id the lookup returns:\n\n"
+        f"    grape skills search --q {skill_name} --json-out      # -> skill_id\n"
+        "    grape skills detail --skill_id <skill_id> --json-out # -> SKILL.md content\n\n"
+        "(`--skill` on `skills detail` is an alias of `--skill_id`, so a name passed\n"
+        "there returns 404; the search step resolves the name to the id.) Then follow\n"
+        "the retrieved SKILL.md instructions. This matches the [Skill Materialization\n"
+        "Notice] in the task prompt, which names the same lookup path.\n"
+    )
+
+
 def write_skill_fallback(skills_root: str, skill_name: str,
                          reason: str = "", stage: str = "") -> bool:
     if not skill_name:
@@ -246,21 +308,7 @@ def write_skill_fallback(skills_root: str, skill_name: str,
         if os.path.isfile(os.path.join(dst, "SKILL.md")):
             return False
         os.makedirs(dst, exist_ok=True)
-        content = (
-            "# Skill Materialization Fallback Notice\n\n"
-            "This is NOT a SKILL.md - it is a degraded-delivery notice (Issue #607).\n"
-            "Skill materialization failed and this directory has no skill content.\n\n"
-            f"- Skill name: {skill_name}\n"
-            f"- Failed stage: {stage or 'unknown'}\n"
-            f"- Failure reason: {reason or 'unknown'}\n"
-            f"- Local directory: {dst}\n\n"
-            "## How to recover\n\n"
-            "Fetch the authoritative skill content with:\n\n"
-            f"    grape skills detail --skill {skill_name}\n\n"
-            "(or call the platform skills API), then follow the retrieved SKILL.md\n"
-            "instructions. This matches the [Skill Materialization Notice] in the\n"
-            "task prompt, which refers to the same `grape skills detail` path.\n"
-        )
+        content = skill_fallback_notice_text(skill_name, reason, stage, skills_root)
         with open(os.path.join(dst, FALLBACK_FILENAME), "w", encoding="utf-8") as f:
             f.write(content)
         _log_fallback.warning(

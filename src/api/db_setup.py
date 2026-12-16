@@ -9618,6 +9618,8 @@ def _migration_646_backfill_uids(conn=None) -> dict:
     - 大表（agent_tasks/task_messages）按 id 游标分批（每批 1000），失败下次续跑。
     """
     from src.kernel.engine_uid import derive_engine_uid, new_credential_uid
+    # Issue #7041：uid 种子取 name 的 canonical 形（与注册/本机刷新写侧同一输入）。
+    from src.domains.runtime.engine.instances import engine_uid_seed_name
     conn = conn if conn is not None else db
     # 三库模式：这些表归 runtime 域，本进程（mgmt）库里没有它们。DDL 已被归属守卫
     # 跳过，回填同样由 runtime 域进程负责——这里不抛错、直接收敛，避免「不盖章」。
@@ -9665,7 +9667,7 @@ def _migration_646_backfill_uids(conn=None) -> dict:
                 {"id": rid, "kept_id": natural_key_seen[key], "name": name})
             _warn(f"agent_runtimes 自然键重复行 id={rid}（保留 id={natural_key_seen[key]}）: {name}")
             continue
-        uid = derive_engine_uid(cred_uid, name or "", scope or "", owner_id or "", host_name or "")
+        uid = derive_engine_uid(cred_uid, engine_uid_seed_name(name or ""), scope or "", owner_id or "", host_name or "")
         c.execute("UPDATE agent_runtimes SET engine_uid=? WHERE id=?", (uid, rid))
         natural_key_seen[key] = rid
         uid_by_id[rid] = uid
@@ -10386,6 +10388,8 @@ def _migration_1011_backfill_rederive_engine_uids(conn=None) -> dict:
     - 对账报告落盘（tag=1011，幂等：文件每次执行覆盖重写为最新对账结果）。
     """
     from src.kernel.engine_uid import derive_engine_uid
+    # Issue #7041：uid 种子取 name 的 canonical 形（与注册/本机刷新写侧同一输入）
+    from src.domains.runtime.engine.instances import engine_uid_seed_name
     from src.domains.mgmt.user.db import rebase_engine_uid_references
     # agent_runtimes / runtime_credentials 归 runtime 域：三库模式下预检与改绑都必须
     # 在该域连接上做（mgmt 连接里没有这两张表 → 预检恒判「锚列未建成」→ 永不盖章）
@@ -10421,7 +10425,7 @@ def _migration_1011_backfill_rederive_engine_uids(conn=None) -> dict:
         report["engines_total"] += 1
         _cred_uid = (cred_uid or "") or cred_uid_by_id.get(cred_id or 0, "")
         new_uid = derive_engine_uid(
-            _cred_uid, name or "", scope or "", owner_id or "", host_name or "",
+            _cred_uid, engine_uid_seed_name(name or ""), scope or "", owner_id or "", host_name or "",
             engine_type=engine_type or "", provider_id=provider_id or "",
             template_id=template_id or "", provider_uid=provider_uid or "",
             template_uid=template_uid or "")
@@ -13383,6 +13387,26 @@ register_migration(
     fn=_fn_codearts_tasks_metrics_columns,
     domains=("runtime",),
     post_check=_post_codearts_tasks_metrics_columns,
+)
+
+# Issue #6887（PR #3848 架构守护 A13）：进程 orphan 巡检计数列。巡检默认 on、每台 worker
+# 都在做破坏性回收，计数只落日志=跨节点不可聚合、无法设阈值；按 #4445/#5370 同型改心跳
+# 落库，insight 转 grape_node_proc_orphan_*{host} 序列。
+# 取号：202612160002 已被 worker-instances-table（#6759）、202612160003 已被
+# cloud-sandboxes-state-refresh-index（#4809）占用；202612160004 与 #6789
+# pr-failure-disposition 撞号被迁移守卫测试拦截(architecture-gate BLOCKED),
+# 顺延取未占用号 202612160006(架构闸复审发现, 2026-12-16)。
+from src.domains.runtime.migrations.proc_orphan_metrics_columns import (
+    add_proc_orphan_metrics_columns as _fn_proc_orphan_metrics_columns,
+    verify_proc_orphan_metrics_columns as _post_proc_orphan_metrics_columns,
+)
+register_migration(
+    version="202612160006",
+    name="issue6887-proc-orphan-metrics-columns",
+    kind="safe",
+    fn=_fn_proc_orphan_metrics_columns,
+    domains=("runtime",),
+    post_check=_post_proc_orphan_metrics_columns,
 )
 
 # ===== Issue #4374：节点磁盘容量列（水位指标 / claim 派发预检）=====
