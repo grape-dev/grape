@@ -1,3 +1,5 @@
+import { isRepoManaged } from './repos-managed.js'
+
 // 列表展示次序在数据载入时固化，点击星标只改状态不改位置。
 //
 // 若比较器直接读行上的 is_favorite，点击后该行立即跳到关注组首位，
@@ -28,10 +30,10 @@ export function compareReposForDisplay(a, b, favoriteOrder, identity) {
   const fb = favoriteOf(b, favoriteOrder, identity)
   if (fa.favorite !== fb.favorite) return fa.favorite ? -1 : 1
   if (fa.favorite && fb.favorite && fa.at !== fb.at) return fa.at < fb.at ? 1 : -1
-  // Issue #7037：排序口径与卡片主结论一致——托管行存在即「已托管」，
-  // 用 is_hosted（=凭据齐备）会把待修复仓排到未托管区，与徽标矛盾。
-  const ha = a.in_managed === true || (a.in_managed === undefined && a.is_hosted)
-  const hb = b.in_managed === true || (b.in_managed === undefined && b.is_hosted)
+  // Issue #7037：排序口径与卡片主结论一致——共用 lib/repos-managed 的判定，
+  // 不在这里各写一份兜底（原先本文件只认 is_hosted，卡片认 is_joined || is_hosted）。
+  const ha = isRepoManaged(a)
+  const hb = isRepoManaged(b)
   const pa = ha ? 2 : a.is_joined ? 1 : 0
   const pb = hb ? 2 : b.is_joined ? 1 : 0
   if (pa !== pb) return pb - pa

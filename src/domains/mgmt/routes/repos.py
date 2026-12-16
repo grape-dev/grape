@@ -4909,8 +4909,10 @@ def _resolve_repo_action_key(owner: str, repo_name: str, provider: str,
 
     _owner = _strip_provider_prefix(owner or "")
     if not _owner or not repo_name:
-        raise HTTPException(status_code=400, detail={"code": 400,
-                                                     "message": "无效的仓库标识"})
+        # 与兄弟路径（rehost / webhook 动作）同一契约：400 必须带 error_code，
+        # 前端才有键可本地化，否则英文界面回退成后端中文原文。
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_KEY_INVALID", "message": "无效的仓库标识"})
     if provider or repo_key:
         _rk = resolve_managed_repo_key(_owner, repo_name,
                                        provider=provider, repo_key=repo_key)

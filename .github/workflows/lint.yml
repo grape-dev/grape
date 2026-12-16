@@ -110,6 +110,9 @@ jobs:
           # Issue #7037: 半截托管只留感叹号信标；设置页「仓库接入」缺失清单 +
           # 重建 webhook / 生成验签密钥 / 用我的账号重新托管三动作。断言改回即红。
           node tests/js/test_issue_7037_half_hosted_beacon.js
+          # Issue #7037 CS1-14：「是否已托管」判定收进 lib/repos-managed.js，
+          # 卡片/排序/工作台三处共用；任一处置回本地兜底即红。
+          node tests/js/test_issue_7037_repo_managed_single_source.js
           # Issue #6830: 删除确认弹窗隐藏态不得被点击穿透，居中定位与呼吸动画生效。
           node tests/js/test_issue_6830_del_pop_visibility.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"

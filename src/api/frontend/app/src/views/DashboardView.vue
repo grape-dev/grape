@@ -1646,6 +1646,7 @@ import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
 import { pluginsEnabled } from '../lib/features.js'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
+import { isRepoManaged } from '../lib/repos-managed.js'
 import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
 import {
   linkedRepoDisplayName,
@@ -5551,9 +5552,8 @@ function loadCredentialHint() {
         rows.find(function (r) {
           return r.full_name === fullName
         })
-      // 存在性读 in_managed（is_hosted 是「凭据齐备」，半截托管仓为 false）。
-      const managed = !!row && (row.in_managed === true
-        || (row.in_managed === undefined && (row.is_joined === true || row.is_hosted === true)))
+      // 存在性判定与卡片/排序共用同一实现（lib/repos-managed）。
+      const managed = isRepoManaged(row)
       // 缺项读全量 missing（兼容字段 credential_missing 只覆盖「webhook 已建」那一段）。
       const incomplete = !!(row && ((row.missing || []).length
         || (row.credential_missing_fields || []).length || row.credential_missing))

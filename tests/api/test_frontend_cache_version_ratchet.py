@@ -21,10 +21,10 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '238',
+        'all-views.css': '239',
         'api.js': '46',
         'app.css': '15',
-        'app.js': '356',
+        'app.js': '357',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -157,7 +157,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('238', '83e7edfc1c6d5b63')
+ALL_VIEWS = ('239', 'ed761026eec45adc')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -181,6 +181,28 @@ def _all_views_fingerprint() -> str:
         h.update(s.read_bytes())
         h.update(b"\0")
     return h.hexdigest()[:16]
+
+
+# app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
+# 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
+# 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
+APP_JS = ('357', 'edf5735dd526951e')
+
+
+def _app_js_fingerprint() -> str:
+    import hashlib
+    return hashlib.sha256((SHELL / "js" / "app.js").read_bytes()).hexdigest()[:16]
+
+
+def test_app_js_content_bound_to_version():
+    href = re.search(r"app\.js\?v=(\d+)", (SHELL / "index.html").read_text(encoding="utf-8"))
+    assert href, "index.html 未以 ?v= 引用 app.js"
+    actual = (href.group(1), _app_js_fingerprint())
+    assert actual == APP_JS, (
+        f"app.js 内容/版本与登记不符：页面 ?v={actual[0]} 指纹={actual[1]}，"
+        f"登记 ?v={APP_JS[0]} 指纹={APP_JS[1]}——改了 shell/js/app.js 就必须 bump "
+        f"index.html 的 app.js?v=，并同步更新本文件 APP_JS 与 FROZEN（同一次提交）"
+    )
 
 
 def test_all_views_css_content_bound_to_version():

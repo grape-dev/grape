@@ -137,7 +137,7 @@ import { repoKeyOf, providerFromRepoKey } from '../lib/repo-provider.js'
 // initialTab prop: 'gitcode'(默认) | 'llm'（仓库级 LLM 凭据子页签，#settings/llm 深链入口）。
 import { computed, onMounted, ref } from 'vue'
 import LlmCredManager from './LlmCredManager.vue'
-import { BROKEN_PUSH_HEALTH, PUSH_HEALTH } from '../lib/credential-health.js'
+import { BROKEN_PUSH_HEALTH, CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 
 const G = globalThis
 
@@ -267,7 +267,8 @@ const verifyClass = computed(() => (verifyOk.value === false ? 'sv__verify--dang
 // ── Issue #7037：仓库接入缺失清单 + 三个补全动作 ──
 const actionRunning = ref(false)
 const hostStatus = computed(() => String((data.value && data.value.host_status) || ''))
-const adminRequired = computed(() => hostStatus.value === 'admin_required')
+const adminRequired = computed(
+  () => hostStatus.value === CREDENTIAL_HOST_STATUS.ADMIN_REQUIRED)
 const missingFields = computed(() => {
   // Issue #7037：优先用全量 missing（webhook 未创建也算缺项）；老接口只回
   // credential_missing_fields（要求 webhook 已建），保留兜底。

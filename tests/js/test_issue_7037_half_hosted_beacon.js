@@ -151,7 +151,8 @@ check('修复只暴露一个按钮，两步编排在同一个动作里', functio
 
 check('需管理员授权在设置页显性呈现', function () {
   const fn = funcBody(SETTINGS, 'adminRequired');
-  assert.ok(/admin_required/.test(fn), '应识别后端终态 admin_required');
+  assert.ok(/CREDENTIAL_HOST_STATUS\.ADMIN_REQUIRED/.test(fn),
+    '应识别后端终态（用 credential-health 的常量，不写裸字面量）');
   assert.ok(SETTINGS.includes("t('settings.host.admin_required')"), '应有需授权文案');
 });
 
@@ -200,7 +201,11 @@ check('主结论按「托管行存在」判定，半截托管不再渲染成未�
   assert.ok(/status_credential_(expired|denied)/.test(title),
     '失效态要有自己的说明文案，不能套「凭据未补全」');
   const managed = funcBody(VIEW, 'isManaged');
-  assert.ok(/in_managed/.test(managed), '主结论应以 in_managed 为准');
+  // CS1-14：判定本体在 lib/repos-managed.js（in_managed 为权威），视图只保留别名。
+  assert.ok(/isRepoManaged/.test(managed), '主结论必须复用 lib 的单一判定');
+  const LIB = fs.readFileSync(
+    path.join(ROOT, 'src/api/frontend/app/src/lib/repos-managed.js'), 'utf8');
+  assert.ok(/in_managed/.test(LIB), '判定本体须以 in_managed 为准');
   assert.ok(VIEW.includes('filter((r) => isManaged(r))'),
     '统计与「只看已托管」过滤同口径');
 });

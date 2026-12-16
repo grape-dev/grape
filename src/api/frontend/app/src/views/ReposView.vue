@@ -500,6 +500,7 @@
 // (app.js/scene-market/templates cross-call). Templates tab renders the TemplatesView child.
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
+import { isRepoManaged } from '../lib/repos-managed.js'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { consumeReposBind, stashCurrentRepo } from '../lib/repos-bind-handoff.js'
@@ -1105,13 +1106,9 @@ function hostAndSelect(r, event) {
 // missing 表达（感叹号信标跳设置页补）。
 //   in_managed=true  → 徽标「已托管」
 //   in_managed=false → 徽标「未托管」+ 主按钮「加入并托管」
-function isManaged(r) {
-  if (!r) return false
-  if (r.in_managed === true) return true
-  // 老接口无 in_managed 字段时按 is_joined / is_hosted 兜底（改革前 is_hosted 语义）。
-  if (r.in_managed === undefined) return r.is_joined === true || r.is_hosted === true
-  return false
-}
+// 判定本体在 lib/repos-managed.js（与排序、工作台提示同一实现），这里只做本地别名，
+// 免得三处各写一份兜底又写岔。
+const isManaged = isRepoManaged
 function repoStatusClass(r) {
   if (!isManaged(r)) return 'project-card-status-none'
   return isHalfHosted(r) ? 'project-card-status-stale' : 'project-card-status-hosted'

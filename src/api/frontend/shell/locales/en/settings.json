@@ -136,7 +136,7 @@
     "err_webhook_action_failed": "The action did not complete. Retry later; if it keeps failing, re-host with a repository administrator account.",
     "err_repo_moved": "The repository was renamed or transferred. Re-host it at its new address.",
     "err_repo_deleted": "The repository was deleted upstream; hosting cannot be repaired.",
-    "err_repo_key_invalid": "Invalid repository identifier; expected the form \\\"owner/repo\\\".",
+    "err_repo_key_invalid": "Invalid repository identifier; expected the form 'owner/repo'.",
     "err_not_repo_owner": "Another account hosts this repository; its owner or a platform administrator must act.",
     "err_credential_token_rejected": "The PAT bound to this account expired or was revoked. Re-bind a valid PAT in Settings first.",
     "err_credential_permission_denied": "The PAT bound to this account has no access to this repository. Re-authorize or add the account as a collaborator, then retry.",

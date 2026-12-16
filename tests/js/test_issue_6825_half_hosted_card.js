@@ -51,10 +51,15 @@ function cardBlock() {
   return VIEW.slice(a, b);
 }
 
-check('主结论按托管行存在判定（isManaged / in_managed）', function () {
+check('主结论按托管行存在判定（isManaged → lib/repos-managed 的 in_managed）', function () {
+  // CS1-14：判定本体收进 lib/repos-managed.js，视图只保留别名；这里同时确认
+  // 别名没被换成本地重新实现（否则又会出现三处兜底口径不一致）。
   const managed = funcBody('isManaged');
   assert.ok(managed, '应有 isManaged 单一判定');
-  assert.ok(/in_managed/.test(managed), 'isManaged 必须以 in_managed 为准');
+  assert.ok(/isRepoManaged/.test(managed), 'isManaged 必须复用 lib/repos-managed');
+  const LIB = fs.readFileSync(
+    path.join(ROOT, 'src/api/frontend/app/src/lib/repos-managed.js'), 'utf8');
+  assert.ok(/in_managed/.test(LIB), 'lib 判定必须以 in_managed 为准');
   const text = funcBody('repoStatusText');
   assert.ok(/isManaged\(r\)/.test(text), '徽标文本必须走 isManaged');
   assert.ok(!/r\.is_hosted/.test(text), '徽标不得再用 is_hosted（=凭据齐备）当主结论');
