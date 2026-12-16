@@ -51,7 +51,7 @@
 需要「待复核结案积压量 P95」测量。SCAN LIMIT 是单轮 SQL 扫描的候选行上限，
 应 >= _PENDING_RECHECK_SWEEP_LIMIT 且覆盖正常积压水位。测量前保留默认 200 条。
 
-## DELIVERY_VERIFY_ATTEMPTS
+## DEFAULT_DELIVERY_VERIFY_ATTEMPTS
 
 | 属性 | 值 |
 |------|-----|
@@ -66,6 +66,24 @@
 ### undecided
 
 需要「交付核实超时的可接受墙钟 + 重试带来的命中收益」测量。超时是「查询未完成」
-而非「无 PR」，一次重试给短暂网络抖动留余地；最坏耗时 ≈ 次数 × 超时，而超时默认
-15s 本身亦为 `<undecided>`（`DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS`）。测量前
-保留默认 2 次，env 非法值回退默认。
+而非「无 PR」，重试给短暂网络抖动留余地；最坏耗时 ≈ 次数 × 超时，而超时默认
+15s 本身亦为 `<undecided>`（`DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS`，独立登记于
+下表）。测量前保留默认 2 次，env 非法值回退默认、低于下限按 1 次夹紧。
+
+## DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS
+
+| 属性 | 值 |
+|------|-----|
+| 文件 | `src/domains/runtime/engine/delivery_verify.py` |
+| 变量 | `DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS` |
+| 代码默认 | `15.0`（秒） |
+| 环境变量 | `GRAPE_DELIVERY_VERIFY_TIMEOUT_SECONDS` |
+| 配置文件 | 未接入 |
+| CLI flag | 未接入 |
+| 运行时覆盖 | 未接入 |
+
+### undecided
+
+需要「托管平台大规模仓库的 PR 查询耗时分布」测量。超时是「查询未完成」而非
+「无 PR」，单次尝试的墙钟上限用于不长时间占用收尾请求线程；测量前保留默认 15s，
+env 非法值回退默认。

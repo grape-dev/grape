@@ -44,6 +44,8 @@ import logging
 import os
 import threading
 
+from src.kernel.env_values import env_int
+
 log = logging.getLogger("devops-bot")
 
 # 默认启用交付核实的工作流（skill 名，大小写不敏感）。
@@ -199,14 +201,8 @@ def _verify_timeout_seconds() -> float:
 
 
 def _verify_attempts() -> int:
-    raw = (os.environ.get(ENV_DELIVERY_VERIFY_ATTEMPTS) or "").strip()
-    if not raw:
-        return DEFAULT_DELIVERY_VERIFY_ATTEMPTS
-    try:
-        val = int(float(raw))
-    except (TypeError, ValueError):
-        return DEFAULT_DELIVERY_VERIFY_ATTEMPTS
-    return val if val >= 1 else DEFAULT_DELIVERY_VERIFY_ATTEMPTS
+    return env_int(ENV_DELIVERY_VERIFY_ATTEMPTS, DEFAULT_DELIVERY_VERIFY_ATTEMPTS,
+                   minimum=1)
 
 
 def _pr_numbers(prs) -> list:
@@ -390,7 +386,7 @@ def _find_delivery_prs_now(repo_key: str, issue_number: int):
 
 
 def find_delivery_prs(repo_key: str, issue_number: int):
-    """按原需求编号查关联 PR（带墙钟超时 + 超时单次重试）。
+    """按原需求编号查关联 PR（带墙钟超时，超时按 ``GRAPE_DELIVERY_VERIFY_ATTEMPTS`` 重试）。
 
     Returns:
         ``(prs, error)``：``error`` 非空 = 查询未成功；其中前缀为

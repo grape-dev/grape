@@ -200,9 +200,26 @@ class TestTimeoutDegradesNotFails:
         monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_ATTEMPTS, "3")
         assert dv._verify_attempts() == 3
         monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_ATTEMPTS, "0")
-        assert dv._verify_attempts() == dv.DEFAULT_DELIVERY_VERIFY_ATTEMPTS
-        monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_ATTEMPTS, "not-a-number")
-        assert dv._verify_attempts() == dv.DEFAULT_DELIVERY_VERIFY_ATTEMPTS
+        assert dv._verify_attempts() == 1
+        for raw in ("not-a-number", "inf", "1e999"):
+            monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_ATTEMPTS, raw)
+            assert dv._verify_attempts() == dv.DEFAULT_DELIVERY_VERIFY_ATTEMPTS, raw
+
+    def test_attempts_inf_falls_back_end_to_end(self, monkeypatch):
+        monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_TIMEOUT, "0.05")
+        monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_ATTEMPTS, "inf")
+        calls = {"n": 0}
+
+        def _slow(repo_key, issue_number):
+            calls["n"] += 1
+            time.sleep(0.2)
+            return [], ""
+
+        monkeypatch.setattr(dv, "_find_delivery_prs_now", _slow)
+        prs, err = dv.find_delivery_prs(REPO, 13722)
+        assert prs == []
+        assert err.startswith(dv.DELIVERY_QUERY_TIMEOUT_MARKER), err
+        assert calls["n"] == dv.DEFAULT_DELIVERY_VERIFY_ATTEMPTS, calls
 
     def test_genuine_query_error_still_fail_closed(self, monkeypatch):
         monkeypatch.setattr(

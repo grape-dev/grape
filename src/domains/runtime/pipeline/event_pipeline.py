@@ -1799,7 +1799,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             _snapshot_env["GRAPE_SOUL_HASH"] = soul_pseudo_key(evt.get("_soul") or "")
         # Issue #6299：快照带任务 id，worker/executor 契约告警可按 task_id 回溯。
         _snapshot_env["GRAPE_TASK_ID"] = task_id
-    except Exception as _env_e:  # noqa: BLE001 - 装配失败仍进入注入闸门，漏基址则阻断
+    except Exception as _env_e:  # noqa: BLE001 - 装配失败仍进入注入闸门，漏基址且非 degraded 才阻断
         log.warning(f"create_direct_task: env snapshot assemble failed task={task_id}: {_env_e}")
         _snapshot_env = {}
     try:
