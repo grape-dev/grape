@@ -150,6 +150,65 @@ def test_serial_session_holder_is_annotated_not_alerted():
     assert wc.SIGNAL_MARKER not in errors
 
 
+def test_serial_marker_not_rewritten_when_holder_unchanged():
+    """CS4-02 回归：同一占槽者的后续扫描轮跳过重复 UPDATE（写放大治理）。
+
+    机制：holder 未变且已留痕 → _mark_serial 直接跳过；占槽者换人才再写。
+    注：首轮留痕会把 serial_wait_since 刷新到墙钟，后续轮次 waited 会先被
+    min_age(默认 120s) 卫语句跳过——本用例显式把 min_age 调到 0 让每轮都进
+    holder 判定，验证写放大治理本身。
+    """
+    _mk_task("t_4471_holder", status="running", seconds_ago=9000,
+             started_at=_iso(8000), issue_session_id="iss-4471")
+    _mk_task("t_4471_waiter", status="queued", seconds_ago=6000,
+             issue_session_id="iss-4471")
+    assert _sweep(["t_4471_waiter"], min_age_seconds=0) == 0
+    before = _task_row("t_4471_waiter")[1] or ""
+    assert wc.SERIAL_MARKER in before
+    # 第二轮（holder 未变）：errors 逐字不变, 证明零重复写
+    assert _sweep(["t_4471_waiter"], min_age_seconds=0) == 0
+    assert _task_row("t_4471_waiter")[1] == before
+    # 换占槽者（旧 holder 终态, 新 holder 接棒）→ 重新留痕+刷新基线
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE agent_tasks SET status='completed' WHERE id='t_4471_holder'")
+        db.commit()
+    _mk_task("t_4471_holder2", status="running", seconds_ago=3000,
+             started_at=_iso(2000), issue_session_id="iss-4471")
+    assert _sweep(["t_4471_waiter"], min_age_seconds=0) == 0
+    after = _task_row("t_4471_waiter")[1] or ""
+    assert after != before and "t_4471_holder2" in after
+
+
+def test_sweep_scan_respects_limit():
+    """单轮候选行数上限回归（db_lock 持有时长封顶）。
+
+    机制：扫描 SQL 带 ORDER BY created_at LIMIT sweep_limit()；超过上限的任务
+    留到下一轮。默认 200, env WAITING_CLAIM_SWEEP_LIMIT 可覆盖。
+    """
+    import os
+    old = os.environ.get("WAITING_CLAIM_SWEEP_LIMIT")
+    os.environ["WAITING_CLAIM_SWEEP_LIMIT"] = "2"
+    try:
+        for i in range(4):
+            _mk_task(f"t_4471_lim{i}", status="queued", seconds_ago=3600 + i)
+        rows = wc.sweep_waiting_claim_once(task_ids=[], min_age_seconds=120)
+        # LIMIT=2 → 本轮只扫 2 行（无兄弟占槽, 4 行都会越阈值发信号, 但只前 2 行）
+        assert rows == 2
+        left = [f"t_4471_lim{i}" for i in range(4)
+                if wc.SIGNAL_MARKER in (_task_row(f"t_4471_lim{i}")[1] or "")]
+        assert len(left) == 2
+        # 下一轮把剩余行扫完
+        os.environ["WAITING_CLAIM_SWEEP_LIMIT"] = "200"
+        rows2 = wc.sweep_waiting_claim_once(task_ids=[], min_age_seconds=120)
+        assert rows2 == 2
+    finally:
+        if old is None:
+            os.environ.pop("WAITING_CLAIM_SWEEP_LIMIT", None)
+        else:
+            os.environ["WAITING_CLAIM_SWEEP_LIMIT"] = old
+
+
 def test_serial_holder_falls_back_to_agent_session_id():
     """issue_session_id 为空的任务按 agent_session_id 判串行占槽（#3635 同一把尺子）。"""
     _mk_task("t_4471_ag_holder", status="running", seconds_ago=9000,

@@ -41,7 +41,12 @@ from src.domains.runtime.engine.queue_timeline import (
 
 DEFAULT_MIN_AGE_SECONDS = 120
 
-#: 空闲引擎判定阈值（``idle_runtimes`` / ``waiting_while_idle`` 的「空闲多久算 idle」）。
+#: 单轮候选行数上限。无独立 DSN 的部署形态下整轮扫描持 ``db_lock``（见
+#: ``cleanup._sweep_cursor``），队列堆积时无上限会让持锁时长随队列深度线性爬升、
+#: 挤压同一把锁上的认领路径。上限封顶单轮持锁，超出部分下一轮再扫（ oldest 优先）。
+DEFAULT_SWEEP_LIMIT = 200
+
+#: 空闲引擎判定阈值（``idle_runtimes`` / ``waiting_while_idle`` 的「空闲多久算 idle``）。
 #: 与 900s/600s 同一批数值：同取 #3635/#5360 的 900s 量级；env 可覆盖。
 DEFAULT_IDLE_THRESHOLD_SECONDS = 900
 
@@ -71,6 +76,11 @@ def _env_int(name: str, default: int) -> int:
 def sweep_enabled() -> bool:
     """扫描开关（默认开；只告警不判死，因此默认开启无杀死风险）。"""
     return _env_flag("WAITING_CLAIM_SWEEP", True)
+
+
+def sweep_limit() -> int:
+    """单轮候选行数上限（env ``WAITING_CLAIM_SWEEP_LIMIT``，默认 200）。"""
+    return _env_int("WAITING_CLAIM_SWEEP_LIMIT", DEFAULT_SWEEP_LIMIT)
 
 
 def fail_enabled() -> bool:
@@ -141,25 +151,52 @@ def serial_holder(cursor, task_id: str) -> str | None:
     return _session_serial_holder(cursor, task_id)
 
 
+def _holder_changed(errors_text: str, holder: str) -> bool:
+    """占槽者是否相对上次留痕发生变化（或从未留痕）——决定是否值得再写一轮。
+
+    只认**最新一条** SERIAL 留痕里的 holder：历史轮次的旧 holder 名会一直残留在
+    errors 文本里，全文包含匹配会把「已换人」误判成「未变化」。
+    """
+    marker = SERIAL_MARKER
+    idx = errors_text.rfind(marker)
+    if idx < 0:
+        return True
+    tail = errors_text[idx + len(marker):]
+    end = len(tail)
+    for sep in ("，", "(", "（", ";", ";"):
+        _e = tail.find(sep)
+        if _e >= 0:
+            end = min(end, _e)
+    return tail[:end].strip() != str(holder)
+
+
 def _mark_serial(cursor, task_id: str, holder: str, commit=None,
-                 reset_baseline: bool = True) -> bool:
+                 reset_baseline: bool = True,
+                 holder_changed: bool = True) -> bool:
     """同会话串行占槽留痕（不改状态、不发信号、不告警）。幂等。
 
     ``reset_baseline=True`` 时把 queued 任务的 ``serial_wait_since`` 刷新到当前时刻，
     与 service ``_mark_waiting_serialized_session`` 的 #3635 口径一致：兄弟终态后
     **重新计时**，避免「合法串行等待数小时后兄弟一结束就立刻误报 900s 越界」。
+
+    ``holder_changed=False``（同一占槽者的后续扫描轮）时跳过基线刷新——每轮无条件
+    UPDATE 是纯写放大（CS4-02）：重新计时的语义只需要「基线不早于 holder 存在的
+    时间」，holder 未变时基线仍有效。
     """
+    if not holder_changed:
+        return False
     _now = _now_iso()
     try:
         row = cursor.execute(
             "SELECT errors FROM agent_tasks WHERE id=? AND status IN ('queued','dispatched')",
             (task_id,)).fetchone()
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"waiting_claim: serial-mark read failed for {task_id}: {e}")
         return False
     if not row:
         return False
     errors = row[0] or ""
-    if SERIAL_MARKER in errors:
+    if SERIAL_MARKER in errors and not holder_changed:
         if reset_baseline:
             _refresh_serial_baseline(cursor, task_id, _now, commit=commit)
         return False
@@ -331,15 +368,20 @@ def sweep_waiting_claim_once(*, cursor_factory=None, commit=None,
         with factory() as c:
             cols = _has_column(c, "agent_tasks", "serial_wait_since")
             serial_sel = "serial_wait_since" if cols else "''"
+            # LIMIT 封顶单轮候选行数（无独立 DSN 时整轮持 db_lock, 见模块头注释）;
+            # ORDER BY created_at 让最老任务优先, 超出部分下一轮再扫。
             sql = ("SELECT id, status, created_at, " + serial_sel + ", started_at, "
                    "runtime_session_id, agent_type, repo_key, "
                    "runtime_id, event_seq, errors FROM agent_tasks "
                    "WHERE status IN ('queued','dispatched') "
-                   "AND (started_at IS NULL OR started_at='')")
+                   "AND (started_at IS NULL OR started_at='') ")
             params: tuple = ()
             if ids:
                 sql += f" AND id IN ({','.join('?' * len(ids))})"
                 params = tuple(ids)
+            # LIMIT 封顶单轮候选行数（无独立 DSN 时整轮持 db_lock, 见模块头注释）;
+            # ORDER BY created_at 让最老任务优先, 超出部分下一轮再扫。
+            sql += " ORDER BY created_at LIMIT " + str(sweep_limit())
             try:
                 rows = c.execute(sql, params).fetchall()
             except Exception as e:  # noqa: BLE001
@@ -364,7 +406,11 @@ def sweep_waiting_claim_once(*, cursor_factory=None, commit=None,
                     wait_timeout_seconds=_t, no_session_timeout_seconds=_ns,
                     serialized=bool(holder))
                 if phase == PHASE_SERIAL_SESSION:
-                    _mark_serial(c, tid, holder, commit=commit)
+                    # CS4-02 写放大治理：只在该轮「首次留痕」或「占槽者变化」时落库,
+                    # 同一 holder 的后续轮次跳过 UPDATE(此前每轮都刷 serial_wait_since,
+                    # 长串行任务 × 扫描轮次 = 无界重复写, 且全部发生在 db_lock 持有期内)。
+                    _mark_serial(c, tid, holder, commit=commit,
+                                 holder_changed=_holder_changed(errors or "", holder))
                     continue
                 if not breached or phase not in (PHASE_WAITING_CLAIM, PHASE_CLAIMED_NO_SESSION):
                     continue
