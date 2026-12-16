@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import socket
 import threading
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
+from src.kernel.log_dedupe import WindowDeduper
 from src.kernel.owner_db import owner_db
 from src.domains.runtime.engine.backend_capability import (
     BLOCKING_STATUSES,
@@ -39,6 +42,81 @@ CAPACITY_COOLDOWN_MAX_SECONDS = max(
 #: 容量类失败原因前缀：调用方（service.fail_task）经既有 note_backend_failure 入口
 #: 打标记，不改签名；此处据此选独立冷却时长。
 CAPACITY_REASON_PREFIX = "capacity:"
+
+# Issue #6708：探活失败按 host+engine+reason 归因限流。冷却到期不等于需要再喊一次
+# ——同一原因在一个更宽的观察窗口内只完整告警一次，其余只累计计数；窗口内仍照常
+# 刷新状态/递增 strikes，摘流行为不变。
+PROBE_WARN_DEDUPE_SECONDS = max(
+    1.0, float(os.environ.get("PROBE_WARN_DEDUPE_SECONDS", "1800")))
+_PROBE_WARN_DEDUPER = WindowDeduper(PROBE_WARN_DEDUPE_SECONDS)
+_PROBE_REASON_LOCK = threading.Lock()
+_PROBE_REASON_COUNTS: dict[str, int] = {}
+_PROBE_REASON_SUPPRESSED = 0
+
+# ``eio`` 只按独立 token 匹配：裸子串会命中文案里恰好含 e/i/o 连写的无关片段
+# （引擎名、路径段等），误归 disk_io_error。
+_EIO_TOKEN_RE = re.compile(r"(^|[^a-z0-9])eio([^a-z0-9]|$)")
+
+
+def _host_id() -> str:
+    try:
+        return (socket.gethostname() or "").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def classify_probe_failure_reason(reason: str) -> str:
+    """把探活/执行失败文案归一为可归因 reason（容量类优先）。"""
+    text = str(reason or "").strip().lower()
+    if not text:
+        return "other"
+    if ("no space left" in text or "enospc" in text
+            or "errno 28" in text or "没有空间" in text):
+        return "enospc"
+    if ("disk quota" in text or "edquot" in text or "errno 122" in text):
+        return "edquot"
+    if ("disk i/o error" in text or "input/output error" in text
+            or "errno 5 " in text or "errno 5:" in text
+            or _EIO_TOKEN_RE.search(text)):
+        return "disk_io_error"
+    return "other"
+
+
+def probe_failure_metrics_snapshot() -> dict:
+    """按 reason 的探活失败计数（随心跳上报；结构化 metric 归因用）。"""
+    with _PROBE_REASON_LOCK:
+        counts = dict(_PROBE_REASON_COUNTS)
+        suppressed = int(_PROBE_REASON_SUPPRESSED)
+    counts["suppressed"] = suppressed
+    return {"probe_failure_reason_counts": json.dumps(counts, ensure_ascii=False, sort_keys=True)}
+
+
+def _emit_probe_warning(level: str, event: str, runtime_id: int, engine: str,
+                        reason: str, tail: str) -> bool:
+    """按 host+engine+reason 去重输出探活 WARNING；被折叠时只累计计数并返回 False。"""
+    global _PROBE_REASON_SUPPRESSED
+    reason_class = classify_probe_failure_reason(reason)
+    key = f"{_host_id()}|{engine or '-'}|{reason_class}"
+    with _PROBE_REASON_LOCK:
+        _PROBE_REASON_COUNTS[reason_class] = _PROBE_REASON_COUNTS.get(reason_class, 0) + 1
+    decision = _PROBE_WARN_DEDUPER.note(key)
+    if not decision.emit_full:
+        with _PROBE_REASON_LOCK:
+            _PROBE_REASON_SUPPRESSED += 1
+        log.info(
+            f"{event}_SUPPRESSED: runtime_id={runtime_id} engine={engine} "
+            f"reason_class={reason_class} folded={decision.folded} "
+            f"metric=grape_engine_probe_failure_total{{reason={reason_class}}}")
+        return False
+    if decision.folded:
+        log.warning(
+            f"{event}_FOLDED: {decision.folded} duplicate probe failure(s) suppressed "
+            f"in prior window (engine={engine} reason_class={reason_class})")
+    getattr(log, level)(
+        f"{event}: runtime_id={runtime_id} engine={engine} {tail} "
+        f"reason_class={reason_class} "
+        f"metric=grape_engine_probe_failure_total{{reason={reason_class}}}")
+    return True
 
 
 def _now_iso() -> str:
@@ -160,12 +238,13 @@ def observe_capability(c, runtime_id: int, status: str, reason: str = "",
                     "backend_checked_at=?, circuit_open_until=?, circuit_fail_count=?, "
                     "circuit_half_open=0 WHERE id=?",
                     (status, reason, checked_at, _until, _strikes, runtime_id))
-                log.warning(
-                    f"ENGINE_BACKEND_DEGRADED: runtime_id={runtime_id} engine={name} "
+                _emit_probe_warning(
+                    "warning", "ENGINE_BACKEND_DEGRADED", runtime_id, name, reason,
                     f"reason={str(reason)[:240]} strikes={_strikes} cooldown={_cooldown}s "
                     f"circuit_open_until={_until} (excluded from claiming until cooldown ends)")
                 _audit(c, runtime_id, name, "backend_degraded",
                        {"reason": str(reason)[:500], "strikes": _strikes,
+                        "reason_class": classify_probe_failure_reason(reason),
                         "cooldown_seconds": _cooldown, "circuit_open_until": _until})
             else:
                 # 已有冷却窗口在飞：只刷新原因，不重复计数/告警，也不缩短窗口
@@ -202,8 +281,8 @@ def _open_circuit_in_tx(c, runtime_id: int, reason: str = "") -> dict:
         "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, backend_checked_at=?, "
         "healthy=0, circuit_open_until=?, circuit_fail_count=?, circuit_half_open=0 WHERE id=?",
         (STATUS_UNAVAILABLE, reason, checked_at, until, fail_count, runtime_id))
-    log.warning(
-        f"ENGINE_BACKEND_CIRCUIT_OPEN: runtime_id={runtime_id} engine={name} "
+    _emit_probe_warning(
+        "warning", "ENGINE_BACKEND_CIRCUIT_OPEN", runtime_id, name, reason,
         f"reason={str(reason)[:240]} fail_count={fail_count} cooldown={cooldown}s "
         f"circuit_open_until={until}")
     _audit(c, runtime_id, name, "backend_circuit_open",
@@ -391,3 +470,11 @@ def reset_cross_engine_for_tests() -> None:
         _CROSS_ENGINE_SEEN.clear()
         _CROSS_ENGINE_TOTAL = 0
         _CROSS_ENGINE_SUPPRESSED = 0
+
+
+def reset_probe_warn_dedupe_for_tests() -> None:
+    global _PROBE_REASON_SUPPRESSED
+    _PROBE_WARN_DEDUPER.reset()
+    with _PROBE_REASON_LOCK:
+        _PROBE_REASON_COUNTS.clear()
+        _PROBE_REASON_SUPPRESSED = 0

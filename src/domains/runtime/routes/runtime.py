@@ -1003,6 +1003,17 @@ class HeartbeatBody(BaseModel):
     # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
     codearts_tasks_residual_dirs: int | None = None
     codearts_tasks_residual_bytes: float | None = None
+    # Issue #6708：opencode 共享状态库治理指标（口径同 acp_state_db_*，恒随完整心跳写回；
+    # 列由注册式迁移 202612140001 补齐，缺失时 UPDATE 1054 会断整条心跳）。
+    opencode_state_db_bytes: float = 0.0
+    opencode_state_db_wal_bytes: float = 0.0
+    opencode_state_db_total_bytes: float = 0.0
+    opencode_state_db_growth_bytes: float = 0.0
+    opencode_state_db_cleanup_counts: str = ""
+    opencode_state_db_bytes_freed_total: float = 0.0
+    opencode_state_db_cleanup_failed_total: int = 0
+    # Issue #6708：引擎探活失败归因计数（本地 claimer 在 worker 进程内探活、随心跳上报）。
+    probe_failure_reason_counts: str = ""
     log_lines: list[LogLineBody] = []
     probe_results: dict = {}
 
@@ -1685,6 +1696,18 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _ca_val is not None:
                 _set.append(f"{_ca_col}=?")
                 _vals.append(_ca_val)
+        # Issue #6708：opencode 状态库 + 探活失败归因指标（口径同 acp：模型字段恒有
+        # 默认值，随心跳一并写回；列由注册式迁移 202612140001 补齐）。
+        for _oc_col, _oc_val in (("opencode_state_db_bytes", body.opencode_state_db_bytes),
+                                 ("opencode_state_db_wal_bytes", body.opencode_state_db_wal_bytes),
+                                 ("opencode_state_db_total_bytes", body.opencode_state_db_total_bytes),
+                                 ("opencode_state_db_growth_bytes", body.opencode_state_db_growth_bytes),
+                                 ("opencode_state_db_cleanup_counts", body.opencode_state_db_cleanup_counts),
+                                 ("opencode_state_db_bytes_freed_total", body.opencode_state_db_bytes_freed_total),
+                                 ("opencode_state_db_cleanup_failed_total", body.opencode_state_db_cleanup_failed_total),
+                                 ("probe_failure_reason_counts", body.probe_failure_reason_counts)):
+            _set.append(f"{_oc_col}=?")
+            _vals.append(_oc_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
         if body.runtime_ids:
