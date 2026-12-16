@@ -223,7 +223,8 @@ def _seed_task(issue_id="#347", skill="sre-check", agent_type="sre"):
             "event_seq, started_at, errors, attempts) "
             "VALUES (?,?,?,?,?,?, 'x', '', '{}', '{}', ?, ?, ?, ?, NULL, 1)",
             (TASK_ID, "sess-" + TASK_ID, 7, RK, agent_type, "running", skill, issue_id,
-             SEQ_BASE + 1, _iso_ago(900)))
+             # Issue #6792：sre 属长耗时档（默认阈值 2400s），静默须越过该阈值才触发重派。
+             SEQ_BASE + 1, _iso_ago(3000)))
         c.execute("DELETE FROM events WHERE seq=?", (SEQ_BASE + 1,))
         c.execute(
             "INSERT INTO events (seq, repo_key, event_type, agent_type, status, summary, result) "
@@ -233,7 +234,7 @@ def _seed_task(issue_id="#347", skill="sre-check", agent_type="sre"):
         c.execute(
             "INSERT INTO task_messages (task_id, seq, type, content, created_at) "
             "VALUES (?, 1, 'text', 'noop', ?)",
-            (TASK_ID, _iso_ago(900)))
+            (TASK_ID, _iso_ago(3000)))
         db.commit()
 
 

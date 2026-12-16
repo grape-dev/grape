@@ -446,11 +446,11 @@
 
     <!-- ═══ 清空对话气泡确认 ═══ -->
     <Teleport to="body">
-      <div v-if="clearConv.open" class="chat-del-overlay" @click.self="clearConv.open = false">
-        <div class="chat-del-pop" :style="clearConv.pos">
+      <div v-if="clearConv.open" class="chat-del-overlay" @click.self="closeClearConv">
+        <div class="chat-del-pop" :class="{ show: clearConv.show }" :style="clearConv.pos">
           <div class="chat-del-title">{{ t('clear_conv_confirm') }}</div>
           <div class="chat-del-btns">
-            <button class="chat-del-cancel" @click="clearConv.open = false">
+            <button class="chat-del-cancel" @click="closeClearConv">
               {{ tc('cancel') }}
             </button>
             <button class="chat-del-ok" @click="doClearConv">{{ tc('confirm') }}</button>
@@ -461,13 +461,13 @@
 
     <!-- ═══ project 级知识删除二次确认 ═══ -->
     <Teleport to="body">
-      <div v-if="projectDel.open" class="chat-del-overlay" @click.self="projectDel.open = false">
-        <div class="chat-del-pop ev__centerpop">
+      <div v-if="projectDel.open" class="chat-del-overlay" @click.self="closeProjectDel">
+        <div class="chat-del-pop ev__centerpop" :class="{ show: projectDel.show }">
           <div class="chat-del-title" style="color: var(--r)">
             {{ t('knowledge_delete_confirm_project') }}
           </div>
           <div class="chat-del-btns">
-            <button class="chat-del-cancel" @click="projectDel.open = false">
+            <button class="chat-del-cancel" @click="closeProjectDel">
               {{ tc('cancel') }}
             </button>
             <button class="chat-del-ok" @click="confirmProjectDelete">{{ tc('confirm') }}</button>
@@ -496,6 +496,7 @@ import {
   stageLabel,
   stageIndexOf,
 } from '../lib/stage-meta.js'
+import { POPOVER_READY_DELAY_MS } from '../lib/constants.js'
 
 const G = globalThis
 
@@ -1687,16 +1688,35 @@ function toggleConvFullscreen() {
 }
 
 // 清空对话
-const clearConv = reactive({ open: false, pos: {} })
+const clearConv = reactive({ open: false, show: false, ready: false, pos: {} })
+let clearConvReadyTimer = 0
 function askClearConv(ev) {
   clearConv.pos = {
     left: Math.min(ev.clientX, G.window.innerWidth - 240) + 'px',
     top: Math.min(ev.clientY + 10, G.window.innerHeight - 140) + 'px',
   }
   clearConv.open = true
+  clearConv.show = false
+  clearConv.ready = false
+  clearTimeout(clearConvReadyTimer)
+  nextTick(function () {
+    G.window.requestAnimationFrame(function () {
+      clearConv.show = true
+      clearConvReadyTimer = setTimeout(function () {
+        clearConv.ready = true
+      }, POPOVER_READY_DELAY_MS)
+    })
+  })
+}
+function closeClearConv() {
+  clearTimeout(clearConvReadyTimer)
+  clearConv.open = false
+  clearConv.show = false
+  clearConv.ready = false
 }
 function doClearConv() {
-  clearConv.open = false
+  if (!clearConv.ready) return
+  closeClearConv()
   const seq = data.value.seq
   G.API.del('/events/' + seq + '/chat')
     .then(function (d) {
@@ -1719,14 +1739,36 @@ function showKnowledgeDetail(scope) {
   knowledgeModal.scope = scope
   knowledgeModal.open = true
 }
-const projectDel = reactive({ open: false, scope: '' })
+const projectDel = reactive({ open: false, show: false, ready: false, scope: '' })
+let projectDelReadyTimer = 0
 function quickDeleteKnowledge(scope) {
-  if (scope === 'project') projectDel.open = true
-  else deleteKnowledge(scope)
+  if (scope === 'project') {
+    projectDel.scope = scope
+    projectDel.open = true
+    projectDel.show = false
+    projectDel.ready = false
+    clearTimeout(projectDelReadyTimer)
+    nextTick(function () {
+      G.window.requestAnimationFrame(function () {
+        projectDel.show = true
+        projectDelReadyTimer = setTimeout(function () {
+          projectDel.ready = true
+        }, POPOVER_READY_DELAY_MS)
+      })
+    })
+  } else deleteKnowledge(scope)
+}
+function closeProjectDel() {
+  clearTimeout(projectDelReadyTimer)
+  projectDel.open = false
+  projectDel.show = false
+  projectDel.ready = false
 }
 function confirmProjectDelete() {
-  projectDel.open = false
-  deleteKnowledge(projectDel.scope)
+  if (!projectDel.ready) return
+  const scope = projectDel.scope
+  closeProjectDel()
+  deleteKnowledge(scope)
 }
 function deleteKnowledge(scope) {
   knowledgeModal.open = false
@@ -2554,6 +2596,8 @@ onBeforeUnmount(function () {
   if (convStreamAbort) convStreamAbort.abort()
   stopConvPoll()
   stopConvProgress()
+  clearTimeout(clearConvReadyTimer)
+  clearTimeout(projectDelReadyTimer)
 })
 
 onMounted(function () {
@@ -2718,7 +2762,7 @@ onMounted(function () {
 }
 .ev-arrow {
   font-size: 10px;
-  transition: transform 0.2s;
+  transition: transform var(--popover-ready-delay);
   display: inline-block;
 }
 .ev__arrowOpen {
@@ -3226,6 +3270,5 @@ onMounted(function () {
 .ev__centerpop {
   left: 50% !important;
   top: 50% !important;
-  transform: translate(-50%, -50%);
 }
 </style>

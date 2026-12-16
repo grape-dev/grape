@@ -154,7 +154,13 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
             res = resolve_skill_dispatch(
                 name, skill_id, repo_key=repo_key, user_id=_uid,
                 allow_user=_allow_user)
-        except Exception:
+        except Exception as _re:
+            # Issue #6820 A：显式/点名技能路径曾吞掉所有解析异常，把 name 与 skill_id
+            # 错档原样下发。绑定的 name/id 分属不同技能是不可恢复的派发错误，必须
+            # 上抛，由 A2A 入口按可重试拒绝处理，不能降级入队。
+            from src.domains.mgmt.user.db import SkillDispatchBindingError
+            if isinstance(_re, SkillDispatchBindingError):
+                raise
             res = {}
         out_name = _norm(res.get("skill_name")) or name
         out_id = int(res.get("skill_id") or skill_id or 0)
@@ -192,7 +198,11 @@ def apply_target_skill(payload, context, repo_key: str, skill_name: str = "",
                        skill_origin: str = "") -> tuple[str, int, str, str]:
     try:
         result = select_target_skill(payload, context, repo_key)
-    except Exception:
+    except Exception as _ae:
+        # Issue #6820 A：select 已对错档上抛，这里不能再吞回调用方旧绑定。
+        from src.domains.mgmt.user.db import SkillDispatchBindingError
+        if isinstance(_ae, SkillDispatchBindingError):
+            raise
         return skill_name, int(skill_id or 0), skill_path, skill_origin
     if result.get("skill_name") or result.get("skill_id"):
         _name = _norm(result.get("skill_name")) or ""

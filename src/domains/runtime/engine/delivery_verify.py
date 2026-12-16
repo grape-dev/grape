@@ -24,18 +24,27 @@
 - 无关联 PR / 查询失败（网络/权限/平台异常/无 bot token/无需求编号）→
   ``delivered=False`` 并携带 ``code`` + ``reason``，调用方改记
   「Coding 未交付」非成功终态，停止成功路径自动推进。
+- 查询超时 ≠ 无 PR：全量翻页在数万 PR 的仓库会拖到墙钟超时，把已关联 PR 漏成
+  「无 PR」并误判 failed（Issue #6813）。反查按 Issue/head 定向命中即停，未命中
+  再回退有界分页扫描（覆盖不低于全量列举）。查询在带超时的子线程执行
+  （``GRAPE_DELIVERY_VERIFY_TIMEOUT_SECONDS``，默认 15s），超时后按
+  ``GRAPE_DELIVERY_VERIFY_ATTEMPTS``（默认 2 次）重试；仍超时
+  置 ``code=pr_query_pending`` + ``delivered=False`` + ``pending_recheck=True``：
+  ``is_delivery_unverified`` 因 ``pending_recheck`` 返回 False，调用方据此不判失败。
+  ``pending_recheck_entry`` 把 code/issue/next_step/repo_key 落 ``agent_tasks.errors``；
+  ``recheck_pending_delivery`` 是读取该记录的复核钩子，清扫调度每轮用它重跑查询，
+  命中关联 PR 即清除待复核项。
 - PR 订阅伪 issue_id（``#pr_<n>_<scene>``）不是新需求交付目标，``applies=False``
   跳过核实：worker 与 direct 走同一判定，避免「worker 判未交付 / direct 豁免」的
   双路径不对称（direct 侧同时保留 ``evt._pr_sub_pr_number`` 显式守卫）。
-- ``list_prs`` 全量翻页在网络抖动时可能长时间占用收尾请求线程，查询在带超时的
-  子线程执行（``GRAPE_DELIVERY_VERIFY_TIMEOUT_SECONDS``，默认 15s）；超时按查询
-  失败 fail-closed，不静默放行。
 """
 from __future__ import annotations
 
 import logging
 import os
 import threading
+
+from src.kernel.env_values import env_int
 
 log = logging.getLogger("devops-bot")
 
@@ -45,12 +54,27 @@ DEFAULT_DELIVERY_VERIFY_SKILLS = ("atomcode-bug-fix",)
 ENV_DELIVERY_VERIFY_SKILLS = "GRAPE_DELIVERY_VERIFY_SKILLS"
 # 环境变量：PR 查询墙钟超时（秒），默认 15，非法值回退默认。
 ENV_DELIVERY_VERIFY_TIMEOUT = "GRAPE_DELIVERY_VERIFY_TIMEOUT_SECONDS"
-# Policy bound（策略性数值，非实测推导）：PR 全量翻页查询的墙钟上限，目的是
+# Policy bound（策略性数值，非实测推导）：PR 查询单次尝试的墙钟上限，目的是
 # 不长时间占用收尾请求线程（docs/issue-4440/spec.md「瞬时故障降级」段的定性
 # 要求）。env override: GRAPE_DELIVERY_VERIFY_TIMEOUT_SECONDS。
-# <undecided: 需要托管平台大规模仓库（数万 PR）全量翻页的实测耗时分布，
-# 才能把该值从 policy bound 收敛为实测上界；待决策项已在 MR 正文登记>
+# <undecided: 需要托管平台大规模仓库的查询耗时分布，才能把该值从 policy bound
+# 收敛为实测上界；待决策项已在 MR 正文登记>
 DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS = 15.0
+
+# 环境变量：PR 查询超时后的尝试次数，默认 2，非法值回退默认。
+ENV_DELIVERY_VERIFY_ATTEMPTS = "GRAPE_DELIVERY_VERIFY_ATTEMPTS"
+# 超时后的尝试次数（Policy bound，策略性数值，非实测推导）：超时是「查询未完成」
+# 而非「无 PR」，一次重试给短暂网络抖动留余地；次数有界，避免长时间占用收尾线程
+# （最坏耗时 ≈ 次数 × 超时）。env override: GRAPE_DELIVERY_VERIFY_ATTEMPTS。
+# <undecided: 需要托管平台大规模仓库的查询耗时分布与重试命中收益，才能把该值收敛；
+# 待决策项已在 docs/issue-6813/pending-values.md 登记>
+DEFAULT_DELIVERY_VERIFY_ATTEMPTS = 2
+# 超时错误前缀：find_delivery_prs 用它回传「待复核」语义，区别于真正的查询失败。
+DELIVERY_QUERY_TIMEOUT_MARKER = "PR 查询超时"
+# 定向反查的分页扫描上限：取值 20 页 × 100，使未命中时的回退扫描覆盖不低于全量
+# 列举；head 命中时早停，避免分支已合并/删除或 head 非精确 feat/issue-N 的关联 PR
+# 落在后页被漏判（Issue #6813）。
+DELIVERY_VERIFY_ISSUE_LOOKUP_MAX_PAGES = 20
 
 # 未通过核实的机器可读错误码（写 agent_tasks.errors / 事件 failure_info）。
 DELIVERY_UNVERIFIED_ERROR_CODE = "CODING_DELIVERY_UNVERIFIED"
@@ -65,6 +89,10 @@ DELIVERY_NOT_DELIVERED_PREFIX = "Coding 未交付"
 # 核实结果 code 常量（调用方/测试统一引用，禁止散落硬编码字符串）。
 DELIVERY_CODE_NO_ISSUE_NUMBER = "no_issue_number"
 DELIVERY_CODE_PR_QUERY_FAILED = "pr_query_failed"
+# Issue #6813：查询超时的中间态——待复核，不计失败（is_delivery_unverified 排除）。
+DELIVERY_CODE_PR_QUERY_PENDING = "pr_query_pending"
+# 待复核记录的结构化错误码（落 agent_tasks.errors，供复核钩子/人工检索）。
+DELIVERY_PENDING_RECHECK_CODE = "CODING_DELIVERY_RECHECK_PENDING"
 DELIVERY_CODE_NO_LINKED_PR = "no_linked_pr"
 # Issue #6390：A2A 进入的 coding 任务以「产出可核实 PR」为交付目标；无关联 PR
 # 即零交付——与通用「无关联 PR」区分开，给出独立的可操作下一步。
@@ -73,6 +101,10 @@ A2A_ENTRY_EVENT_TYPE = "a2a_event"
 ZERO_DELIVERY_NEXT_STEP = (
     "确认本次改动已提交并推送，且已创建关联 Issue 的 PR；"
     "若工作区无任何提交，重新派发 coding 并核对交付物")
+# Issue #6813：超时待复核的可执行下一步（落 agent_tasks.errors 的 next_step）。
+PENDING_RECHECK_NEXT_STEP = (
+    "稍后在托管平台复核该 Issue 是否已有开放/已合并 PR；确认存在后结案，"
+    "仍超时则记录后择机重试")
 
 # ===== Issue #5370：codearts 拒绝写 + 零产出（fail-closed，同 #4440 语义族）=====
 # 缺陷：安装器 wrapper 覆盖 KERNEL_DATA_DIR → per-task 写权限白名单从未生效，无 TTY 下
@@ -145,8 +177,9 @@ def _bump_codearts_write_denied_metric() -> None:
 def _bump_delivery_verify_metric(result) -> None:
     """核实结果单点埋点（A13）：只对 applies=True 的核实计数，未命中清单不计。
 
-    outcome 取值 = delivered / no_issue_number / pr_query_failed / no_linked_pr，
-    与 DELIVERY_CODE_* 常量同源；注册降级时静默跳过（Metrics 不可用不影响判定）。
+    outcome 取值 = delivered / no_issue_number / pr_query_failed /
+    pr_query_pending / no_linked_pr / zero_delivery，与 DELIVERY_CODE_* 常量同源；
+    注册降级时静默跳过（Metrics 不可用不影响判定）。
     """
     r = result or {}
     if not _delivery_verify_total or not r.get("applies"):
@@ -167,9 +200,32 @@ def _verify_timeout_seconds() -> float:
     return val if val > 0 else DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS
 
 
+def _verify_attempts() -> int:
+    return env_int(ENV_DELIVERY_VERIFY_ATTEMPTS, DEFAULT_DELIVERY_VERIFY_ATTEMPTS,
+                   minimum=1)
+
+
+def _pr_numbers(prs) -> list:
+    """从关联 PR 列表提取正整数编号（number 缺省回退 iid，非法值跳过）。"""
+    numbers = []
+    for p in prs:
+        try:
+            n = int(p.get("number") or p.get("iid") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            numbers.append(n)
+    return numbers
+
+
 def is_delivery_unverified(result) -> bool:
-    """统一未交付判定（收敛调用方重复的 ``result is not None and not delivered``）。"""
-    return bool(result) and result.get("delivered") is False
+    """统一未交付判定（``delivered is False`` 且未标记待复核）。
+
+    超时降级（``pending_recheck=True``）是中间态：查询未完成不等于未交付，
+    不计入未交付，避免把已交付任务误判 failed（Issue #6813）。
+    """
+    return (bool(result) and result.get("delivered") is False
+            and not result.get("pending_recheck"))
 
 
 def delivery_unverified_error_entry(result, skill: str = "") -> dict:
@@ -180,6 +236,54 @@ def delivery_unverified_error_entry(result, skill: str = "") -> dict:
             "message": r.get("reason") or "",
             "next_step": r.get("next_step") or "",
             "skill": skill or ""}
+
+
+def pending_recheck_entry(result, skill: str = "") -> dict:
+    """构造待复核（pr_query_pending）的 agent_tasks.errors 结构化记录。
+
+    超时不判失败，但「待复核」不能只剩一条日志：落库 code/issue/repo_key/next_step
+    后，任务详情可检索，清扫调度经 ``recheck_pending_delivery`` 重跑查询。
+    """
+    r = result or {}
+    return {"error_code": DELIVERY_PENDING_RECHECK_CODE,
+            "code": r.get("code") or DELIVERY_CODE_PR_QUERY_PENDING,
+            "issue": r.get("issue_number") or 0,
+            "repo_key": r.get("repo_key") or "",
+            "message": r.get("reason") or "",
+            "next_step": r.get("next_step") or PENDING_RECHECK_NEXT_STEP,
+            "skill": skill or ""}
+
+
+def recheck_pending_delivery(entry) -> dict:
+    """复核钩子：按落库的待复核记录重跑 PR 查询。
+
+    ``entry`` 取自 ``agent_tasks.errors`` 中 ``error_code=CODING_DELIVERY_RECHECK_PENDING``
+    的项，由清扫调度（``cleanup.sweep_pending_delivery_recheck_once``）逐轮调用，
+    运维也可按记录手工重跑。返回 ``{"delivered", "code", "reason", "prs"}``：
+    ``delivered=True`` 表示关联 PR 已可见、待复核可结案；仍 pending/失败则保留记录
+    并给出原因。
+    """
+    r = entry or {}
+    repo_key = str(r.get("repo_key") or "")
+    num = _issue_number_of(r.get("issue"))
+    if not repo_key or not num:
+        return {"delivered": False, "code": DELIVERY_CODE_PR_QUERY_FAILED,
+                "reason": "待复核记录缺少 repo_key/issue，无法复核", "prs": []}
+    try:
+        prs, err = find_delivery_prs(repo_key, num)
+    except Exception as e:  # noqa: BLE001 - 复核失败按查询失败返回，不静默结案
+        return {"delivered": False, "code": DELIVERY_CODE_PR_QUERY_FAILED,
+                "reason": f"复核查询异常：{str(e)[:200]}", "prs": []}
+    if err:
+        code = (DELIVERY_CODE_PR_QUERY_PENDING
+                if err.startswith(DELIVERY_QUERY_TIMEOUT_MARKER)
+                else DELIVERY_CODE_PR_QUERY_FAILED)
+        return {"delivered": False, "code": code, "reason": err, "prs": []}
+    if not prs:
+        return {"delivered": False, "code": DELIVERY_CODE_NO_LINKED_PR,
+                "reason": f"Issue #{num} 复核仍无关联 PR", "prs": []}
+    numbers = _pr_numbers(prs)
+    return {"delivered": True, "code": "", "reason": "复核通过", "prs": numbers}
 
 
 def not_delivered_message(result) -> str:
@@ -260,8 +364,15 @@ def _find_delivery_prs_now(repo_key: str, issue_number: int):
     client = _pr_vcs_client(repo_key)
     if client is None:
         return [], "仓库未配置 bot token，无法查询托管平台 PR"
+    # 定向反查优先（Issue #6813）：按 Issue/head 命中即停，避免全量翻页超时；
+    # 客户端无该能力（老桩/降级实现）时回退全量路径，保持行为兼容。
+    _lookup = getattr(client, "list_prs_for_issue", None)
     try:
-        resp = client.list_prs(state="all")
+        if callable(_lookup):
+            resp = _lookup(issue_number, head=f"feat/issue-{issue_number}",
+                           max_pages=DELIVERY_VERIFY_ISSUE_LOOKUP_MAX_PAGES)
+        else:
+            resp = client.list_prs(state="all")
     except Exception as e:  # 网络/平台异常：查询失败，不得静默放行
         return [], f"PR 查询异常：{str(e)[:200]}"
     if isinstance(resp, dict):
@@ -275,29 +386,37 @@ def _find_delivery_prs_now(repo_key: str, issue_number: int):
 
 
 def find_delivery_prs(repo_key: str, issue_number: int):
-    """按原需求编号查询托管平台关联 PR（带墙钟超时，避免长期占用请求线程）。
+    """按原需求编号查关联 PR（带墙钟超时，超时按 ``GRAPE_DELIVERY_VERIFY_ATTEMPTS`` 重试）。
 
     Returns:
-        ``(prs, error)``：``error`` 非空 = 查询失败（与「无 PR」区分开，
-        两者语义不同但都按未交付处理）；``prs`` 为关联 PR 列表（可核实）。
+        ``(prs, error)``：``error`` 非空 = 查询未成功；其中前缀为
+        ``DELIVERY_QUERY_TIMEOUT_MARKER`` 表示「超时待复核」（查询未完成，
+        不等于无 PR），其余为真正的查询失败。``prs`` 为关联 PR 列表（可核实）。
     """
     timeout = _verify_timeout_seconds()
-    box = {}
+    attempts = _verify_attempts()
+    err = ""
+    for attempt in range(1, attempts + 1):
+        box = {}
 
-    def _run():
-        try:
-            box["result"] = _find_delivery_prs_now(repo_key, issue_number)
-        except Exception as e:  # noqa: BLE001 - 子线程异常转交给调用方 fail-closed
-            box["error"] = e
+        def _run(_box=box):
+            try:
+                _box["result"] = _find_delivery_prs_now(repo_key, issue_number)
+            except Exception as e:  # noqa: BLE001 - 子线程异常转交给调用方 fail-closed
+                _box["error"] = e
 
-    t = threading.Thread(target=_run, name="delivery-verify-prs", daemon=True)
-    t.start()
-    t.join(timeout)
-    if t.is_alive():
-        return [], f"PR 查询超时（>{timeout:g}s）"
-    if "error" in box:
-        return [], f"PR 查询异常：{str(box['error'])[:200]}"
-    return box.get("result") or ([], "")
+        t = threading.Thread(target=_run, name="delivery-verify-prs", daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            err = f"{DELIVERY_QUERY_TIMEOUT_MARKER}（>{timeout:g}s，第 {attempt} 次）"
+            log.warning(f"delivery verify: pr lookup timeout repo={repo_key} "
+                        f"issue=#{issue_number} attempt={attempt}/{attempts}")
+            continue
+        if "error" in box:
+            return [], f"PR 查询异常：{str(box['error'])[:200]}"
+        return box.get("result") or ([], "")
+    return [], err
 
 
 def write_denied_markers() -> tuple:
@@ -578,7 +697,8 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
         ``{"applies": bool, "delivered": bool, "code": str, "reason": str,
         "next_step": str, "prs": list}``；``delivered=False`` 时 ``code`` ∈
         ``no_issue_number`` / ``pr_query_failed`` / ``no_linked_pr`` /
-        ``zero_delivery``（A2A 进入但无关联 PR）。
+        ``zero_delivery``（A2A 进入但无关联 PR）。查询超时返回
+        ``code=pr_query_pending`` + ``pending_recheck=True``（待复核，不计失败）。
         非核实工作流返回 ``applies=False, delivered=True``（零行为改动）。
     """
     result = {"applies": False, "delivered": True, "code": "", "reason": "",
@@ -590,7 +710,9 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
         log.info(f"delivery verify: skip PR-subscription pseudo issue_id={issue_id!r}")
         return result
     result["applies"] = True
+    result["repo_key"] = repo_key
     num = _issue_number_of(issue_id)
+    result["issue_number"] = num
     if not num:
         result.update(delivered=False, code=DELIVERY_CODE_NO_ISSUE_NUMBER,
                       reason="无关联需求编号，无法核实关联 PR")
@@ -605,8 +727,19 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
         log.warning(f"delivery verify: query error repo={repo_key} issue=#{num}: {e}")
         return result
     if err:
+        if err.startswith(DELIVERY_QUERY_TIMEOUT_MARKER):
+            # 超时 ≠ 无 PR（Issue #6813）：置 delivered=False + pending_recheck=True，
+            # is_delivery_unverified 因 pending_recheck 返回 False，调用方据此不判失败；
+            # next_step + pending_recheck_entry 让该中间态落库可检索、可复核。
+            result.update(delivered=False, pending_recheck=True,
+                          code=DELIVERY_CODE_PR_QUERY_PENDING,
+                          next_step=PENDING_RECHECK_NEXT_STEP,
+                          reason=f"{err}，已重试并转待复核（不计失败），请复核 Issue #{num} 关联 PR")
+            log.error(f"delivery verify: query timeout repo={repo_key} issue=#{num} "
+                      f"skill={skill} -> pending recheck: {err}")
+            return result
         result.update(delivered=False, code=DELIVERY_CODE_PR_QUERY_FAILED, reason=err)
-        log.warning(f"delivery verify: query failed repo={repo_key} issue=#{num}: {err}")
+        log.error(f"delivery verify: query failed repo={repo_key} issue=#{num}: {err}")
         return result
     if not prs:
         if entered_via_a2a:
@@ -621,14 +754,7 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
                       reason=f"Issue #{num} 在托管平台无关联 PR")
         log.warning(f"delivery verify: no linked PR repo={repo_key} issue=#{num} skill={skill}")
         return result
-    numbers = []
-    for p in prs:
-        try:
-            n = int(p.get("number") or p.get("iid") or 0)
-        except (TypeError, ValueError):
-            n = 0
-        if n > 0:
-            numbers.append(n)
+    numbers = _pr_numbers(prs)
     result["prs"] = numbers
     log.info(f"delivery verify: delivered repo={repo_key} issue=#{num} "
              f"prs={numbers} skill={skill}")

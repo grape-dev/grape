@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR
 # Issue #5939：兜底 git 身份单点定义在 cli_env_guard（注入侧与启动自检侧共同引用），
 # 不在本模块再维护一份字面量，避免双源漂移。
+from src.domains.runtime.developer_commands import command_action, parse_developer_command
 from src.domains.runtime.engine.cli_env_guard import (
     GIT_IDENTITY_FALLBACK_EMAIL as _BOT_FALLBACK_EMAIL,
     GIT_IDENTITY_FALLBACK_NAME as _BOT_FALLBACK_USERNAME,
@@ -189,6 +190,43 @@ def record_create_task_failure(reason: str, repo_key: str, seq, detail,
 def fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
     """跨模块公共入口（Issue #6048 复审）：统一 fail-closed 收口。"""
     _fail_event(seq, reason, exit_code=exit_code, diag=diag)
+
+
+def block_task_env_inject_failure(seq, repo_key: str, env_extra: dict,
+                                  *, where: str = "dispatch",
+                                  fail_event: bool = True) -> bool:
+    """Issue #6810：在 `dispatched` 之前判定 GRAPE_SERVER_URL 漏注入并阻断建 task。
+
+    返回 True 表示已阻断，调用方必须早退、不得再 enqueue_task。判据 = 任务 env 里
+    既没有可用的 `GRAPE_SERVER_URL`，也没有 degraded 标记——即派发链根本没执行注入，
+    对应 worker 侧的 `server_url_missing`。带 degraded 标记的空基址属 #6700 探测失败
+    分支（#6672 承接），不在此阻断，交由执行侧 fail-closed。
+
+    注入失败指标由 env 解析侧按候选链分支记一次，本闸门只负责阻断与创建失败告警，
+    不重复计数。`fail_event=False` 供不写 events 表的调用方（autopilot）使用：只阻断
+    建 task，不向事件表写收口。"""
+    from src.kernel.prompt_builder import (
+        is_task_business_base_degraded as _is_degraded,
+        SERVER_URL_MISSING_CODE as _missing_code,
+    )
+    env = env_extra or {}
+    if str(env.get("GRAPE_SERVER_URL") or "").strip():
+        return False
+    if _is_degraded(env):
+        return False
+    message = (
+        f"[{_missing_code}] 派发前注入校验失败：任务 env 未得到可用 GRAPE_SERVER_URL（{where}），"
+        "已阻断建 task 而非派发后空转失败。"
+        "处置：确认派发链路调用 resolve_task_server_env 注入 GRAPE_SERVER_URL，"
+        "并修复 task_business_api_url / 网关路由使其可业务 API 可达；或重派任务重新注入。")
+    _observe_create_task_failure("task_env_inject_failed", repo_key, seq,
+                                 message, phase="dispatch")
+    if fail_event and seq:
+        _fail_event(seq, message, diag={
+            "code": _missing_code, "phase": "dispatch",
+            "module": "event_pipeline.block_task_env_inject_failure",
+            "first_frame": "block_task_env_inject_failure:inject_gate"})
+    return True
 
 
 def _self_loop_clear_bypass_allows(evt: dict, repo_key: str, event_type: str) -> bool:
@@ -560,13 +598,8 @@ def _check_session_active(repo_key: str) -> bool:
 
 
 def check_developer_command(note_content: str) -> bool:
-    """R20.1.2: 检查评论内容是否含开发者指令（/done /cancel /resume 等）。"""
-    note_lower = (note_content or "").lower().strip()
-    return any(kw in note_lower for kw in [
-        "/done", "完成任务", "任务完成", "确认完成",
-        "/cancel", "取消任务",
-        "/resume", "恢复任务"
-    ])
+    """评论正文是否是一条开发者指令（判定口径见 developer_commands）。"""
+    return bool(parse_developer_command(note_content))
 
 
 def _is_path_b_self_loop(repo_key: str, actor: str, event_type: str, issue_id: str) -> bool:
@@ -1762,7 +1795,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             _snapshot_env["GRAPE_SOUL_HASH"] = soul_pseudo_key(evt.get("_soul") or "")
         # Issue #6299：快照带任务 id，worker/executor 契约告警可按 task_id 回溯。
         _snapshot_env["GRAPE_TASK_ID"] = task_id
-    except Exception as _env_e:  # noqa: BLE001 - 组装失败仍建任务（快照降级为空，不阻断派发）
+    except Exception as _env_e:  # noqa: BLE001 - 装配失败仍进入注入闸门，漏基址且非 degraded 才阻断
         log.warning(f"create_direct_task: env snapshot assemble failed task={task_id}: {_env_e}")
         _snapshot_env = {}
     try:
@@ -1778,6 +1811,13 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             log.debug(f"create_direct_task: 计数 write_refused 失败 task={task_id}: {_cnt_e}")
         log.error(f"create_direct_task: env_extra 加密失败，回退空串 task={task_id}: {_enc_e}")
     try:
+        # Issue #6810：direct 派发不走 enqueue_task，此处补同一注入闸门——装配失败 /
+        # 补注入后仍无基址且无 degraded 时不落 task，避免派发后 server_url_missing 空转。
+        # autopilot（skip_event_config）不写 events 表，只阻断、不替它收口事件。
+        if block_task_env_inject_failure(
+                seq, repo_key, _snapshot_env, where="direct",
+                fail_event=not skip_event_config):
+            return ""
         # Issue #5030：直派落库写入真实 event_type（原先硬编码空串 → task.event_type 恒空
         # → worker 注入 DEVOPS_EVENT_TYPE="" → #2395 契约校验判「缺失」24h 86 条 WARNING）。
         row = _task_insert_row(_TASK_COLUMNS_LIST,
@@ -4951,8 +4991,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _oa = _payload.get("object_attributes", {}) or {}
             _note = str(_oa.get("note") or (_payload.get("comment") or {}).get("body") or _payload.get("body") or "")
 
-            # Issue #51: 开发者指令检测（/done /cancel /resume）
-            _note_lower = _note.lower().strip()
+            # Issue #51: 开发者指令检测（/done /cancel /resume）——整条评论即指令才算
+            _dev_cmd = parse_developer_command(_note)
+            _dev_action = command_action(_dev_cmd)
             _issue_num = ""
             try:
                 # 编号解析与主路由同源（resolve_issue_id），不再手写字段链：GitCode Note Hook
@@ -4964,26 +5005,40 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             if is_native_issue_ident(_issue_num):
                 # Issue #3055：数字→int、平台 ident→str（对外 int 契约保留）
                 _issue_num_int = native_issue_number(_issue_num)
-                if any(kw in _note_lower for kw in ["/done", "完成任务", "任务完成", "确认完成"]):
-                    from src.api.issues_center import confirm_issue_done
-                    confirm_issue_done(repo_key, _issue_num_int, confirmed_by="issue_comment")
+                if _dev_action == "confirm_done":
+                    from src.api.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+                    # extra_statuses：显式确认要连「等用户」/待审核这些在途态一起收敛，
+                    # 否则 UPDATE 不命中只写 stage=done，留下 status 未变 + stage=done 的错位。
+                    confirm_issue_done(repo_key, _issue_num_int, confirmed_by="issue_comment",
+                                       extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
                     log.info(f"Issue #{_issue_num} confirmed done via issue comment")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "user_confirm_done")
                     return result
-                elif any(kw in _note_lower for kw in ["/cancel", "取消任务"]):
+                elif _dev_action == "cancel_task":
                     from src.api.issues_center import cancel_issue_task
                     cancel_issue_task(repo_key, _issue_num_int)
                     log.info(f"Issue #{_issue_num} cancelled via issue comment")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "user_cancel")
                     return result
-                elif any(kw in _note_lower for kw in ["/resume", "恢复任务"]):
-                    from src.api.issues_center import resume_issue_task
-                    resume_issue_task(repo_key, _issue_num_int)
-                    log.info(f"Issue #{_issue_num} resumed via issue comment")
+                elif _dev_action == "resume_task":
+                    # 与卡片恢复按钮共用 issue_resume_core：未命中（completed/processing）
+                    # 不伪记「已恢复」，记 user_resume_noop。
+                    from src.domains.runtime.issue_resume import issue_resume_core
+                    _res = issue_resume_core(repo_key, _issue_num_int)
+                    log.info(f"Issue #{_issue_num} resume via issue comment: "
+                             f"affected={_res.get('affected')} "
+                             f"stage={_res.get('resume_stage') or '-'} "
+                             f"dispatch={_res.get('dispatch')} replayed={_res.get('replayed')}")
                     from src.api.event_store import append_skipped_event
-                    append_skipped_event(repo_key, event_type, "user_resume")
+                    if _res.get("affected"):
+                        # 状态与补投已落地，但续派失败不能记成「已恢复」。
+                        _reason = ("user_resume_dispatch_failed"
+                                   if _res.get("dispatch") == "failed" else "user_resume")
+                    else:
+                        _reason = "user_resume_noop"
+                    append_skipped_event(repo_key, event_type, _reason)
                     return result
 
             # 澄清回复自动恢复（§3.6）：非 bot 用户评论且 issue 处 awaiting_input → processing。
@@ -8661,7 +8716,9 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                         f"repo={repo_key} issue={_tg_issue}: {_tg_e}")
 
     from src.api.event_archive import init_event_json
-    from src.domains.runtime.engine.service import enqueue_task, get_execution_mode
+    from src.domains.runtime.engine.service import (
+        TaskEnvInjectBlocked, enqueue_task, get_execution_mode,
+    )
     from src.domains.runtime.engine.instances import runtime_instance_name
     from src.kernel.repo_key import from_repo_key
     import os as _os
@@ -9037,6 +9094,10 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             # Issue #6499：scope 门禁降级放行后沿用 allow_user=True，与入队前物化口径一致。
             allow_user=_scope_degraded_allow_user,
         )
+    except TaskEnvInjectBlocked:
+        # Issue #6810：enqueue_task 单点闸门已 _fail_event（server_url_missing）并告警，
+        # 事件已置 failed，不再重复记 enqueue_failed。
+        return ""
     except Exception as e:
         _sum = _exc_summary(e)
         log.error(f"Pipeline enqueue: enqueue_task failed for seq={seq} "
@@ -11033,12 +11094,21 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     # skill 解析：判官只对显式 skill_id 放行个人档，节点绑定必须原样带过去；
     # 无 id 或行已失效才按名降级 repo→official（Issue #4040）。
     from src.domains.mgmt.public import resolve_skill_dispatch
+    from src.domains.mgmt.user.db import SkillDispatchBindingError
     _node_sid = resolve_scene_node_skill_id(repo_key, "vod", scene_id=_scene_id,
                                             user_id=_scene_uid)
-    _res = resolve_skill_dispatch(vod_skill, _node_sid, repo_key=repo_key,
-                                  user_id=_scene_uid, scene_id=_scene_id,
-                                  node_tag="vod", agent_type="vod",
-                                  allow_user=False)
+    try:
+        _res = resolve_skill_dispatch(vod_skill, _node_sid, repo_key=repo_key,
+                                      user_id=_scene_uid, scene_id=_scene_id,
+                                      node_tag="vod", agent_type="vod",
+                                      allow_user=False)
+    except SkillDispatchBindingError as _be:
+        # 本函数在解析前已建事件；错档若继续上抛只会落调用方日志、事件悬挂 pending。
+        # 把该事件收敛为可读失败，派发链才有终态可查。
+        _fail_event(seq, str(_be), diag={"code": _be.error_code,
+                                        "phase": "dispatch",
+                                        "target_stage": "vod"})
+        return
     skill_id = int(_res.get("skill_id") or 0)
     skill_path = _res.get("skill_path") or vod_skill
 
@@ -12023,11 +12093,23 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
         log.debug(f"_vcs_get_issue: {_rk}#{num} short-circuited "
                   f"(vcs_missing since {_st.get('vcs_missing_since') or '?'})")
         return ("missing", {})
+    # Issue #6814：调用方**凭据域**永久失败（401/403/422）后按 (repo_key, operation)
+    # 退避 1h，退避期返回 unknown（fail-open 语义不变），不再按原节拍重打上游。
+    # 404/410 是资源级，由下方 ``note_permanent_failure`` 走仓库台账分支，不建该退避
+    # （一条不存在 issue 不得把整仓其它 issue 读短路）。
+    try:
+        if not _breaker.allow_caller_read(_rk, operation="issue_read"):
+            log.debug(f"_vcs_get_issue: {_rk}#{num} short-circuited "
+                      f"(caller permanent failure backoff)")
+            return ("unknown", {})
+    except Exception:  # noqa: BLE001 - 退避层读失败一律放行
+        pass
     try:
         d = client.get_issue(_native_issue_number(num), timeout=timeout)
         if isinstance(d, dict) and "error" not in d:
             try:
                 _breaker.note_recovery(_rk, operation="issue_read")
+                _breaker.note_caller_recovery(_rk, operation="issue_read")
             except Exception:  # noqa: BLE001
                 pass
             return ("exists", d)

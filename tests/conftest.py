@@ -158,6 +158,25 @@ def _reset_user_attribution_cache():
     yield
     clear_attribution_cache()
 
+
+@pytest.fixture(scope="function", autouse=True)
+def _reset_pr_subscription_cache():
+    """每个测试前后清空 PR 订阅伪卡片的进程内 TTL 缓存（30s）。
+
+    `issues._query_pr_subscription_events` 结果按入参缓存 30s（列表页每次打开都调它，
+    未缓存时整仓扫 #pr_% 事件是单点最大 CPU 消耗）。同一 pytest 进程里前一个用例
+    已经缓存了某仓的卡片，后一个用例改了库里的 PR 轮次再断言就仍读到旧卡片 ——
+    表现为「单跑绿、文件里跑红」。缓存不复位会让这类用例随机红。
+    """
+    try:
+        from src.domains.runtime.routes.issues import _pr_sub_cache_clear
+    except Exception:  # noqa: BLE001 - import 失败的用例不需要缓存隔离
+        yield
+        return
+    _pr_sub_cache_clear()
+    yield
+    _pr_sub_cache_clear()
+
 @pytest.fixture(autouse=True)
 def _isolate_src_modules_and_env():
     """逐用例隔离 sys.modules 中的 src.* 与数据库环境变量。

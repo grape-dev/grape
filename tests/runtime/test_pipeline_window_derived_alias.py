@@ -66,4 +66,5 @@ def test_pipeline_window_returns_without_exception(monkeypatch):
     win, total, failed = pl._pipeline_window(["gitcode:o/r"], "", 10)
     assert sorted(win) == ["#1", "#2", "#3"], f"窗口应含 3 个非审计 issue: {win}"
     assert total == 3
-    assert "#2" in failed
+    # 第三返回值是 (issue_id, agent_type) 失败对，供调用方按场景节点集合收口
+    assert ("#2", "vod") in failed

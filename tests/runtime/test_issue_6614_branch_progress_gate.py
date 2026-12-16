@@ -419,6 +419,21 @@ class TestReadSideSharesJudge:
         assert judge["progress_verdict"] == lv.PROGRESS_VERDICT_STALLED
         assert so.evaluate_stall(snap, threshold_sec=600)["stalled"] is True
 
+    def test_pure_reasoning_past_exemption_stalls(self):
+        """持续推理不算有效进展：无 text/tool 时有效静默随时间累积，超豁免上限即判停摆。"""
+        _now = time.time()
+        msgs = [
+            {"seq": 1, "type": "reasoning", "data": "thinking",
+             "created_at": _iso_ago(2400)},
+            {"seq": 2, "type": "reasoning", "data": "thinking",
+             "created_at": _iso_ago(30)},
+        ]
+        snap = so.compute_progress_snapshot(self._task(started_secs_ago=2500), msgs,
+                                            now_epoch=_now)
+        assert snap["effective_progress"]["last_reasoning_sec"] == pytest.approx(30, abs=15)
+        assert snap["effective_silent_sec"] >= 600
+        assert so.evaluate_stall(snap, threshold_sec=600)["stalled"] is True
+
     def test_card_shows_tool_in_flight_instead_of_stall(self):
         _now = time.time()
         msgs = [

@@ -1984,6 +1984,33 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     return JSONResponse(status_code=status_code, content=content)
 
 
+def _a2a_skip_binding_mismatch(exc, *, agent: str = "",
+                               source_seq: int = 0) -> JSONResponse:
+    """Issue #6820 A：name/skill_id 错档 → 结构化可重试拒绝（不落普通 failed）。
+
+    与 ``ERROR_REPO_DISPATCH_BUSY`` 同口径：调用方据 ``retryable`` / ``error_code``
+    判定为可重试派发错误，而不是把事件标成终态失败。
+    """
+    _error_code = getattr(exc, "error_code", "") or "SKILL_BINDING_MISMATCH"
+    _retryable = bool(getattr(exc, "retryable", True))
+    _details = {
+        "binding_name": getattr(exc, "binding_name", ""),
+        "skill_id": int(getattr(exc, "skill_id", 0) or 0),
+        "row_skill_name": getattr(exc, "row_skill_name", ""),
+        "package_root": getattr(exc, "package_root", ""),
+        "obs_key": getattr(exc, "obs_key", ""),
+    }
+    return _a2a_skip_response(
+        "skill_binding_mismatch", agent=agent, source_seq=source_seq,
+        status="skipped", status_code=409,
+        reason=str(exc)[:300],
+        reason_code=_error_code, error_code=_error_code,
+        retryable=_retryable, queue=False,
+        details=_details, handoff_result=HANDOFF_RESULT_REJECTED,
+        hint=("场景节点绑定的技能名与技能 id 指向不同技能（name/skill_id 错档）；"
+              "请修正场景节点绑定，或让 payload.skill 与 payload.skill_id 一致后重试"))
+
+
 def _a2a_event_store_failed_response(source_seq: int = 0, *, agent: str = "",
                                      detail: dict | None = None) -> JSONResponse:
     """Issue #4811：事件落库失败 500 统一走同一失败信封（可重试、不可排队）。
@@ -3858,6 +3885,11 @@ def _cross_pipeline_handoff(
             {}, _handoff_context, repo_key, _handoff_skill, _handoff_skill_id,
             _handoff_skill_path, _handoff_skill_origin)
     except Exception as _hs_e:
+        # Issue #6820 A：跨流水线交办同样不得吞掉 name/skill_id 错档，交由 a2a_endpoint
+        # 统一按可重试拒绝。
+        from src.domains.mgmt.user.db import SkillDispatchBindingError as _SDE_HS
+        if isinstance(_hs_e, _SDE_HS):
+            raise
         log.warning(f"A2A #6233: cross-pipeline target skill selection failed: {_hs_e}")
 
     try:
@@ -5019,6 +5051,7 @@ def _a2a_attach_compensation_notice(result, info: dict | None):
 @router.post("/api/a2a", operation_id="a2a_handoff", tags=["a2a"], summary="Hand off to another agent (A2A)", description="Agent-to-Agent handoff: dispatches a new event to the target agent. Accepts JWT/session token/API key (public) plus internal bot-token.")
 async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None = Depends(get_user_or_none)):
     """Agent-to-Agent 协议端点：对外安全路由（JWT/会话 token/API Key）+ 内部 bot-token 兼容。"""
+    from src.domains.mgmt.user.db import SkillDispatchBindingError as _SkillBindingError
     agent_name = body.agent or ""
     payload = body.payload or {}
     # Issue #4429：请求级 workspace_strict（body 顶层优先，payload 兼容；非法值保持默认）。
@@ -6442,6 +6475,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # 启动后台执行目标 Agent（由 _execute_agent 判定产出后存储事件）
     except HTTPException:
         raise
+    except _SkillBindingError as _sbe:
+        # Issue #6820 A：错档在入队前拒绝，返回可重试结构化信封，不写普通 failed。
+        log.warning(f"A2A: skill dispatch binding mismatch rejected: {_sbe}")
+        return _a2a_stamp_degraded(_a2a_skip_binding_mismatch(
+            _sbe, agent=agent_name, source_seq=_source_seq), _a2a_degraded)
     except Exception as _a2a_e:
         # Issue #544 L3：应用层处理失败 → 事件表留可查的失败记录（含请求指纹），
         # 供核对接口/技能超时后自动核对使用；响应 500 带指纹。
@@ -6506,6 +6544,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 log.info(f"A2A: target skill selected ({_skill_origin}) "
                          f"{agent_name}={skill_name} sid={skill_id}")
         except Exception as _ts_e:
+            # Issue #6820 A：显式/点名技能 name/id 错档必须冒泡到端点拒绝，不能
+            # 被这里吞掉后再走节点绑定/错包入队。
+            if isinstance(_ts_e, _SkillBindingError):
+                raise
             log.warning(f"A2A: target skill selection failed: {_ts_e}")
         try:
             with db_lock:
@@ -6637,6 +6679,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         _skill_source = _res.get("skill_source") or ""
                         log.info(f"A2A: issue scene skill override: {agent_name}={skill_name} sid={skill_id} (scene={_a2a_issue_scene})")
             except Exception as _oe:
+                from src.domains.mgmt.user.db import SkillDispatchBindingError as _SDE
+                if isinstance(_oe, _SDE):
+                    # Issue #6820：name/skill_id 错档必须阻断派发，不能降级到错包继续入队。
+                    raise
                 log.warning(f"A2A: issue scene skill override failed: {_oe}")
 
         # Issue #5999：场景节点 Soul 解析——soul-only 节点必须清空 session/默认技能，
@@ -7532,6 +7578,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _augment_a2a_dispatch_response(
                 _dispatch_result, agent_name, _event_anchor, source_seq=_source_seq,
                 skipped_nodes=_skipped_nodes), _compensation_info), _a2a_degraded)
+    except _SkillBindingError as _sbe:
+        # Issue #6820 A：错档在任务入队前拒绝，返回可重试结构化信封，不落普通 failed。
+        log.warning(f"A2A: skill dispatch binding mismatch rejected before enqueue: {_sbe}")
+        return _a2a_stamp_degraded(_a2a_skip_binding_mismatch(
+            _sbe, agent=agent_name, source_seq=_source_seq), _a2a_degraded)
     except Exception as e:
         log.warning(f"A2A: failed to start agent execution: {e}")
         # 事件已创建（running）但执行启动失败 → 立即置 failed，防卡 running 僵尸

@@ -23,6 +23,11 @@
 连接落到进程主库时（单库/共库、跨域缺 DSN、连接失败回落）与全仓直持
 `session_manager.db_lock` 的调用方共用同一对象；只有走该域自有连接时才是
 该域独立的进程级 RLock。
+
+锁序契约（全仓权威说明见 `docs/lock-ordering.md`）：唯一顺序是
+`session_manager.db_lock → event_lock → 域级 owner_lock`。域连接回落进程库时
+返回的锁就是 `db_lock`，与 `owner_lock` 互为替代；已持 `event_lock` / `owner_lock`
+不得反向再取 `db_lock`，否则形成 ABBA（2026-11-19 两次全站卡死）。
 """
 from __future__ import annotations
 
@@ -66,6 +71,19 @@ class _OwnerDB:
     # ---- 连接解析 ----
     def _conn(self) -> Any:
         return _resolve_conn(self.domain)
+
+    def connection_identity(self) -> tuple[int, bool]:
+        """该域连接的进程级身份：池代次 + 是否回落进程库。
+
+        按连接失效的缓存（如场景列集合）用它做键。连接是线程本地的（``db_registry``
+        每线程各建一条），用连接对象 id 作键会让进程级单槽缓存被不同工作线程交替
+        覆盖、每次都判失效重探。这里只取进程级取值：``reset_domain``（断线重连、
+        换库/DSN 切换）递增池代次，回落进程库与走自有 DSN 用模式位区分，二者都不
+        随线程变化。代理对象本身是 ``_proxies`` 单例，身份始终不变，不能用作键。
+        """
+        from src.kernel import db_registry
+        from src.kernel.session_manager import db as _process_db
+        return db_registry.pool_generation(self.domain), self._conn() is _process_db
 
     # ---- db 接口 ----
     def cursor(self, *args, **kwargs):

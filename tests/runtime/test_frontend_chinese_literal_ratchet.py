@@ -45,6 +45,9 @@ APP_SRC = Path(__file__).resolve().parent.parent.parent / "src" / "api" / "front
 ZH = re.compile(r"['\"]([^'\"]*[\u4e00-\u9fff][^'\"]*)['\"]")
 
 # 2026-11-13 迁移后快照（只减不增）
+# 现状重刷（2026-12-15，目标基线 weekly-mys@605100679e）：EventView 132→139 /
+# IssuesView 180→227 / SceneMarket 82→101 为基线带入的存量（#6832 本批未新增中文
+# 字面量，仅补筛选文案的 zh/en 语言包键），按「现状重刷、此后只减不增」如实入账。
 FROZEN = {
     # #5261 注册（2026-12-01）：AccountView 102→105 为新增的 3 条 zh 兜底串
     # （autofill_password_hint / autofill_clear / err_password_autofill，键已同步
@@ -52,7 +55,7 @@ FROZEN = {
     # 按既有「现状重刷、此后只减不增」口径如实入账。
     "AccountView.vue": 105, "AdminView.vue": 1, "AgentView.vue": 0,
 "AutopilotView.vue": 13, "ChatView.vue": 92, "DashboardView.vue": 122,
-    "EventView.vue": 139,  # 2026-12-15 重刷：origin/dev、base、head 三处实测均 139（上游 #6825 系列带入），现状登记
+"EventView.vue": 139,  # 2026-12-15 重刷：origin/dev、base、head 三处实测均 139（上游 #6825 系列带入），现状登记
     "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
     "IssuesView.vue": 220, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
     "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 4, "Organizations.vue": 17,

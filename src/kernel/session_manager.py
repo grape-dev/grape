@@ -1,4 +1,10 @@
-"""Session 管理：DB 初始化、Session CRUD、飞书绑定、Feishu 用户映射"""
+"""Session 管理：DB 初始化、Session CRUD、飞书绑定、Feishu 用户映射
+
+锁序契约（全仓权威说明见 `docs/lock-ordering.md`）：唯一顺序是
+`db_lock → event_lock → 域级 owner_lock`。已持 `event_lock` / `owner_lock` 的代码
+不得再回头获取 `db_lock`，否则与正向路径形成 ABBA（2026-11-19 两次全站卡死）。
+`db_lock` 是进程级互斥，临界区内只做 DB 短操作，外部 IO 一律放到锁外。
+"""
 from __future__ import annotations
 
 import sqlite3, json, threading, os, time, shutil

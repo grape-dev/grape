@@ -1196,6 +1196,33 @@ def resolve_skill_id(skill_name: str, owner_id: str = "",
         log.warning(f"resolve_skill_id failed: {e}")
     return 0
 
+
+class SkillDispatchBindingError(Exception):
+    """派发入队前的 name/skill_id 错档（Issue #6820）。
+
+    ``resolve_skill_dispatch`` 显式 skill_id 命中行后，比对绑定名与行内 skill_name；
+    不一致即抛出，调用方不得生成任务行。包根目录统一取行内 skill_name（与
+    ``enqueue_task`` 的 skill_files 同源），因此不单独参与比对。
+
+    ``retryable`` / ``error_code`` 供上游把该错误识别为可重试派发失败，而不是终态 failed。
+    """
+    retryable = True
+    error_code = "SKILL_BINDING_MISMATCH"
+
+    def __init__(self, *, binding_name: str, skill_id: int,
+                 row_skill_name: str, package_root: str, obs_key: str = ""):
+        self.binding_name = binding_name or ""
+        self.skill_id = int(skill_id or 0)
+        self.row_skill_name = row_skill_name or ""
+        self.package_root = package_root or ""
+        self.obs_key = obs_key or ""
+        super().__init__(
+            f"skill binding mismatch: name={self.binding_name!r} "
+            f"id={self.skill_id} obs_key={self.obs_key!r} "
+            f"(row_skill_name={self.row_skill_name!r} "
+            f"package_root={self.package_root!r})")
+
+
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
                            repo_key: str = "", user_id: str | int = "",
                            scene_id: str = "", node_tag: str = "",
@@ -1233,6 +1260,16 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
         row = get_skill_by_id(skill_id)
         if row:
             _name = row.get("skill_name") or skill_name or ""
+            # Issue #6820：显式 skill_id 命中后回查该行，比对绑定名与行内 skill_name；
+            # 不一致说明 id 与名字分属错档，拒绝入队（调用方在断言处之前不会产生任务行）。
+            # 包根目录统一等于行内 skill_name（与 enqueue_task 的 skill_files 同源）：
+            # skill_path 的末段在合法行里可以不同于 skill_name（skill-creator/skill-tester
+            # /_template 等以分类目录落 path），拿它当包名会误拒合法行。
+            if skill_name and skill_name != _name:
+                raise SkillDispatchBindingError(
+                    binding_name=skill_name, skill_id=skill_id,
+                    row_skill_name=_name, package_root=_name,
+                    obs_key=row.get("file_path") or "")
             out.update(skill_id=int(skill_id), skill_name=_name,
                        skill_path=row.get("skill_path") or _name, skill=row,
                        skill_source="skill_id",

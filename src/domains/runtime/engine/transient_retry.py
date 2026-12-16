@@ -811,6 +811,13 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
                 log.warning(f"transient_retry: task {task_id} transient degrade blocked "
                             f"by coding delivery verify (code={_dv.get('code')})")
                 return False
+            if _dv and _dv.get("pending_recheck"):
+                # Issue #6813：查询超时不判失败，落结构化待复核记录供复核钩子消费。
+                from src.domains.runtime.engine.delivery_verify import pending_recheck_entry
+                try:
+                    _append_task_error(task_id, pending_recheck_entry(_dv))
+                except Exception:
+                    pass
             _degrade_note = (f"收尾瞬时故障降级为完成：实质产出已留痕，收尾动作遇"
                              f"{_cls['error_class']}（{_cls['reason'][:150]}），未重试")
             try:

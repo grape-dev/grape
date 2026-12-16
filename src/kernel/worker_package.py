@@ -1085,6 +1085,28 @@ def _wheel_supports_python(whl_name: str, py_version: str) -> bool:
     return False
 
 
+def _list_wheel_names(whl_dir: str) -> list[str] | None:
+    """目录内 wheel 文件名（小写）；列目录失败返回 None（区别于空目录）。"""
+    try:
+        return [f.lower() for f in os.listdir(whl_dir) if f.endswith(".whl")]
+    except Exception:
+        return None
+
+
+def _missing_dep_wheels_from_names(names: list[str] | None,
+                                   py_version: str = "") -> list[str]:
+    """按已列举的 wheel 文件名计算依赖缺口；``names is None`` 表示目录不可读。"""
+    if names is None:
+        return list(WORKER_DEPS)
+    missing = []
+    for dep in WORKER_DEPS:
+        base = _dep_base_name(dep)
+        if not any(n.startswith(base + "-") and _wheel_supports_python(n, py_version)
+                   and _wheel_satisfies_dep(n, dep) for n in names):
+            missing.append(dep)
+    return missing
+
+
 def _missing_dep_wheels(whl_dir: str, py_version: str = "") -> list[str]:
     """校验 wheels 目录覆盖 WORKER_DEPS 每个顶层依赖在目标 Python 版本下有 wheel。
 
@@ -1097,17 +1119,7 @@ def _missing_dep_wheels(whl_dir: str, py_version: str = "") -> list[str]:
     - 同名依赖只留了**不满足声明版本约束**的旧 wheel（如 ``pyyaml>=6.0`` 只剩
       5.x），依赖上调后下载失败时缺口告警消失，包内固化旧依赖。
     """
-    try:
-        names = [f.lower() for f in os.listdir(whl_dir) if f.endswith(".whl")]
-    except Exception:
-        return list(WORKER_DEPS)
-    missing = []
-    for dep in WORKER_DEPS:
-        base = _dep_base_name(dep)
-        if not any(n.startswith(base + "-") and _wheel_supports_python(n, py_version)
-                   and _wheel_satisfies_dep(n, dep) for n in names):
-            missing.append(dep)
-    return missing
+    return _missing_dep_wheels_from_names(_list_wheel_names(whl_dir), py_version)
 
 
 def _wheel_supports_platform(whl_name: str, platform: str) -> bool:
@@ -1606,12 +1618,16 @@ def _snapshot_dep_gaps(whl_snap: str, whl_dir: str,
                        py_version: str) -> tuple[list[str], list[str]]:
     """把快照相对共享 wheel 目录的依赖缺口分成两类。
 
-    返回 ``(lost, unavailable)``：``lost`` 是共享目录仍有、快照却缺的依赖——只可能是
-    快照期间被并发回收，必须 fail-closed；``unavailable`` 是共享目录本身就没有的依赖
-    ——沿用降级契约，由安装端在线兜底。
+    返回 ``(lost, unavailable)``：``lost`` 是共享目录仍有、快照却缺的依赖——快照
+    期间被并发回收，必须 fail-closed；``unavailable`` 是共享目录本身就没有的依赖
+    ——沿用降级契约，由安装端在线兜底。每个目录只列举一次，两大类共用各自的那份
+    列举结果，不再为两类判定重复列目录；快照与共享目录仍是先后两次列举，两侧
+    之间没有原子一致视图。
     """
-    snap_missing = set(_missing_dep_wheels(whl_snap, py_version))
-    shared_missing = set(_missing_dep_wheels(whl_dir, py_version))
+    snap_names = _list_wheel_names(whl_snap)
+    shared_names = _list_wheel_names(whl_dir)
+    snap_missing = set(_missing_dep_wheels_from_names(snap_names, py_version))
+    shared_missing = set(_missing_dep_wheels_from_names(shared_names, py_version))
     return sorted(snap_missing - shared_missing), sorted(snap_missing & shared_missing)
 
 

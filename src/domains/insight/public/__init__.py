@@ -659,6 +659,22 @@ def record_no_progress_scan_failure() -> None:
     return _impl()
 
 
+def record_no_progress_redispatch(engine_switched: bool = False) -> None:
+    """停摆重派计数（runtime scheduler → insight Prometheus 指标，Issue #6792）。"""
+    from src.domains.insight.observability import (
+        record_no_progress_redispatch as _impl,
+    )
+    return _impl(engine_switched)
+
+
+def set_no_progress_redispatch_success_ratio(ratio) -> None:
+    """刷新停摆重派成功率 Gauge（Issue #6792）。"""
+    from src.domains.insight.observability import (
+        set_no_progress_redispatch_success_ratio as _impl,
+    )
+    return _impl(ratio)
+
+
 def record_llm_usage(provider: str, model: str, input_tokens: int, output_tokens: int,
                      cache_tokens: int = 0) -> None:
     """Prometheus 侧 LLM token 埋点（与用量台账同源）。"""
@@ -720,6 +736,8 @@ def new_run_id(prefix: str) -> str:
 __all__ += ["redact_issue_text", "normalize_tokens", "pipeline_trace_id",
             "record_task_enqueued", "record_task_dispatched", "record_task_terminal",
             "record_task_failed", "record_no_progress_scan_failure",
+            "record_no_progress_redispatch",
+            "set_no_progress_redispatch_success_ratio",
             "record_llm_usage", "record_usage",
             "record_repo_dispatch_lease_wait", "record_repo_dispatch_busy",
             "task_model_summary", "effective_model", "model_unknown", "master_usage_for_task", "master_run", "new_run_id"]

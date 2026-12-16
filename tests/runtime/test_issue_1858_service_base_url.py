@@ -24,7 +24,7 @@ GW = "https://gw.grape.example.com"
 def _patch_bases():
     return patch.multiple(
         "src.kernel.prompt_builder",
-        _resolve_business_base=lambda runtime_id=0: (BIZ, "server_base_url"),
+        _resolve_business_base=lambda *a, **k: (BIZ, "server_base_url"),
         _resolve_server_url=lambda runtime_id=0: RT,
     )
 
@@ -131,7 +131,7 @@ class TestResolveTaskServerEnv:
              patch("src.domains.runtime.engine.service.sync_task_session_token", return_value=""), \
              patch("src.api.event_pipeline.reconcile_task_scene_env"), \
              patch.multiple("src.kernel.prompt_builder",
-                            _resolve_business_base=lambda runtime_id=0: (BIZ, "server_base_url"),
+                            _resolve_business_base=lambda *a, **k: (BIZ, "server_base_url"),
                             _resolve_server_url=lambda runtime_id=0: RT), \
              patch("src.domains.mgmt.user.db.get_task_service_api_url_explicit", return_value=""), \
              patch("src.domains.mgmt.user.db.get_task_gateway_base_url", return_value=""):

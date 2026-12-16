@@ -835,9 +835,41 @@ def _pr_diagnosis_suggestions(facts: dict) -> list[dict]:
     return out
 
 
+def _env_float(name: str, default: float) -> float:
+    """读 float 型环境变量；写错不阻断模块导入（NR CS3-08），回退默认并留痕。"""
+    _raw = os.environ.get(name)
+    if _raw is None or str(_raw).strip() == "":
+        return default
+    try:
+        return float(_raw)
+    except (TypeError, ValueError):
+        log.warning(f"{name}={_raw!r} 不是数值，回退默认 {default}（PR 订阅伪卡片缓存）")
+        return default
+
+
+# 基数依据：单键 = 一个仓的全部 PR 伪卡片聚合，grape-dev/grape 实测 770 张
+#   （含 qa_history / diagnosis / latest_event 嵌套）；冷启动单次整仓扫实测 890ms。
+# 成本依据：列表路由每台 0.9~2.2 rps，5s TTL 仍可省掉约 80~90% 的整仓扫；陈旧度与
+#   同页 issue 卡的 `_cached_repo_list(5.0)` 保持同一口径（PR 卡不参与该缓存的
+#   主键核对，口径若不同，同页两类卡片的新鲜度会分裂）。取 5.0s，env 可覆盖。
+_PR_SUB_CACHE_TTL = _env_float("GRAPE_PR_SUB_CACHE_TTL", 5.0)
+# 容量依据：与 `_cached_repo_list` 的 64 条切尾口径对齐（同量级的仓级读缓存上界），
+#   满额按插入序切尾而不是整表 clear——整表清空会把所有热键同时打回 890ms 慢路径。
+_PR_SUB_CACHE_MAX_KEYS = 64
+_PR_SUB_CACHE: dict = {}
+_PR_SUB_CACHE_LOCK = _th_cache.Lock()
+
+
+def _pr_sub_cache_clear() -> None:
+    """清空 PR 订阅伪卡片的结果缓存（测试隔离 / 需要立即看到新轮次时手工失效）。"""
+    with _PR_SUB_CACHE_LOCK:
+        _PR_SUB_CACHE.clear()
+
+
 def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                                   event_seq: int = 0,
-                                  pr_number: int = 0) -> list[dict]:
+                                  pr_number: int = 0,
+                                  cache: bool = False) -> list[dict]:
     """查 PR 订阅事件（issue_id LIKE '#pr_%'），按 PR 号聚合为伪卡片。
 
     `scene_filter` / `event_seq` 只在诊断端点按所选失败轮次收窄事实；看板卡片
@@ -847,8 +879,32 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
     '#pr|_{n}|_%' ESCAPE '|'），只取该 PR 的轮次——诊断/处置端点不再全仓 IN
     扫描（A4 #2403）。  CS4-03：LIKE 中 `_` 是单字符通配符，`#pr_11_%` 会误匹配
     `#pr_110_scene`（`_` 吃掉 `0`）；用 ESCAPE '|' 转义字面下划线（mysql_compat 规则 3）。
+
+    结果可按入参元组做 30s 进程内缓存（`cache=True`，`GRAPE_PR_SUB_CACHE_TTL` 可调，<=0 关闭），
+    只给列表页这类「高频轮询 + 30s 内卡片本来就允许滞后」的读路径开；处置/诊断端点
+    必须拿库里的最新轮次（同一请求里刚标记完就要看 remaining），一律走缺省不缓存。
+    空结果不缓存——读失败会落成空列表，缓存它会把一次瞬时故障放大成整个 TTL 的空白卡片。
+    命中时返回逐卡浅拷贝：调用方给卡片补 attachments/creator 之类的顶层键不会回写缓存，
+    卡片里的事件列表按只读使用。
     """
+    _cache_ttl = _PR_SUB_CACHE_TTL if cache else 0
+    _cache_key = None
+    if _cache_ttl > 0:
+        # 键保留传入顺序（去重不排序）：卡片 scene_name 按 `repo_keys[0]` 解析，
+        # 排序后命中缓存会把另一个键下的场景名带回来（NR 建议 4 / CS7）。
+        _cache_key = (tuple(dict.fromkeys(str(k) for k in repo_keys if k)), scene_filter,
+                      int(event_seq), int(pr_number))
+        if not _cache_key[0]:
+            return []
+        _now = _time_cache.time()
+        with _PR_SUB_CACHE_LOCK:
+            _hit = _PR_SUB_CACHE.get(_cache_key)
+            if _hit is not None and (_now - _hit[0]) < _cache_ttl:
+                return [dict(it) for it in _hit[1]]
     items = []
+    # 「部分读失败」判定：分片查询（审核点/处置票据/任务状态）失败时卡片照常产出，
+    # 但字段是空的——这类降级结果不进缓存，否则一次瞬时故障被复制整个 TTL（NR 条件 2）。
+    _degraded = False
     placeholders = ",".join("?" * len(repo_keys))
     # 纯读出锁：PR 订阅事件是全仓扫描（实测 7k 行 + display_meta），原实现整段
     # 持进程级 db_lock 2~4.5s，是本机所有路由排队的主因（见 db_read.py）。
@@ -907,6 +963,9 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                         f"ORDER BY id ASC", repo_keys)
                 _review_rows = c.fetchall()
             except Exception:
+                # 审核点载体行读失败 → 卡片 review_point 为空，属降级结果：
+                # 打标后不进缓存，避免这次瞬时故障被放大成整个 TTL（NR 条件 2）。
+                _degraded = True
                 _review_rows = []
             # Issue #6789：失败处置与介入建单票据。两张表只服务诊断，读失败只降级
             # 诊断事实，不得清空 PR 订阅卡片（与上方事件查询分开守卫）。
@@ -943,6 +1002,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                     _intervention_rows = c.fetchall()
             except Exception:
                 log.warning("issues: PR failure disposition/ticket query failed", exc_info=True)
+                _degraded = True
                 _disposition_rows, _ticket_rows, _intervention_rows = [], [], []
             # 任务是否实际启动：只读 agent_tasks 的 started_at/status，按事件 seq 归属。
             _seqs = [int(r[0]) for r in rows] if rows else []
@@ -951,6 +1011,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                     from src.domains.runtime.event_status import latest_task_status_map
                     _task_rows = list(latest_task_status_map(c, _seqs).items())
                 except Exception:
+                    _degraded = True
                     _task_rows = []
         except Exception:
             # PR 订阅伪卡片为独立查询：读失败静默空列表（不并入主聚合的
@@ -1129,6 +1190,16 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
             "disposed": bool(_diag.get("disposed")),
             "failure_events": _diag.get("failure_events", []),
         })
+    if _cache_key is not None:
+        if items and not _degraded:
+            with _PR_SUB_CACHE_LOCK:
+                _PR_SUB_CACHE[_cache_key] = (_now, items)
+                # 满额按插入序切尾（保留最新），与 `_cached_repo_list` 同口径：
+                # 整表 clear 会把全部热键同时打回 890ms 慢路径。
+                if len(_PR_SUB_CACHE) > _PR_SUB_CACHE_MAX_KEYS:
+                    for _k in list(_PR_SUB_CACHE)[:-_PR_SUB_CACHE_MAX_KEYS]:
+                        _PR_SUB_CACHE.pop(_k, None)
+        return [dict(it) for it in items]
     return items
 
 class _PrDispositionBody(BaseModel):
@@ -1487,14 +1558,18 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
 
     Phase C1/C3：`issue` 单表为权威（已收编 + 停写 issue_state），直接读 issue 卡片行；
     `issue_state` 仅作停写过渡期兜底。
-    numbers（Issue #542）：可选 issue_number 集合，非空时按集合收窄（列表页只富化返回集合）。
+    numbers（Issue #542）：可选 issue_number 集合，非空时按集合收窄（列表页只富化返回集合）；
+    None = 不收窄（保留异常路径旧的全量语义），空列表 = 明确没有任何编号（直接返回空，
+    不放大成整仓查询——列表页筛不到卡片时曾因此整仓扫一遍 issue/事件）。
     """
     from src.kernel.session_manager import db, db_lock
     out = {}
+    if numbers is not None and not numbers:
+        return out
     placeholders = ",".join("?" * len(repo_keys))
     _num_clause = ""
     _num_params: list = []
-    if numbers:
+    if numbers is not None:
         _num_clause = f" AND issue_number IN ({','.join('?' * len(numbers))})"
         _num_params = list(numbers)
     # 1. issue 单表（权威）
@@ -1531,7 +1606,7 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
     #    按 repo_keys 优先级 + id 升序取行，过渡期兜底也不随查询行序漂移。
     _iid_clause = ""
     _iid_params: list = []
-    if numbers:
+    if numbers is not None:
         _iids = [f"#{n}" for n in numbers]
         _iid_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
         _iid_params = _iids
@@ -1573,7 +1648,8 @@ def _repo_key_priority_order(repo_keys: list[str]) -> tuple:
 def _task_status_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
     """仓库内 issue_number → tasks.status（任务中心状态）。
 
-    numbers（Issue #4022）：可选 issue_number 集合，非空时按集合收窄（详情只取目标 Issue）。
+    numbers（Issue #4022）：可选 issue_number 集合，非空时按集合收窄（详情只取目标 Issue）；
+    None = 不收窄，空列表 = 明确无编号（直接返回空，与 `_issue_stage_map` 同口径）。
     同号多行（镜像 repo_key）时按 repo_keys 顺序**首个命中**为准（`setdefault` +
     SQL `ORDER BY` 按 repo_keys 优先级排序，QA Standards-3：docstring 承诺与
     实际取行一致，不因无排序导致 setdefault 取任意行）；status 列可空，
@@ -1584,7 +1660,9 @@ def _task_status_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
     placeholders = ",".join("?" * len(repo_keys))
     _num_clause = ""
     _num_params: list = []
-    if numbers:
+    if numbers is not None and not numbers:
+        return out
+    if numbers is not None:
         _num_clause = f" AND issue_number IN ({','.join('?' * len(numbers))})"
         _num_params = list(numbers)
     _order_sql, _order_params = _repo_key_priority_order(repo_keys)
@@ -1747,7 +1825,7 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
     placeholders = ",".join("?" * len(repo_keys))
     _num_clause = ""
     _num_params: list = []
-    if numbers:
+    if numbers is not None:
         # Issue #4162（QA round-14 N2②）：收窄查询兼容历史裸 N 行——候选集经内核
         # issue_id_candidates（#n 与裸 n 双形态；归一化规则只在内核，路由层不内联）。
         from src.kernel.issue_ident import issue_id_candidates
@@ -3418,9 +3496,14 @@ async def cancel_issue(issue_id: int, user: dict = Depends(require_no_session_to
 
 @router.post("/{issue_id}/resume", operation_id="issues_resume", summary="Resume cancelled or failed issue", description="Resumes a cancelled or failed requirement from its last completed stage.")
 async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
-    """恢复已取消或失败的需求：回到最后完成节点继续流转（Issue #4238 放开 failed）。"""
-    from src.api.session_store import get_issue_stage
-    from src.kernel.session_manager import db, db_lock
+    """恢复已取消或失败的需求：回到最后完成节点继续流转（Issue #4238 放开 failed）。
+
+    恢复主体在 ``issue_resume_core``（评论 ``/resume`` 共用同一实现）；同步核心含 5s
+    urlopen，必须 ``to_thread`` 执行，不能在事件循环里裸跑。
+    """
+    from src.domains.runtime.issue_resume import issue_resume_core
+
+    from src.kernel.session_manager import db_lock
     with db_lock:
         c = _rt_db.cursor()
         c.execute("SELECT status, repo_key, issue_number FROM issue WHERE id=? AND (user_id=? OR user_id=0)",
@@ -3431,86 +3514,8 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
         status, repo_key, issue_number = row[0], row[1], row[2]
         if status not in ('cancelled', 'failed'):
             raise HTTPException(status_code=400, detail={"code": 400, "message": "仅已取消或失败的需求可恢复"})
-        # Issue #1741：同一 repo_key+issue_number 多行全量幂等恢复（只改状态，不插入新卡，
-        # 避免恢复后产生重复卡片）。
-        # Issue #4238：failed 与 cancelled 同走恢复入口，恢复后回到 processing 并重派。
-        if repo_key and issue_number:
-            c.execute(
-                "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
-                (repo_key, issue_number))
-        else:
-            c.execute(
-                "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL WHERE id=?",
-                (issue_id,))
-        _rt_db.commit()
-    _issue_id = f"#{issue_number}" if issue_number else ""
-    if _issue_id:
-        from src.api.event_store import get_events
-        _events = get_events(repo_key, issue_id=_issue_id, limit=50)
-        _last_completed_agent = ""
-        for _e in reversed(_events):
-            if _e.get("status") == "completed" and _e.get("agent_type"):
-                _last_completed_agent = _e["agent_type"]
-                break
-        from src.api.pipeline_config import get_pipeline_config
-        from src.api.session_store import get_issue_scene
-        _scene_tuple = get_issue_scene(repo_key, _issue_id)
-        _scene_id = (_scene_tuple[0] if _scene_tuple and _scene_tuple[0] else "") or "default"
-        _pipe_cfg = get_pipeline_config(_scene_id, repo_key=repo_key)
-        _nodes = (_pipe_cfg or {}).get("nodes", [])
-        _resume_stage = ""
-        if _last_completed_agent:
-            for _n in _nodes:
-                if _n.get("id") == _last_completed_agent:
-                    _resume_stage = _n.get("next", "")
-                    break
-        if not _resume_stage:
-            _resume_stage = _nodes[0].get("id", "vod") if _nodes else "vod"
-        if _resume_stage and _resume_stage not in ("done", ""):
-            from src.api.session_store import set_issue_stage
-            set_issue_stage(repo_key, _issue_id, _resume_stage, "resume")
-            try:
-                import urllib.request, json as _json
-                # Issue #1858：恢复续办走 A2A 控制面基址（含可选网关 /a2a 前缀）。
-                from src.kernel.prompt_builder import resolve_a2a_base
-                _a2a_base = resolve_a2a_base()
-                if not _a2a_base:
-                    raise RuntimeError("A2A base_url unresolved")
-                _a2a_url = _a2a_base.rstrip("/") + "/api/a2a"
-                _a2a_payload = _json.dumps({
-                    "agent": _resume_stage,
-                    "payload": {
-                        "repository": repo_key.replace("gitcode:", ""),
-                        "issue_number": issue_number,
-                        "context": f"resume from cancelled, last_completed={_last_completed_agent}, next={_resume_stage}",
-                    }
-                }).encode()
-                _req = urllib.request.Request(
-                    _a2a_url,
-                    data=_a2a_payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST")
-                # 同步 HTTP POST 不能在事件循环里裸跑（5s 超时会连带卡住整个进程）
-                await asyncio.to_thread(urllib.request.urlopen, _req, timeout=5)
-                log.info(f"Issue #{issue_id} resumed → re-dispatched to stage={_resume_stage}")
-            except Exception as _e:
-                from src.kernel.prompt_builder import format_base_url_candidates
-                try:
-                    _candidates = format_base_url_candidates("/api/a2a")
-                except Exception:
-                    _candidates = ""
-                log.warning(f"Issue #{issue_id} resume re-dispatch failed: {_e}; {_candidates}")
-            # Issue #5304：把终态期间收到的用户追补消息按 seq 去重补投给恢复目标 agent。
-            try:
-                from src.domains.runtime.engine.terminal_replay import replay_terminal_comments
-                _replay = replay_terminal_comments(repo_key, _issue_id, _resume_stage, _scene_id)
-                if _replay.get("replayed"):
-                    log.info(f"Issue #{issue_id} resumed → replayed "
-                             f"{_replay['replayed']} pending message(s) to {_resume_stage} "
-                             f"seq={_replay.get('replay_seq')}")
-            except Exception as _rpe:
-                log.warning(f"Issue #{issue_id} resume pending-message replay failed: {_rpe}")
+
+    await asyncio.to_thread(issue_resume_core, repo_key, issue_number, issue_id=issue_id)
     log.info(f"Issue #{issue_id} resumed by user")
     return {"ok": True, "issue_id": issue_id, "status": "processing"}
 
@@ -5609,7 +5614,7 @@ def list_repo_issues(owner: str, repo: str,
     # failed 的 PR 卡，total 随之虚高；单值/多值同口径后返回集合才与 statuses 一致。
     # statuses 优先于 status（与 issue 行 where 子句的互斥判定保持同一优先级）。
     _pr_status_filter = statuses_set or ({status} if status else set())
-    pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys), q, _pr_status_filter)
+    pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys, cache=True), q, _pr_status_filter)
     for _pit in pr_items:
         _pit.setdefault("attachments", [])
         # Issue #805: PR 伪卡片无创建人概念（触发者语义保留 assignee），creator 置空防前端 undefined
@@ -5667,10 +5672,12 @@ def list_repo_issues(owner: str, repo: str,
             issues.sort(key=lambda it: it.get("created_at") or "", reverse=(sort_order == "desc"))
 
     # 事件聚合字段 + number/task_status/owner_agent 等别名（原 issues_list 字段兼容）
-    # Issue #542：聚合按返回集合收窄（只格式化返回卡片的 events，不扫全仓事件）
+    # Issue #542：聚合按返回集合收窄（只格式化返回卡片的 events，不扫全仓事件）。
+    # 空集合原样传下去（空列表 = 本页没有任何编号），不能 `or None`：筛不到任何卡片时
+    # 那一次请求会把该仓全部历史事件读出来分组（整仓 8.7 万行级别）。
     _numbers = [str(it.get("issue_number")) for it in issues if it.get("issue_number")]
-    group_map = _group_events_by_issue(repo_keys, numbers=_numbers or None)
-    stage_map = _issue_stage_map(repo_keys, numbers=_numbers or None)
+    group_map = _group_events_by_issue(repo_keys, numbers=_numbers)
+    stage_map = _issue_stage_map(repo_keys, numbers=_numbers)
     # Issue #926 + #648：仓库级批量附件映射（避免逐卡 OBS list）
     _attach_map = _issue_attachments_batch(repo_keys)
     for it in issues:

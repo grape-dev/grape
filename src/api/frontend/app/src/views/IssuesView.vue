@@ -125,6 +125,16 @@
               </button>
             </div>
           </div>
+          <span v-if="filterActive" class="isk-filter-chip">
+            <span class="isk-filter-chip-txt" :title="filterSummary">{{ filterSummary }}</span>
+            <button
+              class="isk-filter-chip-x"
+              :title="t('filter_clear')"
+              @click="clearAllFilters"
+            >
+              ✕
+            </button>
+          </span>
           <div style="flex: 1"></div>
           <!-- 视图切换 popover：列表/看板 -->
           <div class="isk-pop-wrap">
@@ -1665,6 +1675,89 @@ const statusOpts = computed(() => [
 const assignees = computed(() =>
   [...new Set(tasks.value.map((tk) => cardOwner(tk)).filter(Boolean))].sort()
 )
+// Issue #6832：筛选条件按仓库持久化（与排序 task_sort_* 同风格）。
+// 创建人选项来自已加载任务，首屏请求前拿不到，所以把选项快照随筛选一起落盘，
+// 恢复时据此校验创建人是否仍在该仓库出现；失效项丢弃，避免恢复出一个空看板。
+const FILTER_PREF_PREFIX = 'task_filter_'
+let filterCreators = new Set()
+// 恢复出的创建人需在首屏数据到齐后对账一次：快照只增不减，只能证明「历史上出现过」。
+let reconcilePending = false
+function filterPrefKey() {
+  const repo = currentRepo()
+  return FILTER_PREF_PREFIX + (repo ? repo.fullName : 'all')
+}
+function loadFilters() {
+  try {
+    const saved = JSON.parse(G.localStorage.getItem(filterPrefKey()) || '{}')
+    const knownStatuses = new Set(statusOpts.value.map((o) => o.k))
+    filterCreators = new Set(
+      Array.isArray(saved.creators)
+        ? saved.creators.filter((c) => typeof c === 'string' && c)
+        : []
+    )
+    filterStatuses.value = Array.isArray(saved.statuses)
+      ? [...new Set(saved.statuses.filter((k) => knownStatuses.has(k)))]
+      : []
+    filterAssignees.value = Array.isArray(saved.assignees)
+      ? [
+          ...new Set(
+            saved.assignees.filter(
+              (a) => typeof a === 'string' && a && filterCreators.has(a)
+            )
+          ),
+        ]
+      : []
+  } catch (e) {
+    /* localStorage 不可用/内容损坏 → 保持空筛选，不阻断主流程 */
+  }
+  reconcilePending = filterAssignees.value.length > 0
+}
+function saveFilters() {
+  // 创建人选项只增不减：当前选项受筛选影响，历史值仍需留在快照里参与下次校验
+  assignees.value.forEach((a) => filterCreators.add(a))
+  try {
+    G.localStorage.setItem(
+      filterPrefKey(),
+      JSON.stringify({
+        statuses: filterStatuses.value.slice(),
+        assignees: filterAssignees.value.slice(),
+        creators: [...filterCreators],
+      })
+    )
+  } catch (e) {
+    /* ignore */
+  }
+}
+// Issue #6832：快照只增不减，恢复校验只能证明创建人「历史上出现过」。仓库里已消失的
+// 创建人仍会通过校验，creators= 返回空即空看板。首屏数据到齐后丢弃结果中不存在的
+// 已恢复创建人并重拉一次，避免恢复出空看板。
+function reconcileRestoredFilters() {
+  if (!reconcilePending) return
+  reconcilePending = false
+  if (!filterAssignees.value.length) return
+  const present = new Set(tasks.value.map((tk) => cardOwner(tk)).filter(Boolean))
+  const kept = filterAssignees.value.filter((a) => present.has(a))
+  if (kept.length === filterAssignees.value.length) return
+  filterAssignees.value = kept
+  saveFilters()
+  page.value = 1
+  if (repoOf()) resetAndLoad()
+  else loadTasks()
+}
+const filterSummary = computed(() => {
+  const parts = []
+  if (filterStatuses.value.length) {
+    parts.push(
+      t('filter_status') +
+        ' ' +
+        filterStatuses.value.map((k) => STATUS_LABELS.value[k] || k).join(' / ')
+    )
+  }
+  if (filterAssignees.value.length) {
+    parts.push(t('filter_creator') + ' ' + filterAssignees.value.join(' / '))
+  }
+  return parts.length ? t('filter_summary', { text: parts.join(' · ') }) : ''
+})
 const filterActive = computed(
   () => filterStatuses.value.length > 0 || filterAssignees.value.length > 0
 )
@@ -1678,6 +1771,7 @@ function toggleFilterStatus(k) {
   const i = filterStatuses.value.indexOf(k)
   if (i >= 0) filterStatuses.value.splice(i, 1)
   else filterStatuses.value.push(k)
+  saveFilters()
   page.value = 1
   // Issue #926：状态筛选映射 statuses= 走服务端过滤 → 重置回第 1 屏重拉
   // mine 分页后同样要服务端过滤（本地过滤只作用于已加载页）
@@ -1687,18 +1781,29 @@ function toggleFilterAssignee(a) {
   const i = filterAssignees.value.indexOf(a)
   if (i >= 0) filterAssignees.value.splice(i, 1)
   else filterAssignees.value.push(a)
+  saveFilters()
   page.value = 1
   loadTasks() // 创建人过滤走后端参数
 }
 function clearAssigneeFilter() {
   filterAssignees.value = []
+  saveFilters()
   page.value = 1
   loadTasks()
 }
 function clearStatusFilter() {
   filterStatuses.value = []
+  saveFilters()
   page.value = 1
   if (repoOf() && viewMode.value === 'repo_all') resetAndLoad()
+}
+function clearAllFilters() {
+  filterStatuses.value = []
+  filterAssignees.value = []
+  saveFilters()
+  page.value = 1
+  if (repoOf()) resetAndLoad()
+  else loadTasks()
 }
 function switchTaskView(k) {
   taskView.value = k
@@ -1727,8 +1832,7 @@ function switchViewMode(mode) {
   saveViewMode(mode) // Issue #1740：记住上次视图模式
   sel.value = null
   page.value = 1
-  filterStatuses.value = []
-  filterAssignees.value = []
+  // Issue #6832：视图切换保留筛选口径（筛选按仓库持久化，不随视图切换清空）
   loadTasks()
 }
 
@@ -2052,6 +2156,7 @@ function commitBoardRound(round) {
   loaded.value = true
   loadError.value = ''
   boardRefreshFailed.value = false
+  reconcileRestoredFilters()
 }
 // Issue #2649：导航/切页导致回合作废——不视为刷新失败，收敛后由 commit 直接丢弃
 function abandonBoardRound(round) {
@@ -2218,12 +2323,6 @@ const agentStatusCardHtml = computed(() => {
     running: { color: '#3b82f6', bg: '#3b82f6', icon: '●', label: t('agent_status.running') },
     completed: { color: 'var(--g)', bg: 'var(--g)', icon: '✓', label: t('agent_status.completed') },
     failed: { color: '#ef4444', bg: '#ef4444', icon: '✕', label: t('agent_status.failed') },
-    failed_passed: {
-      color: 'var(--chart-warn)',
-      bg: 'var(--chart-warn)',
-      icon: '!',
-      label: t('agent_status.failed_passed'),
-    },
     cancelled: {
       color: 'var(--t3)',
       bg: 'var(--chip-bg)',
@@ -2245,14 +2344,13 @@ const agentStatusCardHtml = computed(() => {
     const isRunningS = s.status === 'running'
     const isCompletedS = s.status === 'completed'
     const isFailedS = s.status === 'failed'
-    const isPassedFailS = s.status === 'failed_passed'
     // Pulse via a class: Vue renames @keyframes inside a scoped style block
     // (iskPulse-<hash>) and never rewrites an inline animation name, so an
     // inline `animation:iskPulse ...` silently stops matching and the dot
     // stops breathing.
     const pulseCls = isRunningS ? ' isk-pulse' : ''
     const seq = s.latest_seq
-    const clickable = (isRunningS || isCompletedS || isFailedS || isPassedFailS) && seq
+    const clickable = (isRunningS || isCompletedS || isFailedS) && seq
     const clickAttr = clickable ? ` data-isk-jump="${seq}" style="cursor:pointer"` : ''
     html += `<div class="isk-node"${clickAttr}>`
     html += `<div class="isk-node-dot${pulseCls}" style="background:${si.bg}">${si.icon}</div>`
@@ -2365,8 +2463,6 @@ const pipelineCardHtml = computed(() => {
       const isCompleted = ns === 'completed' || ns === 2
       const isCurrent = ns === 'current' || ns === 1
       const isFailed = ns === 'failed' || ns === 3
-      // Issue #6539: failed earlier, later stages already advanced.
-      const isPassedFail = ns === 'failed_passed' || ns === 6
       const isCancelledN = ns === 'cancelled' || ns === 4
       const isSkipped = ns === 'skipped' || ns === 5
       const col = isCompleted
@@ -2375,31 +2471,23 @@ const pipelineCardHtml = computed(() => {
           ? 'var(--a-text)'
           : isFailed
             ? 'var(--r)'
-            : isPassedFail
-              ? 'var(--chart-warn)'
-              : isCancelledN
-                ? 'var(--t3)'
-                : isSkipped
-                  ? 'var(--t3)'
-                  : 'var(--t3)'
+            : 'var(--t3)'
       const bg = isCompleted
         ? 'var(--g)'
         : isCurrent
           ? 'var(--a-text)'
           : isFailed
             ? 'var(--r)'
-            : isPassedFail
-              ? 'var(--chart-warn)'
-              : isCancelledN
+            : isCancelledN
+              ? 'var(--t3)'
+              : isSkipped
                 ? 'var(--t3)'
-                : isSkipped
-                  ? 'var(--t3)'
-                  : 'var(--chip-bg)'
+                : 'var(--chip-bg)'
       // Pulse via a class, for the same reason as the agent-status dots above.
       const pulseCls = isCurrent ? ' isk-pulse' : ''
       const nodeSeq = (n.latest_event && n.latest_event.seq) || ''
       // Issue #566：failed/cancelled 终态节点也可点进事件详情执行重新派发
-      const clickable = isCurrent || isCompleted || isFailed || isPassedFail || isCancelledN
+      const clickable = isCurrent || isCompleted || isFailed || isCancelledN
       const clickAttr = clickable
         ? nodeSeq
           ? ` data-isk-jump="${nodeSeq}"`
@@ -2410,9 +2498,7 @@ const pipelineCardHtml = computed(() => {
         ? '✓'
         : isFailed
           ? '✕'
-          : isPassedFail
-            ? '!'
-            : isCancelledN
+          : isCancelledN
               ? '⊘'
               : isSkipped
                 ? '–'
@@ -2420,9 +2506,6 @@ const pipelineCardHtml = computed(() => {
       html += `<div class="isk-fnode"${clickAttr} style="cursor:${clickable ? 'pointer' : 'default'}">`
       html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
       html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
-      if (isPassedFail) {
-        html += `<span style="font-size:10px;color:var(--chart-warn);margin-left:4px">${esc(tp('status_failed_passed'))}</span>`
-      }
       html += '</span>'
       html += '</div>'
       if (i < nodes.length - 1) {
@@ -4177,6 +4260,7 @@ function loadTasks(opts) {
       }
       loaded.value = true
       loadError.value = ''
+      reconcileRestoredFilters()
       // Issue #175: 刷新选中/详情指向新对象（旧引用字段已过时）
       if (sel.value) {
         const updated = tasks.value.find((tk) => tk.id === sel.value.id)
@@ -4535,6 +4619,8 @@ onMounted(function () {
     G.window._deeplinkIssueNumber = null
   }
   G.window._pendingTaskDetailId = null
+  // Issue #6832：首屏请求前恢复上次筛选，保证 statuses=/creators= 口径与上次一致
+  loadFilters()
   loadTasks()
   loadTakeovers()
   startPoll()
@@ -4650,6 +4736,36 @@ onBeforeUnmount(function () {
   height: 6px;
   border-radius: 50%;
   background: #3b82f6;
+}
+.isk-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 320px;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--b);
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--t3);
+  background: var(--chip-bg);
+  flex-shrink: 0;
+}
+.isk-filter-chip-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.isk-filter-chip-x {
+  border: none;
+  background: none;
+  padding: 0 4px;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  color: var(--t3);
+}
+.isk-filter-chip-x:hover {
+  color: var(--t);
 }
 .isk-popover {
   position: absolute;

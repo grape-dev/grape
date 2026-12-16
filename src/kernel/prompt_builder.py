@@ -170,7 +170,8 @@ def resolve_task_server_env(runtime_id: int = 0) -> dict:
     便于运维定位基址错配。来源由 `_resolve_business_base` 显式返回，不再依赖
     线程内隐式通道。
     """
-    business_url, business_source = _resolve_business_base(runtime_id)
+    _fail: dict = {}
+    business_url, business_source = _resolve_business_base(runtime_id, _fail)
     runtime_url = _resolve_server_url(runtime_id)
     env = {
         "GRAPE_SERVER_URL": business_url,
@@ -196,6 +197,10 @@ def resolve_task_server_env(runtime_id: int = 0) -> dict:
         f"GRAPE_ISSUE_BASE_URL={_redact_url(env['GRAPE_ISSUE_BASE_URL'])}; "
         f"GRAPE_A2A_BASE_URL={_redact_url(env['GRAPE_A2A_BASE_URL'])}; "
         f"sources={env['GRAPE_BASE_URL_SOURCES']}")
+    # Issue #6810: no-candidate and all-rejected both land on the same inject-fail metric.
+    if not business_url:
+        _probe_metrics.observe_task_env_inject_fail(
+            _fail.get("reason") or _probe_metrics.REASON_NO_CANDIDATE)
     return env
 
 # Issue #4507：任务执行环境业务 API 基址缺失的错误码（任务侧 fail-closed 判据）。
@@ -234,6 +239,7 @@ def ensure_task_business_base_env(env: dict, *, fallback: str = "",
         return True, ""
     runtime_url = (env.get("RUNTIME_SERVER_URL") or "").strip()
     if degraded:
+        _probe_metrics.observe_task_env_inject_fail(_probe_metrics.REASON_DEGRADED)
         message = (
             f"[{SERVER_URL_DEGRADED_CODE}] 任务执行环境业务 API 基址已判定不可用（{where}）："
             "派发侧探测的候选全部失败，已显式注入空 GRAPE_SERVER_URL 让下游 fail-closed，"
@@ -241,6 +247,7 @@ def ensure_task_business_base_env(env: dict, *, fallback: str = "",
             "或重派任务使 resolve_task_server_env 重新探测；"
             f"RUNTIME_SERVER_URL={_redact_url(runtime_url) or '-'}。")
         return False, message
+    _probe_metrics.observe_task_env_inject_fail(_probe_metrics.REASON_MISSING)
     message = (
         f"[{SERVER_URL_MISSING_CODE}] 任务执行环境未注入业务 API 基址 GRAPE_SERVER_URL"
         f"（{where}）；grape CLI 会静默回落 http://localhost:8000 导致连接被拒，"
@@ -3049,7 +3056,8 @@ def _business_candidate_chain(runtime_id: int, explicit: str,
     return deduped, local
 
 
-def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
+def _resolve_business_base(runtime_id: int = 0,
+                           fail_out: dict | None = None) -> tuple[str, str]:
     """求值业务 API 基址并返回 (基址, 命中来源分支)。
 
     Issue #3766：不再对「显式配置 / 远程 runtime」跳过校验——它们同样可能被
@@ -3149,12 +3157,18 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
             if _should_log_probe_failure(chain_key):
                 _log_safe(_probe_log_level(chain_key, max_streak, attribution), message)
             _probe_metrics.observe_fallback(_probe_metrics.REASON_DEGRADED)
+            if fail_out is not None:
+                fail_out["reason"] = "all_candidates_rejected"
             return "", "degraded"
         # 无任何候选（极端配置缺失）：远程 runtime 不得注入本机回环。
         if local is False:
             _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
+            if fail_out is not None:
+                fail_out["reason"] = "no_candidate_local_disabled"
             return "", "degraded"
         _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
+        if fail_out is not None:
+            fail_out["reason"] = "no_candidate"
         return "", "degraded"
     except BusinessApiGuardError:
         raise

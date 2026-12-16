@@ -8,7 +8,7 @@ M3：/api/runtime/* 协议端点（register/heartbeat/claim/report），仅 rta_
 import asyncio, collections, contextlib, hashlib, json, os, threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import NoReturn, Union
+from typing import Annotated, NoReturn, Union
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 # Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
@@ -2172,7 +2172,7 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
         s.update(_payload)
 
 
-@router.get("/admin/machine-health/{runtime_id}", operation_id="runtime_machine_health_detail", summary="Single runtime health detail", description="Health detail for a single engine. Issue #498: includes health_abnormal/health_reason (unified verdict), failed_tasks_effective (decayed-window failures) and last_failure_at for self-heal observability. Issue #6770: a worker session (tk_) reads only the runtime its own task runs on.")
+@router.get("/admin/machine-health/{runtime_id}", operation_id="runtime_machine_health_detail", summary="Single runtime health detail", description="Health detail for a single engine. Issue #498: includes health_abnormal/health_reason (unified verdict), failed_tasks_effective (decayed-window failures) and last_failure_at for self-heal observability. Issue #6770: a worker session (tk_) reads only the runtime its own task runs on. Issue #6831: the payload now states its counting caliber — stats_window_days / stats_window_start / counted_statuses / excluded_failure_categories — and last_failure_task_id, so health.total_tasks and last_failure_at can be reconciled with the enumerable task rows (the task list view is unfiltered by task status and includes rows outside the health window).")
 def machine_health_detail(runtime_id: int, user: dict = Depends(require_runtime_read)):
     """获取单个引擎的健康度详情。
 
@@ -2180,6 +2180,9 @@ def machine_health_detail(runtime_id: int, user: dict = Depends(require_runtime_
     （统一错误结构），不再回退 get_health_score 现算通路返回 200 全量结构。
     Issue #6770：worker 会话先校验目标 runtime 与会话自身任务一致（跨 runtime → 403），
     再走存在性校验，避免会话 token 读他机健康。
+    Issue #6831：force_refresh 现算路径回带统计口径字段（窗口/计入终态/排除类别）
+    与 last_failure_task_id；`last_failure_at` 取「按 completed_at DESC 的连败链首个
+    失败行」，新近已有成功终态时可能为空，与任务列表行不是同一选择口径。
     """
     ensure_session_runtime_read(user, runtime_id)
     with _domain_cursor("runtime") as c:
@@ -4208,10 +4211,11 @@ def _runtime_scope_visible(runtime_row, vis: dict) -> bool:
     return engine_visible(runtime_row[0], runtime_row[1], vis)
 
 
-@router.get("/runtimes/{runtime_id}/tasks", operation_id="runtime_tasks_list", summary="List runtime tasks", description="Tasks of a device (front-end device view). Issue #6770: a worker session (tk_) may read the whole-device view of the runtime its own task runs on; other devices stay denied.")
+@router.get("/runtimes/{runtime_id}/tasks", operation_id="runtime_tasks_list", summary="List runtime tasks", description="Tasks of a device (front-end device view). Issue #6770: a worker session (tk_) may read the whole-device view of the runtime its own task runs on; other devices stay denied. Issue #6831: the response carries `total`/`has_more` alongside `limit`/`offset`, so callers can page the full task set instead of guessing from a silently truncated view; `total` counts the matching rows before the per-row visibility filter and `filtered_out` reports how many rows the current page dropped, so page the raw set by advancing `offset` by `limit` (not by `len(tasks)`).")
 def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_runtime_read),
                              status: str = "",
                              limit: int = Query(50, ge=1, le=500, description="最多返回条数，1-500"),
+                             offset: Annotated[int, Query(ge=0, description="原始行集合的偏移（Issue #6831）；按 limit 步进，不要按本页 visible 行数步进，否则 filtered_out>0 时会漏行")] = 0,
                              repo: str = ""):
     """设备任务列表（M4 前端设备 [查看任务]）。
 
@@ -4219,6 +4223,13 @@ def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_runtime_rea
     no-progress 重派后未被认领、sweeper 收口 failed 的任务不再从设备视图消失。
     Issue #6770：worker 会话只读其自身任务所在 runtimes 的整机视图
     （`ensure_session_runtime_read` 先拦截跨 runtime），用户身份仍走账户级过滤。
+    Issue #6831：`total` 与列表共用同一 WHERE，在 LIMIT 之前 COUNT；分页游标
+    `offset` 作用于**原始行集合**。行级可见性仍在 Python 侧过滤（task_visible），
+    因此 `total` = 过滤前行数、`filtered_out` = 本页被过滤掉的行数：
+    - 整机视图（scope_visible）与 worker 会话不丢行，`总并集 + filtered_out == total`；
+    - 受限调用方按 `offset += limit` 逐页取，下一页从原始集合继续，不会因本页过滤
+      而漏行（不能用 `len(tasks)` 步进）。
+    `has_more = offset + len(本页原始行) < total`，截断显式化。
     """
     worker_device_view = ensure_session_runtime_read(user, runtime_id)
     clauses: list = []
@@ -4244,22 +4255,33 @@ def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_runtime_rea
             _rk_list = [f"gitcode:{_base}", f"github:{_base}"]
             clauses.append(f"t.repo_key IN ({','.join('?' * len(_rk_list))})")
             params.extend(_rk_list)
+        _where_sql = " AND ".join(clauses)
+        c.execute(
+            "SELECT COUNT(*) FROM agent_tasks t "
+            "LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
+            f"WHERE {_where_sql}",
+            params)
+        _cnt = c.fetchone()
+        total = int(_cnt[0] or 0) if _cnt else 0
         c.execute(
             "SELECT t.id, t.repo_key, t.agent_type, t.skill, t.status, t.exit_code, "
             "t.result_text, t.created_at, t.started_at, t.completed_at, t.issue_id, "
             "t.event_seq, t.user_id, t.account, r.credential_id, r.host_name, r.id "
             "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
-            f"WHERE {' AND '.join(clauses)} ORDER BY t.created_at DESC LIMIT ?",
-            params + [limit])
+            f"WHERE {_where_sql} ORDER BY t.created_at DESC LIMIT ? OFFSET ?",
+            params + [limit, offset])
+        _rows = c.fetchall()
         from src.kernel.issue_ident import event_seq_domain_fields
         tasks = []
-        for r in c.fetchall():
+        filtered_out = 0
+        for r in _rows:
             if (not worker_device_view and not scope_visible
                     and not task_visible({
                         "user_id": r[12], "account": r[13], "repo_key": r[1],
                         "has_runtime": r[16] is not None,
                         "runtime_credential_id": r[14], "host_name": r[15],
                     }, vis)):
+                filtered_out += 1
                 continue
             tasks.append(
                 {"id": r[0], "repo_key": r[1], "agent_type": r[2], "skill": r[3],
@@ -4268,7 +4290,8 @@ def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_runtime_rea
                  "completed_at": normalize_event_time(r[9]),
                  "issue_id": r[10] or "", "event_seq": r[11] or 0,
                  **event_seq_domain_fields(r[11])})
-        return {"tasks": tasks}
+        return {"tasks": tasks, "total": total, "has_more": offset + len(_rows) < total,
+                "limit": limit, "offset": offset, "filtered_out": filtered_out}
 
 
 @router.get("/runtimes/{runtime_id}/sessions", operation_id="runtime_sessions_list", summary="List runtime sessions", description="Engine sessions filtered by agent_tasks.runtime_id; only sessions with matching tasks are returned.")

@@ -3342,6 +3342,14 @@ def _enqueue_target_is_sandbox(runtime_id, pool_engine_ids: str = "") -> bool:
         return False
 
 
+class TaskEnvInjectBlocked(RuntimeError):
+    """Issue #6810：派发前接管 GRAPE_SERVER_URL 漏注入——任务未创建。
+
+    `enqueue_task` 单点闸门已把事件置 failed（server_url_missing）并告警后抛出，
+    调用方按「未入队」处理，不得继续落 dispatched 回执或等任务终态。
+    """
+
+
 def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                  runtime_session_id="", event_type="", account="", user_id=0,
                  repo_gitcode_token="", user_gitcode_token="", env_extra=None,
@@ -3466,6 +3474,9 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
     # Issue #3914 B：解析出的权威 skill_id 回写任务行列——入队时把「按名解析」结果只用在
     # skill_files/路径上，列仍存调用方入参（PR 订阅传 0 → 列恒 0），direct evt 重建因此无源。
     _resolved_skill_id = 0
+    # Issue #6820 C：任务行 skill 列与 skill_files 同源于解析出的 skill_id 行内的
+    # skill_name；调用方/节点绑定名只在无法解析时兜底，避免 name/id 双源。
+    _skill_file_name = skill or ""
     if skill:
         try:
             from src.domains.mgmt.public import resolve_skill_id, get_skill_path, get_skill_object_key, get_skill_by_id
@@ -3495,17 +3506,22 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
             # 调用方 id 有效时二者相同（① 直接用它）；调用方 id 已失效（技能被删/停用）时
             # 以按名重解析的结果落列，避免任务行留一个悬空 id 让 direct evt 重建取到空路径。
             _resolved_skill_id = int(_sid or 0)
+            # Issue #6820 C：skill_files 的包名与 obs key 同源于解析出的 skill_id 行，
+            # 调用方/节点绑定名只作任务行展示字段，不参与包根目录拼装。
+            _rrow = (_sk if (skill_id and _sk) else
+                     (get_skill_by_id(_resolved_skill_id) if _resolved_skill_id else None))
+            _skill_file_name = (_rrow.get("skill_name") if _rrow else "") or skill
             # 本地目录存在 → 打包（仅无 OBS 键的兜底路径；有 _okey 时跳过本地打包——
             # OBS zip 是权威源且内容一致，本地再打一份就是双写）
             if _path and os.path.isdir(os.path.dirname(_path)) and not _okey:
-                skill_files = _pack_skill_dir(skill, _path)
+                skill_files = _pack_skill_dir(_skill_file_name, _path)
             # file_path 非空 → OBS zip 提取（user/repo 技能主要走此路径）
             if _okey and not skill_files:
                 # Issue #463 P2 扩展：有 OBS 对象键 → 不再从 zip 提取内容内联（原
                 # _skill_files_from_zip 双写路径），只存引用标记；worker 侧按
                 # skill_obs_url / 服务端代拉获取原始 zip（内容等价且含二进制）。
                 _skill_obs_key = _okey
-                skill_files = {skill: {"__obs_key__": _okey}}
+                skill_files = {_skill_file_name: {"__obs_key__": _okey}}
         except Exception as e:
             log.warning(f"enqueue: skill pack failed for {skill}: {e}")
     # Issue #95：统一调 collect_knowledge_files 过滤知识文件（三源不交叉，过滤只做一次）
@@ -3570,6 +3586,20 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
     env["GRAPE_TASK_ID"] = task_id
     for k, v in _collect_server_env(user_id, account, agent_type=agent_type).items():
         env.setdefault(k, v)
+    # Issue #6810：GRAPE_SERVER_URL 注入的唯一收口——所有入队入口（主派发/重派/
+    # chat/IM/scheduler/autopilot）都经这里。调用方没带该变量时在此补解析，杜绝
+    # 「派发未注入→worker server_url_missing」；已有注入（含 degraded 标记）不重探测。
+    if "GRAPE_SERVER_URL" not in env:
+        from src.kernel.prompt_builder import resolve_task_server_env as _resolve_6810
+        for _k, _v in _resolve_6810(runtime_id).items():
+            env.setdefault(_k, _v)
+    # 补注入后仍为空且无 degraded 标记 = 注入链漏产基址（guard=off 空候选等），落库前阻断。
+    from src.domains.runtime.pipeline.event_pipeline import (
+        block_task_env_inject_failure as _gate_6810,
+    )
+    if _gate_6810(event_seq, repo_key, env, where="enqueue"):
+        raise TaskEnvInjectBlocked(
+            "GRAPE_SERVER_URL missing before dispatch; task not created (Issue #6810)")
     # Issue #2225：会话级唯一暂存目录——平台只下发路径，worker 侧负责创建与回退。
     # 每次任务独立 task_id 派生，避免并发会话共用固定名 /tmp/opencode/body.md。
     try:
@@ -3723,7 +3753,7 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                 "sandbox_local_seq": _orig_event_seq,
                 "seq_domain_mismatch": _seq_domain_mismatch or "",
                 "issue_id": issue_id or "", "repo_key": repo_key or "",
-                "agent_type": agent_type or "", "skill": skill or "",
+                "agent_type": agent_type or "", "skill": _skill_file_name or skill or "",
                 # Issue #3914 B：解析出的权威 id 优先落列（PR 订阅等调用方传 0 时不再恒 0）
                 "skill_id": _resolved_skill_id or (skill_id or 0),
                 # Issue #4040：按名解析口径随任务持久化，claim/zip 沿用同一口径
@@ -9892,6 +9922,12 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         from src.domains.runtime.engine.delivery_verify import delivery_unverified_error_entry
         _err_items.append(delivery_unverified_error_entry(
             _dv_result, (task or {}).get("skill") or ""))
+    elif _dv_result and _dv_result.get("pending_recheck"):
+        # Issue #6813：查询超时不判失败，但把结构化待复核记录落库（code/issue/next_step），
+        # 供 recheck_pending_delivery 复核，避免「待复核」只剩一条日志。
+        from src.domains.runtime.engine.delivery_verify import pending_recheck_entry
+        _err_items.append(pending_recheck_entry(
+            _dv_result, (task or {}).get("skill") or ""))
     # Issue #5370：零产出结构化错误项（机器可判，不与交付核实码混淆）
     if _wd_failed:
         from src.domains.runtime.engine.delivery_verify import (
@@ -9904,6 +9940,14 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             result_validity_error_entry)
         _err_items.append(result_validity_error_entry(
             _rv_result, (task or {}).get("skill") or ""))
+    # Issue #6792：整列重建终态诊断会抹掉 errors 里的重派标记，使重派成功率与恢复预算
+    # 失真；重建时并入既有 NO_PROGRESS_REQUEUE 条目，重派溯源不随收尾丢失。
+    if _err_items:
+        for _mark in _task_errors_json(task_id):
+            if (isinstance(_mark, dict)
+                    and _mark.get("error_code") == "NO_PROGRESS_REQUEUE"
+                    and _mark not in _err_items):
+                _err_items.append(_mark)
     _err_kw = ({"errors": json.dumps(_err_items, ensure_ascii=False)}
                if _err_items else {})
     # Issue #6026：账号安全策略拦截 → 终态「需人工处理」(blocked)，不得为 completed；

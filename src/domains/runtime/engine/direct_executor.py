@@ -1584,6 +1584,15 @@ if (_delivery_ctx or _pr_num) else "",
                     _append_task_error(task_id, delivery_unverified_error_entry(_dv, skill_name))
             except Exception as _dve:
                 log.warning(f"Exec agent: delivery error record failed for seq={seq}: {_dve}")
+        elif _dv.get("pending_recheck"):
+            # Issue #6813：查询超时不判失败，但把结构化待复核记录落库供复核钩子消费。
+            try:
+                from src.domains.runtime.engine.delivery_verify import pending_recheck_entry
+                from src.domains.runtime.engine.transient_retry import _append_task_error
+                if task_id:
+                    _append_task_error(task_id, pending_recheck_entry(_dv, skill_name))
+            except Exception as _dve:
+                log.warning(f"Exec agent: pending recheck record failed for seq={seq}: {_dve}")
     # Issue #5370：codearts 拒绝写 + 零产出（direct 收尾路径）——与 worker 端
     # service.complete_task 共用 delivery_verify 的 fail-closed 结构：判定「输出含拒绝写
     # 证据 ∧ 工作区无 git 改动/commit」同时成立时，成功终态改判 failed + 原因码

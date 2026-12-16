@@ -3112,7 +3112,8 @@ def abort_takeover(*, session_id: str, user: dict, reason: str = "", redispatch:
     if redispatch and event_seq:
         try:
             from src.domains.runtime.routes.events import redispatch_event_internal
-            res = redispatch_event_internal(event_seq, user) or {}
+            # Issue #6820：重派默认按场景当前绑定自愈；这里显式固定意图，不依赖缺省值。
+            res = redispatch_event_internal(event_seq, user, refresh_binding=True) or {}
             redispatch_info = {"ok": True, **{k: res.get(k) for k in ("status", "task_id", "event_seq")}}
             log.info(f"takeover: aborted {session_id} → redispatch seq={event_seq} "
                      f"task={redispatch_info.get('task_id')} status={redispatch_info.get('status')}")
