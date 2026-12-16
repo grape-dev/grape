@@ -20,8 +20,9 @@ from src.api.auth_caps import is_worker_or_api_key
 from src.kernel.config import log
 
 from src.domains.runtime.engine.service import (
-    list_task_messages, list_wrote_files, _get_task_token,
+    list_task_messages, list_wrote_files,
 )
+from src.domains.mgmt import public as mgmt_public
 from src.domains.runtime.engine.log_redaction import (
     log_redact_engine, redact_message, redact_text,
 )
@@ -43,7 +44,7 @@ def _read_engine(task=None, *, placeholder: bool = False):
     token = ""
     if task:
         try:
-            token = _get_task_token(task)
+            token = mgmt_public.task_token(task)
         except Exception as e:
             log.warning(f"task-log read: task token unavailable: {type(e).__name__}")
     return log_redact_engine([token], placeholder=placeholder)

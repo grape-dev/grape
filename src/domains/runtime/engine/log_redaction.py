@@ -24,13 +24,15 @@ from src.domains.runtime.agents.sandbox.redact import (
 
 log = logging.getLogger("devops-bot")
 
-# 仓库根下 configs/ 的绝对路径（本文件在 src/domains/runtime/engine/）
+# 仓库根下 configs/ 的绝对路径：自本模块向上直到仓库根，再拼 configs。
 _CONFIG_DIR = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 _CONFIG_DIR = os.path.join(_CONFIG_DIR, "configs")
 
-# 凭据键名（小写子串匹配）：仅这些键的值进入精确值集合。`token` 覆盖
-# `*_token`（webhook_token / refresh_token 等），`repo[_-]cr` 对应仓库凭据。
+# 键名「要不要掩码」由 sandbox.redact 的 _CREDENTIAL_KEY_ALT 单一维护（正则命中即掩码）；
+# 这里只决定「哪些键的值进入精确值集合」，因此用更宽的子串（`token` 覆盖 `*_token`，
+# `repo[_-]cr` 对应仓库凭据），并单独排除公开 URL 后缀——`token_url` 的值是公开端点：
+# 日志文本里仍按键名掩码，但不作为精确值参与全局子串替换。
 _SECRET_KEY_MARKERS = (
     "secret", "password", "passwd", "passphrase", "pwd", "pass", "pw",
     "apikey", "api_key", "api-key", "token",
