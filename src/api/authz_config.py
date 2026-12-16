@@ -425,6 +425,17 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
         if req.op == "revoke":
             return authz_local.revoke(subject=req.subject, bundle=req.bundle,
                                     scope=req.scope, org_id=req.org_id)
+        # 角色域必须与作用域一致：组织级作用域不能授仓库角色，反之亦然。
+        if "/repo:" not in req.scope and str(req.bundle).startswith("repo-"):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "BUNDLE_SCOPE_MISMATCH",
+                "message": "仓库角色必须授到 org:<id>/repo:<name> 作用域",
+            })
+        if "/repo:" in req.scope and str(req.bundle).startswith("org-"):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "BUNDLE_SCOPE_MISMATCH",
+                "message": "组织角色不能授到仓库作用域",
+            })
         if req.bundle == "org-owner":
             raise HTTPException(status_code=400, detail={
                 "code": 400, "error_code": "OWNER_TRANSFER_REQUIRED",
