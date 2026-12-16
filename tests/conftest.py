@@ -192,10 +192,8 @@ def _reset_scene_cache():
         yield
         return
     scene_cache.invalidate_scene_cache()
-    scene_cache.reset_scene_cache_stats()
     yield
     scene_cache.invalidate_scene_cache()
-    scene_cache.reset_scene_cache_stats()
 
 
 @pytest.fixture(autouse=True)

@@ -51,7 +51,7 @@ class TestSeenMsgIds:
             with db_lock:
                 c = db.cursor()
                 c.execute("INSERT INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
-                          (app, "old", time.time() - fa._SEEN_MSG_TTL - 100))
+                          (app, "old", time.time() - ss._SEEN_MSG_TTL - 100))
                 c.execute("INSERT INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
                           (app, "new", time.time()))
                 db.commit()

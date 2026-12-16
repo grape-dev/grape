@@ -23,12 +23,23 @@ def test_scene_cache_preserves_three_states(monkeypatch):
     """A 不过滤 is_active / B 批量多场景 / C 仅 active 各返还原值，互不削平。"""
     import src.domains.mgmt.public as mgmt
 
-    monkeypatch.setattr(mgmt, "scene_nodes_any",
-                        lambda repo_key, scene_id: None)  # 单场景无行 -> None
-    monkeypatch.setattr(mgmt, "list_pr_subscription_scenes_any",
-                        lambda repo_key: [("s1", "[]", "{}"), ("s2", '{"a":1}', '{"work_branch":"dev"}')])
-    monkeypatch.setattr(mgmt, "scene_active_nodes_any",
-                        lambda repo_key, scene_id: (9, '{"tag":"qa"}'))
+    calls = {"nodes": 0, "rows": 0, "active": 0}
+
+    def _nodes(repo_key, scene_id):
+        calls["nodes"] += 1
+        return None  # 单场景无行 -> None
+
+    def _rows(repo_key):
+        calls["rows"] += 1
+        return [("s1", "[]", "{}"), ("s2", '{"a":1}', '{"work_branch":"dev"}')]
+
+    def _active(repo_key, scene_id):
+        calls["active"] += 1
+        return (9, '{"tag":"qa"}')
+
+    monkeypatch.setattr(mgmt, "scene_nodes_any", _nodes)
+    monkeypatch.setattr(mgmt, "list_pr_subscription_scenes_any", _rows)
+    monkeypatch.setattr(mgmt, "scene_active_nodes_any", _active)
 
     assert scene_cache.scene_nodes_any("rk", "s1") is None  # A: 保留 None，不兜 "[]"
     assert scene_cache.list_pr_subscription_scenes_any("rk") == [
@@ -36,7 +47,7 @@ def test_scene_cache_preserves_three_states(monkeypatch):
     assert scene_cache.scene_active_nodes_any("rk", "s1") == (9, '{"tag":"qa"}')
 
     # A 与 C 是同一 (scene_id, repo_key) 但口径不同：必须各存各的，不能互相命中。
-    assert scene_cache.scene_cache_stats() == 3
+    assert calls == {"nodes": 1, "rows": 1, "active": 1}
 
 
 def test_scene_cache_shared_across_event_pipeline_sites(monkeypatch):

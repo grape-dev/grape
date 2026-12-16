@@ -40,7 +40,6 @@ WS_ENDPOINT_URL = "https://open.feishu.cn/callback/ws/endpoint"
 # 本模块只消费：热路径 check_and_mark_seen（内存），后台 flush_seen_msg_ids（批量落库），
 # 过期清理 _cleanup_seen_msg_ids；冷启动由 seen_store 在首条消息时查 DB。
 from src.domains.runtime.im.seen_store import (
-    _SEEN_MSG_TTL,
     _cleanup_seen_msg_ids,
     SEEN_FLUSH_INTERVAL_SECS,
     check_and_mark_seen,
