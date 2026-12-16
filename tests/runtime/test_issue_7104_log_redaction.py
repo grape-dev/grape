@@ -28,7 +28,7 @@ from src.domains.runtime.routes import task_logs as tl  # noqa: E402
 TASK_ID = "t_issue_7104"
 SECRET = "CS7104SECRETabcdefghij"
 TOKEN_URL = "https://auth.example.com/oauth/token/7104xyz"
-API_KEY = "AK7104apiKeyValuezzzz"
+API_KEY = "apikey7104Valuezzzz"
 
 
 def _clean_rows():
