@@ -28,6 +28,9 @@ TABLE = "grape_t_pr_note_dispatch"
 
 # 与 #4385 PR 评审 head 窗口同量级：窗口只覆盖同一 note 双投递的相邻到达，
 # 不是复审周期。调用方传入更精确的窗口值。
+# 五源：① 代码默认 ② 环境变量（未接入）③ 配置文件（未接入）④ CLI flag（未接入）⑤ 运行时覆盖（未接入）
+# <undecided: 需要同一条 PR note 双事件到达间隔分布 P99，才能把窗口从 policy bound
+# 收敛为实测上界；待决策项已在 docs/issue-6813/pending-values.md 登记>
 DEFAULT_WINDOW_SECONDS = 600
 # 命中行对应事件处于这些终态时允许本事件抢占重派；其余状态（含运行中、已完成、
 # 已 skipped）一律判重。

@@ -283,7 +283,7 @@ def _note_self_dispatch_reason(repo_key: str, event_type: str, payload: dict,
         if _author:
             _bots = {str(u) for u in (bot_usernames or []) if u}
             if not _bots:
-                from src.domains.mgmt.user.db import get_all_bot_usernames
+                from src.domains.mgmt.public import get_all_bot_usernames
                 _bots = {str(u) for u in (get_all_bot_usernames() or []) if u}
             if _author in _bots:
                 return f"bot_self_comment:{_author}"

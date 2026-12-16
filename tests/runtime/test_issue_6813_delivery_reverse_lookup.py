@@ -356,7 +356,10 @@ def test_sweeper_rechecks_pending_record_and_clears_it(monkeypatch):
         db.commit()
     monkeypatch.setattr(dv, "find_delivery_prs", lambda rk, n: ([_pr(2302, 13722)], ""))
 
-    assert cleanup_mod.sweep_pending_delivery_recheck_once(limit=5, window_hours=72) >= 1
+    from src.domains.runtime.engine.delivery_verify import recheck_pending_deliveries_once
+    assert recheck_pending_deliveries_once(
+        cursor_factory=cleanup_mod._sweep_cursor, commit=cleanup_mod._commit,
+        limit=5, window_hours=72) >= 1
     with db_lock:
         row = db.cursor().execute(
             "SELECT errors FROM agent_tasks WHERE id=?", (tid,)).fetchone()

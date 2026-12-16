@@ -1789,70 +1789,6 @@ _PENDING_RECHECK_WINDOW_HOURS = _env_int("GRAPE_PENDING_RECHECK_WINDOW_HOURS", 7
 _PENDING_RECHECK_SCAN_LIMIT = _env_int("GRAPE_PENDING_RECHECK_SCAN_LIMIT", 200)
 
 
-def sweep_pending_delivery_recheck_once(limit: int = _PENDING_RECHECK_SWEEP_LIMIT,
-                                        window_hours: int = _PENDING_RECHECK_WINDOW_HOURS) -> int:
-    """重跑待复核的交付核实记录，命中关联 PR 即从 errors 清除该项。
-
-    网络查询放在锁外；行读取与回写各占一次短锁。返回结案条数。
-    """
-    from src.domains.runtime.engine import delivery_verify as dv
-    _marker = dv.DELIVERY_PENDING_RECHECK_CODE
-    now = time.time()
-    try:
-        with _sweep_cursor() as c:
-            c.execute("SELECT id, errors, completed_at FROM agent_tasks "
-                      "WHERE status='completed' AND errors LIKE ? "
-                      f"ORDER BY completed_at DESC LIMIT {_PENDING_RECHECK_SCAN_LIMIT}", (f"%{_marker}%",))
-            rows = list(c.fetchall() or [])
-    except Exception as e:  # noqa: BLE001 - 扫描失败留给下一轮
-        log.warning(f"sweeper pending-delivery scan failed: {e}")
-        return 0
-    candidates = []
-    for tid, raw, _completed_at in rows:
-        _age = _dt_age_minutes(_completed_at, now)
-        if _age is not None and _age > window_hours * 60:
-            continue
-        candidates.append((tid, raw))
-        if len(candidates) >= limit:
-            break
-    resolved = 0
-    for tid, raw in candidates:
-        try:
-            errs = json.loads(raw or "[]")
-        except Exception:  # noqa: BLE001 - 非 JSON 记录不匹配本错误码
-            continue
-        entry = next((e for e in errs if isinstance(e, dict)
-                      and e.get("error_code") == _marker), None)
-        if not entry:
-            continue
-        try:
-            out = dv.recheck_pending_delivery(entry)
-        except Exception as e:  # noqa: BLE001 - 单条复核失败不阻断其余记录
-            log.warning(f"sweeper pending-delivery recheck {tid} failed: {e}")
-            continue
-        if not (out or {}).get("delivered"):
-            continue
-        try:
-            with _sweep_cursor() as c:
-                c.execute("SELECT errors FROM agent_tasks WHERE id=?", (tid,))
-                row = c.fetchone()
-                try:
-                    latest = json.loads((row[0] if row else raw) or "[]")
-                except Exception:  # noqa: BLE001
-                    latest = errs
-                kept = [e for e in latest
-                        if not (isinstance(e, dict) and e.get("error_code") == _marker)]
-                c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
-                          (json.dumps(kept), tid))
-            _commit()
-        except Exception as e:  # noqa: BLE001 - 回写失败保留记录，下一轮重试
-            log.warning(f"sweeper pending-delivery clear {tid} failed: {e}")
-            continue
-        resolved += 1
-        log.info(f"sweeper pending-delivery {tid} resolved: linked PRs={out.get('prs')}")
-    return resolved
-
-
 def sweep_once() -> int:
     cleaned = 0
     try:
@@ -1893,7 +1829,13 @@ def sweep_once() -> int:
                 log.warning(f"sweeper stuck-task sweep failed: {e}")
             # Issue #6813：待复核的交付核实记录在此调度重跑，命中关联 PR 即结案。
             try:
-                cleaned += sweep_pending_delivery_recheck_once()
+                from src.domains.runtime.engine.delivery_verify import (
+                    recheck_pending_deliveries_once)
+                cleaned += recheck_pending_deliveries_once(
+                    cursor_factory=_sweep_cursor, commit=_commit,
+                    limit=_PENDING_RECHECK_SWEEP_LIMIT,
+                    window_hours=_PENDING_RECHECK_WINDOW_HOURS,
+                    scan_limit=_PENDING_RECHECK_SCAN_LIMIT)
             except Exception as e:
                 log.warning(f"sweeper pending-delivery recheck failed: {e}")
         # IM 实例心跳表只增不减（每次重启留一行）→ 周期清理 24h 前的行；
@@ -2814,7 +2756,10 @@ async def sweep_tasks_loop() -> None:
                     recheck_pending_deliveries_once)
                 _rc = await _aio.to_thread(
                     recheck_pending_deliveries_once,
-                    cursor_factory=_sweep_cursor, commit=_commit)
+                    cursor_factory=_sweep_cursor, commit=_commit,
+                    limit=_PENDING_RECHECK_SWEEP_LIMIT,
+                    window_hours=_PENDING_RECHECK_WINDOW_HOURS,
+                    scan_limit=_PENDING_RECHECK_SCAN_LIMIT)
                 if _rc:
                     log.info(f"Task sweeper: resolved {_rc} pending delivery recheck(s)")
             except Exception as e:
@@ -3068,7 +3013,10 @@ def sweep_tasks_once() -> int:
         from src.domains.runtime.engine.delivery_verify import (
             recheck_pending_deliveries_once)
         cleaned += recheck_pending_deliveries_once(
-            cursor_factory=_sweep_cursor, commit=_commit)
+            cursor_factory=_sweep_cursor, commit=_commit,
+            limit=_PENDING_RECHECK_SWEEP_LIMIT,
+            window_hours=_PENDING_RECHECK_WINDOW_HOURS,
+            scan_limit=_PENDING_RECHECK_SCAN_LIMIT)
     except Exception as e:
         log.warning(f"sweeper pending delivery recheck failed: {e}")
     return cleaned
