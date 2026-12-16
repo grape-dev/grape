@@ -1,9 +1,10 @@
 """Issue #6817 — 插件调用审计表的 mgmt 域路由连接（分库形态）与不可用降级。
 
 Seam（公开接口）：`plugin_audit` 的 ingest/query/stats/runtime_stats/cleanup——
-分库（三库拓扑 + mgmt 有 DSN）下必须走 mgmt 域连接（`db_registry.cursor_for("mgmt")`
-+ `connection_for` 的限定表名），不碰进程库；mgmt 连接不可用（跨域缺 DSN）时
-显式降级（空结果 + 一次告警），绝不回落进程库把 1146 吞成空统计。
+分库（三库拓扑 + mgmt 有 DSN）下必须走 mgmt 域连接（`db_registry.cursor_for("mgmt")`），
+不碰进程库；mgmt 连接不可用（跨域缺 DSN → route_of 抛 DomainUnavailable；域连接建不起来
+→ cursor_for 抛 RuntimeError）时显式降级（空结果 + 一次告警），绝不回落进程库把 1146
+吞成空统计。
 
 钉死的事（对齐 Spec 验收标准）：
 1. 分库形态：ingest/query/stats/runtime_stats/cleanup 全部命中 mgmt 域连接；进程库
@@ -72,9 +73,9 @@ def _new_mgmt_conn(tmp_path):
 def mgmt_db(tmp_path, monkeypatch):
     """分库形态下的 mgmt 库连接：sqlite 文件 + 域路由游标指向它。
 
-    只替换 ``cursor_for``/``connection_for`` 两个路由原语——审计表访问必须经
-    ``cursor_for("mgmt")``；``route_of`` 不动，避免波及 mgmt 域其它读路径
-    （用户可见仓库等仍走进程库，与「只换审计表连接」的改动面一致）。
+    只替换 ``cursor_for`` 路由原语——审计表访问必须经 ``cursor_for("mgmt")``；``route_of``
+    不动，避免波及 mgmt 域其它读路径（用户可见仓库等仍走进程库，与「只换审计表连接」的
+    改动面一致）。
     """
     conn = _new_mgmt_conn(tmp_path)
 
@@ -90,8 +91,6 @@ def mgmt_db(tmp_path, monkeypatch):
             c.close()
 
     monkeypatch.setattr(db_registry, "cursor_for", fake_cursor_for)
-    monkeypatch.setattr(db_registry, "connection_for",
-                        lambda d: (conn, (lambda name: name)))
     pa._mgmt_route_warned = False
     try:
         yield conn
@@ -100,32 +99,55 @@ def mgmt_db(tmp_path, monkeypatch):
 
 
 @pytest.fixture()
-def mgmt_domain_route(tmp_path, monkeypatch):
-    """三库拓扑 + mgmt 有 DSN（route domain）：表名必须来自 connection_for 的 qualifier。"""
-    conn = _new_mgmt_conn(tmp_path)
+def mgmt_conn_broken(monkeypatch):
+    """域连接建不起来：route_of 判 domain，cursor_for 取连接抛 RuntimeError（被停用/退避）。"""
+    pa._mgmt_route_warned = False
     monkeypatch.setattr(db_registry, "route_of", lambda d: "domain" if d == "mgmt" else "local")
 
-    seen = {}
+    def broken_cursor_for(domain, write=False):
+        raise RuntimeError(f"domain '{domain}' 连接不可用：连接失败已退避")
 
-    def fake_connection_for(domain):
-        seen[domain] = True
-        return conn, (lambda name: name)
+    monkeypatch.setattr(db_registry, "cursor_for", broken_cursor_for)
 
-    monkeypatch.setattr(db_registry, "connection_for", fake_connection_for)
+
+@pytest.fixture()
+def mgmt_series_broken(tmp_path, monkeypatch):
+    """聚合成功、序列查询（`SELECT plugin, ts, outcome`）时域连接不可用（瞬断）。
+
+    序列与聚合走同一个域连接原语，瞬断只影响后取连接的那条查询——正是序列块
+    需要与聚合块同口径归因的场景。
+    """
+    conn = _new_mgmt_conn(tmp_path)
+
+    class _SeriesBrokenCursor:
+        def __init__(self, raw):
+            self._raw = raw
+
+        def execute(self, sql, params=()):
+            if "SELECT plugin, ts, outcome" in sql:
+                raise db_registry.DomainUnavailable("mgmt", "连接中断")
+            return self._raw.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self._raw, name)
 
     @contextmanager
-    def fake_cursor_for(domain, write=False):
-        c = conn.cursor()
+    def series_broken_cursor_for(domain, write=False):
+        assert domain == "mgmt", f"审计表必须路由 mgmt 域，实际 {domain!r}"
+        raw = conn.cursor()
         try:
-            yield c
+            yield _SeriesBrokenCursor(raw)
             if write:
                 conn.commit()
         finally:
-            c.close()
+            raw.close()
 
-    monkeypatch.setattr(db_registry, "cursor_for", fake_cursor_for)
+    monkeypatch.setattr(db_registry, "cursor_for", series_broken_cursor_for)
     pa._mgmt_route_warned = False
-    yield seen, conn
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 @pytest.fixture()
@@ -180,15 +202,38 @@ def test_split_db_ingest_writes_to_mgmt_connection(mgmt_db):
                        "outcome": "success", "repo_key": REPO}]) == 0
 
 
-def test_domain_route_uses_connection_for_qualifier(mgmt_domain_route):
-    """route=domain 时表名取自 connection_for 的 qualifier（适配 schema 前缀的口径）。"""
-    seen, conn = mgmt_domain_route
-    pa.ingest([{"ts": _iso(NOW), "plugin": MARK + "-a", "command": "run",
-                "repo_key": REPO}])
-    assert seen.get("mgmt") is True
-    assert conn.execute(
-        "SELECT COUNT(*) FROM grape_t_plugin_call_logs WHERE plugin=?",
-        (MARK + "-a",)).fetchone()[0] == 1
+def test_broken_domain_connection_degrades_as_unavailable(mgmt_conn_broken, caplog):
+    """域连接建不起来（cursor_for 抛 RuntimeError）→ 按「mgmt 连接不可用」降级，不做 SQL 失败归因。"""
+    _grant(REPO)
+    with caplog.at_level("WARNING"):
+        assert pa.ingest([{"ts": _iso(NOW), "plugin": MARK + "-a", "command": "run",
+                           "repo_key": REPO}]) == 0
+        assert pa.query(_user())["total"] == 0
+        st = pa.stats(_user())                            # 聚合失败即整体降级
+        assert st == {"range_hours": 24, "plugins": [], "total_calls": 0, "total_failed": 0}
+        assert pa.runtime_stats(7) == {"calls": 0, "failed": 0, "failure_rate": 0.0}
+        assert pa.cleanup() == 0
+    warned = [r for r in caplog.records if "mgmt connection unavailable" in r.getMessage()]
+    assert len(warned) == 1                         # warn-once，且带 conn_facts 的路由事实
+    assert "route=" in warned[0].getMessage()
+    assert not [r for r in caplog.records
+                if "grape_t_plugin_call_logs" in r.getMessage() and "failed:" in r.getMessage()]
+
+
+def test_series_connection_failure_is_attributed_as_unavailable(mgmt_series_broken, caplog):
+    """聚合成功而序列查询遇域连接不可用：序列保持零填充，归因仍是「mgmt 连接不可用」。"""
+    _grant(REPO)
+    pa.ingest([{"ts": _iso(NOW - timedelta(minutes=5)), "plugin": MARK + "-a",
+                "command": "run", "repo_key": REPO}])
+    with caplog.at_level("WARNING"):
+        st = pa.stats(_user(), include_series=True)
+    assert st["total_calls"] == 1                     # 聚合数不受序列失败影响
+    assert [len(p["series"]) > 0 for p in st["plugins"]] == [True]
+    assert sum(b["calls"] for p in st["plugins"] for b in p["series"]) == 0   # 零填充
+    warned = [r for r in caplog.records if "mgmt connection unavailable" in r.getMessage()]
+    assert len(warned) == 1
+    assert not [r for r in caplog.records
+                if "grape_t_plugin_call_logs" in r.getMessage() and "failed:" in r.getMessage()]
 
 
 def test_split_db_query_stats_runtime_stats_read_mgmt_connection(mgmt_db):
