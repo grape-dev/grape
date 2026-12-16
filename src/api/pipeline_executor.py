@@ -183,8 +183,7 @@ async def _dispatch_serial(node, repo_key, issue_id, event_seq, evt,
     for listener_config in listeners:
         l_tag = listener_config.get("tag", tag)
         l_skill, l_skill_id, l_skill_path = _align_skill_binding(
-            listener_config, listener_config.get("skill", skill_name),
-            skill_id, skill_path)
+            listener_config, skill_name, skill_id, skill_path)
         _pool_tag = pool_tag or l_tag
 
         result = await _enqueue_lock_aware(
@@ -210,8 +209,7 @@ async def _dispatch_parallel(node, repo_key, issue_id, event_seq, evt,
     async def _dispatch_one(listener_config):
         l_tag = listener_config.get("tag", tag)
         l_skill, l_skill_id, l_skill_path = _align_skill_binding(
-            listener_config, listener_config.get("skill", skill_name),
-            skill_id, skill_path)
+            listener_config, skill_name, skill_id, skill_path)
         _pool_tag = pool_tag or l_tag
         return await _enqueue_lock_aware(
             repo_key, event_seq, l_tag, l_skill, evt, runtime_id, issue_id, _pool_tag,
@@ -230,12 +228,13 @@ async def _dispatch_parallel(node, repo_key, issue_id, event_seq, evt,
 def _align_skill_binding(node, skill_name, skill_id, skill_path):
     """节点绑定优先，返回同源 (skill_name, skill_id, skill_path)。
 
-    名字一旦换源，id 必须跟着换：名字取节点、id 仍用交办方带来的（点名/显式）时，
-    入队按 id 拉包、守卫按名字核对，任务起步即被 skill_mismatch 拒执行。节点自带
-    skill_id 时用它，否则归零让入队按名解析成权威 id。
+    只要节点声明了技能，名字、id、路径一律取节点；节点没带 skill_id 时归零，交给
+    入队按名字解析成权威 id。名字相同也照样覆盖——交办方完全可能用同一个名字配另
+    一个技能的 id，只比名字会把这个错档放过去。节点没声明技能（soul-only）时才用
+    交办方带来的显式目标。
     """
     node_skill = str((node or {}).get("skill") or "").strip()
-    if not node_skill or node_skill == str(skill_name or "").strip():
+    if not node_skill:
         return skill_name, int(skill_id or 0), skill_path
     return node_skill, int((node or {}).get("skill_id") or 0), node_skill
 
