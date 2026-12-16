@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 460,
-  "min_endpoint_count": 414,
+  "endpoint_count": 464,
+  "min_endpoint_count": 417,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "register sandbox-kill 409/kill_pending/already_killed + beta-apply verified-identities + idempotent credential delete; same-generation regen of all three contract artifacts (arch-gate C1)",
-  "source_commit": "06310e4ad"
+  "change_reason": "rebase onto dev tip 8d935ef29; footer re-stamped to current head, no endpoint change",
+  "source_commit": "940362c14"
 }
