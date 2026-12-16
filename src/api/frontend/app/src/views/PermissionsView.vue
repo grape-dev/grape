@@ -418,6 +418,13 @@ function goBack() {
   if (G.app && G.app.nav) G.app.nav('repos')
   else location.href = '/'
 }
+function _apiErrorText(e) {
+  const detail = e && e.detail
+  if (detail && typeof detail === 'object') {
+    return String(detail.message || detail.error_code || '') || '请求失败'
+  }
+  return String((e && (e.error_code || e.message)) || detail || '请求失败')
+}
 async function call(method, url, body) {
   try {
     if (method === 'GET') return await API.get(url)
@@ -425,7 +432,9 @@ async function call(method, url, body) {
     if (method === 'PUT') return await API.put(url, body)
     if (method === 'DEL') return await API.del(url)
   } catch (e) {
-    error.value = (e && (e.error_code || e.message)) || '请求失败'
+    const msg = _apiErrorText(e)
+    error.value = msg
+    if (G.app && typeof G.app.showToast === 'function') G.app.showToast(msg)
     throw e
   }
 }
