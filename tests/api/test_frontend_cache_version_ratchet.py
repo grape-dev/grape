@@ -21,70 +21,44 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'account-view.js': '75',
-        'agent-view.js': '56',
-        'all-views.css': '226',
+        'all-views.css': '210',
         'api.js': '46',
-        'app.css': '14',
-        'app.js': '356',
+        'app.css': '13',
+        'app.js': '353',
         'auth.css': '1',
         'auto-recovery.js': '2',
-        'autopilot-view.js': '88',
         'browser-check.js': '1',
-        'chat-view.js': '75',
-        'dashboard-view.js': '179',
         'deeplink.js': '1',
         'echarts.min.js': '1',
-        'event-view.js': '84',
         'faro-web-sdk.iife.js': '1',
         'faro-web-tracing.iife.js': '1',        'faro.js': '9',
-        'feedback-dialog.js': '50',
-        'host-status.js': '1',
-        'im-channel.js': '58',
-    'issues-view.js': '120',        'jquery.min.js': '1',
-        'knowledge-view.js': '49',
-        'login-view.js': '2',
+        'host-status.js': '1',        'jquery.min.js': '1',
         'marked.min.js': '1',
-        'my-feedback-detail.js': '54',
-        'my-feedback.js': '54',
         'oauth-buttons.js': '2',
-        'observability-view.js': '70',
-        'onboarding-view.js': '14',
-        'organizations.js': '95',
-        'pipeline.js': '64',
         'platform-icons.js': '2',
-        'plugins.js': '73',
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'repos-view.js': '101',
-        'runtimes-view.js': '121',
-        'sandbox-view.js': '20',
-        'scene-market.js': '80',
-        'skills-view.js': '110',
         'tokens.css': '3',        'vue.global.prod.min.js': '1',
         'worker-name.js': '2',
     },
     'admin.html': {
         'admin-view.css': '8',
-        'admin-view.js': '74',
         'pwd-blocklist.js': '3',
         'tokens.css': '3',
     },
     'register.html': {
         'api.js': '46',
-        'app.css': '14',
+        'app.css': '13',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
-        'register-view.js': '3',
     },
     'forgot.html': {
         'api.js': '46',
-        'app.css': '14',
+        'app.css': '13',
         'auth.css': '1',
         'auth.js': '8',
-        'forgot-view.js': '5',
         'pwd-blocklist.js': '3',
     },
 }
@@ -106,12 +80,19 @@ VENDOR = {
 }
 
 REF = re.compile(r"([A-Za-z_.\-/]+\.(?:js|css))\?v=(\d+)(?=[\"'])")
+# Issue #7036：`/static-vue/viewjs/` chunk 的 ?v= 已是产物内容摘要（sha256 前 8 位
+# 十六进制，含字母），由 test_frontend_bundle_source_ratchet.py（源指纹冻结）与
+# scripts/verify_frontend_release.py（发布门禁：键==产物摘要）把守，不再进本表的
+# 数字冻结口径（纯数字摘要会被本正则误收，故显式排除 viewjs 引用）。
+VIEWJS_PREFIX = "/static-vue/viewjs/"
 
 
 def _scan(page: str) -> dict:
     html = (SHELL / page).read_text(encoding="utf-8")
     found = {}
     for mod, ver in REF.findall(html):
+        if mod.startswith(VIEWJS_PREFIX):
+            continue
         name = mod.rsplit("/", 1)[-1]
         found.setdefault(name, set()).add(ver)
     # 同一页面重复引用同一模块却给了两个版本 → 至少一个是错的
@@ -153,12 +134,16 @@ def test_register_and_forgot_agree():
     diff = {m: (reg.get(m), fgt.get(m)) for m in set(reg) | set(fgt)
             if reg.get(m) != fgt.get(m) and m not in VENDOR and m not in own}
     assert not diff, f"register/forgot 版本分叉: {diff}"
-    # 各自的专属 chunk 必须真实注册（走 Vue 后页面不再是同构复制品）
+    # 各自的专属 chunk 必须真实注册（走 Vue 后页面不再是同构复制品）。
+    # viewjs 键是产物摘要、不进 _scan，按页面文本直接断言引用在场/互斥。
     for page, chunks in PAGE_OWN_CHUNKS.items():
         other = "forgot.html" if page == "register.html" else "register.html"
+        mine = (SHELL / page).read_text(encoding="utf-8")
+        theirs = (SHELL / other).read_text(encoding="utf-8")
         for chunk in chunks:
-            assert chunk in _scan(page), f"{page} 缺少专属 view chunk {chunk}"
-            assert chunk not in _scan(other), f"{chunk} 不应出现在 {other} 上"
+            assert f"/static-vue/viewjs/{chunk}?v=" in mine, f"{page} 缺少专属 view chunk {chunk}"
+            assert f"/static-vue/viewjs/{chunk}?v=" not in theirs, (
+                f"{chunk} 不应出现在 {other} 上")
 
 
 # —— all-views.css「内容指纹 + 版本」绑定——
@@ -173,7 +158,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('226', 'bb9ded5cf4f1ccc9')
+ALL_VIEWS = ('210', '18d4f8bb07eaa02c')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

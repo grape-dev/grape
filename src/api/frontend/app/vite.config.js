@@ -10,6 +10,40 @@ const BROWSER_BASELINE = JSON.parse(
   readFileSync(new URL('./browser-baseline.json', import.meta.url), 'utf8')
 )
 
+// rollup input：closeBundle（Issue #7036 的 bundle-manifest 产出）需要读每个 entry 源的
+// 注入清单，故提为常量复用；新增 entry 必须同时进这里与 tests 的棘轮覆盖面。
+const ROLLUP_INPUT = {
+  index: fileURLToPath(new URL('./index.html', import.meta.url)),
+  'login-view': fileURLToPath(new URL('./src/views/entries/login-view.js', import.meta.url)),
+  'register-view': fileURLToPath(new URL('./src/views/entries/register-view.js', import.meta.url)),
+  'forgot-view': fileURLToPath(new URL('./src/views/entries/forgot-view.js', import.meta.url)),
+  'my-feedback': fileURLToPath(new URL('./src/views/entries/my-feedback.js', import.meta.url)),
+  'my-feedback-detail': fileURLToPath(
+    new URL('./src/views/entries/my-feedback-detail.js', import.meta.url)
+  ),
+  'im-channel': fileURLToPath(new URL('./src/views/entries/im-channel.js', import.meta.url)),
+  organizations: fileURLToPath(new URL('./src/views/entries/organizations.js', import.meta.url)),
+  pipeline: fileURLToPath(new URL('./src/views/entries/pipeline.js', import.meta.url)),
+  'agent-view': fileURLToPath(new URL('./src/views/entries/agent-view.js', import.meta.url)),
+  'scene-market': fileURLToPath(new URL('./src/views/entries/scene-market.js', import.meta.url)),
+  'skills-view': fileURLToPath(new URL('./src/views/entries/skills-view.js', import.meta.url)),
+  'chat-view': fileURLToPath(new URL('./src/views/entries/chat-view.js', import.meta.url)),
+  'account-view': fileURLToPath(new URL('./src/views/entries/account-view.js', import.meta.url)),
+  'onboarding-view': fileURLToPath(new URL('./src/views/entries/onboarding-view.js', import.meta.url)),
+  'event-view': fileURLToPath(new URL('./src/views/entries/event-view.js', import.meta.url)),
+  'issues-view': fileURLToPath(new URL('./src/views/entries/issues-view.js', import.meta.url)),
+  'autopilot-view': fileURLToPath(new URL('./src/views/entries/autopilot-view.js', import.meta.url)),
+  'runtimes-view': fileURLToPath(new URL('./src/views/entries/runtimes-view.js', import.meta.url)),
+  'dashboard-view': fileURLToPath(new URL('./src/views/entries/dashboard-view.js', import.meta.url)),
+  'observability-view': fileURLToPath(new URL('./src/views/entries/observability-view.js', import.meta.url)),
+  'repos-view': fileURLToPath(new URL('./src/views/entries/repos-view.js', import.meta.url)),
+  'knowledge-view': fileURLToPath(new URL('./src/views/entries/knowledge-view.js', import.meta.url)),
+  'feedback-dialog': fileURLToPath(new URL('./src/views/entries/feedback-dialog.js', import.meta.url)),
+  'admin-view': fileURLToPath(new URL('./src/views/entries/admin-view.js', import.meta.url)),
+  plugins: fileURLToPath(new URL('./src/views/entries/plugins.js', import.meta.url)),
+  'sandbox-view': fileURLToPath(new URL('./src/views/entries/sandbox-view.js', import.meta.url)),
+}
+
 // Vue refactor (phase 2): two output kinds
 // 1. SPA at frontend/static-dist (base /static-vue/) — standalone migrated pages
 // 2. view entry chunks copied to frontend/shell/js/vue/ — Vue views mounted INSIDE
@@ -116,6 +150,52 @@ export default defineConfig({
 
         console.log('wrote global css -> ' + dstGlobal)
         console.log(`wrote stable view css/assets -> ${dstAssets}`)
+
+        // Issue #7036：产物摘要与构建 commit manifest，发布门禁（scripts/verify_frontend_release.py）
+        // 的输入——chunks 供断言①复算比对，inject_css 供产物内注入键比对，build_commit
+        // 供断言②（产物不得旧于源码）。键的单一算法：sha256 前 8 位十六进制；注入组摘要 =
+        // 注入清单按名排序后逐文件内容以 \0 分隔拼接的 sha256 前 8 位（生成器与门禁同口径）。
+        // 无 git 环境时 commit 记 null——门禁对 null 判 FAIL（fail-closed，不许无源出包）。
+        {
+          const crypto = require('node:crypto')
+          const { execSync } = require('node:child_process')
+          const digest8 = (buf) => crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8)
+          const chunks = {}
+          for (const f of fs.readdirSync(path.join(dstAssets, '..', 'viewjs')).filter((f) => f.endsWith('.js')).sort()) {
+            chunks[f] = digest8(fs.readFileSync(path.join(dstAssets, '..', 'viewjs', f)))
+          }
+          const injectCss = {}
+          for (const [name, entryPath] of Object.entries(ROLLUP_INPUT)) {
+            if (name === 'index') continue
+            const text = fs.readFileSync(entryPath, 'utf8')
+            const list = text.match(/\[\s*((?:'[\w./-]+\.css'\s*,?\s*)+)\]/)
+            if (!list) continue
+            const names = list[1].match(/'([\w./-]+\.css)'/g).map((s) => s.slice(1, -1)).sort()
+            const h = crypto.createHash('sha256')
+            for (const n of names) {
+              h.update(fs.readFileSync(path.join(dstAssets, n)))
+              h.update('\0')
+            }
+            injectCss[name + '.js'] = h.digest('hex').slice(0, 8)
+          }
+          let buildCommit = null
+          try {
+            buildCommit = execSync('git rev-parse HEAD', { cwd: path.resolve(__dirname, '..') })
+              .toString().trim()
+          } catch { /* 门禁对 null commit 判 FAIL */ }
+          const manifest = {
+            build_commit: buildCommit,
+            built_at: new Date().toISOString(),
+            chunks,
+            inject_css: injectCss,
+          }
+          fs.writeFileSync(
+            path.join(dstAssets, '..', 'bundle-manifest.json'),
+            JSON.stringify(manifest, null, 2) + '\n'
+          )
+          console.log(`wrote bundle manifest -> ${path.join(dstAssets, '..', 'bundle-manifest.json')} ` +
+            `(${Object.keys(chunks).length} chunks)`)
+        }
       },
     },
   ],
@@ -133,37 +213,7 @@ export default defineConfig({
     // scripts/check_frontend_syntax_target.py 对这些算符命中 0 才算通过。
     target: BROWSER_BASELINE.syntaxTarget,
     rollupOptions: {
-      input: {
-        index: fileURLToPath(new URL('./index.html', import.meta.url)),
-        'login-view': fileURLToPath(new URL('./src/views/entries/login-view.js', import.meta.url)),
-        'register-view': fileURLToPath(new URL('./src/views/entries/register-view.js', import.meta.url)),
-        'forgot-view': fileURLToPath(new URL('./src/views/entries/forgot-view.js', import.meta.url)),
-        'my-feedback': fileURLToPath(new URL('./src/views/entries/my-feedback.js', import.meta.url)),
-        'my-feedback-detail': fileURLToPath(
-          new URL('./src/views/entries/my-feedback-detail.js', import.meta.url)
-        ),
-        'im-channel': fileURLToPath(new URL('./src/views/entries/im-channel.js', import.meta.url)),
-        organizations: fileURLToPath(new URL('./src/views/entries/organizations.js', import.meta.url)),
-        pipeline: fileURLToPath(new URL('./src/views/entries/pipeline.js', import.meta.url)),
-        'agent-view': fileURLToPath(new URL('./src/views/entries/agent-view.js', import.meta.url)),
-        'scene-market': fileURLToPath(new URL('./src/views/entries/scene-market.js', import.meta.url)),
-        'skills-view': fileURLToPath(new URL('./src/views/entries/skills-view.js', import.meta.url)),
-        'chat-view': fileURLToPath(new URL('./src/views/entries/chat-view.js', import.meta.url)),
-        'account-view': fileURLToPath(new URL('./src/views/entries/account-view.js', import.meta.url)),
-        'onboarding-view': fileURLToPath(new URL('./src/views/entries/onboarding-view.js', import.meta.url)),
-        'event-view': fileURLToPath(new URL('./src/views/entries/event-view.js', import.meta.url)),
-        'issues-view': fileURLToPath(new URL('./src/views/entries/issues-view.js', import.meta.url)),
-        'autopilot-view': fileURLToPath(new URL('./src/views/entries/autopilot-view.js', import.meta.url)),
-        'runtimes-view': fileURLToPath(new URL('./src/views/entries/runtimes-view.js', import.meta.url)),
-        'dashboard-view': fileURLToPath(new URL('./src/views/entries/dashboard-view.js', import.meta.url)),
-        'observability-view': fileURLToPath(new URL('./src/views/entries/observability-view.js', import.meta.url)),
-        'repos-view': fileURLToPath(new URL('./src/views/entries/repos-view.js', import.meta.url)),
-        'knowledge-view': fileURLToPath(new URL('./src/views/entries/knowledge-view.js', import.meta.url)),
-        'feedback-dialog': fileURLToPath(new URL('./src/views/entries/feedback-dialog.js', import.meta.url)),
-        'admin-view': fileURLToPath(new URL('./src/views/entries/admin-view.js', import.meta.url)),
-        plugins: fileURLToPath(new URL('./src/views/entries/plugins.js', import.meta.url)),
-        'sandbox-view': fileURLToPath(new URL('./src/views/entries/sandbox-view.js', import.meta.url)),
-      },
+      input: ROLLUP_INPUT,
       output: {
         entryFileNames: (chunkInfo) =>
           chunkInfo.name === 'index' ? 'assets/index-[hash].js' : 'viewjs/[name].js',

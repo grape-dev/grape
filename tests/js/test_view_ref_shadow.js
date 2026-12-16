@@ -74,17 +74,17 @@ check('event chat panel is addressed by id only', function () {
   assert.ok(/document\.getElementById\('convMessages'\)/.test(src), 'scrolling should go through getElementById');
 });
 
-check('event view asset cache-busters are bumped together', function () {
+check('event view asset cache-busters are content-bound', function () {
   const entry = fs.readFileSync(
     path.resolve(__dirname, '../../src/api/frontend/app/src/views/entries/event-view.js'),
     'utf8'
   );
   const shell = fs.readFileSync(path.resolve(__dirname, '../../src/api/frontend/shell/index.html'), 'utf8');
-  const cssV = (entry.match(/\?v=(\d+)'/) || [])[1];
-  const jsV = (shell.match(/viewjs\/event-view\.js\?v=(\d+)/) || [])[1];
-  assert.ok(cssV && jsV, 'both cache-busting versions must exist');
-  assert.ok(Number(cssV) >= 72, 'view css version should be bumped past 71 (scoped hash changed)');
-  assert.ok(Number(jsV) >= 71, 'event view chunk version should be bumped past 70');
+  // Issue #7036：两类缓存键都是产物内容摘要（8 位十六进制），不再数字 bump——
+  // 摘要由产物内容决定，键在场且为摘要口径即满足「内容变必有新键」。
+  const cssV = (entry.match(/\?v=([0-9a-f]{8})'/) || [])[1];
+  const jsV = (shell.match(/viewjs\/event-view\.js\?v=([0-9a-f]{8})/) || [])[1];
+  assert.ok(cssV && jsV, 'both cache-busting keys must be 8-hex digests');
 });
 
 console.log('\nview ref shadow guard passed (' + passed + '/3)');
