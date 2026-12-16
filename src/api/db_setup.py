@@ -20,6 +20,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_SLO_DDL,
     _OBS_SLO_SNAPSHOTS_DDL,
     _OBS_LOG_DDL,
+    _OBS_LOG_SIGNATURES_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
 )
@@ -722,6 +723,7 @@ _NEW_TABLES.extend([
 # （设计 DDL 无该列，本仓实现多加一列并记入文档：批量上报天然会重试）。
 _NEW_TABLES.extend([
     ("obs_log", _OBS_LOG_DDL),
+    ("grape_t_obs_log_signatures", _OBS_LOG_SIGNATURES_DDL),
 ])
 
 # ===== webhook 验签拒绝事实（Issue #3750）=====
@@ -14053,6 +14055,24 @@ register_migration(
     domains=("insight",),
     fn=_fn_grape_t_obs_runtime_credential_rejects_time_index,
     post_check=_postcheck_grape_t_obs_runtime_credential_rejects_time_index,
+)
+
+
+# ===== Issue #6767：grape_t_obs_log_signatures 建表 =====
+# `_NEW_TABLES` 只在新装库首跑，存量库必须由注册式迁移自己建（fn 幂等：表缺失才建）。
+# SQL 与存活性实现住属主域 insight：`log_signatures.ensure_table / verify_table`。
+from src.domains.insight.observability.log_signatures import (  # noqa: E402
+    ensure_table as _fn_grape_t_obs_log_signatures_table,
+    verify_table as _postcheck_grape_t_obs_log_signatures_table,
+)
+
+register_migration(
+    version="202612160001",
+    name="create-obs-log-signatures-table",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_log_signatures_table,
+    post_check=_postcheck_grape_t_obs_log_signatures_table,
 )
 
 

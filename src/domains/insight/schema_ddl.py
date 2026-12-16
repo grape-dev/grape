@@ -238,6 +238,28 @@ CREATE TABLE IF NOT EXISTS obs_log (
 """
 
 
+# ===== 错误日志问题签名指纹库（Issue #6767）=====
+# 巡检把 W/E 消息归一化为 signature，持久化 signature → issue 映射：已映射的只累计
+# 复发次数，未映射的才进入建单候选。baseline_rate 是近窗滚动均值，用于突增判据。
+# 主键是归一化后的 signature 本身（`grape_t_` 前缀 + 字符串主键，禁自增 id）。
+_OBS_LOG_SIGNATURES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
+    signature     VARCHAR(191) NOT NULL PRIMARY KEY,
+    issue_number  INTEGER NOT NULL DEFAULT 0,
+    first_seen    TEXT NOT NULL DEFAULT '',
+    last_seen     TEXT NOT NULL DEFAULT '',
+    recur_count   INTEGER NOT NULL DEFAULT 0,
+    baseline_rate REAL NOT NULL DEFAULT 0,
+    windows_seen  INTEGER NOT NULL DEFAULT 0,
+    last_count    INTEGER NOT NULL DEFAULT 0,
+    last_window   TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT '',
+    updated_by    TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL DEFAULT ''
+)
+"""
+
+
 # ===== webhook 验签拒绝事实（Issue #3750）=====
 # 归 insight：每次 403 token 不匹配落一行，支撑两件现有链路做不到的事——
 #   1) 「同仓库 token mismatch 速率」告警（按 repo 60s 窗口计数，告警体在 alerts.py）；
