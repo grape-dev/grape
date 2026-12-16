@@ -58,9 +58,6 @@
           <a :class="{ act: view === 'platforms' }" @click="view = 'platforms'"
             ><span class="ic">🧩</span><span>{{ t('nav.platforms') }}</span></a
           >
-          <a :class="{ act: view === 'authz' }" @click="view = 'authz'"
-            ><span class="ic">🔐</span><span>{{ t('nav.authz') }}</span></a
-          >
           <!-- [机器池二期 12-05] 安装机池管理：添加/容量/启停/吊销（spec §三-4） -->
           <a :class="{ act: view === 'ih' }" @click="showInstallHosts"
             ><span class="ic">🖥</span><span>{{ t('nav.install_hosts') }}</span></a
@@ -69,6 +66,9 @@
             ><span class="ic">🛡</span><span>{{ t('nav.gcred') }}</span></a
           >
           <div class="grp">{{ t('nav.user_management') }}</div>
+          <a :class="{ act: view === 'authz' }" @click="view = 'authz'"
+            ><span class="ic">🔐</span><span>{{ t('nav.authz') }}</span></a
+          >
           <a :class="{ act: view === 'users' }" @click="showUsers(1)"
             ><span class="ic">👥</span><span>{{ t('nav.user_list') }}</span></a
           >
@@ -78,7 +78,7 @@
           <a :class="{ act: view === 'lwl' }" @click="showLoginWhitelist"
             ><span class="ic">🔐</span><span>{{ t('nav.login_whitelist') }}</span></a
           >
-          <div class="grp">Account</div>
+          <div class="grp">{{ t('nav.account') }}</div>
           <a @click="openPwdModal('self')"
             ><span class="ic">🔑</span><span>{{ t('nav.change_password') }}</span></a
           >
@@ -114,7 +114,7 @@
             <b v-else-if="view === 'lwl'">{{ t('login_whitelist.title') }}</b>
             <b v-else-if="view === 'channels'">{{ t('nav.channels') }}</b>
             <b v-else-if="view === 'platforms'">{{ t('nav.platforms') }}</b>
-            <b v-else-if="view === 'authz'">{{ t('nav.authz') }}</b>
+            <b v-else-if="view === 'authz'">{{ t('authz.title') }}</b>
             <b v-else-if="view === 'gcred'">{{ t('gcred.title') }}</b>
           </div>
           <div v-if="view === 'users'" class="tb-tools">

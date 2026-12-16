@@ -1,124 +1,206 @@
 <template>
   <div class="az">
+    <div class="az-head">
+      <div class="az-head-main">
+        <h2>{{ t('authz.title') }}</h2>
+        <p>{{ t('authz.subtitle') }}</p>
+      </div>
+      <div class="az-head-actions">
+        <span :class="['az-mode', 'is-' + (data.mode || 'unknown')]">{{ modeLabel }}</span>
+        <button class="az-refresh" :disabled="loading" @click="load">
+          {{ loading ? t('authz.loading') : t('authz.refresh') }}
+        </button>
+      </div>
+    </div>
+
     <div class="az-tabs">
       <button v-for="x in tabs" :key="x.id" :class="{ act: tab === x.id }" @click="select(x.id)">
         {{ t(x.labelKey) }}
       </button>
     </div>
-    <div v-if="loading" class="az-hint">…</div>
-    <div v-else-if="error" class="az-hint az-err">{{ error }}</div>
+
+    <div v-if="loading" class="az-hint">{{ t('authz.loading') }}</div>
+    <div v-else-if="error" class="az-hint az-err">
+      {{ error }}
+      <button class="az-link" @click="load">{{ t('authz.retry') }}</button>
+    </div>
 
     <template v-else-if="tab === 'overview'">
-      <div class="az-cards">
-        <div class="az-card"><span>mode</span><b>{{ data.mode }}</b></div>
-        <div class="az-card"><span>global PEP</span><b>{{ data.global_pep || '-' }}</b></div>
-        <div class="az-card"><span>capabilities</span><b>{{ data.capabilities }}</b></div>
-        <div class="az-card"><span>bundles</span><b>{{ data.bundles }}</b></div>
-        <div class="az-card"><span>active bindings</span><b>{{ data.active_bindings }}</b></div>
-        <div class="az-card"><span>active subjects</span><b>{{ data.active_subjects }}</b></div>
+      <div v-if="data.mode && data.mode !== 'enforce'" class="az-notice">
+        <b>{{ t('authz.mode_shadow_title') }}</b>
+        <span>{{ t('authz.mode_shadow_desc') }}</span>
       </div>
-      <div class="az-line">enforce modules: {{ (data.enforce_modules || []).join(', ') || '-' }}</div>
+      <div class="az-cards">
+        <div class="az-card">
+          <span>{{ t('authz.card_mode') }}</span>
+          <b>{{ modeLabel }}</b>
+          <small>{{ t('authz.card_mode_hint') }}</small>
+        </div>
+        <div class="az-card">
+          <span>{{ t('authz.card_global') }}</span>
+          <b>{{ data.global_pep || '-' }}</b>
+          <small>{{ t('authz.card_global_hint') }}</small>
+        </div>
+        <div class="az-card">
+          <span>{{ t('authz.card_caps') }}</span>
+          <b>{{ data.capabilities || 0 }}</b>
+          <small>{{ t('authz.card_caps_hint') }}</small>
+        </div>
+        <div class="az-card">
+          <span>{{ t('authz.card_bundles') }}</span>
+          <b>{{ data.bundles || 0 }}</b>
+          <small>{{ t('authz.card_bundles_hint') }}</small>
+        </div>
+        <div class="az-card">
+          <span>{{ t('authz.card_bindings') }}</span>
+          <b>{{ data.active_bindings || 0 }}</b>
+          <small>{{ t('authz.card_bindings_hint') }}</small>
+        </div>
+        <div class="az-card">
+          <span>{{ t('authz.card_subjects') }}</span>
+          <b>{{ data.active_subjects || 0 }}</b>
+          <small>{{ t('authz.card_subjects_hint') }}</small>
+        </div>
+      </div>
+      <div class="az-line">
+        <span>{{ t('authz.enforce_modules') }}</span>
+        <code>{{ (data.enforce_modules || []).join(', ') || t('authz.none') }}</code>
+      </div>
     </template>
 
     <template v-else-if="tab === 'metrics'">
       <div class="az-cards">
-        <div class="az-card"><span>decisions</span><b>{{ data.decisions_total }}</b></div>
-        <div class="az-card"><span>unmapped routes</span><b>{{ data.unmapped_routes }}</b></div>
-        <div class="az-card"><span>enforce modules</span><b>{{ (data.enforce_modules || []).length }}</b></div>
+        <div class="az-card"><span>{{ t('authz.metric_decisions') }}</span><b>{{ data.decisions_total || 0 }}</b></div>
+        <div class="az-card"><span>{{ t('authz.metric_unmapped') }}</span><b>{{ data.unmapped_routes || 0 }}</b></div>
+        <div class="az-card"><span>{{ t('authz.metric_enforced') }}</span><b>{{ (data.enforce_modules || []).length }}</b></div>
       </div>
-      <table class="az-tbl">
-        <thead><tr><th>deny reason</th><th>count</th></tr></thead>
-        <tbody>
-          <tr v-for="r in data.deny_by_reason || []" :key="r.reason">
-            <td>{{ r.reason }}</td><td>{{ r.n }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="az-panel">
+        <h3>{{ t('authz.deny_title') }}</h3>
+        <table class="az-tbl">
+          <thead><tr><th>{{ t('authz.col_reason') }}</th><th>{{ t('authz.col_count') }}</th></tr></thead>
+          <tbody>
+            <tr v-for="r in data.deny_by_reason || []" :key="r.reason">
+              <td>{{ r.reason }}</td><td>{{ r.n }}</td>
+            </tr>
+            <tr v-if="!(data.deny_by_reason || []).length">
+              <td colspan="2" class="az-empty">{{ t('authz.empty') }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </template>
 
     <template v-else-if="tab === 'capabilities'">
-      <table class="az-tbl">
-        <thead><tr><th>code</th><th>domain</th><th>module</th><th>read</th><th>write</th></tr></thead>
-        <tbody>
-          <tr v-for="c in items" :key="c.code">
-            <td>{{ c.code }}</td><td>{{ c.domain }}</td><td>{{ c.resource }}</td>
-            <td>{{ c.read_only ? '✓' : '' }}</td><td>{{ c.write ? '✓' : '' }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="az-toolbar">
+        <input v-model.trim="capQuery" class="az-input" :placeholder="t('authz.search_caps')" />
+        <span class="az-count">{{ filteredCaps.length }} / {{ items.length }}</span>
+      </div>
+      <div class="az-panel az-scroll">
+        <table class="az-tbl">
+          <thead><tr><th>{{ t('authz.col_cap_code') }}</th><th>{{ t('authz.col_domain') }}</th><th>{{ t('authz.col_module') }}</th><th>{{ t('authz.col_read') }}</th><th>{{ t('authz.col_write') }}</th></tr></thead>
+          <tbody>
+            <tr v-for="c in filteredCaps" :key="c.code">
+              <td><code>{{ c.code }}</code></td><td>{{ c.domain }}</td><td>{{ c.resource }}</td>
+              <td>{{ c.read_only ? '✓' : '' }}</td><td>{{ c.write ? '✓' : '' }}</td>
+            </tr>
+            <tr v-if="!filteredCaps.length"><td colspan="5" class="az-empty">{{ t('authz.empty') }}</td></tr>
+          </tbody>
+        </table>
+      </div>
     </template>
 
     <template v-else-if="tab === 'roles'">
-      <table class="az-tbl">
-        <thead><tr><th>code</th><th>name</th><th>system</th><th>refs</th></tr></thead>
-        <tbody>
-          <tr v-for="r in items" :key="r.code">
-            <td>{{ r.code }}</td><td>{{ r.name_zh || r.code }}</td>
-            <td>{{ r.is_system ? '✓' : '' }}</td><td>{{ r.refs || 0 }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="az-panel">
+        <table class="az-tbl">
+          <thead><tr><th>{{ t('authz.col_role_code') }}</th><th>{{ t('authz.col_role_name') }}</th><th>{{ t('authz.col_system') }}</th><th>{{ t('authz.col_refs') }}</th></tr></thead>
+          <tbody>
+            <tr v-for="r in items" :key="r.code">
+              <td><code>{{ r.code }}</code></td><td>{{ r.name_zh || r.code }}</td>
+              <td>{{ r.is_system ? t('authz.yes') : t('authz.no') }}</td><td>{{ r.refs || 0 }}</td>
+            </tr>
+            <tr v-if="!items.length"><td colspan="4" class="az-empty">{{ t('authz.empty') }}</td></tr>
+          </tbody>
+        </table>
+      </div>
     </template>
 
     <template v-else-if="tab === 'bindings'">
-      <table class="az-tbl">
-        <thead><tr><th>subject</th><th>bundle</th><th>scope</th><th>status</th><th>until</th></tr></thead>
-        <tbody>
-          <tr v-for="b in items" :key="b.id">
-            <td>{{ b.subject_ref }}</td><td>{{ b.bundle_code }}</td>
-            <td>{{ b.scope_ref }}</td><td>{{ b.status }}</td><td>{{ b.valid_until || '-' }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="az-panel">
+        <table class="az-tbl">
+          <thead><tr><th>{{ t('authz.col_subject') }}</th><th>{{ t('authz.col_bundle') }}</th><th>{{ t('authz.col_scope') }}</th><th>{{ t('authz.col_status') }}</th><th>{{ t('authz.col_until') }}</th></tr></thead>
+          <tbody>
+            <tr v-for="b in items" :key="b.id">
+              <td><code>{{ b.subject_ref }}</code></td><td>{{ b.bundle_code }}</td>
+              <td><code>{{ b.scope_ref }}</code></td><td><span :class="['az-status', b.status]">{{ b.status }}</span></td>
+              <td>{{ b.valid_until || '-' }}</td>
+            </tr>
+            <tr v-if="!items.length"><td colspan="5" class="az-empty">{{ t('authz.empty') }}</td></tr>
+          </tbody>
+        </table>
+      </div>
     </template>
 
     <template v-else-if="tab === 'config'">
-      <table class="az-tbl">
-        <tbody>
-          <tr><th>mode</th><td>{{ data.mode }}</td></tr>
-          <tr><th>enforce modules</th><td>{{ (data.enforce_modules || []).join(', ') || '-' }}</td></tr>
-          <tr><th>global PEP</th><td>{{ data.global_pep || '-' }}</td></tr>
-          <tr><th>source</th><td>{{ data.source }}</td></tr>
-          <tr><th>restart required</th><td>{{ data.restart_required ? 'yes' : 'no' }}</td></tr>
-        </tbody>
-      </table>
-      <table class="az-tbl">
-        <thead><tr><th>shadow module</th><th>reason</th><th>review_on</th></tr></thead>
-        <tbody>
-          <tr v-for="m in data.shadow_allowlist || []" :key="m.module">
-            <td>{{ m.module }}</td><td>{{ m.reason }}</td><td>{{ m.review_on }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="az-panel">
+        <table class="az-tbl">
+          <tbody>
+            <tr><th>{{ t('authz.card_mode') }}</th><td>{{ data.mode }}</td></tr>
+            <tr><th>{{ t('authz.enforce_modules') }}</th><td>{{ (data.enforce_modules || []).join(', ') || '-' }}</td></tr>
+            <tr><th>{{ t('authz.card_global') }}</th><td>{{ data.global_pep || '-' }}</td></tr>
+            <tr><th>{{ t('authz.config_source') }}</th><td>{{ data.source || '-' }}</td></tr>
+            <tr><th>{{ t('authz.config_restart') }}</th><td>{{ data.restart_required ? t('authz.yes') : t('authz.no') }}</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="az-panel">
+        <h3>{{ t('authz.shadow_allow_title') }}</h3>
+        <table class="az-tbl">
+          <thead><tr><th>{{ t('authz.col_module') }}</th><th>{{ t('authz.col_reason') }}</th><th>{{ t('authz.col_review') }}</th></tr></thead>
+          <tbody>
+            <tr v-for="m in data.shadow_allowlist || []" :key="m.module">
+              <td><code>{{ m.module }}</code></td><td>{{ m.reason }}</td><td>{{ m.review_on || '-' }}</td>
+            </tr>
+            <tr v-if="!(data.shadow_allowlist || []).length"><td colspan="3" class="az-empty">{{ t('authz.empty') }}</td></tr>
+          </tbody>
+        </table>
+      </div>
     </template>
 
     <template v-else-if="tab === 'diagnostics'">
-      <div class="az-line">duplicate active bindings: {{ (data.duplicate_active_bindings || []).length }}</div>
-      <table class="az-tbl">
-        <thead><tr><th>subject_id</th><th>scope</th><th>bundle_id</th><th>count</th></tr></thead>
-        <tbody>
-          <tr v-for="d in data.duplicate_active_bindings || []" :key="d.subject_id + d.scope_ref + d.bundle_id">
-            <td>{{ d.subject_id }}</td><td>{{ d.scope_ref }}</td><td>{{ d.bundle_id }}</td><td>{{ d.n }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <div class="az-line">unknown bundle capabilities: {{ (data.unknown_bundle_capabilities || []).length }}</div>
+      <div class="az-cards">
+        <div class="az-card"><span>{{ t('authz.diag_duplicates') }}</span><b>{{ (data.duplicate_active_bindings || []).length }}</b></div>
+        <div class="az-card"><span>{{ t('authz.diag_unknown') }}</span><b>{{ (data.unknown_bundle_capabilities || []).length }}</b></div>
+      </div>
+      <div class="az-panel">
+        <table class="az-tbl">
+          <thead><tr><th>{{ t('authz.col_subject_id') }}</th><th>{{ t('authz.col_scope') }}</th><th>{{ t('authz.col_bundle_id') }}</th><th>{{ t('authz.col_count') }}</th></tr></thead>
+          <tbody>
+            <tr v-for="d in data.duplicate_active_bindings || []" :key="d.subject_id + d.scope_ref + d.bundle_id">
+              <td><code>{{ d.subject_id }}</code></td><td><code>{{ d.scope_ref }}</code></td><td><code>{{ d.bundle_id }}</code></td><td>{{ d.n }}</td>
+            </tr>
+            <tr v-if="!(data.duplicate_active_bindings || []).length"><td colspan="4" class="az-empty">{{ t('authz.empty') }}</td></tr>
+          </tbody>
+        </table>
+      </div>
     </template>
 
     <template v-else-if="tab === 'check'">
-      <div class="az-form">
-        <input v-model="q.subject" placeholder="subject (grape:<id>)" />
-        <input v-model="q.capability" placeholder="capability" />
-        <input v-model="q.scope" placeholder="scope (org:<id>)" />
-        <button @click="runCheck">Check</button>
+      <div class="az-panel">
+        <div class="az-form">
+          <label><span>{{ t('authz.col_subject') }}</span><input v-model="q.subject" class="az-input" placeholder="grape:&lt;id&gt;" /></label>
+          <label><span>{{ t('authz.col_cap_code') }}</span><input v-model="q.capability" class="az-input" placeholder="repo.code.read" /></label>
+          <label><span>{{ t('authz.col_scope') }}</span><input v-model="q.scope" class="az-input" placeholder="org:&lt;id&gt;/repo:&lt;name&gt;" /></label>
+          <button class="az-primary" @click="runCheck">{{ t('authz.run_check') }}</button>
+        </div>
+        <pre v-if="checkResult" class="az-json">{{ JSON.stringify(checkResult, null, 2) }}</pre>
+        <p v-else class="az-empty">{{ t('authz.check_hint') }}</p>
       </div>
-      <pre v-if="checkResult" class="az-json">{{ JSON.stringify(checkResult, null, 2) }}</pre>
     </template>
   </div>
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 
 const props = defineProps({ api: { type: Function, required: true }, t: { type: Function, required: true } })
 const tabs = [
@@ -136,8 +218,22 @@ const loading = ref(false)
 const error = ref('')
 const data = ref({})
 const items = ref([])
+const capQuery = ref('')
 const q = reactive({ subject: '', capability: '', scope: '' })
 const checkResult = ref(null)
+const filteredCaps = computed(() => {
+  const s = capQuery.value.toLowerCase()
+  if (!s) return items.value
+  return items.value.filter((c) => String(c.code || '').toLowerCase().includes(s)
+    || String(c.resource || '').toLowerCase().includes(s))
+})
+const modeLabel = computed(() => {
+  const m = String(data.value.mode || '').toLowerCase()
+  if (m === 'enforce') return props.t('authz.mode_enforce')
+  if (m === 'shadow') return props.t('authz.mode_shadow')
+  if (m === 'off') return props.t('authz.mode_off')
+  return m || '-'
+})
 
 async function load() {
   loading.value = true
@@ -171,21 +267,49 @@ onMounted(load)
 </script>
 
 <style scoped>
-.az { padding: 4px 0; }
-.az-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
-.az-tabs button { border: 1px solid var(--glass-border); background: transparent; color: var(--c-text-2); border-radius: 8px; padding: 5px 10px; cursor: pointer; }
-.az-tabs button.act { background: var(--c-bg-elevated); color: var(--c-text); font-weight: 600; }
+.az { padding: 4px 0; color: var(--c-text); }
+.az-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+.az-head-main h2 { margin: 0 0 4px; font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
+.az-head-main p { margin: 0; font-size: 12px; color: var(--c-text-2); }
+.az-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.az-mode { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--glass-border); color: var(--c-text-2); }
+.az-mode.is-enforce { color: #b42318; border-color: #f1b7b2; background: #fff4f2; }
+.az-mode.is-shadow { color: #8a5a00; border-color: #f1d18a; background: #fff9e9; }
+.az-refresh, .az-link { border: 1px solid var(--glass-border); background: var(--c-bg-elevated); color: var(--c-text); border-radius: 8px; padding: 6px 11px; font-size: 12px; cursor: pointer; }
+.az-refresh:disabled { opacity: .55; cursor: default; }
+.az-link { border: 0; padding: 0; background: transparent; color: var(--c-accent); text-decoration: underline; }
+.az-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 14px; padding: 3px; border: 1px solid var(--glass-border); border-radius: 10px; background: var(--c-bg-elevated); }
+.az-tabs button { border: 0; background: transparent; color: var(--c-text-2); border-radius: 7px; padding: 7px 12px; cursor: pointer; font-size: 12px; }
+.az-tabs button.act { background: var(--c-text); color: var(--c-bg-elevated); font-weight: 600; }
+.az-hint { padding: 18px 4px; color: var(--c-text-2); font-size: 13px; }
+.az-err { color: #b42318; }
+.az-notice { display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px; padding: 10px 12px; border: 1px solid #f1d18a; border-radius: 9px; background: #fff9e9; color: #6b4a00; font-size: 12px; }
+.az-notice b { font-size: 12px; }
 .az-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-.az-card { border: 1px solid var(--glass-border); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 4px; }
-.az-card span { color: var(--c-text-2); font-size: 12px; }
-.az-card b { font-size: 20px; }
-.az-line { margin: 10px 0; color: var(--c-text-2); }
-.az-hint { padding: 16px; color: var(--c-text-2); }
-.az-err { color: var(--c-danger, #d9534f); }
+.az-card { border: 1px solid var(--glass-border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 3px; background: var(--c-bg-elevated); }
+.az-card span { color: var(--c-text-2); font-size: 11px; }
+.az-card b { font-size: 20px; font-weight: 650; line-height: 1.2; }
+.az-card small { color: var(--c-text-2); font-size: 11px; }
+.az-line { display: flex; gap: 8px; align-items: center; margin-top: 12px; font-size: 12px; color: var(--c-text-2); }
+.az-line code, .az-tbl code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; background: var(--c-bg-elevated); border: 1px solid var(--glass-border); border-radius: 5px; padding: 1px 5px; color: var(--c-text); }
+.az-panel { border: 1px solid var(--glass-border); border-radius: 10px; padding: 12px; margin-top: 12px; background: var(--c-bg-elevated); }
+.az-panel h3 { margin: 0 0 8px; font-size: 13px; }
+.az-scroll { overflow: auto; max-height: 58vh; }
 .az-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
-.az-tbl th, .az-tbl td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--glass-border); }
-.az-tbl th { color: var(--c-text-2); font-weight: 600; }
-.az-form { display: flex; gap: 8px; flex-wrap: wrap; }
-.az-form input { padding: 6px 8px; border: 1px solid var(--glass-border); border-radius: 8px; background: var(--c-bg-elevated); color: var(--c-text); }
-.az-json { background: var(--c-bg-elevated); padding: 10px; border-radius: 8px; overflow: auto; }
+.az-tbl th, .az-tbl td { text-align: left; padding: 8px 9px; border-bottom: 1px solid var(--glass-border); vertical-align: top; }
+.az-tbl th { color: var(--c-text-2); font-weight: 600; font-size: 11px; background: var(--c-bg); position: sticky; top: 0; }
+.az-empty { color: var(--c-text-2); text-align: center; padding: 16px 8px; }
+.az-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+.az-input { width: 100%; min-height: 32px; padding: 6px 9px; border: 1px solid var(--glass-border); border-radius: 7px; background: var(--c-bg-elevated); color: var(--c-text); font-size: 12px; box-sizing: border-box; }
+.az-count { color: var(--c-text-2); font-size: 11px; white-space: nowrap; }
+.az-status { font-size: 11px; color: var(--c-text-2); }
+.az-status.active { color: #067647; font-weight: 600; }
+.az-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 8px; align-items: end; }
+.az-form label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--c-text-2); }
+.az-primary { border: 0; border-radius: 8px; padding: 8px 14px; background: var(--c-accent); color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; }
+.az-json { margin: 12px 0 0; padding: 10px; border: 1px solid var(--glass-border); border-radius: 8px; background: var(--c-bg); font-size: 11px; overflow: auto; }
+@media (max-width: 900px) {
+  .az-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .az-form { grid-template-columns: 1fr; }
+}
 </style>
