@@ -292,7 +292,8 @@ class RuntimeRefReconciler:
     def _cleanup_scene_bindings(self, ids) -> None:
         try:
             from src.domains.runtime.engine.engine_select import cleanup_scene_engine_bindings
-            self.report["scene_bindings_cleaned"] = cleanup_scene_engine_bindings(ids)
+            self.report["scene_bindings_cleaned"] = cleanup_scene_engine_bindings(
+                ids, commit=self._commit)
         except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
             self._warn("devops_pipeline_scene", _e, action="step-failed")
 

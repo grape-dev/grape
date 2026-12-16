@@ -9648,28 +9648,37 @@ def _migration_646_backfill_uids(conn=None) -> dict:
         "ORDER BY id").fetchall()
     uid_by_id: dict = {}
     natural_key_seen: dict = {}
+    # engine_uid 唯一索引的进程内影子：自然键按 canonical 种子判重后仍可能撞上
+    # 已回填行的 uid（存量行由旧种子派生）。这里前置收敛，避免 UPDATE 撞唯一索引
+    # 让整段回填抛错、不盖章、每次启动重试。
+    uid_owner: dict = {}
+
     for rid, cred_id, name, scope, owner_id, host_name, existing_uid in engine_rows:
+        key = (cred_uid_by_id.get(cred_id, "") if cred_id else "",
+               engine_uid_seed_name(name or ""), (scope or "").strip().lower(),
+               (owner_id or "").strip().lower(), (host_name or "").strip().lower())
         if existing_uid:
             # 已回填（幂等重跑）：保持既有 uid 不变（防漂移），只补映射
             uid_by_id[rid] = existing_uid
-            natural_key_seen.setdefault(
-                (cred_uid_by_id.get(cred_id, "") if cred_id else "",
-                 (name or "").strip().lower(), (scope or "").strip().lower(),
-                 (owner_id or "").strip().lower(), (host_name or "").strip().lower()), rid)
+            uid_owner.setdefault(existing_uid, rid)
+            natural_key_seen.setdefault(key, rid)
             continue
         cred_uid = cred_uid_by_id.get(cred_id, "") if cred_id else ""
-        key = (cred_uid, (name or "").strip().lower(), (scope or "").strip().lower(),
-               (owner_id or "").strip().lower(), (host_name or "").strip().lower())
-        if key in natural_key_seen:
-            # 自然键重复（历史去重遗留）：id 最小行保留 uid，其余置 NULL 入报告
+        uid = derive_engine_uid(cred_uid, engine_uid_seed_name(name or ""),
+                                scope or "", owner_id or "", host_name or "")
+        if key in natural_key_seen or uid in uid_owner:
+            # 同一逻辑引擎的重行（历史去重遗留 / 归一后 alias+canonical 共存）：
+            # id 最小行保留 uid，其余置 NULL 入报告（改绑/清理由 save_agent_runtimes
+            # 去重路径处理，不静默丢弃）
+            kept_id = natural_key_seen.get(key) or uid_owner.get(uid)
             c.execute("UPDATE agent_runtimes SET engine_uid=NULL WHERE id=?", (rid,))
             report["duplicated_engine_rows"].append(
-                {"id": rid, "kept_id": natural_key_seen[key], "name": name})
-            _warn(f"agent_runtimes 自然键重复行 id={rid}（保留 id={natural_key_seen[key]}）: {name}")
+                {"id": rid, "kept_id": kept_id, "name": name})
+            _warn(f"agent_runtimes 自然键重复行 id={rid}（保留 id={kept_id}）: {name}")
             continue
-        uid = derive_engine_uid(cred_uid, engine_uid_seed_name(name or ""), scope or "", owner_id or "", host_name or "")
         c.execute("UPDATE agent_runtimes SET engine_uid=? WHERE id=?", (uid, rid))
         natural_key_seen[key] = rid
+        uid_owner[uid] = rid
         uid_by_id[rid] = uid
         report["engines_backfilled"] += 1
 
@@ -10395,7 +10404,7 @@ def _migration_1011_backfill_rederive_engine_uids(conn=None) -> dict:
     # 在该域连接上做（mgmt 连接里没有这两张表 → 预检恒判「锚列未建成」→ 永不盖章）
     conn = conn if conn is not None else _migration_conn("runtime")
     report = {"engines_total": 0, "engines_rederived": 0, "engines_unchanged": 0,
-              "rebased": [], "rebase_reports": []}
+              "rebased": [], "rebase_reports": [], "duplicated_engine_rows": []}
 
     c = conn.cursor()
     # 预检：锚快照列已建成（001 不盖章时 002 不盖章，下次启动重试）
@@ -10420,6 +10429,10 @@ def _migration_1011_backfill_rederive_engine_uids(conn=None) -> dict:
     except Exception as _e:
         log.warning(f"Issue #1011 重派生：runtime_credentials.credential_uid 读取失败"
                     f"（credential_id>0 行将按空 cred_uid 派生）: {_e}")
+    # engine_uid 唯一索引的进程内影子：归一后同一逻辑引擎可能留下多行（alias 行 +
+    # canonical 行同 uid）。重派生时后行撞上已占 uid 即为重复行，收敛为 NULL 并入
+    # 报告，而不是让裸 UPDATE 撞唯一索引抛错/被吞后把引用改绑到新 uid。
+    uid_owner: dict = {r[10]: r[0] for r in rows if r[10]}
     for (rid, name, scope, owner_id, host_name, engine_type, provider_id,
          template_id, provider_uid, template_uid, old_uid, cred_uid, cred_id) in rows:
         report["engines_total"] += 1
@@ -10432,6 +10445,22 @@ def _migration_1011_backfill_rederive_engine_uids(conn=None) -> dict:
         if old_uid and new_uid == old_uid:
             report["engines_unchanged"] += 1
             continue
+        holder = uid_owner.get(new_uid)
+        if holder and holder != rid:
+            # 同一身份的重行：先把本行 uid 让出（置 NULL），再把其引用轨道改绑到
+            # 持有者，唯一索引无冲突、引擎身份收敛为单行（与 #646 回填的重复行口径一致）
+            report["duplicated_engine_rows"].append(
+                {"runtime_id": rid, "kept_id": holder, "name": name,
+                 "old_engine_uid": old_uid or "", "new_engine_uid": new_uid})
+            c.execute("UPDATE agent_runtimes SET engine_uid=NULL WHERE id=?", (rid,))
+            if old_uid and uid_owner.get(old_uid) == rid:
+                uid_owner.pop(old_uid, None)
+            if old_uid and old_uid != new_uid:
+                _rb = rebase_engine_uid_references(c, old_uid, new_uid)
+                report["rebase_reports"].append({"runtime_id": rid, "report": _rb})
+            log.warning(f"[Issue #1011 迁移报告] agent_runtimes 重行 id={rid} 归并到 id={holder}"
+                        f"（同一 engine_uid）: {name}")
+            continue
         # 新派生值与旧行 uid 不一致 → 映射式改绑（含 agent_runtimes 行本身）
         report["engines_rederived"] += 1
         report["rebased"].append({"runtime_id": rid, "old_engine_uid": old_uid or "",
@@ -10439,8 +10468,15 @@ def _migration_1011_backfill_rederive_engine_uids(conn=None) -> dict:
         if old_uid:
             _rb = rebase_engine_uid_references(c, old_uid, new_uid)
             report["rebase_reports"].append({"runtime_id": rid, "report": _rb})
+            if _rb.get("aborted"):
+                # 行 uid 未改成 → 引用也没改绑，身份仍自洽；留报告待人工/下轮处置
+                report["engines_rederived"] -= 1
+                continue
+            if uid_owner.get(old_uid) == rid:
+                uid_owner.pop(old_uid, None)
         else:
             c.execute("UPDATE agent_runtimes SET engine_uid=? WHERE id=?", (new_uid, rid))
+        uid_owner[new_uid] = rid
     conn.commit()
     report["report_file"] = _write_uid_migration_report_file(conn, "1011", report)
     log.info(f"Issue #1011 engine_uid 重派生完成：total={report['engines_total']} "

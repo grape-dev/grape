@@ -605,18 +605,35 @@ def runtime_cred_rows_by_engine_uids(engine_uids) -> list[tuple]:
         return [tuple(r) for r in c.fetchall()]
 
 
-def rename_runtime_engine_uid(old_uid: str, new_uid: str) -> int:
-    """把一个 engine_uid 的所有运行时改名为新 uid（引擎重命名级联）。返回影响行数。"""
+def rename_runtime_engine_uid(old_uid: str, new_uid: str, cursor: Any = None) -> int:
+    """把一个 engine_uid 的所有运行时改名为新 uid（引擎重命名级联）。返回影响行数。
+
+    cursor 传入即复用调用方事务（迁移/注册链路：行 uid 与引用轨道必须同一事务同一连接，
+    自开连接在三库拓扑下看不到调用方未提交的行、唯一索引冲突时只会静默失败）；
+    不传则由本域自有 DSN 写并提交。
+    """
+    if cursor is not None:
+        cursor.execute("UPDATE agent_runtimes SET engine_uid=? WHERE engine_uid=?",
+                       (new_uid, old_uid))
+        return int(cursor.rowcount or 0)
     with db_registry.cursor("runtime") as c:
         c.execute("UPDATE agent_runtimes SET engine_uid=%s WHERE engine_uid=%s", (new_uid, old_uid))
         return int(c.rowcount or 0)
 
 
-def runtime_rebase_row(runtime_id: int) -> tuple:
-    """credential_id, name, scope, owner_id, host_name, engine_uid —— uid 重算需要原始行。"""
+def runtime_rebase_row(runtime_id: int, cursor: Any = None) -> tuple:
+    """credential_id, name, scope, owner_id, host_name, engine_uid —— uid 重算需要原始行。
+
+    cursor 传入即复用调用方连接（重算的读与随后的 uid 改绑必须看到同一份未提交状态）；
+    不传则走本域自有 DSN。
+    """
+    sql = ("SELECT credential_id, name, scope, owner_id, host_name, engine_uid "
+           "FROM agent_runtimes WHERE id=")
+    if cursor is not None:
+        row = cursor.execute(sql + "?", (runtime_id,)).fetchone()
+        return tuple(row) if row else ()
     with db_registry.cursor("runtime") as c:
-        c.execute("SELECT credential_id, name, scope, owner_id, host_name, engine_uid "
-                  "FROM agent_runtimes WHERE id=%s", (runtime_id,))
+        c.execute(sql + "%s", (runtime_id,))
         row = c.fetchone()
         return tuple(row) if row else ()
 
@@ -2360,7 +2377,9 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                     f"AND host_name=? AND lower(name) NOT IN ({ph})",
                     (scope, owner_id, host_name, *names)).fetchall()]
                 if _stale_ids:
-                    reconcile_for_caller(c, _stale_ids, 0, reason="refresh stale engines")
+                    # 事务内调用：改绑写不自行提交，与后续 prune DELETE 同属一个事务
+                    reconcile_for_caller(c, _stale_ids, 0, reason="refresh stale engines",
+                                         commit=False)
             except Exception as _se:
                 log.warning(f"upsert_local_runtimes stale-cleanup rebind skipped: {_se}")
             c.execute(f"DELETE FROM agent_runtimes WHERE scope=? AND owner_id=? AND credential_id=0 "
@@ -2381,7 +2400,8 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                     "AND scope=? AND owner_id=? AND COALESCE(org_id, 0)=? AND COALESCE(host_name, '')=?",
                     (_n, _sc, _ow, _org, _host)).fetchone()
                 if _keep and _keep[0] and _keep[0] != _dup_id:
-                    reconcile_for_caller(c, [_dup_id], _keep[0])
+                    # 事务内调用：改绑写不自行提交，与紧随其后的去重 DELETE 同一事务
+                    reconcile_for_caller(c, [_dup_id], _keep[0], commit=False)
         except Exception as _re:
             log.warning(f"upsert_local_runtimes rebind-before-dedup skipped: {_re}")
         c.execute("DELETE FROM agent_runtimes WHERE credential_id=0 AND id NOT IN "
@@ -2470,7 +2490,7 @@ def purge_runtime_credential(cid: str, detach_sessions: bool = True,
                 # 避免只覆盖 devops+chat 两张表而漏掉 agent_type_runtime_pool /
                 # devops_agent_runtime_binding / 场景 engine_runtime_ids 等引用。
                 try:
-                    _rep = reconcile_for_caller(c, rids, 0, reason="revoke")
+                    _rep = reconcile_for_caller(c, rids, 0, reason="revoke", commit=False)
                 except Exception as _re:  # noqa: BLE001 - 兜底不阻断吊销主流程
                     log.warning(f"purge_runtime_credential reconcile skipped: {_re}")
                     _rep = {}
@@ -9252,9 +9272,14 @@ def rebase_engine_uid_references(cursor: Any, old_uid: str, new_uid: str) -> dic
     if not old_uid or not new_uid or old_uid == new_uid:
         return report
     try:
-        report["engines_rebased"] = rename_runtime_engine_uid(old_uid, new_uid)
+        report["engines_rebased"] = rename_runtime_engine_uid(old_uid, new_uid, cursor=cursor)
     except Exception as _e:  # noqa: BLE001
+        # 行 uid 改不动（唯一索引冲突/连接不可用）时不得再改绑引用轨道：
+        # 否则引用指向 new_uid、行仍留 old_uid，身份轨道分叉且只剩一条 warning。
+        # 保持旧映射原样返回，由调用方按报告处置（合并重复行或下轮重试）。
         log.warning(f"rebase_engine_uid_references agent_runtimes: {_e}")
+        report["aborted"] = True
+        return report
     for tbl, key in _ENGINE_UID_REF_TABLES:
         if not columns_exist(cursor, tbl, ("engine_uid",)):
             continue

@@ -5816,7 +5816,7 @@ def rebase_engine_uids_by_anchor(c, anchor_rows: list) -> dict:
                 report["skipped"] += 1
                 continue
             from src.domains.runtime import public as _rt_public2
-            erow = _rt_public2.runtime_rebase_row(rid)
+            erow = _rt_public2.runtime_rebase_row(rid, cursor=c)
             if not erow:
                 report["skipped"] += 1
                 continue

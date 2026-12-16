@@ -409,3 +409,83 @@ def test_register_runs_no_shadowed_engine_uid_lookup():
                 if s.startswith("SELECT id, scope, owner_id, repo_key, org_id "
                                  "FROM agent_runtimes WHERE engine_uid")]
     assert not shadowed, f"注册链路不得再执行被覆盖的 engine_uid 死查询：{shadowed}"
+
+
+class TestLocalUpsertTxBoundary:
+    """QA F4：本机直连 upsert 的事务内改绑必须与去重 DELETE 同生共死。
+
+    upsert_local_runtimes 在 `_any_tx()` 内先改绑重复行的场景/自动化引用、再删重复行。
+    改绑原语自取连接自提交时，DELETE 失败会留下「绑定已改、重复行仍在」的不可见漂移。
+    """
+
+    def _seed_duplicate_local_rows(self):
+        host = "t654-local-host"
+        with db_lock:
+            c = db.cursor()
+            # 同 lower(name) 的重复行：大小写不同即可绕过 name 唯一键，
+            # 与本机刷新链路 dedupe 的判定口径（lower(name)+scope+owner+host）一致
+            for _name in ("t654-local", "T654-Local"):
+                c.execute(
+                    "INSERT INTO agent_runtimes (credential_id, name, scope, owner_id, "
+                    "host_name, installed, healthy, status) VALUES (0, ?, "
+                    "'global', '', ?, 1, 1, 'online')", (_name, host))
+            keep_id = c.execute(
+                "SELECT MIN(id) FROM agent_runtimes WHERE lower(name)='t654-local'").fetchone()[0]
+            dup_id = c.execute(
+                "SELECT MAX(id) FROM agent_runtimes WHERE lower(name)='t654-local'").fetchone()[0]
+            c.execute(
+                "INSERT INTO devops_pipeline_scene (scene_id, name, repo_key, nodes_json) "
+                "VALUES ('t654-scene-tx', 't654-scene-tx', ?, ?)",
+                (_REPO_KEY, json.dumps([{"tag": "issue", "engine_runtime_ids": [dup_id]}])))
+            db.commit()
+        return host, keep_id, dup_id
+
+    def test_rebind_rolls_back_with_failed_dedupe_delete(self, monkeypatch):
+        import src.kernel.session_manager as _sm
+        from src.domains.runtime.public import upsert_local_runtimes
+
+        host, keep_id, dup_id = self._seed_duplicate_local_rows()
+        _orig_db = _sm.db
+
+        class _FailCursor:
+            def __init__(self, cur):
+                self._c = cur
+
+            def execute(self, sql, params=()):
+                if "DELETE FROM agent_runtimes WHERE credential_id=0 AND id NOT IN" in " ".join(str(sql).split()):
+                    raise RuntimeError("injected dedupe delete failure")
+                return self._c.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(self._c, name)
+
+        class _FailDB:
+            def __init__(self, real):
+                self._r = real
+
+            def cursor(self):
+                return _FailCursor(self._r.cursor())
+
+            def __getattr__(self, name):
+                return getattr(self._r, name)
+
+        monkeypatch.setattr(_sm, "db", _FailDB(_orig_db))
+        try:
+            with pytest.raises(RuntimeError, match="injected dedupe delete failure"):
+                upsert_local_runtimes(
+                    [{"name": "t654-local", "display_name": "t654-local", "installed": 1,
+                      "healthy": 1, "version": "1", "cli_path": "/x"}],
+                    "global", "", host, "2026-12-17T00:00:00+00:00")
+        finally:
+            monkeypatch.undo()
+
+        with db_lock:
+            c = db.cursor()
+            rows = [r[0] for r in c.execute(
+                "SELECT id FROM agent_runtimes WHERE lower(name)='t654-local' ORDER BY id").fetchall()]
+            nodes = json.loads(c.execute(
+                "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id='t654-scene-tx'"
+            ).fetchone()[0])
+        assert rows == [keep_id, dup_id], f"去重 DELETE 失败应整体回滚，重复行应仍在：{rows}"
+        assert nodes[0]["engine_runtime_ids"] == [dup_id], \
+            f"事务内改绑不得单独提交（回滚后场景仍指旧行）：{nodes[0]}"
