@@ -22,6 +22,17 @@
 | 出参 | 用户参与的仓库数组 |
 | 返回 | 200 |
 
+**三态字段口径（Issue #7037，读前必看）**
+
+| 字段 | 含义 | 消费口径 |
+|---|---|---|
+| `in_managed` | 托管表里有没有这一行（是否托管过） | **列表主结论用它**：`false` 才是「未托管」 |
+| `is_hosted` | 三个要件（webhook + 验签密钥 + 推送凭据）是否齐备 | 只用于凭据结论，不代表「有没有托管」 |
+| `credential_complete` | 同 `is_hosted` 的布尔投影（`null` = 判定不可用） | 缺项判定 |
+| `missing` / `credential_missing_fields` | 缺哪几项（`webhook` / `webhook_secret` / `push_credential`） | 设置页缺项清单；`missing` 全量，`credential_missing_fields` 仅在 webhook 已建时下发（兼容字段） |
+
+> ⚠️ 不要把 `is_hosted=false` 当成「未托管」渲染：webhook 丢失/凭据失效时它同样是 false，但仓库仍在托管表中。用 `is_hosted` 当主结论会把「待修复」显示成「被解绑」。
+
 ---
 
 ## POST /api/repos/sync — 同步仓库

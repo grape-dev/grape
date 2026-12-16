@@ -272,7 +272,12 @@ const actionRunning = ref(false)
 const hostStatus = computed(() => String((data.value && data.value.host_status) || ''))
 const adminRequired = computed(() => hostStatus.value === 'admin_required')
 const missingFields = computed(() => {
-  const arr = (data.value && data.value.credential_missing_fields) || []
+  // Issue #7037：优先用全量 missing（webhook 未创建也算缺项）；老接口只回
+  // credential_missing_fields（要求 webhook 已建），保留兜底。
+  const d = data.value || {}
+  const arr = Array.isArray(d.missing) && d.missing.length
+    ? d.missing
+    : (d.credential_missing_fields || [])
   return Array.isArray(arr) ? arr.filter(Boolean) : []
 })
 // 缺失项词条单一映射：未知字段显示原文，避免裸 key。

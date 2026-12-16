@@ -3307,6 +3307,11 @@ def credential_state_fields(state: dict) -> dict:
     credential_missing = bool((state or {}).get("has_webhook")) and not complete
     return {
         "is_hosted": complete,
+        # Issue #7037：托管存在的判定与「凭据齐备」分开。列表主结论用 in_managed，
+        # 缺项用 credential_complete=False + missing 表达；否则 webhook 丢失会被渲染成「未托管」，
+        # 用户读成「仓库被解绑」。
+        "credential_complete": complete,
+        "missing": list((state or {}).get("missing") or []),
         "credential_missing": credential_missing,
         "credential_missing_fields": (list(state.get("missing") or [])
                                       if credential_missing else []),

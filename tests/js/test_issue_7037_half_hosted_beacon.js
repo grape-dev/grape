@@ -118,4 +118,20 @@ check('守卫已登记进 CI（lint.yml 跑本文件）', function () {
     'CI 的 node 断言清单必须包含本守卫');
 });
 
+
+check('主结论按「托管行存在」判定，半截托管不再渲染成未托管', function () {
+  const card = cardBlock();
+  assert.ok(!/bind_credential/.test(card), '卡片不应再出现「补绑凭据」按钮（凭据入口只在设置页）');
+  const st = funcBody(VIEW, 'repoStatusText');
+  assert.ok(/isManaged\(r\)/.test(st), '徽标判定应走 isManaged');
+  assert.ok(!/status_not_joined/.test(st) || /isManaged/.test(st), '未托管只在 !isManaged 时出现');
+  const half = funcBody(VIEW, 'isHalfHosted');
+  assert.ok(/isManaged\(r\)/.test(half), '信标要求托管行存在');
+  assert.ok(/credential_complete/.test(half), '信标认后端 credential_complete');
+  const managed = funcBody(VIEW, 'isManaged');
+  assert.ok(/in_managed/.test(managed), '主结论应以 in_managed 为准');
+  assert.ok(/isManaged\(r\)/.test(funcBody(VIEW, 'hostedCount') + VIEW.slice(0, 0)) || VIEW.includes('filter((r) => isManaged(r))'),
+    '统计与「只看已托管」过滤同口径');
+});
+
 console.log('\nIssue #7037 半截托管信标/三动作断言全部通过 (' + passed + ' checks)');

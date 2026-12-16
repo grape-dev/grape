@@ -75,6 +75,29 @@ def test_half_hosted_boolean_requires_existing_webhook():
     assert _none["credential_missing_fields"] == []
 
 
+def test_list_fields_expose_managed_and_completeness_separately():
+    """Issue #7037：主结论字段（托管行存在）与完整性字段必须分开下发。
+
+    is_hosted 仍是「三件齐备」的老语义（兼容 #6425 与既有调用方），
+    但列表主结论吃 in_managed；缺项不再只在 webhook 已建时才报——webhook 缺失
+    同样要落进 missing，否则前端信标对 58 行「webhook 丢了」的仓完全哑火。
+    """
+    from src.domains.mgmt.user.db import (
+        managed_repo_credential_state, credential_state_fields)
+
+    _insert(RK_HALF, webhook_id=123)
+    _half = credential_state_fields(managed_repo_credential_state(RK_HALF))
+    assert _half["credential_complete"] is False
+    assert "push_credential" in _half["missing"]
+    assert _half["missing"] == _half["credential_missing_fields"]
+
+    _insert(RK_UNHOSTED, webhook_id=0)
+    _none = credential_state_fields(managed_repo_credential_state(RK_UNHOSTED))
+    assert _none["credential_complete"] is False
+    assert "webhook" in _none["missing"], "webhook 缺失也必须进 missing（否则信标不亮）"
+    assert _none["credential_missing"] is False, "老口径保留：未建 webhook 不算「缺项」"
+
+
 def _github_cfg():
     return {"webhook_dialect": "github_web", "bot_token": "global-bot"}
 

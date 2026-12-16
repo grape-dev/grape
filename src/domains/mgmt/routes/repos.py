@@ -731,7 +731,12 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "in_managed": in_managed,
             "is_joined": in_managed,
             "is_hosted": hosted,
-            # Issue #6425：webhook 已建但缺推送凭据 → 半截托管，前端显示「缺推送凭据」并给补绑入口
+            # Issue #7037：托管存在性（in_managed，上方字段）与凭据齐备拆开。
+            # 「已托管但缺项」必须在列表上仍显示为已托管，缺项由 credential_complete/missing 表达，
+            # 否则 webhook 丢失会被渲染成「未托管」，用户读成仓库被解绑。
+            "credential_complete": (_cred_out["credential_complete"] if _cred_out else None),
+            "missing": (list(_cred_out.get("missing") or []) if _cred_out else []),
+            # Issue #6425：webhook 已建但缺推送凭据 → 半截托管（兼容字段，设置页补绑入口消费）
             "credential_missing": cred_missing,
             "credential_missing_fields": (_cred_out["credential_missing_fields"]
                                           if _cred_out else []),
@@ -3930,6 +3935,8 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         else:
             _cred_flags[r["repo_key"]] = {
                 "is_hosted": bool(r.get("webhook_id")),
+                "credential_complete": None,
+                "missing": [],
                 "credential_missing": False,
                 "credential_missing_fields": [],
                 "host_status": r.get("host_status", "") or "",
@@ -3952,6 +3959,10 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         # Issue #6425：托管完整性（webhook + 验签密钥 + 推送凭据）决定 is_hosted。
         # webhook 已建但缺推送凭据 → credential_missing=true，前端标「缺推送凭据」。
         "is_hosted": _cred_flags[r["repo_key"]]["is_hosted"],
+        # Issue #7037：托管存在性判定与凭据齐备拆开（本接口每行都来自托管表）
+        "in_managed": True,
+        "credential_complete": _cred_flags[r["repo_key"]].get("credential_complete"),
+        "missing": list(_cred_flags[r["repo_key"]].get("missing") or []),
         "credential_missing": _cred_flags[r["repo_key"]]["credential_missing"],
         "credential_missing_fields": _cred_flags[r["repo_key"]]["credential_missing_fields"],
         # webhook_ok 保留 bool 兼容语义：仅「地址一致(ok)」与「无判据(unknown)」为 true，

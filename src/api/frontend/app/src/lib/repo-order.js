@@ -28,8 +28,12 @@ export function compareReposForDisplay(a, b, favoriteOrder, identity) {
   const fb = favoriteOf(b, favoriteOrder, identity)
   if (fa.favorite !== fb.favorite) return fa.favorite ? -1 : 1
   if (fa.favorite && fb.favorite && fa.at !== fb.at) return fa.at < fb.at ? 1 : -1
-  const pa = a.is_hosted ? 2 : a.is_joined ? 1 : 0
-  const pb = b.is_hosted ? 2 : b.is_joined ? 1 : 0
+  // Issue #7037：排序口径与卡片主结论一致——托管行存在即「已托管」，
+  // 用 is_hosted（=凭据齐备）会把待修复仓排到未托管区，与徽标矛盾。
+  const ha = a.in_managed === true || (a.in_managed === undefined && a.is_hosted)
+  const hb = b.in_managed === true || (b.in_managed === undefined && b.is_hosted)
+  const pa = ha ? 2 : a.is_joined ? 1 : 0
+  const pb = hb ? 2 : b.is_joined ? 1 : 0
   if (pa !== pb) return pb - pa
   const ca = a.created_at || ''
   const cb = b.created_at || ''
