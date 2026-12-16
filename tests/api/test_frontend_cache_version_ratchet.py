@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '226',
+        'all-views.css': '228',
         'api.js': '46',
         'app.css': '14',
         'app.js': '356',
@@ -134,11 +134,15 @@ def test_register_and_forgot_agree():
             if reg.get(m) != fgt.get(m) and m not in VENDOR and m not in own}
     assert not diff, f"register/forgot 版本分叉: {diff}"
     # 各自的专属 chunk 必须真实注册（走 Vue 后页面不再是同构复制品）
+    # viewjs 键是产物摘要、不进 _scan，按页面文本直接断言引用在场/互斥。
     for page, chunks in PAGE_OWN_CHUNKS.items():
         other = "forgot.html" if page == "register.html" else "register.html"
+        mine = (SHELL / page).read_text(encoding="utf-8")
+        theirs = (SHELL / other).read_text(encoding="utf-8")
         for chunk in chunks:
-            assert chunk in _scan(page), f"{page} 缺少专属 view chunk {chunk}"
-            assert chunk not in _scan(other), f"{chunk} 不应出现在 {other} 上"
+            assert f"/static-vue/viewjs/{chunk}?v=" in mine, f"{page} 缺少专属 view chunk {chunk}"
+            assert f"/static-vue/viewjs/{chunk}?v=" not in theirs, (
+                f"{chunk} 不应出现在 {other} 上")
 
 
 # —— all-views.css「内容指纹 + 版本」绑定——
@@ -153,7 +157,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('226', 'bb9ded5cf4f1ccc9')
+ALL_VIEWS = ('228', '4626612b0508afc9')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
