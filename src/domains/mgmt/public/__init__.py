@@ -7822,16 +7822,21 @@ def get_global_bot_usernames_for(provider: str) -> Any:
 
 
 def get_global_bot_account_identity(provider: str, username: str) -> Any:
-    """取全局 bot 登记名对应的账号事实（Issue #5403：username + id/type 消歧）。
+    """取全局 bot 登记名的**凭据账号事实**（username + id/type，Issue #7136）。
 
-    用平台全局 bot 凭据 ``GET /user`` 核实「登记名是否就是 bot 凭据所属账号」：
-    - ``{username, id, type: "bot", verified: True}``：确认是 bot 账号；
-    - ``{username, type: "user", verified: False}``：登记名与凭据账号不同名
-      （陈旧/错配；凭据账号 id 属于另一个账号，故不回填到本记录），不足以认定
-      同名属主为 bot；
+    返回 ``{username, id, type, verified, id_source}``：
+    - ``id``：凭据 ``GET /user`` 的账号 id（登记记录本身不存 id，来源标 ``id_source
+      = "credential"``——id 属于凭据账号，登记名与凭据账号同名时才成立）；
+    - ``type``：**只取平台上报的账号类型**，不合成。Issue #5403 曾用「登记 bot 名 ==
+      凭据 login」直接合成 ``type="bot"/verified=True``；该等值恒真（平台 bot 名保存
+      token 时就是由 ``login`` 派生），据此判 bot 等于按用户名判 bot（#7136 回归根因），
+      故此处不再产出 bot 结论——归属判定在消费侧按账号 id 做；
+    - ``verified``：登记名与凭据账号同名（登记有效），**不是**「确认是 bot」；
+    - 登记名与凭据账号不同名 → ``{username, type: "user", verified: False}``，不回填
+      对方账号 id（记录不得混用两个账号的 id）；
     - ``None``：无凭据/网络/权限异常，调用方 fail-open 不误拦。
 
-    两处异常分支都留 ``log.debug``（只记 provider/username 与异常类型，不记 token）：
+    各异常分支都留 ``log.debug``（只记 provider/username 与异常类型，不记 token）：
     否则「探测失败」与「无凭据」在上层同形，同名属主被静默放行且不可归因。
     """
     from src.domains.mgmt.user.db import get_global_bot_token_for as _token_for
@@ -7860,15 +7865,24 @@ def get_global_bot_account_identity(provider: str, username: str) -> Any:
         return None
     login = str(info.get("login") or info.get("username") or "").strip()
     acc_id = str(info.get("id") or info.get("user_id") or "").strip()
+    acc_type = str(info.get("type") or info.get("account_type") or "").strip().lower()
     if not login:
         log.debug(f"global bot identity: credential login missing "
                   f"(provider={provider} username={username})")
         return None
     if login.lower() == str(username or "").strip().lower():
-        return {"username": username, "id": acc_id, "type": "bot", "verified": True}
+        return {"username": username, "id": acc_id, "type": acc_type,
+                "verified": True, "id_source": "credential"}
     log.debug(f"global bot identity: registered name differs from credential login "
               f"(provider={provider} username={username} login={login})")
     return {"username": username, "type": "user", "verified": False}
+
+
+def get_owner_account_identity(provider: str, owner: str, repo: str = '') -> Any:
+    """owner 段的账号事实（id/type/是否本仓属主），不可判定返回 None（Issue #7136）。"""
+    from src.domains.mgmt.vcs.owner_identity import resolve_owner_account as _impl
+
+    return _impl(provider, owner, repo)
 
 
 def get_runtime_id_by_engine_uid(engine_uid: str) -> Any:

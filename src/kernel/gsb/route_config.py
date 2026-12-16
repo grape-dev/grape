@@ -282,6 +282,8 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "feedback_issue_quota_acquire", "feedback_issue_quota_count", "feedback_issue_quota_purge", "feedback_issue_quota_ready",
         "feedback_issue_quota_release", "feedback_mark_throttled", "feedback_set_defect_fingerprint", "get_credential_health_any",
         "get_global_bot_account_identity", "get_host_failure", "github_token_scopes", "global_bot_token_source",
+        # Issue #7136：owner 段账号事实（id/type/是否本仓属主）——出站守卫判归属
+        "get_owner_account_identity",
         "installation_id_by_user_app_any", "list_owned_managed_repos", "nicknames_by_usernames", "node_role",
         "node_waits_for_dispatch", "normalize_org_scene_node_names", "patrol_findings_known_episodes", "pipeline_transition",
         "purge_repo_credentials", "push_credential_health_any", "record_repo_credential_failure_any", "record_repo_credential_success_any",
