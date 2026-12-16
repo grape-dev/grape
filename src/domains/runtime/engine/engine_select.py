@@ -3331,12 +3331,16 @@ def _merge_duplicate_engine_rows_locked(credential_id: int, c, commit: bool) -> 
     return rid_map
 
 
-def remap_scene_engine_bindings(rid_map: dict) -> int:
+def remap_scene_engine_bindings(rid_map: dict, commit: bool = True) -> int:
     """将所有活跃场景 nodes_json 的 engine_runtime_ids 按 rid_map {old: new} 重映射（Issue #654）。
 
     cleanup_scene_engine_bindings 的泛化：不是移除引用而是改指向存活引擎行，
     场景配置的引擎绑定在引擎行替换（scope 切换去重/重注册）后不悬空。
     返回被修改的场景数。
+
+    commit=False（QA CS5-16）：调用方已在 `_any_tx()` 等事务内时传入，本函数
+    复用同一进程库连接写但不自行 `db.commit()`——「凭据 scope+引用改绑」保持
+    一个事务，提交时机由调用方控制；默认 True 与既有独立调用点语义不变。
     """
     if not rid_map:
         return 0
@@ -3385,16 +3389,23 @@ def remap_scene_engine_bindings(rid_map: dict) -> int:
                                     f"lib write failed, intent queued for retry")
                 except Exception as _e:
                     log.warning(f"remap_scene_engine_bindings: update scene {row_id} failed: {_e}")
-        db.commit()
+        if commit:
+            db.commit()
     return len(changed_rows)
 
-def _remap_autopilot_engine_ids(rid_map: dict, on_parse_skip=None) -> int:
+# QA CS1-20：原 `_remap_autopilot_engine_ids` 收起为公开名（refs_reconcile 跨模块
+# 导入私有下划线名属接口泄漏）；旧名保留薄别名，兼容未迁移调用方。
+def remap_autopilot_engine_ids(rid_map: dict, on_parse_skip=None, commit: bool = True) -> int:
     """autopilot_tasks.engine_runtime_ids 按 rid_map {old: new} 重映射（Issue #654）。
 
     refs_reconcile 与 remap_engine_references 的共用实现（QA CS1-14 收敛重复逐行写）：
     跨域写走 mgmt lib + cross_write 意图登记/补偿，lib 不可用回落 owner 域原语；
     脏 JSON 行计数并经 on_parse_skip 回调/结构化 warn 上报，不静默（QA CS3-01）。
     返回被改写的任务数。
+
+    commit=False（QA CS5-16）：调用方已在事务内时传入——owner 原语回写不自行
+    提交（同连接复用调用方事务，提交时机由调用方控制）；跨域 lib/cross_write
+    通道本就是独立连接+意图补偿，不受该参数影响。默认 True 语义不变。
     """
     if not rid_map:
         return 0
@@ -3435,11 +3446,12 @@ def _remap_autopilot_engine_ids(rid_map: dict, on_parse_skip=None) -> int:
                 except Exception as _e_at:  # noqa: BLE001
                     log.warning(f"autopilot remap task {tid} lib path failed, "
                                 f"fallback to owner primitive: {_e_at}")
-                    _mg_at_pub.set_autopilot_engine_ids_any(int(tid), _new_json)
+                    _mg_at_pub.set_autopilot_engine_ids_any(int(tid), _new_json, commit=commit)
                     changed += 1
             else:
-                # 单库/测试拓扑：owner 域任意拓扑写原语（同一份 SQL，自提交）
-                _mg_at_pub.set_autopilot_engine_ids_any(int(tid), _new_json)
+                # 单库/测试拓扑：owner 域任意拓扑写原语（同一份 SQL；QA CS5-16：
+                # commit=False 时不自行提交，提交时机归调用方事务）
+                _mg_at_pub.set_autopilot_engine_ids_any(int(tid), _new_json, commit=commit)
                 changed += 1
     if parse_skipped:
         _payload = {"event": "autopilot_engine_ids_parse_skipped", "count": parse_skipped}
@@ -3452,6 +3464,11 @@ def _remap_autopilot_engine_ids(rid_map: dict, on_parse_skip=None) -> int:
         else:
             log.warning(_json.dumps(_payload, ensure_ascii=False))
     return changed
+
+
+# QA CS1-20：旧私有名薄别名（兼容未迁移调用方；refs_reconcile 已改用公开名）
+_remap_autopilot_engine_ids = remap_autopilot_engine_ids
+
 
 def remap_engine_references(rid_map: dict, cid: int = 0, reason: str = "engine_row_replaced") -> dict:
     """引擎行替换后统一 remap 引擎 id 引用（Issue #654），输出结构化变更事件日志。
@@ -3482,7 +3499,7 @@ def remap_engine_references(rid_map: dict, cid: int = 0, reason: str = "engine_r
             log.warning(f"remap_engine_references: remap scenes failed: {_e}")
         # 2. autopilot_tasks.engine_runtime_ids（JSON 列表字符串）
         try:
-            stats["autopilot_tasks"] = _remap_autopilot_engine_ids(rid_map)
+            stats["autopilot_tasks"] = remap_autopilot_engine_ids(rid_map)
         except Exception as _e:
             log.warning(f"remap_engine_references: remap autopilot_tasks failed: {_e}")
         # 3. agent backend 引用（整型列，CASE 批量替换）

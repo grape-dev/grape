@@ -2562,7 +2562,11 @@ def change_credential_scope(cid: str, scope: str, repo_key: str, owner_id: str,
                 _by_keep.setdefault(int(_keep), []).append(int(_rid))
             for _keep, _gone in _by_keep.items():
                 try:
-                    reconcile_for_caller(c, _gone, _keep, reason="credential-scope-merge")
+                    # QA CS5-16：事务内调用，改绑写不自行提交（commit=False），
+                    # 「凭据 scope+引用改绑」与后续 DELETE/UPDATE 保持一个事务，
+                    # 提交时机统一归本函数的 `_any_tx()` 出口。
+                    reconcile_for_caller(c, _gone, _keep, reason="credential-scope-merge",
+                                         commit=False)
                 except Exception as _re:  # noqa: BLE001 - 对账失败记 warn，不阻断 scope 切换
                     log.warning(f"change_credential_scope reconcile skipped: {_re}")
             ph = ",".join(["?"] * len(replaced_ids))
@@ -10138,11 +10142,16 @@ def session_uid_mirror_sql(tbl: str) -> str:
     return _impl(tbl)
 
 
-def reconcile_for_caller(caller_cursor, runtime_ids: list, keep_id: int, reason: str = "") -> dict:
-    """按调用方游标做 runtime 引用归并。"""
+def reconcile_for_caller(caller_cursor, runtime_ids: list, keep_id: int, reason: str = "",
+                         commit: bool = True) -> dict:
+    """按调用方游标做 runtime 引用归并。
+
+    commit=False（QA CS5-16）：调用方事务内调用，改绑写不自行提交；
+    默认 True 与既有调用点语义不变。
+    """
     from src.domains.runtime.engine.refs_reconcile import reconcile_for_caller as _impl
 
-    return _impl(caller_cursor, runtime_ids, keep_id, reason)
+    return _impl(caller_cursor, runtime_ids, keep_id, reason, commit=commit)
 
 
 def backend_registered(name: str) -> bool:

@@ -275,6 +275,75 @@ class TestEngineRowReplacementMigration:
         assert payload["engines_affected"] == 1
         assert payload["id_mapping"] == {str(old_rid): new_rid}
 
+    def test_scope_merge_tx_boundary_and_diagnostics(self, caplog, monkeypatch):
+        """QA CS5-16/CS8-02：scope 合并的事务边界 + 两条可观测性断言。
+
+        ① 脏 engine_runtime_ids JSON 行经 parse-skipped 结构化 warn 上报（不静默）；
+        ② engine_rows_merged 事件在事务提交**之后**才发出（commit 先于事件）；
+        ③ 改绑写不自行提交（commit=False 并入调用方事务），出口提交后数据落库。
+        """
+        import src.kernel.session_manager as _sm
+        from src.domains.runtime.engine import engine_select as _es
+        cid, old_rid, new_rid = self._seed_dirty_state()
+        # 脏 JSON 行：autopilot remap 应计数并上报 parse-skipped，不得静默跳过
+        with db_lock:
+            db.cursor().execute(
+                "INSERT INTO autopilot_tasks (name, repo_key, engine_runtime_ids) "
+                "VALUES ('t654-task-dirty', ?, ?)", (_REPO_KEY, "{not-json"))
+            db.commit()
+
+        seq: list[str] = []
+        _orig_db = _sm.db
+
+        class _SeqDB:
+            def __init__(self, real):
+                self._r = real
+
+            def cursor(self):
+                return self._r.cursor()
+
+            def commit(self):
+                seq.append("commit")
+                return self._r.commit()
+
+            def rollback(self):
+                return self._r.rollback()
+
+            def __getattr__(self, name):
+                return getattr(self._r, name)
+
+        _orig_log_merged = _es.log_engine_rows_merged
+
+        def _seq_log_merged(rid_map, cid_, reason=""):
+            seq.append("engine_rows_merged")
+            return _orig_log_merged(rid_map, cid_, reason=reason)
+
+        monkeypatch.setattr(_sm, "db", _SeqDB(_orig_db))
+        monkeypatch.setattr(_es, "log_engine_rows_merged", _seq_log_merged)
+        try:
+            with caplog.at_level("WARNING"):
+                from src.domains.mgmt.routes.settings import change_credential_scope, CredScopeBody
+                change_credential_scope(cid, CredScopeBody(scope="user"), user=_user())
+        finally:
+            monkeypatch.undo()
+
+        # ① 脏 JSON 行计数上报（_warn 通道，action=parse-skipped）
+        warns = [r.message for r in caplog.records
+                 if "parse-skipped" in getattr(r, "message", "")]
+        assert warns, "脏 engine_runtime_ids 行应经 parse-skipped 结构化 warn 上报，不得静默"
+        assert "rows skipped: 1" in warns[0], f"parse-skipped 计数应为 1，实际 {warns[0]}"
+        # ② engine_rows_merged 事件在事务提交后才发出
+        assert "commit" in seq and "engine_rows_merged" in seq, \
+            f"事务边界探针应收齐 commit 与事件，实际 {seq}"
+        assert seq.index("engine_rows_merged") > seq.index("commit"), \
+            f"engine_rows_merged 应在事务提交后发出，实际顺序 {seq}"
+        # ③ commit=False 的改绑写最终由调用方事务提交落库（不悬空）
+        with db_lock:
+            ap = json.loads(db.cursor().execute(
+                "SELECT engine_runtime_ids FROM autopilot_tasks WHERE name='t654-task'"
+            ).fetchone()[0] or "[]")
+        assert ap == [new_rid], f"事务内改绑应由出口提交落库，实际 {ap}"
+
     def test_register_merges_legacy_duplicate_rows(self):
         """register 路径同样收敛历史重复行（upsert 键收敛后的唯一约束兼容）。"""
         cid, old_rid, new_rid = self._seed_dirty_state()
