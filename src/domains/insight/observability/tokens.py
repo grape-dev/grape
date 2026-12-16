@@ -38,7 +38,7 @@ DEFAULT_RANGE = "24h"
 #: 明细列序（与 insight public `list_usage_detail_window` 的 SELECT 逐列一致；
 #: 行→dict 映射留在本模块，owner 只返回元组；首列 `id` 是分页游标）
 _DETAIL_COLS: Tuple[str, ...] = ("id", "task_id", "agent_type", "engine_id", "repo_key", "run_kind",
-                                  "run_id", "created_at") + TOKEN_COLS + ("cost_usd",)
+                                 "run_id", "created_at") + TOKEN_COLS + ("cost_usd",)
 
 #: 每类返回的最大行数
 MAX_ROWS = 200
