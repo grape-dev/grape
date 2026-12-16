@@ -3158,17 +3158,17 @@ def _resolve_business_base(runtime_id: int = 0,
                 _log_safe(_probe_log_level(chain_key, max_streak, attribution), message)
             _probe_metrics.observe_fallback(_probe_metrics.REASON_DEGRADED)
             if fail_out is not None:
-                fail_out["reason"] = "all_candidates_rejected"
+                fail_out["reason"] = _probe_metrics.REASON_CANDIDATES_REJECTED
             return "", "degraded"
         # 无任何候选（极端配置缺失）：远程 runtime 不得注入本机回环。
         if local is False:
             _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
             if fail_out is not None:
-                fail_out["reason"] = "no_candidate_local_disabled"
+                fail_out["reason"] = _probe_metrics.REASON_NO_CANDIDATE
             return "", "degraded"
         _probe_metrics.observe_fallback(_probe_metrics.REASON_NO_CANDIDATE)
         if fail_out is not None:
-            fail_out["reason"] = "no_candidate"
+            fail_out["reason"] = _probe_metrics.REASON_NO_CANDIDATE
         return "", "degraded"
     except BusinessApiGuardError:
         raise
