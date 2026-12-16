@@ -33,6 +33,9 @@
                 👤
               </div>
             </div>
+            <button type="button" class="stat-card" @click="showUnlinked">
+              <span class="stat-info"><span class="stat-num">{{ stats.unlinked }}</span><span class="stat-label">{{ t('stats_unlinked') }}</span></span>
+            </button>
           </div>
 
           <!-- Tab 栏 -->
@@ -60,9 +63,10 @@
             </button>
           </div>
 
-          <div class="apple-card" style="padding: 20px">
+          <div class="apple-card wb-knowledge-table">
             <!-- 筛选器 -->
             <div class="filter-bar">
+              <h2>{{ t('workbench_columns.list') }}</h2>
               <select v-if="activeTab === 'user'" v-model="filter.refStatus" class="kb-select">
                 <option value="">{{ t('filter_ref_all') }}</option>
                 <option value="linked">{{ t('filter_ref_linked') }}</option>
@@ -93,68 +97,35 @@
                 t('loading')
               }}</span>
             </div>
-            <div v-if="filteredList.length === 0 && !loading" class="ts t2" style="padding: 12px">
-              {{ t('empty') }}
-            </div>
-            <div v-show="filteredList.length > 0 && !loading" class="kb-grid">
-              <div
-                v-for="k in filteredList"
-                :key="k.id || k.file_path"
-                class="skill-card"
-                :class="{ 'archived-card': k.archived }"
-                @click="viewContent(k)"
-              >
-                <div class="scn-card-bar" :class="sourceBarClass(k.source)"></div>
-                <div class="scn-card-body">
-                  <div class="scn-card-head">
-                    <div class="scn-ic" :class="sourceBarClass(k.source)">
-                      {{ sourceIcon(k.source) }}
-                    </div>
-                    <div class="scn-card-title">{{ k.name || knowledgeTitle(k) }}</div>
-                  </div>
-                  <div class="scn-card-desc" :title="k.description || t('no_description')">
-                    {{ k.description || t('no_description') }}
-                  </div>
-                  <div class="kv-ref-row">
-                    <span
-                      v-if="sceneRefCount(k) > 0"
-                      class="kb-ref-pill"
-                      :title="'场景：' + sceneNames(k).join('、')"
-                      @click.stop="viewContent(k)"
-                    >
-                      {{ t('scenes_unit') }}{{ sceneRefCount(k) }}
-                    </span>
-                    <span
-                      v-if="agentRefCount(k) > 0"
-                      class="kb-ref-pill"
-                      :title="'Agent：' + agentNames(k).join('、')"
-                      @click.stop="viewContent(k)"
-                    >
-                      Agent {{ agentRefCount(k) }}
-                    </span>
-                  </div>
-                  <div class="scn-card-foot">
-                    <span
-                      class="scn-meta"
-                      :title="k.created_by + ' · ' + (k.created_at || '').substring(0, 16)"
-                      >{{ k.created_by || '' }} · {{ (k.created_at || '').substring(0, 16) }}</span
-                    >
-                    <div class="scn-card-btns">
-                      <button class="bt bt-p bt-s" @click.stop="viewContent(k)">
-                        {{ t('view') }}
-                      </button>
-                      <button
-                        v-if="k.source === 'manual' && !k.archived"
-                        class="bt bt-o bt-s kv-del-btn"
-                        :disabled="submitting"
-                        @click.stop="quickDelete(k)"
-                      >
-                        {{ t('delete') }}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
+            <div v-if="!loading" class="wb-table-scroll">
+              <table class="wb-data-table">
+                <thead><tr>
+                  <th scope="col">{{ t('workbench_columns.name') }}</th>
+                  <th scope="col">{{ t('workbench_columns.description') }}</th>
+                  <th scope="col">{{ t('workbench_columns.source') }}</th>
+                  <th scope="col">{{ t('workbench_columns.updated') }}</th>
+                  <th scope="col">{{ t('workbench_columns.actions') }}</th>
+                </tr></thead>
+                <tbody>
+                  <tr v-for="k in filteredList" :key="k.id || k.file_path" @click="viewContent(k)">
+                    <td><button type="button" class="wb-table-title" @click.stop="viewContent(k)">{{ k.name || knowledgeTitle(k) }}</button></td>
+                    <td>{{ k.description || t('no_description') }}</td>
+                    <td>
+                      <span class="kb-ref-pill">{{ sourceLabel(k.source) }}</span>
+                      <span v-if="sceneRefCount(k) > 0" class="kb-ref-pill" :title="sceneNames(k).join('、')">{{ t('scenes_unit') }}{{ sceneRefCount(k) }}</span>
+                      <span v-if="agentRefCount(k) > 0" class="kb-ref-pill" :title="agentNames(k).join('、')">Agent {{ agentRefCount(k) }}</span>
+                    </td>
+                    <td>{{ (k.updated_at || k.created_at || '').substring(0, 16) || '—' }}</td>
+                    <td class="wb-table-actions">
+                      <button class="bt bt-o bt-s" @click.stop="viewContent(k)">{{ t('view') }}</button>
+                      <button v-if="k.source === 'manual' && !k.archived" class="bt bt-o bt-s kv-del-btn" :disabled="submitting" @click.stop="quickDelete(k)">{{ t('delete') }}</button>
+                    </td>
+                  </tr>
+                  <tr v-if="!filteredList.length">
+                    <td colspan="5" class="wb-table-empty">{{ t('empty') }}</td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
             <!-- 分页器 -->
             <div class="kb-pager">
@@ -821,8 +792,13 @@ async function loadStats() {
   }
 }
 
-function switchTab(tab) {
+function showUnlinked() {
+  switchTab('user', 'unlinked')
+}
+
+function switchTab(tab, refStatus = '') {
   activeTab.value = tab
+  filter.refStatus = refStatus
   page.value = 1
   loadList()
 }

@@ -1,43 +1,27 @@
 <template>
-  <div class="scn-card" @click="$emit('open')">
-    <div :class="['scn-card-bar', catBg]"></div>
+  <article class="scn-card wb-scene-card" @click="$emit('open')">
     <div class="scn-card-body">
+      <div v-if="catPath" :class="['scn-cat', catBg]">{{ catPath }}</div>
       <div class="scn-card-head">
-        <div :class="['scn-ic', catBg]">
-          <img
-            v-if="iconIsUrl"
-            :src="s.icon"
-            alt=""
-            :data-fallback="s.category_icon || '⚙'"
-            @error="onIconErr"
-          />
-          <template v-else>{{ iconText }}</template>
-        </div>
-        <div class="scn-card-title">{{ s.display_name || s.name }}</div>
-        <span v-if="s.is_featured" class="scn-star">🌟</span>
-        <span v-if="isAllOffline" class="scn-offline" :title="healthTitle"
-          >⛔ {{ tf('all_offline') }}</span
-        >
-        <span v-else-if="isDegraded" class="scn-offline scn-offline--warn" :title="healthTitle"
-          >⚠ {{ tf('health_degraded') }}</span
-        >
+        <h3 class="scn-card-title">
+          <button type="button" class="wb-table-title" @click.stop="$emit('open')">{{ s.display_name || s.name }}</button>
+        </h3>
       </div>
-      <div class="scn-card-desc" :title="descFull || defaultDesc">
+      <p class="scn-card-desc" :title="descFull || defaultDesc">
         {{ descText }}
-      </div>
-      <div v-if="catPath" class="scn-cat">{{ catPath }}</div>
+      </p>
       <div v-if="tags.length" class="scn-chips">
         <span v-for="(t, i) in tags" :key="'t' + i" class="scn-chip">{{ t.name }}</span>
       </div>
       <div class="scn-card-foot">
         <span class="scn-meta">
-          {{ s.repo_count || 0 }} {{ tf('repos_in_use') }}
+          <b>{{ s.repo_count || 0 }}</b> {{ tf('repos_in_use') }}
         </span>
         <span class="scn-like" @click.stop="$emit('like')">
           {{ s.liked_by_me ? '❤️' : '🤍' }} <span>{{ s.like_count || 0 }}</span>
         </span>
         <div class="scn-card-btns">
-          <button class="bt bt-o bt-s" @click.stop="$emit('apply')">{{ tf('apply_scene') }}</button>
+          <button type="button" class="wb-scene-apply" @click.stop="$emit('apply')">{{ tf('apply_scene') }} →</button>
           <button
             v-if="s.recommended_template"
             class="bt bt-o bt-s"
@@ -48,7 +32,7 @@
         </div>
       </div>
     </div>
-  </div>
+  </article>
 </template>
 
 <script setup>
@@ -95,11 +79,6 @@ const catPath = computed(() => {
   if (l1 && l2) return l1 + ' / ' + l2
   return l1 || l2 || props.s.category_name || ''
 })
-const iconIsUrl = computed(() => {
-  const v = props.s.icon || ''
-  return v.startsWith('http') || v.startsWith('/static/') || v.startsWith('/uploads/')
-})
-const iconText = computed(() => props.s.icon || '⚙')
 const rawDesc = computed(() => props.s.market_description || props.s.description || '')
 const descFull = computed(() => plainTextSummary(rawDesc.value, 0))
 const defaultDesc = computed(() => tf('no_description'))
@@ -110,10 +89,6 @@ function tf(key) {
   const full = 'skills.' + key
   const v = G.I18N.t(full)
   return v && v !== full ? v : DEFAULTS[key] || key
-}
-function onIconErr(e) {
-  e.target.style.display = 'none'
-  e.target.parentElement.innerText = e.target.dataset.fallback || '⚙'
 }
 </script>
 

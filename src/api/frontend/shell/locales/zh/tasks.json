@@ -1,5 +1,13 @@
 {
-  "page_title": "需求中心",
+  "workbench_columns": {
+    "title": "需求标题",
+    "owner": "负责人",
+    "repo": "仓库",
+    "back": "返回表格",
+    "preview": "预览",
+    "table": "表格"
+  },
+  "page_title": "需求",
   "view_mine": "我的需求",
   "view_repo_all": "仓库全部",
   "loading": "加载中...",
@@ -176,6 +184,10 @@
     "abort_failed": "结束接管失败"
   },
   "board": {
+    "column_actions": "{{status}}列选项",
+    "apply_status_filter": "筛选此状态",
+    "remove_status_filter": "取消此状态筛选",
+    "deploy_url": "部署地址",
     "refresh_failed_keep": "看板刷新失败，已保留上次数据",
     "retry": "重试",
     "session_expired": "登录已失效，请重新登录",

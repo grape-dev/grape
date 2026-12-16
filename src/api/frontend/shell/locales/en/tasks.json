@@ -1,4 +1,12 @@
 {
+  "workbench_columns": {
+    "title": "Requirement",
+    "owner": "Assignee",
+    "repo": "Repository",
+    "back": "Back to table",
+    "preview": "Preview",
+    "table": "Table"
+  },
   "page_title": "Issues Center",
   "view_mine": "My Requirements",
   "view_repo_all": "All Repo Tasks",
@@ -176,6 +184,10 @@
     "abort_failed": "Failed to end the takeover"
   },
   "board": {
+    "column_actions": "Options for {{status}}",
+    "apply_status_filter": "Filter by this status",
+    "remove_status_filter": "Remove this status filter",
+    "deploy_url": "Deployment URL",
     "refresh_failed_keep": "Board refresh failed, showing the last data",
     "retry": "Retry",
     "session_expired": "Session expired, please log in again",

@@ -1,4 +1,13 @@
 {
+  "workbench": {
+    "copy_engine": "复制引擎名称",
+    "engine_distribution": "引擎类型分布",
+    "engine_list": "引擎列表",
+    "engine_total": "引擎总数",
+    "worker_total": "设备总数",
+    "status": "状态",
+    "health_score": "健康分"
+  },
   "scope": {
     "global": "全局",
     "repo": "仓库",

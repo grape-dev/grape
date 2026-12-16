@@ -188,7 +188,7 @@
                   v-for="r in pageRepos"
                   :key="repoIdentity(r)"
                   class="project-card"
-                  @click="openRepoUrl(r)"
+                  @click="r.is_local_demo ? selectRepo(r) : openRepoUrl(r)"
                 >
                   <span class="project-card-ic">{{ initials(r) }}</span>
                   <div class="project-card-info">
@@ -231,7 +231,7 @@
                       {{ repairingRepo === repoIdentity(r) ? t('repos.card.repair_host_running') : t('repos.card.repair_host') }}
                     </button>
                     <button
-                      v-if="r.is_hosted"
+                      v-if="r.is_hosted || r.is_local_demo"
                       class="project-card-btn project-card-btn-outline"
                       @click.stop="selectRepo(r)"
                     >
@@ -724,7 +724,7 @@ const showHostedEmpty = computed(
 // ── list / search / pager (identical sort+filter logic) ──
 const allRepos = computed(() => {
   let list = repos.value.slice()
-  if (onlyHosted.value) list = list.filter((r) => r.is_hosted)
+  if (onlyHosted.value) list = list.filter((r) => r.is_hosted || r.is_local_demo)
   if (platformFilter.value) {
     list = list.filter((r) => {
       const rk = r.repo_key || ''
@@ -768,7 +768,7 @@ function switchTab(tab) {
     G.API.get('/repos/member')
       .then((d) => {
         const rs = d.repos || []
-        const hosted = rs.filter((r) => r.is_hosted)
+        const hosted = rs.filter((r) => r.is_hosted || r.is_local_demo)
         if (hosted.length > 0) {
           let saved = null
           try {
@@ -780,7 +780,7 @@ function switchTab(tab) {
           const matched = saved && (hosted.find((r) => _savedRk && r.repo_key === _savedRk) ||
             hosted.find((r) => r.full_name === saved.fullName))
           const target = matched || hosted[0]
-          selectRepo(target.full_name, target.owner, target.name, target.repo_key)
+          selectRepo(target)
         } else {
           wsLoaded.value = true
         }
@@ -1114,6 +1114,8 @@ function repoStatusClass(r) {
   return 'project-card-status-hosted'
 }
 function repoStatusText(r) {
+  if (r?.is_local_demo) return G.I18N.getLang() === 'en' ? 'Local demo' : '本地演示'
+  if (!r || !r.is_hosted) return t('repos.card.status_not_joined')
   if (!r || (!r.is_hosted && !r.credential_missing)) return t('repos.card.status_not_joined')
   if (r.credential_missing) return t('repos.card.status_credential_missing')
   if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')

@@ -13,6 +13,9 @@
   "tpl_doc_check_t": "Doc Coverage Check",
   "tpl_doc_check_d": "Check documentation coverage completeness",
   "list": {
+    "workbench_description": "View and configure scheduled automations",
+    "layout_cards": "Cards",
+    "layout_table": "Table",
     "create": "+ New Task",
     "scope_all": "All",
     "scope_enabled": "Enabled",

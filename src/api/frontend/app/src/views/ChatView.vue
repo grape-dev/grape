@@ -8,30 +8,32 @@
             {{ t('conversation.new') }}
           </button>
         </div>
-        <div
-          v-for="c in convs"
-          :key="c.id"
-          :class="['conv-item', { cv__active: c.id === currentConvId }]"
-          @click="switchConversation(c.id)"
-        >
-          <div class="conv-title">{{ convTitle(c) }}</div>
-          <div class="conv-meta">{{ convMeta(c) }}</div>
-          <span class="conv-del" @click.stop="askDeleteConv(c, $event)">✕</span>
-        </div>
+        <section v-for="group in conversationGroups" :key="group.key" class="cv__group">
+          <h2>{{ t('workbench.' + group.key) }}</h2>
+          <div v-for="c in group.items" :key="c.id" :class="['conv-item', { cv__active: c.id === currentConvId }]">
+            <button type="button" class="cv__conv-open" @click="switchConversation(c.id)">
+              <span class="conv-title">{{ convTitle(c) }}</span>
+              <time class="conv-meta" :title="convMeta(c)">{{ shortConversationTime(c, group.key) }}</time>
+            </button>
+            <button type="button" class="conv-del" :aria-label="t('workbench.delete')" @click.stop="askDeleteConv(c, $event)">✕</button>
+          </div>
+        </section>
         <div v-if="!convs.length" class="cv__emptylist">{{ t('conversation.empty_hint') }}</div>
       </div>
 
       <!-- 主区 -->
-      <div class="chat-main">
-        <div class="chat-hdr">
+      <div class="chat-main" :class="{ 'cv__welcome-state': showWelcome }">
+        <div v-if="!showWelcome" class="chat-hdr">
           <h2><span v-html="hdrTitle"></span></h2>
           <span v-show="engineBadge" class="chat-engine-badge">{{ engineBadge }}</span>
         </div>
         <div id="chatBody" ref="chatBody" class="chat-body">
           <div v-if="bodyLoading" class="cv__loading">{{ tc('loading') }}</div>
           <div v-else-if="bodyError" class="error">{{ t('load_failed') }}</div>
-          <div v-else-if="!messages.length" class="cv__starthint">
-            {{ hasConv ? t('conversation.start_new') : t('conversation.start_hint') }}
+          <div v-else-if="showWelcome" class="cv__welcome">
+            <img class="cv__welcome-logo" :src="welcomeLogo" alt="" />
+            <h2>{{ userName ? t('workbench.greeting', { name: userName }) : t('workbench.greeting_generic') }}</h2>
+            <p>{{ t('workbench.subtitle') }}</p>
           </div>
           <template v-else>
             <div
@@ -147,74 +149,26 @@
 
         <!-- 输入区 -->
         <div class="chat-in">
-          <label class="chat-img-btn cv__tool-btn" :title="t('upload_image')">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-              <circle cx="8.5" cy="8.5" r="1.5" />
-              <polyline points="21 15 16 10 5 21" />
-            </svg>
-            <input
-              type="file"
-              accept="image/*"
-              multiple
-              class="cv__hide"
-              @change="onImageSelect($event)"
-            />
-          </label>
-          <label class="chat-img-btn cv__tool-btn" :title="t('video_tooltip')">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polygon points="23 7 16 12 23 17 23 7" />
-              <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
-            </svg>
-            <input type="file" accept="video/*" class="cv__hide" @change="onVideoSelect($event)" />
-          </label>
-          <label class="chat-img-btn cv__tool-btn" :title="t('file_tooltip')">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-            </svg>
-            <input
-              type="file"
-              accept=".xlsx,.xlsm,.csv,.txt,.md,.json"
-              multiple
-              class="cv__hide"
-              @change="onFileSelect($event)"
-            />
-          </label>
           <textarea
             id="chatInput"
             v-model="draft"
             rows="1"
-            :placeholder="t('placeholder')"
+            :aria-label="t('workbench.placeholder')"
+            :placeholder="t('workbench.placeholder')"
             @input="onChatInput"
             @keydown.enter.exact.prevent="sendChatStream"
           ></textarea>
+          <details ref="attachmentMenu" class="cv__attachments">
+            <summary :title="t('workbench.attach')" :aria-label="t('workbench.attach')">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+            </summary>
+            <div class="cv__attachment-options">
+              <button type="button" @click="openAttachment(imagePicker)">{{ t('upload_image') }}</button>
+              <button type="button" @click="openAttachment(videoPicker)">{{ t('video_tooltip') }}</button>
+            </div>
+            <input ref="imagePicker" type="file" accept="image/*" multiple hidden @change="onImageSelect($event)" />
+            <input ref="videoPicker" type="file" accept="video/*" hidden @change="onVideoSelect($event)" />
+          </details>
           <button
             id="chatModelBtn"
             :class="['chat-inpicker-btn', { active: pickerOpen === 'model' }]"
@@ -240,6 +194,8 @@
               <line x1="2" y1="9" x2="4" y2="9" />
               <line x1="2" y1="14" x2="4" y2="14" />
             </svg>
+            <span class="cv__engine-name">{{ engineBadge || t('engine_label') }}</span>
+            <svg class="cv__engine-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
           </button>
           <button
             id="chatSkillBtn"
@@ -283,8 +239,17 @@
               selectedPlugins.length
             }}</span>
           </button>
-          <button class="bt bt-p" @click="sendChatStream">{{ t('send') }}</button>
+          <button type="button" class="bt bt-p cv__send" :title="t('send')" :aria-label="t('send')" :disabled="!canSend" @click="sendChatStream">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2 11 13m11-11-7 20-4-9-9-4z" /></svg>
+          </button>
         </div>
+        <div v-if="showWelcome" class="cv__suggestions">
+          <button v-for="prompt in welcomePrompts" :key="prompt" type="button" @click="useWelcomePrompt(prompt)">
+            {{ t('workbench.' + prompt) }}
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v10M7 17 17 7" /></svg>
+          </button>
+        </div>
+        <p v-if="showWelcome" class="cv__notice">{{ t('workbench.notice') }}</p>
       </div>
     </div>
 
@@ -754,7 +719,53 @@ let programmaticScrollTimer = 0
 const draft = ref('')
 const hdrTitle = ref('')
 const engineBadge = ref('')
-const hasConv = computed(() => !!currentConvId.value)
+const userName = G.document.getElementById('userName')?.textContent?.trim() || ''
+const attachmentMenu = ref(null)
+const imagePicker = ref(null)
+const videoPicker = ref(null)
+function openAttachment(input) {
+  input?.click()
+  if (attachmentMenu.value) attachmentMenu.value.open = false
+}
+const welcomeLogo = '/static/img/workbench-chat-logo.jpg'
+const welcomePrompts = ['prompt_create', 'prompt_failures', 'prompt_loops', 'prompt_summary']
+const showWelcome = computed(() => !bodyLoading.value && !bodyError.value && !messages.value.length && !streaming.value)
+const canSend = computed(() => Boolean(draft.value.trim() || pendingImages.value.length || pendingVideo.value))
+
+function localDay(date) {
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, '0')).join('-')
+}
+
+const conversationGroups = computed(() => {
+  const today = new Date()
+  const yesterday = new Date(today)
+  yesterday.setDate(today.getDate() - 1)
+  const groups = { today: [], yesterday: [], earlier: [] }
+  const todayKey = localDay(today)
+  const yesterdayKey = localDay(yesterday)
+  for (const conversation of convs.value) {
+    const day = fmtLocalTime(conversation.created_at).slice(0, 10)
+    groups[day === todayKey ? 'today' : day === yesterdayKey ? 'yesterday' : 'earlier'].push(conversation)
+  }
+  return Object.entries(groups).filter(([, items]) => items.length).map(([key, items]) => ({ key, items }))
+})
+
+function shortConversationTime(conversation, group) {
+  const date = fmtLocalTime(conversation.created_at)
+  return group === 'earlier' ? date.slice(5, 10) : date.slice(11, 16)
+}
+
+function useWelcomePrompt(prompt) {
+  draft.value = t('workbench.' + prompt)
+  onDraftInput()
+  nextTick(() => {
+    const input = G.document.getElementById('chatInput')
+    if (input) {
+      input.focus()
+      autoResize({ target: input })
+    }
+  })
+}
 
 // props.openConvId 是外部导航参数：conv_id 直连 或 issue:N:repoKey
 let openTarget = props.openConvId || null
@@ -2394,57 +2405,6 @@ onMounted(function () {
   font-size: 11px;
   color: var(--t3);
   align-self: center;
-}
-.cv__hide {
-  display: none;
-}
-/* Issue #5445：消息区「回到底部」浮层按钮 */
-.chat-main {
-  position: relative;
-}
-.cv__scrolldown {
-  position: absolute;
-  right: 24px;
-  bottom: 76px;
-  z-index: 20;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 12px;
-  border-radius: 16px;
-  border: 1px solid var(--b);
-  background: var(--c);
-  color: var(--t2);
-  font-size: 12px;
-  line-height: 1.4;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.cv__scrolldown:hover {
-  color: var(--a);
-  border-color: var(--a);
-}
-.cv__scrolldown-arrow {
-  font-size: 13px;
-  font-weight: 600;
-}
-@media (max-width: 768px) {
-  .cv__scrolldown {
-    right: 14px;
-    bottom: 68px;
-  }
-  .cv__scrolldown-label {
-    display: none;
-  }
-}
-.cv__tool-btn {
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  padding: 0 10px;
-  border-radius: 6px;
-  color: var(--t3);
 }
 /* 选择浮层（复用壳里 .chat-picker-* 类） */
 .chat-picker-anchor {

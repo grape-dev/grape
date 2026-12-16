@@ -6,34 +6,14 @@
       <!-- 一级 Tab：场景 / 技能 -->
       <div class="sm__top">
         <div class="seg-bar sm__seg">
-          <a class="ac">🏪 {{ tt('scenes_tab') }}</a>
-          <a @click="G.app.nav('skills')">⚙ {{ tt('skills_tab') }}</a>
-          <a v-if="showPlugins" @click="G.app.nav('plugins')">🧩 {{ tt('plugins_tab') }}</a>
-        </div>
-        <div class="sm__intro">
-          <div class="sm__intro-line">
-            <b class="sm__intro-b">{{ tt('scenes_tab') }}</b>
-            {{ tt('market_intro_scene') }}
-          </div>
+          <a class="ac">{{ tt('scenes_tab') }}</a>
+          <a @click="G.app.nav('skills')">{{ tt('skills_tab') }}</a>
+          <a v-if="showPlugins" @click="G.app.nav('plugins')">{{ tt('plugins_tab') }}</a>
         </div>
       </div>
       <div class="sm__body">
-        <!-- 子 Tab：场景作用域（官方市场 / 当前仓库已应用场景） -->
-        <div class="sm__subtab">
-          <div class="seg-bar sm__seg">
-            <a
-              :class="{ ac: activeScope === 'official' }"
-              @click="setMarketScope('official')"
-              >{{ tt('scene_scope_official') }}</a
-            >
-            <a :class="{ ac: activeScope === 'repo' }" @click="setMarketScope('repo')">{{
-              tt('scene_scope_repo')
-            }}</a>
-          </div>
-        </div>
-
         <!-- 精选场景 -->
-        <div v-if="activeScope === 'official' && featured.length" class="apple-card">
+        <section v-if="featured.length" class="wb-market-section">
           <div class="cd-h">
             <h2>🌟 {{ tt('featured_scenes') }}</h2>
           </div>
@@ -48,10 +28,10 @@
               @like="onLike(s)"
             />
           </div>
-        </div>
+        </section>
 
         <!-- 全部场景 -->
-        <div class="apple-card">
+        <section class="wb-market-section">
           <div class="cd-h apple-search sm__search">
             <h2>
               {{ tt('all_scenes') }}
@@ -140,15 +120,7 @@
               </select>
             </div>
           </div>
-        </div>
-        <div v-if="activeScope === 'official'" class="sm__cta">
-          <span class="sm__cta-ic">✦</span>
-          <div class="sm__cta-body">
-            <div class="sm__cta-title">{{ tt('wish_cta_title') }}</div>
-            <div class="sm__cta-desc">{{ tt('wish_cta_desc') }}</div>
-          </div>
-          <AGButton size="sm" @click="openWish">✎ {{ tt('wish_cta_btn') }}</AGButton>
-        </div>
+        </section>
       </div>
     </template>
 

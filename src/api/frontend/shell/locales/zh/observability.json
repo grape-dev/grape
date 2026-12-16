@@ -1,4 +1,5 @@
 {
+  "workbench_title": "观测",
   "view_hint": {
     "overview": "健康结论 · SLO · 告警 · 趋势",
     "devices": "引擎与设备资源 · 在线状态",

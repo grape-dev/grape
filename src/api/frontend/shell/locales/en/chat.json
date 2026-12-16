@@ -12,6 +12,22 @@
     "config_btn": "⚙ Settings"
   },
   "loading": "Loading...",
+  "workbench": {
+    "greeting": "Hi {{name}}! I'm your Grape assistant",
+    "greeting_generic": "Hi! I'm your Grape assistant",
+    "subtitle": "Build your team with Grape.",
+    "placeholder": "Describe a requirement or @mention a role for read-only advice...",
+    "prompt_create": "Help me create a VOD requirement",
+    "prompt_failures": "Analyze this week's Loop failures",
+    "prompt_loops": "What Loops are in this project?",
+    "prompt_summary": "Summarize this week's requirement progress",
+    "notice": "AI-generated content. Review it before use.",
+    "attach": "Add attachment",
+    "today": "Today",
+    "yesterday": "Yesterday",
+    "earlier": "Earlier",
+    "delete": "Delete conversation"
+  },
   "scope_short": {
     "global": "Global",
     "repo": "Project",

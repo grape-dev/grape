@@ -7,9 +7,12 @@
     </div>
     <!-- ═══ 列表页 ═══ -->
     <template v-if="!detailId">
-      <div class="cd">
+      <div class="wb-automation">
         <div class="apv-head">
-          <h2><span style="margin-right: 6px">⏰</span>{{ tt('title') }}</h2>
+          <div>
+            <h1>{{ tt('title') }}</h1>
+            <p>{{ tt('list.workbench_description') }}</p>
+          </div>
           <button class="bt bt-p" @click="showCreate()">{{ tt('list.create') }}</button>
         </div>
         <div class="apv-toolbar">
@@ -23,6 +26,7 @@
               {{ tt('list.scope_' + sc) }} <span class="c">{{ scopeCount(sc) }}</span>
             </button>
           </div>
+          <div class="wb-automation-filters">
           <input
             v-model="search"
             type="text"
@@ -39,6 +43,16 @@
             {{ sortDir === 'asc' ? '↑' : '↓' }}
           </button>
           <span class="ts t3">{{ filtered.length }} / {{ tasks.length }}</span>
+          </div>
+          <div class="apv-layout-switch">
+            <button v-for="mode in ['cards', 'table']" :key="mode" type="button" :aria-pressed="listLayout === mode" @click="listLayout = mode">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path v-if="mode === 'cards'" d="M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z"/>
+                <path v-else d="M3 4h18v16H3zm0 5h18M3 14h18M9 4v16"/>
+              </svg>
+              {{ tt('list.layout_' + mode) }}
+            </button>
+          </div>
         </div>
         <!-- 表格 -->
         <div v-if="loadError" class="error">{{ loadError }}</div>
@@ -66,7 +80,7 @@
           </button>
         </div>
         <div v-else-if="filtered.length === 0" class="apv-nomatch">{{ tt('list.no_match') }}</div>
-        <div v-else class="apv-grid">
+        <div v-else class="apv-grid" :class="{ 'apv-grid--cards': listLayout === 'cards' }">
           <div class="apv-gridrow apv-gridhead">
             <div class="apv-c-ck"></div>
             <div class="apv-c-name apv-th" @click="sortBy('name')">
@@ -98,15 +112,18 @@
               />
             </div>
             <div class="apv-c-name apv-cname" @click="goDetail(t.id)">
+              <span class="apv-card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
               <span>{{ t.name }}</span>
               <span v-if="t.work_branch" class="apv-wb-chip">🌿 {{ t.work_branch }}</span>
             </div>
             <div class="apv-c-cron apv-mono">{{ t.cron }}</div>
             <div class="apv-c-last">
+              <span class="apv-card-label">{{ tt('list.col_last_run') }}</span>
               <span class="apv-dot" :style="{ background: lastColor(t) }"></span>
               <span class="apv-time">{{ relativeTime(t.last_run_at) }}</span>
             </div>
             <div class="apv-c-next">
+              <span class="apv-card-label">{{ tt('list.col_next_run') }}</span>
               <span class="apv-time">{{ formatTime(t.next_run_at) }}</span>
             </div>
             <div class="apv-c-st">
@@ -1062,6 +1079,7 @@ const tasks = ref([])
 const loaded = ref(false)
 const loadError = ref('')
 const scope = ref('all')
+const listLayout = ref('cards')
 const sortField = ref('name')
 const sortDir = ref('asc')
 const search = ref('')

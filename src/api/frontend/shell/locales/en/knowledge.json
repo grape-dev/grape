@@ -1,4 +1,12 @@
 {
+  "workbench_columns": {
+    "name": "Name",
+    "description": "Description",
+    "source": "Type",
+    "updated": "Updated",
+    "actions": "Actions",
+    "list": "Knowledge"
+  },
   "loading": "Loading...",
   "no_repo_selected": "No repository selected. Please select a repository on the Repos page first.",
   "load_project_failed": "Failed to load project knowledge: {{msg}}",

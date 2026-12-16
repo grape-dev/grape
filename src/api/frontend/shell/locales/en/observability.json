@@ -1,4 +1,5 @@
 {
+  "workbench_title": "Observability",
   "view_hint": {
     "overview": "Health verdict, SLO, alerts, trends",
     "devices": "Engines & devices, resources, online state",

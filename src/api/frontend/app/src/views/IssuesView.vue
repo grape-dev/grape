@@ -16,61 +16,14 @@
       <!-- ═══ 顶部：标题 + 部署URL + 视图Tab + 工具栏 ═══ -->
       <div class="tsk-top">
         <h1>{{ t('page_title') }}</h1>
-        <div class="isk-deploy">
-          <!-- 部署访问 URL：非编辑态显示小地球，编辑态显示输入框 -->
-          <template v-if="deployEditing">
-            <input
-              v-model="deployDraft"
-              class="isk-deploy-input"
-              :placeholder="td('deploy_placeholder')"
-              @keydown.enter.exact.prevent="saveDeployUrl"
-            />
-            <button class="tsk-btn tsk-btn-primary isk-deploy-btn" @click="saveDeployUrl">
-              {{ tc('save') }}
-            </button>
-            <button class="tsk-btn tsk-btn-ghost isk-deploy-btn" @click="deployEditing = false">
-              {{ tc('cancel') }}
-            </button>
-          </template>
-          <a
-            v-else-if="deployUrl"
-            :href="deployUrl"
-            target="_blank"
-            rel="noopener"
-            class="isk-deploy-link"
-            :title="deployUrl"
-            @contextmenu.prevent="startDeployEdit"
-            @mousedown="deployLongPressStart"
-            @mouseup="deployLongPressEnd"
-            @mouseleave="deployLongPressEnd"
-            @touchend="deployLongPressEnd"
-            >🌐</a
-          >
-          <span
-            v-else
-            class="isk-deploy-empty"
-            :title="td('deploy_hint')"
-            @click="startDeployEdit"
-            @contextmenu.prevent="startDeployEdit"
-            >🌐</span
-          >
-        </div>
-        <div class="isk-viewtabs">
-          <button :class="{ on: viewMode === 'mine' }" @click="switchViewMode('mine')">
-            {{ t('view_mine') }}
-          </button>
-          <button :class="{ on: viewMode === 'repo_all' }" @click="switchViewMode('repo_all')">
-            {{ t('view_repo_all') }}
-          </button>
-        </div>
+        <button type="button" class="isk-create" @click="openCreateModal">
+          {{ t('create.btn_new') }}
+        </button>
         <div class="tsk-controls">
-          <button class="tsk-btn tsk-btn-primary" @click="openCreateModal">
-            {{ t('create.btn_new') }}
-          </button>
           <!-- 筛选 popover：状态多选 + 创建人多选 + 时间排序 -->
           <div class="isk-pop-wrap">
-            <button class="tsk-tab isk-filter-btn" @click="filterPopover = !filterPopover">
-              <span>⌥</span> {{ t('filter') }}
+            <button type="button" class="isk-filter-btn" :aria-expanded="filterPopover" @click="filterPopover = !filterPopover">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg> {{ t('filter') }}
               <span v-if="filterActive" class="isk-dot"></span>
             </button>
             <div v-if="filterPopover" class="isk-popover">
@@ -123,86 +76,105 @@
               <button class="isk-sort-btn" @click="toggleSort">
                 {{ t('sort.time') }} {{ sortOrder === 'desc' ? '↓' : '↑' }}
               </button>
+              <div class="isk-deploy">
+                <span>{{ t('board.deploy_url') }}</span>
+                <template v-if="deployEditing">
+                  <input
+                    v-model="deployDraft"
+                    class="isk-deploy-input"
+                    :placeholder="td('deploy_placeholder')"
+                    @keydown.enter.exact.prevent="saveDeployUrl"
+                  />
+                  <button class="tsk-btn tsk-btn-primary isk-deploy-btn" @click="saveDeployUrl">
+                    {{ tc('save') }}
+                  </button>
+                  <button class="tsk-btn tsk-btn-ghost isk-deploy-btn" @click="deployEditing = false">
+                    {{ tc('cancel') }}
+                  </button>
+                </template>
+                <a
+                  v-else-if="deployUrl"
+                  :href="deployUrl"
+                  target="_blank"
+                  rel="noopener"
+                  class="isk-deploy-link"
+                  :title="deployUrl"
+                  @contextmenu.prevent="startDeployEdit"
+                  @mousedown="deployLongPressStart"
+                  @mouseup="deployLongPressEnd"
+                  @mouseleave="deployLongPressEnd"
+                  @touchend="deployLongPressEnd"
+                  >🌐</a
+                >
+                <span
+                  v-else
+                  class="isk-deploy-empty"
+                  :title="td('deploy_hint')"
+                  @click="startDeployEdit"
+                  @contextmenu.prevent="startDeployEdit"
+                  >🌐</span
+                >
+              </div>
             </div>
           </div>
-          <div style="flex: 1"></div>
-          <!-- 视图切换 popover：列表/看板 -->
-          <div class="isk-pop-wrap">
-            <button class="tsk-tab" @click="viewPopover = !viewPopover">
-              <span>{{ taskView === 'board' ? '▦' : '☰' }}</span>
-              {{ taskView === 'board' ? t('view_board') : t('view_list') }}
-              <span class="isk-caret">▾</span>
+          <div class="isk-viewtabs">
+            <button :class="{ on: viewMode === 'mine' }" @click="switchViewMode('mine')">
+              {{ t('view_mine') }}
             </button>
-            <div v-if="viewPopover" class="isk-popover isk-pop-right">
-              <label
-                v-for="k in ['list', 'board']"
-                :key="k"
-                class="isk-vopt"
-                :class="{ on: taskView === k }"
-                @click="switchTaskView(k)"
-              >
-                <span>{{ k === 'list' ? '☰' : '▦' }}</span>
-                {{ k === 'list' ? t('view_list') : t('view_board') }}
-                <span v-if="taskView === k" class="isk-vcheck">✓</span>
-              </label>
+            <button :class="{ on: viewMode === 'repo_all' }" @click="switchViewMode('repo_all')">
+              {{ t('view_repo_all') }}
+            </button>
+          </div>
+          <div class="isk-viewtabs isk-layout-tabs">
+            <button v-for="mode in ['board', 'list']" :key="mode" type="button" :class="{ on: taskView === mode }" :aria-pressed="taskView === mode" @click="switchTaskView(mode)">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path v-if="mode === 'board'" d="M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z"/>
+                <path v-else d="M3 4h18v16H3zm0 5h18M3 14h18M9 4v16"/>
+              </svg>
+              {{ mode === 'board' ? t('view_board') : t('workbench_columns.table') }}
+            </button>
+          </div>
+          <div class="isk-searchwrap">
+            <div class="isk-searchbox">
+              <svg class="isk-search-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m16 16 4 4"/></svg>
+              <input
+                v-model="queryDraft"
+                :placeholder="t('search_placeholder')"
+                @keydown.enter.exact.prevent="applySearch"
+                @change="applySearch"
+              />
             </div>
           </div>
-        </div>
-      </div>
-
-      <!-- ═══ 搜索框（列表/看板共用） ═══ -->
-      <div class="isk-searchwrap">
-        <div class="isk-searchbox">
-          <span class="isk-search-ic">🔍</span>
-          <input
-            v-model="queryDraft"
-            :placeholder="t('search_placeholder')"
-            @keydown.enter.exact.prevent="applySearch"
-            @change="applySearch"
-          />
         </div>
       </div>
 
       <!-- ═══ 列表模式：左列表 + 右详情 ═══ -->
-      <div v-if="taskView === 'list'" class="tsk-layout isk-layout">
+      <div v-if="taskView === 'list'" class="tsk-layout isk-layout" :class="{ 'wb-has-preview': listPreview }">
         <div ref="listScrollEl" class="tsk-list isk-list">
-          <template v-if="pageRows.length">
-            <div
-              v-for="tk in pageRows"
-              :key="tk.id"
-              :class="['tsk-row', sel && sel.id === tk.id ? 'tsk-row-sel' : '']"
-              @click="sel = tasksById[tk.id] || tk"
-              @dblclick="openTaskConversation(tk)"
-            >
-              <div :class="['tsk-r-ic', statusInfo(tk).rIc]">{{ statusInfo(tk).ic }}</div>
-              <div class="tsk-r-main">
-                <div class="tsk-r-title">
-                  {{
-                    (tk.is_pr_event ? 'PR #' : 'Issue #') +
-                    tk.issue_number +
-                    ' · ' +
-                    (tk.title || '')
-                  }}
-                </div>
-                <div class="tsk-r-meta">
-                  <span
-                    >⏱ {{ fmtLocal(tk.created_at).substring(0, 16) }} ·
-                    {{ bareRepo(tk.repo_key) }}</span
-                  >
-                  <span v-if="cardOwner(tk)" :title="cardOwner(tk)"
-                    >· 👤
-                    {{ displayPerson(cardOwner(tk), cardOwnerNickname(tk)) }}</span
-                  >
-                </div>
-              </div>
-              <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
-              <span
-                v-else
-                :class="['tsk-tag', statusInfo(tk).cls]"
-                v-html="statusInfo(tk).text"
-              ></span>
-            </div>
-          </template>
+          <div v-if="pageRows.length" class="wb-table-scroll">
+            <table class="wb-data-table">
+              <thead><tr>
+                <th scope="col">#</th>
+                <th scope="col">{{ t('workbench_columns.title') }}</th>
+                <th scope="col">{{ t('filter_status') }}</th>
+                <th scope="col">{{ t('workbench_columns.owner') }}</th>
+                <th scope="col">{{ t('workbench_columns.repo') }}</th>
+                <th scope="col">{{ t('sort.time') }}</th>
+                <th scope="col"></th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="tk in pageRows" :key="tk.id" @click="openDetailFromBoard(tk)">
+                  <td>{{ tk.is_pr_event ? 'PR #' : '#' }}{{ tk.issue_number }}</td>
+                  <td><button type="button" class="wb-table-title" @click.stop="openDetailFromBoard(tk)">{{ tk.title }}</button></td>
+                  <td><span :class="['tsk-tag', statusInfo(tk).cls]" v-html="statusInfo(tk).text"></span></td>
+                  <td>{{ cardOwner(tk) || '—' }}</td>
+                  <td>{{ bareRepo(tk.repo_key) }}</td>
+                  <td>{{ fmtLocal(tk.created_at).substring(0, 16) }}</td>
+                  <td><button type="button" class="tsk-btn tsk-btn-ghost" @click.stop="sel = tasksById[tk.id] || tk; listPreview = true">{{ t('workbench_columns.preview') }}</button></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
           <div v-else class="tsk-empty">
             <div>🗒</div>
             <h3>{{ t('empty.no_tasks_title') }}</h3>
@@ -240,7 +212,8 @@
             }}</span>
           </div>
         </div>
-        <div class="tsk-detail isk-detail">
+        <div v-if="listPreview" class="tsk-detail isk-detail">
+          <button type="button" class="tsk-btn tsk-btn-ghost" @click="listPreview = false">×</button>
           <template v-if="sel">
             <div v-html="detailCardHtml"></div>
             <!-- 与全屏详情共用 dispatchDetails；列表右侧详情同样展示下派仓库/子 Issue -->
@@ -425,7 +398,7 @@
       </div>
 
       <!-- ═══ 看板模式：六状态列 ═══ -->
-      <div v-else class="isk-boardwrap">
+      <div v-else class="isk-boardwrap" tabindex="0" :aria-label="t('view_board')">
         <!-- Issue #2649：整刷失败保留旧帧，给可重试软横幅（不清空看板） -->
         <div v-if="boardRefreshFailed" class="isk-board-banner">
           <span>⚠ {{ t('board.refresh_failed_keep') }}</span>
@@ -440,20 +413,34 @@
           :class="{ dim: col.k === 'cancelled' }"
         >
           <div class="isk-board-head">
-            <span
-              class="isk-board-dot"
-              :style="{
-                background: col.color,
-                // R-Δ1：光晕同走 color-mix（token 拼不上 alpha 后缀）
-                boxShadow: '0 0 6px ' + 'color-mix(in srgb, ' + col.color + ' 25%, transparent)',
-              }"
-            ></span>
+            <svg class="isk-board-status" :class="'isk-status-' + col.k" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="6" :fill="col.k === 'pending_review' || col.k === 'done' ? 'currentColor' : 'none'"/>
+              <path v-if="col.k === 'in_progress'" d="M8 2a6 6 0 0 0 0 12z" fill="currentColor" stroke="none"/>
+              <path v-else-if="col.k === 'failed'" d="m4 4 8 8m0-8-8 8"/>
+              <path v-else-if="col.k === 'pending_review' || col.k === 'done'" d="m4.9 8 2.2 2.2 4-4" fill="none" stroke="white"/>
+              <path v-else-if="col.k === 'cancelled'" d="M5 8h6"/>
+            </svg>
             <span class="isk-board-name">{{ col.lbl }}</span>
             <span class="isk-board-cnt">{{ boardColCount(col.k) }}</span>
+            <div class="isk-column-actions">
+              <details class="isk-column-menu" @keydown.esc.stop="closeColumnMenu">
+                <summary :aria-label="t('board.column_actions', { status: col.lbl })">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="13" cy="8" r="1.2"/></svg>
+                </summary>
+                <div class="isk-column-menu-options">
+                  <button type="button" :aria-pressed="filterStatuses.includes(col.k)" @click="toggleFilterStatus(col.k); closeColumnMenu($event)">
+                    {{ filterStatuses.includes(col.k) ? t('board.remove_status_filter') : t('board.apply_status_filter') }}
+                  </button>
+                </div>
+              </details>
+              <button type="button" :aria-label="t('create.btn_new')" :title="t('create.btn_new')" @click="openCreateModal">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+              </button>
+            </div>
           </div>
           <div class="isk-board-body" @scroll.passive="onBoardScroll(col.k, $event)">
             <div v-if="!boardGrouped[col.k].length" class="isk-board-empty">
-              {{ t('empty.no_tasks_desc') }}
+              {{ t('empty.no_tasks_title') }}
             </div>
             <div
               v-for="tk in boardGrouped[col.k]"
@@ -468,33 +455,30 @@
               <div v-if="isRunning(tk)" class="tsk-radar-sweep" :style="radarBg(tk)"></div>
               <div class="isk-bcard-in">
                 <div class="isk-bcard-top">
-                  <span class="isk-bcard-left"
-                    ><span class="isk-muted">{{ tk.issue_number ? '#' + tk.issue_number : '' }}</span></span>
-                  <span class="isk-bcard-right">
-                    <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
-                    <span v-else class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
-                    <span
-                      v-if="takeoverOf(tk)"
-                      class="isk-tko-pill"
-                      :title="takeoverTitle(tk)"
-                      @click.stop="abortTakeover(tk)"
-                      >{{ t('takeover.active') }}</span
-                    >
-                  </span>
+                  <span v-if="tk.issue_number" class="isk-card-number">#{{ tk.issue_number }}</span>
+                  <button type="button" class="isk-bcard-title" :title="tk.title" @click.stop="openDetailFromBoard(tk)">{{ tk.title || '—' }}</button>
+                  <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
+                  <span v-else class="isk-card-status" :class="'isk-status-' + col.k">{{ col.lbl }}</span>
+                  <button
+                    v-if="takeoverOf(tk)"
+                    type="button"
+                    class="isk-tko-pill"
+                    :title="takeoverTitle(tk)"
+                    @click.stop="abortTakeover(tk)"
+                    >{{ t('takeover.active') }}</button
+                  >
                 </div>
-                <p class="isk-bcard-title">{{ tk.title || '' }}</p>
+                <p v-if="tk.task_description" class="isk-card-description" :title="tk.task_description">{{ tk.task_description }}</p>
                 <div class="isk-bcard-meta">
-                  <span class="isk-ellipsis" :title="cardOwner(tk) || ''">{{
-                    cardOwner(tk)
-                      ? '👤 ' + displayPerson(cardOwner(tk), cardOwnerNickname(tk))
-                      : bareRepo(tk.repo_key)
-                  }}</span>
-                  <span>{{ (tk.created_at || '').substring(5, 10) }}</span>
+                  <span v-if="cardOwner(tk)" class="isk-owner-avatar" aria-hidden="true">{{ cardOwner(tk).charAt(0).toUpperCase() }}</span>
+                  <span class="isk-card-owner" :title="cardOwner(tk) || bareRepo(tk.repo_key)">{{ cardOwner(tk) || bareRepo(tk.repo_key) }}</span>
+                  <span v-if="!tk.is_pr_event && tk.stage" class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
+                  <time :title="fmtLocal(tk.created_at)">{{ boardCardTime(tk.created_at) }}</time>
                 </div>
               </div>
             </div>
             <!-- 列底：分屏提示（仅「仓库全部」看板；列内触底加载该列下一页） -->
-            <div v-if="boardPagedView" class="isk-board-foot">
+            <div v-if="boardPagedView && (boardCursorOf(col.k).loading || boardCursorOf(col.k).hasMore)" class="isk-board-foot">
               <span v-if="boardCursorOf(col.k).loading">{{ tc('loading') }}</span>
               <span
                 v-else-if="boardCursorOf(col.k).hasMore"
@@ -502,9 +486,6 @@
                 :title="t('load_more')"
                 @click="boardFetch(BOARD_CURSOR_OF_COL[col.k])"
                 >↓ {{ t('load_more') }}</span
-              >
-              <span v-else-if="boardGrouped[col.k].length"
-                >— {{ t('tab.all') }} {{ boardGrouped[col.k].length }} —</span
               >
             </div>
           </div>
@@ -946,7 +927,6 @@ const sortOrder = ref('desc')
 const filterStatuses = ref([])
 const filterAssignees = ref([])
 const filterPopover = ref(false)
-const viewPopover = ref(false)
 const statusExpanded = ref(false)
 const creatorExpanded = ref(false)
 const loadError = ref('')
@@ -980,7 +960,7 @@ let listObserver = null
 
 // ═══════════ I18N ═══════════
 const TASK_DEFAULTS = {
-  page_title: '需求中心',
+  page_title: '需求',
   'board.refresh_failed_keep': '看板刷新失败，已保留上次数据',
   'board.retry': '重试',
   'board.session_expired': '登录已失效，请重新登录',
@@ -1151,6 +1131,16 @@ function cardOwnerNickname(tk) {
 function displayPerson(name, nickname) {
   return String(nickname || '').trim() || String(name || '').trim() || '—'
 }
+function boardCardTime(timestamp) {
+  const localTime = fmtLocal(timestamp)
+  return localTime.match(/(?:T|\s)(\d{2}:\d{2})/)?.[1] || localTime.slice(5, 10)
+}
+function closeColumnMenu(event) {
+  const menu = event.currentTarget.closest('details')
+  if (!menu) return
+  menu.open = false
+  menu.querySelector('summary')?.focus()
+}
 function esc(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;')
@@ -1296,15 +1286,7 @@ const STATUS_LABELS = computed(() => {
 })
 // #4234 状态色走主题语义 token（QA Medium：原硬编码 hex 不随暗色主题适配）：
 // 进行中=accent、待输入=橙、待审核/完成=绿、未开始/已取消=次级文本色。
-const STATUS_COLORS = {
-  pending: 'var(--t3)',
-  in_progress: 'var(--a)',
-  awaiting_input: 'var(--or)',
-  pending_review: 'var(--g)',
-  done: 'var(--g)',
-  cancelled: 'var(--t3)',
-  failed: '#ef4444',
-}
+
 const STAGE_LABELS = computed(() => ({
   vod: 'VOD',
   issue: 'ISSUE',
@@ -1483,9 +1465,10 @@ function clearStatusFilter() {
   page.value = 1
   if (repoOf() && viewMode.value === 'repo_all') resetAndLoad()
 }
+const listPreview = ref(false)
 function switchTaskView(k) {
+  listPreview.value = false
   taskView.value = k
-  viewPopover.value = false
   page.value = 1
   // Issue #1077-F：板↔列表切换 → 分页链路必须从头拉（列表走全局分屏，看板走列游标）
   if (repoOf() && viewMode.value === 'repo_all') resetAndLoad()
@@ -1517,21 +1500,13 @@ function switchViewMode(mode) {
 
 // ═══════════ 看板 ═══════════
 const boardCols = computed(() => [
-  { k: 'pending', lbl: STATUS_LABELS.value.pending, color: STATUS_COLORS.pending },
-  { k: 'in_progress', lbl: STATUS_LABELS.value.in_progress, color: STATUS_COLORS.in_progress },
-  { k: 'failed', lbl: STATUS_LABELS.value.failed, color: STATUS_COLORS.failed },
-  {
-    k: 'awaiting_input',
-    lbl: STATUS_LABELS.value.awaiting_input,
-    color: STATUS_COLORS.awaiting_input,
-  },
-  {
-    k: 'pending_review',
-    lbl: STATUS_LABELS.value.pending_review,
-    color: STATUS_COLORS.pending_review,
-  },
-  { k: 'done', lbl: STATUS_LABELS.value.done, color: STATUS_COLORS.done },
-  { k: 'cancelled', lbl: STATUS_LABELS.value.cancelled, color: STATUS_COLORS.cancelled },
+  { k: 'pending', lbl: STATUS_LABELS.value.pending },
+  { k: 'in_progress', lbl: STATUS_LABELS.value.in_progress },
+  { k: 'failed', lbl: STATUS_LABELS.value.failed },
+  { k: 'awaiting_input', lbl: STATUS_LABELS.value.awaiting_input },
+  { k: 'pending_review', lbl: STATUS_LABELS.value.pending_review },
+  { k: 'done', lbl: STATUS_LABELS.value.done },
+  { k: 'cancelled', lbl: STATUS_LABELS.value.cancelled },
 ])
 const boardGrouped = computed(() => {
   const grouped = {}
@@ -2701,7 +2676,7 @@ const backLabel = computed(() => {
         ? G.I18N.t('dashboard.scene_detail')
         : '场景详情')
     )
-  return t('back_to_board') || '返回看板'
+  return taskView.value === 'list' ? t('workbench_columns.back') : (t('back_to_board') || '返回看板')
 })
 function backFromDetail() {
   const fromScene = G.window._taskDetailFromScene

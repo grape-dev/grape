@@ -4,7 +4,7 @@
     <div class="cd obv-shell">
       <div class="obv-head">
         <h2 class="obv-title">
-          {{ t('title') }}
+          {{ t('workbench_title') }}
           <span class="ts t3">/ {{ t('section.' + section) }}</span>
         </h2>
         <div v-if="section === 'overview'" class="obv-headtools">
@@ -31,7 +31,12 @@
         </div>
       </div>
 
-      <!-- ═══ 页内大 Tab（四视图） ═══ -->
+      <div v-if="section === 'overview' && !ovLoading && !ovError" class="wb-obv-alertbar">
+        <div v-html="bannerHtml"></div>
+        <button type="button" class="bt bt-o bt-s" @click="openAlertPanel()">{{ t('alert_panel') }}</button>
+      </div>
+
+      <!-- ═══ 页内大 Tab（三视图） ═══ -->
       <div class="obv-bigtabs">
         <a
           v-for="v in ['overview', 'devices', 'inspect', 'plugins']"
@@ -61,12 +66,6 @@
           <template v-else>
             <!-- SLO 卡 -->
             <div v-html="sloCardHtml"></div>
-            <!-- 告警横幅 -->
-            <div v-html="bannerHtml"></div>
-            <!-- 告警中心常驻入口：横幅只在"有 firing"时出现，没有告警时也必须能进规则/静默/历史 -->
-            <div class="obv-alerts-entry">
-              <a class="bt bt-o bt-s" @click="openAlertPanel()">🔔 {{ t('alert_panel') }}</a>
-            </div>
             <!-- KPI -->
             <div class="obv-kpigrid">
               <div class="cd obv-kpi">
@@ -101,10 +100,10 @@
                 <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_model') }}</div>
                 <div :ref="(el) => setChartEl('chartModel', el)" class="obv-chart240"></div>
               </div>
-            </div>
-            <div class="cd obv-chartbox">
-              <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_token') }}</div>
-              <div :ref="(el) => setChartEl('chartToken', el)" class="obv-chart220"></div>
+              <div class="cd obv-chartbox">
+                <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_token') }}</div>
+                <div :ref="(el) => setChartEl('chartToken', el)" class="obv-chart220"></div>
+              </div>
             </div>
           </template>
         </template>

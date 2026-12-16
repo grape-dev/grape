@@ -2,12 +2,10 @@
   <div class="rtv">
     <!-- ═══ 顶部工具栏：tab + 刷新 + 搜索 + 添加设备 ═══ -->
     <div class="rtv-toolbar">
-      <button :class="['bt', tab === 'engines' ? 'bt-p' : 'bt-o']" @click="switchTab('engines')">
-        {{ t('tab.engines') }}
-      </button>
-      <button :class="['bt', tab === 'workers' ? 'bt-p' : 'bt-o']" @click="switchTab('workers')">
-        {{ t('tab.workers') }}
-      </button>
+      <div class="wb-runtime-tabs">
+        <button type="button" :aria-pressed="tab === 'engines'" @click="switchTab('engines')">{{ t('tab.engines') }}</button>
+        <button type="button" :aria-pressed="tab === 'workers'" @click="switchTab('workers')">{{ t('tab.workers') }}</button>
+      </div>
       <div class="sp"></div>
       <button class="bt bt-o" @click="refreshRuntimes()">⟳ {{ t('refresh') }}</button>
       <div class="rtv-searchgrp">
@@ -65,6 +63,26 @@
     <!-- ═══ 主内容 ═══ -->
     <template v-else>
       <!-- 筛选标签栏 -->
+      <!-- 汇总统计栏（Issue #4952：总数/分布取服务端匹配结果集） -->
+      <div v-if="summaryTotal > 0" class="wb-runtime-stats" :class="{ 'wb-runtime-stats--workers': tab === 'workers' }">
+        <div class="wb-runtime-stat">
+          <strong>{{ summaryTotal }}</strong>
+          <span>{{ t(tab === 'engines' ? 'workbench.engine_total' : 'workbench.worker_total') }}</span>
+        </div>
+        <div v-for="c in workbenchSummaryCounts" :key="c.k" class="wb-runtime-stat">
+          <strong>{{ c.n }}</strong>
+          <span><i :style="{ background: HEALTH_BADGE[c.k].color }"></i>{{ t('health.' + c.k) }}</span>
+        </div>
+      </div>
+
+      <section v-if="tab === 'engines' && availTypes.length" class="wb-runtime-distribution">
+        <h2>{{ t('workbench.engine_distribution') }}</h2>
+        <div>
+          <button v-for="type in availTypes" :key="type" type="button" class="rtv-chip" :class="{ on: filterType === type }" :aria-pressed="filterType === type" @click="toggleType(type)">
+            <span class="rtv-chip-dot" :style="{ background: ENGINE_DOT[type] || '#999' }"></span>{{ type }}
+          </button>
+        </div>
+      </section>
       <div class="rtv-filters">
         <span class="rtv-filter-lbl">筛选</span>
         <!-- 分组标题（用户 2026-11-18 裁定：范围 / 类型 / 归属 三组各带标题，只改文案不改行为） -->
@@ -76,18 +94,6 @@
           :class="['rtv-chip', { on: rtRange === opt.key }]"
           @click="setRange(opt.key)"
           >{{ t(opt.labelKey) }}</span
-        >
-        <!-- 范围组 → 引擎类型组：竖线分隔（用户 2026-11-18 裁定） -->
-        <span v-if="availTypes.length" class="rtv-chip-sep"></span>
-        <span v-if="availTypes.length" class="rtv-fgrp">{{ t('fgrp_type') }}</span>
-        <span
-          v-for="ty in availTypes"
-          :key="'t' + ty"
-          :class="{ on: filterType === ty }"
-          class="rtv-chip"
-          @click="toggleType(ty)"
-          ><span class="rtv-chip-dot" :style="{ background: ENGINE_DOT[ty] || '#999' }"></span
-          >{{ ty }}</span
         >
         <!-- 类型组/范围组 → 归属组：竖线按归属组自身渲染条件挂，不能挂在 availTypes 上
              （某些范围下没有已知类型档时，两根竖线会一起消失，两个「个人」就贴在一起了） -->
@@ -174,19 +180,6 @@
         >
       </div>
 
-      <!-- 汇总统计栏（Issue #4952：总数/分布取服务端匹配结果集） -->
-      <div v-if="summaryTotal > 0" class="rtv-summary">
-        <span style="color: var(--t2); font-weight: 500">{{
-          t('stats.total', { count: summaryTotal })
-        }}</span>
-        <template v-for="c in summaryCounts" :key="c.k">
-          <span v-if="c.n" class="rtv-sum-item"
-            ><span class="rtv-sum-dot" :style="{ background: HEALTH_BADGE[c.k].color }"></span
-            >{{ t('health.' + c.k) }} {{ c.n }}</span
-          >
-        </template>
-      </div>
-
       <!-- Engines 卡片网格 -->
       <template v-if="tab === 'engines'">
         <div v-if="!filteredEngines.length">
@@ -199,7 +192,53 @@
             <div class="rtv-empty-guide-s">{{ t('empty.no_engines_sub') }}</div>
           </div>
         </div>
-        <div v-else class="rtv-grid">
+        <section v-if="filteredEngines.length" class="wb-runtime-list">
+          <header>
+            <h2>{{ t('workbench.engine_list') }}</h2>
+            <span>{{ t('stats.total', { count: summaryTotal }) }}</span>
+          </header>
+          <div class="wb-table-scroll">
+            <table class="wb-data-table">
+              <thead><tr>
+                <th scope="col">{{ t('label.worker') }}</th>
+                <th scope="col">{{ t('label.engine_type') }}</th>
+                <th scope="col">{{ t('label.version') }}</th>
+                <th scope="col">{{ t('workbench.status') }}</th>
+                <th scope="col">{{ t('label.skills_label') }}</th>
+                <th scope="col">{{ t('workbench.health_score') }}</th>
+                <th scope="col">{{ t('fgrp_scope') }}</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="rt in filteredEngines" :key="rt.id">
+                  <td>
+                    <button class="wb-table-title" type="button" @click="openEngineDetail(rt.id)">
+                      {{ rt.worker_name || (rt.is_local ? t('label.local') : engineDisplayName(rt)) || '—' }}
+                    </button>
+                    <button class="wb-runtime-copy" type="button" :title="t('workbench.copy_engine')" :aria-label="t('workbench.copy_engine')" @click="copyEngineName(rt)">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg>
+                    </button>
+                    <small v-if="rt.alias" class="wb-runtime-alias">{{ rt.alias }}</small>
+                  </td>
+                  <td>{{ rt.name || '—' }}</td>
+                  <td>{{ rt.version ? 'v' + rt.version : '—' }}</td>
+                  <td>
+                    <span :class="['rtv-hbadge', rt.health || 'offline']"><span class="rtv-dot7"></span>{{ healthLabel(rt.health) }}</span>
+                    <span v-if="healthHintKey(rt)" class="rtv-hhelp" :title="t(healthHintKey(rt))">?</span>
+                    <span v-if="workerVersionStale(rt)" class="rtv-vstale" :title="t('label.worker_version_stale_hint')">{{ t('label.worker_version_stale') }}</span>
+                    <span v-if="rt.is_sandbox && rt.platform_enabled === false" class="rtv-pdisabled" :title="t('label.platform_disabled_tip')">{{ t('label.platform_disabled') }}</span>
+                    <span v-if="rt.roles_disabled" class="rtv-rdisabled" :title="t('label.roles_disabled_tip')">{{ t('label.roles_disabled') }}</span>
+                    <span v-if="rt.spawn_fail_degraded" class="rtv-degraded" :title="t('label.spawn_fail_degraded_hint')">{{ t('label.spawn_fail_degraded') }}</span>
+                    <button v-if="rt.detached_from_scenes || rt.spawn_fail_degraded" type="button" class="rtv-readd" :title="t('label.readd_hint')" @click="readdEngine(rt)">{{ t('label.readd') }}</button>
+                  </td>
+                  <td>{{ (rt.local_skills || []).length }}</td>
+                  <td v-html="healthScoreHtml(rt)"></td>
+                  <td><span :class="['rtv-sbadge', scopeKey(rt)]">{{ scopeBadgeLabel(rt) }}</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+        <div v-if="filteredEngines.length" class="rtv-grid wb-runtime-cards">
           <div
             v-for="rt in filteredEngines"
             :key="rt.id"
@@ -2568,6 +2607,9 @@ const summaryCounts = computed(() => {
   }
   return Object.keys(counts).map((k) => ({ k, n: counts[k] }))
 })
+const workbenchSummaryCounts = computed(() => summaryCounts.value.filter(({ k, n }) =>
+  k === 'online' || k === 'offline' || n > 0 || (tab.value === 'engines' && k === 'about_to_gc')
+))
 function sortByHealth(list) {
   return list.sort((a, b) => {
     const ha = HEALTH_ORDER[a.health || a.status || 'offline'] ?? 9

@@ -13,6 +13,9 @@
   "tpl_doc_check_t": "文档检查",
   "tpl_doc_check_d": "检查文档覆盖完整性",
   "list": {
+    "workbench_description": "查看和配置按计划运行的自动化任务",
+    "layout_cards": "卡片",
+    "layout_table": "表格",
     "create": "+ 新建任务",
     "scope_all": "全部",
     "scope_enabled": "启用",

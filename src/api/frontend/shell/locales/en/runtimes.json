@@ -1,4 +1,13 @@
 {
+  "workbench": {
+    "copy_engine": "Copy engine name",
+    "engine_distribution": "Engine types",
+    "engine_list": "Engines",
+    "engine_total": "Total engines",
+    "worker_total": "Total workers",
+    "status": "Status",
+    "health_score": "Health score"
+  },
   "scope": {
     "global": "Global",
     "repo": "Repo",

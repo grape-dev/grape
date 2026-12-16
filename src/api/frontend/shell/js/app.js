@@ -997,8 +997,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       if (String(selOpt.value == null ? '' : selOpt.value) !== '') text = String(selOpt.textContent || '');
     }
     if (text) {
-      label.textContent = text;
-      label.setAttribute('title', text);
+      label.textContent = cur && cur.name ? String(cur.name) : text;
+      label.title = wantBare || text;
       label.classList.remove('is-placeholder');
     } else {
       label.textContent = I18N.t('app.repo.select') || '选择仓库...';
@@ -1731,27 +1731,41 @@ function loadEngineMeta() {
     if (menu.style.display === 'none' || !menu.style.display) {
       _loadTbOrgs();
       menu.style.display = 'block';
+      $('tbOrgBtn').setAttribute('aria-expanded', 'true');
+      document.addEventListener('keydown', _closeOrgDropdownOnEscape);
       setTimeout(function() {
-        document.addEventListener('click', _closeOrgDropdownOnOutside);
+        if (menu.style.display !== 'none') document.addEventListener('click', _closeOrgDropdownOnOutside);
       }, 0);
     } else {
-      menu.style.display = 'none';
-      document.removeEventListener('click', _closeOrgDropdownOnOutside);
+      _closeOrgDropdown();
     }
+  }
+  function _closeOrgDropdown() {
+    var btn = $('tbOrgBtn');
+    var menu = $('tbOrgMenu');
+    if (menu) menu.style.display = 'none';
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('click', _closeOrgDropdownOnOutside);
+    document.removeEventListener('keydown', _closeOrgDropdownOnEscape);
+  }
+  function _closeOrgDropdownOnEscape(e) {
+    if (e.key !== 'Escape') return;
+    _closeOrgDropdown();
+    $('tbOrgBtn')?.focus();
   }
   function _closeOrgDropdownOnOutside(e) {
     var btn = document.getElementById('tbOrgBtn');
     var menu = document.getElementById('tbOrgMenu');
     if (btn && !btn.contains(e.target) && menu && !menu.contains(e.target)) {
-      menu.style.display = 'none';
-      document.removeEventListener('click', _closeOrgDropdownOnOutside);
+      _closeOrgDropdown();
     }
   }
   // 组织下拉底部统一入口：创建组织（列表页不再作为入口，创建动作放在组织切换器里）。
   function _orgCreateMenuItem(menuId) {
+    var close = menuId === 'tbOrgMenu' ? 'app._closeOrgDropdown()' : 'document.getElementById(\'' + menuId + '\').style.display=\'none\'';
     // 创建组织：优先在当前页面直接弹出创建弹窗（不切页）；全局函数未就绪时才回退到组织页。
     return '<div style="border-top:1px solid var(--b);margin-top:4px;padding-top:4px">'
-      + '<div onclick="(window.openCreateOrgModal?window.openCreateOrgModal():app.nav(\'organizations\',\'__create__\'));var m=document.getElementById(\'' + menuId + '\');if(m)m.style.display=\'none\'"'
+      + '<div onclick="(window.openCreateOrgModal?window.openCreateOrgModal():app.nav(\'organizations\',\'__create__\'));' + close + '"'
       + ' style="cursor:pointer;padding:8px 12px;border-radius:8px;color:var(--a);font-size:12px;font-weight:600;display:flex;align-items:center;gap:7px"'
       + ' onmouseover="this.style.background=\'var(--bg)\'" onmouseout="this.style.background=\'transparent\'">'
       + '<span>' + (I18N.t("organizations.create_org") || "＋ 创建组织") + '</span></div></div>';
@@ -1995,11 +2009,11 @@ function loadEngineMeta() {
         var manage = '';
         if (!o.is_personal) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
-            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'tbOrgMenu\');if(m)m.style.display=\'none\'"'
+            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
             + (I18N.t("common.manage") || "管理") + '</span>';
         }
-        html += '<div onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'tbOrgMenu\');if(m)m.style.display=\'none\'" style="cursor:pointer;padding:8px 12px;border-radius:8px;background:' + bg + ';color:' + fg + ';display:flex;align-items:center;gap:8px;margin:2px 0" onmouseover="if(!this.dataset.active){this.style.background=\'var(--bg)\'}" onmouseout="if(!this.dataset.active){this.style.background=\'transparent\'}" data-active="' + (isActive ? '1' : '') + '">'
+        html += '<div onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()" style="cursor:pointer;padding:8px 12px;border-radius:8px;background:' + bg + ';color:' + fg + ';display:flex;align-items:center;gap:8px;margin:2px 0" onmouseover="if(!this.dataset.active){this.style.background=\'var(--bg)\'}" onmouseout="if(!this.dataset.active){this.style.background=\'transparent\'}" data-active="' + (isActive ? '1' : '') + '">'
           + '<span style="font-size:14px">🏢</span>'
           + '<div style="flex:1;min-width:0">'
           + '<div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (o.name || '') + badge + '</div>'
@@ -2030,6 +2044,16 @@ function loadEngineMeta() {
       var current = orgs.find(function(o) { return String(o.id) === String(currentId); });
       if (current && current.name) {
         nameEl.textContent = current.name;
+        nameEl.title = current.name;
+        var initials = $('tbOrgInitials');
+        if (initials) {
+          var label = current.is_personal ? current.name : (current.slug || current.name);
+          var words = String(label).trim().split(/[\s_-]+/).filter(Boolean);
+          var prefix = words.length > 1
+            ? words.slice(0, 2).map(function(word) { return Array.from(word)[0]; }).join('')
+            : Array.from(words[0] || '').slice(0, 2).join('');
+          initials.textContent = prefix.toUpperCase() || 'G';
+        }
         nameEl.removeAttribute('data-i18n'); // 动态填充后移除 i18n 键，防止语言切换覆盖
       }
     }).catch(function() {});
@@ -2293,6 +2317,9 @@ function loadEngineMeta() {
     // 帮助
     html += '<div onclick="app.openHelp()" style="' + itemStyle + ';color:var(--t)"' + hoverScript + '>'
       + '<span>📖</span><span>' + (I18N.t('app.help.link_text') || '帮助').replace('📖 ', '') + '</span></div>';
+    html += '<div class="wb-user-languages" aria-label="Language">'
+      + '<button type="button" onclick="_setAppLang(\'zh\')">简体中文</button>'
+      + '<button type="button" onclick="_setAppLang(\'en\')">English</button></div>';
     // 退出登录
     html += '<div onclick="app.logout()" style="' + itemStyle + ';color:var(--r)"' + hoverScript + '>'
       + '<span>↩</span><span>' + (I18N.t('app.logout') || '退出登录') + '</span></div>';
@@ -3395,6 +3422,7 @@ function loadEngineMeta() {
     const btn = $('sbToggle');
     if (!btn) return;
     btn.classList.toggle('collapsed', collapsed);
+    btn.setAttribute?.('aria-expanded', String(_isNarrowScreen() ? $('sidebar').classList.contains('sb-drawer-open') : !collapsed));
   }
 
   // forceClose：窄屏 overlay 模式下点击遮罩关闭抽屉（不写回持久化）
@@ -3406,6 +3434,7 @@ function loadEngineMeta() {
       const open = sb.classList.contains('sb-drawer-open');
       if (forceClose && !open) return;
       sb.classList.toggle('sb-drawer-open', !open);
+      _updateToggleIcon(false);
       const ov = $('sbOverlay');
       if (ov) ov.classList.toggle('show', !open);
       return;
@@ -3434,6 +3463,7 @@ function loadEngineMeta() {
           _updateToggleIcon(collapsed);
         } else {
           sb.classList.remove('collapsed');
+          _updateToggleIcon(false);
         }
       }
       const ov = $('sbOverlay');
@@ -3702,6 +3732,8 @@ function loadEngineMeta() {
     window._navSignal = window._navAbortController.signal;
     window._tabSignal = null;  // 重置 tab signal
     window._currentView = view;
+    if (window.workbenchNavigation) window.workbenchNavigation.sync(view);
+    if ($('sidebar').classList.contains('sb-drawer-open')) toggleSidebar(true);
     // 需求24: 进入非引导页时显示未绑定提示条（在 _currentView 设置后检查）
     _showBindBannerIfNeeded();
     // 引擎引导横幅是仓库维度的提示：进入非仓库视图时隐藏（仅摘 DOM+复位
@@ -6028,7 +6060,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
+  return {nav, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _closeOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

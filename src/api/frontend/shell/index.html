@@ -13,6 +13,8 @@
 <link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=211">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
+<link rel="stylesheet" href="/static/workbench.css?v=11">
+<link rel="stylesheet" href="/static/workbench-views.css?v=13">
 <script>
 // Early theme application — prevents flash of unstyled content (FOUC).
 // Reads localStorage 'grapeTheme' before DOM renders. Default: Liquid Glass (apple).
@@ -138,47 +140,48 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 <div class="logo-s" style="cursor:pointer" onclick="window.open('/','_blank')" data-i18n-title="app.back_to_website" title="返回官网"><img class="sq" src="/static/img/grape-logo.jpg?v=1" alt="A"><h1>Grape</h1></div>
 <div class="tagline">AI Native DevOps</div>
 </div>
-<div style="padding:0 12px;margin-top:8px">
+<div class="wb-repo">
 <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
   <span style="font-size:10px;color:var(--t3);text-transform:uppercase;letter-spacing:0.5px" data-i18n="app.nav.repos">仓库</span>
   <span id="repoOrgBadge" data-i18n="app.repo.org_project" style="display:none;align-items:center;gap:3px;padding:2px 7px;border-radius:999px;background:linear-gradient(135deg,#3168e0,#7b3cf2);color:#fff;font-size:9px;font-weight:700;letter-spacing:.2px;line-height:1.5;box-shadow:0 2px 8px rgba(49,104,224,.35);white-space:nowrap">组织项目</span>
 </div>
 <div class="sb-sel">
 <button id="repoPickerBtn" type="button" class="sb-repopick-trigger" aria-haspopup="dialog" aria-expanded="false" onclick="app.toggleRepoPicker(event)" data-i18n-title="app.repo.select" title="选择仓库">
+  <svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m17 2 4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3"/></svg>
   <span id="repoPickerLabel" class="sb-repopick-label is-placeholder">选择仓库...</span>
   <span class="sb-repopick-caret" aria-hidden="true">▾</span>
 </button>
 <select id="repoSelect" class="sb-reposelect" tabindex="-1" aria-hidden="true" onchange="app.switchRepo(this.value)"><option value="" data-i18n="app.repo.select">选择仓库...</option></select>
 </div>
 </div>
-<div class="sb-nav">
-<div class="grp" data-i18n="app.sidebar.workspace">工作区</div>
-<a id="nav-tasks" onclick="app.nav('tasks')"><span class="ic">📋</span><span data-i18n="app.nav.tasks">需求中心</span></a>
-<a id="nav-dash" class="act" onclick="app.nav('dash')"><span class="ic">■</span><span data-i18n="app.nav.scene_center">项目场景</span></a>
+<nav class="sb-nav wb-nav" aria-label="Workspace">
+<div id="wbPrimary">
+<a id="nav-chat" href="#chat" onclick="event.preventDefault();app.nav('chat')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span class="wb-label"><span lang="zh">对话</span><span lang="en">Chat</span></span></a>
+<a id="nav-tasks" href="#tasks" onclick="event.preventDefault();app.nav('tasks')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="6" height="6" rx="1"/><path d="m3 17 2 2 4-4M13 6h8m-8 6h8m-8 6h8"/></svg><span class="wb-label"><span lang="zh">需求</span><span lang="en">Requirements</span></span></a>
+<a id="nav-dash" href="#dash" onclick="event.preventDefault();app.nav('dash')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m17 2 4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3"/></svg><span class="wb-label"><span lang="zh">Loop</span><span lang="en">Loop</span></span></a>
+</div>
+<div class="wb-discover" id="wbDiscover">
+<button type="button" id="wbDiscoverButton" aria-expanded="false" aria-controls="wbDiscoverPanel"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m16 8-2 6-6 2 2-6z"/></svg><span class="wb-label"><span lang="zh">发现</span><span lang="en">Discover</span></span><span class="wb-caret" aria-hidden="true">›</span></button>
+<div class="wb-discover-panel" id="wbDiscoverPanel" hidden>
+<div id="wbDiscoverItems">
+<a id="nav-autopilot" href="#autopilot" onclick="event.preventDefault();app.nav('autopilot')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="6" width="16" height="15" rx="3"/><path d="M12 6V3H9M2 13h2m16 0h2M9 12v3m6-3v3"/></svg><span class="wb-label"><span lang="zh">自动化</span><span lang="en">Automation</span></span></a>
+<a id="nav-knowledge" href="#knowledge" onclick="event.preventDefault();app.nav('knowledge')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v14M3 4h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5v14h-5a4 4 0 0 0-4 3 4 4 0 0 0-4-3H3z"/></svg><span class="wb-label"><span lang="zh">知识</span><span lang="en">Knowledge</span></span></a>
+<a id="nav-obs-cockpit" href="#observability" onclick="event.preventDefault();app.nav('observability')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v16a2 2 0 0 0 2 2h16m-3-4V9m-5 8V5m-5 12v-3"/></svg><span class="wb-label"><span lang="zh">观测</span><span lang="en">Observability</span></span></a>
+<a id="nav-scene-market" href="#scene-market" onclick="event.preventDefault();app.nav('scene-market')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8l4-5h10l4 5v2H3zm2 2v10h14V10m-10 2v8"/></svg><span class="wb-label"><span lang="zh">市场</span><span lang="en">Marketplace</span></span></a>
+</div>
+<details id="wbMore"><summary><span class="wb-label"><span lang="zh">更多功能</span><span lang="en">More features</span></span></summary>
 <a id="nav-pipe" onclick="app.nav('pipe')"><span class="ic">▶</span><span data-i18n="app.nav.pipeline">流水线</span></a>
-<a id="nav-autopilot" onclick="app.nav('autopilot')"><span class="ic">⏰</span><span data-i18n="app.nav.autopilot">自动化</span></a>
-<div class="grp" data-i18n="app.sidebar.devops_agents">DevOps Agents</div>
 <a id="nav-vod" onclick="app.nav('vod')"><span class="ic" style="color:var(--pk)">●</span><span data-i18n="app.nav.vod">VOD Agent</span></a>
 <a id="nav-issue" onclick="app.nav('issue')"><span class="ic" style="color:var(--r)">●</span><span data-i18n="app.nav.issue">Issue Agent</span></a>
 <a id="nav-coding" onclick="app.nav('coding')"><span class="ic" style="color:var(--a)">●</span><span data-i18n="app.nav.coding">Coding Agent</span></a>
 <a id="nav-qa" onclick="app.nav('qa')"><span class="ic" style="color:var(--pu)">●</span><span data-i18n="app.nav.qa">QA Agent</span></a>
 <a id="nav-sre" onclick="app.nav('sre')"><span class="ic" style="color:var(--or)">●</span><span data-i18n="app.nav.sre">SRE Agent</span></a>
-<div class="grp" data-i18n="app.sidebar.devops_market">市场中心</div>
-<a id="nav-scene-market" class="act" onclick="app.nav('scene-market')"><span class="ic">◈</span><span data-i18n="app.nav.scene_skill_market">市场</span></a>
-<!-- 插件入口已并入「市场」（原独立导航，保留可恢复） -->
-<div class="grp" data-i18n="app.sidebar.knowledge">知识库</div>
-<a id="nav-knowledge" onclick="app.nav('knowledge')"><span class="ic">❖</span><span data-i18n="app.nav.knowledge">项目知识库</span></a>
-<div class="grp" data-i18n="app.sidebar.account">用户设置</div>
-<a id="nav-chat" onclick="app.nav('chat')"><span class="ic">☎</span><span data-i18n="app.nav.chat">Chat Agent</span></a>
-<a id="nav-im-channel" onclick="app.nav('im-channel')"><span class="ic"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg></span><span data-i18n="app.nav.im_channel">IM渠道</span></a>
-<a id="nav-my-feedback" style="display:none"><span class="ic">💬</span><span data-i18n="app.feedback.my_feedback">我的反馈</span></a>
-<div class="grp" data-i18n="app.sidebar.device_center">设备中心</div>
-<a id="nav-runtimes" onclick="app.nav('runtimes')"><span class="ic">⚡</span><span data-i18n="app.nav.runtimes">Agent 运行时</span></a>
-<div class="grp" data-i18n="app.sidebar.observability">可观测性</div>
-<a id="nav-obs-cockpit" onclick="app.nav('observability')"><span class="ic">🧭</span><span data-i18n="app.nav.obs_cockpit">运行驾驶舱</span></a>
-<div class="grp" data-i18n="app.sidebar.settings">设置</div>
-<a id="nav-settings-gitcode" onclick="app.nav('settings','gitcode')"><span class="ic">⎘</span><span data-i18n="app.nav.gitcode_repo">仓库设置</span></a>
-</div>
+<a id="nav-plugins" onclick="app.nav('plugins')"><span class="ic">🧩</span><span data-i18n="app.nav.plugins">插件市场</span></a>
+</details>
+<button type="button" id="wbCustomize" ><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 12h16M4 17h10m4-12v4m-2-2h4"/></svg><span class="wb-label"><span lang="zh">自定义菜单</span><span lang="en">Customize menu</span></span></button>
+</div></div>
+<div class="wb-settings-nav"><a id="nav-settings-gitcode" href="#runtimes" onclick="event.preventDefault();app.nav('runtimes')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/><circle cx="12" cy="12" r="7"/></svg><span class="wb-label"><span lang="zh">项目设置</span><span lang="en">Project settings</span></span></a></div>
+</nav>
 <div class="sb-ft" id="sbFooter" style="position:relative">
 <div class="av" id="userAvatar" onclick="app._toggleUserMenu()" style="cursor:pointer">U</div>
 <div class="by" onclick="app._toggleUserMenu()" style="cursor:pointer"><span id="userName">User</span><span id="userRole" style="font-size:10px;color:var(--t3)">Maintainer</span></div>
@@ -197,8 +200,15 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   <div id="repoPickerList" class="sb-repolist"></div>
 </div>
 <div class="mn" id="mainView">
-<div class="tb" id="tb">
-<a class="sb-toggle" id="sbToggle" onclick="app.toggleSidebar()" data-i18n-title="app.sidebar.toggle" title="收起/展开侧边栏"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></a>
+<header class="tb" id="tb">
+<div class="wb-toolbar-left">
+  <a class="wb-brand" href="#repos" aria-label="Grape" onclick="event.preventDefault();app.goToRepos()">
+    <img class="wb-brand-logo" src="/static/img/workbench-chat-logo.jpg" alt=""><b>Grape</b><span>AI NATIVE DEVOPS</span>
+  </a>
+  <button class="sb-toggle" id="sbToggle" type="button" onclick="app.toggleSidebar()" aria-controls="sidebar" aria-expanded="true" data-i18n-title="app.sidebar.toggle" title="收起/展开侧边栏">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+  </button>
+</div>
 <div class="bc"><b id="pageTitle"></b> <span id="repoTitle" style="color:var(--a);font-weight:500"></span></div>
 <div class="sp"></div>
 <a id="tbBackHome" onclick="app.goToRepos()" style="color:var(--t3);font-size:13px;text-decoration:none;cursor:pointer" data-i18n="app.back_home">← 返回仓库大厅</a>
@@ -206,19 +216,43 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 <button onclick="_setAppLang('zh')" class="lang-btn" style="padding:3px 12px;border-radius:999px;font-size:12px;font-weight:500;border:none;cursor:pointer;background:none;color:var(--t3)">中</button>
 <button onclick="_setAppLang('en')" class="lang-btn" style="padding:3px 12px;border-radius:999px;font-size:12px;font-weight:500;border:none;cursor:pointer;background:none;color:var(--t3)">EN</button>
 </div>
-<a id="tbOrgBtn" onclick="app._toggleOrgDropdown()" style="display:flex;align-items:center;gap:6px;padding:5px 12px;border:0.5px solid var(--b);border-radius:10px;background:var(--c);color:var(--t1);font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap;max-width:200px" title="切换组织">
-  <span style="font-size:14px">🏢</span>
-  <span id="tbOrgName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-i18n="organizations.my_orgs">我的组织</span>
-  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><polyline points="6 9 12 15 18 9"/></svg>
-</a>
-<div id="tbOrgMenu" style="display:none;position:fixed;top:52px;right:0;min-width:260px;max-height:480px;overflow-y:auto;background:var(--c);border:0.5px solid var(--b);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.12);z-index:10001;padding:4px"></div>
+<button type="button" id="tbOrgBtn" onclick="app._toggleOrgDropdown()" aria-controls="tbOrgMenu" aria-expanded="false" aria-label="团队空间设置" title="团队空间设置">
+  <span id="tbOrgInitials" class="wb-space-icon" aria-hidden="true">G</span>
+  <span id="tbOrgName" data-i18n="organizations.my_orgs">我的组织</span>
+  <svg class="wb-org-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+</button>
+<div id="tbOrgMenu" style="display:none"></div>
 <a id="tbUserBtn" onclick="app._toggleTbUserMenu()" style="display:flex;align-items:center;gap:6px;padding:5px 12px;border:0.5px solid var(--b);border-radius:10px;background:var(--c);color:var(--t1);font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap;max-width:180px" title="用户设置">
   <span id="tbUserAvatar" style="width:20px;height:20px;border-radius:50%;background:var(--a);color:#fff;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;flex-shrink:0">U</span>
   <span id="tbUserName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">User</span>
   <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><polyline points="6 9 12 15 18 9"/></svg>
 </a>
 <div id="tbUserMenu" style="display:none;position:fixed;top:52px;right:0;min-width:240px;max-height:480px;overflow-y:auto;background:var(--c);border:0.5px solid var(--b);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.12);z-index:10001;padding:4px"></div>
-</div>
+</header>
+<section id="wbProjectSettings" class="wb-project-settings" hidden>
+  <h1><span class="wb-label"><span lang="zh">项目设置</span><span lang="en">Project settings</span></span></h1>
+  <p><span class="wb-label"><span lang="zh">运行时、仓库托管与项目级配置</span><span lang="en">Runtimes, repository hosting and project configuration</span></span></p>
+  <nav class="wb-settings-tabs" aria-label="Project settings">
+    <a href="#runtimes" data-view="runtimes" onclick="event.preventDefault();app.nav('runtimes')"><span class="wb-label"><span lang="zh">运行时</span><span lang="en">Runtimes</span></span></a>
+    <a href="#settings/gitcode" data-view="settings" onclick="event.preventDefault();app.nav('settings','gitcode')"><span class="wb-label"><span lang="zh">仓库设置</span><span lang="en">Repository</span></span></a>
+    <a href="#im-channel" data-view="im-channel" onclick="event.preventDefault();app.nav('im-channel')"><span class="wb-label"><span lang="zh">IM 渠道</span><span lang="en">IM channels</span></span></a>
+  </nav>
+</section>
+<section id="wbLoopHeader" class="wb-project-settings" hidden>
+  <h1>Loop</h1>
+  <p class="wb-loop-description"><span class="wb-label"><span lang="zh">Loop = 项目场景 + 流水线</span><span lang="en">Loop = project scenarios + pipeline</span></span></p>
+  <nav class="wb-settings-tabs" aria-label="Loop">
+    <a href="#dash" data-view="dash" onclick="event.preventDefault();app.nav('dash')"><span class="wb-label"><span lang="zh">项目场景</span><span lang="en">Project scenarios</span></span></a>
+    <a href="#pipe" data-view="pipe" onclick="event.preventDefault();app.nav('pipe')"><span class="wb-label"><span lang="zh">流水线</span><span lang="en">Pipeline</span></span></a>
+  </nav>
+</section>
+<header class="wb-feature-heading wb-knowledge-heading">
+  <h1><span class="wb-label"><span lang="zh">知识</span><span lang="en">Knowledge</span></span></h1>
+  <p><span class="wb-label"><span lang="zh">沉淀项目与 Agent 知识，供各阶段复用</span><span lang="en">Capture project and Agent knowledge for reuse across stages</span></span></p>
+</header>
+<header class="wb-feature-heading wb-market-heading">
+  <h1><span class="wb-label"><span lang="zh">市场</span><span lang="en">Marketplace</span></span></h1>
+</header>
 <div class="ct" id="pageContent">
 <div class="loading" data-i18n="app.loading">加载中...</div>
 </div>
@@ -401,29 +435,30 @@ function _toggleAppLang(){
 <script src="/static/js/api.js?v=46" defer></script>
 <script src="/static/js/pwd-blocklist.js?v=3" defer></script><!-- 改密/设密预检消费（复核 #3） -->
 <script src="/static/js/worker-name.js?v=2" defer></script><!-- worker 显示名统一取值（Issue #701：rc.name 唯一来源 + 空名占位） -->
-<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=169"></script>
-<script type="module" src="/static-vue/viewjs/pipeline.js?v=64"></script>
-<script type="module" src="/static-vue/viewjs/agent-view.js?v=56"></script>
-<script type="module" src="/static-vue/viewjs/event-view.js?v=84"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=75"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=58"></script>
-<script type="module" src="/static-vue/viewjs/repos-view.js?v=88"></script>
-<script type="module" src="/static-vue/viewjs/issues-view.js?v=115"></script>
-<script type="module" src="/static-vue/viewjs/account-view.js?v=75"></script>
-<script type="module" src="/static-vue/viewjs/scene-market.js?v=76"></script>
-<script type="module" src="/static-vue/viewjs/skills-view.js?v=110"></script>
-<script type="module" src="/static-vue/viewjs/plugins.js?v=73"></script>
-<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=49"></script>
-<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=121"></script>
-<script type="module" src="/static-vue/viewjs/observability-view.js?v=70"></script>
-<script type="module" src="/static-vue/viewjs/organizations.js?v=95"></script>
+<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=156"></script>
+<script type="module" src="/static-vue/viewjs/pipeline.js?v=61"></script>
+<script type="module" src="/static-vue/viewjs/agent-view.js?v=55"></script>
+<script type="module" src="/static-vue/viewjs/event-view.js?v=76"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=70"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=58"></script>
+<script type="module" src="/static-vue/viewjs/repos-view.js?v=78"></script>
+<script type="module" src="/static-vue/viewjs/issues-view.js?v=96"></script>
+<script type="module" src="/static-vue/viewjs/account-view.js?v=72"></script>
+<script type="module" src="/static-vue/viewjs/scene-market.js?v=67"></script>
+<script type="module" src="/static-vue/viewjs/skills-view.js?v=108"></script>
+<script type="module" src="/static-vue/viewjs/plugins.js?v=59"></script>
+<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=50"></script>
+<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=108"></script>
+<script type="module" src="/static-vue/viewjs/observability-view.js?v=68"></script>
+<script type="module" src="/static-vue/viewjs/organizations.js?v=91"></script>
 <script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=50"></script>
-<script type="module" src="/static-vue/viewjs/my-feedback.js?v=54"></script>
-<script type="module" src="/static-vue/viewjs/my-feedback-detail.js?v=54"></script>
-<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=87"></script>
-<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=20"></script>
+<script type="module" src="/static-vue/viewjs/my-feedback.js?v=53"></script>
+<script type="module" src="/static-vue/viewjs/my-feedback-detail.js?v=53"></script>
+<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=84"></script>
+<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=17"></script>
 <script src="/static/js/deeplink.js?v=1" defer></script><!-- 深链解析 /app/<owner>/<repo>/#tasks/N -->
 <script src="/static/js/platform-icons.js?v=2" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
 <script src="/static/js/repo-search.js?v=1" defer></script><!-- Issue #4962：仓库名称搜索唯一匹配实现（侧边栏/工作台/服务端同口径），见 window.grapeRepoMatchesQuery -->
-<script src="/static/js/app.js?v=353" defer></script>
+<script src="/static/js/workbench-navigation.js?v=4" defer></script>
+<script src="/static/js/app.js?v=356" defer></script>
 <script type="module" src="/static-vue/viewjs/login-view.js?v=2"></script>
 <script type="module" src="/static-vue/viewjs/onboarding-view.js?v=14"></script>
 <script src="/static/js/auto-recovery.js?v=2" defer></script>

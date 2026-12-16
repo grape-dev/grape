@@ -12,6 +12,22 @@
     "config_btn": "⚙ 配置"
   },
   "loading": "加载中...",
+  "workbench": {
+    "greeting": "{{name}}，你好！我是 Grape助手",
+    "greeting_generic": "你好！我是 Grape助手",
+    "subtitle": "Grape帮你打造超级团队!",
+    "placeholder": "输入需求描述，或 @角色 进行只读咨询...",
+    "prompt_create": "帮我创建一个 VOD 需求",
+    "prompt_failures": "分析本周 Loop 失败原因",
+    "prompt_loops": "这个项目有哪些 Loop",
+    "prompt_summary": "总结本周需求推进情况",
+    "notice": "内容由 AI 生成，请注意甄别",
+    "attach": "添加附件",
+    "today": "今天",
+    "yesterday": "昨天",
+    "earlier": "更早",
+    "delete": "删除对话"
+  },
   "scope_short": {
     "global": "全局",
     "repo": "项目",

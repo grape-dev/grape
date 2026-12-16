@@ -827,7 +827,9 @@
       <!-- 场景中心介绍 -->
       <div class="apple-card dbv-marketcard">
         <div class="dbv-marketrow">
-          <div style="font-size: 32px; flex-shrink: 0">🏪</div>
+          <div class="dbv-loop-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="m17 2 4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3"/></svg>
+          </div>
           <div style="flex: 1; min-width: 0">
             <div class="dbv-market-t">{{ t('market_intro_title') }}</div>
             <div class="dbv-market-d">{{ t('market_intro_desc') }}</div>
@@ -838,8 +840,7 @@
         </div>
       </div>
       <!-- 场景列表 -->
-      <template v-if="scenes.length">
-        <div class="apple-card dbv-scenecard">
+      <div class="dbv-scenecard wb-loop-scenes">
           <div class="cd-h dbv-scenehead">
             <h2>
               {{ t('scene_center_title') }}
@@ -871,7 +872,7 @@
               <button class="ap-btn" @click="enterCreateMode()">＋ {{ t('add_scene') }}</button>
             </div>
           </div>
-          <div class="scn-list">
+          <div v-if="scenes.length" class="scn-list wb-loop-grid">
             <div
               v-for="(s, idx) in scenes"
               :key="s.id"
@@ -958,9 +959,8 @@
             </button>
           </div>
         </div>
-      </template>
       <!-- 空场景 -->
-      <template v-else>
+      <template v-if="!scenes.length">
         <div v-if="sceneQuery.trim()" class="dbv-emptycard">
           <div class="dbv-empty-ic">🔍</div>
           <div class="dbv-empty-t">{{ t('scene_search_no_match') }}</div>
@@ -968,18 +968,6 @@
           <button class="ap-btn" @click="clearSceneSearch()">{{ t('scene_search_clear') }}</button>
         </div>
         <template v-else>
-          <div class="apple-card dbv-marketcard">
-            <div class="dbv-marketrow">
-              <div style="font-size: 32px; flex-shrink: 0">🏪</div>
-              <div style="flex: 1; min-width: 0">
-                <div class="dbv-market-t">{{ t('market_intro_title') }}</div>
-                <div class="dbv-market-d">{{ t('market_intro_desc') }}</div>
-              </div>
-              <button class="ap-btn" @click="G.app.nav('scene-market')">
-                {{ t('goto_market') }} →
-              </button>
-            </div>
-          </div>
           <div class="dbv-emptycard">
             <div class="dbv-empty-ic">📋</div>
             <div class="dbv-empty-t">{{ t('no_scene_title') }}</div>
