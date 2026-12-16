@@ -82,14 +82,16 @@ def test_inject_task_python_env_respects_override_and_existing(monkeypatch):
     assert existing["GRAPE_PYTHON"] == "/scene/venv/bin/python"
 
 
-def test_inject_task_python_env_only_for_qa(monkeypatch):
+def test_inject_task_python_env_qa_and_coding(monkeypatch):
+    """Issue #7034：coding 与 qa 同口径注入，两者都要 >= 3.12 解释器跑仓库脚本。"""
     from src.domains.runtime.pipeline import event_pipeline as epl
 
     monkeypatch.delenv("GRAPE_TASK_PYTHON", raising=False)
     monkeypatch.delenv("GRAPE_PYTHON", raising=False)
-    env: dict = {}
-    epl._inject_task_python_env(env, "coding")
-    assert "GRAPE_PYTHON" not in env
+    for agent_type in ("qa", "coding"):
+        env: dict = {}
+        epl._inject_task_python_env(env, agent_type)
+        assert env.get("GRAPE_PYTHON"), agent_type
 
 
 def test_dispatch_paths_wire_python_injection():
