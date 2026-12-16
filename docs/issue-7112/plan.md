@@ -7,11 +7,11 @@
 | 探测与执行顺序 | 先探测，但**不**按探测结果跳过本地钩子；本地钩子照常执行，失败后才用探测事实归因 | 平台无从知道某个仓库的钩子是否真用得到这三类依赖：按探测先跳过，会让「不用 DB、机器上也没 pnpm」的仓库无差别丢掉 lint/类型/单测（改动前它们本来通过）。先跑后归因既保住 AC1「依赖齐全行为不变」，又保住 AC2「缺失不阻塞」 |
 | 缺失的处理 | 子项降级（`skipped_env_missing`），不放宽真实失败 | 只有「环境不可用」让路，保留门禁对代码质量的约束；`--no-verify` 这类整体绕过不在考虑内 |
 | 降级开关 | 显式严格模式 `GRAPE_PRE_PUSH_ENV_STRICT=1` 恢复硬失败；显式确认 `GRAPE_PRE_PUSH_ENV_DEGRADE=1` 在证据不足时人工强制降级 | CI/维护者需要完整门禁语义；失败输出无法佐证、但人工确认确由环境缺失引起时，仍需一个显式通道，而不是放宽判据 |
-| 降级判据 | 必须先有失败侧一手证据：本地钩子退出码 126/127，或钩子输出命中缺失项 token；无证据保持硬失败 | 旁路探测只能说明环境缺什么，不能证明本次失败由它引起；否则「缺 pnpm 的机器上真实 lint/单测失败」会被误放行（QA F1） |
+| 降级判据 | 必须先有失败侧一手证据：本地钩子退出码 126/127，或钩子输出命中**缺失项自己的服务/命令标识**（`pnpm: not found`、`psql: could not connect`、`password authentication failed` 等）；无证据保持硬失败 | 旁路探测只能说明环境缺什么，不能证明本次失败由它引起；泛词（`database`/`connection refused`/`password`）任何失败都可能带上，据此降级会把真实 lint/单测失败误放行（QA F1） |
 | 探测落点 | 独立探测函数 `dependency_check.probe_pre_push_dependencies`，返回 `(ok, missing[], repair_hint)` | 与既有工作区前置检查同模块同范式，便于单测与复用；诊断文案单一产出口，装配点不自行拼文案 |
 | 凭据判定 | PG 不可达时只报 `postgres_missing`；可达且无凭据才报 `db_credential_missing` | 服务都没起时无法区分「没凭据」与「没库」，只报能确定的结论，避免误报 |
 | 轻量依赖 | 只复用工作区已在跑的 PostgreSQL（`host:port` 探测），不做服务编排 | 本仓没有本地服务编排能力（Out of Scope），探测复用即「工作区既有本地服务能力」 |
-| 降级事实回写 | stderr 诊断行 + `agent_tasks.errors` 诊断槽（`error_code=env_degrade`，含 `hook_exit_code` 与钩子输出尾部）；写失败升级为固定 marker `env_degrade_write_failed task=… reason=…`，且先落库后打印 | 诊断槽沿用交付降级诊断同一写通道，任务上下文带着「这次推送靠降级过的」跑下去；日志行供 stderr/后台按 reason 枚举聚合（聚合读取方不在本仓，见下「取舍」）；先落库再打印保证文案与真实结果一致（QA F2） |
+| 降级事实回写 | stderr 诊断行 + `agent_tasks.errors` 诊断槽（`error_code=env_degrade`，含 `hook_exit_code` 与钩子输出尾部）；写失败升级为固定 marker `env_degrade_write_failed task=… reason=…`，且先落库后打印，诊断的记录状态取自已落库结果 | 诊断槽沿用交付降级诊断同一写通道，任务上下文带着「这次推送靠降级过的」跑下去；日志行供 stderr/后台按 reason 枚举聚合（聚合读取方不在本仓，见下「取舍」）；先落库再打印保证文案与真实结果一致；未取得 `GRAPE_TASK_ID` 时诊断只说「未写入任务诊断槽」，不冒充已写入（QA F2） |
 
 ## 改动
 

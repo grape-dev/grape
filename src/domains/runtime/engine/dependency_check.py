@@ -270,19 +270,22 @@ PRE_PUSH_PROBE_PRESENT = "present"
 PRE_PUSH_PROBE_MISSING = "missing"
 PRE_PUSH_GATE_SKIPPED = "skipped"
 PRE_PUSH_GATE_BLOCKED = "blocked"
-# 降级必须有失败侧一手证据：这些 token 出现在本地钩子输出里才算「本次失败由该缺失项
-# 引起」。退出码 126/127（不可执行/命令不存在）本身即一手证据，无需匹配 token。
+# 降级必须有失败侧一手证据：只有本地钩子输出命中「被缺的那一项自己」的服务/命令标识，
+# 才算本次失败由它引起。退出码 126/127（不可执行/命令不存在）本身即一手证据，无需匹配。
+# token 一律绑定缺失项自己的名字，不收 ``database`` / ``password`` / ``connection refused``
+# 这类任何失败都可能带上的泛词：泛词会把真实 lint/单测失败当成环境缺失放行（QA F1）。
+# 不产出 libpq 短语的客户端（如 node ``pg`` 的 ECONNREFUSED）其失败按证据不足硬拦，
+# 由显式确认通道 ``GRAPE_PRE_PUSH_ENV_DEGRADE=1`` 人工放行。
 PRE_PUSH_EVIDENCE_TOKENS = {
-    PRE_PUSH_REASON_PNPM_MISSING: ("pnpm",),
+    PRE_PUSH_REASON_PNPM_MISSING: ("pnpm: not found", "pnpm: command not found"),
     PRE_PUSH_REASON_POSTGRES_MISSING: (
-        "postgres", "postgresql", "psql", "pg_isready", "database", "5432",
-        "connection refused"),
+        "psql:", "could not connect to server", "connection to server at",
+        "is the server running on"),
     PRE_PUSH_REASON_DB_CREDENTIAL_MISSING: (
-        "database_url", "grape_db_url", "grape_pg_dsn", "pguser", "pgpassword",
-        "password", "authentication", "credential", "database"),
+        "password authentication failed", "no password supplied",
+        "database_url", "grape_db_url", "grape_pg_dsn", "pguser", "pgpassword"),
 }
 PRE_PUSH_EVIDENCE_RC = (126, 127)
-PRE_PUSH_EVIDENCE_GENERIC = ("command not found", "executable file not found")
 # 本地钩子输出尾部留存上限：只作事后归因复核，防止把整段测试日志塞进诊断槽。
 PRE_PUSH_OUTPUT_TAIL_MAX = 2000
 # env_degrade 事实的子项标识（任务诊断槽按 error_code 幂等覆盖）。
@@ -461,8 +464,8 @@ def pre_push_degrade_corroborated(missing: list, local_rc, output_tail: str) -> 
     """失败侧证据是否支撑「本次钩子失败由探测到的缺失项引起」。
 
     ``local_rc`` 为 126/127 直接成立（shell 无法执行钩子/命令）；否则要求输出命中某
-    缺失项的 token。无证据时由调用方维持硬失败，避免把真实代码/测试失败误判成环境
-    缺失放行（QA F1）。
+    缺失项自己的服务/命令标识。无证据时由调用方维持硬失败，避免把真实代码/测试失败
+    误判成环境缺失放行（QA F1）。
     """
     try:
         if int(local_rc) in PRE_PUSH_EVIDENCE_RC:
@@ -472,8 +475,6 @@ def pre_push_degrade_corroborated(missing: list, local_rc, output_tail: str) -> 
     tail = (output_tail or "").lower()
     if not tail:
         return False
-    if any(token in tail for token in PRE_PUSH_EVIDENCE_GENERIC):
-        return True
     for item in missing or []:
         code = str((item or {}).get("code") or "")
         if any(token in tail for token in PRE_PUSH_EVIDENCE_TOKENS.get(code, ())):
@@ -484,12 +485,13 @@ def pre_push_degrade_corroborated(missing: list, local_rc, output_tail: str) -> 
 def pre_push_degrade_report(missing: list, repair_hint: str = "",
                             strict: bool = False, corroborated: bool = True,
                             forced: bool = False, hook_exit_code=None,
-                            output_tail: str = "", persist_error: str = "") -> str:
+                            output_tail: str = "", record: dict | None = None) -> str:
     """环境缺失的诊断文案（缺什么 / 怎么补 / 结果），单一产出口。
 
     各装配点只调用本函数、不自行拼文案：诊断口径只在这里变化。``corroborated=False``
-    时输出「证据不足、维持硬失败」并给出显式确认通道；降级分支只在落库完成后打印，
-    避免文案先于实际结果承诺「已放行」（QA F2）。
+    时输出「证据不足、维持硬失败」并给出显式确认通道；降级分支只在落库完成后打印，且
+    记录状态取自 ``record``（``record_env_degrade`` 的返回值）——未落库时不得声称已写入
+    （QA F2）。
     """
     missing = list(missing or [])
     reasons = ",".join(str((m or {}).get("code") or "") for m in missing)
@@ -539,12 +541,16 @@ def pre_push_degrade_report(missing: list, repair_hint: str = "",
          + ("（人工确认强制降级）" if forced else "")),
         f"  {ENV_DEGRADE_ERROR_CODE}：reasons={reasons} sub_item={PRE_PUSH_SUB_ITEM}",
     ]
-    if persist_error:
+    if (record or {}).get("persisted"):
+        lines.append("  记录：已写入任务诊断槽（error_code=env_degrade）")
+    elif (record or {}).get("persist_error"):
         lines.append(
-            f"  记录：{ENV_DEGRADE_WRITE_FAILED_MARKER} reason={persist_error}"
+            f"  记录：{ENV_DEGRADE_WRITE_FAILED_MARKER} "
+            f"reason={record.get('persist_error')}"
             "（诊断槽写失败，已按 marker 留痕）")
     else:
-        lines.append("  记录：已写入任务诊断槽（error_code=env_degrade）")
+        lines.append("  记录：未写入任务诊断槽（未取得 GRAPE_TASK_ID，"
+                     "降级事实只在本诊断输出里可见）")
     lines.append(f"  恢复硬失败：设置 {PRE_PUSH_ENV_STRICT_ENV}=1 后重推")
     return "\n".join(lines) + "\n"
 

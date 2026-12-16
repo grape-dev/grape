@@ -9,6 +9,8 @@
 - 三类缺失（缺 pnpm / 缺 PostgreSQL / 缺数据库凭据）不再硬拦，诊断给「缺什么 + 怎么补 +
   降级后失去什么」，降级事实回写 env_degrade，分支守卫仍照常执行；
 - 依赖齐全时行为与改动前一致：钩子失败仍硬失败（真实代码/测试失败不放过）；
+- 失败输出只带 database / password / connection refused 这类泛词时，证据不成立、保持硬失败；
+- 未取得任务 id 时不落库，诊断如实说「未写入任务诊断槽」；
 - 严格模式 ``GRAPE_PRE_PUSH_ENV_STRICT=1`` 恢复硬失败语义；
 - 依赖齐全、或依赖缺失但钩子自己通过时，都不产生降级记录（避免无差别丢掉本地检查）。
 """
@@ -110,10 +112,23 @@ def _install(tmp_path, monkeypatch, local_body, marker_name):
     return repo, str(hooks / "pre-push")
 
 
-_FAILING_LOCAL_HOOK = (
+# 本地钩子（如 `pnpm verify:fast`）缺依赖时的真实失败形态：命令/客户端自己的报错。
+_PNPM_MISSING_HOOK = (
     "#!/bin/sh\n"
     'echo ran > "{MARKER}"\n'
-    "echo 'pnpm verify:fast: connection refused to database' >&2\n"
+    "echo 'sh: 1: pnpm: not found' >&2\n"
+    "exit 3\n")
+_PG_DOWN_HOOK = (
+    "#!/bin/sh\n"
+    'echo ran > "{MARKER}"\n'
+    'echo \'psql: error: connection to server at "127.0.0.1", port 1 failed: '
+    "Connection refused' >&2\n"
+    "exit 3\n")
+_DB_AUTH_FAILED_HOOK = (
+    "#!/bin/sh\n"
+    'echo ran > "{MARKER}"\n'
+    'echo \'psql: error: connection to server at "127.0.0.1", port 5432 failed: '
+    'FATAL:  password authentication failed for user "grape"\' >&2\n'
     "exit 3\n")
 _PASSING_LOCAL_HOOK = "#!/bin/sh\n" 'echo ran > "{MARKER}"\n' "exit 0\n"
 # 与 pnpm/PostgreSQL/凭据都无关的真实失败：探测到缺失也不得据此降级（QA F1）。
@@ -121,6 +136,20 @@ _UNRELATED_FAILING_LOCAL_HOOK = (
     "#!/bin/sh\n"
     'echo ran > "{MARKER}"\n'
     "echo 'ruff check: 3 errors' >&2\n"
+    "exit 3\n")
+# 真实用例失败输出里出现 database / connection refused / password 这类词：它们不指向
+# 本机缺哪一项，同样不得据此降级（QA F1 边界）。
+_DB_WORD_FAILING_LOCAL_HOOK = (
+    "#!/bin/sh\n"
+    'echo ran > "{MARKER}"\n'
+    "echo 'FAILED tests/test_store.py::test_snapshot - AssertionError: expected "
+    "database connection refused' >&2\n"
+    "exit 3\n")
+_CREDENTIAL_WORD_FAILING_LOCAL_HOOK = (
+    "#!/bin/sh\n"
+    'echo ran > "{MARKER}"\n'
+    "echo 'FAILED tests/test_auth.py::test_password_reset - AssertionError: "
+    "password credential mismatch' >&2\n"
     "exit 3\n")
 _RC127_LOCAL_HOOK = (
     "#!/bin/sh\n"
@@ -159,7 +188,7 @@ def pg_listener():
 # ===================== 三类缺失：降级 + 诊断 + env_degrade =====================
 
 def test_missing_pnpm_degrades_and_records_env_degrade(tmp_path, monkeypatch):
-    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "pnpm-ran.txt")
+    repo, hook = _install(tmp_path, monkeypatch, _PNPM_MISSING_HOOK, "pnpm-ran.txt")
     env = _hook_env(_bin_dir(tmp_path, pnpm=False))
 
     r = _run(hook, repo, env)
@@ -173,11 +202,11 @@ def test_missing_pnpm_degrades_and_records_env_degrade(tmp_path, monkeypatch):
     # 子项降级只针对环境依赖的本地钩子：分支守卫照常执行。
     assert "guard-ran=deployed" in r.stderr
     # 本地钩子自己的失败输出必须留在用户可见通道里，不因降级被吞。
-    assert "connection refused to database" in r.stderr
+    assert "pnpm: not found" in r.stderr
 
 
 def test_missing_postgres_degrades_without_credential_noise(tmp_path, monkeypatch):
-    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "pg-ran.txt")
+    repo, hook = _install(tmp_path, monkeypatch, _PG_DOWN_HOOK, "pg-ran.txt")
     env = _hook_env(_bin_dir(tmp_path, pnpm=True), pg_port=CLOSED_PG_PORT)
 
     r = _run(hook, repo, env)
@@ -191,7 +220,7 @@ def test_missing_postgres_degrades_without_credential_noise(tmp_path, monkeypatc
 
 def test_missing_db_credential_degrades_when_server_reachable(tmp_path, monkeypatch,
                                                              pg_listener):
-    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "cred-ran.txt")
+    repo, hook = _install(tmp_path, monkeypatch, _DB_AUTH_FAILED_HOOK, "cred-ran.txt")
     env = _hook_env(_bin_dir(tmp_path, pnpm=True), pg_port=pg_listener)
 
     r = _run(hook, repo, env)
@@ -205,7 +234,7 @@ def test_missing_db_credential_degrades_when_server_reachable(tmp_path, monkeypa
 # ===================== 严格模式 / 真实失败 / 齐全回归 =====================
 
 def test_strict_mode_restores_hard_failure(tmp_path, monkeypatch):
-    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "strict-ran.txt")
+    repo, hook = _install(tmp_path, monkeypatch, _PNPM_MISSING_HOOK, "strict-ran.txt")
     env = _hook_env(_bin_dir(tmp_path, pnpm=False), strict=True)
 
     r = _run(hook, repo, env)
@@ -231,6 +260,37 @@ def test_unrelated_failure_with_missing_pnpm_hard_fails(tmp_path, monkeypatch):
     assert f"{dep.ENV_DEGRADE_ERROR_CODE}：reasons=" not in r.stderr
     assert "无法确认该失败由环境缺失引起" in r.stderr
     assert dep.PRE_PUSH_ENV_DEGRADE_ENV in r.stderr
+    assert "guard-ran=deployed" not in r.stderr
+
+
+def test_database_words_in_failure_output_hard_fail(tmp_path, monkeypatch):
+    """失败输出含 database / connection refused 但未点名客户端：不得当成缺 PostgreSQL（QA F1）。"""
+    repo, hook = _install(tmp_path, monkeypatch, _DB_WORD_FAILING_LOCAL_HOOK,
+                          "db-word-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=True), pg_port=CLOSED_PG_PORT)
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 3, r.stderr
+    assert "PostgreSQL" in r.stderr
+    assert "无法确认该失败由环境缺失引起" in r.stderr
+    assert "skipped_env_missing" not in r.stderr
+    assert f"{dep.ENV_DEGRADE_ERROR_CODE}：reasons=" not in r.stderr
+    assert "guard-ran=deployed" not in r.stderr
+
+
+def test_credential_words_in_failure_output_hard_fail(tmp_path, monkeypatch, pg_listener):
+    """pg 可达但失败输出只是提到 password/credential 的用例失败：不得判成缺凭据（QA F1）。"""
+    repo, hook = _install(tmp_path, monkeypatch, _CREDENTIAL_WORD_FAILING_LOCAL_HOOK,
+                          "cred-word-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=True), pg_port=pg_listener)
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 3, r.stderr
+    assert "数据库凭据" in r.stderr
+    assert "skipped_env_missing" not in r.stderr
+    assert f"{dep.ENV_DEGRADE_ERROR_CODE}：reasons=" not in r.stderr
     assert "guard-ran=deployed" not in r.stderr
 
 
@@ -264,7 +324,7 @@ def test_local_rc_127_degrades_even_without_matching_output(tmp_path, monkeypatc
 
 def test_env_degrade_persists_inside_real_hook_process(tmp_path, monkeypatch):
     """真实钩子独立进程里落库：SELECT errors 能看到 env_degrade + 输出尾部（QA F2）。"""
-    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "persist-ran.txt")
+    repo, hook = _install(tmp_path, monkeypatch, _PNPM_MISSING_HOOK, "persist-ran.txt")
     db_path = Path(tmp_path) / "tasks.db"
     _task_db(db_path)
     env = _hook_env(_bin_dir(tmp_path, pnpm=False))
@@ -284,14 +344,29 @@ def test_env_degrade_persists_inside_real_hook_process(tmp_path, monkeypatch):
     degraded = [e for e in entries if e["error_code"] == dep.ENV_DEGRADE_ERROR_CODE]
     assert len(degraded) == 1
     assert degraded[0]["hook_exit_code"] == 3
-    assert "connection refused to database" in degraded[0]["hook_output_tail"]
+    assert "pnpm: not found" in degraded[0]["hook_output_tail"]
     assert dep.PRE_PUSH_REASON_PNPM_MISSING in degraded[0]["reasons"]
     assert dep.PRE_PUSH_REASON_POSTGRES_MISSING in degraded[0]["reasons"]
 
 
+def test_no_task_id_reports_not_persisted(tmp_path, monkeypatch):
+    """未取得 GRAPE_TASK_ID 时不落库，诊断不得声称「已写入任务诊断槽」（QA F2）。"""
+    repo, hook = _install(tmp_path, monkeypatch, _PNPM_MISSING_HOOK, "no-task-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=False))
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert "skipped_env_missing" in r.stderr
+    assert "未写入任务诊断槽" in r.stderr
+    assert "已写入任务诊断槽" not in r.stderr
+    # 没取得任务 id 不算写失败：不得冒充可聚合 marker。
+    assert dep.ENV_DEGRADE_WRITE_FAILED_MARKER not in r.stderr
+
+
 def test_env_degrade_write_failure_emits_aggregate_marker(tmp_path, monkeypatch):
     """诊断槽写不进去（任务行缺失）时升级为固定 marker，不再 debug 静默。"""
-    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "missing-row-ran.txt")
+    repo, hook = _install(tmp_path, monkeypatch, _PNPM_MISSING_HOOK, "missing-row-ran.txt")
     db_path = Path(tmp_path) / "tasks.db"
     _task_db(db_path, task_id="someone-else")
     env = _hook_env(_bin_dir(tmp_path, pnpm=False))
@@ -311,7 +386,7 @@ def test_env_degrade_write_failure_emits_aggregate_marker(tmp_path, monkeypatch)
 
 def test_code_failure_still_hard_fails_when_dependencies_present(tmp_path, monkeypatch,
                                                                pg_listener):
-    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "full-ran.txt")
+    repo, hook = _install(tmp_path, monkeypatch, _PNPM_MISSING_HOOK, "full-ran.txt")
     env = _hook_env(_bin_dir(tmp_path, pnpm=True), pg_port=pg_listener, creds=True)
 
     r = _run(hook, repo, env)

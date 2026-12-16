@@ -1888,7 +1888,7 @@ def pre_push_env_degrade_main(argv: list | None = None) -> int:
                 sys.stderr.write(dep.pre_push_degrade_report(
                     missing, hint, corroborated=corroborated, forced=forced,
                     hook_exit_code=local_rc, output_tail=output_tail,
-                    persist_error=entry.get("persist_error") or ""))
+                    record=entry))
                 sys.stderr.flush()
                 state = dep.PRE_PUSH_GATE_SKIPPED
             else:

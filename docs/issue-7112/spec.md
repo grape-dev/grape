@@ -14,10 +14,11 @@ coding 工作区的 pre-push 会执行目标仓库自带的钩子（安装时保
 
 - 探测：pnpm（可执行 + `--version`）、PostgreSQL（`host:port` 可达）、数据库凭据
   （URL 形态或 `PGUSER`+`PGPASSWORD`）。
-- 门禁分流：本地钩子失败后按**失败侧证据**归因——退出码 126/127，或钩子输出命中缺失项；
+- 门禁分流：本地钩子失败后按**失败侧证据**归因——退出码 126/127，或钩子输出命中缺失项
+  自己的服务/命令标识（`pnpm: not found`、`psql:` 报错、`password authentication failed`）；
   证据成立且环境缺失 → `skipped_env_missing` 降级放行、输出「缺什么 / 怎么补 / 降级后失去
   什么」，回写 env_degrade（含 `hook_exit_code` 与输出尾部）；证据不足或依赖齐全 → 原样
-  硬失败。
+  硬失败。诊断里的记录状态与落库结果一致：未取得 `GRAPE_TASK_ID` 时说「未写入」。
 - 严格模式开关：`GRAPE_PRE_PUSH_ENV_STRICT=1` 恢复「依赖缺失即硬失败」；显式确认
   `GRAPE_PRE_PUSH_ENV_DEGRADE=1` 在证据不足、人工确认确由环境缺失引起时强制降级。
 - 不动：目标仓库自身的 pre-push 脚本与业务测试内容；数据库容器编排（只复用工作区已在跑的
