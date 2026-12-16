@@ -1,24 +1,43 @@
-# Grape Agent Registry — 五工作节点职责真源(单一事实源)
-# 由 prompt_builder 组装「Agent 通讯录」段时读取;改文案只改本文件,无需动代码。
-# chain 字段仅供展示;可达性判定以场景 nodes 实时计算,不在此维护。
-version: 1
+# Grape Agent Registry — single source of truth for the five working-agent duties
+# Read by prompt_builder when assembling the "Agent Directory" section;
+# edit this file to change wording — no code change needed.
+# `duty_en`/`seek_en`/`routing_rule_en` take precedence over the Chinese fields
+# when present (platform built-in templates are English-first since 2026-12).
+# The chain field is display-only; reachability is computed live from scene nodes.
+version: 2
 agents:
   vod:
     duty: 需求入口与收敛
     seek: 新需求 / 需求不清需要澄清引导
+    duty_en: requirement intake and convergence
+    seek_en: new requirements / unclear requirements needing clarification
   issue:
     duty: Spec 设计与任务拆解
     seek: 需求已清晰,要出方案、拆任务
+    duty_en: spec design and task breakdown
+    seek_en: requirements already clear, need a plan or task breakdown
   coding:
-    duty: 开发动手:写代码、改文件、跑构建与测试
-    seek: 一切需要"动手实现"的事——写代码、修 bug、改配置、做脚本
+    duty: "开发动手:写代码、改文件、跑构建与测试"
+    seek: "一切需要'动手实现'的事——写代码、修 bug、改配置、做脚本"
+    duty_en: "hands-on implementation: writing code, editing files, running builds and tests"
+    seek_en: "anything that needs hands-on implementation — coding, bug fixes, config changes, scripts"
   qa:
     duty: 质量审查与准入
     seek: 交付物要审查、验收要核对
+    duty_en: quality review and acceptance gating
+    seek_en: deliverables to review, acceptance criteria to verify
   sre:
     duty: 部署与运维收尾
     seek: 构建、部署、发布、回滚
+    duty_en: deployment and operations wrap-up
+    seek_en: builds, deployments, releases, rollbacks
 routing_rule: >-
   交办统一走 grape a2a handoff(或 tasks complete 的 next_step),必带 issue_number;
   仅可交办标「可交办」的角色;标「本节点」的是你自己;标「本场景未配置」的角色本场景无法处理该类需求——
   如实告知用户并在结论中说明,请求人工介入,不发起 A2A。
+routing_rule_en: >-
+  Hand off via grape a2a handoff (or the tasks complete next_step), always carrying
+  issue_number; only route to agents marked "dispatchable"; the row marked
+  "this node" is you; an agent marked "not configured in this scene" means this
+  scene cannot handle such requests — honestly tell the user, state it in the
+  conclusion, and do NOT initiate A2A.

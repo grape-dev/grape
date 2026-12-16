@@ -37,8 +37,8 @@ def test_directory_section_present_for_all_working_agents():
     _reset_cache()
     for agent in AGENTS:
         p = pb.build_devops_agent_prompt(EVT, [], "", ["coding-cli-1"], agent_type=agent)
-        assert "## Agent 通讯录" in p, f"{agent}: directory section missing"
-        assert f"{agent}(本节点)" in p, f"{agent}: self marker missing"
+        assert "## Agent Directory" in p, f"{agent}: directory section missing"
+        assert f"{agent}(this node)" in p, f"{agent}: self marker missing"
 
 
 def test_directory_content_comes_from_registry():
@@ -47,15 +47,15 @@ def test_directory_content_comes_from_registry():
     agents = reg.get("agents") or {}
     assert set(agents.keys()) == set(AGENTS)
     p = pb.build_devops_agent_prompt(EVT, [], "", ["coding-cli-1"], agent_type="coding")
-    assert "开发动手" in p            # coding duty 文案来自 registry
-    assert "grape a2a handoff" in p   # 交办规则来自 registry
+    assert "hands-on implementation" in p  # coding duty text comes from registry
+    assert "grape a2a handoff" in p   # routing rule from registry
 
 
 def test_registry_missing_degrades_silently(tmp_path, monkeypatch):
     _reset_cache()
     monkeypatch.setattr(pb, "_load_agent_registry", lambda: {})
     p = pb.build_devops_agent_prompt(EVT, [], "", ["coding-cli-1"], agent_type="coding")
-    assert "## Agent 通讯录" not in p
+    assert "## Agent Directory" not in p
     assert "## Task Completion" in p  # 组装其余部分不受影响
 
 
@@ -63,6 +63,6 @@ def test_section_position_after_role_before_contract():
     _reset_cache()
     p = pb.build_devops_agent_prompt(EVT, [], "", ["coding-cli-1"], agent_type="coding")
     i_role = p.find("## Role Definition")
-    i_dir = p.find("## Agent 通讯录")
+    i_dir = p.find("## Agent Directory")
     i_contract = p.find("## Task Completion")
     assert -1 < i_role < i_dir < i_contract
