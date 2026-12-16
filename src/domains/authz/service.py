@@ -1162,7 +1162,7 @@ def seed_min() -> None:
     ):
         sel = {"actions": actions, "exclude": exclude}
         row = c.execute(
-            "SELECT id FROM grape_t_auth_bundle WHERE code=? AND org_id=''", (code,)
+            "SELECT id, version FROM grape_t_auth_bundle WHERE code=? AND org_id=''", (code,)
         ).fetchone()
         if row:
             # 已存在的系统角色：重写选择器并重建静态展开，保证部署/重启后自动吸收新能力
