@@ -718,6 +718,22 @@ def _push_log_tail(tail: list, line: str):
         tail.pop(0)
 
 
+def _push_exit_tail(tail: list, line: str):
+    """Issue #6743：退出证据用 stdout 尾采（末 200 行 / 64KB）。
+
+    与 ``_log_tail``（50 行/4KB，只服务 errors 文案）口径独立——证据落盘需要
+    更宽的尾部，且不得让 artifacts 口径倒逼 errors 文案膨胀。
+    """
+    from src.domains.runtime.engine.engine_exit_evidence import (
+        STDOUT_TAIL_LINES, STDOUT_TAIL_MAX_BYTES)
+    if not line:
+        return
+    tail.append(line)
+    while tail and (len(tail) > STDOUT_TAIL_LINES
+                    or sum(len(_l) for _l in tail) > STDOUT_TAIL_MAX_BYTES):
+        tail.pop(0)
+
+
 def _oom_kill_evidence() -> bool:
     """启发式检查系统日志中是否有内核 OOM killer 记录（仅 POSIX；5s 超时，异常静默）。"""
     if not hasattr(os, "getpgid"):
@@ -1902,6 +1918,30 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             f"prefer installing the engine's .exe"
         )
 
+    # Issue #6743：引擎适配层一次性启动健康检查（进程内每 binary 只探一次）——
+    # 启动即失败（版本探测 rc!=0 / 超时 / 二进制不可执行）提前暴露为明确 done，
+    # 不再等到任务中途以 exit=1 空 stderr 的不可归因形态死亡。
+    try:
+        from src.domains.runtime.engine import engine_exit_evidence as _eee
+        _health = _eee.engine_startup_health_check(agent_cmd, backend=backend.name)
+    except Exception as _hc_e:  # noqa: BLE001 - 探活机制自身异常不阻断任务
+        log.debug(f"{label}engine startup health check skipped: {_hc_e}")
+        _health = {"status": "unknown", "version": "", "detail": ""}
+    if _health.get("status") == "fail":
+        _hc_detail = str(_health.get("detail") or "")[:500]
+        log.error(f"{label}{backend.name} startup health check failed: "
+                  f"{_hc_detail} — engine fails at startup, exposing early "
+                  f"instead of a mid-task empty-stderr crash (Issue #6743)")
+        yield ("done", {
+            "exit_code": -1, "text": "", "oc_session_id": session_id,
+            "errors": [f"{backend.name} startup health check failed: {_hc_detail}"],
+            "stderr": _hc_detail, "error_frames": [],
+        })
+        return
+    if _health.get("status") == "ok" and _health.get("version"):
+        log.info(f"{label}{backend.name} startup health check ok "
+                  f"(version={_health['version']})")
+
     # 单次进程执行：返回 (full_text, new_session_id, exit_code, stderr, error_events)
     def _run_once(use_session_id: str):
         # prepare_prompt 是 AgentRuntime 基类的新增能力；自定义后端（不继承基类）
@@ -2031,6 +2071,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         _usage_fallback = None
         # issue #317：引擎遗言尾部缓冲（exit!=0 且 stderr 空时补采进 errors）
         _log_tail = []
+        # Issue #6743：退出证据落盘用的更宽尾采（200 行，见 _push_exit_tail）
+        _exit_tail = []
         step_count = 0
         _last_output = time.time()
         _reader_total = 0
@@ -2127,6 +2169,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     if not line:
                         continue
                     _push_log_tail(_log_tail, line)
+                    _push_exit_tail(_exit_tail, line)
                     parsed = backend.parse_output(line)
                     if parsed is None:
                         _raw_count += 1
@@ -2376,6 +2419,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 line = line.strip()
                 if not line:
                     continue
+                _push_exit_tail(_exit_tail, line)
                 parsed = backend.parse_output(line)
                 if parsed and backend.name == "atomcode":
                     _terminal_seen = _terminal_seen or parsed.get("terminal", False)
@@ -2451,6 +2495,24 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
 
         if backend.name == "atomcode" and not _usage_seen and _usage_fallback:
             yield ("usage", _usage_fallback)
+
+        # Issue #6743：引擎退出统一证据链——分类打点（engine_exit_killed/crash）、
+        # 非零退出 artifacts 落盘（exit_code/完整 stderr/stdout 尾 200 行/版本/argv）、
+        # 空 stderr 崩溃单独告警（保留 session id）、同仓连续升级 ERROR。
+        # exit=0 也调用（内部重置同仓连续计数）；观测全部 best-effort 不阻断收口。
+        try:
+            from src.domains.runtime.engine import engine_exit_evidence as _eee
+            _eee.record_engine_exit(
+                _exit_code, backend=backend.name, binary=agent_cmd,
+                repo=(env.get("REPO_FULL_NAME") or repo_key or ""),
+                agent_type=_runtime_agent_type(label),
+                task_id=str(env.get("GRAPE_TASK_ID") or ""),
+                session_id=(new_session_id or use_session_id or ""),
+                stderr=_redact(stderr_output, _tokens),
+                stdout_tail=list(_exit_tail), argv=list(_cmd), label=label)
+        except Exception as _eee_e:  # noqa: BLE001 - 证据链失败不阻断收口
+            log.debug(f"{label}engine exit evidence skipped: {_eee_e}")
+
         # Issue #6445：provider 空内容整轮失败（如 atomcode ProviderError exit=1）
         # 也要带出已完成工作快照，checkpoint 续跑时保留 tool_count，避免整单丢弃。
         _progress_snapshot = None

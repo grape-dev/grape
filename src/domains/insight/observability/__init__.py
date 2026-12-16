@@ -1084,6 +1084,35 @@ def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
     RUNTIME_ENV_CONTRACT_MISSING.labels(backend=b, agent_type=a, var=v).inc()
 
 
+# ===== 引擎非零退出分类打点（Issue #6743）=====
+# killed（-9/-15 平台 kill）与 crash（其它非零码，引擎自身崩溃）分开计数——
+# 真实崩溃（14 次/24h exit=1）此前被 93 次 kill 稀释到无法归因。stderr_empty=true
+# 专指 crash-without-last-words（exit!=0 且 stderr 恒空）这一不可归因形态，供告警
+# 单独消费。repo/issue 高基数不进标签（口径同 record_runtime_env_contract_missing）。
+
+ENGINE_EXIT_METRIC = "grape_engine_exit_total"
+
+ENGINE_EXIT = Counter(
+    ENGINE_EXIT_METRIC,
+    "Engine non-zero exits by kind (killed=-9/-15 platform kill vs crash=engine "
+    "own failure), backend and agent_type (Issue #6743). stderr_empty=true marks "
+    "the crash-without-last-words form (exit!=0 with empty stderr) — the "
+    "unattributable failure that needs its own alerting.",
+    ["kind", "backend", "agent_type", "stderr_empty"],
+    registry=registry,
+)
+
+
+def record_engine_exit_metric(backend: str = "", agent_type: str = "",
+                              kind: str = "", stderr_empty: bool = False) -> None:
+    """记一次引擎非零退出（标签截断 + 缺省归 unknown：不丢数、不加高基数标签）。"""
+    k = (kind or "").strip().lower()[:16] or "unknown"
+    b = (backend or "").strip().lower()[:40] or "unknown"
+    a = (agent_type or "").strip().lower()[:40] or "unknown"
+    ENGINE_EXIT.labels(kind=k, backend=b, agent_type=a,
+                       stderr_empty="true" if stderr_empty else "false").inc()
+
+
 # ===== 认证就绪标记发布（Issue #6562）=====
 # 只记「发布结果」，不记凭据值：channel=file/env，reason=ok/no_token/file_not_returned/
 # file_unusable。低基数字典值，repo/issue 号不进标签。
