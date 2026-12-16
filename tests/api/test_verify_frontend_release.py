@@ -190,6 +190,39 @@ def test_gate_exit2_on_missing_dist_root(tmp_path):
     assert r.returncode == 2, r.stdout + r.stderr
 
 
+def _load_gate():
+    """直接拿门禁函数的引用做单元断言（绕开 CLI 的 exit code 组合）。"""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("verify_frontend_release", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_page_key_check_fails_when_nothing_matches(tmp_path):
+    """零匹配必须红：匹配规则失效时「没发现问题」等于门禁没跑（fail-open）。"""
+    dist, shell, repo = _build_tree(tmp_path)
+    for page in shell.glob("*.html"):
+        page.write_text("<html><body>no viewjs refs here</body></html>", encoding="utf-8")
+    gate = _load_gate()
+    c = gate.check_page_keys(dist, shell)
+    assert c.ok is False, c.detail
+    assert "匹配到任何 viewjs 键" in c.detail
+
+
+def test_inject_key_check_fails_when_nothing_checked(tmp_path):
+    """产物里一处注入键都没校验到 → 红，而不是空跑即通过。"""
+    dist, shell, repo = _build_tree(tmp_path)
+    for chunk in (dist / "viewjs").glob("*.js"):
+        chunk.write_text("console.log('no inject here');", encoding="utf-8")
+    gate = _load_gate()
+    c = gate.check_inject_keys(dist)
+    assert c.ok is False, c.detail
+    assert "校验到任何注入键" in c.detail
+
+
 def test_gate_exit2_when_git_unavailable(tmp_path):
     """git 不可用是环境错误（exit 2），不是断言失败。"""
     dist, shell, repo = _build_tree(tmp_path)

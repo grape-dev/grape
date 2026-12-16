@@ -80,7 +80,7 @@ async def dispatch_node(
     tag = node.get("tag", node_id)
 
     # Issue #7037 D2：写仓节点在凭据不完整时直接拒绝（不静默跑一轮再失败）。
-    # 只读分析节点不拦；平台管理员可显式 force 继续（留审计）。
+    # 只读分析节点不拦；派发链不提供凭据豁免（人工「修复托管」在设置页走）。
     # Issue #7037 BK-2：跨域判据只经 mgmt.public（网关进程不直连 mgmt 内部模块）。
     from fastapi import HTTPException
 

@@ -98,6 +98,12 @@ def check_page_keys(dist: Path, shell: Path) -> Check:
                 problems.append(
                     f"{page.name}: {chunk}?v={key} != 产物摘要 {expected}"
                 )
+    if keys == 0:
+        # 零匹配 = 匹配规则与构建形态脱节，此时「没发现问题」毫无意义（fail-open）。
+        return c.fail(
+            f"未在 {len(pages)} 个壳页里匹配到任何 viewjs 键 —— 匹配规则失效，门禁会静默放行",
+            "构建形态变化（键形态 / chunk 命名 / 页面模板）时同步本门禁的匹配规则",
+        )
     if problems:
         return c.fail(
             f"{len(problems)}/{keys} 处键未绑定产物内容（旧 bundle 或未跑生成器）: "
@@ -137,6 +143,12 @@ def check_inject_keys(dist: Path) -> Check:
             checked += 1
             if got != want:
                 problems.append(f"{chunk.name}: 注入 ?v={got} != 组摘要 {want}")
+    if checked == 0:
+        # 同 page_key_binding：一处注入键都没校验到，等于这门禁没跑。
+        return c.fail(
+            "未在产物 chunk 里校验到任何注入键 —— 注入形态变了而门禁没跟上，会静默放行",
+            "构建契约变化时同步本门禁的注入匹配规则",
+        )
     if problems:
         return c.fail(
             f"{len(problems)} 处注入键未绑定（旧 CSS 产物或未跑生成器）: "

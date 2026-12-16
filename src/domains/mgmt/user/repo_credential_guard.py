@@ -25,10 +25,12 @@ REPO_CREDENTIAL_INCOMPLETE = "REPO_CREDENTIAL_INCOMPLETE"
 #: 评审）只在读侧工作，不因缺凭据被拦。
 WRITE_REPO_AGENTS = frozenset({"coding", "sre"})
 
+#: 缺项 → 名词短语（进 409 文案的「缺少 …」槽位）。这里只放名词，不要把「缺失/未创建」
+#: 写进标签，否则拼出来是「缺少推送凭据缺失」。
 _MISSING_LABELS = {
-    "webhook": "webhook 未创建",
-    "webhook_secret": "验签密钥缺失",
-    "push_credential": "推送凭据缺失",
+    "webhook": "webhook",
+    "webhook_secret": "验签密钥",
+    "push_credential": "推送凭据",
 }
 
 
@@ -118,7 +120,7 @@ def require_repo_credentials_complete(repo_key: str, action_label: str = "",
     raise HTTPException(status_code=409, detail={
         "code": 409,
         "error_code": REPO_CREDENTIAL_INCOMPLETE,
-        "message": (f"缺少{_missing_labels(blocking)}，"
+        "message": (f"该仓库托管凭据不完整（缺少{_missing_labels(blocking)}），"
                     f"{action_label or '本次操作'}需要可用的推送凭据。"
                     "请先在设置页「仓库接入」补齐后再试。"),
         "message_key": "settings.host.half_hosted_hint",

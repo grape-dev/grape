@@ -36,9 +36,10 @@ def _clean():
             ):
                 try:
                     c.execute(sql, _KEYS)
-                except Exception:
-                    pass
-            db.commit()
+                except Exception as e:  # noqa: BLE001 - 表未就绪时清库失败不阻断用例
+                    # 静默 pass 会让「清不掉」和「没有行」看起来一样：留痕，残留行才好追。
+                    print(f"[fixture] purge skipped: {e}")
+                db.commit()
 
     _wipe()
     yield
