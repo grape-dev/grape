@@ -2925,6 +2925,13 @@ function loadEngineMeta() {
     if (sel) _selectRepoOption(sel, _rk, _val);
     _updateRepoOrgBadge();
     _updateTbOrgName();
+    // Issue #7037：通知在跑的视图「当前仓库变了」。工作区顶部的「托管凭据未补全」
+    // 提示只在挂载时算一次，切仓后必须重算，否则新仓的提示不会出现、旧仓的提示不会消失。
+    try {
+      window.dispatchEvent(new CustomEvent('grape:repo-change', {
+        detail: { repoKey: _rk, fullName: _val }
+      }));
+    } catch (e) { /* 老浏览器无 CustomEvent：提示晚一次刷新，不影响切换 */ }
     nav('dash');
   }
 

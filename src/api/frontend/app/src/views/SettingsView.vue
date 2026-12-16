@@ -304,9 +304,9 @@ function _reloadRepoData() {
 //   ① webhook/rebuild —— 平台用已有令牌链（托管人 → 平台列 → rc → bot）重建 hook 并生成验签密钥；
 //   ② rehost —— ①没修好时，用「我」自己的令牌重建 hook 并把「我」设为托管人（推送凭据=我的令牌）。
 // 两步都失败才把最后一条人话原因抛给用户（如「本仓托管人是 X，需仓库管理员授权」）。
-// 复审第5轮 D1：后端只给结构化 error_code、文案由前端本地化（与 api.js 统一错误映射
-// 同约定）。后端 message 是中文单语，直接上屏会让英文界面出现中文——先按
-// message_key（后端下发的本地化键）取词条，再按 error_code 映射，最后才回退原文。
+// 失败文案由前端本地化（与 api.js 统一错误映射同约定）：后端 message 是中文单语，
+// 直接上屏会让英文界面出现中文。命中顺序为 message_key（后端下发的本地化键）→
+// _ERR_KEYS[error_code] → 全局 error.<code> 表 → 最后才回退后端原文。
 const _ERR_KEYS = {
   REPO_ADMIN_REQUIRED: 'settings.host.err_repo_admin_required',
   WEBHOOK_SECRET_NOT_APPLICABLE: 'settings.host.err_secret_not_applicable',
@@ -314,13 +314,22 @@ const _ERR_KEYS = {
   REPO_CREDENTIAL_INCOMPLETE: 'settings.host.err_credential_incomplete',
   REHOST_REPAIR_FAILED: 'settings.host.err_rehost_repair_failed',
   REPO_NOT_FOUND: 'settings.host.err_repo_not_found',
-  // 复审第6轮 D1：「一键修复」这条路径还能返回下面这些码，漏一条就会回退中文原文。
+  // 下面这些码由「一键修复」两条腿（webhook/rebuild、rehost）各自的上游失败抛出；
+  // 漏登一个就会回退中文原文。覆盖关系由
+  // tests/api/test_issue_7037_error_code_locale_coverage.py 从后端 raise 站点派生校验。
   REPO_CREDENTIAL_REJECTED: 'settings.host.err_credential_rejected',
   WEBHOOK_ACTION_FAILED: 'settings.host.err_webhook_action_failed',
   REPO_KEY_INVALID: 'settings.host.err_repo_key_invalid',
   NOT_REPO_OWNER: 'settings.host.err_not_repo_owner',
   REPO_MOVED: 'settings.host.err_repo_moved',
   REPO_DELETED: 'settings.host.err_repo_deleted',
+  // rehost 复用补绑入口，上游校验失败时抛这三个码（凭据过期 / 无该仓权限 / 上游不可达）
+  CREDENTIAL_TOKEN_REJECTED_UPSTREAM: 'settings.host.err_credential_token_rejected',
+  CREDENTIAL_PERMISSION_DENIED: 'settings.host.err_credential_permission_denied',
+  CREDENTIAL_VERIFY_FAILED: 'settings.host.err_credential_verify_failed',
+  ALREADY_REPO_HOST: 'settings.host.err_already_repo_host',
+  NOT_REPO_VISIBLE: 'settings.host.err_not_repo_visible',
+  REPO_NO_HOST: 'settings.host.err_repo_no_host',
 }
 function _errText(e) {
   const det = (e && (e.detail || {})) || {}
@@ -337,7 +346,7 @@ function _errText(e) {
     const shared = tOr('error.' + code, '')
     if (shared) return shared
   }
-  // 动态码 REPO_<上游结果> 在映射表里没登记时不吞错，仍回后端原文（中文单语）。
+  // 兜底：未登记的码不吞错，仍回后端原文（中文单语），并由上面的覆盖门禁拦住新增漏登。
   return det.message || det.error_message || (e && e.message) || ''
 }
 function repairHosting() {

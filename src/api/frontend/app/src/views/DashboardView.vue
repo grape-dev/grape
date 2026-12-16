@@ -5509,16 +5509,14 @@ function hostHintText() {
 function openRepoAccessFromWorkspace() {
   const repo = currentRepo()
   if (!repo) return
-  // 复审 CS1-14：交接形状与写库兜底收在 lib/repos-bind-handoff.js，与列表页共用。
+  // 交接形状与写库兜底收在 lib/repos-bind-handoff.js，与列表页共用同一实现。
   stashCurrentRepo({ owner: repo.owner, name: repo.name, repoKey: repo.repoKey })
   if (app().nav) app().nav('settings')
 }
-// 复审 CS4-03：只为读一行就每次挂载拉全量 /repos/member 是过度取数。
-// 复审第6轮 B2：原先的 60s 时间窗没有任何来源（无实测、无业务要求），
-// 属于「看起来合理」的数值，已删除——不做跨挂载缓存，只保留两条不涉及定值的复用：
+// 顶部提示只需一行仓库状态，不为此单独拉一次全量 /repos/member：复用已有两条来源
 //   1) 已加载的成员仓库清单（linkedRepoOptions）直接用；
-//   2) 同一挂载期内的并发调用共享同一个在途请求（in-flight 去重），
-// 因此一次挂载最多一次请求，且数据永远是本次挂载取到的新鲜值（无陈旧窗口）。
+//   2) 同一时刻的并发调用共享一个在途请求（in-flight 去重）。
+// 一次挂载最多一个请求，且不做跨挂载缓存——不存在陈旧时间窗。
 const _memberReposInflight = { current: null }
 function _memberRepos() {
   if (linkedRepoOptionsReady.value && linkedRepoOptions.value.length) {
@@ -5567,8 +5565,14 @@ function loadCredentialHint() {
 }
 
 // ═══ 生命周期 ═══
+// 切仓（app.js switchRepo）会广播 grape:repo-change：顶部「托管凭据未补全」提示必须
+// 跟着当前仓库重算，否则提示会停在旧仓的结论上。
+function _onRepoChange() {
+  loadCredentialHint()
+}
 onMounted(function () {
   loadCredentialHint()
+  window.addEventListener('grape:repo-change', _onRepoChange)
   // 引擎弹窗内的场景筛选下拉靠 outside-click 收起（技能面板已改弹窗，不再由这里关闭）
   document.addEventListener('click', onDocClick)
   // #3355：节点插件中文名映射（installed ∪ 市场）
@@ -5608,6 +5612,7 @@ onMounted(function () {
 })
 onBeforeUnmount(function () {
   uninstallNavGuard()
+  window.removeEventListener('grape:repo-change', _onRepoChange)
   document.removeEventListener('click', onDocClick)
   G.window._dashboardEditing = false
 })

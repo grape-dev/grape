@@ -1172,7 +1172,7 @@ function credentialDesc(health, expiresAt, fallback) {
 // onMounted 读取同一份 sessionStorage。
 function openRepoAccess(r) {
   if (!r) return
-  // 复审 CS1-14：交接形状与写库兜底收在 lib/repos-bind-handoff.js，与工作区顶部
+  // 交接形状与写库兜底收在 lib/repos-bind-handoff.js，与工作区顶部
   // 同一入口共用；这里不再自己拼 state / 自己 catch。
   stashCurrentRepo(r)
   if (G.app && typeof G.app.nav === 'function') G.app.nav('settings')

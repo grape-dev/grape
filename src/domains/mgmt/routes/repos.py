@@ -4975,8 +4975,7 @@ def _webhook_action_error(err: Exception) -> HTTPException:
             return HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "REPO_CREDENTIAL_REJECTED",
                 "result": _result, "message": _classified["message"]})
-        # 复审第6轮 D1：码直接取结果名（repo_moved → REPO_MOVED），
-        # 不再拼 "REPO_" 前缀造成 REPO_REPO_MOVED 这种前端映射不到的码。
+        # 码取结果名本身（repo_moved → REPO_MOVED），与前端映射表逐字对齐。
         return HTTPException(status_code=409, detail={
             "code": 409, "error_code": _result.upper(),
             "result": _result, "message": _classified["message"]})
