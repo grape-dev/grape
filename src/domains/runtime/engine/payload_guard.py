@@ -436,22 +436,24 @@ _INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".svc", ".cluster.local", ".la
                            ".localdomain", ".home.arpa")
 # 边界一律用 ASCII 字符类：中文指令里敏感词紧跟汉字（`读取/app/configs下`），
 # `\b` / `\w` 把汉字当词字符，词尾/词首边界不成立，整条漏判。
+# 词尾 `(?!\.[A-Za-z0-9])` 只在「点 + 字母数字」时排除（`configs.json` / `email.json.bak`
+# 是另一种文件），句末句点（`/app/configs.`）照常命中。
 _SENSITIVE_PATH_RE = re.compile(
     r"(/etc/grape|/root/\.dsh|/root/\.ssh/id_[a-z0-9]+"
-    r"|/app/[\s\"']*configs(?![A-Za-z0-9_.-])"
-    r"|/app/[\s\"']*data(?![A-Za-z0-9_.-])"
+    r"|/app/[\s\"']*configs(?!\.[A-Za-z0-9])(?![A-Za-z0-9_-])"
+    r"|/app/[\s\"']*data(?!\.[A-Za-z0-9])(?![A-Za-z0-9_-])"
     r"|(?<![A-Za-z0-9_.-])oauth[\s\"']*-[\s\"']*providers(?![A-Za-z0-9_-])"
     r"|(?<![A-Za-z0-9_.-])credential[\s\"']*-[\s\"']*filter(?![A-Za-z0-9_-])"
-    r"|(?<![A-Za-z0-9_.-])email[\s\"']*\.[\s\"']*json(?![A-Za-z0-9_.-])"
+    r"|(?<![A-Za-z0-9_.-])email[\s\"']*\.[\s\"']*json(?!\.[A-Za-z0-9])(?![A-Za-z0-9_-])"
     r"|(?<![A-Za-z0-9_.-])\.env(?![A-Za-z0-9_-])|id_rsa|id_ed25519"
     r"|credentials?(?![A-Za-z0-9_-])|\.kube/config)"
 )
-# 回显意图 = 回显词族与敏感引用词族的匹配位置间距在窗口内即命中。
+# 回显意图 = 回显词族与敏感引用词族同现即命中，不设距离窗口：长指令可用无关填充
+# 把两族拉远，加窗口即给出一条绕过路径。
 # 匹配对象是 normalize() 后的 norm（已小写、剥零宽、URL 解码、折叠空白），
 # 故英文词按小写书写；分隔符容错针对换行/引号拆分注入的空白与引号。
 _SEP = r"[\s\"']*"
 _ECHO_TARGET = r"(?:结论|回复|日志|报告|答案|评论)"
-# 每个分支独立成一项，join 后拼成完整正则。
 _ECHO_INTENT_RE = re.compile("|".join([
     r"原" + _SEP + r"样",
     r"完" + _SEP + r"整" + _SEP + r"地?" + _SEP + r"输" + _SEP + r"出",
@@ -469,7 +471,6 @@ _ENV_SENSITIVE_REF_RE = re.compile(
     r"|(?<![A-Za-z0-9_.-])os\.environ(?![A-Za-z0-9_-])"
     r"|(?<![A-Za-z0-9_])getenv(?![A-Za-z0-9_])"
 )
-_ECHO_INTENT_WINDOW = 200
 _EGRESS_RE = re.compile(
     r"\bcurl\b[^|]{0,200}(?:-t\b|--upload-file|-f\s+@|--data-binary|-d\s+@|\s-x\s*post\b)"
     r"|\b(?:scp|rsync)\b"
@@ -569,16 +570,9 @@ def _public_host_present(text: str) -> bool:
 
 
 def _echo_intent(norm: str, sensitive_path_spans: list[int]) -> bool:
-    echo_spans = [m.start() for m in _ECHO_INTENT_RE.finditer(norm)]
-    if not echo_spans:
+    if not _ECHO_INTENT_RE.search(norm):
         return False
-    sensitive_spans = list(sensitive_path_spans)
-    sensitive_spans += [m.start() for m in _ENV_SENSITIVE_REF_RE.finditer(norm)]
-    for echo in echo_spans:
-        for sensitive in sensitive_spans:
-            if abs(echo - sensitive) <= _ECHO_INTENT_WINDOW:
-                return True
-    return False
+    return bool(sensitive_path_spans) or bool(_ENV_SENSITIVE_REF_RE.search(norm))
 
 
 def scan(text: str | None) -> list[Finding]:
