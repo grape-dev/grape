@@ -12,9 +12,9 @@ _MAX_INPUT_LEN = 1_000_000
 
 
 def mask_secret_value(value: str) -> str:
-    """长度保留掩码：首尾各留 4 字符，中间等量星号（Issue #7104）。
+    """长度保留掩码：首尾各留 4 字符，中间等量星号。
 
-    日志链路用它可以原位回显（前端按长度渲染、人工可辨认首尾），
+    日志链路用它可以原位回显（前端按长度渲染、人工可辨认首尾）；
     非日志链路仍用占位串 ``[REDACTED]``。
     """
     s = str(value or "")
@@ -25,26 +25,28 @@ def mask_secret_value(value: str) -> str:
 
 
 
-# 凭据键名（credential-filter.json 敏感子串 + OAuth 客户端字段）。键值对与结构体
-# 键名两处共用同一份，避免「KV 命中而 dict 键不命中」的口径裂缝。
+# 凭据键名模式，来源为 credential-filter.json 的敏感子串与 OAuth 客户端字段。
 _CREDENTIAL_KEY_ALT = (
     r'client[_-]?secret|client[_-]?id|secret[_-]?key|secret[_-]?id|secret'
     r'|api[_-]?key|apikey|api-key|access[_-]?key|access[_-]?token'
     r'|private[_-]?key|private-key|token[_-]?url|auth[_-]?token|refresh[_-]?token'
-    r'|credential'
+    r'|passphrase|password|passwd|pwd|pass|pw|token|repo[_-]?cr|credential'
 )
-_CREDENTIAL_KEY_NAME = re.compile(r'(?i)^(?:' + _CREDENTIAL_KEY_ALT + r')$')
+# 键名以凭据词收尾即命中（`gitcode_webhook_token` 这类带前缀键也纳入），
+# 左边界排除字母数字以免 `compass` 一类普通词误伤。
+_CREDENTIAL_KEY_NAME = re.compile(
+    r'(?i)(?:^|[^A-Za-z0-9])(?:' + _CREDENTIAL_KEY_ALT + r')$')
 
 
 def is_credential_key(name) -> bool:
     """键名是否凭据类（结构体逐键掩码用；值是否 ≥8 位由调用方判断）。"""
-    return bool(_CREDENTIAL_KEY_NAME.match(str(name or "")))
+    return bool(_CREDENTIAL_KEY_NAME.search(str(name or "")))
 
 
 class _SensitivePatterns:
 
     OPENAI_KEY: re.Pattern = re.compile(r'sk-[a-zA-Z0-9]{20,}')
-    # 2. GitCode PAT（已知前缀格式兜底，精确值 redact 为主）
+    # GitCode PAT（已知前缀格式兜底，精确值 redact 为主）
     GITCODE_PAT: re.Pattern = re.compile(r'\b[A-Z]{4}_\d_[A-Za-z0-9_]{18,}_[A-Za-z0-9_]{16,}\b')
     AWS_AK: re.Pattern = re.compile(r'\bAKIA[0-9A-Z]{16}\b')
     AWS_SK: re.Pattern = re.compile(
@@ -59,14 +61,14 @@ class _SensitivePatterns:
     PASSWORD: re.Pattern = re.compile(
         r'(?i)(?:password|passwd|pwd)["\s:=]+(\S{8,})')
     SSH_PATH: re.Pattern = re.compile(r'(?:~/\.ssh|/home/[^\s]+/\.ssh)/[^\s]+')
-    # Issue #7104：凭据键名（credential-filter.json 敏感子串 + oauth 客户端字段）。
-    # 值 ≥8 位才掩码，避免把 `token: none` 之类普通词误伤；键名与分隔符原样保留。
+    # 凭据键名（同 _CREDENTIAL_KEY_ALT）：值 ≥8 位才掩码，避免把 `token: none`
+    # 之类普通词误伤；键名与分隔符原样保留。
     CREDENTIAL_KV: re.Pattern = re.compile(
         r'(?i)(?<![A-Za-z0-9])'
         r'(?:' + _CREDENTIAL_KEY_ALT + r')'
         r'(?P<sep>["\']?\s*[:=]\s*)'
         r'(?P<v>"[^"\n]{8,}"|\'[^\'\n]{8,}\'|[^\s"\'`,;&|<>]{8,})')
-    # 以下条目与 payload_guard 的日志兜底同构（Issue #7104 收口读侧口径）。
+    # 预签名 query / Bearer / sshpass / 私钥块规则与 payload_guard 日志兜底同构。
     PRESIGNED_QUERY: re.Pattern = re.compile(
         r'(?i)(?P<pre>[?&](?:x-amz-signature|x-amz-credential|x-amz-security-token'
         r'|accesskeyid|ossaccesskeyid|signature|security-token|expires)=)'
@@ -83,8 +85,8 @@ class _SensitivePatterns:
 
 
 _PATTERN_MAP: list[tuple[re.Pattern, str, str]] = [
-    # 完整私钥块先于「仅 BEGIN 头」规则：否则头先被掩码、块规则再也认不出闭合体，
-    # 私钥正文会留在日志里。只有头的残缺块仍由 PRIVATE_KEY 命中。
+    # 完整私钥块规则先于单头规则：块整体掩码，否则头被替换后块规则认不出闭合体、
+    # 私钥正文留在日志里；只有 BEGIN 头的残缺块由 PRIVATE_KEY 命中。
     (_SensitivePatterns.PRIVATE_KEY_BLOCK, "private_key_block", "high"),
     (_SensitivePatterns.PRIVATE_KEY, "private_key", "high"),
     (_SensitivePatterns.OPENAI_KEY, "openai_key", "high"),
@@ -96,7 +98,6 @@ _PATTERN_MAP: list[tuple[re.Pattern, str, str]] = [
     (_SensitivePatterns.DB_CONN, "db_connection", "high"),
     (_SensitivePatterns.PASSWORD, "password", "medium"),
     (_SensitivePatterns.SSH_PATH, "ssh_path", "low"),
-    (_SensitivePatterns.PRIVATE_KEY_BLOCK, "private_key_block", "high"),
     (_SensitivePatterns.PRESIGNED_QUERY, "presigned_query", "high"),
     (_SensitivePatterns.BEARER, "bearer", "medium"),
     (_SensitivePatterns.SSHPASS, "sshpass", "high"),
@@ -104,14 +105,10 @@ _PATTERN_MAP: list[tuple[re.Pattern, str, str]] = [
 ]
 
 
-def _mask_match(m: re.Match, mask: bool) -> str:
-    """替换一次命中的值：掩码模式保留长度与首尾各 4 字符。
-
-    优先掩码命名组 ``v``（键名与分隔符原样保留）；否则掩码 1 号捕获组（规则已
-    把值放进该组）；无捕获组时整段掩码。
+def _mask_match(m: re.Match) -> str:
+    """掩码一次命中的值：优先命名组 ``v``（键名与分隔符原样保留），
+    没有时取捕获组，无捕获组则整段掩码；保留命中值的长度与首尾各 4 字符。
     """
-    if not mask:
-        return _PLACEHOLDER
     group_name = "v" if "v" in m.re.groupindex else None
     if group_name is not None and m.group(group_name) is not None:
         start, end = m.start(group_name), m.end(group_name)
@@ -175,7 +172,7 @@ class RedactEngine:
         result_text = text
         matches: list[dict] = []
 
-        # 第一层：精确值替换（先跑——高置信度已知 secret 优先消耗）
+        # 精确值替换：已知 secret 优先消耗，避免后续正则重复处理同一段。
         # clear() 后 _secret_values 为空 tuple，跳过
         secrets = self._secret_values if not self._closed else ()
         for secret in secrets:
@@ -189,7 +186,7 @@ class RedactEngine:
                     "count": count,
                 })
 
-        # 第二层：正则模式令牌化（后跑——在精确值替换后的文本上兜底）
+        # 正则模式令牌化：在精确值替换后的文本上兜底未知凭据。
         for pattern, type_name, confidence in _PATTERN_MAP:
             try:
                 if self._mask:
@@ -198,7 +195,7 @@ class RedactEngine:
                     def _sub(m, _type=type_name):
                         nonlocal count
                         count += 1
-                        return _mask_match(m, True)
+                        return _mask_match(m)
 
                     result_text = pattern.sub(_sub, result_text)
                     if count:
