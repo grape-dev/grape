@@ -1155,7 +1155,7 @@ def seed_min() -> None:
         ("repo-admin", ["repo.*"], []),
         ("org-member", ["org.member.read", "repo.*.read"], []),
         ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.create"], []),
-        ("org-owner", ["org.*"], []),
+        ("org-owner", ["org.*", "repo.*.read"], []),
         ("platform-admin", ["platform.*"], []),
         ("platform-operator", ["platform.audit.read", "platform.patrol.invoke"], []),
         ("platform-auditor", ["platform.audit.read"], []),
