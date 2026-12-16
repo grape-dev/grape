@@ -1,11 +1,11 @@
-"""任务日志脱敏唯一入口（Issue #7104）。
+"""任务日志脱敏唯一入口。
 
 写侧（``service.report_messages`` 落库/fanout）与读侧（``task_logs`` 的
 messages/stream/info）都从这里取判据，避免各端点各持一套：
 
-- 第一层精确值：调用方给的 secret（本任务 VCS token）+ 平台凭据全集（R4）；
+- 精确值层：调用方给的 secret（本任务 VCS token）+ 平台凭据全集；
   平台凭据仅在进程内读入内存，**不写日志、不落库、不进异常信息**。
-- 第二层键名/形态：``sandbox.redact.RedactEngine`` 的规则表（既有 10 类 +
+- 键名/形态层：``sandbox.redact.RedactEngine`` 的规则表（既有敏感模式 +
   credential-filter 键名 + 预签名 query / Bearer / sshpass / private key 块）。
 
 掩码形态：日志链路用长度保留掩码（``mask_secret_value``），提示词回显等
@@ -14,6 +14,7 @@ messages/stream/info）都从这里取判据，避免各端点各持一套：
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 
@@ -21,16 +22,20 @@ from src.domains.runtime.agents.sandbox.redact import (
     RedactEngine, is_credential_key, mask_secret_value,
 )
 
+log = logging.getLogger("devops-bot")
+
 # 仓库根下 configs/ 的绝对路径（本文件在 src/domains/runtime/engine/）
 _CONFIG_DIR = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 _CONFIG_DIR = os.path.join(_CONFIG_DIR, "configs")
 
-# 凭据键名（小写子串匹配）：仅这些键的值进入精确值集合。
+# 凭据键名（小写子串匹配）：仅这些键的值进入精确值集合。`token` 覆盖
+# `*_token`（webhook_token / refresh_token 等），`repo[_-]cr` 对应仓库凭据。
 _SECRET_KEY_MARKERS = (
-    "secret", "password", "passwd", "apikey", "api_key", "api-key",
+    "secret", "password", "passwd", "passphrase", "pwd", "pass", "pw",
+    "apikey", "api_key", "api-key", "token",
     "private_key", "private-key", "access_key", "access-key",
-    "client_id", "credential", "bot_token", "api_token", "auth_token",
+    "client_id", "credential", "repo-cr", "repo_cr",
 )
 # URL/展示类键虽然含 token/secret 字样，但其值是公开端点，不进精确值集合。
 _NON_SECRET_KEY_SUFFIXES = ("url", "uri", "endpoint")
@@ -68,8 +73,11 @@ def _load_config_secrets(config_dir: str) -> tuple[str, ...]:
         try:
             with open(path, encoding="utf-8") as f:
                 _collect_secret_values(json.load(f) or {}, values)
-        except Exception:
-            # 不可达/损坏 → 跳过该来源（降级只做键名层），不记值也不阻断。
+        except Exception as e:
+            # 不可达/损坏 → 跳过该来源（降级只做键名层），不记值也不阻断，
+            # 但必须留痕，否则「精确值层为空」在运行期不可观测。
+            log.warning(f"log redaction: skip unreadable config "
+                        f"{os.path.basename(path)}: {type(e).__name__}")
             continue
     return tuple(dict.fromkeys(values))
 
@@ -86,11 +94,6 @@ def platform_secret_values(config_dir: str | None = None) -> tuple[str, ...]:
             cached = _load_config_secrets(key)
             _SECRETS_CACHE[key] = cached
         return cached
-
-
-def reset_platform_secret_cache() -> None:
-    with _SECRETS_LOCK:
-        _SECRETS_CACHE.clear()
 
 
 def log_redact_engine(secret_values=None, *, placeholder: bool = False) -> RedactEngine:
@@ -136,10 +139,3 @@ def redact_message(message, engine: RedactEngine) -> dict:
         if key in out:
             out[key] = redact_structure(out[key], engine)
     return out
-
-
-def redact_log_value(text, secret_values=None) -> str:
-    """单字符串便捷入口（读侧按批构建引擎时请直接用 ``redact_structure``）。"""
-    if not isinstance(text, str) or not text:
-        return text
-    return redact_text(text, log_redact_engine(secret_values))

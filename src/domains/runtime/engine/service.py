@@ -8133,9 +8133,9 @@ def report_messages(task_id, messages, seq_start: int | None = None, task: dict 
     if not task:
         return
     # Issue #7104：写侧脱敏唯一 choke point。本批消息在落 task_messages、
-    # events.agent_logs、archive 与实时 fanout 之前统一掩码一次，三处共用同一
-    # 掩码副本（不允许各出口自持判据，否则只补 INSERT 仍会从实时通道外泄）。
-    # 精确值层 = 本任务 VCS token + 平台凭据全集（R4），键名层兜底未知凭据。
+    # events.agent_logs、archive 与实时 fanout 之前统一掩码，各出口共用掩码副本，
+    # 避免只补 INSERT 仍从实时通道外泄。精确值层为任务 VCS token 与平台凭据全集，
+    # 键名层兜底未知凭据。
     from src.domains.runtime.engine.log_redaction import (
         log_redact_engine as _log_redact_engine,
         redact_message as _redact_message,

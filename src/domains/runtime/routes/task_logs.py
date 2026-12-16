@@ -19,7 +19,9 @@ from src.api.auth_caps import is_worker_or_api_key
 
 from src.kernel.config import log
 
-from src.domains.runtime.engine.service import list_task_messages, list_wrote_files
+from src.domains.runtime.engine.service import (
+    list_task_messages, list_wrote_files, _get_task_token,
+)
 from src.domains.runtime.engine.log_redaction import (
     log_redact_engine, redact_message, redact_text,
 )
@@ -34,13 +36,21 @@ _HEARTBEAT_S = 15
 # 延迟 = 尾随周期 + ingestion 批处理（~0.2s），1.5s 可接受；环境变量可调。
 _TAIL_POLL_S = float(os.getenv("TASK_LOG_TAIL_POLL_S", "1.5"))
 
-# Issue #7104：读侧三个端点共用同一脱敏入口（写侧已掩码，此处对存量/跨主控行兜底；
-# 掩码幂等）。info 的提示词回显另用占位串形态，规则相同。
-_READ_REDACTOR = log_redact_engine()
+# 读侧 messages/stream/info 共用同一脱敏入口，对存量/跨主控行兜底（掩码幂等）；
+# info 的提示词回显用占位串形态，规则相同。
+def _read_engine(task=None, *, placeholder: bool = False):
+    """按任务构建读侧引擎：平台凭据全集 + 本任务 VCS token。"""
+    token = ""
+    if task:
+        try:
+            token = _get_task_token(task)
+        except Exception as e:
+            log.warning(f"task-log read: task token unavailable: {type(e).__name__}")
+    return log_redact_engine([token], placeholder=placeholder)
 
 
-def _mask_messages(messages):
-    return [redact_message(m, _READ_REDACTOR) for m in (messages or [])]
+def _mask_messages(messages, engine):
+    return [redact_message(m, engine) for m in (messages or [])]
 
 
 _WROTE_FILES_SCHEMA = {
@@ -101,7 +111,7 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     # 「查看实时日志」整块 500。改走 runtime 域游标：本进程即 runtime 时用主库，
     # 三库跨进程时新建 runtime 连接，单库/测试拓扑回落进程库。
     from src.domains.runtime.engine.service import _rt_db as _task_db
-    _require_task_access(task_id, user)
+    task = _require_task_access(task_id, user)
     with db_lock:
         c = _task_db.cursor()
         c.execute(
@@ -142,7 +152,7 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     from src.domains.runtime.engine.model_state import engine_model_state
     # Issue #7104：与 messages/stream 同一脱敏入口；提示词回显维持占位串形态。
     _prompt_len = len(prompt or "")
-    _prompt = redact_text(prompt or "", log_redact_engine(placeholder=True))
+    _prompt = redact_text(prompt or "", _read_engine(task, placeholder=True))
     _PROMPT_CAP = 8000
     return {
         "agent_name": agent_name or "",
@@ -185,8 +195,8 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
 def get_task_messages(task_id: str, user: dict = Depends(require_no_session_token),
                             since: int = Query(0, ge=0)):
     """增量拉取：since 之后的消息（seq 单调递增）。"""
-    _require_task_access(task_id, user)
-    return _mask_messages(list_task_messages(task_id, since=since))
+    task = _require_task_access(task_id, user)
+    return _mask_messages(list_task_messages(task_id, since=since), _read_engine(task))
 
 @router.get("/{task_id}/stream", operation_id="task_logs_stream", summary="Task message stream (SSE)", description="SSE live stream: buffered messages after `since`, then a live subscription with heartbeat.")
 async def stream_task_messages(task_id: str, request: Request,
@@ -198,13 +208,14 @@ async def stream_task_messages(task_id: str, request: Request,
     超时则查 task_messages（共享 DB）补发 since=last_seq 之后的增量——
     解决双主 fanout 不互通导致远端 worker 事件面板不刷新（#379）。
     """
-    _require_task_access(task_id, user)
+    task = _require_task_access(task_id, user)
     from src.domains.runtime.engine.task_log_stream import subscribe, unsubscribe, sse_frame
 
     async def gen():
+        engine = _read_engine(task)
         last_seq = since
         try:
-            initial = _mask_messages(list_task_messages(task_id, since=since))
+            initial = _mask_messages(list_task_messages(task_id, since=since), engine)
             for m in initial:
                 yield sse_frame(m)
             if initial:
@@ -219,7 +230,7 @@ async def stream_task_messages(task_id: str, request: Request,
                     break
                 try:
                     payload = await asyncio.wait_for(q.get(), timeout=_TAIL_POLL_S)
-                    payload = redact_message(payload, _READ_REDACTOR)
+                    payload = redact_message(payload, engine)
                     yield sse_frame(payload)
                     _sq = payload.get("seq")
                     if isinstance(_sq, int) and _sq > last_seq:
@@ -227,7 +238,7 @@ async def stream_task_messages(task_id: str, request: Request,
                     idle = 0.0
                 except asyncio.TimeoutError:
                     try:
-                        tailed = _mask_messages(list_task_messages(task_id, since=last_seq))
+                        tailed = _mask_messages(list_task_messages(task_id, since=last_seq), engine)
                         for m in tailed:
                             yield sse_frame(m)
                             _sq = m.get("seq")
