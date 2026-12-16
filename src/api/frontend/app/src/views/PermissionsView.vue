@@ -42,6 +42,7 @@
             <div class="perm-actions">
               <button class="bt bt-p" :disabled="!roleCode || !picked.length" @click="saveRole">保存角色</button>
               <button class="bt bt-o" :disabled="!roleCode" @click="previewRole">预览影响</button>
+              <button class="bt bt-o" @click="selectAllRoleCaps">全部勾选</button>
               <button class="bt bt-o" @click="picked = []">清空勾选</button>
               <span class="tx t2">已选 {{ picked.length }}</span>
             </div>
@@ -247,6 +248,8 @@
               </div>
               <div class="perm-actions">
                 <button class="bt bt-p" @click="saveKeyRow(row)">保存该范围</button>
+                <button class="bt bt-o" @click="selectAllKeyRow(row)">全部勾选</button>
+                <button class="bt bt-o" @click="row.capabilities = []">清空勾选</button>
                 <button class="bt bt-o" @click="removeKeyRow(row)">移除该范围</button>
               </div>
             </div>
@@ -526,6 +529,9 @@ async function loadOrg() {
     bindings.value = (await call('GET', '/authz/bindings?scope_prefix=' + encodeURIComponent('org:' + orgId.value))).items || []
   }
 }
+function selectAllRoleCaps() {
+  picked.value = roleCaps.value.map((c) => c.code)
+}
 async function previewRole() {
   if (!roleCode.value) return
   previewRoleResult.value = await call('POST', '/authz/simulate-role', {
@@ -727,6 +733,9 @@ function addKeyRow() {
   const row = keyNewRow(orgId.value, 'org')
   keyRows.value = [...keyRows.value, row]
   loadKeyOrgRepos(row.org_id)
+}
+function selectAllKeyRow(row) {
+  row.capabilities = keyCapsFor(row).map((c) => c.code)
 }
 async function saveKeyRow(row) {
   if (!keyId.value || !row.org_id) return
