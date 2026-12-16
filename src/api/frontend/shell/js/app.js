@@ -2056,7 +2056,7 @@ function loadEngineMeta() {
         var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (I18N.t("organizations.badge_personal") || "默认") + '</span>' : '';
         // 团队组织在行内提供「管理」入口；个人组织不显示，避免无意义的详情跳转。
         var manage = '';
-        if (!o.is_personal) {
+        if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
             + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'tbOrgMenu\');if(m)m.style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
@@ -2141,7 +2141,7 @@ function loadEngineMeta() {
         var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (I18N.t("organizations.badge_personal") || "默认") + '</span>' : '';
         // 团队组织行内「管理」入口；个人组织不显示。
         var manage = '';
-        if (!o.is_personal) {
+        if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
             + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
