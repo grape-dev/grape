@@ -117,9 +117,10 @@ class BotMetrics:
         return float((self.unreachable_targets.get(receive_id) or {}).get("until") or 0.0)
 
     def record_unreachable(self, receive_id: str, code: int, reason: str,
-                           backoff: float, now: float | None = None) -> bool:
-        # 返回是否首次写该收件人终态：调用方只对首次打一条 ERROR
-        now = time.time() if now is None else now
+                           backoff: float) -> bool:
+        # 只写终态与退避，不计 messages_unreachable：计数按一次投递的终局记，
+        # 由投递方在整次调用失败时 note_unreachable()。返回是否首次写该收件人。
+        now = time.time()
         prev = self.unreachable_targets.get(receive_id) or {}
         self.unreachable_targets[receive_id] = {
             "code": code,
@@ -127,8 +128,10 @@ class BotMetrics:
             "at": float(prev.get("at") or now),
             "until": now + backoff,
         }
-        self.messages_unreachable += 1
         return not prev
+
+    def note_unreachable(self) -> None:
+        self.messages_unreachable += 1
 
     def clear_unreachable(self, receive_id: str) -> bool:
         # 发送成功即解除终态：收件人恢复后无需等退避到期
@@ -448,63 +451,80 @@ class FeishuAsync:
 
     async def send_card_to_chat(self, ctx: BotContext, chat_id: str, text: str,
                                     title: str = "DevOps Bot", template: str = "blue",
-                                    fallback_open_id: str = "", actions: list | None = None) -> str:
-            # 主动发卡片消息到聊天（非 reply，主窗口可见）
-            # fallback_open_id: P2P 私聊场景 chat_id 方式可能被飞书拒绝(code=230001)，
-            # 此时用 open_id 重发。
+                                    fallback_open_id: str = "", actions: list | None = None, *,
+                                    on_unreachable: Callable[[], None] | None = None) -> str:
+            # 主动发卡片到聊天（非 reply）。fallback_open_id 用于 P2P：chat_id 被飞书判
+            # 230001（id 类型不对）时改投 open_id；本次改投失败才算终局不可达。
             token = await self._ensure_token(ctx)
             if not token:
                 return ""
-            blocked_until = ctx.metrics.unreachable_until(chat_id)
-            if blocked_until > time.time():
-                log.debug(f"[{ctx.name}] send_card_to_chat skipped: receive_id={chat_id} "
-                          f"unreachable until "
-                          f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(blocked_until))}")
-                return ""
             session = await self._get_session()
             # 正文按 6000 字符切块：飞书卡片请求体上限 30KB（超了报 230025），
-            # 10000 字回复拆成多张卡片顺序发送（2026-11-19 放宽回复上限后新增）。
+            # 10000 字回复拆成多张卡片顺序发送。
             parts = _card_text_parts(text)
             total = len(parts)
             headers = {"Authorization": f"Bearer {token}"}
             first_msg_id = ""
-            for idx, part in enumerate(parts):
-                elements = to_lark_elements(part, 2000)
-                elements.append({
-                    "tag": "action",
-                    "actions": [{"tag": "button", "text": {"tag": "plain_text", "content": "❓ 帮助"}, "value": {"cmd": "/help"}}]
-                })
-                if actions and idx == 0:
-                    elements.append({"tag": "action", "actions": actions})
-                _title = title if idx == 0 else f"{title}（续 {idx+1}/{total}）"
-                card = {
-                    "elements": elements,
-                    "header": {"title": {"tag": "plain_text", "content": _title}, "template": template},
-                }
-                card_content = json.dumps(card, ensure_ascii=False)
-                # receive_id 必须走请求体（query 里带 receive_id 的旧写法已被飞书判 230001
-                # invalid receive_id，2026-11-18 实测：query 形式 230001 / body 形式 0 success）
-                msg_id, code, err = await self._post_chat_card(
-                    ctx, session, headers, chat_id, card_content)
-                rid_used, rtype_used = chat_id, "chat_id"
-                if code != 0 and code == 230001 and fallback_open_id:
-                    # P2P 私聊 chat_id 被拒绝 → 用 open_id 回退
-                    log.info(f"[{ctx.name}] chat_id rejected (P2P), retrying with open_id={fallback_open_id[:20]}")
+            permanent_hit = False
+            new_terminals: list[tuple[str, str, int]] = []
+            tried = False
+            for rid, rtype in ((chat_id, "chat_id"), (fallback_open_id, "open_id")):
+                if not rid:
+                    continue
+                if self._skip_backoff(ctx, "send_card_to_chat", rtype, rid):
+                    continue
+                tried = True
+                leg_code = 0
+                err = ""
+                for idx, part in enumerate(parts):
+                    elements = to_lark_elements(part, 2000)
+                    elements.append({
+                        "tag": "action",
+                        "actions": [{"tag": "button", "text": {"tag": "plain_text", "content": "❓ 帮助"}, "value": {"cmd": "/help"}}]
+                    })
+                    if actions and idx == 0:
+                        elements.append({"tag": "action", "actions": actions})
+                    _title = title if idx == 0 else f"{title}（续 {idx+1}/{total}）"
+                    card = {
+                        "elements": elements,
+                        "header": {"title": {"tag": "plain_text", "content": _title}, "template": template},
+                    }
+                    # receive_id 走请求体（query 里带 receive_id 的旧写法会被飞书判 230001）。
                     msg_id, code, err = await self._post_chat_card(
-                        ctx, session, headers, fallback_open_id, card_content, by_open_id=True)
-                    rid_used, rtype_used = fallback_open_id, "open_id"
-                if code != 0:
-                    # 230001 在这里由 open_id 回落接住，不算终态；其余不可达码照常写终态
-                    self._record_send_failure(
-                        ctx, "send_card_to_chat", rid_used, rtype_used, code, err,
-                        terminal_codes=FEISHU_UNREACHABLE_CODES.keys() - {230001})
+                        ctx, session, headers, rid, card_content=json.dumps(card, ensure_ascii=False),
+                        by_open_id=(rtype == "open_id"))
+                    if code != 0:
+                        leg_code = code
+                        break
+                    ctx.metrics.messages_sent += 1
+                    self._note_reachable(ctx, "send_card_to_chat", rtype, rid)
+                    log.info(f"[{ctx.name}] send_card_to_chat({rtype}) ok: msg_id={msg_id} "
+                             f"part={idx+1}/{total}")
+                    first_msg_id = first_msg_id or msg_id
+                if leg_code == 0:
                     return first_msg_id
-                ctx.metrics.messages_sent += 1
-                if ctx.metrics.clear_unreachable(rid_used):
-                    log.info(f"[{ctx.name}] send_card_to_chat({rtype_used}) reachable again: "
-                             f"receive_id={rid_used}")
-                log.info(f"[{ctx.name}] send_card_to_chat ok: msg_id={msg_id} part={idx+1}/{total} text={part[:50]}")
-                first_msg_id = first_msg_id or msg_id
+                if rtype == "chat_id" and leg_code == 230001 and fallback_open_id:
+                    # chat_id 只是 id 类型不对，改投 open_id 后再判终局
+                    log.info(f"[{ctx.name}] chat_id rejected (P2P), retrying with "
+                             f"open_id={fallback_open_id[:20]}")
+                    continue
+                if self._record_send_failure(ctx, "send_card_to_chat", rid, rtype, leg_code, err):
+                    new_terminals.append((rtype, rid, leg_code))
+                if leg_code in FEISHU_UNREACHABLE_CODES:
+                    permanent_hit = True
+                    if leg_code in FEISHU_USER_UNREACHABLE_CODES:
+                        # 用户级不可达：同一用户的 open_id 同样死，静默写终态免下次重发
+                        if fallback_open_id and fallback_open_id != rid:
+                            ctx.metrics.record_unreachable(
+                                fallback_open_id, leg_code, FEISHU_UNREACHABLE_CODES[leg_code],
+                                FEISHU_UNREACHABLE_BACKOFF_SECONDS)
+                        break
+                break           # 瞬时错误：card 路径不换 id 类型
+            if tried:
+                ctx.metrics.messages_failed += 1
+                if permanent_hit:
+                    self._note_delivery_unreachable(ctx, "send_card_to_chat", new_terminals,
+                                                    on_unreachable)
             return first_msg_id
 
     async def _post_chat_card(self, ctx: BotContext, session, headers: dict, rid: str,
@@ -520,45 +540,59 @@ class FeishuAsync:
         except Exception as e:
             return "", -2, str(e)
 
-    def _record_send_failure(self, ctx: BotContext, where: str, receive_id: str, rtype: str,
-                             code: int, msg: str,
-                             terminal_codes: Any = None) -> str:
-        """非 0 code 统一记账，返回 'unreachable' / 'transient'。
+    def _skip_backoff(self, ctx: BotContext, where: str, rtype: str, receive_id: str) -> bool:
+        # 终态未到期：不再向同一死地址发请求，只留一条 DEBUG
+        until = ctx.metrics.unreachable_until(receive_id)
+        if until <= time.time():
+            return False
+        log.debug(f"[{ctx.name}] {where}({rtype}) skipped: receive_id={receive_id} unreachable "
+                  f"until {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(until))}")
+        return True
 
-        永久不可达写 (bot, receive_id) 终态并只打一条 ERROR——按卡片频次逐次 WARNING
-        正是 Issue #6710 的刷屏源；瞬时错误保留 WARNING 便于观察链路抖动。
-        `terminal_codes`：本调用点能自行恢复的 code 由调用方剔除，剔除后按瞬时错误记。
+    def _note_reachable(self, ctx: BotContext, where: str, rtype: str, receive_id: str) -> None:
+        if ctx.metrics.clear_unreachable(receive_id):
+            log.info(f"[{ctx.name}] {where}({rtype}) reachable again: receive_id={receive_id}")
+
+    def _record_send_failure(self, ctx: BotContext, where: str, receive_id: str, rtype: str,
+                             code: int, msg: str) -> bool:
+        """记一条失败腿：永久不可达写 (bot, receive_id) 终态、返回是否首次写；
+        瞬时错误打 WARNING 便于观察链路抖动。metrics 与 ERROR 由整次投递的终局统一记，
+        回落成功的收件人不计失败、不发 ERROR，一条投递也不重复计数。
         """
-        ctx.metrics.messages_failed += 1
         ctx.metrics.last_error = f"{where}({rtype}) code={code}: {msg}"
-        codes = FEISHU_UNREACHABLE_CODES if terminal_codes is None else terminal_codes
-        reason = FEISHU_UNREACHABLE_CODES.get(code) if code in codes else None
-        if not reason:
+        reason = FEISHU_UNREACHABLE_CODES.get(code)
+        if reason is None:
             log.warning(f"[{ctx.name}] {where}({rtype}) failed: code={code} msg={msg} "
                         f"receive_id={receive_id}")
-            return "transient"
-        first = ctx.metrics.record_unreachable(receive_id, code, reason,
-                                               FEISHU_UNREACHABLE_BACKOFF_SECONDS)
-        if first:
-            hours = FEISHU_UNREACHABLE_BACKOFF_SECONDS / 3600
+            return False
+        return ctx.metrics.record_unreachable(receive_id, code, reason,
+                                              FEISHU_UNREACHABLE_BACKOFF_SECONDS)
+
+    def _note_delivery_unreachable(self, ctx: BotContext, where: str,
+                                   terminals: list[tuple[str, str, int]],
+                                   on_unreachable: Callable[[], None] | None) -> None:
+        # 一次投递终局不可达：计一次，只对本次新写终态的收件人各打一条 ERROR
+        ctx.metrics.note_unreachable()
+        if on_unreachable is not None:
+            on_unreachable()
+        hours = FEISHU_UNREACHABLE_BACKOFF_SECONDS / 3600
+        for rtype, receive_id, code in terminals:
+            reason = FEISHU_UNREACHABLE_CODES.get(code, "")
             log.error(f"[{ctx.name}] {where}({rtype}) unreachable: code={code}({reason}) "
                       f"receive_id={receive_id}；修复方式：在飞书开放平台把应用可用范围/发布版本"
                       f"覆盖该用户或会话，恢复后自动重试；{hours:.0f} 小时内不再向该收件人发送")
-        return "unreachable"
 
     async def send_card_raw_to_chat(self, ctx: BotContext, chat_id: str, card: dict,
-                                    fallback_open_id: str = "") -> str:
+                                    fallback_open_id: str = "", *,
+                                    on_unreachable: Callable[[], None] | None = None) -> str:
         content = json.dumps(card, ensure_ascii=False)
-        now = time.time()
+        permanent_hit = False
+        new_terminals: list[tuple[str, str, int]] = []
+        tried = False
         for rid, rtype in ((chat_id, "chat_id"), (fallback_open_id, "open_id")):
             if not rid:
                 continue
-            until = ctx.metrics.unreachable_until(rid)
-            if until > now:
-                # 终态未到期：不再向同一死地址发请求，也不再打 WARNING
-                log.debug(f"[{ctx.name}] send_card_raw_to_chat({rtype}) skipped: "
-                          f"receive_id={rid} unreachable until "
-                          f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(until))}")
+            if self._skip_backoff(ctx, "send_card_raw_to_chat", rtype, rid):
                 continue
             token = await self._ensure_token(ctx)
             if not token:
@@ -567,6 +601,7 @@ class FeishuAsync:
             url = f"{FEISHU_BASE}/im/v1/messages?receive_id_type={rtype}"
             payload = {"receive_id": rid, "msg_type": "interactive", "content": content}
             headers = {"Authorization": f"Bearer {token}"}
+            tried = True
             try:
                 async with session.post(url, json=payload, headers=headers) as resp:
                     data = await resp.json()
@@ -574,18 +609,28 @@ class FeishuAsync:
                     msg_id = (data.get("data") or {}).get("message_id", "")
                     if code == 0:
                         ctx.metrics.messages_sent += 1
-                        if ctx.metrics.clear_unreachable(rid):
-                            log.info(f"[{ctx.name}] send_card_raw_to_chat({rtype}) reachable again: "
-                                     f"receive_id={rid}")
+                        self._note_reachable(ctx, "send_card_raw_to_chat", rtype, rid)
                         log.info(f"[{ctx.name}] send_card_raw_to_chat({rtype}) ok: msg_id={msg_id}")
                         return msg_id or "ok"
-                    kind = self._record_send_failure(
-                        ctx, "send_card_raw_to_chat", rid, rtype, code, data.get("msg", ""))
-                    if kind == "unreachable" and code in FEISHU_USER_UNREACHABLE_CODES:
-                        break   # 用户级不可达：换 open_id 重发同一用户同样失败
+                    if self._record_send_failure(ctx, "send_card_raw_to_chat", rid, rtype,
+                                                 code, data.get("msg", "")):
+                        new_terminals.append((rtype, rid, code))
+                    if code in FEISHU_UNREACHABLE_CODES:
+                        permanent_hit = True
+                        if code in FEISHU_USER_UNREACHABLE_CODES:
+                            # 用户级不可达：同一用户的 open_id 同样死，静默写终态免下次重发
+                            if fallback_open_id and fallback_open_id != rid:
+                                ctx.metrics.record_unreachable(
+                                    fallback_open_id, code, FEISHU_UNREACHABLE_CODES[code],
+                                    FEISHU_UNREACHABLE_BACKOFF_SECONDS)
+                            break
             except Exception as e:  # noqa: BLE001 - 逐通道回落，最后返回空
-                ctx.metrics.messages_failed += 1
                 log.warning(f"[{ctx.name}] send_card_raw_to_chat({rtype}) error: {e}")
+        if tried:
+            ctx.metrics.messages_failed += 1
+            if permanent_hit:
+                self._note_delivery_unreachable(ctx, "send_card_raw_to_chat", new_terminals,
+                                                on_unreachable)
         return ""
 
     async def send_text_to_user(self, ctx: BotContext, open_id: str, text: str) -> str:

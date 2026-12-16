@@ -39,8 +39,8 @@ class EngineMetrics:
     messages_received: int = 0
     messages_sent: int = 0
     messages_failed: int = 0
-    # Issue #6710：收件人永久不可达（飞书 230013/230002/230001）按投递尝试计数，
-    # 与 messages_failed 同口径，区分「发不出去」与「这个地址已经死」
+    # 收件人永久不可达（飞书 230013/230002/230001）计数：一次投递终局不可达计一次，
+    # 与 bot 侧同口径，区分「这次发不出去」与「这个地址已经死」
     messages_unreachable: int = 0
     messages_degraded: int = 0
     reconnects: int = 0
