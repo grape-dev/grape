@@ -101,6 +101,31 @@ check('凭据齐备时历史流程态不再亮信标（列表与工作台结论�
   assert.ok(!/PARTIAL/.test(gate), '齐备行不得再被 partial 点亮');
 });
 
+check('凭据齐备时信标行为上不亮（函数实跑，不只结构断言）', function () {
+  // 结构断言挡不住逻辑写反：这里把 isHalfHosted 抠出来在沙箱里真跑一遍。
+  const body = funcBody(VIEW, 'isHalfHosted');
+  const stub = [
+    "const CREDENTIAL_HOST_STATUS={MISSING:'credential_missing',PARTIAL:'partial',",
+    "WEBHOOK_PENDING:'webhook_pending',ADMIN_REQUIRED:'admin_required'};",
+    'function isManaged(){return true}',
+    'function isCredentialInvalid(){return false}',
+    "function hostStatusOf(r){return r.host_status||''}",
+  ].join('\n');
+  const fn = new Function(stub + '\n' + body + '\nreturn isHalfHosted')();
+
+  const complete = {credential_complete: true, missing: []};
+  assert.strictEqual(fn({...complete, host_status: 'webhook_pending'}), false,
+    '凭据齐备 + 残留 webhook_pending 不得亮信标');
+  assert.strictEqual(fn({...complete, host_status: 'partial'}), false,
+    '凭据齐备 + 残留 partial 不得亮信标');
+  assert.strictEqual(fn({...complete, host_status: 'admin_required'}), true,
+    '凭据齐备 + 需人工授权仍要亮');
+  assert.strictEqual(fn({credential_complete: false, missing: ['webhook'],
+    host_status: 'webhook_pending'}), true, '真缺 webhook 仍要亮');
+  assert.strictEqual(fn({host_status: 'webhook_pending', credential_missing: true}), true,
+    '老接口（无 credential_complete）仍按旧口径亮');
+});
+
 check('设置页按缺失清单渲染', function () {
   assert.ok(/missingFields/.test(SETTINGS), '应消费 credential_missing_fields');
   assert.ok(SETTINGS.includes("t('settings.host.missing_title')"), '应显示缺失项标题');
