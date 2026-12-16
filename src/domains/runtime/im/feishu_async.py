@@ -42,6 +42,7 @@ WS_ENDPOINT_URL = "https://open.feishu.cn/callback/ws/endpoint"
 from src.domains.runtime.im.seen_store import (
     _SEEN_MSG_TTL,
     _cleanup_seen_msg_ids,
+    SEEN_FLUSH_INTERVAL_SECS,
     check_and_mark_seen,
     flush_seen_msg_ids,
 )
@@ -1174,7 +1175,7 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
     async def _periodic_seen_flush():
         # 后台批量把内存去重集的待写消息落库；热路径本身不逐条写。
         while ctx._running:
-            await asyncio.sleep(3)
+            await asyncio.sleep(SEEN_FLUSH_INTERVAL_SECS)
             if ctx._running:
                 await asyncio.to_thread(flush_seen_msg_ids, ctx.app_id)
 
@@ -1398,7 +1399,7 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
     cleanup_task.cancel()
     seen_flush_task.cancel()
     # 收尾落一次待写，避免停机丢掉内存里已记下、尚未批量落库的消息。
-    flush_seen_msg_ids(ctx.app_id)
+    await asyncio.to_thread(flush_seen_msg_ids, ctx.app_id)
     log.info(f"[{ctx.name}] stopped")
 
 async def _safe_handle(ctx: BotContext, api: FeishuAsync,

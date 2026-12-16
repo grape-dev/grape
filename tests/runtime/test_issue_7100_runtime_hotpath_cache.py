@@ -267,3 +267,22 @@ def test_seen_memory_set_bounded_evicts_oldest(_seen_app, monkeypatch):
     ids = list(seen_store._state(_seen_app).ids)
     assert len(ids) <= 3
     assert ids == ["m-2", "m-3", "m-4"], "超上界应淘汰最旧条目"
+
+
+def test_seen_cold_start_over_bound_evicts_oldest(_seen_app, monkeypatch):
+    """冷启动快照超上界：装载保留 seen_at 顺序，溢出一条时淘汰快照里最旧的。"""
+    from src.kernel.session_manager import db, db_lock
+    monkeypatch.setattr(seen_store, "_SEEN_MSG_MAX_LOAD", 3)
+    now = time.time()
+    with db_lock:
+        for i in range(5):   # m-4 最新，m-0 最旧
+            db.cursor().execute(
+                "INSERT OR IGNORE INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
+                (_seen_app, f"m-{i}", now + i))
+        db.commit()
+
+    # 首条触发冷启动装载最近 3 条（m-2/m-3/m-4）→ 记 m-5 溢出淘汰 m-2。
+    assert seen_store.check_and_mark_seen(_seen_app, "m-5") is True
+
+    ids = list(seen_store._state(_seen_app).ids)
+    assert ids == ["m-3", "m-4", "m-5"], "冷启动快照须保留旧→新顺序，淘汰最旧而非任意"

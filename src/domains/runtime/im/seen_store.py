@@ -12,10 +12,13 @@ db, db_lock = db_pair("runtime")
 
 _SEEN_MSG_TTL = 86400 * 2
 _SEEN_MSG_MAX_LOAD = 2000
+# 后台批量落库节拍（秒）：WS 引擎与 legacy BotManager 共用，热路径只入队不逐条写。
+SEEN_FLUSH_INTERVAL_SECS = 3.0
 _cutoff = None
 
 
-def _load_seen_msg_ids(app_id: str) -> set:
+def _load_seen_msg_ids(app_id: str) -> list:
+    """按 seen_at 从新到旧返回该 app 的最近去重消息（顺序供淘汰判定）。"""
     try:
         cutoff = time.time() - _SEEN_MSG_TTL
         with db_lock:
@@ -24,9 +27,9 @@ def _load_seen_msg_ids(app_id: str) -> set:
                 "SELECT message_id FROM bot_seen_messages WHERE app_id=? AND seen_at>? "
                 "ORDER BY seen_at DESC LIMIT ?",
                 (app_id, cutoff, _SEEN_MSG_MAX_LOAD))
-            return {r[0] for r in c.fetchall()}
+            return [r[0] for r in c.fetchall()]
     except Exception:
-        return set()
+        return []
 
 
 def _persist_seen_msg_id(app_id: str, message_id: str) -> None:
@@ -92,7 +95,8 @@ def _ensure_loaded(app_id: str) -> _SeenState:
     ids = _load_seen_msg_ids(app_id)
     with _STATE_LOCK:
         if not st.loaded:
-            st.ids = OrderedDict((mid, None) for mid in ids)
+            # 装载按新→旧返回；反转成旧→新，使超上界时 popitem(last=False) 淘汰最旧。
+            st.ids = OrderedDict((mid, None) for mid in reversed(ids))
             st.loaded = True
     return st
 
