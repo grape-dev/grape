@@ -347,6 +347,7 @@ jobs:
         # 其余失败原样上抛）原先只在本地跑过，这里与上面同一批登记。
         run: |
           python -m pytest -q tests/mgmt/test_issue_7037_half_hosted_authorization.py \
+                            tests/mgmt/test_issue_7037_reconcile_terminal_items.py \
                             tests/api/test_issue_7037_credential_dispatch_gate.py
       - name: Autopilot no-progress stall regression (issue #3741)
         # PR #2160 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
