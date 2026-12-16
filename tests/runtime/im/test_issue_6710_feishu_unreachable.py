@@ -1,15 +1,11 @@
 """飞书卡片发送永久不可达的分类、指标与长退避（Issue #6710）。
 
-现象：`send_card_raw_to_chat` 对 230013（Bot has NO availability to this user）等
-永久不可达错误码只记 WARNING，按卡片发送频次反复重试（实测 20 条/小时），
-且非 0 code 不计 `messages_failed`、收件人无终态无升级。
-
-本测试锁死：
-- 永久不可达写 (bot, receive_id) 终态，每个收件人只有一条 ERROR、没有 WARNING；
-- 退避期内不再发请求；
-- 非 0 code 都计入 `messages_failed`，不可达额外计入 `messages_unreachable`；
-- 230013 是用户级（不再换 open_id 重发），230002/230001 是 id 级（保留换 id 回落）；
-- 发送成功即清除终态。
+契约（`send_card_raw_to_chat` / `send_card_to_chat`）：
+- 230013/230002/230001 是永久不可达：对该 `receive_id` 写终态并进入 6h 退避，
+  期间不再向该地址发请求、打 DEBUG；
+- 一次投递按终局计数：回落成功的投递不计 `messages_failed` / `messages_unreachable`，
+  回落失败才计一次，并对本次新写终态的收件人各打一条 ERROR；
+- 230013 用户级不再换 open_id 重发；230002/230001 id 级保留换 id 回落。
 """
 import logging
 import os
@@ -140,9 +136,9 @@ async def test_transient_code_counts_failed_and_still_falls_back(monkeypatch, ca
                                                fallback_open_id="ou_user_1")
 
     assert sent == ""
-    # 瞬时错误保留两条通道回落
+    # 瞬时错误保留两条通道回落；一次投递只计一次 messages_failed
     assert len(session.calls) == 2
-    assert ctx.metrics.messages_failed == 2
+    assert ctx.metrics.messages_failed == 1
     assert ctx.metrics.messages_unreachable == 0
     assert ctx.metrics.unreachable_targets == {}
     assert [r for r in caplog.records if r.levelno == logging.ERROR] == []
@@ -161,8 +157,10 @@ async def test_id_level_unreachable_still_tries_other_id_type(monkeypatch):
     assert sent == "om_open_id"
     assert len(session.calls) == 2
     assert "receive_id_type=open_id" in session.calls[1]["url"]
+    # chat_id 已死：记终态供后续退避，但本次投递回落成功 → 不计失败/不可达
     assert "oc_chat_1" in ctx.metrics.unreachable_targets
-    assert ctx.metrics.messages_unreachable == 1
+    assert ctx.metrics.messages_unreachable == 0
+    assert ctx.metrics.messages_failed == 0
     assert ctx.metrics.messages_sent == 1
 
 
@@ -170,9 +168,10 @@ async def test_success_clears_terminal_record(monkeypatch):
     session = _Session({"code": 0, "data": {"message_id": "om_x"}})
     api = _api(monkeypatch, session)
     ctx = _ctx()
-    ctx.metrics.record_unreachable("oc_chat_1", 230013, "bot_no_availability",
-                                   feishu_async.FEISHU_UNREACHABLE_BACKOFF_SECONDS,
-                                   now=time.time() - 2 * feishu_async.FEISHU_UNREACHABLE_BACKOFF_SECONDS)
+    expired = time.time() - feishu_async.FEISHU_UNREACHABLE_BACKOFF_SECONDS
+    ctx.metrics.unreachable_targets["oc_chat_1"] = {
+        "code": 230013, "reason": "bot_no_availability",
+        "at": expired, "until": expired + 60}
     assert ctx.metrics.unreachable_targets
 
     sent = await api.send_card_raw_to_chat(ctx, "oc_chat_1", CARD)
@@ -217,11 +216,74 @@ async def test_card_to_chat_user_unreachable_is_terminal(monkeypatch, caplog):
     assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
 
 
+async def test_card_to_chat_230001_without_fallback_is_terminal(monkeypatch, caplog):
+    """无 open_id 可回落时，230001 就是永久不可达：写终态、计不可达、一条 ERROR。"""
+    session = _Session({"code": 230001, "msg": "invalid receive_id"})
+    api = _api(monkeypatch, session)
+    ctx = _ctx()
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        sent = await api.send_card_to_chat(ctx, "oc_p2p", "hello")
+        second = await api.send_card_to_chat(ctx, "oc_p2p", "again")
+
+    assert sent == "" and second == ""
+    assert len(session.calls) == 1     # 终态退避：第二次零请求
+    record = ctx.metrics.unreachable_targets["oc_p2p"]
+    assert record["code"] == 230001
+    assert ctx.metrics.messages_failed == 1
+    assert ctx.metrics.messages_unreachable == 1
+    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
+
+
+async def test_card_to_chat_230001_fallback_also_fails_is_terminal(monkeypatch, caplog):
+    """回落 open_id 仍 230001：终态写在 open_id，之后不再向 open_id 发请求。"""
+    session = _Session({"code": 230001, "msg": "invalid receive_id"},
+                       {"code": 230001, "msg": "invalid receive_id"})
+    api = _api(monkeypatch, session)
+    ctx = _ctx()
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        sent = await api.send_card_to_chat(ctx, "oc_p2p", "hello", fallback_open_id="ou_user_1")
+        assert sent == ""
+        assert len(session.calls) == 2
+        second = await api.send_card_to_chat(ctx, "oc_p2p", "again", fallback_open_id="ou_user_1")
+
+    assert second == ""
+    # 第二次只重试 chat_id（230001 由回落接住），open_id 在退避中不再被请求
+    assert len(session.calls) == 3
+    assert "receive_id_type=chat_id" in session.calls[2]["url"]
+    assert "ou_user_1" in ctx.metrics.unreachable_targets
+    assert ctx.metrics.unreachable_targets["ou_user_1"]["code"] == 230001
+    assert ctx.metrics.messages_unreachable == 1
+    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
+
+
+async def test_card_to_chat_multipart_later_part_unreachable_counts(monkeypatch, caplog):
+    """多段卡片后续段失败：返回非空首段 msg_id，但仍按一次投递计不可达。"""
+    text = "\n".join(["z" * 600 for _ in range(11)])     # 切成 2 段
+    session = _Session({"code": 0, "data": {"message_id": "om_p1"}},
+                       {"code": 230013, "msg": "Bot has NO availability to this user"})
+    api = _api(monkeypatch, session)
+    ctx = _ctx()
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        sent = await api.send_card_to_chat(ctx, "oc_chat_1", text)
+
+    assert sent == "om_p1"                # 首段已送达
+    assert len(session.calls) == 2
+    assert ctx.metrics.messages_sent == 1
+    assert ctx.metrics.messages_failed == 1
+    assert ctx.metrics.messages_unreachable == 1
+    assert ctx.metrics.unreachable_targets["oc_chat_1"]["code"] == 230013
+    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
+
+
 def test_manager_health_exposes_unreachable():
     manager = BotManager()
     ctx = _ctx()
     ctx.metrics.record_unreachable("oc_chat_1", 230013, "bot_no_availability",
                                    feishu_async.FEISHU_UNREACHABLE_BACKOFF_SECONDS)
+    ctx.metrics.note_unreachable()
     manager._bots["app"] = ctx
 
     health = manager.health_check()
