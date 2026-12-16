@@ -230,6 +230,33 @@ def test_terminal_complete_corrects_event_started_at_to_task_started():
     assert ev[2] == 900
 
 
+def test_terminal_complete_corrects_dispatch_started_at_in_production_formats():
+    # 生产写入形态：created_at 走 DDL 默认值（无时区、空格分隔），started_at 走
+    # datetime.now(utc).isoformat()（带 +00:00）。两列原串永不相等，校正必须
+    # 归一后按时间比较，否则派发时已写入非空的 started_at 不会被校正。
+    dispatch_naive = (datetime.now(timezone.utc) - timedelta(seconds=1000)
+                      ).strftime("%Y-%m-%d %H:%M:%S")
+    dispatch_iso = _iso(1000)
+    task_started = _iso(900)
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO events (seq, repo_key, issue_id, event_type, "
+            "agent_type, status, created_at, started_at, duration) "
+            "VALUES (?,?,?,?,?,?,?,?,NULL)",
+            (SEQ_BASE + 4, REPO, "#4471", "a2a_event", "coding", "running",
+             dispatch_naive, dispatch_iso))
+        db.commit()
+    _mk_task("t_4471_j", status="running", seconds_ago=1000, started_at=task_started,
+             event_seq=SEQ_BASE + 4)
+    from src.domains.runtime.event_store import update_event_complete
+    update_event_complete(SEQ_BASE + 4, "completed", exit_code=0, duration=900,
+                          completed_at=_iso(0), result="done", task_id="t_4471_j")
+    ev = _event_row(SEQ_BASE + 4)
+    assert ev[1] == task_started                 # 派发时刻被校正为任务真实启动时刻
+    assert ev[2] == 900
+
+
 def test_terminal_complete_keeps_existing_started_at_when_already_distinct():
     task_started = _iso(500)
     event_started = _iso(900)                   # 事件侧已有独立起点（旧实现写入）

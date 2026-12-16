@@ -8018,8 +8018,10 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
                 no_session_timeout_seconds=int(no_session_timeout_seconds),
                 serialized=bool(holder))
             if holder is None:
-                # 占槽判定不可得（瞬时 DB 错误）：面板不把它画成越界，与 sweeper/告警同口径。
+                # 占槽判定不可得（瞬时 DB 错误）：面板不把它画成越界，与 sweeper/告警同口径；
+                # 同一「不可判」事实只留一种表达（与 probe_waiting_claim 一致，phase 置空）。
                 breached = False
+                phase = None
             timeline = build_timeline(
                 created_at=created_at, serial_wait_since=serial_wait_since,
                 task_started_at=started_at,

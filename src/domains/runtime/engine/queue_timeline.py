@@ -129,8 +129,13 @@ def build_timeline(*, created_at: Any = "", serial_wait_since: Any = "",
             estimated = True
 
     baseline_epoch = queue_baseline_epoch(created_at, serial_wait_since)
+    _baseline_estimated = False
     if baseline_epoch is None:
         baseline_epoch = parse_epoch(event_started_at)
+        if baseline_epoch is not None:
+            # 与 enqueued/started 的历史回退一致：事件侧回退值是估算，不得伪装成实测。
+            _baseline_estimated = True
+            estimated = True
 
     session_epoch = parse_epoch(first_message_at)
 
@@ -169,7 +174,8 @@ def build_timeline(*, created_at: Any = "", serial_wait_since: Any = "",
         "sources": {
             "enqueued_at": "agent_tasks.created_at" if parse_epoch(created_at) is not None
             else ("events.started_at" if enqueued_epoch is not None else "missing"),
-            "queue_baseline_at": "max(created_at, serial_wait_since)"
+            "queue_baseline_at": ("events.started_at" if _baseline_estimated
+                                  else "max(created_at, serial_wait_since)")
             if baseline_epoch is not None else "missing",
             "claimed_at": "not_instrumented",
             "session_created_at": "task_messages.min(created_at)" if session_epoch is not None

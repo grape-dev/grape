@@ -33,12 +33,12 @@ from src.domains.runtime.engine.queue_timeline import (
     PHASE_CLAIMED_NO_SESSION,
     PHASE_SERIAL_SESSION,
     PHASE_WAITING_CLAIM,
+    DEFAULT_NO_SESSION_TIMEOUT_SECONDS,
+    DEFAULT_WAIT_TIMEOUT_SECONDS as DEFAULT_TIMEOUT_SECONDS,
     classify_waiting_phase,
     queue_baseline_epoch,
 )
 
-DEFAULT_TIMEOUT_SECONDS = 900
-DEFAULT_NO_SESSION_TIMEOUT_SECONDS = 600
 DEFAULT_MIN_AGE_SECONDS = 120
 
 SIGNAL_MARKER = "waiting_claim_signal_at="

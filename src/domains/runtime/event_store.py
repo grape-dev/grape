@@ -3644,8 +3644,25 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                 _task_started_at = (_task_t[0] if _task_t else "") or ""
                                 _ev_started = (_ev_times[0] if _ev_times else "") or ""
                                 _ev_created = (_ev_times[1] if _ev_times else "") or ""
-                                if _task_started_at and (not _ev_started
-                                                         or _ev_started == _ev_created):
+                                _needs_correction = False
+                                if _task_started_at:
+                                    # created_at 走 DDL 默认值（MySQL CST 墙钟 / SQLite UTC，
+                                    # 均无时区），started_at 走 datetime.now(utc).isoformat()
+                                    # （带 +00:00）；原始字符串等值永不成立，故归一后比较：
+                                    # 事件 started_at 与 created_at 同一时刻即视为「派发时刻」
+                                    # （容差覆盖秒级截断与微秒差），否则视为已独立记录，不动。
+                                    _needs_correction = not _ev_started
+                                    if not _needs_correction:
+                                        try:
+                                            from datetime import datetime as _dt_cls
+                                            _ev_ep = _dt_cls.fromisoformat(
+                                                normalize_event_time(_ev_started)).timestamp()
+                                            _created_ep = _dt_cls.fromisoformat(
+                                                normalize_event_time(_ev_created)).timestamp()
+                                            _needs_correction = abs(_ev_ep - _created_ep) <= 1.0
+                                        except (ValueError, TypeError):
+                                            _needs_correction = (_ev_started == _ev_created)
+                                if _needs_correction:
                                     _started_sql = ", started_at=?"
                                     _started_param = (_task_started_at,)
                             except Exception as _se:  # noqa: BLE001 - 校正失败不阻断终态写
