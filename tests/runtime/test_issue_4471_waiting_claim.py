@@ -14,6 +14,7 @@ import contextlib
 import pytest
 
 from src.kernel.session_manager import db, db_lock
+from src.kernel.task_states import ACTIVE_TASK_STATUSES, SLOT_OCCUPYING_TASK_STATUSES
 from src.domains.runtime.engine import waiting_claim as wc
 from src.domains.runtime import public as rt_public
 
@@ -32,7 +33,8 @@ def _clean():
         c.execute("DELETE FROM agent_tasks WHERE id LIKE 't_4471%'")
         c.execute("DELETE FROM task_messages WHERE task_id LIKE 't_4471%'")
         c.execute(f"DELETE FROM events WHERE seq BETWEEN {SEQ_BASE} AND {SEQ_BASE + 20}")
-        c.execute("DELETE FROM agent_runtimes WHERE id IN (447101, 447102, 447201, 447202)")
+        c.execute("DELETE FROM agent_runtimes WHERE id IN (447101, 447102, 447103, "
+                  "447201, 447202)")
         c.execute("DELETE FROM runtime_credentials WHERE id IN (447201, 447202)")
         db.commit()
 
@@ -334,6 +336,40 @@ def test_queue_triage_counts_terminal_vocabulary_for_idle(terminal_status):
                                  wait_threshold_seconds=900, idle_threshold_seconds=900)
     assert 447102 in {r["runtime_id"] for r in out["idle_runtimes"]}
     assert f"t_4471_{terminal_status}_wait" in out["waiting_while_idle"]
+
+
+@pytest.mark.parametrize("active_status", list(ACTIVE_TASK_STATUSES))
+def test_queue_triage_inflight_follows_shared_slot_vocabulary(active_status):
+    """REQ-D14 回归：面板在飞计数与认领侧空槽判定同源（kernel 的占槽集合）。
+
+    queued 尚未占槽，其余活动态都算占槽。面板若另起一套派生（或把 queued 计入），
+    有在飞任务的引擎就会被画成空闲，waiting_while_idle 随之误报；本用例按活动态
+    词表逐项钉住面板口径。
+    """
+    now = datetime.now(timezone.utc).timestamp()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO agent_runtimes (id, name, display_name, credential_id, "
+            "status, healthy, repo_key) VALUES (447103, 'eng-4471-slot', 'eng-4471-slot', 0, "
+            "'online', 1, '')")
+        db.commit()
+    _mk_task("t_4471_slot_done", status="completed", seconds_ago=7200, runtime_id=447103)
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE agent_tasks SET completed_at=? WHERE id='t_4471_slot_done'",
+                  (_iso(7200),))
+        db.commit()
+    _mk_task(f"t_4471_slot_{active_status}", status=active_status,
+             seconds_ago=600, runtime_id=447103)
+
+    out = rt_public.queue_triage(repo_keys=[REPO], now=now,
+                                 wait_threshold_seconds=900, idle_threshold_seconds=900)
+    _idle = {r["runtime_id"] for r in out["idle_runtimes"]}
+    if active_status in SLOT_OCCUPYING_TASK_STATUSES:
+        assert 447103 not in _idle
+    else:
+        assert 447103 in _idle
 
 
 def test_queue_triage_empty_repo_keys_returns_empty():

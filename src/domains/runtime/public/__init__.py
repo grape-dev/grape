@@ -7932,7 +7932,9 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
     )
     from src.domains.runtime.engine.waiting_claim import serial_holder
     from src.kernel.org_scope import normalize_org_id as _norm_org
-    from src.kernel.task_states import ACTIVE_TASK_STATUSES, TERMINAL_TASK_STATUSES
+    from src.kernel.task_states import (
+        SLOT_OCCUPYING_TASK_STATUSES, TERMINAL_TASK_STATUSES,
+    )
 
     _now = _time.time() if now is None else float(now)
     _keys = [str(k) for k in (repo_keys or []) if str(k or "").strip()]
@@ -8075,8 +8077,9 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
         _rids = [int(r[0]) for r in (_runtimes or []) if r and r[0] is not None]
         _inflight: dict[int, int] = {}
         _last_done: dict[int, str] = {}
-        # 在飞 = 已占用并发槽的活动态；queued 尚未占槽（同 engine.service._SLOT_OCCUPYING_STATUSES）。
-        _inflight_statuses = tuple(s for s in ACTIVE_TASK_STATUSES if s != "queued")
+        # 在飞 = 已占用并发槽的活动态；queued 尚未占槽。与认领侧空槽判定同源
+        # （kernel.task_states.SLOT_OCCUPYING_TASK_STATUSES）。
+        _inflight_statuses = SLOT_OCCUPYING_TASK_STATUSES
         _terminal_statuses = TERMINAL_TASK_STATUSES
         if _rids:
             _rph = ",".join("?" * len(_rids))

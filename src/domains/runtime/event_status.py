@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from src.kernel.task_states import SLOT_OCCUPYING_TASK_STATUSES
 from src.kernel.time_utils import normalize_event_time
 
 EVENT_STATUS_SOURCE = "events.status"
@@ -15,7 +16,8 @@ TASK_STATUS_SOURCE = "agent_tasks.status"
 
 _TERMINAL_EVENT_STATUSES = frozenset({"completed", "failed", "cancelled", "superseded"})
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "timeout_failed", "cancelled"})
-_ACTIVE_TASK_STATUSES = frozenset({"running", "dispatched", "pending_self_report"})
+# 已占槽的活动态：这些状态的「最近更新时刻」取 started_at，queued 取 created_at。
+_SLOT_OCCUPYING_STATUSES = frozenset(SLOT_OCCUPYING_TASK_STATUSES)
 
 # SQLite 单语句绑定变量上限默认 999：超长 seq 集合分片查询，避免一次 IN 撑爆；
 # 分片仍按批一次查询，不是逐条 loop。
@@ -62,7 +64,7 @@ def _event_status_updated_at(status, created_at, started_at, completed_at) -> st
 def _task_status_updated_at(status, created_at, started_at, completed_at) -> str:
     if status in _TERMINAL_TASK_STATUSES:
         return completed_at or started_at or created_at or ""
-    if status in _ACTIVE_TASK_STATUSES:
+    if status in _SLOT_OCCUPYING_STATUSES:
         return started_at or created_at or completed_at or ""
     return created_at or started_at or completed_at or ""
 
