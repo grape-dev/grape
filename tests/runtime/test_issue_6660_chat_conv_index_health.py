@@ -42,3 +42,46 @@ def test_sqlite_is_skipped_not_reported_unhealthy():
     assert report["backend"] == "sqlite"
     assert report["state"] == h.STATE_SKIPPED
     assert report["healthy"] is None
+
+
+class _FakeCur:
+    def __init__(self, cols, has_col):
+        self._cols, self._has_col = cols, has_col
+
+    def execute(self, sql, params=()):
+        # 两条查询共用同一游标：索引列序 / 生成列计数各一次
+        self._sql = sql
+
+    def fetchall(self):
+        return [(c,) for c in self._cols]
+
+    def fetchone(self):
+        return (1 if self._has_col else 0,)
+
+
+class _FakeConn:
+    def __init__(self, cols, has_col):
+        self._cur = _FakeCur(cols, has_col)
+
+    def cursor(self):
+        return self._cur
+
+
+def _mysql(monkeypatch, cols, has_col):
+    from src.kernel import session_manager as sm
+    monkeypatch.setattr(sm, "_is_mysql_backend", lambda: True)
+    return h.check_chat_conv_index_health(_FakeConn(cols, has_col))
+
+
+def test_mysql_legacy_index_is_reported_unhealthy(monkeypatch):
+    """MySQL 读取路径（CI 不连 MySQL）：读到的旧四列索引必须判不健康且不抛异常。"""
+    report = _mysql(monkeypatch, ["user_id", "repo_key", "issue_number", "conv_type"], True)
+    assert report["backend"] == "mysql"
+    assert report["state"] == h.STATE_LEGACY_FULL_UNIQUE
+    assert report["healthy"] is False
+
+
+def test_mysql_expected_index_is_reported_healthy(monkeypatch):
+    report = _mysql(monkeypatch, ["conv_dedupe_key"], True)
+    assert report["state"] == h.STATE_OK
+    assert report["healthy"] is True
