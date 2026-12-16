@@ -13,13 +13,17 @@
 
 1. `feishu_async.py`
    - 模块常量 `FEISHU_UNREACHABLE_CODES`（code → reason）、`FEISHU_USER_UNREACHABLE_CODES`、`FEISHU_UNREACHABLE_BACKOFF_SECONDS`（6h）。
-   - `BotMetrics` 新增 `messages_unreachable`、`unreachable_targets`（`receive_id -> {code, reason, at, until}`）与 `record_unreachable` / `unreachable_until` / `clear_unreachable`；`to_dict` 带出。
-   - `FeishuAsync._record_send_failure`：非 0 code 统一记账（`messages_failed` / `last_error` / 分类 / 首次终态写 `ERROR`），返回 reason，瞬时错误沿用 `WARNING`。
-   - `send_card_raw_to_chat`：入口按终态退避跳过同一 `receive_id`（不再发请求、不再打 WARNING）；230013 终止整次调用，其它 code 继续换 id 类型；成功清除终态。
-   - `send_card_to_chat`：复用同一记账函数，成功清除终态。
+   - `BotMetrics` 新增 `messages_unreachable`、`unreachable_targets`（`receive_id -> {code, reason, at, until}`）与 `record_unreachable` / `note_unreachable` / `unreachable_until` / `clear_unreachable`；`to_dict` 带出。`record_unreachable` 只写终态与退避，不计数。
+   - `FeishuAsync._record_send_failure`：单腿失败记账（永久码写终态、瞬时报 WARNING），是否计指标与 ERROR 由整次投递的终局统一裁决。
+   - `send_card_raw_to_chat` / `send_card_to_chat`：逐腿 `_skip_backoff`（终态未到期跳过、打 DEBUG）；成功即清终态；整次投递失败计一次 `messages_failed`，终局不可达再计一次 `messages_unreachable` 并对本次新写终态的收件人各打一条 ERROR；回落成功不计失败/不可达、不发 ERROR；230013 用户级把同一投递的 `fallback_open_id` 一并写终态。
+   - `send_card_to_chat`：chat_id 230001 且可回落时改投 open_id（chat_id 不算终态），回落后仍 230001 才在 open_id 写终态；无回落时 230001 即终态。
    - `health_check` 增加 `total_messages_unreachable` 与 `unreachable_targets`（按 bot）。
 2. `engine/metrics.py`：`messages_unreachable` 字段、`record_unreachable()`、`snapshot()` 的 `total_messages_unreachable`。
-3. `engine_wiring.py`：`_send_card` 在 raw/`send_card_to_chat` 返回空时，若 `ctx.metrics.unreachable_targets` 命中所用 `receive_id`，计入引擎侧 `messages_unreachable`（按投递尝试计，与 `messages_failed` 同口径）。
+3. `engine_wiring.py`：`_send_card` 调 sender 时传 `on_unreachable=engine._metrics.record_unreachable`，由 sender 在投递终局回调，引擎按同一次投递计同一类，不再反读 sender 内部 `unreachable_targets`。
+
+## 终态存储口径
+
+终态与计数仅存 `BotMetrics`（进程内存），进程重启归零、退避重新累积；不新增 `chat_unreachable` 表（见 spec「计数与存储口径」）。
 
 ## 测试 seam
 
