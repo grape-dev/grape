@@ -3575,6 +3575,19 @@ def get_repo_vcs_role(owner: str, repo: str,
     except Exception:  # noqa: BLE001
         login = ""
     if not login:
+        try:
+            from src.domains.mgmt.user import repo_manager as _rm
+
+            if prov == "github":
+                me = _rm._github_req("GET", "https://api.github.com/user", token)
+            elif prov == "gitee":
+                me = _rm._req("GET", "https://gitee.com/api/v5/user", token)
+            else:
+                me = _rm._req("GET", _rm.API_BASE + "/user", token)
+            login = str((me or {}).get("login") or (me or {}).get("username") or "")
+        except Exception:  # noqa: BLE001
+            login = ""
+    if not login:
         return {"provider": prov, "vcs_role": "unknown", "vcs_permission": "unknown",
                 "vcs_status": "unknown", "reason": "NO_PROVIDER_LOGIN"}
     try:
