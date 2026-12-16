@@ -3560,20 +3560,28 @@ def get_repo_vcs_role(owner: str, repo: str,
     prov = str(provider or "").lower() or (repo_key.split(":", 1)[0] if ":" in repo_key else "gitcode")
     check_repo_access(user, repo_key)
     uid = str(user.get("id") or "")
-    token = user_db.get_user_platform_token(uid, prov)
-    if not token:
-        return {"provider": prov, "vcs_role": "none", "vcs_permission": "none",
-                "vcs_status": "none", "reason": "NO_USER_CREDENTIAL"}
+    identity = None
     login = ""
     try:
         from src.domains.mgmt.auth.grape_account_db import get_user_identities_with_tokens
 
         for ident in get_user_identities_with_tokens(uid):
             if str(ident.get("provider") or "").lower() == prov:
+                identity = ident
                 login = str(ident.get("external_login") or ident.get("username") or "")
                 break
     except Exception:  # noqa: BLE001
-        login = ""
+        identity = None
+    token = user_db.get_user_platform_token(uid, prov)
+    if not token and identity:
+        token = str(identity.get("access_token") or "")
+    if not token:
+        # 有 provider 身份但 token 解不开（key 轮换/迁移）≠ 没授权；不能显示未授权。
+        if identity:
+            return {"provider": prov, "vcs_role": "unknown", "vcs_permission": "unknown",
+                    "vcs_status": "unknown", "reason": "CREDENTIAL_UNREADABLE"}
+        return {"provider": prov, "vcs_role": "none", "vcs_permission": "none",
+                "vcs_status": "none", "reason": "NO_USER_CREDENTIAL"}
     if not login:
         try:
             from src.domains.mgmt.user import repo_manager as _rm
@@ -3590,6 +3598,9 @@ def get_repo_vcs_role(owner: str, repo: str,
     if not login:
         return {"provider": prov, "vcs_role": "unknown", "vcs_permission": "unknown",
                 "vcs_status": "unknown", "reason": "NO_PROVIDER_LOGIN"}
+    if owner.lower() == login.lower():
+        return {"provider": prov, "vcs_role": "admin", "vcs_permission": "write",
+                "vcs_status": "known", "reason": "REPO_OWNER"}
     try:
         from src.domains.mgmt.user import repo_manager as _rm
 
