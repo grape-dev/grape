@@ -3570,7 +3570,7 @@ def get_repo_vcs_role(owner: str, repo: str,
 
         for ident in get_user_identities_with_tokens(uid):
             if str(ident.get("provider") or "").lower() == prov:
-                login = str(ident.get("username") or "")
+                login = str(ident.get("external_login") or ident.get("username") or "")
                 break
     except Exception:  # noqa: BLE001
         login = ""
