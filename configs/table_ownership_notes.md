@@ -134,6 +134,25 @@ SQL 会打到错误的库，得到 `ERROR 1146 (table doesn't exist)`，而这�
 | `grape_t_plugin_call_logs` | **mgmt**（不变） | insight（`src/domains/insight/observability/plugin_audit.py`，经 `db_registry` 的 mgmt 域路由连接读/写） | mgmt | `src/api/db_setup.py` `_NEW_TABLES`（mgmt 进程建表） |
 
 依据：审计行由 mgmt 的 `plugin_exec.py::_audit` 产出（数据产出方优先，归属保持 mgmt）；
-insight 观测模块分库后进程库里无此表（读/写恒 1146 被吞成空结果）。views 段声明
-insight 只读视图是部署侧同步视图（`sync_domain_views.py`）的依据；代码侧统一走
-`db_registry.cursor_for("mgmt")` 域路由连接，mgmt 连接不可用时告警短路、不回落进程库。
+insight 观测模块分库后进程库里无此表（读/写恒 1146 被吞成空结果）。代码侧统一走
+`db_registry.cursor_for("mgmt")` 域路由连接：表名裸写（域连接已绑定该库），mgmt 连接
+取不到时告警一次并短路，不回落进程库。归属只由 tables 段决定，views 段不参与归属判定。
+
+`views` 段登记 `insight` 只读视图的边界（本段只登记跨域读意图，不是任何脚本的输入）：
+
+- **建视图入口** = `scripts/domain_view_freshness.py --repair`。缺视图默认**不补建**，
+  只有列入 `--create-missing-tables`（仓内清单 `scripts/view_create_missing_allowlist.txt`，
+  本表已登记）才补建；且补建仍受实例本地 `docs/weekly-11/view-allowlist.txt`
+  （P0 只减不增，仓内被 gitignore）约束——实例未放行 `grape_prod_insight.grape_t_plugin_call_logs`
+  时 `--repair` 记 `DENY` 只报告。部署前须在实例清单里放行，否则 insight 库上不会出现该视图。
+- **`scripts/sync_domain_views.py` 不读 `views` 段**：它的表清单是硬编码
+  `DEFAULT_SYNC_TABLES` + `GRAPE_SYNC_TABLES`/`--tables`，owner 默认 `grape_runtime_db`；
+  它是手工应急工具（`docs/weekly-11/domain-view-and-ignore-pitfalls.md`），不是本表的部署入口。
+- **代码不依赖视图**：五处访问点都走域路由连接，视图只为 insight 库上的直连 SQL
+  （运维查询 / 报表）兜底；视图缺失不影响审计读/写，只影响这类直连 SQL。
+
+检查器盲区（不以它作归属合规证据）：`scripts/foreign_table_refs.py` 按
+`FROM/JOIN <字面表名>` 统计引用，本模块把表名放进 `_TABLE` 常量再拼进 f-string，正则不命中。
+基线 `docs/weekly-11/foreign-refs-allowlist.csv` 里本表还记着 `insight:10`，`--check` 输出的
+「10 → 0」是正则失效而非引用消失（去掉本段续跑输出逐字相同）。该表的跨域约束因此不靠该检查器，
+而靠「访问恒经 `db_registry` mgmt 域路由连接」这一约定（模块内 `_TABLE` 注释与本节）。

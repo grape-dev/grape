@@ -19,9 +19,14 @@
 
 - 表归属保持 **mgmt**（数据产出方 `plugin_exec.py::_audit` 在 mgmt，迁移归属需改账本+DDL，范围更大）。
 - `configs/table_ownership.json` 的 `views` 段新增 `"grape_t_plugin_call_logs": ["insight"]`
-  （部署侧 `sync_domain_views.py` 建跨库视图的依据；代码侧不依赖视图，直接域路由连接）。
-- 连接原语：`db_registry.cursor_for("mgmt")` + `connection_for("mgmt")` 的 qualifier
-  （单库/本域 → 进程主库；跨域有 DSN → 域连接；跨域缺 DSN → 抛 DomainUnavailable）。
+  （登记 insight 侧跨域只读视图，代码侧不依赖视图，直接域路由连接）。
+  建视图入口 = `scripts/domain_view_freshness.py --repair`：缺视图只补建
+  `--create-missing-tables scripts/view_create_missing_allowlist.txt` 里登记的表（本表已登记），
+  且仍受实例本地 `docs/weekly-11/view-allowlist.txt`（只减不增、仓内被 gitignore）约束。
+  `scripts/sync_domain_views.py` 不读 `views` 段（表清单硬编码 `DEFAULT_SYNC_TABLES` +
+  `GRAPE_SYNC_TABLES`/`--tables`），是手工应急工具，不是本表的部署入口。
+- 连接原语：`db_registry.cursor_for("mgmt")`（单库/本域 → 进程主库；跨域有 DSN → 域连接；
+  跨域缺 DSN → 抛 DomainUnavailable）。表名裸写（域连接已绑定该库，不带库前缀）。
 - mgmt 连接不可用 → 一次 warning（含 `conn_facts` 的 route/target_db）+ 短路本次调用，
   **禁止回落进程库**（回落 = 把 1146 吞成空统计，静默数据丢失）。
 
