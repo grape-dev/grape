@@ -502,7 +502,8 @@ log "Install dir: $INSTALL_DIR | Device: $DEVICE | Controller: $SERVER | Arch: $
 
 # ===== 1. 准备 Python >= 3.12 =====
 # 优先级（bundled-first-2026-11-20）：包内自带解释器（python-<arch>/ 分目录，standalone
-# 免编译）→ 系统 python3.12（>= 3.12 才可用）/python3 兜底。
+# 免编译）→ 系统 python3.13/python3.12（均需 >= 3.12）/python3 兜底，最新版本先试；
+# 与 scripts/install-pull.sh 的 _pick_system_python 同一候选序列（源级守卫比对两处）。
 # 理由：包内 wheels 是按捆绑解释器版本打的（当前 cp312），优先用系统 Python 时
 # ABI 对不上（3.11 装 cp312 轮子、3.14 装 cp312 轮子都失败），离线安装必回退在线。
 # 包内解释器要等第 3 步解压后才可用，故此处只做系统探测留作兜底。
