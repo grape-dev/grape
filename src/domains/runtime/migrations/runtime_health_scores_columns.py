@@ -8,7 +8,7 @@ failed_tasks_effective / last_failure_at / zero_delivery_tasks，但补列只登
 （#498 同源漂移，尚未爆）。
 
 三列一次覆盖：它们同属 read_score 的 SELECT 字段清单，只补一列会让下一次缺列
-继续 1054。新装库由 ``db_setup`` 的 CREATE TABLE 直接带列；存量库由本迁移补齐。
+继续 1054。新装库由 ``db_setup`` 的 CREATE TABLE 直接带列；存量库由迁移 202612150001 补齐。
 ``_ensure_column`` 对已存在列直接跳过（不做类型收敛/MODIFY，避免重建表）。
 
 类型口径：``last_failure_at`` 用 ``VARCHAR(64)``（对齐 ``env_probed_at`` 先例），
@@ -17,7 +17,7 @@ failed_tasks_effective / last_failure_at / zero_delivery_tasks，但补列只登
 （老轨 ALTER 是 nullable，两者语义差仅影响 NULL 容忍，不回溯改存量）。
 
 归属：``runtime_health_scores`` 归 runtime（configs/table_ownership.json），补列
-SQL 住本域 migrations 下（跨域守卫 P0-2）；注册由 ``src/api/db_setup.py`` 引导器做。
+SQL 住 runtime 域 migrations 下（跨域守卫 P0-2）；注册由 ``src/api/db_setup.py`` 引导器做。
 
 失败语义：非 owner 库（表缺失/跨库只读视图）抛 ``_NonOwnerObject`` → 执行器跳过
 不盖章（绝不 ALTER 视图库），由 runtime 库收敛后下次启动重试；补列失败抛出
@@ -77,11 +77,12 @@ def add_runtime_health_scores_columns(conn=None) -> None:
 
 def verify_runtime_health_scores_columns(conn=None) -> None:
     """后置校验：三列齐全才盖章；缺任意一列即抛错（不盖章，下次启动重试）。"""
+    from src.api import db_setup as ds
     from src.kernel.config import log
     from src.kernel.session_manager import db
 
     if conn is None:
-        conn = db
+        conn = ds._migration_conn("runtime", default=db)
     c = conn.cursor()
     _assert_owner_base_table(c)
     missing = [col for col, _ddl in COLUMNS if col not in _columns_of(c)]
