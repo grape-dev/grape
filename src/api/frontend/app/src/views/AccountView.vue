@@ -432,11 +432,10 @@
               {{ t('my_permissions_empty') }}
             </div>
             <template v-if="myPermissions.length">
-              <div v-if="myPermissionGroups.org.length" class="myperm-section">
-                {{ t('my_permissions_org') }}
-              </div>
+              <template v-for="(items, orgName) in myPermissionGroups.orgs" :key="orgName">
+              <div class="myperm-section">{{ orgName }}</div>
               <div
-                v-for="b in myPermissionGroups.org"
+                v-for="b in items"
                 :key="b.scope_ref + b.bundle_code"
                 class="ac__keyrow"
               >
@@ -444,18 +443,19 @@
                   <div class="ac__keyname">{{ b.bundle_name || b.bundle_code }}</div>
                 </div>
               </div>
-              <template v-for="(items, repo) in myPermissionGroups.repos" :key="repo">
-                <div class="myperm-section">{{ t('my_permissions_repo') }} · {{ repo }}</div>
-                <div
-                  v-for="b in items"
-                  :key="b.scope_ref + b.bundle_code"
-                  class="ac__keyrow"
-                >
-                  <div class="ac__flex1 ac__min0">
-                    <div class="ac__keyname">{{ b.bundle_name || b.bundle_code }}</div>
-                  </div>
+            </template>
+            <template v-for="(items, repo) in myPermissionGroups.repos" :key="repo">
+              <div class="myperm-section">{{ repo }}</div>
+              <div
+                v-for="b in items"
+                :key="b.scope_ref + b.bundle_code"
+                class="ac__keyrow"
+              >
+                <div class="ac__flex1 ac__min0">
+                  <div class="ac__keyname">{{ b.bundle_name || b.bundle_code }}</div>
                 </div>
-              </template>
+              </div>
+            </template>
             </template>
           </div>
         </template>
@@ -2338,7 +2338,7 @@ function openPermissionSettings() {
 }
 const myPermissions = ref([])
 const myPermissionGroups = computed(function () {
-  const org = []
+  const orgs = {}
   const repos = {}
   const seen = {}
   myPermissions.value.forEach(function (b) {
@@ -2348,13 +2348,16 @@ const myPermissionGroups = computed(function () {
     if (seen[key]) return
     seen[key] = true
     if (scope.indexOf('/repo:') >= 0) {
-      const repo = scope.split('/repo:')[1] || scope
-      ;(repos[repo] = repos[repo] || []).push(b)
+      const orgName = String(b.scope_org || '').trim()
+      const repo = String(b.scope_repo || scope.split('/repo:')[1] || scope)
+      const label = (orgName ? orgName + ' / ' : '') + repo
+      ;(repos[label] = repos[label] || []).push(b)
     } else {
-      org.push(b)
+      const label = String(b.scope_org || '').trim() || (scope === 'platform' ? '平台' : scope)
+      ;(orgs[label] = orgs[label] || []).push(b)
     }
   })
-  return { org: org, repos: repos }
+  return { orgs: orgs, repos: repos }
 })
 function loadMyPermissions() {
   tabLoading.value = true

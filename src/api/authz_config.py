@@ -331,6 +331,16 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
                 names[org_id] = {str(r.get("code") or ""): str(r.get("name_zh") or r.get("code") or "")
                                  for r in authz_local.list_roles(org_id)}
             b["bundle_name"] = names.get(org_id, {}).get(key[1], key[1])
+            b["scope_org"] = ""
+            b["scope_repo"] = ""
+            if org_id:
+                try:
+                    from src.domains.mgmt.user.org_db import get_org
+                    b["scope_org"] = str((get_org(org_id) or {}).get("name") or "")
+                except Exception:  # noqa: BLE001
+                    b["scope_org"] = ""
+                if "/repo:" in scope:
+                    b["scope_repo"] = scope.split("/repo:", 1)[1]
             items.append(b)
         return {"items": items}
 
