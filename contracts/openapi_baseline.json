@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 459,
-  "min_endpoint_count": 413,
+  "endpoint_count": 460,
+  "min_endpoint_count": 414,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Add _WorkspaceRepushBody schema with dry_run field to contract baseline",
-  "source_commit": "013d86e5c8"
+  "change_reason": "register sandbox-kill 409/kill_pending/already_killed + beta-apply verified-identities + idempotent credential delete; same-generation regen of all three contract artifacts (arch-gate C1)",
+  "source_commit": "06310e4ad"
 }
