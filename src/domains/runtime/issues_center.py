@@ -54,6 +54,12 @@ from src.domains.runtime.im.notify import PR_TITLE_FIELDS_MAX as _NOTIFY_PR_TITL
 # 可被「关闭 / 组织聚合 / 末节点收口」推进的来源状态（常规运行态 + 暂停态 + 待审核 + 失败）。
 _PROGRESS_SOURCE_STATUSES = (
     "active", "processing", "awaiting_input", "pending_review", FAILED_ISSUE_STATUS)
+
+# 用户显式确认完成时可一并收敛的既有状态：可续期集合去掉失败态（与
+# terminal_disposition 的可关闭口径同源），避免调用方各自手写「只补 pending_review」
+# 而漏掉 awaiting_input，留下 status 不收敛、stage 被推进到 done 的错位。
+CONFIRMABLE_ISSUE_STATUSES = tuple(
+    s for s in RESUMABLE_ISSUE_STATUSES if s != FAILED_ISSUE_STATUS)
 _PROGRESS_SOURCE_SQL = ",".join(f"'{s}'" for s in _PROGRESS_SOURCE_STATUSES)
 # 末节点收口（finalize_issue_to_pending_review）来源：不含已在 pending_review 的单。
 _FINALIZE_SOURCE_STATUSES = tuple(

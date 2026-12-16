@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR
 # Issue #5939：兜底 git 身份单点定义在 cli_env_guard（注入侧与启动自检侧共同引用），
 # 不在本模块再维护一份字面量，避免双源漂移。
+from src.domains.runtime.developer_commands import command_action, parse_developer_command
 from src.domains.runtime.engine.cli_env_guard import (
     GIT_IDENTITY_FALLBACK_EMAIL as _BOT_FALLBACK_EMAIL,
     GIT_IDENTITY_FALLBACK_NAME as _BOT_FALLBACK_USERNAME,
@@ -597,13 +598,8 @@ def _check_session_active(repo_key: str) -> bool:
 
 
 def check_developer_command(note_content: str) -> bool:
-    """R20.1.2: 检查评论内容是否含开发者指令（/done /cancel /resume 等）。"""
-    note_lower = (note_content or "").lower().strip()
-    return any(kw in note_lower for kw in [
-        "/done", "完成任务", "任务完成", "确认完成",
-        "/cancel", "取消任务",
-        "/resume", "恢复任务"
-    ])
+    """评论正文是否是一条开发者指令（判定口径见 developer_commands）。"""
+    return bool(parse_developer_command(note_content))
 
 
 def _is_path_b_self_loop(repo_key: str, actor: str, event_type: str, issue_id: str) -> bool:
@@ -4995,8 +4991,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _oa = _payload.get("object_attributes", {}) or {}
             _note = str(_oa.get("note") or (_payload.get("comment") or {}).get("body") or _payload.get("body") or "")
 
-            # Issue #51: 开发者指令检测（/done /cancel /resume）
-            _note_lower = _note.lower().strip()
+            # Issue #51: 开发者指令检测（/done /cancel /resume）——整条评论即指令才算
+            _dev_cmd = parse_developer_command(_note)
+            _dev_action = command_action(_dev_cmd)
             _issue_num = ""
             try:
                 # 编号解析与主路由同源（resolve_issue_id），不再手写字段链：GitCode Note Hook
@@ -5008,21 +5005,24 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             if is_native_issue_ident(_issue_num):
                 # Issue #3055：数字→int、平台 ident→str（对外 int 契约保留）
                 _issue_num_int = native_issue_number(_issue_num)
-                if any(kw in _note_lower for kw in ["/done", "完成任务", "任务完成", "确认完成"]):
-                    from src.api.issues_center import confirm_issue_done
-                    confirm_issue_done(repo_key, _issue_num_int, confirmed_by="issue_comment")
+                if _dev_action == "confirm_done":
+                    from src.api.issues_center import CONFIRMABLE_ISSUE_STATUSES, confirm_issue_done
+                    # extra_statuses：显式确认要连「等用户」/待审核这些在途态一起收敛，
+                    # 否则 UPDATE 不命中只写 stage=done，留下 status 未变 + stage=done 的错位。
+                    confirm_issue_done(repo_key, _issue_num_int, confirmed_by="issue_comment",
+                                       extra_statuses=CONFIRMABLE_ISSUE_STATUSES)
                     log.info(f"Issue #{_issue_num} confirmed done via issue comment")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "user_confirm_done")
                     return result
-                elif any(kw in _note_lower for kw in ["/cancel", "取消任务"]):
+                elif _dev_action == "cancel_task":
                     from src.api.issues_center import cancel_issue_task
                     cancel_issue_task(repo_key, _issue_num_int)
                     log.info(f"Issue #{_issue_num} cancelled via issue comment")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "user_cancel")
                     return result
-                elif any(kw in _note_lower for kw in ["/resume", "恢复任务"]):
+                elif _dev_action == "resume_task":
                     # 与卡片恢复按钮共用 issue_resume_core：未命中（completed/processing）
                     # 不伪记「已恢复」，记 user_resume_noop。
                     from src.domains.runtime.issue_resume import issue_resume_core
