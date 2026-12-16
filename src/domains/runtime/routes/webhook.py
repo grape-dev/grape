@@ -579,6 +579,8 @@ def _active_a2a_event_seqs(repo_key: str, issue_id: str, agent_type: str,
 
     Issue #3865：同域读 + 降级标记——异常返回空列表时必须同时打 `dedup_unavailable`，
     否则「空集合 = 无阻塞」会被当成事实（静默 fail-open）。
+
+    Issue #7083：补 LIMIT 200 安全上限（活跃目标事件远小于该值），避免无界全量拉取。
     """
     _statuses = ("running", "dispatched", "queued")
     _scene = str(scene_id or "").strip()
@@ -593,7 +595,7 @@ def _active_a2a_event_seqs(repo_key: str, issue_id: str, agent_type: str,
             if _scene:
                 _sql += " AND (scene_id=? OR scene_id IS NULL OR scene_id='')"
                 _params.append(_scene)
-            _sql += " ORDER BY seq ASC"
+            _sql += " ORDER BY seq ASC LIMIT 200"
             c.execute(_sql, tuple(_params))
             rows = c.fetchall() or []
         return sorted({int(r[0]) for r in rows if r and r[0]})
@@ -4219,11 +4221,11 @@ def a2a_status_endpoint(request: Request,
                         (repo_key, _issue_key, f'%"fingerprint": "{_fp}"%'))
                     _rows = c.fetchall()
             else:
-                # Issue #4811：Issue 维度全量（`--agent` 可省略），不设 LIMIT，
-                # 满足「列出该 Issue 全部 a2a 事件」的验收口径。
+                # Issue #4811：Issue 维度全量（`--agent` 可省略）。
+                # Issue #7083：补安全上限，避免无界全量拉取；200 与同族 list 口径一致。
                 c.execute(
                     f"SELECT {_cols} FROM events WHERE repo_key=? AND issue_id=?"
-                    " AND event_type='a2a_event' ORDER BY seq DESC",
+                    " AND event_type='a2a_event' ORDER BY seq DESC LIMIT 200",
                     (repo_key, _issue_key))
                 _rows = c.fetchall()
             for row in _rows:

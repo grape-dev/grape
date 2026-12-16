@@ -29,7 +29,7 @@ def _clean():
         c = db.cursor()
         for t in ("agent_tasks", "events", "issue_state", "issue", "devops_agent_session",
                   "devops_pipeline_scene", "managed_repos", "event_skipped", "event_active_guard",
-                  "grape_t_pr_review_dedupe_guard"):
+                  "grape_t_pr_review_dedupe_guard", "grape_t_pr_review_dedupe_keys"):
             c.execute(f"DELETE FROM {t} WHERE repo_key LIKE 'gitcode:XOcto/pr-dedupe-repo%'")
         c.execute("DELETE FROM devops_agent_session WHERE id LIKE 'sess-pr-dedupe-%'")
         c.execute("DELETE FROM agent_runtimes WHERE name LIKE '%pr-dedupe-%'")
@@ -229,6 +229,15 @@ class TestPRReviewDedupeUnit:
                  json.dumps(_payload),
                  status, "", "scene-A", "pull_request"))
             seq = c.lastrowid
+            # Issue #7083：生产由 append_event 同事务登记独立账本；直插事件需同步模拟。
+            c.execute(
+                "INSERT INTO grape_t_pr_review_dedupe_keys "
+                "(repo_key, dedupe_key, event_seq, claim_token, created_at) "
+                f"VALUES (?,?,?,?,{age_clause}) "
+                "ON CONFLICT(repo_key, dedupe_key) DO UPDATE SET "
+                "event_seq=excluded.event_seq, claim_token=excluded.claim_token, "
+                "created_at=excluded.created_at",
+                (_REPO, key, seq, claim_token))
             db.commit()
         return seq
 
@@ -494,3 +503,45 @@ class TestPRReviewDedupeUnit:
         skips = _skips()
         assert skips and skips[-1][0] == "duplicate_pr_head"
         assert f"existing_task_seq={seq}" in skips[-1][1]
+
+    def test_dedupe_keys_table_has_unique_index(self):
+        """Issue #7083 守卫①：独立账本表存在 (repo_key, dedupe_key) 唯一索引。"""
+        with db_lock:
+            c = db.cursor()
+            unique_cols = []
+            for idx in c.execute(
+                    "PRAGMA index_list(grape_t_pr_review_dedupe_keys)").fetchall():
+                if idx[2]:
+                    unique_cols.append(
+                        [r[2] for r in c.execute(f"PRAGMA index_info({idx[1]})").fetchall()])
+        assert ["repo_key", "dedupe_key"] in unique_cols, unique_cols
+
+    def test_dedupe_query_has_no_payload_like_scan(self):
+        """Issue #7083 守卫②：判重查询走独立表等值，无 payload LIKE / 逐行 JSON 解析。"""
+        import inspect
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        src = inspect.getsource(ep._query_pr_review_dedupe_rows)
+        assert "LIKE" not in src.upper(), src
+        assert "json.loads" not in src, src
+        assert "grape_t_pr_review_dedupe_keys" in src, src
+
+    def test_append_event_registers_key_once_and_query_hits_latest(self):
+        """Issue #7083：事件落库同事务登记账本；同键重复幂等且以最新登记事件为准。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        from src.api.event_store import append_event
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-write", "qa-cli")
+        payload = {"_pr_review_dedupe_keys": {"qa-cli": key},
+                   "_pr_review_dedupe_claim_token": "tok-write"}
+        first = append_event(_REPO, "a2a_event", issue_id="#pr_88", agent_type="qa",
+                             payload=dict(payload), status="failed")
+        second = append_event(_REPO, "a2a_event", issue_id="#pr_88", agent_type="qa",
+                              payload=dict(payload), status="pending")
+        assert first > 0 and second > first
+        rows = ep._query_pr_review_dedupe_rows(_REPO, key, 600)
+        assert [r["seq"] for r in rows] == [second], rows
+        assert rows[0]["status"] == "pending" and rows[0]["claim_token"] == "tok-write"
+        with db_lock:
+            n = db.cursor().execute(
+                "SELECT COUNT(*) FROM grape_t_pr_review_dedupe_keys WHERE repo_key=? AND dedupe_key=?",
+                (_REPO, key)).fetchone()[0]
+        assert n == 1, "同键登记必须只留一行"

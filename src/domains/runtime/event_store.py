@@ -221,6 +221,35 @@ def payload_size_guard(payload_bytes: int, event_type: str, repo_key: str,
     return True
 
 
+def _register_pr_review_dedupe_keys(c, repo_key: str, payload, event_seq: int) -> None:
+    """把事件 payload 里的 PR 审查去重键登记进独立账本表（Issue #7083）。
+
+    与事件行同一事务写入：查询侧据此按 ``(repo_key, dedupe_key)`` 等值 + 时间窗
+    命中，并从 events 读 status。同键覆盖为最新登记事件（seq/token/created_at），
+    与旧「扫 payload 取 ORDER BY seq DESC 最新行」的命中口径一致。payload 无该
+    字段（非 PR 派发事件）时为 no-op。账本写失败不得阻断事件落库。
+    """
+    if not event_seq or not isinstance(payload, dict):
+        return
+    keys = payload.get("_pr_review_dedupe_keys")
+    if not isinstance(keys, dict) or not keys:
+        return
+    token = str(payload.get("_pr_review_dedupe_claim_token") or "")
+    now = _utc_now_str()
+    try:
+        for key in {str(v) for v in keys.values() if str(v or "")}:
+            c.execute(
+                "INSERT INTO grape_t_pr_review_dedupe_keys "
+                "(repo_key, dedupe_key, event_seq, claim_token, created_at) "
+                "VALUES (?,?,?,?,?) "
+                "ON CONFLICT(repo_key, dedupe_key) DO UPDATE SET "
+                "event_seq=excluded.event_seq, claim_token=excluded.claim_token, "
+                "created_at=excluded.created_at",
+                (repo_key, key, int(event_seq), token, now))
+    except Exception as e:  # noqa: BLE001 - 账本故障 fail-open，不阻断事件落库
+        log.warning(f"PR review dedupe keys register failed repo={repo_key} seq={event_seq}: {e}")
+
+
 def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: str,
                       agent_type: str, source: str, actor: str, summary: str,
                       payload: dict, status: str, result: str, scene_id: str,
@@ -257,6 +286,7 @@ def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: s
         log.warning(f"Event store FAILED: INSERT returned lastrowid={_seq} but row not found "
                     f"(WAL conflict?), repo={repo_key}, type={event_type}")
         return 0
+    _register_pr_review_dedupe_keys(c, repo_key, payload, _seq)
     return _seq
 
 

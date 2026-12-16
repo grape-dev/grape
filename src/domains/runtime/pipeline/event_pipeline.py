@@ -1082,8 +1082,10 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
 # 多 scene 并行订阅同一 PR 时，同一 head_sha + 目标分支的同 skill 审查在去重窗口内只派发一次；
 # 目标分支纳入键位（R6-2）：同 head_sha 的 retarget（#4185）改目标分支 → 新键重新审查。
 # 命中写 event_skipped（reason + 命中任务 seq/报告 id）+ 日志，禁止静默丢派发。
-# 账本 = 事件 payload 内嵌键（`_pr_review_dedupe_keys`，skill→key），随事件落 events 表
-# 即完成登记；另配 `grape_t_pr_review_dedupe_guard` 唯一键做派发前 in-flight 原子抢占
+# 账本 = 独立表 `grape_t_pr_review_dedupe_keys`（repo_key+dedupe_key 主键，skill→key
+# 按事件登记），与事件落库同事务写入；查询按 (repo_key, dedupe_key) 等值 + 时间窗命中，
+# status 从 events 读（Issue #7083 迁出 payload LIKE 扫描）。
+# 另配 `grape_t_pr_review_dedupe_guard` 唯一键做派发前 in-flight 原子抢占
 # （见 event_store.claim_pr_review_dedupe_guard），补「判重 SELECT → 事件落库」竞态窗口。
 PR_REVIEW_DEDUPE_KEY_FIELD = "_pr_review_dedupe_keys"
 # 守卫 claim_token 随派发事件 payload 落库（Issue #4385 QA 第三轮 Required）：
@@ -1092,16 +1094,11 @@ PR_REVIEW_DEDUPE_KEY_FIELD = "_pr_review_dedupe_keys"
 PR_REVIEW_CLAIM_TOKEN_FIELD = "_pr_review_dedupe_claim_token"
 PR_REVIEW_SKIP_REASON = "duplicate_pr_head"
 PR_REVIEW_REUSE_REASON = "reuse_pr_report"
-# 判重扫描上限：窗口内 PR/QA 派发事件远小于该值（对齐 COMMENT_DEDUP_SCAN_LIMIT 口径）。
-_PR_REVIEW_DEDUPE_SCAN_LIMIT = 200
-# 扫描事件族 = 全部 PR 事件 + a2a_event：闸门对 PR_EVENT_TYPES 全族生效，账本扫描必须
-# 同面覆盖（note_hook_pr/pull_request_review 单场景首派只落自身事件类型，漏扫即去重失效）。
-_PR_REVIEW_DEDUPE_SCAN_EVENT_TYPES = tuple(sorted(set(PR_EVENT_TYPES) | {"a2a_event"}))
+# 判重查询上限：窗口内同键登记行远小于该值（主键等值命中，上限仅作护栏）。
+_PR_REVIEW_DEDUPE_QUERY_LIMIT = 200
 # 命中即跳过的状态集：pending/queued/dispatched/running = 活跃任务；completed = 报告已产出
 # （复用路径）。failed/cancelled/timeout 允许立即重派，与 a2a_dispatch_guard 失败重试口径一致。
 _PR_REVIEW_DEDUPE_HIT_STATUS = ("pending", "queued", "dispatched", "running", "completed")
-# LIKE 转义符：选 '!' 避开 SQLite/MySQL 反斜杠字面量差异（键内同样转义 '!'）。
-_PR_REVIEW_LIKE_ESCAPE = "!"
 
 
 def _pr_review_dedupe_window_seconds() -> int:
@@ -1194,87 +1191,36 @@ def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str
     return f"prrev:{repo_key}|{pr_number}|{head_sha}|{target_branch}|{qa_skill}"
 
 
-def _pr_review_like_escape(value: str) -> str:
-    """LIKE 模式转义：`!`/`%`/`_` 全部前置 `!`（配合 `ESCAPE '!'`）。
-
-    repo/skill 名可能含 `_`/`%`，不转义会被 LIKE 当通配符，把不同键误判为命中并
-    静默丢派发（Issue #4385 审查 §1）。SQL 仅用于缩小候选集，最终仍做精确 payload 比对。
-    """
-    out = str(value or "")
-    for ch in (_PR_REVIEW_LIKE_ESCAPE, "%", "_"):
-        out = out.replace(ch, _PR_REVIEW_LIKE_ESCAPE + ch)
-    return out
-
-
-def _payload_dedupe_entry(raw_payload, dedupe_key: str) -> "tuple[bool, str]":
-    """事件 payload 对该去重键的登记条目：返回 (是否精确登记, 记录的 claim_token)。
-
-    LIKE 只负责粗筛；命中判定以结构化字段的精确值为准，杜绝通配符/子串误命中。
-    claim_token 是该事件抢占守卫时写入 payload 的登记值，终态重试据此做条件窃取。
-    """
-    if not dedupe_key or not raw_payload:
-        return False, ""
-    try:
-        payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
-    except Exception:
-        return False, ""
-    if not isinstance(payload, dict):
-        return False, ""
-    keys = payload.get(PR_REVIEW_DEDUPE_KEY_FIELD)
-    if not isinstance(keys, dict):
-        return False, ""
-    registered = dedupe_key in {str(v) for v in keys.values()}
-    return registered, (str(payload.get(PR_REVIEW_CLAIM_TOKEN_FIELD) or "") if registered else "")
-
-
 def _query_pr_review_dedupe_rows(repo_key: str, dedupe_key: str,
                                  window_seconds: int) -> list:
-    """窗口内同键登记事件行（seq DESC，精确键校验），返回 [{seq,status,created_at,claim_token}]。
+    """窗口内同键登记行（`grape_t_pr_review_dedupe_keys` 等值命中），返回
+    ``[{seq,status,created_at,claim_token}]``。
 
-    created_at 经 ``normalize_event_time`` 归一 UTC 后比对窗口（禁止写死时区偏移，
-    #512 同构教训）。查询失败按「无登记」处理（fail-open，去重不阻断派发）。
+    status 从 events 现读（LEFT JOIN 缺失记空、按现口径跳过），保留活跃/终态语义。
+    created_at 以同形 UTC 字符串比较窗口（禁止写死时区偏移，#512 同构教训）。
+    查询失败按「无登记」处理（fail-open，去重不阻断派发）。
     """
     if not dedupe_key or window_seconds <= 0:
         return []
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-    cutoff = _dt.now(_tz.utc) - _td(seconds=window_seconds)
-    needle = f'%"{_pr_review_like_escape(dedupe_key)}"%'
-    _types = _PR_REVIEW_DEDUPE_SCAN_EVENT_TYPES
-    _placeholders = ",".join("?" for _ in _types)
+    cutoff = (_dt.now(_tz.utc) - _td(seconds=window_seconds)).strftime("%Y-%m-%d %H:%M:%S")
     try:
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
-                f"SELECT seq, status, created_at, payload FROM events "
-                f"WHERE repo_key=? AND event_type IN ({_placeholders}) "
-                f"AND payload LIKE ? ESCAPE '{_PR_REVIEW_LIKE_ESCAPE}' "
-                f"ORDER BY seq DESC LIMIT ?",
-                (repo_key, *_types, needle, _PR_REVIEW_DEDUPE_SCAN_LIMIT))
+                "SELECT k.event_seq, e.status, k.created_at, k.claim_token "
+                "FROM grape_t_pr_review_dedupe_keys k "
+                "LEFT JOIN events e ON e.seq = k.event_seq "
+                "WHERE k.repo_key=? AND k.dedupe_key=? AND k.created_at >= ? "
+                "ORDER BY k.event_seq DESC LIMIT ?",
+                (repo_key, dedupe_key, cutoff, _PR_REVIEW_DEDUPE_QUERY_LIMIT))
             rows = c.fetchall()
     except Exception as _e:
         log.warning(f"Pipeline: PR review dedupe query failed (allow-through): {_e}")
         return []
-    from src.api.time_utils import normalize_event_time
-    out = []
-    for seq, status, created_at, payload_raw in rows or []:
-        _exact, _token = _payload_dedupe_entry(payload_raw, dedupe_key)
-        if not _exact:
-            continue
-        raw = str(created_at or "").strip()
-        if not raw:
-            continue
-        try:
-            dt = datetime.fromisoformat(str(normalize_event_time(raw)).replace("Z", "+00:00"))
-        except Exception as e:  # noqa: BLE001 - 单条时间戳解析失败跳过该条
-            log.debug(f"pipeline: event time parse skipped raw={raw!r}: {e}")
-            continue
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        if dt.astimezone(timezone.utc) < cutoff:
-            continue
-        out.append({"seq": seq, "status": str(status or "").strip(),
-                    "created_at": created_at, "claim_token": _token})
-    return out
+    return [{"seq": seq, "status": str(status or "").strip(),
+             "created_at": created_at, "claim_token": str(token or "")}
+            for seq, status, created_at, token in rows or []]
 
 
 def _record_pr_review_skip(repo_key: str, event_type: str, pr_number, dedupe_key: str, hit: dict):
