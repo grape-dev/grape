@@ -371,6 +371,11 @@ function setTab(name) {
   }
 }
 function goBack() {
+  // 与账号页同一返回语义：当前仓库 → 仓库首页；没有当前仓库才回大厅。
+  if (G.app && typeof G.app._accountGoBack === 'function') {
+    G.app._accountGoBack()
+    return
+  }
   if (G.app && G.app.nav) G.app.nav('repos')
   else location.href = '/'
 }
