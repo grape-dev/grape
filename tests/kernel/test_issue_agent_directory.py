@@ -66,3 +66,39 @@ def test_section_position_after_role_before_contract():
     i_dir = p.find("## Agent Directory")
     i_contract = p.find("## Task Completion")
     assert -1 < i_role < i_dir < i_contract
+
+
+def test_reachability_dispatchable_when_scene_has_nodes(monkeypatch):
+    """CS8-02: 可达性三态 — 场景含 qa → qa 行 dispatchable,其余行 not-configured。"""
+    _reset_cache()
+    monkeypatch.setattr(pb, "_scene_nodes_for_issue",
+                        lambda repo_key, issue_id: {"qa", "coding"})
+    p = pb.build_devops_agent_prompt(EVT, [], "", ["coding-cli-1"], agent_type="coding")
+    qa_row = next(l for l in p.split("\n") if l.startswith("| qa "))
+    vod_row = next(l for l in p.split("\n") if l.startswith("| vod "))
+    assert "dispatchable" in qa_row
+    assert "not configured in this scene" in vod_row
+    assert "do NOT initiate A2A" in vod_row  # 非诱导措辞(CS2 评审意见)
+
+
+def test_reachability_unresolvable_degrades(monkeypatch):
+    """CS8-02: 场景不可解析 → 降级提示行(不写死可交办/未配置)。"""
+    _reset_cache()
+    monkeypatch.setattr(pb, "_scene_nodes_for_issue",
+                        lambda repo_key, issue_id: None)
+    p = pb.build_devops_agent_prompt(EVT, [], "", ["coding-cli-1"], agent_type="coding")
+    table_rows = [l for l in p.split("\n") if l.startswith("| ") and "Agent |" not in l
+                  and "---" not in l]
+    assert len(table_rows) == 5, f"expected 5 directory rows, got {len(table_rows)}"
+    for row in table_rows:
+        assert "scene config not captured at assembly" in row, row
+        assert "| dispatchable |" not in row, row
+        assert "| not configured in this scene" not in row, row
+
+
+def test_registry_path_uses_deploy_root(monkeypatch):
+    """CS5-16: registry 路径不受 DEVOPS_DB_PATH 覆盖影响(基于 _DEPLOY_ROOT)。"""
+    monkeypatch.setenv("DEVOPS_DB_PATH", "/tmp/qa_probe/test.db")
+    path = pb._registry_asset_path()
+    assert path.endswith(os.path.join("assets", "agent-registry", "registry.yaml"))
+    assert "qa_probe" not in path

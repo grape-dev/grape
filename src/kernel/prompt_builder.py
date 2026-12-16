@@ -628,84 +628,66 @@ def build_role_definition(skills=None, agent_type="", repo_key="") -> str:
 
 # ── Agent 通讯录(身份组装 · 职责真源外置资产) ──────────────────────────
 # assets/agent-registry/registry.yaml 是职责/交办规则的单一事实源;
-# 改文案改 yaml,不改代码。yaml 解析失败/文件缺失 → 静默不注入(不阻断组装)。
+# 改文案改 yaml,不改代码。registry 缺失/yaml 解析失败 → 静默不注入(不阻断组装);
+# 其余异常(代码缺陷)按 error 级留痕并可归因(CS3-02)。
 
-_DIRECTORY_CACHE: dict = {"mtime": None, "data": None}
+_DIRECTORY_CACHE: dict = {"loaded_at": None, "data": None}
+_REGISTRY_LOAD_TTL = 60.0
+
+def _registry_asset_path() -> str:
+    """registry.yaml 绝对路径:显式配置项 > 模块级 _DEPLOY_ROOT(CS5-16,不用 DB_PATH 推导)。"""
+    import os as _os
+    explicit = _os.environ.get("GRAPE_AGENT_REGISTRY_PATH", "").strip()
+    if explicit:
+        return explicit
+    return _os.path.join(_DEPLOY_ROOT, "assets", "agent-registry", "registry.yaml")
 
 def _load_agent_registry() -> dict:
-    """读 assets/agent-registry/registry.yaml(60s TTL 缓存);不可用时返回 {}。"""
+    """读 assets/agent-registry/registry.yaml(60s TTL 缓存)。
+
+    返回 {} 的情况只有两类(可归因):文件缺失(PyYAML 正常、资产未部署)或
+    yaml 解析失败(OSError/yaml.YAMLError,warning 留痕)。其它异常按 error 级
+    上抛后吞掉——与「有意的降级」区分(CS3-02)。
+    """
     import time as _time
     now = _time.time()
-    if _DIRECTORY_CACHE["data"] is not None and _DIRECTORY_CACHE["mtime"] \
-            and now - _DIRECTORY_CACHE["mtime"] < 60:
-        return _DIRECTORY_CACHE["data"]
-    path = os.path.join(os.path.dirname(os.path.dirname(DB_PATH)),
-                        "assets", "agent-registry", "registry.yaml")
-    data = {}
-    try:
-        if os.path.isfile(path):
-            try:
-                import yaml as _yaml
-                data = _yaml.safe_load(open(path, encoding="utf-8")) or {}
-            except ImportError:
-                # PyYAML 缺失时的最小解析兜底(仅本文件的扁平结构)
-                data = _mini_yaml(path)
-    except Exception as e:
-        _log_safe("warning", f"agent registry load failed: {e}")
-        data = {}
-    _DIRECTORY_CACHE["mtime"] = now
+    cached = _DIRECTORY_CACHE["data"]
+    if cached is not None and _DIRECTORY_CACHE["loaded_at"] \
+            and now - _DIRECTORY_CACHE["loaded_at"] < _REGISTRY_LOAD_TTL:
+        return cached
+    path = _registry_asset_path()
+    data: dict = {}
+    if os.path.isfile(path):
+        try:
+            import yaml as _yaml
+            with open(path, encoding="utf-8") as fh:
+                data = _yaml.safe_load(fh) or {}
+        except (OSError, _yaml.YAMLError) as e:
+            _log_safe("warning", f"agent registry degraded (yaml read/parse): {e}")
+            data = {}
+        except Exception as e:
+            _log_safe("error", f"agent registry load unexpected failure: {type(e).__name__}: {e}")
+            data = {}
+    else:
+        _log_safe("info", f"agent registry not deployed at {path}; directory section skipped")
+    _DIRECTORY_CACHE["loaded_at"] = now
     _DIRECTORY_CACHE["data"] = data if isinstance(data, dict) else {}
     return _DIRECTORY_CACHE["data"]
 
-def _mini_yaml(path: str) -> dict:
-    """registry.yaml 的最小化解析(两层级联 + 折叠标量);非通用 yaml。"""
-    root: dict = {}
-    cur_top: dict | None = None
-    cur_agent: dict | None = None
-    for raw in open(path, encoding="utf-8"):
-        line = raw.rstrip("\n")
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        if not line.startswith(" ") and line.endswith(":") and ":" not in line[:-1]:
-            cur_top = {}
-            root[line[:-1].strip()] = cur_top
-            cur_agent = None
-            continue
-        if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
-            cur_agent = {}
-            if cur_top is not None:
-                cur_top[line.strip()[:-1].strip()] = cur_agent
-            continue
-        m = re.match(r"^(\s*)([A-Za-z_][\w-]*):\s*(.*)$", line)
-        if m and cur_top is not None:
-            indent, key, val = len(m.group(1)), m.group(2), m.group(3).strip()
-            if indent == 0:
-                # 顶层标量(如 routing_rule_en: >- 折叠块/单行)——脱离当前 agents 上下文
-                root[key] = val
-                cur_agent = None
-                continue
-            target = cur_agent if (indent >= 4 and cur_agent is not None) else cur_top
-            if indent >= 4 and cur_agent is None:
-                target = cur_top
-            target[key] = val
-    return root
 
-
-def _scene_nodes_for_repo(repo_key: str):
-    """取场景 nodes(启用且可解析的 tag 集合);任何异常返回 None(调用方降级)。"""
+def _scene_nodes_for_issue(repo_key: str, issue_id: str):
+    """取「当前 issue 绑定场景」的启用节点 tag 集合(审核意见修正:按 issue 场景算,
+    不按仓库第一个场景);场景未绑定/解析失败返回 None(调用方降级)。"""
     if not repo_key or ":" not in str(repo_key):
         return None
     try:
-        from src.api.pipeline_config import get_scenes_with_pipeline
-        _scenes = get_scenes_with_pipeline(repo_key)
-        if not _scenes:
+        from src.api.session_store import resolve_scene_id
+        scene_id = resolve_scene_id(repo_key, str(issue_id or ""))
+        if not scene_id:
             return None
-        _first = _scenes[0] if isinstance(_scenes, list) else (_scenes or {}).get("scenes", [None])[0]
-        _sid = (_first or {}).get("id") or ""
-        if not _sid:
-            return None
-        from src.api.pipeline_config import get_scene_nodes
-        nodes = get_scene_nodes(_sid, repo_key=repo_key) or []
+        from src.api.pipeline_config import get_pipeline_config
+        config = get_pipeline_config(scene_id, repo_key=repo_key) or {}
+        nodes = config.get("nodes") or []
         tags = set()
         for n in nodes:
             if not isinstance(n, dict) or not n.get("enabled", True):
@@ -715,22 +697,24 @@ def _scene_nodes_for_repo(repo_key: str):
                 tags.add(tag)
         return tags or None
     except Exception as e:
-        _log_safe("debug", f"agent directory scene nodes resolve failed: {e}")
+        _log_safe("warning", f"agent directory scene resolve failed "
+                             f"repo={repo_key} issue={issue_id}: {type(e).__name__}: {e}")
         return None
 
-def build_agent_directory_section(agent_type: str, repo_key: str = "") -> str:
+def build_agent_directory_section(agent_type: str, repo_key: str = "",
+                                  issue_id: str = "") -> str:
     """Assemble the Agent Directory section (R0).
 
     Layer 1 (duty table): static from registry.yaml, identical for all agents;
-    layer 2 (reachability): filtered live by scene nodes. Scene unresolvable ->
-    duty table only + a verify hint (better silent than wrong).
+    layer 2 (reachability): computed from the ISSUE-BOUND scene's nodes.
+    Scene unresolvable -> duty table only + a verify hint (better silent than wrong).
     """
     reg = _load_agent_registry()
     agents = (reg.get("agents") or {}) if isinstance(reg, dict) else {}
     if not agents:
         return ""
     rule = str(reg.get("routing_rule_en") or reg.get("routing_rule") or "").strip()
-    tags = _scene_nodes_for_repo(repo_key)
+    tags = _scene_nodes_for_issue(repo_key, issue_id)
     lines = ["\n## Agent Directory (who to route to)", "",
              "| Agent | Duty | When to route to it | This scene |", "|---|---|---|---|"]
     for name, info in agents.items():
@@ -738,11 +722,13 @@ def build_agent_directory_section(agent_type: str, repo_key: str = "") -> str:
         duty = str(meta.get("duty_en") or meta.get("duty") or "").strip()
         seek = str(meta.get("seek_en") or meta.get("seek") or "").strip()
         me = "(this node)" if name == agent_type else ""
-        if name == agent_type:
-            reach = "this node"
-        elif tags is None:
+        if tags is None:
+            # 场景不可解析:全部行(含本节点)统一降级——此时无法确认本节点
+            # 是否真的在场景中(CS8-02:三态缺一不可,含降级态)。
             reach = ("scene config not captured at assembly: verify with"
                      " `grape scenes detail` before any A2A")
+        elif name == agent_type:
+            reach = "this node"
         elif name in tags:
             reach = "dispatchable"
         else:
@@ -1681,10 +1667,10 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                          " trigger a redispatch — never silently invalidate an existing rebase.\n")
         if _payload_base.get("base_sha_mismatch"):
             parts.append(f"- This card is marked base_sha_mismatch: snapshot="
-                         f"{_payload_base.get('base_sha_snapshot') or '-'}，live="
-                         f"{_payload_base.get('base_sha_live') or '-'}；"
+                         f"{_payload_base.get('base_sha_snapshot') or '-'}; live="
+                         f"{_payload_base.get('base_sha_live') or '-'}; "
                          f"redispatched on the live tip (base_sha_redispatched="
-                         f"{bool(_payload_base.get('base_sha_redispatched'))}）.\n")
+                         f"{bool(_payload_base.get('base_sha_redispatched'))}).\n")
 
     # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署；
     # Issue #6101 QA 复审：coding 也必须知道目标实现仓是其真实落点，否则只在宿主仓空跑）。
@@ -1966,11 +1952,13 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
     parts.append("\n## Role Definition\n" + build_role_definition(skills, agent_type=agent_type, repo_key=_rk))
 
     # Issue #6722 轮(身份组装):Agent 通讯录 — 五工作 agent 全员注入;职责/交办规则
-    # 真源在 assets/agent-registry/registry.yaml(单一事实源),可达性按场景 nodes 实时过滤。
+    # 真源在 assets/agent-registry/registry.yaml(单一事实源),可达性按「当前 issue
+    # 绑定场景」的 nodes 实时过滤(审核意见:不按仓库首场景)。
     # registry 缺失/解析失败 → 静默不注入(不阻断组装)。
     if agent_type in ("vod", "issue", "coding", "qa", "sre"):
         try:
-            _dir_section = build_agent_directory_section(agent_type, _rk)
+            _dir_section = build_agent_directory_section(
+                agent_type, _rk, issue_id=str(evt.get("issue_id") or number or ""))
             if _dir_section:
                 parts.append(_dir_section)
         except Exception as _dir_e:
