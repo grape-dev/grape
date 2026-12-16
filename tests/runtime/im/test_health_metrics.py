@@ -104,6 +104,8 @@ def test_engine_metric_field_set_is_canonical():
     snap = EngineMetrics().snapshot()
     required = LEGACY_METRIC_KEYS | {"total_messages_degraded", "degraded_by_reason",
                                      "reconnects",
+                                     # Issue #6710：收件人永久不可达（飞书 230013 等）计数
+                                     "total_messages_unreachable",
                                      # Issue #3799：渠道风控暂停（ret=-14）实例维度 + 告警计数
                                      "channel_paused_by_instance", "channel_paused_alerts"}
     assert required <= set(snap)

@@ -39,6 +39,9 @@ class EngineMetrics:
     messages_received: int = 0
     messages_sent: int = 0
     messages_failed: int = 0
+    # Issue #6710：收件人永久不可达（飞书 230013/230002/230001）按投递尝试计数，
+    # 与 messages_failed 同口径，区分「发不出去」与「这个地址已经死」
+    messages_unreachable: int = 0
     messages_degraded: int = 0
     reconnects: int = 0
     flap_by_cause: dict = field(
@@ -59,6 +62,9 @@ class EngineMetrics:
 
     def record_failed(self) -> None:
         self.messages_failed += 1
+
+    def record_unreachable(self) -> None:
+        self.messages_unreachable += 1
 
     def record_degraded(self, reason: str = "") -> None:
         self.messages_degraded += 1
@@ -93,6 +99,7 @@ class EngineMetrics:
             "total_messages_received": self.messages_received,
             "total_messages_sent": self.messages_sent,
             "total_messages_failed": self.messages_failed,
+            "total_messages_unreachable": self.messages_unreachable,
             "total_messages_degraded": self.messages_degraded,
             "reconnects": self.reconnects,
             "total_reconnects": self.reconnects,

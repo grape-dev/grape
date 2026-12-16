@@ -53,6 +53,18 @@ FEISHU_CARD_TEXT_CHARS = 6000
 # 单个卡片元素（div/lark_md）内部 to_lark_md 还会按 max_len 截断，长单行必须先切到这个粒度
 FEISHU_ELEMENT_CHARS = 2000
 
+# 飞书「收件人永久不可达」错误码：重试同一收件人不会恢复，按 (bot, receive_id) 记终态，
+# 避免同一死地址按卡片发送频次反复重试刷日志（Issue #6710：230013 实测 20 条/小时 WARNING）。
+FEISHU_UNREACHABLE_CODES = {
+    230013: "bot_no_availability",   # Bot has NO availability to this user（应用可用范围未覆盖该用户）
+    230002: "bot_not_in_chat",       # Bot/User can NOT be out of the chat（bot 不在该会话）
+    230001: "invalid_receive_id",    # Invalid receive_id
+}
+# 230013 是用户级：换 open_id 重发同一用户同样不可达，调用方不得再回落。
+FEISHU_USER_UNREACHABLE_CODES = frozenset({230013})
+# 终态后的长退避：恢复靠人工在飞书开放平台调整应用可用范围/发布，小时级窗口足够避开刷屏。
+FEISHU_UNREACHABLE_BACKOFF_SECONDS = 6 * 3600.0
+
 
 def _card_text_parts(text: str, budget: int = FEISHU_CARD_TEXT_CHARS) -> list[str]:
     text = text or ""
@@ -91,23 +103,49 @@ class BotMetrics:
     messages_received: int = 0
     messages_sent: int = 0
     messages_failed: int = 0
+    messages_unreachable: int = 0
     reconnect_count: int = 0
     last_message_at: float = 0.0
     last_user_message_at: float = 0.0
     connected_at: float = 0.0
     last_error: str = ""
     disconnect_reasons: dict = field(default_factory=dict)
+    # 收件人终态（Issue #6710）：receive_id -> {code, reason, at, until}
+    unreachable_targets: dict = field(default_factory=dict)
+
+    def unreachable_until(self, receive_id: str) -> float:
+        return float((self.unreachable_targets.get(receive_id) or {}).get("until") or 0.0)
+
+    def record_unreachable(self, receive_id: str, code: int, reason: str,
+                           backoff: float, now: float | None = None) -> bool:
+        # 返回是否首次写该收件人终态：调用方只对首次打一条 ERROR
+        now = time.time() if now is None else now
+        prev = self.unreachable_targets.get(receive_id) or {}
+        self.unreachable_targets[receive_id] = {
+            "code": code,
+            "reason": reason,
+            "at": float(prev.get("at") or now),
+            "until": now + backoff,
+        }
+        self.messages_unreachable += 1
+        return not prev
+
+    def clear_unreachable(self, receive_id: str) -> bool:
+        # 发送成功即解除终态：收件人恢复后无需等退避到期
+        return self.unreachable_targets.pop(receive_id, None) is not None
 
     def to_dict(self) -> dict:
         return {
             "messages_received": self.messages_received,
             "messages_sent": self.messages_sent,
             "messages_failed": self.messages_failed,
+            "messages_unreachable": self.messages_unreachable,
             "reconnect_count": self.reconnect_count,
             "last_message_at": self.last_message_at,
             "connected_at": self.connected_at,
             "last_error": self.last_error,
             "disconnect_reasons": dict(self.disconnect_reasons),
+            "unreachable_targets": dict(self.unreachable_targets),
         }
 
 @dataclass
@@ -417,6 +455,12 @@ class FeishuAsync:
             token = await self._ensure_token(ctx)
             if not token:
                 return ""
+            blocked_until = ctx.metrics.unreachable_until(chat_id)
+            if blocked_until > time.time():
+                log.debug(f"[{ctx.name}] send_card_to_chat skipped: receive_id={chat_id} "
+                          f"unreachable until "
+                          f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(blocked_until))}")
+                return ""
             session = await self._get_session()
             # 正文按 6000 字符切块：飞书卡片请求体上限 30KB（超了报 230025），
             # 10000 字回复拆成多张卡片顺序发送（2026-11-19 放宽回复上限后新增）。
@@ -442,17 +486,23 @@ class FeishuAsync:
                 # invalid receive_id，2026-11-18 实测：query 形式 230001 / body 形式 0 success）
                 msg_id, code, err = await self._post_chat_card(
                     ctx, session, headers, chat_id, card_content)
+                rid_used, rtype_used = chat_id, "chat_id"
                 if code != 0 and code == 230001 and fallback_open_id:
                     # P2P 私聊 chat_id 被拒绝 → 用 open_id 回退
                     log.info(f"[{ctx.name}] chat_id rejected (P2P), retrying with open_id={fallback_open_id[:20]}")
                     msg_id, code, err = await self._post_chat_card(
                         ctx, session, headers, fallback_open_id, card_content, by_open_id=True)
+                    rid_used, rtype_used = fallback_open_id, "open_id"
                 if code != 0:
-                    ctx.metrics.messages_failed += 1
-                    ctx.metrics.last_error = f"send_card_to_chat code={code}: {err}"
-                    log.warning(f"[{ctx.name}] send_card_to_chat failed: code={code} msg={err} chat_id={chat_id} part={idx+1}/{total}")
+                    # 230001 在这里由 open_id 回落接住，不算终态；其余不可达码照常写终态
+                    self._record_send_failure(
+                        ctx, "send_card_to_chat", rid_used, rtype_used, code, err,
+                        terminal_codes=FEISHU_UNREACHABLE_CODES.keys() - {230001})
                     return first_msg_id
                 ctx.metrics.messages_sent += 1
+                if ctx.metrics.clear_unreachable(rid_used):
+                    log.info(f"[{ctx.name}] send_card_to_chat({rtype_used}) reachable again: "
+                             f"receive_id={rid_used}")
                 log.info(f"[{ctx.name}] send_card_to_chat ok: msg_id={msg_id} part={idx+1}/{total} text={part[:50]}")
                 first_msg_id = first_msg_id or msg_id
             return first_msg_id
@@ -470,11 +520,45 @@ class FeishuAsync:
         except Exception as e:
             return "", -2, str(e)
 
+    def _record_send_failure(self, ctx: BotContext, where: str, receive_id: str, rtype: str,
+                             code: int, msg: str,
+                             terminal_codes: Any = None) -> str:
+        """非 0 code 统一记账，返回 'unreachable' / 'transient'。
+
+        永久不可达写 (bot, receive_id) 终态并只打一条 ERROR——按卡片频次逐次 WARNING
+        正是 Issue #6710 的刷屏源；瞬时错误保留 WARNING 便于观察链路抖动。
+        `terminal_codes`：本调用点能自行恢复的 code 由调用方剔除，剔除后按瞬时错误记。
+        """
+        ctx.metrics.messages_failed += 1
+        ctx.metrics.last_error = f"{where}({rtype}) code={code}: {msg}"
+        codes = FEISHU_UNREACHABLE_CODES if terminal_codes is None else terminal_codes
+        reason = FEISHU_UNREACHABLE_CODES.get(code) if code in codes else None
+        if not reason:
+            log.warning(f"[{ctx.name}] {where}({rtype}) failed: code={code} msg={msg} "
+                        f"receive_id={receive_id}")
+            return "transient"
+        first = ctx.metrics.record_unreachable(receive_id, code, reason,
+                                               FEISHU_UNREACHABLE_BACKOFF_SECONDS)
+        if first:
+            hours = FEISHU_UNREACHABLE_BACKOFF_SECONDS / 3600
+            log.error(f"[{ctx.name}] {where}({rtype}) unreachable: code={code}({reason}) "
+                      f"receive_id={receive_id}；修复方式：在飞书开放平台把应用可用范围/发布版本"
+                      f"覆盖该用户或会话，恢复后自动重试；{hours:.0f} 小时内不再向该收件人发送")
+        return "unreachable"
+
     async def send_card_raw_to_chat(self, ctx: BotContext, chat_id: str, card: dict,
                                     fallback_open_id: str = "") -> str:
         content = json.dumps(card, ensure_ascii=False)
+        now = time.time()
         for rid, rtype in ((chat_id, "chat_id"), (fallback_open_id, "open_id")):
             if not rid:
+                continue
+            until = ctx.metrics.unreachable_until(rid)
+            if until > now:
+                # 终态未到期：不再向同一死地址发请求，也不再打 WARNING
+                log.debug(f"[{ctx.name}] send_card_raw_to_chat({rtype}) skipped: "
+                          f"receive_id={rid} unreachable until "
+                          f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(until))}")
                 continue
             token = await self._ensure_token(ctx)
             if not token:
@@ -490,10 +574,15 @@ class FeishuAsync:
                     msg_id = (data.get("data") or {}).get("message_id", "")
                     if code == 0:
                         ctx.metrics.messages_sent += 1
+                        if ctx.metrics.clear_unreachable(rid):
+                            log.info(f"[{ctx.name}] send_card_raw_to_chat({rtype}) reachable again: "
+                                     f"receive_id={rid}")
                         log.info(f"[{ctx.name}] send_card_raw_to_chat({rtype}) ok: msg_id={msg_id}")
                         return msg_id or "ok"
-                    log.warning(f"[{ctx.name}] send_card_raw_to_chat({rtype}) failed: "
-                                f"code={code} msg={data.get('msg','')}")
+                    kind = self._record_send_failure(
+                        ctx, "send_card_raw_to_chat", rid, rtype, code, data.get("msg", ""))
+                    if kind == "unreachable" and code in FEISHU_USER_UNREACHABLE_CODES:
+                        break   # 用户级不可达：换 open_id 重发同一用户同样失败
             except Exception as e:  # noqa: BLE001 - 逐通道回落，最后返回空
                 ctx.metrics.messages_failed += 1
                 log.warning(f"[{ctx.name}] send_card_raw_to_chat({rtype}) error: {e}")
@@ -1780,6 +1869,9 @@ class BotManager:
         total_received = sum(b.metrics.messages_received for b in self._bots.values())
         total_sent = sum(b.metrics.messages_sent for b in self._bots.values())
         total_failed = sum(b.metrics.messages_failed for b in self._bots.values())
+        total_unreachable = sum(b.metrics.messages_unreachable for b in self._bots.values())
+        unreachable = {app_id: dict(b.metrics.unreachable_targets)
+                       for app_id, b in self._bots.items() if b.metrics.unreachable_targets}
         lease_status = {}
         if self._lease_store and self._bots:
             lease_status = self._lease_store.get_lease_status(list(self._bots.keys()))
@@ -1796,6 +1888,8 @@ class BotManager:
             "total_messages_received": total_received,
             "total_messages_sent": total_sent,
             "total_messages_failed": total_failed,
+            "total_messages_unreachable": total_unreachable,
+            "unreachable_targets": unreachable,
             "total_reconnects": total_recon,
             "flap_by_cause": flap,
             "bots": {app_id: ctx.to_dict() for app_id, ctx in self._bots.items()},
