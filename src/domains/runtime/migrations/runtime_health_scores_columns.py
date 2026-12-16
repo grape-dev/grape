@@ -1,14 +1,15 @@
-"""runtime_health_scores 补三列（迁移 202612150001，Issue #6808）。
+"""runtime_health_scores 补 failed_tasks_effective / last_failure_at /
+zero_delivery_tasks（迁移 202612150001，Issue #6808）。
 
 read_score 的 SELECT 与 _persist_score 的 INSERT 都引用
 failed_tasks_effective / last_failure_at / zero_delivery_tasks，但补列只登记在
 冻结老轨 ``migrations_ddl.ALTERS_SKILL_ENGINE_COLUMNS``——存量库已被 legacy-stamp
 （202610300001）盖帽，老轨整段不执行 → 存量库读健康分恒 ``1054 Unknown column``，
-每请求一条 WARNING 并 100% 回落现算写库。新装库 CREATE TABLE 也缺前两列
-（#498 同源漂移，尚未爆）。
+每请求一条 WARNING 并 100% 回落现算写库。新装库 CREATE TABLE 同缺
+failed_tasks_effective / last_failure_at（#498 同源漂移）。
 
-三列一次覆盖：它们同属 read_score 的 SELECT 字段清单，只补一列会让下一次缺列
-继续 1054。新装库由 ``db_setup`` 的 CREATE TABLE 直接带列；存量库由迁移 202612150001 补齐。
+一次覆盖全部缺失字段：它们同属 read_score 的 SELECT 字段清单，漏补任一列
+会让下一次缺列继续 1054。新装库由 ``db_setup`` 的 CREATE TABLE 直接带列；存量库由迁移 202612150001 补齐。
 ``_ensure_column`` 对已存在列直接跳过（不做类型收敛/MODIFY，避免重建表）。
 
 类型口径：``last_failure_at`` 用 ``VARCHAR(64)``（对齐 ``env_probed_at`` 先例），
@@ -21,7 +22,8 @@ SQL 住 runtime 域 migrations 下（跨域守卫 P0-2）；注册由 ``src/api/
 
 失败语义：非 owner 库（表缺失/跨库只读视图）抛 ``_NonOwnerObject`` → 执行器跳过
 不盖章（绝不 ALTER 视图库），由 runtime 库收敛后下次启动重试；补列失败抛出
-（不盖章、下次启动重试，禁止 try/except 吞）；post_check 断言三列齐全才盖章
+（不盖章、下次启动重试，禁止 try/except 吞）；post_check 断言
+failed_tasks_effective / last_failure_at / zero_delivery_tasks 齐全才盖章
 （Issue #3648 口径）。
 
 幂等：``_ensure_column`` 先探列，存量库可重复执行不报错。
@@ -55,11 +57,11 @@ def _assert_owner_base_table(c) -> None:
 
     if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
         raise ds._NonOwnerObject(
-            f"{TABLE} 不在本库或是视图（非 owner 域），健康分三列由 runtime 库补齐")
+            f"{TABLE} 不在本库或是视图（非 owner 域），缺失列由 runtime 库补齐")
 
 
 def add_runtime_health_scores_columns(conn=None) -> None:
-    """幂等补三列（存量库首跑/重跑都安全）。"""
+    """幂等补齐 COLUMNS 各列（存量库首跑/重跑都安全）。"""
     from contextlib import nullcontext
 
     from src.api import db_setup as ds
@@ -76,7 +78,7 @@ def add_runtime_health_scores_columns(conn=None) -> None:
 
 
 def verify_runtime_health_scores_columns(conn=None) -> None:
-    """后置校验：三列齐全才盖章；缺任意一列即抛错（不盖章，下次启动重试）。"""
+    """后置校验：COLUMNS 各列齐全才盖章；缺任一列即抛错（不盖章，下次启动重试）。"""
     from src.api import db_setup as ds
     from src.kernel.config import log
     from src.kernel.session_manager import db
@@ -90,7 +92,7 @@ def verify_runtime_health_scores_columns(conn=None) -> None:
         raise RuntimeError(
             f"202612150001 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202612150001 post_check 通过：{TABLE} 健康分三列齐全（{len(COLUMNS)} 列）")
+    log.info(f"202612150001 post_check 通过：{TABLE} 缺失列已全部在位（{len(COLUMNS)} 列）")
 
 
 MIGRATION = {

@@ -15056,11 +15056,11 @@ register_migration(
     fn=_fn_channel_health_owner_last_ok,
     post_check=_post_channel_health_owner_last_ok,)
 
-# ===== Issue #6808：runtime_health_scores 补三列（202612150001）=====
-# failed_tasks_effective / last_failure_at / zero_delivery_tasks 由注册式迁移
-# src/domains/runtime/migrations/runtime_health_scores_columns.py 补齐；
-# 新装库由 CREATE TABLE 直接带列（已补）。取号：基线最大注册号 202612130001，
-# 顺延当日序列 001（全库无 20261214*/20261215* 前缀）。
+# ===== Issue #6808：runtime_health_scores 补 failed_tasks_effective /
+# last_failure_at / zero_delivery_tasks（202612150001）=====
+# 由注册式迁移 src/domains/runtime/migrations/runtime_health_scores_columns.py 补齐；
+# 新装库由 CREATE TABLE 直接带列。取号：基线最大注册号 202612130001，
+# 顺延当日序列 001。
 from src.domains.runtime.migrations.runtime_health_scores_columns import (  # noqa: E402
     add_runtime_health_scores_columns as _fn_runtime_health_scores_columns,
     verify_runtime_health_scores_columns as _post_runtime_health_scores_columns,
