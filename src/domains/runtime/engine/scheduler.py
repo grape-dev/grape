@@ -50,6 +50,10 @@ from src.kernel.task_states import ACTIVE_TASK_STATUSES  # noqa: E402
 # 的未完成事务（架构守护 3.0 B1：撕裂事务 / sqlite 下写丢）。
 from src.kernel.db_registry import cursor_for as _rt_cursor_for
 
+# 同因计数归一与指数退避的实现只有 failure_accounting 一处：autopilot 执行记账与
+# 卡片节点重派共用它，本模块只委托，不另存一份算数。
+from src.domains.runtime.engine import failure_accounting as _failure_accounting  # noqa: E402
+
 # Issue #3897：失败 exec 的 cause 里 agent 输出尾行截断长度（单行日志可读、可 grep）
 _SCHEDULER_INTERVAL = 60
 
@@ -190,13 +194,10 @@ from src.domains.runtime.engine.service import (
 _BUSY_RETRY_BUDGET = 3
 _BUSY_RETRY_DELAYS = (1, 2, 4)
 _BUSY_RETRY_JITTER_RATIO = 0.2
-_BACKOFF_CAP_SECONDS = 1800
-_BACKOFF_MIN_BASE_SECONDS = 60
+_BACKOFF_CAP_SECONDS = _failure_accounting.DEFAULT_BACKOFF_CAP_SECONDS
+_BACKOFF_MIN_BASE_SECONDS = _failure_accounting.DEFAULT_BACKOFF_BASE_SECONDS
 _CIRCUIT_THRESHOLD = 3
 _CIRCUIT_MIN_OFFLINE_SECONDS = 300
-# 同因计数归一与指数退避只有 failure_accounting 一份实现（Issue #6706：卡片节点重派
-# 与 autopilot 执行记账共用），本模块不再维护第二份计算。
-from src.domains.runtime.engine import failure_accounting as _failure_accounting  # noqa: E402
 _OFFLINE_LOG_FINGERPRINT = "all offline (Issue #259)"
 # Issue #3827：`autopilot_executions.error_code` 落库失败（存量库缺列 1054）时的
 # 分类兜底。本条与 `_binding_failure_code` 的 BINDING_STALE 文案同源（本模块常量），

@@ -8098,16 +8098,21 @@ def _is_pr_sub_card_node(issue_id, evt) -> bool:
     return bool(str((evt or {}).get("_pr_sub_scene_id") or "").strip())
 
 
-# 连败现算的扫描行数上限：要够走完熔断上限、被拦下的派发行与回执行。窗口不足时
-# 只是更早的连败不计入，单次判定语义不变。
-_CARD_NODE_RETRY_SCAN_ROWS = 40
+# 连败现算取哪些终态行：节点执行的全部终态（failed/timeout 计入连败，其余表示复位）。
 _CARD_NODE_TERMINAL_STATUSES = ("failed", "timeout", "completed", "cancelled", "superseded")
 
 
-def _card_node_failure_rows(repo_key, card_id, agent_type, before_seq):
-    """取同卡片同节点在当前事件之前（``seq <``）的终态行，供连败现算。"""
+def _card_node_failure_rows(repo_key, card_id, agent_type, before_seq, window=None):
+    """取同卡片同节点在当前事件之前（``seq <``）的节点终态行，供连败现算。
+
+    扫描窗口内只允许真实节点行（:func:`card_node_retry.node_rows_filter`）：拦截行与
+    回执行不占窗口，否则持续拦截会把真实失败行挤出去、连败归零后熔断失效。
+    """
     if not repo_key or not card_id or not agent_type:
         return []
+    from src.domains.runtime.pipeline import card_node_retry as _cnr
+    _window = int(window or _cnr.scan_window(_cnr.retry_limit()))
+    _node_filter, _node_params = _cnr.node_rows_filter()
     try:
         _ph = ",".join("?" for _ in _CARD_NODE_TERMINAL_STATUSES)
         with db_lock:
@@ -8115,10 +8120,12 @@ def _card_node_failure_rows(repo_key, card_id, agent_type, before_seq):
             c.execute(
                 "SELECT seq, status, failure_info, completed_at, event_type FROM events "
                 "WHERE repo_key=? AND issue_id=? AND agent_type=? AND seq<? "
-                f"AND status IN ({_ph}) ORDER BY seq DESC LIMIT ?",
+                f"AND status IN ({_ph}) AND {_node_filter} "
+                "ORDER BY seq DESC LIMIT ?",
                 (repo_key, card_id, agent_type, int(before_seq or 0))
                 + tuple(_CARD_NODE_TERMINAL_STATUSES)
-                + (_CARD_NODE_RETRY_SCAN_ROWS,))
+                + _node_params
+                + (_window,))
             return [{"seq": r[0], "status": r[1] or "", "failure_info": r[2] or "",
                      "completed_at": r[3] or "", "event_type": r[4] or ""}
                     for r in c.fetchall()]
@@ -8128,11 +8135,41 @@ def _card_node_failure_rows(repo_key, card_id, agent_type, before_seq):
         return []
 
 
-def _land_card_node_retry_rejection(repo_key, seq, card_id, agent_type, decision):
-    """被有界重试拦下的那次派发：事件收口 + 可见回执 + （真实卡片）等待人工恢复。
+def _declare_circuit_awaiting_input(repo_key, card_id, text) -> None:
+    """熔断的真实卡片落 ``awaiting_input``（伪卡片没有 issue 行，状态由事件流承载）。
 
-    拦下的事件本身也带 ``CARD_RETRY_*`` 失败类别——计数侧显式跳过它，否则「没派发」
-    会被当成又一次失败，把连败链越推越长。
+    上一次节点失败已把需求置 failed，而 ``awaiting_input`` 只接受 active/processing；
+    因此先把 failed 恢复为 processing，再交给 ``awaiting_input``。
+    """
+    _cid = str(card_id or "")
+    if not _cid or _cid.startswith("#pr_"):
+        return
+    try:
+        _num = int(_cid.lstrip("#") or 0)
+    except ValueError:
+        _num = 0
+    if _num <= 0:
+        return
+    try:
+        from src.domains.runtime.issues_center import (
+            declare_issue_awaiting_input, resume_issue_from_failed)
+        resume_issue_from_failed(repo_key, _num)
+        _res = declare_issue_awaiting_input(repo_key, _num, questions=text)
+        if not _res.get("changed") and _res.get("reason") not in ("", "already_awaiting_input"):
+            log.warning(f"Pipeline: card node circuit awaiting_input skipped card={card_id} "
+                        f"reason={_res.get('reason')}")
+    except Exception as e:  # noqa: BLE001 - 状态迁移失败不影响熔断结论
+        log.warning(f"Pipeline: card node circuit awaiting_input failed card={card_id}: {e}")
+
+
+def _land_card_node_retry_rejection(repo_key, seq, card_id, agent_type, decision):
+    """被有界重试拦下的那次派发：等待人工恢复 + 事件收口 + 可见回执。
+
+    拦下的事件本身带 ``CARD_RETRY_*`` 失败类别，计数侧按 error_code 排除它——否则
+    「没派发」会被当成又一次失败，把连败链越推越长。
+
+    人工恢复入口必须先于事件收口：收口会把需求置 failed，之后再落 ``awaiting_input``
+    就不可迁移（failed 不在 active/processing 之内）。
     """
     from src.domains.runtime.pipeline import card_node_retry as _cnr
     _circuit = bool(decision.get("circuit"))
@@ -8151,6 +8188,8 @@ def _land_card_node_retry_rejection(repo_key, seq, card_id, agent_type, decision
                      f"backoff_until={str(decision.get('backoff_until') or '') or '-'} "
                      f"last_error_code={str(decision.get('last_error_code') or '') or '-'}"),
     }
+    if _circuit:
+        _declare_circuit_awaiting_input(repo_key, card_id, _text)
     try:
         from src.domains.runtime.event_store import update_event_status
         update_event_status(seq, "failed", result=_text, failure_info=_info,
@@ -8162,19 +8201,6 @@ def _land_card_node_retry_rejection(repo_key, seq, card_id, agent_type, decision
         record_terminal_receipt(repo_key, card_id, agent_type, seq, kind="failed", reason=_text)
     except Exception as e:  # noqa: BLE001 - 回执失败不影响拦截结论
         log.warning(f"Pipeline: card node retry gate receipt failed seq={seq}: {e}")
-    if _circuit and not card_id.startswith("#pr_"):
-        # 真实卡片可直接落到等待人工输入（伪 id 没有 issue 行，状态由事件流承载）。
-        try:
-            _num = int(str(card_id).lstrip("#") or 0)
-        except ValueError:
-            _num = 0
-        if _num > 0:
-            try:
-                from src.domains.runtime.issues_center import declare_issue_awaiting_input
-                declare_issue_awaiting_input(repo_key, _num, questions=_text)
-            except Exception as e:  # noqa: BLE001 - 状态迁移失败不影响熔断结论
-                log.warning(f"Pipeline: card node circuit awaiting_input failed "
-                            f"card={card_id}: {e}")
     log.error(
         f"Pipeline: card node retry gate blocked seq={seq} card={card_id} "
         f"node={agent_type} reason={decision.get('reason')} "
@@ -8184,8 +8210,8 @@ def _land_card_node_retry_rejection(repo_key, seq, card_id, agent_type, decision
         f"last_error_code={decision.get('last_error_code') or '-'}")
 
 
-def _card_node_retry_gate(repo_key, seq, agent_type, issue_id, evt) -> bool:
-    """派发前的有界重试判定；返回 True = 本次派发已被拦下（调用方必须放弃）。
+def _card_node_retry_decision(repo_key, seq, agent_type, issue_id, evt):
+    """派发前的有界重试判定：``None`` = 放行，否则是这次拦截的结论。
 
     只作用于 PR 订阅卡片节点：其它域的失败记账（autopilot 执行重试）有自己的状态机，
     不在此叠加。判定异常按放行处理——门禁自身故障不得阻断正常派发。
@@ -8194,24 +8220,111 @@ def _card_node_retry_gate(repo_key, seq, agent_type, issue_id, evt) -> bool:
         from src.domains.runtime.pipeline import card_node_retry as _cnr
         card_id = str(issue_id or (evt or {}).get("issue_id") or "").strip()
         if not card_id or not _is_pr_sub_card_node(card_id, evt):
-            return False
+            return None
         _limit = _cnr.retry_limit()
         if _limit <= 0:
-            return False
-        account = _cnr.account_from_rows(
-            _card_node_failure_rows(repo_key, card_id, agent_type, seq))
+            return None
+        account = _cnr.account_from_rows(_card_node_failure_rows(
+            repo_key, card_id, agent_type, seq, window=_cnr.scan_window(_limit)))
         decision = _cnr.evaluate(account, limit=_limit)
         if decision.get("allow"):
             if int(account.get("consecutive") or 0) > 0:
                 log.info(f"Pipeline: card node retry gate allow seq={seq} card={card_id} "
                          f"node={agent_type} consecutive_failures={account['consecutive']} "
                          f"limit={_limit}")
-            return False
-        _land_card_node_retry_rejection(repo_key, seq, card_id, agent_type, decision)
-        return True
+            return None
+        return decision
     except Exception as e:  # noqa: BLE001 - 门禁异常放行，不阻断派发
         log.warning(f"Pipeline: card node retry gate skipped (degraded) seq={seq}: {e}")
+        return None
+
+
+#: 到点重派待办：同一 (repo, 卡片, 节点) 只挂一条，避免同一节点叠出多条 timer。
+_card_node_retry_pending: set = set()
+_card_node_retry_pending_lock = threading.Lock()
+
+
+def _card_node_retry_key(params: dict) -> tuple:
+    return (str((params or {}).get("repo_key") or ""),
+            str((params or {}).get("issue_id") or ""),
+            str((params or {}).get("agent_type") or ""))
+
+
+def _card_node_event_superseded(repo_key, card_id, agent_type, seq) -> bool:
+    """是否已有更晚的同卡片同节点事件：有则本次到点重派已被取代。
+
+    读不到就按「已取代」处理——盲目重派一个已收敛的卡片，会比少派一次更难收场。
+    """
+    from src.domains.runtime.pipeline import card_node_retry as _cnr
+    _node_filter, _node_params = _cnr.node_rows_filter()
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT 1 FROM events WHERE repo_key=? AND issue_id=? AND agent_type=? "
+                f"AND seq>? AND {_node_filter} LIMIT 1",
+                (repo_key, card_id, agent_type, int(seq or 0)) + _node_params)
+            return bool(c.fetchone())
+    except Exception as e:  # noqa: BLE001 - 读不到按已取代处理（fail-closed）
+        log.warning(f"Pipeline: card node retry supersede check failed seq={seq}: {e}")
+        return True
+
+
+def _schedule_card_node_backoff_retry(params: dict, delay_seconds) -> bool:
+    """退避未过被拦下的派发：到点按原始参数重派一次。
+
+    timer 在进程内：进程重启后本次到点重派丢失，下一次派发仍会按 events 里的连败账
+    重新判定。重派再次被拦时由门禁自己排下一轮，因此这里只挂一次。
+    """
+    _delay = int(delay_seconds or 0)
+    if _delay <= 0 or not (params or {}).get("seq"):
         return False
+    _key = _card_node_retry_key(params)
+    with _card_node_retry_pending_lock:
+        if _key in _card_node_retry_pending:
+            return False
+        _card_node_retry_pending.add(_key)
+    _t = threading.Timer(_delay + 1, _run_card_node_backoff_retry, args=(dict(params),))
+    _t.daemon = True
+    _t.start()
+    log.info(f"Pipeline: card node backoff retry scheduled seq={params.get('seq')} "
+             f"card={params.get('issue_id')} node={params.get('agent_type')} "
+             f"delay={_delay + 1}s")
+    return True
+
+
+def _run_card_node_backoff_retry(params: dict) -> bool:
+    """到点的退避重派：抢占事件后按原始派发参数重放，门禁按当时的连败账重新判定。"""
+    with _card_node_retry_pending_lock:
+        _card_node_retry_pending.discard(_card_node_retry_key(params))
+    repo_key = str(params.get("repo_key") or "")
+    issue_id = str(params.get("issue_id") or "")
+    agent_type = str(params.get("agent_type") or "")
+    try:
+        seq = int(params.get("seq") or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    if not seq:
+        return False
+    if _card_node_event_superseded(repo_key, issue_id, agent_type, seq):
+        log.info(f"Pipeline: card node backoff retry skip seq={seq} card={issue_id} "
+                 f"node={agent_type} (superseded)")
+        return False
+    try:
+        from src.domains.runtime.pr_merged_sre_retry import claim_for_redispatch
+        _claimed = claim_for_redispatch(seq)
+    except Exception as e:  # noqa: BLE001 - 抢占失败保持 failed，等下一次派发判定
+        log.warning(f"Pipeline: card node backoff retry claim failed seq={seq}: {e}")
+        return False
+    if not _claimed:
+        log.info(f"Pipeline: card node backoff retry skip seq={seq} (not failed-idle)")
+        return False
+    try:
+        _enqueue_pipeline_task(**params)
+    except Exception as e:  # noqa: BLE001 - 重放失败已由派发链路自身收口
+        log.warning(f"Pipeline: card node backoff retry dispatch failed seq={seq}: {e}")
+        return False
+    return True
 
 
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
@@ -8247,10 +8360,29 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     Issue #6706 的有界重试判定——熔断后必须留一条人为重开的路，否则卡片积压无解。
     """
     # Issue #6706：卡片节点重派的有界重试——本函数是所有派发路径的唯一漏斗，
-    # 连败达上限/退避未过即在此拦下（事件收口 + 回执），不再落到 enqueue_task。
-    if seq and not card_retry_bypass and _card_node_retry_gate(
-            repo_key, seq, agent_type, issue_id, evt):
-        return ""
+    # 连败达上限/退避未过即在此拦下（事件收口 + 回执），不再落到 enqueue_task；
+    # 退避未到的那一次按原始参数排到点重派，不靠外部再产生一条派发事件。
+    if seq and not card_retry_bypass:
+        _retry_decision = _card_node_retry_decision(repo_key, seq, agent_type, issue_id, evt)
+        if _retry_decision:
+            _land_card_node_retry_rejection(
+                repo_key, seq, str(issue_id or (evt or {}).get("issue_id") or "").strip(),
+                agent_type, _retry_decision)
+            if _retry_decision.get("reason") == "backoff":
+                _schedule_card_node_backoff_retry({
+                    "repo_key": repo_key, "seq": seq, "agent_type": agent_type,
+                    "backend": backend, "skill_name": skill_name, "evt": evt,
+                    "skill_id": skill_id, "skill_path": skill_path,
+                    "runtime_id": runtime_id, "issue_id": issue_id,
+                    "pool_engine_ids": pool_engine_ids, "user_id": user_id,
+                    "is_scene_recommend": is_scene_recommend,
+                    "pool_engine_source": pool_engine_source,
+                    "pool_selector": pool_selector, "scene_id": scene_id,
+                    "pool_explicit": pool_explicit,
+                    "takeover_placeholder": takeover_placeholder,
+                    "placeholder_engine_ids": placeholder_engine_ids,
+                }, _retry_decision.get("retry_after_seconds"))
+            return ""
     # Issue #5999：Soul 解析与归一（集中入口，PR 订阅 soul-only 的伪键也在此还原为正文）。
     # - PR 订阅匹配用 `soul:<sha1前8位>` 伪键参与同 skill 去重/排除；
     # - 到入队侧必须还原成正文并清空 skill_name（skill 为空即 soul-only，不把 agent_type 当技能）。
