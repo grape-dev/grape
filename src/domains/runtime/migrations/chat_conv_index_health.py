@@ -68,14 +68,15 @@ def inspect_chat_conv_index(conn=None) -> dict:
     """
     from src.kernel import session_manager as _sm
 
+    is_mysql = _sm._is_mysql_backend()
     report = {
-        "backend": "mysql" if _sm._is_mysql_backend() else "sqlite",
+        "backend": "mysql" if is_mysql else "sqlite",
         "state": STATE_SKIPPED,
         "healthy": None,
         "index_columns": [],
         "has_dedupe_column": False,
     }
-    if not _sm._is_mysql_backend():
+    if not is_mysql:
         return report
     try:
         cur = (conn if conn is not None else _sm.db).cursor()
