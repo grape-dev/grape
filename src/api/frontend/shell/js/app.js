@@ -1697,8 +1697,6 @@ function loadEngineMeta() {
       }).catch(function () { apply(fallbackRole === 'Maintainer'); });
     };
     var r = repo || {};
-    var uid = '';
-    try { uid = String((JSON.parse(localStorage.getItem('user') || '{}') || {}).id || ''); } catch (e) {}
     var orgId = '';
     try {
       var _oc = (typeof _orgContext === 'function') ? _orgContext() : null;
@@ -1708,7 +1706,6 @@ function loadEngineMeta() {
       r.orgId || (window._managedRepoOrgMap && window._managedRepoOrgMap[r.fullName])
       || localStorage.getItem('current_org_id') || ''
     );
-    if (!uid) { apply(fallbackRole === 'Maintainer'); return; }
     if (!orgId) { el.textContent = I18N.t('dashboard.member'); return; }
     // 组织成员角色是用户实际所属（/orgs.role），authz 绑定可能滞后；
     // 侧栏只表达“在当前组织是什么角色”，以成员关系为准。

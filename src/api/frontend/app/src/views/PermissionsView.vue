@@ -102,6 +102,9 @@
                   </td>
                   <td>
                     <button v-if="canMember" class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">清空附加角色</button>
+                    <button v-if="canChangeRole && m.role !== 'owner'" class="bt bt-s bt-o" @click="changeMemberRole(m)">
+                      {{ m.role === 'admin' ? '设为成员' : '设为管理员' }}
+                    </button>
                   </td>
                 </tr>
               </tbody>
@@ -353,6 +356,7 @@ const verifyRepo = ref('')
 const verifyResult = ref('')
 
 const currentOrg = computed(() => orgs.value.find((o) => o.id === orgId.value) || {})
+const canChangeRole = computed(() => currentOrg.value.role === 'owner')
 const isPersonal = computed(() => !!currentOrg.value.is_personal)
 const orgDesc = computed(() => (currentOrg.value.name || currentOrg.value.slug || orgId.value) + (isPersonal.value ? ' · 个人空间' : ''))
 function orgNameOf(orgId) {
@@ -376,9 +380,7 @@ const grantRoles = computed(() => roles.value.filter((r) => {
   if (!r.is_system) {
     return grantKind.value === 'org' ? r.role_domain !== 'repo' : r.role_domain !== 'org'
   }
-  return grantKind.value === 'org'
-    ? r.code.startsWith('org-') && r.code !== 'org-owner'
-    : r.code.startsWith('repo-')
+  return grantKind.value === 'repo' && r.code.startsWith('repo-')
 }))
 function onGrantKindChange() {
   if (grantKind.value !== 'repo') grantRepo.value = ''
@@ -470,6 +472,7 @@ async function call(method, url, body) {
     if (method === 'GET') return await API.get(url)
     if (method === 'POST') return await API.post(url, body)
     if (method === 'PUT') return await API.put(url, body)
+    if (method === 'PATCH') return await API.patch(url, body)
     if (method === 'DEL') return await API.del(url)
   } catch (e) {
     const msg = _apiErrorText(e)
@@ -621,6 +624,14 @@ async function grantSelected() {
   }
   if (failed.length) G.app.showToast('部分仓库授权失败：' + failed.join(', '))
   previewResult.value = null
+  await loadOrg()
+}
+async function changeMemberRole(m) {
+  const next = m.role === 'admin' ? 'member' : 'admin'
+  const label = next === 'admin' ? '管理员' : '成员'
+  if (!window.confirm(`把 ${m.username || m.user_id} 设为组织${label}？`)) return
+  await call('PATCH', '/orgs/' + encodeURIComponent(orgId.value) + '/members/' + encodeURIComponent(m.user_id), { role: next })
+  G.app.showToast('成员角色已更新为' + label)
   await loadOrg()
 }
 async function removeMemberGrants(uid) {
