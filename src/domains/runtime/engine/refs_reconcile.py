@@ -269,23 +269,19 @@ class RuntimeRefReconciler:
             self._warn("devops_pipeline_scene", _e, action="step-failed")
 
     def _remap_autopilot_bindings(self, ids, keep_id) -> None:
-        """自动化任务的引擎列表同样改指向存活行（任务级意图声明不悬空）。"""
+        """自动化任务的引擎列表同样改指向存活行（任务级意图声明不悬空）。
+
+        复用 engine_select 的共用实现（mgmt lib + cross_write 意图登记/补偿，
+        QA CS1-14 收敛重复逐行写）；脏 JSON 行计数并经回调记入
+        self._warn(action="parse-skipped")，不静默（QA CS3-01）。
+        """
         try:
-            from src.domains.mgmt import public as _mgmt_ap
-            rid_map = {rid: keep_id for rid in ids}
-            changed = 0
-            for tid, raw in _mgmt_ap.list_autopilot_engine_ids_nonempty():
-                try:
-                    eids = json.loads(raw or "[]")
-                except Exception:  # noqa: BLE001  # 脏 JSON 跳过该行，其余照常对账
-                    continue
-                if not isinstance(eids, list):
-                    continue
-                new_eids = [rid_map.get(eid, eid) for eid in eids]
-                if new_eids != eids:
-                    _mgmt_ap.set_autopilot_engine_ids_any(tid, json.dumps(new_eids, ensure_ascii=False))
-                    changed += 1
-            self.report["autopilot_bindings_remapped"] = changed
+            from src.domains.runtime.engine.engine_select import _remap_autopilot_engine_ids
+            self.report["autopilot_bindings_remapped"] = _remap_autopilot_engine_ids(
+                {rid: keep_id for rid in ids},
+                on_parse_skip=lambda n: self._warn(
+                    "autopilot_tasks", f"dirty engine_runtime_ids JSON rows skipped: {n}",
+                    action="parse-skipped"))
         except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
             self._warn("autopilot_tasks", _e, action="step-failed")
 
