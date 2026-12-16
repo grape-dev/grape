@@ -194,6 +194,13 @@ KNOWLEDGE_CACHE_MAX = int(os.environ.get("KNOWLEDGE_CACHE_MAX", "1000"))  # 最�
 
 _sync_not_found: set[int] = set()  # sync_loop 文件不存在的记录 ID（跳过重复处理）
 
+# 单轮同步的页数上限。分页游标必须逐行推进：任何「跳过本行」的分支如果绕过游标赋值，
+# 同一批 500 行就会被无限重扫，每行每轮各进一次进程全局 db_lock。实测这种驻留把 mgmt
+# 的锁占用推到 100%（76 次/秒进锁、91.7% 线程采样停在本函数），全站页面一起排队。
+# 任何漏推进的分支都只能让单轮多翻几页，不会跨轮累积。
+_SYNC_MAX_PAGES = int(os.environ.get("KNOWLEDGE_SYNC_MAX_PAGES", "400"))
+_SYNC_NOT_FOUND_MAX = 20000
+
 def read_with_cache(storage_key: str, db_hash: str) -> str | None:
     """从内存缓存或 OBS 存储读取知识正文（hash 比对保证一致性）。
 
@@ -955,9 +962,10 @@ def _knowledge_sync_pass(storage):
     from src.kernel.session_manager import db, db_lock
 
     _t0 = time.time()
-    _scanned = _synced = _failed = 0
+    _scanned = _synced = _failed = _not_found = 0
     cursor = 0
-    while True:
+    _page = 0
+    for _page in range(_SYNC_MAX_PAGES):
         with db_lock:
             c = db.cursor()
             rows = c.execute(
@@ -970,6 +978,7 @@ def _knowledge_sync_pass(storage):
             break
         for row in rows:
             rid, file_path, scope, repo_key, agent_type, issue_num = row
+            cursor = rid
             if rid in _sync_not_found:
                 continue
             try:
@@ -983,8 +992,13 @@ def _knowledge_sync_pass(storage):
                 else:
                     full_path = os.path.join(_ws_repo, file_path)
                 if not os.path.isfile(full_path):
-                    _sync_not_found.add(rid)
-                    log.error(f"[knowledge] sync skip id={rid}: file not found {full_path} (repo may be deleted)")
+                    if len(_sync_not_found) < _SYNC_NOT_FOUND_MAX:
+                        _sync_not_found.add(rid)
+                    _not_found += 1
+                    # 整批文件都不可达时逐条 ERROR 会刷出数百行，且每条都经
+                    # obs-log-writer 再进一次库；只留首批明细，其余并进轮末汇总。
+                    if _not_found <= 5:
+                        log.warning(f"[knowledge] sync skip id={rid}: file not found {full_path} (repo may be deleted)")
                     continue
                 content = ""
                 with open(full_path, encoding="utf-8") as f:
@@ -1037,9 +1051,10 @@ def _knowledge_sync_pass(storage):
             except Exception as e:
                 _failed += 1
                 log.warning(f"[knowledge] sync failed id={rid}: {e}")
-            cursor = rid
         if len(rows) < 500:
             break
+    else:
+        log.warning(f"[knowledge] sync pass hit page cap {_SYNC_MAX_PAGES}, resume next round")
     with db_lock:
         c3 = db.cursor()
         remaining = c3.execute(
@@ -1054,7 +1069,8 @@ def _knowledge_sync_pass(storage):
     except Exception as e:
         log.error(f"[knowledge] sync baseline files error: {e}")
     log.info(f"[knowledge] sync pass done in {time.time() - _t0:.1f}s "
-             f"scanned={_scanned} synced={_synced} failed={_failed} remaining={remaining}")
+             f"pages={_page + 1} scanned={_scanned} synced={_synced} "
+             f"failed={_failed} not_found={_not_found} remaining={remaining}")
     # Issue #103：清理 7 天前的 failed 队列记录
     try:
         _cutoff = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
