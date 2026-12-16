@@ -4943,18 +4943,6 @@ def _webhook_action_error(err: Exception) -> HTTPException:
         return HTTPException(status_code=400, detail={
             "code": 400, "error_code": "WEBHOOK_URL_NOT_CONFIGURED",
             "message": "服务地址尚未配置，暂时无法重建 webhook，请联系管理员"})
-    if "admin authorization required" in _msg or "owner admin required" in _msg:
-        return HTTPException(status_code=403, detail={
-            "code": 403, "error_code": "REPO_ADMIN_REQUIRED",
-            "message": "平台账号不是该仓库管理员，需用仓库管理员的账号重新托管后再试"})
-    if "not owner-mode" in _msg:
-        return HTTPException(status_code=400, detail={
-            "code": 400, "error_code": "WEBHOOK_SECRET_NOT_APPLICABLE",
-            "message": "该平台的验签密钥由推送凭据承担，请先绑定推送凭据或重新托管"})
-    if "webhook_url not configured" in _msg:
-        return HTTPException(status_code=400, detail={
-            "code": 400, "error_code": "WEBHOOK_URL_NOT_CONFIGURED",
-            "message": "服务地址尚未配置，暂时无法重建 webhook，请联系管理员"})
     # Issue #7037 D4：上游 403/404/401 归四类结果语义，回结果导向文案，
     # 不把 ``POST .../hooks failed (404)`` 原文透给前端。
     from src.domains.mgmt.routes import _vcs_error_map as _vem
@@ -5085,8 +5073,8 @@ def rehost_repo_with_current_user(owner: str, repo_name: str,
         # 托管人已写入 → 默认候选链首位即该账号令牌，立即建 hook（不等 15min 对齐）。
         rebuild_managed_webhook(_rk)
     except Exception as e:  # noqa: BLE001 - owner 模式不可用时回落到通用修复
-        if (getattr(e, "error_code", "") == "WEBHOOK_SECRET_NOT_APPLICABLE"
-                or "not owner-mode" in str(e or "")):
+        # REQ-D16：只认结构化 error_code，不再匹配上游/内部文案（措辞一变就静默退回 502）。
+        if getattr(e, "error_code", "") == "WEBHOOK_SECRET_NOT_APPLICABLE":
             try:
                 repair_host(_owner, _name, provider=_provider, user=user)
                 # repair_host 在路径 A 会把 host_user_id 写回 0；本次动作语义是
@@ -5114,8 +5102,11 @@ def rehost_repo_with_current_user(owner: str, repo_name: str,
         "is_hosted": bool(state.get("complete")),
         "credential_complete": bool(state.get("complete")),
         "missing": state.get("missing", []),
-        "host_status": str(get_host_status(_rk) or ""),
-        "admin_required": str(get_host_status(_rk) or "") == ADMIN_REQUIRED_STATUS,
+        # CS1-11：同一行在列表/设置页/补绑/rehost 四个出参上必须给同一个答案。
+        "host_status": _compose_host_status(bool(state.get("complete")),
+                                            str(get_host_status(_rk) or "")),
+        "admin_required": _compose_host_status(bool(state.get("complete")),
+                                               str(get_host_status(_rk) or "")) == ADMIN_REQUIRED_STATUS,
     }
 
 

@@ -385,7 +385,11 @@ def test_rehost_repair_path_rewrites_host_user(monkeypatch):
                         lambda *a, **k: {"repo_key": RK_GH, "host_user_id": "u9"})
 
     def _rebuild(*a, **kw):
-        raise RuntimeError("not owner-mode repo (path A webhook secret is the dialect token)")
+        # 生产侧 raise 的是带 error_code 的 WebhookAlignError；这里照抄真实形态，
+        # 不再用「纯文本 RuntimeError」逼实现去匹配文案（REQ-D16）。
+        raise align.WebhookAlignError(
+            align.WEBHOOK_SECRET_NOT_APPLICABLE,
+            "not owner-mode repo (path A webhook secret is the dialect token)")
 
     monkeypatch.setattr(align, "rebuild_managed_webhook", _rebuild)
     monkeypatch.setattr(repos_mod, "repair_host", lambda *a, **k: {"repaired": True})
