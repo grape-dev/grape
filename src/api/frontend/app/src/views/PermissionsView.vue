@@ -122,11 +122,11 @@
                 <option value="org">本组织</option>
                 <option value="repo">指定仓库</option>
               </select>
-              <input v-if="grantKind === 'repo'" v-model.trim="grantRepo" class="ipt" list="orgRepoList" placeholder="仓库名" :disabled="grantAllRepos" />
-              <label v-if="grantKind === 'repo'" class="perm-inline">
-                <input v-model="grantAllRepos" type="checkbox" />
-                <span>全部仓库</span>
-              </label>
+              <select v-if="grantKind === 'repo'" v-model="grantRepo" class="ipt">
+                <option value="">选择仓库</option>
+                <option value="__all__">全部仓库</option>
+                <option v-for="repo in repos" :key="repo" :value="repo">{{ repo }}</option>
+              </select>
             </div>
             <div class="srow">
               <label>角色</label>
@@ -136,8 +136,8 @@
               </select>
             </div>
             <div class="perm-actions">
-              <button class="bt bt-o" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo && !grantAllRepos) || grantAllRepos || (grantAllRepos && !repos.length)" @click="previewGrant">预览影响</button>
-              <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo && !grantAllRepos) || (grantAllRepos && !repos.length)" @click="grantSelected">授权</button>
+              <button class="bt bt-o" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && (!grantRepo || grantRepo === '__all__')) || (grantRepo === '__all__' && !repos.length)" @click="previewGrant">预览影响</button>
+              <button class="bt bt-p" :disabled="!grantMember || !grantRoleCode || (grantKind === 'repo' && !grantRepo) || (grantRepo === '__all__' && !repos.length)" @click="grantSelected">授权</button>
             </div>
             <p v-if="previewResult" class="tx t2">
               将获得 {{ previewResult.added.length }} 项能力，将失去 {{ previewResult.removed.length }} 项；库中绑定未改变。
@@ -313,7 +313,6 @@ const previewRoleResult = ref(null)
 const grantMember = ref('')
 const grantKind = ref('org')
 const grantRepo = ref('')
-const grantAllRepos = ref(false)
 const keyEditorOpen = ref(false)
 const orgVerifyMember = ref('')
 const orgVerifyCap = ref('')
@@ -347,7 +346,7 @@ const grantRoles = computed(() => roles.value.filter((r) => {
     : r.code.startsWith('repo-')
 }))
 function onGrantKindChange() {
-  if (grantKind.value !== 'repo') grantAllRepos.value = false
+  if (grantKind.value !== 'repo') grantRepo.value = ''
   if (!grantRoles.value.some((r) => r.code === grantRoleCode.value)) grantRoleCode.value = ''
 }
 const keyCaps = computed(() => caps.value.filter((c) => c.domain === keyScopeKind.value))
@@ -539,8 +538,9 @@ async function previewGrant() {
 }
 async function grantSelected() {
   if (!grantMember.value || !grantRoleCode.value) return
+  const allRepos = grantKind.value === 'repo' && grantRepo.value === '__all__'
   let scopes = []
-  if (grantKind.value === 'repo' && grantAllRepos.value) {
+  if (allRepos) {
     scopes = [...new Set(repos.value.map((r) => String(r || '').trim()).filter(Boolean))]
       .map((repo) => scopeOf('repo', repo)).filter(Boolean)
   } else {
@@ -562,7 +562,7 @@ async function grantSelected() {
     }
   }
   if (ok) {
-    G.app.showToast(grantAllRepos.value
+    G.app.showToast(allRepos
       ? `授权成功：${grantRoleCode.value} → ${ok} 个仓库`
       : `授权成功：${grantRoleCode.value} → ${scopes[0]}`)
   }
