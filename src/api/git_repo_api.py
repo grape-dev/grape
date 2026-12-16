@@ -1193,12 +1193,15 @@ def _probe_bot_account_identity(provider: str, username: str) -> dict | None:
 
 
 def _bot_account_usernames(provider: str, owner: str = "") -> list:
-    """bot 账号身份名单（Issue #4087 REPO_OWNER_IS_BOT 判据，60s 进程内缓存）。
+    """登记 bot 身份记录（Issue #4087 REPO_OWNER_IS_BOT 判据，60s 进程内缓存）。
 
-    Issue #5403：由「仅用户名列表」升级为结构化身份记录（username + 账号 id/type），
-    供 ``validate_owner_repo`` 做同名消歧。只有 owner 命中登记名时才探测账号事实
-    （避免普通请求打上游 /user）；探测失败仍 fail-open（返回不可确认记录，不误拦
-    同名真实属主）。``owner`` 为空时返回纯用户名列表（既有调用方兼容）。
+    Issue #5403：由「仅用户名列表」升级为结构化记录（username + 凭据账号 id/type）。
+    只有 owner 命中登记名时才探测凭据账号事实（避免普通请求打上游 /user）；探测失败
+    fail-open（返回 id 为空的记录，不误拦同名真实属主）。
+
+    Issue #7136：记录的 ``id`` 属于**凭据账号**，``type`` 是平台上报值——它们只提供
+    事实，拦不拦由 `validate_owner_repo` 按账号归属（owner 账号 id + 仓库归属）判。
+    ``owner`` 为空时返回纯用户名列表（既有调用方兼容）。
     """
     now = time.monotonic()
     if (_bot_names_cache["provider"] == provider
@@ -1260,12 +1263,62 @@ def _bot_account_identity_cached(provider: str, username: str, now: float):
     return ident
 
 
-def _repo_identity_error_detail(error_code: str, owner: str, repo: str) -> dict:
+def _probe_owner_account(provider: str, owner: str, repo: str):
+    """取 owner 段的账号事实（Issue #7136，经 mgmt 公共门面）；不可判定返回 None。"""
+    try:
+        from src.domains.mgmt.public import get_owner_account_identity
+        return get_owner_account_identity(provider, owner, repo)
+    except Exception as e:  # noqa: BLE001 - 探测失败按不可判定（fail-open）
+        log.debug(f"owner account fact probe failed ({provider}/{owner}/{repo}): {e}")
+        return None
+
+
+def _owner_account_fact(provider: str, owner: str, repo: str):
+    """owner 账号事实缓存（60s 同口径，键含 provider/owner/repo 三维）。
+
+    同一个 owner 名下可能托管多个仓库，「owner 名下有没有这个仓」是仓库维度的事实，
+    只按 owner 缓存会把 A 仓归属结论套到 B 仓上（Issue #7136）。缓存与 bot 事实共用
+    一条有界表，键首段区分维度。
+    """
+    now = time.monotonic()
+    key = ("owner_fact", str(provider or ""),
+           str(owner or "").strip().lower(), str(repo or "").strip().lower())
+    cached = _bot_identity_cache.get(key)
+    if cached and now < cached[1]:
+        return cached[0]
+    fact = _probe_owner_account(provider, owner, repo)
+    _bot_identity_cache_trim(now)
+    _bot_identity_cache[key] = (fact, now + _REPO_BOT_NAMES_CACHE_TTL_S)
+    return fact
+
+
+def _owner_guard_facts(provider: str, owner: str, repo: str) -> "tuple[str, bool | None]":
+    """出站守卫的归属入参 (owner 账号 id, 该账号是否本仓属主)。
+
+    只在 owner 命中登记 bot 名时才探测（调用方先判 ``_bot_account_usernames`` 非空）：
+    普通仓库的请求不因 #7136 多打一次上游。事实缺失返回 ``("", None)`` → 守卫 fail-open。
+    """
+    fact = _owner_account_fact(provider, owner, repo)
+    if not isinstance(fact, dict):
+        return "", None
+    return str(fact.get("id") or ""), fact.get("owns_repo")
+
+
+def _repo_identity_error_detail(error_code: str, owner: str, repo: str,
+                                provider: str = "") -> dict:
     if error_code == "REPO_OWNER_IS_BOT":
+        # 拒绝依据是账号归属：owner 段就是平台 bot 账号，且该账号名下没有这个仓。
+        # 文案给出可执行写法——只报「got a bot account」时调用方无从自救（#7136）。
+        _prov = str(provider or "gitcode")
         return {"code": 400, "error_code": error_code, "reason": error_code,
-                "message": ("REPO_OWNER must be the repository owner, got a bot account "
-                            f"({owner!r}); derive owner/repo from repo_key/repository, "
-                            "never from a bot/login account")}
+                "provider": _prov, "owner": owner, "repo": repo,
+                "message": (f"owner {owner!r} is the platform bot account for {_prov} and "
+                            f"has no repository {owner!r}/{repo!r}"),
+                "hint": ("owner must be the repository owner, not the registered bot account"),
+                "action": (f"pass the repository's own owner/name (from REPO_FULL_NAME or "
+                           f"repo_key, e.g. `--owner {_prov}:<owner> --repo <repo>`); if "
+                           f"{owner!r} really owns {repo!r}, point the platform bot at a "
+                           f"dedicated bot account: PUT /api/admin/repo-platforms/{_prov}/bot")}
     return {"code": 400, "error_code": error_code, "reason": error_code,
             "message": ("invalid repository full name: owner and repo segments must be "
                         "non-empty and must not contain '/' "
@@ -1820,7 +1873,7 @@ def _classify_credential_failure(provider: str, repo_key: str, source: str,
 def _repo_token_identity(provider: str, owner: str, repo: str) -> "tuple[str, str, str]":
     """`_repo_token` 的身份段：前缀归一、出站校验、404 熔断与 repo_key 派生。
 
-    与凭据段分开（Issue #5403/#6326）：owner 的判据（#4087 硬校验、#5403 bot 消歧）
+    与凭据段分开（Issue #5403/#6326）：owner 的判据（#4087 硬校验、#7136 bot 账号归属）
     收在这一处，凭据链只消费返回的 ident / repo_key。返回 (owner, ident, repo_key)。
     """
     # Issue #5403 / #6326：裸 owner 与 `provider:<owner>` 前缀等价——校验、身份与 repo_key
@@ -1829,14 +1882,21 @@ def _repo_token_identity(provider: str, owner: str, repo: str) -> "tuple[str, st
     _owner = _strip_owner_prefix(provider, owner)
     # Issue #4087：出站前硬校验 owner/repo——空段/含 '/' → 400 INVALID_REPO_FULL_NAME，
     # bot 账号当 owner → 400 REPO_OWNER_IS_BOT；不让畸形身份拼进上游路径。
+    # Issue #7136：bot 判据按账号归属——只有 owner 命中登记 bot 名时才解析「owner 段账号
+    # 是否就是本仓属主」（普通仓库请求不多打上游）；事实缺失 → 放行，不按名字等值误拦。
     from src.kernel.repo_key import validate_owner_repo
-    _ident_err = validate_owner_repo(_owner, repo, _bot_account_usernames(provider, _owner),
-                                     provider=provider)
+    _bot_records = _bot_account_usernames(provider, _owner)
+    _owner_id, _owns_repo = (_owner_guard_facts(provider, _owner, repo) if _bot_records
+                             else ("", None))
+    _ident_err = validate_owner_repo(_owner, repo, _bot_records, provider=provider,
+                                     owner_id=_owner_id, owner_owns_repo=_owns_repo)
     if _ident_err:
         log.warning(f"repo_identity.reject_outbound {_ident_err} provider={provider} "
-                    f"owner={_owner!r} repo={repo!r}")
+                    f"owner={_owner!r} repo={repo!r} owner_id={_owner_id!r} "
+                    f"owns_repo={_owns_repo!r}")
         raise HTTPException(status_code=400,
-                            detail=_repo_identity_error_detail(_ident_err, _owner, repo))
+                            detail=_repo_identity_error_detail(_ident_err, _owner, repo,
+                                                               provider))
     _ident = f"{provider}:{_owner}/{repo}"
     # Issue #4087：短熔断——近期反复 Project not found 的仓库直接 404，不再打上游。
     if _repo_404_breaker_open(_ident):
