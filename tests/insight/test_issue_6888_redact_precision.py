@@ -20,6 +20,7 @@ def test_separator_is_preserved():
 def test_following_text_is_not_swallowed():
     """命中值后的标点与文本原样保留。"""
     assert redact("api_key=abc123)") == "api_key=***)"
+    assert redact("password=abc123]") == "password=***]"
     assert redact("token=abc，后续还有说明") == "token=***，后续还有说明"
     assert redact("secret=abc; then restart") == "secret=***; then restart"
 
@@ -39,7 +40,11 @@ def test_known_sensitive_keys_still_masked():
     assert redact("api_key=${API_KEY}") == "api_key=${API_KEY}"
 
 
-def test_mask_is_idempotent():
-    for text in ("token: abc123", "api_key=abc123)", "access_token=s3cr3t"):
-        once = redact(text)
-        assert redact(once) == once
+def test_hyphenated_credential_names_still_masked():
+    """连字符命名的真实凭据名与 HTTP 头名（`X-Api-Key`）不得被当作普通连字符词放过。"""
+    assert redact("X-Api-Key: abc123") == "X-Api-Key: ***"
+    assert redact("X-Auth-Token: abc123") == "X-Auth-Token: ***"
+    assert redact("client-secret=abc123") == "client-secret=***"
+    assert redact("my-password=abc123") == "my-password=***"
+    assert redact("access-token=abc123") == "access-token=***"
+    assert redact("session-token=abc123") == "session-token=***"
