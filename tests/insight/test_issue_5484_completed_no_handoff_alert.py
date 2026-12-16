@@ -130,6 +130,42 @@ class TestMetric:
         _insert(6, errors='{"error_code": "HANDOFF_MISSING", "status": "failed"}')
         assert _count(_cutoff()) == [(REPO, 2)]
 
+    # ---- Issue #7026：口径 = 缺交接且未恢复（已自愈不计入） ----
+
+    def test_recovered_task_is_not_counted(self):
+        """缺交接 → 续跑轮成功交棒（带 HANDOFF_RECOVERED）→ 不再计入（指标 0）。"""
+        _insert(7, errors=(
+            '[{"error_code": "HANDOFF_MISSING", "attempt": 1},'
+            ' {"error_code": "HANDOFF_RECOVERED", "from": "a2a_event", "attempt": 1}]'))
+        assert _count(_cutoff()) == []
+
+    def test_recovered_event_resolves(self):
+        """已自愈任务主体 → 指标 0 → 事件走 resolved（噪声收口）。"""
+        _insert(8, errors=(
+            '[{"error_code": "HANDOFF_MISSING", "attempt": 1},'
+            ' {"error_code": "HANDOFF_RECOVERED", "from": "a2a_event", "attempt": 1}]'))
+        al.evaluate_rules()
+        assert _events(status="firing") == []
+
+    def test_true_broken_chain_still_counted(self):
+        """真断链仍计入：续跑被跳过（RESUME_SKIPPED，无 RECOVERED）。"""
+        _insert(9, errors=(
+            '[{"error_code": "HANDOFF_MISSING", "attempt": 1},'
+            ' {"error_code": "HANDOFF_RESUME_SKIPPED", "reason": "engine_no_resume"}]'))
+        assert _count(_cutoff()) == [(REPO, 1)]
+
+    def test_resume_failed_without_recovered_still_counted(self):
+        """续跑轮仍未交棒（只有 MISSING，无 RECOVERED）→ 仍计入。"""
+        _insert(10, errors='[{"error_code": "HANDOFF_MISSING", "attempt": 2}]')
+        assert _count(_cutoff()) == [(REPO, 1)]
+
+    def test_mixed_recovered_and_broken_counts_only_broken(self):
+        _insert(17, errors=(
+            '[{"error_code": "HANDOFF_MISSING", "attempt": 1},'
+            ' {"error_code": "HANDOFF_RECOVERED", "from": "issue_waiting"}]'))
+        _insert(18, errors='[{"error_code": "HANDOFF_MISSING", "attempt": 1}]')
+        assert _count(_cutoff()) == [(REPO, 1)]
+
 
 class TestSeedRule:
     def test_rule_definition_matches_spec(self):
@@ -142,6 +178,22 @@ class TestSeedRule:
         assert rule["severity"] == "warning"
         assert rule["seed_source"] == "GrapeCompletedNoHandoff"
         assert int(rule.get("enabled", 1)) == 1
+
+    def test_seed_description_matches_implementation(self):
+        """Issue #7026：描述不得声称「平台默认已自动补派下游」（主线无该实现），
+        且写明兜底 = 原会话续跑一次、已自愈不计入。"""
+        rule = next(r for r in al.SEED_RULES if r["name"] == RULE)
+        desc = rule["description"]
+        assert "自动补派下游" not in desc
+        assert "续跑" in desc and "自愈" in desc
+
+    def test_docs_metric_wording_matches_code_signatures(self):
+        """文档口径与代码签名一致：HANDOFF_MISSING/HANDOFF_RECOVERED，无幻影签名。"""
+        doc = os.path.join(ROOT, "docs", "weekly-13", "handoff-completion-check.md")
+        text = open(doc, encoding="utf-8").read()
+        assert "COMPLETED_NO_HANDOFF" not in text
+        assert "HANDOFF_MISSING" in text and "HANDOFF_RECOVERED" in text
+        assert runtime_public.HANDOFF_RECOVERED_SIGNATURE == "HANDOFF_RECOVERED"
 
     def test_seed_is_idempotent(self):
         with db_lock:
