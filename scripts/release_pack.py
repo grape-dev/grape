@@ -252,8 +252,8 @@ def pack_backend(ts):
         print("        打包前请先构建：cd src/api/frontend/app && npm ci && npm run build")
         sys.exit(1)
     # Issue #7036：出包前跑前端发布门禁——键与产物摘要绑定 / 产物 build_commit 不旧于
-    # 源码 / 无 .bak-* 残留。半旧产物混包正是「同号下发两份不同 bundle」的根因，
-    # 任一断言未过即中止出包（旧 bundle 输入非 0 退出的验收见
+    # 源码 / 无 .bak-* 残留。半旧产物混包会让同号键下发两份不同 bundle，任一断言未过
+    # 即中止出包（旧 bundle 输入非 0 退出的验收见
     # tests/api/test_verify_frontend_release.py）。
     gate = subprocess.run(
         [sys.executable, os.path.join(ROOT, "scripts", "verify_frontend_release.py")],

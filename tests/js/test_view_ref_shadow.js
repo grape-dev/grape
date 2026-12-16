@@ -80,8 +80,8 @@ check('event view asset cache-busters are content-bound', function () {
     'utf8'
   );
   const shell = fs.readFileSync(path.resolve(__dirname, '../../src/api/frontend/shell/index.html'), 'utf8');
-  // Issue #7036：两类缓存键都是产物内容摘要（8 位十六进制），不再数字 bump——
-  // 摘要由产物内容决定，键在场且为摘要口径即满足「内容变必有新键」。
+  // 两类缓存键都是产物内容摘要（8 位十六进制）：摘要由产物内容决定，
+  // 键在场且为该口径即等价「内容变必有新键」。
   const cssV = (entry.match(/\?v=([0-9a-f]{8})'/) || [])[1];
   const jsV = (shell.match(/viewjs\/event-view\.js\?v=([0-9a-f]{8})/) || [])[1];
   assert.ok(cssV && jsV, 'both cache-busting keys must be 8-hex digests');

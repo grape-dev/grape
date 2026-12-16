@@ -80,10 +80,9 @@ VENDOR = {
 }
 
 REF = re.compile(r"([A-Za-z_.\-/]+\.(?:js|css))\?v=(\d+)(?=[\"'])")
-# Issue #7036：`/static-vue/viewjs/` chunk 的 ?v= 已是产物内容摘要（sha256 前 8 位
-# 十六进制，含字母），由 test_frontend_bundle_source_ratchet.py（源指纹冻结）与
-# scripts/verify_frontend_release.py（发布门禁：键==产物摘要）把守，不再进本表的
-# 数字冻结口径（纯数字摘要会被本正则误收，故显式排除 viewjs 引用）。
+# viewjs 的 `?v=` 是产物内容摘要（8 位十六进制，可含字母），不进 REF 的数字冻结：
+# 键与产物绑定由 scripts/verify_frontend_release.py 校验，源变则键变由
+# tests/api/test_frontend_bundle_source_ratchet.py 冻结。纯数字摘要会被 REF 误收，故跳过。
 VIEWJS_PREFIX = "/static-vue/viewjs/"
 
 

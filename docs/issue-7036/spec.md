@@ -1,6 +1,6 @@
 # Issue #7036 需求文档（Spec）
 
-> 目标合入分支：`dev-liufei`（基线快照 `1ae8ee8b`） | 2026-12-16
+> 目标合入分支：`dev-liufei`（基线快照 `bb7b4cdd`） | 2026-12-16
 
 ## 问题
 
@@ -16,9 +16,10 @@
 
 **目标**：
 1. chunk 缓存键（壳页 `?v=` 与 entry 运行时注入 CSS 的 `?v=`）由**产物内容摘要**（sha256 前 8 位十六进制）生成；
-2. 抬档生成器 `scripts/recompute_frontend_bundle_ratchet.py` 从「整数 +1」改为「按产物摘要写入」（幂等：源与产物未变重跑无 diff）；
-3. 源指纹棘轮 `tests/api/test_frontend_bundle_source_ratchet.py` 的 `PAGE_VER`/`INJECT_VER` 正则与冻结表口径放宽为 8 位十六进制，保留「源变则键必变」；
-4. 新增发布门禁 `scripts/verify_frontend_release.py` 三断言（exit 0/1/2，范式对齐 `deploy_preflight.py`）；
+   边界：本目标的键 = 由产物内容派生、可复算的两类键（`/static-vue/viewjs/<chunk>.js?v=` 与 entry 注入 CSS 键）。壳页里 `/static/js/<file>.js?v=<int>`、`all-views.css?v=<int>` 一类手写常量不由产物内容派生，仍归 `tests/api/test_frontend_cache_version_ratchet.py` 的数字冻结，不在本次口径内。
+2. 抬档生成器 `scripts/recompute_frontend_bundle_ratchet.py` 从「整数 +1」改为「按产物摘要写入」（幂等：源与产物未变重跑无 diff）；落键要求产物 `build_commit == HEAD`，源改动未落进产物时非 0 退出；
+3. 源指纹棘轮 `tests/api/test_frontend_bundle_source_ratchet.py` 的 `PAGE_VER`/`INJECT_VER` 正则与冻结表口径放宽为 8 位十六进制，保留「源变则键必变」；解析与摘要口径抽到 `scripts/frontend_bundle_source.py`，棘轮/生成器/门禁共用；
+4. 新增发布门禁 `scripts/verify_frontend_release.py` 三断言（exit 0/1/2，git 不可用归 exit 2，范式对齐 `deploy_preflight.py`）；断言②判据为 `build_commit` 等于 HEAD 或是 HEAD 的后代；
 5. `scripts/release_pack.py` 出包前调门禁；发版步骤约定备份移出 `static-dist/viewjs`。
 
 **非目标**：不改用户可见界面与业务逻辑；不做单文件替换发版；不重构 38 个视图组件。
