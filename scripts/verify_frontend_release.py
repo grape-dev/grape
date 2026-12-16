@@ -93,9 +93,10 @@ def check_page_keys(dist: Path, shell: Path) -> Check:
             if not target.is_file():
                 problems.append(f"{page.name}: {chunk} 产物缺失")
                 continue
-            if key != digest8(target):
+            expected = digest8(target)  # CS4-23：一次读+sha256，判定与文案复用
+            if key != expected:
                 problems.append(
-                    f"{page.name}: {chunk}?v={key} != 产物摘要 {digest8(target)}"
+                    f"{page.name}: {chunk}?v={key} != 产物摘要 {expected}"
                 )
     if problems:
         return c.fail(

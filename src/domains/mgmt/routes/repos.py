@@ -689,15 +689,15 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
         _cred = _cred_states.get(repo_key) if in_managed else None
         if _cred is not None:
             # 出参映射走 user_db.credential_state_fields（三接口单一实现）：
-            # is_hosted=托管行存在，缺项走 credential_missing。
+            # is_hosted=凭据齐备（对外兼容口径），存在性由 in_managed 表达。
             _cred_out = user_db.credential_state_fields(_cred)
             hosted = _cred_out["is_hosted"]
             cred_missing = _cred_out["credential_missing"]
         else:
-            # 判定不可用（rc 读失败）时回退「托管行存在」口径，不再用 webhook_id
-            # 充当托管判据（缺 webhook 的半截托管行同样是已托管）。
+            # 判定不可用（rc 读失败）时回退到既有「托管行 + 记录存在」口径，
+            # 不用常量 true 冒充齐备。
             _cred_out = None
-            hosted = in_managed
+            hosted = in_managed and bool(managed.get(repo_key))
             cred_missing = False
         # Issue #6677：真实使用失败（401/403）投影为两态，优先于旧的托管诊断。
         _health = _health_states.get(repo_key) or {
@@ -3935,10 +3935,9 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
                 _flags["credential_missing"], r.get("host_status", ""))
             _cred_flags[r["repo_key"]] = _flags
         else:
-            # 判定不可用（rc 读失败）时回退：本端点只列托管行，行存在即已托管。
+            # 判定不可用（rc 读失败）时回退到既有 webhook 口径，不用常量 true 冒充齐备。
             _cred_flags[r["repo_key"]] = {
-                # 本端点只列托管行：行存在即已托管。
-                "is_hosted": True,
+                "is_hosted": bool(r.get("webhook_id")),
                 "credential_complete": None,
                 "missing": [],
                 "credential_missing": False,
@@ -4678,9 +4677,7 @@ def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
         "bot_username": repo_bot_username,
         "repo_key": repo_key,
         "verified": True,
-        # Issue #7037：托管行存在即 is_hosted；「是否补齐」用 credential_complete 表达，
-        # 前端不得再用 is_hosted 判定补绑成功。
-        "is_hosted": True,
+        "is_hosted": bool(_bind_state.get("complete")),
         "credential_complete": bool(_bind_state.get("complete")),
         "missing": _bind_state.get("missing", []),
         "pat_no_refresh_hint": "此 Token 为 PAT 类型，不会自动续期，过期后需手动重新绑定",
@@ -4810,8 +4807,7 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         "message": "托管人已补绑",
         "repo_key": repo_key,
         "host_user_id": _target,
-        # Issue #7037：is_hosted 恒表示托管行存在，「是否补齐」读 credential_complete。
-        "is_hosted": True,
+        "is_hosted": bool(state.get("complete")),
         "credential_complete": bool(state.get("complete")),
         "missing": state.get("missing", []),
         # F3：help/api/02-repos.md 出参声明 host_status，补绑后回读托管状态，消除文档-实现漂移
@@ -4910,8 +4906,25 @@ def _resolve_repo_action_key(owner: str, repo_name: str, provider: str,
 
 
 def _webhook_action_error(err: Exception) -> HTTPException:
-    """动作失败转结果导向文案（不暴露上游 404 / 接口名）。"""
+    """动作失败转结果导向文案（不暴露上游 404 / 接口名）。
+
+    对齐侧抛 ``WebhookAlignError`` 时按 ``error_code`` 分支（文案是给人看的，
+    会改；分类必须由码承担）。非结构化异常（含上游 HTTP 失败）才走文案/状态码归因。
+    """
     _msg = str(err or "")
+    _code = str(getattr(err, "error_code", "") or "")
+    if _code in ("REPO_ADMIN_REQUIRED", "WEBHOOK_NO_CREDENTIAL"):
+        return HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "REPO_ADMIN_REQUIRED",
+            "message": "平台账号不是该仓库管理员，需用仓库管理员的账号重新托管后再试"})
+    if _code == "WEBHOOK_SECRET_NOT_APPLICABLE":
+        return HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "WEBHOOK_SECRET_NOT_APPLICABLE",
+            "message": "该平台的验签密钥由推送凭据承担，请先绑定推送凭据或重新托管"})
+    if _code == "WEBHOOK_URL_NOT_CONFIGURED":
+        return HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "WEBHOOK_URL_NOT_CONFIGURED",
+            "message": "服务地址尚未配置，暂时无法重建 webhook，请联系管理员"})
     if "admin authorization required" in _msg or "owner admin required" in _msg:
         return HTTPException(status_code=403, detail={
             "code": 403, "error_code": "REPO_ADMIN_REQUIRED",
@@ -4977,7 +4990,12 @@ def _run_webhook_action(repo_key: str, action: str, user: dict) -> dict:
         built = rebuild_managed_webhook(repo_key, token_resolver=_resolver)
     except Exception as e:  # noqa: BLE001 - 上游失败统一转结果导向文案
         if str(get_host_status(repo_key) or "") == ADMIN_REQUIRED_STATUS:
-            raise _webhook_action_error(RuntimeError("admin authorization required"))
+            from src.domains.mgmt.user.webhook_alignment import (
+                WEBHOOK_ADMIN_REQUIRED, WebhookAlignError,
+            )
+            raise _webhook_action_error(
+                WebhookAlignError(WEBHOOK_ADMIN_REQUIRED,
+                                  "repository admin authorization required"))
         _err = _webhook_action_error(e)
         # 日志只写结果语义文案，不落上游原文（Issue #7037 D4）。
         log.warning(f"repos webhook {action} failed repo={repo_key}: "
@@ -4989,8 +5007,7 @@ def _run_webhook_action(repo_key: str, action: str, user: dict) -> dict:
                    else "webhook 已重建",
         "repo_key": repo_key,
         "webhook_id": int((built or {}).get("webhook_id") or 0),
-        # Issue #7037：动作回参 is_hosted 表示托管行存在；补齐读 credential_complete。
-        "is_hosted": True,
+        "is_hosted": bool(state.get("complete")),
         "credential_complete": bool(state.get("complete")),
         "missing": state.get("missing", []),
         "host_status": str(get_host_status(repo_key) or ""),
@@ -5049,7 +5066,8 @@ def rehost_repo_with_current_user(owner: str, repo_name: str,
         # 托管人已写入 → 默认候选链首位即该账号令牌，立即建 hook（不等 15min 对齐）。
         rebuild_managed_webhook(_rk)
     except Exception as e:  # noqa: BLE001 - owner 模式不可用时回落到通用修复
-        if "not owner-mode" in str(e or ""):
+        if (getattr(e, "error_code", "") == "WEBHOOK_SECRET_NOT_APPLICABLE"
+                or "not owner-mode" in str(e or "")):
             try:
                 repair_host(_owner, _name, provider=_provider, user=user)
                 # repair_host 在路径 A 会把 host_user_id 写回 0；本次动作语义是
@@ -5074,8 +5092,7 @@ def rehost_repo_with_current_user(owner: str, repo_name: str,
         "message": "已用当前账号重新托管",
         "repo_key": _rk,
         "host_user_id": str((_bound or {}).get("host_user_id") or ""),
-        # Issue #7037：托管行存在即已托管；补齐读 credential_complete。
-        "is_hosted": True,
+        "is_hosted": bool(state.get("complete")),
         "credential_complete": bool(state.get("complete")),
         "missing": state.get("missing", []),
         "host_status": str(get_host_status(_rk) or ""),

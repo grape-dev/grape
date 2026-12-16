@@ -31,6 +31,37 @@ from typing import Any
 
 from src.kernel import db_registry
 
+# Issue #7037：「写仓 Agent」与「托管凭据是否齐备」的对外契约。runtime 派发前要拦
+# 「必然跑一轮再失败」的写仓动作，但它只能经本模块拿判据，不能直连
+# ``mgmt.user.repo_credential_guard``（域内部模块）。角色集合留在域内，这里只给判定。
+
+def is_write_repo_agent(agent_name: str) -> bool:
+    """该 Agent 是否写仓库（派发前需要托管凭据齐备）。"""
+    from src.domains.mgmt.user.repo_credential_guard import (
+        WRITE_REPO_AGENTS as _WRITE_REPO_AGENTS,
+    )
+
+    return str(agent_name or "") in _WRITE_REPO_AGENTS
+
+
+def repo_credential_incomplete(repo_key: str) -> dict | None:
+    """仓库托管凭据缺项；齐备/未托管返回 None（与域内判据同一实现）。"""
+    from src.domains.mgmt.user.repo_credential_guard import (
+        repo_credential_incomplete as _impl,
+    )
+
+    return _impl(repo_key)
+
+
+def require_repo_credentials_complete(repo_key: str, action_label: str = "",
+                                      user=None, force: bool = False) -> None:
+    """写仓动作前置：缺项且未由平台管理员 force 时抛 409 REPO_CREDENTIAL_INCOMPLETE。"""
+    from src.domains.mgmt.user.repo_credential_guard import (
+        require_repo_credentials_complete as _impl,
+    )
+
+    _impl(repo_key, action_label, user, force)
+
 
 @contextmanager
 def _mgmt_cursor(write: bool = False):

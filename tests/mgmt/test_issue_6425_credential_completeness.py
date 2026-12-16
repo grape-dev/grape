@@ -384,8 +384,9 @@ class TestFilterRepos:
         _insert(RK_MISSING, webhook_id=123)
         rows = repos_mod._filter_repos(6425, [_repo(RK_MISSING)], org_id="")
         row = rows[0]
-        # Issue #7037 口径修正：托管行存在即已托管，缺项单独表达。
-        assert row["is_hosted"] is True
+        # is_hosted 保持对外口径「三项齐备」；存在性读 in_managed。
+        assert row["in_managed"] is True
+        assert row["is_hosted"] is False
         assert row["credential_complete"] is False
         assert row["credential_missing"] is True
         assert "push_credential" in row["credential_missing_fields"]
@@ -443,7 +444,7 @@ class TestListManagedCredentialMissing:
         monkeypatch.setattr(repos_mod, "_member_org_ids", lambda uid: set())
         out = repos_mod.list_managed_repos(user={"id": "u6425", "org_id": ""})
         r = [x for x in out["repos"] if x["repo_key"] == RK_MISSING][0]
-        assert r["is_hosted"] is True
+        assert r["is_hosted"] is False, "半截托管：三项不齐，is_hosted 保持 false"
         assert r["credential_complete"] is False
         assert r["credential_missing"] is True
         assert "push_credential" in r["credential_missing_fields"]
@@ -471,7 +472,8 @@ class TestListManagedCredentialMissing:
 
         for name, body in (("member", member), ("managed", managed),
                            ("settings", settings_fields)):
-            assert body["is_hosted"] is True, name
+            # 三接口同口径：is_hosted=三项齐备（缺 webhook 即 false），缺项字段保持 true。
+            assert body["is_hosted"] is False, name
             assert body["credential_missing"] is True, name
             assert "webhook" in body["credential_missing_fields"], name
 
@@ -483,7 +485,7 @@ class TestSettingsCredentialFields:
         from src.domains.mgmt.routes import settings as settings_mod
         _insert(RK_MISSING, webhook_id=123)
         f = settings_mod._credential_state_fields(RK_MISSING)
-        assert f["is_hosted"] is True
+        assert f["is_hosted"] is False, "半截托管：三项不齐，is_hosted 保持 false"
         assert f["credential_complete"] is False
         assert f["credential_missing"] is True
         assert "push_credential" in f["credential_missing_fields"]

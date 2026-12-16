@@ -1306,8 +1306,7 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
     try:
         from src.domains.mgmt.user.db import reconcile_credential_host_status as _recon
         _st = _recon(repo_key) or {}
-        # Issue #7037：is_hosted 表示托管行存在；补齐与否走 credential_complete。
-        _response["is_hosted"] = True
+        _response["is_hosted"] = bool(_st.get("complete"))
         _response["credential_complete"] = bool(_st.get("complete"))
         _response["missing"] = _st.get("missing", [])
     except Exception as _re:

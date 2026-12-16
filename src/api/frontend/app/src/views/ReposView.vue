@@ -1099,16 +1099,18 @@ function hostAndSelect(r, event) {
 //   托管行存在（in_managed）：徽标「已托管」，动作只有一个（进入项目 / 漂移时一键修复），
 //     三项凭据不齐只亮感叹号并跳设置页，卡片上不出现「缺推送凭据」「补绑凭据」等术语或按钮。
 //   托管行不存在（!in_managed）：徽标「未托管」，动作「加入并托管」。
-// Issue #7037（口径修正）：卡片主结论以「托管表里有没有这一行」为准。后端
-// in_managed 与 is_hosted 都只表示托管行存在，凭据齐备走 credential_complete/missing；
-// 缺项只由感叹号信标表达（跳设置页补），不把「托管不完整」渲染成「未托管」。
-//   in_managed/is_hosted=true  → 徽标「已托管」
-//   in_managed/is_hosted=false → 徽标「未托管」+ 主按钮「加入并托管」
+// Issue #7037（口径修正）：卡片主结论以「托管表里有没有这一行」为准，读 in_managed。
+// 后端 is_hosted 保持对外旧语义「三项凭据齐备」，不能用它判存在——缺 webhook 的
+// 半截托管仓在它上面是 false，会被渲染成「未托管」。缺项由 credential_complete /
+// missing 表达（感叹号信标跳设置页补）。
+//   in_managed=true  → 徽标「已托管」
+//   in_managed=false → 徽标「未托管」+ 主按钮「加入并托管」
 function isManaged(r) {
   if (!r) return false
   if (r.in_managed === true) return true
-  // 老接口无 in_managed 字段时用 is_hosted（同一托管行存在语义）。
-  return r.in_managed === undefined && r.is_hosted === true
+  // 老接口无 in_managed 字段时按 is_joined / is_hosted 兜底（改革前 is_hosted 语义）。
+  if (r.in_managed === undefined) return r.is_joined === true || r.is_hosted === true
+  return false
 }
 function repoStatusClass(r) {
   if (!isManaged(r)) return 'project-card-status-none'

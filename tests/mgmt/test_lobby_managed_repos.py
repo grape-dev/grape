@@ -159,7 +159,10 @@ def test_filter_repos_unmanaged_member_hidden():
 
 
 def test_filter_repos_member_managed_no_webhook_shows_joined():
-    """成员 + 仓库在 managed_repos 但 webhook_id=0 → 已托管 + 缺项信标（is_hosted=True）"""
+    """成员 + 仓库在 managed_repos 但 webhook_id=0 → 存在（in_managed）+ 缺项信标。
+
+    ``is_hosted`` 是对外兼容口径「三项齐备」，此行为 false；存在性读 ``in_managed``。
+    """
     _clean()
     user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=0)
     repos = [{"repo_key": "gitcode:owner/repo", "full_name": "owner/repo", "owner": "owner", "name": "repo",
@@ -168,8 +171,8 @@ def test_filter_repos_member_managed_no_webhook_shows_joined():
     assert len(out) == 1
     assert out[0]["in_managed"] is True
     assert out[0]["is_joined"] is True
-    # Issue #7037：托管行存在即 is_hosted；webhook 未建由 credential_missing 表达。
-    assert out[0]["is_hosted"] is True
+    # is_hosted = 三项齐备（对外兼容），webhook 未建由 credential_missing 表达。
+    assert out[0]["is_hosted"] is False
     assert out[0]["credential_missing"] is True
     assert "webhook" in out[0]["credential_missing_fields"]
     assert out[0]["can_host"] is False

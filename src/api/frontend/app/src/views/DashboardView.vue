@@ -2566,7 +2566,7 @@ function stripRepoPrefix(rk) {
   return stripRepoPrefixShared(rk)
 }
 // Issue #3943: 关联仓库选择面拓展为全量可操作仓库，选项显式标注托管状态
-// （托管标识以 in_managed 为准、is_hosted 仅表示 webhook 就绪；
+// （托管标识以 in_managed 为准、is_hosted 是凭据齐备的兼容字段；
 //   历史裸键的回显匹配与规范化见 lib/linked-repo.js）
 function linkedRepoLabel(r) {
   return linkedRepoDisplayName(r, t)
@@ -5539,7 +5539,10 @@ function loadCredentialHint() {
         rows.find(function (r) {
           return r.full_name === fullName
         })
-      credHintVisible.value = !!(row && row.is_hosted && row.credential_missing)
+      // 存在性读 in_managed（is_hosted 是「凭据齐备」，半截托管仓为 false）。
+      const managed = !!row && (row.in_managed === true
+        || (row.in_managed === undefined && (row.is_joined === true || row.is_hosted === true)))
+      credHintVisible.value = !!(managed && row.credential_missing)
     })
     .catch(function () {
       credHintVisible.value = false

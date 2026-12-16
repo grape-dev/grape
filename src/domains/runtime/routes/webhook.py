@@ -5159,11 +5159,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     # Issue #7037 D2：写仓 Agent 派发前校验托管凭据（vod/issue/qa 只读，不拦）。
     # 只拦用户/API Key 发起的派发；执行侧 bot/session 通道由流水线节点守卫兜底，
     # 不在这里二次拦截（避免内部编排链在同一判据上互相死锁）。
-    from src.domains.mgmt.user.repo_credential_guard import (
-        WRITE_REPO_AGENTS as _WRITE_REPO_AGENTS,
+    # Issue #7037 BK-2：跨域判据只经 mgmt.public，不直连 mgmt 域内部模块
+    # （三库拓扑下 runtime 直读 mgmt 内部实现会吃过期 VIEW 列）。
+    from src.domains.mgmt.public import (
+        is_write_repo_agent as _is_write_repo_agent,
         require_repo_credentials_complete as _require_repo_creds,
     )
-    if user and agent_name in _WRITE_REPO_AGENTS:
+    if user and _is_write_repo_agent(agent_name):
         _force_cred = bool(payload.get("force") or getattr(body, "force", False))
         _require_repo_creds(repo_key, f"向 {agent_name} 派发任务", user,
                            force=_force_cred)

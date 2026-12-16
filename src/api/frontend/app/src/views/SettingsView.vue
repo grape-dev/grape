@@ -331,6 +331,14 @@ function repairHosting() {
       }
       G.app.showToast(t('settings.host.action_ok'))
     })
+    // CS3-08：末端兜底。上面两步都各自 catch 了上游失败，但成功分支里的
+    // _reloadRepoData / showToast 仍可能抛错——没有这一层，actionRunning 永远停在
+    // true，按钮禁用直到刷新页面。任何末端失败都复位并给出人话提示。
+    .catch((e) => {
+      actionRunning.value = false
+      _reloadRepoData()
+      G.app.showToast(_errText(e) || t('settings.host.action_failed'), 'warning')
+    })
 }
 
 // 同名仓跨平台隔离小工具：currentRepo 的带前缀 repo_key / 平台，供仓库级接口精确定位

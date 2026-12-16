@@ -58,17 +58,17 @@ def _insert(repo_key, webhook_id=0, webhook_secret="", host_user_id=""):
 
 
 def test_half_hosted_boolean_requires_existing_webhook():
-    """两态布尔（Issue #7037 口径修正）：托管行存在即 is_hosted；缺任一要件亮缺项。
+    """两态布尔：``is_hosted`` 是「三项齐备」的对外兼容口径，缺任一要件即 false。
 
     含仅缺 webhook 的行（生产 58 行）——它同样「已托管但推不动」，必须与缺推送凭据
-    一样给信标与补全入口；只有托管行不存在才是未托管。
+    一样给信标与补全入口；托管存在性由调用方的 ``in_managed`` 表达。
     """
     from src.domains.mgmt.user.db import (
         managed_repo_credential_state, credential_state_fields)
 
     _insert(RK_HALF, webhook_id=123)
     _half = credential_state_fields(managed_repo_credential_state(RK_HALF))
-    assert _half["is_hosted"] is True
+    assert _half["is_hosted"] is False
     assert _half["credential_complete"] is False
     assert _half["credential_missing"] is True
     assert "push_credential" in _half["credential_missing_fields"]
@@ -76,7 +76,7 @@ def test_half_hosted_boolean_requires_existing_webhook():
     # 托管行存在但 webhook 未建：已托管 + 缺项（不是未托管）。
     _insert(RK_UNHOSTED, webhook_id=0)
     _none = credential_state_fields(managed_repo_credential_state(RK_UNHOSTED))
-    assert _none["is_hosted"] is True
+    assert _none["is_hosted"] is False
     assert _none["credential_missing"] is True
     assert "webhook" in _none["credential_missing_fields"]
 
@@ -88,10 +88,10 @@ def test_half_hosted_boolean_requires_existing_webhook():
 
 
 def test_list_fields_expose_managed_and_completeness_separately():
-    """Issue #7037：主结论字段（托管行存在）与完整性字段必须分开下发。
+    """存在性字段（``in_managed``）与完整性字段必须分开下发。
 
-    ``is_hosted`` 只表示托管行存在（11:05 口径修正），缺项一律走 ``credential_missing``
-    + ``missing``；webhook 缺失同样要落进 missing，否则前端信标对「webhook 丢了」
+    ``is_hosted`` 保持对外旧口径「三项齐备」，缺项一律走 ``credential_missing`` +
+    ``missing``；webhook 缺失同样要落进 missing，否则前端信标对「webhook 丢了」
     的仓完全哑火。
     """
     from src.domains.mgmt.user.db import (
@@ -99,14 +99,14 @@ def test_list_fields_expose_managed_and_completeness_separately():
 
     _insert(RK_HALF, webhook_id=123)
     _half = credential_state_fields(managed_repo_credential_state(RK_HALF))
-    assert _half["is_hosted"] is True
+    assert _half["is_hosted"] is False
     assert _half["credential_complete"] is False
     assert "push_credential" in _half["missing"]
     assert _half["missing"] == _half["credential_missing_fields"]
 
     _insert(RK_UNHOSTED, webhook_id=0)
     _none = credential_state_fields(managed_repo_credential_state(RK_UNHOSTED))
-    assert _none["is_hosted"] is True
+    assert _none["is_hosted"] is False
     assert _none["credential_complete"] is False
     assert "webhook" in _none["missing"], "webhook 缺失也必须进 missing（否则信标不亮）"
     assert _none["credential_missing"] is True, "缺任一要件都算缺项（含 webhook 未建）"

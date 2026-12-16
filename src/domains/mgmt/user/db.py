@@ -3299,9 +3299,10 @@ def credential_state_fields(state: dict | None) -> dict:
     ``/repos/member``、``/repos/managed``、``/settings/{provider}-repo`` 都必须用这一份，
     否则同一仓库在三个接口上给出互相矛盾的「缺哪几项」。
 
-    ``is_hosted`` 只表示「托管行存在」——凭据齐备与否走 ``credential_missing`` +
-    ``credential_missing_fields``。state 由 ``managed_repo_credential_states`` 按托管行
-    产出，空/None 即未托管。缺任一要件（含 webhook 未建）都算缺项：webhook 缺失的仓
+    ``is_hosted`` 表示「凭据齐备」（webhook + 验签密钥 + 推送凭据三件都到位），与
+    ``credential_complete`` 同值——对外接口该字段一直是这个口径，第三方按它判「可推送」，
+    不能翻成「托管行存在」。托管存在性由调用方自己的 ``in_managed`` 表达。
+    state 由 ``managed_repo_credential_states`` 按托管行产出，空/None 即未托管。缺任一要件（含 webhook 未建）都算缺项：webhook 缺失的仓
     不是「未托管」，而是已托管但平台推不动，必须和缺推送凭据一样亮信标与补全入口。
     """
     if not state:
@@ -3314,8 +3315,8 @@ def credential_state_fields(state: dict | None) -> dict:
     complete = bool(state.get("complete"))
     missing = list(state.get("missing") or [])
     return {
-        # Issue #7037：托管行存在即已托管（列表主结论）；凭据齐备与否单独表达。
-        "is_hosted": True,
+        # is_hosted 与 credential_complete 同值（对外兼容口径）；存在性走 in_managed。
+        "is_hosted": complete,
         "credential_complete": complete,
         "missing": missing,
         "credential_missing": not complete,

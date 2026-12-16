@@ -49,6 +49,22 @@ PENDING_STEP = "webhook_alignment"
 ADMIN_REQUIRED_STATUS = "admin_required"
 ADMIN_REQUIRED_STEP = "webhook_admin_required"
 
+#: Issue #7037：对齐/重建失败的结构化载体。调用方按 ``error_code`` 分支，
+#: 不再对文案做 ``in`` 匹配——文案一改，分类就静默退回 502。
+WEBHOOK_ADMIN_REQUIRED = "REPO_ADMIN_REQUIRED"
+WEBHOOK_SECRET_NOT_APPLICABLE = "WEBHOOK_SECRET_NOT_APPLICABLE"
+WEBHOOK_URL_NOT_CONFIGURED = "WEBHOOK_URL_NOT_CONFIGURED"
+WEBHOOK_NO_CREDENTIAL = "WEBHOOK_NO_CREDENTIAL"
+
+
+class WebhookAlignError(RuntimeError):
+    """一次对齐/重建失败的分类结果；``str()`` 仍是给人看的那句话。"""
+
+    def __init__(self, error_code: str, message: str):
+        super().__init__(message)
+        self.error_code = error_code
+
+
 #: Issue #7037：对齐失败可归入结果语义时落终态，不再每轮重试写原始 404。
 _TERMINAL_ALIGN_ACTIONS = frozenset({
     ADMIN_REQUIRED_STATUS, "repo_moved", "repo_deleted", "credential_denied",
@@ -87,7 +103,7 @@ def _github_without_admin(repo_key: str, cfg: dict, candidates) -> bool:
     return not _admin_token_available(candidates)
 
 
-def _has_terminal_admin_required(repo_key: str) -> bool:
+def _has_terminal_align_status(repo_key: str) -> bool:
     """仓库是否已落终态（需管理员授权 / 已转移改名 / 已删除 / 凭据被拒）。
 
     终态共享同一作用：重试队列与对账短路，避免每轮重写同一个失败。
@@ -559,7 +575,8 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
             return {"repo_key": repo_key, "action": ADMIN_REQUIRED_STATUS,
                     "provider": row["provider"], "old_hook_id": _hook_id}
         if not _candidates:
-            raise RuntimeError("no credential available (owner admin required)")
+            raise WebhookAlignError(WEBHOOK_NO_CREDENTIAL,
+                                    "no credential available (owner admin required)")
         try:
             from src.kernel.otel import feature_span as _fs
             with _fs("webhook.alignment.repo",
@@ -736,7 +753,7 @@ def reconcile_signature_rejects(*, window_sec: float = RECONCILE_WINDOW_SEC,
             # 未托管仓的 403 属「平台没配该仓」，重建无从谈起
             summary["skipped"] += 1
             continue
-        if _has_terminal_admin_required(repo_key):
+        if _has_terminal_align_status(repo_key):
             # Issue #7037：已落「需管理员授权」终态，拒绝台账不再触发重建重试。
             summary["skipped"] += 1
             summary["items"].append({"repo_key": repo_key,
@@ -841,10 +858,12 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
     provider, owner, repo = parse_repo_key(repo_key)
     cfg = get_hosting_provider_config(provider)
     if not owner_webhook_mode(cfg, resolve_use_path_b(cfg, cfg.get("bot_token") or "")):
-        raise RuntimeError("not owner-mode repo (path A webhook secret is the dialect token)")
+        raise WebhookAlignError(
+            WEBHOOK_SECRET_NOT_APPLICABLE,
+            "not owner-mode repo (path A webhook secret is the dialect token)")
     authority = webhook_url or get_webhook_url()
     if not authority:
-        raise RuntimeError("webhook_url not configured")
+        raise WebhookAlignError(WEBHOOK_URL_NOT_CONFIGURED, "webhook_url not configured")
     url = _rebuild_webhook_url_for_provider(authority, provider)
     old_id = _get_managed_webhook_id(repo_key)
     # F4：对账与对齐同一健壮性——候选逐个尝试（注入单令牌 resolver 时退化为 1 个）
@@ -860,9 +879,11 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
             "repo_key": repo_key, "provider": provider,
             "action": ADMIN_REQUIRED_STATUS, "old_hook_id": int(old_id or 0),
         })
-        raise RuntimeError("repository admin authorization required")
+        raise WebhookAlignError(WEBHOOK_ADMIN_REQUIRED,
+                                "repository admin authorization required")
     if not _candidates:
-        raise RuntimeError("no credential available (owner admin required)")
+        raise WebhookAlignError(WEBHOOK_NO_CREDENTIAL,
+                                "no credential available (owner admin required)")
     try:
         built = build_repo_webhook_with_candidates(
             cfg, repo_key, owner, repo, url, int(old_id or 0), _candidates)

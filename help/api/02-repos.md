@@ -14,10 +14,10 @@
 | 出参 | `[{repo_key, repo_owner, repo_name, full_name, webhook_id, bot_username, dev_scene, host_status, is_hosted, credential_missing, credential_missing_fields, credential_complete, deploy_url, created_at}]` |
 | 返回 | 200 |
 
-**`is_hosted` 语义（Issue #7037）**：只表示「该仓存在托管记录」。凭据是否齐备请读
-`credential_missing`（缺任一要件即 true）与 `credential_missing_fields`
-（`webhook` / `webhook_secret` / `push_credential`），补齐状态读 `credential_complete`。
-第三方调用方原先按 `is_hosted=true` 推断「可推送」的口径需迁移到 `credential_missing`。
+**`is_hosted` 语义（保持既有对外口径）**：表示「三项凭据齐备」（webhook + 验签密钥 +
+推送凭据），与 `credential_complete` 同值——原先按 `is_hosted=true` 推断「可推送」的
+第三方调用方不受影响。托管存在性不要读它，读 `in_managed`（托管表里有没有这一行）；
+缺哪几项读 `credential_missing_fields`（`webhook` / `webhook_secret` / `push_credential`）。
 
 ---
 
@@ -32,8 +32,8 @@
 | 字段 | 含义 | 消费口径 |
 |---|---|---|
 | `in_managed` | 托管表里有没有这一行（是否托管过） | **列表主结论用它**：`false` 才是「未托管」 |
-| `is_hosted` | 三个要件（webhook + 验签密钥 + 推送凭据）是否齐备 | 只用于凭据结论，不代表「有没有托管」 |
-| `credential_complete` | 同 `is_hosted` 的布尔投影（`null` = 判定不可用） | 缺项判定 |
+| `is_hosted` | 三个要件（webhook + 验签密钥 + 推送凭据）是否齐备；与 `credential_complete` 同值 | 只用于凭据结论，不代表「有没有托管」 |
+| `credential_complete` | 同上（保留可空：`null` = 判定不可用） | 缺项判定 |
 | `missing` / `credential_missing_fields` | 缺哪几项（`webhook` / `webhook_secret` / `push_credential`） | 设置页缺项清单；`missing` 全量，`credential_missing_fields` 仅在 webhook 已建时下发（兼容字段） |
 
 > ⚠️ 不要把 `is_hosted=false` 当成「未托管」渲染：webhook 丢失/凭据失效时它同样是 false，但仓库仍在托管表中。用 `is_hosted` 当主结论会把「待修复」显示成「被解绑」。
@@ -103,7 +103,8 @@
 
 半截托管（webhook 已建、缺推送凭据）的补绑入口：写前用**目标账号身份**校验该平台
 用户凭据可用（PAT 或 OAuth），写后重算完整性状态。普通成员只能绑定自己，管理员可指定他人。
-`is_hosted` 恒为 true（补绑即已托管）；是否补齐读 `credential_complete` / `missing`。
+`is_hosted` = 补齐后是否三项齐备（与 `credential_complete` 同值）；托管存在性本接口
+恒成立（能补绑即存在托管行）。
 
 ---
 
@@ -116,6 +117,23 @@
 
 可见性口径与「能否打开该仓库」一致（`user_repos` 行存在即视为有权，Issue #6915）。
 通知走既有仓库 IM 通道并写审计行，不新建数据表。
+
+---
+
+## 仓库接入的写动作（Issue #7037）—— 控制台专用，不进 grape CLI 契约
+
+| 端点 | 作用 | 返回 |
+|---|---|---|
+| `POST /api/repos/{owner}/{repo}/webhook/rebuild` | 用平台候选令牌链重建 webhook 并生成验签密钥 | 200 `{repo_key, webhook_id, is_hosted, credential_complete, missing, host_status}`；403 `REPO_ADMIN_REQUIRED`；400 `WEBHOOK_SECRET_NOT_APPLICABLE` / `WEBHOOK_URL_NOT_CONFIGURED` |
+| `POST /api/repos/{owner}/{repo}/webhook/secret/generate` | 同上（仅回参文案不同，设置页实际调 `webhook/rebuild`） | 同上 |
+| `POST /api/repos/{owner}/{repo}/rehost` | 以当前账号重新托管并立即修复（webhook + 验签密钥一次补齐） | 200 `{repo_key, host_user_id, is_hosted, credential_complete, missing, host_status}`；502 `REHOST_REPAIR_FAILED` |
+| `POST /api/repos/{owner}/{repo}/host-request` | 通知当前托管人处理（见下条） | 见下条 |
+
+这四个动作**刻意不在 `grape` CLI 的公开命令面**：它们都要求「以浏览器登录身份证明
+我是该仓的仓库管理员或平台管理员」，且过程带交互（跳设置页、选托管人、看缺项清单）；
+暴露到 CLI/API Key 通道等于把「替别人改仓库托管」做成脚本能力，与 #7037 的授权口径
+相反。`repo_credential_guard` 的 409 `REPO_CREDENTIAL_INCOMPLETE` 是这些动作的**消费侧**
+守卫（流水线派发前拦），不是给外部脚本用的写入口。
 
 ---
 
