@@ -1,0 +1,121 @@
+/*
+ * Issue #7037 — 半截托管感叹号信标 + 设置页「仓库接入」三动作
+ *
+ * 运行：node tests/js/test_issue_7037_half_hosted_beacon.js
+ *
+ * 锁住的行为：
+ *   1. 半截托管卡片挂感叹号信标；点击写入 currentRepo 后跳设置页；
+ *   2. 信标渲染条件复用 isHalfHosted，并覆盖后端终态 admin_required；
+ *   3. 设置页按 credential_missing_fields 渲染缺失清单；
+ *   4. 设置页三个动作齐全：重建 webhook / 生成验签密钥 / 用我的账号重新托管；
+ *   5. 动作接口落在 /repos/{owner}/{name}/webhook/rebuild|webhook/secret|rehost；
+ *   6. zh/en 新增词条两侧齐备且键集合一致；
+ *   7. credential-health 常量声明 admin_required（不写裸字面量）。
+ */
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+
+const ROOT = path.join(__dirname, '..', '..');
+const VIEW = fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/app/src/views/ReposView.vue'), 'utf8');
+const SETTINGS = fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/app/src/views/SettingsView.vue'), 'utf8');
+const HEALTH = fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/app/src/lib/credential-health.js'), 'utf8');
+const ZH = JSON.parse(fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/shell/locales/zh/settings.json'), 'utf8'));
+const EN = JSON.parse(fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/shell/locales/en/settings.json'), 'utf8'));
+const ZH_REPOS = JSON.parse(fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/shell/locales/zh/repos.json'), 'utf8'));
+const EN_REPOS = JSON.parse(fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/shell/locales/en/repos.json'), 'utf8'));
+const CI = fs.readFileSync(path.join(ROOT, '.github/workflows/lint.yml'), 'utf8');
+
+let passed = 0;
+function check(name, fn) {
+  fn();
+  passed += 1;
+  console.log('  ✓ ' + name);
+}
+function funcBody(src, name) {
+  const re = new RegExp('^\\s*(?:export\\s+)?(?:function\\s+' + name + '\\b|const\\s+' + name + '\\s*=)', 'm');
+  const m = re.exec(src);
+  if (!m) return '';
+  const rest = src.slice(m.index + m[0].length);
+  const end = rest.search(/^(?:function\s+\w+|const\s+\w+\s*=|\/\/ ──)/m);
+  return m[0] + (end < 0 ? rest : rest.slice(0, end));
+}
+function cardBlock() {
+  const a = VIEW.indexOf('<!-- card-actions:start -->');
+  const b = VIEW.indexOf('<!-- card-actions:end -->');
+  assert.ok(a > 0 && b > a, '卡片操作区应有稳定锚点 card-actions:start/end');
+  return VIEW.slice(a, b);
+}
+
+check('半截托管卡片挂感叹号信标并跳设置页', function () {
+  assert.ok(/project-card-beacon/.test(VIEW), '应有感叹号信标元素');
+  assert.ok(VIEW.includes("t('repos.card.half_hosted_beacon')"), '信标应引用专属词条');
+  const fn = funcBody(VIEW, 'openRepoAccess');
+  assert.ok(/sessionStorage\.setItem\('currentRepo'/.test(fn), '跳转前应写入当前仓库');
+  assert.ok(/nav\('settings'\)/.test(fn), '信标应跳设置页');
+});
+
+check('信标只在半截托管/需授权行出现', function () {
+  assert.ok(/v-if="isHalfHosted\(r\)"/.test(VIEW), '信标渲染条件应为 isHalfHosted');
+  const fn = funcBody(VIEW, 'isHalfHosted');
+  assert.ok(fn.includes('CREDENTIAL_HOST_STATUS.ADMIN_REQUIRED'), '覆盖需管理员授权终态');
+  assert.ok(fn.includes('CREDENTIAL_HOST_STATUS.MISSING'), '半截托管两态布尔不漏');
+});
+
+check('设置页按缺失清单渲染', function () {
+  assert.ok(/missingFields/.test(SETTINGS), '应消费 credential_missing_fields');
+  assert.ok(SETTINGS.includes("t('settings.host.missing_title')"), '应显示缺失项标题');
+  const fn = funcBody(SETTINGS, 'missingLabel');
+  assert.ok(/settings\.host\.missing_/.test(fn), '缺失项按统一词条映射');
+});
+
+check('设置页三个动作齐全且接口路径正确', function () {
+  for (const k of ['action_rebuild_webhook', 'action_generate_secret', 'action_rehost_self']) {
+    assert.ok(SETTINGS.includes("t('settings.host." + k + "')"), '缺少动作词条 ' + k);
+  }
+  assert.ok(/_runRepoAction\('webhook\/rebuild'\)/.test(SETTINGS), '重建 webhook 路径');
+  assert.ok(/_runRepoAction\('webhook\/secret'\)/.test(SETTINGS), '生成验签密钥路径');
+  assert.ok(/_runRepoAction\('rehost'\)/.test(SETTINGS), '用我的账号重新托管路径');
+  const url = funcBody(SETTINGS, '_actionUrl');
+  assert.ok(/\/repos\//.test(url) && /suffix/.test(url), '动作 URL 应按仓库拼装');
+});
+
+check('需管理员授权在设置页显性呈现', function () {
+  const fn = funcBody(SETTINGS, 'adminRequired');
+  assert.ok(/admin_required/.test(fn), '应识别后端终态 admin_required');
+  assert.ok(SETTINGS.includes("t('settings.host.admin_required')"), '应有需授权文案');
+});
+
+check('zh/en 词条两侧齐备且键集合一致', function () {
+  const need = ['repo_access_title', 'missing_title', 'missing_webhook',
+    'missing_webhook_secret', 'missing_push_credential', 'admin_required',
+    'action_rebuild_webhook', 'action_generate_secret', 'action_rehost_self',
+    'action_running', 'action_ok', 'action_failed'];
+  for (const k of need) {
+    assert.ok(k in ZH.host, 'zh settings.host 应有 ' + k);
+    assert.ok(k in EN.host, 'en settings.host 应有 ' + k);
+  }
+  assert.deepStrictEqual(Object.keys(ZH.host).sort(), Object.keys(EN.host).sort(),
+    'settings.host 键集合必须一致');
+  assert.ok('half_hosted_beacon' in ZH_REPOS.card && 'half_hosted_beacon' in EN_REPOS.card,
+    'repos.card 应两侧齐备 half_hosted_beacon');
+});
+
+check('credential-health 声明 admin_required 常量', function () {
+  assert.ok(/ADMIN_REQUIRED: 'admin_required'/.test(HEALTH),
+    '前端常量单一来源应含需授权终态');
+});
+
+check('守卫已登记进 CI（lint.yml 跑本文件）', function () {
+  assert.ok(CI.includes('tests/js/test_issue_7037_half_hosted_beacon.js'),
+    'CI 的 node 断言清单必须包含本守卫');
+});
+
+console.log('\nIssue #7037 半截托管信标/三动作断言全部通过 (' + passed + ' checks)');

@@ -21,6 +21,8 @@ export const CREDENTIAL_HOST_STATUS = {
   // 「未托管」徽标 + 「加入并托管」按钮上要提示"继续而非重来"。
   PARTIAL: 'partial',
   WEBHOOK_PENDING: 'webhook_pending',
+  // Issue #7037：GitHub 无托管人时建 hook 必然失败，后端落终态需管理员授权。
+  ADMIN_REQUIRED: 'admin_required',
 }
 
 // 视为「需要补绑」的实测失效态（expiring_soon 只是提示，不算失效）

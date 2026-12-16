@@ -119,7 +119,21 @@
     "migrate_owner_required": "Please select the target org",
     "migrate_confirm": "Are you sure you want to migrate the repo to {{target}}?\n\nThis will atomically rewrite repo_key and all associated data (hosting, scenes, issues, knowledge baseline, workspace dir). Webhook/bot config is preserved.",
     "migrate_done": "Migrated successfully: {{newKey}}",
-    "migrate_failed": "Migration failed: {{msg}}"
+    "migrate_failed": "Migration failed: {{msg}}",
+    "repo_access_title": "Repository access",
+    "repo_access_ok": "Repository hosting credentials are complete",
+    "missing_title": "Missing items",
+    "missing_webhook": "Webhook not created",
+    "missing_webhook_secret": "Signing secret missing",
+    "missing_push_credential": "Push credential missing",
+    "admin_required": "Repository administrator authorization required: the platform account is not an admin of this repository. Re-host with a repository administrator account.",
+    "action_rebuild_webhook": "Rebuild webhook",
+    "action_generate_secret": "Generate signing secret",
+    "action_rehost_self": "Re-host with my account",
+    "action_running": "Working…",
+    "action_ok": "Done",
+    "action_still_missing": "Submitted, but items are still missing. Re-host with a repository administrator account.",
+    "action_failed": "Operation did not complete, please retry later"
   },
   "scene": {
     "select_first": "Please select a scene",

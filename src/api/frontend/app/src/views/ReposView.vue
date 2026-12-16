@@ -204,6 +204,15 @@
                     :title="repoStatusTitle(r)"
                     >{{ repoStatusText(r) }}</span
                   >
+                  <!-- Issue #7037：半截托管只留一个感叹号信标，点击直达设置页该仓
+                       「仓库接入」补全凭据；不在卡片上并列凭据术语。 -->
+                  <button
+                    v-if="isHalfHosted(r)"
+                    class="project-card-beacon"
+                    :title="t('repos.card.half_hosted_beacon')"
+                    :aria-label="t('repos.card.half_hosted_beacon')"
+                    @click.stop="openRepoAccess(r)"
+                  >!</button>
                   <!-- card-actions:start -->
                   <div class="project-card-actions">
                     <!-- Issue #6825：已托管但推送凭据失效/被拒 → 卡片保留补绑入口。
@@ -1139,7 +1148,22 @@ function isHalfHosted(r) {
   if (!r || r.is_hosted) return false
   const hs = r.host_status || ''
   return !!r.credential_missing || hs === CREDENTIAL_HOST_STATUS.MISSING ||
-    hs === CREDENTIAL_HOST_STATUS.PARTIAL || hs === CREDENTIAL_HOST_STATUS.WEBHOOK_PENDING
+    hs === CREDENTIAL_HOST_STATUS.PARTIAL ||
+    hs === CREDENTIAL_HOST_STATUS.WEBHOOK_PENDING ||
+    hs === CREDENTIAL_HOST_STATUS.ADMIN_REQUIRED
+}
+// Issue #7037：感叹号信标 → 设置页该仓「仓库接入」；先写入当前仓库，设置页
+// onMounted 读取同一份 sessionStorage。
+function openRepoAccess(r) {
+  if (!r) return
+  const state = {
+    fullName: r.full_name,
+    owner: r.owner,
+    name: r.name,
+    repoKey: r.repo_key || '',
+  }
+  sessionStorage.setItem('currentRepo', JSON.stringify(state))
+  if (G.app && typeof G.app.nav === 'function') G.app.nav('settings')
 }
 function repairHostFor(r) {
   if (!r || !r.owner || !r.name || repairingRepo.value) return
@@ -1581,5 +1605,22 @@ defineExpose({
   color: var(--t3);
   opacity: 0.65;
   cursor: not-allowed;
+}
+/* Issue #7037：半截托管感叹号信标（唯一入口，点击进入设置页补全凭据） */
+.project-card-beacon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--c-warning) 65%, transparent);
+  background: color-mix(in srgb, var(--c-warning) 14%, transparent);
+  color: color-mix(in srgb, var(--c-warning) 70%, #000);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+.project-card-beacon:hover {
+  background: color-mix(in srgb, var(--c-warning) 26%, transparent);
 }
 </style>

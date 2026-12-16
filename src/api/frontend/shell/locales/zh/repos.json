@@ -70,7 +70,8 @@
     "no_description": "暂无描述",
     "favorite": "关注项目",
     "unfavorite": "取消关注",
-    "favorite_failed": "操作失败"
+    "favorite_failed": "操作失败",
+    "half_hosted_beacon": "该仓库凭据未补全，点击前往设置页「仓库接入」"
   },
   "bind": {
     "title": "补绑托管凭据",

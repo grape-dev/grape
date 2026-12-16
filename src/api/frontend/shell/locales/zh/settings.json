@@ -119,7 +119,21 @@
     "migrate_owner_required": "请选择目标组织",
     "migrate_confirm": "确定要将仓库迁移到 {{target}} 吗？\n\n迁移将原子改写 repo_key 及全部关联数据（托管记录、场景、Issue、知识基线、工作区目录）。webhook/bot 配置沿用原配置不重建。",
     "migrate_done": "迁移成功：{{newKey}}",
-    "migrate_failed": "迁移失败: {{msg}}"
+    "migrate_failed": "迁移失败: {{msg}}",
+    "repo_access_title": "仓库接入",
+    "repo_access_ok": "仓库托管凭据完整",
+    "missing_title": "缺失项",
+    "missing_webhook": "webhook 未创建",
+    "missing_webhook_secret": "验签密钥缺失",
+    "missing_push_credential": "推送凭据缺失",
+    "admin_required": "需管理员授权：平台账号不是该仓库管理员，请用仓库管理员的账号重新托管",
+    "action_rebuild_webhook": "重建 webhook",
+    "action_generate_secret": "生成验签密钥",
+    "action_rehost_self": "用我的账号重新托管",
+    "action_running": "处理中…",
+    "action_ok": "操作已完成",
+    "action_still_missing": "已提交，但缺失项仍在，请用仓库管理员的账号重新托管",
+    "action_failed": "操作未完成，请稍后重试"
   },
   "scene": {
     "select_first": "请选择一个场景",

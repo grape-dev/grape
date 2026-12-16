@@ -28,6 +28,35 @@
         <div class="error">{{ t('settings.common.load_failed', { msg: error }) }}</div>
       </template>
       <template v-else>
+        <!-- Issue #7037：「仓库接入」是凭据唯一入口——按后端缺失清单渲染，并给出
+             重建 webhook / 生成验签密钥 / 用我的账号重新托管三个动作。 -->
+        <div class="cd sv__connect">
+          <h3 class="sv__bot-title">{{ t('settings.host.repo_access_title') }}</h3>
+          <div v-if="adminRequired" class="sv__health sv__health--warn">
+            {{ t('settings.host.admin_required') }}
+          </div>
+          <p v-if="!missingFields.length && !adminRequired" class="ts t2">
+            {{ t('settings.host.repo_access_ok') }}
+          </p>
+          <template v-if="missingFields.length">
+            <p class="ts t2 sv__missing-title">{{ t('settings.host.missing_title') }}</p>
+            <ul class="sv__missing">
+              <li v-for="f in missingFields" :key="f">{{ missingLabel(f) }}</li>
+            </ul>
+          </template>
+          <div v-if="missingFields.length || adminRequired" class="sv__actions">
+            <button class="bt bt-p" :disabled="actionRunning" @click="rebuildWebhook">
+              {{ actionRunning ? t('settings.host.action_running')
+                               : t('settings.host.action_rebuild_webhook') }}
+            </button>
+            <button class="bt" :disabled="actionRunning" @click="generateSignatureSecret">
+              {{ t('settings.host.action_generate_secret') }}
+            </button>
+            <button class="bt" :disabled="actionRunning" @click="rehostWithMe">
+              {{ t('settings.host.action_rehost_self') }}
+            </button>
+          </div>
+        </div>
         <div class="cd">
           <h3 class="sv__bot-title">{{ t('settings.credentials.devops_bot_title') }}</h3>
           <!-- Issue #4411：仓库维度凭据健康状态（state 由后端 credential_expiry 判定，
@@ -237,6 +266,64 @@ const healthExpires = computed(() => {
   return at ? t('settings.credentials.health_expires_at', { date: at }) : ''
 })
 const verifyClass = computed(() => (verifyOk.value === false ? 'sv__verify--danger' : 'sv__verify--ok'))
+
+// ── Issue #7037：仓库接入缺失清单 + 三个补全动作 ──
+const actionRunning = ref(false)
+const hostStatus = computed(() => String((data.value && data.value.host_status) || ''))
+const adminRequired = computed(() => hostStatus.value === 'admin_required')
+const missingFields = computed(() => {
+  const arr = (data.value && data.value.credential_missing_fields) || []
+  return Array.isArray(arr) ? arr.filter(Boolean) : []
+})
+// 缺失项词条单一映射：未知字段显示原文，避免裸 key。
+function missingLabel(f) {
+  const key = 'settings.host.missing_' + f
+  const v = G.I18N.t(key)
+  return v === key ? String(f) : v
+}
+function _actionUrl(suffix) {
+  const r = repo.value || {}
+  return '/repos/' + r.owner + '/' + r.name + '/' + suffix + _repoProviderQuery(r)
+}
+function _reloadRepoData() {
+  const r = repo.value
+  if (!r) return
+  return G.API.get('/settings/gitcode-repo/' + r.owner + '/' + r.name + _repoProviderQuery(r))
+    .then((d) => {
+      data.value = d
+      loaded.value = true
+    })
+    .catch((e) => {
+      error.value = e.message
+      loaded.value = true
+    })
+}
+function _runRepoAction(suffix) {
+  if (!repo.value || actionRunning.value) return
+  actionRunning.value = true
+  G.API.post(_actionUrl(suffix), {})
+    .then((d) => {
+      actionRunning.value = false
+      G.app.showToast(t('settings.host.action_ok'))
+      if (d && d.missing && d.missing.length)
+        G.app.showToast(t('settings.host.action_still_missing'), 'warning')
+      _reloadRepoData()
+    })
+    .catch((e) => {
+      actionRunning.value = false
+      const det = (e && (e.detail || {})) || {}
+      G.app.showToast(det.message || t('settings.host.action_failed'), 'warning')
+    })
+}
+function rebuildWebhook() {
+  _runRepoAction('webhook/rebuild')
+}
+function generateSignatureSecret() {
+  _runRepoAction('webhook/secret')
+}
+function rehostWithMe() {
+  _runRepoAction('rehost')
+}
 
 // 同名仓跨平台隔离小工具：currentRepo 的带前缀 repo_key / 平台，供仓库级接口精确定位
 function _repoKey() {
@@ -452,15 +539,7 @@ onMounted(() => {
   const r = repo.value
   if (!r) return // no current repo → select_repo_first hint (legacy behavior)
   loadMigrateOrgs() // Issue #543：目标组织下拉数据
-  G.API.get('/settings/gitcode-repo/' + r.owner + '/' + r.name + _repoProviderQuery(r))
-    .then((d) => {
-      data.value = d
-      loaded.value = true
-    })
-    .catch((e) => {
-      error.value = e.message
-      loaded.value = true
-    })
+  _reloadRepoData()
 })
 </script>
 
@@ -565,5 +644,21 @@ onMounted(() => {
 }
 .sv__subtabs {
   margin-bottom: 12px;
+}
+/* Issue #7037：仓库接入缺失清单与动作区 */
+.sv__missing-title {
+  margin: 6px 0 4px;
+}
+.sv__missing {
+  margin: 0 0 10px 18px;
+  padding: 0;
+  color: var(--t2);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.sv__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 </style>
