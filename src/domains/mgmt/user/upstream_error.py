@@ -74,8 +74,9 @@ RESULT_HOST_STATUS = {
     RESULT_REPO_DELETED: "repo_deleted",
     RESULT_CREDENTIAL_REJECTED: "credential_denied",
 }
-#: 上表的取值必须落在 ``host_status.TERMINAL`` 里（同一份终态词表，单元测试会比对）。
-assert set(RESULT_HOST_STATUS.values()) == set(TERMINAL), "终态词表必须与 host_status.TERMINAL 同源"
+#: 上表的取值必须落在 ``host_status.TERMINAL`` 里（同一份终态词表）。
+#: 不变量由 ``tests/mgmt/test_issue_7037_host_status_taxonomy.py`` 断言，不在导入期 assert
+#: （``python -O`` 下 assert 会被剥离，等于没有约束，还让 import 有副作用）。
 
 MOVED_MARKERS = ("moved", "renamed", "transferred", "redirect")
 DELETED_MARKERS = ("deleted", "removed", "gone", "no longer exists")

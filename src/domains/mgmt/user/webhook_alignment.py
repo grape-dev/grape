@@ -842,7 +842,7 @@ def _is_managed(repo_key: str) -> bool:
 
 
 def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
-                            webhook_url: str = "") -> dict:
+                            webhook_url: str = "", operator: str = "") -> dict:
     """单仓 rebuild：删旧 hook → 用新密钥建 hook → 写库 → 清平台令牌列。
 
     与 `align_webhook_secrets` 共用同一套动作，区别只在「密钥是否为空」的筛选条件
@@ -888,6 +888,8 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
         _audit_webhook_event("webhook.rebuild", {
             "repo_key": repo_key, "provider": provider,
             "action": ADMIN_REQUIRED_STATUS, "old_hook_id": int(old_id or 0),
+            # 验签密钥重置属高价值写操作：留触发人，便于事后追责（C3 补充项）。
+            "operator": operator,
         })
         raise WebhookAlignError(WEBHOOK_ADMIN_REQUIRED,
                                 "repository admin authorization required")
@@ -904,6 +906,7 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
         _audit_webhook_event("webhook.rebuild", {
             "repo_key": repo_key, "provider": provider, "action": "failed",
             "old_hook_id": int(old_id or 0), "error": str(e)[:_ERR_TEXT_MAX],
+            "operator": operator,
         })
         raise
     new_id, secret = built["hook_id"], built["secret"]
@@ -915,6 +918,7 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
     _audit_webhook_event("webhook.rebuild", {
         "repo_key": repo_key, "provider": provider, "action": "rebuilt",
         "old_hook_id": int(old_id or 0), "new_hook_id": new_id,
+        "operator": operator,
     })
     return {"repo_key": repo_key, "webhook_id": new_id}
 

@@ -270,8 +270,10 @@ def test_webhook_action_passes_caller_token_plus_fallback_chain(monkeypatch, act
                         lambda rk: [("host_user", "host-token")])
     handed = {}
 
-    def _rebuild(repo_key, *, token_resolver=None, webhook_url=""):
+    def _rebuild(repo_key, *, token_resolver=None, webhook_url="", operator=""):
         handed["chain"] = token_resolver(repo_key) if token_resolver else None
+        # 验签密钥重置属高价值写操作：触发人必须随审计一起落到上游（C3 补充项）。
+        handed["operator"] = operator
         return {"webhook_id": 77}
 
     monkeypatch.setattr(align, "rebuild_managed_webhook", _rebuild)
@@ -284,6 +286,7 @@ def test_webhook_action_passes_caller_token_plus_fallback_chain(monkeypatch, act
                               ("host_user", "host-token")]
     assert out["webhook_id"] == 77
     assert out["is_hosted"] is True
+    assert handed["operator"] == "u9", "审计必须带触发人（不能只有 repo_key/provider/action）"
 
 
 @pytest.mark.parametrize("action", ["rebuild", "secret"])

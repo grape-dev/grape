@@ -129,7 +129,8 @@ def _head_commit():
     try:
         r = subprocess.run(
             ["git", "-C", str(REPO), "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=60)
+            # 不设本地超时（同上：无测量依据；CI job 级超时兜底）。
+            capture_output=True, text=True)
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
     return r.stdout.strip() if r.returncode == 0 else None
@@ -148,7 +149,8 @@ def _uncommitted_sources() -> bool:
     try:
         r = subprocess.run(
             ["git", "-C", str(REPO), "status", "--porcelain", "--", *SOURCE_ROOTS],
-            capture_output=True, text=True, timeout=60)
+            # 不设本地超时（同上）。
+            capture_output=True, text=True)
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return True
     return bool(r.stdout.strip())

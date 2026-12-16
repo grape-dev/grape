@@ -1045,9 +1045,25 @@ def _credential_state_fields(repo_key: str) -> dict:
     # 在这里读 webhook_pending，同一条出参里 credential_complete=true 与
     # host_status=webhook_pending 自相矛盾。终态在 compose 里优先返回，
     # 「需管理员授权」仍会显性呈现。
-    from src.domains.mgmt.user.host_status import compose as _compose_host_status
-    _fields["host_status"] = _compose_host_status(
-        _fields["credential_complete"], str(get_host_status(repo_key) or ""))
+    # 观察项 1：列表路径是「compose + 叠加实测健康态」，设置页只做 compose 时，对一行
+    # 「库内 credential_expired 且凭据不齐备」的仓库，/repos/member 给 credential_expired、
+    # 这里给 credential_missing——同一行两个答案。补齐叠加，口径与列表一致。
+    # CS3-08：入参保留三态（None=判定不可用），不要用 bool() 把未知压成「不齐备」。
+    from src.domains.mgmt.user.host_status import (
+        apply_credential_health as _apply_host_health,
+        compose as _compose_host_status,
+    )
+    _health_val = ""
+    try:
+        from src.domains.mgmt.user.credential_health import push_credential_health_bulk
+        _health_val = (push_credential_health_bulk([repo_key]).get(repo_key) or {}
+                       ).get("push_credential_health") or ""
+    except Exception as _he:  # noqa: BLE001 - 健康投影失败按未知（不叠加）
+        from src.kernel.config import log as _log_h
+        _log_h.warning(f"settings: push credential health failed repo={repo_key}: {_he}")
+    _fields["host_status"] = _apply_host_health(
+        _compose_host_status(_st.get("complete"), str(get_host_status(repo_key) or "")),
+        _health_val)
     return _fields
 
 

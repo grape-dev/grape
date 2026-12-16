@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import ast
-import os
+import re
 from pathlib import Path
 
 import pytest
@@ -69,7 +69,8 @@ def _written_status_values() -> dict[str, list[str]]:
                 fn = node.func
                 name = fn.id if isinstance(fn, ast.Name) else (
                     fn.attr if isinstance(fn, ast.Attribute) else "")
-                if name in WRITERS:
+                # 前缀匹配：``set_host_status_for_host_credential`` 这类派生写入函数也算。
+                if name in WRITERS or name.startswith("set_host_status"):
                     arg = node.args[1] if len(node.args) > 1 else None
                     for kw in node.keywords:
                         if kw.arg == "status":
@@ -80,6 +81,17 @@ def _written_status_values() -> dict[str, list[str]]:
             elif isinstance(node, ast.Dict):
                 for k, v in zip(node.keys, node.values):
                     if isinstance(k, ast.Constant) and k.value == "host_status":
+                        val = _resolve(v, consts)
+                        if val is not None:
+                            record(val, f"{rel}:{node.lineno}")
+            elif isinstance(node, ast.Assign):
+                # 「健康值 → host_status 值」这类映射表（如 credential_health._HOST_STATUS）
+                # 也把取值写进库，经 set_host_status_for_host_credential 落盘；只扫调用点
+                # 会漏掉它，新增健康态就能带出未登记的 host_status 而用例仍绿。
+                tgts = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                if any("host_status" in _n.lower() for _n in tgts) \
+                        and isinstance(node.value, ast.Dict):
+                    for v in node.value.values:
                         val = _resolve(v, consts)
                         if val is not None:
                             record(val, f"{rel}:{node.lineno}")
@@ -100,7 +112,28 @@ def test_terminal_list_matches_every_consumer():
     from src.domains.mgmt.user import upstream_error, webhook_alignment
 
     assert set(upstream_error.RESULT_HOST_STATUS.values()) == set(hs.TERMINAL)
-    assert set(webhook_alignment._TERMINAL_ALIGN_ACTIONS) == set(hs.TERMINAL)
+    # 对齐模块直接引用同一个常量，所以「集合相等」对它恒真；真正要钉的是它没在本地
+    # 重新手抄一份终态字面量（手抄过就会与单一来源漂移）。扫源码而非比对象。
+    _align_src = Path(webhook_alignment.__file__).read_text(encoding="utf-8")
+    # 允许一处具名常量定义（ADMIN_REQUIRED_STATUS 供其它模块引用），但必须是终态集合的成员，
+    # 且不得在别处再写裸字面量。
+    assert webhook_alignment.ADMIN_REQUIRED_STATUS in hs.TERMINAL
+    assert webhook_alignment.ADMIN_REQUIRED_STATUS in hs.TERMINAL
+    # 「集合相等」对它恒真（它直接引用同一个常量）。真正会出问题的是**在本地重新
+    # 手抄一张终态表**——所以扫 AST：任何字面量集合/元组里若出现 ≥2 个终态取值，
+    # 就是第二份表，必须删掉改引用单一来源。（统计字典把终态当 key/计数器名不算。）
+    _align_tree = ast.parse(_align_src)
+    _redeclared = []
+    for _node in ast.walk(_align_tree):
+        if isinstance(_node, (ast.Tuple, ast.List, ast.Set)):
+            _vals = [e.value for e in _node.elts
+                     if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+            _hit = [v for v in _vals if v in hs.TERMINAL]
+            if len(_hit) >= 2:
+                _redeclared.append(f"{_node.lineno}: {_hit}")
+    assert not _redeclared, (
+        "webhook_alignment 里手抄了第二份终态表（应引用 host_status.TERMINAL）: "
+        + "; ".join(_redeclared))
     # kernel 层不反向依赖 mgmt 域，所以指标 label 独立声明；这里只要求「不少于」终态集合，
     # 新增终态忘了加 label 会在这里红。
     assert set(hs.TERMINAL) <= set(webhook_metrics.ALIGNMENT_OUTCOMES)
@@ -128,7 +161,7 @@ def test_terminal_list_matches_every_consumer():
     ("credential_denied", True, "credential_denied"),
     ("webhook_pending", None, "webhook_pending"),
 ])
-def test_compose_优先级(raw, complete, expected):
+def test_compose_precedence(raw, complete, expected):
     assert hs.compose(complete, raw) == expected
 
 
@@ -147,5 +180,3 @@ def test_known_set_covers_every_category():
             assert not (categories[i] & categories[j]), f"分类重叠: {categories[i]} & {categories[j]}"
 
 
-if os.environ.get("GRAPE_REQUIRE_WRITER_SCAN") == "1":  # pragma: no cover - 说明用
-    pass

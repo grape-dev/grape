@@ -87,17 +87,10 @@ REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
 #: 托管列表、设置页/补绑出参）共用同一份分类表，避免同一行在不同页面给出不同结论。
 from src.domains.mgmt.user.host_status import (  # noqa: E402
     TERMINAL as _HOST_STATUS_TERMINAL,
+    # 健康态叠加与 compose 同源：列表、托管列表、设置页共用一份实现（观察项 1）。
+    apply_credential_health as _apply_push_credential_health,
     compose as _compose_host_status,
 )
-
-
-def _apply_push_credential_health(host_status: str, health_val: str) -> str:
-    """真实使用失败的两态（expired/denied）优先于旧托管诊断。"""
-    if health_val == "expired":
-        return "credential_expired"
-    if health_val == "denied":
-        return "credential_denied"
-    return host_status
 
 # 探活节流守卫（进程内；多实例各自节流，可接受）
 _probe_guard = threading.Lock()
@@ -4828,7 +4821,8 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         "missing": state.get("missing", []),
         # F3：help/api/02-repos.md 出参声明 host_status，补绑后回读托管状态，消除文档-实现漂移。
         # CS1-11：与列表/设置页同一份投影，不能直出库里的原始值。
-        "host_status": _compose_host_status(bool(state.get("complete")),
+        # CS3-08：入参保留三态（None=判定不可用，compose 不改写原始诊断），出参才收成 bool。
+        "host_status": _compose_host_status(state.get("complete"),
                                             get_host_status(repo_key) or ""),
     }
 
@@ -4996,7 +4990,9 @@ def _run_webhook_action(repo_key: str, action: str, user: dict) -> dict:
     _resolver = ((lambda _rk, _t=_caller_token: candidates_with_caller_token(_rk, _t))
                  if _caller_token else None)
     try:
-        built = rebuild_managed_webhook(repo_key, token_resolver=_resolver)
+        built = rebuild_managed_webhook(
+            repo_key, token_resolver=_resolver,
+            operator=str(user.get("id") or "") or str(user.get("username") or ""))
     except Exception as e:  # noqa: BLE001 - 上游失败统一转结果导向文案
         if str(get_host_status(repo_key) or "") == ADMIN_REQUIRED_STATUS:
             from src.domains.mgmt.user.webhook_alignment import (
@@ -5073,7 +5069,8 @@ def rehost_repo_with_current_user(owner: str, repo_name: str,
     from src.domains.mgmt.user.webhook_alignment import rebuild_managed_webhook
     try:
         # 托管人已写入 → 默认候选链首位即该账号令牌，立即建 hook（不等 15min 对齐）。
-        rebuild_managed_webhook(_rk)
+        rebuild_managed_webhook(
+            _rk, operator=str(user.get("id") or "") or str(user.get("username") or ""))
     except Exception as e:  # noqa: BLE001 - owner 模式不可用时回落到通用修复
         # REQ-D16：只认结构化 error_code，不再匹配上游/内部文案（措辞一变就静默退回 502）。
         if getattr(e, "error_code", "") == "WEBHOOK_SECRET_NOT_APPLICABLE":
@@ -5097,6 +5094,9 @@ def rehost_repo_with_current_user(owner: str, repo_name: str,
     )
     state = reconcile_credential_host_status(_rk) or {}
     from src.domains.mgmt.user.webhook_alignment import ADMIN_REQUIRED_STATUS
+    # CS4-23：投影只算一次（此前同一入参连调两次，改一处漏一处就会不一致）。
+    # CS3-08：入参保留三态，判定不可用时不改写原始诊断。
+    _composed = _compose_host_status(state.get("complete"), str(get_host_status(_rk) or ""))
     return {
         "message": "已用当前账号重新托管",
         "repo_key": _rk,
@@ -5105,10 +5105,8 @@ def rehost_repo_with_current_user(owner: str, repo_name: str,
         "credential_complete": bool(state.get("complete")),
         "missing": state.get("missing", []),
         # CS1-11：同一行在列表/设置页/补绑/rehost 四个出参上必须给同一个答案。
-        "host_status": _compose_host_status(bool(state.get("complete")),
-                                            str(get_host_status(_rk) or "")),
-        "admin_required": _compose_host_status(bool(state.get("complete")),
-                                               str(get_host_status(_rk) or "")) == ADMIN_REQUIRED_STATUS,
+        "host_status": _composed,
+        "admin_required": _composed == ADMIN_REQUIRED_STATUS,
     }
 
 

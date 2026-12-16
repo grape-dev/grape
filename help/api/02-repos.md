@@ -135,7 +135,7 @@
 
 ---
 
-## 仓库接入的写动作（Issue #7037）—— 控制台专用，不进 grape CLI 契约
+## 仓库接入的写动作（Issue #7037）—— 控制台入口，CLI 侧在 worker 模式隐藏
 
 | 端点 | 作用 | 返回 |
 |---|---|---|
@@ -144,8 +144,10 @@
 | `POST /api/repos/{owner}/{repo}/rehost` | 以当前账号重新托管并立即修复（webhook + 验签密钥一次补齐） | 200 `{repo_key, host_user_id, is_hosted, credential_complete, missing, host_status}`；400 `CREDENTIAL_TOKEN_REJECTED_UPSTREAM` / `REPO_KEY_INVALID` / `TOKEN_NOT_BOUND` / `WEBHOOK_SECRET_NOT_APPLICABLE` / `WEBHOOK_URL_NOT_CONFIGURED`；403 `CREDENTIAL_PERMISSION_DENIED` / `NOT_REPO_OWNER` / `PERMISSION_DENIED` / `REPO_ADMIN_REQUIRED` / `REPO_CREDENTIAL_REJECTED`；404 `REPO_NOT_FOUND` / `USER_NOT_FOUND`；409 `REPO_MOVED` / `REPO_DELETED` / `REPO_PLATFORM_AMBIGUOUS`；502 `CREDENTIAL_VERIFY_FAILED` / `REHOST_REPAIR_FAILED` / `WEBHOOK_ACTION_FAILED` |
 | `POST /api/repos/{owner}/{repo}/host-request` | 通知当前托管人处理（见下条） | 400 `ALREADY_REPO_HOST` / `REPO_KEY_INVALID`；403 `NOT_REPO_VISIBLE`；404 `REPO_NOT_FOUND`；409 `REPO_NO_HOST` |
 
-这四个动作**刻意不在 `grape` CLI 的命令面**（没有对应子命令，过程带交互：跳设置页、
-选托管人、看缺项清单），调用面与其它 `/api/repos` 写接口一致——`x-token-scope` 为
+这四个动作为**控制台入口**：正常使用路径要跳设置页、选托管人、看缺项清单，所以界面入口
+在设置页/仓库卡片。CLI 侧它们不是「没有子命令」，而是由 operationId 生成了子命令后
+**在 worker 模式隐藏**（`grape repos --help` 显示 `+14 hidden (user_only)`）；`GRAPE_CLI_MODE=USER|ALL`
+或带 `GRAPE_API_TOKEN` 即显形。调用面与其它 `/api/repos` 写接口一致——`x-token-scope` 为
 **user_only**（`grape_` API Key / JWT，`tk_` → 403）。
 
 **凭据类别的实际差别（不要误判权限边界）**：

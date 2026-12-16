@@ -186,7 +186,9 @@ def check_manifest_commit(dist: Path, repo: Path) -> Check:
             ["git", "-C", str(repo), "merge-base", "--is-ancestor", "HEAD", str(commit)],
             capture_output=True,
             text=True,
-            timeout=60,
+            # 不设本地超时：git merge-base 是对本地仓的读取，仓内没有它的耗时分布，
+            # 写死阈值等于凭空造一个生效常量（且超时会被读成「产物过期」）。挂死由
+            # CI job 级 timeout-minutes 兜底（.github/workflows/lint.yml）。
         )
     except FileNotFoundError:
         return c.env_fail(

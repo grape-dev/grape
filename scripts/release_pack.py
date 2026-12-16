@@ -257,7 +257,8 @@ def pack_backend(ts):
     # tests/api/test_verify_frontend_release.py）。
     gate = subprocess.run(
         [sys.executable, os.path.join(ROOT, "scripts", "verify_frontend_release.py")],
-        cwd=ROOT, capture_output=True, text=True, timeout=300)
+        cwd=ROOT, capture_output=True, text=True,
+        timeout=RELEASE_GATE_SUBPROCESS_TIMEOUT)
     if gate.returncode != 0:
         print(f"[FATAL] 前端发布门禁未通过（exit={gate.returncode}）：")
         print(gate.stdout.strip())
@@ -301,6 +302,12 @@ def _parse_dsn(dsn):
 # 只用于打包时把「域实例不可达」快速暴露；dev build-007 实测三域连接 7.8~10ms（同 VPC，3 次采样），
 # 10s 约为实测 p100 的 1000 倍，纯粹是失败上限而非正常路径预算。可用环境变量覆盖。
 DB_CONNECT_TIMEOUT = int(os.environ.get("GRAPE_PACK_DB_CONNECT_TIMEOUT", "10"))
+
+# 前端发布门禁子进程上限：门禁自身只做本地文件/摘要比对（grading 4 项），实测 <2s；
+# 300s 不是预算而是「别无限挂着」的安全上限，可用环境变量覆盖。真正的耗时测量
+# （CI 与发版机 p50/p99）登记在 Issue #7037 的待决策 3，测量到位后再改这个值。
+RELEASE_GATE_SUBPROCESS_TIMEOUT = int(
+    os.environ.get("GRAPE_PACK_RELEASE_GATE_TIMEOUT", "300"))
 
 def _ownership_map():
     """读 configs/table_ownership.json（唯一权威）：表名 -> 归属域。"""
