@@ -2479,6 +2479,59 @@ async def cancel_issue(issue_id: int, user: dict = Depends(require_no_session_to
 
     return cancel_issue_core(issue_id, user_id=user["id"])
 
+ISSUE_RESUME_REDISPATCH_FAILED_METRIC = "issue_resume_redispatch_failed_total"
+
+
+def _ensure_issue_resume_fail_counter():
+    """取/建 ``issue_resume_redispatch_failed_total`` 计数器（幂等，失败返回 None）。
+
+    幂等是硬要求：同一 registry 内同名 Counter 重复注册会抛 DuplicateTimeseries/
+    ValueError —— 口径同 events.py `_ensure_emit_fail_counter`，重复执行本模块时
+    直接复用 registry 在册实例。
+    """
+    try:
+        from src.domains.insight import public as _obs_public
+        registry = _obs_public.prometheus_registry()
+    except Exception as e:  # noqa: BLE001 - 冷启动/降级环境
+        log.warning(f"issue resume redispatch counter unavailable: "
+                    f"{type(e).__name__}: {e}")
+        return None
+    existing = getattr(registry, "_names_to_collectors", {}).get(
+        ISSUE_RESUME_REDISPATCH_FAILED_METRIC)
+    if existing is not None:
+        return existing
+    try:
+        from prometheus_client import Counter as _ResumeFailCounter
+        return _ResumeFailCounter(
+            ISSUE_RESUME_REDISPATCH_FAILED_METRIC,
+            "Issue resume re-dispatch failures by mapped HTTP status and "
+            "resolved base source.",
+            ["status", "source"], registry=registry)
+    except Exception as _metric_e:  # noqa: BLE001
+        log.warning(f"issue resume redispatch counter unavailable: "
+                    f"{type(_metric_e).__name__}: {_metric_e}")
+        return None
+
+
+issue_resume_redispatch_failed_total = _ensure_issue_resume_fail_counter()
+
+
+def _issue_resume_redispatch_fail(status_code: int, source: str) -> None:
+    """resume 重派失败打点（未注册/打点异常一律静默，不影响主流程）。"""
+    global issue_resume_redispatch_failed_total
+    try:
+        counter = issue_resume_redispatch_failed_total
+        if counter is None:
+            counter = issue_resume_redispatch_failed_total = \
+                _ensure_issue_resume_fail_counter()
+        if counter is None:
+            return
+        counter.labels(status=str(int(status_code or 0)),
+                       source=source or "unknown").inc()
+    except Exception:  # pragma: no cover - 指标注册被并发替换等异常态
+        pass
+
+
 @router.post("/{issue_id}/resume", operation_id="issues_resume", summary="Resume cancelled or failed issue", description="Resumes a cancelled or failed requirement from its last completed stage.")
 async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
     """恢复已取消或失败的需求：回到最后完成节点继续流转（Issue #4238 放开 failed）。"""
@@ -2497,16 +2550,38 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
         # Issue #1741：同一 repo_key+issue_number 多行全量幂等恢复（只改状态，不插入新卡，
         # 避免恢复后产生重复卡片）。
         # Issue #4238：failed 与 cancelled 同走恢复入口，恢复后回到 processing 并重派。
+        # Issue #6900：派发失败时按行快照回滚原终态（status/completed_reason/completed_at）。
+        _terminal_rows = []
         if repo_key and issue_number:
+            c.execute(
+                "SELECT id, status, completed_reason, completed_at FROM issue "
+                "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
+                (repo_key, issue_number))
+            _terminal_rows = c.fetchall()
             c.execute(
                 "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
                 "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
                 (repo_key, issue_number))
         else:
             c.execute(
+                "SELECT id, status, completed_reason, completed_at FROM issue WHERE id=?",
+                (issue_id,))
+            _terminal_rows = c.fetchall()
+            c.execute(
                 "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL WHERE id=?",
                 (issue_id,))
         _rt_db.commit()
+
+    def _rollback_terminal_rows():
+        """派发失败时把本恢复动作改过的行回滚原终态（不写 stage、不留在 processing）。"""
+        with db_lock:
+            rc = _rt_db.cursor()
+            for _row_id, _st, _cr, _ca in _terminal_rows:
+                rc.execute(
+                    "UPDATE issue SET status=?, completed_reason=?, completed_at=? WHERE id=?",
+                    (_st, _cr, _ca, _row_id))
+            _rt_db.commit()
+
     _issue_id = f"#{issue_number}" if issue_number else ""
     if _issue_id:
         from src.api.event_store import get_events
@@ -2531,42 +2606,110 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
         if not _resume_stage:
             _resume_stage = _nodes[0].get("id", "vod") if _nodes else "vod"
         if _resume_stage and _resume_stage not in ("done", ""):
+            # Issue #6900：续办派发与 events 重派同源（resolve_a2a_dispatch_target +
+            # dispatch_a2a）；verified=False 短路不发 POST，阶段仅在派发成功后推进。
+            from src.api import a2a_dispatch as _a2ad
+            _target: dict = {}
+            _source = ""
+            _candidate_base = ""
+            try:
+                _target = _a2ad.resolve_a2a_dispatch_target(0)
+                _a2a_base = (_target.get("base") or "").rstrip("/")
+                _source = _target.get("source") or ""
+                _candidates = [cand.get("base_url") if isinstance(cand, dict) else cand
+                               for cand in (_target.get("candidates") or [])]
+                _candidate_base = _target.get("candidate_base_url") or _a2a_base
+                if not _a2a_base:
+                    raise _a2ad.A2AUnavailable(
+                        "A2A base_url unresolved",
+                        reason=_target.get("reason") or "A2A base_url unresolved",
+                        source=_source, candidates=_candidates)
+                if not _target.get("verified"):
+                    # 回退命中且候选均不可派发：短路（不发 POST），回执 422 +
+                    # candidate_base_url/source/upstream_status/reason。
+                    raise _a2ad.A2AUnavailable(
+                        f"A2A 候选基址不可派发：{_a2a_base}",
+                        base_url=_candidate_base or _a2a_base, source=_source,
+                        reason=_target.get("reason") or "候选基址双重校验未通过",
+                        candidates=_candidates,
+                        hint="请显式指定可用的 A2A base_url（--base-url）后重试")
+                _bot_token = ""
+                try:
+                    from src.domains.mgmt.public import get_repo_bot_token_no_global
+                    _bot_token = get_repo_bot_token_no_global(repo_key) or ""
+                except Exception:
+                    pass
+                # 同步 HTTP POST 不能在事件循环里裸跑（会连带卡住整个进程）
+                _a2a_result = await asyncio.to_thread(
+                    _a2ad.dispatch_a2a,
+                    _a2a_base,
+                    {"agent": _resume_stage,
+                     "payload": {
+                         "repository": repo_key.replace("gitcode:", ""),
+                         "issue_number": issue_number,
+                         "context": f"resume from cancelled, "
+                                    f"last_completed={_last_completed_agent}, next={_resume_stage}",
+                     }},
+                    {"X-Bot-Token": _bot_token},
+                    _a2ad._dispatch_timeout_seconds(),
+                )
+                if _a2a_result.get("status") != "ok":
+                    # 上游有响应但回执非 ok（busy/duplicate 等未接管）：按失败收口。
+                    _rollback_terminal_rows()
+                    _issue_resume_redispatch_fail(422, _source)
+                    _a2a_status = _a2a_result.get("status", "unknown")
+                    log.error(f"Issue #{issue_id} resume re-dispatch failed "
+                              f"(issue={_issue_id}, stage={_resume_stage}, source={_source}, "
+                              f"base={_candidate_base or _a2a_base}): A2A 返回 {_a2a_status}")
+                    raise HTTPException(status_code=422, detail={
+                        "code": 422,
+                        "message": f"续办重派失败：A2A 重新交办未成功（{_a2a_status}）",
+                        "reason": f"A2A 返回 {_a2a_status}",
+                        "candidate_base_url": _candidate_base or _a2a_base,
+                        "source": _source, "upstream_status": 0,
+                        "upstream_body": str(_a2a_result)[:500]})
+            except HTTPException:
+                raise
+            except _a2ad.A2ADispatchError as _de:  # 已分类，逐档映射
+                _code = _a2ad.classify_dispatch_http_status(_de)
+                _detail = _de.as_detail(_code)
+                # 补齐候选基址 / 来源（异常自身可能没带，回落到解析结果）。
+                if not _detail.get("candidate_base_url"):
+                    _detail["candidate_base_url"] = (_candidate_base or _de.base_url or "")
+                if not _detail.get("source"):
+                    _detail["source"] = _source or _de.source or ""
+                _rollback_terminal_rows()
+                _issue_resume_redispatch_fail(_code, _detail.get("source") or _source)
+                log.error(f"Issue #{issue_id} resume re-dispatch failed "
+                          f"(issue={_issue_id}, stage={_resume_stage}, "
+                          f"source={_detail.get('source', '')}, "
+                          f"base={_detail.get('candidate_base_url', '')}, "
+                          f"upstream={_detail.get('upstream_status', 0)}): {_de}")
+                if _code == 422:
+                    _detail.setdefault("hint", "续办派发通道不可用，请显式指定可用的 A2A "
+                                               "base_url（--base-url）后重试")
+                raise HTTPException(status_code=_code, detail=_detail) from _de
+            except Exception as _e:  # 未分类异常归本端 5xx（传输层）
+                _rollback_terminal_rows()
+                _issue_resume_redispatch_fail(502, _source)
+                _reason = (f"续办重派派发异常（传输层）："
+                           f"{type(_e).__name__}: {str(_e)[:200]}")
+                log.error(f"Issue #{issue_id} resume re-dispatch exception "
+                          f"(issue={_issue_id}, source={_source}): {_e}")
+                raise HTTPException(status_code=502, detail={
+                    "code": 502, "message": _reason[:300], "reason": _reason,
+                    "candidate_base_url": _candidate_base, "source": _source,
+                    "upstream_status": 0,
+                }) from _e
+            # 派发成功后才推进阶段（杜绝「阶段前移但无下游事件」）。
             from src.api.session_store import set_issue_stage
             set_issue_stage(repo_key, _issue_id, _resume_stage, "resume")
-            try:
-                import urllib.request, json as _json
-                # Issue #1858：恢复续办走 A2A 控制面基址（含可选网关 /a2a 前缀）。
-                from src.kernel.prompt_builder import resolve_a2a_base
-                _a2a_base = resolve_a2a_base()
-                if not _a2a_base:
-                    raise RuntimeError("A2A base_url unresolved")
-                _a2a_url = _a2a_base.rstrip("/") + "/api/a2a"
-                _a2a_payload = _json.dumps({
-                    "agent": _resume_stage,
-                    "payload": {
-                        "repository": repo_key.replace("gitcode:", ""),
-                        "issue_number": issue_number,
-                        "context": f"resume from cancelled, last_completed={_last_completed_agent}, next={_resume_stage}",
-                    }
-                }).encode()
-                _req = urllib.request.Request(
-                    _a2a_url,
-                    data=_a2a_payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST")
-                # 同步 HTTP POST 不能在事件循环里裸跑（5s 超时会连带卡住整个进程）
-                await asyncio.to_thread(urllib.request.urlopen, _req, timeout=5)
-                log.info(f"Issue #{issue_id} resumed → re-dispatched to stage={_resume_stage}")
-            except Exception as _e:
-                from src.kernel.prompt_builder import format_base_url_candidates
-                try:
-                    _candidates = format_base_url_candidates("/api/a2a")
-                except Exception:
-                    _candidates = ""
-                log.warning(f"Issue #{issue_id} resume re-dispatch failed: {_e}; {_candidates}")
+            log.info(f"Issue #{issue_id} resumed → re-dispatched to stage={_resume_stage}")
             # Issue #5304：把终态期间收到的用户追补消息按 seq 去重补投给恢复目标 agent。
             try:
-                from src.domains.runtime.engine.terminal_replay import replay_terminal_comments
+                from src.domains.runtime.engine.terminal_replay import (
+                    replay_terminal_comments,
+                )
                 _replay = replay_terminal_comments(repo_key, _issue_id, _resume_stage, _scene_id)
                 if _replay.get("replayed"):
                     log.info(f"Issue #{issue_id} resumed → replayed "

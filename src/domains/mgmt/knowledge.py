@@ -38,6 +38,11 @@ _AGENT_NAME_MAP = {
     "qa": "QA", "sre": "SRE", "chat": "Chat",
 }
 
+# 死链哨兵（Issue #6702）：本地文件已不存在的 knowledge 行在 sync 时把 obs_key
+# 置为该值，行随之移出 obs_key 为空的扫描集。所有读取 obs_key 的代码都必须把
+# 该值当作「无 OBS 对象」处理，不得当作真实 key 去读/删 OBS。
+OBS_KEY_NOT_FOUND = "__not_found__"
+
 def derive_knowledge_name(scope: str, agent_type: str = "",
                           issue_num: int = 0, file_path: str = "") -> str:
     """按 scope 规则推导知识 name。
@@ -192,7 +197,11 @@ _knowledge_cache_lock = threading.Lock()
 
 KNOWLEDGE_CACHE_MAX = int(os.environ.get("KNOWLEDGE_CACHE_MAX", "1000"))  # 最大缓存条数，可配置
 
-_sync_not_found: set[int] = set()  # sync_loop 文件不存在的记录 ID（跳过重复处理）
+def _obs_key_or_empty(obs_key: str | None) -> str:
+    """哨兵不是可用的 OBS 对象键（Issue #6702），对外一律归空。"""
+    obs_key = obs_key or ""
+    return "" if obs_key == OBS_KEY_NOT_FOUND else obs_key
+
 
 def read_with_cache(storage_key: str, db_hash: str) -> str | None:
     """从内存缓存或 OBS 存储读取知识正文（hash 比对保证一致性）。
@@ -240,6 +249,8 @@ def read_entry_content(repo_key: str, obs_key: str, file_path: str, content_hash
     obs_key 非空走 OBS（优先 hash 缓存），否则走本地文件。失败返回空串。
     routes 层和 prompt_builder 都应调用此函数，不应跨层依赖 routes。
     """
+    if obs_key == OBS_KEY_NOT_FOUND:
+        obs_key = ""
     if obs_key:
         try:
             if content_hash:
@@ -310,6 +321,31 @@ def knowledge_storage_key(repo_key: str, scope: str, agent_type: str = "", issue
         return f"{prefix}/issues/{issue_num}/{agent_type or 'agent'}/knowledge.md"
     raise ValueError(f"unknown knowledge scope: {scope}")
 
+def knowledge_full_path(repo_key: str, file_path: str) -> str:
+    """把 DB 记录的 file_path 解析为本机绝对路径（sync pass 与存量回填脚本共用）。
+
+    file_path 有两种落库形态：相对 WORKSPACE_DIR（含 provider/owner/repo 前缀）或
+    相对仓库根。
+    """
+    from src.kernel.repo_key import workspace_repo_dir
+    ws_repo = workspace_repo_dir(repo_key)
+    ws_repo_rel = os.path.relpath(ws_repo, WORKSPACE_DIR).replace(os.sep, "/")
+    file_path = file_path or ""
+    if file_path.startswith(ws_repo_rel + "/"):
+        return os.path.join(WORKSPACE_DIR, file_path)
+    return os.path.join(ws_repo, file_path)
+
+
+def knowledge_repo_materialized(repo_key: str) -> bool:
+    """仓库根是否在本实例工作区。
+
+    各实例的 workspace 跟随运行用户家目录、互不共享：仓库根不在本机时，某个文件不
+    存在只能说明本机工作区没有它，看不出是「远端已物化」还是「文件已删除」。
+    """
+    from src.kernel.repo_key import workspace_repo_dir
+    return os.path.isdir(workspace_repo_dir(repo_key))
+
+
 def _query_knowledge_obs(repo_key: str, scope: str, agent_type: str, issue_num: int) -> tuple[str, str]:
     """查 DB 拿 obs_key + content_hash（最新一条 accepted 记录）。
 
@@ -337,6 +373,9 @@ def _query_knowledge_obs(repo_key: str, scope: str, agent_type: str, issue_num: 
         with db_lock:
             row = db.cursor().execute(sql, params).fetchone()
         if row:
+            # 死链哨兵行（Issue #6702）视同无 OBS 记录，调用方走本地文件兜底
+            if (row[0] or "") == OBS_KEY_NOT_FOUND:
+                return "", ""
             return (row[0] or "", row[1] or "")
     except Exception:
         pass
@@ -826,7 +865,7 @@ def agent_knowledge_files(repo_key: str, agent_type: str = "", issue_num: int = 
                 continue
             content = read_entry_content(repo_key, obs_key or "", file_path or "", content_hash or "")
             if content:
-                files[file_path or ""] = {"content": content, "obs_key": obs_key or ""}
+                files[file_path or ""] = {"content": content, "obs_key": _obs_key_or_empty(obs_key)}
         files = truncate_entries(files, repo_key)
     except Exception:
         # 向后兼容：ref 表不存在时回退到 read_knowledge 三级 scope（只查 agent 知识）
@@ -934,7 +973,7 @@ def member_files_pi(repo_key: str, agent_type: str = "", issue_num: int = 0, sce
                 rel = rel.replace("\\", "/")
                 if rel.startswith("agent/"):
                     rel = "member/" + rel[len("agent/"):]
-                files[rel] = {"content": content, "obs_key": obs_key or ""}
+                files[rel] = {"content": content, "obs_key": _obs_key_or_empty(obs_key)}
         files = truncate_entries(files, repo_key)
     except Exception:
         pass  # ref 表异常时 member 不注入（符合"没关联不注入"设计）
@@ -951,18 +990,18 @@ def _knowledge_sync_pass(storage):
     每个 repo 抢一次分布式锁（同步 DB 事务）、读文件、上传 OBS、INSERT/UPDATE，
     一跑就是 60~90 秒，期间同进程所有请求（含 /api/ping）一起排队。
     """
-    from src.kernel.repo_key import parse_repo_key, workspace_repo_dir
     from src.kernel.session_manager import db, db_lock
 
     _t0 = time.time()
-    _scanned = _synced = _failed = 0
+    _scanned = _synced = _failed = _dead_link = 0
     cursor = 0
     while True:
         with db_lock:
             c = db.cursor()
             rows = c.execute(
                 "SELECT id, file_path, scope, repo_key, agent_type, issue_num "
-                "FROM agent_shared_knowledge WHERE (obs_key='' OR obs_key IS NULL) AND id>? ORDER BY id LIMIT 500",
+                "FROM agent_shared_knowledge WHERE (obs_key='' OR obs_key IS NULL) "
+                "AND id>? ORDER BY id LIMIT 500",
                 (cursor,)
             ).fetchall()
             _scanned += len(rows)
@@ -970,21 +1009,34 @@ def _knowledge_sync_pass(storage):
             break
         for row in rows:
             rid, file_path, scope, repo_key, agent_type, issue_num = row
-            if rid in _sync_not_found:
-                continue
+            # 游标先推进：本行路径上的任何 continue（仓库未物化 / 置哨兵 / 写库失败）
+            # 都不能让下一轮查询重新取回同一批行——否则整批失败时 pass 内是无退避紧循环。
+            cursor = rid
             try:
                 # 兼容 file_path 格式：write_knowledge/builder 用 WORKSPACE_DIR 相对（含 provider 前缀），
                 # member 文档：用 file_path 生成
-                from src.kernel.repo_key import workspace_repo_dir
-                _ws_repo = workspace_repo_dir(repo_key)
-                _ws_repo_rel = os.path.relpath(_ws_repo, WORKSPACE_DIR)
-                if file_path.startswith(_ws_repo_rel + "/"):
-                    full_path = os.path.join(WORKSPACE_DIR, file_path)
-                else:
-                    full_path = os.path.join(_ws_repo, file_path)
+                full_path = knowledge_full_path(repo_key, file_path)
                 if not os.path.isfile(full_path):
-                    _sync_not_found.add(rid)
-                    log.error(f"[knowledge] sync skip id={rid}: file not found {full_path} (repo may be deleted)")
+                    if not knowledge_repo_materialized(repo_key):
+                        # 本实例未物化该仓库：文件不在看不出是「远端已物化」还是「已删除」，
+                        # 置哨兵会永久移出扫描集且仓内无撤销路径，留给物化了该仓库的实例。
+                        log.debug(f"[knowledge] sync skip id={rid}: repo not materialized {full_path}")
+                        continue
+                    # 死链持久标记（Issue #6702）：obs_key 置哨兵后该行移出
+                    # obs_key 为空的扫描集，重启/多实例不再重放；写库失败才记 ERROR，
+                    # 成功只发一次 WARNING（下一轮扫描不再取回该行）。
+                    try:
+                        with db_lock:
+                            db.cursor().execute(
+                                "UPDATE agent_shared_knowledge SET obs_key=?, "
+                                "updated_at=datetime('now') WHERE id=?",
+                                (OBS_KEY_NOT_FOUND, rid))
+                            db.commit()
+                    except Exception as e:
+                        log.error(f"[knowledge] sync mark dead link failed id={rid}: {e}")
+                    else:
+                        log.warning(f"[knowledge] sync skip id={rid}: file not found {full_path} (repo may be deleted)")
+                        _dead_link += 1
                     continue
                 content = ""
                 with open(full_path, encoding="utf-8") as f:
@@ -1037,13 +1089,13 @@ def _knowledge_sync_pass(storage):
             except Exception as e:
                 _failed += 1
                 log.warning(f"[knowledge] sync failed id={rid}: {e}")
-            cursor = rid
         if len(rows) < 500:
             break
     with db_lock:
         c3 = db.cursor()
         remaining = c3.execute(
-            "SELECT COUNT(*) FROM agent_shared_knowledge WHERE obs_key='' OR obs_key IS NULL"
+            "SELECT COUNT(*) FROM agent_shared_knowledge "
+            "WHERE (obs_key='' OR obs_key IS NULL)"
         ).fetchone()[0]
     if remaining == 0:
         log.info("[knowledge] sync complete, all data migrated to OBS")
@@ -1054,7 +1106,8 @@ def _knowledge_sync_pass(storage):
     except Exception as e:
         log.error(f"[knowledge] sync baseline files error: {e}")
     log.info(f"[knowledge] sync pass done in {time.time() - _t0:.1f}s "
-             f"scanned={_scanned} synced={_synced} failed={_failed} remaining={remaining}")
+             f"scanned={_scanned} synced={_synced} failed={_failed} "
+             f"dead_link={_dead_link} remaining={remaining}")
     # Issue #103：清理 7 天前的 failed 队列记录
     try:
         _cutoff = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")

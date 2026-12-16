@@ -11,6 +11,9 @@
 #   2. nginx-grape-upstream-keepalive.inc  → $NGINX_CONF_DIR/（upstream keepalive）
 #   3. nginx-worker-shutdown.inc           → 主配置同目录，并在主 nginx.conf 的 main
 #      上下文（events 之前）补一行 include（worker_shutdown_timeout 不能放 conf.d）
+#   4. nginx-grape-otel.conf               → $NGINX_CONF_DIR/（Issue #6709：网关 OTLP
+#      exporter 指向本机 Alloy :4318）。仅当 nginx 加载了 ngx_otel_module 时下发，
+#      避免未装模块的构建被未知指令打断；可用 NGINX_OTEL_MODULE=1/0 强制/关闭。
 #
 # 幂等：目标文件内容一致时跳过拷贝；主配置已 include 时不重复插入；重复执行不改内容。
 # dry-run 只打印计划，不写盘、不 reload（可非 root 预演）。
@@ -25,6 +28,7 @@
 #   NGINX_TEST_ARGS  追加给 `nginx -t` 的参数（测试/非标准 prefix 用）
 #   NGINX_RELOAD_ARGS 追加给 `nginx -s reload` 的参数
 #   NGINX_SKIP_RELOAD 设为 1 时只校验不 reload（测试/演练）
+#   NGINX_OTEL_MODULE  自动探测 ngx_otel_module：auto（默认）/ 1 强制下发 / 0 跳过
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,12 +39,14 @@ TEST_ARGS="${NGINX_TEST_ARGS:-}"
 RELOAD_ARGS="${NGINX_RELOAD_ARGS:-}"
 SKIP_RELOAD="${NGINX_SKIP_RELOAD:-0}"
 SHUTDOWN_LINE="include nginx-worker-shutdown.inc;"
+OTEL_CONF="nginx-grape-otel.conf"
+OTEL_MODULE="${NGINX_OTEL_MODULE:-auto}"
 DRY_RUN=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
     *) echo "[gateway] 未知参数：$1" >&2; exit 2 ;;
   esac
   shift
@@ -104,6 +110,24 @@ install_file() {
   echo "[gateway] 已写入 $dst"
 }
 
+# Issue #6709：只在 nginx 构建带 ngx_otel_module 时下发 OTLP 片段。
+# 未装模块的构建把 otel_* 指令当未知指令，nginx -t 会直接失败；不能盲目拷贝。
+nginx_supports_otel() {
+  local build
+  case "$OTEL_MODULE" in
+    1|true|yes|on) return 0 ;;
+    0|false|no|off) return 1 ;;
+  esac
+  # 先落变量再匹配，避免 `nginx -V | grep -q` 在 pipefail 下被 SIGPIPE(141) 误判为「无模块」。
+  build="$("$NGINX_CMD" -V 2>&1 || true)"
+  build="$(printf '%s' "$build" | tr '[:upper:]' '[:lower:]')"
+  case "$build" in
+    *otel*|*opentelemetry*) return 0 ;;
+  esac
+  grep -qiE '^[[:space:]]*load_module[^;]*(otel|opentelemetry)' "$MAIN_CONF" 2>/dev/null && return 0
+  return 1
+}
+
 ensure_main_include() {
   local tmp inserted=0
   if grep -qE "^[[:space:]]*include[[:space:]]+nginx-worker-shutdown\.inc;" "$MAIN_CONF"; then
@@ -143,6 +167,13 @@ echo "[gateway] 下发网关公共片段（dry_run=${DRY_RUN} conf_dir=${CONF_DI
 install_file "$HERE/nginx-grape-upstream.inc" "$CONF_DIR/nginx-grape-upstream.inc"
 install_file "$HERE/nginx-grape-upstream-keepalive.inc" "$CONF_DIR/nginx-grape-upstream-keepalive.inc"
 install_file "$HERE/nginx-worker-shutdown.inc" "$(dirname "$MAIN_CONF")/nginx-worker-shutdown.inc"
+# Issue #6709：网关 OTLP exporter → 本机 Alloy。conf.d/*.conf 会自动 include；
+# 失败与其它片段一起走下面的 nginx -t 守卫与回滚。
+if nginx_supports_otel; then
+  install_file "$HERE/$OTEL_CONF" "$CONF_DIR/$OTEL_CONF"
+else
+  echo "[gateway] 未检测到 ngx_otel_module（nginx -V / load_module），跳过 $OTEL_CONF；如需启用：NGINX_OTEL_MODULE=1 重新执行" >&2
+fi
 ensure_main_include
 
 [ "$DRY_RUN" = "1" ] && { echo "[dry-run] 完成预演，未写盘、未 reload"; exit 0; }
