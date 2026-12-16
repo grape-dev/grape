@@ -23,6 +23,7 @@
 - 不改真冲突判定：`WORKSPACE_WORKTREE_CONFLICT` / `WORKSPACE_WORKTREE_LOCKED` 触发条件
   与恢复指引不变。
 - 不改超时默认 120s 与 env 覆盖（`GRAPE_GIT_CLONE_TIMEOUT` / `REPOGIT_GIT_TIMEOUT_SECONDS`）。
+> 默认值已于后续变更上调为 600s（单一事实源：`src/kernel/git_limits.py`，登记见 `docs/issue-6499/pending-values.md`）；本段保留原始取值作为历史口径。
 - 不做运行包发布。
 
 ## Acceptance Criteria

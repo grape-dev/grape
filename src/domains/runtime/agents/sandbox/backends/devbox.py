@@ -10,6 +10,7 @@ from ..types import (
     ExecutionMode, Capability, CredentialMode, CommandResult,
     ExecHandle, HealthStatus, UnsupportedCapability,
 )
+from src.kernel.git_limits import resolve_clone_timeout
 from .cloud_base import (
     CloudSandboxBase, CloudProviderBase, E2BAdapterBase,
     HEALTH_FAILURE_CHECKER, HEALTH_FAILURE_UNREACHABLE,
@@ -270,7 +271,7 @@ class DevBoxSandbox(CloudSandboxBase):
             # 不可达）全部写 stderr。缺了它，现场只剩 `exit=128 output=`，
             # 无法归因（event #267 复盘：沙箱内 clone 失败无人能判 DNS 还是网络）。
             f"GIT_ASKPASS=/tmp/_git_askpass.sh git clone --depth 1 {branch_arg} {_shlex.quote(self._repo_url)} {self._REPO_DIR} 2>&1",
-            timeout=120,
+            timeout=resolve_clone_timeout(),
             envs={"GIT_BOT_TOKEN": self._bot_token,
                   "GIT_BOT_USERNAME": getattr(self, "_clone_username", "") or "bot"},
         )

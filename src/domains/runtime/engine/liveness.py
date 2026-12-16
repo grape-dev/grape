@@ -2,7 +2,10 @@ import os
 import time
 
 from src.kernel.config import log
-from src.domains.runtime.engine.no_progress_policy import REASONING_ALIASES
+from src.domains.runtime.engine.no_progress_policy import (
+    DEFAULT_NO_PROGRESS_TIMEOUT_SEC as _BASE_NO_PROGRESS_TIMEOUT_SEC,
+    REASONING_ALIASES,
+)
 
 _DEFAULT_PENDING_STREAM_ACTIVE_WINDOW_SECONDS = 600
 
@@ -40,10 +43,19 @@ _PENDING_STREAM_ACTIVE_WINDOW_SECONDS = PENDING_STREAM_ACTIVE_WINDOW_SECONDS
 # 待决策清单见本 PR Pending decisions，复核人签署前保持策略上界>
 
 _DEFAULT_HEARTBEAT_STALL_SECONDS = 600
-# 同上：与心跳窗口同值以保持「任一信号超窗即 stalled」的对称判定（见上注释）。
+# 与心跳窗**不再同值**：进展窗跟任务侧基础阈值同口径（见下），心跳窗独立判定
+# 运行时心跳新鲜度；两窗各自成判据，不再沿用「同值对称」的说法。
 # 这是「进展窗」的默认值——任务侧可被 per-skill/per-repo/任务 env 的
 # `no_progress_timeout_sec` 覆盖，但仍只有这一个判据入口（classify_progress）。
-_DEFAULT_PROGRESS_STALL_SECONDS = 600
+# 与任务侧基础阈值同口径（cleanup 用它判定 pending 自报事件是否还值得等）：两侧
+# 必须同值，否则事件先于任务被回收，回复落空（#1071/#5165 误判形态）。故本值派生自
+# no_progress_policy.DEFAULT_NO_PROGRESS_TIMEOUT_SEC，不另立数字。
+_DEFAULT_PROGRESS_STALL_SECONDS = int(_BASE_NO_PROGRESS_TIMEOUT_SEC)
+
+
+def default_progress_stall_seconds() -> int:
+    """进展窗默认值（公开入口）：跨模块引用走这里，不读私有常量。"""
+    return _DEFAULT_PROGRESS_STALL_SECONDS
 
 
 def heartbeat_stall_window_seconds() -> int:
@@ -169,14 +181,14 @@ DIAGNOSTIC_FIELD_NAMES = (
     "tool_in_flight_max_sec",
 )
 
-#: reasoning 豁免上限相对窗口的倍数（默认 3×阈值 = 1800s @600s 阈值）。
+#: reasoning 豁免上限相对窗口的倍数（默认 3×阈值 = 1980s @660s 阈值）。
 #: B2 数值登记（见 docs/issue-5222/plan.md §2.2.1）：3× 是从 seq=151404 轨迹（健康
 #: reasoning 段实测 215s）推导的策略上界（8 倍余量），并 < 2× 重派叠加窗；confidence
 #: provisional——待 reasoning-only 任务 p95 实测后由 env
 #: NO_PROGRESS_REASONING_EXEMPTION_MAX_SECONDS 或本值收紧，勿再凭空改。
 _REASONING_EXEMPTION_MAX_FACTOR = 3
 
-#: 「工具在飞」豁免上限相对窗口的倍数（默认 4×阈值 = 2400s @600s）。
+#: 「工具在飞」豁免上限相对窗口的倍数（默认 4×阈值 = 2640s @660s）。
 #: 与 stall_observe.LONG_RUNNING_THRESHOLD_FACTOR 同一倍数（同族「长耗时工具」判据，
 #: 不另立第三个数）：长命令/长终端输出的墙钟时长在几分钟量级，阈值一倍以上是常态。
 TOOL_IN_FLIGHT_MAX_FACTOR = 4

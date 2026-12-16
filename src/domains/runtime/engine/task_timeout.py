@@ -46,7 +46,7 @@ REPEAT_STEP_BUDGET_SECONDS = 120.0
 
 #: Issue #3741：指纹判据的参与窗口（秒；0 = 自动推导
 #: max(no_progress_timeout_sec, repeat_steps × REPEAT_STEP_BUDGET_SECONDS)）。
-#: 为什么不能直接复用 no_progress_timeout_sec：600s 阈值 ÷ 115s/步只有约 5 步落在窗口内，
+#: 为什么不能直接复用 no_progress_timeout_sec：默认阈值 ÷ 115s/步只有约 5 步落在窗口内，
 #: 8 步阈值在窗口内永远不可能连续命中 → 主场景（死循环空转）不被识别。
 DEFAULT_NO_PROGRESS_REPEAT_WINDOW_SEC = 0
 
@@ -228,7 +228,7 @@ def retry_backoff_sec(cfg: Optional[Dict[str, Any]] = None) -> float:
 #   5. 配置文件顶层 no_progress_timeout_sec / no_progress_retries / no_progress_enabled /
 #      no_progress_repeat_steps / no_progress_repeat_window_sec
 #   6. 进程 env 同名变量
-#   7. 默认值（600s / 1 次 / 开启）
+#   7. 默认值（分档基础阈值 / 1 次 / 开启，见 no_progress_policy）
 # 非法值（0/负/NaN/非数字/坏 JSON）一律静默回退下一层，坏配置不得拖垮主链路。
 
 
@@ -295,8 +295,9 @@ def no_progress_timeout_sec(task: Dict[str, Any], cfg: Optional[Dict[str, Any]] 
     v = _positive_number(os.environ.get(_NO_PROGRESS_TIMEOUT_ENV))
     if v is not None:
         return v, f"env:{_NO_PROGRESS_TIMEOUT_ENV}"
-    # Issue #6792：显式配置全未命中时按任务类型分档（推理型 600s / 长耗时 2400s）；
-    # 未归类任务回落 600s，来源 token 为 "default"。
+    # Issue #6792：显式配置全未命中时按任务类型分档（推理型取
+    # no_progress_policy.DEFAULT_NO_PROGRESS_TIMEOUT_SEC / 长耗时 2400s）；
+    # 未归类任务回落同一基础值，来源 token 为 "default"。
     return tier_no_progress_threshold(task)
 
 

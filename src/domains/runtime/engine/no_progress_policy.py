@@ -33,7 +33,12 @@ _LONG_RUNNING_AGENTS = frozenset({"sre", "iac-sre"})
 _LONG_RUNNING_SKILL_TOKENS = ("iac", "sre")
 
 #: 常规无进展阈值（秒）：推理型与未归类任务的基础窗口，也是显式配置全未命中时的回落值。
-DEFAULT_NO_PROGRESS_TIMEOUT_SEC = 600.0
+#: 暂用值（登记见 docs/issue-6499/pending-values.md）：最小可行值是 630（阈值 − 余量
+#: 恰等于 clone 窗口 600）；取 660 = 600 + 2×余量，使 `阈值 − 余量` 严格大于窗口。
+#: 与 git_limits 之间无自动联动——改 clone 窗口或余量时须同步复核本值，
+#: test_issue_5006 断言「生效窗口先于本阈值」兜底。
+#: <undecided: 长命令静默分布与假死恢复率实测，用于确认上界>
+DEFAULT_NO_PROGRESS_TIMEOUT_SEC = 660.0
 
 #: 基础无进展阈值（秒）。长耗时任务窗口对齐慢构建可合法静默的量级；推理型与未归类
 #: 任务保持默认窗口。
