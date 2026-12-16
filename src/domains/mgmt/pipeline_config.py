@@ -36,11 +36,28 @@ _SCENE_CACHE_TTL = 60.0  # seconds
 _SCENE_CACHE: dict[tuple, tuple] = {}  # (scene_id, repo_key) → (result_dict|None, expiry_ts)
 _SCENE_CACHE_LOCK = threading.Lock()
 
-# SHOW COLUMNS result cached once per process (table structure only changes on migration)
+# SHOW COLUMNS result cached once per process connection (structure only changes on migration)
 _SCENE_COLUMNS_CACHE: set[str] | None = None
-# 缓存所属连接：测试/换库会换连接，不能把旧库的列集合套到新库。
-_SCENE_COLUMNS_CACHE_DB = None
+# 缓存所属连接的失效键（连接代次 + 真实连接身份）。db_pair("mgmt") 返回的
+# _OwnerDB 是进程内单例，reset_domain 重连或 DSN 回落/恢复都不换代理对象，
+# 代理身份无法感知换库，故不能直接用代理对象作键。
+_SCENE_COLUMNS_CACHE_KEY = None
 _SCENE_COLUMNS_LOCK = threading.Lock()
+
+
+def _columns_cache_key(db):
+    """列缓存失效键：优先取 db 暴露的真实连接身份，取不到时退回对象身份。
+
+    测试桩等非 _OwnerDB 的 db 没有 ``connection_identity``，此时以对象身份为键——
+    换掉 db 对象即重新探测，保持既有行为。
+    """
+    ident = getattr(db, "connection_identity", None)
+    if callable(ident):
+        try:
+            return ident()
+        except Exception:  # noqa: BLE001 - 解析失败退化为对象身份，最坏多探测一次
+            pass
+    return ("id", id(db))
 
 
 def _get_scene_columns() -> set[str]:
@@ -51,38 +68,51 @@ def _get_scene_columns() -> set[str]:
     already hold db_lock (e.g. dashboard sync paths) -> ABBA deadlock. Now the DB
     query runs with db_lock ONLY, and _SCENE_COLUMNS_LOCK guards just the cache
     write, so the two locks are never held simultaneously.
+
+    Only a confirmed probe is cached. A timeout or unreadable table degrades this
+    call and retries next time; publishing the empty set would pin every later
+    read to an empty column set for the life of the process (Issue #7040).
     """
-    global _SCENE_COLUMNS_CACHE, _SCENE_COLUMNS_CACHE_DB
+    global _SCENE_COLUMNS_CACHE, _SCENE_COLUMNS_CACHE_KEY
     db, lock = _db()
-    if _SCENE_COLUMNS_CACHE is not None and _SCENE_COLUMNS_CACHE_DB is db:
+    key = _columns_cache_key(db)
+    if _SCENE_COLUMNS_CACHE is not None and _SCENE_COLUMNS_CACHE_KEY == key:
         return _SCENE_COLUMNS_CACHE
 
     # 1) DB query guarded by db_lock only (never nested with _SCENE_COLUMNS_LOCK).
     cols: set[str] = set()
+    probed = False
     acquired = lock.acquire(timeout=30)
     try:
         if acquired:
             c = db.cursor()
             try:
-                try:
-                    c.execute("SHOW COLUMNS FROM devops_pipeline_scene")
-                    cols = {r[0] for r in c.fetchall()}
-                except Exception:
-                    cols = {r[1] for r in c.execute("PRAGMA table_info(devops_pipeline_scene)").fetchall()}
+                c.execute("SHOW COLUMNS FROM devops_pipeline_scene")
+                cols = {r[0] for r in c.fetchall()}
+                probed = True
             except Exception:
-                cols = set()
+                try:
+                    cols = {r[1] for r in c.execute(
+                        "PRAGMA table_info(devops_pipeline_scene)").fetchall()}
+                    probed = True
+                except Exception:
+                    probed = False
         else:
             log.warning("_get_scene_columns: db_lock acquire timed out (30s), returning empty column set")
     finally:
         if acquired:
             lock.release()
 
-    # 2) Publish to cache under the columns lock (no DB / no db_lock inside).
+    # 2) Publish only a confirmed, non-empty probe. Empty means the table is
+    # missing or the probe failed; caching it would make the degradation stick.
+    if not probed or not cols:
+        return cols
+
+    # 3) Publish to cache under the columns lock (no DB / no db_lock inside).
     with _SCENE_COLUMNS_LOCK:
-        if _SCENE_COLUMNS_CACHE is None or _SCENE_COLUMNS_CACHE_DB is not db:
-            _SCENE_COLUMNS_CACHE = cols
-            _SCENE_COLUMNS_CACHE_DB = db
-        return _SCENE_COLUMNS_CACHE
+        _SCENE_COLUMNS_CACHE = cols
+        _SCENE_COLUMNS_CACHE_KEY = key
+        return cols
 
 
 def _cache_get(scene_id: str, repo_key: str):
