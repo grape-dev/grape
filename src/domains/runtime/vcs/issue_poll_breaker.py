@@ -393,7 +393,7 @@ def caller_backoff_status(repo_key: str, *, operation: str = "",
                           now: Optional[datetime] = None) -> Optional[int]:
     """退避期内返回上次的永久失败状态码；不在退避期（或已到期放行）返回 None。
 
-    HTTP 读路由在调用上游前用它短路：按原状态码回放 403/404（不改对外契约），
+    HTTP 读路由在调用上游前用它短路：按原状态码回放 401/403/422（不改对外契约），
     退避期内 0 上游请求。到期边界与 ``allow_caller_read`` 一致。
     """
     rk = to_repo_key(repo_key)

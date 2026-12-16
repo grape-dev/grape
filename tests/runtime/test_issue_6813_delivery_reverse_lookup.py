@@ -194,7 +194,15 @@ class TestTimeoutDegradesNotFails:
         prs, err = dv.find_delivery_prs(REPO, 13722)
         assert prs == []
         assert err.startswith(dv.DELIVERY_QUERY_TIMEOUT_MARKER), err
-        assert calls["n"] == dv.DELIVERY_VERIFY_ATTEMPTS, calls
+        assert calls["n"] == dv.DEFAULT_DELIVERY_VERIFY_ATTEMPTS, calls
+
+    def test_attempts_env_override_and_invalid_fallback(self, monkeypatch):
+        monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_ATTEMPTS, "3")
+        assert dv._verify_attempts() == 3
+        monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_ATTEMPTS, "0")
+        assert dv._verify_attempts() == dv.DEFAULT_DELIVERY_VERIFY_ATTEMPTS
+        monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_ATTEMPTS, "not-a-number")
+        assert dv._verify_attempts() == dv.DEFAULT_DELIVERY_VERIFY_ATTEMPTS
 
     def test_genuine_query_error_still_fail_closed(self, monkeypatch):
         monkeypatch.setattr(

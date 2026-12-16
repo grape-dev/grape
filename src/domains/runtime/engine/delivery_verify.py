@@ -26,8 +26,9 @@
   「Coding 未交付」非成功终态，停止成功路径自动推进。
 - 查询超时 ≠ 无 PR：全量翻页在数万 PR 的仓库会拖到墙钟超时，把已关联 PR 漏成
   「无 PR」并误判 failed（Issue #6813）。反查按 Issue/head 定向命中即停，未命中
-  再回退有界分页扫描（覆盖与改造前全量路径一致）。查询在带超时的子线程执行
-  （``GRAPE_DELIVERY_VERIFY_TIMEOUT_SECONDS``，默认 15s），超时先重试一次；仍超时
+  再回退有界分页扫描（覆盖不低于全量列举）。查询在带超时的子线程执行
+  （``GRAPE_DELIVERY_VERIFY_TIMEOUT_SECONDS``，默认 15s），超时后按
+  ``GRAPE_DELIVERY_VERIFY_ATTEMPTS``（默认 2 次）重试；仍超时
   置 ``code=pr_query_pending`` + ``delivered=False`` + ``pending_recheck=True``：
   ``is_delivery_unverified`` 因 ``pending_recheck`` 返回 False，调用方据此不判失败。
   ``pending_recheck_entry`` 把 code/issue/next_step/repo_key 落 ``agent_tasks.errors``；
@@ -58,15 +59,19 @@ ENV_DELIVERY_VERIFY_TIMEOUT = "GRAPE_DELIVERY_VERIFY_TIMEOUT_SECONDS"
 # 收敛为实测上界；待决策项已在 MR 正文登记>
 DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS = 15.0
 
-# Issue #6813：超时是「查询未完成」而非「无 PR」。超时先重试一次，仍超时降级为
-# 待复核（pending_recheck），不把已交付任务判 failed。重试次数有界，避免长时间
-# 占用收尾线程（最坏耗时 ≈ 次数 × 超时）。
-DELIVERY_VERIFY_ATTEMPTS = 2
+# 环境变量：PR 查询超时后的尝试次数，默认 2，非法值回退默认。
+ENV_DELIVERY_VERIFY_ATTEMPTS = "GRAPE_DELIVERY_VERIFY_ATTEMPTS"
+# 超时后的尝试次数（Policy bound，策略性数值，非实测推导）：超时是「查询未完成」
+# 而非「无 PR」，一次重试给短暂网络抖动留余地；次数有界，避免长时间占用收尾线程
+# （最坏耗时 ≈ 次数 × 超时）。env override: GRAPE_DELIVERY_VERIFY_ATTEMPTS。
+# <undecided: 需要托管平台大规模仓库的查询耗时分布与重试命中收益，才能把该值收敛；
+# 待决策项已在 docs/issue-6813/pending-values.md 登记>
+DEFAULT_DELIVERY_VERIFY_ATTEMPTS = 2
 # 超时错误前缀：find_delivery_prs 用它回传「待复核」语义，区别于真正的查询失败。
 DELIVERY_QUERY_TIMEOUT_MARKER = "PR 查询超时"
-# 定向反查的分页扫描上限：与改造前 ``list_prs(state="all")`` 的默认全量路径
-# （20 页 × 100）一致——head 命中时早停，未命中时回退扫描覆盖不低于原路径，避免
-# 分支已合并/删除或 head 非精确 feat/issue-N 的关联 PR 落在后页被漏判（Issue #6813）。
+# 定向反查的分页扫描上限：取值 20 页 × 100，使未命中时的回退扫描覆盖不低于全量
+# 列举；head 命中时早停，避免分支已合并/删除或 head 非精确 feat/issue-N 的关联 PR
+# 落在后页被漏判（Issue #6813）。
 DELIVERY_VERIFY_ISSUE_LOOKUP_MAX_PAGES = 20
 
 # 未通过核实的机器可读错误码（写 agent_tasks.errors / 事件 failure_info）。
@@ -193,6 +198,30 @@ def _verify_timeout_seconds() -> float:
     return val if val > 0 else DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS
 
 
+def _verify_attempts() -> int:
+    raw = (os.environ.get(ENV_DELIVERY_VERIFY_ATTEMPTS) or "").strip()
+    if not raw:
+        return DEFAULT_DELIVERY_VERIFY_ATTEMPTS
+    try:
+        val = int(float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_DELIVERY_VERIFY_ATTEMPTS
+    return val if val >= 1 else DEFAULT_DELIVERY_VERIFY_ATTEMPTS
+
+
+def _pr_numbers(prs) -> list:
+    """从关联 PR 列表提取正整数编号（number 缺省回退 iid，非法值跳过）。"""
+    numbers = []
+    for p in prs:
+        try:
+            n = int(p.get("number") or p.get("iid") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            numbers.append(n)
+    return numbers
+
+
 def is_delivery_unverified(result) -> bool:
     """统一未交付判定（``delivered is False`` 且未标记待复核）。
 
@@ -257,14 +286,7 @@ def recheck_pending_delivery(entry) -> dict:
     if not prs:
         return {"delivered": False, "code": DELIVERY_CODE_NO_LINKED_PR,
                 "reason": f"Issue #{num} 复核仍无关联 PR", "prs": []}
-    numbers = []
-    for p in prs:
-        try:
-            n = int(p.get("number") or p.get("iid") or 0)
-        except (TypeError, ValueError):
-            n = 0
-        if n > 0:
-            numbers.append(n)
+    numbers = _pr_numbers(prs)
     return {"delivered": True, "code": "", "reason": "复核通过", "prs": numbers}
 
 
@@ -376,8 +398,9 @@ def find_delivery_prs(repo_key: str, issue_number: int):
         不等于无 PR），其余为真正的查询失败。``prs`` 为关联 PR 列表（可核实）。
     """
     timeout = _verify_timeout_seconds()
+    attempts = _verify_attempts()
     err = ""
-    for attempt in range(1, DELIVERY_VERIFY_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         box = {}
 
         def _run(_box=box):
@@ -392,7 +415,7 @@ def find_delivery_prs(repo_key: str, issue_number: int):
         if t.is_alive():
             err = f"{DELIVERY_QUERY_TIMEOUT_MARKER}（>{timeout:g}s，第 {attempt} 次）"
             log.warning(f"delivery verify: pr lookup timeout repo={repo_key} "
-                        f"issue=#{issue_number} attempt={attempt}/{DELIVERY_VERIFY_ATTEMPTS}")
+                        f"issue=#{issue_number} attempt={attempt}/{attempts}")
             continue
         if "error" in box:
             return [], f"PR 查询异常：{str(box['error'])[:200]}"
@@ -735,14 +758,7 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
                       reason=f"Issue #{num} 在托管平台无关联 PR")
         log.warning(f"delivery verify: no linked PR repo={repo_key} issue=#{num} skill={skill}")
         return result
-    numbers = []
-    for p in prs:
-        try:
-            n = int(p.get("number") or p.get("iid") or 0)
-        except (TypeError, ValueError):
-            n = 0
-        if n > 0:
-            numbers.append(n)
+    numbers = _pr_numbers(prs)
     result["prs"] = numbers
     log.info(f"delivery verify: delivered repo={repo_key} issue=#{num} "
              f"prs={numbers} skill={skill}")
