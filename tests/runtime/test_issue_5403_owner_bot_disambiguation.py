@@ -58,10 +58,13 @@ class TestValidateOwnerRepoDisambiguation:
         assert rk.validate_owner_repo("same-name-owner", "demo-repo", [REAL_BOT],
                                       **self.OWNS_REPO) == ""
 
-    def test_explicit_non_bot_type_passes(self):
+    def test_reported_non_bot_type_does_not_exempt_a_real_bot(self):
+        # 平台对普通账号上报 type=user，bot 凭据账号同一接口也是该值（生产形态）：
+        # 拿 type 当放行口，真 bot 就永不被拦，故 type 不参与判定。
         bot = dict(REAL_BOT, type="user")
-        assert rk.validate_owner_repo("same-name-owner", "demo-repo", [bot],
-                                      **self.NOT_OWNER) == ""
+        assert (rk.validate_owner_repo("same-name-owner", "demo-repo", [bot],
+                                       **self.NOT_OWNER)
+                == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT)
 
     def test_legacy_plain_name_list_still_rejects(self):
         # 旧口径（纯字符串名单）安全边界不变：这些调用方没有账号事实输入。

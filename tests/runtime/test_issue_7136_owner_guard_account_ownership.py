@@ -42,6 +42,15 @@ class TestOwnerGuardAccountOwnership:
         assert rk.validate_owner_repo(OWNER, "hello-blog80", [BOT_RECORD],
                                       owner_id="42", owner_owns_repo=False) == ""
 
+    def test_platform_reported_user_type_still_rejected(self):
+        # 生产形态：`/user` 对 bot 凭据账号上报 type=user（`type` 只取平台值，不再合成
+        # bot）。归属证据齐全（同 id + 该账号名下无此仓）时 type 不得成为放行口。
+        for _type in ("user", "User", "human", "normal"):
+            rec = dict(BOT_RECORD, type=_type)
+            assert (rk.validate_owner_repo(OWNER, "hello-blog80", [rec],
+                                           owner_id=ACCOUNT_ID, owner_owns_repo=False)
+                    == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT), _type
+
     def test_missing_account_facts_fail_open(self):
         # 账号事实不可得：不得回落到名字等值拦截。
         assert rk.validate_owner_repo(OWNER, "hello-blog80", [BOT_RECORD],
@@ -142,14 +151,18 @@ class TestOwnerGuardInTheRequestPath:
     """`_repo_token` 真实链路（只桩端口）：登记名/凭据 login/owner 账号事实。"""
 
     @staticmethod
-    def _token_result(owner, owner_fact, repo="hello-blog80", credential_login=OWNER):
+    def _token_result(owner, owner_fact, repo="hello-blog80", credential_login=OWNER,
+                      credential_type=None):
         from unittest.mock import patch
         from fastapi import HTTPException
         from src.api import git_repo_api as g
 
         class _Prov:
             def verify_token(self, token):
-                return {"login": credential_login, "id": ACCOUNT_ID}
+                info = {"login": credential_login, "id": ACCOUNT_ID}
+                if credential_type is not None:
+                    info["type"] = credential_type
+                return info
 
         g._bot_names_cache.update({"ts": 0.0, "provider": "", "names": []})
         g._bot_identity_cache.clear()
@@ -190,6 +203,16 @@ class TestOwnerGuardInTheRequestPath:
     def test_unavailable_owner_fact_fails_open(self):
         e = self._token_result(OWNER, None)
         assert e is not None and e.status_code == 424, "不可判定时应放行"
+
+    def test_real_bot_reporting_user_type_is_rejected_400(self):
+        # QA 复现路径：生产解析器把 `/user` 的 type=User 原样写进登记记录，
+        # 归属证据齐全时 `_repo_token` 必须仍停在 400（不得落到 424）。
+        e = self._token_result(OWNER, {"id": ACCOUNT_ID, "owns_repo": False},
+                               credential_type="User")
+        assert e is not None and e.status_code == 400
+        _detail = e.detail
+        assert isinstance(_detail, dict)
+        assert _detail.get("error_code") == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT
 
     def test_prefix_form_shares_ident_and_repo_key(self):
         from unittest.mock import patch

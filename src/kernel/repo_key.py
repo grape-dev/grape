@@ -517,10 +517,6 @@ def enforce_repo_identity_env(env: dict, repo_key: str = "") -> list:
     return write_repo_identity_env(env, canonical_full, owner, name)
 
 
-# bot 账号类型取值（结构化 bot 身份）；之外的显式类型（user/human/…）视为普通账号。
-_BOT_ACCOUNT_TYPES = frozenset({"bot", "robot", "service", "app"})
-
-
 def _bot_entry_blocks_owner(entry, low_owner: str, owner_id: str = "",
                             owner_owns_repo: "bool | None" = None) -> bool:
     """判断单条 bot 身份记录是否应拦截 owner（Issue #7136：按账号归属，不按名字）。
@@ -536,11 +532,12 @@ def _bot_entry_blocks_owner(entry, low_owner: str, owner_id: str = "",
       否则 #7136 的同名属主回归原样复现）；
     - 两侧 id 不同 → 放行（只是同名，不是同一个账号）；
     - 两侧 id 相同且 ``owner_owns_repo=False``（该账号名下没有这个仓）→ 拦截；
-    - 登记记录显式声明非 bot 类型（user/human/…）→ 放行。
     - 纯字符串（旧口径，调用方没有账号事实输入）：保持 #4087 的名字等值拦截。
 
-    ``verified`` 不参与判定：它只表示登记名与 bot 凭据 login 一致，而平台 bot 名就是
-    由该 login 派生的，所以它是恒真条件，用作 bot 判据即 #7136 的回归。
+    登记记录的 ``type`` 不参与判定：gitcode/gitlab 对普通账号上报 ``user``，bot 凭据
+    账号在同一接口上也是该值，用 type 当放行口等于让真 bot 免拦（拒绝只剩「平台未上报
+    type」一种输入）。``verified`` 同理不参与——它只表示登记名与 bot 凭据 login 一致，
+    而平台 bot 名就是由该 login 派生的，恒真。
     """
     if isinstance(entry, dict):
         username = str(entry.get("username") or entry.get("login") or "").strip()
@@ -552,12 +549,7 @@ def _bot_entry_blocks_owner(entry, low_owner: str, owner_id: str = "",
         _owner_id = str(owner_id or "").strip()
         if not _bot_id or not _owner_id:
             return False
-        if _bot_id != _owner_id:
-            return False
-        _type = str(entry.get("type") or entry.get("account_type") or "").strip().lower()
-        if _type and _type not in _BOT_ACCOUNT_TYPES:
-            return False
-        return True
+        return _bot_id == _owner_id
     _name = str(entry or "").strip()
     return bool(_name) and _name.lower() == low_owner
 
