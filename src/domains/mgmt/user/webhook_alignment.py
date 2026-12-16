@@ -44,6 +44,54 @@ COOLDOWN_SEC = 3600
 PENDING_STATUS = "webhook_pending"
 PENDING_STEP = "webhook_alignment"
 
+#: Issue #7037：平台上只有仓库 admin 才能建的 hook 在无托管人时落终态，
+#: 不再进入 15min 重试队列（GitHub 对无权限建 hook 回伪 404，重试必然失败）。
+ADMIN_REQUIRED_STATUS = "admin_required"
+ADMIN_REQUIRED_STEP = "webhook_admin_required"
+
+#: 可作为「仓库 admin 身份」的候选令牌来源。GitHub 用 bot token 建 hook 必 404；
+#: 只有托管人个人令牌 / 历史 admin OAuth 令牌 / rc webhook 行（或调用方显式注入的
+#: resolver 令牌）具备 admin 概率。bot 类候选不足以承担建 hook。
+_ADMIN_CAPABLE_SOURCES = frozenset(
+    {"host_user", "platform_column", "repo_credential", "resolver"})
+
+
+def _admin_token_available(candidates) -> bool:
+    """候选链里是否存在 admin 身份的令牌（按 source 判定，不读取令牌值）。"""
+    return any(str(src or "") in _ADMIN_CAPABLE_SOURCES
+               for src, _tok in (candidates or []))
+
+
+def _github_without_admin(repo_key: str, cfg: dict, candidates) -> bool:
+    """Issue #7037：GitHub 方言 + 无托管人 + 无 admin 令牌 → 需管理员授权。
+
+    只对 GitHub webhook 方言生效（``github_web``）：该平台 webhook 只能由仓库 admin
+    管理。其它平台（含 GitCode/Gitee/GitLab）保持既有路径，不改变行为。
+    """
+    if str((cfg or {}).get("webhook_dialect") or "") != "github_web":
+        return False
+    try:
+        from src.domains.mgmt.user.db import get_host_user_id
+
+        uid = str(get_host_user_id(repo_key) or "")
+    except Exception as e:  # noqa: BLE001 - 读不到托管人按「无托管人」处理
+        log.warning(f"webhook alignment: read host user failed ({repo_key}): {e}")
+        uid = ""
+    if uid and uid not in ("0", "None"):
+        return False
+    return not _admin_token_available(candidates)
+
+
+def _has_terminal_admin_required(repo_key: str) -> bool:
+    """仓库是否已落「需管理员授权」终态（重试队列/对账共同短路）。"""
+    try:
+        from src.domains.mgmt.user.db import get_host_status
+
+        return str(get_host_status(repo_key) or "") == ADMIN_REQUIRED_STATUS
+    except Exception as e:  # noqa: BLE001 - 状态读失败按未落终态，走正常判定
+        log.warning(f"webhook alignment: read host status failed ({repo_key}): {e}")
+        return False
+
 #: 触发对账的「密钥类」reason。
 #: 落库实际值来自 `insight.webhook_rejects.reject_reason`（`absent` / `mismatch`），
 #: 指标侧另有 `signature_mismatch` / `token_mismatch`——三者都表示「凭据带了但与库内
@@ -339,8 +387,9 @@ def _owner_mode_rows(providers: set[str] | None = None) -> list[dict]:
     raw = _paged_scan(
         "SELECT repo_key, webhook_id FROM managed_repos "
         "WHERE (COALESCE(webhook_id, 0) > 0 OR COALESCE(host_status, '') = ?) "
+        "AND COALESCE(host_status, '') <> ? "
         "AND COALESCE(webhook_secret, '') = ''",
-        (PENDING_STATUS,))
+        (PENDING_STATUS, ADMIN_REQUIRED_STATUS))
     rows: list[dict] = []
     for repo_key, hook_id in raw:
         try:
@@ -475,6 +524,14 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
         # 候选令牌逐个尝试（托管人 → 平台列 → rc webhook → bot）：历史仓的
         # admin token 可能只落在其中一路，只试第一个会让整批落 pending。
         _candidates = _candidate_tokens(resolver, repo_key)
+        if _github_without_admin(repo_key, cfg, _candidates):
+            # Issue #7037：GitHub 无托管人且无 admin 令牌 → 建 hook 必然 404。
+            # 落终态「需管理员授权」并移出重试队列，不再尝试 bot token。
+            set_host_status(repo_key, ADMIN_REQUIRED_STATUS, ADMIN_REQUIRED_STEP,
+                            "repository admin authorization required")
+            log.info(f"webhook alignment: {repo_key} admin authorization required")
+            return {"repo_key": repo_key, "action": ADMIN_REQUIRED_STATUS,
+                    "provider": row["provider"], "old_hook_id": _hook_id}
         if not _candidates:
             raise RuntimeError("no credential available (owner admin required)")
         try:
@@ -525,7 +582,8 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
     from src.domains.mgmt.user.db import get_webhook_url
 
     rows = rows_provider() if rows_provider else _owner_mode_rows(providers)
-    summary = {"total": len(rows), "aligned": 0, "pending": 0, "skipped": 0, "items": []}
+    summary = {"total": len(rows), "aligned": 0, "pending": 0, "skipped": 0,
+               "admin_required": 0, "items": []}
     if not rows:
         return summary
 
@@ -547,7 +605,17 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
             summary["items"].append({"repo_key": repo_key, "action": "pending-align"})
             continue
         outcome = _align_one(row, _authority, resolver)
-        if outcome["action"] == "aligned":
+        if outcome["action"] == ADMIN_REQUIRED_STATUS:
+            # Issue #7037：终态需管理员授权——不计入 pending，不再进入下一轮。
+            summary["admin_required"] += 1
+            summary["items"].append({"repo_key": repo_key,
+                                     "action": ADMIN_REQUIRED_STATUS})
+            _record_outcome(outcome["provider"], ADMIN_REQUIRED_STATUS)
+            _audit_webhook_event("webhook.align", {
+                "repo_key": repo_key, "provider": outcome["provider"],
+                "action": ADMIN_REQUIRED_STATUS,
+                "old_hook_id": outcome["old_hook_id"]})
+        elif outcome["action"] == "aligned":
             summary["aligned"] += 1
             summary["items"].append({"repo_key": repo_key, "action": "aligned",
                                      "webhook_id": outcome["hook_id"]})
@@ -609,6 +677,12 @@ def reconcile_signature_rejects(*, window_sec: float = RECONCILE_WINDOW_SEC,
         if managed_only and not _is_managed(repo_key):
             # 未托管仓的 403 属「平台没配该仓」，重建无从谈起
             summary["skipped"] += 1
+            continue
+        if _has_terminal_admin_required(repo_key):
+            # Issue #7037：已落「需管理员授权」终态，拒绝台账不再触发重建重试。
+            summary["skipped"] += 1
+            summary["items"].append({"repo_key": repo_key,
+                                     "action": ADMIN_REQUIRED_STATUS})
             continue
         last = _cooldowns.get(repo_key, 0.0)
         if last and (_now_ts - last) < float(cooldown_sec):
@@ -718,6 +792,17 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
     # F4：对账与对齐同一健壮性——候选逐个尝试（注入单令牌 resolver 时退化为 1 个）
     _resolver = token_resolver or _default_token_candidates
     _candidates = _candidate_tokens(_resolver, repo_key)
+    if _github_without_admin(repo_key, cfg, _candidates):
+        # Issue #7037：GitHub 无托管人时上游只认仓库 admin，bot token 建 hook 必 404。
+        # 落终态并短路，任何调用方都不再发起必然失败的上游请求。
+        set_host_status(repo_key, ADMIN_REQUIRED_STATUS, ADMIN_REQUIRED_STEP,
+                        "repository admin authorization required")
+        _record_outcome(provider, ADMIN_REQUIRED_STATUS)
+        _audit_webhook_event("webhook.rebuild", {
+            "repo_key": repo_key, "provider": provider,
+            "action": ADMIN_REQUIRED_STATUS, "old_hook_id": int(old_id or 0),
+        })
+        raise RuntimeError("repository admin authorization required")
     if not _candidates:
         raise RuntimeError("no credential available (owner admin required)")
     try:

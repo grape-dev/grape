@@ -647,6 +647,10 @@ EXPECTED_PUBLIC = {
     "repos_sre_merge_exempt_get": ("get", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_sre_merge_exempt_set": ("put", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_host_user_bind": ("put", "/api/repos/{owner}/{repo_name}/host-user"),
+    # Issue #7037：设置页「仓库接入」两动作 + 用我的账号重新托管
+    "repos_webhook_rebuild": ("post", "/api/repos/{owner}/{repo_name}/webhook/rebuild"),
+    "repos_webhook_secret_generate": ("post", "/api/repos/{owner}/{repo_name}/webhook/secret"),
+    "repos_rehost_self": ("post", "/api/repos/{owner}/{repo_name}/rehost"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

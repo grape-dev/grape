@@ -1032,7 +1032,7 @@ def _credential_state_fields(repo_key: str) -> dict:
     try:
         from src.domains.mgmt.user.db import (
             managed_repo_credential_state, get_host_user_id,
-            credential_state_fields)
+            get_host_status, credential_state_fields)
         _st = managed_repo_credential_state(repo_key) or {}
     except Exception as e:
         from src.kernel.config import log as _log
@@ -1040,6 +1040,9 @@ def _credential_state_fields(repo_key: str) -> dict:
         return {}
     _fields = credential_state_fields(_st)
     _fields["host_user_id"] = str(get_host_user_id(repo_key) or "")
+    # Issue #7037：终态「需管理员授权」需要在设置页显性呈现（列表布尔会把它
+    # 收敛成 credential_missing，不能用列表口径）。
+    _fields["host_status"] = str(get_host_status(repo_key) or "")
     return _fields
 
 

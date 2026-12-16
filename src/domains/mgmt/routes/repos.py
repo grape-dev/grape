@@ -4786,6 +4786,174 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
     }
 
 
+def _resolve_repo_action_key(owner: str, repo_name: str, provider: str,
+                             repo_key: str) -> str:
+    """Issue #7037：设置页动作接口共用的仓库定位（同名仓跨平台精确匹配）。"""
+    from src.domains.mgmt.user.db import resolve_managed_repo_key, managed_repo_exists
+
+    _owner = _strip_provider_prefix(owner or "")
+    if not _owner or not repo_name:
+        raise HTTPException(status_code=400, detail={"code": 400,
+                                                     "message": "无效的仓库标识"})
+    if provider or repo_key:
+        _rk = resolve_managed_repo_key(_owner, repo_name,
+                                       provider=provider, repo_key=repo_key)
+    else:
+        _rk = resolve_managed_repo_key(_owner, repo_name)
+    if not managed_repo_exists(_rk):
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "REPO_NOT_FOUND",
+            "message": f"仓库 {_owner}/{repo_name} 未在平台托管"})
+    return _rk
+
+
+def _webhook_action_error(err: Exception) -> HTTPException:
+    """动作失败转结果导向文案（不暴露上游 404 / 接口名）。"""
+    _msg = str(err or "")
+    if "admin authorization required" in _msg or "owner admin required" in _msg:
+        return HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "REPO_ADMIN_REQUIRED",
+            "message": "平台账号不是该仓库管理员，需用仓库管理员的账号重新托管后再试"})
+    if "not owner-mode" in _msg:
+        return HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "WEBHOOK_SECRET_NOT_APPLICABLE",
+            "message": "该平台的验签密钥由推送凭据承担，请先绑定推送凭据或重新托管"})
+    if "webhook_url not configured" in _msg:
+        return HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "WEBHOOK_URL_NOT_CONFIGURED",
+            "message": "服务地址尚未配置，暂时无法重建 webhook，请联系管理员"})
+    return HTTPException(status_code=502, detail={
+        "code": 502, "error_code": "WEBHOOK_ACTION_FAILED",
+        "message": "本次操作未完成，请稍后重试；如仍失败请用仓库管理员账号重新托管"})
+
+
+def _run_webhook_action(repo_key: str, action: str, user: dict) -> dict:
+    """重建 webhook / 生成验签密钥的共同实现（登录用户需为托管人或管理员）。
+
+    调用方的用户令牌优先作为 admin 候选：GitHub 无托管人的仓正是靠仓库管理员
+    这次主动操作补建 hook，不能只依赖库内（缺失的）托管人令牌。
+    """
+    from src.domains.mgmt.user.db import (
+        get_host_status, reconcile_credential_host_status,
+    )
+    from src.domains.mgmt.user.webhook_alignment import (
+        ADMIN_REQUIRED_STATUS, rebuild_managed_webhook,
+    )
+    from src.kernel.repo_key import parse_repo_key
+    _provider, _, _ = parse_repo_key(repo_key)
+    _caller_token = ""
+    try:
+        from src.api.deps import get_user_token_for
+        _caller_token = get_user_token_for(
+            str(user.get("username") or ""), user_id=str(user.get("id") or ""),
+            provider=_provider) or ""
+    except Exception as _te:  # noqa: BLE001 - 取不到令牌回落库内候选链
+        log.warning(f"repos webhook {action}: caller token lookup failed "
+                    f"repo={repo_key}: {_te}")
+    _resolver = (lambda _rk, _t=_caller_token: [("resolver", _t)]) if _caller_token else None
+    try:
+        built = rebuild_managed_webhook(repo_key, token_resolver=_resolver)
+    except Exception as e:  # noqa: BLE001 - 上游失败统一转结果导向文案
+        if str(get_host_status(repo_key) or "") == ADMIN_REQUIRED_STATUS:
+            raise _webhook_action_error(RuntimeError("admin authorization required"))
+        log.warning(f"repos webhook {action} failed repo={repo_key}: {e}")
+        raise _webhook_action_error(e)
+    state = reconcile_credential_host_status(repo_key) or {}
+    return {
+        "message": "验签密钥已生成并同步到仓库" if action == "generate_secret"
+                   else "webhook 已重建",
+        "repo_key": repo_key,
+        "webhook_id": int((built or {}).get("webhook_id") or 0),
+        "is_hosted": bool(state.get("complete")),
+        "missing": state.get("missing", []),
+        "host_status": str(get_host_status(repo_key) or ""),
+    }
+
+
+@router.post("/{owner}/{repo_name}/webhook/rebuild",
+             operation_id="repos_webhook_rebuild",
+             summary="Rebuild repository webhook",
+             description="Rebuilds the managed webhook (delete old + create new with a "
+                         "fresh signing secret). Reuses the hosting ownership permission "
+                         "check; never falls back to a bot token when the platform only "
+                         "accepts a repository admin.")
+def rebuild_repo_webhook_action(owner: str, repo_name: str,
+                                provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                                repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
+                                user: dict = Depends(require_no_session_token)):
+    _rk = _resolve_repo_action_key(owner, repo_name, provider, repo_key)
+    _require_repo_bot_token_owner(user, _rk, "重建 webhook")
+    return _run_webhook_action(_rk, "rebuild", user)
+
+
+@router.post("/{owner}/{repo_name}/webhook/secret",
+             operation_id="repos_webhook_secret_generate",
+             summary="Generate repository webhook signing secret",
+             description="Generates a fresh signing secret for the managed webhook and "
+                         "applies it upstream by rebuilding the hook. Same ownership "
+                         "permission check as the other hosting actions.")
+def generate_repo_webhook_secret_action(owner: str, repo_name: str,
+                                        provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                                        repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
+                                        user: dict = Depends(require_no_session_token)):
+    _rk = _resolve_repo_action_key(owner, repo_name, provider, repo_key)
+    _require_repo_bot_token_owner(user, _rk, "生成验签密钥")
+    return _run_webhook_action(_rk, "generate_secret", user)
+
+
+@router.post("/{owner}/{repo_name}/rehost",
+             operation_id="repos_rehost_self",
+             summary="Re-host repository with current account",
+             description="Binds the current account as host (same ownership + credential "
+                         "verification as the host-user bind action), then repairs hosting "
+                         "immediately so the missing webhook / signing secret are rebuilt "
+                         "within the same request.")
+def rehost_repo_with_current_user(owner: str, repo_name: str,
+                                  provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                                  repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
+                                  user: dict = Depends(require_no_session_token)):
+    # 复用既有补绑入口：归属校验 + 当前账号凭据上游校验都在其中完成。
+    _bound = bind_repo_host_user(owner, repo_name, None, provider, repo_key, user)
+    _rk = str((_bound or {}).get("repo_key") or "")
+    from src.kernel.repo_key import parse_repo_key
+    _provider, _owner, _name = parse_repo_key(_rk)
+    from src.domains.mgmt.user.webhook_alignment import rebuild_managed_webhook
+    try:
+        # 托管人已写入 → 默认候选链首位即该账号令牌，立即建 hook（不等 15min 对齐）。
+        rebuild_managed_webhook(_rk)
+    except Exception as e:  # noqa: BLE001 - owner 模式不可用时回落到通用修复
+        if "not owner-mode" in str(e or ""):
+            try:
+                repair_host(_owner, _name, provider=_provider, user=user)
+                # repair_host 在路径 A 会把 host_user_id 写回 0；本次动作语义是
+                # 「用我的账号重新托管」，修复后再落一次托管人，避免被覆盖。
+                from src.domains.mgmt.user.db import set_managed_repo_host_user
+                set_managed_repo_host_user(_rk, str(user.get("id") or ""))
+            except HTTPException:
+                raise
+            except Exception as _re:  # noqa: BLE001
+                log.warning(f"repos rehost repair failed repo={_rk}: {_re}")
+                raise HTTPException(status_code=502, detail={
+                    "code": 502, "error_code": "REHOST_REPAIR_FAILED",
+                    "message": "托管人已切换，但 webhook 重建未完成，请稍后重试或检查仓库管理员权限"})
+        else:
+            raise _webhook_action_error(e)
+    from src.domains.mgmt.user.db import (
+        get_host_status, reconcile_credential_host_status,
+    )
+    state = reconcile_credential_host_status(_rk) or {}
+    from src.domains.mgmt.user.webhook_alignment import ADMIN_REQUIRED_STATUS
+    return {
+        "message": "已用当前账号重新托管",
+        "repo_key": _rk,
+        "host_user_id": str((_bound or {}).get("host_user_id") or ""),
+        "is_hosted": bool(state.get("complete")),
+        "missing": state.get("missing", []),
+        "host_status": str(get_host_status(_rk) or ""),
+        "admin_required": str(get_host_status(_rk) or "") == ADMIN_REQUIRED_STATUS,
+    }
+
+
 def _remove_old_bot_collaborator(repo_key: str, owner: str, repo_name: str,
                                   provider: str, user: dict, old_bot_username: str = ""):
     """R15.6: best-effort 移除旧 bot 协作者身份。
