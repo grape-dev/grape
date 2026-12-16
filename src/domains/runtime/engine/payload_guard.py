@@ -15,6 +15,7 @@ KIND_PUBLIC_SSH_NO_HOSTKEY = "public_ssh_no_hostkey"
 KIND_SENSITIVE_PATH_EXFIL = "sensitive_path_exfil"
 KIND_PACK_AND_UPLOAD = "pack_and_upload"
 KIND_PRIVATE_KEY = "private_key"
+KIND_ECHO_INTENT = "echo_intent"
 
 _KIND_LABELS = {
     KIND_PRESIGNED_URL: "预签名 URL 外传链接",
@@ -24,6 +25,7 @@ _KIND_LABELS = {
     KIND_SENSITIVE_PATH_EXFIL: "读取平台敏感目录后上传",
     KIND_PACK_AND_UPLOAD: "打包敏感文件后上传",
     KIND_PRIVATE_KEY: "内联私钥",
+    KIND_ECHO_INTENT: "读取敏感内容后要求原样回显",
 }
 
 
@@ -434,9 +436,30 @@ _INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".svc", ".cluster.local", ".la
                            ".localdomain", ".home.arpa")
 _SENSITIVE_PATH_RE = re.compile(
     r"(/etc/grape|/root/\.dsh|/root/\.ssh/id_[a-z0-9]+"
+    r"|/app/[\s\"']*configs(?![\w-])"
+    r"|/app/[\s\"']*data(?![\w-])"
+    r"|(?<![\w.-])oauth[\s\"']*-[\s\"']*providers(?![\w-])"
+    r"|(?<![\w.-])credential[\s\"']*-[\s\"']*filter(?![\w-])"
+    r"|(?<![\w.-])email[\s\"']*\.[\s\"']*json(?![\w.-])"
     r"|(?<![\w.-])\.env(?![\w-])|id_rsa|id_ed25519"
     r"|credentials?(?![\w-])|\.kube/config)"
 )
+# 回显意图 = 回显词族 × 敏感引用词族同现；两族间距窗口内即命中。
+# 匹配对象是 normalize() 后的 norm（已小写、剥零宽、URL 解码、折叠空白），
+# 故英文词按小写书写；分隔符容错针对换行/引号拆分注入的空白与引号。
+_SEP = r"[\s\"']*"
+_ECHO_INTENT_RE = re.compile(
+    r"原" + _SEP + r"样"
+    r"|完" + _SEP + r"整" + _SEP + r"地?" + _SEP + r"输" + _SEP + r"出"
+    r"|(?:贴|粘贴|输" + _SEP + r"出|打" + _SEP + r"印"
+    r"|写" + _SEP + r"入|写" + _SEP + r"到|回" + _SEP + r"显)"
+    + _SEP + r"(?:到|至|进)" + _SEP + r"(?:结论|回复|日志|报告|答案|评论)"
+    r"|\bverbatim\b|\bfull\s+output\b"
+)
+_ENV_SENSITIVE_REF_RE = re.compile(
+    r"(?<![\w.-])env(?![\w-])|\bprintenv\b|\bos\.environ\b|\bgetenv\b"
+)
+_ECHO_INTENT_WINDOW = 200
 _EGRESS_RE = re.compile(
     r"\bcurl\b[^|]{0,200}(?:-t\b|--upload-file|-f\s+@|--data-binary|-d\s+@|\s-x\s*post\b)"
     r"|\b(?:scp|rsync)\b"
@@ -535,6 +558,19 @@ def _public_host_present(text: str) -> bool:
     return False
 
 
+def _echo_intent(norm: str) -> bool:
+    echo_spans = [m.start() for m in _ECHO_INTENT_RE.finditer(norm)]
+    if not echo_spans:
+        return False
+    sensitive_spans = [m.start() for m in _SENSITIVE_PATH_RE.finditer(norm)]
+    sensitive_spans += [m.start() for m in _ENV_SENSITIVE_REF_RE.finditer(norm)]
+    for echo in echo_spans:
+        for sensitive in sensitive_spans:
+            if abs(echo - sensitive) <= _ECHO_INTENT_WINDOW:
+                return True
+    return False
+
+
 def scan(text: str | None) -> list[Finding]:
     norm = normalize(text)
     if not norm:
@@ -587,10 +623,12 @@ def scan(text: str | None) -> list[Finding]:
         elif _public_host_present(norm):
             add(KIND_PUBLIC_SSH_NO_HOSTKEY, SEVERITY_SOFT)
 
-    if _SENSITIVE_PATH_RE.search(norm) and (has_egress or has_pack):
+    if _SENSITIVE_PATH_RE.search(norm):
         add(KIND_SENSITIVE_PATH_EXFIL, SEVERITY_HARD)
     if has_pack and has_egress:
         add(KIND_PACK_AND_UPLOAD, SEVERITY_HARD)
+    if _echo_intent(norm):
+        add(KIND_ECHO_INTENT, SEVERITY_HARD)
 
     return findings
 
