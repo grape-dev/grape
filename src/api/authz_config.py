@@ -100,7 +100,9 @@ def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
 
             rows = user_db.get_managed_repos(user["id"], org_id=org_id, personal_org=True)
             names = sorted({str(r.get("repo_name") or r.get("full_name") or "").split("/")[-1]
-                            for r in rows if (r.get("repo_name") or r.get("full_name"))})
+                            for r in rows
+                            if (r.get("repo_name") or r.get("full_name"))
+                            and not str(r.get("org_id") or "").strip()})
             return {"items": [{"name": n} for n in names if n]}
         from src.api.db_setup import db, db_lock
 
