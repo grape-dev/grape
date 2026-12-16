@@ -38,11 +38,13 @@ _SCENE_CACHE_LOCK = threading.Lock()
 
 # SHOW COLUMNS result cached once per process (table structure only changes on migration)
 _SCENE_COLUMNS_CACHE: set[str] | None = None
+# 缓存所属连接：测试/换库会换连接，不能把旧库的列集合套到新库。
+_SCENE_COLUMNS_CACHE_DB = None
 _SCENE_COLUMNS_LOCK = threading.Lock()
 
 
 def _get_scene_columns() -> set[str]:
-    """Return column names of devops_pipeline_scene (cached once per process).
+    """Return column names of devops_pipeline_scene (cached per process connection).
 
     Lock order fix (deadlock 2026-11-03): previously acquired _SCENE_COLUMNS_LOCK
     first and then db_lock while holding it, which inverted against callers that
@@ -50,13 +52,13 @@ def _get_scene_columns() -> set[str]:
     query runs with db_lock ONLY, and _SCENE_COLUMNS_LOCK guards just the cache
     write, so the two locks are never held simultaneously.
     """
-    global _SCENE_COLUMNS_CACHE
-    if _SCENE_COLUMNS_CACHE is not None:
+    global _SCENE_COLUMNS_CACHE, _SCENE_COLUMNS_CACHE_DB
+    db, lock = _db()
+    if _SCENE_COLUMNS_CACHE is not None and _SCENE_COLUMNS_CACHE_DB is db:
         return _SCENE_COLUMNS_CACHE
 
     # 1) DB query guarded by db_lock only (never nested with _SCENE_COLUMNS_LOCK).
     cols: set[str] = set()
-    db, lock = _db()
     acquired = lock.acquire(timeout=30)
     try:
         if acquired:
@@ -77,8 +79,9 @@ def _get_scene_columns() -> set[str]:
 
     # 2) Publish to cache under the columns lock (no DB / no db_lock inside).
     with _SCENE_COLUMNS_LOCK:
-        if _SCENE_COLUMNS_CACHE is None:
+        if _SCENE_COLUMNS_CACHE is None or _SCENE_COLUMNS_CACHE_DB is not db:
             _SCENE_COLUMNS_CACHE = cols
+            _SCENE_COLUMNS_CACHE_DB = db
         return _SCENE_COLUMNS_CACHE
 
 
@@ -306,16 +309,13 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
     _has_ca = False
     _has_pin = False
     _has_pinat = False
+    # 列集合走进程级缓存，且必须在 db_lock 之外取：SHOW COLUMNS 是网络往返，
+    # 放进临界区会把并发读串行化（Issue #7040，承 #3841）。
+    _cols = _get_scene_columns() if repo_key else set()
     with lock:
         c = db.cursor()
         try:
             if repo_key:
-                # PRAGMA 在 MySQL 上列不全，用 SHOW COLUMNS 替代
-                try:
-                    c.execute("SHOW COLUMNS FROM devops_pipeline_scene")
-                    _cols = {r[0] for r in c.fetchall()}
-                except Exception:
-                    _cols = {r[1] for r in c.execute("PRAGMA table_info(devops_pipeline_scene)").fetchall()}
                 _has_dn = "display_name" in _cols
                 _has_ao = "advanced_options" in _cols
                 _has_cb = "created_by" in _cols
