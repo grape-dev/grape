@@ -459,7 +459,11 @@ def _commit_cursor(cursor, commit=None) -> None:
 
 
 def _dt_age_minutes(s: str | None, now: float | None = None) -> float | None:
-    """从 completed_at 字符串算年龄（分钟），解析失败返回 None。"""
+    """从 completed_at 字符串算年龄（分钟），解析失败返回 None。
+
+    ``now`` 显式传入时用于测试固定时间；生产路径走 ``time.time()``。
+    返回值下限 0（completed_at 在未来——时钟偏移或测试桩——钳到 0）。
+    """
     if not s:
         return None
     from datetime import datetime, timezone
@@ -481,13 +485,17 @@ def _dt_age_minutes(s: str | None, now: float | None = None) -> float | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     _now = now if now is not None else time.time()
-    return max(0.0, (_now - dt.timestamp()) / 60.0)
+    age = (_now - dt.timestamp()) / 60.0
+    if age < 0:
+        # completed_at 在未来（时钟偏移或测试桩）——显式钳到下限 0
+        return 0.0
+    return age
 
 
 def recheck_pending_deliveries_once(*, cursor_factory=None, limit: int = 50,
                                    window_hours: int | None = None,
                                    scan_limit: int | None = None,
-                                    commit=None) -> int:
+                                   commit=None) -> int:
     """周期复核待复核记录：查到关联 PR 即把记录结案。
 
     ``recheck_pending_delivery`` 是单条复核钩子；本函数是它的生产调用方——扫描

@@ -1213,30 +1213,8 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
         log.warning(f"sweeper event recovery failed: {e}")
     return fixed
 
-def _dt_age_minutes(s: str | None, now: float | None = None) -> float | None:
-    if not s:
-        return None
-    from datetime import datetime
-    txt = str(s).strip()
-    dt = None
-    try:
-        dt = datetime.fromisoformat(txt)
-    except ValueError:
-        pass
-    if dt is None:
-        for _fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
-            try:
-                dt = datetime.strptime(txt, _fmt)
-                break
-            except ValueError:
-                continue
-    if dt is None:
-        return None
-    from datetime import timezone
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    _now = now if now is not None else time.time()
-    return max(0.0, (_now - dt.timestamp()) / 60.0)
+# _dt_age_minutes 统一定义在 delivery_verify.py（CS1-14 去重），本模块导入复用。
+from src.domains.runtime.engine.delivery_verify import _dt_age_minutes
 
 def _task_idle_minutes(c, task_id, now: float) -> float | None:
     try:
