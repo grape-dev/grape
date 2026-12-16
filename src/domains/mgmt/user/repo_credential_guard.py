@@ -5,8 +5,10 @@
 ``managed_repo_credential_state`` + ``credential_state_fields``（与列表/设置页同一映射），
 不完整即 409 ``REPO_CREDENTIAL_INCOMPLETE`` + 缺失清单 + 修复入口。
 
-只读分析类动作不调本模块（读仓不需要推送凭据）；平台管理员可 ``force=True`` 继续，
-并写审计行——否则临时过期的凭据会把仓库锁死，管理员也无法推进。
+只读分析类动作不调本模块（读仓不需要推送凭据）；平台管理员可显式传
+``allow_incomplete_credentials=True`` 继续，并写审计行——否则临时过期的凭据会把仓库
+锁死，管理员也无法推进。该开关刻意不复用派发门禁的 ``force``（语义不同，见
+``require_repo_credentials_complete`` 的 docstring）。
 """
 
 from fastapi import HTTPException
