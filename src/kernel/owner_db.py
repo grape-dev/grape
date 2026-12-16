@@ -72,15 +72,18 @@ class _OwnerDB:
     def _conn(self) -> Any:
         return _resolve_conn(self.domain)
 
-    def connection_identity(self) -> tuple[int, int]:
-        """该域真实连接的身份：池代次 + 连接对象 id。
+    def connection_identity(self) -> tuple[int, bool]:
+        """该域连接的进程级身份：池代次 + 是否回落进程库。
 
-        按连接失效的缓存（如场景列集合）用它做键。``reset_domain``（断线重连、
-        DSN 回落/恢复、迁移后重连）会递增池代次并替换连接，故代次或 id 必有一
-        项变化；代理对象本身是 ``_proxies`` 单例，身份始终不变，不能用作键。
+        按连接失效的缓存（如场景列集合）用它做键。连接是线程本地的（``db_registry``
+        每线程各建一条），用连接对象 id 作键会让进程级单槽缓存被不同工作线程交替
+        覆盖、每次都判失效重探。这里只取进程级取值：``reset_domain``（断线重连、
+        换库/DSN 切换）递增池代次，回落进程库与走自有 DSN 用模式位区分，二者都不
+        随线程变化。代理对象本身是 ``_proxies`` 单例，身份始终不变，不能用作键。
         """
         from src.kernel import db_registry
-        return db_registry._pool_generation(self.domain), id(self._conn())
+        from src.kernel.session_manager import db as _process_db
+        return db_registry.pool_generation(self.domain), self._conn() is _process_db
 
     # ---- db 接口 ----
     def cursor(self, *args, **kwargs):

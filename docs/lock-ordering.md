@@ -37,7 +37,9 @@ session_manager.db_lock → event_lock → 域级 owner_lock
 
 同一类问题也出现在 `src/domains/mgmt/pipeline_config.py`：`_get_scene_columns()` 曾
 先持列缓存锁再取 `db_lock`，与已持 `db_lock` 的调用方反序。现在 `SHOW COLUMNS` 只在
-`db_lock` 下执行一次并进程级缓存，列缓存锁只保护写回，两把锁不嵌套。
+`db_lock` 下探测并做进程级缓存，列缓存锁只保护写回，两把锁不嵌套。缓存按域连接代次
+与「是否回落进程库」失效（`_OwnerDB.connection_identity`），探测失败不发布，下次调用
+重探。
 
 ## 核对结论
 

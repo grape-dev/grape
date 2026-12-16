@@ -36,19 +36,22 @@ _SCENE_CACHE_TTL = 60.0  # seconds
 _SCENE_CACHE: dict[tuple, tuple] = {}  # (scene_id, repo_key) → (result_dict|None, expiry_ts)
 _SCENE_CACHE_LOCK = threading.Lock()
 
-# SHOW COLUMNS result cached once per process connection (structure only changes on migration)
+# SHOW COLUMNS result cached per process; re-probed when the domain connection
+# generation or the fallback mode changes (structure only changes on migration).
 _SCENE_COLUMNS_CACHE: set[str] | None = None
-# 缓存所属连接的失效键（连接代次 + 真实连接身份）。db_pair("mgmt") 返回的
-# _OwnerDB 是进程内单例，reset_domain 重连或 DSN 回落/恢复都不换代理对象，
-# 代理身份无法感知换库，故不能直接用代理对象作键。
+# 缓存所属连接的进程级失效键（域连接代次 + 是否回落进程库）。db_pair("mgmt") 返回的
+# _OwnerDB 是进程内单例，reset_domain 重连或 DSN 回落/恢复都不换代理对象，代理身份
+# 无法感知换库；连接又是线程本地的，连接对象 id 会随工作线程变化把单槽缓存冲掉，
+# 故键只取进程级取值（详见 _OwnerDB.connection_identity）。
 _SCENE_COLUMNS_CACHE_KEY = None
 _SCENE_COLUMNS_LOCK = threading.Lock()
 
 
 def _columns_cache_key(db):
-    """列缓存失效键：优先取 db 暴露的真实连接身份，取不到时退回对象身份。
+    """列缓存失效键：优先取 db 暴露的进程级连接身份，取不到时退回对象身份。
 
-    测试桩等非 _OwnerDB 的 db 没有 ``connection_identity``，此时以对象身份为键——
+    ``_OwnerDB.connection_identity`` 返回（域连接代次, 是否回落进程库），不随工作
+    线程的连接变化。测试桩等非 _OwnerDB 的 db 没有该入口，此时以对象身份为键——
     换掉 db 对象即重新探测，保持既有行为。
     """
     ident = getattr(db, "connection_identity", None)
@@ -61,7 +64,7 @@ def _columns_cache_key(db):
 
 
 def _get_scene_columns() -> set[str]:
-    """Return column names of devops_pipeline_scene (cached per process connection).
+    """Return column names of devops_pipeline_scene (cached per process).
 
     Lock order fix (deadlock 2026-11-03): previously acquired _SCENE_COLUMNS_LOCK
     first and then db_lock while holding it, which inverted against callers that
@@ -466,7 +469,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
     """Query a specific repo-scoped scene from DB by scene_id + repo_key.
 
     仅仓库场景；找不到时回退到 scene_market 官方模板（_load_official_scene_from_market）。
-    Uses cached column set (P1-B: SHOW COLUMNS only once per process).
+    Uses the process-wide cached column set (see ``_get_scene_columns``).
     """
     _cols = _get_scene_columns()
     _has_dn = "display_name" in _cols
