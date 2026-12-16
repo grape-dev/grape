@@ -6,8 +6,8 @@ Seam（公开接口）：`plugin_audit` 的 ingest/query/stats/runtime_stats/cle
 显式降级（空结果 + 一次告警），绝不回落进程库把 1146 吞成空统计。
 
 钉死的事（对齐 Spec 验收标准）：
-1. 分库形态：五处访问点全部命中 mgmt 域连接；进程库（insight 自己的库）上
-   没有这张表，命中错库会当场抛「no such table」。
+1. 分库形态：ingest/query/stats/runtime_stats/cleanup 全部命中 mgmt 域连接；进程库
+   （insight 自己的库）上没有这张表，命中错库会当场抛「no such table」。
 2. 不可用路径：ingest 返回 0、query/stats/runtime_stats 返回空结构、cleanup 返回 0，
    且不抛 5xx、不回落进程库。
 3. 单库形态（route local）的既有行为由 test_obs_plugin_calls.py 全量回归。
@@ -69,7 +69,7 @@ def _new_mgmt_conn(tmp_path):
 
 
 @pytest.fixture()
-def mgmt_db(tmp_path):
+def mgmt_db(tmp_path, monkeypatch):
     """分库形态下的 mgmt 库连接：sqlite 文件 + 域路由游标指向它。
 
     只替换 ``cursor_for``/``connection_for`` 两个路由原语——审计表访问必须经
@@ -89,15 +89,13 @@ def mgmt_db(tmp_path):
         finally:
             c.close()
 
-    monkey = pytest.MonkeyPatch()
-    monkey.setattr(db_registry, "cursor_for", fake_cursor_for)
-    monkey.setattr(db_registry, "connection_for",
-                   lambda d: (conn, (lambda name: name)))
+    monkeypatch.setattr(db_registry, "cursor_for", fake_cursor_for)
+    monkeypatch.setattr(db_registry, "connection_for",
+                        lambda d: (conn, (lambda name: name)))
     pa._mgmt_route_warned = False
     try:
         yield conn
     finally:
-        monkey.undo()
         conn.close()
 
 
@@ -224,6 +222,16 @@ def test_split_db_cleanup_runs_on_mgmt_connection(mgmt_db):
         "SELECT plugin FROM grape_t_plugin_call_logs WHERE plugin LIKE ?",
         (MARK + "-%",)).fetchall()
     assert left == [(MARK + "-new",)]
+
+
+def test_sql_error_is_not_reported_as_mgmt_unavailable(mgmt_db, caplog):
+    """表内 SQL 失败（这里把表删掉模拟）不得被记成「mgmt 连接不可用」，也不消耗告警配额。"""
+    mgmt_db.execute("DROP TABLE grape_t_plugin_call_logs")
+    mgmt_db.commit()
+    with caplog.at_level("WARNING"):
+        assert pa.cleanup() == 0
+    assert pa._mgmt_route_warned is False
+    assert not [r for r in caplog.records if "mgmt connection unavailable" in r.getMessage()]
 
 
 # ---------------------------------------------------------------- mgmt 连接不可用（缺 DSN）

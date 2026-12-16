@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Tuple
 
 from src.kernel.config import log
+from src.kernel.db_registry import DomainUnavailable
 from src.kernel.id_gen import uuid7_str
 
 # 数值五源（架构守护 B2）——每条给出「依据来源」，避免无源魔鬼数字：
@@ -51,32 +52,42 @@ _TABLE = "grape_t_plugin_call_logs"
 _mgmt_route_warned = False
 
 
+def _warn_mgmt_unavailable(e: Exception) -> None:
+    """mgmt 域连接不可用：告警一次（附 conn_facts 的 route/target_db），由调用点短路本次访问。
+
+    读路径是高频入口（上报 / 控制台轮询），逐次告警会把真实连接告警淹掉。
+    """
+    global _mgmt_route_warned
+    if _mgmt_route_warned:
+        return
+    _mgmt_route_warned = True
+    from src.kernel import db_registry
+    log.warning(f"grape_t_plugin_call_logs mgmt connection unavailable: {e}; "
+                f"{db_registry.conn_facts('mgmt')}")
+
+
 @contextmanager
 def _mgmt_table(write: bool = False):
     """审计表的访问通道：mgmt 域路由连接 + 适配该连接的限定表名。
 
-    表归 mgmt；insight 进程分库后进程库里没有它（读/写恒 1146 被吞成空结果，
-    Issue #6817），五处访问点统一从这里拿游标——路由原语是 kernel.db_registry
-    （单库/本域 → 进程主库；跨域有 DSN → 域连接；跨域缺 DSN → 抛错）。
-    mgmt 连接不可用 → 告警一次（附 conn_facts 的 route/target_db）并短路
-    (None, "")：回落进程库会把 1146 静默吞成空统计，必须显式失败。
+    表归 mgmt（`configs/table_ownership.json` 的 tables 段，views 段声明 insight 跨域只读），
+    insight 进程库里没有它——读/写只能经 kernel.db_registry 取 mgmt 的游标
+    （单库/本域 → 进程主库；跨域有 DSN → 域连接），再叠加该连接的 qualifier 得到表名。
+    mgmt 连接不可用 → 抛 DomainUnavailable 交调用点短路，禁止回落进程库（回落会把
+    「表不存在」吞成空统计）；SQL 错误不在本函数内捕获，随调用点各自的 except 处理。
     """
-    global _mgmt_route_warned
     from src.kernel import db_registry
 
     table = _TABLE
-    try:
-        if db_registry.route_of("mgmt") == "domain":
+    if db_registry.route_of("mgmt") == "domain":
+        try:
             _, qualifier = db_registry.connection_for("mgmt")
-            table = qualifier(_TABLE)
-        with db_registry.cursor_for("mgmt", write=write) as c:
-            yield c, table
-    except Exception as e:
-        if not _mgmt_route_warned:
-            _mgmt_route_warned = True
-            log.warning(f"grape_t_plugin_call_logs mgmt connection unavailable: {e}; "
-                        f"{db_registry.conn_facts('mgmt')}")
-        yield None, ""
+        except RuntimeError as e:
+            # 域连接缺失与「缺 DSN」是同一件事的两种报法，统一成调用点识别的异常
+            raise db_registry.DomainUnavailable("mgmt", str(e)) from e
+        table = qualifier(_TABLE)
+    with db_registry.cursor_for("mgmt", write=write) as c:
+        yield c, table
 
 
 def redact(text: str) -> str:
@@ -176,8 +187,6 @@ def ingest(records: List[Dict[str, Any]], default_runtime_id: int = 0) -> int:
     n = 0
     try:
         with _mgmt_table(write=True) as (c, table):
-            if c is None:
-                return 0
             ins = (f"INSERT INTO {table} (id, dedup_key, ts, plugin, command, adapter,"
                    " duration_ms, exit_code, outcome, runtime_id, task_id, repo_key, error_json)"
                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
@@ -191,6 +200,9 @@ def ingest(records: List[Dict[str, Any]], default_runtime_id: int = 0) -> int:
                     n += int(c.rowcount if c.rowcount is not None else 1)
                 except Exception:
                     pass                                # 单行冲突/超长不影响整批
+    except DomainUnavailable as e:
+        _warn_mgmt_unavailable(e)
+        return 0
     except Exception as e:
         log.warning(f"grape_t_plugin_call_logs ingest failed ({len(rows)} rows): {e}")
         return 0
@@ -276,9 +288,6 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
     total = 0
     try:
         with _mgmt_table() as (c, table):
-            if c is None:
-                return {"total": 0, "items": [], "facets": {"plugins": [], "adapters": [], "outcomes": {}},
-                        "limit": limit, "offset": offset, "scoped_repos": len(visible)}
             c.execute(f"SELECT COUNT(*) FROM {table} WHERE {wsql}", tuple(params))
             total = int(c.fetchone()[0])
             c.execute(
@@ -291,15 +300,16 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
                 d = dict(zip(cols, r))
                 d["error_json"] = redact(d.get("error_json") or "")  # 兜底脱敏（老数据）
                 items.append(d)
+    except DomainUnavailable as e:
+        _warn_mgmt_unavailable(e)
+        return {"total": 0, "items": [], "facets": {"plugins": [], "adapters": [], "outcomes": {}},
+                "limit": limit, "offset": offset, "scoped_repos": len(visible)}
     except Exception as e:
         log.warning(f"grape_t_plugin_call_logs query failed: {e}")
 
     facets = {"plugins": [], "adapters": [], "outcomes": {}}
     try:
         with _mgmt_table() as (c, table):
-            if c is None:
-                return {"total": total, "items": items, "facets": facets,
-                        "limit": limit, "offset": offset, "scoped_repos": len(visible)}
             c.execute(f"SELECT plugin, COUNT(*) FROM {table} WHERE {wsql}"
                       " GROUP BY plugin ORDER BY 2 DESC LIMIT 100", tuple(params))
             facets["plugins"] = [r[0] for r in c.fetchall() if r[0]]
@@ -309,6 +319,8 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
             c.execute(f"SELECT outcome, COUNT(*) FROM {table} WHERE {wsql}"
                       " GROUP BY outcome", tuple(params))
             facets["outcomes"] = {r[0]: int(r[1]) for r in c.fetchall()}
+    except DomainUnavailable as e:
+        _warn_mgmt_unavailable(e)
     except Exception:
         pass
     return {"total": total, "items": items, "facets": facets,
@@ -389,8 +401,6 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
     plugins: List[Dict[str, Any]] = []
     try:
         with _mgmt_table() as (c, table):
-            if c is None:
-                return empty
             sql = ("SELECT plugin, COUNT(*), " + fail_sql + ", AVG(duration_ms)"
                    + (", MAX(ts)" if want_last_called else "")
                    + f" FROM {table} WHERE repo_key IN (" + ph + ") AND ts >= ? AND ts <= ?"
@@ -411,6 +421,9 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
                 if want_last_called:
                     entry["last_called_at"] = str(row[4] or "") or None
                 plugins.append(entry)
+    except DomainUnavailable as e:
+        _warn_mgmt_unavailable(e)
+        return empty
     except Exception as e:
         log.warning(f"grape_t_plugin_call_logs stats failed: {e}")
         return empty
@@ -424,8 +437,6 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
         }
         try:
             with _mgmt_table() as (c, table):
-                if c is None:
-                    raise RuntimeError("mgmt route unavailable")
                 c.execute(f"SELECT plugin, ts, outcome FROM {table}"
                           f" WHERE repo_key IN ({ph}) AND ts >= ? AND ts <= ?",
                           tuple(sorted(visible) + [start, end_dt.isoformat()]))
@@ -598,8 +609,6 @@ def runtime_stats(runtime_id: int, window_hours: int = 1) -> Dict[str, Any]:
     fail_sql, fail_params = _failed_sum_sql()
     try:
         with _mgmt_table() as (c, table):
-            if c is None:
-                return {"calls": 0, "failed": 0, "failure_rate": 0.0}
             sql = (f"SELECT COUNT(*), {fail_sql} FROM {table}"
                    " WHERE runtime_id=? AND ts >= ?")
             # 占位符顺序：IN(?,?)（SELECT 聚合里）→ runtime_id → 窗口起点
@@ -609,6 +618,9 @@ def runtime_stats(runtime_id: int, window_hours: int = 1) -> Dict[str, Any]:
             failed = int(row[1] or 0) if row else 0
             return {"calls": calls, "failed": failed,
                     "failure_rate": round(failed / calls, 4) if calls else 0.0}
+    except DomainUnavailable as e:
+        _warn_mgmt_unavailable(e)
+        return {"calls": 0, "failed": 0, "failure_rate": 0.0}
     except Exception as e:
         log.warning(f"grape_t_plugin_call_logs runtime_stats failed (runtime={runtime_id}): {e}")
         return {"calls": 0, "failed": 0, "failure_rate": 0.0}
@@ -624,11 +636,12 @@ def cleanup(days: int = RETENTION_DAYS) -> int:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     try:
         with _mgmt_table(write=True) as (c, table):
-            if c is None:
-                return 0
             c.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
             n = int(c.rowcount or 0)
         return n
+    except DomainUnavailable as e:
+        _warn_mgmt_unavailable(e)
+        return 0
     except Exception as e:
         log.warning(f"grape_t_plugin_call_logs cleanup failed: {e}")
         return 0
