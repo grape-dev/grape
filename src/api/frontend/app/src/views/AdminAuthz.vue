@@ -129,8 +129,16 @@
           <thead><tr><th>{{ t('authz.col_subject') }}</th><th>{{ t('authz.col_bundle') }}</th><th>{{ t('authz.col_scope') }}</th><th>{{ t('authz.col_status') }}</th><th>{{ t('authz.col_until') }}</th></tr></thead>
           <tbody>
             <tr v-for="b in items" :key="b.id">
-              <td><code>{{ b.subject_ref }}</code></td><td>{{ b.bundle_code }}</td>
-              <td><code>{{ b.scope_ref }}</code></td><td><span :class="['az-status', b.status]">{{ b.status }}</span></td>
+              <td>
+                <div>{{ b.subject_label || b.subject_ref }}</div>
+                <small class="az-sub">{{ b.subject_kind || 'subject' }} · {{ b.subject_ref }}</small>
+              </td>
+              <td>{{ b.bundle_code }}</td>
+              <td>
+                <div>{{ b.scope_label || b.scope_ref }}</div>
+                <small class="az-sub">{{ b.scope_ref }}</small>
+              </td>
+              <td><span :class="['az-status', b.status]">{{ b.status }}</span></td>
               <td>{{ b.valid_until || '-' }}</td>
             </tr>
             <tr v-if="!items.length"><td colspan="5" class="az-empty">{{ t('authz.empty') }}</td></tr>
@@ -295,8 +303,9 @@ onMounted(load)
 .az-scroll { overflow: auto; max-height: 58vh; }
 .az-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
 .az-tbl th, .az-tbl td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--glass-border); vertical-align: top; }
-.az-tbl th { color: var(--c-text-2); font-weight: 600; font-size: 11px; background: var(--c-bg); position: sticky; top: 0; }
+.az-tbl th { color: var(--c-text-2); font-weight: 600; font-size: 11px; background: var(--c-bg-elevated); position: sticky; top: 0; z-index: 2; }
 .az-empty { color: var(--c-text-2); text-align: center; padding: 16px 8px; }
+.az-sub { display: block; margin-top: 2px; color: var(--c-text-2); font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .az-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
 .az-input { width: 100%; min-height: 32px; padding: 6px 9px; border: 1px solid var(--glass-border); border-radius: 7px; background: var(--c-bg-elevated); color: var(--c-text); font-size: 12px; box-sizing: border-box; }
 .az-count { color: var(--c-text-2); font-size: 11px; white-space: nowrap; }

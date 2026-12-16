@@ -24,6 +24,77 @@ def _rows(sql: str, params: tuple = ()) -> list[dict]:
     return [dict(r) for r in db.conn().execute(sql, params).fetchall()]
 
 
+def _mgmt_rows(sql: str, params: tuple = ()) -> list[dict]:
+    from src.api.db_setup import db, db_lock
+
+    with db_lock:
+        return [dict(r) for r in db.execute(sql, params).fetchall()]
+
+
+def _binding_labels(items: list[dict]) -> list[dict]:
+    """给绑定补用户可读的主体名与业务场景（组织/仓库），保留原始 ref 供排查。"""
+    uids: set[str] = set()
+    kids: set[str] = set()
+    oids: set[str] = set()
+    for b in items:
+        sub = str(b.get("subject_ref") or "")
+        if sub.startswith("grape:"):
+            uids.add(sub[6:])
+        elif sub.startswith("key:"):
+            kids.add(sub[4:])
+        scope = str(b.get("scope_ref") or "")
+        if scope.startswith("org:"):
+            oids.add(scope[4:].split("/repo:", 1)[0])
+    users: dict[str, dict] = {}
+    keys: dict[str, dict] = {}
+    orgs: dict[str, str] = {}
+    if uids:
+        ph = ",".join("?" * len(uids))
+        for r in _mgmt_rows(f"SELECT id, username, nickname FROM grape_accounts WHERE id IN ({ph})", tuple(uids)):
+            users[str(r.get("id"))] = r
+    if kids:
+        ph = ",".join("?" * len(kids))
+        for r in _mgmt_rows(f"SELECT id, name, user_id FROM api_tokens WHERE id IN ({ph})", tuple(kids)):
+            keys[str(r.get("id"))] = r
+    if oids:
+        ph = ",".join("?" * len(oids))
+        for r in _mgmt_rows(f"SELECT id, name FROM organization WHERE id IN ({ph})", tuple(oids)):
+            orgs[str(r.get("id"))] = str(r.get("name") or "")
+    for b in items:
+        sub = str(b.get("subject_ref") or "")
+        scope = str(b.get("scope_ref") or "")
+        org_id = scope[4:].split("/repo:", 1)[0] if scope.startswith("org:") else ""
+        repo = scope.split("/repo:", 1)[1] if "/repo:" in scope else ""
+        if sub.startswith("grape:"):
+            u = users.get(sub[6:]) or {}
+            b["subject_kind"] = "user"
+            b["subject_label"] = str(u.get("nickname") or u.get("username") or sub[6:])
+        elif sub.startswith("key:"):
+            k = keys.get(sub[4:]) or {}
+            b["subject_kind"] = "api_key"
+            b["subject_label"] = ("API Key · " + str(k.get("name") or sub[4:]))
+        elif sub.startswith("agent:"):
+            b["subject_kind"] = "agent"
+            b["subject_label"] = sub[6:] or "Agent"
+        elif sub.startswith("admin:"):
+            b["subject_kind"] = "admin"
+            b["subject_label"] = "管理员 · " + sub[6:]
+        else:
+            b["subject_kind"] = "other"
+            b["subject_label"] = sub or "未知主体"
+        b["scope_org"] = orgs.get(org_id, org_id)
+        b["scope_repo"] = repo
+        if scope == "platform":
+            b["scope_label"] = "平台"
+        elif repo:
+            b["scope_label"] = "仓库：" + repo + ((" · 组织：" + b["scope_org"]) if b["scope_org"] else "")
+        elif org_id:
+            b["scope_label"] = "组织：" + (b["scope_org"] or org_id)
+        else:
+            b["scope_label"] = scope or "未知作用域"
+    return items
+
+
 @router.get("/overview")
 def overview(user: dict = Depends(require_admin)):
     caps = _rows("SELECT COUNT(*) AS n FROM grape_t_auth_capability")[0]["n"]
@@ -40,21 +111,34 @@ def overview(user: dict = Depends(require_admin)):
 
 
 @router.get("/capabilities")
-def capabilities(domain: str = "", user: dict = Depends(require_admin)):
-    return {"items": authz_local.list_capabilities(domain)}
+def capabilities(domain: str = "", include_platform: bool = False,
+                 user: dict = Depends(require_admin)):
+    items = authz_local.list_capabilities(domain)
+    if not include_platform:
+        items = [c for c in items if str(c.get("domain") or "") != "platform"]
+    return {"items": items}
 
 
 @router.get("/roles")
-def roles(org_id: str = "", user: dict = Depends(require_admin)):
-    return {"items": authz_local.list_roles(org_id)}
+def roles(org_id: str = "", include_platform: bool = False,
+          user: dict = Depends(require_admin)):
+    items = authz_local.list_roles(org_id)
+    if not include_platform:
+        items = [r for r in items if not str(r.get("code") or "").startswith("platform-")]
+    return {"items": items}
 
 
 @router.get("/bindings")
-def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "", user: dict = Depends(require_admin)):
+def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
+             include_platform: bool = False, user: dict = Depends(require_admin)):
     items = authz_local.list_bindings(scope_ref, subject_ref, limit=1000)
     if status:
         items = [i for i in items if str(i.get("status") or "") == status]
-    return {"items": items}
+    if not include_platform:
+        items = [i for i in items
+                 if str(i.get("scope_ref") or "") != "platform"
+                 and not str(i.get("bundle_code") or "").startswith("platform-")]
+    return {"items": _binding_labels(items)}
 
 
 @router.get("/config")
@@ -84,7 +168,7 @@ def diagnostics(user: dict = Depends(require_admin)):
         " GROUP BY subject_id, scope_ref, bundle_id HAVING COUNT(*) > 1"
     )
     unknown = _rows(
-        "SELECT b.id, b.capability_code FROM grape_t_auth_bundle_capability b"
+        "SELECT b.bundle_id, b.capability_code FROM grape_t_auth_bundle_capability b"
         " LEFT JOIN grape_t_auth_capability c ON c.code=b.capability_code"
         " WHERE c.code IS NULL"
     )
