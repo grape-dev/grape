@@ -265,20 +265,6 @@ def test_running_stage_keeps_unrun_nodes_pending(monkeypatch):
     assert qa["status"] == "pending" and qa["status_num"] == 0
 
 
-def test_passed_failure_when_later_stage_advanced(monkeypatch):
-    """Issue #6539：前置 coding 失败后 sre 已进入，则卡片兜底帧显示 failed_passed(6)。"""
-    _patch_scenes(monkeypatch, {"scene-5": SCENE_5})
-    _seed_issue(24, stage="sre", scene_id="scene-5")
-    _seed_event(24, "coding", "failed")
-    _seed_event(24, "sre", "running")
-    out = ic._batch_fetch_agent_statuses(
-        [(RK, "#24")], scene_ids={(RK, "#24"): "scene-5"}, stages={(RK, "#24"): "sre"})
-    rows = {r["agent"]: r for r in out[(RK, "#24")]}
-    assert rows["coding"]["status"] == "failed_passed"
-    assert rows["coding"]["status_num"] == 6
-    assert rows["sre"]["status"] == "running"
-
-
 # ═══════════ ③ 出口：_query_tasks 逐 Issue 场景解析 ═══════════
 
 def test_query_tasks_derives_nodes_per_issue_scene(monkeypatch):

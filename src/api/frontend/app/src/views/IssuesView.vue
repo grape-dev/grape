@@ -2323,12 +2323,6 @@ const agentStatusCardHtml = computed(() => {
     running: { color: '#3b82f6', bg: '#3b82f6', icon: '●', label: t('agent_status.running') },
     completed: { color: 'var(--g)', bg: 'var(--g)', icon: '✓', label: t('agent_status.completed') },
     failed: { color: '#ef4444', bg: '#ef4444', icon: '✕', label: t('agent_status.failed') },
-    failed_passed: {
-      color: 'var(--chart-warn)',
-      bg: 'var(--chart-warn)',
-      icon: '!',
-      label: t('agent_status.failed_passed'),
-    },
     cancelled: {
       color: 'var(--t3)',
       bg: 'var(--chip-bg)',
@@ -2350,14 +2344,13 @@ const agentStatusCardHtml = computed(() => {
     const isRunningS = s.status === 'running'
     const isCompletedS = s.status === 'completed'
     const isFailedS = s.status === 'failed'
-    const isPassedFailS = s.status === 'failed_passed'
     // Pulse via a class: Vue renames @keyframes inside a scoped style block
     // (iskPulse-<hash>) and never rewrites an inline animation name, so an
     // inline `animation:iskPulse ...` silently stops matching and the dot
     // stops breathing.
     const pulseCls = isRunningS ? ' isk-pulse' : ''
     const seq = s.latest_seq
-    const clickable = (isRunningS || isCompletedS || isFailedS || isPassedFailS) && seq
+    const clickable = (isRunningS || isCompletedS || isFailedS) && seq
     const clickAttr = clickable ? ` data-isk-jump="${seq}" style="cursor:pointer"` : ''
     html += `<div class="isk-node"${clickAttr}>`
     html += `<div class="isk-node-dot${pulseCls}" style="background:${si.bg}">${si.icon}</div>`
@@ -2470,8 +2463,6 @@ const pipelineCardHtml = computed(() => {
       const isCompleted = ns === 'completed' || ns === 2
       const isCurrent = ns === 'current' || ns === 1
       const isFailed = ns === 'failed' || ns === 3
-      // Issue #6539: failed earlier, later stages already advanced.
-      const isPassedFail = ns === 'failed_passed' || ns === 6
       const isCancelledN = ns === 'cancelled' || ns === 4
       const isSkipped = ns === 'skipped' || ns === 5
       const col = isCompleted
@@ -2480,31 +2471,27 @@ const pipelineCardHtml = computed(() => {
           ? 'var(--a-text)'
           : isFailed
             ? 'var(--r)'
-            : isPassedFail
-              ? 'var(--chart-warn)'
-              : isCancelledN
+            : isCancelledN
+              ? 'var(--t3)'
+              : isSkipped
                 ? 'var(--t3)'
-                : isSkipped
-                  ? 'var(--t3)'
-                  : 'var(--t3)'
+                : 'var(--t3)'
       const bg = isCompleted
         ? 'var(--g)'
         : isCurrent
           ? 'var(--a-text)'
           : isFailed
             ? 'var(--r)'
-            : isPassedFail
-              ? 'var(--chart-warn)'
-              : isCancelledN
+            : isCancelledN
+              ? 'var(--t3)'
+              : isSkipped
                 ? 'var(--t3)'
-                : isSkipped
-                  ? 'var(--t3)'
-                  : 'var(--chip-bg)'
+                : 'var(--chip-bg)'
       // Pulse via a class, for the same reason as the agent-status dots above.
       const pulseCls = isCurrent ? ' isk-pulse' : ''
       const nodeSeq = (n.latest_event && n.latest_event.seq) || ''
       // Issue #566：failed/cancelled 终态节点也可点进事件详情执行重新派发
-      const clickable = isCurrent || isCompleted || isFailed || isPassedFail || isCancelledN
+      const clickable = isCurrent || isCompleted || isFailed || isCancelledN
       const clickAttr = clickable
         ? nodeSeq
           ? ` data-isk-jump="${nodeSeq}"`
@@ -2515,9 +2502,7 @@ const pipelineCardHtml = computed(() => {
         ? '✓'
         : isFailed
           ? '✕'
-          : isPassedFail
-            ? '!'
-            : isCancelledN
+          : isCancelledN
               ? '⊘'
               : isSkipped
                 ? '–'
@@ -2525,9 +2510,6 @@ const pipelineCardHtml = computed(() => {
       html += `<div class="isk-fnode"${clickAttr} style="cursor:${clickable ? 'pointer' : 'default'}">`
       html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
       html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
-      if (isPassedFail) {
-        html += `<span style="font-size:10px;color:var(--chart-warn);margin-left:4px">${esc(tp('status_failed_passed'))}</span>`
-      }
       html += '</span>'
       html += '</div>'
       if (i < nodes.length - 1) {

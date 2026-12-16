@@ -162,7 +162,6 @@
     "running": "Running",
     "completed": "Completed",
     "failed": "Failed",
-    "failed_passed": "Passed (failed earlier)",
     "cancelled": "Cancelled",
     "skipped": "Skipped"
   },

@@ -3,7 +3,7 @@
 // 漏掉任何一个都会让该轮次的报错正文被当作审查结论。
 
 const COMPLETED = new Set(['completed', 'success', 'succeeded', 'done', 'passed'])
-const FAILED = new Set(['failed', 'timeout', 'timeout_failed', 'failed_passed', 'error', 'errored'])
+const FAILED = new Set(['failed', 'timeout', 'timeout_failed', 'error', 'errored'])
 const CANCELLED = new Set(['cancelled', 'canceled'])
 const SKIPPED = new Set(['skipped'])
 const QUEUED = new Set(['queued', 'dispatched', 'pending'])
