@@ -5160,12 +5160,47 @@ def _pull_base_ref(detail: dict) -> str:
     return str(detail.get("target_branch") or detail.get("base_ref") or "").strip()
 
 
+def _branch_tip_single(owner: str, repo: str, ref: str, token: str, p: str, repo_key: str):
+    """按分支名精确取 tip（`/branches/{ref}`），返回 dict 或 None。
+
+    整份 branches 列表（`?per_page=100`）在分支多的仓是秒级（GitCode 实测 2.1~3.0s），
+    而这里只问一个名字（同条件实测 ~0.5s）。任何无法判定——404、异常、返回形态不认识
+    ——都返回 None，由上层走原「列表 + commits」路径，fail-open 语义不变。
+    """
+    import urllib.parse as _up
+    _url = _vcs_url(owner, repo, "/branches", None, p) + "/" + _up.quote(str(ref), safe="")
+    try:
+        branch = _vcs_req(p, "GET", _url, token)
+    except HTTPException as e:
+        # 404 = 该分支不存在，属正常路径（是否 stale 交给下面的列表 + commits 兜底判定），
+        # 保持低级别；其余状态码是真实故障，必须留痕——与同文件回退分支的 warning 口径
+        # 一致（MR 3108 CS3-02、NR 建议 5）。
+        if e.status_code == 404:
+            log.debug(f"branch tip single 404 {owner}/{repo}@{ref} provider={p}")
+        else:
+            log.warning(f"branch tip single lookup failed {owner}/{repo}@{ref} "
+                        f"provider={p} status={e.status_code}")
+        return None
+    except Exception as e:  # noqa: BLE001 - 回退列表路径，不阻断
+        log.warning(f"branch tip single lookup degraded {owner}/{repo}@{ref} "
+                    f"provider={p}: {e!r}")
+        return None
+    if not isinstance(branch, dict):
+        return None
+    commit = branch.get("commit") if isinstance(branch.get("commit"), dict) else {}
+    sha = str(commit.get("sha") or commit.get("id") or branch.get("sha") or "").strip()
+    if not sha:
+        return None
+    _remember_branch_tip(repo_key, ref, sha)
+    return {"exists": True, "sha": sha, "source": "branch"}
+
+
 def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str):
     """解析远端 head 分支 tip，返回 ``{"exists", "sha", "source"}``；无法判定返回 None。
 
     Issue #5204：优先采用 push 事件记录的权威 tip（provider 分支查询可能滞后于
-    push 投递），其次查 branches 列表，最后按 commits?sha 兜底。
-    fail-open：任何查询失败/不确定都返回 None，不误标 stale。
+    push 投递），其次按分支名精确查（`/branches/{ref}`），再其次查 branches 列表，
+    最后按 commits?sha 兜底。fail-open：任何查询失败/不确定都返回 None，不误标 stale。
     """
     ref = str(ref or "").strip()
     if not ref:
@@ -5178,6 +5213,9 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str):
         cached = ""
     if cached:
         return {"exists": True, "sha": cached, "source": "cache"}
+    _one = _branch_tip_single(owner, repo, ref, token, p, _rk)
+    if _one is not None:
+        return _one
     try:
         branches = _vcs_req(p, "GET",
                             _vcs_url(owner, repo, "/branches", {"per_page": 100}, p), token)
