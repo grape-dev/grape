@@ -87,6 +87,20 @@ check('信标只在半截托管/需授权行出现', function () {
   assert.ok(fn.includes('CREDENTIAL_HOST_STATUS.MISSING'), '半截托管两态布尔不漏');
 });
 
+check('凭据齐备时历史流程态不再亮信标（列表与工作台结论一致）', function () {
+  // 实测（2026-12-16 dev，managed_repos 419 行）：host_status='webhook_pending' 6 行，
+  // 其中 2 行（gitee:yang-aiwu-new/micro-svc、*-grape-e2e-verify-yaw）webhook_id>0、
+  // 三项凭据齐备、missing=[]，却在列表亮「!」，而工作台只认 webhook_state 说「Webhook 正常」。
+  const fn = funcBody(VIEW, 'isHalfHosted');
+  assert.ok(/credential_complete === true/.test(fn), '凭据齐备必须先短路');
+  const i0 = fn.indexOf('credential_complete === true');
+  const i1 = fn.indexOf('const hs = hostStatusOf(r)', i0);
+  const gate = i1 > i0 ? fn.slice(i0, i1) : fn.slice(i0);
+  assert.ok(/ADMIN_REQUIRED/.test(gate), '齐备行只保留需人工授权的终态');
+  assert.ok(!/WEBHOOK_PENDING/.test(gate), '齐备行不得再被 webhook_pending 点亮');
+  assert.ok(!/PARTIAL/.test(gate), '齐备行不得再被 partial 点亮');
+});
+
 check('设置页按缺失清单渲染', function () {
   assert.ok(/missingFields/.test(SETTINGS), '应消费 credential_missing_fields');
   assert.ok(SETTINGS.includes("t('settings.host.missing_title')"), '应显示缺失项标题');

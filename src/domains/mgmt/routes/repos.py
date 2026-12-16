@@ -86,9 +86,19 @@ REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
 #: 终态（下一步动作各自不同）——它们优先于「凭据缺失」展示。
 _HOST_STATUS_TERMINAL = ("admin_required", "repo_moved", "repo_deleted", "credential_denied")
 
+#: 「流程停在半路」的历史标记：写于当时那一步失败，成功之后没有清回去。
+#: 凭据事实齐备时它们是纯残留，直接按「完整」下发——否则列表卡亮「!」（半截托管），
+#: 工作台那侧只看 webhook_state 说「Webhook 正常」，同一行两处结论打架。
+#: 真缺 webhook 的行 missing[] 里就有 webhook，会走上面 credential_missing 分支，不丢信号。
+_HOST_STATUS_FLOW_MARKERS = ("bot_missing", "webhook_missing", "webhook_pending", "partial")
 
-def _compose_host_status(cred_missing: bool, raw_status: str) -> str:
-    """终态优先，其次凭据缺失，其余沿用托管诊断（缺字段按空串）。
+
+def _compose_host_status(credential_complete, raw_status: str) -> str:
+    """终态优先，其次凭据是否齐备，其余沿用托管诊断（缺字段按空串）。
+
+    ``credential_complete`` 为 ``None`` 表示判定不可用（读库失败），此时不改写原始诊断。
+    注意入参是**齐备**而不是兼容字段 ``credential_missing``——后者是「webhook 已建但
+    凭据不齐」的窄门控，拿它判会把「webhook 都没建」的行放过，host_status 反被清空。
 
     终态的原因与下一步动作各不相同（换管理员账号重托管 / 换新地址 / 由所有者解除 /
     重新绑定凭据），不能因为同一行恰好还缺 webhook 就被压平成 credential_missing——
@@ -97,7 +107,15 @@ def _compose_host_status(cred_missing: bool, raw_status: str) -> str:
     raw = raw_status or ""
     if raw in _HOST_STATUS_TERMINAL:
         return raw
-    return "credential_missing" if cred_missing else raw
+    if credential_complete is None:
+        return raw
+    if not credential_complete:
+        # 缺项里带具体名字的标记（webhook_missing / bot_missing）比泛化的
+        # credential_missing 更有用，保留；webhook_pending 这类「流程停在半路」
+        # 的标记说不清缺什么，统一收成 credential_missing（下一步都是去补凭据）。
+        return raw if raw in ("webhook_missing", "bot_missing") else "credential_missing"
+    # 凭据齐备：流程标记是残留，按「完整」报（以凭据事实为准，不以历史流程态为准）
+    return "" if raw in _HOST_STATUS_FLOW_MARKERS else raw
 
 
 def _apply_push_credential_health(host_status: str, health_val: str) -> str:
@@ -717,8 +735,9 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "checked_at": "", "push_credential_source": ""}
         _health_val = _health.get("push_credential_health") or ""
         _host_status = _apply_push_credential_health(
-            _compose_host_status(cred_missing,
-                                 managed_status.get(repo_key, "") if in_managed else ""),
+            _compose_host_status(
+                (_cred_out["credential_complete"] if _cred_out else None),
+                managed_status.get(repo_key, "") if in_managed else ""),
             _health_val)
         repo_org_id = managed_org.get(repo_key, "")
 
@@ -3948,7 +3967,7 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
             # 出参映射走 user_db.credential_state_fields（三接口单一实现）
             _flags = user_db.credential_state_fields(_st)
             _flags["host_status"] = _compose_host_status(
-                _flags["credential_missing"], r.get("host_status", ""))
+                _flags["credential_complete"], r.get("host_status", ""))
             _cred_flags[r["repo_key"]] = _flags
         else:
             # 判定不可用（rc 读失败）时回退到既有 webhook 口径，不用常量 true 冒充齐备。

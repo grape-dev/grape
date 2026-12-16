@@ -1153,6 +1153,12 @@ function isHalfHosted(r) {
   if (Array.isArray(r.missing) && r.missing.length) return true
   if (Array.isArray(r.credential_missing_fields) && r.credential_missing_fields.length) return true
   if (r.credential_missing) return true
+  // 凭据事实齐备时，托管流程的历史停留标记（webhook_pending / partial）不再点亮信标：
+  // 那只是当年那一步失败留下的标记，成功之后没清回去，与工作台「Webhook 正常」自相矛盾。
+  // 真缺 webhook 的行 missing[] 非空，上面已返回 true，信号不丢；只剩需人工授权的终态仍亮灯。
+  if (r.credential_complete === true) {
+    return hostStatusOf(r) === CREDENTIAL_HOST_STATUS.ADMIN_REQUIRED
+  }
   const hs = hostStatusOf(r)
   return hs === CREDENTIAL_HOST_STATUS.MISSING ||
     hs === CREDENTIAL_HOST_STATUS.PARTIAL ||
