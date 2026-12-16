@@ -194,23 +194,30 @@ KNOWLEDGE_CACHE_MAX = int(os.environ.get("KNOWLEDGE_CACHE_MAX", "1000"))  # 最�
 
 _sync_not_found: set[int] = set()  # sync_loop 文件不存在的记录 ID（跳过重复处理）
 
-# 单轮同步的两道预算。时间预算是主闸：本函数的 meta 租期是 600 秒，一轮跑过租期
-# 另一实例就会判本轮已死并抢跑，重复写 OBS 与库，所以预算必须与租期同量纲且留余量
-# （实测整轮 559 行 0.4 秒，480 秒只在积压量级远超当前时才会触发）。页数上限是防
-# 死循环的兜底：分页游标必须逐行推进，任何「跳过本行」的分支若绕过游标赋值，同一批
-# 500 行会被无限重扫、每行每轮各进一次进程全局 db_lock（实测把 mgmt 锁占用推到 100%，
-# 76 次/秒进锁、91.7% 线程采样停在本函数，全站页面一起排队）。
+# 单轮同步的预算。时间预算是主闸：本函数的 meta 租期是 _SYNC_LOCK_TIMEOUT，一轮跑过租期
+# 另一实例就会判本轮已死并抢跑、重复写 OBS 与库，所以预算必须与租期同量纲且留余量。
+# 页数上限是防死循环的兜底：分页游标必须逐行推进，任何「跳过本行」的分支若绕过游标赋值，
+# 同一批 500 行会被无限重扫、每行每轮各进一次进程全局 db_lock（实测把 mgmt 锁占用推到
+# 100%，76 次/秒进锁、91.7% 线程采样停在本函数，全站页面一起排队）。
+#
+# 取值依据（本项目实测）：一轮 559 行 = 2 页、0.4 秒；待同步的就是这批文件名已不存在的
+# 存量记录，不随业务增长。故 400 页（20 万行）是现实积压的 300 倍余量；上界 2000 页仍在
+# 「一页数十毫秒」的量级内。时间预算取租期减 120 秒，上界为租期减 60 秒。
 _SYNC_LOCK_TIMEOUT = 600  # 一轮同步的租期：超过它另一实例可判定本轮已死并接手
 _SYNC_MAX_SECONDS = env_int(
     "KNOWLEDGE_SYNC_MAX_SECONDS", _SYNC_LOCK_TIMEOUT - 120, minimum=1,
     maximum=_SYNC_LOCK_TIMEOUT - 60,
     why="单轮预算必须小于同步租期，否则另一实例会判本轮已死并抢跑、重复写 OBS 与库")
 _SYNC_MAX_PAGES = env_int(
-    "KNOWLEDGE_SYNC_MAX_PAGES", 400, minimum=1,
+    "KNOWLEDGE_SYNC_MAX_PAGES", 400, minimum=1, maximum=2000,
     why="防死循环兜底：分页游标漏推进时单轮多翻几页即收尾，不跨轮累积（每页 500 行）")
-# 跳过集容量：只存文件名已不存在、无法同步的记录，按当前存量（数百行）取两个数量级余量。
-_SYNC_NOT_FOUND_MAX = env_int("KNOWLEDGE_SYNC_NOT_FOUND_MAX", 20000, minimum=100)
-# 每轮逐条打印 not-found 明细的条数上限，其余并入轮末汇总。
+# 跳过集只装文件名已不存在、无法同步的记录（实测存量数百行），取两个数量级余量；
+# 上界限单进程内存，避免运维把这道闸调到失去防护的量级。
+_SYNC_NOT_FOUND_MAX = env_int(
+    "KNOWLEDGE_SYNC_NOT_FOUND_MAX", 20000, minimum=100, maximum=200000,
+    why="跳过集是常驻内存集合，上界按单进程可接受增长量给出")
+# 每轮逐条打印 not-found 明细的条数上限。轮末有 not_found 汇总计数，明细只需够定位
+# 「哪一批文件名丢了」；实测存量 559 条全部不可达，逐条打印会刷满整轮日志。
 _SYNC_NOT_FOUND_LOG_SAMPLE = 5
 
 def read_with_cache(storage_key: str, db_hash: str) -> str | None:
@@ -978,6 +985,7 @@ def _knowledge_sync_pass(storage):
     cursor = 0
     _deadline = _t0 + _SYNC_MAX_SECONDS
     _stopped_at = ""
+    _pages_done = 0
     for _page in range(_SYNC_MAX_PAGES):
         if time.time() >= _deadline:
             _stopped_at = f"time budget {_SYNC_MAX_SECONDS}s"
@@ -992,7 +1000,11 @@ def _knowledge_sync_pass(storage):
             _scanned += len(rows)
         if not rows:
             break
-        for row in rows:
+        _budget_hit = False
+        for _idx, row in enumerate(rows):
+            if _idx and _idx % 64 == 0 and time.time() >= _deadline:
+                _budget_hit = True
+                break
             rid, file_path, scope, repo_key, agent_type, issue_num = row
             cursor = rid
             if rid in _sync_not_found:
@@ -1067,6 +1079,10 @@ def _knowledge_sync_pass(storage):
             except Exception as e:
                 _failed += 1
                 log.warning(f"[knowledge] sync failed id={rid}: {e}")
+        _pages_done += 1
+        if _budget_hit:
+            _stopped_at = f"time budget {_SYNC_MAX_SECONDS}s"
+            break
         if len(rows) < 500:
             break
     else:
@@ -1084,11 +1100,11 @@ def _knowledge_sync_pass(storage):
         # 不 return——继续每小时检查新增的 obs_key 为空的记录
     # 补扫本地 project-info 基线文件（OBS 代码之前 onboard 的 repo 没有 DB baseline 记录）
     try:
-        _sync_baseline_files()
+        _sync_baseline_files(_deadline)
     except Exception as e:
         log.error(f"[knowledge] sync baseline files error: {e}")
     log.info(f"[knowledge] sync pass done in {time.time() - _t0:.1f}s "
-             f"pages={_page + 1} scanned={_scanned} synced={_synced} "
+             f"pages={_pages_done} scanned={_scanned} synced={_synced} "
              f"failed={_failed} not_found={_not_found} remaining={remaining}")
     # Issue #103：清理 7 天前的 failed 队列记录
     try:
@@ -1148,8 +1164,11 @@ async def knowledge_sync_loop():
             await asyncio.to_thread(set_meta_value, SYNC_LOCK_KEY, "")
         await asyncio.sleep(3600)
 
-def _sync_baseline_files():
+def _sync_baseline_files(deadline: float | None = None):
     """扫描本地 project-info 目录，把缺失的 baseline 文件写入 OBS + DB。
+
+    deadline：本轮的绝对截止时刻（time.time() 口径）。基线补扫与分页补同步共用同一轮
+    预算——它逐 repo 抢锁并写 OBS，仓库多时同样能把一轮拖过同步租期。
 
     从 managed_repos 表获取项目列表，检查每个项目的 project-info 目录下
     3 个基线文件（project-graph.md / project-capabilities.md / .metadata.json）
@@ -1173,6 +1192,10 @@ def _sync_baseline_files():
         rows = db.cursor().execute("SELECT repo_key FROM managed_repos").fetchall()
 
     for (repo_key,) in rows:
+        if deadline is not None and time.time() >= deadline:
+            log.warning("[knowledge] baseline sync stopped at the pass deadline; "
+                        "remaining repos continue next round")
+            break
         # per-repo 锁：同 repo 串行，不同 repo 并行
         _repo_lock = f"project_info_build:{_hl.md5(repo_key.encode()).hexdigest()[:16]}"
         if not acquire_lock(_repo_lock, ttl=300):
