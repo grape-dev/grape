@@ -1,0 +1,290 @@
+"""Issue #7112：编码工作区 pre-push 环境依赖探测与可降级门禁。
+
+背景（后台反馈 42954/42991/42999 聚合）：coding worktree 的 pre-push 会执行目标仓库
+自带的钩子（安装时保留为 ``pre-push.grape-local``，如 ``pnpm verify:fast``），它依赖
+本机 pnpm / PostgreSQL / 数据库凭据。工作区缺依赖时钩子必然失败，改动前门禁原样硬失败
+→ Agent 无法推送交付。
+
+覆盖（走真实安装出来的钩子脚本，不是只测函数）：
+- 三类缺失（缺 pnpm / 缺 PostgreSQL / 缺数据库凭据）不再硬拦，诊断给「缺什么 + 怎么补 +
+  降级后失去什么」，降级事实回写 env_degrade，分支守卫仍照常执行；
+- 依赖齐全时行为与改动前一致：钩子失败仍硬失败（真实代码/测试失败不放过）；
+- 严格模式 ``GRAPE_PRE_PUSH_ENV_STRICT=1`` 恢复硬失败语义；
+- 依赖齐全、或依赖缺失但钩子自己通过时，都不产生降级记录（避免无差别丢掉本地检查）。
+"""
+import importlib
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from src.domains.runtime.engine import branch_guard as bg
+from src.domains.runtime.engine import dependency_check as dep
+
+REPO_KEY = "gitcode:owner/repo"
+REF_LINE = "refs/heads/feat/x abc123 refs/heads/feat/x 000\n"
+# 确定不可达的本地端口（127.0.0.1:1 无监听；不依赖「先 bind 再关」的竞态）。
+CLOSED_PG_PORT = 1
+
+
+def _fake_guard(root, marker, rc=0):
+    """部署态假守卫：门禁子模式委托真实实现，hook_main 只留可观测 marker。
+
+    真守卫会做租约/漂移/PR 查询（依赖 DB 与远端），与本 Issue 关注的门禁分流无关；
+    probe/degrade 两个子模式必须走真实实现，否则测的还是测试自己的逻辑。
+    """
+    real_root = bg._hook_root()
+    real_path = bg._hook_module_path()
+    module = Path(root) / "src" / "domains" / "runtime" / "engine" / "branch_guard.py"
+    module.parent.mkdir(parents=True)
+    for rel in ("", "domains", "domains/runtime", "domains/runtime/engine"):
+        (Path(root) / "src" / rel / "__init__.py").write_text("", encoding="utf-8")
+    module.write_text(
+        "import importlib.util, sys\n"
+        f"sys.path.insert(0, {real_root!r})\n"
+        f"_spec = importlib.util.spec_from_file_location('real_branch_guard', {real_path!r})\n"
+        "_real = importlib.util.module_from_spec(_spec)\n"
+        "_spec.loader.exec_module(_real)\n"
+        "\n"
+        "def pre_push_env_probe_main(argv=None):\n"
+        "    return _real.pre_push_env_probe_main(argv)\n"
+        "\n"
+        "def pre_push_env_degrade_main(argv=None):\n"
+        "    return _real.pre_push_env_degrade_main(argv)\n"
+        "\n"
+        "def hook_main(argv=None):\n"
+        f"    print('guard-ran={marker}', file=sys.stderr)\n"
+        f"    return {rc}\n",
+        encoding="utf-8")
+    return Path(root)
+
+
+def _bin_dir(tmp_path, pnpm=True):
+    """只含钩子 shell 层必需工具（+可选假 pnpm）的 PATH，保证探测结果确定。"""
+    bindir = Path(tmp_path) / "bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    for name in ("cat", "mktemp", "dirname", "rm", "git"):
+        target = shutil.which(name)
+        assert target, name
+        (bindir / name).symlink_to(target)
+    if pnpm:
+        pnpm_bin = bindir / "pnpm"
+        pnpm_bin.write_text("#!/bin/sh\necho 10.4.0\n", encoding="utf-8")
+        pnpm_bin.chmod(0o755)
+    return bindir
+
+
+def _hook_env(bindir, pg_port=CLOSED_PG_PORT, creds=False, strict=False):
+    """钩子执行环境：从零构造（不继承 runner 的 DATABASE_URL/PGHOST 等，避免串味）。"""
+    env = {
+        "PATH": str(bindir),
+        "HOME": os.environ.get("HOME", "/root"),
+        "GRAPE_PYTHON": sys.executable,
+        "GRAPE_PG_HOST": "127.0.0.1",
+        "GRAPE_PG_PORT": str(pg_port),
+    }
+    if creds:
+        env["DATABASE_URL"] = f"postgres://grape:secret@127.0.0.1:{pg_port}/grape"
+    if strict:
+        env[dep.PRE_PUSH_ENV_STRICT_ENV] = "1"
+    return env
+
+
+def _install(tmp_path, monkeypatch, local_body, marker_name):
+    deployed = _fake_guard(Path(tmp_path) / "deployed", "deployed")
+    repo = Path(tmp_path) / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+    monkeypatch.setattr(bg, "_hook_root", lambda: str(deployed))
+    assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
+    hooks = Path(bg._hooks_dir(str(repo)))
+    local = hooks / "pre-push.grape-local"
+    local.write_text(local_body.replace("{MARKER}", str(Path(tmp_path) / marker_name)),
+                     encoding="utf-8")
+    local.chmod(0o755)
+    return repo, str(hooks / "pre-push")
+
+
+_FAILING_LOCAL_HOOK = (
+    "#!/bin/sh\n"
+    'echo ran > "{MARKER}"\n'
+    "echo 'pnpm verify:fast: connection refused to database' >&2\n"
+    "exit 3\n")
+_PASSING_LOCAL_HOOK = "#!/bin/sh\n" 'echo ran > "{MARKER}"\n' "exit 0\n"
+
+
+def _run(hook, repo, env):
+    return subprocess.run(["/bin/sh", hook, "origin", "url"], check=False,
+                          input=REF_LINE, text=True, capture_output=True,
+                          env=env, cwd=str(repo))
+
+
+@pytest.fixture
+def pg_listener():
+    """可连接的本地端口（冒充已就绪的 PostgreSQL 实例）。"""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(8)
+    try:
+        yield sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+# ===================== 三类缺失：降级 + 诊断 + env_degrade =====================
+
+def test_missing_pnpm_degrades_and_records_env_degrade(tmp_path, monkeypatch):
+    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "pnpm-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=False))
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert (Path(tmp_path) / "pnpm-ran.txt").read_text().strip() == "ran"
+    assert "skipped_env_missing" in r.stderr
+    assert "缺什么" in r.stderr and "怎么补" in r.stderr and "降级后失去什么" in r.stderr
+    assert "pnpm_missing" in r.stderr
+    assert f"{dep.ENV_DEGRADE_ERROR_CODE}：reasons=" in r.stderr
+    # 子项降级只针对环境依赖的本地钩子：分支守卫照常执行。
+    assert "guard-ran=deployed" in r.stderr
+    # 本地钩子自己的失败输出必须留在用户可见通道里，不因降级被吞。
+    assert "connection refused to database" in r.stderr
+
+
+def test_missing_postgres_degrades_without_credential_noise(tmp_path, monkeypatch):
+    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "pg-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=True), pg_port=CLOSED_PG_PORT)
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert "postgres_missing" in r.stderr
+    # 服务都不可达时无法区分「没凭据」与「没库」，不得把后者误报成凭据缺失。
+    assert "db_credential_missing" not in r.stderr
+    assert "guard-ran=deployed" in r.stderr
+
+
+def test_missing_db_credential_degrades_when_server_reachable(tmp_path, monkeypatch,
+                                                             pg_listener):
+    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "cred-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=True), pg_port=pg_listener)
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert "db_credential_missing" in r.stderr
+    assert "DATABASE_URL" in r.stderr
+    assert "guard-ran=deployed" in r.stderr
+
+
+# ===================== 严格模式 / 真实失败 / 齐全回归 =====================
+
+def test_strict_mode_restores_hard_failure(tmp_path, monkeypatch):
+    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "strict-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=False), strict=True)
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 3, r.stderr
+    assert "严格模式" in r.stderr and "skipped_env_missing" in r.stderr
+    # 严格模式阻断发生在本地钩子之后：守卫不再执行，也不写降级记录。
+    assert "guard-ran=deployed" not in r.stderr
+    assert f"{dep.ENV_DEGRADE_ERROR_CODE}：reasons=" not in r.stderr
+
+
+def test_code_failure_still_hard_fails_when_dependencies_present(tmp_path, monkeypatch,
+                                                               pg_listener):
+    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "full-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=True), pg_port=pg_listener, creds=True)
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 3, r.stderr
+    assert "pre-push-env" not in r.stderr
+    assert "guard-ran=deployed" not in r.stderr
+
+
+def test_dependencies_present_and_hook_passes_keeps_previous_behavior(tmp_path, monkeypatch,
+                                                                     pg_listener):
+    repo, hook = _install(tmp_path, monkeypatch, _PASSING_LOCAL_HOOK, "pass-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=True), pg_port=pg_listener, creds=True)
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert (Path(tmp_path) / "pass-ran.txt").read_text().strip() == "ran"
+    assert "pre-push-env" not in r.stderr
+    assert "guard-ran=deployed" in r.stderr
+
+
+def test_env_missing_with_passing_hook_records_no_degrade(tmp_path, monkeypatch):
+    """探测只给失败归因，不做执行前跳过：钩子自己通过时不得记降级。"""
+    repo, hook = _install(tmp_path, monkeypatch, _PASSING_LOCAL_HOOK, "quiet-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=False))
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert (Path(tmp_path) / "quiet-ran.txt").read_text().strip() == "ran"
+    assert "skipped_env_missing" not in r.stderr
+    assert f"{dep.ENV_DEGRADE_ERROR_CODE}：reasons=" not in r.stderr
+
+
+# ===================== 探测自身分支 / env_degrade 落库 =====================
+
+def test_probe_reports_broken_pnpm_as_missing():
+    """pnpm 在 PATH 里但 `pnpm --version` 失败（Node 版本/安装损坏）同样算缺失。"""
+    ok, missing, hint = dep.probe_pre_push_dependencies(
+        env={"DATABASE_URL": "postgres://u:p@127.0.0.1:5432/grape"},
+        which=lambda name: "/usr/bin/pnpm" if name == "pnpm" else "",
+        run=lambda argv, timeout: (False, "'node': command not found"),
+        tcp=lambda host, port, timeout: True)
+
+    assert ok is False
+    assert [m["code"] for m in missing] == [dep.PRE_PUSH_REASON_PNPM_MISSING]
+    assert "node" in missing[0]["detail"]
+    assert "pnpm" in hint
+
+
+def test_record_env_degrade_writes_task_diagnostic_slot(monkeypatch):
+    """降级事实写进 agent_tasks.errors 诊断槽（同 error_code 幂等覆盖）。"""
+    from src.domains.runtime.engine import env_extra_security as ees
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE agent_tasks (id TEXT PRIMARY KEY, errors TEXT)")
+    conn.execute("INSERT INTO agent_tasks VALUES (?, ?)",
+                 ("t-7112", '[{"error_code": "other", "message": "keep me"}]'))
+    conn.commit()
+
+    class _Ctx:
+        def __enter__(self):
+            return conn
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(ees, "runtime_agent_tasks_write", lambda: _Ctx())
+    monkeypatch.setattr(ees, "_nested_under_process_db_lock", lambda: False)
+    missing = [{"code": dep.PRE_PUSH_REASON_PNPM_MISSING, "detail": "no pnpm"}]
+
+    entry = dep.record_env_degrade(missing, repo_key=REPO_KEY, task_id="t-7112",
+                                   hook_exit_code=3)
+
+    rows = importlib.import_module("json").loads(
+        conn.execute("SELECT errors FROM agent_tasks WHERE id='t-7112'").fetchone()[0])
+    assert entry["error_code"] == dep.ENV_DEGRADE_ERROR_CODE
+    assert entry["reasons"] == [dep.PRE_PUSH_REASON_PNPM_MISSING]
+    assert entry["sub_item"] == dep.PRE_PUSH_SUB_ITEM
+    assert entry["hook_exit_code"] == 3
+    assert [r["error_code"] for r in rows] == ["other", dep.ENV_DEGRADE_ERROR_CODE]
+    # 第二次同 error_code 覆盖，不累积成两条 env_degrade。
+    dep.record_env_degrade(missing, repo_key=REPO_KEY, task_id="t-7112", hook_exit_code=4)
+    rows2 = importlib.import_module("json").loads(
+        conn.execute("SELECT errors FROM agent_tasks WHERE id='t-7112'").fetchone()[0])
+    assert [r["error_code"] for r in rows2] == ["other", dep.ENV_DEGRADE_ERROR_CODE]
+    assert rows2[-1]["hook_exit_code"] == 4
