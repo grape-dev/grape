@@ -169,16 +169,18 @@ def test_stream_endpoint_masks_legacy_rows():
 def test_info_endpoint_masks_legacy_coverage_keys():
     u, token = _create_reader_token()
     prompt = (f"token={SECRET} pass=SuperSecret123 pw=AnotherSecret1 "
-              f"passphrase=PassPhraseValue webhook_token={WEBHOOK_TOKEN}")
+              f"passphrase=PassPhraseValue webhook_token={WEBHOOK_TOKEN} "
+              f"env AK=ak1234567890abcdef SK=sk1234567890abcdef")
     _make_task(user_id=str(u["id"]), prompt=prompt)
 
     r = _client().get(f"/api/task-logs/{TASK_ID}/info", headers=_auth_headers(token))
     assert r.status_code == 200
     masked = r.json()["prompt"]
     for secret in (SECRET, "SuperSecret123", "AnotherSecret1",
-                   "PassPhraseValue", WEBHOOK_TOKEN):
+                   "PassPhraseValue", WEBHOOK_TOKEN,
+                   "ak1234567890abcdef", "sk1234567890abcdef"):
         assert secret not in masked
-    assert masked.count("[REDACTED]") == 5
+    assert masked.count("[REDACTED]") == 7
     assert r.json()["prompt_full_length"] == len(prompt)
 
 

@@ -8,6 +8,9 @@ from typing import Sequence
 log = logging.getLogger("devops-bot")
 
 _PLACEHOLDER = "[REDACTED]"
+# 已脱敏的值原样跳过：写侧可能收到 executor 先脱敏过的文本，再次掩码必须幂等，
+# 否则占位串被当成新明文改写。
+_PLACEHOLDERS = frozenset({_PLACEHOLDER, "***REDACTED***"})
 _MAX_INPUT_LEN = 1_000_000
 
 
@@ -15,14 +18,19 @@ def mask_secret_value(value: str) -> str:
     """长度保留掩码：首尾各留 4 字符，中间等量星号。
 
     日志链路用它可以原位回显（前端按长度渲染、人工可辨认首尾）；
-    非日志链路仍用占位串 ``[REDACTED]``。
+    非日志链路仍用占位串 ``[REDACTED]``。已是占位串的值原样返回，保证重复掩码不变形。
     """
     s = str(value or "")
+    if s.strip("\"'") in _PLACEHOLDERS:
+        return s
     n = len(s)
     if n < 12:
         return "*" * n
     return s[:4] + "*" * (n - 8) + s[-4:]
 
+
+def _is_placeholder(value: str) -> bool:
+    return str(value or "").strip("\"'") in _PLACEHOLDERS
 
 
 # 凭据键名模式，来源为 credential-filter.json 的敏感子串与 OAuth 客户端字段。
@@ -52,6 +60,8 @@ class _SensitivePatterns:
     AWS_SK: re.Pattern = re.compile(
         r'(?i)aws_secret(?:_access)?_key["\s:=]+([A-Za-z0-9/+=]{40})')
     HUAWEI_AK: re.Pattern = re.compile(r'\bHPUA[A-Z0-9]{16,20}\b')
+    # 华为云等 env_extra 展开的 ak/sk 形态：前缀保留，值部分掩码。
+    AKSK: re.Pattern = re.compile(r'\b(?:ak|sk)(?P<v>[a-z0-9]{16,})\b', re.IGNORECASE)
     PRIVATE_KEY: re.Pattern = re.compile(
         r'-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY-----')
     JWT: re.Pattern = re.compile(
@@ -93,6 +103,7 @@ _PATTERN_MAP: list[tuple[re.Pattern, str, str]] = [
     (_SensitivePatterns.AWS_AK, "aws_ak", "high"),
     (_SensitivePatterns.AWS_SK, "aws_sk", "high"),
     (_SensitivePatterns.HUAWEI_AK, "huawei_ak", "high"),
+    (_SensitivePatterns.AKSK, "aksk", "high"),
     (_SensitivePatterns.GITCODE_PAT, "gitcode_pat", "high"),
     (_SensitivePatterns.JWT, "jwt", "medium"),
     (_SensitivePatterns.DB_CONN, "db_connection", "high"),
@@ -105,25 +116,22 @@ _PATTERN_MAP: list[tuple[re.Pattern, str, str]] = [
 ]
 
 
+def _match_span(m: re.Match) -> tuple[int, int, str | None]:
+    """命中里要被掩码的值区间：优先命名组 ``v``，其次捕获组，否则整段。"""
+    if "v" in m.re.groupindex and m.group("v") is not None:
+        return m.start("v"), m.end("v"), m.group("v")
+    if m.groups() and m.group(1) is not None:
+        return m.start(1), m.end(1), m.group(1)
+    return m.start(), m.end(), m.group(0)
+
+
 def _mask_match(m: re.Match) -> str:
-    """掩码一次命中的值：优先命名组 ``v``（键名与分隔符原样保留），
-    没有时取捕获组，无捕获组则整段掩码；保留命中值的长度与首尾各 4 字符。
-    """
-    group_name = "v" if "v" in m.re.groupindex else None
-    if group_name is not None and m.group(group_name) is not None:
-        start, end = m.start(group_name), m.end(group_name)
-        val = m.group(group_name)
-    elif m.groups() and m.group(1) is not None:
-        start, end = m.start(1), m.end(1)
-        val = m.group(1)
-    else:
-        start, end = m.start(), m.end()
-        val = m.group(0)
+    """掩码一次命中的值：键名与分隔符原样保留，保留命中值的长度与首尾各 4 字符。"""
+    start, end, val = _match_span(m)
     whole = m.group(0)
     offset = m.start()
     return (whole[:start - offset] + mask_secret_value(val)
             + whole[end - offset:])
-
 
 
 @dataclass
@@ -131,7 +139,6 @@ class RedactResult:
     text: str
     redacted_count: int = 0
     matches: list[dict] = field(default_factory=list)
-
 
 
 class RedactEngine:
@@ -194,6 +201,8 @@ class RedactEngine:
 
                     def _sub(m, _type=type_name):
                         nonlocal count
+                        if _is_placeholder(_match_span(m)[2]):
+                            return m.group(0)
                         count += 1
                         return _mask_match(m)
 
@@ -244,7 +253,6 @@ class RedactEngine:
     @property
     def masking(self) -> bool:
         return self._mask
-
 
 
 class NullRedactEngine:
