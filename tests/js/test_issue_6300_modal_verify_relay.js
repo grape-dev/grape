@@ -26,9 +26,11 @@ const path = require('path');
 
 const APP = path.join(__dirname, '..', '..', 'src', 'api', 'frontend', 'shell', 'js', 'app.js');
 const RELAY = path.join(__dirname, '..', '..', 'src', 'api', 'frontend', 'shell', 'oauth-popup-callback.html');
+const VUE = path.join(__dirname, '..', '..', 'src', 'api', 'frontend', 'app', 'src', 'pages', 'BetaApply.vue');
 
 const app = fs.readFileSync(APP, 'utf8');
 const relay = fs.readFileSync(RELAY, 'utf8');
+const vue = fs.readFileSync(VUE, 'utf8');
 
 let checks = 0;
 function ok(name, cond) {
@@ -39,7 +41,7 @@ function ok(name, cond) {
 // 1. 弹窗发起：popup=true + named window + 无 noopener
 ok('verify 发起带 popup=true', /mode=verify&popup=true/.test(app));
 ok('verify 弹窗用命名窗 baVerifyOAuth', /window\.open\([^)]*'baVerifyOAuth'/.test(app));
-// 参数级断言（CS8-03）：对 window.open 调用的实参整体解析，单行/跨行都能抓到
+// 参数级断言：解析每个 window.open 调用的实参，单行/跨行写法都覆盖
 const openCall = app.match(/window\.open\(([^)]*)\)/g) || [];
 const verifyOpen = openCall.map(c => c.replace(/\s+/g, ' ')).filter(c => c.includes('baVerifyOAuth'));
 ok('verify 弹窗是 named window', verifyOpen.length === 1);
@@ -65,5 +67,11 @@ ok('中继页 verify 分支不再 safeDecode（单次编码口径）', !/safeDec
 
 // 6. 提交体带 verifyToken
 ok('submitBetaApply 带 verifyToken', /verifyToken: _baVerifyToken \|\| ''/.test(app));
+
+// 7. SPA 申请页的 B 档取身份路径：token 来源 + Bearer 头 + Response 契约
+ok('B 档 token 取自 localStorage', /localStorage\.getItem\('token'\)/.test(vue));
+ok('B 档请求带 Authorization Bearer', /'Authorization': 'Bearer ' \+ token/.test(vue));
+ok('B 档消费走 r.ok 单一 Response 契约', /if \(r\.ok\) \{[\s\S]{0,80}r\.json\(\)/.test(vue));
+ok('B 档不再引用不存在的 window.API 桥', !/window\.API/.test(vue));
 
 console.log(`test_issue_6300_modal_verify_relay: ${checks} checks passed`);

@@ -267,7 +267,7 @@ class TestSubmitEndpointContract:
 
 
 class TestRegressionGuardsCS8:
-    """审查 CS8-02：三条新分支的可失败护栏（改回即红）。
+    """三条新分支的可失败护栏：
 
     - crypto_unavailable → 503（改回 400 即红）
     - 单次性作废与邮箱策略解耦（挪回邮箱分支即红）

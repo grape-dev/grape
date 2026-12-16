@@ -4150,8 +4150,9 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
             # 审查 F4：VERIFY_RESULTS 只声明 expired/reused/invalid/mismatch；标签
             # 取值必须落在枚举内，否则以枚举为口径的看板/告警漏计攻击面。
             if v_reason == "crypto_unavailable":
-                # 独立标签：基础设施故障（密钥缺失）≠ Admin Console 未配置
-                #（not_configured），混记会把运维排查引向错误方向（审查 Informational）。
+                # 基础设施故障（加密密钥缺失）与配置缺失（Admin Console 未
+                # 配置）是两类故障，混一个标签会误导运维排查方向。
+                #（not_configured），混记会把运维排查引向错误方向。
                 ba_metrics.record_verify("invalid")
                 ba_metrics.record_submit("crypto_unavailable")
                 raise HTTPException(status_code=503, detail={

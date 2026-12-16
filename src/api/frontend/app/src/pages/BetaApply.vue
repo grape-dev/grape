@@ -627,19 +627,17 @@ onMounted(async () => {
   } catch (e) {
     /* ignore */
   }
-  // B 档取已绑定身份：带 Bearer 的同源请求。申请页入口只加载 main.js（无
-// shell api.js，window.API 不存在——前一轮误以为桥可用，A9 复审指出两处
-// 独立缺陷：桥不存在 + 契约错配）。登录态 token 与主应用同源共享于
-// localStorage('token')；未登录无 token → 401 → 静默走手填，语义不变。
-async function _verifiedIdentities() {
-  let token = ''
-  try { token = localStorage.getItem('token') || '' } catch (e) { /* 私隐模式等 */ }
-  const r = await fetch('/api/auth/beta-apply/verified-identities', {
-    headers: token ? { 'Authorization': 'Bearer ' + token } : {},
-  })
-  return r
-}
-const params = new URLSearchParams(window.location.search)
+    // B 档取已绑定身份：申请页入口只加载 main.js，无 shell 的 api.js——
+  // 登录态 token 取主应用同源共享的 localStorage('token')，以 Bearer 头
+  // 同源请求；未登录无 token → 401 → 静默降级手填路径（与匿名语义一致）。
+  async function _verifiedIdentities() {
+    let token = ''
+    try { token = localStorage.getItem('token') || '' } catch (e) { /* 私隐模式 */ }
+    return fetch('/api/auth/beta-apply/verified-identities', {
+      headers: token ? { 'Authorization': 'Bearer ' + token } : {},
+    })
+  }
+  const params = new URLSearchParams(window.location.search)
   const platform = params.get('platform')
   // Issue #6300 A 档：OAuth verify 回调带核验凭据（verify_token + verify_login）
   const vTok = params.get('verify_token')
