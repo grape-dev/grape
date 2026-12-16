@@ -271,7 +271,9 @@
         </div>
         <AdminChannels v-if="view === 'channels'" :api="api" class="ct" />
         <AdminPlatforms v-if="view === 'platforms'" :api="api" class="ct" />
-        <AdminAuthz v-if="view === 'authz'" :api="api" :t="t" class="ct" />
+        <div v-if="view === 'authz'" class="ct">
+          <AdminAuthz :api="api" :t="t" />
+        </div>
         <div v-if="view === 'cfg'" class="ct">
           <div class="card">
             <div class="card-h">
