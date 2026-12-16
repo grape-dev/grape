@@ -63,6 +63,15 @@ def test_node_without_skill_id_clears_borrowed_id():
     assert out["skill_id"] == 0
 
 
+def test_same_name_different_id_still_follows_node_binding():
+    # A caller can pair the node's name with another skill's id. Comparing
+    # names only would let that pair through, so the node id must win even
+    # when the names match.
+    out = _emit(NODE, BOUND_NAME, NAMED_ID)
+    assert out["skill"] == BOUND_NAME
+    assert out["skill_id"] == 11
+
+
 def test_node_without_skill_keeps_explicit_target():
     # A node with no skill (prompt-only) has the explicit target as its only
     # source; dispatch must not clear it.
@@ -70,3 +79,53 @@ def test_node_without_skill_keeps_explicit_target():
     out = _emit(node, NAMED_NAME, NAMED_ID)
     assert out["skill"] == NAMED_NAME
     assert out["skill_id"] == NAMED_ID
+
+
+def _dispatch_listeners(mode_fn, node, skill_name, skill_id):
+    """Run one serial/parallel dispatch and capture every enqueue call."""
+    calls = []
+
+    async def _enqueue(*args):
+        (repo_key, seq, agent_type, skill, evt, runtime_id, issue_id, pool_tag,
+         sid, spath) = args
+        calls.append({"tag": agent_type, "skill": skill, "skill_id": sid,
+                      "skill_path": spath})
+        return {"ok": True}
+
+    class _Bus:
+        async def emit(self, *a, **k):
+            return None
+
+    original_bus, original_enqueue = pe._bus, pe._enqueue_lock_aware
+    pe._bus, pe._enqueue_lock_aware = _Bus(), _enqueue
+    try:
+        asyncio.run(mode_fn(node, "gitcode:example/demo", "#1", 1, {},
+                            skill_name, skill_id, NAMED_NAME, 0, "n"))
+    finally:
+        pe._bus, pe._enqueue_lock_aware = original_bus, original_enqueue
+    return calls
+
+
+LISTENER_NODE = {"id": "n", "tag": "n", "mode": "serial", "listeners": [
+    {"tag": "sre", "skill": "listener-skill"},
+    {"tag": "qa", "skill": "listener-skill-2", "skill_id": 33},
+]}
+
+
+def test_serial_listeners_use_their_own_binding():
+    # Each listener must be enqueued with its own skill and id, not the id the
+    # handoff carried (Issue #887 shape in serial mode).
+    calls = _dispatch_listeners(pe._dispatch_serial, LISTENER_NODE,
+                                NAMED_NAME, NAMED_ID)
+    assert [(c["tag"], c["skill"], c["skill_id"]) for c in calls] == [
+        ("sre", "listener-skill", 0),
+        ("qa", "listener-skill-2", 33),
+    ]
+
+
+def test_parallel_listeners_use_their_own_binding():
+    calls = _dispatch_listeners(pe._dispatch_parallel, LISTENER_NODE,
+                                NAMED_NAME, NAMED_ID)
+    got = sorted((c["tag"], c["skill"], c["skill_id"]) for c in calls)
+    assert got == [("qa", "listener-skill-2", 33),
+                   ("sre", "listener-skill", 0)]
