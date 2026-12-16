@@ -184,11 +184,10 @@
           <div class="cd">
             <div class="cd-h"><h2>API Key 列表</h2></div>
             <table class="tbl">
-              <thead><tr><th>Key</th><th>名称</th><th>授权范围</th><th>创建时间</th><th>操作</th></tr></thead>
+              <thead><tr><th>名称</th><th>授权范围</th><th>创建时间</th><th>操作</th></tr></thead>
               <tbody>
                 <tr v-for="k in tokens" :key="k.id">
-                  <td><code>#{{ k.id }}</code></td>
-                  <td>{{ k.name || '' }}</td>
+                  <td>{{ k.name || '未命名' }}</td>
                   <td>
                     <span v-for="s in keyScopes[k.id] || []" :key="s" class="perm-chip">{{ scopeLabel(s) }}</span>
                     <span v-if="!(keyScopes[k.id] || []).length" class="tx t2">未授权</span>
@@ -214,42 +213,54 @@
             <div class="srow">
               <label>API Key</label>
               <select v-model="keyId" class="ipt" @change="loadKeySelection">
-                <option v-for="k in tokens" :key="k.id" :value="String(k.id)">#{{ k.id }} {{ k.name || '' }}</option>
+                <option v-for="k in tokens" :key="k.id" :value="String(k.id)">{{ k.name || '未命名' }}</option>
               </select>
             </div>
-            <div class="srow">
-              <label>作用范围</label>
-              <select v-model="keyScopeKind" class="ipt">
-                <option value="org">本组织</option>
-                <option value="repo">指定仓库</option>
-              </select>
-              <input v-if="keyScopeKind === 'repo'" v-model.trim="keyRepo" class="ipt" list="permRepoList" placeholder="仓库名" />
+
+            <div v-for="row in keyRows" :key="row.uid" class="key-scope">
+              <div class="srow">
+                <label>组织</label>
+                <select v-model="row.org_id" class="ipt" @change="loadKeyOrgRepos(row.org_id)">
+                  <option v-for="o in orgs" :key="o.id" :value="o.id">{{ o.name || o.slug || o.id }}</option>
+                </select>
+              </div>
+              <div class="srow">
+                <label>范围</label>
+                <select v-model="row.kind" class="ipt" @change="row.repo = ''">
+                  <option value="org">组织级</option>
+                  <option value="repo">仓库级</option>
+                </select>
+                <select v-if="row.kind === 'repo'" v-model="row.repo" class="ipt">
+                  <option value="">选择仓库</option>
+                  <option v-for="repo in keyOrgRepos[row.org_id] || []" :key="repo" :value="repo">{{ repo }}</option>
+                </select>
+              </div>
+              <p class="tx t2">{{ keyRowLabel(row) }}</p>
+              <div class="perm-caps">
+                <template v-for="g in grouped(keyCapsFor(row))" :key="g.name">
+                  <div class="perm-cat">{{ g.name }}</div>
+                  <label v-for="c in g.items" :key="c.code" class="perm-cap">
+                    <input type="checkbox" :value="c.code" v-model="row.capabilities" />
+                    <span>{{ c.name_zh || c.code }}<small>{{ c.code }} · {{ c.mutating ? '写' : '读' }}</small></span>
+                  </label>
+                </template>
+              </div>
+              <div class="perm-actions">
+                <button class="bt bt-p" @click="saveKeyRow(row)">保存该范围</button>
+                <button class="bt bt-o" @click="removeKeyRow(row)">移除该范围</button>
+              </div>
             </div>
-            <p class="tx t2">{{ keyScopeLabel }}</p>
-            <div class="perm-caps">
-              <template v-for="g in grouped(keyCaps)" :key="g.name">
-                <div class="perm-cat">{{ g.name }}</div>
-                <label v-for="c in g.items" :key="c.code" class="perm-cap">
-                  <input type="checkbox" :value="c.code" v-model="keyPicked" />
-                  <span>{{ c.name_zh || c.code }}<small>{{ c.code }} · {{ c.mutating ? '写' : '读' }}</small></span>
-                </label>
-              </template>
-            </div>
+
             <div class="perm-actions">
-              <button class="bt bt-p" @click="saveKey">保存授权</button>
-              <button class="bt bt-o" :disabled="!keyId" @click="previewKey">预览影响</button>
-              <span class="tx t2">清空后保存 = 撤销该作用域授权</span>
+              <button class="bt bt-o" @click="addKeyRow">+ 添加授权范围</button>
             </div>
-            <p v-if="previewKeyResult" class="tx t2">
-              将获得 {{ previewKeyResult.added.length }} 项能力，将失去 {{ previewKeyResult.removed.length }} 项。
-            </p>
           </div>
 
           <div class="cd">
             <div class="cd-h"><h2>API Key 生效验证</h2></div>
             <div class="srow">
               <label>API Key</label>
-              <select v-model="verifyKey" class="ipt"><option v-for="k in tokens" :key="k.id" :value="String(k.id)">#{{ k.id }}</option></select>
+              <select v-model="verifyKey" class="ipt"><option v-for="k in tokens" :key="k.id" :value="String(k.id)">{{ k.name || '未命名' }}</option></select>
             </div>
             <div class="srow">
               <label>作用范围</label>
@@ -326,10 +337,9 @@ const orgVerifyRepo = ref('')
 const orgVerifyResult = ref('')
 
 const keyId = ref('')
-const keyScopeKind = ref('org')
-const keyRepo = ref('')
-const keyPicked = ref([])
-const previewKeyResult = ref(null)
+const keyRows = ref([])
+const keyOrgRepos = ref({})
+let keyRowSeq = 0
 const keyDetailId = ref('')
 const keyDetail = ref([])
 const keyScopes = ref({})
@@ -358,9 +368,6 @@ function scopeLabel(scope) {
   if (s === 'platform') return '平台级'
   return s || '未知范围'
 }
-const keyScopeLabel = computed(() => keyScopeKind.value === 'org'
-  ? '组织级 · ' + orgNameOf(orgId.value)
-  : '仓库级 · ' + (keyRepo.value || '未选择仓库') + ' · ' + orgNameOf(orgId.value))
 const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
 const grantRoles = computed(() => roles.value.filter((r) => {
   if (!r.is_system) {
@@ -374,7 +381,6 @@ function onGrantKindChange() {
   if (grantKind.value !== 'repo') grantRepo.value = ''
   if (!grantRoles.value.some((r) => r.code === grantRoleCode.value)) grantRoleCode.value = ''
 }
-const keyCaps = computed(() => caps.value.filter((c) => c.domain === keyScopeKind.value))
 const orgVerifyCaps = computed(() => caps.value.filter((c) => c.domain === orgVerifyKind.value))
 const keyVerifyCaps = computed(() => caps.value.filter((c) => c.domain === verifyKind.value))
 
@@ -654,11 +660,15 @@ async function toggleKey(id) {
   const active = (r.items || []).filter((b) => b.status === 'active')
   const uniq = [...new Set(active.map((b) => b.bundle_code))]
   const capMap = {}
-  await Promise.all(uniq.map(async (code) => {
+  await Promise.all(uniq.map(async (item) => {
+    const b = active.find((x) => x.bundle_code === item)
+    const scope = String((b && b.scope_ref) || '')
+    const left = scope.indexOf('/repo:') >= 0 ? scope.split('/repo:')[0] : scope
+    const org = left.startsWith('org:') ? left.slice(4) : orgId.value
     try {
-      const d = await call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
-      capMap[code] = d.items || []
-    } catch (e) { capMap[code] = [] }
+      const d = await call('GET', '/authz/roles/' + encodeURIComponent(item) + '/capabilities?org_id=' + encodeURIComponent(org))
+      capMap[item] = d.items || []
+    } catch (e) { capMap[item] = [] }
   }))
   keyDetail.value = active.map((b) => ({ ...b, caps: capMap[b.bundle_code] || [] }))
 }
@@ -677,38 +687,79 @@ async function loadKeyScopes(list) {
   }))
   keyScopes.value = out
 }
+function keyNewRow(org, kind) {
+  keyRowSeq += 1
+  return { uid: 'kr' + keyRowSeq, org_id: org || orgId.value, kind: kind || 'org', repo: '', capabilities: [], bundle_code: '' }
+}
+function keyRowScope(row) {
+  return row.kind === 'repo'
+    ? `org:${row.org_id}/repo:${row.repo || ''}`
+    : `org:${row.org_id}`
+}
+function keyRowLabel(row) {
+  return scopeLabel(keyRowScope(row))
+}
+function keyCapsFor(row) {
+  return caps.value.filter((c) => c.domain === row.kind)
+}
+async function loadKeyOrgRepos(org) {
+  if (!org || keyOrgRepos.value[org]) return
+  try {
+    const d = await API.get('/authz/repos?org_id=' + encodeURIComponent(org))
+    keyOrgRepos.value = { ...keyOrgRepos.value, [org]: (d.items || []).map((x) => x.repo_name || x.name || x.full_name || '').filter(Boolean) }
+  } catch (e) {
+    keyOrgRepos.value = { ...keyOrgRepos.value, [org]: [] }
+  }
+}
+function addKeyRow() {
+  const row = keyNewRow(orgId.value, 'org')
+  keyRows.value = [...keyRows.value, row]
+  loadKeyOrgRepos(row.org_id)
+}
+async function saveKeyRow(row) {
+  if (!keyId.value || !row.org_id) return
+  if (row.kind === 'repo' && !row.repo) return G.app.showToast('请选择仓库')
+  await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
+    org_id: row.org_id, scope: keyRowScope(row), capabilities: row.capabilities || [],
+  })
+  G.app.showToast('授权已保存：' + keyRowLabel(row))
+  await loadKeySelection()
+  await loadKeyScopes(tokens.value)
+}
+async function removeKeyRow(row) {
+  if (row.bundle_code) {
+    await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
+      org_id: row.org_id, scope: keyRowScope(row), capabilities: [],
+    })
+  }
+  keyRows.value = keyRows.value.filter((x) => x.uid !== row.uid)
+  await loadKeyScopes(tokens.value)
+}
 async function loadKeySelection() {
   if (!keyId.value) return
   const r = await call('GET', '/authz/bindings?subject_ref=' + encodeURIComponent('key:' + keyId.value))
   const active = (r.items || []).filter((b) => b.status === 'active')
-  const internal = active.find((b) => b.bundle_code === 'key-' + keyId.value)
-  if (!internal) { keyPicked.value = []; return }
-  const d = await call('GET', '/authz/roles/' + encodeURIComponent(internal.bundle_code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
-  keyScopeKind.value = internal.scope_ref.includes('/repo:') ? 'repo' : 'org'
-  keyRepo.value = keyScopeKind.value === 'repo' ? internal.scope_ref.split('/repo:')[1] : ''
-  keyPicked.value = (d.items || []).map((x) => x.code)
+  const rows = []
+  for (const b of active) {
+    const scope = String(b.scope_ref || '')
+    const repo = scope.indexOf('/repo:') >= 0 ? scope.split('/repo:')[1] : ''
+    const left = scope.indexOf('/repo:') >= 0 ? scope.split('/repo:')[0] : scope
+    const org = left.startsWith('org:') ? left.slice(4) : orgId.value
+    let capabilities = []
+    try {
+      const d = await call('GET', '/authz/roles/' + encodeURIComponent(b.bundle_code) + '/capabilities?org_id=' + encodeURIComponent(org))
+      capabilities = (d.items || []).map((x) => x.code)
+    } catch (e) { capabilities = [] }
+    rows.push({ ...keyNewRow(org, repo ? 'repo' : 'org'), repo, capabilities, bundle_code: b.bundle_code })
+  }
+  keyRows.value = rows.length ? rows : [keyNewRow(orgId.value, 'org')]
+  for (const row of keyRows.value) loadKeyOrgRepos(row.org_id)
 }
 function editKey(id) {
   keyEditorOpen.value = true
   keyId.value = String(id)
   setTab('personal')
   loadKeySelection()
-}
-async function previewKey() {
-  if (!keyId.value) return
-  const scope = scopeOf(keyScopeKind.value, keyRepo.value)
-  if (!scope) return
-  previewKeyResult.value = await call('POST', '/authz/simulate-key', {
-    key_id: keyId.value, scope, capabilities: keyPicked.value,
-  })
-}
-async function saveKey() {
-  if (!keyId.value) return
-  await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
-    org_id: orgId.value, scope: scopeOf(keyScopeKind.value, keyRepo.value), capabilities: keyPicked.value,
-  })
-  previewKeyResult.value = null
-  await loadOrg()
 }
 async function verify() {
   const scope = scopeOf(verifyKind.value, verifyRepo.value)
@@ -766,6 +817,7 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .perm-warn { background: rgba(220, 40, 40, .1); color: var(--r); }
 .perm-inline { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .perm-inline input { width: 14px; height: 14px; margin: 0; }
+.key-scope { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }
 .perm-kv { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; padding: 4px 0; }
 .perm-result { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); font-size: 13px; }
 .ipt { min-height: 32px; padding: 6px 10px; border: 1px solid var(--b); border-radius: 8px; background: var(--c); color: var(--t); font-size: 13px; }

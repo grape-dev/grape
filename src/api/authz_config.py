@@ -115,20 +115,36 @@ def subject_upsert(req: SubjectUpsert, user: dict = Depends(get_current_user_or_
 
 @router.put("/api-keys/{token_id}/grants")
 def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_current_user_or_api_key)):
-    """原子保存某个 API Key 在一个作用域上的能力项；空集 = 撤销。"""
+    """原子保存某个 API Key 在一个作用域上的能力项；空集 = 撤销。
+
+    每个 scope 使用独立内部 bundle（key-<token>-<scope hash>），否则同一 Key
+    在多仓库/多组织上的不同能力会互相覆盖。
+    """
     def run():
         guard_scope(user, "org.member.grant", _org(req.org_id))
         ref = f"key:{token_id}"
-        code = f"key-{token_id}"
+        import hashlib
+
+        suffix = hashlib.sha1(str(req.scope or "").encode("utf-8")).hexdigest()[:10]
+        code = f"key-{token_id}-{suffix}"
+        legacy_code = f"key-{token_id}"
         caps = [str(c) for c in (req.capabilities or []) if str(c)]
         authz_local.upsert_subject(ref, "service")
         if not caps:
-            return {"revoked": True, **authz_local.revoke(subject=ref, bundle=code, scope=req.scope,
-                                                       org_id=req.org_id)}
+            for bundle in (code, legacy_code):
+                try:
+                    authz_local.revoke(subject=ref, bundle=bundle, scope=req.scope, org_id=req.org_id)
+                except ValueError:
+                    pass
+            return {"revoked": True, "bundle": code}
         authz_local.upsert_role(code, req.org_id, {"capabilities": caps})
-        authz_local.revoke(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id)
-        granted = authz_local.grant(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id, granted_by=str(user.get("id") or ""))
-        return {"revoked": False, "granted": granted, "capabilities": caps}
+        try:
+            authz_local.revoke(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id)
+        except ValueError:
+            pass
+        granted = authz_local.grant(subject=ref, bundle=code, scope=req.scope,
+                                    org_id=req.org_id, granted_by=str(user.get("id") or ""))
+        return {"revoked": False, "granted": granted, "capabilities": caps, "bundle": code}
 
     return _run(run)
 
