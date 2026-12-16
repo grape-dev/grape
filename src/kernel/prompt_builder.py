@@ -2,7 +2,7 @@
 
 import json, os, re, sys
 
-from src.kernel.config import SKILLS_DIR, WORKSPACE_DIR, DB_PATH, resolve_official_skill_path
+from src.kernel.config import SKILLS_DIR, resolve_official_skill_path
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
 # 能力端口：kernel 不 import src.domains，域实现在装配层 src/api/contracts_wiring.py 绑定。
 from src.kernel.ports import engines as _engines
@@ -13,13 +13,11 @@ from src.kernel.ports import repos as _repos
 from src.kernel import business_api_probe_metrics as _probe_metrics
 from src.kernel.log_dedupe import WindowDeduper
 
-# 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
-
 # F1(A14): PR 订阅段标题常量 — 组装端(下方 prompt 注入)与消费端
 # (event_pipeline._pr_subscription_state 的 marker 匹配)共用同一真源,
 # 英文化改写不得再单方面改字符串。
 PR_REVIEW_TASK_TITLE = "## PR Review Task"
-_PR_SUB_PROMPT_CONTRIBUTION = "This task comes from a PR subscription scene"
+PR_SUB_PROMPT_CONTRIBUTION = "This task comes from a PR subscription scene"
 
 def _local_port() -> str:
     """本机服务端口。
@@ -647,7 +645,19 @@ _DIRECTORY_CACHE: dict = {"loaded_at": None, "data": None}
 # F2(B2): TTL 口径 — registry 为低频变更资产(随 MR 评审入库),60s 陈旧窗口是
 # "改完到生效"的可接受上限;多 worker 窗口起点不同导致的短暂不一致由 TTL 收敛。
 # 若运维要求即时生效,设 GRAPE_AGENT_REGISTRY_TTL=0(每任务直读文件)。
-_REGISTRY_LOAD_TTL = float(os.environ.get("GRAPE_AGENT_REGISTRY_TTL", "60") or 60)
+_REGISTRY_LOAD_TTL_DEFAULT = 60.0
+
+
+def _registry_load_ttl() -> float:
+    """registry 缓存 TTL(秒)。env 覆盖,非法值告警回落 60s(CS3-08)。"""
+    raw = (os.environ.get("GRAPE_AGENT_REGISTRY_TTL") or "").strip()
+    if not raw:
+        return _REGISTRY_LOAD_TTL_DEFAULT
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        _log_safe("warning", f"GRAPE_AGENT_REGISTRY_TTL invalid ({raw!r}); fallback 60s")
+        return _REGISTRY_LOAD_TTL_DEFAULT
 
 def _registry_asset_path() -> str:
     """registry.yaml 绝对路径:显式配置 > 代码树根(按 __file__ 推导,独立于 DB 路径
@@ -671,7 +681,7 @@ def _load_agent_registry() -> dict:
     now = _time.time()
     cached = _DIRECTORY_CACHE["data"]
     if cached is not None and _DIRECTORY_CACHE["loaded_at"] \
-            and now - _DIRECTORY_CACHE["loaded_at"] < _REGISTRY_LOAD_TTL:
+            and now - _DIRECTORY_CACHE["loaded_at"] < _registry_load_ttl():
         return cached
     path = _registry_asset_path()
     data: dict = {}
@@ -717,23 +727,25 @@ def _scene_nodes_for_issue(repo_key: str, issue_id: str):
             return None
         from src.api.pipeline_config import get_pipeline_config
         config = get_pipeline_config(scene_id, repo_key=repo_key) or {}
-        from src.kernel.ports import engines as _engines
-        nodes = config.get("nodes") or []
-        roles = set()
-        for n in nodes:
-            if not isinstance(n, dict) or not n.get("enabled", True):
-                continue
-            # F3(A8)+B3(架构守护 round-6): 角色口径复用平台既有实现,经
-            # kernel.ports.engines 端口访问(装配层绑定 engine_select 候选首位),
-            # kernel 不直连 src.domains。node_agent_role = id 优先、tag 兜底。
-            role = str(_engines.node_agent_role(n) or "").strip().lower()
-            if role:
-                roles.add(role)
-        return roles or None
+        nodes = [n for n in (config.get("nodes") or [])
+                 if isinstance(n, dict) and n.get("enabled", True)]
     except Exception as e:
         _log_safe("warning", f"agent directory scene resolve failed "
                              f"repo={repo_key} issue={issue_id}: {type(e).__name__}: {e}")
         return None
+    # CS3-02: 端口访问在场景读取 try 之外——装配层漏绑(PortNotBound)按端口契约
+    # 大声传播,不得折叠成「场景不可解析」;同时 F3/CS5-16 补齐:可达性集合同时
+    # 纳入 node_agent_role(id 优先)与 tag,org 场景(id=org_vod/tag=vod)命中 vod。
+    from src.kernel.ports import engines as _engines
+    roles = set()
+    for n in nodes:
+        role = str(_engines.node_agent_role(n) or "").strip().lower()
+        if role:
+            roles.add(role)
+        tag = str(n.get("tag") or "").strip().lower()
+        if tag:
+            roles.add(tag)
+    return roles or None
 
 def build_agent_directory_section(agent_type: str, repo_key: str = "",
                                   issue_id: str = "") -> str:

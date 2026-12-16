@@ -11706,7 +11706,7 @@ _PR_SUB_ISSUE_ID_RE = re.compile(r"^#?pr_\d+_")
 
 _PR_SUB_PROMPT_MARKERS = (
     "本任务来自 PR 订阅场景", "## PR 审查任务",
-    *((_pb.PR_REVIEW_TASK_TITLE, _pb._PR_SUB_PROMPT_CONTRIBUTION) if _pb is not None else ()),
+    *((_pb.PR_REVIEW_TASK_TITLE, _pb.PR_SUB_PROMPT_CONTRIBUTION) if _pb is not None else ()),
 )  # F1(A14): 后两项与组装端共用真源
 
 def _is_autopilot_task(issue_id: str = "", event_seq: int = 0) -> bool:
