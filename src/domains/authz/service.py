@@ -1182,6 +1182,13 @@ def seed_min() -> None:
                         " VALUES(?,?)",
                         (bid, cap),
                     )
+                # 存量 binding 的 caps_snapshot 是授权时快照；系统 bundle 升级后必须同步，
+                # 否则 effective 仍按旧快照判 deny。
+                c.execute(
+                    "UPDATE grape_t_auth_binding SET caps_snapshot=?, template_version=?"
+                    " WHERE bundle_id=? AND status='active'",
+                    (json.dumps(sorted(caps), ensure_ascii=False), int(row["version"]) + 1 if isinstance(row, dict) else 0, bid),
+                )
             continue
         create_bundle(
             code,
