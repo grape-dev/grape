@@ -159,7 +159,7 @@ def test_filter_repos_unmanaged_member_hidden():
 
 
 def test_filter_repos_member_managed_no_webhook_shows_joined():
-    """成员 + 仓库在 managed_repos 但 webhook_id=0（仅登记未托管）→ 展示「未托管」（is_hosted=False）"""
+    """成员 + 仓库在 managed_repos 但 webhook_id=0 → 已托管 + 缺项信标（is_hosted=True）"""
     _clean()
     user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=0)
     repos = [{"repo_key": "gitcode:owner/repo", "full_name": "owner/repo", "owner": "owner", "name": "repo",
@@ -168,7 +168,10 @@ def test_filter_repos_member_managed_no_webhook_shows_joined():
     assert len(out) == 1
     assert out[0]["in_managed"] is True
     assert out[0]["is_joined"] is True
-    assert out[0]["is_hosted"] is False
+    # Issue #7037：托管行存在即 is_hosted；webhook 未建由 credential_missing 表达。
+    assert out[0]["is_hosted"] is True
+    assert out[0]["credential_missing"] is True
+    assert "webhook" in out[0]["credential_missing_fields"]
     assert out[0]["can_host"] is False
     assert out[0]["role"] == "Member"
     _clean()

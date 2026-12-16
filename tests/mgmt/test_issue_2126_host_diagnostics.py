@@ -370,7 +370,7 @@ def test_repair_host_path_b_rebuilds_when_secret_mismatched(monkeypatch):
 
 
 def test_filter_repos_exposes_webhook_missing_status():
-    """仓库列表在 webhook 未创建（非 hosted）时仍透出 host_status。"""
+    """仓库列表在 webhook 未创建时仍透出 host_status；托管行存在即 is_hosted。"""
     from src.domains.mgmt.routes.repos import _filter_repos
     from src.domains.mgmt.user.db import set_host_status
     _add_repo(webhook_id=0)
@@ -380,8 +380,12 @@ def test_filter_repos_exposes_webhook_missing_status():
         "repo_key": RK, "is_admin": True,
     }], 0)
     assert len(rows) == 1
-    assert rows[0]["is_hosted"] is False
-    assert rows[0]["host_status"] == "webhook_missing"
+    # Issue #7037：is_hosted 只表示托管行存在；webhook 未建走缺项信标。
+    assert rows[0]["is_hosted"] is True
+    assert rows[0]["credential_missing"] is True
+    assert "webhook" in rows[0]["credential_missing_fields"]
+    # 缺项优先映射为兼容状态 credential_missing，具体缺哪项由字段清单表达。
+    assert rows[0]["host_status"] == "credential_missing"
 
 
 def test_list_managed_repos_exposes_host_status(monkeypatch):
