@@ -557,6 +557,12 @@ def _run_regen_update_baseline(monkeypatch, tmp_path, current_paths,
                             "endpoint_count": len(schema["paths"]),
                             "groups": [],
                             "change_reason": change_reason})
+    # 组级基线取生产合并口径（compose_contract），与 legacy 渲染同注入一份合成
+    # schema——门禁与写基线的判定对象因此仍是同一端点集。
+    from src.api import openapi_merge
+    monkeypatch.setattr(openapi_merge, "compose_contract",
+                        lambda app: {"info": {"version": "2.2.0"},
+                                     "paths": current_paths})
     rc = regen.main(["--update-baseline", "--reason", reason])
     return rc, calls
 

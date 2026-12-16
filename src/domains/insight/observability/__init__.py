@@ -554,6 +554,17 @@ TASK_QUEUE_STARVED = Counter(
     registry=registry,
 )
 
+# Issue #4471：等待信号计数——任务在「已派发未认领」（waiting_claim）或
+# 「已认领未建会话」（claimed_no_session）段落越过阈值（900s / 600s）。
+# 这是**可观测性盲区补齐**：只告警不判死（默认），与 queue_starved 的「无候选」
+# 语义区分——本指标说明「有引擎/有认领方，但任务迟迟未启动」。
+TASK_WAITING_CLAIM = Counter(
+    "grape_task_waiting_claim_total",
+    "Tasks stuck in dispatched-but-unclaimed / claimed-without-session past their timeout.",
+    ["phase", "agent_type", "repo_key"],
+    registry=registry,
+)
+
 # Issue #3963：repo-dispatch 租约争用（入队侧的排队等待与 busy）。
 # 语义：`lease_wait_seconds` 观测每次 enqueue 抢租约的实际耗时（含排队）；`busy_total`
 # 只在「预算耗尽仍未抢到」时自增——看板据此区分「排队冲突」与「执行失败」。
@@ -819,6 +830,22 @@ def record_task_queue_starved(pool_tag: str, repo_key: str) -> None:
     try:
         TASK_QUEUE_STARVED.labels(
             pool_tag=(pool_tag or "unknown"),
+            repo_key=(repo_key or "unknown"),
+        ).inc()
+    except Exception:  # noqa: BLE001
+        return
+
+
+def record_task_waiting_claim(phase: str, agent_type: str, repo_key: str) -> None:
+    """Issue #4471：观测一次等待信号（waiting_claim / claimed_no_session）。
+
+    去重由 ``waiting_claim.SIGNAL_MARKER`` 的持久化标记保证（每任务每阶段一次）；
+    phase/agent_type/repo_key 缺失按 unknown 兜底，异常一律吞掉（埋点不阻断 sweeper）。
+    """
+    try:
+        TASK_WAITING_CLAIM.labels(
+            phase=(phase or "unknown"),
+            agent_type=(agent_type or "unknown"),
             repo_key=(repo_key or "unknown"),
         ).inc()
     except Exception:  # noqa: BLE001

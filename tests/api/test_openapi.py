@@ -317,6 +317,8 @@ EXPECTED_PUBLIC = {
     "obs_logs_sources": ("get", "/api/obs/logs/sources"),
     "obs_metrics_series": ("get", "/api/obs/metrics/series"),
     "obs_overview": ("get", "/api/obs/overview"),
+    # Issue #4471：排队体检（等待任务四时刻时间线 + 空闲引擎）
+    "obs_queue_triage": ("get", "/api/obs/queue-triage"),
     "obs_runtime_history": ("get", "/api/obs/runtimes/history"),
     # Issue #4449：云沙箱建箱失败/重试按 reason × provider 维度查询
     "obs_slo_detail": ("get", "/api/obs/slo/{slo_id}"),
@@ -537,6 +539,7 @@ EXPECTED_PUBLIC = {
     "runs_status": ("get", "/api/runs/{run_id}"),
     "transfer_bind_api_auth_transfer_bind_post": ("post", "/api/auth/transfer-bind"),
     "unbind_provider_api_auth_bind__provider__delete": ("delete", "/api/auth/bind/{provider}"),
+    "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     # 组织（org）特性 + weekly-11 期间新增的公开端点：一并锁进契约白名单
     # （此前 EXPECTED_PUBLIC 与实现漂移，本表补齐后该门禁重新可拦回归）。
     "auth_platform_links": ("get", "/api/auth/platform-links"),
