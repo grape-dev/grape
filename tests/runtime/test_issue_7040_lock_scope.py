@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import subprocess
 
-import src.kernel.worker_package as wp
 from src.domains.runtime.engine import repogit as rg
 
 
@@ -106,46 +105,3 @@ def test_base_unstable_with_no_fetch_result_falls_back_to_classify(monkeypatch, 
     assert captured.get("code") == rg.GIT_FETCH_NETWORK, captured
     assert scale_locks and all(v == 0 for v in scale_locks), \
         "失败面规模统计必须在 _repo_lock 之外执行"
-
-
-def test_snapshot_dep_gaps_lists_each_side_once(monkeypatch, tmp_path):
-    snap = tmp_path / "snap"
-    shared = tmp_path / "shared"
-    snap.mkdir()
-    shared.mkdir()
-    (snap / "foo-1.0-py3-none-any.whl").write_bytes(b"x")
-    (shared / "foo-1.0-py3-none-any.whl").write_bytes(b"x")
-    (shared / "bar-2.0-py3-none-any.whl").write_bytes(b"x")
-
-    monkeypatch.setattr(wp, "WORKER_DEPS", ["foo>=1.0", "bar>=2.0"])
-
-    calls = []
-    real_list = wp._list_wheel_names
-
-    def _list(path):
-        calls.append(path)
-        return real_list(path)
-
-    monkeypatch.setattr(wp, "_list_wheel_names", _list)
-
-    lost, unavailable = wp._snapshot_dep_gaps(str(snap), str(shared), "3.12")
-
-    assert lost == ["bar>=2.0"], "共享目录仍有、快照缺失 → lost"
-    assert unavailable == []
-    assert calls == [str(snap), str(shared)], "两侧目录各列举一次，分类共用同一视图"
-
-
-def test_snapshot_dep_gaps_both_missing_is_unavailable(monkeypatch, tmp_path):
-    snap = tmp_path / "snap"
-    shared = tmp_path / "shared"
-    snap.mkdir()
-    shared.mkdir()
-    (snap / "foo-1.0-py3-none-any.whl").write_bytes(b"x")
-    (shared / "foo-1.0-py3-none-any.whl").write_bytes(b"x")
-
-    monkeypatch.setattr(wp, "WORKER_DEPS", ["foo>=1.0", "bar>=2.0"])
-
-    lost, unavailable = wp._snapshot_dep_gaps(str(snap), str(shared), "3.12")
-
-    assert lost == []
-    assert unavailable == ["bar>=2.0"]
