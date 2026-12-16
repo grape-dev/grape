@@ -194,6 +194,10 @@ def derive(path: str, method: str) -> tuple[str, str] | None:
         domain, rest, scope, fixed = "repo", segs[3:], "repo", ""
     elif segs[0] == "orgs" and len(segs) >= 2:
         domain, rest, scope, fixed = "org", segs[2:], "org", ""
+    elif (segs[0] == "issues" and len(segs) >= 3
+          and segs[1].startswith("{owner") and segs[2].startswith("{repo")):
+        # /api/issues/{owner}/{repo}/... 是仓库 Issue，不是平台 Issue。
+        domain, rest, scope, fixed = "repo", segs[3:], "repo", "issue"
     elif segs[0] in ("self", "me"):
         domain, rest, scope, fixed = "self", segs[1:], "self", ""
     elif segs[:2] == ["scenes", "market"]:
