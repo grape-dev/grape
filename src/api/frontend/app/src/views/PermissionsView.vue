@@ -88,7 +88,7 @@
                   <td>
                     <span v-for="b in memberGrants(m.user_id)" :key="b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}
-                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code)">移除</a>
+                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">移除</a>
                     </span>
                     <span v-if="!memberGrants(m.user_id).length" class="tx t2">无</span>
                   </td>
@@ -445,7 +445,7 @@ async function loadOrg() {
   if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
   if (canRole.value) roles.value = (await call('GET', '/authz/roles' + q)).items || []
   if (canRole.value || canMember.value) {
-    bindings.value = (await call('GET', '/authz/bindings?scope_ref=' + encodeURIComponent('org:' + orgId.value))).items || []
+    bindings.value = (await call('GET', '/authz/bindings?scope_prefix=' + encodeURIComponent('org:' + orgId.value))).items || []
   }
 }
 async function previewRole() {
@@ -495,11 +495,16 @@ async function grantSelected() {
   if (!grantMember.value || !grantRoleCode.value) return
   const scope = scopeOf(grantKind.value, grantRepo.value)
   if (!scope) return
-  await call('POST', '/authz/bindings', {
-    op: 'grant', subject: `grape:${grantMember.value}`, bundle: grantRoleCode.value,
-    scope, org_id: orgId.value,
-  })
-  grantRoleCode.value = ''
+  try {
+    await call('POST', '/authz/bindings', {
+      op: 'grant', subject: `grape:${grantMember.value}`, bundle: grantRoleCode.value,
+      scope, org_id: orgId.value,
+    })
+    G.app.showToast('授权成功：' + grantRoleCode.value + ' → ' + scope)
+  } catch (e) {
+    G.app.showToast(e && (e.error_code || e.message) || '授权失败')
+    return
+  }
   previewResult.value = null
   await loadOrg()
 }
@@ -521,10 +526,10 @@ async function verifyOrg() {
   orgVerifyResult.value = (r.allow ? '允许' : '拒绝') + ' · ' + (r.reason_zh || r.reason || '')
     + (r.matched ? ' · 命中：' + r.matched : '')
 }
-async function revoke(uid, code) {
+async function revoke(uid, code, scope) {
   await call('POST', '/authz/bindings', {
     op: 'revoke', subject: `grape:${uid}`, bundle: code,
-    scope: `org:${orgId.value}`, org_id: orgId.value,
+    scope: scope || `org:${orgId.value}`, org_id: orgId.value,
   })
   await loadOrg()
 }

@@ -359,11 +359,16 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
 
 
 @router.get("/bindings")
-def bindings(scope_ref: str = "", subject_ref: str = "",
-             user: dict = Depends(get_current_user_or_api_key)):
+def bindings(scope_ref: str = "", subject_ref: str = "", status: str = "",
+             scope_prefix: str = "", user: dict = Depends(get_current_user_or_api_key)):
     def run():
-        guard_scope(user, "org.member.read", scope_ref or _org(""))
-        return {"items": authz_local.list_bindings(scope_ref, subject_ref)}
+        guard_scope(user, "org.member.read", scope_prefix or scope_ref or _org(""))
+        items = authz_local.list_bindings(scope_ref, subject_ref, limit=5000)
+        if scope_prefix:
+            items = [i for i in items if str(i.get("scope_ref") or "").startswith(scope_prefix)]
+        if status:
+            items = [i for i in items if str(i.get("status") or "") == status]
+        return {"items": items}
 
     return _run(run)
 
