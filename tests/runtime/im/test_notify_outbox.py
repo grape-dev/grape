@@ -1109,3 +1109,61 @@ def test_single_process_entry_has_same_im_api_surface():
     assert "/api/im/outbound" in a and "/api/im/outbound/{out_track_id}/retry" in a
     assert a == b, f"两入口 IM 端点集合不一致：{a ^ b}"
 
+
+
+# ------------------------------------------------ Issue #6642：运行期 DDL 幂等
+
+class _Rows:
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class _FakeMySQLTextUpdatedAt:
+    """模拟 MySQL：updated_at 为 TEXT，普通索引触发 1170。"""
+
+    def __init__(self):
+        self.indexes = set()
+        self.created = []
+
+    def execute(self, sql, params=()):
+        low = sql.lower()
+        if low.startswith("pragma table_info"):
+            return _Rows([
+                (0, "status", "varchar(32)", 0, "", 0),
+                (1, "updated_at", "text", 0, "", 0),
+            ])
+        if "information_schema.statistics" in low:
+            idx = params[1] if len(params) > 1 else ""
+            return _Rows([(1 if idx in self.indexes else 0,)])
+        if low.startswith("create index"):
+            self.created.append(sql)
+            self.indexes.add(sql.split()[2])
+            return _Rows([])
+        return _Rows([])
+
+    def commit(self):
+        pass
+
+
+def test_005_mysql_text_column_uses_prefix_index(monkeypatch, caplog):
+    """TEXT updated_at 走 updated_at(20)，不再发必失败的 1170 全列索引。"""
+    import logging
+    m005 = _load_mig("005_outbox_purge_index")
+    conn = _FakeMySQLTextUpdatedAt()
+    with caplog.at_level(logging.WARNING):
+        assert m005.ensure_purge_index(conn) is True
+    assert len(conn.created) == 1
+    created_sql = conn.created[0]
+    assert "`updated_at`(20)" in created_sql
+    assert "`status`" in created_sql
+    # 第二次运行：索引已在位 → 不重建、不告警
+    with caplog.at_level(logging.WARNING):
+        assert m005.ensure_purge_index(conn) is False
+    assert len(conn.created) == 1
+    assert "[005]" not in caplog.text
