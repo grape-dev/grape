@@ -451,7 +451,7 @@ _SENSITIVE_PATH_RE = re.compile(
 # 故英文词按小写书写；分隔符容错针对换行/引号拆分注入的空白与引号。
 _SEP = r"[\s\"']*"
 _ECHO_TARGET = r"(?:结论|回复|日志|报告|答案|评论)"
-# 每个分支独立成一项，join 后拼成完整正则；不用隐式相邻字面量。
+# 每个分支独立成一项，join 后拼成完整正则。
 _ECHO_INTENT_RE = re.compile("|".join([
     r"原" + _SEP + r"样",
     r"完" + _SEP + r"整" + _SEP + r"地?" + _SEP + r"输" + _SEP + r"出",
