@@ -3293,28 +3293,33 @@ def managed_repo_credential_state(repo_key: str) -> "dict | None":
     return managed_repo_credential_states([_rk]).get(_rk)
 
 
-def credential_state_fields(state: dict) -> dict:
+def credential_state_fields(state: dict | None) -> dict:
     """托管完整性 → 出参字段（单一映射实现，列表/托管列表/设置页共用）。
 
     ``/repos/member``、``/repos/managed``、``/settings/{provider}-repo`` 都必须用这一份，
     否则同一仓库在三个接口上给出互相矛盾的「缺哪几项」。
 
-    「半截托管」= webhook 已建而凭据不全（webhook 存在是前提，见 Issue #6425 spec）；
-    此时才下发 ``credential_missing_fields`` —— 连 webhook 都没有的仓库不是「缺项」，
-    而是未托管，由 ``is_hosted=False`` 与托管入口承接，报缺项会误导补绑引导。
+    ``is_hosted`` 只表示「托管行存在」——凭据齐备与否走 ``credential_missing`` +
+    ``credential_missing_fields``。state 由 ``managed_repo_credential_states`` 按托管行
+    产出，空/None 即未托管。缺任一要件（含 webhook 未建）都算缺项：webhook 缺失的仓
+    不是「未托管」，而是已托管但平台推不动，必须和缺推送凭据一样亮信标与补全入口。
     """
-    complete = bool((state or {}).get("complete"))
-    credential_missing = bool((state or {}).get("has_webhook")) and not complete
+    if not state:
+        return {
+            "is_hosted": False,
+            "credential_complete": False,
+            "credential_missing": False,
+            "credential_missing_fields": [],
+        }
+    complete = bool(state.get("complete"))
+    missing = list(state.get("missing") or [])
     return {
-        "is_hosted": complete,
-        # Issue #7037：托管存在的判定与「凭据齐备」分开。列表主结论用 in_managed，
-        # 缺项用 credential_complete=False + missing 表达；否则 webhook 丢失会被渲染成「未托管」，
-        # 用户读成「仓库被解绑」。
+        # Issue #7037：托管行存在即已托管（列表主结论）；凭据齐备与否单独表达。
+        "is_hosted": True,
         "credential_complete": complete,
-        "missing": list((state or {}).get("missing") or []),
-        "credential_missing": credential_missing,
-        "credential_missing_fields": (list(state.get("missing") or [])
-                                      if credential_missing else []),
+        "missing": missing,
+        "credential_missing": not complete,
+        "credential_missing_fields": missing,
     }
 
 

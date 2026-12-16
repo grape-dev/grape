@@ -132,7 +132,8 @@
     "action_running": "Working…",
     "action_ok": "Done",
     "action_still_missing": "Submitted, but items are still missing. Re-host with a repository administrator account.",
-    "action_failed": "Operation did not complete, please retry later"
+    "action_failed": "Operation did not complete, please retry later",
+    "half_hosted_hint": "Credential incomplete; open Repository access in Settings"
   },
   "scene": {
     "select_first": "Please select a scene",

@@ -560,3 +560,61 @@ def map_upstream_error(status_code, detail="", *, stage: str = "vcs", message: s
     return HTTPException(status_code=502, detail=host_502_detail(
         stage, _detail_with_status(code, detail), message=message,
         host_status=host_status, missing=missing, step=step, retry_hint=retry_hint))
+
+
+# ── Issue #7037 D4：仓库访问失败的四类结果语义 ──────────────────────────────
+# 上游 403/404 在托管链路里有四种真实原因，文案与下一步动作各不相同；前端与日志
+# 只读 result 语义值，不再把 ``POST .../hooks failed (404)`` 原文透给用户。
+# GitHub 对「无权限访问私有仓」按设计回 404（与「仓库不存在」同形），因此 404 默认
+# 归「无 admin」而不是删除——只有报文明确带 deleted/removed 才判删除。
+RESULT_NO_ADMIN = "no_admin"
+RESULT_REPO_MOVED = "repo_moved"
+RESULT_REPO_DELETED = "repo_deleted"
+RESULT_CREDENTIAL_REJECTED = "credential_rejected"
+
+_RESULT_MESSAGES = {
+    RESULT_NO_ADMIN: ("平台账号不是该仓库管理员，需用仓库管理员的账号重新托管"),
+    RESULT_REPO_MOVED: "仓库已转移或改名，请按新地址重新托管",
+    RESULT_REPO_DELETED: "仓库已删除，由仓库所有者显式解除托管",
+    RESULT_CREDENTIAL_REJECTED: "凭据被上游拒绝（已过期或已撤销），请重新绑定凭据",
+}
+
+_RESULT_HOST_STATUS = {
+    RESULT_NO_ADMIN: "admin_required",
+    RESULT_REPO_MOVED: "repo_moved",
+    RESULT_REPO_DELETED: "repo_deleted",
+    RESULT_CREDENTIAL_REJECTED: "credential_denied",
+}
+
+_MOVED_MARKERS = ("moved", "renamed", "transferred", "redirect")
+_DELETED_MARKERS = ("deleted", "removed", "gone", "no longer exists")
+_CREDENTIAL_MARKERS = ("bad credentials", "token expired", "invalid token",
+                       "unauthorized", "credential", "revoked")
+
+
+def classify_repo_failure(status_code, detail="") -> dict:
+    """上游失败 → 四类结果语义（``{result, message, host_status}``），无法归类返回空。"""
+    code = _as_int(status_code)
+    text = str(detail or "").lower()
+    result = ""
+    if code in (401, 403) or any(m in text for m in _CREDENTIAL_MARKERS):
+        # 凭据本身被拒优先：重新绑定是唯一修复动作。
+        if code == 401 or any(m in text for m in
+                              ("bad credentials", "token expired", "invalid token",
+                               "unauthorized", "revoked")):
+            result = RESULT_CREDENTIAL_REJECTED
+    if not result and any(m in text for m in _MOVED_MARKERS):
+        result = RESULT_REPO_MOVED
+    if not result and any(m in text for m in _DELETED_MARKERS):
+        result = RESULT_REPO_DELETED
+    if not result and code in (403, 404):
+        # 403 = 明确的权限不足；404 = GitHub 对无权限的伪 404，按无 admin 处理。
+        result = RESULT_NO_ADMIN
+    if not result:
+        return {}
+    return {
+        "result": result,
+        "message": _RESULT_MESSAGES[result],
+        "host_status": _RESULT_HOST_STATUS[result],
+        "upstream_status": code,
+    }

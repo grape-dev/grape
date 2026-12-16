@@ -1,5 +1,11 @@
 <template>
   <div class="dbv">
+    <!-- Issue #7037：进入仓库后的托管不完整提示——列表信标进入干活语境不可见，
+         同一 i18n 键与同一跳转（设置页该仓「仓库接入」）。 -->
+    <div v-if="credHintVisible" class="dbv-credhint">
+      <span>{{ hostHintText() }}</span>
+      <a @click="openRepoAccessFromWorkspace">{{ G.I18N.t('settings.host.repo_access_title') }}</a>
+    </div>
     <!-- ═══ 加载/错误态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
     <div v-else-if="!loaded" class="loading">{{ t('loading') }}</div>
@@ -5492,8 +5498,57 @@ function saveSceneRecommend() {
     })
 }
 
+// ═══ Issue #7037：托管不完整提示（工作区顶部）═══
+// 单一判定来自 /repos/member 的 credential_missing（后端 credential_state_fields），
+// 不在前端另算凭据完整性。
+const credHintVisible = ref(false)
+function hostHintText() {
+  return G.I18N.t('settings.host.half_hosted_hint')
+}
+function openRepoAccessFromWorkspace() {
+  const repo = currentRepo()
+  if (!repo) return
+  const state = {
+    fullName: (repo.owner || '') + '/' + (repo.name || ''),
+    owner: repo.owner,
+    name: repo.name,
+    repoKey: repo.repoKey || '',
+  }
+  try {
+    sessionStorage.setItem('currentRepo', JSON.stringify(state))
+  } catch (e) {
+    /* 无会话存储则仅跳转 */
+  }
+  if (app().nav) app().nav('settings')
+}
+function loadCredentialHint() {
+  const repo = currentRepo()
+  if (!repo || !repo.owner || !repo.name) {
+    credHintVisible.value = false
+    return
+  }
+  const fullName = repo.owner + '/' + repo.name
+  API()
+    .get('/repos/member')
+    .then(function (d) {
+      const rows = (d && d.repos) || []
+      const row =
+        rows.find(function (r) {
+          return repo.repoKey && r.repo_key === repo.repoKey
+        }) ||
+        rows.find(function (r) {
+          return r.full_name === fullName
+        })
+      credHintVisible.value = !!(row && row.is_hosted && row.credential_missing)
+    })
+    .catch(function () {
+      credHintVisible.value = false
+    })
+}
+
 // ═══ 生命周期 ═══
 onMounted(function () {
+  loadCredentialHint()
   // 引擎弹窗内的场景筛选下拉靠 outside-click 收起（技能面板已改弹窗，不再由这里关闭）
   document.addEventListener('click', onDocClick)
   // #3355：节点插件中文名映射（installed ∪ 市场）
@@ -5546,6 +5601,24 @@ onBeforeUnmount(function () {
 .dbv .error {
   padding: 40px;
   text-align: center;
+}
+/* Issue #7037：工作区顶部托管不完整提示（细条，不抢主内容） */
+.dbv-credhint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--r);
+  background: color-mix(in srgb, var(--r) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--r) 24%, transparent);
+}
+.dbv-credhint a {
+  cursor: pointer;
+  text-decoration: underline;
+  color: inherit;
 }
 /* 按钮 */
 .ap-btn {

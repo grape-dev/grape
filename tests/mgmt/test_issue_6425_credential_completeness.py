@@ -384,7 +384,9 @@ class TestFilterRepos:
         _insert(RK_MISSING, webhook_id=123)
         rows = repos_mod._filter_repos(6425, [_repo(RK_MISSING)], org_id="")
         row = rows[0]
-        assert row["is_hosted"] is False
+        # Issue #7037 口径修正：托管行存在即已托管，缺项单独表达。
+        assert row["is_hosted"] is True
+        assert row["credential_complete"] is False
         assert row["credential_missing"] is True
         assert "push_credential" in row["credential_missing_fields"]
         assert row["host_status"] == "credential_missing"
@@ -441,16 +443,17 @@ class TestListManagedCredentialMissing:
         monkeypatch.setattr(repos_mod, "_member_org_ids", lambda uid: set())
         out = repos_mod.list_managed_repos(user={"id": "u6425", "org_id": ""})
         r = [x for x in out["repos"] if x["repo_key"] == RK_MISSING][0]
-        assert r["is_hosted"] is False
+        assert r["is_hosted"] is True
+        assert r["credential_complete"] is False
         assert r["credential_missing"] is True
         assert "push_credential" in r["credential_missing_fields"]
         assert r["host_status"] == "credential_missing"
 
-    def test_unbuilt_webhook_reports_no_missing_fields(self, monkeypatch):
-        """webhook 都没建的仓库是「未托管」，不是「缺项」：三接口必须同一口径。
+    def test_unbuilt_webhook_reports_webhook_missing(self, monkeypatch):
+        """webhook 未建的托管行也是「已托管 + 缺 webhook」：三接口必须同一口径。
 
-        同一仓库状态在 /repos/member、/repos/managed、设置页给出不同的
-        ``credential_missing_fields``，调用方据以做补绑引导时会读到互相矛盾的事实。
+        Issue #7037 口径修正：只有托管行不存在才是未托管；缺 webhook 的仓同样要给
+        缺项与补全入口，否则这 58 行会从「误报未托管」变成「误报完整」。
         """
         from src.domains.mgmt.routes import repos as repos_mod
         from src.domains.mgmt.routes import settings as settings_mod
@@ -468,9 +471,9 @@ class TestListManagedCredentialMissing:
 
         for name, body in (("member", member), ("managed", managed),
                            ("settings", settings_fields)):
-            assert body["is_hosted"] is False, name
-            assert body["credential_missing"] is False, name
-            assert body["credential_missing_fields"] == [], name
+            assert body["is_hosted"] is True, name
+            assert body["credential_missing"] is True, name
+            assert "webhook" in body["credential_missing_fields"], name
 
 
 class TestSettingsCredentialFields:
@@ -480,7 +483,8 @@ class TestSettingsCredentialFields:
         from src.domains.mgmt.routes import settings as settings_mod
         _insert(RK_MISSING, webhook_id=123)
         f = settings_mod._credential_state_fields(RK_MISSING)
-        assert f["is_hosted"] is False
+        assert f["is_hosted"] is True
+        assert f["credential_complete"] is False
         assert f["credential_missing"] is True
         assert "push_credential" in f["credential_missing_fields"]
 

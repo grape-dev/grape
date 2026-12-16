@@ -56,6 +56,7 @@ async def dispatch_node(
     runtime_id: int = 0,
     pool_tag: str = "",
     user_id: str = "",
+    force: bool = False,
 ) -> dict:
     """Dispatch a pipeline node using its configured event mode.
 
@@ -78,6 +79,25 @@ async def dispatch_node(
 
     mode = node.get("mode", "emit")
     tag = node.get("tag", node_id)
+
+    # Issue #7037 D2：写仓节点在凭据不完整时直接拒绝（不静默跑一轮再失败）。
+    # 只读分析节点不拦；平台管理员可显式 force 继续（留审计）。
+    from src.domains.mgmt.user.repo_credential_guard import (
+        WRITE_REPO_AGENTS,
+        require_repo_credentials_complete,
+    )
+    if str(tag) in WRITE_REPO_AGENTS:
+        try:
+            require_repo_credentials_complete(
+                repo_key, f"派发节点 {tag}", {"id": user_id} if user_id else None,
+                force=force)
+        except Exception as _cred_exc:  # noqa: BLE001 - 409 走结构化 blocked
+            _detail = getattr(_cred_exc, "detail", None)
+            if isinstance(_detail, dict):
+                return {"status": "blocked", "node": node_id, "mode": mode,
+                        "error_code": _detail.get("error_code", ""),
+                        "detail": _detail}
+            raise
 
     # Emit pipeline/node/dispatched event (fire-and-forget)
     await _bus.emit(GrapeEvent(

@@ -1220,7 +1220,9 @@ function _bindUrl(suffix, r) {
 }
 function _afterBind(d) {
   bindModal.submitting = false
-  if (d && d.is_hosted) {
+  // Issue #7037：is_hosted 只表示托管行存在（补绑后恒 true），补齐与否读
+  // credential_complete——webhook 仍缺时不能提示「补绑成功」。
+  if (d && d.credential_complete) {
     bindModal.open = false
     G.app.showToast(t('repos.bind.ok'))
   } else {

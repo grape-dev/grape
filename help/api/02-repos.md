@@ -11,8 +11,13 @@
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 | Query | `status`（可选）等 |
-| 出参 | `[{repo_key, repo_owner, repo_name, full_name, webhook_id, bot_username, dev_scene, host_status, deploy_url, created_at}]` |
+| 出参 | `[{repo_key, repo_owner, repo_name, full_name, webhook_id, bot_username, dev_scene, host_status, is_hosted, credential_missing, credential_missing_fields, credential_complete, deploy_url, created_at}]` |
 | 返回 | 200 |
+
+**`is_hosted` 语义（Issue #7037）**：只表示「该仓存在托管记录」。凭据是否齐备请读
+`credential_missing`（缺任一要件即 true）与 `credential_missing_fields`
+（`webhook` / `webhook_secret` / `push_credential`），补齐状态读 `credential_complete`。
+第三方调用方原先按 `is_hosted=true` 推断「可推送」的口径需迁移到 `credential_missing`。
 
 ---
 
@@ -93,11 +98,24 @@
 
 | Query | `provider` / `repo_key`（可选；同名仓跨平台精确匹配） |
 | Body | `{"host_user_id": "<目标用户 id>"}`（省略 = 当前登录账号） |
-| 出参 | `{repo_key, host_user_id, is_hosted, missing, host_status}` |
+| 出参 | `{repo_key, host_user_id, is_hosted, credential_complete, missing, host_status}` |
 | 返回 | 200；未托管 404 `REPO_NOT_FOUND`；目标账号无该平台凭据 400 `TOKEN_NOT_BOUND`；普通成员指定他人 403 `PERMISSION_DENIED` |
 
 半截托管（webhook 已建、缺推送凭据）的补绑入口：写前用**目标账号身份**校验该平台
 用户凭据可用（PAT 或 OAuth），写后重算完整性状态。普通成员只能绑定自己，管理员可指定他人。
+`is_hosted` 恒为 true（补绑即已托管）；是否补齐读 `credential_complete` / `missing`。
+
+---
+
+## POST /api/repos/{owner}/{repo}/host-request — 申请托管人处理（Issue #7037）
+
+| Query | `provider` / `repo_key`（可选；同名仓跨平台精确匹配） |
+| Body | `{"message": "<可选说明>"}` |
+| 出参 | `{status, repo_key, host_user_id, host_user_login, message}` |
+| 返回 | 200；未托管 404 `REPO_NOT_FOUND`；调用方不可见该仓 403 `NOT_REPO_VISIBLE`；无托管人 409 `REPO_NO_HOST`（「该仓库尚未指定托管人，需平台管理员或仓库管理员先完成托管」）；申请自己 400 `ALREADY_REPO_HOST` |
+
+可见性口径与「能否打开该仓库」一致（`user_repos` 行存在即视为有权，Issue #6915）。
+通知走既有仓库 IM 通道并写审计行，不新建数据表。
 
 ---
 

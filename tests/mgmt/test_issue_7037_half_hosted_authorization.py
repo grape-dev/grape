@@ -58,44 +58,58 @@ def _insert(repo_key, webhook_id=0, webhook_secret="", host_user_id=""):
 
 
 def test_half_hosted_boolean_requires_existing_webhook():
-    """两态布尔：webhook 已建但不完整才是半截托管；完全未托管不报缺项。"""
-    from src.domains.mgmt.user.db import (
-        managed_repo_credential_state, credential_state_fields)
+    """两态布尔（Issue #7037 口径修正）：托管行存在即 is_hosted；缺任一要件亮缺项。
 
-    _insert(RK_HALF, webhook_id=123)
-    _half = credential_state_fields(managed_repo_credential_state(RK_HALF))
-    assert _half["is_hosted"] is False
-    assert _half["credential_missing"] is True
-    assert "push_credential" in _half["credential_missing_fields"]
-
-    _insert(RK_UNHOSTED, webhook_id=0)
-    _none = credential_state_fields(managed_repo_credential_state(RK_UNHOSTED))
-    assert _none["is_hosted"] is False
-    assert _none["credential_missing"] is False
-    assert _none["credential_missing_fields"] == []
-
-
-def test_list_fields_expose_managed_and_completeness_separately():
-    """Issue #7037：主结论字段（托管行存在）与完整性字段必须分开下发。
-
-    is_hosted 仍是「三件齐备」的老语义（兼容 #6425 与既有调用方），
-    但列表主结论吃 in_managed；缺项不再只在 webhook 已建时才报——webhook 缺失
-    同样要落进 missing，否则前端信标对 58 行「webhook 丢了」的仓完全哑火。
+    含仅缺 webhook 的行（生产 58 行）——它同样「已托管但推不动」，必须与缺推送凭据
+    一样给信标与补全入口；只有托管行不存在才是未托管。
     """
     from src.domains.mgmt.user.db import (
         managed_repo_credential_state, credential_state_fields)
 
     _insert(RK_HALF, webhook_id=123)
     _half = credential_state_fields(managed_repo_credential_state(RK_HALF))
+    assert _half["is_hosted"] is True
+    assert _half["credential_complete"] is False
+    assert _half["credential_missing"] is True
+    assert "push_credential" in _half["credential_missing_fields"]
+
+    # 托管行存在但 webhook 未建：已托管 + 缺项（不是未托管）。
+    _insert(RK_UNHOSTED, webhook_id=0)
+    _none = credential_state_fields(managed_repo_credential_state(RK_UNHOSTED))
+    assert _none["is_hosted"] is True
+    assert _none["credential_missing"] is True
+    assert "webhook" in _none["credential_missing_fields"]
+
+    # 托管行不存在：唯一显示「未托管 + 加入并托管」的分支。
+    _absent = credential_state_fields(None)
+    assert _absent["is_hosted"] is False
+    assert _absent["credential_missing"] is False
+    assert _absent["credential_missing_fields"] == []
+
+
+def test_list_fields_expose_managed_and_completeness_separately():
+    """Issue #7037：主结论字段（托管行存在）与完整性字段必须分开下发。
+
+    ``is_hosted`` 只表示托管行存在（11:05 口径修正），缺项一律走 ``credential_missing``
+    + ``missing``；webhook 缺失同样要落进 missing，否则前端信标对「webhook 丢了」
+    的仓完全哑火。
+    """
+    from src.domains.mgmt.user.db import (
+        managed_repo_credential_state, credential_state_fields)
+
+    _insert(RK_HALF, webhook_id=123)
+    _half = credential_state_fields(managed_repo_credential_state(RK_HALF))
+    assert _half["is_hosted"] is True
     assert _half["credential_complete"] is False
     assert "push_credential" in _half["missing"]
     assert _half["missing"] == _half["credential_missing_fields"]
 
     _insert(RK_UNHOSTED, webhook_id=0)
     _none = credential_state_fields(managed_repo_credential_state(RK_UNHOSTED))
+    assert _none["is_hosted"] is True
     assert _none["credential_complete"] is False
     assert "webhook" in _none["missing"], "webhook 缺失也必须进 missing（否则信标不亮）"
-    assert _none["credential_missing"] is False, "老口径保留：未建 webhook 不算「缺项」"
+    assert _none["credential_missing"] is True, "缺任一要件都算缺项（含 webhook 未建）"
 
 
 def _github_cfg():
@@ -378,3 +392,129 @@ def test_rehost_repair_path_rewrites_host_user(monkeypatch):
         "issue7037", "ghadmin", provider="", repo_key="", user={"id": "u9"})
     assert rewritten == [(RK_GH, "u9")]
     assert out["host_user_id"] == "u9"
+
+
+# ===== 增量 D：写仓前兜底 / 403 引导与 host-request / 上游四类结果语义 =====
+
+def test_repo_credential_guard_blocks_writes_and_admin_can_force(monkeypatch):
+    """D2：凭据不完整 → 409 REPO_CREDENTIAL_INCOMPLETE；平台管理员 force 放行并留审计。"""
+    from fastapi import HTTPException
+    from src.domains.mgmt.auth import audit as audit_mod
+    from src.domains.mgmt.user import repo_credential_guard as guard
+
+    _insert(RK_HALF, webhook_id=5)
+    with pytest.raises(HTTPException) as exc:
+        guard.require_repo_credentials_complete(
+            RK_HALF, "派发节点 coding", {"id": "u9", "role": "user"})
+    assert exc.value.status_code == 409
+    assert exc.value.detail["error_code"] == guard.REPO_CREDENTIAL_INCOMPLETE
+    assert "push_credential" in exc.value.detail["missing_fields"]
+    assert exc.value.detail["repair"]["view"] == "settings"
+
+    audits = []
+    monkeypatch.setattr(audit_mod, "log_audit", lambda et, **kw: audits.append((et, kw)))
+    assert guard.require_repo_credentials_complete(
+        RK_HALF, "派发节点 coding", {"id": "a1", "role": "admin"},
+        force=True) is None
+    assert audits and audits[0][0] == "repo_credential_incomplete_forced"
+
+
+def test_host_request_notifies_host_and_rejects_self(monkeypatch):
+    """D3：有托管人时通知其处理并写审计；申请自己 400、无托管人 409。"""
+    from fastapi import HTTPException
+    import src.domains.mgmt.auth.audit as audit_mod
+    import src.domains.mgmt.user.db as mgmt_db
+    import src.domains.runtime.public as rt_public
+    from src.domains.mgmt.routes import repos as repos_mod
+
+    monkeypatch.setattr(mgmt_db, "resolve_managed_repo_key", lambda *a, **k: RK_GH)
+    monkeypatch.setattr(mgmt_db, "managed_repo_exists", lambda rk: True)
+    monkeypatch.setattr(mgmt_db, "get_user_repos",
+                        lambda uid: [{"repo_key": RK_GH}])
+    monkeypatch.setattr(mgmt_db, "get_host_user_id", lambda rk: "u1")
+    monkeypatch.setattr(mgmt_db, "get_host_vcs_username", lambda rk, provider="": "hostlogin")
+    sent, audits = [], []
+    monkeypatch.setattr(rt_public, "notify_repo_group", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr(audit_mod, "log_audit", lambda et, **kw: audits.append((et, kw)))
+
+    out = repos_mod.request_repo_host(
+        "issue7037", "ghadmin", provider="", repo_key="",
+        user={"id": "u9", "username": "member", "role": "user"})
+    assert out["host_user_login"] == "hostlogin"
+    assert sent and sent[0][0] == RK_GH
+    assert audits and audits[0][0] == "repo_host_requested"
+
+    with pytest.raises(HTTPException) as exc:
+        repos_mod.request_repo_host(
+            "issue7037", "ghadmin", provider="", repo_key="",
+            user={"id": "u1", "username": "host", "role": "user"})
+    assert exc.value.status_code == 400
+    assert exc.value.detail["error_code"] == "ALREADY_REPO_HOST"
+
+    monkeypatch.setattr(mgmt_db, "get_host_user_id", lambda rk: "")
+    with pytest.raises(HTTPException) as exc:
+        repos_mod.request_repo_host(
+            "issue7037", "ghadmin", provider="", repo_key="",
+            user={"id": "u9", "username": "member", "role": "user"})
+    assert exc.value.status_code == 409
+    assert exc.value.detail["error_code"] == "REPO_NO_HOST"
+
+
+def test_host_request_uses_repo_open_visibility(monkeypatch):
+    """D5：可见性口径 = user_repos 行存在（Issue #6915），无行才 403。"""
+    from fastapi import HTTPException
+    import src.domains.mgmt.user.db as mgmt_db
+    from src.domains.mgmt.routes import repos as repos_mod
+
+    monkeypatch.setattr(mgmt_db, "resolve_managed_repo_key", lambda *a, **k: RK_GH)
+    monkeypatch.setattr(mgmt_db, "managed_repo_exists", lambda rk: True)
+    monkeypatch.setattr(mgmt_db, "get_host_user_id", lambda rk: "u1")
+    monkeypatch.setattr(mgmt_db, "get_user_repos", lambda uid: [{"repo_key": "other:o/r"}])
+    with pytest.raises(HTTPException) as exc:
+        repos_mod.request_repo_host(
+            "issue7037", "ghadmin", provider="", repo_key="",
+            user={"id": "u9", "username": "member", "role": "user"})
+    assert exc.value.status_code == 403
+    assert exc.value.detail["error_code"] == "NOT_REPO_VISIBLE"
+
+
+def test_classify_repo_failure_four_results():
+    """D4：上游失败归四类结果语义，文案不含原始 404/接口名。"""
+    from src.domains.mgmt.routes import _vcs_error_map as vem
+
+    assert vem.classify_repo_failure(403, "forbidden")["result"] == vem.RESULT_NO_ADMIN
+    # GitHub 对无权限回伪 404：默认归「无 admin」，不能误报为删除。
+    assert vem.classify_repo_failure(404, "failed (404)")["result"] == vem.RESULT_NO_ADMIN
+    assert vem.classify_repo_failure(404, "Repository moved to new location")["result"] \
+        == vem.RESULT_REPO_MOVED
+    assert vem.classify_repo_failure(404, "repository has been deleted")["result"] \
+        == vem.RESULT_REPO_DELETED
+    assert vem.classify_repo_failure(401, "Bad credentials")["result"] \
+        == vem.RESULT_CREDENTIAL_REJECTED
+    assert vem.classify_repo_failure(502, "timeout") == {}
+    assert "404" not in vem._RESULT_MESSAGES[vem.RESULT_NO_ADMIN]
+
+
+def test_align_one_maps_upstream_404_to_terminal_result(monkeypatch):
+    """D4：对齐时上游 404 落结果语义终态，不再写 webhook_pending + 原始 404。"""
+    import src.domains.mgmt.user.db as mgmt_db
+    import src.domains.mgmt.user.repo_manager as rm_mod
+    from src.domains.mgmt.user import webhook_alignment as align
+
+    status = []
+    monkeypatch.setattr(mgmt_db, "get_host_user_id", lambda rk: "0")
+    monkeypatch.setattr(mgmt_db, "set_host_status",
+                        lambda rk, st="", step="", err="": status.append((rk, st, step)))
+    monkeypatch.setattr(mgmt_db, "_rebuild_webhook_url_for_provider",
+                        lambda url, provider: url + "/webhook/" + provider)
+    monkeypatch.setattr(mgmt_db, "clear_managed_webhook_state", lambda rk: True)
+    monkeypatch.setattr(rm_mod, "build_repo_webhook_with_candidates",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            RuntimeError("GitHub API POST failed (404): Not Found")))
+
+    out = align._align_one(_row(RK_GITEE, {"webhook_dialect": "gitee_v5"}),
+                           "https://grape.example.com",
+                           lambda rk: [("global_bot", "bot-token")])
+    assert out["action"] == align.ADMIN_REQUIRED_STATUS
+    assert out["result"] == "no_admin"
+    assert (RK_GITEE, align.ADMIN_REQUIRED_STATUS) == status[0][:2]

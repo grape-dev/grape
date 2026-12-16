@@ -32,6 +32,15 @@ const ZH_REPOS = JSON.parse(fs.readFileSync(
 const EN_REPOS = JSON.parse(fs.readFileSync(
   path.join(ROOT, 'src/api/frontend/shell/locales/en/repos.json'), 'utf8'));
 const CI = fs.readFileSync(path.join(ROOT, '.github/workflows/lint.yml'), 'utf8');
+const DASH = fs.readFileSync(
+  path.join(ROOT, 'src/api/frontend/app/src/views/DashboardView.vue'), 'utf8');
+const GUARD = fs.readFileSync(
+  path.join(ROOT, 'src/domains/mgmt/user/repo_credential_guard.py'), 'utf8');
+const PIPE = fs.readFileSync(path.join(ROOT, 'src/api/pipeline_executor.py'), 'utf8');
+const WEBHOOK = fs.readFileSync(
+  path.join(ROOT, 'src/domains/runtime/routes/webhook.py'), 'utf8');
+const REPOS_PY = fs.readFileSync(
+  path.join(ROOT, 'src/domains/mgmt/routes/repos.py'), 'utf8');
 
 let passed = 0;
 function check(name, fn) {
@@ -124,7 +133,6 @@ check('守卫已登记进 CI（lint.yml 跑本文件）', function () {
     'CI 的 node 断言清单必须包含本守卫');
 });
 
-
 check('主结论按「托管行存在」判定，半截托管不再渲染成未托管', function () {
   const card = cardBlock();
   assert.ok(!/bind_credential/.test(card), '卡片不应再出现「补绑凭据」按钮（凭据入口只在设置页）');
@@ -136,8 +144,37 @@ check('主结论按「托管行存在」判定，半截托管不再渲染成未�
   assert.ok(/credential_complete/.test(half), '信标认后端 credential_complete');
   const managed = funcBody(VIEW, 'isManaged');
   assert.ok(/in_managed/.test(managed), '主结论应以 in_managed 为准');
-  assert.ok(/isManaged\(r\)/.test(funcBody(VIEW, 'hostedCount') + VIEW.slice(0, 0)) || VIEW.includes('filter((r) => isManaged(r))'),
+  assert.ok(VIEW.includes('filter((r) => isManaged(r))'),
     '统计与「只看已托管」过滤同口径');
+});
+
+check('补绑成功判定读 credential_complete 而非 is_hosted', function () {
+  const fn = funcBody(VIEW, '_afterBind');
+  assert.ok(/credential_complete/.test(fn), '补绑回执应读 credential_complete');
+  assert.ok(!/d && d\.is_hosted/.test(fn), '不得再用 is_hosted 判定补齐');
+});
+
+check('工作区顶部提示复用 settings.host.half_hosted_hint 与同一跳转', function () {
+  assert.ok(VIEW.includes("t('repos.card.half_hosted_beacon')"), '列表信标词条');
+  assert.ok(SETTINGS.includes("t('settings.host.half_hosted_hint')") ||
+    DASH.includes('settings.host.half_hosted_hint'),
+    '工作区顶部提示引用同一 i18n 键');
+  assert.ok(ZH.host.half_hosted_hint === ZH_REPOS.card.half_hosted_beacon,
+    'zh 提示与列表信标必须字面一致');
+  assert.ok(EN.host.half_hosted_hint === EN_REPOS.card.half_hosted_beacon,
+    'en 提示与列表信标必须字面一致');
+  const fn = funcBody(DASH, 'openRepoAccessFromWorkspace');
+  assert.ok(/sessionStorage\.setItem\('currentRepo'/.test(fn), '跳转前写当前仓库');
+  assert.ok(/nav\('settings'\)/.test(fn), '跳转目标与列表信标一致');
+});
+
+check('写仓前兜底 409 REPO_CREDENTIAL_INCOMPLETE 已落地', function () {
+  assert.ok(/REPO_CREDENTIAL_INCOMPLETE/.test(GUARD), '守卫模块应有错误码');
+  assert.ok(/WRITE_REPO_AGENTS = frozenset\(\{"coding", "sre"\}\)/.test(GUARD),
+    '只拦写仓 Agent，只读分析不拦');
+  assert.ok(/require_repo_credentials_complete/.test(PIPE), '流水线派发接入守卫');
+  assert.ok(/require_repo_creds/.test(WEBHOOK), 'A2A 派发接入守卫');
+  assert.ok(/host-request/.test(REPOS_PY), 'D3 host-request 端点已落地');
 });
 
 console.log('\nIssue #7037 信标/设置页单一修复动作断言全部通过 (' + passed + ' checks)');

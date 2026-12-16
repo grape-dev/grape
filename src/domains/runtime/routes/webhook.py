@@ -5156,6 +5156,18 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # 会话 token（repo 作用域）或 仓库 bot token（兼容存量 worker）
         _a2a_session_info = _authorize_a2a(request, repo_key)
 
+    # Issue #7037 D2：写仓 Agent 派发前校验托管凭据（vod/issue/qa 只读，不拦）。
+    # 只拦用户/API Key 发起的派发；执行侧 bot/session 通道由流水线节点守卫兜底，
+    # 不在这里二次拦截（避免内部编排链在同一判据上互相死锁）。
+    from src.domains.mgmt.user.repo_credential_guard import (
+        WRITE_REPO_AGENTS as _WRITE_REPO_AGENTS,
+        require_repo_credentials_complete as _require_repo_creds,
+    )
+    if user and agent_name in _WRITE_REPO_AGENTS:
+        _force_cred = bool(payload.get("force") or getattr(body, "force", False))
+        _require_repo_creds(repo_key, f"向 {agent_name} 派发任务", user,
+                           force=_force_cred)
+
     # ── Issue #5168：手工补发（compensated_by=manual）上下文继承 ──
     # 仅补发分支解析源事件并回填；常规派发（无 manual 标记/source_event_seq）行为不变。
     _compensation_info = _a2a_manual_compensation(

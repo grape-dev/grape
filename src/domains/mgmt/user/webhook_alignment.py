@@ -49,6 +49,11 @@ PENDING_STEP = "webhook_alignment"
 ADMIN_REQUIRED_STATUS = "admin_required"
 ADMIN_REQUIRED_STEP = "webhook_admin_required"
 
+#: Issue #7037：对齐失败可归入结果语义时落终态，不再每轮重试写原始 404。
+_TERMINAL_ALIGN_ACTIONS = frozenset({
+    ADMIN_REQUIRED_STATUS, "repo_moved", "repo_deleted", "credential_denied",
+})
+
 #: 可作为「仓库 admin 身份」的候选令牌来源。GitHub 用 bot token 建 hook 必 404；
 #: 只有托管人个人令牌 / 历史 admin OAuth 令牌 / rc webhook 行（或调用方显式注入的
 #: resolver 令牌）具备 admin 概率。bot 类候选不足以承担建 hook。
@@ -83,11 +88,14 @@ def _github_without_admin(repo_key: str, cfg: dict, candidates) -> bool:
 
 
 def _has_terminal_admin_required(repo_key: str) -> bool:
-    """仓库是否已落「需管理员授权」终态（重试队列/对账共同短路）。"""
+    """仓库是否已落终态（需管理员授权 / 已转移改名 / 已删除 / 凭据被拒）。
+
+    终态共享同一作用：重试队列与对账短路，避免每轮重写同一个失败。
+    """
     try:
         from src.domains.mgmt.user.db import get_host_status
 
-        return str(get_host_status(repo_key) or "") == ADMIN_REQUIRED_STATUS
+        return str(get_host_status(repo_key) or "") in _TERMINAL_ALIGN_ACTIONS
     except Exception as e:  # noqa: BLE001 - 状态读失败按未落终态，走正常判定
         log.warning(f"webhook alignment: read host status failed ({repo_key}): {e}")
         return False
@@ -579,13 +587,40 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
             # 上游 hook 已被删、新 hook 没建成：库里必须退回「无 hook」，
             # 否则下一轮继续按旧 id 删旧 → 404 → pending 永久不收敛。
             clear_managed_webhook_state(repo_key)
-        log.warning(f"webhook alignment: {repo_key} pending ({e})")
+        # Issue #7037 D4：上游 404 能归入四类结果语义时落对应终态，
+        # 不再统一当「待重试」写入原始 404 文本（日志同样只写结果语义）。
+        _terminal = {}
         try:
-            set_host_status(repo_key, PENDING_STATUS, PENDING_STEP, str(e)[:_ERR_TEXT_MAX])
+            from src.domains.mgmt.routes._vcs_error_map import (
+                classify_repo_failure, upstream_status_code,
+            )
+            # 只对 404 归类：GitHub 对「无权限」回伪 404，重试必然失败；403 在
+            # GitCode/Gitee/GitLab 上可能是一次可恢复的临时权限失败，保持原重试口径。
+            _code = upstream_status_code(e)
+            if _code == 404:
+                _terminal = classify_repo_failure(_code, str(e))
+        except Exception:  # noqa: BLE001 - 分类失败回落 pending
+            _terminal = {}
+        if _terminal:
+            log.warning(f"webhook alignment: {repo_key} terminal "
+                        f"result={_terminal['result']} ({_terminal['message']})")
+        else:
+            log.warning(f"webhook alignment: {repo_key} pending ({e})")
+        try:
+            if _terminal:
+                set_host_status(repo_key, _terminal["host_status"],
+                                "webhook_" + _terminal["result"],
+                                _terminal["message"])
+            else:
+                set_host_status(repo_key, PENDING_STATUS, PENDING_STEP,
+                                str(e)[:_ERR_TEXT_MAX])
         except Exception as _se:  # noqa: BLE001 - 状态落库失败不影响其余仓
             log.warning(f"webhook alignment: mark pending failed ({repo_key}): {_se}")
-        return {"repo_key": repo_key, "action": PENDING_STATUS, "provider": row["provider"],
-                "old_hook_id": _hook_id, "error": str(e)[:_ERR_TEXT_MAX]}
+        return {"repo_key": repo_key,
+                "action": (_terminal["host_status"] if _terminal else PENDING_STATUS),
+                "provider": row["provider"], "old_hook_id": _hook_id,
+                **({"result": _terminal["result"]} if _terminal else {}),
+                "error": str(e)[:_ERR_TEXT_MAX]}
 
 
 def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = True,
@@ -623,16 +658,21 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
             summary["items"].append({"repo_key": repo_key, "action": "pending-align"})
             continue
         outcome = _align_one(row, _authority, resolver)
-        if outcome["action"] == ADMIN_REQUIRED_STATUS:
-            # Issue #7037：终态需管理员授权——不计入 pending，不再进入下一轮。
-            summary["admin_required"] += 1
+        if outcome["action"] in _TERMINAL_ALIGN_ACTIONS:
+            # Issue #7037：终态（需管理员授权 / 已转移改名 / 已删除 / 凭据被拒）——
+            # 不计入 pending，不再进入下一轮。
+            if outcome["action"] == ADMIN_REQUIRED_STATUS:
+                summary["admin_required"] += 1
+            else:
+                summary["terminal"] = summary.get("terminal", 0) + 1
             summary["items"].append({"repo_key": repo_key,
-                                     "action": ADMIN_REQUIRED_STATUS})
-            _record_outcome(outcome["provider"], ADMIN_REQUIRED_STATUS)
+                                     "action": outcome["action"],
+                                     **({"result": outcome["result"]}
+                                        if outcome.get("result") else {})})
+            _record_outcome(outcome["provider"], outcome["action"])
             _audit_webhook_event("webhook.align", {
                 "repo_key": repo_key, "provider": outcome["provider"],
-                "action": ADMIN_REQUIRED_STATUS,
-                "old_hook_id": outcome["old_hook_id"]})
+                "action": outcome["action"], "old_hook_id": outcome["old_hook_id"]})
         elif outcome["action"] == "aligned":
             summary["aligned"] += 1
             summary["items"].append({"repo_key": repo_key, "action": "aligned",
