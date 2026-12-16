@@ -1,5 +1,5 @@
 {
-  "files_scanned": 1059,
+  "files_scanned": 1064,
   "stats": {
     "total": 64,
     "bare": 64,
@@ -141,7 +141,7 @@
   "sites": [
     {
       "file": "src/api/a2a_dispatch.py",
-      "line": 1001,
+      "line": 1021,
       "func": "_read_event_status",
       "host": "api",
       "status": "bare",
@@ -154,7 +154,7 @@
     },
     {
       "file": "src/api/a2a_dispatch.py",
-      "line": 2173,
+      "line": 2193,
       "func": "_clarify_task_id_for_event",
       "host": "api",
       "status": "bare",
@@ -937,7 +937,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 585,
+      "line": 586,
       "func": "_load_all",
       "host": "kernel",
       "status": "bare",
@@ -950,7 +950,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 671,
+      "line": 672,
       "func": "set_route",
       "host": "kernel",
       "status": "bare",
