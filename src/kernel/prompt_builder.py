@@ -14,7 +14,6 @@ from src.kernel import business_api_probe_metrics as _probe_metrics
 from src.kernel.log_dedupe import WindowDeduper
 
 # 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
-_DEPLOY_ROOT = os.path.dirname(os.path.dirname(DB_PATH))
 
 # F1(A14): PR 订阅段标题常量 — 组装端(下方 prompt 注入)与消费端
 # (event_pipeline._pr_subscription_state 的 marker 匹配)共用同一真源,
@@ -718,15 +717,16 @@ def _scene_nodes_for_issue(repo_key: str, issue_id: str):
             return None
         from src.api.pipeline_config import get_pipeline_config
         config = get_pipeline_config(scene_id, repo_key=repo_key) or {}
+        from src.kernel.ports import engines as _engines
         nodes = config.get("nodes") or []
         roles = set()
         for n in nodes:
             if not isinstance(n, dict) or not n.get("enabled", True):
                 continue
-            # F3(A8): 复用既有角色口径(engine_select.node_agent_role,id 优先/tag 兜底),
-            # 经 runtime.public 转发访问(kernel 不直连 domains 的既有形态)。
-            from src.domains.runtime.public import node_agent_role as _node_agent_role
-            role = str(_node_agent_role(n) or "").strip().lower()
+            # F3(A8)+B3(架构守护 round-6): 角色口径复用平台既有实现,经
+            # kernel.ports.engines 端口访问(装配层绑定 engine_select 候选首位),
+            # kernel 不直连 src.domains。node_agent_role = id 优先、tag 兜底。
+            role = str(_engines.node_agent_role(n) or "").strip().lower()
             if role:
                 roles.add(role)
         return roles or None
