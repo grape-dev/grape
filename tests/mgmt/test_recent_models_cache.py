@@ -38,17 +38,21 @@ def test_ttl_within_window_serves_from_cache(fake_aggregate):
 
 
 def test_subset_request_reuses_per_engine_entries(fake_aggregate):
-    mgmt_settings._recent_models_by_runtime([21, 22, 23])
+    first = mgmt_settings._recent_models_by_runtime([21, 22, 23])
     assert fake_aggregate["n"] == 1
+    assert sorted(first) == [21, 22, 23]
 
     # 同一页的子集：全部命中，不再聚合
-    mgmt_settings._recent_models_by_runtime([21, 22])
+    sub = mgmt_settings._recent_models_by_runtime([21, 22])
     assert fake_aggregate["n"] == 1
+    assert sorted(sub) == [21, 22]
 
-    # 翻到下一页只多一个新引擎：只查缺的那一个
-    mgmt_settings._recent_models_by_runtime([21, 22, 24])
+    # 翻到下一页只多一个新引擎：只查缺的那一个，且命中与未命中都要出现在返回里
+    mixed = mgmt_settings._recent_models_by_runtime([21, 22, 24])
     assert fake_aggregate["n"] == 2
     assert fake_aggregate["ids"][-1] == [24]
+    assert sorted(mixed) == [21, 22, 24]
+    assert all(mixed[_rid] for _rid in (21, 22, 24))
 
 
 def test_expired_entry_is_recomputed(fake_aggregate):
