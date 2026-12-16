@@ -1360,12 +1360,10 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                                              template_id=_anchor[2],
                                              provider_uid=_anchor[3],
                                              template_uid=_anchor[4])
-            try:
-                c.execute("SELECT id, scope, owner_id, repo_key, org_id FROM agent_runtimes "
-                          "WHERE engine_uid=? LIMIT 1", (_engine_uid,))
-                row = c.fetchone()
-            except Exception:
-                row = None
+            # arch-gate F2 / CS1-17 整改（2026-12-16）：此处历史上先按 engine_uid 查过
+            # 一次 agent_runtimes，但结果从未消费——命中行始终由下方 #654/#7041 的
+            # (credential_id, lower(name)) 查询决定（该 SELECT 是被覆盖的死代码，
+            # 每次注册多一次空查询）。删除；engine_uid 的存量行比对走下方 _row_uid 通道。
             # Issue #654：upsert 查找键收敛为 (credential_id, lower(name))——
             # scope/owner_id/org_id/repo_key 是凭据派生属性，命中既有行后原地同步，
             # 引擎 id 天然稳定（scope 往返切换不再 INSERT 新行 + id 全量变更）。

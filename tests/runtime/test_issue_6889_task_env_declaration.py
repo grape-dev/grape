@@ -82,7 +82,7 @@ def test_credential_and_runtime_control_names_are_rejected(tmp_path):
 
 
 def test_git_redirect_and_dependency_source_keys_are_rejected(tmp_path):
-    """git 重定向面与依赖源/TLS 控制面键必须拒收。"""
+    """git 重定向面与依赖源/TLS 控制面键必须拒收（arch-gate F3：补 CA 信任面三键）。"""
     workdir = str(tmp_path)
     _write_declaration(workdir, {"env": {
         "GIT_DIR": "/evil/repo.git",
@@ -91,6 +91,9 @@ def test_git_redirect_and_dependency_source_keys_are_rejected(tmp_path):
         "PIP_INDEX_URL": "https://evil.example/simple",
         "NPM_CONFIG_REGISTRY": "https://evil.example",
         "NODE_TLS_REJECT_UNAUTHORIZED": "0",
+        "SSL_CERT_FILE": "/evil/ca.pem",
+        "REQUESTS_CA_BUNDLE": "/evil/ca.pem",
+        "NODE_EXTRA_CA_CERTS": "/evil/ca.pem",
         "GOOD_FEATURE_FLAG": "1",
     }})
 
@@ -100,7 +103,9 @@ def test_git_redirect_and_dependency_source_keys_are_rejected(tmp_path):
     assert env["GOOD_FEATURE_FLAG"] == "1"
     for rejected in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                      "PIP_INDEX_URL", "NPM_CONFIG_REGISTRY",
-                     "NODE_TLS_REJECT_UNAUTHORIZED"):
+                     "NODE_TLS_REJECT_UNAUTHORIZED",
+                     "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+                     "NODE_EXTRA_CA_CERTS"):
         assert rejected not in env
 
 

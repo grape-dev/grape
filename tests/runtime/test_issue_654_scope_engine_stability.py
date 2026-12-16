@@ -278,3 +278,50 @@ class TestEngineRowReplacementMigration:
                 "SELECT COUNT(*) FROM agent_runtimes WHERE credential_id=? AND lower(name)='t654-hermes'",
                 (cid,)).fetchone()[0]
         assert cnt == 1, f"注册合并后应只剩 1 行，实际 {cnt} 行"
+
+
+def test_register_runs_no_shadowed_engine_uid_lookup():
+    """arch-gate F2 / CS1-17：注册路径曾被覆盖的 engine_uid SELECT（五列形态）是死
+    代码，已删除——本用例钉住「不得复发」：注册链路执行过的 SQL 里不允许再出现该查询。
+    存量行 engine_uid 的合法比对是 (SELECT engine_uid FROM agent_runtimes WHERE id=?)
+    单列形态，不受影响。"""
+    cid = _create_cred(scope="user")
+    import src.kernel.session_manager as _sm
+    _orig_db = _sm.db
+    executed = []
+
+    class _RecCursor:
+        def __init__(self, cur):
+            self._c = cur
+
+        def execute(self, sql, params=()):
+            executed.append(" ".join(str(sql).split()))
+            return self._c.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self._c, name)
+
+    class _RecDB:
+        def __init__(self, real):
+            self._r = real
+
+        def cursor(self):
+            return _RecCursor(self._r.cursor())
+
+        def commit(self):
+            return self._r.commit()
+
+        def __getattr__(self, name):
+            return getattr(self._r, name)
+
+    _sm.db = _RecDB(_orig_db)
+    try:
+        resp = _register(cid)
+        assert resp["runtimes"][0]["id"]
+    finally:
+        _sm.db = _orig_db
+
+    shadowed = [s for s in executed
+                if s.startswith("SELECT id, scope, owner_id, repo_key, org_id "
+                                 "FROM agent_runtimes WHERE engine_uid")]
+    assert not shadowed, f"注册链路不得再执行被覆盖的 engine_uid 死查询：{shadowed}"

@@ -56,6 +56,9 @@ HOSTILE_ENV_NAMES = frozenset({
     "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_TRUSTED_HOSTS",
     "NPM_CONFIG_REGISTRY", "NODE_TLS_REJECT_UNAUTHORIZED",
     "UV_INDEX_URL", "CARGO_NET_GIT_FETCH_WITH_CLI",
+    # TLS 信任面（arch-gate F3 / CS3-08 补漏 2026-12-16）：改写 CA 信任根可让
+    # agent 的出站 TLS 被中间人劫持（requests/node 的 CA 路径均在此面）。
+    "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
 })
 
 # playwright webServer 启动超时（毫秒）：声明文件可用同名键配置，平台给默认值。
