@@ -1205,6 +1205,8 @@ def _create_indexes():
         # Issue #7083：A2A 去重 / status 查询按 issue+agent+活跃态收敛。
         "CREATE INDEX IF NOT EXISTS idx_events_repo_issue_agent_status "
         "ON events(repo_key, issue_id, agent_type, status)",
+        # Issue #7083：去重账本回填按 created_at 范围扫描，避免全表扫描。
+        "CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at)",
         "CREATE INDEX IF NOT EXISTS idx_agent_sessions_repo ON devops_agent_session(repo_key)",
         "CREATE INDEX IF NOT EXISTS idx_event_route_config_repo ON event_route_config(repo_key)",
         "CREATE INDEX IF NOT EXISTS idx_bot_seen_messages_app_id ON bot_seen_messages(app_id)",

@@ -75,10 +75,6 @@ _REPO_DELETE_EVENT_HEADERS = {
 }
 _REPO_DELETE_ACTION_EVENTS = {"delete", "deleted", "destroyed"}
 
-# Issue #7083：活跃 A2A 事件 seq 的护栏上限。入队阻塞集合只需最新在途事件，
-# 查询按 seq DESC 取最近 N 条后再用 Python 升序返回。
-_A2A_ACTIVE_EVENT_SEQ_LIMIT = 200
-
 
 def _webhook_config(repo: str, provider: str) -> dict:
     """webhook 验签配置：预期 `webhook_token` + 平台记录的 `webhook_id`，单次读。
@@ -584,8 +580,9 @@ def _active_a2a_event_seqs(repo_key: str, issue_id: str, agent_type: str,
     Issue #3865：同域读 + 降级标记——异常返回空列表时必须同时打 `dedup_unavailable`，
     否则「空集合 = 无阻塞」会被当成事实（静默 fail-open）。
 
-    Issue #7083：补有界上限（活跃目标事件远小于该值），避免无界全量拉取；按
-    ``seq DESC`` 取最新在途事件（``seq ASC`` 会在超限时丢掉最新活跃事件）。
+    Issue #7083：阻塞集合必须完整——截断会丢掉较早的 running seq，令下游终态后
+    drain 补派出第二份同 agent 任务（#1973 双跑）。查询靠
+    ``events(repo_key, issue_id, agent_type, status)`` 复合索引收敛，不设上限。
     """
     _statuses = ("running", "dispatched", "queued")
     _scene = str(scene_id or "").strip()
@@ -600,7 +597,7 @@ def _active_a2a_event_seqs(repo_key: str, issue_id: str, agent_type: str,
             if _scene:
                 _sql += " AND (scene_id=? OR scene_id IS NULL OR scene_id='')"
                 _params.append(_scene)
-            _sql += f" ORDER BY seq DESC LIMIT {_A2A_ACTIVE_EVENT_SEQ_LIMIT}"
+            _sql += " ORDER BY seq ASC"
             c.execute(_sql, tuple(_params))
             rows = c.fetchall() or []
         return sorted({int(r[0]) for r in rows if r and r[0]})
