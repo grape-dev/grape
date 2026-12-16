@@ -219,6 +219,11 @@ _SYNC_NOT_FOUND_MAX = env_int(
 # 每轮逐条打印 not-found 明细的条数上限。轮末有 not_found 汇总计数，明细只需够定位
 # 「哪一批文件名丢了」；实测存量 559 条全部不可达，逐条打印会刷满整轮日志。
 _SYNC_NOT_FOUND_LOG_SAMPLE = 5
+# 页内判截止的步长（行）。单行工作是 OBS 读 + OBS 写 + DB 更新，本机实测整轮 559 行 0.4 秒
+# （not-found 快速路径），即单行不足 1ms；即使按最慢的 OBS 上传数十毫秒估算，最坏越界
+# 63 行 < 3 秒，相对「时间预算比租期短 120 秒」的余量可忽略。取 64 而不是逐行，是为了
+# 把 time.time() 调用摊薄到可以忽略的量级。
+_SYNC_DEADLINE_CHECK_ROWS = 64
 
 def read_with_cache(storage_key: str, db_hash: str) -> str | None:
     """从内存缓存或 OBS 存储读取知识正文（hash 比对保证一致性）。
@@ -1002,7 +1007,7 @@ def _knowledge_sync_pass(storage):
             break
         _budget_hit = False
         for _idx, row in enumerate(rows):
-            if _idx and _idx % 64 == 0 and time.time() >= _deadline:
+            if _idx and _idx % _SYNC_DEADLINE_CHECK_ROWS == 0 and time.time() >= _deadline:
                 _budget_hit = True
                 break
             rid, file_path, scope, repo_key, agent_type, issue_num = row

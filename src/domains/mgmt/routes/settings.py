@@ -4365,11 +4365,11 @@ def list_vcs_platforms_public():
 _RECENT_MODELS_TTL = 300.0
 # 在册引擎实测 125 个（单 owner 最多 118 个）；触顶整体清空后下一次请求全量聚合一次。
 _RECENT_MODELS_CACHE_MAX = 512
-_recent_models_cache: dict[int, tuple[float, dict]] = {}
+_recent_models_cache: dict[int, tuple[float, list[dict]]] = {}
 _recent_models_cache_lock = threading.Lock()
 
 
-def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
+def _recent_models_by_runtime(runtime_ids: list[int | None]) -> dict[int, list[dict]]:
     """按 runtime_ids 批量聚合 obs_llm_usage 的最近实际使用模型（top N）。
 
     单条 GROUP BY（engine_id × model 维度一次查询，避免 N+1），
@@ -4397,7 +4397,6 @@ def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
     if not _missing:
         return out
     from src.kernel.session_manager import db, db_lock
-    out: dict[int, list[dict]] = {}
     merged: dict[int, dict[str, dict]] = {}
     try:
         # obs_llm_usage 归 insight：聚合走该域原语（任意拓扑；只取模型名字段）
