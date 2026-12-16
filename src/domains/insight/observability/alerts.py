@@ -260,8 +260,9 @@ SEED_RULES: List[Dict[str, Any]] = [
         "metric": "completed_no_handoff",
         "comparator": "gt", "threshold": 0, "window_sec": 3600, "for_sec": 0,
         "severity": "warning", "seed_source": "GrapeCompletedNoHandoff",
-        "description": "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清"
-                       "（平台默认已自动补派下游；计数持续升高说明补派失败或无托管身份，需人工核查）",
+        "description": "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清，"
+                       "且没有被原会话续跑兜底自愈（已自愈不计入）；持续升高说明续跑"
+                       "不可用/被跳过或补派失败，需人工核查",
     },
 ]
 

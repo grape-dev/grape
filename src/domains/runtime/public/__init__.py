@@ -7599,15 +7599,22 @@ def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
 #: 任务 errors 里的缺交接判定条目（`HANDOFF_MISSING`，handoff_guard 判定缺交接时写入）。
 HANDOFF_MISSING_SIGNATURE = "HANDOFF_MISSING"
 
+#: 缺交接已自愈的终态条目（`HANDOFF_RECOVERED`，complete_task 收口时写入；Issue #7026）。
+HANDOFF_RECOVERED_SIGNATURE = "HANDOFF_RECOVERED"
+
 
 def alerts_completed_no_handoff_split(
         window_cutoff: str, presence_cutoff: str,
-        signature: str = HANDOFF_MISSING_SIGNATURE) -> list[tuple]:
+        signature: str = HANDOFF_MISSING_SIGNATURE,
+        recovered_signature: str = HANDOFF_RECOVERED_SIGNATURE) -> list[tuple]:
     """按「存在期」保留维度、按「统计窗口」计数：[(repo_key, window_count)]。
 
-    口径：`status='completed'` + `completed_at` 时间下界 + errors 里出现
-    `HANDOFF_MISSING` 结构化条目（交接闸门判定缺交接时由 guard 写入，
-    之后告警是否发出不影响计入）。
+    口径 = **缺交接且未恢复**：`status='completed'` + `completed_at` 时间下界 +
+    errors 里出现 `HANDOFF_MISSING` 结构化条目（交接闸门判定缺交接时由 guard 写入，
+    之后告警是否发出不影响计入），且不含 `HANDOFF_RECOVERED`（Issue #7026：续跑轮
+    成功交棒后由 complete_task 写入的自愈终态标记）。已自愈任务不计入。
+    **仍必须计入**的三类真断链：续跑被跳过（HANDOFF_RESUME_SKIPPED）、续跑失败、
+    无托管身份——它们不会带 RECOVERED 标记，口径不受影响。
     失败任务的缺交接不计入本规则（失败率另有 task_failure_rate）。
 
     Issue #5484 P1：告警求值器只遍历本轮有指标的仓库；若某仓库的缺交接完成后
@@ -7618,6 +7625,7 @@ def alerts_completed_no_handoff_split(
     会随窗口漂移，告警事件收不了口），新增调用方一律走这里。
     """
     like = f"%{signature}%"
+    recovered_like = f"%{recovered_signature}%"
     with _any_cursor() as c:
         c.execute(
             "SELECT repo_key, SUM(CASE WHEN completed_at >= ? THEN 1 ELSE 0 END)"
@@ -7626,7 +7634,9 @@ def alerts_completed_no_handoff_split(
             "   AND status='completed'"
             "   AND completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?"
             "   AND errors LIKE ?"
-            " GROUP BY repo_key", (window_cutoff, presence_cutoff, like))
+            "   AND errors NOT LIKE ?"
+            " GROUP BY repo_key",
+            (window_cutoff, presence_cutoff, like, recovered_like))
         return [(r[0], int(r[1] or 0)) for r in (c.fetchall() or [])]
 
 

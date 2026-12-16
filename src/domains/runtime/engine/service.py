@@ -9345,6 +9345,16 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             result_validity_demotion)
         _category_kw["failure_category"] = (
             result_validity_demotion(_rv_result).get("failure_category") or "")
+    # Issue #7026：缺交接自愈终态标记——唯一收口点（成功终态且终态写入前，保证
+    # 「任务已 completed」与「已恢复」对下一次指标求值同时可见）；失败/blocked/
+    # 瞬时重试回队不经过（终态非 completed 或已提前 return）。端点与流收尾路径
+    # 均汇总到这里，禁止在 routes/tasks.py 或 _finalize_stream_end_locked 另写一份。
+    if _task_terminal_status == "completed" and task:
+        try:
+            from src.domains.runtime.handoff_guard import mark_handoff_recovered
+            mark_handoff_recovered(task)
+        except Exception as _hr:  # noqa: BLE001 - 标记失败只影响可见性，不阻断收尾
+            log.warning(f"complete_task: handoff recovered mark failed task={task_id}: {_hr}")
     update_task_status(task_id, _task_terminal_status,
                        exit_code=exit_code, result_text=result_text or "",
                        usage_json=json.dumps(usage or {}), **_err_kw, **_category_kw)
