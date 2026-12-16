@@ -1691,7 +1691,7 @@ function loadEngineMeta() {
     };
     var fallbackOrgRole = function () {
       API.get('/orgs').then(function (data) {
-        var list = (data && data.items) || [];
+        var list = Array.isArray(data) ? data : ((data && data.items) || []);
         var org = list.find(function (o) { return String(o.id) === String(orgId); });
         if (!org && list.length === 1) org = list[0];
         if (org && org.role) applyRole(String(org.role));
@@ -1701,7 +1701,12 @@ function loadEngineMeta() {
     var r = repo || {};
     var uid = '';
     try { uid = String((JSON.parse(localStorage.getItem('user') || '{}') || {}).id || ''); } catch (e) {}
-    var orgId = String(
+    var orgId = '';
+    try {
+      var _oc = (typeof _orgContext === 'function') ? _orgContext() : null;
+      if (_oc && _oc.id) orgId = String(_oc.id);
+    } catch (e) {}
+    if (!orgId) orgId = String(
       r.orgId || (window._managedRepoOrgMap && window._managedRepoOrgMap[r.fullName])
       || localStorage.getItem('current_org_id') || ''
     );
