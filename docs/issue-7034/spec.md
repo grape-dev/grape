@@ -6,7 +6,7 @@
 
 让 agent 运行镜像 / worker 发行包 / worker 会话的预装工具链基线与仓库及技能要求对齐：
 
-- 会话默认 `python3` ≥ 3.12（仓库源码使用 `dict | None` 等 PEP 604 语法）；
+- 会话默认 `python3` ≥ 3.12（随包解释器是 uv standalone 3.12、随包依赖轮子为 cp312、部署镜像 `python:3.12`）；
 - 预装 grape CLI ≥ 0.3.4（issue-cli / coding-cli 的 Prerequisites 同口径）；
 - 低于下限时输出固定关键字 `WARN toolchain:` 的可 grep 告警，不阻断启动；
 - 把「预装清单 / 版本下限」纳入发布前回归门禁，避免基线再次漂移。
@@ -22,6 +22,21 @@
 - `src/domains/runtime/engine/cli_version_guard.py` + `agent.py`：启动期 python 下限核对，共用 `WARN toolchain:`。
 - `src/domains/runtime/pipeline/event_pipeline.py`：任务解释器解析不写死 `/opt/grape`，coding 与 qa 同口径注入。
 - `scripts/check_runtime_baseline.py` + `scripts/check-all.sh`：四处下限一致性回归门禁。
+
+## 基线依据
+
+`MIN_PYTHON=(3,12)` 钉的是**预装运行时**的版本，不是源码语法要求：
+
+- `src/kernel/worker_package.py:_UV_INSTALL_REQUEST = "3.12"` —— 随包打入的 standalone 解释器；
+- 依赖轮子按该版本 `pip download --only-binary=:all: --python-version` 下载，标签为 cp312；
+- `deploy/Dockerfile:FROM python:3.12-slim` —— 任务会话镜像。
+
+`pyproject.toml` 的 `requires-python = ">=3.10"` 是**仓库源码**的兼容下限（CI 在更低版本上跑），
+两个轴不同，不抬也不纳入运行时门禁（见 `scripts/check_runtime_baseline.py` 模块说明）。
+
+影响面：随包解释器可用时系统 python 不参与（bundled-first）；仅当包内解释器缺失/不可用且
+系统 python < 3.12 时，安装从「降级走在线安装」变为「显式失败 + 给修复指引」。这是本单要的
+显式化——静默降级正是基线漂移的入口。
 
 ## Out of Scope
 

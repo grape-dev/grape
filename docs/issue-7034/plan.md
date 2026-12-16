@@ -21,6 +21,8 @@
 - 安装脚本无法 import Python，其字面量由 `check_runtime_baseline.py` 与 Python 常量双向对齐。
 - 低于下限只告警不阻断（沿用 worker「降级不静默」风格）。
 - 镜像内无 CLI 安装层，故 Dockerfile 只断言 python，CLI 下限由轮子/安装段承载。
+- 3.12 的依据是预装产物（随包 standalone 解释器 + cp312 依赖轮子 + `python:3.12-slim` 镜像），
+  与 `requires-python >=3.10`（源码兼容轴）分别治理；不抬后者。
 
 ## 测试 seam
 

@@ -39,7 +39,7 @@ def python_floor_hint(python_version) -> str | None:
         return None
     return (
         f"{WARN_TOOLCHAIN} python3 {format_version(cur)} 低于 {format_version(MIN_PYTHON)}；"
-        f"任务会话需 >= {format_version(MIN_PYTHON)}（仓库源码使用 PEP 604 语法）。"
+        f"任务会话的随包依赖轮子按 {format_version(MIN_PYTHON)} 构建（cp312），低版本装不上。"
         f"处理：重跑 install-worker.sh 以供给 bundled 解释器。"
     )
 
