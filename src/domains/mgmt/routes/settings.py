@@ -4360,8 +4360,11 @@ def list_vcs_platforms_public():
         })
     return {"platforms": out}
 
-# 展示字段陈旧无害，而端点本身低频访问：TTL 短于访问间隔时每次都要重算聚合。
+# 展示字段陈旧无害，而端点本身低频访问：TTL 必须大于「1 / 访问速率」，否则每个新窗口
+# 都 miss、每次全额重算聚合。该端点实测远低于每分钟一次，故取 300 秒。
 _RECENT_MODELS_TTL = 300.0
+# 键是可见引擎集合，每个用户一份；条目数与在线用户规模同阶，取 64 后整体清空。
+_RECENT_MODELS_CACHE_MAX = 64
 _recent_models_cache: dict[tuple, tuple[float, dict]] = {}
 _recent_models_cache_lock = threading.Lock()
 
@@ -4379,7 +4382,7 @@ def _recent_models_cache_get(key):
 
 def _recent_models_cache_put(key, val) -> None:
     with _recent_models_cache_lock:
-        if len(_recent_models_cache) > 64:
+        if len(_recent_models_cache) > _RECENT_MODELS_CACHE_MAX:
             _recent_models_cache.clear()
         _recent_models_cache[key] = (time.time(), copy.deepcopy(val))
 
@@ -4397,7 +4400,7 @@ def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
         return {}
     # 引擎列表首屏每次都要这份聚合，而它是一条 GROUP BY 全表聚合的查询（生产实测
     # 单条 484ms，占该端点进程内耗时的近七成）。「最近使用模型」是展示字段，
-    # 60 秒内的陈旧无害；键取可见引擎集合，命中率在常态下接近 100%。
+    # _RECENT_MODELS_TTL 内的陈旧无害；键取可见引擎集合。
     _cache_key = tuple(sorted(set(ids)))
     _cached = _recent_models_cache_get(_cache_key)
     if _cached is not None:
