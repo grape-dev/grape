@@ -521,24 +521,38 @@ def enforce_repo_identity_env(env: dict, repo_key: str = "") -> list:
 _BOT_ACCOUNT_TYPES = frozenset({"bot", "robot", "service", "app"})
 
 
-def _bot_entry_blocks_owner(entry, low_owner: str) -> bool:
-    """判断单条 bot 身份记录是否应拦截 owner（Issue #5403 同名消歧）。
+def _bot_entry_blocks_owner(entry, low_owner: str, owner_id: str = "",
+                            owner_owns_repo: "bool | None" = None) -> bool:
+    """判断单条 bot 身份记录是否应拦截 owner（Issue #7136：按账号归属，不按名字）。
 
-    - 纯字符串（旧口径）：仅按用户名 lower 等值拦截，保持既有测试与安全边界。
-    - 结构化 dict：用户名命中后，再按账号事实判定：
-      * ``verified=False``（登记名与 bot 凭据账号不同名 / 解析失败）→ 放行，避免同名误杀；
-      * 账号类型为显式非 bot（user/human/normal）→ 放行；
-      * 其余（确认的 bot 类型 / 旧式无类型记录）→ 拦截。
+    名字只是「这条登记记录是否与本次 owner 相关」的筛子，拦不拦由账号事实决定：
 
-    判据只到「登记名 vs bot 凭据账号」，不引入 owner 账号 id：owner 的账号事实在
-    出站路径上无从取得，接一个无调用方的 id 参数只会让文档与实现不一致（PR #3229
-    复审 Optional）。
+    - 结构化 dict（出站代理路径的记录）：``owner_owns_repo=True``（仓库元数据证明该
+      owner 名下就是这个仓）→ 放行，哪怕该账号同时被登记成平台 bot——个人 PAT 被配成
+      平台 bot token 时，平台 bot 账号本来就是属主本人；
+    - ``owner_owns_repo`` 不是显式 ``False``（``None``=上游不可判定）→ 放行：不可判定的
+      事实不能当 bot 证据，否则上游一次抖动就把真实属主判成 bot（#7136 的原症状）；
+    - 任一侧账号 id 缺失 → 放行（账号事实不可得 = fail-open，不得回落到名字等值，
+      否则 #7136 的同名属主回归原样复现）；
+    - 两侧 id 不同 → 放行（只是同名，不是同一个账号）；
+    - 两侧 id 相同且 ``owner_owns_repo=False``（该账号名下没有这个仓）→ 拦截；
+    - 登记记录显式声明非 bot 类型（user/human/…）→ 放行。
+    - 纯字符串（旧口径，调用方没有账号事实输入）：保持 #4087 的名字等值拦截。
+
+    ``verified`` 不参与判定：它只表示登记名与 bot 凭据 login 一致，而平台 bot 名就是
+    由该 login 派生的，所以它是恒真条件，用作 bot 判据即 #7136 的回归。
     """
     if isinstance(entry, dict):
         username = str(entry.get("username") or entry.get("login") or "").strip()
         if not username or username.lower() != low_owner:
             return False
-        if entry.get("verified") is False:
+        if owner_owns_repo is not False:
+            return False
+        _bot_id = str(entry.get("id") or "").strip()
+        _owner_id = str(owner_id or "").strip()
+        if not _bot_id or not _owner_id:
+            return False
+        if _bot_id != _owner_id:
             return False
         _type = str(entry.get("type") or entry.get("account_type") or "").strip().lower()
         if _type and _type not in _BOT_ACCOUNT_TYPES:
@@ -548,16 +562,20 @@ def _bot_entry_blocks_owner(entry, low_owner: str) -> bool:
     return bool(_name) and _name.lower() == low_owner
 
 
-def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "gitcode") -> str:
+def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "gitcode",
+                        owner_id: str = "", owner_owns_repo: "bool | None" = None) -> str:
     """出站前硬校验 owner/repo（Issue #4087），返回空串=合法，否则结构化错误码。
 
     判据（对齐 Issue #4087 期望行为 2/3）：
     - ``INVALID_REPO_FULL_NAME``：owner 或 repo 为空 / 含路径分隔符（畸形路径不得进路由，
       否则会落到框架层 405，掩盖真正的身份错位）；``.`` / ``..`` 同样视为非法段。
-    - ``REPO_OWNER_IS_BOT``：owner 命中 bot 账号名（把 bot 账号当仓库属主是 404
-      ``Project not found`` 的直接根因）。Issue #5403：同一用户名可能既是真实属主
-      也被（陈旧/错配地）登记为 bot；结构化 bot 记录（``{username,type,verified}``）
-      仅在「登记名与 bot 凭据账号同名且类型确认为 bot」时拒绝，同名普通账号放行。
+    - ``REPO_OWNER_IS_BOT``：owner 段指向平台 bot 账号**且该账号名下不是这个仓**（把 bot
+      账号当仓库属主是 404 ``Project not found`` 的直接根因）。
+
+    归属事实由 ``owner_id`` / ``owner_owns_repo`` 传入（调用方经
+    ``mgmt.public.get_owner_account_identity`` 解析）。拒绝需要**正向证据**：所有权
+    ``owner_owns_repo`` 显式为 ``False`` 且两侧账号 id 相同；事实缺失一律放行——Issue
+    #7136：同名属主的唯一证据曾是「登记名 == bot 凭据 login」，而该等值恒真。
 
     GitLab 家族（多级命名空间）owner 允许含 ``/``——由 ``_namespace_provider`` 判定，
     其余平台 owner 段不得含 ``/``（零回归：gitcode/github 语义不变）。
@@ -581,7 +599,7 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
         return REPO_IDENTITY_ERR_INVALID
     low = o.lower()
     for b in bot_accounts or ():
-        if _bot_entry_blocks_owner(b, low):
+        if _bot_entry_blocks_owner(b, low, owner_id, owner_owns_repo):
             return REPO_IDENTITY_ERR_OWNER_IS_BOT
     return ""
 
