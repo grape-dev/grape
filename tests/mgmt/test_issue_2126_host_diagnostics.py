@@ -17,8 +17,7 @@ def _ensure_tables():
     db_setup.init_database()
 
 
-@pytest.fixture(autouse=True)
-def _clean_repo():
+def _purge_diagnose_rows():
     with db_lock:
         c = db.cursor()
         try:
@@ -26,7 +25,15 @@ def _clean_repo():
         except Exception:
             pass
         db.commit()
+
+
+@pytest.fixture(autouse=True)
+def _clean_repo():
+    # 前后都清：只清「之前」时，本文件最后一个用例插的行会留在库里，
+    # 污染后续文件（真实发生：顺序 [2126 → lobby] 时 lobby 两条用例红）。
+    _purge_diagnose_rows()
     yield
+    _purge_diagnose_rows()
 
 
 def _add_repo(webhook_id=0):
