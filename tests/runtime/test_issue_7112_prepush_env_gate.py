@@ -51,8 +51,8 @@ def _fake_guard(root, marker, rc=0):
         "_real = importlib.util.module_from_spec(_spec)\n"
         "_spec.loader.exec_module(_real)\n"
         "\n"
-        "def pre_push_env_probe_main(argv=None):\n"
-        "    return _real.pre_push_env_probe_main(argv)\n"
+        "def pre_push_env_probe_main():\n"
+        "    return _real.pre_push_env_probe_main()\n"
         "\n"
         "def pre_push_env_degrade_main(argv=None):\n"
         "    return _real.pre_push_env_degrade_main(argv)\n"
@@ -116,12 +116,32 @@ _FAILING_LOCAL_HOOK = (
     "echo 'pnpm verify:fast: connection refused to database' >&2\n"
     "exit 3\n")
 _PASSING_LOCAL_HOOK = "#!/bin/sh\n" 'echo ran > "{MARKER}"\n' "exit 0\n"
+# 与 pnpm/PostgreSQL/凭据都无关的真实失败：探测到缺失也不得据此降级（QA F1）。
+_UNRELATED_FAILING_LOCAL_HOOK = (
+    "#!/bin/sh\n"
+    'echo ran > "{MARKER}"\n'
+    "echo 'ruff check: 3 errors' >&2\n"
+    "exit 3\n")
+_RC127_LOCAL_HOOK = (
+    "#!/bin/sh\n"
+    'echo ran > "{MARKER}"\n'
+    "echo 'sh: 1: some-command: not found' >&2\n"
+    "exit 127\n")
 
 
 def _run(hook, repo, env):
     return subprocess.run(["/bin/sh", hook, "origin", "url"], check=False,
                           input=REF_LINE, text=True, capture_output=True,
                           env=env, cwd=str(repo))
+
+
+def _task_db(path, task_id="t-7112"):
+    """真实钩子进程写诊断槽用的 sqlite 任务库（DEVOPS_DB_PATH + sqlite 后端）。"""
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE agent_tasks (id TEXT PRIMARY KEY, errors TEXT)")
+    conn.execute("INSERT INTO agent_tasks VALUES (?, ?)", (task_id, None))
+    conn.commit()
+    conn.close()
 
 
 @pytest.fixture
@@ -195,6 +215,98 @@ def test_strict_mode_restores_hard_failure(tmp_path, monkeypatch):
     # 严格模式阻断发生在本地钩子之后：守卫不再执行，也不写降级记录。
     assert "guard-ran=deployed" not in r.stderr
     assert f"{dep.ENV_DEGRADE_ERROR_CODE}：reasons=" not in r.stderr
+
+
+def test_unrelated_failure_with_missing_pnpm_hard_fails(tmp_path, monkeypatch):
+    """失败侧证据不足：缺 pnpm 但钩子输出是 lint 错误，不得降级放行（QA F1）。"""
+    repo, hook = _install(tmp_path, monkeypatch, _UNRELATED_FAILING_LOCAL_HOOK,
+                          "unrelated-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=False))
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 3, r.stderr
+    assert (Path(tmp_path) / "unrelated-ran.txt").read_text().strip() == "ran"
+    assert "skipped_env_missing" not in r.stderr
+    assert f"{dep.ENV_DEGRADE_ERROR_CODE}：reasons=" not in r.stderr
+    assert "无法确认该失败由环境缺失引起" in r.stderr
+    assert dep.PRE_PUSH_ENV_DEGRADE_ENV in r.stderr
+    assert "guard-ran=deployed" not in r.stderr
+
+
+def test_force_degrade_channel_degrades_unrelated_failure(tmp_path, monkeypatch):
+    """显式确认通道：人工确认环境缺失后，证据不足的失败也可强制降级。"""
+    repo, hook = _install(tmp_path, monkeypatch, _UNRELATED_FAILING_LOCAL_HOOK,
+                          "forced-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=False))
+    env[dep.PRE_PUSH_ENV_DEGRADE_ENV] = "1"
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert "skipped_env_missing" in r.stderr
+    assert "人工确认强制降级" in r.stderr
+    assert "guard-ran=deployed" in r.stderr
+
+
+def test_local_rc_127_degrades_even_without_matching_output(tmp_path, monkeypatch):
+    """退出码 126/127 自身即失败侧一手证据，输出无需命中缺失项。"""
+    repo, hook = _install(tmp_path, monkeypatch, _RC127_LOCAL_HOOK, "rc127-ran.txt")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=False))
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert "skipped_env_missing" in r.stderr
+    assert "hook_exit=127" in r.stderr
+    assert "guard-ran=deployed" in r.stderr
+
+
+def test_env_degrade_persists_inside_real_hook_process(tmp_path, monkeypatch):
+    """真实钩子独立进程里落库：SELECT errors 能看到 env_degrade + 输出尾部（QA F2）。"""
+    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "persist-ran.txt")
+    db_path = Path(tmp_path) / "tasks.db"
+    _task_db(db_path)
+    env = _hook_env(_bin_dir(tmp_path, pnpm=False))
+    env.update({
+        "GRAPE_TASK_ID": "t-7112",
+        "DEVOPS_DB_PATH": str(db_path),
+        "DEVOPS_DB_BACKEND": "sqlite",
+    })
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert "已写入任务诊断槽" in r.stderr
+    errors = sqlite3.connect(db_path).execute(
+        "SELECT errors FROM agent_tasks WHERE id='t-7112'").fetchone()[0]
+    entries = importlib.import_module("json").loads(errors)
+    degraded = [e for e in entries if e["error_code"] == dep.ENV_DEGRADE_ERROR_CODE]
+    assert len(degraded) == 1
+    assert degraded[0]["hook_exit_code"] == 3
+    assert "connection refused to database" in degraded[0]["hook_output_tail"]
+    assert dep.PRE_PUSH_REASON_PNPM_MISSING in degraded[0]["reasons"]
+    assert dep.PRE_PUSH_REASON_POSTGRES_MISSING in degraded[0]["reasons"]
+
+
+def test_env_degrade_write_failure_emits_aggregate_marker(tmp_path, monkeypatch):
+    """诊断槽写不进去（任务行缺失）时升级为固定 marker，不再 debug 静默。"""
+    repo, hook = _install(tmp_path, monkeypatch, _FAILING_LOCAL_HOOK, "missing-row-ran.txt")
+    db_path = Path(tmp_path) / "tasks.db"
+    _task_db(db_path, task_id="someone-else")
+    env = _hook_env(_bin_dir(tmp_path, pnpm=False))
+    env.update({
+        "GRAPE_TASK_ID": "t-7112",
+        "DEVOPS_DB_PATH": str(db_path),
+        "DEVOPS_DB_BACKEND": "sqlite",
+    })
+
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert dep.ENV_DEGRADE_WRITE_FAILED_MARKER in r.stderr
+    assert "task=t-7112" in r.stderr and "task_row_missing" in r.stderr
+    assert "skipped_env_missing" in r.stderr
 
 
 def test_code_failure_still_hard_fails_when_dependencies_present(tmp_path, monkeypatch,

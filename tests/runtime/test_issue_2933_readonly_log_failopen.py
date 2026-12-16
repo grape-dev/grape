@@ -138,8 +138,8 @@ def test_hook_template_version_bumped():
     # 版本递增到 2028-11。
     # Issue #7112：本地钩子执行前探测 pnpm/PostgreSQL/数据库凭据、失败后按探测事实
     # 归因（skipped_env_missing 降级 / 严格模式硬失败），模板新增 shell 层门禁分支，
-    # 版本递增到 2028-12。
-    assert bg.HOOK_TEMPLATE_VERSION == "2028-12"
+    # 版本递增到 2028-12；QA F1/F2 改为失败侧证据优先并先落库后打印，递增到 2028-13。
+    assert bg.HOOK_TEMPLATE_VERSION == "2028-13"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
 
