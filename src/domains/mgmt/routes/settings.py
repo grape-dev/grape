@@ -4360,31 +4360,13 @@ def list_vcs_platforms_public():
         })
     return {"platforms": out}
 
-# 展示字段陈旧无害，而端点本身低频访问：TTL 必须大于「1 / 访问速率」，否则每个新窗口
-# 都 miss、每次全额重算聚合。该端点实测远低于每分钟一次，故取 300 秒。
+# 展示字段陈旧无害。该端点四台合计实测约每 14 秒一次请求，取 20 倍余量；条目按引擎计、
+# 不按可见集合，所以分页/筛选各自命中同一份结果，跨用户共享。
 _RECENT_MODELS_TTL = 300.0
-# 键是可见引擎集合，每个用户一份；条目数与在线用户规模同阶，取 64 后整体清空。
-_RECENT_MODELS_CACHE_MAX = 64
-_recent_models_cache: dict[tuple, tuple[float, dict]] = {}
+# 在册引擎实测 125 个（单 owner 最多 118 个）；触顶整体清空后下一次请求全量聚合一次。
+_RECENT_MODELS_CACHE_MAX = 512
+_recent_models_cache: dict[int, tuple[float, dict]] = {}
 _recent_models_cache_lock = threading.Lock()
-
-
-def _recent_models_cache_get(key):
-    with _recent_models_cache_lock:
-        hit = _recent_models_cache.get(key)
-    if not hit:
-        return None
-    ts, val = hit
-    if time.time() - ts > _RECENT_MODELS_TTL:
-        return None
-    return copy.deepcopy(val)
-
-
-def _recent_models_cache_put(key, val) -> None:
-    with _recent_models_cache_lock:
-        if len(_recent_models_cache) > _RECENT_MODELS_CACHE_MAX:
-            _recent_models_cache.clear()
-        _recent_models_cache[key] = (time.time(), copy.deepcopy(val))
 
 
 def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
@@ -4395,16 +4377,25 @@ def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
     返回 {runtime_id: [{model, count, last_used_at}, ...]}；无用量/异常返回空 dict。
     安全约束（Issue #865 Spec）：仅聚合模型名字段，不取 base_url/api_key。
     """
-    ids = [int(rid) for rid in (runtime_ids or []) if rid]
+    ids = sorted({int(rid) for rid in (runtime_ids or []) if rid})
     if not ids:
         return {}
     # 引擎列表首屏每次都要这份聚合，而它是一条 GROUP BY 全表聚合的查询（生产实测
     # 单条 484ms，占该端点进程内耗时的近七成）。「最近使用模型」是展示字段，
-    # _RECENT_MODELS_TTL 内的陈旧无害；键取可见引擎集合。
-    _cache_key = tuple(sorted(set(ids)))
-    _cached = _recent_models_cache_get(_cache_key)
-    if _cached is not None:
-        return _cached
+    # _RECENT_MODELS_TTL 内的陈旧无害。缓存键取单个引擎 id：列表请求各自带一页的
+    # 引擎集合，用集合当键会让每页、每种筛选各 miss 一次。
+    _now = time.time()
+    out: dict[int, list[dict]] = {}
+    _missing: list[int] = []
+    with _recent_models_cache_lock:
+        for _rid in ids:
+            _hit = _recent_models_cache.get(_rid)
+            if _hit is not None and _now - _hit[0] <= _RECENT_MODELS_TTL:
+                out[_rid] = copy.deepcopy(_hit[1])
+            else:
+                _missing.append(_rid)
+    if not _missing:
+        return out
     from src.kernel.session_manager import db, db_lock
     out: dict[int, list[dict]] = {}
     merged: dict[int, dict[str, dict]] = {}
@@ -4414,11 +4405,11 @@ def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
         # 走 provider（GSB，mgmt → insight）；失败回落 insight 域原语
         try:
             from src.kernel.gsb.provider import get_service as _gs
-            _rows = _gs("insight").aggregate_llm_usage(ids)
+            _rows = _gs("insight").aggregate_llm_usage(_missing)
         except Exception as _ge:  # noqa: BLE001
             from src.kernel.config import log as _lg
             _lg.debug(f"settings: provider aggregate_llm_usage failed, fallback: {_ge}")
-            _rows = _insight_public.aggregate_llm_usage(ids)
+            _rows = _insight_public.aggregate_llm_usage(_missing)
         for eng_id, m_key, m_raw, cnt, last_used in _rows:
                 # 归一名（空/unknown 回落 raw，仍无效归一哨兵）与总览同一口径
                 # （insight.effective_model，Issue #6456）。
@@ -4441,11 +4432,20 @@ def _recent_models_by_runtime(runtime_ids: list[int]) -> dict[int, list[dict]]:
                         row["last_used_at"] = last_used or ""
     except Exception as e:
         log.warning(f"recent_models aggregation failed: {e}")
-        return {}
+        return out
+    _fresh: dict[int, list[dict]] = {}
     for eng_id, by_model in merged.items():
         rows = sorted(by_model.values(), key=lambda r: (-r["count"], r["last_used_at"]))
-        out[eng_id] = rows[:_RECENT_MODELS_TOP_N]
-    _recent_models_cache_put(_cache_key, out)
+        _fresh[eng_id] = rows[:_RECENT_MODELS_TOP_N]
+    # 没有用量历史的引擎也落空结果，否则每页都会为同一批引擎重复聚合。
+    for _rid in _missing:
+        _fresh.setdefault(_rid, [])
+    with _recent_models_cache_lock:
+        if len(_recent_models_cache) + len(_fresh) > _RECENT_MODELS_CACHE_MAX:
+            _recent_models_cache.clear()
+        for _rid, _val in _fresh.items():
+            _recent_models_cache[_rid] = (_now, copy.deepcopy(_val))
+    out.update(_fresh)
     return out
 
 def _attach_engine_models(runtimes: list[dict]) -> None:
