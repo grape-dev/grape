@@ -70,6 +70,6 @@ def test_mgmt_claim_fallback_registered_once_per_method_path():
 
 
 def test_worker_upstream_env_override(monkeypatch):
-    monkeypatch.setenv("GRAPE_WORKER_URL", "http://10.0.0.9:9000/")
+    monkeypatch.setenv("GRAPE_WORKER_URL", "http://worker.example.com:9000/")
     body = runtime_claim_hint.build_mgmt_runtime_claim_redirect(CLAIM_URLS[0])
-    assert body["worker_upstream"] == "http://10.0.0.9:9000"
+    assert body["worker_upstream"] == "http://worker.example.com:9000"
