@@ -14,7 +14,7 @@ except Exception:  # noqa: BLE001
 from src.kernel.config import log
 # Issue #2695（#2695 移植）：部署门常量复用 kernel.cli_version 单一事实源
 #（worker_package/安装脚本/启动核对三方共用同一对象，禁止各自硬编码）。
-from src.kernel.cli_version import GRAPE_CLI_MIN_VERSION  # noqa: F401  re-export for packager/tests
+from src.kernel.cli_version import GRAPE_CLI_MIN_VERSION, parse_version, version_below  # noqa: F401  re-export for packager/tests
 
 ROOT = os.path.abspath(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 CACHE_DIR = os.path.join(ROOT, "data", "cache", "worker-package")
@@ -272,19 +272,43 @@ def _git_retry(args: list[str], retries: int = 3, base_delay: float = 1.0) -> No
                 raise
 
 
+def _grape_wheel_files(whl_dir: str) -> list[str]:
+    """wheels/ 下的 grape CLI 轮子（发行名 `grape` 或 `grape_cli`），排除依赖轮子。"""
+    out = []
+    for f in os.listdir(whl_dir):
+        if not f.endswith(".whl"):
+            continue
+        base = f.split("-", 1)[0].lower()
+        if base in ("grape", "grape_cli"):
+            out.append(f)
+    return out
+
+
+def _wheel_version(filename: str) -> tuple:
+    """从 `grape-0.1.5-py3-none-any.whl` / `grape_cli-0.3.4-...` 取版本元组；解析失败返回 ()。"""
+    parts = filename.split("-")
+    return parse_version(parts[1]) if len(parts) >= 2 else ()
+
+
+def _below_floor_grape_wheels(whl_dir: str) -> list[str]:
+    return [f for f in _grape_wheel_files(whl_dir)
+            if version_below(_wheel_version(f), GRAPE_CLI_MIN_VERSION)]
+
+
 def _ensure_grape_cli_wheel(whl_dir: str) -> str:
     """把 grape-cli 构建成 wheel 放入 wheels/（离线随包安装）。
 
-    - wheels/ 已含 `grape-*.whl` **且** `.grape-cli-built` 标记存在 → 跳过
+    - wheels/ 已含 grape 轮子**全部 >= 部署门** **且** `.grape-cli-built` 标记存在 → 跳过
       （标记证明该 wheel 是本进程构建的当前快照）；
-    - 否则懒拉 grape-cli 源码（浅克隆到 CACHE_DIR），清掉旧 grape-*.whl（#896：
+    - 否则懒拉 grape-cli 源码（浅克隆到 CACHE_DIR），清掉旧 grape 轮子（#896：
       陈旧 wheel 缓存一旦过期永远过期——同文件名 pip wheel 报错、pip install
       同版本号不重解压，缺 GRAPE_AUTH_FILE 的旧 CLI 随包下发永不自愈），
+      并删掉任何低于部署门的轮子（Issue #7034：旧轮子不得随包下发），
       `pip wheel` 产出到 wheels/ 并写标记；
     - 失败仅告警：安装侧回退在线（现状兜底，不影响包构建）。
     """
     marker = os.path.join(whl_dir, ".grape-cli-built")
-    have = any(f.startswith("grape-") and f.endswith(".whl") for f in os.listdir(whl_dir))
+    have = bool(_grape_wheel_files(whl_dir)) and not _below_floor_grape_wheels(whl_dir)
     if have and os.path.isfile(marker):
         return whl_dir
     src = os.path.join(CACHE_DIR, "grape-cli-src")
@@ -298,20 +322,28 @@ def _ensure_grape_cli_wheel(whl_dir: str) -> str:
                 _git_retry(["-C", src, "pull", "--ff-only"])
             except Exception:
                 pass  # 更新失败用已有缓存
-        # 重建前先清旧 grape-*.whl（#896）：陈旧 wheel（内容与远端 HEAD 不一致）
+        # 重建前先清旧 grape 轮子（#896）：陈旧 wheel（内容与远端 HEAD 不一致）
         # 留在 wheels/ 会随包下发并骗过安装端版本判断，不允许存活。
         # 删除失败仅告警不中断（占用等场景），由后续构建重试收敛。
-        for f in os.listdir(whl_dir):
-            if f.startswith("grape-") and f.endswith(".whl"):
-                try:
-                    os.remove(os.path.join(whl_dir, f))
-                except Exception as e:
-                    log.warning(f"worker_package: failed to remove stale grape wheel {f}: {e}")
+        for f in _grape_wheel_files(whl_dir):
+            try:
+                os.remove(os.path.join(whl_dir, f))
+            except Exception as e:
+                log.warning(f"worker_package: failed to remove stale grape wheel {f}: {e}")
         subprocess.run(
             [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", src,
              "--no-deps", "-w", whl_dir],
             check=True, capture_output=True, text=True, timeout=600,
         )
+        # Issue #7034：低于部署门的轮子不得随包下发（懒构建结果同样要过门）。
+        for f in _below_floor_grape_wheels(whl_dir):
+            try:
+                os.remove(os.path.join(whl_dir, f))
+                log.warning(
+                    f"worker_package: removed grape wheel below deploy floor "
+                    f"{f} (< {'.'.join(map(str, GRAPE_CLI_MIN_VERSION))})")
+            except Exception as e:
+                log.warning(f"worker_package: failed to remove below-floor grape wheel {f}: {e}")
         with open(marker, "w", encoding="utf-8") as f:
             f.write("built")
         log.info(f"worker_package: grape-cli wheel built into {whl_dir}")
