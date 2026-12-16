@@ -53,14 +53,14 @@
           <div class="cd">
             <div class="cd-h"><h2>角色列表</h2></div>
             <table class="tbl">
-              <thead><tr><th>角色</th><th>类型</th><th>版本</th><th>操作</th></tr></thead>
+              <thead><tr><th>角色</th><th>类型</th><th>操作</th></tr></thead>
               <tbody>
                 <tr v-for="r in roles" :key="r.code">
                   <td>{{ r.name_zh || r.code }} <code>{{ r.code }}</code></td>
                   <td>{{ r.is_system ? '系统' : '自定义' }} · {{ r.role_domain === 'org' ? '组织级' : r.role_domain === 'repo' ? '仓库级' : '混合' }}</td>
-                  <td>{{ r.version }}</td>
                   <td>
                     <button class="bt bt-s bt-o" @click="showRole(r.code)">详情</button>
+                    <button v-if="!r.is_system" class="bt bt-s bt-o" @click="editRole(r)">编辑</button>
                     <button class="bt bt-s bt-o" @click="copyRole(r.code)">复制</button>
                     <button v-if="!r.is_system" class="bt bt-s bt-o" @click="removeRole(r.code)">删除</button>
                   </td>
@@ -123,7 +123,6 @@
                 <option value="repo">指定仓库</option>
               </select>
               <select v-if="grantKind === 'repo'" v-model="grantRepo" class="ipt">
-                <option value="">选择仓库</option>
                 <option value="__all__">全部仓库</option>
                 <option v-for="repo in repos" :key="repo" :value="repo">{{ repo }}</option>
               </select>
@@ -379,6 +378,7 @@ const grantRoles = computed(() => roles.value.filter((r) => {
 }))
 function onGrantKindChange() {
   if (grantKind.value !== 'repo') grantRepo.value = ''
+  else if (!grantRepo.value) grantRepo.value = '__all__'
   if (!grantRoles.value.some((r) => r.code === grantRoleCode.value)) grantRoleCode.value = ''
 }
 const orgVerifyCaps = computed(() => caps.value.filter((c) => c.domain === orgVerifyKind.value))
@@ -534,6 +534,7 @@ async function previewRole() {
 async function saveRole() {
   const url = '/authz/roles/' + encodeURIComponent(roleCode.value)
   await call('PUT', url, { code: roleCode.value, org_id: orgId.value, selector: null, capabilities: picked.value })
+  G.app.showToast('角色已保存：' + roleCode.value)
   picked.value = []
   previewRoleResult.value = null
   await loadOrg()
@@ -551,6 +552,13 @@ async function removeRole(code) {
 }
 async function showRole(code) {
   roleDetail.value = await call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
+}
+function editRole(r) {
+  roleCode.value = r.code
+  roleDomain.value = r.role_domain === 'repo' ? 'repo' : 'org'
+  previewRoleResult.value = null
+  call('GET', '/authz/roles/' + encodeURIComponent(r.code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
+    .then((d) => { picked.value = (d.items || []).map((x) => x.code) })
 }
 function copyRole(code) {
   roleCode.value = code + '-copy'
