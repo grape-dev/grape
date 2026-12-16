@@ -1,0 +1,24 @@
+# Grape Agent Registry — 五工作节点职责真源(单一事实源)
+# 由 prompt_builder 组装「Agent 通讯录」段时读取;改文案只改本文件,无需动代码。
+# chain 字段仅供展示;可达性判定以场景 nodes 实时计算,不在此维护。
+version: 1
+agents:
+  vod:
+    duty: 需求入口与收敛
+    seek: 新需求 / 需求不清需要澄清引导
+  issue:
+    duty: Spec 设计与任务拆解
+    seek: 需求已清晰,要出方案、拆任务
+  coding:
+    duty: 开发动手:写代码、改文件、跑构建与测试
+    seek: 一切需要"动手实现"的事——写代码、修 bug、改配置、做脚本
+  qa:
+    duty: 质量审查与准入
+    seek: 交付物要审查、验收要核对
+  sre:
+    duty: 部署与运维收尾
+    seek: 构建、部署、发布、回滚
+routing_rule: >-
+  交办统一走 grape a2a handoff(或 tasks complete 的 next_step),必带 issue_number;
+  仅可交办标「可交办」的角色;标「跨场景转交」的按 runbook 跨场景转交流程处理;
+  标「未配置」的角色本场景无法交办,在结论中说明并请求人工介入。

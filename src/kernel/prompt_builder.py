@@ -625,6 +625,127 @@ def build_role_definition(skills=None, agent_type="", repo_key="") -> str:
     ]
     return "\n".join(rules)
 
+
+# ── Agent 通讯录(身份组装 · 职责真源外置资产) ──────────────────────────
+# assets/agent-registry/registry.yaml 是职责/交办规则的单一事实源;
+# 改文案改 yaml,不改代码。yaml 解析失败/文件缺失 → 静默不注入(不阻断组装)。
+
+_DIRECTORY_CACHE: dict = {"mtime": None, "data": None}
+
+def _load_agent_registry() -> dict:
+    """读 assets/agent-registry/registry.yaml(60s TTL 缓存);不可用时返回 {}。"""
+    import time as _time
+    now = _time.time()
+    if _DIRECTORY_CACHE["data"] is not None and _DIRECTORY_CACHE["mtime"] \
+            and now - _DIRECTORY_CACHE["mtime"] < 60:
+        return _DIRECTORY_CACHE["data"]
+    path = os.path.join(os.path.dirname(os.path.dirname(DB_PATH)),
+                        "assets", "agent-registry", "registry.yaml")
+    data = {}
+    try:
+        if os.path.isfile(path):
+            try:
+                import yaml as _yaml
+                data = _yaml.safe_load(open(path, encoding="utf-8")) or {}
+            except ImportError:
+                # PyYAML 缺失时的最小解析兜底(仅本文件的扁平结构)
+                data = _mini_yaml(path)
+    except Exception as e:
+        _log_safe("warning", f"agent registry load failed: {e}")
+        data = {}
+    _DIRECTORY_CACHE["mtime"] = now
+    _DIRECTORY_CACHE["data"] = data if isinstance(data, dict) else {}
+    return _DIRECTORY_CACHE["data"]
+
+def _mini_yaml(path: str) -> dict:
+    """registry.yaml 的最小化解析(两层级联 + 折叠标量);非通用 yaml。"""
+    root: dict = {}
+    cur_top: dict | None = None
+    cur_agent: dict | None = None
+    for raw in open(path, encoding="utf-8"):
+        line = raw.rstrip("\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" ") and line.endswith(":") and ":" not in line[:-1]:
+            cur_top = {}
+            root[line[:-1].strip()] = cur_top
+            cur_agent = None
+            continue
+        if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+            cur_agent = {}
+            if cur_top is not None:
+                cur_top[line.strip()[:-1].strip()] = cur_agent
+            continue
+        m = re.match(r"^(\s*)([A-Za-z_][\w-]*):\s*(.*)$", line)
+        if m and cur_top is not None:
+            indent, key, val = len(m.group(1)), m.group(2), m.group(3).strip()
+            target = cur_agent if (indent >= 4 and cur_agent is not None) else cur_top
+            if indent >= 4 and cur_agent is None:
+                target = cur_top
+            target[key] = val
+    return root
+
+
+def _scene_nodes_for_repo(repo_key: str):
+    """取场景 nodes(启用且可解析的 tag 集合);任何异常返回 None(调用方降级)。"""
+    if not repo_key or ":" not in str(repo_key):
+        return None
+    try:
+        from src.api.pipeline_config import get_scenes_with_pipeline
+        _scenes = get_scenes_with_pipeline(repo_key)
+        if not _scenes:
+            return None
+        _first = _scenes[0] if isinstance(_scenes, list) else (_scenes or {}).get("scenes", [None])[0]
+        _sid = (_first or {}).get("id") or ""
+        if not _sid:
+            return None
+        from src.api.pipeline_config import get_scene_nodes
+        nodes = get_scene_nodes(_sid, repo_key=repo_key) or []
+        tags = set()
+        for n in nodes:
+            if not isinstance(n, dict) or not n.get("enabled", True):
+                continue
+            tag = str(n.get("tag") or n.get("id") or "").strip().lower()
+            if tag:
+                tags.add(tag)
+        return tags or None
+    except Exception as e:
+        _log_safe("debug", f"agent directory scene nodes resolve failed: {e}")
+        return None
+
+def build_agent_directory_section(agent_type: str, repo_key: str = "") -> str:
+    """组装「Agent 通讯录」段(R0)。
+
+    第一层职责表:registry.yaml 静态同文;第二层可达性:按场景 nodes 实时过滤。
+    场景不可解析 → 只出职责表 + 可达性提示行(宁缺勿错)。
+    """
+    reg = _load_agent_registry()
+    agents = (reg.get("agents") or {}) if isinstance(reg, dict) else {}
+    if not agents:
+        return ""
+    rule = str(reg.get("routing_rule") or "").strip()
+    tags = _scene_nodes_for_repo(repo_key)
+    lines = ["\n## Agent 通讯录(需求找谁)", "",
+             "| Agent | 职责 | 什么需求找它 | 本场景 |", "|---|---|---|---|"]
+    for name, info in agents.items():
+        duty = str((info or {}).get("duty") or "").strip()
+        seek = str((info or {}).get("seek") or "").strip()
+        me = "(本节点)" if name == agent_type else ""
+        if name == agent_type:
+            reach = "本节点"
+        elif tags is None:
+            reach = "以 scenes detail 实查为准"
+        elif name in tags:
+            reach = "可交办"
+        else:
+            reach = "未配置(走跨场景转交或说明)"
+        lines.append(f"| {name}{me} | {duty} | {seek} | {reach} |")
+    lines.append("")
+    lines.append(f"交办规则:{rule}")
+    lines.append("交办命令与校验脚本见对应 runbook(如 issue-runbook Step 5)。")
+    return "\n".join(lines)
+
+
 def _build_feishu_context_section(repo_key: str, ctx: dict) -> str:
     """Build the Feishu notification context for prompt injection."""
     lines = ["\n## Feishu Notification Capability\n"]
@@ -1542,12 +1663,13 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
 
     # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署；
     # Issue #6101 QA 复审：coding 也必须知道目标实现仓是其真实落点，否则只在宿主仓空跑）。
+    # 身份组装轮：issue 节点也注入（跨仓需求的 Spec 必须写清每个仓的改动范围）。
     _env_extra_map = evt.get("_env_extra", {}) if isinstance(evt.get("_env_extra"), dict) else {}
     _linked_repos_env = _env_extra_map.get("GRAPE_LINKED_REPOS", "") or os.environ.get("GRAPE_LINKED_REPOS", "")
     _target_repo_env = _env_extra_map.get("GRAPE_TARGET_REPO", "") or os.environ.get("GRAPE_TARGET_REPO", "")
     _target_branch_env = (_env_extra_map.get("GRAPE_TARGET_REPO_BRANCH", "")
                           or os.environ.get("GRAPE_TARGET_REPO_BRANCH", ""))
-    if (_linked_repos_env or _target_repo_env) and agent_type in ("coding", "qa", "sre"):
+    if (_linked_repos_env or _target_repo_env) and agent_type in ("issue", "coding", "qa", "sre"):
         try:
             _lr_list = json.loads(_linked_repos_env) if isinstance(_linked_repos_env, str) else _linked_repos_env
             if _lr_list or _target_repo_env:
@@ -1808,6 +1930,17 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         parts.append(_wf_section)
 
     parts.append("\n## Role Definition\n" + build_role_definition(skills, agent_type=agent_type, repo_key=_rk))
+
+    # Issue #6722 轮(身份组装):Agent 通讯录 — 五工作 agent 全员注入;职责/交办规则
+    # 真源在 assets/agent-registry/registry.yaml(单一事实源),可达性按场景 nodes 实时过滤。
+    # registry 缺失/解析失败 → 静默不注入(不阻断组装)。
+    if agent_type in ("vod", "issue", "coding", "qa", "sre"):
+        try:
+            _dir_section = build_agent_directory_section(agent_type, _rk)
+            if _dir_section:
+                parts.append(_dir_section)
+        except Exception as _dir_e:
+            _log_safe("warning", f"agent directory section inject failed: {_dir_e}")
 
     # Issue #5999：Soul 段在 Role Definition 之后、输出契约之前；soul-only 节点不产出 Skill 段。
     _soul_text = str(soul or "").strip()
