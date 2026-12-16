@@ -61,28 +61,35 @@ def check(log=None, version: str | None = None, probe=None, python_version: str 
 
     `python_version` 缺省（None）= 未知，不判定、不告警；调用方传入运行解释器版本时才核对下限，
     避免「未知 ≠ 陈旧」误报。
+
+    `status` 区分两种漂移，因为处置不同（CLI 要重装随包轮子，python 要换解释器）：
+    `stale` = grape CLI 低于功能门（`detail` 给升级提示）；`python-stale` = 仅 python 低于基线
+    （`detail` 给解释器提示）；`ok` / `unknown` = 达标 / 无法解析。两者同时漂移时 `status=stale`、
+    `detail` 为 CLI 侧原因，`python_detail` 始终承载 python 侧原因。
     """
     say = log or (lambda msg: None)
     py_hint = python_floor_hint(python_version) if python_version is not None else None
     if py_hint:
         say(py_hint)
+    python_stale = bool(py_hint)
     if version is None:
         try:
             version = (probe or probe_cli_version)()
         except Exception as e:
             say(f"grape CLI 版本核对跳过（探活失败：{e}）")
             return {"status": "unknown", "version": "", "floor": "", "detail": str(e),
-                    "python_stale": bool(py_hint)}
+                    "python_stale": python_stale, "python_detail": py_hint or ""}
     floor = intercept_floor()
     hint = issue_id_intercept_hint(version, floor=floor)
     if hint:
         say(hint)
         return {"status": "stale", "version": format_version(parse_version(version)),
                 "floor": format_version(floor), "detail": hint,
-                "python_stale": bool(py_hint)}
+                "python_stale": python_stale, "python_detail": py_hint or ""}
     status = "ok" if parse_version(version) else "unknown"
-    if py_hint and status == "ok":
-        status = "stale"
+    if python_stale and status == "ok":
+        status = "python-stale"
     return {"status": status, "version": str(version or ""),
             "floor": format_version(floor) if floor else "",
-            "python_stale": bool(py_hint)}
+            "detail": (py_hint or "") if status == "python-stale" else "",
+            "python_stale": python_stale, "python_detail": py_hint or ""}

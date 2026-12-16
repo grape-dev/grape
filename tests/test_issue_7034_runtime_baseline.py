@@ -55,12 +55,31 @@ def test_python_guard_warns_below_floor():
     lines: list[str] = []
     out = guard.check(log=lines.append, version="0.3.4", python_version="3.9.9")
     assert out["python_stale"] is True
+    assert out["status"] == "python-stale", out
+    assert "3.12" in out["detail"], out
     assert any(ln.startswith(guard.WARN_TOOLCHAIN) for ln in lines), lines
 
     lines2: list[str] = []
     ok = guard.check(log=lines2.append, version="0.3.4", python_version="3.12.1")
     assert ok["status"] == "ok" and ok["python_stale"] is False
+    assert ok["detail"] == ""
     assert lines2 == []
+
+
+def test_python_guard_distinguishes_the_two_drifts():
+    """CLI 漂移与 python 漂移的处置不同（重装轮子 vs 换解释器），返回值必须可区分。"""
+    from src.domains.runtime.engine import cli_version_guard as guard
+
+    py_only = guard.check(version="0.3.4", python_version="3.9.9")
+    both = guard.check(version="0.3.3", python_version="3.9.9")
+
+    assert py_only["status"] == "python-stale"
+    assert both["status"] == "stale"
+    assert py_only["status"] != both["status"]
+    # 两种漂移同时发生时各自留痕：detail 给 CLI 侧原因，python_detail 恒给 python 侧原因
+    assert "0.3.4" in both["detail"], both
+    assert "3.12" in both["python_detail"], both
+    assert "3.12" in py_only["python_detail"], py_only
 
 
 def test_python_guard_skips_unknown():
