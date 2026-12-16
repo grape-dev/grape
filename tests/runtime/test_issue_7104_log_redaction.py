@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
 import uuid
 
@@ -88,9 +89,31 @@ def _auth_headers(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def _stream_initial_frames(task_id=TASK_ID, since=0):
-    engine = tl._read_engine(service.get_task(task_id))
-    return tl._mask_messages(service.list_task_messages(task_id, since=since), engine)
+def _raise_timeout(signum, frame):
+    raise TimeoutError("SSE endpoint did not emit the buffered frame in time")
+
+
+def _stream_first_frame(token, task_id=TASK_ID, since=0):
+    """读端点级 SSE 的首个 data 帧后立即断开。
+
+    端点的初始存量帧发送完就进入无限 live 循环，全量消费会挂死；
+    只取第一帧并关闭响应即可让生成器在 finally 中退订。
+    """
+    api = _client()
+    old = signal.signal(signal.SIGALRM, _raise_timeout)
+    signal.alarm(60)
+    try:
+        with api.stream("GET", f"/api/task-logs/{task_id}/stream",
+                        params={"since": since}, headers=_auth_headers(token)) as resp:
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].startswith("text/event-stream")
+            for line in resp.iter_lines():
+                if line.startswith("data: "):
+                    return json.loads(line[6:])
+            pytest.fail("stream closed before emitting the buffered frame")
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def test_write_side_masks_task_messages_and_fanout(monkeypatch):
@@ -147,15 +170,15 @@ def test_read_side_masks_legacy_rows_same_entry_as_stream():
 
 
 def test_stream_endpoint_masks_legacy_rows():
-    _make_task()
+    u, token = _create_reader_token()
+    _make_task(user_id=str(u["id"]))
     _insert_legacy_message(json.dumps(_credential_input()))
 
-    frames = _stream_initial_frames()
-    assert len(frames) == 1
-    body = json.dumps(frames[0], ensure_ascii=False)
+    frame = _stream_first_frame(token)
+    body = json.dumps(frame, ensure_ascii=False)
     assert SECRET not in body
     assert TOKEN_URL not in body
-    assert frames[0]["input"]["client_secret"] == mask_secret_value(SECRET)
+    assert frame["input"]["client_secret"] == mask_secret_value(SECRET)
 
 
 def test_info_endpoint_masks_legacy_coverage_keys():
@@ -185,10 +208,10 @@ def test_messages_stream_info_share_rule_set():
     api = _client()
     messages = api.get(f"/api/task-logs/{TASK_ID}/messages",
                        headers=_auth_headers(token)).json()
-    frames = _stream_initial_frames()
+    frame = _stream_first_frame(token)
     info = api.get(f"/api/task-logs/{TASK_ID}/info", headers=_auth_headers(token)).json()
 
-    for payload in (messages, frames, info["prompt"]):
+    for payload in (messages, [frame], info["prompt"]):
         assert shared not in json.dumps(payload, ensure_ascii=False)
 
 
