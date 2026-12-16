@@ -8132,6 +8132,16 @@ def report_messages(task_id, messages, seq_start: int | None = None, task: dict 
     task = task or get_task(task_id)
     if not task:
         return
+    # Issue #7104：写侧脱敏唯一 choke point。本批消息在落 task_messages、
+    # events.agent_logs、archive 与实时 fanout 之前统一掩码一次，三处共用同一
+    # 掩码副本（不允许各出口自持判据，否则只补 INSERT 仍会从实时通道外泄）。
+    # 精确值层 = 本任务 VCS token + 平台凭据全集（R4），键名层兜底未知凭据。
+    from src.domains.runtime.engine.log_redaction import (
+        log_redact_engine as _log_redact_engine,
+        redact_message as _redact_message,
+    )
+    _redactor = _log_redact_engine([_get_task_token(task)])
+    _messages = [_redact_message(m, _redactor) for m in (messages or [])]
     # 逐步日志前缀：task + 非空的 seq/issue/agent/repo，与 worker 侧（agent.py _esq）对齐便于定位
     _esq_parts = [f"seq={task.get('event_seq') or '?'}"]
     _issue_id = (task.get("issue_id") or "").strip().lstrip("#")
@@ -8145,7 +8155,7 @@ def report_messages(task_id, messages, seq_start: int | None = None, task: dict 
         _esq_parts.append(f"repo:{_repo_key}")
     _esq = "|".join(_esq_parts)
     # 逐步日志（服务端观察：step_start/step_finish 等；远端执行时 step 详情在 worker 日志）
-    for m in (messages or []):
+    for m in _messages:
         if not isinstance(m, dict):
             continue
         _t = m.get("type")
@@ -8157,7 +8167,7 @@ def report_messages(task_id, messages, seq_start: int | None = None, task: dict 
             from src.api.event_archive import append_event_archive_log
             tokens = [_get_task_token(task)]
             hint = task.get("issue_id") or ""
-            for m in messages or []:
+            for m in _messages:
                 if isinstance(m, dict):
                     append_event_archive_log(task["repo_key"], task["event_seq"],
                                              m.get("type", "log"), m, tokens=tokens,
@@ -8173,7 +8183,7 @@ def report_messages(task_id, messages, seq_start: int | None = None, task: dict 
             _logs = [{"type": m.get("type", "log"),
                       "data": m.get("data"),
                       "ts": datetime.now(timezone.utc).isoformat()}
-                     for m in (messages or []) if isinstance(m, dict)]
+                     for m in _messages if isinstance(m, dict)]
             if _logs:
                 from src.domains.runtime.event_store import append_event_agent_logs
                 append_event_agent_logs(task["event_seq"], _logs)
@@ -8184,10 +8194,11 @@ def report_messages(task_id, messages, seq_start: int | None = None, task: dict 
     # 收集落库后的 (原始消息, seq) 对，供 fanout 透传 seq（前端按 seq 去重，跨主 DB 尾随双通道不重复渲染）
     # QA 复审（Spec #1/#4）：只对 dict 消息消耗 seq；INSERT 命中 UNIQUE（预留 seq 与
     # 并发落库/重放撞号）时改用 MAX+1 重试一次——防 INSERT OR IGNORE 静默丢消息
-    _persistable = [m for m in (messages or []) if isinstance(m, dict)]
+    _persistable = [m for m in _messages if isinstance(m, dict)]
     # Issue #6849：worker 侧 418 环境阻断占位会随正常消息到这里。worker 进程不暴露
     # /metrics（无 prometheus_client），拦截计数只有落在主控落库路径才可抓取/告警。
     # 状态码与条数从占位 payload 取（worker 写的就是真实值），与 worker 侧 count 同口径。
+    # Issue #7104 rebase：_persistable 改取掩码副本 _messages，计数与落库同源。
     for _m in _persistable:
         _payload = _waf_blocked_placeholder(_m)
         if not _payload:
@@ -8290,7 +8301,7 @@ def report_messages(task_id, messages, seq_start: int | None = None, task: dict 
     # 传带 seq 的消息：前端按 seq 去重，queue 快路径与 SSE DB 尾随双通道不重复渲染
     try:
         from src.domains.runtime.engine.task_log_stream import fanout
-        fanout(task_id, _seq_messages if _seq_messages else (messages or []))
+        fanout(task_id, _seq_messages if _seq_messages else _messages)
     except Exception as e:
         log.warning(f"report_messages fanout failed: {e}")
     return _receipt
