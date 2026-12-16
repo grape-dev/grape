@@ -110,5 +110,8 @@
   "err_account_not_found": "The {platform} account does not exist. Please check and try again.",
   "err_username_not_found": "This platform account does not exist. Please check and try again.",
   "account_check_unknown": "Unable to verify the account right now; you may still submit.",
-  "account_checking": "Checking the account…"
+  "account_checking": "Checking the account…",
+  "verify_locked": "Verified: {platform} account locked",
+  "err_verify_start": "Could not start account verification, retry or fill manually",
+  "btn_verify_short": "Autofill"
 }

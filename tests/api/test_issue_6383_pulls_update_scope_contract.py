@@ -110,7 +110,7 @@ def _wire(monkeypatch, tmp_path, pr_detail=None, captured=None, origin_task=""):
     db_file = tmp_path / "sessions.db"
     conn = sqlite3.connect(str(db_file))
     try:
-        conn.execute("CREATE TABLE agent_tasks (id TEXT PRIMARY KEY, issue_id TEXT)")
+        conn.execute("CREATE TABLE agent_tasks (id TEXT PRIMARY KEY, issue_id TEXT, env_extra TEXT DEFAULT '{}')")
         conn.execute("INSERT INTO agent_tasks (id, issue_id) VALUES ('task:t-6383', '#6383')")
         conn.commit()
     finally:
@@ -131,6 +131,10 @@ def _wire(monkeypatch, tmp_path, pr_detail=None, captured=None, origin_task=""):
     monkeypatch.setattr(gra, "_vcs_req", _fake_vcs)
     monkeypatch.setattr(gra, "_repo_token", lambda *a, **k: "BOT")
     monkeypatch.setattr(gra, "_pr_origin_task", lambda *a, **k: origin_task)
+    # Issue #6911 新增「同会话成功写事件」来源：本套用例覆写同一会话仓/同一 PR，
+    # 台账会跨用例残留；这里隔离该来源，继续只验证 #6383 的三条归属信号。
+    from src.kernel import outbound_ledger as _ledger
+    monkeypatch.setattr(_ledger, "session_touched_pr", lambda *a, **k: False)
 
 
 def _patch(monkeypatch, tmp_path, json_body, *, pr_detail=None, origin_task=""):

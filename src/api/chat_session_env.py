@@ -59,9 +59,16 @@ def chat_session_env_extra(user_id: int, conv_id: str, repo_key: str, *,
 
     # 恒注入业务 API 基址（Issue #1577：GRAPE_SERVER_URL 承载业务端点，非 runtime 回连地址）；
     # 解析失败仅缺该键，不中断聊天。
+    # Issue #6700：与 resolve_task_server_env 同源区分来源——候选全部被探测拒绝时写
+    # degraded 标记，chat 入队执行环境据此 fail-closed，不再被本机 local_base 静默回填。
     try:
-        from src.kernel.prompt_builder import _resolve_business_server_url
-        env["GRAPE_SERVER_URL"] = _resolve_business_server_url(runtime_id or 0)
+        from src.kernel.prompt_builder import (
+            _resolve_business_base, SERVER_URL_DEGRADED_ENV,
+        )
+        business_url, business_source = _resolve_business_base(runtime_id or 0)
+        env["GRAPE_SERVER_URL"] = business_url
+        if business_source == "degraded":
+            env[SERVER_URL_DEGRADED_ENV] = "1"
     except Exception as e:
         log.warning(f"chat_session_env_extra: resolve server url failed for conv={conv_id}: {e}")
 

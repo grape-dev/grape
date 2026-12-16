@@ -46,13 +46,13 @@ tools:
 
 | 检查项 | 判定命令 | 通过标准 | 失败动作 |
 |--------|---------|---------|---------|
-| CLI 可用 | `grape --version` | ≥0.3.2 | **自愈**：按 `references/grape-cli-installation.md` 自动安装/升级（`timeout 300 pip install git+https://gitcode.com/grape-dev/grape-cli.git`）→ 装好再验证；仍不可用 → 输出「前置检查未通过：<原因>」结束 |
+| CLI 可用 | `grape --version` | ≥0.3.4（`GRAPE_AUTH_FILE` 支持起点；低于此版本不要按三态放行） | **自愈**：按 `references/grape-cli-installation.md` 自动安装/升级（`timeout 300 pip install git+https://gitcode.com/grape-dev/grape-cli.git`）→ 装好再验证；仍不可用 → 输出「前置检查未通过：<原因>」结束 |
 | 契约刷新 | `grape refresh` | 拉取最新契约成功 | **重试** ≤2 次；仍失败 → 继续（回退快照），"命令不识别"时再 refresh |
 | 任务上下文 | `grape tasks current` + `git-repo pulls get` | 拿到任务与 PR 全貌 | PR 定位不到 → STOP（不执行写操作）|
-| 认证变量就绪 | `${VAR:+ok}` 校验（不打印 token）| token/repo/pr 有值 | 缺失 → STOP「前置检查未通过」|
+| 认证变量就绪 | `echo "token=${GRAPE_SESSION_TOKEN:+ok} auth_ready=${GRAPE_AUTH_READY:-0} auth_file=${GRAPE_AUTH_FILE:+set} repo=$REPO_NAME pr=$PR_NUMBER"` | **任一凭据通道成立**：`GRAPE_AUTH_READY=1`、token 非空、或 `GRAPE_AUTH_FILE` 可读且非空（scrub 引擎只有它）；且 repo/pr 有值 | 三种凭据通道**都不成立**或 repo/pr 缺失 → STOP「前置检查未通过」（token 为空本身不算失败）|
 | 瞬时失败（网络/限流）| — | — | **重试**：自动重试 ≤3 次（退避 1s/2s/4s）|
 
-> 本技能无外部凭据类前置——token 由平台注入。
+> 本技能无外部凭据类前置——凭据由平台按三态下发（`GRAPE_AUTH_READY` / `GRAPE_SESSION_TOKEN` / `GRAPE_AUTH_FILE`），无需自行配置。
 
 ## 四、技能定义与执行
 

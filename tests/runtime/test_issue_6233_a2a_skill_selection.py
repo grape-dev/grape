@@ -11,10 +11,20 @@ import tempfile
 
 from unittest.mock import patch
 
+import pytest
+
 from src.domains.runtime.engine import a2a_skill_selection as sel
 from src.domains.runtime.engine.skill_materialize import (
     verify_skill_execution_consistency,
 )
+
+
+@pytest.fixture(autouse=True)
+def _context_named_on(monkeypatch):
+    """These cases cover the switch-on semantics; the default (off) case lives
+    in test_context_named_off_by_default_keeps_node_binding."""
+    monkeypatch.setenv(getattr(sel, "CONTEXT_NAMED_ENV",
+                                 "GRAPE_A2A_CONTEXT_NAMED_SKILL"), "1")
 
 
 def _resolve_ok(name, sid=0, **kwargs):
@@ -45,6 +55,35 @@ def test_context_named_registered_skill_is_selected():
     assert out["origin"] == sel.ORIGIN_CONTEXT_NAMED
 
 
+def test_self_reported_source_skill_is_not_a_target():
+    # A context that opens with the sending node's own skill name is a self
+    # report, not a request for the downstream skill.
+    with patch("src.domains.runtime.public.skill_names_active_scoped",
+               return_value={"flywheel-persist"}), \
+            patch("src.domains.mgmt.public.resolve_skill_dispatch",
+                  side_effect=_resolve_ok):
+        out = sel.select_target_skill(
+            {}, "flywheel-persist: no candidates, hand off to issue triage",
+            "gitcode:o/r")
+    assert out["origin"] == "" and out["skill_id"] == 0
+
+
+def test_context_named_off_by_default_keeps_node_binding(monkeypatch):
+    # A skill named in the change card is the object being changed, not the
+    # skill the next hop must run. With the switch off (default) the prose
+    # must not rewrite the node binding (Issue #887: node name + other skill
+    # id produced a mismatched task).
+    monkeypatch.delenv(getattr(sel, "CONTEXT_NAMED_ENV",
+                                "GRAPE_A2A_CONTEXT_NAMED_SKILL"), raising=False)
+    context = "target_skill=named-skill (repo .grape/skills/auto/, v1.0.0)"
+    with patch("src.domains.runtime.public.skill_names_active_scoped",
+               return_value={"named-skill"}), \
+            patch("src.domains.mgmt.public.resolve_skill_dispatch",
+                  side_effect=_resolve_ok):
+        out = sel.select_target_skill({}, context, "gitcode:example/demo")
+    assert out["origin"] == "" and out["skill_id"] == 0
+
+
 def test_explicit_marker_beats_other_named_skill_in_handoff():
     # review→gate 自然交接正文常同时出现源/目标技能名；显式标记档应选中目标，
     # 不得把「顺带提及的源技能」并入同一候选池判歧义而回落 bound。
@@ -59,7 +98,7 @@ def test_explicit_marker_beats_other_named_skill_in_handoff():
 
 
 def test_weak_candidate_requires_leading_token():
-    # 正文顺带提及（无动作词/标记、非句首）不应被弱候选档当点名。
+    # 正文顺带提及（无动作词/标记、非句首）不应被当作点名。
     with patch("src.domains.runtime.public.skill_names_active_scoped",
                return_value={"flywheel-review"}):
         out = sel.select_target_skill(

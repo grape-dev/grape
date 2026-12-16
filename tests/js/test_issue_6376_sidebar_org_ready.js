@@ -95,13 +95,13 @@ check('组织就绪（团队）：只保留本组织仓库，含组织项目仓'
     '团队组织只展示本组织仓库（组织项目仓保留）');
 });
 
-check('组织就绪（个人空间）：托管仓库全部可见，仅排除组织自动仓库', function () {
+check('组织就绪（个人空间）：只保留个人仓库，团队仓库不出现', function () {
   const got = scopeSidebarRepos(REPOS, { ready: true, ctx: personalCtx });
   assert.ok(names(got).indexOf('team/orgproj') < 0, '个人空间不混入组织项目仓');
   assert.deepStrictEqual(names(got), [
     'ai-grape/grape', 'ai_grape/snake-game-2',
-    'peopleDevOps-gitee/timelinks-community', 'team/alpha', 'team/beta',
-  ], '个人空间：托管普通仓库全部可见（含被团队组织关联的普通仓库）');
+    'peopleDevOps-gitee/timelinks-community',
+  ], '个人空间只保留个人仓库：归属团队组织的仓库（含关联的普通仓库）不可选');
 });
 
 check('组织晚到：落定前不画，就绪集合与直接就绪完全一致', function () {

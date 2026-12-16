@@ -128,6 +128,7 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     ver = _m.group(1) if _m else str(agent_version or "")
     # Issue #3818：任务详情回显同源脱敏——autopilot prompt 里的预签名 query / 口令
     # 不应通过执行详情接口再泄露一次；全文长度保留原始值，便于排查截断。
+    from src.domains.runtime.engine.model_state import engine_model_state
     from src.domains.runtime.engine.payload_guard import redact as _payload_redact
     _prompt_len = len(prompt or "")
     _prompt = _payload_redact(prompt or "")
@@ -161,6 +162,12 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
         "model": model_summary.get("model", ""),
         "model_source": model_summary.get("source", "unknown"),
         "models": model_summary.get("models", []),
+        # Issue #6456：实时日志段与事件详情同一状态机，running 不再显示「未知」
+        "model_state": engine_model_state(
+            str(status or ""), str(task_id),
+            model_summary.get("models") if isinstance(model_summary.get("models"), list) else [],
+            str(agent_name or ""),
+            bool(model_summary.get("usage_present"))),
     }
 
 @router.get("/{task_id}/messages", operation_id="task_logs_messages", summary="Task messages", description="Incremental messages: everything after `since` (monotonic seq).")

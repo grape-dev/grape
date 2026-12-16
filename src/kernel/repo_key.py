@@ -120,6 +120,23 @@ def parse_repo_key(repo_key: str) -> tuple[str, str, str]:
     return provider, owner, repo
 
 
+def repo_address(row: dict) -> tuple[str, str, str]:
+    """托管行的可访问地址 (provider, owner, slug)。
+
+    唯一事实源是仓库的路径段：``full_name`` 优先（改名后最新），其次 ``repo_key``。
+    ``repo_name`` 不参与——元数据刷新曾把 VCS 展示名（如中文名）写进该列，拿它拼
+    ``/repos/{owner}/{repo_name}`` 恒定 404，探活据此把正常仓库判成已删除。凡拼地址
+    的地方都取这里，别再基于 ``repo_name`` 现算一份。
+    """
+    provider, owner, slug = parse_repo_key(str(row.get("repo_key") or ""))
+    full_name = str(row.get("full_name") or "").strip()
+    if "/" in full_name:
+        full_owner, _, full_slug = full_name.rpartition("/")
+        if full_owner and full_slug:
+            return provider, full_owner, full_slug
+    return provider, owner or "", slug or ""
+
+
 def split_owner_repo(owner_repo: str) -> tuple[str, str]:
     """owner/repo（或 gitcode:owner/repo）→ (owner, repo)，兼容带/不带前缀。
 
@@ -457,6 +474,47 @@ def derive_repo_identity(repository: str = "", repo_key: str = "") -> tuple[str,
     """
     res = _resolve_identity(repository, repo_key)
     return res["full_name"], res["owner"], res["name"]
+
+
+REPO_IDENTITY_ENV_KEYS = ("REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME")
+
+
+def write_repo_identity_env(env: dict, full_name: str, owner: str, name: str) -> list:
+    """把仓库身份三元组写为给定派生值，返回被改写的键名（仅不一致时改写）。
+
+    改名回写与一致性收敛都经此落 env，键序与写回循环只在 kernel 维护一份。
+    """
+    changed = []
+    for key, value in zip(REPO_IDENTITY_ENV_KEYS, (full_name, owner, name)):
+        if str(env.get(key) or "").strip() != value:
+            env[key] = value
+            changed.append(key)
+    return changed
+
+
+def enforce_repo_identity_env(env: dict, repo_key: str = "") -> list:
+    """让任务 env 的仓库身份三元组收敛到同一仓库（Issue #4819）。
+
+    ``REPO_FULL_NAME`` 是唯一事实源（缺失回退 ``repo_key``）；``derive_repo_identity``
+    判据失败或无仓库上下文时原样返回（不改写、不猜测）。三键各自有值但指向不同仓库时，
+    按派生值改写不一致的键——技能用 ``--owner "$REPO_OWNER" --repo "$REPO_NAME"``
+    拼出的命令才不会命中错误仓库（403/404）。
+
+    返回被改写的键名列表；调用方据此决定是否写告警/快照标记（本函数不做 I/O）。
+    """
+    if not isinstance(env, dict):
+        return []
+    full = (env.get("REPO_FULL_NAME") or "").strip()
+    rk = (repo_key or env.get("REPO_KEY") or "").strip()
+    if not full and (not rk or rk.startswith("chat:")):
+        return []
+    try:
+        canonical_full, owner, name = derive_repo_identity(full, rk)
+    except Exception:  # noqa: BLE001 - 派生不可用时保持原值（零回归）
+        return []
+    if not canonical_full or not owner or not name:
+        return []
+    return write_repo_identity_env(env, canonical_full, owner, name)
 
 
 # bot 账号类型取值（结构化 bot 身份）；之外的显式类型（user/human/…）视为普通账号。

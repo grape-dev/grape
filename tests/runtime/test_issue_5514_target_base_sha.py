@@ -108,8 +108,12 @@ def test_base_unresolved_keeps_previous_snapshot(monkeypatch):
     evt = {"payload": payload}
     fields = apply_a2a_sha_authority(RK, 0, "coding", evt, payload)
 
+    # Issue #6874：既有快照本身即已解析的派发基准，PR base.sha 缺失时复用它，
+    # 不得把卡片改标 unresolved（否则下游误判无基线而重复实现）。
     assert fields["target_base_sha"] == BASE_OLD, "解析失败不得丢掉既有快照"
-    assert fields.get("target_base_sha_unresolved") is True
+    assert fields["target_base_sha_source"] == "existing_snapshot"
+    assert fields.get("target_base_sha_unresolved") is False
+    assert fields.get("target_base_sha_error") == ""
 
 
 # ---------------------------------------------------------------- env / prompt / merge

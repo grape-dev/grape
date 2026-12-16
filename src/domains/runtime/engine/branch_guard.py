@@ -1359,7 +1359,8 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
     if not push.get("ok"):
         return {"ok": False, "stage": push.get("stage", "push"),
                 "reason": push.get("reason", "push_failed"),
-                "message": push.get("message", "git push failed")}
+                "message": push.get("message", "git push failed"),
+                "error_code": push.get("error_code", "")}
     sha = push.get("sha") or ""
     if sha:
         record_remote_sha(repo_key, head_branch, sha)

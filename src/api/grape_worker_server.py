@@ -123,6 +123,13 @@ app.include_router(tasks.router)
 from src.domains.runtime.routes import commit_binding as commit_binding_routes
 app.include_router(commit_binding_routes.router)
 
+# Issue #6874：A2A 目标 base sha 只读解析入口（POST /api/a2a/base-sha/resolve）。
+# agent 默认运行侧 base_url 指向 worker，该端点必须挂在这里，否则解析请求裸 405，
+# 下游拿不到稳定解析入口。只挂这一条只读路由，不把 webhook/A2A 写入面暴露到 worker。
+from src.domains.runtime.routes import webhook as webhook_routes
+server_common.include_selected(
+    app, webhook_routes.router, paths=("/api/a2a/base-sha",))
+
 # chat 执行端点（POST 系：send / send/stream / submit / send/async 等，设计 §5.5）
 server_common.include_selected(app, chat.router, methods={"POST"})
 

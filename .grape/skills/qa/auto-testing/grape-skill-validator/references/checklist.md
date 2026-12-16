@@ -48,13 +48,13 @@
 - **通过**：包含任务上下文先行条目
 - **失败**：缺少任务上下文先行约束
 
-### B4. 只用 $GRAPE_SESSION_TOKEN（token 作用域）
-- **检查**：安全硬约束/认证说明是否只用 `$GRAPE_SESSION_TOKEN`，未引入旧版平台 token 名（`BOT_*`/`USER_*` 等已删除的注入变量）；`user_only` 端点（auth/skills）说明需 `grape_`/JWT
-- **通过**：token 说明正确
-- **失败**：引用了旧版平台 token 名（`BOT_*`/`USER_*` 类），或把 `$ACCOUNT`（actor）当作 `--owner` 使用
+### B4. 只认平台凭据三态（token / READY / AUTH_FILE）
+- **检查**：安全硬约束/认证说明是否只认平台凭据三态——`$GRAPE_SESSION_TOKEN` 非空、`GRAPE_AUTH_READY=1`、或 `$GRAPE_AUTH_FILE` 可读且非空（dsh/aishell 等 scrub 引擎下 token 恒为空，只有文件通道可用）；未引入旧版平台 token 名（`BOT_*`/`USER_*` 等已删除的注入变量）；`user_only` 端点（auth/skills）说明需 `grape_`/JWT
+- **通过**：凭据说明覆盖三态，或明确「token 为空不算未认证」
+- **失败**：只认 `$GRAPE_SESSION_TOKEN`（scrub 引擎上必误判中止）、引用旧版平台 token 名（`BOT_*`/`USER_*` 类）、或把 actor 变量当作仓库 owner 参数使用
 
 ### B5. 正文不改写声明（如涉及 Issue body 修改）
-- **检查**：涉及修改 Issue/P更新内容的 skill，是否声明「结论用 `issues comments create` 发布，`issues update` 不写 body（防覆盖原始描述）」
+- **检查**：涉及修改 Issue/P更新内容的 skill，是否声明「结论用 `grape git-repo issues comments create` 发布，`issues update` 不写 body（防覆盖原始描述）」
 - **通过**：有声明
 - **失败**：技能会写 Issue 内容但未声明/或示例用 `issues update --json '{"body":...}'` 覆盖 body
 
@@ -63,7 +63,7 @@
 ## C. Prerequisites 检查（3 项）
 
 ### C1. 含 `grape --version` 版本校验
-- **检查**：Prerequisites 是否包含 `grape --version`（≥0.3.2）
+- **检查**：Prerequisites 是否包含 `grape --version`（≥0.3.4）
 - **通过**：包含版本校验 + 未装/过低时自行安装说明
 - **失败**：缺少版本校验
 
@@ -312,7 +312,7 @@
 
 **被检查 skill**：{skill_path}
 **检查时间**：{timestamp}
-**门禁**：SUMMARY run-checks rc={0|1}（缺失视为不合规）
+**门禁**：三态择一 —— ①`SUMMARY run-checks rc={0|1}`（目标仓存在 `scripts/run-checks.sh`）②`check-all rc={0|1}` 或组成门禁证据（lint + check-arch + check-openapi-endpoints + pytest 逐条 rc；目标仓无聚合入口）③`unobserved（仓库未声明机器门禁）`（探测顺序见 validator-runbook Step 3.5；三态全缺视为不合规，`unobserved` 不得写成 ✅）
 **总体结论**：✅ 全部通过 / ❌ 发现 N 项不合规
 
 ## 检查明细

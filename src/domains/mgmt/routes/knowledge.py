@@ -2,7 +2,7 @@
 
 见 docs/new-version2/knowledge-board-design.md：
 - GET  /api/knowledge         聚合返回两类维度知识清单（项目级 + Agent 维度）
-- POST /api/knowledge/entry   成员手动上传知识文档（md/txt/json，鉴权当前用户）
+- POST /api/knowledge/entry   创建知识条目（用户写 source=manual；任务会话写 source=agent）
 - GET  /api/knowledge/{id}    读取单个知识全文（按 id）
 - PUT  /api/knowledge/{id}    更新知识内容
 - DEL  /api/knowledge/{id}    删除知识条目（按 id）
@@ -11,13 +11,15 @@ import os, time, uuid, hashlib, json
 from src.kernel.repo_key import knowledge_obs_prefix
 from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel
-from src.api.deps import get_current_user_or_api_key, require_no_session_token
+from src.api.deps import (get_current_user_or_api_key, require_knowledge_entry_writer,
+                          require_no_session_token)
 from src.api.knowledge import read_entry_content
-from src.domains.mgmt.knowledge import OBS_KEY_NOT_FOUND
+from src.domains.mgmt.auth.audit import log_audit
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.localfs import write_text as _atomic_write
 from src.api.time_utils import normalize_event_time
-from src.api.auth_caps import is_worker_session
+from src.api.auth_caps import (capability_required_detail, is_worker_session,
+                                session_can_write_repo)
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 
@@ -91,6 +93,42 @@ def _check_repo_member(user: dict, repo_key: str):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "权限校验失败"})
 
 
+def _check_agent_entry_repo(user: dict, repo_key: str):
+    """任务会话写知识条目的仓库绑定校验（Issue #5974）。
+
+    与 `_check_repo_member` 同样 fail-closed，但拒绝体带 `capability=repo_scope`，
+    调用方可把「越界」与「凭据缺 knowledge:write」区分开。
+    """
+    if session_can_write_repo(user, repo_key):
+        return
+    raise HTTPException(status_code=403, detail=capability_required_detail(
+        "repo_scope", user, "任务会话只能写入其绑定仓库的知识库"))
+
+
+def _agent_issue_num(task_id: str) -> int:
+    """任务绑定的 Issue 编号（数字），用于 source=agent 条目的溯源；无法解析时返回 0。
+
+    `task_issue_repo` 的 issue_id 可能是 PR 订阅伪 id（`#pr_<PR号>_<scene>`，见
+    event_pipeline 的 PR 订阅任务），首个数字是 PR 号而非 Issue 号；正则截取会把
+    PR 号写进溯源字段。这里收敛到 `issue_ident` 判据：归一后必须是可执行的原生
+    Issue 编号且为数字，否则记 0（知识表 issue_num 是数字列，字符串 ident 同样记 0）。
+    """
+    if not task_id:
+        return 0
+    try:
+        from src.domains.runtime import public as runtime_public
+        row = runtime_public.task_issue_repo(task_id)
+        issue_id = str(row[0] or "") if row else ""
+    except Exception as e:
+        log.debug(f"[knowledge] task issue lookup failed for {task_id}: {e}")
+        return 0
+    from src.kernel.issue_ident import is_actionable_issue_number, normalize_issue_ident
+    ident = normalize_issue_ident(issue_id)
+    if not ident or not is_actionable_issue_number(ident) or not ident.isdigit():
+        return 0
+    return int(ident)
+
+
 _ORG_SCOPE = "org"
 
 
@@ -159,7 +197,7 @@ def list_knowledge(user: dict = Depends(get_current_user_or_api_key),
             "source_seq": r[7] or 0,
             "created_by": r[8] or "",
             "created_at": normalize_event_time(r[9] or ""),
-            "obs_key": (r[10] or "") if r[10] != OBS_KEY_NOT_FOUND else "",
+            "obs_key": r[10] or "",
             "source": r[13] or "",
             "description": r[15] or "",
             "name": r[16] or "",
@@ -352,12 +390,27 @@ def _get_knowledge_by_id(knowledge_id: int):
         "agent_type": row[3] or "", "issue_num": row[4] or 0,
         "file_path": row[5], "status": row[6] or "accepted",
         "source_seq": row[7] or 0, "created_by": row[8] or "",
-        "created_at": row[9] or "", "obs_key": (row[10] or "") if row[10] != OBS_KEY_NOT_FOUND else "",
+        "created_at": row[9] or "", "obs_key": row[10] or "",
         "content_hash": row[11] or "", "updated_at": row[12] or "",
         "source": row[13] or "", "archived": row[14] or 0,
         "description": row[15] or "",
         "name": row[16] or "",
     }
+
+
+def _require_repo_admin(user: dict, repo_key: str, message: str):
+    """仓库托管者（`user_repos.is_admin`）校验，fail-closed。"""
+    from src.domains.mgmt.user.db import get_user_repos
+    user_id = user.get("id")
+    try:
+        repos = get_user_repos(user_id) or []
+        is_admin = any(r.get("repo_key") == repo_key and r.get("is_admin") for r in repos)
+        if not is_admin:
+            raise HTTPException(status_code=403, detail={"code": 403, "message": message})
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "权限校验失败"})
 
 
 def _check_ref_permission(knowledge_id: int, user: dict):
@@ -371,18 +424,7 @@ def _check_ref_permission(knowledge_id: int, user: dict):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "仅创建者可管理关联"})
     else:
         # system/agent 知识——仓库托管者可管理
-        from src.domains.mgmt.user.db import get_user_repos
-        user_id = user.get("id")
-        repo_key = row.get("repo_key", "")
-        try:
-            repos = get_user_repos(user_id) or []
-            is_admin = any(r.get("repo_key") == repo_key and r.get("is_admin") for r in repos)
-            if not is_admin:
-                raise HTTPException(status_code=403, detail={"code": 403, "message": "仅仓库托管者可管理系统知识的关联"})
-        except HTTPException:
-            raise
-        except Exception:
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "权限校验失败"})
+        _require_repo_admin(user, row.get("repo_key", ""), "仅仓库托管者可管理系统知识的关联")
     return row
 
 
@@ -459,12 +501,20 @@ def _delete_knowledge_full(knowledge_id: int, row: dict):
 
 # ===== CRUD API（固定路径在 {id} 之前） =====
 
-@router.post("/entry", operation_id="knowledge_entry_create", summary="Create knowledge entry", description="Creates a knowledge entry from plain text (source=manual).")
-def create_knowledge_entry(body: KnowledgeEntryBody, user: dict = Depends(require_no_session_token)):
-    """用户直接输入文本创建知识条目（source=manual）。
+@router.post("/entry", operation_id="knowledge_entry_create", summary="Create knowledge entry", description=(
+    "Creates a knowledge entry from plain text. Credentials: user JWT / grape_ API Key / internal "
+    "(user_scope, source=manual, repo membership checked), or a task session (tk_) holding the "
+    "knowledge:write scope (source=agent, limited to the session's bound repo; out-of-scope "
+    "repo/scene returns 403 with capability=repo_scope/scene_scope, missing scope returns 403 "
+    "capability=knowledge:write)."))
+def create_knowledge_entry(body: KnowledgeEntryBody,
+                           user: dict = Depends(require_knowledge_entry_writer)):
+    """创建知识条目（用户 source=manual；任务会话 source=agent）。
 
     Issue #199：支持 scene_ids / agent_types 参数，创建条目 + 绑定关联在同一个事务内完成。
     校验在 INSERT 之前——校验失败不 commit，自动回滚，无副作用。
+    Issue #5974：任务会话凭据走动作级 knowledge:write + 本任务 repo/scene 绑定，
+    source=agent 并写入 task/issue 溯源字段，不落用户私有目录。
     """
     if not (body.name or "").strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "name 必填"})
@@ -490,9 +540,13 @@ def create_knowledge_entry(body: KnowledgeEntryBody, user: dict = Depends(requir
                 detail={"code": 400, "message": f"不支持的 Agent 类型: {invalid}"})
 
     repo_key = _resolve_repo_key(body.repo)
-    _check_repo_member(user, repo_key)
+    is_agent = is_worker_session(user)
+    if is_agent:
+        _check_agent_entry_repo(user, repo_key)
+    else:
+        _check_repo_member(user, repo_key)
 
-    # 校验 scene_ids 存在性（批量查，不循环）
+    # 校验 scene_ids 存在性（批量查，不循环）；越界场景对任务会话按 403 返回
     if scene_ids:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
@@ -505,14 +559,31 @@ def create_knowledge_entry(body: KnowledgeEntryBody, user: dict = Depends(requir
         valid_ids = {r[0] for r in valid_rows}
         invalid = [sid for sid in scene_ids if sid not in valid_ids]
         if invalid:
+            if is_agent:
+                raise HTTPException(status_code=403, detail=capability_required_detail(
+                    "scene_scope", user, f"任务会话不能绑定本仓库之外的场景: {invalid}"))
             raise HTTPException(status_code=400,
                 detail={"code": 400, "message": f"场景不存在: {invalid}"})
 
     base = _repo_base(repo_key)
-    username = str(user.get("username") or user.get("id") or "user")
+    if is_agent:
+        task_id = str(user.get("session_key") or "")
+        agent_type = str(user.get("agent_type") or "")
+        issue_num = _agent_issue_num(task_id)
+        created_by = f"agent:{task_id}" if task_id else "agent"
+        source = "agent"
+        owner_dir = os.path.join("agent", agent_type or "agent")
+        obs_owner = f"agent/{agent_type or 'agent'}"
+    else:
+        username = str(user.get("username") or user.get("id") or "user")
+        issue_num = 0
+        created_by = username
+        source = "manual"
+        owner_dir = os.path.join("member", username)
+        obs_owner = f"member/{username}"
     filename = f"entry_{int(time.time())}_{uuid.uuid4().hex[:6]}.md"
-    member_dir = os.path.join(base, "project-info", "member", username)
-    file_path = os.path.join(member_dir, filename)
+    entry_dir = os.path.join(base, "project-info", owner_dir)
+    file_path = os.path.join(entry_dir, filename)
     _atomic_write(file_path, body.content.strip())
 
     rel = os.path.relpath(file_path, WORKSPACE_DIR)
@@ -523,7 +594,7 @@ def create_knowledge_entry(body: KnowledgeEntryBody, user: dict = Depends(requir
         from src.domains.runtime.public import get_storage
         storage = get_storage()
         if storage is not None:
-            obs_key = f"{knowledge_obs_prefix(repo_key)}/member/{username}/{filename}"
+            obs_key = f"{knowledge_obs_prefix(repo_key)}/{obs_owner}/{filename}"
             with open(file_path, "rb") as f:
                 storage.save_bytes(obs_key, f.read())
     except Exception as e:
@@ -541,11 +612,15 @@ def create_knowledge_entry(body: KnowledgeEntryBody, user: dict = Depends(requir
                 "INSERT INTO agent_shared_knowledge "
                 "(scope, repo_key, agent_type, issue_num, file_path, obs_key, content_hash, status, source_seq, created_by, source, description, name) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                ("member", repo_key, body.agent_type or "", 0, rel, obs_key, content_hash, "accepted", 0, username, "manual", body.description or "", body.name.strip())
+                ("member", repo_key, body.agent_type or "", issue_num, rel, obs_key, content_hash, "accepted", 0, created_by, source, body.description or "", body.name.strip())
             )
             kid = c.lastrowid
 
             # 2. 绑定关联（幂等，跳过已存在）
+            # 任务会话只能校验「场景属于本仓库」，无法证明场景归属本任务；agent 来源
+            # 的关联若直接启用，本仓该场景全部 issue 的 agent 上下文立刻拿到这条知识。
+            # 因此 agent 来源落 enabled=0，由仓库托管者在关联管理里启用（PUT /ref/{id}）。
+            ref_enabled = 0 if is_agent else 1
             for scene_id, agent_type in items:
                 if not scene_id and not agent_type:
                     continue
@@ -558,8 +633,8 @@ def create_knowledge_entry(body: KnowledgeEntryBody, user: dict = Depends(requir
                     c.execute(
                         "INSERT INTO scene_knowledge_ref "
                         "(knowledge_id, scene_id, agent_type, enabled, created_by) "
-                        "VALUES (?, ?, ?, 1, ?)",
-                        (kid, scene_id, agent_type, username)
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (kid, scene_id, agent_type, ref_enabled, created_by)
                     )
 
             # 3. 全部成功才 commit
@@ -585,6 +660,13 @@ def create_knowledge_entry(body: KnowledgeEntryBody, user: dict = Depends(requir
                 pass
         log.warning(f"[knowledge] entry create failed, cleaned up {file_path}: {e}")
         raise
+
+    log_audit("knowledge_entry_create",
+              user_id=str(user.get("id") or ""),
+              operator_id=str(user.get("id") or ""),
+              detail={"knowledge_id": kid, "repo_key": repo_key,
+                      "source": source, "created_by": created_by,
+                      "session_key": str(user.get("session_key") or "")})
 
     return {"ok": True, "message": "知识已创建", "file_path": rel, "id": kid}
 
@@ -697,19 +779,29 @@ def update_knowledge(knowledge_id: int, body: KnowledgeUpdateBody,
     return {"ok": True, "message": "知识已更新"}
 
 
-@router.delete("/{knowledge_id}", operation_id="knowledge_delete", summary="Delete knowledge entry", description="Deletes a source=manual knowledge entry.")
+@router.delete("/{knowledge_id}", operation_id="knowledge_delete", summary="Delete knowledge entry", description="Deletes a source=manual knowledge entry (creator only) or a source=agent entry (repository admin).")
 def delete_knowledge_by_id(knowledge_id: int, user: dict = Depends(require_no_session_token)):
-    """删除 source=manual 的知识条目。"""
+    """删除知识条目：source=manual 仅创建者；source=agent 由仓库托管者撤销。"""
     row = _get_knowledge_by_id(knowledge_id)
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "知识不存在"})
     _reject_org_scope(row)
-    if row["source"] != "manual":
+    if row["source"] == "manual":
+        if row["created_by"] != user.get("username"):
+            raise HTTPException(status_code=403, detail={"code": 403, "message": "仅创建者可删除"})
+    elif row["source"] == "agent":
+        # 任务会话登记的条目没有可回到的创建者账号，撤销权归仓库托管者——否则错写的
+        # 内容只能靠停用关联止血，知识行 / 工作区文件 / OBS 对象永久留存。
+        _require_repo_admin(user, row.get("repo_key", ""), "仅仓库托管者可撤销任务会话登记的知识")
+    else:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "系统生成的知识不可删除"})
-    if row["created_by"] != user.get("username"):
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "仅创建者可删除"})
 
     _delete_knowledge_full(knowledge_id, row)
+    log_audit("knowledge_entry_delete",
+              user_id=str(user.get("id") or ""),
+              operator_id=str(user.get("id") or ""),
+              detail={"knowledge_id": knowledge_id, "repo_key": row.get("repo_key", ""),
+                      "source": row.get("source", ""), "name": row.get("name", "")})
     return {"ok": True, "message": "知识已删除"}
 
 

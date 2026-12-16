@@ -86,8 +86,10 @@ const reposEntry = fs.readFileSync(
 ok(appJs.indexOf('syncAppPath: _syncAppPath') > 0, 'app 导出 syncAppPath 供仓库大堂调用');
 ok(reposEntry.indexOf('window.app.syncAppPath(owner, name)') > 0, 'selectRepo 进入项目时同步深链路径');
 {
-  const m = /static-vue\/viewjs\/repos-view\.js\?v=(\d+)/.exec(indexHtml);
-  ok(m && Number(m[1]) >= 52, 'repos-view.js 版本串已 bump（改过内容）');
+  // viewjs chunk 的 ?v= 是产物内容摘要（8 位十六进制）：摘要由产物内容决定，
+  // 键在场且为该口径即等价「改过内容必有新键」。
+  const m = /static-vue\/viewjs\/repos-view\.js\?v=([0-9a-f]{8})/.exec(indexHtml);
+  ok(m, 'repos-view.js 缓存键为产物内容摘要（8 位十六进制）');
 }
 
 // 6. 语言包键（zh/en 都要有，否则缺键返回键名且 || 兜底失效）
@@ -168,7 +170,7 @@ function buildSandbox(opts) {
   if (opts.currentRepo) session['currentRepo'] = JSON.stringify(opts.currentRepo);
 
   const names = ['currentRepo', 'stripRepoPrefix', '_appPathCtx', '_setCurrentRepoFromDeeplink',
-                 '_applyAppPathRepo', '_bootRestore', '_bootRestoreInner', '_fetchOrgs',
+                 '_applyAppPathRepo', '_bootRestore', '_bootRestoreInner', '_fetchOrgs', '_defaultView',
                  '_syncAppPath', '_appPathPrefix',
                  '_syncAppPathToRoot', '_hasVcsBinding'];
   const body = names.map(n => extractFn(appJs, n)).join('\n');
@@ -192,6 +194,47 @@ function buildSandbox(opts) {
   const api = runner(win, DL, sandbox.sessionStorage, sandbox.localStorage, sandbox.API,
     sandbox.I18N, sandbox.showToast, sandbox.REPO_CACHE_KEY);
   return { api, win, calls, session, sandbox };
+}
+
+function extractConst(src, name) {
+  const m = new RegExp('const ' + name + '\\s*=\\s*(\\[[^\\]]*\\])').exec(src);
+  assert.ok(m, '未找到常量 ' + name);
+  return m[1];
+}
+
+// Issue #6765：hash 深链恢复路径。真实 _restoreNavAfterLogin 依赖较多模块级符号，
+// 这里只桩掉导航/取仓/落库动作，保留函数本体，验证「hash 存在时不被默认视图覆盖」。
+// nav 桩同步改写 hash，等价于 _pushHistory 的落地结果，便于断言 URL 未被改写。
+function buildRestoreSandbox(opts) {
+  const store = {};
+  const session = {};
+  const win = {
+    _currentView: '',
+    location: { hash: opts.hash || '', pathname: '/', search: '' },
+    __repoPlatformLinks: { source: 'table', has_any: true },
+  };
+  if (opts.user) store.user = JSON.stringify(opts.user);
+  const doc = { getElementById: function () { return null; } };
+  const names = ['_defaultView', '_hasVcsBinding', 'currentRepo', '_restoreNavAfterLogin'];
+  const body = names.map(n => extractFn(appJs, n)).join('\n');
+  const prelude = 'const NO_REPO_VIEWS = ' + extractConst(appJs, 'NO_REPO_VIEWS') + ';\n' +
+    'const AUTO_DEFAULT_REPO_VIEWS = ' + extractConst(appJs, 'AUTO_DEFAULT_REPO_VIEWS') + ';\n' +
+    'let _profileLoadedOk = true;\n' +
+    'function nav(v, p) { window.__nav = (v || "") + "/" + (p === undefined || p === null ? "" : p);\n' +
+    '  window.location.hash = v ? "#" + v + (p !== undefined && p !== null ? "/" + p : "") : ""; }\n' +
+    'function ensureCurrentRepo() { return Promise.resolve(null); }\n' +
+    'function loadRepos() { window.__loadedRepos = (window.__loadedRepos || 0) + 1; }\n' +
+    'function goToRepos() { window.__wentRepos = (window.__wentRepos || 0) + 1; }\n' +
+    'function _appPathCtx() { return window.__appPathCtx || null; }\n' +
+    'function _resumeScenePollAfterLogin() {}';
+  const runner = new Function('window', 'document', 'sessionStorage', 'localStorage',
+    prelude + '\n' + body + '\nreturn {restore: _restoreNavAfterLogin};');
+  const api = runner(win, doc,
+    { getItem: k => (k in session ? session[k] : null), setItem: (k, v) => { session[k] = String(v); },
+      removeItem: k => { delete session[k]; } },
+    { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); },
+      removeItem: k => { delete store[k]; } });
+  return { api, win, session };
 }
 
 // _bootRestore 不返回 Promise（真实代码不需要）；用 setImmediate 冲净微任务后再断言
@@ -284,7 +327,7 @@ function flush() { return new Promise(r => setImmediate(r)); }
     ok(env2.calls.replaceState.length === 0, '7f 非深链路径不动');
   }
 
-  // 7i. 只有仓库没有 hash（/app/o/r/）→ 进该仓库工作台，不是仓库大堂
+  // 7i. 只有仓库没有 hash（/app/o/r/）→ 进默认视图（需求中心 #6765），不是仓库大堂
   {
     const env = buildSandbox({
       pathname: '/app/acme/demo/', hash: '',
@@ -292,7 +335,7 @@ function flush() { return new Promise(r => setImmediate(r)); }
     });
     env.api.boot();
     await flush();
-    ok(env.win.__nav === 'dash/', '7i 无 hash 时进入 dash（当前仓工作台）');
+    ok(env.win.__nav === 'tasks/', '7i 无 hash 时进入默认需求中心 tasks（#6765）');
     ok(env.win.__routed === undefined, '7i 不再走仓库大堂/引导页分支');
   }
 
@@ -340,6 +383,20 @@ function flush() { return new Promise(r => setImmediate(r)); }
     await flush();
     ok(env.win.__wentRepos === 1, '7l 快照缺失 → 引导页（不再回落 bindings）');
   }
+
+  // 7m（Issue #6765）：hash 深链经真实 _restoreNavAfterLogin 恢复，默认视图 tasks
+  //     只作用于无 hash 入口；#dash/#event/#issue 不得被改写为 #tasks。
+  [
+    ['#dash', 'dash/'],
+    ['#event/123', 'event/123'],
+    ['#issue/45', 'issue/45'],
+  ].forEach(function (c) {
+    const hash = c[0], expected = c[1];
+    const env = buildRestoreSandbox({ hash: hash });
+    env.api.restore();
+    ok(env.win.__nav === expected, '7m ' + hash + ' 直达原视图（不被 tasks 覆盖）');
+    ok(env.win.location.hash === hash, '7m ' + hash + ' URL hash 未被改写');
+  });
 
   console.log('结果: ' + pass + ' 通过, 0 失败');
   console.log('✓ 需求详情深链（/app/<owner>/<repo>/#tasks/N）全部断言通过');

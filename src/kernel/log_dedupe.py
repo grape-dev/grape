@@ -22,6 +22,7 @@ domains/api）。
 """
 from __future__ import annotations
 
+import heapq
 import threading
 import time
 from dataclasses import dataclass
@@ -52,7 +53,8 @@ class WindowDeduper:
     """
 
     def __init__(self, window_seconds: float = DEFAULT_WINDOW_SECONDS,
-                 clock: Optional[Callable[[], float]] = None):
+                 clock: Optional[Callable[[], float]] = None,
+                 max_keys: Optional[int] = None):
         try:
             win = float(window_seconds)
         except (TypeError, ValueError):
@@ -61,7 +63,27 @@ class WindowDeduper:
         self._clock = clock or time.monotonic
         # key -> (window_start, 本窗口事件数, 本窗口已折叠数)
         self._state: dict[str, tuple[float, int, int]] = {}
+        # 有界淘汰：None 表示不限；常驻进程按 key 无界增长时必须给上界。
+        self.max_keys = max_keys if (isinstance(max_keys, int) and max_keys > 0) else None
         self._lock = threading.Lock()
+
+    def _evict_oldest(self) -> None:
+        """超过 ``max_keys`` 时批量淘汰窗口起点最早的 key（只丢状态，不触碰调用方数据）。
+
+        Issue #6614 复审（O6）：原先 ``while len > max`` 每次插入都 ``min()`` 扫全表，
+        上限 65536 时插入路径是 O(n) 且持 deduper 锁。改为**一次批量淘汰**：超出部分
+        按「1/8 上限（至少 1 个）」一次性丢，后续插入均摊接近 O(1)；淘汰仍严格按
+        窗口起点先后，语义不变。
+        """
+        if self.max_keys is None:
+            return
+        _over = len(self._state) - self.max_keys
+        if _over <= 0:
+            return
+        _batch = min(len(self._state), max(_over, max(1, self.max_keys // 8)))
+        for _k in heapq.nsmallest(
+                _batch, self._state, key=lambda k: self._state[k][0]):
+            self._state.pop(_k, None)
 
     def note(self, key: str, now: Optional[float] = None) -> DedupeDecision:
         """记录一次事件并给出是否输出完整日志的判定。"""
@@ -70,6 +92,7 @@ class WindowDeduper:
             entry = self._state.get(key)
             if entry is None:
                 self._state[key] = (_now, 1, 0)
+                self._evict_oldest()
                 return DedupeDecision(key, True, 0, _now)
             start, count, folded = entry
             if _now - start >= self.window_seconds:

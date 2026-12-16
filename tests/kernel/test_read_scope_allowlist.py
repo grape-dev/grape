@@ -43,15 +43,16 @@ FROZEN: dict[str, str] = {
     # ---- 平台资产台账（第二批评估：SRE 只读需求） ----
     "runtime_event_bus": "/api/runtime/admin/event-bus",
     "runtime_machine_health": "/api/runtime/admin/machine-health",
-    "runtime_machine_health_detail": "/api/runtime/admin/machine-health/{runtime_id}",
     "runtime_sandbox_engines": "/api/runtime/admin/sandbox/engines",
     "runtime_cloud_sandboxes": "/api/runtime/cloud-sandboxes",
     "runtime_credential_tasks": "/api/runtime/credentials/{cid}/tasks",
+    # 仅服务 Web 控制台与派发侧 HTTP 的凭据实例查询面（不纳入 grape CLI 开放能力，
+    # 见 docs/openapi/14-runtime.md）：按凭据归属可见性鉴权，不面向 tk_ 会话开放。
+    "runtime_credential_worker_instances": "/api/runtime/credentials/{cid}/worker-instances",
     "runtime_takeover_context": "/api/runtime/issues/takeover-context",
     "runtime_role_tags": "/api/runtime/runtimes/{runtime_id}/role-tags",
     "runtime_scene_tags_get": "/api/runtime/runtimes/{runtime_id}/scene-tags",
     "runtime_sessions_list": "/api/runtime/runtimes/{runtime_id}/sessions",
-    "runtime_tasks_list": "/api/runtime/runtimes/{runtime_id}/tasks",
     "runtime_scene_tags_list": "/api/runtime/scene-tags",
     "runtime_task_status": "/api/runtime/tasks/{task_id}/status",
     # ---- 平台内容管理（模板/分类/知识/评测/巡检） ----

@@ -138,7 +138,8 @@ def test_enqueue_exception_marks_create_task_failed(monkeypatch, tmp_path):
     monkeypatch.setattr(ss, "guard_issue_session_pointer", lambda *a, **k: "")
     monkeypatch.setattr(evs, "update_event_config", lambda *a, **k: None)
     monkeypatch.setattr(pb, "build_devops_agent_prompt", lambda *a, **k: "prompt-6048")
-    monkeypatch.setattr(pb, "resolve_task_server_env", lambda *a, **k: {})
+    monkeypatch.setattr(pb, "resolve_task_server_env",
+                        lambda *a, **k: {"GRAPE_SERVER_URL": "http://biz.6048"})
     monkeypatch.setattr("src.api.event_archive.init_event_json", lambda *a, **k: None)
 
     def _raise(**kwargs):

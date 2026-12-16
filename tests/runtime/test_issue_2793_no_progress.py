@@ -1,7 +1,7 @@
 """Issue #2793：running 无新日志/无进展超时自愈（配置链 + 活跃度判据 + 调度巡检）。
 
 验收对齐 Spec（评论 201191006）：
-- 阈值默认 600s、重派上限默认 1、开关默认开启；per_skill/per_repo 覆盖生效；
+- 阈值默认见 DEFAULT_NO_PROGRESS_TIMEOUT_SEC（当前 660s）、重派上限默认 1、开关默认开启；per_skill/per_repo 覆盖生效；
 - 非法值静默回退默认，坏配置不拖垮主链路；
 - 命中后写 NO_PROGRESS_REQUEUE 诊断（task_id/静默时长/阈值/第 N 次）、先标旧执行
   superseded（started_at 置空 → 旧 run_token 失效）再重派一次；
@@ -22,6 +22,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine import task_timeout as tt
+from src.domains.runtime.engine import no_progress_policy as npp
 from src.domains.runtime.engine import task_activity as ta
 from src.domains.runtime.engine import scheduler
 
@@ -118,7 +119,7 @@ def _error_codes(raw):
 class TestNoProgressConfig:
     def test_defaults(self):
         t = {"skill": "s", "repo_key": "r"}
-        assert tt.no_progress_timeout_sec(t, cfg={}) == (600.0, "default")
+        assert tt.no_progress_timeout_sec(t, cfg={}) == (npp.DEFAULT_NO_PROGRESS_TIMEOUT_SEC, "default")
         assert tt.no_progress_retries(t, cfg={}) == 1
         assert tt.no_progress_enabled(t, cfg={}) is True
 
@@ -163,7 +164,7 @@ class TestNoProgressConfig:
         cfg = {"no_progress_timeout_sec": -5, "no_progress_retries": "bad",
                "no_progress_enabled": "maybe"}
         t = {"skill": "s", "repo_key": "r"}
-        assert tt.no_progress_timeout_sec(t, cfg=cfg) == (600.0, "default")
+        assert tt.no_progress_timeout_sec(t, cfg=cfg) == (npp.DEFAULT_NO_PROGRESS_TIMEOUT_SEC, "default")
         assert tt.no_progress_retries(t, cfg=cfg) == 1
         assert tt.no_progress_enabled(t, cfg=cfg) is True
 
@@ -227,7 +228,7 @@ class TestNoProgressSweep:
         diag = [e for e in errs if e.get("error_code") == "NO_PROGRESS_REQUEUE"]
         assert len(diag) == 1
         assert diag[0]["task_id"] == tid
-        assert diag[0]["threshold"] == 600.0
+        assert diag[0]["threshold"] == npp.DEFAULT_NO_PROGRESS_TIMEOUT_SEC
         assert diag[0]["silent_sec"] >= 900
         assert diag[0]["attempt"] == 1
         evt = _event_row(seq)

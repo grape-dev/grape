@@ -479,6 +479,22 @@ def _resolve_repo_git_token(repo_key: str) -> str:
         return ""
 
 
+def _clear_deferred_reset_for_removed_workdir(path: str) -> None:
+    """僵尸 TTL 真正删除工作树后，清掉该工位的推迟记录（Issue #6508）。
+
+    推迟记录声称「重置将在占用者终态后执行」；若 successor 崩溃未走终态清理、Issue
+    未 done，TTL 兜底直接删目录却不清理记录，会留下一条永不兑现的待执行重置，误导
+    运维/agent 判断。只在目录确已移除后调用，删除失败保留记录以待下轮。
+    """
+    try:
+        from src.domains.runtime.engine.worktree_guard import (
+            clear_deferred_reset_for_workdir,
+        )
+        clear_deferred_reset_for_workdir(path)
+    except Exception as e:
+        log.debug(f"sweeper deferred reset record clear skipped {path}: {e}")
+
+
 def _zombie_issue_dirs(ttl: float) -> list[str]:
     out = []
     now = time.time()
@@ -1284,6 +1300,10 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                     if age is not None and age >= q_stale:
                         dead.append((tid, event_seq, _QUEUED_STALE_TXT, rid, False))
                 elif status in ("dispatched", "running"):
+                    # Issue #4809：started_at=null 且**无会话**的 general 任务仍保守跳过
+                    # （不误杀本机 direct 自执行）；云沙箱「started_at=null + 沙箱陈旧」的
+                    # 卡死另由 sandbox_orphan_sweep 的沙箱侧双条件对账兜底。有会话的任务
+                    # 在下方 idle 分支回退 created_at 计龄（见 #4809 修复）。
                     age = _dt_age_minutes(started_at, now)
                     if age is not None and age >= l_stale:
                         dead.append((tid, event_seq, _LONG_RUNNING_TXT, rid, False))
@@ -1293,12 +1313,18 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                             dead_runtime_candidates.append((tid, event_seq, rid, age))
                         # 命中 dead-runtime 候选即保留原优先级：护栏窗口/待复查期间不再走
                         # idle 分支，避免同一任务被另一条判据在本轮直接置终态。
-                    elif str(rt_session or "").strip() and age is not None:
-                        _idle = _task_idle_minutes(c, tid, now)
-                        if _idle is None:
-                            _idle = age
-                        if _idle >= i_stale:
-                            dead.append((tid, event_seq, _IDLE_RUNNING_TXT, rid, False))
+                    elif str(rt_session or "").strip():
+                        # Issue #3352：有会话但长时间没有执行消息 —— 引擎在跑却不再产出，
+                        # 典型是 complete/fail 回报丢了（网关 504/断网），必须回收槽位。
+                        # Issue #4809：started_at=null（建箱后未回填）时回退 created_at 计龄，
+                        # 否则 age=None 恒跳过 → 任务卡 running 超 1h（silent timeout 现场）。
+                        _age = age if age is not None else _dt_age_minutes(created_at, now)
+                        if _age is not None:
+                            _idle = _task_idle_minutes(c, tid, now)
+                            if _idle is None:
+                                _idle = _age   # 建会话后一条消息都没有 → 用任务年龄保守兜底
+                            if _idle >= i_stale:
+                                dead.append((tid, event_seq, _IDLE_RUNNING_TXT, rid, False))
     except Exception as e:
         log.warning(f"sweeper agent_tasks scan failed: {e}")
         return 0
@@ -1787,6 +1813,98 @@ def _sweep_local_disk_once() -> dict:
         return {"cleaned": 0, "failed": 0, "state": ""}
 
 
+def _flush_deferred_terminal_writes_once() -> dict:
+    """Replay terminal writes deferred while the DB was write-locked (Issue #6784).
+
+    执行器进程退出后无法再用内存重试恢复终态，补写记录落在库文件旁由 sweeper
+    在锁释放后幂等重放；锁仍存在则保留到下一轮。
+    """
+    try:
+        from src.domains.runtime.engine.service import flush_deferred_terminal_writes
+        stats = flush_deferred_terminal_writes()
+    except Exception as e:
+        log.warning(f"sweeper terminal-writeback flush failed: {e}")
+        return {}
+    if stats.get("replayed") or stats.get("blocked"):
+        log.info(f"sweeper terminal-writeback: replayed={stats.get('replayed', 0)} "
+                 f"blocked={stats.get('blocked', 0)} failed={stats.get('failed', 0)}")
+    return stats
+
+
+# Issue #6813：交付核实超时只把任务降级为「待复核」，PR 可见性恢复后必须有人重跑
+# 查询，否则待复核记录永久停在 agent_tasks.errors。单轮限量是为了把上游查询的墙钟
+# 开销钉在清扫预算内；窗口外的记录保留为历史（任务的 PR 可见性仍可在详情里查）。
+# 五源：① 代码默认 ② 环境变量 ③ 配置文件（未接入）④ CLI flag（未接入）⑤ 运行时覆盖（未接入）
+# <undecided: 需要 单次反查耗时 P95 + 清扫轮预算 + 待复核结案时延分布（PR 可见性恢复滞后 P50/P95）>
+_PENDING_RECHECK_SWEEP_LIMIT = _env_int("GRAPE_PENDING_RECHECK_SWEEP_LIMIT", 5)
+_PENDING_RECHECK_WINDOW_HOURS = _env_int("GRAPE_PENDING_RECHECK_WINDOW_HOURS", 72)
+_PENDING_RECHECK_SCAN_LIMIT = _env_int("GRAPE_PENDING_RECHECK_SCAN_LIMIT", 200)
+
+
+def sweep_pending_delivery_recheck_once(limit: int = _PENDING_RECHECK_SWEEP_LIMIT,
+                                        window_hours: int = _PENDING_RECHECK_WINDOW_HOURS) -> int:
+    """重跑待复核的交付核实记录，命中关联 PR 即从 errors 清除该项。
+
+    网络查询放在锁外；行读取与回写各占一次短锁。返回结案条数。
+    """
+    from src.domains.runtime.engine import delivery_verify as dv
+    _marker = dv.DELIVERY_PENDING_RECHECK_CODE
+    now = time.time()
+    try:
+        with _sweep_cursor() as c:
+            c.execute("SELECT id, errors, completed_at FROM agent_tasks "
+                      "WHERE status='completed' AND errors LIKE ? "
+                      f"ORDER BY completed_at DESC LIMIT {_PENDING_RECHECK_SCAN_LIMIT}", (f"%{_marker}%",))
+            rows = list(c.fetchall() or [])
+    except Exception as e:  # noqa: BLE001 - 扫描失败留给下一轮
+        log.warning(f"sweeper pending-delivery scan failed: {e}")
+        return 0
+    candidates = []
+    for tid, raw, _completed_at in rows:
+        _age = _dt_age_minutes(_completed_at, now)
+        if _age is not None and _age > window_hours * 60:
+            continue
+        candidates.append((tid, raw))
+        if len(candidates) >= limit:
+            break
+    resolved = 0
+    for tid, raw in candidates:
+        try:
+            errs = json.loads(raw or "[]")
+        except Exception:  # noqa: BLE001 - 非 JSON 记录不匹配本错误码
+            continue
+        entry = next((e for e in errs if isinstance(e, dict)
+                      and e.get("error_code") == _marker), None)
+        if not entry:
+            continue
+        try:
+            out = dv.recheck_pending_delivery(entry)
+        except Exception as e:  # noqa: BLE001 - 单条复核失败不阻断其余记录
+            log.warning(f"sweeper pending-delivery recheck {tid} failed: {e}")
+            continue
+        if not (out or {}).get("delivered"):
+            continue
+        try:
+            with _sweep_cursor() as c:
+                c.execute("SELECT errors FROM agent_tasks WHERE id=?", (tid,))
+                row = c.fetchone()
+                try:
+                    latest = json.loads((row[0] if row else raw) or "[]")
+                except Exception:  # noqa: BLE001
+                    latest = errs
+                kept = [e for e in latest
+                        if not (isinstance(e, dict) and e.get("error_code") == _marker)]
+                c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                          (json.dumps(kept), tid))
+            _commit()
+        except Exception as e:  # noqa: BLE001 - 回写失败保留记录，下一轮重试
+            log.warning(f"sweeper pending-delivery clear {tid} failed: {e}")
+            continue
+        resolved += 1
+        log.info(f"sweeper pending-delivery {tid} resolved: linked PRs={out.get('prs')}")
+    return resolved
+
+
 def sweep_once() -> int:
     cleaned = 0
     try:
@@ -1818,10 +1936,18 @@ def sweep_once() -> int:
                 cleaned += sweep_claim_without_session_once()
             except Exception as e:
                 log.warning(f"sweeper claim-without-session sweep failed: {e}")
+            # Issue #6784：先补写被写锁挡下的终态，再判断僵死任务——避免把已 exit=0
+            # 只是没写回的任务误判为 failed（进而在别处被重派）。
+            _flush_deferred_terminal_writes_once()
             try:
                 cleaned += sweep_stuck_agent_tasks_once()
             except Exception as e:
                 log.warning(f"sweeper stuck-task sweep failed: {e}")
+            # Issue #6813：待复核的交付核实记录在此调度重跑，命中关联 PR 即结案。
+            try:
+                cleaned += sweep_pending_delivery_recheck_once()
+            except Exception as e:
+                log.warning(f"sweeper pending-delivery recheck failed: {e}")
         # IM 实例心跳表只增不减（每次重启留一行）→ 周期清理 24h 前的行；
         # 实例靠心跳 UPSERT 自愈（≤10s 重建），见 bot_lease.purge_stale_instances。
         # sqlite_master，MySQL 后端恒为 False，钩子会被整块跳过（实测踩过）。
@@ -1901,6 +2027,8 @@ def sweep_once() -> int:
                     continue
                 shutil.rmtree(p, ignore_errors=True)
                 cleaned += 1
+                if not os.path.exists(p):
+                    _clear_deferred_reset_for_removed_workdir(p)
             except Exception as e:
                 log.warning(f"sweeper zombie cleanup failed {p}: {e}")
         # chat / feishu / vod / history 目录 TTL 清理
@@ -2497,9 +2625,27 @@ async def sweep_tasks_loop() -> None:
         try:
             # 同 sweep_events_loop：同步 pymysql 回收必须入线程池，否则把 worker 的
             # 事件循环卡住 → 心跳停发 → 引擎被判失联（健康分强制 0）。
+            # Issue #6784：先补写被写锁挡下的终态，再判断僵死任务——避免本轮的
+            # 僵死回收把一个已 exit=0 只是没写回的任务误判为 failed。
+            await _aio.to_thread(_flush_deferred_terminal_writes_once)
             cleaned = await _aio.to_thread(sweep_stuck_agent_tasks_once)
             if cleaned:
                 log.info(f"Task sweeper: cleaned {cleaned} stuck tasks")
+            # Issue #4809：云沙箱双向对账——任务状态错位收敛 + 孤儿沙箱回收（杀箱+归还槽位）。
+            # 兜住 worker 崩溃/网络分区导致终态上报层自身失效的场景（silent timeout 现场）。
+            try:
+                from src.domains.runtime.engine.sandbox_orphan_sweep import (
+                    sweep_sandbox_orphans_once,
+                )
+                _orphan = await _aio.to_thread(
+                    sweep_sandbox_orphans_once,
+                    cursor_factory=_sweep_cursor, commit=_commit)
+                if any(_orphan.values()):
+                    log.info(f"Task sweeper: orphan reconcile {_orphan}")
+                    cleaned += (_orphan.get("task_desync", 0)
+                                + _orphan.get("orphan_sandbox", 0))
+            except Exception as e:
+                log.warning(f"Task sweeper orphan reconcile failed: {e}")
             # Issue #4443：排队饿死收敛——queued ∧ runtime_id=0 的任务超软阈值告警一次
             # （WARN + 指标）、超硬阈值自动 cancelled，结构性空候选立即 failed；
             # 否则「无引擎可认领」的池任务只会在队列里静默堆积（生产实测 2h53m 零日志）。
@@ -2513,6 +2659,18 @@ async def sweep_tasks_loop() -> None:
                 cleaned += _starved
             except Exception as e:
                 log.warning(f"Task sweeper starved sweep failed: {e}")
+            # Issue #6917：交付核验超时落下的待复核记录按周期复核——查到关联 PR 即结案，
+            # 避免「待复核」只有写入没有闭合路径。
+            try:
+                from src.domains.runtime.engine.delivery_verify import (
+                    recheck_pending_deliveries_once)
+                _rc = await _aio.to_thread(
+                    recheck_pending_deliveries_once,
+                    cursor_factory=_sweep_cursor, commit=_commit)
+                if _rc:
+                    log.info(f"Task sweeper: resolved {_rc} pending delivery recheck(s)")
+            except Exception as e:
+                log.warning(f"Task sweeper pending delivery recheck failed: {e}")
             _log_round("tasks", cleaned, time.time() - _t0)
         except Exception as e:
             log.warning(f"Task sweeper error: {e}")
@@ -2712,6 +2870,8 @@ def sweep_events_once() -> int:
                     continue
                 shutil.rmtree(p, ignore_errors=True)
                 cleaned += 1
+                if not os.path.exists(p):
+                    _clear_deferred_reset_for_removed_workdir(p)
             except Exception as e:
                 log.warning(f"sweeper zombie cleanup failed {p}: {e}")
         # chat / feishu / vod / history 目录 TTL 清理
@@ -2745,6 +2905,8 @@ def sweep_events_once() -> int:
 
 def sweep_tasks_once() -> int:
     cleaned = 0
+    # Issue #6784：僵死回收前先补写被写锁挡下的终态。
+    _flush_deferred_terminal_writes_once()
     try:
         cleaned += sweep_stuck_agent_tasks_once()
     except Exception as e:
@@ -2755,4 +2917,12 @@ def sweep_tasks_once() -> int:
         cleaned += sweep_queue_starved_once(cursor_factory=_sweep_cursor, commit=_commit)
     except Exception as e:
         log.warning(f"sweeper starved-task sweep failed: {e}")
+    # Issue #6917：待复核记录周期复核结案（与 sweep_tasks_loop 同口径）。
+    try:
+        from src.domains.runtime.engine.delivery_verify import (
+            recheck_pending_deliveries_once)
+        cleaned += recheck_pending_deliveries_once(
+            cursor_factory=_sweep_cursor, commit=_commit)
+    except Exception as e:
+        log.warning(f"sweeper pending delivery recheck failed: {e}")
     return cleaned

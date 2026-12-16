@@ -53,6 +53,32 @@ def extract_declarative_issue_nums(text: str) -> list:
     return nums
 
 
+def extract_e2e_issue_nums(items) -> list:
+    """从平台 PR 响应 ``e2e_issues`` 提取 Issue 号。
+
+    上游形态不固定：``number``/``issue_num``（如 ``issue4951``）承载编号，
+    ``issue_link``/``web_url`` 只提供 URL。``issue_id`` 是平台内部主键，不能当编号。
+    """
+    nums: list[int] = []
+    _keys = ("number", "issue_num", "iid", "issue_link", "web_url", "url")
+    for item in items or []:
+        raws = [item.get(k) for k in _keys] if isinstance(item, dict) else [item]
+        number = 0
+        for raw in raws:
+            if raw is None or raw == "":
+                continue
+            if isinstance(raw, int):
+                number = raw
+                break
+            match = re.search(r"(\d+)\s*$", str(raw).strip())
+            if match:
+                number = int(match.group(1))
+                break
+        if number > 0 and number not in nums:
+            nums.append(number)
+    return nums
+
+
 _BRANCH_ISSUE_RE = re.compile(r"issue[-_](\d+)", re.IGNORECASE)
 
 

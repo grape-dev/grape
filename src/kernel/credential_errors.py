@@ -107,6 +107,13 @@ class CredentialErrorCode(str, Enum):
     # 424 语义：可自助修复的凭据能力缺失（补齐 scope / 换凭据即恢复），不是服务端故障，
     # 也不是仓库不存在；换券端点与推送预检共用本码，CLI 侧据此输出结构化指引且不重试。
     WORKFLOW_SCOPE_REQUIRED = "WORKFLOW_SCOPE_REQUIRED"
+    # ---- Issue #6814：会话级 token 通道的凭据类型拒绝 ----
+    # 403 发生在 `_repo_token` 的凭据类型校验（未到达上游），配 failure_layer=vcs_proxy。
+    # 与上游 403（TOKEN_PERMISSION_INSUFFICIENT + token_resolve）成对判别：
+    #   vcs_proxy      → 凭据类型/通道不支持，换 provider 或改走会话 token；
+    #   token_resolve  → 上游无该仓可见性，需换 provider 或补协作者。
+    # HTTP 状态码仍为 403，不覆盖 #6026 账号安全码与 #6045 repo_archived 码。
+    SESSION_CREDENTIAL_TYPE_UNSUPPORTED = "SESSION_CREDENTIAL_TYPE_UNSUPPORTED"
 
 
 # 各错误码的可行动文案（用户可直接照做）
@@ -168,6 +175,11 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
         "Workflows 写权限；仓库级/平台级 Bot 令牌由维护者更换。"
         "降级路径：把 CI 文件改动拆到独立提交/任务，交由具备该权限的凭据或人工通道交付，"
         "本次任务不带 .github/workflows/* 推送。"),
+    # ---- Issue #6814：会话级 token 通道不接受该凭据类型 ----
+    CredentialErrorCode.SESSION_CREDENTIAL_TYPE_UNSUPPORTED.value: (
+        "Git 仓库接口仅接受会话级临时 token（agent 专用）或任务接管 token："
+        "当前凭据类型（用户 API Key / Web 会话 JWT）不代表任务内的 agent，换 provider 无益；"
+        "请改用任务会话 token 重试"),
 }
 
 # Issue #6174：workflow 能力位键名（平台卡字段名即契约键，CLI/前端按此对齐）。
@@ -237,6 +249,8 @@ CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
     CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value: 424,
     # Issue #6174：workflow 能力缺失同样是「可自助修复的配置缺失」→ 424
     CredentialErrorCode.WORKFLOW_SCOPE_REQUIRED.value: 424,
+    # Issue #6814：凭据类型不支持仍按 403（#549/#558 状态码契约不变）
+    CredentialErrorCode.SESSION_CREDENTIAL_TYPE_UNSUPPORTED.value: 403,
 }
 
 

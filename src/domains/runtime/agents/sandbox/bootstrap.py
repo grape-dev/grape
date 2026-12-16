@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -99,6 +100,85 @@ def _resolve_audit_path(path: str, default_path: str) -> str:
     return "/tmp/grape-audit/" + os.path.basename(default_path)
 
 
+# 审计日志两类（ConfigSync 键名，默认路径）——写入方与只读取用共用同一解析
+AUDIT_SANDBOX = "sandbox"
+AUDIT_EXTERNAL = "ext"
+
+_AUDIT_LOG_SPEC = {
+    AUDIT_SANDBOX: ("audit_path", "/var/log/grape/sandbox-audit.jsonl"),
+    AUDIT_EXTERNAL: ("ext_audit_path", "/var/log/grape/external-api-audit.jsonl"),
+}
+
+
+def _audit_log_path(kind: str) -> str:
+    """审计日志最终路径（写侧）——ConfigSync 配置 + 可写性 fallback。
+
+    只由写入方（init_sandbox_components）调用并把结果发布为路径事实。可写性探测随
+    进程权限/挂载/用户变化：读侧在这里再解析一次会落到另一份文件，把「读不到」
+    伪装成「无记录」。
+    """
+    cs_key, default = _AUDIT_LOG_SPEC[kind]
+    from src.domains.runtime.agents.sandbox.config_sync import get_config_sync
+    return _resolve_audit_path(get_config_sync().get(cs_key), default)
+
+
+# 审计路径事实文件——写在两侧都能看到的位置（默认 <data>/state/，容器化时随 data 卷
+# 共享）。读侧只消费它；事实缺失说明读写两侧不在同一文件系统，此时查询必须显式失败。
+AUDIT_PATH_FACT_DIR_ENV = "GRAPE_AUDIT_PATH_FACT_DIR"
+_AUDIT_PATH_FACT_FILENAME = "sandbox-audit-paths.json"
+
+
+class AuditPathUnpublished(Exception):
+    """写侧尚未发布审计路径事实。
+
+    读侧不能自行猜路径：猜出来的路径可能是另一份文件，查询会静默返回空集。
+    """
+
+
+def _audit_path_fact_file() -> str:
+    explicit = os.environ.get(AUDIT_PATH_FACT_DIR_ENV, "").strip()
+    if explicit:
+        return os.path.join(explicit, _AUDIT_PATH_FACT_FILENAME)
+    from src.kernel.config import LOG_DIR
+    return os.path.join(os.path.dirname(LOG_DIR), "state", _AUDIT_PATH_FACT_FILENAME)
+
+
+def _publish_audit_paths(paths: dict) -> None:
+    """写侧发布审计最终路径（临时文件 + 原子替换）。
+
+    发布失败只告警不抛：审计写入已就绪，读侧缺事实时返回「未发布」而非空集。
+    """
+    target = _audit_path_fact_file()
+    tmp = f"{target}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(tmp, "w") as f:
+            json.dump(paths, f, sort_keys=True)
+        os.replace(tmp, target)
+    except OSError as e:
+        log.warning(f"audit path fact publish failed: {e}")
+
+
+def _read_published_audit_path(kind: str) -> str:
+    """读侧消费写侧发布的路径事实。
+
+    缺失、损坏或不含该 kind 一律抛 AuditPathUnpublished——三种情况都不能退化成空集。
+    """
+    target = _audit_path_fact_file()
+    try:
+        with open(target) as f:
+            facts = json.load(f)
+    except FileNotFoundError:
+        raise AuditPathUnpublished(f"audit path unpublished: {target}")
+    except (OSError, ValueError) as e:
+        raise AuditPathUnpublished(
+            f"audit path fact unreadable ({type(e).__name__}): {target}")
+    path = facts.get(kind) if isinstance(facts, dict) else None
+    if not path:
+        raise AuditPathUnpublished(f"audit path unpublished for {kind}: {target}")
+    return path
+
+
 def init_sandbox_components() -> tuple:
     global _initialized, _sandbox_audit, _external_api_audit
     from src.domains.runtime.agents.sandbox.schema import ensure_sandbox_tables
@@ -138,20 +218,23 @@ def init_sandbox_components() -> tuple:
         from src.domains.runtime.agents.common.audit import NullAuditLogger
         from src.domains.runtime.agents.sandbox.isolation.seccomp import NullSeccompProgram
         from src.domains.runtime.agents.sandbox.alert import AlertEngine
-        from src.domains.runtime.agents.sandbox.config_sync import get_config_sync
 
         # P0: 审计日志路径——从 ConfigSync 读（审计路径强约束）
-        _cs = get_config_sync()
-        _audit_path = _resolve_audit_path(
-            _cs.get("audit_path"), "/var/log/grape/sandbox-audit.jsonl")
+        _audit_path = _audit_log_path(AUDIT_SANDBOX)
         _sandbox_audit = FileAuditLogger(_audit_path)
 
         _sb.sandbox_manager = _sb.SandboxManager(
             audit=_sandbox_audit, seccomp=NullSeccompProgram(), alert_engine=AlertEngine())
 
-        _ext_audit_path = _resolve_audit_path(
-            _cs.get("ext_audit_path"), "/var/log/grape/external-api-audit.jsonl")
+        # external-api-audit（proxy + git_repo_api 共用）
+        _ext_audit_path = _audit_log_path(AUDIT_EXTERNAL)
         _external_api_audit = FileAuditLogger(_ext_audit_path)
+
+        # 路径即成事实：只读查询侧只消费本事实，不重复解析（见 _read_published_audit_path）
+        _publish_audit_paths({
+            AUDIT_SANDBOX: _audit_path,
+            AUDIT_EXTERNAL: _ext_audit_path,
+        })
 
         log.info(f"sandbox audit logger initialized: {_audit_path}")
         log.info(f"external API audit logger initialized: {_ext_audit_path}")
@@ -186,3 +269,41 @@ def init_sandbox_components() -> tuple:
         # 系统在无审计/无沙箱/无策略下不应继续运行
         _initialized = False
         raise
+
+
+# 只读访问器——mgmt 进程只查审计，不建 sandbox 组件：init_sandbox_components
+# 会 ensure_sandbox_tables（runtime 属主表）并构造 manager/policy，属越权。
+# 句柄只持有路径、构造不碰盘，因此不缓存：写入方重启后审计路径可能改变（权限/挂载/
+# fallback），缓存旧路径会一直读另一份文件，把「读错文件」伪装成「该任务无事件」。
+_readonly_audit_logged_path: dict = {}
+_readonly_audit_lock = threading.Lock()
+
+
+def _readonly_audit(kind: str):
+    """只读取用审计句柄——每轮按写侧最新发布的路径事实开 ReadOnlyAuditLog。
+
+    已 init 的模块单例优先（同进程即写入方，读同一份哈希链）；否则每次重读事实。
+    事实缺失抛 AuditPathUnpublished——取不到路径属调用侧要看到的状态，不在本层
+    吞成一个空集。
+    """
+    from src.domains.runtime.agents.sandbox.audit import ReadOnlyAuditLog
+    path = _read_published_audit_path(kind)
+    with _readonly_audit_lock:
+        if _readonly_audit_logged_path.get(kind) != path:
+            _readonly_audit_logged_path[kind] = path
+            log.info(f"{kind} audit log opened read-only: {path}")
+    return ReadOnlyAuditLog(path)
+
+
+def get_readonly_sandbox_audit():
+    """沙箱审计只读实例。"""
+    if _sandbox_audit is not None:
+        return _sandbox_audit
+    return _readonly_audit(AUDIT_SANDBOX)
+
+
+def get_readonly_external_api_audit():
+    """外部 API 审计只读实例。"""
+    if _external_api_audit is not None:
+        return _external_api_audit
+    return _readonly_audit(AUDIT_EXTERNAL)

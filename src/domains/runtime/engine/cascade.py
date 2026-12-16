@@ -230,11 +230,20 @@ def converge_terminal(*, task_status: str, prev_event_status: str,
     }
 
 
+NO_PROGRESS_DIAGNOSIS_NOTICE = "NO_PROGRESS("
+
+
 def is_cascade_result_text(text: str) -> bool:
     _t = (text or "").strip()
     if not _t:
         return False
     if _t.startswith(CASCADE_NOTICE) or _t.startswith(CASCADE_CAUSE_NOTICE):
+        return True
+    # Issue #6614 复审（R1）：无进展收口的 result_text 是 sweeper 的**诊断**
+    # （`NO_PROGRESS(reason): stall_kind=...`），不是 Agent 结论。它必须与
+    # 「级联合成结论」同等对待——否则 converge_terminal 会把诊断当「真实结论已回填」，
+    # 既污染事件 result，又让补偿归因失效（#1938：补偿不得伪装成 Agent 结论）。
+    if _t.startswith(NO_PROGRESS_DIAGNOSIS_NOTICE):
         return True
     # 历史固定文案：「任务已完成：级联收敛（回报丢失补偿）」/「级联收敛：任务{status}」/
     # 「任务已取消：级联收敛（…）」——#1938 前只有这几类以「级联收敛」自述的补写措辞。

@@ -29,10 +29,6 @@ export function agentStatusKey(v) {
     case '5':
     case 'skipped':
       return 'skipped'
-    case '6':
-    case 'failed_passed':
-      // Issue #6539: failed earlier but later stages already advanced.
-      return 'failed_passed'
     case '0':
     case 'pending':
       return 'pending'

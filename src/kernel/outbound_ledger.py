@@ -281,6 +281,25 @@ def origin_task_of(provider: str, repo_key: str, content_type: str, content_id: 
         return ""
 
 
+def session_touched_pr(provider: str, repo_key: str, origin_task: str,
+                       pr_number: str) -> bool:
+    """同会话是否已成功写过该 PR（建/改 PR 与 PR 评论都算，Issue #6911）。
+
+    供 PR 元数据写守卫判定「同会话成功写事件」。查询只认 PR 号段，不把 Issue
+    目标写的行当成 PR 证据。台账查询异常返回 False（未命中）。
+    """
+    if not provider or not repo_key or not origin_task or not pr_number:
+        return False
+    try:
+        _ensure_table()
+        return bool(_pipeline.outbound_ledger_session_touched_pr(
+            provider, repo_key, str(origin_task), str(pr_number)))
+    except Exception as e:  # noqa: BLE001 - 旁证查询失败按未命中
+        log.warning(f"outbound_ledger session_touched_pr lookup failed "
+                    f"(treat as miss): {e}")
+        return False
+
+
 def extract_content_id(resp, content_type: str = "issue_comment") -> str:
     """从 VCS 创建响应提取内容 ID——**分平台字段归一**（写侧）。
 

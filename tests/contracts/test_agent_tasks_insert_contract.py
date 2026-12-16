@@ -72,6 +72,14 @@ def test_task_insert_row_missing_column_raises():
         ep._task_insert_row(_TASK_COLUMNS_LIST, **kw)
 
 
+def test_task_insert_row_supplies_registered_nullable_default():
+    """登记的可空列缺值时供给默认值，不再整条丢弃（未登记列仍抛错）。"""
+    kw = {c: "" for c in _TASK_COLUMNS_LIST}
+    kw.pop("attachments")
+    row = ep._task_insert_row(_TASK_COLUMNS_LIST, **kw)
+    assert row[_TASK_COLUMNS_LIST.index("attachments")] == "[]"
+
+
 # ---------- DB 回归：direct / failed 创建 ----------
 
 def test_create_direct_task_inserts_row():

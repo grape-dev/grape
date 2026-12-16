@@ -387,7 +387,7 @@ def test_sweeper_redispatch_failure_converges_event_failed(client, monkeypatch):
 
     from src.domains.runtime.routes import events as events_mod
     monkeypatch.setattr(events_mod, "redispatch_event_internal",
-                        lambda seq, user: (_ for _ in ()).throw(RuntimeError("no healthy engine")))
+                        lambda seq, user, **kw: (_ for _ in ()).throw(RuntimeError("no healthy engine")))
 
     n = sweep_mod.sweep_expired_takeover_leases_once(now=int(time.time()) + 120)
     assert n == 1

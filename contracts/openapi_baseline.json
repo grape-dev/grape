@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 453,
-  "min_endpoint_count": 407,
+  "endpoint_count": 459,
+  "min_endpoint_count": 413,
   "groups": [
     "a2a",
     "agents",
@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "#3671 rebaseline artifacts after final rebase (footer + #6615 docstring convergence)",
-  "source_commit": "76015ba84c"
+  "change_reason": "Add _WorkspaceRepushBody schema with dry_run field to contract baseline",
+  "source_commit": "013d86e5c8"
 }

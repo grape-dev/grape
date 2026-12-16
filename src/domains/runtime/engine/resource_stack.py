@@ -2,6 +2,7 @@ import contextlib
 import glob
 import logging
 import os
+import re
 import shutil
 import signal
 import time
@@ -12,6 +13,45 @@ log = logging.getLogger("devops-bot")
 DEFAULT_OUTPUT_TAIL_LINES = 20
 _TAIL_CHUNK = 8192
 _TAIL_MAX_BYTES = 1024 * 1024
+
+# Issue #6260：后台化命令回读结果的状态口径。空输出不得当成成功，仍在运行也不能
+# 退化成与失败同义的「未知」。
+PROCESS_STATUS_RUNNING = "running"
+PROCESS_STATUS_SUCCESS = "success"
+PROCESS_STATUS_FAILURE = "failure"
+PROCESS_STATUS_UNKNOWN = "unknown"
+
+# Issue #6260：摘要只在输出足够大（尾部 N 行可能漏掉关键行）时生成，避免每轮回读
+# 都扫大文件。只读尾部有限字节——关键行（refs 更新、错误、守卫阻断）总在末尾附近。
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：既有常量（Issue #6260 后台化命令回读摘要阈值），非本批新增
+#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
+#   3. 影响面：摘要生成的最小输出大小；输出小于此值不生成摘要，避免每轮回读
+#      都扫大文件；过大→小输出也漏掉关键行，过小→频繁扫描开销
+#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
+#   5. 定案证据：<undecided: 需要后台命令输出大小分布与关键行位置实测来收敛
+#      阈值（过小→频繁摘要扫描开销，过大→小输出漏掉关键行）>
+_SUMMARY_MIN_BYTES = 64 * 1024
+# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
+#   1. 取值来源：既有常量（Issue #6260 摘要扫描窗口上限），非本批新增
+#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
+#   3. 影响面：摘要扫描的最大字节数；只读尾部此范围内寻找关键行
+#      （refs 更新、错误、守卫阻断）；过大→扫描开销增大，过小→漏掉末尾关键行
+#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
+#   5. 定案证据：<undecided: 需要后台命令输出尾部关键行分布实测来收敛窗口
+#      （过小→关键行在扫描窗口外被漏掉，过大→单次扫描 IO 开销增大）>
+_SUMMARY_SCAN_BYTES = 256 * 1024
+_BRANCH_GUARD_RE = re.compile(
+    r"branch-guard|push blocked|blocked push|pre-push.*(?:block|reject)", re.IGNORECASE)
+_FAILURE_RE = re.compile(
+    r"^\s*(?:fatal|error|remote: error|! \[rejected\]|rejected)\b", re.IGNORECASE)
+# refs 更新行形如 `abc..def  HEAD -> feat/x` / `* [new branch]  foo -> foo`；
+# 只认 `->` 两侧为 ref 形态、up-to-date 与 new ref 标记，避免命中提交说明里的省略号。
+_SUCCESS_RE = re.compile(
+    r"(?:everything up-to-date"
+    r"|\[new (?:branch|tag)\]"
+    r"|[\w./-]+\s+->\s+[\w./-]+)",
+    re.IGNORECASE)
 
 
 def tail_lines(path: str, lines: int = DEFAULT_OUTPUT_TAIL_LINES) -> str:
@@ -137,11 +177,87 @@ def wait_for_output_settle(stdout_path: str = "", stderr_path: str = "",
     return True
 
 
+def _running_status(process_status: str) -> bool:
+    state = (process_status or "").strip().lower()
+    return any(k in state for k in ("running", "pending", "starting", "active"))
+
+
+def classify_process_status(exit_code, completed=None, output_bytes: int = 0,
+                            process_status: str = "") -> str:
+    """把回读结果归一到 running / success / failure / unknown。
+
+    空输出不能证明成功（openagent-go 可能先写 exit.code 再 flush），因此已结束、
+    exit 0 但没有任何输出时返回 unknown；快照仍标记运行时返回 running，不与失败混淆。
+    """
+    if completed is None:
+        completed = exit_code is not None
+    if completed:
+        if exit_code is None:
+            return PROCESS_STATUS_UNKNOWN
+        if exit_code == 0:
+            return PROCESS_STATUS_SUCCESS if output_bytes > 0 else PROCESS_STATUS_UNKNOWN
+        return PROCESS_STATUS_FAILURE
+    if _running_status(process_status):
+        return PROCESS_STATUS_RUNNING
+    return PROCESS_STATUS_UNKNOWN
+
+
+def _read_tail_text(path: str, max_bytes: int) -> str:
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size <= 0:
+                return ""
+            f.seek(max(0, size - max_bytes))
+            return f.read().decode("utf-8", errors="replace")
+    except Exception as e:  # noqa: BLE001 - 尾读失败按无输出，留痕区分读故障与空文件
+        log.debug(f"resource_stack: tail read failed path={path!r} "
+                  f"max_bytes={max_bytes}: {e}")
+        return ""
+
+
+def summarize_output(stdout_path: str = "", stderr_path: str = "",
+                     output_bytes: int = 0,
+                     max_bytes: int = _SUMMARY_SCAN_BYTES) -> str:
+    """为超大输出提取一条可判读关键行：守卫原因 > 失败错误行 > 成功 refs 行。"""
+    if output_bytes < _SUMMARY_MIN_BYTES:
+        return ""
+    # stderr 优先：branch-guard / 传输错误都写 stderr。失败/成功行先沿 stderr 逆序
+    # （取最后一条），再回退 stdout；不能把两路合并后整体逆序，否则 stdout 行会抢在
+    # stderr 之前命中，与「stderr 优先」相悖。
+    stderr_lines = [ln.strip() for ln in
+                    _read_tail_text(stderr_path, max_bytes).splitlines() if ln.strip()]
+    stdout_lines = [ln.strip() for ln in
+                    _read_tail_text(stdout_path, max_bytes).splitlines() if ln.strip()]
+    if not stderr_lines and not stdout_lines:
+        return ""
+    for line in stderr_lines + stdout_lines:
+        if _BRANCH_GUARD_RE.search(line):
+            return line
+    for line in reversed(stderr_lines):
+        if _FAILURE_RE.search(line):
+            return line
+    for line in reversed(stdout_lines):
+        if _FAILURE_RE.search(line):
+            return line
+    for line in reversed(stderr_lines):
+        if _SUCCESS_RE.search(line):
+            return line
+    for line in reversed(stdout_lines):
+        if _SUCCESS_RE.search(line):
+            return line
+    return ""
+
+
 def read_process_output(stdout_path: str = "", stderr_path: str = "",
                         exit_code_path: str = "",
                         lines: int = DEFAULT_OUTPUT_TAIL_LINES,
                         wait: bool = False, wait_timeout: float = 0.0,
-                        poll_interval: float = 0.1) -> dict:
+                        poll_interval: float = 0.1,
+                        process_status: str = "") -> dict:
     exit_code = _read_exit_code(exit_code_path)
     if wait and wait_timeout:
         try:
@@ -169,6 +285,12 @@ def read_process_output(stdout_path: str = "", stderr_path: str = "",
         "log_path": stdout_path or stderr_path,
         "completed": exit_code is not None,
     }
+    output_bytes = _output_size(stdout_path, stderr_path)
+    result["output_bytes"] = output_bytes
+    result["status"] = classify_process_status(
+        exit_code, result["completed"], output_bytes, process_status)
+    result["summary"] = summarize_output(
+        stdout_path, stderr_path, output_bytes)
     return result
 
 
@@ -227,10 +349,12 @@ class TaskResourceStack:
                             exit_code_path: str = "",
                             lines: int = DEFAULT_OUTPUT_TAIL_LINES,
                             wait: bool = False, wait_timeout: float = 0.0,
-                            poll_interval: float = 0.1) -> dict:
+                            poll_interval: float = 0.1,
+                            process_status: str = "") -> dict:
         return read_process_output(
             stdout_path, stderr_path, exit_code_path, lines,
             wait=wait, wait_timeout=wait_timeout, poll_interval=poll_interval,
+            process_status=process_status,
         )
 
     def dispose(self, kill_procs: bool = True, keep_overlays: bool = False):
