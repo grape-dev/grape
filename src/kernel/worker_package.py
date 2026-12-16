@@ -1618,11 +1618,11 @@ def _snapshot_dep_gaps(whl_snap: str, whl_dir: str,
                        py_version: str) -> tuple[list[str], list[str]]:
     """把快照相对共享 wheel 目录的依赖缺口分成两类。
 
-    返回 ``(lost, unavailable)``：``lost`` 是共享目录仍有、快照却缺的依赖——按同一
-    时点的两侧目录列举判定，快照期间被并发回收，必须 fail-closed；``unavailable``
-    是共享目录本身就没有的依赖——沿用降级契约，由安装端在线兜底。两侧目录只列举
-    一次，分类共用同一份共享目录视图，避免两次列举之间依赖被并发回收/补入时把
-    同一缺口在两类之间来回翻转。
+    返回 ``(lost, unavailable)``：``lost`` 是共享目录仍有、快照却缺的依赖——快照
+    期间被并发回收，必须 fail-closed；``unavailable`` 是共享目录本身就没有的依赖
+    ——沿用降级契约，由安装端在线兜底。每个目录只列举一次，两大类共用各自的那份
+    列举结果，不再为两类判定重复列目录；快照与共享目录仍是先后两次列举，两侧
+    之间没有原子一致视图。
     """
     snap_names = _list_wheel_names(whl_snap)
     shared_names = _list_wheel_names(whl_dir)
