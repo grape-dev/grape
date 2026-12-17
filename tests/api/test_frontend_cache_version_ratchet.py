@@ -168,7 +168,8 @@ def _all_views_sources() -> list:
         p for p in APP.rglob("*.vue")
         if "<style" in p.read_text(encoding="utf-8")
         and p.relative_to(APP).parts[0] != "pages"
-        and p.name not in ALL_VIEWS_EXCLUDED
+        and p.name not in ALL_VIEWS_EXCLUDED,
+        key=lambda p: p.relative_to(APP).as_posix(),
     )
     return srcs
 

@@ -142,7 +142,9 @@ def _css_sources(names: list) -> set:
 
 def _sha(paths) -> str:
     h = hashlib.sha1()
-    for s in sorted(paths):
+    # 排序键也用 POSIX 相对路径：WindowsPath 的排序忽略大小写且带反斜杠，
+    # 与 Linux 的排序可能不同序，同一份源会算出两个指纹。
+    for s in sorted(paths, key=lambda p: p.relative_to(APP).as_posix()):
         # 指纹必须跨平台一致：同一个检出在 Windows/Linux 上要给同一个值，
         # 否则冻结表换台机器重算就整表判红。
         h.update(s.relative_to(APP).as_posix().encode())
