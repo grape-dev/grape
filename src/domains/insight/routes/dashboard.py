@@ -1202,10 +1202,11 @@ def _group_error_log_entries(entries: list) -> list:
 
     样例取组内第一条被解析到的条目（尾部倒序读，即最新那条），原有字段一律不改；
     只有确实被折叠过（count>1）的组才追加 count/first_ts/last_ts，非重复告警的响应
-    与分组前逐字段一致。
+    与分组前逐字段一致。组数达 ``_ERRLOG_MAX_GROUPS`` 后不再建组，后续条目原样透传——
+    封顶限的是分组状态，不是告警条数；丢条目会让面板重新读不到真实告警。
     """
     groups: dict[tuple, dict] = {}
-    order: list[tuple] = []
+    sequence: list = []           # 组键（tuple）或封顶后透传的原始条目（dict）
     for entry in entries:
         key = (entry.get("source", ""), entry.get("level", ""),
                _errlog_fingerprint(entry.get("message", "")))
@@ -1213,9 +1214,10 @@ def _group_error_log_entries(entries: list) -> list:
         ts = str(entry.get("ts") or "")
         if group is None:
             if len(groups) >= _ERRLOG_MAX_GROUPS:
-                continue          # 组数已满：倒序扫描下更早的组不再建组
+                sequence.append(entry)
+                continue
             groups[key] = {"entry": entry, "count": 1, "first_ts": ts, "last_ts": ts}
-            order.append(key)
+            sequence.append(key)
             continue
         group["count"] += 1
         if ts:
@@ -1224,8 +1226,11 @@ def _group_error_log_entries(entries: list) -> list:
             if not group["last_ts"] or ts > group["last_ts"]:
                 group["last_ts"] = ts
     grouped = []
-    for key in order:
-        group = groups[key]
+    for item in sequence:
+        if isinstance(item, dict):      # 封顶后的透传条目：字段原样，不加计数字段
+            grouped.append(item)
+            continue
+        group = groups[item]
         entry = group["entry"]
         if group["count"] > 1:
             entry = dict(entry)
