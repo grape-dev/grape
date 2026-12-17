@@ -1,0 +1,258 @@
+# Grape 本地与自部署编排：应用进程与 MySQL 容器同处一套编排。
+#
+#   docker buildx bake
+#   docker compose -f compose.dev.yaml up -d
+#   open http://localhost
+#
+# 与 compose.yaml 用同一批镜像与同一套启动方式，差异有两处：本文件自带 MySQL
+# 容器，且不设资源上限——本地开发受宿主限制即可，不必与生产共用一份配额。
+#
+# 数据库需要独立生命周期、或需要与生产一致的资源上限时，用 compose.yaml。
+
+name: grape-dev
+
+# 可观测采集栈与生产共用同一份定义。
+include:
+  - docker/observability/compose.yaml
+
+x-grape-app: &grape-app
+  env_file: [.env]
+  environment:
+    TZ: Asia/Shanghai
+    DEVOPS_DB_BACKEND: mysql
+    # 共用库时关闭建表归属守卫：守卫按 DEVOPS_DB_NAME 判定本进程域，
+    # 库名不含域后缀时回落到 GRAPE_PROCESS_ROLE，各进程会跳过别家的表，
+    # meta 表无人创建。
+    GRAPE_DDL_OWNER_GUARD: "0"
+    DEVOPS_DB_HOST: mysql
+    DEVOPS_DB_PORT: "3306"
+    DEVOPS_DB_USER: ${MYSQL_USER:-grape}
+    # 口令必须由 .env 提供，缺失时编排直接失败。
+    DEVOPS_DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中填写}
+    DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
+  depends_on:
+    mysql:
+      condition: service_healthy
+  restart: unless-stopped
+  stop_grace_period: 45s
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "3"
+
+services:
+  mysql:
+    image: mysql:8.4
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+08:00
+      # 各进程各自持有连接池，默认 151 连接可能被占满并报 1040。
+      - --max-connections=300
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD 未设置，请在 .env 中填写}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-grape_db}
+      MYSQL_USER: ${MYSQL_USER:-grape}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中填写}
+      TZ: Asia/Shanghai
+    volumes:
+      - grape-dev-mysql:/var/lib/mysql
+    # 默认只监听回环：库端口暴露到公网等于把数据库交给任何能访问宿主的人。
+    # 需要外部工具直连时在 .env 设置 MYSQL_PUBLISH=0.0.0.0:3306。
+    ports:
+      - "${MYSQL_PUBLISH:-127.0.0.1:3306}:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  mgmt:
+    <<: *grape-app
+    image: grape-mgmt:${GRAPE_REVISION:-latest}
+    command: ["mgmt"]
+    environment:
+      TZ: Asia/Shanghai
+      DEVOPS_DB_BACKEND: mysql
+      GRAPE_DDL_OWNER_GUARD: "0"
+      DEVOPS_DB_HOST: mysql
+      DEVOPS_DB_PORT: "3306"
+      DEVOPS_DB_USER: ${MYSQL_USER:-grape}
+      DEVOPS_DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中填写}
+      DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
+      GRAPE_PROCESS: mgmt
+      GRAPE_MIGRATION_OWNER: mgmt
+    volumes:
+      - grape-dev-data:/app/data
+      - grape-dev-configs:/app/configs
+      - grape-dev-config:/home/grape/.config
+      - grape-dev-cache:/home/grape/.cache
+      - grape-dev-local:/home/grape/.local
+    ports:
+      - "38081:38081"
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:38081/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+
+  event:
+    <<: *grape-app
+    image: grape-event:${GRAPE_REVISION:-latest}
+    command: ["event"]
+    environment:
+      TZ: Asia/Shanghai
+      DEVOPS_DB_BACKEND: mysql
+      GRAPE_DDL_OWNER_GUARD: "0"
+      DEVOPS_DB_HOST: mysql
+      DEVOPS_DB_PORT: "3306"
+      DEVOPS_DB_USER: ${MYSQL_USER:-grape}
+      DEVOPS_DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中填写}
+      DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
+      GRAPE_PROCESS: event
+      GRAPE_MIGRATION_OWNER: runtime
+    volumes:
+      - grape-dev-data:/app/data
+      - grape-dev-configs:/app/configs
+      - grape-dev-config:/home/grape/.config
+      - grape-dev-cache:/home/grape/.cache
+      - grape-dev-local:/home/grape/.local
+    ports:
+      - "38082:38082"
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:38082/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+
+  worker:
+    <<: *grape-app
+    image: grape-worker:${GRAPE_REVISION:-latest}
+    command: ["worker"]
+    environment:
+      TZ: Asia/Shanghai
+      DEVOPS_DB_BACKEND: mysql
+      GRAPE_DDL_OWNER_GUARD: "0"
+      DEVOPS_DB_HOST: mysql
+      DEVOPS_DB_PORT: "3306"
+      DEVOPS_DB_USER: ${MYSQL_USER:-grape}
+      DEVOPS_DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中填写}
+      DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
+      GRAPE_PROCESS: worker
+      GRAPE_MIGRATION_OWNER: ""
+      RUNTIME_MAX_CONCURRENT_TASKS: ${RUNTIME_MAX_CONCURRENT_TASKS:-20}
+    volumes:
+      - grape-dev-data:/app/data
+      - grape-dev-configs:/app/configs
+      - grape-dev-config:/home/grape/.config
+      - grape-dev-cache:/home/grape/.cache
+      - grape-dev-local:/home/grape/.local
+    ports:
+      - "38083:38083"
+    tmpfs:
+      - /tmp:size=2g,mode=1777
+    # Agent 文件系统沙箱默认关闭（GRAPE_AGENT_SANDBOX 缺省 off），无需额外 capability；
+    # 启用沙箱时按需放开用户命名空间相关权限。
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:38083/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+
+  insight:
+    <<: *grape-app
+    image: grape-insight:${GRAPE_REVISION:-latest}
+    command: ["insight"]
+    environment:
+      TZ: Asia/Shanghai
+      DEVOPS_DB_BACKEND: mysql
+      GRAPE_DDL_OWNER_GUARD: "0"
+      DEVOPS_DB_HOST: mysql
+      DEVOPS_DB_PORT: "3306"
+      DEVOPS_DB_USER: ${MYSQL_USER:-grape}
+      DEVOPS_DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中填写}
+      DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
+      GRAPE_PROCESS: insight
+      GRAPE_MIGRATION_OWNER: insight
+    volumes:
+      - grape-dev-data:/app/data
+      - grape-dev-configs:/app/configs
+      - grape-dev-config:/home/grape/.config
+      - grape-dev-cache:/home/grape/.cache
+      - grape-dev-local:/home/grape/.local
+    ports:
+      - "38084:38084"
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:38084/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+
+  gateway:
+    image: nginx:1.29-alpine
+    depends_on:
+      mgmt:    { condition: service_healthy }
+      event:   { condition: service_healthy }
+      worker:  { condition: service_healthy }
+      insight: { condition: service_healthy }
+    ports:
+      - "80:80"
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./docker/nginx-site.conf:/etc/nginx/grape/site.conf:ro
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+      - /var/cache/nginx:size=128m
+      # 日志目录可写：站点配置的扫描拦截分支写入 scanner.log。
+      # 根文件系统只读，不挂 tmpfs 时 nginx 启动即 [emerg] open() failed。
+      - /var/log/nginx:size=64m
+      - /var/run:size=16m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/api/ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  # 镜像内的 configs 是种子，卷初始化时复制过来；运维修改保存在卷上。
+  grape-dev-configs:
+  grape-dev-mysql:
+  # 卷由镜像内容初始化，属主随 /app/data 与 /home/grape 的 chown 确定为 UID 10001。
+  # 已存在的卷若属主不符，entrypoint 启动时拒绝启动并报出路径。
+  grape-dev-data:
+  # 引擎家目录按子目录作卷。家目录整体挂卷时，bind mount 覆盖的属主与容器
+  # UID 10001 不一致，写工作区报 EACCES。
+  grape-dev-config:
+  grape-dev-cache:
+  # 引擎在 PATH 里查找 ~/.local/bin，该目录需存在且可写。
+  grape-dev-local:
