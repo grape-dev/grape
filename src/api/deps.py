@@ -949,6 +949,33 @@ def check_repo_access(user: dict, repo_key: str) -> None:
 # 置于两个实现定义之后，模块导入时完成注册）
 from src.kernel.auth_sdk.provider_link import register_refresh_implementation as _register_refresh_impl
 
+
+class UserToken(str):
+    """用户级平台令牌：带上「令牌来自凭据域 PAT 还是登录域 OAuth」与同用户的备用令牌。
+
+    Issue #7347：平台解析序是「① 凭据域 PAT 优先 → ② 登录域 OAuth 兜底」，但两条令牌的
+    上游权限并**不等价**——用户手工建的 PAT 可能只带身份、没有仓库作用域（/user 200、
+    读 issue/评论 403），而同一账号的 OAuth 令牌能正常读。此时把 403 当成「账号没权限」
+    会把人引去改仓库成员关系。
+
+    做法：备用令牌随 token 一起往下传（``pat_fallback`` 惰性回调，正常路径零额外查询），
+    由最底层 HTTP（repo_manager._req）在 403 时用同一用户的 OAuth 令牌重试一次。
+    """
+
+    # 类型声明（str 子类实例属性；Pyright 需显式声明）
+    credential_kind: str
+    pat_fallback: object
+    identifier: str
+
+    def __new__(cls, token: str, *, credential_kind: str = "",
+                pat_fallback=None, identifier: str = ""):
+        obj = super().__new__(cls, token or "")
+        obj.credential_kind = credential_kind   # "pat" / "oauth" / ""（未标注）
+        obj.pat_fallback = pat_fallback         # callable() -> str；仅 403 时调用
+        obj.identifier = identifier             # 账号标识（排障用，不参与权限判定）
+        return obj
+
+
 def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcode") -> str:
     """统一取用户平台 token（D3/K1 消除）：provider 无关，预刷新语义一致。
 
@@ -971,20 +998,38 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
             from src.domains.mgmt.user.db import get_credential
             _pat = str((get_credential(user_id, provider, kind="pat") or {}).get("token", "") or "")
             if _pat:
-                return _pat
+                # Issue #7347：PAT 是显式意图但不是「更多权限」——同一用户的 OAuth 令牌可能
+                # 才是有仓库作用域的那条。把 OAuth 作为备用令牌随 token 传下去（惰性读取，
+                # 仅上游 403 时取），由最底层 HTTP 重试一次；此处不改解析优先级。
+                def _pat_403_fallback(_u=user_id, _n=username, _p=provider, _own=_pat):
+                    try:
+                        _alt = _get_oauth_token_from_identity(_n, _p)
+                    except Exception as _fe:
+                        log.warning(f"get_user_token_for: PAT 403 fallback lookup failed "
+                                    f"(user={_u}, provider={_p}): {_fe}")
+                        return ""
+                    return "" if not _alt or str(_alt) == _own else str(_alt)
+
+                return UserToken(_pat, credential_kind="pat",
+                                 pat_fallback=_pat_403_fallback, identifier=username)
         except Exception as e:
             log.warning(f"get_user_token_for: credential-domain PAT lookup failed "
                         f"(user={user_id}, provider={provider}): {e}")
     # OAuth 与 PAT 两种模式并存（2026-11-14 用户口径）：PAT 缺席时正常回落登录令牌。
     # 渠道↔平台关系配置（channel-repo-links.json）**不参与这里的判定**，它只决定
     # "登录成功之后要不要写用户↔平台仓库关系"（hooks.on_oauth_login）。
+    # 下面 OAuth 分支的返回值统一标注凭据来源（UserToken），便于 403 归因与排障；
+    # token 的字符串语义、刷新语义与返回条件均不变（Issue #7347 只加随行属性）。
+    def _oauth_tok(tok: str) -> str:
+        return UserToken(tok, credential_kind="oauth", identifier=username)
+
     token = _get_oauth_token_from_identity(username, provider)
     if not token and user_id == "":
         return ""
     if token and user_id != "":
         from src.domains.mgmt.auth.grape_account_db import _has_refresh_token
         if not _has_refresh_token(user_id, provider):
-            return token
+            return _oauth_tok(token)
         # D100（2026-11-08）R1：预刷新判定改读 external_identities.token_expires_at
         # （权威存储；原读 user_credentials <p>_oauth 快照的 fetched_at/
         # token_expires_at——快照已清退 W1 双写消灭，此处同步改道）。
@@ -999,7 +1044,7 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
             from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username as _gbau
             _acc = _gbau(username)
             if not _acc:
-                return token
+                return _oauth_tok(token)
             _expires_raw = token_expires_at_any(_acc["id"], provider)
             token_expires_at = _parse_utc_timestamp(_expires_raw) if _expires_raw else 0
             now = int(_time.time())
@@ -1011,14 +1056,14 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
                         mark_identity_expired(user_id, provider)
                     except Exception:
                         pass
-                return new_token or token
+                return _oauth_tok(new_token or token)
         except Exception as e:
             log.warning(f"pre-refresh expiry check failed (user={user_id}, "
                         f"provider={provider}): {e}")
-        return token
+        return _oauth_tok(token)
     if user_id != "" and not token:
-        return _try_refresh_user_token(user_id, provider) or ""
-    return token
+        return _oauth_tok(_try_refresh_user_token(user_id, provider) or "")
+    return _oauth_tok(token)
 
 def get_user_token_with_refresh(username: str, user_id: int = 0) -> str:
     """兼容入口：GitCode token + 临近过期预刷新。

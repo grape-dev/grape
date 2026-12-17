@@ -1,0 +1,207 @@
+"""Issue #7347 回归：凭据域 PAT「无仓库作用域」导致的上游 403，用同一用户的 OAuth 重试一次。
+
+生产现场（后台 fatiaolanlan）：平台取用户令牌的解析序是「① 凭据域 PAT 优先 → ② 登录域
+OAuth 兜底」，但两条令牌的上游权限**不等价**——用户手工建的 PAT 只带身份、没有仓库作用域：
+``GET /user`` 200、``GET /user/repos`` 200，而 ``GET .../issues/8/comments`` 一律
+403 ``{"error_code":403,"error_code_name":"UN_KNOW","error_message":"403 Forbidden -
+Unauthorized access"}``（与完全匿名请求逐字一致，公开仓同样 403）；同一账号的 OAuth
+令牌对同样请求 200。
+
+本文件锁四件事：
+1. `get_user_token_for` 的 PAT 分支返回带「凭据来源 + 惰性 OAuth 备用」的令牌，且正常路径
+   不额外读 OAuth（惰性）；OAuth 分支标注 `credential_kind="oauth"`；
+2. 403 回落判据只认「PAT + 非归档 + 非账号安全策略 + 备用令牌不同」；
+3. `_req`（JSON 通道）与 `gitcode_req_form`（form 通道）在上游 403 时用备用令牌重试**一次**，
+   重试仍失败则抛原始 403，不是 424/401；
+4. `_IdentToken` 包装后属性继续往下带（否则传输层拿不到备用令牌）。
+"""
+from __future__ import annotations
+
+import pytest
+
+import src.api.deps as deps
+import src.domains.mgmt.user.repo_manager as rm
+from src.api.git_repo_api import _IdentToken
+from src.domains.mgmt.user.repo_manager import UpstreamAPIError, pat_403_fallback_token
+
+_PAT = "pat-token-24chars-000000"
+_OAUTH = "oauth-token-24chars-0000"
+_ACCESS_DENIED = ('{"error_code":403,"error_code_name":"UN_KNOW",'
+                  '"error_message":"403 Forbidden - Unauthorized access"}')
+_ARCHIVED = '{"error_code":"CH.00905403","error_message":"repository archived"}'
+
+
+class _Resp:
+    def __init__(self, status_code: int, text: str = "{}", payload=None):
+        self.status_code = status_code
+        self.text = text
+        self.headers = {}
+        self._payload = payload if payload is not None else {}
+
+    def json(self):
+        return self._payload
+
+
+class _FakeRequests:
+    """按脚本逐次返回响应/抛异常，并记录每次出站的 Authorization 头。"""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls: list[str] = []
+        self.exceptions = rm._requests.exceptions
+
+    def _do(self, _method, url, headers=None, timeout=None, **_kw):
+        self.calls.append(str((headers or {}).get("Authorization") or ""))
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def get(self, url, headers=None, timeout=None, **kw):
+        return self._do("GET", url, headers, timeout, **kw)
+
+    def post(self, url, json=None, headers=None, timeout=None, **kw):
+        return self._do("POST", url, headers, timeout, **kw)
+
+    def request(self, method, url, data=None, headers=None, timeout=None, **kw):
+        return self._do(method, url, headers, timeout, **kw)
+
+    put = patch = delete = post
+
+
+def _pat_token(fallback=_OAUTH):
+    return deps.UserToken(_PAT, credential_kind="pat", pat_fallback=lambda: fallback)
+
+
+# ---------- ① 令牌来源标注 + 惰性备用 ----------
+
+def test_pat_branch_returns_lazy_oauth_fallback(monkeypatch):
+    reads = {"n": 0}
+
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_credential",
+                        lambda uid, provider, kind=None: {"token": _PAT})
+
+    def _oauth(username, provider):
+        reads["n"] += 1
+        return _OAUTH
+
+    monkeypatch.setattr(deps, "_get_oauth_token_from_identity", _oauth)
+
+    tok = deps.get_user_token_for("fatiaolanlan", user_id="58b329b2", provider="gitcode")
+    assert str(tok) == _PAT
+    assert getattr(tok, "credential_kind", "") == "pat"
+    # 惰性：解析阶段不读 OAuth，避免正常路径多一次 DB 往返
+    assert reads["n"] == 0
+    assert getattr(tok, "pat_fallback")() == _OAUTH
+    assert reads["n"] == 1
+
+
+def test_pat_branch_fallback_empty_when_oauth_equals_pat(monkeypatch):
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_credential",
+                        lambda uid, provider, kind=None: {"token": _PAT})
+    monkeypatch.setattr(deps, "_get_oauth_token_from_identity",
+                        lambda username, provider: _PAT)
+    tok = deps.get_user_token_for("bob", user_id="7", provider="gitcode")
+    assert getattr(tok, "pat_fallback")() == ""
+
+
+def test_oauth_branch_is_marked_oauth(monkeypatch):
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_credential",
+                        lambda uid, provider, kind=None: {})
+    monkeypatch.setattr(deps, "_get_oauth_token_from_identity",
+                        lambda username, provider: _OAUTH)
+    monkeypatch.setattr("src.domains.mgmt.auth.grape_account_db._has_refresh_token",
+                        lambda uid, provider: False)
+    tok = deps.get_user_token_for("bob", user_id="7", provider="gitcode")
+    assert str(tok) == _OAUTH
+    assert getattr(tok, "credential_kind", "") == "oauth"
+    assert getattr(tok, "pat_fallback", None) is None
+
+
+def test_ident_token_propagates_pat_fallback():
+    tok = _IdentToken(_pat_token(), "gitcode:o/r", "user")
+    assert tok.credential_kind == "pat"
+    assert callable(tok.pat_fallback)
+    assert tok.pat_fallback() == _OAUTH
+
+
+# ---------- ② 回落判据 ----------
+
+def test_fallback_guard_rejects_non_pat_and_other_status():
+    assert pat_403_fallback_token(_pat_token(), 401, _ACCESS_DENIED) == ""
+    assert pat_403_fallback_token(_pat_token(), 200, _ACCESS_DENIED) == ""
+    assert pat_403_fallback_token("plain-pat", 403, _ACCESS_DENIED) == ""
+    assert pat_403_fallback_token(
+        deps.UserToken(_OAUTH, credential_kind="oauth"), 403, _ACCESS_DENIED) == ""
+
+
+def test_fallback_guard_skips_archived_and_account_security():
+    assert pat_403_fallback_token(_pat_token(), 403, _ARCHIVED) == ""
+    sec = '{"message":"请先完成两步验证后再访问 API"}'
+    assert pat_403_fallback_token(_pat_token(), 403, sec) == ""
+
+
+def test_fallback_guard_returns_alt_on_scope_denied():
+    assert pat_403_fallback_token(_pat_token(), 403, _ACCESS_DENIED) == _OAUTH
+    # 备用令牌与自身相同 → 不重试
+    assert pat_403_fallback_token(_pat_token(fallback=_PAT), 403, _ACCESS_DENIED) == ""
+    # 备用为空 → 不重试
+    assert pat_403_fallback_token(_pat_token(fallback=""), 403, _ACCESS_DENIED) == ""
+
+
+def test_fallback_guard_skips_genuine_permission_denial():
+    """真实权限拒绝（换令牌也不会过）不重试，避免多打一次上游并掩盖原始原因。"""
+    body = '{"error_message":"当前用户需要仓库维护者级权限"}'
+    assert pat_403_fallback_token(_pat_token(), 403, body) == ""
+
+
+# ---------- ③ 传输层重试一次 ----------
+
+def test_req_retries_once_on_pat_scope_denied(monkeypatch):
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1})])
+    monkeypatch.setattr(rm, "_requests", fake)
+
+    out = rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments",
+                  _pat_token())
+    assert out == {"ok": 1}
+    assert len(fake.calls) == 2
+    assert fake.calls[0].endswith(_PAT)
+    assert fake.calls[1].endswith(_OAUTH)
+
+
+def test_req_no_retry_for_plain_token(monkeypatch):
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED)])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError) as ei:
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments", _PAT)
+    assert ei.value.status_code == 403
+    assert len(fake.calls) == 1
+
+
+def test_req_retries_only_once_and_surfaces_original_error(monkeypatch):
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(403, _ACCESS_DENIED)])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError) as ei:
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments",
+                _pat_token())
+    assert ei.value.status_code == 403
+    assert len(fake.calls) == 2
+
+
+def test_req_does_not_retry_archived_403(monkeypatch):
+    fake = _FakeRequests([_Resp(403, _ARCHIVED)])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError):
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _pat_token())
+    assert len(fake.calls) == 1
+
+
+def test_form_channel_retries_once(monkeypatch):
+    from src.domains.mgmt.public import gitcode_req_form
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(201, '{"id":1}', {"id": 1})])
+    monkeypatch.setattr(rm, "_requests", fake)
+    out = gitcode_req_form("POST", "https://gitcode.com/api/v5/repos/o/r/labels",
+                           _pat_token(), {"name": "bug"})
+    assert out == {"id": 1}
+    assert len(fake.calls) == 2
+    assert fake.calls[1].endswith(_OAUTH)

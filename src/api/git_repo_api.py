@@ -1162,10 +1162,20 @@ class _IdentToken(str):
     只靠 ident 判会把人身份 401 说成「仓库凭据失效」，排障方向跑偏。
     """
 
+    ident: str
+    source: str
+    credential_kind: str
+    pat_fallback: object
+
     def __new__(cls, token: str, ident: str = "", source: str = ""):
         _obj = super().__new__(cls, token)
         _obj.ident = ident          # 形如 "gitcode:owner/repo"；空串=无归属
         _obj.source = source        # "bot"=仓库维度凭据 / "user"=用户本人凭据；空串=未标注
+        # Issue #7347：把用户令牌自带的凭据来源与备用令牌继续往下带（不改任何判据）——
+        # 否则包装成 _IdentToken 后底层 HTTP 拿不到「这是 PAT、它还有一条 OAuth 备用」，
+        # 无仓库作用域的 PAT 403 就无法在传输层重试一次。
+        _obj.credential_kind = str(getattr(token, "credential_kind", "") or "")
+        _obj.pat_fallback = getattr(token, "pat_fallback", None)
         return _obj
 
 

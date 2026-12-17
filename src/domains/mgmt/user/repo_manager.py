@@ -339,6 +339,64 @@ def upstream_timeout_seconds(default: float = 25.0) -> float:
     return v if v > 0 else default
 
 
+# Issue #7347：上游把「无仓库作用域的 PAT」当匿名处理的 403 特征（GitCode 实测
+# `{"error_code_name":"UN_KNOW","error_message":"403 Forbidden - Unauthorized access"}`）。
+_PAT_SCOPE_DENIED_HINTS = ("un_know", "unauthorized access", "未授权")
+
+
+def pat_403_fallback_token(token, status_code, message) -> str:
+    """Issue #7347：上游 403 且本次凭据是「凭据域 PAT」→ 返回同一用户的备用令牌。
+
+    背景：平台取用户令牌的解析序是「① 凭据域 PAT 优先 → ② 登录域 OAuth 兜底」，但两条
+    令牌的上游权限并不等价——用户手工建的 PAT 可能只带身份、没有仓库作用域
+    （`GET /user` 200、`GET /user/repos` 200，但读 issue/评论/PR 一律 403，公开仓也 403），
+    上游返回体与完全匿名请求逐字一致。此时把 403 解释成「账号没权限」会把人引去改仓库
+    成员关系，而真正的处置是「换一条有仓库作用域的令牌」。
+
+    只在以下前提下返回备用令牌（其余一律返回空串 = 行为与改动前完全一致）：
+      - 403；
+      - token 明确标注 ``credential_kind == "pat"`` 且带惰性备用回调；
+      - 403 既不是「仓库已归档」（CH.00905403 等特征）也不是「账号安全策略」——这两类与
+        令牌无关，重试用另一条令牌也不会好，只会多打一次上游；
+      - 备用令牌存在且与当前令牌不同。
+    写操作在 403 下必然未落地，因此重试对 POST/PUT/PATCH/DELETE 同样安全。
+    """
+    try:
+        if int(status_code or 0) != 403:
+            return ""
+    except Exception:
+        return ""
+    if str(getattr(token, "credential_kind", "") or "") != "pat":
+        return ""
+    text = str(message or "")
+    try:
+        from src.kernel.repo_archive import classify as _archive_classify
+        if _archive_classify(403, text):
+            return ""
+    except Exception:  # noqa: BLE001 - 分类器不可用不得成为重试的阻塞理由
+        pass
+    try:
+        from src.kernel.account_security import is_account_security_blocked
+        if is_account_security_blocked(403, text):
+            return ""
+    except Exception:  # noqa: BLE001
+        pass
+    # 只认「这条令牌根本没被当作有权限的凭据」这一种 403 形态（上游把请求当匿名处理）。
+    # 真实的仓库权限拒绝（需要维护者权限 / CH.xxx 业务码等）不重试——换令牌也不会过，
+    # 只会多打一次上游并掩盖原始原因。
+    if not any(_hint in text.lower() for _hint in _PAT_SCOPE_DENIED_HINTS):
+        return ""
+    getter = getattr(token, "pat_fallback", None)
+    if not callable(getter):
+        return ""
+    try:
+        alt = str(getter() or "")
+    except Exception as e:  # noqa: BLE001 - 备用令牌取不到就按原样失败
+        log.warning(f"pat_403_fallback: alternate token lookup failed: {e}")
+        return ""
+    return "" if not alt or alt == str(token) else alt
+
+
 def _req(method: str, url: str, token: str = "", body: dict | None = None) -> dict:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
@@ -357,6 +415,14 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None) -> di
         else:
             raise ValueError(f"Unsupported method: {method}")
         if resp.status_code >= 400:
+            # Issue #7347：凭据域 PAT 没有仓库作用域时上游 403（与匿名同体）→ 用同一用户的
+            # OAuth 令牌重试一次（403 表示未被受理，写操作重试安全）；仍失败则按原样抛原始错误。
+            _alt = pat_403_fallback_token(token, resp.status_code, resp.text)
+            if _alt:
+                log.warning(f"pat_403_fallback_oauth method={method} "
+                            f"path={url.split('?', 1)[0]} status=403 "
+                            f"reason=pat_without_repo_scope")
+                return _req(method, url, _alt, body)
             # Issue #549: 上游真实状态码透传（不截断 message），供 _vcs_req 分流
             # Issue #6045：一并保留上游 request-id（响应头），供 repo_archived 留证。
             raise UpstreamAPIError(method, url, resp.status_code, resp.text,
