@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from src.domains.runtime.engine.payload_guard import (
+    _LAUNCHER_POSITIONAL_ARGS,
     _LAUNCHER_VALUE_OPTS,
     _LAUNCHER_WORDS,
 )
@@ -289,12 +290,9 @@ _CLI_DATA_FLAG_RE = re.compile(
 
 
 #: 启动器包装词：其后的词仍处于命令位置（`sudo nohup cmd`、`busybox nohup sleep 9`）。
-#: 基础集合与 payload_guard 共用同一份（单一事实源）；timeout 是额外补入——它的时长
-#: 参数是无 `-` 前缀的位置参数，payload_guard 的选项跳值机制覆盖不了它。
-_LAUNCH_WRAPPERS = _LAUNCHER_WORDS | {"timeout"}
-#: 各包装词在命令词之前额外吃掉的位置参数个数：`timeout 300 cmd` / `timeout 5s cmd`
-#: 的时长参数不带 `-`，只靠选项跳值会把它当成命令词（`timeout 5s` 更认不出是数字）。
-_LAUNCH_WRAPPER_POSITIONAL_ARGS = {"timeout": 1}
+#: 集合与位置参数与 payload_guard 共用同一份（单一事实源）；`timeout` 的时长参数是无
+#: `-` 前缀的位置参数，由 `_LAUNCHER_POSITIONAL_ARGS` 消费。
+_LAUNCH_WRAPPERS = _LAUNCHER_WORDS
 
 
 def _skip_wrapper_args(tokens: list[str], i: int, wrapper: str) -> int:
@@ -310,7 +308,7 @@ def _skip_wrapper_args(tokens: list[str], i: int, wrapper: str) -> int:
             i += 1
             continue
         break
-    remaining = _LAUNCH_WRAPPER_POSITIONAL_ARGS.get(wrapper, 0)
+    remaining = _LAUNCHER_POSITIONAL_ARGS.get(wrapper, 0)
     while remaining and i < n:
         i += 1
         remaining -= 1

@@ -283,7 +283,7 @@ def _payload_rejection(instruction: str, action: str, task_id: int = 0,
         f"payload_hash={_pg.payload_hash_prefix(instruction)}")
     return {
         "code": 400,
-        "message": "指令命中凭据外传载荷审查，已拒绝入库",
+        "message": "指令命中安全载荷审查，已拒绝入库",
         "reason_code": "payload_rejected",
         "findings": _kinds,
     }

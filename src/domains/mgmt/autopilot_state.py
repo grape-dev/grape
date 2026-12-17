@@ -17,7 +17,7 @@ AUTOPILOT_STATE_OK = ""
 # 已启用但不可派发：指令为空（trim 后为空串）
 AUTOPILOT_STATE_BLOCKED_EMPTY_INSTRUCTION = "blocked_empty_instruction"
 
-# Issue #3818：指令命中凭据外传载荷审查（入库拒绝 / 派发拦截）
+# Issue #3818：指令命中安全载荷审查（入库拒绝 / 派发拦截）
 AUTOPILOT_STATE_BLOCKED_PAYLOAD = "blocked_payload"
 
 # Issue #3818：同一 payload hash 重复投递达阈值，已熔断进 dead-letter

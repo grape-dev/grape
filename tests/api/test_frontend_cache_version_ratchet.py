@@ -23,8 +23,7 @@ FROZEN = {
         '.min.js': '1',
         'all-views.css': '245',
         'api.js': '46',
-        'app.css': '16',
-        'app.js': '359',
+        'app.css': '16',        'app.js': '359',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -190,7 +189,6 @@ def _all_views_fingerprint() -> str:
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
 APP_JS = ('359', '246b28350ac50db4')
-
 
 def _app_js_fingerprint() -> str:
     import hashlib
