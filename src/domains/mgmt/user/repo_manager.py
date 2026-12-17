@@ -422,7 +422,16 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None) -> di
                 log.warning(f"pat_403_fallback_oauth method={method} "
                             f"path={url.split('?', 1)[0]} status=403 "
                             f"reason=pat_without_repo_scope")
-                return _req(method, url, _alt, body)
+                try:
+                    return _req(method, url, _alt, body)
+                except Exception as _fe:  # noqa: BLE001 - 回落只为「救回成功」
+                    # 回落再次失败：对外错误语义必须与改动前逐字一致（同一个 403 + 上游原文），
+                    # 不把备用令牌那条的新错误（可能是 404/其它状态码）透出去。
+                    log.warning(f"pat_403_fallback_failed method={method} "
+                                f"path={url.split('?', 1)[0]} err={type(_fe).__name__} "
+                                f"status={getattr(_fe, 'status_code', '')}")
+                    raise UpstreamAPIError(method, url, resp.status_code, resp.text,
+                                           headers=getattr(resp, "headers", None))
             # Issue #549: 上游真实状态码透传（不截断 message），供 _vcs_req 分流
             # Issue #6045：一并保留上游 request-id（响应头），供 repo_archived 留证。
             raise UpstreamAPIError(method, url, resp.status_code, resp.text,

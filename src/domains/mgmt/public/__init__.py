@@ -8271,7 +8271,10 @@ def gitcode_req_form(method: str, url: str, token: str, data):
         # Issue #7347：与 JSON 通道同口径——凭据域 PAT 无仓库作用域 403 时用同用户 OAuth 重试一次。
         _alt = _impl.pat_403_fallback_token(token, resp.status_code, resp.text)
         if _alt:
-            return gitcode_req_form(method, url, _alt, data)
+            try:
+                return gitcode_req_form(method, url, _alt, data)
+            except Exception:  # noqa: BLE001 - 回落失败保持原 403 语义
+                raise _impl.UpstreamAPIError(method, url, resp.status_code, resp.text)
         raise _impl.UpstreamAPIError(method, url, resp.status_code, resp.text)
     return resp.json() if resp.text.strip() else {}
 

@@ -178,14 +178,30 @@ def test_req_no_retry_for_plain_token(monkeypatch):
     assert len(fake.calls) == 1
 
 
-def test_req_retries_only_once_and_surfaces_original_error(monkeypatch):
-    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(403, _ACCESS_DENIED)])
+def test_req_retries_only_once_and_preserves_original_error(monkeypatch):
+    """回落失败时对外错误必须还是原来那个 403（不把备用令牌那条的 404 透出去）。"""
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(404, '{"error_message":"Not Found"}')])
     monkeypatch.setattr(rm, "_requests", fake)
     with pytest.raises(UpstreamAPIError) as ei:
         rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments",
                 _pat_token())
     assert ei.value.status_code == 403
+    assert "UN_KNOW" in str(ei.value.message)
     assert len(fake.calls) == 2
+
+
+def test_req_retry_failure_keeps_error_identical_to_plain_token(monkeypatch):
+    """同一上游 403，PAT（回落也失败）与普通 str 的对外错误逐字段一致。"""
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(403, _ACCESS_DENIED)])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError) as a:
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _pat_token())
+    fake.calls.clear()
+    fake.script = [_Resp(403, _ACCESS_DENIED)]
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError) as b:
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _PAT)
+    assert (a.value.status_code, a.value.message) == (b.value.status_code, b.value.message)
 
 
 def test_req_does_not_retry_archived_403(monkeypatch):
