@@ -2102,10 +2102,79 @@ def installation_revoke(conn, channel_type: str, scope: str, app_id: str, key: s
     """解绑：置 revoked（不硬删），返回受影响行数。"""
     cur = conn.execute(
         "UPDATE grape_t_channel_installation SET status='revoked', updated_at=datetime('now') "
-        "WHERE channel_type=? AND scope=? AND legacy_app_id=? "
+        "WHERE status<>'revoked' AND channel_type=? AND scope=? AND legacy_app_id=? "
         "AND COALESCE(NULLIF(repo_key,''), owner_user_id)=COALESCE(?,?)",
         (channel_type, scope, app_id, key, key))
     return int(getattr(cur, "rowcount", 0) or 0)
+
+
+# ===== 89 轮 F1：安装表拓扑自适应原语（runtime 侧读写统一入口，SQL 只在本域留一份）=====
+# 供 src/domains/runtime/im/engine_wiring 的读/写调用：替代其自写
+# `uses_own_dsn ? db_pair : _connect` 回落（第三处拓扑判定，违反 kernel
+# 唯一路由原则）。写路径经 cross_write（W2「lib 同步写」通道，见
+# docs/weekly-11/cross-domain-write-channel.csv:17）提交幂等意图后落到本族。
+
+
+def installation_active_row_any(scope: str, key: str, channel_type: str = "") -> tuple | None:
+    """按轨 + 归属 key 取最新活跃安装行（六列），拓扑自适应。"""
+    with _any_cursor() as c:
+        return installation_active_row(c, scope, key, channel_type)
+
+
+def installation_config_by_app_any(app_id: str, scope: str, key: str) -> str | None:
+    """按 legacy_app_id 取该轨安装的 config 原文，拓扑自适应。"""
+    with _any_cursor() as c:
+        return installation_config_by_app(c, app_id, scope, key)
+
+
+def installation_upsert_any(channel_type: str, scope: str, owner_user_id: str,
+                            repo_key: str, config: dict, app_id: str) -> None:
+    """幂等 upsert 安装行（复用 migrations_001 公开入口），拓扑自适应写。"""
+    from src.kernel.migration_loader import load_migration_module
+    _m = load_migration_module("001_channel_tables")
+    class _CurAsConn:
+        """sqlite 游标适配成 conn 形态（migrations_001 的 upsert 用 conn.cursor()）。"""
+
+        def __init__(self, cur):
+            self._cur = cur
+
+        def cursor(self):
+            return self._cur
+
+        def execute(self, sql, params=None):
+            return self._cur.execute(sql) if params is None else self._cur.execute(
+                sql, tuple(params))
+
+    with _any_cursor(write=True) as c:
+        _m.upsert_installation(_CurAsConn(c), channel_type, scope, owner_user_id,
+                               repo_key, config, app_id)
+
+
+def installation_activate_any(app_id: str, scope: str, key: str) -> None:
+    """把该 app 的安装行置 active，拓扑自适应写。"""
+    with _any_cursor(write=True) as c:
+        installation_activate(c, app_id, scope, key)
+
+
+def installation_non_revoked_row_any(scope: str, key: str, channel_type: str = "") -> tuple | None:
+    """按轨 + 归属 key 取最新一条**未撤销**行（95 轮 R1：含 disabled——
+    解绑补偿定位不得只看 active，否则 disabled 渠道的 revoke 重放静默 0 行
+    被记成 applied）。"""
+    sql = ("SELECT id, channel_type, scope, owner_user_id, repo_key, config "
+           "FROM grape_t_channel_installation WHERE status<>'revoked' AND scope=? "
+           "AND COALESCE(NULLIF(repo_key,''), owner_user_id)=COALESCE(?,?)")
+    params: list = [scope, key, key]
+    if channel_type:
+        sql += " AND channel_type=?"
+        params.append(channel_type)
+    with _any_cursor() as c:
+        return c.execute(sql + " ORDER BY updated_at DESC LIMIT 1", tuple(params)).fetchone()
+
+
+def installation_revoke_any(channel_type: str, scope: str, app_id: str, key: str) -> int:
+    """解绑：置 revoked（不硬删），返回受影响行数，拓扑自适应写。"""
+    with _any_cursor(write=True) as c:
+        return installation_revoke(c, channel_type, scope, app_id, key)
 
 
 def installation_active_configs(conn) -> list[tuple]:

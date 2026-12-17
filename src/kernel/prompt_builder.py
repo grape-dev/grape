@@ -3205,6 +3205,10 @@ def _resolve_business_base(runtime_id: int = 0,
                 return explicit, "explicit_config"
             if local is False:
                 _probe_metrics.observe_probe(_probe_metrics.OUTCOME_GUARD_OFF, "server_base_url")
+                # Issue #6810: guard off + no public candidate -> count once as no-candidate.
+                if not public_url:
+                    if fail_out is not None:
+                        fail_out["reason"] = _probe_metrics.REASON_NO_CANDIDATE
                 return public_url, "server_base_url"
             chosen, chosen_source = _select_local_business_base(public_url)
             _probe_metrics.observe_probe(_probe_metrics.OUTCOME_GUARD_OFF, chosen_source)

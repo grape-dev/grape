@@ -722,3 +722,11 @@ GitLab `/merge_requests/{iid}/changes` 的 `changes[]` 均在服务端收敛/解
 **错误**：400（due_on 格式非法 / 无法回填必填字段）/ 422（回读 due_on 未落库）/ 502（回读上游不可用，写可能已成功）/ 401 / 403 / 404。
 
 ---
+
+### DELETE /api/git-repo/{owner}/{repo}/pulls/{number}/issues/{issue_number} — 解绑 PR 与 Issue 关联（operationId: gitrepo_pulls_issues_unlink）
+
+> scope：session_only（`/api/git-repo/` 前缀族；API Key / JWT → 403）。解除该 PR 与指定 Issue 的关联登记（不改动 VCS 侧对象）。
+
+| 入参 | `{owner}` `{repo}` `{number}` `{issue_number}` |
+| 出参 | `{"unlinked": bool, "pr_number": int, "issue_number": int, "reason"?: str, "remaining_issue_nums"?: list, "pr"?: object}` |
+| 返回 | 200（幂等：关联不存在或平台无原生关联时 `unlinked=false` 且附 `reason`，不报 404）；400 / 401 / 403 / 404（PR 不存在）/ 502（VCS 侧 PATCH 不可用） |

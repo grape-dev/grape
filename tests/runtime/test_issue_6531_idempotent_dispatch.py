@@ -58,11 +58,16 @@ def test_dedup_hit_is_idempotent_success(kind, status):
     assert data["existing_seq"] == seq
     assert data["existing_status"] == status
     assert data["dedup_kind"] == kind
+    # A14（#60306279 复审）：顶层 seq=原事件 seq（既有契约，调用方以它定位
+    # 已登记事件）；幂等成功不输出 skipped（schema：skipped 恒 ok=false）。
     assert data["seq"] == seq
+    # 90 轮 S4：seq>0 的幂等成功必回带 event（顶层 seq=原事件值既有契约）；
+    # 不再用 if 跳过（实现丢该键时用例必须红）。
+    assert data.get("event"), data
     assert data["event"]["seq"] == seq
     assert data["event"]["status"] == status
-    # 旧的失败型跳过码不再出现，Agent 不会把它当失败重试。
     assert "skipped" not in data
+    assert data.get("duplicated") is True
 
 
 def test_cross_channel_active_stays_a_hard_conflict():
@@ -100,3 +105,14 @@ def test_downstream_running_is_still_not_dispatched():
 ])
 def test_dispatch_state_mapping(found, status, expected):
     assert _a2a_dispatch_state(found, status) == expected
+
+def test_idempotent_hit_without_seq_emits_existing_seq_zero():
+    """90 轮 F-1：守卫已登记、事件未回填（无 seq）的幂等命中——契约声明
+    existing_seq 存在（0 表达「已登记未回填」），实现不得缺键。"""
+    resp, data = _guard("duplicate_key", {"seq": 0, "status": "",
+                                          "created_at": "2026-01-01 00:00:00"})
+    assert data["ok"] is True, data
+    assert data["duplicated"] is True, data
+    assert data["seq"] == 0, data
+    assert "existing_seq" in data and data["existing_seq"] == 0, data
+    assert "skipped" not in data, data

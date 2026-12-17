@@ -8,7 +8,7 @@
 """
 from pathlib import Path
 
-from src.kernel.help_docs_sync import compare, DOC_EXEMPT, _normalize, load_contract_ops, load_doc_ops
+from src.kernel.help_docs_sync import compare, is_exempt, load_contract_ops, load_doc_ops
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _HELP_DIR = _REPO_ROOT / "help" / "api"
@@ -23,20 +23,14 @@ ALL_DOCS = [
 ]
 
 
-def _exempt() -> set[tuple[str, str]]:
-    return {(m.lower(), _normalize(p)) for m, p in DOC_EXEMPT}
-
-
 def test_every_contract_op_is_documented():
     """契约全部对外操作都有文档端点块（白名单除外）——防新端点漏文档。"""
     contract = load_contract_ops()
     docs = load_doc_ops()
-    exempt = _exempt()
-
     missing = sorted(
         (m, p, op_id)
         for (m, p), op_id in contract.items()
-        if (m, p) not in docs and (m, p) not in exempt
+        if (m, p) not in docs and not is_exempt(m, p)
     )
     assert not missing, "\n".join(
         f"契约有、文档缺: {m.upper()} {p} ({op_id})" for m, p, op_id in missing)
@@ -46,10 +40,8 @@ def test_every_documented_op_is_in_contract():
     """文档记录的所有对外端点必须在契约存在（或白名单）——防「文档写了下线接口」。"""
     contract = load_contract_ops()
     docs = load_doc_ops()
-    exempt = _exempt()
-
     extra = sorted((m, p) for m, p in docs
-                   if (m, p) not in contract and (m, p) not in exempt)
+                   if (m, p) not in contract and not is_exempt(m, p))
     assert not extra, "\n".join(
         f"文档有、契约无（疑似已下线）: {m.upper()} {p}" for m, p in extra)
 

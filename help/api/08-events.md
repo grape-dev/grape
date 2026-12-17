@@ -63,7 +63,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 ---
 
-## GET /api/events/{seq}/thread（operation_id=events_thread） — 事件对话线程
+## GET /api/events/{seq}/thread — 事件对话线程（operation_id=events_thread）
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 | Path | `{seq}` int |
@@ -73,7 +73,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 ---
 
-## DELETE /api/events/{seq}/knowledge/{scope}（operation_id=events_knowledge_delete） — 删除 Issue 知识
+## DELETE /api/events/{seq}/knowledge/{scope} — 删除 Issue 知识（operation_id=events_knowledge_delete）
 
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）。
 
@@ -84,7 +84,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 ---
 
-## POST /api/events/{seq}/flow/reset（内部端点，无 operation_id 契约） — 流程重置
+## POST /api/events/{seq}/flow/reset （内部端点，无 operation_id 契约） — 流程重置
 
 > scope：worker/内部端点（不走 /api/issues 契约标注）。请求头：`Content-Type: application/json`
 
@@ -96,7 +96,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 ---
 
-## POST /api/events/{seq}/terminate（operation_id=events_terminate） — 终止事件（重派）
+## POST /api/events/{seq}/terminate — 终止事件（重派）（operation_id=events_terminate）
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 | Path | `{seq}` int |
@@ -106,7 +106,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 ---
 
-## POST /api/events/{seq}/redispatch（operation_id=events_redispatch） — 重派事件
+## POST /api/events/{seq}/redispatch — 重派事件（operation_id=events_redispatch）
 
 > 适用终态：failed / cancelled（Issue #566：用户取消与失败同权支持重新派发）；卡死 running>10min 同样适用。
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
@@ -118,7 +118,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 ---
 
-## POST /api/events/{seq}/chat（operation_id=events_chat_send） — 事件对话发送
+## POST /api/events/{seq}/chat — 事件对话发送（operation_id=events_chat_send）
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 请求头：`Content-Type: application/json`
@@ -131,7 +131,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 ---
 
-## POST /api/events/{seq}/chat/stream（operation_id=events_chat_stream） — 事件对话 SSE
+## POST /api/events/{seq}/chat/stream — 事件对话 SSE（operation_id=events_chat_stream）
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 | 出参 | SSE 流 |
@@ -140,7 +140,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 ---
 
-## DELETE /api/events/{seq}/chat（operation_id=events_chat_delete） — 删除事件对话（清理线程）
+## DELETE /api/events/{seq}/chat — 删除事件对话（清理线程）（operation_id=events_chat_delete）
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 > Issue #100：清除该事件关联的对话消息（event_thread 记录删空）。
@@ -152,7 +152,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 ---
 
-## POST /api/events/{seq}/chat/submit（operation_id=events_chat_submit） — 事件对话异步提交
+## POST /api/events/{seq}/chat/submit — 事件对话异步提交（operation_id=events_chat_submit）
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 请求头：`Content-Type: application/json`
@@ -167,7 +167,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 ---
 
-## GET /api/events/chat/task/{task_id}/status（operation_id=events_chat_task_status） — 事件对话异步状态
+## GET /api/events/chat/task/{task_id}/status — 事件对话异步状态（operation_id=events_chat_task_status）
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 | Path | `{task_id}` |
@@ -175,7 +175,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 | 返回 | 200 |
 | CLI | `grape events chat task status --task_id {task_id} --json-out` |
 
-## GET /api/events/chat/task/{task_id}/stream（operation_id=events_chat_task_stream） — 事件对话异步流
+## GET /api/events/chat/task/{task_id}/stream — 事件对话异步流（operation_id=events_chat_task_stream）
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 | Path | `{task_id}` |
@@ -185,7 +185,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 ---
 
 ## POST /api/track/collect — 上报埋点批次（认证通道）
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` 会话 token → 403 `TOKEN_TYPE_NOT_ALLOWED`）
+> scope（x-token-scope）：**dual**（按契约渲染，`get_current_user_or_api_key` 收录；`grape_` API Key / Web JWT / 会话 token 均可）
 > operation_id：`track_collect`
 
 > 调用方：grape-dsh / grape-kit / WebUI 的埋点上报。事件目录在服务端（未登记事件整批拒收），
@@ -198,7 +198,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 | 事件名 | 取 `src/domains/insight/track/catalog.py` 的 `EVENT_CATALOG`（如 `config.save`、`sys.heartbeat`、`ui.error`） |
 
 ## POST /api/track/device-token — 为设备换取匿名上报令牌
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT）
+> scope（x-token-scope）：**dual**（`grape_` API Key / Web JWT / 会话 token）
 > operation_id：`track_device_token`
 
 > 用途：客户端先换取令牌，再用它走 `/api/track/collect-anon`（匿名通道只收 pageview 与心跳）。
@@ -208,5 +208,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 | 4xx | 401 未认证；404 `NOT_ENABLED`（匿名通道未启用，`GRAPE_TRACK_DEVICE_KEY` 未配置）；429 `ISSUE_RATE_LIMITED`（同设备当日已签发） |
 | 审计 | 落 `grape_t_obs_track_audit`（`device_token_issued`），只记绑定关系与 IP 哈希，不记令牌本身 |
 
-> 说明：本端点与 `GET /api/track/health` 不进入 OpenAPI 契约（凭据在请求体/仅运维用），
-> 见 `docs/track-ingest-budget.md`「两个不进契约的端点」。
+> 说明：不进入 OpenAPI 契约的是 `POST /api/track/collect-anon`（凭据在请求体的
+> device_token，无法用 `x-token-scope` 表达）与 `GET /api/track/health`（仅运维用），
+> 见 `docs/track-ingest-budget.md`「两个不进契约的端点」。本端点（device-token）
+> 本身**在契约内**（operationId `track_device_token`，scope `dual`）。

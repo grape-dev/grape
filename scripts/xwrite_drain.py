@@ -13,6 +13,84 @@ import sys
 from src.kernel import cross_write
 
 
+def _drain_installation_write(p):
+    """90 轮 R2（等价性收口）：重放前先查行——
+
+    - 库里**无该行**（首写失败即入排水的首绑定）：payload 无 secret，
+      补建只会得到「active 且无凭据」的半截行（引擎 30s 死循环重试、
+      设置页误显示已启用）——判失败抛错入死信并留痕，不落地；
+      用户侧 502 已提示失败，重存触发完整 sync。
+    - 库里**有该行**：payload 合并库内现值（secret 保持既有）后
+      upsert+activate，与即时路径等价。
+    """
+    import json as _json
+    from src.domains.mgmt import public as _mg
+    # 92 轮合规❌：payload 无明文 app_id（token 键全脱敏）——按
+    # (channel_type, scope, key) 从库内活跃行解析 app 定位（有行才重放；
+    # 无行入死信已拦截，与首绑定语义一致）。
+    _row = _mg.installation_active_row_any(
+        p["scope"], p.get("key") or "", p.get("channel_type") or "")
+    if not _row:
+        raise RuntimeError(
+            "installation_write replay aborted: no existing row for "
+            f"scope={p['scope']} key={p.get('key')} channel={p.get('channel_type')} "
+            "(first-binding failure carries no credential in the sanitized "
+            "payload; re-save via the config endpoint instead)")
+    # active_row 六列：id, channel_type, scope, owner, repo, config——
+    # app_id 从库内 config 解析（app_id 即 legacy_app_id 的渠道键）；解析失败
+    # 显式入死信（不吞错——93 轮 CS3-02）。
+    try:
+        _cfg = _json.loads(_row[5] or "{}") or {}
+    except (ValueError, TypeError):
+        raise RuntimeError(
+            "installation_write replay aborted: stored config unparseable "
+            f"(scope={p['scope']} key={p.get('key')})")
+    _app_id = str(_cfg.get("app_id") or "")
+    if not _app_id:
+        raise RuntimeError(
+            "installation_write replay aborted: stored row has no app_id "
+            f"(scope={p['scope']} key={p.get('key')})")
+    _cfg2 = dict(_cfg)
+    _cfg2.update(dict(p.get("config") or {}))
+    _mg.installation_upsert_any(
+        p["channel_type"], p["scope"], str(p.get("owner_user_id") or ""),
+        p.get("repo_key") or "", _cfg2, _app_id)
+    _mg.installation_activate_any(_app_id, p["scope"],
+                                  p.get("key") or "")
+
+
+def _drain_installation_revoke(p):
+    """95 轮 R1：定位不得只看 active 行（disabled 渠道解绑补偿会静默 0 行）。
+
+    - 按 (channel_type, scope, key) 读**非 revoked** 行（mgmt 原语）；
+    - config 解析失败显式抛错入死信（不吞成 0 行假成功）；
+    - 行不存在（从未落地）= 幂等 0 行，合法返回。
+    """
+    import json as _json_r
+    from src.domains.mgmt import public as _mg
+    _row_r = _mg.installation_non_revoked_row_any(
+        p["scope"], p.get("key") or "", p.get("channel_type") or "")
+    if not _row_r:
+        return {"revoked_rows": 0}
+    try:
+        _cfg_r = _json_r.loads(_row_r[5] or "{}") or {}
+    except (ValueError, TypeError):
+        raise RuntimeError(
+            "installation_revoke replay aborted: stored config unparseable "
+            f"(scope={p['scope']} key={p.get('key')})")
+    _app_id_r = str(_cfg_r.get("app_id") or "")
+    if not _app_id_r:
+        raise RuntimeError(
+            "installation_revoke replay aborted: stored row has no app_id "
+            f"(scope={p['scope']} key={p.get('key')})")
+    _n = _mg.installation_revoke_any(
+        p["channel_type"], p["scope"], _app_id_r,
+        p.get("key") or "")
+    # drain() 按异常判失败；行数仅作日志口径（重放幂等：0 行=已撤销）。
+    return {"revoked_rows": int(_n or 0)}
+
+
+
 def _handlers() -> dict:
     """可用的补偿处理器：目标域 lib 必须在环境中可用，否则对应 action 不注册。"""
     out: dict = {}
@@ -72,6 +150,11 @@ def _handlers() -> dict:
             out["user_mapping_feishu_upsert"] = lambda p: mg.upsert_user_mapping_feishu(
                 str(p["user_id"]), p.get("open_id", ""), p.get("feishu_name", ""),
                 p.get("app_id", ""))
+            # 90 轮 R-1 + N-1（C1）：渠道安装表跨域写补偿（engine_wiring W2
+            # 通道的排水落地）。payload 不携明文 app_secret（意图行落 runtime
+            # 域库）——重放时从库内现值合并，secret 保持既有值。
+            out["installation_write"] = _drain_installation_write
+            out["installation_revoke"] = _drain_installation_revoke
             out["user_mapping_feishu_clear"] = lambda p: mg.clear_user_mapping_feishu(
                 user_id=str(p.get("user_id") or ""), app_id=p.get("app_id") or "")
             out["user_mapping_nickname_set"] = lambda p: mg.set_user_mapping_nickname(

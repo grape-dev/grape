@@ -27,7 +27,7 @@
 
 ### GET /api/dashboard/ops/overview — 运维概览
 
-> scope：user_only。
+> scope：dual。
 
 | Query | `repo`（可选） |
 | 出参 | 实时运维指标（任务总量/成功/失败、引擎运行状态等聚合） |
@@ -72,7 +72,7 @@
 
 ### GET /api/dashboard/{owner}/{repo} — 仓库看板
 
-> scope：user_only。权限：`check_repo_access` 当前用户可访问该仓库。
+> scope：dual。权限：`check_repo_access` 当前用户可访问该仓库。
 
 | Path | `{owner}` `{repo}` |
 | 出参 | 仓库维度看板数据 |
@@ -665,3 +665,23 @@
 接收某仓库的 AI 仓库地图生成结果（写入组织仓库地图，供看板可视化）。
 
 参数与响应字段以 `/openapi.json` 为准；组织类错误返回 `detail.error_code`。
+
+
+---
+
+### DELETE /api/auth/bind/{provider} — 解绑平台身份（operationId: unbind_provider_api_auth_bind__provider__delete）
+
+> scope：dual（`grape_` API Key / Web JWT / 会话 token）。删除当前用户在该平台的绑定身份。
+
+| 入参 | `{provider}` `{confirm=false}`（存在受影响仓库时须二次确认） |
+| 出参 | `{"message": str, "bindings": list[str], "affected_repos": int, "partial": bool}` |
+| 返回 | 200；400（不支持的平台 / 至少保留一种登录方式）；404 无绑定；409（该平台下有正在使用的仓库，`need_confirm=true`） |
+
+---
+
+### GET /api/obs/events/failed-result-gap — 失败事件空结果占比（跨仓，operationId: obs_events_failed_result_gap）
+
+> scope：dual（用户级 API Key / Web JWT / 会话 token）。
+
+| 出参 | `{"total_failed", "empty_result", "legacy", "with_diag", "empty_ratio", "legacy_ratio", "diagnosed_ratio", "samples"}` |
+| 返回 | 200 |

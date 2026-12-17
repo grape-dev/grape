@@ -286,6 +286,14 @@
         "additionalProperties": true
       }
     },
+    "duplicated": {
+      "type": "boolean",
+      "description": "Issue #6282: duplicate hit marker. ok=true family (idempotent dispatch success): duplicate_key / duplicate_fingerprint / active_dispatch. ok=false family (skip envelope, additive key for machine distinction per #6406/#5270/#6909 consumers): qa_verdict_duplicate / qa_verdict_head_aligned. Created responses omit this key."
+    },
+    "existing_seq": {
+      "description": "Issue #6282: seq of the original already-dispatched event (idempotent hits only). Base semantics preserved (round-92 A14): explicit gate value, default 0 — never the verdict event's seq. The machine distinction for idempotent hits rides on duplicated=true.",
+      "type": "integer"
+    },
     "qa_verdict": {
       "type": "string",
       "description": "Issue #6939: normalized QA verdict used by the dispatch gate. Values: pass = clean pass (no unresolved Critical/must-fix); pass_with_mustfix = pass with unresolved Critical/must-fix; fail; infra_error = QA session interrupted by infrastructure, not a review verdict. Statistics/display surfaces count pass_with_mustfix as pass.",

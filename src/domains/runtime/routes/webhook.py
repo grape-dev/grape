@@ -891,12 +891,15 @@ def _a2a_idempotent_dispatch_response(
     }
     _content = {
         "status": "ok",
+        # A14（#60306279 复审）：顶层 seq=原事件 seq（既有契约，调用方以它
+        # 定位已登记事件）；幂等成功不输出 skipped（schema：skipped 恒 ok=false）。
         "seq": _seq,
         "agent": agent_name,
         "ok": True,
         "handoff_result": HANDOFF_RESULT_OK,
         "source_seq": 0,
         "idempotent": True,
+        "duplicated": True,
         "already_dispatched": True,
         "existing_seq": _seq,
         "existing_status": _status,
@@ -921,9 +924,13 @@ def _a2a_idempotent_dispatch_response(
         _content["event"] = _a2a_event_payload(
             _seq, _status, agent_name, f"#{issue_number}" if issue_number else "")
     else:
-        # 无 seq 时（极短在途窗口，守卫已登记但事件尚未回填）保留 skipped 标记，
-        # 避免仅读 skipped 的旧 CLI 把 seq=0 的幂等命中误判为「无事件失败」。
-        _content["skipped"] = "already_dispatched"
+        # 无 seq 时（极短在途窗口，守卫已登记但事件尚未回填）不输出 skipped
+        # （A14：skipped 恒 ok=false；本信封 ok=true）——由 duplicated=true +
+        # existing_seq=0 表达「已登记未回填」（90 轮 F-1：契约声明该键，实现
+        # 必须输出），仅读 skipped 的旧 CLI 按失败处理反而安全（会重试幂等键，
+        # 命中原响应）。
+        _content["existing_seq"] = 0
+        _content["existing_status"] = _status or "pending"
     return JSONResponse(status_code=200, content=_content)
 
 
@@ -1418,8 +1425,21 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     log.info(f"A2A #5034: coding dispatch gated — issue=#{issue_number} "
              f"agent={agent_name} pr=#{pr_number} reason={reason} "
              f"verdict_issue=#{verdict_issue or '-'} verdict_at={verdict_at or '-'}")
+    # A14（88 轮 F-1）：qa_verdict_duplicate / qa_verdict_head_aligned 保留既有
+    # 对外拒绝语义（ok=false + skipped + conflict_reason + suggestion + #6909
+    # 结构化字段，消费方见 #6406/#5270/#6909）——不翻转 ok、不删 skipped；仅
+    # 在 skip 信封上增量补 duplicated=true / existing_seq（新增键，A14 兼容），
+    # 供调用方机器区分「QA 结论重复/已对齐」与真实门禁拒绝。
+    _qa_verdict_dup = skipped in ("qa_verdict_duplicate", "qa_verdict_head_aligned")
+    _extra_qv = dict(extra or {})
+    if _qa_verdict_dup:
+        _extra_qv["duplicated"] = True
+        # 92 轮 A14 证据 1：existing_seq 是既有键（base 语义=gate 显式值、缺省 0），
+        # 不回落 verdict_seq（那是 QA verdict 事件，不是「原已派发事件」）；
+        # 机器区分「幂等命中」由 duplicated=true 承担。
+        _extra_qv["existing_seq"] = int((gate or {}).get("existing_seq") or 0)
     return _a2a_skip_response(
-        skipped, agent=agent_name, reason=reason, extra=extra,
+        skipped, agent=agent_name, reason=reason, extra=_extra_qv,
         detail=response_detail, message=message,
         error_message=message, mirror_message_to_detail=True,
         reason_code=skip_reason_code, retryable=skip_retryable,
@@ -1787,6 +1807,9 @@ _A2A_NON_RETRYABLE_SKIPS = {
     "issue_closed_prematurely", "repo_mismatch",
     "pr_subscription_a2a_disabled",
     "sre_subscribed", "forward_skip_rejected", "already_taken_over",
+    # 90 轮 CS8-05：qa_verdict 幂等命中是永久事实（同 verdict 重发仍命中），
+    # retryable=true 会让消费方无限重试同一命中——纳入不可重试。
+    "qa_verdict_duplicate", "qa_verdict_head_aligned",
 }
 """这些跳过原因需修正目标/单号/权限后才能重试，直接重试无意义。"""
 
@@ -1798,6 +1821,7 @@ Issue #5119 P2：`cross_channel_active` 也支持显式 queue=true 排队（落 
 等持守卫的前序终态后由 drain 补派），避免跨流水线同 agent 的合法 handoff 被 409
 硬拒断链。
 """
+
 
 _A2A_IDEMPOTENT_DISPATCH_KINDS = {
     "duplicate_key", "active_dispatch", "duplicate_fingerprint",
@@ -2090,6 +2114,8 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     _details = dict(_detail)
     if details:
         _details.update(details)
+    # 不变量（Issue #2555 单点收口）：本信封 ok/skipped 恒为拒绝语义；
+    # 幂等成功族（duplicate_key 等）走 _a2a_idempotent_dispatch_response。
     content = {
         "status": status, "seq": 0, "agent": agent,
         "ok": False, "skipped": skipped,
