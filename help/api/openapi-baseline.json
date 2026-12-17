@@ -36560,7 +36560,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36575,7 +36574,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36590,7 +36588,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36610,7 +36607,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36655,7 +36651,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36706,7 +36701,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36721,7 +36715,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36782,7 +36775,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -36864,7 +36856,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -36879,7 +36870,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40643,6 +40633,35 @@
         "type": "object",
         "title": "PolishBody"
       },
+      "ProbeIn": {
+        "properties": {
+          "broker_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Broker Url"
+          },
+          "dataplane_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataplane Path"
+          }
+        },
+        "type": "object",
+        "title": "ProbeIn",
+        "description": "探测草稿：填了未保存的新配置时按草稿探（先验通再保存）。\n\n字段语义：None=调用方没带（回落已保存配置，兼容 API 老用法）；\n非空=草稿值；空串=**显式空着**——external 下拦住（「origin 未填」），\n与保存口径一致（保存时必填校验拦空串，探测也不该静默偷用旧 origin\n造成「不填也能探通→以为能保存」的假阳性）。"
+      },
       "ProgressBodyV2": {
         "properties": {
           "summary": {
@@ -41939,6 +41958,35 @@
           "new_password"
         ],
         "title": "SetPasswordBody"
+      },
+      "SettingsIn": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          },
+          "broker_url": {
+            "type": "string",
+            "title": "Broker Url",
+            "default": ""
+          },
+          "dataplane_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataplane Path"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "title": "SettingsIn"
       },
       "SkillContentRequest": {
         "properties": {

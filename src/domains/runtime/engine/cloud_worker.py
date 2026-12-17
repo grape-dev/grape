@@ -1089,11 +1089,16 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             return False
         return True
 
-    async def _log(stage: str, detail: str = ""):
+    async def _log(stage: str, detail: str = "", journal_detail: str = ""):
         msg = f"[cloud_worker]{_engine_tag} {stage}"
         if detail:
             msg += f": {detail}"
-        log.info(msg)
+        journal_msg = msg if not journal_detail else f"{msg} ({journal_detail})"
+        # journalctl（worker 主机侧）收 journal_detail 版本；任务实时日志（前端展示面）
+        # 只收 detail 版本——展示面与排障面分离的载体。journal_detail 进括号补注，
+        # 不用冒号拼接（detail 与 journal_detail 同为 key=value 形态时冒号会拼出
+        # 「url=proxy: url=<完整>」的双键假象）。
+        log.info(journal_msg)
         if _task_gone.is_set():
             return
         await _report_messages([{
@@ -1137,6 +1142,11 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     env = {}
     env["DEVOPS_EVENT_TYPE"] = task.get("event_type") or ""
     env["REPO_FULL_NAME"] = task.get("repo_key") or ""
+    # [broker 防御层标记必须转发] 服务端 broker=on 的声明只经 /env 的 task_env 下发；
+    # 本函数是白名单式组 env，不转发就等于防御层判据恒空（"worker 只是防御层"
+    # 变成死代码，篡改 worker / 下发链断裂时不会 fail-closed）。
+    if task_env.get("GRAPE_LLM_BROKER_ENABLED"):
+        env["GRAPE_LLM_BROKER_ENABLED"] = task_env["GRAPE_LLM_BROKER_ENABLED"]
     _is_chat = (task.get("event_type") or "") == "chat" or (task.get("agent_type") or "") == "chat"
     if _is_chat:
         if task_env.get("USER_GITCODE_TOKEN"):
@@ -1231,6 +1241,14 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             log.warning(f"server_url_missing: report fail error: {_fe}")
         return {"_error": _svc_msg}
 
+    # 票据形态判定单一权威（token.is_ticket）：rebase 分支与 broker fail-closed
+    # 防御分支共用——无条件导入，两分支任一先走都不能 UnboundLocalError。
+    from src.domains.runtime.agents.sandbox.token import is_ticket as _is_ticket
+    if env.get("_LLM_BASE_URL"):
+        from src.domains.runtime.agents.sandbox.llm_broker import rebase_broker_url as _rebase
+        if _is_ticket(str(env.get("_LLM_API_KEY") or "")):
+            env["_LLM_BASE_URL"] = _rebase(env["_LLM_BASE_URL"], _effective)
+
     from src.domains.runtime.agents.sandbox.sandbox_context import build_context as _build_ctx
     _ctx = _build_ctx(task)
     _provider_id = _ctx.provider_id
@@ -1289,14 +1307,27 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             log.warning(f"throttle check failed for provider_id={_provider_id}: {_te}")
 
     from src.domains.runtime.engine.worker_services import create_worker_services
-    _services = create_worker_services(client=client, is_local=False)
-    try:
-        proxy_token = await _services.issue_proxy_token(tid, engine_name)
-        if proxy_token:
-            env["GRAPE_PROXY_TOKEN"] = proxy_token
-    except Exception as e:
-        log.warning(f"{_engine_tag}proxy token issue failed: {e}")
+    _services = create_worker_services(client=client, is_local=False)  # 吊销用（收尾两路径）
+    _broker_enabled_flag = env.get("GRAPE_LLM_BROKER_ENABLED", "")
+    _key_form = (env.get("_LLM_API_KEY") or "")
+    if _broker_enabled_flag:
+        if _key_form and not _is_ticket(_key_form):
+            log.error(f"{_engine_tag}llm broker server flag on but raw key received task={tid} "
+                      "— worker side defense: refuse to build sandbox (fail-closed)")
+            return {"_error": "llm broker server flag present but raw LLM key received (fail-closed)",
+                    "_skip_terminal": False,  # uid-guard: allow 既有 fail-closed 返回结构键，非持久化 payload
+                    "sandbox_id": ""}  # uid-guard: allow 同上——与同函数其他 _error 分支同形态
 
+    # LLM 通道形态进任务实时日志（排障：报错时一眼知道打的是哪扇门）。
+    # 实时日志是前端展示面，只报形态占位（url=proxy / url=direct）；完整 t1 中转 URL
+    # 只进 worker 主机 journalctl（journal_detail）——它是排障唯一完整来源。
+    # 判据用换票标记（与票格式版本解耦）：标记在 ⇒ _LLM_BASE_URL 必是 t1 中转
+    # URL（无秘密——不含真实上游/票据/key）；标记不在 ⇒ 直连，URL 即真实上游，
+    # 两侧都不打、只回 direct 字面量。
+    _broker_shape = "proxy" if _broker_enabled_flag else "direct"
+    _llm_url = env.get("_LLM_BASE_URL", "") if _broker_enabled_flag else ""
+    await _log("llm_broker", f"url={_broker_shape}",
+               journal_detail=f"url={_llm_url or 'direct'}")
 
     _llm_env = {k: v for k, v in env.items() if k.startswith("_LLM_")}
     # [egress 首通修复 2026-11-16] 有效 server URL 透传建箱链——_build_egress_network
@@ -1386,6 +1417,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     _sandbox = None
     try:
         await _log("sandbox_prepare", f"provider={_ctx.sandbox_provider or 'bwrap'} template={_ctx.template_id}")
+        # 5. 走 prepare()——统一安全策略（不再直接调 provider.create_sandbox）
         import asyncio as _aio
         def _sync_prepare(_env_override=None):
             _sb = sandbox_manager.prepare(

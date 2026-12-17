@@ -1740,3 +1740,20 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_5512_binding_health.py
           python -m pytest -q tests/runtime/test_issue_5935_broadcast_judgement.py
           python -m pytest -q tests/runtime/test_issue_6719_explicit_pool_broadcast.py
+
+      # llm-broker 契约/守卫套件（本地全绿但 CI 零注册不可见——
+      # 本 job 逐文件列举无全量兜底，未登记即不可见。登记后 PR 描述计数可复算）。
+      - name: LLM broker contract and guard suites (pytest)
+        run: |
+          python -m pytest -q tests/runtime/test_llm_broker_cloud_worker_wiring.py \
+            tests/runtime/test_llm_broker_contract_blackbox.py \
+            tests/runtime/test_llm_broker_ctrl_channel.py \
+            tests/runtime/test_llm_broker_external_mode.py \
+            tests/runtime/test_llm_broker_guards.py \
+            tests/runtime/test_llm_broker_hmac_token.py \
+            tests/runtime/test_llm_broker_settings.py \
+            tests/runtime/test_llm_broker_stage0.py \
+            tests/runtime/test_llm_broker_usage_meter.py \
+            tests/runtime/test_llm_broker_wrong_door.py \
+            tests/api/test_llm_broker_admin_live_probe.py \
+            tests/api/test_llm_broker_admin_mount.py

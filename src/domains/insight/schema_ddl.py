@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS obs_llm_usage (
     reasoning_tokens   INTEGER NOT NULL DEFAULT 0,
     cost_usd           REAL DEFAULT NULL,           -- 引擎侧成本(可空,与自算成本交叉校验)
     cost_status        TEXT DEFAULT '',             -- ok/unknown/none
+    -- llm-broker 契约 §7 v1：数据面 meter 网络事实列（引擎行 NULL，source=llm_broker 行填充）
+    domain             TEXT DEFAULT '',             -- 实际转发上游域
+    status             INTEGER DEFAULT NULL,        -- 上游状态码
+    upstream_ms        INTEGER DEFAULT NULL,       -- 上游首字节耗时
+    stream_bytes       INTEGER DEFAULT NULL,        -- 流字节数
+    client_aborted     INTEGER DEFAULT NULL,        -- 客户端中断(0/1)
     created_at         TEXT DEFAULT (datetime('now')),
     updated_at         TEXT DEFAULT (datetime('now'))
 )
@@ -296,3 +302,31 @@ CREATE TABLE IF NOT EXISTS grape_t_repo_credentials (
     UNIQUE (repo_key, cred_type)
 )
 """
+
+# ===== LLM broker 控制面调用审计（阶段 1 加固，2026-12-09）=====
+# 为什么独立成表（spec §17.5 用户裁定）：obs_llm_usage 没有 kind/remote_ip/result
+# 等列，且其 broker 写入路径要求数字 seq、dedup_key 与计量行同键空间——审计行放进去
+# 会被丢弃或与 meter 行互相覆盖。审计的生命周期（留存/告警）也不该绑在计量表上。
+# 只存 key 指纹（sha256 前 8 位），永不存明文；ticket_fp 供「一次性覆盖率」指标使用。
+_OBS_BROKER_CTRL_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_broker_ctrl (
+    id          TEXT PRIMARY KEY,
+    ts          TEXT NOT NULL DEFAULT '',
+    task_id     TEXT NOT NULL DEFAULT '',
+    node_id     TEXT NOT NULL DEFAULT '',
+    result      TEXT NOT NULL DEFAULT '',
+    ticket_fp   TEXT NOT NULL DEFAULT '',
+    key_fp      TEXT NOT NULL DEFAULT '',
+    remote_ip   TEXT NOT NULL DEFAULT '',
+    http_status INTEGER DEFAULT 0
+)
+"""
+
+_OBS_BROKER_CTRL_TS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_grape_t_obs_broker_ctrl_ts "
+    "ON grape_t_obs_broker_ctrl (ts)"
+)
+_OBS_BROKER_CTRL_TASK_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_grape_t_obs_broker_ctrl_task "
+    "ON grape_t_obs_broker_ctrl (task_id, ts)"
+)

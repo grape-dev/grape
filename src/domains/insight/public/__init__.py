@@ -688,6 +688,27 @@ def record_usage(task_id: str, usages, source: str = "report", run_kind: str = "
     from src.domains.insight.observability.llm_usage import record_usage as _impl
     return _impl(task_id, usages, source=source, run_kind=run_kind, run_id=run_id, attr=attr)
 
+def record_broker_usage(task_id: str, events) -> int:
+    """llm-broker 数据面 meter 网络事实行写入（契约 §7 v1）；异常内吞不上抛。
+
+    跨域入口（runtime 域 embedded 数据面直调本函数，external 经控制面
+    /api/runtime/llm-broker/usage 端点同函数落库——两档同一路径）。
+    """
+    from src.domains.insight.observability.llm_usage import record_broker_usage as _impl
+    return _impl(task_id, events)
+
+
+def record_broker_ctrl(task_id: str, result: str, node_id: str = "", ticket_fp: str = "",
+                       key_fp: str = "", remote_ip: str = "", http_status: int = 0) -> bool:
+    """LLM broker 控制面调用审计（阶段 1 加固）。
+
+    返回 True=已落库；False=失败（实现内记 ERROR + 计数，不静默）。
+    审计不得影响端点可用性，因此不向上抛。
+    """
+    from src.domains.insight.observability.broker_ctrl_audit import safe_record
+    return safe_record(task_id=task_id, result=result, node_id=node_id, ticket_fp=ticket_fp,
+                       key_fp=key_fp, remote_ip=remote_ip, http_status=http_status)
+
 
 def task_model_summary(task_id: str, runtime_id: int = 0) -> dict:
     """任务执行模型的统一取值口径（用量优先、配置模型回落、皆空 unknown）。"""

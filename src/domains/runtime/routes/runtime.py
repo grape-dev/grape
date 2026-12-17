@@ -137,8 +137,9 @@ def _runtime_cursor():
             except Exception as _ce:
                 log.debug(f"runtime 独立连接关闭失败: {_ce}")
         return
-    with db_lock:
-        yield db.cursor()
+    from src.kernel import session_manager as _sm
+    with _sm.db_lock:
+        yield _sm.db.cursor()
 
 def _register_healthy_guard(c, rid: int, reported: bool) -> int:
     """Issue #700：register 降级守卫——已 healthy 且探活新鲜的行不被瞬时探测打回 0。
@@ -2650,15 +2651,14 @@ def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: s
         _stage = "runtime_engine_lookup"
         try:
             engine_type = ""
-            with db_lock:
-                c = db.cursor()
-                c.execute(
+            with _runtime_cursor() as _ri_c:
+                _ri_c.execute(
                     "SELECT r.runtime_info FROM agent_tasks t "
                     "LEFT JOIN agent_runtimes r ON t.runtime_id=r.id "
                     "WHERE t.id=?",
                     (task_id,),
                 )
-                _ri_row = c.fetchone()
+                _ri_row = _ri_c.fetchone()
             if _ri_row and _ri_row[0]:
                 try:
                     _ri = json.loads(_ri_row[0])
@@ -2744,6 +2744,68 @@ def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: s
                     "llm_cred_hint": "任务环境准备失败（LLM 凭据注入阶段），请查看平台日志后重试"}
 
 
+def _apply_broker_token_server_side(env: dict, task_id: str, engine_type: str) -> bool:
+    """[llm-broker §6.4.5 换票前移服务端] broker=on 时在 env 下发前换票+签发。
+
+    信任链原则（演进文档 2026-11-27 §6.4.5，2026-12-04 裁定）：真实 key 只经
+    grape 服务端进程内存，一次不进 worker——被篡改的 worker（用户可自装）拿到的
+    env 里 `_LLM_API_KEY` 从一开始就是票据形态。
+
+    - 开关判定在服务端（本进程 env），worker env 的 GRAPE_LLM_BROKER 不再是生效变量；
+    - 签发由本函数完成（此前 worker 经 WorkerServices 回调服务端，多一次往返）；
+    - env 打 `GRAPE_LLM_BROKER_ENABLED=1` 标记：worker 侧防御层据此校验
+      （见 cloud_worker：见真实 key 且带标记 → fail-closed 上报）。
+    - 失败语义与旧 worker 路径一致：票据签发失败 = llm_cred_missing（env_error），
+      不下发真实 key 兜底。
+    """
+    from src.domains.runtime.agents.sandbox.llm_broker import (
+        apply_broker_env, broker_enabled)
+    if not broker_enabled():
+        return False
+    if not env.get("_LLM_API_KEY"):
+        return False
+    server_url = env.get("GRAPE_SERVER_URL", "")
+    # 数据面形态的唯一权威是 DB 单行表（阶段 1 P4，管理台可切）；表缺失才回退 env。
+    # 这里必须**不**回退 server_url（P0.5-1）：external 未配 URL 时若回退，票面会指回
+    # 主控自己的 /api/llm-proxy/（worker 进程也挂着同一 router）——第五进程零流量，
+    # 日志却一切正常。真 fail-closed：reason 非空即拒签。
+    from src.domains.runtime.llm_broker_settings import resolve_target
+    try:
+        mode, target, reason = resolve_target(server_url)
+    except Exception as _e:
+        # 形态表读失败（库抖动/迁移未跑）：不猜形态，直接拒签并留痕。
+        # 宁可让任务以 llm_cred_missing 失败，也不要签出一张指向不明后端的票。
+        log.error(f"task_env: llm broker settings unreadable task={task_id}: {_e} — fail closed")
+        return False
+    if reason == "off":
+        # 直连形态：env 保留真实 key/上游地址原样下发，不签票、不挂中转标记。
+        # 返回 True = "env 可以下发"（已换票 或 直连），调用方不得当成签发失败。
+        log.info(f"task_env: llm broker mode=off → direct (real key passed through) task={task_id}")
+        return True
+    if not target and not reason:
+        # embedded 但本任务 env 未带 server_url：再问一次服务端 server env
+        try:
+            from src.kernel.prompt_builder import resolve_task_server_env as _rtse
+            _m2, target, reason = resolve_target(_rtse().get("GRAPE_SERVER_URL", ""))
+        except Exception:
+            target = ""
+    if reason or not target:
+        log.error(f"task_env: llm broker on but dataplane target unresolvable task={task_id} "
+                  f"mode={mode} reason={reason or 'empty target'} — fail closed")
+        return False
+    from src.domains.runtime.agents.sandbox.token import TokenIssueError, issue_proxy_token
+    try:
+        proxy_token = issue_proxy_token(task_id, engine_type or "worker")
+    except TokenIssueError as _e:
+        log.error(f"task_env: proxy token issue failed task={task_id}: {_e}")
+        return False
+    if apply_broker_env(env, proxy_token, target, task_id):
+        env["GRAPE_LLM_BROKER_ENABLED"] = "1"
+        log.info(f"task_env: llm broker applied server-side task={task_id} (key swapped for token)")
+        return True
+    return False
+
+
 @router.get("/tasks/{task_id}/env")
 def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credential)):
     """Return latest env (AK/SK + credentials) for a task from DB.
@@ -2815,6 +2877,26 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     _llm_payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
     if _llm_payload is not None:
         return {"env": env, **_llm_payload}
+    # [llm-broker §6.4.5 换票前移服务端] 注入成功后、下发前完成换票——真实 key
+    # 不出服务端进程；签发失败=env_error（不 fallback 直连，worker 侧有重试语义）。
+    _engine_type = ""
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT r.runtime_info FROM agent_tasks t "
+                      "LEFT JOIN agent_runtimes r ON t.runtime_id=r.id WHERE t.id=?",
+                      (task_id,))
+            _ri = c.fetchone()
+        if _ri and _ri[0]:
+            _engine_type = json.loads(_ri[0]).get("engine_type", "") or ""
+    except Exception:
+        pass
+    if not _apply_broker_token_server_side(env, task_id, _engine_type):
+        if env.get("GRAPE_LLM_BROKER_ENABLED") is None and env.get("_LLM_API_KEY") \
+                and os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true"):
+            return {"env": env, "llm_cred_missing": True, "llm_cred_source": "env_error",
+                    "env_error": True, "error_code": "LLM_BROKER_TOKEN_ISSUE_FAILED",
+                    "llm_cred_hint": "任务环境准备失败（LLM broker 票据签发阶段），请查看平台日志后重试"}
     return {"env": env}
 
 
@@ -6425,7 +6507,8 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
 
 @router.post("/tasks/{task_id}/proxy-token")
 def runtime_issue_proxy_token(task_id: str, cred: CredentialContext = Depends(_require_credential_ctx)):
-    """[沙箱迁移] cloud_worker 签发 proxy token（无 DB，通过 HTTP API 写 grape_t_task_proxy_tokens 表）。"""
+    """[沙箱迁移] cloud_worker 签发 proxy token（本地 HMAC 签发，零 DB——
+    阶段 3 C4 票行停写后本端点不再落表）。"""
     _check_task_access(task_id, cred)
     try:
         from src.domains.runtime.agents.sandbox.token import issue_proxy_token, TokenIssueError
@@ -6445,7 +6528,7 @@ def runtime_issue_proxy_token(task_id: str, cred: CredentialContext = Depends(_r
 
 @router.delete("/tasks/{task_id}/proxy-token")
 def runtime_revoke_proxy_token(task_id: str, cred: CredentialContext = Depends(_require_credential_ctx)):
-    """[沙箱迁移] cloud_worker 撤销 proxy token。"""
+    """[沙箱迁移] cloud_worker 撤销 proxy token（写失效名单——阶段 3 C3）。"""
     _check_task_access(task_id, cred)
     try:
         from src.domains.runtime.agents.sandbox.token import revoke_proxy_token
