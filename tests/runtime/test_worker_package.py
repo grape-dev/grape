@@ -179,6 +179,84 @@ class TestWorkerPackage:
         )
         assert "IMPORT_CLOSURE_OK" in r.stdout
 
+class TestPlatformVariant:
+    """Issue #4428：Windows 变体剥离 Linux 双架构 Python 运行时。
+
+    Windows 走宿主 Python + wheels，捆绑的 Linux ELF 解释器完全不可用，且其
+    symlink 成员在 Windows 无符号链接特权下导致 bsdtar 非零退出。变体必须在打包端
+    剥离 python-<arch>/，SHA256SUMS 随之按实际成员重生成（#3893 硬校验语义不变）。
+    """
+
+    @staticmethod
+    def _make_python(uv_dir, ver, arch):
+        d = os.path.join(str(uv_dir), f"cpython-{ver}-{arch}-unknown-linux-gnu")
+        lib = os.path.join(d, "lib", f"python3.{ver.split('.')[1]}")
+        os.makedirs(os.path.join(d, "bin"), exist_ok=True)
+        os.makedirs(lib, exist_ok=True)
+        py = os.path.join(d, "bin", "python3")
+        with open(py, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env bash\nexit 0\n")
+        os.chmod(py, 0o755)
+        with open(os.path.join(lib, "os.py"), "w", encoding="utf-8") as f:
+            f.write("")
+        return d
+
+    def _isolate(self, monkeypatch, tmp_path):
+        import src.kernel.worker_package as wp
+        uv = tmp_path / "uv_python"
+        uv.mkdir()
+        self._make_python(uv, "3.12.8", "x86_64")
+        self._make_python(uv, "3.12.8", "aarch64")
+        monkeypatch.setattr(wp, "UV_PYTHON_DIR", str(uv))
+        monkeypatch.setattr(wp.shutil, "which", lambda name: None)
+        monkeypatch.setattr(wp, "_ensure_grape_cli_wheel", lambda whl_dir: whl_dir)
+        monkeypatch.setattr(wp, "_cached_package_version", "")
+        monkeypatch.setattr(wp, "_cached_package_version_ts", 0.0)
+        return wp
+
+    def test_windows_variant_strips_python_and_regenerates_sha256sums(self, monkeypatch, tmp_path):
+        wp = self._isolate(monkeypatch, tmp_path)
+        linux_pkg = wp.build_package()
+        win_pkg = wp.build_package(platform="windows")
+        assert linux_pkg != win_pkg, "两个变体必须各自独立缓存，不能互相覆盖"
+
+        with tarfile.open(linux_pkg) as tf:
+            linux_names = tf.getnames()
+        assert "grape-worker/python-x86_64/bin/python3" in linux_names
+        assert "grape-worker/python-aarch64/bin/python3" in linux_names, \
+            "默认（Linux）变体应保持双架构捆绑"
+
+        with tarfile.open(win_pkg) as tf:
+            win_names = tf.getnames()
+            members = tf.getmembers()
+            sums = {}
+            for line in tf.extractfile("grape-worker/SHA256SUMS").read().decode().splitlines():
+                h, path = line.split("  ")
+                sums[path] = h
+            payload = {}
+            for name in win_names:
+                if name in ("grape-worker/SHA256SUMS", "grape-worker/VERSION"):
+                    continue
+                payload[name] = hashlib.sha256(tf.extractfile(name).read()).hexdigest()
+        assert not any(n.startswith("grape-worker/python-") for n in win_names), \
+            "Windows 变体不得含 python-<arch>/ 目录"
+        assert not any(m.issym() or m.islnk() for m in members), \
+            "Windows 变体不得含 symlink 成员（bsdtar 在无符号链接特权下必失败）"
+        assert not any("/python-" in p for p in sums), \
+            "SHA256SUMS 不得引用已剥离的 python 运行时"
+        assert "grape-worker/src/kernel/config.py" in win_names
+        # 裁剪后清单仍与包内容逐条一致（#3893 硬校验语义）
+        for name, digest in payload.items():
+            assert digest == sums.get(name), name
+
+    def test_install_ps1_requests_windows_variant(self):
+        root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        with open(os.path.join(root, "scripts", "install-worker.ps1"), encoding="utf-8") as f:
+            content = f.read()
+        assert "grape-worker.tar.gz?os=windows" in content, \
+            "install-worker.ps1 应以 ?os=windows 请求裁剪后的 Windows 变体"
+
+
 class TestEnsureWheelsMultiPlatform:
     """Issue #499: _ensure_wheels 按平台矩阵预置多平台 wheels（linux x86_64/aarch64 + win_amd64）。"""
 

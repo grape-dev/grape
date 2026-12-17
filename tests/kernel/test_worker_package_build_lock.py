@@ -48,9 +48,9 @@ def test_cross_process_lock_serializes(tmp_path):
 def test_build_tmp_path_is_pid_unique():
     """锁之外的第二道防线：临时文件名带 pid，两个构建不会互相截断。"""
     src = SRC.read_text(encoding="utf-8")
-    assert 'tmp = f"{PKG_PATH}.tmp.{os.getpid()}"' in src, "临时文件名未按 pid 唯一化"
-    assert 'os.replace(tmp, PKG_PATH)' in src, "构建结果未做原子替换"
-    assert "_cleanup_stale_tmp()" in src, "构建入口未清理其它进程遗留的临时包"
+    assert 'tmp = f"{pkg_path}.tmp.{os.getpid()}"' in src, "临时文件名未按 pid 唯一化"
+    assert 'os.replace(tmp, pkg_path)' in src, "构建结果未做原子替换"
+    assert "_cleanup_stale_tmp(pkg_path)" in src, "构建入口未清理其它进程遗留的临时包"
 
 
 def test_parallel_build_package_produces_readable_archive(tmp_path):
