@@ -251,6 +251,8 @@ class TestOwnerGuardInTheRequestPath:
         assert bare["rk"] == prefixed["rk"] == f"gitcode:{OWNER}/hello-blog80"
 
     def test_non_matching_owner_does_not_probe_the_owner_account(self):
+        # 桩打在探测函数本体上：owner_account_fact 对门面异常是 fail-open（except Exception），
+        # 用门面侧 side_effect 断言会永真；这里改为对调用计数断言，真探测即失败。
         from unittest.mock import patch
         from fastapi import HTTPException
         from src.api import git_repo_api as g
@@ -258,13 +260,50 @@ class TestOwnerGuardInTheRequestPath:
         g._bot_names_cache.update({"ts": __import__("time").monotonic(),
                                    "provider": "gitcode", "names": [OWNER]})
         g._bot_identity_cache.clear()
-        with patch("src.domains.mgmt.public.get_owner_account_identity",
-                   side_effect=AssertionError("must not probe a non-matching owner")):
+        with patch.object(g, "_probe_owner_account") as probe:
             try:
                 g._repo_token("someone-else", "hello-blog80", {"auth_type": "api_key"},
                               "gitcode")
             except HTTPException:
                 pass
+        probe.assert_not_called()
+
+    def test_gitlab_subgroup_owner_passes_the_structure_precheck(self):
+        # 结构前置校验必须带 provider：GitLab 多级 namespace 的 owner 段本身含 '/'，
+        # 漏传 provider 会按 gitcode 口径前置 400，把存量子组仓库直接判成畸形身份。
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        from src.api import git_repo_api as g
+        from src.kernel import repo_key as _rk
+
+        g._bot_names_cache.update({"ts": __import__("time").monotonic(),
+                                   "provider": "gitlab", "names": []})
+        g._bot_identity_cache.clear()
+        with patch.object(_rk, "_namespace_provider", return_value=True), \
+                patch.object(g, "_probe_owner_account", return_value={"id": "42",
+                                                                     "owns_repo": True}):
+            try:
+                g._repo_token("grp/sub", "proj", {"auth_type": "api_key"}, "gitlab")
+            except HTTPException as e:
+                assert not (e.status_code == 400
+                            and e.detail.get("error_code") == "INVALID_REPO_FULL_NAME"), e.detail
+
+    def test_malformed_repo_is_rejected_before_any_owner_probe(self):
+        # Issue #7136 复审：结构校验（#4087）必须先于归属探测，畸形段不得带 bot 凭据打上游。
+        import pytest
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        from src.api import git_repo_api as g
+
+        g._bot_names_cache.update({"ts": __import__("time").monotonic(),
+                                   "provider": "gitcode", "names": [OWNER]})
+        g._bot_identity_cache.clear()
+        with patch.object(g, "_probe_owner_account") as probe:
+            with pytest.raises(HTTPException) as ei:
+                g._repo_token(OWNER, "../evil", {"auth_type": "api_key"}, "gitcode")
+        assert ei.value.status_code == 400
+        assert ei.value.detail["error_code"] == "INVALID_REPO_FULL_NAME"
+        probe.assert_not_called()
 
 
 class TestOwnerFactCache:

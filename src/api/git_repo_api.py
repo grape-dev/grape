@@ -1899,6 +1899,17 @@ def _repo_token_identity(provider: str, owner: str, repo: str) -> "tuple[str, st
     # Issue #7136：bot 判据按账号归属——只有 owner 命中登记 bot 名时才解析「owner 段账号
     # 是否就是本仓属主」（普通仓库请求不多打上游）；事实缺失 → 放行，不按名字等值误拦。
     from src.kernel.repo_key import validate_owner_repo
+    # Issue #7136 复审修正：结构校验必须先于任何出站探测。归属事实由上游 GET 解析，
+    # owner/repo 会被原样拼进上游 URL；畸形段（空 / 含 '/' / '.' / '..'）若先探测，就会带着
+    # 平台全局 bot 凭据向外发一次本应被 400 拦下的请求——「出站前硬校验」的语义被反转。
+    # 这里以空 bot 名单调用 validate_owner_repo 只取结构判据（单一事实源，不复制规则）。
+    _structure_err = validate_owner_repo(_owner, repo, (), provider=provider)
+    if _structure_err:
+        log.warning(f"repo_identity.reject_outbound {_structure_err} provider={provider} "
+                    f"owner={_owner!r} repo={repo!r} stage=structure")
+        raise HTTPException(status_code=400,
+                            detail=_repo_identity_error_detail(_structure_err, _owner, repo,
+                                                               provider))
     _bot_records = _bot_account_usernames(provider, _owner)
     _owner_id, _owns_repo = (_owner_guard_facts(provider, _owner, repo) if _bot_records
                              else ("", None))
