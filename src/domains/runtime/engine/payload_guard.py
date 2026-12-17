@@ -643,39 +643,26 @@ def payload_hash_prefix(text: str | None, n: int = 12) -> str:
 
 # ── 脱敏（兜底）────────────────────────────────────────────────────────────
 
-_REDACT_KV_RE = re.compile(
-    r"(?P<key>(?<![A-Za-z0-9])(?:password|passwd|passphrase|pwd|pass|pw|secret|token"
-    r"|access[_-]?key|secret[_-]?key|access[_-]?token|api[_-]?key|client[_-]?secret))"
-    r"(?P<sep>\s*[:=]\s*)"
-    r"(?P<val>\"[^\"]*\"|'[^']*'|[^\s\"'`;|,&]{3,})",
-    re.IGNORECASE,
-)
-_REDACT_QUERY_RE = re.compile(
-    r"(?P<key>[?&](?:x-amz-signature|x-amz-credential|x-amz-security-token"
-    r"|accesskeyid|ossaccesskeyid|signature|security-token|expires)=)[^&\s\"']+",
-    re.IGNORECASE,
-)
-_REDACT_BEARER_RE = re.compile(r"(?P<pre>\bbearer\s+)[a-z0-9._\-]{8,}", re.IGNORECASE)
-_REDACT_AKSK_RE = re.compile(r"\b(?P<pre>ak|sk)[a-z0-9]{16,}\b", re.IGNORECASE)
-_REDACT_PRIVATE_KEY_RE = re.compile(
-    r"-----begin [^-]*private key-----.*?-----end [^-]*private key-----",
-    re.IGNORECASE | re.DOTALL,
-)
-_REDACT_SSHPASS_RE = re.compile(r"(?P<pre>sshpass\s+-p\s*)[^\s]+", re.IGNORECASE)
-_REDACTED = "***REDACTED***"
+# 规则表单一来源：与任务日志/提示词回显共用 sandbox.redact 的 RedactEngine，
+# 本函数只保留旧调用方依赖的 `***REDACTED***` 占位串形态，避免两套正则各自漂移。
+_LEGACY_PLACEHOLDER = "***REDACTED***"  # secrets-check: allow（掩码模板，非真实凭据）
+_legacy_redact_engine = None
+
+
+def _legacy_engine():
+    global _legacy_redact_engine
+    if _legacy_redact_engine is None:
+        from src.domains.runtime.agents.sandbox.redact import RedactEngine
+        _legacy_redact_engine = RedactEngine(
+            mask=False, placeholder=_LEGACY_PLACEHOLDER)
+    return _legacy_redact_engine
 
 
 def redact(text: str | None) -> str:
     s = str(text or "")
     if not s:
         return ""
-    s = _REDACT_PRIVATE_KEY_RE.sub(f"-----BEGIN PRIVATE KEY-----{_REDACTED}", s)  # secrets-check: allow（Issue #5348 掩码模板，非真实私钥）
-    s = _REDACT_QUERY_RE.sub(lambda m: m.group("key") + _REDACTED, s)
-    s = _REDACT_KV_RE.sub(lambda m: m.group("key") + m.group("sep") + _REDACTED, s)
-    s = _REDACT_BEARER_RE.sub(lambda m: m.group("pre") + _REDACTED, s)
-    s = _REDACT_AKSK_RE.sub(lambda m: m.group("pre") + _REDACTED, s)
-    s = _REDACT_SSHPASS_RE.sub(lambda m: m.group("pre") + _REDACTED, s)
-    return s
+    return _legacy_engine().redact(s).text
 
 
 def metadata_for_log(text: str | None, **extra) -> str:

@@ -108,7 +108,7 @@ def _build_error_frame_result(data) -> dict:
         _raw_text = str(data.get("message") or data.get("error") or "").strip()
         _error_code = str(data.get("error_code") or "").strip()
         # [PR #2744 复审 Optional-1 脱敏顺序] 必须「先全文打码再取尾部」：先截断后打码时，
-        # 截断点若落在凭据值内部，键名被截掉，而 ``_REDACT_KV_RE`` 依赖键名匹配 →
+        # 截断点若落在凭据值内部，键名被截掉，而键值规则依赖键名匹配 →
         # 值片段原样外泄（实跑 stderr="token=<18 位值>"+1990×"z" 复现）。
         # 打码后的尾部天然 ≤2000B（占位符不含凭据），长度上限不变。
         _stderr_hint = _redact(str(data.get("stderr") or "").strip())[-2000:]
