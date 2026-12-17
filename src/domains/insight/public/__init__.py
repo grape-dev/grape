@@ -968,6 +968,46 @@ def clean_runtime_credential_path(path: str = "") -> str:
     return _impl(path)
 
 
+# ---------- runtime 凭据撤销墓碑（grape_t_obs_runtime_credential_tombstones 归 insight）----------
+# Issue #7375：吊销=物理删除凭据行，删除后归因与跨 master 抑制都断链。
+# 三个跨域入口（revoke 写 / 401 反查 / burst 24h CAS 抑制）+ 管理台待办清单，
+# 全部 best-effort：任何失败不上抛、绝不改变吊销或 401 主链路。
+
+
+def write_tombstone(credential_id: int, token_hash: str, name: str = "",
+                    device_name: str = "", owner_name: str = "") -> bool:
+    """吊销删行前写墓碑（幂等 upsert，键=token_hash）。失败只告警，绝不阻断吊销。"""
+    from src.domains.insight.observability.runtime_credential_tombstones import (
+        write_tombstone as _impl,
+    )
+    return _impl(credential_id, token_hash, name=name, device_name=device_name,
+                 owner_name=owner_name)
+
+
+def lookup_tombstone(token_hash: str) -> dict | None:
+    """按 sha256(token) 全量 hex 反查墓碑；无命中/失败 → None（401 照常）。"""
+    from src.domains.insight.observability.runtime_credential_tombstones import (
+        lookup_tombstone as _impl,
+    )
+    return _impl(token_hash)
+
+
+def burst_alarm_accept(token_hash: str, window_sec: float = 86400.0) -> bool:
+    """同 hash 跨 master 24h burst 聚合抑制（行内 CAS 单赢家）。失败按放行处理。"""
+    from src.domains.insight.observability.runtime_credential_tombstones import (
+        burst_alarm_accept as _impl,
+    )
+    return _impl(token_hash, window_sec=window_sec)
+
+
+def runtime_credential_reissue_todos(window_sec: float = 3600.0) -> list[dict]:
+    """「需重新签发」待办：墓碑命中且近窗口拒绝台账仍有活动的凭据（失败 → 空表）。"""
+    from src.domains.insight.observability.runtime_credential_tombstones import (
+        reissue_todos as _impl,
+    )
+    return _impl(window_sec=window_sec)
+
+
 __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
             "alert_aggregate_modes", "obs_loop_snapshot", "obs_silent_targets",
             "unified_events", "metric_series", "metric_resolutions", "all_metrics",
@@ -978,4 +1018,6 @@ __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
             "record_webhook_reject", "webhook_reject_aggregates",
             "audit_track_event", "record_runtime_credential_reject",
             "accept_runtime_credential_log_sample", "clean_runtime_credential_ip",
-            "clean_runtime_credential_path"]
+            "clean_runtime_credential_path",
+            "write_tombstone", "lookup_tombstone", "burst_alarm_accept",
+            "runtime_credential_reissue_todos"]

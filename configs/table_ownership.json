@@ -123,6 +123,7 @@
     "grape_t_obs_track_audit": "insight",
     "obs_metric_rollup": "insight",
     "grape_t_obs_runtime_credential_rejects": "insight",
+    "grape_t_obs_runtime_credential_tombstones": "insight",
     "obs_runtime_samples": "insight",
     "obs_slo": "insight",
     "obs_slo_snapshots": "insight",

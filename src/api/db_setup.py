@@ -22,6 +22,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_LOG_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
+    _OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL,
 )
 
 # 埋点域（insight）：DDL 常量放在 track 子模块，归属本域
@@ -752,6 +753,14 @@ _NEW_TABLES.extend([
 # 补齐（_NEW_TABLES 只在新装库首跑，与 grape_t_obs_webhook_rejects 同理）。
 _NEW_TABLES.extend([
     ("grape_t_obs_runtime_credential_rejects", _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL),
+])
+
+# ===== runtime 凭据撤销墓碑（Issue #7375）=====
+# 吊销=物理删除凭据行：删行前写一行 hash 快照（归 insight），401 not_found 反查归因
+# diag=revoked_deleted，last_burst_alarm_at 行内 CAS 做同 hash 跨 master 24h burst 抑制。
+# 存量库建表由注册式迁移 202612170003 补齐（_NEW_TABLES 只在新装库首跑，同理 #3751）。
+_NEW_TABLES.extend([
+    ("grape_t_obs_runtime_credential_tombstones", _OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL),
 ])
 
 # 埋点收数表（grape-track）：8 张（7 张业务表 + 1 张域内审计表），全部归属 insight 域
@@ -15345,4 +15354,23 @@ register_migration(
     domains=("runtime",),
     fn=_fn_pr_note_dispatch_dedupe,
     post_check=_post_pr_note_dispatch_dedupe,
+)
+
+
+# ===== Issue #7375：grape_t_obs_runtime_credential_tombstones 建表 =====
+# 与 202611260008（#3751 rejects 表）同一形态：`_NEW_TABLES` 只在新装库首跑，
+# 存量库不跑老轨 → 墓碑表由注册式迁移自己建（fn 幂等：缺失才建），post_check 复核。
+# SQL 住属主域（insight）：`runtime_credential_tombstones.ensure_table / verify_table`。
+# 取号：本树既有最大号 202612170002 已占用，顺延取 202612170003。
+from src.domains.insight.observability.runtime_credential_tombstones import (  # noqa: E402
+    ensure_table as _fn_grape_t_obs_runtime_credential_tombstones_table,
+    verify_table as _postcheck_grape_t_obs_runtime_credential_tombstones_table,
+)
+register_migration(
+    version="202612170003",
+    name="issue7375-obs-runtime-credential-tombstones-table",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_runtime_credential_tombstones_table,
+    post_check=_postcheck_grape_t_obs_runtime_credential_tombstones_table,
 )

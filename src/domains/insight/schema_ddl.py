@@ -282,6 +282,28 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_rejects (
 """
 
 
+# ===== runtime 凭据撤销墓碑（Issue #7375）=====
+# 归 insight：吊销（=物理删除凭据行）前写一行 hash 快照，支撑两件删除后做不到的事——
+#   1) 401 not_found 反查归因：diag=revoked_deleted + 带出凭据/设备（撤销后不再恒 unknown）；
+#   2) 同 hash 跨 master 24h burst 聚合抑制：last_burst_alarm_at 行内 CAS 单赢家。
+# 只存 sha256 hash 族（token_hash 全量 hex + 派生 token_fp），绝不存明文 token（#860）。
+# 行增长有界（一次吊销一行，登录态低频动作），不做留存清理。
+_OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_tombstones (
+    id                 VARCHAR(32) NOT NULL PRIMARY KEY,
+    credential_id      INTEGER NOT NULL DEFAULT 0,
+    token_hash         TEXT NOT NULL DEFAULT '',
+    token_fp           TEXT NOT NULL DEFAULT '',
+    name               TEXT NOT NULL DEFAULT '',
+    device_name        TEXT NOT NULL DEFAULT '',
+    owner_name         TEXT NOT NULL DEFAULT '',
+    revoked_at         TEXT NOT NULL DEFAULT '',
+    last_burst_alarm_at TEXT NOT NULL DEFAULT '',
+    UNIQUE (token_hash)
+)
+"""
+
+
 # ===== 仓库凭据单表（S80/D55 + D99）=====
 # 归属 insight：读写语句全在 insight public（runtime public 转发）。DDL 原在
 # src/api/db_setup.py 的迁移函数里（2026-11-15 归位），建表仍由该迁移触发，
