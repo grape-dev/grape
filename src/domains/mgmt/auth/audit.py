@@ -195,9 +195,10 @@ EVENT_TYPES = frozenset({
     "admin_obs_alert_policy_updated",  # admin 更新可观测告警策略（admin/routes.py）
     "admin_vcs_platforms_saved",    # admin 保存 VCS 平台卡（admin/platform_cards/service.py）
     "email_change_no_secondary_factor",  # 无次要因子改邮箱（auth/email_change.py）
-    "beta_apply_email_sync",            # 内测申请邮箱同步到账号安全（Issue #4481；detail 含 action/provider/脱敏邮箱，不落
+    "beta_apply_email_sync",            # 内测申请邮箱同步到账号安全（Issue #4481；detail 含 action/provider/脱敏邮箱，不落明文 PII）
     "beta_apply_verify_issued",         # 核验凭据签发（Issue #6300；detail 含 provider/脱敏 login，不落凭据本体）
-    "beta_apply_verify_accepted",       # 提交端凭据验签结果（Issue #6300；detail 含 result/provider/脱敏 login）明文 PII）
+    "beta_apply_verify_accepted",       # 提交端凭据验签通过（Issue #6300；detail 含 provider/脱敏 login）
+    "beta_apply_verify_rejected",        # 提交端凭据验签拒绝（Issue #6300；detail 含 reason/provider/脱敏 login）
     "issue_reopened_from_completed",     # 已完成需求被重新打开（runtime/routes/issues.py）
     "issue_comment_attachment_transfer",  # 评论附件转存结果留痕（Issue #5316 / 架构闸 C3：detail 含 repo_key/issue_number/ok/failed 列表（comment_id/file_key/filename/reason），不含 token/下载内容）
     "placeholder_merge",            # 占位账号合并（grape_auth.py）

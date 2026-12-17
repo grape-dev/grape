@@ -10,7 +10,7 @@
       <div class="beta__step-title">{{ t('step_basic') }}</div>
       <div class="beta__field">
         <label>{{ t('lbl_platform') }} <span class="beta__req">*</span></label>
-        <select v-model="form.fAccountType">
+        <select v-model="form.fAccountType" :disabled="verifyLocked">
           <option v-if="!platformOptions.length" value="" disabled>…</option>
           <option v-for="p in platformOptions" :key="p.provider" :value="p.provider">{{ p.name }}</option>
         </select>
@@ -627,6 +627,16 @@ onMounted(async () => {
   } catch (e) {
     /* ignore */
   }
+  // B 档取已绑定身份：申请页入口只加载 main.js，无 shell 的 api.js——
+  // 登录态 token 取主应用同源共享的 localStorage('token')，以 Bearer 头
+  // 同源请求；未登录无 token → 401 → 静默降级手填路径（与匿名语义一致）。
+  async function _verifiedIdentities() {
+    let token = ''
+    try { token = localStorage.getItem('token') || '' } catch (e) { /* 私隐模式 */ }
+    return fetch('/api/auth/beta-apply/verified-identities', {
+      headers: token ? { 'Authorization': 'Bearer ' + token } : {},
+    })
+  }
   const params = new URLSearchParams(window.location.search)
   const platform = params.get('platform')
   // Issue #6300 A 档：OAuth verify 回调带核验凭据（verify_token + verify_login）
@@ -639,7 +649,7 @@ onMounted(async () => {
   // Issue #6300 B 档：浏览器已有平台登录态 → 取该账号已绑定身份自动带入
   // （只在有登录态时成功；匿名/未登录静默跳过=手填路径）。
   try {
-    const r = await fetch('/api/auth/beta-apply/verified-identities', { credentials: 'include' })
+    const r = await _verifiedIdentities()
     if (r.ok) {
       const d = await r.json()
       const items = (d && d.identities) || []
@@ -650,7 +660,6 @@ onMounted(async () => {
         verifyLocked.value = true
         // B 档无独立凭据：已登录事实即归属证据，提交按 prefill 标记走
         verifyToken.value = ''
-      } else if (items.length > 1) {
       }
     }
   } catch (e) { /* 未登录/接口异常：静默走手填 */ }
@@ -690,6 +699,7 @@ function startCooldown(sec) {
 const _SUBMIT_ERROR_KEYS = {
   REASON_REQUIRED: 'err_reason',
   BETA_APPLY_USERNAME_NOT_FOUND: 'err_username_not_found',
+  CRYPTO_UNAVAILABLE: 'err_crypto_unavailable',
 }
 
 // 发码失败的错误码 → i18n key（后端 error_code 是稳定契约，message 仅供兜底）
@@ -802,8 +812,6 @@ function startVerify() {
 function consumeVerifyToken(tok, provider) {
   verifyToken.value = tok
   if (provider) form.fAccountType = provider
-  // 账号名以凭据内容为准：调只读换取端点拿 login（不把第三方用户名进 URL 的
-  // #3054 口径由服务端凭据自证——这里用签发侧的附带回传）。
   form.fAccountName = pendingVerifyLogin.value || form.fAccountName
   verifyLocked.value = true
 }
