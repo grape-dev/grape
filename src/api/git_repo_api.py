@@ -2541,6 +2541,22 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                 "endpoint": _endpoint,
                 "message": _rc_detail["message"],
             })
+        elif e.status_code == 403 and _cred_ident and _cred_source in ("user", "bot"):
+            # Issue #7347：403 与上面的 401 同构按**凭据来源**归因。chat 会话（及 USER_SCOPE /
+            # 接管分支）带的是用户本人凭据，403 只说明本人账号对该仓无权限；此前 403 止步于
+            # TOKEN_PERMISSION_INSUFFICIENT + 仓库凭据恢复指引，把「本人账号无该仓权限」
+            # 说成了「机器人令牌无读权限」，用户去仓库设置配 bot token 也修不好。
+            # 字段纯增量：status_code 与 message 主体（上游原文）零变更（#549/#558/#4351）。
+            from src.kernel.account_security import upstream_excerpt as _excerpt_of
+            _endpoint = str(url or "").split("?", 1)[0]
+            _detail.update({
+                "error_code": "TOKEN_PERMISSION_INSUFFICIENT",
+                "credential_source": _cred_source,
+                "provider": provider,
+                "repo_key": _cred_ident,
+                "endpoint": _endpoint,
+                "upstream_excerpt": _excerpt_of(e.message or ""),
+            })
         elif e.status_code in (401, 403):
             # Issue #4351：写失败必须可归因——401/403 是「凭据在但无权限/已过期」，
             # 与 424 CREDENTIAL_NOT_CONFIGURED（根本没有凭据）区分开。
@@ -2585,7 +2601,15 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         # #6026 账号安全拦截已自带 action/retryable，不再叠加 token_resolve recovery。
         if e.status_code in (401, 403) and not _security_blocked:
             _auth_fields = auth_failure_fields(
-                e.status_code, e.message or str(e), provider_name=provider)
+                e.status_code, e.message or str(e), provider_name=provider,
+                credential_source=_cred_source)
+            if (e.status_code == 403 and _cred_source == "user"
+                    and _auth_fields.get("failure_layer") == CredentialFailureLayer.TOKEN_RESOLVE.value):
+                # 403×user 处置是「补本人账号的仓库读权限 / 换绑有权限的本人账号」，与 401 的
+                # 「重新登录」不是一句话；文案由 token_error 与 401 生成器共用同一来源（#7347）。
+                # 只在解析层覆盖：通道层（vcs_proxy）拒绝换用户凭据无益，指引不能换成用户文案。
+                from src.domains.runtime.vcs.token_error import user_token_permission_denied_msg
+                _auth_fields["recovery"] = user_token_permission_denied_msg(provider)
             _detail.update(_auth_fields)
             if e.status_code == 401 and _cred_source == "user":
                 # 用户本人凭据 401 的处置是重新登录/绑定本人账号（#4411）；token_resolve
