@@ -1,5 +1,7 @@
 """Dashboard 路由：仓库概览、指标、Agent 状态、运维可观察性"""
 
+import hashlib
+
 from fastapi import APIRouter, Depends
 
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
@@ -1164,6 +1166,75 @@ def get_error_log_sources(user: dict = Depends(require_org_member)):
         sources.append({"source": _wname, "id": int(_cred_id) if _cred_id.isdigit() else 0})
     return {"sources": sources}
 
+
+#: ops 错误日志的指纹分组口径（Issue #5291）。面板从日志尾部倒序取数，一条消息刷屏
+#: 就把其它告警挤出可见窗口（实测 300/300 全为同一条拒绝日志）。因此分组前必须深读
+#: 超过 limit 的行——只折叠不深读，减的是行数，救不回被挤掉的告警。组数封顶，防止
+#: 大量唯一文案把内存与响应规模撑大。
+_ERRLOG_COLLECT_FACTOR = 8
+_ERRLOG_COLLECT_MAX = 5000
+_ERRLOG_MAX_GROUPS = 200
+
+_ERRLOG_TS_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+_ERRLOG_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+_ERRLOG_HEX_RE = re.compile(r"\b[0-9a-f]{7,64}\b", re.IGNORECASE)
+_ERRLOG_NUM_RE = re.compile(r"\d+")
+
+
+def _errlog_fingerprint(message: str) -> str:
+    """消息 → 12 位指纹：把时间戳/UUID/十六进制/数字折叠成占位符后取模板 sha1。
+
+    这些正是同一条消息逐次变化的部分（时间戳、task id 后缀、请求 id），折叠后同一
+    洪泛源落到同一个组键；纯数字折叠同时覆盖计数类文案里的计数上升。
+    """
+    tpl = _ERRLOG_TS_RE.sub("<ts>", message or "")
+    tpl = _ERRLOG_UUID_RE.sub("<uuid>", tpl)
+    tpl = _ERRLOG_HEX_RE.sub("<hex>", tpl)
+    tpl = _ERRLOG_NUM_RE.sub("<n>", tpl)
+    tpl = " ".join(tpl.lower().split())
+    return hashlib.sha1(tpl.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _group_error_log_entries(entries: list) -> list:
+    """同指纹条目合并成一行，保持首次出现顺序。
+
+    样例取组内第一条被解析到的条目（尾部倒序读，即最新那条），原有字段一律不改；
+    只有确实被折叠过（count>1）的组才追加 count/first_ts/last_ts，非重复告警的响应
+    与分组前逐字段一致。
+    """
+    groups: dict[tuple, dict] = {}
+    order: list[tuple] = []
+    for entry in entries:
+        key = (entry.get("source", ""), entry.get("level", ""),
+               _errlog_fingerprint(entry.get("message", "")))
+        group = groups.get(key)
+        ts = str(entry.get("ts") or "")
+        if group is None:
+            if len(groups) >= _ERRLOG_MAX_GROUPS:
+                continue          # 组数已满：倒序扫描下更早的组不再建组
+            groups[key] = {"entry": entry, "count": 1, "first_ts": ts, "last_ts": ts}
+            order.append(key)
+            continue
+        group["count"] += 1
+        if ts:
+            if not group["first_ts"] or ts < group["first_ts"]:
+                group["first_ts"] = ts
+            if not group["last_ts"] or ts > group["last_ts"]:
+                group["last_ts"] = ts
+    grouped = []
+    for key in order:
+        group = groups[key]
+        entry = group["entry"]
+        if group["count"] > 1:
+            entry = dict(entry)
+            entry["count"] = group["count"]
+            entry["first_ts"] = group["first_ts"]
+            entry["last_ts"] = group["last_ts"]
+        grouped.append(entry)
+    return grouped
+
 @router.get("/ops/error-logs", operation_id="dashboard_ops_error_logs")
 async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user_id: str = "", source: str = "", user: dict = Depends(require_org_member)):
     """最近错误/警告日志。
@@ -1186,6 +1257,9 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
     allowed_levels = {"ERROR", "WARNING"}
     if level and level.upper() in allowed_levels:
         allowed_levels = {level.upper()}
+
+    # 解析器深读上限（> limit）：指纹分组要靠这段深读把被洪泛挡在窗口外的条目读进来
+    _collect_cap = min(max(int(limit), 1) * _ERRLOG_COLLECT_FACTOR, _ERRLOG_COLLECT_MAX)
 
     # repo/user_id 过滤条件
     _repo_filter = ""
@@ -1251,7 +1325,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                     entry = _json.loads(line)
                     if entry.get("level", "") in allowed_levels and _match_repo(entry) and _match_user(entry) and not _is_http_noise(entry):
                         entries.append(entry)
-                        if len(entries) >= limit:
+                        if len(entries) >= _collect_cap:
                             return
                 except (_json.JSONDecodeError, ValueError):
                     continue
@@ -1303,7 +1377,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                         entry = _json.loads(line)
                         if entry.get("level", "") in allowed_levels and _match_repo(entry) and _match_user(entry) and not _is_http_noise(entry):
                             entries.append(entry)
-                            if len(entries) >= limit:
+                            if len(entries) >= _collect_cap:
                                 return
                     except Exception:
                         pass
@@ -1320,7 +1394,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                             "message": m.group(4)[:500]}
                         if _match_repo(_e) and _match_user(_e) and not _is_http_noise(_e):
                             entries.append(_e)
-                            if len(entries) >= limit:
+                            if len(entries) >= _collect_cap:
                                 return
                     continue
                 m2 = _re_simple.match(line)
@@ -1333,7 +1407,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                             "request_id": "-", "message": m2.group(2)[:500]}
                         if _match_repo(_e) and _match_user(_e) and not _is_http_noise(_e):
                             entries.append(_e)
-                        if len(entries) >= limit:
+                        if len(entries) >= _collect_cap:
                             return
         except Exception:
             pass
@@ -1345,14 +1419,14 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
     old_log_dir = os.path.dirname(LOG_DIR)  # data/
     _parse_text_log(os.path.join(old_log_dir, "devops-bot.log"))
     for rotated in sorted(_glob.glob(os.path.join(old_log_dir, "devops-bot.log.*")), reverse=True):
-        if len(entries) >= limit:
+        if len(entries) >= _collect_cap:
             break
         _parse_text_log(rotated)
 
     # 3. Worker 日志（data/logs/workers/*.log，JSON 格式，含 worker_id/worker_name）
     _worker_dir = os.path.join(LOG_DIR, "workers")
     for _wf in sorted(_glob.glob(os.path.join(_worker_dir, "*.log")), reverse=True):
-        if len(entries) >= limit:
+        if len(entries) >= _collect_cap:
             break
         _parse_json_log(_wf)
 
@@ -1365,7 +1439,12 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
     if source:
         entries = [e for e in entries if e.get("source") == source or (source == "主控" and (e.get("source") == "主控"))]
 
-    return {"entries": entries, "files": files_read, "count": len(entries)}
+    # 同指纹折叠：洪泛只占一行，被它挤在窗口外的告警随深读结果一并返回
+    raw_count = len(entries)
+    entries = _group_error_log_entries(entries)[:limit]
+
+    return {"entries": entries, "files": files_read, "count": len(entries),
+            "raw_count": raw_count}
 
 @router.get("/ops/timeline", operation_id="dashboard_ops_timeline")
 async def get_ops_timeline(repo: str = "", user: dict = Depends(require_org_member)):
