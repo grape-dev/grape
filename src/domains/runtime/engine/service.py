@@ -446,7 +446,6 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
         _scope = sr[0] or "global"
         _owner = sr[1] or ""
         _owner_name = sr[2] or ""
-<<<<<<< HEAD
         _cred_repo_key = sr[3] or ""
         _cred_id = int(sr[4] or 0)
         if _scope == "repo":
@@ -456,36 +455,18 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
             # 在判死侧被判 scope_mismatch 误杀（#3826 QA 补充观察）。task repo_key 为空
             # 则无从匹配，直接不放行。
             # 注：#3826 放宽口径无独立 spec，以认领侧候选非空即放行为准。
-            _repo_norm = (_frk(repo_key) or "").strip()
+            # #7246：折叠与认领侧同一把尺子（repo_key_claim_fold，只折 ASCII）——
+            # 混大小写 owner/repo_key 在候选预览与实际认领之间不得分叉。
+            from src.kernel.repo_key import repo_key_claim_fold as _fold
+            _repo_norm = _fold(_frk(repo_key) or repo_key or "")
             if not _repo_norm:
                 return False
             _cands = _claim_repo_set(
                 _owner, tuple([_cred_repo_key] + _credential_repo_keys_locked(c, _cred_id)))
-            _cand_norms = {(_frk(_x) or str(_x or "")).strip() for _x in _cands}
+            _cand_norms = {_fold(_frk(_x) or _x or "") for _x in _cands}
             _cand_norms.discard("")
             if _repo_norm not in _cand_norms:
                 return False
-=======
-        if _scope == "repo":
-            from src.kernel.repo_key import repo_key_claim_fold as _rkf
-            _repo_norm = _rkf((_frk(repo_key) or "").strip())
-            if _repo_norm:
-                # Issue #5237：repo 档归属 = 绑定集合 ∪ 主仓库——收口在
-                # runtime.public.credential_repo_set_with_primary（读故障回退/
-                # 轮级缓存/空集合语义都在唯一出口定义）。owner_id 为空时仍须
-                # 走集合判定：空归属集合按 repo_set_excludes 排除，与认领侧
-                # IN (NULL) 恒不命中同义。
-                _cred_id = int(sr[3] or 0) if len(sr) > 3 else 0
-                _keys = repo_set_cache.get(_cred_id) if repo_set_cache is not None else None
-                if _keys is None:
-                    from src.domains.runtime.public import credential_repo_set_with_primary
-                    _keys = credential_repo_set_with_primary(
-                        _cred_id, _owner, cache=repo_set_cache,
-                        log_tag="engine_scope_ok")
-                from src.domains.runtime.public import repo_set_excludes
-                if repo_set_excludes(_keys, _repo_norm):
-                    return False
->>>>>>> 22e51d5a3 (fix(gates): batch tri-gate and QA-round remediation with artifact restamps)
         elif _scope == "user" and has_user_id(task_user_id) and _owner_name:
             if broadcast:
                 # 广播池只用全局/仓库机器：个人机必须在场景里被显式选中才会被派发。

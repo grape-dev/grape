@@ -154,7 +154,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "feedback_pending_conversions", "feedback_release_claim",
         "feishu_open_id_by_platform_column", "feishu_open_id_by_user", "filter_repos",
         "first_join_user_id_by_repo", "format_content_limit", "get_all_managed_repos",
-        "get_browser_callback_url", "get_business_api_url", "get_client_ip", "get_credential",
+        "get_browser_callback_url", "get_business_api_url", "get_credential",
         "get_dispatch_aggregate_comment", "get_global_bot_usernames_for",
         "get_grape_account_by_id", "get_grape_account_by_username", "get_host_detail",
         "get_host_user_id", "get_host_vcs_username", "get_managed_repos",
