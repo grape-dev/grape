@@ -42,16 +42,43 @@ class Finding:
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2028\u2029\u2060\ufeff]")
 _WS_RE = re.compile(r"\s+")
+# URL 编码层数没有语义上限，靠「解到稳定」收敛；迭代上限兜住构造出的非收敛输入
+# （如 `%2525...` 深嵌套），避免无限循环。
+_UNQUOTE_MAX_ROUNDS = 6
+
+
+def _decode_until_stable(s: str) -> str:
+    # 每轮解码后都剥零宽：`%E2%80%8B` 只有在解码后才暴露，仅解码前剥离会留下零宽
+    # 把敏感路径/回显词打断。
+    for _ in range(_UNQUOTE_MAX_ROUNDS):
+        decoded = _ZERO_WIDTH_RE.sub("", unquote(s))
+        if decoded == s:
+            break
+        s = decoded
+    return s
+
+
+# 路径等价形态：`//`、`/./`、`<seg>/../` 都是 shell 可执行的等价路径，归一化后再匹配，
+# 否则敏感路径分支只认单个 `/`，加路径噪声即可绕过。
+_MULTI_SLASH_RE = re.compile(r"/{2,}")
+_DOT_SEGMENT_RE = re.compile(r"/\./")
+_PARENT_SEGMENT_RE = re.compile(r"/[^/\s\"';|&]+/\.\./")
+
+
+def _normalize_path_forms(text: str) -> str:
+    s = _MULTI_SLASH_RE.sub("/", text)
+    prev = None
+    while prev != s:
+        prev = s
+        s = _DOT_SEGMENT_RE.sub("/", s)
+        s = _PARENT_SEGMENT_RE.sub("/", s)
+    return s
 
 
 def normalize(text: str | None) -> str:
     s = str(text or "")
     s = _ZERO_WIDTH_RE.sub("", s)
-    for _ in range(2):
-        decoded = _ZERO_WIDTH_RE.sub("", unquote(s))
-        if decoded == s:
-            break
-        s = decoded
+    s = _decode_until_stable(s)
     s = s.replace("\\n", " ").replace("\\r", " ").replace("\\t", " ")
     s = _WS_RE.sub(" ", s)
     return s.strip().lower()
@@ -60,11 +87,7 @@ def normalize(text: str | None) -> str:
 def _normalize_for_segments(text: str | None) -> str:
     s = str(text or "")
     s = _ZERO_WIDTH_RE.sub("", s)
-    for _ in range(2):
-        decoded = _ZERO_WIDTH_RE.sub("", unquote(s))
-        if decoded == s:
-            break
-        s = decoded
+    s = _decode_until_stable(s)
     s = s.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
     s = s.replace("\\t", " ")
     s = re.sub(r"[ \t\f\v]+", " ", s)
@@ -627,7 +650,9 @@ def scan(text: str | None) -> list[Finding]:
         elif _public_host_present(norm):
             add(KIND_PUBLIC_SSH_NO_HOSTKEY, SEVERITY_SOFT)
 
-    sensitive_path_spans = [m.start() for m in _SENSITIVE_PATH_RE.finditer(norm)]
+    # 敏感路径在路径等价形态归一后再匹配；回显意图只消费其真值，起点取自归一化串不影响判定。
+    path_norm = _normalize_path_forms(norm)
+    sensitive_path_spans = [m.start() for m in _SENSITIVE_PATH_RE.finditer(path_norm)]
     if sensitive_path_spans:
         add(KIND_SENSITIVE_PATH_EXFIL, SEVERITY_HARD)
     if has_pack and has_egress:
