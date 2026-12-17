@@ -932,6 +932,9 @@ def _output_candidate_text(inner: str, drop_command: bool) -> str:
     for raw in tokens:
         token = raw.replace("'", "").replace('"', "")
         token = _PRINTF_CONVERSION_RE.sub("", token)
+        # 命令内建的 `\xHH` / `\ooo` / `%b` 转义在输出前已由 echo/printf 解码，静态拼接
+        # 必须按同样语义还原，否则 `$(printf '\x2fapp')` 的候选仍是转义串，运行期却是 `/app`。
+        token = _decode_ansi_c(token)
         for part in token.split():
             if part and not _OUTPUT_OPTION_RE.match(part):
                 pieces.append(part)
