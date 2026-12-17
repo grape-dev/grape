@@ -289,6 +289,35 @@ class TestWorkerAutoUpgrade:
         cmd = _calls[-1] if _calls else []
         assert "--dir" not in cmd, f"bare-run upgrade must not pass --dir (would extract into the source tree): {cmd}"
 
+    def test_perform_upgrade_drops_inherited_max_concurrent(self):
+        """升级子进程不得带上 worker 继承的并发值。
+
+        运行中的 worker 已把 runtime.env 的并发值读进 os.environ；原样传给安装器
+        会被当作本次安装的显式覆盖，存量节点升级后仍停在旧值。
+        """
+        _envs = []
+        async def _run():
+            def _capture(fn, *a, **k):
+                if a and isinstance(a[0], list):
+                    _envs.append(k.get("env"))
+                return MagicMock(returncode=0, stderr="")
+            async def _to_thread(fn, *a, **k):
+                return _capture(fn, *a, **k)
+            with patch("asyncio.to_thread", new=_to_thread), \
+                 patch("tempfile.mkstemp", return_value=(999, "/tmp/fake_upgrade_test.sh")), \
+                 patch("os.close"), patch("os.unlink"), \
+                 patch("os.path.exists", return_value=False), \
+                 patch("os.path.isfile", return_value=False), \
+                 patch.dict("os.environ", {"RUNTIME_INSTALL_DIR": "/opt/grape-upg-x",
+                                           "RUNTIME_MAX_CONCURRENT_TASKS": "20"}):
+                return await ra._perform_upgrade("http://server", "rta_test")
+        result = asyncio.run(_run())
+        assert result is True
+        env = _envs[-1] if _envs else None
+        assert env is not None, "升级子进程必须收到显式 env"
+        assert "RUNTIME_MAX_CONCURRENT_TASKS" not in env, \
+            f"升级子进程 env 不得携带继承的并发值：{env.get('RUNTIME_MAX_CONCURRENT_TASKS')}"
+
     def test_perform_upgrade_install_failure_returns_false(self):
         """_perform_upgrade install-worker.sh rc!=0 时返回 False。"""
         async def _run():
