@@ -5949,7 +5949,7 @@ def _rows_to_runtimes(rows) -> list[dict]:
          "skill_scan_result": _json_col(r, "skill_scan_result", []),
          "agent_tags": _json_col(r, "agent_tags", []),
          "host_name": _col(r, "host_name"),
-         "max_concurrent": _col(r, "max_concurrent", 0),
+         "max_concurrent": _col(r, "max_concurrent", 0) or 20,
          "scene_tags": _json_col(r, "scene_tags", ["default"]),
          "alias": _col(r, "alias"),
          "worker_version": _col(r, "worker_version"),

@@ -1521,23 +1521,39 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 _apply_mc(c, rid, _ri_type, _ri_val)
             except Exception as _mc_e:
                 log.warning(f"register: derive max_concurrent failed for {name}: {_mc_e}")
-            # Issue #4515：worker 上报的并发上限落库。云引擎并发由 provider 容量派生，
-            # 本机内存推导不得覆盖；人工设置（source=manual）同样不被后续注册覆盖。
+            # Issue #4515：worker 上报的并发上限落库。云引擎并发由 provider 容量派生
+            # （apply_cloud_max_concurrent），本机内存推导不得覆盖；人工设置
+            # （source=manual）同样不被后续注册覆盖。
             _reported_mc = _positive_int(rt.get("max_concurrent"))
-            if _reported_mc and _ri_type != "cloud":
+            if _reported_mc:
+                # 未升级/降级注册可能不带 runtime_info：历史行已落 provider 或
+                # runtime_type=cloud 时，本机推导值不得改写 provider 派生的容量。
+                # 读历史行失败按「可能是云引擎」处理——不写，避免把云容量压成本机上限。
+                _prior_cloud = True
                 try:
-                    _src_row = c.execute(
-                        "SELECT COALESCE(max_concurrent_source,'') FROM agent_runtimes WHERE id=?",
-                        (rid,)).fetchone()
-                    _src = str((_src_row or [""])[0] or "").strip().lower()
-                except Exception:
-                    _src = ""
-                if _src != "manual":
+                    _pr = c.execute(
+                        "SELECT COALESCE(provider,''), COALESCE(runtime_type,'') "
+                        "FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
+                    _prior_cloud = bool((_pr[0] or "").strip()) or \
+                        str((_pr[1] or "")).strip().lower() == "cloud"
+                except Exception as _pre:
+                    log.warning(f"register: read stored runtime type failed for {name}: {_pre}")
+                if _ri_type != "cloud" and not _prior_cloud:
                     try:
-                        c.execute("UPDATE agent_runtimes SET max_concurrent=? WHERE id=?",
-                                  (_reported_mc, rid))
-                    except Exception as _mcw:
-                        log.warning(f"register: persist reported max_concurrent failed for {name}: {_mcw}")
+                        _src_row = c.execute(
+                            "SELECT COALESCE(max_concurrent_source,'') FROM agent_runtimes WHERE id=?",
+                            (rid,)).fetchone()
+                        _src = str((_src_row or [""])[0] or "").strip().lower()
+                    except Exception as _srce:
+                        # 读不出来不猜「非 manual」：宁可本轮不写，也不覆盖人工设置。
+                        log.warning(f"register: read max_concurrent_source failed for {name}: {_srce}")
+                        _src = None
+                    if _src is not None and _src != "manual":
+                        try:
+                            c.execute("UPDATE agent_runtimes SET max_concurrent=? WHERE id=?",
+                                      (_reported_mc, rid))
+                        except Exception as _mcw:
+                            log.warning(f"register: persist reported max_concurrent failed for {name}: {_mcw}")
             # Issue #3928：注册上报的后端能力落库（available 清熔断；unavailable
             # 立即 healthy=0 + 熔断；degraded 仅挡认领，保留 #1982 healthy 语义）。
             try:
