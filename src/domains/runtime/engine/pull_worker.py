@@ -202,6 +202,14 @@ async def _heartbeat_loop(client: RuntimeClient) -> None:
             await _whoami_once(client)
         except Exception as e:  # noqa: BLE001
             if type(e).__name__ == "CredentialRevokedError":
+                # Issue #7375：401 明示撤销（credential_revoked_deleted 信号）→
+                # 服务端已删行、重试注定 401，立即 retire 不等 5 轮。
+                if getattr(e, "revoked_deleted", False):
+                    log.error("[pull] credential revoked-deleted signal (credential "
+                              f"id={getattr(e, 'credential_id', 0)}), exiting immediately")
+                    retire_unit(f"credential revoked-deleted (credential "
+                                f"id={getattr(e, 'credential_id', 0)})")
+                    os._exit(1)
                 revoked += 1
                 log.warning(f"[pull] heartbeat revoked streak={revoked}")
                 if revoked >= REVOKED_EXIT_ROUNDS:
@@ -239,6 +247,13 @@ async def _claim_loop(client: RuntimeClient) -> int:
         except Exception as e:  # noqa: BLE001
             name = type(e).__name__
             if name == "CredentialRevokedError":
+                # Issue #7375：确定性撤销信号 → 立即 retire（同心跳路径口径）。
+                if getattr(e, "revoked_deleted", False):
+                    log.error("[pull] credential revoked-deleted signal (credential "
+                              f"id={getattr(e, 'credential_id', 0)}), exiting immediately")
+                    retire_unit(f"credential revoked-deleted (credential "
+                                f"id={getattr(e, 'credential_id', 0)})")
+                    return 1
                 revoked_streak += 1
                 log.warning(f"[pull] credential revoked streak={revoked_streak}")
                 if revoked_streak >= REVOKED_EXIT_ROUNDS:

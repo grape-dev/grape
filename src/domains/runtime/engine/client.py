@@ -59,7 +59,47 @@ class RuntimeGoneError(Exception):
 
 
 class CredentialRevokedError(Exception):
-    pass
+    """401 凭据拒绝（不可恢复）。
+
+    Issue #7375：撤销（=物理删除）后的 401 会带结构化信号
+    ``credential_signal.code=credential_revoked_deleted``（detail 增量键）。
+    `revoked_deleted=True` 表示这是**确定性的撤销信号**（非网络抖动误判的 401），
+    捕获方应立即 retire，不再等 5 轮 streak 兜底；无信号时两个属性为 False/0，
+    旧语义（N 轮 401 兜底）完全不变。
+    """
+
+    def __init__(self, path: str = "", text: str = ""):
+        super().__init__(path or text)
+        self.path = path
+        self.text = text
+        self.revoked_deleted, self.credential_id = _revoked_deleted_signal(text)
+
+
+def _revoked_deleted_signal(text: str) -> tuple[bool, int]:
+    """解析 401 响应体里的撤销信号（`credential_signal.code=credential_revoked_deleted`）。
+
+    兼容三种形态：FastAPI 401 的 `{"detail": {...}}` 包装、裸 detail dict、顶层
+    `code` 字符串。任何解析失败 → (False, 0)（与旧版无信号行为一致）。
+    """
+    import json as _json
+    try:
+        _d = _json.loads(text) if text and str(text).strip().startswith("{") else None
+        if not isinstance(_d, dict):
+            return False, 0
+        _sig = (_d.get("detail") or {}) if isinstance(_d.get("detail"), dict) else _d
+        _inner = _sig.get("credential_signal") or {}
+        if not isinstance(_inner, dict):
+            return False, 0
+        if str(_inner.get("code") or "") == "credential_revoked_deleted":
+            try:
+                return True, int(_inner.get("credential_id") or 0)
+            except (TypeError, ValueError):
+                return True, 0
+        if str(_sig.get("code") or "") == "credential_revoked_deleted":
+            return True, 0
+    except Exception:  # noqa: BLE001 - 信号解析失败按无信号处理
+        return False, 0
+    return False, 0
 
 
 class ReportBatchError(Exception):
@@ -477,7 +517,9 @@ class RuntimeClient:
                     if resp.status == 401:
                         txt = (await resp.text())[:200]
                         log.warning(f"RuntimeClient {method} {path} -> 401 (credential revoked): {txt}")
-                        raise CredentialRevokedError(path)
+                        # Issue #7375：携带响应文本 → revoked_deleted 信号可解析，
+                        # 撤销（吊销=删除）场景 worker 立即 retire 不等 5 轮。
+                        raise CredentialRevokedError(path, txt)
                     if resp.status >= 400:
                         txt = (await resp.text())[:200]
                         _record(resp.status, txt,

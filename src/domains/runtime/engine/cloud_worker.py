@@ -2496,6 +2496,16 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                     except RuntimeError:
                         raise
                     except _CRE as _we:
+                        # Issue #7375：401 明示撤销（credential_revoked_deleted 信号）→
+                        # 服务端已删行，立即落终态退役，不等 5 轮 streak。
+                        if getattr(_we, "revoked_deleted", False):
+                            log.error(f"credential revoked-deleted (credential id="
+                                      f"{getattr(_we, 'credential_id', 0)}), retiring")
+                            _note_credential_invalid(client, device_name, installed,
+                                                     reason="revoked-deleted signal on whoami")
+                            _retire_revoked_credential("whoami 401 revoked-deleted signal")
+                            import sys as _sys
+                            _sys.exit(1)
                         _whoami_401_streak += 1
                         log.warning(f"[whoami] auth failure streak={_whoami_401_streak}: {_we}")
                         # [N=5 用户裁定 2026-10-30] 401 是确定性证据(网络抖动产生超时/连接错误而非 401),
@@ -2535,7 +2545,16 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                         runtime_ids.remove(_rid)
                         _installed_live[:] = [r for r in _installed_live if r.get("name") != _dn]
                         log.info(f"runtime {_dn} (rid={_rid}) removed from heartbeat list")
-            except _CRE:
+            except _CRE as _we_sig:
+                # Issue #7375：确定性撤销信号 → 立即落终态退役（同 whoami 路径口径）。
+                if getattr(_we_sig, "revoked_deleted", False):
+                    log.error(f"credential revoked-deleted (credential id="
+                              f"{getattr(_we_sig, 'credential_id', 0)}), retiring")
+                    _note_credential_invalid(client, device_name, installed,
+                                             reason="revoked-deleted signal on refresh")
+                    _retire_revoked_credential("refresh 401 revoked-deleted signal")
+                    import sys as _sys
+                    _sys.exit(1)
                 # [401 自杀修复] 凭据吊销: 每轮 refresh 直接计数(不占 5 周期 whoami 位),
                 # N=10 与 spec §6.3 心跳口径一致(~150s 判定)
                 _whoami_401_streak += 1
