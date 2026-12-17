@@ -13,7 +13,7 @@
 判据不取 TCP 对端地址：生产页面经 nginx 进来时对端恒为 ``127.0.0.1``，按对端判会把
 生产流量整体标成 ``local``。也不按域名硬编码环境——域名一变即静默错标。
 
-版本判据 ``GRAPE_VERSION`` > ``GIT_COMMIT`` > 安装包版本 > ``unknown``，恒非空：
+版本判据 ``GRAPE_VERSION`` > ``GIT_COMMIT`` > 本仓引擎分发版本 > ``unknown``，恒非空：
 前端只在拿不到值时回落 ``dev``，因此服务端必须给出真实值，``unknown`` 与 ``dev``
 的区别是「已注入但部署侧未声明版本」对「未注入」。
 """
@@ -34,15 +34,25 @@ LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "::1", "localhost"})
 _VERSION_ENV_SOURCES = ("GRAPE_VERSION", "GIT_COMMIT")
 
 _HTML_TAG_RE = re.compile(r"<html\b[^>]*>", re.IGNORECASE)
+_HEAD_RE = re.compile(r"<head\b[^>]*>(.*?)</head>", re.IGNORECASE | re.DOTALL)
+_ENV_META_RE = re.compile(
+    r'<meta\b[^>]*\bname\s*=\s*["\']grape-env["\']', re.IGNORECASE)
 
 
 def hostname_of(host: str) -> str:
-    """Host 头 → 小写主机名（去端口、拆 IPv6 方括号）。无法解析时返回空串。"""
+    """Host 头 → 小写主机名（去端口、拆 IPv6 方括号）。无法解析时返回空串。
+
+    裸 IPv6（Starlette 的 ``request.url.hostname`` 对 ``[::1]:port`` 返回 ``::1``）
+    没有方括号，``urlsplit`` 会把多个 ``:`` 当端口分隔而抛 ``ValueError``；先补方括号。
+    """
     raw = (host or "").strip()
     if not raw:
         return ""
+    candidate = raw
+    if raw.count(":") >= 2 and not raw.startswith("["):
+        candidate = f"[{raw}]"
     try:
-        return (urlsplit(f"//{raw}").hostname or "").lower()
+        return (urlsplit(f"//{candidate}").hostname or "").lower()
     except ValueError:
         return ""
 
@@ -62,18 +72,42 @@ def rum_environment(request_host: str = "") -> str:
     return "prod" if security_config.is_production() else "dev"
 
 
+def _is_engine_distribution(dist) -> bool:
+    """该 ``grape`` 分发是否就是本仓引擎（分发内含 ``src*`` 包）。
+
+    同名分发可能来自其它制品（实测某环境 ``grape`` 0.3.3 只装了 ``bin/grape``，
+    与本仓无关）；不确认归属就取其版本，会把无关数字报成发布版本。
+    """
+    try:
+        top_level = (dist.read_text("top_level.txt") or "").split()
+        if "src" in top_level:
+            return True
+        for path in dist.files or ():
+            if str(path).split("/", 1)[0] == "src":
+                return True
+    except Exception:
+        return False
+    return False
+
+
 @lru_cache(maxsize=1)
 def _installed_version() -> str:
-    """安装包版本（``pip install -e .`` 下即 pyproject 的 version）。"""
+    """本仓引擎分发版本（``pip install -e .`` 下即 pyproject 的 version）。
+
+    非本仓同名分发一律视为不可用，回落 ``unknown``。
+    """
     try:
-        from importlib.metadata import version as _dist_version
-        return _dist_version("grape")
+        from importlib.metadata import distribution as _dist
+        dist = _dist("grape")
+        if not _is_engine_distribution(dist):
+            return "unknown"
+        return dist.version
     except Exception:
         return "unknown"
 
 
 def app_version() -> str:
-    """RUM 事件上报的版本：发布 tag > 构建号 > 安装包版本 > ``unknown``。"""
+    """RUM 事件上报的版本：发布 tag > 构建号 > 本仓引擎分发版本 > ``unknown``。"""
     for env_name in _VERSION_ENV_SOURCES:
         value = (os.environ.get(env_name) or "").strip()
         if value:
@@ -87,7 +121,8 @@ def apply_rum_env(html: str, request_host: str = "") -> str:
     模板自带同名 meta 或 data-version 时保持原样：部署侧手改的取值优先于运行时判据，
     重渲染不会把它覆盖掉。
     """
-    if 'name="grape-env"' not in html:
+    head = _HEAD_RE.search(html)
+    if not (head and _ENV_META_RE.search(head.group(1))):
         meta = '<meta name="grape-env" content="%s">' % _html_escape(
             rum_environment(request_host), quote=True)
         html = html.replace("</head>", meta + "</head>", 1)

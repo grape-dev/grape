@@ -7,7 +7,7 @@
 用例打的是真实服务路径（`GET /` → `attach_frontend` 的 SPA 响应），断言落在返回的
 HTML 上：注入这段逻辑一旦从渲染链路上掉线，这里必红。
 """
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from fastapi.testclient import TestClient
@@ -56,6 +56,14 @@ def test_local_request_is_labelled_local_even_in_production(client, monkeypatch)
     assert '<meta name="grape-env" content="local">' in body
 
 
+def test_ipv6_loopback_request_is_labelled_local(client, monkeypatch):
+    _set_env(monkeypatch, production=True)
+
+    body = _body(client, "[::1]:38081")
+
+    assert '<meta name="grape-env" content="local">' in body
+
+
 def test_non_production_shell_reports_dev(client, monkeypatch):
     _set_env(monkeypatch, production=False)
 
@@ -82,3 +90,47 @@ def test_injection_is_idempotent():
     once = frontend_rum.apply_rum_env(INDEX.read_text(encoding="utf-8"), PUBLIC_HOST)
 
     assert frontend_rum.apply_rum_env(once, "localhost") == once
+
+
+class _FakeDistribution:
+    def __init__(self, version, files=(), top_level=""):
+        self.version = version
+        self.files = list(files)
+        self._top_level = top_level
+
+    def read_text(self, name):
+        return self._top_level if name == "top_level.txt" else None
+
+
+@pytest.fixture()
+def clear_version_cache():
+    frontend_rum._installed_version.cache_clear()
+    yield
+    frontend_rum._installed_version.cache_clear()
+
+
+def _no_version_env(monkeypatch):
+    monkeypatch.delenv("GRAPE_VERSION", raising=False)
+    monkeypatch.delenv("GIT_COMMIT", raising=False)
+
+
+def test_installed_version_rejects_unrelated_same_name_distribution(
+        monkeypatch, clear_version_cache):
+    import importlib.metadata as metadata
+
+    dist = _FakeDistribution("0.3.3", files=[PurePosixPath("bin/grape")])
+    monkeypatch.setattr(metadata, "distribution", lambda name: dist)
+    _no_version_env(monkeypatch)
+
+    assert frontend_rum.app_version() == "unknown"
+
+
+def test_installed_version_uses_engine_distribution(
+        monkeypatch, clear_version_cache):
+    import importlib.metadata as metadata
+
+    dist = _FakeDistribution("2.2.0", files=[PurePosixPath("src/api/frontend_rum.py")])
+    monkeypatch.setattr(metadata, "distribution", lambda name: dist)
+    _no_version_env(monkeypatch)
+
+    assert frontend_rum.app_version() == "2.2.0"
