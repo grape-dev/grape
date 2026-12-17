@@ -41095,6 +41095,11 @@
             "type": "boolean",
             "title": "Allow Queue",
             "default": false
+          },
+          "wait_seconds": {
+            "type": "number",
+            "title": "Wait Seconds",
+            "default": 0.0
           }
         },
         "type": "object",
@@ -41127,6 +41132,11 @@
             "type": "boolean",
             "title": "Allow Queue",
             "default": false
+          },
+          "wait_seconds": {
+            "type": "number",
+            "title": "Wait Seconds",
+            "default": 0.0
           },
           "runtime_id": {
             "type": "integer",
@@ -44053,8 +44063,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "0ea7440f1",
-  "x-generated-at": "2026-12-17T07:09:52.786412+00:00",
-  "change_reason": "regenerate all three contract artifacts at the same head after the rebase",
-  "updated_at": "2026-12-17T07:10:20.968474+00:00"
+  "x-source-commit": "416b07521",
+  "x-generated-at": "2026-12-17T07:43:49.354388+00:00",
+  "change_reason": "rebase onto dev 0b846251 (issue #7186 queue long-poll, i18n events)",
+  "updated_at": "2026-12-17T07:44:18.830434+00:00"
 }
