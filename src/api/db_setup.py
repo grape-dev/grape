@@ -15393,12 +15393,14 @@ register_migration(
 
 # ===== Issue #6570：组织上下文快照正文表（正文随快照落库）=====
 # 取号 202612160006：202612140001/2/3 与 202612160001-0005 已被上游占用。
+# 取号 202612170004：202612160006 已被 issue6887 占用、202612170003 已被
+# ensure-pr-review-dedupe-keys-table 占用；同号异名会被台账判已执行而永久跳过。
 from src.domains.mgmt.migrations.org_context_snapshot_file_table import (  # noqa: E402
     ensure_org_context_snapshot_file_table as _fn_create_org_context_snapshot_file_table,
     verify_org_context_snapshot_file_table as _postcheck_org_context_snapshot_file_table,
 )
 register_migration(
-    version="202612160006",
+    version="202612170004",
     name="create-org-context-snapshot-file-table",
     kind="safe",
     domains=("mgmt",),
