@@ -133,3 +133,49 @@ def test_recovery_has_single_generator_and_display_prefix(monkeypatch):
         CredentialFailureLayer.TOKEN_RESOLVE.value, "Gitee")
     assert bot_detail["recovery"].startswith("Gitee: "), \
         "前缀必须是平台显示名，不是 provider 原文（gitee:）"
+
+
+def test_write_fallback_retry_uncertain_maps_to_504(monkeypatch):
+    """Issue #7347 优化：写请求的回落重试以 5xx/超时告终 → 504 + uncertain + request_id。
+
+    首个 403 已经「未被受理」，但重试用的是另一条凭据；它回 5xx/超时说明这次写**可能
+    已被上游受理**。若仍透出 403，客户端会以为没落地而重复提交。
+    """
+    mod = gra._provider_module(_P)
+
+    def _boom(method, url, token, body=None):
+        err = UpstreamAPIError(method, url, 403,
+                               "UN_KNOW 403 Forbidden - Unauthorized access", provider="Gitee")
+        err.retry_uncertain = True
+        err.retry_error = "UpstreamAPIError"
+        err.retry_status = 500
+        raise err
+
+    monkeypatch.setattr(mod, "request", _boom)
+    with pytest.raises(HTTPException) as ei:
+        gra._vcs_req(_P, "POST", "https://gitee.com/api/v5/repos/grape-dev/private/labels", "tok")
+
+    assert ei.value.status_code == 504
+    detail = ei.value.detail
+    assert detail["uncertain"] is True
+    assert detail["fallback_retried"] is True
+    assert detail["fallback_retry_status"] == 500
+    assert "request_id" in detail
+    assert "回读核对" in detail["message"]
+
+
+def test_read_with_retry_uncertain_flag_keeps_403(monkeypatch):
+    """读请求不带 uncertain 语义：同样的标记在 GET 上被忽略，仍是原 403。"""
+    mod = gra._provider_module(_P)
+
+    def _boom(method, url, token, body=None):
+        err = UpstreamAPIError(method, url, 403,
+                               "UN_KNOW 403 Forbidden - Unauthorized access", provider="Gitee")
+        err.retry_uncertain = True
+        err.retry_status = 500
+        raise err
+
+    monkeypatch.setattr(mod, "request", _boom)
+    with pytest.raises(HTTPException) as ei:
+        gra._vcs_req(_P, "GET", _URL, "tok")
+    assert ei.value.status_code == 403

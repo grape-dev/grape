@@ -45,6 +45,12 @@ class UpstreamAPIError(RuntimeError):
         self.status_code = int(status_code)
         self.message = message or ""
         self.provider = provider
+        # Issue #7347：PAT 403 → 同用户 OAuth 回落的结果标记（默认「未触发」）。
+        # retry_uncertain=True 表示写请求的回落重试以 5xx/超时/网络异常告终——
+        # 这次写可能已被上游受理，api 层据此按写超时契约（#1940/#2084）转 504 + uncertain。
+        self.retry_uncertain = False
+        self.retry_error = ""
+        self.retry_status = 0
         # Issue #6045：保留上游 request-id（响应头优先，其次错误文本内嵌），
         # 供 repo_archived 结构化错误与失败证据留痕使用。
         try:
@@ -478,8 +484,19 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
                     f"user={getattr(token, 'user_id', '') or '-'}")
         _audit_pat_scope_fallback(token, url, ok=False)
         _record_fallback_metric(ok=False)
-        raise UpstreamAPIError(method, url, resp.status_code, resp.text,
-                               headers=getattr(resp, "headers", None))
+        _orig = UpstreamAPIError(method, url, resp.status_code, resp.text,
+                                 headers=getattr(resp, "headers", None))
+        # 写请求的「可能已落地」：首个 403 确实表示未被受理，但重试用的是另一条凭据，
+        # 若它返回 5xx / 超时 / 网络异常，这次写**可能已被上游受理**、只是结果没回来。
+        # 此时仍对外报 403「未被受理」会诱导客户端重复提交（重复标签/重复评论），
+        # 故打 retry_uncertain 标记，由 api 层按既有写超时契约（#1940/#2084）转成
+        # 504 + uncertain + request_id + 回读指引。读请求无副作用，维持原 403 不变。
+        _fe_status = getattr(_fe, "status_code", None)
+        if str(method).upper() != "GET" and (_fe_status is None or int(_fe_status) >= 500):
+            _orig.retry_uncertain = True
+            _orig.retry_error = type(_fe).__name__
+            _orig.retry_status = _fe_status if _fe_status is not None else 0
+        raise _orig
     _audit_pat_scope_fallback(token, url, ok=True)
     _record_fallback_metric(ok=True)
     # Issue #7347：救回来的同时把「本次用了备用凭据」带上去，端点据此给用户一次提示——

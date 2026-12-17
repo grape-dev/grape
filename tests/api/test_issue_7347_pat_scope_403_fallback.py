@@ -458,3 +458,51 @@ def test_guard_chinese_unauthorized_requires_403_marker(monkeypatch):
 
     assert pat_403_fallback_token(_pat_token(), 403, "未授权，请联系管理员开通权限") == ""
     assert pat_403_fallback_token(_pat_token(), 403, "403 未授权访问") == _OAUTH
+
+
+# ---------- ⑦ 写请求回落失败的「可能已落地」语义 ----------
+
+def test_write_retry_5xx_marks_uncertain(monkeypatch):
+    """写请求：403 → 重试遇 5xx → 抛原始 403 但带 retry_uncertain 标记（可能已落地）。"""
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(500, '{"error":"boom"}')])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError) as ei:
+        rm._req("POST", "https://gitcode.com/api/v5/repos/o/r/labels", _pat_token(),
+                {"name": "bug"})
+    assert ei.value.status_code == 403, "对外仍是原始 403 语义（api 层再转 504）"
+    assert ei.value.retry_uncertain is True
+    assert ei.value.retry_status == 500
+    assert ei.value.retry_error
+
+
+def test_write_retry_timeout_marks_uncertain(monkeypatch):
+    """写请求：403 → 重试超时（无 status_code）→ 同样标记 uncertain。"""
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED),
+                          rm._requests.exceptions.Timeout("read timeout")])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError) as ei:
+        rm._req("POST", "https://gitcode.com/api/v5/repos/o/r/labels", _pat_token(),
+                {"name": "bug"})
+    assert ei.value.retry_uncertain is True
+    assert ei.value.retry_status == 0
+
+
+def test_write_retry_4xx_stays_plain_403(monkeypatch):
+    """写请求：重试也 403（4xx）→ 未被受理是确定的，不打 uncertain 标记。"""
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(403, _ACCESS_DENIED)])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError) as ei:
+        rm._req("POST", "https://gitcode.com/api/v5/repos/o/r/labels", _pat_token(),
+                {"name": "bug"})
+    assert ei.value.status_code == 403
+    assert ei.value.retry_uncertain is False
+
+
+def test_read_retry_5xx_stays_plain_403(monkeypatch):
+    """读请求无副作用：重试失败一律维持原 403，不做 uncertain 语义。"""
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(500, '{}')])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError) as ei:
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _pat_token())
+    assert ei.value.status_code == 403
+    assert ei.value.retry_uncertain is False

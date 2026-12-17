@@ -2525,6 +2525,25 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             _observe_archived(_arch_payload, source="git_repo_api",
                               repo_key=_ident, evidence=url)
             raise HTTPException(status_code=e.status_code, detail=_arch_payload)
+        # Issue #7347：写请求的回落重试以 5xx/超时/网络异常告终 —— 这次写**可能已在上游落地**。
+        # 首个 403「未被受理」不代表最终状态，若仍按 403 透出会诱导客户端重复提交（重复标签/
+        # 重复评论）。按仓库既有写超时契约（Issue #1940/#2084）转 504 + uncertain + request_id
+        # + 回读指引；读请求不带该标记、维持原 403（读无副作用）。
+        if e.status_code == 403 and getattr(e, "retry_uncertain", False) and method != "GET":
+            from src.kernel.config import request_id_var
+            _rid = request_id_var.get()
+            log.warning(f"git-repo write fallback uncertain: {method} {url.split('?', 1)[0]} "
+                        f"retry_error={getattr(e, 'retry_error', '')} "
+                        f"retry_status={getattr(e, 'retry_status', 0)}")
+            raise HTTPException(status_code=504, detail={
+                "code": 504,
+                "uncertain": True,
+                "request_id": _rid,
+                "fallback_retried": True,
+                "fallback_retry_status": getattr(e, "retry_status", 0) or 0,
+                "message": "写请求已用同一用户的备用凭据重试，落地状态不确定：先回读核对"
+                           "（如 issues comments list），已落地禁止重试；确认未落地才可用新键或原键重试",
+            })
         msg = e.message or f"{provider} API 上游错误 ({e.status_code})"
         # Issue #3397：仓库级 404 且仓登记显示写法不同 → 返回可诊断文案而非裸 404。
         if e.status_code == 404:
