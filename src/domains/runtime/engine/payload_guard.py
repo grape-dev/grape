@@ -71,6 +71,7 @@ def _decode_until_stable(s: str) -> str:
 _MULTI_SLASH_RE = re.compile(r"/{2,}")
 _DOT_SEGMENT_RE = re.compile(r"/\./")
 _PARENT_SEGMENT_RE = re.compile(r"/[^/]+/\.\./")
+_PARENT_TOKEN_RE = re.compile(r"/\.\./")
 
 
 # shell 在把词交给命令前会剥引号、展开反斜杠与引用前缀，相邻的段拼成同一个词：
@@ -193,6 +194,25 @@ def _normalize_path_forms(text: str) -> str:
         s = _DOT_SEGMENT_RE.sub("/", s)
         s = _PARENT_SEGMENT_RE.sub("/", s)
     return s
+
+
+def _normalize_constructed_path(text: str) -> str:
+    # 构造拼接串的 `..` 段来自运行期才求值的输出，其前一段不是可回退的真实目录：
+    # 丢弃 `..` 段本身而保留前一段，`/app/../configs` 才不会被折叠成 `/configs`
+    # 把敏感根藏起来。字面路径仍走 POSIX 折叠的 `_normalize_path_forms`。
+    s = _MULTI_SLASH_RE.sub("/", text)
+    prev = None
+    while prev != s:
+        prev = s
+        s = _DOT_SEGMENT_RE.sub("/", s)
+        s = _PARENT_TOKEN_RE.sub("/", s)
+    return s
+
+
+def _constructed_path_hit(text: str) -> bool:
+    # 构造候选同时按 POSIX 折叠与构造折叠判定，任一暴露敏感路径即命中（fail-closed）。
+    return (_sensitive_path_hit(text)
+            or bool(_SENSITIVE_PATH_RE.search(_normalize_constructed_path(text))))
 
 
 def _sensitive_path_hit(text: str) -> bool:
@@ -913,8 +933,10 @@ def _opaque_token_sensitive(tok: str) -> bool:
     if _SENSITIVE_ROOT_TOKEN_RE.search(tok):
         return True
     # 命令替换可能自己吐出敏感根，后面的字面段再拼接：`$(echo /app)/configs` 去掉
-    # 构造符号后是 `/app/configs`。去掉符号只用于兜底判定，不改变原词。
-    return _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", tok))
+    # 构造符号后是 `/app/configs`；同一词内的多个构造夹着 `..` 时，重建输出候选才不会
+    # 把敏感根折叠掉。构造折叠只用于兜底判定，不改变原词。
+    return (_sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", tok))
+            or _constructed_path_hit(_opaque_output_candidate(tok)))
 
 
 _OUTPUT_OPTION_RE = re.compile(r"^-{1,2}[A-Za-z0-9]")
@@ -1070,7 +1092,8 @@ def _adjacent_opaque_sensitive(tokens: list[str]) -> bool:
                for tok in tokens):
         return False
     joined = "".join(_opaque_output_candidate(tok) for tok in tokens)
-    return _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", joined))
+    return (_constructed_path_hit(joined)
+            or _sensitive_path_hit(_OPAQUE_SYNTAX_RE.sub("", joined)))
 
 
 def _opaque_sensitive_path(norm: str) -> bool:
