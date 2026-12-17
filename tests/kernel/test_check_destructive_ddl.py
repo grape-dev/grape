@@ -39,8 +39,10 @@ class TestLineClassification:
 
 class TestMainVerdict:
     def test_current_diff_passes(self, capsys):
-        """对本仓库真实基线（upstream）diff 的判定必须 PASS——覆盖多行调用/docstring/探测行。"""
-        rc = cdd.main(["check-destructive-ddl", cdd._detect_base()])
+        """对本仓库真实基线（默认分支）diff 的判定必须 PASS——覆盖多行调用/docstring/探测行。"""
+        base = cdd._detect_base()
+        assert base, "仓库默认分支不可解析"
+        rc = cdd.main(["check-destructive-ddl", "--base", base])
         out = capsys.readouterr().out
         assert rc == 0
         assert "PASS" in out or "WARN" in out
@@ -112,16 +114,42 @@ class TestClassifierFalsePositives:
         ]
         assert len(cdd._classify_added_lines(added)) == 1
 class TestBaseResolution:
-    """QA-Impt：base 解析优先级 + 不可解析时 fail-closed（退出码 2）。"""
+    """QA-Impt / #6575：base 解析优先级 + 不可解析时 fail-closed（退出码 2）。"""
 
     def test_detect_base_env_override(self, monkeypatch):
-        """CI 环境变量（目标分支）优先于 upstream/main。"""
+        """CI 目标分支优先于仓库默认分支；工位工作分支不得充当基线。"""
+        monkeypatch.delenv("GRAPE_PR_DIFF", raising=False)
+        monkeypatch.setenv("GRAPE_WORK_BRANCH", "weekly-09")
         monkeypatch.setenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "dev-branch")
         assert cdd._detect_base() == "dev-branch"
         monkeypatch.delenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME")
-        monkeypatch.setenv("GRAPE_WORK_BRANCH", "weekly-09")
-        assert cdd._detect_base() == "weekly-09"
-        monkeypatch.delenv("GRAPE_WORK_BRANCH")
+        assert cdd._detect_base() != "weekly-09"
+
+    def test_pr_base_wins_over_work_branch(self, monkeypatch):
+        """#6575 回归：PR 订阅工位（工作分支 ≠ PR base）必须以 PR base 为 diff 基线。
+
+        工位把 GRAPE_WORK_BRANCH 注入为被审 PR 的 head 分支，它与 base 可相差数千
+        提交；拿它当基线会把存量 DDL 判成本次新增，check-all 假红。
+        """
+        monkeypatch.setenv("GRAPE_WORK_BRANCH", "arch-optimization-chenyan")
+        monkeypatch.setenv("GRAPE_PR_DIFF", "9f3c2ab1d4e5f60718293a4b5c6d7e8f90a1b2c3")
+        assert cdd._detect_base() == "9f3c2ab1d4e5f60718293a4b5c6d7e8f90a1b2c3"
+
+    def test_base_flag_wins_over_pr_base(self, monkeypatch):
+        """显式 --base（及旧位置参数写法）优先于 PR base。"""
+        monkeypatch.setenv("GRAPE_PR_DIFF", "pr-base-sha")
+        assert cdd._resolve_base(["check-destructive-ddl", "--base", "origin/dev"]) == "origin/dev"
+        assert cdd._resolve_base(["check-destructive-ddl", "--base=origin/dev"]) == "origin/dev"
+        assert cdd._resolve_base(["check-destructive-ddl", "weekly-09"]) == "weekly-09"
+
+    def test_reports_base_and_commit_count(self, monkeypatch, capsys):
+        """回显实际使用的 base 与 diff 提交数，便于复核审查范围。"""
+        monkeypatch.setattr(cdd, "_added_lines", lambda base: ([], None))
+        base = cdd._detect_base() or "HEAD"
+        rc = cdd.main(["check-destructive-ddl", "--base", base])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert f"base={base}" in out and "提交数=" in out
 
     def test_unresolvable_base_fails_closed(self, capsys):
         """base 不可解析（origin 与本地均不存在）→ FAIL（退出码 2），不做 fail-open。"""
