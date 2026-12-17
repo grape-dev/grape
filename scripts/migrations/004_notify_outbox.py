@@ -57,9 +57,8 @@ _OUTBOX_STATUS_IDX = "idx_outbound_card_status_retry"
 def _ensure_status_index(conn) -> None:
     """(status, next_retry_at) 复合索引（消费者轮询扫描路径；幂等）。
 
-    幂等由 `ddl_idempotent.ensure_index` 统一承担：已存在跳过，并发撞上
-    1050/1061 同样视为已达成。建索引失败记 warning 不阻断启动（可重跑），
-    不再静默吞错（QA #1314 S6）。
+    已存在跳过，并发撞上重复对象错误码（1050/1061）同样视为已达成。
+    建索引失败记 warning 不阻断启动（可重跑），不再静默吞错（QA #1314 S6）。
     """
     from src.kernel.ddl_idempotent import ensure_index
     try:
@@ -81,12 +80,6 @@ def _load_001():
     return module
 
 
-def _columns(conn, table: str) -> list:
-    """列名列表（探列单一入口；SQLite PRAGMA / MySQL information_schema）。"""
-    from src.kernel.ddl_idempotent import column_names
-    return column_names(conn, table)
-
-
 def ensure_notify_outbox_columns(conn) -> list:
     """幂等补列；返回本次新增的列名列表（已全部存在时为空）。
 
@@ -95,9 +88,9 @@ def ensure_notify_outbox_columns(conn) -> list:
     MySQL 老版本/翻译层限制）；裸列仍失败 → raise（列缺失会让 outbox 带病运行，
     迁移可重跑，静默通过比失败更危险——QA #1314 S6）。
     """
-    from src.kernel.ddl_idempotent import is_duplicate_column_error
+    from src.kernel.ddl_safety import is_duplicate_column_error, table_columns
     _load_001().ensure_channel_tables(conn)   # 表不存在先建（幂等）
-    existing = _columns(conn, _TABLE)
+    existing = table_columns(conn, _TABLE)
     added: list = []
     for name, ddl in OUTBOX_COLUMNS:
         if name in existing:
@@ -133,8 +126,9 @@ def main() -> int:
 
     from src.domains.runtime.im.engine_wiring import _connect, default_db_path, _is_mysql_backend
     backend = "mysql" if _is_mysql_backend() else "sqlite"
+    from src.kernel.ddl_safety import table_columns
     conn = _connect(default_db_path())
-    cols_before = _columns(conn, _TABLE)
+    cols_before = table_columns(conn, _TABLE)
     missing = [c for c, _ in OUTBOX_COLUMNS if c not in cols_before]
     if args.dry_run:
         print(f"backend={backend} dry_run=True table={_TABLE}")

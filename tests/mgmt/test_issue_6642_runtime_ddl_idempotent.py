@@ -27,6 +27,9 @@ class _FakeConn:
         self.existing = existing
         self.alters = []
 
+    def cursor(self):
+        return self
+
     def execute(self, sql, params=()):
         if sql.startswith("PRAGMA table_info"):
             return _Rows([(0, c, "text", 0, "", 0) for c in self.existing])

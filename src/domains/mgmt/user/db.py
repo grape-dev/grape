@@ -853,13 +853,14 @@ def _cleanup_usage_log_retention() -> None:
 def _ensure_managed_repo_diagnostic_columns(conn) -> None:
     """幂等补托管诊断列（Issue #2126 / #6642）。
 
-    列已在位就是目标状态：先探列跳过已存在项，并发启动撞上的 1060 也按达成
-    处理，不再每轮把「列已存在」打成 WARNING；真实失败仍留痕。
+    列已在位就是目标状态：先探列跳过已存在项，探列与 ALTER 之间另一进程先补上的
+    1060 同样按达成处理；真实失败留 warning、不中断启动。
     """
-    from src.kernel.ddl_idempotent import ensure_column
+    from src.kernel.ddl_safety import ensure_column
+    c = conn.cursor()
     for _col in ("host_step", "host_error", "host_updated_at"):
         try:
-            ensure_column(conn, "managed_repos", _col, "TEXT DEFAULT ''")
+            ensure_column(c, "managed_repos", _col, "TEXT DEFAULT ''")
         except Exception as _e:
             log.warning(f"managed_repos 补充诊断列失败 col={_col}: {_e}")
 
