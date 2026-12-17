@@ -135,6 +135,34 @@ def test_qualify_sql_skips_literals_and_columns(schema_mode):
     assert kdb.qualify_sql("SELECT * FROM rt_events") == "SELECT * FROM rt_events"
 
 
+def test_qualify_sql_rewrites_create_index_on_table(schema_mode):
+    """CREATE [UNIQUE] INDEX ... ON <表名> 必须改写为前缀名。
+
+    复盘（单机 sqlite + GRAPE_SCHEMA_MODE=1 启动崩）：表名在 FROM/INTO/TABLE/TO 后
+    会被 qualify_sql 改写，唯独 `CREATE INDEX ... ON <表名>` 的 ON 后位置漏改，
+    导致 Issue #3469 的 `CREATE UNIQUE INDEX ... ON grape_accounts` 命中未加前缀的
+    裸表名（实际是 mgmt_grape_accounts）→ no such table → 启动崩。
+    """
+    kdb = schema_mode
+    assert kdb.qualify_sql(
+        "CREATE UNIQUE INDEX uq_active_email ON grape_accounts(email) "
+        "WHERE status IN (0,1,3) AND email IS NOT NULL"
+    ) == (
+        "CREATE UNIQUE INDEX uq_active_email ON mgmt_grape_accounts(email) "
+        "WHERE status IN (0,1,3) AND email IS NOT NULL"
+    )
+    assert kdb.qualify_sql(
+        "CREATE INDEX IF NOT EXISTS idx_obs_llm_task ON obs_llm_usage(task_id)"
+    ) == "CREATE INDEX IF NOT EXISTS idx_obs_llm_task ON ins_obs_llm_usage(task_id)"
+    # 未注册表不改写
+    assert kdb.qualify_sql("CREATE INDEX idx_x ON public_table(foo)") == \
+        "CREATE INDEX idx_x ON public_table(foo)"
+    # JOIN ... ON <条件> 里的 ON 后是列/条件，不是表名，绝不能误改
+    assert kdb.qualify_sql(
+        "SELECT a.x FROM agent_tasks a JOIN events e ON e.id = a.id"
+    ) == "SELECT a.x FROM rt_agent_tasks a JOIN rt_events e ON e.id = a.id"
+
+
 def test_sqlite_master_strip_anchored_prefix(schema_mode):
     """Regression: obs_alert_rules contains 'rt_' substring — must not be stripped.
 
