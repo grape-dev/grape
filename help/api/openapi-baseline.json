@@ -43934,8 +43934,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "bc02e9793",
-  "x-generated-at": "2026-12-17T02:32:12.993302+00:00",
-  "change_reason": "PR #4063 QA F1: re-baseline on the merged-dev tree (endpoint count 465)",
-  "updated_at": "2026-12-17T02:32:12.998734+00:00"
+  "x-source-commit": "b89295d8c",
+  "x-generated-at": "2026-12-17T02:56:27.949951+00:00",
+  "change_reason": "PR #4063: re-baseline after merging dev (endpoint set sync)",
+  "updated_at": "2026-12-17T02:56:27.952727+00:00"
 }

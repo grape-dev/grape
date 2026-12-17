@@ -165,10 +165,12 @@ ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"
 def _all_views_sources() -> list:
     srcs = [APP / "styles" / "bridge.css"]
     srcs += sorted(
-        p for p in APP.rglob("*.vue")
-        if "<style" in p.read_text(encoding="utf-8")
-        and p.relative_to(APP).parts[0] != "pages"
-        and p.name not in ALL_VIEWS_EXCLUDED,
+        (
+            p for p in APP.rglob("*.vue")
+            if "<style" in p.read_text(encoding="utf-8")
+            and p.relative_to(APP).parts[0] != "pages"
+            and p.name not in ALL_VIEWS_EXCLUDED
+        ),
         key=lambda p: p.relative_to(APP).as_posix(),
     )
     return srcs

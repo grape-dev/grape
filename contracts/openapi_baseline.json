@@ -42,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "PR #4063 QA F1: re-baseline on the merged-dev tree (endpoint count 465)",
-  "source_commit": "bc02e9793"
+  "change_reason": "PR #4063: re-baseline after merging dev (endpoint set sync)",
+  "source_commit": "b89295d8c"
 }
