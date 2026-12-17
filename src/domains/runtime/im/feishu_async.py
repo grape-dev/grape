@@ -24,6 +24,7 @@ from src.kernel.owner_db import db_pair
 # 单库/无 DSN 拓扑自动回落 session_manager.db，零回归。
 db, db_lock = db_pair("runtime")
 
+from src.domains.runtime.im import feishu_async_repo as _fs_repo
 from src.domains.runtime.im.lark_md import to_lark_elements
 # Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
 # ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
@@ -1123,8 +1124,7 @@ async def _disable_bot(app_id: str):
     try:
         with db_lock:
             c = db.cursor()
-            c.execute("UPDATE global_im_bot_config SET is_active=0, lease_token=NULL, lease_expires_at=NULL, lease_owner=NULL, lease_acquired_at=NULL WHERE bot_app_id=?", (app_id,))
-            if c.rowcount > 0:
+            if _fs_repo.disable_bot(c, app_id) > 0:
                 db.commit()
                 log.info(f"BotManager: disabled bot {app_id}")
     except Exception as e:
@@ -1228,11 +1228,7 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                     try:
                         with db_lock:
                             c = db.cursor()
-                            c.execute(
-                                "SELECT lease_token FROM global_im_bot_config WHERE bot_app_id=?",
-                                (ctx.app_id,),
-                            )
-                            row = c.fetchone()
+                            row = _fs_repo.select_lease_token(c, ctx.app_id)
                             db_token = row[0] if row else None
                         if db_token != ctx._lease_token:
                             log.warning(f"[{ctx.name}] lease lost during reconnect, disconnecting")
@@ -1536,12 +1532,7 @@ class BotManager:
         with db_lock:
             c = db.cursor()
             try:
-                c.execute(
-                    "SELECT im_app_id, im_app_secret FROM chat_agent_session "
-                    "WHERE im_app_id!='' AND im_app_secret!='' AND user_id IS NOT NULL "
-                    "AND user_id NOT IN ('', '0') AND (repo_key='' OR repo_key IS NULL)"
-                )
-                for cid, csec in c.fetchall():
+                for cid, csec in _fs_repo.select_user_chat_bot_secrets(c):
                     if cid and cid not in bots:
                         bots[cid] = "chat_bot"
                         secrets[cid] = csec or ""
@@ -1551,8 +1542,7 @@ class BotManager:
         # 2) global_im_bot_config 登记表（chat 兜底 + vod 全部）
         with db_lock:
             c = db.cursor()
-            c.execute("SELECT bot_app_id, bot_type FROM global_im_bot_config WHERE is_active=1")
-            rows = c.fetchall()
+            rows = _fs_repo.select_active_bot_configs(c)
 
         for bot_app_id, bot_type in rows:
             if not bot_app_id:
@@ -1563,16 +1553,14 @@ class BotManager:
                     continue
                 with db_lock:
                     c2 = db.cursor()
-                    c2.execute("SELECT im_app_secret FROM chat_agent_session WHERE im_app_id=? AND im_app_secret!='' AND (repo_key='' OR repo_key IS NULL) LIMIT 1", (bot_app_id,))
-                    srow = c2.fetchone()
+                    srow = _fs_repo.select_chat_bot_secret(c2, bot_app_id)
                 if srow and srow[0]:
                     bots[bot_app_id] = "chat_bot"
                     secrets[bot_app_id] = srow[0]
             else:
                 with db_lock:
                     c2 = db.cursor()
-                    c2.execute("SELECT im_app_secret FROM devops_agent_session WHERE im_app_id=? AND im_app_secret!='' LIMIT 1", (bot_app_id,))
-                    srow = c2.fetchone()
+                    srow = _fs_repo.select_devops_bot_secret(c2, bot_app_id)
                 if srow and srow[0]:
                     bots[bot_app_id] = bot_type
                     secrets[bot_app_id] = srow[0]
@@ -1580,12 +1568,8 @@ class BotManager:
         for bot_app_id, bot_type in bots.items():
             with db_lock:
                 c = db.cursor()
-                c.execute("SELECT bot_app_id FROM global_im_bot_config WHERE bot_app_id=?", (bot_app_id,))
-                if not c.fetchone():
-                    c.execute(
-                        "INSERT OR IGNORE INTO global_im_bot_config (bot_app_id, bot_type, is_active) VALUES (?, ?, 1)",
-                        (bot_app_id, bot_type),
-                    )
+                if not _fs_repo.select_bot_config(c, bot_app_id):
+                    _fs_repo.insert_bot_config(c, bot_app_id, bot_type)
                     db.commit()
 
         if self._lease_store:

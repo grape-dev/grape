@@ -42,6 +42,7 @@ from src.kernel.config import log, WORKSPACE_DIR
 
 # 纯读游标：三库自有 DSN 下走独立连接，不陪跑进程级 db_lock（见 db_read.py 说明）。
 from src.domains.runtime.db_read import runtime_read
+from src.domains.runtime import issues_center_repo as _issue_repo
 
 from src.kernel import task_conversation_metrics
 from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
@@ -2049,17 +2050,13 @@ def _read_issue_status(repo_key: str, issue_number: int, c=None) -> str:
     传入 ``c`` 时复用调用方游标（调用方须已持 ``db_lock``），用于同一事务内的读取/写后复读；
     不传则自取锁与游标。
     """
-    _sql = "SELECT status FROM issue WHERE repo_key=? AND issue_number=?"
-    _args = (repo_key, issue_number)
     try:
         if c is not None:
-            c.execute(_sql, _args)
-            _r = c.fetchone()
+            _r = _issue_repo.select_issue_status(c, repo_key, issue_number)
             return issue_status_text(_r[0] if _r else "")
         with db_lock:
             _cur = _rt_db.cursor()
-            _cur.execute(_sql, _args)
-            _r = _cur.fetchone()
+            _r = _issue_repo.select_issue_status(_cur, repo_key, issue_number)
         return issue_status_text(_r[0] if _r else "")
     except Exception as _e:
         log.warning(f"read issue status failed {repo_key}/#{issue_number}: {_e}")
@@ -2080,8 +2077,7 @@ def read_issue_row_by_id(issue_id) -> tuple:
     try:
         with db_lock:
             c = _rt_db.cursor()
-            c.execute("SELECT stage, status FROM issue WHERE id=?", (issue_id,))
-            _r = c.fetchone()
+            _r = _issue_repo.select_issue_stage_status_by_id(c, issue_id)
         if not _r:
             return (False, "", "")
         return (True, (_r[0] or ""), issue_status_text(_r[1]))
@@ -3184,23 +3180,13 @@ def _get_issue_title(repo_key: str, issue_number: int) -> str:
     with db_lock:
         c = _rt_db.cursor()
         try:
-            c.execute(
-                "SELECT title FROM events WHERE repo_key=? AND issue_id=? AND title!='' "
-                "ORDER BY seq DESC LIMIT 1",
-                (repo_key, f"#{issue_number}")
-            )
-            row = c.fetchone()
+            row = _issue_repo.select_latest_event_title(c, repo_key, f"#{issue_number}")
             if row:
                 t = row[0] or ""
                 if not _is_placeholder(t):
                     return t
             # payload 兜底：从 issue_opened 事件的 payload 中提取真实标题
-            c.execute(
-                "SELECT payload FROM events WHERE repo_key=? AND issue_id=? AND event_type='issue_opened' "
-                "ORDER BY seq ASC LIMIT 1",
-                (repo_key, f"#{issue_number}")
-            )
-            prow = c.fetchone()
+            prow = _issue_repo.select_issue_opened_payload(c, repo_key, f"#{issue_number}")
             if prow:
                 import json as _json
                 try:
@@ -3527,9 +3513,7 @@ def _issue_status_by_tag(repo_key: str, issue_id: str) -> str:
             return ""
         with db_lock:
             c = db.cursor()
-            c.execute("SELECT status FROM issue WHERE repo_key=? AND issue_number=?",
-                      (repo_key, _num))
-            row = c.fetchone()
+            row = _issue_repo.select_issue_status_by_tag(c, repo_key, _num)
         return (row[0] if row else "") or ""
     except Exception:
         return ""
@@ -5499,17 +5483,14 @@ def _insert_external_sync_row(*, repo_key: str, owner: str, repo: str, provider:
     _now = _external_sync_now()
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            f"INSERT INTO {_ISSUE_EXTERNAL_SYNC_TABLE} "
-            "(id, repo_key, owner, repo, provider, preassigned_number, issue_number, "
-            " title, body, assignee, creator, scene_id, scene_name, trigger_pipeline, "
-            " status, attempts, next_retry_at, last_error, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'',?,?)",
-            (_id, repo_key, owner, repo, provider, preassigned_number, "",
-             title, body_text, assignee, creator, scene_id, scene_name,
-             1 if trigger_pipeline else 0,
-             _external_sync_stamp(_now), _external_sync_stamp(_now)),
-        )
+        _issue_repo.insert_external_sync_row(
+            c, _ISSUE_EXTERNAL_SYNC_TABLE,
+            row_id=_id, repo_key=repo_key, owner=owner, repo=repo, provider=provider,
+            preassigned_number=preassigned_number, issue_number="",
+            title=title, body=body_text, assignee=assignee, creator=creator,
+            scene_id=scene_id, scene_name=scene_name,
+            trigger_pipeline=trigger_pipeline,
+            created_at=_external_sync_stamp(_now), updated_at=_external_sync_stamp(_now))
         _rt_db.commit()
     return _id
 
@@ -5521,24 +5502,13 @@ def _claim_external_sync_rows(limit: int = 10, now: float | None = None) -> list
     _claimed: list[dict] = []
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            f"SELECT * FROM {_ISSUE_EXTERNAL_SYNC_TABLE} "
-            "WHERE status IN ('pending','failed') AND next_retry_at<=? "
-            "ORDER BY created_at ASC, id ASC LIMIT ?", (_now, int(limit)))
-        _cols = [d[0] for d in (c.description or [])]
-        _rows = []
-        while True:
-            _r = c.fetchone()
-            if not _r:
-                break
-            _rows.append(_r)
+        _cols, _rows = _issue_repo.select_claimable_external_sync_rows(
+            c, _ISSUE_EXTERNAL_SYNC_TABLE, _now, limit)
         for _r in _rows:
             _row = dict(zip(_cols, _r))
-            c.execute(
-                f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='syncing', updated_at=? "
-                "WHERE id=? AND status IN ('pending','failed')",
-                (_external_sync_stamp(_now), _row["id"]))
-            if c.rowcount:
+            if _issue_repo.mark_external_sync_syncing(
+                    c, _ISSUE_EXTERNAL_SYNC_TABLE,
+                    _external_sync_stamp(_now), _row["id"]):
                 _row["status"] = "syncing"
                 _claimed.append(_row)
         _rt_db.commit()
@@ -5552,11 +5522,10 @@ def _fail_external_sync_row(row: dict, last_error: str, now: float | None = None
     _next = _now + _external_sync_backoff_sec(_attempts)
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='failed', attempts=?, "
-            "next_retry_at=?, last_error=?, updated_at=? WHERE id=?",
-            (_attempts, _next, str(last_error)[:500], _external_sync_stamp(_now),
-             row["id"]))
+        _issue_repo.mark_external_sync_failed(
+            c, _ISSUE_EXTERNAL_SYNC_TABLE,
+            _attempts, _next, str(last_error)[:500],
+            _external_sync_stamp(_now), row["id"])
         _rt_db.commit()
     log.warning(f"issue_external_sync: row {row['id']} failed (attempts={_attempts}, "
                 f"retry_in={int(_next - _now)}s): {str(last_error)[:160]}")
@@ -5585,10 +5554,9 @@ def _finish_external_sync_row(row: dict, actual_number, now: float | None = None
     _no_dispatch = not bool(int(row.get("trigger_pipeline", 1)))
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='synced', issue_number=?, "
-            "attempts=attempts+1, last_error='', updated_at=? WHERE id=?",
-            (str(_actual), _external_sync_stamp(_now), row["id"]))
+        _issue_repo.mark_external_sync_synced(
+            c, _ISSUE_EXTERNAL_SYNC_TABLE,
+            str(_actual), _external_sync_stamp(_now), row["id"])
         _rt_db.commit()
     # 本地卡键迁移：新建单号建档（幂等）
     try:
@@ -5715,10 +5683,8 @@ def retry_failed_issue_sync(now: float | None = None) -> int:
     _now = _external_sync_now() if now is None else now
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            f"UPDATE {_ISSUE_EXTERNAL_SYNC_TABLE} SET status='pending', next_retry_at=0, "
-            "updated_at=? WHERE status='failed'", (_external_sync_stamp(_now),))
-        _n = c.rowcount or 0
+        _n = _issue_repo.reset_failed_external_sync(
+            c, _ISSUE_EXTERNAL_SYNC_TABLE, _external_sync_stamp(_now))
         _rt_db.commit()
     return int(_n)
 
@@ -5747,14 +5713,8 @@ def get_external_sync_status(repo_key: str, issue_number) -> dict | None:
             return None
         with db_lock:
             c = _rt_db.cursor()
-            c.execute(
-                f"SELECT status, preassigned_number, issue_number, attempts, "
-                f"next_retry_at, last_error, created_at, updated_at "
-                f"FROM {_ISSUE_EXTERNAL_SYNC_TABLE} "
-                "WHERE repo_key=? AND (preassigned_number=? OR issue_number=?) "
-                "ORDER BY updated_at DESC LIMIT 1",
-                (repo_key, _num, _num))
-            _r = c.fetchone()
+            _r = _issue_repo.select_external_sync_status(
+                c, _ISSUE_EXTERNAL_SYNC_TABLE, repo_key, _num)
         if not _r:
             return None
         return {
@@ -8065,8 +8025,7 @@ def _get_task_issue_info(task_id: int) -> tuple[str, int, str] | None:
     """从 tasks 表取 repo_key + issue_number + conversation_id（关联 agent_tasks 的键）。"""
     with db_lock:
         c = _rt_db.cursor()
-        c.execute("SELECT repo_key, issue_number, conversation_id FROM issue WHERE id=?", (task_id,))
-        row = c.fetchone()
+        row = _issue_repo.select_task_issue_info(c, task_id)
     if not row:
         return None
     return row[0], row[1], row[2] or ""
@@ -8085,10 +8044,7 @@ def _find_agent_task_ids(repo_key: str, issue_number) -> list[str]:
         iid = "#" + iid
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            "SELECT id FROM agent_tasks WHERE repo_key=? AND issue_id=? ORDER BY created_at DESC",
-            (rk, iid))
-        return [r[0] for r in c.fetchall()]
+        return _issue_repo.select_agent_task_ids(c, rk, iid)
 
 def _build_assignee_filter(assignees: str, clauses: list, params: list):
     """将逗号分隔的 assignees 转成 SQL 过滤（单值 =? / 多值 IN），就地追加到 clauses/params。"""
