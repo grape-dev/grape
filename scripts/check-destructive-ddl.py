@@ -6,19 +6,16 @@ _cleanup 声明块内——即满足以下任一：
   a) 出现在 `_destructive_ddl(...)` 调用的参数行内（唯一入口）；
   b) 出现在 kind="cleanup" 的注册表声明行附近（register_migration(..., "cleanup", ...)）。
 
-检查范围：`git diff origin/<base>...HEAD` 中 src/api/db_setup.py 与 scripts/migrations/*.py 的**新增行**
-（禁止全历史扫描——历史内联语句是 legacy-stamp 打包内容，不在本次整改范围）。
+检查范围：`git diff <base>...HEAD` 中 src/api/db_setup.py 与 scripts/migrations/*.py 的**新增行**
+（`<base>` 可为分支名、远端引用或 SHA；禁止全历史扫描——历史内联语句是 legacy-stamp
+打包内容，不在本次整改范围）。
 
 base 解析（#6575）：
-  1. 显式入参 `--base <ref/sha>`（或首个位置参数；CI / PR 门禁应以被审 PR 的
-     base.sha 或 base.ref 显式传入）；
-  2. `GRAPE_PR_DIFF`——PR 订阅工位注入的被审 PR base sha（与 check-doc-redaction /
-     check_change_size / check_metric_collectable 同一口径）；
+  1. 显式入参 `--base <ref/sha>`（或首个位置参数）；`--base-source` 标注来源标签；
+  2. `GRAPE_PR_DIFF`——被审 PR 的 base sha；
   3. CI 目标分支环境变量 CI_MERGE_REQUEST_TARGET_BRANCH_NAME / GITHUB_BASE_REF；
   4. 仓库默认分支（origin/HEAD 指向，缺失时探测 origin/dev|main|master）。
-  `GRAPE_WORK_BRANCH` 是工位工作分支、不是被审 PR 的 base——PR 订阅工位把它注入为
-  PR head 分支时，工作分支与 base 可相差数千提交，拿它当 diff 基线会把存量改动判成
-  本次新增的危险 DDL，check-all 假红（#6575）。
+  `GRAPE_WORK_BRANCH` 是工位工作分支，不是被审 PR 的 base，不作 diff 基线。
   base 不可解析（无显式入参、无上述环境变量、默认分支探测失败，或所有候选引用
   均不存在）→ **FAIL（退出码 2）**，不允许 fail-open 放行（否则非法 DDL 静默通过 CI）。
 
@@ -168,36 +165,51 @@ def _repo_default_branch() -> str:
     return ""
 
 
-def _detect_base() -> str:
-    """解析 diff 基线（不含显式入参）：PR base > CI 目标分支 > 仓库默认分支。
+def _detect_base():
+    """解析 diff 基线及来源：PR base > CI 目标分支 > 仓库默认分支。
 
-    刻意不读 GRAPE_WORK_BRANCH：它是工位工作分支，与 PR base 不一致时会把两者之间的
-    存量改动算成本次新增（#6575）。
+    返回 (base, source)，source ∈ {pr_metadata, default_branch}。
+    不读 GRAPE_WORK_BRANCH：它是工位工作分支，不是被审 PR 的 base。
     """
     pr_base = os.environ.get("GRAPE_PR_DIFF", "").strip()
     if pr_base:
-        return pr_base
+        return pr_base, "pr_metadata"
     for env_name in ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GITHUB_BASE_REF"):
         val = os.environ.get(env_name, "").strip()
         if val and val != "HEAD":
-            return val
-    return _repo_default_branch()
+            return val, "pr_metadata"
+    return _repo_default_branch(), "default_branch"
 
 
-def _explicit_base(argv) -> str:
-    """显式基线：`--base <ref>` / `--base=<ref>`，否则首个位置参数（旧用法）。"""
+def _explicit_base(argv):
+    """显式基线：`--base <ref>` / `--base=<ref>`，否则首个位置参数（旧用法）。
+
+    返回 (base, source)：`--base-source` 可覆盖来源标签，缺省 `cli`。
+    """
     args = list(argv[1:])
+    base = ""
+    source = "cli"
     for i, arg in enumerate(args):
         if arg == "--base":
-            return args[i + 1].strip() if i + 1 < len(args) else ""
-        if arg.startswith("--base="):
-            return arg.split("=", 1)[1].strip()
-    positional = [a for a in args if not a.startswith("-")]
-    return positional[0].strip() if positional else ""
+            base = args[i + 1].strip() if i + 1 < len(args) else ""
+        elif arg.startswith("--base="):
+            base = arg.split("=", 1)[1].strip()
+        elif arg == "--base-source":
+            source = args[i + 1].strip() if i + 1 < len(args) else source
+        elif arg.startswith("--base-source="):
+            source = arg.split("=", 1)[1].strip()
+    if not base:
+        positional = [a for a in args if not a.startswith("-")]
+        base = positional[0].strip() if positional else ""
+    return base, source
 
 
-def _resolve_base(argv) -> str:
-    return _explicit_base(argv) or _detect_base()
+def _resolve_base(argv):
+    """返回 (base, source)；显式入参优先，缺省自动探测。"""
+    base, source = _explicit_base(argv)
+    if base:
+        return base, source
+    return _detect_base()
 
 
 def _diff_ref_candidates(base: str) -> list:
@@ -209,10 +221,11 @@ def _diff_ref_candidates(base: str) -> list:
 
 def _diff_ref(base: str):
     """返回实际可用的 diff 引用；全部候选不存在时返回 (None, error)。"""
-    for ref in _diff_ref_candidates(base):
+    candidates = _diff_ref_candidates(base)
+    for ref in candidates:
         if _ref_exists(ref):
             return ref, None
-    return None, (f"无法 diff base={base}（{' / '.join(_diff_ref_candidates(base))} 均不存在）。"
+    return None, (f"无法 diff base={base}（{' / '.join(candidates)} 均不存在）。"
                   f"PR 门禁必须传入被审 PR 的 base（--base <base.sha|base.ref> / "
                   f"GRAPE_PR_DIFF / CI 目标分支），base 不可解析按 FAIL 处理，不做 fail-open。")
 
@@ -247,16 +260,26 @@ def _added_lines(base: str):
 
 
 def _commit_count(base: str) -> int:
-    """base..HEAD 的提交数（复核 diff 范围是否为审查范围内的增量）；不可计算返回 -1。"""
-    for ref in _diff_ref_candidates(base):
-        rc, out = _git("rev-list", "--count", f"{ref}..HEAD")
-        if rc == 0 and out.strip():
-            return int(out.strip())
+    """`base...HEAD` 变更集（merge-base(base, HEAD)..HEAD）的提交数；不可计算返回 -1。
+
+    与 `_added_lines` 的 `base...HEAD` diff 口径一致：计入的是 merge-base 之后
+    HEAD 独有的提交，即 diff 实际覆盖的增量——不是 `base..HEAD`（base 非 HEAD 祖先
+    时会多算 base 侧提交），也不是 `base...HEAD`（对称差会算入 base 侧独有提交）。
+    """
+    ref, err = _diff_ref(base)
+    if err:
+        return -1
+    rc, mb = _git("merge-base", ref, "HEAD")
+    if rc != 0 or not mb.strip():
+        return -1
+    rc, out = _git("rev-list", "--count", f"{mb.strip()}..HEAD")
+    if rc == 0 and out.strip():
+        return int(out.strip())
     return -1
 
 
 def main(argv):
-    base = _resolve_base(argv)
+    base, source = _resolve_base(argv)
     if not base:
         print("[check-destructive-ddl] FAIL：无法确定 diff 基线（未给 --base，"
               "GRAPE_PR_DIFF / CI 目标分支 / 仓库默认分支均缺失）。"
@@ -266,12 +289,12 @@ def main(argv):
     if err:
         print(f"[check-destructive-ddl] FAIL：{err}")
         return 2
-    # 回显实际使用的 base 与 diff 提交数：基线取错时 review 侧一眼可辨（#6575）
+    # 回显实际使用的 base、来源与 diff 变更集提交数：基线取错时 review 侧一眼可辨（#6575）
     count = _commit_count(base)
-    print(f"[check-destructive-ddl] INFO：diff 基线 base={base}，base..HEAD 提交数="
-          f"{count if count >= 0 else '不可计算'}")
+    print(f"[check-destructive-ddl] INFO：diff 基线 base={base}（来源 {source}），"
+          f"base...HEAD 变更集提交数={count if count >= 0 else '不可计算'}")
     if not added:
-        print(f"[check-destructive-ddl] PASS（base={base}，无新增行）")
+        print(f"[check-destructive-ddl] PASS（base={base}，来源 {source}，无新增行）")
         return 0
 
     # QA 复审 M-2：scripts/migrations/ 是一次性迁移脚本——受控通道（常量驱动的
@@ -306,7 +329,7 @@ def main(argv):
         print("修复方式：改经 _destructive_ddl(c, <ddl>, kind_hint=\"cleanup\") 执行，"
               "或以 register_migration(..., kind=\"cleanup\", ...) 登记。")
         return 1
-    print(f"[check-destructive-ddl] PASS（base={base}，新增危险 DDL 均已收口）")
+    print(f"[check-destructive-ddl] PASS（base={base}，来源 {source}，新增危险 DDL 均已收口）")
     return 0
 
 

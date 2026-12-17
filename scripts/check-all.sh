@@ -48,12 +48,25 @@ echo "=== Running all contract checks ==="
 "$PY" scripts/check_change_size.py --warn || exit 1
 "$PY" scripts/check_metric_collectable.py --warn || exit 1
 # Issue #536：危险 DDL 卡点——db_setup.py 新增 DROP/RENAME/MODIFY COLUMN 必须收口
-# Issue #6575：diff 基线必须是被审 PR 的 base，不是工位工作分支 GRAPE_WORK_BRANCH
-# （PR 订阅工位的 head 分支与 PR base 可相差数千提交，会把存量改动判成本次新增）。
-# PR 上下文以 GRAPE_PR_DIFF=<pulls get 的 base.sha> 显式传入；无 PR 上下文时由脚本
-# 回退仓库默认分支。
-if [ -n "${GRAPE_PR_DIFF:-}" ]; then
-  "$PY" scripts/check-destructive-ddl.py --base "$GRAPE_PR_DIFF" || exit 1
+# Issue #6575：diff 基线取被审 PR 的 base，不得用工位工作分支。来源优先级：
+# 显式 GRAPE_PR_DIFF > pulls get 的 base.sha（缺则 base.ref）> 脚本回退仓库默认分支。
+DDL_BASE="${GRAPE_PR_DIFF:-}"
+DDL_BASE_SOURCE=pr_metadata
+if [ -z "$DDL_BASE" ]; then
+  _pr="${PR_NUMBER:-${GRAPE_PR_NUMBER:-}}"
+  _owner="${REPO_OWNER:-${REPO_FULL_NAME%%/*}}"
+  _repo="${REPO_NAME:-${REPO_FULL_NAME#*/}}"
+  _grape="${GRAPE_CLI_BIN:-grape}"
+  if [ -n "$_pr" ] && [ -n "$_owner" ] && [ -n "$_repo" ] \
+     && command -v "$_grape" >/dev/null 2>&1; then
+    DDL_BASE="$("$_grape" git-repo pulls get --owner "$_owner" --repo "$_repo" \
+      --number "$_pr" --json-out 2>/dev/null \
+      | "$PY" -c 'import sys,json; b=json.load(sys.stdin).get("base") or {}; print((b.get("sha") or b.get("ref") or "").strip())' 2>/dev/null)"
+  fi
+  [ -n "$DDL_BASE" ] || DDL_BASE_SOURCE=default_branch
+fi
+if [ -n "$DDL_BASE" ]; then
+  "$PY" scripts/check-destructive-ddl.py --base "$DDL_BASE" --base-source "$DDL_BASE_SOURCE" || exit 1
 else
   "$PY" scripts/check-destructive-ddl.py || exit 1
 fi
