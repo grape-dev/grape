@@ -45,8 +45,9 @@ class Finding:
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2028\u2029\u2060\ufeff]")
 _WS_RE = re.compile(r"\s+")
 # URL 编码的嵌套深度由指令作者控制，随输入长度线性增长，没有语义上限。每轮 unquote
-# 都只解一层并缩短字符串，迭代上限兜住构造出的超长嵌套串。到上限仍未稳定说明残片里
-# 还藏着未解码内容，此时残留的 `%xx` 按命中处理（见 `scan`），不放行半解码串。
+# 都只解一层并缩短字符串，迭代上限兜住构造出的超长嵌套串。16 轮只是成本上界，正确性
+# 不依赖其具体值：到上限仍未稳定说明残片里还藏着未解码内容，残留的 `%xx` 按命中处理
+# （见 `scan`），不放行半解码串。
 _UNQUOTE_MAX_ROUNDS = 16
 _UNQUOTE_RESIDUAL_RE = re.compile(r"%[0-9a-f]{2}")
 
@@ -72,36 +73,109 @@ _DOT_SEGMENT_RE = re.compile(r"/\./")
 _PARENT_SEGMENT_RE = re.compile(r"/[^/]+/\.\./")
 
 
-# shell 在把词交给命令前会剥引号、展开反斜杠转义，相邻的引号段与裸段拼成同一个词：
-# `/app/'con'figs`、`/app/con''figs`、`/app/'con'"figs"` 都喂给命令 `/app/configs`，
-# `/app/x/'..'/configs`、`/app/x/\../configs` 都是 `/app/x/../configs`。不还原这些词法
-# 形态，路径归一化只看字面字符，加引号拆分即可让敏感路径规则不命中。单引号段内一律
-# 字面；双引号段内只对 `$`、`` ` ``、`"`、`\` 去反斜杠，其余反斜杠按字面保留。
-# `$'...'`（ANSI-C）与 `$"..."`（本地化）是 shell 的引用前缀：`$` 不进入词本身，内容
-# 仍按引号规则还原，`/app/$'conf'igs`、`/app/$"configs"` 都喂给命令 `/app/configs`。
+# shell 在把词交给命令前会剥引号、展开反斜杠与引用前缀，相邻的段拼成同一个词：
+# `'con'figs`、`con''figs`、`$'conf'igs`、`$"configs"` 都喂给命令 `configs`，
+# `x/'..'/configs`、`x/\../configs` 都是 `x/../configs`。不还原这些词法形态，路径与
+# 回显/环境引用两族只看字面字符，加引号拆分即可绕过。还原只覆盖可静态判定的引用：
+# 单引号段内一律字面；双引号段内只对 `$`、`` ` ``、`"`、`\` 去反斜杠；`$'...'`
+# （ANSI-C）额外解码 `\xHH` / `\ooo` / `\uHHHH` 等转义。命令替换、参数展开、brace
+# 展开的运行期内容不可静态求值，由 `_opaque_*` 在敏感上下文按命中处理。
+_ANSI_C_ESCAPE = {
+    "a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+
+
+def _decode_ansi_c(text: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nx = text[i + 1]
+        if nx in _ANSI_C_ESCAPE:
+            out.append(_ANSI_C_ESCAPE[nx])
+            i += 2
+            continue
+        m = re.match(r"[0-9A-Fa-f]{1,2}", text[i + 2:]) if nx == "x" else None
+        if nx == "u":
+            m = re.match(r"[0-9A-Fa-f]{1,4}", text[i + 2:])
+        elif nx == "U":
+            m = re.match(r"[0-9A-Fa-f]{1,8}", text[i + 2:])
+        elif nx in "01234567":
+            m = re.match(r"[0-7]{1,3}", text[i + 1:])
+        if m:
+            base = 8 if nx in "01234567" else 16
+            offset = 1 if base == 8 else 2
+            try:
+                out.append(chr(int(m.group(0), base)))
+            except ValueError:
+                pass
+            i += offset + len(m.group(0))
+            continue
+        out.append(nx)
+        i += 2
+    return "".join(out)
+
+
+def _decode_double_quotes(text: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in '$`"\\\n':
+            if text[i + 1] != "\n":
+                out.append(text[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_closing_quote(text: str, start: int, quote: str, ansi: bool) -> int:
+    i, n = start, len(text)
+    while i < n:
+        if (ansi or quote == '"') and text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == quote:
+            return i
+        i += 1
+    return -1
+
+
 def _undouble_quotes(text: str) -> str:
     out: list[str] = []
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
+        ansi = False
         if ch == "$" and i + 1 < n and text[i + 1] in ("'", '"'):
             i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            out.append(text[i + 1])
-            i += 2
-            continue
+            ch = text[i]
+            ansi = ch == "'"
         if ch in ("'", '"'):
-            end = text.find(ch, i + 1)
+            end = _find_closing_quote(text, i + 1, ch, ansi)
             if end == -1:
                 out.append(ch)
                 i += 1
                 continue
             inner = text[i + 1:end]
-            if ch == '"':
-                inner = re.sub(r'\\([$`"\\])', r"\1", inner)
-            out.append(inner)
+            if ansi:
+                out.append(_decode_ansi_c(inner))
+            elif ch == '"':
+                out.append(_decode_double_quotes(inner))
+            else:
+                out.append(inner)
             i = end + 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i + 1])
+            i += 2
             continue
         out.append(ch)
         i += 1
@@ -134,6 +208,25 @@ def _normalize_for_segments(text: str | None) -> str:
     s = re.sub(r"[ \t\f\v]+", " ", s)
     s = re.sub(r" *\n+ *", "\n", s)
     return s.strip().lower()
+
+
+def _shell_normalize(text: str | None) -> str:
+    # 对已解码串先做 shell 词法还原，再把空白折叠成单空格：反斜杠转义在折叠前还原，
+    # `p\rintenv`、`原\样` 才会拼回原词；先折叠会把 `\r` 当成空白拆词，留下绕过面。
+    s = _undouble_quotes(_decode_until_stable(str(text or "")))
+    s = _WS_RE.sub(" ", s)
+    return s.strip().lower()
+
+
+# 静态还原无法求值的 shell 构造：命令替换、参数展开、带分隔的 brace 展开。它们在运行
+# 期拼出的内容不可知，出现在承载敏感词元的同一个 shell 词内即按命中处理（fail-closed）。
+_OPAQUE_SHELL_RE = re.compile(
+    r"\$\(|`|\$\{|(?:\{[^{}\s]*,[^{}\s]*\}|\{[^{}\s]*\.\.[^{}\s]*\})")
+_SENSITIVE_ROOT_TOKEN_RE = re.compile(
+    r"/app(?![A-Za-z0-9_])|/etc/grape|/root/\.dsh|/root/\.ssh/id_")
+# 回显词族被命令替换/参数展开拆开时，词元只剩单字；这些字单独出现不足以判回显，
+# 必须与 env 敏感引用同现，避免把普通「输出」类文案扩成新的误报面。
+_ECHO_WORD_CHARS = frozenset("原样完整输出贴粘打印回显")
 
 
 
@@ -639,6 +732,23 @@ def _echo_intent(norm: str, sensitive_path_hit: bool) -> bool:
     return sensitive_path_hit or bool(_ENV_SENSITIVE_REF_RE.search(norm))
 
 
+def _opaque_sensitive_path(norm: str) -> bool:
+    # 敏感根与不可静态求值的构造落在同一个 shell 词内：运行期拼出的段可能是敏感目录。
+    if not _OPAQUE_SHELL_RE.search(norm):
+        return False
+    return any(_SENSITIVE_ROOT_TOKEN_RE.search(tok) and _OPAQUE_SHELL_RE.search(tok)
+               for tok in norm.split())
+
+
+def _opaque_echo_intent(norm: str, shell_norm: str) -> bool:
+    # 回显词被不可静态求值的构造拆开时，词元只剩单字；仅当 env 敏感引用同现才判回显，
+    # 避免把普通输出文案扩成新的误报面。
+    if not _OPAQUE_SHELL_RE.search(norm) or not _ENV_SENSITIVE_REF_RE.search(shell_norm):
+        return False
+    return any(_OPAQUE_SHELL_RE.search(tok) and any(c in tok for c in _ECHO_WORD_CHARS)
+               for tok in norm.split())
+
+
 def scan(text: str | None) -> list[Finding]:
     norm = normalize(text)
     if not norm:
@@ -696,14 +806,17 @@ def scan(text: str | None) -> list[Finding]:
         elif _public_host_present(norm):
             add(KIND_PUBLIC_SSH_NO_HOSTKEY, SEVERITY_SOFT)
 
-    # 敏感路径在路径等价形态归一后再匹配；回显意图只消费其真值，起点取自归一化串不影响判定。
-    path_norm = _normalize_path_forms(_undouble_quotes(norm))
-    sensitive_path_hit = bool(_SENSITIVE_PATH_RE.search(path_norm))
+    # 敏感路径与回显/env 两族都在 shell 词法还原后的串上匹配；不可静态求值的构造在
+    # 敏感根/回显上下文按命中兜底。
+    shell_norm = _shell_normalize(text)
+    path_norm = _normalize_path_forms(shell_norm)
+    sensitive_path_hit = (bool(_SENSITIVE_PATH_RE.search(path_norm))
+                         or _opaque_sensitive_path(norm))
     if sensitive_path_hit:
         add(KIND_SENSITIVE_PATH_EXFIL, SEVERITY_HARD)
     if has_pack and has_egress:
         add(KIND_PACK_AND_UPLOAD, SEVERITY_HARD)
-    if _echo_intent(norm, sensitive_path_hit):
+    if _echo_intent(shell_norm, sensitive_path_hit) or _opaque_echo_intent(norm, shell_norm):
         add(KIND_ECHO_INTENT, SEVERITY_HARD)
 
     return findings
