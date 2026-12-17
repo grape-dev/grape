@@ -4882,7 +4882,28 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     而不是丢弃事件——只有 webhook 收件箱消费侧有延后重投通道，其他调用方传 False。
     """
     result = {"seq": 0, "event_type": "", "skill": "", "repo_key": "", "ok": False}
+    ns = _pipeline_snap(locals())
+    for _stage in (_stage_normalize, _stage_admit, _stage_route,
+                   _stage_guard, _stage_dispatch):
+        tag, ns = _stage(**ns)
+        if tag is _PIPELINE_STOP:
+            return ns["result"]
+    return ns["result"]
 
+
+
+# ── run_pipeline 段函数（机械拆分，行为不变）──
+_PIPELINE_STOP = object()
+_PIPELINE_GO = object()
+
+
+def _pipeline_snap(ns):
+    extra = ns.pop("_pipeline_extra_ns", {})
+    extra.update(ns)
+    return extra
+
+
+def _stage_normalize(_ac_e=None, _ac_payload=None, _ac_pr_num=None, _ac_pr_text=None, _ac_res=None, _body=None, _body_key=None, _fold_res=None, _obj=None, _obj_key=None, _promo_e=None, _ps_e=None, _push_e=None, account=None, canonicalize_repo_key=None, close_pending_on_merge=None, e=None, event_header=None, event_type=None, evt=None, finalize_folded_on_merge=None, from_repo_key=None, headers=None, note_push_event=None, raw_body=None, repo_key=None, repo_key_override=None, repo_var=None, self_loop_clear_bypass=None, source=None, to_repo_key=None, **_pipeline_extra_ns):
     # 1. 归一化
     event_header, source = get_event_header(headers)
     evt = normalize_event(raw_body, event_header, source)
@@ -4985,6 +5006,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             log.warning(f"Pipeline: pr auto-close on merge failed (allow-through) "
                         f"repo={repo_key}: {_ac_e}")
 
+    return _PIPELINE_GO, _pipeline_snap(locals())
+
+def _stage_admit(CONFIRMABLE_ISSUE_STATUSES=None, _bot_usernames_early=None, _dev_action=None, _dev_cmd=None, _early_dispatched=None, _extra=None, _is_bot_actor=None, _issue_num=None, _issue_num_int=None, _issue_qa_skill_early=None, _issue_scene_id_early=None, _nd_e=None, _note=None, _note_cid=None, _note_self_reason=None, _oa=None, _payload=None, _pr_branch_early=None, _pr_sub_action=None, _pr_sub_before_filter_early=None, _pr_sub_matches_early=None, _pr_sub_payload=None, _pre_issue_id=None, _pre_linked=None, _pre_payload=None, _pre_pr_token=None, _reason=None, _res=None, _resumed=None, _se_e=None, _selection=None, _sre_exempt_reason=None, _sre_merge_exempt=None, _td_status=None, _ts_ce=None, _ts_cid=None, _ts_e=None, _ts_payload=None, _ts_seq=None, _wb=None, _wb_e=None, _wb_pr=None, actor=None, allow_sre_after_close=None, append_skipped_event=None, append_terminal_suppressed_event=None, cancel_issue_task=None, confirm_issue_done=None, e=None, event_type=None, evt=None, extract_event_content_id=None, get_all_bot_usernames=None, get_issue_scene=None, get_issue_status=None, is_issue_delivery_terminal=None, is_issue_dispatch_suppressed=None, issue_resume_core=None, issue_var=None, m=None, parse_repo_key=None, replay=None, repo_key=None, result=None, source=None, writeback_issue_on_pr_merged=None, **_pipeline_extra_ns):
     # Issue #89: 提前解析 issue_id 供 skipped 事件审计（所有提前 return 路径共用）
     # Issue #5468 A/B：PR 类事件走 PR 专用解析，排除 Note Hook 评论 id / issues 列表
     # 背景引用；API 兜底带 token，确保 API-only 关联 Issue 在此也能解析。
@@ -5010,7 +5034,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         result["skipped"] = "merged_no_explicit_issue_link"
         log.info(f"Pipeline: pull_request_merged skipped — no explicit closing/linked issue "
                  f"(repo={repo_key}); body text is not used for attribution")
-        return result
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # Issue #6715：建单 trigger_pipeline=false 已持久化 no-dispatch 标记——VCS 回投的
     # issue_opened 回声到达派发入口时直接跳过，既不产生 events 行也不选任何默认场景。
     # 挂单显式触发会先清除标记再走内部同步触发链，因此不受此守卫影响。
@@ -5027,7 +5051,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 result["skipped"] = "trigger_pipeline_false"
                 log.info(f"Pipeline: issue_opened ({_pre_issue_id}) skipped — "
                          f"trigger_pipeline=false no-dispatch marker, repo={repo_key}")
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as _nd_e:  # noqa: BLE001 - 标记读失败不得阻断正常派发
             log.warning(f"Pipeline: no-dispatch marker check failed (allow-through): {_nd_e}")
 
@@ -5063,8 +5087,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         log.info(f"Pipeline skipped: repository='{evt['repository']}' or event_type='{event_type}' not recognized")
         from src.api.event_store import append_skipped_event
         append_skipped_event(repo_key, event_type, "unrecognized_event", issue_id=_pre_issue_id)
-        return result
-
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # 提前解析 actor + bot 判定（Issue #318：1.5 预匹配需区分 bot/非 bot）
     actor = resolve_actor(evt.get("payload", {}), evt)
     log.info(f"Pipeline: actor={actor}, event_type={event_type}")
@@ -5132,7 +5155,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.info(f"Pipeline: issue_comment terminal suppressed — repo={repo_key}, "
                              f"issue={_pre_issue_id}, comment={_ts_cid or '?'}, seq={result['seq']} "
                              f"(recorded only, no dispatch / no stage reset)")
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as _ts_e:
             log.warning(f"Pipeline: terminal delivery guard failed (allow-through): {_ts_e}")
 
@@ -5153,8 +5176,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                             .get("id") or "")
             log.info(f"Pipeline: PR note self-dispatch suppressed ({_note_self_reason}) "
                      f"repo={repo_key} issue={_pre_issue_id or '-'} comment={_note_cid or '?'}")
-            return result
-
+            return _PIPELINE_STOP, _pipeline_snap(locals())
     # 1.5 PR 订阅预匹配（仅 bot actor：绕过自循环检测让 bot PR 也能触发 QA；
     #   人类用户跳过预派发，由主路由单次派发——Issue #318 修复双重派发）
     _pr_branch_early = resolve_pr_target_branch(evt)
@@ -5254,14 +5276,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.info(f"Issue #{_issue_num} confirmed done via issue comment")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "user_confirm_done")
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
                 elif _dev_action == "cancel_task":
                     from src.api.issues_center import cancel_issue_task
                     cancel_issue_task(repo_key, _issue_num_int)
                     log.info(f"Issue #{_issue_num} cancelled via issue comment")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "user_cancel")
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
                 elif _dev_action == "resume_task":
                     # 与卡片恢复按钮共用 issue_resume_core：未命中（completed/processing）
                     # 不伪记「已恢复」，记 user_resume_noop。
@@ -5279,8 +5301,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     else:
                         _reason = "user_resume_noop"
                     append_skipped_event(repo_key, event_type, _reason)
-                    return result
-
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
             # 澄清回复自动恢复（§3.6）：非 bot 用户评论且 issue 处 awaiting_input → processing。
             # bot 自评在下方 2.0 自循环检测跳过；note_hook_pr 不适用（PR 讨论非 issue 澄清）。
             # Issue #2381：redispatch 重放旧评论（replay=True）不是新的用户输入。
@@ -5305,6 +5326,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # Issue #5304：cancelled/failed 终态单的用户评论不丢弃，落「待补投」事件，
     # resume 时按 seq 去重补投（新单派发正常，故障面仅限终态单追补）。
     # 放在开发者指令之后：/resume 等指令仍即时生效，普通追补消息才入待补投队列。
+    return _stage_admit_2(**_pipeline_snap(locals()))
+
+def _stage_admit_2(TokenResolver=None, _allow_through=None, _body=None, _body_io=None, _bot_usernames_early=None, _cid=None, _config_result=None, _ct=None, _e=None, _handler=None, _is_bot_actor=None, _is_self_loop=None, _issue_key=None, _loop_type=None, _note=None, _num_cl=None, _oa=None, _oa_cl=None, _oa_io=None, _payload=None, _pr_opened_exempt=None, _pr_update_triggers=None, _pre_issue_id=None, _provider=None, _provider_name=None, _resolver=None, _resume_applied=None, _rl_body=None, _rl_payload=None, _rl_subtask=None, _tc_ce=None, _tc_cid=None, _tc_e=None, _tc_payload=None, _tc_seq=None, _tc_status=None, _wait=None, actor=None, append_skipped_event=None, append_terminal_suppressed_event=None, bot_usernames=None, content_hash_md5=None, create_action_handler=None, create_provider_from_repo_key=None, defer_rate_limited=None, e=None, event_type=None, evt=None, extract_event_content_id=None, get_issue_status=None, is_our_outbound=None, parse_repo_key=None, repo_key=None, result=None, source=None, **_pipeline_extra_ns):
     if event_type == "issue_comment" and _pre_issue_id and not _is_bot_actor \
             and is_actionable_issue_number(str(_pre_issue_id).lstrip("#")):
         try:
@@ -5340,7 +5364,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     result["skipped"] = "issue_terminal_pending"
                     log.info(f"Pipeline: issue_comment pending replay recorded repo={repo_key} "
                              f"issue={_pre_issue_id} status={_tc_status} seq={result['seq']}")
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as _tc_e:
             log.warning(f"Pipeline: issue terminal pending guard failed (allow-through): {_tc_e}")
 
@@ -5377,7 +5401,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 # 状态变更不需要「开发者指令/澄清恢复」语义，直接跳过安全；issue_opened 不在
                 # 名单里，bot 建单仍要走场景推荐。
                 _record_self_loop_skip(repo_key, event_type, actor, _pre_issue_id or "")
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
         try:
             from src.kernel.token_resolver import TokenResolver, create_action_handler
             from src.domains.mgmt.public import create_provider_from_repo_key
@@ -5429,7 +5453,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                 log.info(f"Pipeline skip: self-loop detected (actor={actor}, level={_config_result.level}, repo={repo_key})")
                                 from src.api.event_store import append_skipped_event
                                 append_skipped_event(repo_key, event_type, _loop_type, actor, issue_id=_pre_issue_id)
-                                return result
+                                return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as _e:
             # 降级：handler 调用失败时 fallback 到原有逻辑
             log.warning(f"Pipeline: handler.is_self_loop_actor failed, fallback to legacy check: {_e}")
@@ -5457,7 +5481,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.info(f"Pipeline skip: bot={actor} self-action (fallback)")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "self_loop", actor, issue_id=_pre_issue_id)
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
             # fallback: 路径 B 原有检测
             if _is_path_b_self_loop(repo_key, actor, event_type, _pre_issue_id or ""):
                 if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
@@ -5467,8 +5491,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.info(f"Pipeline skip: path B self-loop detected (fallback, actor={actor}, repo={repo_key})")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "self_loop_path_b", actor, issue_id=_pre_issue_id)
-                    return result
-
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
     # 2.0a 系统回帖标记检测：含 <!-- grape-auto-comment --> 的评论是系统自动回帖的回声，跳过
     # Issue #372: 标记检测在自循环检测之后——自循环检测优先处理 bot actor，标记检测处理系统回帖回声
     # Issue #453 代发台账（读侧）：查表插在 marker 检测之前——台账是主判定（精确 ID 命中），
@@ -5497,7 +5520,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                             log.info(f"Pipeline skip: outbound ledger hit (issue_opened, issue={_issue_key}, repo={repo_key})")
                             from src.api.event_store import append_skipped_event
                             append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id or _issue_key)
-                            return result
+                            return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as e:
             log.warning(f"Pipeline: outbound ledger issue_opened check failed (allow-through): {e}")
     # 2.0c Issue #565: bot 建单推荐仓级滑动窗口限流——放行后、路由判定前。
@@ -5524,7 +5547,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             log.info(f"Pipeline skip: bot open recommend rate limited (repo={repo_key}, actor={actor}, issue={_pre_issue_id})")
             from src.api.event_store import append_skipped_event
             append_skipped_event(repo_key, event_type, "bot_open_recommend_rate_limited", actor, issue_id=_pre_issue_id)
-            return result
+            return _PIPELINE_STOP, _pipeline_snap(locals())
     # Issue #453 台账（读侧新增）：issue_closed / PR 族——关闭与 PR 事件的
     # 回流对账（老问题 3/26 顺手覆盖）。查表异常一律放行，PR 订阅预匹配（1.5 节）不受影响。
     # S19：issue_reopened / issue_assigned / issue_labeled 元数据回声——update_issue
@@ -5581,7 +5604,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                             log.info(f"Pipeline skip: outbound ledger hit ({_ct}, num={_num_cl}, repo={repo_key})")
                             from src.api.event_store import append_skipped_event
                             append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id or _num_cl)
-                            return result
+                            return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as e:
             log.warning(f"Pipeline: outbound ledger close/pr check failed (allow-through): {e}")
     if event_type in _COMMENT_EVENT_TYPES:
@@ -5609,7 +5632,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.info(f"Pipeline skip: outbound ledger hit (id={_cid}, repo={repo_key}, event={event_type})")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id)
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as e:
             log.warning(f"Pipeline: outbound ledger check failed (allow-through): {e}")
         try:
@@ -5624,13 +5647,16 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.info(f"Pipeline skip: system auto-comment marker detected, event={event_type}")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "system_auto_comment", issue_id=_pre_issue_id)
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as e:
             log.warning(f"Pipeline: auto-comment marker check failed: {e}")
 
     # 2.0a2 R12.9: issue_updated description 编辑标记检测——agent 编辑 issue description 的回声
     # Issue #453 代发台账（读侧，S14）：编辑回声无 comment_id，按 (repo+剥离 marker 指纹) 对账；
     # 指纹不匹配只告警不拦（is_our_outbound 内部实现），ID 精确命中才拦。
+    return _stage_admit_3(**_pipeline_snap(locals()))
+
+def _stage_admit_3(PHASE_PRECHECK=None, _ac=None, _bot_usernames_early=None, _ce=None, _ce_id=None, _ce_n=None, _ce_num=None, _changes=None, _content_keys=None, _d=None, _desc=None, _desc_ed=None, _edit_key=None, _label_changed=None, _loop_e=None, _loop_meta=None, _loop_payload=None, _oa_ed=None, _payload=None, _pre_issue_id=None, _provider_name=None, _skip_decision=None, _skip_detail=None, _vcs_source=None, actor=None, append_skipped_event=None, close_issue_tasks=None, comment_loop_metadata=None, content_hash_md5=None, decision_skip=None, e=None, evaluate_event_action=None, event_type=None, evt=None, is_comment_loop_exceeded=None, is_our_outbound=None, k=None, parse_repo_key=None, replay=None, repo_key=None, result=None, **_pipeline_extra_ns):
     if event_type == "issue_updated":
         try:
             _payload = evt.get("payload", {}) or {}
@@ -5651,7 +5677,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         log.info(f"Pipeline skip: outbound ledger hit (issue_edit, issue={_edit_key}, repo={repo_key})")
                         from src.api.event_store import append_skipped_event
                         append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id)
-                        return result
+                        return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as e:
             log.warning(f"Pipeline: outbound ledger issue_edit check failed (allow-through): {e}")
         try:
@@ -5665,7 +5691,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.info(f"Pipeline skip: auto-comment marker in issue_updated description, event={event_type}")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "system_auto_comment", issue_id=_pre_issue_id)
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as e:
             log.warning(f"Pipeline: issue_updated marker check failed: {e}")
 
@@ -5680,7 +5706,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 log.info(f"Pipeline skip: issue_updated with only label change (likely bot label echo)")
                 from src.api.event_store import append_skipped_event
                 append_skipped_event(repo_key, event_type, "label_only_change", issue_id=_pre_issue_id)
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as e:
             log.warning(f"Pipeline: issue_updated label-only check failed: {e}")
 
@@ -5711,7 +5737,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.info(f"Pipeline skip: comment loop depth exceeded "
                              f"(event={event_type}, issue={_pre_issue_id}, "
                              f"loop_depth={_loop_meta.get('loop_depth', 0)}, repo={repo_key})")
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as _loop_e:
             log.warning(f"Pipeline: comment loop metadata check failed (allow-through): {_loop_e}")
 
@@ -5732,8 +5758,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                  f"issue_closed_autoclose:{_ac.get('reason')}",
                                  issue_id=_pre_issue_id)
             result["skipped"] = f"issue_closed_autoclose:{_ac.get('reason')}"
-            return result
-
+            return _PIPELINE_STOP, _pipeline_snap(locals())
     # 2.2 L1 事件准入过滤（Issue #49，可配置规则 event_action_filter）
     # 按 action + 操作者 + changes 判定：过滤无意义动作、edit 需 description 变更、PR update 按操作者、
     # close 副作用-only（执行关闭后短路不进入 agent）。
@@ -5764,7 +5789,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     detail=(f"phase={_skip_decision['phase']} "
                             f"reason={_skip_decision['reason']} {_skip_detail}").strip(),
                     issue_id=_pre_issue_id)
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
             if _d["decision"] == "side_effect":
                 # 执行副作用后短路：close → close_issue_tasks
                 if _d.get("side_effect") == "close_issue_tasks":
@@ -5782,10 +5807,13 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 from src.api.event_store import append_skipped_event
                 append_skipped_event(repo_key, event_type, f"side_effect:{_d.get('side_effect', '')}",
                                      issue_id=_pre_issue_id)
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as e:
             log.warning(f"Pipeline: event_action_filter check failed: {e}")
 
+    return _PIPELINE_GO, _pipeline_snap(locals())
+
+def _stage_route(Repo=None, _act3=None, _al3=None, _allow_sre=None, _asg=None, _asg3=None, _asg_e=None, _closed=None, _cmt_read_failed=None, _cmt_stage=None, _default=None, _e=None, _early_dispatched=None, _exempt_e=None, _exempt_stage=None, _extra=None, _first=None, _gis=None, _gis_cmt=None, _gist=None, _iid3=None, _inc=None, _inc_e=None, _inc_fp=None, _issue_scene_id=None, _n3=None, _nas_e=None, _num3=None, _num_sre=None, _o3=None, _p3=None, _parent=None, _pi_token=None, _pr_branch=None, _pr_sub_action=None, _pr_sub_matches=None, _pr_sub_matches_before_filter=None, _pr_sub_payload=None, _pre_issue_id=None, _reason=None, _rel_e=None, _rel_rid=None, _replay_reason=None, _resume_e=None, _resume_issue_waiting=None, _rid=None, _rid2=None, _rid_sre=None, _scene_route_agent=None, _sender3=None, _snd=None, _sre_api_token=None, _sre_resume_e=None, _st_sre=None, _sub_agent=None, _t3=None, actor=None, agent_type=None, append_skipped_event=None, close_issue_tasks=None, e=None, ensure_issue_task=None, evaluate_comment_increment=None, event_type=None, evt=None, get_issue_scene=None, get_issue_stage=None, get_repo_token_with_refresh=None, is_release_subissue=None, m=None, maybe_refresh_project_info=None, replay=None, repo_key=None, result=None, resume_card_for_sre=None, set_issue_stage=None, set_parent_issue=None, sync_issue_assignee=None, **_pipeline_extra_ns):
     # 3. 路由判定（D9 阶段矩阵 + 非 Issue 静态映射，替代 agent_type.subscribe_events，见 vod-skill-upgrade-plan §3.0.4）
     _is_scene_recommend = False  # 智能推荐模式标记
     if event_type == "issue_opened":
@@ -5802,7 +5830,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "release_subissue",
                                          issue_id=_rel_rid)
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
             except Exception as _rel_e:
                 log.warning(f"Pipeline: release sub-issue check failed, fallback to vod: {_rel_e}")
         # Issue #2118 复审修复：路由使用「等待后的场景绑定」结果。原先在
@@ -5849,7 +5877,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         from src.api.event_store import append_skipped_event
         _replay_reason = str(evt.get("_sre_exempt_reason") or "sre_already_ran")
         append_skipped_event(repo_key, event_type, _replay_reason, issue_id=_pre_issue_id)
-        return result
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # 仓库级事件订阅匹配（提前，供 fallback 与双路径共用）：
     # - 主路由为空 → 订阅兜底（现状）
     # - 主路由非空且订阅命中不同 Agent → 双路径并行（event-routing-subscription-design.md §2.2）
@@ -5959,8 +5987,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         log.info(f"Pipeline: no route for type={event_type} ({_reason}), skip")
         from src.api.event_store import append_skipped_event
         append_skipped_event(repo_key, event_type, _reason, issue_id=_pre_issue_id)
-        return result
-
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # Issue #6072：上游 Agent 唤起前的业务增量校验——评论内容 + Issue 阶段/状态
     # 未变化时视为无新增业务动作，跳过重复派发并留精确 skip 原因。放在阶段初始化
     # （3.1）之前，使用评论到达时的权威快照，避免补建阶段改写指纹。
@@ -5982,7 +6009,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 result["skipped"] = _inc["reason"]
                 log.info(f"Pipeline skip: {_inc['reason']} (issue={_pre_issue_id}, "
                          f"agent={agent_type}, {_inc.get('detail', '')}, repo={repo_key})")
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as _inc_e:
             log.warning(f"Pipeline: comment increment check failed (allow-through): {_inc_e}")
 
@@ -6131,14 +6158,16 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     except Exception as _e:
         log.warning(f"Pipeline: task-center sync failed: {_e}")
 
+    return _PIPELINE_GO, _pipeline_snap(locals())
+
+def _stage_guard(_pre_issue_id=None, _scene_ck=None, _scene_e=None, _scene_node_check=None, agent_type=None, append_skipped_event=None, event_type=None, is_agent_enabled=None, n=None, repo_key=None, result=None, **_pipeline_extra_ns):
     # 3.3 Agent 启用检查（阶段路由后的最终 agent）
     from src.api.session_store import is_agent_enabled
     if not is_agent_enabled(repo_key, agent_type):
         log.info(f"Pipeline: agent '{agent_type}' disabled for repo={repo_key}, skip")
         from src.api.event_store import append_skipped_event
         append_skipped_event(repo_key, event_type, "agent_disabled", agent_type, issue_id=_pre_issue_id)
-        return result
-
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # 3.4 场景节点校验：webhook 事件路由的 agent 不在当前 Issue 场景的 pipeline nodes 里 → 拦截
     # 防止 issue_comment 等事件被路由到场景未配置的 agent（如"需求方案分析"场景只有 vod+issue，
     # 但评论内容含 [Coding Agent] 前缀时被路由到 coding，绕过了 A2A 的 not_in_scene 检查）
@@ -6150,10 +6179,13 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 log.info(f"Pipeline: agent '{agent_type}' not in scene '{_scene_ck.get('scene_id')}' for issue=#{_pre_issue_id}, skip (event_type={event_type}, nodes={[n.get('id') for n in _scene_ck.get('nodes') or []]})")
                 from src.api.event_store import append_skipped_event
                 append_skipped_event(repo_key, event_type, "not_in_scene", agent_type, issue_id=_pre_issue_id)
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as _scene_e:
             log.warning(f"Pipeline: scene node check failed: {_scene_e}")
 
+    return _PIPELINE_GO, _pipeline_snap(locals())
+
+def _stage_dispatch(_default_skill=None, _defaults=None, _defaults_path=None, _early_issue_id=None, _f=None, _is_pr_sub=None, _is_scene_recommend=None, _issue_scene=None, _issue_scene_uid=None, _mapping=None, _node_sid=None, _node_soul_raw=None, _pair_name=None, _pipe_skill=None, _pr_issue=None, _pre_issue_id=None, _pre_pr_token=None, _res=None, _scene=None, _se979=None, _sk=None, _skill_cleared=None, _soul_name=None, _soul_text=None, _sub_scene=None, _sub_sid=None, _sub_skill=None, actor=None, agent_type=None, append_skipped_event=None, backend=None, branch=None, brow=None, c=None, e=None, event_type=None, evt=None, get_issue_scene=None, get_skill_by_id=None, issue_id=None, obj_attrs=None, payload=None, pr_num=None, pr_obj=None, repo_key=None, repo_name=None, resolve_skill_dispatch=None, result=None, row=None, skill_id=None, skill_name=None, skill_path=None, summary=None, title=None, **_pipeline_extra_ns):
     # 4. 查找 Agent 配置（backend + skill），找不到则不处理
     backend = None
     runtime_id = 0
@@ -6368,18 +6400,17 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         log.info(f"Pipeline: no agent session and no default skill for {agent_type}, skip")
                         from src.api.event_store import append_skipped_event
                         append_skipped_event(repo_key, event_type, "no_skill_config", agent_type, issue_id=_pre_issue_id)
-                        return result
+                        return _PIPELINE_STOP, _pipeline_snap(locals())
                 else:
                     log.info(f"Pipeline: no agent session for repo={repo_name}, agent={agent_type}, skip")
                     from src.api.event_store import append_skipped_event
                     append_skipped_event(repo_key, event_type, "no_agent_session", agent_type, issue_id=_pre_issue_id)
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
             except Exception as e:
                 log.warning(f"Pipeline: failed to load default skill config: {e}")
                 from src.api.event_store import append_skipped_event
                 append_skipped_event(repo_key, event_type, "skill_config_error", str(e)[:200], issue_id=_pre_issue_id)
-                return result
-
+                return _PIPELINE_STOP, _pipeline_snap(locals())
     # 4. 查找 Agent 配置（backend + skill），找不到则不处理
     payload = evt.get("payload", {})
     if event_type in PR_EVENT_TYPES:
@@ -6475,6 +6506,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 评论是人操作、频率低，被「同 (issue,agent) 有 running 事件」的 dedup 挡掉会导致评论丢失；
     # 改为始终新建事件 + 入队（agent_tasks），由 issue_agent_session 的串行执行自然排队，
     # 待当前事件终态后再跑，不丢弃。bot 自评回声/系统回帖已在上游过滤，不会因豁免循环触发。
+    return _stage_dispatch_2(**_pipeline_snap(locals()))
+
+def _stage_dispatch_2(COMMENT_DISPATCH_DUPLICATE_REASON=None, DUPLICATE_COMMENT_CONTENT_REASON=None, _append_skipped=None, _body_sha_5480=None, _ce=None, _cfp_5480=None, _cinfo_5480=None, _ckind_5480=None, _comment_cid=None, _comment_hash=None, _dc=None, _dc2=None, _de=None, _dedup_hit=None, _dedup_ready=None, _dedup_ts=None, _dedup_window=None, _dt_local=None, _entity_type=None, _event_payload=None, _from_repo_key=None, _g5480=None, _guard_row=None, _hashlib5480=None, _hit_seq=None, _hit_seq_5480=None, _hit_txt_5480=None, _hke=None, _idem_key=None, _ike=None, _note_5480=None, _payload_bytes=None, _payload_json=None, _payload_size_exceeded=None, _provider=None, _reason=None, _reason_5480=None, _recent_row=None, _register_pr_review_dedupe_keys=None, _same_id=None, _scene_id_for_event=None, _seq=None, _td_local=None, _utc_now_str=None, _window_floor=None, actor=None, agent_type=None, append_comment_dedup_event=None, append_event=None, append_skipped_event=None, backend=None, bind_comment_dispatch_fingerprint=None, claim_comment_dispatch_fingerprint=None, comment_content_fingerprint=None, comment_dedup_now=None, comment_dedup_window_seconds=None, compute_comment_dispatch_fingerprint=None, event_type=None, evt=None, extract_event_content_id=None, find_recent_duplicate_comment=None, from_repo_key=None, issue_id=None, mark_comment_dispatch_skipped=None, parse_repo_key=None, payload=None, payload_size_guard=None, record_comment_dispatch_skip=None, repo_key=None, result=None, seq=None, skill_name=None, source=None, summary=None, title=None, **_pipeline_extra_ns):
     if issue_id and agent_type and event_type not in _COMMENT_EVENT_TYPES:
         # 方案 A/C（duplicate-issue-opened-event-fix-design.md）：
         # - A：event_active_guard 唯一约束原子抢占（跨进程互斥，替代依赖进程内 db_lock 的
@@ -6513,7 +6547,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     # 同口径标注 pending_claim，调用方不把 existing_seq=0 误判为无前序。
                     result["pending_claim"] = result["existing_seq"] <= 0
                     result["skipped"] = "duplicate_active_task"
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
                 # ② 近窗去重：同 (repo,issue,agent) 且同 event_type 60s 内已存在（含已终态）→ 跳过
                 # 窗口下界必须与 created_at 同源：events.created_at 由写入侧用**本地时间**
                 # strftime 落库，而 _utc_now_str 返回 UTC —— UTC+8 下两者差 8 小时，字符串比较
@@ -6541,7 +6575,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         # 早到者可据此复用已有执行，不再只回一个 skipped 字符串。
                         result["existing_seq"] = int(_recent_row[0] or 0)
                         result["skipped"] = "duplicate_recent_window"
-                        return result
+                        return _PIPELINE_STOP, _pipeline_snap(locals())
                 # ⑧ 去重通过 → 直接 INSERT（不再调 append_event 函数，避免重复加锁开销）
                 # Issue #4339 R1：裸 INSERT 必须先过与 append_event 同一份字节守卫。
                 # issue_opened/issue_updated/pull_request_* 带 issue_id+agent_type 时正是
@@ -6562,7 +6596,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         repo_key, event_type, "event_payload_rejected",
                         detail=f"bytes={_payload_bytes}", issue_id=issue_id or "#0")
                     result["skipped"] = "event_payload_rejected"
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
                 _dc.execute(
                     "INSERT INTO events (repo_key, issue_id, event_type, source, agent_type, title, actor, summary, payload, status, result, scene_id, entity_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (repo_key, issue_id or "#0", event_type, source, agent_type, title, actor, summary,
@@ -6680,7 +6714,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         log.info(f"Pipeline: comment content dedup skip — issue={issue_id}, "
                                  f"comment={_comment_cid or '?'} matches seq={_dedup_hit.get('seq')} "
                                  f"(source_comment={_dedup_hit.get('comment_id') or '?'})")
-                        return result
+                        return _PIPELINE_STOP, _pipeline_snap(locals())
                     # 留痕写入失败不可伪装成已去重：回退正常落库（宁可重复不可丢）
                     log.warning(
                         "Pipeline: dedup evidence insert failed, fallback to normal "
@@ -6720,7 +6754,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             result["skipped"] = "duplicate_comment_delivery"
             result["idempotent"] = True
             result["idempotent_hit_seq"] = _hit_seq
-            return result
+            return _PIPELINE_STOP, _pipeline_snap(locals())
     seq = _seq
     # Issue #4339 R2：seq==0 = 事件行不存在（payload 超限被拒 / 写失败），旧实现只对
     # _seq<0 分流，seq==0 仍置 result.ok=True 并继续 pick_engine / 入队（event_seq=0），
@@ -6743,7 +6777,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         log.error(f"Pipeline: event not stored (seq=0, {_reason}), dispatch aborted: "
                   f"repo={repo_key}, type={event_type}, agent={agent_type}, "
                   f"issue={issue_id or '#0'}, payload_bytes={_payload_bytes}")
-        return result
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # WAL checkpoint 在 db_lock 释放后执行（避免阻塞其他需要 db_lock 的操作）
     if seq and issue_id and agent_type and event_type != "a2a_event":
         try:
@@ -6763,8 +6797,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 并把事件置 failed，违背「接管期间被拦事件一律 skipped_takeover、不建 task」的契约。
     if _skip_dispatch_for_takeover(repo_key, seq, issue_id, agent_type):
         result["skipped"] = "already_taken_over"
-        return result
-
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # Issue #5480：评论派发语义幂等闸门——以「repo_key + issue_number + 平台评论对象
     # id + 目标 agent」为键（id 缺失回退正文 sha256），复用 a2a fingerprint 台账但用
     # 独立命名空间 ``cmtdisp:``。命中即标 skipped + event_skipped 留痕并短路，不建任务段；
@@ -6807,7 +6840,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     result["idempotent_hit_seq"] = _hit_seq_5480
                 else:
                     result["idempotent_hit_seq_unknown"] = True
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
             if _ckind_5480 == "claimed":
                 bind_comment_dispatch_fingerprint(repo_key, _cfp_5480, seq,
                                                   status="running")
@@ -6822,6 +6855,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 建，唯一恢复通道是同 seq 重派（守卫同 seq 放行）。
     # ⚠️ 必须放在接管守门之后：接管期间被拦的评论事件若先抢占了守卫，随后只被
     # 标 skipped_takeover，残留守卫会让该评论在窗口内经重投/重派被判重复派发而丢失。
+    return _stage_dispatch_3(**_pipeline_snap(locals()))
+
+def _stage_dispatch_3(COMMENT_DISPATCH_IDEMPOTENT_REASON=None, EXEC_MODE_DIRECT=None, POOL_SOURCE_SCENE_MISSING=None, _append_skip_4088=None, _be=None, _comment_cid=None, _d5208=None, _e496=None, _e5208=None, _e5938=None, _excl_local_5294=None, _fdd5208=None, _g4088=None, _gate_fail=None, _gate_mode=None, _gate_payload=None, _hit_4088=None, _hit_seq_4088=None, _hit_txt_4088=None, _hit_unknown_4088=None, _is_scene_recommend=None, _issue_scene=None, _issue_scene_uid=None, _json=None, _local_off_5294=None, _nd_append_skip=None, _nd_e=None, _nd_extract_cid=None, _nd_head=None, _nd_hit=None, _nd_info=None, _nd_kind=None, _nd_note=None, _nd_parse_repo=None, _nd_pr=None, _nd_reason=None, _ne544=None, _notify_issue_broken_chain=None, _oc_ids=None, _oe=None, _pe=None, _pes=None, _pool_engine_ids=None, _pool_explicit=None, _pool_selector=None, _pool_source=None, _reason_4088=None, _reason_offline=None, _rec_no_claimant_5294=None, _retry_scheduled=None, _scene_missing=None, agent_type=None, backend=None, c=None, claim_comment_dispatch_guard=None, claim_pr_note_dispatch=None, engine_id=None, engine_name=None, event_type=None, evt=None, find_comment_dispatch_guard_hit=None, format_dispatch_failure_reason=None, get_execution_mode=None, issue_id=None, mark_comment_dispatch_skipped=None, payload=None, pick_engine=None, purge_stale_pr_note_dispatch=None, r=None, repo_key=None, result=None, runtime_id=None, scene_binding_is_bound=None, scene_dispatch_failure_detail=None, scene_dispatch_failure_reason=None, schedule_pr_merged_sre_retry=None, seq=None, skill_id=None, skill_name=None, skill_path=None, **_pipeline_extra_ns):
     if event_type in _COMMENT_EVENT_TYPES and _comment_cid and seq > 0 and agent_type:
         try:
             from src.api.event_store import (
@@ -6857,7 +6893,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     result["idempotent_hit_seq_unknown"] = True
                 else:
                     result["idempotent_hit_seq"] = _hit_seq_4088
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as _g4088:
             # 守卫接入点异常不阻断主派发链路（fail-open）
             log.warning(f"Pipeline: comment dispatch guard check failed (allow): {_g4088}")
@@ -6905,7 +6941,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 log.info(f"Pipeline: PR note dispatch dedupe skip — repo={repo_key} "
                          f"pr=#{_nd_pr} head={_nd_head or '-'} note={_nd_note or '-'} "
                          f"agent={agent_type} hit_seq={_nd_hit or '?'}")
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
             purge_stale_pr_note_dispatch(_pr_review_dedupe_window_seconds())
         except Exception as _nd_e:  # noqa: BLE001 - 闸门故障 fail-open
             log.warning(f"Pipeline: PR note dispatch dedupe check failed (allow): {_nd_e}")
@@ -6934,7 +6970,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                             pool_engine_source=_pool_source, scene_id=_issue_scene or "",
                             pool_engine_ids=_pool_engine_ids or "")
         _fail_event(seq, _gate_fail)
-        return result
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     else:
         _pool_engine_ids = _gate_payload["pool_engine_ids"]
         _pool_selector = ""
@@ -6978,7 +7014,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 _issue_scene, agent_type, repo_key=repo_key, user_id=_issue_scene_uid))
         else:
             _fail_event(seq, _engine_unavailable_reason_5294())
-        return result
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # Plugin 模式 + engine_id=0：无主池任务（广播），多个引擎通过 claim_by_tag 竞争认领。
     # 非 direct 模式均走广播（queue_remote + auto）；仅 direct 模式走本机 direct（自动选引擎）。
     # 场景 engine_runtime_ids 限定广播范围（写入 pool_engine_ids 字段）。
@@ -7047,7 +7083,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 except Exception as _ne544:
                     log.warning(f"Pipeline: #544 broken-chain notify failed: {_ne544}")
         _fail_event(seq, _reason_offline)
-        return result
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     if engine_id == 0 and is_plugin_mode() and get_execution_mode() != EXEC_MODE_DIRECT:
         _be = backend or "opencode"
         # 智能推荐模式：强制限定 opencode 引擎认领（推荐任务轻量，opencode 最快）
@@ -7090,7 +7126,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _fail_event(seq, "无可用引擎（engine_unavailable）：智能推荐任务无远端引擎可认领"
                              "（本机引擎识别已关闭 disable_recognize_local_engine，"
                              "本机直连引擎不参与派发），请配置 worker 引擎后重派")
-            return result
+            return _PIPELINE_STOP, _pipeline_snap(locals())
         log.info(f"Pipeline (plugin broadcast): engine_id=0 pool_tag={agent_type} pool_engine_ids={_pool_engine_ids} seq={seq}")
         if _be and seq > 0 and (skill_name or _is_scene_recommend):
             # local-claimer 设计：场景绑定 → 'scene'（#253 硬约束，全灭不降级）；
@@ -7104,18 +7140,21 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                    pool_engine_source=_pes,
                                    pool_selector=_pool_selector,
                                    pool_explicit=_pool_explicit)
-        return result
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # backend 必须取已注册引擎的类型名（不沿用会话/字面默认），确保执行 CLI 与选中引擎一致
     _be = engine_name(engine_id) or backend
     # 智能推荐模式 backend 被清空 → 兜底 opencode（auto-select 会覆盖为实际引擎名）
     if not _be and _is_scene_recommend:
         _be = "opencode"
     if not _be or seq <= 0:
-        return result
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # 智能推荐模式允许 skill_name 为空（纯 prompt，不用 skill 文件）
     if not skill_name and not _is_scene_recommend:
-        return result
+        return _PIPELINE_STOP, _pipeline_snap(locals())
     # engine_id=0：plugin direct/auto 兜底 → 自动选一个本机在线引擎执行
+    return _stage_dispatch_4(**_pipeline_snap(locals()))
+
+def _stage_dispatch_4(_be=None, _bind_names_253=None, _c=None, _dbl=None, _de=None, _e=None, _en253=None, _excl_local_5294=None, _is_personal=None, _is_scene_recommend=None, _issue_scene=None, _issue_scene_uid=None, _json253=None, _local_off_5294=None, _mgmt_public_org=None, _mr=None, _mr_org=None, _mr_org_id=None, _no_engine_msg_5294=None, _ph253=None, _picked_253=None, _pool_engine_ids=None, _pool_explicit=None, _pool_ids_253=None, _pool_source=None, _row=None, agent_type=None, backend=None, engine_id=None, evt=None, is_org_personal=None, issue_id=None, repo_key=None, result=None, runtime_id=None, seq=None, skill_id=None, skill_name=None, skill_path=None, x=None, **_pipeline_extra_ns):
     if not engine_id:
         # Issue #5294：开关开启（不识别本机引擎）→ 自动选机一律排除本机直连行
         # （credential_id=0）。执行侧 local_claimer 在开关开启时已停止认领，选中本机行
@@ -7173,7 +7212,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                  f"全部不可用，direct 模式无法选机（grape#253）"
                                  + ("；本机引擎识别已关闭（disable_recognize_local_engine），"
                                     "本机直连引擎不参与派发" if _local_off_5294 else ""))
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
         else:
             # 无绑定（空 pool）→ 原全站自动选机行为不变
             log.info(f"Pipeline: engine_id=0, auto-selecting local engine for seq={seq}")
@@ -7210,7 +7249,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                         scene_id=_issue_scene or "",
                                         pool_engine_ids=_pool_engine_ids or "")
                     _fail_event(seq, _no_engine_msg_5294)
-                    return result
+                    return _PIPELINE_STOP, _pipeline_snap(locals())
             except Exception as _e:
                 log.warning(f"Pipeline: auto-select engine failed: {_e}")
                 _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
@@ -7219,7 +7258,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                     scene_id=_issue_scene or "",
                                     pool_engine_ids=_pool_engine_ids or "")
                 _fail_event(seq, _no_engine_msg_5294)
-                return result
+                return _PIPELINE_STOP, _pipeline_snap(locals())
     try:
         # Issue #372 §12.7: dispatch 段包 try/except，异常时 _fail_event 释放 guard
         # Phase 3 (#699)：direct 即时执行已移除，remote/direct 统一
@@ -7237,10 +7276,17 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         log.warning(f"Pipeline: dispatch exception for seq={seq}: {_de}")
         _fail_event(seq, f"pipeline dispatch exception: {_de}")
 
-    return result
+    return _PIPELINE_STOP, _pipeline_snap(locals())
 
 
 # ====== VCS provider 分流辅助 ======
+
+
+# 段函数集合：源码级守卫按段扫描（run_pipeline 仅保留编排壳）。
+PIPELINE_STAGE_FUNCS = (_stage_normalize, _stage_admit, _stage_admit_2,
+                        _stage_admit_3, _stage_route, _stage_guard,
+                        _stage_dispatch, _stage_dispatch_2, _stage_dispatch_3,
+                        _stage_dispatch_4)
 
 def _is_github_repo(repo_key: str) -> bool:
     """判断 repo_key 是否为 GitHub 仓库（provider 前缀 github:）。"""

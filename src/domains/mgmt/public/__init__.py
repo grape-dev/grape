@@ -7688,6 +7688,13 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "
                  agent_type, allow_user)
 
 
+def skill_dispatch_binding_error() -> type:
+    """技能派发绑定错档异常类型（跨域入口）。runtime 只经本入口取该类型做 except 判定。"""
+    from src.domains.mgmt.user.db import SkillDispatchBindingError as _impl
+
+    return _impl
+
+
 def get_browser_callback_url() -> str:
     """浏览器面回调 base url（附件等外链用）。"""
     from src.domains.mgmt.user.db import get_browser_callback_url as _impl
