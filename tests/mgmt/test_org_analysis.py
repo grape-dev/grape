@@ -572,7 +572,7 @@ def test_analysis_windows_defaults_and_override(monkeypatch):
 
     assert org_repo_map.ANALYSIS_DISPATCH_GRACE_SECONDS == 60
     assert org_repo_map.ANALYSIS_HEARTBEAT_STALE_SECONDS == 480
-    assert org_repo_map.ANALYSIS_QUEUE_GRACE_SECONDS == 900
+    assert org_repo_map.ANALYSIS_QUEUE_GRACE_SECONDS == org_repo_map.ANALYSIS_DISPATCH_GRACE_SECONDS
 
     monkeypatch.setenv("GRAPE_ANALYSIS_DISPATCH_GRACE_SECONDS", "90")
     assert org_repo_map._window_seconds(

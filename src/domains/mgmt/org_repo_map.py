@@ -230,13 +230,12 @@ ANALYSIS_DISPATCH_GRACE_SECONDS = _window_seconds(
 ANALYSIS_HEARTBEAT_STALE_SECONDS = _window_seconds(
     "GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS", 480)
 
-# 任务还在队列里等机器（尚无执行记录）时的宽限：派发宽限只覆盖「已派发未起跑」，
-# 排队时长取决于负载，与派发→首条消息的 P95 不是同一口径。900s 复用本项目已记录的
-# 排队饿死软阈值（src/domains/runtime/engine/queue_starve.py:DEFAULT_WARN_SECONDS）：
-# 分析页判死不得早于调度侧排队安全网，避免把合法长排队渲染成失败；可由
-# GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS 覆盖。
+# 任务还在队列里等机器（尚无执行记录）时的宽限：队列时长分布尚未测量，默认回落到
+# 已实测的派发宽限（60s，见 ANALYSIS_DISPATCH_GRACE_SECONDS），不固化猜测值；
+# GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS 可按部署负载覆盖，测量口径见
+# docs/org-pipeline/analysis-status-windows.md。
 ANALYSIS_QUEUE_GRACE_SECONDS = _window_seconds(
-    "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", 900)
+    "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", ANALYSIS_DISPATCH_GRACE_SECONDS)
 
 
 def analysis_engine_ready() -> bool | None:

@@ -7,7 +7,7 @@
 |---|---|---|---|
 | `ANALYSIS_DISPATCH_GRACE_SECONDS` | `GRAPE_ANALYSIS_DISPATCH_GRACE_SECONDS` | 60s | 触发后到执行行/首条消息出现的派发时延 |
 | `ANALYSIS_HEARTBEAT_STALE_SECONDS` | `GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS` | 480s | 消息静默上限；超过即视为执行已死 |
-| `ANALYSIS_QUEUE_GRACE_SECONDS` | `GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS` | 900s | 排队宽限：尚无执行记录时的等待上限，超过才判停滞 |
+| `ANALYSIS_QUEUE_GRACE_SECONDS` | `GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS` | 60s（= 派发宽限，`<undecided>`） | 排队宽限：尚无执行记录时的等待上限，超过才判停滞 |
 
 ## 实测依据
 
@@ -27,14 +27,15 @@
 - 心跳静默 480s ≈ 2.3 × 实测单步耗时 max（210.1s）。消息是事件驱动的，一次不间断
   的长工具调用在 step 期间不产生消息，窗口必须大于单步上限；480s 同时覆盖消息间隔
   max（15.2s）的 8 倍余量。
-- 排队宽限 900s **不是实测值**：复用本项目已记录的排队饿死软阈值
-  `src/domains/runtime/engine/queue_starve.py:DEFAULT_WARN_SECONDS`（含 rationale），
-  使分析页判死不早于调度侧排队安全网，避免把合法长排队渲染成失败；需要按负载实测
-  再收敛时，用同一口径补测并同步本表。
+- 排队宽限 `<undecided: 需要入队→首次执行分布（P95/max 与合法长排队上界）>`：
+  在测到该分布前不写最终值，默认回落到已实测的派发宽限（60s）；部署可按队列负载用
+  `GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS` 覆盖。补测后按派发宽限同一口径（≥ 15×P95）
+  固化并同步本表。
 
 样本量小且来自单机部署：换机型、换 worker 心跳间隔或调度器批量派发后应重跑
 `scripts/measure_analysis_windows.py`，按同一口径（宽限 ≥ 15×P95，静默 ≥ 2×单步
-max）更新默认值，并同步本表；排队宽限目前只有上面那条既有阈值依据，尚未有实测分布。
+max）更新默认值，并同步本表；排队宽限仍是 `<undecided>`，补「入队→首次执行」分布
+后再固化。
 
 ## 关联实现
 
