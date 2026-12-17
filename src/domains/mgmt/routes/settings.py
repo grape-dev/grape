@@ -4187,8 +4187,16 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
                 pass
         else:
             # reason 归一进指标枚举（expired/reused/…→invalid/mismatch*→mismatch）
-            # 审查 F4：VERIFY_RESULTS 只声明 expired/reused/invalid/mismatch；标签
+            # VERIFY_RESULTS 只声明 expired/reused/invalid/mismatch；标签
             # 取值必须落在枚举内，否则以枚举为口径的看板/告警漏计攻击面。
+            if v_reason == "crypto_unavailable":
+                # 基础设施故障（加密密钥缺失）与配置缺失（Admin Console 未
+                # 配置）是两类故障，verify/submit 两侧各自独立标签，避免误导排查。
+                ba_metrics.record_verify("crypto_unavailable")
+                ba_metrics.record_submit("crypto_unavailable")
+                raise HTTPException(status_code=503, detail={
+                    "code": 503, "error_code": "CRYPTO_UNAVAILABLE",
+                    "message": "申请服务暂不可用（服务端未配置加密密钥），请联系管理员"})
             _vr = "mismatch" if str(v_reason).startswith("mismatch") else (
                 v_reason if v_reason in ("expired", "reused") else "invalid")
             ba_metrics.record_verify(_vr)
@@ -4196,8 +4204,8 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
             try:
                 from src.domains.mgmt.auth import audit as auth_audit
                 auth_audit.log_audit(
-                    "beta_apply_verify_accepted", user_id=0,
-                    detail={"result": "rejected", "reason": _vr,
+                    "beta_apply_verify_rejected", user_id=0,
+                    detail={"reason": _vr,
                             "provider": account_type,
                             "login": auth_audit.mask_identifier(
                                 (body.accountName or "").strip())})
@@ -4285,10 +4293,12 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
         record_application(body.accountType, body.accountName, email,
                            email_verified=email_verified,
                            ip=get_client_ip(request))
-        # Issue #6300：转发成功后作废核验凭据（单次性锚点，同验证码消费口径）。
-        if verified:
-            from src.domains.mgmt.auth.beta_apply_verify import consume_credential
-            consume_credential((body.verifyToken or "").strip())
+    # Issue #6300：转发成功即作废核验凭据（单次性锚点）。作废与邮箱策略
+    # 无因果（旧实现挂在 is_valid 分支里时，邮箱不合规的提交验签通过
+    # 后凭据在 TTL 内可重复提交）——与「转发成功」同层执行。
+    if forwarded_ok and verified:
+        from src.domains.mgmt.auth.beta_apply_verify import consume_credential
+        consume_credential((body.verifyToken or "").strip())
 
     payload.setdefault("success", forwarded_ok)
     payload["email_configured"] = bool(email_configured)

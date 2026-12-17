@@ -41,7 +41,7 @@ def _crypto_key(monkeypatch):
 
 
 class TestVerifyRedirectEncoding:
-    """审查 F1：含 @/空格/非 ASCII 的 login 走回页 URL 必须单次编码、
+    """含 @/空格/非 ASCII 的 login 走回页 URL 必须单次编码、
     前端单次解码后与签发值相等（双重编码会让 mismatch_login 400 死局）。"""
 
     def _redirect_params(self, login):
@@ -264,6 +264,92 @@ class TestSubmitEndpointContract:
         tok = issue_verify_credential("gitcode", "alice")
         r = self._submit(client, verifyToken=tok, accountName="bob")
         assert r.status_code == 400
+
+
+class TestRegressionGuardsCS8:
+    """三条新分支的可失败护栏：
+
+    - crypto_unavailable → 503（改回 400 即红）
+    - 单次性作废与邮箱策略解耦（挪回邮箱分支即红）
+    - 拒绝路径落独立审计事件 beta_apply_verify_rejected（删掉即红）
+    """
+
+    @pytest.fixture
+    def client(self):
+        from fastapi.testclient import TestClient
+        from src.api.main import app
+        return TestClient(app)
+
+    def _submit(self, client, **overrides):
+        payload = {
+            "accountType": "gitcode", "accountName": "alice",
+            "email": "a@example.com", "reason": "test",
+            "identityType": "company", "surveyData": {},
+        }
+        payload.update(overrides)
+        return client.post("/api/settings/beta-apply/submit", json=payload)
+
+    def test_crypto_unavailable_maps_503(self, client, monkeypatch):
+        """密钥缺失 → 503 CRYPTO_UNAVAILABLE（不落 400「请重新验证」）。"""
+        import src.domains.mgmt.routes.settings as stmod
+        import src.kernel.crypto as crypto
+        monkeypatch.setattr(stmod, "_submit_guard", lambda *a, **k: None)
+        monkeypatch.setattr("src.domains.mgmt.auth.providers.check_login_exists", lambda t, n: {"status": "found"})
+        monkeypatch.setattr("src.domains.mgmt.auth.email_service.is_email_configured", lambda: False)
+        import src.kernel.config as _cfg
+        monkeypatch.setattr(_cfg, "ADMIN_CONSOLE_URL", "http://console")
+        monkeypatch.setattr(_cfg, "ADMIN_BETA_APPLY_API_KEY", "k")
+        def _no_key():
+            raise RuntimeError("GRAPE_DB_ENCRYPTION_KEY not set")
+        monkeypatch.setattr(crypto, "_get_key", _no_key)
+        r = self._submit(client, verifyToken="whatever.sig")
+        assert r.status_code == 503, r.text
+        assert r.json()["detail"]["error_code"] == "CRYPTO_UNAVAILABLE"
+
+    def test_consume_fires_regardless_of_email_policy(self, client, monkeypatch):
+        """作废与邮箱策略解耦：邮箱不合规（is_valid=False）+ 转发成功时凭据仍被烧。"""
+        import src.domains.mgmt.routes.settings as stmod
+        monkeypatch.setattr(stmod, "_submit_guard", lambda *a, **k: None)
+        monkeypatch.setattr("src.domains.mgmt.auth.providers.check_login_exists", lambda t, n: {"status": "found"})
+        monkeypatch.setattr("src.domains.mgmt.auth.email_service.is_email_configured", lambda: False)
+        import src.kernel.config as _cfg
+        monkeypatch.setattr(_cfg, "ADMIN_CONSOLE_URL", "http://console")
+        monkeypatch.setattr(_cfg, "ADMIN_BETA_APPLY_API_KEY", "k")
+        # 转发成功（上游 200），但 ProviderEmailPolicy.is_valid(email) 为 False
+        monkeypatch.setattr("httpx.post", lambda *a, **k: _FakeResp(200))
+        tok = issue_verify_credential("gitcode", "alice")
+        import src.domains.mgmt.auth.beta_apply_verify as bav
+        consumed = []
+        monkeypatch.setattr(bav, "consume_credential", lambda t: consumed.append(t))
+        r = self._submit(client, verifyToken=tok, email="not-a-valid-email")
+        assert r.status_code == 200, r.text
+        assert consumed == [tok], "凭据必须在转发成功后烧掉（与邮箱策略无关）"
+
+    def test_rejected_writes_independent_audit_event(self, client, monkeypatch):
+        """拒绝路径写 beta_apply_verify_rejected（不再是 accepted 下的 result=rejected）。"""
+        import src.domains.mgmt.routes.settings as stmod
+        import src.domains.mgmt.auth.audit as auth_audit
+        monkeypatch.setattr(stmod, "_submit_guard", lambda *a, **k: None)
+        monkeypatch.setattr("src.domains.mgmt.auth.providers.check_login_exists", lambda t, n: {"status": "found"})
+        monkeypatch.setattr("src.domains.mgmt.auth.email_service.is_email_configured", lambda: False)
+        import src.kernel.config as _cfg
+        monkeypatch.setattr(_cfg, "ADMIN_CONSOLE_URL", "http://console")
+        monkeypatch.setattr(_cfg, "ADMIN_BETA_APPLY_API_KEY", "k")
+        events = []
+        monkeypatch.setattr(auth_audit, "log_audit",
+                            lambda et, **kw: events.append((et, kw.get("detail") or {})))
+        r = self._submit(client, verifyToken="garbage.sig")
+        assert r.status_code == 400
+        types = [e[0] for e in events]
+        assert "beta_apply_verify_rejected" in types, events
+        assert "beta_apply_verify_accepted" not in types
+
+
+class _FakeResp:
+    def __init__(self, code):
+        self.status_code = code
+    def json(self):
+        return {"success": True}
 
 
 class TestOAuthVerifyFlow:
