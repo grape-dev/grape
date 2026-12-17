@@ -5397,11 +5397,30 @@ async def _presence_heartbeat_loop(client, runtime_ids, interval: float) -> None
         await asyncio.sleep(interval)
 
 
+# Issue #7186：空转退避上限。服务端支持 wait_seconds 时一轮 claim 已阻塞到 hold 到期，
+# 本轮耗时会吃掉退避；服务端不支持（立即返回空）时退避逐步放大到此上限，避免 3s 空转。
+CLAIM_IDLE_BACKOFF_MAX_SECONDS = 30.0
+
+
+def _claim_wait_seconds_env() -> float:
+    try:
+        return max(0.0, float(os.environ.get("RUNTIME_CLAIM_WAIT_SECONDS", "30")))
+    except (TypeError, ValueError):
+        return 30.0
+
+
+def _next_claim_idle_backoff(current: float, poll_interval: float) -> float:
+    """空转轮次后的下一轮退避：至少 poll_interval，按 2 倍放大，封顶 30s。"""
+    floor = max(float(poll_interval or 0), 0.0)
+    grown = max(floor, float(current or 0) * 2)
+    return min(grown, max(CLAIM_IDLE_BACKOFF_MAX_SECONDS, floor))
+
+
 async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_concurrent,
                     engine_by_rid: dict | None = None, installed=None, device_name="",
                     _test_execute=None, _test_active=None, _test_active_tasks=None,
                     _test_active_task_objs=None, _execute_fn=None,
-                    _test_active_run_tokens=None):
+                    _test_active_run_tokens=None, claim_wait_seconds: float | None = None):
     # tid → 认领时的 started_at（执行代次 / run_token）。服务端每次回炉 + 重新派发都会刷新
     active_sessions = _test_active if _test_active is not None else set()
     active_tasks = _test_active_tasks if _test_active_tasks is not None else {}
@@ -5422,6 +5441,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     _empty_ids_warn_interval_s = _empty_ids_warn_interval()
     # 初值回拨一个间隔，让「首次满载」当轮就出日志（含父子等待提示），之后按间隔节流。
     _capacity_warn_at = -_empty_ids_warn_interval_s
+    if claim_wait_seconds is None:
+        claim_wait_seconds = _claim_wait_seconds_env()
+    claim_wait_seconds = max(0.0, float(claim_wait_seconds or 0))
+    _idle_backoff = float(poll_interval or 0)
 
     async def _purge_active_task(tid: str) -> None:
         _obj = active_task_objs.get(tid)
@@ -5576,6 +5599,12 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         random.shuffle(_shuffled_rids)
         # Issue #4082：本轮任一次 id_missing → 本轮结束后强制重注册（退避，见下方）
         _reregister_due = False
+        # Issue #7186：本轮耗时决定尾部还要不要补睡——服务端 hold 已消耗的时间不重复等待。
+        _round_t0 = asyncio.get_running_loop().time()
+        _claimed_any = False
+        # 多引擎串行 claim 时逐个 hold 会把整轮拉长到 N×hold（排后面的引擎最坏等 N×hold），
+        # 因此只在单引擎时启用服务端 hold；多引擎用尾部的客户端退避把总请求降到同一量级。
+        _round_claim_wait = claim_wait_seconds if len(runtime_ids) <= 1 else 0.0
         for rid in _shuffled_rids:
             try:
                 _claim_resp = None
@@ -5615,7 +5644,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     for _tag in _db_tags:
                         _resp = await client.claim_by_tag(rid, _tag,
                                                           supports_obs_url=_OBS_SUPPORT,
-                                                          prefer_fallback=_OBS_FALLBACK)
+                                                          prefer_fallback=_OBS_FALLBACK,
+                                                          wait_seconds=_round_claim_wait)
                         if _resp and _resp.get("task"):
                             _claim_resp = _resp
                             break
@@ -5624,7 +5654,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _claim_resp = _resp
                 if not _claim_resp or not _claim_resp.get("task"):
                     _legacy_resp = await client.claim(rid, supports_obs_url=_OBS_SUPPORT,
-                                              prefer_fallback=_OBS_FALLBACK)
+                                              prefer_fallback=_OBS_FALLBACK,
+                                              wait_seconds=_round_claim_wait)
                     if _legacy_resp and _legacy_resp.get("task"):
                         _claim_resp = _legacy_resp
                     elif _legacy_resp and _legacy_resp.get("scan_request") and not _claim_resp:
@@ -5661,6 +5692,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             task = (_claim_resp or {}).get("task") if _claim_resp else None
             if not task:
                 continue
+            _claimed_any = True
             tid = task.get("id", "")
             e = engine_by_rid.get(rid, "")
             if tid in active_tasks:
@@ -6476,7 +6508,15 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 else:
                     log.warning(f"sid watchdog: cleaned ghost tid={_tid} sid={_sid} (server status={_state}, no task obj for kill)")
 
-        await asyncio.sleep(poll_interval + random.uniform(0, poll_interval * 0.3))
+        # Issue #7186：有任务立即回到下一轮；空转按退避放大，扣掉本轮 claim 已经阻塞的时长。
+        if _claimed_any:
+            _idle_backoff = float(poll_interval or 0)
+        else:
+            _idle_backoff = _next_claim_idle_backoff(_idle_backoff, poll_interval)
+        _idle_elapsed = asyncio.get_running_loop().time() - _round_t0
+        _idle_sleep = max(0.0, _idle_backoff - _idle_elapsed)
+        if _idle_sleep > 0:
+            await asyncio.sleep(_idle_sleep + random.uniform(0, poll_interval * 0.3))
 
 
 def _read_local_worker_version() -> str:

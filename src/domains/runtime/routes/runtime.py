@@ -2249,6 +2249,8 @@ class RuntimeClaimBody(BaseModel):
     # Issue #4360：允许接管当前 stage 的 queued 节点（占位 task）。
     # 默认 false：placeholder 对 claim_by_tag 不可见，行为与现状一致。
     allow_queue: bool = False
+    # Issue #7186：长轮询 hold 上限（秒）。缺省 0 = 立即返回，旧 worker 行为不变。
+    wait_seconds: float = 0.0
 
     @model_validator(mode="after")
     def _expected_pair(self):
@@ -2256,6 +2258,47 @@ class RuntimeClaimBody(BaseModel):
             raise ValueError(
                 "expected_task_id and expected_event_seq must be provided together")
         return self
+
+
+# Issue #7186：hold 期间按此周期重新查询队列（释放任何锁后再等待）。
+# 3s 与旧的空轮询周期同量级，DB 查询频次不增；HTTP 空转请求数降到 1/10。
+RUNTIME_CLAIM_HOLD_RECHECK_SECONDS = 3.0
+RUNTIME_CLAIM_MAX_WAIT_SECONDS = 60.0
+
+
+def _claim_wait_seconds(body: RuntimeClaimBody | None) -> float:
+    """请求的 hold 秒数：缺省/脏值 → 0，并夹到服务端上限。"""
+    if body is None:
+        return 0.0
+    try:
+        requested = float(getattr(body, "wait_seconds", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(requested, RUNTIME_CLAIM_MAX_WAIT_SECONDS))
+
+
+def _claim_has_work(resp) -> bool:
+    return bool(isinstance(resp, dict) and (resp.get("task") or resp.get("scan_request")))
+
+
+async def _claim_with_hold(attempt, wait_seconds: float):
+    """在 wait_seconds 内重复尝试领取；无任务时异步让出，到期返回空。
+
+    attempt 每次独立查询并领取——hold 不持有 db_lock，也不占用 anyio 线程：
+    等待走 asyncio.sleep，查询走 to_thread，二者不叠加阻塞。
+    """
+    if wait_seconds <= 0:
+        return await attempt()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_seconds
+    while True:
+        resp = await attempt()
+        if _claim_has_work(resp):
+            return resp
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return resp
+        await asyncio.sleep(min(RUNTIME_CLAIM_HOLD_RECHECK_SECONDS, remaining))
 
 
 def _require_runtime_admin(runtime_id: int, user: dict) -> None:
@@ -2437,7 +2480,7 @@ def _request_base_url(request) -> str:
 
 
 @router.post("/runtimes/{runtime_id}/tasks/claim")
-def runtime_claim(runtime_id: int, request: Request, body: RuntimeClaimBody | None = None,
+async def runtime_claim(runtime_id: int, request: Request, body: RuntimeClaimBody | None = None,
                         credential_id: int = Depends(_require_credential)):
     """按 runtime_id 拉取队首任务或 null（确定路由 D3 + 串行槽 D9）。
 
@@ -2448,7 +2491,17 @@ def runtime_claim(runtime_id: int, request: Request, body: RuntimeClaimBody | No
     Issue #520：body 成对携带 expected_task_id/expected_event_seq 时透传服务层，
     在 db_lock 临界区内原子校验目标身份（未命中返回无任务，不回退 FIFO）；
     未提供 expected 保持原 FIFO 路径零改动（旧客户端零影响）。
+
+    Issue #7186：body.wait_seconds > 0 时改长轮询（hold），无任务则到期返回空。
     """
+    async def _attempt():
+        return await asyncio.to_thread(_claim_once, runtime_id, request, body, credential_id)
+
+    return await _claim_with_hold(_attempt, _claim_wait_seconds(body))
+
+
+def _claim_once(runtime_id: int, request: Request, body: RuntimeClaimBody | None,
+                credential_id: int):
     task = service.claim(
         runtime_id,
         expected_task_id=(body.expected_task_id or None) if body else None,
@@ -2980,8 +3033,14 @@ def _task_env_injection_diagnostic(task_id: str, credential_id: int) -> dict | N
 async def runtime_claim_by_tag(runtime_id: int, tag: str,
                                body: RuntimeClaimBody | None = None,
                                credential_id: int = Depends(_require_credential)):
-    """认领高频路径：async 包装，避免与长请求争线程池。"""
-    return await asyncio.to_thread(_claim_by_tag_impl, runtime_id, tag, body, credential_id)
+    """认领高频路径：async 包装，避免与长请求争线程池。
+
+    Issue #7186：body.wait_seconds > 0 时在 hold 窗口内重复尝试，无任务到期返回空。
+    """
+    async def _attempt():
+        return await asyncio.to_thread(_claim_by_tag_impl, runtime_id, tag, body, credential_id)
+
+    return await _claim_with_hold(_attempt, _claim_wait_seconds(body))
 
 
 def _claim_by_tag_impl(runtime_id: int, tag: str,
@@ -3241,26 +3300,41 @@ def _claim_body_v1(body: RuntimeClaimBodyV2 | None) -> RuntimeClaimBody | None:
         prefer_fallback=body.prefer_fallback,
         expected_task_id=body.expected_task_id,
         expected_event_seq=body.expected_event_seq,
-        allow_queue=body.allow_queue)
+        allow_queue=body.allow_queue,
+        wait_seconds=body.wait_seconds)
 
 
-@router.post("/runtimes/uid/{engine_uid}/tasks/claim")
 def runtime_claim_v2(engine_uid: str, body: RuntimeClaimBodyV2 | None = None,
-                     credential_id: int = Depends(_require_credential),
+                     credential_id: int = 0,
                      request: Request = None):  # type: ignore[assignment]
-    """Issue #1011 v2 claim：按 engine_uid 认领（uid 失效回退 body.runtime_id）。
+    """Issue #1011 v2 claim（单次领取核心）：按 engine_uid 认领（uid 失效回退 runtime_id）。
 
-    寻址键转换后直接调 v1 runtime_claim（服务层语义零漂移）；
+    寻址键转换后直接调 v1 单次领取（服务层语义零漂移）；
     payload 与 v1 一致双带 id+uid 三键（engine_uid/engine_name_snapshot/pool_engine_uids）。
 
-    v1 签名是 (runtime_id, request, body, credential_id)，这里必须把 request 原样透传：
+    v1 单次签名是 (runtime_id, request, body, credential_id)，这里必须把 request 原样透传：
     缺参时位置参数错位（body 收到 credential_id 这个 int），每次 uid claim 都 500
     `'int' object has no attribute 'expected_task_id'`，引擎只能退回 claim-by-tag。
     request 放在末位并允许 None：单元测试直接调用本函数时不传 Request，
     `_request_base_url(None)` 返回空串，不影响认领语义。
+
+    Issue #7186：HTTP 长轮询入口是 runtime_claim_v2_http；本函数保持同步单次领取，
+    供路由直调测试与 bound 复用。
     """
     rid = _resolve_runtime_by_uid(engine_uid, body.runtime_id if body else 0, credential_id)
-    return runtime_claim(rid, request, _claim_body_v1(body), credential_id)
+    return _claim_once(rid, request, _claim_body_v1(body), credential_id)
+
+
+@router.post("/runtimes/uid/{engine_uid}/tasks/claim")
+async def runtime_claim_v2_http(engine_uid: str, body: RuntimeClaimBodyV2 | None = None,
+                                credential_id: int = Depends(_require_credential),
+                                request: Request = None):  # type: ignore[assignment]
+    """Issue #1011 v2 claim HTTP 入口；Issue #7186 在此叠加长轮询 hold。"""
+    async def _attempt():
+        return await asyncio.to_thread(runtime_claim_v2, engine_uid, body,
+                                       credential_id, request)
+
+    return await _claim_with_hold(_attempt, _claim_wait_seconds(body))
 
 
 @router.post("/runtimes/uid/{engine_uid}/tasks/claim-by-tag/{tag}")
