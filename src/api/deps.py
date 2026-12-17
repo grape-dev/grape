@@ -966,13 +966,15 @@ class UserToken(str):
     credential_kind: str
     pat_fallback: object
     identifier: str
+    user_id: str
 
     def __new__(cls, token: str, *, credential_kind: str = "",
-                pat_fallback=None, identifier: str = ""):
+                pat_fallback=None, identifier: str = "", user_id: str = ""):
         obj = super().__new__(cls, token or "")
         obj.credential_kind = credential_kind   # "pat" / "oauth" / ""（未标注）
         obj.pat_fallback = pat_fallback         # callable() -> str；仅 403 时调用
         obj.identifier = identifier             # 账号标识（排障用，不参与权限判定）
+        obj.user_id = str(user_id or "")         # 平台用户主键（回落日志用，不含凭据）
         return obj
 
 
@@ -1011,7 +1013,8 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
                     return "" if not _alt or str(_alt) == _own else str(_alt)
 
                 return UserToken(_pat, credential_kind="pat",
-                                 pat_fallback=_pat_403_fallback, identifier=username)
+                                 pat_fallback=_pat_403_fallback, identifier=username,
+                                 user_id=user_id)
         except Exception as e:
             log.warning(f"get_user_token_for: credential-domain PAT lookup failed "
                         f"(user={user_id}, provider={provider}): {e}")
@@ -1021,7 +1024,8 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
     # 下面 OAuth 分支的返回值统一标注凭据来源（UserToken），便于 403 归因与排障；
     # token 的字符串语义、刷新语义与返回条件均不变（Issue #7347 只加随行属性）。
     def _oauth_tok(tok: str) -> str:
-        return UserToken(tok, credential_kind="oauth", identifier=username)
+        return UserToken(tok, credential_kind="oauth", identifier=username,
+                         user_id=user_id)
 
     token = _get_oauth_token_from_identity(username, provider)
     if not token and user_id == "":

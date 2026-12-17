@@ -223,8 +223,66 @@ def test_form_channel_retries_once(monkeypatch):
     assert fake.calls[1].endswith(_OAUTH)
 
 
+# ---------- ③b 开关与审计日志 ----------
+
+def test_switch_off_disables_fallback_entirely(monkeypatch):
+    """GRAPE_PAT_403_OAUTH_FALLBACK=0 → 连判据都不进，行为退回未引入本机制之前。"""
+    monkeypatch.setenv("GRAPE_PAT_403_OAUTH_FALLBACK", "0")
+    assert pat_403_fallback_token(_pat_token(), 403, _ACCESS_DENIED) == ""
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED)])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError):
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r/issues/8/comments", _pat_token())
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize("value", ["1", "true", "on", "", "yes"])
+def test_switch_default_on(monkeypatch, value):
+    if value == "":
+        monkeypatch.delenv("GRAPE_PAT_403_OAUTH_FALLBACK", raising=False)
+    else:
+        monkeypatch.setenv("GRAPE_PAT_403_OAUTH_FALLBACK", value)
+    assert pat_403_fallback_token(_pat_token(), 403, _ACCESS_DENIED) == _OAUTH
+
+
+def test_fallback_records_usage_audit(monkeypatch):
+    """命中回落记一条可盘点「谁还在用弱 PAT」的审计：operation/user_id/repo_key。"""
+    seen = []
+    monkeypatch.setattr("src.kernel.persistence.credential_usage_log.log_usage",
+                        lambda *a, **kw: seen.append((a, kw)))
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(200, '{"ok":1}', {"ok": 1})])
+    monkeypatch.setattr(rm, "_requests", fake)
+    tok = deps.UserToken(_PAT, credential_kind="pat", pat_fallback=lambda: _OAUTH,
+                         user_id="58b329b2")
+    rm._req("GET", "https://gitcode.com/api/v5/repos/huaweicloudeducation/university-platform/issues/8/comments", tok)
+    assert len(seen) == 1
+    _args, kw = seen[0]
+    assert kw["operation"] == "pat_403_oauth_fallback_ok"
+    assert kw["user_id"] == "58b329b2"
+    assert kw["repo_key"] == "gitcode:huaweicloudeducation/university-platform"
+    assert kw["credential_kind"] == "user_credentials"
+
+
+def test_fallback_failure_records_audit_with_failed_operation(monkeypatch):
+    seen = []
+    monkeypatch.setattr("src.kernel.persistence.credential_usage_log.log_usage",
+                        lambda *a, **kw: seen.append(kw))
+    fake = _FakeRequests([_Resp(403, _ACCESS_DENIED), _Resp(404, '{"m":"Not Found"}')])
+    monkeypatch.setattr(rm, "_requests", fake)
+    with pytest.raises(UpstreamAPIError):
+        rm._req("GET", "https://gitcode.com/api/v5/repos/o/r", _pat_token())
+    assert [s["operation"] for s in seen] == ["pat_403_oauth_fallback_failed"]
+
+
+def test_user_id_propagates_to_ident_token():
+    tok = deps.UserToken(_PAT, credential_kind="pat", pat_fallback=lambda: _OAUTH,
+                         user_id="58b329b2", identifier="fatiaolanlan")
+    wrapped = _IdentToken(tok, "gitcode:o/r", "user")
+    assert wrapped.user_id == "58b329b2"
+    assert wrapped.credential_kind == "pat"
+
+
 # ---------- ④ 非 gitcode provider：行为零变化（机检守卫） ----------
-#
 # github / gitee / gitlab 各有独立传输层（repo_manager._github_req_with_headers /
 # providers/gitee.request / providers/gitlab.request），本次改动只接在 gitcode 的两个
 # 通道上。以下用例把「行为与改动前完全一致」钉成断言，而不是靠口头保证：

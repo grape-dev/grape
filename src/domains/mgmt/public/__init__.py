@@ -8272,9 +8272,12 @@ def gitcode_req_form(method: str, url: str, token: str, data):
         _alt = _impl.pat_403_fallback_token(token, resp.status_code, resp.text)
         if _alt:
             try:
-                return gitcode_req_form(method, url, _alt, data)
+                _data = gitcode_req_form(method, url, _alt, data)
             except Exception:  # noqa: BLE001 - 回落失败保持原 403 语义
+                _impl._audit_pat_scope_fallback(token, url, ok=False)
                 raise _impl.UpstreamAPIError(method, url, resp.status_code, resp.text)
+            _impl._audit_pat_scope_fallback(token, url, ok=True)
+            return _data
         raise _impl.UpstreamAPIError(method, url, resp.status_code, resp.text)
     return resp.json() if resp.text.strip() else {}
 

@@ -344,6 +344,44 @@ def upstream_timeout_seconds(default: float = 25.0) -> float:
 _PAT_SCOPE_DENIED_HINTS = ("un_know", "unauthorized access", "未授权")
 
 
+def _repo_key_from_api_url(url: str) -> str:
+    """从上游 API URL 取 ``<provider>:<owner>/<repo>``（取不到就空串，仅用于审计字段）。"""
+    try:
+        import re as _re
+        m = _re.search(r"/repos/([^/]+)/([^/?#]+)", str(url or ""))
+        if not m:
+            return ""
+        host = "gitcode"
+        if "github.com" in url:
+            host = "github"
+        elif "gitee.com" in url:
+            host = "gitee"
+        elif "gitlab" in url:
+            host = "gitlab"
+        return f"{host}:{m.group(1)}/{m.group(2)}"
+    except Exception:  # noqa: BLE001 - 审计字段派生失败不影响主流程
+        return ""
+
+
+def _audit_pat_scope_fallback(token, url: str, ok: bool) -> None:
+    """记一条「PAT 无仓库作用域 → 回落 OAuth」的凭据使用审计（只增不改，失败不阻断）。
+
+    用于事后盘点「谁还在用弱 PAT」：operation 区分 ok / failed，user_id 是凭据归属者，
+    repo_key 是本次打到的仓库。走既有 credential_usage_log 异步队列，主流程零阻塞。
+    """
+    try:
+        from src.kernel.persistence.credential_usage_log import log_usage
+        log_usage(
+            "",
+            user_id=str(getattr(token, "user_id", "") or ""),
+            credential_kind="user_credentials",
+            executor_context="vcs_proxy",
+            operation="pat_403_oauth_fallback_" + ("ok" if ok else "failed"),
+            repo_key=_repo_key_from_api_url(url))
+    except Exception:  # noqa: BLE001 - 审计失败不阻断业务（与 log_usage 自身语义一致）
+        pass
+
+
 def pat_403_fallback_token(token, status_code, message) -> str:
     """Issue #7347：上游 403 且本次凭据是「凭据域 PAT」→ 返回同一用户的备用令牌。
 
@@ -360,7 +398,13 @@ def pat_403_fallback_token(token, status_code, message) -> str:
         令牌无关，重试用另一条令牌也不会好，只会多打一次上游；
       - 备用令牌存在且与当前令牌不同。
     写操作在 403 下必然未落地，因此重试对 POST/PUT/PATCH/DELETE 同样安全。
+
+    可关闭：``GRAPE_PAT_403_OAUTH_FALLBACK=0``（或 false/off/no）→ 任何 403 都不回落，
+    行为退回未引入本机制之前的样子（回滚不需要改代码）。
     """
+    if str(os.environ.get("GRAPE_PAT_403_OAUTH_FALLBACK", "1")).strip().lower() in (
+            "0", "false", "off", "no"):
+        return ""
     try:
         if int(status_code or 0) != 403:
             return ""
@@ -421,17 +465,22 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None) -> di
             if _alt:
                 log.warning(f"pat_403_fallback_oauth method={method} "
                             f"path={url.split('?', 1)[0]} status=403 "
-                            f"reason=pat_without_repo_scope")
+                            f"reason=pat_without_repo_scope "
+                            f"user={getattr(token, 'user_id', '') or '-'}")
                 try:
-                    return _req(method, url, _alt, body)
+                    _data = _req(method, url, _alt, body)
                 except Exception as _fe:  # noqa: BLE001 - 回落只为「救回成功」
                     # 回落再次失败：对外错误语义必须与改动前逐字一致（同一个 403 + 上游原文），
                     # 不把备用令牌那条的新错误（可能是 404/其它状态码）透出去。
                     log.warning(f"pat_403_fallback_failed method={method} "
                                 f"path={url.split('?', 1)[0]} err={type(_fe).__name__} "
-                                f"status={getattr(_fe, 'status_code', '')}")
+                                f"status={getattr(_fe, 'status_code', '')} "
+                                f"user={getattr(token, 'user_id', '') or '-'}")
+                    _audit_pat_scope_fallback(token, url, ok=False)
                     raise UpstreamAPIError(method, url, resp.status_code, resp.text,
                                            headers=getattr(resp, "headers", None))
+                _audit_pat_scope_fallback(token, url, ok=True)
+                return _data
             # Issue #549: 上游真实状态码透传（不截断 message），供 _vcs_req 分流
             # Issue #6045：一并保留上游 request-id（响应头），供 repo_archived 留证。
             raise UpstreamAPIError(method, url, resp.status_code, resp.text,
