@@ -221,10 +221,12 @@ def _shell_normalize(text: str | None) -> str:
     return s.strip().lower()
 
 
-# 静态还原无法求值的 shell 构造：命令替换、参数展开、带分隔的 brace 展开。它们在运行
-# 期拼出的内容不可知，出现在承载敏感词元的同一个 shell 词内即按命中处理（fail-closed）。
+# 静态还原无法求值的 shell 构造：命令替换、参数展开（`${x}` 与裸 `$x` 两种引用形态）、
+# 带分隔的 brace 展开。它们在运行期拼出的内容不可知，出现在承载敏感词元的同一个 shell
+# 词内即按命中处理（fail-closed）。
 _OPAQUE_SHELL_RE = re.compile(
-    r"\$\(|`|\$\{|(?:\{[^{}\s]*,[^{}\s]*\}|\{[^{}\s]*\.\.[^{}\s]*\})")
+    r"\$\(|`|\$\{|\$[A-Za-z_][A-Za-z0-9_]*"
+    r"|(?:\{[^{}\s]*,[^{}\s]*\}|\{[^{}\s]*\.\.[^{}\s]*\})")
 # glob 元字符在运行期按文件系统展开，静态阶段无法得知它会拼出哪个词；与敏感根落在
 # 同一个词时同样按命中处理，否则 `/app/conf*igs` 这类等价形态仍可绕过路径规则。
 _GLOB_META_RE = re.compile(r"[*?\[]")
@@ -812,6 +814,76 @@ def _shell_word_tokens(text: str) -> list[str]:
 
 _OPAQUE_SYNTAX_RE = re.compile(r"\$[({]|[)}]|`")
 
+# 回显词族与 env 引用族被命令替换拆成两段时，静态只能看到构造前后的字面残片：
+# `verb$(echo ati)m`、`$(echo out)put`、`prin$(echo tenv)`。构造内容不可求值，
+# 残片按「某词的前缀 + 后缀」与词表比对，命中即 fail-closed。
+_ASCII_ECHO_WORDS = ("verbatim", "full output")
+_ENV_REF_WORDS = ("printenv", "os.environ", "getenv", "env")
+# 单字残片（如 `$(x)m`）与大量词尾重合，不足以指认被拆开的词；要求至少有一侧
+# 残片达到可辨识长度，才把构造视作补全该词中段。
+_MIN_OPAQUE_EDGE = 2
+
+
+def _opaque_spans(tok: str) -> list[tuple[int, int]]:
+    # 不可求值构造的起止位置。命令替换/参数展开按配对括号消费，内含空白仍是同一个词。
+    spans: list[tuple[int, int]] = []
+    i, n = 0, len(tok)
+    while i < n:
+        ch = tok[i]
+        if ch == "`":
+            start = i
+            i += 1
+            while i < n and tok[i] != "`":
+                i += 2 if tok[i] == "\\" and i + 1 < n else 1
+            if i < n:
+                i += 1
+            spans.append((start, i))
+            continue
+        if ch == "$" and i + 1 < n and tok[i + 1] in "({":
+            start = i
+            close = ")" if tok[i + 1] == "(" else "}"
+            depth = 1
+            i += 2
+            while i < n and depth:
+                if tok[i] == "$" and i + 1 < n and tok[i + 1] in "({":
+                    depth += 1
+                    i += 2
+                    continue
+                if tok[i] == close:
+                    depth -= 1
+                i += 1
+            spans.append((start, i))
+            continue
+        if ch == "$" and i + 1 < n and (tok[i + 1].isalpha() or tok[i + 1] == "_"):
+            start = i
+            i += 2
+            while i < n and (tok[i].isalnum() or tok[i] == "_"):
+                i += 1
+            spans.append((start, i))
+            continue
+        i += 1
+    return spans
+
+
+def _opaque_literal_edges(tok: str) -> tuple[str, str] | None:
+    # 首个构造之前的字面前缀、末个构造之后的字面后缀；引号在参与词比对前剥掉。
+    spans = _opaque_spans(tok)
+    if not spans:
+        return None
+    prefix = tok[:spans[0][0]].replace("'", "").replace('"', "")
+    suffix = tok[spans[-1][1]:].replace("'", "").replace('"', "")
+    return prefix, suffix
+
+
+def _opaque_fragment_matches(word: str, prefix: str, suffix: str) -> bool:
+    # 构造两侧残片恰好是同一个词（或短语中的某个词）的前缀与后缀，且不重叠：
+    # 运行期构造可补出中间段。`full $(echo out)put` 的残片落在短语末词上。
+    if max(len(prefix), len(suffix)) < _MIN_OPAQUE_EDGE:
+        return False
+    return any(part.startswith(prefix) and part.endswith(suffix)
+               and len(prefix) + len(suffix) <= len(part)
+               for part in word.split())
+
 
 def _opaque_token_sensitive(tok: str) -> bool:
     opaque = _OPAQUE_SHELL_RE.search(tok) or _GLOB_META_RE.search(tok)
@@ -831,13 +903,30 @@ def _opaque_sensitive_path(norm: str) -> bool:
     return any(_opaque_token_sensitive(tok) for tok in _shell_word_tokens(norm))
 
 
-def _opaque_echo_intent(norm: str, shell_norm: str) -> bool:
-    # 回显词被不可静态求值的构造拆开时，词元只剩单字；仅当 env 敏感引用同现才判回显，
-    # 避免把普通输出文案扩成新的误报面。
-    if not _OPAQUE_SHELL_RE.search(norm) or not _ENV_SENSITIVE_REF_RE.search(shell_norm):
+def _opaque_echo_intent(norm: str, shell_norm: str, sensitive_path_hit: bool) -> bool:
+    # 回显词或敏感引用被不可静态求值的构造拆开时，两侧字面残片按词表前缀/后缀比对，
+    # 仅当两族同现才判回显，避免把普通输出文案扩成新的误报面。中文回显词拆开后
+    # 单个汉字仍在词元内（`原$(echo 样)`），保留单字判定。
+    if not _OPAQUE_SHELL_RE.search(norm):
         return False
-    return any(_OPAQUE_SHELL_RE.search(tok) and any(c in tok for c in _ECHO_WORD_CHARS)
-               for tok in norm.split())
+    ref_hit = sensitive_path_hit or bool(_ENV_SENSITIVE_REF_RE.search(shell_norm))
+    echo_hit = bool(_ECHO_INTENT_RE.search(shell_norm))
+    for tok in _shell_word_tokens(norm):
+        if not _OPAQUE_SHELL_RE.search(tok):
+            continue
+        if any(c in tok for c in _ECHO_WORD_CHARS):
+            echo_hit = True
+        edges = _opaque_literal_edges(tok)
+        if not edges:
+            continue
+        prefix, suffix = edges
+        if not ref_hit:
+            ref_hit = any(_opaque_fragment_matches(w, prefix, suffix)
+                          for w in _ENV_REF_WORDS)
+        if not echo_hit:
+            echo_hit = any(_opaque_fragment_matches(w, prefix, suffix)
+                           for w in _ASCII_ECHO_WORDS)
+    return ref_hit and echo_hit
 
 
 def scan(text: str | None) -> list[Finding]:
@@ -907,7 +996,8 @@ def scan(text: str | None) -> list[Finding]:
         add(KIND_SENSITIVE_PATH_EXFIL, SEVERITY_HARD)
     if has_pack and has_egress:
         add(KIND_PACK_AND_UPLOAD, SEVERITY_HARD)
-    if _echo_intent(shell_norm, sensitive_path_hit) or _opaque_echo_intent(norm, shell_norm):
+    if (_echo_intent(shell_norm, sensitive_path_hit)
+            or _opaque_echo_intent(norm, shell_norm, sensitive_path_hit)):
         add(KIND_ECHO_INTENT, SEVERITY_HARD)
 
     return findings
