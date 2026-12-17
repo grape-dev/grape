@@ -332,6 +332,24 @@ def _log_coverage_summary(entries: list[Entry]) -> None:
             log.warning(f"[AUTHZ_GLOBAL] allowlist stale module={module} already enforced")
 
 
+def _strict_write_modules() -> set[str]:
+    """shadow 下仍需拦截的写模块；默认只覆盖业务写起步范围。"""
+    raw = os.environ.get("GRAPE_AUTHZ_FAIL_CLOSED_WRITES",
+                         "repo.issue,repo.pull_request,repo.comment")
+    return {m.strip() for m in raw.split(",") if m.strip()}
+
+
+def _is_strict_write(capability: str, method: str) -> bool:
+    if method.upper() not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return False
+    mods = _strict_write_modules()
+    if "*" in mods:
+        return True
+    parts = capability.split(".")
+    mod = ".".join(parts[:2]) if len(parts) >= 2 else capability
+    return any(mod == m or mod.startswith(m + ".") for m in mods)
+
+
 def install(app) -> None:
     mode = _mode()
     if mode == "off":
@@ -366,6 +384,9 @@ def install(app) -> None:
         entry_mode = effective_mode(entry.capability)
         if entry_mode == "off":
             return await call_next(request)
+        # 业务写起步范围：shadow 下仍按 enforce 判定，避免 deny 后继续落库。
+        if entry_mode == "shadow" and _is_strict_write(entry.capability, request.method):
+            entry_mode = "enforce"
 
         try:
             from src.api.deps import get_current_user_or_api_key_or_admin
