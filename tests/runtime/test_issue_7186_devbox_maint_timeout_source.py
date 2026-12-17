@@ -54,8 +54,12 @@ def test_devbox_maint_invalid_env_cold_import_no_nameerror(monkeypatch, tmp_path
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("DEVBOX_MAINT_")}
     env["DEVBOX_MAINT_DNS_FIX_TIMEOUT"] = "not-a-number"
+    import pathlib
+    repo_root = pathlib.Path(m_file).parents[5] if False else None
+    import src.domains.runtime.agents.sandbox.backends.devbox as m
+    repo_root = pathlib.Path(m.__file__).resolve().parents[5]
     code = ("import src.domains.runtime.agents.sandbox.backends.devbox as m; "
             "assert m._MAINT_DNS_FIX_TIMEOUT == 10; print('ok')")
     r = subprocess.run([sys.executable, "-c", code], env=env,
-                       cwd=tmp_path, capture_output=True, text=True, timeout=60)
+                       cwd=str(repo_root), capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, f"cold import failed: {r.stderr[-400:]}"
