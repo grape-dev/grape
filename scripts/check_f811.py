@@ -7,9 +7,11 @@
 `mgmt/user/db.py` 5 等），此前**没有任何门禁调用** `ruff check --select F811`——
 `pyproject.toml` 里的 dev 依赖只是「装了才用」，静默失效（PR #2077 复审 Optional）。
 
-规则：当前 F811 命中数 > `configs/f811_baseline.json` 的 total 即 FAIL。
-棘轮只允许减少：清零或下降后跑 `--update-baseline` 收紧，基线随之下降，杜绝长期存量变成
-「反正有基线」的垃圾桶（与 `check_async_blocking.py` / `check_undefined_names.py` 同款口径）。
+规则：当前 F811 命中数与 `configs/f811_baseline.json` 的 total 不等（上升或下降）即 FAIL，
+并报「需刷新基线 + 实测值」——只比「是否超基线」时，基线陈旧会把新增重定义伪装成通过
+（Issue #5177）。棘轮只允许减少：清零或下降后跑 `--update-baseline` 收紧，基线随之下降，
+杜绝长期存量变成「反正有基线」的垃圾桶（与 `check_async_blocking.py` / `check_undefined_names.py`
+同款口径）；抬升基线须显式 `--allow-increase`。
 
 ruff 不可用时**显式失败**，不伪装成通过——门禁静默降级正是 Issue #4158 要修的病症。
 可用的 ruff 有两个来源（Issue #5329）：优先当前解释器的 `python -m ruff`；若它没装
@@ -22,11 +24,12 @@ rc=1、stderr=`No module named ruff`）也不得解析成「0 处命中」，一
 用法：
     python3 scripts/check_f811.py                  # 校验（CI / 本地）
     python3 scripts/check_f811.py --list           # 打印全部命中明细
-    python3 scripts/check_f811.py --update-baseline  # 收紧基线（仅在命中数下降时）
+    python3 scripts/check_f811.py --update-baseline  # 收紧基线（命中数下降时）
+    python3 scripts/check_f811.py --update-baseline --allow-increase  # 显式抬升基线
     python3 scripts/check_f811.py tests            # 指定扫描根（默认 src）
 
 退出码契约（Issue #6518，check-all.sh 按此分类）：
-    0 = 通过；1 = F811 超基线（代码违规，或执行类错误 fail-closed）；2 = ruff 环境缺失。
+    0 = 通过；1 = F811 超基线 / 基线漂移（代码违规，或执行类错误 fail-closed）；2 = ruff 环境缺失。
 """
 from __future__ import annotations
 
@@ -38,6 +41,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+# 同目录模块（ratchet_common）在「直接执行」与「按路径加载」两种入口下都要可解析
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import ratchet_common  # noqa: E402
+
+NAME = "f811"
 REPO = Path(__file__).resolve().parent.parent
 BASELINE = REPO / "configs" / "f811_baseline.json"
 
@@ -195,6 +204,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("target", nargs="?", default="src", help="扫描根（默认 src）")
     ap.add_argument("--update-baseline", action="store_true")
+    ap.add_argument("--allow-increase", action="store_true", dest="allow_increase",
+                    help="允许 --update-baseline 抬升基线（新增重定义入库的显式确认）")
     ap.add_argument("--list", action="store_true", dest="show_all")
     args = ap.parse_args()
 
@@ -207,22 +218,30 @@ def main() -> int:
         print(f"✗ F811 gate: {exc}", file=sys.stderr)
         return 1
 
+    base = load_baseline()
+    base_total = int(base.get("total") or 0)
+
     if args.update_baseline:
+        try:
+            ratchet_common.guard_update(NAME, base_total, len(hits), args.allow_increase)
+        except ratchet_common.BaselineIncreaseRefused as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         write_baseline(hits)
         print(f"baseline updated: {len(hits)} 处（{BASELINE.relative_to(REPO)}）")
+        base_total = len(hits)
 
     if args.show_all or args.update_baseline:
         for hit in hits:
             print(f"  {_key(hit)}  [{hit['code']}] {hit['message']}")
 
-    base = load_baseline()
-    base_total = int(base.get("total") or 0)
     base_items = set(base.get("items") or [])
     print(f"F811 gate: 当前 {len(hits)} / 基线 {base_total}（{args.target}）")
 
-    if len(hits) > base_total:
-        print(f"✗ 新增 {len(hits) - base_total} 处 F811 重定义（基线 {base_total}）：",
-              file=sys.stderr)
+    state = ratchet_common.evaluate_drift(NAME, base_total, len(hits))
+    if state == ratchet_common.DRIFT_UP:
+        print(ratchet_common.emit_drift(
+            NAME, base_total, len(hits), "--update-baseline --allow-increase"), file=sys.stderr)
         new = [h for h in hits if _key(h) not in base_items] if base_items else hits
         for hit in new[:20]:
             print(f"  ✗ {_key(hit)}  {hit['message']}", file=sys.stderr)
@@ -230,8 +249,11 @@ def main() -> int:
               file=sys.stderr)
         return 1
 
-    if len(hits) < base_total:
-        print(f"  ↓ 比基线少 {base_total - len(hits)} 处，可 --update-baseline 收紧")
+    if state == ratchet_common.DRIFT_DOWN:
+        print(ratchet_common.emit_drift(NAME, base_total, len(hits), "--update-baseline"),
+              file=sys.stderr)
+        return 1
+
     print("OK: F811 未新增")
     return 0
 

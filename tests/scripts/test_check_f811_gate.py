@@ -243,7 +243,8 @@ class TestMainVerdict:
         viol_err = capsys.readouterr().err
 
         assert "SKIP" in env_err and "环境缺失" in env_err
-        assert "新增" in viol_err and "SKIP" not in viol_err
+        assert "RATCHET-DRIFT" in viol_err and "需刷新基线" in viol_err
+        assert "SKIP" not in viol_err
 
     def test_ruff_missing_is_runtimeerror_subclass(self):
         """RuffMissing 仍是 RuntimeError 子类：既有 RuntimeError 捕获契约不破。"""
@@ -260,11 +261,14 @@ class TestMainVerdict:
         assert rc == 0
         assert "OK: F811 未新增" in out.out
 
-    def test_decrease_suggests_baseline_update(self, monkeypatch, capsys):
+    def test_decrease_reports_baseline_drift(self, monkeypatch, capsys):
+        """实测低于基线 = 基线陈旧，同样要报「需刷新基线」（Issue #5177），不再只提示后放行。"""
         rc, out = self._run_main(monkeypatch, capsys, hits=[],
                                  baseline={"total": 2, "items": ["src/a.py:1", "src/a.py:9"]})
-        assert rc == 0
-        assert "可 --update-baseline 收紧" in out.out
+        assert rc == 1
+        assert "RATCHET-DRIFT" in out.err
+        assert "需刷新基线" in out.err
+        assert "--update-baseline" in out.err
 
     def test_new_hit_fails_and_names_it(self, monkeypatch, capsys):
         rc, out = self._run_main(
@@ -294,8 +298,11 @@ class TestRealInvocation:
             assert proc.returncode == 1, proc.stdout
             assert "0 个 Python 文件" in proc.stderr
 
-    def test_real_dir_with_ruff_passes_when_clean(self, tmp_path):
-        """真实子进程 + 真实 ruff：有文件、无 F811 → rc=0（正向链路不回归）。"""
+    def test_real_dir_with_ruff_reports_drift_against_repo_baseline(self, tmp_path):
+        """真实子进程 + 真实 ruff：干净扫描根（0 命中）与仓库基线不等即报漂移（Issue #5177）。
+
+        基线非空时「0 命中」不是「通过」而是「基线该收紧了」——正是本单要报的状态。
+        """
         if not f811._ruff_available():
             pytest.skip("ruff unavailable in this interpreter/PATH")
         clean = tmp_path / "pkg"
@@ -305,5 +312,11 @@ class TestRealInvocation:
             [sys.executable, _SCRIPT, str(tmp_path)],
             cwd=_REPO, capture_output=True, text=True, timeout=300,
         )
-        assert proc.returncode == 0, proc.stderr or proc.stdout
-        assert "OK: F811 未新增" in proc.stdout
+        base_total = int(f811.load_baseline().get("total") or 0)
+        if base_total:
+            assert proc.returncode == 1, proc.stdout
+            assert "RATCHET-DRIFT" in proc.stderr
+            assert "实测值=0" in proc.stderr
+        else:
+            assert proc.returncode == 0, proc.stderr
+            assert "OK: F811 未新增" in proc.stdout
