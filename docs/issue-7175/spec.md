@@ -26,15 +26,26 @@
 ## 方案（标准解，非补丁）
 
 截断问题用键集分页（keyset pagination）根治：SQL 按 `id`（PK，插入序单调）`ORDER BY id ASC`
-+ `id > :after_id` 游标分页，`_fetch` 循环取尽宽松窗口，LIMIT 从"总量截断"降格为"页大小"。
++ `id > :after_id` 游标分页，取数循环取尽宽松窗口，LIMIT 从"总量截断"降格为"页大小"。
 逐页确定性顺序使任何截断面可复现；不触 schema/DDL，不改可见性语义。
+
+**内存边界**：宽松窗口行集随窗口线性放大（±1 天粗筛，30d 即 32 天全量），整窗物化会让
+单请求内存随时延放大。取数改为逐页产出：每页读回即映射列、批量补 `issue_id`、按精确窗口
+裁剪，再由增量聚合器直接累计分组与合计，原始行不跨页留存 —— 峰值内存与页大小同阶
+（120k 行实测：流式 3.4 MB / 整窗物化 78.1 MB）。行级谓词（`run_kind`）在聚合前生效，
+合计与被滤掉的行无关。
+
+**列序单源**：明细列序由 `insight.public.USAGE_DETAIL_COLS` 定义，SQL 由它拼装、读方按同一
+常量取键名（游标列也按列名定位），两侧列序不再靠位置对齐。
 
 ## 范围
 
-- `src/domains/insight/public/__init__.py`：`_USAGE_DETAIL_SQL` 增列 `id`、追加
-  `ORDER BY id ASC`；`list_usage_detail_window` 增 `after_id` 键集参数。
-- `src/domains/insight/observability/tokens.py`：`_fetch` 分页取尽；`window_of` 支持 `d` 后缀；
-  `_DETAIL_COLS` 对齐新列序。
-- `tests/insight/test_obs_tokens.py`：红测试（分页不丢行）+ 窗口解析契约。
+- `src/domains/insight/public/__init__.py`：`USAGE_DETAIL_COLS` 作列序单源（SQL 由其拼装）；
+  首列 `id`、末尾 `ORDER BY id ASC`；`list_usage_detail_window` 增 `after_id` 键集参数。
+- `src/domains/insight/observability/tokens.py`：`_iter_window` 逐页产出（页内精确裁剪 +
+  批量补 issue_id）、`_collect` 增量分组聚合、`_fetch` 保留整窗物化口子；`PAGE_ROWS` 页大小；
+  `window_of` 支持 `d` 后缀。
+- `tests/insight/test_obs_tokens.py`：分页不丢行、带 repo 谓词分页、窗口解析契约、
+  聚合分组合计 = 窗口合计。
 
 Out of scope：引擎侧写入、#6485 空引擎名、routes 语义变更（口径差异保留并说明）。
