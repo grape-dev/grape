@@ -123,27 +123,35 @@ def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
     owner_id = (owner_id or "").strip()
     owner_name = (owner_name or "").strip()
     if scope == "repo":
-        if not owner_id:
+        # Issue #5237/#7246：repo 档覆盖 = 主仓库 ∪ 凭据绑定集合，与认领候选/派发判官
+        # 同尺。owner_id 为空不再短路早退——空归属集合按 repo_set_excludes 排除（与
+        # 认领侧 IN (NULL) 恒不命中同义），非空绑定集合照常覆盖；仅 repo_key 为空时
+        # 保留上下文缺失 fail-open。
+        from src.domains.runtime.public import (
+            credential_repo_set_with_primary, normalize_repo_names, repo_set_excludes)
+        from src.kernel.repo_key import from_repo_key, repo_key_claim_fold
+        _repo_norm = repo_key_claim_fold((from_repo_key(repo_key or "") or "").strip())
+        if not _repo_norm:
             return False
-        from src.kernel.repo_key import from_repo_key
-        _owner_norm = (from_repo_key(owner_id) or "").strip().lower()
-        _repo_norm = (from_repo_key(repo_key or "") or "").strip().lower()
-        if not (_owner_norm and _repo_norm):
-            return False
-        # Issue #5237：repo 档覆盖 = 主仓库 ∪ 凭据绑定集合（与认领候选同口径；
-        # 集合解析失败回退主仓库单值，不因绑定表读失败误判饥饿）。
-        _keys = {_owner_norm}
-        if cred_id and repo_keys_resolver is not None:
+        # credential_repo_set_with_primary 对 cache 命中项原样返回，故注入的绑定集合
+        # 须先并入主仓库再入缓存（resolver 只读绑定表；主仓库兜底在本函数补齐）。
+        _cid = int(cred_id or 0)
+        _cache = None
+        if _cid and repo_keys_resolver is not None:
+            _own: set[str] = set()
             try:
-                for _k in repo_keys_resolver(int(cred_id)) or ():
-                    _kn = (from_repo_key(_k) or "").strip().lower()
-                    if _kn:
-                        _keys.add(_kn)
+                _own = normalize_repo_names(repo_keys_resolver(_cid))
             except DB_ERRORS as _e:  # 库故障回退主仓库单值（fail-open），但要留痕：
                 # 这条回退正是本 Issue 修的误拒路径，静默回退等于把缺陷藏起来。
                 log.error(f"queue_starve: scope covers repo set resolve failed "
-                          f"cred={cred_id}: {_e}")
-        return _repo_norm in _keys
+                          f"cred={_cid}: {_e}")
+            _primary = repo_key_claim_fold((from_repo_key(owner_id) or "").strip())
+            if _primary:
+                _own.add(_primary)
+            _cache = {_cid: _own}
+        _own_set = credential_repo_set_with_primary(_cid, owner_id, cache=_cache,
+                                                    log_tag="queue_starve")
+        return not repo_set_excludes(_own_set, _repo_norm)
     if scope == "user":
         if not owner_name or not has_user_id(user_id):
             return False
@@ -273,6 +281,8 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
     _repo_keys_cache: dict = {} if repo_keys_cache is None else repo_keys_cache
 
     def _repo_keys_of(cred_id: int) -> set:
+        # 轮级缓存是扫描口径（同一凭据的绑定表每轮只读一次）；读故障回退主仓库由
+        # _scope_covers 在集合外单独并入 owner_id，不在此处复制「主仓库兜底」。
         if cred_id in _repo_keys_cache:
             return _repo_keys_cache[cred_id]
         _ks: set = set()

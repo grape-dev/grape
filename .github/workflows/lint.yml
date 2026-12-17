@@ -263,6 +263,11 @@ jobs:
         # 作用域弹窗读写、认领集合匹配）集中在本套件；CI 显式清单制下不登记即无守卫。
         run: |
           python -m pytest -q tests/runtime/test_issue_5237_credential_multi_repo.py
+      - name: Repo key claim case-fold regression (issue #7246)
+        # 认领 SQL 与 Python 判官的大小写折叠分叉会让预览命中而认领不到；本套件钉住
+        # 折叠语义、双向混写对账与非 ASCII 边界，CI 显式清单制下不登记即无守卫。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7246_repo_key_claim_fold.py
       - name: Notify fan-out regression (issue #4158, #3510, #2419)
         # 与 PR 描述「测试」段同一组命令：静态门禁之外，三族通知扇出与 UUID 归一
         # 必须实际跑通，避免只靠 AST 复核声称「不回归」。
@@ -855,6 +860,25 @@ jobs:
         # 与正文外泄在 CI 不红。
         run: |
           python -m pytest -q tests/runtime/test_issue_7158_prompt_argv.py
+      - name: "batch fault surface metrics (tri-gate Critical-2, kernel module)"
+        # wrapper 身份不一致 / 物化等待超时 / XFF fail-closed 三类新故障面的计数器
+        # （grape_batch_fault_total{kind,detail}）；不登记则埋点回退在 CI 不红。
+        # 测 src/kernel 模块, 落 tests/kernel/ 与 src 结构对齐（架构闸 B4 修正）。
+        run: |
+          python -m pytest -q tests/kernel/test_batch_fault_metrics.py
+      - name: "opencode V2 engine model config (issue #6841)"
+        # 引擎预检把 V2 目录形态误判不健康; 不登记则本特性回归在 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6841_engine_model_opencode_v2.py
+      - name: "skill materialize timing + bounded wait (issue #6862)"
+        # 判定前有界等待 + 拒跑诊断三分类; 不登记则时序回归在 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue6862_skill_materialize_timing.py
+      - name: "requeue verdict-missing audit entry (issue #6862, device-gate F2)"
+        # requeue 预检 verdict 缺失仍 fail-open，但 agent_tasks.errors 必须落
+        # skill_consistency_verdict_missing——静默放行可审计；不登记则留痕回退不红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6862_verdict_missing_audit.py
       - name: "cloud sandbox stdin capability contract (issue #7158)"
         # stdin 交付只有能力位一处判据：基类复发乐观声明、或交付分支退回属性探测时，
         # prompt 会静默丢失且只剩 CLI usage。本套件是唯一遍历后端的静态守卫面。

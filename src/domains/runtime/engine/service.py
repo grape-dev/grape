@@ -10,7 +10,6 @@ import contextlib, hashlib, json, os, re, threading, time, uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from src.kernel.session_manager import db, db_lock
-from src.kernel.db_errors import DB_ERRORS
 from src.kernel.config import log
 from src.kernel.lock import (
     acquire_lock_with_retry,
@@ -447,6 +446,7 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
         _scope = sr[0] or "global"
         _owner = sr[1] or ""
         _owner_name = sr[2] or ""
+<<<<<<< HEAD
         _cred_repo_key = sr[3] or ""
         _cred_id = int(sr[4] or 0)
         if _scope == "repo":
@@ -465,6 +465,27 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
             _cand_norms.discard("")
             if _repo_norm not in _cand_norms:
                 return False
+=======
+        if _scope == "repo":
+            from src.kernel.repo_key import repo_key_claim_fold as _rkf
+            _repo_norm = _rkf((_frk(repo_key) or "").strip())
+            if _repo_norm:
+                # Issue #5237：repo 档归属 = 绑定集合 ∪ 主仓库——收口在
+                # runtime.public.credential_repo_set_with_primary（读故障回退/
+                # 轮级缓存/空集合语义都在唯一出口定义）。owner_id 为空时仍须
+                # 走集合判定：空归属集合按 repo_set_excludes 排除，与认领侧
+                # IN (NULL) 恒不命中同义。
+                _cred_id = int(sr[3] or 0) if len(sr) > 3 else 0
+                _keys = repo_set_cache.get(_cred_id) if repo_set_cache is not None else None
+                if _keys is None:
+                    from src.domains.runtime.public import credential_repo_set_with_primary
+                    _keys = credential_repo_set_with_primary(
+                        _cred_id, _owner, cache=repo_set_cache,
+                        log_tag="engine_scope_ok")
+                from src.domains.runtime.public import repo_set_excludes
+                if repo_set_excludes(_keys, _repo_norm):
+                    return False
+>>>>>>> 22e51d5a3 (fix(gates): batch tri-gate and QA-round remediation with artifact restamps)
         elif _scope == "user" and has_user_id(task_user_id) and _owner_name:
             if broadcast:
                 # 广播池只用全局/仓库机器：个人机必须在场景里被显式选中才会被派发。
@@ -5197,7 +5218,7 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
         return (
             "SELECT t.id FROM agent_tasks t "
             f"WHERE {_tag_match} AND t.status='queued'{ph_guard_t} "
-            f"AND t.repo_key IN ({_match_ph}) "
+            f"AND {_claim_repo_key_expr('t')} IN ({_match_ph}) "
             f"AND {_session_serial_guard_sql('t', 'a2')} "
             f"ORDER BY t.created_at ASC LIMIT {int(limit)}"
         ), params
@@ -5225,6 +5246,17 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
     ), params
 
 
+def _claim_repo_key_expr(alias: str = "t") -> str:
+    """认领 repo 比较列：SQLite 用 ``LOWER()`` 对齐 ASCII 折叠，MySQL 用原列。
+
+    MySQL 文本列按 ``*_ci`` collation 比较，``LOWER()`` 既无收益又使
+    ``idx_agent_tasks_repo_status (repo_key, status)`` 失效（表达式键还需生成列）。
+    SQLite 侧由 ``202612170005`` 的 ``(runtime_id, LOWER(repo_key), status)`` 索引兜底。
+    """
+    from src.kernel.session_manager import _is_mysql_backend
+    return f"{alias}.repo_key" if _is_mysql_backend() else f"LOWER({alias}.repo_key)"
+
+
 def _claim_repo_set(owner_id: str, repos: tuple = ()) -> list:
     """repo 作用域认领的仓库集合（Issue #5237）：主仓库(owner_id) ∪ 绑定集合，保序去重。
 
@@ -5242,20 +5274,27 @@ def _claim_repo_set(owner_id: str, repos: tuple = ()) -> list:
 
 
 def _claim_repo_match(repos) -> tuple:
-    """repo 作用域认领的 ``t.repo_key IN (...)`` 占位符与参数（Issue #5237）。
+    """repo 作用域认领的 ``<repo 列> IN (...)`` 占位符与参数（Issue #5237）。
 
+    比较列由 ``_claim_repo_key_expr`` 按后端分派（SQLite ``LOWER`` / MySQL 原列）。
     复用 ``kernel.repo_key.repo_key_candidates``：候选集覆盖全部平台卡 provider
     （gitee/gitlab 等非 gitcode/github 绑定仓不再静默失效），空候选集收敛为
     ``("NULL", ())``——``IN (NULL)`` 三值逻辑恒 UNKNOWN，不匹配任何行，且不产生
     ``IN ()`` 语法错误。与 engine_select.py 同口径（S100/D75：占位符与参数同源构造）。
+
+    候选逐项走 ``repo_key_claim_fold``：SQL 侧比较 ``LOWER(t.repo_key)``，候选必须同
+    口径折叠才命中（Issue #7246）。SQLite ``LOWER()`` 只折 ASCII，与非 ASCII 原样保留
+    的折叠逐字节一致；MySQL ``LOWER()`` 按列 collation 折非 ASCII，非 ASCII 大小写
+    变体等价只在 SQLite 成立（见迁移 202612170005 残留风险）。
     """
-    from src.kernel.repo_key import repo_key_candidates
+    from src.kernel.repo_key import repo_key_candidates, repo_key_claim_fold
 
     cands: list[str] = []
     for _bare in repos or ():
         for _c in (repo_key_candidates(_bare) or [_bare]):
-            if _c and _c not in cands:
-                cands.append(_c)
+            _folded = repo_key_claim_fold(_c)
+            if _folded and _folded not in cands:
+                cands.append(_folded)
     if not cands:
         return "NULL", ()
     return ",".join(["?"] * len(cands)), tuple(cands)
@@ -5283,7 +5322,7 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
         # 与 _claim_candidate_sql 同口径（repo_key_candidates 覆盖全平台，空集 IN (NULL) 恒假）。
         _match_ph, _match_args = _claim_repo_match(_claim_repo_set(owner_id, repos))
         params.extend(_match_args)
-        where += f" AND t.repo_key IN ({_match_ph})"
+        where += f" AND {_claim_repo_key_expr('t')} IN ({_match_ph})"
     elif scope == "user":
         # 账号主键是 uuid 文本（历史 int 号兜底 0），统一按字符串比较。
         uid = str(uid_hint or "").strip()
@@ -14118,15 +14157,16 @@ def _check_stale_queued_tasks():
             # 逐任务执行，缓存若随任务新建就是按任务重读绑定表（锁内 IO 随任务数叠加，
             # queue_starve 的 repo_keys_cache 同款轮级缓存形态）。
             _sel_repo_sets: dict = {}
-            try:
-                from src.domains.runtime.engine.engine_select import (
-                    _all_engines_snapshot as _aes_snap, _repo_scope_names as _rsn_names)
-                for _m in _aes_snap():
-                    if (_m.get("credential_id") or 0) and (_m.get("scope") or "").strip().lower() == "repo":
-                        _rsn_names(_m.get("credential_id"), _m.get("owner_id"), _sel_repo_sets)
-            except Exception as _e_rs:  # noqa: BLE001 - 预解析失败退回逐任务自建（单任务语义不变）
-                log.warning(f"_check_stale_queued_tasks: repo set presolve failed: {_e_rs}")
-                _sel_repo_sets = {}
+            if _ids_selector:
+                try:
+                    from src.domains.runtime.engine.engine_select import (
+                        _all_engines_snapshot as _aes_snap, _repo_scope_names as _rsn_names)
+                    for _m in _aes_snap():
+                        if (_m.get("credential_id") or 0) and (_m.get("scope") or "").strip().lower() == "repo":
+                            _rsn_names(_m.get("credential_id"), _m.get("owner_id"), _sel_repo_sets)
+                except Exception as _e_rs:  # noqa: BLE001 - 预解析失败退回逐任务自建（单任务语义不变）
+                    log.warning(f"_check_stale_queued_tasks: repo set presolve failed: {_e_rs}")
+                    _sel_repo_sets = {}
             try:
                 for _row_sel in _iter_locked_rows(_ids_selector, _fetch_selector_row):
                     (tid, psel, task_tag, task_repo, task_uid,

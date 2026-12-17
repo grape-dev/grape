@@ -6,7 +6,6 @@ wrapper 由 worker 在任务启动时写入沙箱，跑的是 worker 那份代�
 """
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -159,6 +158,25 @@ class TestProtocolAgreement:
         finally:
             sys.path.pop(0)
         assert common.IDENTITY_EVENT == wrapper_identity.IDENTITY_EVENT
+
+    def test_digest_agrees_across_chains(self, tmp_path):
+        """两链对同一正文必须产出等值指纹（宽度/归一化任一分叉都会失败）。
+
+        平台侧按正文算、沙箱侧按落盘文件算，两侧是各自自包含的实现。指纹宽度或
+        换行归一一旦分叉，沙箱上报与代码树期望必然不等，所有引擎身份比对全部误报。"""
+        import importlib
+        sys.path.insert(0, str(WRAPPERS))
+        try:
+            common = importlib.import_module("_ndjson_common")
+        finally:
+            sys.path.pop(0)
+        for name, payload in (
+                ("lf", "line1\nline2\n"),
+                ("crlf", "line1\r\nline2\r\n")):
+            path = tmp_path / f"{name}.txt"
+            path.write_bytes(payload.encode("utf-8"))
+            assert wrapper_identity._digest(payload) == common._file_digest(str(path))
+        assert wrapper_identity.DIGEST_WIDTH == common.DIGEST_WIDTH
 
     def test_every_ndjson_wrapper_emits_identity(self):
         """新增 wrapper 家族成员必须发身份事件，否则该引擎的启动自检失效。"""

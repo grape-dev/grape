@@ -14,8 +14,6 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from src.domains.runtime.engine.codearts import CodeArtsRuntime
 from src.domains.runtime.engine.hermes import HermesRuntime
 from src.domains.runtime.engine.opencode import OpencodeRuntime
@@ -23,7 +21,7 @@ from src.domains.runtime.engine.prompt_argv import option_value_args, positional
 
 DASH_PROMPT = "- 若 env GRAPE_DELIVERY_HEAD_CHECK=degraded\n- 则记录降级原因"
 # 取证只保留 prompt 首段：用长 prompt + 末尾哨兵验证正文没有整段落进错误记录。
-LONG_DASH_PROMPT = "- " + "降级说明" * 20 + "\n- SENTINEL_TAIL_MARKER"
+LONG_DASH_PROMPT = "- " + "降级说明" * 40 + "\n- SENTINEL_TAIL_MARKER"
 PLAIN_PROMPT = "## 结论\n正常提示词"
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -307,3 +305,69 @@ class TestArgvEvidenceMasking:
                                         LONG_DASH_PROMPT)
         assert evidence.startswith("-q=<prompt ")
         assert "SENTINEL_TAIL_MARKER" not in evidence
+
+def test_prompt_evidence_width_stays_consistent_across_chains():
+    """本机链(executor)与沙箱链(_ndjson_common)对同一 argv 必须产出等长取证。
+
+    两链是各自自包含的模块（沙箱侧不能 import executor），宽度常量无法 import 同源；
+    这里以行为断言锁住「同一输入同宽」，而不是把 prompt 首段宽度绑到 stderr 常量
+    （该宽度是独立语义，绑上去后调 stderr 截断会静默改变脱敏宽度）。取证整体体积上限
+    则与 executor 的 stderr TAIL 同值，直接比对对端常量。"""
+    from src.domains.runtime.agents.executor import (
+        _argv_evidence, STDERR_LOG_TAIL_CHARS)
+    import importlib
+    _w = str(Path(__file__).resolve().parents[2] / "src" / "domains" /
+              "runtime" / "agents" / "sandbox" / "wrappers")
+    sys.path.insert(0, _w)
+    try:
+        common = importlib.import_module("_ndjson_common")
+    finally:
+        sys.path.pop(0)
+    argv = ["--q=" + LONG_DASH_PROMPT, "--yolo"]
+    assert len(common.argv_evidence(argv, LONG_DASH_PROMPT)) == \
+        len(_argv_evidence(argv, LONG_DASH_PROMPT, []))
+    assert common.NDJSON_EVIDENCE_MAX_CHARS == STDERR_LOG_TAIL_CHARS
+
+
+def test_identity_digest_width_stays_consistent_across_chains():
+    """沙箱链(_ndjson_common)与平台链(wrapper_identity)的身份指纹必须同宽——
+    任一侧宽度改动即所有引擎身份比对立失败, 任务误报「wrapper 未上报执行身份」
+    (与真实发布未覆盖同形, 排障被引向错误方向)。行为断言: 同一正文经两侧摘要,
+    输出逐字相等且长度等于两侧常量。"""
+    import importlib, hashlib
+    from src.domains.runtime.agents.sandbox.wrapper_identity import (
+        DIGEST_WIDTH, _digest as _wi_digest)
+    _w = str(Path(__file__).resolve().parents[2] / "src" / "domains" /
+              "runtime" / "agents" / "sandbox" / "wrappers")
+    sys.path.insert(0, _w)
+    try:
+        common = importlib.import_module("_ndjson_common")
+    finally:
+        sys.path.pop(0)
+    body = "same\nbody\nline\n"
+    a = _wi_digest(body)
+    b = hashlib.sha256(body.encode().replace(b"\r\n", b"\n")).hexdigest()[
+        :common.DIGEST_WIDTH]
+    assert a == b, f"cross-chain identity digest diverged: {a} vs {b}"
+    assert len(a) == DIGEST_WIDTH == common.DIGEST_WIDTH
+    # 换行归一: CRLF 落盘形态不得改变指纹（LF 与 CRLF 版同指纹）
+    assert _wi_digest("line1\nline2\n") == _wi_digest("line1\r\nline2\r\n")
+
+
+def test_selector_scope_empty_set_excludes_consistently():
+    """repo 档归属集合空(凭据/主仓库身份都解析不出)时, 候选侧按 #7246 归一口径
+    排除该引擎——与认领侧同义(空候选收敛 IN (NULL) 不命中任何任务行): 预检/
+    候选/认领三面任一放行而其他面排除, 即「预览命中、认领不到」的老病形态。
+    判据收口在 runtime.public.repo_set_excludes(唯一判据), 本用例钉住空集极性。"""
+    from src.domains.runtime.public import repo_set_excludes
+    # 空集合 + 有效仓库上下文 → 排除
+    assert repo_set_excludes(set(), "owner2/repo-x") is True
+    # 归属集合含该仓 → 不排除
+    assert repo_set_excludes({"owner2/repo-x"}, "owner2/repo-x") is False
+    # 无仓库上下文 → 该维度不判定
+    assert repo_set_excludes({"owner2/repo-x"}, "") is False
+    # 候选侧消费: repo 档 + 空归属集合 → 拦截(与 repo_set_excludes 同极性)
+    from src.domains.runtime.engine import engine_select as es
+    m = {"scope": "repo", "credential_id": 7, "owner_id": ""}
+    assert es._selector_scope_blocks(m, repo_key="owner2/repo-x",
+                                     user_id=1, repo_sets={}) is True

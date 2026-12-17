@@ -3245,6 +3245,20 @@ delivery_info=_delivery_info if _delivery_ctx else None,
                 if not _sv:
                     log.warning(f"no_progress: requeue preflight skill consistency "
                                 f"verdict missing task {task_id}; degraded pass")
+                    # 物化异常未写结论时无可就地 verify——留痕任务级 errors，
+                    # 静默放行要可审计。
+                    try:
+                        from src.domains.runtime.engine.transient_retry import (
+                            _append_task_error)
+                        _append_task_error(task_id, {
+                            "code": "skill_consistency_verdict_missing",
+                            "message": "requeue preflight passed without a skill "
+                                       "consistency verdict (materialize entry "
+                                       "did not write a conclusion)",
+                        })
+                    except Exception as _ae:  # noqa: BLE001 - 留痕失败不阻断放行
+                        log.warning(f"no_progress: verdict-missing error entry "
+                                     f"write failed task {task_id}: {_ae}")
                 out["skill_source"] = _sv.get("source") or ""
                 if _sv.get("ok") is False:
                     out.update(status="not_ready", missing=[".skills/" + skill],

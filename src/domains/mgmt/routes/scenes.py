@@ -16,7 +16,6 @@ from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_or_api_
 from src.api.oauth_token import with_oauth_token
 
 from src.kernel.config import log
-from src.kernel.db_errors import DB_ERRORS
 from src.kernel.git_ref import validate_branch_name, validate_source_ref
 from src.kernel.tags import MAX_TAGS, encode_tags, prepare_tags, suggest_tags
 
@@ -3889,9 +3888,9 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
     校验失败抛 HTTPException(400)；失效 runtime_id 跳过（优雅降级）。
     """
     from src.kernel.session_manager import db, db_lock
-    from src.kernel.repo_key import from_repo_key
+    from src.kernel.repo_key import from_repo_key, repo_key_claim_fold
     from src.domains.runtime.public import node_agent_role, validate_selector_tags
-    _repo_norm = (from_repo_key(repo_key) or "").strip().lower()
+    _repo_norm = repo_key_claim_fold((from_repo_key(repo_key) or "").strip())
     # Issue #5938：非个人组织场景的引擎绑定范围按 org_id 收紧（与场景复制清洗同尺）；
     # 个人组织 / 未提供 org 上下文不限制（宁放行不误杀）。
     _filter_org = ""
@@ -4033,23 +4032,15 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
             _cred_id, _scope, _owner_id = row[0] or 0, row[1] or "global", row[2] or ""
             # scope=repo 时校验仓库归属
             if _scope == "repo" and _cred_id > 0:
-                # Issue #5237：归属 = 凭据绑定集合 ∪ 主仓库（owner_id）——与列表/派发侧
-                # （query_engines / _make_visible_credential_fn）同口径。
+                # Issue #5237：归属 = 凭据绑定集合 ∪ 主仓库（owner_id）——收口在
+                # runtime.public.credential_repo_set_with_primary
+                # （union+读故障回退+轮级缓存的唯一实现，与列表/派发侧同口径）。
                 _own = _bound_repos.get(_cred_id)
                 if _own is None:
-                    try:
-                        _own = _rt_scenes.credential_repo_set(_cred_id)
-                    except DB_ERRORS as _e_bound:
-                        # 读不到绑定集合 → 退回主仓库单值判定，保存不因库故障 500。
-                        # 记错误级：这条回退正是本 Issue 修的误拒路径，安静回退等于复现；
-                        # 编程错误（属性/类型）不在 DB_ERRORS 内，照常冒泡不掩盖。
-                        log.error(f"_validate_scene_engine_ids: credential_repo_set failed cred={_cred_id}: {_e_bound}")
-                        _own = set()
-                    _owner_norm = (from_repo_key(_owner_id) or "").strip().lower()
-                    if _owner_norm:
-                        _own.add(_owner_norm)
-                    _bound_repos[_cred_id] = _own
-                if _own and _repo_norm and _repo_norm not in _own:
+                    _own = _rt_scenes.credential_repo_set_with_primary(
+                        _cred_id, _owner_id, cache=_bound_repos,
+                        log_tag="scenes.validate")
+                if _rt_scenes.repo_set_excludes(_own, _repo_norm):
                     raise HTTPException(status_code=400, detail={
                         "code": 400,
                         "message": f"节点 {tag} 的引擎 {_eid} 不属于当前仓库 {_repo_norm}"

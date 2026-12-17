@@ -280,9 +280,9 @@ def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
 
 def _ownership_problem(rows: list[dict], repo_key: str,
                        names: set[str], uids: set[str]) -> dict | None:
-    from src.kernel.db_errors import DB_ERRORS
-    from src.kernel.repo_key import from_repo_key
-    current_repo = (from_repo_key(repo_key or "") or "").strip().lower()
+    from src.kernel.repo_key import from_repo_key, repo_key_claim_fold
+    from src.domains.runtime.public import repo_set_excludes
+    current_repo = repo_key_claim_fold((from_repo_key(repo_key or "") or "").strip())
     names_lower = {n.lower() for n in names if n}
     uid_set = {u for u in uids if u}
     # Issue #5237：repo 档归属 = 凭据绑定集合 ∪ 主仓库，判据归一在
@@ -305,19 +305,13 @@ def _ownership_problem(rows: list[dict], repo_key: str,
             _cred_id = int(row.get("credential_id") or 0)
             _own = _repo_sets.get(_cred_id)
             if _own is None:
-                try:
-                    from src.domains.runtime.public import credential_repo_set as _crs
-                    _own = _crs(_cred_id) if _cred_id else set()
-                except DB_ERRORS as _e:
-                    # 绑定表读故障 → 退回主仓库单值（fail-closed 误拒面不变），错误级留痕。
-                    log.error(f"scene_precheck: repo set resolve failed cred={_cred_id}: {_e}")
-                    _own = set()
-                _owner_norm = (from_repo_key(owner) or "").strip().lower()
-                if _owner_norm:
-                    _own.add(_owner_norm)
-                if _cred_id:
-                    _repo_sets[_cred_id] = _own
-            if _own and current_repo and current_repo not in _own:
+                # 归属规则收口在 runtime.public.credential_repo_set_with_primary
+                # （union+读故障回退+轮级缓存的唯一实现，log_tag 标注本调用面）。
+                from src.domains.runtime.public import credential_repo_set_with_primary
+                _own = credential_repo_set_with_primary(
+                    _cred_id, owner, cache=_repo_sets, log_tag="scene_precheck")
+                _repo_sets[_cred_id] = _own
+            if repo_set_excludes(_own, current_repo):
                 return {"engine_id": row["runtime_id"], "reason": "repo",
                         "owner": ", ".join(sorted(_own))}
     return None

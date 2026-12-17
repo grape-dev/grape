@@ -3253,18 +3253,83 @@ def credential_repo_keys(credential_id: int) -> list[str]:
 
 
 def credential_repo_set(credential_id: int) -> set[str]:
-    """repo 档归属集合（裸仓名小写）：绑定集合 ∪ 主仓库，归属判定的唯一归一入口。
+    """repo 档归属集合（裸仓名 ASCII 折叠）：绑定集合 ∪ 主仓库，归属判定的唯一归一入口。
 
-    读失败不吞：保存/派发/探测侧回退主仓库单值、建单预检侧 fail-closed，
-    两侧口径不同，在这里吞掉只会把库故障静默成误拒。
+    折叠走 ``repo_key_claim_fold``（只折 ASCII），与认领 SQL 的 ``LOWER(t.repo_key)``
+    逐字节一致；``str.lower()`` 会把非 ASCII 大写也折掉，造出 SQL 不认的等价（Issue #7246）。
+
+    读失败不吞：需要「回退主仓库单值 + 轮内缓存」的消费面用
+    ``credential_repo_set_with_primary``。
+    """
+    return normalize_repo_names(credential_repo_keys(credential_id))
+
+
+def normalize_repo_names(keys) -> set[str]:
+    """repo_key 候选 → 裸仓名 ASCII 折叠集合（归一的唯一实现）。
+
+    各消费面（含 queue_starve 的 resolver 注入形态）统一走这里，避免各自复写
+    ``from_repo_key`` + strip + 折叠——写法分叉即口径分叉；折叠口径与认领 SQL 的
+    ``LOWER`` 同源（Issue #7246）。
     """
     from src.kernel.repo_key import from_repo_key as _frk
+    from src.kernel.repo_key import repo_key_claim_fold
     out: set[str] = set()
-    for key in credential_repo_keys(credential_id):
-        name = (_frk(key) or "").strip().lower()
+    for k in (keys or ()):
+        name = repo_key_claim_fold((_frk(k) or "").strip())
         if name:
             out.add(name)
     return out
+
+
+def credential_repo_set_with_primary(credential_id, owner_id,
+                                     cache: dict | None = None,
+                                     log_tag: str = "repo_set") -> set[str]:
+    """repo 档归属集合（含主仓库兜底与轮级缓存）的唯一实现。
+
+    分散实现「credential_repo_set ∪ 主仓库 + 读故障回退 + 轮级缓存」会让归一写法与
+    空集合语义分叉，规则再调整漏一处即重现「预览命中、认领不到」。需要主仓库兜底 +
+    读故障回退 + 轮级缓存的消费面（service._engine_scope_ok /
+    engine_select._repo_scope_names / scene_precheck / mgmt scenes）统一走本出口；
+    只需裸绑定集合的场景走 ``credential_repo_set``。
+
+    - 归属 = `credential_repo_set(cid)` ∪ 主仓库（owner_id 裸名 ASCII 折叠）；
+    - 读故障（DB_ERRORS）：回退主仓库单值 + error 级留痕（`log_tag` 标注调用面）；
+    - 空集合语义：空 = 不属任何仓库（主仓库也解析不到时的形态），消费方统一走
+      ``repo_set_excludes``——认领侧空候选收敛为 `IN (NULL)` 恒不命中，归属判定
+      同义为排除，在唯一出口定义一次。
+    - ``cache``：调用轮的 ``{credential_id: set}``，同轮多成员共享，绑定表每个
+      凭据只读一次。
+    """
+    from src.kernel.repo_key import from_repo_key as _frk
+    from src.kernel.db_errors import DB_ERRORS
+    cid = int(credential_id or 0)
+    if cache is not None and cid in cache:
+        return cache[cid]
+    own: set[str] = set()
+    if cid:
+        try:
+            own = set(credential_repo_set(cid) or ())
+        except DB_ERRORS as e:
+            log.error(f"{log_tag}: repo set resolve failed cred={cid}: {e}")
+    from src.kernel.repo_key import repo_key_claim_fold
+    primary = repo_key_claim_fold((_frk(owner_id or "") or "").strip())
+    if primary:
+        own.add(primary)
+    if cache is not None and cid:
+        cache[cid] = own
+    return own
+
+
+def repo_set_excludes(own, repo_folded: str) -> bool:
+    """repo 档归属的唯一判据：``repo_folded`` 是否被归属集合 ``own`` 排除。
+
+    空集合视作「不属任何仓库」→ 排除：认领侧 ``_claim_repo_match`` 把空候选收敛为
+    ``IN (NULL)``，不命中任何任务行，归属判定必须同义，否则预览/预检放行而认领不到。
+    ``repo_folded`` 为空表示调用方没有仓库上下文，此维度不判定（返回 False）。
+    """
+    if not repo_folded:
+        return False
+    return repo_folded not in (own or ())
 
 
 def credential_repo_map(credential_ids=None) -> dict[int, list[str]]:

@@ -25,9 +25,8 @@ from datetime import datetime, timezone
 
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
 from src.kernel.config import CONFIG_DIR, log
-from src.kernel.db_errors import DB_ERRORS
 from src.kernel.session_manager import db
-from src.kernel.repo_key import from_repo_key, repo_key_in_params
+from src.kernel.repo_key import repo_key_in_params, repo_key_claim_fold
 from src.kernel.org_scope import normalize_org_id
 from src.domains.runtime.engine.agent_tags import load_engine_tags
 
@@ -270,32 +269,15 @@ def _all_engines_snapshot() -> list:
 
 def _repo_scope_names(credential_id: int, owner_id: str,
                       cache: dict | None = None) -> set:
-    """repo 档归属集合（裸仓名小写）：凭据绑定集合 ∪ 主仓库。
+    """repo 档归属集合（含主仓库兜底/读故障回退/轮级缓存）。
 
-    归属归一只有 ``runtime.public.credential_repo_set`` 一个出口：任一处自行拼平台
-    前缀候选，同一台引擎在不同消费面（候选/派发/认领/保存/预检）就会得出不同结论。
-
-    读故障退回主仓库单值（留 error 级痕迹）：绑定面读不到时 claim 同样只认主仓库，
-    此处放宽会把「候选命中、永远认领不到」的引擎算成命中。
-
-    ``cache``：调用轮的 ``{credential_id: set}``，同轮多成员共享，绑定表每个凭据只读一次。
+    收口在 ``runtime.public.credential_repo_set_with_primary``（归属规则的唯一实现，
+    空集合语义在唯一出口定义）；本函数只做转发。
+    ``cache``：调用轮的 ``{credential_id: set}``，同轮多成员共享。
     """
-    cid = int(credential_id or 0)
-    if cache is not None and cid in cache:
-        return cache[cid]
-    own: set = set()
-    if cid:
-        try:
-            from src.domains.runtime.public import credential_repo_set
-            own = set(credential_repo_set(cid) or ())
-        except DB_ERRORS as e:
-            log.error(f"_repo_scope_names: binding set read failed cred={cid}: {e}")
-    primary = (from_repo_key(owner_id or "") or "").strip().lower()
-    if primary:
-        own.add(primary)
-    if cache is not None:
-        cache[cid] = own
-    return own
+    from src.domains.runtime.public import credential_repo_set_with_primary
+    return credential_repo_set_with_primary(credential_id, owner_id, cache=cache,
+                                            log_tag="engine_select")
 
 
 def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0,
@@ -317,8 +299,10 @@ def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0,
     - repo → 当前仓库必须落在凭据归属集合（绑定集合 ∪ 主仓库，按裸仓名比）内，
       与 claim_by_tag 的 ``_claim_repo_set`` 同一事实源；归一在
       ``_repo_scope_names``：本函数不再自行拼平台前缀候选。
-    上下文缺失（user_id=0 / repo_key 空）或归属集合为空时该维度不设限：调用方
-    没给上下文就无法判定，宁放行不误杀（与既有 fail-open 容错口径一致）。
+    上下文缺失（user_id=0 / repo_key 空）时该维度不设限：调用方没给上下文就无法
+    判定，宁放行不误杀（与既有 fail-open 容错口径一致）。归属集合为空则不同——
+    那是「该引擎不属任何仓库」的事实，认领侧空候选收敛为 ``IN (NULL)`` 恒不命中，
+    故同样排除，判据统一走 ``runtime.public.repo_set_excludes``。
     """
     if (m.get("credential_id") or 0) == 0:
         return False
@@ -333,9 +317,8 @@ def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0,
         if not repo_key:
             return False
         own = _repo_scope_names(m.get("credential_id"), owner, repo_sets)
-        if not own:
-            return False
-        return (from_repo_key(repo_key) or "").strip().lower() not in own
+        from src.domains.runtime.public import repo_set_excludes
+        return repo_set_excludes(own, _fold_repo(repo_key))
     return False
 
 
@@ -666,6 +649,12 @@ def _norm_repo(repo_key: str) -> str:
     from src.kernel.repo_key import from_repo_key
     return (from_repo_key(repo_key or "") or "").strip()
 
+
+def _fold_repo(repo_key: str) -> str:
+    """仓库标识的认领口径折叠（裸名 + ASCII fold），与认领 SQL 的 ``LOWER`` 同口径。"""
+    return repo_key_claim_fold(_norm_repo(repo_key))
+
+
 def engine_name(runtime_id: int) -> str:
     """按已注册引擎 id 反查类型名（agent_runtimes.name）；查不到返回空串。
 
@@ -710,7 +699,7 @@ def _member_scope(m: dict, repo: str, repo_sets: dict | None = None) -> str:
     if cid == 0:
         return "local"                       # 本机直连（默认视为全局，但归 local 档位最后兜底）
     if (m.get("scope") or "").strip().lower() == "repo":
-        current = (from_repo_key(repo or "") or "").strip().lower()
+        current = _fold_repo(repo)
         if current and current in _repo_scope_names(cid, m.get("owner_id"), repo_sets):
             return "repo"
     return "global"
@@ -989,7 +978,7 @@ def _default_priority(runtime_id: int, repo: str, cfg: dict,
     """
     scope, owner_id, credential_id = _engine_scope_info(runtime_id)
     if scope == "repo":
-        _current = (from_repo_key(repo or "") or "").strip().lower()
+        _current = _fold_repo(repo)
         if _current and _current in _repo_scope_names(credential_id, owner_id, repo_sets):
             return _PRIO_REPO
     return int(cfg.get("local_priority", _PRIO_LOCAL)) if scope == "local" else _PRIO_GLOBAL
@@ -2473,6 +2462,9 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                 # arity 由构造保证；候选面 = 全部平台卡前缀，与 knowledge.py 同口径）
                 if repo:
                     _ph, _args = repo_key_in_params(repo)
+                    # Issue #7246：候选与列两侧同走 repo_key_claim_fold / LOWER，与认领
+                    # SQL 大小写同口径；否则混写仓库在预览命中、认领不到。
+                    _fargs = [repo_key_claim_fold(a) for a in _args]
                     c.execute(
                         "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
                         " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
@@ -2484,10 +2476,11 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
                         # Issue #5237：多仓绑定——命中主仓库(owner_id/repo_key)或绑定集合
                         # 任一路即视为「属于当前仓库」，占位符与参数同源构造（S100/D75）。
-                        f"AND (rc.owner_id IN ({_ph}) OR rc.repo_key IN ({_ph})"
+                        # Issue #7246：两侧 LOWER 折叠，与认领 SQL 大小写同口径。
+                        f"AND (LOWER(rc.owner_id) IN ({_ph}) OR LOWER(rc.repo_key) IN ({_ph})"
                         " OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
-                        f" WHERE repo_key IN ({_ph}))) ORDER BY r.id",
-                        list(_args) * 3)
+                        f" WHERE LOWER(repo_key) IN ({_ph}))) ORDER BY r.id",
+                        _fargs * 3)
                 else:
                     # 2026-11-20 用户裁定：「别人仓库的也不能用」。
                     # 空 repo_key 时**不再**返回全部仓库级引擎（那会把别人仓库的执行资源
@@ -2496,7 +2489,10 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                     from src.kernel.repo_key import repo_key_candidates
                     _repo_cands: list[str] = []
                     for _r in sorted(user_repos):
-                        _repo_cands.extend(repo_key_candidates(_r))
+                        for _c in repo_key_candidates(_r):
+                            _f = repo_key_claim_fold(_c)
+                            if _f and _f not in _repo_cands:
+                                _repo_cands.append(_f)
                     if not _repo_cands:
                         c.execute(
                             "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
@@ -2517,9 +2513,9 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                             " COALESCE(rc.repo_key,'')"
                             "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                             "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
-                            f"AND (rc.owner_id IN ({_ph2}) OR rc.repo_key IN ({_ph2})"
+                            f"AND (LOWER(rc.owner_id) IN ({_ph2}) OR LOWER(rc.repo_key) IN ({_ph2})"
                             " OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
-                            f" WHERE repo_key IN ({_ph2}))) ORDER BY r.id",
+                            f" WHERE LOWER(repo_key) IN ({_ph2}))) ORDER BY r.id",
                             tuple(_repo_cands) * 3)
             elif scope == "local":
                 # Issue #5294：开关开启后本机直连档零候选（引擎列表/场景候选/chat
@@ -2596,22 +2592,26 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
             _crepo_map = {}
     for r in rows:
         if scope == "repo":
-            from src.kernel.repo_key import from_repo_key
-            _repo_owner = from_repo_key(r[9] or "")
-            _repo_labels = {_repo_owner} if _repo_owner else set()
+            # Issue #7246：SQL 侧已按 LOWER 折叠放宽，Python 兜底过滤必须同口径，
+            # 否则混大小写引擎在 SQL 命中后又被这里筛掉，预览与认领继续分叉。
+            _repo_labels = set()
+            _repo_owner = _fold_repo(r[9] or "")
+            if _repo_owner:
+                _repo_labels.add(_repo_owner)
             # Issue #5237：主仓库还有 repo_key 列（owner_id 为空/回填未跑的存量行只写它）
-            _repo_primary = from_repo_key(r[17] or "") if len(r) > 17 else ""
+            _repo_primary = _fold_repo(r[17] or "") if len(r) > 17 else ""
             if _repo_primary:
                 _repo_labels.add(_repo_primary)
             for _k in (_crepo_map.get(int(r[5] or 0)) or ()):
-                _bare = from_repo_key(_k or "")
-                if _bare:
-                    _repo_labels.add(_bare)
+                _folded_k = _fold_repo(_k or "")
+                if _folded_k:
+                    _repo_labels.add(_folded_k)
             if repo:
                 # 有 repo_key 时：只返回「主仓库或任一绑定仓库 == 当前仓库」的引擎
-                if repo not in _repo_labels:
+                if _fold_repo(repo_key) not in _repo_labels:
                     continue
-            elif username and user_repos and not (_repo_labels & set(user_repos)):
+            elif username and user_repos and not (
+                    _repo_labels & {repo_key_claim_fold(u) for u in user_repos}):
                 # 无 repo_key 回退：只返回用户加入的仓库的引擎
                 continue
         # agent_type 标签过滤（r[10] = GROUP_CONCAT(tag) from engine_capabilities, e.g. "all" or "all,coding"）

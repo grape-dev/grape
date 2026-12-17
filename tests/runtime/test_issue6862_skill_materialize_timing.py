@@ -16,8 +16,6 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-import pytest
-
 from src.domains.runtime.engine import skill_materialize as sm
 
 
@@ -176,3 +174,48 @@ def test_wait_env_knobs_are_bounded(monkeypatch):
     assert sm.verify_wait_budget() == sm._VERIFY_WAIT_DEFAULT
     monkeypatch.setenv(sm.VERIFY_BACKOFF_ENV, "nan")
     assert sm.verify_backoff_interval() == sm._VERIFY_BACKOFF_DEFAULT
+
+
+# ── 4. worker 异步门：有界等待不得占用事件循环 ────────────────────
+
+def test_worker_gate_wait_runs_off_event_loop(tmp_path, monkeypatch):
+    """慢判定期间同 loop 的定时任务必须继续推进。
+
+    直接同步调用 verify 时，抢占式 time.sleep 会冻结整个 worker 循环（流式输出、
+    心跳、日志一起停摆）；本用例把判定替身替换为阻塞 0.3s 的同步函数，用同一 loop
+    上的 10ms 定时任务计数证明等待已在工作线程执行。
+    """
+    from src.domains.runtime.engine.agent import _skill_consistency_gate
+
+    skill_dir = str(tmp_path / ".skills")
+
+    def _slow_verify(*_a, **_kw):
+        time.sleep(0.3)
+        return {"ok": True, "bound": "caserun-prep", "actual": "caserun-prep",
+                "source": "bound", "reason": "stubbed slow verify",
+                "retries": 0, "waited_sec": 0.3}
+
+    monkeypatch.setattr(sm, "verify_skill_execution_consistency", _slow_verify)
+
+    ticks = [0]
+
+    async def _run():
+        _stop = asyncio.Event()
+
+        async def _ticker():
+            while not _stop.is_set():
+                ticks[0] += 1
+                await asyncio.sleep(0.01)
+
+        _t = asyncio.create_task(_ticker())
+        try:
+            err = await _skill_consistency_gate(
+                _FakeClient(), "t-6862-loop",
+                {"id": "t-6862-loop", "skill": "caserun-prep"}, skill_dir, _FakeRes())
+        finally:
+            _stop.set()
+            await _t
+        return err
+
+    assert asyncio.run(_run()) is None
+    assert ticks[0] >= 5, f"event loop blocked during bounded wait (ticks={ticks[0]})"

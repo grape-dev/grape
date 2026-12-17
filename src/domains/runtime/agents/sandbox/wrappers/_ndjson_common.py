@@ -12,6 +12,11 @@ import threading
 # 发布未覆盖时，引擎只会以 CLI usage 文本 exit=1，失败原因无从判断。
 IDENTITY_EVENT = "wrapper_start"
 
+# 指纹宽度：与平台侧 wrapper_identity.DIGEST_WIDTH 同值同源。本模块自包含（写入
+# 沙箱后不能 import 平台侧），两侧对同一正文必须等长等值，由
+# tests/runtime/test_issue_7158_wrapper_identity.py 的跨链行为断言钉住。
+DIGEST_WIDTH = 12
+
 
 def emit(event: dict):
     sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
@@ -19,10 +24,11 @@ def emit(event: dict):
 
 
 def _file_digest(path: str) -> str:
-    # 与平台侧 wrapper_identity 同口径：正文按 LF 归一后取 sha256 前 12 位。
+    # 与平台侧 wrapper_identity 同口径：正文按 LF 归一后取 sha256 前 DIGEST_WIDTH 位。
     try:
         with open(path, "rb") as f:
-            return hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest()[:12]
+            return hashlib.sha256(
+                f.read().replace(b"\r\n", b"\n")).hexdigest()[:DIGEST_WIDTH]
     except OSError:
         return ""
 
@@ -44,6 +50,17 @@ def positional_prompt_args(prompt: str) -> list[str]:
     return [prompt]
 
 
+# prompt 首段取证宽度：与 executor.PROMPT_EVIDENCE_HEAD_CHARS 同宽同源（#7158 失败
+# 取证设计：能定位「prompt 被当选项」即可，不进正文全文）。本模块作为自包含文件
+# 写入沙箱（不能 import executor），取同值共用同一取证口径；宽度一致性由
+# tests/runtime/test_issue_7158_prompt_argv.py 的守卫用例钉住。
+PROMPT_EVIDENCE_HEAD_CHARS = 120
+# 取证整体体积上限：与 executor.STDERR_LOG_TAIL_CHARS 同值（自包含文件不能 import
+# executor 取同值）。800 即 stderr 摘要尾部宽度，取证与失败日志共用同一体积口径；
+# 两侧等值同样由上述守卫用例钉住。
+NDJSON_EVIDENCE_MAX_CHARS = 800
+
+
 def _mask_prompt_arg(text: str, prompt: str) -> str:
     """把 token 里的 prompt 正文换成「长度 + 首段」。
 
@@ -52,14 +69,16 @@ def _mask_prompt_arg(text: str, prompt: str) -> str:
     """
     if not prompt or prompt not in text:
         return text
-    return text.replace(prompt, f"<prompt {len(prompt)} chars: {prompt[:60]!r}>")
+    return text.replace(
+        prompt, f"<prompt {len(prompt)} chars: {prompt[:PROMPT_EVIDENCE_HEAD_CHARS]!r}>")
 
 
 def argv_evidence(argv: list[str], prompt: str = "") -> str:
     """失败取证的 argv：prompt 只留首段，其余原样，整体截断。"""
     parts = [_mask_prompt_arg(str(arg), prompt) for arg in argv]
     text = " ".join(parts)
-    return text if len(text) <= 600 else text[:600] + "…"
+    return (text if len(text) <= NDJSON_EVIDENCE_MAX_CHARS
+            else text[:NDJSON_EVIDENCE_MAX_CHARS] + "…")
 
 
 def convert_event(raw: dict) -> dict | None:

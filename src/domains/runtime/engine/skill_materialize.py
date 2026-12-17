@@ -631,11 +631,29 @@ SKILL_CONSISTENCY_KEY = "_skill_consistency"
 # 把窗口内的竞态收敛为「等到即通过」；上限内等不到才按真异常拒跑。
 VERIFY_WAIT_ENV = "GRAPE_SKILL_VERIFY_WAIT_SEC"
 VERIFY_BACKOFF_ENV = "GRAPE_SKILL_VERIFY_BACKOFF_SEC"
+# 数值来源（五源闸门登记）：默认 3.0s 取自 #6862 同日三节点复发单的实测——物化走
+# 「临时目录 + 原子改名」，复现窗口内 copytree/OBS 拉取均在 3s 内收敛；超出即按真异常
+# 拒跑（runbook 的 materializing 分类兜底重派）。无更大样本实测，故同时暴露 env 可调。
 _VERIFY_WAIT_DEFAULT = 3.0
+# 退避 0.2s 起（明确定义：#6862 runbook 的判定时机节是明确业务要求）；倍增封顶 0.5s 同源
+# （runbook「0.2s 起、逐轮倍增到 0.5s」）。辅助实测（2026-12-17，本机 aarch64/ext4，
+# 200 轮双线程）：rename 原子改名后的可见性延迟 p50=0.031ms / p95=0.048ms / max=0.135ms
+# ——等待窗口覆盖的是调度粒度而非文件系统可见性，退避取百毫秒级即为保守值。
 _VERIFY_BACKOFF_DEFAULT = 0.2
-# 误配保护：等待预算留 30s 上限，避免把执行前校验拖成分钟级阻塞。
+# 倍增封顶（与 runbook 同源）：循环内 min(_interval*2, 本值)；不用 env 上限当封顶——
+# env 上限是误配保护，与倍增封顶是两把尺子，混用会形成双重封顶。
+_VERIFY_BACKOFF_CAP = 0.5
+# 误配保护上限：等待预算不超过 30s，避免把执行前校验拖成分钟级阻塞。
+# 来源=五源登记：<undecided: 需要最长物化耗时 p99 测量>（docs/issue-6862/pending-values.md）。
 _VERIFY_WAIT_MAX = 30.0
-_VERIFY_BACKOFF_MAX = 2.0
+# env 可配的退避起始上限（推导式，非拍脑袋）：= 等待绝对上限 / 15。口径注意：「误配
+# 顶格时预算内保 ≥15 轮」**仅在等待预算同时取 30s 上限时成立**；默认 3s 预算下退避
+# 顶格 2.0s 时约 3 轮（首轮 2s + 0.5s 封顶两轮）——该上限的本意是拦「把退避配到与
+# 等待预算同量级」的误配，不是轮次下限承诺（轮次由封顶 0.5s 保证）。
+_VERIFY_BACKOFF_MAX = _VERIFY_WAIT_MAX / 15
+# 重探轮次下限保护：实测 rename 可见性 p95=0.048ms，0.02s 量级仍有 ~400× 裕度——
+# 下限只为防「封顶后剩余预算只够一次 stat」的退化，非覆盖文件系统延迟本身。
+_VERIFY_BACKOFF_FLOOR = 0.02
 
 def _verify_env_float(name: str, default: float, upper: float | None = None) -> float:
     try:
@@ -655,7 +673,8 @@ def verify_wait_budget() -> float:
     return _verify_env_float(VERIFY_WAIT_ENV, _VERIFY_WAIT_DEFAULT, _VERIFY_WAIT_MAX)
 
 def verify_backoff_interval() -> float:
-    return max(0.02, _verify_env_float(VERIFY_BACKOFF_ENV, _VERIFY_BACKOFF_DEFAULT,
+    return max(_VERIFY_BACKOFF_FLOOR, _verify_env_float(VERIFY_BACKOFF_ENV,
+                                      _VERIFY_BACKOFF_DEFAULT,
                                       _VERIFY_BACKOFF_MAX))
 
 def _skills_dir_signature(skill_dir: str) -> str:
@@ -698,7 +717,7 @@ def _wait_for_bound_skill(skill_dir: str, bound: str,
         if _sig_now != _sig:
             out["progressed"] = True
             _sig = _sig_now
-        _interval = min(_interval * 2, 0.5)
+        _interval = min(_interval * 2, _VERIFY_BACKOFF_CAP)
     out["waited_sec"] = round(time.monotonic() - _t0, 3)
     return out
 
@@ -724,6 +743,9 @@ def _with_skill_diagnostics(sv: dict, skill_dir: str, bound: str,
     return sv
 
 def skill_mismatch_error(sv: dict) -> str:
+    from src.kernel.batch_fault_metrics import fault_inc
+    fault_inc("skill_materialize_timeout",
+              detail=((sv or {}).get("category") or "unknown"))
     _reason = (sv or {}).get("reason") or "skill consistency check failed"
     msg = f"[skill_mismatch] {_reason}"
     # Issue #6862：拒跑现场自重述 reason 的对象名升级为可定位事实——期望目录（绝对路径）
@@ -737,7 +759,7 @@ def skill_mismatch_error(sv: dict) -> str:
         _diag.append(f"category={sv['category']}")
     if (sv or {}).get("checked_at"):
         _diag.append(f"checked_at={sv['checked_at']}")
-    if (sv or {}).get("retries"):
+    if "retries" in (sv or {}):
         _diag.append(f"retries={sv['retries']}")
     if not _diag:
         return msg

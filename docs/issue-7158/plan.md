@@ -17,7 +17,7 @@
 ## 2. 失败取证：脱敏 argv
 
 - 云链：`_ndjson_common.emit_done()` 增加 `argv`/`prompt` 参数，非零退出时追加
-  `<engine> argv: ...`；prompt 元素换成 `<prompt N chars: 首段>`，整体截断 600 字符。
+  `<engine> argv: ...`；prompt 元素换成 `<prompt N chars: 首段>`，整体截断 800 字符。
   `opencode_wrapper.py`、`codearts_wrapper.py` 传入自己的 `cmd`。
 - 本机链：`executor.py` 新增模块级 `_argv_evidence(cmd, prompt, tokens)`，在非零退出的 `_diag`
   分支里入 errors/diagnostics（走既有 `_report_error_evidence` → task_errors）。

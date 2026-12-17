@@ -229,6 +229,11 @@ _install_provider_empty_metrics(registry)
 from src.kernel.webhook_metrics import install as _install_webhook_metrics
 
 _install_webhook_metrics(registry)
+# 运行期故障面计数器（grape_batch_fault_total{kind,detail} —— wrapper 身份不一致 /
+# 物化等待超时），只落日志时 Grafana 无面板可观测。
+from src.kernel.batch_fault_metrics import install as _install_batch_fault_metrics
+
+_install_batch_fault_metrics(registry)
 # Issue #6125：需求归属解析指标（grape_user_attribution_total{outcome,provider,repo}）——
 # 「归因两跳全 miss → user_id 永久落 0」此前只有一行进程 WARNING，没有命中/未命中比例
 # 就没有告警；用户名不进 label（无界基数），明细落日志与待认领台账

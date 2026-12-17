@@ -657,7 +657,7 @@ def _mask_prompt_arg(text: str, prompt: str) -> str:
     """
     if not prompt or prompt not in text:
         return text
-    return text.replace(prompt, f"<prompt {len(prompt)} chars: {prompt[:60]!r}>")
+    return text.replace(prompt, f"<prompt {len(prompt)} chars: {prompt[:PROMPT_EVIDENCE_HEAD_CHARS]!r}>")
 
 
 def _argv_evidence(cmd, prompt: str, tokens) -> str:
@@ -668,7 +668,8 @@ def _argv_evidence(cmd, prompt: str, tokens) -> str:
     """
     parts = [_mask_prompt_arg(str(arg), prompt) for arg in (cmd or [])]
     evidence = _redact(" ".join(parts), tokens)
-    return evidence if len(evidence) <= 800 else evidence[:800] + "…"
+    return (evidence if len(evidence) <= ARGV_EVIDENCE_MAX_CHARS
+            else evidence[:ARGV_EVIDENCE_MAX_CHARS] + "…")
 
 
 def _done_evidence(done_errors, identity_errors) -> dict:
@@ -803,6 +804,16 @@ class _StderrTailBuffer:
 
 STDERR_LOG_HEAD_CHARS = 120
 STDERR_LOG_TAIL_CHARS = 800
+# 失败取证截断：
+# ARGV_EVIDENCE_MAX_CHARS 绑定 TAIL（取证整体体积与 stderr 摘要共用口径）。
+# PROMPT_EVIDENCE_HEAD_CHARS 是「prompt 首段脱敏宽度」的**独立语义**，不绑 stderr 常量
+# （绑上去后调 stderr 截断会静默改变脱敏宽度，故独立）；数值来源 =
+# #7158 失败取证设计「能定位 prompt 被当选项即可，不进正文全文」——120 字符足以容纳
+# 首行选项语义（含前导 `-` 与换行），不取全文。沙箱副本（_ndjson_common，自包含文件
+# 不能 import 本模块）取同值，两侧等宽由
+# tests/runtime/test_issue_7158_prompt_argv.py 的守卫用例钉住。
+ARGV_EVIDENCE_MAX_CHARS = STDERR_LOG_TAIL_CHARS
+PROMPT_EVIDENCE_HEAD_CHARS = 120
 
 
 def stderr_log_excerpt(text: str, head: int = STDERR_LOG_HEAD_CHARS,
@@ -2979,7 +2990,8 @@ def _run_once_terminal(_ctx, _completion_self_report=None, _diag=None, _exit_att
                     + _redact("\n".join(_log_tail), _tokens))
                 log.warning(f"{label}{backend.name} abnormal exit={_exit_code} with empty stderr, "
                             f"supplemented errors from stdout tail ({len(_log_tail)} lines)")
-                _diag(f"{backend.name} argv: {_argv_evidence(_cmd, prompt, _tokens)}")
+            # prompt 被 CLI 当成选项时 stderr 只剩 usage，argv 是唯一现场。
+            _diag(f"{backend.name} argv: {_argv_evidence(_ctx.get('_cmd') or (), _ctx.get('prompt') or '', _tokens)}")
     if _completion_self_report:
         # 自述已给出完成结论且无一手错误帧：合成诊断（rc/OOM/尾部）不成立，
         # 清空以免与完成证据冲突。

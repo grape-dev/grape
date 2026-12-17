@@ -1914,15 +1914,17 @@ def _bare_repo_keys(keys) -> list:
     """剥平台前缀后的仓库名（去空、按首次出现去重）。
 
     绑定表按平台前缀存储、主仓库兜底可能是裸名，归一后指向同一仓库：不去重的话
-    同一仓库会在设备芯片/作用域弹窗里重复出现。去重键用小写（归属判定本身按小写
-    裸名比较），展示保留首次出现的原形。
+    同一仓库会在设备芯片/作用域弹窗里重复出现。去重键走归属判定同一折叠
+    （``repo_key_claim_fold``，只折 ASCII，与认领 SQL 逐字节一致），展示保留首次
+    出现的原形。
     """
+    from src.kernel.repo_key import repo_key_claim_fold as _rkf
     out, seen = [], set()
     for _raw in keys or ():
         if not _raw:
             continue
         _bare = from_repo_key(_raw)
-        _key = (_bare or "").strip().lower()
+        _key = _rkf((_bare or "").strip())
         if _key and _key not in seen:
             seen.add(_key)
             out.append(_bare)

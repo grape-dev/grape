@@ -8,7 +8,6 @@ prompt 首字符为 `-` 时，codearts 的 yargs 解析把它当成未知选项�
 `Unknown argument` 切掉。
 """
 import json
-import os
 import sys
 from pathlib import Path
 

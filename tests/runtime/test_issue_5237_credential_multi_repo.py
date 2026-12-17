@@ -715,6 +715,36 @@ def test_dispatch_scope_ok_still_rejects_unbound_repo():
         assert _engine_scope_ok(c, rid, repo_key="gitcode:acme/c") is False
 
 
+def test_dispatch_scope_ok_empty_owner_set_excludes_all():
+    """owner_id 为空且无绑定的空归属集合按排除判定：派发/认领同尺，不 fail-open。"""
+    from src.domains.runtime.engine.service import _engine_scope_ok
+
+    cid = _mk_cred("dscope-empty", scope="repo", owner_id="", repo_key="")
+    rid = _mk_engine("dscope-empty", cid, tags=("chat",))
+
+    with db_lock:
+        c = db.cursor()
+        assert _engine_scope_ok(c, rid, repo_key="gitcode:acme/x") is False
+
+
+def test_dispatch_scope_ok_empty_owner_still_uses_binding_set():
+    """owner_id 为空但绑定表非空：仍按绑定集合判定，绑定仓放行、未绑定仓排除。"""
+    from src.domains.runtime.engine.service import _engine_scope_ok
+
+    cid = _mk_cred("dscope-bound", scope="repo", owner_id="", repo_key="")
+    rtp.set_credential_repos(cid, ["acme/a", "acme/b"], scope="repo")
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE runtime_credentials SET owner_id='', repo_key='' WHERE id=?", (cid,))
+        db.commit()
+    rid = _mk_engine("dscope-bound", cid, tags=("chat",))
+
+    with db_lock:
+        c = db.cursor()
+        assert _engine_scope_ok(c, rid, repo_key="gitcode:acme/a") is True
+        assert _engine_scope_ok(c, rid, repo_key="gitcode:acme/c") is False
+
+
 def test_queue_starve_scope_covers_binding_set():
     """饥饿探测（900s 安全网/sweeper 的有无候选判定）同口径：绑定集合内
     次仓覆盖；未绑定仓不覆盖；集合解析失败回退主仓库单值。"""
@@ -739,6 +769,43 @@ def test_queue_starve_scope_covers_binding_set():
     assert _scope_covers("repo", "gitcode:acme/a", "", "", 0, None) is False
 
 
+def test_queue_starve_scope_covers_empty_owner_uses_binding_set():
+    """owner_id 空 + 绑定集合非空：入队防饿死闸与派发判官同尺。
+
+    派发侧 `_engine_scope_ok` 已按绑定集合放行，入队闸若仍 `if not owner_id: return
+    False` 会把同一状态判 no_scope_coverage——派发放行、入队拦死。
+    """
+    from src.domains.runtime.engine.queue_starve import _scope_covers
+
+    def _resolver(cid):
+        return {"acme/a", "acme/b"} if cid == 9 else []
+
+    assert _scope_covers("repo", "", "", "gitcode:acme/b", 0,
+                         None, cred_id=9, repo_keys_resolver=_resolver) is True
+    assert _scope_covers("repo", "", "", "gitcode:acme/a", 0,
+                         None, cred_id=9, repo_keys_resolver=_resolver) is True
+    assert _scope_covers("repo", "", "", "gitcode:other/c", 0,
+                         None, cred_id=9, repo_keys_resolver=_resolver) is False
+    # 空归属集合（owner 空且无绑定）→ 排除，不 fail-open
+    assert _scope_covers("repo", "", "", "gitcode:acme/b", 0,
+                         None, cred_id=10, repo_keys_resolver=_resolver) is False
+
+
+def test_queue_starve_scope_covers_binding_read_failure_falls_back_to_primary():
+    """绑定表读故障回退主仓库单值（fail-open）：主仓仍覆盖，次仓不被放宽。"""
+    import sqlite3 as _sqlite3
+
+    from src.domains.runtime.engine.queue_starve import _scope_covers
+
+    def _boom(_cid):
+        raise _sqlite3.OperationalError("bindings unavailable")
+
+    assert _scope_covers("repo", "gitcode:acme/a", "", "gitcode:acme/a", 0,
+                         None, cred_id=9, repo_keys_resolver=_boom) is True
+    assert _scope_covers("repo", "gitcode:acme/a", "", "gitcode:acme/b", 0,
+                         None, cred_id=9, repo_keys_resolver=_boom) is False
+
+
 # ── 11. 探测侧与建单预检的归属判据（真实入口 + 绑定表读故障回退）────────────────
 
 
@@ -751,14 +818,48 @@ def test_probe_claim_candidates_covers_bound_secondary_repo():
     tag = "t5237probe"
     cid = _mk_cred("probe-ok", scope="repo", owner_id="acme/a", repo_key="gitcode:acme/a")
     rtp.set_credential_repos(cid, ["acme/a", "acme/b"], scope="repo")
-    _mk_engine("probe-ok", cid, tags=(tag,))
+    rid = _mk_engine("probe-ok", cid, tags=(tag,))
 
     with db_lock:
         c = db.cursor()
-        bound = qs.probe_claim_candidates(c, pool_tag=tag, repo_key="gitcode:acme/b")
-        unbound = qs.probe_claim_candidates(c, pool_tag=tag, repo_key="gitcode:acme/c")
+        # 显式引擎集合：同进程共享库中 tag='all' 的全局引擎命中任意 pool_tag，
+        # 不隔离会让未绑定仓被误判为有覆盖。
+        bound = qs.probe_claim_candidates(
+            c, pool_tag=tag, repo_key="gitcode:acme/b", engine_ids=[rid])
+        unbound = qs.probe_claim_candidates(
+            c, pool_tag=tag, repo_key="gitcode:acme/c", engine_ids=[rid])
 
     assert bound.reason_code != qs.REASON_NO_SCOPE_COVERAGE
+    assert bound.scope_engines >= 1
+    assert unbound.reason_code == qs.REASON_NO_SCOPE_COVERAGE
+    assert unbound.structural is True
+
+
+def test_probe_claim_candidates_covers_empty_owner_binding_set():
+    """owner_id 清空 + 绑定表非空：真实探测入口不得判 no_scope_coverage。
+
+    这是派发判官已放行（`test_dispatch_scope_ok_empty_owner_still_uses_binding_set`）
+    却可能被入队闸拦下的数据态；探活/入队闸必须与派发同尺。
+    """
+    from src.domains.runtime.engine import queue_starve as qs
+
+    tag = "t5237probeownerless"
+    cid = _mk_cred("probe-ownerless", scope="repo", owner_id="", repo_key="")
+    rtp.set_credential_repos(cid, ["acme/a", "acme/b"], scope="repo")
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE runtime_credentials SET owner_id='', repo_key='' WHERE id=?", (cid,))
+        db.commit()
+    rid = _mk_engine("probe-ownerless", cid, tags=(tag,))
+
+    with db_lock:
+        c = db.cursor()
+        bound = qs.probe_claim_candidates(
+            c, pool_tag=tag, repo_key="gitcode:acme/b", engine_ids=[rid])
+        unbound = qs.probe_claim_candidates(
+            c, pool_tag=tag, repo_key="gitcode:acme/c", engine_ids=[rid])
+
+    assert bound.reason_code != qs.REASON_NO_SCOPE_COVERAGE, bound.as_dict()
     assert bound.scope_engines >= 1
     assert unbound.reason_code == qs.REASON_NO_SCOPE_COVERAGE
     assert unbound.structural is True
