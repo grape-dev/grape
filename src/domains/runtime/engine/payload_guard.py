@@ -991,7 +991,7 @@ def _skip_assignments(tokens: list[str], i: int) -> int:
 
 
 def _skip_wrapper_options(tokens: list[str], i: int, wrapper: str) -> int:
-    flags, with_arg = _WRAPPER_OPTIONS.get(wrapper, (set(), set()))
+    _, with_arg = _WRAPPER_OPTIONS.get(wrapper, (set(), set()))
     long_with_arg = _WRAPPER_LONG_ARG_OPTIONS.get(wrapper, set())
     while i < len(tokens):
         tok = tokens[i]
@@ -1002,9 +1002,9 @@ def _skip_wrapper_options(tokens: list[str], i: int, wrapper: str) -> int:
         if tok.startswith("--"):
             name, has_eq = tok[2:].split("=", 1)[0], "=" in tok
             i += 1
-            i = _skip_assignments(tokens, i)
             if not has_eq and name in long_with_arg:
                 i += 1
+            i = _skip_assignments(tokens, i)
             continue
         chars = tok[1:]
         for pos, ch in enumerate(chars):
