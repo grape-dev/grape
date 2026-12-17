@@ -7,8 +7,8 @@
 `mgmt/user/db.py` 5 等），此前**没有任何门禁调用** `ruff check --select F811`——
 `pyproject.toml` 里的 dev 依赖只是「装了才用」，静默失效（PR #2077 复审 Optional）。
 
-规则：当前 F811 命中数与 `configs/f811_baseline.json` 的 total 不等（上升或下降）即 FAIL，
-并报「需刷新基线 + 实测值」——只比「是否超基线」时，基线陈旧会把新增重定义伪装成通过
+规则：当前 F811 命中数与 `configs/f811_baseline.json` 的 total 相等才 PASS，不等（上升或下降）
+即 FAIL，并报「需刷新基线 + 实测值」——基线是当前实测的快照，低于基线同样说明基线未随代码刷新
 （Issue #5177）。棘轮只允许减少：清零或下降后跑 `--update-baseline` 收紧，基线随之下降，
 杜绝长期存量变成「反正有基线」的垃圾桶（与 `check_async_blocking.py` / `check_undefined_names.py`
 同款口径）；抬升基线须显式 `--allow-increase`。

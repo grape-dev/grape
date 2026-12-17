@@ -38,7 +38,7 @@ def evaluate_drift(name: str, baseline_total: int, measured_total: int) -> str:
 
 
 def emit_drift(name: str, baseline_total: int, measured_total: int, update_hint: str) -> str:
-    """漂移的单行报错文案：基线、实测、刷新指引三者都要在，否则无从复算。"""
+    """漂移的单行报错文案：基线、实测、刷新指引都要在，否则无从复算。"""
     return (f"✗ RATCHET-DRIFT {name}: 基线 {baseline_total} ≠ 实测 {measured_total}，"
             f"需刷新基线（{update_hint}）；实测值={measured_total}")
 

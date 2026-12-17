@@ -170,4 +170,5 @@ python3 scripts/run_runtime_tests.py tests/runtime --update-quarantine --allow-i
 `tests/runtime/test_a.py::test_b` 不是同一写法；写清单时照抄脚本输出，不要手拼 CLI 形态的 nodeid。
 
 清单按键记账，因此换执行环境（依赖版本、宿主能力）时失败集合会变；出现「新增/滞留」
-先核对差异是否来自环境，再按上面的判红口径重新落盘，并在条目里更新原因。
+先核对差异是否来自环境，再按「新增失败 / 滞留 / 收集期错误 / 清单不可解析」的判红条件重新落盘，
+并在条目里更新原因。

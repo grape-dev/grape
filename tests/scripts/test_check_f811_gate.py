@@ -263,7 +263,7 @@ class TestMainVerdict:
         assert "OK: F811 未新增" in out.out
 
     def test_decrease_reports_baseline_drift(self, monkeypatch, capsys):
-        """实测低于基线 = 基线陈旧，同样要报「需刷新基线」（Issue #5177），不再只提示后放行。"""
+        """实测低于基线 = 基线陈旧，同样要报「需刷新基线」（Issue #5177）。"""
         rc, out = self._run_main(monkeypatch, capsys, hits=[],
                                  baseline={"total": 2, "items": ["src/a.py:1", "src/a.py:9"]})
         assert rc == 1
@@ -302,7 +302,7 @@ class TestRealInvocation:
     def test_real_dir_with_ruff_reports_drift_against_repo_baseline(self, tmp_path):
         """真实子进程 + 真实 ruff：干净扫描根（0 命中）与仓库基线不等即报漂移（Issue #5177）。
 
-        基线非空时「0 命中」不是「通过」而是「基线该收紧了」——正是本单要报的状态。
+        基线非空时「0 命中」不是「通过」而是「基线该收紧了」。
         """
         if not f811._ruff_available():
             pytest.skip("ruff unavailable in this interpreter/PATH")
